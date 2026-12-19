@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { AgentToolDefinition, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   GOAL_METADATA_KEY,
   goalDocSchema,
@@ -9,20 +9,23 @@ import {
   type GoalControlOutput,
   type GoalDoc,
   type GoalLoop,
+  type GoalOrigin,
   type GoalStopReason,
 } from "../../shared/goal/contracts.ts";
+import { hasGoalIntent, quoteInMessage } from "../../shared/goal/intent.ts";
 import { detectGoalMarker, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
   buildGoalModePrompt,
   buildGoalRelayMessage,
+  buildGoalStartHint,
   buildGoalStartMessage,
   buildGoalUpdateMessage,
 } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
-import { createGoalTools } from "./tools.ts";
+import { createGoalStartTool, createGoalTools } from "./tools.ts";
 
 /**
  * 跨 Provider 会话目标引擎（派单 58：统一 reconcile 检查步骤）。
@@ -48,6 +51,10 @@ export interface GoalAgentSnapshot {
   model: string | null;
   status: string;
   metadata?: Readonly<Record<string, unknown>> | null;
+  /** 官方快照标签（0.22.0 AgentSnapshotPayload.labels，ZodDefault 必有；替身可缺省）。 */
+  labels?: Readonly<Record<string, string>> | null;
+  /** 后台会话标记（0.22.0 AgentSnapshotPayload.background 可选）。 */
+  background?: boolean | null;
   backgroundWork?: { count: number } | null;
   nextTurnPending?: boolean;
   /** 等待子会话回调数（含跨主机远程子会话）；等待时 status 仍可为 idle（0.22.0 agent-projections 契约）。 */
@@ -57,6 +64,7 @@ export interface GoalAgentSnapshot {
 
 export interface GoalTimelineEntry {
   turnId?: string | null;
+  seqStart?: number;
   item?: { type?: string; text?: unknown } | null;
 }
 
@@ -74,6 +82,7 @@ export interface GoalAgentListItem {
   provider?: string;
   model?: string | null;
   metadata?: Readonly<Record<string, unknown>> | null;
+  labels?: Readonly<Record<string, string>> | null;
   backgroundWork?: { count: number } | null;
   nextTurnPending?: boolean;
   waitingOn?: number;
@@ -88,7 +97,11 @@ export interface GoalPaseoApi {
       send(text: string, options?: { messageId?: string; activeTurnBehavior?: string }): Promise<void>;
       setMetadata(patch: Record<string, unknown>): Promise<void>;
       timeline: {
-        refetch(options: { direction: "tail"; limit: number; wholeTurns: true }): Promise<{ entries?: readonly GoalTimelineEntry[] | null } | null>;
+        refetch(options: { direction: "tail" | "before"; limit: number; wholeTurns: true; cursor?: { epoch: string; seq: number } }): Promise<{
+          entries?: readonly GoalTimelineEntry[] | null;
+          hasOlder?: boolean;
+          startCursor?: { epoch: string; seq: number } | null;
+        } | null>;
       };
     };
     list(options: {
@@ -133,7 +146,18 @@ export interface GoalEngineOptions {
   nativeGraceMs?: number;
   /** agent_update 触发去抖（默认 200ms）。 */
   reconcileDebounceMs?: number;
+  /** 离线 /goal 回查覆盖的最后 N 条 user_message（默认 50，派单 63 §2.4）。 */
+  offlineLookbackUsers?: number;
 }
+
+/** session_goal_start 核实结果（派单 63 REQ-18）：拒绝必带直白中文原因。 */
+export type GoalStartVerdict =
+  | { ok: true; goal: GoalDoc; replaced: boolean }
+  | { ok: false; reason: string };
+
+/** 离线回查分页参数：单页条目上限与页数上限（有界读取，绝不无限翻页）。 */
+const OFFLINE_PAGE_LIMIT = 100;
+const OFFLINE_MAX_PAGES = 10;
 
 /** reconcile 触发源。 */
 export type GoalReconcileTrigger =
@@ -182,6 +206,7 @@ export class GoalEngine {
   private maxRetries: number;
   private nativeGraceMs: number;
   private debounceMs: number;
+  private offlineLookbackUsers: number;
   private disposed = false;
   /** 各类定时器统一按 agentId 归集，dispose/close/archive 一次取消。 */
   private timers = new Map<string, Set<number>>();
@@ -211,6 +236,7 @@ export class GoalEngine {
     this.maxRetries = options.maxRetries ?? 3;
     this.nativeGraceMs = options.nativeGraceMs ?? 8_000;
     this.debounceMs = options.reconcileDebounceMs ?? 200;
+    this.offlineLookbackUsers = options.offlineLookbackUsers ?? 50;
   }
 
   /** 首个宿主上下文绑定；后续幂等忽略。 */
@@ -271,31 +297,7 @@ export class GoalEngine {
     if (input.action === "get") return { goal: await this.readGoal(agentId) };
 
     if (input.action === "set") {
-      const doc = await this.options.tx.run(agentId, async tx => {
-        const snapshot = await tx.refresh();
-        const existing = parseGoalDoc(snapshot?.agent?.metadata, agentId);
-        const now = this.clock.now();
-        const next: GoalDoc = {
-          ...(existing ?? newGoalDoc(agentId, input.text, now)),
-          text: input.text,
-          active: true,
-          status: "active",
-          archivedAt: null,
-          revision: existing ? existing.revision + 1 : 1,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-          continuationCount: 0,
-          lastContinuedTurnId: null,
-          nativeGoalProvider: null,
-          loop: undefined,
-          lastActiveProvider: snapshot?.agent?.provider ?? existing?.lastActiveProvider ?? null,
-          lastActiveModel: snapshot?.agent?.model ?? null,
-        };
-        await tx.write({ [GOAL_METADATA_KEY]: next });
-        return next;
-      });
-      this.reopened.delete(agentId);
-      this.cancelTimers(agentId);
+      const { doc } = await this.setGoalTransaction(agentId, input.text, "user");
       if (input.notify === true) {
         try {
           await this.sendGoal(agentId, buildGoalStartMessage(doc), "goal-set", String(doc.revision));
@@ -406,11 +408,197 @@ export class GoalEngine {
         lastActiveModel: model,
         nativeGoalProvider: provider === "antigravity" ? "antigravity" : null,
         loop: undefined,
+        origin: "user",
+        originQuote: undefined,
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
     });
     this.reopened.delete(agentId);
     this.cancelTimers(agentId);
+  }
+
+  // ---- AI 经核实自启目标（派单 63 REQ-18） ----
+
+  /**
+   * set 事务（面板 set 与 AI 核实自启共用）：新建或整体替换，revision 递增。
+   * 绝不发送通知——set 的通知由 control 按 notify 开关处理，AI 自启永不通知。
+   */
+  private async setGoalTransaction(agentId: string, text: string, origin: GoalOrigin, originQuote?: string): Promise<{ doc: GoalDoc; replaced: boolean }> {
+    let replaced = false;
+    const doc = await this.options.tx.run(agentId, async tx => {
+      const snapshot = await tx.refresh();
+      const existing = parseGoalDoc(snapshot?.agent?.metadata, agentId);
+      replaced = existing !== null;
+      const now = this.clock.now();
+      const next: GoalDoc = {
+        ...(existing ?? newGoalDoc(agentId, text, now)),
+        text,
+        active: true,
+        status: "active",
+        archivedAt: null,
+        revision: existing ? existing.revision + 1 : 1,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        continuationCount: 0,
+        lastContinuedTurnId: null,
+        nativeGoalProvider: null,
+        loop: undefined,
+        origin,
+        originQuote: origin === "ai-verified" ? originQuote : undefined,
+        lastActiveProvider: snapshot?.agent?.provider ?? existing?.lastActiveProvider ?? null,
+        lastActiveModel: snapshot?.agent?.model ?? null,
+      };
+      await tx.write({ [GOAL_METADATA_KEY]: next });
+      return next;
+    });
+    this.reopened.delete(agentId);
+    this.cancelTimers(agentId);
+    return { doc, replaced };
+  }
+
+  /**
+   * session_goal_start 的确定性核实（全部程序判定，不依赖模型自觉）：
+   * 1) 调用方是交互式根会话（context 的 parentAgentId/background + 新鲜快照
+   *    labels["paseo.parent-agent-id"]/background，与 onOpenBefore 判定一致）；
+   * 2) 用与 /goal 识别相同的方式读最近一条 user_message（tail wholeTurns）；
+   * 3) userQuote 统一空白后逐字出现在其中；
+   * 4) userQuote 含意图词（目标模式 / /goal / goal mode，不区分大小写）。
+   * 任何一项不过返回直白中文拒绝原因，不写入任何数据；读取失败 fail-closed 拒绝。
+   * 通过后沿用 set 事务（origin ai-verified + 脱敏截断 originQuote），不发 set 通知，
+   * 之后由 reconcile 照常接管续跑。
+   */
+  async startVerified(
+    agentId: string,
+    text: string,
+    userQuote: string,
+    caller: { parentAgentId?: string | null; background?: boolean },
+  ): Promise<GoalStartVerdict> {
+    if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法启动目标模式" };
+    if (caller.background === true) return { ok: false, reason: "后台会话不能启动目标模式，只有交互式根会话可以调用" };
+    if (typeof caller.parentAgentId === "string" && caller.parentAgentId.length > 0) {
+      return { ok: false, reason: "子会话不能启动目标模式，只有交互式根会话可以调用" };
+    }
+    let snap: GoalAgentSnapshot | null | undefined;
+    try {
+      snap = (await this.api().agents.ref(agentId).refresh())?.agent;
+    } catch {
+      return { ok: false, reason: "无法读取会话快照，核实失败，未启动目标模式" };
+    }
+    if (!snap) return { ok: false, reason: "无法读取会话快照，核实失败，未启动目标模式" };
+    const parentLabel = snap.labels?.["paseo.parent-agent-id"];
+    if ((typeof parentLabel === "string" && parentLabel.trim().length > 0) || snap.background === true) {
+      return { ok: false, reason: "子会话或后台会话不能启动目标模式，只有交互式根会话可以调用" };
+    }
+    let entries: readonly GoalTimelineEntry[];
+    try {
+      entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
+    } catch {
+      return { ok: false, reason: "无法读取用户最新消息，核实失败，未启动目标模式" };
+    }
+    const latest = lastUserMessageText(entries);
+    if (latest === null) return { ok: false, reason: "没有找到用户最新消息，无法核实原话，未启动目标模式" };
+    if (!quoteInMessage(userQuote, latest)) {
+      return { ok: false, reason: "userQuote 未逐字出现在用户最新消息中，未启动目标模式" };
+    }
+    if (!hasGoalIntent(userQuote)) {
+      return { ok: false, reason: "用户原话中没有明确要求目标模式（需包含「目标模式」、/goal 或 goal mode 之一），未启动目标模式" };
+    }
+    const { doc, replaced } = await this.setGoalTransaction(agentId, text, "ai-verified", sanitizeText(userQuote));
+    return { ok: true, goal: doc, replaced };
+  }
+
+  // ---- 离线 /goal 回查补建（派单 63 REQ-19） ----
+
+  /**
+   * 没有目标文档的交互式根会话回查时间线最后 N 条 user_message：
+   * 最后一条 /goal <文本> 且其后 assistant 消息无完成/取消标记（沿用 detectGoalMarker
+   * 代码块剥离规则）→ 补建 origin user 目标；clear/cancel、已有任何目标文档
+   * （含 completed/cancelled/deleted/损坏）一律不动，绝不复活删掉的目标。
+   * 返回是否补建；永不抛出，读取失败只记脱敏日志，不阻塞会话打开与启动扫描。
+   */
+  async recoverOfflineGoal(agentId: string): Promise<boolean> {
+    if (this.disposed) return false;
+    try {
+      const snap = (await this.api().agents.ref(agentId).refresh())?.agent;
+      if (!snap) return false;
+      if (snap.metadata?.[GOAL_METADATA_KEY] != null) return false;
+      const entries = await this.offlineEntries(agentId);
+      // 裁剪到最后 N 条 user_message（切点必为某回合起点，其后条目全保留）。
+      let users = 0;
+      let cut = 0;
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        if (entries[index]?.item?.type === "user_message") {
+          users += 1;
+          if (users >= this.offlineLookbackUsers) { cut = index; break; }
+        }
+      }
+      const window = entries.slice(cut);
+      let command: GoalCommand | null = null;
+      let commandIndex = -1;
+      for (let index = window.length - 1; index >= 0; index -= 1) {
+        const item = window[index]?.item;
+        if (item?.type === "user_message" && typeof item.text === "string") {
+          const parsed = parseGoalCommand(item.text);
+          if (parsed) { command = parsed; commandIndex = index; break; }
+        }
+      }
+      if (!command || command.kind === "clear") return false;
+      const afterText = window.slice(commandIndex + 1)
+        .filter(entry => entry.item?.type === "assistant_message" && typeof entry.item.text === "string")
+        .map(entry => entry.item!.text as string)
+        .join("\n");
+      if (detectGoalMarker(afterText) !== null) return false;
+      const provider = snap.provider;
+      const model = snap.model ?? null;
+      const text = command.text;
+      let created = false;
+      await this.options.tx.run(agentId, async tx => {
+        const fresh = (await tx.refresh())?.agent?.metadata;
+        if (fresh?.[GOAL_METADATA_KEY] != null) return; // 并发出现文档 → 绝不覆盖。
+        const now = this.clock.now();
+        const next: GoalDoc = { ...newGoalDoc(agentId, text, now), origin: "user", lastActiveProvider: provider, lastActiveModel: model };
+        await tx.write({ [GOAL_METADATA_KEY]: next });
+        created = true;
+      });
+      if (!created) return false;
+      this.reopened.delete(agentId);
+      this.cancelTimers(agentId);
+      return true;
+    } catch (error) {
+      this.fail("离线目标回查", error);
+      return false;
+    }
+  }
+
+  /** 回查时间线页：tail 起步、before 翻页，直到覆盖最后 N 条 user_message 或历史读完（页数有界）。 */
+  private async offlineEntries(agentId: string): Promise<readonly GoalTimelineEntry[]> {
+    const collected: GoalTimelineEntry[] = [];
+    const seen = new Set<number>();
+    let cursor: { epoch: string; seq: number } | undefined;
+    let users = 0;
+    for (let page = 0; page < OFFLINE_MAX_PAGES; page += 1) {
+      const result = await this.api().agents.ref(agentId).timeline.refetch({
+        direction: cursor ? "before" : "tail",
+        limit: OFFLINE_PAGE_LIMIT,
+        wholeTurns: true,
+        ...(cursor ? { cursor } : {}),
+      });
+      const entries = result?.entries ?? [];
+      const fresh: GoalTimelineEntry[] = [];
+      for (const entry of entries) {
+        if (typeof entry.seqStart === "number") {
+          if (seen.has(entry.seqStart)) continue;
+          seen.add(entry.seqStart);
+        }
+        fresh.push(entry);
+      }
+      collected.unshift(...fresh);
+      users += fresh.filter(entry => entry.item?.type === "user_message").length;
+      if (users >= this.offlineLookbackUsers) break;
+      if (!result?.hasOlder || !result.startCursor) break;
+      cursor = result.startCursor;
+    }
+    return collected;
   }
 
   /** 读取本轮 tail wholeTurns 时间线页；turnId 为 null 时不做归属过滤。 */
@@ -470,52 +658,79 @@ export class GoalEngine {
     }
   }
 
-  /** agent.open.before：注入权威规则与工具；检测真实 Provider 切换并安排接力。 */
+  /**
+   * agent.open.before（派单 63 §2.2/§2.4）：交互式根会话始终注入 session_goal_start
+   * 与简短提示；完整权威规则与 complete/cancel 仍只在目标可见时注入。
+   * 无目标文档且 reason resume/create 时异步回查离线 /goal（钩子内绝不 await
+   * 对正在打开会话的写入）；检测真实 Provider 切换并安排接力。
+   */
   onOpenBefore(request: PluginSessionOpenRequest): PluginSessionOpenRequest | undefined {
     if (this.disposed) return undefined;
     if (request.background || request.purpose !== "interactive") return undefined;
     const parentLabel = request.labels?.["paseo.parent-agent-id"];
     if (typeof parentLabel === "string" && parentLabel.trim().length > 0) return undefined;
     const goal = parseGoalDoc(request.metadata, request.agentId);
-    if (!goalVisible(goal)) return undefined;
+    const visible = goalVisible(goal);
 
-    this.reopened.add(request.agentId);
-
-    const providerChanged = goal.lastActiveProvider !== null && request.provider !== goal.lastActiveProvider;
-    const reopenedSession = request.reason === "resume" || request.reason === "create";
-    if (providerChanged || reopenedSession) {
-      // 钩子内绝不 await 对正在打开的代理的写入：异步落盘接力状态 + loop.resuming（避免红闪）。
-      this.track(this.options.tx.run(request.agentId, async tx => {
-        const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, request.agentId);
-        if (!fresh || !fresh.active) return;
-        await tx.write({
-          [GOAL_METADATA_KEY]: {
-            ...fresh,
-            lastActiveProvider: request.provider,
-            nativeGoalProvider: null,
-            updatedAt: this.clock.now(),
-            loop: { state: "resuming", reason: null, since: this.clock.now(), attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null },
-          },
-        });
-      }).catch(error => this.fail("接力状态记录", error)));
-      // 单一定时器：延迟后汇入 reconcile（open.before 触发源）。
-      this.cancelTimers(request.agentId);
-      this.addTimer(request.agentId, () => {
-        this.track(this.reconcile(request.agentId, { kind: "open.before", provider: request.provider }));
-      }, this.delayMs);
+    if (visible) {
+      this.reopened.add(request.agentId);
+      const providerChanged = goal.lastActiveProvider !== null && request.provider !== goal.lastActiveProvider;
+      const reopenedSession = request.reason === "resume" || request.reason === "create";
+      if (providerChanged || reopenedSession) {
+        // 钩子内绝不 await 对正在打开的代理的写入：异步落盘接力状态 + loop.resuming（避免红闪）。
+        this.track(this.options.tx.run(request.agentId, async tx => {
+          const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, request.agentId);
+          if (!fresh || !fresh.active) return;
+          await tx.write({
+            [GOAL_METADATA_KEY]: {
+              ...fresh,
+              lastActiveProvider: request.provider,
+              nativeGoalProvider: null,
+              updatedAt: this.clock.now(),
+              loop: { state: "resuming", reason: null, since: this.clock.now(), attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null },
+            },
+          });
+        }).catch(error => this.fail("接力状态记录", error)));
+        // 单一定时器：延迟后汇入 reconcile（open.before 触发源）。
+        this.cancelTimers(request.agentId);
+        this.addTimer(request.agentId, () => {
+          this.track(this.reconcile(request.agentId, { kind: "open.before", provider: request.provider }));
+        }, this.delayMs);
+      }
+    } else if ((request.reason === "resume" || request.reason === "create") && request.metadata?.[GOAL_METADATA_KEY] == null) {
+      // REQ-19：无目标文档 → 异步回查离线 /goal；补建后短延迟汇入 reconcile 恢复。
+      const agentId = request.agentId;
+      const provider = request.provider;
+      this.track((async () => {
+        const created = await this.recoverOfflineGoal(agentId);
+        if (!created || this.disposed) return;
+        this.cancelTimers(agentId);
+        this.addTimer(agentId, () => {
+          this.track(this.reconcile(agentId, { kind: "open.before", provider }));
+        }, this.delayMs);
+      })().catch(error => this.fail("离线目标回查", error)));
     }
 
     const capabilities = request.capabilities;
     const disabled = new Set(capabilities?.disabledTools ?? []);
-    const tools = capabilities?.tools === false ? [] : createGoalTools(this).filter(tool => !disabled.has(tool.name));
-    const prompt = capabilities?.appendSystemPrompt === false
-      ? undefined
-      : buildGoalModePrompt(goal, tools.map(tool => tool.name));
-    if (!tools.length && !prompt) return undefined;
+    const tools: AgentToolDefinition[] = [];
+    if (capabilities?.tools !== false) {
+      const startTool = createGoalStartTool(this);
+      if (!disabled.has(startTool.name)) tools.push(startTool);
+      if (visible) {
+        for (const tool of createGoalTools(this)) if (!disabled.has(tool.name)) tools.push(tool);
+      }
+    }
+    const prompts: string[] = [];
+    if (capabilities?.appendSystemPrompt !== false) {
+      prompts.push(buildGoalStartHint());
+      if (visible) prompts.push(buildGoalModePrompt(goal, tools.map(tool => tool.name)));
+    }
+    if (!tools.length && !prompts.length) return undefined;
     return {
       ...request,
       tools: [...request.tools, ...tools],
-      ...(prompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] } : {}),
+      ...(prompts.length ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...prompts] } : {}),
     };
   }
 
@@ -548,6 +763,15 @@ export class GoalEngine {
           const goal = parseGoalDoc(agent.metadata, id);
           if (goalVisible(goal)) {
             this.fingerprint.set(id, this.fingerprintOf(agent, goal));
+            await this.reconcile(id, { kind: "startup" });
+            continue;
+          }
+          // REQ-19：无目标文档的交互式根会话回查离线 /goal（宿主默认列表已排除后台会话；
+          // 子会话按 labels 排除；已有任何文档——含损坏——在 recoverOfflineGoal 内保守跳过）。
+          const parent = agent.labels?.["paseo.parent-agent-id"];
+          if (typeof parent === "string" && parent.trim().length > 0) continue;
+          if (agent.metadata?.[GOAL_METADATA_KEY] != null) continue;
+          if (await this.recoverOfflineGoal(id)) {
             await this.reconcile(id, { kind: "startup" });
           }
         }

@@ -205,6 +205,12 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
           <Text style={{ fontSize: sm, color: c.foregroundMuted }}>
             {`状态：${STATUS_LABEL[goal.status]} · Provider：${goal.lastActiveProvider ?? "未知"} · 模型：${goal.lastActiveModel ?? "默认"}`}
           </Text>
+          {/* 目标来源（派单 63 §2.3）：AI 经核实自启时如实显示来源与原话摘录；旧文档按 user 处理不显示。 */}
+          {(goal.origin ?? "user") === "ai-verified" && (
+            <Text style={{ fontSize: sm, color: c.foregroundMuted }}>
+              {goal.originQuote ? `由 AI 按你的指令启动 · 原话：${goal.originQuote}` : "由 AI 按你的指令启动"}
+            </Text>
+          )}
           <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>
           {runtime && (
             <Text style={{ fontSize: sm, color: runtime.state === "stalled" ? c.statusDanger : runtime.state === "running" ? c.statusSuccess : runtime.state === "waiting" ? c.accent : c.statusWarning }}>

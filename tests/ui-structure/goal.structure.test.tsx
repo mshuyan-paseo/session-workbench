@@ -500,3 +500,32 @@ test("返工1 §2：store 更新经 useSyncExternalStore 触发重渲染（等�
   await unmountStructure(renderer);
   store.stop();
 });
+
+// ---------------------------------------------------------------------------
+// REQ-18：目标来源显示（ai-verified）
+// ---------------------------------------------------------------------------
+
+test("GoalPanel 来源显示：ai-verified 显示由 AI 按你的指令启动与原话摘录；user/旧文档不显示（REQ-18）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ origin: "ai-verified", originQuote: "请用目标模式完成报表" }));
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("由 AI 按你的指令启动");
+  expect(texts).toContain("请用目标模式完成报表");
+  assertCleanStructure(renderer.toJSON());
+  assertNoNestedButtons(renderer.toJSON());
+  await unmountStructure(renderer);
+
+  // origin user：不显示来源行。
+  setGoalSnapshot("agent-a", goalDoc({ origin: "user" }));
+  const userRenderer = await renderStructure(h(GoalPanel, panelProps()));
+  expect(textsOf(userRenderer.toJSON()).join(" ")).not.toContain("由 AI 按你的指令启动");
+  await unmountStructure(userRenderer);
+
+  // 旧文档（无 origin 字段）按 user 处理：不显示来源行。
+  const legacy = goalDoc();
+  delete (legacy as any).origin;
+  setGoalSnapshot("agent-a", legacy);
+  const legacyRenderer = await renderStructure(h(GoalPanel, panelProps()));
+  expect(textsOf(legacyRenderer.toJSON()).join(" ")).not.toContain("由 AI 按你的指令启动");
+  await unmountStructure(legacyRenderer);
+});

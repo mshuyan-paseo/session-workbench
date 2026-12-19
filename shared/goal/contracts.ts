@@ -39,6 +39,14 @@ export const goalStopReasonSchema = z.enum([
 ]);
 export type GoalStopReason = z.output<typeof goalStopReasonSchema>;
 
+/**
+ * 目标来源（派单 63 REQ-18）：user = 用户经面板 / Command Center / 原生或离线 /goal 设置；
+ * ai-verified = AI 在用户最新消息明确要求下经插件逐字核实后自启。
+ * 可选字段——旧文档没有 origin 也按 user 处理，不升 schema version。
+ */
+export const goalOriginSchema = z.enum(["user", "ai-verified"]);
+export type GoalOrigin = z.output<typeof goalOriginSchema>;
+
 export const goalLoopSchema = z.object({
   state: goalLoopStateSchema,
   reason: goalStopReasonSchema.nullable(),
@@ -67,6 +75,10 @@ export const goalDocSchema = z.object({
   maxContinuations: z.number().int().positive(),
   /** 执行记录（可选，旧文档无此字段）。 */
   loop: goalLoopSchema.optional(),
+  /** 目标来源（可选，旧文档按 user 处理）。 */
+  origin: goalOriginSchema.optional(),
+  /** AI 自启时记录的用户原话摘录（写入前脱敏、截断到 200 字；仅 ai-verified 携带）。 */
+  originQuote: z.string().max(200).optional(),
 });
 export type GoalDoc = z.output<typeof goalDocSchema>;
 
@@ -88,6 +100,7 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
     continuationCount: 0,
     lastContinuedTurnId: null,
     maxContinuations: DEFAULT_MAX_CONTINUATIONS,
+    origin: "user",
   };
 }
 

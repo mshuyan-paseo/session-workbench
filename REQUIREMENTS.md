@@ -12,6 +12,7 @@
 - 原始需求：会话处于目标模式时，输入框上方显示极简目标胶囊；点开能看到目标全文、状态、当前 Provider/模型与续跑次数；用户可以原地编辑目标（保存即更新胶囊，默认立即通知会话按新目标执行，也可关闭通知），也可以删除目标（二次确认防误触；删除即彻底退出目标模式，正在运行时同步通知 AI 终止循环）；删除/完成/取消/归档后胶囊立即隐藏；操作失败在面板内看到脱敏错误信息。
 - 验收场景与真实宿主契约：
   1. 真实宿主中目标持久化于 `agent.metadata["session-workbench-goal"]`，客户端经官方 `useAgent` 原生响应式读取，宿主写入广播后 PC/移动端胶囊同步更新，守护进程重启水合后自动恢复；编辑经 RPC 串行事务 `revision+1`，默认通知经 `paseo.agents.ref().send` 携带唯一 `messageId`（`session-workbench:goal-update:<agentId>:<rev>:<nonce>`）与 `activeTurnBehavior: "steer"`；新建目标（set）同样透传界面默认勾选的通知开关，`notify: true` 发送唯一 `messageId`（`session-workbench:goal-set:<agentId>:<rev>:<nonce>`）启动通知，缺省/false 仅保存，发送失败按「目标已保存，但通知发送失败」明确报错。
+     目标创建入口自派单 63 起含面板/Command Center set 与 AI 经核实的 `session_goal_start` 自启（REQ-18）；面板 set/update/delete 行为不变，AI 自启额外携带 `origin/originQuote` 来源字段（旧文档按 user 处理）。
   2. 删除时若会话 `status === "running"`，同步发送唯一 `messageId` 的退出指令（含 `<!-- GOAL_CANCELLED -->` 指引）；空闲删除不发指令；任何待发续跑定时器被取消；面板写操作有互斥锁，失败展示脱敏错误不吞异常。
 - 验证级别：`auto`
 - 自动化验证：
@@ -80,19 +81,20 @@
   - `tests/goal/engine.test.ts` :: `GOAL_COMPLETE / GOAL_CANCELLED 标记`
   - `tests/goal/engine.test.ts` :: `代码块/行内代码中的标记不误关闭目标`
 
-### REQ-05：目标模式权威规则注入与完成/取消工具
+### REQ-05：目标模式工具与权威规则注入（启动/完成/取消）
 - 状态：`active`
 - 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 agent.open.before 注入条款）
-- 原始需求：目标激活期间每次打开交互根会话都注入目标模式权威规则：胶囊最新目标全文为唯一权威目标，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话时不误判完成；并提供完成/取消工具；无原生 `/goal` 的 Provider（Claude/DSH 等）可经 Command Center「设置会话目标」创建目标。
+- 原始需求：目标激活期间每次打开交互根会话都注入目标模式权威规则：胶囊最新目标全文为唯一权威目标，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话时不误判完成；并提供目标工具；无原生 `/goal` 的 Provider（Claude/DSH 等）可经 Command Center「设置会话目标」创建目标。（派单 63 修订：工具不再只有完成/取消——交互式根会话始终注入经核实自启的 `session_goal_start`，见 REQ-18；完成/取消工具与完整权威规则仍只在目标存在时注入。）
 - 验收场景与真实宿主契约：
-  1. 仅交互根会话注入（后台、非交互、含 `paseo.parent-agent-id` 标签的子会话排除）；按 `capabilities` 条件注入：`tools === false` 不附工具、`disabledTools` 过滤、`appendSystemPrompt === false` 不注入规则；规则文本始终包含标记回退输出方式。
-  2. `session_goal_complete` / `session_goal_cancel` 工具 execute 经引擎串行事务关闭目标，失败返回脱敏结构化错误；Command Center 项打开目标设置屏，经 `session-workbench.goal.control` RPC 创建/编辑。
+  1. 仅交互根会话注入（后台、非交互、含 `paseo.parent-agent-id` 标签的子会话排除）；交互式根会话始终注入 `session_goal_start` 与简短启动提示，目标可见时另注入 `session_goal_complete` / `session_goal_cancel` 与完整权威规则（无目标或已归档只注入 start）；按 `capabilities` 条件注入：`tools === false` 不附工具、`disabledTools` 过滤、`appendSystemPrompt === false` 不注入规则；规则文本始终包含标记回退输出方式。
+  2. `session_goal_complete` / `session_goal_cancel` 工具 execute 经引擎串行事务关闭目标，失败返回脱敏结构化错误；`session_goal_start` 的确定性核实与写入见 REQ-18；Command Center 项打开目标设置屏，经 `session-workbench.goal.control` RPC 创建/编辑。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/goal/engine.test.ts` :: `open.before 注入权威规则`
+  - `tests/goal/engine.test.ts` :: `open.before 注入权威规则与启动/完成/取消工具`
   - `tests/goal/engine.test.ts` :: `capabilities 降级`
-  - `tests/goal/engine.test.ts` :: `后台/子会话/非交互会话不注入`
+  - `tests/goal/engine.test.ts` :: `后台/子会话/非交互会话不注入；无目标或已归档只注入 start`
   - `tests/goal/engine.test.ts` :: `目标工具`
+  - `tests/goal/start.test.ts` :: `start 注入：无目标根会话只拿 start；子会话/后台/非交互什么都拿不到`
 
 ### REQ-06：需求清单工具与提示词（继承 requirement-checklist）
 - 状态：`active`
@@ -284,6 +286,57 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §2：store 更新经 useSyncExternalStore 触发重渲染`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊文案随实时执行状态变化`
 
+### REQ-18：用户明确要求时 AI 可经核实自启目标模式
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20）
+- 原始需求：「我希望我明确让你用目标模式运营的时候，你可以自己启动目标模式，能做到吗」（派单 63 §1 原话）。此前 AI 只有完成/取消工具，`onOpenBefore` 只在目标已存在时注入，用户明确要求后 AI 无法自己启动目标模式。
+- 验收场景与真实宿主契约：
+  1. 新工具 `session_goal_start`（`text` 目标全文 1–8000 字、`userQuote` 用户原话片段 4–500 字，schema 强制）。交互式根会话 `agent.open.before` 始终注入该工具与简短提示（只有用户最新消息明确要求时才调用、userQuote 原样摘自最新消息）；`session_goal_complete` / `session_goal_cancel` 与完整权威规则仍只在目标存在时注入；子会话、后台、非交互会话不注入任何目标工具。
+  2. 确定性核实全部在插件内用程序完成（不依赖模型自觉）：经 `timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })`（与 /goal 识别相同方式）读最近一条 `user_message`；`userQuote` 统一空白后必须逐字出现在其中；原话必须含意图词「目标模式」、`/goal`、`goal mode` 之一（不区分大小写，词表常量 `shared/goal/intent.ts` GOAL_INTENT_KEYWORDS）；调用方必须是交互式根会话（`context.agent.parentAgentId/background` + 新鲜快照 `labels["paseo.parent-agent-id"]`/`background`，与 onOpenBefore 判定一致）。任何一项不满足或读取失败 → 返回直白中文拒绝原因，不写入任何数据（fail-closed）。
+  3. 通过后沿用现有 set 事务（新建或整体替换，revision 递增），新增可选来源字段 `origin: "user" | "ai-verified"`（旧文档按 user 处理）与 `originQuote`（经 sanitizeText 脱敏并截断到 200 字）；不发送 set 通知消息（AI 正处回合中），之后由 reconcile 照常接管续跑；目标已存在时允许替换且同样必须通过核实，工具返回说明「已替换旧目标」。
+  4. 面板 `origin === "ai-verified"` 时显示「由 AI 按你的指令启动」与原话摘录；胶囊文案、删除/编辑行为不变。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/start.test.ts` :: `start 核实通过：原话逐字存在且含意图词 → 创建 ai-verified 目标并记录脱敏原话`
+  - `tests/goal/start.test.ts` :: `start 之后回合结束由 reconcile 照常接管续跑`
+  - `tests/goal/start.test.ts` :: `start 拒绝：原话出现在更早消息而非最新 user_message → 不写入`
+  - `tests/goal/start.test.ts` :: `start 拒绝：原话是 AI 编造（最新用户消息里不存在）→ 不写入`
+  - `tests/goal/start.test.ts` :: `start 拒绝：原话存在但不含意图词 → 不写入`
+  - `tests/goal/start.test.ts` :: `start 拒绝：子会话调用（parentAgentId 或 parent 标签）→ 不写入`
+  - `tests/goal/start.test.ts` :: `start 拒绝：后台会话调用 → 不写入`
+  - `tests/goal/start.test.ts` :: `start 替换：已有目标 revision 递增并返回已替换旧目标`
+  - `tests/goal/start.test.ts` :: `start 意图词：目标模式 / /goal / goal mode 之一即可（不区分大小写）`
+  - `tests/goal/start.test.ts` :: `start 空白统一：原话与消息空白不同仍按逐字匹配`
+  - `tests/goal/start.test.ts` :: `start fail-closed：时间线读取失败或无用户消息 → 拒绝且不写入`
+  - `tests/goal/start.test.ts` :: `start originQuote：写入前脱敏并截断到 200 字`
+  - `tests/goal/start.test.ts` :: `start 注入：无目标根会话只拿 start；子会话/后台/非交互什么都拿不到`
+  - `tests/goal/start.test.ts` :: `start 参数边界：userQuote 4–500 字、text 1–8000 字由 schema 强制`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 来源显示：ai-verified 显示由 AI 按你的指令启动与原话摘录；user/旧文档不显示（REQ-18）`
+
+### REQ-19：插件离线期间输入的 /goal 不丢失
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20）；加注：主控在线上发现的缺口（用户最早在 Antigravity 用原生 /goal 开启目标模式时插件尚未安装，该命令未被记录，切换 Provider 后无机制回到目标模式）
+- 原始需求：插件不在线期间输入的 /goal 不能丢失：插件启动或会话重开时，没有目标文档的根会话应回查时间线找回最后的 /goal 并恢复目标模式；用户已删除的目标绝不复活。（派单 63 §2.4）
+- 验收场景与真实宿主契约：
+  1. 插件启动扫描（startupScan）与 `agent.open.before`（reason resume/create）时，对没有目标文档的交互式根会话回查时间线最后 N 条 `user_message`（默认 50，`offlineLookbackUsers` 可配置；tail/before 分页 + wholeTurns，单页 100 条、最多 10 页有界读取），找到最后一条 `/goal <文本>` 或 `/goal clear|cancel`。
+  2. 最后一条是 `/goal <文本>` 且其后 assistant 消息无 `GOAL_COMPLETE` / `GOAL_CANCELLED` 标记（沿用 detectGoalMarker 的代码块剥离规则，被代码块包裹的不算）→ 补建目标（`origin: "user"`）并按 reconcile 规则恢复：启动扫描立即 reconcile；open.before 钩子内绝不 await 对正在打开会话的写入，异步补建后短延迟（默认 1500ms）汇入 reconcile。
+  3. 最后一条是 clear/cancel，或其后出现完成/取消标记 → 不做任何事；已有目标文档（含 completed/cancelled/deleted/损坏）的会话一律不回查，避免把删掉的目标复活；事务内新鲜读再次确认无文档才写，并发出现文档绝不覆盖。
+  4. 回查失败（读取超时或报错）只记脱敏日志，不阻塞会话打开与启动扫描（零 unhandledRejection）；子会话（labels 判定）与后台会话（宿主默认列表排除）不参与回查。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/offline.test.ts` :: `离线回查：无目标文档且最后 /goal X 无完成标记 → 启动扫描补建 origin user 并续跑`
+  - `tests/goal/offline.test.ts` :: `离线回查：open.before resume 异步补建不 await 写入，延迟后接力；refresh 不回查`
+  - `tests/goal/offline.test.ts` :: `离线回查：补建后会话运行中不催促`
+  - `tests/goal/offline.test.ts` :: `离线回查：/goal 之后出现 GOAL_COMPLETE → 不补建`
+  - `tests/goal/offline.test.ts` :: `离线回查：代码块包裹的 GOAL_COMPLETE 不算 → 仍补建`
+  - `tests/goal/offline.test.ts` :: `离线回查：/goal 之后出现 GOAL_CANCELLED → 不补建`
+  - `tests/goal/offline.test.ts` :: `离线回查：最后一条命令是 /goal clear 或 cancel → 不补建`
+  - `tests/goal/offline.test.ts` :: `离线回查：已有 deleted 文档绝不复活（completed/cancelled/损坏同样）`
+  - `tests/goal/offline.test.ts` :: `离线回查：窗口内无 /goal 命令 → 不补建`
+  - `tests/goal/offline.test.ts` :: `离线回查：/goal 超出最后 N 条 user_message 窗口 → 不补建（有界回查）`
+  - `tests/goal/offline.test.ts` :: `离线回查：读取失败只记脱敏日志，不阻塞启动扫描与会话打开`
+  - `tests/goal/offline.test.ts` :: `离线回查：子会话与后台会话不参与回查`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
@@ -293,6 +346,7 @@
 - 需求清单面板不提供新增/编辑输入：需求登记与合并以对话中的 Agent 工具为主，面板仅两个受控写动作（继承 requirement-checklist 既定设计）。
 - 手机端原生选区菜单依赖少量私有运行时表面，带特性检测与静默降级；这是用户已接受的唯一私有面例外（继承 chat-annotations 既定取舍）。
 - 本插件不安装/不重载自身：派单 52 禁止安装/更新/卸载插件与重启 Paseo，真实宿主加载验证以 `--managed-install` 模拟与宿主编译门禁为准。
+- AI 自启目标的核实是确定性关键词/逐字匹配，不做语义判断：用户原话含意图词但语义为否定（如「不要用目标模式」）时程序核实仍会通过，由注入提示词约束 AI 只在用户明确要求时调用（派单 63 主控设计的既定边界）。
 
 ## 需求变更记录
 
@@ -302,3 +356,4 @@
 - `2026-12-20`：主控验收返工（第 2 轮，Dimension 0 对照真实 Paseo 0.22.0 源码抓出 5 项偏差，全部 TDD 先红后绿根治）：① REQ-03 补 `waitingOn/localWaitingOn` 权威等待检查（agent-projections.js:189-194,261-262：等待远程子会话时 status 仍 idle、本机 list 查不到，waitingOn 才是权威）；② REQ-02 修复切模型续跑接管后未清 nativeGoalProvider 导致第 3 回合静默停跑（maybeContinue 写回同时置 null）；③ REQ-04 新增 detectGoalMarker 剥离围栏/缩进/行内代码后检测标记，代码示例引用不再误关闭目标；④ REQ-01 set 动作透传 notify（默认勾选生效），notify:true 发 goal-set 启动通知、失败同 update 语义报错，设置屏文案按实际通知与否准确表述；⑤ REQ-16 统一入口 workspace.archive.before 解除函数纳入 cleanup（重载泄漏回归）。红基线 7+1 失败实测在案，绿结果 177 单测 + 40 G2 全过。
 - `2026-12-20`：派单 58（用户 2026-12-19 原始指令）新增 REQ-17「目标胶囊如实反映执行状态并可恢复」：两层模型（意图层 + 可选 loop 执行记录）、客户端/服务端共用纯函数 deriveGoalRuntime（绿/蓝只由实时快照证明的铁律）、统一单飞 reconcile 取代 relay/maybeContinue（所有触发源汇入 + 有界重试 + 原生宽限期 + 接力确认窗口 + 启动扫描 + 官方 agent_update 状态观察）、手动 resume 动作与红色面板原因/恢复按钮、切会话严格键控。同步修订 REQ-02（接力不再「只检查一次」、补统一 reconcile/启动扫描/状态观察）与 REQ-03（任何 outcome 汇入 reconcile 写 loop，canceled 保守记 user_stopped 不自动恢复、failed 有界重试）。客户端 useAgent 投影缺 waitingOn/localWaitingOn/nextTurnPending 经 0.22.0 源码实证，采用官方 agents.list({subscribe}) 观察补齐并记录降级口径。全部新测试先红后绿（runtime 模块缺失红、reconcile 旧引擎 13 红、live-runtime 模块缺失红、客户端结构旧代码 3 红），证据见 report-58.md。
 - `2026-12-20`：派单 58 返工 1（主控验收发现客户端显示层 4 处失真，服务端 reconcile 已通过审查不动）：① deriveGoalRuntime 增 recheckAt + useGoalRuntime 定时重渲染，接力 30s 窗口到期自动转红（不再停留「接力中」）；② live store 改标准外部 store（subscribe/getSnapshot 稳定引用）+ useSyncExternalStore，store 更新即响应式重渲染；③ 等待字段 undefined=未知绝不当 0，空闲+backgroundWork 已知 0+等待未知+持久化 waiting → 蓝色（绝不显绿），服务端全量快照行为不变；④ user_stopped 原因码与恢复语义不变，文案改「回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复」，面板同步。REQ-17 验收场景 2/6 与绑定同步更新。4 处各先红后绿（回退源文件实测 node 14 红 + UI 3 红），时间窗口用例连跑 20 次全过，证据见 report-58.md「返工 1」。
+- `2026-12-20`：派单 63（用户 2026-12-20 原始指令「我希望我明确让你用目标模式运营的时候，你可以自己启动目标模式」）新增 REQ-18「用户明确要求时 AI 可经核实自启目标模式」与 REQ-19「插件离线期间输入的 /goal 不丢失」（后者来源加注主控线上发现的缺口）。新增 `session_goal_start` 工具（原话逐字 + 意图词 + 交互式根会话三重程序核实，任一不过拒绝且不写入）、目标文档可选 `origin/originQuote` 来源字段（旧文档按 user）、面板来源显示、启动扫描与 open.before（resume/create）的离线 /goal 有界回查补建（已有任何文档一律不复活）。同步修订 REQ-01（创建入口含 AI 自启）与 REQ-05（工具不再只有完成/取消，注入契约更新）。全部新测试先红后绿（node 红基线 20 失败 + UI 1 失败实测在案），核实用例连跑 20 次全过，证据见 report-63.md。

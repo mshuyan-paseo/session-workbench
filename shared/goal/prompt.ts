@@ -8,6 +8,19 @@ import type { GoalDoc } from "./contracts";
 
 export const SESSION_GOAL_COMPLETE_TOOL = "session_goal_complete";
 export const SESSION_GOAL_CANCEL_TOOL = "session_goal_cancel";
+export const SESSION_GOAL_START_TOOL = "session_goal_start";
+
+/**
+ * 交互式根会话始终注入的启动工具简短提示（派单 63 §2.2）：
+ * 只约束「何时调用、原话从哪来」，完整目标权威规则仍只在目标存在时注入。
+ */
+export function buildGoalStartHint(): string {
+  return [
+    "【会话目标模式 · 启动工具】",
+    `只有当用户在最新消息里明确要求以目标模式运行时才调用 \`${SESSION_GOAL_START_TOOL}\`；userQuote 必须原样摘自用户最新消息，且包含「目标模式」、/goal 或 goal mode 之一。`,
+    "插件会程序核实原话逐字匹配、意图词与根会话身份，任何不符都会拒绝且不写入；目标已存在时调用将整体替换旧目标。",
+  ].join("\n");
+}
 
 function goalBlock(text: string): string {
   return `<session-goal>\n${text}\n</session-goal>`;
