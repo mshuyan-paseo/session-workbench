@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseGoalCommand } from "../../shared/goal/parse.ts";
+import { detectGoalMarker, parseGoalCommand } from "../../shared/goal/parse.ts";
 
 test("/goal 目标文本识别（含多行与前后空白）", () => {
   assert.deepEqual(parseGoalCommand("/goal 完成统一工作台"), { kind: "set", text: "完成统一工作台" });
@@ -20,4 +20,26 @@ test("裸 /goal 与无关文本不做任何事", () => {
   assert.equal(parseGoalCommand("请帮我 /goal 一下"), null);
   assert.equal(parseGoalCommand("/goals 其他命令"), null);
   assert.equal(parseGoalCommand("普通消息"), null);
+});
+
+test("detectGoalMarker：真实正文标记返回 complete/cancelled", () => {
+  assert.equal(detectGoalMarker("工作完成 <!-- GOAL_COMPLETE -->"), "complete");
+  assert.equal(detectGoalMarker("用户已取消 <!-- GOAL_CANCELLED -->"), "cancelled");
+  assert.equal(detectGoalMarker("<!-- GOAL_COMPLETE -->\n收尾说明"), "complete");
+  assert.equal(detectGoalMarker("普通回复，没有标记"), null);
+  // 同时出现时完成优先（与引擎既有判定顺序一致）。
+  assert.equal(detectGoalMarker("<!-- GOAL_CANCELLED --> 之后 <!-- GOAL_COMPLETE -->"), "complete");
+});
+
+test("detectGoalMarker：行内代码与围栏代码块中的标记一律返回 null", () => {
+  assert.equal(detectGoalMarker("不要输出 `<!-- GOAL_COMPLETE -->`"), null);
+  assert.equal(detectGoalMarker("规则：``<!-- GOAL_CANCELLED -->`` 是取消标记"), null);
+  assert.equal(detectGoalMarker("示例：\n```\n<!-- GOAL_COMPLETE -->\n```"), null);
+  assert.equal(detectGoalMarker("示例：\n~~~\n<!-- GOAL_CANCELLED -->\n~~~"), null);
+  assert.equal(detectGoalMarker("```js\nconst marker = '<!-- GOAL_COMPLETE -->';\n```\n解释"), null);
+  assert.equal(detectGoalMarker("    <!-- GOAL_COMPLETE -->\n（缩进代码块）"), null);
+  // 代码块外的真实标记仍然有效。
+  assert.equal(detectGoalMarker("```\n<!-- GOAL_COMPLETE -->\n```\n正文 <!-- GOAL_COMPLETE -->"), "complete");
+  // 未闭合围栏不吞掉后续正文之外的内容（保守：围栏内全部视为代码）。
+  assert.equal(detectGoalMarker("```\n<!-- GOAL_COMPLETE -->"), null);
 });

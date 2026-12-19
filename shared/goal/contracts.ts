@@ -67,7 +67,7 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
  */
 export const goalControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("get") }).strict(),
-  z.object({ agentId: z.string().min(1).max(256), action: z.literal("set"), text: z.string().trim().min(1).max(8000) }).strict(),
+  z.object({ agentId: z.string().min(1).max(256), action: z.literal("set"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional() }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("update"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional() }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("delete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("complete") }).strict(),

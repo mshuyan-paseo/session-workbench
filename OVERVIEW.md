@@ -12,9 +12,9 @@
 - 删除目标：危险按钮 + 二次确认；确认后彻底退出目标模式并取消待发续跑；若会话正在运行，同步发送退出指令（告知 AI 用户已删除目标，若处于 Antigravity `/goal` 循环立即停止并输出 `<!-- GOAL_CANCELLED -->`）。
 - 删除/完成/取消/归档后胶囊立即隐藏；失败在面板内展示脱敏错误，绝不吞错。
 
-目标模式入口：原生 `/goal <目标>`（Antigravity 等支持原生 goal 的 Provider，`/goal clear` 或 `/goal cancel` 退出）；Command Center「设置会话目标」与面板编辑适用于所有 Provider（Claude/DSH 等无原生 `/goal` 的会话）。
+目标模式入口：原生 `/goal <目标>`（Antigravity 等支持原生 goal 的 Provider，`/goal clear` 或 `/goal cancel` 退出）；Command Center「设置会话目标」与面板编辑适用于所有 Provider（Claude/DSH 等无原生 `/goal` 的会话）。新建目标同样透传界面默认勾选的「保存后立即通知会话按新目标执行」开关：勾选时发送唯一 messageId 的启动通知让空闲会话立即按新目标执行，关闭则仅保存胶囊；通知发送失败按「目标已保存，但通知发送失败」明确报错。
 
-跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成），并按宿主 capabilities 附带 `session_goal_complete` / `session_goal_cancel` 工具。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）且非原生 antigravity 同段时通用续跑，原子递增续跑计数，达到上限（默认 30）自动停止。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标。所有续跑消息携带唯一 messageId（agentId+action+revision/turnId+随机后缀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
+跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成），并按宿主 capabilities 附带 `session_goal_complete` / `session_goal_cancel` 工具。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）且非原生 antigravity 同段时通用续跑，原子递增续跑计数，达到上限（默认 30）自动停止。插件一旦接管续跑即清空原生段标记，后续回合持续负责（不会因模型名再次相等而静默停跑）。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+revision/turnId+随机后缀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
 
 切号重启恢复（2026-12-20 线上实测）：`agy` 本地会话 DB 无独立 `/goal` 持久化表，原生 `/goal` Stop hook 存于进程内存，会随 `antigravity-accounts` 切号（server restart）丢失。因此同 Provider 发生切号重启/会话重开（`agent.open.before` 且目标仍 active、`reason` 为 `resume` 或 `create`）时，引擎立即清空 `nativeGoalProvider`（不再指望 agy 内存 Stop hook），由插件统一接管短延迟空闲接力检查与 `agent.turn.after` 回合续跑；重开后运行中/已有新轮排队/等待子会话或后台工作时同样保守不催促。
 
@@ -40,7 +40,7 @@
 
 - `shared/sanitize.ts`：全插件唯一日志脱敏限长入口（Bearer、URL 凭据、敏感键值、≥32 位秘密串先脱敏再限长 200 字符）。
 - `server/metadata-tx.ts`：按 agentId 串行的 MetadataTransactionManager，目标与需求共享，事务内新鲜读、只改本模块键、写回；单次失败不毒化队列。
-- 统一入口合并同名钩子（agent.open.before / turn.before / turn.after / archive.after / workspace.archive.before 各注册一次），返回完整幂等清理。
+- 统一入口合并同名钩子（agent.open.before / turn.before / turn.after / archive.after / workspace.archive.before 各注册一次），返回完整幂等清理：全部钩子解除函数（含 workspace.archive.before）纳入 cleanup，重载/停止零泄漏。
 
 ## 数据与边界
 

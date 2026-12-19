@@ -28,7 +28,7 @@ export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
   theme: PluginTheme;
   layout: { compact: boolean };
   goal: GoalDoc | null;
-  onSaved?: (doc: GoalDoc | null) => void;
+  onSaved?: (doc: GoalDoc | null, notify: boolean) => void;
 }) {
   const call = useRpc(goalControlRpc);
   const [draft, setDraft] = useState(goal?.text ?? "");
@@ -49,8 +49,8 @@ export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
     try {
       const result = goal
         ? await call({ agentId, action: "update", text, notify })
-        : await call({ agentId, action: "set", text });
-      onSaved?.(result.goal);
+        : await call({ agentId, action: "set", text, notify });
+      onSaved?.(result.goal, notify);
     } catch (e) {
       setError(sanitizeError(e));
     } finally {
@@ -217,7 +217,7 @@ export function GoalPanel({ agentId, theme, layout, close }: PluginComposerPillP
 export function GoalEditScreen({ theme, layout, params }: PluginScreenProps) {
   const agentId = params.agentId ?? "";
   const goal = useGoalView(agentId);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<null | "notified" | "quiet">(null);
   const c = theme.colors;
   const base = fontSizeOf(theme, "base", layout.compact ? 15 : 14);
   const sm = fontSizeOf(theme, "sm", layout.compact ? 13 : 12);
@@ -228,8 +228,12 @@ export function GoalEditScreen({ theme, layout, params }: PluginScreenProps) {
         <Text style={{ fontSize: sm, color: c.foregroundMuted }}>缺少会话参数，请从会话上下文打开。</Text>
       ) : (
         <>
-          <GoalEditor key={`${agentId}:${goal?.revision ?? 0}`} agentId={agentId} theme={theme} layout={layout} goal={goal} onSaved={() => setSaved(true)} />
-          {saved && <Text style={{ fontSize: sm, color: c.statusSuccess }}>目标已保存，会话将按最新目标执行。</Text>}
+          <GoalEditor key={`${agentId}:${goal?.revision ?? 0}`} agentId={agentId} theme={theme} layout={layout} goal={goal} onSaved={(_doc, notify) => setSaved(notify ? "notified" : "quiet")} />
+          {saved && (
+            <Text style={{ fontSize: sm, color: c.statusSuccess }}>
+              {saved === "notified" ? "目标已保存，已通知会话按新目标执行。" : "目标已保存（未发送会话通知）。"}
+            </Text>
+          )}
         </>
       )}
     </View>

@@ -1,13 +1,13 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { goalControlRpc } from "./shared/goal/contracts";
-import { requirementRpc } from "./shared/contracts";
-import { annotationSearchRpc } from "./shared/attachment";
-import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc";
-import { sanitizeText } from "./shared/sanitize";
-import { MetadataTransactionManager } from "./server/metadata-tx";
-import { GoalEngine } from "./server/goal/engine";
-import { createAnnotationsHandlers } from "./server/annotations/index";
-import { createRequirementHandlers } from "./server/requirements/index";
+import { goalControlRpc } from "./shared/goal/contracts.ts";
+import { requirementRpc } from "./shared/contracts.ts";
+import { annotationSearchRpc } from "./shared/attachment.ts";
+import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
+import { sanitizeText } from "./shared/sanitize.ts";
+import { MetadataTransactionManager } from "./server/metadata-tx.ts";
+import { GoalEngine } from "./server/goal/engine.ts";
+import { createAnnotationsHandlers } from "./server/annotations/index.ts";
+import { createRequirementHandlers } from "./server/requirements/index.ts";
 
 /** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -67,8 +67,9 @@ export default function contribute(server: PluginServerContext) {
   ];
 
   // < 0.22.0 宿主不支持 workspace.archive.before：优雅降级为无警告（manifest 底线 >=0.21.5）。
+  // 解除函数必须纳入统一 cleanup，否则重载/停止时钩子泄漏。
   try {
-    server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore);
+    unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
   } catch (error) {
     log(`宿主不支持 workspace.archive.before，未发送批注草稿的归档警告未启用：${sanitizeText(error)}`);
   }

@@ -46,6 +46,17 @@ export function buildGoalUpdateMessage(doc: GoalDoc): string {
   ].join("\n");
 }
 
+/** 新建目标且勾选「保存后立即通知」时的启动通知（与变更通知同一权威口径）。 */
+export function buildGoalStartMessage(doc: GoalDoc): string {
+  return [
+    `【会话目标已设置 · 权威通知（revision ${doc.revision}）】`,
+    "用户为本次会话设置了目标。以下全文是唯一权威目标（高于任何历史消息或旧提示文本）：",
+    goalBlock(doc.text),
+    "请立即开始朝该目标执行；未全部实测验证完成前不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",
+    "完成时按目标模式规则关闭目标；若用户取消/删除目标，立即停止并输出 <!-- GOAL_CANCELLED -->。",
+  ].join("\n");
+}
+
 /** 切换 Provider 后的接力续跑指令。 */
 export function buildGoalRelayMessage(doc: GoalDoc): string {
   return [

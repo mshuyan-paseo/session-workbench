@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
-  GOAL_CANCELLED_MARKER,
-  GOAL_COMPLETE_MARKER,
   GOAL_METADATA_KEY,
   goalDocSchema,
   goalVisible,
@@ -11,12 +9,13 @@ import {
   type GoalControlOutput,
   type GoalDoc,
 } from "../../shared/goal/contracts.ts";
-import { parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
+import { detectGoalMarker, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
   buildGoalModePrompt,
   buildGoalRelayMessage,
+  buildGoalStartMessage,
   buildGoalUpdateMessage,
 } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
@@ -49,6 +48,9 @@ export interface GoalAgentSnapshot {
   metadata?: Readonly<Record<string, unknown>> | null;
   backgroundWork?: { count: number } | null;
   nextTurnPending?: boolean;
+  /** 等待子会话回调数（含跨主机远程子会话）；等待时 status 仍可为 idle（0.22.0 agent-projections 契约）。 */
+  waitingOn?: number;
+  localWaitingOn?: number;
 }
 
 export interface GoalTimelineEntry {
@@ -209,6 +211,15 @@ export class GoalEngine {
       });
       this.reopened.delete(agentId);
       this.cancelRelay(agentId);
+      // 界面默认勾选「保存后立即通知会话按新目标执行」：notify === true 时发送启动通知，
+      // 让空闲会话的新建目标立即生效；缺省/false 仅保存胶囊。发送失败与 update 同语义。
+      if (input.notify === true) {
+        try {
+          await this.sendGoal(agentId, buildGoalStartMessage(doc), "goal-set", String(doc.revision));
+        } catch (error) {
+          throw new Error(`目标已保存，但通知发送失败：${sanitizeText(error)}`);
+        }
+      }
       return { goal: doc };
     }
 
@@ -331,16 +342,18 @@ export class GoalEngine {
         const snapshot = await this.api().agents.ref(agentId).refresh();
         await this.applyCommand(agentId, command, event.agent.provider, snapshot?.agent?.model ?? null);
       }
-      // 完成/取消标记：立即关闭目标并隐藏胶囊。
+      // 完成/取消标记：仅在非代码正文中识别（代码块/行内代码引用不误关闭），
+      // 命中立即关闭目标并隐藏胶囊。
       const assistantText = entries
         .filter(entry => entry.item?.type === "assistant_message" && typeof entry.item.text === "string")
         .map(entry => entry.item!.text as string)
         .join("\n");
-      if (GOAL_COMPLETE_MARKER.test(assistantText)) {
+      const marker = detectGoalMarker(assistantText);
+      if (marker === "complete") {
         await this.closeGoal(agentId, "completed");
         return;
       }
-      if (GOAL_CANCELLED_MARKER.test(assistantText)) {
+      if (marker === "cancelled") {
         await this.closeGoal(agentId, "cancelled");
         return;
       }
@@ -428,6 +441,9 @@ export class GoalEngine {
 
   /** 是否存在活跃子会话或后台工作（保守判定：读不全/读失败一律视为有，绝不催促）。 */
   private async hasActiveWork(agentId: string, snapshot: GoalAgentSnapshot): Promise<boolean> {
+    // 真实 Paseo 0.22.0 agent-projections：等待远程（或本机）子会话回调时 status 仍 idle、
+    // backgroundWork 为空、本机 agents.list 查不到远程子会话；waitingOn/localWaitingOn 才是权威。
+    if ((snapshot.waitingOn ?? 0) > 0 || (snapshot.localWaitingOn ?? 0) > 0) return true;
     if ((snapshot.backgroundWork?.count ?? 0) > 0) return true;
     try {
       const result = await this.api().agents.list({
@@ -499,6 +515,9 @@ export class GoalEngine {
             lastContinuedTurnId: turnId,
             lastActiveProvider: provider,
             lastActiveModel: snap.model,
+            // 插件一旦接管续跑即持续负责该目标后续回合：清空原生段，
+            // 否则下一回合模型名相等时会命中“原生同段”条件而静默停跑。
+            nativeGoalProvider: null,
             updatedAt: this.clock.now(),
           },
         });

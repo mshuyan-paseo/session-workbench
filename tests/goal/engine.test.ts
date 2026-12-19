@@ -50,6 +50,8 @@ interface FakeAgent {
   metadata: Record<string, unknown>;
   backgroundWork?: { count: number };
   nextTurnPending?: boolean;
+  waitingOn?: number;
+  localWaitingOn?: number;
 }
 
 function createFakePaseo() {
@@ -572,4 +574,94 @@ test("目标工具：session_goal_complete / session_goal_cancel 经引擎关闭
   const cancelled = await cancel.execute({}, context) as any;
   assert.equal(cancelled.structuredContent.ok, true);
   assert.equal(f.goal("a")!.status, "cancelled");
+});
+
+// ---- 第 2 轮验收返工回归（Dimension 0 真实宿主契约偏差） ----
+
+test("跨主机子会话等待：waitingOn/localWaitingOn 优先于 idle 判定，不接力不续跑", async () => {
+  const f = setup();
+  // 真实 Paseo 0.22.0 agent-projections：等待远程子会话回调时 status 仍 idle、
+  // backgroundWork 为空、本机 agents.list 查不到远程子会话，权威字段是 waitingOn。
+  f.seed("a", { provider: "antigravity", waitingOn: 2 });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 跨主机目标");
+  f.agents.get("a")!.backgroundWork = { count: 0 };
+  f.engine.onOpenBefore(f.openRequest("a", "claude"));
+  f.clock.advance(1500);
+  await flush();
+  assert.equal(f.sends.length, 0, "waitingOn>0 不接力");
+  await f.turnAfter("a", "claude", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 0, "waitingOn>0 不续跑");
+  // localWaitingOn 同样权威。
+  f.agents.get("a")!.waitingOn = 0;
+  f.agents.get("a")!.localWaitingOn = 1;
+  await f.turnAfter("a", "claude", "t3", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 0, "localWaitingOn>0 不续跑");
+  // 等待清零后恢复正常续跑。
+  f.agents.get("a")!.localWaitingOn = 0;
+  await f.turnAfter("a", "claude", "t4", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1, "等待清零后恢复续跑");
+});
+
+test("切模型续跑：插件接管后连续多回合持续续跑并清空原生段", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 切模型目标");
+  // 同 Provider 切模型（未重开）：turn-2 因模型不同触发续跑。
+  f.agents.get("a")!.model = "gemini-4";
+  await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1, "turn-2 切模型续跑");
+  assert.equal(f.goal("a")!.nativeGoalProvider, null, "插件一旦接管续跑即清空原生段");
+  // turn-3：模型已相等，若保留原生段会静默停跑。
+  await f.turnAfter("a", "antigravity", "t3", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 2, "turn-3 必须继续续跑，不得静默停跑");
+  assert.equal(f.goal("a")!.continuationCount, 2);
+});
+
+test("代码块/行内代码中的标记不误关闭目标；真实正文标记正常关闭", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" }, "规则解释：不要随意输出 `<!-- GOAL_COMPLETE -->` 标记");
+  await flush();
+  assert.equal(f.goal("a")!.active, true, "行内代码引用不关闭目标");
+  await f.turnAfter("a", "claude", "t2", { kind: "completed" }, "示例：\n```\n<!-- GOAL_COMPLETE -->\n<!-- GOAL_CANCELLED -->\n```\n解释结束");
+  await flush();
+  assert.equal(f.goal("a")!.active, true, "围栏代码块引用不关闭目标");
+  await f.turnAfter("a", "claude", "t3", { kind: "completed" }, "全部工作完成 <!-- GOAL_COMPLETE -->");
+  await flush();
+  assert.equal(f.goal("a")!.status, "completed", "真实正文标记正常关闭");
+});
+
+test("set 通知：notify:true 发唯一 messageId 启动通知；缺省/false 仅保存", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "新目标" });
+  assert.equal(f.sends.length, 0, "缺省 notify 仅保存");
+  await f.engine.control({ agentId: "a", action: "set", text: "新目标2", notify: false });
+  assert.equal(f.sends.length, 0, "notify:false 仅保存");
+  await f.engine.control({ agentId: "a", action: "set", text: "新目标3", notify: true });
+  assert.equal(f.sends.length, 1, "notify:true 发送启动通知");
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-set:a:3:n\d+$/);
+  assert.ok(f.sends[0]!.text.includes("新目标3"));
+  assert.equal(f.sends[0]!.activeTurnBehavior, "steer");
+});
+
+test("set 通知发送失败：目标已保存并明确报错（与 update 同语义）", async () => {
+  const f = setup();
+  f.seed("a");
+  const originalRef = f.api.agents.ref.bind(f.api.agents);
+  f.api.agents.ref = (id: string) => {
+    const handle = originalRef(id);
+    return { ...handle, send: async () => { throw new Error("宿主暂时不可用"); } };
+  };
+  await assert.rejects(
+    f.engine.control({ agentId: "a", action: "set", text: "目标", notify: true }),
+    /目标已保存，但通知发送失败/,
+  );
+  assert.equal(f.goal("a")!.text, "目标", "目标本体已保存");
 });

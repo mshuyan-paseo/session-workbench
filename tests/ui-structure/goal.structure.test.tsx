@@ -320,7 +320,7 @@ test("GoalPanel 结构卫生：查看/编辑/确认删除 × wide/compact 全状
   }
 });
 
-test("GoalEditScreen：无目标时创建（RPC set）；保存成功提示；缺会话参数明确提示", async () => {
+test("GoalEditScreen：无目标时创建（RPC set 透传默认 notify:true）；保存成功按通知与否准确表述", async () => {
   setGoalSnapshot("agent-a", null);
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
     if (input?.action === "set") {
@@ -337,9 +337,23 @@ test("GoalEditScreen：无目标时创建（RPC set）；保存成功提示；�
   await pressByLabel(renderer, "保存会话目标");
   const call = harness.rpcCalls.find((c) => c.input?.action === "set");
   expect(call?.input.text).toBe("经 Command Center 设置的目标");
-  expect(textsOf(renderer.toJSON()).join(" ")).toContain("目标已保存");
+  expect(call?.input.notify).toBe(true); // 界面默认勾选的通知开关必须透传
+  expect(textsOf(renderer.toJSON()).join(" ")).toContain("目标已保存，已通知会话按新目标执行");
   assertNoNestedButtons(renderer.toJSON());
   await unmountStructure(renderer);
+
+  // 关闭通知开关：set 携带 notify:false，文案如实说明未通知。
+  setGoalSnapshot("agent-a", null);
+  const quiet = await renderStructure(h(GoalEditScreen, { theme, layout: wide, params: { agentId: "agent-a" }, openScreen: () => {}, host: { id: "h", label: "H" } } as any));
+  const toggle = quiet.root.findAll((n: any) => n.props?.accessibilityRole === "switch")[0]!;
+  await act(async () => { toggle.props.onPress(); });
+  const quietInput = quiet.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  await act(async () => { quietInput.props.onChangeText("静默创建的目标"); });
+  await pressByLabel(quiet, "保存会话目标");
+  const quietCall = harness.rpcCalls.filter((c) => c.input?.action === "set").at(-1);
+  expect(quietCall?.input.notify).toBe(false);
+  expect(textsOf(quiet.toJSON()).join(" ")).toContain("目标已保存（未发送会话通知）");
+  await unmountStructure(quiet);
 
   const missing = await renderStructure(h(GoalEditScreen, { theme, layout: wide, params: {}, openScreen: () => {}, host: { id: "h", label: "H" } } as any));
   expect(textsOf(missing.toJSON()).join(" ")).toContain("缺少会话参数");
