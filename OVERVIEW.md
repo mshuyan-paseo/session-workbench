@@ -16,6 +16,8 @@
 
 跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成），并按宿主 capabilities 附带 `session_goal_complete` / `session_goal_cancel` 工具。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）且非原生 antigravity 同段时通用续跑，原子递增续跑计数，达到上限（默认 30）自动停止。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标。所有续跑消息携带唯一 messageId（agentId+action+revision/turnId+随机后缀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
 
+切号重启恢复（2026-12-20 线上实测）：`agy` 本地会话 DB 无独立 `/goal` 持久化表，原生 `/goal` Stop hook 存于进程内存，会随 `antigravity-accounts` 切号（server restart）丢失。因此同 Provider 发生切号重启/会话重开（`agent.open.before` 且目标仍 active、`reason` 为 `resume` 或 `create`）时，引擎立即清空 `nativeGoalProvider`（不再指望 agy 内存 Stop hook），由插件统一接管短延迟空闲接力检查与 `agent.turn.after` 回合续跑；重开后运行中/已有新轮排队/等待子会话或后台工作时同样保守不催促。
+
 ## 需求清单（完整继承 requirement-checklist）
 
 交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容；后台/子会话/非交互不注入，尊重宿主工具策略）。用户陆续提出的需求自动归集、按 R1..Rn 编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），整批校验一次写入，防止长会话遗漏与前后矛盾。

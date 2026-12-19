@@ -31,6 +31,9 @@ import { createGoalTools } from "./tools.ts";
  *   - agent.open.before 向交互根会话注入目标模式权威规则与完成/取消工具；
  *   - Provider 切换后短延迟检查空闲并接力续跑；同 Provider 切模型/非原生
  *     Provider 的回合完成后通用续跑；原生 antigravity 同段不与其 Stop hook 抢跑；
+ *   - 切号重启/会话重开（同 Provider agent.open.before reason resume/create）：
+ *     agy 原生 /goal Stop hook 随重启丢失（本地会话 DB 无独立持久化），立即清空
+ *     nativeGoalProvider，由插件接管接力与回合续跑（2026-12-20 线上实测）；
  *   - 等待活跃子会话/后台工作时绝不续跑；canceled/failed 回合绝不续跑；
  *   - 达到 maxContinuations 自动停止续跑；
  *   - 所有 send 携带唯一 messageId（agentId + action + revision/turnId + 随机后缀），
@@ -362,7 +365,12 @@ export class GoalEngine {
     this.reopened.add(request.agentId);
 
     const providerChanged = goal.lastActiveProvider !== null && request.provider !== goal.lastActiveProvider;
-    if (providerChanged) {
+    // 切号重启/会话重开（2026-12-20 线上实测）：agy 本地会话 DB 无独立 /goal 持久化表，
+    // 原生 /goal Stop hook 存于进程内存，随 antigravity-accounts 切号 server restart 丢失。
+    // 同 Provider 的 resume/create 重开与真实 Provider 切换一样：立即清空 nativeGoalProvider，
+    // 由插件接管短延迟空闲接力检查与 agent.turn.after 回合续跑。
+    const reopenedSession = request.reason === "resume" || request.reason === "create";
+    if (providerChanged || reopenedSession) {
       // 钩子内绝不 await 对正在打开的代理的写入（会等待 open 完成而超时）：
       // 记录待接力状态异步落盘，失败只记脱敏日志。
       this.track(this.options.tx.run(request.agentId, async tx => {
@@ -372,7 +380,7 @@ export class GoalEngine {
           [GOAL_METADATA_KEY]: {
             ...fresh,
             lastActiveProvider: request.provider,
-            nativeGoalProvider: fresh.nativeGoalProvider === request.provider ? fresh.nativeGoalProvider : null,
+            nativeGoalProvider: null,
             updatedAt: this.clock.now(),
           },
         });

@@ -20,19 +20,22 @@
   - `tests/goal/engine.test.ts` :: `complete/cancel 关闭目标并隐藏胶囊`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel`
 
-### REQ-02：切换 Provider 或模型后目标模式持续执行
+### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
 - 状态：`active`
-- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` 第 3/§1 节）
-- 原始需求：只要目标仍存在，切换 Provider 或切换模型后会话继续以目标模式执行：新 Provider 自动承接最新权威目标；空闲时自动接力续跑，不需要用户重新下达目标。
+- 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 3/§1 节；2026-12-20 用户增补切号重启续跑，线上实测 antigravity-accounts 切号 server restart 后 agy 原生 /goal Stop hook 丢失）
+- 原始需求：只要目标仍存在，切换 Provider、切换模型、或切号重启/会话重开恢复后，会话继续以目标模式执行：新 Provider 自动承接最新权威目标；空闲时自动接力续跑，不需要用户重新下达目标；等待子会话/后台任务时不误催。
 - 验收场景与真实宿主契约：
-  1. `agent.open.before` 检测 `request.provider !== goal.lastActiveProvider` 的真实切换：记录待接力状态（钩子内不 await 对正在打开代理的写入）、切离原生 provider 时清空 `nativeGoalProvider`，短延迟（默认 1500ms，可注入时钟）后经 `refresh()` 确认会话 `idle`、目标仍 active、无等待工作才发送唯一 `messageId` 的接力指令并原子递增 `continuationCount`。
-  2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或非 antigravity Provider 回合完成后通用续跑；原生 antigravity `/goal` 同段（Provider/模型未变且未重开）不与 agy Stop hook 抢跑，重开后插件接管。
+  1. `agent.open.before` 检测 `request.provider !== goal.lastActiveProvider` 的真实切换：记录待接力状态（钩子内不 await 对正在打开代理的写入）、清空 `nativeGoalProvider`，短延迟（默认 1500ms，可注入时钟）后经 `refresh()` 确认会话 `idle`、目标仍 active、无等待工作才发送唯一 `messageId` 的接力指令并原子递增 `continuationCount`。
+  2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或非 antigravity Provider 回合完成后通用续跑；原生 antigravity `/goal` 同段（Provider/模型未变且未重开）不与 agy Stop hook 抢跑。
+  3. 切号重启/会话重开（同 Provider `agent.open.before` 且目标仍 active、`reason === "resume" | "create"`）：agy 本地会话 DB 无独立 /goal 持久化、原生 Stop hook 随重启丢失，引擎立即清空 `nativeGoalProvider`，由插件接管短延迟空闲接力与 `agent.turn.after` 续跑；重开后运行中/新轮排队/等待工作时保守不催促。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `切换 Provider：记录接力状态`
   - `tests/goal/engine.test.ts` :: `同 Provider 切模型`
   - `tests/goal/engine.test.ts` :: `非 antigravity Provider 回合完成`
   - `tests/goal/engine.test.ts` :: `原生 antigravity 同段不抢跑`
+  - `tests/goal/engine.test.ts` :: `切号重开：同 Provider resume 立即清空原生段并自动接力续跑`
+  - `tests/goal/engine.test.ts` :: `切号重开：reason create 同样清空原生段并接管`
 
 ### REQ-03：续跑不误催、不盲续、有上限
 - 状态：`active`
@@ -244,3 +247,4 @@
 
 - `2026-12-20`：首版档案。REQ-01..05/08/13/14/15/16 依据用户 2026-12-19 批准的 dispatch-52（3 合 1 整合）；REQ-06/07/09/10/11/12 无损继承 requirement-checklist 与 chat-annotations 原始需求（历史提交与文档还原，待用户核对），来源已逐条注明。绑定测试随本次实现一并落库。
 - `2026-12-20`：吸纳并行审计成果（`artifacts/goal-zero/r1-audit-G3.md` chat-annotations 部分、`r1-audit-G4.md` requirement-checklist 部分）：G3-08（manifest 过度声称公开 API）→ OVERVIEW 明确披露手机端原生选区菜单为带降级的已批准私有面例外，manifest 描述不再声称全公开 API；G4-04（文档版本滞后）→ OVERVIEW 头部版本 0.1.0 与 package.json/清单一致、SDK 叙述 0.22.0 与 pin 一致；G3-01 同类（void 异步逃逸 unhandledRejection）→ 目标引擎 track/catch、批注清扫 catch、迁移 catch 全覆盖并有 process 级零 unhandledRejection 回归（REQ-16）；G4-05 同类（日志无限长）→ 全日志经 sanitize 限长 200（REQ-15）；G4-06 同类（自由文本无上限）→ 目标文本 max 8000、需求字段继承既有 max；G4-07 同类（硬编码字号）→ 目标面板全部字号经 fontSizeOf 数值回退。
+- `2026-12-20`：R20 增补（用户同日指令，线上实测依据）：① G3-08 措辞一次写准——`paseo-plugin.json` description 与 OVERVIEW 如实写明「桌面端基于公开插件 API；手机端原生选区菜单为带降级的批准私有面例外，其余能力均走公开 API」（REQ-09/10 披露口径）；② REQ-02 扩展切号重启恢复：同 Provider `agent.open.before` reason resume/create 且目标仍 active 时立即清空 nativeGoalProvider，插件接管短延迟空闲接力与回合续跑（agy 本地会话 DB 无独立 /goal 持久化、Stop hook 随切号重启丢失），新增红绿回归 `切号重开：同 Provider resume…`（先红后绿实测）与 `切号重开：reason create…`；③ 按 requirements-spec 完成 Dimension 0 逐条宿主契约与替身忠实度核验，结果记入 report-52.md。

@@ -421,6 +421,55 @@ test("原生 antigravity 同段不抢跑；重开后插件接管", async () => {
   assert.equal(f.sends.length, 1);
 });
 
+test("切号重开：同 Provider resume 立即清空原生段并自动接力续跑（2026-12-20 线上实测回归）", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 切号后仍要完成的目标");
+  assert.equal(f.goal("a")!.nativeGoalProvider, "antigravity");
+  // 模拟 antigravity-accounts 切号 server restart：agy 本地会话 DB 无独立 /goal 持久化，
+  // 原生 Stop hook 随重启丢失；同 Provider、reason resume 重开，目标仍 active。
+  const result = f.engine.onOpenBefore(f.openRequest("a", "antigravity", { reason: "resume" }))!;
+  assert.ok(result.appendSystemPrompt!.join("\n").includes("切号后仍要完成的目标"));
+  await flush();
+  assert.equal(f.goal("a")!.nativeGoalProvider, null, "重开立即清空原生段，不再指望 agy 内存 Stop hook");
+  assert.equal(f.goal("a")!.active, true);
+  assert.equal(f.sends.length, 0, "短延迟未到不发送");
+  f.clock.advance(1500);
+  await flush();
+  assert.equal(f.sends.length, 1, "插件接管空闲接力续跑");
+  assert.ok(f.sends[0]!.text.includes("切号后仍要完成的目标"));
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-relay:a:1:n\d+$/);
+  assert.equal(f.goal("a")!.continuationCount, 1);
+  // 原生同段跳过不再适用：后续回合续跑同样由插件接管。
+  await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.goal("a")!.continuationCount, 2);
+});
+
+test("切号重开：reason create 同样清空原生段并接管；运行中重开不催促", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  f.engine.onOpenBefore(f.openRequest("a", "antigravity", { reason: "create" }));
+  await flush();
+  assert.equal(f.goal("a")!.nativeGoalProvider, null);
+  f.clock.advance(1500);
+  await flush();
+  assert.equal(f.sends.length, 1);
+
+  // 重开后用户已附带新 prompt 开新轮（running）：接力保守跳过。
+  const f2 = setup();
+  f2.seed("a", { provider: "antigravity", status: "running" });
+  await f2.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  f2.engine.onOpenBefore(f2.openRequest("a", "antigravity", { reason: "resume" }));
+  await flush();
+  assert.equal(f2.goal("a")!.nativeGoalProvider, null, "运行中重开也立即清空原生段");
+  f2.clock.advance(1500);
+  await flush();
+  assert.equal(f2.sends.length, 0, "运行中不催促");
+});
+
 test("达到 maxContinuations 自动停止续跑", async () => {
   const f = setup();
   f.seed("a");
