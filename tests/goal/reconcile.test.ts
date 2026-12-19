@@ -235,7 +235,7 @@ test("reconcile 手动 Stop：user_stopped 不自动恢复；resume 后恢复", 
   f.clock.advance(600_000);
   await flush();
   assert.equal(f.sends.length, 0, "用户停止后绝不自动恢复");
-  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "user_stopped" });
+  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "user_stopped", recheckAt: null });
   // 手动 resume 恢复。
   const resumed = await f.engine.control({ agentId: "a", action: "resume" });
   await flush();
@@ -322,7 +322,7 @@ test("reconcile 确认窗口内无回合开始：转 relay_missed 并有界重�
   f.clock.advance(30_000);
   await flush();
   assert.equal(f.goal("a")!.loop?.reason, "relay_missed");
-  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "relay_missed" });
+  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "relay_missed", recheckAt: null });
 });
 
 // ---- 测试项 9：error / closed ----
@@ -333,7 +333,7 @@ test("reconcile 会话 error：stalled agent_error 有界重试", async () => {
   await f.engine.startupScan();
   await flush();
   assert.equal(f.goal("a")!.loop?.reason, "agent_error");
-  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "agent_error" });
+  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "agent_error", recheckAt: null });
 });
 
 test("reconcile 会话 closed：stalled agent_closed，发送续跑消息重开", async () => {

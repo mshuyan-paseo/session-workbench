@@ -8,15 +8,23 @@ import { goalVisible, type GoalDoc, type GoalStopReason } from "./contracts.ts";
  *
  * 实时快照字段以 Paseo 0.22.0 真实契约为准：
  *   - 服务端 refresh() 返回全量 AgentSnapshotPayload（status/nextTurnPending/waitingOn/
- *     localWaitingOn/backgroundWork 齐全）；
+ *     localWaitingOn/backgroundWork 齐全），行为不变；
  *   - 客户端 useAgent 只投影 status/backgroundWork（contracts.d.ts:81-110），waitingOn 等
- *     由官方 agents.list({subscribe}) 观察补齐；拿不到时按可选缺省降级（见 report-58 §一）。
+ *     由官方 agents.list({subscribe}) 观察补齐。
+ *
+ * 返工 1（派单 58-rework-1）：
+ *   - §1 返回 recheckAt（resuming 时为 loop.since + windowMs，否则 null），客户端 hook 据此
+ *     设定时器到点重渲染，窗口到期不再停留在「接力中」。
+ *   - §3 区分「字段已知」与「字段未知」（undefined = 未知，绝不当成 0）：空闲 + backgroundWork
+ *     已知为 0 + 等待字段未知时，若持久化 loop.state === "waiting" 显示蓝色（服务端用全量快照
+ *     且每次状态变化重写该记录）；否则按现有规则红/黄。任何情况都不得显示绿色。
  */
 
 export interface GoalLiveSnapshot {
   /** 宿主原生状态枚举：initializing | idle | running | error | closed。 */
   status: string;
   nextTurnPending?: boolean;
+  /** undefined 表示「未知」（观察降级/快照未到达），绝不等同于 0。 */
   waitingOn?: number;
   localWaitingOn?: number;
   backgroundWork?: { count: number } | null;
@@ -28,6 +36,8 @@ export interface GoalRuntime {
   state: GoalRuntimeState;
   /** 红色时解释停下的原因；其余状态为 null。 */
   reason: GoalStopReason | null;
+  /** 下一次需要重新评估的时刻（resuming 窗口到期）；无需重评估为 null。客户端据此设定时器。 */
+  recheckAt: number | null;
 }
 
 /** 接力确认窗口（默认 30 秒，可配置、可注入时钟）。 */
@@ -47,26 +57,32 @@ export function deriveGoalRuntime(
 
   // 绿色·运行中：实时快照证明在跑（running 或已有新轮排队）。
   if (live.status === "running" || live.nextTurnPending === true) {
-    return { state: "running", reason: null };
+    return { state: "running", reason: null, recheckAt: null };
   }
 
-  // 蓝色·等待中：实时快照空闲，但有等待工作（子会话回调/后台工作）。
-  if (
-    live.status === "idle" &&
-    ((live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || (live.backgroundWork?.count ?? 0) > 0)
-  ) {
-    return { state: "waiting", reason: null };
+  const loop = doc.loop;
+  const waitingKnown = live.waitingOn !== undefined || live.localWaitingOn !== undefined;
+  const waitingPositive = (live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0;
+  const bgCount = live.backgroundWork?.count;
+
+  // 蓝色·等待中：实时快照空闲，且实时证明有等待工作（已知等待计数 > 0 或后台工作 > 0）。
+  if (live.status === "idle" && (waitingPositive || (bgCount ?? 0) > 0)) {
+    return { state: "waiting", reason: null, recheckAt: null };
+  }
+
+  // 蓝色·等待中（降级保真，返工 1 §3）：空闲 + backgroundWork 已知为 0 + 等待字段未知，
+  // 持久化记录为 waiting（服务端全量快照判定且每次状态变化重写）→ 蓝色。绝不显示绿色。
+  if (live.status === "idle" && !waitingKnown && bgCount === 0 && loop?.state === "waiting") {
+    return { state: "waiting", reason: null, recheckAt: null };
   }
 
   // 实时 error / closed：红色，原因取实时状态。
-  if (live.status === "error") return { state: "stalled", reason: "agent_error" };
-  if (live.status === "closed") return { state: "stalled", reason: "agent_closed" };
+  if (live.status === "error") return { state: "stalled", reason: "agent_error", recheckAt: null };
+  if (live.status === "closed") return { state: "stalled", reason: "agent_closed", recheckAt: null };
 
-  const loop = doc.loop;
-
-  // 黄色·接力中：持久化 resuming 且仍在确认窗口内。
+  // 黄色·接力中：持久化 resuming 且仍在确认窗口内；返回窗口到期时刻供客户端定时重评估。
   if (loop?.state === "resuming" && now - loop.since < windowMs) {
-    return { state: "resuming", reason: null };
+    return { state: "resuming", reason: null, recheckAt: loop.since + windowMs };
   }
 
   // 红色·未在目标模式运行：其余所有情况。原因取持久化记录；记录说在跑而实时不支持时
@@ -75,7 +91,7 @@ export function deriveGoalRuntime(
   if (loop?.state === "stalled" && loop.reason) reason = loop.reason;
   else if (loop?.state === "resuming" || loop?.state === "running") reason = "relay_missed";
   else reason = "unknown";
-  return { state: "stalled", reason };
+  return { state: "stalled", reason, recheckAt: null };
 }
 
 /** 胶囊状态文案（极简，派单 58 §3.3 示例口径）。 */
@@ -88,7 +104,9 @@ export const GOAL_RUNTIME_LABEL: Record<GoalRuntimeState, string> = {
 
 /** 红色原因的直白中文解释（面板展示）。 */
 export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
-  user_stopped: "你手动停止了会话",
+  // 返工 1 §4：插件区分不了手动停止与切号/重启取消（reason 依 provider），文案如实涵盖两者；
+  // 原因码保持 user_stopped 兼容已持久化文档，恢复语义不变。
+  user_stopped: "回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复",
   turn_failed: "回合失败，自动重试已用尽",
   max_continuations: "续跑次数已到上限",
   send_failed: "续跑消息发送失败",

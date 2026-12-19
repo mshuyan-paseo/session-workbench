@@ -8,7 +8,11 @@ import type { PluginPaseoApi } from "@getpaseo/plugin/client";
  * 观察的 agent_update upsert（全量 AgentSnapshotPayload）实时补齐这三字段，喂给与服务端
  * 同一个 deriveGoalRuntime。绿色/蓝色仍只由实时快照证明，铁律不破。
  *
- * 观察不可用（旧宿主/注入失败）时静默降级：get 返回 null，胶囊蓝色只能由 backgroundWork 证明。
+ * 返工 1 §2：标准外部 store —— subscribe(listener) + getSnapshot(agentId)，同一 agentId
+ * 值未变化时返回同一引用；客户端经 useSyncExternalStore 读取，store 更新即通知 React，
+ * 不再依赖碰巧的 useAgent 重渲染。只在值真正变化时通知订阅者。
+ *
+ * 观察不可用（旧宿主/注入失败）时静默降级：getSnapshot 返回 null，胶囊按等待字段未知规则处理。
  * 每个 contribute 实例一个 store（桌面同窗多宿主隔离），cleanup 释放观察。
  */
 
@@ -19,10 +23,22 @@ export interface GoalLiveFields {
 }
 
 export interface GoalLiveStore {
+  /** 兼容旧读法（等价 getSnapshot）。 */
   get(agentId: string): GoalLiveFields | null;
+  getSnapshot(agentId: string): GoalLiveFields | null;
+  subscribe(listener: () => void): () => void;
   start(): Promise<void>;
   stop(): void;
 }
+
+/** store 缺省时的空外部 store（订阅无操作、快照恒 null），保证 hook 顺序稳定。 */
+export const EMPTY_GOAL_LIVE_STORE: GoalLiveStore = {
+  get: () => null,
+  getSnapshot: () => null,
+  subscribe: () => () => {},
+  start: async () => {},
+  stop: () => {},
+};
 
 interface AgentUpdatePayload {
   kind: "upsert" | "remove";
@@ -30,26 +46,47 @@ interface AgentUpdatePayload {
   agentId?: string;
 }
 
+function sameFields(a: GoalLiveFields | null, b: GoalLiveFields | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.waitingOn === b.waitingOn && a.localWaitingOn === b.localWaitingOn && a.nextTurnPending === b.nextTurnPending;
+}
+
 export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): GoalLiveStore {
   const fields = new Map<string, GoalLiveFields>();
+  const listeners = new Set<() => void>();
   let unsub: (() => void) | null = null;
   let release: (() => Promise<void>) | null = null;
   let started = false;
   let stopped = false;
 
+  const notify = () => { for (const listener of [...listeners]) listener(); };
+
   const apply = (payload: AgentUpdatePayload) => {
-    if (payload.kind === "remove") { if (payload.agentId) fields.delete(payload.agentId); return; }
+    if (payload.kind === "remove") {
+      if (payload.agentId && fields.delete(payload.agentId)) notify();
+      return;
+    }
     const agent = payload.agent;
     if (!agent?.id) return;
-    fields.set(agent.id, {
+    const next: GoalLiveFields = {
       waitingOn: agent.waitingOn,
       localWaitingOn: agent.localWaitingOn,
       nextTurnPending: agent.nextTurnPending,
-    });
+    };
+    const prev = fields.get(agent.id) ?? null;
+    if (sameFields(prev, next)) return; // 值未变化：保持同一引用，不通知。
+    fields.set(agent.id, next);
+    notify();
   };
 
   return {
     get(agentId) { return fields.get(agentId) ?? null; },
+    getSnapshot(agentId) { return fields.get(agentId) ?? null; },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     async start() {
       if (started || stopped || !paseo) return;
       started = true;
@@ -67,7 +104,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): G
           update: (message: any) => { if (message?.type === "agent_update") apply(message.payload); },
         });
       } catch {
-        // 观察不可用：静默降级（get 返回 null），绝不编造字段。
+        // 观察不可用：静默降级（getSnapshot 返回 null），绝不编造字段。
       }
     },
     stop() {
@@ -77,6 +114,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): G
       void release?.().catch(() => {});
       release = null;
       fields.clear();
+      listeners.clear();
     },
   };
 }

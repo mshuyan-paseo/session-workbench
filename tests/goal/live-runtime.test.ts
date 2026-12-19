@@ -61,3 +61,44 @@ test("live store 降级：paseo 缺省或 list 失败时 get 返回 null，绝�
   await broken.start();
   assert.equal(broken.get("a"), null);
 });
+
+// ---- 返工 1 §2：标准外部 store（subscribe + 稳定引用 getSnapshot） ----
+test("返工1 §2：值变化通知订阅者；值未变化不通知且 getSnapshot 引用稳定", async () => {
+  const paseo = fakePaseo([{ agent: { id: "a", waitingOn: 2, localWaitingOn: 0, nextTurnPending: false } }]);
+  const store = createGoalLiveStore(paseo);
+  let notifications = 0;
+  const unsub = store.subscribe(() => { notifications++; });
+  await store.start();
+  assert.equal(notifications, 1, "首次播种通知");
+  const snap1 = store.getSnapshot("a");
+  // 相同值再次 upsert：不通知、引用不变。
+  paseo.observers[0].update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "a", waitingOn: 2, localWaitingOn: 0, nextTurnPending: false } } });
+  assert.equal(notifications, 1, "值未变化不通知");
+  assert.equal(store.getSnapshot("a"), snap1, "引用稳定");
+  // 值变化：通知、引用更新。
+  paseo.observers[0].update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "a", waitingOn: 0, localWaitingOn: 0, nextTurnPending: false } } });
+  assert.equal(notifications, 2, "值变化通知");
+  assert.notEqual(store.getSnapshot("a"), snap1);
+  assert.equal(store.getSnapshot("a")!.waitingOn, 0);
+  // 其他 agentId 变化也通知（全局监听），但本 agentId 引用不变（React 按快照 bail-out）。
+  paseo.observers[0].update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "b", waitingOn: 1 } } });
+  assert.equal(notifications, 3);
+  assert.equal(store.getSnapshot("a"), store.getSnapshot("a"));
+  unsub();
+  paseo.observers[0].update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "a", waitingOn: 9 } } });
+  assert.equal(notifications, 3, "退订后不再通知");
+  store.stop();
+});
+
+test("返工1 §2：remove 通知；getSnapshot 缺省恒 null（稳定）", async () => {
+  const paseo = fakePaseo([{ agent: { id: "a", waitingOn: 1 } }]);
+  const store = createGoalLiveStore(paseo);
+  let notifications = 0;
+  store.subscribe(() => { notifications++; });
+  await store.start();
+  assert.equal(store.getSnapshot("missing"), null);
+  paseo.observers[0].update({ type: "agent_update", payload: { kind: "remove", agentId: "a" } });
+  assert.equal(notifications, 2);
+  assert.equal(store.getSnapshot("a"), null);
+  store.stop();
+});

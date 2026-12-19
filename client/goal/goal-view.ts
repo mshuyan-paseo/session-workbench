@@ -1,7 +1,8 @@
+import { useEffect, useReducer, useSyncExternalStore } from "react";
 import { useAgent } from "@getpaseo/plugin/client";
 import { GOAL_METADATA_KEY, goalDocSchema, type GoalDoc } from "../../shared/goal/contracts";
 import { deriveGoalRuntime, GOAL_RUNTIME_LABEL, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
-import type { GoalLiveStore } from "./live-runtime";
+import { EMPTY_GOAL_LIVE_STORE, type GoalLiveStore } from "./live-runtime";
 
 /**
  * 目标视图的官方原生响应式读取：useAgent 选择器只取代理 metadata，
@@ -38,16 +39,28 @@ export function useGoalView(agentId: string): GoalDoc | null {
 export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): GoalRuntime | null {
   const goal = useGoalView(agentId);
   const snapshot = useAgent(agentId, agent => agent);
-  if (!goal || !snapshot) return null;
-  const extra = store?.get(agentId) ?? null;
-  const live: GoalLiveSnapshot = {
+  // 返工 1 §2：经 useSyncExternalStore 响应式读取实时补充字段（store 更新即重渲染，
+  // 同一 agentId 值未变化时引用稳定，React 自动 bail-out）。store 缺省用空 store 保证 hook 顺序。
+  const activeStore = store ?? EMPTY_GOAL_LIVE_STORE;
+  const extra = useSyncExternalStore(activeStore.subscribe, () => activeStore.getSnapshot(agentId));
+  const [, forceRender] = useReducer((count: number) => count + 1, 0);
+  const live: GoalLiveSnapshot | null = goal && snapshot ? {
     status: snapshot.status,
     backgroundWork: snapshot.backgroundWork ?? null,
     nextTurnPending: extra?.nextTurnPending,
     waitingOn: extra?.waitingOn,
     localWaitingOn: extra?.localWaitingOn,
-  };
-  return deriveGoalRuntime(goal, live, Date.now());
+  } : null;
+  const runtime = deriveGoalRuntime(goal, live, Date.now());
+  // 返工 1 §1：按 recheckAt 设定时器，到点强制重渲染（接力窗口到期不再停留在「接力中」）；
+  // 依赖变化或卸载时清理定时器。
+  const recheckAt = runtime?.recheckAt ?? null;
+  useEffect(() => {
+    if (recheckAt === null) return;
+    const timer = setTimeout(forceRender, Math.max(0, recheckAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [recheckAt]);
+  return runtime;
 }
 
 /** 胶囊文案：单行截断摘要 + 执行状态（派单 58 §3.3）。无 runtime 时退化为旧文案。 */
