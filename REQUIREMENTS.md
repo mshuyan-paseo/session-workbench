@@ -28,9 +28,10 @@
 - 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 3/§1 节；2026-12-20 用户增补切号重启续跑，线上实测 antigravity-accounts 切号 server restart 后 agy 原生 /goal Stop hook 丢失）
 - 原始需求：只要目标仍存在，切换 Provider、切换模型、或切号重启/会话重开恢复后，会话继续以目标模式执行：新 Provider 自动承接最新权威目标；空闲时自动接力续跑，不需要用户重新下达目标；等待子会话/后台任务时不误催。
 - 验收场景与真实宿主契约：
-  1. `agent.open.before` 检测 `request.provider !== goal.lastActiveProvider` 的真实切换：记录待接力状态（钩子内不 await 对正在打开代理的写入）、清空 `nativeGoalProvider`，短延迟（默认 1500ms，可注入时钟）后经 `refresh()` 确认会话 `idle`、目标仍 active、无等待工作才发送唯一 `messageId` 的接力指令并原子递增 `continuationCount`。
+  1. `agent.open.before` 检测 `request.provider !== goal.lastActiveProvider` 的真实切换：记录待接力状态（钩子内不 await 对正在打开代理的写入）、清空 `nativeGoalProvider`、写 `loop.resuming`，短延迟（默认 1500ms，可注入时钟）后汇入统一 `reconcile(agentId, {kind:"open.before"})`：经 `refresh()` 确认会话 `idle`、目标仍 active、无等待工作才发送唯一 `messageId` 的接力指令并原子递增 `continuationCount`；首检仍在初始化则不发送，等宿主状态事件再次触发（不再「只检查一次」）。
   2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或非 antigravity Provider 回合完成后通用续跑；原生 antigravity `/goal` 同段（Provider/模型未变且未重开）不与 agy Stop hook 抢跑。
   3. 切号重启/会话重开（同 Provider `agent.open.before` 且目标仍 active、`reason === "resume" | "create"`）：agy 本地会话 DB 无独立 /goal 持久化、原生 Stop hook 随重启丢失，引擎立即清空 `nativeGoalProvider`，由插件接管短延迟空闲接力与 `agent.turn.after` 续跑；重开后运行中/新轮排队/等待工作时保守不催促。
+  4. 派单 58 统一续跑决策：`relay`/`maybeContinue` 合并为单飞 `reconcile`，所有触发源（turn.after 任何 outcome、turn.before、open.before、启动扫描、宿主 agent_update 状态事件、手动 resume、有界重试、原生宽限期、接力确认窗口）汇入；插件启动经 `startupScan` 分页扫描全部带目标会话、经官方 `agents.list({subscribe})` 观察接收状态变化（0.22.0 无插件 status 钩子，故用官方观察而非轮询），覆盖 daemon/切号重启后内存态丢失。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `切换 Provider：记录接力状态`
@@ -40,6 +41,8 @@
   - `tests/goal/engine.test.ts` :: `切号重开：同 Provider resume 立即清空原生段并自动接力续跑`
   - `tests/goal/engine.test.ts` :: `切号重开：reason create 同样清空原生段并接管`
   - `tests/goal/engine.test.ts` :: `切模型续跑：插件接管后连续多回合持续续跑并清空原生段`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 接力错过：open.before 首检会话仍初始化`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 启动扫描：重启后空闲的目标会话被续上`
 
 ### REQ-03：续跑不误催、不盲续、有上限
 - 状态：`active`
@@ -47,7 +50,7 @@
 - 原始需求：等待子会话回调或后台工作时正常挂起，不被插件催促；用户手动 Stop（canceled）或回合失败（failed）绝不盲目续跑；续跑达到上限（默认 30）自动停止，目标仍保留等待用户处置。
 - 验收场景与真实宿主契约：
   1. 续跑前检查 `snapshot.waitingOn/localWaitingOn`（真实 Paseo 0.22.0 agent-projections：等待远程/本机子会话回调时 status 仍 idle、backgroundWork 为空、本机 agents.list 查不到远程子会话，waitingOn 才是权威）、`snapshot.backgroundWork.count === 0` 且 `paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": agentId } } })` 无 running/initializing 子会话；列表读不全或读失败一律保守视为有等待工作。
-  2. 仅 `outcome.kind === "completed"` 触发续跑；`turnId` 防重（同一回合绝不续跑两次）；`continuationCount >= maxContinuations` 停止；会话 running 或 `nextTurnPending` 时不续跑。
+  2. 派单 58：任何 outcome 都汇入 `reconcile` 并把结果写进 `loop`，不再静默 return。`completed` 空闲续跑；`canceled`（用户手动 Stop，0.22.0 reason 依 provider 而定无保证 "user" 值，故任何 canceled 保守记 `user_stopped`）绝不自动恢复、只能手动 resume；`failed` 记 `turn_failed` 并有界重试（默认 3 次，退避 30s/2min/5min 可配置，计数持久化于 `loop.attempts`，回合真正开始清零）；`continuationCount >= maxContinuations` 记 `max_continuations` 只能手动 resume（resume 清零计数）；会话 running/`nextTurnPending` 写 running 不续跑；error/closed 记 `agent_error`/`agent_closed` 有界重试（closed 发送续跑消息即重开，0.22.0 实测）；`turnId`/`revision` 防重 + 单飞 + 确认窗口（`confirmPending`）保证并发触发只续跑一次。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `等待活跃子会话或后台工作`
@@ -55,6 +58,11 @@
   - `tests/goal/engine.test.ts` :: `canceled（用户 Stop）与 failed`
   - `tests/goal/engine.test.ts` :: `达到 maxContinuations`
   - `tests/goal/engine.test.ts` :: `切换 Provider 后会话运行中`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 回合失败：3 次有界重试后停在 turn_failed`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 手动 Stop：user_stopped 不自动恢复`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 续跑上限：停在 max_continuations`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 并发：多触发源同时到达只续跑一次`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 会话 closed：stalled agent_closed`
 
 ### REQ-04：/goal 命令识别与目标自动关闭
 - 状态：`active`
@@ -243,6 +251,32 @@
   - `tests/shared/unified-server.test.ts` :: `统一入口：workspace.archive.before 注册且 dispose 时解除`
   - `tests/shared/unified-server.test.ts` :: `统一入口：<0.22.0 宿主 workspace.archive.before 降级`
 
+### REQ-17：目标胶囊如实反映执行状态并可恢复
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19，派单 58 `paseo-island/dispatch-58-goal-runtime-truth.md` §一原话要点）
+- 原始需求：目标胶囊应该和实际是否以目标模式运行的状态保持一致。无论切会话、切 provider 还是切账号，让会话以目标模式运行时，如果运行过程中或切换时出现任何意外，导致实际并没有以目标模式运行，胶囊中应如实显示，而不是虚假显示。目标还在、但会话没有以目标模式运行时，应该有机制让会话恢复到以目标模式运行。
+- 验收场景与真实宿主契约：
+  1. 两层模型（§3.1）：意图层 `active/status/text` 语义不变；目标文档新增可选 `loop {state:running|waiting|resuming|stalled, reason, since, attempts, lastTurnId}`（旧文档无此字段也必须解析，不升 schema version，不破坏 REQ-14 并发写保护）。显示用唯一判定 `shared/goal/runtime.ts deriveGoalRuntime(doc, liveSnapshot, now)` 客户端胶囊与服务端 reconcile 共用：绿色·运行中（实时 status running 或 nextTurnPending）、蓝色·等待中（实时 idle 且 waitingOn/localWaitingOn/backgroundWork.count>0）、黄色·接力中（loop.resuming 且 since 在默认 30s 可配置窗口内）、红色·未运行（其余，原因取 loop.reason；持久化 running/resuming 而实时空闲超窗 → relay_missed/unknown）。铁律：绿色/蓝色只能由实时快照证明，持久化记录只解释停下原因。
+  2. 客户端降级口径（§3.1，0.22.0 实证）：`useAgent` 投影含 status/backgroundWork/metadata，不含 nextTurnPending/waitingOn/localWaitingOn（SDK contracts.d.ts:81-110 + 宿主 createPluginAgentSnapshot 投影）。胶囊在 useAgent 之外复用官方 `usePaseo().agents.list({subscribe})` 观察实时补齐这三字段（client/goal/live-runtime.ts），再喂同一 deriveGoalRuntime；观察不可用静默降级为仅 useAgent 字段（蓝色只能由 backgroundWork 证明，waitingOn 独占等待可能显红）。nextTurnPending 因活体投影 idle+pendingTurnClaim→running（agent-projections.js:66）降级不丢绿色覆盖。
+  3. 服务端统一 reconcile（§3.2）：删除 relay/maybeContinue 分散路径，单飞 + turnId/revision 防重 + 确认窗口；所有触发源汇入；决策表每步写 loop；有界重试计数持久化（回合开始清零）；原生 antigravity 同段回合结束后默认 8s 宽限期内保持 running，宽限期满仍空闲记 native_loop_lost、清空 nativeGoalProvider 接管且只发送一次；sendGoal 抛错记 send_failed 有界重试；窗口内无回合开始记 relay_missed 有界重试。宿主无插件 status 钩子（lifecycle.d.ts:190-246），状态变化经官方 agents.list({subscribe}) 的 agent_update 获得（agent-manager.js emitState→session.js forwardLiveAgent），故不加轮询兜底。
+  4. 手动恢复（§3.3）：`goalControlInputSchema` 新增 `action:"resume"`，清除停止原因与重试计数（max_continuations 清零 continuationCount）后立即强制检查并返回最新文档；胶囊红色时面板展示直白中文原因（GOAL_STOP_REASON_LABEL）与「恢复目标模式」按钮，带 operating 互斥锁，失败展示脱敏错误。胶囊文案 `目标 · 运行中|等待子任务|接力中|未运行 · 摘要`，颜色取宿主原生色板令牌（statusSuccess/accent/statusWarning/statusDanger），不硬编码色值。
+  5. 切会话（§3.4）：胶囊与面板严格绑定当前 agentId（useGoalView/useGoalRuntime 按 agentId 键控、GoalPanel key={agentId}），切会话不残留上一会话状态/编辑态，有结构测试锁定。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/runtime.test.ts` :: `deriveGoalRuntime 红色：持久化 running、实时空闲且超窗`
+  - `tests/goal/runtime.test.ts` :: `deriveGoalRuntime 绿色：实时 running 或 nextTurnPending`
+  - `tests/goal/runtime.test.ts` :: `deriveGoalRuntime 蓝色：实时 idle 且 waitingOn`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 原生同段：宽限期后没续上插件接管且只发送一次`
+  - `tests/goal/reconcile.test.ts` :: `reconcile sendGoal 失败：转 send_failed`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 确认窗口内无回合开始：转 relay_missed`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 会话 error：stalled agent_error`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 回合开始后重试计数清零`
+  - `tests/goal/live-runtime.test.ts` :: `live store 降级：paseo 缺省或 list 失败时 get 返回 null`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 红色未运行：展示直白原因`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 恢复失败：脱敏错误展示不吞异常`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `切会话不残留：胶囊与面板严格绑定当前 agentId`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊文案随实时执行状态变化`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
@@ -259,3 +293,4 @@
 - `2026-12-20`：吸纳并行审计成果（`artifacts/goal-zero/r1-audit-G3.md` chat-annotations 部分、`r1-audit-G4.md` requirement-checklist 部分）：G3-08（manifest 过度声称公开 API）→ OVERVIEW 明确披露手机端原生选区菜单为带降级的已批准私有面例外，manifest 描述不再声称全公开 API；G4-04（文档版本滞后）→ OVERVIEW 头部版本 0.1.0 与 package.json/清单一致、SDK 叙述 0.22.0 与 pin 一致；G3-01 同类（void 异步逃逸 unhandledRejection）→ 目标引擎 track/catch、批注清扫 catch、迁移 catch 全覆盖并有 process 级零 unhandledRejection 回归（REQ-16）；G4-05 同类（日志无限长）→ 全日志经 sanitize 限长 200（REQ-15）；G4-06 同类（自由文本无上限）→ 目标文本 max 8000、需求字段继承既有 max；G4-07 同类（硬编码字号）→ 目标面板全部字号经 fontSizeOf 数值回退。
 - `2026-12-20`：R20 增补（用户同日指令，线上实测依据）：① G3-08 措辞一次写准——`paseo-plugin.json` description 与 OVERVIEW 如实写明「桌面端基于公开插件 API；手机端原生选区菜单为带降级的批准私有面例外，其余能力均走公开 API」（REQ-09/10 披露口径）；② REQ-02 扩展切号重启恢复：同 Provider `agent.open.before` reason resume/create 且目标仍 active 时立即清空 nativeGoalProvider，插件接管短延迟空闲接力与回合续跑（agy 本地会话 DB 无独立 /goal 持久化、Stop hook 随切号重启丢失），新增红绿回归 `切号重开：同 Provider resume…`（先红后绿实测）与 `切号重开：reason create…`；③ 按 requirements-spec 完成 Dimension 0 逐条宿主契约与替身忠实度核验，结果记入 report-52.md。
 - `2026-12-20`：主控验收返工（第 2 轮，Dimension 0 对照真实 Paseo 0.22.0 源码抓出 5 项偏差，全部 TDD 先红后绿根治）：① REQ-03 补 `waitingOn/localWaitingOn` 权威等待检查（agent-projections.js:189-194,261-262：等待远程子会话时 status 仍 idle、本机 list 查不到，waitingOn 才是权威）；② REQ-02 修复切模型续跑接管后未清 nativeGoalProvider 导致第 3 回合静默停跑（maybeContinue 写回同时置 null）；③ REQ-04 新增 detectGoalMarker 剥离围栏/缩进/行内代码后检测标记，代码示例引用不再误关闭目标；④ REQ-01 set 动作透传 notify（默认勾选生效），notify:true 发 goal-set 启动通知、失败同 update 语义报错，设置屏文案按实际通知与否准确表述；⑤ REQ-16 统一入口 workspace.archive.before 解除函数纳入 cleanup（重载泄漏回归）。红基线 7+1 失败实测在案，绿结果 177 单测 + 40 G2 全过。
+- `2026-12-20`：派单 58（用户 2026-12-19 原始指令）新增 REQ-17「目标胶囊如实反映执行状态并可恢复」：两层模型（意图层 + 可选 loop 执行记录）、客户端/服务端共用纯函数 deriveGoalRuntime（绿/蓝只由实时快照证明的铁律）、统一单飞 reconcile 取代 relay/maybeContinue（所有触发源汇入 + 有界重试 + 原生宽限期 + 接力确认窗口 + 启动扫描 + 官方 agent_update 状态观察）、手动 resume 动作与红色面板原因/恢复按钮、切会话严格键控。同步修订 REQ-02（接力不再「只检查一次」、补统一 reconcile/启动扫描/状态观察）与 REQ-03（任何 outcome 汇入 reconcile 写 loop，canceled 保守记 user_stopped 不自动恢复、failed 有界重试）。客户端 useAgent 投影缺 waitingOn/localWaitingOn/nextTurnPending 经 0.22.0 源码实证，采用官方 agents.list({subscribe}) 观察补齐并记录降级口径。全部新测试先红后绿（runtime 模块缺失红、reconcile 旧引擎 13 红、live-runtime 模块缺失红、客户端结构旧代码 3 红），证据见 report-58.md。

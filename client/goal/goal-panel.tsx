@@ -4,9 +4,11 @@ import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { goalControlRpc, type GoalDoc } from "../../shared/goal/contracts";
+import { GOAL_RUNTIME_LABEL, GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
 import { sanitizeError } from "../../shared/sanitize";
 import { fontSizeOf, trackMetrics } from "../requirements/theme";
-import { useGoalView } from "./goal-view";
+import { useGoalRuntime, useGoalView } from "./goal-view";
+import type { GoalLiveStore } from "./live-runtime";
 
 /**
  * 会话目标面板（胶囊点开）与 Command Center 目标设置屏共用的编辑器。
@@ -114,10 +116,11 @@ export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
   );
 }
 
-/** 胶囊弹层：目标全文/状态/Provider/模型/续跑次数 + 编辑与删除（二次确认）。 */
-export function GoalPanel({ agentId, theme, layout, close }: PluginComposerPillPopoverProps) {
+/** 胶囊弹层：目标全文/执行状态/Provider/模型/续跑次数 + 编辑/删除/恢复。 */
+export function GoalPanel({ agentId, theme, layout, close, store }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null }) {
   const call = useRpc(goalControlRpc);
   const goal = useGoalView(agentId);
+  const runtime = useGoalRuntime(agentId, store);
   const [mode, setMode] = useState<"view" | "edit" | "confirm-delete">("view");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,6 +140,19 @@ export function GoalPanel({ agentId, theme, layout, close }: PluginComposerPillP
     } catch (e) {
       setError(sanitizeError(e));
       setMode("view");
+    } finally {
+      operating.current = false; setBusy(false);
+    }
+  }
+
+  /** 手动恢复目标模式（派单 58 §3.3）：互斥锁防重入，失败展示脱敏错误。 */
+  async function resume() {
+    if (operating.current) return;
+    operating.current = true; setBusy(true); setError(null);
+    try {
+      await call({ agentId, action: "resume" });
+    } catch (e) {
+      setError(sanitizeError(e));
     } finally {
       operating.current = false; setBusy(false);
     }
@@ -190,6 +206,16 @@ export function GoalPanel({ agentId, theme, layout, close }: PluginComposerPillP
             {`状态：${STATUS_LABEL[goal.status]} · Provider：${goal.lastActiveProvider ?? "未知"} · 模型：${goal.lastActiveModel ?? "默认"}`}
           </Text>
           <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>
+          {runtime && (
+            <Text style={{ fontSize: sm, color: runtime.state === "stalled" ? c.statusDanger : runtime.state === "running" ? c.statusSuccess : runtime.state === "waiting" ? c.accent : c.statusWarning }}>
+              {`执行：${GOAL_RUNTIME_LABEL[runtime.state]}${runtime.state === "stalled" && runtime.reason ? ` · ${GOAL_STOP_REASON_LABEL[runtime.reason]}` : ""}`}
+            </Text>
+          )}
+          {runtime?.state === "stalled" && mode === "view" && (
+            <View style={{ flexDirection: "row", justifyContent: "flex-start" }}>
+              {actionButton(busy ? "恢复中…" : "恢复目标模式", "恢复目标模式", () => void resume(), false, busy)}
+            </View>
+          )}
           {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
           {mode === "confirm-delete" ? (
             <>

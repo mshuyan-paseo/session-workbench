@@ -18,6 +18,36 @@ export const DEFAULT_MAX_CONTINUATIONS = 30;
 export const goalStatusSchema = z.enum(["active", "completed", "cancelled", "deleted"]);
 export type GoalStatus = z.output<typeof goalStatusSchema>;
 
+/**
+ * 执行记录（派单 58 §3.1）：意图层（active/status/text）之外的「执行是否在进行」层。
+ * 可选字段——旧文档没有 loop 也必须能解析，不升 schema version，不破坏 REQ-14 并发写保护。
+ * 持久化记录只用来解释停下的原因；绿色/蓝色只能由实时快照证明（deriveGoalRuntime 铁律）。
+ */
+export const goalLoopStateSchema = z.enum(["running", "waiting", "resuming", "stalled"]);
+export type GoalLoopState = z.output<typeof goalLoopStateSchema>;
+
+export const goalStopReasonSchema = z.enum([
+  "user_stopped",
+  "turn_failed",
+  "max_continuations",
+  "send_failed",
+  "agent_error",
+  "agent_closed",
+  "relay_missed",
+  "native_loop_lost",
+  "unknown",
+]);
+export type GoalStopReason = z.output<typeof goalStopReasonSchema>;
+
+export const goalLoopSchema = z.object({
+  state: goalLoopStateSchema,
+  reason: goalStopReasonSchema.nullable(),
+  since: z.number().int().nonnegative(),
+  attempts: z.number().int().nonnegative(),
+  lastTurnId: z.string().nullable(),
+});
+export type GoalLoop = z.output<typeof goalLoopSchema>;
+
 export const goalDocSchema = z.object({
   version: z.literal(1),
   agentId: z.string().min(1).max(256),
@@ -35,6 +65,8 @@ export const goalDocSchema = z.object({
   continuationCount: z.number().int().nonnegative(),
   lastContinuedTurnId: z.string().nullable(),
   maxContinuations: z.number().int().positive(),
+  /** 执行记录（可选，旧文档无此字段）。 */
+  loop: goalLoopSchema.optional(),
 });
 export type GoalDoc = z.output<typeof goalDocSchema>;
 
@@ -72,6 +104,8 @@ export const goalControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("delete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("complete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("cancel") }).strict(),
+  /** 手动恢复（派单 58 §3.3）：清除停止原因与重试计数（max_continuations 时清零 continuationCount），立即强制检查。 */
+  z.object({ agentId: z.string().min(1).max(256), action: z.literal("resume") }).strict(),
 ]);
 export type GoalControlInput = z.output<typeof goalControlInputSchema>;
 

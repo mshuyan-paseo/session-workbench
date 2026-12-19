@@ -33,6 +33,10 @@ export default function contribute(server: PluginServerContext) {
     bound = true;
     tx.bind(paseo.agents);
     goal.bind(paseo);
+    // 派单 58 §3.2：建立宿主状态变化观察 + 启动扫描全部带目标会话（覆盖 daemon/切号重启）。
+    void goal.startObservation().then(() => goal.startupScan()).catch(error => {
+      log(`目标状态观察/启动扫描失败（非致命）：${sanitizeText(error)}`);
+    });
   };
 
   const unhooks = [

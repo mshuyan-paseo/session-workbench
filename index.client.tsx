@@ -14,7 +14,8 @@ import { startWebAnnotations } from './client/annotations/web.ts';
 import { RequirementPanel } from './client/requirements/requirement-panel';
 import { requirementPill, useRequirementView } from './client/requirements/requirement-view';
 import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
-import { goalPillLabel, useGoalView } from './client/goal/goal-view';
+import { goalPillLabel, useGoalRuntime, useGoalView } from './client/goal/goal-view';
+import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 
 /** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
 function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) {
@@ -25,12 +26,15 @@ function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) 
     onPress={() => openPopover(props => <RequirementPanel {...props} seed={view} />)} />;
 }
 
-/** 会话目标胶囊：仅目标 active 且未归档时显示；删除/完成/取消/归档后立即隐藏。 */
-function GoalPill({ agentId, openPopover }: PluginComposerPillItemProps) {
-  const goal = useGoalView(agentId);
-  if (!goalVisible(goal)) return null;
-  return <ComposerPill icon="Target" title="会话目标" label={goalPillLabel(goal)}
-    onPress={() => openPopover(props => <GoalPanel {...props} />)} />;
+/** 会话目标胶囊工厂：严格绑定当前 agentId，执行状态经共用 deriveGoalRuntime 派生。 */
+function createGoalPillItem(store: GoalLiveStore) {
+  return function GoalPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+    const goal = useGoalView(agentId);
+    const runtime = useGoalRuntime(agentId, store);
+    if (!goalVisible(goal)) return null;
+    return <ComposerPill icon="Target" title="会话目标" label={goalPillLabel(goal, runtime)}
+      onPress={() => openPopover(props => <GoalPanel key={agentId} {...props} store={store} />)} />;
+  };
 }
 
 /**
@@ -45,6 +49,9 @@ export default function contribute(client: PluginClientContext) {
   const sync = new AttachmentSync();
   const editor = createEditorController();
   const toast = createToastBridge();
+  // 目标胶囊实时执行字段观察（官方 agents.list 订阅，补齐 useAgent 投影缺失的 waitingOn 等）。
+  const goalStore = createGoalLiveStore(client.paseo);
+  void goalStore.start();
   // Every platform reads and writes the host-persisted drafts through the same
   // RPC, and receives remote changes through the same host subscription.
   const registry = new SessionRegistry(
@@ -82,7 +89,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addComposerPillItem({ id: 'annotations', title: '聊天批注', Component: createAnnotationPillItem(runtime) }),
     client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
-    client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: GoalPill }),
+    client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: createGoalPillItem(goalStore) }),
     client.addScreen({ id: 'session-goal-edit', title: '设置会话目标', Component: GoalEditScreen }),
     // 无原生 /goal 的 Provider（Claude/DSH 等）经 Command Center 设置目标。
     client.addCommandCenterItem({
@@ -112,5 +119,6 @@ export default function contribute(client: PluginClientContext) {
     stopWeb();
     for (const remove of removers) remove();
     registry.dispose();
+    goalStore.stop();
   };
 }

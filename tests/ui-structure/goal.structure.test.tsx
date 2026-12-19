@@ -22,6 +22,7 @@ import contribute from "../../index.client";
 import { GoalEditScreen, GoalPanel } from "../../client/goal/goal-panel";
 import { goalPillLabel, goalViewFromMetadata } from "../../client/goal/goal-view";
 import { GOAL_METADATA_KEY, goalControlRpc, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts";
+import { GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
 
 const theme = {
   colors: {
@@ -84,7 +85,7 @@ const panelProps = (patch: any = {}) => ({
 
 const setGoalSnapshot = (agentId: string, doc: GoalDoc | null) => {
   const metadata = doc ? { [GOAL_METADATA_KEY]: doc } : {};
-  const snapshot = { id: agentId, ref: { id: agentId }, hostId: "h", metadata };
+  const snapshot = { id: agentId, ref: { id: agentId }, hostId: "h", metadata, status: "running", backgroundWork: { count: 0 } };
   const index = harness.clientState.agents.findIndex((agent: any) => agent.id === agentId);
   if (index >= 0) harness.clientState.agents[index] = snapshot;
   else harness.clientState.agents.push(snapshot);
@@ -128,7 +129,8 @@ test("GoalPill 胶囊：无快照/无目标/非 active/已归档一律隐藏；a
   const pill = Component(pillProps());
   expect(pill.props.icon).toBe("Target");
   expect(pill.props.title).toBe("会话目标");
-  expect(pill.props.label).toBe(goalPillLabel(goalDoc()));
+  // REQ-17：胶囊文案含实时执行状态（harness 快照 status=running → 运行中）。
+  expect(pill.props.label).toBe(goalPillLabel(goalDoc(), { state: "running", reason: null }));
   expect(pill.props.label.startsWith("目标 · ")).toBe(true);
   // 长目标单行截断（前缀 5 + 摘要 24 + 省略号 1）。
   const long = goalDoc({ text: "这是一个非常长的目标文本".repeat(10) });
@@ -358,4 +360,74 @@ test("GoalEditScreen：无目标时创建（RPC set 透传默认 notify:true）�
   const missing = await renderStructure(h(GoalEditScreen, { theme, layout: wide, params: {}, openScreen: () => {}, host: { id: "h", label: "H" } } as any));
   expect(textsOf(missing.toJSON()).join(" ")).toContain("缺少会话参数");
   await unmountStructure(missing);
+});
+
+// ---------------------------------------------------------------------------
+// REQ-17：执行状态如实显示 / 切会话不残留 / 手动恢复
+// ---------------------------------------------------------------------------
+
+test("GoalPill 胶囊文案随实时执行状态变化：运行中/未运行（REQ-17）", async () => {
+  const Component = pillComponent("session-goal");
+  // running → 运行中。
+  setGoalSnapshot("agent-a", goalDoc());
+  expect(Component(pillProps()).props.label).toContain("运行中");
+  // idle + 无 loop → 未运行（红色）。
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+  expect(Component(pillProps()).props.label).toContain("未运行");
+  // idle + loop.resuming 窗口内 → 接力中。
+  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } }));
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+  expect(Component(pillProps()).props.label).toContain("接力中");
+});
+
+test("GoalPanel 红色未运行：展示直白原因 + 恢复目标模式按钮，点击经 RPC resume（REQ-17 §3.3）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "stalled", reason: "user_stopped", since: 1, attempts: 0, lastTurnId: null } }));
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "resume") return { goal: goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } }) };
+    return { goal: null };
+  };
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("执行：未运行");
+  expect(texts).toContain(GOAL_STOP_REASON_LABEL.user_stopped);
+  assertNoNestedButtons(renderer.toJSON());
+  await pressByLabel(renderer, "恢复目标模式");
+  expect(harness.rpcCalls.some(c => c.name === goalControlRpc.name && c.input?.action === "resume" && c.input?.agentId === "agent-a")).toBe(true);
+  await unmountStructure(renderer);
+});
+
+test("GoalPanel 恢复失败：脱敏错误展示不吞异常（REQ-17 §3.3）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "stalled", reason: "turn_failed", since: 1, attempts: 3, lastTurnId: null } }));
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+  harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("恢复失败 token=abcdefghijklmnop"); };
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  await pressByLabel(renderer, "恢复目标模式");
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).not.toContain("abcdefghijklmnop");
+  await unmountStructure(renderer);
+});
+
+test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §3.4 结构测试）", async () => {
+  const Component = pillComponent("session-goal");
+  setGoalSnapshot("agent-a", goalDoc({ text: "会话甲的目标全文" }));
+  setGoalSnapshot("agent-b", goalDoc({ agentId: "agent-b", text: "会话乙的目标全文" }));
+  // 胶囊：两个会话各自文案，互不串。
+  const pillA = Component(pillProps({ agentId: "agent-a" }));
+  const pillB = Component(pillProps({ agentId: "agent-b" }));
+  expect(pillA.props.label).toContain("会话甲的目标全文");
+  expect(pillB.props.label).toContain("会话乙的目标全文");
+  expect(pillB.props.label).not.toContain("会话甲");
+  // 面板：先渲染甲（进入编辑态），再渲染乙必须回到乙的查看态，不残留甲的文本/编辑态。
+  const panelA = await renderStructure(h(GoalPanel, panelProps({ agentId: "agent-a" })));
+  await pressByLabel(panelA, "编辑会话目标");
+  expect(textsOf(panelA.toJSON()).join(" ")).toContain("编辑会话目标");
+  await unmountStructure(panelA);
+  const panelB = await renderStructure(h(GoalPanel, panelProps({ agentId: "agent-b" })));
+  const textsB = textsOf(panelB.toJSON()).join(" ");
+  expect(textsB).toContain("会话乙的目标全文");
+  expect(textsB).not.toContain("会话甲的目标全文");
+  expect(panelB.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(0); // 非编辑态
+  await unmountStructure(panelB);
 });
