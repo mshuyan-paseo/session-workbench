@@ -1,0 +1,113 @@
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import contribute from '../index.client.tsx';
+import { controls, client, createClient, PillHost } from 'browser-test-host';
+
+function Composer({ agentId, hostId = 's1', fixed = true }) {
+  const [value, change] = useState('');
+  React.useSyncExternalStore(listener => { controls.listeners.add(listener); return () => controls.listeners.delete(listener); }, () => controls.revision);
+  const state = controls.composerState(agentId, hostId);
+  const sendable = !!value.trim() || state.attachments.length > 0;
+  const send = () => {
+    if (!sendable) return;
+    controls.calls.push({ agentId, hostId, text: value.trim(), attachments: state.attachments });
+    // Official post-send behavior: Paseo clears the prompt and the attachments.
+    change(''); state.attachments = []; state.pending = []; controls.revision++; controls.listeners.forEach(listener => listener());
+  };
+  return <div data-testid="message-input-root" className="composer" style={fixed ? undefined : { position: 'static', width: 'auto', boxShadow: 'none', marginTop: 16 }}>
+    <textarea data-composer-input="true" aria-label="消息正文" value={value} onChange={e => change(e.target.value)} onKeyDown={e => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
+    }} />
+    <div className="actions">
+      <span>附件：{state.attachments.length}</span>
+      <button aria-label="Send message" disabled={!sendable} onClick={send}>↑</button>
+    </div>
+    <PillHost agentId={agentId} hostId={hostId} />
+  </div>;
+}
+function AgentPanel({ agentId }) {
+  const [mounted, setMounted] = useState(true);
+  const [spacer, setSpacer] = useState(false);
+  controls.toggleMessage = () => setMounted(v => !v);
+  // A block above the messages: toggling it moves every message without touching them.
+  controls.toggleSpacer = () => setSpacer(v => !v);
+  const row1 = mounted && <div data-history-row-id="r1"><article data-message-id="m1" data-testid="assistant-message"><p>这里是第一段原文。这里有重复内容，接着还是重复内容。</p><p>第二段包含 <strong>跨格式选择</strong> 的文本。</p></article></div>;
+  const row2 = <div data-history-row-id="r2"><article data-message-id="m2" data-testid="assistant-message"><p>另一条消息，供第二个批注使用。</p></article></div>;
+  const row3 = <div data-history-row-id="r3"><article data-message-id="m3" data-testid="assistant-message"><p>公式前的文本<span className="katex"><span className="katex-mathml">HIDDEN_MATHML</span><span className="katex-html" aria-hidden="true">VISIBLE_MATH</span></span>公式后的文本</p></article></div>;
+  // A long lead before the quoted words, so the lead can be rewritten without touching the 32 characters an anchor keeps as context.
+  const row4 = <div data-history-row-id="r4"><article data-message-id="m4" data-testid="assistant-message"><p>这一段是结论之前的铺垫文字，用来把正文撑开一些，使引用位置前面有足够多的内容：被引用的关键结论，后面还有一句结尾。</p></article></div>;
+  // D-CA-03: an inline SVG carrying a text node, mirroring chart-like host content. The host's
+  // rendered-text extraction excludes `svg`, so the plugin must never quote SVG_HIDDEN_TEXT.
+  const row5 = <div data-history-row-id="r5"><article data-message-id="m5" data-testid="assistant-message"><p>图表前的文本<svg width="40" height="16" viewBox="0 0 40 16"><text x="0" y="12">SVG_HIDDEN_TEXT</text></svg>图表后的文本</p></article></div>;
+  const rows = <>{row1}{row2}{row3}{row4}{row5}</>;
+  // Scroll-anchor variants for the DOM degradation regressions. The default
+  // renders exactly the original data-testid container; the others exercise the
+  // union selector, the nested-match filter, a shared split ancestor and a
+  // completely missing anchor.
+  const variant = controls.scrollVariant ?? 'testid';
+  const scroll = variant === 'id-only'
+    ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div>
+    : variant === 'nested'
+      ? <div data-testid="agent-chat-scroll"><div id="agent-chat-scroll-web-dom-virtualized">{rows}</div></div>
+      : variant === 'split'
+        ? <><div data-testid="agent-chat-scroll">{row1}{row2}</div><div data-testid="agent-chat-scroll">{row3}{row4}</div></>
+        : variant === 'none'
+          ? <div>{rows}</div>
+          : <div data-testid="agent-chat-scroll">{rows}</div>;
+  return <main data-host-panel="s1">
+    <h1>聊天批注测试会话</h1>
+    {spacer && <div data-spacer="true" style={{ height: 120 }} />}
+    {scroll}
+    <Composer agentId={agentId} />
+  </main>;
+}
+// Second host in the SAME window: its own contribute instance, chat panel and
+// composer, registered after host A.
+function HostBPanel() {
+  return <main data-host-panel="s2">
+    <h1>主机 B 测试会话</h1>
+    <div data-testid="agent-chat-scroll">
+      <div data-history-row-id="br1"><article data-message-id="n1" data-testid="assistant-message"><p>主机B的第一段原文，用于双主机隔离验证。</p></article></div>
+      <div data-history-row-id="br2"><article data-message-id="n2" data-testid="assistant-message"><p>主机B的另一条消息，供后续批注使用。</p></article></div>
+    </div>
+    <Composer agentId="a1" hostId="s2" fixed={false} />
+  </main>;
+}
+function App() {
+  const [agent, setAgent] = useState('a1');
+  const [hostB, setHostB] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [epoch, setEpoch] = useState(0);
+  controls.switchAgent = setAgent;
+  // Remount the panel so the pill re-runs tagComposerPane against the current
+  // scroll-anchor variant (a DOM attribute change alone never re-tags).
+  controls.remountPanel = () => setEpoch(v => v + 1);
+  controls.setScrollVariant = variant => { controls.scrollVariant = variant; };
+  // Closing the whole agent tab (not switching to another one) is the path that
+  // used to leave the selection layer observing the document for a draft whose
+  // pane no longer exists.
+  controls.closePanel = () => setPanelOpen(false);
+  controls.mountHostB = () => {
+    if (controls.hostBMounted) return;
+    controls.hostBMounted = true;
+    controls.cleanupHostB = contribute(createClient('s2'));
+    setHostB(true);
+  };
+  return <>
+    {panelOpen && <AgentPanel key={`${agent}-${epoch}`} agentId={agent} />}
+    {hostB && <HostBPanel />}
+  </>;
+}
+// Simulates the host streaming a reply: one text node per animation frame is
+// appended to the message, exactly the per-frame mutation rhythm of streaming.
+controls.stream = async (messageId, chunk, frames) => {
+  const target = document.querySelector(`[data-message-id="${messageId}"] p:last-child`);
+  if (!target) throw new Error('missing message ' + messageId);
+  for (let frame = 0; frame < frames; frame++) {
+    target.append(document.createTextNode(chunk));
+    await new Promise(requestAnimationFrame);
+  }
+  await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+};
+window.cleanupAnnotations = contribute(client);
+createRoot(document.getElementById('root')).render(<App />);

@@ -1,0 +1,95 @@
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { goalControlRpc } from "./shared/goal/contracts";
+import { requirementRpc } from "./shared/contracts";
+import { annotationSearchRpc } from "./shared/attachment";
+import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc";
+import { sanitizeText } from "./shared/sanitize";
+import { MetadataTransactionManager } from "./server/metadata-tx";
+import { GoalEngine } from "./server/goal/engine";
+import { createAnnotationsHandlers } from "./server/annotations/index";
+import { createRequirementHandlers } from "./server/requirements/index";
+
+/** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
+type PaseoApi = PluginHandlerContext["paseo"];
+
+/**
+ * 会话工作台统一服务端入口（3 合 1）：
+ *   - 目标胶囊：跨 Provider 目标引擎（/goal 识别、权威规则注入、接力/回合续跑）；
+ *   - 需求清单：requirement_upsert / requirement_list 工具与面板 RPC（旧键无损兼容）；
+ *   - 聊天批注：草稿存储 RPC/订阅、归档保护与保守清理（旧目录草稿无损迁移）。
+ * 同名钩子（agent.open.before / agent.turn.before / agent.turn.after /
+ * agent.archive.after / workspace.archive.before）各只注册一次，内部合并三模块逻辑；
+ * 目标与需求共享同一个按 agentId 串行的 MetadataTransactionManager，绝不互相覆盖。
+ */
+export default function contribute(server: PluginServerContext) {
+  const log = (message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`);
+  const tx = new MetadataTransactionManager();
+  const goal = new GoalEngine({ tx, log });
+  const requirements = createRequirementHandlers({ tx });
+  const annotations = createAnnotationsHandlers();
+  let bound = false;
+  const bind = (paseo: PaseoApi) => {
+    if (bound) return;
+    bound = true;
+    tx.bind(paseo.agents);
+    goal.bind(paseo);
+  };
+
+  const unhooks = [
+    // 合并 open.before：先需求工具注入，再目标规则/工具注入（同一请求链式叠加）。
+    server.addHook("agent.open.before", async ({ request }, context) => {
+      bind(context.paseo);
+      const withRequirements = await requirements.openBefore({ request });
+      // withRequirements 运行时是同一 request 的完整展开；类型上补齐必填字段后交给目标引擎。
+      const base = { ...request, ...(withRequirements ?? {}) } as typeof request;
+      const withGoal = goal.onOpenBefore(base);
+      return withGoal ?? withRequirements;
+    }),
+    server.addHook("agent.turn.before", async (event, context) => {
+      bind(context.paseo);
+      await requirements.turnBefore(event, context);
+      await goal.onTurnBefore(event);
+    }),
+    server.addHook("agent.turn.after", async (event, context) => {
+      bind(context.paseo);
+      await goal.onTurnAfter(event);
+    }),
+    server.addHook("agent.archive.after", async (event, context) => {
+      bind(context.paseo);
+      await requirements.archiveAfter(event, context);
+      await annotations.archiveAfter(event);
+      try {
+        await goal.archive(event.agent.id);
+      } catch (error) {
+        log(`目标归档处置失败（非致命）：${sanitizeText(error)}`);
+      }
+    }),
+  ];
+
+  // < 0.22.0 宿主不支持 workspace.archive.before：优雅降级为无警告（manifest 底线 >=0.21.5）。
+  try {
+    server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore);
+  } catch (error) {
+    log(`宿主不支持 workspace.archive.before，未发送批注草稿的归档警告未启用：${sanitizeText(error)}`);
+  }
+
+  server.handle(requirementRpc, requirements.control);
+  server.handle(goalControlRpc, async (input, context) => {
+    bind(context.paseo);
+    return goal.control(input);
+  });
+  server.handle(mobileStateRpc, annotations.mobileState);
+  server.handle(annotationsStateSubscription, annotations.watchState);
+  server.handle(mobileDiagnosticRpc, annotations.mobileDiagnostic);
+  server.handle(webDiagnosticRpc, annotations.webDiagnostic);
+  server.handle(annotationSearchRpc, annotations.search);
+
+  // 完整幂等清理：解除钩子 → 停需求服务 → 停批注 → 取消目标定时器 → 事务队列落定。
+  return async () => {
+    for (const unhook of unhooks) unhook();
+    await requirements.dispose();
+    annotations.dispose();
+    await goal.dispose();
+    await tx.dispose();
+  };
+}

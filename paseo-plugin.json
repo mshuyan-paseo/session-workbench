@@ -1,0 +1,8 @@
+{
+  "id": "session-workbench",
+  "name": "会话工作台",
+  "description": "v0.1.0 · 整合会话目标胶囊（可编辑/删除、跨 Provider 与切模型持续执行）、需求清单与聊天批注的统一跨平台会话工作台。",
+  "requirements": {
+    "paseo": ">=0.21.5"
+  }
+}

@@ -1,0 +1,130 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import type { PluginHandlerContext, PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { LEGACY_METADATA_KEY, METADATA_KEY, requirementRpc, type RequirementControlInput, type RequirementView } from "../../shared/contracts.ts";
+import { sanitizeText } from "../../shared/sanitize.ts";
+import { MetadataTransactionManager } from "../metadata-tx.ts";
+import { resolvePaseoHome } from "../paseo-home.ts";
+import { buildRequirementChecklistPrompt, createRequirementTools, shouldInjectRequirementTools } from "./agent-tools.ts";
+import { migrateLegacyLedger, MIGRATION_MARKER } from "./migration.ts";
+import { RequirementService } from "./service.ts";
+import { RequirementStore } from "./store.ts";
+
+/** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
+type PaseoApi = PluginHandlerContext["paseo"];
+
+export interface RequirementServerOptions {
+  /** 与目标模块共享的按 agentId 串行事务管理器；未注入时自建。 */
+  tx?: MetadataTransactionManager;
+}
+
+/**
+ * 需求清单处理器集（不注册钩子）：统一入口把同名钩子合并为一次注册；
+ * createRequirementChecklistServer 是独立注册包装（测试与单独部署用）。
+ */
+export function createRequirementHandlers(options: RequirementServerOptions = {}) {
+  const home = resolvePaseoHome();
+  const legacyRoot = join(home, "plugin-settings", "requirement-checklist");
+  const log = (message: string) => console.log(`[session-workbench] ${sanitizeText(message)}`);
+  let service: RequirementService | undefined;
+  let starting: Promise<void> | undefined;
+  let disposed = false;
+  // 旧账本待迁移判定（工厂创建时一次廉价同步检查）：迁移完成前，回合/归档钩子
+  // 即使钩子快照里没有本模块 metadata 也要唤醒服务，保证旧数据先迁入再处置。
+  let legacyPending = existsSync(legacyRoot) && !existsSync(join(legacyRoot, MIGRATION_MARKER));
+
+  /**
+   * 懒初始化：首个工具执行/RPC/相关钩子到达时绑定该上下文的官方 PaseoApi 并启动服务
+   * （含一次性旧账本迁移）。失败的启动不会被半吊子复用：下一次调用从头开始。
+   */
+  async function ensure(paseo: PaseoApi): Promise<RequirementService> {
+    if (disposed) throw new Error("需求清单插件已停止");
+    if (!service) {
+      const tx = options.tx ?? new MetadataTransactionManager(paseo.agents);
+      tx.bind(paseo.agents);
+      const created = new RequirementService(new RequirementStore(paseo.agents, tx), {
+        migrate: async () => {
+          const result = await migrateLegacyLedger({ root: legacyRoot, access: paseo.agents, log });
+          // 迁移每服务实例只跑一次；仍有写入失败时下次插件启动幂等重试。
+          legacyPending = result.failed.length > 0;
+        },
+      });
+      service = created;
+      starting = (async () => { await created.start(); })().catch(async (error: unknown) => {
+        if (service === created) { service = undefined; starting = undefined; }
+        await created.dispose();
+        throw error;
+      });
+    }
+    await starting;
+    return service!;
+  }
+
+  /** 钩子快照是否表明该会话可能需要服务：已有本模块新/旧 metadata 键，或旧账本尚待迁移。 */
+  const relevant = (metadata: Readonly<Record<string, unknown>> | null | undefined): boolean =>
+    legacyPending
+    || (metadata?.[METADATA_KEY] !== undefined && metadata?.[METADATA_KEY] !== null)
+    || (metadata?.[LEGACY_METADATA_KEY] !== undefined && metadata?.[LEGACY_METADATA_KEY] !== null);
+
+  return {
+    openBefore: async ({ request }: { request: PluginSessionOpenRequest }): Promise<PluginHookResult<"agent.open.before">> => {
+      if (disposed || !shouldInjectRequirementTools(request)) return;
+      // Attach only what this open can actually use: no tools at all when the host delivers none,
+      // and never a tool the provider's policy blocked.
+      if (request.capabilities?.tools === false) return;
+      const disabled = new Set(request.capabilities?.disabledTools ?? []);
+      const tools = createRequirementTools(ensure).filter(tool => !disabled.has(tool.name));
+      const prompt = request.capabilities?.appendSystemPrompt === false
+        ? undefined
+        : buildRequirementChecklistPrompt(tools.map(tool => tool.name));
+      if (!tools.length) return;
+      return {
+        ...request,
+        tools: [...request.tools, ...tools],
+        ...(prompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] } : {}),
+      };
+    },
+    turnBefore: async (event: PluginHookPayload<"agent.turn.before">, context: PluginHookContext) => {
+      // 归档过的会话重新运行：清除归档标记（宿主广播后客户端 useAgent 自动恢复展示）。
+      // 钩子快照无本模块数据且无待迁移旧账本时零 RPC 跳过。
+      if (disposed || !relevant(event.agent.metadata)) return;
+      const ready = await ensure(context.paseo);
+      await ready.resume(event.agent.id);
+    },
+    archiveAfter: async (event: PluginHookPayload<"agent.archive.after">, context: PluginHookContext) => {
+      // 宿主不等待这个钩子：失败只记录非致命警告，绝不影响会话归档本身。
+      if (disposed || !relevant(event.agent.metadata)) return;
+      try {
+        const ready = await ensure(context.paseo);
+        await ready.archive(event.agent.id);
+      } catch (error) {
+        console.warn(`[session-workbench] 归档处置失败（非致命）：${sanitizeText(error)}`);
+      }
+    },
+    control: async (input: RequirementControlInput, context: PluginHandlerContext): Promise<RequirementView> =>
+      (await ensure(context.paseo)).control(input),
+    dispose: async () => {
+      disposed = true;
+      await starting?.catch(() => {});
+      await service?.dispose();
+    },
+  };
+}
+
+export function createRequirementChecklistServer(server: PluginServerContext, options: RequirementServerOptions = {}) {
+  const handlers = createRequirementHandlers(options);
+  const unhooks = [
+    server.addHook("agent.open.before", handlers.openBefore),
+    server.addHook("agent.turn.before", handlers.turnBefore),
+    server.addHook("agent.archive.after", handlers.archiveAfter),
+  ];
+  // 面板写操作（标完成/取消/清理）仍经 RPC：串行事务新鲜读后直接落 agent.metadata，
+  // 宿主原生广播全端，客户端 useAgent 响应式更新；get/refresh 为权威新鲜读。
+  server.handle(requirementRpc, handlers.control);
+  return async () => {
+    for (const unhook of unhooks) unhook();
+    await handlers.dispose();
+  };
+}
+
+export type { RequirementView };

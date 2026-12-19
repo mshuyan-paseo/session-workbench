@@ -1,0 +1,526 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { GoalEngine, parseGoalDoc, type GoalPaseoApi } from "../../server/goal/engine.ts";
+import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
+import { GOAL_METADATA_KEY, goalVisible, type GoalDoc } from "../../shared/goal/contracts.ts";
+
+/**
+ * 目标引擎回归套件：
+ * 假宿主严格还原 Paseo 0.22.0 契约——refresh 权威新鲜读、send 的 messageId 判重
+ * （同 id 同文本幂等、同 id 不同文本 agent_request_key_conflict）、tail wholeTurns
+ * 时间线页、labels 子会话列表；时钟可注入，续跑延迟不靠真实 sleep。
+ */
+
+const BASE = Date.parse("2026-01-01T00:00:00Z");
+
+function createClock() {
+  let current = BASE;
+  let nextId = 1;
+  const timers = new Map<number, { callback: () => void; at: number }>();
+  return {
+    now: () => current,
+    setTimer: (callback: () => void, ms: number) => {
+      const id = nextId++;
+      timers.set(id, { callback, at: current + Math.max(0, ms) });
+      return id;
+    },
+    clearTimer: (id: number) => timers.delete(id),
+    advance: (ms: number) => {
+      const target = current + ms;
+      for (;;) {
+        let earliest: { id: number; callback: () => void; at: number } | null = null;
+        for (const [id, timer] of timers) {
+          if (timer.at <= target && (earliest === null || timer.at < earliest.at)) earliest = { id, ...timer };
+        }
+        if (!earliest) break;
+        current = earliest.at;
+        timers.delete(earliest.id);
+        earliest.callback();
+      }
+      current = target;
+    },
+    pending: () => timers.size,
+  };
+}
+
+interface FakeAgent {
+  provider: string;
+  model: string | null;
+  status: string;
+  metadata: Record<string, unknown>;
+  backgroundWork?: { count: number };
+  nextTurnPending?: boolean;
+}
+
+function createFakePaseo() {
+  const agents = new Map<string, FakeAgent>();
+  const timelines = new Map<string, Array<{ turnId: string | null; item: { type: string; text?: string } }>>();
+  const children: Array<{ agent: { status: string } }> = [];
+  const sends: Array<{ agentId: string; text: string; messageId: string; activeTurnBehavior: string }> = [];
+  // Paseo 0.22.0 send dedup contract: persistent receipt Map<messageId, text>.
+  const receipts = new Map<string, string>();
+  const refreshFailures = new Map<string, Error>();
+  const api: GoalPaseoApi = {
+    agents: {
+      ref(agentId: string) {
+        return {
+          async refresh() {
+            const failure = refreshFailures.get(agentId);
+            if (failure) throw failure;
+            const record = agents.get(agentId);
+            if (!record) return null;
+            return { agent: { ...record, metadata: { ...record.metadata } } };
+          },
+          async send(text: string, options?: { messageId?: string; activeTurnBehavior?: string }) {
+            const id = options?.messageId;
+            if (id !== undefined) {
+              if (receipts.has(id) && receipts.get(id) !== text) throw new Error("agent_request_key_conflict");
+              receipts.set(id, text);
+            }
+            sends.push({ agentId, text, messageId: id ?? "", activeTurnBehavior: options?.activeTurnBehavior ?? "" });
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const record = agents.get(agentId);
+            if (!record) throw new Error(`代理 ${agentId} 不存在`);
+            for (const [key, value] of Object.entries(patch)) {
+              if (value === null) delete record.metadata[key];
+              else record.metadata[key] = value;
+            }
+          },
+          timeline: {
+            async refetch() { return { entries: timelines.get(agentId) ?? [] }; },
+          },
+        };
+      },
+      async list() { return { entries: children, pageInfo: { hasMore: false } }; },
+    },
+  };
+  return {
+    api, agents, timelines, children, sends, receipts, refreshFailures,
+    seed(agentId: string, patch: Partial<FakeAgent> = {}) {
+      agents.set(agentId, { provider: "claude", model: "m1", status: "idle", metadata: {}, ...patch });
+    },
+    goal(agentId: string): GoalDoc | null {
+      return parseGoalDoc(agents.get(agentId)?.metadata, agentId);
+    },
+    setTimeline(agentId: string, entries: Array<{ turnId: string | null; item: { type: string; text?: string } }>) {
+      timelines.set(agentId, entries);
+    },
+  };
+}
+
+function setup() {
+  const fake = createFakePaseo();
+  const clock = createClock();
+  const logs: string[] = [];
+  const tx = new MetadataTransactionManager(fake.api.agents);
+  let nonceSeq = 0;
+  const engine = new GoalEngine({
+    tx, paseo: fake.api, clock,
+    nonce: () => `n${++nonceSeq}`,
+    log: message => logs.push(message),
+    continuationDelayMs: 1500,
+  });
+  const openRequest = (agentId: string, provider: string, overrides: Record<string, unknown> = {}) => ({
+    agentId, provider, cwd: "/w", workspaceId: "ws", reason: "resume", purpose: "interactive", title: null,
+    background: false, labels: {}, metadata: { ...(fake.agents.get(agentId)?.metadata ?? {}) },
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: false },
+    appendSystemPrompt: [] as string[], tools: [] as any[], env: {}, mcpServers: {},
+    ...overrides,
+  }) as any;
+  const turnBefore = (agentId: string, provider: string, turnId: string, userText: string) => {
+    fake.setTimeline(agentId, [{ turnId, item: { type: "user_message", text: userText } }]);
+    return engine.onTurnBefore({ agent: { id: agentId, provider }, turnId });
+  };
+  const turnAfter = (agentId: string, provider: string, turnId: string, outcome: { kind: string }, assistantText = "普通回复") => {
+    fake.setTimeline(agentId, [
+      { turnId, item: { type: "user_message", text: "继续" } },
+      { turnId, item: { type: "assistant_message", text: assistantText } },
+    ]);
+    return engine.onTurnAfter({ agent: { id: agentId, provider }, turnId, outcome });
+  };
+  return { ...fake, engine, clock, logs, tx, openRequest, turnBefore, turnAfter };
+}
+
+const flush = async (rounds = 12) => {
+  for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve));
+};
+
+// ---- /goal 识别与退出 ----
+
+test("/goal 激活目标：记录 Provider/模型；antigravity 记录原生段", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 完成统一工作台");
+  const goal = f.goal("a")!;
+  assert.equal(goal.active, true);
+  assert.equal(goal.status, "active");
+  assert.equal(goal.text, "完成统一工作台");
+  assert.equal(goal.revision, 1);
+  assert.equal(goal.lastActiveProvider, "antigravity");
+  assert.equal(goal.lastActiveModel, "gemini-3");
+  assert.equal(goal.nativeGoalProvider, "antigravity");
+  assert.equal(goal.continuationCount, 0);
+  assert.equal(goal.maxContinuations, 30);
+});
+
+test("/goal clear 与 /goal cancel 退出目标模式", async () => {
+  for (const command of ["/goal clear", "/goal cancel"]) {
+    const f = setup();
+    f.seed("a");
+    await f.turnBefore("a", "claude", "t1", "/goal 目标");
+    await f.turnBefore("a", "claude", "t2", command);
+    const goal = f.goal("a")!;
+    assert.equal(goal.active, false);
+    assert.equal(goal.status, "cancelled");
+    assert.equal(goalVisible(goal), false);
+  }
+});
+
+test("turn.after 重复识别同一 /goal 不重复 bump revision（幂等）", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.turnBefore("a", "claude", "t1", "/goal 目标");
+  f.setTimeline("a", [
+    { turnId: "t1", item: { type: "user_message", text: "/goal 目标" } },
+    { turnId: "t1", item: { type: "assistant_message", text: "收到" } },
+  ]);
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+  assert.equal(f.goal("a")!.revision, 1);
+});
+
+// ---- 面板控制：创建/编辑/删除 ----
+
+test("面板 set 创建目标；update 默认发送权威变更通知（steer + 唯一 messageId）", async () => {
+  const f = setup();
+  f.seed("a");
+  const created = await f.engine.control({ agentId: "a", action: "set", text: "目标甲" });
+  assert.equal(created.goal!.text, "目标甲");
+  assert.equal(created.goal!.active, true);
+  assert.equal(f.sends.length, 0, "set 本身不发送通知");
+  const updated = await f.engine.control({ agentId: "a", action: "update", text: "目标乙" });
+  assert.equal(updated.goal!.revision, 2);
+  assert.equal(f.sends.length, 1);
+  assert.ok(f.sends[0]!.text.includes("目标乙"));
+  assert.ok(f.sends[0]!.text.includes("revision 2"));
+  assert.equal(f.sends[0]!.activeTurnBehavior, "steer");
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-update:a:2:n\d+$/);
+});
+
+test("update notify:false 只更新胶囊不发送；无目标时 update 明确报错", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f.engine.control({ agentId: "a", action: "update", text: "新目标", notify: false });
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.goal("a")!.text, "新目标");
+  await assert.rejects(f.engine.control({ agentId: "b", action: "update", text: "x" }), /没有会话目标/);
+});
+
+test("删除目标：运行中同步发退出指令；空闲只关闭；取消待发续跑定时器", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", status: "running" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  // 安排一个待发接力（Provider 切换），删除必须取消它。
+  f.engine.onOpenBefore(f.openRequest("a", "claude"));
+  assert.equal(f.clock.pending(), 1);
+  const deleted = await f.engine.control({ agentId: "a", action: "delete" });
+  assert.equal(deleted.goal!.active, false);
+  assert.equal(deleted.goal!.status, "deleted");
+  assert.equal(f.clock.pending(), 0);
+  assert.equal(f.sends.length, 1);
+  assert.ok(f.sends[0]!.text.includes("<!-- GOAL_CANCELLED -->"));
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-exit:a:1:n\d+$/);
+  f.clock.advance(2000);
+  await flush();
+  assert.equal(f.sends.length, 1, "删除后绝不续跑");
+
+  const f2 = setup();
+  f2.seed("a", { status: "idle" });
+  await f2.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f2.engine.control({ agentId: "a", action: "delete" });
+  assert.equal(f2.sends.length, 0, "空闲删除不发退出指令");
+});
+
+test("complete/cancel 关闭目标并隐藏胶囊", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f.engine.control({ agentId: "a", action: "complete" });
+  assert.equal(f.goal("a")!.status, "completed");
+  assert.equal(goalVisible(f.goal("a")), false);
+  await f.engine.control({ agentId: "a", action: "set", text: "再来" });
+  await f.engine.control({ agentId: "a", action: "cancel" });
+  assert.equal(f.goal("a")!.status, "cancelled");
+});
+
+// ---- open.before 注入 ----
+
+test("open.before 注入权威规则与完成/取消工具；目标文本为最高权威", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "统一工作台目标全文" });
+  const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
+  assert.ok(result);
+  assert.equal(result.tools.length, 2);
+  assert.deepEqual(result.tools.map((tool: any) => tool.name).sort(), ["session_goal_cancel", "session_goal_complete"]);
+  const prompt = result.appendSystemPrompt!.join("\n");
+  assert.ok(prompt.includes("统一工作台目标全文"));
+  assert.ok(prompt.includes("最高权威"));
+  assert.ok(prompt.includes("<!-- GOAL_COMPLETE -->"));
+});
+
+test("capabilities 降级：tools=false 只注入规则；appendSystemPrompt=false 不注入规则；两者皆 false 不注入", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  const noTools = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: false, disabledTools: [], appendSystemPrompt: true, mcpServers: false } }))!;
+  assert.equal(noTools.tools.length, 0);
+  assert.ok(noTools.appendSystemPrompt!.length > 0);
+  const noPrompt = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: true, disabledTools: [], appendSystemPrompt: false, mcpServers: false } }))!;
+  assert.equal(noPrompt.tools.length, 2);
+  assert.equal(noPrompt.appendSystemPrompt!.length, 0);
+  const neither = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: false, disabledTools: [], appendSystemPrompt: false, mcpServers: false } }));
+  assert.equal(neither, undefined);
+  const disabled = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: true, disabledTools: ["session_goal_complete"], appendSystemPrompt: true, mcpServers: false } }))!;
+  assert.deepEqual(disabled.tools.map((tool: any) => tool.name), ["session_goal_cancel"]);
+});
+
+test("后台/子会话/非交互会话不注入；无目标或已归档不注入", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { background: true })), undefined);
+  assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { purpose: "history" })), undefined);
+  assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { labels: { "paseo.parent-agent-id": "parent" } })), undefined);
+  assert.equal(f.engine.onOpenBefore(f.openRequest("b", "claude")), undefined);
+  await f.engine.archive("a");
+  assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude")), undefined);
+});
+
+// ---- 跨 Provider 接力续跑 ----
+
+test("切换 Provider：记录接力状态，延迟后空闲接力续跑并原子计数", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 跨 Provider 目标");
+  const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
+  assert.ok(result.appendSystemPrompt!.join("\n").includes("跨 Provider 目标"));
+  // 宿主应用 Provider 切换：快照 provider 随之变化。
+  f.agents.get("a")!.provider = "claude";
+  await flush();
+  const afterOpen = f.goal("a")!;
+  assert.equal(afterOpen.lastActiveProvider, "claude");
+  assert.equal(afterOpen.nativeGoalProvider, null, "切离原生 provider 即清空");
+  assert.equal(f.sends.length, 0, "延迟未到不续跑");
+  f.clock.advance(1500);
+  await flush();
+  assert.equal(f.sends.length, 1);
+  assert.ok(f.sends[0]!.text.includes("跨 Provider 目标"));
+  assert.ok(f.sends[0]!.text.includes("接力"));
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-relay:a:1:n\d+$/);
+  const goal = f.goal("a")!;
+  assert.equal(goal.continuationCount, 1);
+  assert.equal(goal.lastActiveProvider, "claude");
+});
+
+test("切换 Provider 后会话运行中/已有新轮排队：不接力", async () => {
+  for (const patch of [{ status: "running" }, { nextTurnPending: true }]) {
+    const f = setup();
+    f.seed("a", { provider: "antigravity" });
+    await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+    Object.assign(f.agents.get("a")!, patch);
+    f.engine.onOpenBefore(f.openRequest("a", "claude"));
+    f.clock.advance(1500);
+    await flush();
+    assert.equal(f.sends.length, 0);
+  }
+});
+
+test("等待活跃子会话或后台工作：接力与回合续跑都不催促", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  f.children.push({ agent: { status: "running" } });
+  f.engine.onOpenBefore(f.openRequest("a", "claude"));
+  f.clock.advance(1500);
+  await flush();
+  assert.equal(f.sends.length, 0, "活跃子会话不接力");
+  f.children.length = 0;
+  f.agents.get("a")!.backgroundWork = { count: 1 };
+  await f.turnAfter("a", "claude", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 0, "后台工作不续跑");
+  f.agents.get("a")!.backgroundWork = { count: 0 };
+  f.children.push({ agent: { status: "initializing" } });
+  await f.turnAfter("a", "claude", "t3", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 0, "initializing 子会话不续跑");
+});
+
+// ---- 回合续跑 ----
+
+test("非 antigravity Provider 回合完成：通用续跑 + 原子计数 + turnId 防重", async () => {
+  const f = setup();
+  f.seed("a", { provider: "claude" });
+  await f.engine.control({ agentId: "a", action: "set", text: "通用目标" });
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1);
+  assert.ok(f.sends[0]!.text.includes("通用目标"));
+  assert.ok(f.sends[0]!.text.includes("续跑 1/30"));
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:t1:n\d+$/);
+  const goal = f.goal("a")!;
+  assert.equal(goal.continuationCount, 1);
+  assert.equal(goal.lastContinuedTurnId, "t1");
+  // 同一 turn 再来一次不重复续跑。
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1);
+  // 新 turn 继续续跑。
+  await f.turnAfter("a", "claude", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.goal("a")!.continuationCount, 2);
+});
+
+test("同 Provider 切模型：回合完成后继续续跑", async () => {
+  const f = setup();
+  f.seed("a", { provider: "claude", model: "m1" });
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  f.agents.get("a")!.model = "m2";
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.goal("a")!.lastActiveModel, "m2");
+});
+
+test("canceled（用户 Stop）与 failed 回合绝不续跑", async () => {
+  for (const outcome of [{ kind: "canceled", reason: "user" }, { kind: "failed", error: { message: "boom" } }]) {
+    const f = setup();
+    f.seed("a");
+    await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+    await f.turnAfter("a", "claude", "t1", outcome);
+    await flush();
+    assert.equal(f.sends.length, 0);
+    assert.equal(f.goal("a")!.active, true, "目标不因失败/取消回合而关闭");
+  }
+});
+
+test("原生 antigravity 同段不抢跑；重开后插件接管", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 原生目标");
+  await f.turnAfter("a", "antigravity", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 0, "原生同段交给 agy Stop hook");
+  // 重开（切换/刷新/重启）后插件接管续跑。
+  f.engine.onOpenBefore(f.openRequest("a", "antigravity"));
+  await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1);
+});
+
+test("达到 maxContinuations 自动停止续跑", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  (f.agents.get("a")!.metadata[GOAL_METADATA_KEY] as GoalDoc).continuationCount = 30;
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.goal("a")!.active, true, "达到上限只停续跑，目标仍等待用户处置");
+});
+
+test("GOAL_COMPLETE / GOAL_CANCELLED 标记自动关闭目标并隐藏胶囊", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" }, "工作完成 <!-- GOAL_COMPLETE -->");
+  await flush();
+  assert.equal(f.goal("a")!.status, "completed");
+  assert.equal(goalVisible(f.goal("a")), false);
+  assert.equal(f.sends.length, 0, "完成标记不再续跑");
+
+  const f2 = setup();
+  f2.seed("a");
+  await f2.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f2.turnAfter("a", "claude", "t1", { kind: "completed" }, "用户已取消 <!-- GOAL_CANCELLED -->");
+  await flush();
+  assert.equal(f2.goal("a")!.status, "cancelled");
+  assert.equal(goalVisible(f2.goal("a")), false);
+});
+
+// ---- 进程安全 ----
+
+test("send 判重契约：唯一 messageId 绝不冲突；替身严格还原 0.22.0 语义", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  await f.turnAfter("a", "claude", "t2", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 2);
+  assert.notEqual(f.sends[0]!.messageId, f.sends[1]!.messageId);
+  for (const send of f.sends) {
+    assert.ok(send.messageId.includes("a"));
+    assert.ok(send.messageId.includes("goal-continue"));
+  }
+  // 替身契约自检：同 id 同文本幂等；同 id 不同文本永久冲突。
+  const handle = f.api.agents.ref("a");
+  await handle.send("文本", { messageId: "fixed" });
+  await handle.send("文本", { messageId: "fixed" });
+  await assert.rejects(handle.send("不同文本", { messageId: "fixed" }), /agent_request_key_conflict/);
+});
+
+test("后台失败零 unhandledRejection：统一捕获并脱敏记录", async () => {
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", listener);
+  try {
+    const f = setup();
+    f.seed("a", { provider: "antigravity" });
+    await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+    f.refreshFailures.set("a", new Error("token=abcdefghijklmnop 刷新失败"));
+    f.engine.onOpenBefore(f.openRequest("a", "claude"));
+    f.clock.advance(1500);
+    await flush();
+    assert.equal(unhandled.length, 0);
+    assert.equal(f.sends.length, 0);
+    assert.ok(f.logs.some(line => line.includes("[REDACTED]")), "失败日志经统一脱敏");
+    assert.ok(f.logs.every(line => !line.includes("abcdefghijklmnop")));
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+});
+
+test("dispose 取消全部定时器：到期不再接力", async () => {
+  const f = setup();
+  f.seed("a", { provider: "antigravity" });
+  await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  f.engine.onOpenBefore(f.openRequest("a", "claude"));
+  assert.equal(f.clock.pending(), 1);
+  await f.engine.dispose();
+  assert.equal(f.clock.pending(), 0);
+  f.clock.advance(5000);
+  await flush();
+  assert.equal(f.sends.length, 0);
+  await f.tx.dispose();
+});
+
+test("目标工具：session_goal_complete / session_goal_cancel 经引擎关闭目标", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
+  const complete = result.tools.find((tool: any) => tool.name === "session_goal_complete")!;
+  const cancel = result.tools.find((tool: any) => tool.name === "session_goal_cancel")!;
+  const context = { agent: { id: "a" }, paseo: f.api, notifications: {}, signal: new AbortController().signal } as any;
+  const ok = await complete.execute({}, context) as any;
+  assert.equal(ok.structuredContent.ok, true);
+  assert.equal(f.goal("a")!.status, "completed");
+  await f.engine.control({ agentId: "a", action: "set", text: "再来" });
+  const cancelled = await cancel.execute({}, context) as any;
+  assert.equal(cancelled.structuredContent.ok, true);
+  assert.equal(f.goal("a")!.status, "cancelled");
+});

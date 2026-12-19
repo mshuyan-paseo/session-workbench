@@ -1,0 +1,149 @@
+import { useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useRpc, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
+import { requirementRpc, type RequirementView } from "../../shared/contracts";
+import { clearableRequirementCount } from "../../shared/requirements";
+import { RequirementCard } from "./card";
+import { useRequirementView } from "./requirement-view";
+import { fontSizeOf, trackMetrics } from "./theme";
+
+/**
+ * 一个会话的需求清单面板，从胶囊点开。`seed` 是胶囊已持有的视图，
+ * 代理快照尚未进入宿主缓存时先直接展示它（读取中占位）。
+ *
+ * 对齐 Paseo v0.21.4 原生「任务 / 子代理」轨道面板：宿主弹层/抽屉是「原始画布，不带外边距」，
+ * 左缘由行的 marginHorizontal 4 + paddingHorizontal 8 = 12 与宿主抽屉标题 paddingHorizontal 12 对齐；
+ * 不再渲染信息栏（摘要/刷新/桌面标题/关闭），宿主已提供抽屉标题，桌面弹层点外部/Esc 关闭。
+ * v0.3.1+（dev）：视图经官方 useAgent 从代理 metadata 原生响应式读取，写入后宿主广播即自动
+ * 更新，无需挂载 refresh；两个受控写动作仍经 RPC 串行事务落 agent.metadata。
+ * 清理操作行放在列表上方、滚动区之外固定可见（原生 ComposerTrackActions 的位置），
+ * 下方一条 MenuSeparator 式分隔线（仅当下面还有列表行）。
+ * 滚动区不设固定 maxHeight：flexGrow 0 / flexShrink 1，由宿主 80% 屏高 / 440 上限约束。
+ *
+ * 需求维护以对话中的 Agent 工具为主；面板提供两个受控写动作：
+ * ① 「清理已完成/已取消」一键移除已结束条目，完整保留未完成条目且编号序列绝不重置，
+ *    清理到 0 条时视图自动隐藏、同步收起 PC 与移动端胶囊并关闭面板；
+ * ② 点击单条原地手风琴展开（仅展开一条），未完成条目（pending/in_progress/waiting）
+ *    可在备注下方「标记完成 / 取消需求」手动关单（set_status 串行事务）。
+ * 两个写动作共用 operating/busy 锁防并发竞态；失败在面板内展示错误原文，不吞异常。
+ * 展开卫生：手动关单成功后自动收起刚关单的条目；清理后若展开项已被移除则复位展开态。
+ */
+export function RequirementPanel({ agentId, theme, layout, close, seed }: PluginComposerPillPopoverProps & { seed?: RequirementView | null }) {
+  const call = useRpc(requirementRpc);
+  const view = useRequirementView(agentId, seed);
+  const [busy, setBusy] = useState<null | "clear" | "status">(null);
+  const [error, setError] = useState<{ kind: "clear" | "status"; message: string } | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const operating = useRef(false);
+  const c = theme.colors;
+  const compact = layout.compact;
+  const m = trackMetrics(compact);
+  const base = fontSizeOf(theme, "base", compact ? 15 : 14);
+  const sm = fontSizeOf(theme, "sm", compact ? 13 : 12);
+  const summary = view?.summary;
+  const clearableCount = clearableRequirementCount(view);
+  const hasRows = Boolean(view && view.items.length > 0);
+
+  async function clearClosed() {
+    if (operating.current) return;
+    operating.current = true; setBusy("clear"); setError(null);
+    try {
+      const next = await call({ agentId, action: "clear_closed" });
+      // 展开卫生：展开项若已不在清理后的清单中，复位展开态，避免残留指向已移除条目。
+      setExpandedId(current => current === null || next.items.some(item => item.id === current) ? current : null);
+      // 清理到 0 条：胶囊自动隐藏，关闭面板；仍有未完成项：保持面板打开展示剩余列表。
+      if (!next.visible) close();
+    } catch (e) { setError({ kind: "clear", message: e instanceof Error ? e.message : String(e) }); }
+    finally { operating.current = false; setBusy(null); }
+  }
+
+  /** 手动关单：与清理共用 operating 锁；成功后服务端推送最新视图，面板原地更新不关闭，
+   * 并自动收起刚关单的条目（展开卫生）；失败保留展开态便于重试。 */
+  async function markItem(itemId: string, status: "done" | "cancelled") {
+    if (operating.current) return;
+    operating.current = true; setBusy("status"); setError(null);
+    try {
+      await call({ agentId, action: "set_status", itemId, status });
+      setExpandedId(current => current === itemId ? null : current);
+    } catch (e) { setError({ kind: "status", message: e instanceof Error ? e.message : String(e) }); }
+    finally { operating.current = false; setBusy(null); }
+  }
+
+  /** 手风琴：仅展开一条；再点同一条收起。 */
+  function toggleRow(itemId: string) {
+    setExpandedId(current => current === itemId ? null : itemId);
+  }
+
+  const clearFailed = error?.kind === "clear";
+  const clearLabel = summary && summary.done > 0 && summary.cancelled > 0 ? "清理已完成和已取消"
+    : summary && summary.done > 0 ? "清理已完成"
+    : "清理已取消";
+  const trailing = busy === "clear" ? "清理中…" : clearFailed ? "清理失败，点按重试" : String(clearableCount);
+
+  return (
+    <View
+      testID="requirement-checklist-panel"
+      style={{
+        width: compact ? "100%" : 380,
+        maxWidth: "100%",
+        flexShrink: 1,
+        minHeight: 0,
+        paddingTop: compact ? 0 : 4,
+        paddingBottom: 4,
+      }}
+    >
+      {/* 清理操作行：列表上方、滚动区之外固定可见；与列表行同一条轨道尺寸，
+          按下或鼠标悬停填充 surface2（原生 rowActive）。仅 clearableCount > 0 时渲染。 */}
+      {clearableCount > 0 && (
+        <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="清理已完成和已取消的需求"
+            disabled={busy !== null}
+            onPress={() => void clearClosed()}
+            onHoverIn={() => setHovered(true)}
+            onHoverOut={() => setHovered(false)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: m.gap,
+              marginHorizontal: m.rowMarginH,
+              paddingHorizontal: m.rowPaddingH,
+              paddingVertical: m.rowPaddingV,
+              minHeight: m.rowMinHeight,
+              borderRadius: m.radius,
+              backgroundColor: pressed || hovered ? c.surface2 : "transparent",
+            })}
+          >
+            <Icon name="ListX" size={m.actionIcon} color={c.foregroundMuted} />
+            <Text style={{ flex: 1, fontSize: base, color: c.foreground }}>{clearLabel}</Text>
+            <Text style={{ fontSize: sm, color: clearFailed ? c.statusWarning : c.foregroundMuted }}>{trailing}</Text>
+          </Pressable>
+          {/* 原生 MenuSeparator 式分隔线：仅当下面还有列表行时显示（divided={rows.length > 0}）。 */}
+          {hasRows && <View style={{ height: 1, marginVertical: 4, backgroundColor: c.border }} />}
+        </>
+      )}
+      {/* 写动作失败时在面板内展示错误原文（清理或手动关单），不关闭面板、不吞异常；
+          paddingBottom 4（spacing[1]）与下方列表留出呼吸。 */}
+      {!!error && (
+        <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning, paddingHorizontal: 12, paddingBottom: 4 }}>{error.message}</Text>
+      )}
+      {/* 滚动区：不设固定 maxHeight，由宿主弹层 440 / 底抽屉 80% 屏高约束，长列表在列表区内滚动。 */}
+      <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
+        {hasRows
+          ? <RequirementCard
+              items={view!.items}
+              theme={theme}
+              compact={compact}
+              expandedId={expandedId}
+              onToggle={toggleRow}
+              busy={busy !== null}
+              onSetStatus={(itemId, status) => void markItem(itemId, status)}
+            />
+          : <Text style={{ fontSize: sm, color: c.foregroundMuted, paddingHorizontal: 12, paddingVertical: 12 }}>{!view ? "正在读取需求…" : "暂无需求"}</Text>}
+      </ScrollView>
+    </View>
+  );
+}

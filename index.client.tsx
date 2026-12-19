@@ -1,0 +1,116 @@
+import { Platform } from 'react-native';
+import type { PluginClientContext, PluginComposerPillItemProps } from '@getpaseo/plugin/client';
+import { ComposerPill } from '@getpaseo/plugin/client/ui';
+import { ANNOTATION_SOURCE_ID, annotationSearchRpc, AttachmentSync } from './shared/attachment.ts';
+import { annotationsStateSubscription, mobileStateRpc, webDiagnosticRpc } from './shared/mobile-rpc.ts';
+import { goalVisible } from './shared/goal/contracts';
+import { SessionRegistry } from './client/annotations/sessions.ts';
+import { createInstanceId, type PluginRuntime } from './client/annotations/runtime.ts';
+import { createEditorController } from './client/annotations/editor-state.ts';
+import { createAnnotationPillItem } from './client/annotations/annotations.tsx';
+import { registerNativeSurfaces } from './client/annotations/native.tsx';
+import { createToastBridge } from './client/annotations/toast-bridge.ts';
+import { startWebAnnotations } from './client/annotations/web.ts';
+import { RequirementPanel } from './client/requirements/requirement-panel';
+import { requirementPill, useRequirementView } from './client/requirements/requirement-view';
+import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
+import { goalPillLabel, useGoalView } from './client/goal/goal-view';
+
+/** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
+function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+  const view = useRequirementView(agentId);
+  const pill = requirementPill(view);
+  if (!pill) return null;
+  return <ComposerPill icon="ClipboardList" title={pill.title} label={pill.label}
+    onPress={() => openPopover(props => <RequirementPanel {...props} seed={view} />)} />;
+}
+
+/** 会话目标胶囊：仅目标 active 且未归档时显示；删除/完成/取消/归档后立即隐藏。 */
+function GoalPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+  const goal = useGoalView(agentId);
+  if (!goalVisible(goal)) return null;
+  return <ComposerPill icon="Target" title="会话目标" label={goalPillLabel(goal)}
+    onPress={() => openPopover(props => <GoalPanel {...props} />)} />;
+}
+
+/**
+ * 会话工作台统一客户端入口（3 合 1）：目标胶囊 session-goal、需求胶囊
+ * requirement-checklist、批注胶囊 annotations 与全部批注原有入口。
+ * 每个 contribute 实例一套完全隔离的批注运行时（桌面同窗多宿主并行）。
+ */
+export default function contribute(client: PluginClientContext) {
+  // One fully isolated runtime per contribute instance: the desktop app may
+  // run several hosts side by side in the same window/DOM.
+  const instanceId = createInstanceId();
+  const sync = new AttachmentSync();
+  const editor = createEditorController();
+  const toast = createToastBridge();
+  // Every platform reads and writes the host-persisted drafts through the same
+  // RPC, and receives remote changes through the same host subscription.
+  const registry = new SessionRegistry(
+    request => client.rpc(mobileStateRpc, request),
+    (scope, onEvent, onClosed) => {
+      const handle = client.subscribe(annotationsStateSubscription, { scope }, onEvent, {
+        onClosed: closed => onClosed?.(closed.error),
+      });
+      // A corrupt draft or a schema-rejected acknowledgement rejects `ready`;
+      // the read RPC surfaces the same failure, so this only prevents an
+      // unhandled rejection when the subscription itself is refused.
+      handle.ready.catch(() => { /* surfaced through session.error / load() */ });
+      return handle;
+    },
+  );
+  // One report per reason per instance: a remounting pill must not spam the host
+  // log, and a failed report never breaks the annotation flow (manual fallback).
+  const reportedWebDiagnostics = new Set<string>();
+  const runtime: PluginRuntime = {
+    instanceId, client, registry, sync, editor, toast,
+    reportWebDiagnostic: (reason, selectorCount, detail) => {
+      if (reportedWebDiagnostics.has(reason)) return;
+      reportedWebDiagnostics.add(reason);
+      void client.rpc(webDiagnosticRpc, { reason, selectorCount, detail }).catch(() => { /* diagnostics are best-effort */ });
+    },
+  };
+  const removers = [
+    client.addAttachmentSource({
+      id: ANNOTATION_SOURCE_ID,
+      title: '聊天批注',
+      icon: 'MessageSquareText',
+      pickerTitle: '聊天批注',
+      searchPlaceholder: '批注从聊天选区创建',
+      search: annotationSearchRpc,
+    }),
+    client.addComposerPillItem({ id: 'annotations', title: '聊天批注', Component: createAnnotationPillItem(runtime) }),
+    client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
+    client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: GoalPill }),
+    client.addScreen({ id: 'session-goal-edit', title: '设置会话目标', Component: GoalEditScreen }),
+    // 无原生 /goal 的 Provider（Claude/DSH 等）经 Command Center 设置目标。
+    client.addCommandCenterItem({
+      id: 'session-goal-set',
+      title: '设置会话目标',
+      icon: 'Target',
+      context: 'agent',
+      onSelect: ({ agent, openScreen }) => openScreen({ screenId: 'session-goal-edit', params: { agentId: agent.id } }),
+    }),
+  ];
+  if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
+  const stopWeb = startWebAnnotations(runtime);
+  if (Platform.OS === 'web') {
+    // Desktop/browser: the same annotation flow as the context menu, reachable
+    // from Settings → Shortcuts and the Command Center without touching the host
+    // context menu.
+    removers.push(client.addAction({
+      id: 'annotate-selection',
+      title: '批注选中的聊天文字',
+      icon: 'MessageSquarePlus',
+      context: 'global',
+      run: () => { runtime.annotateSelection?.(); },
+    }));
+    removers.push(client.addKeybinding({ action: 'annotate-selection', combo: 'Mod+Shift+A' }));
+  }
+  return () => {
+    stopWeb();
+    for (const remove of removers) remove();
+    registry.dispose();
+  };
+}

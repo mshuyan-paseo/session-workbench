@@ -1,0 +1,246 @@
+# 会话工作台 — 原始需求档案
+
+- 插件 ID：`session-workbench`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：会话目标胶囊可见、可编辑、可删除
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 2/§1 节）
+- 原始需求：会话处于目标模式时，输入框上方显示极简目标胶囊；点开能看到目标全文、状态、当前 Provider/模型与续跑次数；用户可以原地编辑目标（保存即更新胶囊，默认立即通知会话按新目标执行，也可关闭通知），也可以删除目标（二次确认防误触；删除即彻底退出目标模式，正在运行时同步通知 AI 终止循环）；删除/完成/取消/归档后胶囊立即隐藏；操作失败在面板内看到脱敏错误信息。
+- 验收场景与真实宿主契约：
+  1. 真实宿主中目标持久化于 `agent.metadata["session-workbench-goal"]`，客户端经官方 `useAgent` 原生响应式读取，宿主写入广播后 PC/移动端胶囊同步更新，守护进程重启水合后自动恢复；编辑经 RPC 串行事务 `revision+1`，默认通知经 `paseo.agents.ref().send` 携带唯一 `messageId`（`session-workbench:goal-update:<agentId>:<rev>:<nonce>`）与 `activeTurnBehavior: "steer"`。
+  2. 删除时若会话 `status === "running"`，同步发送唯一 `messageId` 的退出指令（含 `<!-- GOAL_CANCELLED -->` 指引）；空闲删除不发指令；任何待发续跑定时器被取消；面板写操作有互斥锁，失败展示脱敏错误不吞异常。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/engine.test.ts` :: `面板 set 创建目标`
+  - `tests/goal/engine.test.ts` :: `删除目标：运行中同步发退出指令`
+  - `tests/goal/engine.test.ts` :: `complete/cancel 关闭目标并隐藏胶囊`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel`
+
+### REQ-02：切换 Provider 或模型后目标模式持续执行
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` 第 3/§1 节）
+- 原始需求：只要目标仍存在，切换 Provider 或切换模型后会话继续以目标模式执行：新 Provider 自动承接最新权威目标；空闲时自动接力续跑，不需要用户重新下达目标。
+- 验收场景与真实宿主契约：
+  1. `agent.open.before` 检测 `request.provider !== goal.lastActiveProvider` 的真实切换：记录待接力状态（钩子内不 await 对正在打开代理的写入）、切离原生 provider 时清空 `nativeGoalProvider`，短延迟（默认 1500ms，可注入时钟）后经 `refresh()` 确认会话 `idle`、目标仍 active、无等待工作才发送唯一 `messageId` 的接力指令并原子递增 `continuationCount`。
+  2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或非 antigravity Provider 回合完成后通用续跑；原生 antigravity `/goal` 同段（Provider/模型未变且未重开）不与 agy Stop hook 抢跑，重开后插件接管。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/engine.test.ts` :: `切换 Provider：记录接力状态`
+  - `tests/goal/engine.test.ts` :: `同 Provider 切模型`
+  - `tests/goal/engine.test.ts` :: `非 antigravity Provider 回合完成`
+  - `tests/goal/engine.test.ts` :: `原生 antigravity 同段不抢跑`
+
+### REQ-03：续跑不误催、不盲续、有上限
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 续跑引擎条款）
+- 原始需求：等待子会话回调或后台工作时正常挂起，不被插件催促；用户手动 Stop（canceled）或回合失败（failed）绝不盲目续跑；续跑达到上限（默认 30）自动停止，目标仍保留等待用户处置。
+- 验收场景与真实宿主契约：
+  1. 续跑前检查 `snapshot.backgroundWork.count === 0` 且 `paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": agentId } } })` 无 running/initializing 子会话；列表读不全或读失败一律保守视为有等待工作。
+  2. 仅 `outcome.kind === "completed"` 触发续跑；`turnId` 防重（同一回合绝不续跑两次）；`continuationCount >= maxContinuations` 停止；会话 running 或 `nextTurnPending` 时不续跑。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/engine.test.ts` :: `等待活跃子会话或后台工作`
+  - `tests/goal/engine.test.ts` :: `canceled（用户 Stop）与 failed`
+  - `tests/goal/engine.test.ts` :: `达到 maxContinuations`
+  - `tests/goal/engine.test.ts` :: `切换 Provider 后会话运行中`
+
+### REQ-04：/goal 命令识别与目标自动关闭
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 多入口感知条款）
+- 原始需求：在支持原生 `/goal` 的 Provider（如 Antigravity）中输入 `/goal <目标>` 自动激活目标模式，`/goal clear` 或 `/goal cancel` 退出；AI 回复输出 `<!-- GOAL_COMPLETE -->` 或 `<!-- GOAL_CANCELLED -->` 时目标自动关闭、胶囊隐藏。
+- 验收场景与真实宿主契约：
+  1. `agent.turn.before` 与 `agent.turn.after` 经 `timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })` 读取本轮 `user_message`，按 `/^\s*\/goal(?:\s+([\s\S]+))?$/i` 匹配；两钩子重复识别同一目标幂等（不重复 bump revision）。
+  2. 完成/取消标记在回合结束后立即置 `active: false` 与对应 status，宿主广播后全端胶囊隐藏，且不再续跑。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/parse.test.ts` :: `/goal 目标文本识别`
+  - `tests/goal/parse.test.ts` :: `/goal clear 与 /goal cancel`
+  - `tests/goal/engine.test.ts` :: `/goal 激活目标`
+  - `tests/goal/engine.test.ts` :: `GOAL_COMPLETE / GOAL_CANCELLED 标记`
+
+### REQ-05：目标模式权威规则注入与完成/取消工具
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 agent.open.before 注入条款）
+- 原始需求：目标激活期间每次打开交互根会话都注入目标模式权威规则：胶囊最新目标全文为唯一权威目标，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话时不误判完成；并提供完成/取消工具；无原生 `/goal` 的 Provider（Claude/DSH 等）可经 Command Center「设置会话目标」创建目标。
+- 验收场景与真实宿主契约：
+  1. 仅交互根会话注入（后台、非交互、含 `paseo.parent-agent-id` 标签的子会话排除）；按 `capabilities` 条件注入：`tools === false` 不附工具、`disabledTools` 过滤、`appendSystemPrompt === false` 不注入规则；规则文本始终包含标记回退输出方式。
+  2. `session_goal_complete` / `session_goal_cancel` 工具 execute 经引擎串行事务关闭目标，失败返回脱敏结构化错误；Command Center 项打开目标设置屏，经 `session-workbench.goal.control` RPC 创建/编辑。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/engine.test.ts` :: `open.before 注入权威规则`
+  - `tests/goal/engine.test.ts` :: `capabilities 降级`
+  - `tests/goal/engine.test.ts` :: `后台/子会话/非交互会话不注入`
+  - `tests/goal/engine.test.ts` :: `目标工具`
+
+### REQ-06：需求清单工具与提示词（继承 requirement-checklist）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——继承自 `requirement-checklist` 仓库（OVERVIEW.md「内置工具」节，v0.4.0）；工具名兼容由 `dispatch-52-session-workbench.md` 第 4 条用户批准
+- 原始需求：交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 两个工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容）：用户陆续提出的需求被自动归集、按编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），防止长会话遗漏与前后矛盾；整批校验一次写入，任一条非法整批拒绝。
+- 验收场景与真实宿主契约：
+  1. 真实宿主 `agent.open.before` 仅对交互根会话注入，尊重 `capabilities.tools/disabledTools/appendSystemPrompt`；编号 R1..Rn 单调签发永不复用，单会话 200 条上限；未知 id 明确报错列出有效编号。
+  2. 并发 upsert 经按 agentId 串行事务 + 每次写入前新鲜读，不丢更新；损坏/归属不符 fail-closed 保留原数据；归档会话直接写入时恢复可见。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/upsert.test.ts` :: `按 id 合并覆写`
+  - `tests/requirements/upsert.test.ts` :: `未知 id 整批拒绝`
+  - `tests/requirements/list.test.ts` :: `open 返回 pending`
+  - `tests/requirements/injection.test.ts` :: `交互根会话获得两个工具`
+  - `tests/requirements/store.test.ts` :: `同会话并发 upsert 串行写入`
+
+### REQ-07：需求胶囊与面板交互（继承 requirement-checklist）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——继承自 `requirement-checklist` 仓库（OVERVIEW.md「面板设计」节，v0.3.0/v0.4.0）
+- 原始需求：输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按轨道几何展示需求行；waiting 待确认态醒目；单条手风琴展开看进展备注；未完成项可手动标记完成/取消；已结束项一键清理，清理到 0 胶囊自动收起；视图经官方 useAgent 原生响应式，重启后自动恢复，绝不串会话。
+- 验收场景与真实宿主契约：
+  1. G2 真实渲染结构门禁覆盖胶囊显隐口径、面板全状态、手风琴与手动关单、清理交互、compact/wide 几何、按钮绝不嵌套按钮。
+  2. 手动关单与清理经 RPC 串行事务落 metadata，宿主广播全端；失败面板内展示错误原文不吞异常；busy/operating 锁防重入。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：混合`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `结构卫生`
+  - `tests/requirements/client.test.ts` :: `requirementPill 文案口径`
+  - `tests/requirements/set-status.test.ts` :: `set_status`
+
+### REQ-08：需求旧数据无损迁移（双键兼容 + 旧账本）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` 第 4/§2 节）；旧账本迁移逻辑继承自 `requirement-checklist`（历史提交与文档还原，待用户核对）
+- 原始需求：历史会话的需求数据零丢失：优先读新键 `session-workbench-requirements`，新键不存在时无缝回退旧键 `requirement-checklist`；首次写入迁至新键且旧键原样保留可安全回滚；极早期 `plugin-settings/requirement-checklist` 文件账本继续一次性无损迁入。
+- 验收场景与真实宿主契约：
+  1. 服务端读路径与客户端 useAgent 派生都双键回退；新键优先；损坏的新键不回退旧键（fail-closed）。
+  2. 旧账本迁移：已有新/旧 metadata 键的代理跳过绝不覆盖；已删除代理跳过记警告；索引损坏目录扫描兜底；全部成功才写标记，失败幂等重试；旧文件原样保留。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/legacy-key.test.ts` :: `只有旧键`
+  - `tests/requirements/legacy-key.test.ts` :: `首次写入迁至新键`
+  - `tests/requirements/legacy-key.test.ts` :: `旧文件账本迁移`
+  - `tests/requirements/migration.test.ts` :: `多会话逐条无损迁入`
+
+### REQ-09：桌面 Web 聊天批注（继承 chat-annotations）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——继承自 `chat-annotations` 仓库（OVERVIEW.md 首段至 v0.3.7 节，v0.5.0）
+- 原始需求：桌面/浏览器中选中聊天文字右键「批注」写问题；原文高亮与图标可改可删；全部待发送批注维护成一个官方汇总附件随原输入框发送；动态 CommonMark 围栏与结束标签中和保证引用内容永远是数据；流式漂移按四级安全回退重定位；锚点缺失/不唯一时降级手动引用并上报结构化诊断；`Mod+Shift+A` 与 Command Center 可达；操作失败走官方 useToast。
+- 验收场景与真实宿主契约：
+  1. 真实 Chromium E2E（verify:ui test:browser）覆盖选区建批注、汇总附件内容与顺序、编辑/删除、发送后清理、双主机隔离、锚点退化诊断、失败提示。
+  2. 围栏结构单测覆盖反引号碰撞、大小写结束标签、伪造标题、多行问题围栏 opener 中和。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/browser.mjs` :: `selection context menu creates the aggregate attachment`
+  - `tests/browser.mjs` :: `send with body rides the official attachment`
+  - `tests/annotations/model.test.ts` :: `a quote containing a triple-backtick fence`
+  - `tests/annotations/model.test.ts` :: `closing tags in the quote are neutralised`
+  - `tests/annotations/attachment-sync.test.ts` :: `expectedItem is null without drafts`
+
+### REQ-10：手机端聊天批注与降级（继承 chat-annotations）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——继承自 `chat-annotations` 仓库（OVERVIEW.md「手机端」节）
+- 原始需求：手机端完成回复下方有「批注」入口，流式消息完全跳过；长按选字原生菜单出现「批注」项；私有表面缺失/损坏时静默降级不影响渲染与发送，只记一条脱敏警告并经 RPC 上报主机；无法锚定的选区弹提示不打开编辑器；Command Center「手动添加批注」列出本机在线会话粘贴引用创建。
+- 验收场景与真实宿主契约：
+  1. 原生 React 生命周期 E2E（verify:ui test:native-ui）覆盖流式跳过、菜单 present/absent/broken/late、官方附件同步、手动页只列本宿主前台会话。
+  2. 降级上报节流与恢复契约由选区菜单单测锁定；诊断只含原因码不含选区文字。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/native-ui.mjs` :: `private surface present`
+  - `tests/native-ui.mjs` :: `private surface broken`
+  - `tests/annotations/native-selection-menu.test.ts` :: `an empty sync pass is reported only after repeated passes`
+  - `tests/annotations/native-selection-menu-race.test.ts` :: `C3-A: a late rejection of an older transient report`
+
+### REQ-11：批注草稿跨端同步与主机存储（继承 chat-annotations）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——继承自 `chat-annotations` 仓库（OVERVIEW.md 草稿存储段）
+- 原始需求：未发送批注统一保存在连接主机，PC/浏览器/手机读写同一份草稿，任一端增删改其他端经官方订阅实时同步；快照携带 epoch 与单调 seq，重启/乱序不回退旧状态；写入失败不保存并原样显示错误；应用重载后草稿恢复为附件。
+- 验收场景与真实宿主契约：
+  1. 服务端存储串行队列 + 原子写（临时文件 rename），只有真实持久化的变更才推进 seq 并通知 watcher；订阅注册与初始快照原子同队。
+  2. 客户端丢弃同 epoch 旧 seq、接受新 epoch 重置；延迟 RPC 响应不回退更新的推送；retain/release 引用计数与 10 秒空闲宽限不泄漏订阅。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/annotations/mobile-storage.test.ts` :: `epoch is per instance`
+  - `tests/annotations/mobile-storage.test.ts` :: `watch delivers the initial snapshot atomically`
+  - `tests/annotations/sessions.test.ts` :: `stale pushes within one epoch are dropped`
+  - `tests/annotations/sessions.test.ts` :: `a phone add/update/remove/clear reaches the loaded PC session`
+  - `tests/annotations/server.test.ts` :: `the state subscription pushes an initial snapshot`
+
+### REQ-12：批注归档保护与保守清理（继承 chat-annotations）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——继承自 `chat-annotations` 仓库（OVERVIEW.md v0.5.0/v0.4.0 节）
+- 原始需求：归档工作区前若有未发送批注草稿先警告阻止非强制归档，用户确认后才清理；只清理宿主明确确认归档（archivedAt）会话的草稿，仅「列表里看不到」不清理（projectless 会话不可见不等于结束）；不完整遍历零删除；低于 0.22.0 宿主优雅降级为无警告照常加载。
+- 验收场景与真实宿主契约：
+  1. `workspace.archive.before` 只读统计（v2 优先于遗留孪生文件不重复计数），有草稿返回警告；`agent.archive.after` 才真正清理。
+  2. 启动清扫带 includeArchived 全量分页，50 页上限/无 cursor 视为不完整零删除；失败记警告下次重试。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/annotations/server.test.ts` :: `workspace.archive.before warns with the unsent draft count`
+  - `tests/annotations/server.test.ts` :: `an agent merely absent from the archived-inclusive list keeps its drafts`
+  - `tests/annotations/server.test.ts` :: `an incomplete 50-page agent walk removes no drafts`
+  - `tests/annotations/server.test.ts` :: `on a host without workspace.archive.before the plugin loads`
+
+### REQ-13：批注草稿目录无损迁移
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §3 草稿无损迁移条款）
+- 原始需求：新插件存储目录 `plugin-data/session-workbench` 尚无草稿而旧 `chat-annotations` 目录存在草稿时，自动只读拷贝迁移；严禁删除旧目录，确保可安全回滚；新目录已有数据绝不覆盖。
+- 验收场景与真实宿主契约：
+  1. 迁移先于任何存储读写完成；逐文件原子拷贝（临时文件 rename），单文件失败隔离记脱敏警告不阻塞；兼容真实旧默认目录 `chat-annotations-mobile` 与极早期 `chat-annotations`。
+  2. 注入自定义存储目录的测试夹具绝不触碰真实用户目录。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/annotations/draft-migration.test.ts` :: `旧目录草稿只读拷贝到新目录`
+  - `tests/annotations/draft-migration.test.ts` :: `新目录已有草稿数据`
+  - `tests/annotations/draft-migration.test.ts` :: `兼容极早期 chat-annotations 目录`
+
+### REQ-14：目标与需求并发写同一 metadata 绝不互相覆盖
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §0 MetadataTransactionManager 条款）
+- 原始需求：目标状态与需求清单并发读写同一会话 metadata 时互不覆盖：按 agentId 串行事务，每次事务内新鲜读、只改本模块键、写回；单次失败不锁死队列。
+- 验收场景与真实宿主契约：
+  1. 目标引擎与需求服务共享同一管理器实例；同会话交错并发 set/update/upsert 后两键数据各自完整、编号与 revision 连续。
+  2. 不同会话互不阻塞；dispose 等待在途落定并拒绝新事务；未绑定宿主上下文时明确报错。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/shared/metadata-tx.test.ts` :: `目标与需求共享同一管理器`
+  - `tests/shared/metadata-tx.test.ts` :: `同会话并发读改写串行`
+  - `tests/shared/metadata-tx.test.ts` :: `单次事务失败不毒化队列`
+
+### REQ-15：全插件统一脱敏限长
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §0 shared/sanitize.ts 条款）
+- 原始需求：所有日志与错误展示经唯一脱敏入口：Bearer、URL 凭据、api_key/token/secret/password 键值、≥32 位秘密串先脱敏再限长 200 字符，绝不输出凭据明文。
+- 验收场景与真实宿主契约：
+  1. 服务端钩子/引擎/迁移的警告日志与面板错误展示都经 sanitizeText/sanitizeError；换行折叠单行。
+  2. 正常中文错误信息不被误脱敏。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/shared/sanitize.test.ts` :: `Bearer 令牌脱敏`
+  - `tests/shared/sanitize.test.ts` :: `URL 内嵌凭据脱敏`
+  - `tests/shared/sanitize.test.ts` :: `先脱敏再限长 200 字符`
+  - `tests/goal/engine.test.ts` :: `后台失败零 unhandledRejection`
+
+### REQ-16：进程安全与生命周期
+- 状态：`active`
+- 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 进程安全与生命周期条款）
+- 原始需求：后台/延迟 Promise 绝不产生 unhandledRejection；统一捕获并脱敏节流记录；插件停止时取消全部定时器与在途标志；所有 send 的 messageId 含 agentId+action+revision/turnId+随机后缀，绝不触发 Paseo 0.22.0 agent_request_key_conflict。
+- 验收场景与真实宿主契约：
+  1. 注入时钟与失败注入下后台链路零 unhandledRejection（process 级监听断言）；dispose 后到期定时器不再发送。
+  2. send 替身严格还原 0.22.0 判重契约（同 id 同文本幂等、同 id 不同文本永久冲突），引擎连续续跑 messageId 绝不重复。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/engine.test.ts` :: `后台失败零 unhandledRejection`
+  - `tests/goal/engine.test.ts` :: `send 判重契约`
+  - `tests/goal/engine.test.ts` :: `dispose 取消全部定时器`
+
+## 非目标与显式取舍
+
+- 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
+- 目标续跑上限默认 30：达到后只停续跑、不自动关闭目标，等待用户处置（派单 §1 明确）。
+- 原生 antigravity `/goal` 同段不与 agy Stop hook 抢跑：避免双引擎重复续跑（派单 §1 明确）。
+- 旧需求键与旧批注目录一律保留不删：以可安全回滚为优先，接受少量冗余存储（派单 §2/§3 明确）。
+- 需求清单面板不提供新增/编辑输入：需求登记与合并以对话中的 Agent 工具为主，面板仅两个受控写动作（继承 requirement-checklist 既定设计）。
+- 手机端原生选区菜单依赖少量私有运行时表面，带特性检测与静默降级；这是用户已接受的唯一私有面例外（继承 chat-annotations 既定取舍）。
+- 本插件不安装/不重载自身：派单 52 禁止安装/更新/卸载插件与重启 Paseo，真实宿主加载验证以 `--managed-install` 模拟与宿主编译门禁为准。
+
+## 需求变更记录
+
+- `2026-12-20`：首版档案。REQ-01..05/08/13/14/15/16 依据用户 2026-12-19 批准的 dispatch-52（3 合 1 整合）；REQ-06/07/09/10/11/12 无损继承 requirement-checklist 与 chat-annotations 原始需求（历史提交与文档还原，待用户核对），来源已逐条注明。绑定测试随本次实现一并落库。
+- `2026-12-20`：吸纳并行审计成果（`artifacts/goal-zero/r1-audit-G3.md` chat-annotations 部分、`r1-audit-G4.md` requirement-checklist 部分）：G3-08（manifest 过度声称公开 API）→ OVERVIEW 明确披露手机端原生选区菜单为带降级的已批准私有面例外，manifest 描述不再声称全公开 API；G4-04（文档版本滞后）→ OVERVIEW 头部版本 0.1.0 与 package.json/清单一致、SDK 叙述 0.22.0 与 pin 一致；G3-01 同类（void 异步逃逸 unhandledRejection）→ 目标引擎 track/catch、批注清扫 catch、迁移 catch 全覆盖并有 process 级零 unhandledRejection 回归（REQ-16）；G4-05 同类（日志无限长）→ 全日志经 sanitize 限长 200（REQ-15）；G4-06 同类（自由文本无上限）→ 目标文本 max 8000、需求字段继承既有 max；G4-07 同类（硬编码字号）→ 目标面板全部字号经 fontSizeOf 数值回退。

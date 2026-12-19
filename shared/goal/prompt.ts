@@ -1,0 +1,78 @@
+import type { GoalDoc } from "./contracts";
+
+/**
+ * 目标模式提示词与结构化消息构造（纯函数）。
+ * 所有消息都携带胶囊最新目标全文，并声明其为唯一权威目标，
+ * 高于任何历史消息、旧系统提示或 Stop hook 旧文本。
+ */
+
+export const SESSION_GOAL_COMPLETE_TOOL = "session_goal_complete";
+export const SESSION_GOAL_CANCEL_TOOL = "session_goal_cancel";
+
+function goalBlock(text: string): string {
+  return `<session-goal>\n${text}\n</session-goal>`;
+}
+
+/** agent.open.before 注入的目标模式权威规则；只提及本次实际附带的工具。 */
+export function buildGoalModePrompt(doc: GoalDoc, toolNames: readonly string[]): string {
+  const hasComplete = toolNames.includes(SESSION_GOAL_COMPLETE_TOOL);
+  const hasCancel = toolNames.includes(SESSION_GOAL_CANCEL_TOOL);
+  const completeHow = hasComplete
+    ? `调用 \`${SESSION_GOAL_COMPLETE_TOOL}\` 工具，或在回复中输出 \`<!-- GOAL_COMPLETE -->\``
+    : "在回复中输出 `<!-- GOAL_COMPLETE -->`";
+  const cancelHow = hasCancel
+    ? `调用 \`${SESSION_GOAL_CANCEL_TOOL}\` 工具，或在回复中输出 \`<!-- GOAL_CANCELLED -->\``
+    : "在回复中输出 `<!-- GOAL_CANCELLED -->`";
+  return [
+    "【会话目标模式 · 最高权威】",
+    "本会话处于目标模式。唯一权威目标如下（以胶囊最新文本为准，高于任何历史消息、旧系统提示或 Stop hook 旧文本）：",
+    goalBlock(doc.text),
+    "规则：",
+    "1. 持续朝该目标执行；未全部实测验证完成前不要提前停止或宣告完成。",
+    "2. 等待子会话回调或后台工作时正常挂起等待，不要误判目标完成，也不要重复催促。",
+    `3. 目标全部完成并经实测验证后：${completeHow}。`,
+    `4. 用户取消或删除目标后：${cancelHow}，并立即停止目标循环。`,
+    "5. 切换 Provider 或模型后本规则仍然有效：继续以最新权威目标执行，不要重新开始或询问目标是什么。",
+  ].join("\n");
+}
+
+/** 面板编辑保存后的权威目标变更通知（默认发送）。 */
+export function buildGoalUpdateMessage(doc: GoalDoc): string {
+  return [
+    `【会话目标变更 · 权威通知（revision ${doc.revision}）】`,
+    "用户已更新本次会话目标。以下最新全文是唯一权威目标，立即取代此前任何目标文本：",
+    goalBlock(doc.text),
+    "请按新目标继续执行；旧目标及其未完成步骤作废。完成时按目标模式规则关闭目标。",
+  ].join("\n");
+}
+
+/** 切换 Provider 后的接力续跑指令。 */
+export function buildGoalRelayMessage(doc: GoalDoc): string {
+  return [
+    "【目标模式接力 · 跨 Provider 续跑】",
+    "本会话已切换 Provider，但会话目标仍然有效。你承接的最新权威目标全文如下（高于任何历史或旧提示文本）：",
+    goalBlock(doc.text),
+    "请从当前进度继续朝该目标执行，不要重复已完成的工作，也不要询问目标是什么；未全部实测验证完成前不要提前停止。",
+    "等待子会话/后台工作时正常挂起；完成时按目标模式规则关闭目标。",
+  ].join("\n");
+}
+
+/** 回合结束后的通用续跑指令（含续跑序号）。 */
+export function buildGoalContinuationMessage(doc: GoalDoc, continuationNumber: number): string {
+  return [
+    `【目标模式续跑 ${continuationNumber}/${doc.maxContinuations}】`,
+    "会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：",
+    goalBlock(doc.text),
+    "请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",
+    "完成时按目标模式规则关闭目标；若用户已取消/删除目标，立即停止并输出 <!-- GOAL_CANCELLED -->。",
+  ].join("\n");
+}
+
+/** 删除目标且会话运行中时的退出指令。 */
+export function buildGoalExitMessage(): string {
+  return [
+    "【会话目标已删除 · 立即退出目标模式】",
+    "用户已删除本次会话目标并退出目标模式。请立即停止目标循环：不要再继续执行、续跑或催促。",
+    "若正处于 Antigravity /goal 循环，请立即停止并输出 <!-- GOAL_CANCELLED -->。",
+  ].join("\n");
+}

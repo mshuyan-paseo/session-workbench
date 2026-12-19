@@ -1,0 +1,725 @@
+/**
+ * G2 runtime structure scenarios — canonical-v3（与 rws/asc 同一 harness）。
+ *
+ * 用 react-test-renderer 渲染真实组件树（真实 React 语义：render-phase 重置、
+ * effect 时序、状态更新与重渲染），宿主 SDK / react-native 由 scripts/ui-structure
+ * 的忠实替身经 vitest alias 提供；不 vi.mock 这些模块。覆盖派单要求：
+ *   胶囊显示/隐藏（0 条隐藏、>0 展示进度、全完成/全取消/待确认口径）；
+ *   panel 全部状态（空、仅未完成、混合带清理行与分隔线、仅已完成、读取中、
+ *   compact 窄屏 vs wide 宽屏、点击「清理已完成」交互与状态更新、报错展示）；
+ *   waiting 状态图标/排序/胶囊、点击展开 latestNote（仅一条、再点收起）、
+ *   未完成项手动关单（set_status 真实 RPC + 宿主广播消费）与已结束项无按钮；
+ *   跨会话切换（useAgent 按 agentId 键控，绝不串会话）。
+ * v0.3.1+（dev）：视图改经官方 useAgent 从代理快照 metadata 原生响应式派生——
+ *   场景通过注入/更新 harness.clientState.agents 快照并重渲染驱动（模拟宿主广播），
+ *   不再使用插件私有订阅推送；守护进程重启后宿主重新水合快照即恢复（根治胶囊消失）。
+ * 视觉红线：折叠态严格保持 v0.2.2 已验收的几何/字号/图标令牌；v0.3.0 新增
+ * waiting（Clock/statusWarning 不弱化）与展开态备注/关单按钮，门禁同步收紧不放水。
+ */
+import { act } from "react-test-renderer";
+import { createElement as h } from "react";
+import { beforeEach, expect, test } from "vitest";
+
+import {
+  assertCleanStructure,
+  renderStructure,
+  unmountStructure,
+  type JsonNode,
+} from "../../scripts/ui-structure/structure-check";
+import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
+import contribute from "../../index.client";
+import { RequirementPanel } from "../../client/requirements/requirement-panel";
+import { METADATA_KEY, requirementRpc, type RequirementItem, type RequirementView } from "../../shared/contracts";
+import { HIDDEN_VIEW, requirementSessionState, summarizeRequirements } from "../../shared/requirements";
+
+const theme = {
+  colors: {
+    surface0: "#000", surface1: "#111", surface2: "#222", foreground: "#fff", foregroundMuted: "#aaa",
+    accent: "#0af", accentForeground: "#000", border: "#444", statusSuccess: "#0c0", statusWarning: "#fc0", statusDanger: "#f00",
+  },
+  fontSize: { base: 14, sm: 12 },
+} as any;
+const wide = { compact: false, platform: "web" } as any;
+const compact = { compact: true, platform: "ios" } as any;
+
+const item = (patch: Partial<RequirementItem> = {}): RequirementItem => ({
+  id: "R1", title: "需求", detail: "", status: "pending", revision: 1, createdAt: 1, updatedAt: 1, ...patch,
+});
+const viewOf = (items: RequirementItem[]): RequirementView => {
+  const summary = summarizeRequirements(items);
+  return requirementRpc.output.parse({
+    visible: items.length > 0,
+    sessionState: requirementSessionState(summary),
+    items, summary, updatedAt: 1,
+  });
+};
+
+const mixedItems = [
+  item(),
+  item({ id: "R2", title: "进行中", status: "in_progress" }),
+  item({ id: "R3", title: "已完成", status: "done" }),
+  item({ id: "R4", title: "已取消", status: "cancelled" }),
+];
+
+beforeEach(() => {
+  resetHarness();
+  // 面板写动作默认回显隐藏视图；具体场景按需覆写。
+  harness.rpcImpls[requirementRpc.name] = async () => HIDDEN_VIEW;
+});
+
+function textsOf(node: JsonNode | Array<JsonNode | string> | string | null, out: string[] = []): string[] {
+  if (node == null) return out;
+  if (typeof node === "string") { out.push(node); return out; }
+  if (Array.isArray(node)) { for (const child of node) textsOf(child, out); return out; }
+  for (const child of node.children ?? []) textsOf(child, out);
+  return out;
+}
+
+function pillComponent(id = "requirement-checklist"): any {
+  let Component: any;
+  const subscribeHandle = Object.assign(() => {}, { ready: Promise.resolve() });
+  const client = {
+    addComposerPillItem: (def: any) => { if (def.id === id) Component = def.Component; return () => {}; },
+    addAttachmentSource: () => () => {},
+    addScreen: () => () => {},
+    addCommandCenterItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    rpc: async () => ({}),
+    subscribe: () => subscribeHandle,
+    composers: () => [],
+  } as any;
+  contribute(client);
+  return Component;
+}
+
+const pillProps = (patch: any = {}) => ({
+  agentId: "agent-a", workspaceId: "ws", theme, layout: wide,
+  openPopover: () => {}, host: { id: "h", label: "H" }, ...patch,
+});
+const panelProps = (patch: any = {}) => ({
+  agentId: "agent-a", workspaceId: "ws", theme, layout: wide,
+  close: () => {}, openScreen: () => {}, host: { id: "h", label: "H" }, seed: null, ...patch,
+});
+
+/** 由视图构造 metadata 会话文档（形状与服务端写入完全一致）。 */
+const docOf = (view: RequirementView, agentId: string) => ({
+  version: 1, agentId, nextSeq: view.items.length + 1,
+  archivedAt: view.visible ? null : 1, updatedAt: view.updatedAt ?? 0, items: view.items,
+});
+
+/** 注入/更新代理快照（模拟宿主客户端状态缓存与写入广播）。 */
+const setAgentSnapshot = (agentId: string, metadata: Record<string, unknown>) => {
+  const snapshot = { id: agentId, ref: { id: agentId }, hostId: "h", metadata };
+  const index = harness.clientState.agents.findIndex((agent: any) => agent.id === agentId);
+  if (index >= 0) harness.clientState.agents[index] = snapshot;
+  else harness.clientState.agents.push(snapshot);
+};
+const setAgentView = (agentId: string, view: RequirementView) =>
+  setAgentSnapshot(agentId, { [METADATA_KEY]: docOf(view, agentId) });
+
+/** 快照变化后重渲染（真实 useAgent 经宿主订阅自动重渲染；替身经 update 驱动）。 */
+const refresh = async (renderer: any, element: any) => {
+  await act(async () => { renderer.update(element); });
+};
+
+/** 结构卫生守卫：渲染树中任何 accessibilityRole="button" 节点绝不嵌套在另一个 button 内
+ * （RN Web 点击冒泡 / 读屏 accessible 吞按钮的根治断言）。 */
+function nestedButtonViolations(node: any, insideButton: boolean, out: string[] = []): string[] {
+  if (node == null || typeof node === "string") return out;
+  if (Array.isArray(node)) { for (const child of node) nestedButtonViolations(child, insideButton, out); return out; }
+  const isButton = node.props?.accessibilityRole === "button";
+  if (isButton && insideButton) out.push(String(node.props?.accessibilityLabel ?? node.type));
+  for (const child of node.children ?? []) nestedButtonViolations(child, insideButton || isButton, out);
+  return out;
+}
+const assertNoNestedButtons = (tree: any) => {
+  expect(nestedButtonViolations(tree, false)).toEqual([]);
+};
+
+/** 在 JSON 树中定位承载行几何的框架 View：其直接子节点含该编号的标题行 Pressable。 */
+function findRowFrame(tree: any, id: string): any {
+  const walk = (node: any): any => {
+    if (node == null || typeof node === "string") return null;
+    if (Array.isArray(node)) { for (const child of node) { const found = walk(child); if (found) return found; } return null; }
+    if (node.type === "View" && (node.children ?? []).some((child: any) =>
+      typeof child !== "string" && child.type === "Pressable" && String(child.props?.accessibilityLabel ?? "").startsWith(`${id} `))) {
+      return node;
+    }
+    for (const child of node.children ?? []) { const found = walk(child); if (found) return found; }
+    return null;
+  };
+  return walk(tree);
+}
+
+// ---------------------------------------------------------------------------
+// 胶囊显示/隐藏
+// ---------------------------------------------------------------------------
+
+test("胶囊：无快照/0 条隐藏；>0 展示进度；全完成与全取消各有口径", async () => {
+  const Pill = pillComponent();
+  const renderer = await renderStructure(h(Pill, pillProps()));
+  expect(renderer.toJSON()).toBeNull(); // 快照未到达：完全隐藏
+  assertCleanStructure(renderer.toJSON());
+
+  setAgentView("agent-a", viewOf([]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect(renderer.toJSON()).toBeNull(); // 0 条隐藏
+
+  setAgentView("agent-a", viewOf([item(), item({ id: "R2", status: "done" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  let tree = renderer.toJSON() as JsonNode;
+  assertCleanStructure(tree);
+  expect(tree.type).toBe("ComposerPill");
+  expect(tree.props).toMatchObject({ icon: "ClipboardList", title: "需求清单", label: "需求 · 1/2" });
+
+  setAgentView("agent-a", viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  tree = renderer.toJSON() as JsonNode;
+  expect(tree.props.label).toBe("需求 · 已完成 2/2");
+
+  setAgentView("agent-a", viewOf([item({ status: "cancelled" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  tree = renderer.toJSON() as JsonNode;
+  expect(tree.props.label).toBe("需求 · 已取消");
+
+  // 归档文档：收起。
+  setAgentSnapshot("agent-a", { [METADATA_KEY]: { ...docOf(viewOf([item()]), "agent-a"), archivedAt: 9 } });
+  await refresh(renderer, h(Pill, pillProps()));
+  expect(renderer.toJSON()).toBeNull();
+  await unmountStructure(renderer);
+});
+
+test("胶囊：onPress 打开的弹层渲染真实 RequirementPanel 且携带当前视图种子", async () => {
+  const Pill = pillComponent();
+  let popover: any = null;
+  const renderer = await renderStructure(h(Pill, pillProps({ openPopover: (fn: any) => { popover = fn; } })));
+  const view = viewOf(mixedItems);
+  setAgentView("agent-a", view);
+  await refresh(renderer, h(Pill, pillProps({ openPopover: (fn: any) => { popover = fn; } })));
+  const pill = renderer.root.findByType("ComposerPill" as any);
+  await act(async () => { pill.props.onPress(); });
+  expect(typeof popover).toBe("function");
+  const element = popover({ ...pillProps(), close: () => {} });
+  expect(element.type).toBe(RequirementPanel);
+  expect(element.props.seed).toEqual(view);
+  await unmountStructure(renderer);
+});
+
+// ---------------------------------------------------------------------------
+// panel 全部状态
+// ---------------------------------------------------------------------------
+
+test("panel：读取中与空清单文案；无清理行", async () => {
+  // 快照未到达且无种子：读取中。
+  const loading = await renderStructure(h(RequirementPanel, panelProps()));
+  assertCleanStructure(loading.toJSON());
+  expect(textsOf(loading.toJSON())).toContain("正在读取需求…");
+  await unmountStructure(loading);
+
+  // 快照到达但无需求：暂无需求。
+  setAgentView("agent-a", viewOf([]));
+  const empty = await renderStructure(h(RequirementPanel, panelProps()));
+  assertCleanStructure(empty.toJSON());
+  expect(textsOf(empty.toJSON())).toContain("暂无需求");
+  expect(empty.root.findAll((n) => (n.type as string) === "Pressable")).toHaveLength(0);
+  await unmountStructure(empty);
+});
+
+test("panel：仅未完成——无清理行、无分隔线、行序进行中先于待办；每行一个手风琴按钮", async () => {
+  const view = viewOf([item(), item({ id: "R2", status: "in_progress" })]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  const tree = renderer.toJSON() as JsonNode;
+  assertCleanStructure(tree);
+  const pressables = renderer.root.findAll((n) => (n.type as string) === "Pressable");
+  expect(pressables).toHaveLength(2); // 每行一个手风琴按钮，无清理行
+  expect(pressables.every((n) => n.props.accessibilityRole === "button")).toBe(true);
+  const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button");
+  expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R2", "R1"]);
+  const dividers = renderer.root.findAll((n) => (n.type as string) === "View" && n.props.style?.height === 1);
+  expect(dividers).toHaveLength(0);
+  await unmountStructure(renderer);
+});
+
+test("panel：混合——清理行 + 行下分隔线 + 分组分隔线；折叠态行只有手风琴按钮", async () => {
+  const view = viewOf(mixedItems);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  assertCleanStructure(renderer.toJSON());
+  const pressables = renderer.root.findAll((n) => (n.type as string) === "Pressable");
+  expect(pressables).toHaveLength(5); // 4 行 + 1 清理行
+  expect(pressables.filter((n) => n.props.accessibilityLabel === "清理已完成和已取消的需求")).toHaveLength(1);
+  expect(textsOf(renderer.toJSON())).toContain("清理已完成和已取消");
+  const dividers = renderer.root.findAll((n) => (n.type as string) === "View" && n.props.style?.height === 1 && n.props.style?.marginVertical === 4);
+  expect(dividers).toHaveLength(2); // 清理行下 1 条 + open/closed 分组间 1 条
+  const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel)));
+  expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R2", "R1", "R3", "R4"]);
+  expect(renderer.root.findAll((n) => (n.type as string) === "TextInput")).toHaveLength(0);
+  // 折叠态不展示任何备注与关单按钮。
+  expect(textsOf(renderer.toJSON())).not.toContain("标记完成");
+  expect(textsOf(renderer.toJSON())).not.toContain("取消需求");
+  expect(textsOf(renderer.toJSON())).not.toContain("暂无进展备注");
+  // 挂载零 RPC：视图由官方 useAgent 供给，不再挂载 refresh。
+  expect(harness.rpcCalls).toHaveLength(0);
+  await unmountStructure(renderer);
+});
+
+test("panel：仅已完成——清理行 + 1 条分隔线，无分组分隔线", async () => {
+  const view = viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  assertCleanStructure(renderer.toJSON());
+  expect(textsOf(renderer.toJSON())).toContain("清理已完成");
+  const dividers = renderer.root.findAll((n) => (n.type as string) === "View" && n.props.style?.height === 1);
+  expect(dividers).toHaveLength(1);
+  await unmountStructure(renderer);
+});
+
+test("panel：compact 窄屏 vs wide 宽屏的已验收几何令牌", async () => {
+  const view = viewOf(mixedItems);
+  setAgentView("agent-a", view);
+  const desktop = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  const desktopRoot = desktop.root.findByProps({ testID: "requirement-checklist-panel" });
+  expect(desktopRoot.props.style.width).toBe(380);
+  expect(desktopRoot.props.style.paddingTop).toBe(4);
+  // 行几何承载在普通 View 框架上；标题行 Pressable 不再携带行几何。
+  const desktopFrame = findRowFrame(desktop.toJSON(), "R2");
+  expect(desktopFrame.type).toBe("View");
+  expect(desktopFrame.props.style.minHeight).toBe(32);
+  expect(desktopFrame.props.style.paddingVertical).toBe(4);
+  await unmountStructure(desktop);
+
+  const mobile = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout: compact })));
+  const mobileRoot = mobile.root.findByProps({ testID: "requirement-checklist-panel" });
+  expect(mobileRoot.props.style.width).toBe("100%");
+  expect(mobileRoot.props.style.paddingTop).toBe(0);
+  const mobileFrame = findRowFrame(mobile.toJSON(), "R2");
+  expect(mobileFrame.type).toBe("View");
+  expect(mobileFrame.props.style.minHeight).toBe(44);
+  expect(mobileFrame.props.style.paddingVertical).toBe(8);
+  await unmountStructure(mobile);
+});
+
+// ---------------------------------------------------------------------------
+// 清理交互与状态更新
+// ---------------------------------------------------------------------------
+
+test("panel：点击清理——清理中禁用防重入；有剩余项原地展示；清理到 0 关闭面板", async () => {
+  const view = viewOf([item(), item({ id: "R2", status: "done" })]);
+  setAgentView("agent-a", view);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const remaining = viewOf([item()]);
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action !== "clear_closed") return HIDDEN_VIEW;
+    await gate;
+    // 真实宿主：写入 metadata 后广播，客户端快照随之更新。
+    setAgentView("agent-a", remaining);
+    return remaining;
+  };
+  let closed = 0;
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
+  const button = () => renderer.root.findAll((n) => (n.type as string) === "Pressable")[0]!;
+  await act(async () => { button().props.onPress(); });
+  expect(textsOf(renderer.toJSON())).toContain("清理中…");
+  expect(button().props.disabled).toBe(true);
+  const callsBefore = harness.rpcCalls.length;
+  await act(async () => { button().props.onPress(); }); // 防重入
+  expect(harness.rpcCalls.length).toBe(callsBefore);
+  await act(async () => { release(); await gate; });
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
+  expect(textsOf(renderer.toJSON())).not.toContain("清理中…");
+  expect(closed).toBe(0); // 仍有未完成项：不关闭
+  expect(harness.rpcCalls.some((c) => c.input?.action === "clear_closed")).toBe(true);
+  await unmountStructure(renderer);
+
+  // 清理到 0：返回隐藏视图 → close()。
+  setAgentView("agent-a", viewOf([item({ status: "done" })]));
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action === "clear_closed") setAgentSnapshot("agent-a", {});
+    return HIDDEN_VIEW;
+  };
+  let closedAll = 0;
+  const all = await renderStructure(h(RequirementPanel, panelProps({
+    seed: viewOf([item({ status: "done" })]), close: () => { closedAll += 1; },
+  })));
+  await act(async () => { all.root.findAll((n) => (n.type as string) === "Pressable")[0]!.props.onPress(); });
+  expect(closedAll).toBe(1);
+  await unmountStructure(all);
+});
+
+test("panel：清理失败——错误原文展示、不关闭面板、可重试", async () => {
+  const view = viewOf([item({ status: "done" })]);
+  setAgentView("agent-a", view);
+  let fail = true;
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action !== "clear_closed") return HIDDEN_VIEW;
+    if (fail) throw new Error("需求清单索引无法读取");
+    setAgentSnapshot("agent-a", {});
+    return HIDDEN_VIEW;
+  };
+  let closed = 0;
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
+  await act(async () => { renderer.root.findAll((n) => (n.type as string) === "Pressable")[0]!.props.onPress(); });
+  const texts = textsOf(renderer.toJSON());
+  expect(texts).toContain("清理失败，点按重试");
+  expect(texts).toContain("需求清单索引无法读取");
+  const alert = renderer.root.findAll((n) => n.props?.accessibilityRole === "alert");
+  expect(alert).toHaveLength(1);
+  expect(closed).toBe(0);
+  fail = false;
+  await act(async () => { renderer.root.findAll((n) => (n.type as string) === "Pressable")[0]!.props.onPress(); });
+  expect(closed).toBe(1); // 重试清理到 0 → 关闭
+  await unmountStructure(renderer);
+});
+
+test("panel：宿主广播更新 metadata——列表实时响应（useAgent 原生消费，无需插件订阅）", async () => {
+  const view = viewOf([item()]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(renderer.toJSON())).toContain("需求");
+  const updated = viewOf([item(), item({ id: "R2", title: "追加需求", status: "done" })]);
+  setAgentView("agent-a", updated);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(renderer.toJSON())).toContain("追加需求");
+  expect(textsOf(renderer.toJSON())).toContain("清理已完成");
+  await unmountStructure(renderer);
+});
+
+// ---------------------------------------------------------------------------
+// 跨会话切换（useAgent 按 agentId 键控）
+// ---------------------------------------------------------------------------
+
+test("跨会话：胶囊切换 agentId 立即按新会话快照渲染，绝不残留上一会话视图", async () => {
+  const Pill = pillComponent();
+  setAgentView("agent-a", viewOf([item({ title: "会话A需求" })]));
+  const renderer = await renderStructure(h(Pill, pillProps()));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/1");
+  // 新会话无快照：立即隐藏（不残留 A 的视图）。
+  await act(async () => { renderer.update(h(Pill, pillProps({ agentId: "agent-b" }))); });
+  expect(renderer.toJSON()).toBeNull();
+  // 新会话快照到达：展示 B 自己的需求。
+  setAgentView("agent-b", viewOf([item({ title: "会话B需求" }), item({ id: "R2", status: "done" })]));
+  await refresh(renderer, h(Pill, pillProps({ agentId: "agent-b" })));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 1/2");
+  // 切回 A：按 A 的快照渲染（各会话状态独立，原生键控）。
+  await refresh(renderer, h(Pill, pillProps({ agentId: "agent-a" })));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/1");
+  await unmountStructure(renderer);
+});
+
+test("跨会话：面板切换 agentId 按新会话快照渲染；无快照无种子显示读取中", async () => {
+  const viewA = viewOf([item({ title: "会话A需求" })]);
+  setAgentView("agent-a", viewA);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: viewA })));
+  expect(textsOf(renderer.toJSON())).toContain("会话A需求");
+  const viewB = viewOf([item({ id: "R9", title: "会话B需求" })]);
+  setAgentView("agent-b", viewB);
+  await act(async () => { renderer.update(h(RequirementPanel, panelProps({ agentId: "agent-b", seed: viewB }))); });
+  const texts = textsOf(renderer.toJSON());
+  expect(texts).toContain("会话B需求");
+  expect(texts).not.toContain("会话A需求");
+  // 未知会话且无种子：读取中占位。
+  await act(async () => { renderer.update(h(RequirementPanel, panelProps({ agentId: "agent-c", seed: null }))); });
+  expect(textsOf(renderer.toJSON())).toContain("正在读取需求…");
+  expect(textsOf(renderer.toJSON())).not.toContain("会话B需求");
+  await unmountStructure(renderer);
+});
+
+test("快照未到达：面板用种子占位不闪烁；胶囊隐藏等待宿主水合（重启恢复路径）", async () => {
+  const view = viewOf([item({ title: "种子需求" })]);
+  // 无快照 + 有种子：面板直接展示种子（读取中不闪烁）。
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(renderer.toJSON())).toContain("种子需求");
+  // 宿主水合快照（模拟守护进程重启后重新加载）：权威视图接管。
+  setAgentView("agent-a", viewOf([item({ title: "水合后需求" })]));
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(renderer.toJSON())).toContain("水合后需求");
+  expect(textsOf(renderer.toJSON())).not.toContain("种子需求");
+  await unmountStructure(renderer);
+
+  // 胶囊无快照时隐藏，水合后恢复——绝不因重启永久消失。
+  const Pill = pillComponent();
+  const pillRenderer = await renderStructure(h(Pill, pillProps({ agentId: "agent-restart" })));
+  expect(pillRenderer.toJSON()).toBeNull();
+  setAgentView("agent-restart", viewOf([item({ title: "重启后需求" })]));
+  await refresh(pillRenderer, h(Pill, pillProps({ agentId: "agent-restart" })));
+  expect((pillRenderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/1");
+  await unmountStructure(pillRenderer);
+});
+
+// ---------------------------------------------------------------------------
+// v0.3.0：waiting 待确认（胶囊口径 / 图标 / 排序）
+// ---------------------------------------------------------------------------
+
+test("胶囊：没有进行中、只剩待确认显示「需求 · 待确认 X/Y」；有进行中保持普通口径", async () => {
+  const Pill = pillComponent();
+  const renderer = await renderStructure(h(Pill, pillProps()));
+  setAgentView("agent-a", viewOf([item({ status: "waiting" }), item({ id: "R2", status: "done" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 待确认 1/2");
+  setAgentView("agent-a", viewOf([item({ status: "in_progress" }), item({ id: "R2", status: "waiting" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/2");
+  // 待确认未落定不算 completed。
+  setAgentView("agent-a", viewOf([item({ status: "done" }), item({ id: "R2", status: "waiting" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 待确认 1/2");
+  await unmountStructure(renderer);
+});
+
+test("panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；排序 in_progress → waiting → pending", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "待办" }),
+    item({ id: "R2", title: "进行中", status: "in_progress" }),
+    item({ id: "R3", title: "待确认", status: "waiting", latestNote: "等用户拍板" }),
+    item({ id: "R4", title: "已完成", status: "done" }),
+  ]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  assertCleanStructure(renderer.toJSON());
+  const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel)));
+  expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R2", "R3", "R1", "R4"]);
+  const clock = renderer.root.findAll((n) => (n.type as string) === "Icon" && n.props.name === "Clock");
+  expect(clock).toHaveLength(1);
+  expect(clock[0]!.props.color).toBe(theme.colors.statusWarning);
+  expect(clock[0]!.props.size).toBe(16);
+  // 图标盒不弱化：在 JSON 树中定位直接包裹 Clock 的 View 盒。
+  const findClockBox = (node: any): any => {
+    if (node == null || typeof node === "string") return null;
+    if (Array.isArray(node)) { for (const child of node) { const found = findClockBox(child); if (found) return found; } return null; }
+    if ((node.children ?? []).some((child: any) => typeof child !== "string" && child.type === "Icon" && child.props.name === "Clock")) return node;
+    for (const child of node.children ?? []) { const found = findClockBox(child); if (found) return found; }
+    return null;
+  };
+  const clockBox = findClockBox(renderer.toJSON());
+  expect(clockBox.type).toBe("View");
+  expect(clockBox.props.style.opacity).toBeUndefined();
+  const title = renderer.root.findAll((n) => (n.type as string) === "Text" && n.props.children === "待确认");
+  expect(title).toHaveLength(1);
+  expect(title[0]!.props.style.color).toBe(theme.colors.foreground);
+  expect(title[0]!.props.style.textDecorationLine).toBe("none");
+  expect(view.summary).toMatchObject({ activeTotal: 4, waiting: 1 });
+  await unmountStructure(renderer);
+});
+
+// ---------------------------------------------------------------------------
+// v0.3.0：手风琴展开与手动关单
+// ---------------------------------------------------------------------------
+
+const rowById = (renderer: any, id: string) =>
+  renderer.root.findAll((n: any) => (n.type as string) === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith(`${id} `))[0]!;
+const btnByLabel = (renderer: any, label: string) =>
+  renderer.root.findAll((n: any) => (n.type as string) === "Pressable" && n.props.accessibilityLabel === label)[0]!;
+
+test("panel：点击行原地展开 latestNote；仅展开一条；再点收起；无备注显示「暂无进展备注」", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "甲", latestNote: "甲的进展" }),
+    item({ id: "R2", title: "乙", status: "in_progress" }),
+  ]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(renderer.toJSON())).not.toContain("甲的进展");
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  expect(textsOf(renderer.toJSON())).toContain("甲的进展");
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  assertNoNestedButtons(renderer.toJSON());
+  // 展开另一条：前一条自动收起（手风琴，面板不膨胀）。
+  await act(async () => { rowById(renderer, "R2").props.onPress(); });
+  expect(textsOf(renderer.toJSON())).toContain("暂无进展备注");
+  expect(textsOf(renderer.toJSON())).not.toContain("甲的进展");
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: false });
+  // 再点同一条收起。
+  await act(async () => { rowById(renderer, "R2").props.onPress(); });
+  expect(textsOf(renderer.toJSON())).not.toContain("暂无进展备注");
+  await unmountStructure(renderer);
+});
+
+test("panel：未完成项手动关单——set_status 真实 RPC + 宿主广播消费，成功即自动收起，条目转 done", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "甲", status: "waiting", latestNote: "等用户拍板" }),
+    item({ id: "R2", title: "乙", status: "done" }),
+  ]);
+  setAgentView("agent-a", view);
+  const updated = viewOf([
+    item({ id: "R1", title: "甲", status: "done", latestNote: "用户手动标记完成", revision: 2 }),
+    item({ id: "R2", title: "乙", status: "done" }),
+  ]);
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action === "set_status") {
+      // 真实宿主：串行事务写 metadata 后广播，客户端快照随之更新。
+      setAgentView("agent-a", updated);
+      return updated;
+    }
+    return HIDDEN_VIEW;
+  };
+  let closed = 0;
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  expect(btnByLabel(renderer, "标记完成 R1")).toBeTruthy();
+  expect(btnByLabel(renderer, "取消需求 R1")).toBeTruthy();
+  await act(async () => { btnByLabel(renderer, "标记完成 R1").props.onPress(); });
+  expect(harness.rpcCalls.some((c) => c.input?.action === "set_status" && c.input.itemId === "R1" && c.input.status === "done")).toBe(true);
+  // 展开卫生：关单成功立即收起该条——备注与按钮消失，expanded=false。
+  expect(textsOf(renderer.toJSON())).not.toContain("等用户拍板");
+  expect(textsOf(renderer.toJSON())).not.toContain("标记完成");
+  expect(textsOf(renderer.toJSON())).not.toContain("取消需求");
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: false });
+  // 宿主广播后重渲染：面板原地更新不关闭，条目状态与清理行同步。
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
+  const texts = textsOf(renderer.toJSON());
+  expect(texts).not.toContain("用户手动标记完成"); // 已收起，不展示备注
+  expect(texts).toContain("清理已完成");
+  expect(String(rowById(renderer, "R1").props.accessibilityLabel)).toContain("已完成");
+  expect(closed).toBe(0);
+  await unmountStructure(renderer);
+});
+
+test("panel：取消需求按钮发送 set_status cancelled；已结束项展开只有备注、无任何关单按钮", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "甲" }),
+    item({ id: "R2", title: "乙", status: "done", latestNote: "验收通过" }),
+  ]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  await act(async () => { btnByLabel(renderer, "取消需求 R1").props.onPress(); });
+  expect(harness.rpcCalls.some((c) => c.input?.action === "set_status" && c.input.itemId === "R1" && c.input.status === "cancelled")).toBe(true);
+  // 已结束项展开：备注可见，按钮不存在（2 行 + 1 清理行）。
+  await act(async () => { rowById(renderer, "R2").props.onPress(); });
+  expect(textsOf(renderer.toJSON())).toContain("验收通过");
+  expect(textsOf(renderer.toJSON())).not.toContain("标记完成");
+  expect(textsOf(renderer.toJSON())).not.toContain("取消需求");
+  expect(renderer.root.findAll((n) => (n.type as string) === "Pressable")).toHaveLength(3);
+  await unmountStructure(renderer);
+});
+
+test("panel：手动关单失败展示错误原文（alert）不关闭；关单进行中统一 busy 锁防重入", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "甲", latestNote: "进展" }),
+    item({ id: "R2", title: "乙", status: "done" }),
+  ]);
+  setAgentView("agent-a", view);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let fail = false;
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action === "set_status") {
+      await gate;
+      if (fail) throw new Error("需求清单索引无法读取");
+      return view;
+    }
+    return HIDDEN_VIEW;
+  };
+  let closed = 0;
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  await act(async () => { btnByLabel(renderer, "标记完成 R1").props.onPress(); });
+  // busy：关单按钮与清理行统一禁用；防重入不产生新 RPC。
+  expect(btnByLabel(renderer, "标记完成 R1").props.disabled).toBe(true);
+  expect(btnByLabel(renderer, "取消需求 R1").props.disabled).toBe(true);
+  expect(btnByLabel(renderer, "清理已完成和已取消的需求").props.disabled).toBe(true);
+  assertNoNestedButtons(renderer.toJSON());
+  const callsBefore = harness.rpcCalls.length;
+  await act(async () => {
+    btnByLabel(renderer, "清理已完成和已取消的需求").props.onPress();
+    btnByLabel(renderer, "取消需求 R1").props.onPress();
+  });
+  expect(harness.rpcCalls.length).toBe(callsBefore);
+  fail = true;
+  await act(async () => { release(); await gate; });
+  expect(closed).toBe(0);
+  expect(textsOf(renderer.toJSON())).toContain("需求清单索引无法读取");
+  expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(1);
+  expect(btnByLabel(renderer, "标记完成 R1").props.disabled).toBe(false);
+  // 失败不收起：展开态保留便于重试。
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  await unmountStructure(renderer);
+});
+
+test("panel：compact 展开关单按钮触控高度 ≥ 36；宽屏克制 28", async () => {
+  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" })]);
+  setAgentView("agent-a", view);
+  for (const [layout, min] of [[compact, 36], [wide, 28]] as const) {
+    const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout })));
+    await act(async () => { rowById(renderer, "R1").props.onPress(); });
+    const btn = btnByLabel(renderer, "标记完成 R1");
+    const style = typeof btn.props.style === "function" ? btn.props.style({ pressed: false }) : btn.props.style;
+    expect(style.minHeight).toBeGreaterThanOrEqual(min);
+    assertNoNestedButtons(renderer.toJSON());
+    await unmountStructure(renderer);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v0.3.0 返工：结构卫生（button 零嵌套 / 关单不冒泡 / 成功自动收起）
+// ---------------------------------------------------------------------------
+
+test("结构卫生：折叠/未完成展开/已结束展开 × wide/compact 全状态下 button 绝不嵌套 button", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "甲", latestNote: "进展" }),
+    item({ id: "R2", title: "乙", status: "waiting", latestNote: "等确认" }),
+    item({ id: "R3", title: "丙", status: "done", latestNote: "验收" }),
+  ]);
+  setAgentView("agent-a", view);
+  for (const layout of [wide, compact]) {
+    const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout })));
+    assertCleanStructure(renderer.toJSON());
+    assertNoNestedButtons(renderer.toJSON()); // 折叠态
+    await act(async () => { rowById(renderer, "R1").props.onPress(); });
+    assertNoNestedButtons(renderer.toJSON()); // 未完成展开态（含两个关单按钮）
+    expect(textsOf(renderer.toJSON())).toContain("标记完成");
+    await act(async () => { rowById(renderer, "R3").props.onPress(); });
+    assertNoNestedButtons(renderer.toJSON()); // 已结束展开态（仅备注）
+    await unmountStructure(renderer);
+  }
+});
+
+test("panel：点击「标记完成/取消需求」绝不冒泡触发 onToggle——展开态保持，失败后仍可重试", async () => {
+  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" })]);
+  setAgentView("agent-a", view);
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action === "set_status") throw new Error("模拟关单失败");
+    return HIDDEN_VIEW;
+  };
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  // 若点击冒泡触发外层 onToggle，行会立即收起；两个按钮各按一次都必须保持展开。
+  await act(async () => { btnByLabel(renderer, "标记完成 R1").props.onPress(); });
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  expect(textsOf(renderer.toJSON())).toContain("进展");
+  await act(async () => { btnByLabel(renderer, "取消需求 R1").props.onPress(); });
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  expect(textsOf(renderer.toJSON())).toContain("进展");
+  expect(harness.rpcCalls.filter((c) => c.input?.action === "set_status")).toHaveLength(2);
+  // 失败展示错误且不收起。
+  expect(textsOf(renderer.toJSON())).toContain("模拟关单失败");
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  await unmountStructure(renderer);
+});
+
+test("panel：关单进行中（busy）点击关单按钮同样不触发收起；成功后自动收起且清理行解锁", async () => {
+  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" }), item({ id: "R2", title: "乙", status: "done" })]);
+  setAgentView("agent-a", view);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action === "set_status") { await gate; return view; }
+    return HIDDEN_VIEW;
+  };
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  await act(async () => { btnByLabel(renderer, "标记完成 R1").props.onPress(); });
+  // busy 期间展开态保持（不冒泡收起），按钮禁用。
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: true });
+  expect(btnByLabel(renderer, "标记完成 R1").props.disabled).toBe(true);
+  await act(async () => { release(); await gate; });
+  await act(async () => { await Promise.resolve(); });
+  // 成功：自动收起，清理行解锁。
+  expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: false });
+  expect(textsOf(renderer.toJSON())).not.toContain("进展");
+  expect(btnByLabel(renderer, "清理已完成和已取消的需求").props.disabled).toBe(false);
+  await unmountStructure(renderer);
+});
