@@ -63,10 +63,11 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
   return runtime;
 }
 
-/** 胶囊文案：单行截断摘要 + 执行状态（派单 58 §3.3）。无 runtime 时退化为旧文案。 */
+/** 胶囊文案：单行截断摘要 + 执行状态（派单 58 §3.3）；AI 自启目标清楚标出来源（派单 63 返工 1 §A）。无 runtime 时退化为旧文案。 */
 export function goalPillLabel(doc: GoalDoc, runtime?: GoalRuntime | null): string {
   const line = doc.text.replace(/\s+/g, " ").trim();
   const summary = line.length > 24 ? `${line.slice(0, 24)}…` : line;
-  if (!runtime) return `目标 · ${summary}`;
-  return `目标 · ${GOAL_RUNTIME_LABEL[runtime.state]} · ${summary}`;
+  const origin = (doc.origin ?? "user") === "ai" ? "AI 根据你的消息启动 · " : "";
+  if (!runtime) return `目标 · ${origin}${summary}`;
+  return `目标 · ${origin}${GOAL_RUNTIME_LABEL[runtime.state]} · ${summary}`;
 }

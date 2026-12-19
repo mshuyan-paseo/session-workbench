@@ -2,18 +2,20 @@ import { randomUUID } from "node:crypto";
 import type { AgentToolDefinition, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   GOAL_METADATA_KEY,
+  GOAL_HISTORY_LIMIT,
+  GOAL_MESSAGE_PREFIX,
   goalDocSchema,
   goalVisible,
   newGoalDoc,
   type GoalControlInput,
   type GoalControlOutput,
   type GoalDoc,
+  type GoalHistoryEntry,
   type GoalLoop,
   type GoalOrigin,
   type GoalStopReason,
 } from "../../shared/goal/contracts.ts";
-import { hasGoalIntent, quoteInMessage } from "../../shared/goal/intent.ts";
-import { detectGoalMarker, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
+import { detectGoalMarker, latestInboundMessage, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
@@ -65,7 +67,7 @@ export interface GoalAgentSnapshot {
 export interface GoalTimelineEntry {
   turnId?: string | null;
   seqStart?: number;
-  item?: { type?: string; text?: unknown } | null;
+  item?: { type?: string; text?: unknown; messageId?: unknown; clientMessageId?: unknown; callId?: unknown } | null;
 }
 
 /** agents.list({subscribe}) 观察句柄（官方 OwnedSubscription 的最小面）。 */
@@ -150,9 +152,9 @@ export interface GoalEngineOptions {
   offlineLookbackUsers?: number;
 }
 
-/** session_goal_start 核实结果（派单 63 REQ-18）：拒绝必带直白中文原因。 */
-export type GoalStartVerdict =
-  | { ok: true; goal: GoalDoc; replaced: boolean }
+/** session_goal_start / session_goal_update 核实结果（派单 63 返工 1）：拒绝必带直白中文原因。 */
+export type GoalWriteVerdict =
+  | { ok: true; goal: GoalDoc }
   | { ok: false; reason: string };
 
 /** 离线回查分页参数：单页条目上限与页数上限（有界读取，绝不无限翻页）。 */
@@ -285,7 +287,7 @@ export class GoalEngine {
   }
 
   private async sendGoal(agentId: string, text: string, action: string, ref: string): Promise<void> {
-    const messageId = `session-workbench:${action}:${agentId}:${ref}:${this.nonce()}`;
+    const messageId = `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`;
     await this.api().agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "steer" });
   }
 
@@ -298,6 +300,7 @@ export class GoalEngine {
 
     if (input.action === "set") {
       const { doc } = await this.setGoalTransaction(agentId, input.text, "user");
+      if (!doc) throw new Error("目标写入失败");
       if (input.notify === true) {
         try {
           await this.sendGoal(agentId, buildGoalStartMessage(doc), "goal-set", String(doc.revision));
@@ -312,7 +315,18 @@ export class GoalEngine {
       const doc = await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!existing) throw new Error(`会话 ${agentId} 没有会话目标，无法编辑`);
-        const next: GoalDoc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: "active", archivedAt: null, updatedAt: this.clock.now() };
+        const now = this.clock.now();
+        const entry: GoalHistoryEntry = { text: input.text, changeNote: input.changeNote?.trim() || "用户手动编辑目标", source: "user", at: now };
+        const next: GoalDoc = {
+          ...existing,
+          text: input.text,
+          revision: existing.revision + 1,
+          active: true,
+          status: "active",
+          archivedAt: null,
+          updatedAt: now,
+          history: [...(existing.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
+        };
         await tx.write({ [GOAL_METADATA_KEY]: next });
         return next;
       });
@@ -409,7 +423,9 @@ export class GoalEngine {
         nativeGoalProvider: provider === "antigravity" ? "antigravity" : null,
         loop: undefined,
         origin: "user",
-        originQuote: undefined,
+        rationale: undefined,
+        triggerMessageId: undefined,
+        history: undefined,
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
     });
@@ -417,17 +433,25 @@ export class GoalEngine {
     this.cancelTimers(agentId);
   }
 
-  // ---- AI 经核实自启目标（派单 63 REQ-18） ----
+  // ---- AI 自启与更新目标（派单 63 返工 1 REQ-18/REQ-20） ----
 
   /**
-   * set 事务（面板 set 与 AI 核实自启共用）：新建或整体替换，revision 递增。
+   * set 事务（面板 set 与 AI 自启共用）：新建或整体替换，revision 递增。
+   * 整体替换清空修订历史与 AI 来源字段；rejectIfActive 供 start 在事务内再守一道「已有生效目标拒绝」。
    * 绝不发送通知——set 的通知由 control 按 notify 开关处理，AI 自启永不通知。
    */
-  private async setGoalTransaction(agentId: string, text: string, origin: GoalOrigin, originQuote?: string): Promise<{ doc: GoalDoc; replaced: boolean }> {
+  private async setGoalTransaction(
+    agentId: string,
+    text: string,
+    origin: GoalOrigin,
+    extras: { rationale?: string; triggerMessageId?: string; rejectIfActive?: boolean } = {},
+  ): Promise<{ doc: GoalDoc | null; replaced: boolean }> {
     let replaced = false;
+    let rejected = false;
     const doc = await this.options.tx.run(agentId, async tx => {
       const snapshot = await tx.refresh();
       const existing = parseGoalDoc(snapshot?.agent?.metadata, agentId);
+      if (extras.rejectIfActive && goalVisible(existing)) { rejected = true; return null; }
       replaced = existing !== null;
       const now = this.clock.now();
       const next: GoalDoc = {
@@ -444,67 +468,119 @@ export class GoalEngine {
         nativeGoalProvider: null,
         loop: undefined,
         origin,
-        originQuote: origin === "ai-verified" ? originQuote : undefined,
+        rationale: origin === "ai" ? extras.rationale : undefined,
+        triggerMessageId: origin === "ai" ? extras.triggerMessageId : undefined,
+        history: undefined,
         lastActiveProvider: snapshot?.agent?.provider ?? existing?.lastActiveProvider ?? null,
         lastActiveModel: snapshot?.agent?.model ?? null,
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
       return next;
     });
+    if (rejected || !doc) return { doc: null, replaced };
     this.reopened.delete(agentId);
     this.cancelTimers(agentId);
     return { doc, replaced };
   }
 
   /**
-   * session_goal_start 的确定性核实（全部程序判定，不依赖模型自觉）：
-   * 1) 调用方是交互式根会话（context 的 parentAgentId/background + 新鲜快照
-   *    labels["paseo.parent-agent-id"]/background，与 onOpenBefore 判定一致）；
-   * 2) 用与 /goal 识别相同的方式读最近一条 user_message（tail wholeTurns）；
-   * 3) userQuote 统一空白后逐字出现在其中；
-   * 4) userQuote 含意图词（目标模式 / /goal / goal mode，不区分大小写）。
-   * 任何一项不过返回直白中文拒绝原因，不写入任何数据；读取失败 fail-closed 拒绝。
-   * 通过后沿用 set 事务（origin ai-verified + 脱敏截断 originQuote），不发 set 通知，
-   * 之后由 reconcile 照常接管续跑。
+   * 交互式根会话判定（start/update 共用，与 onOpenBefore 一致）：
+   * context 的 parentAgentId/background + 新鲜快照 labels["paseo.parent-agent-id"]/background。
+   * 通过返回 null，否则返回直白中文拒绝原因。
    */
-  async startVerified(
-    agentId: string,
-    text: string,
-    userQuote: string,
-    caller: { parentAgentId?: string | null; background?: boolean },
-  ): Promise<GoalStartVerdict> {
-    if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法启动目标模式" };
-    if (caller.background === true) return { ok: false, reason: "后台会话不能启动目标模式，只有交互式根会话可以调用" };
+  private async rootRejection(agentId: string, caller: { parentAgentId?: string | null; background?: boolean }): Promise<string | null> {
+    if (caller.background === true) return "后台会话不能操作目标模式，只有交互式根会话可以调用";
     if (typeof caller.parentAgentId === "string" && caller.parentAgentId.length > 0) {
-      return { ok: false, reason: "子会话不能启动目标模式，只有交互式根会话可以调用" };
+      return "子会话不能操作目标模式，只有交互式根会话可以调用";
     }
     let snap: GoalAgentSnapshot | null | undefined;
     try {
       snap = (await this.api().agents.ref(agentId).refresh())?.agent;
     } catch {
-      return { ok: false, reason: "无法读取会话快照，核实失败，未启动目标模式" };
+      return "无法读取会话快照，核实失败，未写入任何数据";
     }
-    if (!snap) return { ok: false, reason: "无法读取会话快照，核实失败，未启动目标模式" };
+    if (!snap) return "无法读取会话快照，核实失败，未写入任何数据";
     const parentLabel = snap.labels?.["paseo.parent-agent-id"];
     if ((typeof parentLabel === "string" && parentLabel.trim().length > 0) || snap.background === true) {
-      return { ok: false, reason: "子会话或后台会话不能启动目标模式，只有交互式根会话可以调用" };
+      return "子会话或后台会话不能操作目标模式，只有交互式根会话可以调用";
+    }
+    return null;
+  }
+
+  /**
+   * session_goal_start 的确定性边界（意图由 AI 判断，程序只守边界）：
+   * 1) 交互式根会话；2) 无生效目标（有则提示改用 session_goal_update，事务内再守一道）；
+   * 3) 本回合必须由真实用户消息触发——最新入站消息是 user_message 且非本插件前缀
+   *    （latestInboundMessage，宿主源码文件:行号依据见 REQUIREMENTS.md REQ-18）；
+   *    插件续跑/接力、其他会话消息/通知、定时任务触发的回合一律拒绝。
+   * 任何一项不过或读取失败返回直白中文拒绝原因，不写入任何数据（fail-closed）。
+   * 通过后沿用 set 事务（origin ai + rationale + triggerMessageId），不发 set 通知，
+   * 之后由 reconcile 照常接管续跑。
+   */
+  async startVerified(
+    agentId: string,
+    text: string,
+    rationale: string,
+    caller: { parentAgentId?: string | null; background?: boolean },
+  ): Promise<GoalWriteVerdict> {
+    if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法启动目标模式" };
+    const rootReason = await this.rootRejection(agentId, caller);
+    if (rootReason) return { ok: false, reason: rootReason };
+    const existing = await this.readGoal(agentId);
+    if (goalVisible(existing)) {
+      return { ok: false, reason: "本会话已有生效目标，不能重复启动；如需调整目标请改用 session_goal_update" };
     }
     let entries: readonly GoalTimelineEntry[];
     try {
       entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
     } catch {
-      return { ok: false, reason: "无法读取用户最新消息，核实失败，未启动目标模式" };
+      return { ok: false, reason: "无法读取会话时间线，无法核实触发来源，未启动目标模式" };
     }
-    const latest = lastUserMessageText(entries);
-    if (latest === null) return { ok: false, reason: "没有找到用户最新消息，无法核实原话，未启动目标模式" };
-    if (!quoteInMessage(userQuote, latest)) {
-      return { ok: false, reason: "userQuote 未逐字出现在用户最新消息中，未启动目标模式" };
+    const inbound = latestInboundMessage(entries);
+    if (!inbound) return { ok: false, reason: "本回合没有找到入站消息，无法核实触发来源，未启动目标模式" };
+    if (inbound.kind === "plugin") {
+      return { ok: false, reason: "本回合由插件自身的续跑/接力消息触发，不能自行启动目标模式" };
     }
-    if (!hasGoalIntent(userQuote)) {
-      return { ok: false, reason: "用户原话中没有明确要求目标模式（需包含「目标模式」、/goal 或 goal mode 之一），未启动目标模式" };
+    if (inbound.kind === "non-user") {
+      return { ok: false, reason: "本回合由其他会话的消息/通知或定时任务触发，不能自行启动目标模式" };
     }
-    const { doc, replaced } = await this.setGoalTransaction(agentId, text, "ai-verified", sanitizeText(userQuote));
-    return { ok: true, goal: doc, replaced };
+    const triggerMessageId = inbound.messageId ?? inbound.clientMessageId ?? undefined;
+    const { doc } = await this.setGoalTransaction(agentId, text, "ai", { rationale, triggerMessageId, rejectIfActive: true });
+    if (!doc) return { ok: false, reason: "本会话已有生效目标，不能重复启动；如需调整目标请改用 session_goal_update" };
+    return { ok: true, goal: doc };
+  }
+
+  /**
+   * session_goal_update（REQ-20）：仅交互式根会话、目标生效时可用。
+   * 覆写最新完整目标正文（revision+1），写入修订历史（source ai，保留最近 20 条）。
+   * 绝不向本会话发送目标变更消息（避免自激循环）；用户手动编辑走 control update 仍发通知。
+   */
+  async updateVerified(
+    agentId: string,
+    text: string,
+    changeNote: string,
+    caller: { parentAgentId?: string | null; background?: boolean },
+  ): Promise<GoalWriteVerdict> {
+    if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法更新目标" };
+    const rootReason = await this.rootRejection(agentId, caller);
+    if (rootReason) return { ok: false, reason: rootReason };
+    let updated: GoalDoc | null = null;
+    await this.options.tx.run(agentId, async tx => {
+      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      if (!goalVisible(fresh)) return;
+      const now = this.clock.now();
+      const entry: GoalHistoryEntry = { text, changeNote, source: "ai", at: now };
+      updated = {
+        ...fresh,
+        text,
+        revision: fresh.revision + 1,
+        updatedAt: now,
+        history: [...(fresh.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
+      };
+      await tx.write({ [GOAL_METADATA_KEY]: updated });
+    });
+    if (!updated) return { ok: false, reason: "本会话没有生效目标，无法更新；请先用 session_goal_start 启动" };
+    return { ok: true, goal: updated };
   }
 
   // ---- 离线 /goal 回查补建（派单 63 REQ-19） ----

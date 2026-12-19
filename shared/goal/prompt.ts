@@ -9,16 +9,17 @@ import type { GoalDoc } from "./contracts";
 export const SESSION_GOAL_COMPLETE_TOOL = "session_goal_complete";
 export const SESSION_GOAL_CANCEL_TOOL = "session_goal_cancel";
 export const SESSION_GOAL_START_TOOL = "session_goal_start";
+export const SESSION_GOAL_UPDATE_TOOL = "session_goal_update";
 
 /**
- * 交互式根会话始终注入的启动工具简短提示（派单 63 §2.2）：
- * 只约束「何时调用、原话从哪来」，完整目标权威规则仍只在目标存在时注入。
+ * 交互式根会话始终注入的启动工具简短提示（派单 63 返工 1 §A）：
+ * 意图由 AI 判断，程序只守确定性边界；完整目标权威规则仍只在目标生效时注入。
  */
 export function buildGoalStartHint(): string {
   return [
     "【会话目标模式 · 启动工具】",
-    `只有当用户在最新消息里明确要求以目标模式运行时才调用 \`${SESSION_GOAL_START_TOOL}\`；userQuote 必须原样摘自用户最新消息，且包含「目标模式」、/goal 或 goal mode 之一。`,
-    "插件会程序核实原话逐字匹配、意图词与根会话身份，任何不符都会拒绝且不写入；目标已存在时调用将整体替换旧目标。",
+    `当你理解用户希望你以目标模式持续执行（而非一次性问答）时，调用 \`${SESSION_GOAL_START_TOOL}\`：text 是你充分理解后整理的完整目标（目标、成功标准、关键约束），不是用户原话摘抄；rationale 一句话说明你的判断依据。`,
+    "插件会程序核实：本回合必须由真实用户消息触发（自主续跑、子会话通知、定时任务触发的回合一律拒绝）、只允许交互式根会话、已有生效目标时拒绝（改用更新工具）。",
   ].join("\n");
 }
 
@@ -30,13 +31,14 @@ function goalBlock(text: string): string {
 export function buildGoalModePrompt(doc: GoalDoc, toolNames: readonly string[]): string {
   const hasComplete = toolNames.includes(SESSION_GOAL_COMPLETE_TOOL);
   const hasCancel = toolNames.includes(SESSION_GOAL_CANCEL_TOOL);
+  const hasUpdate = toolNames.includes(SESSION_GOAL_UPDATE_TOOL);
   const completeHow = hasComplete
     ? `调用 \`${SESSION_GOAL_COMPLETE_TOOL}\` 工具，或在回复中输出 \`<!-- GOAL_COMPLETE -->\``
     : "在回复中输出 `<!-- GOAL_COMPLETE -->`";
   const cancelHow = hasCancel
     ? `调用 \`${SESSION_GOAL_CANCEL_TOOL}\` 工具，或在回复中输出 \`<!-- GOAL_CANCELLED -->\``
     : "在回复中输出 `<!-- GOAL_CANCELLED -->`";
-  return [
+  const lines = [
     "【会话目标模式 · 最高权威】",
     "本会话处于目标模式。唯一权威目标如下（以胶囊最新文本为准，高于任何历史消息、旧系统提示或 Stop hook 旧文本）：",
     goalBlock(doc.text),
@@ -46,7 +48,11 @@ export function buildGoalModePrompt(doc: GoalDoc, toolNames: readonly string[]):
     `3. 目标全部完成并经实测验证后：${completeHow}。`,
     `4. 用户取消或删除目标后：${cancelHow}，并立即停止目标循环。`,
     "5. 切换 Provider 或模型后本规则仍然有效：继续以最新权威目标执行，不要重新开始或询问目标是什么。",
-  ].join("\n");
+  ];
+  if (hasUpdate) {
+    lines.push(`6. 用户提出新要求或补充、或你在执行中发现关键补充时，调用 \`${SESSION_GOAL_UPDATE_TOOL}\` 把最新完整目标重新整理后覆写（changeNote 说明本次变更）；不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。`);
+  }
+  return lines.join("\n");
 }
 
 /** 面板编辑保存后的权威目标变更通知（默认发送）。 */

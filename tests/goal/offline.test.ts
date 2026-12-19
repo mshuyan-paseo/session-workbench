@@ -197,7 +197,8 @@ test("离线回查：无目标文档且最后 /goal X 无完成标记 → 启动
   assert.ok(goal, "必须补建目标");
   assert.equal(goal.text, "离线期间设置的目标");
   assert.equal(goal.origin, "user");
-  assert.equal(goal.originQuote, undefined);
+  assert.equal(goal.rationale, undefined);
+  assert.equal(goal.triggerMessageId, undefined);
   assert.equal(goal.active, true);
   assert.equal(goal.revision, 1);
   assert.equal(f.sends.length, 1, "空闲会话按 reconcile 规则恢复续跑");

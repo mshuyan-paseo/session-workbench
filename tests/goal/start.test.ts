@@ -5,12 +5,12 @@ import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
 
 /**
- * 派单 63 REQ-18：session_goal_start 确定性核实回归。
- * 假宿主严格还原 Paseo 0.22.0 契约（与 engine.test.ts 同源）：refresh 权威新鲜读
- * （含 labels/background）、send messageId 判重、tail wholeTurns 时间线页。
- * 核实三件事全部程序判定：原话逐字出现在最新 user_message（统一空白）、
- * 原话含意图词（目标模式 / /goal / goal mode，不区分大小写）、调用方是交互式根会话。
- * 任何一项不过 → 明确中文拒绝且不写入任何数据。
+ * 派单 63 返工 1 REQ-18/REQ-20：session_goal_start(text, rationale) 与
+ * session_goal_update(text, changeNote) 回归。
+ * AI 判断意图，程序只守确定性边界：交互式根会话、start 时不得已有生效目标、
+ * 本回合必须由真实用户消息触发（判定依据见 _scratch/trigger-source-evidence.md，
+ * 替身条目形状取自真实宿主时间线样本）。任何一项不过拒绝且不写数据。
+ * update 覆写正文并写修订历史（source ai，不发变更消息）；用户手动编辑仍发通知（source user）。
  */
 
 const BASE = Date.parse("2026-01-01T00:00:00Z");
@@ -58,7 +58,8 @@ interface FakeAgent {
   localWaitingOn?: number;
 }
 
-type FakeEntry = { turnId: string | null; item: { type: string; text?: string } };
+type FakeItem = { type: string; text?: string; messageId?: string; clientMessageId?: string; callId?: string; name?: string };
+type FakeEntry = { turnId: string | null; item: FakeItem };
 
 function createFakePaseo() {
   const agents = new Map<string, FakeAgent>();
@@ -138,232 +139,151 @@ function setup() {
     appendSystemPrompt: [] as string[], tools: [] as any[], env: {}, mcpServers: {},
     ...overrides,
   }) as any;
-  /** 从注入结果取 start 工具（无目标根会话也必须能拿到）。 */
-  const startTool = (agentId = "a", overrides: Record<string, unknown> = {}) => {
+  const toolNamed = (name: string, agentId = "a", overrides: Record<string, unknown> = {}) => {
     const result = engine.onOpenBefore(openRequest(agentId, "claude", overrides));
     assert.ok(result, "交互式根会话必须拿到注入结果");
-    const tool = result!.tools.find((t: any) => t.name === "session_goal_start");
-    assert.ok(tool, "必须注入 session_goal_start");
+    const tool = result!.tools.find((t: any) => t.name === name);
+    assert.ok(tool, `必须注入 ${name}`);
     return tool!;
   };
   const context = (agentId: string, patch: Record<string, unknown> = {}) => ({
     agent: { id: agentId, parentAgentId: null, background: false, ...patch },
     paseo: fake.api, notifications: {}, signal: new AbortController().signal,
   }) as any;
-  return { ...fake, engine, clock, logs, tx, openRequest, startTool, context };
+  return { ...fake, engine, clock, logs, tx, openRequest, toolNamed, context };
 }
 
 const flush = async (rounds = 12) => {
   for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve));
 };
 
-/** 最新一条 user_message 含目标模式要求的标准时间线。 */
-const askTimeline = (text = "请用目标模式帮我完成季度报表，直到全部实测验证通过"): FakeEntry[] => [
-  { turnId: "t1", item: { type: "user_message", text } },
+/** 真实用户消息形状（样本 logs-self-400.json：客户端 UUID，messageId=clientMessageId）。 */
+const realUserTurn = (text = "帮我把季度报表做完，一直做到全部验证通过为止"): FakeEntry[] => [
+  { turnId: "t1", item: { type: "user_message", text, messageId: "1438a8aa-bf6f-4a76-a731-3d5d2ba858e1", clientMessageId: "1438a8aa-bf6f-4a76-a731-3d5d2ba858e1" } },
 ];
 
-// ---- 核实通过 ----
+// ---- REQ-18：start ----
 
-test("start 核实通过：原话逐字存在且含意图词 → 创建 ai-verified 目标并记录脱敏原话", async () => {
+test("start 成功：根会话 + 真实用户消息触发 → origin ai、rationale、triggerMessageId 落盘，不发通知", async () => {
   const f = setup();
   f.seed("a");
-  f.setTimeline("a", askTimeline());
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "完成季度报表并实测验证", userQuote: "用目标模式帮我完成季度报表" }, f.context("a")) as any;
+  f.setTimeline("a", realUserTurn());
+  const tool = f.toolNamed("session_goal_start");
+  const result = await tool.execute({ text: "完成季度报表：全部数据核对通过并实测验证", rationale: "用户要求持续做到全部验证通过，符合目标模式运营意图" }, f.context("a")) as any;
   assert.equal(result.isError, undefined);
   assert.equal(result.structuredContent.ok, true);
   const goal = f.goal("a")!;
   assert.ok(goal, "必须写入目标");
-  assert.equal(goal.text, "完成季度报表并实测验证");
+  assert.equal(goal.text, "完成季度报表：全部数据核对通过并实测验证");
   assert.equal(goal.active, true);
   assert.equal(goal.status, "active");
   assert.equal(goal.revision, 1);
-  assert.equal(goal.origin, "ai-verified");
-  assert.equal(goal.originQuote, "用目标模式帮我完成季度报表");
+  assert.equal(goal.origin, "ai");
+  assert.equal(goal.rationale, "用户要求持续做到全部验证通过，符合目标模式运营意图");
+  assert.equal(goal.triggerMessageId, "1438a8aa-bf6f-4a76-a731-3d5d2ba858e1");
   assert.equal(f.sends.length, 0, "AI 正处回合中，绝不发送 set 通知消息");
 });
 
-test("start 之后回合结束由 reconcile 照常接管续跑", async () => {
+test("start 成功：antigravity 回放用户消息（user_message_chunk 形状）同样认可", async () => {
   const f = setup();
-  f.seed("a");
-  f.setTimeline("a", askTimeline());
-  const tool = f.startTool();
-  await tool.execute({ text: "目标全文", userQuote: "用目标模式帮我完成季度报表" }, f.context("a"));
-  f.setTimeline("a", [
-    { turnId: "t1", item: { type: "user_message", text: "请用目标模式帮我完成季度报表" } },
-    { turnId: "t1", item: { type: "assistant_message", text: "好的，开始执行" } },
-  ]);
-  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
-  await flush();
-  assert.equal(f.sends.length, 1, "reconcile 照常续跑");
-  assert.ok(f.sends[0]!.text.includes("目标全文"));
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:t1:n\d+$/);
+  f.seed("a", { provider: "antigravity", model: "gemini-3" });
+  // 样本 logs-agy.json：provider 历史回放的真实用户消息只有 messageId。
+  f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "这个任务你持续跟到底", messageId: "user_message_chunk:97" } }]);
+  const tool = f.toolNamed("session_goal_start");
+  const result = await tool.execute({ text: "持续跟进任务直到完成", rationale: "用户要求持续跟到底" }, f.context("a")) as any;
+  assert.equal(result.structuredContent.ok, true);
+  assert.equal(f.goal("a")!.triggerMessageId, "user_message_chunk:97");
+  assert.equal(f.goal("a")!.origin, "ai");
 });
 
-// ---- 核实拒绝：原话不在最新用户消息 ----
-
-test("start 拒绝：原话出现在更早消息而非最新 user_message → 不写入", async () => {
-  const f = setup();
-  f.seed("a");
-  f.setTimeline("a", [
-    { turnId: "t1", item: { type: "user_message", text: "请用目标模式帮我完成季度报表" } },
-    { turnId: "t1", item: { type: "assistant_message", text: "好的" } },
-    { turnId: "t2", item: { type: "user_message", text: "继续" } },
-  ]);
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "编造的目标", userQuote: "用目标模式帮我完成季度报表" }, f.context("a")) as any;
-  assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.ok, false);
-  assert.ok(typeof result.structuredContent.reason === "string" && result.structuredContent.reason.length > 0, "直白中文拒绝原因");
-  assert.equal(f.goal("a"), null, "拒绝绝不写入");
-  assert.equal(f.agents.get("a")!.metadata[GOAL_METADATA_KEY], undefined);
-});
-
-test("start 拒绝：原话是 AI 编造（最新用户消息里不存在）→ 不写入", async () => {
-  const f = setup();
-  f.seed("a");
-  f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "帮我看看这个报错" } }]);
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "编造的目标", userQuote: "请用目标模式运行" }, f.context("a")) as any;
-  assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.ok, false);
-  assert.equal(f.goal("a"), null);
-});
-
-test("start 拒绝：原话存在但不含意图词 → 不写入", async () => {
-  const f = setup();
-  f.seed("a");
-  f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "帮我完成季度报表，越快越好" } }]);
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "完成季度报表", userQuote: "帮我完成季度报表" }, f.context("a")) as any;
-  assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.ok, false);
-  assert.equal(f.goal("a"), null);
-});
-
-// ---- 核实拒绝：调用方不是交互式根会话 ----
-
-test("start 拒绝：子会话调用（parentAgentId 或 parent 标签）→ 不写入", async () => {
+test("start 拒绝：子会话调用（parentAgentId 或 parent 标签）→ 不写数据", async () => {
   const f = setup();
   f.seed("root");
   f.seed("child", { labels: { "paseo.parent-agent-id": "root" } });
-  f.setTimeline("child", askTimeline());
-  const tool = f.startTool("root");
-  // 官方 PluginHookAgent.parentAgentId 判定。
-  const byField = await tool.execute({ text: "目标", userQuote: "用目标模式帮我完成季度报表" }, f.context("child", { parentAgentId: "root" })) as any;
+  f.setTimeline("child", realUserTurn());
+  const tool = f.toolNamed("session_goal_start", "root");
+  const byField = await tool.execute({ text: "目标", rationale: "理由" }, f.context("child", { parentAgentId: "root" })) as any;
   assert.equal(byField.isError, true);
   assert.equal(byField.structuredContent.ok, false);
   assert.equal(f.goal("child"), null);
-  // 与 onOpenBefore 一致的 labels 判定（新鲜快照）。
-  const byLabel = await tool.execute({ text: "目标", userQuote: "用目标模式帮我完成季度报表" }, f.context("child")) as any;
+  const byLabel = await tool.execute({ text: "目标", rationale: "理由" }, f.context("child")) as any;
   assert.equal(byLabel.isError, true);
-  assert.equal(byLabel.structuredContent.ok, false);
   assert.equal(f.goal("child"), null, "两种判定都绝不写入");
 });
 
-test("start 拒绝：后台会话调用 → 不写入", async () => {
+test("start 拒绝：后台会话调用 → 不写数据", async () => {
   const f = setup();
-  f.seed("bg", { background: true });
-  f.setTimeline("bg", askTimeline());
-  const tool = f.startTool("a");
   f.seed("a");
-  const byContext = await tool.execute({ text: "目标", userQuote: "用目标模式帮我完成季度报表" }, f.context("bg", { background: true })) as any;
+  f.seed("bg", { background: true });
+  f.setTimeline("bg", realUserTurn());
+  const tool = f.toolNamed("session_goal_start");
+  const byContext = await tool.execute({ text: "目标", rationale: "理由" }, f.context("bg", { background: true })) as any;
   assert.equal(byContext.isError, true);
   assert.equal(f.goal("bg"), null);
-  const bySnapshot = await tool.execute({ text: "目标", userQuote: "用目标模式帮我完成季度报表" }, f.context("bg")) as any;
+  const bySnapshot = await tool.execute({ text: "目标", rationale: "理由" }, f.context("bg")) as any;
   assert.equal(bySnapshot.isError, true);
   assert.equal(f.goal("bg"), null);
 });
 
-// ---- 替换与意图词 ----
-
-test("start 替换：已有目标 revision 递增并返回已替换旧目标", async () => {
+test("start 拒绝：已有生效目标 → 拒绝并提示改用 session_goal_update，不写数据", async () => {
   const f = setup();
   f.seed("a");
-  await f.engine.control({ agentId: "a", action: "set", text: "旧目标" });
-  assert.equal(f.goal("a")!.revision, 1);
-  f.setTimeline("a", askTimeline("现在改用目标模式完成新报表"));
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "新目标全文", userQuote: "改用目标模式完成新报表" }, f.context("a")) as any;
-  assert.equal(result.structuredContent.ok, true);
-  assert.equal(result.structuredContent.replaced, true);
-  assert.ok(String(result.structuredContent.message ?? result.structuredContent.note ?? "").includes("已替换旧目标"), "返回必须说明已替换旧目标");
-  const goal = f.goal("a")!;
-  assert.equal(goal.text, "新目标全文");
-  assert.equal(goal.revision, 2);
-  assert.equal(goal.origin, "ai-verified");
-  assert.equal(f.sends.length, 0, "替换同样不发 set 通知");
+  await f.engine.control({ agentId: "a", action: "set", text: "既有目标" });
+  const before = f.goal("a")!;
+  f.setTimeline("a", realUserTurn());
+  const tool = f.toolNamed("session_goal_start");
+  const result = await tool.execute({ text: "新目标", rationale: "理由" }, f.context("a")) as any;
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.ok, false);
+  assert.ok(String(result.structuredContent.reason).includes("session_goal_update"), "必须提示改用 update");
+  const after = f.goal("a")!;
+  assert.equal(after.revision, before.revision, "绝不写入");
+  assert.equal(after.text, "既有目标");
 });
 
-test("start 意图词：目标模式 / /goal / goal mode 之一即可（不区分大小写）", async () => {
-  for (const [message, quote] of [
-    ["请开启 GOAL MODE 一直跑到完成", "开启 GOAL MODE 一直跑"],
-    ["输入 /GOAL 完成部署", "/GOAL 完成部署"],
-    ["用目标模式运营这个会话", "用目标模式运营"],
-  ] as Array<[string, string]>) {
+test("start 允许：目标已完成/已删除（非生效）时可新建，revision 递增", async () => {
+  for (const action of ["complete", "delete"] as const) {
     const f = setup();
     f.seed("a");
-    f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: message } }]);
-    const tool = f.startTool();
-    const result = await tool.execute({ text: "目标", userQuote: quote }, f.context("a")) as any;
-    assert.equal(result.structuredContent.ok, true, `意图词用例失败：${quote}`);
-    assert.equal(f.goal("a")!.origin, "ai-verified");
+    await f.engine.control({ agentId: "a", action: "set", text: "旧目标" });
+    await f.engine.control({ agentId: "a", action });
+    f.setTimeline("a", realUserTurn());
+    const tool = f.toolNamed("session_goal_start");
+    const result = await tool.execute({ text: "新目标", rationale: "理由" }, f.context("a")) as any;
+    assert.equal(result.structuredContent.ok, true, `${action} 后允许新建`);
+    const goal = f.goal("a")!;
+    assert.equal(goal.text, "新目标");
+    assert.equal(goal.active, true);
+    assert.equal(goal.revision, 2);
+    assert.equal(goal.origin, "ai");
   }
 });
 
-test("start 空白统一：原话与消息空白不同仍按逐字匹配", async () => {
+test("start fail-closed：时间线读取失败 → 拒绝且不写入", async () => {
   const f = setup();
   f.seed("a");
-  f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "请用  目标模式\n帮我完成报表" } }]);
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "完成报表", userQuote: "目标模式 帮我完成报表" }, f.context("a")) as any;
-  assert.equal(result.structuredContent.ok, true);
-  assert.equal(f.goal("a")!.text, "完成报表");
-});
-
-// ---- fail-closed 与脱敏 ----
-
-test("start fail-closed：时间线读取失败或无用户消息 → 拒绝且不写入", async () => {
-  const f = setup();
-  f.seed("a");
-  const tool = f.startTool();
-  // 无时间线（无 user_message）。
-  const empty = await tool.execute({ text: "目标", userQuote: "用目标模式运行" }, f.context("a")) as any;
-  assert.equal(empty.isError, true);
-  assert.equal(empty.structuredContent.ok, false);
-  assert.equal(f.goal("a"), null);
-  // 读取失败。
+  const tool = f.toolNamed("session_goal_start");
   f.timelineFailures.set("a", new Error("时间线读取超时"));
-  const failed = await tool.execute({ text: "目标", userQuote: "用目标模式运行" }, f.context("a")) as any;
+  const failed = await tool.execute({ text: "目标", rationale: "理由" }, f.context("a")) as any;
   assert.equal(failed.isError, true);
   assert.equal(failed.structuredContent.ok, false);
   assert.equal(f.goal("a"), null);
 });
 
-test("start originQuote：写入前脱敏并截断到 200 字", async () => {
+test("start 参数边界：text 1–8000 字、rationale 必填限长 500 由 schema 强制", async () => {
   const f = setup();
   f.seed("a");
-  const secretQuote = "用目标模式运行 token=abcdefghijklmnopqrstuvwx 完成报表";
-  f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: `请${secretQuote}` } }]);
-  const tool = f.startTool();
-  const result = await tool.execute({ text: "目标", userQuote: secretQuote }, f.context("a")) as any;
-  assert.equal(result.structuredContent.ok, true);
-  const quote = f.goal("a")!.originQuote!;
-  assert.ok(quote.includes("[REDACTED]"), "秘密键值脱敏");
-  assert.ok(!quote.includes("abcdefghijklmnopqrstuvwx"), "绝不写入明文秘密");
-  assert.ok(quote.length <= 200, "截断到 200 字");
-
-  const f2 = setup();
-  f2.seed("a");
-  const longQuote = `用目标模式运行${"长".repeat(400)}`;
-  f2.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: longQuote } }]);
-  const tool2 = f2.startTool();
-  const long = await tool2.execute({ text: "目标", userQuote: longQuote.slice(0, 500) }, f2.context("a")) as any;
-  assert.equal(long.structuredContent.ok, true);
-  assert.ok(f2.goal("a")!.originQuote!.length <= 200);
+  const tool = f.toolNamed("session_goal_start");
+  const schema = tool.input as any;
+  assert.equal(schema.safeParse({ text: "目标", rationale: "用户要求持续执行" }).success, true);
+  assert.equal(schema.safeParse({ text: "目标" }).success, false, "rationale 必填");
+  assert.equal(schema.safeParse({ text: "目标", rationale: "" }).success, false, "rationale 非空");
+  assert.equal(schema.safeParse({ text: "目标", rationale: "理".repeat(501) }).success, false, "501 字理由拒绝");
+  assert.equal(schema.safeParse({ text: "目标", rationale: "理".repeat(500) }).success, true, "500 字理由合法");
+  assert.equal(schema.safeParse({ text: "", rationale: "理由" }).success, false, "空目标拒绝");
+  assert.equal(schema.safeParse({ text: "目".repeat(8001), rationale: "理由" }).success, false, "8001 字目标拒绝");
+  assert.equal(schema.safeParse({ text: "目".repeat(8000), rationale: "理由" }).success, true, "8000 字目标合法");
 });
-
-// ---- 注入与参数边界 ----
 
 test("start 注入：无目标根会话只拿 start；子会话/后台/非交互什么都拿不到", async () => {
   const f = setup();
@@ -373,23 +293,119 @@ test("start 注入：无目标根会话只拿 start；子会话/后台/非交互
   assert.deepEqual(result.tools.map((t: any) => t.name), ["session_goal_start"]);
   const prompt = result.appendSystemPrompt!.join("\n");
   assert.ok(prompt.includes("session_goal_start"));
-  assert.ok(prompt.includes("最新消息"), "提示词必须约束只在用户最新消息明确要求时调用");
   assert.ok(!prompt.includes("最高权威"), "无目标时不注入完整目标权威规则");
-  // 子会话/后台/非交互：一切照旧不注入。
   assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { labels: { "paseo.parent-agent-id": "root" } })), undefined);
   assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { background: true })), undefined);
   assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { purpose: "history" })), undefined);
 });
 
-test("start 参数边界：userQuote 4–500 字、text 1–8000 字由 schema 强制", async () => {
+test("start 之后回合结束由 reconcile 照常接管续跑", async () => {
   const f = setup();
   f.seed("a");
-  const tool = f.startTool();
-  const schema = tool.input as any;
-  assert.equal(schema.safeParse({ text: "目标", userQuote: "目标模式" }).success, true, "4 字原话合法");
-  assert.equal(schema.safeParse({ text: "目标", userQuote: "目标模" }).success, false, "3 字原话拒绝");
-  assert.equal(schema.safeParse({ text: "目标", userQuote: "目标模式".repeat(126) }).success, false, "504 字原话拒绝");
-  assert.equal(schema.safeParse({ text: "", userQuote: "目标模式" }).success, false, "空目标拒绝");
-  assert.equal(schema.safeParse({ text: "目".repeat(8001), userQuote: "目标模式" }).success, false, "8001 字目标拒绝");
-  assert.equal(schema.safeParse({ text: "目".repeat(8000), userQuote: "目标模式" }).success, true, "8000 字目标合法");
+  f.setTimeline("a", realUserTurn());
+  const tool = f.toolNamed("session_goal_start");
+  await tool.execute({ text: "目标全文", rationale: "理由" }, f.context("a"));
+  f.setTimeline("a", [
+    ...realUserTurn(),
+    { turnId: "t1", item: { type: "assistant_message", text: "好的，开始执行" } },
+  ]);
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(f.sends.length, 1, "reconcile 照常续跑");
+  assert.ok(f.sends[0]!.text.includes("目标全文"));
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:t1:n\d+$/);
+});
+
+// ---- REQ-20：update ----
+
+test("update 成功：覆写正文、revision 递增、修订历史 source ai，绝不发送变更消息", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "初始目标" });
+  f.setTimeline("a", [{ turnId: "t2", item: { type: "user_message", text: "补充：还要导出 PDF", messageId: "22222222-2222-4222-8222-222222222222", clientMessageId: "22222222-2222-4222-8222-222222222222" } }]);
+  const tool = f.toolNamed("session_goal_update");
+  const result = await tool.execute({ text: "初始目标；补充：完成后导出 PDF", changeNote: "用户新增导出 PDF 要求" }, f.context("a")) as any;
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.ok, true);
+  const goal = f.goal("a")!;
+  assert.equal(goal.text, "初始目标；补充：完成后导出 PDF");
+  assert.equal(goal.revision, 2);
+  assert.equal(goal.active, true);
+  assert.ok(Array.isArray(goal.history), "必须写入修订历史");
+  const entry = goal.history!.at(-1)!;
+  assert.equal(entry.text, "初始目标；补充：完成后导出 PDF");
+  assert.equal(entry.changeNote, "用户新增导出 PDF 要求");
+  assert.equal(entry.source, "ai");
+  assert.equal(typeof entry.at, "number");
+  assert.equal(f.sends.length, 0, "AI 更新绝不发目标变更消息（防自激循环）");
+});
+
+test("update 历史有上限：保留最近 20 条，超出丢弃最旧", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标 v0" });
+  const doc = f.goal("a")!;
+  doc.history = Array.from({ length: 20 }, (_, i) => ({ text: `目标 v${i + 1}`, changeNote: `第 ${i + 1} 次修订`, source: "ai" as const, at: BASE + i }));
+  f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = doc;
+  f.setTimeline("a", realUserTurn());
+  const tool = f.toolNamed("session_goal_update");
+  const result = await tool.execute({ text: "目标 v21", changeNote: "第 21 次修订" }, f.context("a")) as any;
+  assert.equal(result.structuredContent.ok, true);
+  const history = f.goal("a")!.history!;
+  assert.equal(history.length, 20, "历史上限 20");
+  assert.equal(history.at(-1)!.changeNote, "第 21 次修订");
+  assert.equal(history[0]!.changeNote, "第 2 次修订", "最旧一条被丢弃");
+});
+
+test("update 拒绝：无生效目标时不注入，调用即拒绝且不写数据", async () => {
+  const f = setup();
+  f.seed("a");
+  const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
+  assert.deepEqual(result.tools.map((t: any) => t.name), ["session_goal_start"], "无目标不注入 update");
+  // 即使经其他途径拿到工具定义，执行也拒绝。
+  f.seed("b");
+  await f.engine.control({ agentId: "b", action: "set", text: "乙的目标" });
+  const update = f.toolNamed("session_goal_update", "b");
+  const rejected = await update.execute({ text: "篡改", changeNote: "无目标会话" }, f.context("a")) as any;
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.structuredContent.ok, false);
+  assert.equal(f.goal("a"), null, "绝不写入");
+});
+
+test("update 拒绝：子会话调用 → 不写数据", async () => {
+  const f = setup();
+  f.seed("root");
+  await f.engine.control({ agentId: "root", action: "set", text: "根目标" });
+  f.seed("child", { labels: { "paseo.parent-agent-id": "root" } });
+  const update = f.toolNamed("session_goal_update", "root");
+  const result = await update.execute({ text: "篡改", changeNote: "子会话" }, f.context("child", { parentAgentId: "root" })) as any;
+  assert.equal(result.isError, true);
+  assert.equal(f.goal("root")!.text, "根目标");
+});
+
+test("update 注入：目标生效时根会话拿到 start/update/complete/cancel 与权威规则", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "权威目标全文" });
+  const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
+  assert.deepEqual(result.tools.map((t: any) => t.name).sort(), ["session_goal_cancel", "session_goal_complete", "session_goal_start", "session_goal_update"]);
+  const prompt = result.appendSystemPrompt!.join("\n");
+  assert.ok(prompt.includes("权威目标全文"));
+  assert.ok(prompt.includes("最高权威"), "既有权威规则不变");
+  assert.ok(prompt.includes("session_goal_update"), "注入更新指引");
+  assert.ok(prompt.includes("不得") && prompt.includes("验收标准"), "禁止借更新删要求/降标准");
+});
+
+test("用户手动编辑回归：仍发送变更消息，修订历史 source user", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "旧目标" });
+  const updated = await f.engine.control({ agentId: "a", action: "update", text: "新目标" });
+  assert.equal(updated.goal!.revision, 2);
+  assert.equal(f.sends.length, 1, "用户手动编辑仍发变更消息");
+  assert.equal(f.sends[0]!.activeTurnBehavior, "steer");
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-update:a:2:n\d+$/);
+  const entry = f.goal("a")!.history!.at(-1)!;
+  assert.equal(entry.source, "user");
+  assert.equal(entry.text, "新目标");
 });

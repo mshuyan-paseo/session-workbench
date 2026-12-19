@@ -502,15 +502,15 @@ test("返工1 §2：store 更新经 useSyncExternalStore 触发重渲染（等�
 });
 
 // ---------------------------------------------------------------------------
-// REQ-18：目标来源显示（ai-verified）
+// REQ-18/REQ-20：目标来源（AI 启动）与修订历史显示
 // ---------------------------------------------------------------------------
 
-test("GoalPanel 来源显示：ai-verified 显示由 AI 按你的指令启动与原话摘录；user/旧文档不显示（REQ-18）", async () => {
-  setGoalSnapshot("agent-a", goalDoc({ origin: "ai-verified", originQuote: "请用目标模式完成报表" }));
+test("GoalPanel 来源显示：origin ai 显示 AI 根据你的消息启动与 rationale；user/旧文档不显示（REQ-18）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ origin: "ai", rationale: "用户要求持续做到全部验证通过" }));
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
   const texts = textsOf(renderer.toJSON()).join(" ");
-  expect(texts).toContain("由 AI 按你的指令启动");
-  expect(texts).toContain("请用目标模式完成报表");
+  expect(texts).toContain("AI 根据你的消息启动");
+  expect(texts).toContain("用户要求持续做到全部验证通过");
   assertCleanStructure(renderer.toJSON());
   assertNoNestedButtons(renderer.toJSON());
   await unmountStructure(renderer);
@@ -518,7 +518,7 @@ test("GoalPanel 来源显示：ai-verified 显示由 AI 按你的指令启动与
   // origin user：不显示来源行。
   setGoalSnapshot("agent-a", goalDoc({ origin: "user" }));
   const userRenderer = await renderStructure(h(GoalPanel, panelProps()));
-  expect(textsOf(userRenderer.toJSON()).join(" ")).not.toContain("由 AI 按你的指令启动");
+  expect(textsOf(userRenderer.toJSON()).join(" ")).not.toContain("AI 根据你的消息启动");
   await unmountStructure(userRenderer);
 
   // 旧文档（无 origin 字段）按 user 处理：不显示来源行。
@@ -526,6 +526,36 @@ test("GoalPanel 来源显示：ai-verified 显示由 AI 按你的指令启动与
   delete (legacy as any).origin;
   setGoalSnapshot("agent-a", legacy);
   const legacyRenderer = await renderStructure(h(GoalPanel, panelProps()));
-  expect(textsOf(legacyRenderer.toJSON()).join(" ")).not.toContain("由 AI 按你的指令启动");
+  expect(textsOf(legacyRenderer.toJSON()).join(" ")).not.toContain("AI 根据你的消息启动");
   await unmountStructure(legacyRenderer);
+});
+
+test("GoalPill 胶囊：origin ai 清楚标出 AI 根据你的消息启动，执行状态仍在（REQ-18）", async () => {
+  const Component = pillComponent("session-goal");
+  setGoalSnapshot("agent-a", goalDoc({ origin: "ai", rationale: "用户要求持续执行" }));
+  const pill = await pillNode(Component, pillProps());
+  expect(pill.label).toContain("AI 根据你的消息启动");
+  expect(pill.label).toContain("运行中");
+  expect(pill.label.startsWith("目标 · ")).toBe(true);
+});
+
+test("GoalPanel 修订历史：展示 changeNote 与来源（AI/用户），结构干净（REQ-20）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({
+    origin: "ai",
+    rationale: "用户要求持续执行",
+    history: [
+      { text: "目标 v1", changeNote: "用户新增导出 PDF 要求", source: "user", at: 1 },
+      { text: "目标 v2", changeNote: "AI 补充实测验证步骤", source: "ai", at: 2 },
+    ],
+  }));
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("修订历史");
+  expect(texts).toContain("用户新增导出 PDF 要求");
+  expect(texts).toContain("AI 补充实测验证步骤");
+  expect(texts).toContain("用户");
+  expect(texts).toContain("AI");
+  assertCleanStructure(renderer.toJSON());
+  assertNoNestedButtons(renderer.toJSON());
+  await unmountStructure(renderer);
 });

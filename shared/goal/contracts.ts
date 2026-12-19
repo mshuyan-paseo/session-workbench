@@ -40,12 +40,27 @@ export const goalStopReasonSchema = z.enum([
 export type GoalStopReason = z.output<typeof goalStopReasonSchema>;
 
 /**
- * 目标来源（派单 63 REQ-18）：user = 用户经面板 / Command Center / 原生或离线 /goal 设置；
- * ai-verified = AI 在用户最新消息明确要求下经插件逐字核实后自启。
+ * 目标来源（派单 63 返工 1 REQ-18）：user = 用户经面板 / Command Center / 原生或离线 /goal 设置；
+ * ai = AI 理解用户意图后经确定性边界核实自启（真实用户消息触发的回合、根会话、无生效目标）。
  * 可选字段——旧文档没有 origin 也按 user 处理，不升 schema version。
  */
-export const goalOriginSchema = z.enum(["user", "ai-verified"]);
+export const goalOriginSchema = z.enum(["user", "ai"]);
 export type GoalOrigin = z.output<typeof goalOriginSchema>;
+
+/** 修订历史保留条数上限（派单 63 返工 1 §B：保留最近 20 条）。 */
+export const GOAL_HISTORY_LIMIT = 20;
+
+/** 修订历史条目：每次更新覆写后的完整正文 + 变更说明 + 来源 + 时间。 */
+export const goalHistoryEntrySchema = z.object({
+  text: z.string().min(1).max(8000),
+  changeNote: z.string().max(500),
+  source: goalOriginSchema,
+  at: z.number().int().nonnegative(),
+});
+export type GoalHistoryEntry = z.output<typeof goalHistoryEntrySchema>;
+
+/** 本插件所有 send 的 messageId 前缀（触发来源判定据此识别插件自己的续跑/接力/通知消息）。 */
+export const GOAL_MESSAGE_PREFIX = "session-workbench:";
 
 export const goalLoopSchema = z.object({
   state: goalLoopStateSchema,
@@ -77,8 +92,12 @@ export const goalDocSchema = z.object({
   loop: goalLoopSchema.optional(),
   /** 目标来源（可选，旧文档按 user 处理）。 */
   origin: goalOriginSchema.optional(),
-  /** AI 自启时记录的用户原话摘录（写入前脱敏、截断到 200 字；仅 ai-verified 携带）。 */
-  originQuote: z.string().max(200).optional(),
+  /** AI 自启时的一句话判断依据（必填限长，审计用；仅 origin ai 携带）。 */
+  rationale: z.string().min(1).max(500).optional(),
+  /** 触发自启回合的真实用户消息稳定标识（宿主 messageId/clientMessageId；仅 origin ai 携带）。 */
+  triggerMessageId: z.string().max(256).optional(),
+  /** 修订历史（可选，保留最近 GOAL_HISTORY_LIMIT 条；旧文档无此字段）。 */
+  history: z.array(goalHistoryEntrySchema).max(GOAL_HISTORY_LIMIT).optional(),
 });
 export type GoalDoc = z.output<typeof goalDocSchema>;
 
@@ -113,7 +132,7 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
 export const goalControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("get") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("set"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional() }).strict(),
-  z.object({ agentId: z.string().min(1).max(256), action: z.literal("update"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional() }).strict(),
+  z.object({ agentId: z.string().min(1).max(256), action: z.literal("update"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional(), changeNote: z.string().max(500).optional() }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("delete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("complete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("cancel") }).strict(),

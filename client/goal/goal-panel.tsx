@@ -201,14 +201,25 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
         <>
           <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
             <Text style={{ fontSize: base, color: c.foreground }}>{goal.text}</Text>
+            {/* 修订历史（派单 63 返工 1 §B）：最近 20 条，来源 + 变更说明 + 当时全文。 */}
+            {!!goal.history?.length && (
+              <View style={{ gap: 4, marginTop: 8 }}>
+                <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`修订历史（最近 ${goal.history.length} 条）`}</Text>
+                {goal.history.map((entry, index) => (
+                  <Text key={`${entry.at}:${index}`} style={{ fontSize: sm, color: c.foregroundMuted }}>
+                    {`${entry.source === "ai" ? "AI" : "用户"} · ${entry.changeNote || "无变更说明"}\n${entry.text}`}
+                  </Text>
+                ))}
+              </View>
+            )}
           </ScrollView>
           <Text style={{ fontSize: sm, color: c.foregroundMuted }}>
             {`状态：${STATUS_LABEL[goal.status]} · Provider：${goal.lastActiveProvider ?? "未知"} · 模型：${goal.lastActiveModel ?? "默认"}`}
           </Text>
-          {/* 目标来源（派单 63 §2.3）：AI 经核实自启时如实显示来源与原话摘录；旧文档按 user 处理不显示。 */}
-          {(goal.origin ?? "user") === "ai-verified" && (
+          {/* 目标来源（派单 63 返工 1 §A）：AI 自启时如实显示来源与判断理由；旧文档按 user 处理不显示。 */}
+          {(goal.origin ?? "user") === "ai" && (
             <Text style={{ fontSize: sm, color: c.foregroundMuted }}>
-              {goal.originQuote ? `由 AI 按你的指令启动 · 原话：${goal.originQuote}` : "由 AI 按你的指令启动"}
+              {goal.rationale ? `AI 根据你的消息启动 · 理由：${goal.rationale}` : "AI 根据你的消息启动"}
             </Text>
           )}
           <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>

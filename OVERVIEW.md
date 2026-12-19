@@ -1,6 +1,6 @@
 # 会话工作台
 
-版本 0.1.0，需要 Paseo 守护进程与客户端 0.21.5 或更高版本（清单要求 `>=0.21.5`；SDK pin 对齐 `0.22.0`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
+版本 0.1.3（历史见文末「版本说明」），需要 Paseo 守护进程与客户端 0.21.5 或更高版本（清单要求 `>=0.21.5`；SDK pin 对齐 `0.22.0`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
@@ -11,13 +11,15 @@
 - 编辑目标：原地多行输入，「保存后立即通知会话按新目标执行」开关默认开启；保存经串行事务写入 `agent.metadata["session-workbench-goal"]`（revision+1），开启通知时服务端经官方 `send` 发送权威目标变更消息（唯一 messageId，steer）。
 - 删除目标：危险按钮 + 二次确认；确认后彻底退出目标模式并取消待发续跑；若会话正在运行，同步发送退出指令（告知 AI 用户已删除目标，若处于 Antigravity `/goal` 循环立即停止并输出 `<!-- GOAL_CANCELLED -->`）。
 - 删除/完成/取消/归档后胶囊立即隐藏；失败在面板内展示脱敏错误，绝不吞错。
-- 目标由 AI 经核实自启时（`origin: "ai-verified"`），面板如实显示「由 AI 按你的指令启动」与脱敏后的用户原话摘录（截断 200 字）；用户设置与旧文档不显示来源行。
+- 目标由 AI 自启时（`origin: "ai"`），胶囊清楚标出「AI 根据你的消息启动」，面板显示 AI 的一句话判断理由（rationale）与修订历史（最近 20 条，含来源 AI/用户与变更说明）；用户设置与旧文档不显示来源行。
 
-目标模式入口：原生 `/goal <目标>`（Antigravity 等支持原生 goal 的 Provider，`/goal clear` 或 `/goal cancel` 退出）；Command Center「设置会话目标」与面板编辑适用于所有 Provider（Claude/DSH 等无原生 `/goal` 的会话）；AI 经核实自启——用户在最新消息里明确要求以目标模式运行时，AI 可调用 `session_goal_start`（见下）。新建目标同样透传界面默认勾选的「保存后立即通知会话按新目标执行」开关：勾选时发送唯一 messageId 的启动通知让空闲会话立即按新目标执行，关闭则仅保存胶囊；通知发送失败按「目标已保存，但通知发送失败」明确报错。
+目标模式入口：原生 `/goal <目标>`（Antigravity 等支持原生 goal 的 Provider，`/goal clear` 或 `/goal cancel` 退出）；Command Center「设置会话目标」与面板编辑适用于所有 Provider（Claude/DSH 等无原生 `/goal` 的会话）；AI 自启——AI 理解用户希望以目标模式持续执行时可调用 `session_goal_start`（见下）。新建目标同样透传界面默认勾选的「保存后立即通知会话按新目标执行」开关：勾选时发送唯一 messageId 的启动通知让空闲会话立即按新目标执行，关闭则仅保存胶囊；通知发送失败按「目标已保存，但通知发送失败」明确报错。
 
-AI 经核实自启（`session_goal_start`）：交互式根会话始终注入该工具与简短提示。调用必须携带目标全文 `text`（1–8000 字）与用户原话片段 `userQuote`（4–500 字）；插件用程序核实三件事——原话统一空白后逐字出现在最近一条用户消息中（与 /goal 识别相同的 tail wholeTurns 读取）、原话含「目标模式」/`/goal`/`goal mode` 之一（不区分大小写）、调用方是交互式根会话（子会话/后台一律拒绝）——任何一项不过或读取失败都返回直白中文拒绝原因且不写入任何数据。通过后沿用 set 事务创建或整体替换目标（revision 递增），记录来源 `origin: "ai-verified"` 与脱敏截断的原话摘录；不发送 set 通知（AI 正处回合中），回合结束后由统一 reconcile 照常接管续跑。
+AI 自启（`session_goal_start(text, rationale)`）：交互式根会话始终注入该工具与简短提示。意图由 AI 判断——不论用户以什么形式表达，AI 充分理解后把目标整理成最合适的正文 `text`（1–8000 字，建议含目标、成功标准、关键约束，不是用户原话摘抄），并用 `rationale`（必填 ≤500 字）一句话说明判断依据供审计。插件用程序守三条确定性边界：只允许交互式根会话（子会话/后台一律拒绝）；已有生效目标时拒绝并提示改用 `session_goal_update`；本回合必须由真实用户消息触发——最新入站消息须是非本插件前缀的 `user_message`，插件自己的续跑/接力消息、其他会话的消息/通知、定时任务触发的回合一律拒绝（宿主 0.22.0 把通知/其他会话消息/定时任务投影为 tool_call 而非 user_message，判定依据经宿主源码与真实时间线样本核实）。任何一条不过或读取失败都返回直白中文拒绝原因且不写入任何数据。通过后沿用 set 事务新建目标（revision 递增），记录 `origin: "ai"`、rationale 与触发消息标识 triggerMessageId；不发送 set 通知（AI 正处回合中），回合结束后由统一 reconcile 照常接管续跑。
 
-跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话始终注入 `session_goal_start` 与简短启动提示；目标存在时另注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成）并按宿主 capabilities 附带 `session_goal_complete` / `session_goal_cancel` 工具。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）且非原生 antigravity 同段时通用续跑，原子递增续跑计数，达到上限（默认 30）自动停止。插件一旦接管续跑即清空原生段标记，后续回合持续负责（不会因模型名再次相等而静默停跑）。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+revision/turnId+随机后缀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
+AI 持续更新（`session_goal_update(text, changeNote)`）：仅目标生效时注入、只允许根会话调用。用户提出新要求或补充、AI 在执行中发现关键补充时，AI 把最新完整目标重新整理后覆写（不是追加碎片），changeNote 说明本次变更；每次更新 revision+1 并写入修订历史（最近 20 条，来源 AI/用户，面板可查看）。AI 更新绝不向本会话发送目标变更消息（避免自激循环）；用户在面板手动编辑仍按原逻辑默认发送变更通知。提示词约束：不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。
+
+跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话始终注入 `session_goal_start` 与简短启动提示；目标存在时另注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成）并按宿主 capabilities 附带 `session_goal_update` / `session_goal_complete` / `session_goal_cancel` 工具。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）且非原生 antigravity 同段时通用续跑，原子递增续跑计数，达到上限（默认 30）自动停止。插件一旦接管续跑即清空原生段标记，后续回合持续负责（不会因模型名再次相等而静默停跑）。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+revision/turnId+随机后缀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
 
 离线 /goal 不丢失：插件不在线期间输入的原生 `/goal` 不会被记录。插件启动扫描与会话重开（`agent.open.before` reason resume/create）时，对没有目标文档的交互式根会话回查时间线最后 N 条用户消息（默认 50 可配置，有界分页）：最后一条 `/goal <文本>` 且其后没有完成/取消标记（代码块包裹的不算）就补建目标（来源 user）并按统一 reconcile 恢复；最后一条是 clear/cancel、其后出现完成/取消标记、或会话已有任何目标文档（含已完成/已取消/已删除）一律不动，绝不复活用户删掉的目标。回查失败只记脱敏日志，不阻塞会话打开。
 
@@ -61,3 +63,23 @@ node scripts/check-host-compile.mjs . --managed-install
 ```
 
 `npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
+
+## 版本说明 / Version notes
+
+### v0.1.3（2026-12-20）— AI 自启目标模式 + 持续更新 + 离线 /goal 不丢失（派单 63 及返工 1）
+- 新增 `session_goal_start(text, rationale)`：AI 理解用户要以目标模式运营时自启；程序守确定性边界——交互式根会话、无生效目标（已有则提示改用 update）、本回合必须由真实用户消息触发（插件续跑/接力、其他会话消息/通知、定时任务触发的回合一律拒绝，判定经 0.22.0 宿主源码与真实时间线样本核实）。写入 origin ai、rationale、triggerMessageId；不发 set 通知，reconcile 照常接管。
+- 新增 `session_goal_update(text, changeNote)`：目标生效时注入，AI 持续整理覆写目标；修订历史最近 20 条（来源 AI/用户）面板可查；AI 更新不发变更消息（防自激），用户手动编辑仍发通知；禁止借更新删要求/降标准。
+- 离线 /goal 回查（REQ-19）：插件启动扫描与会话重开（resume/create）时，无目标文档的根会话回查最后 N 条用户消息（默认 50 可配置、有界分页），最后一条 /goal 且无完成/取消标记则补建（origin user）；已有任何文档（含已删除/损坏）一律不复活；失败只记脱敏日志不阻塞打开。
+- 胶囊标出「AI 根据你的消息启动」，面板显示 rationale 与修订历史；需求档案新增 REQ-18（按用户批注重写）/REQ-19/REQ-20，修订 REQ-01/REQ-05。
+- 触发来源判定测试连跑 20 次全绿；全部新测试先红后绿。
+
+### v0.1.2（2026-12-20）— 目标胶囊如实反映执行状态并可恢复（派单 58 及返工 1）
+- REQ-17：两层模型（意图层 + 可选 loop 执行记录）、客户端/服务端共用 deriveGoalRuntime（绿/蓝只由实时快照证明）、统一单飞 reconcile（所有触发源汇入 + 有界重试 + 原生宽限期 + 接力确认窗口 + 启动扫描 + 官方 agent_update 状态观察）、手动 resume 与红色面板原因/恢复按钮、切会话严格键控。
+- 返工 1：接力窗口到期自动重渲染转红、live store 改标准外部 store（useSyncExternalStore）、等待字段未知≠0、user_stopped 文案涵盖手动停止与切换。
+
+### v0.1.1（2026-12-20）— 第 2 轮验收返工 5 项根治 + 门禁同步
+- waitingOn/localWaitingOn 权威等待检查防误催；插件接管续跑即清空原生段；完成/取消标记剥离代码块后检测；set 通知透传界面开关；统一入口 workspace.archive.before 解除纳入 cleanup。
+- 同步 check-requirements 门禁、精确 ASAR pickle 读取器与脱敏的本机 daemon 连接探针。
+
+### v0.1.0（2026-12-20）— 首个 3 合 1 整合版本（派单 52）
+- 会话目标胶囊、需求清单（继承 requirement-checklist）、聊天批注（继承 chat-annotations）整合为统一跨平台插件；旧数据无损迁移、旧工具名兼容；按 agentId 串行 metadata 事务、全插件统一脱敏限长。

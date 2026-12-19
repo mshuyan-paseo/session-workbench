@@ -258,15 +258,15 @@ test("complete/cancel 关闭目标并隐藏胶囊", async () => {
 
 // ---- open.before 注入 ----
 
-test("open.before 注入权威规则与启动/完成/取消工具；目标文本为最高权威", async () => {
+test("open.before 注入权威规则与启动/更新/完成/取消工具；目标文本为最高权威", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "统一工作台目标全文" });
   const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
   assert.ok(result);
-  // 派单 63 §2.2：交互式根会话始终注入 start；目标存在时另注入 complete/cancel。
-  assert.equal(result.tools.length, 3);
-  assert.deepEqual(result.tools.map((tool: any) => tool.name).sort(), ["session_goal_cancel", "session_goal_complete", "session_goal_start"]);
+  // 派单 63 返工 1：交互式根会话始终注入 start；目标生效时另注入 update/complete/cancel。
+  assert.equal(result.tools.length, 4);
+  assert.deepEqual(result.tools.map((tool: any) => tool.name).sort(), ["session_goal_cancel", "session_goal_complete", "session_goal_start", "session_goal_update"]);
   const prompt = result.appendSystemPrompt!.join("\n");
   assert.ok(prompt.includes("统一工作台目标全文"));
   assert.ok(prompt.includes("最高权威"));
@@ -281,12 +281,12 @@ test("capabilities 降级：tools=false 只注入规则；appendSystemPrompt=fal
   assert.equal(noTools.tools.length, 0);
   assert.ok(noTools.appendSystemPrompt!.length > 0);
   const noPrompt = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: true, disabledTools: [], appendSystemPrompt: false, mcpServers: false } }))!;
-  assert.equal(noPrompt.tools.length, 3);
+  assert.equal(noPrompt.tools.length, 4);
   assert.equal(noPrompt.appendSystemPrompt!.length, 0);
   const neither = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: false, disabledTools: [], appendSystemPrompt: false, mcpServers: false } }));
   assert.equal(neither, undefined);
   const disabled = f.engine.onOpenBefore(f.openRequest("a", "claude", { capabilities: { tools: true, disabledTools: ["session_goal_complete"], appendSystemPrompt: true, mcpServers: false } }))!;
-  assert.deepEqual(disabled.tools.map((tool: any) => tool.name), ["session_goal_start", "session_goal_cancel"]);
+  assert.deepEqual(disabled.tools.map((tool: any) => tool.name), ["session_goal_start", "session_goal_update", "session_goal_cancel"]);
 });
 
 test("后台/子会话/非交互会话不注入；无目标或已归档只注入 start（派单 63 §2.2）", async () => {

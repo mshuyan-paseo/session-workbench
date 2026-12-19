@@ -1,11 +1,11 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { SESSION_GOAL_CANCEL_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_START_TOOL } from "../../shared/goal/prompt.ts";
+import { SESSION_GOAL_CANCEL_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_START_TOOL, SESSION_GOAL_UPDATE_TOOL } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { GoalEngine } from "./engine.ts";
 
 /**
- * 目标模式完成/取消工具：仅在 agent.open.before 按 capabilities 实际附带。
+ * 目标模式更新/完成/取消工具：仅在目标生效时于 agent.open.before 按 capabilities 实际附带。
  * execute 失败返回结构化错误（脱敏），绝不抛出未捕获异常。
  */
 export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
@@ -13,6 +13,32 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
     text: JSON.stringify(payload),
     structuredContent: payload,
     ...(isError ? { isError: true } : {}),
+  });
+  const updateTool = defineAgentTool({
+    name: SESSION_GOAL_UPDATE_TOOL,
+    title: "更新会话目标（重新整理）",
+    description: "用户提出新要求或补充、或你在执行中发现关键补充时调用，把最新完整目标重新整理后覆写（不是追加碎片）。text 为合并后的完整目标全文；changeNote 一句话说明本次变更。不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。更新不会向会话发送变更消息。",
+    input: z.object({
+      text: z.string().trim().min(1).max(8000),
+      changeNote: z.string().trim().min(1).max(500),
+    }).strict(),
+    async execute(input, context) {
+      try {
+        const verdict = await engine.updateVerified(context.agent.id, input.text, input.changeNote, {
+          parentAgentId: context.agent.parentAgentId,
+          background: context.agent.background,
+        });
+        if (!verdict.ok) {
+          const payload = { ok: false, reason: verdict.reason };
+          return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
+        }
+        const payload = { ok: true, revision: verdict.goal.revision, message: "目标已更新" };
+        return { text: JSON.stringify(payload), structuredContent: payload };
+      } catch (error) {
+        const payload = { ok: false, error: sanitizeText(error) };
+        return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
+      }
+    },
   });
   const completeTool = defineAgentTool({
     name: SESSION_GOAL_COMPLETE_TOOL,
@@ -42,26 +68,27 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
       }
     },
   });
-  return [completeTool, cancelTool];
+  return [updateTool, completeTool, cancelTool];
 }
 
 /**
- * 目标模式启动工具（派单 63 REQ-18）：交互式根会话始终注入。
- * 确定性核实全部在引擎 startVerified 内用程序完成（原话逐字 / 意图词 / 根会话），
+ * 目标模式启动工具（派单 63 返工 1 REQ-18）：交互式根会话始终注入。
+ * 意图由 AI 判断；确定性边界全部在引擎 startVerified 内用程序完成
+ * （根会话 / 无生效目标 / 本回合由真实用户消息触发），
  * 任何一项不过返回直白中文拒绝原因且不写入任何数据；execute 绝不抛出未捕获异常。
  */
 export function createGoalStartTool(engine: GoalEngine): AgentToolDefinition {
   return defineAgentTool({
     name: SESSION_GOAL_START_TOOL,
-    title: "启动会话目标模式（经核实）",
-    description: "仅当用户在最新消息里明确要求以目标模式运行时调用。text 为目标全文（1–8000 字）；userQuote 必须是用户最新消息中表达该要求的原话片段（4–500 字，含「目标模式」、/goal 或 goal mode 之一）。插件程序核实原话逐字匹配、意图词与交互式根会话身份，任何不符都会拒绝且不写入。目标已存在时整体替换旧目标。",
+    title: "启动会话目标模式",
+    description: "当你理解用户希望你以目标模式持续执行时调用。text 为你充分理解用户目标后整理的完整目标正文（建议含目标、成功标准、关键约束，1–8000 字），不是用户原话摘抄；rationale 一句话说明你为什么判断用户要以目标模式运行（必填，≤500 字，审计用）。插件程序核实：只允许交互式根会话、已有生效目标时拒绝（改用 session_goal_update）、本回合必须由真实用户消息触发（自主续跑/子会话通知/定时任务触发的回合拒绝）。",
     input: z.object({
       text: z.string().trim().min(1).max(8000),
-      userQuote: z.string().trim().min(4).max(500),
+      rationale: z.string().trim().min(1).max(500),
     }).strict(),
     async execute(input, context) {
       try {
-        const verdict = await engine.startVerified(context.agent.id, input.text, input.userQuote, {
+        const verdict = await engine.startVerified(context.agent.id, input.text, input.rationale, {
           parentAgentId: context.agent.parentAgentId,
           background: context.agent.background,
         });
@@ -71,10 +98,9 @@ export function createGoalStartTool(engine: GoalEngine): AgentToolDefinition {
         }
         const payload = {
           ok: true,
-          origin: "ai-verified",
+          origin: "ai",
           revision: verdict.goal.revision,
-          replaced: verdict.replaced,
-          message: verdict.replaced ? "已替换旧目标" : "目标已启动",
+          message: "目标已启动",
         };
         return { text: JSON.stringify(payload), structuredContent: payload };
       } catch (error) {
