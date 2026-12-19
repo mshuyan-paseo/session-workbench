@@ -37,5 +37,12 @@
     "typescript": "^5.9.3",
     "vitest": "^4.1.6",
     "zod": "4.6.7"
+  },
+  "paseoGates": {
+    "sanitizers": [
+      "sanitizeText",
+      "sanitizeError",
+      "failureText"
+    ]
   }
 }
