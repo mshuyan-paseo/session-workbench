@@ -9,6 +9,29 @@ import { GOAL_CANCELLED_MARKER, GOAL_COMPLETE_MARKER, GOAL_MESSAGE_PREFIX } from
 
 export type GoalCommand = { kind: "set"; text: string } | { kind: "clear" };
 
+/**
+ * 客户端斜杠命令 /goal 的参数解析（派单 67：单一权威，客户端与单测共用）。
+ * 空参 → open（打开设置面板）；clear/cancel 整词忽略大小写 → delete；
+ * resume 整词忽略大小写 → resume；其余非空文本 → set（超 8000 字抛清晰中文错误，
+ * 绝不前端截断或静默吞掉）。
+ */
+export type GoalSlashArgs =
+  | { kind: "open" }
+  | { kind: "delete" }
+  | { kind: "resume" }
+  | { kind: "set"; text: string };
+
+export function parseGoalSlashArgs(args: string): GoalSlashArgs {
+  const trimmed = args.trim();
+  if (!trimmed) return { kind: "open" };
+  if (/^(?:clear|cancel)$/i.test(trimmed)) return { kind: "delete" };
+  if (/^resume$/i.test(trimmed)) return { kind: "resume" };
+  if (trimmed.length > 8000) {
+    throw new Error("目标内容超过 8000 字上限，请精简后重试（不会截断或静默丢弃）");
+  }
+  return { kind: "set", text: trimmed };
+}
+
 const GOAL_COMMAND = /^\s*\/goal(?:\s+([\s\S]+))?$/i;
 
 export function parseGoalCommand(text: string): GoalCommand | null {

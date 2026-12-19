@@ -141,3 +141,32 @@ test('a host that comes back releases a report that was spent on a transient abs
     assert.equal(announcements(), announcedSoFar, 'the console is not told twice');
   } finally { console.restore(); }
 });
+
+// 派单 67 §5 C2：降级公告与上报 detail 必须脱敏单行文本，绝不直出原始错误对象/秘密。
+// 用独立模块实例（query 缓存破坏）避免消费共享实例的一次性公告状态。
+test('C2 脱敏：降级 console 公告与上报 detail 不含原始错误对象与明文秘密', async () => {
+  const specifier = '../../client/annotations/native-selection-menu.ts?c2-sanitize';
+  const fresh = await import(specifier);
+  const lines: unknown[][] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args); };
+  const attempts: Array<{ reason: string; detail: string }> = [];
+  try {
+    const view = hostedView() as any;
+    view.__internalInstanceHandle.child.stateNode.canonical.publicInstance.setNativeProps = () => {
+      throw new Error('注入失败 token=abcdefghijklmnopqrstuvwx');
+    };
+    const hooks = { onDegraded: (report: { reason: string; detail: string }) => { attempts.push(report); } };
+    fresh.attachSelectionMenu(view, select, hooks);
+    await settle();
+    const announcement = lines.find(line => String(line[0]).includes('已降级'));
+    assert.ok(announcement, '降级必须公告一次');
+    assert.ok(announcement!.every(arg => typeof arg === 'string'), 'console 绝不直出原始错误对象');
+    const joined = announcement!.join(' ');
+    assert.ok(joined.includes('[REDACTED]'), '秘密必须脱敏');
+    assert.ok(!joined.includes('abcdefghijklmnopqrstuvwx'), '绝不输出明文秘密');
+    assert.ok(attempts.length >= 1, '确定性降级立即上报');
+    assert.ok(attempts[0]!.detail.includes('[REDACTED]'), '上报 detail 脱敏');
+    assert.ok(!attempts[0]!.detail.includes('abcdefghijklmnopqrstuvwx'));
+  } finally { console.warn = original; }
+});

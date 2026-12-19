@@ -83,7 +83,7 @@ export const goalDocSchema = z.object({
   archivedAt: z.number().int().nonnegative().nullable(),
   lastActiveProvider: z.string().nullable(),
   lastActiveModel: z.string().nullable(),
-  /** 原生 /goal 循环所属 Provider（目前仅 antigravity）；切离即清空，插件不再与其 Stop hook 抢跑。 */
+  /** 已废弃（派单 67 单轨）：仅为兼容旧历史文档保留解析，新写入统一 null；插件是唯一权威目标引擎。 */
   nativeGoalProvider: z.string().nullable(),
   continuationCount: z.number().int().nonnegative(),
   lastContinuedTurnId: z.string().nullable(),

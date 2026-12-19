@@ -3,7 +3,8 @@ import type { PluginClientContext, PluginComposerPillItemProps } from '@getpaseo
 import { ComposerPill } from '@getpaseo/plugin/client/ui';
 import { ANNOTATION_SOURCE_ID, annotationSearchRpc, AttachmentSync } from './shared/attachment.ts';
 import { annotationsStateSubscription, mobileStateRpc, webDiagnosticRpc } from './shared/mobile-rpc.ts';
-import { goalVisible } from './shared/goal/contracts';
+import { goalControlRpc, goalVisible } from './shared/goal/contracts';
+import { parseGoalSlashArgs } from './shared/goal/parse';
 import { SessionRegistry } from './client/annotations/sessions.ts';
 import { createInstanceId, type PluginRuntime } from './client/annotations/runtime.ts';
 import { createEditorController } from './client/annotations/editor-state.ts';
@@ -91,7 +92,8 @@ export default function contribute(client: PluginClientContext) {
     client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
     client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: createGoalPillItem(goalStore) }),
     client.addScreen({ id: 'session-goal-edit', title: '设置会话目标', Component: GoalEditScreen }),
-    // 无原生 /goal 的 Provider（Claude/DSH 等）经 Command Center 设置目标。
+    // /goal 已由客户端斜杠命令统一接管（派单 67，发送前拦截、单一权威）；
+    // Command Center 为辅助快捷入口，适用于所有 Provider。
     client.addCommandCenterItem({
       id: 'session-goal-set',
       title: '设置会话目标',
@@ -100,6 +102,33 @@ export default function contribute(client: PluginClientContext) {
       onSelect: ({ agent, openScreen }) => openScreen({ screenId: 'session-goal-edit', params: { agentId: agent.id } }),
     }),
   ];
+  // 派单 67：客户端 addSlashCommand("goal") 全权接管 /goal——宿主在发送消息前拦截，
+  // 优先级高于 Provider 原生命令，杜绝底层执行器原生目标循环劫持与双轨漂移。
+  // 兼容守卫：manifest 底线 >=0.21.5 的旧宿主可能无此 API，缺失时优雅降级。
+  if (typeof client.addSlashCommand === 'function') {
+    removers.push(client.addSlashCommand({
+      name: 'goal',
+      context: 'agent',
+      description: '设置、恢复或清除当前会话目标（由会话工作台统一接管）',
+      argumentHint: '<目标内容> | clear | resume（留空打开设置面板）',
+      onSubmit: async ({ args, agent, rpc, openScreen }) => {
+        const parsed = parseGoalSlashArgs(args);
+        if (parsed.kind === 'open') {
+          openScreen({ screenId: 'session-goal-edit', params: { agentId: agent.id } });
+          return;
+        }
+        if (parsed.kind === 'delete') {
+          await rpc(goalControlRpc, { agentId: agent.id, action: 'delete' });
+          return;
+        }
+        if (parsed.kind === 'resume') {
+          await rpc(goalControlRpc, { agentId: agent.id, action: 'resume' });
+          return;
+        }
+        await rpc(goalControlRpc, { agentId: agent.id, action: 'set', text: parsed.text, notify: true });
+      },
+    }));
+  }
   if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {

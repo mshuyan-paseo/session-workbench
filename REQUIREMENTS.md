@@ -11,13 +11,13 @@
 - 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 2/§1 节）
 - 原始需求：会话处于目标模式时，输入框上方显示极简目标胶囊；点开能看到目标全文、状态、当前 Provider/模型与续跑次数；用户可以原地编辑目标（保存即更新胶囊，默认立即通知会话按新目标执行，也可关闭通知），也可以删除目标（二次确认防误触；删除即彻底退出目标模式，正在运行时同步通知 AI 终止循环）；删除/完成/取消/归档后胶囊立即隐藏；操作失败在面板内看到脱敏错误信息。
 - 验收场景与真实宿主契约：
-  1. 真实宿主中目标持久化于 `agent.metadata["session-workbench-goal"]`，客户端经官方 `useAgent` 原生响应式读取，宿主写入广播后 PC/移动端胶囊同步更新，守护进程重启水合后自动恢复；编辑经 RPC 串行事务 `revision+1`，默认通知经 `paseo.agents.ref().send` 携带唯一 `messageId`（`session-workbench:goal-update:<agentId>:<rev>:<nonce>`）与 `activeTurnBehavior: "steer"`；新建目标（set）同样透传界面默认勾选的通知开关，`notify: true` 发送唯一 `messageId`（`session-workbench:goal-set:<agentId>:<rev>:<nonce>`）启动通知，缺省/false 仅保存，发送失败按「目标已保存，但通知发送失败」明确报错。
+  1. 真实宿主中目标持久化于 `agent.metadata["session-workbench-goal"]`，客户端经官方 `useAgent` 原生响应式读取，宿主写入广播后 PC/移动端胶囊同步更新，守护进程重启水合后自动恢复；编辑经 RPC 串行事务 `revision+1`，默认通知经 `paseo.agents.ref().send` 携带唯一 `messageId`（`session-workbench:goal-update:<agentId>:<rev>:<nonce>`）与 `activeTurnBehavior: "steer"`；新建目标（set）同样透传界面默认勾选的通知开关，`notify: true` 时按派单 67 语义收口：新建发唯一 `messageId`（`session-workbench:goal-set:<agentId>:<rev>:<nonce>`）启动通知，替换已有生效目标发变更通知（`goal-update`），缺省/false 仅保存，发送失败按「目标已保存，但通知发送失败」明确报错。
      目标创建入口自派单 63 起含面板/Command Center set 与 AI 经确定性边界核实的 `session_goal_start` 自启（REQ-18）；面板 set/update/delete 行为不变，AI 自启额外携带 `origin/rationale/triggerMessageId` 来源字段（旧文档按 user 处理）。
   2. 删除时若会话 `status === "running"`，同步发送唯一 `messageId` 的退出指令（含 `<!-- GOAL_CANCELLED -->` 指引）；空闲删除不发指令；任何待发续跑定时器被取消；面板写操作有互斥锁，失败展示脱敏错误不吞异常。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `面板 set 创建目标`
-  - `tests/goal/engine.test.ts` :: `set 通知：notify:true 发唯一 messageId 启动通知`
+  - `tests/goal/engine.test.ts` :: `set 通知：新建发启动通知；替换生效目标发变更通知（派单 67 语义收口）`
   - `tests/goal/engine.test.ts` :: `set 通知发送失败`
   - `tests/goal/engine.test.ts` :: `删除目标：运行中同步发退出指令`
   - `tests/goal/engine.test.ts` :: `complete/cancel 关闭目标并隐藏胶囊`
@@ -30,15 +30,20 @@
 - 原始需求：只要目标仍存在，切换 Provider、切换模型、或切号重启/会话重开恢复后，会话继续以目标模式执行：新 Provider 自动承接最新权威目标；空闲时自动接力续跑，不需要用户重新下达目标；等待子会话/后台任务时不误催。
 - 验收场景与真实宿主契约：
   1. `agent.open.before` 检测 `request.provider !== goal.lastActiveProvider` 的真实切换：记录待接力状态（钩子内不 await 对正在打开代理的写入）、清空 `nativeGoalProvider`、写 `loop.resuming`，短延迟（默认 1500ms，可注入时钟）后汇入统一 `reconcile(agentId, {kind:"open.before"})`：经 `refresh()` 确认会话 `idle`、目标仍 active、无等待工作才发送唯一 `messageId` 的接力指令并原子递增 `continuationCount`；首检仍在初始化则不发送，等宿主状态事件再次触发（不再「只检查一次」）。
-  2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或非 antigravity Provider 回合完成后通用续跑；原生 antigravity `/goal` 同段（Provider/模型未变且未重开）不与 agy Stop hook 抢跑。
+  2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或任何 Provider（含 antigravity）回合完成后通用续跑。派单 67 单轨：废弃原生宽限让出特判，session-workbench 是跨所有 Provider 的唯一权威目标引擎，antigravity 回合结束同样由引擎立即接管续跑（不再等待 8s 宽限、不再写 nativeGoalProvider 标记）。
   3. 切号重启/会话重开（同 Provider `agent.open.before` 且目标仍 active、`reason === "resume" | "create"`）：agy 本地会话 DB 无独立 /goal 持久化、原生 Stop hook 随重启丢失，引擎立即清空 `nativeGoalProvider`，由插件接管短延迟空闲接力与 `agent.turn.after` 续跑；重开后运行中/新轮排队/等待工作时保守不催促。
-  4. 派单 58 统一续跑决策：`relay`/`maybeContinue` 合并为单飞 `reconcile`，所有触发源（turn.after 任何 outcome、turn.before、open.before、启动扫描、宿主 agent_update 状态事件、手动 resume、有界重试、原生宽限期、接力确认窗口）汇入；插件启动经 `startupScan` 分页扫描全部带目标会话、经官方 `agents.list({subscribe})` 观察接收状态变化（0.22.0 无插件 status 钩子，故用官方观察而非轮询），覆盖 daemon/切号重启后内存态丢失。
+  4. 派单 58 统一续跑决策：`relay`/`maybeContinue` 合并为单飞 `reconcile`，所有触发源（turn.after 任何 outcome、turn.before、open.before、启动扫描、宿主 agent_update 状态事件、手动 resume、有界重试、接力确认窗口）汇入；插件启动经 `startupScan` 分页扫描全部带目标会话、经官方 `agents.list({subscribe})` 观察接收状态变化（0.22.0 无插件 status 钩子，故用官方观察而非轮询），覆盖 daemon/切号重启后内存态丢失。（派单 67 移除原生宽限期触发源。）
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `切换 Provider：记录接力状态`
   - `tests/goal/engine.test.ts` :: `同 Provider 切模型`
   - `tests/goal/engine.test.ts` :: `非 antigravity Provider 回合完成`
-  - `tests/goal/engine.test.ts` :: `原生 antigravity 同段不抢跑`
+  - `tests/goal/engine.test.ts` :: `antigravity 同段回合结束由引擎统一续跑（派单 67 单轨，无原生宽限让出）`
+  - `tests/goal/single-track.test.ts` :: `单轨：antigravity /goal 创建不写原生段，回合结束引擎立即续跑（无宽限等待）`
+  - `tests/goal/single-track.test.ts` :: `单轨：antigravity 连续多回合持续续跑，不再依赖原生段判定`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 单轨：antigravity 回合结束由引擎统一接管，无原生宽限等待`
+  - `tests/goal/reconcile.test.ts` :: `reconcile 旧文档兼容：nativeGoalProvider/native_loop_lost 历史文档无损解析并被接管`
+  - `tests/goal/single-track.test.ts` :: `旧文档兼容：nativeGoalProvider antigravity / native_loop_lost 无损解析并被引擎接管`
   - `tests/goal/engine.test.ts` :: `切号重开：同 Provider resume 立即清空原生段并自动接力续跑`
   - `tests/goal/engine.test.ts` :: `切号重开：reason create 同样清空原生段并接管`
   - `tests/goal/engine.test.ts` :: `切模型续跑：插件接管后连续多回合持续续跑并清空原生段`
@@ -69,6 +74,7 @@
 - 状态：`active`
 - 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 多入口感知条款）
 - 原始需求：在支持原生 `/goal` 的 Provider（如 Antigravity）中输入 `/goal <目标>` 自动激活目标模式，`/goal clear` 或 `/goal cancel` 退出；AI 回复输出 `<!-- GOAL_COMPLETE -->` 或 `<!-- GOAL_CANCELLED -->` 时目标自动关闭、胶囊隐藏。
+  （派单 67 修订：/goal 主路径改为客户端 addSlashCommand("goal") 发送前全权接管，见 REQ-21；服务端 turn.before/turn.after 识别保留为 CLI/离线兜底。）
 - 验收场景与真实宿主契约：
   1. `agent.turn.before` 与 `agent.turn.after` 经 `timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })` 读取本轮 `user_message`，按 `/^\s*\/goal(?:\s+([\s\S]+))?$/i` 匹配；两钩子重复识别同一目标幂等（不重复 bump revision）。
   2. 完成/取消标记在回合结束后立即置 `active: false` 与对应 status，宿主广播后全端胶囊隐藏，且不再续跑；标记检测先剥离 CommonMark 围栏代码块（```/~~~，含未闭合保守吞尾）、缩进代码行与行内代码跨度，AI 在解释规则或代码示例中引用标记绝不关闭正在进行的目标。
@@ -77,7 +83,7 @@
   - `tests/goal/parse.test.ts` :: `/goal 目标文本识别`
   - `tests/goal/parse.test.ts` :: `/goal clear 与 /goal cancel`
   - `tests/goal/parse.test.ts` :: `detectGoalMarker：行内代码与围栏代码块中的标记一律返回 null`
-  - `tests/goal/engine.test.ts` :: `/goal 激活目标`
+  - `tests/goal/engine.test.ts` :: `/goal 激活目标：记录 Provider/模型；原生段标记统一 null（派单 67 单轨）`
   - `tests/goal/engine.test.ts` :: `GOAL_COMPLETE / GOAL_CANCELLED 标记`
   - `tests/goal/engine.test.ts` :: `代码块/行内代码中的标记不误关闭目标`
 
@@ -161,13 +167,14 @@
 - 原始需求：手机端完成回复下方有「批注」入口，流式消息完全跳过；长按选字原生菜单出现「批注」项；私有表面缺失/损坏时静默降级不影响渲染与发送，只记一条脱敏警告并经 RPC 上报主机；无法锚定的选区弹提示不打开编辑器；Command Center「手动添加批注」列出本机在线会话粘贴引用创建。
 - 验收场景与真实宿主契约：
   1. 原生 React 生命周期 E2E（verify:ui test:native-ui）覆盖流式跳过、菜单 present/absent/broken/late、官方附件同步、手动页只列本宿主前台会话。
-  2. 降级上报节流与恢复契约由选区菜单单测锁定；诊断只含原因码不含选区文字。
+  2. 降级上报节流与恢复契约由选区菜单单测锁定；诊断只含原因码不含选区文字。派单 67 §5 C2：降级 console 公告与上报 detail 均经统一脱敏（sanitizeText），绝不直出原始错误对象/明文秘密。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/native-ui.mjs` :: `private surface present`
   - `tests/native-ui.mjs` :: `private surface broken`
   - `tests/annotations/native-selection-menu.test.ts` :: `an empty sync pass is reported only after repeated passes`
   - `tests/annotations/native-selection-menu-race.test.ts` :: `C3-A: a late rejection of an older transient report`
+  - `tests/annotations/native-selection-menu.test.ts` :: `C2 脱敏：降级 console 公告与上报 detail 不含原始错误对象与明文秘密`
 
 ### REQ-11：批注草稿跨端同步与主机存储（继承 chat-annotations）
 - 状态：`active`
@@ -261,8 +268,8 @@
 - 验收场景与真实宿主契约：
   1. 两层模型（§3.1）：意图层 `active/status/text` 语义不变；目标文档新增可选 `loop {state:running|waiting|resuming|stalled, reason, since, attempts, lastTurnId}`（旧文档无此字段也必须解析，不升 schema version，不破坏 REQ-14 并发写保护）。显示用唯一判定 `shared/goal/runtime.ts deriveGoalRuntime(doc, liveSnapshot, now)` 客户端胶囊与服务端 reconcile 共用：绿色·运行中（实时 status running 或 nextTurnPending）、蓝色·等待中（实时 idle 且 waitingOn/localWaitingOn/backgroundWork.count>0）、黄色·接力中（loop.resuming 且 since 在默认 30s 可配置窗口内）、红色·未运行（其余，原因取 loop.reason；持久化 running/resuming 而实时空闲超窗 → relay_missed/unknown）。铁律：绿色/蓝色只能由实时快照证明，持久化记录只解释停下原因。
   2. 客户端降级口径（§3.1，0.22.0 实证）：`useAgent` 投影含 status/backgroundWork/metadata，不含 nextTurnPending/waitingOn/localWaitingOn（SDK contracts.d.ts:81-110 + 宿主 createPluginAgentSnapshot 投影）。胶囊在 useAgent 之外复用官方 `usePaseo().agents.list({subscribe})` 观察实时补齐这三字段（client/goal/live-runtime.ts），再喂同一 deriveGoalRuntime。nextTurnPending 因活体投影 idle+pendingTurnClaim→running（agent-projections.js:66）降级不丢绿色覆盖。返工 1 §3：等待字段 undefined = 未知（绝不当 0）；空闲 + backgroundWork 已知为 0 + 等待字段未知时，持久化 loop.state==="waiting" 显示蓝色（服务端全量快照判定且每次状态变化重写），否则按现有红/黄规则，任何情况不得显绿；服务端始终全量快照、行为不变。
-  3. 服务端统一 reconcile（§3.2）：删除 relay/maybeContinue 分散路径，单飞 + turnId/revision 防重 + 确认窗口；所有触发源汇入；决策表每步写 loop；有界重试计数持久化（回合开始清零）；原生 antigravity 同段回合结束后默认 8s 宽限期内保持 running，宽限期满仍空闲记 native_loop_lost、清空 nativeGoalProvider 接管且只发送一次；sendGoal 抛错记 send_failed 有界重试；窗口内无回合开始记 relay_missed 有界重试。宿主无插件 status 钩子（lifecycle.d.ts:190-246），状态变化经官方 agents.list({subscribe}) 的 agent_update 获得（agent-manager.js emitState→session.js forwardLiveAgent），故不加轮询兜底。
-  4. 手动恢复（§3.3）：`goalControlInputSchema` 新增 `action:"resume"`，清除停止原因与重试计数（max_continuations 清零 continuationCount）后立即强制检查并返回最新文档；胶囊红色时面板展示直白中文原因（GOAL_STOP_REASON_LABEL）与「恢复目标模式」按钮，带 operating 互斥锁，失败展示脱敏错误。胶囊文案 `目标 · 运行中|等待子任务|接力中|未运行 · 摘要`，颜色取宿主原生色板令牌（statusSuccess/accent/statusWarning/statusDanger），不硬编码色值。
+  3. 服务端统一 reconcile（§3.2）：删除 relay/maybeContinue 分散路径，单飞 + turnId/revision 防重 + 确认窗口；所有触发源汇入；决策表每步写 loop；有界重试计数持久化（回合开始清零）；sendGoal 抛错记 send_failed 有界重试；窗口内无回合开始记 relay_missed 有界重试。宿主无插件 status 钩子（lifecycle.d.ts:190-246），状态变化经官方 agents.list({subscribe}) 的 agent_update 获得（agent-manager.js emitState→session.js forwardLiveAgent），故不加轮询兜底。（派单 67 移除原生 antigravity 8s 宽限让出分支：单轨引擎统一接管；nativeGoalProvider/native_loop_lost 仅保留 schema 兼容旧文档，新写入统一 null；closeGoal 关闭目标时显式清空 loop。）
+  4. 手动恢复（§3.3）：`goalControlInputSchema` 新增 `action:"resume"`，清除停止原因与重试计数（max_continuations 清零 continuationCount）后立即强制检查并返回最新文档；派单 67 收紧：仅生效目标（active 且未归档）可恢复，deleted/completed/cancelled 历史目标一律拒绝复活。胶囊红色时面板展示直白中文原因（GOAL_STOP_REASON_LABEL）与「恢复目标模式」按钮，带 operating 互斥锁，失败展示脱敏错误。胶囊文案 `目标 · 运行中|等待子任务|接力中|未运行 · 摘要`，颜色取宿主原生色板令牌（statusSuccess/accent/statusWarning/statusDanger），不硬编码色值。
   5. 切会话（§3.4）：胶囊与面板严格绑定当前 agentId（useGoalView/useGoalRuntime 按 agentId 键控、GoalPanel key={agentId}），切会话不残留上一会话状态/编辑态，有结构测试锁定。
   6. 返工 1（派单 58-rework-1，客户端显示层 4 处失真，服务端不动）：① deriveGoalRuntime 返回 `recheckAt`（resuming 时 loop.since+windowMs，否则 null），useGoalRuntime 据此设定时器到点强制重渲染、依赖变化/卸载清理，接力窗口到期不再停留「接力中」；② live store 改标准外部 store（subscribe(listener)+getSnapshot(agentId)，同 agentId 值未变返回同一引用、仅值真正变化通知），客户端经 useSyncExternalStore 读取，不再借碰巧的 useAgent 重渲染；③ 等待字段未知≠0（见场景 2），补表驱动用例；④ canceled 原因码保持 user_stopped（兼容已持久化文档）、恢复语义不变，仅显示文案改为「回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复」，面板同步，不再写死「你手动停止了会话」。
 - 验证级别：`auto`
@@ -273,7 +280,10 @@
   - `tests/goal/runtime.test.ts` :: `返工1 §3：等待字段未知 + 持久化 waiting`
   - `tests/goal/runtime.test.ts` :: `返工1 §3：等待字段已知为 0 + 持久化 waiting`
   - `tests/goal/runtime.test.ts` :: `返工1 §4：user_stopped 文案涵盖手动停止与切换`
-  - `tests/goal/reconcile.test.ts` :: `reconcile 原生同段：宽限期后没续上插件接管且只发送一次`
+  - `tests/goal/single-track.test.ts` :: `closeGoal 复位：delete/complete/cancel 均将 loop 清为 undefined`
+  - `tests/goal/single-track.test.ts` :: `closeGoal 复位：/goal clear 同样将 loop 清为 undefined`
+  - `tests/goal/single-track.test.ts` :: `resume 拒绝：已删除/已完成/已取消目标不得复活`
+  - `tests/goal/single-track.test.ts` :: `resume 拒绝：无目标文档同样报错`
   - `tests/goal/reconcile.test.ts` :: `reconcile sendGoal 失败：转 send_failed`
   - `tests/goal/reconcile.test.ts` :: `reconcile 确认窗口内无回合开始：转 relay_missed`
   - `tests/goal/reconcile.test.ts` :: `reconcile 会话 error：stalled agent_error`
@@ -366,11 +376,39 @@
   - `tests/goal/offline.test.ts` :: `离线回查：读取失败只记脱敏日志，不阻塞启动扫描与会话打开`
   - `tests/goal/offline.test.ts` :: `离线回查：子会话与后台会话不参与回查`
 
+### REQ-21：客户端斜杠命令全权接管 /goal，单一权威目标架构
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 批注正式拍板，`batch: 22cfec1d-273b-4c42-b36e-bf3666789f24` 批注 2「同意」；派单 67。主控已核实 Paseo 0.22.0 web-ui 客户端源码及 agy 1.6.1 全文扫描 /goal 误触事实）
+- 原始需求：将目标模式升级为单一权威架构——由客户端 `addSlashCommand("goal")` 在消息发出前全权拦截并接管 `/goal`，彻底杜绝底层 provider（Claude/Antigravity/Codex/OMP）原生 `/goal` 劫持、双轨状态漂移及 Stop hook 无视跨主机 waitingOn 空转烧额度。
+- 验收场景与真实宿主契约：
+  1. 客户端注册 `addSlashCommand({ name:"goal", context:"agent", description:"设置、恢复或清除当前会话目标（由会话工作台统一接管）", argumentHint:"<目标内容> | clear | resume（留空打开设置面板）" })`；宿主依据（0.22.0 web-ui，主控核实）：拦截发生在发送前（命中短路执行插件回调，不调发送接口），优先级 Paseo 内置客户端命令 > 插件命令 > Provider 原生命令，自动补全 mergeSlashCommandSources 跳过 provider 广播的同名 /goal。兼容守卫：仅 `typeof client.addSlashCommand === "function"` 时注册（manifest 底线 >=0.21.5），cleanup 纳入 removers。
+  2. 单一权威解析纯函数 `parseGoalSlashArgs`（shared/goal/parse.ts，客户端与单测共用）：trim 空 → open（openScreen session-goal-edit + agentId）；clear/cancel 整词忽略大小写 → delete RPC；resume 整词忽略大小写 → resume RPC；其余非空文本 → set RPC（notify:true），超 8000 字抛清晰中文错误（不前端截断、不静默吞掉）。
+  3. control 语义收口：set notify:true 新建发启动通知、替换生效目标发变更通知；resume 仅生效目标可恢复（拒绝复活 deleted/completed/cancelled）；closeGoal（delete/complete/cancel//goal clear）显式清空 loop，杜绝关闭后残留过期执行态。
+  4. 废弃双轨 nativeGoalProvider 宽限让出特判：移除 applyCommand 原生段写入与 reconcileNow native-grace 分支及相关死代码（nativeGraceMs/reopened/native-grace 触发源）；schema 保留 nativeGoalProvider（null/string）与 native_loop_lost 容忍旧历史文档，不升 version，新写入统一 null；服务端 turn.before/turn.after applyCommand 与 recoverOfflineGoal 保留为 CLI（paseo send）/插件离线兜底。
+  5. 插件提示词与消息模板零裸 /goal 字样（agy 1.6.1 会扫描任意提示词文本中的 /goal 误激活原生循环）：全部构造器在不含 /goal 的输入下输出零 /goal 匹配，用户 doc.text 原样透传不改；续跑/接力消息含自检验收纪律（宣告完成前逐条对照成功标准核验真实执行/测试证据，禁止凭记忆或未实测宣称完成）。
+  6. C2 日志脱敏自检：全仓 console.(log|warn|error) 无原始错误对象/未脱敏 .message/.stack/String(err) 直出；本轮收敛 native-selection-menu 降级公告与 failureText（经 sanitizeText）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/parse.test.ts` :: `parseGoalSlashArgs：空参打开设置面板`
+  - `tests/goal/parse.test.ts` :: `parseGoalSlashArgs：clear/cancel 整词忽略大小写 → delete`
+  - `tests/goal/parse.test.ts` :: `parseGoalSlashArgs：resume 整词忽略大小写 → resume`
+  - `tests/goal/parse.test.ts` :: `parseGoalSlashArgs：目标文本 trim 后 set（多行保留）`
+  - `tests/goal/parse.test.ts` :: `parseGoalSlashArgs：超 8000 字抛清晰中文错误（不截断不静默）`
+  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash 注册契约：name goal、context agent、description 与 argumentHint 按派单 67`
+  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash 空参打开设置面板（openScreen session-goal-edit + agentId）`
+  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash clear/cancel 整词忽略大小写 → RPC delete；resume → RPC resume`
+  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash 目标文本 → RPC set notify:true；超 8000 字拒绝且不截断不静默`
+  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash 旧宿主无 addSlashCommand 优雅降级；cleanup 正确解除注册`
+  - `tests/requirements/client.test.ts` :: `统一入口注册需求胶囊（连同目标/批注入口），cleanup 正确注销全部注册`
+  - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配`
+  - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：用户目标文本原样透传（不改用户自己写的内容）`
+  - `tests/goal/prompt.test.ts` :: `续跑与接力提示包含自检验收纪律（逐条对照成功标准、禁止凭记忆宣称完成）`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
 - 目标续跑上限默认 30：达到后只停续跑、不自动关闭目标，等待用户处置（派单 §1 明确）。
-- 原生 antigravity `/goal` 同段不与 agy Stop hook 抢跑：避免双引擎重复续跑（派单 §1 明确）。
+- ~~原生 antigravity `/goal` 同段不与 agy Stop hook 抢跑~~（已废弃，派单 67 用户拍板）：单一权威架构，客户端斜杠命令发送前接管 /goal，引擎跨所有 Provider 统一续跑，不再做原生让出；旧 nativeGoalProvider/native_loop_lost 仅保留 schema 兼容。
 - 旧需求键与旧批注目录一律保留不删：以可安全回滚为优先，接受少量冗余存储（派单 §2/§3 明确）。
 - 需求清单面板不提供新增/编辑输入：需求登记与合并以对话中的 Agent 工具为主，面板仅两个受控写动作（继承 requirement-checklist 既定设计）。
 - 手机端原生选区菜单依赖少量私有运行时表面，带特性检测与静默降级；这是用户已接受的唯一私有面例外（继承 chat-annotations 既定取舍）。
@@ -389,3 +427,4 @@
 - `2026-12-20`：派单 58 返工 1（主控验收发现客户端显示层 4 处失真，服务端 reconcile 已通过审查不动）：① deriveGoalRuntime 增 recheckAt + useGoalRuntime 定时重渲染，接力 30s 窗口到期自动转红（不再停留「接力中」）；② live store 改标准外部 store（subscribe/getSnapshot 稳定引用）+ useSyncExternalStore，store 更新即响应式重渲染；③ 等待字段 undefined=未知绝不当 0，空闲+backgroundWork 已知 0+等待未知+持久化 waiting → 蓝色（绝不显绿），服务端全量快照行为不变；④ user_stopped 原因码与恢复语义不变，文案改「回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复」，面板同步。REQ-17 验收场景 2/6 与绑定同步更新。4 处各先红后绿（回退源文件实测 node 14 红 + UI 3 红），时间窗口用例连跑 20 次全过，证据见 report-58.md「返工 1」。
 - `2026-12-20`：派单 63（用户 2026-12-20 原始指令「我希望我明确让你用目标模式运营的时候，你可以自己启动目标模式」）新增 REQ-18「用户明确要求时 AI 可经核实自启目标模式」与 REQ-19「插件离线期间输入的 /goal 不丢失」（后者来源加注主控线上发现的缺口）。新增 `session_goal_start` 工具（原话逐字 + 意图词 + 交互式根会话三重程序核实，任一不过拒绝且不写入）、目标文档可选 `origin/originQuote` 来源字段（旧文档按 user）、面板来源显示、启动扫描与 open.before（resume/create）的离线 /goal 有界回查补建（已有任何文档一律不复活）。同步修订 REQ-01（创建入口含 AI 自启）与 REQ-05（工具不再只有完成/取消，注入契约更新）。全部新测试先红后绿（node 红基线 20 失败 + UI 1 失败实测在案），核实用例连跑 20 次全过，证据见 report-63.md。
 - `2026-12-20`：派单 63 返工 1（用户批注否决「逐字引用 + 意图词」方案，主控设计修正优先）：REQ-18 按批注重写——`session_goal_start(text, rationale)` 意图由 AI 判断，程序只守确定性边界（根会话 / 已有生效目标拒绝并提示 update / 本回合必须由真实用户消息触发）；删除 userQuote、逐字与意图词校验及 shared/goal/intent.ts；origin 改 `"ai"`，新增 rationale/triggerMessageId，删除 originQuote。触发来源判定先对照 0.22.0 宿主源码核实（session.js / envelope.js / agent-manager.js / agent-prompt.js / agent-subscriptions，文件:行号与真实时间线样本见 _scratch/trigger-source-evidence.md，解包副本与安装 asar SHA256 全等）：通知/其他会话消息/定时任务经宿主投影为 tool_call 而非 user_message，本插件消息按 messageId 前缀识别。新增 REQ-20 `session_goal_update(text, changeNote)`：目标生效时注入、覆写正文、修订历史最近 20 条（source ai/user）、AI 更新不发变更消息、用户手动编辑仍发通知；提示词禁止借更新删要求/降标准。胶囊标出「AI 根据你的消息启动」，面板显示 rationale 与修订历史。REQ-19 离线回查不变。返工新测试先红后绿（node 红基线 20 失败 + UI 3 失败实测在案），触发来源判定测试连跑 20 次全绿取代原逐字核实连跑要求。
+- `2026-12-20`：派单 67（用户批注拍板 batch 22cfec1d 批注 2「同意」）新增 REQ-21「客户端斜杠命令全权接管 /goal，单一权威目标架构」：addSlashCommand("goal") 发送前拦截（context agent，兼容守卫 + cleanup），parseGoalSlashArgs 单一权威解析（空参开面板/clear/cancel→delete/resume→resume/文本→set notify:true/超 8000 拒绝）；control 收口（set 替换发变更通知、resume 拒绝复活历史目标、closeGoal 清空 loop）；废弃 nativeGoalProvider 宽限让出特判与 native-grace/reopened/nativeGraceMs 死代码（schema 保留旧字段兼容，新写入统一 null，服务端兜底保留）；插件文案零裸 /goal + 续跑/接力自检验收纪律；C2 收敛 native-selection-menu 降级公告/failureText 经 sanitizeText。同步修订 REQ-01（set 通知语义）、REQ-02/REQ-17（单轨与 resume 收紧、closeGoal 复位）、REQ-04（客户端主路径 + 服务端兜底）、REQ-10（C2 脱敏）及非目标。新测试先红后绿（node 14 红 + UI 5 红 + C2 1 红实测在案），时序/引擎新测试连跑 20 次全绿；仅提交推送 dev，不发版不动 main/tag（等待 65-E 门禁同步后统一 v0.1.4）。

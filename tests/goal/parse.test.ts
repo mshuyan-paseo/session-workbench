@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { detectGoalMarker, parseGoalCommand } from "../../shared/goal/parse.ts";
+import { detectGoalMarker, parseGoalCommand, parseGoalSlashArgs } from "../../shared/goal/parse.ts";
 
 test("/goal 目标文本识别（含多行与前后空白）", () => {
   assert.deepEqual(parseGoalCommand("/goal 完成统一工作台"), { kind: "set", text: "完成统一工作台" });
@@ -42,4 +42,36 @@ test("detectGoalMarker：行内代码与围栏代码块中的标记一律返回 
   assert.equal(detectGoalMarker("```\n<!-- GOAL_COMPLETE -->\n```\n正文 <!-- GOAL_COMPLETE -->"), "complete");
   // 未闭合围栏不吞掉后续正文之外的内容（保守：围栏内全部视为代码）。
   assert.equal(detectGoalMarker("```\n<!-- GOAL_COMPLETE -->"), null);
+});
+
+// ---- 派单 67：客户端斜杠命令单一权威解析 ----
+
+test("parseGoalSlashArgs：空参打开设置面板", () => {
+  assert.deepEqual(parseGoalSlashArgs(""), { kind: "open" });
+  assert.deepEqual(parseGoalSlashArgs("   \n "), { kind: "open" });
+});
+
+test("parseGoalSlashArgs：clear/cancel 整词忽略大小写 → delete", () => {
+  for (const args of ["clear", "CLEAR", " cancel ", "Cancel"]) {
+    assert.deepEqual(parseGoalSlashArgs(args), { kind: "delete" }, args);
+  }
+  // 非整词不触发删除，按目标文本处理。
+  assert.deepEqual(parseGoalSlashArgs("clearance"), { kind: "set", text: "clearance" });
+  assert.deepEqual(parseGoalSlashArgs("clear 后续要求"), { kind: "set", text: "clear 后续要求" });
+});
+
+test("parseGoalSlashArgs：resume 整词忽略大小写 → resume", () => {
+  assert.deepEqual(parseGoalSlashArgs("resume"), { kind: "resume" });
+  assert.deepEqual(parseGoalSlashArgs(" RESUME "), { kind: "resume" });
+  assert.deepEqual(parseGoalSlashArgs("resumed"), { kind: "set", text: "resumed" });
+});
+
+test("parseGoalSlashArgs：目标文本 trim 后 set（多行保留）", () => {
+  assert.deepEqual(parseGoalSlashArgs(" 完成报表 "), { kind: "set", text: "完成报表" });
+  assert.deepEqual(parseGoalSlashArgs("第一行\n第二行"), { kind: "set", text: "第一行\n第二行" });
+});
+
+test("parseGoalSlashArgs：超 8000 字抛清晰中文错误（不截断不静默）", () => {
+  assert.throws(() => parseGoalSlashArgs("目".repeat(8001)), /8000/);
+  assert.deepEqual(parseGoalSlashArgs("目".repeat(8000)), { kind: "set", text: "目".repeat(8000) });
 });

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi, type GoalAgentSnapshot } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
-import { GOAL_METADATA_KEY, goalVisible, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { GOAL_METADATA_KEY, goalVisible, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { deriveGoalRuntime } from "../../shared/goal/runtime.ts";
 
 /**
@@ -132,7 +132,6 @@ function setup() {
     resumeWindowMs: 30_000,
     retryBackoffMs: [30_000, 120_000, 300_000],
     maxRetries: 3,
-    nativeGraceMs: 8_000,
     reconcileDebounceMs: 200,
   });
   const openRequest = (agentId: string, provider: string, overrides: Record<string, unknown> = {}) => ({
@@ -259,39 +258,35 @@ test("reconcile 续跑上限：停在 max_continuations；resume 清零后恢复
   assert.equal(f.sends.length, 1, "清零后恢复续跑");
 });
 
-// ---- 测试项 7：原生 agy 同段宽限期 ----
-test("reconcile 原生同段：宽限期内 agy 自己续上插件不重复发送", async () => {
+// ---- 测试项 7：单轨（派单 67 废弃原生宽限让出） ----
+test("reconcile 单轨：antigravity 回合结束由引擎统一接管，无原生宽限等待", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "/goal 原生目标" } }]);
   await f.engine.onTurnBefore({ agent: { id: "a", provider: "antigravity" }, turnId: "t1" });
-  assert.equal(f.goal("a")!.nativeGoalProvider, "antigravity");
+  assert.equal(f.goal("a")!.nativeGoalProvider, null, "单轨不再写原生段标记");
   await f.turnAfter("a", "antigravity", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.sends.length, 0, "宽限期内不抢跑");
-  // agy 自己在宽限期内续上（running）。
-  f.agents.get("a")!.status = "running";
-  f.clock.advance(8_000);
-  await flush();
-  assert.equal(f.sends.length, 0, "agy 已续上，插件不重复发送");
+  assert.equal(f.sends.length, 1, "无宽限等待，引擎立即续跑");
+  assert.ok(f.sends[0]!.text.includes("原生目标"));
 });
 
-test("reconcile 原生同段：宽限期后没续上插件接管且只发送一次", async () => {
+test("reconcile 旧文档兼容：nativeGoalProvider/native_loop_lost 历史文档无损解析并被接管", async () => {
   const f = setup();
-  f.seed("a", { provider: "antigravity", model: "gemini-3" });
-  f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "/goal 原生目标" } }]);
-  await f.engine.onTurnBefore({ agent: { id: "a", provider: "antigravity" }, turnId: "t1" });
-  await f.turnAfter("a", "antigravity", "t1", { kind: "completed" });
+  const legacy: GoalDoc = {
+    ...newGoalDoc("a", "历史目标", BASE),
+    nativeGoalProvider: "antigravity",
+    loop: { state: "stalled", reason: "native_loop_lost", since: BASE, attempts: 1, lastTurnId: null },
+  };
+  f.seed("a", { provider: "antigravity", metadata: { [GOAL_METADATA_KEY]: legacy } });
+  const parsed = parseGoalDoc(f.agents.get("a")!.metadata, "a")!;
+  assert.equal(parsed.nativeGoalProvider, "antigravity", "旧字段无损解析");
+  assert.equal(parsed.loop!.reason, "native_loop_lost");
+  await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
   await flush();
-  assert.equal(f.sends.length, 0);
-  // 宽限期过后仍空闲 → 接管。
-  f.clock.advance(8_000);
-  await flush();
-  assert.equal(f.sends.length, 1, "接管只发送一次");
-  assert.equal(f.goal("a")!.nativeGoalProvider, null, "接管清空原生段");
-  f.clock.advance(60_000);
-  await flush();
-  assert.equal(f.sends.length, 1, "不重复发送");
+  assert.equal(f.sends.length, 1, "引擎直接接管历史文档");
+  assert.ok(f.sends[0]!.text.includes("历史目标"));
+  assert.equal(f.goal("a")!.nativeGoalProvider, null, "新写入统一 null");
 });
 
 // ---- 测试项 8：send_failed 与 relay_missed ----

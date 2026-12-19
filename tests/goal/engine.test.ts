@@ -150,7 +150,7 @@ const flush = async (rounds = 12) => {
 
 // ---- /goal 识别与退出 ----
 
-test("/goal 激活目标：记录 Provider/模型；antigravity 记录原生段", async () => {
+test("/goal 激活目标：记录 Provider/模型；原生段标记统一 null（派单 67 单轨）", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 完成统一工作台");
@@ -161,7 +161,7 @@ test("/goal 激活目标：记录 Provider/模型；antigravity 记录原生段"
   assert.equal(goal.revision, 1);
   assert.equal(goal.lastActiveProvider, "antigravity");
   assert.equal(goal.lastActiveModel, "gemini-3");
-  assert.equal(goal.nativeGoalProvider, "antigravity");
+  assert.equal(goal.nativeGoalProvider, null, "单一权威引擎不再写原生段标记");
   assert.equal(goal.continuationCount, 0);
   assert.equal(goal.maxContinuations, 30);
 });
@@ -415,25 +415,21 @@ test("canceled（用户 Stop）与 failed 回合绝不续跑", async () => {
   }
 });
 
-test("原生 antigravity 同段不抢跑；重开后插件接管", async () => {
+test("antigravity 同段回合结束由引擎统一续跑（派单 67 单轨，无原生宽限让出）", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 原生目标");
   await f.turnAfter("a", "antigravity", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.sends.length, 0, "原生同段交给 agy Stop hook");
-  // 重开（切换/刷新/重启）后插件接管续跑。
-  f.engine.onOpenBefore(f.openRequest("a", "antigravity"));
-  await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
-  await flush();
-  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends.length, 1, "回合结束引擎立即续跑，不再让位原生 Stop hook");
+  assert.ok(f.sends[0]!.text.includes("原生目标"));
 });
 
 test("切号重开：同 Provider resume 立即清空原生段并自动接力续跑（2026-12-20 线上实测回归）", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 切号后仍要完成的目标");
-  assert.equal(f.goal("a")!.nativeGoalProvider, "antigravity");
+  assert.equal(f.goal("a")!.nativeGoalProvider, null, "派单 67 单轨：创建即不写原生段");
   // 模拟 antigravity-accounts 切号 server restart：agy 本地会话 DB 无独立 /goal 持久化，
   // 原生 Stop hook 随重启丢失；同 Provider、reason resume 重开，目标仍 active。
   const result = f.engine.onOpenBefore(f.openRequest("a", "antigravity", { reason: "resume" }))!;
@@ -643,18 +639,29 @@ test("代码块/行内代码中的标记不误关闭目标；真实正文标记�
   assert.equal(f.goal("a")!.status, "completed", "真实正文标记正常关闭");
 });
 
-test("set 通知：notify:true 发唯一 messageId 启动通知；缺省/false 仅保存", async () => {
+test("set 通知：新建发启动通知；替换生效目标发变更通知（派单 67 语义收口）", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "新目标" });
   assert.equal(f.sends.length, 0, "缺省 notify 仅保存");
   await f.engine.control({ agentId: "a", action: "set", text: "新目标2", notify: false });
   assert.equal(f.sends.length, 0, "notify:false 仅保存");
-  await f.engine.control({ agentId: "a", action: "set", text: "新目标3", notify: true });
-  assert.equal(f.sends.length, 1, "notify:true 发送启动通知");
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-set:a:3:n\d+$/);
-  assert.ok(f.sends[0]!.text.includes("新目标3"));
-  assert.equal(f.sends[0]!.activeTurnBehavior, "steer");
+  // 新建（尚无目标）notify:true → 启动通知。
+  const f2 = setup();
+  f2.seed("a");
+  await f2.engine.control({ agentId: "a", action: "set", text: "首个目标", notify: true });
+  assert.equal(f2.sends.length, 1, "新建 notify:true 发送启动通知");
+  assert.match(f2.sends[0]!.messageId, /^session-workbench:goal-set:a:1:n\d+$/);
+  assert.ok(f2.sends[0]!.text.includes("首个目标"));
+  assert.ok(f2.sends[0]!.text.includes("会话目标已设置"));
+  assert.equal(f2.sends[0]!.activeTurnBehavior, "steer");
+  // 替换已有生效目标 notify:true → 变更通知（不再误发启动通知）。
+  await f2.engine.control({ agentId: "a", action: "set", text: "替换目标", notify: true });
+  assert.equal(f2.sends.length, 2);
+  assert.match(f2.sends[1]!.messageId, /^session-workbench:goal-update:a:2:n\d+$/);
+  assert.ok(f2.sends[1]!.text.includes("替换目标"));
+  assert.ok(f2.sends[1]!.text.includes("会话目标变更"));
+  assert.equal(f2.sends[1]!.activeTurnBehavior, "steer");
 });
 
 test("set 通知发送失败：目标已保存并明确报错（与 update 同语义）", async () => {

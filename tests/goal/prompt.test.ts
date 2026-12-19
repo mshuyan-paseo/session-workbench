@@ -1,0 +1,57 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { newGoalDoc } from "../../shared/goal/contracts.ts";
+import {
+  buildGoalContinuationMessage,
+  buildGoalExitMessage,
+  buildGoalModePrompt,
+  buildGoalRelayMessage,
+  buildGoalStartHint,
+  buildGoalStartMessage,
+  buildGoalUpdateMessage,
+  SESSION_GOAL_CANCEL_TOOL,
+  SESSION_GOAL_COMPLETE_TOOL,
+  SESSION_GOAL_START_TOOL,
+  SESSION_GOAL_UPDATE_TOOL,
+} from "../../shared/goal/prompt.ts";
+
+/**
+ * 派单 67 §4：插件提示词与消息模板零裸 /goal（agy 1.6.1 会扫描任意提示词文本中的
+ * /goal 误激活原生目标循环）；续跑/接力加强自检验收纪律。
+ * 静态断言：不含 /goal 的输入下，所有构造器输出零 /goal 匹配；用户自己写的
+ * doc.text 原样透传不改。
+ */
+
+const BARE_GOAL = /\/goal\b/i;
+const doc = newGoalDoc("a", "完成统一工作台的全部实测验证", 1);
+const allTools = [SESSION_GOAL_START_TOOL, SESSION_GOAL_UPDATE_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_CANCEL_TOOL];
+
+test("提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配", () => {
+  const outputs: Array<[string, string]> = [
+    ["buildGoalStartHint", buildGoalStartHint()],
+    ["buildGoalModePrompt", buildGoalModePrompt(doc, allTools)],
+    ["buildGoalModePrompt（无工具）", buildGoalModePrompt(doc, [])],
+    ["buildGoalUpdateMessage", buildGoalUpdateMessage(doc)],
+    ["buildGoalStartMessage", buildGoalStartMessage(doc)],
+    ["buildGoalRelayMessage", buildGoalRelayMessage(doc)],
+    ["buildGoalContinuationMessage", buildGoalContinuationMessage(doc, 1)],
+    ["buildGoalExitMessage", buildGoalExitMessage()],
+  ];
+  for (const [name, output] of outputs) {
+    assert.ok(!BARE_GOAL.test(output), `${name} 输出含裸 /goal：${output}`);
+  }
+});
+
+test("提示词零裸 /goal：用户目标文本原样透传（不改用户自己写的内容）", () => {
+  const userDoc = newGoalDoc("a", "用户自己写的 /goal 字样保持原样", 1);
+  const output = buildGoalModePrompt(userDoc, allTools);
+  assert.ok(output.includes("用户自己写的 /goal 字样保持原样"), "doc.text 必须原样透传");
+});
+
+test("续跑与接力提示包含自检验收纪律（逐条对照成功标准、禁止凭记忆宣称完成）", () => {
+  for (const output of [buildGoalContinuationMessage(doc, 2), buildGoalRelayMessage(doc)]) {
+    assert.ok(output.includes("逐条"), "必须要求逐条核验");
+    assert.ok(output.includes("成功标准"), "必须对照目标成功标准");
+    assert.ok(output.includes("禁止凭记忆"), "必须禁止凭记忆或未实测宣称完成");
+  }
+});

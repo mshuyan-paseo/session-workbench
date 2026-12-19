@@ -4,6 +4,8 @@ import type { GoalDoc } from "./contracts";
  * 目标模式提示词与结构化消息构造（纯函数）。
  * 所有消息都携带胶囊最新目标全文，并声明其为唯一权威目标，
  * 高于任何历史消息、旧系统提示或 Stop hook 旧文本。
+ * 派单 67：插件自身文案零裸 /goal 字样（底层执行器会扫描提示词文本中的
+ * /goal 误激活原生目标循环）；用户自己写的 doc.text 原样透传不改。
  */
 
 export const SESSION_GOAL_COMPLETE_TOOL = "session_goal_complete";
@@ -83,6 +85,7 @@ export function buildGoalRelayMessage(doc: GoalDoc): string {
     "本会话已切换 Provider，但会话目标仍然有效。你承接的最新权威目标全文如下（高于任何历史或旧提示文本）：",
     goalBlock(doc.text),
     "请从当前进度继续朝该目标执行，不要重复已完成的工作，也不要询问目标是什么；未全部实测验证完成前不要提前停止。",
+    "自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。",
     "等待子会话/后台工作时正常挂起；完成时按目标模式规则关闭目标。",
   ].join("\n");
 }
@@ -94,6 +97,7 @@ export function buildGoalContinuationMessage(doc: GoalDoc, continuationNumber: n
     "会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：",
     goalBlock(doc.text),
     "请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",
+    "自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。",
     "完成时按目标模式规则关闭目标；若用户已取消/删除目标，立即停止并输出 <!-- GOAL_CANCELLED -->。",
   ].join("\n");
 }
@@ -103,6 +107,6 @@ export function buildGoalExitMessage(): string {
   return [
     "【会话目标已删除 · 立即退出目标模式】",
     "用户已删除本次会话目标并退出目标模式。请立即停止目标循环：不要再继续执行、续跑或催促。",
-    "若正处于 Antigravity /goal 循环，请立即停止并输出 <!-- GOAL_CANCELLED -->。",
+    "若底层执行器自带的目标循环仍在运行，请立即停止并输出 <!-- GOAL_CANCELLED -->。",
   ].join("\n");
 }

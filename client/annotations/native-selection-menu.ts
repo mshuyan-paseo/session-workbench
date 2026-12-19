@@ -36,6 +36,7 @@
  */
 
 import type { MobileDiagnostic } from '../../shared/mobile-rpc.ts';
+import { sanitizeText } from '../../shared/sanitize.ts';
 
 type Props = Record<string, any>;
 type NativeFiber = {
@@ -89,7 +90,8 @@ let announced = false;
 let noHostWarned = false;
 function failureText(reason: unknown): string {
   const text = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
-  return text.replace(/\s+/g, ' ').trim().slice(0, 200) || 'unknown';
+  // 派单 67 §5 C2：统一经全插件脱敏限长入口，绝不输出原始凭据/超长文本。
+  return sanitizeText(text) || 'unknown';
 }
 
 /**
@@ -138,7 +140,8 @@ function createNotifier(hooks: SelectionMenuHooks): Notifier {
      */
     degraded(reason, transient = false) {
       // The console line is written once; the report is retried while it fails to be delivered.
-      if (!announced) { announced = true; console.warn('[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：', reason); }
+      // 派单 67 §5 C2：公告只输出脱敏单行文本，绝不直出原始错误对象。
+      if (!announced) { announced = true; console.warn(`[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：${failureText(reason)}`); }
       if (warned) return;
       try {
         const reporting = hooks.onDegraded?.({ reason: 'selection-menu-unavailable', detail: failureText(reason) });
