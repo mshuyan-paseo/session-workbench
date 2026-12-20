@@ -66,7 +66,10 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased（dev，等待 65-E 共享门禁同步后统一发版 v0.1.4）— /goal 客户端全权接管 + 单轨根治（派单 67）
+### Unreleased
+
+/goal 客户端全权接管 + 单轨根治（派单 67；65-E 共享门禁同步后统一发版 v0.1.4）：
+
 - 客户端 `addSlashCommand("goal")` 发送前拦截接管 /goal（设置/清除/恢复/留空开面板），杜绝底层 provider 原生 /goal 劫持与双轨漂移；旧宿主无此 API 时优雅降级。
 - `parseGoalSlashArgs` 单一权威解析；超 8000 字清晰中文拒绝，不截断不静默。
 - control 收口：set 替换生效目标发变更通知（新建发启动通知）；resume 拒绝复活历史目标；closeGoal 清空 loop。
