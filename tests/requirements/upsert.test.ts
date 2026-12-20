@@ -26,11 +26,19 @@ describe("requirement_upsert 事务语义", () => {
       expect(first.structuredContent.createdIds).toEqual(["R1", "R2"]);
       expect(first.structuredContent.updatedIds).toEqual([]);
       const [r1, r2] = first.structuredContent.items;
-      expect(r1).toMatchObject({ id: "R1", title: "登录页改版", detail: "", status: "pending", revision: 1 });
+      // 派单 77（R24）：upsert 回显改为精简数组 RequirementBriefItem[]——
+      // 不再回吐全量 detail/createdAt（长会话输出截断根因），全文以持久化文档/includeDetail 为准。
+      expect(r1).toMatchObject({ id: "R1", title: "登录页改版", status: "pending", revision: 1 });
+      expect("detail" in r1).toBe(false);
+      expect("createdAt" in r1).toBe(false);
       expect(r1.latestNote).toBeUndefined();
       expect(r2.latestNote).toBe("用户追加");
-      expect(r1.createdAt).toBeGreaterThan(0);
-      expect(r1.updatedAt).toBe(r1.createdAt);
+      expect(r1.updatedAt).toBeGreaterThan(0);
+      const createdDoc = f.paseo.readDoc("agent-a")!;
+      expect(createdDoc.items[0]!.detail).toBe("");
+      expect(createdDoc.items[0]!.createdAt).toBeGreaterThan(0);
+      expect(createdDoc.items[0]!.updatedAt).toBe(createdDoc.items[0]!.createdAt);
+      expect(first.structuredContent.nudges).toEqual([]);
       expect(first.structuredContent.summary).toMatchObject({ total: 2, activeTotal: 2, pending: 2 });
       expect(first.structuredContent.openIds).toEqual(["R1", "R2"]);
       // 第三批继续单调编号；metadata 文档 nextSeq 同步前进。
@@ -49,23 +57,27 @@ describe("requirement_upsert 事务语义", () => {
     const f = await fixture("req-upsert-merge-");
     try {
       await f.callUpsert("agent-a", [{ title: "报表导出", detail: "旧前提：只支持 CSV", changeNote: "首次提出" }]);
-      const before = (await f.callList("agent-a")).structuredContent.items[0];
+      const before = (await f.callList("agent-a", { includeDetail: true })).structuredContent.items[0];
       const merged = await f.callUpsert("agent-a", [{ id: "R1", detail: "最新要求：支持 CSV 与 Excel，含图表", changeNote: "用户推翻旧前提", status: "in_progress", title: "报表导出（增强）" }]);
       expect(merged.structuredContent.updatedIds).toEqual(["R1"]);
       expect(merged.structuredContent.createdIds).toEqual([]);
       const after = merged.structuredContent.items[0];
-      expect(after.detail).toBe("最新要求：支持 CSV 与 Excel，含图表");
-      expect(after.detail).not.toContain("旧前提");
+      // 派单 77（R24）：回显精简不含 detail；合并覆写语义经 includeDetail 全文核验（断言不削弱）。
+      expect("detail" in after).toBe(false);
+      const afterFull = (await f.callList("agent-a", { includeDetail: true })).structuredContent.items[0];
+      expect(afterFull.detail).toBe("最新要求：支持 CSV 与 Excel，含图表");
+      expect(afterFull.detail).not.toContain("旧前提");
       expect(after.revision).toBe(before.revision + 1);
       expect(after.latestNote).toBe("用户推翻旧前提");
       expect(after.status).toBe("in_progress");
       expect(after.title).toBe("报表导出（增强）");
       expect(after.updatedAt).toBeGreaterThanOrEqual(before.updatedAt);
-      expect(after.createdAt).toBe(before.createdAt);
+      expect(afterFull.createdAt).toBe(before.createdAt);
       // 只传部分字段时其余字段保持。
       const partial = await f.callUpsert("agent-a", [{ id: "R1", status: "done" }]);
       const partialItem = partial.structuredContent.items[0];
-      expect(partialItem.detail).toBe("最新要求：支持 CSV 与 Excel，含图表");
+      const partialFull = (await f.callList("agent-a", { includeDetail: true })).structuredContent.items[0];
+      expect(partialFull.detail).toBe("最新要求：支持 CSV 与 Excel，含图表");
       expect(partialItem.title).toBe("报表导出（增强）");
       expect(partialItem.revision).toBe(3);
       // 未传 changeNote 时保留上一条变更说明。

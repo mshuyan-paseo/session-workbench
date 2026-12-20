@@ -36,11 +36,13 @@ describe("requirement_list 筛选与统计", () => {
     try {
       const result = await f.callList("agent-empty");
       expect(result.isError).toBeUndefined();
+      // 派单 77（R24）：list 始终返回 nudges（无提醒为空数组）。
       expect(result.structuredContent).toEqual({
         ok: true,
         summary: { total: 0, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 0 },
         openIds: [],
         items: [],
+        nudges: [],
       });
     } finally { await f.dispose(); }
   });

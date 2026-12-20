@@ -15,7 +15,9 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  * expandedId（仅展开一条，再点收起）。展开块是标题行 Pressable 的兄弟节点而非子节点：
  * 杜绝 RN Web 下关单按钮点击冒泡触发外层 onToggle，也杜绝读屏（VoiceOver/TalkBack）
  * 外层 accessible 吞掉内部按钮。展开态在标题正下方（左缩进 statusIcon + gap 对齐标题）
- * 展示 latestNote，仅未完成条目（pending/in_progress/waiting）额外渲染克制的
+ * 展示完成标准（派单 77 R24：item.doneWhen 非空时在 latestNote 上方渲染一行
+ * 「完成标准：…」，同左缩进、克制次要字色；旧条目无 doneWhen 不渲染）与 latestNote，
+ * 仅未完成条目（pending/in_progress/waiting）额外渲染克制的
  * 「标记完成 / 取消需求」两个行内按钮，受面板统一 busy 锁保护。
  * 未完成置顶、已结束沉底：open 组（in_progress → waiting → pending）在上，
  * closed 组（done → cancelled）在下，同状态保持编号顺序；当且仅当两组均非空时中间放一条
@@ -130,6 +132,11 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
           RN Web 点击不冒泡触发收起，读屏不会吞掉内部按钮。 */}
       {expanded && (
         <View style={{ marginLeft: m.statusIcon + m.gap, marginTop: 4 }}>
+          {/* 派单 77（R24）：完成判据克制展示——做到哪一步即关单一目了然；
+              折叠态零变化，旧条目无 doneWhen 时不渲染该行。 */}
+          {item.doneWhen?.trim() ? (
+            <Text style={{ fontSize: sm, color: colors.foregroundMuted }}>{`完成标准：${item.doneWhen.trim()}`}</Text>
+          ) : null}
           <Text style={{ fontSize: sm, color: colors.foregroundMuted }}>{note}</Text>
           {/* 仅未完成条目可手动关单；已结束条目只展示备注，不渲染任何按钮。 */}
           {!closed && (

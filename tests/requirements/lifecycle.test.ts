@@ -25,7 +25,8 @@ describe("hook 注册面与冷态判定", () => {
   it("只注册 open.before/turn.before/archive.after；不注册任何订阅处理器", async () => {
     const f = await fixture("req-hooks-");
     try {
-      expect([...f.hooks.keys()].sort()).toEqual(["agent.archive.after", "agent.open.before", "agent.turn.before"]);
+      // 派单 77（R24）：新增 agent.turn.after（静默累计 in_progress 停滞轮数），注册面同步扩展。
+      expect([...f.hooks.keys()].sort()).toEqual(["agent.archive.after", "agent.open.before", "agent.turn.after", "agent.turn.before"]);
       expect([...f.handlers.keys()]).toEqual(["requirement-checklist.control"]);
     } finally { await f.dispose(); }
   });

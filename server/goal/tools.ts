@@ -45,16 +45,26 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
   const completeTool = defineAgentTool({
     name: SESSION_GOAL_COMPLETE_TOOL,
     title: "标记会话目标完成",
-    description: "会话目标全部完成并经实测验证后调用，关闭目标模式并隐藏目标胶囊。仅目标生效时有效；无生效目标时确定性拒绝。仅在确认目标达成时调用。",
-    input: z.object({}).strict(),
-    async execute(_input, context) {
+    description: "会话目标全部完成并经实测验证后调用，关闭目标模式并隐藏目标胶囊。仅目标生效时有效；无生效目标时确定性拒绝。仅在确认目标达成时调用。派单 77（R24）：会话仍有未关闭需求时默认拒绝关闭（返回待处理精简列表）——请先逐条关闭需求；确需带未闭需求关闭时传 allowOpenRequirements: true 并附非空 openRequirementsReason 说明理由（返回留痕摘要）。",
+    input: z.object({
+      allowOpenRequirements: z.boolean().optional().describe("显式允许带未关闭需求关闭目标；必须同时附非空 openRequirementsReason"),
+      openRequirementsReason: z.string().max(500).optional().describe("带未关闭需求关闭目标的一句话理由（留痕审计用）"),
+    }).strict(),
+    async execute(input, context) {
       try {
         const verdict = await engine.closeVerified(context.agent.id, "completed", {
           parentAgentId: context.agent.parentAgentId,
           background: context.agent.background,
+        }, {
+          allowOpenRequirements: input.allowOpenRequirements,
+          openRequirementsReason: input.openRequirementsReason,
         });
         if (!verdict.ok) return result({ ok: false, reason: verdict.reason }, true);
-        return result({ ok: true, status: verdict.goal.status });
+        const payload: Record<string, unknown> = { ok: true, status: verdict.goal.status };
+        if (verdict.openRequirementsOverride) {
+          payload.message = `目标已关闭。留痕：仍有 ${verdict.openRequirementsOverride.openIds.length} 条未关闭需求（${verdict.openRequirementsOverride.openIds.join(", ")}），放行理由：${verdict.openRequirementsOverride.reason}`;
+        }
+        return result(payload);
       } catch (error) {
         return result({ ok: false, error: sanitizeText(error) }, true);
       }

@@ -102,16 +102,26 @@ export function buildGoalRelayMessage(doc: GoalDoc): string {
   ].join("\n");
 }
 
-/** 回合结束后的通用续跑指令（含续跑序号）。 */
-export function buildGoalContinuationMessage(doc: GoalDoc, continuationNumber: number): string {
-  return [
+/**
+ * 回合结束后的通用续跑指令（含续跑序号）。
+ * 派单 77（R24）：可选 openRequirements 为 formatOpenRequirementsIndex 构造的精简未闭需求索引——
+ * 有未关闭需求时附入续跑消息，引导每轮自检并及时关闭已达成 doneWhen 的条目。
+ * 索引内容为用户需求数据（与 doc.text 同一透传纪律）；插件自身文案零裸斜杠 goal。
+ */
+export function buildGoalContinuationMessage(doc: GoalDoc, continuationNumber: number, openRequirements?: string): string {
+  const lines = [
     `【目标模式续跑 ${continuationNumber}/${doc.maxContinuations}】`,
     "会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：",
     goalBlock(doc.text),
     "请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",
     "自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。",
-    GOAL_EXIT_CONTRACT,
-  ].join("\n");
+  ];
+  if (openRequirements) {
+    lines.push("本会话仍有以下未关闭需求（精简索引）。每轮续跑请同步自检：完成判据（doneWhen）已实测达成的条目应立即关闭（标 done）；需等待确认的改标 waiting；可独立验收的新子需求单开新条，不要叠进旧条：");
+    lines.push(openRequirements);
+  }
+  lines.push(GOAL_EXIT_CONTRACT);
+  return lines.join("\n");
 }
 
 /** 删除目标且会话运行中时的退出指令。 */

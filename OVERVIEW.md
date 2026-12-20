@@ -24,6 +24,8 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话无论是否已有生效目标，始终注入全部 4 个目标工具 `session_goal_start` / `session_goal_update` / `session_goal_complete` / `session_goal_cancel` 与简短提示（派单 73-A：真实宿主仅在进程打开时触发一次 open.before，中途经 /goal、面板、Command Center 或 AI 自启激活的目标也能在同一工具实例上更新/关闭；无生效目标时后三者调用确定性拒绝、零写入，绝不覆盖历史文档）；目标生效时另注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成）。启动/变更/接力/续跑四条结构化消息全部自包含退出契约（完成/更新/取消的工具与标记），不依赖系统提示注入时机。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）后通用续跑——派单 67 单轨：任何 Provider（含 antigravity）均由引擎统一接管，废弃原生宽限让出特判，原子递增续跑计数，达到上限（默认 30）自动停止。关闭目标（删除/完成/取消）即清空执行态 loop；resume 仅恢复生效目标，已删除/已完成/已取消的历史目标绝不复活。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+定长 ref+随机后缀；续跑 ref=revision+续跑序号+turnId sha256 前 8 位短哈希，真实 ACP 回环把上一条 messageId 包装为下一轮 turnId 时绝不递归嵌套膨胀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
 
+派单 77（R24）需求清单 × 目标联动：回合续跑消息附带本会话未关闭需求的精简索引（与打开会话注入的 `<session-requirements-open>` 同一格式），引导每轮自检并及时关闭已达成 doneWhen 的条目；需求停滞累计与目标续跑共用同一按 agentId 串行事务，续跑索引反映本回合最新停滞轮数。`session_goal_complete` 关闭目标前默认核查未关闭需求：仍有未关需求时 fail-closed 拒绝（零写入、目标保持生效，返回 id/status/title/doneWhen 精简待处理列表），确需带未闭需求关闭时传 `allowOpenRequirements: true` 并附非空 `openRequirementsReason` 才放行（返回留痕摘要）；面板手动点「完成」与 `session_goal_cancel` 不受守卫影响。
+
 离线 /goal 不丢失：插件不在线期间输入的原生 `/goal` 不会被记录。插件启动扫描与会话重开（`agent.open.before` reason resume/create）时，对没有目标文档的交互式根会话回查时间线最后 N 条用户消息（默认 50 可配置，有界分页）：最后一条 `/goal <文本>` 且其后没有完成/取消标记（代码块包裹的不算）就补建目标（来源 user）并按统一 reconcile 恢复；最后一条是 clear/cancel、其后出现完成/取消标记、或会话已有任何目标文档（含已完成/已取消/已删除）一律不动，绝不复活用户删掉的目标。回查失败只记脱敏日志，不阻塞会话打开。
 
 切号重启恢复（2026-12-20 线上实测）：`agy` 本地会话 DB 无独立 `/goal` 持久化表，原生 `/goal` Stop hook 存于进程内存，会随 `antigravity-accounts` 切号（server restart）丢失。因此同 Provider 发生切号重启/会话重开（`agent.open.before` 且目标仍 active、`reason` 为 `resume` 或 `create`）时，引擎立即清空 `nativeGoalProvider`（不再指望 agy 内存 Stop hook），由插件统一接管短延迟空闲接力检查与 `agent.turn.after` 回合续跑；重开后运行中/已有新轮排队/等待子会话或后台工作时同样保守不催促。
@@ -32,7 +34,9 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容；后台/子会话/非交互不注入，尊重宿主工具策略）。用户陆续提出的需求自动归集、按 R1..Rn 编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），整批校验一次写入，防止长会话遗漏与前后矛盾。
 
-输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按原生任务轨道几何展示：waiting 待确认醒目、单条手风琴展开进展备注、未完成项手动标记完成/取消、已结束项一键清理（清理到 0 胶囊自动收起）。视图经官方 useAgent 原生响应式读取，宿主广播全端同步，守护进程重启水合后自动恢复，绝不串会话。
+派单 77（R24）精简回显与完成判据：`requirement_upsert` / `requirement_list` 默认返回精简条目（不含全文 detail，根治长会话输出被截断落盘导致 AI 看不到其他未关闭条目），并始终附带确定性 nudges 提醒（陈旧在办停滞 ≥3 轮、雪球膨胀 detail≥800 字或 revision≥6、缺 doneWhen 完成判据）；`requirement_list` 可传 `includeDetail: true` 取全文、`ids`（最多 50 个）精确拉取指定编号。每条需求可写一句话 `doneWhen` 完成判据（实测达成什么即标 done；upsert 传空串/纯空白清空），提示词明确区分「修改原需求前提 → 更新原 id」与「可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条叠罗汉。每次打开交互根会话，确有未关闭需求时在需求规范之后注入 `<session-requirements-open>` 精简索引（默认 ≤12 条，超出附其余 N 条指引）；metadata 损坏按脱敏警告静默降级绝不阻塞打开，工具被禁用时仅注入只读索引不引导调用被禁工具。每回合结束静默累计 in_progress 条目的停滞轮数 staleTurns（封顶 999，不改 revision/updatedAt，无 in_progress 零写入，绝不向会话发消息），upsert 触碰条目即归零；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。
+
+输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按原生任务轨道几何展示：waiting 待确认醒目、单条手风琴展开进展备注、未完成项手动标记完成/取消、已结束项一键清理（清理到 0 胶囊自动收起）。视图经官方 useAgent 原生响应式读取，宿主广播全端同步，守护进程重启水合后自动恢复，绝不串会话。展开态在进展备注上方克制展示「完成标准：doneWhen」一行（派单 77 R24：让用户看到做到哪一步即关单；旧条目无完成判据不渲染），折叠态视觉 100% 保持原样。
 
 无损双键兼容：优先读新键 `session-workbench-requirements`，新键不存在时无缝回退旧键 `requirement-checklist`；首次写入迁至新键，旧键原样保留可安全回滚。极早期 `PASEO_HOME/plugin-settings/requirement-checklist` 文件账本继续一次性无损迁入（已有新/旧键跳过绝不覆盖、损坏隔离、失败幂等重试、旧文件原样保留）。
 
@@ -80,6 +84,16 @@ node scripts/check-host-compile.mjs . --managed-install
 - GoalPanel 结构重做：顶部固定操作区（状态/进度 + 编辑/暂停·继续/完成/删除 + 错误位 + 分隔线）→ 中间有界滚动正文（目标全文/AI 来源/修订历史）→ 底部元信息行；外层 maxHeight 432 对齐宿主 MenuSurface 440 裁切边界，2000 字长目标按钮永不裁切；编辑模式输入框限高、返回/保存同行。
 
 派单 76-C：SDK 对齐 Paseo `0.22.1`（devDependency `@getpaseo/plugin` `0.22.0` → `0.22.1`，lock 同步，未引入 `zod-aot`），派单 74 全部改动原样保留。真实 `0.22.1` 宿主只读核验：21/21 锚点 PASS；`addSlashCommand` 注册校验与合并优先级（内置客户端命令 > 插件命令 > Provider 原生命令，`mergeSlashCommandSources` 同名跳过）契约未变；`MenuSurface` `maxHeight: 440` 与弹层结构未变；`EnrichedMarkdownManager` 选区菜单接口未变（上游 v0.22.0/v0.22.1 `ManagerInterface` 与 `NativeComponent` 字节全等，Manager 实现差异仅为内部依赖注入与渲染管线，不触及选区菜单）；`waitingOn/localWaitingOn/nextTurnPending` 投影、`agent_request_key_conflict` 判重、`workspace.archive.before` 钩子与通知/定时任务 `tool_call` 投影均在 0.22.1 安装复核在位。
+
+派单 77（R24）：需求清单子系统根治改造（用户 2026-12-20 批准，从插件程序与契约层彻底改造，基线 dev `9d934d4`，派单 74/76-C 改动完整保留）：
+
+- 共享契约 version 1 向后兼容扩展：`requirementItemSchema` 新增可选 `doneWhen`（≤300 字完成判据）与 `staleTurns`（0–999 只读停滞计数，仅服务端 turn.after 维护，工具入参禁传）；新增 `RequirementBriefItem` 精简条目类型与 schema（严格不含 detail）。
+- 工具回显根治截断：`requirement_upsert` / `requirement_list` 默认返回精简条目并始终附带确定性 `nudges`（陈旧在办 ≥3 轮且排除本批触碰、雪球膨胀 detail≥800 字或 revision≥6、缺 doneWhen）；list 新增 `includeDetail`/`ids`（≤50）；upsert 的 doneWhen 空串/纯空白清空、被触碰条目 staleTurns 归零；提示词与工具描述重写为「改原前提更新原 id / 可独立验收新阶段单开新条写清 doneWhen / 收到提醒第一时间核查关单」。
+- 打开会话自动注入未闭索引：`agent.open.before` 从请求 metadata 快照确定性解析，在需求规范后注入 `<session-requirements-open>`（≤12 条+溢出指引）；损坏脱敏降级不阻塞打开；tools 被禁时仅只读索引不引导被禁工具。
+- 停滞静默累计：`agent.turn.after` 与目标共用同一串行事务，in_progress 条目 staleTurns +1（封顶 999、不改 revision/updatedAt、无 in_progress 零写入、无关会话零 RPC、绝不发消息）。
+- 目标联动 3 合 1：续跑消息附带精简未闭索引（零裸斜杠 goal）；`session_goal_complete` 有未关需求默认 fail-closed 拒绝（零写入+待处理列表），`allowOpenRequirements: true` 须附非空 `openRequirementsReason` 才放行并留痕；面板手动完成与 `session_goal_cancel` 畅通。
+- 客户端展开态在 latestNote 上方克制渲染「完成标准：doneWhen」行（同左缩进、次要字色），折叠态视觉 100% 不变。
+- 全部新测试先红后绿，新增/核心联动测试连跑 20 次 0 失败；全套门禁全绿（含真实 Paseo 0.22.1 `--managed-install` 宿主编译）；仅推 dev 不发版。
 
 ### v0.1.6（2026-12-20）
 

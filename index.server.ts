@@ -24,13 +24,30 @@ type PaseoApi = PluginHandlerContext["paseo"];
 export default function contribute(server: PluginServerContext) {
   const log = (message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`);
   const tx = new MetadataTransactionManager();
-  const goal = new GoalEngine({ tx, log });
   const requirements = createRequirementHandlers({ tx });
+  // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
+  // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
+  // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
+  let currentPaseo: PaseoApi | undefined;
+  const goal = new GoalEngine({
+    tx,
+    log,
+    getOpenRequirements: async agentId => {
+      if (!currentPaseo) return [];
+      try {
+        return await requirements.openItems(agentId, currentPaseo);
+      } catch (error) {
+        log(`未闭需求读取失败（非致命，降级为空数组）：${sanitizeText(error)}`);
+        return [];
+      }
+    },
+  });
   const annotations = createAnnotationsHandlers();
   let bound = false;
   const bind = (paseo: PaseoApi) => {
     if (bound) return;
     bound = true;
+    currentPaseo = paseo;
     tx.bind(paseo.agents);
     goal.bind(paseo);
     // 派单 58 §3.2：建立宿主状态变化观察 + 启动扫描全部带目标会话（覆盖 daemon/切号重启）。
@@ -56,6 +73,9 @@ export default function contribute(server: PluginServerContext) {
     }),
     server.addHook("agent.turn.after", async (event, context) => {
       bind(context.paseo);
+      // 派单 77（R24）：需求停滞累计先行（与目标共用同一按 agentId 串行事务队列），
+      // 目标续跑附带的未闭索引因此反映本回合累计后的最新停滞轮数。
+      await requirements.turnAfter(event, context);
       await goal.onTurnAfter(event);
     }),
     server.addHook("agent.archive.after", async (event, context) => {

@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { LEGACY_METADATA_KEY, METADATA_KEY, requirementRpc, type RequirementControlInput, type RequirementView } from "../../shared/contracts.ts";
+import { LEGACY_METADATA_KEY, METADATA_KEY, requirementRpc, requirementSessionSchema, type RequirementControlInput, type RequirementItem, type RequirementView } from "../../shared/contracts.ts";
+import { formatOpenRequirementsIndex } from "../../shared/requirements.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { resolvePaseoHome } from "../paseo-home.ts";
-import { buildRequirementChecklistPrompt, createRequirementTools, shouldInjectRequirementTools } from "./agent-tools.ts";
+import { buildRequirementChecklistPrompt, createRequirementTools, REQUIREMENT_LIST_TOOL, shouldInjectRequirementTools } from "./agent-tools.ts";
 import { migrateLegacyLedger, MIGRATION_MARKER } from "./migration.ts";
 import { RequirementService } from "./service.ts";
 import { RequirementStore } from "./store.ts";
@@ -71,17 +72,44 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
       if (disposed || !shouldInjectRequirementTools(request)) return;
       // Attach only what this open can actually use: no tools at all when the host delivers none,
       // and never a tool the provider's policy blocked.
-      if (request.capabilities?.tools === false) return;
       const disabled = new Set(request.capabilities?.disabledTools ?? []);
-      const tools = createRequirementTools(ensure).filter(tool => !disabled.has(tool.name));
+      const tools = request.capabilities?.tools === false
+        ? []
+        : createRequirementTools(ensure).filter(tool => !disabled.has(tool.name));
       const prompt = request.capabilities?.appendSystemPrompt === false
         ? undefined
         : buildRequirementChecklistPrompt(tools.map(tool => tool.name));
-      if (!tools.length) return;
+      // 派单 77（R24）：注入未闭需求精简索引。open.before 请求携带代理 metadata 快照
+      // （SDK PluginSessionOpenRequest.metadata，0.22.1 lifecycle.d.ts 核实），确定性解析、零 RPC；
+      // 损坏/读取异常静默降级并打脱敏 warning，绝不阻塞会话打开。
+      // 边界约定（派单 77 §3.3.1，单测 r24-hooks 覆盖）：即使本次 tools 被禁用导致不注入工具定义，
+      // 只要 appendSystemPrompt !== false 且确有未关闭需求，仍注入只读索引——
+      // allowToolHints:false 使溢出提示不引导调用被禁工具，也不注入工具规范；
+      // 无工具且无未闭需求时维持原契约什么都不附加。
+      let index: string | undefined;
+      if (request.capabilities?.appendSystemPrompt !== false) {
+        try {
+          const raw = request.metadata?.[METADATA_KEY] ?? request.metadata?.[LEGACY_METADATA_KEY];
+          if (raw !== undefined && raw !== null) {
+            const parsed = requirementSessionSchema.safeParse(raw);
+            if (!parsed.success || parsed.data.agentId !== request.agentId) {
+              console.warn("[session-workbench] 会话打开时需求快照读取失败（非致命，未注入索引）：metadata 损坏或归属不符");
+            } else if (parsed.data.archivedAt === null) {
+              index = formatOpenRequirementsIndex(parsed.data.items, {
+                allowToolHints: tools.some(tool => tool.name === REQUIREMENT_LIST_TOOL),
+              });
+            }
+          }
+        } catch (error) {
+          console.warn(`[session-workbench] 会话打开时需求快照读取失败（非致命，未注入索引）：${sanitizeText(error)}`);
+        }
+      }
+      if (!tools.length && !prompt && !index) return;
+      const appended = [prompt, index].filter((text): text is string => Boolean(text));
       return {
         ...request,
         tools: [...request.tools, ...tools],
-        ...(prompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] } : {}),
+        ...(appended.length ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...appended] } : {}),
       };
     },
     turnBefore: async (event: PluginHookPayload<"agent.turn.before">, context: PluginHookContext) => {
@@ -90,6 +118,21 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
       if (disposed || !relevant(event.agent.metadata)) return;
       const ready = await ensure(context.paseo);
       await ready.resume(event.agent.id);
+    },
+    /**
+     * 派单 77（R24）：agent.turn.after 静默累计 in_progress 条目的停滞轮数。
+     * 与目标引擎共用同一按 agentId 串行事务管理器（统一入口接线）；
+     * 钩子快照无本模块数据且无待迁移旧账本时零 RPC 跳过；
+     * 失败按非致命脱敏 warning 记录，绝不影响回合收尾，绝不向任何会话发消息。
+     */
+    turnAfter: async (event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext) => {
+      if (disposed || !relevant(event.agent.metadata)) return;
+      try {
+        const ready = await ensure(context.paseo);
+        await ready.bumpStaleTurns(event.agent.id);
+      } catch (error) {
+        console.warn(`[session-workbench] 需求停滞轮数累计失败（非致命）：${sanitizeText(error)}`);
+      }
     },
     archiveAfter: async (event: PluginHookPayload<"agent.archive.after">, context: PluginHookContext) => {
       // 宿主不等待这个钩子：失败只记录非致命警告，绝不影响会话归档本身。
@@ -103,6 +146,9 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     },
     control: async (input: RequirementControlInput, context: PluginHandlerContext): Promise<RequirementView> =>
       (await ensure(context.paseo)).control(input),
+    /** 目标模式联动只读面（派单 77 R24）：index.server.ts 接入 GoalEngine.getOpenRequirements。 */
+    openItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
+      (await ensure(paseo)).openItems(agentId),
     dispose: async () => {
       disposed = true;
       await starting?.catch(() => {});
@@ -116,6 +162,8 @@ export function createRequirementChecklistServer(server: PluginServerContext, op
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore),
     server.addHook("agent.turn.before", handlers.turnBefore),
+    // 派单 77（R24）：独立部署包装与统一入口同契约注册停滞累计钩子。
+    server.addHook("agent.turn.after", handlers.turnAfter),
     server.addHook("agent.archive.after", handlers.archiveAfter),
   ];
   // 面板写操作（标完成/取消/清理）仍经 RPC：串行事务新鲜读后直接落 agent.metadata，

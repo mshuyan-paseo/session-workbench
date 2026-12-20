@@ -35,10 +35,38 @@ export const requirementItemSchema = z.object({
   status: requirementStatusSchema,
   revision: z.number().int().positive(),
   latestNote: z.string().max(300).optional(),
+  /**
+   * 完成判据（派单 77 R24 新增，可选）：一句话写明实测达成什么即标 done。
+   * 旧 metadata 无此字段时 100% 无损兼容；upsert 传空串/纯空白视为清空删除。
+   */
+  doneWhen: z.string().max(300).optional(),
+  /**
+   * 停滞轮数（派单 77 R24 新增，可选）：仅服务端 agent.turn.after 维护的只读计数——
+   * 条目处于 in_progress 时每回合 +1（封顶 999），被 upsert 触碰即归零。
+   * 工具入参禁止传入（requirement_upsert 输入 schema .strict() 拒收）。
+   */
+  staleTurns: z.number().int().nonnegative().max(999).optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementItem = z.output<typeof requirementItemSchema>;
+
+/**
+ * 精简条目（派单 77 R24）：工具回显与未闭索引专用，严格不含 detail（也不含 createdAt），
+ * 根治长会话里全量 detail 回吐导致输出被截断落盘、AI 看不到其他未关闭条目的问题。
+ * 需要全文时经 requirement_list 的 includeDetail:true 或 ids 精确拉取。
+ */
+export const requirementBriefItemSchema = z.object({
+  id: z.string().min(1).max(32),
+  title: z.string().min(1).max(160),
+  status: requirementStatusSchema,
+  revision: z.number().int().positive(),
+  doneWhen: z.string().max(300).optional(),
+  latestNote: z.string().max(300).optional(),
+  staleTurns: z.number().int().nonnegative().max(999).optional(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;
 
 /** 统计口径：activeTotal = pending + inProgress + waiting + done；total = activeTotal + cancelled。 */
 export const requirementSummarySchema = z.object({

@@ -16,6 +16,8 @@ import {
   type GoalStopReason,
 } from "../../shared/goal/contracts.ts";
 import { detectGoalMarker, latestInboundMessage, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
+import type { RequirementItem } from "../../shared/contracts.ts";
+import { formatOpenRequirementsIndex } from "../../shared/requirements.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
@@ -150,11 +152,21 @@ export interface GoalEngineOptions {
   reconcileDebounceMs?: number;
   /** 离线 /goal 回查覆盖的最后 N 条 user_message（默认 50，派单 63 §2.4）。 */
   offlineLookbackUsers?: number;
+  /**
+   * 需求清单联动只读回调（派单 77 R24）：由 index.server.ts 接入需求服务，
+   * 读取失败时接线方安全降级返回空数组并打脱敏 warning。未注入时引擎行为与旧版完全一致。
+   */
+  getOpenRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
 }
 
 /** session_goal_start / session_goal_update / closeVerified 核实结果（派单 63 返工 1；派单 73-A 扩展关闭）：拒绝必带直白中文原因。 */
 export type GoalWriteVerdict =
-  | { ok: true; goal: GoalDoc }
+  | {
+      ok: true;
+      goal: GoalDoc;
+      /** 派单 77（R24）：带未闭需求放行关闭目标时的留痕摘要（工具返回消息用）。 */
+      openRequirementsOverride?: { openIds: string[]; reason: string };
+    }
   | { ok: false; reason: string };
 
 /** 离线回查分页参数：单页条目上限与页数上限（有界读取，绝不无限翻页）。 */
@@ -650,15 +662,46 @@ export class GoalEngine {
    * 无生效目标时 fail-closed 拒绝（零写入，绝不覆盖历史文档）；存在生效目标时关闭目标并清空 loop
    * （与 closeGoal 同语义：取消定时器、清理 confirmPending/confirmIdleScan）。
    * 面板/RPC 的 control complete/cancel 行为保持不变。
+   *
+   * 派单 77（R24）完成前置守卫（仅 status completed 且接入了 getOpenRequirements 时生效）：
+   * 写入前读取未关闭需求——默认 fail-closed 拒绝（零写入、目标保持生效），返回中文原因与
+   * 未闭条目精简列表（id/status/title/doneWhen?）；allowOpenRequirements:true 必须附非空
+   * openRequirementsReason 才放行（verdict 携带留痕摘要）。session_goal_cancel 与面板手动完成不受影响。
    */
   async closeVerified(
     agentId: string,
     status: "completed" | "cancelled",
     caller: { parentAgentId?: string | null; background?: boolean },
+    override: { allowOpenRequirements?: boolean; openRequirementsReason?: string } = {},
   ): Promise<GoalWriteVerdict> {
     if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法关闭目标" };
     const rootReason = await this.rootRejection(agentId, caller);
     if (rootReason) return { ok: false, reason: rootReason };
+    let openRequirementsOverride: { openIds: string[]; reason: string } | undefined;
+    if (status === "completed" && this.options.getOpenRequirements) {
+      let openItems: readonly RequirementItem[] = [];
+      try {
+        openItems = await this.options.getOpenRequirements(agentId);
+      } catch (error) {
+        // 接线方已降级；此处双保险：读取失败按无未闭需求处理，绝不阻断关闭，只记脱敏日志。
+        this.fail("未闭需求读取", error);
+      }
+      if (openItems.length > 0) {
+        if (override.allowOpenRequirements !== true) {
+          const list = openItems.map(item =>
+            `- ${item.id} [${item.status}] ${item.title}${item.doneWhen?.trim() ? `（完成标准：${item.doneWhen.trim()}）` : ""}`).join("\n");
+          return {
+            ok: false,
+            reason: `本会话仍有 ${openItems.length} 条未关闭需求，默认不能标记目标完成。请先逐条处置：doneWhen 已实测达成的标 done，需等待确认的改标 waiting，用户撤销的标 cancelled；确需带未闭需求关闭目标时，传 allowOpenRequirements: true 并在 openRequirementsReason 写清理由。\n未关闭需求：\n${list}`,
+          };
+        }
+        const reason = override.openRequirementsReason?.trim();
+        if (!reason) {
+          return { ok: false, reason: "已传 allowOpenRequirements: true 但缺少 openRequirementsReason（或为纯空白）：请用一句话说明为何带未关闭需求关闭目标（如剩余需求转入下一目标、用户确认搁置），再重试。" };
+        }
+        openRequirementsOverride = { openIds: openItems.map(item => item.id), reason };
+      }
+    }
     let closed: GoalDoc | null = null;
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
@@ -670,7 +713,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
-    return { ok: true, goal: closed };
+    return { ok: true, goal: closed, ...(openRequirementsOverride ? { openRequirementsOverride } : {}) };
   }
 
   // ---- 离线 /goal 回查补建（派单 63 REQ-19） ----
@@ -1162,7 +1205,17 @@ export class GoalEngine {
     const nextAttempts = recovering ? attempts + 1 : 0;
     const isRelay = trigger.kind === "open.before";
     const turnId = trigger.kind === "turn.after" ? trigger.turnId : null;
-    const text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1);
+    // 派单 77（R24）：回合续跑附带精简未闭需求索引（接力消息保持原契约不变）。
+    // 回调读取失败安全降级为无索引，绝不阻断续跑；接线方已打脱敏 warning，此处双保险。
+    let openRequirements: string | undefined;
+    if (!isRelay && this.options.getOpenRequirements) {
+      try {
+        openRequirements = formatOpenRequirementsIndex(await this.options.getOpenRequirements(agentId));
+      } catch (error) {
+        this.fail("未闭需求索引读取", error);
+      }
+    }
+    const text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
     const action = isRelay ? "goal-relay" : "goal-continue";
     // 派单 73-A：定长唯一续跑 ref——真实 ACP/DSH 会把上一条消息的 messageId 包装为下一轮
     // turnId（acp:<messageId>），直接拼接原始 turnId 会逐轮递归嵌套膨胀；改为

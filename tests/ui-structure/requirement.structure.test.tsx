@@ -744,3 +744,66 @@ test("panel：写失败错误经统一脱敏——无明文秘密、保留可读
   expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(1);
   await unmountStructure(renderer);
 });
+
+// ---------------------------------------------------------------------------
+// 派单 77（R24）：展开态克制展示 doneWhen 完成标准；折叠态视觉 100% 不变
+// ---------------------------------------------------------------------------
+
+test("panel：展开态有 doneWhen 在 latestNote 上方渲染「完成标准：」行；无 doneWhen 不渲染", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "甲", status: "in_progress", latestNote: "甲的进展", doneWhen: "实测导出成功即关单" }),
+    item({ id: "R2", title: "乙", latestNote: "乙的进展" }),
+    item({ id: "R3", title: "丙", status: "waiting", doneWhen: "   " }),
+  ]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  // 折叠态：完成标准不可见（零额外噪声）。
+  expect(textsOf(renderer.toJSON()).join(" ")).not.toContain("完成标准");
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  const texts = textsOf(renderer.toJSON());
+  expect(texts).toContain("完成标准：实测导出成功即关单");
+  expect(texts).toContain("甲的进展");
+  // 完成标准行位于 latestNote 上方，同一展开块左缩进（statusIcon 16 + gap 8 = 24），克制次要字色。
+  const frame = findRowFrame(renderer.toJSON(), "R1");
+  const expandedBlock = frame.children.find((child: any) =>
+    typeof child !== "string" && child.type === "View" && child.props.style?.marginLeft === 24);
+  expect(expandedBlock).toBeTruthy();
+  const firstLine = expandedBlock.children[0];
+  expect(firstLine.type).toBe("Text");
+  expect(firstLine.children.join("")).toBe("完成标准：实测导出成功即关单");
+  expect(firstLine.props.style.color).toBe(theme.colors.foregroundMuted);
+  expect(firstLine.props.style.fontSize).toBe(theme.fontSize.sm);
+  expect(expandedBlock.children[1].children.join("")).toBe("甲的进展");
+  assertNoNestedButtons(renderer.toJSON());
+  // 旧条目无 doneWhen：不渲染完成标准行，展开块首行仍是备注。
+  await act(async () => { rowById(renderer, "R2").props.onPress(); });
+  expect(textsOf(renderer.toJSON())).not.toContain("完成标准：实测导出成功即关单");
+  const frame2 = findRowFrame(renderer.toJSON(), "R2");
+  const block2 = frame2.children.find((child: any) =>
+    typeof child !== "string" && child.type === "View" && child.props.style?.marginLeft === 24);
+  expect(block2.children[0].children.join("")).toBe("乙的进展");
+  // 纯空白 doneWhen 视同缺失。
+  await act(async () => { rowById(renderer, "R3").props.onPress(); });
+  expect(textsOf(renderer.toJSON()).join(" ")).not.toContain("完成标准");
+  await unmountStructure(renderer);
+});
+
+test("panel：折叠态视觉 100% 保持原样——doneWhen 不改变折叠态任何节点（wide/compact）", async () => {
+  const base = [
+    item({ id: "R1", title: "甲", status: "in_progress", latestNote: "进展" }),
+    item({ id: "R2", title: "乙", status: "done" }),
+  ];
+  const withDoneWhen = base.map(entry => ({ ...entry, doneWhen: "实测通过即关单" }));
+  for (const layout of [wide, compact]) {
+    setAgentView("agent-a", viewOf(base));
+    const a = await renderStructure(h(RequirementPanel, panelProps({ seed: viewOf(base), layout })));
+    const treeA = a.toJSON();
+    await unmountStructure(a);
+    setAgentView("agent-a", viewOf(withDoneWhen));
+    const b = await renderStructure(h(RequirementPanel, panelProps({ seed: viewOf(withDoneWhen), layout })));
+    // 序列化结构逐字节比较（onPress 等函数引用每次渲染必然不同，序列化后不参与比较；
+    // 全部节点类型/props/样式/文本/顺序任何变化都会使串不同）。
+    expect(JSON.stringify(b.toJSON())).toBe(JSON.stringify(treeA));
+    await unmountStructure(b);
+  }
+});

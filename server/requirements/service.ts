@@ -1,6 +1,6 @@
-import type { RequirementControlInput, RequirementItem, RequirementStatus, RequirementSummary, RequirementView } from "../../shared/contracts.ts";
+import type { RequirementBriefItem, RequirementControlInput, RequirementItem, RequirementStatus, RequirementSummary, RequirementView } from "../../shared/contracts.ts";
 import { newRequirementSessionDoc, type RequirementSessionDoc } from "../../shared/contracts.ts";
-import { HIDDEN_VIEW, openRequirementIds, requirementViewOf, summarizeRequirements } from "../../shared/requirements.ts";
+import { computeRequirementNudges, HIDDEN_VIEW, openRequirementIds, requirementViewOf, summarizeRequirements, toRequirementBriefItem } from "../../shared/requirements.ts";
 import { RequirementStore } from "./store.ts";
 
 /** 单会话有效/历史总条数上限（含已取消）；编号永不复用，取消不删除。 */
@@ -12,13 +12,22 @@ export interface UpsertEntry {
   detail?: string;
   status?: RequirementStatus;
   changeNote?: string;
+  /**
+   * 完成判据（派单 77 R24）：一句话写明实测达成什么即标 done。
+   * 清空语义（与单测约定一致）：传 "" 或纯空白 → 删除该字段；未传（undefined）→ 保留原值；
+   * 非空 → trim 后覆写。
+   */
+  doneWhen?: string;
 }
 
 export interface RequirementListResult {
   ok: true;
   summary: RequirementSummary;
   openIds: string[];
-  items: RequirementItem[];
+  /** 默认精简（RequirementBriefItem[]，不含 detail）；includeDetail:true 时为完整条目。 */
+  items: Array<RequirementBriefItem | RequirementItem>;
+  /** 确定性提醒（派单 77 R24）：始终返回，无提醒为空数组。 */
+  nudges: string[];
 }
 
 export interface RequirementUpsertResult extends RequirementListResult {
@@ -122,14 +131,32 @@ export class RequirementService {
     });
   }
 
-  /** requirement_list 的服务端实现：summary/openIds 始终基于全量清单，items 按状态筛选。 */
-  async list(agentId: string, status: ListStatusFilter = "all"): Promise<RequirementListResult> {
+  /**
+   * requirement_list 的服务端实现：summary/openIds/nudges 始终基于全量清单，items 按状态筛选。
+   * 派单 77（R24）：默认精简回显（不含 detail）；includeDetail:true 返回原文；
+   * ids 精确筛选指定编号（与状态筛选可叠加，保持清单顺序）；始终返回 nudges。
+   */
+  async list(
+    agentId: string,
+    status: ListStatusFilter = "all",
+    options: { includeDetail?: boolean; ids?: readonly string[] } = {},
+  ): Promise<RequirementListResult> {
     const doc = await this.store.readSession(agentId);
     const items = doc?.items ?? [];
-    const filtered = status === "all" ? items
+    let filtered = status === "all" ? items
       : status === "open" ? items.filter(item => item.status === "pending" || item.status === "in_progress" || item.status === "waiting")
       : items.filter(item => item.status === status);
-    return { ok: true, summary: summarizeRequirements(items), openIds: openRequirementIds(items), items: [...filtered] };
+    if (options.ids !== undefined) {
+      const wanted = new Set(options.ids);
+      filtered = filtered.filter(item => wanted.has(item.id));
+    }
+    return {
+      ok: true,
+      summary: summarizeRequirements(items),
+      openIds: openRequirementIds(items),
+      items: options.includeDetail === true ? filtered.map(item => ({ ...item })) : filtered.map(toRequirementBriefItem),
+      nudges: computeRequirementNudges(items),
+    };
   }
 
   /**
@@ -154,6 +181,7 @@ export class RequirementService {
           creates += 1;
           if (!entry.title || !entry.title.trim()) errors.push(`${label}：新增需求必须提供非空 title`);
         }
+        if (entry.doneWhen !== undefined && entry.doneWhen.length > 300) errors.push(`${label}：doneWhen 不能超过 300 字`);
       });
       if (doc.items.length + creates > MAX_ITEMS_PER_SESSION) {
         errors.push(`单会话需求总条数不能超过 ${MAX_ITEMS_PER_SESSION}（含已取消历史），当前已有 ${doc.items.length} 条、本批新增 ${creates} 条`);
@@ -168,6 +196,8 @@ export class RequirementService {
       let nextSeq = doc.nextSeq;
       const createdIds: string[] = [], updatedIds: string[] = [];
       for (const entry of entries) {
+        // doneWhen 清空语义：""/纯空白 → 删除字段；非空 → trim 覆写；未传 → 不动。
+        const doneWhen = entry.doneWhen === undefined ? undefined : entry.doneWhen.trim();
         if (entry.id === undefined) {
           const id = `R${nextSeq++}`;
           items.push({
@@ -177,6 +207,7 @@ export class RequirementService {
             status: entry.status ?? "pending",
             revision: 1,
             ...(entry.changeNote !== undefined ? { latestNote: entry.changeNote } : {}),
+            ...(doneWhen ? { doneWhen } : {}),
             createdAt: now,
             updatedAt: now,
           });
@@ -188,6 +219,13 @@ export class RequirementService {
           if (entry.detail !== undefined) target.detail = entry.detail;
           if (entry.status !== undefined) target.status = entry.status;
           if (entry.changeNote !== undefined) target.latestNote = entry.changeNote;
+          if (entry.doneWhen !== undefined) {
+            if (doneWhen) target.doneWhen = doneWhen;
+            else delete target.doneWhen;
+          }
+          // 派单 77（R24）：被触碰的条目停滞轮数归零——仅当原值非 0/未定义时清零，
+          // 避免给旧条目冗余添加 staleTurns:0 字段（新增条目天然不带该字段）。
+          if (target.staleTurns) target.staleTurns = 0;
           target.revision += 1;
           target.updatedAt = now;
           updatedIds.push(entry.id);
@@ -203,9 +241,45 @@ export class RequirementService {
         updatedIds,
         summary: view.summary,
         openIds: openRequirementIds(items),
-        items,
+        // 派单 77（R24）：回显改为精简数组，绝不再回吐全量 detail（长会话输出截断根因）；
+        // nudges 基于写入后的最新状态，本批触碰的条目排除陈旧提醒。
+        items: items.map(toRequirementBriefItem),
+        nudges: computeRequirementNudges(items, { touchedIds: new Set([...createdIds, ...updatedIds]) }),
       };
     });
+  }
+
+  /**
+   * agent.turn.after 静默累计停滞轮数（派单 77 R24）：事务内新鲜读，
+   * 文档存在且未归档、且有 in_progress 条目时把这些条目的 staleTurns +1（封顶 999）。
+   * 不修改 revision、不修改条目与文档的 updatedAt；无 in_progress 或全部已达上限时零写入。
+   * 绝不向任何会话发消息；错误由调用方按非致命脱敏警告处理。
+   */
+  bumpStaleTurns(agentId: string): Promise<void> {
+    return this.store.transaction(agentId, async () => {
+      const doc = await this.store.readSessionLocked(agentId);
+      if (!doc || doc.archivedAt !== null) return;
+      let changed = false;
+      const items = doc.items.map(item => {
+        if (item.status !== "in_progress") return { ...item };
+        const next = Math.min((item.staleTurns ?? 0) + 1, 999);
+        if (next === (item.staleTurns ?? 0)) return { ...item };
+        changed = true;
+        return { ...item, staleTurns: next };
+      });
+      if (!changed) return;
+      await this.store.writeSessionLocked(agentId, { ...doc, items });
+    });
+  }
+
+  /**
+   * 目标模式联动只读面（派单 77 R24）：当前会话未关闭需求完整条目。
+   * 无文档或已归档返回空数组；读取异常向上抛出由接线方安全降级。
+   */
+  async openItems(agentId: string): Promise<RequirementItem[]> {
+    const doc = await this.store.readSession(agentId);
+    if (!doc || doc.archivedAt !== null) return [];
+    return doc.items.filter(item => item.status === "pending" || item.status === "in_progress" || item.status === "waiting");
   }
 
   /** agent.turn.before：会话有需求且曾被归档时，清除归档标记（宿主广播后客户端恢复展示）。 */
