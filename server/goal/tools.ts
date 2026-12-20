@@ -1,6 +1,6 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { SESSION_GOAL_CANCEL_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_START_TOOL, SESSION_GOAL_UPDATE_TOOL } from "../../shared/goal/prompt.ts";
+import { GOAL_MARKDOWN_FORMAT_RULE, SESSION_GOAL_CANCEL_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_START_TOOL, SESSION_GOAL_UPDATE_TOOL } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { GoalEngine } from "./engine.ts";
 
@@ -19,7 +19,7 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
   const updateTool = defineAgentTool({
     name: SESSION_GOAL_UPDATE_TOOL,
     title: "更新会话目标（重新整理）",
-    description: "用户提出新要求或补充、或你在执行中发现关键补充时调用，把最新完整目标重新整理后覆写（不是追加碎片）。text 为合并后的完整目标全文；changeNote 一句话说明本次变更。不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。更新不会向会话发送变更消息。",
+    description: "用户提出新要求或补充、或你在执行中发现关键补充时调用，把最新完整目标重新整理后覆写（不是追加碎片）。text 为合并后的完整目标全文；changeNote 一句话说明本次变更。不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。更新不会向会话发送变更消息。" + GOAL_MARKDOWN_FORMAT_RULE,
     input: z.object({
       text: z.string().trim().min(1).max(8000),
       changeNote: z.string().trim().min(1).max(500),
@@ -101,7 +101,7 @@ export function createGoalStartTool(engine: GoalEngine): AgentToolDefinition {
   return defineAgentTool({
     name: SESSION_GOAL_START_TOOL,
     title: "启动会话目标模式",
-    description: "当你理解用户希望你以目标模式持续执行时调用。text 为你充分理解用户目标后整理的完整目标正文（建议含目标、成功标准、关键约束，1–8000 字），不是用户原话摘抄；rationale 一句话说明你为什么判断用户要以目标模式运行（必填，≤500 字，审计用）。插件程序核实：只允许交互式根会话、已有生效目标时拒绝（改用 session_goal_update）、本回合必须由真实用户消息触发（自主续跑/子会话通知/定时任务触发的回合拒绝）。",
+    description: "当你理解用户希望你以目标模式持续执行时调用。text 为你充分理解用户目标后整理的完整目标正文（建议含目标、成功标准、关键约束，1–8000 字），不是用户原话摘抄；rationale 一句话说明你为什么判断用户要以目标模式运行（必填，≤500 字，审计用）。插件程序核实：只允许交互式根会话、已有生效目标时拒绝（改用 session_goal_update）、本回合必须由真实用户消息触发（自主续跑/子会话通知/定时任务触发的回合拒绝）。" + GOAL_MARKDOWN_FORMAT_RULE,
     input: z.object({
       text: z.string().trim().min(1).max(8000),
       rationale: z.string().trim().min(1).max(500),

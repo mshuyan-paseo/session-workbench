@@ -13,6 +13,8 @@ import React, { createContext, forwardRef, useContext, useEffect, useMemo, useRe
 import { createPortal } from 'react-dom';
 import { AnnotationStore } from './shared/store.ts';
 import { requirementViewOf } from './shared/requirements.ts';
+// 派单 106-A：官方 <Markdown> 块级渲染替身（与浏览器 E2E 共用同一模块，纯文本逐字保真）。
+import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 
 export const Platform = { OS: 'ios', Version: 'test' };
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
@@ -35,6 +37,8 @@ export const Icon = ({ name }) => <span data-icon={name} />;
 // injector probes. In 'absent' mode nothing private is exposed. In 'late' mode
 // it appears only once the test sets window.__nativeSurfaceReady, i.e. on a
 // later render than the one the plugin first synced on.
+// 派单 106-A：内部升级为块级/换行渲染（renderMarkdownBlocks），但 attach 选区注入
+// 钩子与 data-markdown="true" 包装完整保留——chat-annotations 私有选区测试零回归。
 export const Markdown = ({ children }) => {
   const attach = node => {
     if (!node || menuMode === 'absent') return;
@@ -60,7 +64,7 @@ export const Markdown = ({ children }) => {
     owner.__internalInstanceHandle = probe;
     node.__canonical = canonical;
   };
-  return <div ref={attach} data-markdown="true">{children}</div>;
+  return <div ref={attach} data-markdown="true">{renderMarkdownBlocks(children)}</div>;
 };
 // ---- 派单 83：忠实还原 Paseo v0.22.1 MenuSheetCanvasBody 双态测高（menu-surface.tsx:560-935）----
 // 关键契约（主控已核验上游真实源码，无推测）：
@@ -909,224 +913,15 @@ try {
   };
   const goalPress = name => goalSheet.page.getByRole('button', { name, exact: true });
   const goalPanelLoc = () => goalSheet.page.locator('[data-testid="session-goal-panel"]');
-  await check('派单79 N1: 查看→编辑 ScrollView 持续挂载（hasScrollView 恒 true）且根容器无 flex:1 静态塌陷', async () => {
-    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
-    await goalPanelLoc().waitFor({ state: 'visible' });
-    await goalSheet.page.waitForFunction(() => window.__sheetState().hasScrollView === true);
-    assert.equal((await sheetState()).mode, 'scroll');
-    // 派单 86：查看态基准矩形——编辑按钮 top、顶部固定区、底部元信息行。
-    const editBtnRect = await goalPress('编辑会话目标').boundingBox();
-    const headerRect = await goalPanelLoc().locator('[data-testid="goal-panel-header"]').boundingBox();
-    const metaRect = await goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }).boundingBox();
-    assert.ok(editBtnRect && headerRect && metaRect, 'view-mode header/meta/edit-button rects must exist');
-    await goalPress('编辑会话目标').click();
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    const state = await sheetState();
-    assert.equal(state.hasScrollView, true, 'edit mode must keep the ScrollView mounted (no hasScrollView true→false flip)');
-    assert.equal(state.mode, 'scroll');
-    assertNoStaticCollapse(await rootLayout());
-    // 派单 86 ①：不再渲染「编辑会话目标」内部标题（宿主底抽屉已有「会话目标」标题）。
-    assert.equal(await goalSheet.page.getByText('编辑会话目标', { exact: true }).count(), 0, 'no redundant internal edit title');
-    // 派单 86 ②：状态/进度行（执行：/已续跑）与底部元信息行（状态：）仍像素可见且 height>0。
-    const headerBox = await goalPanelLoc().locator('[data-testid="goal-panel-header"]').boundingBox();
-    const metaBox = await goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }).boundingBox();
-    assert.ok(headerBox && headerBox.height > 0, 'header stays pinned with height>0: ' + JSON.stringify(headerBox));
-    assert.ok(metaBox && metaBox.height > 0, 'bottom meta row stays pinned with height>0: ' + JSON.stringify(metaBox));
-    await goalPanelLoc().getByText(/执行：/).waitFor({ state: 'visible' });
-    await goalPanelLoc().getByText(/已续跑/).waitFor({ state: 'visible' });
-    // 派单 86 ③：保存/取消/通知开关全部在顶部且严格位于输入框上方（bottom<=input.top+8），
-    // 顶部按钮 top 与查看态「编辑」按钮 top 偏差<=2px（同一排按钮槽原地切换）。
-    const inputBox = await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).boundingBox();
-    for (const loc of [
-      goalPress('保存会话目标'),
-      goalPress('取消编辑会话目标'),
-      goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }),
-    ]) {
-      const box = await loc.boundingBox();
-      assert.ok(box, 'edit action must exist');
-      assert.ok(box.y + box.height <= inputBox.y + 8, 'edit action must sit strictly above the input: ' + JSON.stringify({ box, inputBox }));
-      assert.ok(Math.abs(box.y - editBtnRect.y) <= 2, 'edit action top must align with view-mode edit button (<=2px): ' + JSON.stringify({ box, editBtnRect }));
-    }
-    // 派单 86 ④：进入编辑态零卸载/零重挂载 ScrollView（mount===1 && unmount===0）。
-    const m = await goalSheet.page.evaluate(() => window.__sheetMetrics());
-    assert.equal(m.scrollMountCount, 1, 'ScrollView mounted exactly once: ' + JSON.stringify(m));
-    assert.equal(m.scrollUnmountCount, 0, 'ScrollView never unmounted entering edit: ' + JSON.stringify(m));
-    // 派单 86 ⑤：50 字短目标编辑态底抽屉仍动态贴合（resolvedHeight<640）。
-    assert.ok(m.resolvedHeight < 640, 'short-goal edit must still fit dynamically (<640): ' + JSON.stringify(m));
-    // 编辑元素像素高度>0（绝非白屏）。
-    for (const locator of [
-      goalSheet.page.getByRole('textbox', { name: '会话目标全文' }),
-      goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }),
-      goalPress('取消编辑会话目标'),
-      goalPress('保存会话目标'),
-    ]) {
-      const handle = await locator.elementHandle();
-      assert.ok(handle, 'edit element must exist');
-      const height = await goalSheet.page.evaluate(el => el.getBoundingClientRect().height, handle);
-      assert.ok(height > 0, 'edit element must have pixel height > 0 (never a white screen)');
-    }
-  });
-  await check('派单79 N2: 编辑保存——RPC update 收到，切回查看态显示新目标且 ScrollView 仍挂载', async () => {
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('原生夹具修改后的目标');
-    await goalPress('保存会话目标').click();
-    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '原生夹具修改后的目标'));
-    // 派单 89-B：exact 精确匹配正文 span（语义不变、定位更严）。
-    // 派单 91：修订历史不再渲染——新正文恰出现一次；保存写入的 history 绝不渲染，metadata history 忠实递增。
-    await goalPanelLoc().getByText('原生夹具修改后的目标', { exact: true }).waitFor({ state: 'visible' });
-    assert.equal(await goalPanelLoc().getByText('原生夹具修改后的目标', { exact: true }).count(), 1, 'new body renders exactly once (no history duplicate)');
-    const docAfterFirst = await goalSheet.page.evaluate(() => window.nativeGoalDoc('a1'));
-    assert.equal(docAfterFirst.history.length, 1, 'metadata history must faithfully grow');
-    assert.equal(docAfterFirst.history.at(-1).text, '原生夹具修改后的目标');
-    const textAfterFirst = await goalPanelLoc().textContent();
-    assert.ok(!textAfterFirst.includes('修订历史') && !textAfterFirst.includes('用户手动编辑目标'), 'saved history must never render in the panel');
-    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
-    assert.equal((await sheetState()).hasScrollView, true);
-    assertNoStaticCollapse(await rootLayout());
-    // 派单 86 ⑧：重新进入编辑（通知开关默认开启），关掉通知后保存，RPC 收到 notify:false。
-    await goalPress('编辑会话目标').click();
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    const notifySwitch = goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' });
-    assert.equal(await notifySwitch.getAttribute('aria-checked'), 'true', 'notify defaults on entering edit');
-    await notifySwitch.click();
-    assert.equal(await notifySwitch.getAttribute('aria-checked'), 'false', 'notify toggles off');
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('关闭通知后的目标');
-    await goalPress('保存会话目标').click();
-    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '关闭通知后的目标' && c.notify === false));
-    await goalPanelLoc().getByText('关闭通知后的目标', { exact: true }).waitFor({ state: 'visible' });
-    // 派单 91：第二次保存后上一条正文已仅存于 history——面板绝不渲染；metadata history 递增至 2。
-    const docAfterSecond = await goalSheet.page.evaluate(() => window.nativeGoalDoc('a1'));
-    assert.equal(docAfterSecond.history.length, 2, 'metadata history must faithfully grow');
-    assert.equal(docAfterSecond.history.at(-1).text, '关闭通知后的目标');
-    const textAfterSecond = await goalPanelLoc().textContent();
-    assert.ok(!textAfterSecond.includes('原生夹具修改后的目标'), 'the previous body living only in history must not render');
-    assert.ok(!textAfterSecond.includes('修订历史') && !textAfterSecond.includes('用户手动编辑目标'), 'history block must never render');
-    // 派单 86 ④：退出编辑态同样零卸载/零重挂载 ScrollView。
-    const m2 = await goalSheet.page.evaluate(() => window.__sheetMetrics());
-    assert.equal(m2.scrollMountCount, 1, 'ScrollView still mounted once after exiting edit: ' + JSON.stringify(m2));
-    assert.equal(m2.scrollUnmountCount, 0, 'ScrollView never unmounted exiting edit: ' + JSON.stringify(m2));
-  });
-  await check('派单79 N3 / 派单86: 再进编辑点「取消」——切回查看态（取消编辑会话目标）', async () => {
-    await goalPress('编辑会话目标').click();
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    await goalPress('取消编辑会话目标').click();
-    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
-    await goalPress('编辑会话目标').waitFor({ state: 'visible' });
-  });
-  await check('派单79 N4: 暂停→RPC pause 切「继续」；继续→RPC resume 切回「暂停」', async () => {
-    await goalPress('暂停目标模式').click();
-    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'pause'));
-    await goalPress('继续目标模式').waitFor({ state: 'visible' });
-    assert.equal(await goalPress('暂停目标模式').count(), 0);
-    await goalPress('继续目标模式').click();
-    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'resume'));
-    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
-  });
-  await check('派单79 N5: 清除二次确认→取消恢复→确认清除→RPC delete 并关闭面板', async () => {
-    await goalPress('清除会话目标').click();
-    await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
-    assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'delete').length), 0);
-    await goalPress('取消清除').click();
-    await goalPress('编辑会话目标').waitFor({ state: 'visible' });
-    await goalPress('清除会话目标').click();
-    await goalPress('确认清除会话目标').click();
-    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'delete'));
-    await goalPanelLoc().waitFor({ state: 'detached' });
-  });
-  await check('派单79 N6: !goal 加载态——静态测高无 ScrollView，根容器无 flex:1 塌陷', async () => {
-    await goalSheet.page.evaluate(() => { window.nativeRemoveGoal('a1'); window.nativeReopenGoalSheet(); });
-    await goalSheet.page.getByText('正在读取会话目标…').waitFor({ state: 'visible' });
-    const state = await sheetState();
-    assert.equal(state.hasScrollView, false);
-    assert.equal(state.mode, 'static');
-    assertNoStaticCollapse(await rootLayout());
-  });
-  await check('派单79 N7: 清除失败——脱敏错误展示并回查看态，根容器无 flex:1 塌陷', async () => {
-    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
-    await goalPanelLoc().waitFor({ state: 'visible' });
-    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 password=hunter2hunter2'));
-    await goalPress('清除会话目标').click();
-    await goalPress('确认清除会话目标').click();
-    await goalSheet.page.getByText('[REDACTED]').waitFor({ state: 'visible' });
-    const text = await goalPanelLoc().textContent();
-    assert.ok(!text.includes('hunter2hunter2'), 'the raw secret never renders');
-    assertNoStaticCollapse(await rootLayout());
-  });
-  await check('派单79 N8: goal 已空但退出发送失败——脱敏错误+关闭按钮，无读取占位、无塌陷（R2-G5-04）', async () => {
-    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop', { clearGoal: true }));
-    await goalPress('清除会话目标').click();
-    await goalPress('确认清除会话目标').click();
-    await goalSheet.page.getByText('目标已删除，但退出指令发送失败').waitFor({ state: 'visible' });
-    const text = await goalPanelLoc().textContent();
-    assert.ok(text.includes('[REDACTED]'));
-    assert.ok(!text.includes('abcdefghijklmnop'));
-    assert.ok(!text.includes('正在读取会话目标'), 'no misleading loading placeholder');
-    assertNoStaticCollapse(await rootLayout());
-    await goalPress('关闭目标面板').click();
-    assert.equal(await goalPanelLoc().count(), 0);
-    assert.deepEqual(goalSheet.errors, []);
-  });
-  // ---- 派单 79 批注 1：移动端边界与异常用例（空白禁用/返回不丢原目标/保存失败保留草稿/暂停继续切换与失败/8000 字长目标）----
-  await check('派单79 批注 N9: 编辑态空白/纯空白输入禁用「保存目标」，有效输入恢复可用', async () => {
-    await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);
-    await goalPanelLoc().waitFor({ state: 'visible' });
-    await goalPress('编辑会话目标').click();
-    const input = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
-    await input.waitFor({ state: 'visible' });
-    const save = goalPress('保存会话目标');
-    await input.fill('');
-    assert.equal(await save.isDisabled(), true, 'empty draft disables save');
-    await input.fill('   ');
-    assert.equal(await save.isDisabled(), true, 'whitespace-only draft disables save');
-    await input.fill('有效目标文本');
-    assert.equal(await save.isDisabled(), false);
-  });
-  await check('派单79 批注 N10: 编辑改字后点「取消」不保存——原目标完整保留，无 update RPC', async () => {
-    const updatesBefore = await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length);
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('不应保存的草稿');
-    await goalPress('取消编辑会话目标').click();
-    await goalPanelLoc().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
-    assert.equal(await goalPanelLoc().getByText('不应保存的草稿').count(), 0);
-    assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length), updatesBefore);
-  });
-  await check('派单79 批注 N11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢', async () => {
-    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 token=abcdefghijklmnop'));
-    await goalPress('编辑会话目标').click();
-    const input = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
-    await input.waitFor({ state: 'visible' });
-    await input.fill('失败时保留的草稿');
-    await goalPress('保存会话目标').click();
-    await goalPanelLoc().getByText('[REDACTED]').waitFor({ state: 'visible' });
-    assert.ok(!(await goalPanelLoc().textContent()).includes('abcdefghijklmnop'), 'the raw secret never renders');
-    assert.equal(await input.inputValue(), '失败时保留的草稿', 'the draft survives the failed save');
-    // 派单 86：保存失败保持编辑态（输入框仍在），脱敏错误共用顶部错误位（header 内、输入框上方）。
-    assert.equal(await input.count(), 1, 'save failure keeps edit mode');
-    await goalPanelLoc().locator('[data-testid="goal-panel-header"]').getByText('[REDACTED]').waitFor({ state: 'visible' });
-    assertNoStaticCollapse(await rootLayout());
-    await goalPress('取消编辑会话目标').click();
-  });
-  await check('派单79 批注 N12: 暂停/继续连续切换；RPC 失败脱敏报错不崩且面板保持可用', async () => {
-    for (let i = 0; i < 2; i++) {
-      await goalPress('暂停目标模式').click();
-      await goalPress('继续目标模式').waitFor({ state: 'visible' });
-      await goalPress('继续目标模式').click();
-      await goalPress('暂停目标模式').waitFor({ state: 'visible' });
-    }
-    const counts = await goalSheet.page.evaluate(() => ({ pause: window.nativeGoalCalls.filter(c => c.action === 'pause').length, resume: window.nativeGoalCalls.filter(c => c.action === 'resume').length }));
-    assert.ok(counts.pause >= 3 && counts.resume >= 3, `N4 once + twice here: ${JSON.stringify(counts)}`);
-    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('暂停失败 token=abcdefghijklmnop'));
-    await goalPress('暂停目标模式').click();
-    await goalPanelLoc().getByText('[REDACTED]').waitFor({ state: 'visible' });
-    assert.ok(!(await goalPanelLoc().textContent()).includes('abcdefghijklmnop'));
-    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
-    await goalPress('暂停目标模式').click();
-    await goalPress('继续目标模式').waitFor({ state: 'visible' });
-    assertNoStaticCollapse(await rootLayout());
-  });
-  // ---- 派单 83：移动端底抽屉滚到底部根治（先红后绿）----
-  // 派单 91（R30）：8000 字长目标正文末尾携带底部哨兵（总长仍恰好 8000 字）；metadata 仍种入
-  // AI 来源 + 3 条修订历史，但面板/滚动区必须零渲染来源/理由/历史；忠实双态测高下必须可滚到底。
+  // ---- 派单 106-A：短 Markdown 目标 + 8000 字长 Markdown 目标（哨兵在正文末尾，总长恰好 8000 字）----
+  const MD_GOAL = '### 核心目标\n- 完成导出功能实测\n- **修复登录**问题复现\n\n关键约束：不丢用户草稿';
   const SENTINEL = '【底部终点校验标记-END】';
-  const LONG_GOAL_TEXT = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000 - SENTINEL.length) + SENTINEL;
+  const LONG_GOAL_UNIT = '### 长目标板块\n\n长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。\n\n- 里程碑：逐条实测验收\n\n';
+  const longLimit = 8000 - SENTINEL.length - 1;
+  const longCut = LONG_GOAL_UNIT.repeat(200).slice(0, longLimit);
+  const longBody = longCut.slice(0, longCut.lastIndexOf('\n') + 1);
+  const LONG_GOAL_TEXT = longBody + '补充约束：所有验收以真实实测证据为准，禁止凭记忆宣称完成。'.repeat(20).slice(0, longLimit - longBody.length) + '\n' + SENTINEL;
+  assert.equal(LONG_GOAL_TEXT.length, 8000, 'long markdown goal must be exactly 8000 chars');
   const LONG_GOAL_PATCH = {
     origin: 'ai', rationale: '用户要求持续运营本会话',
     history: [
@@ -1175,8 +970,8 @@ try {
     const v = await withinSheet(page, handle);
     assert.ok(v.height > 0 && v.top >= v.sheetTop - 1 && v.bottom <= v.sheetBottom + 1, what + ' must be fully inside the visible sheet: ' + JSON.stringify(v));
   };
-  // 派单 91：哨兵在正文末尾——正文是单个 Text/span，用 DOM Range 量取正文末尾哨兵字形矩形，
-  // 必须严格落在可见抽屉内（整段 span 矩形远超抽屉，不能直接量元素）。
+  // 派单 91：哨兵在正文末尾——用 DOM Range 量取正文末尾哨兵字形矩形，
+  // 必须严格落在可见抽屉内（整段正文矩形远超抽屉，不能直接量元素）。
   const assertBodyTailSentinelInsideSheet = async (page, panelSel) => {
     const v = await page.evaluate(({ sel, tail }) => {
       const scroll = document.querySelector(sel + ' [data-scrollview="true"]');
@@ -1195,7 +990,7 @@ try {
     assert.ok(v.ok, 'body-tail sentinel must be fully inside the visible sheet: ' + JSON.stringify(v));
   };
   // 长目标滚到底部全量断言：intrinsic=false / 可滚余量>50 / 实际滚到底 / 正文末尾哨兵落在可见抽屉内；
-  // 派单 91：整个面板与滚动区零渲染来源/理由/修订历史/历史条目，滚动区正文恰为长目标全文。
+  // 派单 91：整个面板与滚动区零渲染来源/理由/修订历史；派单 106-A：Markdown 块级渲染、标记不字面输出。
   const assertLongGoalScrollsToBottom = async (page, panelSel) => {
     await page.waitForFunction(() => window.__sheetMetrics().hasScrollView === true);
     await page.waitForTimeout(150);
@@ -1206,7 +1001,9 @@ try {
       assert.ok(!panelText.includes(forbidden), `goal panel must not render: ${forbidden}`);
       assert.ok(!scrollText.includes(forbidden), `goal scroll must not render: ${forbidden}`);
     }
-    assert.equal(scrollText, LONG_GOAL_TEXT, 'scroll body must be exactly the long goal.text (sentinel at tail)');
+    assert.ok(scrollText.includes(SENTINEL), 'sentinel must render at the body tail');
+    assert.ok(!scrollText.includes('### '), 'heading markers must render as blocks, never literal');
+    assert.ok(await page.locator(panelSel + ' [data-md-block="heading"]').count() > 0, 'long markdown goal must render heading blocks');
     const before = await scrollOf(page, panelSel);
     assert.ok(before && before.scrollHeight > before.clientHeight + 50, 'long goal must overflow the viewport by >50px: ' + JSON.stringify(before));
     await page.evaluate(sel => { const el = document.querySelector(sel + ' [data-scrollview="true"]'); el.scrollTop = el.scrollHeight; }, panelSel);
@@ -1216,49 +1013,217 @@ try {
     assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
     await assertBodyTailSentinelInsideSheet(page, panelSel);
   };
+  // 派单 106-A：顶部仅暂停/继续 + 清除两正交按钮，与底部元信息行一起钉住。
   const assertGoalPinned = async page => {
-    for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
+    for (const name of ['暂停目标模式', '清除会话目标']) {
       await assertInsideSheet(page, page.getByRole('button', { name, exact: true }), 'top button ' + name);
     }
     await assertInsideSheet(page, goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }), 'bottom meta row');
   };
-  await check('派单83 N13: 8000 字长目标直接打开——双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见，编辑元素像素可见（派单91：哨兵在正文末尾、来源/历史零渲染）', async () => {
+  await check('派单106-A N1: 查看态官方 Markdown 渲染 + ScrollView 挂载、零编辑按钮/零输入框、根容器无 flex:1 静态塌陷', async () => {
+    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
+    await goalPanelLoc().waitFor({ state: 'visible' });
+    await goalSheet.page.waitForFunction(() => window.__sheetState().hasScrollView === true);
+    assert.equal((await sheetState()).mode, 'scroll');
+    // 派单 106-A：面板编辑彻底移除——零编辑按钮、零原地输入框、零保存/通知开关。
+    assert.equal(await goalPress('编辑会话目标').count(), 0);
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    assert.equal(await goalPress('保存会话目标').count(), 0);
+    assert.equal(await goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }).count(), 0);
+    // 官方 Markdown 替身包装在滚动区内，纯文本逐字保真。
+    const md = goalPanelLoc().locator('[data-markdown="true"]');
+    await md.waitFor({ state: 'visible' });
+    assert.equal(await md.textContent(), SHORT_GOAL);
+    // 状态/进度行（执行：/已续跑）与顶部固定区、底部元信息行像素可见且 height>0。
+    const headerBox = await goalPanelLoc().locator('[data-testid="goal-panel-header"]').boundingBox();
+    const metaBox = await goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }).boundingBox();
+    assert.ok(headerBox && headerBox.height > 0, 'header stays pinned with height>0: ' + JSON.stringify(headerBox));
+    assert.ok(metaBox && metaBox.height > 0, 'bottom meta row stays pinned with height>0: ' + JSON.stringify(metaBox));
+    await goalPanelLoc().getByText(/执行：/).waitFor({ state: 'visible' });
+    await goalPanelLoc().getByText(/已续跑/).waitFor({ state: 'visible' });
+    assertNoStaticCollapse(await rootLayout());
+    // 查看态 ScrollView 单次挂载、短目标动态贴合（resolvedHeight<640）。
+    const m = await goalSheet.page.evaluate(() => window.__sheetMetrics());
+    assert.equal(m.scrollMountCount, 1, 'ScrollView mounted exactly once: ' + JSON.stringify(m));
+    assert.equal(m.scrollUnmountCount, 0, 'ScrollView never unmounted in view mode: ' + JSON.stringify(m));
+    assert.ok(m.resolvedHeight < 640, 'short goal must fit dynamically (<640): ' + JSON.stringify(m));
+    // 顶部按钮与底部元信息全部落在可见抽屉内。
+    await assertGoalPinned(goalSheet.page);
+  });
+  await check('派单106-A N2: 短 Markdown 目标（###/- /**）移动底抽屉块级渲染、自然贴合不撑满（resolvedHeight<640）', async () => {
+    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), MD_GOAL);
+    const md = goalPanelLoc().locator('[data-markdown="true"]');
+    await md.locator('[data-md-block="heading"]').waitFor({ state: 'visible' });
+    // 块级渲染：小标题/列表项/行内加粗成形，原始标记不字面输出。
+    assert.equal(await md.locator('[data-md-block="heading"]').count(), 1);
+    assert.equal(await md.locator('[data-md-block="heading"]').textContent(), '核心目标');
+    assert.equal(await md.locator('[data-md-block="list-item"]').count(), 2);
+    assert.equal(await md.locator('strong').textContent(), '修复登录');
+    const scrollText = await goalSheet.page.evaluate(() => document.querySelector('[data-testid="goal-panel-scroll"]').textContent);
+    assert.ok(!scrollText.includes('###'), 'heading markers must render as blocks, never literal');
+    assert.ok(!scrollText.includes('**'), 'bold markers must render as strong, never literal');
+    assert.ok(scrollText.includes('关键约束：不丢用户草稿'), 'plain paragraph survives verbatim');
+    // 短 Markdown 目标动态贴合：不锁 intrinsic、不撑满 80% 屏高。
+    await goalSheet.page.waitForTimeout(150);
+    const m = await metricsOf(goalSheet.page);
+    assert.equal(m.hasScrollView, true);
+    assert.equal(m.intrinsicScrollHeight, false, 'short markdown goal must not latch intrinsic: ' + JSON.stringify(m));
+    assert.ok(m.frameHeight < 640, 'short markdown goal must fit dynamically (<640): ' + JSON.stringify(m));
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    await assertGoalPinned(goalSheet.page);
+  });
+  await check('派单106-A N3: 确认清除态——Markdown 仍挂载、确认/取消置顶、零输入框；取消回查看态', async () => {
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
+    assert.equal(await goalPanelLoc().locator('[data-markdown="true"]').count(), 1, 'markdown body stays mounted in confirm-delete');
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    assert.equal((await sheetState()).hasScrollView, true, 'confirm-delete keeps the ScrollView mounted');
+    await assertInsideSheet(goalSheet.page, goalPress('确认清除会话目标'), 'confirm-clear button');
+    await assertInsideSheet(goalSheet.page, goalPress('取消清除'), 'cancel-clear button');
+    await goalPress('取消清除').click();
+    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+    assert.equal(await goalPanelLoc().locator('[data-markdown="true"]').count(), 1);
+  });
+  await check('派单79 N4: 暂停→RPC pause 切「继续」；继续→RPC resume 切回「暂停」', async () => {
+    await goalPress('暂停目标模式').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'pause'));
+    await goalPress('继续目标模式').waitFor({ state: 'visible' });
+    assert.equal(await goalPress('暂停目标模式').count(), 0);
+    await goalPress('继续目标模式').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'resume'));
+    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+  });
+  await check('派单79 N5: 清除二次确认→取消恢复→确认清除→RPC delete 并关闭面板', async () => {
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
+    assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'delete').length), 0);
+    await goalPress('取消清除').click();
+    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'delete'));
+    await goalPanelLoc().waitFor({ state: 'detached' });
+  });
+  await check('派单79 N6: !goal 加载态——静态测高无 ScrollView，根容器无 flex:1 塌陷', async () => {
+    await goalSheet.page.evaluate(() => { window.nativeRemoveGoal('a1'); window.nativeReopenGoalSheet(); });
+    await goalSheet.page.getByText('正在读取会话目标…').waitFor({ state: 'visible' });
+    const state = await sheetState();
+    assert.equal(state.hasScrollView, false);
+    assert.equal(state.mode, 'static');
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单79 N7: 清除失败——脱敏错误展示并回查看态，根容器无 flex:1 塌陷', async () => {
+    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
+    await goalPanelLoc().waitFor({ state: 'visible' });
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 password=hunter2hunter2'));
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').click();
+    await goalSheet.page.getByText('[REDACTED]').waitFor({ state: 'visible' });
+    const text = await goalPanelLoc().textContent();
+    assert.ok(!text.includes('hunter2hunter2'), 'the raw secret never renders');
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单79 N8: goal 已空但退出发送失败——脱敏错误+关闭按钮，无读取占位、无塌陷（R2-G5-04）', async () => {
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop', { clearGoal: true }));
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').click();
+    await goalSheet.page.getByText('目标已删除，但退出指令发送失败').waitFor({ state: 'visible' });
+    const text = await goalPanelLoc().textContent();
+    assert.ok(text.includes('[REDACTED]'));
+    assert.ok(!text.includes('abcdefghijklmnop'));
+    assert.ok(!text.includes('正在读取会话目标'), 'no misleading loading placeholder');
+    assertNoStaticCollapse(await rootLayout());
+    await goalPress('关闭目标面板').click();
+    assert.equal(await goalPanelLoc().count(), 0);
+    assert.deepEqual(goalSheet.errors, []);
+  });
+  // ---- 派单 106-A：移动端边界与异常用例（面板只读反向锁定/远程 revision 刷新/全屏编辑屏保存失败保留草稿/暂停继续切换与失败）----
+  await check('派单106-A N9: 面板只读反向锁定——查看/确认清除双态零输入框/零保存/零通知开关（compact）', async () => {
+    await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);
+    await goalPanelLoc().waitFor({ state: 'visible' });
+    const assertReadOnly = async () => {
+      assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+      assert.equal(await goalPress('编辑会话目标').count(), 0);
+      assert.equal(await goalPress('保存会话目标').count(), 0);
+      assert.equal(await goalPress('取消编辑会话目标').count(), 0);
+      assert.equal(await goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }).count(), 0);
+      assert.equal(await goalPanelLoc().locator('[data-markdown="true"]').count(), 1);
+    };
+    await assertReadOnly(); // 查看态
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
+    await assertReadOnly(); // 确认清除态
+    await goalPress('取消清除').click();
+    await assertReadOnly(); // 回到查看态
+    await goalPanelLoc().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单106-A N10: 远程 revision+1 广播——面板 Markdown 正文即时刷新，只读面板零 update RPC', async () => {
+    const updatesBefore = await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length);
+    await goalSheet.page.evaluate(() => {
+      const doc = window.nativeGoalDoc('a1');
+      window.nativeSeedGoal('a1', '### 远程更新后的目标\n- 新里程碑生效', { revision: doc.revision + 1 });
+    });
+    await goalPanelLoc().locator('[data-md-block="heading"]').filter({ hasText: '远程更新后的目标' }).waitFor({ state: 'visible' });
+    const scrollText = await goalSheet.page.evaluate(() => document.querySelector('[data-testid="goal-panel-scroll"]').textContent);
+    assert.ok(scrollText.includes('新里程碑生效'), 'the new body renders immediately');
+    assert.ok(!scrollText.includes(SHORT_GOAL), 'the old body is replaced');
+    assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length), updatesBefore, 'read-only panel never sends update');
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+  });
+  await check('派单106-A N11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢（移动端紧凑）', async () => {
+    const goalEditFail = await openPage('?workbench=goal-edit');
+    await goalEditFail.page.evaluate(() => window.nativeSeedGoal('a1', '原始权威目标正文'));
+    const input = goalEditFail.page.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    await goalEditFail.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 token=abcdefghijklmnop'));
+    await input.fill('失败时保留的草稿');
+    await goalEditFail.page.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await goalEditFail.page.getByText('[REDACTED]').waitFor({ state: 'visible' });
+    // 只查渲染根节点（body 的 textContent 会含内联 bundle 脚本里的夹具字面量，非渲染泄漏）。
+    assert.ok(!(await goalEditFail.page.locator('#root').textContent()).includes('abcdefghijklmnop'), 'the raw secret never renders');
+    assert.equal(await input.inputValue(), '失败时保留的草稿', 'the draft survives the failed save');
+    assert.equal(await input.count(), 1, 'save failure keeps the editor mounted');
+    assert.deepEqual(goalEditFail.errors, []);
+    await goalEditFail.page.close();
+  });
+  await check('派单79 批注 N12: 暂停/继续连续切换；RPC 失败脱敏报错不崩且面板保持可用', async () => {
+    for (let i = 0; i < 2; i++) {
+      await goalPress('暂停目标模式').click();
+      await goalPress('继续目标模式').waitFor({ state: 'visible' });
+      await goalPress('继续目标模式').click();
+      await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+    }
+    const counts = await goalSheet.page.evaluate(() => ({ pause: window.nativeGoalCalls.filter(c => c.action === 'pause').length, resume: window.nativeGoalCalls.filter(c => c.action === 'resume').length }));
+    assert.ok(counts.pause >= 3 && counts.resume >= 3, `N4 once + twice here: ${JSON.stringify(counts)}`);
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('暂停失败 token=abcdefghijklmnop'));
+    await goalPress('暂停目标模式').click();
+    await goalPanelLoc().getByText('[REDACTED]').waitFor({ state: 'visible' });
+    assert.ok(!(await goalPanelLoc().textContent()).includes('abcdefghijklmnop'));
+    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+    await goalPress('暂停目标模式').click();
+    await goalPress('继续目标模式').waitFor({ state: 'visible' });
+    assertNoStaticCollapse(await rootLayout());
+  });
+  // ---- 派单 83：移动端底抽屉滚到底部根治（先红后绿）----
+  // 哨兵/长目标常量与测高助手已上移至 N1 之前（派单 106-A 起 N2/N3 也复用）。
+  await check('派单83 N13: 8000 字长目标直接打开——长 Markdown 双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见（派单91：哨兵在正文末尾、来源/历史零渲染；派单106-A：块级渲染、零编辑元素）', async () => {
     await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
     await assertLongGoalScrollsToBottom(goalSheet.page, '[data-testid="session-goal-panel"]');
     await assertGoalPinned(goalSheet.page);
-    await goalPress('编辑会话目标').click();
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    assert.equal((await sheetState()).hasScrollView, true, 'long-goal edit keeps the ScrollView mounted');
+    // 派单 106-A：长目标下同样零编辑入口，正文经官方 Markdown 块级渲染。
+    assert.equal(await goalPress('编辑会话目标').count(), 0);
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    assert.equal(await goalPress('保存会话目标').count(), 0);
+    assert.ok(await goalPanelLoc().locator('[data-md-block="list-item"]').count() > 0, 'long markdown goal must render list-item blocks');
     assertNoStaticCollapse(await rootLayout());
-    // 派单 86 ⑥：8000 字长目标编辑态无硬 maxHeight 压扁，输入框按内容自然撑高，滚动交由外层唯一 ScrollView。
-    const longInput = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
-    const longInputHandle = await longInput.elementHandle();
-    const inputStyle = await goalSheet.page.evaluate(el => {
-      const cs = getComputedStyle(el);
-      return { maxHeight: cs.maxHeight, height: el.getBoundingClientRect().height };
-    }, longInputHandle);
-    assert.equal(inputStyle.maxHeight, 'none', 'native edit input must have no hard maxHeight: ' + JSON.stringify(inputStyle));
-    assert.ok(inputStyle.height > 180, 'long-goal edit input must naturally expand beyond the old 180px cap: ' + JSON.stringify(inputStyle));
     const longM = await metricsOf(goalSheet.page);
-    assert.equal(longM.intrinsicScrollHeight, false, 'long-goal edit must not latch intrinsic: ' + JSON.stringify(longM));
-    assert.equal(longM.flexible, true, 'long-goal edit ScrollView must stay flexible: ' + JSON.stringify(longM));
-    assert.equal(longM.scrollMountCount, 1, 'long-goal edit keeps single ScrollView mount: ' + JSON.stringify(longM));
-    assert.equal(longM.scrollUnmountCount, 0, 'long-goal edit never unmounts ScrollView: ' + JSON.stringify(longM));
-    for (const locator of [
-      longInput,
-      goalPress('取消编辑会话目标'),
-      goalPress('保存会话目标'),
-    ]) {
-      const handle = await locator.elementHandle();
-      assert.ok(handle, 'long-goal edit element must exist');
-      const height = await goalSheet.page.evaluate(el => el.getBoundingClientRect().height, handle);
-      assert.ok(height > 0, 'long-goal edit element must have pixel height > 0');
-    }
-    await goalPress('取消编辑会话目标').click();
+    assert.equal(longM.intrinsicScrollHeight, false, 'long-goal view must not latch intrinsic: ' + JSON.stringify(longM));
+    assert.equal(longM.flexible, true, 'long-goal view ScrollView must stay flexible: ' + JSON.stringify(longM));
     assert.deepEqual(goalSheet.errors, []);
   });
-  await check('派单83 N14: 长目标四条路径（短目标更新变长 / !goal 加载态过渡 / 编辑态返回查看态 / 直接打开）均可滚到底部哨兵可见（派单91：哨兵在正文末尾、来源/历史零渲染）', async () => {
+  await check('派单83 N14: 长目标四条路径（短目标更新变长 / !goal 加载态过渡 / 确认清除取消返回查看态 / 直接打开）均可滚到底部哨兵可见（派单91：哨兵在正文末尾、来源/历史零渲染；派单106-A：Markdown 渲染）', async () => {
     const panelSel = '[data-testid="session-goal-panel"]';
     // 路径 1：50 字短目标动态贴合（resolvedHeight<640），再更新为 8000 字长目标——ScrollView 不重挂，锁存绝不发生。
     await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);
@@ -1280,11 +1245,15 @@ try {
     await goalSheet.page.evaluate(({ text, patch }) => window.nativeSeedGoal('a1', text, patch), { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
     await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
-    // 路径 3：编辑态取消返回查看态（派单 86：ScrollView 零卸载/零重挂载）后仍可滚到底。
-    await goalPress('编辑会话目标').click();
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    await goalPress('取消编辑会话目标').click();
+    // 路径 3：确认清除态取消返回查看态（派单 106-A：双态共用骨架，ScrollView 零卸载/零重挂载）后仍可滚到底。
+    const beforeConfirm = await metricsOf(goalSheet.page);
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
+    await goalPress('取消清除').click();
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    const afterConfirm = await metricsOf(goalSheet.page);
+    assert.equal(afterConfirm.scrollMountCount, beforeConfirm.scrollMountCount, 'confirm-delete roundtrip must not remount ScrollView');
+    assert.equal(afterConfirm.scrollUnmountCount, beforeConfirm.scrollUnmountCount, 'confirm-delete roundtrip must not unmount ScrollView');
     await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
     // 路径 4：直接打开长目标（重开面板）。
     await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
@@ -1292,37 +1261,29 @@ try {
     await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
     assert.deepEqual(goalSheet.errors, []);
   });
-  await check('派单83 N15: 编辑态 + 软键盘 300px——hasScrollView 恒 true、不锁 intrinsic，返回/保存落在缩减后的可见抽屉内且编辑区可滚无白屏', async () => {
+  await check('派单106-A N15: 长 Markdown 目标 + 软键盘 300px——可用高度缩减后仍不锁 intrinsic、可滚到底哨兵可见、顶底钉住不裁切', async () => {
     await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
-    // 派单 86：记录进入编辑前的挂载计数基准。本会话此前经历过 !goal 加载态过渡（合法卸载/重挂，绝对计数可能>1）；
-    // 原地编辑契约约束的是「进入/退出编辑态」零卸载/零重挂载，即编辑切态前后计数不变（N1 已锁定新抽屉首次编辑 mount===1/unmount===0）。
-    const beforeEdit = await goalSheet.page.evaluate(() => window.__sheetMetrics());
-    await goalPress('编辑会话目标').click();
-    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    const beforeKeyboard = await metricsOf(goalSheet.page);
     await goalSheet.page.evaluate(() => window.nativeSetSheetKeyboardHeight(300));
     await goalSheet.page.waitForTimeout(180);
     const m = await metricsOf(goalSheet.page);
-    assert.equal(m.hasScrollView, true, 'edit + keyboard keeps ScrollView mounted');
-    assert.equal(m.intrinsicScrollHeight, false, 'edit + keyboard must not latch intrinsic: ' + JSON.stringify(m));
+    assert.equal(m.hasScrollView, true, 'view + keyboard keeps ScrollView mounted');
+    assert.equal(m.intrinsicScrollHeight, false, 'view + keyboard must not latch intrinsic: ' + JSON.stringify(m));
+    assert.equal(m.flexible, true, 'view + keyboard ScrollView must stay flexible: ' + JSON.stringify(m));
     assert.equal(m.keyboardHeight, 300);
     assert.ok(m.maxHeight <= 640 - 300 + 1, 'maxHeight must shrink by keyboard height: ' + JSON.stringify(m));
-    assert.equal(m.scrollMountCount, beforeEdit.scrollMountCount, 'entering edit + keyboard must not remount ScrollView: ' + JSON.stringify(m));
-    assert.equal(m.scrollUnmountCount, beforeEdit.scrollUnmountCount, 'entering edit + keyboard must not unmount ScrollView: ' + JSON.stringify(m));
-    // 派单 86 ⑦：顶部 [保存] [取消] [保存后通知] 严格落在缩减后的底抽屉可见边界内。
-    await assertInsideSheet(goalSheet.page, goalPress('保存会话目标'), 'save button under keyboard');
-    await assertInsideSheet(goalSheet.page, goalPress('取消编辑会话目标'), 'cancel button under keyboard');
-    await assertInsideSheet(goalSheet.page, goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }), 'notify switch under keyboard');
-    const input = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
-    const inputHandle = await input.elementHandle();
-    const inputHeight = await goalSheet.page.evaluate(el => el.getBoundingClientRect().height, inputHandle);
-    assert.ok(inputHeight > 0, 'editor must never white-screen under keyboard');
-    const editScroll = await scrollOf(goalSheet.page, '[data-testid="session-goal-panel"]');
-    assert.ok(editScroll && editScroll.clientHeight > 0, 'edit ScrollView must have a bounded viewport: ' + JSON.stringify(editScroll));
-    // 派单 86 ⑦：软键盘下可直接物理点击保存（顶部按钮不被键盘裁切，点击生效切回查看态）。
-    await goalPress('保存会话目标').click();
-    await goalSheet.page.waitForFunction(text => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === text), LONG_GOAL_TEXT);
-    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0, 'physical save under keyboard returns to view');
+    assert.equal(m.scrollMountCount, beforeKeyboard.scrollMountCount, 'keyboard rise must not remount ScrollView: ' + JSON.stringify(m));
+    assert.equal(m.scrollUnmountCount, beforeKeyboard.scrollUnmountCount, 'keyboard rise must not unmount ScrollView: ' + JSON.stringify(m));
+    // 缩减后的抽屉内：正文仍可滚到底、末尾哨兵严格可见，顶部按钮与底部元信息钉住不裁切。
+    await assertLongGoalScrollsToBottom(goalSheet.page, '[data-testid="session-goal-panel"]');
+    await assertGoalPinned(goalSheet.page);
+    // 软键盘下可直接物理点击暂停（顶部按钮不被键盘裁切，点击生效切「继续」）。
+    await goalPress('暂停目标模式').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'pause'));
+    await goalPress('继续目标模式').waitFor({ state: 'visible' });
+    await goalPress('继续目标模式').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.filter(c => c.action === 'resume').length >= 1);
     await goalSheet.page.evaluate(() => window.nativeSetSheetKeyboardHeight(0));
     assert.deepEqual(goalSheet.errors, []);
   });
@@ -1492,7 +1453,7 @@ try {
     assert.deepEqual(rpcSheet.errors, []);
   });
   await rpcSheet.page.close();
-  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch79 goal bottom-sheet dual-mode measure + full click chain, dispatch83 mobile scroll-to-bottom root fix N13-N16)`);
+  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch106a goal official-Markdown read-only panel + full click chain, dispatch83 mobile scroll-to-bottom root fix N13-N16)`);
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);
   throw error;

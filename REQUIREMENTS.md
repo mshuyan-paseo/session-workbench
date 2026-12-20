@@ -1,20 +1,20 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-20`
+- 最后更新：`2026-12-21`
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
 
 ### REQ-01：会话目标胶囊可见、可编辑、可删除
 - 状态：`active`
-- 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 2/§1 节；2026-12-20 用户实机反馈「当前目标胶囊没有看到编辑，暂停继续，删除等功能只能看到目标文字」，要求参考 Codex 做目标时的功能面板重做，`paseo-island/dispatch-74-sw-codex-panel-and-pause.md`；2026-12-20 用户实机反馈点击「编辑」白屏、「完成」与「删除」功能重复，`paseo-island/dispatch-79-sw-edit-fix-and-real-ui-e2e.md`）
-- 原始需求：会话处于目标模式时，输入框上方显示极简目标胶囊；点开能看到目标全文、状态、当前 Provider/模型与续跑次数；用户可以原地编辑目标（保存即更新胶囊，默认立即通知会话按新目标执行，也可关闭通知），也可以删除目标（二次确认防误触；删除即彻底退出目标模式，正在运行时同步通知 AI 终止循环）；删除/完成/取消/归档后胶囊立即隐藏；操作失败在面板内看到脱敏错误信息。派单 74 用户增补：面板必须提供编辑、暂停/继续、标记完成、删除的完整功能按钮（参考 Codex 目标功能面板，用本插件方式实现），长目标文本绝不可把操作按钮顶出弹层裁切边界。派单 79 用户修订：① 点击「编辑」绝不可白屏（移动端底抽屉静态测高下根容器 flex:1 塌陷根治）；② 「完成」与「删除」功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除「完成」按钮，仅保留编辑/暂停·继续/删除三正交按钮（Codex 目标命令只有 set/pause/resume/clear 四个正交操作，Paseo 0.22.1 app.asar 核实无单独「完成」命令）；服务端 complete RPC 与 AI session_goal_complete 工具保留向后兼容。派单 79 批注 2 修订：退出目标按钮统一改名为与 Codex 一致的「清除」（accessibilityLabel「清除会话目标」，红色危险态与 Trash2 保留；二次确认文案「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」；确认按钮「确认清除」/取消「取消清除」）；服务端 action delete 与历史 status deleted 不变保向后兼容。批注 1 修订：白屏已在手机端实证、电脑端尚未测过，要求桌面与移动两端全部操作与边界充分测试（空白禁用保存/返回不丢原目标/保存失败保留草稿/暂停继续切换与失败/清除确认链路/加载与错误态无塌陷/需求面板折叠展开关单清理）。
+- 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 2/§1 节；2026-12-20 用户实机反馈「当前目标胶囊没有看到编辑，暂停继续，删除等功能只能看到目标文字」，要求参考 Codex 做目标时的功能面板重做，`paseo-island/dispatch-74-sw-codex-panel-and-pause.md`；2026-12-20 用户实机反馈点击「编辑」白屏、「完成」与「删除」功能重复，`paseo-island/dispatch-79-sw-edit-fix-and-real-ui-e2e.md`；2026-12-21 用户确认 R36 目标面板官方 Markdown 渲染并移除面板编辑，`paseo-island/dispatch-106a-r36-sw-markdown.md`）
+- 原始需求：会话处于目标模式时，输入框上方显示极简目标胶囊；点开能看到目标全文、状态、当前 Provider/模型与续跑次数；用户可以原地编辑目标（保存即更新胶囊，默认立即通知会话按新目标执行，也可关闭通知），也可以删除目标（二次确认防误触；删除即彻底退出目标模式，正在运行时同步通知 AI 终止循环）；删除/完成/取消/归档后胶囊立即隐藏；操作失败在面板内看到脱敏错误信息。派单 74 用户增补：面板必须提供编辑、暂停/继续、标记完成、删除的完整功能按钮（参考 Codex 目标功能面板，用本插件方式实现），长目标文本绝不可把操作按钮顶出弹层裁切边界。派单 79 用户修订：① 点击「编辑」绝不可白屏（移动端底抽屉静态测高下根容器 flex:1 塌陷根治）；② 「完成」与「删除」功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除「完成」按钮，仅保留编辑/暂停·继续/删除三正交按钮（Codex 目标命令只有 set/pause/resume/clear 四个正交操作，Paseo 0.22.1 app.asar 核实无单独「完成」命令）；服务端 complete RPC 与 AI session_goal_complete 工具保留向后兼容。派单 79 批注 2 修订：退出目标按钮统一改名为与 Codex 一致的「清除」（accessibilityLabel「清除会话目标」，红色危险态与 Trash2 保留；二次确认文案「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」；确认按钮「确认清除」/取消「取消清除」）；服务端 action delete 与历史 status deleted 不变保向后兼容。批注 1 修订：白屏已在手机端实证、电脑端尚未测过，要求桌面与移动两端全部操作与边界充分测试（空白禁用保存/返回不丢原目标/保存失败保留草稿/暂停继续切换与失败/清除确认链路/加载与错误态无塌陷/需求面板折叠展开关单清理）。派单 106-A（R36，2026-12-21 用户确认，`paseo-island/dispatch-106a-r36-sw-markdown.md`）修订：① 目标面板查看态改经 Paseo 官方 `<Markdown>` 组件渲染 `goal.text`；② 彻底移除面板「编辑」按钮与原地编辑态，顶部仅保留「暂停/继续」与「清除」，后续修改目标直接在对话里让 AI 调整（或经 Command Center 全屏编辑屏）；③ Command Center `GoalEditScreen`/`GoalEditor`/`useGoalEditorState`（含 SW-1 baseText 防丢草稿）与服务端 `goalControlRpc` `update` 动作完整保留（协议向后兼容）；④ `shared/goal/prompt.ts` 唯一权威常量 `GOAL_MARKDOWN_FORMAT_RULE` 统一接入启动提示、权威规则 6 更新指引与 `session_goal_start`/`session_goal_update` 工具描述（极简 Markdown 排版，零裸 /goal）。
 - 验收场景与真实宿主契约：
   1. 真实宿主中目标持久化于 `agent.metadata["session-workbench-goal"]`，客户端经官方 `useAgent` 原生响应式读取，宿主写入广播后 PC/移动端胶囊同步更新，守护进程重启水合后自动恢复；编辑经 RPC 串行事务 `revision+1`，默认通知经 `paseo.agents.ref().send` 携带唯一 `messageId`（`session-workbench:goal-update:<agentId>:<rev>:<nonce>`）与 `activeTurnBehavior: "steer"`；新建目标（set）同样透传界面默认勾选的通知开关，`notify: true` 时按派单 67 语义收口：新建发唯一 `messageId`（`session-workbench:goal-set:<agentId>:<rev>:<nonce>`）启动通知，替换已有生效目标发变更通知（`goal-update`），缺省/false 仅保存，发送失败按「目标已保存，但通知发送失败」明确报错。
      目标创建入口自派单 63 起含面板/Command Center set 与 AI 经确定性边界核实的 `session_goal_start` 自启（REQ-18）；面板 set/update/delete 行为不变，AI 自启额外携带 `origin/rationale/triggerMessageId` 来源字段（旧文档按 user 处理）。
   2. 清除（面板按钮名，批注 2；RPC 仍为 `action: "delete"`）时若会话 `status === "running"`，同步发送唯一 `messageId` 的退出指令（含 `<!-- GOAL_CANCELLED -->` 指引）；空闲清除不发指令；任何待发续跑定时器被取消；面板写操作有互斥锁，失败展示脱敏错误不吞异常。
-  3. 派单 79 / 83 面板结构（根治编辑白屏 + 三正交按钮 + 批注 2 改名「清除」+ 派单 83 根治移动端下滑反弹无法滚到底部，对齐 Codex 与宿主 `MenuSurface` `maxHeight: 440, overflow: hidden` / 底抽屉 80% 屏高裁切边界）：外层容器按 Paseo v0.22.1 官方原始画布弹层双态契约（`popover.tsx:64-67`、`menu-surface.tsx MenuSheetCanvasBody`、`menu-sheet-layout.ts resolveSheetCanvasScrollContentHeight`、`bottom-sheet-scope.tsx getScrollStyleSizing`）——有 `goal`（查看/确认清除/编辑三态均挂载纵向 `ScrollView`）时 `flex: 1, minHeight: 0`，由宿主明确高度约束、弹性滚动器 `flexible=true` 可滚到底；`!goal`（加载/错误态，无 `ScrollView`）时 `flexShrink: 1, minHeight: 0`，绝不使用 `flex: 1`（静态自动测高 `rawStaticMeasure { flexShrink: 0 } + rawSheetBodyClipped { flexShrink: 1, minHeight: 0, overflow: hidden }` 无确定高度，Yoga 下 `flex: 1` 即 `flexBasis: 0` 塌陷为 0px 白屏）；无硬编码 `maxHeight`。派单 83 根治：旧 `flexGrow: 0` 滚动器在短目标动态贴合后锁入 `intrinsicScrollHeight`（`bodyTruncated`），更新为长目标时宿主切 `rawStaticMeasure` 无界测高、`scrollLayoutHeight===scrollContentHeight`（可滚余量 0）、外层 80% 屏高 `overflow: hidden` 裁切 → iOS 仅弹性回弹无法滚到底；改 `flex: 1` 后 `intrinsicScrollHeight=false`、`flexible=true`，长目标在正文区内滚动到底。查看态：顶部固定操作区（`flexShrink: 0`）承载状态/进度行（执行状态含停止原因 + 已续跑 n/30）与三正交按钮——编辑（`Icon Pencil`）、暂停/继续互斥主控（`Pause`/`Play`：`paused` 或 `stalled` 显示「继续」调 `resume`，否则显示「暂停」调 `pause`）、清除（`Trash2` 红色危险态，accessibilityLabel「清除会话目标」；二次确认在顶部操作区原地展示，文案「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」，确认按钮「确认清除」accessibilityLabel「确认清除会话目标」、取消「取消清除」）；错误提示位固定在操作区下方、`ScrollView` 上方；中间可滚动正文（`ScrollView flex: 1, minHeight: 0` + `contentContainerStyle={{ paddingBottom: 4 }}`，无固定 maxHeight，由宿主 440px / 80% 屏高统一约束）仅承载目标全文（派单 91：滚动正文区仅承载目标全文，不展示 AI 来源与修订历史，2026-12-20 用户明确精简；来源/理由/历史仅服务端 metadata 留痕供审计）；底部紧凑元信息行（状态 · Provider · 模型，`flexShrink: 0`）。2000/8000 字长目标操作按钮在组件树中严格位于 `ScrollView` 之前、永不被裁切。编辑态（派单 86 原地就地编辑，整张面板三段骨架不动）：查看/确认清除/编辑三态始终渲染同一棵三段骨架——顶部固定区（`testID goal-panel-header`，`flexShrink: 0`：第一行状态/进度行原位保留 + 第二行同一排按钮槽统一 `minHeight compact?36:28`、`flexDirection row / flexWrap wrap / alignItems center / gap`）→ 中间同一个 `ScrollView` 实例（`testID goal-panel-scroll`，`flex: 1, minHeight: 0`，`keyboardShouldPersistTaps="handled"`，切态零卸载/零重挂载 `hasScrollView` 恒 true）→ 底部元信息行（`testID goal-panel-meta`，`flexShrink: 0`，三态原位保留）。编辑态仅把按钮槽原地切换为「保存」（主色填充 `c.accent`+`c.accentForeground`、`Icon Check`、accessibilityLabel「保存会话目标」、保存中显示「保存中…」、空白/纯空白草稿或 busy 禁用 `disabled={busy || !draft.trim()}`）+「取消」（复用 `ActionButton` 与查看态同尺寸描边、accessibilityLabel「取消编辑会话目标」、不发 update RPC 恢复查看态原目标完整保留）+ 同排轻量「保存后通知」开关（`accessibilityRole switch`、accessibilityLabel「保存后立即通知会话按新目标执行」、`accessibilityState={{ checked: notify }}`、`Icon CheckSquare/Square`、默认 true 可切换、不单独占整行窄屏/大字号安全换行）；中间正文原地替换为多行 `TextInput`（accessibilityLabel「会话目标全文」）：原生端 `Platform.OS!=='web'` `scrollEnabled={false}`、无硬 `maxHeight`、`minHeight 120` 由 `BottomSheetTextInput`(UITextView) 按多行文本自然撑高（短目标紧凑贴合、8000 字长目标自然展开不缩扁）、滚动全部交由外层唯一 `ScrollView` 零嵌套滚动冲突，`contentContainerStyle` 绝不设 `flexGrow: 1`（防短目标误拉满 80% 屏高）；桌面 Web 端 `flex: 1, minHeight 160` 填满 440px 弹层扣除固定头尾后的中间区并在需要时顺畅滚动、编辑态 `contentContainerStyle flexGrow: 1`。移除多余「编辑会话目标」内部标题（宿主底抽屉已有「会话目标」标题）与仅供面板用的 `GoalPanelEditor` 包装，面板直接复用 `useGoalEditorState`（进入编辑以最新 `goal.text` 重置草稿、`notify=true`、清空旧错误，保存成功切回查看态）；查看态与编辑态共用同一个顶部 `accessibilityRole alert` 错误位，保存/暂停/清除失败统一脱敏展示，保存失败保持 `mode==="edit"` 且草稿不丢。空白/纯空白输入禁用保存；编辑改字点「取消」不保存、原目标完整保留；保存 RPC 失败脱敏报错且保留用户草稿不丢；面板编辑态与全屏 `GoalEditScreen` 共用同一编辑器状态 hook，零重复逻辑，全屏 `GoalEditor`/`GoalEditScreen` 原有功能与测试零回归。「完成」按钮移除（与「清除」功能重复，Codex 四正交操作 set/pause/resume/clear 无单独完成命令）；服务端 `goalControlRpc` `complete` 动作、`action: "delete"` 与历史 `status: "deleted"`、AI `session_goal_complete` 工具（含 R24 未闭需求守卫）保留，协议与旧数据向后兼容。批注 1：以上全部操作与边界（含暂停/继续连续切换与 RPC 失败脱敏不崩、加载态与清除失败错误态桌面/移动双端无塌陷且错误与关闭按钮可见）在桌面 AnchoredSurface 与移动 BottomSheetScope 双测高真实浏览器 E2E 中完整覆盖。
+  3. 派单 79 / 83 / 106-A 面板结构（派单 79 根治编辑白屏 + 批注 2 改名「清除」+ 派单 83 根治移动端下滑反弹无法滚到底部 + 派单 106-A 官方 Markdown 渲染并移除面板编辑，对齐 Codex 与宿主 `MenuSurface` `maxHeight: 440, overflow: hidden` / 底抽屉 80% 屏高裁切边界）：外层容器按 Paseo v0.22.1 官方原始画布弹层双态契约（`popover.tsx:64-67`、`menu-surface.tsx MenuSheetCanvasBody`、`menu-sheet-layout.ts resolveSheetCanvasScrollContentHeight`、`bottom-sheet-scope.tsx getScrollStyleSizing`）——有 `goal`（查看/确认清除双态均挂载纵向 `ScrollView`）时 `flex: 1, minHeight: 0`，由宿主明确高度约束、弹性滚动器 `flexible=true` 可滚到底；`!goal`（加载/错误态，无 `ScrollView`）时 `flexShrink: 1, minHeight: 0`，绝不使用 `flex: 1`（静态自动测高 `rawStaticMeasure { flexShrink: 0 } + rawSheetBodyClipped { flexShrink: 1, minHeight: 0, overflow: hidden }` 无确定高度，Yoga 下 `flex: 1` 即 `flexBasis: 0` 塌陷为 0px 白屏）；无硬编码 `maxHeight`。派单 83 根治：旧 `flexGrow: 0` 滚动器在短目标动态贴合后锁入 `intrinsicScrollHeight`（`bodyTruncated`），更新为长目标时宿主切 `rawStaticMeasure` 无界测高、`scrollLayoutHeight===scrollContentHeight`（可滚余量 0）、外层 80% 屏高 `overflow: hidden` 裁切 → iOS 仅弹性回弹无法滚到底；改 `flex: 1` 后 `intrinsicScrollHeight=false`、`flexible=true`，长目标在正文区内滚动到底。查看态（派单 106-A 起面板只读）：顶部固定操作区（`flexShrink: 0`）承载状态/进度行（执行状态含停止原因 + 已续跑 n/30）与两正交按钮——暂停/继续互斥主控（`Pause`/`Play`：`paused` 或 `stalled` 显示「继续」调 `resume`，否则显示「暂停」调 `pause`）、清除（`Trash2` 红色危险态，accessibilityLabel「清除会话目标」；二次确认在顶部操作区原地展示，文案「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」，确认按钮「确认清除」accessibilityLabel「确认清除会话目标」、取消「取消清除」）；「编辑」按钮与原地编辑态彻底移除（修改目标直接在对话里让 AI 经 `session_goal_update` 调整，或经 Command Center 全屏编辑屏），面板任何状态零 `TextInput`、零保存按钮、零通知开关；错误提示位固定在操作区下方、`ScrollView` 上方；中间可滚动正文（`ScrollView flex: 1, minHeight: 0` + `contentContainerStyle={{ paddingBottom: 4 }}`，绝不设 `flexGrow: 1`，无固定 maxHeight，由宿主 440px / 80% 屏高统一约束）经官方 `<Markdown>`（`@getpaseo/plugin/client/ui`，`MarkdownProps = { children: string }`）渲染 `goal.text`，`###` 小标题/`- ` 列表项/`**加粗**` 块级排版由宿主主题/选区/链接行为承载（派单 91 精简不变：滚动正文区仅承载目标全文，不展示 AI 来源与修订历史；来源/理由/历史仅服务端 metadata 留痕供审计）；底部紧凑元信息行（状态 · Provider · 模型，`flexShrink: 0`）。2000/8000 字长目标（含 8000 字长 Markdown）操作按钮在组件树中严格位于 `ScrollView` 之前、永不被裁切。查看/确认清除双态骨架（派单 106-A：面板编辑退役，派单 86 原地就地编辑历史仅保留于全屏编辑器）：双态始终渲染同一棵三段骨架——顶部固定区（`testID goal-panel-header`，`flexShrink: 0`：第一行状态/进度行原位保留 + 第二行同一排按钮槽统一 `minHeight compact?36:28`、`flexDirection row / flexWrap wrap / alignItems center / gap`）→ 中间同一个 `ScrollView` 实例（`testID goal-panel-scroll`，`flex: 1, minHeight: 0`，`keyboardShouldPersistTaps="handled"`，切态零卸载/零重挂载 `hasScrollView` 恒 true，`contentContainerStyle` 仅 `paddingBottom: 4`、双端绝不设 `flexGrow: 1`）→ 底部元信息行（`testID goal-panel-meta`，`flexShrink: 0`，双态原位保留）。确认清除态仅把按钮槽原地切换为「确认清除/取消清除」，官方 Markdown 正文保持挂载；顶部 `accessibilityRole alert` 错误位统一脱敏展示暂停/继续/清除失败。面板任何状态零 `TextInput`、零保存按钮、零通知开关（反向锁定测试）；远程 revision 更新经宿主广播即时刷新 Markdown 正文，只读面板绝不发送 update RPC。全屏 `GoalEditScreen`/`GoalEditor`/`useGoalEditorState`（含 SW-1 baseText 防丢草稿、通知开关默认开启、空白/纯空白禁用保存、保存失败脱敏报错且草稿不丢）完整保留零回归；仅供面板 enterEdit 使用的 `reset` 入口随面板编辑退役一并移除，hook 其余契约零改动。「完成」按钮移除（与「清除」功能重复，Codex 四正交操作 set/pause/resume/clear 无单独完成命令）；服务端 `goalControlRpc` `complete` 动作、`action: "delete"` 与历史 `status: "deleted"`、AI `session_goal_complete` 工具（含 R24 未闭需求守卫）保留，协议与旧数据向后兼容。批注 1：以上全部操作与边界（含暂停/继续连续切换与 RPC 失败脱敏不崩、加载态与清除失败错误态桌面/移动双端无塌陷且错误与关闭按钮可见）在桌面 AnchoredSurface 与移动 BottomSheetScope 双测高真实浏览器 E2E 中完整覆盖。
   4. 派单 74 暂停/完成通知（服务端行为保留，派单 79 后面板不再暴露「完成」按钮，complete 仅经 AI 工具/RPC 调用）：`pause` 仅生效目标可暂停（事务内新鲜读核实，无生效目标直白中文拒绝），写 `loop stalled/user_paused` 并立即取消全部定时器与确认标志；实时快照 `running` 时同步发 `buildGoalPauseMessage()`（`goal-pause` 唯一 messageId，ref=revision），发送失败统一脱敏报错「目标已暂停，但暂停通知发送失败：…」。`complete` 关闭目标清空 loop 后，实时 `running` 时同步发 `buildGoalCompleteNoticeMessage()`（`goal-complete-exit`），发送失败脱敏报错「目标已标记完成，但结束通知发送失败：…」（与 delete 同型）；空闲均不发通知。全部新增文案零裸 /goal。
   5. 派单 100-C SW-1（audit-98-g2 建议修复根治）：Command Center「设置会话目标」打开的全屏编辑屏 `GoalEditScreen` 防丢草稿——仅按 `agentId` 键控（移除 `revision` remount 键）；远程 revision 更新（AI `session_goal_update` 或另一端编辑）到达时：① 草稿未修改（`draft === baseText`）静默同步最新正文并更新基线；② 已有未保存改动（`draft !== baseText`）保留用户草稿不丢弃，并显示温和中文提示「目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。」；本地保存成功后以保存正文刷新基线并清空提示。提示仅在全屏编辑器（`GoalEditorFields`）渲染；面板原地编辑（`GoalPanel`）布局与三态共用骨架零回归。
 - 验证级别：`auto`
@@ -34,27 +34,33 @@
   - `tests/goal/pause.test.ts` :: `complete 结束通知发送失败：目标已标记完成，统一脱敏报错`
   - `tests/goal/prompt.test.ts` :: `派单 74：暂停/完成通知语义明确（暂停停续跑、完成停循环）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单79：2000 字超长目标操作栏置顶`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单79：面板仅 3 个正交按钮`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单86：编辑态三段骨架原地切换`
-  - `tests/browser.mjs` :: `派单79 G1: 目标面板顶部操作栏仅 3 个正交按钮`
-  - `tests/browser.mjs` :: `派单79 G3: 点击「编辑」`
-  - `tests/browser.mjs` :: `派单79 G4: 修改目标并保存`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：GoalPanel 查看态经官方 Markdown 渲染`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：含 ###/- /** 的 Markdown 目标原样传入官方 Markdown`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板只读反向锁定`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板仅 2 个正交按钮`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：查看/确认清除双态三段骨架`
+  - `tests/browser.mjs` :: `派单106-A G1: 目标面板顶部操作栏仅 2 个正交按钮`
+  - `tests/browser.mjs` :: `派单106-A G3: 查看态经官方 Markdown 块级渲染`
+  - `tests/browser.mjs` :: `派单106-A G4: 面板只读`
+  - `tests/browser.mjs` :: `派单106-A G5: 确认清除态骨架`
   - `tests/browser.mjs` :: `派单79 G6: 暂停→RPC pause`
   - `tests/browser.mjs` :: `派单79 G7: 清除→原地二次确认`
   - `tests/browser.mjs` :: `派单79 G8: 8000 字长目标`
-  - `tests/native-ui.mjs` :: `派单79 N1: 查看→编辑 ScrollView 持续挂载`
-  - `tests/native-ui.mjs` :: `派单79 N2: 编辑保存`
+  - `tests/native-ui.mjs` :: `派单106-A N1: 查看态官方 Markdown 渲染`
+  - `tests/native-ui.mjs` :: `派单106-A N2: 短 Markdown 目标`
+  - `tests/native-ui.mjs` :: `派单106-A N3: 确认清除态`
   - `tests/native-ui.mjs` :: `派单79 N5: 清除二次确认`
   - `tests/native-ui.mjs` :: `派单79 N6: !goal 加载态`
   - `tests/native-ui.mjs` :: `派单79 N7: 清除失败`
   - `tests/native-ui.mjs` :: `派单79 N8: goal 已空但退出发送失败`
   - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
   - `tests/native-ui.mjs` :: `派单83 N14: 长目标四条路径`
-  - `tests/native-ui.mjs` :: `派单83 N15: 编辑态 + 软键盘 300px`
+  - `tests/native-ui.mjs` :: `派单106-A N15: 长 Markdown 目标 + 软键盘 300px`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单83：!goal 加载态/错误态根容器 flexShrink:1/minHeight:0`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单100-C SW-1: 全屏编辑屏远程 revision+1`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单100-C SW-1: 全屏编辑屏仅按 agentId 键控`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单100-C SW-1: 面板原地编辑零回归`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A SW-1: 面板只读零回归`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：全屏编辑屏关闭通知开关后保存 notify:false`
   - `tests/browser.mjs` :: `派单100-C G16: 全屏编辑屏远程 revision+1`
   - `tests/native-ui.mjs` :: `派单100-C N20: 全屏编辑屏远程 revision+1`
 
@@ -137,6 +143,7 @@
   1. 仅交互根会话注入（后台、非交互、含 `paseo.parent-agent-id` 标签的子会话排除）；交互式根会话无论当前是否已有生效目标，始终注入全部 4 个目标工具 `session_goal_start` / `session_goal_update` / `session_goal_complete` / `session_goal_cancel`（派单 73-A：真实宿主仅在进程打开时触发一次 `agent.open.before`，中途经 /goal、面板、Command Center 或 session_goal_start 激活的目标必须能在同会话生命周期内用同一批工具实例更新/关闭），各工具遵守 `disabledTools`；无生效目标时仅注入简短提示（含目标启动后可用的管理工具/标记指引），目标生效时另注入完整权威规则；按 `capabilities` 条件注入：`tools === false` 不附工具、`appendSystemPrompt === false` 不注入规则；规则文本始终包含标记回退输出方式。
   2. `session_goal_complete` / `session_goal_cancel` 工具 execute 经引擎 `closeVerified` 确定性守卫（派单 73-A，与 startVerified/updateVerified 同型）：插件未停止 → 仅交互式根会话 → 事务内新鲜读核实 goalVisible，无生效目标 fail-closed 返回「本会话当前没有生效目标，无需关闭」（零写入、绝不覆盖历史文档），存在生效目标时关闭目标并清空 loop（取消定时器、清理 confirmPending/confirmIdleScan）；失败返回脱敏结构化错误。`session_goal_start` 成功返回的 message 同步告知：后续如需调整可调 `session_goal_update`，全部完成并经实测验证后可调 `session_goal_complete` 或输出 `<!-- GOAL_COMPLETE -->` 退出。面板/RPC 的 control complete/cancel 行为保持不变；`session_goal_start` 的确定性边界见 REQ-18，`session_goal_update` 见 REQ-20；Command Center 项打开目标设置屏，经 `session-workbench.goal.control` RPC 创建/编辑。（派单 77 R24 修订：`session_goal_complete` 增加未闭需求前置守卫——接入需求回调且仍有未关闭需求时默认 fail-closed 拒绝（零写入、目标保持生效、返回 id/status/title/doneWhen 精简列表），传 `allowOpenRequirements: true` 且附非空 `openRequirementsReason` 才放行并返回留痕摘要；`session_goal_cancel` 与面板手动完成不受守卫影响，详见 REQ-22。）
   3. 派单 73-A 自包含退出契约：`buildGoalStartMessage` / `buildGoalUpdateMessage` / `buildGoalRelayMessage` / `buildGoalContinuationMessage` 四条结构化消息全部明确携带「目标全部完成并经实测验证后，调用 `session_goal_complete` 工具或在回复中输出 `<!-- GOAL_COMPLETE -->`；中途需调整目标请调用 `session_goal_update`；若用户已取消/删除目标，请立即停止并调用 `session_goal_cancel` 或输出 `<!-- GOAL_CANCELLED -->`」，不依赖系统提示注入时机；严格维持零裸 /goal 字样。
+  4. 派单 106-A（R36）极简 Markdown 排版规范：`shared/goal/prompt.ts` 导出唯一权威常量 `GOAL_MARKDOWN_FORMAT_RULE`（`###` 小标题划分核心板块、`- ` 短列表项、少量 `**加粗**` 突出关键词、板块间空行、每条精炼置顶；禁宽表格/大段代码块/冗长日志/内部哈希，兼顾桌面弹层与手机抽屉可读性），统一接入 `buildGoalStartHint()`、`buildGoalModePrompt()` 规则 6 更新指引与 `session_goal_start`/`session_goal_update` 工具描述——四处逐字共用同一规范文本（禁止各写一份），全部零裸 /goal；目标面板查看态经官方 `<Markdown>` 渲染该排版正文。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `open.before 注入权威规则与启动/更新/完成/取消工具`
@@ -151,9 +158,12 @@
   - `tests/goal/mid-session.test.ts` :: `忠实单次 open.before 生命周期：中途 start → 续跑自包含 → 同一工具实例 update/complete → 后续 0 续跑（派单 73-A）`
   - `tests/goal/mid-session.test.ts` :: `capabilities.tools=false：凭续跑消息的 <!-- GOAL_COMPLETE --> 标记关闭目标（派单 73-A）`
   - `tests/goal/prompt.test.ts` :: `派单 73-A：启动/变更/接力/续跑四条消息自包含退出契约（更新/完成/取消工具与标记）`
+  - `tests/goal/prompt.test.ts` :: `派单106-A：极简 Markdown 排版规范统一接入启动提示与权威规则更新指引`
+  - `tests/goal/markdown-format.test.ts` :: `派单106-A：session_goal_start / session_goal_update 工具描述接入极简 Markdown 排版规范`
+  - `tests/goal/markdown-format.test.ts` :: `派单106-A：四处接入点共用同一权威排版规范文本`
   - `tests/goal/r24-linkage.test.ts` :: `R24 完成守卫：有未关需求默认拒绝（零写入、目标保持生效、返回待处理精简列表）`
   - `tests/goal/r24-linkage.test.ts` :: `R24 完成守卫：无未关需求直接放行；面板手动完成与 session_goal_cancel 畅通无阻`
-  - `tests/browser.mjs` :: `派单79 G4: 修改目标并保存`
+  - `tests/browser.mjs` :: `派单106-A G4: 面板只读`
 
 ### REQ-06：需求清单工具与提示词（继承 requirement-checklist）
 - 状态：`active`
@@ -324,7 +334,7 @@
   - `tests/ui-structure/annotations.structure.test.tsx` :: `编辑弹窗：保存失败错误经统一脱敏——无明文秘密、弹窗保留（R2-G5-03）`
   - `tests/annotations/sessions.test.ts` :: `subscription close and load failures surface sanitized errors (R2-G5-03)`
   - `tests/requirements/upsert.test.ts` :: `存储异常时工具错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）`
-  - `tests/browser.mjs` :: `派单79 G11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢`
+  - `tests/browser.mjs` :: `派单106-A G11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢`
   - `tests/browser.mjs` :: `a failed host write shows the error and leaves the stored drafts unchanged`
   - `tests/browser.mjs` :: `CA-B1: a failed copy rides the official useToast bridge, never a self-drawn toast`
 
@@ -383,21 +393,21 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §2：store 更新经 useSyncExternalStore 触发重渲染`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊文案随实时执行状态变化`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 清除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单79批注：编辑态空白/纯空白输入禁用「保存目标」`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单79批注：编辑改字后点「取消」不保存`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A批注：全屏编辑屏空白/纯空白输入禁用「保存目标」`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板只读反向锁定`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单79批注：暂停 RPC 失败脱敏报错不崩`
-  - `tests/browser.mjs` :: `派单79 G9: 编辑态空白/纯空白输入禁用「保存目标」`
-  - `tests/browser.mjs` :: `派单79 G10: 编辑改字后点「取消」不保存`
-  - `tests/browser.mjs` :: `派单79 G11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢`
+  - `tests/browser.mjs` :: `派单106-A G9: 全屏编辑屏空白/纯空白输入禁用「保存目标」`
+  - `tests/browser.mjs` :: `派单106-A G10: 面板只读反向锁定`
+  - `tests/browser.mjs` :: `派单106-A G11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢`
   - `tests/browser.mjs` :: `派单79 G12: 暂停/继续连续切换`
   - `tests/browser.mjs` :: `派单79 G13: 加载态与清除失败错误态桌面边界内完整可见`
-  - `tests/native-ui.mjs` :: `派单79 批注 N9: 编辑态空白/纯空白输入禁用「保存目标」`
-  - `tests/native-ui.mjs` :: `派单79 批注 N10: 编辑改字后点「取消」不保存`
-  - `tests/native-ui.mjs` :: `派单79 批注 N11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢`
+  - `tests/native-ui.mjs` :: `派单106-A N9: 面板只读反向锁定`
+  - `tests/native-ui.mjs` :: `派单106-A N10: 远程 revision+1 广播`
+  - `tests/native-ui.mjs` :: `派单106-A N11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢`
   - `tests/native-ui.mjs` :: `派单79 批注 N12: 暂停/继续连续切换`
   - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
   - `tests/native-ui.mjs` :: `派单83 N14: 长目标四条路径`
-  - `tests/native-ui.mjs` :: `派单83 N15: 编辑态 + 软键盘 300px`
+  - `tests/native-ui.mjs` :: `派单106-A N15: 长 Markdown 目标 + 软键盘 300px`
   - `tests/goal/runtime.test.ts` :: `deriveGoalRuntime paused：user_paused 即使实时 running 也返回 paused（派单 74）`
   - `tests/goal/runtime.test.ts` :: `派单 74：paused 状态文案与 user_paused 原因文案`
   - `tests/goal/pause.test.ts` :: `暂停期间 turn.before / turn.after(completed) 保持 user_paused 零覆写零续跑`
@@ -525,7 +535,7 @@
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配`
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：用户目标文本原样透传（不改用户自己写的内容）`
   - `tests/goal/prompt.test.ts` :: `续跑与接力提示包含自检验收纪律（逐条对照成功标准、禁止凭记忆宣称完成）`
-  - `tests/browser.mjs` :: `派单79 G3: 点击「编辑」`
+  - `tests/browser.mjs` :: `派单106-A G3: 查看态经官方 Markdown 块级渲染`
 
 ### REQ-22：需求清单子系统根治改造——精简回显、完成判据、停滞预警与目标联动（派单 77 / R24）
 - 状态：`active`
@@ -575,6 +585,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`：派单 106-A（R36，用户确认目标面板官方 Markdown 渲染并移除面板编辑；基线 dev `b6035110` / v0.1.12，仅推 dev 不发版）：① `GoalPanel` 查看态滚动区改经官方 `<Markdown>`（`@getpaseo/plugin/client/ui`，`MarkdownProps = { children: string }`）渲染 `goal.text`；② 彻底移除面板「编辑」按钮、`mode==="edit"` 分支、`enterEdit`/`cancelEdit`、面板内 `useGoalEditorState` 调用与编辑态错误分支，`mode` 简化为 `"view" | "confirm-delete"`，顶部仅暂停/继续 + 清除，清理 `Platform` 等不再使用的导入；③ 双态测高契约完整保留（有 goal `flex:1/minHeight:0`、`contentContainerStyle` 仅 `paddingBottom:4` 绝不 `flexGrow:1`；!goal `flexShrink:1/minHeight:0`）；④ Command Center `GoalEditScreen`/`GoalEditor`/`useGoalEditorState`（含 SW-1 baseText 防丢草稿）与服务端 `goalControlRpc` `update`/`complete` 动作零回归（仅移除面板专用 `reset` 入口）；⑤ `shared/goal/prompt.ts` 新增唯一权威常量 `GOAL_MARKDOWN_FORMAT_RULE` 并统一接入 `buildGoalStartHint()`、`buildGoalModePrompt()` 规则 6 与 `session_goal_start`/`session_goal_update` 工具描述（零裸 /goal）。测试同步升级：结构测试改官方 Markdown/只读反向锁定/双态骨架契约，面板编辑边界用例迁移至全屏编辑屏（G9/G11/N11），新增 `tests/goal/markdown-format.test.ts` 与 `tests/shared/markdown-blocks.jsx` 块级渲染替身（浏览器/原生共用，纯文本逐字保真）；`tests/native-ui.mjs` Markdown 替身升级块级渲染时完整保留 chat-annotations 私有选区 `attach` 钩子与 `data-markdown="true"` 包装（选区用例红绿两态均零回归）。先红后绿：未改生产源码基线上单测 3 红、结构 7 红、browser G1 红、native N1 红（`artifacts/wave5/r36-sw/red-baseline.txt`）；根治后全门禁绿 + verify:ui 5 连跑。REQ-01/05/17/21 同步修订并绑定新测试。
 - `2026-12-20`：派单 100-C（R31，audit-98-g2 SW-1 建议修复 + SW-2 可选优化根治 + L-5 旧宿主兼容精简；基线 dev `db46998` / v0.1.11，仅推 dev 不发版）：① SW-1 全屏目标编辑屏防丢草稿——GoalEditScreen 移除 revision remount 键（仅按 agentId 键控），useGoalEditorState 新增 baseText 权威基线追踪：远程 revision 更新时未修改草稿（draft === baseText）静默同步最新正文、已修改草稿保留不丢弃并显示温和提示「目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。」，本地保存成功后以保存正文刷新基线/草稿并清空提示；提示仅 GoalEditorFields 渲染，面板原地编辑三态共用骨架零回归。② SW-2 Web 批注高亮 renderMarks 每帧每 pane 只建一次 messageId→元素索引，批注循环改 O(1) 查表（O(消息+批注)），锚点/rowId/排除列表语义不变。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1），移除三处 <0.22.0 旧宿主降级分支（index.server.ts workspace.archive.before try/catch、index.client.tsx addSlashCommand 缺失守卫、同类横扫发现的 server/annotations/index.ts createAnnotationsServer try/catch），对应三处单测改为 fail-fast 契约（宿主拒绝底线内必然支持的 API 时加载即失败）；旧账本/旧格式数据迁移与兼容代码零改动。先红后绿：旧 db46998 代码上新结构用例红（草稿被远程修订重置为最新正文）、browser G16 / native N20 红（温和提示永不出现），证据 artifacts/optimize-check-97/fix-100c-sw-ag-dsh/；根治后全门禁绿 + verify:ui 5 连跑 0 失败。REQ-01/09/12/16/21 同步修订并绑定新测试。
 - `2026-12-20`：派单 91（R30，用户明确精简目标面板查看态；基线 dev `44facc4` / v0.1.10，仅推 dev 不发版）：目标面板滚动区（查看态）仅展示目标正文 `goal.text`，彻底移除「目标来源（AI 根据你的消息启动 · 理由）」与「修订历史（最近 N 条）」渲染块；服务端持久化契约零改动——`agent.metadata["session-workbench-goal"]` 仍完整记录 `origin/rationale/triggerMessageId/history`（最近 20 条）供审计，GoalPill 胶囊「AI 根据你的消息启动」提示保留，顶部固定区（goal-panel-header）、原地编辑态、底部元信息（goal-panel-meta）与双态测高契约原位不动。REQ-01 验收场景 3、REQ-18 验收场景 4、REQ-20 验收场景 2 按新需求改写，REQ-18/REQ-20 结构绑定同步至反向锁定测试（origin ai + rationale + 多条 history 齐全时滚动区仅 goal.text，整个面板零渲染来源/理由/修订历史/changeNote/历史正文）；browser G8 / native N13/N14 底部哨兵移至 8000 字 goal.text 正文末尾（DOM Range 精确量取哨兵字形矩形，滚到底仍严格落在可见边界内），metadata 仍种入 origin ai + rationale + 3 条 history 并锁定零渲染；G4/N2 增补保存后新正文恰现一次、仅存于 history 的旧正文零渲染、metadata history 忠实递增断言（G14/G15/R6 与 N17/N18/N19 服务端替身契约回归不变）。先红后绿：旧 44facc4 未改 goal-panel.tsx 上更新后测试红基线实测在案（结构 2/70 红、browser G4 红、native N2 红，artifacts/goal-zero/fix-91/red-baseline.txt）；根治后全套门禁全绿（typecheck 0 错、单测 300/300、vitest 196/196、UI 结构 70/70、verify:ui 5 连跑 0 失败 browser 52/native 33、build:check、check-host-compile --managed-install、check-requirements/check-docs/check-log-sanitize 全 PASS），git diff 44facc4 -- server/ shared/ index.server.ts 为空。
 - `2026-12-20`：派单 89-B（R3-G4-01 根治，仅测试替身与文档，零生产运行时代码改动）：两套 UI E2E 的目标/需求控制 RPC 替身（`tests/browser-host.jsx` hostGoalRpc/hostRequirementRpc、`tests/native-ui.mjs` nativeGoalRpc/nativeRequirementRpc）严格对齐真实服务端契约——set 替换重置续跑计数/历史/loop/来源并保留 createdAt/revision（engine.ts:517-557）、update 历史末条写新正文/changeNote trim 回退默认/复活非生效文档/上限 20/无文档拒绝（engine.ts:324-351）、需求 set_status 无文档与已归档拒绝/未知编号列有效编号/同状态幂等/写固定 latestNote（service.ts:106-132），clear_closed 对齐 service.ts:88-98。新增 RPC 直调契约回归 browser G14/G15/R6 与 native N17/N18/N19（与生产 useRpc 同一替身入口），先红后绿（旧替身 G14/N17 continuationCount actual 7≠0 红基线、既有 47+30 断言全过；根治后全绿）；G4/N2 四处保存后正文断言同步为 exact 精确匹配（替身历史忠实写新正文后正文与历史同含新文本，语义不变、定位更严、非削弱）。全套门禁全绿（typecheck/单测 300/vitest 196/UI 结构 70/verify:ui 5 连跑 browser 52 native 33/build:check/managed-install/三门禁），git diff 生产目录为空。需求条目与既有绑定不变（无需求语义变更）；证据见 artifacts/goal-zero/fix-89B/report.md。

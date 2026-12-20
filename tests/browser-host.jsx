@@ -4,6 +4,8 @@ import { AnnotationStore } from './shared/store.ts';
 import { scopeKey } from './shared/model.ts';
 // 派单 79：需求视图派生复用服务端/客户端共用的权威纯函数（仅类型导入 contracts，无运行时循环）。
 import { requirementViewOf } from './shared/requirements.ts';
+// 派单 106-A：官方 <Markdown> 块级渲染替身（与原生 E2E 共用同一模块，纯文本逐字保真）。
+import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
@@ -154,7 +156,9 @@ export const Pressable = ({ children, style, onPress, disabled, accessibilityLab
 );
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
 export const Icon = ({ name }) => <span data-icon={name} />;
-export const Markdown = ({ children }) => <div data-markdown="true">{children}</div>;
+// 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
+// data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
+export const Markdown = ({ children }) => <div data-markdown="true">{renderMarkdownBlocks(children)}</div>;
 // RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
 // 派单 83：忠实 contentContainerStyle（内容容器包裹，承载 paddingBottom 等），与原生替身一致。
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (

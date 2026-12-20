@@ -87,3 +87,22 @@ test("派单 74：暂停/完成通知语义明确（暂停停续跑、完成停�
   assert.ok(complete.includes("停止目标循环"), "完成通知必须要求停止目标循环");
   assert.ok(!BARE_GOAL.test(complete), "完成通知零裸 /goal");
 });
+
+test("派单106-A：极简 Markdown 排版规范统一接入启动提示与权威规则更新指引（零裸 /goal）", () => {
+  const tokens = ["极简 Markdown", "###", "- ", "**加粗**", "空行", "宽表格", "代码块", "内部哈希"];
+  const outputs: Array<[string, string]> = [
+    ["buildGoalStartHint", buildGoalStartHint()],
+    ["buildGoalModePrompt", buildGoalModePrompt(doc, allTools)],
+  ];
+  for (const [name, output] of outputs) {
+    for (const token of tokens) {
+      assert.ok(output.includes(token), `${name} 排版规范缺关键要素：${token}`);
+    }
+    assert.ok(!BARE_GOAL.test(output), `${name} 零裸 /goal`);
+  }
+  // 规则 6 更新指引必须携带排版规范（目标生效且注入 update 工具时）。
+  const mode = buildGoalModePrompt(doc, allTools);
+  const rule6 = mode.split("\n").find(line => line.startsWith("6."));
+  assert.ok(rule6, "权威规则必须含规则 6 更新指引");
+  assert.ok(rule6!.includes("极简 Markdown"), "规则 6 必须携带极简 Markdown 排版规范");
+});

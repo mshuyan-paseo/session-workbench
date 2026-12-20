@@ -16,6 +16,15 @@ export const SESSION_GOAL_START_TOOL = "session_goal_start";
 export const SESSION_GOAL_UPDATE_TOOL = "session_goal_update";
 
 /**
+ * 派单 106-A（R36）：目标正文极简 Markdown 排版规范——唯一权威常量。
+ * 统一接入 buildGoalStartHint()、buildGoalModePrompt() 规则 6 更新指引，以及
+ * server/goal/tools.ts 的 session_goal_start / session_goal_update 工具描述，
+ * 禁止各处另写一份。面板查看态经官方 <Markdown> 渲染，排版兼顾桌面弹层与手机抽屉。
+ * 文案零裸 /goal（派单 67 契约）。
+ */
+export const GOAL_MARKDOWN_FORMAT_RULE = "目标正文使用极简 Markdown 排版：用 ### 小标题划分核心板块（如目标、关键里程碑、核心约束），用 - 短列表项罗列要点，少量 **加粗** 突出关键词，板块之间保留空行，每条精炼、最重要内容置顶；不要使用宽表格、大段代码块、冗长日志或内部哈希，兼顾桌面弹层与手机抽屉的可读性。";
+
+/**
  * 交互式根会话始终注入的启动工具简短提示（派单 63 返工 1 §A）：
  * 意图由 AI 判断，程序只守确定性边界；完整目标权威规则仍只在目标生效时注入。
  */
@@ -23,6 +32,7 @@ export function buildGoalStartHint(): string {
   return [
     "【会话目标模式 · 启动工具】",
     `当你理解用户希望你以目标模式持续执行（而非一次性问答）时，调用 \`${SESSION_GOAL_START_TOOL}\`：text 是你充分理解后整理的完整目标（目标、成功标准、关键约束），不是用户原话摘抄；rationale 一句话说明你的判断依据。`,
+    GOAL_MARKDOWN_FORMAT_RULE,
     "插件会程序核实：本回合必须由真实用户消息触发（自主续跑、子会话通知、定时任务触发的回合一律拒绝）、只允许交互式根会话、已有生效目标时拒绝（改用更新工具）。",
     `目标启动后可用 \`${SESSION_GOAL_UPDATE_TOOL}\` 调整目标；全部完成并经实测验证后用 \`${SESSION_GOAL_COMPLETE_TOOL}\` 或 \`<!-- GOAL_COMPLETE -->\` 标记关闭；用户取消/删除目标时用 \`${SESSION_GOAL_CANCEL_TOOL}\` 或 \`<!-- GOAL_CANCELLED -->\` 标记退出。`,
   ].join("\n");
@@ -62,7 +72,7 @@ export function buildGoalModePrompt(doc: GoalDoc, toolNames: readonly string[]):
     "5. 切换 Provider 或模型后本规则仍然有效：继续以最新权威目标执行，不要重新开始或询问目标是什么。",
   ];
   if (hasUpdate) {
-    lines.push(`6. 用户提出新要求或补充、或你在执行中发现关键补充时，调用 \`${SESSION_GOAL_UPDATE_TOOL}\` 把最新完整目标重新整理后覆写（changeNote 说明本次变更）；不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。`);
+    lines.push(`6. 用户提出新要求或补充、或你在执行中发现关键补充时，调用 \`${SESSION_GOAL_UPDATE_TOOL}\` 把最新完整目标重新整理后覆写（changeNote 说明本次变更）；不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。${GOAL_MARKDOWN_FORMAT_RULE}`);
   }
   return lines.join("\n");
 }
