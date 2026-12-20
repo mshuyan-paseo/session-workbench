@@ -120,6 +120,8 @@
   - `tests/goal/engine.test.ts` :: `/goal 激活目标：记录 Provider/模型；原生段标记统一 null（派单 67 单轨）`
   - `tests/goal/engine.test.ts` :: `GOAL_COMPLETE / GOAL_CANCELLED 标记`
   - `tests/goal/engine.test.ts` :: `代码块/行内代码中的标记不误关闭目标`
+  - `tests/browser.mjs` :: `派单79 G7: 清除→原地二次确认`
+  - `tests/native-ui.mjs` :: `派单79 N5: 清除二次确认`
 
 ### REQ-05：目标模式工具与权威规则注入（启动/更新/完成/取消）
 - 状态：`active`
@@ -145,6 +147,7 @@
   - `tests/goal/prompt.test.ts` :: `派单 73-A：启动/变更/接力/续跑四条消息自包含退出契约（更新/完成/取消工具与标记）`
   - `tests/goal/r24-linkage.test.ts` :: `R24 完成守卫：有未关需求默认拒绝（零写入、目标保持生效、返回待处理精简列表）`
   - `tests/goal/r24-linkage.test.ts` :: `R24 完成守卫：无未关需求直接放行；面板手动完成与 session_goal_cancel 畅通无阻`
+  - `tests/browser.mjs` :: `派单79 G4: 修改目标并保存`
 
 ### REQ-06：需求清单工具与提示词（继承 requirement-checklist）
 - 状态：`active`
@@ -314,6 +317,9 @@
   - `tests/ui-structure/annotations.structure.test.tsx` :: `编辑弹窗：保存失败错误经统一脱敏——无明文秘密、弹窗保留（R2-G5-03）`
   - `tests/annotations/sessions.test.ts` :: `subscription close and load failures surface sanitized errors (R2-G5-03)`
   - `tests/requirements/upsert.test.ts` :: `存储异常时工具错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）`
+  - `tests/browser.mjs` :: `派单79 G11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢`
+  - `tests/browser.mjs` :: `a failed host write shows the error and leaves the stored drafts unchanged`
+  - `tests/browser.mjs` :: `CA-B1: a failed copy rides the official useToast bridge, never a self-drawn toast`
 
 ### REQ-16：进程安全与生命周期
 - 状态：`active`
@@ -432,6 +438,8 @@
   - `tests/goal/trigger-source.test.ts` :: `start 拒绝：整页无入站消息（纯 AI 输出回合）→ 拒绝且不写数据`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 来源显示：origin ai 显示 AI 根据你的消息启动与 rationale；user/旧文档不显示（REQ-18）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊：origin ai 清楚标出 AI 根据你的消息启动，执行状态仍在（REQ-18）`
+  - `tests/browser.mjs` :: `派单79 G8: 8000 字长目标`
+  - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
 
 ### REQ-20：AI 持续整理并更新目标，修订历史可审计
 - 状态：`active`
@@ -451,6 +459,8 @@
   - `tests/goal/start.test.ts` :: `update 注入：目标生效时根会话拿到 start/update/complete/cancel 与权威规则`
   - `tests/goal/start.test.ts` :: `用户手动编辑回归：仍发送变更消息，修订历史 source user`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 修订历史：展示 changeNote 与来源（AI/用户），结构干净（REQ-20）`
+  - `tests/browser.mjs` :: `派单79 G8: 8000 字长目标`
+  - `tests/native-ui.mjs` :: `派单83 N14: 长目标四条路径`
 
 ### REQ-19：插件离线期间输入的 /goal 不丢失
 - 状态：`active`
@@ -508,6 +518,7 @@
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配`
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：用户目标文本原样透传（不改用户自己写的内容）`
   - `tests/goal/prompt.test.ts` :: `续跑与接力提示包含自检验收纪律（逐条对照成功标准、禁止凭记忆宣称完成）`
+  - `tests/browser.mjs` :: `派单79 G3: 点击「编辑」`
 
 ### REQ-22：需求清单子系统根治改造——精简回显、完成判据、停滞预警与目标联动（派单 77 / R24）
 - 状态：`active`
@@ -538,6 +549,9 @@
   - `tests/goal/r24-linkage.test.ts` :: `R24 完成守卫：allowOpenRequirements:true 且原因非空放行，返回留痕摘要`
   - `tests/goal/r24-linkage.test.ts` :: `R24 统一入口：turn.after 停滞累计与目标续跑协同（同一 tx），续跑携带最新未闭索引`
   - `tests/goal/r24-linkage.test.ts` :: `R24 统一入口：完成守卫经真实接线生效——有未关需求拒绝，面板完成畅通`
+  - `tests/browser.mjs` :: `派单79 R1: 需求面板折叠态不显示「完成标准：」`
+  - `tests/browser.mjs` :: `派单79 R2: 点击「标记完成」`
+  - `tests/native-ui.mjs` :: `派单83 N16: 需求面板移动底抽屉`
 
 ## 非目标与显式取舍
 
@@ -554,6 +568,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 82-C（R26 共享门禁 U0–U5 升级）：按 U1「UI 需求禁纯静态绑定」为命中 UI 词且仓内已有真实浏览器/原生 E2E 的 active/auto 条目如实补齐 real 绑定（沿用 REQ-17 既定「真实渲染/交互层 + 逻辑/结构测试」惯例，仅补绑既有真实用例，未改生产代码、未新增测试、未弱化规则）：REQ-04（胶囊隐藏）→ browser G7 清除关闭弹层 / native N5 清除关闭面板；REQ-05（胶囊最新目标全文唯一权威、面板显示）→ browser G4 修改保存后面板显示新目标；REQ-15（面板/弹窗/胶囊 toast 脱敏错误展示）→ browser G11 保存失败脱敏保留草稿、a failed host write 批注编辑错误、CA-B1 官方 useToast 桥；REQ-18（胶囊标 AI 来源、面板显示 rationale）→ browser G8 / native N13（LONG_GOAL_PATCH origin ai + rationale 真实渲染）；REQ-20（面板修订历史可查看）→ browser G8 / native N14（修订历史末条哨兵真实滚到底可见）；REQ-21（斜杠空参打开面板）→ browser G3 编辑面真实渲染（slash 拦截/解析逻辑仍由 goal-slash.structure 与 parse 绑定覆盖）；REQ-22（面板展开态完成判据）→ browser R1 展开完成标准/关单按钮、R2 标记完成、native N16 移动底抽屉。逐条依据见 artifacts/goal-zero/r26-fix-82C/report.md。
 - `2026-12-20`：首版档案。REQ-01..05/08/13/14/15/16 依据用户 2026-12-19 批准的 dispatch-52（3 合 1 整合）；REQ-06/07/09/10/11/12 无损继承 requirement-checklist 与 chat-annotations 原始需求（历史提交与文档还原，待用户核对），来源已逐条注明。绑定测试随本次实现一并落库。
 - `2026-12-20`：吸纳并行审计成果（`artifacts/goal-zero/r1-audit-G3.md` chat-annotations 部分、`r1-audit-G4.md` requirement-checklist 部分）：G3-08（manifest 过度声称公开 API）→ OVERVIEW 明确披露手机端原生选区菜单为带降级的已批准私有面例外，manifest 描述不再声称全公开 API；G4-04（文档版本滞后）→ OVERVIEW 头部版本 0.1.0 与 package.json/清单一致、SDK 叙述 0.22.0 与 pin 一致；G3-01 同类（void 异步逃逸 unhandledRejection）→ 目标引擎 track/catch、批注清扫 catch、迁移 catch 全覆盖并有 process 级零 unhandledRejection 回归（REQ-16）；G4-05 同类（日志无限长）→ 全日志经 sanitize 限长 200（REQ-15）；G4-06 同类（自由文本无上限）→ 目标文本 max 8000、需求字段继承既有 max；G4-07 同类（硬编码字号）→ 目标面板全部字号经 fontSizeOf 数值回退。
 - `2026-12-20`：R20 增补（用户同日指令，线上实测依据）：① G3-08 措辞一次写准——`paseo-plugin.json` description 与 OVERVIEW 如实写明「桌面端基于公开插件 API；手机端原生选区菜单为带降级的批准私有面例外，其余能力均走公开 API」（REQ-09/10 披露口径）；② REQ-02 扩展切号重启恢复：同 Provider `agent.open.before` reason resume/create 且目标仍 active 时立即清空 nativeGoalProvider，插件接管短延迟空闲接力与回合续跑（agy 本地会话 DB 无独立 /goal 持久化、Stop hook 随切号重启丢失），新增红绿回归 `切号重开：同 Provider resume…`（先红后绿实测）与 `切号重开：reason create…`；③ 按 requirements-spec 完成 Dimension 0 逐条宿主契约与替身忠实度核验，结果记入 report-52.md。
