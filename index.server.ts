@@ -6,6 +6,7 @@ import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webD
 import { sanitizeText } from "./shared/sanitize.ts";
 import { MetadataTransactionManager } from "./server/metadata-tx.ts";
 import { GoalEngine } from "./server/goal/engine.ts";
+import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
 
@@ -32,6 +33,9 @@ export default function contribute(server: PluginServerContext) {
   const goal = new GoalEngine({
     tx,
     log,
+    // 派单 107-C（R37）：切号守卫——真实切号期间暂缓合成续跑/接力/重试，落定后按需续跑；
+    // 读取 fail-open（缺失/损坏/PID 死亡/心跳陈旧一律放行），绝不锁死目标模式。
+    switchGuard: createSwitchGuard({ log }),
     getOpenRequirements: async agentId => {
       if (!currentPaseo) return [];
       try {

@@ -31,6 +31,7 @@ import {
 } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
+import type { SwitchGuard } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
 
 /**
@@ -157,6 +158,12 @@ export interface GoalEngineOptions {
    * 读取失败时接线方安全降级返回空数组并打脱敏 warning。未注入时引擎行为与旧版完全一致。
    */
   getOpenRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
+  /**
+   * 切号守卫读取器（派单 107-C R37）：生产由 index.server.ts 接线 createSwitchGuard()。
+   * 真实切号期间暂缓一切合成续跑/接力/重试，落定后按权威快照按需续跑；
+   * 未注入时引擎行为与旧版完全一致（fail-open，绝不锁死目标模式）。
+   */
+  switchGuard?: SwitchGuard;
 }
 
 /** session_goal_start / session_goal_update / closeVerified 核实结果（派单 63 返工 1；派单 73-A 扩展关闭）：拒绝必带直白中文原因。 */
@@ -182,7 +189,8 @@ export type GoalReconcileTrigger =
   | { kind: "agent-update" }
   | { kind: "retry" }
   | { kind: "confirm"; since: number }
-  | { kind: "resume" };
+  | { kind: "resume" }
+  | { kind: "switch-settled" };
 
 /** 可自动有界重试的停止原因（user_stopped / max_continuations 只能手动恢复）。
  * native_loop_lost 仅为兼容旧历史文档保留（派单 67 单轨后不再产生）。 */
@@ -234,6 +242,7 @@ export class GoalEngine {
   private observationUnsub: (() => void) | null = null;
   private observation: GoalListSubscription | null = null;
   private background = new Set<Promise<unknown>>();
+  private switchGuard: SwitchGuard | undefined;
 
   constructor(options: GoalEngineOptions) {
     this.options = options;
@@ -247,6 +256,7 @@ export class GoalEngine {
     this.maxRetries = options.maxRetries ?? 3;
     this.debounceMs = options.reconcileDebounceMs ?? 200;
     this.offlineLookbackUsers = options.offlineLookbackUsers ?? 50;
+    this.switchGuard = options.switchGuard;
   }
 
   /** 首个宿主上下文绑定；后续幂等忽略。 */
@@ -286,6 +296,20 @@ export class GoalEngine {
   private cancelTimers(agentId: string): void {
     const set = this.timers.get(agentId);
     if (set) { for (const handle of set) this.clock.clearTimer(handle); set.clear(); }
+  }
+
+  /**
+   * 切号暂缓（派单 107-C R37）：取消该会话全部 retry/confirm/open.before 定时器与确认标志，
+   * 登记守卫监听——切号落定（busy→idle 去抖二次确认）后汇入 switch-settled 重判，
+   * 按最新权威快照决定零发送（已被切号插件续跑/等待子任务/已暂停）或恰好一条续跑。
+   */
+  private deferForSwitch(agentId: string, provider: string): void {
+    this.cancelTimers(agentId);
+    this.confirmPending.delete(agentId);
+    this.confirmIdleScan.delete(agentId);
+    this.switchGuard?.watchAgent(agentId, provider, () => {
+      this.track(this.reconcile(agentId, { kind: "switch-settled" }));
+    });
   }
 
   /** 权威新鲜读目标（只读，不入事务队列）。 */
@@ -429,6 +453,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
+    this.switchGuard?.unwatchAgent(agentId);
     const snapshot = await this.api().agents.ref(agentId).refresh();
     if (snapshot?.agent?.status === "running") {
       try {
@@ -454,6 +479,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
+    this.switchGuard?.unwatchAgent(agentId);
     return doc;
   }
 
@@ -906,11 +932,16 @@ export class GoalEngine {
             },
           });
         }).catch(error => this.fail("接力状态记录", error)));
-        // 单一定时器：延迟后汇入 reconcile（open.before 触发源）。
-        this.cancelTimers(request.agentId);
-        this.addTimer(request.agentId, () => {
-          this.track(this.reconcile(request.agentId, { kind: "open.before", provider: request.provider }));
-        }, this.delayMs);
+        if (this.switchGuard?.isBusy(request.provider, request.agentId)) {
+          // R37：切号期间严禁启动 1500ms 接力定时器撞闸——改为守卫监听，落定后按需重判。
+          this.deferForSwitch(request.agentId, request.provider);
+        } else {
+          // 单一定时器：延迟后汇入 reconcile（open.before 触发源）。
+          this.cancelTimers(request.agentId);
+          this.addTimer(request.agentId, () => {
+            this.track(this.reconcile(request.agentId, { kind: "open.before", provider: request.provider }));
+          }, this.delayMs);
+        }
       }
     } else if ((request.reason === "resume" || request.reason === "create") && request.metadata?.[GOAL_METADATA_KEY] == null) {
       // REQ-19：无目标文档 → 异步回查离线 /goal；补建后短延迟汇入 reconcile 恢复。
@@ -960,6 +991,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
+    this.switchGuard?.unwatchAgent(agentId);
   }
 
   // ---- 启动扫描与宿主状态事件观察（派单 58 §3.2） ----
@@ -1088,10 +1120,26 @@ export class GoalEngine {
 
     // 实时 running / 新轮排队 / 回合开始 → running，清零重试计数，取消恢复定时器。
     if (trigger.kind === "turn.before" || snap.status === "running" || snap.nextTurnPending) {
+      // R37：切号已完成并已由切号插件续跑起来（或真实新回合开始）→ 释放切号监听。
+      this.switchGuard?.unwatchAgent(agentId);
       this.cancelTimers(agentId);
       this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
       await this.writeLoop(agentId, { state: "running", reason: null, since: now, attempts: 0, lastTurnId: trigger.kind === "turn.before" ? trigger.turnId : (goal.loop?.lastTurnId ?? null) });
+      return;
+    }
+
+    // R37（派单 107-C）切号总闸：真实切号期间（含关闸未放行与切号插件待续跑名单）绝不发送
+    // 任何消息、绝不把切号诱发的 canceled 误判 user_stopped、绝不把闸门报错记 turn_failed/
+    // agent_error/agent_closed 或消耗重试次数；温和写 resuming 如实显示接力中，落定后重判。
+    // 切号前已 user_stopped/max_continuations 的终态绝不覆写（落定后仍保持阻断）。
+    if (this.switchGuard?.isBusy(snap.provider, agentId)) {
+      this.deferForSwitch(agentId, snap.provider);
+      const terminalStop = goal.loop?.state === "stalled"
+        && (goal.loop.reason === "user_stopped" || goal.loop.reason === "max_continuations");
+      if (!terminalStop && goal.loop?.state !== "resuming") {
+        await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
+      }
       return;
     }
 
@@ -1109,7 +1157,9 @@ export class GoalEngine {
 
     // 会话 error / closed：首次检测写 stalled + 安排有界重试；retry/resume 触发时落到下方发送续跑
     // （closed 发送续跑消息即重开 provider 会话，0.22.0 实测语义）。
-    if ((snap.status === "error" || snap.status === "closed") && trigger.kind !== "retry" && trigger.kind !== "resume") {
+    // R37：switch-settled 与 retry/resume 同属恢复触发——落定后会话仍 error/closed 且未被
+    // 切号插件续跑时直接走下方续跑判定（closed 发送即重开），不再空转一轮退避。
+    if ((snap.status === "error" || snap.status === "closed") && trigger.kind !== "retry" && trigger.kind !== "resume" && trigger.kind !== "switch-settled") {
       await this.stallAndRetry(agentId, goal, snap.status === "error" ? "agent_error" : "agent_closed");
       return;
     }
@@ -1158,7 +1208,7 @@ export class GoalEngine {
     if (trigger.kind === "turn.after" && trigger.turnId !== null && goal.lastContinuedTurnId === trigger.turnId) return;
 
     // 已发送续跑正在等待确认：非恢复触发（startup/agent-update 等）不重复发送，等窗口结果。
-    const isRecoveryTrigger = trigger.kind === "retry" || trigger.kind === "resume" || trigger.kind === "open.before";
+    const isRecoveryTrigger = trigger.kind === "retry" || trigger.kind === "resume" || trigger.kind === "open.before" || trigger.kind === "switch-settled";
     const isNewCompletedTurn = trigger.kind === "turn.after" && trigger.outcome.kind === "completed";
     if (this.confirmPending.has(agentId) && !isRecoveryTrigger) {
       // 扫描已续跑同一空闲：紧随的 turn.after（同一回合）不重复发送；接力/回合续跑后的新回合不受此限。
@@ -1278,6 +1328,7 @@ export class GoalEngine {
     this.timers.clear();
     this.confirmPending.clear();
     this.confirmIdleScan.clear();
+    this.switchGuard?.dispose();
     this.observationUnsub?.();
     this.observationUnsub = null;
     if (this.observation) { await this.observation.release().catch(() => {}); this.observation = null; }

@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-21`
+- 最后更新：`2026-12-21`（派单 107-C R37：切号期间禁止目标续跑打扰切号与落定后按需续跑；前次：派单 106-A R36 官方 Markdown 目标查看态）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -570,6 +570,41 @@
   - `tests/browser.mjs` :: `派单79 R2: 点击「标记完成」`
   - `tests/native-ui.mjs` :: `派单83 N16: 需求面板移动底抽屉`
 
+### REQ-23：切号期间禁止目标续跑打扰切号，落定后按需续跑（R37）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-21 `paseo-island/dispatch-107c-r37-switch-goal-sync.md` R37；本机 cage daemon.log 第一手实证 2026-12-20T23:10:33Z–23:11:02Z：antigravity-accounts 开始切号关闸仅 1.08 秒后，本插件不知情发出 goal-continue 合成续跑撞 agy-bridge 闸门触发假 turn_failed 与手机推送，被拦消息还在切号完成后被盲目原样补发；重载触发的 open.before 1500ms 接力定时器与 turn_failed 30s 重试定时器同样在切号窗口内撞闸或与切号插件自动续跑冲突）。
+- 原始需求：antigravity 真实切号期间，目标引擎绝不发送任何合成消息（续跑/接力/有界重试/open.before 接力定时器）打扰切号；切号诱发的 canceled 绝不误判为用户手动停止，闸门报错/agent_error/agent_closed 绝不记 turn_failed 或消耗重试次数；切号落定后按最新权威快照重判——已被切号插件自动续跑、等待子任务、已暂停、已停止、达上限的会话零发送，确实空闲且未被自动续跑的会话才发送一条最新目标续跑消息。切号前已 user_stopped/max_continuations 的目标落定后仍保持阻断不乱恢复。R34（-32042 软额度出错态）与 R36（官方 Markdown 查看态与移除编辑）既有行为零回归。
+- 验收场景与真实宿主契约：
+  1. `server/goal/switch-guard.ts` 读取器（零三方运行依赖，纯 node:fs/path/os，路径/时钟/PID 存活检测可注入）：默认路径为 resolvePaseoHome 下 `plugin-data/antigravity-accounts/switch-guard.json`；fail-open 铁律——文件不存在/读取失败/JSON 非法/version 不符/provider 不符/字段类型非法/写入进程 PID 已死（process.kill(pid,0) ESRCH；EPERM 视为存活）/心跳陈旧（now-updatedAt 超 5 分钟；仅 pendingResume 且非 active 非关闸形态用 90 秒短 TTL）一律放行；仅 antigravity 与 antigravity/ 前缀 provider 受约束，其他 provider 恒放行。
+  2. busy 三条件：active 且相位 draining/switching/reloading/resuming；关闸且该会话不在 allowedAgentIds 已核验放行名单（覆盖 recovery 未核验会话）；pendingResumeAgentIds 含该会话（等待切号插件自己的续跑/补发落定，避免重复续跑）。
+  3. reconcile 总闸位于 user_paused 铁壁守卫之后、canceled/stallAndRetry/sendContinuation 判定之前：busy 时 deferForSwitch 取消该会话全部 retry/confirm/open.before 定时器与确认标志、登记守卫监听，温和写 loop resuming（接力中，保留 attempts/lastTurnId；终态 user_stopped/max_continuations 绝不覆写），绝不发送任何消息；turn.before/running/nextTurnPending 仍照常写 running 并释放监听。open.before 撞切号时严禁启动 1500ms 接力定时器（仍注入全部 4 个目标工具与规则，user_paused 保护保留）。
+  4. watchAgent 仅在有会话因切号被暂缓时启动监听（无暂缓会话零常驻轮询零句柄）：目录级 fs.watch（容错不可用环境）+ 有界 1500ms 轮询兜底（防跨平台/原子 rename 丢事件）；busy→idle 经 350ms 去抖（可注入）二次确认仍 idle 后自动 unwatch 并回调 switch-settled；dispose/pause/archive/close 均释放监听句柄。
+  5. switch-settled 落定重判（拉取最新权威快照）：running/nextTurnPending → 写 running 零重复发送；hasActiveWork → 写 waiting 零发送；user_paused/user_stopped/max_continuations/已归档/已关闭目标 → 零发送；确实 idle 且无活跃子任务且未被自动续跑 → 恰好一条最新 goal-continue 续跑消息（error/closed 会话同恢复触发语义，发送即重开）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A1: 文件缺失/损坏 JSON/version 不符/provider 不符/字段非法一律 fail-open 放行`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A2: 仅 antigravity 与 antigravity/ 前缀受守卫约束，其他 provider 恒放行`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A3: 写入进程 PID 已死一律放行；存活（含跨权限 EPERM 口径）才约束`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A4: 心跳陈旧超 5 分钟放行；仅 pendingResume 且非 active 非关闸时用 90 秒短 TTL`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A5: active 四相位约束；recovery 关闸约束未放行会话、放行已核验会话；pendingResume 约束自身`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A6: watchAgent 检测 busy→idle 经去抖二次确认后回调恰好一次并自动释放`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A6b: 去抖窗口内回到 busy 则取消落定，恢复 idle 后重新去抖回调`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A7: unwatchAgent 与 dispose 彻底释放监听，落定不再回调`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A8: 无暂缓会话时零轮询零句柄，isBusy 仍按需读取`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B0: 非 antigravity provider 不受守卫影响，回合完成照常续跑`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B1: draining/switching/reloading/recovery 期间 turn.after/open.before/agent-update/retry 全部零发送`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B2: 切号期间的 canceled 绝不误判为 user_stopped`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B3: 切号期间的闸门错误/failed/error/closed 绝不消耗 attempts 重试次数`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B4: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待，落定移除后才恰好续跑一次`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B5a: 落定时切号插件已自动续跑（running/nextTurnPending）→ 零重复发送`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B5b: 落定时会话在等待子任务 → 写 waiting 零发送`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B5c: 落定时目标已手动暂停 → 零发送保持 user_paused`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B5d: 落定时确实空闲且未被自动续跑 → 仅发一条最新续跑消息`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B6: 切号前已 user_stopped / max_continuations 的目标在落定后仍保持阻断不误恢复`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B7: pause/archive/close/dispose 均释放切号监听，落定不再触发续跑`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B8: open.before 撞切号——不排 1500ms 接力定时器，仍注入全部 4 工具与规则，暂停保护保留`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B9: 守卫文件缺失/陈旧时引擎行为与旧版完全一致（fail-open 不锁死目标模式）`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
@@ -585,6 +620,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`：派单 107-C（R37，基线 dev `42514c88` / v0.1.12，仅推 dev 不发版）：新增 REQ-23。① 新增 `server/goal/switch-guard.ts` 切号守卫读取器（零三方运行依赖；fail-open：缺失/损坏/PID 死亡/心跳陈旧一律放行；仅 antigravity 系 provider 受约束；busy 三条件；watchAgent 仅有暂缓会话时启动 fs.watch+有界 1500ms 轮询，busy→idle 350ms 去抖二次确认后回调并自动释放）；② `server/goal/engine.ts` 新增 switchGuard 可选注入与 switch-settled 触发源、deferForSwitch 暂缓助手、reconcile 切号总闸（user_paused 铁壁守卫之后：busy 期间零发送、canceled 不误判 user_stopped、闸门错误不消耗 attempts、温和写 resuming、终态停止原因不覆写）、open.before 撞切号不排 1500ms 接力定时器（4 工具与规则照常注入）、running 分支释放监听、pause/archive/close/dispose 释放句柄；③ `index.server.ts` 接线 createSwitchGuard({ log })。切号权威侧守卫文件发布与合成续跑过滤由 antigravity-accounts REQ-10 承接（同派单）。先红后绿：红基线（守卫模块缺失红）落盘 artifacts/wave5/r37-switch-goal/red-baseline.txt（不入 Git）；R36（REQ-01/05/17/21）与 goal 全套既有测试零回归。
 - `2026-12-21`：派单 106-A（R36，用户确认目标面板官方 Markdown 渲染并移除面板编辑；基线 dev `b6035110` / v0.1.12，仅推 dev 不发版）：① `GoalPanel` 查看态滚动区改经官方 `<Markdown>`（`@getpaseo/plugin/client/ui`，`MarkdownProps = { children: string }`）渲染 `goal.text`；② 彻底移除面板「编辑」按钮、`mode==="edit"` 分支、`enterEdit`/`cancelEdit`、面板内 `useGoalEditorState` 调用与编辑态错误分支，`mode` 简化为 `"view" | "confirm-delete"`，顶部仅暂停/继续 + 清除，清理 `Platform` 等不再使用的导入；③ 双态测高契约完整保留（有 goal `flex:1/minHeight:0`、`contentContainerStyle` 仅 `paddingBottom:4` 绝不 `flexGrow:1`；!goal `flexShrink:1/minHeight:0`）；④ Command Center `GoalEditScreen`/`GoalEditor`/`useGoalEditorState`（含 SW-1 baseText 防丢草稿）与服务端 `goalControlRpc` `update`/`complete` 动作零回归（仅移除面板专用 `reset` 入口）；⑤ `shared/goal/prompt.ts` 新增唯一权威常量 `GOAL_MARKDOWN_FORMAT_RULE` 并统一接入 `buildGoalStartHint()`、`buildGoalModePrompt()` 规则 6 与 `session_goal_start`/`session_goal_update` 工具描述（零裸 /goal）。测试同步升级：结构测试改官方 Markdown/只读反向锁定/双态骨架契约，面板编辑边界用例迁移至全屏编辑屏（G9/G11/N11），新增 `tests/goal/markdown-format.test.ts` 与 `tests/shared/markdown-blocks.jsx` 块级渲染替身（浏览器/原生共用，纯文本逐字保真）；`tests/native-ui.mjs` Markdown 替身升级块级渲染时完整保留 chat-annotations 私有选区 `attach` 钩子与 `data-markdown="true"` 包装（选区用例红绿两态均零回归）。先红后绿：未改生产源码基线上单测 3 红、结构 7 红、browser G1 红、native N1 红（`artifacts/wave5/r36-sw/red-baseline.txt`）；根治后全门禁绿 + verify:ui 5 连跑。REQ-01/05/17/21 同步修订并绑定新测试。
 - `2026-12-20`：派单 100-C（R31，audit-98-g2 SW-1 建议修复 + SW-2 可选优化根治 + L-5 旧宿主兼容精简；基线 dev `db46998` / v0.1.11，仅推 dev 不发版）：① SW-1 全屏目标编辑屏防丢草稿——GoalEditScreen 移除 revision remount 键（仅按 agentId 键控），useGoalEditorState 新增 baseText 权威基线追踪：远程 revision 更新时未修改草稿（draft === baseText）静默同步最新正文、已修改草稿保留不丢弃并显示温和提示「目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。」，本地保存成功后以保存正文刷新基线/草稿并清空提示；提示仅 GoalEditorFields 渲染，面板原地编辑三态共用骨架零回归。② SW-2 Web 批注高亮 renderMarks 每帧每 pane 只建一次 messageId→元素索引，批注循环改 O(1) 查表（O(消息+批注)），锚点/rowId/排除列表语义不变。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1），移除三处 <0.22.0 旧宿主降级分支（index.server.ts workspace.archive.before try/catch、index.client.tsx addSlashCommand 缺失守卫、同类横扫发现的 server/annotations/index.ts createAnnotationsServer try/catch），对应三处单测改为 fail-fast 契约（宿主拒绝底线内必然支持的 API 时加载即失败）；旧账本/旧格式数据迁移与兼容代码零改动。先红后绿：旧 db46998 代码上新结构用例红（草稿被远程修订重置为最新正文）、browser G16 / native N20 红（温和提示永不出现），证据 artifacts/optimize-check-97/fix-100c-sw-ag-dsh/；根治后全门禁绿 + verify:ui 5 连跑 0 失败。REQ-01/09/12/16/21 同步修订并绑定新测试。
 - `2026-12-20`：派单 91（R30，用户明确精简目标面板查看态；基线 dev `44facc4` / v0.1.10，仅推 dev 不发版）：目标面板滚动区（查看态）仅展示目标正文 `goal.text`，彻底移除「目标来源（AI 根据你的消息启动 · 理由）」与「修订历史（最近 N 条）」渲染块；服务端持久化契约零改动——`agent.metadata["session-workbench-goal"]` 仍完整记录 `origin/rationale/triggerMessageId/history`（最近 20 条）供审计，GoalPill 胶囊「AI 根据你的消息启动」提示保留，顶部固定区（goal-panel-header）、原地编辑态、底部元信息（goal-panel-meta）与双态测高契约原位不动。REQ-01 验收场景 3、REQ-18 验收场景 4、REQ-20 验收场景 2 按新需求改写，REQ-18/REQ-20 结构绑定同步至反向锁定测试（origin ai + rationale + 多条 history 齐全时滚动区仅 goal.text，整个面板零渲染来源/理由/修订历史/changeNote/历史正文）；browser G8 / native N13/N14 底部哨兵移至 8000 字 goal.text 正文末尾（DOM Range 精确量取哨兵字形矩形，滚到底仍严格落在可见边界内），metadata 仍种入 origin ai + rationale + 3 条 history 并锁定零渲染；G4/N2 增补保存后新正文恰现一次、仅存于 history 的旧正文零渲染、metadata history 忠实递增断言（G14/G15/R6 与 N17/N18/N19 服务端替身契约回归不变）。先红后绿：旧 44facc4 未改 goal-panel.tsx 上更新后测试红基线实测在案（结构 2/70 红、browser G4 红、native N2 红，artifacts/goal-zero/fix-91/red-baseline.txt）；根治后全套门禁全绿（typecheck 0 错、单测 300/300、vitest 196/196、UI 结构 70/70、verify:ui 5 连跑 0 失败 browser 52/native 33、build:check、check-host-compile --managed-install、check-requirements/check-docs/check-log-sanitize 全 PASS），git diff 44facc4 -- server/ shared/ index.server.ts 为空。

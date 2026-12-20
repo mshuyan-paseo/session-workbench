@@ -1,0 +1,225 @@
+import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { dirname, join } from "node:path";
+import { resolvePaseoHome } from "../paseo-home.ts";
+
+/**
+ * R37（派单 107-C）：切号守卫读取器（目标引擎侧，零三方运行依赖）。
+ *
+ * 读取 antigravity-accounts 原子写入的 `<PASEO_HOME>/plugin-data/antigravity-accounts/switch-guard.json`，
+ * 让目标引擎在真实切号期间暂缓一切合成续跑/接力/重试，落定后按权威快照按需续跑。
+ *
+ * fail-open 铁律（绝不永久锁死目标模式）：文件不存在、读取失败、JSON 非法、version/provider
+ * 不符、字段类型非法、写入进程 PID 已死、心跳陈旧，一律返回 false。仅三种真实约束返回 true：
+ *   1. active 且相位为 draining/switching/reloading/resuming；
+ *   2. 关闸且该会话不在已核验放行名单（覆盖 recovery 阶段未核验会话）；
+ *   3. 该会话仍在切号插件自己的待续跑名单（等待其续跑/补发落定，避免重复续跑）。
+ *
+ * watchAgent 仅在有会话因切号被暂缓时启动：目录级 fs.watch（容错不可用环境）+ 有界 1500ms
+ * 轮询兜底（防跨平台/原子 rename 丢事件）；busy→idle 经短去抖二次确认后自动释放并回调。
+ * 无暂缓会话时零常驻轮询、零文件句柄。路径/时钟/PID 存活检测均可注入用于确定性单测。
+ */
+
+export const STALE_GUARD_TTL_MS = 5 * 60_000;
+export const RESUME_SETTLE_TTL_MS = 90_000;
+
+const DEFAULT_POLL_MS = 1500;
+const DEFAULT_DEBOUNCE_MS = 350;
+const BUSY_PHASES = new Set(["draining", "switching", "reloading", "resuming"]);
+const ALL_PHASES = new Set(["idle", "draining", "switching", "reloading", "resuming", "recovery"]);
+
+export interface SwitchGuardOptions {
+  /** 显式守卫文件路径（测试注入）；缺省按 PASEO_HOME 解析插件数据目录。 */
+  filePath?: string;
+  env?: Record<string, string | undefined>;
+  now?: () => number;
+  setTimer?: (callback: () => void, ms: number) => number;
+  clearTimer?: (handle: number) => void;
+  /** PID 存活检测注入；默认 process.kill(pid, 0)，ESRCH 为死，EPERM（跨权限）视为存活。 */
+  isPidAlive?: (pid: number) => boolean;
+  pollIntervalMs?: number;
+  settleDebounceMs?: number;
+  log?: (message: string) => void;
+}
+
+export interface SwitchGuard {
+  isBusy(provider: string, agentId: string): boolean;
+  watchAgent(agentId: string, provider: string, onSettled: () => void): void;
+  unwatchAgent(agentId: string): void;
+  dispose(): void;
+}
+
+interface GuardFile {
+  active: boolean;
+  phase: string;
+  gateBlocked: boolean;
+  allowedAgentIds: string[];
+  pendingResumeAgentIds: string[];
+  updatedAt: number;
+  pid: number;
+}
+
+function defaultPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** 严格解析守卫文件：任何非法形状一律 null（fail-open），绝不抛错。 */
+function parseGuardFile(raw: string): GuardFile | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const v = parsed as Record<string, unknown>;
+  if (v.version !== 1 || v.provider !== "antigravity") return null;
+  if (typeof v.pid !== "number" || !Number.isSafeInteger(v.pid) || v.pid <= 0) return null;
+  if (typeof v.epoch !== "string") return null;
+  if (typeof v.active !== "boolean" || typeof v.gateBlocked !== "boolean") return null;
+  if (typeof v.phase !== "string" || !ALL_PHASES.has(v.phase)) return null;
+  if (!isStringArray(v.allowedAgentIds) || !isStringArray(v.pendingResumeAgentIds)) return null;
+  if (v.txId !== null && typeof v.txId !== "string") return null;
+  if (typeof v.updatedAt !== "number" || !Number.isFinite(v.updatedAt)) return null;
+  return {
+    active: v.active,
+    phase: v.phase,
+    gateBlocked: v.gateBlocked,
+    allowedAgentIds: v.allowedAgentIds,
+    pendingResumeAgentIds: v.pendingResumeAgentIds,
+    updatedAt: v.updatedAt,
+    pid: v.pid,
+  };
+}
+
+export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard {
+  const filePath = options.filePath
+    ?? join(resolvePaseoHome(options.env ?? process.env), "plugin-data", "antigravity-accounts", "switch-guard.json");
+  const now = options.now ?? Date.now;
+  const setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms) as unknown as number);
+  const clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
+  const pidAlive = options.isPidAlive ?? defaultPidAlive;
+  const pollMs = options.pollIntervalMs ?? DEFAULT_POLL_MS;
+  const debounceMs = options.settleDebounceMs ?? DEFAULT_DEBOUNCE_MS;
+  const log = options.log ?? (() => {});
+
+  let disposed = false;
+  let pollTimer: number | null = null;
+  let dirWatcher: FSWatcher | null = null;
+  const watchers = new Map<string, { provider: string; onSettled: () => void; lastBusy: boolean; debounce: number | null }>();
+
+  function readValid(): GuardFile | null {
+    let raw: string;
+    try {
+      raw = readFileSync(filePath, "utf8");
+    } catch {
+      return null;
+    }
+    return parseGuardFile(raw);
+  }
+
+  function isBusy(provider: string, agentId: string): boolean {
+    if (provider !== "antigravity" && !provider.startsWith("antigravity/")) return false;
+    const file = readValid();
+    if (!file) return false;
+    if (!pidAlive(file.pid)) return false;
+    // 仅 pendingResume 形态（切号已结束、闸门已开、只剩待续跑落定）用更短的 settle TTL。
+    const resumeOnly = !file.active && !file.gateBlocked && file.pendingResumeAgentIds.length > 0;
+    const ttl = resumeOnly ? RESUME_SETTLE_TTL_MS : STALE_GUARD_TTL_MS;
+    if (now() - file.updatedAt > ttl) return false;
+    if (file.active && BUSY_PHASES.has(file.phase)) return true;
+    if (file.gateBlocked && !file.allowedAgentIds.includes(agentId)) return true;
+    return file.pendingResumeAgentIds.includes(agentId);
+  }
+
+  function stopPolling(): void {
+    if (pollTimer !== null) { clearTimer(pollTimer); pollTimer = null; }
+    if (dirWatcher) { dirWatcher.close(); dirWatcher = null; }
+  }
+
+  function ensurePolling(): void {
+    if (disposed || pollTimer !== null || watchers.size === 0) return;
+    pollTimer = setTimer(() => {
+      pollTimer = null;
+      checkAll();
+      ensurePolling();
+    }, pollMs);
+    // 目录级 watch 加速感知（原子 rename 在部分平台丢事件，轮询兜底）；不可用环境静默降级。
+    if (!dirWatcher) {
+      const dir = dirname(filePath);
+      try {
+        if (existsSync(dir)) {
+          const watcher = watch(dir, () => checkAll());
+          watcher.on("error", () => {
+            if (dirWatcher === watcher) dirWatcher = null;
+            watcher.close();
+          });
+          dirWatcher = watcher;
+        }
+      } catch (error) {
+        log(`切号守卫目录监听不可用（降级为轮询）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  function evaluate(agentId: string, watcher: { provider: string; onSettled: () => void; lastBusy: boolean; debounce: number | null }): void {
+    const busy = isBusy(watcher.provider, agentId);
+    if (busy) {
+      watcher.lastBusy = true;
+      if (watcher.debounce !== null) { clearTimer(watcher.debounce); watcher.debounce = null; }
+      return;
+    }
+    if (watcher.debounce !== null) return;
+    // busy→idle（或注册时已落定的竞态）：短去抖后二次确认仍 idle 才释放回调。
+    watcher.debounce = setTimer(() => {
+      watcher.debounce = null;
+      if (disposed || watchers.get(agentId) !== watcher) return;
+      if (isBusy(watcher.provider, agentId)) { watcher.lastBusy = true; return; }
+      unwatchAgent(agentId);
+      watcher.onSettled();
+    }, debounceMs);
+  }
+
+  function checkAll(): void {
+    for (const [agentId, watcher] of [...watchers]) evaluate(agentId, watcher);
+  }
+
+  function watchAgent(agentId: string, provider: string, onSettled: () => void): void {
+    if (disposed) return;
+    const existing = watchers.get(agentId);
+    if (existing) {
+      existing.provider = provider;
+      existing.onSettled = onSettled;
+    } else {
+      watchers.set(agentId, { provider, onSettled, lastBusy: isBusy(provider, agentId), debounce: null });
+    }
+    ensurePolling();
+    evaluate(agentId, watchers.get(agentId)!);
+  }
+
+  function unwatchAgent(agentId: string): void {
+    const watcher = watchers.get(agentId);
+    if (!watcher) return;
+    if (watcher.debounce !== null) clearTimer(watcher.debounce);
+    watchers.delete(agentId);
+    if (watchers.size === 0) stopPolling();
+  }
+
+  function dispose(): void {
+    disposed = true;
+    for (const watcher of watchers.values()) {
+      if (watcher.debounce !== null) clearTimer(watcher.debounce);
+    }
+    watchers.clear();
+    stopPolling();
+  }
+
+  return { isBusy, watchAgent, unwatchAgent, dispose };
+}
