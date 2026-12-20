@@ -66,7 +66,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.4（2026-12-20）
 
 /goal 客户端全权接管 + 单轨根治（派单 67；65-E 共享门禁同步后统一发版 v0.1.4）：
 
