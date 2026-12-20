@@ -200,7 +200,8 @@ test("单轨：antigravity /goal 创建不写原生段，回合结束引擎立�
   await flush();
   assert.equal(f.sends.length, 1, "回合结束立即续跑，不等 8s 宽限");
   assert.ok(f.sends[0]!.text.includes("原生目标"));
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:t1:n\d+$/);
+  // 派单 73-A：续跑 ref 定长 r{revision}-c{序号}-{turnId sha256 前 8 位}。
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1-[0-9a-f]{8}:n\d+$/);
 });
 
 test("单轨：antigravity 连续多回合持续续跑，不再依赖原生段判定", async () => {

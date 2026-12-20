@@ -203,7 +203,8 @@ test("离线回查：无目标文档且最后 /goal X 无完成标记 → 启动
   assert.equal(goal.revision, 1);
   assert.equal(f.sends.length, 1, "空闲会话按 reconcile 规则恢复续跑");
   assert.ok(f.sends[0]!.text.includes("离线期间设置的目标"));
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:1:n\d+$/);
+  // 派单 73-A：启动扫描触发无 turnId，续跑 ref 定长 r{revision}-c{序号}（不带哈希段）。
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1:n\d+$/);
 });
 
 test("离线回查：open.before resume 异步补建不 await 写入，延迟后接力；refresh 不回查", async () => {

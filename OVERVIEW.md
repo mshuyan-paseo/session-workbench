@@ -16,10 +16,11 @@
 目标模式入口（派单 67 单一权威架构）：`/goal` 由客户端斜杠命令 `addSlashCommand("goal")` 在消息发出前全权拦截接管——`/goal <目标内容>` 设置（默认立即通知会话执行）、`/goal clear` 或 `/goal cancel` 删除退出、`/goal resume` 恢复生效目标、留空打开设置面板；宿主优先级为内置客户端命令 > 插件命令 > Provider 原生命令，底层执行器（Claude/Antigravity/Codex/OMP）的原生目标循环不再劫持。服务端 turn.before/turn.after 的 /goal 识别保留为 CLI（paseo send）与插件离线时的兜底。Command Center「设置会话目标」与面板编辑为辅助快捷入口，适用于所有 Provider；AI 自启——AI 理解用户希望以目标模式持续执行时可调用 `session_goal_start`（见下）。新建目标同样透传界面默认勾选的「保存后立即通知会话按新目标执行」开关：勾选时新建发送启动通知、替换已有生效目标发送变更通知（唯一 messageId），关闭则仅保存胶囊；通知发送失败按「目标已保存，但通知发送失败」明确报错。
 
 AI 自启（`session_goal_start(text, rationale)`）：交互式根会话始终注入该工具与简短提示。意图由 AI 判断——不论用户以什么形式表达，AI 充分理解后把目标整理成最合适的正文 `text`（1–8000 字，建议含目标、成功标准、关键约束，不是用户原话摘抄），并用 `rationale`（必填 ≤500 字）一句话说明判断依据供审计。插件用程序守三条确定性边界：只允许交互式根会话（子会话/后台一律拒绝）；已有生效目标时拒绝并提示改用 `session_goal_update`；本回合必须由真实用户消息触发——最新入站消息须是非本插件前缀的 `user_message`，插件自己的续跑/接力消息、其他会话的消息/通知、定时任务触发的回合一律拒绝（宿主 0.22.0 把通知/其他会话消息/定时任务投影为 tool_call 而非 user_message，判定依据经宿主源码与真实时间线样本核实）。任何一条不过或读取失败都返回直白中文拒绝原因且不写入任何数据。通过后沿用 set 事务新建目标（revision 递增），记录 `origin: "ai"`、rationale 与触发消息标识 triggerMessageId；不发送 set 通知（AI 正处回合中），回合结束后由统一 reconcile 照常接管续跑。
+启动成功返回会同步告知退出契约（派单 73-A）：后续如需调整可调 `session_goal_update`，全部完成并经实测验证后调 `session_goal_complete` 或输出 `<!-- GOAL_COMPLETE -->` 退出目标模式。
 
-AI 持续更新（`session_goal_update(text, changeNote)`）：仅目标生效时注入、只允许根会话调用。用户提出新要求或补充、AI 在执行中发现关键补充时，AI 把最新完整目标重新整理后覆写（不是追加碎片），changeNote 说明本次变更；每次更新 revision+1 并写入修订历史（最近 20 条，来源 AI/用户，面板可查看）。AI 更新绝不向本会话发送目标变更消息（避免自激循环）；用户在面板手动编辑仍按原逻辑默认发送变更通知。提示词约束：不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。
+AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会话始终注入（派单 73-A）、只允许根会话调用；无生效目标时调用确定性拒绝且不写数据。用户提出新要求或补充、AI 在执行中发现关键补充时，AI 把最新完整目标重新整理后覆写（不是追加碎片），changeNote 说明本次变更；每次更新 revision+1 并写入修订历史（最近 20 条，来源 AI/用户，面板可查看）。AI 更新绝不向本会话发送目标变更消息（避免自激循环）；用户在面板手动编辑仍按原逻辑默认发送变更通知。提示词约束：不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。
 
-跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话始终注入 `session_goal_start` 与简短启动提示；目标存在时另注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成）并按宿主 capabilities 附带 `session_goal_update` / `session_goal_complete` / `session_goal_cancel` 工具。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）后通用续跑——派单 67 单轨：任何 Provider（含 antigravity）均由引擎统一接管，废弃原生宽限让出特判，原子递增续跑计数，达到上限（默认 30）自动停止。关闭目标（删除/完成/取消）即清空执行态 loop；resume 仅恢复生效目标，已删除/已完成/已取消的历史目标绝不复活。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+revision/turnId+随机后缀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
+跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话无论是否已有生效目标，始终注入全部 4 个目标工具 `session_goal_start` / `session_goal_update` / `session_goal_complete` / `session_goal_cancel` 与简短提示（派单 73-A：真实宿主仅在进程打开时触发一次 open.before，中途经 /goal、面板、Command Center 或 AI 自启激活的目标也能在同一工具实例上更新/关闭；无生效目标时后三者调用确定性拒绝、零写入，绝不覆盖历史文档）；目标生效时另注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成）。启动/变更/接力/续跑四条结构化消息全部自包含退出契约（完成/更新/取消的工具与标记），不依赖系统提示注入时机。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）后通用续跑——派单 67 单轨：任何 Provider（含 antigravity）均由引擎统一接管，废弃原生宽限让出特判，原子递增续跑计数，达到上限（默认 30）自动停止。关闭目标（删除/完成/取消）即清空执行态 loop；resume 仅恢复生效目标，已删除/已完成/已取消的历史目标绝不复活。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+定长 ref+随机后缀；续跑 ref=revision+续跑序号+turnId sha256 前 8 位短哈希，真实 ACP 回环把上一条 messageId 包装为下一轮 turnId 时绝不递归嵌套膨胀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
 
 离线 /goal 不丢失：插件不在线期间输入的原生 `/goal` 不会被记录。插件启动扫描与会话重开（`agent.open.before` reason resume/create）时，对没有目标文档的交互式根会话回查时间线最后 N 条用户消息（默认 50 可配置，有界分页）：最后一条 `/goal <文本>` 且其后没有完成/取消标记（代码块包裹的不算）就补建目标（来源 user）并按统一 reconcile 恢复；最后一条是 clear/cancel、其后出现完成/取消标记、或会话已有任何目标文档（含已完成/已取消/已删除）一律不动，绝不复活用户删掉的目标。回查失败只记脱敏日志，不阻塞会话打开。
 
@@ -65,6 +66,15 @@ node scripts/check-host-compile.mjs . --managed-install
 `npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
 
 ## 版本说明 / Version notes
+
+### Unreleased
+
+派单 73-A：中途激活目标缺工具/退出指引与续跑 messageId 递归嵌套根治（派单 72 真机实测两处必修级缺陷）：
+
+- 交互式根会话 `agent.open.before` 无论是否已有生效目标，始终注入全部 4 个目标工具（真实宿主仅在进程打开时触发一次 open.before）；中途经 /goal、面板、Command Center 或 `session_goal_start` 激活的目标，可在同一工具实例上更新/关闭，不再必空转 30/30。
+- 新增 `closeVerified` 确定性守卫：`session_goal_complete` / `session_goal_cancel` 无生效目标时 fail-closed 拒绝（零写入、绝不覆盖历史文档），有生效目标时关闭并清空 loop；面板/RPC control 行为不变。
+- `session_goal_start` 成功返回同步告知更新/完成退出指引；启动/变更/接力/续跑四条结构化消息全部自包含退出契约（`session_goal_update` / `session_goal_complete` / `<!-- GOAL_COMPLETE -->` / `session_goal_cancel` / `<!-- GOAL_CANCELLED -->`），保持零裸 /goal。
+- 续跑 messageId 定长唯一：ref 改为 `r{revision}-c{序号}-{turnId sha256 前 8 位}`（turnId 为空不带哈希段），根治真实 ACP/DSH 把上一条 messageId 包装为下一轮 turnId（acp:<messageId>）导致的逐轮递归嵌套膨胀；lastContinuedTurnId 防重完全保留。
 
 ### v0.1.5（2026-12-20）
 

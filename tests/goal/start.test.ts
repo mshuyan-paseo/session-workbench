@@ -285,12 +285,14 @@ test("start 参数边界：text 1–8000 字、rationale 必填限长 500 由 sc
   assert.equal(schema.safeParse({ text: "目".repeat(8000), rationale: "理由" }).success, true, "8000 字目标合法");
 });
 
-test("start 注入：无目标根会话只拿 start；子会话/后台/非交互什么都拿不到", async () => {
+test("start 注入：无目标根会话拿全部 4 个目标工具；子会话/后台/非交互什么都拿不到（派单 73-A）", async () => {
   const f = setup();
   f.seed("a");
   const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
   assert.ok(result, "无目标的交互式根会话也要注入");
-  assert.deepEqual(result.tools.map((t: any) => t.name), ["session_goal_start"]);
+  // 派单 73-A：真实宿主仅触发一次 open.before，中途激活目标也要能更新/关闭，故始终注入全部 4 工具；
+  // 无生效目标时 update/complete/cancel 调用确定性拒绝（见 mid-session.test.ts）。
+  assert.deepEqual(result.tools.map((t: any) => t.name), ["session_goal_start", "session_goal_update", "session_goal_complete", "session_goal_cancel"]);
   const prompt = result.appendSystemPrompt!.join("\n");
   assert.ok(prompt.includes("session_goal_start"));
   assert.ok(!prompt.includes("最高权威"), "无目标时不注入完整目标权威规则");
@@ -313,7 +315,8 @@ test("start 之后回合结束由 reconcile 照常接管续跑", async () => {
   await flush();
   assert.equal(f.sends.length, 1, "reconcile 照常续跑");
   assert.ok(f.sends[0]!.text.includes("目标全文"));
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:t1:n\d+$/);
+  // 派单 73-A：续跑 ref 定长 r{revision}-c{序号}-{turnId sha256 前 8 位}。
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1-[0-9a-f]{8}:n\d+$/);
 });
 
 // ---- REQ-20：update ----
@@ -357,11 +360,11 @@ test("update 历史有上限：保留最近 20 条，超出丢弃最旧", async 
   assert.equal(history[0]!.changeNote, "第 2 次修订", "最旧一条被丢弃");
 });
 
-test("update 拒绝：无生效目标时不注入，调用即拒绝且不写数据", async () => {
+test("update 拒绝：无生效目标时仍注入但调用确定性拒绝且不写数据（派单 73-A）", async () => {
   const f = setup();
   f.seed("a");
   const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
-  assert.deepEqual(result.tools.map((t: any) => t.name), ["session_goal_start"], "无目标不注入 update");
+  assert.deepEqual(result.tools.map((t: any) => t.name), ["session_goal_start", "session_goal_update", "session_goal_complete", "session_goal_cancel"], "无目标也注入 update（调用确定性拒绝）");
   // 即使经其他途径拿到工具定义，执行也拒绝。
   f.seed("b");
   await f.engine.control({ agentId: "b", action: "set", text: "乙的目标" });

@@ -264,7 +264,7 @@ test("open.before 注入权威规则与启动/更新/完成/取消工具；目�
   await f.engine.control({ agentId: "a", action: "set", text: "统一工作台目标全文" });
   const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
   assert.ok(result);
-  // 派单 63 返工 1：交互式根会话始终注入 start；目标生效时另注入 update/complete/cancel。
+  // 派单 73-A：交互式根会话始终注入全部 4 个目标工具；目标生效时另注入完整权威规则。
   assert.equal(result.tools.length, 4);
   assert.deepEqual(result.tools.map((tool: any) => tool.name).sort(), ["session_goal_cancel", "session_goal_complete", "session_goal_start", "session_goal_update"]);
   const prompt = result.appendSystemPrompt!.join("\n");
@@ -289,21 +289,22 @@ test("capabilities 降级：tools=false 只注入规则；appendSystemPrompt=fal
   assert.deepEqual(disabled.tools.map((tool: any) => tool.name), ["session_goal_start", "session_goal_update", "session_goal_cancel"]);
 });
 
-test("后台/子会话/非交互会话不注入；无目标或已归档只注入 start（派单 63 §2.2）", async () => {
+test("后台/子会话/非交互会话不注入；无目标或已归档注入全部 4 工具但后三者确定性拒绝（派单 73-A）", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "目标" });
   assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { background: true })), undefined);
   assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { purpose: "history" })), undefined);
   assert.equal(f.engine.onOpenBefore(f.openRequest("a", "claude", { labels: { "paseo.parent-agent-id": "parent" } })), undefined);
-  // 无目标的交互式根会话：只注入 start 与简短提示，不注入 complete/cancel 与权威规则。
+  // 无目标的交互式根会话：注入全部 4 个目标工具与简短提示，不注入权威规则（派单 73-A）；
+  // 无生效目标时 update/complete/cancel 调用确定性拒绝零写入（见 mid-session.test.ts）。
   const noGoal = f.engine.onOpenBefore(f.openRequest("b", "claude"))!;
-  assert.deepEqual(noGoal.tools.map((tool: any) => tool.name), ["session_goal_start"]);
+  assert.deepEqual(noGoal.tools.map((tool: any) => tool.name).sort(), ["session_goal_cancel", "session_goal_complete", "session_goal_start", "session_goal_update"]);
   assert.ok(!noGoal.appendSystemPrompt!.join("\n").includes("最高权威"));
   await f.engine.archive("a");
-  // 已归档：目标不可见，同样只注入 start。
+  // 已归档：目标不可见，同样注入全部 4 个工具（后三者调用确定性拒绝）。
   const archived = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
-  assert.deepEqual(archived.tools.map((tool: any) => tool.name), ["session_goal_start"]);
+  assert.deepEqual(archived.tools.map((tool: any) => tool.name).sort(), ["session_goal_cancel", "session_goal_complete", "session_goal_start", "session_goal_update"]);
 });
 
 // ---- 跨 Provider 接力续跑 ----
@@ -377,7 +378,8 @@ test("非 antigravity Provider 回合完成：通用续跑 + 原子计数 + turn
   assert.equal(f.sends.length, 1);
   assert.ok(f.sends[0]!.text.includes("通用目标"));
   assert.ok(f.sends[0]!.text.includes("续跑 1/30"));
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:t1:n\d+$/);
+  // 派单 73-A：续跑 ref 定长 r{revision}-c{序号}-{turnId sha256 前 8 位}，不再拼接原始 turnId。
+  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1-[0-9a-f]{8}:n\d+$/);
   const goal = f.goal("a")!;
   assert.equal(goal.continuationCount, 1);
   assert.equal(goal.lastContinuedTurnId, "t1");

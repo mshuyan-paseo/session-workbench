@@ -55,3 +55,20 @@ test("续跑与接力提示包含自检验收纪律（逐条对照成功标准�
     assert.ok(output.includes("禁止凭记忆"), "必须禁止凭记忆或未实测宣称完成");
   }
 });
+
+test("派单 73-A：启动/变更/接力/续跑四条消息自包含退出契约（更新/完成/取消工具与标记）", () => {
+  const outputs: Array<[string, string]> = [
+    ["buildGoalStartMessage", buildGoalStartMessage(doc)],
+    ["buildGoalUpdateMessage", buildGoalUpdateMessage(doc)],
+    ["buildGoalRelayMessage", buildGoalRelayMessage(doc)],
+    ["buildGoalContinuationMessage", buildGoalContinuationMessage(doc, 1)],
+  ];
+  for (const [name, output] of outputs) {
+    assert.ok(output.includes(SESSION_GOAL_COMPLETE_TOOL), `${name} 必须自包含完成工具指引`);
+    assert.ok(output.includes(SESSION_GOAL_UPDATE_TOOL), `${name} 必须自包含更新工具指引`);
+    assert.ok(output.includes(SESSION_GOAL_CANCEL_TOOL), `${name} 必须自包含取消工具指引`);
+    assert.ok(output.includes("<!-- GOAL_COMPLETE -->"), `${name} 必须自包含完成标记`);
+    assert.ok(output.includes("<!-- GOAL_CANCELLED -->"), `${name} 必须自包含取消标记`);
+    assert.ok(!BARE_GOAL.test(output), `${name} 零裸 /goal`);
+  }
+});

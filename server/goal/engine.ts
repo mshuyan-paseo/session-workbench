@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AgentToolDefinition, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   GOAL_METADATA_KEY,
@@ -150,7 +150,7 @@ export interface GoalEngineOptions {
   offlineLookbackUsers?: number;
 }
 
-/** session_goal_start / session_goal_update 核实结果（派单 63 返工 1）：拒绝必带直白中文原因。 */
+/** session_goal_start / session_goal_update / closeVerified 核实结果（派单 63 返工 1；派单 73-A 扩展关闭）：拒绝必带直白中文原因。 */
 export type GoalWriteVerdict =
   | { ok: true; goal: GoalDoc }
   | { ok: false; reason: string };
@@ -585,6 +585,35 @@ export class GoalEngine {
     return { ok: true, goal: updated };
   }
 
+  /**
+   * session_goal_complete / session_goal_cancel 的确定性守卫（派单 73-A，与 startVerified/updateVerified 同型）：
+   * 1) 插件未停止；2) 仅交互式根会话；3) 事务内新鲜读核实 goalVisible——
+   * 无生效目标时 fail-closed 拒绝（零写入，绝不覆盖历史文档）；存在生效目标时关闭目标并清空 loop
+   * （与 closeGoal 同语义：取消定时器、清理 confirmPending/confirmIdleScan）。
+   * 面板/RPC 的 control complete/cancel 行为保持不变。
+   */
+  async closeVerified(
+    agentId: string,
+    status: "completed" | "cancelled",
+    caller: { parentAgentId?: string | null; background?: boolean },
+  ): Promise<GoalWriteVerdict> {
+    if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法关闭目标" };
+    const rootReason = await this.rootRejection(agentId, caller);
+    if (rootReason) return { ok: false, reason: rootReason };
+    let closed: GoalDoc | null = null;
+    await this.options.tx.run(agentId, async tx => {
+      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      if (!goalVisible(fresh)) return;
+      closed = { ...fresh, active: false, status, loop: undefined, updatedAt: this.clock.now() };
+      await tx.write({ [GOAL_METADATA_KEY]: closed });
+    });
+    if (!closed) return { ok: false, reason: "本会话当前没有生效目标，无需关闭" };
+    this.cancelTimers(agentId);
+    this.confirmPending.delete(agentId);
+    this.confirmIdleScan.delete(agentId);
+    return { ok: true, goal: closed };
+  }
+
   // ---- 离线 /goal 回查补建（派单 63 REQ-19） ----
 
   /**
@@ -736,8 +765,11 @@ export class GoalEngine {
   }
 
   /**
-   * agent.open.before（派单 63 §2.2/§2.4）：交互式根会话始终注入 session_goal_start
-   * 与简短提示；完整权威规则与 complete/cancel 仍只在目标可见时注入。
+   * agent.open.before（派单 63 §2.2/§2.4；派单 73-A 修订）：交互式根会话无论当前是否已有生效目标，
+   * 始终注入全部 4 个目标工具（start/update/complete/cancel，各自遵守 disabledTools）——
+   * 真实宿主仅在进程打开时触发一次本钩子，中途激活的目标必须能在同一工具实例上更新/关闭；
+   * 无生效目标时 update/complete/cancel 由引擎确定性拒绝（fail-closed 零写入）。
+   * 完整权威规则仍只在目标可见时注入；无目标时仅简短提示（含启动后的管理工具指引）。
    * 无目标文档且 reason resume/create 时异步回查离线 /goal（钩子内绝不 await
    * 对正在打开会话的写入）；检测真实 Provider 切换并安排接力。
    */
@@ -791,10 +823,9 @@ export class GoalEngine {
     const disabled = new Set(capabilities?.disabledTools ?? []);
     const tools: AgentToolDefinition[] = [];
     if (capabilities?.tools !== false) {
-      const startTool = createGoalStartTool(this);
-      if (!disabled.has(startTool.name)) tools.push(startTool);
-      if (visible) {
-        for (const tool of createGoalTools(this)) if (!disabled.has(tool.name)) tools.push(tool);
+      // 派单 73-A：始终注入全部 4 个目标工具（无目标时后三者调用确定性拒绝）。
+      for (const tool of [createGoalStartTool(this), ...createGoalTools(this)]) {
+        if (!disabled.has(tool.name)) tools.push(tool);
       }
     }
     const prompts: string[] = [];
@@ -1060,7 +1091,15 @@ export class GoalEngine {
     const turnId = trigger.kind === "turn.after" ? trigger.turnId : null;
     const text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1);
     const action = isRelay ? "goal-relay" : "goal-continue";
-    const ref = isRelay ? String(goal.revision) : (turnId ?? String(goal.revision));
+    // 派单 73-A：定长唯一续跑 ref——真实 ACP/DSH 会把上一条消息的 messageId 包装为下一轮
+    // turnId（acp:<messageId>），直接拼接原始 turnId 会逐轮递归嵌套膨胀；改为
+    // revision+续跑序号+turnId sha256 前 8 位十六进制短哈希（turnId 为空则不带哈希段）。
+    const continuationRef = `r${goal.revision}-c${goal.continuationCount + 1}`;
+    const ref = isRelay
+      ? String(goal.revision)
+      : turnId
+        ? `${continuationRef}-${createHash("sha256").update(turnId).digest("hex").slice(0, 8)}`
+        : continuationRef;
     const now = this.clock.now();
     // 先写 resuming（胶囊接力中），再发送。
     await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? goal.loop?.lastTurnId ?? null });

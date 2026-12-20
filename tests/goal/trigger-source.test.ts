@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import type { GoalDoc } from "../../shared/goal/contracts.ts";
@@ -12,7 +13,8 @@ import type { GoalDoc } from "../../shared/goal/contracts.ts";
  *   - 其他会话消息/通知：tool_call，callId=paseo-agent-message:<id>，name=agent_message/agent_finished…
  *     （logs-self-400.json 实测，与 envelope.js:333-366 投影一致）；
  *   - 定时任务：tool_call，callId=paseo-system:<id>，name=heartbeat（envelope.js:315-323）；
- *   - 本插件续跑消息：user_message，messageId=session-workbench:goal-continue:<agentId>:<turnId>:<nonce>
+ *   - 本插件续跑消息：user_message，messageId=session-workbench:goal-continue:<agentId>:r<rev>-c<seq>-<turnId sha256 前 8 位>:<nonce>
+ *     （派单 73-A 定长 ref；前缀识别不变）
  *     （宿主源码链 session.js:8630-8754 → agent-prompt.js:281-282 → agent-manager.js:196-207,6273-6301）。
  */
 
@@ -147,14 +149,18 @@ const realUser = (turnId = "t1", text = "把这个任务持续做到完成"): Fa
 const chunkUser = (turnId = "t1"): FakeEntry => ({
   turnId, item: { type: "user_message", text: "这个任务你持续跟到底", messageId: "user_message_chunk:97" },
 });
-const pluginContinuation = (turnId = "t1"): FakeEntry => ({
-  turnId, item: {
-    type: "user_message",
-    text: "【目标模式续跑 1/30】会话目标仍然有效且尚未完成……",
-    messageId: `session-workbench:goal-continue:a:${turnId}:n1`,
-    clientMessageId: `session-workbench:goal-continue:a:${turnId}:n1`,
-  },
-});
+const pluginContinuation = (turnId = "t1"): FakeEntry => {
+  // 派单 73-A 定长 ref 形状（前缀识别据此，与原始 turnId 长度无关）。
+  const ref = `r1-c1-${createHash("sha256").update(turnId).digest("hex").slice(0, 8)}`;
+  return {
+    turnId, item: {
+      type: "user_message",
+      text: "【目标模式续跑 1/30】会话目标仍然有效且尚未完成……",
+      messageId: `session-workbench:goal-continue:a:${ref}:n1`,
+      clientMessageId: `session-workbench:goal-continue:a:${ref}:n1`,
+    },
+  };
+};
 const agentMessage = (turnId = "t1"): FakeEntry => ({
   turnId, item: {
     type: "tool_call", callId: "paseo-agent-message:4586afe2-a18f-477c-9286-6760aa0f69ef",

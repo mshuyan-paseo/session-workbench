@@ -5,7 +5,9 @@ import { sanitizeText } from "../../shared/sanitize.ts";
 import type { GoalEngine } from "./engine.ts";
 
 /**
- * 目标模式更新/完成/取消工具：仅在目标生效时于 agent.open.before 按 capabilities 实际附带。
+ * 目标模式更新/完成/取消工具（派单 73-A）：交互式根会话在 agent.open.before 始终附带
+ * （真实宿主仅触发一次 open.before，中途激活的目标也要能更新/关闭）；
+ * 无生效目标时由引擎确定性拒绝（fail-closed 零写入）。
  * execute 失败返回结构化错误（脱敏），绝不抛出未捕获异常。
  */
 export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
@@ -43,12 +45,16 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
   const completeTool = defineAgentTool({
     name: SESSION_GOAL_COMPLETE_TOOL,
     title: "标记会话目标完成",
-    description: "会话目标全部完成并经实测验证后调用，关闭目标模式并隐藏目标胶囊。仅在确认目标达成时调用。",
+    description: "会话目标全部完成并经实测验证后调用，关闭目标模式并隐藏目标胶囊。仅目标生效时有效；无生效目标时确定性拒绝。仅在确认目标达成时调用。",
     input: z.object({}).strict(),
     async execute(_input, context) {
       try {
-        const { goal } = await engine.control({ agentId: context.agent.id, action: "complete" });
-        return result({ ok: true, status: goal?.status ?? "completed" });
+        const verdict = await engine.closeVerified(context.agent.id, "completed", {
+          parentAgentId: context.agent.parentAgentId,
+          background: context.agent.background,
+        });
+        if (!verdict.ok) return result({ ok: false, reason: verdict.reason }, true);
+        return result({ ok: true, status: verdict.goal.status });
       } catch (error) {
         return result({ ok: false, error: sanitizeText(error) }, true);
       }
@@ -57,12 +63,16 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
   const cancelTool = defineAgentTool({
     name: SESSION_GOAL_CANCEL_TOOL,
     title: "取消会话目标",
-    description: "用户取消或删除会话目标后调用，立即退出目标模式并停止续跑循环。",
+    description: "用户取消或删除会话目标后调用，立即退出目标模式并停止续跑循环。仅目标生效时有效；无生效目标时确定性拒绝。",
     input: z.object({}).strict(),
     async execute(_input, context) {
       try {
-        const { goal } = await engine.control({ agentId: context.agent.id, action: "cancel" });
-        return result({ ok: true, status: goal?.status ?? "cancelled" });
+        const verdict = await engine.closeVerified(context.agent.id, "cancelled", {
+          parentAgentId: context.agent.parentAgentId,
+          background: context.agent.background,
+        });
+        if (!verdict.ok) return result({ ok: false, reason: verdict.reason }, true);
+        return result({ ok: true, status: verdict.goal.status });
       } catch (error) {
         return result({ ok: false, error: sanitizeText(error) }, true);
       }
@@ -100,7 +110,7 @@ export function createGoalStartTool(engine: GoalEngine): AgentToolDefinition {
           ok: true,
           origin: "ai",
           revision: verdict.goal.revision,
-          message: "目标已启动",
+          message: "目标已启动。后续如需调整请调用 session_goal_update；全部完成并经实测验证后调用 session_goal_complete 或输出 <!-- GOAL_COMPLETE --> 退出目标模式。",
         };
         return { text: JSON.stringify(payload), structuredContent: payload };
       } catch (error) {

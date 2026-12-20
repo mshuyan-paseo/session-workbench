@@ -34,6 +34,7 @@
   2. 同 Provider 切模型（`snapshot.model !== goal.lastActiveModel`）或任何 Provider（含 antigravity）回合完成后通用续跑。派单 67 单轨：废弃原生宽限让出特判，session-workbench 是跨所有 Provider 的唯一权威目标引擎，antigravity 回合结束同样由引擎立即接管续跑（不再等待 8s 宽限、不再写 nativeGoalProvider 标记）。
   3. 切号重启/会话重开（同 Provider `agent.open.before` 且目标仍 active、`reason === "resume" | "create"`）：agy 本地会话 DB 无独立 /goal 持久化、原生 Stop hook 随重启丢失，引擎立即清空 `nativeGoalProvider`，由插件接管短延迟空闲接力与 `agent.turn.after` 续跑；重开后运行中/新轮排队/等待工作时保守不催促。
   4. 派单 58 统一续跑决策：`relay`/`maybeContinue` 合并为单飞 `reconcile`，所有触发源（turn.after 任何 outcome、turn.before、open.before、启动扫描、宿主 agent_update 状态事件、手动 resume、有界重试、接力确认窗口）汇入；插件启动经 `startupScan` 分页扫描全部带目标会话、经官方 `agents.list({subscribe})` 观察接收状态变化（0.22.0 无插件 status 钩子，故用官方观察而非轮询），覆盖 daemon/切号重启后内存态丢失。（派单 67 移除原生宽限期触发源。）
+  5. 派单 73-A 定长续跑 messageId：真实 Paseo ACP/DSH 会把上一条消息的 messageId 包装为下一轮 turnId（`acp:<messageId>`），续跑 ref 不再拼接任意长度原始 turnId，统一为 `r{revision}-c{continuationCount+1}-{turnId sha256 前 8 位十六进制}`（turnId 为空时 `r{revision}-c{continuationCount+1}`）；续跑 messageId 恒定短定长（<120 字符，宿主 UUID agentId 下约 90 字符），绝不递归嵌套；`lastContinuedTurnId` 仍保存原始 turnId，同一回合防重机制完全保留。其余 sendGoal 调用（set/update/exit 通知与接力）ref 均为 `String(doc.revision)`，经核查无同类隐患。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `切换 Provider：记录接力状态`
@@ -54,6 +55,7 @@
   - `tests/goal/fingerprint.test.ts` :: `指纹纳入宿主工作字段：waiting → waitingOn 1→0 自动续跑恰好一次`
   - `tests/goal/fingerprint.test.ts` :: `指纹严格区分 undefined 与 0：waitingOn 缺失→0 同样触发 reconcile`
   - `tests/goal/fingerprint.test.ts` :: `指纹去重防反馈环：续跑后仅 metadata 自写入（状态/工作字段不变）不重复续跑`
+  - `tests/goal/mid-session.test.ts` :: `真实 ACP 回环：5 轮续跑 messageId 定长 ≤120、无二次嵌套、lastContinuedTurnId ≤128、防重仍有效（派单 73-A）`
 
 ### REQ-03：续跑不误催、不盲续、有上限
 - 状态：`active`
@@ -95,18 +97,25 @@
 ### REQ-05：目标模式工具与权威规则注入（启动/更新/完成/取消）
 - 状态：`active`
 - 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 agent.open.before 注入条款）
-- 原始需求：目标激活期间每次打开交互根会话都注入目标模式权威规则：胶囊最新目标全文为唯一权威目标，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话时不误判完成；并提供目标工具；无原生 `/goal` 的 Provider（Claude/DSH 等）可经 Command Center「设置会话目标」创建目标。（派单 63 返工 1 修订：工具不再只有完成/取消——交互式根会话始终注入 `session_goal_start`（REQ-18），目标生效时另注入 `session_goal_update`（REQ-20）与完成/取消工具及完整权威规则。）
+- 原始需求：目标激活期间每次打开交互根会话都注入目标模式权威规则：胶囊最新目标全文为唯一权威目标，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话时不误判完成；并提供目标工具；无原生 `/goal` 的 Provider（Claude/DSH 等）可经 Command Center「设置会话目标」创建目标。（派单 63 返工 1 修订：工具不再只有完成/取消——交互式根会话始终注入 `session_goal_start`（REQ-18），目标生效时另注入 `session_goal_update`（REQ-20）与完成/取消工具及完整权威规则。）（派单 73-A 修订：真实宿主仅在进程打开时触发一次 open.before——交互式根会话无论是否已有生效目标始终注入全部 4 个目标工具，无生效目标时 update/complete/cancel 确定性拒绝；启动/变更/接力/续跑四条结构化消息自包含退出契约。）
 - 验收场景与真实宿主契约：
-  1. 仅交互根会话注入（后台、非交互、含 `paseo.parent-agent-id` 标签的子会话排除）；交互式根会话始终注入 `session_goal_start` 与简短启动提示，目标生效时另注入 `session_goal_update` / `session_goal_complete` / `session_goal_cancel` 与完整权威规则（无目标或已归档只注入 start）；按 `capabilities` 条件注入：`tools === false` 不附工具、`disabledTools` 过滤、`appendSystemPrompt === false` 不注入规则；规则文本始终包含标记回退输出方式。
-  2. `session_goal_complete` / `session_goal_cancel` 工具 execute 经引擎串行事务关闭目标，失败返回脱敏结构化错误；`session_goal_start` 的确定性边界见 REQ-18，`session_goal_update` 见 REQ-20；Command Center 项打开目标设置屏，经 `session-workbench.goal.control` RPC 创建/编辑。
+  1. 仅交互根会话注入（后台、非交互、含 `paseo.parent-agent-id` 标签的子会话排除）；交互式根会话无论当前是否已有生效目标，始终注入全部 4 个目标工具 `session_goal_start` / `session_goal_update` / `session_goal_complete` / `session_goal_cancel`（派单 73-A：真实宿主仅在进程打开时触发一次 `agent.open.before`，中途经 /goal、面板、Command Center 或 session_goal_start 激活的目标必须能在同会话生命周期内用同一批工具实例更新/关闭），各工具遵守 `disabledTools`；无生效目标时仅注入简短提示（含目标启动后可用的管理工具/标记指引），目标生效时另注入完整权威规则；按 `capabilities` 条件注入：`tools === false` 不附工具、`appendSystemPrompt === false` 不注入规则；规则文本始终包含标记回退输出方式。
+  2. `session_goal_complete` / `session_goal_cancel` 工具 execute 经引擎 `closeVerified` 确定性守卫（派单 73-A，与 startVerified/updateVerified 同型）：插件未停止 → 仅交互式根会话 → 事务内新鲜读核实 goalVisible，无生效目标 fail-closed 返回「本会话当前没有生效目标，无需关闭」（零写入、绝不覆盖历史文档），存在生效目标时关闭目标并清空 loop（取消定时器、清理 confirmPending/confirmIdleScan）；失败返回脱敏结构化错误。`session_goal_start` 成功返回的 message 同步告知：后续如需调整可调 `session_goal_update`，全部完成并经实测验证后可调 `session_goal_complete` 或输出 `<!-- GOAL_COMPLETE -->` 退出。面板/RPC 的 control complete/cancel 行为保持不变；`session_goal_start` 的确定性边界见 REQ-18，`session_goal_update` 见 REQ-20；Command Center 项打开目标设置屏，经 `session-workbench.goal.control` RPC 创建/编辑。
+  3. 派单 73-A 自包含退出契约：`buildGoalStartMessage` / `buildGoalUpdateMessage` / `buildGoalRelayMessage` / `buildGoalContinuationMessage` 四条结构化消息全部明确携带「目标全部完成并经实测验证后，调用 `session_goal_complete` 工具或在回复中输出 `<!-- GOAL_COMPLETE -->`；中途需调整目标请调用 `session_goal_update`；若用户已取消/删除目标，请立即停止并调用 `session_goal_cancel` 或输出 `<!-- GOAL_CANCELLED -->`」，不依赖系统提示注入时机；严格维持零裸 /goal 字样。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `open.before 注入权威规则与启动/更新/完成/取消工具`
   - `tests/goal/engine.test.ts` :: `capabilities 降级`
-  - `tests/goal/engine.test.ts` :: `后台/子会话/非交互会话不注入；无目标或已归档只注入 start`
+  - `tests/goal/engine.test.ts` :: `后台/子会话/非交互会话不注入；无目标或已归档注入全部 4 工具但后三者确定性拒绝（派单 73-A）`
   - `tests/goal/engine.test.ts` :: `目标工具`
-  - `tests/goal/start.test.ts` :: `start 注入：无目标根会话只拿 start；子会话/后台/非交互什么都拿不到`
+  - `tests/goal/start.test.ts` :: `start 注入：无目标根会话拿全部 4 个目标工具；子会话/后台/非交互什么都拿不到（派单 73-A）`
   - `tests/goal/start.test.ts` :: `update 注入：目标生效时根会话拿到 start/update/complete/cancel 与权威规则`
+  - `tests/goal/mid-session.test.ts` :: `中途激活契约：无目标根会话单次 open.before 拿到全部 4 个目标工具（派单 73-A）`
+  - `tests/goal/mid-session.test.ts` :: `无生效目标：update/complete/cancel 确定性拒绝零写入；历史文档绝不覆盖（派单 73-A）`
+  - `tests/goal/mid-session.test.ts` :: `closeVerified 边界：子会话/后台会话调用 complete/cancel 拒绝零写入（派单 73-A）`
+  - `tests/goal/mid-session.test.ts` :: `忠实单次 open.before 生命周期：中途 start → 续跑自包含 → 同一工具实例 update/complete → 后续 0 续跑（派单 73-A）`
+  - `tests/goal/mid-session.test.ts` :: `capabilities.tools=false：凭续跑消息的 <!-- GOAL_COMPLETE --> 标记关闭目标（派单 73-A）`
+  - `tests/goal/prompt.test.ts` :: `派单 73-A：启动/变更/接力/续跑四条消息自包含退出契约（更新/完成/取消工具与标记）`
 
 ### REQ-06：需求清单工具与提示词（继承 requirement-checklist）
 - 状态：`active`
@@ -263,11 +272,13 @@
 - 验收场景与真实宿主契约：
   1. 注入时钟与失败注入下后台链路零 unhandledRejection（process 级监听断言）；dispose 后到期定时器不再发送。
   2. send 替身严格还原 0.22.0 判重契约（同 id 同文本幂等、同 id 不同文本永久冲突），引擎连续续跑 messageId 绝不重复。
+     派单 73-A：续跑 messageId 的 ref 改为定长 `r{revision}-c{序号}-{turnId sha256 前 8 位十六进制}`（turnId 为空不带哈希段），不再拼接任意长度原始 turnId，杜绝真实 ACP 回环（acp:<messageId> 包装）下的递归嵌套膨胀；messageId 仍唯一且防重安全。
   3. 统一入口 cleanup 解除全部五个钩子（含 0.22.0 的 workspace.archive.before）；低版本宿主降级路径 cleanup 仍完整幂等。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `后台失败零 unhandledRejection`
   - `tests/goal/engine.test.ts` :: `send 判重契约`
+  - `tests/goal/mid-session.test.ts` :: `真实 ACP 回环：5 轮续跑 messageId 定长 ≤120、无二次嵌套、lastContinuedTurnId ≤128、防重仍有效（派单 73-A）`
   - `tests/goal/engine.test.ts` :: `dispose 取消全部定时器`
   - `tests/shared/unified-server.test.ts` :: `统一入口：workspace.archive.before 注册且 dispose 时解除`
   - `tests/shared/unified-server.test.ts` :: `统一入口：<0.22.0 宿主 workspace.archive.before 降级`
@@ -319,6 +330,7 @@
   1. `session_goal_start(text, rationale)`：text 为 AI 充分理解后整理的完整目标正文（1–8000 字，建议含目标、成功标准、关键约束，不是用户原话摘抄）；rationale 一句话判断依据（必填 ≤500 字，写入文档供审计）。交互式根会话 `agent.open.before` 始终注入该工具与简短提示；子会话、后台、非交互会话不注入任何目标工具。意图由 AI 判断，程序只守确定性边界。
   2. 确定性边界（程序判定，任一不过拒绝且不写任何数据）：① 只允许交互式根会话调用（`context.agent.parentAgentId/background` + 新鲜快照 `labels["paseo.parent-agent-id"]`/`background`，与 onOpenBefore 一致）；② 已有生效目标拒绝并提示改用 `session_goal_update`（事务内新鲜读再守一道）；③ 本回合必须由真实用户消息触发——`latestInboundMessage` 从 tail wholeTurns 页取最新入站消息：`user_message` 且 messageId/clientMessageId 均不带 `session-workbench:` 前缀 → 允许；本插件续跑/接力消息（前缀命中）、其他会话消息/通知/定时任务（宿主投影为 `tool_call`，callId 前缀 `paseo-agent-message:` / `paseo-system:` / `paseo-change-request:`）、整页无入站消息 → 一律拒绝；读取失败 fail-closed 拒绝。宿主依据（0.22.0，解包副本与安装 asar SHA256 全等）：session.js:8630-8754、agent-subscriptions/index.js:315-329、envelope.js:104-112/253-266/285-368、agent-manager.js:196-207/6273-6301、agent-prompt.js:281-282/351-353；真实时间线样本与夹具溯源见 `artifacts/goal-zero/fix-63/_scratch/trigger-source-evidence.md`。
   3. 通过后沿用 set 事务新建（revision 递增），写入 `origin: "ai"`、`rationale`、`triggerMessageId`（触发消息的宿主稳定标识 messageId/clientMessageId）；不发送 set 通知（AI 正处回合中），之后由 reconcile 照常接管续跑；已完成/已取消/已删除（非生效）文档不阻止新建。
+     派单 73-A：成功返回的 message 同步告知后续如需调整可调 `session_goal_update`，全部完成并经实测验证后可调 `session_goal_complete` 或输出 `<!-- GOAL_COMPLETE -->` 退出目标模式。
   4. 胶囊清楚标出「AI 根据你的消息启动」（执行状态仍在），面板显示 rationale；用户一键删除即彻底退出（沿用现有删除语义）；旧文档无 origin 按 user 处理不显示来源。
 - 验证级别：`auto`
 - 自动化验证：
@@ -330,8 +342,9 @@
   - `tests/goal/start.test.ts` :: `start 允许：目标已完成/已删除（非生效）时可新建，revision 递增`
   - `tests/goal/start.test.ts` :: `start fail-closed：时间线读取失败 → 拒绝且不写入`
   - `tests/goal/start.test.ts` :: `start 参数边界：text 1–8000 字、rationale 必填限长 500 由 schema 强制`
-  - `tests/goal/start.test.ts` :: `start 注入：无目标根会话只拿 start；子会话/后台/非交互什么都拿不到`
+  - `tests/goal/start.test.ts` :: `start 注入：无目标根会话拿全部 4 个目标工具；子会话/后台/非交互什么都拿不到（派单 73-A）`
   - `tests/goal/start.test.ts` :: `start 之后回合结束由 reconcile 照常接管续跑`
+  - `tests/goal/mid-session.test.ts` :: `忠实单次 open.before 生命周期：中途 start → 续跑自包含 → 同一工具实例 update/complete → 后续 0 续跑（派单 73-A）`
   - `tests/goal/trigger-source.test.ts` :: `触发判定：真实用户消息（UUID/回放 chunk 形状）→ user`
   - `tests/goal/trigger-source.test.ts` :: `触发判定：本插件续跑/接力消息（session-workbench 前缀）→ plugin`
   - `tests/goal/trigger-source.test.ts` :: `触发判定：agent_message/通知/heartbeat/change-request → non-user`
@@ -350,15 +363,15 @@
 - 来源：用户原始指令（2026-12-20 批注 1，同 REQ-18；派单 63 返工 1 §B）
 - 原始需求：用户批注原文「后续执行中，AI 自己发现的补充、用户给出的新要求或补充，AI 都应重新整理并更新目标。」（派单 63 返工 1 §B）
 - 验收场景与真实宿主契约：
-  1. `session_goal_update(text, changeNote)` 仅在目标生效时注入；只允许交互式根会话调用（判定同 REQ-18）；text 为重新整理后的最新完整目标正文（覆写，不是追加碎片，1–8000 字），changeNote 一句话变更说明（必填 ≤500 字）。
+  1. `session_goal_update(text, changeNote)` 交互式根会话始终注入（派单 73-A：真实宿主仅触发一次 open.before，中途激活的目标必须可更新）；只允许交互式根会话调用（判定同 REQ-18）；text 为重新整理后的最新完整目标正文（覆写，不是追加碎片，1–8000 字），changeNote 一句话变更说明（必填 ≤500 字）。
   2. 每次更新 revision+1 并写入修订历史 `{ text, changeNote, source: "ai" | "user", at }`，保留最近 20 条（GOAL_HISTORY_LIMIT），面板可查看；用户面板手动编辑走 control update：历史 source user、默认仍发送变更通知（既有语义不变）；AI 更新绝不向本会话发送目标变更消息（避免自激循环）。
   3. 注入提示词补充：用户提出新要求或补充、AI 发现关键补充时调用 update 重新整理；不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。「胶囊最新目标是最高权威」规则不变。
-  4. 无生效目标时不注入 update，调用即拒绝且不写数据。
+  4. 无生效目标时调用 update 确定性拒绝且不写数据（fail-closed，绝不覆盖历史文档）；工具本身仍随交互式根会话注入（派单 73-A）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/start.test.ts` :: `update 成功：覆写正文、revision 递增、修订历史 source ai，绝不发送变更消息`
   - `tests/goal/start.test.ts` :: `update 历史有上限：保留最近 20 条，超出丢弃最旧`
-  - `tests/goal/start.test.ts` :: `update 拒绝：无生效目标时不注入，调用即拒绝且不写数据`
+  - `tests/goal/start.test.ts` :: `update 拒绝：无生效目标时仍注入但调用确定性拒绝且不写数据（派单 73-A）`
   - `tests/goal/start.test.ts` :: `update 拒绝：子会话调用 → 不写数据`
   - `tests/goal/start.test.ts` :: `update 注入：目标生效时根会话拿到 start/update/complete/cancel 与权威规则`
   - `tests/goal/start.test.ts` :: `用户手动编辑回归：仍发送变更消息，修订历史 source user`
@@ -441,3 +454,4 @@
 - `2026-12-20`：派单 63 返工 1（用户批注否决「逐字引用 + 意图词」方案，主控设计修正优先）：REQ-18 按批注重写——`session_goal_start(text, rationale)` 意图由 AI 判断，程序只守确定性边界（根会话 / 已有生效目标拒绝并提示 update / 本回合必须由真实用户消息触发）；删除 userQuote、逐字与意图词校验及 shared/goal/intent.ts；origin 改 `"ai"`，新增 rationale/triggerMessageId，删除 originQuote。触发来源判定先对照 0.22.0 宿主源码核实（session.js / envelope.js / agent-manager.js / agent-prompt.js / agent-subscriptions，文件:行号与真实时间线样本见 _scratch/trigger-source-evidence.md，解包副本与安装 asar SHA256 全等）：通知/其他会话消息/定时任务经宿主投影为 tool_call 而非 user_message，本插件消息按 messageId 前缀识别。新增 REQ-20 `session_goal_update(text, changeNote)`：目标生效时注入、覆写正文、修订历史最近 20 条（source ai/user）、AI 更新不发变更消息、用户手动编辑仍发通知；提示词禁止借更新删要求/降标准。胶囊标出「AI 根据你的消息启动」，面板显示 rationale 与修订历史。REQ-19 离线回查不变。返工新测试先红后绿（node 红基线 20 失败 + UI 3 失败实测在案），触发来源判定测试连跑 20 次全绿取代原逐字核实连跑要求。
 - `2026-12-20`：派单 67（用户批注拍板 batch 22cfec1d 批注 2「同意」）新增 REQ-21「客户端斜杠命令全权接管 /goal，单一权威目标架构」：addSlashCommand("goal") 发送前拦截（context agent，兼容守卫 + cleanup），parseGoalSlashArgs 单一权威解析（空参开面板/clear/cancel→delete/resume→resume/文本→set notify:true/超 8000 拒绝）；control 收口（set 替换发变更通知、resume 拒绝复活历史目标、closeGoal 清空 loop）；废弃 nativeGoalProvider 宽限让出特判与 native-grace/reopened/nativeGraceMs 死代码（schema 保留旧字段兼容，新写入统一 null，服务端兜底保留）；插件文案零裸 /goal + 续跑/接力自检验收纪律；C2 收敛 native-selection-menu 降级公告/failureText 经 sanitizeText。同步修订 REQ-01（set 通知语义）、REQ-02/REQ-17（单轨与 resume 收紧、closeGoal 复位）、REQ-04（客户端主路径 + 服务端兜底）、REQ-10（C2 脱敏）及非目标。新测试先红后绿（node 14 红 + UI 5 红 + C2 1 红实测在案），时序/引擎新测试连跑 20 次全绿；仅提交推送 dev，不发版不动 main/tag（等待 65-E 门禁同步后统一 v0.1.4）。
 - `2026-12-20`：派单 69（64-G5 独立复查 R2-G5-01..04 一次根治，主控已核实 4 条属实）：① R2-G5-01 fingerprintOf 纳入宿主自有实时工作字段（waitingOn/localWaitingOn/backgroundWork.count/nextTurnPending，严格区分 undefined 与 0），等待态工作清零自动续跑不再被去重吞掉，新增 4 条指纹时序回归（连跑 20 次）；② R2-G5-02 OVERVIEW 头部去硬编码版本，版本单一权威由 package.json/清单与版本说明节承载；③ R2-G5-03 需求面板/批注编辑弹窗/胶囊 toast/会话错误态/Web 错误展示/需求工具 errorResult 统一经 sanitizeError/sanitizeText，REQ-07「展示错误原文」修订为「展示脱敏错误提示」消除与 REQ-15 矛盾；④ R2-G5-04 运行中 delete 退出指令发送失败统一结构化中文报错（目标已删除…），面板 goal 空+错误时优先展示脱敏错误与关闭按钮、不再渲染读取占位。全部先红后绿（node 5 红 + vitest 1 红 + UI 3 红实测在案），REQ-01/02/07/15/17 绑定同步。
+- `2026-12-20`：派单 73-A（派单 72 在公司-pc 真实 Paseo 0.22.0 宿主实测 v0.1.5 基线 d4d8194 暴露的两处必修级真机缺陷根治，证据 artifacts/goal-zero/e2e-72/report.md）：① 缺陷 A——交互式根会话 agent.open.before 无论是否已有生效目标始终注入全部 4 个目标工具（真实宿主仅在进程打开时触发一次 open.before，中途激活目标不再必空转 30/30）；新增 closeVerified 确定性守卫（complete/cancel 改调，无生效目标 fail-closed 零写入绝不覆盖历史文档，有生效目标关闭并清空 loop，面板/RPC control 不变）；session_goal_start 成功返回同步告知更新/完成退出指引；启动/变更/接力/续跑四条结构化消息全部自包含退出契约（session_goal_update / session_goal_complete / <!-- GOAL_COMPLETE --> / session_goal_cancel / <!-- GOAL_CANCELLED -->），维持零裸 /goal。② 缺陷 B——续跑 messageId ref 改定长 r{revision}-c{序号}-{turnId sha256 前 8 位}（turnId 为空不带哈希段），根治真实 ACP/DSH 把上一条 messageId 包装为下一轮 turnId（acp:<messageId>）导致的 30 层递归嵌套膨胀；lastContinuedTurnId 防重完全保留；其余 sendGoal 调用核查均为 String(doc.revision) 无同类隐患。REQ-05/02/18/20 修订并绑定新测试（REQ-16 messageId 口径同步加注）。7 条新回归全部先红后绿（mid-session 6 条红基线 + prompt 退出契约 1 条红基线实测在案）；既有 7 处旧契约断言按新契约同步更新（3 处工具注入数量 + 4 处 messageId 格式，未削弱其他断言）；全套门禁全绿，新回归文件连跑 20 次 0 失败；仅提交推送 dev，不发版不动 main/tag。

@@ -6,6 +6,8 @@ import type { GoalDoc } from "./contracts";
  * 高于任何历史消息、旧系统提示或 Stop hook 旧文本。
  * 派单 67：插件自身文案零裸 /goal 字样（底层执行器会扫描提示词文本中的
  * /goal 误激活原生目标循环）；用户自己写的 doc.text 原样透传不改。
+ * 派单 73-A：真实宿主仅在进程打开时触发一次 open.before，启动/变更/接力/续跑
+ * 四条结构化消息全部自包含退出契约（更新/完成/取消的工具与标记），不依赖注入时机。
  */
 
 export const SESSION_GOAL_COMPLETE_TOOL = "session_goal_complete";
@@ -22,12 +24,20 @@ export function buildGoalStartHint(): string {
     "【会话目标模式 · 启动工具】",
     `当你理解用户希望你以目标模式持续执行（而非一次性问答）时，调用 \`${SESSION_GOAL_START_TOOL}\`：text 是你充分理解后整理的完整目标（目标、成功标准、关键约束），不是用户原话摘抄；rationale 一句话说明你的判断依据。`,
     "插件会程序核实：本回合必须由真实用户消息触发（自主续跑、子会话通知、定时任务触发的回合一律拒绝）、只允许交互式根会话、已有生效目标时拒绝（改用更新工具）。",
+    `目标启动后可用 \`${SESSION_GOAL_UPDATE_TOOL}\` 调整目标；全部完成并经实测验证后用 \`${SESSION_GOAL_COMPLETE_TOOL}\` 或 \`<!-- GOAL_COMPLETE -->\` 标记关闭；用户取消/删除目标时用 \`${SESSION_GOAL_CANCEL_TOOL}\` 或 \`<!-- GOAL_CANCELLED -->\` 标记退出。`,
   ].join("\n");
 }
 
 function goalBlock(text: string): string {
   return `<session-goal>\n${text}\n</session-goal>`;
 }
+
+/**
+ * 自包含退出契约（派单 73-A）：启动/变更/接力/续跑四条结构化消息全部携带。
+ * 中途激活目标（/goal、面板、Command Center 或 session_goal_start）后，
+ * AI 即使没有重新打开会话，也能从消息本身得知更新/完成/取消的工具与标记。
+ */
+const GOAL_EXIT_CONTRACT = `目标全部完成并经实测验证后，调用 \`${SESSION_GOAL_COMPLETE_TOOL}\` 工具或在回复中输出 \`<!-- GOAL_COMPLETE -->\`；中途需调整目标请调用 \`${SESSION_GOAL_UPDATE_TOOL}\`；若用户已取消/删除目标，请立即停止并调用 \`${SESSION_GOAL_CANCEL_TOOL}\` 或输出 \`<!-- GOAL_CANCELLED -->\`。`;
 
 /** agent.open.before 注入的目标模式权威规则；只提及本次实际附带的工具。 */
 export function buildGoalModePrompt(doc: GoalDoc, toolNames: readonly string[]): string {
@@ -63,7 +73,8 @@ export function buildGoalUpdateMessage(doc: GoalDoc): string {
     `【会话目标变更 · 权威通知（revision ${doc.revision}）】`,
     "用户已更新本次会话目标。以下最新全文是唯一权威目标，立即取代此前任何目标文本：",
     goalBlock(doc.text),
-    "请按新目标继续执行；旧目标及其未完成步骤作废。完成时按目标模式规则关闭目标。",
+    "请按新目标继续执行；旧目标及其未完成步骤作废。",
+    GOAL_EXIT_CONTRACT,
   ].join("\n");
 }
 
@@ -74,7 +85,7 @@ export function buildGoalStartMessage(doc: GoalDoc): string {
     "用户为本次会话设置了目标。以下全文是唯一权威目标（高于任何历史消息或旧提示文本）：",
     goalBlock(doc.text),
     "请立即开始朝该目标执行；未全部实测验证完成前不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",
-    "完成时按目标模式规则关闭目标；若用户取消/删除目标，立即停止并输出 <!-- GOAL_CANCELLED -->。",
+    GOAL_EXIT_CONTRACT,
   ].join("\n");
 }
 
@@ -86,7 +97,8 @@ export function buildGoalRelayMessage(doc: GoalDoc): string {
     goalBlock(doc.text),
     "请从当前进度继续朝该目标执行，不要重复已完成的工作，也不要询问目标是什么；未全部实测验证完成前不要提前停止。",
     "自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。",
-    "等待子会话/后台工作时正常挂起；完成时按目标模式规则关闭目标。",
+    "等待子会话/后台工作时正常挂起。",
+    GOAL_EXIT_CONTRACT,
   ].join("\n");
 }
 
@@ -98,7 +110,7 @@ export function buildGoalContinuationMessage(doc: GoalDoc, continuationNumber: n
     goalBlock(doc.text),
     "请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",
     "自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。",
-    "完成时按目标模式规则关闭目标；若用户已取消/删除目标，立即停止并输出 <!-- GOAL_CANCELLED -->。",
+    GOAL_EXIT_CONTRACT,
   ].join("\n");
 }
 
