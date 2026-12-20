@@ -66,7 +66,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.5（2026-12-20）
 
 64-G5 复查四条发现一次根治（派单 69，R2-G5-01..04）：
 
