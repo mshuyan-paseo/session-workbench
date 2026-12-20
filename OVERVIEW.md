@@ -73,7 +73,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.8（2026-12-20）
 
 派单 79：根治目标面板点击「编辑」白屏 + 精简冗余「完成」按钮 + 补齐真实 UI 渲染与交互 E2E（基线 dev `70c2937` / v0.1.7，仅推 dev 不发版）：
 
