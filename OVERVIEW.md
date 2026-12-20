@@ -1,6 +1,6 @@
 # 会话工作台
 
-版本 0.1.3（历史见文末「版本说明」），需要 Paseo 守护进程与客户端 0.21.5 或更高版本（清单要求 `>=0.21.5`；SDK pin 对齐 `0.22.0`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
+版本历史见文末「版本说明」，需要 Paseo 守护进程与客户端 0.21.5 或更高版本（清单要求 `>=0.21.5`；SDK pin 对齐 `0.22.0`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
@@ -65,6 +65,15 @@ node scripts/check-host-compile.mjs . --managed-install
 `npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
 
 ## 版本说明 / Version notes
+
+### Unreleased
+
+64-G5 复查四条发现一次根治（派单 69，R2-G5-01..04）：
+
+- R2-G5-01：目标引擎 agent_update 指纹纳入宿主自有实时工作字段（waitingOn/localWaitingOn/backgroundWork.count/nextTurnPending，严格区分 undefined 与 0）——等待态工作清零后自动续跑不再被去重吞掉；插件从不写回这些字段，无反馈环。
+- R2-G5-02：正文头部不再手工重复版本号，版本单一权威由 package.json / paseo-plugin.json 与本节承载。
+- R2-G5-03：需求面板/批注编辑弹窗/批注胶囊 toast/会话错误态/Web 批注错误展示与需求工具 errorResult 统一经 shared/sanitize 脱敏限长，消除与 REQ-15 的措辞矛盾（REQ-07 同步修订）。
+- R2-G5-04：运行中删除目标且退出指令发送失败时，统一结构化中文报错「目标已删除，但退出指令发送失败：…」（与 set/update 同契约）；面板在 goal 已空但错误存在时优先展示脱敏错误与关闭按钮，不再渲染误导性「正在读取会话目标…」占位。
 
 ### v0.1.4（2026-12-20）
 

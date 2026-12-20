@@ -1,6 +1,7 @@
 import { AnnotationStore } from '../../shared/store.ts';
 import { scopeKey, type Anchor, type Scope } from '../../shared/model.ts';
 import type { MobileRequest, MobileStateSnapshot } from '../../shared/mobile-rpc.ts';
+import { sanitizeError } from '../../shared/sanitize.ts';
 
 /**
  * One annotation session per host/workspace/agent scope. Every platform
@@ -145,7 +146,7 @@ class HostSession implements AnnotationSession {
     if (this.lastEpoch !== undefined && snapshot.epoch === this.lastEpoch && snapshot.seq <= this.lastSeq) return;
     let store: AnnotationStore;
     try { store = readOnlyStore(snapshot.raw); }
-    catch (error) { this.error = error instanceof Error ? error.message : String(error); this.emit(); return; }
+    catch (error) { this.error = sanitizeError(error); this.emit(); return; }
     this.lastEpoch = snapshot.epoch; this.lastSeq = snapshot.seq;
     this.store = store;
     this.ready = true; this.error = ''; this.emit();
@@ -166,7 +167,7 @@ class HostSession implements AnnotationSession {
         if (this.unsubscribe === handle) this.unsubscribe = undefined;
         // The next load() must be able to rebuild the subscription. Surface the
         // reason instead of leaving the panel silently frozen on the last frame.
-        if (error) { this.error = error.message; this.emit(); }
+        if (error) { this.error = sanitizeError(error); this.emit(); }
       },
     );
     // A subscription that closed while it was being established is already
@@ -186,7 +187,7 @@ class HostSession implements AnnotationSession {
       this.inFlight = Math.max(0, this.inFlight - 1);
       if (this.inFlight === 0 && this.refCount === 0) this.scheduleIdleDispose();
     });
-    this.queue = settled.catch(error => { if (this.disposed) return; this.error = error instanceof Error ? error.message : String(error); this.emit(); });
+    this.queue = settled.catch(error => { if (this.disposed) return; this.error = sanitizeError(error); this.emit(); });
     return settled;
   }
   load(): Promise<void> {

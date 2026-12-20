@@ -349,7 +349,7 @@ test("panel：点击清理——清理中禁用防重入；有剩余项原地展
   await unmountStructure(all);
 });
 
-test("panel：清理失败——错误原文展示、不关闭面板、可重试", async () => {
+test("panel：清理失败——脱敏错误展示、不关闭面板、可重试", async () => {
   const view = viewOf([item({ status: "done" })]);
   setAgentView("agent-a", view);
   let fail = true;
@@ -595,7 +595,7 @@ test("panel：取消需求按钮发送 set_status cancelled；已结束项展开
   await unmountStructure(renderer);
 });
 
-test("panel：手动关单失败展示错误原文（alert）不关闭；关单进行中统一 busy 锁防重入", async () => {
+test("panel：手动关单失败展示脱敏错误（alert）不关闭；关单进行中统一 busy 锁防重入", async () => {
   const view = viewOf([
     item({ id: "R1", title: "甲", latestNote: "进展" }),
     item({ id: "R2", title: "乙", status: "done" }),
@@ -721,5 +721,26 @@ test("panel：关单进行中（busy）点击关单按钮同样不触发收起�
   expect(rowById(renderer, "R1").props.accessibilityState).toEqual({ expanded: false });
   expect(textsOf(renderer.toJSON())).not.toContain("进展");
   expect(btnByLabel(renderer, "清理已完成和已取消的需求").props.disabled).toBe(false);
+  await unmountStructure(renderer);
+});
+
+test("panel：写失败错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）", async () => {
+  const view = viewOf([item({ id: "R1", title: "甲" })]);
+  setAgentView("agent-a", view);
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action === "set_status") throw new Error("关单失败 Bearer secret-xyz token=abc123 password=p4ss");
+    if (input?.action === "clear_closed") throw new Error("清理失败 Bearer secret-xyz token=abc123 password=p4ss");
+    return HIDDEN_VIEW;
+  };
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  await act(async () => { rowById(renderer, "R1").props.onPress(); });
+  await act(async () => { btnByLabel(renderer, "标记完成 R1").props.onPress(); await Promise.resolve(); });
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).toContain("关单失败");
+  expect(texts).not.toContain("secret-xyz");
+  expect(texts).not.toContain("abc123");
+  expect(texts).not.toContain("p4ss");
+  expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(1);
   await unmountStructure(renderer);
 });

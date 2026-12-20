@@ -253,6 +253,29 @@ test("编辑弹窗：新建批注无删除按钮；编辑已有批注可删除�
   await unmountStructure(failRenderer);
 });
 
+test("编辑弹窗：保存失败错误经统一脱敏——无明文秘密、弹窗保留（R2-G5-03）", async () => {
+  const failing = createStorageDouble();
+  failing.client.rpc = async () => { throw new Error("主机写入失败 Bearer secret-xyz token=abc123 password=p4ss"); };
+  const failEditor = createEditorController();
+  const FailingPill = buildPill(failing.client, failEditor);
+  const failRenderer = await renderStructure(h(FailingPill, pillProps()));
+  await act(async () => { await Promise.resolve(); });
+  failEditor.openEditor(scope, anchor);
+  await act(async () => { await Promise.resolve(); });
+  const failInput = failRenderer.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题")[0]!;
+  await act(async () => { failInput.props.onChangeText("会失败的问题"); });
+  const failSave = failRenderer.root.findAll((n: any) => n.props?.accessibilityLabel === "保存批注")[0]!;
+  await act(async () => { failSave.props.onPress(); await Promise.resolve(); });
+  const texts = textsOf(failRenderer.toJSON()).join(" ");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).toContain("主机写入失败");
+  expect(texts).not.toContain("secret-xyz");
+  expect(texts).not.toContain("abc123");
+  expect(texts).not.toContain("p4ss");
+  expect(failRenderer.root.findAll((n: any) => (n.type as string) === "Modal")).toHaveLength(1);
+  await unmountStructure(failRenderer);
+});
+
 test("批注结构卫生：胶囊/弹层/弹窗 × wide/compact 全状态按钮绝不嵌套按钮", async () => {
   await storage.apply({ op: "add", scope, anchor, question: "卫生检查" });
   for (const layout of [wide, compact]) {

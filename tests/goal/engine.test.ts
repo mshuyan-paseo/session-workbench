@@ -678,3 +678,35 @@ test("set 通知发送失败：目标已保存并明确报错（与 update 同�
   );
   assert.equal(f.goal("a")!.text, "目标", "目标本体已保存");
 });
+
+test("delete 退出指令发送失败：目标已删除且 loop 清空，统一脱敏报错，后续无续跑（R2-G5-04）", async () => {
+  const f = setup();
+  f.seed("a", { status: "running" });
+  await f.engine.control({ agentId: "a", action: "set", text: "运行中目标" });
+  const doc = f.goal("a")!;
+  doc.loop = { state: "running", reason: null, since: BASE, attempts: 0, lastTurnId: "t0" };
+  f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = doc;
+  const originalRef = f.api.agents.ref.bind(f.api.agents);
+  f.api.agents.ref = (id: string) => {
+    const handle = originalRef(id);
+    return { ...handle, send: async () => { throw new Error("宿主暂时不可用 token=abcdefghijklmnop"); } };
+  };
+  await assert.rejects(
+    f.engine.control({ agentId: "a", action: "delete" }),
+    /目标已删除，但退出指令发送失败/,
+  );
+  const deleted = f.goal("a")!;
+  assert.equal(deleted.active, false, "目标本体已删除");
+  assert.equal(deleted.status, "deleted");
+  assert.equal(deleted.loop, undefined, "loop 已清空");
+  // 错误经统一脱敏：不含明文秘密。
+  try {
+    await f.engine.control({ agentId: "a", action: "delete" });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    assert.ok(!message.includes("abcdefghijklmnop"), "错误脱敏");
+  }
+  f.clock.advance(600_000);
+  await flush();
+  assert.equal(f.sends.length, 0, "删除后绝不续跑");
+});

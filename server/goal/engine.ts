@@ -367,7 +367,12 @@ export class GoalEngine {
     if (input.action === "delete" && doc) {
       const snapshot = await this.api().agents.ref(agentId).refresh();
       if (snapshot?.agent?.status === "running") {
-        await this.sendGoal(agentId, buildGoalExitMessage(), "goal-exit", String(doc.revision));
+        // R2-G5-04：与 set/update 同一契约——目标已删除，退出指令发送失败统一结构化中文报错（脱敏）。
+        try {
+          await this.sendGoal(agentId, buildGoalExitMessage(), "goal-exit", String(doc.revision));
+        } catch (error) {
+          throw new Error(`目标已删除，但退出指令发送失败：${sanitizeText(error)}`);
+        }
       }
     }
     return { goal: doc };
@@ -883,7 +888,13 @@ export class GoalEngine {
   }
 
   private fingerprintOf(agent: GoalAgentListItem, goal: GoalDoc): string {
-    return [agent.status, goal.revision, goal.continuationCount, goal.lastContinuedTurnId, goal.loop?.state ?? "", goal.loop?.reason ?? "", goal.loop?.attempts ?? 0].join("|");
+    // R2-G5-01：纳入宿主自有实时工作字段（插件从不写回，无反馈环）；
+    // 严格区分 undefined（""/false 缺失）与 0，工作清零必须触发 reconcile。
+    return [
+      agent.status, goal.revision, goal.continuationCount, goal.lastContinuedTurnId,
+      goal.loop?.state ?? "", goal.loop?.reason ?? "", goal.loop?.attempts ?? 0,
+      agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork?.count ?? "", agent.nextTurnPending ?? false,
+    ].join("|");
   }
 
   /** 宿主 agent_update：目标还在且状态/记录变化时汇入 reconcile（指纹去重防反馈循环）。 */

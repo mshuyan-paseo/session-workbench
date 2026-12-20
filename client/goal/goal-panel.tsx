@@ -188,7 +188,18 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
       style={{ width: compact ? "100%" : 380, maxWidth: "100%", flexShrink: 1, minHeight: 0, paddingTop: compact ? 0 : 4, paddingBottom: 4, paddingHorizontal: 12, gap: m.gap }}
     >
       {!goal ? (
-        <Text style={{ fontSize: sm, color: c.foregroundMuted, paddingVertical: 12 }}>正在读取会话目标…</Text>
+        error ? (
+          // R2-G5-04：刚删除成功但退出指令发送失败时，广播已将 goal 置空——
+          // 优先展示脱敏错误与关闭按钮，绝不渲染误导性的「正在读取会话目标…」占位。
+          <>
+            <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning, paddingVertical: 12 }}>{error}</Text>
+            <View style={{ flexDirection: "row", justifyContent: "flex-start" }}>
+              {actionButton("关闭", "关闭目标面板", () => close())}
+            </View>
+          </>
+        ) : (
+          <Text style={{ fontSize: sm, color: c.foregroundMuted, paddingVertical: 12 }}>正在读取会话目标…</Text>
+        )
       ) : mode === "edit" ? (
         <>
           <Text style={{ fontSize: base, color: c.foreground }}>编辑会话目标</Text>

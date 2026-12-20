@@ -2,6 +2,7 @@ import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type 
 import { z } from "zod";
 import { requirementStatusSchema } from "../../shared/contracts.ts";
 import type { ListStatusFilter, RequirementService } from "./service.ts";
+import { sanitizeText } from "../../shared/sanitize.ts";
 
 export const REQUIREMENT_LIST_TOOL = "requirement_list";
 export const REQUIREMENT_UPSERT_TOOL = "requirement_upsert";
@@ -41,7 +42,8 @@ export function shouldInjectRequirementTools(request: RequirementToolInjectionRe
 }
 
 function errorResult(error: unknown): AgentToolResult {
-  const message = error instanceof Error ? error.message : String(error);
+  // R2-G5-03：工具错误与面板展示统一经唯一脱敏入口（REQ-15）。
+  const message = sanitizeText(error);
   return {
     text: JSON.stringify({ ok: false, error: message }),
     structuredContent: { ok: false, error: message },

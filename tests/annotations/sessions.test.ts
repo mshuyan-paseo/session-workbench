@@ -232,6 +232,34 @@ test('a daemon-closed subscription is rebuilt by the next load() and keeps mirro
   pc.dispose(); phone.dispose();
 }));
 
+test('subscription close and load failures surface sanitized errors (R2-G5-03)', async () => withFolder(async folder => {
+  const storage = new MobileStorage(folder);
+  let close: ((error?: Error) => void) | undefined;
+  const pc = connect(storage, { captureClosed: onClosed => { close = onClosed; } });
+  const session = pc.get(scope);
+  await session.load();
+  close!(new Error('宿主关闭了订阅 Bearer secret-xyz token=abc123 password=p4ss'));
+  assert.ok(session.error.includes('[REDACTED]'), 'close reason is redacted');
+  assert.ok(session.error.includes('宿主关闭了订阅'), 'readable hint preserved');
+  assert.ok(!session.error.includes('secret-xyz'));
+  assert.ok(!session.error.includes('abc123'));
+  assert.ok(!session.error.includes('p4ss'));
+  pc.dispose();
+
+  // load() 失败路径同样脱敏。
+  const failingStorage = { action: async () => { throw new Error('读取失败 Bearer secret-xyz token=abc123 password=p4ss'); }, watch: () => ({ ready: Promise.resolve(), unsubscribe() {} }) } as any;
+  const failing = connect(failingStorage);
+  const failSession = failing.get(scope);
+  // load() 按设计向调用方拒绝（调用方各自经脱敏展示）；会话错误态必须已脱敏。
+  await failSession.load().catch(() => {});
+  assert.ok(failSession.error.includes('[REDACTED]'), 'load error is redacted');
+  assert.ok(failSession.error.includes('读取失败'));
+  assert.ok(!failSession.error.includes('secret-xyz'));
+  assert.ok(!failSession.error.includes('abc123'));
+  assert.ok(!failSession.error.includes('p4ss'));
+  failing.dispose();
+}));
+
 test('scopes stay isolated across hosts and agents', async () => withFolder(async folder => {
   const storage = new MobileStorage(folder);
   const registry = connect(storage);

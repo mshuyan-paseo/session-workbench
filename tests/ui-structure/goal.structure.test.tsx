@@ -559,3 +559,28 @@ test("GoalPanel 修订历史：展示 changeNote 与来源（AI/用户），结�
   assertNoNestedButtons(renderer.toJSON());
   await unmountStructure(renderer);
 });
+
+test("GoalPanel 删除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "delete") {
+      // 宿主广播先于 RPC 返回：目标已删除（胶囊/面板 goal 置空），退出指令发送失败。
+      setGoalSnapshot("agent-a", null);
+      throw new Error("目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop");
+    }
+    return { goal: null };
+  };
+  let closed = 0;
+  const renderer = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
+  await pressByLabel(renderer, "删除会话目标");
+  await pressByLabel(renderer, "确认删除会话目标");
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("目标已删除，但退出指令发送失败");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).not.toContain("abcdefghijklmnop");
+  expect(texts).not.toContain("正在读取会话目标");
+  assertNoNestedButtons(renderer.toJSON());
+  await pressByLabel(renderer, "关闭目标面板");
+  expect(closed).toBe(1);
+  await unmountStructure(renderer);
+});

@@ -8,6 +8,7 @@ import type { AnnotationSession } from './sessions.ts';
 import { EditorModal } from './editor-modal.tsx';
 import { fontSizeOf } from './theme.ts';
 import { tagComposerPane } from './web.ts';
+import { sanitizeError } from '../../shared/sanitize.ts';
 
 function useSessionRevision(session: AnnotationSession): number {
   return useSyncExternalStore(session.subscribe, () => session.revision);
@@ -56,9 +57,9 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
       if (!current || !session.ready) return;
       try {
         const result = runtime.sync.reconcile(current, session.store, scope);
-        if (result === 'cleared-drafts') void session.clear().catch(error => toast.error(error instanceof Error ? error.message : String(error)));
+        if (result === 'cleared-drafts') void session.clear().catch(error => toast.error(sanitizeError(error)));
       }
-      catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
+      catch (error) { toast.error(sanitizeError(error)); }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [composer?.attachments, revision, session.ready, Boolean(composer)]);
     useLayoutEffect(() => {

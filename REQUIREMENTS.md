@@ -23,6 +23,7 @@
   - `tests/goal/engine.test.ts` :: `complete/cancel 关闭目标并隐藏胶囊`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalEditScreen`
+  - `tests/goal/engine.test.ts` :: `delete 退出指令发送失败：目标已删除且 loop 清空，统一脱敏报错，后续无续跑（R2-G5-04）`
 
 ### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
 - 状态：`active`
@@ -49,6 +50,10 @@
   - `tests/goal/engine.test.ts` :: `切模型续跑：插件接管后连续多回合持续续跑并清空原生段`
   - `tests/goal/reconcile.test.ts` :: `reconcile 接力错过：open.before 首检会话仍初始化`
   - `tests/goal/reconcile.test.ts` :: `reconcile 启动扫描：重启后空闲的目标会话被续上`
+  - `tests/goal/fingerprint.test.ts` :: `指纹纳入宿主工作字段：waiting → backgroundWork.count 1→0 自动续跑恰好一次`
+  - `tests/goal/fingerprint.test.ts` :: `指纹纳入宿主工作字段：waiting → waitingOn 1→0 自动续跑恰好一次`
+  - `tests/goal/fingerprint.test.ts` :: `指纹严格区分 undefined 与 0：waitingOn 缺失→0 同样触发 reconcile`
+  - `tests/goal/fingerprint.test.ts` :: `指纹去重防反馈环：续跑后仅 metadata 自写入（状态/工作字段不变）不重复续跑`
 
 ### REQ-03：续跑不误催、不盲续、有上限
 - 状态：`active`
@@ -124,13 +129,14 @@
 - 原始需求：输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按轨道几何展示需求行；waiting 待确认态醒目；单条手风琴展开看进展备注；未完成项可手动标记完成/取消；已结束项一键清理，清理到 0 胶囊自动收起；视图经官方 useAgent 原生响应式，重启后自动恢复，绝不串会话。
 - 验收场景与真实宿主契约：
   1. G2 真实渲染结构门禁覆盖胶囊显隐口径、面板全状态、手风琴与手动关单、清理交互、compact/wide 几何、按钮绝不嵌套按钮。
-  2. 手动关单与清理经 RPC 串行事务落 metadata，宿主广播全端；失败面板内展示错误原文不吞异常；busy/operating 锁防重入。
+  2. 手动关单与清理经 RPC 串行事务落 metadata，宿主广播全端；失败面板内展示脱敏错误提示不吞异常（派单 69 R2-G5-03 统一经 sanitizeError，消除与 REQ-15 的措辞矛盾）；busy/operating 锁防重入。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：混合`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `结构卫生`
   - `tests/requirements/client.test.ts` :: `requirementPill 文案口径`
   - `tests/requirements/set-status.test.ts` :: `set_status`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：写失败错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）`
 
 ### REQ-08：需求旧数据无损迁移（双键兼容 + 旧账本）
 - 状态：`active`
@@ -237,6 +243,7 @@
 - 原始需求：所有日志与错误展示经唯一脱敏入口：Bearer、URL 凭据、api_key/token/secret/password 键值、≥32 位秘密串先脱敏再限长 200 字符，绝不输出凭据明文。
 - 验收场景与真实宿主契约：
   1. 服务端钩子/引擎/迁移的警告日志与面板错误展示都经 sanitizeText/sanitizeError；换行折叠单行。
+     派单 69 R2-G5-03 收敛：需求面板/批注编辑弹窗/批注胶囊 toast/会话错误态/Web 批注错误展示与需求工具 errorResult 全部经唯一脱敏入口，无原始 error.message/String(err) 直出。
   2. 正常中文错误信息不被误脱敏。
 - 验证级别：`auto`
 - 自动化验证：
@@ -244,6 +251,10 @@
   - `tests/shared/sanitize.test.ts` :: `URL 内嵌凭据脱敏`
   - `tests/shared/sanitize.test.ts` :: `先脱敏再限长 200 字符`
   - `tests/goal/engine.test.ts` :: `后台失败零 unhandledRejection`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：写失败错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）`
+  - `tests/ui-structure/annotations.structure.test.tsx` :: `编辑弹窗：保存失败错误经统一脱敏——无明文秘密、弹窗保留（R2-G5-03）`
+  - `tests/annotations/sessions.test.ts` :: `subscription close and load failures surface sanitized errors (R2-G5-03)`
+  - `tests/requirements/upsert.test.ts` :: `存储异常时工具错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）`
 
 ### REQ-16：进程安全与生命周期
 - 状态：`active`
@@ -296,6 +307,7 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §1：接力窗口到期自动重渲染`
   - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §2：store 更新经 useSyncExternalStore 触发重渲染`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊文案随实时执行状态变化`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 删除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）`
 
 ### REQ-18：用户要求目标模式运营时 AI 可经确定性边界核实自启目标
 - 状态：`active`
@@ -428,3 +440,4 @@
 - `2026-12-20`：派单 63（用户 2026-12-20 原始指令「我希望我明确让你用目标模式运营的时候，你可以自己启动目标模式」）新增 REQ-18「用户明确要求时 AI 可经核实自启目标模式」与 REQ-19「插件离线期间输入的 /goal 不丢失」（后者来源加注主控线上发现的缺口）。新增 `session_goal_start` 工具（原话逐字 + 意图词 + 交互式根会话三重程序核实，任一不过拒绝且不写入）、目标文档可选 `origin/originQuote` 来源字段（旧文档按 user）、面板来源显示、启动扫描与 open.before（resume/create）的离线 /goal 有界回查补建（已有任何文档一律不复活）。同步修订 REQ-01（创建入口含 AI 自启）与 REQ-05（工具不再只有完成/取消，注入契约更新）。全部新测试先红后绿（node 红基线 20 失败 + UI 1 失败实测在案），核实用例连跑 20 次全过，证据见 report-63.md。
 - `2026-12-20`：派单 63 返工 1（用户批注否决「逐字引用 + 意图词」方案，主控设计修正优先）：REQ-18 按批注重写——`session_goal_start(text, rationale)` 意图由 AI 判断，程序只守确定性边界（根会话 / 已有生效目标拒绝并提示 update / 本回合必须由真实用户消息触发）；删除 userQuote、逐字与意图词校验及 shared/goal/intent.ts；origin 改 `"ai"`，新增 rationale/triggerMessageId，删除 originQuote。触发来源判定先对照 0.22.0 宿主源码核实（session.js / envelope.js / agent-manager.js / agent-prompt.js / agent-subscriptions，文件:行号与真实时间线样本见 _scratch/trigger-source-evidence.md，解包副本与安装 asar SHA256 全等）：通知/其他会话消息/定时任务经宿主投影为 tool_call 而非 user_message，本插件消息按 messageId 前缀识别。新增 REQ-20 `session_goal_update(text, changeNote)`：目标生效时注入、覆写正文、修订历史最近 20 条（source ai/user）、AI 更新不发变更消息、用户手动编辑仍发通知；提示词禁止借更新删要求/降标准。胶囊标出「AI 根据你的消息启动」，面板显示 rationale 与修订历史。REQ-19 离线回查不变。返工新测试先红后绿（node 红基线 20 失败 + UI 3 失败实测在案），触发来源判定测试连跑 20 次全绿取代原逐字核实连跑要求。
 - `2026-12-20`：派单 67（用户批注拍板 batch 22cfec1d 批注 2「同意」）新增 REQ-21「客户端斜杠命令全权接管 /goal，单一权威目标架构」：addSlashCommand("goal") 发送前拦截（context agent，兼容守卫 + cleanup），parseGoalSlashArgs 单一权威解析（空参开面板/clear/cancel→delete/resume→resume/文本→set notify:true/超 8000 拒绝）；control 收口（set 替换发变更通知、resume 拒绝复活历史目标、closeGoal 清空 loop）；废弃 nativeGoalProvider 宽限让出特判与 native-grace/reopened/nativeGraceMs 死代码（schema 保留旧字段兼容，新写入统一 null，服务端兜底保留）；插件文案零裸 /goal + 续跑/接力自检验收纪律；C2 收敛 native-selection-menu 降级公告/failureText 经 sanitizeText。同步修订 REQ-01（set 通知语义）、REQ-02/REQ-17（单轨与 resume 收紧、closeGoal 复位）、REQ-04（客户端主路径 + 服务端兜底）、REQ-10（C2 脱敏）及非目标。新测试先红后绿（node 14 红 + UI 5 红 + C2 1 红实测在案），时序/引擎新测试连跑 20 次全绿；仅提交推送 dev，不发版不动 main/tag（等待 65-E 门禁同步后统一 v0.1.4）。
+- `2026-12-20`：派单 69（64-G5 独立复查 R2-G5-01..04 一次根治，主控已核实 4 条属实）：① R2-G5-01 fingerprintOf 纳入宿主自有实时工作字段（waitingOn/localWaitingOn/backgroundWork.count/nextTurnPending，严格区分 undefined 与 0），等待态工作清零自动续跑不再被去重吞掉，新增 4 条指纹时序回归（连跑 20 次）；② R2-G5-02 OVERVIEW 头部去硬编码版本，版本单一权威由 package.json/清单与版本说明节承载；③ R2-G5-03 需求面板/批注编辑弹窗/胶囊 toast/会话错误态/Web 错误展示/需求工具 errorResult 统一经 sanitizeError/sanitizeText，REQ-07「展示错误原文」修订为「展示脱敏错误提示」消除与 REQ-15 矛盾；④ R2-G5-04 运行中 delete 退出指令发送失败统一结构化中文报错（目标已删除…），面板 goal 空+错误时优先展示脱敏错误与关闭按钮、不再渲染读取占位。全部先红后绿（node 5 红 + vitest 1 红 + UI 3 红实测在案），REQ-01/02/07/15/17 绑定同步。

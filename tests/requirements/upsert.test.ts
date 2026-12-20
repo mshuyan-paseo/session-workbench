@@ -253,4 +253,22 @@ describe("requirement_upsert 事务语义", () => {
       expect(f.paseo.calls.setMetadata).toHaveLength(2);
     } finally { await f.dispose(); }
   });
+
+  it("存储异常时工具错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）", async () => {
+    const f = await fixture("req-upsert-sanitize-");
+    try {
+      f.paseo.failWrites.set("agent-a", new Error("宿主写入失败 Bearer secret-xyz token=abc123 password=p4ss"));
+      const result = await f.callUpsert("agent-a", [{ title: "会失败的写入" }]);
+      expect(result.isError).toBe(true);
+      const error = String(result.structuredContent.error);
+      expect(error).toContain("[REDACTED]");
+      expect(error).toContain("宿主写入失败");
+      expect(error).not.toContain("secret-xyz");
+      expect(error).not.toContain("abc123");
+      expect(error).not.toContain("p4ss");
+      // text 与 structuredContent 一致脱敏。
+      expect(result.text).not.toContain("secret-xyz");
+      expect(f.paseo.readDoc("agent-a")).toBeNull();
+    } finally { await f.dispose(); }
+  });
 });
