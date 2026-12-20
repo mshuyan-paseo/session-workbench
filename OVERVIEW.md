@@ -73,7 +73,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.10（2026-12-20）
 
 派单 86（R28）：目标面板「编辑」改造为原地就地编辑——整张面板三段骨架不动（基线 dev `eb0ba6d` / v0.1.9，仅推 dev 不发版，待主控验收后由 `release.mjs` 转正为 v0.1.10）：
 
