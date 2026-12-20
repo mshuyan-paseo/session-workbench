@@ -30,11 +30,11 @@ export interface GoalLiveSnapshot {
   backgroundWork?: { count: number } | null;
 }
 
-export type GoalRuntimeState = "running" | "waiting" | "resuming" | "stalled";
+export type GoalRuntimeState = "running" | "waiting" | "resuming" | "paused" | "stalled";
 
 export interface GoalRuntime {
   state: GoalRuntimeState;
-  /** 红色时解释停下的原因；其余状态为 null。 */
+  /** 红色/暂停时解释停下的原因；其余状态为 null。 */
   reason: GoalStopReason | null;
   /** 下一次需要重新评估的时刻（resuming 窗口到期）；无需重评估为 null。客户端据此设定时器。 */
   recheckAt: number | null;
@@ -54,6 +54,12 @@ export function deriveGoalRuntime(
   windowMs: number = DEFAULT_RESUME_WINDOW_MS,
 ): GoalRuntime | null {
   if (!goalVisible(doc) || !live) return null;
+
+  // 橙色·已暂停（派单 74）：用户手动暂停最先判断——即使点暂停时当前回合还在收尾
+  // （实时 running/排队/等待），胶囊和面板也立即如实显示「已暂停」并提供「继续」。
+  if (doc.loop?.state === "stalled" && doc.loop.reason === "user_paused") {
+    return { state: "paused", reason: "user_paused", recheckAt: null };
+  }
 
   // 绿色·运行中：实时快照证明在跑（running 或已有新轮排队）。
   if (live.status === "running" || live.nextTurnPending === true) {
@@ -99,6 +105,7 @@ export const GOAL_RUNTIME_LABEL: Record<GoalRuntimeState, string> = {
   running: "运行中",
   waiting: "等待子任务",
   resuming: "接力中",
+  paused: "已暂停",
   stalled: "未运行",
 };
 
@@ -107,6 +114,7 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
   // 返工 1 §4：插件区分不了手动停止与切号/重启取消（reason 依 provider），文案如实涵盖两者；
   // 原因码保持 user_stopped 兼容已持久化文档，恢复语义不变。
   user_stopped: "回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复",
+  user_paused: "已手动暂停，点「继续」或输入恢复命令后继续自动续跑",
   turn_failed: "回合失败，自动重试已用尽",
   max_continuations: "续跑次数已到上限",
   send_failed: "续跑消息发送失败",

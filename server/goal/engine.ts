@@ -24,6 +24,8 @@ import {
   buildGoalStartHint,
   buildGoalStartMessage,
   buildGoalUpdateMessage,
+  buildGoalPauseMessage,
+  buildGoalCompleteNoticeMessage,
 } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
@@ -361,21 +363,69 @@ export class GoalEngine {
       return { goal: await this.readGoal(agentId) };
     }
 
+    // 手动暂停（派单 74）：写 stalled/user_paused、取消全部待发续跑；运行中同步发暂停通知。
+    if (input.action === "pause") {
+      const doc = await this.pauseGoal(agentId);
+      return { goal: doc };
+    }
+
     // delete / complete / cancel：关闭目标并取消待发续跑。
     const status = input.action === "delete" ? "deleted" : input.action === "complete" ? "completed" : "cancelled";
     const doc = await this.closeGoal(agentId, status);
-    if (input.action === "delete" && doc) {
+    if ((input.action === "delete" || input.action === "complete") && doc) {
       const snapshot = await this.api().agents.ref(agentId).refresh();
       if (snapshot?.agent?.status === "running") {
-        // R2-G5-04：与 set/update 同一契约——目标已删除，退出指令发送失败统一结构化中文报错（脱敏）。
+        // R2-G5-04 / 派单 74：与 set/update 同一契约——目标已关闭，退出/结束指令发送失败统一结构化中文报错（脱敏）。
+        const isDelete = input.action === "delete";
         try {
-          await this.sendGoal(agentId, buildGoalExitMessage(), "goal-exit", String(doc.revision));
+          await this.sendGoal(
+            agentId,
+            isDelete ? buildGoalExitMessage() : buildGoalCompleteNoticeMessage(),
+            isDelete ? "goal-exit" : "goal-complete-exit",
+            String(doc.revision),
+          );
         } catch (error) {
-          throw new Error(`目标已删除，但退出指令发送失败：${sanitizeText(error)}`);
+          throw new Error(isDelete
+            ? `目标已删除，但退出指令发送失败：${sanitizeText(error)}`
+            : `目标已标记完成，但结束通知发送失败：${sanitizeText(error)}`);
         }
       }
     }
     return { goal: doc };
+  }
+
+  /**
+   * 手动暂停（派单 74）：仅生效目标可暂停（事务内新鲜读核实，无生效目标直白中文拒绝）。
+   * 写 loop stalled/user_paused（4 态不变，旧文档兼容），立即取消全部定时器与确认标志；
+   * 实时快照 running 时同步发暂停通知（goal-pause 唯一 messageId），发送失败按统一契约
+   * 抛脱敏错误「目标已暂停，但暂停通知发送失败：…」。暂停期间 reconcile 铁壁守卫保证
+   * 任何非 resume 触发零覆写、零续跑。
+   */
+  private async pauseGoal(agentId: string): Promise<GoalDoc> {
+    const doc = await this.options.tx.run(agentId, async tx => {
+      const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效目标，无法暂停（已删除/已完成/已取消的目标不能暂停）`);
+      const now = this.clock.now();
+      const next: GoalDoc = {
+        ...existing,
+        updatedAt: now,
+        loop: { state: "stalled", reason: "user_paused", since: now, attempts: 0, lastTurnId: existing.loop?.lastTurnId ?? null },
+      };
+      await tx.write({ [GOAL_METADATA_KEY]: next });
+      return next;
+    });
+    this.cancelTimers(agentId);
+    this.confirmPending.delete(agentId);
+    this.confirmIdleScan.delete(agentId);
+    const snapshot = await this.api().agents.ref(agentId).refresh();
+    if (snapshot?.agent?.status === "running") {
+      try {
+        await this.sendGoal(agentId, buildGoalPauseMessage(), "goal-pause", String(doc.revision));
+      } catch (error) {
+        throw new Error(`目标已暂停，但暂停通知发送失败：${sanitizeText(error)}`);
+      }
+    }
+    return doc;
   }
 
   /** 关闭目标（幂等）：写状态、取消续跑定时器；无目标时返回 null。 */
@@ -400,6 +450,15 @@ export class GoalEngine {
   private async applyCommand(agentId: string, command: GoalCommand, provider: string, model: string | null): Promise<void> {
     if (command.kind === "clear") {
       await this.closeGoal(agentId, "cancelled");
+      return;
+    }
+    // 派单 74：CLI（paseo send）兜底识别 pause/resume，与面板 RPC 完全同语义。
+    if (command.kind === "pause") {
+      await this.control({ agentId, action: "pause" });
+      return;
+    }
+    if (command.kind === "resume") {
+      await this.control({ agentId, action: "resume" });
       return;
     }
     await this.options.tx.run(agentId, async tx => {
@@ -619,7 +678,7 @@ export class GoalEngine {
   /**
    * 没有目标文档的交互式根会话回查时间线最后 N 条 user_message：
    * 最后一条 /goal <文本> 且其后 assistant 消息无完成/取消标记（沿用 detectGoalMarker
-   * 代码块剥离规则）→ 补建 origin user 目标；clear/cancel、已有任何目标文档
+   * 代码块剥离规则）→ 补建 origin user 目标；clear/cancel/pause/resume（派单 74：回查仅对设目标生效）、已有任何目标文档
    * （含 completed/cancelled/deleted/损坏）一律不动，绝不复活删掉的目标。
    * 返回是否补建；永不抛出，读取失败只记脱敏日志，不阻塞会话打开与启动扫描。
    */
@@ -649,7 +708,7 @@ export class GoalEngine {
           if (parsed) { command = parsed; commandIndex = index; break; }
         }
       }
-      if (!command || command.kind === "clear") return false;
+      if (!command || command.kind !== "set") return false;
       const afterText = window.slice(commandIndex + 1)
         .filter(entry => entry.item?.type === "assistant_message" && typeof entry.item.text === "string")
         .map(entry => entry.item!.text as string)
@@ -782,13 +841,18 @@ export class GoalEngine {
     const visible = goalVisible(goal);
 
     if (visible) {
+      // 派单 74 暂停保护：已手动暂停的目标，切 Provider 或重开会话不写 loop.resuming、
+      // 不排接力续跑定时器（仍注入 4 工具，用户点「继续」后立即可用）。
+      const paused = goal.loop?.state === "stalled" && goal.loop.reason === "user_paused";
       const providerChanged = goal.lastActiveProvider !== null && request.provider !== goal.lastActiveProvider;
       const reopenedSession = request.reason === "resume" || request.reason === "create";
-      if (providerChanged || reopenedSession) {
+      if (!paused && (providerChanged || reopenedSession)) {
         // 钩子内绝不 await 对正在打开的代理的写入：异步落盘接力状态 + loop.resuming（避免红闪）。
         this.track(this.options.tx.run(request.agentId, async tx => {
           const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, request.agentId);
           if (!fresh || !fresh.active) return;
+          // 派单 74：异步落盘前再守一道——并发暂停绝不覆写 user_paused。
+          if (fresh.loop?.state === "stalled" && fresh.loop.reason === "user_paused") return;
           await tx.write({
             [GOAL_METADATA_KEY]: {
               ...fresh,
@@ -969,6 +1033,15 @@ export class GoalEngine {
     const goal = parseGoalDoc(snap?.metadata, agentId);
     if (!snap || !goalVisible(goal)) return;
     const now = this.clock.now();
+
+    // 派单 74 铁壁守卫：手动暂停期间，除显式 resume 外任何触发源（回合开始/结束、
+    // 普通聊天、插件重启扫描、agent_update）绝不覆写 user_paused、绝不自动续跑。
+    if (goal.loop?.state === "stalled" && goal.loop.reason === "user_paused" && trigger.kind !== "resume") {
+      this.cancelTimers(agentId);
+      this.confirmPending.delete(agentId);
+      this.confirmIdleScan.delete(agentId);
+      return;
+    }
 
     // 实时 running / 新轮排队 / 回合开始 → running，清零重试计数，取消恢复定时器。
     if (trigger.kind === "turn.before" || snap.status === "running" || snap.nextTurnPending) {

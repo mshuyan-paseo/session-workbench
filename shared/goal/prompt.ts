@@ -122,3 +122,21 @@ export function buildGoalExitMessage(): string {
     "若底层执行器自带的目标循环仍在运行，请立即停止并输出 <!-- GOAL_CANCELLED -->。",
   ].join("\n");
 }
+
+/** 用户手动暂停目标模式且会话运行中时的暂停通知（派单 74）。 */
+export function buildGoalPauseMessage(): string {
+  return [
+    "【会话目标已暂停 · 停止自动续跑】",
+    "用户已手动暂停本次会话的目标模式。请把当前回合收尾即可停下：不要再继续执行目标、不再自动续跑，也不要催促。",
+    "目标全文仍然保留；用户点「继续」或输入恢复命令后会再发送新的续跑指令，在此之前保持停止等待。",
+  ].join("\n");
+}
+
+/** 用户标记目标完成且会话运行中时的结束通知（派单 74，与删除退出指令同型）。 */
+export function buildGoalCompleteNoticeMessage(): string {
+  return [
+    "【会话目标已标记完成 · 立即退出目标模式】",
+    "用户已将本次会话目标标记为完成并退出目标模式。请立即停止目标循环：不要再继续执行、续跑或催促。",
+    "若底层执行器自带的目标循环仍在运行，请立即停止并输出 <!-- GOAL_COMPLETE -->。",
+  ].join("\n");
+}

@@ -9,6 +9,8 @@ import {
   buildGoalStartHint,
   buildGoalStartMessage,
   buildGoalUpdateMessage,
+  buildGoalPauseMessage,
+  buildGoalCompleteNoticeMessage,
   SESSION_GOAL_CANCEL_TOOL,
   SESSION_GOAL_COMPLETE_TOOL,
   SESSION_GOAL_START_TOOL,
@@ -36,6 +38,8 @@ test("提示词零裸 /goal：全部构造器在干净输入下输出零 /goal �
     ["buildGoalRelayMessage", buildGoalRelayMessage(doc)],
     ["buildGoalContinuationMessage", buildGoalContinuationMessage(doc, 1)],
     ["buildGoalExitMessage", buildGoalExitMessage()],
+    ["buildGoalPauseMessage", buildGoalPauseMessage()],
+    ["buildGoalCompleteNoticeMessage", buildGoalCompleteNoticeMessage()],
   ];
   for (const [name, output] of outputs) {
     assert.ok(!BARE_GOAL.test(output), `${name} 输出含裸 /goal：${output}`);
@@ -71,4 +75,15 @@ test("派单 73-A：启动/变更/接力/续跑四条消息自包含退出契约
     assert.ok(output.includes("<!-- GOAL_CANCELLED -->"), `${name} 必须自包含取消标记`);
     assert.ok(!BARE_GOAL.test(output), `${name} 零裸 /goal`);
   }
+});
+
+test("派单 74：暂停/完成通知语义明确（暂停停续跑、完成停循环）", () => {
+  const pause = buildGoalPauseMessage();
+  assert.ok(pause.includes("暂停"), "暂停通知必须告知已暂停");
+  assert.ok(pause.includes("不再自动续跑"), "暂停通知必须要求不再自动续跑");
+  assert.ok(!BARE_GOAL.test(pause), "暂停通知零裸 /goal");
+  const complete = buildGoalCompleteNoticeMessage();
+  assert.ok(complete.includes("标记完成"), "完成通知必须告知已标记完成");
+  assert.ok(complete.includes("停止目标循环"), "完成通知必须要求停止目标循环");
+  assert.ok(!BARE_GOAL.test(complete), "完成通知零裸 /goal");
 });

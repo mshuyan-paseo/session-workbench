@@ -406,7 +406,8 @@ test("GoalPanel 红色未运行：展示直白原因 + 恢复目标模式按钮�
   // 返工 1 §4：面板不再写死「你手动停止了会话」（切号场景下那句话是假的）。
   expect(texts).not.toContain("你手动停止了会话");
   assertNoNestedButtons(renderer.toJSON());
-  await pressByLabel(renderer, "恢复目标模式");
+  // 派单 74 契约同步：红色 stalled 的主控按钮统一为「继续」（accessibilityLabel 继续目标模式）。
+  await pressByLabel(renderer, "继续目标模式");
   expect(harness.rpcCalls.some(c => c.name === goalControlRpc.name && c.input?.action === "resume" && c.input?.agentId === "agent-a")).toBe(true);
   await unmountStructure(renderer);
 });
@@ -416,7 +417,7 @@ test("GoalPanel 恢复失败：脱敏错误展示不吞异常（REQ-17 §3.3）"
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("恢复失败 token=abcdefghijklmnop"); };
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
-  await pressByLabel(renderer, "恢复目标模式");
+  await pressByLabel(renderer, "继续目标模式");
   const texts = textsOf(renderer.toJSON()).join(" ");
   expect(texts).toContain("[REDACTED]");
   expect(texts).not.toContain("abcdefghijklmnop");
@@ -583,4 +584,186 @@ test("GoalPanel 删除成功但退出发送失败：goal 为空且有错误时�
   await pressByLabel(renderer, "关闭目标面板");
   expect(closed).toBe(1);
   await unmountStructure(renderer);
+});
+
+// ---------------------------------------------------------------------------
+// 派单 74：操作栏置顶永不裁切 + 完整 Codex 按钮（编辑/暂停/继续/完成/删除）
+// ---------------------------------------------------------------------------
+
+/** 文档序扁平化：断言操作按钮在组件树中严格位于 ScrollView 之前。 */
+function flattenTree(node: any, out: any[] = []): any[] {
+  if (node == null || typeof node === "string") return out;
+  if (Array.isArray(node)) { for (const child of node) flattenTree(child, out); return out; }
+  out.push(node);
+  for (const child of node.children ?? []) flattenTree(child, out);
+  return out;
+}
+
+const LONG_GOAL_TEXT = "超长目标".repeat(500); // 2000 字
+
+test("派单74：2000 字超长目标操作栏置顶——按钮组严格位于 ScrollView 之前、ScrollView 有界、外层 flex:1/minHeight:0", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ text: LONG_GOAL_TEXT }));
+  for (const layout of [wide, compact]) {
+    const renderer = await renderStructure(h(GoalPanel, panelProps({ layout })));
+    const tree = renderer.toJSON() as JsonNode;
+    assertCleanStructure(tree);
+    assertNoNestedButtons(tree);
+    // 外层容器：flex:1 + minHeight:0；wide maxHeight 432 对齐宿主 MenuSurface 440 裁切边界。
+    expect(tree.props.style.flex).toBe(1);
+    expect(tree.props.style.minHeight).toBe(0);
+    if (!layout.compact) expect(tree.props.style.maxHeight).toBe(432);
+    const flat = flattenTree(tree);
+    const scrollIndex = flat.findIndex((n) => n.type === "ScrollView");
+    expect(scrollIndex).toBeGreaterThan(0);
+    const scroll = flat[scrollIndex];
+    // 中间正文区有界：flex:1 + minHeight:0 + 数值 maxHeight。
+    expect(scroll.props.style.flex).toBe(1);
+    expect(scroll.props.style.minHeight).toBe(0);
+    expect(typeof scroll.props.style.maxHeight).toBe("number");
+    // 四个操作按钮在组件树中严格位于 ScrollView 之前（长目标绝不可能把按钮顶出视野）。
+    for (const label of ["编辑会话目标", "暂停目标模式", "标记目标已完成", "删除会话目标"]) {
+      const idx = flat.findIndex((n) => n.props?.accessibilityLabel === label);
+      expect(idx, `缺少按钮：${label}`).toBeGreaterThanOrEqual(0);
+      expect(idx, `${label} 必须位于 ScrollView 之前`).toBeLessThan(scrollIndex);
+    }
+    // 官方 Icon：编辑 Pencil / 暂停 Pause / 完成 CheckCircle2 / 删除 Trash2。
+    const icons = flat.filter((n) => n.type === "Icon").map((n) => n.props.name);
+    for (const name of ["Pencil", "Pause", "CheckCircle2", "Trash2"]) expect(icons).toContain(name);
+    // 超长目标全文仍在中间 ScrollView 内。
+    expect(textsOf(scroll).join(" ")).toContain(LONG_GOAL_TEXT);
+    // 删除二次确认也在顶部操作区（ScrollView 之前），永不被裁切。
+    await pressByLabel(renderer, "删除会话目标");
+    const confirmFlat = flattenTree(renderer.toJSON());
+    const confirmScroll = confirmFlat.findIndex((n) => n.type === "ScrollView");
+    expect(confirmScroll).toBeGreaterThan(0);
+    for (const label of ["确认删除会话目标", "取消删除"]) {
+      const idx = confirmFlat.findIndex((n) => n.props?.accessibilityLabel === label);
+      expect(idx, `缺少确认按钮：${label}`).toBeGreaterThanOrEqual(0);
+      expect(idx, `${label} 必须位于 ScrollView 之前`).toBeLessThan(confirmScroll);
+    }
+    assertNoNestedButtons(renderer.toJSON());
+    await unmountStructure(renderer);
+  }
+});
+
+test("派单74：running 显示暂停并调用 pause；paused/stalled 显示继续并调用 resume", async () => {
+  setGoalSnapshot("agent-a", goalDoc()); // harness 快照 status=running
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "pause") {
+      const next = goalDoc({ loop: { state: "stalled", reason: "user_paused", since: Date.now(), attempts: 0, lastTurnId: null } });
+      setGoalSnapshot("agent-a", next);
+      return { goal: next };
+    }
+    if (input?.action === "resume") {
+      const next = goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } });
+      setGoalSnapshot("agent-a", next);
+      return { goal: next };
+    }
+    return { goal: null };
+  };
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  const pauseButton = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "暂停目标模式")[0];
+  expect(pauseButton).toBeTruthy();
+  const pauseJson = flattenTree(renderer.toJSON()).find((n) => n.props?.accessibilityLabel === "暂停目标模式");
+  expect(textsOf(pauseJson).join(" ")).toContain("暂停");
+  await pressByLabel(renderer, "暂停目标模式");
+  expect(harness.rpcCalls.some((c) => c.name === goalControlRpc.name && c.input?.action === "pause" && c.input?.agentId === "agent-a")).toBe(true);
+  // 暂停后即使实时仍 running（回合收尾中）→ 立即显示「继续」与「执行：已暂停」。
+  const resumeButton = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "继续目标模式")[0];
+  expect(resumeButton).toBeTruthy();
+  const resumeJson = flattenTree(renderer.toJSON()).find((n) => n.props?.accessibilityLabel === "继续目标模式");
+  expect(textsOf(resumeJson).join(" ")).toContain("继续");
+  expect(textsOf(renderer.toJSON()).join(" ")).toContain("执行：已暂停");
+  expect(renderer.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "暂停目标模式").length).toBe(0);
+  await pressByLabel(renderer, "继续目标模式");
+  expect(harness.rpcCalls.some((c) => c.input?.action === "resume" && c.input?.agentId === "agent-a")).toBe(true);
+  await unmountStructure(renderer);
+
+  // stalled（user_stopped，idle）→ 同样显示「继续」而非「暂停」。
+  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "stalled", reason: "user_stopped", since: 1, attempts: 0, lastTurnId: null } }));
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+  const stalled = await renderStructure(h(GoalPanel, panelProps()));
+  // 只数宿主 Pressable 节点（复合组件 ActionButton 也携带同名 prop，避免重复计数）。
+  expect(stalled.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "继续目标模式").length).toBe(1);
+  expect(stalled.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "暂停目标模式").length).toBe(0);
+  await unmountStructure(stalled);
+});
+
+test("派单74：完成调用 complete 并关闭弹层；发送失败顶部展示脱敏错误不关闭", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  let closed = 0;
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "complete") {
+      setGoalSnapshot("agent-a", null);
+      return { goal: null };
+    }
+    return { goal: null };
+  };
+  const renderer = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
+  await pressByLabel(renderer, "标记目标已完成");
+  expect(harness.rpcCalls.some((c) => c.name === goalControlRpc.name && c.input?.action === "complete" && c.input?.agentId === "agent-a")).toBe(true);
+  expect(closed).toBe(1);
+  await unmountStructure(renderer);
+
+  // 失败：脱敏错误固定在顶部操作区（ScrollView 之前），面板不关闭。
+  setGoalSnapshot("agent-a", goalDoc());
+  harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("目标已标记完成，但结束通知发送失败：宿主暂时不可用 token=abcdefghijklmnop"); };
+  let closedAgain = 0;
+  const failing = await renderStructure(h(GoalPanel, panelProps({ close: () => { closedAgain += 1; } })));
+  await pressByLabel(failing, "标记目标已完成");
+  const texts = textsOf(failing.toJSON()).join(" ");
+  expect(texts).toContain("目标已标记完成，但结束通知发送失败");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).not.toContain("abcdefghijklmnop");
+  expect(closedAgain).toBe(0);
+  const flat = flattenTree(failing.toJSON());
+  const errorIndex = flat.findIndex((n) => n.props?.accessibilityRole === "alert");
+  const scrollIndex = flat.findIndex((n) => n.type === "ScrollView");
+  expect(errorIndex).toBeGreaterThanOrEqual(0);
+  expect(errorIndex, "错误提示必须位于 ScrollView 之前（永不被挤掉）").toBeLessThan(scrollIndex);
+  await unmountStructure(failing);
+});
+
+test("派单74：编辑模式 TextInput 有界（minHeight 88/maxHeight 150），返回/保存同行并排", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  await pressByLabel(renderer, "编辑会话目标");
+  const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  expect(input.props.style.minHeight).toBe(88);
+  expect(input.props.style.maxHeight).toBe(150);
+  // 返回与保存同一行（同一父 View），440px 内完整可见。
+  const back = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "返回目标详情")[0]!;
+  const save = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "保存会话目标")[0]!;
+  expect(back).toBeTruthy();
+  expect(save).toBeTruthy();
+  // 取最近宿主 View 祖先比较（返回按钮经 ActionButton 复合组件渲染，直接 parent 是组件实例）。
+  const rowOf = (n: any) => { let p = n.parent; while (p && p.type !== "View") p = p.parent; return p; };
+  expect(rowOf(back)).toBe(rowOf(save));
+  assertNoNestedButtons(renderer.toJSON());
+  await pressByLabel(renderer, "返回目标详情");
+  expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(0);
+  await unmountStructure(renderer);
+  // compact：maxHeight 180。
+  const compactRenderer = await renderStructure(h(GoalPanel, panelProps({ layout: compact })));
+  await pressByLabel(compactRenderer, "编辑会话目标");
+  const compactInput = compactRenderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  expect(compactInput.props.style.minHeight).toBe(88);
+  expect(compactInput.props.style.maxHeight).toBe(180);
+  await unmountStructure(compactRenderer);
+});
+
+test("派单74：goalPillLabel paused 态含已暂停（即使实时 running）", async () => {
+  const pausedLoop = { state: "stalled" as const, reason: "user_paused" as const, since: Date.now(), attempts: 0, lastTurnId: null };
+  const runtime = { state: "paused" as const, reason: "user_paused" as const, recheckAt: null };
+  expect(goalPillLabel(goalDoc({ loop: pausedLoop }), runtime)).toContain("已暂停");
+  expect(goalPillLabel(goalDoc({ loop: pausedLoop }), runtime).startsWith("目标 · ")).toBe(true);
+  // AI 来源 + 暂停。
+  const aiLabel = goalPillLabel(goalDoc({ origin: "ai", loop: pausedLoop }), runtime);
+  expect(aiLabel).toContain("AI 根据你的消息启动");
+  expect(aiLabel).toContain("已暂停");
+  // 真实渲染：实时 running + user_paused → 胶囊已暂停（deriveGoalRuntime 最先判断）。
+  const Component = pillComponent("session-goal");
+  setGoalSnapshot("agent-a", goalDoc({ loop: pausedLoop })); // harness 快照 status=running
+  const pill = await pillNode(Component, pillProps());
+  expect(pill.label).toContain("已暂停");
 });

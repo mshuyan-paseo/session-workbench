@@ -75,3 +75,22 @@ test("parseGoalSlashArgs：超 8000 字抛清晰中文错误（不截断不静�
   assert.throws(() => parseGoalSlashArgs("目".repeat(8001)), /8000/);
   assert.deepEqual(parseGoalSlashArgs("目".repeat(8000)), { kind: "set", text: "目".repeat(8000) });
 });
+
+// ---- 派单 74：pause 子命令（对齐 Codex 四子命令） ----
+
+test("parseGoalSlashArgs：pause 整词忽略大小写 → pause", () => {
+  assert.deepEqual(parseGoalSlashArgs("pause"), { kind: "pause" });
+  assert.deepEqual(parseGoalSlashArgs(" PAUSE "), { kind: "pause" });
+  // 非整词不触发暂停，按目标文本处理。
+  assert.deepEqual(parseGoalSlashArgs("paused"), { kind: "set", text: "paused" });
+  assert.deepEqual(parseGoalSlashArgs("pause 后续要求"), { kind: "set", text: "pause 后续要求" });
+});
+
+test("parseGoalCommand：/goal pause 与 /goal resume → pause/resume（CLI 兜底）", () => {
+  assert.deepEqual(parseGoalCommand("/goal pause"), { kind: "pause" });
+  assert.deepEqual(parseGoalCommand("/GOAL PAUSE"), { kind: "pause" });
+  assert.deepEqual(parseGoalCommand("/goal resume"), { kind: "resume" });
+  assert.deepEqual(parseGoalCommand("/goal  RESUME "), { kind: "resume" });
+  // 非整词仍是目标文本。
+  assert.deepEqual(parseGoalCommand("/goal paused"), { kind: "set", text: "paused" });
+});

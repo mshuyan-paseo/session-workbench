@@ -28,6 +28,8 @@ export type GoalLoopState = z.output<typeof goalLoopStateSchema>;
 
 export const goalStopReasonSchema = z.enum([
   "user_stopped",
+  /** 派单 74：用户手动暂停（loop.state 仍为 stalled，4 态不变；与灵动岛 reporter 的 stalled 判定天然兼容）。 */
+  "user_paused",
   "turn_failed",
   "max_continuations",
   "send_failed",
@@ -127,7 +129,8 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
  * 控制 RPC：get 权威新鲜读；set 创建/整体替换目标（面板与 Command Center 用，
  * 适用于无原生 /goal 的所有 Provider）；update 编辑目标（revision+1，默认发送
  * 权威变更通知）；delete 彻底退出目标模式（运行中同步发退出指令）；
- * complete/cancel 关闭目标。
+ * complete/cancel 关闭目标（complete 运行中同步发结束通知，派单 74）；
+ * pause 手动暂停（派单 74：写 stalled/user_paused，取消待发续跑，运行中发暂停通知）。
  */
 export const goalControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("get") }).strict(),
@@ -138,6 +141,8 @@ export const goalControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("cancel") }).strict(),
   /** 手动恢复（派单 58 §3.3）：清除停止原因与重试计数（max_continuations 时清零 continuationCount），立即强制检查。 */
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("resume") }).strict(),
+  /** 手动暂停（派单 74）：仅生效目标可暂停；写 stalled/user_paused 并取消全部待发续跑，只有显式 resume 解除。 */
+  z.object({ agentId: z.string().min(1).max(256), action: z.literal("pause") }).strict(),
 ]);
 export type GoalControlInput = z.output<typeof goalControlInputSchema>;
 

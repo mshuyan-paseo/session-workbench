@@ -15,6 +15,11 @@ import type { GoalLiveStore } from "./live-runtime";
  * 对齐需求清单面板的轨道几何（trackMetrics 桌面/手机响应式）；
  * 所有可按压元素互为兄弟节点，绝不嵌套 Pressable；
  * 写操作经 operating 互斥锁防重入，失败在面板内展示脱敏错误，绝不吞错。
+ *
+ * 派单 74 结构重做（对齐 Codex 目标面板 + 宿主 MenuSurface maxHeight 440 裁切边界）：
+ * 顶部固定操作区（状态/进度 + 编辑/暂停·继续/完成/删除 + 错误位 + 分隔线，flexShrink: 0）
+ * → 中间有界可滚动正文（flex: 1, minHeight: 0, maxHeight 有界）→ 底部紧凑元信息行。
+ * 无论目标 50 字还是 8000 字，操作按钮永不被长目标顶出 440px 裁切边界。
  */
 
 const STATUS_LABEL: Record<GoalDoc["status"], string> = {
@@ -24,12 +29,57 @@ const STATUS_LABEL: Record<GoalDoc["status"], string> = {
   deleted: "已删除",
 };
 
-/** 目标编辑器：原地多行输入 + 默认开启的「保存后立即通知会话按新目标执行」开关。 */
-export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
+/** 面板操作按钮：兄弟 Pressable + 官方 Icon，绝不嵌套；危险态红边红字。 */
+function ActionButton({ label, accessibilityLabel, onPress, theme, layout, danger = false, disabled = false, icon }: {
+  label: string;
+  accessibilityLabel: string;
+  onPress: () => void;
+  theme: PluginTheme;
+  layout: { compact: boolean };
+  danger?: boolean;
+  disabled?: boolean;
+  icon?: string;
+}) {
+  const c = theme.colors;
+  const compact = layout.compact;
+  const m = trackMetrics(compact);
+  const sm = fontSizeOf(theme, "sm", compact ? 13 : 12);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        minHeight: compact ? 36 : 28,
+        paddingHorizontal: 10,
+        paddingVertical: compact ? 8 : 4,
+        borderRadius: m.radius,
+        borderWidth: 1,
+        borderColor: danger ? c.statusDanger : c.border,
+        backgroundColor: pressed ? c.surface2 : "transparent",
+        opacity: disabled ? 0.6 : 1,
+      })}
+    >
+      {icon ? <Icon name={icon} size={m.actionIcon} color={danger ? c.statusDanger : c.foregroundMuted} /> : null}
+      <Text style={{ fontSize: sm, color: danger ? c.statusDanger : c.foregroundMuted }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** 目标编辑器：原地多行输入 + 默认开启的「保存后立即通知会话按新目标执行」开关。
+ * bounded（派单 74 面板编辑态）：输入框限高保证 440px 弹层内完整可见；
+ * onBack：提供时「返回 / 保存目标」同行并排。 */
+export function GoalEditor({ agentId, theme, layout, goal, bounded = false, onBack, onSaved }: {
   agentId: string;
   theme: PluginTheme;
   layout: { compact: boolean };
   goal: GoalDoc | null;
+  bounded?: boolean;
+  onBack?: () => void;
   onSaved?: (doc: GoalDoc | null, notify: boolean) => void;
 }) {
   const call = useRpc(goalControlRpc);
@@ -71,8 +121,8 @@ export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
         placeholder="输入本次会话要持续执行的目标…"
         placeholderTextColor={c.foregroundMuted}
         style={{
-          minHeight: compact ? 120 : 96,
-          maxHeight: 240,
+          minHeight: bounded ? 88 : compact ? 120 : 96,
+          maxHeight: bounded ? (compact ? 180 : 150) : 240,
           color: c.foreground,
           fontSize: base,
           borderWidth: 1,
@@ -96,6 +146,9 @@ export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
       </Pressable>
       {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: m.gap }}>
+        {onBack ? (
+          <ActionButton label="返回" accessibilityLabel="返回目标详情" onPress={onBack} theme={theme} layout={layout} disabled={busy} />
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="保存会话目标"
@@ -116,7 +169,8 @@ export function GoalEditor({ agentId, theme, layout, goal, onSaved }: {
   );
 }
 
-/** 胶囊弹层：目标全文/执行状态/Provider/模型/续跑次数 + 编辑/删除/恢复。 */
+/** 胶囊弹层（派单 74）：顶部固定操作区（状态/进度 + 编辑/暂停·继续/完成/删除 + 错误位 + 分隔线）
+ * → 中间有界滚动正文（目标全文/AI 来源/修订历史）→ 底部紧凑元信息行。 */
 export function GoalPanel({ agentId, theme, layout, close, store }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null }) {
   const call = useRpc(goalControlRpc);
   const goal = useGoalView(agentId);
@@ -158,38 +212,53 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
     }
   }
 
-  const actionButton = (label: string, accessibilityLabel: string, onPress: () => void, danger = false, disabled = false) => (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      disabled={disabled}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 4,
-        minHeight: compact ? 36 : 28,
-        paddingHorizontal: 10,
-        paddingVertical: compact ? 8 : 4,
-        borderRadius: m.radius,
-        borderWidth: 1,
-        borderColor: danger ? c.statusDanger : c.border,
-        backgroundColor: pressed ? c.surface2 : "transparent",
-        opacity: disabled ? 0.6 : 1,
-      })}
-    >
-      <Text style={{ fontSize: sm, color: danger ? c.statusDanger : c.foregroundMuted }}>{label}</Text>
-    </Pressable>
+  /** 手动暂停（派单 74）：互斥锁防重入，失败展示脱敏错误；成功后宿主广播即切「继续」。 */
+  async function pause() {
+    if (operating.current) return;
+    operating.current = true; setBusy(true); setError(null);
+    try {
+      await call({ agentId, action: "pause" });
+    } catch (e) {
+      setError(sanitizeError(e));
+    } finally {
+      operating.current = false; setBusy(false);
+    }
+  }
+
+  /** 标记完成（派单 74）：成功关闭弹层；失败（含结束通知发送失败）顶部展示脱敏错误。 */
+  async function complete() {
+    if (operating.current) return;
+    operating.current = true; setBusy(true); setError(null);
+    try {
+      await call({ agentId, action: "complete" });
+      close();
+    } catch (e) {
+      setError(sanitizeError(e));
+    } finally {
+      operating.current = false; setBusy(false);
+    }
+  }
+
+  const actionButton = (label: string, accessibilityLabel: string, onPress: () => void, danger = false, disabled = false, icon?: string) => (
+    <ActionButton label={label} accessibilityLabel={accessibilityLabel} onPress={onPress} theme={theme} layout={layout} danger={danger} disabled={disabled} icon={icon} />
   );
+
+  // 暂停/继续互斥主控按钮：paused（含回合收尾中）与 stalled 显示「继续」，其余显示「暂停」。
+  const showResume = runtime?.state === "paused" || runtime?.state === "stalled";
+  const statusColor = !runtime ? c.foregroundMuted
+    : runtime.state === "stalled" ? c.statusDanger
+    : runtime.state === "running" ? c.statusSuccess
+    : runtime.state === "waiting" ? c.accent
+    : c.statusWarning; // resuming / paused 橙
 
   return (
     <View
       testID="session-goal-panel"
-      style={{ width: compact ? "100%" : 380, maxWidth: "100%", flexShrink: 1, minHeight: 0, paddingTop: compact ? 0 : 4, paddingBottom: 4, paddingHorizontal: 12, gap: m.gap }}
+      style={{ width: compact ? "100%" : 380, maxWidth: "100%", flex: 1, minHeight: 0, maxHeight: compact ? undefined : 432, paddingTop: compact ? 0 : 8, paddingBottom: 8, paddingHorizontal: 12, gap: m.gap }}
     >
       {!goal ? (
         error ? (
-          // R2-G5-04：刚删除成功但退出指令发送失败时，广播已将 goal 置空——
+          // R2-G5-04：刚删除/完成成功但通知发送失败时，广播已将 goal 置空——
           // 优先展示脱敏错误与关闭按钮，绝不渲染误导性的「正在读取会话目标…」占位。
           <>
             <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning, paddingVertical: 12 }}>{error}</Text>
@@ -202,16 +271,56 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
         )
       ) : mode === "edit" ? (
         <>
-          <Text style={{ fontSize: base, color: c.foreground }}>编辑会话目标</Text>
-          <GoalEditor agentId={agentId} theme={theme} layout={layout} goal={goal} onSaved={() => setMode("view")} />
-          <View style={{ flexDirection: "row", justifyContent: "flex-start" }}>
-            {actionButton("返回", "返回目标详情", () => setMode("view"), false, busy)}
-          </View>
+          <Text style={{ fontSize: base, color: c.foreground, flexShrink: 0 }}>编辑会话目标</Text>
+          <GoalEditor agentId={agentId} theme={theme} layout={layout} goal={goal} bounded onBack={() => setMode("view")} onSaved={() => setMode("view")} />
         </>
       ) : (
         <>
-          <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
+          {/* 顶部固定操作区（派单 74）：flexShrink: 0，永不被长目标顶出 440px 裁切边界。 */}
+          <View style={{ flexShrink: 0, gap: m.gap }}>
+            {/* 状态与进度行：执行状态（含停止原因）+ 已续跑 n/30。 */}
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: m.gap }}>
+              {runtime && (
+                <Text style={{ fontSize: sm, color: statusColor }}>
+                  {`执行：${GOAL_RUNTIME_LABEL[runtime.state]}${(runtime.state === "stalled" || runtime.state === "paused") && runtime.reason ? ` · ${GOAL_STOP_REASON_LABEL[runtime.reason]}` : ""}`}
+                </Text>
+              )}
+              <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>
+            </View>
+            {/* 操作按钮行：兄弟 Pressable + 官方 Icon，绝不嵌套。 */}
+            {mode === "confirm-delete" ? (
+              <>
+                <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusDanger }}>
+                  删除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认删除？
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: m.gap }}>
+                  {actionButton("确认删除", "确认删除会话目标", () => void remove(), true, busy, "Trash2")}
+                  {actionButton("取消", "取消删除", () => setMode("view"), false, busy)}
+                </View>
+              </>
+            ) : (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: m.gap }}>
+                {actionButton("编辑", "编辑会话目标", () => setMode("edit"), false, busy, "Pencil")}
+                {showResume
+                  ? actionButton("继续", "继续目标模式", () => void resume(), false, busy, "Play")
+                  : actionButton("暂停", "暂停目标模式", () => void pause(), false, busy, "Pause")}
+                {actionButton("完成", "标记目标已完成", () => void complete(), false, busy, "CheckCircle2")}
+                {actionButton("删除", "删除会话目标", () => setMode("confirm-delete"), true, busy, "Trash2")}
+              </View>
+            )}
+            {/* 错误提示位：固定在顶部操作区下方、ScrollView 上方，永不被挤掉。 */}
+            {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
+            <View style={{ height: 1, backgroundColor: c.border }} />
+          </View>
+          {/* 中间有界可滚动正文区：目标全文 / AI 自启来源与理由 / 最近 20 条修订历史。 */}
+          <ScrollView style={{ flex: 1, minHeight: 0, maxHeight: compact ? 320 : 230 }}>
             <Text style={{ fontSize: base, color: c.foreground }}>{goal.text}</Text>
+            {/* 目标来源（派单 63 返工 1 §A）：AI 自启时如实显示来源与判断理由；旧文档按 user 处理不显示。 */}
+            {(goal.origin ?? "user") === "ai" && (
+              <Text style={{ fontSize: sm, color: c.foregroundMuted, marginTop: 8 }}>
+                {goal.rationale ? `AI 根据你的消息启动 · 理由：${goal.rationale}` : "AI 根据你的消息启动"}
+              </Text>
+            )}
             {/* 修订历史（派单 63 返工 1 §B）：最近 20 条，来源 + 变更说明 + 当时全文。 */}
             {!!goal.history?.length && (
               <View style={{ gap: 4, marginTop: 8 }}>
@@ -224,43 +333,10 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
               </View>
             )}
           </ScrollView>
-          <Text style={{ fontSize: sm, color: c.foregroundMuted }}>
+          {/* 底部紧凑元信息行（flexShrink: 0）：状态 · Provider · 模型。 */}
+          <Text style={{ fontSize: sm, color: c.foregroundMuted, flexShrink: 0 }}>
             {`状态：${STATUS_LABEL[goal.status]} · Provider：${goal.lastActiveProvider ?? "未知"} · 模型：${goal.lastActiveModel ?? "默认"}`}
           </Text>
-          {/* 目标来源（派单 63 返工 1 §A）：AI 自启时如实显示来源与判断理由；旧文档按 user 处理不显示。 */}
-          {(goal.origin ?? "user") === "ai" && (
-            <Text style={{ fontSize: sm, color: c.foregroundMuted }}>
-              {goal.rationale ? `AI 根据你的消息启动 · 理由：${goal.rationale}` : "AI 根据你的消息启动"}
-            </Text>
-          )}
-          <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>
-          {runtime && (
-            <Text style={{ fontSize: sm, color: runtime.state === "stalled" ? c.statusDanger : runtime.state === "running" ? c.statusSuccess : runtime.state === "waiting" ? c.accent : c.statusWarning }}>
-              {`执行：${GOAL_RUNTIME_LABEL[runtime.state]}${runtime.state === "stalled" && runtime.reason ? ` · ${GOAL_STOP_REASON_LABEL[runtime.reason]}` : ""}`}
-            </Text>
-          )}
-          {runtime?.state === "stalled" && mode === "view" && (
-            <View style={{ flexDirection: "row", justifyContent: "flex-start" }}>
-              {actionButton(busy ? "恢复中…" : "恢复目标模式", "恢复目标模式", () => void resume(), false, busy)}
-            </View>
-          )}
-          {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
-          {mode === "confirm-delete" ? (
-            <>
-              <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusDanger }}>
-                删除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认删除？
-              </Text>
-              <View style={{ flexDirection: "row", gap: m.gap }}>
-                {actionButton("确认删除", "确认删除会话目标", () => void remove(), true, busy)}
-                {actionButton("取消", "取消删除", () => setMode("view"), false, busy)}
-              </View>
-            </>
-          ) : (
-            <View style={{ flexDirection: "row", gap: m.gap }}>
-              {actionButton("编辑目标", "编辑会话目标", () => setMode("edit"), false, busy)}
-              {actionButton("删除目标", "删除会话目标", () => setMode("confirm-delete"), true, busy)}
-            </View>
-          )}
         </>
       )}
     </View>

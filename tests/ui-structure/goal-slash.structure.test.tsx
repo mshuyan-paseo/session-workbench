@@ -35,7 +35,7 @@ function slashClient(options: { withSlash?: boolean } = {}) {
 const submit = (def: any, args: string, f: ReturnType<typeof slashClient>, agentId = "agent-a") =>
   def.onSubmit({ args, context: "agent", agent: { id: agentId }, rpc: f.client.rpc, openScreen: f.client.openScreen });
 
-test("slash 注册契约：name goal、context agent、description 与 argumentHint 按派单 67", () => {
+test("slash 注册契约：name goal、context agent、description 与 argumentHint 按派单 67/74", () => {
   const f = slashClient();
   const cleanup = contribute(f.client);
   expect(f.registered.length).toBe(1);
@@ -43,7 +43,7 @@ test("slash 注册契约：name goal、context agent、description 与 argumentH
   expect(def.name).toBe("goal");
   expect(def.context).toBe("agent");
   expect(def.description).toBe("设置、恢复或清除当前会话目标（由会话工作台统一接管）");
-  expect(def.argumentHint).toBe("<目标内容> | clear | resume（留空打开设置面板）");
+  expect(def.argumentHint).toBe("<目标内容> | pause | resume | clear（留空打开面板）");
   expect(typeof def.onSubmit).toBe("function");
   cleanup();
 });
@@ -98,4 +98,20 @@ test("slash 旧宿主无 addSlashCommand 优雅降级；cleanup 正确解除注�
   expect(f.removed.length).toBe(0);
   cleanup();
   expect(f.removed).toContain("goal");
+});
+
+test("slash pause 整词忽略大小写 → RPC pause（派单 74）", async () => {
+  const f = slashClient();
+  const cleanup = contribute(f.client);
+  const def = f.registered[0];
+  for (const args of ["pause", "PAUSE", " Pause "]) {
+    await submit(def, args, f);
+  }
+  expect(f.rpcCalls.map((c) => c.input.action)).toEqual(["pause", "pause", "pause"]);
+  for (const call of f.rpcCalls) {
+    expect(call.name).toBe(goalControlRpc.name);
+    expect(call.input.agentId).toBe("agent-a");
+  }
+  expect(f.screens.length).toBe(0);
+  cleanup();
 });

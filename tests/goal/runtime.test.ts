@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deriveGoalRuntime, DEFAULT_RESUME_WINDOW_MS, GOAL_STOP_REASON_LABEL, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
+import { deriveGoalRuntime, DEFAULT_RESUME_WINDOW_MS, GOAL_RUNTIME_LABEL, GOAL_STOP_REASON_LABEL, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import { newGoalDoc, type GoalDoc, type GoalLoop } from "../../shared/goal/contracts.ts";
 
 /**
@@ -106,4 +106,31 @@ test("返工1 §4：user_stopped 文案涵盖手动停止与切换，不再写�
   assert.notEqual(GOAL_STOP_REASON_LABEL.user_stopped, "你手动停止了会话");
   assert.ok(GOAL_STOP_REASON_LABEL.user_stopped.includes("手动停止或切换"));
   assert.ok(GOAL_STOP_REASON_LABEL.user_stopped.includes("恢复"));
+});
+
+// ---- 派单 74：手动暂停态（user_paused → paused，最先判断） ----
+test("deriveGoalRuntime paused：user_paused 即使实时 running 也返回 paused（派单 74）", () => {
+  const paused = loop({ state: "stalled", reason: "user_paused" });
+  // 暂停最先判断：即使点暂停时当前回合还在收尾（实时 running/排队/等待/error/closed），也如实显示已暂停。
+  for (const livePatch of [
+    { status: "running" },
+    { status: "idle", nextTurnPending: true },
+    { status: "idle", waitingOn: 2 },
+    { status: "idle" },
+    { status: "error" },
+    { status: "closed" },
+  ]) {
+    assert.deepEqual(deriveGoalRuntime(doc(paused), live(livePatch), NOW), { state: "paused", reason: "user_paused", recheckAt: null });
+  }
+  // 其他 stalled 原因不受影响：实时 running 仍绿。
+  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "stalled", reason: "user_stopped" })), live({ status: "running" }), NOW), { state: "running", reason: null, recheckAt: null });
+  // 目标不可见/快照未到达仍 null（fail-closed 不变）。
+  assert.equal(deriveGoalRuntime({ ...doc(paused), active: false }, live({ status: "running" }), NOW), null);
+  assert.equal(deriveGoalRuntime(doc(paused), null, NOW), null);
+});
+
+test("派单 74：paused 状态文案与 user_paused 原因文案", () => {
+  assert.equal(GOAL_RUNTIME_LABEL.paused, "已暂停");
+  assert.ok(GOAL_STOP_REASON_LABEL.user_paused.includes("已手动暂停"));
+  assert.ok(GOAL_STOP_REASON_LABEL.user_paused.includes("继续"));
 });

@@ -3,21 +3,23 @@
  * 匹配 /^\s*\/goal(?:\s+([\s\S]+))?$/i：
  *   - 有目标文本 → { kind: "set", text }（激活或更新目标）；
  *   - /goal clear 或 /goal cancel → { kind: "clear" }（退出目标模式）；
+ *   - /goal pause → { kind: "pause" }、/goal resume → { kind: "resume" }（派单 74 CLI 兜底）；
  *   - 裸 /goal 或无关文本 → null（不做任何事）。
  */
 import { GOAL_CANCELLED_MARKER, GOAL_COMPLETE_MARKER, GOAL_MESSAGE_PREFIX } from "./contracts.ts";
 
-export type GoalCommand = { kind: "set"; text: string } | { kind: "clear" };
+export type GoalCommand = { kind: "set"; text: string } | { kind: "clear" } | { kind: "pause" } | { kind: "resume" };
 
 /**
  * 客户端斜杠命令 /goal 的参数解析（派单 67：单一权威，客户端与单测共用）。
  * 空参 → open（打开设置面板）；clear/cancel 整词忽略大小写 → delete；
- * resume 整词忽略大小写 → resume；其余非空文本 → set（超 8000 字抛清晰中文错误，
- * 绝不前端截断或静默吞掉）。
+ * pause 整词忽略大小写 → pause（派单 74）；resume 整词忽略大小写 → resume；
+ * 其余非空文本 → set（超 8000 字抛清晰中文错误，绝不前端截断或静默吞掉）。
  */
 export type GoalSlashArgs =
   | { kind: "open" }
   | { kind: "delete" }
+  | { kind: "pause" }
   | { kind: "resume" }
   | { kind: "set"; text: string };
 
@@ -25,6 +27,7 @@ export function parseGoalSlashArgs(args: string): GoalSlashArgs {
   const trimmed = args.trim();
   if (!trimmed) return { kind: "open" };
   if (/^(?:clear|cancel)$/i.test(trimmed)) return { kind: "delete" };
+  if (/^pause$/i.test(trimmed)) return { kind: "pause" };
   if (/^resume$/i.test(trimmed)) return { kind: "resume" };
   if (trimmed.length > 8000) {
     throw new Error("目标内容超过 8000 字上限，请精简后重试（不会截断或静默丢弃）");
@@ -40,6 +43,8 @@ export function parseGoalCommand(text: string): GoalCommand | null {
   const arg = (match[1] ?? "").trim();
   if (!arg) return null;
   if (/^(?:clear|cancel)$/i.test(arg)) return { kind: "clear" };
+  if (/^pause$/i.test(arg)) return { kind: "pause" };
+  if (/^resume$/i.test(arg)) return { kind: "resume" };
   return { kind: "set", text: arg };
 }
 

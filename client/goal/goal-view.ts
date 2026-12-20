@@ -63,7 +63,8 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
   return runtime;
 }
 
-/** 胶囊文案：单行截断摘要 + 执行状态（派单 58 §3.3）；AI 自启目标清楚标出来源（派单 63 返工 1 §A）。无 runtime 时退化为旧文案。 */
+/** 胶囊文案：单行截断摘要 + 执行状态（派单 58 §3.3；派单 74 含 paused「已暂停」，经 GOAL_RUNTIME_LABEL 统一承载）；
+ * AI 自启目标清楚标出来源（派单 63 返工 1 §A）。无 runtime 时退化为旧文案。 */
 export function goalPillLabel(doc: GoalDoc, runtime?: GoalRuntime | null): string {
   const line = doc.text.replace(/\s+/g, " ").trim();
   const summary = line.length > 24 ? `${line.slice(0, 24)}…` : line;
