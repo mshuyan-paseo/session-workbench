@@ -73,6 +73,14 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
+### Unreleased
+
+派单 89-B（R3-G4-01 根治，仅测试替身与文档，零生产运行时代码改动；基线 dev `2c153ca` / v0.1.10，仅推 dev 不发版）：
+
+- 测试替身保真根治：`tests/browser-host.jsx`（`hostGoalRpc`/`hostRequirementRpc`）与 `tests/native-ui.mjs`（`nativeGoalRpc`/`nativeRequirementRpc`）严格对齐真实服务端契约——① `set` 替换目标（含非生效文档作 base）显式重置 `continuationCount:0`/`lastContinuedTurnId:null`/`nativeGoalProvider:null`/`loop:undefined`/`origin:"user"`/`rationale`/`triggerMessageId`/`history:undefined`，保留 `createdAt` 与 `revision+1`（`engine.ts:517-557`）；② `update` 修订历史末条写**新正文**、`changeNote` trim 空值回退「用户手动编辑目标」、复活非生效文档、保留最近 20 条、无文档按引擎文案拒绝（`engine.ts:324-351`）；③ 需求 `set_status` 无文档/已归档拒绝、未知编号列出有效编号、同状态幂等不递增 revision、写入固定 `latestNote`（`service.ts:106-132`），`clear_closed` 同步对齐 `service.ts:88-98` 幂等隐藏视图。
+- 先红后绿：新增 RPC 直调契约回归 browser G14/G15/R6 与 native N17/N18/N19（直接驱动与生产 `useRpc` 同一替身入口），旧替身上红基线实测在案（G14/N17 `continuationCount` actual 7≠0，既有 47+30 断言全过）；根治后全绿。替身历史忠实写新正文后，G4/N2 四处保存后正文断言由非精确 `getByText` 同步为 `exact` 精确匹配正文 span（语义不变、定位更严，非削弱；避免正文与修订历史同含新文本的 strict mode 双命中）。
+- 全套门禁全绿：typecheck 0 错、单测 300/300、vitest 196/196、UI 结构 70/70、verify:ui 5 连跑 0 失败（browser 52 / native 33）、build:check（真实 0.22.1 宿主编译 + U1/U3/U4/U5a）、check-host-compile --managed-install（npm ci --omit=dev）、check-requirements/check-docs/check-log-sanitize 全 PASS；`git diff 2c153ca -- server/ client/ shared/ index.*` 为空。证据见 `artifacts/goal-zero/fix-89B/`。
+
 ### v0.1.10（2026-12-20）
 
 派单 86（R28）：目标面板「编辑」改造为原地就地编辑——整张面板三段骨架不动（基线 dev `eb0ba6d` / v0.1.9，仅推 dev 不发版，待主控验收后由 `release.mjs` 转正为 v0.1.10）：

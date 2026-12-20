@@ -389,21 +389,28 @@ function nativeGoalRpc(input) {
   const write = doc => window.nativeSetAgentMetadata(agentId, { [NATIVE_GOAL_KEY]: doc });
   if (input.action === 'get') return Promise.resolve({ goal: existing });
   if (input.action === 'set') {
-    const base = existing && existing.active ? existing : null;
+    // 派单 89-B（R3-G4-01）：对齐 engine.setGoalTransaction（engine.ts:517-557）——
+    // 任意 existing（含 deleted/completed）作 base 继承 createdAt/revision；续跑计数/历史/loop/来源显式重置。
+    // 替身快照无 provider/model：lastActiveProvider 回退 existing、lastActiveModel 为 null（与 engine 同形）。
     const doc = {
-      version: 1, agentId, createdAt: now, continuationCount: 0, lastContinuedTurnId: null,
-      maxContinuations: 30, lastActiveProvider: null, lastActiveModel: null, nativeGoalProvider: null, origin: 'user',
-      ...(base || {}),
-      active: true, status: 'active', archivedAt: null, text: input.text,
-      revision: (base ? base.revision : 0) + 1, updatedAt: now,
+      version: 1, agentId, maxContinuations: 30,
+      ...(existing || {}),
+      text: input.text, active: true, status: 'active', archivedAt: null,
+      revision: (existing?.revision ?? 0) + 1,
+      createdAt: existing?.createdAt ?? now, updatedAt: now,
+      continuationCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null, loop: undefined,
+      origin: 'user', rationale: undefined, triggerMessageId: undefined, history: undefined,
+      lastActiveProvider: existing?.lastActiveProvider ?? null, lastActiveModel: null,
     };
     write(doc);
     return Promise.resolve({ goal: doc });
   }
   if (input.action === 'update') {
-    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法更新'));
-    const history = [...(existing.history || []), { text: existing.text, changeNote: input.changeNote || '', source: 'user', at: now }].slice(-20);
-    const doc = { ...existing, text: input.text, revision: existing.revision + 1, updatedAt: now, history };
+    // 派单 89-B（R3-G4-01）：对齐 engine.control update（engine.ts:324-351）——只检查文档存在（不检查 active），
+    // 历史条目写新正文、changeNote trim 后空值回退默认文案、复活非生效文档、保留最近 20 条。
+    if (!existing) return Promise.reject(new Error('会话 ' + agentId + ' 没有会话目标，无法编辑'));
+    const history = [...(existing.history || []), { text: input.text, changeNote: input.changeNote?.trim() || '用户手动编辑目标', source: 'user', at: now }].slice(-20);
+    const doc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history };
     write(doc);
     return Promise.resolve({ goal: doc });
   }
@@ -457,22 +464,39 @@ function nativeRequirementRpc(input) {
   const agentId = input.agentId;
   const doc = nativeReqDoc(agentId);
   if (input.action === 'get' || input.action === 'refresh') return Promise.resolve(requirementViewOf(doc));
-  if (!doc) return Promise.reject(new Error('会话没有需求文档'));
   const now = Date.now();
   if (input.action === 'clear_closed') {
+    // 派单 89-B：对齐 service.clearClosed（service.ts:88-98）——无文档/已归档/空清单幂等返回隐藏视图，无可清理项零写入。
+    if (!doc || doc.archivedAt !== null || doc.items.length === 0) return Promise.resolve(requirementViewOf(doc));
     const items = doc.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    if (items.length === doc.items.length) return Promise.resolve(requirementViewOf(doc));
     const next = { ...doc, items, updatedAt: now };
     window.nativeSetAgentMetadata(agentId, { [NATIVE_REQ_KEY]: next });
     return Promise.resolve(requirementViewOf(next));
   }
   if (input.action === 'set_status') {
-    const items = doc.items.map(item => item.id === input.itemId ? { ...item, status: input.status, revision: item.revision + 1, updatedAt: now } : item);
+    // 派单 89-B（R3-G4-01）：对齐 service.setStatus（service.ts:106-132）——
+    // 无文档/已归档拒绝、未知编号列出有效编号、同状态幂等不递增 revision、写入固定 latestNote。
+    if (!doc || doc.archivedAt !== null) return Promise.reject(new Error('会话 ' + agentId + ' 的需求清单不存在或已归档，无法修改需求状态'));
+    const target = doc.items.find(item => item.id === input.itemId);
+    if (!target) {
+      const validIds = doc.items.map(item => item.id);
+      return Promise.reject(new Error('需求编号 ' + input.itemId + ' 不存在，无法修改状态。当前有效编号：' + (validIds.length ? validIds.join(', ') : '（无）')));
+    }
+    if (target.status === input.status) return Promise.resolve(requirementViewOf(doc));
+    const items = doc.items.map(item => item.id === input.itemId
+      ? { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now }
+      : { ...item });
     const next = { ...doc, items, updatedAt: now };
     window.nativeSetAgentMetadata(agentId, { [NATIVE_REQ_KEY]: next });
     return Promise.resolve(requirementViewOf(next));
   }
   return Promise.reject(new Error('unexpected requirement action ' + input.action));
 }
+// 派单 89-B（R3-G4-01）：RPC 直调助手——契约保真回归用例直接驱动替身（与面板 useRpc 同一入口）。
+window.nativeCallGoalRpc = nativeGoalRpc;
+window.nativeCallRequirementRpc = nativeRequirementRpc;
+window.nativeRequirementDoc = nativeReqDoc;
 // 统一入口的目标/需求面板经 useRpc 调宿主（派单 79 起原生夹具真实挂载目标面板，派单 83 起需求面板同型）。
 export const useRpc = contract => async input => {
   if (contract.name === 'session-workbench.goal.control') return nativeGoalRpc(input);
@@ -938,7 +962,8 @@ try {
     await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('原生夹具修改后的目标');
     await goalPress('保存会话目标').click();
     await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '原生夹具修改后的目标'));
-    await goalPanelLoc().getByText('原生夹具修改后的目标').waitFor({ state: 'visible' });
+    // 派单 89-B：替身 update 历史忠实写新正文后正文与历史同含新文本；exact 精确匹配正文（语义不变、定位更严）。
+    await goalPanelLoc().getByText('原生夹具修改后的目标', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     assert.equal((await sheetState()).hasScrollView, true);
     assertNoStaticCollapse(await rootLayout());
@@ -952,7 +977,7 @@ try {
     await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('关闭通知后的目标');
     await goalPress('保存会话目标').click();
     await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '关闭通知后的目标' && c.notify === false));
-    await goalPanelLoc().getByText('关闭通知后的目标').waitFor({ state: 'visible' });
+    await goalPanelLoc().getByText('关闭通知后的目标', { exact: true }).waitFor({ state: 'visible' });
     // 派单 86 ④：退出编辑态同样零卸载/零重挂载 ScrollView。
     const m2 = await goalSheet.page.evaluate(() => window.__sheetMetrics());
     assert.equal(m2.scrollMountCount, 1, 'ScrollView still mounted once after exiting edit: ' + JSON.stringify(m2));
@@ -1290,6 +1315,103 @@ try {
     assert.deepEqual(reqSheet.errors, []);
   });
   await reqSheet.page.close();
+  // ---- 派单 89-B（R3-G4-01）：原生 RPC 替身契约保真回归（与 browser G14/G15/R6 同型，对齐真实 engine/service）----
+  const rpcSheet = await openPage('?workbench=goal');
+  await check('派单89-B N17: set 替换目标清零续跑计数/历史/loop/来源并保留 createdAt/revision（engine.setGoalTransaction 契约）', async () => {
+    const seeded = await rpcSheet.page.evaluate(() => window.nativeSeedGoal('a1', '旧目标', {
+      origin: 'ai', rationale: '旧理由', triggerMessageId: 'msg-old',
+      history: [{ source: 'user', changeNote: '旧修订', text: '更旧目标', at: 1 }],
+      loop: { state: 'stalled', reason: 'user_paused', since: 1, attempts: 0, lastTurnId: 't-old' },
+      lastContinuedTurnId: 't-old', continuationCount: 7,
+    }));
+    const doc = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'set', text: '新目标' }))).goal;
+    assert.equal(doc.continuationCount, 0, 'set must reset continuationCount to 0');
+    assert.equal(doc.lastContinuedTurnId, null);
+    assert.equal(doc.nativeGoalProvider, null);
+    assert.equal(doc.loop, undefined, 'set must clear loop');
+    assert.equal(doc.origin, 'user');
+    assert.equal(doc.rationale, undefined);
+    assert.equal(doc.triggerMessageId, undefined);
+    assert.equal(doc.history, undefined, 'set must clear revision history');
+    assert.equal(doc.revision, seeded.revision + 1);
+    assert.equal(doc.createdAt, seeded.createdAt, 'createdAt must be preserved');
+    assert.equal(doc.active, true); assert.equal(doc.status, 'active'); assert.equal(doc.archivedAt, null);
+    await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'delete' }));
+    const deleted = await rpcSheet.page.evaluate(() => window.nativeGoalDoc('a1'));
+    const revived = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'set', text: '复活目标' }))).goal;
+    assert.equal(revived.revision, deleted.revision + 1);
+    assert.equal(revived.createdAt, deleted.createdAt);
+    assert.equal(revived.continuationCount, 0);
+    assert.equal(revived.history, undefined);
+    await rpcSheet.page.evaluate(() => window.nativeRemoveGoal('a1'));
+  });
+  await check('派单89-B N18: update 历史末条为新正文/默认 changeNote/上限 20/复活非生效文档/无文档拒绝（engine.control update 契约）', async () => {
+    await rpcSheet.page.evaluate(() => window.nativeSeedGoal('a1', '目标甲'));
+    const r1 = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: '目标乙', changeNote: '   ' }))).goal;
+    const h1 = r1.history.at(-1);
+    assert.equal(h1.text, '目标乙', 'history entry must carry the NEW text, not the old one');
+    assert.equal(h1.changeNote, '用户手动编辑目标');
+    assert.equal(h1.source, 'user');
+    const r2 = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: '目标丙', changeNote: '  第二次修订  ' }))).goal;
+    assert.equal(r2.history.at(-1).text, '目标丙');
+    assert.equal(r2.history.at(-1).changeNote, '第二次修订');
+    await rpcSheet.page.evaluate(() => window.nativeSeedGoal('a1', '目标 v20', {
+      history: Array.from({ length: 20 }, (_, i) => ({ source: 'user', changeNote: `第 ${i} 次修订`, text: `目标 v${i}`, at: i + 1 })),
+    }));
+    const capped = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: '目标 v21', changeNote: '第 21 次修订' }))).goal;
+    assert.equal(capped.history.length, 20);
+    assert.equal(capped.history.at(-1).text, '目标 v21');
+    assert.equal(capped.history[0].changeNote, '第 1 次修订');
+    await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'delete' }));
+    const reactivated = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: '复活正文' }))).goal;
+    assert.equal(reactivated.active, true); assert.equal(reactivated.status, 'active'); assert.equal(reactivated.archivedAt, null);
+    await rpcSheet.page.evaluate(() => window.nativeRemoveGoal('a1'));
+    const err = await rpcSheet.page.evaluate(async () => {
+      try { await window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: 'x' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(err && err.includes('没有会话目标'), 'no-doc update must reject with the engine message');
+    await rpcSheet.page.evaluate(() => window.nativeRemoveGoal('a1'));
+  });
+  await check('派单89-B N19: 需求 set_status 写 latestNote/同状态幂等/未知编号与已归档报错（service.setStatus 契约）', async () => {
+    await rpcSheet.page.evaluate(() => window.nativeSeedRequirements('a1', [
+      { title: '需求一', status: 'in_progress' },
+      { title: '需求二', status: 'pending' },
+    ]));
+    const errUnknown = await rpcSheet.page.evaluate(async () => {
+      try { await window.nativeCallRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R99', status: 'done' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errUnknown && errUnknown.includes('R99') && errUnknown.includes('R1') && errUnknown.includes('R2'));
+    const v0 = await rpcSheet.page.evaluate(() => window.nativeCallRequirementRpc({ agentId: 'a1', action: 'get' }));
+    const before = v0.items.find(item => item.id === 'R1');
+    const done = await rpcSheet.page.evaluate(() => window.nativeCallRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }));
+    const r1 = done.items.find(item => item.id === 'R1');
+    assert.equal(r1.latestNote, '用户手动标记完成');
+    assert.equal(r1.revision, before.revision + 1);
+    const again = await rpcSheet.page.evaluate(() => window.nativeCallRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }));
+    assert.equal(again.items.find(item => item.id === 'R1').revision, r1.revision, 'same-status must be idempotent');
+    const cancelled = await rpcSheet.page.evaluate(() => window.nativeCallRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R2', status: 'cancelled' }));
+    assert.equal(cancelled.items.find(item => item.id === 'R2').latestNote, '用户手动取消');
+    await rpcSheet.page.evaluate(() => {
+      const doc = window.nativeRequirementDoc('a1');
+      window.nativeSetAgentMetadata('a1', { 'session-workbench-requirements': { ...doc, archivedAt: Date.now() } });
+    });
+    const errArchived = await rpcSheet.page.evaluate(async () => {
+      try { await window.nativeCallRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errArchived && errArchived.includes('已归档'));
+    await rpcSheet.page.evaluate(() => window.nativeRemoveRequirements('a1'));
+    const errNoDoc = await rpcSheet.page.evaluate(async () => {
+      try { await window.nativeCallRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errNoDoc && errNoDoc.includes('不存在'));
+    await rpcSheet.page.evaluate(() => window.nativeRemoveRequirements('a1'));
+    assert.deepEqual(rpcSheet.errors, []);
+  });
+  await rpcSheet.page.close();
   console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch79 goal bottom-sheet dual-mode measure + full click chain, dispatch83 mobile scroll-to-bottom root fix N13-N16)`);
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);

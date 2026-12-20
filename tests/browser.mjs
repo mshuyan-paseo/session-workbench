@@ -764,7 +764,9 @@ try {
     await page.getByRole('textbox', { name: '会话目标全文' }).fill('修改后的新权威目标全文');
     await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '修改后的新权威目标全文'));
-    await goalPanel().getByText('修改后的新权威目标全文').waitFor({ state: 'visible' });
+    // 派单 89-B：替身 update 历史忠实写新正文后，面板正文与修订历史同含新目标文本；
+    // exact 精确匹配正文 span（语义不变、定位更严，非削弱），避免 strict mode 双命中。
+    await goalPanel().getByText('修改后的新权威目标全文', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0, 'save returns to view mode');
     const call = await page.evaluate(() => window.fixture.goalCalls.find(c => c.action === 'update'));
     assert.equal(call.notify, true);
@@ -779,7 +781,7 @@ try {
     await page.getByRole('textbox', { name: '会话目标全文' }).fill('关闭通知后的目标');
     await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '关闭通知后的目标' && c.notify === false));
-    await goalPanel().getByText('关闭通知后的目标').waitFor({ state: 'visible' });
+    await goalPanel().getByText('关闭通知后的目标', { exact: true }).waitFor({ state: 'visible' });
   });
   await check('派单79 G5 / 派单86: 再次点击「编辑」后点「取消」——切回查看态（取消编辑会话目标）', async () => {
     await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
@@ -1002,6 +1004,112 @@ try {
     await page.locator(GOAL_SHELL).waitFor({ state: 'detached' });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+  });
+  // ---- 派单 89-B（R3-G4-01）：RPC 替身契约保真回归（对齐真实 engine.ts:324-351/517-557 与 service.ts:88-132）----
+  // 直接驱动替身 RPC（与生产 useRpc 同一入口），验证 set 替换重置、update 历史新正文、set_status 完整契约。
+  await check('派单89-B G14: set 替换目标清零续跑计数/历史/loop/来源并保留 createdAt/revision（engine.setGoalTransaction 契约）', async () => {
+    const seeded = await page.evaluate(() => window.fixture.seedGoal('a1', '旧目标', {
+      origin: 'ai', rationale: '旧理由', triggerMessageId: 'msg-old',
+      history: [{ source: 'user', changeNote: '旧修订', text: '更旧目标', at: 1 }],
+      loop: { state: 'stalled', reason: 'user_paused', since: 1, attempts: 0, lastTurnId: 't-old' },
+      lastContinuedTurnId: 't-old', continuationCount: 7,
+    }));
+    const doc = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'set', text: '新目标' }))).goal;
+    assert.equal(doc.continuationCount, 0, 'set must reset continuationCount to 0');
+    assert.equal(doc.lastContinuedTurnId, null, 'set must reset lastContinuedTurnId');
+    assert.equal(doc.nativeGoalProvider, null);
+    assert.equal(doc.loop, undefined, 'set must clear loop');
+    assert.equal(doc.origin, 'user', 'panel set origin is user');
+    assert.equal(doc.rationale, undefined);
+    assert.equal(doc.triggerMessageId, undefined);
+    assert.equal(doc.history, undefined, 'set must clear revision history');
+    assert.equal(doc.revision, seeded.revision + 1);
+    assert.equal(doc.createdAt, seeded.createdAt, 'createdAt must be preserved');
+    assert.equal(doc.active, true); assert.equal(doc.status, 'active'); assert.equal(doc.archivedAt, null);
+    assert.equal(doc.text, '新目标');
+    // 非生效（deleted）文档同样作为 base：继承 createdAt、revision 递增（engine 用任意 existing）。
+    await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'delete' }));
+    const deleted = await page.evaluate(() => window.fixture.goalDoc('a1'));
+    assert.equal(deleted.active, false);
+    const revived = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'set', text: '复活目标' }))).goal;
+    assert.equal(revived.revision, deleted.revision + 1);
+    assert.equal(revived.createdAt, deleted.createdAt);
+    assert.equal(revived.continuationCount, 0);
+    assert.equal(revived.history, undefined);
+    await page.evaluate(() => window.fixture.removeGoal('a1'));
+  });
+  await check('派单89-B G15: update 历史末条为新正文/默认 changeNote/上限 20/复活非生效文档/无文档拒绝（engine.control update 契约）', async () => {
+    await page.evaluate(() => window.fixture.seedGoal('a1', '目标甲'));
+    const r1 = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: '目标乙', changeNote: '   ' }))).goal;
+    const h1 = r1.history.at(-1);
+    assert.equal(h1.text, '目标乙', 'history entry must carry the NEW text, not the old one');
+    assert.equal(h1.changeNote, '用户手动编辑目标', 'whitespace changeNote falls back to the engine default');
+    assert.equal(h1.source, 'user');
+    assert.equal(typeof h1.at, 'number');
+    assert.equal(r1.text, '目标乙');
+    const r2 = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: '目标丙', changeNote: '  第二次修订  ' }))).goal;
+    assert.equal(r2.history.at(-1).text, '目标丙');
+    assert.equal(r2.history.at(-1).changeNote, '第二次修订', 'changeNote is trimmed');
+    // 历史上限 20：超出丢弃最旧。
+    await page.evaluate(() => window.fixture.seedGoal('a1', '目标 v20', {
+      history: Array.from({ length: 20 }, (_, i) => ({ source: 'user', changeNote: `第 ${i} 次修订`, text: `目标 v${i}`, at: i + 1 })),
+    }));
+    const capped = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: '目标 v21', changeNote: '第 21 次修订' }))).goal;
+    assert.equal(capped.history.length, 20, 'history keeps at most 20 entries');
+    assert.equal(capped.history.at(-1).text, '目标 v21');
+    assert.equal(capped.history[0].changeNote, '第 1 次修订', 'the oldest entry is dropped');
+    // 非生效文档可经 update 复活（engine 只检查文档存在，不检查 active）。
+    await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'delete' }));
+    const reactivated = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: '复活正文' }))).goal;
+    assert.equal(reactivated.active, true); assert.equal(reactivated.status, 'active'); assert.equal(reactivated.archivedAt, null);
+    // 无文档 → 与引擎同文案拒绝。
+    await page.evaluate(() => window.fixture.removeGoal('a1'));
+    const err = await page.evaluate(async () => {
+      try { await window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: 'x' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(err && err.includes('没有会话目标'), 'no-doc update must reject with the engine message');
+    await page.evaluate(() => window.fixture.removeGoal('a1'));
+  });
+  await check('派单89-B R6: 需求 set_status 写 latestNote/同状态幂等/未知编号与已归档报错（service.setStatus 契约）', async () => {
+    await page.evaluate(() => window.fixture.seedRequirements('a1', [
+      { title: '需求一', status: 'in_progress' },
+      { title: '需求二', status: 'pending' },
+    ]));
+    const errUnknown = await page.evaluate(async () => {
+      try { await window.fixture.callRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R99', status: 'done' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errUnknown && errUnknown.includes('R99') && errUnknown.includes('R1') && errUnknown.includes('R2'), 'unknown id error must list valid ids');
+    const v0 = await page.evaluate(() => window.fixture.callRequirementRpc({ agentId: 'a1', action: 'get' }));
+    const before = v0.items.find(item => item.id === 'R1');
+    const done = await page.evaluate(() => window.fixture.callRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }));
+    const r1 = done.items.find(item => item.id === 'R1');
+    assert.equal(r1.status, 'done');
+    assert.equal(r1.latestNote, '用户手动标记完成', 'done must write the fixed latestNote');
+    assert.equal(r1.revision, before.revision + 1);
+    const again = await page.evaluate(() => window.fixture.callRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }));
+    assert.equal(again.items.find(item => item.id === 'R1').revision, r1.revision, 'same-status must be idempotent (no revision bump)');
+    const cancelled = await page.evaluate(() => window.fixture.callRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R2', status: 'cancelled' }));
+    assert.equal(cancelled.items.find(item => item.id === 'R2').latestNote, '用户手动取消');
+    // 已归档 → 明确中文拒绝。
+    await page.evaluate(() => {
+      const doc = window.fixture.requirementDoc('a1');
+      window.fixture.setAgentMetadata('a1', { 'session-workbench-requirements': { ...doc, archivedAt: Date.now() } });
+    });
+    const errArchived = await page.evaluate(async () => {
+      try { await window.fixture.callRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errArchived && errArchived.includes('已归档'), 'archived doc must reject');
+    // 无文档 → 明确中文拒绝。
+    await page.evaluate(() => window.fixture.removeRequirements('a1'));
+    const errNoDoc = await page.evaluate(async () => {
+      try { await window.fixture.callRequirementRpc({ agentId: 'a1', action: 'set_status', itemId: 'R1', status: 'done' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errNoDoc && errNoDoc.includes('不存在'), 'missing doc must reject');
+    await page.evaluate(() => window.fixture.removeRequirements('a1'));
   });
   await mkdir(evidenceDir, { recursive: true });
   await page.screenshot({ path: join(evidenceDir, 'desktop-annotations.png') });

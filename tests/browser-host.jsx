@@ -265,6 +265,11 @@ controls.seedGoal = (agentId, text, patch = {}) => {
 };
 controls.removeGoal = agentId => controls.removeAgentMetadataKeys(agentId, [GOAL_KEY]);
 controls.goalDoc = agentId => goalDocOf(agentId);
+// 派单 89-B（R3-G4-01）：RPC 直调助手——契约保真回归用例直接驱动替身，
+// 与生产 useRpc 走同一个 hostGoalRpc/hostRequirementRpc，不引入第二套语义。
+controls.callGoalRpc = input => hostGoalRpc('s1', input);
+controls.callRequirementRpc = input => hostRequirementRpc('s1', input);
+controls.requirementDoc = agentId => agentSnapshot(agentId).metadata[REQ_KEY] ?? null;
 function hostGoalRpc(hostId, input) {
   controls.goalCalls.push({ hostId, ...input });
   if (goalFailure) {
@@ -278,21 +283,29 @@ function hostGoalRpc(hostId, input) {
   const now = Date.now();
   if (input.action === 'get') return Promise.resolve({ goal: existing });
   if (input.action === 'set') {
-    const base = existing && existing.active ? existing : null;
+    // 派单 89-B（R3-G4-01）：对齐 engine.setGoalTransaction（engine.ts:517-557）——
+    // 任意 existing（含 deleted/completed）作 base 继承 createdAt/revision；续跑计数/历史/loop/来源显式重置。
+    // 替身快照无 provider/model：lastActiveProvider 回退 existing、lastActiveModel 为 null
+    // （与 engine `snapshot?.agent?.provider ?? existing?.lastActiveProvider ?? null` / `snapshot?.agent?.model ?? null` 同形）。
     const doc = {
-      version: 1, agentId, createdAt: now, continuationCount: 0, lastContinuedTurnId: null,
-      maxContinuations: 30, lastActiveProvider: null, lastActiveModel: null, nativeGoalProvider: null, origin: 'user',
-      ...(base ?? {}),
-      active: true, status: 'active', archivedAt: null, text: input.text,
-      revision: (base ? base.revision : 0) + 1, updatedAt: now,
+      version: 1, agentId, maxContinuations: 30,
+      ...(existing ?? {}),
+      text: input.text, active: true, status: 'active', archivedAt: null,
+      revision: (existing?.revision ?? 0) + 1,
+      createdAt: existing?.createdAt ?? now, updatedAt: now,
+      continuationCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null, loop: undefined,
+      origin: 'user', rationale: undefined, triggerMessageId: undefined, history: undefined,
+      lastActiveProvider: existing?.lastActiveProvider ?? null, lastActiveModel: null,
     };
     writeGoal(agentId, doc);
     return Promise.resolve({ goal: doc });
   }
   if (input.action === 'update') {
-    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法更新'));
-    const history = [...(existing.history ?? []), { text: existing.text, changeNote: input.changeNote ?? '', source: 'user', at: now }].slice(-20);
-    const doc = { ...existing, text: input.text, revision: existing.revision + 1, updatedAt: now, history };
+    // 派单 89-B（R3-G4-01）：对齐 engine.control update（engine.ts:324-351）——只检查文档存在（不检查 active），
+    // 历史条目写新正文、changeNote trim 后空值回退默认文案、复活非生效文档、保留最近 20 条。
+    if (!existing) return Promise.reject(new Error(`会话 ${agentId} 没有会话目标，无法编辑`));
+    const history = [...(existing.history ?? []), { text: input.text, changeNote: input.changeNote?.trim() || '用户手动编辑目标', source: 'user', at: now }].slice(-20);
+    const doc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history };
     writeGoal(agentId, doc);
     return Promise.resolve({ goal: doc });
   }
@@ -340,16 +353,29 @@ function hostRequirementRpc(hostId, input) {
   const agentId = input.agentId;
   const doc = agentSnapshot(agentId).metadata[REQ_KEY] ?? null;
   if (input.action === 'get' || input.action === 'refresh') return Promise.resolve(requirementViewOf(doc));
-  if (!doc) return Promise.reject(new Error('会话没有需求文档'));
   const now = Date.now();
   if (input.action === 'clear_closed') {
+    // 派单 89-B：对齐 service.clearClosed（service.ts:88-98）——无文档/已归档/空清单幂等返回隐藏视图，无可清理项零写入。
+    if (!doc || doc.archivedAt !== null || doc.items.length === 0) return Promise.resolve(requirementViewOf(doc));
     const items = doc.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    if (items.length === doc.items.length) return Promise.resolve(requirementViewOf(doc));
     const next = { ...doc, items, updatedAt: now };
     controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
     return Promise.resolve(requirementViewOf(next));
   }
   if (input.action === 'set_status') {
-    const items = doc.items.map(item => item.id === input.itemId ? { ...item, status: input.status, revision: item.revision + 1, updatedAt: now } : item);
+    // 派单 89-B（R3-G4-01）：对齐 service.setStatus（service.ts:106-132）——
+    // 无文档/已归档拒绝、未知编号列出有效编号、同状态幂等不递增 revision、写入固定 latestNote。
+    if (!doc || doc.archivedAt !== null) return Promise.reject(new Error(`会话 ${agentId} 的需求清单不存在或已归档，无法修改需求状态`));
+    const target = doc.items.find(item => item.id === input.itemId);
+    if (!target) {
+      const validIds = doc.items.map(item => item.id);
+      return Promise.reject(new Error(`需求编号 ${input.itemId} 不存在，无法修改状态。当前有效编号：${validIds.length ? validIds.join(', ') : '（无）'}`));
+    }
+    if (target.status === input.status) return Promise.resolve(requirementViewOf(doc));
+    const items = doc.items.map(item => item.id === input.itemId
+      ? { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now }
+      : { ...item });
     const next = { ...doc, items, updatedAt: now };
     controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
     return Promise.resolve(requirementViewOf(next));
