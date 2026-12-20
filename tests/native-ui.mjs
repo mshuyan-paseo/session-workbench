@@ -21,7 +21,7 @@ export const View = forwardRef(function View({ children, style, ...rest }, ref) 
 });
 export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={flat(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
 );
 export const Icon = ({ name }) => <span data-icon={name} />;
 
@@ -701,14 +701,14 @@ try {
     await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'resume'));
     await goalPress('暂停目标模式').waitFor({ state: 'visible' });
   });
-  await check('派单79 N5: 删除二次确认→取消恢复→确认删除→RPC delete 并关闭面板', async () => {
-    await goalPress('删除会话目标').click();
-    await goalPress('确认删除会话目标').waitFor({ state: 'visible' });
+  await check('派单79 N5: 清除二次确认→取消恢复→确认清除→RPC delete 并关闭面板', async () => {
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
     assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'delete').length), 0);
-    await goalPress('取消删除').click();
+    await goalPress('取消清除').click();
     await goalPress('编辑会话目标').waitFor({ state: 'visible' });
-    await goalPress('删除会话目标').click();
-    await goalPress('确认删除会话目标').click();
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').click();
     await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'delete'));
     await goalPanelLoc().waitFor({ state: 'detached' });
   });
@@ -720,12 +720,12 @@ try {
     assert.equal(state.mode, 'static');
     assertNoStaticCollapse(await rootLayout());
   });
-  await check('派单79 N7: 删除失败——脱敏错误展示并回查看态，根容器无 flex:1 塌陷', async () => {
+  await check('派单79 N7: 清除失败——脱敏错误展示并回查看态，根容器无 flex:1 塌陷', async () => {
     await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
     await goalPanelLoc().waitFor({ state: 'visible' });
     await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 password=hunter2hunter2'));
-    await goalPress('删除会话目标').click();
-    await goalPress('确认删除会话目标').click();
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').click();
     await goalSheet.page.getByText('[REDACTED]').waitFor({ state: 'visible' });
     const text = await goalPanelLoc().textContent();
     assert.ok(!text.includes('hunter2hunter2'), 'the raw secret never renders');
@@ -733,8 +733,8 @@ try {
   });
   await check('派单79 N8: goal 已空但退出发送失败——脱敏错误+关闭按钮，无读取占位、无塌陷（R2-G5-04）', async () => {
     await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop', { clearGoal: true }));
-    await goalPress('删除会话目标').click();
-    await goalPress('确认删除会话目标').click();
+    await goalPress('清除会话目标').click();
+    await goalPress('确认清除会话目标').click();
     await goalSheet.page.getByText('目标已删除，但退出指令发送失败').waitFor({ state: 'visible' });
     const text = await goalPanelLoc().textContent();
     assert.ok(text.includes('[REDACTED]'));
@@ -743,6 +743,83 @@ try {
     assertNoStaticCollapse(await rootLayout());
     await goalPress('关闭目标面板').click();
     assert.equal(await goalPanelLoc().count(), 0);
+    assert.deepEqual(goalSheet.errors, []);
+  });
+  // ---- 派单 79 批注 1：移动端边界与异常用例（空白禁用/返回不丢原目标/保存失败保留草稿/暂停继续切换与失败/8000 字长目标）----
+  await check('派单79 批注 N9: 编辑态空白/纯空白输入禁用「保存目标」，有效输入恢复可用', async () => {
+    await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);
+    await goalPanelLoc().waitFor({ state: 'visible' });
+    await goalPress('编辑会话目标').click();
+    const input = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    const save = goalPress('保存会话目标');
+    await input.fill('');
+    assert.equal(await save.isDisabled(), true, 'empty draft disables save');
+    await input.fill('   ');
+    assert.equal(await save.isDisabled(), true, 'whitespace-only draft disables save');
+    await input.fill('有效目标文本');
+    assert.equal(await save.isDisabled(), false);
+  });
+  await check('派单79 批注 N10: 编辑改字后点「返回」不保存——原目标完整保留，无 update RPC', async () => {
+    const updatesBefore = await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length);
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('不应保存的草稿');
+    await goalPress('返回目标详情').click();
+    await goalPanelLoc().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
+    assert.equal(await goalPanelLoc().getByText('不应保存的草稿').count(), 0);
+    assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length), updatesBefore);
+  });
+  await check('派单79 批注 N11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢', async () => {
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 token=abcdefghijklmnop'));
+    await goalPress('编辑会话目标').click();
+    const input = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    await input.fill('失败时保留的草稿');
+    await goalPress('保存会话目标').click();
+    await goalPanelLoc().getByText('[REDACTED]').waitFor({ state: 'visible' });
+    assert.ok(!(await goalPanelLoc().textContent()).includes('abcdefghijklmnop'), 'the raw secret never renders');
+    assert.equal(await input.inputValue(), '失败时保留的草稿', 'the draft survives the failed save');
+    assertNoStaticCollapse(await rootLayout());
+    await goalPress('返回目标详情').click();
+  });
+  await check('派单79 批注 N12: 暂停/继续连续切换；RPC 失败脱敏报错不崩且面板保持可用', async () => {
+    for (let i = 0; i < 2; i++) {
+      await goalPress('暂停目标模式').click();
+      await goalPress('继续目标模式').waitFor({ state: 'visible' });
+      await goalPress('继续目标模式').click();
+      await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+    }
+    const counts = await goalSheet.page.evaluate(() => ({ pause: window.nativeGoalCalls.filter(c => c.action === 'pause').length, resume: window.nativeGoalCalls.filter(c => c.action === 'resume').length }));
+    assert.ok(counts.pause >= 3 && counts.resume >= 3, `N4 once + twice here: ${JSON.stringify(counts)}`);
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('暂停失败 token=abcdefghijklmnop'));
+    await goalPress('暂停目标模式').click();
+    await goalPanelLoc().getByText('[REDACTED]').waitFor({ state: 'visible' });
+    assert.ok(!(await goalPanelLoc().textContent()).includes('abcdefghijklmnop'));
+    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+    await goalPress('暂停目标模式').click();
+    await goalPress('继续目标模式').waitFor({ state: 'visible' });
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单79 批注 N13: 8000 字长目标移动底抽屉——查看/编辑均无塌陷，编辑元素像素可见', async () => {
+    const longGoal = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000);
+    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), longGoal);
+    await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    await goalSheet.page.waitForFunction(() => window.__sheetState().hasScrollView === true);
+    assertNoStaticCollapse(await rootLayout());
+    await goalPress('编辑会话目标').click();
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    assert.equal((await sheetState()).hasScrollView, true, 'long-goal edit keeps the ScrollView mounted');
+    assertNoStaticCollapse(await rootLayout());
+    for (const locator of [
+      goalSheet.page.getByRole('textbox', { name: '会话目标全文' }),
+      goalPress('返回目标详情'),
+      goalPress('保存会话目标'),
+    ]) {
+      const handle = await locator.elementHandle();
+      assert.ok(handle, 'long-goal edit element must exist');
+      const height = await goalSheet.page.evaluate(el => el.getBoundingClientRect().height, handle);
+      assert.ok(height > 0, 'long-goal edit element must have pixel height > 0');
+    }
+    await goalPress('返回目标详情').click();
     assert.deepEqual(goalSheet.errors, []);
   });
   await goalSheet.page.close();

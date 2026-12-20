@@ -4,7 +4,7 @@
  * react-test-renderer 渲染真实组件树；宿主 SDK / react-native 由 scripts/ui-structure
  * 忠实替身经 vitest alias 提供。覆盖派单 52 §1：胶囊显隐（active 且未归档）、
  * 单行截断摘要、面板全文/状态/Provider/模型/续跑次数、原地编辑（默认开启通知开关、
- * operating 互斥、失败脱敏报错）、删除二次确认（运行中退出指令由服务端单测锁定）、
+ * operating 互斥、失败脱敏报错）、清除二次确认（运行中退出指令由服务端单测锁定）、
  * compact/wide 几何与按钮绝不嵌套按钮的结构卫生。
  */
 import { act } from "react-test-renderer";
@@ -265,14 +265,60 @@ test("GoalPanel 编辑：关闭通知开关后保存 notify:false；保存失败
   expect(texts).toContain("[REDACTED]");
   expect(texts).not.toContain("abcdefghijklmnop");
   expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(1);
+  // 派单 79 批注 1：保存失败保留用户编辑草稿不丢（输入框值仍为失败前的草稿）。
+  expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!.props.value).toBe("会失败的目标");
+  await unmountStructure(renderer);
+});
+
+test("派单79批注：编辑态空白/纯空白输入禁用「保存目标」，有效输入恢复可用", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  await pressByLabel(renderer, "编辑会话目标");
+  const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  const saveDisabled = () => renderer.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "保存会话目标")[0].props.disabled;
+  await act(async () => { input.props.onChangeText(""); });
+  expect(saveDisabled()).toBe(true);
+  await act(async () => { input.props.onChangeText("   \n  "); });
+  expect(saveDisabled()).toBe(true);
+  await act(async () => { input.props.onChangeText("有效目标"); });
+  expect(saveDisabled()).toBe(false);
+  await unmountStructure(renderer);
+});
+
+test("派单79批注：编辑改字后点「返回」不保存——原目标完整保留，无 update RPC", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  await pressByLabel(renderer, "编辑会话目标");
+  const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  await act(async () => { input.props.onChangeText("不应保存的草稿"); });
+  await pressByLabel(renderer, "返回目标详情");
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("完成统一会话工作台的全部实测验证");
+  expect(texts).not.toContain("不应保存的草稿");
+  expect(harness.rpcCalls.some((c) => c.input?.action === "update")).toBe(false);
+  await unmountStructure(renderer);
+});
+
+test("派单79批注：暂停 RPC 失败脱敏报错不崩，面板保持可用", async () => {
+  setGoalSnapshot("agent-a", goalDoc()); // harness 快照 status=running → 显示暂停
+  harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("暂停失败 token=abcdefghijklmnop"); };
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  await pressByLabel(renderer, "暂停目标模式");
+  const texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).not.toContain("abcdefghijklmnop");
+  // 面板不崩：暂停按钮未切换，三正交按钮仍在。
+  expect(renderer.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "暂停目标模式").length).toBe(1);
+  expect(renderer.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "编辑会话目标").length).toBe(1);
+  expect(renderer.root.findAll((n: any) => n.type === "Pressable" && n.props?.accessibilityLabel === "清除会话目标").length).toBe(1);
   await unmountStructure(renderer);
 });
 
 // ---------------------------------------------------------------------------
-// GoalPanel 删除态
+// GoalPanel 清除态（批注 2：按钮统一改名「清除」对齐 Codex；RPC action delete 与 status deleted 不变）
 // ---------------------------------------------------------------------------
 
-test("GoalPanel 删除：二次确认防误触；确认经 RPC delete 并关闭面板；取消回到查看态", async () => {
+test("GoalPanel 清除：二次确认防误触；确认经 RPC delete 并关闭面板；取消回到查看态", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   let closed = 0;
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
@@ -283,31 +329,31 @@ test("GoalPanel 删除：二次确认防误触；确认经 RPC delete 并关闭�
     return { goal: null };
   };
   const renderer = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
-  await pressByLabel(renderer, "删除会话目标");
-  // 第一步只进入确认态，绝不直接删除。
+  await pressByLabel(renderer, "清除会话目标");
+  // 第一步只进入确认态，绝不直接清除。
   expect(harness.rpcCalls.filter((c) => c.input?.action === "delete")).toHaveLength(0);
   const texts = textsOf(renderer.toJSON()).join(" ");
-  expect(texts).toContain("确认删除");
+  expect(texts).toContain("确认清除");
   expect(texts).toContain("彻底退出目标模式");
   assertNoNestedButtons(renderer.toJSON());
   // 取消回到查看态。
-  await pressByLabel(renderer, "取消删除");
+  await pressByLabel(renderer, "取消清除");
   expect(textsOf(renderer.toJSON()).join(" ")).toContain("已续跑 2/30");
-  // 再次删除并确认。
-  await pressByLabel(renderer, "删除会话目标");
-  await pressByLabel(renderer, "确认删除会话目标");
+  // 再次清除并确认。
+  await pressByLabel(renderer, "清除会话目标");
+  await pressByLabel(renderer, "确认清除会话目标");
   expect(harness.rpcCalls.some((c) => c.input?.action === "delete")).toBe(true);
   expect(closed).toBe(1);
   await unmountStructure(renderer);
 });
 
-test("GoalPanel 删除失败：脱敏错误展示并回到查看态，不关闭面板", async () => {
+test("GoalPanel 清除失败：脱敏错误展示并回到查看态，不关闭面板", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("宿主暂时不可写 password=hunter2hunter2"); };
   let closed = 0;
   const renderer = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
-  await pressByLabel(renderer, "删除会话目标");
-  await pressByLabel(renderer, "确认删除会话目标");
+  await pressByLabel(renderer, "清除会话目标");
+  await pressByLabel(renderer, "确认清除会话目标");
   const texts = textsOf(renderer.toJSON()).join(" ");
   expect(texts).toContain("[REDACTED]");
   expect(texts).not.toContain("hunter2hunter2");
@@ -320,7 +366,7 @@ test("GoalPanel 删除失败：脱敏错误展示并回到查看态，不关闭�
 // 结构卫生与设置屏
 // ---------------------------------------------------------------------------
 
-test("GoalPanel 结构卫生：查看/编辑/确认删除 × wide/compact 全状态按钮绝不嵌套按钮", async () => {
+test("GoalPanel 结构卫生：查看/编辑/确认清除 × wide/compact 全状态按钮绝不嵌套按钮", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   for (const layout of [wide, compact]) {
     const view = await renderStructure(h(GoalPanel, panelProps({ layout })));
@@ -329,7 +375,7 @@ test("GoalPanel 结构卫生：查看/编辑/确认删除 × wide/compact 全状
     await pressByLabel(view, "编辑会话目标");
     assertNoNestedButtons(view.toJSON());
     await pressByLabel(view, "返回目标详情");
-    await pressByLabel(view, "删除会话目标");
+    await pressByLabel(view, "清除会话目标");
     assertNoNestedButtons(view.toJSON());
     await unmountStructure(view);
   }
@@ -562,7 +608,7 @@ test("GoalPanel 修订历史：展示 changeNote 与来源（AI/用户），结�
   await unmountStructure(renderer);
 });
 
-test("GoalPanel 删除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）", async () => {
+test("GoalPanel 清除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
     if (input?.action === "delete") {
@@ -574,8 +620,8 @@ test("GoalPanel 删除成功但退出发送失败：goal 为空且有错误时�
   };
   let closed = 0;
   const renderer = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
-  await pressByLabel(renderer, "删除会话目标");
-  await pressByLabel(renderer, "确认删除会话目标");
+  await pressByLabel(renderer, "清除会话目标");
+  await pressByLabel(renderer, "确认清除会话目标");
   const texts = textsOf(renderer.toJSON()).join(" ");
   expect(texts).toContain("目标已删除，但退出指令发送失败");
   expect(texts).toContain("[REDACTED]");
@@ -588,9 +634,9 @@ test("GoalPanel 删除成功但退出发送失败：goal 为空且有错误时�
 });
 
 // ---------------------------------------------------------------------------
-// 派单 79：操作栏置顶永不裁切 + 三正交按钮（编辑/暂停·继续/删除）+ 编辑白屏根治
+// 派单 79：操作栏置顶永不裁切 + 三正交按钮（编辑/暂停·继续/清除）+ 编辑白屏根治
 // Codex 源码依据：Paseo 0.22.1 app.asar 中 Codex 目标命令只有 set/pause/resume/clear
-// 四个正交操作，没有单独的「完成」命令；「完成」与「删除」功能重复，面板移除。
+// 四个正交操作，没有单独的「完成」命令；「完成」与「清除」（原「删除」）功能重复，面板移除「完成」。
 // 服务端 goalControlRpc complete 动作与 AI session_goal_complete 工具保留（协议兼容）。
 // ---------------------------------------------------------------------------
 
@@ -628,25 +674,25 @@ test("派单79：2000 字超长目标操作栏置顶——三正交按钮严格�
     expect(scroll.props.style.flex).toBeUndefined();
     expect(scroll.props.style.maxHeight).toBeUndefined();
     // 三个正交按钮在组件树中严格位于 ScrollView 之前（长目标绝不可能把按钮顶出视野）。
-    for (const label of ["编辑会话目标", "暂停目标模式", "删除会话目标"]) {
+    for (const label of ["编辑会话目标", "暂停目标模式", "清除会话目标"]) {
       const idx = flat.findIndex((n) => n.props?.accessibilityLabel === label);
       expect(idx, `缺少按钮：${label}`).toBeGreaterThanOrEqual(0);
       expect(idx, `${label} 必须位于 ScrollView 之前`).toBeLessThan(scrollIndex);
     }
     // 冗余「完成」按钮已移除（Codex 四正交操作依据，见本节头注）。
     expect(flat.some((n) => n.props?.accessibilityLabel === "标记目标已完成")).toBe(false);
-    // 官方 Icon：编辑 Pencil / 暂停 Pause / 删除 Trash2；CheckCircle2 不再出现。
+    // 官方 Icon：编辑 Pencil / 暂停 Pause / 清除 Trash2；CheckCircle2 不再出现。
     const icons = flat.filter((n) => n.type === "Icon").map((n) => n.props.name);
     for (const name of ["Pencil", "Pause", "Trash2"]) expect(icons).toContain(name);
     expect(icons).not.toContain("CheckCircle2");
     // 超长目标全文仍在中间 ScrollView 内。
     expect(textsOf(scroll).join(" ")).toContain(LONG_GOAL_TEXT);
-    // 删除二次确认也在顶部操作区（ScrollView 之前），永不被裁切。
-    await pressByLabel(renderer, "删除会话目标");
+    // 清除二次确认也在顶部操作区（ScrollView 之前），永不被裁切。
+    await pressByLabel(renderer, "清除会话目标");
     const confirmFlat = flattenTree(renderer.toJSON());
     const confirmScroll = confirmFlat.findIndex((n) => n.type === "ScrollView");
     expect(confirmScroll).toBeGreaterThan(0);
-    for (const label of ["确认删除会话目标", "取消删除"]) {
+    for (const label of ["确认清除会话目标", "取消清除"]) {
       const idx = confirmFlat.findIndex((n) => n.props?.accessibilityLabel === label);
       expect(idx, `缺少确认按钮：${label}`).toBeGreaterThanOrEqual(0);
       expect(idx, `${label} 必须位于 ScrollView 之前`).toBeLessThan(confirmScroll);
@@ -699,13 +745,13 @@ test("派单74：running 显示暂停并调用 pause；paused/stalled 显示继�
   await unmountStructure(stalled);
 });
 
-test("派单79：面板仅 3 个正交按钮（编辑/暂停·继续/删除），无「完成」；RPC complete 动作保留（Codex 源码依据）", async () => {
+test("派单79：面板仅 3 个正交按钮（编辑/暂停·继续/清除），无「完成」；RPC complete 动作保留（Codex 源码依据）", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
   const flat = flattenTree(renderer.toJSON());
-  // 查看态操作栏恰好 3 个按钮：编辑 / 暂停（running）/ 删除；「完成」与「删除」功能重复已移除。
+  // 查看态操作栏恰好 3 个按钮：编辑 / 暂停（running）/ 清除；「完成」与「清除」功能重复已移除「完成」。
   const buttons = flat.filter((n) => n.type === "Pressable" && n.props?.accessibilityRole === "button");
-  expect(buttons.map((n) => n.props.accessibilityLabel)).toEqual(["编辑会话目标", "暂停目标模式", "删除会话目标"]);
+  expect(buttons.map((n) => n.props.accessibilityLabel)).toEqual(["编辑会话目标", "暂停目标模式", "清除会话目标"]);
   expect(flat.some((n) => n.props?.accessibilityLabel === "标记目标已完成")).toBe(false);
   await unmountStructure(renderer);
   // 协议向后兼容：服务端 goalControlRpc 的 complete 动作仍被共享 schema 接受，

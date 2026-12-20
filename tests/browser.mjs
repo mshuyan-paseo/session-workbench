@@ -676,17 +676,17 @@ try {
     ]);
     window.fixture.mountWorkbench();
   }, { shortGoal: SHORT_GOAL });
-  await check('派单79 G1: 目标面板顶部操作栏仅 3 个正交按钮（编辑/暂停/删除），无冗余「完成」', async () => {
+  await check('派单79 G1: 目标面板顶部操作栏仅 3 个正交按钮（编辑/暂停/清除），无冗余「完成」', async () => {
     await goalPanel().waitFor({ state: 'visible' });
     // Codex 目标命令只有 set/pause/resume/clear 四个正交操作（Paseo 0.22.1 app.asar 核实），
-    // 「完成」与「删除」功能重复，面板移除；服务端 complete RPC 与 AI session_goal_complete 保留。
-    assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '删除会话目标']);
+    // 「完成」与「清除」（原「删除」）功能重复，面板移除；服务端 complete RPC 与 AI session_goal_complete 保留。
+    assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '清除会话目标']);
     assert.equal(await page.getByRole('button', { name: '标记目标已完成', exact: true }).count(), 0);
   });
   await check('派单79 G2: 50 字短目标查看态——顶部操作与底部元信息全部在 440px 边界内可见且高度>0', async () => {
     const shell = await rectOf(GOAL_SHELL);
     assert.ok(shell && shell.height > 0 && shell.height <= 440, `shell height ${shell && shell.height}`);
-    for (const name of ['编辑会话目标', '暂停目标模式', '删除会话目标']) {
+    for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
     await assertVisibleInShell(goalMeta());
@@ -731,14 +731,14 @@ try {
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'resume'));
     await page.getByRole('button', { name: '暂停目标模式', exact: true }).waitFor({ state: 'visible' });
   });
-  await check('派单79 G7: 删除→原地二次确认→取消恢复 3 按钮→再删除→确认删除→RPC delete 并关闭弹层', async () => {
-    await page.getByRole('button', { name: '删除会话目标', exact: true }).click();
-    await page.getByRole('button', { name: '确认删除会话目标', exact: true }).waitFor({ state: 'visible' });
+  await check('派单79 G7: 清除→原地二次确认→取消恢复 3 按钮→再清除→确认清除→RPC delete 并关闭弹层', async () => {
+    await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
+    await page.getByRole('button', { name: '确认清除会话目标', exact: true }).waitFor({ state: 'visible' });
     assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'delete').length), 0, 'first step never deletes');
-    await page.getByRole('button', { name: '取消删除', exact: true }).click();
-    assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '删除会话目标']);
-    await page.getByRole('button', { name: '删除会话目标', exact: true }).click();
-    await page.getByRole('button', { name: '确认删除会话目标', exact: true }).click();
+    await page.getByRole('button', { name: '取消清除', exact: true }).click();
+    assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '清除会话目标']);
+    await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
+    await page.getByRole('button', { name: '确认清除会话目标', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'delete'));
     await page.locator(GOAL_SHELL).waitFor({ state: 'detached' });
   });
@@ -747,7 +747,7 @@ try {
     await goalPanel().waitFor({ state: 'visible' });
     const shell = await rectOf(GOAL_SHELL);
     assert.ok(Math.abs(shell.height - 440) <= 1, `long goal must clamp the shell to 440px, got ${shell.height}`);
-    for (const name of ['编辑会话目标', '暂停目标模式', '删除会话目标']) {
+    for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
     await assertVisibleInShell(goalMeta());
@@ -799,6 +799,84 @@ try {
     await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'clear_closed').length === 2);
     await page.locator(REQ_SHELL).waitFor({ state: 'detached' });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+  });
+  // ---- 派单 79 批注 1：桌面端边界与异常用例（空白禁用/返回不丢原目标/保存失败保留草稿/暂停继续切换与失败/加载与清除失败错误态）----
+  await page.evaluate(({ shortGoal }) => { window.fixture.seedGoal('a1', shortGoal); window.fixture.mountWorkbench(); }, { shortGoal: SHORT_GOAL });
+  await check('派单79 G9: 编辑态空白/纯空白输入禁用「保存目标」，有效输入恢复可用', async () => {
+    await goalPanel().waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
+    const input = page.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    const save = page.getByRole('button', { name: '保存会话目标', exact: true });
+    await input.fill('');
+    assert.equal(await save.isDisabled(), true, 'empty draft disables save');
+    await input.fill('   ');
+    assert.equal(await save.isDisabled(), true, 'whitespace-only draft disables save');
+    await input.fill('有效目标文本');
+    assert.equal(await save.isDisabled(), false);
+  });
+  await check('派单79 G10: 编辑改字后点「返回」不保存——原目标完整保留，无 update RPC', async () => {
+    const updatesBefore = await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length);
+    await page.getByRole('textbox', { name: '会话目标全文' }).fill('不应保存的草稿');
+    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    await goalPanel().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
+    assert.equal(await goalPanel().getByText('不应保存的草稿').count(), 0);
+    assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length), updatesBefore);
+  });
+  await check('派单79 G11: 保存 RPC 失败脱敏提示错误且保留用户编辑草稿不丢', async () => {
+    await page.evaluate(() => window.fixture.failNextGoalRpc('宿主暂时不可写 token=abcdefghijklmnop'));
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
+    const input = page.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    await input.fill('失败时保留的草稿');
+    await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await goalPanel().getByText('[REDACTED]').waitFor({ state: 'visible' });
+    assert.ok(!(await goalPanel().textContent()).includes('abcdefghijklmnop'), 'the raw secret never renders');
+    assert.equal(await input.inputValue(), '失败时保留的草稿', 'the draft survives the failed save');
+    await assertVisibleInShell(page.getByRole('button', { name: '返回目标详情', exact: true }));
+    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+  });
+  await check('派单79 G12: 暂停/继续连续切换；RPC 失败脱敏报错不崩且面板保持可用', async () => {
+    for (let i = 0; i < 2; i++) {
+      await page.getByRole('button', { name: '暂停目标模式', exact: true }).click();
+      await page.getByRole('button', { name: '继续目标模式', exact: true }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '继续目标模式', exact: true }).click();
+      await page.getByRole('button', { name: '暂停目标模式', exact: true }).waitFor({ state: 'visible' });
+    }
+    const counts = await page.evaluate(() => ({ pause: window.fixture.goalCalls.filter(c => c.action === 'pause').length, resume: window.fixture.goalCalls.filter(c => c.action === 'resume').length }));
+    assert.ok(counts.pause >= 3 && counts.resume >= 3, `G6 once + twice here: ${JSON.stringify(counts)}`);
+    await page.evaluate(() => window.fixture.failNextGoalRpc('暂停失败 token=abcdefghijklmnop'));
+    await page.getByRole('button', { name: '暂停目标模式', exact: true }).click();
+    await goalPanel().getByText('[REDACTED]').waitFor({ state: 'visible' });
+    assert.ok(!(await goalPanel().textContent()).includes('abcdefghijklmnop'));
+    await page.getByRole('button', { name: '暂停目标模式', exact: true }).waitFor({ state: 'visible' });
+    // 失败后仍可用：再次暂停成功切「继续」。
+    await page.getByRole('button', { name: '暂停目标模式', exact: true }).click();
+    await page.getByRole('button', { name: '继续目标模式', exact: true }).waitFor({ state: 'visible' });
+  });
+  await check('派单79 G13: 加载态与清除失败错误态桌面边界内完整可见、无塌陷（R2-G5-04）', async () => {
+    await page.evaluate(() => window.fixture.removeGoal('a1'));
+    await goalPanel().getByText('正在读取会话目标…').waitFor({ state: 'visible' });
+    let panel = await rectOf('[data-testid="session-goal-panel"]');
+    assert.ok(panel.height > 0, 'loading state must never collapse');
+    await assertVisibleInShell(goalPanel().getByText('正在读取会话目标…'));
+    await page.evaluate(({ shortGoal }) => window.fixture.seedGoal('a1', shortGoal), { shortGoal: SHORT_GOAL });
+    await goalPanel().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
+    await page.evaluate(() => window.fixture.failNextGoalRpc('目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop', { clearGoal: true }));
+    await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
+    await page.getByRole('button', { name: '确认清除会话目标', exact: true }).click();
+    await goalPanel().getByText('目标已删除，但退出指令发送失败').waitFor({ state: 'visible' });
+    const text = await goalPanel().textContent();
+    assert.ok(text.includes('[REDACTED]'));
+    assert.ok(!text.includes('abcdefghijklmnop'));
+    assert.ok(!text.includes('正在读取会话目标'), 'no misleading loading placeholder');
+    await assertVisibleInShell(page.getByRole('button', { name: '关闭目标面板', exact: true }));
+    panel = await rectOf('[data-testid="session-goal-panel"]');
+    assert.ok(panel.height > 0, 'error state must never collapse');
+    await page.getByRole('button', { name: '关闭目标面板', exact: true }).click();
+    await page.locator(GOAL_SHELL).waitFor({ state: 'detached' });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
   });
   await mkdir(evidenceDir, { recursive: true });

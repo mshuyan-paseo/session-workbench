@@ -16,14 +16,15 @@ import type { GoalLiveStore } from "./live-runtime";
  * 所有可按压元素互为兄弟节点，绝不嵌套 Pressable；
  * 写操作经 operating 互斥锁防重入，失败在面板内展示脱敏错误，绝不吞错。
  *
- * 派单 79 根治编辑白屏 + 精简冗余「完成」按钮（对齐 Codex 四正交操作 set/pause/resume/clear）：
+ * 派单 79 根治编辑白屏 + 精简冗余「完成」按钮 + 退出按钮改名「清除」（对齐 Codex 四正交操作 set/pause/resume/clear）：
  * 外层容器对齐 RequirementPanel——flexShrink: 1, minHeight: 0，绝不使用 flex: 1
  * （移动端底抽屉静态自动测高无确定高度，Yoga 下 flexBasis: 0 会塌陷为 0px 白屏）；
- * 查看态：顶部固定操作区（状态/进度 + 编辑/暂停·继续/删除 + 错误位 + 分隔线，flexShrink: 0）
+ * 查看态：顶部固定操作区（状态/进度 + 编辑/暂停·继续/清除 + 错误位 + 分隔线，flexShrink: 0）
  * → 中间可滚动正文（flexGrow: 0, flexShrink: 1，由宿主 440px / 80% 屏高统一约束）→ 底部元信息行；
  * 编辑态：固定标题 → ScrollView 包裹输入区（进入编辑不卸载 ScrollView，hasScrollView 不翻转）
  * → 底部固定「返回 / 保存目标」按钮行（flexShrink: 0，软键盘弹出时仍可滚动触达）。
- * 「完成」与「删除」功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除；
+ * 「完成」与「清除」（原「删除」）功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除「完成」；
+ * 批注 2：退出按钮统一改名「清除」对齐 Codex clear；服务端 action delete 与 status deleted 不变（向后兼容）。
  * 服务端 goalControlRpc complete 动作与 AI session_goal_complete 工具保留（协议向后兼容）。
  */
 
@@ -242,7 +243,7 @@ function GoalPanelEditor({ agentId, theme, layout, goal, onBack, onSaved }: {
   );
 }
 
-/** 胶囊弹层（派单 79）：顶部固定操作区（状态/进度 + 编辑/暂停·继续/删除三正交按钮 + 错误位 + 分隔线）
+/** 胶囊弹层（派单 79）：顶部固定操作区（状态/进度 + 编辑/暂停·继续/清除三正交按钮 + 错误位 + 分隔线）
  * → 中间可滚动正文（目标全文/AI 来源/修订历史）→ 底部紧凑元信息行。
  * 外层 flexShrink: 1 / minHeight: 0（无 flex: 1），任何宿主测高模式下绝不塌陷。 */
 export function GoalPanel({ agentId, theme, layout, close, store }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null }) {
@@ -348,11 +349,11 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
             {mode === "confirm-delete" ? (
               <>
                 <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusDanger }}>
-                  删除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认删除？
+                  清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: m.gap }}>
-                  {actionButton("确认删除", "确认删除会话目标", () => void remove(), true, busy, "Trash2")}
-                  {actionButton("取消", "取消删除", () => setMode("view"), false, busy)}
+                  {actionButton("确认清除", "确认清除会话目标", () => void remove(), true, busy, "Trash2")}
+                  {actionButton("取消", "取消清除", () => setMode("view"), false, busy)}
                 </View>
               </>
             ) : (
@@ -361,7 +362,8 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
                 {showResume
                   ? actionButton("继续", "继续目标模式", () => void resume(), false, busy, "Play")
                   : actionButton("暂停", "暂停目标模式", () => void pause(), false, busy, "Pause")}
-                {actionButton("删除", "删除会话目标", () => setMode("confirm-delete"), true, busy, "Trash2")}
+                {/* 批注 2：退出按钮统一改名「清除」对齐 Codex clear；RPC 仍发 action delete（协议不变）。 */}
+                {actionButton("清除", "清除会话目标", () => setMode("confirm-delete"), true, busy, "Trash2")}
               </View>
             )}
             {/* 错误提示位：固定在顶部操作区下方、ScrollView 上方，永不被挤掉。 */}
