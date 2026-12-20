@@ -146,7 +146,9 @@ export const View = forwardRef(function View({ children, style, ...rest }, ref) 
   // box-sizing: border-box；testID 透传为 data-testid 供真实 DOM 定位与测高（派单 79 布局保真）。
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={flat(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+// RN lineHeight 是绝对像素；CSS 无单位 lineHeight 会被当作 fontSize 乘数。忠实 RN 语义转 px（派单 83）。
+const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole }) => (
   <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
 );
@@ -154,8 +156,11 @@ export const ComposerPill = ({ label, title, onPress }) => <button aria-label={t
 export const Icon = ({ name }) => <span data-icon={name} />;
 export const Markdown = ({ children }) => <div data-markdown="true">{children}</div>;
 // RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
-export const ScrollView = ({ children, style, testID }) => (
-  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>{children}</div>
+// 派单 83：忠实 contentContainerStyle（内容容器包裹，承载 paddingBottom 等），与原生替身一致。
+export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
+    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  </div>
 );
 export const useToast = () => ({
   show(message, options) { window.__toastShows.push({ message, variant: options?.variant ?? 'default' }); },

@@ -73,6 +73,15 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
+### Unreleased
+
+派单 83（R27）：根治移动端目标面板与同类需求面板下滑反弹无法滚到底部（基线 dev `448419a` / v0.1.8，仅推 dev 不发版，待主控验收后由 `release.mjs` 转正为 v0.1.9）：
+
+- 根因（Paseo v0.22.1 上游源码核实）：旧 GoalPanel/RequirementPanel 误用根 `flexShrink: 1` + `ScrollView flexGrow: 0/flexShrink: 1`。短目标动态贴合时 `bodyTruncated` 锁入 `intrinsicScrollHeight`，更新为长目标时宿主切 `rawStaticMeasure { flexShrink: 0 }` 无界自动测高，ScrollView 撑到完整内容高（`scrollLayoutHeight === scrollContentHeight`，可滚余量 0），外层 `rawSheetScrollFrame { overflow: hidden }` 裁切在 80% 屏高，且 `getScrollStyleSizing` 因 `flexGrow: 0` 判 `flexible = false` → iOS 仅弹性回弹永远滚不到底。
+- GoalPanel 双态契约（`popover.tsx:64-67` 官方原始画布弹层）：有 goal（查看/确认清除/编辑均挂载纵向 ScrollView）根 `flex: 1, minHeight: 0`；!goal（加载/错误态无 ScrollView）根 `flexShrink: 1, minHeight: 0` 绝不 flex:1（静态测高 Yoga 塌陷防护保留）。查看/编辑态 ScrollView 均 `flex: 1, minHeight: 0` + `contentContainerStyle={{ paddingBottom: 4 }}`，顶底固定区 flexShrink: 0。
+- 同类 RequirementPanel 一并根治：根 `flex: 1, minHeight: 0`、ScrollView `flex: 1, minHeight: 0` + paddingBottom: 4，顶部清理行/分隔线/错误位 flexShrink: 0；annotations Manager 横向 ScrollView 宿主不注册无需改。
+- 测试先红后绿：native-ui BottomSheetScope 忠实升级（MenuSheetCanvasBody 双态测高 + resolveSheetCanvasScrollContentHeight 锁存 + getScrollStyleSizing + MenuPage raw/rawEndMarker/rawStaticMeasure/rawSheetScrollFrame + 动态贴合 + 键盘探针），升级 N13 新增 N14（四路径滚到底哨兵）/N15（编辑+软键盘）/N16（需求 30 条滚到底 R30 可见清理栏钉顶）；browser G2 短目标贴合、G8 长目标滚到底顶底钉住、新增 R5 桌面 30 条；结构/client 单测按双态契约同步。红基线（旧 448419a：native intrinsic 锁死/flexible=false、结构 3 红、client 3 红）与绿态全绿、verify:ui 5 连跑 0 失败证据见 `artifacts/goal-zero/fix-83/`。iPhone 真机滚动/回弹手势属 device-only 待用户复测。
+
 ### v0.1.8（2026-12-20）
 
 派单 79：根治目标面板点击「编辑」白屏 + 精简冗余「完成」按钮 + 补齐真实 UI 渲染与交互 E2E（基线 dev `70c2937` / v0.1.7，仅推 dev 不发版）：

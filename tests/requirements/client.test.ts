@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * trackMetrics 轨道几何（4/8/8|4/44|32/8/6/16/14）、状态图标 Circle/CircleDot/CircleCheck/CircleX、
  * 无信息栏（摘要/刷新/桌面标题/关闭全部移除）、
  * 清理操作行在列表上方固定可见（ListX 14 + base 文案 + sm 行尾计数/清理中/失败文案）、
- * 滚动区 flexGrow 0 / flexShrink 1 无固定 maxHeight、左缘 4+8=12 与抽屉标题对齐。
+ * 滚动区 flex 1 / minHeight 0 无固定 maxHeight（派单83 双态契约）、左缘 4+8=12 与抽屉标题对齐。
  * v0.3.0：waiting 待确认状态（Clock/statusWarning 不弱化、胶囊待确认口径）、行手风琴展开
  * latestNote、未完成项手动关单（统一 busy/operating 锁、失败面板内报错）。
  * v0.3.1+（dev）：视图改经官方 useAgent 从代理 metadata 原生响应式派生（根治重启后胶囊消失），
@@ -368,12 +368,12 @@ describe("RequirementPanel 轨道面板契约", () => {
   const rootOf = (tree: any[]) => tree.find(el => el.props?.testID === "requirement-checklist-panel")!;
   const clearBtnOf = (tree: any[]) => pressables(tree).find(el => el.props.accessibilityLabel === "清理已完成和已取消的需求")!;
 
-  it("容器：桌面 width 380 / 手机 100%，maxWidth 100%、flexShrink 1、minHeight 0、上 4（手机 0）下 4，无背景色、无左右内边距", () => {
+  it("容器：桌面 width 380 / 手机 100%，maxWidth 100%、flex 1、minHeight 0、上 4（手机 0）下 4，无背景色、无左右内边距（派单83 双态契约）", () => {
     mocks.view = viewOf([item()]);
     const desktop = rootOf(renderPanel(panelProps()));
     expect(desktop.props.style.width).toBe(380);
     expect(desktop.props.style.maxWidth).toBe("100%");
-    expect(desktop.props.style.flexShrink).toBe(1);
+    expect(desktop.props.style.flex).toBe(1);
     expect(desktop.props.style.minHeight).toBe(0);
     expect(desktop.props.style.paddingTop).toBe(4);
     expect(desktop.props.style.paddingBottom).toBe(4);
@@ -429,13 +429,24 @@ describe("RequirementPanel 轨道面板契约", () => {
     expect(mocks.rpcCalls).toEqual([]);
   });
 
-  it("滚动区：flexGrow 0 / flexShrink 1，无固定 maxHeight（由宿主 80% 屏高 / 440 约束）", () => {
+  it("滚动区：flex 1 / minHeight 0，无固定 maxHeight（派单83：弹性滚动器，由宿主 80% 屏高 / 440 约束）", () => {
     mocks.view = viewOf([item()]);
     for (const l of [layout, compactLayout]) {
       const scroll = renderPanel(panelProps({ layout: l })).find(el => el.type === ScrollView)!;
-      expect(scroll.props.style).toEqual({ flexGrow: 0, flexShrink: 1 });
+      expect(scroll.props.style).toEqual({ flex: 1, minHeight: 0 });
       expect(scroll.props.style.maxHeight).toBeUndefined();
+      expect(scroll.props.contentContainerStyle).toEqual({ paddingBottom: 4 });
     }
+  });
+
+  it("固定顶部（派单83）：清理操作行 / 分隔线 / 错误位 flexShrink 0，受限高度下绝不被挤压", () => {
+    mocks.view = viewOf([item({ status: "done" }), item({ id: "R2" })]);
+    const tree = renderPanel(panelProps());
+    const clearBtn = clearBtnOf(tree);
+    expect(clearBtn.props.style({ pressed: false }).flexShrink).toBe(0);
+    // 清理行下分隔线（height 1 / marginVertical 4）flexShrink 0（存在性断言，避免与卡片分组分隔线顺序歧义）。
+    const dividers = tree.filter(el => el.type === View && el.props?.style?.height === 1 && el.props?.style?.marginVertical === 4);
+    expect(dividers.some(d => d.props.style.flexShrink === 0)).toBe(true);
   });
 
   it("清理行轨道几何：marginH 4 / paddingH 8 / paddingV 触屏 8 鼠标 4 / minHeight 44|32 / radius 6 / gap 8 / 居中；按下或悬停填充 surface2", () => {

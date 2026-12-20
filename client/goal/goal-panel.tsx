@@ -16,12 +16,17 @@ import type { GoalLiveStore } from "./live-runtime";
  * 所有可按压元素互为兄弟节点，绝不嵌套 Pressable；
  * 写操作经 operating 互斥锁防重入，失败在面板内展示脱敏错误，绝不吞错。
  *
- * 派单 79 根治编辑白屏 + 精简冗余「完成」按钮 + 退出按钮改名「清除」（对齐 Codex 四正交操作 set/pause/resume/clear）：
- * 外层容器对齐 RequirementPanel——flexShrink: 1, minHeight: 0，绝不使用 flex: 1
- * （移动端底抽屉静态自动测高无确定高度，Yoga 下 flexBasis: 0 会塌陷为 0px 白屏）；
+ * 派单 79 根治编辑白屏 + 精简冗余「完成」按钮 + 退出按钮改名「清除」（对齐 Codex 四正交操作 set/pause/resume/clear）；
+ * 派单 83 根治移动端下滑反弹无法滚到底部——对齐 Paseo v0.22.1 官方原始画布弹层双态契约
+ * （popover.tsx:64-67、menu-surface.tsx MenuSheetCanvasBody、menu-sheet-layout.ts resolveSheetCanvasScrollContentHeight、
+ * bottom-sheet-scope.tsx getScrollStyleSizing）：
+ * 外层容器双态——有 goal（查看/确认清除/编辑三态均挂载纵向 ScrollView）时 flex: 1, minHeight: 0，
+ * 由宿主明确高度（440px / 80% 屏高）约束，弹性滚动器 flexible=true 可滚到底；
+ * !goal（加载态、R2-G5-04 错误态，无 ScrollView）时 flexShrink: 1, minHeight: 0，绝不使用 flex: 1
+ * （静态自动测高无确定高度，Yoga 下 flexBasis: 0 会塌陷为 0px 白屏）。
  * 查看态：顶部固定操作区（状态/进度 + 编辑/暂停·继续/清除 + 错误位 + 分隔线，flexShrink: 0）
- * → 中间可滚动正文（flexGrow: 0, flexShrink: 1，由宿主 440px / 80% 屏高统一约束）→ 底部元信息行；
- * 编辑态：固定标题 → ScrollView 包裹输入区（进入编辑不卸载 ScrollView，hasScrollView 不翻转）
+ * → 中间可滚动正文（ScrollView flex: 1, minHeight: 0，由宿主 440px / 80% 屏高统一约束）→ 底部元信息行（flexShrink: 0）；
+ * 编辑态：固定标题 → ScrollView（flex: 1, minHeight: 0）包裹输入区（进入编辑不卸载 ScrollView，hasScrollView 不翻转）
  * → 底部固定「返回 / 保存目标」按钮行（flexShrink: 0，软键盘弹出时仍可滚动触达）。
  * 「完成」与「清除」（原「删除」）功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除「完成」；
  * 批注 2：退出按钮统一改名「清除」对齐 Codex clear；服务端 action delete 与 status deleted 不变（向后兼容）。
@@ -233,7 +238,7 @@ function GoalPanelEditor({ agentId, theme, layout, goal, onBack, onSaved }: {
   return (
     <>
       <Text style={{ fontSize: base, color: c.foreground, flexShrink: 0 }}>编辑会话目标</Text>
-      <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ paddingBottom: 4 }} keyboardShouldPersistTaps="handled">
         <GoalEditorFields state={state} theme={theme} layout={layout} bounded />
       </ScrollView>
       <View style={{ flexShrink: 0 }}>
@@ -243,9 +248,10 @@ function GoalPanelEditor({ agentId, theme, layout, goal, onBack, onSaved }: {
   );
 }
 
-/** 胶囊弹层（派单 79）：顶部固定操作区（状态/进度 + 编辑/暂停·继续/清除三正交按钮 + 错误位 + 分隔线）
+/** 胶囊弹层（派单 79 / 83）：顶部固定操作区（状态/进度 + 编辑/暂停·继续/清除三正交按钮 + 错误位 + 分隔线）
  * → 中间可滚动正文（目标全文/AI 来源/修订历史）→ 底部紧凑元信息行。
- * 外层 flexShrink: 1 / minHeight: 0（无 flex: 1），任何宿主测高模式下绝不塌陷。 */
+ * 外层双态（Paseo v0.22.1 官方画布弹层契约）：有 goal 挂载 ScrollView 时 flex: 1 / minHeight: 0（弹性可滚到底）；
+ * !goal 无 ScrollView 时 flexShrink: 1 / minHeight: 0（无 flex: 1，静态自动测高绝不 Yoga 塌陷）。 */
 export function GoalPanel({ agentId, theme, layout, close, store }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null }) {
   const call = useRpc(goalControlRpc);
   const goal = useGoalView(agentId);
@@ -315,7 +321,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
   return (
     <View
       testID="session-goal-panel"
-      style={{ width: compact ? "100%" : 380, maxWidth: "100%", flexShrink: 1, minHeight: 0, paddingTop: compact ? 0 : 8, paddingBottom: 8, paddingHorizontal: 12, gap: m.gap }}
+      style={{ width: compact ? "100%" : 380, maxWidth: "100%", ...(goal ? { flex: 1 } : { flexShrink: 1 }), minHeight: 0, paddingTop: compact ? 0 : 8, paddingBottom: 8, paddingHorizontal: 12, gap: m.gap }}
     >
       {!goal ? (
         error ? (
@@ -371,8 +377,9 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
             <View style={{ height: 1, backgroundColor: c.border }} />
           </View>
           {/* 中间有界可滚动正文区：目标全文 / AI 自启来源与理由 / 最近 20 条修订历史。 */}
-          {/* 派单 79：对齐 RequirementPanel——不设 flex: 1 / 固定 maxHeight，由宿主 440px / 80% 屏高统一约束。 */}
-          <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
+          {/* 派单 83：ScrollView flex: 1 / minHeight: 0（弹性滚动器 flexible=true），由宿主 440px / 80% 屏高统一约束，
+              长目标在正文区内滚动到底；绝不 flexGrow: 0（会锁入 intrinsic 无界测高致 iOS 弹性回弹无法滚到底）。 */}
+          <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ paddingBottom: 4 }}>
             <Text style={{ fontSize: base, color: c.foreground }}>{goal.text}</Text>
             {/* 目标来源（派单 63 返工 1 §A）：AI 自启时如实显示来源与判断理由；旧文档按 user 处理不显示。 */}
             {(goal.origin ?? "user") === "ai" && (

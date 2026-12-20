@@ -12,6 +12,7 @@ const host = `
 import React, { createContext, forwardRef, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { AnnotationStore } from './shared/store.ts';
+import { requirementViewOf } from './shared/requirements.ts';
 
 export const Platform = { OS: 'ios', Version: 'test' };
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
@@ -19,7 +20,10 @@ const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={flat(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+// RN lineHeight 是绝对像素；CSS 无单位 lineHeight 会被当作 fontSize 乘数（20→20×14=280px）。
+// 忠实 RN 语义：数值 lineHeight 一律转 px，避免行高失真（派单 83 滚动测高保真）。
+const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole }) => (
   <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
 );
@@ -58,44 +62,187 @@ export const Markdown = ({ children }) => {
   };
   return <div ref={attach} data-markdown="true">{children}</div>;
 };
-// ---- 派单 79：忠实还原 Paseo 0.22.1 MenuSurface P() / BottomSheetScope 双模式测高 ----
-// 宿主模块 806/1506/1522：ScrollView 挂载经 registerScroll() 计数（A.current），
-// hasScrollView = A.current > 0 决定「明确高度 0.8*windowHeight」还是「静态自动测高」
-// （rawStaticMeasure { flexShrink: 0 } + rawSheetBodyClipped { flexShrink: 1, minHeight: 0, overflow: hidden }，无明确高度）。
+// ---- 派单 83：忠实还原 Paseo v0.22.1 MenuSheetCanvasBody 双态测高（menu-surface.tsx:560-935）----
+// 关键契约（主控已核验上游真实源码，无推测）：
+//  · hasScrollView = scrollCount > 0（ScrollView 挂载经 registerScroll 计数）；
+//  · 先在 height=maxHeight(0.8*windowHeight-keyboardHeight) + MenuPage(raw="fill") 下测 bodyHeight/contentEndY；
+//  · resolveSheetCanvasScrollContentHeight：bodyTruncated = contentEndY>0 && bodyHeight-contentEndY>1，
+//    measuring 时 intrinsic=bodyTruncated 并锁存 intrinsicScrollHeight；非 measuring 沿用锁存值；
+//  · useIntrinsicMeasure = !hasScrollView || intrinsicScrollMode → 包层 rawStaticMeasure{flexShrink:0}（无界自动测高）
+//    + MenuPage(raw=true)；否则 rawSheetBodyFilled{flex:1,minHeight:0} + MenuPage(raw="fill")；
+//  · 外层 rawSheetScrollFrame{minHeight:0,overflow:'hidden'} 裁切在 maxHeight；
+//  · getScrollStyleSizing：flexible = flex>0 || flexGrow>0（flexGrow:0 → flexible:false，iOS 仅弹性回弹）；
+//  · 动态贴合高度 Math.min(maxHeight, resolved.height)。
 const ScrollRegisterContext = createContext(null);
-export const ScrollView = ({ children, style, testID }) => {
+// menu-sheet-layout.ts:8-36 逐字端口。
+function resolveSheetCanvasScrollContentHeight(input) {
+  const hostChrome = Math.max(0, input.frameHeight - input.bodyHeight);
+  const bodyTruncated = input.contentEndY > 0 && input.bodyHeight - input.contentEndY > 1;
+  const intrinsic = input.measuring ? bodyTruncated : input.intrinsicScrollHeight;
+  if (intrinsic) {
+    return { height: hostChrome + Math.max(0, input.contentEndY), intrinsicScrollHeight: true };
+  }
+  const nonScrollHeight = Math.max(0, input.frameHeight - input.scrollLayoutHeight);
+  return { height: nonScrollHeight + Math.max(0, input.scrollContentHeight), intrinsicScrollHeight: false };
+}
+// bottom-sheet-scope.tsx:65-71 getScrollStyleSizing。
+function getScrollStyleSizing(style) {
+  const s = flat(style);
+  const flexible = (typeof s.flex === 'number' && s.flex > 0) || (typeof s.flexGrow === 'number' && s.flexGrow > 0);
+  return { flexible, key: flexible + ':' + (s.height ?? '') + ':' + (s.maxHeight ?? '') };
+}
+export const ScrollView = ({ children, style, contentContainerStyle, testID, horizontal }) => {
   const scope = useContext(ScrollRegisterContext);
+  const ref = useRef(null);
+  const contentRef = useRef(null);
+  const sizing = getScrollStyleSizing(style);
   useEffect(() => {
-    if (!scope) return undefined;
-    scope.register();
-    return () => scope.unregister();
-  }, [scope]);
-  const measure = node => {
-    if (node && scope) {
-      scope.reportLayoutHeight(node.getBoundingClientRect().height);
-      scope.reportContentHeight(node.scrollHeight);
-    }
-  };
-  return <div ref={measure} data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>{children}</div>;
+    if (!scope || horizontal) return undefined;
+    return scope.register(ref, contentRef);
+  }, [scope, horizontal]);
+  useEffect(() => {
+    if (!scope || horizontal) return;
+    scope.reportStyleSizing(sizing);
+  }, [scope, horizontal, sizing.key]);
+  return <div ref={ref} data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
+    <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  </div>;
 };
 export function BottomSheetScope({ children, windowHeight = 800 }) {
-  const A = useRef(0);
-  const [mode, setMode] = useState('static');
+  const scrollCountRef = useRef(0);
+  const [scrollCount, setScrollCount] = useState(0);
+  const [intrinsicScrollMode, setIntrinsicScrollMode] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const [committedHeight, setCommittedHeight] = useState(null);
+  const metricsRef = useRef({ frameHeight: null, bodyHeight: null, contentEndY: null, scrollLayoutHeight: null, scrollContentHeight: null, intrinsicScrollHeight: false, measuring: false, flexible: false, sizingKey: null, resolvedHeight: null });
+  const epochRef = useRef(0);
+  const frameRef = useRef(null);
+  const bodyRef = useRef(null);
+  const markerRef = useRef(null);
+  const scrollRef = useRef(null);
+  const scrollContentRef = useRef(null);
+  const rafRef = useRef(0);
+  const maxHeightRef = useRef(0);
+  const maxHeight = Math.max(0, 0.8 * windowHeight - keyboardHeight);
+  maxHeightRef.current = maxHeight;
+  const hasScrollView = scrollCount > 0;
+  const useIntrinsicMeasure = !hasScrollView || intrinsicScrollMode;
+
+  const commit = () => {
+    const m = metricsRef.current;
+    const frame = frameRef.current, body = bodyRef.current, marker = markerRef.current, scroll = scrollRef.current;
+    if (frame) m.frameHeight = frame.getBoundingClientRect().height;
+    if (body) m.bodyHeight = body.getBoundingClientRect().height;
+    if (body && marker) m.contentEndY = marker.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    if (scroll) m.scrollLayoutHeight = scroll.getBoundingClientRect().height;
+    // RN onContentSizeChange 上报内容容器真实高度（而非 scrollHeight=max(内容,视口)）；短内容才能动态贴合。
+    const contentEl = scrollContentRef.current;
+    if (contentEl) m.scrollContentHeight = contentEl.getBoundingClientRect().height;
+    else if (scroll) m.scrollContentHeight = scroll.scrollHeight;
+    if (scrollCountRef.current === 0) {
+      m.intrinsicScrollHeight = false; m.measuring = false; m.resolvedHeight = null;
+      setIntrinsicScrollMode(false); setCommittedHeight(null);
+      return;
+    }
+    if (m.frameHeight == null || m.bodyHeight == null || m.contentEndY == null || m.scrollLayoutHeight == null || m.scrollContentHeight == null) return;
+    const wasMeasuring = m.measuring;
+    const resolved = resolveSheetCanvasScrollContentHeight({ frameHeight: m.frameHeight, bodyHeight: m.bodyHeight, contentEndY: m.contentEndY, scrollLayoutHeight: m.scrollLayoutHeight, scrollContentHeight: m.scrollContentHeight, intrinsicScrollHeight: m.intrinsicScrollHeight, measuring: m.measuring });
+    if (wasMeasuring) m.measuring = false;
+    m.intrinsicScrollHeight = resolved.intrinsicScrollHeight;
+    m.resolvedHeight = resolved.height;
+    setIntrinsicScrollMode(resolved.intrinsicScrollHeight);
+    const target = Math.min(maxHeightRef.current, resolved.height);
+    setCommittedHeight(prev => (prev == null || Math.abs(prev - target) > 0.5) ? target : prev);
+  };
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+  const scheduleTick = () => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => { rafRef.current = 0; commitRef.current(); });
+  };
+  const scheduleRef = useRef(scheduleTick);
+  scheduleRef.current = scheduleTick;
+
   const scope = useMemo(() => ({
-    register() { A.current += 1; setMode('scroll'); },
-    unregister() { A.current = Math.max(0, A.current - 1); if (A.current === 0) setMode('static'); },
-    reportLayoutHeight(h) { window.__sheetLayoutHeight = h; },
-    reportContentHeight(h) { window.__sheetContentHeight = h; },
+    register(elRef, contentElRef) {
+      scrollRef.current = elRef.current; scrollContentRef.current = contentElRef.current;
+      scrollCountRef.current += 1;
+      if (scrollCountRef.current === 1) {
+        epochRef.current += 1;
+        metricsRef.current.intrinsicScrollHeight = false;
+        metricsRef.current.measuring = true;
+        setIntrinsicScrollMode(false);
+        setCommittedHeight(null);
+      }
+      setScrollCount(scrollCountRef.current);
+      scheduleRef.current();
+      return () => {
+        scrollCountRef.current = Math.max(0, scrollCountRef.current - 1);
+        if (scrollCountRef.current === 0) {
+          epochRef.current += 1;
+          metricsRef.current.intrinsicScrollHeight = false;
+          metricsRef.current.measuring = false;
+          setIntrinsicScrollMode(false);
+          setCommittedHeight(null);
+          scrollRef.current = null; scrollContentRef.current = null;
+        }
+        setScrollCount(scrollCountRef.current);
+        scheduleRef.current();
+      };
+    },
+    reportStyleSizing(sizing) {
+      const m = metricsRef.current;
+      m.flexible = sizing.flexible;
+      if (m.sizingKey != null && m.sizingKey !== sizing.key && scrollCountRef.current > 0) {
+        epochRef.current += 1;
+        m.intrinsicScrollHeight = false; m.measuring = true;
+        setIntrinsicScrollMode(false); setCommittedHeight(null);
+        scheduleRef.current();
+      }
+      m.sizingKey = sizing.key;
+    },
   }), []);
-  window.__sheetState = () => ({ scrollCount: A.current, hasScrollView: A.current > 0, mode });
+
+  // 每次渲染后安全网测高 + ResizeObserver 捕获内容/布局变化（goal 文本更新、键盘升降）。
+  useEffect(() => { scheduleRef.current(); });
+  useEffect(() => {
+    const nodes = [frameRef.current, bodyRef.current, markerRef.current, scrollRef.current, scrollContentRef.current].filter(Boolean);
+    if (!nodes.length || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => scheduleRef.current());
+    nodes.forEach(node => ro.observe(node));
+    return () => ro.disconnect();
+  }, [scrollCount, committedHeight, intrinsicScrollMode, keyboardHeight]);
+  useEffect(() => () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); }, []);
+
+  window.__sheetState = () => ({ scrollCount, hasScrollView, mode: hasScrollView ? 'scroll' : 'static' });
+  window.__sheetMetrics = () => ({
+    hasScrollView, intrinsicScrollHeight: metricsRef.current.intrinsicScrollHeight, useIntrinsicMeasure,
+    flexible: metricsRef.current.flexible, bodyHeight: metricsRef.current.bodyHeight, contentEndY: metricsRef.current.contentEndY,
+    scrollLayoutHeight: metricsRef.current.scrollLayoutHeight, scrollContentHeight: metricsRef.current.scrollContentHeight,
+    resolvedHeight: metricsRef.current.resolvedHeight, measuring: metricsRef.current.measuring,
+    maxHeight, keyboardHeight, frameHeight: committedHeight, scrollCount,
+  });
+  window.nativeSetSheetKeyboardHeight = px => setKeyboardHeight(px);
+
+  const col = { boxSizing: 'border-box', display: 'flex', flexDirection: 'column' };
+  const frameStyle = hasScrollView
+    ? { ...col, minHeight: 0, overflow: 'hidden', maxHeight, height: metricsRef.current.measuring ? maxHeight : (committedHeight ?? maxHeight) }
+    : { ...col, flexShrink: 1, minHeight: 0, maxHeight };
+  const insetStyle = hasScrollView ? { ...col, flex: 1, minHeight: 0 } : { ...col, flexShrink: 1, minHeight: 0 };
+  const bodyStyle = hasScrollView ? { ...col, flex: 1, minHeight: 0 } : { ...col, flexShrink: 1, minHeight: 0, overflow: 'hidden' };
+  const staticMeasureStyle = useIntrinsicMeasure ? { ...col, flexShrink: 0 } : { ...col, flex: 1, minHeight: 0 };
+  const pageStyle = useIntrinsicMeasure ? { ...col, flexGrow: 1, flexShrink: 1, minHeight: 0 } : { ...col, flex: 1, minHeight: 0 };
   return <ScrollRegisterContext.Provider value={scope}>
-    <div data-bottom-sheet="true" data-sheet-mode={mode} style={mode === 'scroll'
-      ? { boxSizing: 'border-box', height: 0.8 * windowHeight, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
-      : { boxSizing: 'border-box', flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
-      <div data-sheet-body-clipped="true" style={mode === 'scroll'
-        ? { boxSizing: 'border-box', flexGrow: 1, flexShrink: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
-        : { boxSizing: 'border-box', flexShrink: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-        {children}
+    <div ref={frameRef} data-bottom-sheet="true" data-sheet-mode={hasScrollView ? 'scroll' : 'static'} data-sheet-intrinsic={useIntrinsicMeasure ? 'true' : 'false'} style={frameStyle}>
+      <div data-sheet-inset="true" style={insetStyle}>
+        <div ref={bodyRef} data-sheet-body="true" style={bodyStyle}>
+          <div data-sheet-static-measure="true" style={staticMeasureStyle}>
+            <div data-menu-page="true" style={pageStyle}>
+              {children}
+              <div ref={markerRef} data-raw-end-marker="true" style={{ height: 0, flexShrink: 0 }} />
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </ScrollRegisterContext.Provider>;
@@ -264,10 +411,51 @@ function nativeGoalRpc(input) {
   }
   return Promise.reject(new Error('unexpected goal action ' + input.action));
 }
-// 统一入口的目标/需求面板经 useRpc 调宿主（派单 79 起原生夹具真实挂载目标面板）。
+// ---- 派单 83：需求控制 RPC 替身（忠实 shared/requirements requirementViewOf + server set_status/clear_closed 语义）----
+const NATIVE_REQ_KEY = 'session-workbench-requirements';
+window.nativeRequirementCalls = [];
+function nativeReqDoc(agentId) {
+  const agent = nativeAgents.find(candidate => candidate.id === agentId);
+  return (agent && agent.metadata[NATIVE_REQ_KEY]) || null;
+}
+window.nativeSeedRequirements = (agentId, items) => {
+  const now = Date.now();
+  const doc = {
+    version: 1, agentId, nextSeq: items.length + 1, archivedAt: null, updatedAt: now,
+    items: items.map((item, index) => ({
+      id: 'R' + (index + 1), title: item.title, detail: item.detail ?? '', status: item.status ?? 'pending',
+      revision: 1, latestNote: item.latestNote, doneWhen: item.doneWhen, createdAt: now, updatedAt: now,
+    })),
+  };
+  window.nativeSetAgentMetadata(agentId, { [NATIVE_REQ_KEY]: doc });
+  return doc;
+};
+window.nativeRemoveRequirements = agentId => window.nativeRemoveAgentMetadataKeys(agentId, [NATIVE_REQ_KEY]);
+function nativeRequirementRpc(input) {
+  window.nativeRequirementCalls.push({ ...input });
+  const agentId = input.agentId;
+  const doc = nativeReqDoc(agentId);
+  if (input.action === 'get' || input.action === 'refresh') return Promise.resolve(requirementViewOf(doc));
+  if (!doc) return Promise.reject(new Error('会话没有需求文档'));
+  const now = Date.now();
+  if (input.action === 'clear_closed') {
+    const items = doc.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    const next = { ...doc, items, updatedAt: now };
+    window.nativeSetAgentMetadata(agentId, { [NATIVE_REQ_KEY]: next });
+    return Promise.resolve(requirementViewOf(next));
+  }
+  if (input.action === 'set_status') {
+    const items = doc.items.map(item => item.id === input.itemId ? { ...item, status: input.status, revision: item.revision + 1, updatedAt: now } : item);
+    const next = { ...doc, items, updatedAt: now };
+    window.nativeSetAgentMetadata(agentId, { [NATIVE_REQ_KEY]: next });
+    return Promise.resolve(requirementViewOf(next));
+  }
+  return Promise.reject(new Error('unexpected requirement action ' + input.action));
+}
+// 统一入口的目标/需求面板经 useRpc 调宿主（派单 79 起原生夹具真实挂载目标面板，派单 83 起需求面板同型）。
 export const useRpc = contract => async input => {
   if (contract.name === 'session-workbench.goal.control') return nativeGoalRpc(input);
-  if (contract.name === 'requirement-checklist.control') return { visible: false, sessionState: 'active', items: [], summary: { total: 0, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 0 }, updatedAt: null };
+  if (contract.name === 'requirement-checklist.control') return nativeRequirementRpc(input);
   return client.rpc(contract, input);
 };
 
@@ -376,6 +564,7 @@ import { createRoot } from 'react-dom/client';
 import contribute from './index.client.tsx';
 import { client, Pills, PluginMessage, ManualScreenHost, BottomSheetScope, theme, layout } from 'native-test-host';
 import { GoalPanel } from './client/goal/goal-panel';
+import { RequirementPanel } from './client/requirements/requirement-panel';
 import * as selectionMenu from './client/annotations/native-selection-menu.ts';
 window.EMPTY_SYNC_PASSES_BEFORE_REPORT = selectionMenu.EMPTY_SYNC_PASSES_BEFORE_REPORT;
 const pageParams = new URLSearchParams(location.search);
@@ -390,6 +579,17 @@ if (pageParams.get('workbench') === 'goal') {
     </BottomSheetScope>;
   }
   createRoot(document.getElementById('root')).render(<GoalSheet />);
+} else if (pageParams.get('workbench') === 'requirements') {
+  // 派单 83：移动端底抽屉测高页——只挂载真实 RequirementPanel（同类滚动反模式一并根治）。
+  function RequirementSheet() {
+    const [open, setOpen] = React.useState(true);
+    React.useEffect(() => { window.nativeReopenRequirementSheet = () => setOpen(true); }, []);
+    if (!open) return null;
+    return <BottomSheetScope windowHeight={800}>
+      <RequirementPanel agentId="a1" theme={theme} layout={layout} close={() => setOpen(false)} seed={null} />
+    </BottomSheetScope>;
+  }
+  createRoot(document.getElementById('root')).render(<RequirementSheet />);
 } else {
   window.stopNativeAnnotations = contribute(client);
   function App() {
@@ -643,12 +843,16 @@ try {
     if (!el) return null;
     const cs = getComputedStyle(el);
     const r = el.getBoundingClientRect();
-    return { flexGrow: Number(cs.flexGrow), flexShrink: Number(cs.flexShrink), flexBasis: cs.flexBasis, height: r.height };
+    return { flexGrow: Number(cs.flexGrow), flexShrink: Number(cs.flexShrink), flexBasis: cs.flexBasis, height: r.height, hasScrollView: window.__sheetState().hasScrollView };
   });
+  // 派单 83 双态契约：静态自动测高（无 ScrollView）绝不 flex:1（Yoga flexBasis:0 塌陷 0px）；
+  // 滚动态（有 ScrollView，宿主明确高度）根容器 flex:1 是官方契约且像素高度>0，绝不塌陷。
   const assertNoStaticCollapse = layout => {
     assert.ok(layout, 'panel root must exist');
-    assert.ok(!(layout.flexGrow > 0 && layout.flexBasis === '0%'), 'root must not use flex:1 / flexBasis:0 (Yoga static-measure collapse to 0px): ' + JSON.stringify(layout));
     assert.ok(layout.height > 0, 'root pixel height must be > 0: ' + JSON.stringify(layout));
+    if (!layout.hasScrollView) {
+      assert.ok(!(layout.flexGrow > 0 && layout.flexBasis === '0%'), 'static-measure root must not use flex:1 / flexBasis:0 (Yoga collapse to 0px): ' + JSON.stringify(layout));
+    }
   };
   const goalPress = name => goalSheet.page.getByRole('button', { name, exact: true });
   const goalPanelLoc = () => goalSheet.page.locator('[data-testid="session-goal-panel"]');
@@ -799,12 +1003,82 @@ try {
     await goalPress('继续目标模式').waitFor({ state: 'visible' });
     assertNoStaticCollapse(await rootLayout());
   });
-  await check('派单79 批注 N13: 8000 字长目标移动底抽屉——查看/编辑均无塌陷，编辑元素像素可见', async () => {
-    const longGoal = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000);
-    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), longGoal);
+  // ---- 派单 83：移动端底抽屉滚到底部根治（先红后绿）----
+  // 8000 字长目标 + AI 来源 + 3 条修订历史，末条历史携带底部哨兵；忠实双态测高下必须可滚到底。
+  const LONG_GOAL_TEXT = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000);
+  const SENTINEL = '【底部终点校验标记-END】';
+  const LONG_GOAL_PATCH = {
+    origin: 'ai', rationale: '用户要求持续运营本会话',
+    history: [
+      { source: 'user', changeNote: '第一次修订', text: '历史目标一', at: 1 },
+      { source: 'ai', changeNote: '第二次修订', text: '历史目标二', at: 2 },
+      { source: 'user', changeNote: '', text: SENTINEL, at: 3 },
+    ],
+  };
+  const metricsOf = page => page.evaluate(() => window.__sheetMetrics());
+  const scrollOf = (page, panelSel) => page.evaluate(sel => {
+    const el = document.querySelector(sel + ' [data-scrollview="true"]');
+    if (!el) return null;
+    return { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, scrollTop: el.scrollTop };
+  }, panelSel);
+  const rootStyleOf = (page, panelSel) => page.evaluate(sel => {
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    return { flexGrow: Number(cs.flexGrow), flexShrink: Number(cs.flexShrink), flexBasis: cs.flexBasis, height: el.getBoundingClientRect().height };
+  }, panelSel);
+  // 拆分布局不变式：无 ScrollView 时绝不 flex:1 静态塌陷；有 ScrollView 时绝不锁入 intrinsic 且滚动器弹性。
+  const assertSheetInvariants = async (page, panelSel) => {
+    const m = await metricsOf(page);
+    const root = await rootStyleOf(page, panelSel);
+    assert.ok(root, 'panel root must exist');
+    if (!m.hasScrollView) {
+      assert.ok(!(root.flexGrow > 0 && root.flexBasis === '0%'), 'no-ScrollView root must not use flex:1 (Yoga static collapse): ' + JSON.stringify(root));
+      assert.ok(root.height > 0, 'no-ScrollView root height must be > 0: ' + JSON.stringify(root));
+    } else {
+      assert.equal(m.intrinsicScrollHeight, false, 'hasScrollView must not latch intrinsicScrollHeight: ' + JSON.stringify(m));
+      assert.equal(m.useIntrinsicMeasure, false, 'hasScrollView must not use intrinsic measure: ' + JSON.stringify(m));
+      assert.equal(m.flexible, true, 'ScrollView must be flexible (flex>0||flexGrow>0): ' + JSON.stringify(m));
+      assert.equal(root.flexGrow, 1, 'hasScrollView root must be flex:1 (flexGrow===1): ' + JSON.stringify(root));
+      assert.ok(Math.abs(m.bodyHeight - m.contentEndY) <= 1, 'root must fill body (|bodyHeight-contentEndY|<=1): ' + JSON.stringify(m));
+    }
+  };
+  const withinSheet = (page, handle) => page.evaluate(el => {
+    const sheet = document.querySelector('[data-bottom-sheet="true"]');
+    const r = el.getBoundingClientRect(); const s = sheet.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, height: r.height, sheetTop: s.top, sheetBottom: s.bottom };
+  }, handle);
+  const assertInsideSheet = async (page, locator, what) => {
+    const handle = await locator.elementHandle();
+    assert.ok(handle, what + ' must exist');
+    const v = await withinSheet(page, handle);
+    assert.ok(v.height > 0 && v.top >= v.sheetTop - 1 && v.bottom <= v.sheetBottom + 1, what + ' must be fully inside the visible sheet: ' + JSON.stringify(v));
+  };
+  // 长目标滚到底部全量断言：intrinsic=false / 可滚余量>50 / 实际滚到底 / 底部哨兵落在可见抽屉内。
+  const assertLongGoalScrollsToBottom = async (page, panelSel) => {
+    await page.waitForFunction(() => window.__sheetMetrics().hasScrollView === true);
+    await page.waitForTimeout(150);
+    await assertSheetInvariants(page, panelSel);
+    const before = await scrollOf(page, panelSel);
+    assert.ok(before && before.scrollHeight > before.clientHeight + 50, 'long goal must overflow the viewport by >50px: ' + JSON.stringify(before));
+    await page.evaluate(sel => { const el = document.querySelector(sel + ' [data-scrollview="true"]'); el.scrollTop = el.scrollHeight; }, panelSel);
+    await page.waitForTimeout(80);
+    const after = await scrollOf(page, panelSel);
+    assert.ok(after.scrollTop > 0, 'must actually scroll down (scrollTop>0): ' + JSON.stringify(after));
+    assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
+    await assertInsideSheet(page, page.getByText(SENTINEL), 'bottom sentinel');
+  };
+  const assertGoalPinned = async page => {
+    for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
+      await assertInsideSheet(page, page.getByRole('button', { name, exact: true }), 'top button ' + name);
+    }
+    await assertInsideSheet(page, goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }), 'bottom meta row');
+  };
+  await check('派单83 N13: 8000 字长目标直接打开——双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见，编辑元素像素可见', async () => {
+    await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
-    await goalSheet.page.waitForFunction(() => window.__sheetState().hasScrollView === true);
-    assertNoStaticCollapse(await rootLayout());
+    await assertLongGoalScrollsToBottom(goalSheet.page, '[data-testid="session-goal-panel"]');
+    await assertGoalPinned(goalSheet.page);
     await goalPress('编辑会话目标').click();
     await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
     assert.equal((await sheetState()).hasScrollView, true, 'long-goal edit keeps the ScrollView mounted');
@@ -822,8 +1096,105 @@ try {
     await goalPress('返回目标详情').click();
     assert.deepEqual(goalSheet.errors, []);
   });
+  await check('派单83 N14: 长目标四条路径（短目标更新变长 / !goal 加载态过渡 / 编辑态返回查看态 / 直接打开）均可滚到底部哨兵可见', async () => {
+    const panelSel = '[data-testid="session-goal-panel"]';
+    // 路径 1：50 字短目标动态贴合（resolvedHeight<640），再更新为 8000 字长目标——ScrollView 不重挂，锁存绝不发生。
+    await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);
+    await goalPanelLoc().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
+    await goalSheet.page.waitForTimeout(150);
+    const shortMetrics = await metricsOf(goalSheet.page);
+    assert.equal(shortMetrics.hasScrollView, true);
+    assert.equal(shortMetrics.intrinsicScrollHeight, false, 'short goal must not latch intrinsic: ' + JSON.stringify(shortMetrics));
+    assert.ok(shortMetrics.frameHeight < 640, 'short goal must fit dynamically (<640): ' + JSON.stringify(shortMetrics));
+    await goalSheet.page.evaluate(({ text, patch }) => window.nativeSeedGoal('a1', text, patch), { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
+    await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
+    await assertGoalPinned(goalSheet.page);
+    // 路径 2：!goal 加载态（无 ScrollView，静态测高无塌陷）过渡到长目标。
+    await goalSheet.page.evaluate(() => { window.nativeRemoveGoal('a1'); window.nativeReopenGoalSheet(); });
+    await goalPanelLoc().getByText('正在读取会话目标…').waitFor({ state: 'visible' });
+    await goalSheet.page.waitForTimeout(120);
+    await assertSheetInvariants(goalSheet.page, panelSel);
+    await goalSheet.page.evaluate(({ text, patch }) => window.nativeSeedGoal('a1', text, patch), { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
+    await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
+    // 路径 3：编辑态返回查看态（ScrollView 重挂触发新测高）后仍可滚到底。
+    await goalPress('编辑会话目标').click();
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await goalPress('返回目标详情').click();
+    await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
+    // 路径 4：直接打开长目标（重开面板）。
+    await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
+    await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    await assertLongGoalScrollsToBottom(goalSheet.page, panelSel);
+    assert.deepEqual(goalSheet.errors, []);
+  });
+  await check('派单83 N15: 编辑态 + 软键盘 300px——hasScrollView 恒 true、不锁 intrinsic，返回/保存落在缩减后的可见抽屉内且编辑区可滚无白屏', async () => {
+    await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
+    await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
+    await goalPress('编辑会话目标').click();
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await goalSheet.page.evaluate(() => window.nativeSetSheetKeyboardHeight(300));
+    await goalSheet.page.waitForTimeout(180);
+    const m = await metricsOf(goalSheet.page);
+    assert.equal(m.hasScrollView, true, 'edit + keyboard keeps ScrollView mounted');
+    assert.equal(m.intrinsicScrollHeight, false, 'edit + keyboard must not latch intrinsic: ' + JSON.stringify(m));
+    assert.equal(m.keyboardHeight, 300);
+    assert.ok(m.maxHeight <= 640 - 300 + 1, 'maxHeight must shrink by keyboard height: ' + JSON.stringify(m));
+    await assertInsideSheet(goalSheet.page, goalPress('返回目标详情'), 'back button under keyboard');
+    await assertInsideSheet(goalSheet.page, goalPress('保存会话目标'), 'save button under keyboard');
+    const input = goalSheet.page.getByRole('textbox', { name: '会话目标全文' });
+    const inputHandle = await input.elementHandle();
+    const inputHeight = await goalSheet.page.evaluate(el => el.getBoundingClientRect().height, inputHandle);
+    assert.ok(inputHeight > 0, 'editor must never white-screen under keyboard');
+    const editScroll = await scrollOf(goalSheet.page, '[data-testid="session-goal-panel"]');
+    assert.ok(editScroll && editScroll.clientHeight > 0, 'edit ScrollView must have a bounded viewport: ' + JSON.stringify(editScroll));
+    await goalSheet.page.evaluate(() => window.nativeSetSheetKeyboardHeight(0));
+    await goalPress('返回目标详情').click();
+    assert.deepEqual(goalSheet.errors, []);
+  });
   await goalSheet.page.close();
-  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch79 goal bottom-sheet dual-mode measure + full click chain)`);
+  // ---- 派单 83 N16：RequirementPanel 移动底抽屉同类滚动根治 ----
+  const reqSheet = await openPage('?workbench=requirements');
+  const reqPanelSel = '[data-testid="requirement-checklist-panel"]';
+  const reqPanelLoc = () => reqSheet.page.locator(reqPanelSel);
+  const reqItems = n => Array.from({ length: n }, (_, i) => ({ title: '第' + (i + 1) + '条需求：持续验收项目标 ' + (i + 1), status: i === 0 || i === 1 ? 'done' : 'pending', latestNote: '进展备注 ' + (i + 1) }));
+  await check('派单83 N16: 需求面板移动底抽屉——2 条短列表贴合不锁 intrinsic，30 条长列表可滚到底 R30 可见、清理栏钉顶、展开关单生效', async () => {
+    // 先 2 条短列表（含 1 条已完成以展示清理栏）：动态贴合且 intrinsic=false。
+    await reqSheet.page.evaluate(items => window.nativeSeedRequirements('a1', items), reqItems(2));
+    await reqPanelLoc().waitFor({ state: 'visible' });
+    await reqSheet.page.waitForTimeout(150);
+    const shortM = await metricsOf(reqSheet.page);
+    assert.equal(shortM.hasScrollView, true);
+    assert.equal(shortM.intrinsicScrollHeight, false, 'short requirement list must not latch intrinsic: ' + JSON.stringify(shortM));
+    assert.ok(shortM.frameHeight < 640, 'short list must fit dynamically (<640): ' + JSON.stringify(shortM));
+    // 再 30 条长列表（R1–R30，含 2 条已完成）：不锁 intrinsic、可滚余量>50、滚到底 R30 严格可见、清理栏钉顶。
+    await reqSheet.page.evaluate(items => window.nativeSeedRequirements('a1', items), reqItems(30));
+    await reqSheet.page.getByRole('button', { name: /^R30 / }).waitFor({ state: 'visible' });
+    await reqSheet.page.waitForTimeout(150);
+    await assertSheetInvariants(reqSheet.page, reqPanelSel);
+    const before = await scrollOf(reqSheet.page, reqPanelSel);
+    assert.ok(before && before.scrollHeight > before.clientHeight + 50, '30-item list must overflow by >50px: ' + JSON.stringify(before));
+    const clearBar = reqSheet.page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true });
+    await assertInsideSheet(reqSheet.page, clearBar, 'clear bar before scroll');
+    await reqSheet.page.evaluate(sel => { const el = document.querySelector(sel + ' [data-scrollview="true"]'); el.scrollTop = el.scrollHeight; }, reqPanelSel);
+    await reqSheet.page.waitForTimeout(80);
+    const after = await scrollOf(reqSheet.page, reqPanelSel);
+    assert.ok(after.scrollTop > 0, 'requirement list must actually scroll: ' + JSON.stringify(after));
+    assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'requirement list must reach bottom: ' + JSON.stringify(after));
+    await assertInsideSheet(reqSheet.page, reqSheet.page.getByRole('button', { name: /^R30 / }), 'R30 after scroll');
+    await assertInsideSheet(reqSheet.page, clearBar, 'clear bar pinned after scroll');
+    // 点击 R30 展开并「标记完成 R30」生效（RPC set_status）。
+    await reqSheet.page.getByRole('button', { name: /^R30 / }).click();
+    await reqSheet.page.getByRole('button', { name: '标记完成 R30', exact: true }).waitFor({ state: 'visible' });
+    await reqSheet.page.getByRole('button', { name: '标记完成 R30', exact: true }).click();
+    await reqSheet.page.waitForFunction(() => window.nativeRequirementCalls.some(c => c.action === 'set_status' && c.itemId === 'R30' && c.status === 'done'));
+    await reqSheet.page.getByRole('button', { name: /^R30 .*已完成/ }).waitFor({ state: 'visible' });
+    assert.deepEqual(reqSheet.errors, []);
+  });
+  await reqSheet.page.close();
+  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch79 goal bottom-sheet dual-mode measure + full click chain, dispatch83 mobile scroll-to-bottom root fix N13-N16)`);
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);
   throw error;

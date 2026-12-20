@@ -301,6 +301,30 @@ test("panel：compact 窄屏 vs wide 宽屏的已验收几何令牌", async () =
   await unmountStructure(mobile);
 });
 
+test("派单83：需求面板双态滚动契约——根与 ScrollView 均 flex:1/minHeight:0 无 maxHeight，固定顶部清理行/分隔线 flexShrink:0", async () => {
+  const view = viewOf(mixedItems);
+  setAgentView("agent-a", view);
+  for (const layout of [wide, compact]) {
+    const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout })));
+    const root = renderer.root.findByProps({ testID: "requirement-checklist-panel" });
+    // 该面板始终挂载纵向 ScrollView → 根容器 flex:1/minHeight:0（Paseo v0.22.1 官方画布弹层契约）。
+    expect(root.props.style.flex).toBe(1);
+    expect(root.props.style.minHeight).toBe(0);
+    expect(root.props.style.maxHeight).toBeUndefined();
+    const scroll = renderer.root.findAll((n: any) => n.type === "ScrollView")[0]!;
+    expect(scroll.props.style.flex).toBe(1);
+    expect(scroll.props.style.minHeight).toBe(0);
+    expect(scroll.props.style.maxHeight).toBeUndefined();
+    expect(scroll.props.contentContainerStyle).toEqual({ paddingBottom: 4 });
+    // 固定顶部清理操作行与分隔线 flexShrink:0，受限高度下绝不被挤压。
+    const clearBar = renderer.root.findByProps({ accessibilityLabel: "清理已完成和已取消的需求" });
+    expect(clearBar.props.style({ pressed: false }).flexShrink).toBe(0);
+    const dividers = renderer.root.findAll((n: any) => n.type === "View" && n.props?.style?.height === 1 && n.props?.style?.marginVertical === 4);
+    expect(dividers.some((d: any) => d.props.style.flexShrink === 0)).toBe(true);
+    await unmountStructure(renderer);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 清理交互与状态更新
 // ---------------------------------------------------------------------------

@@ -644,8 +644,38 @@ try {
   // + MenuPage(rawPage)（flex-grow 1 / flex-shrink 1 / min-height 0）；RPC 替身写 metadata 后广播。
   const SHORT_GOAL = '短目标：面板渲染与交互验证。'.padEnd(50, '标'); // 恰好 50 字
   const LONG_GOAL = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000); // 恰好 8000 字
+  // 派单 83：长目标底部哨兵 + AI 来源 + 3 条修订历史（末条历史携带哨兵，作为滚到底的可见性探针）。
+  const SENTINEL = '【底部终点校验标记-END】';
+  const LONG_GOAL_PATCH = {
+    origin: 'ai', rationale: '用户要求持续运营本会话',
+    history: [
+      { source: 'user', changeNote: '第一次修订', text: '历史目标一', at: 1 },
+      { source: 'ai', changeNote: '第二次修订', text: '历史目标二', at: 2 },
+      { source: 'user', changeNote: '', text: SENTINEL, at: 3 },
+    ],
+  };
   const GOAL_SHELL = '[data-testid="goal-shell"]';
   const REQ_SHELL = '[data-testid="requirement-shell"]';
+  // 派单 83：滚动区实际滚到底 + 底部探针落在壳体可见边界内的通用断言。
+  const scrollRectOf = (panelSel) => page.evaluate(sel => {
+    const el = document.querySelector(sel + ' [data-scrollview="true"]');
+    if (!el) return null;
+    return { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, scrollTop: el.scrollTop };
+  }, panelSel);
+  const scrollToBottom = (panelSel) => page.evaluate(sel => {
+    const el = document.querySelector(sel + ' [data-scrollview="true"]');
+    el.scrollTop = el.scrollHeight;
+  }, panelSel);
+  async function assertSentinelInShell(locator, shellSelector) {
+    const handle = await locator.elementHandle();
+    assert.ok(handle, 'sentinel must exist');
+    const v = await page.evaluate(({ el, shellSel }) => {
+      const shell = document.querySelector(shellSel);
+      const r = el.getBoundingClientRect(); const s = shell.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, height: r.height, shellTop: s.top, shellBottom: s.bottom };
+    }, { el: handle, shellSel: shellSelector });
+    assert.ok(v.height > 0 && v.top >= v.shellTop - 1 && v.bottom <= v.shellBottom + 1, 'sentinel must be inside the bounded shell after scrolling to bottom: ' + JSON.stringify(v));
+  }
   const goalPanel = () => page.locator('[data-testid="session-goal-panel"]');
   const goalButtonLabels = () => page.evaluate(() => [...document.querySelectorAll('[data-testid="session-goal-panel"] [role="button"]')].map(el => el.getAttribute('aria-label')));
   const rectOf = selector => page.evaluate(s => {
@@ -683,15 +713,20 @@ try {
     assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '清除会话目标']);
     assert.equal(await page.getByRole('button', { name: '标记目标已完成', exact: true }).count(), 0);
   });
-  await check('派单79 G2: 50 字短目标查看态——顶部操作与底部元信息全部在 440px 边界内可见且高度>0', async () => {
+  await check('派单79 G2: 50 字短目标查看态——顶部操作与底部元信息全部在 440px 边界内可见且高度>0（派单83：短内容贴合<440 不拉满不塌陷）', async () => {
     const shell = await rectOf(GOAL_SHELL);
     assert.ok(shell && shell.height > 0 && shell.height <= 440, `shell height ${shell && shell.height}`);
+    // 派单 83：短目标动态贴合——既不拉满 440，也不塌陷为 0。
+    assert.ok(shell.height < 440, `short goal must fit content (<440), not stretch full: ${shell.height}`);
     for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
     await assertVisibleInShell(goalMeta());
     const panel = await rectOf('[data-testid="session-goal-panel"]');
     assert.ok(panel.height > 0, 'panel root must never collapse to 0px');
+    // 派单 83：目标正文高度>0 且可见（flex:1 在桌面有界壳体下绝不塌陷）。
+    const bodyText = goalPanel().locator('[data-scrollview="true"] span').first();
+    await assertVisibleInShell(bodyText);
     await mkdir(evidenceDir, { recursive: true });
     await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-short-view.png') });
   });
@@ -742,11 +777,24 @@ try {
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'delete'));
     await page.locator(GOAL_SHELL).waitFor({ state: 'detached' });
   });
-  await check('派单79 G8: 8000 字长目标——弹层恰好 440px，顶部操作/底部元信息仍可见，编辑态全部按钮可见', async () => {
-    await page.evaluate(({ longGoal }) => { window.fixture.seedGoal('a1', longGoal); window.fixture.reopenGoalPanel(); }, { longGoal: LONG_GOAL });
+  await check('派单79 G8: 8000 字长目标——弹层恰好 440px，顶部操作/底部元信息仍可见，编辑态全部按钮可见（派单83：可滚到底部哨兵可见、顶底钉住）', async () => {
+    await page.evaluate(({ longGoal, patch }) => { window.fixture.seedGoal('a1', longGoal, patch); window.fixture.reopenGoalPanel(); }, { longGoal: LONG_GOAL, patch: LONG_GOAL_PATCH });
     await goalPanel().waitFor({ state: 'visible' });
     const shell = await rectOf(GOAL_SHELL);
     assert.ok(Math.abs(shell.height - 440) <= 1, `long goal must clamp the shell to 440px, got ${shell.height}`);
+    for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
+      await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
+    }
+    await assertVisibleInShell(goalMeta());
+    // 派单 83：长目标可滚余量>50，实际滚到底后底部哨兵落在 GOAL_SHELL 可见边界内，顶部三按钮与底部元信息钉住不跑偏。
+    const before = await scrollRectOf('[data-testid="session-goal-panel"]');
+    assert.ok(before && before.scrollHeight > before.clientHeight + 50, 'long goal must overflow the viewport by >50px: ' + JSON.stringify(before));
+    await scrollToBottom('[data-testid="session-goal-panel"]');
+    await page.waitForTimeout(60);
+    const after = await scrollRectOf('[data-testid="session-goal-panel"]');
+    assert.ok(after.scrollTop > 0, 'must actually scroll down: ' + JSON.stringify(after));
+    assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
+    await assertSentinelInShell(page.getByText(SENTINEL), GOAL_SHELL);
     for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
@@ -798,6 +846,35 @@ try {
     await page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true }).click();
     await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'clear_closed').length === 2);
     await page.locator(REQ_SHELL).waitFor({ state: 'detached' });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+  });
+  await check('派单83 R5: 桌面 30 条长需求列表——3 条短列表贴合<440，30 条钳位 440 可滚到底 R30 可见、顶部清理栏钉住', async () => {
+    const reqItems = n => Array.from({ length: n }, (_, i) => ({ title: '第' + (i + 1) + '条需求：持续验收项目标 ' + (i + 1), status: i === 0 || i === 1 ? 'done' : 'pending', latestNote: '进展备注 ' + (i + 1) }));
+    const reqPanelSel = '[data-testid="requirement-checklist-panel"]';
+    // 3 条短列表（含已完成项展示清理栏）：贴合<440。
+    await page.evaluate(items => { window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, reqItems(3));
+    const reqPanel = page.locator(reqPanelSel);
+    await reqPanel.waitFor({ state: 'visible' });
+    let shell = await rectOf(REQ_SHELL);
+    assert.ok(shell && shell.height > 0 && shell.height < 440, `short list must fit content (<440): ${shell && shell.height}`);
+    // 30 条长列表：钳位 440、可滚余量>50、滚到底 R30 落在 REQ_SHELL 内、清理栏钉顶。
+    await page.evaluate(items => window.fixture.seedRequirements('a1', items), reqItems(30));
+    await page.getByRole('button', { name: /^R30 / }).waitFor({ state: 'visible' });
+    shell = await rectOf(REQ_SHELL);
+    assert.ok(Math.abs(shell.height - 440) <= 1, `30-item list must clamp the shell to 440px, got ${shell.height}`);
+    const before = await scrollRectOf(reqPanelSel);
+    assert.ok(before && before.scrollHeight > before.clientHeight + 50, '30-item list must overflow by >50px: ' + JSON.stringify(before));
+    const clearBar = page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true });
+    await assertVisibleInShell(clearBar, REQ_SHELL);
+    await scrollToBottom(reqPanelSel);
+    await page.waitForTimeout(60);
+    const after = await scrollRectOf(reqPanelSel);
+    assert.ok(after.scrollTop > 0, 'requirement list must actually scroll: ' + JSON.stringify(after));
+    assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'requirement list must reach bottom: ' + JSON.stringify(after));
+    await assertVisibleInShell(page.getByRole('button', { name: /^R30 / }), REQ_SHELL);
+    await assertVisibleInShell(clearBar, REQ_SHELL);
+    await page.screenshot({ path: join(evidenceDir, 'dispatch83-requirements-long.png') });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
   });

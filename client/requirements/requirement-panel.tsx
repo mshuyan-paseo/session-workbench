@@ -18,9 +18,12 @@ import { sanitizeError } from "../../shared/sanitize";
  * 不再渲染信息栏（摘要/刷新/桌面标题/关闭），宿主已提供抽屉标题，桌面弹层点外部/Esc 关闭。
  * v0.3.1+（dev）：视图经官方 useAgent 从代理 metadata 原生响应式读取，写入后宿主广播即自动
  * 更新，无需挂载 refresh；两个受控写动作仍经 RPC 串行事务落 agent.metadata。
- * 清理操作行放在列表上方、滚动区之外固定可见（原生 ComposerTrackActions 的位置），
- * 下方一条 MenuSeparator 式分隔线（仅当下面还有列表行）。
- * 滚动区不设固定 maxHeight：flexGrow 0 / flexShrink 1，由宿主 80% 屏高 / 440 上限约束。
+ * 清理操作行放在列表上方、滚动区之外固定可见（原生 ComposerTrackActions 的位置，flexShrink: 0），
+ * 下方一条 MenuSeparator 式分隔线（仅当下面还有列表行，flexShrink: 0）。
+ * 派单 83：对齐 Paseo v0.22.1 官方原始画布弹层契约——该面板始终挂载纵向 ScrollView，
+ * 根容器 flex: 1 / minHeight: 0，滚动区 ScrollView flex: 1 / minHeight: 0（弹性滚动器 flexible=true），
+ * 不设固定 maxHeight，由宿主 80% 屏高 / 440 上限约束；长列表在列表区内滚动到底，
+ * 绝不 flexGrow: 0（会锁入 intrinsic 无界测高致移动端弹性回弹无法滚到底）。
  *
  * 需求维护以对话中的 Agent 工具为主；面板提供两个受控写动作：
  * ① 「清理已完成/已取消」一键移除已结束条目，完整保留未完成条目且编号序列绝不重置，
@@ -89,7 +92,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
       style={{
         width: compact ? "100%" : 380,
         maxWidth: "100%",
-        flexShrink: 1,
+        flex: 1,
         minHeight: 0,
         paddingTop: compact ? 0 : 4,
         paddingBottom: 4,
@@ -109,6 +112,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
             style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
+              flexShrink: 0,
               gap: m.gap,
               marginHorizontal: m.rowMarginH,
               paddingHorizontal: m.rowPaddingH,
@@ -123,16 +127,16 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
             <Text style={{ fontSize: sm, color: clearFailed ? c.statusWarning : c.foregroundMuted }}>{trailing}</Text>
           </Pressable>
           {/* 原生 MenuSeparator 式分隔线：仅当下面还有列表行时显示（divided={rows.length > 0}）。 */}
-          {hasRows && <View style={{ height: 1, marginVertical: 4, backgroundColor: c.border }} />}
+          {hasRows && <View style={{ height: 1, marginVertical: 4, flexShrink: 0, backgroundColor: c.border }} />}
         </>
       )}
       {/* 写动作失败时在面板内展示脱敏错误提示（清理或手动关单，R2-G5-03），不关闭面板、不吞异常；
           paddingBottom 4（spacing[1]）与下方列表留出呼吸。 */}
       {!!error && (
-        <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning, paddingHorizontal: 12, paddingBottom: 4 }}>{error.message}</Text>
+        <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning, flexShrink: 0, paddingHorizontal: 12, paddingBottom: 4 }}>{error.message}</Text>
       )}
-      {/* 滚动区：不设固定 maxHeight，由宿主弹层 440 / 底抽屉 80% 屏高约束，长列表在列表区内滚动。 */}
-      <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
+      {/* 滚动区（派单 83）：flex: 1 / minHeight: 0 弹性滚动器，不设固定 maxHeight，由宿主弹层 440 / 底抽屉 80% 屏高约束，长列表在列表区内滚动到底。 */}
+      <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ paddingBottom: 4 }}>
         {hasRows
           ? <RequirementCard
               items={view!.items}
