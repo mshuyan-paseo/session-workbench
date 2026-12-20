@@ -73,7 +73,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.11（2026-12-20）
 
 派单 91（R30，用户明确精简目标面板查看态；基线 dev `44facc4` / v0.1.10，仅推 dev 不发版）：
 
