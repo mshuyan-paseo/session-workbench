@@ -731,13 +731,33 @@ try {
     await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-short-view.png') });
   });
   await check('派单79 G3: 点击「编辑」——标题/多行文本框/通知开关/返回/保存全部边界内可见且像素高度>0（绝非白屏）', async () => {
+    // 派单 86：查看态基准——「编辑」按钮 top（同一排按钮槽原地切换的对齐基准）。
+    const viewEditBox = await page.getByRole('button', { name: '编辑会话目标', exact: true }).boundingBox();
     await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
     await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    await assertVisibleInShell(page.getByText('编辑会话目标', { exact: true }));
+    // 派单 86：无「编辑会话目标」多余内部标题（宿主弹层已有「会话目标」标题）。
+    assert.equal(await page.getByText('编辑会话目标', { exact: true }).count(), 0, 'no redundant internal edit title');
+    // 派单 86：状态/进度行与底部元信息行仍在 440px 边界内可见。
+    await assertVisibleInShell(goalPanel().getByText(/执行：/));
+    await assertVisibleInShell(goalPanel().getByText(/已续跑/));
+    await assertVisibleInShell(goalMeta());
     await assertVisibleInShell(page.getByRole('textbox', { name: '会话目标全文' }));
     await assertVisibleInShell(page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }));
-    await assertVisibleInShell(page.getByRole('button', { name: '返回目标详情', exact: true }));
+    await assertVisibleInShell(page.getByRole('button', { name: '取消编辑会话目标', exact: true }));
     await assertVisibleInShell(page.getByRole('button', { name: '保存会话目标', exact: true }));
+    // 派单 86：[保存][取消][保存后通知] 严格位于 <TextInput> 上方（button.bottom<=textarea.top+8）
+    // 且与查看态按钮行 top 对齐（偏差<=2px）。
+    const textareaBox = await page.getByRole('textbox', { name: '会话目标全文' }).boundingBox();
+    for (const loc of [
+      page.getByRole('button', { name: '保存会话目标', exact: true }),
+      page.getByRole('button', { name: '取消编辑会话目标', exact: true }),
+      page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }),
+    ]) {
+      const box = await loc.boundingBox();
+      assert.ok(box, 'edit action must exist');
+      assert.ok(box.y + box.height <= textareaBox.y + 8, 'edit action must sit strictly above the textarea: ' + JSON.stringify({ box, textareaBox }));
+      assert.ok(Math.abs(box.y - viewEditBox.y) <= 2, 'edit action top must align with view-mode edit button (<=2px): ' + JSON.stringify({ box, viewEditBox }));
+    }
     await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-edit.png') });
   });
   await check('派单79 G4: 修改目标并保存——RPC 收到 update（notify:true），面板切回查看态显示新目标', async () => {
@@ -749,11 +769,22 @@ try {
     const call = await page.evaluate(() => window.fixture.goalCalls.find(c => c.action === 'update'));
     assert.equal(call.notify, true);
     assert.equal(call.agentId, 'a1');
-  });
-  await check('派单79 G5: 再次点击「编辑」后点「返回」——切回查看态', async () => {
+    // 派单 86：切换通知开关关掉通知后保存，验证 RPC 载荷 notify:false。
     await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
     await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    const notifySwitch = page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' });
+    assert.equal(await notifySwitch.getAttribute('aria-checked'), 'true', 'notify defaults on entering edit');
+    await notifySwitch.click();
+    assert.equal(await notifySwitch.getAttribute('aria-checked'), 'false', 'notify toggles off');
+    await page.getByRole('textbox', { name: '会话目标全文' }).fill('关闭通知后的目标');
+    await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '关闭通知后的目标' && c.notify === false));
+    await goalPanel().getByText('关闭通知后的目标').waitFor({ state: 'visible' });
+  });
+  await check('派单79 G5 / 派单86: 再次点击「编辑」后点「取消」——切回查看态（取消编辑会话目标）', async () => {
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
+    await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '取消编辑会话目标', exact: true }).click();
     assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     await page.getByRole('button', { name: '编辑会话目标', exact: true }).waitFor({ state: 'visible' });
   });
@@ -802,10 +833,23 @@ try {
     await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-long-view.png') });
     await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
     await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    // 派单 86：8000 字长目标编辑态——顶部操作按钮、输入框、底部元信息全部在 440px 边界内可见，textarea.height>=160。
     await assertVisibleInShell(page.getByRole('textbox', { name: '会话目标全文' }));
-    await assertVisibleInShell(page.getByRole('button', { name: '返回目标详情', exact: true }));
+    await assertVisibleInShell(page.getByRole('button', { name: '取消编辑会话目标', exact: true }));
     await assertVisibleInShell(page.getByRole('button', { name: '保存会话目标', exact: true }));
-    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    await assertVisibleInShell(page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }));
+    await assertVisibleInShell(goalMeta());
+    const longTextareaBox = await page.getByRole('textbox', { name: '会话目标全文' }).boundingBox();
+    assert.ok(longTextareaBox.height >= 160, 'long-goal edit textarea must fill the middle area (>=160px): ' + JSON.stringify(longTextareaBox));
+    for (const loc of [
+      page.getByRole('button', { name: '保存会话目标', exact: true }),
+      page.getByRole('button', { name: '取消编辑会话目标', exact: true }),
+      page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }),
+    ]) {
+      const box = await loc.boundingBox();
+      assert.ok(box.y + box.height <= longTextareaBox.y + 8, 'edit action must sit strictly above the textarea: ' + JSON.stringify({ box, longTextareaBox }));
+    }
+    await page.getByRole('button', { name: '取消编辑会话目标', exact: true }).click();
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
   });
@@ -893,10 +937,10 @@ try {
     await input.fill('有效目标文本');
     assert.equal(await save.isDisabled(), false);
   });
-  await check('派单79 G10: 编辑改字后点「返回」不保存——原目标完整保留，无 update RPC', async () => {
+  await check('派单79 G10: 编辑改字后点「取消」不保存——原目标完整保留，无 update RPC', async () => {
     const updatesBefore = await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length);
     await page.getByRole('textbox', { name: '会话目标全文' }).fill('不应保存的草稿');
-    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    await page.getByRole('button', { name: '取消编辑会话目标', exact: true }).click();
     await goalPanel().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
     assert.equal(await goalPanel().getByText('不应保存的草稿').count(), 0);
     assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length), updatesBefore);
@@ -911,8 +955,11 @@ try {
     await goalPanel().getByText('[REDACTED]').waitFor({ state: 'visible' });
     assert.ok(!(await goalPanel().textContent()).includes('abcdefghijklmnop'), 'the raw secret never renders');
     assert.equal(await input.inputValue(), '失败时保留的草稿', 'the draft survives the failed save');
-    await assertVisibleInShell(page.getByRole('button', { name: '返回目标详情', exact: true }));
-    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    // 派单 86：保存失败保持编辑态，脱敏错误共用顶部错误位（header 内、输入框上方）。
+    assert.equal(await input.count(), 1, 'save failure keeps edit mode');
+    await goalPanel().locator('[data-testid="goal-panel-header"]').getByText('[REDACTED]').waitFor({ state: 'visible' });
+    await assertVisibleInShell(page.getByRole('button', { name: '取消编辑会话目标', exact: true }));
+    await page.getByRole('button', { name: '取消编辑会话目标', exact: true }).click();
   });
   await check('派单79 G12: 暂停/继续连续切换；RPC 失败脱敏报错不崩且面板保持可用', async () => {
     for (let i = 0; i < 2; i++) {

@@ -73,6 +73,14 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
+### Unreleased
+
+派单 86（R28）：目标面板「编辑」改造为原地就地编辑——整张面板三段骨架不动（基线 dev `eb0ba6d` / v0.1.9，仅推 dev 不发版，待主控验收后由 `release.mjs` 转正为 v0.1.10）：
+
+- 有 goal 时查看/确认清除/编辑三态始终渲染同一棵三段骨架：顶部固定区（`goal-panel-header`，状态/进度行原位保留 + 同一排按钮槽统一 minHeight）→ 中间同一个 `ScrollView` 实例（`goal-panel-scroll`，`flex:1/minHeight:0`，切态零卸载/零重挂载）→ 底部元信息行（`goal-panel-meta`，三态原位保留）。编辑态仅把按钮槽原地切换为「保存」（主色填充 + `Check`）/「取消」（`取消编辑会话目标`，不发 update RPC、原目标完整保留）/ 同排「保存后通知」开关（默认开启可切换、窄屏安全换行），中间正文原地替换为多行 `TextInput`。
+- 双端输入框约束：原生端 `scrollEnabled={false}`、无硬 `maxHeight`、`minHeight 120`，`BottomSheetTextInput`（UITextView）按内容自然撑高、滚动交由外层唯一 `ScrollView`，`contentContainerStyle` 绝不设 `flexGrow:1`（防短目标误拉满 80% 屏高）；桌面 Web 端 `flex:1/minHeight 160` 填满 440px 中间区。移除多余「编辑会话目标」内部标题与仅供面板用的 `GoalPanelEditor` 包装，面板直接复用 `useGoalEditorState`（进入编辑以最新 goal.text 重置草稿、notify=true、清空旧错误）；查看/编辑共用同一个顶部脱敏错误位，保存失败保持编辑态且草稿不丢。全屏 `GoalEditor`/`GoalEditScreen` 零回归。
+- 测试先红后绿：native-ui 增 ScrollView 挂载/卸载计数探针与 UITextView 自然撑高忠实替身，升级 N1–N3/N9–N11/N13/N15（原地编辑布局不变式 + notify:false + 软键盘物理点击）；browser 升级 G3–G5/G8–G11（三按钮严格位于输入框上方且 top 对齐、textarea>=160、notify:false）；结构测试重写为派单 86 三段骨架顺序契约与双端 TextInput 约束。红基线（旧 eb0ba6d：结构 4 红、browser G3 红、native N1 红）与绿态全绿、verify:ui 5 连跑 0 失败证据见 `artifacts/goal-zero/fix-86/`。iPhone 真机原地编辑/软键盘触感属 device-only 待用户复测。
+
 ### v0.1.9（2026-12-20）
 
 派单 83（R27）：根治移动端目标面板与同类需求面板下滑反弹无法滚到底部（基线 dev `448419a` / v0.1.8，仅推 dev 不发版，待主控验收后由 `release.mjs` 转正为 v0.1.9）：

@@ -149,8 +149,8 @@ export const View = forwardRef(function View({ children, style, ...rest }, ref) 
 // RN lineHeight 是绝对像素；CSS 无单位 lineHeight 会被当作 fontSize 乘数。忠实 RN 语义转 px（派单 83）。
 const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
 export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
-export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
 );
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
 export const Icon = ({ name }) => <span data-icon={name} />;

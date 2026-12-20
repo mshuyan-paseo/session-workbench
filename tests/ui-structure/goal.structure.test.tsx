@@ -9,6 +9,7 @@
  */
 import { act } from "react-test-renderer";
 import { createElement as h } from "react";
+import { Platform } from "react-native";
 import { beforeEach, expect, test, vi } from "vitest";
 
 import {
@@ -225,6 +226,8 @@ test("GoalPanel 编辑：原地多行输入 + 通知开关默认开启；保存�
   await pressByLabel(renderer, "编辑会话目标");
   const tree = renderer.toJSON();
   assertNoNestedButtons(tree);
+  // 派单 86：编辑态不再渲染「编辑会话目标」内部标题（宿主弹层已有「会话目标」标题）。
+  expect(textsOf(tree).join(" ")).not.toContain("编辑会话目标");
   const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
   expect(input.props.multiline).toBe(true);
   expect(input.props.value).toBe("完成统一会话工作台的全部实测验证");
@@ -285,13 +288,13 @@ test("派单79批注：编辑态空白/纯空白输入禁用「保存目标」�
   await unmountStructure(renderer);
 });
 
-test("派单79批注：编辑改字后点「返回」不保存——原目标完整保留，无 update RPC", async () => {
+test("派单79批注：编辑改字后点「取消」不保存——原目标完整保留，无 update RPC", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
   await pressByLabel(renderer, "编辑会话目标");
   const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
   await act(async () => { input.props.onChangeText("不应保存的草稿"); });
-  await pressByLabel(renderer, "返回目标详情");
+  await pressByLabel(renderer, "取消编辑会话目标");
   const texts = textsOf(renderer.toJSON()).join(" ");
   expect(texts).toContain("完成统一会话工作台的全部实测验证");
   expect(texts).not.toContain("不应保存的草稿");
@@ -374,7 +377,7 @@ test("GoalPanel 结构卫生：查看/编辑/确认清除 × wide/compact 全状
     assertNoNestedButtons(view.toJSON());
     await pressByLabel(view, "编辑会话目标");
     assertNoNestedButtons(view.toJSON());
-    await pressByLabel(view, "返回目标详情");
+    await pressByLabel(view, "取消编辑会话目标");
     await pressByLabel(view, "清除会话目标");
     assertNoNestedButtons(view.toJSON());
     await unmountStructure(view);
@@ -484,7 +487,8 @@ test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §
   // 面板：先渲染甲（进入编辑态），再渲染乙必须回到乙的查看态，不残留甲的文本/编辑态。
   const panelA = await renderStructure(h(GoalPanel, panelProps({ agentId: "agent-a" })));
   await pressByLabel(panelA, "编辑会话目标");
-  expect(textsOf(panelA.toJSON()).join(" ")).toContain("编辑会话目标");
+  // 派单 86：编辑态以 TextInput 存在判定（「编辑会话目标」内部标题已移除）。
+  expect(panelA.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(1);
   await unmountStructure(panelA);
   const panelB = await renderStructure(h(GoalPanel, panelProps({ agentId: "agent-b" })));
   const textsB = textsOf(panelB.toJSON()).join(" ");
@@ -787,47 +791,80 @@ test("派单79：面板仅 3 个正交按钮（编辑/暂停·继续/清除）�
   expect(goalControlInputSchema.safeParse({ agentId: "agent-a", action: "complete" }).success).toBe(true);
 });
 
-test("派单79：编辑态 ScrollView 持续挂载——输入区在 ScrollView 内、返回/保存固定底部同行，TextInput 有界（minHeight 88/maxHeight 150）", async () => {
+test("派单86：编辑态三段骨架原地切换——保存/取消/保存后通知严格位于 ScrollView 之前、底部元信息位于 ScrollView 之后、TextInput 在 ScrollView 内（原生 scrollEnabled=false 无硬 maxHeight / web flex:1 minHeight 160），无内部标题", async () => {
   setGoalSnapshot("agent-a", goalDoc());
+  const insideScroll = (n: any) => { let p = n.parent; while (p) { if (p.type === "ScrollView") return true; p = p.parent; } return false; };
+  // ---- 桌面 web 分支 ----
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
   await pressByLabel(renderer, "编辑会话目标");
-  // 派单 79：编辑态包含 ScrollView（进入编辑不卸载，宿主底抽屉 hasScrollView 不翻转，根治白屏）。
+  const tree = renderer.toJSON() as JsonNode;
+  assertNoNestedButtons(tree);
+  const flat = flattenTree(tree);
+  // 无「编辑会话目标」内部标题；状态/进度行仍在。
+  expect(textsOf(tree).join(" ")).not.toContain("编辑会话目标");
+  expect(textsOf(tree).join(" ")).toContain("已续跑 2/30");
+  // 唯一 ScrollView，flex:1/minHeight:0，keyboardShouldPersistTaps=handled，testID=goal-panel-scroll。
   expect(renderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
-  // 派单 83：编辑态 ScrollView 同样 flex:1/minHeight:0（弹性滚动器，软键盘弹出可滚动触达）。
-  const editScroll = renderer.root.findAll((n: any) => n.type === "ScrollView")[0]!;
-  expect(editScroll.props.style.flex).toBe(1);
-  expect(editScroll.props.style.minHeight).toBe(0);
-  expect(editScroll.props.keyboardShouldPersistTaps).toBe("handled");
+  const scrollIndex = flat.findIndex((n) => n.type === "ScrollView");
+  expect(scrollIndex).toBeGreaterThan(0);
+  const scroll = flat[scrollIndex];
+  expect(scroll.props.style.flex).toBe(1);
+  expect(scroll.props.style.minHeight).toBe(0);
+  expect(scroll.props.keyboardShouldPersistTaps).toBe("handled");
+  expect(scroll.props.testID).toBe("goal-panel-scroll");
+  // web 编辑态 contentContainerStyle flexGrow:1（填满 440px 中间区）。
+  expect(scroll.props.contentContainerStyle.flexGrow).toBe(1);
+  // 顶部固定区 testID=goal-panel-header，严格位于 ScrollView 之前。
+  const headerIndex = flat.findIndex((n) => n.props?.testID === "goal-panel-header");
+  expect(headerIndex).toBeGreaterThanOrEqual(0);
+  expect(headerIndex).toBeLessThan(scrollIndex);
+  // 保存/取消/保存后通知严格位于 ScrollView 之前（同一排按钮槽原地切换）。
+  for (const label of ["保存会话目标", "取消编辑会话目标", "保存后立即通知会话按新目标执行"]) {
+    const idx = flat.findIndex((n) => n.props?.accessibilityLabel === label);
+    expect(idx, `缺少按钮：${label}`).toBeGreaterThanOrEqual(0);
+    expect(idx, `${label} 必须位于 ScrollView 之前`).toBeLessThan(scrollIndex);
+    expect(insideScroll(renderer.root.findAll((n: any) => n.props?.accessibilityLabel === label)[0]!)).toBe(false);
+  }
+  // 通知开关 switch 角色，默认开启。
+  const toggle = flat.find((n) => n.props?.accessibilityRole === "switch");
+  expect(toggle?.props.accessibilityState.checked).toBe(true);
+  // 底部元信息行 testID=goal-panel-meta，严格位于 ScrollView 之后。
+  const metaIndex = flat.findIndex((n) => n.props?.testID === "goal-panel-meta");
+  expect(metaIndex).toBeGreaterThan(scrollIndex);
+  // TextInput 在 ScrollView 内；web 分支 flex:1/minHeight:160，无硬 maxHeight、无 scrollEnabled=false。
   const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
-  expect(input.props.style.minHeight).toBe(88);
-  expect(input.props.style.maxHeight).toBe(150);
-  // 返回与保存同一行（同一父 View），440px 内完整可见。
-  const back = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "返回目标详情")[0]!;
-  const save = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "保存会话目标")[0]!;
-  expect(back).toBeTruthy();
-  expect(save).toBeTruthy();
-  // 取最近宿主 View 祖先比较（返回按钮经 ActionButton 复合组件渲染，直接 parent 是组件实例）。
-  const rowOf = (n: any) => { let p = n.parent; while (p && p.type !== "View") p = p.parent; return p; };
-  expect(rowOf(back)).toBe(rowOf(save));
-  // 输入区在 ScrollView 内（软键盘弹出可滚动）；返回/保存在 ScrollView 之外固定底部。
-  const insideScroll = (n: any) => { let p = n.parent; while (p) { if (p.type === "ScrollView") return true; p = p.parent; } return false; };
   expect(insideScroll(input)).toBe(true);
-  expect(insideScroll(back)).toBe(false);
-  expect(insideScroll(save)).toBe(false);
-  assertNoNestedButtons(renderer.toJSON());
-  await pressByLabel(renderer, "返回目标详情");
+  expect(input.props.style.flex).toBe(1);
+  expect(input.props.style.minHeight).toBe(160);
+  expect(input.props.style.maxHeight).toBeUndefined();
+  expect(input.props.scrollEnabled).toBeUndefined();
+  // 取消返回查看态：TextInput 卸载，ScrollView 仍挂载（零卸载/零重挂载）。
+  await pressByLabel(renderer, "取消编辑会话目标");
   expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(0);
-  // 返回查看态后正文 ScrollView 仍挂载（查看/编辑全程 hasScrollView 恒 true）。
   expect(renderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
   await unmountStructure(renderer);
-  // compact：maxHeight 180。
-  const compactRenderer = await renderStructure(h(GoalPanel, panelProps({ layout: compact })));
-  await pressByLabel(compactRenderer, "编辑会话目标");
-  const compactInput = compactRenderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
-  expect(compactInput.props.style.minHeight).toBe(88);
-  expect(compactInput.props.style.maxHeight).toBe(180);
-  expect(compactRenderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
-  await unmountStructure(compactRenderer);
+  // ---- 移动原生分支（Platform.OS !== web）----
+  const prevOS = Platform.OS;
+  (Platform as any).OS = "ios";
+  try {
+    const compactRenderer = await renderStructure(h(GoalPanel, panelProps({ layout: compact })));
+    await pressByLabel(compactRenderer, "编辑会话目标");
+    const compactInput = compactRenderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+    // 原生端 scrollEnabled={false}、minHeight 120、无硬 maxHeight、无 flex:1（按内容自然撑高，滚动交由外层 ScrollView）。
+    expect(compactInput.props.scrollEnabled).toBe(false);
+    expect(compactInput.props.style.minHeight).toBe(120);
+    expect(compactInput.props.style.maxHeight).toBeUndefined();
+    expect(compactInput.props.style.flex).toBeUndefined();
+    expect(insideScroll(compactInput)).toBe(true);
+    expect(compactRenderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
+    // 铁律：原生端 contentContainerStyle 绝不设 flexGrow:1（防短目标误拉满 80% 屏高）。
+    const compactScroll = compactRenderer.root.findAll((n: any) => n.type === "ScrollView")[0]!;
+    expect(compactScroll.props.contentContainerStyle?.flexGrow).toBeUndefined();
+    expect(textsOf(compactRenderer.toJSON()).join(" ")).not.toContain("编辑会话目标");
+    await unmountStructure(compactRenderer);
+  } finally {
+    (Platform as any).OS = prevOS;
+  }
 });
 
 test("派单74：goalPillLabel paused 态含已暂停（即使实时 running）", async () => {
