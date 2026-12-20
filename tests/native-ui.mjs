@@ -962,8 +962,15 @@ try {
     await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('原生夹具修改后的目标');
     await goalPress('保存会话目标').click();
     await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '原生夹具修改后的目标'));
-    // 派单 89-B：替身 update 历史忠实写新正文后正文与历史同含新文本；exact 精确匹配正文（语义不变、定位更严）。
+    // 派单 89-B：exact 精确匹配正文 span（语义不变、定位更严）。
+    // 派单 91：修订历史不再渲染——新正文恰出现一次；保存写入的 history 绝不渲染，metadata history 忠实递增。
     await goalPanelLoc().getByText('原生夹具修改后的目标', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await goalPanelLoc().getByText('原生夹具修改后的目标', { exact: true }).count(), 1, 'new body renders exactly once (no history duplicate)');
+    const docAfterFirst = await goalSheet.page.evaluate(() => window.nativeGoalDoc('a1'));
+    assert.equal(docAfterFirst.history.length, 1, 'metadata history must faithfully grow');
+    assert.equal(docAfterFirst.history.at(-1).text, '原生夹具修改后的目标');
+    const textAfterFirst = await goalPanelLoc().textContent();
+    assert.ok(!textAfterFirst.includes('修订历史') && !textAfterFirst.includes('用户手动编辑目标'), 'saved history must never render in the panel');
     assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     assert.equal((await sheetState()).hasScrollView, true);
     assertNoStaticCollapse(await rootLayout());
@@ -978,6 +985,13 @@ try {
     await goalPress('保存会话目标').click();
     await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '关闭通知后的目标' && c.notify === false));
     await goalPanelLoc().getByText('关闭通知后的目标', { exact: true }).waitFor({ state: 'visible' });
+    // 派单 91：第二次保存后上一条正文已仅存于 history——面板绝不渲染；metadata history 递增至 2。
+    const docAfterSecond = await goalSheet.page.evaluate(() => window.nativeGoalDoc('a1'));
+    assert.equal(docAfterSecond.history.length, 2, 'metadata history must faithfully grow');
+    assert.equal(docAfterSecond.history.at(-1).text, '关闭通知后的目标');
+    const textAfterSecond = await goalPanelLoc().textContent();
+    assert.ok(!textAfterSecond.includes('原生夹具修改后的目标'), 'the previous body living only in history must not render');
+    assert.ok(!textAfterSecond.includes('修订历史') && !textAfterSecond.includes('用户手动编辑目标'), 'history block must never render');
     // 派单 86 ④：退出编辑态同样零卸载/零重挂载 ScrollView。
     const m2 = await goalSheet.page.evaluate(() => window.__sheetMetrics());
     assert.equal(m2.scrollMountCount, 1, 'ScrollView still mounted once after exiting edit: ' + JSON.stringify(m2));
@@ -1101,17 +1115,19 @@ try {
     assertNoStaticCollapse(await rootLayout());
   });
   // ---- 派单 83：移动端底抽屉滚到底部根治（先红后绿）----
-  // 8000 字长目标 + AI 来源 + 3 条修订历史，末条历史携带底部哨兵；忠实双态测高下必须可滚到底。
-  const LONG_GOAL_TEXT = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000);
+  // 派单 91（R30）：8000 字长目标正文末尾携带底部哨兵（总长仍恰好 8000 字）；metadata 仍种入
+  // AI 来源 + 3 条修订历史，但面板/滚动区必须零渲染来源/理由/历史；忠实双态测高下必须可滚到底。
   const SENTINEL = '【底部终点校验标记-END】';
+  const LONG_GOAL_TEXT = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000 - SENTINEL.length) + SENTINEL;
   const LONG_GOAL_PATCH = {
     origin: 'ai', rationale: '用户要求持续运营本会话',
     history: [
       { source: 'user', changeNote: '第一次修订', text: '历史目标一', at: 1 },
       { source: 'ai', changeNote: '第二次修订', text: '历史目标二', at: 2 },
-      { source: 'user', changeNote: '', text: SENTINEL, at: 3 },
+      { source: 'user', changeNote: '第三次修订', text: '历史目标三', at: 3 },
     ],
   };
+  const GOAL_FORBIDDEN_TEXTS = ['AI 根据你的消息启动', '用户要求持续运营本会话', '修订历史', '第一次修订', '第二次修订', '第三次修订', '历史目标一', '历史目标二', '历史目标三'];
   const metricsOf = page => page.evaluate(() => window.__sheetMetrics());
   const scrollOf = (page, panelSel) => page.evaluate(sel => {
     const el = document.querySelector(sel + ' [data-scrollview="true"]');
@@ -1151,11 +1167,38 @@ try {
     const v = await withinSheet(page, handle);
     assert.ok(v.height > 0 && v.top >= v.sheetTop - 1 && v.bottom <= v.sheetBottom + 1, what + ' must be fully inside the visible sheet: ' + JSON.stringify(v));
   };
-  // 长目标滚到底部全量断言：intrinsic=false / 可滚余量>50 / 实际滚到底 / 底部哨兵落在可见抽屉内。
+  // 派单 91：哨兵在正文末尾——正文是单个 Text/span，用 DOM Range 量取正文末尾哨兵字形矩形，
+  // 必须严格落在可见抽屉内（整段 span 矩形远超抽屉，不能直接量元素）。
+  const assertBodyTailSentinelInsideSheet = async (page, panelSel) => {
+    const v = await page.evaluate(({ sel, tail }) => {
+      const scroll = document.querySelector(sel + ' [data-scrollview="true"]');
+      const sheet = document.querySelector('[data-bottom-sheet="true"]');
+      if (!scroll || !sheet) return { ok: false, reason: 'scroll/sheet missing' };
+      const walker = document.createTreeWalker(scroll, NodeFilter.SHOW_TEXT);
+      let node = null;
+      for (let n; n = walker.nextNode();) { if (n.data.includes(tail)) node = n; }
+      if (!node) return { ok: false, reason: 'sentinel text node missing in scroll body' };
+      const start = node.data.lastIndexOf(tail);
+      const range = document.createRange();
+      range.setStart(node, start); range.setEnd(node, start + tail.length);
+      const r = range.getBoundingClientRect(); const s = sheet.getBoundingClientRect();
+      return { ok: r.height > 0 && r.top >= s.top - 1 && r.bottom <= s.bottom + 1, top: r.top, bottom: r.bottom, height: r.height, sheetTop: s.top, sheetBottom: s.bottom };
+    }, { sel: panelSel, tail: SENTINEL });
+    assert.ok(v.ok, 'body-tail sentinel must be fully inside the visible sheet: ' + JSON.stringify(v));
+  };
+  // 长目标滚到底部全量断言：intrinsic=false / 可滚余量>50 / 实际滚到底 / 正文末尾哨兵落在可见抽屉内；
+  // 派单 91：整个面板与滚动区零渲染来源/理由/修订历史/历史条目，滚动区正文恰为长目标全文。
   const assertLongGoalScrollsToBottom = async (page, panelSel) => {
     await page.waitForFunction(() => window.__sheetMetrics().hasScrollView === true);
     await page.waitForTimeout(150);
     await assertSheetInvariants(page, panelSel);
+    const panelText = await page.locator(panelSel).textContent();
+    const scrollText = await page.evaluate(sel => document.querySelector(sel + ' [data-scrollview="true"]').textContent, panelSel);
+    for (const forbidden of GOAL_FORBIDDEN_TEXTS) {
+      assert.ok(!panelText.includes(forbidden), `goal panel must not render: ${forbidden}`);
+      assert.ok(!scrollText.includes(forbidden), `goal scroll must not render: ${forbidden}`);
+    }
+    assert.equal(scrollText, LONG_GOAL_TEXT, 'scroll body must be exactly the long goal.text (sentinel at tail)');
     const before = await scrollOf(page, panelSel);
     assert.ok(before && before.scrollHeight > before.clientHeight + 50, 'long goal must overflow the viewport by >50px: ' + JSON.stringify(before));
     await page.evaluate(sel => { const el = document.querySelector(sel + ' [data-scrollview="true"]'); el.scrollTop = el.scrollHeight; }, panelSel);
@@ -1163,7 +1206,7 @@ try {
     const after = await scrollOf(page, panelSel);
     assert.ok(after.scrollTop > 0, 'must actually scroll down (scrollTop>0): ' + JSON.stringify(after));
     assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
-    await assertInsideSheet(page, page.getByText(SENTINEL), 'bottom sentinel');
+    await assertBodyTailSentinelInsideSheet(page, panelSel);
   };
   const assertGoalPinned = async page => {
     for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
@@ -1171,7 +1214,7 @@ try {
     }
     await assertInsideSheet(page, goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }), 'bottom meta row');
   };
-  await check('派单83 N13: 8000 字长目标直接打开——双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见，编辑元素像素可见', async () => {
+  await check('派单83 N13: 8000 字长目标直接打开——双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见，编辑元素像素可见（派单91：哨兵在正文末尾、来源/历史零渲染）', async () => {
     await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
     await assertLongGoalScrollsToBottom(goalSheet.page, '[data-testid="session-goal-panel"]');
@@ -1207,7 +1250,7 @@ try {
     await goalPress('取消编辑会话目标').click();
     assert.deepEqual(goalSheet.errors, []);
   });
-  await check('派单83 N14: 长目标四条路径（短目标更新变长 / !goal 加载态过渡 / 编辑态返回查看态 / 直接打开）均可滚到底部哨兵可见', async () => {
+  await check('派单83 N14: 长目标四条路径（短目标更新变长 / !goal 加载态过渡 / 编辑态返回查看态 / 直接打开）均可滚到底部哨兵可见（派单91：哨兵在正文末尾、来源/历史零渲染）', async () => {
     const panelSel = '[data-testid="session-goal-panel"]';
     // 路径 1：50 字短目标动态贴合（resolvedHeight<640），再更新为 8000 字长目标——ScrollView 不重挂，锁存绝不发生。
     await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);

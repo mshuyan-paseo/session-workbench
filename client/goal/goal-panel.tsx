@@ -232,7 +232,7 @@ export function GoalEditor({ agentId, theme, layout, goal, bounded = false, onBa
 }
 
 /** 胶囊弹层（派单 79 / 83 / 86）：顶部固定操作区（状态/进度 + 编辑/暂停·继续/清除三正交按钮 + 错误位 + 分隔线）
- * → 中间可滚动正文（目标全文/AI 来源/修订历史）→ 底部紧凑元信息行。
+ * → 中间可滚动正文（派单 91：仅目标全文；AI 来源/理由与修订历史仅服务端 metadata 留痕，不在面板展示）→ 底部紧凑元信息行。
  * 外层双态（Paseo v0.22.1 官方画布弹层契约）：有 goal 挂载 ScrollView 时 flex: 1 / minHeight: 0（弹性可滚到底）；
  * !goal 无 ScrollView 时 flexShrink: 1 / minHeight: 0（无 flex: 1，静态自动测高绝不 Yoga 塌陷）。 */
 export function GoalPanel({ agentId, theme, layout, close, store }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null }) {
@@ -449,26 +449,11 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
                 }}
               />
             ) : (
-              <>
-                <Text style={{ fontSize: base, color: c.foreground }}>{goal.text}</Text>
-                {/* 目标来源（派单 63 返工 1 §A）：AI 自启时如实显示来源与判断理由；旧文档按 user 处理不显示。 */}
-                {(goal.origin ?? "user") === "ai" && (
-                  <Text style={{ fontSize: sm, color: c.foregroundMuted, marginTop: 8 }}>
-                    {goal.rationale ? `AI 根据你的消息启动 · 理由：${goal.rationale}` : "AI 根据你的消息启动"}
-                  </Text>
-                )}
-                {/* 修订历史（派单 63 返工 1 §B）：最近 20 条，来源 + 变更说明 + 当时全文。 */}
-                {!!goal.history?.length && (
-                  <View style={{ gap: 4, marginTop: 8 }}>
-                    <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`修订历史（最近 ${goal.history.length} 条）`}</Text>
-                    {goal.history.map((entry, index) => (
-                      <Text key={`${entry.at}:${index}`} style={{ fontSize: sm, color: c.foregroundMuted }}>
-                        {`${entry.source === "ai" ? "AI" : "用户"} · ${entry.changeNote || "无变更说明"}\n${entry.text}`}
-                      </Text>
-                    ))}
-                  </View>
-                )}
-              </>
+              /* 派单 91（R30，2026-12-20 用户明确精简）：查看态滚动区仅承载目标正文 goal.text。
+                 AI 来源（origin/rationale）与修订历史（history，最近 20 条）仍由服务端完整记录于
+                 agent.metadata["session-workbench-goal"] 供审计，胶囊「AI 根据你的消息启动」提示保留；
+                 面板不再渲染来源/理由/修订历史块。 */
+              <Text style={{ fontSize: base, color: c.foreground }}>{goal.text}</Text>
             )}
           </ScrollView>
           {/* 底部固定元信息行（派单 86：查看/确认清除/编辑三态全部原位保留不动）：状态 · Provider · 模型。 */}

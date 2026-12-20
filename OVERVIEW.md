@@ -6,21 +6,21 @@
 
 ## 会话目标胶囊
 
-会话处于目标模式时，输入框上方显示极简「目标 · 摘要」胶囊（图标 Target，单行截断，含执行状态：运行中/等待子任务/接力中/已暂停/未运行）。点开面板为「顶部固定操作区 → 中间可滚动正文 → 底部元信息行」三段结构（派单 79 对齐 Codex 四正交操作 set/pause/resume/clear）：顶部操作区承载执行状态与续跑进度（如「已续跑 2/30」）及编辑/暂停·继续/清除三正交按钮，永不被长目标顶出宿主弹层 440px 裁切边界；中间滚动区展示目标全文、AI 自启来源与理由、最近 20 条修订历史；底部单行展示状态 · Provider · 模型。面板外层容器 `flexShrink: 1, minHeight: 0`（绝不使用 `flex: 1`），正文滚动区 `flexGrow: 0, flexShrink: 1` 由宿主 440px / 底抽屉 80% 屏高统一约束——移动端底抽屉静态自动测高（无确定高度）下任何状态（含读取中/错误态）都绝不塌陷白屏。
+会话处于目标模式时，输入框上方显示极简「目标 · 摘要」胶囊（图标 Target，单行截断，含执行状态：运行中/等待子任务/接力中/已暂停/未运行）。点开面板为「顶部固定操作区 → 中间可滚动正文 → 底部元信息行」三段结构（派单 79 对齐 Codex 四正交操作 set/pause/resume/clear）：顶部操作区承载执行状态与续跑进度（如「已续跑 2/30」）及编辑/暂停·继续/清除三正交按钮，永不被长目标顶出宿主弹层 440px 裁切边界；中间滚动区仅展示目标全文（派单 91：AI 自启来源与理由、修订历史仅服务端留痕供审计，不在面板展示）；底部单行展示状态 · Provider · 模型。面板外层容器 `flexShrink: 1, minHeight: 0`（绝不使用 `flex: 1`），正文滚动区 `flexGrow: 0, flexShrink: 1` 由宿主 440px / 底抽屉 80% 屏高统一约束——移动端底抽屉静态自动测高（无确定高度）下任何状态（含读取中/错误态）都绝不塌陷白屏。
 
 - 编辑目标：固定标题「编辑会话目标」→ 滚动区包裹多行输入与通知开关 → 底部固定「返回 / 保存目标」按钮行；进入编辑不卸载滚动区（宿主底抽屉测高模式不切换，根治点击「编辑」白屏），手机弹软键盘时输入区可滚动、底部按钮永远触达。「保存后立即通知会话按新目标执行」开关默认开启；保存经串行事务写入 `agent.metadata["session-workbench-goal"]`（revision+1），开启通知时服务端经官方 `send` 发送权威目标变更消息（唯一 messageId，steer）。
 - 暂停/继续（派单 74）：互斥主控按钮——运行中显示「暂停」，已暂停或未运行显示「继续」。暂停仅对生效目标有效，写入 `stalled/user_paused` 执行记录并取消全部待发续跑；会话运行中同步发送暂停通知（告知 AI 当前回合收尾即停、不再自动续跑）。暂停期间回合结束、普通聊天、插件重启扫描、宿主状态事件、切换 Provider 或重开会话都绝不覆写暂停态、绝不自动续跑；只有显式「继续」（面板按钮、`/goal resume`）解除暂停并立即续跑。胶囊与面板即使在该回合还在收尾时也立即如实显示「已暂停」。
 - 完成目标（派单 79 精简）：面板不再提供「完成」按钮——它与「清除」（原「删除」）功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），且 Codex 目标命令只有 set/pause/resume/clear 四个正交操作、没有单独的「完成」命令（Paseo 0.22.1 安装包源码核实）。目标完成由 AI 经 `session_goal_complete` 工具（含未闭需求守卫）或回复中的 `<!-- GOAL_COMPLETE -->` 标记触发；服务端 `complete` RPC 动作保留向后兼容（运行中同步发结束通知，发送失败按「目标已标记完成，但结束通知发送失败」明确报错）。
 - 清除目标（派单 79 批注 2 改名，对齐 Codex clear）：危险按钮 + 原地二次确认（「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」，确认按钮「确认清除」/取消「取消清除」）；确认后彻底退出目标模式并取消待发续跑；若会话正在运行，同步发送退出指令（告知 AI 用户已清除目标，若处于 Antigravity `/goal` 循环立即停止并输出 `<!-- GOAL_CANCELLED -->`）。服务端 RPC `action: "delete"` 与历史文档 `status: "deleted"` 保持不变，协议与旧数据向后兼容。
 - 清除/完成/取消/归档后胶囊立即隐藏；失败在面板内展示脱敏错误，绝不吞错。
-- 目标由 AI 自启时（`origin: "ai"`），胶囊清楚标出「AI 根据你的消息启动」，面板显示 AI 的一句话判断理由（rationale）与修订历史（最近 20 条，含来源 AI/用户与变更说明）；用户设置与旧文档不显示来源行。
+- 目标由 AI 自启时（`origin: "ai"`），胶囊清楚标出「AI 根据你的消息启动」；服务端完整持久化 `origin/rationale/triggerMessageId` 与修订历史（最近 20 条，含来源 AI/用户与变更说明）供审计，目标面板滚动区不再展示来源与理由、修订历史（派单 91，2026-12-20 用户明确精简）；用户设置与旧文档胶囊不标 AI 来源。
 
 目标模式入口（派单 67 单一权威架构，派单 74 对齐 Codex 四子命令）：`/goal` 由客户端斜杠命令 `addSlashCommand("goal")` 在消息发出前全权拦截接管——`/goal <目标内容>` 设置（默认立即通知会话执行）、`/goal pause` 暂停、`/goal resume` 恢复生效目标（含解除手动暂停）、`/goal clear` 或 `/goal cancel` 清除退出、留空打开设置面板；宿主优先级为内置客户端命令 > 插件命令 > Provider 原生命令，底层执行器（Claude/Antigravity/Codex/OMP）的原生目标循环不再劫持。服务端 turn.before/turn.after 的 /goal 识别保留为 CLI（paseo send）与插件离线时的兜底（pause/resume 同语义）。Command Center「设置会话目标」与面板编辑为辅助快捷入口，适用于所有 Provider；AI 自启——AI 理解用户希望以目标模式持续执行时可调用 `session_goal_start`（见下）。新建目标同样透传界面默认勾选的「保存后立即通知会话按新目标执行」开关：勾选时新建发送启动通知、替换已有生效目标发送变更通知（唯一 messageId），关闭则仅保存胶囊；通知发送失败按「目标已保存，但通知发送失败」明确报错。
 
 AI 自启（`session_goal_start(text, rationale)`）：交互式根会话始终注入该工具与简短提示。意图由 AI 判断——不论用户以什么形式表达，AI 充分理解后把目标整理成最合适的正文 `text`（1–8000 字，建议含目标、成功标准、关键约束，不是用户原话摘抄），并用 `rationale`（必填 ≤500 字）一句话说明判断依据供审计。插件用程序守三条确定性边界：只允许交互式根会话（子会话/后台一律拒绝）；已有生效目标时拒绝并提示改用 `session_goal_update`；本回合必须由真实用户消息触发——最新入站消息须是非本插件前缀的 `user_message`，插件自己的续跑/接力消息、其他会话的消息/通知、定时任务触发的回合一律拒绝（宿主 0.22.0 把通知/其他会话消息/定时任务投影为 tool_call 而非 user_message，判定依据经宿主源码与真实时间线样本核实）。任何一条不过或读取失败都返回直白中文拒绝原因且不写入任何数据。通过后沿用 set 事务新建目标（revision 递增），记录 `origin: "ai"`、rationale 与触发消息标识 triggerMessageId；不发送 set 通知（AI 正处回合中），回合结束后由统一 reconcile 照常接管续跑。
 启动成功返回会同步告知退出契约（派单 73-A）：后续如需调整可调 `session_goal_update`，全部完成并经实测验证后调 `session_goal_complete` 或输出 `<!-- GOAL_COMPLETE -->` 退出目标模式。
 
-AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会话始终注入（派单 73-A）、只允许根会话调用；无生效目标时调用确定性拒绝且不写数据。用户提出新要求或补充、AI 在执行中发现关键补充时，AI 把最新完整目标重新整理后覆写（不是追加碎片），changeNote 说明本次变更；每次更新 revision+1 并写入修订历史（最近 20 条，来源 AI/用户，面板可查看）。AI 更新绝不向本会话发送目标变更消息（避免自激循环）；用户在面板手动编辑仍按原逻辑默认发送变更通知。提示词约束：不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。
+AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会话始终注入（派单 73-A）、只允许根会话调用；无生效目标时调用确定性拒绝且不写数据。用户提出新要求或补充、AI 在执行中发现关键补充时，AI 把最新完整目标重新整理后覆写（不是追加碎片），changeNote 说明本次变更；每次更新 revision+1 并写入修订历史（最近 20 条，来源 AI/用户，服务端留痕供审计；派单 91 起面板不再展示）。AI 更新绝不向本会话发送目标变更消息（避免自激循环）；用户在面板手动编辑仍按原逻辑默认发送变更通知。提示词约束：不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。
 
 跨 Provider 持续执行：目标持久化在代理 metadata，切换 Provider 或模型后只要目标仍 active 就继续目标模式。每次打开交互根会话无论是否已有生效目标，始终注入全部 4 个目标工具 `session_goal_start` / `session_goal_update` / `session_goal_complete` / `session_goal_cancel` 与简短提示（派单 73-A：真实宿主仅在进程打开时触发一次 open.before，中途经 /goal、面板、Command Center 或 AI 自启激活的目标也能在同一工具实例上更新/关闭；无生效目标时后三者调用确定性拒绝、零写入，绝不覆盖历史文档）；目标生效时另注入权威规则（胶囊最新目标全文为唯一权威，高于任何历史或 Stop hook 旧文本；未全部实测验证完成前不提前停止；等待子会话/后台工作正常挂起不误判完成）。启动/变更/接力/续跑四条结构化消息全部自包含退出契约（完成/更新/取消的工具与标记），不依赖系统提示注入时机。真实 Provider 切换后短延迟（默认 1500ms）检查会话空闲且无等待工作即接力续跑；回合完成（仅 completed，绝不在用户 Stop 的 canceled 或 failed 时）后通用续跑——派单 67 单轨：任何 Provider（含 antigravity）均由引擎统一接管，废弃原生宽限让出特判，原子递增续跑计数，达到上限（默认 30）自动停止。关闭目标（清除/完成/取消）即清空执行态 loop；resume 仅恢复生效目标，已清除（deleted）/已完成/已取消的历史目标绝不复活。等待判定以真实宿主契约为准：`snapshot.waitingOn/localWaitingOn`（等待远程/本机子会话回调时 status 仍 idle、本机列表查不到远程子会话，waitingOn 才是权威）与 `backgroundWork.count`、labels 子会话列表三重检查，任一有等待即不催促。AI 回复输出 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 自动关闭目标；标记检测先剥离围栏代码块、缩进代码与行内代码，AI 在解释规则或代码示例中引用标记不会误关闭正在进行的目标。所有续跑消息携带唯一 messageId（agentId+action+定长 ref+随机后缀；续跑 ref=revision+续跑序号+turnId sha256 前 8 位短哈希，真实 ACP 回环把上一条 messageId 包装为下一轮 turnId 时绝不递归嵌套膨胀），绝不触发宿主判重冲突；后台 Promise 统一捕获脱敏记录，零 unhandledRejection。
 
@@ -74,6 +74,12 @@ node scripts/check-host-compile.mjs . --managed-install
 ## 版本说明 / Version notes
 
 ### Unreleased
+
+派单 91（R30，用户明确精简目标面板查看态；基线 dev `44facc4` / v0.1.10，仅推 dev 不发版）：
+
+- 目标面板滚动区（查看态）仅展示目标正文 `goal.text`，移除「目标来源（AI 根据你的消息启动 · 理由）」与「修订历史（最近 N 条）」渲染块；服务端持久化契约零改动，`agent.metadata["session-workbench-goal"]` 仍完整记录 `origin/rationale/triggerMessageId/history`（最近 20 条）供审计，胶囊「AI 根据你的消息启动」提示保留，顶部固定区/原地编辑态/底部元信息/双态测高契约原位不动。
+- 测试先红后绿：REQ-18/REQ-20 结构测试改为反向锁定（origin ai + rationale + 多条 history 齐全时滚动区仅 goal.text，整个面板零渲染来源/理由/修订历史/changeNote/历史正文）；browser G8 / native N13/N14 底部哨兵移至 8000 字正文末尾（DOM Range 量取哨兵字形矩形，滚到底严格落在可见边界内），G4/N2 增补保存后新正文恰现一次、仅存于 history 的旧正文零渲染、metadata history 忠实递增断言（G14/G15/R6、N17/N18/N19 替身契约回归不变）。旧 44facc4 未改 goal-panel.tsx 上红基线实测在案（结构 2 红、browser G4 红、native N2 红）。
+- 全套门禁全绿：typecheck 0 错、单测 300/300、vitest 196/196、UI 结构 70/70、verify:ui 5 连跑 0 失败（browser 52 / native 33）、build:check、check-host-compile --managed-install、check-requirements/check-docs/check-log-sanitize 全 PASS；`git diff 44facc4 -- server/ shared/ index.server.ts` 为空。证据见 `artifacts/goal-zero/fix-91/`。
 
 派单 89-B（R3-G4-01 根治，仅测试替身与文档，零生产运行时代码改动；基线 dev `2c153ca` / v0.1.10，仅推 dev 不发版）：
 

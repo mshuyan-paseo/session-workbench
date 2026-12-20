@@ -554,31 +554,53 @@ test("返工1 §2：store 更新经 useSyncExternalStore 触发重渲染（等�
 });
 
 // ---------------------------------------------------------------------------
-// REQ-18/REQ-20：目标来源（AI 启动）与修订历史显示
+// REQ-18/REQ-20（派单 91 反向锁定，2026-12-20 用户明确精简）：来源与修订历史仅服务端
+// metadata 留痕供审计，目标面板滚动区仅展示 goal.text；胶囊「AI 根据你的消息启动」提示保留
+//（下方 GoalPill 胶囊测试原样不动）。
 // ---------------------------------------------------------------------------
 
-test("GoalPanel 来源显示：origin ai 显示 AI 根据你的消息启动与 rationale；user/旧文档不显示（REQ-18）", async () => {
-  setGoalSnapshot("agent-a", goalDoc({ origin: "ai", rationale: "用户要求持续做到全部验证通过" }));
+test("GoalPanel 来源精简（派单91）：origin ai + rationale + history 齐全时滚动区仅展示 goal.text，整个面板绝不渲染来源/理由（REQ-18）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({
+    origin: "ai",
+    rationale: "用户要求持续做到全部验证通过",
+    history: [
+      { text: "历史目标一", changeNote: "用户新增导出 PDF 要求", source: "user", at: 1 },
+      { text: "历史目标二", changeNote: "AI 补充实测验证步骤", source: "ai", at: 2 },
+    ],
+  }));
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
-  const texts = textsOf(renderer.toJSON()).join(" ");
-  expect(texts).toContain("AI 根据你的消息启动");
-  expect(texts).toContain("用户要求持续做到全部验证通过");
-  assertCleanStructure(renderer.toJSON());
-  assertNoNestedButtons(renderer.toJSON());
+  const tree = renderer.toJSON();
+  assertCleanStructure(tree);
+  assertNoNestedButtons(tree);
+  // 滚动区仅承载目标正文（2026-12-20 用户明确精简，派单 91）。
+  const scroll = flattenTree(tree).find((n) => n.type === "ScrollView")!;
+  expect(textsOf(scroll).join(" ")).toBe("完成统一会话工作台的全部实测验证");
+  // 反向锁定：整个 GoalPanel 绝不包含来源提示、rationale 原文、修订历史、changeNote 或任何历史 entry.text。
+  const texts = textsOf(tree).join(" ");
+  expect(texts).toContain("完成统一会话工作台的全部实测验证");
+  expect(texts).not.toContain("AI 根据你的消息启动");
+  expect(texts).not.toContain("用户要求持续做到全部验证通过");
+  expect(texts).not.toContain("修订历史");
+  expect(texts).not.toContain("用户新增导出 PDF 要求");
+  expect(texts).not.toContain("AI 补充实测验证步骤");
+  expect(texts).not.toContain("历史目标一");
+  expect(texts).not.toContain("历史目标二");
   await unmountStructure(renderer);
 
-  // origin user：不显示来源行。
+  // origin user 与旧文档（无 origin 字段）同样仅展示正文：来源行对所有文档一律不渲染。
   setGoalSnapshot("agent-a", goalDoc({ origin: "user" }));
-  const userRenderer = await renderStructure(h(GoalPanel, panelProps()));
-  expect(textsOf(userRenderer.toJSON()).join(" ")).not.toContain("AI 根据你的消息启动");
-  await unmountStructure(userRenderer);
-
-  // 旧文档（无 origin 字段）按 user 处理：不显示来源行。
+  const userView = await renderStructure(h(GoalPanel, panelProps()));
+  const userTexts = textsOf(userView.toJSON()).join(" ");
+  expect(userTexts).toContain("完成统一会话工作台的全部实测验证");
+  expect(userTexts).not.toContain("AI 根据你的消息启动");
+  await unmountStructure(userView);
   const legacy = goalDoc();
   delete (legacy as any).origin;
   setGoalSnapshot("agent-a", legacy);
   const legacyRenderer = await renderStructure(h(GoalPanel, panelProps()));
-  expect(textsOf(legacyRenderer.toJSON()).join(" ")).not.toContain("AI 根据你的消息启动");
+  const legacyTexts = textsOf(legacyRenderer.toJSON()).join(" ");
+  expect(legacyTexts).toContain("完成统一会话工作台的全部实测验证");
+  expect(legacyTexts).not.toContain("AI 根据你的消息启动");
   await unmountStructure(legacyRenderer);
 });
 
@@ -591,7 +613,7 @@ test("GoalPill 胶囊：origin ai 清楚标出 AI 根据你的消息启动，执
   expect(pill.label.startsWith("目标 · ")).toBe(true);
 });
 
-test("GoalPanel 修订历史：展示 changeNote 与来源（AI/用户），结构干净（REQ-20）", async () => {
+test("GoalPanel 修订历史精简（派单91）：多条 history 时面板绝不渲染修订历史/changeNote/历史正文，滚动区仅目标全文（REQ-20）", async () => {
   setGoalSnapshot("agent-a", goalDoc({
     origin: "ai",
     rationale: "用户要求持续执行",
@@ -601,14 +623,21 @@ test("GoalPanel 修订历史：展示 changeNote 与来源（AI/用户），结�
     ],
   }));
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
-  const texts = textsOf(renderer.toJSON()).join(" ");
-  expect(texts).toContain("修订历史");
-  expect(texts).toContain("用户新增导出 PDF 要求");
-  expect(texts).toContain("AI 补充实测验证步骤");
-  expect(texts).toContain("用户");
-  expect(texts).toContain("AI");
-  assertCleanStructure(renderer.toJSON());
-  assertNoNestedButtons(renderer.toJSON());
+  const tree = renderer.toJSON();
+  assertCleanStructure(tree);
+  assertNoNestedButtons(tree);
+  // 滚动区仅承载目标正文；修订历史仅服务端 metadata 留痕（最近 20 条供审计），面板零渲染。
+  const scroll = flattenTree(tree).find((n) => n.type === "ScrollView")!;
+  expect(textsOf(scroll).join(" ")).toBe("完成统一会话工作台的全部实测验证");
+  const texts = textsOf(tree).join(" ");
+  expect(texts).toContain("完成统一会话工作台的全部实测验证");
+  expect(texts).not.toContain("修订历史");
+  expect(texts).not.toContain("目标 v1");
+  expect(texts).not.toContain("目标 v2");
+  expect(texts).not.toContain("用户新增导出 PDF 要求");
+  expect(texts).not.toContain("AI 补充实测验证步骤");
+  expect(texts).not.toContain("AI 根据你的消息启动");
+  expect(texts).not.toContain("用户要求持续执行");
   await unmountStructure(renderer);
 });
 

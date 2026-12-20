@@ -643,17 +643,20 @@ try {
   // 壳体忠实 Paseo 0.22.1 AnchoredSurface（max-height 440 / overflow hidden）+ boundedContent
   // + MenuPage(rawPage)（flex-grow 1 / flex-shrink 1 / min-height 0）；RPC 替身写 metadata 后广播。
   const SHORT_GOAL = '短目标：面板渲染与交互验证。'.padEnd(50, '标'); // 恰好 50 字
-  const LONG_GOAL = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000); // 恰好 8000 字
-  // 派单 83：长目标底部哨兵 + AI 来源 + 3 条修订历史（末条历史携带哨兵，作为滚到底的可见性探针）。
+  // 派单 91（R30）：底部哨兵移至 8000 字 goal.text 正文末尾（总长仍恰好 8000 字）；
+  // metadata 仍种入 AI 来源 + 3 条修订历史，但面板滚动区必须零渲染来源/理由/修订历史。
   const SENTINEL = '【底部终点校验标记-END】';
+  const LONG_GOAL = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000 - SENTINEL.length) + SENTINEL; // 恰好 8000 字，末尾哨兵
   const LONG_GOAL_PATCH = {
     origin: 'ai', rationale: '用户要求持续运营本会话',
     history: [
       { source: 'user', changeNote: '第一次修订', text: '历史目标一', at: 1 },
       { source: 'ai', changeNote: '第二次修订', text: '历史目标二', at: 2 },
-      { source: 'user', changeNote: '', text: SENTINEL, at: 3 },
+      { source: 'user', changeNote: '第三次修订', text: '历史目标三', at: 3 },
     ],
   };
+  // 派单 91：面板/滚动区零渲染锁定清单（来源提示、rationale 原文、修订历史标题、changeNote、历史正文）。
+  const GOAL_FORBIDDEN_TEXTS = ['AI 根据你的消息启动', '用户要求持续运营本会话', '修订历史', '第一次修订', '第二次修订', '第三次修订', '历史目标一', '历史目标二', '历史目标三'];
   const GOAL_SHELL = '[data-testid="goal-shell"]';
   const REQ_SHELL = '[data-testid="requirement-shell"]';
   // 派单 83：滚动区实际滚到底 + 底部探针落在壳体可见边界内的通用断言。
@@ -666,15 +669,24 @@ try {
     const el = document.querySelector(sel + ' [data-scrollview="true"]');
     el.scrollTop = el.scrollHeight;
   }, panelSel);
-  async function assertSentinelInShell(locator, shellSelector) {
-    const handle = await locator.elementHandle();
-    assert.ok(handle, 'sentinel must exist');
-    const v = await page.evaluate(({ el, shellSel }) => {
+  // 派单 91：哨兵在 8000 字正文末尾——正文是单个 Text/span，整段矩形远超壳体，
+  // 必须用 DOM Range 精确量取正文末尾哨兵字形的矩形，滚到底后严格落在壳体可见边界内。
+  async function assertBodyTailSentinelInShell(panelSel, shellSelector, sentinel) {
+    const v = await page.evaluate(({ sel, shellSel, tail }) => {
+      const scroll = document.querySelector(sel + ' [data-scrollview="true"]');
       const shell = document.querySelector(shellSel);
-      const r = el.getBoundingClientRect(); const s = shell.getBoundingClientRect();
-      return { top: r.top, bottom: r.bottom, height: r.height, shellTop: s.top, shellBottom: s.bottom };
-    }, { el: handle, shellSel: shellSelector });
-    assert.ok(v.height > 0 && v.top >= v.shellTop - 1 && v.bottom <= v.shellBottom + 1, 'sentinel must be inside the bounded shell after scrolling to bottom: ' + JSON.stringify(v));
+      if (!scroll || !shell) return { ok: false, reason: 'scroll/shell missing' };
+      const walker = document.createTreeWalker(scroll, NodeFilter.SHOW_TEXT);
+      let node = null;
+      for (let n; n = walker.nextNode();) { if (n.data.includes(tail)) node = n; }
+      if (!node) return { ok: false, reason: 'sentinel text node missing in scroll body' };
+      const start = node.data.lastIndexOf(tail);
+      const range = document.createRange();
+      range.setStart(node, start); range.setEnd(node, start + tail.length);
+      const r = range.getBoundingClientRect(); const s = shell.getBoundingClientRect();
+      return { ok: r.height > 0 && r.top >= s.top - 1 && r.bottom <= s.bottom + 1, top: r.top, bottom: r.bottom, height: r.height, shellTop: s.top, shellBottom: s.bottom };
+    }, { sel: panelSel, shellSel: shellSelector, tail: sentinel });
+    assert.ok(v.ok, 'body-tail sentinel must be inside the bounded shell after scrolling to bottom: ' + JSON.stringify(v));
   }
   const goalPanel = () => page.locator('[data-testid="session-goal-panel"]');
   const goalButtonLabels = () => page.evaluate(() => [...document.querySelectorAll('[data-testid="session-goal-panel"] [role="button"]')].map(el => el.getAttribute('aria-label')));
@@ -764,9 +776,15 @@ try {
     await page.getByRole('textbox', { name: '会话目标全文' }).fill('修改后的新权威目标全文');
     await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '修改后的新权威目标全文'));
-    // 派单 89-B：替身 update 历史忠实写新正文后，面板正文与修订历史同含新目标文本；
-    // exact 精确匹配正文 span（语义不变、定位更严，非削弱），避免 strict mode 双命中。
+    // 派单 89-B：exact 精确匹配正文 span（语义不变、定位更严，非削弱）。
+    // 派单 91：修订历史不再渲染——新正文恰出现一次；保存写入的 history 绝不渲染，metadata history 忠实递增。
     await goalPanel().getByText('修改后的新权威目标全文', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await goalPanel().getByText('修改后的新权威目标全文', { exact: true }).count(), 1, 'new body renders exactly once (no history duplicate)');
+    const docAfterFirst = await page.evaluate(() => window.fixture.goalDoc('a1'));
+    assert.equal(docAfterFirst.history.length, 1, 'metadata history must faithfully grow');
+    assert.equal(docAfterFirst.history.at(-1).text, '修改后的新权威目标全文');
+    const textAfterFirst = await goalPanel().textContent();
+    assert.ok(!textAfterFirst.includes('修订历史') && !textAfterFirst.includes('用户手动编辑目标'), 'saved history must never render in the panel');
     assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0, 'save returns to view mode');
     const call = await page.evaluate(() => window.fixture.goalCalls.find(c => c.action === 'update'));
     assert.equal(call.notify, true);
@@ -782,6 +800,13 @@ try {
     await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '关闭通知后的目标' && c.notify === false));
     await goalPanel().getByText('关闭通知后的目标', { exact: true }).waitFor({ state: 'visible' });
+    // 派单 91：第二次保存后上一条正文已仅存于 history——面板绝不渲染；metadata history 递增至 2。
+    const docAfterSecond = await page.evaluate(() => window.fixture.goalDoc('a1'));
+    assert.equal(docAfterSecond.history.length, 2, 'metadata history must faithfully grow');
+    assert.equal(docAfterSecond.history.at(-1).text, '关闭通知后的目标');
+    const textAfterSecond = await goalPanel().textContent();
+    assert.ok(!textAfterSecond.includes('修改后的新权威目标全文'), 'the previous body living only in history must not render');
+    assert.ok(!textAfterSecond.includes('修订历史') && !textAfterSecond.includes('用户手动编辑目标'), 'history block must never render');
   });
   await check('派单79 G5 / 派单86: 再次点击「编辑」后点「取消」——切回查看态（取消编辑会话目标）', async () => {
     await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
@@ -810,9 +835,17 @@ try {
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'delete'));
     await page.locator(GOAL_SHELL).waitFor({ state: 'detached' });
   });
-  await check('派单79 G8: 8000 字长目标——弹层恰好 440px，顶部操作/底部元信息仍可见，编辑态全部按钮可见（派单83：可滚到底部哨兵可见、顶底钉住）', async () => {
+  await check('派单79 G8: 8000 字长目标——弹层恰好 440px，顶部操作/底部元信息仍可见，编辑态全部按钮可见（派单83：可滚到底部哨兵可见、顶底钉住；派单91：哨兵在正文末尾、来源/历史零渲染）', async () => {
     await page.evaluate(({ longGoal, patch }) => { window.fixture.seedGoal('a1', longGoal, patch); window.fixture.reopenGoalPanel(); }, { longGoal: LONG_GOAL, patch: LONG_GOAL_PATCH });
     await goalPanel().waitFor({ state: 'visible' });
+    // 派单 91：整个面板与滚动区零渲染来源/理由/修订历史/历史条目；滚动区正文恰为 8000 字 goal.text。
+    const panelText = await goalPanel().textContent();
+    const scrollText = await page.evaluate(() => document.querySelector('[data-testid="goal-panel-scroll"]').textContent);
+    for (const forbidden of GOAL_FORBIDDEN_TEXTS) {
+      assert.ok(!panelText.includes(forbidden), `goal panel must not render: ${forbidden}`);
+      assert.ok(!scrollText.includes(forbidden), `goal scroll must not render: ${forbidden}`);
+    }
+    assert.equal(scrollText, LONG_GOAL, 'scroll body must be exactly the 8000-char goal.text (sentinel at tail)');
     const shell = await rectOf(GOAL_SHELL);
     assert.ok(Math.abs(shell.height - 440) <= 1, `long goal must clamp the shell to 440px, got ${shell.height}`);
     for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
@@ -827,7 +860,7 @@ try {
     const after = await scrollRectOf('[data-testid="session-goal-panel"]');
     assert.ok(after.scrollTop > 0, 'must actually scroll down: ' + JSON.stringify(after));
     assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
-    await assertSentinelInShell(page.getByText(SENTINEL), GOAL_SHELL);
+    await assertBodyTailSentinelInShell('[data-testid="session-goal-panel"]', GOAL_SHELL, SENTINEL);
     for (const name of ['编辑会话目标', '暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
