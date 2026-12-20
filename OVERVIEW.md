@@ -67,7 +67,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.6（2026-12-20）
 
 派单 73-A：中途激活目标缺工具/退出指引与续跑 messageId 递归嵌套根治（派单 72 真机实测两处必修级缺陷）：
 
