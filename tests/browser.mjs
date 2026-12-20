@@ -639,6 +639,168 @@ try {
     assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1', 's2').length), 1);
     await page.waitForFunction(() => !!document.querySelector('[data-ca-marker][aria-label="打开批注：A主机后续的问题"]'));
   });
+  // ---- 派单 79：GoalPanel / RequirementPanel 真实 DOM 渲染与完整点击链路 ----
+  // 壳体忠实 Paseo 0.22.1 AnchoredSurface（max-height 440 / overflow hidden）+ boundedContent
+  // + MenuPage(rawPage)（flex-grow 1 / flex-shrink 1 / min-height 0）；RPC 替身写 metadata 后广播。
+  const SHORT_GOAL = '短目标：面板渲染与交互验证。'.padEnd(50, '标'); // 恰好 50 字
+  const LONG_GOAL = '长目标段落：持续执行直到全部验收通过，操作按钮永不被顶出裁切边界。'.repeat(300).slice(0, 8000); // 恰好 8000 字
+  const GOAL_SHELL = '[data-testid="goal-shell"]';
+  const REQ_SHELL = '[data-testid="requirement-shell"]';
+  const goalPanel = () => page.locator('[data-testid="session-goal-panel"]');
+  const goalButtonLabels = () => page.evaluate(() => [...document.querySelectorAll('[data-testid="session-goal-panel"] [role="button"]')].map(el => el.getAttribute('aria-label')));
+  const rectOf = selector => page.evaluate(s => {
+    const el = document.querySelector(s);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, height: r.height, width: r.width };
+  }, selector);
+  async function assertVisibleInShell(locator, shellSelector = GOAL_SHELL) {
+    const handle = await locator.elementHandle();
+    assert.ok(handle, 'element must exist to be measured');
+    const result = await page.evaluate(({ el, shellSel }) => {
+      const shell = document.querySelector(shellSel);
+      if (!shell) return { ok: false, reason: 'shell missing' };
+      const r = el.getBoundingClientRect();
+      const s = shell.getBoundingClientRect();
+      return { ok: r.height > 0 && r.width > 0 && r.top >= s.top - 1 && r.bottom <= s.bottom + 1, height: r.height, top: r.top, bottom: r.bottom, shellTop: s.top, shellBottom: s.bottom };
+    }, { el: handle, shellSel: shellSelector });
+    assert.ok(result.ok, `element must be fully visible inside the bounded shell: ${JSON.stringify(result)}`);
+  }
+  const goalMeta = () => goalPanel().locator('span').filter({ hasText: /^状态：/ });
+  await page.evaluate(({ shortGoal }) => {
+    window.fixture.seedGoal('a1', shortGoal);
+    window.fixture.seedRequirements('a1', [
+      { title: '第一条需求：支持导出', status: 'in_progress', latestNote: '正在实现导出按钮', doneWhen: '导出 PDF 实测成功' },
+      { title: '第二条需求：修复登录', status: 'pending', latestNote: '等待复现' },
+      { title: '第三条需求：旧版兼容', status: 'done', latestNote: '已完成' },
+    ]);
+    window.fixture.mountWorkbench();
+  }, { shortGoal: SHORT_GOAL });
+  await check('派单79 G1: 目标面板顶部操作栏仅 3 个正交按钮（编辑/暂停/删除），无冗余「完成」', async () => {
+    await goalPanel().waitFor({ state: 'visible' });
+    // Codex 目标命令只有 set/pause/resume/clear 四个正交操作（Paseo 0.22.1 app.asar 核实），
+    // 「完成」与「删除」功能重复，面板移除；服务端 complete RPC 与 AI session_goal_complete 保留。
+    assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '删除会话目标']);
+    assert.equal(await page.getByRole('button', { name: '标记目标已完成', exact: true }).count(), 0);
+  });
+  await check('派单79 G2: 50 字短目标查看态——顶部操作与底部元信息全部在 440px 边界内可见且高度>0', async () => {
+    const shell = await rectOf(GOAL_SHELL);
+    assert.ok(shell && shell.height > 0 && shell.height <= 440, `shell height ${shell && shell.height}`);
+    for (const name of ['编辑会话目标', '暂停目标模式', '删除会话目标']) {
+      await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
+    }
+    await assertVisibleInShell(goalMeta());
+    const panel = await rectOf('[data-testid="session-goal-panel"]');
+    assert.ok(panel.height > 0, 'panel root must never collapse to 0px');
+    await mkdir(evidenceDir, { recursive: true });
+    await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-short-view.png') });
+  });
+  await check('派单79 G3: 点击「编辑」——标题/多行文本框/通知开关/返回/保存全部边界内可见且像素高度>0（绝非白屏）', async () => {
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
+    await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await assertVisibleInShell(page.getByText('编辑会话目标', { exact: true }));
+    await assertVisibleInShell(page.getByRole('textbox', { name: '会话目标全文' }));
+    await assertVisibleInShell(page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }));
+    await assertVisibleInShell(page.getByRole('button', { name: '返回目标详情', exact: true }));
+    await assertVisibleInShell(page.getByRole('button', { name: '保存会话目标', exact: true }));
+    await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-edit.png') });
+  });
+  await check('派单79 G4: 修改目标并保存——RPC 收到 update（notify:true），面板切回查看态显示新目标', async () => {
+    await page.getByRole('textbox', { name: '会话目标全文' }).fill('修改后的新权威目标全文');
+    await page.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '修改后的新权威目标全文'));
+    await goalPanel().getByText('修改后的新权威目标全文').waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0, 'save returns to view mode');
+    const call = await page.evaluate(() => window.fixture.goalCalls.find(c => c.action === 'update'));
+    assert.equal(call.notify, true);
+    assert.equal(call.agentId, 'a1');
+  });
+  await check('派单79 G5: 再次点击「编辑」后点「返回」——切回查看态', async () => {
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
+    await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).waitFor({ state: 'visible' });
+  });
+  await check('派单79 G6: 暂停→RPC pause 且按钮切「继续」；继续→RPC resume 且切回「暂停」', async () => {
+    await page.getByRole('button', { name: '暂停目标模式', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'pause'));
+    await page.getByRole('button', { name: '继续目标模式', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('button', { name: '暂停目标模式', exact: true }).count(), 0);
+    await page.getByRole('button', { name: '继续目标模式', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'resume'));
+    await page.getByRole('button', { name: '暂停目标模式', exact: true }).waitFor({ state: 'visible' });
+  });
+  await check('派单79 G7: 删除→原地二次确认→取消恢复 3 按钮→再删除→确认删除→RPC delete 并关闭弹层', async () => {
+    await page.getByRole('button', { name: '删除会话目标', exact: true }).click();
+    await page.getByRole('button', { name: '确认删除会话目标', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'delete').length), 0, 'first step never deletes');
+    await page.getByRole('button', { name: '取消删除', exact: true }).click();
+    assert.deepEqual(await goalButtonLabels(), ['编辑会话目标', '暂停目标模式', '删除会话目标']);
+    await page.getByRole('button', { name: '删除会话目标', exact: true }).click();
+    await page.getByRole('button', { name: '确认删除会话目标', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'delete'));
+    await page.locator(GOAL_SHELL).waitFor({ state: 'detached' });
+  });
+  await check('派单79 G8: 8000 字长目标——弹层恰好 440px，顶部操作/底部元信息仍可见，编辑态全部按钮可见', async () => {
+    await page.evaluate(({ longGoal }) => { window.fixture.seedGoal('a1', longGoal); window.fixture.reopenGoalPanel(); }, { longGoal: LONG_GOAL });
+    await goalPanel().waitFor({ state: 'visible' });
+    const shell = await rectOf(GOAL_SHELL);
+    assert.ok(Math.abs(shell.height - 440) <= 1, `long goal must clamp the shell to 440px, got ${shell.height}`);
+    for (const name of ['编辑会话目标', '暂停目标模式', '删除会话目标']) {
+      await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
+    }
+    await assertVisibleInShell(goalMeta());
+    await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-long-view.png') });
+    await page.getByRole('button', { name: '编辑会话目标', exact: true }).click();
+    await page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await assertVisibleInShell(page.getByRole('textbox', { name: '会话目标全文' }));
+    await assertVisibleInShell(page.getByRole('button', { name: '返回目标详情', exact: true }));
+    await assertVisibleInShell(page.getByRole('button', { name: '保存会话目标', exact: true }));
+    await page.getByRole('button', { name: '返回目标详情', exact: true }).click();
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+  });
+  await check('派单79 R1: 需求面板折叠态不显示「完成标准：」；展开后可见完成标准与关单按钮', async () => {
+    await page.evaluate(() => {
+      window.fixture.seedRequirements('a1', [
+        { title: '第一条需求：支持导出', status: 'in_progress', latestNote: '正在实现导出按钮', doneWhen: '导出 PDF 实测成功' },
+        { title: '第二条需求：修复登录', status: 'pending', latestNote: '等待复现' },
+        { title: '第三条需求：旧版兼容', status: 'done', latestNote: '已完成' },
+      ]);
+      window.fixture.mountWorkbench();
+    });
+    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
+    await reqPanel.waitFor({ state: 'visible' });
+    assert.equal(await reqPanel.getByText('完成标准：').count(), 0, 'collapsed rows never show doneWhen');
+    await page.getByRole('button', { name: 'R1 第一条需求：支持导出，进行中', exact: true }).click();
+    await reqPanel.getByText('完成标准：导出 PDF 实测成功').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '标记完成 R1', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '取消需求 R1', exact: true }).waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(evidenceDir, 'dispatch79-requirements-expanded.png') });
+  });
+  await check('派单79 R2: 点击「标记完成」——RPC set_status 收到，状态更新且展开行收起', async () => {
+    await page.getByRole('button', { name: '标记完成 R1', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.requirementCalls.some(c => c.action === 'set_status' && c.itemId === 'R1' && c.status === 'done'));
+    await page.getByRole('button', { name: 'R1 第一条需求：支持导出，已完成', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-testid="requirement-checklist-panel"]').getByText('完成标准：').count(), 0, 'the closed row collapses again');
+  });
+  await check('派单79 R3: 点击「清理已完成」——已结束条目移除，未完成条目保留', async () => {
+    await page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.requirementCalls.some(c => c.action === 'clear_closed'));
+    await page.getByRole('button', { name: 'R2 第二条需求：修复登录，待办', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('button', { name: 'R1 第一条需求：支持导出，已完成', exact: true }).count(), 0);
+  });
+  await check('派单79 R4: 全部关单后清理到空清单——弹层自动关闭', async () => {
+    await page.getByRole('button', { name: 'R2 第二条需求：修复登录，待办', exact: true }).click();
+    await page.getByRole('button', { name: '标记完成 R2', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'set_status').length === 2);
+    await page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'clear_closed').length === 2);
+    await page.locator(REQ_SHELL).waitFor({ state: 'detached' });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+  });
   await mkdir(evidenceDir, { recursive: true });
   await page.screenshot({ path: join(evidenceDir, 'desktop-annotations.png') });
   await page.evaluate(() => { document.body.style.background = '#18181b'; document.body.style.color = '#f4f4f5'; document.querySelector('.composer').style.background = '#252529'; document.querySelectorAll('article').forEach(el => el.style.background = '#252529'); });

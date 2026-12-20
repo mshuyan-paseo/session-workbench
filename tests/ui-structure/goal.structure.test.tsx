@@ -23,6 +23,7 @@ import { GoalEditScreen, GoalPanel } from "../../client/goal/goal-panel";
 import { createGoalLiveStore } from "../../client/goal/live-runtime";
 import { goalPillLabel, goalViewFromMetadata } from "../../client/goal/goal-view";
 import { GOAL_METADATA_KEY, goalControlRpc, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts";
+import { goalControlInputSchema } from "../../shared/goal/contracts";
 import { GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
 
 const theme = {
@@ -587,7 +588,10 @@ test("GoalPanel 删除成功但退出发送失败：goal 为空且有错误时�
 });
 
 // ---------------------------------------------------------------------------
-// 派单 74：操作栏置顶永不裁切 + 完整 Codex 按钮（编辑/暂停/继续/完成/删除）
+// 派单 79：操作栏置顶永不裁切 + 三正交按钮（编辑/暂停·继续/删除）+ 编辑白屏根治
+// Codex 源码依据：Paseo 0.22.1 app.asar 中 Codex 目标命令只有 set/pause/resume/clear
+// 四个正交操作，没有单独的「完成」命令；「完成」与「删除」功能重复，面板移除。
+// 服务端 goalControlRpc complete 动作与 AI session_goal_complete 工具保留（协议兼容）。
 // ---------------------------------------------------------------------------
 
 /** 文档序扁平化：断言操作按钮在组件树中严格位于 ScrollView 之前。 */
@@ -601,34 +605,40 @@ function flattenTree(node: any, out: any[] = []): any[] {
 
 const LONG_GOAL_TEXT = "超长目标".repeat(500); // 2000 字
 
-test("派单74：2000 字超长目标操作栏置顶——按钮组严格位于 ScrollView 之前、ScrollView 有界、外层 flex:1/minHeight:0", async () => {
+test("派单79：2000 字超长目标操作栏置顶——三正交按钮严格位于 ScrollView 之前、外层 flexShrink:1 无 flex:1、正文 flexGrow:0/flexShrink:1", async () => {
   setGoalSnapshot("agent-a", goalDoc({ text: LONG_GOAL_TEXT }));
   for (const layout of [wide, compact]) {
     const renderer = await renderStructure(h(GoalPanel, panelProps({ layout })));
     const tree = renderer.toJSON() as JsonNode;
     assertCleanStructure(tree);
     assertNoNestedButtons(tree);
-    // 外层容器：flex:1 + minHeight:0；wide maxHeight 432 对齐宿主 MenuSurface 440 裁切边界。
-    expect(tree.props.style.flex).toBe(1);
+    // 外层容器（派单 79 根治）：flexShrink:1 + minHeight:0，绝不使用 flex:1 / 硬编码 maxHeight——
+    // 移动端底抽屉静态自动测高无确定高度，Yoga 下 flex:1（flexBasis:0）塌陷为 0px 白屏。
+    expect(tree.props.style.flexShrink).toBe(1);
     expect(tree.props.style.minHeight).toBe(0);
-    if (!layout.compact) expect(tree.props.style.maxHeight).toBe(432);
+    expect(tree.props.style.flex).toBeUndefined();
+    expect(tree.props.style.maxHeight).toBeUndefined();
     const flat = flattenTree(tree);
     const scrollIndex = flat.findIndex((n) => n.type === "ScrollView");
     expect(scrollIndex).toBeGreaterThan(0);
     const scroll = flat[scrollIndex];
-    // 中间正文区有界：flex:1 + minHeight:0 + 数值 maxHeight。
-    expect(scroll.props.style.flex).toBe(1);
-    expect(scroll.props.style.minHeight).toBe(0);
-    expect(typeof scroll.props.style.maxHeight).toBe("number");
-    // 四个操作按钮在组件树中严格位于 ScrollView 之前（长目标绝不可能把按钮顶出视野）。
-    for (const label of ["编辑会话目标", "暂停目标模式", "标记目标已完成", "删除会话目标"]) {
+    // 中间正文区：flexGrow:0 / flexShrink:1，由宿主 440px / 80% 屏高统一约束（对齐 RequirementPanel）。
+    expect(scroll.props.style.flexGrow).toBe(0);
+    expect(scroll.props.style.flexShrink).toBe(1);
+    expect(scroll.props.style.flex).toBeUndefined();
+    expect(scroll.props.style.maxHeight).toBeUndefined();
+    // 三个正交按钮在组件树中严格位于 ScrollView 之前（长目标绝不可能把按钮顶出视野）。
+    for (const label of ["编辑会话目标", "暂停目标模式", "删除会话目标"]) {
       const idx = flat.findIndex((n) => n.props?.accessibilityLabel === label);
       expect(idx, `缺少按钮：${label}`).toBeGreaterThanOrEqual(0);
       expect(idx, `${label} 必须位于 ScrollView 之前`).toBeLessThan(scrollIndex);
     }
-    // 官方 Icon：编辑 Pencil / 暂停 Pause / 完成 CheckCircle2 / 删除 Trash2。
+    // 冗余「完成」按钮已移除（Codex 四正交操作依据，见本节头注）。
+    expect(flat.some((n) => n.props?.accessibilityLabel === "标记目标已完成")).toBe(false);
+    // 官方 Icon：编辑 Pencil / 暂停 Pause / 删除 Trash2；CheckCircle2 不再出现。
     const icons = flat.filter((n) => n.type === "Icon").map((n) => n.props.name);
-    for (const name of ["Pencil", "Pause", "CheckCircle2", "Trash2"]) expect(icons).toContain(name);
+    for (const name of ["Pencil", "Pause", "Trash2"]) expect(icons).toContain(name);
+    expect(icons).not.toContain("CheckCircle2");
     // 超长目标全文仍在中间 ScrollView 内。
     expect(textsOf(scroll).join(" ")).toContain(LONG_GOAL_TEXT);
     // 删除二次确认也在顶部操作区（ScrollView 之前），永不被裁切。
@@ -689,45 +699,26 @@ test("派单74：running 显示暂停并调用 pause；paused/stalled 显示继�
   await unmountStructure(stalled);
 });
 
-test("派单74：完成调用 complete 并关闭弹层；发送失败顶部展示脱敏错误不关闭", async () => {
+test("派单79：面板仅 3 个正交按钮（编辑/暂停·继续/删除），无「完成」；RPC complete 动作保留（Codex 源码依据）", async () => {
   setGoalSnapshot("agent-a", goalDoc());
-  let closed = 0;
-  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
-    if (input?.action === "complete") {
-      setGoalSnapshot("agent-a", null);
-      return { goal: null };
-    }
-    return { goal: null };
-  };
-  const renderer = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
-  await pressByLabel(renderer, "标记目标已完成");
-  expect(harness.rpcCalls.some((c) => c.name === goalControlRpc.name && c.input?.action === "complete" && c.input?.agentId === "agent-a")).toBe(true);
-  expect(closed).toBe(1);
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  const flat = flattenTree(renderer.toJSON());
+  // 查看态操作栏恰好 3 个按钮：编辑 / 暂停（running）/ 删除；「完成」与「删除」功能重复已移除。
+  const buttons = flat.filter((n) => n.type === "Pressable" && n.props?.accessibilityRole === "button");
+  expect(buttons.map((n) => n.props.accessibilityLabel)).toEqual(["编辑会话目标", "暂停目标模式", "删除会话目标"]);
+  expect(flat.some((n) => n.props?.accessibilityLabel === "标记目标已完成")).toBe(false);
   await unmountStructure(renderer);
-
-  // 失败：脱敏错误固定在顶部操作区（ScrollView 之前），面板不关闭。
-  setGoalSnapshot("agent-a", goalDoc());
-  harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("目标已标记完成，但结束通知发送失败：宿主暂时不可用 token=abcdefghijklmnop"); };
-  let closedAgain = 0;
-  const failing = await renderStructure(h(GoalPanel, panelProps({ close: () => { closedAgain += 1; } })));
-  await pressByLabel(failing, "标记目标已完成");
-  const texts = textsOf(failing.toJSON()).join(" ");
-  expect(texts).toContain("目标已标记完成，但结束通知发送失败");
-  expect(texts).toContain("[REDACTED]");
-  expect(texts).not.toContain("abcdefghijklmnop");
-  expect(closedAgain).toBe(0);
-  const flat = flattenTree(failing.toJSON());
-  const errorIndex = flat.findIndex((n) => n.props?.accessibilityRole === "alert");
-  const scrollIndex = flat.findIndex((n) => n.type === "ScrollView");
-  expect(errorIndex).toBeGreaterThanOrEqual(0);
-  expect(errorIndex, "错误提示必须位于 ScrollView 之前（永不被挤掉）").toBeLessThan(scrollIndex);
-  await unmountStructure(failing);
+  // 协议向后兼容：服务端 goalControlRpc 的 complete 动作仍被共享 schema 接受，
+  // AI session_goal_complete 工具与既有 RPC 调用方不受面板精简影响（引擎行为由 tests/goal 单测锁定）。
+  expect(goalControlInputSchema.safeParse({ agentId: "agent-a", action: "complete" }).success).toBe(true);
 });
 
-test("派单74：编辑模式 TextInput 有界（minHeight 88/maxHeight 150），返回/保存同行并排", async () => {
+test("派单79：编辑态 ScrollView 持续挂载——输入区在 ScrollView 内、返回/保存固定底部同行，TextInput 有界（minHeight 88/maxHeight 150）", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
   await pressByLabel(renderer, "编辑会话目标");
+  // 派单 79：编辑态包含 ScrollView（进入编辑不卸载，宿主底抽屉 hasScrollView 不翻转，根治白屏）。
+  expect(renderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
   const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
   expect(input.props.style.minHeight).toBe(88);
   expect(input.props.style.maxHeight).toBe(150);
@@ -739,9 +730,16 @@ test("派单74：编辑模式 TextInput 有界（minHeight 88/maxHeight 150）�
   // 取最近宿主 View 祖先比较（返回按钮经 ActionButton 复合组件渲染，直接 parent 是组件实例）。
   const rowOf = (n: any) => { let p = n.parent; while (p && p.type !== "View") p = p.parent; return p; };
   expect(rowOf(back)).toBe(rowOf(save));
+  // 输入区在 ScrollView 内（软键盘弹出可滚动）；返回/保存在 ScrollView 之外固定底部。
+  const insideScroll = (n: any) => { let p = n.parent; while (p) { if (p.type === "ScrollView") return true; p = p.parent; } return false; };
+  expect(insideScroll(input)).toBe(true);
+  expect(insideScroll(back)).toBe(false);
+  expect(insideScroll(save)).toBe(false);
   assertNoNestedButtons(renderer.toJSON());
   await pressByLabel(renderer, "返回目标详情");
   expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(0);
+  // 返回查看态后正文 ScrollView 仍挂载（查看/编辑全程 hasScrollView 恒 true）。
+  expect(renderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
   await unmountStructure(renderer);
   // compact：maxHeight 180。
   const compactRenderer = await renderStructure(h(GoalPanel, panelProps({ layout: compact })));
@@ -749,6 +747,7 @@ test("派单74：编辑模式 TextInput 有界（minHeight 88/maxHeight 150）�
   const compactInput = compactRenderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
   expect(compactInput.props.style.minHeight).toBe(88);
   expect(compactInput.props.style.maxHeight).toBe(180);
+  expect(compactRenderer.root.findAll((n: any) => n.type === "ScrollView").length).toBe(1);
   await unmountStructure(compactRenderer);
 });
 

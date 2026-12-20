@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from '../index.client.tsx';
-import { controls, client, createClient, PillHost } from 'browser-test-host';
+import { controls, client, createClient, PillHost, AnchoredSurface, HostContext, theme, layout } from 'browser-test-host';
+import { GoalPanel } from '../client/goal/goal-panel';
+import { RequirementPanel } from '../client/requirements/requirement-panel';
 
 function Composer({ agentId, hostId = 's1', fixed = true }) {
   const [value, change] = useState('');
@@ -73,11 +75,26 @@ function HostBPanel() {
     <Composer agentId="a1" hostId="s2" fixed={false} />
   </main>;
 }
+// 派单 79：真实 GoalPanel / RequirementPanel 挂载在忠实 0.22.1 AnchoredSurface 壳体内，
+// 经 HostContext 走与生产一致的 useRpc/useAgent 替身链路；close 即卸载壳体（宿主关闭弹层）。
+function WorkbenchHost() {
+  const [goalOpen, setGoalOpen] = useState(true);
+  const [reqOpen, setReqOpen] = useState(true);
+  controls.reopenGoalPanel = () => setGoalOpen(true);
+  controls.reopenRequirementPanel = () => setReqOpen(true);
+  return <HostContext.Provider value="s1">
+    <div data-workbench-host="true" style={{ position: 'fixed', right: 20, top: 20, display: 'flex', flexDirection: 'column', gap: 16, zIndex: 100 }}>
+      {goalOpen && <AnchoredSurface testID="goal-shell"><GoalPanel agentId="a1" theme={theme} layout={layout} close={() => setGoalOpen(false)} store={null} /></AnchoredSurface>}
+      {reqOpen && <AnchoredSurface testID="requirement-shell"><RequirementPanel agentId="a1" theme={theme} layout={layout} close={() => setReqOpen(false)} seed={null} /></AnchoredSurface>}
+    </div>
+  </HostContext.Provider>;
+}
 function App() {
   const [agent, setAgent] = useState('a1');
   const [hostB, setHostB] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [epoch, setEpoch] = useState(0);
+  const [workbench, setWorkbench] = useState(false);
   controls.switchAgent = setAgent;
   // Remount the panel so the pill re-runs tagComposerPane against the current
   // scroll-anchor variant (a DOM attribute change alone never re-tags).
@@ -93,9 +110,12 @@ function App() {
     controls.cleanupHostB = contribute(createClient('s2'));
     setHostB(true);
   };
+  controls.mountWorkbench = () => setWorkbench(true);
+  controls.unmountWorkbench = () => setWorkbench(false);
   return <>
     {panelOpen && <AgentPanel key={`${agent}-${epoch}`} agentId={agent} />}
     {hostB && <HostBPanel />}
+    {workbench && <WorkbenchHost />}
   </>;
 }
 // Simulates the host streaming a reply: one text node per animation frame is

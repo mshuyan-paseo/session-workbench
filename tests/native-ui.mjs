@@ -9,7 +9,7 @@ import { launchHeadlessChromium } from './launch-chromium.mjs';
 // present -> “批注” item appears and a selected fragment creates an annotation
 // through the official attachment sync; absent/broken -> silent degradation.
 const host = `
-import React, { forwardRef, useState, useSyncExternalStore } from 'react';
+import React, { createContext, forwardRef, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { AnnotationStore } from './shared/store.ts';
 
@@ -17,11 +17,11 @@ export const Platform = { OS: 'ios', Version: 'test' };
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
 const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
-  return <div ref={ref} style={flat(style)} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-export const Text = ({ children, style }) => <span style={flat(style)}>{children}</span>;
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={flat(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} onClick={disabled ? undefined : onPress} style={flat(style)}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
 );
 export const Icon = ({ name }) => <span data-icon={name} />;
 
@@ -58,11 +58,52 @@ export const Markdown = ({ children }) => {
   };
   return <div ref={attach} data-markdown="true">{children}</div>;
 };
-export const ScrollView = ({ children }) => <div style={{ display: 'flex', overflowX: 'auto' }}>{children}</div>;
+// ---- 派单 79：忠实还原 Paseo 0.22.1 MenuSurface P() / BottomSheetScope 双模式测高 ----
+// 宿主模块 806/1506/1522：ScrollView 挂载经 registerScroll() 计数（A.current），
+// hasScrollView = A.current > 0 决定「明确高度 0.8*windowHeight」还是「静态自动测高」
+// （rawStaticMeasure { flexShrink: 0 } + rawSheetBodyClipped { flexShrink: 1, minHeight: 0, overflow: hidden }，无明确高度）。
+const ScrollRegisterContext = createContext(null);
+export const ScrollView = ({ children, style, testID }) => {
+  const scope = useContext(ScrollRegisterContext);
+  useEffect(() => {
+    if (!scope) return undefined;
+    scope.register();
+    return () => scope.unregister();
+  }, [scope]);
+  const measure = node => {
+    if (node && scope) {
+      scope.reportLayoutHeight(node.getBoundingClientRect().height);
+      scope.reportContentHeight(node.scrollHeight);
+    }
+  };
+  return <div ref={measure} data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>{children}</div>;
+};
+export function BottomSheetScope({ children, windowHeight = 800 }) {
+  const A = useRef(0);
+  const [mode, setMode] = useState('static');
+  const scope = useMemo(() => ({
+    register() { A.current += 1; setMode('scroll'); },
+    unregister() { A.current = Math.max(0, A.current - 1); if (A.current === 0) setMode('static'); },
+    reportLayoutHeight(h) { window.__sheetLayoutHeight = h; },
+    reportContentHeight(h) { window.__sheetContentHeight = h; },
+  }), []);
+  window.__sheetState = () => ({ scrollCount: A.current, hasScrollView: A.current > 0, mode });
+  return <ScrollRegisterContext.Provider value={scope}>
+    <div data-bottom-sheet="true" data-sheet-mode={mode} style={mode === 'scroll'
+      ? { boxSizing: 'border-box', height: 0.8 * windowHeight, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
+      : { boxSizing: 'border-box', flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
+      <div data-sheet-body-clipped="true" style={mode === 'scroll'
+        ? { boxSizing: 'border-box', flexGrow: 1, flexShrink: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
+        : { boxSizing: 'border-box', flexShrink: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        {children}
+      </div>
+    </div>
+  </ScrollRegisterContext.Provider>;
+}
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
-export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable }) => (
-  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false}
+export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
+  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...flat(style) }}
     {...(value !== undefined ? { value } : { defaultValue })}
     onChange={event => onChangeText(event.target.value)} />
 );
@@ -109,11 +150,11 @@ export const useComposers = selector => { useRevision(); return [composerFor(sel
 // only this host's live foreground conversations, never another host's agent or
 // a background helper session.
 const nativeAgents = [
-  { hostId: 's1', id: 'a1', workspaceId: 'w1', status: 'running', background: false, lastActivityAt: 20 },
-  { hostId: 's1', id: 'a3', workspaceId: 'w1', status: 'running', background: false, lastActivityAt: 10 },
-  { hostId: 's1', id: 'bg1', workspaceId: 'w1', status: 'running', background: true, lastActivityAt: 30 },
-  { hostId: 's1', id: 'closed1', workspaceId: 'w1', status: 'closed', background: false, lastActivityAt: 40 },
-  { hostId: 's2', id: 'a2', workspaceId: 'w2', status: 'running', background: false, lastActivityAt: 50 },
+  { hostId: 's1', id: 'a1', workspaceId: 'w1', status: 'running', background: false, lastActivityAt: 20, metadata: {} },
+  { hostId: 's1', id: 'a3', workspaceId: 'w1', status: 'running', background: false, lastActivityAt: 10, metadata: {} },
+  { hostId: 's1', id: 'bg1', workspaceId: 'w1', status: 'running', background: true, lastActivityAt: 30, metadata: {} },
+  { hostId: 's1', id: 'closed1', workspaceId: 'w1', status: 'closed', background: false, lastActivityAt: 40, metadata: {} },
+  { hostId: 's2', id: 'a2', workspaceId: 'w2', status: 'running', background: false, lastActivityAt: 50, metadata: {} },
 ];
 const agentRef = agent => ({ kind: 'agent', key: '["' + agent.hostId + '","' + agent.id + '"]', hostId: agent.hostId, id: agent.id });
 export function useAgents(query = {}) {
@@ -124,13 +165,108 @@ export function useAgents(query = {}) {
   return list.map(agentRef);
 }
 export const useAgent = (reference, selector) => {
+  useRevision();
   const id = typeof reference === 'string' ? reference : reference.id;
   const agent = nativeAgents.find(candidate => candidate.id === id) ?? { workspaceId: 'w1' };
   return selector ? selector(agent) : agent;
 };
-// 统一入口的目标/需求面板经 useRpc 调宿主；原生夹具未打开这些面板时不会触发。
+// ---- 派单 79：代理 metadata 写入广播 + 目标控制 RPC 替身（忠实 server/goal/engine 语义）----
+window.nativeSetAgentMetadata = (agentId, patch) => {
+  const agent = nativeAgents.find(candidate => candidate.id === agentId);
+  if (!agent) throw new Error('unknown agent ' + agentId);
+  agent.metadata = { ...agent.metadata, ...patch };
+  emit();
+};
+window.nativeRemoveAgentMetadataKeys = (agentId, keys) => {
+  const agent = nativeAgents.find(candidate => candidate.id === agentId);
+  if (!agent) return;
+  const next = { ...agent.metadata };
+  for (const key of keys) delete next[key];
+  agent.metadata = next;
+  emit();
+};
+const NATIVE_GOAL_KEY = 'session-workbench-goal';
+window.nativeGoalCalls = [];
+let nativeGoalFailure = null;
+window.nativeFailNextGoalRpc = (message, opts) => { nativeGoalFailure = { message, clearGoal: !!(opts && opts.clearGoal) }; };
+function nativeGoalDoc(agentId) {
+  const agent = nativeAgents.find(candidate => candidate.id === agentId);
+  return (agent && agent.metadata[NATIVE_GOAL_KEY]) || null;
+}
+window.nativeGoalDoc = nativeGoalDoc;
+window.nativeSeedGoal = (agentId, text, patch) => {
+  const now = Date.now();
+  const doc = {
+    version: 1, agentId, active: true, status: 'active', text, revision: 1,
+    createdAt: now, updatedAt: now, archivedAt: null,
+    lastActiveProvider: 'claude', lastActiveModel: 'qwen4-max', nativeGoalProvider: null,
+    continuationCount: 2, lastContinuedTurnId: null, maxContinuations: 30, origin: 'user',
+    ...(patch || {}),
+  };
+  window.nativeSetAgentMetadata(agentId, { [NATIVE_GOAL_KEY]: doc });
+  return doc;
+};
+window.nativeRemoveGoal = agentId => window.nativeRemoveAgentMetadataKeys(agentId, [NATIVE_GOAL_KEY]);
+function nativeGoalRpc(input) {
+  window.nativeGoalCalls.push({ ...input });
+  if (nativeGoalFailure) {
+    const failure = nativeGoalFailure;
+    nativeGoalFailure = null;
+    if (failure.clearGoal) window.nativeRemoveGoal(input.agentId);
+    return Promise.reject(new Error(failure.message));
+  }
+  const agentId = input.agentId;
+  const existing = nativeGoalDoc(agentId);
+  const now = Date.now();
+  const write = doc => window.nativeSetAgentMetadata(agentId, { [NATIVE_GOAL_KEY]: doc });
+  if (input.action === 'get') return Promise.resolve({ goal: existing });
+  if (input.action === 'set') {
+    const base = existing && existing.active ? existing : null;
+    const doc = {
+      version: 1, agentId, createdAt: now, continuationCount: 0, lastContinuedTurnId: null,
+      maxContinuations: 30, lastActiveProvider: null, lastActiveModel: null, nativeGoalProvider: null, origin: 'user',
+      ...(base || {}),
+      active: true, status: 'active', archivedAt: null, text: input.text,
+      revision: (base ? base.revision : 0) + 1, updatedAt: now,
+    };
+    write(doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'update') {
+    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法更新'));
+    const history = [...(existing.history || []), { text: existing.text, changeNote: input.changeNote || '', source: 'user', at: now }].slice(-20);
+    const doc = { ...existing, text: input.text, revision: existing.revision + 1, updatedAt: now, history };
+    write(doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'delete' || input.action === 'complete' || input.action === 'cancel') {
+    if (!existing) return Promise.resolve({ goal: null });
+    const status = input.action === 'delete' ? 'deleted' : input.action === 'complete' ? 'completed' : 'cancelled';
+    const doc = { ...existing, active: false, status, loop: undefined, updatedAt: now };
+    write(doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'pause') {
+    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法暂停'));
+    const doc = { ...existing, updatedAt: now, loop: { state: 'stalled', reason: 'user_paused', since: now, attempts: 0, lastTurnId: (existing.loop && existing.loop.lastTurnId) || null } };
+    write(doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'resume') {
+    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法恢复'));
+    const doc = {
+      ...existing, active: true, status: 'active', archivedAt: null, updatedAt: now,
+      continuationCount: existing.loop && existing.loop.reason === 'max_continuations' ? 0 : existing.continuationCount,
+      loop: { state: 'resuming', reason: null, since: now, attempts: 0, lastTurnId: (existing.loop && existing.loop.lastTurnId) || null },
+    };
+    write(doc);
+    return Promise.resolve({ goal: doc });
+  }
+  return Promise.reject(new Error('unexpected goal action ' + input.action));
+}
+// 统一入口的目标/需求面板经 useRpc 调宿主（派单 79 起原生夹具真实挂载目标面板）。
 export const useRpc = contract => async input => {
-  if (contract.name === 'session-workbench.goal.control') return { goal: null };
+  if (contract.name === 'session-workbench.goal.control') return nativeGoalRpc(input);
   if (contract.name === 'requirement-checklist.control') return { visible: false, sessionState: 'active', items: [], summary: { total: 0, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 0 }, updatedAt: null };
   return client.rpc(contract, input);
 };
@@ -177,7 +313,10 @@ window.nativeSelect = (selectedText, start, end) => {
 // ---- registrations ----
 const pillItems = [], screens = [], transformers = [], renderers = [];
 window.commandCenterItems = [];
-export const theme = { colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2'].map(key => [key, '#444'])) };
+export const theme = {
+  colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2', 'statusSuccess', 'statusWarning', 'statusDanger'].map(key => [key, '#444'])),
+  fontSize: { base: 14, sm: 12 },
+};
 export const layout = { compact: true, platform: 'ios' };
 export const client = {
   async rpc(contract, request) {
@@ -235,18 +374,33 @@ const fixture = `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from './index.client.tsx';
-import { client, Pills, PluginMessage, ManualScreenHost } from 'native-test-host';
+import { client, Pills, PluginMessage, ManualScreenHost, BottomSheetScope, theme, layout } from 'native-test-host';
+import { GoalPanel } from './client/goal/goal-panel';
 import * as selectionMenu from './client/annotations/native-selection-menu.ts';
-window.stopNativeAnnotations = contribute(client);
 window.EMPTY_SYNC_PASSES_BEFORE_REPORT = selectionMenu.EMPTY_SYNC_PASSES_BEFORE_REPORT;
-function App() {
-  return <>
-    <PluginMessage messageId="m1" text="历史回复的第一段内容。" />
-    <Pills />
-    <ManualScreenHost />
-  </>;
+const pageParams = new URLSearchParams(location.search);
+if (pageParams.get('workbench') === 'goal') {
+  // 派单 79：移动端底抽屉测高页——只挂载真实 GoalPanel（不注册批注，避免选区菜单降级噪声）。
+  function GoalSheet() {
+    const [open, setOpen] = React.useState(true);
+    React.useEffect(() => { window.nativeReopenGoalSheet = () => setOpen(true); }, []);
+    if (!open) return null;
+    return <BottomSheetScope windowHeight={800}>
+      <GoalPanel agentId="a1" theme={theme} layout={layout} close={() => setOpen(false)} store={null} />
+    </BottomSheetScope>;
+  }
+  createRoot(document.getElementById('root')).render(<GoalSheet />);
+} else {
+  window.stopNativeAnnotations = contribute(client);
+  function App() {
+    return <>
+      <PluginMessage messageId="m1" text="历史回复的第一段内容。" />
+      <Pills />
+      <ManualScreenHost />
+    </>;
+  }
+  createRoot(document.getElementById('root')).render(<App />);
 }
-createRoot(document.getElementById('root')).render(<App />);
 `;
 const bundle = await build({
   stdin: { contents: fixture, loader: 'jsx', resolveDir: process.cwd() }, bundle: true, write: false, format: 'iife',
@@ -478,7 +632,121 @@ try {
     assert.deepEqual(await broken.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'native props rejected' }]);
   });
   await broken.page.close();
-  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback)`);
+  // ---- 派单 79：GoalPanel 移动端底抽屉双模式测高 + 完整点击链路（先红后绿）----
+  // 忠实还原 MenuSurface P()：hasScrollView = A.current > 0；静态测高容器内
+  // flex:1（flexGrow>0 且 flexBasis:0）在 Yoga 下塌陷为 0px —— 布局不变式显式断言。
+  const goalSheet = await openPage('?workbench=goal');
+  const SHORT_GOAL = '短目标：面板渲染与交互验证。'.padEnd(50, '标'); // 恰好 50 字
+  const sheetState = () => goalSheet.page.evaluate(() => window.__sheetState());
+  const rootLayout = () => goalSheet.page.evaluate(() => {
+    const el = document.querySelector('[data-testid="session-goal-panel"]');
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return { flexGrow: Number(cs.flexGrow), flexShrink: Number(cs.flexShrink), flexBasis: cs.flexBasis, height: r.height };
+  });
+  const assertNoStaticCollapse = layout => {
+    assert.ok(layout, 'panel root must exist');
+    assert.ok(!(layout.flexGrow > 0 && layout.flexBasis === '0%'), 'root must not use flex:1 / flexBasis:0 (Yoga static-measure collapse to 0px): ' + JSON.stringify(layout));
+    assert.ok(layout.height > 0, 'root pixel height must be > 0: ' + JSON.stringify(layout));
+  };
+  const goalPress = name => goalSheet.page.getByRole('button', { name, exact: true });
+  const goalPanelLoc = () => goalSheet.page.locator('[data-testid="session-goal-panel"]');
+  await check('派单79 N1: 查看→编辑 ScrollView 持续挂载（hasScrollView 恒 true）且根容器无 flex:1 静态塌陷', async () => {
+    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
+    await goalPanelLoc().waitFor({ state: 'visible' });
+    await goalSheet.page.waitForFunction(() => window.__sheetState().hasScrollView === true);
+    assert.equal((await sheetState()).mode, 'scroll');
+    await goalPress('编辑会话目标').click();
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    const state = await sheetState();
+    assert.equal(state.hasScrollView, true, 'edit mode must keep the ScrollView mounted (no hasScrollView true→false flip)');
+    assert.equal(state.mode, 'scroll');
+    assertNoStaticCollapse(await rootLayout());
+    for (const locator of [
+      goalSheet.page.getByText('编辑会话目标', { exact: true }),
+      goalSheet.page.getByRole('textbox', { name: '会话目标全文' }),
+      goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }),
+      goalPress('返回目标详情'),
+      goalPress('保存会话目标'),
+    ]) {
+      const handle = await locator.elementHandle();
+      assert.ok(handle, 'edit element must exist');
+      const height = await goalSheet.page.evaluate(el => el.getBoundingClientRect().height, handle);
+      assert.ok(height > 0, 'edit element must have pixel height > 0 (never a white screen)');
+    }
+  });
+  await check('派单79 N2: 编辑保存——RPC update 收到，切回查看态显示新目标且 ScrollView 仍挂载', async () => {
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).fill('原生夹具修改后的目标');
+    await goalPress('保存会话目标').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '原生夹具修改后的目标'));
+    await goalPanelLoc().getByText('原生夹具修改后的目标').waitFor({ state: 'visible' });
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    assert.equal((await sheetState()).hasScrollView, true);
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单79 N3: 再进编辑点「返回」——切回查看态', async () => {
+    await goalPress('编辑会话目标').click();
+    await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).waitFor({ state: 'visible' });
+    await goalPress('返回目标详情').click();
+    assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
+    await goalPress('编辑会话目标').waitFor({ state: 'visible' });
+  });
+  await check('派单79 N4: 暂停→RPC pause 切「继续」；继续→RPC resume 切回「暂停」', async () => {
+    await goalPress('暂停目标模式').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'pause'));
+    await goalPress('继续目标模式').waitFor({ state: 'visible' });
+    assert.equal(await goalPress('暂停目标模式').count(), 0);
+    await goalPress('继续目标模式').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'resume'));
+    await goalPress('暂停目标模式').waitFor({ state: 'visible' });
+  });
+  await check('派单79 N5: 删除二次确认→取消恢复→确认删除→RPC delete 并关闭面板', async () => {
+    await goalPress('删除会话目标').click();
+    await goalPress('确认删除会话目标').waitFor({ state: 'visible' });
+    assert.equal(await goalSheet.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'delete').length), 0);
+    await goalPress('取消删除').click();
+    await goalPress('编辑会话目标').waitFor({ state: 'visible' });
+    await goalPress('删除会话目标').click();
+    await goalPress('确认删除会话目标').click();
+    await goalSheet.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'delete'));
+    await goalPanelLoc().waitFor({ state: 'detached' });
+  });
+  await check('派单79 N6: !goal 加载态——静态测高无 ScrollView，根容器无 flex:1 塌陷', async () => {
+    await goalSheet.page.evaluate(() => { window.nativeRemoveGoal('a1'); window.nativeReopenGoalSheet(); });
+    await goalSheet.page.getByText('正在读取会话目标…').waitFor({ state: 'visible' });
+    const state = await sheetState();
+    assert.equal(state.hasScrollView, false);
+    assert.equal(state.mode, 'static');
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单79 N7: 删除失败——脱敏错误展示并回查看态，根容器无 flex:1 塌陷', async () => {
+    await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
+    await goalPanelLoc().waitFor({ state: 'visible' });
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('宿主暂时不可写 password=hunter2hunter2'));
+    await goalPress('删除会话目标').click();
+    await goalPress('确认删除会话目标').click();
+    await goalSheet.page.getByText('[REDACTED]').waitFor({ state: 'visible' });
+    const text = await goalPanelLoc().textContent();
+    assert.ok(!text.includes('hunter2hunter2'), 'the raw secret never renders');
+    assertNoStaticCollapse(await rootLayout());
+  });
+  await check('派单79 N8: goal 已空但退出发送失败——脱敏错误+关闭按钮，无读取占位、无塌陷（R2-G5-04）', async () => {
+    await goalSheet.page.evaluate(() => window.nativeFailNextGoalRpc('目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop', { clearGoal: true }));
+    await goalPress('删除会话目标').click();
+    await goalPress('确认删除会话目标').click();
+    await goalSheet.page.getByText('目标已删除，但退出指令发送失败').waitFor({ state: 'visible' });
+    const text = await goalPanelLoc().textContent();
+    assert.ok(text.includes('[REDACTED]'));
+    assert.ok(!text.includes('abcdefghijklmnop'));
+    assert.ok(!text.includes('正在读取会话目标'), 'no misleading loading placeholder');
+    assertNoStaticCollapse(await rootLayout());
+    await goalPress('关闭目标面板').click();
+    assert.equal(await goalPanelLoc().count(), 0);
+    assert.deepEqual(goalSheet.errors, []);
+  });
+  await goalSheet.page.close();
+  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch79 goal bottom-sheet dual-mode measure + full click chain)`);
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);
   throw error;

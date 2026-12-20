@@ -2,6 +2,8 @@ import React, { createContext, forwardRef, useContext, useState, useSyncExternal
 import { createPortal } from 'react-dom';
 import { AnnotationStore } from './shared/store.ts';
 import { scopeKey } from './shared/model.ts';
+// 派单 79：需求视图派生复用服务端/客户端共用的权威纯函数（仅类型导入 contracts，无运行时循环）。
+import { requirementViewOf } from './shared/requirements.ts';
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
@@ -15,6 +17,9 @@ export const controls = window.fixture = {
   storageOps: [],
   // Web DOM-anchor degradation reports forwarded through webDiagnosticRpc.
   webDiagnostics: [],
+  // 派单 79：目标/需求面板真实点击链路的 RPC 记录与失败注入。
+  goalCalls: [],
+  requirementCalls: [],
 };
 window.__toastErrors = [];
 window.__toastShows = [];
@@ -99,25 +104,59 @@ export const useComposers = selector => {
   const hostId = useContext(HostContext);
   return [composerFor(selector.agentId ?? 'a1', hostId)];
 };
-export const useAgent = (id, selector) => selector({ workspaceId: 'w1' });
+// ---- 派单 79：宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
+// 真实宿主：RPC 串行事务写 agent.metadata 后原生广播全端，客户端 useAgent 响应式重渲染。
+// 替身按同一节奏：写 metadata → emit() → 所有 useFixtureRevision 订阅者重渲染。
+const agentSnapshots = new Map(); // agentId -> { id, workspaceId, title, status, backgroundWork, metadata }
+function agentSnapshot(agentId) {
+  let snap = agentSnapshots.get(agentId);
+  if (!snap) {
+    snap = { id: agentId, workspaceId: 'w1', title: '会话 ' + agentId, status: 'running', backgroundWork: { count: 0 }, metadata: {} };
+    agentSnapshots.set(agentId, snap);
+  }
+  return snap;
+}
+controls.setAgentMetadata = (agentId, patch) => {
+  const snap = agentSnapshot(agentId);
+  snap.metadata = { ...snap.metadata, ...patch };
+  emit();
+};
+controls.removeAgentMetadataKeys = (agentId, keys) => {
+  const snap = agentSnapshot(agentId);
+  const next = { ...snap.metadata };
+  for (const key of keys) delete next[key];
+  snap.metadata = next;
+  emit();
+};
+controls.setAgentStatus = (agentId, status) => { agentSnapshot(agentId).status = status; emit(); };
+export const useAgent = (id, selector) => {
+  useFixtureRevision();
+  const agentId = typeof id === 'string' ? id : (id && id.id) || 'a1';
+  return selector(agentSnapshot(agentId));
+};
 export const useAgents = () => [];
-// 统一入口的目标/需求面板经 useRpc 调宿主；夹具未打开这些面板时不会触发。
+// 统一入口的目标/需求面板经 useRpc 调宿主（派单 79 起夹具真实挂载并驱动这两个面板）。
 export function useRpc(contract) {
   const hostId = useContext(HostContext);
   return async input => hostRpc(hostId, contract, input);
 }
 const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
-  return <div ref={ref} style={flat(style)} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
+  // RN View 基础样式：display:flex / flexDirection:column / alignItems:stretch / flexShrink:0，
+  // box-sizing: border-box；testID 透传为 data-testid 供真实 DOM 定位与测高（派单 79 布局保真）。
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
 });
-export const Text = ({ children, style }) => <span style={flat(style)}>{children}</span>;
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={flat(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} onClick={disabled ? undefined : onPress} style={flat(style)}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
 );
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
 export const Icon = ({ name }) => <span data-icon={name} />;
 export const Markdown = ({ children }) => <div data-markdown="true">{children}</div>;
-export const ScrollView = ({ children }) => <div style={{ display: 'flex', overflowX: 'auto' }}>{children}</div>;
+// RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
+export const ScrollView = ({ children, style, testID }) => (
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>{children}</div>
+);
 export const useToast = () => ({
   show(message, options) { window.__toastShows.push({ message, variant: options?.variant ?? 'default' }); },
   error(message) { window.__toastErrors.push(message); },
@@ -130,8 +169,8 @@ export const copyText = async text => {
 };
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
-export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable }) => (
-  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false}
+export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
+  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...flat(style) }}
     {...(value !== undefined ? { value } : { defaultValue })}
     onChange={event => onChangeText(event.target.value)} />
 );
@@ -195,6 +234,139 @@ async function runOp(server, hostId, request) {
   return snapshotOf(server, id);
 }
 function enqueue(server, work) { const result = server.queue.then(work, work); server.queue = result.catch(() => {}); return result; }
+
+// ---- 派单 79：目标/需求控制 RPC 替身（忠实 shared/goal/contracts 与 server/goal/engine 语义）----
+// metadata 键与 shared/goal/contracts.ts GOAL_METADATA_KEY、shared/contracts.ts METADATA_KEY 一致
+// （不直接 import contracts，避免与 SDK 替身别名形成运行时循环；键名由结构测试与契约单测锁定）。
+const GOAL_KEY = 'session-workbench-goal';
+const REQ_KEY = 'session-workbench-requirements';
+let goalFailure = null;
+/** 注入下一次目标 RPC 失败；clearGoal:true 模拟「宿主广播已置空目标但退出指令发送失败」（R2-G5-04）。 */
+controls.failNextGoalRpc = (message, { clearGoal = false } = {}) => { goalFailure = { message, clearGoal }; };
+function goalDocOf(agentId) { return agentSnapshot(agentId).metadata[GOAL_KEY] ?? null; }
+function writeGoal(agentId, doc) { controls.setAgentMetadata(agentId, { [GOAL_KEY]: doc }); }
+/** 种一个生效目标文档（形状与 newGoalDoc 一致，continuationCount 2 供「已续跑 2/30」断言）。 */
+controls.seedGoal = (agentId, text, patch = {}) => {
+  const now = Date.now();
+  const doc = {
+    version: 1, agentId, active: true, status: 'active', text, revision: 1,
+    createdAt: now, updatedAt: now, archivedAt: null,
+    lastActiveProvider: 'claude', lastActiveModel: 'qwen4-max', nativeGoalProvider: null,
+    continuationCount: 2, lastContinuedTurnId: null, maxContinuations: 30, origin: 'user',
+    ...patch,
+  };
+  writeGoal(agentId, doc);
+  return doc;
+};
+controls.removeGoal = agentId => controls.removeAgentMetadataKeys(agentId, [GOAL_KEY]);
+controls.goalDoc = agentId => goalDocOf(agentId);
+function hostGoalRpc(hostId, input) {
+  controls.goalCalls.push({ hostId, ...input });
+  if (goalFailure) {
+    const { message, clearGoal } = goalFailure;
+    goalFailure = null;
+    if (clearGoal) controls.removeGoal(input.agentId);
+    return Promise.reject(new Error(message));
+  }
+  const agentId = input.agentId;
+  const existing = goalDocOf(agentId);
+  const now = Date.now();
+  if (input.action === 'get') return Promise.resolve({ goal: existing });
+  if (input.action === 'set') {
+    const base = existing && existing.active ? existing : null;
+    const doc = {
+      version: 1, agentId, createdAt: now, continuationCount: 0, lastContinuedTurnId: null,
+      maxContinuations: 30, lastActiveProvider: null, lastActiveModel: null, nativeGoalProvider: null, origin: 'user',
+      ...(base ?? {}),
+      active: true, status: 'active', archivedAt: null, text: input.text,
+      revision: (base ? base.revision : 0) + 1, updatedAt: now,
+    };
+    writeGoal(agentId, doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'update') {
+    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法更新'));
+    const history = [...(existing.history ?? []), { text: existing.text, changeNote: input.changeNote ?? '', source: 'user', at: now }].slice(-20);
+    const doc = { ...existing, text: input.text, revision: existing.revision + 1, updatedAt: now, history };
+    writeGoal(agentId, doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'delete' || input.action === 'complete' || input.action === 'cancel') {
+    if (!existing) return Promise.resolve({ goal: null });
+    const status = input.action === 'delete' ? 'deleted' : input.action === 'complete' ? 'completed' : 'cancelled';
+    const doc = { ...existing, active: false, status, loop: undefined, updatedAt: now };
+    writeGoal(agentId, doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'pause') {
+    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法暂停'));
+    const doc = { ...existing, updatedAt: now, loop: { state: 'stalled', reason: 'user_paused', since: now, attempts: 0, lastTurnId: existing.loop?.lastTurnId ?? null } };
+    writeGoal(agentId, doc);
+    return Promise.resolve({ goal: doc });
+  }
+  if (input.action === 'resume') {
+    if (!existing || !existing.active) return Promise.reject(new Error('会话没有生效目标，无法恢复'));
+    const doc = {
+      ...existing, active: true, status: 'active', archivedAt: null, updatedAt: now,
+      continuationCount: existing.loop?.reason === 'max_continuations' ? 0 : existing.continuationCount,
+      loop: { state: 'resuming', reason: null, since: now, attempts: 0, lastTurnId: existing.loop?.lastTurnId ?? null },
+    };
+    writeGoal(agentId, doc);
+    return Promise.resolve({ goal: doc });
+  }
+  return Promise.reject(new Error('unexpected goal action ' + input.action));
+}
+/** 种需求会话文档（形状与 newRequirementSessionDoc + requirementItemSchema 一致）。 */
+controls.seedRequirements = (agentId, items) => {
+  const now = Date.now();
+  const doc = {
+    version: 1, agentId, nextSeq: items.length + 1, archivedAt: null, updatedAt: now,
+    items: items.map((item, index) => ({
+      id: 'R' + (index + 1), title: item.title, detail: item.detail ?? '', status: item.status ?? 'pending',
+      revision: 1, latestNote: item.latestNote, doneWhen: item.doneWhen, createdAt: now, updatedAt: now,
+    })),
+  };
+  controls.setAgentMetadata(agentId, { [REQ_KEY]: doc });
+  return doc;
+};
+controls.removeRequirements = agentId => controls.removeAgentMetadataKeys(agentId, [REQ_KEY]);
+function hostRequirementRpc(hostId, input) {
+  controls.requirementCalls.push({ hostId, ...input });
+  const agentId = input.agentId;
+  const doc = agentSnapshot(agentId).metadata[REQ_KEY] ?? null;
+  if (input.action === 'get' || input.action === 'refresh') return Promise.resolve(requirementViewOf(doc));
+  if (!doc) return Promise.reject(new Error('会话没有需求文档'));
+  const now = Date.now();
+  if (input.action === 'clear_closed') {
+    const items = doc.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    const next = { ...doc, items, updatedAt: now };
+    controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
+    return Promise.resolve(requirementViewOf(next));
+  }
+  if (input.action === 'set_status') {
+    const items = doc.items.map(item => item.id === input.itemId ? { ...item, status: input.status, revision: item.revision + 1, updatedAt: now } : item);
+    const next = { ...doc, items, updatedAt: now };
+    controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
+    return Promise.resolve(requirementViewOf(next));
+  }
+  return Promise.reject(new Error('unexpected requirement action ' + input.action));
+}
+
+// ---- 派单 79：桌面弹层壳体（忠实 Paseo 0.22.1 AnchoredSurface + boundedContent + MenuPage(rawPage)）----
+// 宿主模块 1395：MenuSurface max-height 440 / overflow hidden / scrollable:false；
+// MenuPage(rawPage)：flex-grow 1 / flex-shrink 1 / min-height 0。RN Yoga 默认 border-box。
+export function AnchoredSurface({ testID, children }) {
+  return (
+    <div data-testid={testID} data-anchored-surface="true" style={{ boxSizing: 'border-box', width: 400, maxWidth: '100%', maxHeight: 440, overflow: 'hidden', display: 'flex', flexDirection: 'column', background: '#fff', border: '1px solid #d4d4d8', borderRadius: 10, boxShadow: '0 8px 30px #0002' }}>
+      <div data-bounded-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minHeight: 0, overflow: 'hidden' }}>
+        <div data-menu-page="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minHeight: 0 }}>
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function hostRpc(hostId, contract, request) {
   if (contract.name === 'chat-annotations.search') return Promise.resolve({ items: [] });
   if (contract.name === 'web.annotations.diagnostic') {
@@ -205,6 +377,8 @@ function hostRpc(hostId, contract, request) {
     const server = serverFor(hostId);
     return enqueue(server, () => runOp(server, hostId, request));
   }
+  if (contract.name === 'session-workbench.goal.control') return hostGoalRpc(hostId, request);
+  if (contract.name === 'requirement-checklist.control') return hostRequirementRpc(hostId, request);
   return Promise.reject(new Error('unexpected rpc ' + contract.name));
 }
 function hostSubscribe(hostId, contract, input, onEvent) {
@@ -248,7 +422,10 @@ function registrationFor(hostId) {
   if (!reg) { reg = { pillItems: [], attachmentSources: [] }; registrations.set(hostId, reg); }
   return reg;
 }
-export const theme = { colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2'].map(key => [key, '#444'])) };
+export const theme = {
+  colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2', 'statusSuccess', 'statusWarning', 'statusDanger'].map(key => [key, '#444'])),
+  fontSize: { base: 14, sm: 12 },
+};
 export const layout = { compact: false, platform: 'web' };
 export function createClient(hostId = 's1') {
   const reg = registrationFor(hostId);
