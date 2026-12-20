@@ -73,7 +73,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.9（2026-12-20）
 
 派单 83（R27）：根治移动端目标面板与同类需求面板下滑反弹无法滚到底部（基线 dev `448419a` / v0.1.8，仅推 dev 不发版，待主控验收后由 `release.mjs` 转正为 v0.1.9）：
 
