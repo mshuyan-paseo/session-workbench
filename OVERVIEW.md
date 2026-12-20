@@ -73,7 +73,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.12（2026-12-20）
 
 - 派单 100-C（R31，audit-98-g2 立项根治 + L-5 旧宿主兼容精简，仅推 dev 不发版）：① SW-1 全屏目标编辑屏防丢草稿——`GoalEditScreen` 仅按 agentId 键控（移除 revision remount 键），远程 revision 更新时未修改草稿静默同步、未保存草稿保留并温和提示「目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。」，保存成功刷新基线清空提示；面板原地编辑三态骨架零回归。② SW-2 Web 批注高亮 `renderMarks` 每帧每 pane 只建一次 messageId→元素索引，批注循环 O(1) 查表（O(消息+批注)），锚点/rowId/排除列表语义不变。③ L-5 宿主底线 `>=0.21.5` → `>=0.22.0`（四机统一 0.22.1），移除三处 <0.22.0 旧宿主降级分支（统一入口 workspace.archive.before try/catch、客户端 addSlashCommand 缺失守卫、批注独立注册包装器同类 try/catch），对应单测改为 fail-fast 契约；旧持久化数据兼容零改动。先红后绿与全门禁证据见 artifacts/optimize-check-97/fix-100c-sw-ag-dsh/。
 - 派单 94（R4-B-01 + 同类批注草稿段陈旧措辞，纯文档现时态摘要同步，零运行时/测试改动，按选项 B 仅推 dev 不空发版）：「会话目标胶囊」摘要段对齐派单 83 双态测高契约（有 goal 外层与滚动区 `flex: 1, minHeight: 0` 弹性可滚到底、`!goal` `flexShrink: 1, minHeight: 0` 绝不塌陷）与派单 86 原地就地编辑（三态同一 `ScrollView`、顶部「保存/取消/保存后通知」、无内部标题、底部元信息原位、全屏 `GoalEditScreen`/`GoalEditor` 独立保留）；批注草稿段「原样显示错误」更正为经 `shared/sanitize.ts` 脱敏显示（对齐 R2-G5-03 客户端错误出口统一 `sanitizeError`）。历史版本说明原文不动。
