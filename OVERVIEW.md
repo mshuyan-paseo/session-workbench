@@ -73,7 +73,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.1.7（2026-12-20）
 
 派单 74：目标面板对齐 Codex 功能 + 操作栏置顶防 440px 裁切 + 暂停/继续/标记完成闭环：
 
