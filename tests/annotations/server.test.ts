@@ -253,24 +253,20 @@ test('a confirmed (forced) archive still cleans drafts through agent.archive.aft
   assert.deepEqual(await readdir(folder), [], 'cleanup ran only after the confirmed archive');
   assert.deepEqual(await before({ workspace: { id: 'w1' } }), { warnings: [] });
 }));
-test('on a host without workspace.archive.before the plugin loads and logs the degradation', async () => withFolder(async folder => {
+test('L-5: a host rejecting workspace.archive.before fails the load instead of degrading (floor >=0.22.0)', async () => withFolder(async folder => {
+  // 派单 100-C L-5 契约变更依据（SELF-CHECK 兼容三分法·旧宿主降级清理，同类横扫第二处）：
+  // manifest 底线 >=0.22.0、四机统一 0.22.1，workspace.archive.before 必然在位；
+  // 宿主拒绝该钩子时加载即失败（fail-fast），绝不静默降级为无警告照常加载。
   const storage = new TrackingStorage(folder);
   await seedDraft(storage, 'a1');
-  const handlers = new Map<string, Handler>(), hooks = new Map<string, Handler>(), warnings: string[] = [];
-  contribute({
+  const handlers = new Map<string, Handler>(), hooks = new Map<string, Handler>();
+  assert.throws(() => contribute({
     handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
     addHook(name: string, handler: Handler) {
-      // The host-provided SDK adapter on Paseo < 0.22.0 rejects the unknown hook name.
       if (name === 'workspace.archive.before') throw new Error(`Unknown lifecycle hook: ${name}`);
       hooks.set(name, handler);
     },
-  } as unknown as Parameters<typeof contribute>[0], { warn: message => warnings.push(message) }, storage);
-  assert.equal(typeof hooks.get('agent.archive.after'), 'function', 'the cleanup hook still registers');
-  assert.equal(handlers.size, 5, 'every RPC/subscription still registers');
-  assert.equal(warnings.length, 1);
-  assert.ok(warnings[0].startsWith('[chat-annotations]'), warnings[0]);
-  assert.ok(warnings[0].includes('workspace.archive.before'), warnings[0]);
-  assert.ok(warnings[0].includes('Unknown lifecycle hook'), warnings[0]);
+  } as unknown as Parameters<typeof contribute>[0], { warn: () => {} }, storage), /Unknown lifecycle hook: workspace.archive.before/);
 }));
 test('the first state RPC sweeps confirmed-archived drafts across pages, keeps live and invisible drafts, and only runs once', async () => withFolder(async folder => {
   const storage = new TrackingStorage(folder);

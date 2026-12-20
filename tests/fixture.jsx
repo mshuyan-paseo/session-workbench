@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from '../index.client.tsx';
 import { controls, client, createClient, PillHost, AnchoredSurface, HostContext, theme, layout } from 'browser-test-host';
-import { GoalPanel } from '../client/goal/goal-panel';
+import { GoalEditScreen, GoalPanel } from '../client/goal/goal-panel';
 import { RequirementPanel } from '../client/requirements/requirement-panel';
 
 function Composer({ agentId, hostId = 's1', fixed = true }) {
@@ -89,12 +89,22 @@ function WorkbenchHost() {
     </div>
   </HostContext.Provider>;
 }
+// 派单 100-C SW-1：全屏目标编辑屏（Command Center「设置会话目标」路径）真实挂载入口，
+// 经与生产一致的 HostContext/useRpc/useAgent 替身链路；远程 revision 广播经 seedGoal 模拟。
+function GoalEditHost() {
+  return <HostContext.Provider value="s1">
+    <div data-goal-edit-host="true" style={{ position: 'fixed', left: 20, top: 20, width: 480, zIndex: 101, background: '#fff', border: '1px solid #ddd', borderRadius: 12, boxSizing: 'border-box' }}>
+      <GoalEditScreen theme={theme} layout={layout} params={{ agentId: 'a1' }} openScreen={() => {}} host={{ id: 's1', label: 'Test host s1' }} />
+    </div>
+  </HostContext.Provider>;
+}
 function App() {
   const [agent, setAgent] = useState('a1');
   const [hostB, setHostB] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [epoch, setEpoch] = useState(0);
   const [workbench, setWorkbench] = useState(false);
+  const [goalEdit, setGoalEdit] = useState(false);
   controls.switchAgent = setAgent;
   // Remount the panel so the pill re-runs tagComposerPane against the current
   // scroll-anchor variant (a DOM attribute change alone never re-tags).
@@ -112,10 +122,13 @@ function App() {
   };
   controls.mountWorkbench = () => setWorkbench(true);
   controls.unmountWorkbench = () => setWorkbench(false);
+  controls.mountGoalEdit = () => setGoalEdit(true);
+  controls.unmountGoalEdit = () => setGoalEdit(false);
   return <>
     {panelOpen && <AgentPanel key={`${agent}-${epoch}`} agentId={agent} />}
     {hostB && <HostBPanel />}
     {workbench && <WorkbenchHost />}
+    {goalEdit && <GoalEditHost />}
   </>;
 }
 // Simulates the host streaming a reply: one text node per animation frame is

@@ -6,6 +6,8 @@ import contribute from "../../index.server.ts";
  * 统一入口生命周期回归（第 2 轮验收返工 #5）：
  * workspace.archive.before 的解除函数必须纳入统一 cleanup，
  * 否则插件重载/停止时该钩子泄漏（旧处理器继续引用已停止的存储实例）。
+ * 派单 100-C L-5：底线抬升 >=0.22.0 后移除 <0.22.0 降级分支——
+ * 宿主拒绝该钩子时加载即失败（fail-fast），绝不静默降级。
  */
 
 function createFakeServer(options: { rejectArchiveBefore?: boolean } = {}) {
@@ -42,15 +44,10 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(f.hooks.size, 0, "全部钩子解除，无泄漏");
 });
 
-test("统一入口：<0.22.0 宿主 workspace.archive.before 降级，cleanup 仍完整幂等", async () => {
+test("统一入口：L-5 底线 >=0.22.0——宿主拒绝 workspace.archive.before 时加载即失败（绝不静默降级）", async () => {
+  // L-5 契约变更依据（派单 100-C，SELF-CHECK 兼容三分法·旧宿主降级清理）：
+  // 四机已统一 0.22.1，manifest 底线 >=0.22.0 内 workspace.archive.before 必然在位；
+  // 不支持的宿主由 manifest 底线拒装，代码不再吞错降级。
   const f = createFakeServer({ rejectArchiveBefore: true });
-  const cleanup = contribute(f.server as any);
-  assert.equal(f.hooks.has("workspace.archive.before"), false);
-  assert.equal(f.hooks.size, 4, "其余四个钩子照常注册");
-  await cleanup();
-  await cleanup(); // 幂等
-  assert.equal(f.hooks.size, 0);
-  for (const name of ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after"]) {
-    assert.ok(f.removed.includes(name));
-  }
+  assert.throws(() => contribute(f.server as any), /Unknown lifecycle hook: workspace.archive.before/);
 });

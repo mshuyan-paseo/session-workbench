@@ -16,6 +16,7 @@
   2. 清除（面板按钮名，批注 2；RPC 仍为 `action: "delete"`）时若会话 `status === "running"`，同步发送唯一 `messageId` 的退出指令（含 `<!-- GOAL_CANCELLED -->` 指引）；空闲清除不发指令；任何待发续跑定时器被取消；面板写操作有互斥锁，失败展示脱敏错误不吞异常。
   3. 派单 79 / 83 面板结构（根治编辑白屏 + 三正交按钮 + 批注 2 改名「清除」+ 派单 83 根治移动端下滑反弹无法滚到底部，对齐 Codex 与宿主 `MenuSurface` `maxHeight: 440, overflow: hidden` / 底抽屉 80% 屏高裁切边界）：外层容器按 Paseo v0.22.1 官方原始画布弹层双态契约（`popover.tsx:64-67`、`menu-surface.tsx MenuSheetCanvasBody`、`menu-sheet-layout.ts resolveSheetCanvasScrollContentHeight`、`bottom-sheet-scope.tsx getScrollStyleSizing`）——有 `goal`（查看/确认清除/编辑三态均挂载纵向 `ScrollView`）时 `flex: 1, minHeight: 0`，由宿主明确高度约束、弹性滚动器 `flexible=true` 可滚到底；`!goal`（加载/错误态，无 `ScrollView`）时 `flexShrink: 1, minHeight: 0`，绝不使用 `flex: 1`（静态自动测高 `rawStaticMeasure { flexShrink: 0 } + rawSheetBodyClipped { flexShrink: 1, minHeight: 0, overflow: hidden }` 无确定高度，Yoga 下 `flex: 1` 即 `flexBasis: 0` 塌陷为 0px 白屏）；无硬编码 `maxHeight`。派单 83 根治：旧 `flexGrow: 0` 滚动器在短目标动态贴合后锁入 `intrinsicScrollHeight`（`bodyTruncated`），更新为长目标时宿主切 `rawStaticMeasure` 无界测高、`scrollLayoutHeight===scrollContentHeight`（可滚余量 0）、外层 80% 屏高 `overflow: hidden` 裁切 → iOS 仅弹性回弹无法滚到底；改 `flex: 1` 后 `intrinsicScrollHeight=false`、`flexible=true`，长目标在正文区内滚动到底。查看态：顶部固定操作区（`flexShrink: 0`）承载状态/进度行（执行状态含停止原因 + 已续跑 n/30）与三正交按钮——编辑（`Icon Pencil`）、暂停/继续互斥主控（`Pause`/`Play`：`paused` 或 `stalled` 显示「继续」调 `resume`，否则显示「暂停」调 `pause`）、清除（`Trash2` 红色危险态，accessibilityLabel「清除会话目标」；二次确认在顶部操作区原地展示，文案「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」，确认按钮「确认清除」accessibilityLabel「确认清除会话目标」、取消「取消清除」）；错误提示位固定在操作区下方、`ScrollView` 上方；中间可滚动正文（`ScrollView flex: 1, minHeight: 0` + `contentContainerStyle={{ paddingBottom: 4 }}`，无固定 maxHeight，由宿主 440px / 80% 屏高统一约束）仅承载目标全文（派单 91：滚动正文区仅承载目标全文，不展示 AI 来源与修订历史，2026-12-20 用户明确精简；来源/理由/历史仅服务端 metadata 留痕供审计）；底部紧凑元信息行（状态 · Provider · 模型，`flexShrink: 0`）。2000/8000 字长目标操作按钮在组件树中严格位于 `ScrollView` 之前、永不被裁切。编辑态（派单 86 原地就地编辑，整张面板三段骨架不动）：查看/确认清除/编辑三态始终渲染同一棵三段骨架——顶部固定区（`testID goal-panel-header`，`flexShrink: 0`：第一行状态/进度行原位保留 + 第二行同一排按钮槽统一 `minHeight compact?36:28`、`flexDirection row / flexWrap wrap / alignItems center / gap`）→ 中间同一个 `ScrollView` 实例（`testID goal-panel-scroll`，`flex: 1, minHeight: 0`，`keyboardShouldPersistTaps="handled"`，切态零卸载/零重挂载 `hasScrollView` 恒 true）→ 底部元信息行（`testID goal-panel-meta`，`flexShrink: 0`，三态原位保留）。编辑态仅把按钮槽原地切换为「保存」（主色填充 `c.accent`+`c.accentForeground`、`Icon Check`、accessibilityLabel「保存会话目标」、保存中显示「保存中…」、空白/纯空白草稿或 busy 禁用 `disabled={busy || !draft.trim()}`）+「取消」（复用 `ActionButton` 与查看态同尺寸描边、accessibilityLabel「取消编辑会话目标」、不发 update RPC 恢复查看态原目标完整保留）+ 同排轻量「保存后通知」开关（`accessibilityRole switch`、accessibilityLabel「保存后立即通知会话按新目标执行」、`accessibilityState={{ checked: notify }}`、`Icon CheckSquare/Square`、默认 true 可切换、不单独占整行窄屏/大字号安全换行）；中间正文原地替换为多行 `TextInput`（accessibilityLabel「会话目标全文」）：原生端 `Platform.OS!=='web'` `scrollEnabled={false}`、无硬 `maxHeight`、`minHeight 120` 由 `BottomSheetTextInput`(UITextView) 按多行文本自然撑高（短目标紧凑贴合、8000 字长目标自然展开不缩扁）、滚动全部交由外层唯一 `ScrollView` 零嵌套滚动冲突，`contentContainerStyle` 绝不设 `flexGrow: 1`（防短目标误拉满 80% 屏高）；桌面 Web 端 `flex: 1, minHeight 160` 填满 440px 弹层扣除固定头尾后的中间区并在需要时顺畅滚动、编辑态 `contentContainerStyle flexGrow: 1`。移除多余「编辑会话目标」内部标题（宿主底抽屉已有「会话目标」标题）与仅供面板用的 `GoalPanelEditor` 包装，面板直接复用 `useGoalEditorState`（进入编辑以最新 `goal.text` 重置草稿、`notify=true`、清空旧错误，保存成功切回查看态）；查看态与编辑态共用同一个顶部 `accessibilityRole alert` 错误位，保存/暂停/清除失败统一脱敏展示，保存失败保持 `mode==="edit"` 且草稿不丢。空白/纯空白输入禁用保存；编辑改字点「取消」不保存、原目标完整保留；保存 RPC 失败脱敏报错且保留用户草稿不丢；面板编辑态与全屏 `GoalEditScreen` 共用同一编辑器状态 hook，零重复逻辑，全屏 `GoalEditor`/`GoalEditScreen` 原有功能与测试零回归。「完成」按钮移除（与「清除」功能重复，Codex 四正交操作 set/pause/resume/clear 无单独完成命令）；服务端 `goalControlRpc` `complete` 动作、`action: "delete"` 与历史 `status: "deleted"`、AI `session_goal_complete` 工具（含 R24 未闭需求守卫）保留，协议与旧数据向后兼容。批注 1：以上全部操作与边界（含暂停/继续连续切换与 RPC 失败脱敏不崩、加载态与清除失败错误态桌面/移动双端无塌陷且错误与关闭按钮可见）在桌面 AnchoredSurface 与移动 BottomSheetScope 双测高真实浏览器 E2E 中完整覆盖。
   4. 派单 74 暂停/完成通知（服务端行为保留，派单 79 后面板不再暴露「完成」按钮，complete 仅经 AI 工具/RPC 调用）：`pause` 仅生效目标可暂停（事务内新鲜读核实，无生效目标直白中文拒绝），写 `loop stalled/user_paused` 并立即取消全部定时器与确认标志；实时快照 `running` 时同步发 `buildGoalPauseMessage()`（`goal-pause` 唯一 messageId，ref=revision），发送失败统一脱敏报错「目标已暂停，但暂停通知发送失败：…」。`complete` 关闭目标清空 loop 后，实时 `running` 时同步发 `buildGoalCompleteNoticeMessage()`（`goal-complete-exit`），发送失败脱敏报错「目标已标记完成，但结束通知发送失败：…」（与 delete 同型）；空闲均不发通知。全部新增文案零裸 /goal。
+  5. 派单 100-C SW-1（audit-98-g2 建议修复根治）：Command Center「设置会话目标」打开的全屏编辑屏 `GoalEditScreen` 防丢草稿——仅按 `agentId` 键控（移除 `revision` remount 键）；远程 revision 更新（AI `session_goal_update` 或另一端编辑）到达时：① 草稿未修改（`draft === baseText`）静默同步最新正文并更新基线；② 已有未保存改动（`draft !== baseText`）保留用户草稿不丢弃，并显示温和中文提示「目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。」；本地保存成功后以保存正文刷新基线并清空提示。提示仅在全屏编辑器（`GoalEditorFields`）渲染；面板原地编辑（`GoalPanel`）布局与三态共用骨架零回归。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `面板 set 创建目标`
@@ -51,6 +52,11 @@
   - `tests/native-ui.mjs` :: `派单83 N14: 长目标四条路径`
   - `tests/native-ui.mjs` :: `派单83 N15: 编辑态 + 软键盘 300px`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单83：!goal 加载态/错误态根容器 flexShrink:1/minHeight:0`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单100-C SW-1: 全屏编辑屏远程 revision+1`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单100-C SW-1: 全屏编辑屏仅按 agentId 键控`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单100-C SW-1: 面板原地编辑零回归`
+  - `tests/browser.mjs` :: `派单100-C G16: 全屏编辑屏远程 revision+1`
+  - `tests/native-ui.mjs` :: `派单100-C N20: 全屏编辑屏远程 revision+1`
 
 ### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
 - 状态：`active`
@@ -221,6 +227,7 @@
 - 验收场景与真实宿主契约：
   1. 真实 Chromium E2E（verify:ui test:browser）覆盖选区建批注、汇总附件内容与顺序、编辑/删除、发送后清理、双主机隔离、锚点退化诊断、失败提示。
   2. 围栏结构单测覆盖反引号碰撞、大小写结束标签、伪造标题、多行问题围栏 opener 中和。
+  3. 派单 100-C SW-2（audit-98-g2 可选优化）：`renderMarks` 每帧每 pane 只构建一次 `messageId→元素` 索引（O(消息数)），批注循环改 O(1) 查表，消除原 O(批注数×消息数) 逐条全量过滤；锚点/rowId/排除列表语义与唯一命中判定不变，既有浏览器 E2E 回归全绿。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/browser.mjs` :: `selection context menu creates the aggregate attachment`
@@ -262,7 +269,7 @@
 ### REQ-12：批注归档保护与保守清理（继承 chat-annotations）
 - 状态：`active`
 - 来源：历史提交与文档还原（待用户核对）——继承自 `chat-annotations` 仓库（OVERVIEW.md v0.5.0/v0.4.0 节）
-- 原始需求：归档工作区前若有未发送批注草稿先警告阻止非强制归档，用户确认后才清理；只清理宿主明确确认归档（archivedAt）会话的草稿，仅「列表里看不到」不清理（projectless 会话不可见不等于结束）；不完整遍历零删除；低于 0.22.0 宿主优雅降级为无警告照常加载。
+- 原始需求：归档工作区前若有未发送批注草稿先警告阻止非强制归档，用户确认后才清理；只清理宿主明确确认归档（archivedAt）会话的草稿，仅「列表里看不到」不清理（projectless 会话不可见不等于结束）；不完整遍历零删除；派单 100-C L-5 修订：manifest 底线抬升 `>=0.22.0`（四机统一 0.22.1），移除 <0.22.0 旧宿主降级分支——`workspace.archive.before` 为底线内必然支持的钩子，宿主拒绝时加载即失败（fail-fast），绝不静默降级；旧持久化数据兼容不动。
 - 验收场景与真实宿主契约：
   1. `workspace.archive.before` 只读统计（v2 优先于遗留孪生文件不重复计数），有草稿返回警告；`agent.archive.after` 才真正清理。
   2. 启动清扫带 includeArchived 全量分页，50 页上限/无 cursor 视为不完整零删除；失败记警告下次重试。
@@ -271,7 +278,7 @@
   - `tests/annotations/server.test.ts` :: `workspace.archive.before warns with the unsent draft count`
   - `tests/annotations/server.test.ts` :: `an agent merely absent from the archived-inclusive list keeps its drafts`
   - `tests/annotations/server.test.ts` :: `an incomplete 50-page agent walk removes no drafts`
-  - `tests/annotations/server.test.ts` :: `on a host without workspace.archive.before the plugin loads`
+  - `tests/annotations/server.test.ts` :: `L-5: a host rejecting workspace.archive.before fails the load`
 
 ### REQ-13：批注草稿目录无损迁移
 - 状态：`active`
@@ -329,7 +336,7 @@
   1. 注入时钟与失败注入下后台链路零 unhandledRejection（process 级监听断言）；dispose 后到期定时器不再发送。
   2. send 替身严格还原 0.22.0/0.22.1 判重契约（同 id 同文本幂等、同 id 不同文本永久冲突；0.22.1 复核未变），引擎连续续跑 messageId 绝不重复。
      派单 73-A：续跑 messageId 的 ref 改为定长 `r{revision}-c{序号}-{turnId sha256 前 8 位十六进制}`（turnId 为空不带哈希段），不再拼接任意长度原始 turnId，杜绝真实 ACP 回环（acp:<messageId> 包装）下的递归嵌套膨胀；messageId 仍唯一且防重安全。
-  3. 统一入口 cleanup 解除全部五个钩子（含 0.22.0 引入、0.22.1 复核在位的 workspace.archive.before）；低版本宿主降级路径 cleanup 仍完整幂等。
+  3. 统一入口 cleanup 解除全部五个钩子（含 0.22.0 引入、0.22.1 复核在位的 workspace.archive.before）。派单 100-C L-5：移除 <0.22.0 降级分支，宿主拒绝 workspace.archive.before 时加载即失败（fail-fast，绝不静默降级）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/engine.test.ts` :: `后台失败零 unhandledRejection`
@@ -337,7 +344,7 @@
   - `tests/goal/mid-session.test.ts` :: `真实 ACP 回环：5 轮续跑 messageId 定长 ≤120、无二次嵌套、lastContinuedTurnId ≤128、防重仍有效（派单 73-A）`
   - `tests/goal/engine.test.ts` :: `dispose 取消全部定时器`
   - `tests/shared/unified-server.test.ts` :: `统一入口：workspace.archive.before 注册且 dispose 时解除`
-  - `tests/shared/unified-server.test.ts` :: `统一入口：<0.22.0 宿主 workspace.archive.before 降级`
+  - `tests/shared/unified-server.test.ts` :: `统一入口：L-5 底线 >=0.22.0`
 
 ### REQ-17：目标胶囊如实反映执行状态并可恢复
 - 状态：`active`
@@ -493,7 +500,7 @@
 - 来源：用户原始指令（2026-12-20 批注正式拍板，`batch: 22cfec1d-273b-4c42-b36e-bf3666789f24` 批注 2「同意」；派单 67。主控已核实 Paseo 0.22.0 web-ui 客户端源码及 agy 1.6.1 全文扫描 /goal 误触事实）
 - 原始需求：将目标模式升级为单一权威架构——由客户端 `addSlashCommand("goal")` 在消息发出前全权拦截并接管 `/goal`，彻底杜绝底层 provider（Claude/Antigravity/Codex/OMP）原生 `/goal` 劫持、双轨状态漂移及 Stop hook 无视跨主机 waitingOn 空转烧额度。
 - 验收场景与真实宿主契约：
-  1. 客户端注册 `addSlashCommand({ name:"goal", context:"agent", description:"设置、恢复或清除当前会话目标（由会话工作台统一接管）", argumentHint:"<目标内容> | pause | resume | clear（留空打开面板）" })`（argumentHint 派单 74 对齐 Codex 四子命令）；宿主依据（0.22.0 web-ui 主控核实；0.22.1 web bundle 复核未变）：拦截发生在发送前（命中短路执行插件回调，不调发送接口），优先级 Paseo 内置客户端命令 > 插件命令 > Provider 原生命令，自动补全 mergeSlashCommandSources 跳过 provider 广播的同名 /goal。兼容守卫：仅 `typeof client.addSlashCommand === "function"` 时注册（manifest 底线 >=0.21.5），cleanup 纳入 removers。
+  1. 客户端注册 `addSlashCommand({ name:"goal", context:"agent", description:"设置、恢复或清除当前会话目标（由会话工作台统一接管）", argumentHint:"<目标内容> | pause | resume | clear（留空打开面板）" })`（argumentHint 派单 74 对齐 Codex 四子命令）；宿主依据（0.22.0 web-ui 主控核实；0.22.1 web bundle 复核未变）：拦截发生在发送前（命中短路执行插件回调，不调发送接口），优先级 Paseo 内置客户端命令 > 插件命令 > Provider 原生命令，自动补全 mergeSlashCommandSources 跳过 provider 广播的同名 /goal。派单 100-C L-5：manifest 底线抬升 >=0.22.0（addSlashCommand 自 0.22.0 在位、四机统一 0.22.1），移除旧宿主缺失守卫直接注册，cleanup 纳入 removers；宿主缺失该 API 时加载即失败（fail-fast）。
   2. 单一权威解析纯函数 `parseGoalSlashArgs`（shared/goal/parse.ts，客户端与单测共用）：trim 空 → open（openScreen session-goal-edit + agentId）；clear/cancel 整词忽略大小写 → delete RPC；pause 整词忽略大小写 → pause RPC（派单 74）；resume 整词忽略大小写 → resume RPC；其余非空文本 → set RPC（notify:true），超 8000 字抛清晰中文错误（不前端截断、不静默吞掉）。服务端 `parseGoalCommand` 与 `applyCommand` 同步识别 `/goal pause`、`/goal resume` 为 CLI（paseo send）兜底，与面板 RPC 完全同语义（派单 74）。
   3. control 语义收口：set notify:true 新建发启动通知、替换生效目标发变更通知；resume 仅生效目标可恢复（拒绝复活 deleted/completed/cancelled）；closeGoal（delete/complete/cancel//goal clear）显式清空 loop，杜绝关闭后残留过期执行态。
   4. 废弃双轨 nativeGoalProvider 宽限让出特判：移除 applyCommand 原生段写入与 reconcileNow native-grace 分支及相关死代码（nativeGraceMs/reopened/native-grace 触发源）；schema 保留 nativeGoalProvider（null/string）与 native_loop_lost 容忍旧历史文档，不升 version，新写入统一 null；服务端 turn.before/turn.after applyCommand 与 recoverOfflineGoal 保留为 CLI（paseo send）/插件离线兜底。
@@ -513,7 +520,7 @@
   - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash clear/cancel 整词忽略大小写 → RPC delete；resume → RPC resume`
   - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash pause 整词忽略大小写 → RPC pause（派单 74）`
   - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash 目标文本 → RPC set notify:true；超 8000 字拒绝且不截断不静默`
-  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash 旧宿主无 addSlashCommand 优雅降级；cleanup 正确解除注册`
+  - `tests/ui-structure/goal-slash.structure.test.tsx` :: `slash L-5 底线 >=0.22.0：无 addSlashCommand 的宿主加载即失败`
   - `tests/requirements/client.test.ts` :: `统一入口注册需求胶囊（连同目标/批注入口），cleanup 正确注销全部注册`
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配`
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：用户目标文本原样透传（不改用户自己写的内容）`
@@ -568,6 +575,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 100-C（R31，audit-98-g2 SW-1 建议修复 + SW-2 可选优化根治 + L-5 旧宿主兼容精简；基线 dev `db46998` / v0.1.11，仅推 dev 不发版）：① SW-1 全屏目标编辑屏防丢草稿——GoalEditScreen 移除 revision remount 键（仅按 agentId 键控），useGoalEditorState 新增 baseText 权威基线追踪：远程 revision 更新时未修改草稿（draft === baseText）静默同步最新正文、已修改草稿保留不丢弃并显示温和提示「目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。」，本地保存成功后以保存正文刷新基线/草稿并清空提示；提示仅 GoalEditorFields 渲染，面板原地编辑三态共用骨架零回归。② SW-2 Web 批注高亮 renderMarks 每帧每 pane 只建一次 messageId→元素索引，批注循环改 O(1) 查表（O(消息+批注)），锚点/rowId/排除列表语义不变。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1），移除三处 <0.22.0 旧宿主降级分支（index.server.ts workspace.archive.before try/catch、index.client.tsx addSlashCommand 缺失守卫、同类横扫发现的 server/annotations/index.ts createAnnotationsServer try/catch），对应三处单测改为 fail-fast 契约（宿主拒绝底线内必然支持的 API 时加载即失败）；旧账本/旧格式数据迁移与兼容代码零改动。先红后绿：旧 db46998 代码上新结构用例红（草稿被远程修订重置为最新正文）、browser G16 / native N20 红（温和提示永不出现），证据 artifacts/optimize-check-97/fix-100c-sw-ag-dsh/；根治后全门禁绿 + verify:ui 5 连跑 0 失败。REQ-01/09/12/16/21 同步修订并绑定新测试。
 - `2026-12-20`：派单 91（R30，用户明确精简目标面板查看态；基线 dev `44facc4` / v0.1.10，仅推 dev 不发版）：目标面板滚动区（查看态）仅展示目标正文 `goal.text`，彻底移除「目标来源（AI 根据你的消息启动 · 理由）」与「修订历史（最近 N 条）」渲染块；服务端持久化契约零改动——`agent.metadata["session-workbench-goal"]` 仍完整记录 `origin/rationale/triggerMessageId/history`（最近 20 条）供审计，GoalPill 胶囊「AI 根据你的消息启动」提示保留，顶部固定区（goal-panel-header）、原地编辑态、底部元信息（goal-panel-meta）与双态测高契约原位不动。REQ-01 验收场景 3、REQ-18 验收场景 4、REQ-20 验收场景 2 按新需求改写，REQ-18/REQ-20 结构绑定同步至反向锁定测试（origin ai + rationale + 多条 history 齐全时滚动区仅 goal.text，整个面板零渲染来源/理由/修订历史/changeNote/历史正文）；browser G8 / native N13/N14 底部哨兵移至 8000 字 goal.text 正文末尾（DOM Range 精确量取哨兵字形矩形，滚到底仍严格落在可见边界内），metadata 仍种入 origin ai + rationale + 3 条 history 并锁定零渲染；G4/N2 增补保存后新正文恰现一次、仅存于 history 的旧正文零渲染、metadata history 忠实递增断言（G14/G15/R6 与 N17/N18/N19 服务端替身契约回归不变）。先红后绿：旧 44facc4 未改 goal-panel.tsx 上更新后测试红基线实测在案（结构 2/70 红、browser G4 红、native N2 红，artifacts/goal-zero/fix-91/red-baseline.txt）；根治后全套门禁全绿（typecheck 0 错、单测 300/300、vitest 196/196、UI 结构 70/70、verify:ui 5 连跑 0 失败 browser 52/native 33、build:check、check-host-compile --managed-install、check-requirements/check-docs/check-log-sanitize 全 PASS），git diff 44facc4 -- server/ shared/ index.server.ts 为空。
 - `2026-12-20`：派单 89-B（R3-G4-01 根治，仅测试替身与文档，零生产运行时代码改动）：两套 UI E2E 的目标/需求控制 RPC 替身（`tests/browser-host.jsx` hostGoalRpc/hostRequirementRpc、`tests/native-ui.mjs` nativeGoalRpc/nativeRequirementRpc）严格对齐真实服务端契约——set 替换重置续跑计数/历史/loop/来源并保留 createdAt/revision（engine.ts:517-557）、update 历史末条写新正文/changeNote trim 回退默认/复活非生效文档/上限 20/无文档拒绝（engine.ts:324-351）、需求 set_status 无文档与已归档拒绝/未知编号列有效编号/同状态幂等/写固定 latestNote（service.ts:106-132），clear_closed 对齐 service.ts:88-98。新增 RPC 直调契约回归 browser G14/G15/R6 与 native N17/N18/N19（与生产 useRpc 同一替身入口），先红后绿（旧替身 G14/N17 continuationCount actual 7≠0 红基线、既有 47+30 断言全过；根治后全绿）；G4/N2 四处保存后正文断言同步为 exact 精确匹配（替身历史忠实写新正文后正文与历史同含新文本，语义不变、定位更严、非削弱）。全套门禁全绿（typecheck/单测 300/vitest 196/UI 结构 70/verify:ui 5 连跑 browser 52 native 33/build:check/managed-install/三门禁），git diff 生产目录为空。需求条目与既有绑定不变（无需求语义变更）；证据见 artifacts/goal-zero/fix-89B/report.md。
 - `2026-12-20`：派单 82-C（R26 共享门禁 U0–U5 升级）：按 U1「UI 需求禁纯静态绑定」为命中 UI 词且仓内已有真实浏览器/原生 E2E 的 active/auto 条目如实补齐 real 绑定（沿用 REQ-17 既定「真实渲染/交互层 + 逻辑/结构测试」惯例，仅补绑既有真实用例，未改生产代码、未新增测试、未弱化规则）：REQ-04（胶囊隐藏）→ browser G7 清除关闭弹层 / native N5 清除关闭面板；REQ-05（胶囊最新目标全文唯一权威、面板显示）→ browser G4 修改保存后面板显示新目标；REQ-15（面板/弹窗/胶囊 toast 脱敏错误展示）→ browser G11 保存失败脱敏保留草稿、a failed host write 批注编辑错误、CA-B1 官方 useToast 桥；REQ-18（胶囊标 AI 来源、面板显示 rationale）→ browser G8 / native N13（LONG_GOAL_PATCH origin ai + rationale 真实渲染）；REQ-20（面板修订历史可查看）→ browser G8 / native N14（修订历史末条哨兵真实滚到底可见）；REQ-21（斜杠空参打开面板）→ browser G3 编辑面真实渲染（slash 拦截/解析逻辑仍由 goal-slash.structure 与 parse 绑定覆盖）；REQ-22（面板展开态完成判据）→ browser R1 展开完成标准/关单按钮、R2 标记完成、native N16 移动底抽屉。逐条依据见 artifacts/goal-zero/r26-fix-82C/report.md。

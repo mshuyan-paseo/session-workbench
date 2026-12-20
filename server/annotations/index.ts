@@ -150,14 +150,9 @@ export function createAnnotationsServer(
   options: AnnotationsServerOptions = {},
 ) {
   const handlers = createAnnotationsHandlers(log, storage, options);
-  // The runtime SDK is host-provided: on Paseo < 0.22.0 addHook rejects the unknown hook
-  // name, so degrade to the pre-0.22.0 behavior (no warning) instead of failing the load —
-  // the manifest floor stays >=0.21.5.
-  try {
-    server.addHook('workspace.archive.before', handlers.workspaceArchiveBefore);
-  } catch (error) {
-    log.warn(sanitizeText(`[chat-annotations] 宿主不支持 workspace.archive.before，未发送批注草稿的归档警告未启用：${error instanceof Error ? error.message : String(error)}`));
-  }
+  // 派单 100-C L-5（同类横扫第二处）：manifest 底线 >=0.22.0，workspace.archive.before 必然在位，
+  // 移除 <0.22.0 try/catch 降级，直接注册；不支持的宿主由 manifest 底线拒装。
+  server.addHook('workspace.archive.before', handlers.workspaceArchiveBefore);
   server.addHook('agent.archive.after', handlers.archiveAfter);
   server.handle(mobileStateRpc, handlers.mobileState);
   server.handle(annotationsStateSubscription, handlers.watchState);

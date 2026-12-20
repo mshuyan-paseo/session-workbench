@@ -1038,6 +1038,40 @@ try {
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
   });
+  await check('派单100-C G16: 全屏编辑屏远程 revision+1——未保存草稿保留且温和提示；保存后提示清空；未修改草稿静默同步', async () => {
+    // 种一个 revision 2 的生效目标并挂载全屏编辑屏（Command Center 路径）。
+    await page.evaluate(() => { window.fixture.seedGoal('a1', '原始权威目标正文', { revision: 2 }); window.fixture.mountGoalEdit(); });
+    const editHost = page.locator('[data-goal-edit-host]');
+    const input = editHost.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    // 初始加载：编辑器同步权威正文（挂载时 goal 可能尚未到达，加载后必须静默补齐）。
+    await page.waitForFunction(() => document.querySelector('[data-goal-edit-host] textarea')?.value === '原始权威目标正文');
+    // 用户输入未保存草稿。
+    await input.fill('用户正在编辑的草稿');
+    // 模拟远程 revision+1（AI session_goal_update 或另一端编辑）：宿主写 metadata 后广播。
+    await page.evaluate(() => {
+      const doc = window.fixture.goalDoc('a1');
+      window.fixture.seedGoal('a1', '远程更新后的最新正文', { revision: doc.revision + 1, history: [...(doc.history ?? []), { text: '远程更新后的最新正文', changeNote: 'AI 整理更新', source: 'ai', at: Date.now() }] });
+    });
+    // 草稿保留不丢弃 + 温和中文提示可见。
+    await editHost.getByText('目标已被更新，已保留你的当前草稿，保存将覆盖最新正文').waitFor({ state: 'visible' });
+    assert.equal(await input.inputValue(), '用户正在编辑的草稿', 'the unsaved draft must survive the remote revision bump');
+    await page.screenshot({ path: join(evidenceDir, 'dispatch100c-goal-edit-remote-notice.png') });
+    // 保存：update 携带用户草稿；成功后提示清空。
+    await editHost.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'update' && c.text === '用户正在编辑的草稿'));
+    await page.waitForFunction(() => !document.querySelector('[data-goal-edit-host]')?.textContent.includes('目标已被更新'));
+    assert.equal(await input.inputValue(), '用户正在编辑的草稿');
+    // 未修改草稿（draft === baseText）：再次远程更新静默同步最新正文，无提示。
+    await page.evaluate(() => {
+      const doc = window.fixture.goalDoc('a1');
+      window.fixture.seedGoal('a1', '第二次远程静默更新', { revision: doc.revision + 1 });
+    });
+    await page.waitForFunction(() => document.querySelector('[data-goal-edit-host] textarea')?.value === '第二次远程静默更新');
+    assert.equal(await editHost.getByText(/目标已被更新/).count(), 0, 'an unmodified draft syncs silently without a notice');
+    await page.evaluate(() => { window.fixture.unmountGoalEdit(); window.fixture.removeGoal('a1'); });
+    await page.locator('[data-goal-edit-host]').waitFor({ state: 'detached' });
+  });
   // ---- 派单 89-B（R3-G4-01）：RPC 替身契约保真回归（对齐真实 engine.ts:324-351/517-557 与 service.ts:88-132）----
   // 直接驱动替身 RPC（与生产 useRpc 同一入口），验证 set 替换重置、update 历史新正文、set_status 完整契约。
   await check('派单89-B G14: set 替换目标清零续跑计数/历史/loop/来源并保留 createdAt/revision（engine.setGoalTransaction 契约）', async () => {

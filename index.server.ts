@@ -90,13 +90,11 @@ export default function contribute(server: PluginServerContext) {
     }),
   ];
 
-  // < 0.22.0 宿主不支持 workspace.archive.before：优雅降级为无警告（manifest 底线 >=0.21.5）。
+  // 派单 100-C L-5（SELF-CHECK 兼容三分法·旧宿主降级清理）：manifest 底线抬升 >=0.22.0，
+  // 四机已统一 0.22.1，workspace.archive.before 为底线内必然支持的钩子——移除 <0.22.0 try/catch
+  // 降级分支，直接注册（不支持的宿主由 manifest 底线拒装，不再静默降级）。
   // 解除函数必须纳入统一 cleanup，否则重载/停止时钩子泄漏。
-  try {
-    unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
-  } catch (error) {
-    log(`宿主不支持 workspace.archive.before，未发送批注草稿的归档警告未启用：${sanitizeText(error)}`);
-  }
+  unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
 
   server.handle(requirementRpc, requirements.control);
   server.handle(goalControlRpc, async (input, context) => {

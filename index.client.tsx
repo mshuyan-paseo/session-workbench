@@ -105,35 +105,34 @@ export default function contribute(client: PluginClientContext) {
   // 派单 67：客户端 addSlashCommand("goal") 全权接管 /goal——宿主在发送消息前拦截，
   // 优先级高于 Provider 原生命令，杜绝底层执行器原生目标循环劫持与双轨漂移。
   // 派单 74：对齐 Codex 四子命令——pause 暂停 / resume 继续 / clear 清除 / 文本设目标。
-  // 兼容守卫：manifest 底线 >=0.21.5 的旧宿主可能无此 API，缺失时优雅降级。
-  if (typeof client.addSlashCommand === 'function') {
-    removers.push(client.addSlashCommand({
-      name: 'goal',
-      context: 'agent',
-      description: '设置、恢复或清除当前会话目标（由会话工作台统一接管）',
-      argumentHint: '<目标内容> | pause | resume | clear（留空打开面板）',
-      onSubmit: async ({ args, agent, rpc, openScreen }) => {
-        const parsed = parseGoalSlashArgs(args);
-        if (parsed.kind === 'open') {
-          openScreen({ screenId: 'session-goal-edit', params: { agentId: agent.id } });
-          return;
-        }
-        if (parsed.kind === 'delete') {
-          await rpc(goalControlRpc, { agentId: agent.id, action: 'delete' });
-          return;
-        }
-        if (parsed.kind === 'pause') {
-          await rpc(goalControlRpc, { agentId: agent.id, action: 'pause' });
-          return;
-        }
-        if (parsed.kind === 'resume') {
-          await rpc(goalControlRpc, { agentId: agent.id, action: 'resume' });
-          return;
-        }
-        await rpc(goalControlRpc, { agentId: agent.id, action: 'set', text: parsed.text, notify: true });
-      },
-    }));
-  }
+  // 派单 100-C L-5：manifest 底线抬升 >=0.22.0（addSlashCommand 自 0.22.0 在位，四机统一 0.22.1），
+  // 移除旧宿主缺失守卫，直接注册；cleanup 纳入 removers。
+  removers.push(client.addSlashCommand({
+    name: 'goal',
+    context: 'agent',
+    description: '设置、恢复或清除当前会话目标（由会话工作台统一接管）',
+    argumentHint: '<目标内容> | pause | resume | clear（留空打开面板）',
+    onSubmit: async ({ args, agent, rpc, openScreen }) => {
+      const parsed = parseGoalSlashArgs(args);
+      if (parsed.kind === 'open') {
+        openScreen({ screenId: 'session-goal-edit', params: { agentId: agent.id } });
+        return;
+      }
+      if (parsed.kind === 'delete') {
+        await rpc(goalControlRpc, { agentId: agent.id, action: 'delete' });
+        return;
+      }
+      if (parsed.kind === 'pause') {
+        await rpc(goalControlRpc, { agentId: agent.id, action: 'pause' });
+        return;
+      }
+      if (parsed.kind === 'resume') {
+        await rpc(goalControlRpc, { agentId: agent.id, action: 'resume' });
+        return;
+      }
+      await rpc(goalControlRpc, { agentId: agent.id, action: 'set', text: parsed.text, notify: true });
+    },
+  }));
   if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {

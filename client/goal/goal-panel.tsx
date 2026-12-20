@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps, type PluginScreenProps } from "@getpaseo/plugin/client";
@@ -33,6 +33,11 @@ import type { GoalLiveStore } from "./live-runtime";
  * notify=true、清空旧错误，保存成功切回查看态）。原生端 TextInput scrollEnabled={false}、无硬 maxHeight、
  * minHeight 120 按内容自然撑高（滚动交由外层唯一 ScrollView）；桌面 Web 端 flex: 1 / minHeight 160 填满中间区。
  * 全屏设置屏 GoalEditor / GoalEditScreen 原有功能与测试零回归。
+ * 派单 100-C SW-1（audit-98-g2 建议修复根治）：全屏编辑屏防丢草稿——GoalEditScreen 仅按 agentId 键控
+ * （移除 revision remount 键），useGoalEditorState 追踪 baseText 权威基线：远程 revision 更新时
+ * ① 草稿未修改（draft === baseText）静默同步最新正文并更新基线；② 已有未保存改动（draft !== baseText）
+ * 保留用户草稿不丢弃并显示温和中文提示（GoalEditorFields 渲染，面板骨架零回归不渲染提示）；
+ * 本地保存成功后以保存正文刷新 baseText/草稿并清空提示。面板原地编辑布局与三态共用骨架零回归。
  * 「完成」与「清除」（原「删除」）功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除「完成」；
  * 批注 2：退出按钮统一改名「清除」对齐 Codex clear；服务端 action delete 与 status deleted 不变（向后兼容）。
  * 服务端 goalControlRpc complete 动作与 AI session_goal_complete 工具保留（协议向后兼容）。
@@ -87,14 +92,31 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
 }
 
 /** 编辑器共享状态与保存逻辑（派单 79 拆分）：面板编辑态与全屏设置屏复用同一 hook，零重复逻辑。
- * 互斥锁防重入；失败经 sanitizeError 脱敏展示，绝不吞错。 */
+ * 互斥锁防重入；失败经 sanitizeError 脱敏展示，绝不吞错。
+ * 派单 100-C SW-1：baseText 追踪草稿所基于的权威正文；远程正文变化时未修改草稿静默同步、
+ * 已修改草稿保留并置 remoteNotice 温和提示；保存成功刷新基线并清空提示。 */
 function useGoalEditorState(agentId: string, goal: GoalDoc | null, onSaved?: (doc: GoalDoc | null, notify: boolean) => void) {
   const call = useRpc(goalControlRpc);
   const [draft, setDraft] = useState(goal?.text ?? "");
+  const [baseText, setBaseText] = useState(goal?.text ?? "");
   const [notify, setNotify] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
   const operating = useRef(false);
+
+  // 远程 revision 更新（宿主广播 goal 变化）不再经 remount 丢草稿：
+  // 未修改草稿静默同步最新正文；已有未保存改动保留草稿并温和提示（保存将覆盖最新正文）。
+  useEffect(() => {
+    if (!goal || goal.text === baseText) return;
+    if (draft === baseText) {
+      setDraft(goal.text);
+      setBaseText(goal.text);
+      setRemoteNotice(null);
+    } else {
+      setRemoteNotice("目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。");
+    }
+  }, [goal, draft, baseText]);
 
   async function save() {
     const text = draft.trim();
@@ -104,6 +126,9 @@ function useGoalEditorState(agentId: string, goal: GoalDoc | null, onSaved?: (do
       const result = goal
         ? await call({ agentId, action: "update", text, notify })
         : await call({ agentId, action: "set", text, notify });
+      // 保存成功：以权威保存正文刷新基线与草稿（去首尾空白归一），清空远程更新提示。
+      const savedText = result.goal?.text ?? text;
+      setBaseText(savedText); setDraft(savedText); setRemoteNotice(null);
       onSaved?.(result.goal, notify);
     } catch (e) {
       setError(sanitizeError(e));
@@ -113,12 +138,13 @@ function useGoalEditorState(agentId: string, goal: GoalDoc | null, onSaved?: (do
   }
 
   /** 派单 86：面板进入编辑态时以最新 goal.text 重置草稿、通知开关默认开启、清空旧错误。
-   * 全屏 GoalEditor 不调用此函数（挂载即初始化），行为零回归。 */
+   * 全屏 GoalEditor 不调用此函数（挂载即初始化），行为零回归。
+   * 派单 100-C SW-1：重置同时刷新 baseText 基线并清空远程更新提示。 */
   function reset(text: string) {
-    setDraft(text); setNotify(true); setError(null);
+    setDraft(text); setBaseText(text); setNotify(true); setError(null); setRemoteNotice(null);
   }
 
-  return { draft, setDraft, notify, setNotify, busy, error, save, reset };
+  return { draft, setDraft, notify, setNotify, busy, error, remoteNotice, save, reset };
 }
 type GoalEditorState = ReturnType<typeof useGoalEditorState>;
 
@@ -135,7 +161,7 @@ function GoalEditorFields({ state, theme, layout, bounded = false }: {
   const m = trackMetrics(compact);
   const base = fontSizeOf(theme, "base", compact ? 15 : 14);
   const sm = fontSizeOf(theme, "sm", compact ? 13 : 12);
-  const { draft, setDraft, notify, setNotify, busy, error } = state;
+  const { draft, setDraft, notify, setNotify, busy, error, remoteNotice } = state;
   return (
     <View style={{ gap: m.gap }}>
       <TextInput
@@ -170,6 +196,8 @@ function GoalEditorFields({ state, theme, layout, bounded = false }: {
         <Icon name={notify ? "CheckSquare" : "Square"} size={m.statusIcon} color={notify ? c.accent : c.foregroundMuted} />
         <Text style={{ flex: 1, fontSize: sm, color: c.foreground }}>保存后立即通知会话按新目标执行</Text>
       </Pressable>
+      {/* 派单 100-C SW-1：远程修订温和提示（仅全屏编辑器渲染；面板原地编辑骨架零回归不渲染）。 */}
+      {!!remoteNotice && <Text accessibilityLabel="目标远程更新提示" style={{ fontSize: sm, color: c.foregroundMuted }}>{remoteNotice}</Text>}
       {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
     </View>
   );
@@ -481,7 +509,9 @@ export function GoalEditScreen({ theme, layout, params }: PluginScreenProps) {
         <Text style={{ fontSize: sm, color: c.foregroundMuted }}>缺少会话参数，请从会话上下文打开。</Text>
       ) : (
         <>
-          <GoalEditor key={`${agentId}:${goal?.revision ?? 0}`} agentId={agentId} theme={theme} layout={layout} goal={goal} onSaved={(_doc, notify) => setSaved(notify ? "notified" : "quiet")} />
+          {/* 派单 100-C SW-1：仅按 agentId 键控——远程 revision 更新不再 remount 丢草稿，
+              草稿保护与温和提示由 useGoalEditorState 的 baseText 基线策略接管。 */}
+          <GoalEditor key={agentId} agentId={agentId} theme={theme} layout={layout} goal={goal} onSaved={(_doc, notify) => setSaved(notify ? "notified" : "quiet")} />
           {saved && (
             <Text style={{ fontSize: sm, color: c.statusSuccess }}>
               {saved === "notified" ? "目标已保存，已通知会话按新目标执行。" : "目标已保存（未发送会话通知）。"}

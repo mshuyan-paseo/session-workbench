@@ -571,6 +571,8 @@ export const client = {
   addComposerPillItem(item) { pillItems.push(item); emit(); return () => { const i = pillItems.indexOf(item); if (i >= 0) pillItems.splice(i, 1); emit(); }; },
   addScreen(screen) { screens.push(screen); emit(); return () => { const i = screens.indexOf(screen); if (i >= 0) screens.splice(i, 1); emit(); }; },
   addCommandCenterItem(item) { window.commandCenterItems.push(item.id); return () => {}; },
+  // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
+  addSlashCommand(def) { (window.nativeSlashCommands = window.nativeSlashCommands || []).push(def); return () => {}; },
   addTimelineRenderer(renderer) { renderers.push(renderer); emit(); return () => { const i = renderers.indexOf(renderer); if (i >= 0) renderers.splice(i, 1); emit(); }; },
   addTimelineTransformer(transformer) { transformers.push(transformer); return () => { const i = transformers.indexOf(transformer); if (i >= 0) transformers.splice(i, 1); }; },
   composers(selector) { return [composerFor(selector.agentId ?? 'a1')]; },
@@ -608,7 +610,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from './index.client.tsx';
 import { client, Pills, PluginMessage, ManualScreenHost, BottomSheetScope, theme, layout } from 'native-test-host';
-import { GoalPanel } from './client/goal/goal-panel';
+import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
 import { RequirementPanel } from './client/requirements/requirement-panel';
 import * as selectionMenu from './client/annotations/native-selection-menu.ts';
 window.EMPTY_SYNC_PASSES_BEFORE_REPORT = selectionMenu.EMPTY_SYNC_PASSES_BEFORE_REPORT;
@@ -624,6 +626,12 @@ if (pageParams.get('workbench') === 'goal') {
     </BottomSheetScope>;
   }
   createRoot(document.getElementById('root')).render(<GoalSheet />);
+} else if (pageParams.get('workbench') === 'goal-edit') {
+  // 派单 100-C SW-1：移动端全屏目标编辑屏（Command Center 路径）——远程 revision 更新草稿保护。
+  function GoalEditPage() {
+    return <GoalEditScreen theme={theme} layout={layout} params={{ agentId: 'a1' }} openScreen={() => {}} host={{ id: 's1', label: 'Test host' }} />;
+  }
+  createRoot(document.getElementById('root')).render(<GoalEditPage />);
 } else if (pageParams.get('workbench') === 'requirements') {
   // 派单 83：移动端底抽屉测高页——只挂载真实 RequirementPanel（同类滚动反模式一并根治）。
   function RequirementSheet() {
@@ -1319,6 +1327,35 @@ try {
     assert.deepEqual(goalSheet.errors, []);
   });
   await goalSheet.page.close();
+  // ---- 派单 100-C SW-1（N20）：全屏目标编辑屏远程 revision+1 草稿保护（移动端紧凑布局）----
+  const goalEditPage = await openPage('?workbench=goal-edit');
+  await check('派单100-C N20: 全屏编辑屏远程 revision+1——未保存草稿保留且温和提示；保存后提示清空；未修改草稿静默同步', async () => {
+    await goalEditPage.page.evaluate(() => window.nativeSeedGoal('a1', '原始权威目标正文', { revision: 2 }));
+    const input = goalEditPage.page.getByRole('textbox', { name: '会话目标全文' });
+    await input.waitFor({ state: 'visible' });
+    await goalEditPage.page.waitForFunction(() => document.querySelector('textarea')?.value === '原始权威目标正文');
+    await input.fill('用户正在编辑的草稿');
+    // 模拟远程 revision+1（AI session_goal_update 或另一端编辑）：宿主写 metadata 后广播。
+    await goalEditPage.page.evaluate(() => {
+      const doc = window.nativeGoalDoc('a1');
+      window.nativeSeedGoal('a1', '远程更新后的最新正文', { revision: doc.revision + 1, history: [...(doc.history ?? []), { text: '远程更新后的最新正文', changeNote: 'AI 整理更新', source: 'ai', at: Date.now() }] });
+    });
+    await goalEditPage.page.getByText('目标已被更新，已保留你的当前草稿，保存将覆盖最新正文').waitFor({ state: 'visible' });
+    assert.equal(await input.inputValue(), '用户正在编辑的草稿', 'the unsaved draft must survive the remote revision bump');
+    await goalEditPage.page.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await goalEditPage.page.waitForFunction(() => window.nativeGoalCalls.some(c => c.action === 'update' && c.text === '用户正在编辑的草稿'));
+    await goalEditPage.page.waitForFunction(() => !document.body.textContent.includes('目标已被更新'));
+    assert.equal(await input.inputValue(), '用户正在编辑的草稿');
+    // 未修改草稿（draft === baseText）：再次远程更新静默同步最新正文，无提示。
+    await goalEditPage.page.evaluate(() => {
+      const doc = window.nativeGoalDoc('a1');
+      window.nativeSeedGoal('a1', '第二次远程静默更新', { revision: doc.revision + 1 });
+    });
+    await goalEditPage.page.waitForFunction(() => document.querySelector('textarea')?.value === '第二次远程静默更新');
+    assert.equal(await goalEditPage.page.getByText(/目标已被更新/).count(), 0, 'an unmodified draft syncs silently without a notice');
+    assert.deepEqual(goalEditPage.errors, []);
+  });
+  await goalEditPage.page.close();
   // ---- 派单 83 N16：RequirementPanel 移动底抽屉同类滚动根治 ----
   const reqSheet = await openPage('?workbench=requirements');
   const reqPanelSel = '[data-testid="requirement-checklist-panel"]';

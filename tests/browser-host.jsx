@@ -469,6 +469,8 @@ export function createClient(hostId = 's1') {
     addCommandCenterItem() { return () => {}; },
     addAction() { return () => {}; },
     addKeybinding() { return () => {}; },
+    // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
+    addSlashCommand() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
   };
 }

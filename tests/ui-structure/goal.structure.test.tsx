@@ -69,6 +69,8 @@ function pillComponent(id: string): any {
     addCommandCenterItem: () => () => {},
     addAction: () => () => {},
     addKeybinding: () => () => {},
+    // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
+    addSlashCommand: () => () => {},
     rpc: async () => ({}),
     subscribe: () => subscribeHandle,
     composers: () => [],
@@ -910,4 +912,88 @@ test("派单74：goalPillLabel paused 态含已暂停（即使实时 running）"
   setGoalSnapshot("agent-a", goalDoc({ loop: pausedLoop })); // harness 快照 status=running
   const pill = await pillNode(Component, pillProps());
   expect(pill.label).toContain("已暂停");
+});
+
+// ---------------------------------------------------------------------------
+// 派单 100-C SW-1：全屏目标编辑屏防丢草稿（audit-98-g2 SW-1 根治）
+// GoalEditScreen 仅按 agentId 键控（移除 revision remount 键）；远程 revision 更新时
+// 未修改草稿静默同步、已修改草稿保留并温和提示、本地保存成功后刷新基线并清空提示。
+// 面板原地编辑（GoalPanel）布局与三态共用骨架零回归。
+// ---------------------------------------------------------------------------
+
+const editScreenProps = (patch: any = {}) => ({
+  theme, layout: wide, params: { agentId: "agent-a" }, openScreen: () => {}, host: { id: "h", label: "H" }, ...patch,
+});
+
+test("派单100-C SW-1: 全屏编辑屏远程 revision+1——未保存草稿保留且温和提示；保存后提示清空；未修改草稿静默同步", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "update") {
+      const next = goalDoc({ text: input.text, revision: 4 });
+      setGoalSnapshot("agent-a", next);
+      return { goal: next };
+    }
+    return { goal: null };
+  };
+  const renderer = await renderStructure(h(GoalEditScreen, editScreenProps()));
+  const input = () => renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  expect(input().props.value).toBe("完成统一会话工作台的全部实测验证");
+  // 用户输入未保存草稿。
+  await act(async () => { input().props.onChangeText("用户正在编辑的草稿"); });
+  // 模拟远程 revision+1（AI session_goal_update 或另一端编辑）：宿主广播触发重渲染。
+  await act(async () => {
+    setGoalSnapshot("agent-a", goalDoc({ text: "远程更新后的最新正文", revision: 3 }));
+    renderer.update(h(GoalEditScreen, editScreenProps()));
+  });
+  // 草稿保留不丢弃 + 温和中文提示。
+  expect(input().props.value).toBe("用户正在编辑的草稿");
+  expect(textsOf(renderer.toJSON()).join(" ")).toContain("目标已被更新，已保留你的当前草稿，保存将覆盖最新正文");
+  // 保存：update 携带用户草稿；成功后提示清空、草稿成为新基线。
+  await pressByLabel(renderer, "保存会话目标");
+  const call = harness.rpcCalls.find((c) => c.input?.action === "update");
+  expect(call?.input.text).toBe("用户正在编辑的草稿");
+  expect(textsOf(renderer.toJSON()).join(" ")).not.toContain("目标已被更新");
+  expect(input().props.value).toBe("用户正在编辑的草稿");
+  // 未修改草稿（draft === baseText）远程更新静默同步最新正文，无提示。
+  await act(async () => {
+    setGoalSnapshot("agent-a", goalDoc({ text: "第二次远程静默更新", revision: 5 }));
+    renderer.update(h(GoalEditScreen, editScreenProps()));
+  });
+  expect(input().props.value).toBe("第二次远程静默更新");
+  expect(textsOf(renderer.toJSON()).join(" ")).not.toContain("目标已被更新");
+  await unmountStructure(renderer);
+});
+
+test("派单100-C SW-1: 全屏编辑屏仅按 agentId 键控——切会话重挂载初始化，草稿绝不跨会话残留", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ text: "会话甲的目标全文" }));
+  setGoalSnapshot("agent-b", goalDoc({ agentId: "agent-b", text: "会话乙的目标全文" }));
+  const renderer = await renderStructure(h(GoalEditScreen, editScreenProps()));
+  const input = () => renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  await act(async () => { input().props.onChangeText("甲会话未保存草稿"); });
+  await act(async () => { renderer.update(h(GoalEditScreen, editScreenProps({ params: { agentId: "agent-b" } }))); });
+  expect(input().props.value).toBe("会话乙的目标全文");
+  expect(textsOf(renderer.toJSON()).join(" ")).not.toContain("甲会话未保存草稿");
+  await unmountStructure(renderer);
+});
+
+test("派单100-C SW-1: 面板原地编辑零回归——远程 revision+1 草稿保留，三态骨架与按钮槽原位不动", async () => {
+  setGoalSnapshot("agent-a", goalDoc());
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  await pressByLabel(renderer, "编辑会话目标");
+  const input = renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  await act(async () => { input.props.onChangeText("面板未保存草稿"); });
+  await act(async () => {
+    setGoalSnapshot("agent-a", goalDoc({ text: "远程新正文", revision: 3 }));
+    renderer.update(h(GoalPanel, panelProps()));
+  });
+  expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!.props.value).toBe("面板未保存草稿");
+  const flat = flattenTree(renderer.toJSON());
+  for (const testID of ["goal-panel-header", "goal-panel-scroll", "goal-panel-meta"]) {
+    expect(flat.some((n) => n.props?.testID === testID), `骨架缺 ${testID}`).toBe(true);
+  }
+  for (const label of ["保存会话目标", "取消编辑会话目标", "保存后立即通知会话按新目标执行"]) {
+    expect(flat.some((n) => n.props?.accessibilityLabel === label), `按钮槽缺 ${label}`).toBe(true);
+  }
+  assertNoNestedButtons(renderer.toJSON());
+  await unmountStructure(renderer);
 });

@@ -2,7 +2,7 @@
  * G2 runtime structure scenarios — 派单 67：客户端 addSlashCommand("goal") 全权接管。
  * 用真实 contribute 入口 + 忠实宿主替身验证：注册契约（name/context/description/argumentHint）、
  * 空参开面板、clear/cancel→delete、resume→resume、文本→set(notify:true)、超 8000 拒绝、
- * 无 addSlashCommand 的旧宿主优雅降级、cleanup 正确解除。
+ * L-5 底线 >=0.22.0 无 addSlashCommand 加载即失败（派单 100-C）、cleanup 正确解除。
  */
 import { expect, test } from "vitest";
 import contribute from "../../index.client";
@@ -87,11 +87,12 @@ test("slash 目标文本 → RPC set notify:true；超 8000 字拒绝且不截�
   cleanup();
 });
 
-test("slash 旧宿主无 addSlashCommand 优雅降级；cleanup 正确解除注册", () => {
+test("slash L-5 底线 >=0.22.0：无 addSlashCommand 的宿主加载即失败；cleanup 正确解除注册", () => {
+  // L-5 契约变更依据（派单 100-C，SELF-CHECK 兼容三分法·旧宿主降级清理）：
+  // addSlashCommand 自 0.22.0 在位、四机统一 0.22.1，底线 >=0.22.0 内必然可用；
+  // 移除缺失守卫后，缺失即加载失败（fail-fast），不再静默降级。
   const legacy = slashClient({ withSlash: false });
-  const cleanupLegacy = contribute(legacy.client);
-  expect(legacy.registered.length).toBe(0);
-  expect(() => cleanupLegacy()).not.toThrow();
+  expect(() => contribute(legacy.client)).toThrow();
 
   const f = slashClient();
   const cleanup = contribute(f.client);

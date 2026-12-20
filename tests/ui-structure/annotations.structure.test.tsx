@@ -89,6 +89,8 @@ function createStorageDouble() {
     addCommandCenterItem: () => () => {},
     addAction: () => () => {},
     addKeybinding: () => () => {},
+    // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
+    addSlashCommand: () => () => {},
   };
   return { client, apply, notes: () => JSON.parse(raws.get(scopeKey(scope)) ?? EMPTY_RAW).notes };
 }
@@ -302,6 +304,8 @@ test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销
     addCommandCenterItem: (def: any) => { registered.push(`cc:${def.id}`); return () => {}; },
     addAction: (def: any) => { registered.push(`action:${def.id}`); return () => {}; },
     addKeybinding: () => () => {},
+    // L-5（派单 100-C）：底线 >=0.22.0 直接注册 /goal 斜杠命令，注册/解除面同步纳入断言。
+    addSlashCommand: (def: any) => { registered.push(`slash:${def.name}`); return () => { released.push(`slash:${def.name}`); }; },
   };
   const cleanup = contribute(client as any);
   expect(registered).toContain("annotations");
@@ -309,6 +313,7 @@ test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销
   expect(registered).toContain("session-goal");
   expect(registered).toContain("source:chat-annotations");
   expect(registered).toContain("screen:manual-annotation".replace("manual-annotation", "session-goal-edit"));
+  expect(registered).toContain("slash:goal");
   await cleanup();
-  expect(released).toEqual(["annotations", "requirement-checklist", "session-goal"]);
+  expect(released).toEqual(["annotations", "requirement-checklist", "session-goal", "slash:goal"]);
 });

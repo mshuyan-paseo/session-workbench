@@ -417,9 +417,19 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
       const scope = tagged.scope, notes = runtime.registry.get(scope).store.drafts(scope);
       if (!notes.length) continue;
       const messages = pane.querySelectorAll<DomElement>('[data-message-id]');
+      // 派单 100-C SW-2（audit-98-g2 可选优化）：每帧每 pane 只构建一次 messageId→元素索引
+      // （O(消息数)），批注循环改 O(1) 查表，消除原 O(批注数×消息数) 的逐条全量过滤；
+      // 锚点/rowId/排除列表语义不变（rowId 过滤仍逐候选执行，唯一命中判定不变）。
+      const byMessageId = new Map<string, DomElement[]>();
+      for (const el of Array.from(messages)) {
+        const id = el.dataset.messageId;
+        if (!id) continue;
+        const bucket = byMessageId.get(id);
+        if (bucket) bucket.push(el); else byMessageId.set(id, [el]);
+      }
       for (const note of notes) {
-        const candidates = Array.from(messages).filter(el => el.dataset.messageId === note.anchor.messageId &&
-          (!note.anchor.rowId || el.closest<DomElement>('[data-history-row-id]')?.dataset.historyRowId === note.anchor.rowId));
+        const candidates = (byMessageId.get(note.anchor.messageId) ?? []).filter(el =>
+          !note.anchor.rowId || el.closest<DomElement>('[data-history-row-id]')?.dataset.historyRowId === note.anchor.rowId);
         if (candidates.length !== 1) continue;
         const message = candidates[0];
         const kept = affected && !affected.has(message) ? previous.get(note.id) : undefined;
