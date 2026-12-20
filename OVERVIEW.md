@@ -1,6 +1,6 @@
 # 会话工作台
 
-版本历史见文末「版本说明」，需要 Paseo 守护进程与客户端 0.21.5 或更高版本（清单要求 `>=0.21.5`；SDK pin 对齐 `0.22.0`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
+版本历史见文末「版本说明」，需要 Paseo 守护进程与客户端 0.21.5 或更高版本（清单要求 `>=0.21.5`；SDK pin 对齐 `0.22.1`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
@@ -78,6 +78,8 @@ node scripts/check-host-compile.mjs . --managed-install
 - `complete` 运行中同步发结束通知（`goal-complete-exit`，与 delete 同型），发送失败脱敏报错；新增文案零裸 /goal。
 - 斜杠命令对齐 Codex 四子命令：`pause | resume | clear | <目标内容>`，argumentHint 同步更新。
 - GoalPanel 结构重做：顶部固定操作区（状态/进度 + 编辑/暂停·继续/完成/删除 + 错误位 + 分隔线）→ 中间有界滚动正文（目标全文/AI 来源/修订历史）→ 底部元信息行；外层 maxHeight 432 对齐宿主 MenuSurface 440 裁切边界，2000 字长目标按钮永不裁切；编辑模式输入框限高、返回/保存同行。
+
+派单 76-C：SDK 对齐 Paseo `0.22.1`（devDependency `@getpaseo/plugin` `0.22.0` → `0.22.1`，lock 同步，未引入 `zod-aot`），派单 74 全部改动原样保留。真实 `0.22.1` 宿主只读核验：21/21 锚点 PASS；`addSlashCommand` 注册校验与合并优先级（内置客户端命令 > 插件命令 > Provider 原生命令，`mergeSlashCommandSources` 同名跳过）契约未变；`MenuSurface` `maxHeight: 440` 与弹层结构未变；`EnrichedMarkdownManager` 选区菜单接口未变（上游 v0.22.0/v0.22.1 `ManagerInterface` 与 `NativeComponent` 字节全等，Manager 实现差异仅为内部依赖注入与渲染管线，不触及选区菜单）；`waitingOn/localWaitingOn/nextTurnPending` 投影、`agent_request_key_conflict` 判重、`workspace.archive.before` 钩子与通知/定时任务 `tool_call` 投影均在 0.22.1 安装复核在位。
 
 ### v0.1.6（2026-12-20）
 
