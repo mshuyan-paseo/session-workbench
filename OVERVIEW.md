@@ -76,7 +76,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.2.0（2026-12-21）
 
 - 派单 109-B（F4 根治 + F2 契约锁死，基线 dev `02ced87e` / v0.1.12，仅推 dev 不发版）：全账号耗尽等待诚实展示——切号守卫读取器解析写侧新增可选布尔 `quotaWaiting`（非布尔 fail-open、缺省兼容旧写入器），新增三态权威 `status`（idle/switching/quota_wait）；目标引擎总闸在 `quota_wait`（全耗尽 wait + 闸门开 + 已确认待续跑，5min 心跳 TTL）期间诚实写 `stalled/quota_wait`，面板直白中文「所有账号额度已用尽，等待账号额度恢复后自动续跑」，消除写侧 30s 心跳 < 90s resume-only TTL 导致的永久假黄「接力中」；零发送零耗次、终态（user_stopped/max_continuations/user_paused）绝不覆写，账号恢复切号落定后 switch-settled 按需恰好续跑一次。`goalStopReasonSchema` 新增 `quota_wait`（loop 4 态不变，与灵动岛 reporter 天然兼容），`deriveGoalRuntime` 实时 error 时保留 quota_wait 原因不被 agent_error 盖掉。F2 跨插件契约锁死：续跑/接力消息双行头部精确匹配 antigravity-accounts 文本兜底判别正则（prompt.test.ts 锁定，防改文案漂移）。先红后绿证据 `artifacts/wave6/fix-109b/red-baseline.txt`（不入 Git）；R36/R37 既有行为零回归。
 - 派单 107-C（R37，基线 dev `42514c88` / v0.1.12，仅推 dev 不发版）：切号期间禁止目标续跑打扰切号，落定后按需续跑。新增 `server/goal/switch-guard.ts` 守卫读取器（零三方运行依赖）：读取 antigravity-accounts 原子发布的 `plugin-data/antigravity-accounts/switch-guard.json`，fail-open 铁律（文件缺失/损坏/写入进程 PID 已死/心跳陈旧一律放行，绝不锁死目标模式），仅 antigravity 系 provider 受约束；目标引擎在真实切号期间（draining/switching/reloading/resuming、关闸未放行、切号插件待续跑名单）暂缓一切合成续跑/接力/重试——canceled 不误判用户停止、闸门错误不消耗重试次数、open.before 不排 1500ms 接力定时器（4 个目标工具与规则照常注入）；守卫监听仅在有暂缓会话时启动（fs.watch + 有界 1500ms 轮询兜底），busy→idle 经 350ms 去抖二次确认后汇入 switch-settled 重判：已被切号插件自动续跑/等待子任务/已暂停/已停止/达上限零发送，确实空闲才恰好续跑一条；pause/archive/close/dispose 释放全部监听。切号权威侧守卫文件发布与合成 goal-continue/goal-relay 补发过滤由 antigravity-accounts 同派单承接。R36 官方 Markdown 查看态与 R34 软额度出错态行为零回归；证据见 `artifacts/wave5/r37-switch-goal/`。
