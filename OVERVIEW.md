@@ -76,7 +76,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.2.1（2026-12-21）
 
 - 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。
 - 派单 120-B（SW-01..06）：切号守卫三态（idle/switching/quota_wait）实时跃迁（switching↔quota_wait 立即触发并保留 watcher、busy→idle 去抖后落定注销）；停机终态（user_paused/user_stopped/max_continuations）统一豁免绝不覆写，quota_wait 期间诚实写 stalled/quota_wait 并持续 watch；已关闭目标禁复活（goalVisible 归一 + control(update) 拒绝）与忠实 clearGoal 替身；SDK 精确 pin `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；closeVerified 末尾解除切号守卫监听，卸载/停机后延迟返回的订阅立即释放。
