@@ -384,7 +384,11 @@ function nativeGoalRpc(input) {
   if (nativeGoalFailure) {
     const failure = nativeGoalFailure;
     nativeGoalFailure = null;
-    if (failure.clearGoal) window.nativeRemoveGoal(input.agentId);
+    if (failure.clearGoal) {
+      // SW-03：忠实模拟真实 closeGoal（engine.ts:441-460）——持久化 active:false/status:"deleted"/loop:undefined，绝不删除 metadata 键。
+      const current = nativeGoalDoc(input.agentId);
+      if (current) window.nativeSetAgentMetadata(input.agentId, { [NATIVE_GOAL_KEY]: { ...current, active: false, status: 'deleted', loop: undefined, updatedAt: Date.now() } });
+    }
     return Promise.reject(new Error(failure.message));
   }
   const agentId = input.agentId;
@@ -410,9 +414,10 @@ function nativeGoalRpc(input) {
     return Promise.resolve({ goal: doc });
   }
   if (input.action === 'update') {
-    // 派单 89-B（R3-G4-01）：对齐 engine.control update（engine.ts:324-351）——只检查文档存在（不检查 active），
-    // 历史条目写新正文、changeNote trim 后空值回退默认文案、复活非生效文档、保留最近 20 条。
+    // SW-03（修订派单 89-B）：对齐 engine.control update——拒绝不存在与非生效/已归档文档（防止旧计数/旧来源复活）；
+    // 历史条目写新正文、changeNote trim 后空值回退默认文案、保留最近 20 条。
     if (!existing) return Promise.reject(new Error('会话 ' + agentId + ' 没有会话目标，无法编辑'));
+    if (!existing.active || existing.archivedAt !== null) return Promise.reject(new Error('会话 ' + agentId + ' 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）'));
     const history = [...(existing.history || []), { text: input.text, changeNote: input.changeNote?.trim() || '用户手动编辑目标', source: 'user', at: now }].slice(-20);
     const doc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history };
     write(doc);
@@ -1317,6 +1322,27 @@ try {
     assert.deepEqual(goalEditPage.errors, []);
   });
   await goalEditPage.page.close();
+  // ---- 派单 120-B N21 (SW-03): 清除目标保留 active:false/status:deleted 后打开全屏编辑屏走 set ----
+  const goalEditClosed = await openPage('?workbench=goal-edit');
+  await check('派单120-B N21 (SW-03): 清除目标保留 active:false/status:deleted/continuationCount:30 后打开全屏编辑屏——走设置会话目标与 action:set', async () => {
+    await goalEditClosed.page.evaluate(() => window.nativeSeedGoal('a1', '已清除的旧目标正文', { active: false, status: 'deleted', continuationCount: 30, origin: 'ai', loop: undefined }));
+    await goalEditClosed.page.getByText('设置会话目标').waitFor({ state: 'visible' });
+    assert.ok(!(await goalEditClosed.page.locator('#root').textContent()).includes('编辑会话目标'));
+    const input = goalEditClosed.page.getByRole('textbox', { name: '会话目标全文' });
+    assert.equal(await input.inputValue(), '');
+    const setBefore = await goalEditClosed.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'set').length);
+    const updateBefore = await goalEditClosed.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length);
+    await input.fill('移动端清除后新建目标');
+    await goalEditClosed.page.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await goalEditClosed.page.waitForFunction(n => window.nativeGoalCalls.filter(c => c.action === 'set').length === n + 1, setBefore);
+    assert.equal(await goalEditClosed.page.evaluate(() => window.nativeGoalCalls.filter(c => c.action === 'update').length), updateBefore);
+    const doc = await goalEditClosed.page.evaluate(() => window.nativeGoalDoc('a1'));
+    assert.equal(doc.continuationCount, 0);
+    assert.equal(doc.active, true);
+    await goalEditClosed.page.evaluate(() => window.nativeRemoveGoal('a1'));
+    assert.deepEqual(goalEditClosed.errors, []);
+  });
+  await goalEditClosed.page.close();
   // ---- 派单 83 N16：RequirementPanel 移动底抽屉同类滚动根治 ----
   const reqSheet = await openPage('?workbench=requirements');
   const reqPanelSel = '[data-testid="requirement-checklist-panel"]';
@@ -1403,9 +1429,14 @@ try {
     assert.equal(capped.history.length, 20);
     assert.equal(capped.history.at(-1).text, '目标 v21');
     assert.equal(capped.history[0].changeNote, '第 1 次修订');
+    // SW-03 契约修订：非生效文档必须被 update 拒绝（防旧计数/旧来源复活），不得复活。
     await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'delete' }));
-    const reactivated = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: '复活正文' }))).goal;
-    assert.equal(reactivated.active, true); assert.equal(reactivated.status, 'active'); assert.equal(reactivated.archivedAt, null);
+    const errClosed = await rpcSheet.page.evaluate(async () => {
+      try { await window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: '复活正文' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errClosed && errClosed.includes('没有生效'), 'closed-doc update must reject with SW-03 message');
+    assert.equal((await rpcSheet.page.evaluate(() => window.nativeGoalDoc('a1'))).active, false);
     await rpcSheet.page.evaluate(() => window.nativeRemoveGoal('a1'));
     const err = await rpcSheet.page.evaluate(async () => {
       try { await window.nativeCallGoalRpc({ agentId: 'a1', action: 'update', text: 'x' }); return null; }

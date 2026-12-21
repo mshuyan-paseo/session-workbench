@@ -750,3 +750,173 @@ test("R37-B11: quota_wait 不覆写 user_stopped/max_continuations 终态，暂�
     assert.equal(f.sends.length, 0);
   } finally { await f.cleanup(); }
 });
+
+// ---- 派单 120-B（SW-01/SW-02/SW-05/SW-06）先红后绿回归 ----
+
+test("R37-A10 (SW-01): watchAgent 三态 lastStatus——switching ↔ quota_wait 动态跃迁立即回调 onStatusChange 且不取消 watcher", () => {
+  const f = guardFixture();
+  try {
+    f.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: false });
+    const changes: string[] = [];
+    let settled = 0;
+    const watch = f.guard.watchAgent as (agentId: string, provider: string, onSettled: () => void, onStatusChange?: (s: "switching" | "quota_wait") => void) => void;
+    watch("a", "antigravity", () => { settled += 1; }, (s) => { changes.push(s); });
+    assert.equal(f.guard.status("antigravity", "a"), "switching");
+    assert.deepEqual(changes, []);
+    // switching → quota_wait
+    f.write(QUOTA_WAIT_FILE);
+    f.clock.advance(1500);
+    assert.deepEqual(changes, ["quota_wait"], "switching → quota_wait 必须立即回调 onStatusChange");
+    assert.equal(settled, 0, "仍处于 busy 态，绝不触发 onSettled");
+    assert.ok(f.clock.pending() > 0, "watcher 必须保持武装不取消");
+    // 相同状态重复轮询不重复回调
+    f.clock.advance(3000);
+    assert.deepEqual(changes, ["quota_wait"]);
+    // quota_wait → switching
+    f.write({ active: true, phase: "switching", gateBlocked: true, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: "tx-2", quotaWaiting: false });
+    f.clock.advance(1500);
+    assert.deepEqual(changes, ["quota_wait", "switching"], "quota_wait → switching 必须立即回调 onStatusChange");
+    assert.equal(settled, 0);
+    // busy → idle 去抖落定
+    f.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
+    f.clock.advance(1500 + 350);
+    assert.equal(settled, 1);
+    assert.equal(f.clock.pending(), 0);
+  } finally { f.cleanup(); }
+});
+
+test("R37-B12 (SW-01): 生产默认全耗尽时序——switching 先落盘 → 动态跃迁 quota_wait → 同步更新 stalled/quota_wait，落定后恰好续跑一次", async () => {
+  const f = engineFixture();
+  try {
+    f.seed("a", { status: "error" });
+    await f.engine.control({ agentId: "a", action: "set", text: "默认全耗尽时序目标" });
+    // 第一步：recordQuotaStop 刚落盘，选举尚未完成 → switching（quotaWaiting: false）。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: false });
+    await f.turnAfter("a", "t1", { kind: "failed" });
+    await flush();
+    assert.equal(f.goal("a")!.loop?.state, "resuming");
+    assert.equal(f.sends.length, 0);
+    // 第二步：数秒后选举确认全耗尽，写侧更新 quotaWaiting: true（无新的 agent_update 或 turn.after）。
+    f.gf.write(QUOTA_WAIT_FILE);
+    f.gf.clock.advance(1500);
+    await flush();
+    const waitLoop = f.goal("a")!.loop!;
+    assert.equal(waitLoop.state, "stalled", "动态跃迁后必须退出假黄 resuming");
+    assert.equal(waitLoop.reason, "quota_wait", "必须同步更新为 stalled/quota_wait");
+    assert.equal(waitLoop.attempts, 0);
+    assert.equal(f.sends.length, 0);
+    // 第三步：账号恢复切号落定 → watcher 仍在位 → switch-settled 恰好续跑一次。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
+    f.gf.clock.advance(1500 + 350);
+    await flush();
+    assert.equal(f.sends.length, 1, "账号恢复后必须经 switch-settled 按需续跑一次");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-continue:"));
+  } finally { await f.cleanup(); }
+});
+
+test("R37-B13 (SW-02): user_paused / user_stopped / max_continuations 三种停机终态在 onOpenBefore 切 Provider 与重开时不覆写为 resuming、不排接力定时器", async () => {
+  for (const terminalReason of ["user_paused", "user_stopped", "max_continuations"] as const) {
+    for (const scenario of ["provider-change", "resume", "create"] as const) {
+      const f = engineFixture();
+      try {
+        f.seed("a", { provider: "antigravity" });
+        await f.engine.control({ agentId: "a", action: "set", text: `终态重开保护 ${terminalReason} ${scenario}` });
+        if (terminalReason === "user_paused") {
+          await f.engine.control({ agentId: "a", action: "pause" });
+        } else if (terminalReason === "user_stopped") {
+          await f.turnAfter("a", "t0", { kind: "canceled" });
+        } else {
+          (f.agents.get("a")!.metadata[GOAL_METADATA_KEY] as GoalDoc).continuationCount = 30;
+          await f.turnAfter("a", "t0", { kind: "completed" });
+        }
+        await flush();
+        assert.equal(f.goal("a")!.loop?.reason, terminalReason);
+        const targetProvider = scenario === "provider-change" ? "claude" : "antigravity";
+        const openReason = scenario === "create" ? "create" : "resume";
+        f.engine.onOpenBefore(f.openRequest("a", targetProvider, { reason: openReason }));
+        await flush();
+        const afterOpen = f.goal("a")!.loop!;
+        assert.equal(afterOpen.state, "stalled", `${terminalReason}/${scenario} 不得覆写为 resuming`);
+        assert.equal(afterOpen.reason, terminalReason, `${terminalReason}/${scenario} 必须保留停机终态`);
+        assert.equal(f.clock.pending(), 0, `${terminalReason}/${scenario} 不得排接力定时器`);
+        f.clock.advance(10_000);
+        await flush();
+        assert.equal(f.sends.length, 0, `${terminalReason}/${scenario} 绝不误续跑`);
+      } finally { await f.cleanup(); }
+    }
+  }
+});
+
+test("R37-B14 (SW-02): quota_wait 下 onOpenBefore 重开会话写入/保持 stalled/quota_wait，不排 1500ms 定时器，落定后按需续跑", async () => {
+  const f = engineFixture();
+  try {
+    f.seed("a", { provider: "antigravity", status: "error" });
+    await f.engine.control({ agentId: "a", action: "set", text: "quota_wait 重开目标" });
+    f.gf.write(QUOTA_WAIT_FILE);
+    f.engine.onOpenBefore(f.openRequest("a", "antigravity", { reason: "resume" }));
+    await flush();
+    const loop = f.goal("a")!.loop!;
+    assert.equal(loop.state, "stalled", "quota_wait 重开不得退回假黄 resuming");
+    assert.equal(loop.reason, "quota_wait", "quota_wait 重开必须写入/保持 stalled/quota_wait");
+    assert.equal(f.clock.pending(), 0, "不得排 1500ms 接力定时器");
+    assert.equal(f.sends.length, 0);
+    // 落定后持续 watch 生效 → switch-settled 恰好续跑一次。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
+    f.gf.clock.advance(1500 + 350);
+    await flush();
+    assert.equal(f.sends.length, 1);
+  } finally { await f.cleanup(); }
+});
+
+test("R37-B15 (SW-05): closeVerified（AI 工具 complete/cancel）释放 switchGuard watcher，落定零发送", async () => {
+  for (const status of ["completed", "cancelled"] as const) {
+    const f = engineFixture();
+    try {
+      f.seed("a");
+      await f.engine.control({ agentId: "a", action: "set", text: `AI 关闭目标 ${status}` });
+      f.gf.write({ active: true, phase: "switching", gateBlocked: true });
+      await f.turnAfter("a", "t1", { kind: "completed" });
+      await flush();
+      assert.ok(f.gf.clock.pending() > 0, "暂缓期间守卫监听在位");
+      const verdict = await f.engine.closeVerified("a", status, { parentAgentId: null, background: false });
+      assert.equal(verdict.ok, true);
+      assert.equal(f.gf.clock.pending(), 0, `closeVerified(${status}) 必须释放 switchGuard watcher`);
+      f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
+      f.gf.clock.advance(60_000);
+      await flush();
+      assert.equal(f.sends.length, 0);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test("SW-06: GoalEngine.startObservation 与 dispose 竞态在 agents.list 返回后立即 release 订阅且不挂载", async () => {
+  let resolveList!: (value: any) => void;
+  let released = 0;
+  let subscribed = 0;
+  const api: GoalPaseoApi = {
+    agents: {
+      ref() { throw new Error("unexpected ref"); },
+      list() {
+        return new Promise((resolve) => { resolveList = resolve; });
+      },
+    },
+  };
+  const tx = new MetadataTransactionManager(api.agents);
+  const engine = new GoalEngine({ tx, paseo: api, log: () => {} });
+  const starting = engine.startObservation();
+  await engine.dispose();
+  resolveList({
+    entries: [],
+    pageInfo: { hasMore: false },
+    subscription: {
+      ready: Promise.resolve(),
+      subscribe() { subscribed += 1; return () => {}; },
+      async release() { released += 1; },
+    },
+  });
+  await starting;
+  await flush();
+  assert.equal(subscribed, 0, "已 disposed 时不得注册 observer");
+  assert.equal(released, 1, "已 disposed 时必须立即 release 订阅句柄");
+  await tx.dispose();
+});

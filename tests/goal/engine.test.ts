@@ -219,6 +219,30 @@ test("update notify:false 只更新胶囊不发送；无目标时 update 明确�
   await assert.rejects(f.engine.control({ agentId: "b", action: "update", text: "x" }), /没有会话目标/);
 });
 
+test("SW-03: control(update) 拒绝 active===false（已删除/已完成/已取消）与已归档文档，零写入绝不复活旧计数/旧来源", async () => {
+  for (const closeAction of ["delete", "complete", "cancel"] as const) {
+    const f = setup();
+    f.seed("a");
+    await f.engine.control({ agentId: "a", action: "set", text: "旧目标" });
+    const raw = f.agents.get("a")!.metadata[GOAL_METADATA_KEY] as GoalDoc;
+    raw.continuationCount = 30;
+    raw.origin = "ai";
+    raw.history = [{ text: "旧历史", changeNote: "旧说明", source: "ai", at: 1 }];
+    await f.engine.control({ agentId: "a", action: closeAction });
+    const before = JSON.stringify(f.agents.get("a")!.metadata[GOAL_METADATA_KEY]);
+    await assert.rejects(f.engine.control({ agentId: "a", action: "update", text: "尝试复活" }), /没有生效/);
+    assert.equal(JSON.stringify(f.agents.get("a")!.metadata[GOAL_METADATA_KEY]), before, `${closeAction} 文档绝不被 update 修改`);
+    assert.equal(f.sends.length, 0);
+  }
+  const fa = setup();
+  fa.seed("a");
+  await fa.engine.control({ agentId: "a", action: "set", text: "归档目标" });
+  await fa.engine.archive("a");
+  const beforeArchived = JSON.stringify(fa.agents.get("a")!.metadata[GOAL_METADATA_KEY]);
+  await assert.rejects(fa.engine.control({ agentId: "a", action: "update", text: "尝试复活归档" }), /没有生效/);
+  assert.equal(JSON.stringify(fa.agents.get("a")!.metadata[GOAL_METADATA_KEY]), beforeArchived);
+});
+
 test("删除目标：运行中同步发退出指令；空闲只关闭；取消待发续跑定时器", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", status: "running" });

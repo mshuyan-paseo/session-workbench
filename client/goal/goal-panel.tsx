@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { Icon, Markdown, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { goalControlRpc, type GoalDoc } from "../../shared/goal/contracts";
+import { goalControlRpc, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
 import { GOAL_RUNTIME_LABEL, GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
 import { sanitizeError } from "../../shared/sanitize";
 import { fontSizeOf, trackMetrics } from "../requirements/theme";
@@ -97,7 +97,8 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
  * 派单 100-C SW-1：baseText 追踪草稿所基于的权威正文；远程正文变化时未修改草稿静默同步、
  * 已修改草稿保留并置 remoteNotice 温和提示；保存成功刷新基线并清空提示。
  * 派单 106-A：面板原地编辑退役后，仅供面板 enterEdit 使用的 reset 一并移除，hook 其余契约零改动。 */
-function useGoalEditorState(agentId: string, goal: GoalDoc | null, onSaved?: (doc: GoalDoc | null, notify: boolean) => void) {
+function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: (doc: GoalDoc | null, notify: boolean) => void) {
+  const goal = goalVisible(rawGoal) ? rawGoal : null;
   const call = useRpc(goalControlRpc);
   const [draft, setDraft] = useState(goal?.text ?? "");
   const [baseText, setBaseText] = useState(goal?.text ?? "");

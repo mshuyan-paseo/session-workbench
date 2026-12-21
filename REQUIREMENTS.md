@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-21`（派单 107-C R37：切号期间禁止目标续跑打扰切号与落定后按需续跑；前次：派单 106-A R36 官方 Markdown 目标查看态）
+- 最后更新：`2026-12-21`（派单 120-B：SW-01/SW-02/SW-03/SW-05/SW-06 先红后绿根治 + SDK 0.22.2 对齐；前次：派单 107-C R37）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -62,7 +62,11 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A SW-1: 面板只读零回归`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：全屏编辑屏关闭通知开关后保存 notify:false`
   - `tests/browser.mjs` :: `派单100-C G16: 全屏编辑屏远程 revision+1`
+  - `tests/browser.mjs` :: `派单120-B G18 (SW-03): 清除目标保留 active:false/status:deleted/continuationCount:30 后打开全屏编辑屏——走设置会话目标与 action:set`
   - `tests/native-ui.mjs` :: `派单100-C N20: 全屏编辑屏远程 revision+1`
+  - `tests/native-ui.mjs` :: `派单120-B N21 (SW-03): 清除目标保留 active:false/status:deleted/continuationCount:30 后打开全屏编辑屏——走设置会话目标与 action:set`
+  - `tests/goal/engine.test.ts` :: `SW-03: control(update) 拒绝 active===false（已删除/已完成/已取消）与已归档文档，零写入绝不复活旧计数/旧来源`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `SW-03: 已关闭文档（active:false, status:deleted, continuationCount:30）下 goalViewFromMetadata 返回 null，GoalEditScreen 走 set，GoalPanel 渲染 R2-G5-04 错误关闭态`
 
 ### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
 - 状态：`active`
@@ -355,6 +359,8 @@
   - `tests/goal/engine.test.ts` :: `dispose 取消全部定时器`
   - `tests/shared/unified-server.test.ts` :: `统一入口：workspace.archive.before 注册且 dispose 时解除`
   - `tests/shared/unified-server.test.ts` :: `统一入口：L-5 底线 >=0.22.0`
+  - `tests/goal/r37-switch-guard.test.ts` :: `SW-06: GoalEngine.startObservation 与 dispose 竞态在 agents.list 返回后立即 release 订阅且不挂载`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `SW-06: createGoalLiveStore.start 与 stop 竞态在 agents.list 返回后立即 release 订阅且不挂载`
 
 ### REQ-17：目标胶囊如实反映执行状态并可恢复
 - 状态：`active`
@@ -612,6 +618,11 @@
   - `tests/goal/runtime.test.ts` :: `派单 109-B F4：实时 error + stalled/quota_wait 保留 quota_wait（不被 agent_error 盖掉）；文案直白`
   - `tests/goal/prompt.test.ts` :: `派单 109-B F2 契约锁死：续跑/接力消息双行头部精确匹配 antigravity-accounts 兜底正则`
   - `tests/browser.mjs` :: `派单109-B G17: quota_wait 面板诚实显示等待额度恢复原因（非假黄接力中），原因行 440px 壳体完整可见`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-A10 (SW-01): watchAgent 三态 lastStatus——switching ↔ quota_wait 动态跃迁立即回调 onStatusChange 且不取消 watcher`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B12 (SW-01): 生产默认全耗尽时序——switching 先落盘 → 动态跃迁 quota_wait → 同步更新 stalled/quota_wait，落定后恰好续跑一次`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B13 (SW-02): user_paused / user_stopped / max_continuations 三种停机终态在 onOpenBefore 切 Provider 与重开时不覆写为 resuming、不排接力定时器`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B14 (SW-02): quota_wait 下 onOpenBefore 重开会话写入/保持 stalled/quota_wait，不排 1500ms 定时器，落定后按需续跑`
+  - `tests/goal/r37-switch-guard.test.ts` :: `R37-B15 (SW-05): closeVerified（AI 工具 complete/cancel）释放 switchGuard watcher，落定零发送`
 
 ## 非目标与显式取舍
 
@@ -627,6 +638,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-21`：派单 120-B（SW-01～SW-06 根治 + SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `ddc128c6` / v0.2.0，仅推 dev 不发版）：① SW-01：`server/goal/switch-guard.ts` watcher 追踪三态 `lastStatus` 并在 `switching ↔ quota_wait` 跃迁时立即回调 `onStatusChange`（保持 watcher 不取消）；`server/goal/engine.ts` `deferForSwitch` 接入 `switch-status` 重判。② SW-02：`onOpenBefore` 同步判定与异步 `tx.run` 统一豁免 `user_paused`/`user_stopped`/`max_continuations` 三种停机终态，守卫判定改用三态 `status()`，`quota_wait` 写入/保持 `stalled/quota_wait` 并持续 watch。③ SW-03：先修正 `tests/browser-host.jsx` 与 `tests/native-ui.mjs` 失真 `clearGoal` 替身（写入 `active:false/status:"deleted"/loop:undefined` 不删键），再于 `client/goal/goal-view.ts` 与 `client/goal/goal-panel.tsx` 统一按 `goalVisible` 归一，`server/goal/engine.ts` `control("update")` 拒绝非生效/已归档文档防止旧计数/旧来源复活；同步修订 G15/N18 断言并新增 G18/N21。④ SW-04：`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`，更新 `OVERVIEW.md:3`。⑤ SW-05：`closeVerified` 补齐 `this.switchGuard?.unwatchAgent(agentId)`。⑥ SW-06：`GoalEngine.startObservation` 与 `createGoalLiveStore.start` 在 `await agents.list` 返回后立即复查停机态并释放订阅句柄。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。
 
 - `2026-12-21`：派单 109-B（F4 建议根治 + F2 跨插件契约锁死，audit-108b 立项，基线 dev `02ced87e` / v0.1.12，仅推 dev 不发版）：REQ-23 增补。① F4：`shared/goal/contracts.ts` goalStopReasonSchema 新增 "quota_wait"（4 态不变，reporter 天然兼容）；`shared/goal/runtime.ts` GOAL_STOP_REASON_LABEL 新增「所有账号额度已用尽，等待账号额度恢复后自动续跑」，deriveGoalRuntime 实时 error + stalled/quota_wait 保留 quota_wait 原因不被 agent_error 盖掉；`server/goal/switch-guard.ts` 解析可选布尔 quotaWaiting（非布尔 fail-open、缺省 false 兼容旧写入器），新增三态权威 status（idle/switching/quota_wait，quota_wait 用 5min 心跳 TTL、非 quotaWaiting 待续跑用 90s settle TTL），isBusy === status !== idle；`server/goal/engine.ts` reconcileNow 总闸查询 guardStatus，quota_wait 诚实写 stalled/quota_wait（零发送零耗次、不重复刷写、终态保护），switching 维持 resuming，落定 idle 后 switch-settled 按需续跑。根治全账号耗尽 wait 期间写侧 30s 心跳 < 90s resume-only TTL 导致的永久假黄「接力中」。② F2 契约锁死：`tests/goal/prompt.test.ts` 新增断言锁定 buildGoalContinuationMessage/buildGoalRelayMessage 双行头部精确匹配 antigravity-accounts isSyntheticGoalResumeText 兜底正则（防未来改文案悄然漂移）。新增 A9/B10/B10b/B11 + runtime 回归（先红后绿：旧代码 A9 status 缺失红、B10 写 resuming 红、runtime agent_error 盖掉红），证据 artifacts/wave6/fix-109b/red-baseline.txt（不入 Git）。写侧 quotaWaiting 发布与文本兜底判别由 antigravity-accounts REQ-10 承接（同派单）。R36/R37 既有行为零回归（goal 全套 187 单测全绿）。
 - `2026-12-21`：派单 107-C（R37，基线 dev `42514c88` / v0.1.12，仅推 dev 不发版）：新增 REQ-23。① 新增 `server/goal/switch-guard.ts` 切号守卫读取器（零三方运行依赖；fail-open：缺失/损坏/PID 死亡/心跳陈旧一律放行；仅 antigravity 系 provider 受约束；busy 三条件；watchAgent 仅有暂缓会话时启动 fs.watch+有界 1500ms 轮询，busy→idle 350ms 去抖二次确认后回调并自动释放）；② `server/goal/engine.ts` 新增 switchGuard 可选注入与 switch-settled 触发源、deferForSwitch 暂缓助手、reconcile 切号总闸（user_paused 铁壁守卫之后：busy 期间零发送、canceled 不误判 user_stopped、闸门错误不消耗 attempts、温和写 resuming、终态停止原因不覆写）、open.before 撞切号不排 1500ms 接力定时器（4 工具与规则照常注入）、running 分支释放监听、pause/archive/close/dispose 释放句柄；③ `index.server.ts` 接线 createSwitchGuard({ log })。切号权威侧守卫文件发布与合成续跑过滤由 antigravity-accounts REQ-10 承接（同派单）。先红后绿：红基线（守卫模块缺失红）落盘 artifacts/wave5/r37-switch-goal/red-baseline.txt（不入 Git）；R36（REQ-01/05/17/21）与 goal 全套既有测试零回归。

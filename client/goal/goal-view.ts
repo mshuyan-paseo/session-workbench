@@ -1,6 +1,6 @@
 import { useEffect, useReducer, useSyncExternalStore } from "react";
 import { useAgent } from "@getpaseo/plugin/client";
-import { GOAL_METADATA_KEY, goalDocSchema, type GoalDoc } from "../../shared/goal/contracts";
+import { GOAL_METADATA_KEY, goalDocSchema, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
 import { deriveGoalRuntime, GOAL_RUNTIME_LABEL, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
 import { EMPTY_GOAL_LIVE_STORE, type GoalLiveStore } from "./live-runtime";
 
@@ -19,7 +19,7 @@ export function goalViewFromMetadata(
   const raw = metadata?.[GOAL_METADATA_KEY];
   if (raw === undefined || raw === null) return null;
   const parsed = goalDocSchema.safeParse(raw);
-  if (!parsed.success || parsed.data.agentId !== agentId) return null;
+  if (!parsed.success || parsed.data.agentId !== agentId || !goalVisible(parsed.data)) return null;
   return parsed.data;
 }
 

@@ -1006,3 +1006,95 @@ test("派单106-A SW-1: 面板只读零回归——远程 revision+1 经宿主�
   assertNoNestedButtons(renderer.toJSON());
   await unmountStructure(renderer);
 });
+
+// ---------------------------------------------------------------------------
+// 派单 120-B（SW-03 / SW-06）先红后绿回归
+// ---------------------------------------------------------------------------
+
+test("SW-03: 已关闭文档（active:false, status:deleted, continuationCount:30）下 goalViewFromMetadata 返回 null，GoalEditScreen 走 set，GoalPanel 渲染 R2-G5-04 错误关闭态", async () => {
+  const closedDoc = goalDoc({
+    active: false,
+    status: "deleted",
+    continuationCount: 30,
+    origin: "ai",
+    loop: undefined,
+    history: [{ text: "旧正文", changeNote: "旧说明", source: "ai", at: 1 }],
+  });
+  expect(goalViewFromMetadata({ [GOAL_METADATA_KEY]: closedDoc }, "agent-a")).toBeNull();
+
+  // GoalEditScreen：已关闭文档不得显示「编辑会话目标」或走 update 复活旧计数。
+  setGoalSnapshot("agent-a", closedDoc);
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "set") {
+      const next = goalDoc({ text: input.text, revision: closedDoc.revision + 1, continuationCount: 0, origin: "user", history: undefined });
+      setGoalSnapshot("agent-a", next);
+      return { goal: next };
+    }
+    throw new Error(`unexpected action ${input?.action}`);
+  };
+  const edit = await renderStructure(h(GoalEditScreen, editScreenProps()));
+  expect(textsOf(edit.toJSON()).join(" ")).toContain("设置会话目标");
+  expect(textsOf(edit.toJSON()).join(" ")).not.toContain("编辑会话目标");
+  const input = edit.root.findAll((n: any) => (n.type as string) === "TextInput")[0]!;
+  expect(input.props.value).toBe("");
+  await act(async () => { input.props.onChangeText("全新目标"); });
+  await pressByLabel(edit, "保存会话目标");
+  expect(harness.rpcCalls.some((c) => c.input?.action === "set" && c.input?.text === "全新目标")).toBe(true);
+  expect(harness.rpcCalls.some((c) => c.input?.action === "update")).toBe(false);
+  await unmountStructure(edit);
+
+  // GoalPanel：真实 closeGoal 写入 active:false/status:"deleted"（不删键）+ 退出通知失败 → 渲染 R2-G5-04。
+  setGoalSnapshot("agent-a", goalDoc());
+  let closed = 0;
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "delete") {
+      setGoalSnapshot("agent-a", goalDoc({ active: false, status: "deleted", loop: undefined }));
+      throw new Error("目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop");
+    }
+    return { goal: null };
+  };
+  const panel = await renderStructure(h(GoalPanel, panelProps({ close: () => { closed += 1; } })));
+  await pressByLabel(panel, "清除会话目标");
+  await pressByLabel(panel, "确认清除会话目标");
+  const tree = panel.toJSON() as JsonNode;
+  const texts = textsOf(tree).join(" ");
+  expect(texts).toContain("目标已删除，但退出指令发送失败");
+  expect(texts).toContain("[REDACTED]");
+  expect(texts).not.toContain("abcdefghijklmnop");
+  expect(texts).not.toContain("状态：已删除");
+  expect(tree.props.style.flexShrink).toBe(1);
+  expect(tree.props.style.flex).toBeUndefined();
+  expect(flattenTree(tree).some((n) => n.type === "ScrollView")).toBe(false);
+  await pressByLabel(panel, "关闭目标面板");
+  expect(closed).toBe(1);
+  await unmountStructure(panel);
+});
+
+test("SW-06: createGoalLiveStore.start 与 stop 竞态在 agents.list 返回后立即 release 订阅且不挂载", async () => {
+  let resolveList!: (value: any) => void;
+  let released = 0;
+  let subscribed = 0;
+  const paseo = {
+    agents: {
+      list() {
+        return new Promise((resolve) => { resolveList = resolve; });
+      },
+    },
+  } as any;
+  const store = createGoalLiveStore(paseo);
+  const starting = store.start();
+  store.stop();
+  resolveList({
+    entries: [{ agent: { id: "agent-a", waitingOn: 3, localWaitingOn: 0, nextTurnPending: false } }],
+    pageInfo: { hasMore: false },
+    subscription: {
+      ready: Promise.resolve(),
+      subscribe() { subscribed += 1; return () => {}; },
+      async release() { released += 1; },
+    },
+  });
+  await starting;
+  expect(subscribed).toBe(0);
+  expect(released).toBe(1);
+  expect(store.getSnapshot("agent-a")).toBeNull();
+});

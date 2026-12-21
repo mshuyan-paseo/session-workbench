@@ -31,7 +31,7 @@ import {
 } from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
-import type { SwitchGuard } from "./switch-guard.ts";
+import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
 
 /**
@@ -190,7 +190,16 @@ export type GoalReconcileTrigger =
   | { kind: "retry" }
   | { kind: "confirm"; since: number }
   | { kind: "resume" }
-  | { kind: "switch-settled" };
+  | { kind: "switch-settled" }
+  | { kind: "switch-status" };
+
+/** 停机终态判定（SW-02）：user_paused / user_stopped / max_continuations 一律在 onOpenBefore 豁免，绝不覆写为 resuming。 */
+const isTerminalStopLoop = (loop: GoalLoop | undefined): boolean =>
+  loop?.state === "stalled" && (
+    loop.reason === "user_paused"
+    || loop.reason === "user_stopped"
+    || loop.reason === "max_continuations"
+  );
 
 /** 可自动有界重试的停止原因（user_stopped / max_continuations 只能手动恢复）。
  * native_loop_lost 仅为兼容旧历史文档保留（派单 67 单轨后不再产生）。 */
@@ -298,18 +307,26 @@ export class GoalEngine {
     if (set) { for (const handle of set) this.clock.clearTimer(handle); set.clear(); }
   }
 
+  private guardStatusOf(provider: string, agentId: string): SwitchGuardStatus {
+    return this.switchGuard?.status?.(provider, agentId)
+      ?? (this.switchGuard?.isBusy(provider, agentId) ? "switching" : "idle");
+  }
+
   /**
-   * 切号暂缓（派单 107-C R37）：取消该会话全部 retry/confirm/open.before 定时器与确认标志，
-   * 登记守卫监听——切号落定（busy→idle 去抖二次确认）后汇入 switch-settled 重判，
-   * 按最新权威快照决定零发送（已被切号插件续跑/等待子任务/已暂停）或恰好一条续跑。
+   * 切号暂缓（派单 107-C R37；SW-01 扩展三态跃迁通知）：取消该会话全部 retry/confirm/open.before
+   * 定时器与确认标志，登记守卫监听——switching ↔ quota_wait 跃迁时立即触发 switch-status 重判；
+   * 切号落定（busy→idle 去抖二次确认）后汇入 switch-settled 重判。
    */
   private deferForSwitch(agentId: string, provider: string): void {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
-    this.switchGuard?.watchAgent(agentId, provider, () => {
-      this.track(this.reconcile(agentId, { kind: "switch-settled" }));
-    });
+    this.switchGuard?.watchAgent(
+      agentId,
+      provider,
+      () => { this.track(this.reconcile(agentId, { kind: "switch-settled" })); },
+      () => { this.track(this.reconcile(agentId, { kind: "switch-status" })); },
+    );
   }
 
   /** 权威新鲜读目标（只读，不入事务队列）。 */
@@ -349,6 +366,8 @@ export class GoalEngine {
       const doc = await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!existing) throw new Error(`会话 ${agentId} 没有会话目标，无法编辑`);
+        // SW-03：拒绝复活已关闭/已归档目标文档，避免旧续跑计数/旧来源/旧历史污染新目标。
+        if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）`);
         const now = this.clock.now();
         const entry: GoalHistoryEntry = { text: input.text, changeNote: input.changeNote?.trim() || "用户手动编辑目标", source: "user", at: now };
         const next: GoalDoc = {
@@ -739,6 +758,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
+    this.switchGuard?.unwatchAgent(agentId);
     return { ok: true, goal: closed, ...(openRequirementsOverride ? { openRequirementsOverride } : {}) };
   }
 
@@ -910,30 +930,36 @@ export class GoalEngine {
     const visible = goalVisible(goal);
 
     if (visible) {
-      // 派单 74 暂停保护：已手动暂停的目标，切 Provider 或重开会话不写 loop.resuming、
-      // 不排接力续跑定时器（仍注入 4 工具，用户点「继续」后立即可用）。
-      const paused = goal.loop?.state === "stalled" && goal.loop.reason === "user_paused";
+      // SW-02：统一豁免全部停机终态（user_paused / user_stopped / max_continuations）——
+      // 切 Provider 或重开会话绝不覆写为 resuming、绝不排接力定时器（仍注入 4 工具）。
+      const terminalStopped = isTerminalStopLoop(goal.loop);
       const providerChanged = goal.lastActiveProvider !== null && request.provider !== goal.lastActiveProvider;
       const reopenedSession = request.reason === "resume" || request.reason === "create";
-      if (!paused && (providerChanged || reopenedSession)) {
-        // 钩子内绝不 await 对正在打开的代理的写入：异步落盘接力状态 + loop.resuming（避免红闪）。
+      if (!terminalStopped && (providerChanged || reopenedSession)) {
+        const guardStatus = this.guardStatusOf(request.provider, request.agentId);
+        // 钩子内绝不 await 对正在打开的代理的写入：异步落盘接力状态（避免红闪）。
         this.track(this.options.tx.run(request.agentId, async tx => {
           const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, request.agentId);
           if (!fresh || !fresh.active) return;
-          // 派单 74：异步落盘前再守一道——并发暂停绝不覆写 user_paused。
-          if (fresh.loop?.state === "stalled" && fresh.loop.reason === "user_paused") return;
+          // SW-02：异步落盘前二次核验——并发暂停/停止/达上限绝不覆写。
+          if (isTerminalStopLoop(fresh.loop)) return;
+          const freshGuardStatus = this.guardStatusOf(request.provider, request.agentId);
+          const now = this.clock.now();
+          const nextLoop: GoalLoop = freshGuardStatus === "quota_wait"
+            ? { state: "stalled", reason: "quota_wait", since: now, attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null }
+            : { state: "resuming", reason: null, since: now, attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null };
           await tx.write({
             [GOAL_METADATA_KEY]: {
               ...fresh,
               lastActiveProvider: request.provider,
               nativeGoalProvider: null,
-              updatedAt: this.clock.now(),
-              loop: { state: "resuming", reason: null, since: this.clock.now(), attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null },
+              updatedAt: now,
+              loop: nextLoop,
             },
           });
         }).catch(error => this.fail("接力状态记录", error)));
-        if (this.switchGuard?.isBusy(request.provider, request.agentId)) {
-          // R37：切号期间严禁启动 1500ms 接力定时器撞闸——改为守卫监听，落定后按需重判。
+        if (guardStatus !== "idle") {
+          // R37 / SW-02：切号或 quota_wait 期间严禁启动 1500ms 接力定时器——改为守卫监听，落定后按需重判。
           this.deferForSwitch(request.agentId, request.provider);
         } else {
           // 单一定时器：延迟后汇入 reconcile（open.before 触发源）。
@@ -1036,6 +1062,11 @@ export class GoalEngine {
       const result = await this.api().agents.list({ filter: { includeArchived: false }, page: { limit: 200 }, subscribe: {} });
       const subscription = result.subscription;
       if (!subscription) return;
+      // SW-06：await 期间已 disposed 则立刻释放订阅句柄，防止泄漏。
+      if (this.disposed) {
+        void subscription.release().catch(() => {});
+        return;
+      }
       this.observation = subscription;
       const seed = (entries: ReadonlyArray<{ agent: GoalAgentListItem }>) => {
         for (const { agent } of entries) {
@@ -1136,8 +1167,7 @@ export class GoalEngine {
     // 派单 109-B（F4）：总闸查询三态权威——quota_wait（全耗尽等待额度恢复）诚实写 stalled/quota_wait
     // （直白中文提示，不消耗重试、不在 blocked 终态名单），switching 维持温和 resuming；
     // 两种 busy 态均 deferForSwitch 零发送，落定 idle 后经 350ms 去抖汇入 switch-settled 按需重判。
-    const guardStatus = this.switchGuard?.status?.(snap.provider, agentId)
-      ?? (this.switchGuard?.isBusy(snap.provider, agentId) ? "switching" : "idle");
+    const guardStatus = this.guardStatusOf(snap.provider, agentId);
     if (guardStatus !== "idle") {
       this.deferForSwitch(agentId, snap.provider);
       const terminalStop = goal.loop?.state === "stalled"
@@ -1151,6 +1181,8 @@ export class GoalEngine {
       }
       return;
     }
+    // SW-01：switch-status 仅处理 switching ↔ quota_wait 跃迁；回到 idle 必须走 switch-settled 去抖通道。
+    if (trigger.kind === "switch-status") return;
 
     // 会话仍在打开/初始化：不续跑，等下一次状态触发（派单 58 §4 测试项 2）。
     if (snap.status === "initializing") return;

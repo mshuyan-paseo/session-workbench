@@ -279,7 +279,11 @@ function hostGoalRpc(hostId, input) {
   if (goalFailure) {
     const { message, clearGoal } = goalFailure;
     goalFailure = null;
-    if (clearGoal) controls.removeGoal(input.agentId);
+    if (clearGoal) {
+      // SW-03：忠实模拟真实 closeGoal（engine.ts:441-460）——持久化 active:false/status:"deleted"/loop:undefined，绝不删除 metadata 键。
+      const current = goalDocOf(input.agentId);
+      if (current) writeGoal(input.agentId, { ...current, active: false, status: 'deleted', loop: undefined, updatedAt: Date.now() });
+    }
     return Promise.reject(new Error(message));
   }
   const agentId = input.agentId;
@@ -305,9 +309,10 @@ function hostGoalRpc(hostId, input) {
     return Promise.resolve({ goal: doc });
   }
   if (input.action === 'update') {
-    // 派单 89-B（R3-G4-01）：对齐 engine.control update（engine.ts:324-351）——只检查文档存在（不检查 active），
-    // 历史条目写新正文、changeNote trim 后空值回退默认文案、复活非生效文档、保留最近 20 条。
+    // SW-03（修订派单 89-B）：对齐 engine.control update——拒绝不存在与非生效/已归档文档（防止旧计数/旧来源复活）；
+    // 历史条目写新正文、changeNote trim 后空值回退默认文案、保留最近 20 条。
     if (!existing) return Promise.reject(new Error(`会话 ${agentId} 没有会话目标，无法编辑`));
+    if (!existing.active || existing.archivedAt !== null) return Promise.reject(new Error(`会话 ${agentId} 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）`));
     const history = [...(existing.history ?? []), { text: input.text, changeNote: input.changeNote?.trim() || '用户手动编辑目标', source: 'user', at: now }].slice(-20);
     const doc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history };
     writeGoal(agentId, doc);

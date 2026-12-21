@@ -92,11 +92,16 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): G
       started = true;
       try {
         const result = await paseo.agents.list({ filter: { includeArchived: false }, page: { limit: 200 }, subscribe: {} });
+        const subscription = result.subscription;
+        // SW-06：await 期间已 stop 则立刻释放订阅句柄，防止泄漏且绝不写入已清空状态。
+        if (stopped) {
+          void subscription?.release().catch(() => {});
+          return;
+        }
         for (const entry of result.entries ?? []) {
           const agent = (entry as { agent?: any }).agent;
           if (agent?.id) apply({ kind: "upsert", agent });
         }
-        const subscription = result.subscription;
         if (!subscription) return;
         release = () => subscription.release();
         unsub = subscription.subscribe({

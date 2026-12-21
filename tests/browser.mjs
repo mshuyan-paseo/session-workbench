@@ -1088,6 +1088,29 @@ try {
     await page.evaluate(() => { window.fixture.unmountGoalEdit(); window.fixture.removeGoal('a1'); });
     await page.locator('[data-goal-edit-host]').waitFor({ state: 'detached' });
   });
+  await check('派单120-B G18 (SW-03): 清除目标保留 active:false/status:deleted/continuationCount:30 后打开全屏编辑屏——走设置会话目标与 action:set', async () => {
+    await page.evaluate(() => {
+      window.fixture.seedGoal('a1', '已清除的旧目标正文', { active: false, status: 'deleted', continuationCount: 30, origin: 'ai', loop: undefined });
+      window.fixture.mountGoalEdit();
+    });
+    const editHost = page.locator('[data-goal-edit-host]');
+    await editHost.getByText('设置会话目标').waitFor({ state: 'visible' });
+    assert.ok(!(await editHost.textContent()).includes('编辑会话目标'), 'closed goal must not render edit mode');
+    const input = editHost.getByRole('textbox', { name: '会话目标全文' });
+    assert.equal(await input.inputValue(), '', 'closed goal must not prefill deleted text');
+    const setBefore = await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'set').length);
+    const updateBefore = await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length);
+    await input.fill('清除后新建的目标');
+    await editHost.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(n => window.fixture.goalCalls.filter(c => c.action === 'set').length === n + 1, setBefore);
+    assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length), updateBefore, 'must use action:set, never update');
+    const doc = await page.evaluate(() => window.fixture.goalDoc('a1'));
+    assert.equal(doc.continuationCount, 0, 'new goal starts at continuationCount 0');
+    assert.equal(doc.active, true);
+    assert.equal(doc.text, '清除后新建的目标');
+    await page.evaluate(() => { window.fixture.unmountGoalEdit(); window.fixture.removeGoal('a1'); });
+    await page.locator('[data-goal-edit-host]').waitFor({ state: 'detached' });
+  });
   // ---- 派单 89-B（R3-G4-01）：RPC 替身契约保真回归（对齐真实 engine.ts:324-351/517-557 与 service.ts:88-132）----
   // 直接驱动替身 RPC（与生产 useRpc 同一入口），验证 set 替换重置、update 历史新正文、set_status 完整契约。
   await check('派单89-B G14: set 替换目标清零续跑计数/历史/loop/来源并保留 createdAt/revision（engine.setGoalTransaction 契约）', async () => {
@@ -1141,10 +1164,14 @@ try {
     assert.equal(capped.history.length, 20, 'history keeps at most 20 entries');
     assert.equal(capped.history.at(-1).text, '目标 v21');
     assert.equal(capped.history[0].changeNote, '第 1 次修订', 'the oldest entry is dropped');
-    // 非生效文档可经 update 复活（engine 只检查文档存在，不检查 active）。
+    // SW-03 契约修订：非生效文档必须被 update 拒绝（防旧计数/旧来源复活），不得复活。
     await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'delete' }));
-    const reactivated = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: '复活正文' }))).goal;
-    assert.equal(reactivated.active, true); assert.equal(reactivated.status, 'active'); assert.equal(reactivated.archivedAt, null);
+    const errClosed = await page.evaluate(async () => {
+      try { await window.fixture.callGoalRpc({ agentId: 'a1', action: 'update', text: '复活正文' }); return null; }
+      catch (e) { return e.message; }
+    });
+    assert.ok(errClosed && errClosed.includes('没有生效'), 'closed-doc update must reject with SW-03 message');
+    assert.equal((await page.evaluate(() => window.fixture.goalDoc('a1'))).active, false);
     // 无文档 → 与引擎同文案拒绝。
     await page.evaluate(() => window.fixture.removeGoal('a1'));
     const err = await page.evaluate(async () => {

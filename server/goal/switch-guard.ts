@@ -41,11 +41,18 @@ export interface SwitchGuardOptions {
   log?: (message: string) => void;
 }
 
+export type SwitchGuardStatus = "idle" | "switching" | "quota_wait";
+
 export interface SwitchGuard {
   isBusy(provider: string, agentId: string): boolean;
   /** 派单 109-B（F4）：三态权威——idle 放行 / switching 切号进行中 / quota_wait 全耗尽等待额度恢复。 */
-  status(provider: string, agentId: string): "idle" | "switching" | "quota_wait";
-  watchAgent(agentId: string, provider: string, onSettled: () => void): void;
+  status(provider: string, agentId: string): SwitchGuardStatus;
+  watchAgent(
+    agentId: string,
+    provider: string,
+    onSettled: () => void,
+    onStatusChange?: (status: "switching" | "quota_wait") => void,
+  ): void;
   unwatchAgent(agentId: string): void;
   dispose(): void;
 }
@@ -119,7 +126,13 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
   let disposed = false;
   let pollTimer: number | null = null;
   let dirWatcher: FSWatcher | null = null;
-  const watchers = new Map<string, { provider: string; onSettled: () => void; lastBusy: boolean; debounce: number | null }>();
+  const watchers = new Map<string, {
+    provider: string;
+    onSettled: () => void;
+    onStatusChange?: (status: "switching" | "quota_wait") => void;
+    lastStatus: SwitchGuardStatus;
+    debounce: number | null;
+  }>();
 
   function readValid(): GuardFile | null {
     let raw: string;
@@ -194,11 +207,20 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     }
   }
 
-  function evaluate(agentId: string, watcher: { provider: string; onSettled: () => void; lastBusy: boolean; debounce: number | null }): void {
-    const busy = isBusy(watcher.provider, agentId);
-    if (busy) {
-      watcher.lastBusy = true;
+  function evaluate(agentId: string, watcher: {
+    provider: string;
+    onSettled: () => void;
+    onStatusChange?: (status: "switching" | "quota_wait") => void;
+    lastStatus: SwitchGuardStatus;
+    debounce: number | null;
+  }): void {
+    const current = status(watcher.provider, agentId);
+    if (current !== "idle") {
+      const prev = watcher.lastStatus;
+      watcher.lastStatus = current;
       if (watcher.debounce !== null) { clearTimer(watcher.debounce); watcher.debounce = null; }
+      // SW-01：switching ↔ quota_wait 跃迁时立即回调通知引擎 reconcile，保留 watcher 不取消。
+      if (prev !== "idle" && prev !== current) watcher.onStatusChange?.(current);
       return;
     }
     if (watcher.debounce !== null) return;
@@ -206,7 +228,14 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     watcher.debounce = setTimer(() => {
       watcher.debounce = null;
       if (disposed || watchers.get(agentId) !== watcher) return;
-      if (isBusy(watcher.provider, agentId)) { watcher.lastBusy = true; return; }
+      const rechecked = status(watcher.provider, agentId);
+      if (rechecked !== "idle") {
+        const prev = watcher.lastStatus;
+        watcher.lastStatus = rechecked;
+        if (prev !== "idle" && prev !== rechecked) watcher.onStatusChange?.(rechecked);
+        return;
+      }
+      watcher.lastStatus = "idle";
       unwatchAgent(agentId);
       watcher.onSettled();
     }, debounceMs);
@@ -216,14 +245,20 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     for (const [agentId, watcher] of [...watchers]) evaluate(agentId, watcher);
   }
 
-  function watchAgent(agentId: string, provider: string, onSettled: () => void): void {
+  function watchAgent(
+    agentId: string,
+    provider: string,
+    onSettled: () => void,
+    onStatusChange?: (status: "switching" | "quota_wait") => void,
+  ): void {
     if (disposed) return;
     const existing = watchers.get(agentId);
     if (existing) {
       existing.provider = provider;
       existing.onSettled = onSettled;
+      existing.onStatusChange = onStatusChange;
     } else {
-      watchers.set(agentId, { provider, onSettled, lastBusy: isBusy(provider, agentId), debounce: null });
+      watchers.set(agentId, { provider, onSettled, onStatusChange, lastStatus: status(provider, agentId), debounce: null });
     }
     ensurePolling();
     evaluate(agentId, watchers.get(agentId)!);
