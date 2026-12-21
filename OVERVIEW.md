@@ -76,6 +76,11 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
+### Unreleased
+
+- 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。
+- 派单 120-B（SW-01..06）：切号守卫三态（idle/switching/quota_wait）实时跃迁（switching↔quota_wait 立即触发并保留 watcher、busy→idle 去抖后落定注销）；停机终态（user_paused/user_stopped/max_continuations）统一豁免绝不覆写，quota_wait 期间诚实写 stalled/quota_wait 并持续 watch；已关闭目标禁复活（goalVisible 归一 + control(update) 拒绝）与忠实 clearGoal 替身；SDK 精确 pin `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；closeVerified 末尾解除切号守卫监听，卸载/停机后延迟返回的订阅立即释放。
+
 ### v0.2.0（2026-12-21）
 
 - 派单 109-B（F4 根治 + F2 契约锁死，基线 dev `02ced87e` / v0.1.12，仅推 dev 不发版）：全账号耗尽等待诚实展示——切号守卫读取器解析写侧新增可选布尔 `quotaWaiting`（非布尔 fail-open、缺省兼容旧写入器），新增三态权威 `status`（idle/switching/quota_wait）；目标引擎总闸在 `quota_wait`（全耗尽 wait + 闸门开 + 已确认待续跑，5min 心跳 TTL）期间诚实写 `stalled/quota_wait`，面板直白中文「所有账号额度已用尽，等待账号额度恢复后自动续跑」，消除写侧 30s 心跳 < 90s resume-only TTL 导致的永久假黄「接力中」；零发送零耗次、终态（user_stopped/max_continuations/user_paused）绝不覆写，账号恢复切号落定后 switch-settled 按需恰好续跑一次。`goalStopReasonSchema` 新增 `quota_wait`（loop 4 态不变，与灵动岛 reporter 天然兼容），`deriveGoalRuntime` 实时 error 时保留 quota_wait 原因不被 agent_error 盖掉。F2 跨插件契约锁死：续跑/接力消息双行头部精确匹配 antigravity-accounts 文本兜底判别正则（prompt.test.ts 锁定，防改文案漂移）。先红后绿证据 `artifacts/wave6/fix-109b/red-baseline.txt`（不入 Git）；R36/R37 既有行为零回归。
