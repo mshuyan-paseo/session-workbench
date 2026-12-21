@@ -43,6 +43,8 @@ export interface SwitchGuardOptions {
 
 export interface SwitchGuard {
   isBusy(provider: string, agentId: string): boolean;
+  /** 派单 109-B（F4）：三态权威——idle 放行 / switching 切号进行中 / quota_wait 全耗尽等待额度恢复。 */
+  status(provider: string, agentId: string): "idle" | "switching" | "quota_wait";
   watchAgent(agentId: string, provider: string, onSettled: () => void): void;
   unwatchAgent(agentId: string): void;
   dispose(): void;
@@ -56,6 +58,7 @@ interface GuardFile {
   pendingResumeAgentIds: string[];
   updatedAt: number;
   pid: number;
+  quotaWaiting: boolean;
 }
 
 function defaultPidAlive(pid: number): boolean {
@@ -88,6 +91,8 @@ function parseGuardFile(raw: string): GuardFile | null {
   if (!isStringArray(v.allowedAgentIds) || !isStringArray(v.pendingResumeAgentIds)) return null;
   if (v.txId !== null && typeof v.txId !== "string") return null;
   if (typeof v.updatedAt !== "number" || !Number.isFinite(v.updatedAt)) return null;
+  // 派单 109-B（F4）：可选布尔 quotaWaiting——非布尔按非法文件 fail-open，缺省 false 兼容旧写入器。
+  if (v.quotaWaiting !== undefined && typeof v.quotaWaiting !== "boolean") return null;
   return {
     active: v.active,
     phase: v.phase,
@@ -96,6 +101,7 @@ function parseGuardFile(raw: string): GuardFile | null {
     pendingResumeAgentIds: v.pendingResumeAgentIds,
     updatedAt: v.updatedAt,
     pid: v.pid,
+    quotaWaiting: v.quotaWaiting === true,
   };
 }
 
@@ -125,18 +131,37 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     return parseGuardFile(raw);
   }
 
-  function isBusy(provider: string, agentId: string): boolean {
-    if (provider !== "antigravity" && !provider.startsWith("antigravity/")) return false;
+  /**
+   * 派单 109-B（F4）三态权威（fail-open 铁律不变：缺失/损坏/非法/PID 死/陈旧/非 antigravity 一律 idle）：
+   *  - switching：active 四相位，或关闸未放行，或（非 quotaWaiting 的）待续跑名单在 90s settle TTL 内；
+   *  - quota_wait：!active && !gateBlocked && quotaWaiting===true && 待续跑名单含该会话，5min 心跳 TTL 内
+   *    （全耗尽 wait 期间写侧 30s 心跳保鲜，诚实展示等待额度恢复而非假黄接力中）；
+   *  - idle：其余全部。isBusy === status !== "idle"，watchAgent 在两种 busy 态均保持武装。
+   */
+  function status(provider: string, agentId: string): "idle" | "switching" | "quota_wait" {
+    if (provider !== "antigravity" && !provider.startsWith("antigravity/")) return "idle";
     const file = readValid();
-    if (!file) return false;
-    if (!pidAlive(file.pid)) return false;
+    if (!file) return "idle";
+    if (!pidAlive(file.pid)) return "idle";
+    const age = now() - file.updatedAt;
+    if (file.active && BUSY_PHASES.has(file.phase)) {
+      return age > STALE_GUARD_TTL_MS ? "idle" : "switching";
+    }
+    if (file.gateBlocked && !file.allowedAgentIds.includes(agentId)) {
+      return age > STALE_GUARD_TTL_MS ? "idle" : "switching";
+    }
+    if (!file.active && !file.gateBlocked && file.quotaWaiting && file.pendingResumeAgentIds.includes(agentId)) {
+      return age > STALE_GUARD_TTL_MS ? "idle" : "quota_wait";
+    }
     // 仅 pendingResume 形态（切号已结束、闸门已开、只剩待续跑落定）用更短的 settle TTL。
-    const resumeOnly = !file.active && !file.gateBlocked && file.pendingResumeAgentIds.length > 0;
-    const ttl = resumeOnly ? RESUME_SETTLE_TTL_MS : STALE_GUARD_TTL_MS;
-    if (now() - file.updatedAt > ttl) return false;
-    if (file.active && BUSY_PHASES.has(file.phase)) return true;
-    if (file.gateBlocked && !file.allowedAgentIds.includes(agentId)) return true;
-    return file.pendingResumeAgentIds.includes(agentId);
+    if (!file.quotaWaiting && file.pendingResumeAgentIds.includes(agentId)) {
+      return age > RESUME_SETTLE_TTL_MS ? "idle" : "switching";
+    }
+    return "idle";
+  }
+
+  function isBusy(provider: string, agentId: string): boolean {
+    return status(provider, agentId) !== "idle";
   }
 
   function stopPolling(): void {
@@ -221,5 +246,5 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     stopPolling();
   }
 
-  return { isBusy, watchAgent, unwatchAgent, dispose };
+  return { isBusy, status, watchAgent, unwatchAgent, dispose };
 }

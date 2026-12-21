@@ -1133,11 +1133,20 @@ export class GoalEngine {
     // 任何消息、绝不把切号诱发的 canceled 误判 user_stopped、绝不把闸门报错记 turn_failed/
     // agent_error/agent_closed 或消耗重试次数；温和写 resuming 如实显示接力中，落定后重判。
     // 切号前已 user_stopped/max_continuations 的终态绝不覆写（落定后仍保持阻断）。
-    if (this.switchGuard?.isBusy(snap.provider, agentId)) {
+    // 派单 109-B（F4）：总闸查询三态权威——quota_wait（全耗尽等待额度恢复）诚实写 stalled/quota_wait
+    // （直白中文提示，不消耗重试、不在 blocked 终态名单），switching 维持温和 resuming；
+    // 两种 busy 态均 deferForSwitch 零发送，落定 idle 后经 350ms 去抖汇入 switch-settled 按需重判。
+    const guardStatus = this.switchGuard?.status?.(snap.provider, agentId)
+      ?? (this.switchGuard?.isBusy(snap.provider, agentId) ? "switching" : "idle");
+    if (guardStatus !== "idle") {
       this.deferForSwitch(agentId, snap.provider);
       const terminalStop = goal.loop?.state === "stalled"
         && (goal.loop.reason === "user_stopped" || goal.loop.reason === "max_continuations");
-      if (!terminalStop && goal.loop?.state !== "resuming") {
+      if (guardStatus === "quota_wait") {
+        if (!terminalStop && !(goal.loop?.state === "stalled" && goal.loop.reason === "quota_wait")) {
+          await this.writeLoop(agentId, { state: "stalled", reason: "quota_wait", since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
+        }
+      } else if (!terminalStop && goal.loop?.state !== "resuming") {
         await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
       }
       return;

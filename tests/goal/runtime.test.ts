@@ -134,3 +134,14 @@ test("派单 74：paused 状态文案与 user_paused 原因文案", () => {
   assert.ok(GOAL_STOP_REASON_LABEL.user_paused.includes("已手动暂停"));
   assert.ok(GOAL_STOP_REASON_LABEL.user_paused.includes("继续"));
 });
+
+// ---- 派单 109-B（F4）：quota_wait 诚实展示 ----
+test("派单 109-B F4：实时 error + stalled/quota_wait 保留 quota_wait（不被 agent_error 盖掉）；文案直白", () => {
+  const quotaWait = loop({ state: "stalled", reason: "quota_wait" });
+  assert.deepEqual(deriveGoalRuntime(doc(quotaWait), live({ status: "error" }), NOW), { state: "stalled", reason: "quota_wait", recheckAt: null });
+  assert.deepEqual(deriveGoalRuntime(doc(quotaWait), live(), NOW), { state: "stalled", reason: "quota_wait", recheckAt: null });
+  // 其他 stalled 原因在实时 error 下仍取 agent_error（零回归）。
+  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "stalled", reason: "turn_failed" })), live({ status: "error" }), NOW), { state: "stalled", reason: "agent_error", recheckAt: null });
+  assert.ok(GOAL_STOP_REASON_LABEL.quota_wait.includes("所有账号额度已用尽"));
+  assert.ok(GOAL_STOP_REASON_LABEL.quota_wait.includes("等待账号额度恢复"));
+});

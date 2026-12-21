@@ -83,7 +83,12 @@ export function deriveGoalRuntime(
   }
 
   // 实时 error / closed：红色，原因取实时状态。
-  if (live.status === "error") return { state: "stalled", reason: "agent_error", recheckAt: null };
+  // 派单 109-B（F4）：全耗尽等待（stalled/quota_wait）期间会话落 error 是额度耗尽的真实表现，
+  // 保留 quota_wait 原因（直白中文「等待账号额度恢复」），绝不盖成通用 agent_error。
+  if (live.status === "error") {
+    const reason = loop?.state === "stalled" && loop.reason === "quota_wait" ? "quota_wait" : "agent_error";
+    return { state: "stalled", reason, recheckAt: null };
+  }
   if (live.status === "closed") return { state: "stalled", reason: "agent_closed", recheckAt: null };
 
   // 黄色·接力中：持久化 resuming 且仍在确认窗口内；返回窗口到期时刻供客户端定时重评估。
@@ -120,6 +125,7 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
   send_failed: "续跑消息发送失败",
   agent_error: "会话进入错误状态",
   agent_closed: "会话已关闭",
+  quota_wait: "所有账号额度已用尽，等待账号额度恢复后自动续跑",
   relay_missed: "切换后接力没有成功",
   native_loop_lost: "原生目标循环没有续上",
   unknown: "目标还在，但会话没有在目标模式运行",

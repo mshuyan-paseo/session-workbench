@@ -662,3 +662,91 @@ test("R37-B9: 守卫文件缺失/陈旧时引擎行为与旧版完全一致（fa
     assert.equal(f.sends.length, 2);
   } finally { await f.cleanup(); }
 });
+
+// ---- 派单 109-B（F4）：全耗尽 wait 诚实展示 quota_wait（读侧 + 引擎状态机） ----
+
+const QUOTA_WAIT_FILE = {
+  active: false, phase: "idle", gateBlocked: false,
+  allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: true,
+};
+
+test("R37-A9: quotaWaiting 文件 → status quota_wait；非布尔 fail-open；缺省兼容旧写入器；PID 死放行", () => {
+  const gf = guardFixture();
+  try {
+    gf.write(QUOTA_WAIT_FILE);
+    assert.equal(gf.guard.status("antigravity", "a"), "quota_wait");
+    assert.equal(gf.guard.isBusy("antigravity", "a"), true);
+    assert.equal(gf.guard.status("antigravity", "other"), "idle", "不在待续跑名单的会话不受 quota_wait 约束");
+    assert.equal(gf.guard.status("claude", "a"), "idle", "非 antigravity provider 恒放行");
+    // 非布尔 quotaWaiting → 非法文件 fail-open。
+    gf.write({ ...QUOTA_WAIT_FILE, quotaWaiting: "yes" });
+    assert.equal(gf.guard.status("antigravity", "a"), "idle");
+    assert.equal(gf.guard.isBusy("antigravity", "a"), false);
+    // 缺省 quotaWaiting（旧写入器）+ pendingResume → 仍按 resume-only switching 约束。
+    gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null });
+    assert.equal(gf.guard.status("antigravity", "a"), "switching");
+    // quota_wait 用 5min 心跳 TTL：陈旧超 5min 放行。
+    gf.write({ ...QUOTA_WAIT_FILE, updatedAt: BASE - 6 * 60_000 });
+    assert.equal(gf.guard.status("antigravity", "a"), "idle");
+  } finally { gf.cleanup(); }
+  const dead = guardFixture({ pidAlive: false });
+  try {
+    dead.write(QUOTA_WAIT_FILE);
+    assert.equal(dead.guard.status("antigravity", "a"), "idle", "PID 已死 fail-open");
+  } finally { dead.cleanup(); }
+});
+
+test("R37-B10: 全耗尽 quota_wait 期间零发送零耗次，loop 写 stalled/quota_wait 而非假黄接力中", async () => {
+  const f = engineFixture();
+  try {
+    f.seed("a", { status: "error" });
+    await f.engine.control({ agentId: "a", action: "set", text: "全耗尽目标" });
+    f.gf.write(QUOTA_WAIT_FILE);
+    await f.turnAfter("a", "t1", { kind: "failed" });
+    await flush();
+    assert.equal(f.sends.length, 0, "quota_wait 期间绝不发送续跑");
+    const loop = f.goal("a")!.loop!;
+    assert.equal(loop.state, "stalled");
+    assert.equal(loop.reason, "quota_wait", "诚实展示等待额度恢复，而非假黄接力中");
+    assert.equal(loop.attempts, 0, "不消耗重试次数");
+    // 重复触发不重复刷写（幂等）。
+    f.emitUpdate("a");
+    await flush();
+    assert.equal(f.goal("a")!.loop!.reason, "quota_wait");
+    assert.equal(f.sends.length, 0);
+  } finally { await f.cleanup(); }
+});
+
+test("R37-B10b: quota_wait 落定（账号恢复）后 switch-settled 按需恰好续跑一次", async () => {
+  const f = engineFixture();
+  try {
+    f.seed("a", { status: "error" });
+    await f.engine.control({ agentId: "a", action: "set", text: "全耗尽目标" });
+    f.gf.write(QUOTA_WAIT_FILE);
+    await f.turnAfter("a", "t1", { kind: "failed" });
+    await flush();
+    assert.equal(f.sends.length, 0);
+    // 账号恢复：切号插件续跑落定，guard 释放（idle + 空名单）。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
+    f.gf.clock.advance(1500 + 350);
+    await flush();
+    assert.equal(f.sends.length, 1, "落定后按需恰好续跑一次");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-continue:"), "发送最新目标续跑消息");
+  } finally { await f.cleanup(); }
+});
+
+test("R37-B11: quota_wait 不覆写 user_stopped/max_continuations 终态，暂停铁壁保留", async () => {
+  const f = engineFixture();
+  try {
+    f.seed("a");
+    await f.engine.control({ agentId: "a", action: "set", text: "终态目标" });
+    await f.turnAfter("a", "t1", { kind: "canceled" });
+    await flush();
+    assert.equal(f.goal("a")!.loop!.reason, "user_stopped");
+    f.gf.write(QUOTA_WAIT_FILE);
+    f.emitUpdate("a");
+    await flush();
+    assert.equal(f.goal("a")!.loop!.reason, "user_stopped", "quota_wait 绝不覆写终态");
+    assert.equal(f.sends.length, 0);
+  } finally { await f.cleanup(); }
+});

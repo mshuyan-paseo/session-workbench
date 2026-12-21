@@ -805,6 +805,29 @@ try {
     assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '清除会话目标']);
     assert.equal(await goalPanel().locator('[data-markdown="true"]').count(), 1);
   });
+  await check('派单109-B G17: quota_wait 面板诚实显示等待额度恢复原因（非假黄接力中），原因行 440px 壳体完整可见', async () => {
+    // F4：全账号耗尽等待（写侧 quotaWaiting:true → 引擎写 stalled/quota_wait）期间，
+    // 面板红色原因直白显示「所有账号额度已用尽，等待账号额度恢复后自动续跑」，
+    // 绝不因写侧心跳保鲜而永久停留假黄「接力中」。真实浏览器渲染 + 真实布局量取。
+    await page.evaluate(({ shortGoal }) => {
+      window.fixture.seedGoal('a1', shortGoal, { loop: { state: 'stalled', reason: 'quota_wait', since: Date.now(), attempts: 0, lastTurnId: null } });
+      window.fixture.setAgentStatus('a1', 'error');
+    }, { shortGoal: SHORT_GOAL });
+    const header = goalPanel().locator('[data-testid="goal-panel-header"]');
+    await header.filter({ hasText: '所有账号额度已用尽' }).waitFor({ state: 'visible' });
+    const headerText = await header.textContent();
+    assert.ok(headerText.includes('未运行'), 'stalled 状态标签如实');
+    assert.ok(headerText.includes('所有账号额度已用尽，等待账号额度恢复后自动续跑'), 'quota_wait 直白中文原因');
+    assert.ok(!headerText.includes('接力中'), 'quota_wait 期间绝不显示假黄接力中');
+    await assertVisibleInShell(header);
+    const shell = await rectOf(GOAL_SHELL);
+    assert.ok(shell && shell.height > 0 && shell.height <= 440, `bounded shell: ${shell && shell.height}`);
+    await mkdir(evidenceDir, { recursive: true });
+    await page.screenshot({ path: join(evidenceDir, 'dispatch109b-goal-quota-wait.png') });
+    // 恢复运行态，不影响后续暂停/继续用例。
+    await page.evaluate(({ shortGoal }) => { window.fixture.setAgentStatus('a1', 'running'); window.fixture.seedGoal('a1', shortGoal); }, { shortGoal: SHORT_GOAL });
+    await header.filter({ hasText: '运行中' }).waitFor({ state: 'visible' });
+  });
   await check('派单79 G6: 暂停→RPC pause 且按钮切「继续」；继续→RPC resume 且切回「暂停」', async () => {
     await page.getByRole('button', { name: '暂停目标模式', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'pause'));

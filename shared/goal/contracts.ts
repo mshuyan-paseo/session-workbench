@@ -35,6 +35,9 @@ export const goalStopReasonSchema = z.enum([
   "send_failed",
   "agent_error",
   "agent_closed",
+  /** 派单 109-B（F4）：全账号额度耗尽等待恢复（loop.state 仍为 stalled，4 态不变；不在 RETRYABLE_REASONS，
+   *  不消耗重试次数，账号恢复切号落定后由 switch-settled 按需自动续跑；与 reporter 的 stalled 判定天然兼容）。 */
+  "quota_wait",
   "relay_missed",
   "native_loop_lost",
   "unknown",
