@@ -1,147 +1,287 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deriveGoalRuntime, DEFAULT_RESUME_WINDOW_MS, GOAL_RUNTIME_LABEL, GOAL_STOP_REASON_LABEL, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
-import { newGoalDoc, type GoalDoc, type GoalLoop } from "../../shared/goal/contracts.ts";
+import {
+  decide,
+  DEFAULT_RESUME_WINDOW_MS,
+  GOAL_DECISION_LABEL,
+  GOAL_NO_PROGRESS_LIMIT,
+  GOAL_STOP_REASON_HINT,
+  GOAL_STOP_REASON_LABEL,
+  goalDecisionHint,
+  type GoalLiveSnapshot,
+} from "../../shared/goal/runtime.ts";
+import { newGoalDoc, type GoalDoc, type GoalLastTurn, type GoalLoop, type GoalObstruction } from "../../shared/goal/contracts.ts";
 
 /**
- * 派单 58 §4 测试项 1 + 返工 1 §1/§3/§4：deriveGoalRuntime 表驱动。
- * 铁律：绿色/蓝色只能由实时快照证明；undefined 等待字段 = 未知（绝不当 0）。
+ * 派单 143-B（目标模式状态机）：decide(facts, now) 表驱动测试。
+ * 覆盖设计第三节全部 11 行、相邻行同时命中的先后顺序、旧文档 loop.state 只读换算。
  */
 
 const NOW = 1_000_000;
-const doc = (loop?: GoalLoop): GoalDoc => ({ ...newGoalDoc("a", "目标", 0), ...(loop ? { loop } : {}) });
+const doc = (patch: Partial<GoalDoc> = {}): GoalDoc => ({ ...newGoalDoc("a", "目标", NOW - 10_000), ...patch });
 const loop = (patch: Partial<GoalLoop> = {}): GoalLoop => ({
   state: "running", reason: null, since: NOW - 1000, attempts: 0, lastTurnId: null, ...patch,
 });
 const live = (patch: Partial<GoalLiveSnapshot> = {}): GoalLiveSnapshot => ({ status: "idle", ...patch });
+const completed = (turnId: string | null = "t1"): GoalLastTurn => ({ turnId, outcome: "completed", at: NOW - 500 });
+const d = (docArg: GoalDoc | null, liveArg: GoalLiveSnapshot | null, windowMs?: number) => decide({ doc: docArg, live: liveArg }, NOW, windowMs);
 
-// ---- 绿色：只能由实时快照证明 ----
-test("deriveGoalRuntime 绿色：实时 running 或 nextTurnPending，无论持久化记录写什么", () => {
-  for (const persisted of [undefined, loop({ state: "stalled", reason: "user_stopped" }), loop({ state: "running" })]) {
-    assert.deepEqual(deriveGoalRuntime(doc(persisted), live({ status: "running" }), NOW), { state: "running", reason: null, recheckAt: null });
-    assert.deepEqual(deriveGoalRuntime(doc(persisted), live({ status: "idle", nextTurnPending: true }), NOW), { state: "running", reason: null, recheckAt: null });
+// ---- 第 1 行：隐藏 ----
+test("decide 1 隐藏：无目标/已删除/已取消/已完成/已归档都隐藏", () => {
+  for (const value of [null, doc({ active: false, status: "deleted" }), doc({ active: false, status: "cancelled" }), doc({ active: false, status: "completed" }), doc({ archivedAt: NOW })]) {
+    const r = d(value, live({ status: "running" }));
+    assert.equal(r.state, "hidden");
+    assert.equal(r.text, "");
+    assert.equal(r.action, "none");
   }
 });
 
-// ---- 蓝色：实时空闲 + 等待工作 ----
-test("deriveGoalRuntime 蓝色：实时 idle 且 waitingOn/localWaitingOn/backgroundWork 大于 0", () => {
-  for (const patch of [{ waitingOn: 2 }, { localWaitingOn: 1 }, { backgroundWork: { count: 1 } }]) {
-    assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "stalled", reason: "turn_failed" })), live(patch), NOW), { state: "waiting", reason: null, recheckAt: null });
+// ---- 第 2 行：已暂停 ----
+test("decide 2 已暂停：paused 事实最先命中，即使实时 running/有权限请求/有阻碍", () => {
+  const paused = doc({ paused: true, obstruction: { reason: "turn_failed", since: NOW - 1 } });
+  for (const livePatch of [{ status: "running" }, { status: "idle", nextTurnPending: true }, { status: "idle", pendingPermissions: [{}] }, { status: "error" }, { status: "closed" }, { status: "idle", waitingOn: 3 }]) {
+    const r = d(paused, live(livePatch));
+    assert.equal(r.state, "paused");
+    assert.equal(r.reason, "user_paused");
+    assert.equal(r.text, "已暂停");
+    assert.equal(r.action, "none");
   }
-  assert.deepEqual(deriveGoalRuntime(doc(), live({ status: "running", waitingOn: 2 }), NOW), { state: "running", reason: null, recheckAt: null });
+  // 旧文档 loop.state stalled/user_paused 只读换算为暂停事实。
+  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "user_paused" }) }), live({ status: "running" })).state, "paused");
 });
 
-// ---- 黄色：resuming 且在窗口内（返工 1 §1：recheckAt = since + window） ----
-test("deriveGoalRuntime 黄色：loop.resuming 窗口内返回 recheckAt；超窗转红", () => {
-  const resuming = loop({ state: "resuming", since: NOW - 1000 });
-  assert.deepEqual(deriveGoalRuntime(doc(resuming), live(), NOW), { state: "resuming", reason: null, recheckAt: NOW - 1000 + DEFAULT_RESUME_WINDOW_MS });
-  const expired = loop({ state: "resuming", since: NOW - DEFAULT_RESUME_WINDOW_MS });
-  assert.deepEqual(deriveGoalRuntime(doc(expired), live(), NOW), { state: "stalled", reason: "relay_missed", recheckAt: null });
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "resuming", since: NOW - 5000 })), live(), NOW, 10_000), { state: "resuming", reason: null, recheckAt: NOW + 5000 });
-});
-
-// ---- 红色：持久化在跑而实时不支持（铁律核心） ----
-test("deriveGoalRuntime 红色：持久化 running、实时空闲且超窗 → relay_missed（绝不显示绿色）", () => {
-  const persistedRunning = loop({ state: "running", since: NOW - 60_000 });
-  assert.deepEqual(deriveGoalRuntime(doc(persistedRunning), live({ status: "idle" }), NOW), { state: "stalled", reason: "relay_missed", recheckAt: null });
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "running", attempts: 9, lastTurnId: "t" })), live(), NOW), { state: "stalled", reason: "relay_missed", recheckAt: null });
-});
-
-test("deriveGoalRuntime 红色：stalled 原因取持久化 reason；无记录可解释 → unknown", () => {
-  for (const reason of ["user_stopped", "turn_failed", "max_continuations", "send_failed", "relay_missed", "native_loop_lost"] as const) {
-    assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "stalled", reason })), live(), NOW), { state: "stalled", reason, recheckAt: null });
+// ---- 第 3 行：未知（拿不到实时快照） ----
+test("decide 3 未知：拿不到实时快照或快照尚不可用 → 状态未知，不沿用旧状态", () => {
+  for (const value of [doc({ loop: loop({ state: "running" }) }), doc({ lastTurn: completed() })]) {
+    const r = d(value, null);
+    assert.equal(r.state, "unknown");
+    assert.equal(r.cause, "live_missing");
+    assert.equal(r.text, "状态未知");
+    assert.equal(r.action, "none");
   }
-  assert.deepEqual(deriveGoalRuntime(doc(), live(), NOW), { state: "stalled", reason: "unknown", recheckAt: null });
-  // waiting 记录但实时已知无等待（计数 0）→ 红 unknown。
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "waiting", reason: null })), live({ waitingOn: 0, localWaitingOn: 0, backgroundWork: { count: 0 } }), NOW), { state: "stalled", reason: "unknown", recheckAt: null });
+  const init = d(doc({ lastTurn: completed() }), live({ status: "initializing" }));
+  assert.equal(init.state, "unknown");
+  assert.equal(init.cause, "live_not_ready");
+  assert.equal(init.action, "none");
 });
 
-test("deriveGoalRuntime 红色：实时 error/closed 优先取 agent_error/agent_closed", () => {
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "running" })), live({ status: "error" }), NOW), { state: "stalled", reason: "agent_error", recheckAt: null });
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "resuming", since: NOW })), live({ status: "closed" }), NOW), { state: "stalled", reason: "agent_closed", recheckAt: null });
+// ---- 第 4 行：等待你 ----
+test("decide 4 等待你确认：未处理权限请求/显式确认优先于运行中与等待子任务", () => {
+  for (const count of [[{ id: "perm-1" }], 2]) {
+    const r = d(doc(), live({ status: "running", pendingPermissions: count as any }));
+    assert.equal(r.state, "waiting_user");
+    assert.equal(r.text, "等待你确认");
+    assert.equal(r.action, "none");
+  }
+  assert.equal(d(doc(), live({ status: "idle", pendingPermissions: [], waitingOn: 2 })).state, "waiting");
 });
 
-test("deriveGoalRuntime 隐藏：目标不可见或实时快照未到达 → null", () => {
-  assert.equal(deriveGoalRuntime(null, live(), NOW), null);
-  assert.equal(deriveGoalRuntime(doc(), null, NOW), null);
-  assert.equal(deriveGoalRuntime({ ...doc(), active: false }, live(), NOW), null);
-  assert.equal(deriveGoalRuntime({ ...doc(), archivedAt: 5 }, live(), NOW), null);
+// ---- 第 5 行：运行中 ----
+test("decide 5 运行中：只有实时在跑/有排队回合且无未解除停止原因才绿", () => {
+  for (const livePatch of [{ status: "running" }, { status: "idle", nextTurnPending: true }, { status: "running", waitingOn: 2 }]) {
+    const r = d(doc({ lastTurn: completed() }), live(livePatch));
+    assert.equal(r.state, "running");
+    assert.equal(r.reason, null);
+    assert.equal(r.text, "运行中");
+    assert.equal(r.action, "none");
+  }
+  // 旧文档无 loop/loop running 且次数未用尽：实时 running 仍如实显示运行中。
+  assert.equal(d(doc(), live({ status: "running" })).state, "running");
+  assert.equal(d(doc({ loop: loop({ state: "running" }) }), live({ status: "running" })).state, "running");
 });
 
-test("deriveGoalRuntime 旧文档无 loop 字段可解析：实时 running 仍绿、空闲仍红", () => {
-  const legacy = newGoalDoc("a", "目标", 0);
-  assert.deepEqual(deriveGoalRuntime(legacy, live({ status: "running" }), NOW), { state: "running", reason: null, recheckAt: null });
-  assert.deepEqual(deriveGoalRuntime(legacy, live(), NOW), { state: "stalled", reason: "unknown", recheckAt: null });
+// ---- 第 6 行：对话中 ----
+test("decide 6 对话中：目标受阻或已停时真实会话在跑 → 未运行 · 原因，不因对话变绿", () => {
+  const cases: Array<[GoalObstruction, string]> = [
+    [{ reason: "turn_failed", since: NOW - 1 }, "未运行 · 回合失败"],
+    [{ reason: "user_stopped", since: NOW - 1 }, "未运行 · 上一回合被中止"],
+    [{ reason: "max_continuations", since: NOW - 1 }, "未运行 · 续跑次数已用尽"],
+    [{ reason: "no_progress", since: NOW - 1 }, "未运行 · 没有新进展"],
+    [{ reason: "quota_wait", since: NOW - 1 }, "未运行 · 额度已用完"],
+  ];
+  for (const [obstruction, text] of cases) {
+    for (const livePatch of [{ status: "running" }, { status: "idle", nextTurnPending: true }]) {
+      const r = d(doc({ obstruction, lastTurn: completed("t9") }), live(livePatch));
+      assert.equal(r.state, "conversing");
+      assert.equal(r.reason, obstruction.reason);
+      assert.equal(r.text, text);
+      assert.notEqual(r.state, "running");
+      assert.equal(r.action, "none");
+    }
+  }
 });
 
-// ---- 返工 1 §3：字段未知 ≠ 0（降级保真，绝不显示绿色） ----
-test("返工1 §3：等待字段未知 + 持久化 waiting + backgroundWork 已知 0 → 蓝色", () => {
-  const persistedWaiting = loop({ state: "waiting", reason: null });
-  // waitingOn/localWaitingOn 均 undefined（未知），backgroundWork 已知 0。
-  assert.deepEqual(deriveGoalRuntime(doc(persistedWaiting), live({ backgroundWork: { count: 0 } }), NOW), { state: "waiting", reason: null, recheckAt: null });
+// ---- 第 7 行：等待子任务 ----
+test("decide 7 等待子任务：本机/后台/远端等待事实与主机离线说明", () => {
+  for (const livePatch of [{ waitingOn: 1 }, { localWaitingOn: 2 }, { backgroundWork: { count: 1 } }]) {
+    const r = d(doc({ lastTurn: completed() }), live(livePatch));
+    assert.equal(r.state, "waiting");
+    assert.equal(r.text, "等待子任务");
+    assert.equal(r.note, null);
+    assert.equal(r.action, "none");
+  }
+  const local = d(doc({ lastTurn: completed(), waitingLocal: true }), live());
+  assert.equal(local.state, "waiting");
+  const remote = d(doc({ lastTurn: completed(), remoteWait: { hosts: [{ serverId: "srv-cage", label: "cage", connectedAt: "2026-01-01T00:00:00.000Z" }], offline: ["cage"] } }), live());
+  assert.equal(remote.state, "waiting");
+  assert.equal(remote.note, "（cage 离线）");
+  assert.equal(remote.text, "等待子任务（cage 离线）");
+  assert.equal(remote.action, "none");
+  const unconfirmed = d(doc({ lastTurn: completed(), remoteWait: { hosts: [], unconfirmed: true } }), live());
+  assert.equal(unconfirmed.state, "waiting");
+  assert.ok(unconfirmed.text.includes("状态未知"));
+  const childUnknown = d(doc({ lastTurn: completed(), remoteWait: { hosts: [], childrenUnknown: true } }), live());
+  assert.equal(childUnknown.state, "waiting");
+  assert.equal(childUnknown.text, "等待子任务（子会话状态未知）");
 });
 
-test("返工1 §3：等待字段未知 + 持久化 running → 不是绿色（红 relay_missed）", () => {
-  const r = deriveGoalRuntime(doc(loop({ state: "running", since: NOW - 60_000 })), live({ backgroundWork: { count: 0 } }), NOW);
-  assert.notEqual(r!.state, "running");
-  assert.deepEqual(r, { state: "stalled", reason: "relay_missed", recheckAt: null });
-  // 未知 + 无 loop → 红 unknown，仍非绿。
-  assert.deepEqual(deriveGoalRuntime(doc(), live({ backgroundWork: { count: 0 } }), NOW), { state: "stalled", reason: "unknown", recheckAt: null });
+// ---- 第 8 行：受阻 ----
+test("decide 8 受阻：失败回合/发送失败/会话关闭/额度用尽分别如实显示具体原因", () => {
+  const reasons = ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "native_loop_lost", "unknown"] as const;
+  for (const reason of reasons) {
+    const r = d(doc({ obstruction: { reason, since: NOW - 1 }, lastTurn: { turnId: "t1", outcome: "failed", at: NOW - 2 } }), live());
+    assert.equal(r.state, "blocked");
+    assert.equal(r.reason, reason);
+    assert.equal(r.action, "none");
+    assert.equal(r.text, `受阻 · ${GOAL_STOP_REASON_LABEL[reason]}`);
+  }
+  assert.equal(GOAL_STOP_REASON_LABEL.quota_wait, "额度已用完");
+  assert.ok((goalDecisionHint(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live())) ?? "").includes("不会自动重试"));
+  // 实时快照 error/closed 无落盘阻碍时也立即受阻（新会话失败未及落盘）。
+  const err = d(doc({ lastTurn: completed() }), live({ status: "error" }));
+  assert.equal(err.state, "blocked");
+  assert.equal(err.reason, "agent_error");
+  const closed = d(doc({ lastTurn: completed() }), live({ status: "closed" }));
+  assert.equal(closed.state, "blocked");
+  assert.equal(closed.reason, "agent_closed");
+  // 上一回合 failed 事实（引擎尚未落阻碍）同样受阻。
+  const failed = d(doc({ lastTurn: { turnId: "t1", outcome: "failed", message: "timeout", at: NOW - 1 } }), live());
+  assert.equal(failed.state, "blocked");
+  assert.equal(failed.reason, "turn_failed");
+});
+// ---- 第 9 行：已停 ----
+test("decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原因，等用户", () => {
+  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["max_continuations", "续跑次数已用尽"], ["no_progress", "没有新进展"]] as const) {
+    const r = d(doc({ obstruction: { reason, since: NOW - 1 }, lastTurn: completed() }), live());
+    assert.equal(r.state, "stopped");
+    assert.equal(r.reason, reason);
+    assert.equal(r.action, "none");
+    assert.equal(r.text, `已停 · ${label}`);
+  }
+  // 上一回合 canceled 事实（未落阻碍）→ 已停。
+  const canceled = d(doc({ lastTurn: { turnId: "t2", outcome: "canceled", cancelReason: "interrupted", at: NOW - 1 } }), live());
+  assert.equal(canceled.state, "stopped");
+  assert.equal(canceled.reason, "user_stopped");
 });
 
-test("返工1 §3：等待字段已知为 0 + 持久化 waiting → 按实时显示红色（未知规则不覆盖已知）", () => {
-  assert.deepEqual(
-    deriveGoalRuntime(doc(loop({ state: "waiting" })), live({ waitingOn: 0, localWaitingOn: 0, backgroundWork: { count: 0 } }), NOW),
-    { state: "stalled", reason: "unknown", recheckAt: null },
-  );
-});
-
-test("返工1 §3：等待字段未知但 backgroundWork 未知 → 不声称蓝色（无任何实时证明）", () => {
-  // backgroundWork 也未知（undefined）：不满足「已知为 0」，按现有规则红。
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "waiting" })), live(), NOW), { state: "stalled", reason: "unknown", recheckAt: null });
-});
-
-// ---- 返工 1 §4：canceled 文案如实（原因码不变） ----
-test("返工1 §4：user_stopped 文案涵盖手动停止与切换，不再写死「你手动停止了会话」", () => {
-  assert.notEqual(GOAL_STOP_REASON_LABEL.user_stopped, "你手动停止了会话");
-  assert.ok(GOAL_STOP_REASON_LABEL.user_stopped.includes("手动停止或切换"));
-  assert.ok(GOAL_STOP_REASON_LABEL.user_stopped.includes("恢复"));
-});
-
-// ---- 派单 74：手动暂停态（user_paused → paused，最先判断） ----
-test("deriveGoalRuntime paused：user_paused 即使实时 running 也返回 paused（派单 74）", () => {
-  const paused = loop({ state: "stalled", reason: "user_paused" });
-  // 暂停最先判断：即使点暂停时当前回合还在收尾（实时 running/排队/等待/error/closed），也如实显示已暂停。
-  for (const livePatch of [
-    { status: "running" },
-    { status: "idle", nextTurnPending: true },
-    { status: "idle", waitingOn: 2 },
-    { status: "idle" },
-    { status: "error" },
-    { status: "closed" },
+// ---- 第 10 行：续跑 ----
+test("decide 10 续跑：仅上一回合 completed 且以上都不命中才 action=continue", () => {
+  const r = d(doc({ lastTurn: completed("t1") }), live());
+  assert.equal(r.state, "resuming");
+  assert.equal(r.action, "continue");
+  assert.equal(r.text, "即将继续");
+  assert.equal(r.reason, null);
+  // 已发出续跑意图：确认窗口内只等待不重发，窗口到期只转受阻 relay_missed。
+  const sent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 1000, sentAt: NOW - 1000 } }), live());
+  assert.equal(sent.state, "resuming");
+  assert.equal(sent.action, "none");
+  assert.equal(sent.recheckAt, NOW - 1000 + DEFAULT_RESUME_WINDOW_MS);
+  const expired = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 40_000, sentAt: NOW - 40_000 } }), live());
+  assert.equal(expired.state, "blocked");
+  assert.equal(expired.reason, "relay_missed");
+  assert.equal(expired.action, "none");
+  // 意图已写入但未落定发送结果（崩溃窗口）→ 受阻 send_failed，不重发。
+  const unsent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 10 } }), live());
+  assert.equal(unsent.state, "blocked");
+  assert.equal(unsent.reason, "send_failed");
+  // 幂等键已记录但没有待确认意图 → 不重发。
+  const done = d(doc({ lastTurn: completed("t1"), continuedTurnIds: ["t1"] }), live());
+  assert.equal(done.state, "unknown");
+  assert.equal(done.action, "none");
+  assert.equal(d(doc({ lastTurn: completed("t1"), lastContinuedTurnId: "t1" }), live()).action, "none");
+  // 用户明确要求继续：放宽上一回合非 completed、已续跑键与实时 error 一次。
+  for (const base of [
+    doc({ lastTurn: { turnId: "t1", outcome: "failed", at: NOW - 1 }, resumeRequestedAt: NOW - 1 }),
+    doc({ lastTurn: { turnId: "t1", outcome: "canceled", at: NOW - 1 }, resumeRequestedAt: NOW - 1 }),
+    doc({ lastTurn: completed("t1"), continuedTurnIds: ["t1"], resumeRequestedAt: NOW - 1 }),
   ]) {
-    assert.deepEqual(deriveGoalRuntime(doc(paused), live(livePatch), NOW), { state: "paused", reason: "user_paused", recheckAt: null });
+    const resumed = d(base, live());
+    assert.equal(resumed.state, "resuming");
+    assert.equal(resumed.action, "continue");
   }
-  // 其他 stalled 原因不受影响：实时 running 仍绿。
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "stalled", reason: "user_stopped" })), live({ status: "running" }), NOW), { state: "running", reason: null, recheckAt: null });
-  // 目标不可见/快照未到达仍 null（fail-closed 不变）。
-  assert.equal(deriveGoalRuntime({ ...doc(paused), active: false }, live({ status: "running" }), NOW), null);
-  assert.equal(deriveGoalRuntime(doc(paused), null, NOW), null);
+  assert.equal(d(doc({ resumeRequestedAt: NOW, lastTurn: completed() }), live({ status: "error" })).action, "continue");
 });
 
-test("派单 74：paused 状态文案与 user_paused 原因文案", () => {
-  assert.equal(GOAL_RUNTIME_LABEL.paused, "已暂停");
-  assert.ok(GOAL_STOP_REASON_LABEL.user_paused.includes("已手动暂停"));
-  assert.ok(GOAL_STOP_REASON_LABEL.user_paused.includes("继续"));
+// ---- 第 11 行：未知（上一回合结果无法确认） ----
+test("decide 11 未知：没有可确认的上一回合结果（旧 loop running / idle 推断不算正常结束）", () => {
+  for (const value of [doc(), doc({ lastTurn: { turnId: "t1", outcome: "unknown", at: NOW } }), doc({ loop: loop({ state: "running" }) })]) {
+    const r = d(value, live());
+    assert.equal(r.state, "unknown");
+    assert.equal(r.cause, "turn_unknown");
+    assert.equal(r.text, "状态未知");
+    assert.equal(r.action, "none");
+  }
+  // 非 idle/error/closed 的不可识别实时状态同样未知。
+  const weird = d(doc({ lastTurn: completed() }), live({ status: "suspended" }));
+  assert.equal(weird.state, "unknown");
+  assert.equal(weird.action, "none");
 });
 
-// ---- 派单 109-B（F4）：quota_wait 诚实展示 ----
-test("派单 109-B F4：实时 error + stalled/quota_wait 保留 quota_wait（不被 agent_error 盖掉）；文案直白", () => {
-  const quotaWait = loop({ state: "stalled", reason: "quota_wait" });
-  assert.deepEqual(deriveGoalRuntime(doc(quotaWait), live({ status: "error" }), NOW), { state: "stalled", reason: "quota_wait", recheckAt: null });
-  assert.deepEqual(deriveGoalRuntime(doc(quotaWait), live(), NOW), { state: "stalled", reason: "quota_wait", recheckAt: null });
-  // 其他 stalled 原因在实时 error 下仍取 agent_error（零回归）。
-  assert.deepEqual(deriveGoalRuntime(doc(loop({ state: "stalled", reason: "turn_failed" })), live({ status: "error" }), NOW), { state: "stalled", reason: "agent_error", recheckAt: null });
-  assert.ok(GOAL_STOP_REASON_LABEL.quota_wait.includes("所有账号额度已用尽"));
-  assert.ok(GOAL_STOP_REASON_LABEL.quota_wait.includes("等待账号额度恢复"));
+// ---- 相邻行优先级 ----
+test("decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对话中 > 等待子任务 > 受阻/已停 > 续跑", () => {
+  // 暂停压过权限等待与实时 running。
+  assert.equal(d(doc({ paused: true }), live({ status: "running", pendingPermissions: [1] })).state, "paused");
+  // 无实时快照压过权限等待。
+  assert.equal(d(doc(), null).cause, "live_missing");
+  // 等待你压过运行中。
+  assert.equal(d(doc(), live({ status: "running", pendingPermissions: [1] })).state, "waiting_user");
+  // 运行中/对话中压过等待子任务。
+  assert.equal(d(doc({ obstruction: { reason: "user_stopped", since: NOW } }), live({ status: "running", waitingOn: 2 })).state, "conversing");
+  assert.equal(d(doc({ lastTurn: completed() }), live({ status: "running", waitingOn: 2 })).state, "running");
+  // 等待子任务（idle）压过受阻/已停事实：设计第三节顺序 7 先于 8/9。
+  assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live({ waitingOn: 1 })).state, "waiting");
+  // 受阻/已停压过可续跑。
+  assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live()).state, "blocked");
+  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
+});
+
+// ---- 旧文档 loop.state 只读换算 ----
+test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论，旧 waiting 正常续跑、旧 running 空闲不猜", () => {
+  // 旧 stalled 原因无损换算为阻碍/已停。
+  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "turn_failed" }) }), live()).state, "blocked");
+  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "quota_wait" }) }), live({ status: "error" })).reason, "quota_wait");
+  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "max_continuations" }) }), live()).state, "stopped");
+  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "user_stopped" }) }), live()).state, "stopped");
+  // 旧 waiting（上一回合 completed 换算）→ 可续跑；仍有等待工作时等待。
+  const legacyWaiting = doc({ loop: loop({ state: "waiting", lastTurnId: "t7" }) });
+  assert.equal(d(legacyWaiting, live()).action, "continue");
+  assert.equal(d(legacyWaiting, live({ waitingOn: 1 })).state, "waiting");
+  // 旧 resuming：确认窗口内不重发，超窗转受阻 relay_missed。
+  const legacyResuming = doc({ loop: loop({ state: "resuming", since: NOW - 1000, lastTurnId: "t8" }) });
+  const r = d(legacyResuming, live());
+  assert.equal(r.state, "resuming");
+  assert.equal(r.action, "none");
+  assert.equal(d(doc({ loop: loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" }) }), live()).state, "blocked");
+  // 复现 2026-12-22 现场：continuationCount=30/max=30 但旧 loop 仍是 running → 已停·续跑次数已用尽，不误绿。
+  const bug = doc({ continuationCount: 30, maxContinuations: 30, loop: loop({ state: "running", reason: null, lastTurnId: "t30" }) });
+  const br = d(bug, live());
+  assert.equal(br.state, "stopped");
+  assert.equal(br.reason, "max_continuations");
+  assert.equal(d(bug, live({ status: "running" })).state, "conversing");
+  assert.equal(d(bug, live({ status: "running" })).reason, "max_continuations");
+});
+
+test("decide 文案与提示：状态标签表齐全，受阻/已停都有恢复指引，无进展上限为 3", () => {
+  for (const key of ["hidden", "paused", "unknown", "waiting_user", "running", "conversing", "waiting", "blocked", "stopped", "resuming"] as const) {
+    assert.equal(typeof GOAL_DECISION_LABEL[key], "string");
+  }
+  assert.equal(GOAL_DECISION_LABEL.waiting_user, "等待你确认");
+  assert.equal(GOAL_DECISION_LABEL.resuming, "即将继续");
+  assert.equal(GOAL_NO_PROGRESS_LIMIT, 3);
+  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused"] as const) {
+    assert.ok(GOAL_STOP_REASON_LABEL[reason].length > 0);
+    assert.ok(GOAL_STOP_REASON_HINT[reason].includes("继续") || GOAL_STOP_REASON_HINT[reason].includes("清除") || GOAL_STOP_REASON_HINT[reason].includes("会话"), `${reason} 有恢复指引`);
+  }
+  assert.ok(GOAL_STOP_REASON_HINT.quota_wait.includes("不会自动重试"));
+  assert.ok(GOAL_STOP_REASON_HINT.user_paused.includes("普通对话不会解除暂停"));
 });

@@ -1,23 +1,11 @@
-import { goalVisible, type GoalDoc, type GoalStopReason } from "./contracts.ts";
+import { goalVisible, type GoalDoc, type GoalLastTurn, type GoalObstruction, type GoalStopReason } from "./contracts.ts";
 
 /**
- * 目标执行状态唯一判定（派单 58 §3.1）——客户端胶囊与服务端 reconcile 共用这一个纯函数。
+ * 派单 143-B（目标模式状态机，主控定稿 2026-12-23）：唯一状态判定。
  *
- * 铁律：绿色（运行中）和蓝色（等待中）只能由实时快照证明；持久化记录（doc.loop）只用来
- * 解释停下的原因。持久化记录说「在跑」而实时状态不支持时，必须显示红色。
- *
- * 实时快照字段以 Paseo 0.22.0 真实契约为准：
- *   - 服务端 refresh() 返回全量 AgentSnapshotPayload（status/nextTurnPending/waitingOn/
- *     localWaitingOn/backgroundWork 齐全），行为不变；
- *   - 客户端 useAgent 只投影 status/backgroundWork（contracts.d.ts:81-110），waitingOn 等
- *     由官方 agents.list({subscribe}) 观察补齐。
- *
- * 返工 1（派单 58-rework-1）：
- *   - §1 返回 recheckAt（resuming 时为 loop.since + windowMs，否则 null），客户端 hook 据此
- *     设定时器到点重渲染，窗口到期不再停留在「接力中」。
- *   - §3 区分「字段已知」与「字段未知」（undefined = 未知，绝不当成 0）：空闲 + backgroundWork
- *     已知为 0 + 等待字段未知时，若持久化 loop.state === "waiting" 显示蓝色（服务端用全量快照
- *     且每次状态变化重写该记录）；否则按现有规则红/黄。任何情况都不得显示绿色。
+ * 只存事实，不存状态：目标文档保存意图、上一回合宿主结果、阻碍原因、计数与续跑意图；
+ * 状态一律由引擎、胶囊、面板共用这一个纯函数 `decide(facts, now)` 现算（灵动岛按报告契约接入）。
+ * 判定顺序严格按设计第三节 1-11，取第一个命中项。
  */
 
 export interface GoalLiveSnapshot {
@@ -28,105 +16,270 @@ export interface GoalLiveSnapshot {
   waitingOn?: number;
   localWaitingOn?: number;
   backgroundWork?: { count: number } | null;
+  /** 未处理的权限请求/问询卡片（宿主完整快照 pendingPermissions；可为数量或数组）。 */
+  pendingPermissions?: number | readonly unknown[];
 }
 
-export type GoalRuntimeState = "running" | "waiting" | "resuming" | "paused" | "stalled";
+export interface GoalFacts {
+  doc: GoalDoc | null | undefined;
+  live: GoalLiveSnapshot | null | undefined;
+}
 
-export interface GoalRuntime {
-  state: GoalRuntimeState;
-  /** 红色/暂停时解释停下的原因；其余状态为 null。 */
+export type GoalDecisionState =
+  | "hidden"
+  | "paused"
+  | "unknown"
+  | "waiting_user"
+  | "running"
+  | "conversing"
+  | "waiting"
+  | "blocked"
+  | "stopped"
+  | "resuming";
+
+export interface GoalDecision {
+  state: GoalDecisionState;
+  /** 停下/受阻/已停/对话中的原因码；其余为 null。 */
   reason: GoalStopReason | null;
-  /** 下一次需要重新评估的时刻（resuming 窗口到期）；无需重评估为 null。客户端据此设定时器。 */
+  /** 等待子任务时的补充说明（如某主机离线），其余为 null。 */
+  note: string | null;
+  /** 需要客户端定时重评估的时刻（已发出续跑意图等待生效的确认窗口），否则 null。 */
   recheckAt: number | null;
+  /** 只有 resuming 且 action === "continue" 时引擎才允许发送一次续跑。 */
+  action: "none" | "continue";
+  /** unknown 的细分：拿不到实时快照 / 实时快照尚不可用 / 上一回合结果无法确认。 */
+  cause: "live_missing" | "live_not_ready" | "turn_unknown" | null;
+  /** 与文案口径一致的展示文本（胶囊/面板/报告共用）。 */
+  text: string;
 }
 
-/** 接力确认窗口（默认 30 秒，可配置、可注入时钟）。 */
+/** 兼容既有调用点的类型别名（与 GoalDecision 完全同一结构）。 */
+export type GoalRuntime = GoalDecision;
+
+/** 接力/续跑发出后的确认窗口（默认 30 秒，可配置、可注入时钟）。 */
 export const DEFAULT_RESUME_WINDOW_MS = 30_000;
 
-/**
- * 从目标文档 + 实时快照派生显示用执行状态。
- * 目标不可见或实时快照未到达 → null（胶囊隐藏，fail-closed）。
- */
-export function deriveGoalRuntime(
-  doc: GoalDoc | null | undefined,
-  live: GoalLiveSnapshot | null | undefined,
-  now: number,
-  windowMs: number = DEFAULT_RESUME_WINDOW_MS,
-): GoalRuntime | null {
-  if (!goalVisible(doc) || !live) return null;
+/** 连续无进展自动续跑回合上限（设计第六节）。 */
+export const GOAL_NO_PROGRESS_LIMIT = 3;
 
-  // 橙色·已暂停（派单 74）：用户手动暂停最先判断——即使点暂停时当前回合还在收尾
-  // （实时 running/排队/等待），胶囊和面板也立即如实显示「已暂停」并提供「继续」。
-  if (doc.loop?.state === "stalled" && doc.loop.reason === "user_paused") {
-    return { state: "paused", reason: "user_paused", recheckAt: null };
-  }
+const BLOCKED_REASONS = new Set<GoalStopReason>([
+  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "native_loop_lost", "unknown",
+]);
+const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress"]);
 
-  // 绿色·运行中：实时快照证明在跑（running 或已有新轮排队）。
-  if (live.status === "running" || live.nextTurnPending === true) {
-    return { state: "running", reason: null, recheckAt: null };
-  }
+/** 简短原因文案（胶囊“受阻/已停 · 原因”、面板执行行共用）。 */
+export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
+  user_stopped: "上一回合被中止",
+  user_paused: "已手动暂停",
+  turn_failed: "回合失败",
+  network_timeout: "网络超时",
+  process_exit: "进程退出",
+  max_continuations: "续跑次数已用尽",
+  no_progress: "没有新进展",
+  send_failed: "续跑发送失败",
+  agent_error: "会话报错",
+  agent_closed: "会话已关闭",
+  quota_wait: "额度已用完",
+  relay_missed: "续跑未生效",
+  native_loop_lost: "原生目标循环丢失",
+  unknown: "原因未知",
+};
 
-  const loop = doc.loop;
-  const waitingKnown = live.waitingOn !== undefined || live.localWaitingOn !== undefined;
-  const waitingPositive = (live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0;
-  const bgCount = live.backgroundWork?.count;
+/** 停下时告诉用户怎么恢复（面板提示位）。 */
+export const GOAL_STOP_REASON_HINT: Record<GoalStopReason, string> = {
+  user_stopped: "点「继续」或在对话中明确要求继续目标即可恢复。",
+  user_paused: "点「继续」后恢复自动续跑；普通对话不会解除暂停。",
+  turn_failed: "查看会话报错并处理后再点「继续」；不会自动重试。",
+  network_timeout: "检查网络后再点「继续」；不会自动重试。",
+  process_exit: "会话进程已退出；重新打开会话后再点「继续」。",
+  max_continuations: "点「继续」会清零续跑次数并重新开始；也可直接发消息继续目标。",
+  no_progress: "点「继续」或发消息补充目标后再继续；连续 3 次无进展会自动停下。",
+  send_failed: "续跑消息没有发出去；确认会话可用后点「继续」。",
+  agent_error: "查看会话错误状态并处理后再点「继续」。",
+  agent_closed: "重新打开会话后再点「继续」。",
+  quota_wait: "额度用完后不会自动重试；补充额度或更换账号后点「继续」或发消息。",
+  relay_missed: "续跑消息已发出但回合没有开始；请检查会话后点「继续」。",
+  native_loop_lost: "点「继续」重新交由引擎接管。",
+  unknown: "点「继续」重新判定。",
+};
 
-  // 蓝色·等待中：实时快照空闲，且实时证明有等待工作（已知等待计数 > 0 或后台工作 > 0）。
-  if (live.status === "idle" && (waitingPositive || (bgCount ?? 0) > 0)) {
-    return { state: "waiting", reason: null, recheckAt: null };
-  }
+export const GOAL_DECISION_LABEL: Record<GoalDecisionState, string> = {
+  hidden: "",
+  paused: "已暂停",
+  unknown: "状态未知",
+  waiting_user: "等待你确认",
+  running: "运行中",
+  conversing: "未运行",
+  waiting: "等待子任务",
+  blocked: "受阻",
+  stopped: "已停",
+  resuming: "即将继续",
+};
 
-  // 蓝色·等待中（降级保真，返工 1 §3）：空闲 + backgroundWork 已知为 0 + 等待字段未知，
-  // 持久化记录为 waiting（服务端全量快照判定且每次状态变化重写）→ 蓝色。绝不显示绿色。
-  if (live.status === "idle" && !waitingKnown && bgCount === 0 && loop?.state === "waiting") {
-    return { state: "waiting", reason: null, recheckAt: null };
-  }
+/** 旧导出名保留给既有 UI 代码/文档引用：状态基础文案与 decide 输出一一对应。 */
+export const GOAL_RUNTIME_LABEL = GOAL_DECISION_LABEL;
 
-  // 实时 error / closed：红色，原因取实时状态。
-  // 派单 109-B（F4）：全耗尽等待（stalled/quota_wait）期间会话落 error 是额度耗尽的真实表现，
-  // 保留 quota_wait 原因（直白中文「等待账号额度恢复」），绝不盖成通用 agent_error。
-  if (live.status === "error") {
-    const reason = loop?.state === "stalled" && loop.reason === "quota_wait" ? "quota_wait" : "agent_error";
-    return { state: "stalled", reason, recheckAt: null };
-  }
-  if (live.status === "closed") return { state: "stalled", reason: "agent_closed", recheckAt: null };
-
-  // 黄色·接力中：持久化 resuming 且仍在确认窗口内；返回窗口到期时刻供客户端定时重评估。
-  if (loop?.state === "resuming" && now - loop.since < windowMs) {
-    return { state: "resuming", reason: null, recheckAt: loop.since + windowMs };
-  }
-
-  // 红色·未在目标模式运行：其余所有情况。原因取持久化记录；记录说在跑而实时不支持时
-  // 记 relay_missed（接力没成功）；无记录可解释时 unknown。
-  let reason: GoalStopReason;
-  if (loop?.state === "stalled" && loop.reason) reason = loop.reason;
-  else if (loop?.state === "resuming" || loop?.state === "running") reason = "relay_missed";
-  else reason = "unknown";
-  return { state: "stalled", reason, recheckAt: null };
+function pendingPermissionsCount(live: GoalLiveSnapshot): number {
+  const value = live.pendingPermissions;
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : 0;
+  if (Array.isArray(value)) return value.length;
+  return 0;
 }
 
-/** 胶囊状态文案（极简，派单 58 §3.3 示例口径）。 */
-export const GOAL_RUNTIME_LABEL: Record<GoalRuntimeState, string> = {
-  running: "运行中",
-  waiting: "等待子任务",
-  resuming: "接力中",
-  paused: "已暂停",
-  stalled: "未运行",
-};
+/** 旧文档 loop.state 只读兼容：换算为暂停/阻碍事实，不再作为结论信任。 */
+function obstructionOf(doc: GoalDoc): GoalObstruction | null {
+  if (doc.obstruction) return doc.obstruction;
+  const loop = doc.loop;
+  if (loop?.state === "stalled" && loop.reason && loop.reason !== "user_paused") {
+    return { reason: loop.reason, since: loop.since };
+  }
+  // 旧版 bug 现场：续跑次数已用尽但 loop 仍是 running 且无新的上一回合事实 → 换算为已停·达到上限。
+  if (!doc.lastTurn && loop && (loop.state === "running" || loop.state === "resuming") && doc.continuationCount >= doc.maxContinuations) {
+    return { reason: "max_continuations", since: loop.since };
+  }
+  return null;
+}
 
-/** 红色原因的直白中文解释（面板展示）。 */
-export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
-  // 返工 1 §4：插件区分不了手动停止与切号/重启取消（reason 依 provider），文案如实涵盖两者；
-  // 原因码保持 user_stopped 兼容已持久化文档，恢复语义不变。
-  user_stopped: "回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复",
-  user_paused: "已手动暂停，点「继续」或输入恢复命令后继续自动续跑",
-  turn_failed: "回合失败，自动重试已用尽",
-  max_continuations: "续跑次数已到上限",
-  send_failed: "续跑消息发送失败",
-  agent_error: "会话进入错误状态",
-  agent_closed: "会话已关闭",
-  quota_wait: "所有账号额度已用尽，等待账号额度恢复后自动续跑",
-  relay_missed: "切换后接力没有成功",
-  native_loop_lost: "原生目标循环没有续上",
-  unknown: "目标还在，但会话没有在目标模式运行",
-};
+function pausedOf(doc: GoalDoc): boolean {
+  if (doc.paused === true) return true;
+  return doc.loop?.state === "stalled" && doc.loop.reason === "user_paused";
+}
+
+/** 旧文档 loop.state 只读兼容：waiting/resuming 代表上一回合正常结束（由引擎旧版写入的结论换算为事实）。 */
+function lastTurnOf(doc: GoalDoc): GoalLastTurn | undefined {
+  if (doc.lastTurn) return doc.lastTurn;
+  const loop = doc.loop;
+  if (loop && (loop.state === "waiting" || loop.state === "resuming")) {
+    return { turnId: loop.lastTurnId ?? null, outcome: "completed", at: loop.since };
+  }
+  return undefined;
+}
+
+function remoteNoteOf(doc: GoalDoc): string | null {
+  const rw = doc.remoteWait;
+  if (!rw) return null;
+  const offline = (rw.offline ?? []).filter(name => name.trim().length > 0);
+  if (offline.length > 0) return `（${offline.join("、")} 离线）`;
+  if (rw.unconfirmed) return "（主机状态未知，可能离线）";
+  if (rw.childrenUnknown) return "（子会话状态未知）";
+  return null;
+}
+
+function hasWaitingWork(doc: GoalDoc, live: GoalLiveSnapshot): boolean {
+  const waitingOn = live.waitingOn ?? 0;
+  const localWaitingOn = live.localWaitingOn ?? 0;
+  if (waitingOn > 0 || localWaitingOn > 0) return true;
+  if ((live.backgroundWork?.count ?? 0) > 0) return true;
+  if (doc.waitingLocal === true) return true;
+  return !!doc.remoteWait && (doc.remoteWait.hosts.length > 0 || doc.remoteWait.unconfirmed === true || doc.remoteWait.childrenUnknown === true);
+}
+
+function turnKey(turn: GoalLastTurn): string {
+  return turn.turnId ?? "__null__";
+}
+
+/**
+ * 目标模式唯一状态判定（纯函数）。按设计第三节顺序取第一个命中状态。
+ */
+export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT_RESUME_WINDOW_MS): GoalDecision {
+  const { doc, live } = facts;
+  const base = (patch: Partial<GoalDecision> & Pick<GoalDecision, "state">): GoalDecision => ({
+    reason: null,
+    note: null,
+    recheckAt: null,
+    action: "none",
+    cause: null,
+    text: GOAL_DECISION_LABEL[patch.state],
+    ...patch,
+  });
+
+  // 1 隐藏
+  if (!goalVisible(doc)) return base({ state: "hidden" });
+  // 2 已暂停
+  if (pausedOf(doc)) return base({ state: "paused", reason: "user_paused" });
+  // 3 未知（拿不到实时快照 / 快照尚不可用）
+  if (!live) return base({ state: "unknown", cause: "live_missing" });
+  if (live.status === "initializing") return base({ state: "unknown", cause: "live_not_ready" });
+  // 4 等待你（未处理的权限请求或显式确认）
+  if (pendingPermissionsCount(live) > 0) return base({ state: "waiting_user" });
+
+  const obstruction = obstructionOf(doc);
+  const liveRunning = live.status === "running" || live.nextTurnPending === true;
+
+  // 5 运行中 / 6 对话中
+  if (liveRunning) {
+    if (!obstruction) return base({ state: "running" });
+    const reason = obstruction.reason;
+    return base({ state: "conversing", reason, text: `${GOAL_DECISION_LABEL.conversing} · ${GOAL_STOP_REASON_LABEL[reason]}` });
+  }
+
+  // 7 等待子任务（实时 idle 且有子会话/后台工作，或因主机离线无法确认结束）
+  if (live.status === "idle" && hasWaitingWork(doc, live)) {
+    const note = remoteNoteOf(doc);
+    return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
+  }
+
+  // 8 受阻 / 9 已停：上一回合失败、续跑发送失败、会话关闭、被中止、达到上限、连续无进展。
+  //   实时 error/closed 同样以最新快照为准立即反映为受阻。
+  const resumeRequested = doc.resumeRequestedAt !== undefined;
+  let effective: { reason: GoalStopReason; since: number } | null = obstruction;
+  if (!effective && !resumeRequested && live.status === "error") effective = { reason: "agent_error", since: now };
+  if (!effective && !resumeRequested && live.status === "closed") effective = { reason: "agent_closed", since: now };
+  if (effective) {
+    if (STOPPED_REASONS.has(effective.reason)) {
+      return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
+    }
+    if (BLOCKED_REASONS.has(effective.reason)) {
+      return base({ state: "blocked", reason: effective.reason, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
+    }
+  }
+  if (live.status !== "idle") {
+    // 用户显式点「继续」：即使会话当前处于 error/closed，也按用户要求重新判定并允许尝试一次续跑（发送失败则如实受阻）。
+    if (resumeRequested && (live.status === "error" || live.status === "closed")) return base({ state: "resuming", action: "continue" });
+    return base({ state: "unknown", cause: "live_not_ready" });
+  }
+
+  // 10 续跑 / 11 未知：上一回合结果以宿主 agent.turn.after 为准，不靠 idle 推断。
+  // 已发出续跑意图（含发送结果待落定/确认窗口）：只等回合开始，不重复发送。
+  const intent = doc.continuationIntent
+    ?? (!doc.lastTurn && doc.loop?.state === "resuming"
+      ? { key: "legacy-resuming", turnId: doc.loop.lastTurnId, at: doc.loop.since, sentAt: doc.loop.since }
+      : undefined);
+  if (intent) {
+    if (intent.sentAt === undefined) {
+      return base({ state: "blocked", reason: "send_failed", text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL.send_failed}` });
+    }
+    if (now - intent.sentAt >= windowMs) {
+      return base({ state: "blocked", reason: "relay_missed", text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL.relay_missed}` });
+    }
+    return base({ state: "resuming", recheckAt: intent.sentAt + windowMs });
+  }
+  // 用户显式要求继续（点「继续」/真实用户回合中 AI 调 session_goal_update）：清除停止原因后放宽一次上一回合结果限制。
+  if (resumeRequested) return base({ state: "resuming", action: "continue" });
+
+  const lastTurn = lastTurnOf(doc);
+  if (!lastTurn || lastTurn.outcome === "unknown") return base({ state: "unknown", cause: "turn_unknown" });
+  if (lastTurn.outcome === "failed") {
+    return base({ state: "blocked", reason: "turn_failed", text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL.turn_failed}` });
+  }
+  if (lastTurn.outcome === "canceled") {
+    return base({ state: "stopped", reason: "user_stopped", text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL.user_stopped}` });
+  }
+
+  // 上一回合 completed；次数上限由引擎在回合完成时落盘为 obstruction（旧文档已在 obstructionOf 换算）。
+  const key = turnKey(lastTurn);
+  const continued = new Set<string>(doc.continuedTurnIds ?? []);
+  if (doc.lastContinuedTurnId) continued.add(doc.lastContinuedTurnId);
+  if (continued.has(key)) {
+    // 该回合已经触发过续跑（幂等键在位）且没有待确认意图：不重发，也不冒充即将继续。
+    return base({ state: "unknown", cause: "turn_unknown" });
+  }
+  return base({ state: "resuming", action: "continue" });
+}
+
+/** 面板展示的恢复提示（停下状态才有）。 */
+export function goalDecisionHint(decision: GoalDecision | null | undefined): string | null {
+  if (!decision || !decision.reason) return null;
+  if (decision.state !== "blocked" && decision.state !== "stopped" && decision.state !== "conversing" && decision.state !== "paused") return null;
+  return GOAL_STOP_REASON_HINT[decision.reason] ?? null;
+}

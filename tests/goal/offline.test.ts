@@ -201,13 +201,17 @@ test("离线回查：无目标文档且最后 /goal X 无完成标记 → 启动
   assert.equal(goal.triggerMessageId, undefined);
   assert.equal(goal.active, true);
   assert.equal(goal.revision, 1);
-  assert.equal(f.sends.length, 1, "空闲会话按 reconcile 规则恢复续跑");
+  // 派单 143-B：离线补建的目标没有任何宿主 agent.turn.after 事实 → 不靠 idle 推断上一回合正常结束，不自动续跑。
+  assert.equal(f.sends.length, 0, "上一回合结果无法确认时不自动续跑（不确定就不动）");
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: null, outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(f.sends.length, 1, "宿主报告上一回合正常结束后按正常流程续跑");
   assert.ok(f.sends[0]!.text.includes("离线期间设置的目标"));
-  // 派单 73-A：启动扫描触发无 turnId，续跑 ref 定长 r{revision}-c{序号}（不带哈希段）。
+  // turnId 为空时续跑 ref 定长 r{revision}-c{序号}（不带哈希段）。
   assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1:n\d+$/);
 });
 
-test("离线回查：open.before resume 异步补建不 await 写入，延迟后接力；refresh 不回查", async () => {
+test("离线回查：open.before resume 异步补建不 await 写入，补建本身不自动接力（无 completed 事实）；宿主补报正常结束后续跑；refresh 不回查", async () => {
   const f = setup();
   f.seed("a");
   f.setTimeline("a", turns([{ user: "/goal 重开时要找回的目标" }]));
@@ -220,7 +224,10 @@ test("离线回查：open.before resume 异步补建不 await 写入，延迟后
   assert.equal(f.sends.length, 0, "短延迟未到不发送");
   f.clock.advance(1500);
   await flush();
-  assert.equal(f.sends.length, 1, "延迟后按 reconcile 接力恢复");
+  assert.equal(f.sends.length, 0, "补建后没有上一回合宿主结果事实：延迟到点也不自动续跑");
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: null, outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(f.sends.length, 1, "宿主报告正常结束后续跑恢复");
   assert.ok(f.sends[0]!.text.includes("重开时要找回的目标"));
 
   // reason refresh 不属于设计指定的 resume/create 触发源。

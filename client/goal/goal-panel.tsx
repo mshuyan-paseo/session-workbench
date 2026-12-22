@@ -4,7 +4,7 @@ import { Icon, Markdown, ScrollView, TextInput } from "@getpaseo/plugin/client/u
 import { useRpc, type PluginComposerPillPopoverProps, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { goalControlRpc, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
-import { GOAL_RUNTIME_LABEL, GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
+import { goalDecisionHint } from "../../shared/goal/runtime";
 import { formatDisplayError } from "../../shared/sanitize";
 import { fontSizeOf, trackMetrics } from "../requirements/theme";
 import { useGoalRuntime, useGoalView } from "./goal-view";
@@ -317,13 +317,15 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
     <ActionButton label={label} accessibilityLabel={accessibilityLabel} onPress={onPress} theme={theme} layout={layout} danger={danger} disabled={disabled} icon={icon} />
   );
 
-  // 暂停/继续互斥主控按钮：paused（含回合收尾中）与 stalled 显示「继续」，其余显示「暂停」。
-  const showResume = runtime?.state === "paused" || runtime?.state === "stalled";
+  // 暂停/继续互斥主控按钮（派单 143-B 状态机）：任何停下/受阻/未知状态显示「继续」，运行/等待/即将继续显示「暂停」。
+  const showResume = !!runtime && ["paused", "blocked", "stopped", "unknown", "conversing"].includes(runtime.state);
   const statusColor = !runtime ? c.foregroundMuted
-    : runtime.state === "stalled" ? c.statusDanger
+    : runtime.state === "blocked" || runtime.state === "stopped" || runtime.state === "conversing" ? c.statusDanger
     : runtime.state === "running" ? c.statusSuccess
     : runtime.state === "waiting" ? c.accent
-    : c.statusWarning; // resuming / paused 橙
+    : runtime.state === "unknown" || runtime.state === "hidden" ? c.foregroundMuted
+    : c.statusWarning; // resuming / paused / waiting_user 橙
+  const hint = goalDecisionHint(runtime);
 
   return (
     <View
@@ -351,7 +353,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: m.gap }}>
               {runtime && (
                 <Text style={{ fontSize: sm, color: statusColor }}>
-                  {`执行：${GOAL_RUNTIME_LABEL[runtime.state]}${(runtime.state === "stalled" || runtime.state === "paused") && runtime.reason ? ` · ${GOAL_STOP_REASON_LABEL[runtime.reason]}` : ""}`}
+                  {`执行：${runtime.text}`}
                 </Text>
               )}
               <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>
@@ -379,6 +381,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
             )}
             {/* 错误位：暂停/继续/清除失败统一脱敏展示（派单 106-A：面板只读，无保存错误分支）。 */}
             {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
+            {!!hint && <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{hint}</Text>}
             {/* 1px 分隔线（原位不动）。 */}
             <View style={{ height: 1, backgroundColor: c.border }} />
           </View>

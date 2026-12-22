@@ -1,0 +1,752 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as EngineModule from "../../server/goal/engine.ts";
+import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
+import { GOAL_METADATA_KEY } from "../../shared/goal/contracts.ts";
+import { decide } from "../../shared/goal/runtime.ts";
+
+/**
+ * 派单 143-B（目标模式状态机 / R52）：远端等待防误续跑回归。
+ * 准则：远端主机离线、无法确认子会话是否结束 → 视为仍在等待；不设上限、到期也绝不续跑；
+ * 主机恢复且稳定后仍须探针确认记录主机上没有运行中的本会话子会话，且上一回合 completed、目标未停、次数未用尽。
+ */
+
+const GoalEngine: any = (EngineModule as any).GoalEngine;
+const parseGoalDoc: any = (EngineModule as any).parseGoalDoc;
+const MAX_MS: number = (EngineModule as any).GOAL_REMOTE_WAIT_MAX_MS ?? -1;
+const POLL_MS: number = (EngineModule as any).GOAL_REMOTE_WAIT_POLL_MS;
+const STABLE_MS: number = (EngineModule as any).GOAL_REMOTE_RECONNECT_STABLE_MS;
+const QUERY_TIMEOUT_MS: number = (EngineModule as any).GOAL_REMOTE_QUERY_TIMEOUT_MS;
+
+const BASE = Date.parse("2026-01-01T00:00:00.000Z");
+const ONE_HOUR = 3_600_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+
+function createClock() {
+  let current = BASE;
+  let nextId = 1;
+  const timers = new Map<number, { callback: () => void; at: number }>();
+  return {
+    now: () => current,
+    setTimer: (callback: () => void, ms: number) => {
+      const id = nextId++;
+      timers.set(id, { callback, at: current + Math.max(0, ms) });
+      return id;
+    },
+    clearTimer: (id: number) => timers.delete(id),
+    advance: (ms: number) => {
+      const target = current + ms;
+      for (;;) {
+        let earliest: { id: number; callback: () => void; at: number } | null = null;
+        for (const [id, timer] of timers) {
+          if (timer.at <= target && (earliest === null || timer.at < earliest.at)) earliest = { id, ...timer };
+        }
+        if (!earliest) break;
+        current = earliest.at;
+        timers.delete(earliest.id);
+        earliest.callback();
+      }
+      current = target;
+    },
+    pending: () => timers.size,
+  };
+}
+
+const flush = async (rounds = 40) => {
+  for (let i = 0; i < rounds; i += 1) await new Promise(resolve => setImmediate(resolve));
+};
+
+async function travel(clock: ReturnType<typeof createClock>, ms: number, step = 250) {
+  let left = ms;
+  while (left > 0) {
+    const delta = Math.min(step, left);
+    clock.advance(delta);
+    await flush(30);
+    left -= delta;
+  }
+  await flush(20);
+}
+
+function hostRow(serverId: string, label: string, status: string, connectedAtIso: string | null) {
+  return {
+    registrationId: `hst_${serverId}`,
+    serverId,
+    label,
+    source: { id: "local-client", key: serverId },
+    metadata: {},
+    enabled: status !== "disabled",
+    status,
+    targetDescription: `ssh ${label}`,
+    lastOnlineAt: connectedAtIso,
+    nextRetryAt: null,
+    error: status === "offline" ? { code: "host_offline", message: "Cannot reach host" } : null,
+    ...(status === "online" && connectedAtIso ? { connectedAt: connectedAtIso, version: "0.22.2", lastOnlineAt: connectedAtIso } : {}),
+  };
+}
+
+function createFakeHosts() {
+  const rows = new Map<string, any>();
+  const children = new Map<string, any[]>();
+  const probeFailures = new Map<string, Error>();
+  const probeCalls: Array<{ serverId: string; agentId: string | undefined; options: any }> = [];
+  let listFailure: Error | null = null;
+  let listCalls = 0;
+  let clientCalls = 0;
+  let disposeCalls = 0;
+  const api = {
+    async list() {
+      listCalls += 1;
+      if (listFailure) throw listFailure;
+      return structuredClone({
+        self: { serverId: "srv-self", label: "公司-pc" },
+        hosts: [...rows.values()],
+      });
+    },
+    async client(serverId: string) {
+      clientCalls += 1;
+      const row = rows.get(serverId);
+      if (!row || row.status !== "online") {
+        throw Object.assign(new Error(`Host ${serverId} is offline`), { code: "host_offline", serverId });
+      }
+      return {
+        agents: {
+          async list(options: any) {
+            probeCalls.push({ serverId, agentId: options?.filter?.labels?.["paseo.parent-agent-id"], options });
+            const failure = probeFailures.get(serverId);
+            if (failure) throw failure;
+            const entries = (children.get(serverId) ?? []).map(entry => ({ agent: { ...entry } }));
+            return { entries, pageInfo: { hasMore: false } };
+          },
+        },
+        async dispose() { disposeCalls += 1; },
+      };
+    },
+  };
+  return {
+    api, rows, children, probeCalls,
+    listCalls: () => listCalls,
+    clientCalls: () => clientCalls,
+    disposeCalls: () => disposeCalls,
+    setListFailure(error: Error | null) { listFailure = error; },
+    setProbeFailure(serverId: string, error: Error | null) {
+      if (error) probeFailures.set(serverId, error);
+      else probeFailures.delete(serverId);
+    },
+    online(serverId: string, label: string, atMs: number) { rows.set(serverId, hostRow(serverId, label, "online", iso(atMs))); },
+    offline(serverId: string, label: string, atMs?: number) { rows.set(serverId, hostRow(serverId, label, "offline", atMs === undefined ? null : iso(atMs))); },
+    setChildren(serverId: string, entries: any[]) { children.set(serverId, entries.map(entry => ({ ...entry }))); },
+  };
+}
+
+function setup() {
+  const agents = new Map<string, any>();
+  const timelines = new Map<string, any[]>();
+  const localChildren: Array<{ agent: any }> = [];
+  const hosts = createFakeHosts();
+  const receipts = new Map<string, string>();
+  const sends: Array<{ agentId: string; text: string; messageId: string; activeTurnBehavior: string }> = [];
+  const api: any = {
+    agents: {
+      ref(agentId: string) {
+        return {
+          async refresh() {
+            const record = agents.get(agentId);
+            if (!record) return null;
+            return { agent: { ...record, metadata: { ...record.metadata } } };
+          },
+          async send(text: string, options?: { messageId?: string; activeTurnBehavior?: string }) {
+            const id = options?.messageId;
+            if (id !== undefined) {
+              if (receipts.has(id) && receipts.get(id) !== text) throw new Error("agent_request_key_conflict");
+              receipts.set(id, text);
+            }
+            sends.push({ agentId, text, messageId: id ?? "", activeTurnBehavior: options?.activeTurnBehavior ?? "" });
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const record = agents.get(agentId);
+            if (!record) throw new Error(`代理 ${agentId} 不存在`);
+            for (const [key, value] of Object.entries(patch)) {
+              if (value === null) delete record.metadata[key];
+              else record.metadata[key] = value;
+            }
+          },
+          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+        };
+      },
+      async list(options: any) {
+        if (options?.filter?.labels) return { entries: localChildren, pageInfo: { hasMore: false } };
+        return { entries: [...agents.values()].map(agent => ({ agent: { ...agent, metadata: { ...agent.metadata } } })), pageInfo: { hasMore: false } };
+      },
+    },
+    hosts: hosts.api,
+  };
+  agents.set("p", {
+    id: "p", provider: "claude", model: "m1", status: "idle", metadata: {}, labels: {},
+    backgroundWork: { count: 0 }, waitingOn: 0, localWaitingOn: 0, pendingPermissions: [],
+  });
+  const clock = createClock();
+  const tx = new MetadataTransactionManager(api.agents);
+  let nonceSeq = 0;
+  const logs: string[] = [];
+  const makeEngine = (sharedTx: any) => new GoalEngine({
+    tx: sharedTx, paseo: api, clock,
+    nonce: () => `n${++nonceSeq}`,
+    log: (message: string) => logs.push(message),
+    continuationDelayMs: 1500,
+    resumeWindowMs: 30_000,
+    reconcileDebounceMs: 200,
+  });
+  const engine = makeEngine(tx);
+  const emitUpdate = (agentId = "p") => {
+    const a = agents.get(agentId);
+    if (!a) return;
+    engine.onAgentUpdate({
+      kind: "upsert",
+      agent: {
+        id: agentId, provider: a.provider, model: a.model, status: a.status,
+        metadata: { ...a.metadata }, labels: { ...(a.labels ?? {}) },
+        backgroundWork: a.backgroundWork, waitingOn: a.waitingOn, localWaitingOn: a.localWaitingOn,
+        nextTurnPending: a.nextTurnPending, pendingPermissions: a.pendingPermissions,
+      },
+    });
+  };
+  return {
+    api, agents, timelines, localChildren, hosts, sends, clock, tx, engine, logs, emitUpdate, makeEngine,
+    goal(agentId = "p"): any { return parseGoalDoc(agents.get(agentId)?.metadata, agentId); },
+    agent(agentId = "p"): any { return agents.get(agentId); },
+    decision() {
+      const a = agents.get("p");
+      return decide({
+        doc: parseGoalDoc(a.metadata, "p"),
+        live: { status: a.status, waitingOn: a.waitingOn, localWaitingOn: a.localWaitingOn, backgroundWork: a.backgroundWork, nextTurnPending: a.nextTurnPending, pendingPermissions: a.pendingPermissions },
+      }, clock.now());
+    },
+  };
+}
+
+type Fixture = ReturnType<typeof setup>;
+
+/** 建立生效目标并报告上一回合正常结束（completed），再进入远端权威等待。 */
+async function beginRemoteWait(f: Fixture, text = "远端目标") {
+  await f.engine.control({ agentId: "p", action: "set", text });
+  await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t0", outcome: { kind: "completed" } });
+  await flush(60);
+  // 清掉正常完成回合触发的续跑，仅保留“上一回合 completed、目标生效、计数 0”的事实。
+  f.sends.length = 0;
+  const doc = f.goal();
+  doc.continuationCount = 0;
+  doc.continuationIntent = undefined;
+  doc.awaitingAutoTurn = undefined;
+  doc.continuedTurnIds = undefined;
+  doc.lastContinuedTurnId = null;
+  f.agent().metadata[GOAL_METADATA_KEY] = doc;
+  f.agent().waitingOn = 1;
+  f.agent().localWaitingOn = 0;
+  f.emitUpdate();
+  await travel(f.clock, 200);
+}
+
+async function dropWaiting(f: Fixture) {
+  f.agent().waitingOn = 0;
+  f.agent().localWaitingOn = 0;
+  f.emitUpdate();
+  await travel(f.clock, 200);
+}
+
+const setWaiting = async (f: Fixture, waitingOn: number, localWaitingOn: number) => {
+  f.agent().waitingOn = waitingOn;
+  f.agent().localWaitingOn = localWaitingOn;
+  f.emitUpdate();
+  await travel(f.clock, 200);
+};
+
+// ---- 常量契约 ----
+test("R52 常量：不再有等待上限；有界轮询、重连稳定期、查询超时常量", () => {
+  assert.equal(MAX_MS, -1, "已取消 10 分钟续跑上限（常量不导出）");
+  assert.equal(POLL_MS, 2_000);
+  assert.equal(STABLE_MS, 5_000);
+  assert.equal(QUERY_TIMEOUT_MS, 3_000);
+});
+
+test("R52 断开 13 秒后恢复：全程零误续跑，等待计数回升后继续等待", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  assert.equal(f.goal().remoteWait.hosts[0].serverId, "srv-cage");
+  assert.equal(f.decision().state, "waiting");
+
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  assert.equal(f.sends.length, 0, "断线瞬间绝不误发续跑");
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.decision().text, "等待子任务（cage 离线）");
+  assert.ok(f.goal().remoteWait.offline.includes("cage"));
+
+  await travel(f.clock, 13_000);
+  assert.equal(f.sends.length, 0, "断线 13 秒内零误续跑");
+  assert.equal(f.goal().remoteWait.offline?.includes("cage"), true);
+
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  await travel(f.clock, 1_000);
+  assert.equal(f.sends.length, 0, "刚重连稳定期内保持等待");
+  await setWaiting(f, 1, 0);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.decision().state, "waiting", "权威等待计数恢复后维持等待");
+  assert.equal(f.goal().remoteWait?.offline ?? null, null, "权威恢复后不再标记离线");
+  assert.equal(f.goal().continuationCount, 0);
+  await travel(f.clock, 3_000);
+  assert.equal(f.sends.length, 0, "子会话仍在运行，绝不续跑");
+});
+
+test("R52 断线期间子会话完成：重连稳定窗口结束后探测无运行子会话，恰好续跑一次", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await travel(f.clock, 13_000);
+  assert.equal(f.sends.length, 0);
+
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  await travel(f.clock, STABLE_MS - 1_000);
+  assert.equal(f.sends.length, 0, "重连稳定时间未到不得续跑");
+  await travel(f.clock, 1_000 + POLL_MS * 2);
+  assert.equal(f.sends.length, 1, "稳定后探测远端无运行子会话，恰好续跑一次");
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.equal(f.goal().continuationCount, 1);
+  assert.equal(f.goal().remoteWait, undefined, "放行后续跑记录清除 remoteWait");
+  assert.ok(f.hosts.probeCalls.length >= 1);
+  assert.equal(f.hosts.probeCalls[0]!.serverId, "srv-cage");
+  assert.deepEqual(f.hosts.probeCalls[0]!.options.filter, { labels: { "paseo.parent-agent-id": "p" }, includeBackground: true });
+  assert.ok(f.hosts.disposeCalls() >= 1, "hosts.client 路由句柄用完释放");
+});
+
+test("R52 重连后订阅首帧延迟：查询到远端子会话仍运行则继续等待，首帧恢复后正常收尾", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  await travel(f.clock, 6_000);
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  await travel(f.clock, STABLE_MS + POLL_MS * 2);
+  assert.equal(f.sends.length, 0, "首帧延迟期间不得误续跑（远端探测兜底）");
+  assert.ok(f.hosts.probeCalls.length >= 1, "稳定后已实际探测远端子会话");
+  assert.equal(f.decision().state, "waiting");
+
+  await setWaiting(f, 1, 0);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.decision().state, "waiting");
+
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await dropWaiting(f);
+  await flush(80);
+  assert.equal(f.sends.length, 1, "同连接子完成后恰好续跑一次");
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+});
+
+test("R52 连续多次闪断：每轮重连都重新核验，全程总续跑恰一次", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+
+  for (let cycle = 1; cycle <= 2; cycle += 1) {
+    f.hosts.offline("srv-cage", "cage", BASE);
+    await dropWaiting(f);
+    await travel(f.clock, 1_000);
+    assert.equal(f.sends.length, 0, `第 ${cycle} 次断线不误续跑`);
+    f.hosts.online("srv-cage", "cage", f.clock.now());
+    await travel(f.clock, 1_500);
+    assert.equal(f.sends.length, 0, `第 ${cycle} 次重连后保持等待`);
+    await setWaiting(f, 1, 0);
+    assert.equal(f.sends.length, 0);
+  }
+
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  await travel(f.clock, 1_000);
+  assert.equal(f.sends.length, 0);
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await travel(f.clock, STABLE_MS - 1_500);
+  assert.equal(f.sends.length, 0, "最后一次重连稳定期未满不得续跑");
+  await travel(f.clock, 1_500 + POLL_MS * 2);
+  assert.equal(f.sends.length, 1, "稳定且探测无运行子会话后恰好续跑一次");
+  assert.equal(f.goal().continuationCount, 1);
+});
+
+test("R52 主机一直离线：连续 1 小时零续跑零耗次，胶囊如实显示主机离线；恢复后仍按三条件判定", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.decision().text, "等待子任务（cage 离线）");
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "主机持续离线 1 小时仍零发送（没有到期强制续跑）");
+  assert.equal(f.goal().continuationCount, 0, "零次数消耗");
+  assert.equal(f.goal().active, true);
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.decision().action, "none");
+  assert.deepEqual(f.goal().remoteWait.offline, ["cage"]);
+  assert.ok(f.goal().obstruction === undefined, "没有落入受阻/已停，只是仍在等待");
+
+  // 恢复：新 connectedAt → 稳定期 + 探针无运行子会话 → 正常续跑一次。
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  await travel(f.clock, STABLE_MS + POLL_MS * 2 + 500);
+  assert.equal(f.sends.length, 1, "主机恢复且子会话已结束后才续跑");
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(!f.sends[0]!.text.includes("等待上限提醒"));
+  assert.equal(f.goal().continuationCount, 1);
+});
+
+test("R52 无关主机长期离线：不记录不查询，不影响正常续跑时机", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.offline("srv-home", "home-pc");
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  const rw = f.goal().remoteWait;
+  assert.deepEqual(rw.hosts.map((h: any) => h.serverId), ["srv-cage"], "只记录当时在线的远端主机");
+  await travel(f.clock, 60_000);
+  assert.equal(f.sends.length, 0, "子运行期间正常等待");
+
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  const before = f.clock.now();
+  await dropWaiting(f);
+  await flush(80);
+  assert.equal(f.sends.length, 1, "无关主机长期离线不影响续跑");
+  assert.ok(f.clock.now() - before <= 500, "及时续跑，不等无关主机");
+  assert.ok(f.hosts.probeCalls.every(call => call.serverId !== "srv-home"), "从不查询无关主机");
+});
+
+test("R52 子会话正常完成：同一连接无需稳定等待，waitingOn 降 0 后立即恰好续跑一次", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  assert.equal(f.goal().remoteWait.hosts[0].connectedAt, iso(BASE));
+
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  const before = f.clock.now();
+  await dropWaiting(f);
+  await flush(80);
+  assert.equal(f.sends.length, 1, "正常完成及时续跑恰好一次");
+  assert.ok(f.clock.now() - before <= 200, "仅去抖 200ms，无额外稳定延迟");
+  assert.equal(f.goal().continuationCount, 1);
+});
+
+test("R52 纯本机子会话：不触碰 hosts 接口，本机运行阻塞与完成后及时续跑行为不变", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  await f.engine.control({ agentId: "p", action: "set", text: "本机目标" });
+  f.agent().waitingOn = 1;
+  f.agent().localWaitingOn = 1;
+  f.emitUpdate();
+  await travel(f.clock, 200);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.goal().remoteWait, undefined, "纯本机等待不写 remoteWait");
+  assert.equal(f.hosts.listCalls(), 0, "纯本机等待不调用 hosts.list");
+
+  // 上一回合 completed 后本机等待计数清零，但本机 agents.list 仍有 running 子会话：仍等待（事实 waitingLocal）。
+  f.agent().waitingOn = 0;
+  f.agent().localWaitingOn = 0;
+  f.localChildren.push({ agent: { id: "local-child", status: "running" } });
+  await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+  await travel(f.clock, 200);
+  assert.equal(f.sends.length, 0, "本机 running 子会话阻塞续跑");
+  assert.equal(f.goal().waitingLocal, true, "等待事实写入文档供胶囊同口径显示");
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.hosts.listCalls(), 0);
+
+  // 本机子会话完成：下一次状态事件触发重判 → 及时续跑一次。
+  f.localChildren.length = 0;
+  f.localChildren.push({ agent: { id: "local-child", status: "idle" } });
+  f.emitUpdate();
+  await travel(f.clock, 200);
+  await flush(80);
+  assert.equal(f.sends.length, 1, "本机子会话完成后及时续跑一次");
+  assert.equal(f.goal().continuationCount, 1);
+  assert.equal(f.hosts.listCalls(), 0);
+  assert.equal(f.hosts.clientCalls(), 0);
+});
+
+test("R52 等待期间用户插话：清空远端等待，实时 running → 运行中，不自动补发", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  assert.ok(f.goal().remoteWait);
+
+  f.timelines.set("p", [{ turnId: "u1", item: { type: "user_message", text: "用户主动补充要求" } }]);
+  f.agent().status = "running";
+  await f.engine.onTurnBefore({ agent: { id: "p", provider: "claude" }, turnId: "u1" });
+  await flush(60);
+  assert.equal(f.decision().state, "running", "真实用户回合实时 running 且目标无停止原因 → 运行中");
+  assert.equal(f.goal().continuationIntent, undefined, "用户回合清除待发续跑意图");
+  assert.equal(f.sends.length, 0, "不自动发续跑");
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "越过原 10 分钟也绝不补发");
+  assert.equal(f.decision().state, "running");
+});
+
+test("R52 等待期间用户暂停目标：保持已暂停、清远端等待，长时间零发送", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+
+  const out = await f.engine.control({ agentId: "p", action: "pause" });
+  assert.equal(out.goal.paused, true);
+  assert.equal(f.goal().remoteWait, undefined);
+  assert.equal(f.decision().state, "paused");
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "暂停后绝不自动续跑");
+  assert.equal(f.decision().state, "paused");
+});
+
+test("R52 等待期间用户清除目标：保持删除态、清远端等待，长时间零发送", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+
+  const out = await f.engine.control({ agentId: "p", action: "delete" });
+  assert.equal(out.goal.status, "deleted");
+  assert.equal(out.goal.active, false);
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "目标已删除绝不续跑");
+  assert.equal(f.goal().status, "deleted");
+  assert.equal(f.decision().state, "hidden");
+});
+
+test("R52 等待期间插件重启：恢复主机记录继续等待，主机恢复前零续跑零耗次，恢复后恰一次", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await dropWaiting(f);
+  const persisted = structuredClone(f.goal().remoteWait);
+  assert.deepEqual(persisted.offline, ["cage"]);
+
+  await f.engine.dispose();
+  const tx2 = new MetadataTransactionManager(f.api.agents);
+  const engine2 = f.makeEngine(tx2);
+  await engine2.startupScan();
+  await flush(80);
+  assert.equal(f.sends.length, 0, "重启后不立即续跑");
+  assert.equal(f.decision().state, "waiting");
+  assert.deepEqual(f.goal().remoteWait.hosts.map((h: any) => h.serverId), ["srv-cage"]);
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "主机仍离线，重启后再等 1 小时也零续跑");
+  assert.equal(f.goal().continuationCount, 0);
+
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  await travel(f.clock, STABLE_MS + POLL_MS * 2 + 500);
+  assert.equal(f.sends.length, 1, "恢复且稳定、探针无运行子会话后恰续跑一次");
+  assert.equal(f.goal().continuationCount, 1);
+  assert.equal(f.decision().state, "resuming");
+  await engine2.dispose();
+  await tx2.dispose();
+});
+
+test("R52 重启安全重新判断：正常等待记录在位但重启时 waitingOn=0，不立即续跑，探针确认子会话结束后才续跑", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  assert.equal(f.goal().awaitingAutoTurn, undefined);
+  assert.ok(f.goal().remoteWait && f.goal().remoteWait.offline === undefined);
+
+  await f.engine.dispose();
+  f.agent().waitingOn = 0;
+  f.agent().localWaitingOn = 0;
+  const tx2 = new MetadataTransactionManager(f.api.agents);
+  const engine2 = f.makeEngine(tx2);
+  await engine2.startupScan();
+  await flush(80);
+  assert.equal(f.sends.length, 0, "重启扫描看到远端等待事实且 waitingOn=0 时不得立即续跑");
+  assert.equal(f.decision().state, "waiting");
+  assert.ok(f.hosts.probeCalls.length >= 1, "立即探针复核子会话");
+  await travel(f.clock, 13_000, 500);
+  assert.equal(f.sends.length, 0, "子会话仍运行保持等待");
+
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await travel(f.clock, POLL_MS + 500, 250);
+  assert.equal(f.sends.length, 1, "探针确认无运行子会话后恰好续跑一次");
+  assert.equal(f.goal().continuationCount, 1);
+  await engine2.dispose();
+  await tx2.dispose();
+});
+
+test("R52 hosts.list 持续失败：视为无法确认继续等待，1 小时零续跑；恢复后仍按主机离线/在线探针判定", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.setListFailure(new Error("rpc unavailable"));
+  await dropWaiting(f);
+  await travel(f.clock, 20_000, 1_000);
+  assert.equal(f.sends.length, 0, "查询失败绝不续跑");
+  assert.equal(f.goal().remoteWait.unconfirmed, true);
+  assert.equal(f.decision().state, "waiting");
+  assert.ok(f.decision().text.includes("状态未知"));
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "查询失败同样无限等待，不设上限");
+  assert.equal(f.goal().continuationCount, 0);
+
+  // 目录恢复但主机离线：继续等待并点名离线主机。
+  f.hosts.setListFailure(null);
+  f.hosts.offline("srv-cage", "cage", BASE);
+  await travel(f.clock, POLL_MS + 500, 250);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.decision().text, "等待子任务（cage 离线）");
+  // 主机恢复。
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  await travel(f.clock, STABLE_MS + POLL_MS * 2 + 500);
+  assert.equal(f.sends.length, 1, "恢复后探针确认无运行子会话即恰好续跑一次");
+});
+
+test("R52 远端 agents.list 探针失败：继续等待零发送（1 小时也不发），探针恢复后下一轮即续跑", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.setProbeFailure("srv-cage", Object.assign(new Error("host route closed"), { code: "host_offline" }));
+  await dropWaiting(f);
+  assert.equal(f.sends.length, 0, "探针失败不续跑");
+  assert.equal(f.decision().state, "waiting");
+  assert.ok(f.goal().remoteWait.childrenUnknown === true);
+  assert.ok(f.decision().text.includes("子会话状态未知"));
+  const callsAfterFirst = f.hosts.probeCalls.length;
+  assert.ok(callsAfterFirst >= 1);
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "探针持续失败 1 小时仍继续等待");
+  assert.ok(f.hosts.probeCalls.length > callsAfterFirst, "有界轮询重试探针");
+  assert.equal(f.goal().continuationCount, 0);
+  f.hosts.setProbeFailure("srv-cage", null);
+  await travel(f.clock, POLL_MS + 500, 250);
+  assert.equal(f.sends.length, 1, "探针恢复后下一轮核验无运行子会话即恰好续跑一次");
+});
+
+test("R52 多主机：正常等待期间不抹掉离线的 B，A 完成仍因 B 等待，长时间零续跑且只点名 B", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.online("srv-laptop", "laptop", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-a", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  f.hosts.setChildren("srv-laptop", [{ id: "child-b", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await f.engine.control({ agentId: "p", action: "set", text: "双机目标" });
+  await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t0", outcome: { kind: "completed" } });
+  await flush(60);
+  f.sends.length = 0;
+  const reset = f.goal();
+  reset.continuationCount = 0; reset.continuationIntent = undefined; reset.awaitingAutoTurn = undefined; reset.continuedTurnIds = undefined; reset.lastContinuedTurnId = null;
+  f.agent().metadata[GOAL_METADATA_KEY] = reset;
+  f.agent().waitingOn = 2;
+  f.agent().localWaitingOn = 0;
+  f.emitUpdate();
+  await travel(f.clock, 200);
+  let rw = f.goal().remoteWait;
+  assert.deepEqual(rw.hosts.map((h: any) => h.serverId).sort(), ["srv-cage", "srv-laptop"], "记录当时在线的两台远端主机");
+  assert.equal(rw.offline ?? undefined, undefined);
+
+  // laptop 断线：其远端 watch 清零 → 父 waitingOn 2→1（cage 仍权威等待）。
+  f.hosts.offline("srv-laptop", "laptop");
+  await setWaiting(f, 1, 0);
+  assert.equal(f.sends.length, 0);
+  rw = f.goal().remoteWait;
+  assert.ok(rw.hosts.some((h: any) => h.serverId === "srv-laptop"), "正常等待刷新不得把刚离线的主机从记录中抹掉");
+
+  // cage 子会话完成：父 waitingOn 1→0 → B 离线仍等待。
+  f.hosts.setChildren("srv-cage", [{ id: "child-a", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await setWaiting(f, 0, 0);
+  assert.equal(f.sends.length, 0, "记录中的 laptop 未恢复不得续跑");
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.decision().text, "等待子任务（laptop 离线）");
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "多主机其中一台离线 1 小时仍零续跑零耗次");
+  assert.equal(f.goal().continuationCount, 0);
+  const note = f.decision().note ?? "";
+  assert.ok(note.includes("laptop"));
+  assert.ok(!note.includes("cage"), "不得误报在线的 cage 离线");
+
+  // B 恢复：新连接稳定期后探针两台均无运行子会话 → 恰一次。
+  f.hosts.setChildren("srv-laptop", [{ id: "child-b", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  f.hosts.online("srv-laptop", "laptop", f.clock.now());
+  await travel(f.clock, STABLE_MS + POLL_MS * 2 + 500);
+  assert.equal(f.sends.length, 1, "B 恢复且探针确认后恰续跑一次");
+  assert.equal(f.goal().continuationCount, 1);
+});
+
+test("R52 主机在线但子会话持续运行到任何时刻都不续跑；子会话结束后下一轮即续跑", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  // 远端订阅异常清零 waitingOn，但主机在线且探针持续看到子会话 running。
+  await dropWaiting(f);
+  assert.ok(f.goal().remoteWait);
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "子会话仍在运行：无论等多久都不续跑");
+  assert.equal(f.decision().state, "waiting");
+  assert.equal(f.decision().note, null, "主机在线不谎称离线");
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await travel(f.clock, POLL_MS + 500, 250);
+  assert.equal(f.sends.length, 1, "子会话结束后恰续跑一次");
+});
+
+test("R52 探针持续失败 1 小时：如实显示子会话状态未知且不谎称主机离线，恢复后恰一次", async () => {
+  const f = setup();
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRemoteWait(f);
+  f.hosts.setProbeFailure("srv-cage", new Error("timeout"));
+  await dropWaiting(f);
+  await travel(f.clock, ONE_HOUR, 1_000);
+  assert.equal(f.sends.length, 0, "无法确认子会话结束 → 一直等待");
+  const d = f.decision();
+  assert.equal(d.state, "waiting");
+  assert.ok(d.text.includes("子会话状态未知"));
+  assert.ok(!d.text.includes("离线"), "目录显示主机在线，不谎称离线");
+  f.hosts.setProbeFailure("srv-cage", null);
+  await travel(f.clock, POLL_MS + 500, 250);
+  assert.equal(f.sends.length, 1, "探针恢复确认无运行子会话后恰续跑一次");
+});
+
+test("R52 兼容：旧 waiting 文档（无新事实字段、无 remoteWait）只读换算为上一回合正常结束，仍按新契约续跑一次", async () => {
+  const f = setup();
+  await f.engine.control({ agentId: "p", action: "set", text: "旧文档目标" });
+  const old = f.goal();
+  assert.equal(old.version, 1);
+  f.agent().metadata[GOAL_METADATA_KEY] = {
+    ...old,
+    loop: { state: "waiting", reason: null, since: f.clock.now(), attempts: 0, lastTurnId: "old-t1" },
+  };
+  f.emitUpdate();
+  await travel(f.clock, 200);
+  await flush(60);
+  assert.equal(f.sends.length, 1, "旧 waiting 文档换算 completed 后按新契约续跑一次");
+  assert.equal(f.hosts.listCalls(), 0);
+  assert.equal(f.goal().version, 1);
+  assert.equal(f.goal().loop, undefined, "新写入不再保留旧结论 loop");
+});

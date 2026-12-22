@@ -20,6 +20,8 @@ export interface GoalLiveFields {
   waitingOn?: number;
   localWaitingOn?: number;
   nextTurnPending?: boolean;
+  /** 派单 143-B：未处理的权限请求/显式确认数量（宿主完整快照 pendingPermissions）。 */
+  pendingPermissions?: number;
 }
 
 export interface GoalLiveStore {
@@ -42,14 +44,14 @@ export const EMPTY_GOAL_LIVE_STORE: GoalLiveStore = {
 
 interface AgentUpdatePayload {
   kind: "upsert" | "remove";
-  agent?: { id?: string; waitingOn?: number; localWaitingOn?: number; nextTurnPending?: boolean };
+  agent?: { id?: string; waitingOn?: number; localWaitingOn?: number; nextTurnPending?: boolean; pendingPermissions?: unknown };
   agentId?: string;
 }
 
 function sameFields(a: GoalLiveFields | null, b: GoalLiveFields | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.waitingOn === b.waitingOn && a.localWaitingOn === b.localWaitingOn && a.nextTurnPending === b.nextTurnPending;
+  return a.waitingOn === b.waitingOn && a.localWaitingOn === b.localWaitingOn && a.nextTurnPending === b.nextTurnPending && a.pendingPermissions === b.pendingPermissions;
 }
 
 export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): GoalLiveStore {
@@ -74,6 +76,8 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): G
       localWaitingOn: agent.localWaitingOn,
       nextTurnPending: agent.nextTurnPending,
     };
+    if (Array.isArray(agent.pendingPermissions)) next.pendingPermissions = agent.pendingPermissions.length;
+    else if (typeof agent.pendingPermissions === "number") next.pendingPermissions = agent.pendingPermissions;
     const prev = fields.get(agent.id) ?? null;
     if (sameFields(prev, next)) return; // 值未变化：保持同一引用，不通知。
     fields.set(agent.id, next);

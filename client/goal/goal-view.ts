@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useSyncExternalStore } from "react";
 import { useAgent } from "@getpaseo/plugin/client";
 import { GOAL_METADATA_KEY, goalDocSchema, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
-import { deriveGoalRuntime, GOAL_RUNTIME_LABEL, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
+import { decide, type GoalDecision, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
 import { EMPTY_GOAL_LIVE_STORE, type GoalLiveStore } from "./live-runtime";
 
 /**
@@ -50,8 +50,9 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
     nextTurnPending: extra?.nextTurnPending,
     waitingOn: extra?.waitingOn,
     localWaitingOn: extra?.localWaitingOn,
+    pendingPermissions: extra?.pendingPermissions,
   } : null;
-  const runtime = deriveGoalRuntime(goal, live, Date.now());
+  const runtime = decide({ doc: goal, live }, Date.now());
   // 返工 1 §1：按 recheckAt 设定时器，到点强制重渲染（接力窗口到期不再停留在「接力中」）；
   // 依赖变化或卸载时清理定时器。
   const recheckAt = runtime?.recheckAt ?? null;
@@ -70,5 +71,5 @@ export function goalPillLabel(doc: GoalDoc, runtime?: GoalRuntime | null): strin
   const summary = line.length > 24 ? `${line.slice(0, 24)}…` : line;
   const origin = (doc.origin ?? "user") === "ai" ? "AI 根据你的消息启动 · " : "";
   if (!runtime) return `目标 · ${origin}${summary}`;
-  return `目标 · ${origin}${GOAL_RUNTIME_LABEL[runtime.state]} · ${summary}`;
+  return `目标 · ${origin}${runtime.text} · ${summary}`;
 }

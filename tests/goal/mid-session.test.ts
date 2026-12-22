@@ -350,6 +350,8 @@ test("真实 ACP 回环：5 轮续跑 messageId 定长 ≤120、无二次嵌套�
     turnId = `acp:${send.messageId}`;
     f.setTimeline("a", [
       { turnId, item: { type: "user_message", text: send.text, messageId: send.messageId, clientMessageId: send.messageId } },
+      // 派单 143-B：自动续跑回合有真实工具调用才算有进展（连续 3 次无进展会转已停·没有新进展）。
+      { turnId, item: { type: "tool_call", callId: `call-${round}` } },
       { turnId, item: { type: "assistant_message", text: "继续执行" } },
     ]);
     await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId, outcome: { kind: "completed" } });

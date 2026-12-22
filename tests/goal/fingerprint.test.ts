@@ -142,7 +142,7 @@ test("指纹纳入宿主工作字段：waiting → backgroundWork.count 1→0 �
   await f.engine.startObservation();
   await f.turnAfter("a", "t1");
   await flush();
-  assert.equal(f.goal("a")!.loop?.state, "waiting");
+  assert.equal(f.goal("a")!.lastTurn?.outcome, "completed");
   assert.equal(f.sends.length, 0, "有后台工作不续跑");
   // 先把指纹更新到 waiting+count1（reconcile 仍判 waiting，不发送）。
   f.emitUpdate("a");
@@ -170,7 +170,7 @@ test("指纹纳入宿主工作字段：waiting → waitingOn 1→0 自动续跑�
   await f.engine.startObservation();
   await f.turnAfter("a", "t1");
   await flush();
-  assert.equal(f.goal("a")!.loop?.state, "waiting");
+  assert.equal(f.goal("a")!.lastTurn?.outcome, "completed");
   assert.equal(f.sends.length, 0);
   f.emitUpdate("a");
   f.clock.advance(200);

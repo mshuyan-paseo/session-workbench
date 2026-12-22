@@ -3,13 +3,10 @@ import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi, type GoalAgentSnapshot } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, goalVisible, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
-import { deriveGoalRuntime } from "../../shared/goal/runtime.ts";
+import { decide } from "../../shared/goal/runtime.ts";
 
 /**
- * 派单 58 §4 测试项 2-10：统一 reconcile 检查步骤。
- * 假宿主还原 Paseo 0.22.0 契约：refresh 全量快照（status/waitingOn/localWaitingOn/
- * nextTurnPending/backgroundWork）、send messageId 判重、labels 子会话列表、
- * agents.list 分页 + subscribe 观察（agent_update upsert/remove）。时钟可注入。
+ * 派单 143-B：统一状态机下的 reconcile 回归（旧重试/接力/自动恢复断言已按新契约改写）。
  */
 
 const BASE = Date.parse("2026-01-01T00:00:00Z");
@@ -51,7 +48,7 @@ interface FakeAgent extends GoalAgentSnapshot {
 
 function createFakePaseo() {
   const agents = new Map<string, FakeAgent>();
-  const timelines = new Map<string, Array<{ turnId: string | null; item: { type: string; text?: string } }>>();
+  const timelines = new Map<string, Array<{ turnId: string | null; item: { type: string; text?: string; callId?: string; messageId?: string; clientMessageId?: string } }>>();
   const children: Array<{ agent: { status: string } }> = [];
   const sends: Array<{ agentId: string; text: string; messageId: string; activeTurnBehavior: string }> = [];
   const receipts = new Map<string, string>();
@@ -91,7 +88,6 @@ function createFakePaseo() {
         };
       },
       async list(options: any) {
-        // labels 过滤 → 子会话列表（hasActiveWork 用）；无 labels → 全量会话（启动扫描/观察）。
         if (options?.filter?.labels) return { entries: children, pageInfo: { hasMore: false } };
         const entries = [...agents.values()].map(agent => ({ agent: { ...agent, metadata: { ...agent.metadata } } }));
         const subscription = {
@@ -109,7 +105,7 @@ function createFakePaseo() {
       agents.set(agentId, { id: agentId, provider: "claude", model: "m1", status: "idle", metadata: {}, ...patch });
     },
     goal(agentId: string): GoalDoc | null { return parseGoalDoc(agents.get(agentId)?.metadata, agentId); },
-    setTimeline(agentId: string, entries: Array<{ turnId: string | null; item: { type: string; text?: string } }>) { timelines.set(agentId, entries); },
+    setTimeline(agentId: string, entries: Array<{ turnId: string | null; item: { type: string; text?: string; callId?: string; messageId?: string; clientMessageId?: string } }>) { timelines.set(agentId, entries); },
     emitUpdate(agentId: string) {
       const record = agents.get(agentId);
       const payload = record ? { kind: "upsert", agent: { ...record, metadata: { ...record.metadata } } } : { kind: "remove", agentId };
@@ -130,8 +126,6 @@ function setup() {
     log: message => logs.push(message),
     continuationDelayMs: 1500,
     resumeWindowMs: 30_000,
-    retryBackoffMs: [30_000, 120_000, 300_000],
-    maxRetries: 3,
     reconcileDebounceMs: 200,
   });
   const openRequest = (agentId: string, provider: string, overrides: Record<string, unknown> = {}) => ({
@@ -148,117 +142,159 @@ function setup() {
     ]);
     return engine.onTurnAfter({ agent: { id: agentId, provider }, turnId, outcome });
   };
-  const turnBefore = (agentId: string, provider: string, turnId: string) =>
-    engine.onTurnBefore({ agent: { id: agentId, provider }, turnId });
+  const turnBefore = (agentId: string, provider: string, turnId: string, userText = "继续") => {
+    fake.setTimeline(agentId, [{ turnId, item: { type: "user_message", text: userText } }]);
+    return engine.onTurnBefore({ agent: { id: agentId, provider }, turnId });
+  };
   return { ...fake, engine, clock, logs, tx, openRequest, turnAfter, turnBefore };
 }
 
-const flush = async (rounds = 16) => { for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve)); };
+const flush = async (rounds = 24) => { for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve)); };
 const runtimeOf = (f: ReturnType<typeof setup>, agentId: string) => {
   const snap = f.agents.get(agentId)!;
-  return deriveGoalRuntime(f.goal(agentId), snap, f.clock.now());
+  const live = {
+    status: snap.status, nextTurnPending: snap.nextTurnPending, waitingOn: snap.waitingOn, localWaitingOn: snap.localWaitingOn,
+    backgroundWork: snap.backgroundWork ?? null, pendingPermissions: snap.pendingPermissions,
+  };
+  return decide({ doc: f.goal(agentId), live }, f.clock.now());
 };
 
-// ---- 测试项 2：接力错过重试 ----
-test("reconcile 接力错过：open.before 首检会话仍初始化，之后变空闲最终续上", async () => {
+test("reconcile open.before：首检仍初始化不发送；拿到 idle 实时事实后按上一次 completed 正常续跑", async () => {
   const f = setup();
-  f.seed("a", { provider: "antigravity", status: "initializing" });
+  f.seed("a", { provider: "antigravity", status: "running" });
   await f.engine.control({ agentId: "a", action: "set", text: "接力目标" });
+  await f.turnAfter("a", "antigravity", "t1", { kind: "completed" });
+  f.sends.length = 0; // 忽略正常完成那次，只观察重开判定
+  assert.equal(f.goal("a")!.lastTurn?.outcome, "completed");
+  f.agents.get("a")!.status = "initializing";
   await f.engine.startObservation();
-  f.engine.onOpenBefore(f.openRequest("a", "claude"));
+  f.engine.onOpenBefore(f.openRequest("a", "antigravity"));
   f.clock.advance(1500);
   await flush();
   assert.equal(f.sends.length, 0, "初始化时不发送");
-  // 之后变为空闲：状态事件触发 reconcile 续上。
   f.agents.get("a")!.status = "idle";
   f.emitUpdate("a");
   f.clock.advance(200);
   await flush();
-  assert.equal(f.sends.length, 1, "变空闲后续上");
+  assert.equal(f.sends.length, 1, "状态事件带来可用实时事实后按正常续跑");
   assert.ok(f.sends[0]!.text.includes("接力目标"));
 });
 
-// ---- 测试项 3：插件启动扫描 ----
-test("reconcile 启动扫描：重启后空闲的目标会话被续上", async () => {
-  const f = setup();
-  f.seed("a", { status: "idle" });
-  await f.engine.control({ agentId: "a", action: "set", text: "重启后目标" });
-  // 模拟重启：新引擎实例（内存态全丢），同一持久化 metadata。
-  const tx2 = new MetadataTransactionManager(f.api.agents);
-  const engine2 = new GoalEngine({ tx: tx2, paseo: f.api, clock: f.clock, nonce: () => `r${Math.random()}`, log: () => {} });
+test("reconcile 启动扫描：只有持久化事实为上一回合 completed 才续上；结果无法确认不猜不续跑", async () => {
+  const ok = setup();
+  ok.seed("a", { status: "idle" });
+  await ok.engine.control({ agentId: "a", action: "set", text: "重启后目标" });
+  const doc = ok.goal("a")!;
+  doc.lastTurn = { turnId: "t1", outcome: "completed", at: BASE };
+  ok.agents.get("a")!.metadata[GOAL_METADATA_KEY] = doc;
+  const tx2 = new MetadataTransactionManager(ok.api.agents);
+  const engine2 = new GoalEngine({ tx: tx2, paseo: ok.api, clock: ok.clock, nonce: () => `r${Math.random()}`, log: () => {} });
   await engine2.startupScan();
   await flush();
-  assert.equal(f.sends.length, 1, "启动扫描续上空闲目标会话");
-  assert.ok(f.sends[0]!.text.includes("重启后目标"));
-  assert.equal(f.goal("a")!.loop?.state, "resuming");
+  assert.equal(ok.sends.length, 1, "上一回合 completed 事实在位：启动扫描正常续跑");
+  assert.equal(ok.goal("a")!.continuationIntent?.sentAt !== undefined, true);
   await engine2.dispose();
   await tx2.dispose();
+
+  const unknown = setup();
+  unknown.seed("a", { status: "idle" });
+  await unknown.engine.control({ agentId: "a", action: "set", text: "无法确认目标" });
+  // 旧文档 loop.running（没有 completed 事实）或崩溃前无 lastTurn → 无法确认，不自动接力。
+  const legacy = unknown.goal("a")!;
+  legacy.loop = { state: "running", reason: null, since: BASE, attempts: 0, lastTurnId: "t1" };
+  unknown.agents.get("a")!.metadata[GOAL_METADATA_KEY] = legacy;
+  const tx3 = new MetadataTransactionManager(unknown.api.agents);
+  const engine3 = new GoalEngine({ tx: tx3, paseo: unknown.api, clock: unknown.clock, nonce: () => `u${Math.random()}`, log: () => {} });
+  await engine3.startupScan();
+  await flush();
+  assert.equal(unknown.sends.length, 0, "无法确认上一回合正常结束：不续跑");
+  assert.equal(runtimeOf(unknown, "a").state, "unknown");
+  await engine3.dispose();
+  await tx3.dispose();
 });
 
-// ---- 测试项 4：回合失败有界重试 ----
-test("reconcile 回合失败：3 次有界重试后停在 turn_failed 不再继续", async () => {
+test("reconcile 回合失败：停在受阻 turn_failed，零续跑、零重试、零次数消耗；时间再长也不恢复", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "失败目标" });
   await f.turnAfter("a", "claude", "t1", { kind: "failed", error: { message: "boom" } });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "turn_failed");
-  assert.equal(f.sends.length, 0, "失败当下不立即续跑");
-  // 三次退避重试（30s/2min/5min），每次重试回合仍失败。
-  for (const [i, delay] of [30_000, 120_000, 300_000].entries()) {
+  assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed");
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.goal("a")!.continuationCount, 0, "失败不消耗次数");
+  assert.equal(f.clock.pending(), 0, "没有重试/确认定时器");
+  for (const delay of [30_000, 120_000, 300_000, 600_000]) {
     f.clock.advance(delay);
     await flush();
-    assert.equal(f.sends.length, i + 1, `第 ${i + 1} 次重试发送`);
-    await f.turnAfter("a", "claude", `r${i + 1}`, { kind: "failed", error: { message: "boom" } });
-    await flush();
+    assert.equal(f.sends.length, 0, "任何时间推移都不重试/不续跑");
   }
-  assert.equal(f.goal("a")!.loop?.reason, "turn_failed");
-  assert.equal(f.goal("a")!.loop?.attempts, 3);
-  f.clock.advance(600_000);
-  await flush();
-  assert.equal(f.sends.length, 3, "重试用尽后不再发送");
+  assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed");
+  assert.equal(f.goal("a")!.continuationCount, 0);
+  assert.deepEqual(runtimeOf(f, "a"), { ...runtimeOf(f, "a"), state: "blocked", reason: "turn_failed", action: "none", text: "受阻 · 回合失败" });
 });
 
-// ---- 测试项 5：手动 Stop 不自动恢复 + resume ----
-test("reconcile 手动 Stop：user_stopped 不自动恢复；resume 后恢复", async () => {
+test("reconcile 手动 Stop：user_stopped 不自动恢复；用户点「继续」清零并恢复一次", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "停止目标" });
   await f.turnAfter("a", "claude", "t1", { kind: "canceled", reason: "interrupted" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_stopped");
+  assert.equal(f.goal("a")!.obstruction?.reason, "user_stopped");
   assert.equal(f.sends.length, 0);
-  // 状态事件/兜底触发都不自动恢复。
   f.emitUpdate("a");
   f.clock.advance(200);
   f.clock.advance(600_000);
   await flush();
   assert.equal(f.sends.length, 0, "用户停止后绝不自动恢复");
-  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "user_stopped", recheckAt: null });
-  // 手动 resume 恢复。
+  assert.equal(runtimeOf(f, "a").state, "stopped");
+  assert.equal(runtimeOf(f, "a").reason, "user_stopped");
   const resumed = await f.engine.control({ agentId: "a", action: "resume" });
   await flush();
-  assert.equal(resumed.goal!.loop?.reason, null);
-  assert.equal(f.sends.length, 1, "resume 立即续跑");
+  assert.equal(resumed.goal!.paused, undefined);
+  assert.equal(resumed.goal!.obstruction, undefined);
+  assert.equal(f.sends.length, 1, "用户点继续后发送一次续跑");
+  assert.equal(f.goal("a")!.continuationCount, 1);
 });
 
-// ---- 测试项 6：续跑上限 + resume 清零 ----
-test("reconcile 续跑上限：停在 max_continuations；resume 清零后恢复", async () => {
+test("reconcile 续跑上限：第 31 个自动回合起停在 max_continuations（已停）；resume 清零计数后恢复", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "上限目标" });
-  (f.agents.get("a")!.metadata[GOAL_METADATA_KEY] as GoalDoc).continuationCount = 30;
-  await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  await f.turnAfter("a", "claude", "t0", { kind: "completed" });
   await flush();
-  assert.equal(f.sends.length, 0);
-  assert.equal(f.goal("a")!.loop?.reason, "max_continuations");
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.goal("a")!.continuationCount, 1);
+  let turnId = "t0";
+  // 每个自动回合都有工具调用（有进展），只验证次数上限。
+  for (let round = 2; round <= 30; round += 1) {
+    turnId = `acp:${f.sends[f.sends.length - 1]!.messageId}`;
+    f.setTimeline("a", [
+      { turnId, item: { type: "user_message", text: "自动续跑", messageId: f.sends[f.sends.length - 1]!.messageId } },
+      { turnId, item: { type: "tool_call", callId: `c${round}` } },
+      { turnId, item: { type: "assistant_message", text: "继续执行" } },
+    ]);
+    await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId, outcome: { kind: "completed" } });
+    await flush();
+    assert.equal(f.sends.length, round, `第 ${round} 次续跑`);
+    assert.equal(f.goal("a")!.continuationCount, round);
+  }
+  turnId = `acp:${f.sends[f.sends.length - 1]!.messageId}`;
+  f.setTimeline("a", [
+    { turnId, item: { type: "user_message", text: "自动续跑", messageId: f.sends[f.sends.length - 1]!.messageId } },
+    { turnId, item: { type: "tool_call", callId: "c31" } },
+    { turnId, item: { type: "assistant_message", text: "继续执行" } },
+  ]);
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId, outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(f.sends.length, 30, "次数用尽不再发送第 31 条");
+  assert.equal(f.goal("a")!.obstruction?.reason, "max_continuations");
+  assert.equal(runtimeOf(f, "a").state, "stopped");
   const resumed = await f.engine.control({ agentId: "a", action: "resume" });
   await flush();
   assert.equal(resumed.goal!.continuationCount, 1, "resume 清零后立即续跑一次（0→1）");
-  assert.equal(f.sends.length, 1, "清零后恢复续跑");
+  assert.equal(f.sends.length, 31, "清零后恢复续跑");
 });
 
-// ---- 测试项 7：单轨（派单 67 废弃原生宽限让出） ----
 test("reconcile 单轨：antigravity 回合结束由引擎统一接管，无原生宽限等待", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
@@ -271,7 +307,7 @@ test("reconcile 单轨：antigravity 回合结束由引擎统一接管，无原�
   assert.ok(f.sends[0]!.text.includes("原生目标"));
 });
 
-test("reconcile 旧文档兼容：nativeGoalProvider/native_loop_lost 历史文档无损解析并被接管", async () => {
+test("reconcile 旧文档兼容：native_loop_lost 阻碍在真实用户回合正常结束后清除并接管", async () => {
   const f = setup();
   const legacy: GoalDoc = {
     ...newGoalDoc("a", "历史目标", BASE),
@@ -284,73 +320,75 @@ test("reconcile 旧文档兼容：nativeGoalProvider/native_loop_lost 历史文�
   assert.equal(parsed.loop!.reason, "native_loop_lost");
   await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
   await flush();
-  assert.equal(f.sends.length, 1, "引擎直接接管历史文档");
+  assert.equal(f.sends.length, 1, "真实用户回合正常结束清除受阻后接管");
   assert.ok(f.sends[0]!.text.includes("历史目标"));
   assert.equal(f.goal("a")!.nativeGoalProvider, null, "新写入统一 null");
+  assert.equal(f.goal("a")!.loop, undefined);
 });
 
-// ---- 测试项 8：send_failed 与 relay_missed ----
-test("reconcile sendGoal 失败：转 send_failed 并有界重试", async () => {
+test("reconcile sendGoal 失败：转受阻 send_failed，零次数消耗、零重试；清除故障也不自动重发", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "发送失败目标" });
   f.sendFailures.set("a", new Error("宿主暂时不可用"));
   await f.turnAfter("a", "claude", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "send_failed");
+  assert.equal(f.goal("a")!.obstruction?.reason, "send_failed");
   assert.equal(f.sends.length, 0);
+  assert.equal(f.goal("a")!.continuationCount, 0, "发送失败不消耗次数");
   f.sendFailures.delete("a");
-  f.clock.advance(30_000);
+  f.clock.advance(600_000);
   await flush();
-  assert.equal(f.sends.length, 1, "重试发送成功");
+  assert.equal(f.sends.length, 0, "不按时间重试");
+  assert.equal(runtimeOf(f, "a").state, "blocked");
+  assert.equal(runtimeOf(f, "a").reason, "send_failed");
+  // 用户点「继续」才恢复。
+  await f.engine.control({ agentId: "a", action: "resume" });
+  await flush();
+  assert.equal(f.sends.length, 1, "用户继续后发送成功一次");
 });
 
-test("reconcile 确认窗口内无回合开始：转 relay_missed 并有界重试", async () => {
+test("reconcile 确认窗口内无回合开始：转受阻 relay_missed，只显示不重发", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "接力目标" });
   await f.turnAfter("a", "claude", "t1", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 1);
-  assert.equal(f.goal("a")!.loop?.state, "resuming");
-  // 窗口内没有回合开始（始终 idle）。
+  assert.equal(f.goal("a")!.continuationIntent?.sentAt !== undefined, true);
+  assert.equal(runtimeOf(f, "a").state, "resuming");
+  assert.equal(runtimeOf(f, "a").action, "none", "已发出意图窗口内不重复发送");
   f.clock.advance(30_000);
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "relay_missed");
-  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "relay_missed", recheckAt: null });
+  assert.equal(f.goal("a")!.obstruction?.reason, "relay_missed");
+  assert.equal(runtimeOf(f, "a").state, "blocked");
+  assert.equal(runtimeOf(f, "a").reason, "relay_missed");
+  f.clock.advance(600_000);
+  await flush();
+  assert.equal(f.sends.length, 1, "确认失败不自动重发");
 });
 
-// ---- 测试项 9：error / closed ----
-test("reconcile 会话 error：stalled agent_error 有界重试", async () => {
-  const f = setup();
-  f.seed("a", { status: "error" });
-  await f.engine.control({ agentId: "a", action: "set", text: "错误目标" });
-  await f.engine.startupScan();
-  await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "agent_error");
-  assert.deepEqual(runtimeOf(f, "a"), { state: "stalled", reason: "agent_error", recheckAt: null });
+test("reconcile 会话 error/closed：如实受阻 agent_error/agent_closed，零发送零重试", async () => {
+  for (const [status, reason] of [["error", "agent_error"], ["closed", "agent_closed"]] as const) {
+    const f = setup();
+    f.seed("a", { status });
+    await f.engine.control({ agentId: "a", action: "set", text: "错误目标" });
+    await f.engine.startupScan();
+    await flush();
+    assert.equal(f.goal("a")!.obstruction?.reason, reason);
+    assert.deepEqual(runtimeOf(f, "a"), { ...runtimeOf(f, "a"), state: "blocked", reason, action: "none" });
+    assert.equal(f.sends.length, 0);
+    f.clock.advance(600_000);
+    await flush();
+    assert.equal(f.sends.length, 0, "不自动重试/不开新回合");
+  }
 });
 
-test("reconcile 会话 closed：stalled agent_closed，发送续跑消息重开", async () => {
-  const f = setup();
-  f.seed("a", { status: "closed" });
-  await f.engine.control({ agentId: "a", action: "set", text: "关闭目标" });
-  await f.engine.startupScan();
-  await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "agent_closed");
-  assert.equal(f.sends.length, 0, "有界重试退避未到不发送");
-  f.clock.advance(30_000);
-  await flush();
-  assert.equal(f.sends.length, 1, "closed 重试发送续跑消息重开（0.22.0 实测语义）");
-});
-
-// ---- 测试项 10：并发单续跑 ----
 test("reconcile 并发：多触发源同时到达只续跑一次", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "并发目标" });
   await f.engine.startObservation();
-  // 同时到达：turn.after + 多个 agent_update + startupScan。
   await Promise.all([
     f.turnAfter("a", "claude", "t1", { kind: "completed" }),
     (async () => { f.emitUpdate("a"); })(),
@@ -360,21 +398,35 @@ test("reconcile 并发：多触发源同时到达只续跑一次", async () => {
   f.clock.advance(200);
   await flush();
   assert.equal(f.sends.length, 1, "并发触发只续跑一次");
+  assert.equal(f.goal("a")!.continuationCount, 1);
 });
 
-test("reconcile 回合开始后重试计数清零", async () => {
+test("reconcile 真实用户回合正常结束：清除受阻与计数，重新满足三条件后续跑", async () => {
   const f = setup();
   f.seed("a");
-  await f.engine.control({ agentId: "a", action: "set", text: "清零目标" });
-  await f.turnAfter("a", "claude", "t1", { kind: "failed", error: { message: "x" } });
+  await f.engine.control({ agentId: "a", action: "set", text: "恢复目标" });
+  (f.goal("a") as GoalDoc).continuationCount = 5;
+  await f.turnAfter("a", "claude", "t1", { kind: "failed", error: { message: "provider exploded" } });
   await flush();
-  f.clock.advance(30_000);
-  await flush();
-  assert.equal(f.goal("a")!.loop?.attempts, 1);
-  // 回合真正开始 → 清零。
+  assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed");
+  assert.equal(f.sends.length, 0);
+  // 用户发真实消息：回合开始（running）时目标仍显示未运行·原因，不因对话变绿。
   f.agents.get("a")!.status = "running";
-  await f.turnBefore("a", "claude", "t2");
+  await f.turnBefore("a", "claude", "u1", "继续处理这个问题");
+  assert.equal(f.goal("a")!.continuationCount, 0, "有真实用户消息即清零连续自动续跑次数");
+  assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed", "回合开始不覆盖停止原因");
+  assert.equal(runtimeOf(f, "a").state, "conversing");
+  assert.equal(runtimeOf(f, "a").text, "未运行 · 回合失败");
+  assert.equal(f.sends.length, 0, "运行中不续跑");
+  // 该真实用户回合正常结束 → 清除受阻，重新判定续跑。
+  f.agents.get("a")!.status = "idle";
+  f.setTimeline("a", [
+    { turnId: "u1", item: { type: "user_message", text: "继续处理这个问题" } },
+    { turnId: "u1", item: { type: "assistant_message", text: "已处理" } },
+  ]);
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "u1", outcome: { kind: "completed" } });
   await flush();
-  assert.equal(f.goal("a")!.loop?.attempts, 0);
-  assert.equal(f.goal("a")!.loop?.state, "running");
+  assert.equal(f.goal("a")!.obstruction, undefined);
+  assert.equal(f.sends.length, 1, "错误后用户回合正常结束恢复续跑一次");
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
 });

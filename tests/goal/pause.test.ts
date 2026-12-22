@@ -161,20 +161,23 @@ test("pause 写 user_paused 并取消全部待发续跑定时器；无生效目�
   const f = setup();
   f.seed("a", { provider: "antigravity" });
   await f.engine.control({ agentId: "a", action: "set", text: "暂停目标" });
-  // 安排一个待发接力（Provider 切换），暂停必须取消它。
-  f.engine.onOpenBefore(f.openRequest("a", "claude"));
-  assert.equal(f.clock.pending(), 1);
+  // 上一回合正常结束 → 发出一次续跑并挂上确认窗口定时器；暂停必须取消待发/等待中的定时器与意图。
+  await f.engine.onTurnAfter({ agent: { id: "a", provider: "antigravity" }, turnId: "t0", outcome: { kind: "completed" } });
+  await flush();
+  const sentBeforePause = f.sends.length;
+  assert.equal(sentBeforePause, 1, "正常完成后照常续跑一次");
+  assert.ok(f.clock.pending() >= 1, "确认窗口定时器在位");
   const paused = await f.engine.control({ agentId: "a", action: "pause" });
   assert.equal(paused.goal!.active, true, "暂停不关闭目标");
   assert.equal(paused.goal!.status, "active");
-  assert.equal(paused.goal!.loop?.state, "stalled");
-  assert.equal(paused.goal!.loop?.reason, "user_paused");
-  assert.equal(paused.goal!.loop?.attempts, 0);
+  assert.equal(paused.goal!.paused, true, "暂停写为意图事实 paused=true（不再写 loop 结论）");
+  assert.equal(paused.goal!.loop, undefined);
+  assert.equal(paused.goal!.continuationIntent, undefined);
   assert.equal(f.clock.pending(), 0, "暂停立即取消全部定时器");
   f.clock.advance(600_000);
   await flush();
-  assert.equal(f.sends.length, 0, "暂停后绝不续跑/接力");
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.sends.length, sentBeforePause, "暂停后绝不续跑/接力");
+  assert.equal(f.goal("a")!.paused, true);
   // 无生效目标拒绝：无文档、已删除都不能暂停。
   await assert.rejects(f.engine.control({ agentId: "b", action: "pause" }), /没有生效目标/);
   await f.engine.control({ agentId: "a", action: "delete" });
@@ -191,7 +194,7 @@ test("pause 运行中发暂停通知（goal-pause 唯一 messageId）；空闲�
   assert.equal(f.sends[0]!.activeTurnBehavior, "steer");
   assert.ok(f.sends[0]!.text.includes("暂停"), "通知必须告知已暂停");
   assert.ok(!/\/goal\b/i.test(f.sends[0]!.text), "零裸 /goal");
-  assert.equal(paused.goal!.loop?.reason, "user_paused");
+  assert.equal(paused.goal!.paused, true);
   // 空闲不发通知。
   const f2 = setup();
   f2.seed("a", { status: "idle" });
@@ -206,7 +209,7 @@ test("pause 通知发送失败：目标已暂停，统一脱敏报错", async ()
   await f.engine.control({ agentId: "a", action: "set", text: "目标" });
   f.sendFailures.set("a", new Error("宿主暂时不可用 token=abcdefghijklmnop"));
   await assert.rejects(f.engine.control({ agentId: "a", action: "pause" }), /目标已暂停，但暂停通知发送失败/);
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused", "暂停本体已落盘");
+  assert.equal(f.goal("a")!.paused, true, "暂停本体已落盘");
   try {
     await f.engine.control({ agentId: "a", action: "pause" });
     assert.fail("应当抛出脱敏错误");
@@ -228,13 +231,12 @@ test("暂停期间 turn.before / turn.after(completed) 保持 user_paused 零覆
   f.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "普通聊天" } }]);
   await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "t1" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.state, "stalled");
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(f.sends.length, 0);
   // 回合结束（completed）：仍不续跑。
   await f.turnAfter("a", "claude", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(f.sends.length, 0);
   f.clock.advance(600_000);
   await flush();
@@ -251,7 +253,7 @@ test("暂停期间 agent-update 保持 user_paused 零续跑", async () => {
   f.emitUpdate("a");
   f.clock.advance(200);
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(f.sends.length, 0);
   // 状态再次变化（running → idle）同样不解除。
   f.agents.get("a")!.status = "running";
@@ -261,7 +263,7 @@ test("暂停期间 agent-update 保持 user_paused 零续跑", async () => {
   f.clock.advance(200);
   f.clock.advance(600_000);
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(f.sends.length, 0);
 });
 
@@ -273,8 +275,8 @@ test("暂停期间 open.before（切 Provider 或重开）不写 resuming、不�
   // 切换 Provider。
   const switched = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
   await flush();
-  assert.equal(f.goal("a")!.loop?.state, "stalled", "不写 loop.resuming");
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true, "不写 loop 结论，暂停意图保持");
+  assert.equal(f.goal("a")!.loop, undefined);
   assert.equal(f.clock.pending(), 0, "不排接力续跑定时器");
   assert.equal(switched.tools.length, 4, "仍注入 4 工具以便点「继续」后立即可用");
   f.clock.advance(1500);
@@ -287,7 +289,7 @@ test("暂停期间 open.before（切 Provider 或重开）不写 resuming、不�
   await f2.engine.control({ agentId: "a", action: "pause" });
   f2.engine.onOpenBefore(f2.openRequest("a", "antigravity", { reason: "resume" }));
   await flush();
-  assert.equal(f2.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f2.goal("a")!.paused, true);
   assert.equal(f2.clock.pending(), 0);
   f2.clock.advance(1500);
   await flush();
@@ -305,7 +307,7 @@ test("暂停期间 startupScan 保持 user_paused 零续跑", async () => {
   await engine2.startupScan();
   f.clock.advance(600_000);
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused", "启动扫描不解除暂停");
+  assert.equal(f.goal("a")!.paused, true, "启动扫描不解除暂停");
   assert.equal(f.sends.length, 0);
   await engine2.dispose();
   await tx2.dispose();
@@ -320,8 +322,7 @@ test("仅显式 resume 解除暂停并立即续跑（面板 RPC 与 /goal resume
   await f.engine.control({ agentId: "a", action: "pause" });
   const resumed = await f.engine.control({ agentId: "a", action: "resume" });
   await flush();
-  assert.equal(resumed.goal!.loop?.reason, null, "resume 清除暂停原因");
-  assert.notEqual(resumed.goal!.loop?.state, "stalled");
+  assert.notEqual(resumed.goal!.paused, true, "resume 清除暂停意图");
   assert.equal(f.sends.length, 1, "resume 立即续跑");
   assert.ok(f.sends[0]!.text.includes("暂停目标"));
   // CLI 兜底：/goal resume 同样解除暂停并立即续跑。
@@ -332,7 +333,7 @@ test("仅显式 resume 解除暂停并立即续跑（面板 RPC 与 /goal resume
   f2.setTimeline("a", [{ turnId: "t1", item: { type: "user_message", text: "/goal resume" } }]);
   await f2.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "t1" });
   await flush();
-  assert.equal(f2.goal("a")!.loop?.reason, null);
+  assert.notEqual(f2.goal("a")!.paused, true);
   assert.equal(f2.sends.length, 1, "CLI resume 立即续跑");
 });
 

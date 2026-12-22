@@ -31,7 +31,13 @@ export const goalStopReasonSchema = z.enum([
   /** 派单 74：用户手动暂停（loop.state 仍为 stalled，4 态不变；与灵动岛 reporter 的 stalled 判定天然兼容）。 */
   "user_paused",
   "turn_failed",
+  /** 派单 143-B（目标模式状态机）：上一回合因网络超时失败（受阻，等用户）。 */
+  "network_timeout",
+  /** 派单 143-B：Provider/会话进程退出导致回合失败（受阻，等用户）。 */
+  "process_exit",
   "max_continuations",
+  /** 派单 143-B：连续 3 次自动续跑回合无任何进展（已停，等用户）。 */
+  "no_progress",
   "send_failed",
   "agent_error",
   "agent_closed",
@@ -67,6 +73,70 @@ export type GoalHistoryEntry = z.output<typeof goalHistoryEntrySchema>;
 /** 本插件所有 send 的 messageId 前缀（触发来源判定据此识别插件自己的续跑/接力/通知消息）。 */
 export const GOAL_MESSAGE_PREFIX = "session-workbench:";
 
+/**
+ * 派单 143-B：远端等待事实记录（可选，旧文档无此字段；不升 schema version）。
+ * - hosts：观察 waitingOn>0 且不全来自本机时，当时在线的远端主机快照（serverId 定位 + label 展示 +
+ *   connectedAt 本次连接指纹，用于识别“刚刚重连”）。
+ * - offline：复核时确认离线或状态无法确认的主机展示名；unconfirmed=true 表示主机目录读取失败；
+ *   childrenUnknown=true 表示主机在线但子会话探针失败。仅用于如实显示“等待子任务（某主机离线）”，
+ *   不设等待上限、到期也不续跑。
+ */
+export const goalRemoteWaitHostSchema = z.object({
+  serverId: z.string().min(1),
+  label: z.string().nullable(),
+  connectedAt: z.string().nullable(),
+});
+export type GoalRemoteWaitHost = z.output<typeof goalRemoteWaitHostSchema>;
+
+export const goalRemoteWaitSchema = z.object({
+  hosts: z.array(goalRemoteWaitHostSchema).max(128),
+  offline: z.array(z.string().min(1).max(200)).max(128).optional(),
+  unconfirmed: z.boolean().optional(),
+  childrenUnknown: z.boolean().optional(),
+  /** 刚重连的主机订阅恢复稳定期截止（绝对毫秒时间戳）；到期后仍须探针确认子会话无运行。 */
+  stableUntil: z.number().int().nonnegative().optional(),
+  since: z.number().int().nonnegative().optional(),
+});
+export type GoalRemoteWait = z.output<typeof goalRemoteWaitSchema>;
+
+/**
+ * 派单 143-B：目标模式只存事实与计数，状态一律由 shared/goal/runtime.ts 的 decide(facts, now) 现算。
+ * 以下字段全部可选（旧文档无损读取，不升 version 1）。
+ */
+export const goalLastTurnSchema = z.object({
+  turnId: z.string().nullable(),
+  outcome: z.enum(["completed", "failed", "canceled", "unknown"]),
+  /** failed.error.message 经脱敏限长的原文摘要（仅展示真实原因）。 */
+  message: z.string().max(500).optional(),
+  /** failed.error.code（宿主/Provider 提供的结构化错误码，可选）。 */
+  code: z.string().max(160).optional(),
+  /** canceled.reason（宿主提供的中止原因，可选）。 */
+  cancelReason: z.string().max(200).optional(),
+  at: z.number().int().nonnegative(),
+});
+export type GoalLastTurn = z.output<typeof goalLastTurnSchema>;
+
+export const goalObstructionSchema = z.object({
+  /** 受阻/已停/暂停原因码；解除只能由用户操作或用户回合正常结束（按状态机第五节）。 */
+  reason: goalStopReasonSchema,
+  since: z.number().int().nonnegative(),
+  /** 展示用脱敏摘要（具体错误文本，可选）。 */
+  detail: z.string().max(300).optional(),
+});
+export type GoalObstruction = z.output<typeof goalObstructionSchema>;
+
+/**
+ * 已发出的续跑意图（发送前写入，幂等键 = 触发续跑的那一回合 turnId）。
+ * sentAt 缺省表示已写入但发送结果尚未落定；sentAt 存在表示已受理，等回合开始或确认窗口。
+ */
+export const goalContinuationIntentSchema = z.object({
+  key: z.string().min(1).max(300),
+  turnId: z.string().nullable(),
+  at: z.number().int().nonnegative(),
+  sentAt: z.number().int().nonnegative().optional(),
+});
+export type GoalContinuationIntent = z.output<typeof goalContinuationIntentSchema>;
+
 export const goalLoopSchema = z.object({
   state: goalLoopStateSchema,
   reason: goalStopReasonSchema.nullable(),
@@ -95,6 +165,32 @@ export const goalDocSchema = z.object({
   maxContinuations: z.number().int().positive(),
   /** 执行记录（可选，旧文档无此字段）。 */
   loop: goalLoopSchema.optional(),
+  /** 派单 143-B：用户手动暂停事实（解除只能由 resume 或用户明确要求继续的目标更新）。 */
+  paused: z.boolean().optional(),
+  /** 派单 143-B：宿主 agent.turn.after 报告的上一回合结果事实。 */
+  lastTurn: goalLastTurnSchema.optional(),
+  /** 派单 143-B：未解除的阻碍/停止原因及发生时间。 */
+  obstruction: goalObstructionSchema.optional(),
+  /** 派单 143-B：连续无进展的自动续跑回合数（达到 3 转已停·没有新进展）。 */
+  noProgressCount: z.number().int().nonnegative().optional(),
+  /** 派单 143-B：发送前写入的续跑意图（幂等）。 */
+  continuationIntent: goalContinuationIntentSchema.optional(),
+  /** 派单 143-B：用户显式要求继续（点「继续」或真实用户回合中 AI 调 session_goal_update）；放宽上一回合结果限制一次。 */
+  resumeRequestedAt: z.number().int().nonnegative().optional(),
+  /** 派单 143-B：已触发过续跑的最近 turnId 键（有界，重启后仍防重）。 */
+  continuedTurnIds: z.array(z.string().min(1).max(300)).max(64).optional(),
+  /** 派单 143-B（R52）：远端等待事实记录。 */
+  remoteWait: goalRemoteWaitSchema.optional(),
+  /** 派单 143-B：引擎在本机 agents.list 观察到仍有运行中子会话的事实（等待期间为 true，结束清除）。 */
+  waitingLocal: z.boolean().optional(),
+  /** 派单 143-B：正等待下一次自动续跑回合开始（用于连续无进展计数）。 */
+  awaitingAutoTurn: z.boolean().optional(),
+  /** 派单 143-B：自动续跑回合的进展基线（turnId + 需求/子会话摘要）。 */
+  autoTurn: z.object({
+    turnId: z.string().nullable(),
+    requirementDigest: z.string().max(128).optional(),
+    childDigest: z.string().max(200).optional(),
+  }).optional(),
   /** 目标来源（可选，旧文档按 user 处理）。 */
   origin: goalOriginSchema.optional(),
   /** AI 自启时的一句话判断依据（必填限长，审计用；仅 origin ai 携带）。 */

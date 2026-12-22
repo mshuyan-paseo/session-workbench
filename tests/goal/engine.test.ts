@@ -247,19 +247,25 @@ test("删除目标：运行中同步发退出指令；空闲只关闭；取消�
   const f = setup();
   f.seed("a", { provider: "antigravity", status: "running" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
-  // 安排一个待发接力（Provider 切换），删除必须取消它。
-  f.engine.onOpenBefore(f.openRequest("a", "claude"));
-  assert.equal(f.clock.pending(), 1);
+  // 上一回合正常结束（切到 idle 让引擎判定）→ 发出一次续跑并挂确认窗口定时器；删除必须取消它。
+  f.agents.get("a")!.status = "idle";
+  await f.turnAfter("a", "antigravity", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.sends.length, 1, "正常完成先有一次续跑");
+  assert.ok(f.clock.pending() >= 1, "确认窗口定时器在位");
+  f.agents.get("a")!.status = "running";
+  const sentBeforeDelete = f.sends.length;
   const deleted = await f.engine.control({ agentId: "a", action: "delete" });
   assert.equal(deleted.goal!.active, false);
   assert.equal(deleted.goal!.status, "deleted");
   assert.equal(f.clock.pending(), 0);
-  assert.equal(f.sends.length, 1);
-  assert.ok(f.sends[0]!.text.includes("<!-- GOAL_CANCELLED -->"));
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-exit:a:1:n\d+$/);
+  assert.equal(f.sends.length, sentBeforeDelete + 1);
+  const exitSend = f.sends[f.sends.length - 1]!;
+  assert.ok(exitSend.text.includes("<!-- GOAL_CANCELLED -->"));
+  assert.match(exitSend.messageId, /^session-workbench:goal-exit:a:1:n\d+$/);
   f.clock.advance(2000);
   await flush();
-  assert.equal(f.sends.length, 1, "删除后绝不续跑");
+  assert.equal(f.sends.length, sentBeforeDelete + 1, "删除后绝不续跑");
 
   const f2 = setup();
   f2.seed("a", { status: "idle" });
@@ -333,10 +339,14 @@ test("后台/子会话/非交互会话不注入；无目标或已归档注入全
 
 // ---- 跨 Provider 接力续跑 ----
 
-test("切换 Provider：记录接力状态，延迟后空闲接力续跑并原子计数", async () => {
+test("切换 Provider：只有上一回合 completed 事实在位才延迟接力续跑并原子计数（不再写 loop 结论）", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 跨 Provider 目标");
+  // 上一回合由宿主报告 completed 的事实（不是靠 idle 猜）。
+  const doc = f.goal("a")!;
+  doc.lastTurn = { turnId: "t1", outcome: "completed", at: BASE };
+  f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = doc;
   const result = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
   assert.ok(result.appendSystemPrompt!.join("\n").includes("跨 Provider 目标"));
   // 宿主应用 Provider 切换：快照 provider 随之变化。
@@ -345,6 +355,7 @@ test("切换 Provider：记录接力状态，延迟后空闲接力续跑并原�
   const afterOpen = f.goal("a")!;
   assert.equal(afterOpen.lastActiveProvider, "claude");
   assert.equal(afterOpen.nativeGoalProvider, null, "切离原生 provider 即清空");
+  assert.equal(afterOpen.loop, undefined, "不再写 loop.resuming 结论");
   assert.equal(f.sends.length, 0, "延迟未到不续跑");
   f.clock.advance(1500);
   await flush();
@@ -451,11 +462,14 @@ test("antigravity 同段回合结束由引擎统一续跑（派单 67 单轨，�
   assert.ok(f.sends[0]!.text.includes("原生目标"));
 });
 
-test("切号重开：同 Provider resume 立即清空原生段并自动接力续跑（2026-12-20 线上实测回归）", async () => {
+test("切号重开：上一回合 completed 事实在位时 resume 重开延迟接力续跑并原子计数", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 切号后仍要完成的目标");
   assert.equal(f.goal("a")!.nativeGoalProvider, null, "派单 67 单轨：创建即不写原生段");
+  const fact = f.goal("a")!;
+  fact.lastTurn = { turnId: "t1", outcome: "completed", at: BASE };
+  f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = fact;
   // 模拟 antigravity-accounts 切号 server restart：agy 本地会话 DB 无独立 /goal 持久化，
   // 原生 Stop hook 随重启丢失；同 Provider、reason resume 重开，目标仍 active。
   const result = f.engine.onOpenBefore(f.openRequest("a", "antigravity", { reason: "resume" }))!;
@@ -477,10 +491,13 @@ test("切号重开：同 Provider resume 立即清空原生段并自动接力续
   assert.equal(f.goal("a")!.continuationCount, 2);
 });
 
-test("切号重开：reason create 同样清空原生段并接管；运行中重开不催促", async () => {
+test("切号重开：reason create 在 completed 事实在位时同样延迟接管；运行中重开不催促", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  const fact = f.goal("a")!;
+  fact.lastTurn = { turnId: "t1", outcome: "completed", at: BASE };
+  f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = fact;
   f.engine.onOpenBefore(f.openRequest("a", "antigravity", { reason: "create" }));
   await flush();
   assert.equal(f.goal("a")!.nativeGoalProvider, null);
@@ -492,6 +509,9 @@ test("切号重开：reason create 同样清空原生段并接管；运行中重
   const f2 = setup();
   f2.seed("a", { provider: "antigravity", status: "running" });
   await f2.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  const fact2 = f2.goal("a")!;
+  fact2.lastTurn = { turnId: "t1", outcome: "completed", at: BASE };
+  f2.agents.get("a")!.metadata[GOAL_METADATA_KEY] = fact2;
   f2.engine.onOpenBefore(f2.openRequest("a", "antigravity", { reason: "resume" }));
   await flush();
   assert.equal(f2.goal("a")!.nativeGoalProvider, null, "运行中重开也立即清空原生段");
@@ -500,15 +520,16 @@ test("切号重开：reason create 同样清空原生段并接管；运行中重
   assert.equal(f2.sends.length, 0, "运行中不催促");
 });
 
-test("达到 maxContinuations 自动停止续跑", async () => {
+test("续跑次数含义改为无人参与连续自动续跑次数：真实用户消息清零后重新续跑（达到上限停止见 reconcile 套件）", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "目标" });
   (f.agents.get("a")!.metadata[GOAL_METADATA_KEY] as GoalDoc).continuationCount = 30;
   await f.turnAfter("a", "claude", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.sends.length, 0);
-  assert.equal(f.goal("a")!.active, true, "达到上限只停续跑，目标仍等待用户处置");
+  assert.equal(f.goal("a")!.continuationCount, 1, "真实用户回合正常结束清零旧计数并续跑一次（0→1）");
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.goal("a")!.active, true);
 });
 
 test("GOAL_COMPLETE / GOAL_CANCELLED 标记自动关闭目标并隐藏胶囊", async () => {
@@ -576,7 +597,10 @@ test("后台失败零 unhandledRejection：统一捕获并脱敏记录", async (
 test("dispose 取消全部定时器：到期不再接力", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity" });
-  await f.turnBefore("a", "antigravity", "t1", "/goal 目标");
+  await f.engine.control({ agentId: "a", action: "set", text: "目标" });
+  const fact = f.goal("a")!;
+  fact.lastTurn = { turnId: "t1", outcome: "completed", at: BASE };
+  f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = fact;
   f.engine.onOpenBefore(f.openRequest("a", "claude"));
   assert.equal(f.clock.pending(), 1);
   await f.engine.dispose();

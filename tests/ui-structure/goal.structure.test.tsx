@@ -146,7 +146,7 @@ test("GoalPill 胶囊：无快照/无目标/非 active/已归档一律隐藏；a
   expect(pill.icon).toBe("Target");
   expect(pill.title).toBe("会话目标");
   // REQ-17：胶囊文案含实时执行状态（harness 快照 status=running → 运行中）。
-  expect(pill.label).toBe(goalPillLabel(goalDoc(), { state: "running", reason: null, recheckAt: null }));
+  expect(pill.label).toBe(goalPillLabel(goalDoc(), { state: "running", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "运行中" }));
   expect(pill.label.startsWith("目标 · ")).toBe(true);
   // 长目标单行截断（前缀 5 + 摘要 24 + 省略号 1）。
   const long = goalDoc({ text: "这是一个非常长的目标文本".repeat(10) });
@@ -441,22 +441,30 @@ test("GoalEditScreen：无目标时创建（RPC set 透传默认 notify:true）�
 // REQ-17：执行状态如实显示 / 切会话不残留 / 手动恢复
 // ---------------------------------------------------------------------------
 
-test("GoalPill 胶囊文案随实时执行状态变化：运行中/未运行（REQ-17）", async () => {
+test("GoalPill 胶囊文案随实时执行状态变化（派单 143-B）：运行中 / 未运行·原因（对话中不误绿）/ 受阻 / 状态未知", async () => {
   const Component = pillComponent("session-goal");
   // running → 运行中。
   setGoalSnapshot("agent-a", goalDoc());
   expect((await pillNode(Component, pillProps())).label).toContain("运行中");
-  // idle + 无 loop → 未运行（红色）。
+  // 实时 running 但目标已受阻（上一回合失败）→ 未运行 · 回合失败，绝不因对话变绿。
+  setGoalSnapshot("agent-a", goalDoc({ obstruction: { reason: "turn_failed", since: 1 } }));
+  expect((await pillNode(Component, pillProps())).label).toContain("未运行 · 回合失败");
+  expect((await pillNode(Component, pillProps())).label).not.toContain("运行中");
+  // 实时 idle 且已受阻 → 受阻 · 回合失败。
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
-  expect((await pillNode(Component, pillProps())).label).toContain("未运行");
-  // idle + loop.resuming 窗口内 → 接力中。
+  expect((await pillNode(Component, pillProps())).label).toContain("受阻 · 回合失败");
+  // idle 且上一回合结果无法确认（无 lastTurn 事实）→ 状态未知，不沿用旧结论、不冒充未运行原因。
+  setGoalSnapshot("agent-a", goalDoc());
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+  expect((await pillNode(Component, pillProps())).label).toContain("状态未知");
+  // 旧文档 loop.resuming 只读换算为已发出续跑意图：确认窗口内即将继续。
   setGoalSnapshot("agent-a", goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
-  expect((await pillNode(Component, pillProps())).label).toContain("接力中");
+  expect((await pillNode(Component, pillProps())).label).toContain("即将继续");
 });
 
-test("GoalPanel 红色未运行：展示直白原因 + 恢复目标模式按钮，点击经 RPC resume（REQ-17 §3.3）", async () => {
-  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "stalled", reason: "user_stopped", since: 1, attempts: 0, lastTurnId: null } }));
+test("GoalPanel 已停/受阻：展示真实原因与恢复提示 + 继续按钮，点击经 RPC resume（REQ-17 / 派单 143-B）", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ obstruction: { reason: "user_stopped", since: 1 } }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
     if (input?.action === "resume") return { goal: goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } }) };
@@ -464,8 +472,9 @@ test("GoalPanel 红色未运行：展示直白原因 + 恢复目标模式按钮�
   };
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
   const texts = textsOf(renderer.toJSON()).join(" ");
-  expect(texts).toContain("执行：未运行");
+  expect(texts).toContain("执行：已停 · 上一回合被中止");
   expect(texts).toContain(GOAL_STOP_REASON_LABEL.user_stopped);
+  expect(texts).toContain("点「继续」");
   // 返工 1 §4：面板不再写死「你手动停止了会话」（切号场景下那句话是假的）。
   expect(texts).not.toContain("你手动停止了会话");
   assertNoNestedButtons(renderer.toJSON());
@@ -476,7 +485,7 @@ test("GoalPanel 红色未运行：展示直白原因 + 恢复目标模式按钮�
 });
 
 test("GoalPanel 恢复失败：脱敏错误展示不吞异常（REQ-17 §3.3）", async () => {
-  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "stalled", reason: "turn_failed", since: 1, attempts: 3, lastTurnId: null } }));
+  setGoalSnapshot("agent-a", goalDoc({ obstruction: { reason: "turn_failed", since: 1 } }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   harness.rpcImpls[goalControlRpc.name] = async () => { throw new Error("恢复失败 token=abcdefghijklmnop"); };
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
@@ -517,7 +526,7 @@ test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §
 // 返工 1 §1/§2：时间窗口自动重评估 / 外部 store 响应式
 // ---------------------------------------------------------------------------
 
-test("返工1 §1：接力窗口到期自动重渲染（可注入时钟/定时器），不再停留在「接力中」", async () => {
+test("返工1 §1（143-B 改口径）：旧 loop.resuming 换算的续跑确认窗口到期自动重渲染，从即将继续转为受阻·续跑未生效", async () => {
   vi.useFakeTimers();
   try {
     const Component = pillComponent("session-goal");
@@ -526,14 +535,14 @@ test("返工1 §1：接力窗口到期自动重渲染（可注入时钟/定时�
     harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
     const renderer = await renderStructure(h(Component, pillProps()));
     const label = () => renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props.label;
-    expect(label()).toContain("接力中");
-    // 窗口到期前：快照/metadata 不变，仍接力中。
+    expect(label()).toContain("即将继续");
+    // 窗口到期前：快照/metadata 不变，仍即将继续。
     await act(async () => { vi.advanceTimersByTime(29_000); });
-    expect(label()).toContain("接力中");
-    // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 未运行。
+    expect(label()).toContain("即将继续");
+    // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 受阻·续跑未生效（不重发）。
     await act(async () => { vi.advanceTimersByTime(1_000); });
-    expect(label()).toContain("未运行");
-    expect(label()).not.toContain("接力中");
+    expect(label()).toContain("受阻 · 续跑未生效");
+    expect(label()).not.toContain("即将继续");
     await unmountStructure(renderer);
   } finally {
     vi.useRealTimers();
@@ -557,8 +566,8 @@ test("返工1 §2：store 更新经 useSyncExternalStore 触发重渲染（等�
   setGoalSnapshot("agent-a", goalDoc()); // 无 loop
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle", backgroundWork: { count: 0 } };
   const renderer = await renderStructure(h(GoalPanel, panelProps({ store })));
-  // 等待字段未知 + 无 loop → 未运行（红）。
-  expect(textsOf(renderer.toJSON()).join(" ")).toContain("执行：未运行");
+  // 无任何上一回合结果事实 + 空闲 → 状态未知（不沿用记忆旧状态）。
+  expect(textsOf(renderer.toJSON()).join(" ")).toContain("执行：状态未知");
   // store 收到 waitingOn=2（快照/metadata 完全不变）→ useSyncExternalStore 通知重渲染 → 等待子任务（蓝）。
   await act(async () => {
     observers[0].update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "agent-a", waitingOn: 2, localWaitingOn: 0, nextTurnPending: false } } });
@@ -909,7 +918,7 @@ test("派单106-A：查看/确认清除双态三段骨架——Markdown 在 Scro
 
 test("派单74：goalPillLabel paused 态含已暂停（即使实时 running）", async () => {
   const pausedLoop = { state: "stalled" as const, reason: "user_paused" as const, since: Date.now(), attempts: 0, lastTurnId: null };
-  const runtime = { state: "paused" as const, reason: "user_paused" as const, recheckAt: null };
+  const runtime = { state: "paused" as const, reason: "user_paused" as const, recheckAt: null, note: null, action: "none" as const, cause: null, text: "已暂停" };
   expect(goalPillLabel(goalDoc({ loop: pausedLoop }), runtime)).toContain("已暂停");
   expect(goalPillLabel(goalDoc({ loop: pausedLoop }), runtime).startsWith("目标 · ")).toBe(true);
   // AI 来源 + 暂停。

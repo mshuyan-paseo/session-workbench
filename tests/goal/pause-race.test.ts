@@ -127,7 +127,7 @@ test("R46-01: hasActiveWork 异步窗内真实 pause 不被覆写、零续跑、
   await f.engine.control({ agentId: "a", action: "pause" }); // 真实暂停落在异步窗内
   gate.release();
   await pending; await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused", "停机态绝不被在途 reconcile 覆写");
+  assert.equal(f.goal("a")!.paused, true, "暂停意图绝不被在途 reconcile 覆写");
   assert.equal(f.sends.length, 0, "暂停期间绝不照发续跑");
   assert.equal(f.goal("a")!.continuationCount, 0, "绝不递增续跑计数");
   await f.engine.dispose(); await f.tx.dispose();
@@ -145,7 +145,7 @@ test("R46-01: getOpenRequirements 异步窗内真实 pause 不被覆写、零续
   await f.engine.control({ agentId: "a", action: "pause" });
   releaseResolve([]);
   await pending; await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(f.sends.length, 0);
   assert.equal(f.goal("a")!.continuationCount, 0);
   await f.engine.dispose(); await f.tx.dispose();
@@ -193,10 +193,10 @@ test("R46-01: pause 落窗后显式 resume 仍解除并立即续跑（合法恢�
   await f.engine.control({ agentId: "a", action: "pause" });
   gate.release();
   await pending; await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   const resumed = await f.engine.control({ agentId: "a", action: "resume" });
   await flush();
-  assert.equal(resumed.goal!.loop?.reason, null, "resume 清除暂停原因");
+  assert.notEqual(resumed.goal!.paused, true, "resume 清除暂停意图");
   assert.equal(f.sends.length, 1, "resume 立即续跑");
   await f.engine.dispose(); await f.tx.dispose();
 });
@@ -217,7 +217,7 @@ test("R1-A: pause 插入原双事务间隙（守卫后/写resuming前）绝不�
   };
   await f.turnAfter("a", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(f.sends.length, 0, "pause 落在事务间隙时绝不照发续跑");
   assert.equal(f.goal("a")!.continuationCount, 0);
   await f.engine.dispose(); await f.tx.dispose();
@@ -232,7 +232,7 @@ test("R1-B: sendGoal 期间 pause 成功返回后零 confirm 定时器且无 con
   eng.sendGoal = async (...args: any[]) => { await f.engine.control({ agentId: "a", action: "pause" }); return origSend(...args); };
   await f.turnAfter("a", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.goal("a")!.paused, true);
   assert.equal(eng.confirmPending.has("a"), false, "停机后绝不泄漏确认状态");
   assert.equal(f.clock.pending(), 0, "停机后绝不挂 confirm 定时器");
   await f.engine.dispose(); await f.tx.dispose();
@@ -246,17 +246,17 @@ test("R1-C: sendGoal 期间 pause 且发送失败时 stallAndRetry 不覆写 use
   eng.sendGoal = async () => { await f.engine.control({ agentId: "a", action: "pause" }); throw new Error("宿主暂时不可用"); };
   await f.turnAfter("a", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_paused", "发送失败重试绝不覆写暂停态");
-  assert.equal(f.clock.pending(), 0, "停机后绝不挂 retry 定时器");
+  assert.equal(f.goal("a")!.paused, true, "发送失败绝不覆写暂停态");
+  assert.equal(f.goal("a")!.continuationCount, 0, "发送失败不消耗次数");
+  assert.equal(f.clock.pending(), 0, "失败后绝不挂重试定时器");
   await f.engine.dispose(); await f.tx.dispose();
 });
 
-test("R46-01: open.before 切号恢复对 user_stopped 仍可覆盖续跑（allowOverride 保留）", async () => {
+test("R46-01（143-B 改契约）: open.before 重开不再自动接力覆盖 user_stopped/失败等停止原因，只如实保持已停", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity" });
   await f.engine.control({ agentId: "a", action: "set", text: "竞态目标" });
-  const gate = f.armListGate();
-  // 同 Provider 重开（reason resume）触发 open.before 接力定时器。
+  await f.injectStop("a", "user_stopped");
   f.engine.onOpenBefore({
     agentId: "a", provider: "antigravity", cwd: "/w", workspaceId: "ws", reason: "resume", purpose: "interactive", title: null,
     background: false, labels: {}, metadata: { ...(f.agents.get("a")?.metadata ?? {}) },
@@ -264,10 +264,9 @@ test("R46-01: open.before 切号恢复对 user_stopped 仍可覆盖续跑（allo
     appendSystemPrompt: [], tools: [], env: {}, mcpServers: {},
   } as any);
   f.clock.advance(1500);
-  await gate.entered;
-  await f.injectStop("a", "user_stopped");
-  gate.release();
+  f.clock.advance(60_000);
   await flush();
-  assert.equal(f.sends.length, 1, "open.before 恢复触发对 user_stopped 保留覆盖续跑");
+  assert.equal(f.sends.length, 0, "停止原因只能由用户继续/明确要求/真实用户回合正常结束解除，open.before 不得自动接力");
+  assert.equal(f.goal("a")!.loop?.reason, "user_stopped", "旧文档 loop 只读保留，open.before 不改写也不据此自动接力");
   await f.engine.dispose(); await f.tx.dispose();
 });

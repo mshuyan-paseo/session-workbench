@@ -7,14 +7,19 @@ import {
   goalDocSchema,
   goalVisible,
   newGoalDoc,
+  type GoalContinuationIntent,
   type GoalControlInput,
   type GoalControlOutput,
   type GoalDoc,
   type GoalHistoryEntry,
-  type GoalLoop,
+  type GoalLastTurn,
+  type GoalObstruction,
   type GoalOrigin,
+  type GoalRemoteWait,
+  type GoalRemoteWaitHost,
   type GoalStopReason,
 } from "../../shared/goal/contracts.ts";
+import { METADATA_KEY as REQUIREMENTS_METADATA_KEY } from "../../shared/contracts.ts";
 import { detectGoalMarker, latestInboundMessage, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
 import type { RequirementItem } from "../../shared/contracts.ts";
 import { formatOpenRequirementsIndex } from "../../shared/requirements.ts";
@@ -29,44 +34,34 @@ import {
   buildGoalPauseMessage,
   buildGoalCompleteNoticeMessage,
 } from "../../shared/goal/prompt.ts";
+import { decide, GOAL_NO_PROGRESS_LIMIT, type GoalDecision, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
 
 /**
- * 跨 Provider 会话目标引擎（派单 58：统一 reconcile 检查步骤）。
+ * 跨 Provider 会话目标引擎（派单 143-B：目标模式状态机，主控定稿 2026-12-23）。
  *
- * 两层模型：意图层（active/status/text）+ 执行记录 loop（running/waiting/resuming/stalled）。
- * 所有触发源（turn.after 任何 outcome、turn.before、open.before、启动扫描、宿主 agent_update
- * 状态事件、手动 resume、有界重试、接力确认窗口）汇入唯一的 reconcile(agentId, trigger)：
- * 单飞（同一会话同一时间只有一个在跑）、按 turnId/revision 防重复续跑、决策结果写进 loop。
- * 绿色/蓝色只能由实时快照证明（shared/goal/runtime.ts deriveGoalRuntime，客户端共用）。
- *
- * 宿主契约（Paseo 0.22.0，report-58 §一实证）：
- *   - refresh() 返回全量快照（status/waitingOn/localWaitingOn/nextTurnPending/backgroundWork）；
- *   - 向 closed 会话 send 会重开 provider 会话（agent-loading.js ensureAgentLoaded）；
- *   - canceled outcome 的 reason 依 provider 而定，无保证的 "user" 值：任何 canceled 记
- *     user_stopped、turn.after 不自动恢复；切换/重载诱发的取消由 open.before 触发源恢复；
- *   - 状态变化经官方 agents.list({subscribe}) 观察的 agent_update upsert 获得（无插件 status 钩子）。
+ * 只存事实，不存状态：文档保存意图（active/status/paused）、宿主 turn.after 的上一回合结果、
+ * 阻碍原因、计数、续跑意图（幂等键）。所有状态由 shared/goal/runtime.ts 的纯函数 decide 现算，
+ * 引擎只在 decide 返回 state=resuming && action=continue 时发送一次续跑。
+ * 任何失败都停在受阻等用户：不重试、不探测、不按账号切换或其他会话恢复、不自动接力。
  */
 
-/** 引擎所需的最小代理快照面（真实 PaseoAgent / AgentSnapshotPayload 结构满足）。 */
 export interface GoalAgentSnapshot {
   id?: string;
   provider: string;
   model: string | null;
   status: string;
   metadata?: Readonly<Record<string, unknown>> | null;
-  /** 官方快照标签（0.22.0 AgentSnapshotPayload.labels，ZodDefault 必有；替身可缺省）。 */
   labels?: Readonly<Record<string, string>> | null;
-  /** 后台会话标记（0.22.0 AgentSnapshotPayload.background 可选）。 */
   background?: boolean | null;
   backgroundWork?: { count: number } | null;
   nextTurnPending?: boolean;
-  /** 等待子会话回调数（含跨主机远程子会话）；等待时 status 仍可为 idle（0.22.0 agent-projections 契约）。 */
   waitingOn?: number;
   localWaitingOn?: number;
+  pendingPermissions?: readonly unknown[];
 }
 
 export interface GoalTimelineEntry {
@@ -75,14 +70,12 @@ export interface GoalTimelineEntry {
   item?: { type?: string; text?: unknown; messageId?: unknown; clientMessageId?: unknown; callId?: unknown } | null;
 }
 
-/** agents.list({subscribe}) 观察句柄（官方 OwnedSubscription 的最小面）。 */
 export interface GoalListSubscription {
   ready: Promise<unknown>;
   subscribe(observer: { snapshot(snapshot: any): void; update(message: any): void }): () => void;
   release(): Promise<void>;
 }
 
-/** agents.list 条目最小面：hasActiveWork 只需 status；启动扫描需 id/metadata（真实 FetchAgentsEntry 满足）。 */
 export interface GoalAgentListItem {
   status: string;
   id?: string;
@@ -94,9 +87,31 @@ export interface GoalAgentListItem {
   nextTurnPending?: boolean;
   waitingOn?: number;
   localWaitingOn?: number;
+  pendingPermissions?: readonly unknown[];
 }
 
-/** 引擎所需的最小官方 PaseoApi 面（真实 PaseoApi 结构满足，方法双变）。 */
+export interface GoalHostRow {
+  serverId: string | null;
+  label?: string | null;
+  status: string;
+  connectedAt?: string | null;
+}
+
+export interface GoalHostClient {
+  agents: {
+    list(options: {
+      filter?: { labels?: Record<string, string>; includeBackground?: boolean };
+      page?: { limit: number; cursor?: string };
+    }): Promise<{ entries: ReadonlyArray<{ agent: { id?: string; status?: string } }>; pageInfo?: { hasMore?: boolean } }>;
+  };
+  dispose?: () => Promise<void> | void;
+}
+
+export interface GoalHostsApi {
+  list(): Promise<{ self?: { serverId?: string; label?: string | null }; hosts: ReadonlyArray<GoalHostRow> }>;
+  client?(serverId: string): Promise<GoalHostClient>;
+}
+
 export interface GoalPaseoApi {
   agents: {
     ref(agentId: string): {
@@ -121,6 +136,7 @@ export interface GoalPaseoApi {
       subscription?: GoalListSubscription;
     }>;
   };
+  hosts?: GoalHostsApi;
 }
 
 export interface GoalClock {
@@ -141,46 +157,41 @@ export interface GoalEngineOptions {
   clock?: GoalClock;
   nonce?: () => string;
   log?: (message: string) => void;
-  /** Provider 切换后的接力检查延迟（默认 1500ms，可注入时钟单测）。 */
+  /** 打开/切换 Provider 后的短延迟（默认 1500ms）；只影响判定时机，不改变状态。 */
   continuationDelayMs?: number;
-  /** 接力确认窗口（默认 30s）：窗口内无回合开始转 relay_missed。 */
+  /** 续跑消息发出后等待回合开始的确认窗口（默认 30s）；超时转受阻 relay_missed，不重发。 */
   resumeWindowMs?: number;
-  /** 有界重试退避（默认 30s/2min/5min）。 */
+  /** 已退役（派单 143-B 不再自动重试）；保留字段仅为兼容既有构造参数。 */
   retryBackoffMs?: number[];
-  /** 有界重试次数上限（默认 3）。 */
   maxRetries?: number;
-  /** agent_update 触发去抖（默认 200ms）。 */
   reconcileDebounceMs?: number;
-  /** 离线 /goal 回查覆盖的最后 N 条 user_message（默认 50，派单 63 §2.4）。 */
   offlineLookbackUsers?: number;
-  /**
-   * 需求清单联动只读回调（派单 77 R24）：由 index.server.ts 接入需求服务，
-   * 读取失败时接线方安全降级返回空数组并打脱敏 warning。未注入时引擎行为与旧版完全一致。
-   */
   getOpenRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
-  /**
-   * 切号守卫读取器（派单 107-C R37）：生产由 index.server.ts 接线 createSwitchGuard()。
-   * 真实切号期间暂缓一切合成续跑/接力/重试，落定后按权威快照按需续跑；
-   * 未注入时引擎行为与旧版完全一致（fail-open，绝不锁死目标模式）。
-   */
   switchGuard?: SwitchGuard;
 }
 
-/** session_goal_start / session_goal_update / closeVerified 核实结果（派单 63 返工 1；派单 73-A 扩展关闭）：拒绝必带直白中文原因。 */
 export type GoalWriteVerdict =
   | {
       ok: true;
       goal: GoalDoc;
-      /** 派单 77（R24）：带未闭需求放行关闭目标时的留痕摘要（工具返回消息用）。 */
       openRequirementsOverride?: { openIds: string[]; reason: string };
+      /** 派单 143-B：真实用户回合中调用 session_goal_update 时是否恢复了目标循环并清零计数。 */
+      restored?: boolean;
+      /** 派单 143-B：本次更新是否发生在真实用户回合（是则已清零计数并重新判定）。 */
+      userRequested?: boolean;
     }
   | { ok: false; reason: string };
 
-/** 离线回查分页参数：单页条目上限与页数上限（有界读取，绝不无限翻页）。 */
+/** 远端等待复核间隔（有界轮询，仅存在远端等待事实时运行；不设等待上限，到期也绝不续跑）。 */
+export const GOAL_REMOTE_WAIT_POLL_MS = 2_000;
+/** 远端主机刚重连后的订阅恢复稳定时间：稳定期内不判定续跑也不把未确认当完成。 */
+export const GOAL_REMOTE_RECONNECT_STABLE_MS = 5_000;
+/** 远端主机/子会话查询超时：超时按“无法确认”继续等待。 */
+export const GOAL_REMOTE_QUERY_TIMEOUT_MS = 3_000;
+
 const OFFLINE_PAGE_LIMIT = 100;
 const OFFLINE_MAX_PAGES = 10;
 
-/** reconcile 触发源。 */
 export type GoalReconcileTrigger =
   | { kind: "turn.after"; turnId: string | null; outcome: { kind: string }; provider: string }
   | { kind: "turn.before"; turnId: string | null }
@@ -191,23 +202,14 @@ export type GoalReconcileTrigger =
   | { kind: "confirm"; since: number }
   | { kind: "resume" }
   | { kind: "switch-settled" }
-  | { kind: "switch-status" };
+  | { kind: "switch-status" }
+  | { kind: "remote-wait" };
 
-/** 停机终态判定（SW-02）：user_paused / user_stopped / max_continuations 一律在 onOpenBefore 豁免，绝不覆写为 resuming。 */
-const isTerminalStopLoop = (loop: GoalLoop | undefined): boolean =>
-  loop?.state === "stalled" && (
-    loop.reason === "user_paused"
-    || loop.reason === "user_stopped"
-    || loop.reason === "max_continuations"
-  );
-
-/** 可自动有界重试的停止原因（user_stopped / max_continuations 只能手动恢复）。
- * native_loop_lost 仅为兼容旧历史文档保留（派单 67 单轨后不再产生）。 */
-const RETRYABLE_REASONS = new Set<GoalStopReason>([
-  "turn_failed", "send_failed", "relay_missed", "agent_error", "agent_closed", "native_loop_lost",
+const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress"]);
+const BLOCKED_REASONS = new Set<GoalStopReason>([
+  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "native_loop_lost", "unknown",
 ]);
 
-/** 解析 metadata 中的目标文档：损坏/归属不符一律按无目标处理（读路径 fail-closed 隐藏）。 */
 export function parseGoalDoc(metadata: Readonly<Record<string, unknown>> | null | undefined, agentId: string): GoalDoc | null {
   const raw = metadata?.[GOAL_METADATA_KEY];
   if (raw === undefined || raw === null) return null;
@@ -216,13 +218,53 @@ export function parseGoalDoc(metadata: Readonly<Record<string, unknown>> | null 
   return parsed.data;
 }
 
-/** 本轮 user_message 文本（tail wholeTurns 页内最后一条）。 */
 export function lastUserMessageText(entries: readonly GoalTimelineEntry[]): string | null {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const item = entries[index]?.item;
     if (item?.type === "user_message" && typeof item.text === "string") return item.text;
   }
   return null;
+}
+
+function truncated(value: string | undefined | null, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const clean = sanitizeText(value).trim();
+  if (!clean) return undefined;
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+/** 失败回合分类（确定性规则，只依据宿主 outcome 的 error.message / code 与守卫额度态）。 */
+export function classifyTurnFailure(message: string | undefined | null, code: string | undefined | null, guardStatus: SwitchGuardStatus = "idle"): GoalStopReason {
+  if (guardStatus === "quota_wait") return "quota_wait";
+  const c = (code ?? "").toLowerCase();
+  const m = (message ?? "").toLowerCase();
+  if (/quota|rate[_ -]?limit|usage[_ -]?limit|insufficient|exhaust|billing|credit/.test(c) || /quota|usage limit|rate[ _-]?limit|insufficient quota|余额不足|额度已?用?尽|额度不足|超出配额/.test(m)) return "quota_wait";
+  if (/timeout|timed[_ -]?out|etimedout|esockettimedout|econnaborted|etimedout|eai_again|enotfound|econnreset|econnrefused|und_err|network|socket/.test(c)
+    || /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|network error|network is unreachable|fetch failed|socket hang up|connection reset|连接超时|网络超时|网络错误|网络不可用/.test(m)) return "network_timeout";
+  if (/process[_ -]?exit|agent[_ -]?exit|exited|exit[_ -]?code/.test(c)
+    || /exited unexpectedly|process exited|agent process exited|exited with code|exited code|进程退出|子进程退出|agent exited/.test(m)) return "process_exit";
+  return "turn_failed";
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+function turnKeyOf(turn: GoalLastTurn | undefined): string {
+  return turn?.turnId ?? "__null__";
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(item => stripUndefinedDeep(item)) as unknown as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      out[k] = stripUndefinedDeep(v);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export class GoalEngine {
@@ -233,20 +275,14 @@ export class GoalEngine {
   private log: (message: string) => void;
   private delayMs: number;
   private windowMs: number;
-  private backoffMs: number[];
-  private maxRetries: number;
   private debounceMs: number;
   private offlineLookbackUsers: number;
   private disposed = false;
-  /** 各类定时器统一按 agentId 归集，dispose/close/archive 一次取消。 */
   private timers = new Map<string, Set<number>>();
   private inFlight = new Set<string>();
   private pendingTrigger = new Map<string, GoalReconcileTrigger>();
-  /** 已发送续跑、正在等待确认窗口的会话：非恢复触发不重复发送。 */
+  /** 已发出续跑意图、等待回合开始的会话（确认窗口定时器归集；不含结论）。 */
   private confirmPending = new Set<string>();
-  /** 由启动扫描/状态事件（而非接力或回合）续跑的会话：同一空闲的 turn.after 不再重复发送。 */
-  private confirmIdleScan = new Set<string>();
-  /** agent_update 指纹去重：避免自身 metadata 写入引发反馈循环。 */
   private fingerprint = new Map<string, string>();
   private observationUnsub: (() => void) | null = null;
   private observation: GoalListSubscription | null = null;
@@ -261,14 +297,11 @@ export class GoalEngine {
     this.log = options.log ?? (() => {});
     this.delayMs = options.continuationDelayMs ?? 1500;
     this.windowMs = options.resumeWindowMs ?? 30_000;
-    this.backoffMs = options.retryBackoffMs ?? [30_000, 120_000, 300_000];
-    this.maxRetries = options.maxRetries ?? 3;
     this.debounceMs = options.reconcileDebounceMs ?? 200;
     this.offlineLookbackUsers = options.offlineLookbackUsers ?? 50;
     this.switchGuard = options.switchGuard;
   }
 
-  /** 首个宿主上下文绑定；后续幂等忽略。 */
   bind(paseo: GoalPaseoApi): void {
     if (!this.paseo) this.paseo = paseo;
   }
@@ -278,7 +311,6 @@ export class GoalEngine {
     return this.paseo;
   }
 
-  /** 跟踪后台 Promise：统一捕获，dispose 时等待落定，零 unhandledRejection。 */
   private track(work: Promise<unknown>): void {
     const settled = work.catch(() => {});
     this.background.add(settled);
@@ -288,8 +320,6 @@ export class GoalEngine {
   private fail(scope: string, error: unknown): void {
     this.log(`[session-workbench] 目标引擎${scope}失败（非致命）：${sanitizeText(error)}`);
   }
-
-  // ---- 定时器归集 ----
 
   private addTimer(agentId: string, callback: () => void, ms: number): void {
     if (this.disposed) return;
@@ -312,15 +342,8 @@ export class GoalEngine {
       ?? (this.switchGuard?.isBusy(provider, agentId) ? "switching" : "idle");
   }
 
-  /**
-   * 切号暂缓（派单 107-C R37；SW-01 扩展三态跃迁通知）：取消该会话全部 retry/confirm/open.before
-   * 定时器与确认标志，登记守卫监听——switching ↔ quota_wait 跃迁时立即触发 switch-status 重判；
-   * 切号落定（busy→idle 去抖二次确认）后汇入 switch-settled 重判。
-   */
   private deferForSwitch(agentId: string, provider: string): void {
     this.cancelTimers(agentId);
-    this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
     this.switchGuard?.watchAgent(
       agentId,
       provider,
@@ -329,7 +352,6 @@ export class GoalEngine {
     );
   }
 
-  /** 权威新鲜读目标（只读，不入事务队列）。 */
   async readGoal(agentId: string): Promise<GoalDoc | null> {
     const snapshot = await this.api().agents.ref(agentId).refresh();
     return parseGoalDoc(snapshot?.agent?.metadata, agentId);
@@ -340,7 +362,22 @@ export class GoalEngine {
     await this.api().agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "steer" });
   }
 
-  // ---- 控制 RPC（面板 / Command Center / 工具共用） ----
+  /** 读-改-写目标文档事实（保留并发写入的其他字段；新写入不再携带旧 loop 结论）。 */
+  private async patchGoal(agentId: string, mutate: (fresh: GoalDoc, now: number) => GoalDoc | null): Promise<GoalDoc | null> {
+    let updated: GoalDoc | null = null;
+    await this.options.tx.run(agentId, async tx => {
+      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      if (!fresh) return;
+      const next = mutate(fresh, this.clock.now());
+      if (!next) return;
+      if (sameJson(stripUndefinedDeep({ ...fresh, loop: undefined }), next)) { updated = fresh; return; }
+      await tx.write({ [GOAL_METADATA_KEY]: next });
+      updated = next;
+    });
+    return updated;
+  }
+
+  // ---- 控制 RPC ----
 
   async control(input: GoalControlInput): Promise<GoalControlOutput> {
     if (this.disposed) throw new Error("会话工作台插件已停止");
@@ -352,7 +389,6 @@ export class GoalEngine {
       if (!doc) throw new Error("目标写入失败");
       if (input.notify === true) {
         try {
-          // 派单 67 语义收口：替换已有生效目标发变更通知，新建发启动通知。
           const message = replaced ? buildGoalUpdateMessage(doc) : buildGoalStartMessage(doc);
           await this.sendGoal(agentId, message, replaced ? "goal-update" : "goal-set", String(doc.revision));
         } catch (error) {
@@ -366,7 +402,6 @@ export class GoalEngine {
       const doc = await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!existing) throw new Error(`会话 ${agentId} 没有会话目标，无法编辑`);
-        // SW-03：拒绝复活已关闭/已归档目标文档，避免旧续跑计数/旧来源/旧历史污染新目标。
         if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）`);
         const now = this.clock.now();
         const entry: GoalHistoryEntry = { text: input.text, changeNote: input.changeNote?.trim() || "用户手动编辑目标", source: "user", at: now };
@@ -394,9 +429,7 @@ export class GoalEngine {
     }
 
     if (input.action === "resume") {
-      // 手动恢复（派单 58 §3.3；派单 67 收紧）：只恢复生效目标（active 且未归档）；
-      // 禁止复活 deleted/completed/cancelled 历史目标。清除停止原因与重试计数；
-      // max_continuations 清零续跑计数；立即强制检查。
+      // 用户点「继续」：清除全部停止原因与计数，重新判定（不是重试；是否发送仍由 decide 决定）。
       const doc = await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效目标，无法恢复（已删除/已完成/已取消的目标不能复活）`);
@@ -407,30 +440,36 @@ export class GoalEngine {
           status: "active",
           archivedAt: null,
           updatedAt: now,
-          continuationCount: existing.loop?.reason === "max_continuations" ? 0 : existing.continuationCount,
-          loop: { state: "resuming", reason: null, since: now, attempts: 0, lastTurnId: existing.loop?.lastTurnId ?? null },
+          paused: undefined,
+          obstruction: undefined,
+          noProgressCount: 0,
+          continuationCount: 0,
+          continuationIntent: undefined,
+          awaitingAutoTurn: undefined,
+          autoTurn: undefined,
+          resumeRequestedAt: now,
+          loop: undefined,
         };
         await tx.write({ [GOAL_METADATA_KEY]: next });
         return next;
       });
       this.cancelTimers(agentId);
+      this.confirmPending.delete(agentId);
+      this.switchGuard?.unwatchAgent(agentId);
       await this.reconcile(agentId, { kind: "resume" });
-      return { goal: await this.readGoal(agentId) };
+      return { goal: (await this.readGoal(agentId)) ?? doc };
     }
 
-    // 手动暂停（派单 74）：写 stalled/user_paused、取消全部待发续跑；运行中同步发暂停通知。
     if (input.action === "pause") {
       const doc = await this.pauseGoal(agentId);
       return { goal: doc };
     }
 
-    // delete / complete / cancel：关闭目标并取消待发续跑。
     const status = input.action === "delete" ? "deleted" : input.action === "complete" ? "completed" : "cancelled";
     const doc = await this.closeGoal(agentId, status);
     if ((input.action === "delete" || input.action === "complete") && doc) {
       const snapshot = await this.api().agents.ref(agentId).refresh();
       if (snapshot?.agent?.status === "running") {
-        // R2-G5-04 / 派单 74：与 set/update 同一契约——目标已关闭，退出/结束指令发送失败统一结构化中文报错（脱敏）。
         const isDelete = input.action === "delete";
         try {
           await this.sendGoal(
@@ -449,14 +488,11 @@ export class GoalEngine {
     return { goal: doc };
   }
 
-  /**
-   * 手动暂停（派单 74）：仅生效目标可暂停（事务内新鲜读核实，无生效目标直白中文拒绝）。
-   * 写 loop stalled/user_paused（4 态不变，旧文档兼容），立即取消全部定时器与确认标志；
-   * 实时快照 running 时同步发暂停通知（goal-pause 唯一 messageId），发送失败按统一契约
-   * 抛脱敏错误「目标已暂停，但暂停通知发送失败：…」。暂停期间 reconcile 铁壁守卫保证
-   * 任何非 resume 触发零覆写、零续跑。
-   */
+  /** 手动暂停：只写意图事实 paused=true，立即取消待发/轮询定时器；通知语义不变。 */
   private async pauseGoal(agentId: string): Promise<GoalDoc> {
+    this.cancelTimers(agentId);
+    this.confirmPending.delete(agentId);
+    this.switchGuard?.unwatchAgent(agentId);
     const doc = await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效目标，无法暂停（已删除/已完成/已取消的目标不能暂停）`);
@@ -464,15 +500,17 @@ export class GoalEngine {
       const next: GoalDoc = {
         ...existing,
         updatedAt: now,
-        loop: { state: "stalled", reason: "user_paused", since: now, attempts: 0, lastTurnId: existing.loop?.lastTurnId ?? null },
+        paused: true,
+        continuationIntent: undefined,
+        awaitingAutoTurn: undefined,
+        autoTurn: undefined,
+        remoteWait: undefined,
+        waitingLocal: undefined,
+        loop: undefined,
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
       return next;
     });
-    this.cancelTimers(agentId);
-    this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-    this.switchGuard?.unwatchAgent(agentId);
     const snapshot = await this.api().agents.ref(agentId).refresh();
     if (snapshot?.agent?.status === "running") {
       try {
@@ -484,40 +522,40 @@ export class GoalEngine {
     return doc;
   }
 
-  /** 关闭目标（幂等）：写状态、取消续跑定时器；无目标时返回 null。 */
   private async closeGoal(agentId: string, status: "completed" | "cancelled" | "deleted"): Promise<GoalDoc | null> {
-    const doc = await this.options.tx.run(agentId, async tx => {
+    this.cancelTimers(agentId);
+    this.confirmPending.delete(agentId);
+    this.switchGuard?.unwatchAgent(agentId);
+    return await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!existing) return null;
       if (!existing.active && existing.status === status) return existing;
-      // 派单 67：关闭即彻底清除残留执行态（running/waiting/resuming/stalled），避免过期 loop 残留。
-      const next: GoalDoc = { ...existing, active: false, status, loop: undefined, updatedAt: this.clock.now() };
+      const next: GoalDoc = {
+        ...existing,
+        active: false,
+        status,
+        updatedAt: this.clock.now(),
+        loop: undefined,
+        paused: undefined,
+        obstruction: undefined,
+        continuationIntent: undefined,
+        awaitingAutoTurn: undefined,
+        autoTurn: undefined,
+        resumeRequestedAt: undefined,
+        remoteWait: undefined,
+        waitingLocal: undefined,
+      };
       await tx.write({ [GOAL_METADATA_KEY]: next });
       return next;
     });
-    this.cancelTimers(agentId);
-    this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-    this.switchGuard?.unwatchAgent(agentId);
-    return doc;
   }
 
-  // ---- /goal 命令应用（turn.before 与 turn.after 共用，幂等） ----
+  // ---- /goal 命令应用 ----
 
   private async applyCommand(agentId: string, command: GoalCommand, provider: string, model: string | null): Promise<void> {
-    if (command.kind === "clear") {
-      await this.closeGoal(agentId, "cancelled");
-      return;
-    }
-    // 派单 74：CLI（paseo send）兜底识别 pause/resume，与面板 RPC 完全同语义。
-    if (command.kind === "pause") {
-      await this.control({ agentId, action: "pause" });
-      return;
-    }
-    if (command.kind === "resume") {
-      await this.control({ agentId, action: "resume" });
-      return;
-    }
+    if (command.kind === "clear") { await this.closeGoal(agentId, "cancelled"); return; }
+    if (command.kind === "pause") { await this.control({ agentId, action: "pause" }); return; }
+    if (command.kind === "resume") { await this.control({ agentId, action: "resume" }); return; }
     await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       const now = this.clock.now();
@@ -542,6 +580,17 @@ export class GoalEngine {
         lastActiveModel: model,
         nativeGoalProvider: null,
         loop: undefined,
+        paused: undefined,
+        lastTurn: undefined,
+        obstruction: undefined,
+        noProgressCount: 0,
+        continuationIntent: undefined,
+        continuedTurnIds: undefined,
+        resumeRequestedAt: undefined,
+        awaitingAutoTurn: undefined,
+        autoTurn: undefined,
+        remoteWait: undefined,
+        waitingLocal: undefined,
         origin: "user",
         rationale: undefined,
         triggerMessageId: undefined,
@@ -552,13 +601,8 @@ export class GoalEngine {
     this.cancelTimers(agentId);
   }
 
-  // ---- AI 自启与更新目标（派单 63 返工 1 REQ-18/REQ-20） ----
+  // ---- AI 自启与更新目标 ----
 
-  /**
-   * set 事务（面板 set 与 AI 自启共用）：新建或整体替换，revision 递增。
-   * 整体替换清空修订历史与 AI 来源字段；rejectIfActive 供 start 在事务内再守一道「已有生效目标拒绝」。
-   * 绝不发送通知——set 的通知由 control 按 notify 开关处理，AI 自启永不通知。
-   */
   private async setGoalTransaction(
     agentId: string,
     text: string,
@@ -586,6 +630,17 @@ export class GoalEngine {
         lastContinuedTurnId: null,
         nativeGoalProvider: null,
         loop: undefined,
+        paused: undefined,
+        lastTurn: undefined,
+        obstruction: undefined,
+        noProgressCount: 0,
+        continuationIntent: undefined,
+        continuedTurnIds: undefined,
+        resumeRequestedAt: undefined,
+        awaitingAutoTurn: undefined,
+        autoTurn: undefined,
+        remoteWait: undefined,
+        waitingLocal: undefined,
         origin,
         rationale: origin === "ai" ? extras.rationale : undefined,
         triggerMessageId: origin === "ai" ? extras.triggerMessageId : undefined,
@@ -601,11 +656,6 @@ export class GoalEngine {
     return { doc, replaced };
   }
 
-  /**
-   * 交互式根会话判定（start/update 共用，与 onOpenBefore 一致）：
-   * context 的 parentAgentId/background + 新鲜快照 labels["paseo.parent-agent-id"]/background。
-   * 通过返回 null，否则返回直白中文拒绝原因。
-   */
   private async rootRejection(agentId: string, caller: { parentAgentId?: string | null; background?: boolean }): Promise<string | null> {
     if (caller.background === true) return "后台会话不能操作目标模式，只有交互式根会话可以调用";
     if (typeof caller.parentAgentId === "string" && caller.parentAgentId.length > 0) {
@@ -625,16 +675,6 @@ export class GoalEngine {
     return null;
   }
 
-  /**
-   * session_goal_start 的确定性边界（意图由 AI 判断，程序只守边界）：
-   * 1) 交互式根会话；2) 无生效目标（有则提示改用 session_goal_update，事务内再守一道）；
-   * 3) 本回合必须由真实用户消息触发——最新入站消息是 user_message 且非本插件前缀
-   *    （latestInboundMessage，宿主源码文件:行号依据见 REQUIREMENTS.md REQ-18）；
-   *    插件续跑/接力、其他会话消息/通知、定时任务触发的回合一律拒绝。
-   * 任何一项不过或读取失败返回直白中文拒绝原因，不写入任何数据（fail-closed）。
-   * 通过后沿用 set 事务（origin ai + rationale + triggerMessageId），不发 set 通知，
-   * 之后由 reconcile 照常接管续跑。
-   */
   async startVerified(
     agentId: string,
     text: string,
@@ -668,10 +708,19 @@ export class GoalEngine {
     return { ok: true, goal: doc };
   }
 
+  /** 当前尾部时间线的入站消息是否为真实用户消息（自主续跑/子会话通知/定时任务都不是）。 */
+  private async isRealUserTurn(agentId: string): Promise<boolean> {
+    try {
+      const entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
+      return latestInboundMessage(entries)?.kind === "user";
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * session_goal_update（REQ-20）：仅交互式根会话、目标生效时可用。
-   * 覆写最新完整目标正文（revision+1），写入修订历史（source ai，保留最近 20 条）。
-   * 绝不向本会话发送目标变更消息（避免自激循环）；用户手动编辑走 control update 仍发通知。
+   * session_goal_update（派单 143-B §五.1）：真实用户回合中 AI 明确要求继续时，清除停止原因与计数并请求重新判定；
+   * 自主续跑/子会话通知/定时任务触发的更新只改目标正文，不清零、不恢复。返回值 restored 说明是否已恢复。
    */
   async updateVerified(
     agentId: string,
@@ -682,37 +731,48 @@ export class GoalEngine {
     if (this.disposed) return { ok: false, reason: "会话工作台插件已停止，无法更新目标" };
     const rootReason = await this.rootRejection(agentId, caller);
     if (rootReason) return { ok: false, reason: rootReason };
+    const userRequested = await this.isRealUserTurn(agentId);
     let updated: GoalDoc | null = null;
+    let restored = false;
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!goalVisible(fresh)) return;
       const now = this.clock.now();
       const entry: GoalHistoryEntry = { text, changeNote, source: "ai", at: now };
-      updated = {
+      const hadStop = fresh.paused === true || fresh.obstruction !== undefined
+        || (fresh.loop?.state === "stalled" && fresh.loop.reason !== null)
+        || fresh.continuationCount > 0 || (fresh.noProgressCount ?? 0) > 0;
+      const next: GoalDoc = {
         ...fresh,
         text,
         revision: fresh.revision + 1,
         updatedAt: now,
         history: [...(fresh.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
+        ...(userRequested ? {
+          paused: undefined,
+          obstruction: undefined,
+          noProgressCount: 0,
+          continuationCount: 0,
+          continuationIntent: undefined,
+          awaitingAutoTurn: undefined,
+          autoTurn: undefined,
+          resumeRequestedAt: now,
+          loop: undefined,
+        } : {}),
       };
-      await tx.write({ [GOAL_METADATA_KEY]: updated });
+      await tx.write({ [GOAL_METADATA_KEY]: next });
+      updated = next;
+      restored = userRequested && hadStop;
     });
     if (!updated) return { ok: false, reason: "本会话没有生效目标，无法更新；请先用 session_goal_start 启动" };
-    return { ok: true, goal: updated };
+    if (userRequested) {
+      this.confirmPending.delete(agentId);
+      this.cancelTimers(agentId);
+      this.switchGuard?.unwatchAgent(agentId);
+    }
+    return { ok: true, goal: updated, restored, userRequested };
   }
 
-  /**
-   * session_goal_complete / session_goal_cancel 的确定性守卫（派单 73-A，与 startVerified/updateVerified 同型）：
-   * 1) 插件未停止；2) 仅交互式根会话；3) 事务内新鲜读核实 goalVisible——
-   * 无生效目标时 fail-closed 拒绝（零写入，绝不覆盖历史文档）；存在生效目标时关闭目标并清空 loop
-   * （与 closeGoal 同语义：取消定时器、清理 confirmPending/confirmIdleScan）。
-   * 面板/RPC 的 control complete/cancel 行为保持不变。
-   *
-   * 派单 77（R24）完成前置守卫（仅 status completed 且接入了 getOpenRequirements 时生效）：
-   * 写入前读取未关闭需求——默认 fail-closed 拒绝（零写入、目标保持生效），返回中文原因与
-   * 未闭条目精简列表（id/status/title/doneWhen?）；allowOpenRequirements:true 必须附非空
-   * openRequirementsReason 才放行（verdict 携带留痕摘要）。session_goal_cancel 与面板手动完成不受影响。
-   */
   async closeVerified(
     agentId: string,
     status: "completed" | "cancelled",
@@ -728,7 +788,6 @@ export class GoalEngine {
       try {
         openItems = await this.options.getOpenRequirements(agentId);
       } catch (error) {
-        // 接线方已降级；此处双保险：读取失败按无未闭需求处理，绝不阻断关闭，只记脱敏日志。
         this.fail("未闭需求读取", error);
       }
       if (openItems.length > 0) {
@@ -751,26 +810,32 @@ export class GoalEngine {
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!goalVisible(fresh)) return;
-      closed = { ...fresh, active: false, status, loop: undefined, updatedAt: this.clock.now() };
+      closed = {
+        ...fresh,
+        active: false,
+        status,
+        loop: undefined,
+        paused: undefined,
+        obstruction: undefined,
+        continuationIntent: undefined,
+        awaitingAutoTurn: undefined,
+        autoTurn: undefined,
+        resumeRequestedAt: undefined,
+        remoteWait: undefined,
+        waitingLocal: undefined,
+        updatedAt: this.clock.now(),
+      };
       await tx.write({ [GOAL_METADATA_KEY]: closed });
     });
     if (!closed) return { ok: false, reason: "本会话当前没有生效目标，无需关闭" };
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
     this.switchGuard?.unwatchAgent(agentId);
     return { ok: true, goal: closed, ...(openRequirementsOverride ? { openRequirementsOverride } : {}) };
   }
 
-  // ---- 离线 /goal 回查补建（派单 63 REQ-19） ----
+  // ---- 离线 /goal 回查补建（保留派单 63 语义） ----
 
-  /**
-   * 没有目标文档的交互式根会话回查时间线最后 N 条 user_message：
-   * 最后一条 /goal <文本> 且其后 assistant 消息无完成/取消标记（沿用 detectGoalMarker
-   * 代码块剥离规则）→ 补建 origin user 目标；clear/cancel/pause/resume（派单 74：回查仅对设目标生效）、已有任何目标文档
-   * （含 completed/cancelled/deleted/损坏）一律不动，绝不复活删掉的目标。
-   * 返回是否补建；永不抛出，读取失败只记脱敏日志，不阻塞会话打开与启动扫描。
-   */
   async recoverOfflineGoal(agentId: string): Promise<boolean> {
     if (this.disposed) return false;
     try {
@@ -778,7 +843,6 @@ export class GoalEngine {
       if (!snap) return false;
       if (snap.metadata?.[GOAL_METADATA_KEY] != null) return false;
       const entries = await this.offlineEntries(agentId);
-      // 裁剪到最后 N 条 user_message（切点必为某回合起点，其后条目全保留）。
       let users = 0;
       let cut = 0;
       for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -809,7 +873,7 @@ export class GoalEngine {
       let created = false;
       await this.options.tx.run(agentId, async tx => {
         const fresh = (await tx.refresh())?.agent?.metadata;
-        if (fresh?.[GOAL_METADATA_KEY] != null) return; // 并发出现文档 → 绝不覆盖。
+        if (fresh?.[GOAL_METADATA_KEY] != null) return;
         const now = this.clock.now();
         const next: GoalDoc = { ...newGoalDoc(agentId, text, now), origin: "user", lastActiveProvider: provider, lastActiveModel: model };
         await tx.write({ [GOAL_METADATA_KEY]: next });
@@ -824,7 +888,6 @@ export class GoalEngine {
     }
   }
 
-  /** 回查时间线页：tail 起步、before 翻页，直到覆盖最后 N 条 user_message 或历史读完（页数有界）。 */
   private async offlineEntries(agentId: string): Promise<readonly GoalTimelineEntry[]> {
     const collected: GoalTimelineEntry[] = [];
     const seen = new Set<number>();
@@ -855,33 +918,88 @@ export class GoalEngine {
     return collected;
   }
 
-  /** 读取本轮 tail wholeTurns 时间线页；turnId 为 null 时不做归属过滤。 */
   private async turnEntries(agentId: string, turnId: string | null): Promise<readonly GoalTimelineEntry[]> {
     const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
     const entries = page?.entries ?? [];
     return turnId === null ? entries : entries.filter(entry => entry.turnId === turnId);
   }
 
-  // ---- 生命周期钩子 ----
+  // ---- 事实来源：需求/子会话进度摘要 ----
+
+  private requirementDigest(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
+    const raw = metadata?.[REQUIREMENTS_METADATA_KEY];
+    if (raw === undefined || raw === null) return "";
+    try {
+      return createHash("sha256").update(JSON.stringify(raw)).digest("hex").slice(0, 16);
+    } catch {
+      return "";
+    }
+  }
+
+  private childDigest(snapshot: { waitingOn?: number; localWaitingOn?: number; backgroundWork?: { count: number } | null; pendingPermissions?: readonly unknown[] } | null | undefined): string {
+    return [
+      snapshot?.waitingOn ?? "",
+      snapshot?.localWaitingOn ?? "",
+      snapshot?.backgroundWork?.count ?? "",
+      Array.isArray(snapshot?.pendingPermissions) ? snapshot!.pendingPermissions.length : (typeof snapshot?.pendingPermissions === "number" ? snapshot!.pendingPermissions : ""),
+    ].join("|");
+  }
+
+  // ---- 生命周期钩子：只记录事实并触发重新判定 ----
 
   async onTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
     if (this.disposed) return;
     try {
-      const entries = await this.turnEntries(event.agent.id, event.turnId);
+      const agentId = event.agent.id;
+      const entries = await this.turnEntries(agentId, event.turnId);
       const text = lastUserMessageText(entries);
       const command = text === null ? null : parseGoalCommand(text);
       if (command) {
-        const snapshot = await this.api().agents.ref(event.agent.id).refresh();
-        await this.applyCommand(event.agent.id, command, event.agent.provider, snapshot?.agent?.model ?? null);
+        const snapshot = await this.api().agents.ref(agentId).refresh();
+        await this.applyCommand(agentId, command, event.agent.provider, snapshot?.agent?.model ?? null);
       }
-      // 回合真正开始：汇入 reconcile（写 running、清零重试计数、取消恢复定时器）。
-      await this.reconcile(event.agent.id, { kind: "turn.before", turnId: event.turnId });
+      const inbound = latestInboundMessage(entries);
+      await this.options.tx.run(agentId, async tx => {
+        const snap = (await tx.refresh())?.agent;
+        const fresh = parseGoalDoc(snap?.metadata, agentId);
+        if (!fresh || !goalVisible(fresh)) return;
+        const now = this.clock.now();
+        const ours = inbound?.kind === "plugin" && (inbound.messageId ?? "").startsWith(GOAL_MESSAGE_PREFIX);
+        const awaiting = fresh.awaitingAutoTurn === true && !fresh.autoTurn;
+        const realUser = inbound?.kind === "user" && !awaiting;
+        const autoTurn = awaiting && (ours || inbound?.kind === "plugin" || inbound?.kind === "non-user" || inbound === null);
+        const next: GoalDoc = {
+          ...fresh,
+          updatedAt: now,
+          loop: undefined,
+          resumeRequestedAt: undefined,
+          awaitingAutoTurn: realUser ? undefined : (autoTurn ? false : fresh.awaitingAutoTurn),
+          continuationIntent: (awaiting || realUser) ? undefined : fresh.continuationIntent,
+          ...(autoTurn ? {
+            autoTurn: {
+              turnId: event.turnId,
+              requirementDigest: this.requirementDigest(snap?.metadata),
+              childDigest: this.childDigest(snap as any),
+            },
+          } : {}),
+          ...(realUser ? { continuationCount: 0, noProgressCount: 0 } : {}),
+        };
+        await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
+      });
+      if (inbound?.kind === "user") { this.confirmPending.delete(agentId); }
+      await this.reconcile(agentId, { kind: "turn.before", turnId: event.turnId });
     } catch (error) {
       this.fail("回合前处理", error);
     }
   }
 
-  async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string } }): Promise<void> {
+  private classifyFromLastTurn(turn: GoalLastTurn, provider: string, agentId: string): GoalStopReason {
+    if (turn.outcome === "canceled") return "user_stopped";
+    if (turn.outcome === "failed") return classifyTurnFailure(turn.message, turn.code, this.guardStatusOf(provider, agentId));
+    return "unknown";
+  }
+
+  async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string } }): Promise<void> {
     if (this.disposed) return;
     try {
       const agentId = event.agent.id;
@@ -897,30 +1015,114 @@ export class GoalEngine {
         .map(entry => entry.item!.text as string)
         .join("\n");
       const marker = detectGoalMarker(assistantText);
-      if (marker === "complete") {
-        await this.closeGoal(agentId, "completed");
-        return;
-      }
-      if (marker === "cancelled") {
-        await this.closeGoal(agentId, "cancelled");
-        return;
-      }
-      // 任何 outcome（completed/failed/canceled）都汇入统一 reconcile，不再静默 return。
-      await this.reconcile(agentId, { kind: "turn.after", turnId: event.turnId, outcome: event.outcome, provider: event.agent.provider });
+      if (marker === "complete") { await this.closeGoal(agentId, "completed"); return; }
+      if (marker === "cancelled") { await this.closeGoal(agentId, "cancelled"); return; }
+
+      const now = this.clock.now();
+      const inbound = latestInboundMessage(entries);
+      const guardStatus = this.guardStatusOf(event.agent.provider, agentId);
+      const outcomeKind = event.outcome?.kind ?? "unknown";
+      let committed = false;
+      await this.options.tx.run(agentId, async tx => {
+        const snap = (await tx.refresh())?.agent;
+        const fresh = parseGoalDoc(snap?.metadata, agentId);
+        if (!fresh || !goalVisible(fresh)) return;
+        const mappedOutcome = outcomeKind === "completed" || outcomeKind === "failed" || outcomeKind === "canceled" ? outcomeKind : "unknown";
+        // 重复/乱序的同一 turn.after（同一 turnId 同一结果）幂等忽略，不清除等待中的续跑意图/计数。
+        if (event.turnId !== null && fresh.lastTurn && fresh.lastTurn.turnId === event.turnId && fresh.lastTurn.outcome === mappedOutcome) return;
+        const ours = inbound?.kind === "plugin" && (inbound.messageId ?? "").startsWith(GOAL_MESSAGE_PREFIX);
+        const externalPlugin = inbound?.kind === "plugin" && !ours;
+        const realUser = inbound?.kind === "user";
+        const autoRecorded = fresh.autoTurn !== undefined && (fresh.autoTurn.turnId === null || event.turnId === null || fresh.autoTurn.turnId === event.turnId);
+        const auto = autoRecorded || ((fresh.autoTurn === undefined) && fresh.awaitingAutoTurn === true) || ours;
+        const effectiveAuto = auto;
+        let lastTurn: GoalLastTurn;
+        if (outcomeKind === "completed") lastTurn = { turnId: event.turnId, outcome: "completed", at: now };
+        else if (outcomeKind === "failed") {
+          lastTurn = {
+            turnId: event.turnId,
+            outcome: "failed",
+            at: now,
+            ...(truncated(event.outcome?.error?.message, 500) ? { message: truncated(event.outcome?.error?.message, 500)! } : {}),
+            ...(truncated(event.outcome?.error?.code ?? undefined, 160) ? { code: truncated(event.outcome?.error?.code ?? undefined, 160)! } : {}),
+          };
+        } else if (outcomeKind === "canceled") {
+          lastTurn = {
+            turnId: event.turnId,
+            outcome: "canceled",
+            at: now,
+            ...(truncated(event.outcome?.reason, 200) ? { cancelReason: truncated(event.outcome?.reason, 200)! } : {}),
+          };
+        } else lastTurn = { turnId: event.turnId, outcome: "unknown", at: now };
+
+        let next: GoalDoc = {
+          ...fresh,
+          updatedAt: now,
+          loop: undefined,
+          nativeGoalProvider: null,
+          lastTurn,
+          continuationIntent: undefined,
+          awaitingAutoTurn: undefined,
+          autoTurn: undefined,
+          resumeRequestedAt: undefined,
+        };
+
+        if (outcomeKind === "completed") {
+          const toolCalls = entries.some(entry => entry.item?.type === "tool_call");
+          if (effectiveAuto || (fresh.autoTurn !== undefined && autoRecorded)) {
+            let progress = toolCalls;
+            const baseline = fresh.autoTurn;
+            if (!progress && baseline) {
+              const reqChanged = baseline.requirementDigest !== undefined && baseline.requirementDigest !== this.requirementDigest(snap?.metadata);
+              const childChanged = baseline.childDigest !== undefined && baseline.childDigest !== this.childDigest(snap as any);
+              progress = reqChanged || childChanged;
+            }
+            const noProgress = progress ? 0 : (fresh.noProgressCount ?? 0) + 1;
+            next.noProgressCount = noProgress;
+            if (!fresh.paused && !(fresh.obstruction && fresh.obstruction.reason === "user_paused")) {
+              if (fresh.continuationCount >= fresh.maxContinuations) {
+                next.obstruction = { reason: "max_continuations", since: now };
+              } else if (noProgress >= GOAL_NO_PROGRESS_LIMIT) {
+                next.obstruction = { reason: "no_progress", since: now };
+              }
+              // 自主续跑回合不解除任何已有停止原因（只有用户操作/真实用户回合正常结束/外部插件续上并正常结束才解除）。
+              else if (fresh.obstruction) next.obstruction = fresh.obstruction;
+            }
+          } else if (realUser) {
+            next.continuationCount = 0;
+            next.noProgressCount = 0;
+            if (!fresh.paused && fresh.obstruction && fresh.obstruction.reason !== "user_stopped") {
+              next.obstruction = undefined;
+            }
+          } else if (externalPlugin) {
+            // 账号插件等外部插件自行续上被打断的回合并正常结束：按正常流程继续判定（不清零续跑计数）。
+            if (fresh.obstruction && fresh.obstruction.reason !== "user_paused" && fresh.obstruction.reason !== "max_continuations" && fresh.obstruction.reason !== "no_progress") {
+              next.obstruction = undefined;
+            }
+          }
+        } else if (outcomeKind === "failed") {
+          if (guardStatus === "idle") {
+            const reason = classifyTurnFailure(event.outcome?.error?.message, event.outcome?.error?.code, "idle");
+            const detail = truncated(event.outcome?.error?.message, 300);
+            next.obstruction = { reason, since: now, ...(detail ? { detail } : {}) } as GoalObstruction;
+          } else if (guardStatus === "quota_wait") {
+            next.obstruction = { reason: "quota_wait", since: now };
+          }
+        } else if (outcomeKind === "canceled") {
+          if (guardStatus === "idle") next.obstruction = { reason: "user_stopped", since: now };
+        }
+        await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
+        committed = true;
+      });
+      if (!committed) return;
+      this.cancelTimers(agentId);
+      this.confirmPending.delete(agentId);
+      await this.reconcile(agentId, { kind: "turn.after", turnId: event.turnId, outcome: { kind: outcomeKind }, provider: event.agent.provider });
     } catch (error) {
       this.fail("回合后处理", error);
     }
   }
 
-  /**
-   * agent.open.before（派单 63 §2.2/§2.4；派单 73-A 修订）：交互式根会话无论当前是否已有生效目标，
-   * 始终注入全部 4 个目标工具（start/update/complete/cancel，各自遵守 disabledTools）——
-   * 真实宿主仅在进程打开时触发一次本钩子，中途激活的目标必须能在同一工具实例上更新/关闭；
-   * 无生效目标时 update/complete/cancel 由引擎确定性拒绝（fail-closed 零写入）。
-   * 完整权威规则仍只在目标可见时注入；无目标时仅简短提示（含启动后的管理工具指引）。
-   * 无目标文档且 reason resume/create 时异步回查离线 /goal（钩子内绝不 await
-   * 对正在打开会话的写入）；检测真实 Provider 切换并安排接力。
-   */
   onOpenBefore(request: PluginSessionOpenRequest): PluginSessionOpenRequest | undefined {
     if (this.disposed) return undefined;
     if (request.background || request.purpose !== "interactive") return undefined;
@@ -930,39 +1132,27 @@ export class GoalEngine {
     const visible = goalVisible(goal);
 
     if (visible) {
-      // SW-02：统一豁免全部停机终态（user_paused / user_stopped / max_continuations）——
-      // 切 Provider 或重开会话绝不覆写为 resuming、绝不排接力定时器（仍注入 4 工具）。
-      const terminalStopped = isTerminalStopLoop(goal.loop);
       const providerChanged = goal.lastActiveProvider !== null && request.provider !== goal.lastActiveProvider;
       const reopenedSession = request.reason === "resume" || request.reason === "create";
-      if (!terminalStopped && (providerChanged || reopenedSession)) {
+      if (providerChanged || reopenedSession) {
         const guardStatus = this.guardStatusOf(request.provider, request.agentId);
-        // 钩子内绝不 await 对正在打开的代理的写入：异步落盘接力状态（避免红闪）。
+        // 仅更新事实（上次活跃 Provider）；不再写 loop.resuming 结论。
         this.track(this.options.tx.run(request.agentId, async tx => {
           const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, request.agentId);
           if (!fresh || !fresh.active) return;
-          // SW-02：异步落盘前二次核验——并发暂停/停止/达上限绝不覆写。
-          if (isTerminalStopLoop(fresh.loop)) return;
-          const freshGuardStatus = this.guardStatusOf(request.provider, request.agentId);
-          const now = this.clock.now();
-          const nextLoop: GoalLoop = freshGuardStatus === "quota_wait"
-            ? { state: "stalled", reason: "quota_wait", since: now, attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null }
-            : { state: "resuming", reason: null, since: now, attempts: fresh.loop?.attempts ?? 0, lastTurnId: fresh.loop?.lastTurnId ?? null };
-          await tx.write({
-            [GOAL_METADATA_KEY]: {
-              ...fresh,
-              lastActiveProvider: request.provider,
-              nativeGoalProvider: null,
-              updatedAt: now,
-              loop: nextLoop,
-            },
-          });
-        }).catch(error => this.fail("接力状态记录", error)));
+          if (fresh.lastActiveProvider === request.provider) return;
+          await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep({ ...fresh, lastActiveProvider: request.provider, updatedAt: this.clock.now() }) });
+        }).catch(error => this.fail("活跃 Provider 记录", error)));
+        // 停下的目标不接力；只有上一回合事实为 completed 且无未解除阻碍才可能在延迟后判定续跑。
+        const legacyWaiting = goal.loop?.state === "waiting";
+        const mayContinue = goal.paused !== true && goal.obstruction === undefined && goal.loop?.state !== "stalled" && (goal.lastTurn?.outcome === "completed" || (legacyWaiting && goal.lastTurn === undefined));
         if (guardStatus !== "idle") {
-          // R37 / SW-02：切号或 quota_wait 期间严禁启动 1500ms 接力定时器——改为守卫监听，落定后按需重判。
-          this.deferForSwitch(request.agentId, request.provider);
-        } else {
-          // 单一定时器：延迟后汇入 reconcile（open.before 触发源）。
+          if (guardStatus === "quota_wait" && goal.paused !== true && goal.obstruction === undefined) {
+            // 重开时额度守卫已明确报告全耗尽：异步落盘如实阻碍事实（不排定时器、不自动恢复）。
+            this.track(this.reconcile(request.agentId, { kind: "switch-status" }));
+          }
+          if (mayContinue) this.deferForSwitch(request.agentId, request.provider);
+        } else if (mayContinue) {
           this.cancelTimers(request.agentId);
           this.addTimer(request.agentId, () => {
             this.track(this.reconcile(request.agentId, { kind: "open.before", provider: request.provider }));
@@ -970,7 +1160,6 @@ export class GoalEngine {
         }
       }
     } else if ((request.reason === "resume" || request.reason === "create") && request.metadata?.[GOAL_METADATA_KEY] == null) {
-      // REQ-19：无目标文档 → 异步回查离线 /goal；补建后短延迟汇入 reconcile 恢复。
       const agentId = request.agentId;
       const provider = request.provider;
       this.track((async () => {
@@ -987,7 +1176,6 @@ export class GoalEngine {
     const disabled = new Set(capabilities?.disabledTools ?? []);
     const tools: AgentToolDefinition[] = [];
     if (capabilities?.tools !== false) {
-      // 派单 73-A：始终注入全部 4 个目标工具（无目标时后三者调用确定性拒绝）。
       for (const tool of [createGoalStartTool(this), ...createGoalTools(this)]) {
         if (!disabled.has(tool.name)) tools.push(tool);
       }
@@ -1005,24 +1193,21 @@ export class GoalEngine {
     };
   }
 
-  /** 会话归档：目标文档打归档标记，胶囊隐藏（数据保留）。 */
   async archive(agentId: string): Promise<void> {
     if (this.disposed) return;
     await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (existing && existing.archivedAt === null) {
-        await tx.write({ [GOAL_METADATA_KEY]: { ...existing, archivedAt: this.clock.now() } });
+        await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep({ ...existing, archivedAt: this.clock.now(), continuationIntent: undefined, awaitingAutoTurn: undefined, autoTurn: undefined }) });
       }
     });
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
     this.switchGuard?.unwatchAgent(agentId);
   }
 
-  // ---- 启动扫描与宿主状态事件观察（派单 58 §3.2） ----
+  // ---- 启动扫描与宿主状态事件观察 ----
 
-  /** 插件启动时扫描全部带目标的会话（覆盖 daemon 重启/切号重启后内存态丢失）。 */
   async startupScan(): Promise<void> {
     if (this.disposed) return;
     try {
@@ -1038,8 +1223,6 @@ export class GoalEngine {
             await this.reconcile(id, { kind: "startup" });
             continue;
           }
-          // REQ-19：无目标文档的交互式根会话回查离线 /goal（宿主默认列表已排除后台会话；
-          // 子会话按 labels 排除；已有任何文档——含损坏——在 recoverOfflineGoal 内保守跳过）。
           const parent = agent.labels?.["paseo.parent-agent-id"];
           if (typeof parent === "string" && parent.trim().length > 0) continue;
           if (agent.metadata?.[GOAL_METADATA_KEY] != null) continue;
@@ -1055,14 +1238,12 @@ export class GoalEngine {
     }
   }
 
-  /** 建立官方 agents.list({subscribe}) 观察，把宿主状态变化汇入 reconcile。 */
   async startObservation(): Promise<void> {
     if (this.disposed || this.observation) return;
     try {
       const result = await this.api().agents.list({ filter: { includeArchived: false }, page: { limit: 200 }, subscribe: {} });
       const subscription = result.subscription;
       if (!subscription) return;
-      // SW-06：await 期间已 disposed 则立刻释放订阅句柄，防止泄漏。
       if (this.disposed) {
         void subscription.release().catch(() => {});
         return;
@@ -1089,16 +1270,20 @@ export class GoalEngine {
   }
 
   private fingerprintOf(agent: GoalAgentListItem, goal: GoalDoc): string {
-    // R2-G5-01：纳入宿主自有实时工作字段（插件从不写回，无反馈环）；
-    // 严格区分 undefined（""/false 缺失）与 0，工作清零必须触发 reconcile。
-    return [
-      agent.status, goal.revision, goal.continuationCount, goal.lastContinuedTurnId,
-      goal.loop?.state ?? "", goal.loop?.reason ?? "", goal.loop?.attempts ?? 0,
+    return JSON.stringify([
+      agent.status, goal.revision, goal.continuationCount, goal.maxContinuations,
+      goal.lastTurn?.outcome ?? "", goal.lastTurn?.turnId ?? "", goal.lastTurn?.at ?? "",
+      goal.paused === true, goal.obstruction?.reason ?? "", goal.obstruction?.since ?? "",
+      goal.noProgressCount ?? 0, goal.continuationIntent?.key ?? "", goal.continuationIntent?.sentAt ?? "",
+      goal.resumeRequestedAt ?? "", goal.awaitingAutoTurn === true, goal.autoTurn?.turnId ?? "",
+      goal.remoteWait?.hosts?.map(h => `${h.serverId}:${h.connectedAt}`).join(",") ?? "",
+      goal.remoteWait?.offline?.join(",") ?? "", goal.remoteWait?.unconfirmed === true, goal.remoteWait?.childrenUnknown === true,
+      goal.waitingLocal === true,
       agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork?.count ?? "", agent.nextTurnPending ?? false,
-    ].join("|");
+      Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : "",
+    ].join("|"));
   }
 
-  /** 宿主 agent_update：目标还在且状态/记录变化时汇入 reconcile（指纹去重防反馈循环）。 */
   onAgentUpdate(payload: any): void {
     if (this.disposed || !payload) return;
     if (payload.kind === "remove") { this.fingerprint.delete(payload.agentId); return; }
@@ -1111,13 +1296,11 @@ export class GoalEngine {
     const fp = this.fingerprintOf(agent, goal);
     if (this.fingerprint.get(id) === fp) return;
     this.fingerprint.set(id, fp);
-    // 去抖：合并突发状态事件。
     this.addTimer(id, () => { this.track(this.reconcile(id, { kind: "agent-update" })); }, this.debounceMs);
   }
 
-  // ---- 统一 reconcile 检查步骤 ----
+  // ---- 统一重新判定 ----
 
-  /** 单飞 + 防重：同一会话同一时间只有一个 reconcile 在跑，期间的触发合并为一次重跑。 */
   private async reconcile(agentId: string, trigger: GoalReconcileTrigger): Promise<void> {
     if (this.disposed) return;
     if (this.inFlight.has(agentId)) { this.pendingTrigger.set(agentId, trigger); return; }
@@ -1133,138 +1316,196 @@ export class GoalEngine {
     }
   }
 
+  private liveOf(snapshot: GoalAgentSnapshot): GoalLiveSnapshot {
+    return {
+      status: snapshot.status,
+      nextTurnPending: snapshot.nextTurnPending,
+      waitingOn: snapshot.waitingOn,
+      localWaitingOn: snapshot.localWaitingOn,
+      backgroundWork: snapshot.backgroundWork ?? null,
+      pendingPermissions: snapshot.pendingPermissions,
+    };
+  }
+
+  private async writeObstruction(agentId: string, obstruction: GoalObstruction): Promise<GoalDoc | null> {
+    return await this.patchGoal(agentId, (fresh, now) => {
+      if (fresh.paused === true) return null;
+      if (fresh.obstruction && fresh.obstruction.reason === obstruction.reason && fresh.obstruction.detail === obstruction.detail) return null;
+      return stripUndefinedDeep({
+        ...fresh,
+        updatedAt: now,
+        loop: undefined,
+        obstruction,
+        continuationIntent: undefined,
+        awaitingAutoTurn: undefined,
+        autoTurn: undefined,
+        resumeRequestedAt: undefined,
+        remoteWait: undefined,
+        waitingLocal: undefined,
+      } as GoalDoc);
+    });
+  }
+
   private async reconcileNow(agentId: string, trigger: GoalReconcileTrigger): Promise<void> {
     const snapshot = await this.api().agents.ref(agentId).refresh();
     const snap = snapshot?.agent;
-    const goal = parseGoalDoc(snap?.metadata, agentId);
+    let goal = parseGoalDoc(snap?.metadata, agentId);
     if (!snap || !goalVisible(goal)) return;
     const now = this.clock.now();
+    let live = this.liveOf(snap);
+    const provider = snap.provider;
 
-    // 派单 74 铁壁守卫：手动暂停期间，除显式 resume 外任何触发源（回合开始/结束、
-    // 普通聊天、插件重启扫描、agent_update）绝不覆写 user_paused、绝不自动续跑。
-    if (goal.loop?.state === "stalled" && goal.loop.reason === "user_paused" && trigger.kind !== "resume") {
-      this.cancelTimers(agentId);
-      this.confirmPending.delete(agentId);
-      this.confirmIdleScan.delete(agentId);
-      return;
-    }
-
-    // 实时 running / 新轮排队 / 回合开始 → running，清零重试计数，取消恢复定时器。
-    if (trigger.kind === "turn.before" || snap.status === "running" || snap.nextTurnPending) {
-      // R37：切号已完成并已由切号插件续跑起来（或真实新回合开始）→ 释放切号监听。
-      this.switchGuard?.unwatchAgent(agentId);
-      this.cancelTimers(agentId);
-      this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-      // SW-R46-01：实时 running 可覆盖 user_stopped/max_continuations（真实新回合权威），但 user_paused 铁壁绝不覆写。
-      await this.writeLoop(agentId, { state: "running", reason: null, since: now, attempts: 0, lastTurnId: trigger.kind === "turn.before" ? trigger.turnId : (goal.loop?.lastTurnId ?? null) }, { blocked: true });
-      return;
-    }
-
-    // R37（派单 107-C）切号总闸：真实切号期间（含关闸未放行与切号插件待续跑名单）绝不发送
-    // 任何消息、绝不把切号诱发的 canceled 误判 user_stopped、绝不把闸门报错记 turn_failed/
-    // agent_error/agent_closed 或消耗重试次数；温和写 resuming 如实显示接力中，落定后重判。
-    // 切号前已 user_stopped/max_continuations 的终态绝不覆写（落定后仍保持阻断）。
-    // 派单 109-B（F4）：总闸查询三态权威——quota_wait（全耗尽等待额度恢复）诚实写 stalled/quota_wait
-    // （直白中文提示，不消耗重试、不在 blocked 终态名单），switching 维持温和 resuming；
-    // 两种 busy 态均 deferForSwitch 零发送，落定 idle 后经 350ms 去抖汇入 switch-settled 按需重判。
-    const guardStatus = this.guardStatusOf(snap.provider, agentId);
+    // 1) 切号守卫（账号插件外部事实）：quota_wait 如实记受阻 quota_wait；switching 暂缓，落定后只看事实。
+    const guardStatus = this.guardStatusOf(provider, agentId);
     if (guardStatus !== "idle") {
-      this.deferForSwitch(agentId, snap.provider);
-      const terminalStop = goal.loop?.state === "stalled"
-        && (goal.loop.reason === "user_stopped" || goal.loop.reason === "max_continuations");
-      if (guardStatus === "quota_wait") {
-        if (!terminalStop && !(goal.loop?.state === "stalled" && goal.loop.reason === "quota_wait")) {
-          await this.writeLoop(agentId, { state: "stalled", reason: "quota_wait", since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
+      if (goal.paused !== true && goal.obstruction === undefined && guardStatus === "switching") {
+        this.deferForSwitch(agentId, provider);
+      } else if (guardStatus === "quota_wait" && goal.paused !== true && goal.obstruction === undefined) {
+        this.switchGuard?.unwatchAgent(agentId);
+        this.cancelTimers(agentId);
+        const updated = await this.writeObstruction(agentId, { reason: "quota_wait", since: now });
+        if (updated) goal = updated;
+      } else if (guardStatus === "quota_wait" && goal.paused !== true) {
+        const terminal = goal.obstruction && STOPPED_REASONS.has(goal.obstruction.reason);
+        if (!terminal && goal.obstruction?.reason !== "quota_wait") {
+          const updated = await this.writeObstruction(agentId, { reason: "quota_wait", since: now });
+          if (updated) goal = updated;
         }
-      } else if (!terminalStop && goal.loop?.state !== "resuming") {
-        await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
       }
       return;
     }
-    // SW-01：switch-status 仅处理 switching ↔ quota_wait 跃迁；回到 idle 必须走 switch-settled 去抖通道。
     if (trigger.kind === "switch-status") return;
 
-    // 会话仍在打开/初始化：不续跑，等下一次状态触发（派单 58 §4 测试项 2）。
-    if (snap.status === "initializing") return;
-
-    // 有等待工作（保守判定）→ waiting，不催促。
-    if (await this.hasActiveWork(agentId, snap)) {
-      this.cancelTimers(agentId);
-      this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-      await this.writeLoop(agentId, { state: "waiting", reason: null, since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
-      return;
+    // 2) 回落事实：守卫已放行时把切号期间暂缓的失败/中止落盘为阻碍；实时 error/closed 也落盘为阻碍。
+    if (goal.paused !== true && !goal.obstruction && goal.resumeRequestedAt === undefined) {
+      const liveRunning = snap.status === "running" || snap.nextTurnPending === true;
+      if (goal.lastTurn?.outcome === "failed") {
+        const reason = this.guardStatusOf(provider, agentId) === "idle" ? classifyTurnFailure(goal.lastTurn.message, goal.lastTurn.code, "idle") : "turn_failed";
+        const detail = truncated(goal.lastTurn.message, 300);
+        const updated = await this.writeObstruction(agentId, { reason, since: goal.lastTurn.at, ...(detail ? { detail } : {}) });
+        if (updated) goal = updated;
+      } else if (goal.lastTurn?.outcome === "canceled" && !liveRunning && snap.status !== "running" && !snap.nextTurnPending) {
+        const updated = await this.writeObstruction(agentId, { reason: "user_stopped", since: goal.lastTurn.at });
+        if (updated) goal = updated;
+      } else if (snap.status === "error" && goal.lastTurn?.outcome !== "canceled") {
+        const updated = await this.writeObstruction(agentId, { reason: "agent_error", since: now });
+        if (updated) goal = updated;
+      } else if (snap.status === "closed" && goal.lastTurn?.outcome !== "canceled") {
+        const updated = await this.writeObstruction(agentId, { reason: "agent_closed", since: now });
+        if (updated) goal = updated;
+      }
     }
 
-    // 会话 error / closed：首次检测写 stalled + 安排有界重试；retry/resume 触发时落到下方发送续跑
-    // （closed 发送续跑消息即重开 provider 会话，0.22.0 实测语义）。
-    // R37：switch-settled 与 retry/resume 同属恢复触发——落定后会话仍 error/closed 且未被
-    // 切号插件续跑时直接走下方续跑判定（closed 发送即重开），不再空转一轮退避。
-    if ((snap.status === "error" || snap.status === "closed") && trigger.kind !== "retry" && trigger.kind !== "resume" && trigger.kind !== "switch-settled") {
-      await this.stallAndRetry(agentId, goal, snap.status === "error" ? "agent_error" : "agent_closed");
-      return;
+    // 3) 等待事实：本机子会话/后台工作/跨主机远端等待（断线、重连稳定期、子会话复核），绝不设上限、到期不续跑。
+    if (snap.status === "idle" && goal.paused !== true) {
+      const waitingOn = snap.waitingOn ?? 0;
+      const localWaitingOn = snap.localWaitingOn ?? 0;
+      const backgroundActive = (snap.backgroundWork?.count ?? 0) > 0;
+      if (waitingOn > 0) {
+        this.cancelTimers(agentId);
+        if (waitingOn > localWaitingOn) {
+          const rw = await this.recordAuthoritativeRemoteHosts(agentId, goal);
+          if (rw !== undefined) {
+            const updated = await this.patchGoal(agentId, (fresh, at) => {
+              if (sameJson(fresh.remoteWait, rw) && fresh.waitingLocal === undefined) return null;
+              return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: rw, waitingLocal: undefined });
+            });
+            if (updated) goal = updated;
+          }
+        } else if (goal.remoteWait !== undefined || goal.waitingLocal === true) {
+          const updated = await this.patchGoal(agentId, (fresh, at) => {
+            if (fresh.remoteWait === undefined && fresh.waitingLocal !== true) return null;
+            return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: undefined, waitingLocal: undefined });
+          });
+          if (updated) goal = updated;
+        }
+      } else if (!backgroundActive) {
+        const localPre = await this.hasLocalChildren(agentId);
+        if (goal.remoteWait && goal.remoteWait.hosts.length > 0) {
+          const evaluated = await this.evaluateRemoteWait(agentId, goal.remoteWait, now);
+          if (!evaluated.resolved) {
+            const updated = await this.patchGoal(agentId, (fresh, at) => {
+              if (sameJson(fresh.remoteWait, evaluated.rw)) return null;
+              return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: evaluated.rw });
+            });
+            if (updated) goal = updated;
+            this.cancelTimers(agentId);
+            this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
+            return;
+          }
+          // 所有记录主机在线、重连稳定期已过且探针确认无运行中子会话 → 清除远端等待事实后继续判定。
+          const updated = await this.patchGoal(agentId, (fresh, at) => {
+            if (fresh.remoteWait === undefined) return null;
+            return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) });
+          });
+          if (updated) goal = updated;
+          if (localPre) { this.cancelTimers(agentId); return; }
+        } else if (goal.remoteWait && goal.remoteWait.unconfirmed === true) {
+          // 观测等待时主机目录不可用、没有记录到主机：主机目录恢复可用前继续等待。
+          const hostsApi = this.api().hosts;
+          let listed = false;
+          if (hostsApi?.list) {
+            try { await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS); listed = true; } catch { listed = false; }
+          }
+          if (!listed) {
+            this.cancelTimers(agentId);
+            this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
+            return;
+          }
+          const updated = await this.patchGoal(agentId, (fresh, at) => stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) }));
+          if (updated) goal = updated;
+          if (localPre) { this.cancelTimers(agentId); return; }
+        } else {
+          if (localPre && goal.waitingLocal !== true) {
+            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, waitingLocal: true }));
+            if (updated) goal = updated;
+          } else if (!localPre && goal.waitingLocal === true) {
+            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, waitingLocal: undefined }) : null);
+            if (updated) goal = updated;
+          }
+        }
+      }
     }
 
-    // 上一回合用户手动 Stop（任何 canceled）→ user_stopped，不自动恢复。
-    if (trigger.kind === "turn.after" && trigger.outcome.kind === "canceled") {
-      this.cancelTimers(agentId);
-      this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-      await this.writeLoop(agentId, { state: "stalled", reason: "user_stopped", since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: trigger.turnId });
-      return;
-    }
+    live = this.liveOf(snap);
+    let decision: GoalDecision = decide({ doc: goal, live }, now, this.windowMs);
 
-    // 上一回合 failed → turn_failed 有界重试。
-    if (trigger.kind === "turn.after" && trigger.outcome.kind === "failed") {
-      await this.stallAndRetry(agentId, goal, "turn_failed");
-      return;
+    // 4) 由事实派生的受阻（崩溃前未落盘/切号期间暂缓/续跑未生效）补写为阻碍事实，保持重启后仍等用户。
+    if (!goal.obstruction && decision.state === "blocked" && (decision.reason === "relay_missed" || decision.reason === "send_failed" || decision.reason === "turn_failed")) {
+      const updated = await this.writeObstruction(agentId, { reason: decision.reason, since: now });
+      if (updated) goal = updated;
+      decision = decide({ doc: goal, live }, now, this.windowMs);
     }
+    if (decision.reason === "relay_missed" && decision.state === "blocked") this.confirmPending.delete(agentId);
 
-    // 续跑次数达到上限 → max_continuations，只能手动恢复。
-    if (goal.continuationCount >= goal.maxContinuations) {
-      this.cancelTimers(agentId);
-      this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-      await this.writeLoop(agentId, { state: "stalled", reason: "max_continuations", since: now, attempts: goal.loop?.attempts ?? 0, lastTurnId: goal.loop?.lastTurnId ?? null });
-      return;
-    }
-
-    // 接力确认窗口到期：仍 resuming 且 since 未变 → relay_missed 有界重试。
-    if (trigger.kind === "confirm") {
-      this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-      if (goal.loop?.state === "resuming" && goal.loop.since === trigger.since) {
-        await this.stallAndRetry(agentId, goal, "relay_missed");
+    // 5) 已发出的续跑意图等待回合开始：确保确认窗口定时器在位（重启后也能收尾，不重发）。
+    if (decision.state === "resuming" && decision.action === "none" && decision.recheckAt !== null) {
+      if (!this.confirmPending.has(agentId)) {
+        this.confirmPending.add(agentId);
+        this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: now })); }, Math.max(0, decision.recheckAt - now));
       }
       return;
     }
 
-    // 停止原因阻断自动恢复（user_stopped / max_continuations）：仅 resume / open.before / 新完成回合可覆盖。
-    const blocked = goal.loop?.state === "stalled" && (goal.loop.reason === "user_stopped" || goal.loop.reason === "max_continuations");
-    const allowOverride = trigger.kind === "resume" || trigger.kind === "open.before"
-      || (trigger.kind === "turn.after" && trigger.outcome.kind === "completed");
-    if (blocked && !allowOverride) return;
-
-    // turnId 防重：同一回合绝不续跑两次。
-    if (trigger.kind === "turn.after" && trigger.turnId !== null && goal.lastContinuedTurnId === trigger.turnId) return;
-
-    // 已发送续跑正在等待确认：非恢复触发（startup/agent-update 等）不重复发送，等窗口结果。
-    const isRecoveryTrigger = trigger.kind === "retry" || trigger.kind === "resume" || trigger.kind === "open.before" || trigger.kind === "switch-settled";
-    const isNewCompletedTurn = trigger.kind === "turn.after" && trigger.outcome.kind === "completed";
-    if (this.confirmPending.has(agentId) && !isRecoveryTrigger) {
-      // 扫描已续跑同一空闲：紧随的 turn.after（同一回合）不重复发送；接力/回合续跑后的新回合不受此限。
-      if (!isNewCompletedTurn || this.confirmIdleScan.has(agentId)) return;
-    }
-
-    // 其余空闲情况 → resuming，发送续跑消息。
+    if (decision.state !== "resuming" || decision.action !== "continue") return;
     await this.sendContinuation(agentId, goal, snap, trigger);
   }
 
-  /** 是否存在活跃子会话或后台工作（保守判定：读不全/读失败一律视为有，绝不催促）。 */
-  private async hasActiveWork(agentId: string, snapshot: GoalAgentSnapshot): Promise<boolean> {
-    if ((snapshot.waitingOn ?? 0) > 0 || (snapshot.localWaitingOn ?? 0) > 0) return true;
-    if ((snapshot.backgroundWork?.count ?? 0) > 0) return true;
+  private async withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+    let handle: number | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<T>((_, reject) => {
+          handle = this.clock.setTimer(() => reject(new Error("remote query timeout")), ms);
+        }),
+      ]);
+    } finally {
+      if (handle !== undefined) this.clock.clearTimer(handle);
+    }
+  }
+
+  private async hasLocalChildren(agentId: string): Promise<boolean> {
     try {
       const result = await this.api().agents.list({
         filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
@@ -1273,37 +1514,95 @@ export class GoalEngine {
       if (result.pageInfo.hasMore) return true;
       return result.entries.some(({ agent }) => agent.status === "running" || agent.status === "initializing");
     } catch {
-      return true;
+      return true; // 读不全/读失败：不确定就不动。
     }
   }
 
-  /** 写 stalled 并按退避安排有界重试（重试用尽则停下）。 */
-  private async stallAndRetry(agentId: string, goal: GoalDoc, reason: GoalStopReason): Promise<void> {
-    const attempts = goal.loop?.attempts ?? 0;
-    const now = this.clock.now();
-    this.confirmPending.delete(agentId);
-    this.confirmIdleScan.delete(agentId);
-    // R1-C：writeLoop 被停机终态/已关闭拦截（返回 false）时立即 return，绝不挂重试定时器。
-    const wrote = await this.writeLoop(agentId, { state: "stalled", reason, since: now, attempts, lastTurnId: goal.loop?.lastTurnId ?? null });
-    if (!wrote) return;
-    if (!RETRYABLE_REASONS.has(reason) || attempts >= this.maxRetries) return;
-    const delay = this.backoffMs[Math.min(attempts, this.backoffMs.length - 1)] ?? 30_000;
-    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "retry" })); }, delay);
+  private async recordAuthoritativeRemoteHosts(agentId: string, goal: GoalDoc): Promise<GoalRemoteWait | undefined> {
+    const hostsApi = this.api().hosts;
+    const prev = goal.remoteWait;
+    // 旧宿主/替身未提供 hosts 接口：不做跨主机持久等待（真实 Paseo 0.22.2 始终提供）。
+    if (!hostsApi?.list) return undefined;
+    let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
+    try {
+      directory = await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    } catch {
+      return { ...(prev ?? { hosts: [] }), unconfirmed: true, offline: undefined, childrenUnknown: undefined };
+    }
+    const selfId = directory.self?.serverId;
+    const byId = new Map<string, GoalRemoteWaitHost>((prev?.hosts ?? []).map(h => [h.serverId, { ...h }]));
+    for (const row of directory.hosts ?? []) {
+      if (!row?.serverId || row.serverId === selfId) continue;
+      if (row.status !== "online" || !row.connectedAt) continue;
+      byId.set(row.serverId, { serverId: row.serverId, label: row.label ?? byId.get(row.serverId)?.label ?? null, connectedAt: row.connectedAt });
+    }
+    const rw: GoalRemoteWait = { hosts: [...byId.values()] };
+    if (prev?.since !== undefined) rw.since = prev.since;
+    return rw;
   }
 
-  /** 发送续跑消息（唯一 messageId）：写 resuming、原子计数、安排确认窗口；失败转 send_failed。 */
+  private async evaluateRemoteWait(agentId: string, rw: GoalRemoteWait, now: number): Promise<{ rw: GoalRemoteWait; resolved: boolean }> {
+    const hostsApi = this.api().hosts;
+    if (!hostsApi?.list) return { rw: { ...rw, unconfirmed: true, offline: undefined, childrenUnknown: undefined }, resolved: false };
+    let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
+    try {
+      directory = await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    } catch {
+      return { rw: { ...rw, unconfirmed: true, offline: undefined, childrenUnknown: undefined }, resolved: false };
+    }
+    const byId = new Map((directory.hosts ?? []).map(row => [row.serverId, row]));
+    const next: GoalRemoteWait = { hosts: rw.hosts.map(h => ({ ...h })) };
+    if (rw.since !== undefined) next.since = rw.since;
+    let stableUntil = rw.stableUntil;
+    const offline: string[] = [];
+    for (const rec of next.hosts) {
+      const row = byId.get(rec.serverId);
+      if (!row || row.status !== "online" || !row.connectedAt) {
+        offline.push(rec.label?.trim() || rec.serverId);
+        continue;
+      }
+      if (rec.connectedAt !== row.connectedAt) {
+        // 记录了新的上线时刻（重连）：重新计算订阅恢复稳定期。
+        rec.connectedAt = row.connectedAt;
+        rec.label = row.label ?? rec.label;
+        const at = Date.parse(row.connectedAt);
+        stableUntil = (Number.isFinite(at) ? at : now) + GOAL_REMOTE_RECONNECT_STABLE_MS;
+      }
+      if (row.label !== undefined && row.label !== null) rec.label = row.label;
+    }
+    if (offline.length > 0) {
+      return { rw: { ...next, offline, unconfirmed: undefined, childrenUnknown: undefined }, resolved: false };
+    }
+    if (stableUntil !== undefined && now < stableUntil) {
+      return { rw: { ...next, stableUntil }, resolved: false };
+    }
+    // 稳定期已过（或同连接）：逐台探测记录主机上属于本会话且仍在运行的子会话。
+    let anyRunning = false;
+    let probeFailed = false;
+    for (const rec of next.hosts) {
+      if (!hostsApi.client) { probeFailed = true; break; }
+      let client: GoalHostClient | undefined;
+      try {
+        client = await this.withTimeout(hostsApi.client(rec.serverId), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+        const result = await this.withTimeout(client.agents.list({
+          filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
+          page: { limit: 200 },
+        }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+        if (result?.pageInfo?.hasMore) anyRunning = true;
+        if ((result?.entries ?? []).some(({ agent }) => agent.status === "running" || agent.status === "initializing")) anyRunning = true;
+      } catch {
+        probeFailed = true;
+      } finally {
+        if (client?.dispose) { try { await client.dispose(); } catch { /* 释放失败不影响判定 */ } }
+      }
+    }
+    if (probeFailed) return { rw: { ...next, childrenUnknown: true }, resolved: false };
+    if (anyRunning) return { rw: next, resolved: false };
+    return { rw: next, resolved: true };
+  }
+
   private async sendContinuation(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot, trigger: GoalReconcileTrigger): Promise<void> {
-    const recovering = goal.loop?.state === "stalled" && goal.loop.reason !== null && RETRYABLE_REASONS.has(goal.loop.reason);
-    const attempts = goal.loop?.attempts ?? 0;
-    if (recovering && attempts >= this.maxRetries) return;
-    const nextAttempts = recovering ? attempts + 1 : 0;
     const isRelay = trigger.kind === "open.before";
-    // SW-R46-01：与 reconcileNow 阻断判定同口径的显式合法恢复（resume/open.before/新完成回合）才可覆盖 blocked 终态；user_paused 仅 resume 经自身事务清除。
-    const allowOverride = trigger.kind === "resume" || trigger.kind === "open.before"
-      || (trigger.kind === "turn.after" && trigger.outcome.kind === "completed");
-    const turnId = trigger.kind === "turn.after" ? trigger.turnId : null;
-    // 派单 77（R24）：回合续跑附带精简未闭需求索引（接力消息保持原契约不变）。
-    // 回调读取失败安全降级为无索引，绝不阻断续跑；接线方已打脱敏 warning，此处双保险。
     let openRequirements: string | undefined;
     if (!isRelay && this.options.getOpenRequirements) {
       try {
@@ -1312,110 +1611,119 @@ export class GoalEngine {
         this.fail("未闭需求索引读取", error);
       }
     }
+    const lastTurn = goal.lastTurn;
+    const turnId = lastTurn?.turnId ?? null;
+    const key = turnKeyOf(lastTurn);
+    const now = this.clock.now();
     const text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
     const action = isRelay ? "goal-relay" : "goal-continue";
-    // 派单 73-A：定长唯一续跑 ref——真实 ACP/DSH 会把上一条消息的 messageId 包装为下一轮
-    // turnId（acp:<messageId>），直接拼接原始 turnId 会逐轮递归嵌套膨胀；改为
-    // revision+续跑序号+turnId sha256 前 8 位十六进制短哈希（turnId 为空则不带哈希段）。
     const continuationRef = `r${goal.revision}-c${goal.continuationCount + 1}`;
     const ref = isRelay
       ? String(goal.revision)
       : turnId
         ? `${continuationRef}-${createHash("sha256").update(turnId).digest("hex").slice(0, 8)}`
         : continuationRef;
-    const now = this.clock.now();
-    // R1-A：新鲜读守卫（!active/turnId 防重/达上限/停机终态）与写 resuming 合并同一事务（零间隙），
-    // 未获准写入立即 return 不调用 sendGoal，消除「守卫后/写前」双事务 TOCTOU。
-    let sendAuthorized = false;
+
+    // 发送前重新取一次实时事实再判定（约束 7.3）；结果有变就放弃发送。
+    const freshSnapshot = await this.api().agents.ref(agentId).refresh();
+    const freshSnap = freshSnapshot?.agent;
+    if (!freshSnap) return;
+    const freshDoc = parseGoalDoc(freshSnap.metadata, agentId);
+    if (!goalVisible(freshDoc)) return;
+    const pre = decide({ doc: freshDoc, live: this.liveOf(freshSnap) }, this.clock.now(), this.windowMs);
+    if (pre.state !== "resuming" || pre.action !== "continue") return;
+
+    // 约束 7.2：发送前先写入以 turnId 为准的幂等键与续跑意图（同一事务）。
+    let authorized = false;
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
-      if (!fresh || !fresh.active) return;
-      if (turnId !== null && fresh.lastContinuedTurnId === turnId) return;
+      if (!fresh || !goalVisible(fresh)) return;
+      if (fresh.paused === true || fresh.obstruction !== undefined) return;
+      const resumeOverride = fresh.resumeRequestedAt !== undefined;
+      if (!resumeOverride) {
+        if (fresh.continuationIntent !== undefined) return;
+        if ((fresh.continuedTurnIds ?? []).includes(key) || (fresh.lastContinuedTurnId !== null && fresh.lastContinuedTurnId === turnId && turnId !== null)) return;
+      }
       if (fresh.continuationCount >= fresh.maxContinuations) return;
-      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) return;
-      await tx.write({
-        [GOAL_METADATA_KEY]: {
-          ...fresh,
-          updatedAt: this.clock.now(),
-          loop: { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? fresh.loop?.lastTurnId ?? null },
-        },
-      });
-      sendAuthorized = true;
+      const intent: GoalContinuationIntent = { key, turnId, at: now };
+      const continued = [...(fresh.continuedTurnIds ?? [])];
+      if (!continued.includes(key)) continued.push(key);
+      const next: GoalDoc = {
+        ...fresh,
+        updatedAt: this.clock.now(),
+        loop: undefined,
+        lastContinuedTurnId: turnId,
+        continuedTurnIds: continued.slice(-64),
+        continuationIntent: intent,
+        resumeRequestedAt: undefined,
+        autoTurn: undefined,
+        awaitingAutoTurn: undefined,
+      };
+      await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
+      authorized = true;
     });
-    if (!sendAuthorized) return;
-    // R1-A：发送前终检——合并事务提交后到 sendGoal 之间落盘的停机态/已关闭/达上限/同回合防重一律中止。
-    let preSendAborted = false;
-    await this.options.tx.run(agentId, async tx => {
-      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
-      if (!fresh || !fresh.active) { preSendAborted = true; return; }
-      if (turnId !== null && fresh.lastContinuedTurnId === turnId) { preSendAborted = true; return; }
-      if (fresh.continuationCount >= fresh.maxContinuations) { preSendAborted = true; return; }
-      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) { preSendAborted = true; return; }
-    });
-    if (preSendAborted) return;
+    if (!authorized) return;
+
+    const sentAt = this.clock.now();
     try {
       await this.sendGoal(agentId, text, action, ref);
     } catch (error) {
       this.fail("续跑发送", error);
-      await this.stallAndRetry(agentId, { ...goal, loop: { state: "stalled", reason: "send_failed", since: now, attempts: nextAttempts, lastTurnId: turnId } }, "send_failed");
+      // 发送失败：不消耗次数、不重发、不重试；转为受阻 send_failed（若期间被用户暂停则保留暂停）。
+      await this.patchGoal(agentId, (fresh, at) => {
+        if (fresh.paused === true) return null;
+        if (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason)) return null;
+        const detail = truncated(sanitizeText(error), 300);
+        return stripUndefinedDeep({
+          ...fresh,
+          updatedAt: at,
+          loop: undefined,
+          obstruction: { reason: "send_failed", since: at, ...(detail ? { detail } : {}) },
+          continuationIntent: undefined,
+          awaitingAutoTurn: undefined,
+          autoTurn: undefined,
+          resumeRequestedAt: undefined,
+        } as GoalDoc);
+      });
+      this.cancelTimers(agentId);
+      this.confirmPending.delete(agentId);
       return;
     }
-    // R1-B：后置增量仅在真正提交写入时才设置 confirmPending/注册 confirm 定时器，停机/已关闭绝不泄漏。
-    let postSendCommitted = false;
+
+    // 发送已受理：原子递增连续自动续跑次数并写入 sentAt，进入确认窗口（等回合开始；超时只转受阻，不重发）。
+    let postCommitted = false;
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
-      if (!fresh || !fresh.active) return;
-      if (turnId !== null && fresh.lastContinuedTurnId === turnId) return;
-      if (fresh.continuationCount >= fresh.maxContinuations) return;
-      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) return;
-      await tx.write({
-        [GOAL_METADATA_KEY]: {
-          ...fresh,
-          continuationCount: fresh.continuationCount + 1,
-          lastContinuedTurnId: turnId ?? fresh.lastContinuedTurnId,
-          lastActiveProvider: snap.provider,
-          lastActiveModel: snap.model,
-          nativeGoalProvider: null,
-          updatedAt: this.clock.now(),
-          loop: { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? fresh.loop?.lastTurnId ?? null },
-        },
-      });
-      postSendCommitted = true;
+      if (!fresh || !goalVisible(fresh)) return;
+      if (fresh.paused === true || fresh.obstruction !== undefined) return;
+      if (fresh.continuationIntent === undefined || fresh.continuationIntent.key !== key) return;
+      const committedIntent: GoalContinuationIntent = { ...fresh.continuationIntent, sentAt };
+      const next: GoalDoc = {
+        ...fresh,
+        updatedAt: this.clock.now(),
+        loop: undefined,
+        continuationCount: fresh.continuationCount + 1,
+        continuationIntent: committedIntent,
+        awaitingAutoTurn: true,
+        autoTurn: undefined,
+        nativeGoalProvider: null,
+        lastActiveProvider: freshSnap.provider,
+        lastActiveModel: freshSnap.model,
+      };
+      await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
+      postCommitted = true;
     });
-    if (!postSendCommitted) return;
-    // 确认窗口：窗口内无回合开始转 relay_missed。
+    if (!postCommitted) return;
     this.confirmPending.add(agentId);
-    if (trigger.kind === "startup" || trigger.kind === "agent-update") this.confirmIdleScan.add(agentId);
-    else this.confirmIdleScan.delete(agentId);
-    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: now })); }, this.windowMs);
+    this.cancelTimers(agentId);
+    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: sentAt })); }, this.windowMs);
   }
 
-  /** 幂等写 loop：状态/原因/计数/回合未变则不写（避免 agent_update 反馈循环）。 */
-  /** R1-B/C：返回是否实际写入或幂等已一致；被 !active/停机终态守卫拦截返回 false（调用方据此不挂定时器）。 */
-  private async writeLoop(agentId: string, loop: GoalLoop, stopOverride?: { blocked?: boolean }): Promise<boolean> {
-    return await this.options.tx.run(agentId, async tx => {
-      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
-      if (!fresh || !fresh.active) return false;
-      // SW-R46-01：新鲜读复查停机终态——正常在途 reconcile 绝不覆写 user_paused/user_stopped/max_continuations；
-      // 仅显式合法恢复（stopOverride.blocked）可覆盖 blocked，user_paused 只由 resume 自身事务清除。
-      if (isTerminalStopLoop(fresh.loop)) {
-        const sameStop = loop.state === "stalled" && loop.reason === fresh.loop!.reason;
-        if (!sameStop && !(fresh.loop!.reason !== "user_paused" && stopOverride?.blocked === true)) return false;
-      }
-      const prev = fresh.loop;
-      if (prev && prev.state === loop.state && prev.reason === loop.reason && prev.attempts === loop.attempts && prev.lastTurnId === loop.lastTurnId) return true;
-      await tx.write({ [GOAL_METADATA_KEY]: { ...fresh, loop, updatedAt: this.clock.now() } });
-      return true;
-    });
-  }
-
-  /** 取消全部定时器与在途标志，解除观察，等待后台 Promise 落定。 */
   async dispose(): Promise<void> {
     this.disposed = true;
     for (const set of this.timers.values()) for (const handle of set) this.clock.clearTimer(handle);
     this.timers.clear();
     this.confirmPending.clear();
-    this.confirmIdleScan.clear();
     this.switchGuard?.dispose();
     this.observationUnsub?.();
     this.observationUnsub = null;

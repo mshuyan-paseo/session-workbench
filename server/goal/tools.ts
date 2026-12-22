@@ -34,7 +34,15 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
           const payload = { ok: false, reason: verdict.reason };
           return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
         }
-        const payload = { ok: true, revision: verdict.goal.revision, message: "目标已更新" };
+        const restored = verdict.restored === true;
+        const userRequested = verdict.userRequested === true;
+        // 派单 143-B（R55）：明确告知是否恢复了循环并清零续跑次数；自主续跑触发的更新不恢复不清零。
+        const message = restored
+          ? "目标已更新；已按你的明确要求恢复目标循环并清零续跑次数"
+          : userRequested
+            ? "目标已更新；已按你的明确要求清零续跑计数并重新判定目标循环"
+            : "目标已更新（本次不是用户在真实消息中要求继续，未恢复停止原因、未清零计数）";
+        const payload = { ok: true, revision: verdict.goal.revision, restored, message };
         return { text: JSON.stringify(payload), structuredContent: payload };
       } catch (error) {
         const payload = { ok: false, error: sanitizeText(error) };
