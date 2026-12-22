@@ -1,9 +1,11 @@
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdir } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+import { sanitizeError } from '../shared/sanitize.ts';
 // 派单 135-B R1：真实主题 + WCAG 可读性自动断言（正文 ≥4.5:1、次要 ≥3:1，浅/深都跑）。
 import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
 
@@ -1494,7 +1496,8 @@ try {
   });
   await rpcSheet.page.close();
   // ---- 派单 135-B R1：移动端既有界面真实主题可读性自动断言（浅/深）+ 截图 ----
-  const r1EvidenceDir = process.env.R1_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', 'artifacts', 'choice-card-135', 'evidence-r1', 'dev');
+  // SW-R46-03：默认证据收回系统临时目录，绝不默认写入/覆写仓外战役证据；仅显式传 R1_EVIDENCE_DIR 才写指定路径。
+  const r1EvidenceDir = process.env.R1_EVIDENCE_DIR?.trim() || join(tmpdir(), 'session-workbench-r1-evidence');
   await mkdir(r1EvidenceDir, { recursive: true });
   const readableSheet = await openPage('?workbench=goal');
   await readableSheet.page.evaluate(() => window.nativeSeedGoal('a1', '### 目标\n- 完成多选卡片可读性根治\n- 真实主题令牌'));
@@ -1515,4 +1518,38 @@ try {
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);
   throw error;
-} finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+} finally {
+  // SW-R46-05（移植 browser.mjs SW-01，派单 134-C）：有界、故障隔离收尾。close 瞬时竞态绝不把主结果
+  // 翻成非确定退出码，也绝不吞掉主流程自身失败（上方 catch 原样重抛；本 finally 永不抛出）。
+  const teardownNotes = [];
+  const closeWithTimeout = async (label, fn, { ms = 5000, onTimeout } = {}) => {
+    let timer;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(new Error(`${label} timed out after ${ms}ms`)); }, ms); }),
+      ]);
+    } catch (err) {
+      if (timedOut && onTimeout) { try { onTimeout(); } catch { /* best-effort */ } }
+      const detail = String(err instanceof Error ? err.message : err).split(homedir()).join('~');
+      teardownNotes.push(`${label}: ${sanitizeError(detail)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const killBrowser = () => browser.process()?.kill('SIGKILL');
+  await closeWithTimeout('browser.close', async () => {
+    try {
+      await browser.close();
+    } catch (err) {
+      try { killBrowser(); } catch { /* 进程可能已退出 */ }
+      throw err;
+    }
+  }, { onTimeout: killBrowser });
+  server.closeAllConnections?.();
+  await closeWithTimeout('server.close', () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  if (teardownNotes.length > 0) {
+    console.warn(`native React lifecycle teardown diagnostics (main result unaffected): ${teardownNotes.join(' | ').slice(0, 300)}`);
+  }
+}

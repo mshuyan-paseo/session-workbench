@@ -82,20 +82,25 @@ export function scanReadability({ mutedRgb, roots }) {
   const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); const hi = Math.max(l1, l2), lo = Math.min(l1, l2); return (hi + 0.05) / (lo + 0.05); };
   const over = (fg, bg) => { const a = fg[3]; return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1]; };
   const sameRgb = (a, b) => Math.round(a[0]) === Math.round(b[0]) && Math.round(a[1]) === Math.round(b[1]) && Math.round(a[2]) === Math.round(b[2]);
-  // 最近不透明背景：从元素自身背景向上累加复合，直到不透明层。
+  // SW-R46-07：沿祖先链收集半透明层，直至不透明层或文档根主题底色，再自远及近完整 alpha 合成。
+  // 旧实现首个半透明层直接 over(bg,白) 即返回（硬编码白底假定），叠非白祖先会误算背景色。
   const effectiveBg = (el) => {
-    let acc = null;
+    const layers = [];
+    let base = null;
     let node = el;
     while (node && node !== document.documentElement) {
       const bg = parse(getComputedStyle(node).backgroundColor);
       if (bg && bg[3] > 0) {
-        acc = acc ? over(acc, bg) : (bg[3] >= 1 ? bg : over(bg, [255, 255, 255, 1]));
-        if (acc[3] >= 1) return acc;
+        if (bg[3] >= 1) { base = bg; break; }
+        layers.push(bg);
       }
       node = node.parentElement;
     }
-    const rootBg = parse(getComputedStyle(document.documentElement).backgroundColor) || [255, 255, 255, 1];
-    return acc ? over(acc, rootBg) : rootBg;
+    if (!base) base = parse(getComputedStyle(document.documentElement).backgroundColor) || [255, 255, 255, 1];
+    if (base[3] < 1) base = over(base, [255, 255, 255, 1]);
+    let acc = base;
+    for (let i = layers.length - 1; i >= 0; i--) acc = over(layers[i], acc);
+    return acc;
   };
   const visible = (el) => {
     const cs = getComputedStyle(el);

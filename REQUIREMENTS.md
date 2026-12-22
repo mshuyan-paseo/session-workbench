@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-22`（派单 134-C：SW-01 browser E2E 收尾健壮性；前次：派单 120-B）
+- 最后更新：`2026-12-22`（派单 137-B：R46 集中根治 SW-R46-01~07 + C1 底线 >=0.22.2；前次：派单 134-C）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -242,7 +242,9 @@
   1. 真实 Chromium E2E（verify:ui test:browser）覆盖选区建批注、汇总附件内容与顺序、编辑/删除、发送后清理、双主机隔离、锚点退化诊断、失败提示。
   2. 围栏结构单测覆盖反引号碰撞、大小写结束标签、伪造标题、多行问题围栏 opener 中和。
   3. 派单 100-C SW-2（audit-98-g2 可选优化）：`renderMarks` 每帧每 pane 只构建一次 `messageId→元素` 索引（O(消息数)），批注循环改 O(1) 查表，消除原 O(批注数×消息数) 逐条全量过滤；锚点/rowId/排除列表语义与唯一命中判定不变，既有浏览器 E2E 回归全绿。
-  4. 派单 134-C SW-01（测试资产健壮性，非生产缺陷，不适用生产红基线）：browser E2E 收尾有界且故障隔离——`browser.close()` 与 `server.closeAllConnections?.()`+`server.close()` 各带 5s 有限超时与 try/catch（close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长），收尾瞬时竞态绝不把 `55/55 PASS` 主结果翻成非确定退出码，也绝不吞掉主流程自身抛出的失败（catch 原样重抛、finally 永不抛出）。验收：连续 3 次 `node tests/browser.mjs` 均 `55/55 PASS` 且 `exit=0`。
+  4. 派单 134-C SW-01（测试资产健壮性，非生产缺陷，不适用生产红基线）：browser E2E 收尾有界且故障隔离——`browser.close()` 与 `server.closeAllConnections?.()`+`server.close()` 各带 5s 有限超时与 try/catch（close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长），收尾瞬时竞态绝不把主结果（现 `57/57 PASS`）翻成非确定退出码，也绝不吞掉主流程自身抛出的失败（catch 原样重抛、finally 永不抛出）。验收：连续 3 次 `node tests/browser.mjs` 均 `57/57 PASS` 且 `exit=0`（135-B/137-B 后计数）。
+  5. 派单 135-B R1（WCAG 可读性验收）：真实 Paseo 0.22.2 浅/深主题令牌下，对既有界面每个可见文字节点按 WCAG 算对比度（正文 ≥4.5:1、次要 foregroundMuted ≥3:1），浅/深两套都跑、阈值不得调低；browser 与 native-ui 双端真实无头浏览器/原生生命周期断言零违规。
+  6. 派单 137-B（SW-R46-03/05/06/07，测试资产健壮性+探针加固）：默认证据目录收回 `tmpdir()`（仅显式 `R1_EVIDENCE_DIR` 写指定路径，绝不默认覆写仓外战役证据）；native-ui 收尾移植 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）；browser catch 诊断 `page.evaluate` 独立 try/catch（页面已死不覆盖原始主错误）；`tests/host-theme.mjs` effectiveBg 沿祖先链完整 alpha 合成至不透明层/文档根主题底色（消除白底假定，半透明叠深色底单测先红后绿）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/browser.mjs` :: `selection context menu creates the aggregate attachment`
@@ -250,6 +252,11 @@
   - `tests/annotations/model.test.ts` :: `a quote containing a triple-backtick fence`
   - `tests/annotations/model.test.ts` :: `closing tags in the quote are neutralised`
   - `tests/annotations/attachment-sync.test.ts` :: `expectedItem is null without drafts`
+  - `tests/shared/host-theme.test.ts` :: `SW-R46-07: 浅文字+半透明深色层+深色不透明祖先 → 完整合成深色底，零误报`
+  - `tests/shared/host-theme.test.ts` :: `SW-R46-07: 多层半透明迭代合成至不透明深色祖先，零误报`
+  - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-03: 默认证据目录收回 tmpdir，绝不默认覆写仓外 choice-card-135`
+  - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05: native-ui 收尾移植 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
+  - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-06: browser catch 诊断 page.evaluate 包 try/catch，页面已死不覆盖原始主错误`
 
 ### REQ-10：手机端聊天批注与降级（继承 chat-annotations）
 - 状态：`active`
@@ -342,6 +349,7 @@
   - `tests/browser.mjs` :: `派单106-A G11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢`
   - `tests/browser.mjs` :: `a failed host write shows the error and leaves the stored drafts unchanged`
   - `tests/browser.mjs` :: `CA-B1: a failed copy rides the official useToast bridge, never a self-drawn toast`
+  - `tests/shared/sanitize.test.ts` :: `SW-R46-04: JSON 引号键短秘密脱敏（保留 JSON 形态，与母版 S9 同口径）`
 
 ### REQ-16：进程安全与生命周期
 - 状态：`active`
@@ -375,6 +383,7 @@
   5. 切会话（§3.4）：胶囊与面板严格绑定当前 agentId（useGoalView/useGoalRuntime 按 agentId 键控、GoalPanel key={agentId}），切会话不残留上一会话状态/编辑态，有结构测试锁定。
   6. 返工 1（派单 58-rework-1，客户端显示层 4 处失真，服务端不动）：① deriveGoalRuntime 返回 `recheckAt`（resuming 时 loop.since+windowMs，否则 null），useGoalRuntime 据此设定时器到点强制重渲染、依赖变化/卸载清理，接力窗口到期不再停留「接力中」；② live store 改标准外部 store（subscribe(listener)+getSnapshot(agentId)，同 agentId 值未变返回同一引用、仅值真正变化通知），客户端经 useSyncExternalStore 读取，不再借碰巧的 useAgent 重渲染；③ 等待字段未知≠0（见场景 2），补表驱动用例；④ canceled 原因码保持 user_stopped（兼容已持久化文档）、恢复语义不变，仅显示文案改为「回合被中止（手动停止或切换导致）；会话重开后会自动恢复，也可以点恢复」，面板同步，不再写死「你手动停止了会话」。
   7. 派单 74 手动暂停态：`goalStopReasonSchema` 新增 `user_paused`（`goalLoopStateSchema` 4 态不变、`version: 1` 不变，旧文档 100% 兼容；与 `paseo-island-reporter` 的 `loop.state === "stalled"` 判定天然兼容，暂停态绝不误占灵动岛）。`deriveGoalRuntime` 在可见性/实时快照检查之后最先判断 `user_paused`——即使点暂停时当前回合还在收尾（实时 running/排队/等待/error/closed）也返回 `{ state: "paused", reason: "user_paused", recheckAt: null }`，胶囊「目标 · 已暂停 · 摘要」、面板橙色状态 + 「继续」按钮。暂停期间 reconcile 铁壁守卫：除显式 `resume` 外任何触发源（turn.before / turn.after 任何 outcome / agent-update / open.before / startupScan / retry / confirm）绝不覆写 `user_paused`、绝不自动续跑；`onOpenBefore` 暂停保护：切 Provider 或重开不写 `loop.resuming`、不排接力定时器（仍注入 4 工具以便点「继续」后立即可用），异步接力落盘前再守一道新鲜读暂停检查。只有显式 resume（面板 RPC 或 /goal resume CLI 兜底）解除暂停并立即续跑。
+  8. 派单 137-B SW-R46-01（必修·异步窗竞态根治）：`writeLoop` 与续跑增量 tx 新鲜读除复查 `!fresh || !fresh.active` 外复查停机终态（`user_paused/user_stopped/max_continuations`），正常在途 reconcile 绝不覆写；`sendGoal` 前新鲜读守卫中止已落盘的停机态/已关闭/同回合防重。`hasActiveWork`/`getOpenRequirements` 异步窗内注入真实 pause/Stop/达上限最坏时序对抗回归先红后绿；显式 resume 与 open.before 切号恢复（对 blocked 的 allowOverride）不受破坏，`user_paused` 仅 resume 经自身事务清除。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/runtime.test.ts` :: `deriveGoalRuntime 红色：持久化 running、实时空闲且超窗`
@@ -424,6 +433,12 @@
   - `tests/goal/pause.test.ts` :: `仅显式 resume 解除暂停并立即续跑（面板 RPC 与 /goal resume CLI 同语义）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单74：running 显示暂停并调用 pause`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单74：goalPillLabel paused 态含已暂停`
+  - `tests/goal/pause-race.test.ts` :: `R46-01: hasActiveWork 异步窗内真实 pause 不被覆写、零续跑、计数不变`
+  - `tests/goal/pause-race.test.ts` :: `R46-01: getOpenRequirements 异步窗内真实 pause 不被覆写、零续跑`
+  - `tests/goal/pause-race.test.ts` :: `R46-01: 异步窗内 user_stopped 落盘不被覆写、零续跑`
+  - `tests/goal/pause-race.test.ts` :: `R46-01: 异步窗内 max_continuations 落盘不被覆写、零续跑`
+  - `tests/goal/pause-race.test.ts` :: `R46-01: pause 落窗后显式 resume 仍解除并立即续跑（合法恢复不破坏)`
+  - `tests/goal/pause-race.test.ts` :: `R46-01: open.before 切号恢复对 user_stopped 仍可覆盖续跑（allowOverride 保留）`
 
 ### REQ-18：用户要求目标模式运营时 AI 可经确定性边界核实自启目标
 - 状态：`active`
@@ -640,6 +655,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 137-B，R46 集中根治，audit-136-z2 立项，基线 dev `14e2c72` / v0.2.1，仅推 dev 不发版）：① SW-R46-01 必修——`server/goal/engine.ts` `writeLoop`/续跑增量 tx 新鲜读复查停机终态（user_paused/user_stopped/max_continuations，正常在途 reconcile 绝不覆写；仅显式合法恢复可覆盖 blocked，user_paused 仅 resume 自身事务清除），`sendContinuation` 于 `sendGoal` 前增新鲜读守卫，根治 hasActiveWork/getOpenRequirements 异步窗竞态；新增 `tests/goal/pause-race.test.ts` 6 条最坏时序对抗（旧代码 5 红→绿）。② SW-R46-04——`shared/sanitize.ts` SECRET_KEY_VALUE 键侧容忍 JSON 闭引号、值侧接受带引号串（与母版 S9 同口径），sanitize.test.ts 增 JSON 引号键用例（红→绿）。③ SW-R46-07——`tests/host-theme.mjs` effectiveBg 沿祖先链完整 alpha 合成至不透明层/文档根主题底色；新增 `tests/shared/host-theme.test.ts` 真实浏览器 4 用例（旧 3 红→绿）。④ SW-R46-03/05/06——browser/native-ui 默认证据目录收回 tmpdir、native-ui 移植 SW-01 有界收尾、browser catch 诊断保护；新增 `tests/shared/test-asset-contract.test.ts` 契约锁（3 红→绿）。⑤ SW-R46-02——REQ-09 场景 4 计数 57/57 + 135-B WCAG 验收入档绑定、OVERVIEW/browser 注释同步、index.server.ts 陈旧 0.22.1 注释纠偏。⑥ C1——manifest `requirements.paseo` >=0.22.0→>=0.22.2（母版 137-M 已就绪，--apply 同步门禁）。REQ-09/15/17 绑定同步。红基线与全门禁证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
 - `2026-12-22`（派单 134-C，SW-01 可选优化，audit-133-g1 立项，基线 dev `24fc9b8a` / v0.2.1，仅推 dev 不发版）：`tests/browser.mjs` 收尾健壮化——finally 中裸 `await browser.close(); await server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程），失败仅记脱敏诊断（home 前缀→~ 归一后经统一 sanitizeError 漏斗），收尾瞬时竞态不再把 55/55 PASS 主结果翻成非确定 exit 1，也绝不吞掉主流程自身失败。属测试资产健壮性改动，不适用生产红基线；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。REQ-09 增补验收场景 4。生产代码零改动。
 
 - `2026-12-21`：派单 120-B（SW-01～SW-06 根治 + SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `ddc128c6` / v0.2.0，仅推 dev 不发版）：① SW-01：`server/goal/switch-guard.ts` watcher 追踪三态 `lastStatus` 并在 `switching ↔ quota_wait` 跃迁时立即回调 `onStatusChange`（保持 watcher 不取消）；`server/goal/engine.ts` `deferForSwitch` 接入 `switch-status` 重判。② SW-02：`onOpenBefore` 同步判定与异步 `tx.run` 统一豁免 `user_paused`/`user_stopped`/`max_continuations` 三种停机终态，守卫判定改用三态 `status()`，`quota_wait` 写入/保持 `stalled/quota_wait` 并持续 watch。③ SW-03：先修正 `tests/browser-host.jsx` 与 `tests/native-ui.mjs` 失真 `clearGoal` 替身（写入 `active:false/status:"deleted"/loop:undefined` 不删键），再于 `client/goal/goal-view.ts` 与 `client/goal/goal-panel.tsx` 统一按 `goalVisible` 归一，`server/goal/engine.ts` `control("update")` 拒绝非生效/已归档文档防止旧计数/旧来源复活；同步修订 G15/N18 断言并新增 G18/N21。④ SW-04：`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`，更新 `OVERVIEW.md:3`。⑤ SW-05：`closeVerified` 补齐 `this.switchGuard?.unwatchAgent(agentId)`。⑥ SW-06：`GoalEngine.startObservation` 与 `createGoalLiveStore.start` 在 `await agents.list` 返回后立即复查停机态并释放订阅句柄。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。

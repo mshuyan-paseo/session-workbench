@@ -1156,7 +1156,8 @@ export class GoalEngine {
       this.cancelTimers(agentId);
       this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
-      await this.writeLoop(agentId, { state: "running", reason: null, since: now, attempts: 0, lastTurnId: trigger.kind === "turn.before" ? trigger.turnId : (goal.loop?.lastTurnId ?? null) });
+      // SW-R46-01：实时 running 可覆盖 user_stopped/max_continuations（真实新回合权威），但 user_paused 铁壁绝不覆写。
+      await this.writeLoop(agentId, { state: "running", reason: null, since: now, attempts: 0, lastTurnId: trigger.kind === "turn.before" ? trigger.turnId : (goal.loop?.lastTurnId ?? null) }, { blocked: true });
       return;
     }
 
@@ -1295,6 +1296,9 @@ export class GoalEngine {
     if (recovering && attempts >= this.maxRetries) return;
     const nextAttempts = recovering ? attempts + 1 : 0;
     const isRelay = trigger.kind === "open.before";
+    // SW-R46-01：与 reconcileNow 阻断判定同口径的显式合法恢复（resume/open.before/新完成回合）才可覆盖 blocked 终态；user_paused 仅 resume 经自身事务清除。
+    const allowOverride = trigger.kind === "resume" || trigger.kind === "open.before"
+      || (trigger.kind === "turn.after" && trigger.outcome.kind === "completed");
     const turnId = trigger.kind === "turn.after" ? trigger.turnId : null;
     // 派单 77（R24）：回合续跑附带精简未闭需求索引（接力消息保持原契约不变）。
     // 回调读取失败安全降级为无索引，绝不阻断续跑；接线方已打脱敏 warning，此处双保险。
@@ -1318,8 +1322,17 @@ export class GoalEngine {
         ? `${continuationRef}-${createHash("sha256").update(turnId).digest("hex").slice(0, 8)}`
         : continuationRef;
     const now = this.clock.now();
+    // SW-R46-01：sendGoal 前新鲜读守卫——异步窗（hasActiveWork/getOpenRequirements）内落盘的停机态/已关闭/同回合防重一律中止，彻底消除照发续跑竞态。
+    let aborted = false;
+    await this.options.tx.run(agentId, async tx => {
+      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      if (!fresh || !fresh.active) { aborted = true; return; }
+      if (turnId !== null && fresh.lastContinuedTurnId === turnId) { aborted = true; return; }
+      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) { aborted = true; return; }
+    });
+    if (aborted) return;
     // 先写 resuming（胶囊接力中），再发送。
-    await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? goal.loop?.lastTurnId ?? null });
+    await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? goal.loop?.lastTurnId ?? null }, { blocked: allowOverride });
     try {
       await this.sendGoal(agentId, text, action, ref);
     } catch (error) {
@@ -1331,6 +1344,8 @@ export class GoalEngine {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!fresh || !fresh.active) return;
       if (turnId !== null && fresh.lastContinuedTurnId === turnId) return;
+      // SW-R46-01：增量 tx 新鲜读复查停机终态，暂停/停止/达上限绝不递增续跑计数。
+      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) return;
       await tx.write({
         [GOAL_METADATA_KEY]: {
           ...fresh,
@@ -1352,10 +1367,16 @@ export class GoalEngine {
   }
 
   /** 幂等写 loop：状态/原因/计数/回合未变则不写（避免 agent_update 反馈循环）。 */
-  private async writeLoop(agentId: string, loop: GoalLoop): Promise<void> {
+  private async writeLoop(agentId: string, loop: GoalLoop, stopOverride?: { blocked?: boolean }): Promise<void> {
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!fresh || !fresh.active) return;
+      // SW-R46-01：新鲜读复查停机终态——正常在途 reconcile 绝不覆写 user_paused/user_stopped/max_continuations；
+      // 仅显式合法恢复（stopOverride.blocked）可覆盖 blocked，user_paused 只由 resume 自身事务清除。
+      if (isTerminalStopLoop(fresh.loop)) {
+        const sameStop = loop.state === "stalled" && loop.reason === fresh.loop!.reason;
+        if (!sameStop && !(fresh.loop!.reason !== "user_paused" && stopOverride?.blocked === true)) return;
+      }
       const prev = fresh.loop;
       if (prev && prev.state === loop.state && prev.reason === loop.reason && prev.attempts === loop.attempts && prev.lastTurnId === loop.lastTurnId) return;
       await tx.write({ [GOAL_METADATA_KEY]: { ...fresh, loop, updatedAt: this.clock.now() } });

@@ -1272,7 +1272,8 @@ try {
   // ---- 派单 135-B R1：既有界面真实主题可读性自动断言（浅/深）+ 截图 ----
   // 旧 #444 替身文字色与背景同值，截图不可读（失真替身）。换真实 Paseo 0.22.2 令牌后，
   // 对每个可见文字节点按 WCAG 算对比度（正文 ≥4.5、次要 ≥3），浅/深两套都跑，阈值不得调低。
-  const r1EvidenceDir = process.env.R1_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', 'artifacts', 'choice-card-135', 'evidence-r1', 'dev');
+  // SW-R46-03：默认证据收回系统临时目录，绝不默认写入/覆写仓外战役证据；仅显式传 R1_EVIDENCE_DIR 才写指定路径。
+  const r1EvidenceDir = process.env.R1_EVIDENCE_DIR?.trim() || join(tmpdir(), 'session-workbench-r1-evidence');
   await mkdir(r1EvidenceDir, { recursive: true });
   await page.reload();
   await page.waitForSelector('[data-ca-scope]');
@@ -1301,11 +1302,16 @@ try {
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
 } catch (error) {
   console.error('Captured page errors:', errors);
-  console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), serverNotes: window.fixture?.serverNotes?.('a1'), clientLocalStorage: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
+  // SW-R46-06：诊断 evaluate 独立 try/catch——页面已死时诊断自身抛错绝不覆盖原始主错误（catch 原样重抛）。
+  try {
+    console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), serverNotes: window.fixture?.serverNotes?.('a1'), clientLocalStorage: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
+  } catch (diagError) {
+    console.warn('diagnostic evaluate failed (main error preserved):', sanitizeError(diagError));
+  }
   throw error;
 } finally {
   // SW-01（派单 134-C，audit-133-g1）：有界、故障隔离的收尾。browser/server close 的瞬时竞态
-  // 绝不把主结果（55/55 PASS）翻成非确定退出码，也绝不吞掉主流程自身抛出的失败（上方 catch
+  // 绝不把主结果（57/57 PASS）翻成非确定退出码，也绝不吞掉主流程自身抛出的失败（上方 catch
   // 原样重抛；本 finally 永不抛出）。每步 5s 有限超时 + try/catch，失败仅记脱敏诊断。
   const teardownNotes = [];
   const closeWithTimeout = async (label, fn, { ms = 5000, onTimeout } = {}) => {

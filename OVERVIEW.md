@@ -1,6 +1,6 @@
 # 会话工作台
 
-版本历史见文末「版本说明」，需要 Paseo 守护进程与客户端 0.22.0 或更高版本（清单要求 `>=0.22.0`；SDK pin 对齐 `0.22.2`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
+版本历史见文末「版本说明」，需要 Paseo 守护进程与客户端 0.22.2 或更高版本（清单要求 `>=0.22.2`，派单 137-B C1 随四机统一 0.22.2 抬升；SDK pin 对齐 `0.22.2`，devDependency 与 lock 一致，宿主编译门禁三方版本全等）。桌面端（电脑客户端与浏览器 Web）与移动端通用。
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
@@ -78,7 +78,8 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ### Unreleased
 
-- 派单 134-C（SW-01，audit-133-g1 立项，仅推 dev 不发版）：browser E2E 收尾健壮化——`tests/browser.mjs` finally 中裸 `browser.close()`/`server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长）。收尾瞬时竞态不再把 `55/55 PASS` 主结果翻成非确定 exit 1，也绝不吞掉主流程自身抛出的失败。属测试资产健壮性改动（不适用生产红基线），生产代码零改动；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。证据见 `artifacts/self-check-133/fix-134c-ag-dsh-sw/`（不入 Git）。
+- 派单 137-B（R46 集中根治，audit-136-z2 立项，仅推 dev 不发版）：① SW-R46-01 必修——暂停/停机态异步窗竞态根治：`writeLoop` 与续跑增量 tx 新鲜读复查 `user_paused/user_stopped/max_continuations` 停机终态（正常在途 reconcile 绝不覆写），`sendGoal` 前增加新鲜读守卫，彻底消除 `hasActiveWork`/`getOpenRequirements` 异步窗内被暂停/Stop 后仍覆写停机态、照发续跑、递增计数的竞态；显式 resume/open.before 切号恢复路径保留。② SW-R46-04——`shared/sanitize.ts` JSON 引号键短秘密脱敏（与母版 S9 同口径）。③ SW-R46-07——`tests/host-theme.mjs` effectiveBg 沿祖先链完整 alpha 合成至不透明层/文档根主题底色，消除白底假定。④ SW-R46-03/05/06——默认证据目录收回 tmpdir、native-ui 移植 SW-01 有界收尾、browser catch 诊断保护。⑤ C1——manifest `requirements.paseo` 抬升 `>=0.22.2`。先红后绿与全门禁证据见 `artifacts/self-check-133/fix-137b/`（不入 Git）。
+- 派单 134-C（SW-01，audit-133-g1 立项，仅推 dev 不发版）：browser E2E 收尾健壮化——`tests/browser.mjs` finally 中裸 `browser.close()`/`server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长）。收尾瞬时竞态不再把主结果（现 57/57 PASS）翻成非确定 exit 1，也绝不吞掉主流程自身抛出的失败。属测试资产健壮性改动（不适用生产红基线），生产代码零改动；改后连续 3 次 `node tests/browser.mjs` 均全 PASS 且 exit=0（135-B/137-B 后计数 57/57）。证据见 `artifacts/self-check-133/fix-134c-ag-dsh-sw/`（不入 Git）。
 
 ### v0.2.1（2026-12-21）
 

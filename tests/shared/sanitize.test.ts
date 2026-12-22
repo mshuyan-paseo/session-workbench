@@ -60,6 +60,25 @@ test("Error 对象取 message；空值安全", () => {
   assert.equal(sanitizeText(undefined), "undefined");
 });
 
+test("SW-R46-04: JSON 引号键短秘密脱敏（保留 JSON 形态，与母版 S9 同口径）", () => {
+  for (const [raw, secret] of [
+    ['{"token":"abc123short"}', "abc123short"],
+    ['{"password":"shortpw"}', "shortpw"],
+    ['{"api_key":"sk-short123"}', "sk-short123"],
+    ["{'password':'shortpw'}", "shortpw"],
+    ['{"refresh_token":"rt-short"}', "rt-short"],
+    ['{"access_token":"at short"}', "at short"],
+    ['error: {"client_secret":"cs-short"}', "cs-short"],
+  ] as Array<[string, string]>) {
+    const out = sanitizeText(raw);
+    assert.ok(!out.includes(secret), `秘密泄漏: ${raw} -> ${out}`);
+    assert.ok(out.includes("[REDACTED]"), raw);
+  }
+  assert.equal(sanitizeText('{"token":"abc123short"}'), '{"token":"[REDACTED]"}');
+  // 裸 key=value 形态保持旧输出。
+  assert.equal(sanitizeText("token=abc123short"), "token=[REDACTED]");
+});
+
 test("脱敏不破坏正常中文错误信息", () => {
   const out = sanitizeText("会话 agent-a 的需求 metadata 损坏或归属不符，已保留原数据");
   assert.equal(out, "会话 agent-a 的需求 metadata 损坏或归属不符，已保留原数据");

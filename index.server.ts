@@ -94,9 +94,9 @@ export default function contribute(server: PluginServerContext) {
     }),
   ];
 
-  // 派单 100-C L-5（SELF-CHECK 兼容三分法·旧宿主降级清理）：manifest 底线抬升 >=0.22.0，
-  // 四机已统一 0.22.1，workspace.archive.before 为底线内必然支持的钩子——移除 <0.22.0 try/catch
-  // 降级分支，直接注册（不支持的宿主由 manifest 底线拒装，不再静默降级）。
+  // 派单 100-C L-5（SELF-CHECK 兼容三分法·旧宿主降级清理）：移除 <0.22.0 try/catch 降级分支，
+  // 直接注册（不支持的宿主由 manifest 底线拒装，不再静默降级）。派单 137-B C1：manifest 底线
+  // 抬升 >=0.22.2，四机已统一 0.22.2，workspace.archive.before 为底线内必然支持的钩子。
   // 解除函数必须纳入统一 cleanup，否则重载/停止时钩子泄漏。
   unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
 
