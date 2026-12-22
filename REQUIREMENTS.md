@@ -625,9 +625,42 @@
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-B14 (SW-02): quota_wait 下 onOpenBefore 重开会话写入/保持 stalled/quota_wait，不排 1500ms 定时器，落定后按需续跑`
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-B15 (SW-05): closeVerified（AI 工具 complete/cancel）释放 switchGuard watcher，落定零发送`
 
+### REQ-24：通用多选卡片——会话需用户挑选/确认时弹勾选卡片（R48，Antigravity 与 DSH 均可用）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-22 派单 135-A/B，三句原话：①「在会话让我确认的时候，应该用多选卡片的形式，让我选择哪些是用来发送的，而不要一下子给我很多文字，我看不过来」；②「我希望 antigravity 和 DSH 都能支持多选卡片」；③「按照你的建议做到这个插件里」）。设计依据 `artifacts/choice-card-135/design-135a.md`（主控整体批准，通道 A）；主控拍板：v1 不做自由文本、TTL 默认 72h（1–168 可调）、每会话保留最近 20 张（未提交不淘汰）、保留「至少一个 submitsSelections:true 动作」refine、日报动作集文案由日报主控定稿。
+- 原始需求：会话需要用户从 ≥2 个离散条目中挑选或确认时，优先弹出可勾选的多选卡片（分组标题 + 勾选行 + 默认勾选 + 动作按钮），替代长段文字让用户逐条回复；Antigravity 与 DSH 两类执行器及定时任务创建的顶层会话都要可用。用户勾选后点动作按钮提交，会话收到结构化消息并继续；卡片转「已提交（所选条目 + 所点动作 + 时间）」只读回显，刷新/换设备后仍显示已提交；双端并发提交首写获胜不重复发消息；发送失败可重试（messageId 不变）；过期/归档只读提示。工具实际附着时注入简短主动使用指引（≤6 行），未附着不注入。所有文案纯文本渲染防注入，UI 令牌取自宿主主题。
+- 验收场景与真实宿主契约：
+  1. 工具 `request_user_choices` 经 `agent.open.before` 附着，开放范围与 requirement/goal 同过滤（`shouldInjectChoiceTools`：交互根会话、非 background、非 history、无 `paseo.parent-agent-id` 父标签）；尊重宿主 `capabilities.tools/disabledTools/appendSystemPrompt`。立即返回不阻塞（毫秒级落盘），规避 DSH MCP 默认 60s（`dsh-mcp-client/src/config.ts:17`）与宿主 tool.call 10min（`plugins/runtime.js:20`）超时；schedule 遇 permission 等待判失败（`schedule/service.js:905-907`）故无需 permission 的通道 A 天然兼容定时任务。
+  2. 时间线匹配双形态（design §2 真实结构）：Antigravity `item.mcp.server==="paseo" && tool===TOOL`（`builtin-plugins/antigravity-provider/server/tool-calls.ts:489-500` 归一为 `paseo.<tool>`）；DSH `name` 为 `mcp__paseo__<tool>`/`mcp_paseo_<tool>`/`paseo.<tool>`（dsh-acp 只发 title 不发 name，宿主 `acp-internal/connection.js:2858` name=title）。`matchChoiceToolCall` 校验 `detail.input` 可被 `choiceCardInputSchema` 解析后才渲染；以 `choiceInputKey` 指纹（服务端/客户端同算）定位 metadata 权威卡片，不依赖 tool_call output（DSH 不回传 rawOutput）。
+  3. 提交态经 `useAgent` 响应式读 `agent.metadata["session-workbench-choices"]`（transform 结果被宿主按 item+phase 缓存，`APPBUNDLE:5378`，提交态绝不烘焙进 transform data）；写入经 `MetadataTransactionManager` 按 agentId 串行事务、新鲜读、首写获胜；回传经 `agents.ref(agentId).send(text,{messageId,activeTurnBehavior:"steer"})`，确定性 messageId `session-workbench:choices:<agentId>:<cardId>`，宿主 clientMessageId 去重兜底（`agent-manager.js:6337-6378`）；archived 拒绝（`agent-manager.js:3720`）、closed 透明重开。
+  4. 状态机：awaiting 可交互（>5 条提供全选/全不选；submitsSelections:true 动作零勾选禁用并提示；提交中禁用防连点）；submitted 只读回显所选条目+动作+时间；expired（now>expiresAt）/archived 只读脱敏提示；send_failed 显示「选择已记录，但通知发送失败」并可重试（messageId 不变）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
+  5. 入参上限整批拒绝：title≤120、hint≤300、items 1–50（id≤32 字符集 `^[a-z0-9][a-z0-9_-]*$`、label≤160、description≤300）、groups≤8、actions 1–4（label≤40）、ttlHours 1–168；items/actions id 唯一、groupId 必须存在、至少一个 submitsSelections:true。错误经 `sanitizeText` 脱敏限长 200（REQ-15）。每会话保留最近 20 张，超出淘汰最旧已提交卡，未提交卡不淘汰。
+  6. 移动端：内联时间线条目（非弹层/底抽屉，不受 440/80% 裁切约束）；勾选行命中区 ≥44pt、动作按钮 ≥40pt；长列表内部有界 ScrollView（flexShrink:1/minHeight:0，不塌陷，REQ-01/派单 83 教训）可滚到底；窄屏不溢出；v1 无自由文本输入故无软键盘回避问题。UI 令牌取自宿主主题，文案纯文本（不走 Markdown）防注入。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/choices/contract.test.ts` :: `schema: 至少一个 submitsSelections:true 动作（refine）`
+  - `tests/choices/contract.test.ts` :: `matcher: Antigravity mcp 形态命中`
+  - `tests/choices/contract.test.ts` :: `matcher: DSH 三种 name 拼法均命中（mcp__paseo__ / mcp_paseo_ / paseo.）`
+  - `tests/choices/contract.test.ts` :: `prompt: 含工具名时注入简短指引（≤6 行），不含时不注入`
+  - `tests/choices/contract.test.ts` :: `view: awaiting / submitted / expired / archived / send_failed`
+  - `tests/choices/service.test.ts` :: `submit: 首写获胜，回传消息含确定性 messageId 与 steer`
+  - `tests/choices/service.test.ts` :: `submit: send 失败转 send_failed，选择保留，可重试且 messageId 不变`
+  - `tests/choices/service.test.ts` :: `prune: 超过 20 张淘汰最旧已提交卡，未提交卡不淘汰`
+  - `tests/choices/service.test.ts` :: `concurrency: 同卡并发提交首写获胜，仅一条消息`
+  - `tests/choices/service.test.ts` :: `openBefore: 交互根会话附着工具与提示词`
+  - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染卡片（标题+6 勾选行）`
+  - `tests/choices-browser.mjs` :: `桌面: 提交→已提交只读回显 + 回传消息`
+  - `tests/choices-browser.mjs` :: `桌面: 并发提交首写获胜，仅一条消息`
+  - `tests/choices-browser.mjs` :: `手机: 50 条长列表内部滚动到底（末条可见）`
+  - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 ≥44pt`
+  - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0（不塌陷）`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
+- 多选卡片 v1 不做「其他」自由文本输入（用户仍可在输入框正常打字补充，不缺能力；主控 2026-12-22 拍板），故无软键盘回避契约；不做卡片编辑/撤回（提交即首写获胜）。
+- 多选卡片不做原生 question 权限通道映射（design-135a.md Q5：Antigravity 内置 provider 无 question/elicitation 映射、DSH ACP 面刻意排除 elicitation 且 acp profile 不挂载 ask_user_question、插件 SDK 无发起 question 公开 API；且 schedule 遇 permission 等待判失败）。原生通道留作未来上游支持后的增强。
+- 多选卡片不向子会话/background/只读会话开放（与 requirement/goal 同过滤；子会话向父回报、用户交互归根会话；只读会话无 workspace.write 拿不到工具，模型退回文字编号列表）。
 - 目标续跑上限默认 30：达到后只停续跑、不自动关闭目标，等待用户处置（派单 §1 明确）。
 - ~~原生 antigravity `/goal` 同段不与 agy Stop hook 抢跑~~（已废弃，派单 67 用户拍板）：单一权威架构，客户端斜杠命令发送前接管 /goal，引擎跨所有 Provider 统一续跑，不再做原生让出；旧 nativeGoalProvider/native_loop_lost 仅保留 schema 兼容。
 - 旧需求键与旧批注目录一律保留不删：以可安全回滚为优先，接受少量冗余存储（派单 §2/§3 明确）。
@@ -639,6 +672,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-22`（派单 135-B，R48 多选卡片阶段 B1，基线 dev `f3d5ac4f` / v0.2.1，独立 worktree 分支 `feat/choice-card`，不发版不部署）：新增 REQ-24。通道 A（design-135a.md 主控批准）：① `shared/choices.ts` 共享契约与纯函数（input schema+refine、choiceInputKey 指纹、storedCard/doc schema、deriveChoiceCardView 状态机、buildChoiceSubmitMessage 围栏消息、buildChoicePrompt ≤6 行主动指引、shouldInjectChoiceTools 同过滤、matchChoiceToolCall 双形态）；② `server/choices/{store,service,agent-tools,index}.ts`（metadata 串行事务、创建立即返回、提交首写获胜+确定性 messageId+steer、send 失败 send_failed 可重试、过期/归档拒绝、20 张淘汰最旧已提交、archive.after 置文档 archivedAt）；③ `client/choices/{choices-view,choice-card,timeline}.tsx`（useAgent 响应式读 metadata、inputKey 匹配权威卡、transformer 双形态+schema 校验、renderer 勾选/全选全不选/动作 kind 样式/零勾选禁用/提交防连点/已提交回显/过期归档只读/发送失败重试，纯文本渲染宿主主题令牌）；④ index.server/index.client 接线（open.before 链式合并、archive.after、choicesRpc、registerChoiceTimeline）。主控补充：主动使用提示词附着才注入（测试锁定）、卡片 UI 细节、匹配器双形态忠实样本、提交态 useAgent 响应式。先红后绿：红基线（模块缺失）落盘 `artifacts/choice-card-135/red-baseline-135b.log`；转绿后单测 30/30、浏览器 E2E 15/15（桌面+手机视口）、原生布局 5/5。既有测试与断言零削弱。真实 Antigravity/DSH 会话 E2E 属阶段 B2（隔离 daemon），本阶段未做。
 
 - `2026-12-22`（派单 134-C，SW-01 可选优化，audit-133-g1 立项，基线 dev `24fc9b8a` / v0.2.1，仅推 dev 不发版）：`tests/browser.mjs` 收尾健壮化——finally 中裸 `await browser.close(); await server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程），失败仅记脱敏诊断（home 前缀→~ 归一后经统一 sanitizeError 漏斗），收尾瞬时竞态不再把 55/55 PASS 主结果翻成非确定 exit 1，也绝不吞掉主流程自身失败。属测试资产健壮性改动，不适用生产红基线；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。REQ-09 增补验收场景 4。生产代码零改动。
 

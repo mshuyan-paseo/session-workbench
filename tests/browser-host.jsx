@@ -489,6 +489,9 @@ export function createClient(hostId = 's1') {
     addKeybinding() { return () => {}; },
     // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
     addSlashCommand() { return () => {}; },
+    // 派单 135：多选卡片时间线 transformer/renderer（替身补齐，真实渲染由 choices-browser 覆盖）。
+    addTimelineRenderer() { return () => {}; },
+    addTimelineTransformer() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
   };
 }

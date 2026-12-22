@@ -1,0 +1,95 @@
+import { build } from 'esbuild';
+import { createServer } from 'node:http';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+import { launchHeadlessChromium } from './launch-chromium.mjs';
+
+// R48 多选卡片移动端布局/滚动断言（忠实 RN 宿主替身，真实浏览器排版测量）。
+// 复用 choices-fixture/choices-host（与桌面 E2E 同一生产 transformer/renderer）。
+// 核验 REQ-01/派单 83 教训：触控命中区 ≥44pt、滚动容器 flexShrink:1/minHeight:0（不塌陷）、
+// 长列表内部可滚到底、窄屏不溢出、已提交回显布局完整。
+const bundle = await build({
+  entryPoints: ['tests/choices-fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
+  plugins: [{
+    name: 'choices-host',
+    setup(builder) {
+      builder.onResolve({ filter: /^(choices-test-host|react-native|@getpaseo\/plugin(?:\/client(?:\/ui)?)?)$/ }, () => ({ path: 'host', namespace: 'choices-test' }));
+      builder.onLoad({ filter: /.*/, namespace: 'choices-test' }, async () => ({ contents: await (await import('node:fs/promises')).readFile('tests/choices-host.jsx', 'utf8'), loader: 'jsx', resolveDir: process.cwd() }));
+    },
+  }],
+});
+const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:16px system-ui;background:#f5f5f6;margin:0}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
+const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const url = `http://127.0.0.1:${server.address().port}`;
+const evidenceDir = process.env.CHOICES_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', '..', 'artifacts', 'choice-card-135', 'evidence');
+await mkdir(evidenceDir, { recursive: true });
+const browser = await launchHeadlessChromium();
+let count = 0;
+const errors = [];
+async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
+function makeInput(n) {
+  return {
+    title: '选择要发送的日报条目',
+    items: Array.from({ length: n }, (_, i) => ({ id: `opt-${i}`, label: `条目 ${i}` })),
+    actions: [{ id: 'send_selected', label: '发送所选', kind: 'primary', submitsSelections: true }],
+  };
+}
+try {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const page = await ctx.newPage();
+  page.on('pageerror', e => errors.push(e.stack ?? e.message));
+  page.setDefaultTimeout(7000);
+  await page.goto(url);
+  const mount = async (n) => {
+    await page.evaluate(({ input }) => { window.fixture.seedCard('a1', input); window.fixture.mountCards([window.fixture.toolCallItem('antigravity', input)]); }, { input: makeInput(n) });
+    await page.waitForSelector('[data-testid^="choice-card-"]');
+  };
+
+  await check('原生: 勾选行触控命中区 ≥44pt', async () => {
+    await mount(6);
+    const heights = await page.getByRole('checkbox').evaluateAll(els => els.map(el => el.getBoundingClientRect().height));
+    assert.ok(heights.every(h => h >= 44), `命中区高度 ${heights} 应均 ≥44`);
+  });
+  await check('原生: 动作按钮命中区 ≥40pt', async () => {
+    const h = await page.getByRole('button', { name: '发送所选', exact: true }).evaluate(el => el.getBoundingClientRect().height);
+    assert.ok(h >= 40, `按钮高度 ${h} 应 ≥40`);
+  });
+  await check('原生: 滚动容器 flexShrink:1/minHeight:0（不塌陷）', async () => {
+    await mount(50);
+    const sizing = await page.locator('[data-testid^="choice-scroll-"]').first().evaluate(el => {
+      const cs = getComputedStyle(el);
+      return { flexShrink: cs.flexShrink, minHeight: cs.minHeight, sh: el.scrollHeight, ch: el.clientHeight };
+    });
+    assert.equal(sizing.flexShrink, '1');
+    assert.equal(sizing.minHeight, '0px');
+    assert.ok(sizing.sh > sizing.ch, `长列表应可滚 sh=${sizing.sh} ch=${sizing.ch}`);
+  });
+  await check('原生: 长列表滚到底末条可见', async () => {
+    const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    assert.ok(await page.getByRole('checkbox', { name: '条目 49', exact: true }).isVisible());
+    await page.screenshot({ path: join(evidenceDir, 'native-01-long-list-bottom.png'), fullPage: true });
+  });
+  await check('原生: 窄屏卡片不溢出且提交回显完整', async () => {
+    await mount(6);
+    const box = await page.locator('[data-testid^="choice-card-"]').first().boundingBox();
+    assert.ok(box.width <= 390);
+    await page.getByRole('checkbox', { name: '条目 0', exact: true }).click();
+    await page.getByRole('button', { name: '发送所选', exact: true }).click();
+    await page.locator('[data-testid^="choice-card-"]').first().getByText('已提交', { exact: true }).waitFor();
+    const echo = await page.locator('[data-testid^="choice-card-"]').first().getByText(/所选条目：条目 0/).isVisible();
+    assert.ok(echo);
+    await page.screenshot({ path: join(evidenceDir, 'native-02-submitted-echo.png'), fullPage: true });
+  });
+  await ctx.close();
+  if (errors.length) { console.error('PAGE ERRORS:\n' + errors.join('\n')); process.exitCode = 1; }
+  console.log(`[choices-native] PASS ${count} layout checks, evidence: ${evidenceDir}`);
+} catch (error) {
+  console.error(`[choices-native] FAIL after ${count} checks:`, error);
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+  server.close();
+}

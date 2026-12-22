@@ -53,6 +53,10 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 草稿无损迁移：新目录尚无草稿而旧 `plugin-data/chat-annotations-mobile`（兼容极早期 `chat-annotations`）存在草稿时，启动自动只读拷贝迁移；严禁删除旧目录，确保可安全回滚；新目录已有数据绝不覆盖。
 
+## 多选卡片（R48，派单 135）
+
+会话需要用户从 ≥2 个离散条目中挑选或确认时，AI 调用 `request_user_choices` 弹出可勾选的多选卡片，替代长段文字让用户逐条回复（用户原话「在会话让我确认的时候，应该用多选卡片的形式……不要一下子给我很多文字」）。Antigravity 与 DSH 两类执行器及定时任务创建的顶层会话均可用（通道 A，design-135a.md）。工具立即返回不阻塞执行器；卡片经时间线 transformer/renderer 自绘：分组标题 + 勾选行（按 `defaultChecked` 默认勾选）+ 动作按钮（按 `kind` 区分样式，`submitsSelections:true` 零勾选禁用并提示）；条目 >5 提供全选/全不选；提交中禁用防连点。用户提交后会话收到 `<session-workbench-choices submitted>` 结构化消息（cardId/action/selectedIds 独立），卡片转「已提交（所选条目 + 所点动作 + 时间）」只读回显；刷新/换设备经 `agent.metadata` 权威广播仍显示已提交；双端并发首写获胜不重复发消息；发送失败显示「选择已记录，但通知发送失败」并可重试（messageId 不变）；过期/归档只读脱敏提示。匹配器双形态兼容 Antigravity（`mcp.server==="paseo"`）与 DSH（`name=mcp__paseo__*`），以 inputKey 指纹定位权威卡片；提交态经 `useAgent` 响应式读取（transform 缓存不烘焙）。开放范围与 requirement/goal 同过滤（交互根会话、非 background、无父标签）；工具实际附着时注入 ≤6 行主动使用指引、未附着不注入。所有文案纯文本渲染防注入，UI 令牌取自宿主主题；内联时间线条目（非弹层），移动端勾选命中区 ≥44pt、长列表有界滚动不塌陷。v1 不做自由文本输入；TTL 默认 72h（1–168 可调），每会话保留最近 20 张（未提交不淘汰）。
+
 ## 共享基础设施
 
 - `shared/sanitize.ts`：全插件唯一日志脱敏限长入口（Bearer、URL 凭据、敏感键值、≥32 位秘密串先脱敏再限长 200 字符）。
@@ -78,6 +82,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ### Unreleased
 
+- 派单 135-B（R48 多选卡片阶段 B1，基线 dev `f3d5ac4f` / v0.2.1，独立 worktree 分支 `feat/choice-card`，不发版不部署）：新增通用多选卡片（REQ-24，通道 A，design-135a.md 主控批准）。插件工具 `request_user_choices` 立即返回不阻塞 + 时间线 transformer/renderer 自绘勾选卡片 + 提交经插件 RPC→服务端 `agents.ref().send()`（确定性 messageId、steer）+ 状态存 `agent.metadata["session-workbench-choices"]`（串行事务首写获胜）。Antigravity（mcp 字段）与 DSH（name=mcp__paseo__*）双形态匹配，inputKey 指纹定位权威卡片（不依赖 DSH 不回传的 rawOutput）；提交态经 useAgent 响应式读取（transform 缓存不烘焙）。开放范围与 requirement/goal 同过滤（交互根会话，含定时任务顶层会话）；工具附着时注入 ≤6 行主动使用指引、未附着不注入。卡片：分组+勾选+默认勾选、>5 条全选/全不选、动作 kind 样式、零勾选禁用提交、提交防连点、已提交只读回显（所选+动作+时间）、过期/归档只读、发送失败可重试（messageId 不变）；纯文本渲染防注入、宿主主题令牌、内联时间线（移动端命中区 ≥44pt、长列表有界滚动不塌陷）。v1 不做自由文本、TTL 默认 72h、保留最近 20 张（未提交不淘汰）。先红后绿（红基线 `artifacts/choice-card-135/red-baseline-135b.log`）；单测 30/30、浏览器 E2E 15/15（桌面+手机视口）、原生布局 5/5。真实 Antigravity/DSH 会话 E2E 属阶段 B2（隔离 daemon），本阶段未做。
 - 派单 134-C（SW-01，audit-133-g1 立项，仅推 dev 不发版）：browser E2E 收尾健壮化——`tests/browser.mjs` finally 中裸 `browser.close()`/`server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长）。收尾瞬时竞态不再把 `55/55 PASS` 主结果翻成非确定 exit 1，也绝不吞掉主流程自身抛出的失败。属测试资产健壮性改动（不适用生产红基线），生产代码零改动；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。证据见 `artifacts/self-check-133/fix-134c-ag-dsh-sw/`（不入 Git）。
 
 ### v0.2.1（2026-12-21）
