@@ -6,7 +6,7 @@ import { scopeKey } from '../../shared/model.ts';
 import type { AnnotationSession } from './sessions.ts';
 import type { PluginRuntime } from './runtime.ts';
 import { fontSizeOf } from './theme.ts';
-import { sanitizeError } from '../../shared/sanitize.ts';
+import { formatDisplayError } from '../../shared/sanitize.ts';
 
 /**
  * The single annotation editor modal, shared by the composer pill and the
@@ -59,7 +59,7 @@ export function EditorModal({
       if (composer) runtime.sync.push(composer, session.store, session.scope);
       editor.closeEditor();
       onSaved?.();
-    } catch (e) { setError(sanitizeError(e)); }
+    } catch (e) { setError(formatDisplayError(e)); }
     finally { setSaving(false); }
   };
   const remove = async () => {
@@ -71,7 +71,7 @@ export function EditorModal({
       if (composer) runtime.sync.push(composer, session.store, session.scope);
       editor.closeEditor();
       onSaved?.();
-    } catch (e) { setError(sanitizeError(e)); }
+    } catch (e) { setError(formatDisplayError(e)); }
     finally { setSaving(false); }
   };
   return <Modal title="批注" open={!!current} onOpenChange={open => { if (!open) close(); }}>

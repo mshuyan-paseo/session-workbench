@@ -1,6 +1,6 @@
 import { Platform } from 'react-native';
 import { copyText } from '@getpaseo/plugin/client/ui';
-import { sanitizeError } from '../../shared/sanitize.ts';
+import { formatDisplayError } from '../../shared/sanitize.ts';
 import type { Anchor, Annotation, Scope } from '../../shared/model.ts';
 import type { PluginRuntime } from './runtime.ts';
 import {
@@ -292,7 +292,7 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     // Official host toast through the pill-registered bridge; position, style
     // and duration are owned by the host. Before any pill mounts the bridge is
     // not ready and the call stays a silent no-op.
-    runtime.toast.notify(sanitizeError(error), 'error');
+    runtime.toast.notify(formatDisplayError(error), 'error');
   }
   function push(scope: Scope): void {
     const session = runtime.registry.get(scope);
@@ -326,7 +326,7 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     const fail = (cause: unknown) => {
       if (stale()) return;
       saving = false;
-      error.textContent = sanitizeError(cause);
+      error.textContent = formatDisplayError(cause);
       setLocked(false);
     };
     const save = () => {

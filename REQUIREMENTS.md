@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-22`（派单 137-B：R46 集中根治 SW-R46-01~07 + C1 底线 >=0.22.2；前次：派单 134-C）
+- 最后更新：`2026-12-22`（派单 139 扩展：错误/告警显示统一漏斗 REQ-24——显示与正文分离、路径脱敏+fs 中文+中文说明+wiring 锁）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -643,6 +643,27 @@
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-B14 (SW-02): quota_wait 下 onOpenBefore 重开会话写入/保持 stalled/quota_wait，不排 1500ms 定时器，落定后按需续跑`
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-B15 (SW-05): closeVerified（AI 工具 complete/cancel）释放 switchGuard watcher，落定零发送`
 
+### REQ-24：错误与告警文本统一显示漏斗（面板/toast 路径脱敏与中文说明）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-22 派单 139 扩展，依据 audit-138-z2 横扫结论与主控核对）。
+- 原始需求：所有把错误、告警文本显示给用户的出口（批注/目标/需求面板 setError、session.error、toast.error/notify、web 错误元素 textContent）都经过本仓唯一显示漏斗 `shared/sanitize.ts` 的 `formatDisplayError`；绝对路径不得出现；Node fs 错误码给中文；未识别英文保留脱敏后的细节并加中文说明；脱敏先于截断。规则与 MFO/RWS 一致（各仓独立实现，不跨仓 import）。**显示与正文分离**：`sanitizeText/sanitizeError` 仍用于服务端日志、抛错正文、RPC payload 与 agent 工具结果（会被发送/持久化/再次匹配），绝不加入路径脱敏，以免改写用户批注/目标/需求正文里的功能性路径。
+- 验收场景与真实宿主契约：
+  1. `formatDisplayError` 语义与 MFO/RWS 一致：fs 错误码（EACCES/EPERM/EBUSY/ENOENT/EMFILE/ENFILE/EIO/EISDIR/ENOTDIR + 通用 E*/UNKNOWN）映射中文；引号内绝对路径整体脱敏、无引号绝对路径跨空格延伸脱敏（Windows 正反斜杠/UNC/file:///POSIX，含空格/中文目录，宁多遮不漏）；凭据脱敏沿用本仓既有规则（Bearer/URL 凭据/敏感键值/≥32 位长串）；非中文开头加 `操作失败：` 前缀，中文结果幂等通过；先脱敏后限长 200；正常 URL、`audio/mpeg`、`and/or`、含 `/` 普通文字不误伤；对象 message 提取。
+  2. 显示与正文分离：`sanitizeText/sanitizeError` 保留正文功能性路径（目标工作目录、批注引用路径），仅 `formatDisplayError` 脱敏路径；wiring 锁静态扫描保证未来新增显示出口绕过漏斗（含误用 sanitizeError/sanitizeText 或裸 err.message）即变红，清空（''/null）与非错误 textContent（样式/标签/引用）不误报。
+  3. 真实无头浏览器：桌面宽屏批注写入失败携带 fs 错误/含空格私有路径 → 中文分类像素可读且零路径；390 宽移动端同契约。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/shared/display-funnel.test.ts` :: `display-funnel: fs error codes map to Chinese without leaking the path`
+  - `tests/shared/display-funnel.test.ts` :: `display-funnel: unquoted absolute paths with spaces are fully redacted (R1 semantics)`
+  - `tests/shared/display-funnel.test.ts` :: `display-funnel: credentials redacted, unknown gains Chinese prefix, Chinese passes through`
+  - `tests/shared/display-funnel.test.ts` :: `display-funnel: normal URLs / MIME / slash prose safe; redaction precedes truncation`
+  - `tests/shared/display-funnel.test.ts` :: `display-funnel: sanitizeText/sanitizeError keep functional paths in body/log text (display/body separation)`
+  - `tests/shared/display-funnel-wiring.test.ts` :: `wiring: every client error-display exit uses formatDisplayError (no raw/body-funnel bypass)`
+  - `tests/shared/display-funnel-wiring.test.ts` :: `wiring: display sinks never use the body/log funnel sanitizeError/sanitizeText`
+  - `tests/browser.mjs` :: `R139: 桌面宽屏批注写入失败携带 fs 错误与私有路径——中文分类像素可读且零路径`
+  - `tests/browser.mjs` :: `R139: 桌面宽屏批注写入失败含空格私有路径——整体脱敏零残片`
+  - `tests/browser.mjs` :: `R139: 390 宽移动端批注写入失败含私有路径——错误像素可读且零路径`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
@@ -658,6 +679,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 139 扩展，基线 dev `336d8cd`，仅推 dev 不发版、不改版本号、不打 tag、不切分支、不碰 feat/choice-card）：**错误/告警显示统一漏斗（新增 REQ-24，显示与正文分离）**——`shared/sanitize.ts` 抽出 `redactCredentials` 共用 helper，新增显示专用 `formatDisplayError`（与 MFO/RWS 同语义：fs 错误码中文、引号/无引号跨空格绝对路径脱敏、凭据脱敏、`操作失败：` 中文前缀、先脱敏后限长 200、幂等、对象 message 提取）；`sanitizeText/sanitizeError` 行为零改动（仍用于日志/抛错正文/RPC payload/agent 工具结果，保留正文功能性路径）。切换 6 个客户端显示出口（annotations/editor-modal/sessions/web/goal-panel/requirement-panel）到 `formatDisplayError`。新增 wiring 锁（绕过漏斗或误用正文漏斗即红，清空与非错误 textContent 不误报）+ 漏斗单测 5 条 + 真实浏览器桌面 2 条/390 宽 1 条零路径像素断言。先红后绿：还原生产跑红（wiring 2 红 + 漏斗单测导入失败 + 浏览器路径泄漏逐字复现）→ 还原后单测 16/16、浏览器 60/60 全绿。证据见 `fix-139/sw-*.log`、`sw-production.diff`。
 - `2026-12-22`（派单 137-B 返工 R1，主控验收发现 SW-R46-01 残余窗口，基线 dev `674536d`，追加提交仅推 dev 不发版）：① R1-A 双事务 TOCTOU——`sendContinuation` 新鲜读守卫（!active/turnId 防重/达上限/停机终态）与写 resuming 合并同一 `tx.run`（零间隙），未获准写入立即 return 不发送；另加发送前终检覆盖合并事务提交后到 sendGoal 的瞬窗。② R1-B/C 定时器泄漏——`writeLoop` 改返回 `Promise<boolean>`（被拦截 false/写入或幂等一致 true），`stallAndRetry` 收 false 立即 return 不挂 retry；后置增量 tx 仅真正提交（postSendCommitted）才设 confirmPending/注册 confirm。新增 pause-race R1-A/B/C 3 条最坏时序（674536d 上 3 红→绿）。REQ-17 绑定同步。全门禁绿 + sync-gates 0 违规。证据 `fix-137b/sw-r1-red.log`/`sw-r1-green.log`/`sw-r1-gates.log`。
 - `2026-12-22`（派单 137-B，R46 集中根治，audit-136-z2 立项，基线 dev `14e2c72` / v0.2.1，仅推 dev 不发版）：① SW-R46-01 必修——`server/goal/engine.ts` `writeLoop`/续跑增量 tx 新鲜读复查停机终态（user_paused/user_stopped/max_continuations，正常在途 reconcile 绝不覆写；仅显式合法恢复可覆盖 blocked，user_paused 仅 resume 自身事务清除），`sendContinuation` 于 `sendGoal` 前增新鲜读守卫，根治 hasActiveWork/getOpenRequirements 异步窗竞态；新增 `tests/goal/pause-race.test.ts` 6 条最坏时序对抗（旧代码 5 红→绿）。② SW-R46-04——`shared/sanitize.ts` SECRET_KEY_VALUE 键侧容忍 JSON 闭引号、值侧接受带引号串（与母版 S9 同口径），sanitize.test.ts 增 JSON 引号键用例（红→绿）。③ SW-R46-07——`tests/host-theme.mjs` effectiveBg 沿祖先链完整 alpha 合成至不透明层/文档根主题底色；新增 `tests/shared/host-theme.test.ts` 真实浏览器 4 用例（旧 3 红→绿）。④ SW-R46-03/05/06——browser/native-ui 默认证据目录收回 tmpdir、native-ui 移植 SW-01 有界收尾、browser catch 诊断保护；新增 `tests/shared/test-asset-contract.test.ts` 契约锁（3 红→绿）。⑤ SW-R46-02——REQ-09 场景 4 计数 57/57 + 135-B WCAG 验收入档绑定、OVERVIEW/browser 注释同步、index.server.ts 陈旧 0.22.1 注释纠偏。⑥ C1——manifest `requirements.paseo` >=0.22.0→>=0.22.2（母版 137-M 已就绪，--apply 同步门禁）。REQ-09/15/17 绑定同步。红基线与全门禁证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
 - `2026-12-22`（派单 134-C，SW-01 可选优化，audit-133-g1 立项，基线 dev `24fc9b8a` / v0.2.1，仅推 dev 不发版）：`tests/browser.mjs` 收尾健壮化——finally 中裸 `await browser.close(); await server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程），失败仅记脱敏诊断（home 前缀→~ 归一后经统一 sanitizeError 漏斗），收尾瞬时竞态不再把 55/55 PASS 主结果翻成非确定 exit 1，也绝不吞掉主流程自身失败。属测试资产健壮性改动，不适用生产红基线；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。REQ-09 增补验收场景 4。生产代码零改动。

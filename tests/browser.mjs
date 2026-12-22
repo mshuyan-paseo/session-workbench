@@ -552,6 +552,27 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2')), null, 'the client never falls back to browser localStorage');
     await page.getByRole('button', { name: '取消', exact: true }).click();
   });
+  await check('R139: 桌面宽屏批注写入失败携带 fs 错误与私有路径——中文分类像素可读且零路径', async () => {
+    await page.evaluate(() => window.fixture.failNextStorageWrite('s1', "EACCES: permission denied, open 'E:\\私有 目录\\机密 批注.mp3'"));
+    await annotate('m2', '另一条消息', '路径脱敏验证一');
+    await page.waitForFunction(() => document.querySelector('.ca-error')?.textContent);
+    const errText = await page.locator('.ca-error').textContent();
+    assert.ok(errText.includes('权限不足，无法读取此文件'), `fs Chinese: ${errText}`);
+    for (const f of ['EACCES', 'E:\\', '私有 目录', '机密 批注', 'permission denied']) assert.ok(!errText.includes(f), `no leak ${f}: ${errText}`);
+    const rect = await page.evaluate(() => { const r = document.querySelector('.ca-error').getBoundingClientRect(); return { height: r.height, width: r.width }; });
+    assert.ok(rect.height > 0 && rect.width > 0, `pixels: ${JSON.stringify(rect)}`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+  });
+  await check('R139: 桌面宽屏批注写入失败含空格私有路径——整体脱敏零残片', async () => {
+    await page.evaluate(() => window.fixture.failNextStorageWrite('s1', 'failed reading C:\\Users\\bob smith\\My Docs\\a.txt now'));
+    await annotate('m2', '另一条消息', '路径脱敏验证二');
+    await page.waitForFunction(() => document.querySelector('.ca-error')?.textContent);
+    const errText = await page.locator('.ca-error').textContent();
+    assert.ok(errText.startsWith('操作失败：'), `Chinese explanation: ${errText}`);
+    assert.ok(errText.includes('[路径已隐藏]'), `redacted: ${errText}`);
+    for (const f of ['bob smith', 'My Docs', 'a.txt', 'C:\\', 'smith\\']) assert.ok(!errText.includes(f), `no leak ${f}: ${errText}`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+  });
   await check('a save is single-flight and a late answer never closes a newer editor', async () => {
     const notesBefore = await page.evaluate(() => window.fixture.serverNotes('a1').length);
     await page.evaluate(() => { window.fixture.storageOps.length = 0; window.fixture.delayNextStorageWrite('add', 400, 's1'); });
@@ -1298,6 +1319,20 @@ try {
     });
   }
   await page.evaluate(() => { window.fixture.setTheme('light'); window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1'); });
+  await check('R139: 390 宽移动端批注写入失败含私有路径——错误像素可读且零路径', async () => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.evaluate(() => window.fixture.remountPanel());
+    await page.waitForSelector('[data-ca-scope]');
+    await page.evaluate(() => window.fixture.failNextStorageWrite('s1', "EBUSY: resource busy or locked, open 'E:\\私有 目录\\报告.pdf'"));
+    await annotate('m2', '另一条消息', '移动端路径脱敏');
+    await page.waitForFunction(() => document.querySelector('.ca-error')?.textContent);
+    const info = await page.evaluate(() => { const el = document.querySelector('.ca-error'); const r = el.getBoundingClientRect(); return { text: el.textContent, height: r.height, width: r.width }; });
+    assert.ok(info.text.includes('文件正被其他程序占用'), `fs Chinese: ${info.text}`);
+    assert.ok(info.height > 0 && info.width > 0 && info.width <= 390, `pixels inside 390: ${JSON.stringify(info)}`);
+    for (const f of ['EBUSY', 'E:\\', '私有 目录', '报告.pdf', 'resource busy']) assert.ok(!info.text.includes(f), `no leak ${f}: ${info.text}`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.setViewportSize({ width: 1200, height: 900 });
+  });
   await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
 } catch (error) {

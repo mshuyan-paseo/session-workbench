@@ -5,7 +5,7 @@ import { useRpc, type PluginComposerPillPopoverProps, type PluginScreenProps } f
 import type { PluginTheme } from "@getpaseo/plugin";
 import { goalControlRpc, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
 import { GOAL_RUNTIME_LABEL, GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
-import { sanitizeError } from "../../shared/sanitize";
+import { formatDisplayError } from "../../shared/sanitize";
 import { fontSizeOf, trackMetrics } from "../requirements/theme";
 import { useGoalRuntime, useGoalView } from "./goal-view";
 import type { GoalLiveStore } from "./live-runtime";
@@ -93,7 +93,7 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
 }
 
 /** 编辑器共享状态与保存逻辑（派单 79 拆分）：Command Center 全屏设置屏 GoalEditor 使用。
- * 互斥锁防重入；失败经 sanitizeError 脱敏展示，绝不吞错。
+ * 互斥锁防重入；失败经 formatDisplayError 脱敏展示，绝不吞错。
  * 派单 100-C SW-1：baseText 追踪草稿所基于的权威正文；远程正文变化时未修改草稿静默同步、
  * 已修改草稿保留并置 remoteNotice 温和提示；保存成功刷新基线并清空提示。
  * 派单 106-A：面板原地编辑退役后，仅供面板 enterEdit 使用的 reset 一并移除，hook 其余契约零改动。 */
@@ -134,7 +134,7 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
       setBaseText(savedText); setDraft(savedText); setRemoteNotice(null);
       onSaved?.(result.goal, notify);
     } catch (e) {
-      setError(sanitizeError(e));
+      setError(formatDisplayError(e));
     } finally {
       operating.current = false; setBusy(false);
     }
@@ -280,7 +280,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
       await call({ agentId, action: "delete" });
       close();
     } catch (e) {
-      setError(sanitizeError(e));
+      setError(formatDisplayError(e));
       setMode("view");
     } finally {
       operating.current = false; setBusy(false);
@@ -294,7 +294,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
     try {
       await call({ agentId, action: "resume" });
     } catch (e) {
-      setError(sanitizeError(e));
+      setError(formatDisplayError(e));
     } finally {
       operating.current = false; setBusy(false);
     }
@@ -307,7 +307,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
     try {
       await call({ agentId, action: "pause" });
     } catch (e) {
-      setError(sanitizeError(e));
+      setError(formatDisplayError(e));
     } finally {
       operating.current = false; setBusy(false);
     }

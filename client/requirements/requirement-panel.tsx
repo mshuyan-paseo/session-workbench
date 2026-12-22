@@ -7,7 +7,7 @@ import { clearableRequirementCount } from "../../shared/requirements";
 import { RequirementCard } from "./card";
 import { useRequirementView } from "./requirement-view";
 import { fontSizeOf, trackMetrics } from "./theme";
-import { sanitizeError } from "../../shared/sanitize";
+import { formatDisplayError } from "../../shared/sanitize";
 
 /**
  * 一个会话的需求清单面板，从胶囊点开。`seed` 是胶囊已持有的视图，
@@ -59,7 +59,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
       setExpandedId(current => current === null || next.items.some(item => item.id === current) ? current : null);
       // 清理到 0 条：胶囊自动隐藏，关闭面板；仍有未完成项：保持面板打开展示剩余列表。
       if (!next.visible) close();
-    } catch (e) { setError({ kind: "clear", message: sanitizeError(e) }); }
+    } catch (e) { setError({ kind: "clear", message: formatDisplayError(e) }); }
     finally { operating.current = false; setBusy(null); }
   }
 
@@ -71,7 +71,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
     try {
       await call({ agentId, action: "set_status", itemId, status });
       setExpandedId(current => current === itemId ? null : current);
-    } catch (e) { setError({ kind: "status", message: sanitizeError(e) }); }
+    } catch (e) { setError({ kind: "status", message: formatDisplayError(e) }); }
     finally { operating.current = false; setBusy(null); }
   }
 
