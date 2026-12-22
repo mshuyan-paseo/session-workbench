@@ -4,6 +4,8 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+// 派单 135-B R1：真实主题 + WCAG 可读性自动断言（卡片状态，浅/深）。
+import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
 
 // R48 多选卡片移动端布局/滚动断言（忠实 RN 宿主替身，真实浏览器排版测量）。
 // 复用 choices-fixture/choices-host（与桌面 E2E 同一生产 transformer/renderer）。
@@ -83,6 +85,29 @@ try {
     assert.ok(echo);
     await page.screenshot({ path: join(evidenceDir, 'native-02-submitted-echo.png'), fullPage: true });
   });
+  // ---- 派单 135-B R1：卡片状态浅/深可读性自动断言 + 截图 ----
+  const r1Dir = process.env.R1_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', '..', 'artifacts', 'choice-card-135', 'evidence-r1', 'choices');
+  await mkdir(r1Dir, { recursive: true });
+  const nativeStates = [
+    ['awaiting', async () => { await mount(6); }],
+    ['submitted', async () => { await mount(6); await page.getByRole('checkbox', { name: '条目 0', exact: true }).click(); await page.getByRole('button', { name: '发送所选', exact: true }).click(); await page.locator('[data-testid^="choice-card-"]').first().getByText('已提交', { exact: true }).waitFor(); }],
+    ['expired', async () => { await page.evaluate(() => { const input = { title: '选择要发送的日报条目', items: Array.from({ length: 6 }, (_, i) => ({ id: `opt-${i}`, label: `条目 ${i}` })), actions: [{ id: 'send_selected', label: '发送所选', kind: 'primary', submitsSelections: true }] }; window.fixture.seedCard('a1', input, { expiresAt: Date.now() - 1000 }); window.fixture.mountCards([window.fixture.toolCallItem('antigravity', input)]); }); await page.waitForSelector('[data-testid^="choice-card-"]'); }],
+    ['send-failed', async () => { await page.evaluate(() => window.fixture.failNextSubmitSend('网络中断')); await mount(6); await page.getByRole('checkbox', { name: '条目 1', exact: true }).click(); await page.getByRole('button', { name: '发送所选', exact: true }).click(); await page.locator('[data-testid^="choice-card-"]').first().getByText('选择已记录，但通知发送失败，请重试。').waitFor(); }],
+  ];
+  for (const [state, setup] of nativeStates) {
+    await setup();
+    for (const mode of ['light', 'dark']) {
+      await check(`原生可读性 ${state}/${mode}：卡片可见文字对比度达标（正文≥4.5/次要≥3）`, async () => {
+        await page.evaluate(m => window.fixture.setTheme(m), mode);
+        await page.waitForTimeout(150);
+        const mutedRgb = hexToRgb((mode === 'dark' ? darkTheme : lightTheme).colors.foregroundMuted);
+        const result = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid^="choice-card-"]'] });
+        assert.ok(result.scanned > 0, '应扫描到卡片可见文字');
+        assert.deepEqual(result.violations, [], `${state}/${mode} 可读性违规：${JSON.stringify(result.violations)}`);
+        await page.screenshot({ path: join(r1Dir, `native-${state}-${mode}.png`), fullPage: true });
+      });
+    }
+  }
   await ctx.close();
   if (errors.length) { console.error('PAGE ERRORS:\n' + errors.join('\n')); process.exitCode = 1; }
   console.log(`[choices-native] PASS ${count} layout checks, evidence: ${evidenceDir}`);

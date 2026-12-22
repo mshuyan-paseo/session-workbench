@@ -164,3 +164,31 @@ test("metadata 键独占：不触碰其它模块键", async () => {
   assert.ok(f.paseo.agents.get("a1")!.metadata[CHOICES_METADATA_KEY]);
   await f.dispose();
 });
+
+test("submit: 提交类动作零勾选服务端拒绝（不只客户端禁用）", async () => {
+  const f = await fixture();
+  const { cardId } = await f.callTool("a1", validInput());
+  await assert.rejects(() => f.callControl({ agentId: "a1", action: "submit", cardId, actionId: "send_selected", selectedIds: [] }));
+  assert.equal(f.paseo.calls.send.length, 0);
+  assert.equal(f.paseo.readDoc("a1")!.cards[cardId].submission, null);
+  await f.dispose();
+});
+
+test("submit: 发送失败写脱敏 warning 日志且按卡节流", async () => {
+  const f = await fixture();
+  const { cardId } = await f.callTool("a1", validInput());
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(" ")); };
+  try {
+    f.paseo.failNextSend("网络中断 token=abcdefghijklmnop");
+    await f.callControl({ agentId: "a1", action: "submit", cardId, actionId: "send_selected", selectedIds: ["opt-a"] });
+    f.paseo.failNextSend("仍中断");
+    await f.callControl({ agentId: "a1", action: "submit", cardId, actionId: "send_selected", selectedIds: ["opt-a"] });
+  } finally { console.warn = origWarn; }
+  const choiceWarns = warnings.filter(w => w.includes("多选卡片") && w.includes("发送失败"));
+  assert.ok(choiceWarns.length >= 1, "应写脱敏 warning");
+  assert.ok(!choiceWarns.some(w => w.includes("abcdefghijklmnop")), "日志须脱敏不得含原始凭据");
+  assert.equal(choiceWarns.length, 1, "同卡发送失败日志节流（不重复刷）");
+  await f.dispose();
+});

@@ -1,5 +1,7 @@
 import React, { createContext, forwardRef, useContext, useSyncExternalStore } from 'react';
 import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
+// 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
+import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + lineHeight px）----
 export const Platform = { OS: 'web', Version: 'test' };
@@ -20,8 +22,8 @@ export const ScrollView = ({ children, style, contentContainerStyle, testID }) =
   </div>
 );
 export const theme = {
-  colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2', 'statusSuccess', 'statusWarning', 'statusDanger'].map(k => [k, '#444'])),
-  fontSize: { base: 14, sm: 12 },
+  colors: { ...lightTheme.colors },
+  fontSize: { ...lightTheme.fontSize },
 };
 export const layout = { compact: false, platform: 'web' };
 export const defineRpc = c => c;
@@ -33,6 +35,8 @@ export const controls = window.fixture = {
   transformer: null, renderer: null,
 };
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
+// 派单 135-B R1：浅/深主题切换（emit 触发组件重渲染，卡片背景/文字随主题更新）。
+controls.setTheme = (mode) => { const t = mode === 'dark' ? darkTheme : lightTheme; theme.colors = { ...t.colors }; theme.fontSize = { ...t.fontSize }; emit(); };
 const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
 const agentSnapshots = new Map();
 // localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，

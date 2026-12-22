@@ -4,6 +4,8 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+// 派单 135-B R1：真实主题 + WCAG 可读性自动断言（覆盖卡片全部状态，浅/深 × 桌面/手机）。
+import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
 
 // R48 多选卡片真实无头浏览器 E2E（桌面 + 手机视口）。忠实宿主替身 choices-host.jsx：
 // useAgent/useRpc 官方投影 + localStorage 共享 daemon 状态 + 串行 RPC 队列；真实 transformer/renderer
@@ -207,6 +209,42 @@ try {
     await shot(mpage, 'mobile-03-narrow-fit.png');
   });
   await mctx.close();
+
+  // ---- 派单 135-B R1：卡片全部状态 × 浅/深 × 桌面/手机 可读性自动断言 + 截图 ----
+  const r1Dir = process.env.R1_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', '..', 'artifacts', 'choice-card-135', 'evidence-r1', 'choices');
+  await mkdir(r1Dir, { recursive: true });
+  const states = [
+    ['awaiting', async p => { await mount(p, 'antigravity', makeInput(6)); }],
+    ['all-selected', async p => { await mount(p, 'antigravity', makeInput(6)); await button(p, '全选').click(); }],
+    ['zero-selection', async p => { await mount(p, 'antigravity', makeInput(6)); await button(p, '全不选').click(); }],
+    ['submitted', async p => { await mount(p, 'antigravity', makeInput(6)); await checkbox(p, '条目 2').click(); await button(p, '发送所选').click(); await card(p).getByText('已提交', { exact: true }).waitFor(); }],
+    ['expired', async p => { await mount(p, 'antigravity', makeInput(6), { expiresAt: Date.now() - 1000 }); }],
+    ['archived', async p => { await mount(p, 'antigravity', makeInput(6)); await p.evaluate(() => window.fixture.setArchived('a1', true)); }],
+    ['send-failed', async p => { await p.evaluate(() => window.fixture.failNextSubmitSend('网络中断')); await mount(p, 'antigravity', makeInput(6)); await checkbox(p, '条目 1').click(); await button(p, '发送所选').click(); await card(p).getByText('选择已记录，但通知发送失败，请重试。').waitFor(); }],
+  ];
+  for (const [vp, viewport] of [['desktop', { width: 1200, height: 900 }], ['mobile', { width: 390, height: 844, isMobile: true, hasTouch: true }]]) {
+    const rctx = await browser.newContext({ viewport });
+    const rpage = await rctx.newPage();
+    rpage.on('pageerror', e => errors.push(e.stack ?? e.message));
+    rpage.setDefaultTimeout(7000);
+    await rpage.goto(url);
+    for (const [state, setup] of states) {
+      await rpage.evaluate(() => window.fixture.setArchived('a1', false));
+      await setup(rpage);
+      for (const mode of ['light', 'dark']) {
+        await check(`可读性 ${vp}/${state}/${mode}：卡片可见文字对比度达标（正文≥4.5/次要≥3）`, async () => {
+          await rpage.evaluate(m => window.fixture.setTheme(m), mode);
+          await rpage.waitForTimeout(150);
+          const mutedRgb = hexToRgb((mode === 'dark' ? darkTheme : lightTheme).colors.foregroundMuted);
+          const result = await rpage.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid^="choice-card-"]'] });
+          assert.ok(result.scanned > 0, '应扫描到卡片可见文字');
+          assert.deepEqual(result.violations, [], `${vp}/${state}/${mode} 可读性违规：${JSON.stringify(result.violations)}`);
+          await rpage.screenshot({ path: join(r1Dir, `${vp}-${state}-${mode}.png`), fullPage: true });
+        });
+      }
+    }
+    await rctx.close();
+  }
 
   if (errors.length) { console.error('PAGE ERRORS:\n' + errors.join('\n')); process.exitCode = 1; }
   console.log(`[choices-browser] PASS ${count} checks (desktop + mobile), evidence: ${evidenceDir}`);

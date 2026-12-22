@@ -5,6 +5,7 @@ import {
   type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import { ChoiceStore } from "./store.ts";
+import { sanitizeText } from "../../shared/sanitize.ts";
 
 /** 回传发送面：真实 PaseoApi.agents.ref(id).send 满足该契约（方法双变）。 */
 export type ChoiceSend = (agentId: string, text: string, options: { messageId: string; activeTurnBehavior: string }) => Promise<void>;
@@ -17,10 +18,19 @@ export class ChoiceService {
   private disposed = false;
   private store: ChoiceStore;
   private send: ChoiceSend;
+  /** 发送失败 warning 按卡节流（同卡重试不重复刷日志，遵循现有日志节流约定）。 */
+  private sendFailureWarned = new Set<string>();
 
   constructor(store: ChoiceStore, options: { send: ChoiceSend }) {
     this.store = store;
     this.send = options.send;
+  }
+
+  /** 发送失败脱敏 warning（界面行为不变，仅日志）；同卡只记一次。 */
+  private warnSendFailure(cardId: string, error: unknown): void {
+    if (this.sendFailureWarned.has(cardId)) return;
+    this.sendFailureWarned.add(cardId);
+    console.warn(`[session-workbench] 多选卡片回传发送失败（非致命，选择已记录可重试）：${sanitizeText(error)}`);
   }
 
   private viewsOf(doc: ChoicesDoc | null, now: number): ChoiceCardView[] {
@@ -88,7 +98,8 @@ export class ChoiceService {
         const submission = { ...card.submission, sendFailed: false };
         try {
           await this.send(agentId, buildChoiceSubmitMessage(card, submission), { messageId, activeTurnBehavior: "steer" });
-        } catch {
+        } catch (error) {
+          this.warnSendFailure(cardId, error);
           const failed: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: { ...card, submission: { ...card.submission, sendFailed: true } } }, updatedAt: now };
           await this.store.writeDocLocked(agentId, failed);
           return deriveChoiceCardView(failed.cards[cardId], now, false);
@@ -106,6 +117,10 @@ export class ChoiceService {
       for (const id of selectedIds) {
         if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${cardId}`);
       }
+      // 服务端拦截零勾选（不只客户端禁用）：提交类动作（submitsSelections !== false）必须至少勾选一项。
+      if (action.submitsSelections !== false && selectedIds.length === 0) {
+        throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
+      }
       const effectiveSelected = action.submitsSelections === false ? [] : [...selectedIds];
       const submission = { action: actionId, selectedIds: effectiveSelected, messageId, submittedAt: now, sendFailed: false };
       // 先落盘「选择已记录」，再发送；发送失败标记 sendFailed 保留选择。
@@ -113,7 +128,8 @@ export class ChoiceService {
       await this.store.writeDocLocked(agentId, recorded);
       try {
         await this.send(agentId, buildChoiceSubmitMessage(recorded.cards[cardId], submission), { messageId, activeTurnBehavior: "steer" });
-      } catch {
+      } catch (error) {
+        this.warnSendFailure(cardId, error);
         const failed: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: { ...card, submission: { ...submission, sendFailed: true } } }, updatedAt: now };
         await this.store.writeDocLocked(agentId, failed);
         return deriveChoiceCardView(failed.cards[cardId], now, false);

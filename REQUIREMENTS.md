@@ -636,6 +636,7 @@
   4. 状态机：awaiting 可交互（>5 条提供全选/全不选；submitsSelections:true 动作零勾选禁用并提示；提交中禁用防连点）；submitted 只读回显所选条目+动作+时间；expired（now>expiresAt）/archived 只读脱敏提示；send_failed 显示「选择已记录，但通知发送失败」并可重试（messageId 不变）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
   5. 入参上限整批拒绝：title≤120、hint≤300、items 1–50（id≤32 字符集 `^[a-z0-9][a-z0-9_-]*$`、label≤160、description≤300）、groups≤8、actions 1–4（label≤40）、ttlHours 1–168；items/actions id 唯一、groupId 必须存在、至少一个 submitsSelections:true。错误经 `sanitizeText` 脱敏限长 200（REQ-15）。每会话保留最近 20 张，超出淘汰最旧已提交卡，未提交卡不淘汰。
   6. 移动端：内联时间线条目（非弹层/底抽屉，不受 440/80% 裁切约束）；勾选行命中区 ≥44pt、动作按钮 ≥40pt；长列表内部有界 ScrollView（flexShrink:1/minHeight:0，不塌陷，REQ-01/派单 83 教训）可滚到底；窄屏不溢出；v1 无自由文本输入故无软键盘回避问题。UI 令牌取自宿主主题，文案纯文本（不走 Markdown）防注入。
+  7. 派单 135-B R1 服务端加固：① 零勾选服务端拦截——`submitsSelections !== false` 的动作 `selectedIds` 为空时服务端拒绝（不只客户端禁用），不落盘不发消息；② 发送失败两处 catch 经 `sanitizeText` 写脱敏 warning 日志（含原因、按卡节流不重复刷），界面行为不变。③ UI 测试替身改用真实 Paseo 0.22.2 浅/深主题令牌（tests/host-theme.mjs，出处 module 350/3180），可读性自动断言覆盖卡片全部状态（未提交/已全选/零勾选提示/已提交/已过期/已归档/发送失败）× 浅/深 × 桌面/手机，正文 ≥4.5:1、次要 ≥3:1（WCAG，阈值不调低）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/choices/contract.test.ts` :: `schema: 至少一个 submitsSelections:true 动作（refine）`
@@ -654,6 +655,10 @@
   - `tests/choices-browser.mjs` :: `手机: 50 条长列表内部滚动到底（末条可见）`
   - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 ≥44pt`
   - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0（不塌陷）`
+  - `tests/choices/service.test.ts` :: `submit: 提交类动作零勾选服务端拒绝（不只客户端禁用）`
+  - `tests/choices/service.test.ts` :: `submit: 发送失败写脱敏 warning 日志且按卡节流`
+  - `tests/choices-browser.mjs` :: `卡片可见文字对比度达标（正文≥4.5/次要≥3）`
+  - `tests/choices-native.mjs` :: `卡片可见文字对比度达标（正文≥4.5/次要≥3）`
 
 ## 非目标与显式取舍
 
