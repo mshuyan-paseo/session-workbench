@@ -1,16 +1,20 @@
 /**
- * Unified path-redaction acceptance vectors (dispatch 139 supplement).
- * The 20 synthetic samples live IN this repo (tests/shared/path-redaction-vectors.json)
- * — no runtime reference to any file outside the repo. Per vector: base
- * mustNotContain/mustContain/idempotent/cap, plus a long-prefix variant sized so the
- * path crosses this repo's truncation boundary (redaction precedes truncation, no
- * fragment leaks). Full-width punctuation (，。；：！？、) is a HARD path boundary.
+ * Unified path-redaction acceptance vectors (dispatch 139 supplement; dispatch 145 refresh).
+ * The fixture `tests/shared/path-redaction-vectors.json` is the shared master vector set
+ * synchronized byte-for-byte by scripts/sync-gates.mjs (237 vectors: original 20 + audit-142
+ * findings + rework samples). It documents the shared module `shared/private-text-redaction.ts`
+ * with per-vector optional `options`; the loop below mirrors the master selftest contract
+ * (base redactPrivateText(input, options): mustNotContain absent, mustContain present, idempotent;
+ * plus this repo's 200-char cap applied AFTER redaction). Repo-specific display behavior of
+ * formatDisplayError (fs code mapping, Chinese prefix, full-width punctuation boundary, cap) is
+ * pinned by the static anchors below and tests/shared/display-funnel.test.ts.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { redactPrivateText } from "../../shared/private-text-redaction.ts";
 import { formatDisplayError, SANITIZE_MAX_LENGTH } from "../../shared/sanitize.ts";
 
 const CAP = SANITIZE_MAX_LENGTH;
@@ -25,28 +29,37 @@ function pathOffset(input: string): number {
 function longPrefix(input: string): string {
   const off = pathOffset(input);
   const len = off >= 0 ? Math.max(0, CAP - 6 - off) : CAP;
-  return "x".repeat(len) + (off >= 0 ? " " : "");
+  // Always separate filler prose from the sample so CLI-style `--flag value` tokens stay token-aligned.
+  return "x".repeat(len) + " ";
 }
 
+assert.ok(Array.isArray(vectors) && vectors.length >= 237, `shared vectors fixture too short: ${vectors?.length}`);
+
 for (const v of vectors) {
+  const opts = v.options ?? {};
   test(`path-vector ${v.id}: base mustNotContain/mustContain/idempotent`, () => {
-    const out = funnel(v.input);
+    const out = redactPrivateText(v.input, opts);
     for (const f of v.mustNotContain) assert.ok(!out.includes(f), `${v.id}: must not contain ${f}: ${out}`);
     for (const c of v.mustContain) assert.ok(out.includes(c), `${v.id}: must contain ${c}: ${out}`);
-    assert.equal(funnel(out), out, `${v.id}: idempotent`);
-    assert.ok(out.length <= CAP, `${v.id}: capped (${out.length})`);
+    assert.equal(redactPrivateText(out, opts), out, `${v.id}: idempotent`);
+    // Repo cap 200 applies strictly after redaction and stays idempotent.
+    const capped = redactPrivateText(v.input, { ...opts, maxLength: CAP });
+    assert.ok(capped.length <= CAP, `${v.id}: capped (${capped.length})`);
+    for (const f of v.mustNotContain) assert.ok(!capped.includes(f), `${v.id}: capped must not contain ${f}: ${capped}`);
+    assert.equal(redactPrivateText(capped, { ...opts, maxLength: CAP }), capped, `${v.id}: capped idempotent`);
   });
 
   test(`path-vector ${v.id}: long prefix crosses the ${CAP}-char boundary, no fragment leaks`, () => {
-    const out = funnel(longPrefix(v.input) + v.input);
+    const out = redactPrivateText(longPrefix(v.input) + v.input, { ...opts, maxLength: CAP });
     for (const f of v.mustNotContain) assert.ok(!out.includes(f), `${v.id}: long must not contain ${f}: ${out}`);
     assert.ok(out.length <= CAP, `${v.id}: long capped (${out.length})`);
-    assert.equal(funnel(out), out, `${v.id}: long idempotent`);
+    assert.equal(redactPrivateText(out, { ...opts, maxLength: CAP }), out, `${v.id}: long idempotent`);
+    assert.equal(redactPrivateText(out, opts), out, `${v.id}: long idempotent without cap`);
   });
 }
 
 // Static anchors with literal names (bindable in REQUIREMENTS.md); the dynamic loop
-// above covers all 20 vectors, these pin the two key rules explicitly.
+// above covers all 237 shared vectors, these pin the two key rules explicitly for this repo's UI funnel.
 test("path-redaction anchor: full-width punctuation hard boundary keeps guidance (win-cjk-guidance)", () => {
   const out = funnel("无法读取 E:\\私有目录\\a.txt，请检查权限后重试");
   assert.ok(!out.includes("私有目录") && !out.includes("a.txt"), out);

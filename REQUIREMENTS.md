@@ -690,6 +690,7 @@
   - `tests/goal/r56-switch-continuation.test.ts` :: `R56 自动切号解除额度受阻：守卫 quota_wait 落盘受阻 → 真实切号 switching→idle 落定清除并接力；单纯额度恢复 idle 不算切换`
 
 ### REQ-24：错误与告警文本统一显示漏斗（面板/toast 路径脱敏与中文说明）
+> **2026-12-23 派单 145 改定（dispatch-144 接入做法；关闭 SW-Z2-01 与日志门禁 3 个声明项）**：`shared/sanitize.ts` 不再自带任何路径/凭据正则，统一委托共享母版 `shared/private-text-redaction.ts`（`sync-gates --apply --repos session-workbench` 按字节同步，三模板 SHA-256 与 `fix-144/shared-ready.md` 一致）。`sanitizeText`/`sanitizeError` 现为日志/抛错/RPC payload/agent 工具结果/降级公告的唯一出口：`mode:"all"` 路径整段遮为 `[路径已隐藏]`（含主目录、撇号路径、带空格括号路径、UNC/`file:///`/POSIX）、凭据 `[REDACTED]`、邮箱 `[邮箱已隐藏]`、控制字符/换行折为空格、先脱敏后限长 200（`…` 计入）；`formatDisplayError` 保留 fs 错误码中文映射（分类在脱敏前用原始错误完成）、`操作失败：`前缀、空白折叠、先脱敏后限长与幂等，修复 SW-Z2-01。用户正文/目标全文/需求内容不经该出口，由各自存储原样保留（`tests/shared/redaction-145.test.ts` 三条真实持久化路径回归）。旧条文中“各仓独立实现、不跨仓 import”“sanitizeText/sanitizeError 保留正文功能性路径”被本条取代；显示漏斗 wiring 锁不变。`paseoGates.sanitizers` 仍为母版声明的三个精确名称：`sanitizeText`/`sanitizeError` 由收紧后的日志门禁直接执行路径/邮箱/凭据组合哨兵通过；本地非导出 `failureText`（真实降级公告出口）按实际用途以 `paseoGates.sanitizerTests.failureText={file:"tests/annotations/native-selection-menu.test.ts",needle:"派单145-C5 failureText 行为：…"}` 声明真实行为测试，测试断言路径/邮箱/凭据三类哨兵不残留且保留失败原因。未放宽任何门禁规则。
 - 状态：`active`
 - 来源：用户原始指令（2026-12-22 派单 139 扩展，依据 audit-138-z2 横扫结论与主控核对）。
 - 原始需求：所有把错误、告警文本显示给用户的出口（批注/目标/需求面板 setError、session.error、toast.error/notify、web 错误元素 textContent）都经过本仓唯一显示漏斗 `shared/sanitize.ts` 的 `formatDisplayError`；绝对路径不得出现；Node fs 错误码给中文；未识别英文保留脱敏后的细节并加中文说明；脱敏先于截断。规则与 MFO/RWS 一致（各仓独立实现，不跨仓 import）。**显示与正文分离**：`sanitizeText/sanitizeError` 仍用于服务端日志、抛错正文、RPC payload 与 agent 工具结果（会被发送/持久化/再次匹配），绝不加入路径脱敏，以免改写用户批注/目标/需求正文里的功能性路径。
@@ -703,7 +704,12 @@
   - `tests/shared/display-funnel.test.ts` :: `display-funnel: unquoted absolute paths with spaces are fully redacted (R1 semantics)`
   - `tests/shared/display-funnel.test.ts` :: `display-funnel: credentials redacted, unknown gains Chinese prefix, Chinese passes through`
   - `tests/shared/display-funnel.test.ts` :: `display-funnel: normal URLs / MIME / slash prose safe; redaction precedes truncation`
-  - `tests/shared/display-funnel.test.ts` :: `display-funnel: sanitizeText/sanitizeError keep functional paths in body/log text (display/body separation)`
+  - `tests/shared/display-funnel.test.ts` :: `派单145-C2/C4: sanitizeText/sanitizeError 作为日志与错误出口统一遮罩路径/邮箱/凭据，不再保留绝对路径`
+  - `tests/shared/display-funnel.test.ts` :: `派单145-C1 SW-Z2-01 回归: formatDisplayError 整段遮罩撇号路径、含空格括号路径、纯字母尾词，并保留原因与中文指引`
+  - `tests/shared/display-funnel.test.ts` :: `派单145-C1 凭据: formatDisplayError 遮罩带前缀变量名、撇号/空格路径内的配置与邮箱，保留失败说明`
+  - `tests/shared/sanitize.test.ts` :: `派单145-C2/C5: sanitizeText 与 sanitizeError 遮罩带空格路径、撇号路径、邮箱、带前缀变量名与全角凭据，保留原因且不改占位形态`
+  - `tests/shared/redaction-145.test.ts` :: `派单145-C3: 批注正文、目标全文、需求内容经真实持久化原样保留，绝不经日志/错误脱敏改写`
+  - `tests/annotations/native-selection-menu.test.ts` :: `派单145-C5 failureText 行为：原生选区菜单降级 console 日志与上报 detail 遮罩带空格/撇号路径、邮箱和带前缀凭据，保留失败原因`
   - `tests/shared/display-funnel-wiring.test.ts` :: `wiring: every client error-display exit uses formatDisplayError (no raw/body-funnel bypass)`
   - `tests/shared/display-funnel-wiring.test.ts` :: `wiring: display sinks never use the body/log funnel sanitizeError/sanitizeText`
   - `tests/browser.mjs` :: `R139: 桌面宽屏批注写入失败携带 fs 错误与私有路径——中文分类像素可读且零路径`

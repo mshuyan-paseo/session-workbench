@@ -170,3 +170,41 @@ test('C2 脱敏：降级 console 公告与上报 detail 不含原始错误对象
     assert.ok(!attempts[0]!.detail.includes('abcdefghijklmnopqrstuvwx'));
   } finally { console.warn = original; }
 });
+
+// 派单145-C5/C7：真实出口端到端回归——原生选区菜单注入失败时 failureText 产出的 console.warn
+// 与 onDegraded detail 必须同时遮住带空格路径、撇号路径、邮箱和带前缀变量名凭据，并保留失败原因。
+// 标题/注释中的 failureText 同时供 paseoGates.sanitizerTests.failureText 行为声明锚定。
+test('派单145-C5 failureText 行为：原生选区菜单降级 console 日志与上报 detail 遮罩带空格/撇号路径、邮箱和带前缀凭据，保留失败原因', async () => {
+  const specifier = '../../client/annotations/native-selection-menu.ts?c145-failure-text';
+  const fresh = await import(specifier);
+  const lines: unknown[][] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args); };
+  const attempts: Array<{ reason: string; detail: string }> = [];
+  // 路径用引号/全角标点分隔，模拟真实错误串；三段敏感信息合计仍在既有 200 字上限内可见占位符。
+  const rawReason = "选区菜单注入失败 PGPASSWORD=syntheticPGPassw0rd123 路径 'C:\\Program Files (x86)\\Secret App\\conf.yaml' 与 'C:\\Users\\O'Brien\\My Docs\\note.txt'；邮箱 sentinel.person@example.invalid 结束";
+  try {
+    const view = hostedView() as any;
+    view.__internalInstanceHandle.child.stateNode.canonical.publicInstance.setNativeProps = () => {
+      throw new Error(rawReason);
+    };
+    const hooks = { onDegraded: (report: { reason: string; detail: string }) => { attempts.push(report); } };
+    fresh.attachSelectionMenu(view, select, hooks);
+    await settle();
+    const announcement = lines.find(line => String(line[0]).includes('已降级'));
+    assert.ok(announcement, '真实降级必须公告一次');
+    assert.ok(announcement!.every(arg => typeof arg === 'string'), 'console 绝不直出原始错误对象');
+    assert.ok(attempts.length >= 1, '真实降级必须上报结构化 detail');
+    const detail = attempts[0]!.detail;
+    for (const out of [announcement!.join(' '), detail]) {
+      for (const forbidden of ['Program Files', '(x86)', 'Secret App', 'conf.yaml', "O'Brien", 'My Docs', 'note.txt', 'sentinel.person@example.invalid', 'syntheticPGPassw0rd123']) {
+        assert.ok(!out.includes(forbidden), `最终日志/上报不得残留 ${forbidden}: ${out}`);
+      }
+      assert.ok(out.includes('选区菜单注入失败'), `保留失败原因: ${out}`);
+      assert.ok(out.length <= 200, `受既有 200 字上限约束: ${out.length}`);
+    }
+    assert.ok(detail.includes('[REDACTED]'), `凭据占位符保留: ${detail}`);
+    assert.ok(detail.includes('[路径已隐藏]'), `路径占位符保留: ${detail}`);
+    assert.ok(detail.includes('[邮箱已隐藏]'), `邮箱占位符保留: ${detail}`);
+  } finally { console.warn = original; }
+});

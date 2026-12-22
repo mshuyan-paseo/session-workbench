@@ -1,7 +1,10 @@
 /**
- * Display funnel unit coverage (dispatch 139 extension). formatDisplayError keeps
- * the same semantics as MFO/RWS; sanitizeText/sanitizeError stay body/log-safe and
- * must NOT redact functional paths in user content (goals/requirements/annotations).
+ * Display funnel unit coverage (dispatch 139 extension, updated by dispatch 145).
+ * formatDisplayError and the log/error exits sanitizeText/sanitizeError all delegate
+ * private-text redaction to the shared master module (paths/credentials/emails).
+ * User-authored body text (goals/requirements/annotations) never passes through these
+ * log/error exits; it is persisted verbatim by its own stores (see the body-preservation
+ * regression in tests/shared/redaction-145.test.ts).
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -72,14 +75,48 @@ test("display-funnel: normal URLs / MIME / slash prose safe; redaction precedes 
   assert.equal(formatDisplayError(out), out);
 });
 
-test("display-funnel: sanitizeText/sanitizeError keep functional paths in body/log text (display/body separation)", () => {
-  // Body text sent to agents / persisted / re-matched must keep its paths.
-  const body = "目标工作目录 E:\\work\\proj 与批注引用 /home/user/proj/file.md 已保存";
-  assert.ok(sanitizeText(body).includes("E:\\work\\proj"), "sanitizeText must keep body paths");
-  assert.ok(sanitizeText(body).includes("/home/user/proj/file.md"), "sanitizeText must keep body paths");
-  assert.ok(sanitizeError(new Error("目标路径 E:\\work\\proj 已保存")).includes("E:\\work\\proj"), "sanitizeError must keep body paths");
-  // Credentials are still redacted in body/log text.
+test("派单145-C2/C4: sanitizeText/sanitizeError 作为日志与错误出口统一遮罩路径/邮箱/凭据，不再保留绝对路径", () => {
+  const body = "目标工作目录 E:\\work\\proj，与批注引用 /home/user/proj/file.md，已保存";
+  for (const out of [sanitizeText(body), sanitizeError(new Error(body))]) {
+    assert.ok(!out.includes("E:\\work\\proj") && !out.includes("work\\proj"), `日志/错误出口不得含 Windows 绝对路径: ${out}`);
+    assert.ok(!out.includes("/home/user/proj/file.md") && !out.includes("proj/file.md"), `日志/错误出口不得含 POSIX 绝对路径: ${out}`);
+    assert.ok(out.includes("[路径已隐藏]"), `保留路径占位符: ${out}`);
+    assert.ok(out.includes("已保存"), `保留失败原因/说明文字: ${out}`);
+  }
+  // Credentials remain redacted in the same log/error funnel.
   assert.equal(sanitizeError(new Error("token=abcdefghijklmnop")), "token=[REDACTED]");
-  // The display funnel, by contrast, redacts the same path.
+  // The display funnel redacts the same path with the same placeholder.
   assert.ok(!formatDisplayError(new Error("目标路径 E:\\work\\proj 已保存")).includes("E:\\work\\proj"));
+});
+
+test("派单145-C1 SW-Z2-01 回归: formatDisplayError 整段遮罩撇号路径、含空格括号路径、纯字母尾词，并保留原因与中文指引", () => {
+  const cases: Array<{ raw: string; forbidden: string[]; keep: string[] }> = [
+    { raw: "custom failure at 'C:\\Users\\O'Brien\\My Docs\\a.txt'", forbidden: ["O'Brien", "Brien", "My Docs", "a.txt"], keep: ["custom failure at", "操作失败："] },
+    { raw: "failed to launch C:\\Program Files (x86)\\SecretApp\\bin\\run.exe now", forbidden: ["Program Files", "(x86)", "SecretApp", "run.exe", "bin\\run"], keep: ["failed to launch", "操作失败："] },
+    { raw: "failed reading C:\\Users\\bob smith\\My Docs\\annual report now", forbidden: ["bob smith", "My Docs", "annual report", "report now"], keep: ["failed reading", "操作失败："] },
+    { raw: "D:\\Secret Area\\Annual Report\\final draft now", forbidden: ["Secret Area", "Annual Report", "final draft", "draft"], keep: ["操作失败："] },
+    { raw: "/home/o'brien/private/notes.txt now", forbidden: ["o'brien", "brien/private", "notes.txt"], keep: ["操作失败："] },
+    { raw: "open \"\\\\fileserver\\O'Brien share\\My Docs\\plan.txt\" failed", forbidden: ["fileserver", "O'Brien share", "My Docs", "plan.txt"], keep: ["open", "failed", "操作失败："] },
+    { raw: "open 'file:///E:/O'Brien Docs/private plan.txt' failed", forbidden: ["O'Brien Docs", "private plan.txt", "file:///"], keep: ["open", "failed", "操作失败："] },
+    { raw: "无法读取 E:\\私有目录\\a.txt，请检查权限后重试", forbidden: ["私有目录", "a.txt"], keep: ["无法读取", "请检查权限后重试"] },
+  ];
+  for (const c of cases) {
+    const out = formatDisplayError(new Error(c.raw));
+    for (const f of c.forbidden) assert.ok(!out.includes(f), `不得残留 ${f}: ${c.raw} -> ${out}`);
+    for (const k of c.keep) assert.ok(out.includes(k), `保留原因/指引 ${k}: ${out}`);
+    assert.equal(formatDisplayError(out), out, `幂等: ${out}`);
+    assert.ok(out.length <= SANITIZE_MAX_LENGTH);
+  }
+});
+
+test("派单145-C1 凭据: formatDisplayError 遮罩带前缀变量名、撇号/空格路径内的配置与邮箱，保留失败说明", () => {
+  const raw = "同步失败 C:\\Program Files (x86)\\Secret App\\conf.yaml 与 C:\\Users\\O'Brien\\My Docs\\note.txt；PGPASSWORD=syntheticPGPassw0rd123；用户token：syntheticFullWidth456；mail sentinel.person@example.invalid；Authorization: Bearer syntheticBearer789";
+  const out = formatDisplayError(new Error(raw));
+  for (const f of ["Program Files", "Secret App", "conf.yaml", "O'Brien", "My Docs", "note.txt", "syntheticPGPassw0rd123", "syntheticFullWidth456", "sentinel.person@example.invalid", "syntheticBearer789"]) {
+    assert.ok(!out.includes(f), `不得残留 ${f}: ${out}`);
+  }
+  assert.ok(out.startsWith("同步失败"), `保留中文失败原因且不重复加英文前缀: ${out}`);
+  assert.ok(out.includes("[REDACTED]"), out);
+  assert.equal(formatDisplayError(out), out);
+  assert.ok(out.length <= SANITIZE_MAX_LENGTH);
 });
