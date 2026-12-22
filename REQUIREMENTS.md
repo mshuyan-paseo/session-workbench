@@ -439,6 +439,9 @@
   - `tests/goal/pause-race.test.ts` :: `R46-01: 异步窗内 max_continuations 落盘不被覆写、零续跑`
   - `tests/goal/pause-race.test.ts` :: `R46-01: pause 落窗后显式 resume 仍解除并立即续跑（合法恢复不破坏)`
   - `tests/goal/pause-race.test.ts` :: `R46-01: open.before 切号恢复对 user_stopped 仍可覆盖续跑（allowOverride 保留）`
+  - `tests/goal/pause-race.test.ts` :: `R1-A: pause 插入原双事务间隙（守卫后/写resuming前）绝不照发 sendGoal`
+  - `tests/goal/pause-race.test.ts` :: `R1-B: sendGoal 期间 pause 成功返回后零 confirm 定时器且无 confirmPending`
+  - `tests/goal/pause-race.test.ts` :: `R1-C: sendGoal 期间 pause 且发送失败时 stallAndRetry 不覆写 user_paused 且零 retry 定时器`
 
 ### REQ-18：用户要求目标模式运营时 AI 可经确定性边界核实自启目标
 - 状态：`active`
@@ -655,6 +658,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 137-B 返工 R1，主控验收发现 SW-R46-01 残余窗口，基线 dev `674536d`，追加提交仅推 dev 不发版）：① R1-A 双事务 TOCTOU——`sendContinuation` 新鲜读守卫（!active/turnId 防重/达上限/停机终态）与写 resuming 合并同一 `tx.run`（零间隙），未获准写入立即 return 不发送；另加发送前终检覆盖合并事务提交后到 sendGoal 的瞬窗。② R1-B/C 定时器泄漏——`writeLoop` 改返回 `Promise<boolean>`（被拦截 false/写入或幂等一致 true），`stallAndRetry` 收 false 立即 return 不挂 retry；后置增量 tx 仅真正提交（postSendCommitted）才设 confirmPending/注册 confirm。新增 pause-race R1-A/B/C 3 条最坏时序（674536d 上 3 红→绿）。REQ-17 绑定同步。全门禁绿 + sync-gates 0 违规。证据 `fix-137b/sw-r1-red.log`/`sw-r1-green.log`/`sw-r1-gates.log`。
 - `2026-12-22`（派单 137-B，R46 集中根治，audit-136-z2 立项，基线 dev `14e2c72` / v0.2.1，仅推 dev 不发版）：① SW-R46-01 必修——`server/goal/engine.ts` `writeLoop`/续跑增量 tx 新鲜读复查停机终态（user_paused/user_stopped/max_continuations，正常在途 reconcile 绝不覆写；仅显式合法恢复可覆盖 blocked，user_paused 仅 resume 自身事务清除），`sendContinuation` 于 `sendGoal` 前增新鲜读守卫，根治 hasActiveWork/getOpenRequirements 异步窗竞态；新增 `tests/goal/pause-race.test.ts` 6 条最坏时序对抗（旧代码 5 红→绿）。② SW-R46-04——`shared/sanitize.ts` SECRET_KEY_VALUE 键侧容忍 JSON 闭引号、值侧接受带引号串（与母版 S9 同口径），sanitize.test.ts 增 JSON 引号键用例（红→绿）。③ SW-R46-07——`tests/host-theme.mjs` effectiveBg 沿祖先链完整 alpha 合成至不透明层/文档根主题底色；新增 `tests/shared/host-theme.test.ts` 真实浏览器 4 用例（旧 3 红→绿）。④ SW-R46-03/05/06——browser/native-ui 默认证据目录收回 tmpdir、native-ui 移植 SW-01 有界收尾、browser catch 诊断保护；新增 `tests/shared/test-asset-contract.test.ts` 契约锁（3 红→绿）。⑤ SW-R46-02——REQ-09 场景 4 计数 57/57 + 135-B WCAG 验收入档绑定、OVERVIEW/browser 注释同步、index.server.ts 陈旧 0.22.1 注释纠偏。⑥ C1——manifest `requirements.paseo` >=0.22.0→>=0.22.2（母版 137-M 已就绪，--apply 同步门禁）。REQ-09/15/17 绑定同步。红基线与全门禁证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
 - `2026-12-22`（派单 134-C，SW-01 可选优化，audit-133-g1 立项，基线 dev `24fc9b8a` / v0.2.1，仅推 dev 不发版）：`tests/browser.mjs` 收尾健壮化——finally 中裸 `await browser.close(); await server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程），失败仅记脱敏诊断（home 前缀→~ 归一后经统一 sanitizeError 漏斗），收尾瞬时竞态不再把 55/55 PASS 主结果翻成非确定 exit 1，也绝不吞掉主流程自身失败。属测试资产健壮性改动，不适用生产红基线；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。REQ-09 增补验收场景 4。生产代码零改动。
 

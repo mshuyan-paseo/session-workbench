@@ -201,6 +201,56 @@ test("R46-01: pause 落窗后显式 resume 仍解除并立即续跑（合法恢�
   await f.engine.dispose(); await f.tx.dispose();
 });
 
+// ---- 派单 137-B 返工 R1：双事务 TOCTOU 与停机后定时器泄漏（先红后绿） ----
+
+test("R1-A: pause 插入原双事务间隙（守卫后/写resuming前）绝不照发 sendGoal", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "竞态目标" });
+  // 拦截 tx.run：在第 2 次事务（旧=写resuming，新=发送前终检）开始前注入真实 pause。
+  const tx = f.tx as any;
+  const origRun = tx.run.bind(tx);
+  let n = 0; let inPause = false;
+  tx.run = async (id: string, fn: any) => {
+    if (!inPause) { n++; if (n === 2) { inPause = true; await f.engine.control({ agentId: "a", action: "pause" }); inPause = false; } }
+    return origRun(id, fn);
+  };
+  await f.turnAfter("a", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(f.sends.length, 0, "pause 落在事务间隙时绝不照发续跑");
+  assert.equal(f.goal("a")!.continuationCount, 0);
+  await f.engine.dispose(); await f.tx.dispose();
+});
+
+test("R1-B: sendGoal 期间 pause 成功返回后零 confirm 定时器且无 confirmPending", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "竞态目标" });
+  const eng = f.engine as any;
+  const origSend = eng.sendGoal.bind(eng);
+  eng.sendGoal = async (...args: any[]) => { await f.engine.control({ agentId: "a", action: "pause" }); return origSend(...args); };
+  await f.turnAfter("a", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.goal("a")!.loop?.reason, "user_paused");
+  assert.equal(eng.confirmPending.has("a"), false, "停机后绝不泄漏确认状态");
+  assert.equal(f.clock.pending(), 0, "停机后绝不挂 confirm 定时器");
+  await f.engine.dispose(); await f.tx.dispose();
+});
+
+test("R1-C: sendGoal 期间 pause 且发送失败时 stallAndRetry 不覆写 user_paused 且零 retry 定时器", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "竞态目标" });
+  const eng = f.engine as any;
+  eng.sendGoal = async () => { await f.engine.control({ agentId: "a", action: "pause" }); throw new Error("宿主暂时不可用"); };
+  await f.turnAfter("a", "t1", { kind: "completed" });
+  await flush();
+  assert.equal(f.goal("a")!.loop?.reason, "user_paused", "发送失败重试绝不覆写暂停态");
+  assert.equal(f.clock.pending(), 0, "停机后绝不挂 retry 定时器");
+  await f.engine.dispose(); await f.tx.dispose();
+});
+
 test("R46-01: open.before 切号恢复对 user_stopped 仍可覆盖续跑（allowOverride 保留）", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity" });

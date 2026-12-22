@@ -1283,7 +1283,9 @@ export class GoalEngine {
     const now = this.clock.now();
     this.confirmPending.delete(agentId);
     this.confirmIdleScan.delete(agentId);
-    await this.writeLoop(agentId, { state: "stalled", reason, since: now, attempts, lastTurnId: goal.loop?.lastTurnId ?? null });
+    // R1-C：writeLoop 被停机终态/已关闭拦截（返回 false）时立即 return，绝不挂重试定时器。
+    const wrote = await this.writeLoop(agentId, { state: "stalled", reason, since: now, attempts, lastTurnId: goal.loop?.lastTurnId ?? null });
+    if (!wrote) return;
     if (!RETRYABLE_REASONS.has(reason) || attempts >= this.maxRetries) return;
     const delay = this.backoffMs[Math.min(attempts, this.backoffMs.length - 1)] ?? 30_000;
     this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "retry" })); }, delay);
@@ -1322,17 +1324,35 @@ export class GoalEngine {
         ? `${continuationRef}-${createHash("sha256").update(turnId).digest("hex").slice(0, 8)}`
         : continuationRef;
     const now = this.clock.now();
-    // SW-R46-01：sendGoal 前新鲜读守卫——异步窗（hasActiveWork/getOpenRequirements）内落盘的停机态/已关闭/同回合防重一律中止，彻底消除照发续跑竞态。
-    let aborted = false;
+    // R1-A：新鲜读守卫（!active/turnId 防重/达上限/停机终态）与写 resuming 合并同一事务（零间隙），
+    // 未获准写入立即 return 不调用 sendGoal，消除「守卫后/写前」双事务 TOCTOU。
+    let sendAuthorized = false;
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
-      if (!fresh || !fresh.active) { aborted = true; return; }
-      if (turnId !== null && fresh.lastContinuedTurnId === turnId) { aborted = true; return; }
-      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) { aborted = true; return; }
+      if (!fresh || !fresh.active) return;
+      if (turnId !== null && fresh.lastContinuedTurnId === turnId) return;
+      if (fresh.continuationCount >= fresh.maxContinuations) return;
+      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) return;
+      await tx.write({
+        [GOAL_METADATA_KEY]: {
+          ...fresh,
+          updatedAt: this.clock.now(),
+          loop: { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? fresh.loop?.lastTurnId ?? null },
+        },
+      });
+      sendAuthorized = true;
     });
-    if (aborted) return;
-    // 先写 resuming（胶囊接力中），再发送。
-    await this.writeLoop(agentId, { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? goal.loop?.lastTurnId ?? null }, { blocked: allowOverride });
+    if (!sendAuthorized) return;
+    // R1-A：发送前终检——合并事务提交后到 sendGoal 之间落盘的停机态/已关闭/达上限/同回合防重一律中止。
+    let preSendAborted = false;
+    await this.options.tx.run(agentId, async tx => {
+      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      if (!fresh || !fresh.active) { preSendAborted = true; return; }
+      if (turnId !== null && fresh.lastContinuedTurnId === turnId) { preSendAborted = true; return; }
+      if (fresh.continuationCount >= fresh.maxContinuations) { preSendAborted = true; return; }
+      if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) { preSendAborted = true; return; }
+    });
+    if (preSendAborted) return;
     try {
       await this.sendGoal(agentId, text, action, ref);
     } catch (error) {
@@ -1340,11 +1360,13 @@ export class GoalEngine {
       await this.stallAndRetry(agentId, { ...goal, loop: { state: "stalled", reason: "send_failed", since: now, attempts: nextAttempts, lastTurnId: turnId } }, "send_failed");
       return;
     }
+    // R1-B：后置增量仅在真正提交写入时才设置 confirmPending/注册 confirm 定时器，停机/已关闭绝不泄漏。
+    let postSendCommitted = false;
     await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!fresh || !fresh.active) return;
       if (turnId !== null && fresh.lastContinuedTurnId === turnId) return;
-      // SW-R46-01：增量 tx 新鲜读复查停机终态，暂停/停止/达上限绝不递增续跑计数。
+      if (fresh.continuationCount >= fresh.maxContinuations) return;
       if (isTerminalStopLoop(fresh.loop) && !(fresh.loop!.reason !== "user_paused" && allowOverride)) return;
       await tx.write({
         [GOAL_METADATA_KEY]: {
@@ -1358,7 +1380,9 @@ export class GoalEngine {
           loop: { state: "resuming", reason: null, since: now, attempts: nextAttempts, lastTurnId: turnId ?? fresh.loop?.lastTurnId ?? null },
         },
       });
+      postSendCommitted = true;
     });
+    if (!postSendCommitted) return;
     // 确认窗口：窗口内无回合开始转 relay_missed。
     this.confirmPending.add(agentId);
     if (trigger.kind === "startup" || trigger.kind === "agent-update") this.confirmIdleScan.add(agentId);
@@ -1367,19 +1391,21 @@ export class GoalEngine {
   }
 
   /** 幂等写 loop：状态/原因/计数/回合未变则不写（避免 agent_update 反馈循环）。 */
-  private async writeLoop(agentId: string, loop: GoalLoop, stopOverride?: { blocked?: boolean }): Promise<void> {
-    await this.options.tx.run(agentId, async tx => {
+  /** R1-B/C：返回是否实际写入或幂等已一致；被 !active/停机终态守卫拦截返回 false（调用方据此不挂定时器）。 */
+  private async writeLoop(agentId: string, loop: GoalLoop, stopOverride?: { blocked?: boolean }): Promise<boolean> {
+    return await this.options.tx.run(agentId, async tx => {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
-      if (!fresh || !fresh.active) return;
+      if (!fresh || !fresh.active) return false;
       // SW-R46-01：新鲜读复查停机终态——正常在途 reconcile 绝不覆写 user_paused/user_stopped/max_continuations；
       // 仅显式合法恢复（stopOverride.blocked）可覆盖 blocked，user_paused 只由 resume 自身事务清除。
       if (isTerminalStopLoop(fresh.loop)) {
         const sameStop = loop.state === "stalled" && loop.reason === fresh.loop!.reason;
-        if (!sameStop && !(fresh.loop!.reason !== "user_paused" && stopOverride?.blocked === true)) return;
+        if (!sameStop && !(fresh.loop!.reason !== "user_paused" && stopOverride?.blocked === true)) return false;
       }
       const prev = fresh.loop;
-      if (prev && prev.state === loop.state && prev.reason === loop.reason && prev.attempts === loop.attempts && prev.lastTurnId === loop.lastTurnId) return;
+      if (prev && prev.state === loop.state && prev.reason === loop.reason && prev.attempts === loop.attempts && prev.lastTurnId === loop.lastTurnId) return true;
       await tx.write({ [GOAL_METADATA_KEY]: { ...fresh, loop, updatedAt: this.clock.now() } });
+      return true;
     });
   }
 
