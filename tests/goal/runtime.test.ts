@@ -284,4 +284,9 @@ test("decide 文案与提示：状态标签表齐全，受阻/已停都有恢复
   }
   assert.ok(GOAL_STOP_REASON_HINT.quota_wait.includes("不会自动重试"));
   assert.ok(GOAL_STOP_REASON_HINT.user_paused.includes("普通对话不会解除暂停"));
+  // 派单145：手动停止由真实用户的下一条消息解除，提示不得再暗示只能点「继续」才恢复。
+  assert.ok(GOAL_STOP_REASON_HINT.user_stopped.includes("直接发消息"), "user_stopped 提示说明发消息即可恢复");
+  assert.ok(GOAL_STOP_REASON_HINT.user_stopped.includes("正常结束"), "user_stopped 提示说明该轮正常结束后继续");
+  assert.ok(GOAL_STOP_REASON_HINT.user_stopped.includes("点「继续」"), "仍可通过点「继续」立即恢复");
+  assert.ok(!/只能|才(?:能|会)恢复|须点/.test(GOAL_STOP_REASON_HINT.user_stopped), "不再有“点继续才能恢复”的旧说法");
 });

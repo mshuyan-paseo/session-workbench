@@ -87,7 +87,7 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
 
 /** 停下时告诉用户怎么恢复（面板提示位）。 */
 export const GOAL_STOP_REASON_HINT: Record<GoalStopReason, string> = {
-  user_stopped: "点「继续」或在对话中明确要求继续目标即可恢复。",
+  user_stopped: "直接发消息即可恢复：该轮正常结束后目标继续推进；也可以点「继续」立即恢复。",
   user_paused: "点「继续」后恢复自动续跑；普通对话不会解除暂停。",
   turn_failed: "查看会话报错并处理后再点「继续」；不会自动重试。",
   network_timeout: "检查网络后再点「继续」；不会自动重试。",

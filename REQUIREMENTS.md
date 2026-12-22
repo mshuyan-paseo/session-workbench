@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-23`（派单 143-B 并入 R56：切号/切换 Provider/切换模型后目标必须延续，只清故障类受阻、每次真实切换至多接力一次，计入连续续跑次数）
+- 最后更新：`2026-12-23`（派单 145：手动停止由真实用户下一条消息解除并同步提示文案；切号事实改用守卫持久编号 `lastSwitch`/目标 `lastSwitchId`，删除内存 `switching→idle` 判定；接入共享脱敏模块并关闭 SW-Z2-01 与日志门禁 3 个声明项）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -69,6 +69,9 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `SW-03: 已关闭文档（active:false, status:deleted, continuationCount:30）下 goalViewFromMetadata 返回 null，GoalEditScreen 走 set，GoalPanel 渲染 R2-G5-04 错误关闭态`
 
 ### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
+> **2026-12-23 派单 145 改定（设计四点五节第 8、9 条，优先于下方 143-B/R56 旧注中冲突内容）**：
+> ① **手动停止的解除**：`onTurnAfter` 不再对真实用户回合跳过 `user_stopped`。真实用户消息开始新一轮时（`onTurnBefore` 判定入站为真实 `user_message` 且非等待中的自动回合）立即清除 `user_stopped`；该轮 `completed` 清零计数并清除受阻/无进展/上限后空闲续跑一条（含目标全文），`failed` 转受阻零续跑，再次 `canceled` 重新记 `user_stopped`；手动暂停仍只由用户点「继续」/显式继续解除。自主续跑、子会话通知/其他会话消息/定时任务/无入站消息的回合都不算用户操作，不清除 `user_stopped`。提示文案 `GOAL_STOP_REASON_HINT.user_stopped` 同步改为「直接发消息即可恢复：该轮正常结束后目标继续推进；也可以点「继续」立即恢复。」切换 Provider 后宿主带交接内容（handoff attachment + provider_switch 标记）的首条消息须由真实 0.22.2 宿主确认仍被识别为真实用户消息。
+> ② **切号事实持久编号**：`switch-guard.json` 新增可选 `lastSwitch:{id:string,at:number}`（账号插件仅在确实换到另一账号且事务成功时更新，跨重启保留，不含账号信息）。`SwitchGuard.lastSwitch(provider, agentId)` 只读该持久编号（缺失/非法/非 antigravity 为 null；不因心跳陈旧/PID 退出丢失）。目标文档新增可选 `lastSwitchId`：首次在守卫空闲时见到 `lastSwitch` 只记基线不当切换；编号变化且守卫空闲才记一次真实切号（清故障类受阻、授予本次接力一次），守卫忙期间零发送且不更新基线；删除内存 `settledSwitch`/`guardLastStatus` 判定，不留两套。旧版账号插件无该字段时仅 `switching→idle` 不算切号，不接力，未确认的切换中断还原为真实上一回合结果（受阻/已停等用户）。规则7 仍成立：`quota_wait` 直接恢复 idle 且编号不变不算切换。暂停/上限/无进展/手动停止终态不因切号解除；已处理编号照常持久化避免后续误判。
 > **2026-12-23 派单 143-B 并入 R56（用户新增，design-goal-state-machine.md 四点五节；优先于下方旧注/旧条文中“切 Provider 或模型、切号落定不接力/只按 completed 续跑”的冲突内容）**：用户原话“Antigravity 自动切号、切换 Provider、切换模型，都不能让目标失效；不能自动延续时，要把目标重新设置进去”。切换只认确定事实：切号守卫由忙转落定；会话 Provider 与 `lastActiveProvider` 不同；模型与 `lastActiveModel` 不同（模型切换不重开会话，由 `agent_update` 状态更新识别）；单纯重开会话/宿主重启不算切换。规则：①目标正文、生效、暂停数据不变；②切换造成的 `canceled/failed` 记为切换中断（`lastTurn.interruptedBySwitch`），不记 user_stopped/受阻，切换期间零发送；③切换落定清除故障类受阻（额度/网络/Provider报错/进程退出/会话关闭/续跑发送失败/未送达），不解除手动暂停、用户手动停止、次数上限、连续无进展，不清零计数；④落定后由同一 `decide` 判定：实时运行/排队、等待子会话或等待用户不发，确实空闲且未完成才发送**恰好一条**带目标全文的 `goal-relay`，新会话 `open.before` 仍注入规则全文与 4 工具；⑤幂等键为 `switch:<本次切换id>:<turnId>`，不被切换前已续跑的同一 turnId 阻挡，重复事件/快速连续切换只按最终事实接力一次；⑥接力计入 `continuationCount`，反复切换受上限约束，切换后再次失败转受阻等下一次真实切换或用户；⑦全账号耗尽没有切成（`quota_wait` 直接恢复 idle）不算切换，保持受阻不自动续跑。
 > **宿主源码核实（fix-143b/r56-host-cancel-evidence.md）**：运行中切 Provider 经 `interruptRunForSwitch→cancelAgentRunBefore(agentId,"switch")→cancelRun→session.interrupt()`，与手动 Stop `cancelAgentRun(agentId,"stop")→同一 session.interrupt()` 不传 cause；宿主与 Provider 对两者发出同一 `turn_canceled`（ACP/Claude 为 `reason:"Interrupted"`），落定等待者才可能带 `provider switched`；模型切换 `setAgentModel` 不主动取消，若 Provider 内部以 canceled 结束也是同一 reason。取消事件当时无法与手动停止区分，本引擎不用时间间隔猜测，也不事后把普通 user_stopped 覆盖为接力；仅对确定的守卫 switching 期间中断按切换中断处理。该不可区分边界如实列报告待主控。
 > **2026-12-23 派单 143-B 改定（依据：design-goal-state-machine.md 主控定稿、dispatch-143-b.md §五）**：原“切号重启/重开空闲自动接力续跑”被状态机取代——是否续跑只看宿主 `agent.turn.after` 的上一回合结果事实与实时等待事实：仅上一回合 `completed`、目标生效未暂停/未停止/次数未用尽、且本机与远端均无等待子会话/后台工作时，由 `decide` 返回 `resuming/continue` 才发送一次；切换 Provider、切号重开、插件重启后若上一回合失败/中止/结果无法确认，一律不自动接力（受阻或状态未知）。旧文档 `loop.state` 只读兼容换算为事实，新写入不再保存运行/接力结论。以下旧验收条文中与本注冲突之处已被取代，保留原文仅作历史追溯。
@@ -102,8 +105,13 @@
   - `tests/goal/fingerprint.test.ts` :: `指纹严格区分 undefined 与 0：waitingOn 缺失→0 同样触发 reconcile`
   - `tests/goal/fingerprint.test.ts` :: `指纹去重防反馈环：续跑后仅 metadata 自写入（状态/工作字段不变）不重复续跑`
   - `tests/goal/mid-session.test.ts` :: `真实 ACP 回环：5 轮续跑 messageId 定长 ≤120、无二次嵌套、lastContinuedTurnId ≤128、防重仍有效（派单 73-A）`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `派单145-B4 旧版账号插件无 lastSwitch：仅 switching→idle 不算切换、不清受阻、零接力，保持等用户`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `派单145-B2/B5/B6 基线不接力；守卫忙时忽略新编号且不写文档；空闲后仅处理一次、重复事件与重启不重发`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `派单145-B7/B8 重启后补判新编号：故障受阻清一次并接力；手动暂停/手动停止/上限/无进展不解除；快速多次按最终编号一次`
+  - `tests/goal/r37-switch-guard.test.ts` :: `派单145-B1: lastSwitch 可选持久编号——缺省/旧写入器返回 null，合法对象原样读取，非法形状 fail-open，非 antigravity 不读`
 
 ### REQ-03：续跑不误催、不盲续、有上限
+> **2026-12-23 派单 145 改定（设计四点五.8、§五.2）**：手动停止（`user_stopped`）改由真实用户的下一条消息解除——该消息开始新一轮时即清除，正常结束按正常流程续跑一次，失败转受阻零续跑，再次中止重新记为已停；手动暂停仍只由「继续」/显式要求继续解除。非真实用户回合（自主续跑、子会话通知、其他会话消息、定时任务、无入站消息）不清除 `user_stopped` 也不清零计数。下方 143-B 注中“真实用户回合正常结束不解除被中止”的旧表述被本条取代。
 > **2026-12-23 派单 143-B 改定（依据：design-goal-state-machine.md §四–§七、dispatch-143-b.md §五；用户原话“任何失败都停在受阻等用户，不重试、不探测、不依据账号切换或其他会话的情况恢复”）**：① 退役失败退避重试、额度恢复自动续跑、异常中断后的自动接力；任何失败（额度耗尽、网络超时、Provider 报错、进程退出、发送失败、会话关闭、被中止）零续跑、零重试、零次数消耗，胶囊如实显示真实原因。② 只有三条同时满足才续跑：上一回合正常结束（宿主 `turn.after outcome.kind=completed`，不靠 idle 推断）、目标未完成（未暂停/未停止/次数未用尽）、无等待中的子会话或后台工作（本机+远端）。③ 次数上限含义改为无人参与时连续自动续跑次数，默认为 30；真实用户消息即清零；连续 3 次自动续跑回合无工具调用/需求状态变化/子会话变化 → 已停·没有新进展。④ 远端断线/无法确认子会话结束视为仍在等待，不设等待上限，到期也绝不续跑，仅如实显示主机离线。⑤ 只有用户点继续、真实用户回合中 AI 明确调用 `session_goal_update`，或真实用户回合正常结束（清除受阻/无进展/次数上限，不解除手动暂停与被中止）才解除对应停止原因。以下旧条文与本节冲突处已被取代。
 - 状态：`active`
 - 来源：用户原始指令（2026-12-19 用户批准，`dispatch-52-session-workbench.md` §1 续跑引擎条款）
@@ -376,6 +384,7 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `SW-06: createGoalLiveStore.start 与 stop 竞态在 agents.list 返回后立即 release 订阅且不挂载`
 
 ### REQ-17：目标胶囊如实反映执行状态并可恢复
+> **2026-12-23 派单 145 同步**：手动停止解除与提示文案——真实用户发消息开始新一轮即解除 `user_stopped`，面板/胶囊提示由 `GOAL_STOP_REASON_HINT.user_stopped` 给出新口径「直接发消息即可恢复：该轮正常结束后目标继续推进；也可以点「继续」立即恢复。」，不再出现只能点「继续」才能恢复的旧说法；手动暂停提示保持“普通对话不会解除暂停”。切号/切换后的「即将继续」「运行中」「受阻」「已停」仍全部由同一 `decide` 输出。
 > **2026-12-23 派单 143-B 改定（依据：design-goal-state-machine.md，取代 deriveGoalRuntime 与 loop 结论）**：目标文档只保留事实与计数（意图/暂停 `paused`、宿主上一回合结果 `lastTurn`、阻碍 `obstruction`、计数、发送前写入的 `continuationIntent`/`continuedTurnIds`），状态一律由 `shared/goal/runtime.ts decide(facts, now)` 纯函数按 11 级顺序现算：隐藏→已暂停→状态未知(无实时快照)→等待你确认(未处理权限/显式确认)→运行中(实时在跑且有排队回合且无未解除停止原因)→未运行·原因(会话在跑但目标受阻/已停，不因对话变绿)→等待子任务(含主机离线注明)→受阻·具体原因→已停·原因→续跑(仅上一回合 completed 等条件命中，唯一允许发送续跑的状态)→状态未知。引擎/胶囊/面板共用同一函数与文案；灵动岛契约见报告由主控安排接入。旧 `loop.state` 只读兼容换算，新写入不再保存结论。以下旧验收条文中与本注冲突之处已被取代。
 - 状态：`active`
 - 来源：用户原始指令（2026-12-19，派单 58 `paseo-island/dispatch-58-goal-runtime-truth.md` §一原话要点）
@@ -451,7 +460,9 @@
   - `tests/goal/runtime.test.ts` :: `decide 4 等待你确认：未处理权限请求/显式确认优先于运行中与等待子任务`
   - `tests/goal/runtime.test.ts` :: `decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对话中 > 等待子任务 > 受阻/已停 > 续跑`
   - `tests/goal/state-machine.test.ts` :: `R55 续跑用尽后普通对话：显示未运行·真实原因，不因对话变绿；真实用户回合正常结束才清零恢复续跑`
-  - `tests/goal/state-machine.test.ts` :: `R55 手动停止后普通对话：保持已停·上一回合被中止，不因对话变绿，也不因普通回合正常结束自动解除`
+  - `tests/goal/state-machine.test.ts` :: `派单145-A1/A2 手动停止由下一条真实用户消息解除：回合开始即清 user_stopped，该轮正常结束后续跑一条并核对目标全文`
+  - `tests/goal/state-machine.test.ts` :: `派单145-A3/A4 手动停止后用户消息的回合失败转受阻零续跑、再次被中止重新记为已停`
+  - `tests/goal/state-machine.test.ts` :: `派单145-A5/A6 手动暂停不被真实用户消息解除；自主续跑/子会话通知/无入站消息等非真实用户回合不清除 user_stopped`
   - `tests/goal/state-machine.test.ts` :: `R55/R143-B 用户明确要求继续：真实用户回合中 session_goal_update 清除停止原因与计数、恢复循环；工具返回值说明已恢复`
   - `tests/goal/state-machine.test.ts` :: `R55 自主续跑触发的 session_goal_update 不清零、不恢复停止原因；工具返回值说明未恢复`
   - `tests/goal/state-machine.test.ts` :: `派单143-B 错误分类：额度/网络超时/Provider报错/进程退出/发送失败/会话关闭各一例，零续跑零耗次零重试，胶囊显示真实原因`
@@ -616,6 +627,7 @@
   - `tests/native-ui.mjs` :: `派单83 N16: 需求面板移动底抽屉`
 
 ### REQ-23：切号期间禁止目标续跑打扰切号，落定后按需续跑（R37）
+> **2026-12-23 派单 145 改定（设计四点五.9）**：账号切号是否发生不再由内存观察 `switching→idle` 判定（删除 `settledSwitch`/`guardLastStatus`），改读守卫文件持久 `lastSwitch:{id,at}` 并与目标文档 `lastSwitchId` 比较：首次见到只记基线；编号变化且守卫空闲才算一次切换（清故障受阻、每次至多一条 `goal-relay`）；守卫忙只保证零发送并保持观察，不写基线；重启后同样补判；旧版账号插件无该字段时不识别切号、不接力，未确认的切换中断还原为真实回合结果停在受阻/已停等用户。守卫 fail-open/三态 `status`/`isBusy`/`watchAgent` 去抖与生命周期语义保持不变；`quota_wait` 直接恢复 idle（编号不变）仍不算切换。
 > **2026-12-23 派单 143-B 并入 R56（design-goal-state-machine.md 四点五节）**：本节与下方 143-B 改定注及旧条文中“quota_wait 落盘后释放监听”“切号期间失败/中止落定后按最后事实落盘受阻/已停、不自动接力”“落定只发 goal-continue”等冲突内容被本条取代。真实账号切号（守卫 `switching` 进行中→落定 idle，或 `quota_wait` 中先观察到进入 `switching` 再落定）是确定切换事实：切号期间零发送；由切号造成的 `canceled/failed` 记切换中断，不落 user_stopped/turn_failed/其他受阻；落定清除故障类受阻（含此前额度/网络/报错/发送失败等），保留手动暂停/用户停止/次数上限/无进展；空闲未完成时经 `decide` 返回 `resuming/continue` 发送恰好一条 `goal-relay`（带目标全文，计入续跑次数），账号插件已续上运行/排队时零重复；`quota_wait` 直接恢复 idle 不算真实切号，保持受阻不自动续跑。引擎在额度等待期间保留守卫监听以识别后续真实 `switching→idle`，该监听释放见 dispose/pause/终态/close；监听轮询是外部守卫观察，不是按时间自动恢复。
 > **2026-12-23 派单 143-B 改定（依据：design-goal-state-machine.md §四；dispatch-143-b.md §五）**：切号守卫读取器 fail-open 契约保留；引擎侧总闸仍保证真实切号进行中零发送、不写 loop 结论；`quota_wait` 如实落盘受阻原因“额度已用完”并释放监听；切号期间失败/中止先只记 `lastTurn` 事实，落定后按最后事实落盘受阻/已停，绝不自动恢复；账号插件自行续上并正常结束的回合按正常流程判定，本引擎不重复发送、不探测其他会话或额度来恢复。旧“canceled 不记 user_stopped / 落定空闲自动续跑一次 / 写 loop.resuming”等被取代。
 - 状态：`active`
@@ -641,14 +653,14 @@
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-A8: 无暂缓会话时零轮询零句柄，isBusy 仍按需读取`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B0: 非 antigravity provider 不受守卫影响，回合完成照常续跑`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B1: 真实切号进行中（draining/switching/reloading/recovery）任何触发源零发送零结论写入`
-  - `tests/goal/r37-engine-state.test.ts` :: `R37-B2（R56 改契约）: 切号期间 canceled 是切换中断暂不落 user_stopped；落定后清除/不落阻碍并空闲接力恰好一次`
+  - `tests/goal/r37-engine-state.test.ts` :: `R37-B2（派单145 改契约）: 切号期间 canceled 是切换中断暂不落 user_stopped；落定且持久编号变化后清除/不落阻碍并空闲接力恰好一次`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂重试定时器；落定后仍停在受阻等用户`
-  - `tests/goal/r37-engine-state.test.ts` :: `R37-B4（R56 改契约）: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除后按切换接力恰好发送一条带目标全文的接力`
+  - `tests/goal/r37-engine-state.test.ts` :: `R37-B4（派单145 改契约）: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除且编号变化后按切换接力恰好发送一条带目标全文的接力`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5a: 落定时切号插件已自动续跑（running/nextTurnPending）→ 零重复发送，胶囊显示运行中`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5b: 落定时会话在等待子任务 → 等待子任务零发送`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5c: 落定时目标已手动暂停 → 零发送保持已暂停`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5d: 落定时空闲且未被自动续跑 → 只发一条最新续跑消息，重复落定不重发`
-  - `tests/goal/r37-engine-state.test.ts` :: `R37-B6: 切号前已 user_stopped / max_continuations 的目标在落定后仍保持阻断不误恢复`
+  - `tests/goal/r37-engine-state.test.ts` :: `R37-B6（派单145 改契约）: 切号前已 user_stopped / max_continuations 的目标，真实切号落定后仍保持阻断不误恢复`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B7: pause/archive/close/dispose 均释放切号监听，落定不再触发续跑`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B8: open.before 撞切号——completed 事实在位才暂缓不排 1500ms 定时器，仍注入全部 4 工具与规则；暂停保护保留`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B9: 守卫文件缺失/陈旧时引擎放行，completed 事实照常触发续跑`

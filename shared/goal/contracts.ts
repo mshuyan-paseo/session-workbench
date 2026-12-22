@@ -181,6 +181,11 @@ export const goalDocSchema = z.object({
   resumeRequestedAt: z.number().int().nonnegative().optional(),
   /** 派单 143-B / R56：一次确定发生的切换（切号落定/Provider 变化/模型变化）授予的接力资格；每次切换最多一条接力。 */
   switchRelay: z.object({ id: z.string().min(1).max(160), at: z.number().int().nonnegative() }).optional(),
+  /**
+   * 派单 145（设计四点五.9）：已见过/已处理的最近一次账号切号持久编号（守卫文件 lastSwitch.id 基线）。
+   * 首次见到只记基线不当切换；编号变化且守卫空闲时才记一次真实切号（授予本次接力资格）。
+   */
+  lastSwitchId: z.string().min(1).max(256).optional(),
   /** 派单 143-B：已触发过续跑的最近 turnId 键（有界，重启后仍防重）。 */
   continuedTurnIds: z.array(z.string().min(1).max(300)).max(64).optional(),
   /** 派单 143-B（R52）：远端等待事实记录。 */

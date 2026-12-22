@@ -43,10 +43,22 @@ export interface SwitchGuardOptions {
 
 export type SwitchGuardStatus = "idle" | "switching" | "quota_wait";
 
+/** 派单 145（设计四点五.9）：账号插件在确实换到另一账号且事务成功后写出的持久切号事实（不含账号信息）。 */
+export interface SwitchGuardLastSwitch {
+  id: string;
+  at: number;
+}
+
 export interface SwitchGuard {
   isBusy(provider: string, agentId: string): boolean;
   /** 派单 109-B（F4）：三态权威——idle 放行 / switching 切号进行中 / quota_wait 全耗尽等待额度恢复。 */
   status(provider: string, agentId: string): SwitchGuardStatus;
+  /**
+   * 派单 145：读取账号插件持久化的最近一次成功切号编号（switch-guard.json 可选字段 lastSwitch）。
+   * 旧写入器缺省/非法/非 antigravity 文件一律 null；它是历史事实，不随心跳陈旧或进程退出消失，
+   * 插件重启后仍可补判。守卫忙闲只决定“此刻能否处理”，由引擎另行查询 status。
+   */
+  lastSwitch(provider: string, agentId: string): SwitchGuardLastSwitch | null;
   watchAgent(
     agentId: string,
     provider: string,
@@ -66,6 +78,7 @@ interface GuardFile {
   updatedAt: number;
   pid: number;
   quotaWaiting: boolean;
+  lastSwitch: SwitchGuardLastSwitch | null;
 }
 
 function defaultPidAlive(pid: number): boolean {
@@ -100,6 +113,15 @@ function parseGuardFile(raw: string): GuardFile | null {
   if (typeof v.updatedAt !== "number" || !Number.isFinite(v.updatedAt)) return null;
   // 派单 109-B（F4）：可选布尔 quotaWaiting——非布尔按非法文件 fail-open，缺省 false 兼容旧写入器。
   if (v.quotaWaiting !== undefined && typeof v.quotaWaiting !== "boolean") return null;
+  // 派单 145：可选 lastSwitch 持久切号编号——旧写入器缺省 null；出现但形状非法同样 fail-open。
+  let lastSwitch: SwitchGuardLastSwitch | null = null;
+  if (v.lastSwitch !== undefined) {
+    if (!v.lastSwitch || typeof v.lastSwitch !== "object" || Array.isArray(v.lastSwitch)) return null;
+    const candidate = v.lastSwitch as Record<string, unknown>;
+    if (typeof candidate.id !== "string" || candidate.id.trim().length === 0 || candidate.id.length > 256) return null;
+    if (typeof candidate.at !== "number" || !Number.isFinite(candidate.at)) return null;
+    lastSwitch = { id: candidate.id, at: candidate.at };
+  }
   return {
     active: v.active,
     phase: v.phase,
@@ -109,6 +131,7 @@ function parseGuardFile(raw: string): GuardFile | null {
     updatedAt: v.updatedAt,
     pid: v.pid,
     quotaWaiting: v.quotaWaiting === true,
+    lastSwitch,
   };
 }
 
@@ -175,6 +198,17 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
 
   function isBusy(provider: string, agentId: string): boolean {
     return status(provider, agentId) !== "idle";
+  }
+
+  /**
+   * 派单 145：持久切号事实读取。只受文件形状/版本/provider 与“是否 antigravity”约束；
+   * 不检查 PID 存活、心跳 TTL 或忙闲相位（那些只决定此刻能否发消息），以便落定后/插件重启后补判。
+   */
+  function lastSwitch(provider: string, agentId: string): SwitchGuardLastSwitch | null {
+    void agentId;
+    if (provider !== "antigravity" && !provider.startsWith("antigravity/")) return null;
+    const file = readValid();
+    return file ? file.lastSwitch : null;
   }
 
   function stopPolling(): void {
@@ -281,5 +315,5 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     stopPolling();
   }
 
-  return { isBusy, status, watchAgent, unwatchAgent, dispose };
+  return { isBusy, status, lastSwitch, watchAgent, unwatchAgent, dispose };
 }

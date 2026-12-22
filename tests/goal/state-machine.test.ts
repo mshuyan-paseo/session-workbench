@@ -167,28 +167,105 @@ test("R55 续跑用尽后普通对话：显示未运行·真实原因，不因�
   } finally { await f.cleanup(); }
 });
 
-test("R55 手动停止后普通对话：保持已停·上一回合被中止，不因对话变绿，也不因普通回合正常结束自动解除", async () => {
+test("派单145-A1/A2 手动停止由下一条真实用户消息解除：回合开始即清 user_stopped，该轮正常结束后续跑一条并核对目标全文", async () => {
   const f = setup();
   try {
-    await f.engine.control({ agentId: "a", action: "set", text: "手动停止目标" });
+    await f.engine.control({ agentId: "a", action: "set", text: "手动停止后继续的目标全文" });
     await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "canceled", reason: "interrupted" } });
     await flush();
     assert.equal(f.goal().obstruction?.reason, "user_stopped");
     assert.equal(f.decision().state, "stopped");
     assert.equal(f.decision().text, "已停 · 上一回合被中止");
+    assert.equal(f.sends.length, 0, "手动停止后零续跑");
+    assert.equal(f.goal().continuationCount, 0, "手动停止不消耗次数");
+    // 真实用户发消息：turn.before 开始时立即解除 user_stopped（design 四点五.8）。
     f.agent().status = "running";
-    f.setTimeline([{ turnId: "u1", item: { type: "user_message", text: "普通聊天" } }]);
+    f.setTimeline([{ turnId: "u1", item: { type: "user_message", text: "换个方向，继续把剩余部分做完" } }]);
     await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "u1" });
-    assert.equal(f.decision().state, "conversing");
-    assert.equal(f.decision().text, "未运行 · 上一回合被中止");
+    assert.equal(f.goal().obstruction, undefined, "真实用户消息开始新一轮即清除 user_stopped");
+    assert.equal(f.decision().state, "running", "纠偏中的真实用户回合显示运行中");
+    assert.equal(f.decision().text, "运行中");
+    assert.equal(f.sends.length, 0, "回合进行中零发送");
+    // 该轮正常结束：目标继续，空闲后恰好续跑一条，携带最新目标全文。
     f.agent().status = "idle";
-    f.setTimeline([{ turnId: "u1", item: { type: "user_message", text: "普通聊天" } }, { turnId: "u1", item: { type: "assistant_message", text: "聊完了" } }]);
+    f.setTimeline([{ turnId: "u1", item: { type: "user_message", text: "换个方向，继续把剩余部分做完" } }, { turnId: "u1", item: { type: "assistant_message", text: "收到，已按新方向收尾" } }]);
     await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "u1", outcome: { kind: "completed" } });
     await flush();
-    assert.equal(f.goal().obstruction?.reason, "user_stopped", "普通回合 completed 不解除被中止（须点继续或明确要求继续）");
-    assert.equal(f.sends.length, 0);
-    assert.equal(f.decision().state, "stopped");
+    assert.equal(f.goal().obstruction, undefined);
+    assert.equal(f.goal().continuationCount, 1, "该轮正常结束后按正常流程续跑一次");
+    assert.equal(f.sends.length, 1);
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-continue:"), "走普通续跑而不是停在已停");
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n手动停止后继续的目标全文\n</session-goal>"), "续跑消息携带目标全文");
   } finally { await f.cleanup(); }
+});
+
+test("派单145-A3/A4 手动停止后用户消息的回合失败转受阻零续跑、再次被中止重新记为已停", async () => {
+  for (const c of [
+    { name: "普通失败", outcome: { kind: "failed", error: { message: "provider returned 500" } }, state: "blocked", reason: "turn_failed", text: "受阻 · 回合失败" },
+    { name: "网络失败", outcome: { kind: "failed", error: { message: "request timed out", code: "ETIMEDOUT" } }, state: "blocked", reason: "network_timeout", text: "受阻 · 网络超时" },
+    { name: "额度失败", outcome: { kind: "failed", error: { message: "insufficient quota", code: "insufficient_quota" } }, state: "blocked", reason: "quota_wait", text: "受阻 · 额度已用完" },
+    { name: "再次中止", outcome: { kind: "canceled", reason: "interrupted" }, state: "stopped", reason: "user_stopped", text: "已停 · 上一回合被中止" },
+  ]) {
+    const f = setup();
+    try {
+      await f.engine.control({ agentId: "a", action: "set", text: `手动停止后-${c.name}` });
+      await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "canceled", reason: "interrupted" } });
+      await flush();
+      assert.equal(f.goal().obstruction?.reason, "user_stopped");
+      await userTurn(f, "u1", c.outcome);
+      assert.equal(f.goal().continuationCount, 0, `${c.name}: 清零后失败不消耗续跑次数`);
+      assert.equal(f.decision().state, c.state, c.name);
+      assert.equal(f.decision().reason, c.reason, c.name);
+      assert.equal(f.decision().text, c.text, c.name);
+      assert.equal(f.sends.length, 0, `${c.name}: 零续跑零重试`);
+      assert.equal(f.clock.pending(), 0, `${c.name}: 不挂重试/确认定时器`);
+      f.clock.advance(3_600_000);
+      await flush(10);
+      assert.equal(f.sends.length, 0, `${c.name}: 时间流逝也不自动恢复`);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test("派单145-A5/A6 手动暂停不被真实用户消息解除；自主续跑/子会话通知/无入站消息等非真实用户回合不清除 user_stopped", async () => {
+  const p = setup();
+  try {
+    await p.engine.control({ agentId: "a", action: "set", text: "暂停保护目标" });
+    await p.engine.control({ agentId: "a", action: "pause" });
+    await userTurn(p, "u1");
+    assert.equal(p.goal().paused, true, "真实用户消息不解除手动暂停");
+    assert.equal(p.goal().obstruction, undefined);
+    assert.equal(p.decision().state, "paused");
+    assert.equal(p.decision().text, "已暂停");
+    assert.equal(p.sends.length, 0, "暂停期间普通对话零续跑");
+  } finally { await p.cleanup(); }
+  const kinds: Array<{ name: string; entries: Entry[] }> = [
+    { name: "本插件续跑消息", entries: [{ turnId: "x1", item: { type: "user_message", text: "自动续跑", messageId: "session-workbench:goal-continue:a:r1-c1:x:n", clientMessageId: "session-workbench:goal-continue:a:r1-c1:x:n" } }] },
+    { name: "子会话通知", entries: [{ turnId: "x1", item: { type: "tool_call", callId: "paseo-system:subagent:done" } }] },
+    { name: "其他会话消息", entries: [{ turnId: "x1", item: { type: "tool_call", callId: "paseo-agent-message:child:1" } }] },
+    { name: "定时任务", entries: [{ turnId: "x1", item: { type: "tool_call", callId: "paseo-system:schedule:fire" } }] },
+    { name: "无入站消息", entries: [] },
+  ];
+  for (const c of kinds) {
+    const f = setup();
+    try {
+      await f.engine.control({ agentId: "a", action: "set", text: `非用户回合-${c.name}` });
+      await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "canceled", reason: "interrupted" } });
+      await flush();
+      assert.equal(f.goal().obstruction?.reason, "user_stopped", c.name);
+      f.agent().status = "running";
+      f.setTimeline(c.entries.map(e => ({ ...e, turnId: "x1" })));
+      await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "x1" });
+      assert.equal(f.goal().obstruction?.reason, "user_stopped", `${c.name}: 回合开始不清除`);
+      f.agent().status = "idle";
+      f.setTimeline([...c.entries.map(e => ({ ...e, turnId: "x1" })), { turnId: "x1", item: { type: "assistant_message", text: "结束" } }]);
+      await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "x1", outcome: { kind: "completed" } });
+      await flush();
+      assert.equal(f.goal().obstruction?.reason, "user_stopped", `${c.name}: 回合正常结束也不解除手动停止`);
+      assert.equal(f.decision().state, "stopped", c.name);
+      assert.equal(f.sends.length, 0, `${c.name}: 零续跑`);
+      assert.equal(f.goal().continuationCount, 0, `${c.name}: 不消耗次数`);
+    } finally { await f.cleanup(); }
+  }
 });
 
 test("R55/R143-B 用户明确要求继续：真实用户回合中 session_goal_update 清除停止原因与计数、恢复循环；工具返回值说明已恢复", async () => {

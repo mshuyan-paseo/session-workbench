@@ -68,10 +68,11 @@ function setup() {
   };
   agents.set("a", { id: "a", provider: "claude", model: "model-a", status: "idle", metadata: {}, labels: {}, backgroundWork: { count: 0 }, waitingOn: 0, localWaitingOn: 0, pendingPermissions: [] });
   const clock = createClock();
-  const tx = new MetadataTransactionManager(api.agents);
+  let tx = new MetadataTransactionManager(api.agents);
   let nonce = 0;
   const gf = guardFixture();
-  const engine = new GoalEngine({ tx, paseo: api, clock, switchGuard: gf.guard, nonce: () => `n${++nonce}`, log: () => {}, continuationDelayMs: 1500, resumeWindowMs: 30_000, reconcileDebounceMs: 200 });
+  const make = () => new GoalEngine({ tx, paseo: api, clock, switchGuard: gf.guard, nonce: () => `n${++nonce}`, log: () => {}, continuationDelayMs: 1500, resumeWindowMs: 30_000, reconcileDebounceMs: 200 });
+  let engine = make();
   const agent = () => agents.get("a")!;
   const goal = (): GoalDoc => parseGoalDoc(agent().metadata, "a")!;
   const setTimeline = (turnId: string, entries: Array<{ type: string; text?: string; callId?: string; messageId?: string }>) => timelines.set("a", entries.map(item => ({ turnId, item })));
@@ -102,8 +103,26 @@ function setup() {
     await flush(10);
   };
   const cleanup = async () => { await engine.dispose(); await tx.dispose(); gf.cleanup(); };
+  const restart = async () => {
+    await engine.dispose();
+    tx = new MetadataTransactionManager(api.agents);
+    engine = make();
+    await engine.startupScan();
+    await flush();
+  };
   const decision = () => decide({ doc: goal(), live: { status: agent().status, nextTurnPending: agent().nextTurnPending, waitingOn: agent().waitingOn, localWaitingOn: agent().localWaitingOn, backgroundWork: agent().backgroundWork ?? null, pendingPermissions: agent().pendingPermissions } }, clock.now());
-  return { agents, sends, api, clock, tx, gf, engine, agent, goal, setTimeline, turnAfter, emit, open, cleanup, decision, setSendFailure: (e: Error | null) => { sendFailure = e; }, setTimelineRaw: (entries: any[]) => timelines.set("a", entries) };
+  /** 派单145：在守卫空闲文件写入账号插件持久编号并让引擎补判一次基线（首次只记基线不当切换）。 */
+  const baseline = async (id = "s0") => {
+    gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id, at: clock.now() } });
+    await engine.startupScan();
+    await flush();
+  };
+  const settleSwitch = async (id: string) => {
+    gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id, at: gf.clock.now() } });
+    gf.clock.advance(1500 + 350);
+    await flush();
+  };
+  return { agents, sends, api, clock, gf, get tx() { return tx; }, get engine() { return engine; }, agent, goal, setTimeline, turnAfter, emit, open, cleanup, restart, decision, baseline, settleSwitch, setSendFailure: (e: Error | null) => { sendFailure = e; }, setTimelineRaw: (entries: any[]) => timelines.set("a", entries) };
 }
 type F = ReturnType<typeof setup>;
 
@@ -294,19 +313,21 @@ test("R56 账号切号守卫由忙转落定：切号期间 canceled/failed 不�
     try {
       f.agent().provider = "antigravity";
       await f.engine.control({ agentId: "a", action: "set", text: "切号延续目标" });
+      await f.baseline("s0");
+      assert.equal(f.goal().lastSwitchId, "s0", "首次见到 lastSwitch 只记基线");
+      assert.equal(f.sends.length, 0);
       f.gf.write({ active: true, phase: "switching", gateBlocked: true });
       await f.turnAfter("t1", outcome);
       assert.equal(f.goal().obstruction, undefined, "切号进行中的中断先不落阻碍");
       assert.equal(f.sends.length, 0);
       assert.equal(f.decision().state === "resuming" || f.decision().state === "running", false, "切号期间不发不判即将继续");
-      // 落定：守卫转 idle。
-      f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
-      f.gf.clock.advance(1500 + 350);
-      await flush();
+      // 落定：守卫转 idle 且持久编号 s0→s1（确有一次成功切号）。
+      await f.settleSwitch("s1");
       assert.equal(f.goal().obstruction, undefined, "切号造成的中断不算停止或故障");
       assert.equal(f.sends.length, 1, "切号落定空闲 → 恰好一条接力");
       assert.ok(f.sends[0]!.text.includes("切号延续目标"));
       assert.equal(f.goal().continuationCount, 1, "接力计入续跑次数");
+      assert.equal(f.goal().lastSwitchId, "s1", "已处理的切号编号持久化");
       assert.ok(!f.sends[0]!.messageId.startsWith("session-workbench:goal-exit"));
     } finally { await f.cleanup(); }
   }
@@ -317,14 +338,14 @@ test("R56 切号落定时账号插件已续上（running/nextTurnPending）：�
   try {
     f.agent().provider = "antigravity";
     await f.engine.control({ agentId: "a", action: "set", text: "账号插件已续上目标" });
+    await f.baseline("s0");
     f.gf.write({ active: true, phase: "switching", gateBlocked: true });
     await f.turnAfter("t1", { kind: "canceled", reason: "interrupted" });
     f.agent().status = "running";
-    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
-    f.gf.clock.advance(1500 + 350);
-    await flush();
+    await f.settleSwitch("s1");
     assert.equal(f.sends.length, 0, "已在跑 → 引擎零重复发送");
     assert.equal(f.decision().state, "running");
+    assert.equal(f.goal().lastSwitchId, "s1");
     // 插件自己的回合正常结束（真实用户/外部插件续上的回合 completed）→ 正常流程可续跑一次。
     f.agent().status = "idle";
     await f.turnAfter("acct-turn", { kind: "completed" }, { auto: true, toolCall: true, text: "账号插件续上的回合" });
@@ -338,6 +359,7 @@ test("R56 自动切号解除额度受阻：守卫 quota_wait 落盘受阻 → �
   try {
     f.agent().provider = "antigravity";
     await f.engine.control({ agentId: "a", action: "set", text: "额度切号恢复目标" });
+    await f.baseline("s0");
     f.agent().status = "error";
     f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, quotaWaiting: false, updatedAt: f.gf.clock.now() });
     await f.turnAfter("t1", { kind: "failed", error: { message: "quota exhausted", code: "insufficient_quota" } });
@@ -356,28 +378,159 @@ test("R56 自动切号解除额度受阻：守卫 quota_wait 落盘受阻 → �
     assert.equal(f.sends.length, 0, "切号进行中绝不发");
     // 切号落定 → idle，新账号可用，状态恢复 idle（模拟宿主处理完新会话）。
     f.agent().status = "idle";
-    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, quotaWaiting: false, lastSwitch: { id: "s1", at: f.gf.clock.now() } });
     f.gf.clock.advance(1500 + 350);
     await flush();
     assert.equal(f.goal().obstruction, undefined, "切号落定清除额度受阻");
     assert.equal(f.sends.length, 1, "切号落定空闲接力一条");
     assert.ok(f.sends[0]!.text.includes("额度切号恢复目标"));
+    assert.equal(f.goal().lastSwitchId, "s1");
   } finally { await f.cleanup(); }
   // 规则7：全账号额度耗尽没有切成（quota_wait→idle 直接恢复）不算切换，保持受阻不接力。
   const g = setup();
   try {
     g.agent().provider = "antigravity";
     await g.engine.control({ agentId: "a", action: "set", text: "全耗尽未切目标" });
+    await g.baseline("s0");
     g.agent().status = "error";
-    g.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: true });
+    g.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: true, lastSwitch: { id: "s0", at: g.gf.clock.now() } });
     await g.turnAfter("t1", { kind: "failed", error: { message: "quota exhausted", code: "insufficient_quota" } });
     assert.equal(g.goal().obstruction?.reason, "quota_wait");
     g.sends.length = 0;
     g.agent().status = "idle";
-    g.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
+    g.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, quotaWaiting: false, lastSwitch: { id: "s0", at: g.gf.clock.now() } });
     g.gf.clock.advance(60_000);
     await flush();
     assert.equal(g.sends.length, 0, "额度恢复但未发生切号：不算切换，不自动续跑");
     assert.equal(g.goal().obstruction?.reason, "quota_wait");
+    assert.equal(g.goal().lastSwitchId, "s0");
   } finally { await g.cleanup(); }
+});
+
+test("派单145-B4 旧版账号插件无 lastSwitch：仅 switching→idle 不算切换、不清受阻、零接力，保持等用户", async () => {
+  for (const outcome of [
+    { kind: "canceled", reason: "interrupted" },
+    { kind: "failed", error: { message: "provider crashed" } },
+  ] as const) {
+    const f = setup();
+    try {
+      f.agent().provider = "antigravity";
+      await f.engine.control({ agentId: "a", action: "set", text: "旧写入器目标" });
+      f.gf.write({ active: true, phase: "switching", gateBlocked: true });
+      await f.turnAfter("t1", outcome);
+      assert.equal(f.sends.length, 0);
+      // 旧写入器落定：仍写合法 idle 文件，但没有 lastSwitch 字段。
+      f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
+      f.gf.clock.advance(1500 + 350);
+      await flush();
+      assert.equal(f.goal().lastSwitchId, undefined, "无字段不记编号");
+      assert.equal(f.sends.length, 0, "旧写入器：不识别为切号，绝不自动接力");
+      assert.equal(f.goal().obstruction?.reason, outcome.kind === "canceled" ? "user_stopped" : "turn_failed", "未确认的切换中断按真实回合结果落盘等用户");
+      assert.equal(f.decision().state, outcome.kind === "canceled" ? "stopped" : "blocked");
+      assert.equal(f.goal().continuationCount, 0);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test("派单145-B2/B5/B6 基线不接力；守卫忙时忽略新编号且不写文档；空闲后仅处理一次、重复事件与重启不重发", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "持久编号基线目标" });
+    const before = f.goal();
+    await f.baseline("s1");
+    assert.equal(f.goal().lastSwitchId, "s1", "首次见到只记基线");
+    assert.equal(f.goal().text, before.text);
+    assert.equal(f.goal().active, true);
+    assert.equal(f.goal().paused ?? false, false);
+    assert.equal(f.goal().continuationCount, 0, "基线不计数");
+    assert.equal(f.sends.length, 0, "基线不接力");
+    // 守卫忙期间文件已写出新编号 s2：零发送、不更新目标基线。
+    f.gf.write({ active: true, phase: "switching", gateBlocked: true, lastSwitch: { id: "s2", at: f.gf.clock.now() } });
+    await f.emit();
+    const agent = f.agent();
+    f.agents.get("a")!.metadata = { ...agent.metadata };
+    await f.emit();
+    assert.equal(f.goal().lastSwitchId, "s1", "守卫忙时不处理新编号");
+    assert.equal(f.sends.length, 0);
+    assert.ok(f.gf.guard.isBusy("antigravity", "a"));
+    // 空闲：编号 s2 与持久基线不同 → 处理一次。
+    await f.settleSwitch("s2");
+    assert.equal(f.goal().lastSwitchId, "s2");
+    assert.equal(f.sends.length, 1, "编号变化且空闲 → 恰好一次接力");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
+    assert.ok(f.sends[0]!.text.includes("持久编号基线目标"));
+    assert.equal(f.goal().continuationCount, 1);
+    // 同一编号重复状态更新不重发。
+    await f.emit();
+    await f.emit();
+    assert.equal(f.sends.length, 1, "同一编号不重复接力");
+    // 重启后同编号仍不重发。
+    await f.restart();
+    await flush();
+    assert.equal(f.goal().lastSwitchId, "s2");
+    assert.equal(f.sends.length, 1, "重启后同编号不重发");
+  } finally { await f.cleanup(); }
+});
+
+test("派单145-B7/B8 重启后补判新编号：故障受阻清一次并接力；手动暂停/手动停止/上限/无进展不解除；快速多次按最终编号一次", async () => {
+  // 故障受阻（额度）：重启后守卫早已空闲且编号 s1→s2，补判切号并接力一条。
+  const a = setup();
+  try {
+    a.agent().provider = "antigravity";
+    await a.engine.control({ agentId: "a", action: "set", text: "重启补判目标全文" });
+    await a.baseline("s1");
+    await a.turnAfter("t1", { kind: "failed", error: { message: "insufficient quota", code: "insufficient_quota" } });
+    assert.equal(a.goal().obstruction?.reason, "quota_wait");
+    assert.equal(a.sends.length, 0);
+    a.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "s2", at: a.gf.clock.now() } });
+    await a.restart();
+    await flush();
+    assert.equal(a.goal().lastSwitchId, "s2", "重启后补判并持久记录新编号");
+    assert.equal(a.goal().obstruction, undefined, "故障受阻由真实切号解除");
+    assert.equal(a.sends.length, 1, "重启补判归档后空闲接力一条");
+    assert.ok(a.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
+    assert.ok(a.sends[0]!.text.includes("<session-goal>\n重启补判目标全文\n</session-goal>"));
+    assert.equal(a.goal().continuationCount, 1);
+  } finally { await a.cleanup(); }
+  // 暂停/手动停止/上限/无进展：编号更新记录已处理，但一律零接力且终态保留。
+  for (const kind of ["paused", "user_stopped", "max_continuations", "no_progress"] as const) {
+    const f = setup();
+    try {
+      f.agent().provider = "antigravity";
+      await f.engine.control({ agentId: "a", action: "set", text: `不解除-${kind}` });
+      await f.baseline("s1");
+      if (kind === "paused") await f.engine.control({ agentId: "a", action: "pause" });
+      else if (kind === "user_stopped") await f.turnAfter("t1", { kind: "canceled", reason: "interrupted" });
+      else {
+        const g = f.goal();
+        g.continuationCount = kind === "max_continuations" ? 30 : 1;
+        g.obstruction = { reason: kind, since: BASE };
+        g.lastTurn = { turnId: "t30", outcome: "completed", at: BASE };
+        f.agents.get("a")!.metadata["session-workbench-goal"] = g;
+      }
+      await f.emit();
+      f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "s2", at: f.gf.clock.now() } });
+      await f.restart();
+      await flush();
+      assert.equal(f.goal().lastSwitchId, "s2", `${kind}: 编号已记录为已处理`);
+      assert.equal(f.sends.length, 0, `${kind}: 切号不解除，零接力`);
+      if (kind === "paused") assert.equal(f.goal().paused, true);
+      else assert.equal(f.goal().obstruction?.reason, kind);
+      assert.equal(f.goal().continuationCount, kind === "max_continuations" ? 30 : kind === "no_progress" ? 1 : 0);
+    } finally { await f.cleanup(); }
+  }
+  // 快速多次：未观察期间编号 s1→s2→s3，只按最终 s3 一次。
+  const q = setup();
+  try {
+    q.agent().provider = "antigravity";
+    await q.engine.control({ agentId: "a", action: "set", text: "快速多次切号目标" });
+    await q.baseline("s1");
+    q.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "s3", at: q.gf.clock.now() } });
+    await q.restart();
+    await flush();
+    assert.equal(q.goal().lastSwitchId, "s3");
+    assert.equal(q.sends.length, 1, "多个编号只按最终编号一条");
+    assert.ok(q.sends[0]!.text.includes("快速多次切号目标"));
+  } finally { await q.cleanup(); }
 });

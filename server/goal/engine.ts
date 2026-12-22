@@ -201,7 +201,7 @@ export type GoalReconcileTrigger =
   | { kind: "retry" }
   | { kind: "confirm"; since: number }
   | { kind: "resume" }
-  | { kind: "switch-settled"; settledSwitch?: boolean }
+  | { kind: "switch-settled" }
   | { kind: "switch-status" }
   | { kind: "remote-wait" };
 
@@ -288,8 +288,6 @@ export class GoalEngine {
   private observation: GoalListSubscription | null = null;
   private background = new Set<Promise<unknown>>();
   private switchGuard: SwitchGuard | undefined;
-  /** R56：最近一次观察到的守卫状态；用于区分“真实切号 switching→落定”与额度等待自行恢复 idle。 */
-  private guardLastStatus = new Map<string, SwitchGuardStatus>();
 
   constructor(options: GoalEngineOptions) {
     this.options = options;
@@ -344,22 +342,24 @@ export class GoalEngine {
       ?? (this.switchGuard?.isBusy(provider, agentId) ? "switching" : "idle");
   }
 
-  private deferForSwitch(agentId: string, provider: string, initial: SwitchGuardStatus = "switching"): void {
+  /** 守卫忙时只做“此刻不发消息”的暂缓与状态观察；是否发生过真实切号一律由持久 lastSwitch 编号判定（派单145）。 */
+  private deferForSwitch(agentId: string, provider: string): void {
     this.cancelTimers(agentId);
-    this.guardLastStatus.set(agentId, initial);
     this.switchGuard?.watchAgent(
       agentId,
       provider,
       () => {
-        const settledSwitch = this.guardLastStatus.get(agentId) === "switching";
-        this.guardLastStatus.delete(agentId);
-        this.track(this.reconcile(agentId, { kind: "switch-settled", settledSwitch }));
+        this.track(this.reconcile(agentId, { kind: "switch-settled" }));
       },
-      (status) => {
-        this.guardLastStatus.set(agentId, status);
+      () => {
         this.track(this.reconcile(agentId, { kind: "switch-status" }));
       },
     );
+  }
+
+  /** 派单145：读取账号插件持久切号编号；旧写入器/非 antigravity/无守卫一律 null。 */
+  private guardLastSwitchOf(provider: string, agentId: string): { id: string; at: number } | null {
+    return this.switchGuard?.lastSwitch?.(provider, agentId) ?? null;
   }
 
   async readGoal(agentId: string): Promise<GoalDoc | null> {
@@ -993,7 +993,12 @@ export class GoalEngine {
               childDigest: this.childDigest(snap as any),
             },
           } : {}),
-          ...(realUser ? { continuationCount: 0, noProgressCount: 0 } : {}),
+          ...(realUser ? {
+            continuationCount: 0,
+            noProgressCount: 0,
+            // 派单145（设计四点五.8）：真实用户发消息开始新一轮即解除手动停止；手动暂停不在此解除。
+            ...(fresh.obstruction?.reason === "user_stopped" ? { obstruction: undefined } : {}),
+          } : {}),
         };
         await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
       });
@@ -1105,14 +1110,11 @@ export class GoalEngine {
           } else if (realUser) {
             next.continuationCount = 0;
             next.noProgressCount = 0;
-            if (!fresh.paused && fresh.obstruction && fresh.obstruction.reason !== "user_stopped") {
-              next.obstruction = undefined;
-            }
+            // 真实用户回合正常结束：清除受阻/无进展/次数上限（手动停止已在回合开始解除；手动暂停不解除）。
+            if (!fresh.paused && fresh.obstruction) next.obstruction = undefined;
           } else if (externalPlugin) {
-            // 账号插件等外部插件自行续上被打断的回合并正常结束：按正常流程继续判定（不清零续跑计数）。
-            if (fresh.obstruction && fresh.obstruction.reason !== "user_paused" && fresh.obstruction.reason !== "max_continuations" && fresh.obstruction.reason !== "no_progress") {
-              next.obstruction = undefined;
-            }
+            // 外部插件/账号插件自行续上的回合并正常结束：只清故障类受阻，不清零计数，绝不解除手动暂停或手动停止。
+            if (fresh.obstruction && BLOCKED_REASONS.has(fresh.obstruction.reason)) next.obstruction = undefined;
           }
         } else if (outcomeKind === "failed") {
           if (guardStatus === "idle") {
@@ -1155,7 +1157,7 @@ export class GoalEngine {
         const terminal = goal.obstruction !== undefined && STOPPED_REASONS.has(goal.obstruction.reason);
         if (guardStatus !== "idle") {
           if (goal.paused !== true && !terminal) {
-            this.deferForSwitch(request.agentId, request.provider, guardStatus);
+            this.deferForSwitch(request.agentId, request.provider);
             if (guardStatus === "quota_wait") this.track(this.reconcile(request.agentId, { kind: "switch-status" }));
           }
         } else if (goal.paused !== true && !terminal) {
@@ -1279,7 +1281,12 @@ export class GoalEngine {
    * R56：记下一次确定的切换事实（账号切号守卫落定 / Provider 与 lastActiveProvider 不同 / 模型与 lastActiveModel 不同）。
    * 只清故障类受阻并授予“本次切换最多接力一次”的资格；暂停、用户手动停止、次数上限、连续无进展一律不解除，计数不清零。
    */
-  private async applySwitchFact(agentId: string, kind: "guard" | "provider" | "model" | "provider-model", snap: GoalAgentSnapshot): Promise<GoalDoc | undefined> {
+  private async applySwitchFact(
+    agentId: string,
+    kind: "guard" | "provider" | "model" | "provider-model",
+    snap: GoalAgentSnapshot,
+    accountSwitchId?: string,
+  ): Promise<GoalDoc | undefined> {
     let updated: GoalDoc | undefined;
     await this.options.tx.run(agentId, async tx => {
       const freshSnap = await tx.refresh();
@@ -1294,6 +1301,7 @@ export class GoalEngine {
         loop: undefined,
         lastActiveProvider: snap.provider,
         lastActiveModel: snap.model ?? null,
+        ...(accountSwitchId !== undefined ? { lastSwitchId: accountSwitchId } : {}),
         switchRelay: undefined,
         continuationIntent: undefined,
         awaitingAutoTurn: undefined,
@@ -1325,6 +1333,7 @@ export class GoalEngine {
       goal.revision, goal.continuationCount, goal.maxContinuations,
       goal.lastTurn?.outcome ?? "", goal.lastTurn?.turnId ?? "", goal.lastTurn?.at ?? "", goal.lastTurn?.interruptedBySwitch === true,
       goal.switchRelay?.id ?? "", goal.switchRelay?.at ?? "",
+      goal.lastSwitchId ?? "",
       goal.paused === true, goal.obstruction?.reason ?? "", goal.obstruction?.since ?? "",
       goal.noProgressCount ?? 0, goal.continuationIntent?.key ?? "", goal.continuationIntent?.sentAt ?? "",
       goal.resumeRequestedAt ?? "", goal.awaitingAutoTurn === true, goal.autoTurn?.turnId ?? "",
@@ -1407,44 +1416,62 @@ export class GoalEngine {
     let live = this.liveOf(snap);
     const provider = snap.provider;
 
-    // 1) 切号守卫（账号插件外部事实）：quota_wait 如实记受阻 quota_wait；switching 暂缓，落定后只看事实。
+    // 1) 切号守卫（账号插件外部事实）：忙闲只决定“此刻不发消息”；quota_wait 如实记受阻 quota_wait，switching 暂缓。
     const guardStatus = this.guardStatusOf(provider, agentId);
     if (guardStatus !== "idle") {
       const terminal = goal.obstruction !== undefined && STOPPED_REASONS.has(goal.obstruction.reason);
-      if (goal.paused === true || terminal) {
-        this.switchGuard?.unwatchAgent(agentId);
-        this.guardLastStatus.delete(agentId);
-        this.cancelTimers(agentId);
-        return;
-      }
       if (guardStatus === "switching") {
-        this.deferForSwitch(agentId, provider, "switching");
+        this.deferForSwitch(agentId, provider);
         return;
       }
       if (guardStatus === "quota_wait") {
-        if (goal.obstruction === undefined || goal.obstruction.reason !== "quota_wait") {
+        // 手动暂停/终态不被额度受阻覆写；但仍保持观察，等真实落定后只记录已处理的切号编号，不解除终态、不接力。
+        if (goal.paused !== true && !terminal && (goal.obstruction === undefined || goal.obstruction.reason !== "quota_wait")) {
           const updated = await this.writeObstruction(agentId, { reason: "quota_wait", since: now });
           if (updated) goal = updated;
         }
-        // R56：保持/建立守卫观察，只有之后真实进入 switching 再落定才算切换；quota_wait 直接恢复 idle 不授予接力。
-        this.deferForSwitch(agentId, provider, "quota_wait");
+        // 保持/建立守卫观察：之后是否真实切号只看空闲时读到的持久编号，quota_wait 直接恢复 idle 不改编号就不算切换。
+        this.deferForSwitch(agentId, provider);
         return;
       }
-      this.deferForSwitch(agentId, provider, guardStatus);
+      this.deferForSwitch(agentId, provider);
       return;
     }
     if (trigger.kind === "switch-status") return;
 
-    // 1.5) R56：真实切换事实。账号守卫 switching→落定，或会话 Provider/模型与上次活跃基线不同。
+    // 1.5) 派单145：真实切换事实。账号切号只认账号插件持久编号 lastSwitch 与目标文档 lastSwitchId 的差异；
+    //      首次见到该字段只记基线；编号变化且守卫空闲才算一次切换（重启后同样补判）。
+    //      会话 Provider/模型与上次活跃基线不同仍各算一次切换。守卫忙闲不再作为切号成功依据。
     const providerChanged = goal.lastActiveProvider !== null && provider !== goal.lastActiveProvider;
     const modelChanged = typeof goal.lastActiveModel === "string" && goal.lastActiveModel.length > 0 && (snap.model ?? null) !== goal.lastActiveModel;
-    const guardSettledSwitch = trigger.kind === "switch-settled" && trigger.settledSwitch === true;
-    if (guardSettledSwitch || providerChanged || modelChanged) {
-      const kind = guardSettledSwitch ? "guard" : providerChanged && modelChanged ? "provider-model" : providerChanged ? "provider" : "model";
-      const updated = await this.applySwitchFact(agentId, kind, snap);
+    const accountLastSwitch = this.guardLastSwitchOf(provider, agentId);
+    const accountFirstSight = accountLastSwitch !== null && goal.lastSwitchId === undefined;
+    const accountChanged = accountLastSwitch !== null && goal.lastSwitchId !== undefined && goal.lastSwitchId !== accountLastSwitch.id;
+    let switchApplied = false;
+    if (accountFirstSight && !providerChanged && !modelChanged) {
+      // 首次见到账号插件写出的持久编号：只记基线，不当切号、不清阻碍、不接力、不计数。
+      const baselineId = accountLastSwitch.id;
+      const updated = await this.patchGoal(agentId, (fresh) => (
+        fresh.lastSwitchId === baselineId ? null : stripUndefinedDeep({ ...fresh, lastSwitchId: baselineId })
+      ));
       if (updated) goal = updated;
+    } else if (accountChanged || accountFirstSight || providerChanged || modelChanged) {
+      const kind = accountChanged ? "guard" : providerChanged && modelChanged ? "provider-model" : providerChanged ? "provider" : "model";
+      const updated = await this.applySwitchFact(agentId, kind, snap, accountLastSwitch?.id);
+      if (updated) goal = updated;
+      switchApplied = true;
       this.cancelTimers(agentId);
-      if (guardSettledSwitch) this.guardLastStatus.delete(agentId);
+    }
+    // 未能由持久编号/Provider/模型基线确认的“切换中断”不授予接力：还原为真实上一回合结果，按受阻/已停等用户。
+    // （典型：旧版账号插件没有 lastSwitch，仅观察到 switching→idle；或首次只记基线的编号。）
+    if (!switchApplied && goal.lastTurn?.interruptedBySwitch === true && goal.switchRelay === undefined && goal.continuationIntent === undefined) {
+      const updated = await this.patchGoal(agentId, (fresh, at) => {
+        if (!fresh.lastTurn?.interruptedBySwitch || fresh.switchRelay !== undefined || fresh.continuationIntent !== undefined) return null;
+        const lastTurn: GoalLastTurn = { ...fresh.lastTurn };
+        delete lastTurn.interruptedBySwitch;
+        return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, lastTurn });
+      });
+      if (updated) goal = updated;
     }
 
     // 2) 回落事实：守卫已放行时把切号期间暂缓的失败/中止落盘为阻碍；实时 error/closed 也落盘为阻碍。

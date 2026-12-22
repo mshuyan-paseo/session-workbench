@@ -124,8 +124,14 @@ function engineFixture() {
     ]);
     return engine.onTurnAfter({ agent: { id: agentId, provider: fake.agents.get(agentId)!.provider }, turnId, outcome });
   };
-  const settleGuard = async () => {
-    gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
+  /** 派单145：守卫空闲文件写入账号插件持久编号并让引擎补判一次（首次只记基线）。 */
+  const baseline = async (agentId = "a", id = "s0") => {
+    gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id, at: gf.clock.now() } });
+    await engine.startupScan();
+    await flush();
+  };
+  const settleGuard = async (lastSwitchId?: string) => {
+    gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, ...(lastSwitchId ? { lastSwitch: { id: lastSwitchId, at: gf.clock.now() } } : {}) });
     gf.clock.advance(1500 + 350);
     await flush();
   };
@@ -138,7 +144,7 @@ function engineFixture() {
     const doc = fake.goal(agentId)!;
     fake.agents.get(agentId)!.metadata[GOAL_METADATA_KEY] = { ...doc, ...patch };
   };
-  return { ...fake, engine, clock, tx, gf, openRequest, turnAfter, settleGuard, cleanup, decision, setFacts };
+  return { ...fake, engine, clock, tx, gf, openRequest, turnAfter, baseline, settleGuard, cleanup, decision, setFacts };
 }
 
 const QUOTA_WAIT_FILE = { active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: true };
@@ -185,23 +191,25 @@ test("R37-B1: 真实切号进行中（draining/switching/reloading/recovery）�
   }
 });
 
-test("R37-B2（R56 改契约）: 切号期间 canceled 是切换中断暂不落 user_stopped；落定后清除/不落阻碍并空闲接力恰好一次", async () => {
+test("R37-B2（派单145 改契约）: 切号期间 canceled 是切换中断暂不落 user_stopped；落定且持久编号变化后清除/不落阻碍并空闲接力恰好一次", async () => {
   const f = engineFixture();
   try {
     f.seed("a");
     await f.engine.control({ agentId: "a", action: "set", text: "取消保护目标" });
+    await f.baseline("a", "s0");
     f.gf.write({ active: true, phase: "switching", gateBlocked: true });
     await f.turnAfter("a", "t1", { kind: "canceled" });
     await flush();
     assert.equal(f.goal("a")!.obstruction, undefined, "切号诱发的取消先只记 lastTurn 事实");
     assert.equal(f.goal("a")!.lastTurn?.outcome, "canceled");
     assert.equal(f.sends.length, 0);
-    await f.settleGuard();
-    assert.equal(f.sends.length, 1, "R56：账号切号造成的中断不算用户手动停止，落定空闲接力一条");
+    await f.settleGuard("s1");
+    assert.equal(f.sends.length, 1, "账号切号造成的中断不算用户手动停止，编号变化且落定空闲接力一条");
     assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
     assert.ok(f.sends[0]!.text.includes("取消保护目标"));
     assert.equal(f.goal("a")!.obstruction, undefined);
     assert.equal(f.goal("a")!.lastTurn?.interruptedBySwitch, true);
+    assert.equal(f.goal("a")!.lastSwitchId, "s1");
     assert.equal(f.goal("a")!.continuationCount, 1);
     assert.equal(f.decision().state, "resuming");
   } finally { await f.cleanup(); }
@@ -235,13 +243,14 @@ test("R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂
   } finally { await f.cleanup(); }
 });
 
-test("R37-B4（R56 改契约）: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除后按切换接力恰好发送一条带目标全文的接力", async () => {
+test("R37-B4（派单145 改契约）: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除且编号变化后按切换接力恰好发送一条带目标全文的接力", async () => {
   const f = engineFixture();
   try {
     f.seed("a");
     await f.engine.control({ agentId: "a", action: "set", text: "等待落定目标" });
+    await f.baseline("a", "s0");
     f.setFacts("a", { lastTurn: { turnId: "t0", outcome: "completed", at: BASE } });
-    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: ["a"], txId: null });
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: ["a"], txId: null, lastSwitch: { id: "s0", at: f.gf.clock.now() } });
     f.clock.advance(1500);
     await flush();
     await f.turnAfter("a", "t1", { kind: "completed" });
@@ -249,13 +258,14 @@ test("R37-B4（R56 改契约）: 切号结束但 pendingResumeAgentIds 仍含该
     f.clock.advance(600_000);
     await flush();
     assert.equal(f.sends.length, 0, "切号插件尚未完成该会话自己的续跑 → 绝不抢发");
-    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "s1", at: f.gf.clock.now() } });
     f.gf.clock.advance(1500 + 350);
     await flush();
     assert.equal(f.sends.length, 1, "落定后按 completed 事实续跑恰好一次");
     assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"), "真实切号落定走切换接力");
     assert.equal(f.goal("a")!.continuationCount, 1);
     assert.ok(f.sends[0]!.text.includes("等待落定目标"));
+    assert.equal(f.goal("a")!.lastSwitchId, "s1");
   } finally { await f.cleanup(); }
 });
 
@@ -265,15 +275,17 @@ test("R37-B5a: 落定时切号插件已自动续跑（running/nextTurnPending）
     try {
       f.seed("a");
       await f.engine.control({ agentId: "a", action: "set", text: "已被续跑目标" });
+      await f.baseline("a", "s0");
       f.gf.write({ active: true, phase: "reloading", gateBlocked: true });
       await f.turnAfter("a", "t1", { kind: "completed" });
       await flush();
       assert.equal(f.sends.length, 0);
       if (mode === "running") f.agents.get("a")!.status = "running";
       else f.agents.get("a")!.nextTurnPending = true;
-      await f.settleGuard();
+      await f.settleGuard("s1");
       assert.equal(f.sends.length, 0, `${mode} 已被切号插件续跑 → 零重复发送`);
       assert.equal(f.decision().state, "running");
+      assert.equal(f.goal("a")!.lastSwitchId, "s1");
     } finally { await f.cleanup(); }
   }
 });
@@ -283,12 +295,14 @@ test("R37-B5b: 落定时会话在等待子任务 → 等待子任务零发送", 
   try {
     f.seed("a", { waitingOn: 1 });
     await f.engine.control({ agentId: "a", action: "set", text: "等待子任务目标" });
+    await f.baseline("a", "s0");
     f.gf.write({ active: true, phase: "switching", gateBlocked: true });
     await f.turnAfter("a", "t1", { kind: "completed" });
     await flush();
-    await f.settleGuard();
+    await f.settleGuard("s1");
     assert.equal(f.sends.length, 0);
     assert.equal(f.decision().state, "waiting");
+    assert.equal(f.goal("a")!.lastSwitchId, "s1");
   } finally { await f.cleanup(); }
 });
 
@@ -297,11 +311,12 @@ test("R37-B5c: 落定时目标已手动暂停 → 零发送保持已暂停", asy
   try {
     f.seed("a");
     await f.engine.control({ agentId: "a", action: "set", text: "暂停保护目标" });
+    await f.baseline("a", "s0");
     f.gf.write({ active: true, phase: "switching", gateBlocked: true });
     await f.turnAfter("a", "t1", { kind: "completed" });
     await flush();
     await f.engine.control({ agentId: "a", action: "pause" });
-    await f.settleGuard();
+    await f.settleGuard("s1");
     assert.equal(f.sends.length, 0);
     assert.equal(f.goal("a")!.paused, true);
     assert.equal(f.decision().state, "paused");
@@ -313,47 +328,55 @@ test("R37-B5d: 落定时空闲且未被自动续跑 → 只发一条最新续跑
   try {
     f.seed("a");
     await f.engine.control({ agentId: "a", action: "set", text: "空闲续跑目标" });
+    await f.baseline("a", "s0");
     f.gf.write({ active: true, phase: "draining", gateBlocked: true });
     await f.turnAfter("a", "t1", { kind: "completed" });
     await flush();
     assert.equal(f.sends.length, 0);
-    await f.settleGuard();
+    await f.settleGuard("s1");
     assert.equal(f.sends.length, 1);
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"), "编号变化落定走切换接力");
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n空闲续跑目标\n</session-goal>"));
     assert.equal(f.goal("a")!.continuationIntent?.sentAt !== undefined, true);
     assert.equal(f.goal("a")!.continuationCount, 1);
+    assert.equal(f.goal("a")!.lastSwitchId, "s1");
     f.gf.clock.advance(1500 + 350);
     await flush();
     assert.equal(f.sends.length, 1);
   } finally { await f.cleanup(); }
 });
 
-test("R37-B6: 切号前已 user_stopped / max_continuations 的目标在落定后仍保持阻断不误恢复", async () => {
+test("R37-B6（派单145 改契约）: 切号前已 user_stopped / max_continuations 的目标，真实切号落定后仍保持阻断不误恢复", async () => {
   const s = engineFixture();
   try {
     s.seed("a");
     await s.engine.control({ agentId: "a", action: "set", text: "已停止目标" });
+    await s.baseline("a", "s0");
     await s.turnAfter("a", "t0", { kind: "canceled" });
     await flush();
     assert.equal(s.goal("a")!.obstruction?.reason, "user_stopped");
     s.gf.write({ active: true, phase: "switching", gateBlocked: true });
-    await s.turnAfter("a", "t1", { kind: "completed" });
+    await s.turnAfter("a", "t1", { kind: "canceled" });
     await flush();
-    assert.equal(s.goal("a")!.obstruction?.reason, "user_stopped", "真实用户普通回合不解除被中止（须点继续或明确要求继续）");
-    await s.settleGuard();
-    assert.equal(s.sends.length, 0, "落定后也不误恢复");
+    assert.equal(s.goal("a")!.obstruction?.reason, "user_stopped", "切号期间的取消不覆盖已有手动停止终态");
+    await s.settleGuard("s1");
+    assert.equal(s.goal("a")!.lastSwitchId, "s1", "编号已处理");
+    assert.equal(s.sends.length, 0, "真实切号落定不解除手动停止");
     assert.equal(s.decision().state, "stopped");
+    assert.equal(s.goal("a")!.continuationCount, 0);
   } finally { await s.cleanup(); }
   const m = engineFixture();
   try {
     m.seed("a");
     await m.engine.control({ agentId: "a", action: "set", text: "上限目标" });
+    await m.baseline("a", "s0");
     m.setFacts("a", { continuationCount: 30, maxContinuations: 30, obstruction: { reason: "max_continuations", since: BASE }, lastTurn: { turnId: "t0", outcome: "completed", at: BASE } });
     m.gf.write({ active: true, phase: "switching", gateBlocked: true });
-    m.emitUpdate("a");
-    await flush();
-    await m.settleGuard();
+    await m.turnAfter("a", "t1", { kind: "canceled" });
+    await m.settleGuard("s1");
     assert.equal(m.sends.length, 0, "上限阻碍落定后不误恢复");
     assert.equal(m.goal("a")!.obstruction?.reason, "max_continuations");
+    assert.equal(m.goal("a")!.lastSwitchId, "s1");
   } finally { await m.cleanup(); }
 });
 
@@ -363,6 +386,7 @@ test("R37-B7: pause/archive/close/dispose 均释放切号监听，落定不再�
     try {
       f.seed("a");
       await f.engine.control({ agentId: "a", action: "set", text: "生命周期目标" });
+      await f.baseline("a", "s0");
       f.gf.write({ active: true, phase: "switching", gateBlocked: true });
       await f.turnAfter("a", "t1", { kind: "completed" });
       await flush();
@@ -372,7 +396,7 @@ test("R37-B7: pause/archive/close/dispose 均释放切号监听，落定不再�
       if (action === "archive") await f.engine.archive("a");
       if (action === "close") await f.engine.control({ agentId: "a", action: "delete" });
       if (action === "dispose") await f.engine.dispose();
-      f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
+      f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "s1", at: f.gf.clock.now() } });
       f.gf.clock.advance(60_000);
       await flush();
       assert.equal(f.sends.length, 0, `${action} 后落定绝不触发续跑`);

@@ -479,3 +479,37 @@ test("SW-06: GoalEngine.startObservation 与 dispose 竞态在 agents.list 返�
   assert.equal(released, 1, "已 disposed 时必须立即 release 订阅句柄");
   await tx.dispose();
 });
+
+// ---- 派单145-B1/B10：lastSwitch 可选持久编号契约（其余守卫语义不变） ----
+
+test("派单145-B1: lastSwitch 可选持久编号——缺省/旧写入器返回 null，合法对象原样读取，非法形状 fail-open，非 antigravity 不读", () => {
+  const f = guardFixture();
+  try {
+    // 旧写入器：文件完全合法但无 lastSwitch 字段。
+    f.write({ active: false, phase: "idle", gateBlocked: false });
+    assert.equal(f.guard.status("antigravity", "a"), "idle");
+    assert.equal(f.guard.lastSwitch("antigravity", "a"), null, "缺省不识别任何切号事实");
+    // 合法 lastSwitch：只取事务编号与时间，不含/不关心账号信息。
+    f.write({ active: false, phase: "idle", gateBlocked: false, lastSwitch: { id: "tx-20261223-0001", at: BASE - 5 } });
+    assert.deepEqual(f.guard.lastSwitch("antigravity", "a"), { id: "tx-20261223-0001", at: BASE - 5 });
+    assert.deepEqual(f.guard.lastSwitch("antigravity/gemini-4", "other-agent"), { id: "tx-20261223-0001", at: BASE - 5 }, "文件级事实与 agentId 无关");
+    assert.equal(f.guard.lastSwitch("claude", "a"), null, "非 antigravity 不读切号事实");
+    assert.equal(f.guard.lastSwitch("dsh-managed", "a"), null);
+    // 持久事实不因心跳陈旧或写入进程退出而消失（落定后补判与重启补判依赖它）。
+    f.write({ active: false, phase: "idle", gateBlocked: false, updatedAt: BASE - 60 * 60_000, lastSwitch: { id: "old-but-real", at: BASE - 60 * 60_000 } });
+    assert.equal(f.guard.status("antigravity", "a"), "idle");
+    assert.deepEqual(f.guard.lastSwitch("antigravity", "a"), { id: "old-but-real", at: BASE - 60 * 60_000 });
+    // 非法形状：整份文件按既有铁律 fail-open（idle + 无切号事实）。
+    for (const bad of [null, "s1", 5, [], {}, { id: "", at: BASE }, { id: "   ", at: BASE }, { id: 7, at: BASE }, { id: "s1" }, { id: "s1", at: "now" }, { id: "s1", at: Number.NaN }, { id: "x".repeat(300), at: BASE }]) {
+      f.write({ lastSwitch: bad });
+      assert.equal(f.guard.status("antigravity", "a"), "idle", `lastSwitch=${JSON.stringify(bad)} 非法时放行`);
+      assert.equal(f.guard.isBusy("antigravity", "a"), false);
+      assert.equal(f.guard.lastSwitch("antigravity", "a"), null);
+    }
+    // 合法 busy 文件 + 合法 lastSwitch：忙闲语义不变，编号可读但引擎在忙时不处理。
+    f.write({ active: true, phase: "switching", gateBlocked: true, lastSwitch: { id: "s-busy", at: BASE } });
+    assert.equal(f.guard.status("antigravity", "a"), "switching");
+    assert.equal(f.guard.isBusy("antigravity", "a"), true);
+    assert.deepEqual(f.guard.lastSwitch("antigravity", "a"), { id: "s-busy", at: BASE });
+  } finally { f.cleanup(); }
+});
