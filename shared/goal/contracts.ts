@@ -183,7 +183,8 @@ export const goalDocSchema = z.object({
   switchRelay: z.object({ id: z.string().min(1).max(160), at: z.number().int().nonnegative() }).optional(),
   /**
    * 派单 145（设计四点五.9）：已见过/已处理的最近一次账号切号持久编号（守卫文件 lastSwitch.id 基线）。
-   * 首次见到只记基线不当切换；编号变化且守卫空闲时才记一次真实切号（授予本次接力资格）。
+   * 编号变化且守卫空闲时记一次真实切号；首次见到（目标尚无此字段）按 lastSwitch.at 与最近回合结果/受阻时间判定：
+   * 不早于最近事实是安装新版后的真实新切号，早于或两者皆无才是历史编号只记基线（派单146-S S-1）。
    */
   lastSwitchId: z.string().min(1).max(256).optional(),
   /** 派单 143-B：已触发过续跑的最近 turnId 键（有界，重启后仍防重）。 */

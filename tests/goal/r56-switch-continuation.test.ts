@@ -333,6 +333,147 @@ test("R56 账号切号守卫由忙转落定：切号期间 canceled/failed 不�
   }
 });
 
+// 派单146-S S-1：新版目标文档尚无 lastSwitchId（或守卫文件重建）时，首次见到编号必须按事实时间区分“新的真实切号”与“升级前历史编号”。
+test("146-S/S1-① 从无编号到运行中首次切号：取消被识别为切号中断而非用户停止，落定清阻碍并接力一次", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "首次切号运行中目标全文" });
+    assert.equal(f.goal().lastSwitchId, undefined);
+    f.gf.write({ active: true, phase: "switching", gateBlocked: true });
+    await f.turnAfter("t1", { kind: "canceled", reason: "interrupted" });
+    assert.equal(f.goal().lastTurn?.interruptedBySwitch, true, "切号忙时先记为切号中断");
+    assert.equal(f.goal().obstruction, undefined);
+    f.gf.clock.advance(500); // 事务完成晚于回合结束事件
+    await f.settleSwitch("tx-first-running");
+    assert.equal(f.goal().lastSwitchId, "tx-first-running", "首次见到的较新编号按真实切号记录");
+    assert.equal(f.goal().lastTurn?.interruptedBySwitch, true, "真实切号不撤掉 interruptedBySwitch");
+    assert.equal(f.goal().obstruction, undefined, "切号造成的中断不算用户停止或故障");
+    assert.equal(f.sends.length, 1, "首次真实切号落定空闲 → 恰好一条接力");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n首次切号运行中目标全文\n</session-goal>"));
+    assert.equal(f.goal().continuationCount, 1);
+    await f.emit();
+    assert.equal(f.sends.length, 1, "同编号重复事件不重复接力");
+  } finally { await f.cleanup(); }
+});
+
+test("146-S/S1-② 从无编号到额度失败受阻后首次切号：清额度阻碍并接力一次", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "首次切号解除额度受阻全文" });
+    await f.turnAfter("t1", { kind: "failed", error: { message: "insufficient quota", code: "insufficient_quota" } });
+    assert.equal(f.goal().obstruction?.reason, "quota_wait");
+    assert.equal(f.goal().lastSwitchId, undefined);
+    assert.equal(f.sends.length, 0, "受阻不自动重试");
+    f.gf.clock.advance(700);
+    await f.settleSwitch("tx-first-after-quota");
+    await f.emit();
+    assert.equal(f.goal().lastSwitchId, "tx-first-after-quota");
+    assert.equal(f.goal().obstruction, undefined, "首次真实切号清故障类受阻");
+    assert.equal(f.sends.length, 1, "解除后空闲恰好一条接力");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n首次切号解除额度受阻全文\n</session-goal>"));
+    assert.equal(f.goal().continuationCount, 1);
+    assert.equal(f.goal().lastTurn?.interruptedBySwitch, true, "失败回合标记为切号中断");
+  } finally { await f.cleanup(); }
+});
+
+test("146-S/S1-③ 升级后首次读到早于最近回合/受阻的历史编号：只记基线，不接力不清阻碍", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "升级前历史编号目标" });
+    await f.turnAfter("t1", { kind: "failed", error: { message: "insufficient quota", code: "insufficient_quota" } });
+    assert.equal(f.goal().obstruction?.reason, "quota_wait");
+    const at = f.goal().lastTurn!.at;
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "old-history", at: at - 1000 } });
+    await f.emit();
+    assert.equal(f.goal().lastSwitchId, "old-history", "历史编号记作基线");
+    assert.equal(f.goal().obstruction?.reason, "quota_wait", "历史切号不清当前受阻");
+    assert.equal(f.sends.length, 0, "历史编号不接力不计数");
+    assert.equal(f.goal().continuationCount, 0);
+    // 重启再次读到同一历史编号也不得补发。
+    await f.restart();
+    await flush();
+    assert.equal(f.goal().lastSwitchId, "old-history");
+    assert.equal(f.goal().obstruction?.reason, "quota_wait");
+    assert.equal(f.sends.length, 0);
+  } finally { await f.cleanup(); }
+});
+
+test("146-S/S1-④ 空闲正常结束后首次切号：原普通续跑保留，本次切换另发且只发一条接力", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "空闲正常结束后首次切号目标" });
+    await f.turnAfter("t1", { kind: "completed" }, { text: "真实用户正常结束" });
+    assert.equal(f.sends.length, 1, "正常结束先有且仅有一条普通续跑");
+    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+    assert.equal(f.goal().continuationCount, 1);
+    f.sends.length = 0;
+    f.gf.clock.advance(600);
+    await f.settleSwitch("tx-first-after-idle-complete");
+    await f.emit();
+    assert.equal(f.goal().lastSwitchId, "tx-first-after-idle-complete");
+    assert.equal(f.goal().obstruction, undefined);
+    assert.equal(f.sends.length, 1, "首次真实切号只追加一条接力，不重发普通续跑");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n空闲正常结束后首次切号目标\n</session-goal>"));
+    assert.equal(f.goal().continuationCount, 2, "已有 1 次普通续跑 + 本次切换 1 次");
+    await f.emit();
+    assert.equal(f.sends.length, 1, "重复事件不重发");
+  } finally { await f.cleanup(); }
+});
+
+test("146-S/S1-⑤ 重启后补判：无 lastSwitchId 的切号中断 + 已落定较新编号，重启只接力一次", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "首次切号重启补判目标全文" });
+    f.gf.write({ active: true, phase: "switching", gateBlocked: true });
+    await f.turnAfter("t1", { kind: "canceled", reason: "interrupted" });
+    assert.equal(f.goal().lastTurn?.interruptedBySwitch, true);
+    const at = f.goal().lastTurn!.at;
+    // 引擎未观察到落定即重启：守卫文件已经空闲且持久编号晚于回合结束时间。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null, lastSwitch: { id: "tx-first-after-restart", at: at + 800 } });
+    await f.restart();
+    await flush();
+    assert.equal(f.goal().lastSwitchId, "tx-first-after-restart", "重启补判首次较新编号");
+    assert.equal(f.goal().obstruction, undefined);
+    assert.equal(f.goal().lastTurn?.interruptedBySwitch, true);
+    assert.equal(f.sends.length, 1, "重启补判只接力一条");
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n首次切号重启补判目标全文\n</session-goal>"));
+    assert.equal(f.goal().continuationCount, 1);
+    await f.restart();
+    await flush();
+    assert.equal(f.sends.length, 1, "再次重启同编号不重发");
+  } finally { await f.cleanup(); }
+});
+
+test("146-S/S1-⑥ 手动暂停下首次较新编号：记录已处理但保持暂停、零接力零计数", async () => {
+  const f = setup();
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "暂停下首次切号不接力" });
+    await f.turnAfter("t1", { kind: "completed" }, { text: "正常结束" });
+    assert.equal(f.sends.length, 1);
+    f.sends.length = 0;
+    await f.engine.control({ agentId: "a", action: "pause" });
+    assert.equal(f.goal().paused, true);
+    const count = f.goal().continuationCount;
+    f.gf.clock.advance(900);
+    await f.settleSwitch("tx-paused-first");
+    await f.emit();
+    assert.equal(f.goal().lastSwitchId, "tx-paused-first", "已处理的较新编号仍记录");
+    assert.equal(f.goal().paused, true, "暂停保持");
+    assert.equal(f.goal().obstruction, undefined);
+    assert.equal(f.sends.length, 0, "暂停不因首次切号解除，零接力");
+    assert.equal(f.goal().continuationCount, count, "不计数");
+  } finally { await f.cleanup(); }
+});
+
 test("R56 切号落定时账号插件已续上（running/nextTurnPending）：零重复发送，胶囊显示运行中；该回合完成后正常流程继续", async () => {
   const f = setup();
   try {

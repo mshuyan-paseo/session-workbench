@@ -1444,30 +1444,37 @@ export class GoalEngine {
     if (trigger.kind === "switch-status") return;
 
     // 1.5) 派单145：真实切换事实。账号切号只认账号插件持久编号 lastSwitch 与目标文档 lastSwitchId 的差异；
-    //      首次见到该字段只记基线；编号变化且守卫空闲才算一次切换（重启后同样补判）。
+    //      编号变化且守卫空闲算一次切换（重启后同样补判）。派单146-S S-1：首次见到编号不再一律当基线——
+    //      lastSwitch.at 不早于最近回合结果/受阻时间（lastTurn.at 与 obstruction.since 较晚者）说明是文档建立后的
+    //      真实新切号，须按切号处理；早于它或两者皆无才是升级前/重建前的历史编号，只记基线。
     //      会话 Provider/模型与上次活跃基线不同仍各算一次切换。守卫忙闲不再作为切号成功依据。
     const providerChanged = goal.lastActiveProvider !== null && provider !== goal.lastActiveProvider;
     const modelChanged = typeof goal.lastActiveModel === "string" && goal.lastActiveModel.length > 0 && (snap.model ?? null) !== goal.lastActiveModel;
     const accountLastSwitch = this.guardLastSwitchOf(provider, agentId);
     const accountFirstSight = accountLastSwitch !== null && goal.lastSwitchId === undefined;
     const accountChanged = accountLastSwitch !== null && goal.lastSwitchId !== undefined && goal.lastSwitchId !== accountLastSwitch.id;
+    const lastFactAt = Math.max(goal.lastTurn?.at ?? Number.NEGATIVE_INFINITY, goal.obstruction?.since ?? Number.NEGATIVE_INFINITY);
+    const firstSightIsNewSwitch = accountFirstSight
+      && Number.isFinite(lastFactAt)
+      && accountLastSwitch.at >= lastFactAt;
+    const accountBaselineOnly = accountFirstSight && !firstSightIsNewSwitch;
     let switchApplied = false;
-    if (accountFirstSight && !providerChanged && !modelChanged) {
-      // 首次见到账号插件写出的持久编号：只记基线，不当切号、不清阻碍、不接力、不计数。
+    if (accountBaselineOnly && !providerChanged && !modelChanged) {
+      // 首次见到的编号早于最近回合/受阻，或尚无任何回合/受阻事实：升级前/守卫重建前的历史编号，只记基线。
       const baselineId = accountLastSwitch.id;
       const updated = await this.patchGoal(agentId, (fresh) => (
         fresh.lastSwitchId === baselineId ? null : stripUndefinedDeep({ ...fresh, lastSwitchId: baselineId })
       ));
       if (updated) goal = updated;
-    } else if (accountChanged || accountFirstSight || providerChanged || modelChanged) {
-      const kind = accountChanged ? "guard" : providerChanged && modelChanged ? "provider-model" : providerChanged ? "provider" : "model";
+    } else if (accountChanged || firstSightIsNewSwitch || accountBaselineOnly || providerChanged || modelChanged) {
+      const kind = accountChanged || firstSightIsNewSwitch ? "guard" : providerChanged && modelChanged ? "provider-model" : providerChanged ? "provider" : "model";
       const updated = await this.applySwitchFact(agentId, kind, snap, accountLastSwitch?.id);
       if (updated) goal = updated;
       switchApplied = true;
       this.cancelTimers(agentId);
     }
     // 未能由持久编号/Provider/模型基线确认的“切换中断”不授予接力：还原为真实上一回合结果，按受阻/已停等用户。
-    // （典型：旧版账号插件没有 lastSwitch，仅观察到 switching→idle；或首次只记基线的编号。）
+    // （典型：旧版账号插件没有 lastSwitch，仅观察到 switching→idle；或首次见到的历史编号早于最近回合/受阻。）
     if (!switchApplied && goal.lastTurn?.interruptedBySwitch === true && goal.switchRelay === undefined && goal.continuationIntent === undefined) {
       const updated = await this.patchGoal(agentId, (fresh, at) => {
         if (!fresh.lastTurn?.interruptedBySwitch || fresh.switchRelay !== undefined || fresh.continuationIntent !== undefined) return null;
