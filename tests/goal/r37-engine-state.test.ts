@@ -185,7 +185,7 @@ test("R37-B1: 真实切号进行中（draining/switching/reloading/recovery）�
   }
 });
 
-test("R37-B2: 切号期间 canceled 暂不落 user_stopped；落定后仍中断 → 如实已停 user_stopped，不自动续跑", async () => {
+test("R37-B2（R56 改契约）: 切号期间 canceled 是切换中断暂不落 user_stopped；落定后清除/不落阻碍并空闲接力恰好一次", async () => {
   const f = engineFixture();
   try {
     f.seed("a");
@@ -197,9 +197,13 @@ test("R37-B2: 切号期间 canceled 暂不落 user_stopped；落定后仍中断 
     assert.equal(f.goal("a")!.lastTurn?.outcome, "canceled");
     assert.equal(f.sends.length, 0);
     await f.settleGuard();
-    assert.equal(f.sends.length, 0, "新准则：被中止等用户处理，不再自动接力续跑");
-    assert.equal(f.goal("a")!.obstruction?.reason, "user_stopped");
-    assert.equal(f.decision().state, "stopped");
+    assert.equal(f.sends.length, 1, "R56：账号切号造成的中断不算用户手动停止，落定空闲接力一条");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"));
+    assert.ok(f.sends[0]!.text.includes("取消保护目标"));
+    assert.equal(f.goal("a")!.obstruction, undefined);
+    assert.equal(f.goal("a")!.lastTurn?.interruptedBySwitch, true);
+    assert.equal(f.goal("a")!.continuationCount, 1);
+    assert.equal(f.decision().state, "resuming");
   } finally { await f.cleanup(); }
 });
 
@@ -231,7 +235,7 @@ test("R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂
   } finally { await f.cleanup(); }
 });
 
-test("R37-B4: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除后按 completed 事实恰好续跑一次", async () => {
+test("R37-B4（R56 改契约）: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除后按切换接力恰好发送一条带目标全文的接力", async () => {
   const f = engineFixture();
   try {
     f.seed("a");
@@ -249,7 +253,8 @@ test("R37-B4: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等�
     f.gf.clock.advance(1500 + 350);
     await flush();
     assert.equal(f.sends.length, 1, "落定后按 completed 事实续跑恰好一次");
-    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-continue:"));
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"), "真实切号落定走切换接力");
+    assert.equal(f.goal("a")!.continuationCount, 1);
     assert.ok(f.sends[0]!.text.includes("等待落定目标"));
   } finally { await f.cleanup(); }
 });
@@ -482,7 +487,7 @@ test("R37-B11: quota_wait 不覆写 user_stopped/max_continuations，暂停意�
   } finally { await f.cleanup(); }
 });
 
-test("R37-B12: switching 动态跃迁 quota_wait → 同步落盘阻碍 quota_wait 并释放监听；落定后不自动续跑", async () => {
+test("R37-B12（R56 改契约）: switching 动态跃迁 quota_wait → 同步落盘 quota_wait 并保留监听识别真实切号；quota_wait 直接恢复 idle 不算切换、不续跑", async () => {
   const f = engineFixture();
   try {
     f.seed("a", { status: "error" });
@@ -499,7 +504,7 @@ test("R37-B12: switching 动态跃迁 quota_wait → 同步落盘阻碍 quota_wa
     assert.equal(waitLoop.obstruction?.reason, "quota_wait", "动态跃迁同步更新为受阻 quota_wait");
     assert.equal(waitLoop.continuationCount, 0);
     assert.equal(f.sends.length, 0);
-    assert.equal(f.gf.clock.pending(), 0, "落盘阻碍后释放监听");
+    assert.ok(f.gf.clock.pending() > 0, "保留守卫监听：等待后续 switching→落定的真实切号事实，不按时间恢复");
     f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
     f.gf.clock.advance(1500 + 350);
     await flush();

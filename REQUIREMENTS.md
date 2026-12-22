@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-23`（派单 143-B：目标模式状态机定稿——只存事实不存状态、decide 唯一判定、任何失败受阻等用户不重试不自动恢复、远端等待无上限；REQ-02/03/17/19/23 修订，新增状态机/决定表/防空转/幂等随机回归绑定）
+- 最后更新：`2026-12-23`（派单 143-B 并入 R56：切号/切换 Provider/切换模型后目标必须延续，只清故障类受阻、每次真实切换至多接力一次，计入连续续跑次数）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -69,6 +69,8 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `SW-03: 已关闭文档（active:false, status:deleted, continuationCount:30）下 goalViewFromMetadata 返回 null，GoalEditScreen 走 set，GoalPanel 渲染 R2-G5-04 错误关闭态`
 
 ### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
+> **2026-12-23 派单 143-B 并入 R56（用户新增，design-goal-state-machine.md 四点五节；优先于下方旧注/旧条文中“切 Provider 或模型、切号落定不接力/只按 completed 续跑”的冲突内容）**：用户原话“Antigravity 自动切号、切换 Provider、切换模型，都不能让目标失效；不能自动延续时，要把目标重新设置进去”。切换只认确定事实：切号守卫由忙转落定；会话 Provider 与 `lastActiveProvider` 不同；模型与 `lastActiveModel` 不同（模型切换不重开会话，由 `agent_update` 状态更新识别）；单纯重开会话/宿主重启不算切换。规则：①目标正文、生效、暂停数据不变；②切换造成的 `canceled/failed` 记为切换中断（`lastTurn.interruptedBySwitch`），不记 user_stopped/受阻，切换期间零发送；③切换落定清除故障类受阻（额度/网络/Provider报错/进程退出/会话关闭/续跑发送失败/未送达），不解除手动暂停、用户手动停止、次数上限、连续无进展，不清零计数；④落定后由同一 `decide` 判定：实时运行/排队、等待子会话或等待用户不发，确实空闲且未完成才发送**恰好一条**带目标全文的 `goal-relay`，新会话 `open.before` 仍注入规则全文与 4 工具；⑤幂等键为 `switch:<本次切换id>:<turnId>`，不被切换前已续跑的同一 turnId 阻挡，重复事件/快速连续切换只按最终事实接力一次；⑥接力计入 `continuationCount`，反复切换受上限约束，切换后再次失败转受阻等下一次真实切换或用户；⑦全账号耗尽没有切成（`quota_wait` 直接恢复 idle）不算切换，保持受阻不自动续跑。
+> **宿主源码核实（fix-143b/r56-host-cancel-evidence.md）**：运行中切 Provider 经 `interruptRunForSwitch→cancelAgentRunBefore(agentId,"switch")→cancelRun→session.interrupt()`，与手动 Stop `cancelAgentRun(agentId,"stop")→同一 session.interrupt()` 不传 cause；宿主与 Provider 对两者发出同一 `turn_canceled`（ACP/Claude 为 `reason:"Interrupted"`），落定等待者才可能带 `provider switched`；模型切换 `setAgentModel` 不主动取消，若 Provider 内部以 canceled 结束也是同一 reason。取消事件当时无法与手动停止区分，本引擎不用时间间隔猜测，也不事后把普通 user_stopped 覆盖为接力；仅对确定的守卫 switching 期间中断按切换中断处理。该不可区分边界如实列报告待主控。
 > **2026-12-23 派单 143-B 改定（依据：design-goal-state-machine.md 主控定稿、dispatch-143-b.md §五）**：原“切号重启/重开空闲自动接力续跑”被状态机取代——是否续跑只看宿主 `agent.turn.after` 的上一回合结果事实与实时等待事实：仅上一回合 `completed`、目标生效未暂停/未停止/次数未用尽、且本机与远端均无等待子会话/后台工作时，由 `decide` 返回 `resuming/continue` 才发送一次；切换 Provider、切号重开、插件重启后若上一回合失败/中止/结果无法确认，一律不自动接力（受阻或状态未知）。旧文档 `loop.state` 只读兼容换算为事实，新写入不再保存运行/接力结论。以下旧验收条文中与本注冲突之处已被取代，保留原文仅作历史追溯。
 - 状态：`active`
 - 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 3/§1 节；2026-12-20 用户增补切号重启续跑，线上实测 antigravity-accounts 切号 server restart 后 agy 原生 /goal Stop hook 丢失）
@@ -81,7 +83,7 @@
   5. 派单 73-A 定长续跑 messageId：真实 Paseo ACP/DSH 会把上一条消息的 messageId 包装为下一轮 turnId（`acp:<messageId>`），续跑 ref 不再拼接任意长度原始 turnId，统一为 `r{revision}-c{continuationCount+1}-{turnId sha256 前 8 位十六进制}`（turnId 为空时 `r{revision}-c{continuationCount+1}`）；续跑 messageId 恒定短定长（<120 字符，宿主 UUID agentId 下约 90 字符），绝不递归嵌套；`lastContinuedTurnId` 仍保存原始 turnId，同一回合防重机制完全保留。其余 sendGoal 调用（set/update/exit 通知与接力）ref 均为 `String(doc.revision)`，经核查无同类隐患。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/goal/engine.test.ts` :: `切换 Provider：只有上一回合 completed 事实在位才延迟接力续跑并原子计数（不再写 loop 结论）`
+  - `tests/goal/engine.test.ts` :: `R56 切换 Provider：上一回合 completed 也按切换接力（同 turnId 已续跑过不受阻）延迟发送一次并原子计数；不改写旧基线直到切换落定`
   - `tests/goal/engine.test.ts` :: `同 Provider 切模型`
   - `tests/goal/engine.test.ts` :: `非 antigravity Provider 回合完成`
   - `tests/goal/engine.test.ts` :: `antigravity 同段回合结束由引擎统一续跑（派单 67 单轨，无原生宽限让出）`
@@ -614,6 +616,7 @@
   - `tests/native-ui.mjs` :: `派单83 N16: 需求面板移动底抽屉`
 
 ### REQ-23：切号期间禁止目标续跑打扰切号，落定后按需续跑（R37）
+> **2026-12-23 派单 143-B 并入 R56（design-goal-state-machine.md 四点五节）**：本节与下方 143-B 改定注及旧条文中“quota_wait 落盘后释放监听”“切号期间失败/中止落定后按最后事实落盘受阻/已停、不自动接力”“落定只发 goal-continue”等冲突内容被本条取代。真实账号切号（守卫 `switching` 进行中→落定 idle，或 `quota_wait` 中先观察到进入 `switching` 再落定）是确定切换事实：切号期间零发送；由切号造成的 `canceled/failed` 记切换中断，不落 user_stopped/turn_failed/其他受阻；落定清除故障类受阻（含此前额度/网络/报错/发送失败等），保留手动暂停/用户停止/次数上限/无进展；空闲未完成时经 `decide` 返回 `resuming/continue` 发送恰好一条 `goal-relay`（带目标全文，计入续跑次数），账号插件已续上运行/排队时零重复；`quota_wait` 直接恢复 idle 不算真实切号，保持受阻不自动续跑。引擎在额度等待期间保留守卫监听以识别后续真实 `switching→idle`，该监听释放见 dispose/pause/终态/close；监听轮询是外部守卫观察，不是按时间自动恢复。
 > **2026-12-23 派单 143-B 改定（依据：design-goal-state-machine.md §四；dispatch-143-b.md §五）**：切号守卫读取器 fail-open 契约保留；引擎侧总闸仍保证真实切号进行中零发送、不写 loop 结论；`quota_wait` 如实落盘受阻原因“额度已用完”并释放监听；切号期间失败/中止先只记 `lastTurn` 事实，落定后按最后事实落盘受阻/已停，绝不自动恢复；账号插件自行续上并正常结束的回合按正常流程判定，本引擎不重复发送、不探测其他会话或额度来恢复。旧“canceled 不记 user_stopped / 落定空闲自动续跑一次 / 写 loop.resuming”等被取代。
 - 状态：`active`
 - 来源：用户原始指令（2026-12-21 `paseo-island/dispatch-107c-r37-switch-goal-sync.md` R37；本机 cage daemon.log 第一手实证 2026-12-20T23:10:33Z–23:11:02Z：antigravity-accounts 开始切号关闸仅 1.08 秒后，本插件不知情发出 goal-continue 合成续跑撞 agy-bridge 闸门触发假 turn_failed 与手机推送，被拦消息还在切号完成后被盲目原样补发；重载触发的 open.before 1500ms 接力定时器与 turn_failed 30s 重试定时器同样在切号窗口内撞闸或与切号插件自动续跑冲突）。
@@ -638,9 +641,9 @@
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-A8: 无暂缓会话时零轮询零句柄，isBusy 仍按需读取`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B0: 非 antigravity provider 不受守卫影响，回合完成照常续跑`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B1: 真实切号进行中（draining/switching/reloading/recovery）任何触发源零发送零结论写入`
-  - `tests/goal/r37-engine-state.test.ts` :: `R37-B2: 切号期间 canceled 暂不落 user_stopped；落定后仍中断 → 如实已停 user_stopped，不自动续跑`
+  - `tests/goal/r37-engine-state.test.ts` :: `R37-B2（R56 改契约）: 切号期间 canceled 是切换中断暂不落 user_stopped；落定后清除/不落阻碍并空闲接力恰好一次`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂重试定时器；落定后仍停在受阻等用户`
-  - `tests/goal/r37-engine-state.test.ts` :: `R37-B4: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除后按 completed 事实恰好续跑一次`
+  - `tests/goal/r37-engine-state.test.ts` :: `R37-B4（R56 改契约）: 切号结束但 pendingResumeAgentIds 仍含该会话时继续等待；落定移除后按切换接力恰好发送一条带目标全文的接力`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5a: 落定时切号插件已自动续跑（running/nextTurnPending）→ 零重复发送，胶囊显示运行中`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5b: 落定时会话在等待子任务 → 等待子任务零发送`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B5c: 落定时目标已手动暂停 → 零发送保持已暂停`
@@ -655,12 +658,24 @@
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B11: quota_wait 不覆写 user_stopped/max_continuations，暂停意图保留且不挂监听`
   - `tests/goal/runtime.test.ts` :: `decide 8 受阻：失败回合/发送失败/会话关闭/额度用尽分别如实显示具体原因`
   - `tests/goal/prompt.test.ts` :: `派单 109-B F2 契约锁死：续跑/接力消息双行头部精确匹配 antigravity-accounts 兜底正则`
-  - `tests/browser.mjs` :: `派单109-B G17: quota_wait 面板诚实显示等待额度恢复原因（非假黄接力中），原因行 440px 壳体完整可见`
+  - `tests/browser.mjs` :: `派单143-B G17: quota_wait 只显示受阻·额度已用完与等用户处理的恢复提示（不自动重试/不假黄接力中），原因行 440px 壳体完整可见`
   - `tests/goal/r37-switch-guard.test.ts` :: `R37-A10 (SW-01): watchAgent 三态 lastStatus——switching ↔ quota_wait 动态跃迁立即回调 onStatusChange 且不取消 watcher`
-  - `tests/goal/r37-engine-state.test.ts` :: `R37-B12: switching 动态跃迁 quota_wait → 同步落盘阻碍 quota_wait 并释放监听；落定后不自动续跑`
+  - `tests/goal/r37-engine-state.test.ts` :: `R37-B12（R56 改契约）: switching 动态跃迁 quota_wait → 同步落盘 quota_wait 并保留监听识别真实切号；quota_wait 直接恢复 idle 不算切换、不续跑`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B13: 暂停/被中止/已停终态在 onOpenBefore 切 Provider 与重开时不覆写、不排接力定时器`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B14: quota_wait 下 onOpenBefore 重开不排定时器、不自动恢复；阻碍保留等用户`
   - `tests/goal/r37-engine-state.test.ts` :: `R37-B15: closeVerified（AI 工具 complete/cancel）释放 switchGuard watcher，落定零发送`
+
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 空闲切 Provider：切换落定发送恰好一条含目标全文的接力；目标数据不变；同一 turnId 已续跑过也不被挡住`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 模型切换（不重开会话）：会话状态更新识别 model 与 lastActiveModel 不同，同一流程恰一条接力；重复事件不重发`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 连续快速切换两次：只按最终 Provider 接力恰好一次，目标全文仍送达`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 等待子会话时切换：切换落定不发送；子会话结束后仍由本次切换接力一次`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 切换解除故障类受阻（额度/网络/Provider报错/会话关闭/发送失败/未送达）：空闲后接力一次并计数`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 不解除暂停/用户手动停止/次数上限/无进展：切换落定零接力，目标数据保留`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 切换后再次失败：转受阻等用户，不因同一轮切换再接力；下一次真实切换才解除`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 反复切换受次数上限约束：接力计入连续续跑次数，用尽后切换不再发送`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 账号切号守卫由忙转落定：切号期间 canceled/failed 不当成用户停止或受阻；落定后空闲接力一次`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 切号落定时账号插件已续上（running/nextTurnPending）：零重复发送，胶囊显示运行中；该回合完成后正常流程继续`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 自动切号解除额度受阻：守卫 quota_wait 落盘受阻 → 真实切号 switching→idle 落定清除并接力；单纯额度恢复 idle 不算切换`
 
 ### REQ-24：错误与告警文本统一显示漏斗（面板/toast 路径脱敏与中文说明）
 - 状态：`active`

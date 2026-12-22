@@ -112,6 +112,8 @@ export const goalLastTurnSchema = z.object({
   code: z.string().max(160).optional(),
   /** canceled.reason（宿主提供的中止原因，可选）。 */
   cancelReason: z.string().max(200).optional(),
+  /** 派单 143-B / R56：该回合的 canceled/failed 由确定的切换事件造成（账号切号守卫忙、Provider/模型切换），不算停止/故障。 */
+  interruptedBySwitch: z.boolean().optional(),
   at: z.number().int().nonnegative(),
 });
 export type GoalLastTurn = z.output<typeof goalLastTurnSchema>;
@@ -177,6 +179,8 @@ export const goalDocSchema = z.object({
   continuationIntent: goalContinuationIntentSchema.optional(),
   /** 派单 143-B：用户显式要求继续（点「继续」或真实用户回合中 AI 调 session_goal_update）；放宽上一回合结果限制一次。 */
   resumeRequestedAt: z.number().int().nonnegative().optional(),
+  /** 派单 143-B / R56：一次确定发生的切换（切号落定/Provider 变化/模型变化）授予的接力资格；每次切换最多一条接力。 */
+  switchRelay: z.object({ id: z.string().min(1).max(160), at: z.number().int().nonnegative() }).optional(),
   /** 派单 143-B：已触发过续跑的最近 turnId 键（有界，重启后仍防重）。 */
   continuedTurnIds: z.array(z.string().min(1).max(300)).max(64).optional(),
   /** 派单 143-B（R52）：远端等待事实记录。 */

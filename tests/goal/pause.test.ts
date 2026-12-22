@@ -277,11 +277,14 @@ test("暂停期间 open.before（切 Provider 或重开）不写 resuming、不�
   await flush();
   assert.equal(f.goal("a")!.paused, true, "不写 loop 结论，暂停意图保持");
   assert.equal(f.goal("a")!.loop, undefined);
-  assert.equal(f.clock.pending(), 0, "不排接力续跑定时器");
+  assert.equal(f.sends.length, 0, "暂停切换不立即发送");
   assert.equal(switched.tools.length, 4, "仍注入 4 工具以便点「继续」后立即可用");
   f.clock.advance(1500);
   await flush();
   assert.equal(f.sends.length, 0);
+  assert.equal(f.goal("a")!.paused, true, "切换落定仍保持暂停");
+  assert.equal(f.goal("a")!.lastActiveProvider, "antigravity", "暂停态不跑切换判定，也不改写目标/基线");
+  assert.equal(f.goal("a")!.switchRelay, undefined);
   // 同 Provider 重开（reason resume）。
   const f2 = setup();
   f2.seed("a", { provider: "antigravity" });
@@ -290,7 +293,6 @@ test("暂停期间 open.before（切 Provider 或重开）不写 resuming、不�
   f2.engine.onOpenBefore(f2.openRequest("a", "antigravity", { reason: "resume" }));
   await flush();
   assert.equal(f2.goal("a")!.paused, true);
-  assert.equal(f2.clock.pending(), 0);
   f2.clock.advance(1500);
   await flush();
   assert.equal(f2.sends.length, 0);

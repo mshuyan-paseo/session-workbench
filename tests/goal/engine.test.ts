@@ -339,7 +339,7 @@ test("后台/子会话/非交互会话不注入；无目标或已归档注入全
 
 // ---- 跨 Provider 接力续跑 ----
 
-test("切换 Provider：只有上一回合 completed 事实在位才延迟接力续跑并原子计数（不再写 loop 结论）", async () => {
+test("R56 切换 Provider：上一回合 completed 也按切换接力（同 turnId 已续跑过不受阻）延迟发送一次并原子计数；不改写旧基线直到切换落定", async () => {
   const f = setup();
   f.seed("a", { provider: "antigravity", model: "gemini-3" });
   await f.turnBefore("a", "antigravity", "t1", "/goal 跨 Provider 目标");
@@ -353,8 +353,7 @@ test("切换 Provider：只有上一回合 completed 事实在位才延迟接力
   f.agents.get("a")!.provider = "claude";
   await flush();
   const afterOpen = f.goal("a")!;
-  assert.equal(afterOpen.lastActiveProvider, "claude");
-  assert.equal(afterOpen.nativeGoalProvider, null, "切离原生 provider 即清空");
+  assert.equal(afterOpen.lastActiveProvider, "antigravity", "open.before 不提前改写基线；等待延迟判定确认切换");
   assert.equal(afterOpen.loop, undefined, "不再写 loop.resuming 结论");
   assert.equal(f.sends.length, 0, "延迟未到不续跑");
   f.clock.advance(1500);

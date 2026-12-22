@@ -147,7 +147,7 @@ function pausedOf(doc: GoalDoc): boolean {
 
 /** 旧文档 loop.state 只读兼容：waiting/resuming 代表上一回合正常结束（由引擎旧版写入的结论换算为事实）。 */
 function lastTurnOf(doc: GoalDoc): GoalLastTurn | undefined {
-  if (doc.lastTurn) return doc.lastTurn;
+  if (doc.lastTurn) return doc.lastTurn.interruptedBySwitch === true ? undefined : doc.lastTurn;
   const loop = doc.loop;
   if (loop && (loop.state === "waiting" || loop.state === "resuming")) {
     return { turnId: loop.lastTurnId ?? null, outcome: "completed", at: loop.since };
@@ -238,6 +238,9 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     if (resumeRequested && (live.status === "error" || live.status === "closed")) return base({ state: "resuming", action: "continue" });
     return base({ state: "unknown", cause: "live_not_ready" });
   }
+  // R56：确定发生的切换（切号守卫落定 / Provider 或模型变化）授予本次切换的接力资格：
+  // 只要以上都不命中（实时空闲、无阻碍、非暂停/已停），上一回合是否 canceled/failed、切换前是否已续跑过同一 turnId 都不再阻挡。
+  if (doc.switchRelay !== undefined) return base({ state: "resuming", action: "continue" });
 
   // 10 续跑 / 11 未知：上一回合结果以宿主 agent.turn.after 为准，不靠 idle 推断。
   // 已发出续跑意图（含发送结果待落定/确认窗口）：只等回合开始，不重复发送。
