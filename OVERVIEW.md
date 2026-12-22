@@ -76,6 +76,10 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
+### Unreleased
+
+- 派单 134-C（SW-01，audit-133-g1 立项，仅推 dev 不发版）：browser E2E 收尾健壮化——`tests/browser.mjs` finally 中裸 `browser.close()`/`server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长）。收尾瞬时竞态不再把 `55/55 PASS` 主结果翻成非确定 exit 1，也绝不吞掉主流程自身抛出的失败。属测试资产健壮性改动（不适用生产红基线），生产代码零改动；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。证据见 `artifacts/self-check-133/fix-134c-ag-dsh-sw/`（不入 Git）。
+
 ### v0.2.1（2026-12-21）
 
 - 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。

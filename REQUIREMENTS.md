@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-21`（派单 120-B：SW-01/SW-02/SW-03/SW-05/SW-06 先红后绿根治 + SDK 0.22.2 对齐；前次：派单 107-C R37）
+- 最后更新：`2026-12-22`（派单 134-C：SW-01 browser E2E 收尾健壮性；前次：派单 120-B）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -242,6 +242,7 @@
   1. 真实 Chromium E2E（verify:ui test:browser）覆盖选区建批注、汇总附件内容与顺序、编辑/删除、发送后清理、双主机隔离、锚点退化诊断、失败提示。
   2. 围栏结构单测覆盖反引号碰撞、大小写结束标签、伪造标题、多行问题围栏 opener 中和。
   3. 派单 100-C SW-2（audit-98-g2 可选优化）：`renderMarks` 每帧每 pane 只构建一次 `messageId→元素` 索引（O(消息数)），批注循环改 O(1) 查表，消除原 O(批注数×消息数) 逐条全量过滤；锚点/rowId/排除列表语义与唯一命中判定不变，既有浏览器 E2E 回归全绿。
+  4. 派单 134-C SW-01（测试资产健壮性，非生产缺陷，不适用生产红基线）：browser E2E 收尾有界且故障隔离——`browser.close()` 与 `server.closeAllConnections?.()`+`server.close()` 各带 5s 有限超时与 try/catch（close 拒绝/超时强杀残留浏览器进程保证确定性退出），失败仅记脱敏诊断（home 前缀归一为 `~` 后经统一 sanitizeError 漏斗限长），收尾瞬时竞态绝不把 `55/55 PASS` 主结果翻成非确定退出码，也绝不吞掉主流程自身抛出的失败（catch 原样重抛、finally 永不抛出）。验收：连续 3 次 `node tests/browser.mjs` 均 `55/55 PASS` 且 `exit=0`。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/browser.mjs` :: `selection context menu creates the aggregate attachment`
@@ -638,6 +639,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-22`（派单 134-C，SW-01 可选优化，audit-133-g1 立项，基线 dev `24fc9b8a` / v0.2.1，仅推 dev 不发版）：`tests/browser.mjs` 收尾健壮化——finally 中裸 `await browser.close(); await server.close()` 拆为带 5s 有限超时与 try/catch 的故障隔离收尾（先 browser.close，再 server.closeAllConnections?.()+server.close；close 拒绝/超时强杀残留浏览器进程），失败仅记脱敏诊断（home 前缀→~ 归一后经统一 sanitizeError 漏斗），收尾瞬时竞态不再把 55/55 PASS 主结果翻成非确定 exit 1，也绝不吞掉主流程自身失败。属测试资产健壮性改动，不适用生产红基线；改后连续 3 次 `node tests/browser.mjs` 均 55/55 PASS 且 exit=0。REQ-09 增补验收场景 4。生产代码零改动。
 
 - `2026-12-21`：派单 120-B（SW-01～SW-06 根治 + SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `ddc128c6` / v0.2.0，仅推 dev 不发版）：① SW-01：`server/goal/switch-guard.ts` watcher 追踪三态 `lastStatus` 并在 `switching ↔ quota_wait` 跃迁时立即回调 `onStatusChange`（保持 watcher 不取消）；`server/goal/engine.ts` `deferForSwitch` 接入 `switch-status` 重判。② SW-02：`onOpenBefore` 同步判定与异步 `tx.run` 统一豁免 `user_paused`/`user_stopped`/`max_continuations` 三种停机终态，守卫判定改用三态 `status()`，`quota_wait` 写入/保持 `stalled/quota_wait` 并持续 watch。③ SW-03：先修正 `tests/browser-host.jsx` 与 `tests/native-ui.mjs` 失真 `clearGoal` 替身（写入 `active:false/status:"deleted"/loop:undefined` 不删键），再于 `client/goal/goal-view.ts` 与 `client/goal/goal-panel.tsx` 统一按 `goalVisible` 归一，`server/goal/engine.ts` `control("update")` 拒绝非生效/已归档文档防止旧计数/旧来源复活；同步修订 G15/N18 断言并新增 G18/N21。④ SW-04：`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`，更新 `OVERVIEW.md:3`。⑤ SW-05：`closeVerified` 补齐 `this.switchGuard?.unwatchAgent(agentId)`。⑥ SW-06：`GoalEngine.startObservation` 与 `createGoalLiveStore.start` 在 `await agents.list` 返回后立即复查停机态并释放订阅句柄。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。
 

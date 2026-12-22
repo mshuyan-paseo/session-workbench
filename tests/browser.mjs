@@ -1,10 +1,11 @@
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+import { sanitizeError } from '../shared/sanitize.ts';
 
 const bundle = await build({
   entryPoints: ['tests/fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
@@ -1272,4 +1273,42 @@ try {
   console.error('Captured page errors:', errors);
   console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), serverNotes: window.fixture?.serverNotes?.('a1'), clientLocalStorage: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
   throw error;
-} finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+} finally {
+  // SW-01（派单 134-C，audit-133-g1）：有界、故障隔离的收尾。browser/server close 的瞬时竞态
+  // 绝不把主结果（55/55 PASS）翻成非确定退出码，也绝不吞掉主流程自身抛出的失败（上方 catch
+  // 原样重抛；本 finally 永不抛出）。每步 5s 有限超时 + try/catch，失败仅记脱敏诊断。
+  const teardownNotes = [];
+  const closeWithTimeout = async (label, fn, { ms = 5000, onTimeout } = {}) => {
+    let timer;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(new Error(`${label} timed out after ${ms}ms`)); }, ms); }),
+      ]);
+    } catch (err) {
+      // 超时兜底：强杀残留进程，保证收尾确定性退出（不挂起事件循环）。
+      if (timedOut && onTimeout) { try { onTimeout(); } catch { /* best-effort */ } }
+      // 诊断脱敏：home 前缀归一为 ~（Windows tmpdir/用户配置目录在 home 内），再经统一漏斗限长。
+      const detail = String(err instanceof Error ? err.message : err).split(homedir()).join('~');
+      teardownNotes.push(`${label}: ${sanitizeError(detail)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const killBrowser = () => browser.process()?.kill('SIGKILL');
+  await closeWithTimeout('browser.close', async () => {
+    try {
+      await browser.close();
+    } catch (err) {
+      // close 竞态拒绝时同样强杀浏览器进程，避免残留子进程挂起退出。
+      try { killBrowser(); } catch { /* 进程可能已退出 */ }
+      throw err;
+    }
+  }, { onTimeout: killBrowser });
+  server.closeAllConnections?.();
+  await closeWithTimeout('server.close', () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  if (teardownNotes.length > 0) {
+    console.warn(`browser E2E teardown diagnostics (main result unaffected): ${teardownNotes.join(' | ').slice(0, 300)}`);
+  }
+}
