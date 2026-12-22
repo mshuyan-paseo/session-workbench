@@ -226,6 +226,36 @@ test("派单145-A3/A4 手动停止后用户消息的回合失败转受阻零续�
   }
 });
 
+test("派单145-A7 真实宿主时序回归：turn.before 时实时快照尚未变 running，不据旧 lastTurn=canceled 重新落盘 user_stopped；完成后照常续跑", async () => {
+  const f = setup();
+  try {
+    await f.engine.control({ agentId: "a", action: "set", text: "宿主体钩子时序目标全文" });
+    await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "canceled", reason: "interrupted" } });
+    await flush();
+    assert.equal(f.goal().obstruction?.reason, "user_stopped");
+    // 真实宿主 0.22.2 实测：turn.before 钩子可能先于实时状态切到 running 到达（此处快照仍 idle）。
+    f.agent().status = "idle";
+    f.setTimeline([{ turnId: "u1", item: { type: "user_message", text: "继续做吧" } }]);
+    await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "u1" });
+    await flush();
+    assert.equal(f.goal().obstruction, undefined, "turn.before 清除 user_stopped 后，reconcile 不得从旧 canceled 事实重新推导");
+    assert.equal(f.goal().lastTurn, undefined, "新一轮开始后旧回合结果不再作为最近结果保留");
+    assert.notEqual(f.decision().state, "stopped");
+    assert.equal(f.sends.length, 0, "旧回合结果不得触发续跑/重试");
+    f.agent().status = "running";
+    await flush(5);
+    assert.equal(f.decision().state, "running");
+    f.agent().status = "idle";
+    f.setTimeline([{ turnId: "u1", item: { type: "user_message", text: "继续做吧" } }, { turnId: "u1", item: { type: "assistant_message", text: "完成本轮" } }]);
+    await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "u1", outcome: { kind: "completed" } });
+    await flush();
+    assert.equal(f.goal().obstruction, undefined);
+    assert.equal(f.goal().continuationCount, 1);
+    assert.equal(f.sends.length, 1);
+    assert.ok(f.sends[0]!.text.includes("<session-goal>\n宿主体钩子时序目标全文\n</session-goal>"));
+  } finally { await f.cleanup(); }
+});
+
 test("派单145-A5/A6 手动暂停不被真实用户消息解除；自主续跑/子会话通知/无入站消息等非真实用户回合不清除 user_stopped", async () => {
   const p = setup();
   try {

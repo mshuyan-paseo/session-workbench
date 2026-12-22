@@ -996,6 +996,10 @@ export class GoalEngine {
           ...(realUser ? {
             continuationCount: 0,
             noProgressCount: 0,
+            // 新一轮真实用户回合开始后，上一回合的旧结果不再是“最近回合结果”：一并清掉，
+            // 防止宿主尚未把实时状态切到 running 时，turn.before 触发的 reconcile 仍据旧
+            // lastTurn=canceled/failed 把刚解除的 user_stopped（或旧故障）重新推导落盘。
+            lastTurn: undefined,
             // 派单145（设计四点五.8）：真实用户发消息开始新一轮即解除手动停止；手动暂停不在此解除。
             ...(fresh.obstruction?.reason === "user_stopped" ? { obstruction: undefined } : {}),
           } : {}),
