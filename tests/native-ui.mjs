@@ -1,7 +1,11 @@
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+// 派单 135-B R1：真实主题 + WCAG 可读性自动断言（正文 ≥4.5:1、次要 ≥3:1，浅/深都跑）。
+import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
 
 // Real React lifecycle with a native host double. Verifies the public-contract
 // native flow (streaming skip, message entry, attachment sync both ways,
@@ -15,6 +19,8 @@ import { AnnotationStore } from './shared/store.ts';
 import { requirementViewOf } from './shared/requirements.ts';
 // 派单 106-A：官方 <Markdown> 块级渲染替身（与浏览器 E2E 共用同一模块，纯文本逐字保真）。
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
+// 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE）。
+import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 
 export const Platform = { OS: 'ios', Version: 'test' };
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
@@ -64,7 +70,7 @@ export const Markdown = ({ children }) => {
     owner.__internalInstanceHandle = probe;
     node.__canonical = canonical;
   };
-  return <div ref={attach} data-markdown="true">{renderMarkdownBlocks(children)}</div>;
+  return <div ref={attach} data-markdown="true" style={{ color: theme.colors.foreground }}>{renderMarkdownBlocks(children)}</div>;
 };
 // ---- 派单 83：忠实还原 Paseo v0.22.1 MenuSheetCanvasBody 双态测高（menu-surface.tsx:560-935）----
 // 关键契约（主控已核验上游真实源码，无推测）：
@@ -113,6 +119,7 @@ export const ScrollView = ({ children, style, contentContainerStyle, testID, hor
   </div>;
 };
 export function BottomSheetScope({ children, windowHeight = 800 }) {
+  useRevision(); // 派单 135-B R1：主题切换时底抽屉重渲染（背景随主题）。
   const scrollCountRef = useRef(0);
   // 派单 86：ScrollView 挂载/卸载累计计数探针——原地编辑切态必须零卸载/零重挂载（mount===1 && unmount===0）。
   const scrollMountCountRef = useRef(0);
@@ -236,8 +243,8 @@ export function BottomSheetScope({ children, windowHeight = 800 }) {
 
   const col = { boxSizing: 'border-box', display: 'flex', flexDirection: 'column' };
   const frameStyle = hasScrollView
-    ? { ...col, minHeight: 0, overflow: 'hidden', maxHeight, height: metricsRef.current.measuring ? maxHeight : (committedHeight ?? maxHeight) }
-    : { ...col, flexShrink: 1, minHeight: 0, maxHeight };
+    ? { ...col, backgroundColor: theme.colors.surface1, minHeight: 0, overflow: 'hidden', maxHeight, height: metricsRef.current.measuring ? maxHeight : (committedHeight ?? maxHeight) }
+    : { ...col, backgroundColor: theme.colors.surface1, flexShrink: 1, minHeight: 0, maxHeight };
   const insetStyle = hasScrollView ? { ...col, flex: 1, minHeight: 0 } : { ...col, flexShrink: 1, minHeight: 0 };
   const bodyStyle = hasScrollView ? { ...col, flex: 1, minHeight: 0 } : { ...col, flexShrink: 1, minHeight: 0, overflow: 'hidden' };
   const staticMeasureStyle = useIntrinsicMeasure ? { ...col, flexShrink: 0 } : { ...col, flex: 1, minHeight: 0 };
@@ -556,9 +563,11 @@ window.nativeSelect = (selectedText, start, end) => {
 const pillItems = [], screens = [], transformers = [], renderers = [];
 window.commandCenterItems = [];
 export const theme = {
-  colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2', 'statusSuccess', 'statusWarning', 'statusDanger'].map(key => [key, '#444'])),
-  fontSize: { base: 14, sm: 12 },
+  colors: { ...lightTheme.colors },
+  fontSize: { ...lightTheme.fontSize },
 };
+// 派单 135-B R1：真实 Paseo 浅/深主题切换（删除旧 #444 统一映射）。
+window.nativeSetTheme = (mode) => { const t = mode === 'dark' ? darkTheme : lightTheme; theme.colors = { ...t.colors }; theme.fontSize = { ...t.fontSize }; emit(); };
 export const layout = { compact: true, platform: 'ios' };
 export const client = {
   async rpc(contract, request) {
@@ -1484,6 +1493,24 @@ try {
     assert.deepEqual(rpcSheet.errors, []);
   });
   await rpcSheet.page.close();
+  // ---- 派单 135-B R1：移动端既有界面真实主题可读性自动断言（浅/深）+ 截图 ----
+  const r1EvidenceDir = process.env.R1_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', 'artifacts', 'choice-card-135', 'evidence-r1', 'dev');
+  await mkdir(r1EvidenceDir, { recursive: true });
+  const readableSheet = await openPage('?workbench=goal');
+  await readableSheet.page.evaluate(() => window.nativeSeedGoal('a1', '### 目标\n- 完成多选卡片可读性根治\n- 真实主题令牌'));
+  await readableSheet.page.waitForSelector('[data-bottom-sheet]');
+  for (const mode of ['light', 'dark']) {
+    await check(`原生可读性（${mode}）：目标面板每个可见文字节点对比度达标（正文≥4.5/次要≥3）`, async () => {
+      await readableSheet.page.evaluate(m => window.nativeSetTheme(m), mode);
+      await readableSheet.page.waitForTimeout(200);
+      const mutedRgb = hexToRgb((mode === 'dark' ? darkTheme : lightTheme).colors.foregroundMuted);
+      const result = await readableSheet.page.evaluate(scanReadability, { mutedRgb, roots: ['[data-bottom-sheet]'] });
+      assert.ok(result.scanned > 0, '应扫描到可见文字节点');
+      assert.deepEqual(result.violations, [], `${mode} 主题可读性违规：${JSON.stringify(result.violations)}`);
+      await readableSheet.page.screenshot({ path: join(r1EvidenceDir, `native-${mode}.png`), fullPage: true });
+    });
+  }
+  await readableSheet.page.close();
   console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback, dispatch106a goal official-Markdown read-only panel + full click chain, dispatch83 mobile scroll-to-bottom root fix N13-N16)`);
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);

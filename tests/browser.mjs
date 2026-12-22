@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { sanitizeError } from '../shared/sanitize.ts';
+// 派单 135-B R1：真实主题 + WCAG 可读性自动断言（正文 ≥4.5:1、次要 ≥3:1，浅/深都跑）。
+import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
 
 const bundle = await build({
   entryPoints: ['tests/fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
@@ -1267,6 +1269,34 @@ try {
     assert.deepEqual(errors, []);
     assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);
   });
+  // ---- 派单 135-B R1：既有界面真实主题可读性自动断言（浅/深）+ 截图 ----
+  // 旧 #444 替身文字色与背景同值，截图不可读（失真替身）。换真实 Paseo 0.22.2 令牌后，
+  // 对每个可见文字节点按 WCAG 算对比度（正文 ≥4.5、次要 ≥3），浅/深两套都跑，阈值不得调低。
+  const r1EvidenceDir = process.env.R1_EVIDENCE_DIR?.trim() || join(process.cwd(), '..', '..', 'artifacts', 'choice-card-135', 'evidence-r1', 'dev');
+  await mkdir(r1EvidenceDir, { recursive: true });
+  await page.reload();
+  await page.waitForSelector('[data-ca-scope]');
+  await page.evaluate(() => {
+    window.fixture.seedGoal('a1', '### 目标\n- 完成多选卡片可读性根治\n- 真实主题令牌');
+    window.fixture.seedRequirements('a1', [
+      { title: '需求甲', detail: '正文内容', status: 'in_progress', doneWhen: '实测达成' },
+      { title: '需求乙', detail: '另一条', status: 'pending' },
+    ]);
+    window.fixture.mountWorkbench();
+  });
+  await page.waitForSelector('[data-workbench-host]');
+  for (const mode of ['light', 'dark']) {
+    await check(`可读性（${mode}）：既有界面每个可见文字节点对比度达标（正文≥4.5/次要≥3）`, async () => {
+      await page.evaluate(m => window.fixture.setTheme(m), mode);
+      await page.waitForTimeout(200);
+      const mutedRgb = hexToRgb((mode === 'dark' ? darkTheme : lightTheme).colors.foregroundMuted);
+      const result = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-workbench-host]'] });
+      assert.ok(result.scanned > 0, '应扫描到可见文字节点');
+      assert.deepEqual(result.violations, [], `${mode} 主题可读性违规：${JSON.stringify(result.violations)}`);
+      await page.screenshot({ path: join(r1EvidenceDir, `dev-${mode}.png`), fullPage: true });
+    });
+  }
+  await page.evaluate(() => { window.fixture.setTheme('light'); window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1'); });
   await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
 } catch (error) {

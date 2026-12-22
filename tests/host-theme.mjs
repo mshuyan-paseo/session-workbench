@@ -1,0 +1,139 @@
+/**
+ * 共享测试主题模块（派单 135-B R1）——真实 Paseo 主题令牌 + 可读性自动断言探针。
+ *
+ * PROVENANCE（公司-pc 本机已装 Paseo 0.22.2 真实客户端产物，只读求值 2026-12-22）：
+ *  - 文件：D:\software\Paseo\resources\app-dist\_expo\static\js\web\index-4a8baf8a7e4fb338069b6a399b32b3a9.js
+ *  - 主题模块 Metro id 350（导出 baseColors / buildLightTheme / buildDarkTheme / lightTheme / darkTheme），
+ *    经 toPluginTheme（Metro id 3180）映射为 PluginTheme 11 色令牌。
+ *  - 取值方式：临时脚本 C:\Users\Administrator\AppData\Local\Temp\choice-card-135\extract-theme.mjs
+ *    shim Metro __d/require 注册全部 4315 模块后求值 id 350 + 3180，输出 lightTheme/darkTheme 的精确计算值。
+ *  - 与 SDK PluginTheme 契约（@getpaseo/plugin/dist/contracts.d.ts:17-33）11 色逐一核对一致。
+ *  - 交叉核实：cross-host-orchestrator/tests/ui-browser/browser-host.jsx:48-56（Paseo 0.22.1 探针）
+ *    浅色 surface0/1/2、foreground、foregroundMuted、accent 与本值一致（status 色 0.22.2 略有调整，以本机 0.22.2 为准）。
+ *  不得凭记忆或自编颜色；本模块所有色值均来自上述真实产物求值。
+ */
+
+export const lightTheme = {
+  colors: {
+    surface0: '#ffffff',
+    surface1: '#fafafa',
+    surface2: '#f4f4f5',
+    border: 'rgba(26, 26, 30, 0.063)',
+    foreground: '#1a1a1e',
+    foregroundMuted: '#71717a',
+    accent: '#20744A',
+    accentForeground: '#ffffff',
+    statusSuccess: '#3e704a',
+    statusWarning: '#7b5d39',
+    statusDanger: '#9d433b',
+  },
+  fontSize: { sm: 12, base: 14 },
+};
+
+export const darkTheme = {
+  colors: {
+    surface0: '#181B1A',
+    surface1: '#1E2120',
+    surface2: '#272A29',
+    border: 'rgba(250, 250, 250, 0.035)',
+    foreground: '#fafafa',
+    foregroundMuted: '#A1A5A4',
+    accent: '#20744A',
+    accentForeground: '#ffffff',
+    statusSuccess: '#6cb17b',
+    statusWarning: '#c09664',
+    statusDanger: '#d8847b',
+  },
+  fontSize: { sm: 12, base: 14 },
+};
+
+/** WCAG 阈值（不得调低）：正文 ≥4.5:1，次要文字（foregroundMuted）≥3:1。 */
+export const BODY_MIN_CONTRAST = 4.5;
+export const MUTED_MIN_CONTRAST = 3;
+
+/**
+ * 自包含浏览器端可读性扫描（供 page.evaluate 直接执行，无外部依赖）。
+ * 对每个可见文字节点：取计算文字色与其最近不透明背景色，按 WCAG 算对比度。
+ * 文字色等于 theme.foregroundMuted 的按次要 ≥3:1，其余按正文 ≥4.5:1。
+ * 返回 { scanned, violations:[{text,color,bg,ratio,required}] }。
+ * 参数 { mutedRgb, roots }：mutedRgb 为当前主题 foregroundMuted 的 [r,g,b]（0-255），用于次要文字分类；
+ * roots 为可选 CSS 选择器数组，限定扫描的插件界面根（排除测试夹具 chrome）；缺省扫描 body。
+ */
+export function scanReadability({ mutedRgb, roots }) {
+  const parse = (str) => {
+    if (!str) return null;
+    str = str.trim();
+    let m = /^#([0-9a-f]{3})$/i.exec(str);
+    if (m) return [parseInt(m[1][0] + m[1][0], 16), parseInt(m[1][1] + m[1][1], 16), parseInt(m[1][2] + m[1][2], 16), 1];
+    m = /^#([0-9a-f]{6})$/i.exec(str);
+    if (m) return [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16), 1];
+    m = /^rgba?\(([^)]+)\)$/i.exec(str);
+    if (m) {
+      const parts = m[1].split(/[,/\s]+/).filter(Boolean).map(Number);
+      if (parts.length >= 3) return [parts[0], parts[1], parts[2], parts.length >= 4 ? parts[3] : 1];
+    }
+    if (str === 'transparent') return [0, 0, 0, 0];
+    return null;
+  };
+  const lum = (rgb) => {
+    const f = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]);
+  };
+  const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); const hi = Math.max(l1, l2), lo = Math.min(l1, l2); return (hi + 0.05) / (lo + 0.05); };
+  const over = (fg, bg) => { const a = fg[3]; return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1]; };
+  const sameRgb = (a, b) => Math.round(a[0]) === Math.round(b[0]) && Math.round(a[1]) === Math.round(b[1]) && Math.round(a[2]) === Math.round(b[2]);
+  // 最近不透明背景：从元素自身背景向上累加复合，直到不透明层。
+  const effectiveBg = (el) => {
+    let acc = null;
+    let node = el;
+    while (node && node !== document.documentElement) {
+      const bg = parse(getComputedStyle(node).backgroundColor);
+      if (bg && bg[3] > 0) {
+        acc = acc ? over(acc, bg) : (bg[3] >= 1 ? bg : over(bg, [255, 255, 255, 1]));
+        if (acc[3] >= 1) return acc;
+      }
+      node = node.parentElement;
+    }
+    const rootBg = parse(getComputedStyle(document.documentElement).backgroundColor) || [255, 255, 255, 1];
+    return acc ? over(acc, rootBg) : rootBg;
+  };
+  const visible = (el) => {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const violations = [];
+  let scanned = 0;
+  const seen = new Set();
+  const rootNodes = (roots && roots.length ? roots.flatMap(sel => Array.from(document.querySelectorAll(sel))) : [document.body]).filter(Boolean);
+  for (const root of rootNodes) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+      const text = n.textContent.trim();
+      if (!text) continue;
+      const el = n.parentElement;
+      if (!el || seen.has(el) || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+      if (!visible(el)) continue;
+      seen.add(el);
+      const fg = parse(getComputedStyle(el).color);
+      if (!fg) continue;
+      const bg = effectiveBg(el);
+      const fgSolid = fg[3] >= 1 ? fg : over(fg, bg);
+      const r = ratio(fgSolid, bg);
+      const muted = sameRgb(fgSolid, mutedRgb);
+      const required = muted ? 3 : 4.5;
+      scanned++;
+      if (r < required) violations.push({ text: text.slice(0, 40), color: getComputedStyle(el).color, bg: `rgb(${bg.map(Math.round).join(',')})`, ratio: Math.round(r * 100) / 100, required });
+    }
+  }
+  return { scanned, violations };
+}
+
+/** 把 #rrggbb 转 [r,g,b]（供 runner 传 mutedRgb 参数）。 */
+export function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) throw new Error('bad hex ' + hex);
+  return [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16)];
+}

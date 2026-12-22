@@ -6,6 +6,8 @@ import { scopeKey } from './shared/model.ts';
 import { requirementViewOf } from './shared/requirements.ts';
 // 派单 106-A：官方 <Markdown> 块级渲染替身（与原生 E2E 共用同一模块，纯文本逐字保真）。
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
+// 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE）。
+import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
@@ -158,7 +160,8 @@ export const ComposerPill = ({ label, title, onPress }) => <button aria-label={t
 export const Icon = ({ name }) => <span data-icon={name} />;
 // 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
 // data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
-export const Markdown = ({ children }) => <div data-markdown="true">{renderMarkdownBlocks(children)}</div>;
+// 派单 135-B R1：文字色取主题 foreground（官方 Markdown 同语义），随主题切换重渲染。
+export const Markdown = ({ children }) => { useFixtureRevision(); return <div data-markdown="true" style={{ color: theme.colors.foreground }}>{renderMarkdownBlocks(children)}</div>; };
 // RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
 // 派单 83：忠实 contentContainerStyle（内容容器包裹，承载 paddingBottom 等），与原生替身一致。
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
@@ -396,8 +399,11 @@ function hostRequirementRpc(hostId, input) {
 // 宿主模块 1395：MenuSurface max-height 440 / overflow hidden / scrollable:false；
 // MenuPage(rawPage)：flex-grow 1 / flex-shrink 1 / min-height 0。RN Yoga 默认 border-box。
 export function AnchoredSurface({ testID, children }) {
+  // 派单 135-B R1：壳体背景/边框改用主题令牌（旧硬编码 #fff/#d4d4d8 在深色主题下与浅色文字失真）。
+  // 真实宿主 MenuSurface 背景随主题；此处保真，布局尺寸（440/maxHeight）不变。
+  useFixtureRevision(); // 主题切换（setTheme emit）时壳体重渲染，背景随主题更新。
   return (
-    <div data-testid={testID} data-anchored-surface="true" style={{ boxSizing: 'border-box', width: 400, maxWidth: '100%', maxHeight: 440, overflow: 'hidden', display: 'flex', flexDirection: 'column', background: '#fff', border: '1px solid #d4d4d8', borderRadius: 10, boxShadow: '0 8px 30px #0002' }}>
+    <div data-testid={testID} data-anchored-surface="true" style={{ boxSizing: 'border-box', width: 400, maxWidth: '100%', maxHeight: 440, overflow: 'hidden', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, border: `1px solid ${theme.colors.border}`, borderRadius: 10, boxShadow: '0 8px 30px #0002' }}>
       <div data-bounded-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minHeight: 0, overflow: 'hidden' }}>
         <div data-menu-page="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minHeight: 0 }}>
           {children}
@@ -462,10 +468,13 @@ function registrationFor(hostId) {
   if (!reg) { reg = { pillItems: [], attachmentSources: [] }; registrations.set(hostId, reg); }
   return reg;
 }
+// 派单 135-B R1：真实 Paseo 0.22.2 主题令牌（tests/host-theme.mjs，出处见该模块 PROVENANCE），
+// 删除旧 #444 统一映射（文字色与背景同值致截图不可读的失真替身）。theme 可经 controls.setTheme 浅/深切换。
 export const theme = {
-  colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2', 'statusSuccess', 'statusWarning', 'statusDanger'].map(key => [key, '#444'])),
-  fontSize: { base: 14, sm: 12 },
+  colors: { ...lightTheme.colors },
+  fontSize: { ...lightTheme.fontSize },
 };
+controls.setTheme = (mode) => { const t = mode === 'dark' ? darkTheme : lightTheme; theme.colors = { ...t.colors }; theme.fontSize = { ...t.fontSize }; emit(); };
 export const layout = { compact: false, platform: 'web' };
 export function createClient(hostId = 's1') {
   const reg = registrationFor(hostId);
