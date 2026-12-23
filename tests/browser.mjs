@@ -1102,6 +1102,74 @@ try {
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
     await page.setViewportSize({ width: 1200, height: 900 });
   });
+  // ---- 派单 169 追加一（合并与编批）：真实无头浏览器桌面与 390 宽——批次标签、已并入 Rx、展开原要求、不溢出 ----
+  const R67_ITEMS = [
+    { title: '多选卡片：多选与提交', status: 'in_progress', size: 'small', remaining: '只差发版与实测', doneWhen: 'v0.3.3 实测通过', latestNote: '正在收尾', area: 'session-workbench', batch: 'v0.3.3' },
+    { title: '卡片样式：与宿主主题一致', status: 'cancelled', mergedInto: 'R1', size: 'small', remaining: '样式回归', detail: '被并入原文B：浅深主题、滚动条、选择态全部保留', doneWhen: '浅深主题可读性达标', latestNote: '被并入历史SH', area: 'session-workbench', batch: 'v0.3.3' },
+    { title: '需求清单合并编批与依赖改指', status: 'pending', size: 'medium', remaining: '接入合并校验与面板批次标签', area: 'session-workbench', batch: 'v0.3.3' },
+    { title: '旧数据：沿用原字段的需求', status: 'pending' },
+    { title: '已独立完成', status: 'done', size: 'large', doneWhen: '独立验收通过' },
+    { title: '等用户确认验收窗口', status: 'waiting', size: 'medium', remaining: '等用户确认' },
+  ];
+  const R67_ORDER = ['R1', 'R3', 'R4', 'R6', 'R5', 'R2'];
+  const r67PanelChecks = async (label) => {
+    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
+    await reqPanel.waitFor({ state: 'visible' });
+    const rowIds = await page.evaluate(() => [...document.querySelectorAll('[data-testid="requirement-checklist-panel"] [role="button"]')]
+      .map(el => (el.getAttribute('aria-label') || '').split(' ')[0]).filter(id => /^R\d+$/.test(id)));
+    assert.deepEqual(rowIds, R67_ORDER, `${label}: same-batch must not change remaining-work order; merged sinks to closed area`);
+    const text = await reqPanel.innerText();
+    assert.ok(text.includes('批次：v0.3.3'), `${label}: batch label visible`);
+    assert.ok(text.includes('已并入 R1'), `${label}: merged label visible`);
+    assert.ok(!text.includes('被并入原文B'), `${label}: merged original detail stays collapsed until expand`);
+    assert.equal(await reqPanel.getByText('批次：v0.3.3', { exact: true }).count(), 3, `${label}: same batch label shared by R1/R2/R3`);
+    const merg = page.getByRole('button', { name: /^R2 / });
+    assert.ok((await merg.getAttribute('aria-label')).includes('已并入 R1'), `${label}: merged row accessibility label`);
+    return reqPanel;
+  };
+  await check('派单169 追加一 R67: 桌面真实无头浏览器——同批次标签、已并入收在已关闭区显示已并入 Rx、展开看原要求且零溢出', async () => {
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await page.evaluate(items => {
+      window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1');
+      window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench();
+    }, R67_ITEMS);
+    const reqPanel = await r67PanelChecks('desktop');
+    let overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'desktop R67 collapsed must not overflow: ' + JSON.stringify(overflow));
+    await mkdir(evidenceDir, { recursive: true });
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-desktop-collapsed.png') });
+    await page.getByRole('button', { name: /^R2 / }).click();
+    await reqPanel.getByText('原要求：被并入原文B：浅深主题、滚动条、选择态全部保留', { exact: true }).waitFor({ state: 'visible' });
+    await reqPanel.getByText('完成标准：浅深主题可读性达标', { exact: true }).waitFor({ state: 'visible' });
+    await reqPanel.getByText('被并入历史SH', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await reqPanel.getByRole('button', { name: '标记完成 R2', exact: true }).count(), 0, 'merged row cannot be closed again');
+    assert.equal(await reqPanel.getByRole('button', { name: '取消需求 R2', exact: true }).count(), 0, 'merged row cannot be cancelled again');
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'desktop R67 expanded must not overflow: ' + JSON.stringify(overflow));
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-desktop-expanded.png') });
+  });
+  await check('派单169 追加一 R67: 390 宽真实无头浏览器——批次标签与已并入 Rx/展开原要求完整可读、横向零溢出', async () => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.evaluate(items => { window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R67_ITEMS);
+    const reqPanel = await r67PanelChecks('390');
+    let overflow = await r66Overflow();
+    assert.ok(overflow.ok && overflow.width >= 380, '390 R67 collapsed must fill width without overflow: ' + JSON.stringify(overflow));
+    await mkdir(evidenceDir, { recursive: true });
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-mobile390-collapsed.png') });
+    await scrollToBottom('[data-testid="requirement-checklist-panel"]');
+    await page.waitForTimeout(80);
+    await page.getByRole('button', { name: /^R2 / }).click();
+    await reqPanel.getByText('原要求：被并入原文B：浅深主题、滚动条、选择态全部保留', { exact: true }).waitFor({ state: 'visible' });
+    await reqPanel.getByText('完成标准：浅深主题可读性达标', { exact: true }).waitFor({ state: 'visible' });
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, '390 R67 expanded must not overflow: ' + JSON.stringify(overflow));
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-mobile390-expanded.png') });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.setViewportSize({ width: 1200, height: 900 });
+  });
   // ---- 派单 106-A：桌面端边界与异常用例（全屏编辑屏空白禁用/面板只读反向锁定/保存失败保留草稿/暂停继续切换与失败/加载与清除失败错误态）----
   await check('派单106-A G9: 全屏编辑屏空白/纯空白输入禁用「保存目标」，有效输入恢复可用', async () => {
     await page.evaluate(() => { window.fixture.seedGoal('a1', '全屏编辑屏原始目标'); window.fixture.mountGoalEdit(); });

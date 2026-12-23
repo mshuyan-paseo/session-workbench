@@ -478,6 +478,10 @@ window.nativeSeedRequirements = (agentId, items) => {
       ...(item.blockedBy !== undefined ? { blockedBy: item.blockedBy } : {}),
       ...(item.userPriority !== undefined ? { userPriority: item.userPriority } : {}),
       ...(item.userPriorityReason !== undefined ? { userPriorityReason: item.userPriorityReason } : {}),
+      ...(item.area !== undefined ? { area: item.area } : {}),
+      ...(item.batch !== undefined ? { batch: item.batch } : {}),
+      ...(item.mergedInto !== undefined ? { mergedInto: item.mergedInto } : {}),
+      ...(item.mergedFromStatus !== undefined ? { mergedFromStatus: item.mergedFromStatus } : {}),
       ...(item.staleTurns !== undefined ? { staleTurns: item.staleTurns } : {}),
       createdAt: now, updatedAt: now,
     })),
@@ -495,7 +499,8 @@ function nativeRequirementRpc(input) {
   if (input.action === 'clear_closed') {
     // 派单 89-B：对齐 service.clearClosed（service.ts:88-98）——无文档/已归档/空清单幂等返回隐藏视图，无可清理项零写入。
     if (!doc || doc.archivedAt !== null || doc.items.length === 0) return Promise.resolve(requirementViewOf(doc));
-    const items = doc.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    // 派单169 追加一：已并入项（cancelled+mergedInto）是目标可查来源，clear_closed 保留。
+    const items = doc.items.filter(item => (item.status !== 'done' && item.status !== 'cancelled') || (typeof item.mergedInto === 'string' && item.mergedInto.trim().length > 0));
     if (items.length === doc.items.length) return Promise.resolve(requirementViewOf(doc));
     const next = { ...doc, items, updatedAt: now };
     window.nativeSetAgentMetadata(agentId, { [NATIVE_REQ_KEY]: next });
@@ -511,10 +516,14 @@ function nativeRequirementRpc(input) {
       return Promise.reject(new Error('需求编号 ' + input.itemId + ' 不存在，无法修改状态。当前有效编号：' + (validIds.length ? validIds.join(', ') : '（无）')));
     }
     if (target.status === input.status) return Promise.resolve(requirementViewOf(doc));
+    if (typeof target.mergedInto === 'string' && target.mergedInto.trim().length > 0) {
+      return Promise.reject(new Error('需求 ' + input.itemId + ' 已并入 ' + target.mergedInto + '，不可直接修改；如需改动请先拆回（清空 mergedInto 恢复原状态）'));
+    }
     // 派单 169（R66）：对齐 service.setStatus——关闭后被等需求从其他条目 blockedBy 自动移除并记历史，不改等待者状态。
     const closedLabel = input.status === 'done' ? '已完成' : '已取消';
     const items = doc.items.map(item => {
       if (item.id === input.itemId) return { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now };
+      if (typeof item.mergedInto === 'string' && item.mergedInto.trim().length > 0) return { ...item };
       if (!Array.isArray(item.blockedBy) || !item.blockedBy.some(dep => dep.id === input.itemId)) return { ...item };
       const kept = item.blockedBy.filter(dep => dep.id !== input.itemId);
       const nextItem = { ...item };

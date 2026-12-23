@@ -896,3 +896,62 @@ test("panel（派单169 R66）：按剩余工作量排序，每项显示大小�
     await unmountStructure(renderer);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 派单169 追加一（合并与编批）：批次标签、已并入 Rx 收在已关闭区、可展开看原要求；同批不改变排序
+// ---------------------------------------------------------------------------
+
+test("panel（派单169 追加一）：同批显示同一批次标签、已并入收在已关闭区显示「已并入 Rx」并可展开看原要求；同批不改变剩余工作量排序", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "多选卡片：多选与提交", status: "in_progress", size: "small", remaining: "只差发版与实测", doneWhen: "v0.3.3 实测通过", latestNote: "正在收尾", area: "session-workbench", batch: "v0.3.3" }),
+    item({ id: "R2", title: "卡片样式：与宿主主题一致", status: "cancelled", mergedInto: "R1", size: "small", remaining: "样式回归", detail: "被并入原文B：浅深主题、滚动条、选择态全部保留", doneWhen: "浅深主题可读性达标", latestNote: "被并入历史SH", area: "session-workbench", batch: "v0.3.3" }),
+    item({ id: "R3", title: "需求清单合并编批", status: "pending", size: "medium", remaining: "接入合并校验与面板标签", area: "session-workbench", batch: "v0.3.3" }),
+    item({ id: "R4", title: "旧数据条目" }),
+    item({ id: "R5", title: "已独立完成", status: "done", size: "large", doneWhen: "独立验收通过" }),
+    item({ id: "R6", title: "等用户确认验收", status: "waiting", size: "medium", remaining: "等用户确认" }),
+  ]);
+  for (const layout of [wide, compact]) {
+    resetHarness();
+    harness.rpcImpls[requirementRpc.name] = async () => HIDDEN_VIEW;
+    setAgentView("agent-a", view);
+    const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout })));
+    assertCleanStructure(renderer.toJSON());
+    assertNoNestedButtons(renderer.toJSON());
+    // 排序：可推进 R1(小,进行中) → R3(中) → R4(旧数据默认中) → 等用户 R6 → 已结束 done R5 → 已并入 R2 沉底；
+    // 同批 batch 不把任何大项提前，也不把已并入项混进可推进区。
+    const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel)));
+    expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R1", "R3", "R4", "R6", "R5", "R2"]);
+    const labels = rows.map((r) => String(r.props.accessibilityLabel));
+    expect(labels).toContain("R2 卡片样式：与宿主主题一致，已并入 R1");
+    expect(labels).not.toContain("R2 卡片样式：与宿主主题一致，已取消");
+    expect(labels).toContain("R1 多选卡片：多选与提交，进行中");
+    const collapsed = textsOf(renderer.toJSON());
+    const joined = collapsed.join(" | ");
+    // R1/R2/R3 同属 v0.3.3：每行都显示同一批次标签；R4/R5/R6 无 batch 不显示。
+    expect(collapsed.filter(text => text === "批次：v0.3.3")).toHaveLength(3);
+    // 已并入折叠态明确显示「已并入 R1」，仍保留大小/还差元信息；原文/判据/历史折叠时不展开。
+    expect(collapsed).toContain("已并入 R1");
+    expect(joined).toContain("还差：样式回归");
+    expect(joined).not.toContain("被并入原文B");
+    expect(joined).not.toContain("浅深主题可读性达标");
+    expect(joined).not.toContain("被并入历史SH");
+    expect(joined).not.toContain("原要求：");
+    // 展开已并入项：可看原要求正文（保留原文）、判据与历史；已结束不渲染关单按钮。
+    await act(async () => { rowById(renderer, "R2").props.onPress(); });
+    const expandedTexts = textsOf(renderer.toJSON());
+    const expanded = expandedTexts.join(" | ");
+    expect(expanded).toContain("原要求：被并入原文B：浅深主题、滚动条、选择态全部保留");
+    expect(expanded).toContain("完成标准：浅深主题可读性达标");
+    expect(expanded).toContain("被并入历史SH");
+    expect(expandedTexts).not.toContain("标记完成");
+    expect(expandedTexts).not.toContain("取消需求");
+    expect(textsOf(findRowFrame(renderer.toJSON(), "R2"))).toEqual(expect.arrayContaining(["卡片样式：与宿主主题一致", "批次：v0.3.3", "已并入 R1", "小", "还差：样式回归"]));
+    // 展开普通目标项不出现「原要求：」（仅已并入来源展示原要求正文）；目标自身仍有完成标准/备注。
+    await act(async () => { rowById(renderer, "R1").props.onPress(); });
+    const targetExpanded = textsOf(renderer.toJSON()).join(" | ");
+    expect(targetExpanded).toContain("完成标准：v0.3.3 实测通过");
+    expect(targetExpanded).toContain("正在收尾");
+    expect(targetExpanded).not.toContain("原要求：");
+    await unmountStructure(renderer);
+  }
+});

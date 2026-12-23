@@ -114,6 +114,24 @@ describe("R67 契约与统计：area/batch/mergedInto 可选，merged 单列", (
       expect("area" in legacy.data.items[1]!).toBe(false);
     }
   });
+
+  it("工具入参 schema 收录 area/batch/mergedInto：合并传目标编号、拆回可传空串或 null，边界严格且拒收内部恢复位/未知键", async () => {
+    const f = await fixture("r67-input-schema-");
+    try {
+      const ok = (item: unknown) => f.upsert.input.safeParse({ items: [item] }).success;
+      expect(ok({ title: "x", area: " session-workbench ", batch: "v0.3.3" })).toBe(true);
+      expect(ok({ id: "R1", mergedInto: "R2" })).toBe(true);
+      expect(ok({ id: "R1", mergedInto: "" })).toBe(true);
+      expect(ok({ id: "R1", mergedInto: null })).toBe(true);
+      expect(ok({ id: "R1", mergedInto: " R2 " })).toBe(true);
+      expect(ok({ id: "R1", area: "x".repeat(81) })).toBe(false);
+      expect(ok({ id: "R1", batch: "x".repeat(81) })).toBe(false);
+      expect(ok({ id: "R1", mergedInto: "x".repeat(33) })).toBe(false);
+      expect(ok({ id: "R1", mergedInto: 42 })).toBe(false);
+      expect(ok({ id: "R1", mergedFromStatus: "pending" })).toBe(false);
+      expect(ok({ title: "x", area: 1 })).toBe(false);
+    } finally { await f.dispose(); }
+  });
 });
 
 describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，不额外提醒不刷屏", () => {
