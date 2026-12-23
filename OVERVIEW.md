@@ -39,9 +39,11 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容；后台/子会话/非交互不注入，尊重宿主工具策略）。用户陆续提出的需求自动归集、按 R1..Rn 编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），整批校验一次写入，防止长会话遗漏与前后矛盾。
 
-派单 77（R24）精简回显与完成判据：`requirement_upsert` / `requirement_list` 默认返回精简条目（不含全文 detail，根治长会话输出被截断落盘导致 AI 看不到其他未关闭条目），并始终附带确定性 nudges 提醒（陈旧在办停滞 ≥3 轮、雪球膨胀 detail≥800 字或 revision≥6、缺 doneWhen 完成判据）；`requirement_list` 可传 `includeDetail: true` 取全文、`ids`（最多 50 个）精确拉取指定编号。每条需求可写一句话 `doneWhen` 完成判据（实测达成什么即标 done；upsert 传空串/纯空白清空），提示词明确区分「修改原需求前提 → 更新原 id」与「可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条叠罗汉。每次打开交互根会话，确有未关闭需求时在需求规范之后注入 `<session-requirements-open>` 精简索引（默认 ≤12 条，超出附其余 N 条指引）；metadata 损坏按脱敏警告静默降级绝不阻塞打开，工具被禁用时仅注入只读索引不引导调用被禁工具。每回合结束静默累计 in_progress 条目的停滞轮数 staleTurns（封顶 999，不改 revision/updatedAt，无 in_progress 零写入，绝不向会话发消息），upsert 触碰条目即归零；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。
+派单 77（R24）精简回显与完成判据：`requirement_upsert` / `requirement_list` 默认返回精简条目（不含全文 detail，根治长会话输出被截断落盘导致 AI 看不到其他未关闭条目），并始终附带确定性 nudges 提醒；`requirement_list` 可传 `includeDetail: true` 取全文、`ids`（最多 50 个）精确拉取指定编号。每条需求可写一句话 `doneWhen` 完成判据（实测达成什么即标 done；upsert 传空串/纯空白清空），提示词明确区分「修改原需求前提 → 更新原 id」与「可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条叠罗汉。每次打开交互根会话，确有未关闭需求时在需求规范之后注入 `<session-requirements-open>` 精简索引（默认 ≤12 条，超出附其余 N 条指引）；metadata 损坏按脱敏警告静默降级绝不阻塞打开，工具被禁用时仅注入只读索引不引导调用被禁工具。每回合结束静默累计 in_progress 条目的停滞轮数 staleTurns（封顶 999，不改 revision/updatedAt，无 in_progress 零写入，绝不向会话发消息），upsert 触碰条目即归零；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。
 
-输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按原生任务轨道几何展示：waiting 待确认醒目、单条手风琴展开进展备注、未完成项手动标记完成/取消、已结束项一键清理（清理到 0 胶囊自动收起）。视图经官方 useAgent 原生响应式读取，宿主广播全端同步，守护进程重启水合后自动恢复，绝不串会话。展开态在进展备注上方克制展示「完成标准：doneWhen」一行（派单 77 R24：让用户看到做到哪一步即关单；旧条目无完成判据不渲染），折叠态视觉 100% 保持原样。
+派单 169（R66，功能分支 `feat/requirement-order`，未发版）：需求清单改按「剩余工作量最小优先」排序并让依赖有代码依据。每项新增可选字段 `size`（small/medium/large，表示剩余量）、`remaining`（还差什么 ≤120 字）、`blockedBy:[{id,evidence}]`（在等谁及具体代码位置/接口/同一处代码文件依据，evidence 必填 ≤200 字）、`userPriority/userPriorityReason`（仅用户明确要求优先并写原话要点）；旧数据无新字段照常读取、不强制迁移，未知字段经 passthrough 保留不丢。程序整批校验 evidence 必填、引用不存在/已关闭/自身拒绝、按整批最终状态检测并拒绝循环等待；被等需求 done/cancelled 后（含 upsert、面板 set_status、clear_closed）自动从等待者移除对应 blockedBy，在 latestNote 记一条 `依赖已解除：`/`依赖部分解除：` 历史，全部解除恢复可推进但不擅改 status。唯一纯排序 `sortRequirements` 用于工具返回/注入索引/面板：可推进在前，被阻塞与等用户在后；可推进按 用户指定优先→剩余量小到大（未填按 medium）→已开始先于未开始→编号。返回 `next:{id,title,remaining}`（排序第一的已开始项，否则第一可推进项）；`requirement_upsert` 只回本次实际改动条目、summary、openIds、next 与最多 3 条可执行提醒——顺序不合理（标较大 in_progress 时列出可推进更小未开始项，要求立即并行或 changeNote 写原因）、依赖已解除可以开工、doneWhen 缺失；取消按轮数停滞提醒与膨胀提醒（staleTurns 仅兼容静默维护不再展示）。未关闭索引按新排序每项一行 `编号 | 标题 | 大小 | 还差：remaining | 等：等待编号/用户/无`，不再输出 doneWhen/latestNote/依据/停滞数，面板展开仍可见 doneWhen。需求工具规范重写压缩并新增立项拆分到可独立上线验收、doneWhen 写具体版本不写“最新版”、依赖先查代码、status 如实（没动手就是 pending）、更小新需求立即并行不叠大需求分支、大需求先设计再拆分、同插件并行开发逐个发版、汇报还剩几项/刚关闭哪项/下一个关闭哪项，总字数 1046→1022 不增。目标续跑逻辑与 choices 零改动（仅继续复用同一索引构造器）。
+
+输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按原生任务轨道几何展示：waiting 待确认醒目、单条手风琴展开进展备注、未完成项手动标记完成/取消、已结束项一键清理（清理到 0 胶囊自动收起）。视图经官方 useAgent 原生响应式读取，宿主广播全端同步，守护进程重启水合后自动恢复，绝不串会话。展开态在进展备注上方克制展示「完成标准：doneWhen」一行（派单 77 R24：让用户看到做到哪一步即关单；旧条目无完成判据不渲染）。派单 169（R66）起面板按同一 `sortRequirements` 顺序显示：标题下方紧凑元信息行展示大小徽标（小/中/大，旧数据默认中）、被阻塞「等待 Rx」与「还差：remaining」（旧数据未填写），展开被阻塞项逐条显示 `等待 Rx 的依据：evidence`；仅只读展示不做拖动，沿用宿主主题令牌与轨道几何，桌面与 390 宽均不溢出、不增多余留白，行高随元信息自然贴合。
 
 无损双键兼容：优先读新键 `session-workbench-requirements`，新键不存在时无缝回退旧键 `requirement-checklist`；首次写入迁至新键，旧键原样保留可安全回滚。极早期 `PASEO_HOME/plugin-settings/requirement-checklist` 文件账本继续一次性无损迁入（已有新/旧键跳过绝不覆盖、损坏隔离、失败幂等重试、旧文件原样保留）。
 
@@ -77,6 +79,10 @@ node scripts/check-host-compile.mjs . --managed-install
 `npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
 
 ## 版本说明 / Version notes
+
+### 未发布（`feat/requirement-order`，2026-12-23，仅功能分支待主控审阅，不改版本号不发版）
+
+- 派单 169（R66）需求清单按剩余工作量排序、依赖须有代码依据、尽量并行：新增可选 `size/remaining/blockedBy/userPriority/userPriorityReason`（旧数据无损、未知字段保留）；唯一 `sortRequirements` 供工具返回/未闭索引/面板共用；整批校验 evidence、引用不存在/已关闭/自身与循环等待；被等需求关闭自动移除 blockedBy 并在 latestNote 记历史、恢复可推进不改 status；`next`（排序第一已开始项否则第一可推进项）；upsert 只回本次改动条目 + summary/openIds/next/最多 3 条可执行提醒（顺序不合理、依赖已解除可以开工、doneWhen 缺失），取消停滞与膨胀提醒，staleTurns 仅兼容读取；提示词新增立项拆分/具体版本/先查代码/如实状态/小需求立即并行/大需求先设计再拆分/同插件并行开发逐个发版/汇报口径，规范 1046→1022 字符；14 项改 1 项返回 7793→1161 字节（-85.1%）；面板显示大小、还差、等待 Rx 与展开依据，真实无头浏览器桌面与 390 宽零横向溢出。目标续跑与 choices 零改动。
 
 ### v0.3.1（2026-12-23）
 

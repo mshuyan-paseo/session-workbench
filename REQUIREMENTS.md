@@ -206,14 +206,14 @@
   - `tests/goal/r24-linkage.test.ts` :: `R24 完成守卫：无未关需求直接放行；面板手动完成与 session_goal_cancel 畅通无阻`
   - `tests/browser.mjs` :: `派单106-A G4: 面板只读`
 
-### REQ-06：需求清单工具与提示词（继承 requirement-checklist）
+### REQ-06：需求清单工具与提示词（继承 requirement-checklist；派单169 R66 修订）
 - 状态：`active`
 - 来源：历史提交与文档还原（待用户核对）——继承自 `requirement-checklist` 仓库（OVERVIEW.md「内置工具」节，v0.4.0）；工具名兼容由 `dispatch-52-session-workbench.md` 第 4 条用户批准
-- 原始需求：交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 两个工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容）：用户陆续提出的需求被自动归集、按编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），防止长会话遗漏与前后矛盾；整批校验一次写入，任一条非法整批拒绝。（派单 77 R24 修订：工具回显默认精简——`requirement_upsert` 与 `requirement_list` 不再回吐全量 4000 字 detail，改为精简条目并始终附带确定性 nudges 提醒；每条需求可写一句话 doneWhen 完成判据；提示词明确区分「修改原未完成需求的前提 → 更新原 id」与「新问题/新功能/可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条无限叠加。）
+- 原始需求：交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 两个工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容）：用户陆续提出的需求被自动归集、按编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），防止长会话遗漏与前后矛盾；整批校验一次写入，任一条非法整批拒绝。（派单 77 R24 修订：工具回显默认精简——`requirement_upsert` 与 `requirement_list` 不再回吐全量 4000 字 detail，改为精简条目并始终附带确定性 nudges 提醒；每条需求可写一句话 doneWhen 完成判据；提示词明确区分「修改原未完成需求的前提 → 更新原 id」与「新问题/新功能/可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条无限叠加。派单 169 R66 再修订：每项可标 size（small/medium/large，表示剩余工作量）、remaining（还差什么 ≤120 字）、blockedBy [{id,evidence}]（在等谁及代码依据，evidence 必填 ≤200 字）、userPriority/userPriorityReason（仅用户明确要求优先）；upsert 只返回本次实际改动条目、summary、openIds、next 与最多 3 条可执行提醒（顺序不合理、依赖已解除可以开工、doneWhen 缺失），取消按轮数的停滞提醒与膨胀提醒；未关闭索引按剩余工作量新排序逐项精简输出；工具规范新增立项拆分/具体版本/先查代码/如实状态/小需求立即并行/大需求先设计/同插件逐个发版/汇报口径且总字数不增加。）
 - 验收场景与真实宿主契约：
   1. 真实宿主 `agent.open.before` 仅对交互根会话注入，尊重 `capabilities.tools/disabledTools/appendSystemPrompt`；编号 R1..Rn 单调签发永不复用，单会话 200 条上限；未知 id 明确报错列出有效编号。
   2. 并发 upsert 经按 agentId 串行事务 + 每次写入前新鲜读，不丢更新；损坏/归属不符 fail-closed 保留原数据；归档会话直接写入时恢复可见。
-  3. 派单 77（R24）：upsert/list 默认回显精简条目（严格不含 detail/createdAt）且始终返回 nudges（无提醒为空数组）；list 支持 includeDetail:true 取全文与 ids（≤50）精确筛选，summary/openIds/nudges 始终基于全量清单；upsert 入参 doneWhen ≤300 字、传空串/纯空白清空删除字段、未传保留，staleTurns 禁止传入（.strict() 拒收），被触碰条目 staleTurns 归零（仅原值非 0 时清零）；nudges 三类确定性提醒——陈旧在办（in_progress 且 staleTurns≥3、排除本批 touchedIds）、雪球膨胀（未关闭且 detail≥800 字或 revision≥6）、缺完成判据（in_progress 且 doneWhen 缺失/纯空白）；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。
+  3. 派单 77（R24）：upsert/list 默认回显精简条目（严格不含 detail/createdAt）且始终返回 nudges（无提醒为空数组）；list 支持 includeDetail:true 取全文与 ids（≤50）精确筛选，summary/openIds/nudges 始终基于全量清单；upsert 入参 doneWhen ≤300 字、传空串/纯空白清空删除字段、未传保留，staleTurns 禁止传入（.strict() 拒收），被触碰条目 staleTurns 归零（仅原值非 0 时清零）；nudges 三类确定性提醒——陈旧在办（in_progress 且 staleTurns≥3、排除本批 touchedIds）、雪球膨胀（未关闭且 detail≥800 字或 revision≥6）、缺完成判据（in_progress 且 doneWhen 缺失/纯空白）；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。**派单 169（R66）修订（取代上述旧提醒行为）**：取消陈旧在办（按轮数停滞）与雪球膨胀提醒，staleTurns 仅兼容读取/数据维护、停止在任何工具回显与索引展示；nudges 只保留可执行三类且最多 3 条；工具回显只含本次改动条目，工具规范总字数不增加（实测 1046→1022 字符）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/requirements/upsert.test.ts` :: `按 id 合并覆写`
@@ -223,21 +223,27 @@
   - `tests/requirements/store.test.ts` :: `同会话并发 upsert 串行写入`
   - `tests/requirements/r24-brief-nudges.test.ts` :: `默认回显为精简数组：绝不含 detail/createdAt，始终携带 nudges（无提醒为空数组）`
   - `tests/requirements/r24-brief-nudges.test.ts` :: `doneWhen 清空语义：传空串或纯空白删除字段，未传保留，非空 trim 后覆写`
-  - `tests/requirements/r24-brief-nudges.test.ts` :: `upsert 更新后 staleTurns 归零（仅原值非 0 时清零）；未触碰条目保持；新增不带 staleTurns`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `upsert 更新后 staleTurns 仍归零（仅原值非 0 时清零）；未触碰条目保持；新增不带 staleTurns；旧停滞提醒与回显已取消（R66）`
   - `tests/requirements/r24-brief-nudges.test.ts` :: `includeDetail:true 返回原文 detail；ids 精确筛选且与状态筛选可叠加`
-  - `tests/requirements/r24-brief-nudges.test.ts` :: `陈旧在办提醒：in_progress 且 staleTurns>=3 才提醒；本批 touchedIds 排除；waiting/pending 不触发`
-  - `tests/requirements/r24-brief-nudges.test.ts` :: `雪球膨胀提醒：未关闭且 detail>=800 或 revision>=6；已结束条目不提醒`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `旧“陈旧在办”停滞提醒已取消：staleTurns 再大也不提醒；数据仍兼容读取`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `旧“雪球膨胀”提醒已取消：detail/revision 再高也不提醒（拆分改由立项拆分规则约束）`
   - `tests/requirements/r24-brief-nudges.test.ts` :: `缺完成判据提醒：in_progress 且 doneWhen 缺失/纯空白才提醒`
+  - `tests/requirements/r66-prompt.test.ts` :: `规范总长度不增加（两种工具齐备及裁剪后均不超过派单前字数）`
+  - `tests/requirements/r66-prompt.test.ts` :: `立项拆分：拆到能单独上线和验收，doneWhen 写具体版本、不写会变化的“最新版”，标大小与剩余步骤`
+  - `tests/requirements/r66-prompt.test.ts` :: `依赖须先查代码：blockedBy 的 evidence 写具体代码位置/接口或同一处代码文件`
+  - `tests/requirements/r66-prompt.test.ts` :: `状态如实、小需求立即并行、大需求先设计再拆分、同插件并行开发逐个发版`
+  - `tests/requirements/r66-prompt.test.ts` :: `汇报口径：还剩几项、刚关闭哪项、下一个关闭哪项（next）`
 
-### REQ-07：需求胶囊与面板交互（继承 requirement-checklist）
+### REQ-07：需求胶囊与面板交互（继承 requirement-checklist；派单169 R66 修订面板显示）
 - 状态：`active`
 - 来源：历史提交与文档还原（待用户核对）——继承自 `requirement-checklist` 仓库（OVERVIEW.md「面板设计」节，v0.3.0/v0.4.0）
-- 原始需求：输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按轨道几何展示需求行；waiting 待确认态醒目；单条手风琴展开看进展备注；未完成项可手动标记完成/取消；已结束项一键清理，清理到 0 胶囊自动收起；视图经官方 useAgent 原生响应式，重启后自动恢复，绝不串会话。（派单 77 R24 修订：展开态在 latestNote 上方克制展示「完成标准：doneWhen」一行，让用户看到做到哪一步即关单；折叠态视觉 100% 保持原样。）
+- 原始需求：输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按轨道几何展示需求行；waiting 待确认态醒目；单条手风琴展开看进展备注；未完成项可手动标记完成/取消；已结束项一键清理，清理到 0 胶囊自动收起；视图经官方 useAgent 原生响应式，重启后自动恢复，绝不串会话。（派单 77 R24 修订：展开态在 latestNote 上方克制展示「完成标准：doneWhen」一行，让用户看到做到哪一步即关单；折叠态视觉 100% 保持原样。派单 169 R66 再修订：面板按唯一纯函数 sortRequirements 的剩余工作量顺序显示；每项折叠态在标题下方显示剩余量大小徽标（小/中/大，旧数据默认中）、「还差：remaining」（旧数据未填写）与阻塞时的「等待 Rx」；展开态逐条显示等待依据 evidence，仍显示 doneWhen；只读展示不做拖动，沿用宿主主题样式，桌面与 390 宽不溢出、不增多余留白。）
 - 验收场景与真实宿主契约：
   1. G2 真实渲染结构门禁覆盖胶囊显隐口径、面板全状态、手风琴与手动关单、清理交互、compact/wide 几何、按钮绝不嵌套按钮。
   2. 手动关单与清理经 RPC 串行事务落 metadata，宿主广播全端；失败面板内展示脱敏错误提示不吞异常（派单 69 R2-G5-03 统一经 sanitizeError，消除与 REQ-15 的措辞矛盾）；busy/operating 锁防重入。
   3. 派单 77（R24）：展开态有非空 doneWhen 时在 latestNote 上方以同左缩进（statusIcon+gap）与次要字色渲染「完成标准：…」一行；旧条目无 doneWhen/纯空白不渲染；折叠态渲染树与无 doneWhen 时逐字节一致（wide/compact 双布局）。
   4. 派单 83（R27 移动端下滑反弹根治，同类一并修复）：该面板始终挂载纵向 `ScrollView`，根容器 `flex: 1, minHeight: 0`、滚动区 `ScrollView flex: 1, minHeight: 0` + `contentContainerStyle={{ paddingBottom: 4 }}`（Paseo v0.22.1 官方画布弹层契约，弹性滚动器 `flexible=true`），无固定 maxHeight；顶部清理操作行 `Pressable`、分隔线 `View`、错误位 `Text` 均 `flexShrink: 0`，受限高度下绝不被挤压。移动底抽屉 2 条短列表动态贴合（`resolvedHeight<640`、`intrinsicScrollHeight=false`），30 条长列表（R1–R30 含 2 条已完成）`scroll.scrollHeight>clientHeight+50`、滚到底后 R30 严格落在可见抽屉内、「清理已完成」钉顶，点击 R30 展开并「标记完成 R30」生效；桌面 3 条短列表贴合 `<440`、30 条钳位 440 滚到底 R30 落在 `REQ_SHELL` 内且清理栏钉住。
+  5. 派单 169（R66）：真实结构测试与真实无头 Chromium 桌面 1200 宽、390 宽均验证——行序与共享排序一致（可推进的已开始小项排第一），每项显示大小/还差，被阻塞折叠显示「等待 Rx」、展开逐条可见依据，旧数据（无新增字段、带高 staleTurns）不崩、默认中与未填写；长标题/长 remaining/多个等待在 390 宽完整换行且横向零溢出、宿主限高内无多余留白、真实点击展开有效。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：混合`
@@ -256,6 +262,11 @@
   - `tests/ui-structure/requirement.structure.test.tsx` :: `派单83：需求面板双态滚动契约`
   - `tests/requirements/client.test.ts` :: `滚动区：flex 1 / minHeight 0`
   - `tests/requirements/client.test.ts` :: `固定顶部（派单83）：清理操作行 / 分隔线 / 错误位 flexShrink 0`
+  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66）：每行恰 1 个手风琴 Pressable，标题下方展示大小徽标与「还差：…」；无备注/关单按钮/隐藏依据/可见 R 前缀`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel（派单169 R66）：按剩余工作量排序，每项显示大小与还差，阻塞显示等待 Rx，展开可见依据；旧数据正常`
+  - `tests/browser.mjs` :: `派单169 R66: 桌面真实无头浏览器——按剩余工作量排序、每项显示大小与还差、阻塞显示等待 Rx、展开可见依据、旧数据正常`
+  - `tests/browser.mjs` :: `派单169 R66: 390 宽真实无头浏览器——长标题/120字剩余/多个等待/旧数据完整换行不溢出、不增多余留白`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；排序 可推进已开始→可推进待办→等用户→已结束`
 
 ### REQ-08：需求旧数据无损迁移（双键兼容 + 旧账本）
 - 状态：`active`
@@ -622,23 +633,23 @@
   - `tests/goal/prompt.test.ts` :: `续跑与接力提示包含自检验收纪律（逐条对照成功标准、禁止凭记忆宣称完成）`
   - `tests/browser.mjs` :: `派单106-A G3: 查看态经官方 Markdown 块级渲染`
 
-### REQ-22：需求清单子系统根治改造——精简回显、完成判据、停滞预警与目标联动（派单 77 / R24）
+### REQ-22：需求清单子系统根治改造——精简回显、完成判据、旧提醒收敛与目标联动（派单 77 / R24；派单 169 / R66 修订提醒与索引）
 - 状态：`active`
 - 来源：用户原始指令（2026-12-20 用户批准，`paseo-island/dispatch-77-sw-requirements-overhaul.md` §1/§3；根因为 goal-zero 战役实测：requirement_upsert 全量 detail 回吐在长会话被截断落盘、切模型/重开后清单黑盒、提示词诱导叠罗汉、目标续跑不带未闭索引、session_goal_complete 不核查 openIds）
-- 原始需求：需求清单在长会话中始终可见、可关单、不膨胀：工具回显默认精简（不再回吐全文 detail），每条需求有一句话 doneWhen 完成判据，系统对陈旧/膨胀/缺判据条目给出确定性提醒；每次打开会话 AI 都能看到未关闭需求的精简索引；目标续跑附带同一索引，标记目标完成前默认核查未关闭需求；面板展开态让用户看到「做到哪一步即关单」。
+- 原始需求：需求清单在长会话中始终可见、可关单、不膨胀：工具回显默认精简（不再回吐全文 detail），每条需求有一句话 doneWhen 完成判据，系统对陈旧/膨胀/缺判据条目给出确定性提醒；每次打开会话 AI 都能看到未关闭需求的精简索引；目标续跑附带同一索引，标记目标完成前默认核查未关闭需求；面板展开态让用户看到「做到哪一步即关单」。（派单 169 R66 修订：用户实际使用时 14 项返回 17 条多为“已停滞 N 轮/持续膨胀”的噪声提醒，停滞轮数把子会话回报触发的回合也计入、数字大但无意义；故取消按轮数停滞提醒与膨胀提醒，只保留可执行的最多 3 条：顺序不合理、依赖已解除可以开工、doneWhen 缺失。未关闭索引与目标续跑继续透传同一精简索引，但改为剩余工作量新排序、每项一行编号/标题/大小/还差什么/等谁，不再输出 doneWhen/latestNote/依据/停滞数；doneWhen 仍保留完整数据供面板展开。目标续跑逻辑与 choices 零改动。）
 - 验收场景与真实宿主契约：
-  1. requirement_upsert/requirement_list 默认回显精简 items（严格不含 detail）且始终附带 nudges；list 经 includeDetail:true 取全文、ids（≤50）精确拉取；upsert 的 doneWhen 传空串/纯空白视为清空，staleTurns 禁止入参，被触碰条目停滞计数归零。
-  2. agent.open.before 对交互根会话在确有未关闭需求且 appendSystemPrompt !== false 时，于需求规范之后追加 <session-requirements-open> 精简索引（默认 ≤12 条，超出附其余 N 条指引）；metadata 损坏/读取异常按脱敏 warning 静默降级，绝不阻塞会话打开；本次 tools 被禁用时仅注入只读索引（allowToolHints:false），不引导调用被禁工具；无未闭需求不注入。
-  3. agent.turn.after 与目标引擎共用同一按 agentId 串行事务管理器：in_progress 条目 staleTurns 静默 +1（封顶 999，不改 revision/条目与文档 updatedAt）；无 in_progress 或全部已达上限零写入、无关会话零 RPC、已归档不累计；失败非致命脱敏警告，绝不向任何会话发消息。
+  1. requirement_upsert/requirement_list 默认回显精简 items（严格不含 detail；R66 起 upsert 只回本次实际改动的既有/新增/自动解除等待者条目）且始终附带最多 3 条可执行 nudges；list 经 includeDetail:true 取全文、ids（≤50）精确拉取；upsert 的 doneWhen 传空串/纯空白视为清空，staleTurns 禁止入参，被触碰条目停滞计数归零（仅兼容数据维护，不再展示或提醒）。
+  2. agent.open.before 对交互根会话在确有未关闭需求且 appendSystemPrompt !== false 时，于需求规范之后追加 <session-requirements-open> 精简索引（默认 ≤12 条，超出附其余 N 条指引；R66 起按剩余工作量新排序，每项一行含编号/标题/大小/还差/等谁，不含 doneWhen/latestNote/依据/停滞数）；metadata 损坏/读取异常按脱敏 warning 静默降级，绝不阻塞会话打开；本次 tools 被禁用时仅注入只读索引（allowToolHints:false），不引导调用被禁工具；无未闭需求不注入。
+  3. agent.turn.after 与目标引擎共用同一按 agentId 串行事务管理器：in_progress 条目 staleTurns 静默 +1（封顶 999，不改 revision/条目与文档 updatedAt）；无 in_progress 或全部已达上限零写入、无关会话零 RPC、已归档不累计；失败非致命脱敏警告，绝不向任何会话发消息。（R66：该计数仅旧数据兼容，不再进入提醒、工具回显或注入索引；不改目标续跑触发逻辑。）
   4. 目标回合续跑消息附带精简未闭需求索引并引导每轮自检关单（插件文案零裸斜杠 goal，索引为用户数据透传）；session_goal_complete 有未关需求默认 fail-closed 拒绝（零写入、目标保持生效、返回 id/status/title/doneWhen 精简列表与放行通道指引），allowOpenRequirements:true 且 openRequirementsReason 非空才放行（返回留痕摘要）；面板手动完成与 session_goal_cancel 畅通无阻；未接入需求回调的独立引擎行为与旧版一致。
-  5. 共享契约 version 1 不变：doneWhen/staleTurns 均为可选字段，旧 metadata 100% 无损兼容；客户端折叠态视觉 100% 不变，展开态有 doneWhen 时在 latestNote 上方渲染「完成标准：」行。
+  5. 共享契约 version 1 不变：doneWhen/staleTurns 均为可选字段，旧 metadata 100% 无损兼容；客户端展开态有 doneWhen 时在 latestNote 上方渲染「完成标准：」行；R66 起折叠态新增大小徽标/还差/等待 Rx（见 REQ-07、REQ-26），未知字段经 schema passthrough 保留不丢。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/requirements/r24-brief-nudges.test.ts` :: `doneWhen 与 staleTurns 为可选字段：旧条目（无新字段）100% 无损兼容`
-  - `tests/requirements/r24-brief-nudges.test.ts` :: `requirementBriefItemSchema 严格不含 detail（也不含 createdAt），字段边界与完整条目一致`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `requirementBriefItemSchema 严格不含 detail（也不含 createdAt/staleTurns），R66 新字段可选且边界一致`
   - `tests/requirements/r24-brief-nudges.test.ts` :: `默认上限 12 条：超出附一行其余 N 条指引；maxItems 可定制`
   - `tests/requirements/r24-brief-nudges.test.ts` :: `工具入参禁止 staleTurns；doneWhen 超 300 拒收（schema 严格）`
-  - `tests/requirements/r24-hooks.test.ts` :: `有未关闭需求：规范提示词之后追加 <session-requirements-open> 索引（含 id/status/doneWhen）`
+  - `tests/requirements/r24-hooks.test.ts` :: `有未关闭需求：规范提示词之后追加 <session-requirements-open> 索引（派单169 R66：含编号/标题/大小/还差/等谁，不含 doneWhen 与停滞数）`
   - `tests/requirements/r24-hooks.test.ts` :: `metadata 损坏：脱敏 warning 降级，不注入索引但绝不阻塞会话打开（工具照常）`
   - `tests/requirements/r24-hooks.test.ts` :: `工具被宿主禁用（capabilities.tools:false）：仅注入只读索引，不引导调用被禁工具`
   - `tests/requirements/r24-hooks.test.ts` :: `in_progress 条目 staleTurns +1；不改 revision/updatedAt（条目与文档）；其他状态不动`
@@ -769,6 +780,72 @@
   - `tests/shared/host-install-manifest.test.ts` :: `派单154-B R53 宿主安装契约：运行时依赖 @getpaseo/client 必须由清单 build 的 npm ci --omit=dev 安装，且仓库携带 host-faithful managed-install 母版`
   - 母版自测（不在仓内绑定，维护目录运行）：`paseo-plugins-repos/scripts/check-host-compile-selftest.mjs` 4条历史/对照组用例；证据 `fix-154/evidence-c/host-compile-selftest-{red1,green1}.log`。
 
+### REQ-26：需求清单按剩余工作量最小优先、依赖须有代码依据、被等需求关闭后自动解除、一次只提示下一个该关闭哪项（派单 169 / R66）
+- 状态：`active`
+- 来源：用户原始诉求与派单 `artifacts/self-check-133/dispatch-169-requirement-order.md`（2026-12-23，方案已定的实现与测试；根因：保证质量前提下用满有效性能、最快做完，未完成需求尽量少，不能因先做大需求让小需求迟迟不开始）。原仓基线 `origin/dev 0bf1914`（v0.3.1）；工作克隆 `C:\ai-work\req-order\session-workbench`，分支 `feat/requirement-order`。
+- 原始需求：主控实际使用中 `requirement_upsert` 改一项回吐全部未完成条目与大量“已停滞 N 轮/持续膨胀”提醒、无大小/剩余步骤/依赖看不出先后。用户要求：① 每项新增可选字段 `size`（small/medium/large，表示剩余工作量，可随进展改小或改大）、`remaining`（还差什么，一句话 ≤120 字）、`blockedBy`（[{id,evidence}]，在等谁及依据，evidence 必填 ≤200 字，写具体代码位置、接口或“改同一处代码：<文件>”）、`userPriority`（布尔，仅用户明确要求优先时设置，须带 `userPriorityReason` 用户原话要点）；旧数据无这些字段照常读取、不强制迁移、未知字段不丢、不改已有字段含义。② 程序校验：缺 evidence 拒绝；引用不存在/已关闭/自身拒绝；循环等待拒绝（批量按整批结果判断）；保持整批校验、一次落盘。③ 排序为唯一纯函数，提示词注入、工具返回、面板共用：可推进在前，被阻塞与等用户在后；可推进按 用户指定优先→剩余工作量小到大（未填按 medium）→已开始的先于未开始→编号。④ 被等需求 done/cancelled 后自动移除对应 blockedBy 并在历史里记一条，全部解除恢复可推进但不擅自改 status。⑤ 把较大需求标为 in_progress 时若有可推进、更小、尚未开始的需求，允许保存但提醒列出编号、要求立即并行开始或写明原因（原因写 changeNote，不新增字段），不设同时进行数量上限。⑥ 返回 `next:{id,title,remaining}`：取排序第一的已开始项，没有则取排序第一的可推进项。⑦ 返回与提醒精简：upsert 只回本次改动条目、summary、openIds、next、必要提醒；list 仍可取全部（默认精简）；提醒最多 3 条，只保留可执行的顺序不合理、依赖已解除可以开工、doneWhen 缺失，取消按轮数停滞与膨胀提醒（staleTurns 仅兼容读取、停止展示）；核实 openIds/staleTurns 其他使用方兼容不破坏。⑧ 提示词新增立项拆分到能单独上线验收、doneWhen 写具体版本不写会变化的“最新版”、标大小与剩余步骤、依赖须先查代码、status 如实（没动手就是 pending）、收到更小新需求立即并行开始不叠在大需求分支、大需求先定设计再拆分、同一插件并行开发逐个发版、汇报写明还剩几项/刚关闭哪项/下一个关闭哪项；删除被取代旧句，规范总长度不增加。⑨ 未关闭索引块按新排序逐项一行：编号、标题、大小、还差什么、等谁；不再输出冗长 doneWhen 与停滞数，面板仍可见 doneWhen。⑩ 面板按同一排序显示，每项显示大小、还差什么，被阻塞显示“等待 Rx”，展开可见依据；只读不拖动，沿用宿主原生样式，桌面与 390 宽不溢出、不增多余留白。⑪ 不改 goal 续跑逻辑与 choices；不合 dev、不发版、不升级主机插件、不重启正式 Paseo、不强推、不用 --skip-checks/--force；不删除文件，临时产物列真实路径/数量/大小。
+- 验收场景与真实宿主契约：
+  1. 共享契约 `shared/contracts.ts`：`requirementSizeSchema` small/medium/large、`requirementBlockedBySchema{id,evidence}`（evidence 非空 ≤200）、条目可选 `size/remaining≤120/blockedBy/userPriority/userPriorityReason≤300`；`requirementItemSchema` 与 `requirementSessionSchema` 使用 `.passthrough()` 保留未知字段；`requirementBriefItemSchema` 不含 detail/createdAt/staleTurns，只输出约定字段。旧文档无新字段照常解析；完整条目仍读取 staleTurns 供兼容。
+  2. `shared/requirements.ts` 唯一排序 `sortRequirements`：`isAdvanceableRequirement` = pending/in_progress 且无可推进中的阻塞依赖；分组 rank（可推进 0，被阻塞/等用户 1，closed done→cancelled 沉底），组内 userPriority→size(small0/medium1/large2，未填 medium)→in_progress 先于 pending→R 编号数值升序；`partitionRequirements`、`openRequirementIds`、`nextRequirement`、`formatOpenRequirementsIndex` 全部复用。`next` 取排序后第一项未关闭 in_progress，否则第一项可推进，否则 null；旧条目 remaining 回退空串。
+  3. `computeRequirementNudges` 最多 3 条（默认 limit=3），顺序：顺序提醒（仅 markedInProgressIds 或 list 现状评估的 in_progress 较大项，列出可推进/更小/pending 候选编号，要求立即并行开始或 changeNote 写原因）→依赖已解除可以开工（releasedBy 或 latestNote 以 `依赖已解除：` 持久标记且当前可推进）→缺 doneWhen（in_progress 且 doneWhen 缺失/纯空白）。不再产生“已停滞/持续膨胀”旧文案；`toRequirementBriefItem` 不回显 staleTurns。
+  4. `formatOpenRequirementsIndex` 按 sortRequirements 输出（默认 ≤12 条+其余 N 条指引），每项严格单行 `- R编号 | 标题(≤60…) | size(未填 medium) | 还差：remaining(未填→未填写，≤120) | 等：等待编号/等用户/无`；不输出 doneWhen、latestNote、evidence、停滞数、状态/修订号；allowToolHints:false 不引导被禁工具。`shared/goal/prompt.ts` 与目标续跑逻辑零改动，仅消费同一索引。
+  5. `server/requirements/service.ts` upsert：整批两阶段校验（基础字段/evidence/长度/userPriority 须理由且理由仅随 true→整批模拟应用→显式 blockedBy 引用按整批结果校验不存在/已关闭/自身→自动解除→开放性有向图 DFS 检测循环），任一错误整批拒绝零写入、报错列出有效编号；未知 id/重复 id/title/200 上限/doneWhen 清空/等待状态流转等 R24 语义保留。新字段语义：size 可改大改小；remaining 传空串/纯空白清除、未传保留；blockedBy 传 [] 清除、未传保留、同项重复引用拒绝；userPriority:true 须最终有非空 userPriorityReason（≤300），false 清除理由并保留 false，理由不得脱离 true 单独出现；未知存储字段跨写入保留。工具入参 `.strict()` 拒收 staleTurns 与运行期未知键。
+  6. 自动解除：upsert 中未显式重写 blockedBy 的等待者，其指向本批最终 done/cancelled 的引用被移除；`setStatus` 手动 done/cancelled 与 `clearClosed` 清理已关闭条目时同样清理指向已关闭的引用。等待者 `latestNote` 以 `依赖已解除：`（全解除且 pending/in_progress 写明“现在可以开工。”）或 `依赖部分解除：`（列出仍等待编号）记一条历史，revision+1、updatedAt 更新，status 绝不擅改；同批既有 changeNote 合并保留且 ≤300。全部解除且未关闭的等待者恢复可排序为可推进并出现在处理提醒；部分解除/仍被阻塞/等用户/已关闭不误报。upsert 返回本次创建、显式更新与自动解除等待者的精简条目，updatedIds 同步含自动解除者；`next`/`openIds`/items/nudges 均基于写入后终态。
+  7. 提示词 `buildRequirementChecklistPrompt`：两种工具齐备总字数派单前实测 1046 → R66 后 1022（仅 upsert 869→845，仅 list 273→261），新增立项拆分/doneWhen 具体版本不写最新版/size 与 remaining 语义/依赖先查代码与 evidence/如实状态没动手就是 pending/用户优先须原话/小需求立即并行不叠大需求分支/大需求先设计再拆分/同插件并行开发逐个发版/不设并行上限/汇报还剩几项·刚关闭哪项·下一个关闭哪项 next；删除陈旧与膨胀提醒旧句及被取代措辞；工具含义、裁剪边界（单工具不泄漏另一工具）、waiting 与当轮关单硬约束保留。
+  8. 返回体积：R46～R65 形态 14 项未完成（10 项在办含旧 staleTurns、4 项旧膨胀噪声），仅改 R1 时旧实现返回 7793 UTF-8 字节、新实现 1161 字节，下降 85.1%（≥80%），只含改动条目 R1、summary/openIds/next/3 条 doneWhen 缺失提醒；旧 17 条停滞/膨胀/缺判据噪声不再出现。实测日志见 `artifacts/self-check-133/fix-169/logs/r66-red-baseline-metrics.log` 与 `r66-return-size-green.log`。
+  9. 面板：`client/requirements/card.tsx` 经 partitionRequirements（→sortRequirements）渲染；行框架/几何/图标/字号保持原生轨道令牌，标题仍 400 字重完整换行；标题下方 2px 间距的元信息行（flexWrap、可收缩 remaining）显示大小徽标（小/中/大，surface2 圆角用主题令牌）、阻塞时 statusWarning「等待 R1、R2」、`还差：remaining`（旧数据未填写→未填写）；展开块逐条显示 `等待 Rx 的依据：evidence`，仍显示 doneWhen 与进展备注/关单按钮，按钮不嵌套。真实无头 Chromium 桌面 1200 与 390 宽（compact 贴边）通过真实点击/滚动断言零横向溢出，证据截图在 `fix-169/screenshots/`。
+  10. 兼容与回归：r24-brief-nudges/r24-hooks/r24-linkage 中绑定旧停滞/膨胀提醒、旧索引字段与旧排序的断言按 R66 新需求更新并保留数据兼容断言（非为变绿削弱）：staleTurns 归零/封顶/静默累计数据测试全部保留，doneWhen 清空与面板展开仍保留；旧数据读取/更新不补新字段、新字段重启恢复、多会话隔离、同会话并发串行不丢字段/依赖均自动化。派单169 派单文件与报告不进 Git。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/r66-order.test.ts` :: `新字段全部可选：旧条目/旧文档无这些字段照常解析；合法边界通过`
+  - `tests/requirements/r66-order.test.ts` :: `未知字段不丢：文档顶层、条目与依赖项的未来字段经解析/回显/写回仍保留，精简回显不泄漏`
+  - `tests/requirements/r66-order.test.ts` :: `可推进在前，被阻塞与等用户在后；可推进按 用户指定优先→剩余工作量小到大→已开始先于未开始→编号`
+  - `tests/requirements/r66-order.test.ts` :: `编号按数值升序（R2 在 R10 前）；同键稳定；被关闭需求不计为阻塞`
+  - `tests/requirements/r66-order.test.ts` :: `next：取排序第一的已开始项；没有则取排序第一的可推进项；全被阻塞/等用户时为 null`
+  - `tests/requirements/r66-order.test.ts` :: `openRequirementIds 按新排序输出未关闭编号；partition 与 sort 共用同一顺序`
+  - `tests/requirements/r66-order.test.ts` :: `取消停滞与膨胀提醒：staleTurns 再大、detail/revision 再高也不提醒；数据仍可读取`
+  - `tests/requirements/r66-order.test.ts` :: `顺序不合理：把较大需求标为 in_progress 时，列出可推进、更小、尚未开始的编号，要求立即并行或写明原因`
+  - `tests/requirements/r66-order.test.ts` :: `依赖已解除可以开工：只提醒真正恢复可推进的等待者；仍有其他阻塞或等用户时不误报`
+  - `tests/requirements/r66-order.test.ts` :: `doneWhen 缺失仅对 in_progress；提醒总数封顶 3 条且顺序确定`
+  - `tests/requirements/r66-order.test.ts` :: `每项一行：编号、标题、大小、还差什么、等谁；按新排序；不再输出 doneWhen、停滞数、备注与依据`
+  - `tests/requirements/r66-order.test.ts` :: `默认上限 12 条按新排序截断；溢出指引保留工具禁用边界`
+  - `tests/requirements/r66-order.test.ts` :: `新字段保存/更新/清除语义；upsert 只返回本次改动条目，带 summary/openIds/next/必要提醒`
+  - `tests/requirements/r66-order.test.ts` :: `校验：缺 evidence、超长、非法大小、userPriority 缺理由或无端理由一律整批拒绝零写入`
+  - `tests/requirements/r66-order.test.ts` :: `校验：blockedBy 引用不存在/已关闭/自身拒绝；批量按整批结果判断（同批关闭后被引用也拒绝，同批重开可引用）`
+  - `tests/requirements/r66-order.test.ts` :: `校验：两项、三项、同批形成的循环等待一律拒绝；无环链与解除后可推进`
+  - `tests/requirements/r66-order.test.ts` :: `工具入参 schema 收录新字段并保持严格：staleTurns 仍禁传，超限/缺依据在契约层拒收`
+  - `tests/requirements/r66-order.test.ts` :: `被等需求 done 后自动移除对应 blockedBy 并记历史；仍有阻塞时不误报可开工，不改 status`
+  - `tests/requirements/r66-order.test.ts` :: `最后一项依赖取消后全部解除：恢复可推进、提醒可以开工、next 指向它而不是已完成/阻塞项`
+  - `tests/requirements/r66-order.test.ts` :: `面板手动 set_status 关单同样自动解除：等待者移除引用、记历史、不改状态；RPC 后 list 可提示开工`
+  - `tests/requirements/r66-order.test.ts` :: `等待者自身处于 waiting 或已完成时自动解除不擅自改状态；部分解除记部分历史`
+  - `tests/requirements/r66-order.test.ts` :: `旧数据无新字段：读取/排序/列表照常，更新不强制迁移补字段`
+  - `tests/requirements/r66-order.test.ts` :: `新字段经 upsert 写入后未知字段保留、重启（服务重建）后依赖/自动解除终态与 next 完整恢复`
+  - `tests/requirements/r66-order.test.ts` :: `多会话隔离：同编号需求的字段、依赖、排序、next 与自动解除互不串扰`
+  - `tests/requirements/r66-order.test.ts` :: `并发更新：同会话串行不丢字段/依赖，关闭与写入按队列顺序收敛；跨会话互不影响`
+  - `tests/requirements/r66-prompt.test.ts` :: `规范总长度不增加（两种工具齐备及裁剪后均不超过派单前字数）`
+  - `tests/requirements/r66-prompt.test.ts` :: `立项拆分：拆到能单独上线和验收，doneWhen 写具体版本、不写会变化的“最新版”，标大小与剩余步骤`
+  - `tests/requirements/r66-prompt.test.ts` :: `依赖须先查代码：blockedBy 的 evidence 写具体代码位置/接口或同一处代码文件`
+  - `tests/requirements/r66-prompt.test.ts` :: `状态如实、小需求立即并行、大需求先设计再拆分、同插件并行开发逐个发版`
+  - `tests/requirements/r66-prompt.test.ts` :: `汇报口径：还剩几项、刚关闭哪项、下一个关闭哪项（next）`
+  - `tests/requirements/r66-prompt.test.ts` :: `被取代的旧句已删除：不再要求陈旧/膨胀提醒，不再按轮数催办`
+  - `tests/requirements/r66-prompt.test.ts` :: `工具裁剪边界保持：仅一种工具时不泄漏另一种工具名`
+  - `tests/requirements/r66-return-size.test.ts` :: `只返回本次改动条目等必要字段；返回字节数较旧实现减少 80% 以上`
+  - `tests/requirements/contracts.test.ts` :: `openIds 含 pending / in_progress / waiting，按新执行顺序输出（派单169 R66）`
+  - `tests/requirements/contracts.test.ts` :: `open 组可推进在前（同为 medium 时已开始先于未开始），等用户在后；closed 组 done 先于 cancelled 保持稳定`
+  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66）：每行恰 1 个手风琴 Pressable，标题下方展示大小徽标与「还差：…」；无备注/关单按钮/隐藏依据/可见 R 前缀`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel（派单169 R66）：按剩余工作量排序，每项显示大小与还差，阻塞显示等待 Rx，展开可见依据；旧数据正常`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；排序 可推进已开始→可推进待办→等用户→已结束`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：折叠态视觉 100% 保持原样——doneWhen 不改变折叠态任何节点（wide/compact）`
+  - `tests/browser.mjs` :: `派单169 R66: 桌面真实无头浏览器——按剩余工作量排序、每项显示大小与还差、阻塞显示等待 Rx、展开可见依据、旧数据正常`
+  - `tests/browser.mjs` :: `派单169 R66: 390 宽真实无头浏览器——长标题/120字剩余/多个等待/旧数据完整换行不溢出、不增多余留白`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `旧“陈旧在办”停滞提醒已取消：staleTurns 再大也不提醒；数据仍兼容读取`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `旧“雪球膨胀”提醒已取消：detail/revision 再高也不提醒（拆分改由立项拆分规则约束）`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `upsert 更新后 staleTurns 仍归零（仅原值非 0 时清零）；未触碰条目保持；新增不带 staleTurns；旧停滞提醒与回显已取消（R66）`
+  - `tests/requirements/r24-brief-nudges.test.ts` :: `不再展示停滞轮数与备注：staleTurns/latestNote 不进未闭索引，doneWhen 仍保留在完整数据供面板展开`
+  - `tests/requirements/r24-hooks.test.ts` :: `有未关闭需求：规范提示词之后追加 <session-requirements-open> 索引（派单169 R66：含编号/标题/大小/还差/等谁，不含 doneWhen 与停滞数）`
+  - `tests/goal/r24-linkage.test.ts` :: `R24 续跑联动：有未闭需求时续跑消息附带 <session-requirements-open> 精简索引（零裸斜杠 goal）`
+  - `tests/goal/r24-linkage.test.ts` :: `R24 统一入口：turn.after 停滞累计与目标续跑协同（同一 tx），续跑携带最新未闭索引`
+
 ## 非目标与显式取舍
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
@@ -784,6 +861,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 169 / R66，基线 dev `0bf1914` / v0.3.1，独立分支 `feat/requirement-order`，仅推功能分支后停下等主控看差异与截图，不合 dev 不发版不改版本号）：**需求清单按剩余工作量最小优先、依赖须写代码依据、被等需求关闭自动解除、每次只提示下一个该关闭哪项**。先红后绿：新增 `r66-order/r66-prompt/r66-return-size` 在旧实现上红基线 `fix-169/logs/r66-red-baseline.log`（32 失败；提示词旧 1046/869/273 字符；14 项改 1 项旧返回 7793 字节含全部 14 项与 17 条停滞/膨胀/缺判据噪声）→ 实现后全绿（`r66-core-third.log` 32/32；`r66-return-size-green.log` 新 1161 字节、下降 85.1%）。改动：①`shared/contracts.ts` 新增可选 `size/remaining/blockedBy[{id,evidence}]/userPriority/userPriorityReason`，不持久化 schema 校验写入语义在服务层；条目/文档 `.passthrough()` 保留未知字段；精简条目移除 staleTurns。②`shared/requirements.ts` 唯一排序 `sortRequirements`（可推进优先、被阻塞/等用户在后、已结束沉底；用户指定优先→剩余量 small/medium/large（未填 medium）→已开始先于未开始→R 编号数值），`partitionRequirements/openRequirementIds/nextRequirement/formatOpenRequirementsIndex` 共用；索引每项一行 `编号 | 标题 | 大小 | 还差：remaining | 等：等待编号/用户/无`，不输出 doneWhen/latestNote/evidence/staleTurns。③`computeRequirementNudges` 只保留顺序不合理、依赖已解除可以开工、doneWhen 缺失，默认上限 3；取消停滞/膨胀提醒，staleTurns 仅数据兼容静默维护，brief/索引/提醒不再展示。④`server/requirements/service.ts` 整批校验新字段并一次落盘：evidence 必填 ≤200、remaining ≤120、userPriority:true 须 userPriorityReason、false 清理由、引用不存在/已关闭/自身拒绝、按整批最终状态判循环（开放节点 DFS 报路径）；upsert 被等需求 done/cancelled 时对未显式重写 blockedBy 的等待者自动移除对应项，latestNote 以 `依赖已解除：`/`依赖部分解除：` 记历史、revision+1、不改 status，只回本次实际改动条目+summary/openIds/next+nudges；setStatus/clearClosed 同样自动解除。⑤`agent-tools.ts` 工具规范重写压缩新增立项拆分/具体版本不写“最新版”/size/remaining/依赖先查代码/status 如实/用户优先原话/小需求立即并行/大需求先设计再拆分/同插件并行开发逐个发版/汇报口径，字数 1046→1022（仅 upsert 869→845、仅 list 273→261）；工具入参收录新字段并保持 `.strict()`。⑥`client/requirements/card.tsx` 按同一排序渲染，标题下显示大小徽标、等待 Rx、还差：remaining，展开逐条展示等待依据，doneWhen 仍可在面板展开；沿用主题与轨道几何，wide/compact 不溢出。目标续跑/choices/索引目标联动零逻辑改动，仅共享索引格式随 R66 更新；既有 r24 系列与目标联动测试按新提醒/新索引/新排序更新并保留数据兼容断言。真实无头 Chromium 62 checks PASS（含桌面与 390 宽 R66 真点击/换行/零横向溢出），工作台全套门禁与截图证据见 `artifacts/self-check-133/fix-169/report-169.md`（不入 Git）。
 - `2026-12-23`（派单 154-B R53 上线安装事故修复，基线 dev `v0.3.0`/`4766385`，patch 目标 v0.3.1）：家-pc真实Git更新v0.3.0失败仍运行v0.2.1（日志`artifacts/upgrade-0223/sw030-home-pc.log`: `server/goal/wake-bootstrap.ts:1:37 Could not resolve "@getpaseo/client/node/lean"`）。根因：v0.3.0新增运行时依赖但`paseo-plugin.json`缺`build`，真实Paseo0.22.3宿主不自动装dependencies；门禁`--managed-install`不看清单永远硬编码`npm ci --omit=dev`掩盖缺陷。修复：①本仓清单补`build:[["npm","ci","--omit=dev"]]`；②母版`paseo-plugins-repos/scripts/templates/check-host-compile.mjs`（真实0.22.3 `manifest.js`/`preparation-build.js`核实）新增静态审计（runtime deps无npm安装步骤FAIL；build执行仓内脚本FAIL）及host-faithful managed-install（仓库外干净副本、无NODE_PATH/仓库node_modules逃逸断言、逐条原样执行清单build、无build零安装、再真实编译）；新增维护自测`scripts/check-host-compile-selftest.mjs`，旧母版红0/4→新母版绿4/4；未修真实v0.3.0 normal/managed与真实v0.8.2快照均静态exit1；reporter(含`--omit=dev --ignore-scripts`)与无依赖cross-host真实编译PASS；修后本仓Node24与免安装Node20.19.0/npm10.8.2均按清单`npm ci --omit=dev`装出runtime client并编译PASS（Node20首次共享系统TEMP mkdtemp EPERM环境失败日志保留，改专用可写TEMP后成功；npm EBADENGINE仅针对dev-only锁内包的warn exit0）；③`sync-gates --apply --repos session-workbench`只同步工作台，其他仓旧母版未动；④新增REQ-25与仓内安装契约回归；真实隔离宿主v0.2.1 Git安装→`paseo plugin update` v0.3.1安装/运行/旧目标迁移证据见`fix-154/report-154-b.md`第五阶段；正式v0.3.1发版待互斥门禁通过后原子推送。业务运行代码与v0.3.0用户可见行为零回退。
 - `2026-12-23`（派单 154-B R52 补洞，基线 dev `dabc915`，独立提交，仅推 dev 不发版不改版本号）：**先红后绿证实主控疑点**。红基线 `fix-154/evidence-b/r52-running-remote-red1.log`：新增4条中3红1绿——①运行中 waitingOn 升高后断线归零、正常 completed，旧代码 `remoteWait` 始终 undefined；②等待一升高立即归零（200ms去抖合并窗），旧代码同样无事实；③运行中目录已无在线候选，旧代码无事实无法保持等待；④从未派远端子会话+无关主机离线原代码即绿（零hosts查询正常续跑）。修复 `server/goal/engine.ts` 小范围：`GoalHostRow.enabled?`；新增 `remoteCaptures` 收敛运行中快照捕获；`observeRunningRemoteWait` 在 `onAgentUpdate` 指纹去重/去抖前入口捕获；`captureRunningRemoteWait` 复用 `recordAuthoritativeRemoteHosts`/`patchGoal`，sameJson 不重复写；`onTurnBefore/onTurnAfter` 先 `settleRemoteCaptures`；`reconcileNow` 运行中 positive 权威快照同样记录（只写事实不排轮询）；`remoteWaitCandidates` 仅已有候选/在线主机，或全无候选时的未禁用离线候选；目录失败/完全无可定位主机返回 `unconfirmed`；`evaluateRemoteWait` 对 `unconfirmed` 空候选目录恢复后先具名再稳定期+探针，不再仅据目录可读放行；`unconfirmed` 后续走同一轮询核验路径。绿：`r52-running-remote-green-final.log` 24/24；全 goal `r52-goal-tests-green1.log` 275/275；`r52-typecheck2.log` 通过；R52 后 `npm run build:check` → `r52-build-check.log` PASS（host=0.22.3 installedSdk=0.22.3，serverBytes=5047692）。**真实隔离双守护进程** `fix-154/logs/r52verify-master-1797997134736/result-r52.json` `ok:true`（控制台 `evidence-b/r52-real-dual-daemon-console-final.log`）：两套全新 PASEO_HOME 真实 Paseo 0.22.3 daemon，master `srv_Z5GCT2utgn_A` 注册 cage `srv_RTiLid5jLrR3` online，routed `hosts.client(cage).agents.create(parent={master,serverId})` 在 cage 启动真实 running 子会话，master父 running 实际 `waitingOn=1/localWaitingOn=0` 时待发引擎已落 `remoteWait.hosts[cage].connectedAt=2026-12-23T03:39:56.445Z`。经官方 `hosts.update(enabled:false)` 断开连接后 host disabled、cage子进程保持 running、master父仍 running 而真实 `waitingOn` 降为0；父回合在断线中正常 completed（goal `lastTurn.outcome=completed`、`remoteWait.offline=["cage"]`、计数0），断线实际保持61019ms，期间多次采样自动目标续跑提示 **0**。重新启用后新连接 `connectedAt=2026-12-23T03:41:13.211Z`，高频真实采样捕获 **online 但 waitingOn 未恢复窗口**：host=online,parent=idle,waitingOn=0 两条（1797997273225、1797997273240），31ms后（1797997273256）才回升 waitingOn=1；随后保持子会话 running 观察10余秒仍0自动续跑，恢复稳定期+真实远端探针保持等待；cage取消子会话至 idle 后 master waitingOn=0，真实提示日志1797997288258仅产生一条 `【目标模式续跑 1/30】`（携带完整目标、behavior=hang），最终 `continuationCount=1,active=true,awaitingAutoTurn=true,remoteWait` 已清除，全程自动目标续跑总数为1。证据级别如实注明：确定性假 agy 不调用真实 agent-message MCP 工具，夹具在隔离 master 的持久 `agent_subscriptions` 表预置 awaited 关系后重启 master，由真实 host 代码恢复订阅并真实计算 waitingOn；断线用真实 host 公开开关断开连接而非物理拔网；其余引擎/实际宿主钩子/通知/探针均真实。跨仓复验 `paseo-island-reporter` 7/7（`reporter-contract-after-r52.log`）。
 - `2026-12-23`（派单 154-B 发版前置，基线 dev `0dce6c6`，独立提交，仅推 dev 不发版不改版本号）：本机宿主已为 `0.22.3`，按 `check-host-compile` 依赖/宿主对齐要求，将 `package.json` 中既有 `@getpaseo/*` 精确升级——runtime `dependencies.@getpaseo/client`、`devDependencies.@getpaseo/plugin` 均 `0.22.2→0.22.3`；`package-lock.json` 同步 root pins、integrity/resolved 及传递 `@getpaseo/protocol`、`@getpaseo/relay` `0.22.3`。`paseo-plugin.json requirements.paseo` 保持 `>=0.22.2`，不改版本号/tag/main、不动 `scripts/` 母版、历史记录中的旧版本叙述保留。现时态 `OVERVIEW.md` 头部 SDK pin 同步 `0.22.3` 并在 Unreleased 入档。实跑 `npm run typecheck` PASS；`npm run build:check` PASS：`[check-host-compile] PASS host=0.22.3 installedSdk=0.22.3 id=session-workbench clientBytes=141582 serverBytes=5043927 compileMs=9353` + `UI contract check passed (fast hint): 30 client-reachable source files; U1/U3/U4/U5a clean`。证据 `fix-154/evidence-b/sw-sdk-0223-typecheck.log`、`sw-sdk-0223-build-check.log`、`sw-sdk-0223-{client,plugin}-install.log`。

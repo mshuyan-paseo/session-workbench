@@ -495,7 +495,7 @@ test("胶囊：没有进行中、只剩待确认显示「需求 · 待确认 X/Y
   await unmountStructure(renderer);
 });
 
-test("panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；排序 in_progress → waiting → pending", async () => {
+test("panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；排序 可推进已开始→可推进待办→等用户→已结束", async () => {
   const view = viewOf([
     item({ id: "R1", title: "待办" }),
     item({ id: "R2", title: "进行中", status: "in_progress" }),
@@ -506,7 +506,8 @@ test("panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；�
   const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
   assertCleanStructure(renderer.toJSON());
   const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel)));
-  expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R2", "R3", "R1", "R4"]);
+  // 派单169 R66：同为默认 medium，可推进的 R2(in_progress)、R1(pending) 在前，等用户 R3 在后，已结束 R4 沉底。
+  expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R2", "R1", "R3", "R4"]);
   const clock = renderer.root.findAll((n) => (n.type as string) === "Icon" && n.props.name === "Clock");
   expect(clock).toHaveLength(1);
   expect(clock[0]!.props.color).toBe(theme.colors.statusWarning);
@@ -831,5 +832,67 @@ test("panel：折叠态视觉 100% 保持原样——doneWhen 不改变折叠态
     // 全部节点类型/props/样式/文本/顺序任何变化都会使串不同）。
     expect(JSON.stringify(b.toJSON())).toBe(JSON.stringify(treeA));
     await unmountStructure(b);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 派单 169（R66）：剩余工作量排序、大小/还差展示、等待 Rx 与展开依据、旧数据兼容
+// ---------------------------------------------------------------------------
+
+test("panel（派单169 R66）：按剩余工作量排序，每项显示大小与还差，阻塞显示等待 Rx，展开可见依据；旧数据正常", async () => {
+  const view = viewOf([
+    item({ id: "R1", title: "续跑重构", size: "large", status: "pending", remaining: "重写状态机", blockedBy: [{ id: "R3", evidence: "接口 POST /agents/turn" }] }),
+    item({ id: "R2", title: "多选卡片发版", size: "small", status: "in_progress", remaining: "只差发版与实测", doneWhen: "v0.3.2 实测通过" }),
+    item({ id: "R3", title: "侧边栏状态", size: "medium", status: "in_progress", remaining: "补回归测试", doneWhen: "侧边栏实测一致" }),
+    item({ id: "R4", title: "旧数据条目" }),
+    item({ id: "R5", title: "灵动岛状态", size: "medium", status: "waiting", remaining: "等用户确认" }),
+    item({ id: "R6", title: "需求排序", size: "small", status: "pending", remaining: "等侧边栏接口", blockedBy: [{ id: "R3", evidence: "改同一处代码：shared/requirements.ts" }] }),
+  ]);
+  for (const layout of [wide, compact]) {
+    resetHarness();
+    harness.rpcImpls[requirementRpc.name] = async () => HIDDEN_VIEW;
+    setAgentView("agent-a", view);
+    const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout })));
+    assertCleanStructure(renderer.toJSON());
+    assertNoNestedButtons(renderer.toJSON());
+    // 排序：可推进 R2(小,进行中) → R3(中,进行中) → R4(中,待办,旧数据默认) → 被阻塞 R6(小) / 等用户 R5(中) → R1(大,被阻塞)。
+    const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel)));
+    expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R2", "R3", "R4", "R6", "R5", "R1"]);
+    const collapsed = textsOf(renderer.toJSON());
+    const joined = collapsed.join(" | ");
+    // 每项显示大小徽标与还差什么。
+    expect(collapsed).toContain("还差：只差发版与实测");
+    expect(collapsed).toContain("还差：补回归测试");
+    expect(collapsed).toContain("还差：等侧边栏接口");
+    expect(collapsed).toContain("还差：等用户确认");
+    expect(collapsed).toContain("还差：重写状态机");
+    expect(joined).toContain("还差：只差发版与实测");
+    expect(joined).toContain("还差：重写状态机");
+    // 旧数据无 size/remaining：按默认中、未填写展示，不显示等待。
+    expect(joined).toContain("还差：未填写");
+    expect(collapsed.filter(text => text === "小")).toHaveLength(2);
+    expect(collapsed.filter(text => text === "中")).toHaveLength(3);
+    expect(collapsed.filter(text => text === "大")).toHaveLength(1);
+    // 被阻塞折叠显示「等待 Rx」（多项按编号、同 R 去重保留条目）；展开前依据与完成标准不可见。
+    expect(joined).toContain("等待 R3");
+    expect(joined).not.toContain("接口 POST /agents/turn");
+    expect(joined).not.toContain("改同一处代码：shared/requirements.ts");
+    expect(joined).not.toContain("完成标准");
+    // 展开被阻塞项：逐条可见依据，且仍可看到完成标准/备注/关单按钮布局不破坏。
+    await act(async () => { rowById(renderer, "R1").props.onPress(); });
+    const expandedR1 = textsOf(renderer.toJSON()).join(" | ");
+    expect(expandedR1).toContain("等待 R3 的依据：接口 POST /agents/turn");
+    expect(expandedR1).toContain("暂无进展备注");
+    expect(expandedR1).not.toContain("改同一处代码：shared/requirements.ts"); // 仅展开项显示自己的依据
+    await act(async () => { rowById(renderer, "R6").props.onPress(); });
+    const expandedR6 = textsOf(renderer.toJSON()).join(" | ");
+    expect(expandedR6).toContain("等待 R3 的依据：改同一处代码：shared/requirements.ts");
+    expect(expandedR6).not.toContain("接口 POST /agents/turn");
+    // 未阻塞项展开不出现任何依据行；doneWhen 仍在面板展开可见（提示词索引已不输出）。
+    await act(async () => { rowById(renderer, "R2").props.onPress(); });
+    const expandedR2 = textsOf(renderer.toJSON()).join(" | ");
+    expect(expandedR2).toContain("完成标准：v0.3.2 实测通过");
+    expect(expandedR2).not.toContain("的依据：");
+    await unmountStructure(renderer);
   }
 });

@@ -353,7 +353,16 @@ controls.seedRequirements = (agentId, items) => {
     version: 1, agentId, nextSeq: items.length + 1, archivedAt: null, updatedAt: now,
     items: items.map((item, index) => ({
       id: 'R' + (index + 1), title: item.title, detail: item.detail ?? '', status: item.status ?? 'pending',
-      revision: 1, latestNote: item.latestNote, doneWhen: item.doneWhen, createdAt: now, updatedAt: now,
+      revision: 1,
+      ...(item.latestNote !== undefined ? { latestNote: item.latestNote } : {}),
+      ...(item.doneWhen !== undefined ? { doneWhen: item.doneWhen } : {}),
+      ...(item.size !== undefined ? { size: item.size } : {}),
+      ...(item.remaining !== undefined ? { remaining: item.remaining } : {}),
+      ...(item.blockedBy !== undefined ? { blockedBy: item.blockedBy } : {}),
+      ...(item.userPriority !== undefined ? { userPriority: item.userPriority } : {}),
+      ...(item.userPriorityReason !== undefined ? { userPriorityReason: item.userPriorityReason } : {}),
+      ...(item.staleTurns !== undefined ? { staleTurns: item.staleTurns } : {}),
+      createdAt: now, updatedAt: now,
     })),
   };
   controls.setAgentMetadata(agentId, { [REQ_KEY]: doc });
@@ -385,9 +394,23 @@ function hostRequirementRpc(hostId, input) {
       return Promise.reject(new Error(`需求编号 ${input.itemId} 不存在，无法修改状态。当前有效编号：${validIds.length ? validIds.join(', ') : '（无）'}`));
     }
     if (target.status === input.status) return Promise.resolve(requirementViewOf(doc));
-    const items = doc.items.map(item => item.id === input.itemId
-      ? { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now }
-      : { ...item });
+    // 派单 169（R66）：对齐 service.setStatus——关闭后被等需求从其他条目的 blockedBy 自动移除，
+    // 等待者 revision+1 并在 latestNote 记一条自动解除历史（不改等待者 status）。
+    const closedLabel = input.status === 'done' ? '已完成' : '已取消';
+    const items = doc.items.map(item => {
+      if (item.id === input.itemId) return { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now };
+      if (!Array.isArray(item.blockedBy) || !item.blockedBy.some(dep => dep.id === input.itemId)) return { ...item };
+      const kept = item.blockedBy.filter(dep => dep.id !== input.itemId);
+      const nextItem = { ...item };
+      if (kept.length > 0) nextItem.blockedBy = kept; else delete nextItem.blockedBy;
+      const canStart = item.status === 'pending' || item.status === 'in_progress';
+      nextItem.latestNote = kept.length === 0
+        ? `依赖已解除：${input.itemId}（${closedLabel}）已关闭，已自动移除 blockedBy。${canStart ? '现在可以开工。' : ''}`
+        : `依赖部分解除：${input.itemId}（${closedLabel}）已关闭，已自动移除对应 blockedBy，仍等待 ${kept.map(dep => dep.id).join('、')}。`;
+      nextItem.revision = item.revision + 1;
+      nextItem.updatedAt = now;
+      return nextItem;
+    });
     const next = { ...doc, items, updatedAt: now };
     controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
     return Promise.resolve(requirementViewOf(next));

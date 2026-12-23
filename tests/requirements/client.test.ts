@@ -821,18 +821,30 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     return kids.some((k: any) => k && k.type === Pressable && String(k.props?.accessibilityLabel ?? "").startsWith(`${id} `));
   })!;
 
-  it("折叠态：每行恰 1 个手风琴 Pressable，视觉只渲染纯净标题——无备注/关单按钮/可见 R 前缀/简介/气泡/分组小标题", () => {
+  it("折叠态（派单169 R66）：每行恰 1 个手风琴 Pressable，标题下方展示大小徽标与「还差：…」；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     expect(pressables(tree)).toHaveLength(items.length);
     expect(pressables(tree).every(el => el.props.accessibilityRole === "button")).toBe(true);
     expect(tree.some(el => el.type === TextInput)).toBe(false);
     const all = texts(tree);
-    expect(all).toEqual(["进行中需求", "待确认需求", "待办需求", "正文与标题相同", "空白正文", "已完成需求", "已取消需求"]);
+    // 新排序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4；每行 = 标题 + 剩余量徽标（旧数据默认中）+ 还差。
+    const meta = ["中", "还差：未填写"];
+    expect(all).toEqual([
+      "进行中需求", ...meta,
+      "待办需求", ...meta,
+      "正文与标题相同", ...meta,
+      "空白正文", ...meta,
+      "待确认需求", ...meta,
+      "已完成需求", ...meta,
+      "已取消需求", ...meta,
+    ]);
     expect(all.some(t => /^R\d/.test(t))).toBe(false);
     expect(all.some(t => t.includes("最新合并要求正文"))).toBe(false);
     expect(all.some(t => t.includes("变更："))).toBe(false);
     expect(all.some(t => t.includes("用户撤销"))).toBe(false);
     expect(all.some(t => t.includes("等用户确认导出格式"))).toBe(false);
+    expect(all.some(t => t.includes("等待 "))).toBe(false); // 无 blockedBy 的旧数据不显示等待
+    expect(all.some(t => t.includes("完成标准") || t.includes("依据："))).toBe(false);
     expect(all).not.toContain("标记完成");
     expect(all).not.toContain("取消需求");
     expect(all).not.toContain("暂无进展备注");
@@ -864,16 +876,16 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
   it("状态图标与原生同名同尺寸：Circle/CircleDot/Clock/CircleCheck/CircleX size 16；待确认 statusWarning 不弱化，进行中 accent", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     const icons = tree.filter(el => el.type === Icon);
-    // 行序：进行中 R2 → 待确认 R7 → 待办 R1/R5/R6 → 已完成 R3 → 已取消 R4。
-    expect(icons.map(el => el.props.name)).toEqual(["CircleDot", "Clock", "Circle", "Circle", "Circle", "CircleCheck", "CircleX"]);
+    // 行序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4。
+    expect(icons.map(el => el.props.name)).toEqual(["CircleDot", "Circle", "Circle", "Circle", "Clock", "CircleCheck", "CircleX"]);
     for (const icon of icons) expect(icon.props.size).toBe(16);
     expect(icons[0].props.color).toBe(theme.colors.accent);
-    expect(icons[1].props.color).toBe(theme.colors.statusWarning);
-    for (const icon of icons.slice(2)) expect(icon.props.color).toBe(theme.colors.foregroundMuted);
+    expect(icons[4].props.color).toBe(theme.colors.statusWarning);
+    for (const icon of [icons[1], icons[2], icons[3], icons[5], icons[6]]) expect(icon.props.color).toBe(theme.colors.foregroundMuted);
     const rows = tree.filter(el => el.props?.accessibilityRole === "button");
     expect(iconBoxOf(rows[0]).props.style.opacity).toBeUndefined(); // 进行中不弱化
-    expect(iconBoxOf(rows[1]).props.style.opacity).toBeUndefined(); // 待确认不弱化
-    for (const row of rows.slice(2)) expect(iconBoxOf(row).props.style.opacity).toBe(0.6);
+    expect(iconBoxOf(rows[4]).props.style.opacity).toBeUndefined(); // 待确认不弱化
+    for (const index of [1, 2, 3, 5, 6]) expect(iconBoxOf(rows[index]).props.style.opacity).toBe(0.6);
     // 图标盒高度 = 标题行高：单行与文字中线对齐，多行与首行中线对齐。
     for (const row of rows) {
       expect(iconBoxOf(row).props.style.height).toBe(textLineHeight(14));
@@ -967,8 +979,10 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     ];
     const tree = collect(RequirementCard({ items: mixed, theme }), [], true);
     const rowIds = tree.filter(el => el.props?.accessibilityRole === "button").map(el => String(el.props.accessibilityLabel).split(" ")[0]);
-    expect(rowIds).toEqual(["R3", "R5", "R1", "R2", "R4"]);
-    expect(texts(tree)).toEqual(["进行中", "待确认", "待办", "已完成", "已取消"]);
+    // 派单169 R66：同为默认 medium，可推进的已开始 R3、待办 R1 在前，等用户 R5 在后，已结束沉底。
+    expect(rowIds).toEqual(["R3", "R1", "R5", "R2", "R4"]);
+    const meta = ["中", "还差：未填写"];
+    expect(texts(tree)).toEqual(["进行中", ...meta, "待办", ...meta, "待确认", ...meta, "已完成", ...meta, "已取消", ...meta]);
     const dividers = tree.filter(el => el.type === View && el.props.style?.height === 1);
     expect(dividers).toHaveLength(1);
     expect(dividers[0].props.style.backgroundColor).toBe(theme.colors.border);
