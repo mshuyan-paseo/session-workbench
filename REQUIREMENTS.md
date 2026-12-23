@@ -507,6 +507,8 @@
   - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-3: reconcile 遇短暂宿主错误自动按退避重排、不丢唤醒且全程至多 1 个定时器`
   - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-4: queue.withdraw 成功后完整回滚意图、计数、recentContinuations、continuedTurnIds 与 lastContinuedTurnId（兼容真实 0.22.3 队列项 id 字段）`
   - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-5: 归档/删除/完成/取消/dispose 完整淘汰会话记录与定时器；在途发送期间保留 gen 至结束再淘汰`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-6: 停止目标后不再新受理旧正文——运行中停止转 user_stopped 零后续发送；挂起队列残留在本插件消息被真实用户回合解除前撤回`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-7: 等待重试期间插件重启保持原计划编号/时间/首次失败时间；到点恰好续一次；重启期间已到期恢复后执行一次`
 
 ### REQ-18：用户要求目标模式运营时 AI 可经确定性边界核实自启目标
 - 状态：`active`

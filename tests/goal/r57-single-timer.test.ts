@@ -254,3 +254,113 @@ test("R57-ST-5: 归档/删除/完成/取消/dispose 完整淘汰会话记录与�
     assert.equal(host.clock.pendingCount(), 0, "dispose 后零定时器");
   }
 });
+
+test("R57-ST-6: 停止目标后不再新受理旧正文——运行中停止转 user_stopped 零后续发送；挂起队列残留在本插件消息被真实用户回合解除前撤回", async () => {
+  // A) 续跑已受理并开始回合，用户停止（cancelAgent→turn_canceled）：转 user_stopped，推进时间零新发送。
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: true });
+  host.addAgent("p");
+  const engine = new GoalEngine({ tx: new MetadataTransactionManager(host.api.agents), paseo: host.api, clock: host.clock, nonce: () => "st6", log: () => {} });
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "停止后不得新受理旧正文", notify: false });
+    host.pushEntries("p", [{ turnId: "t-done", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-done", outcome: { kind: "completed" } });
+    await settle(60);
+    assert.equal(host.goal("p").continuationCount, 1, "停止前已受理一次续跑");
+    assert.ok(host.actualDeliveriesFor("p").length >= 1, "续跑回合已开始");
+    const sentBefore = host.sendCalls.filter(c => c.text.includes("【目标模式续跑")).length;
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-stop", outcome: { kind: "canceled", reason: "interrupted" } });
+    await settle(40);
+    assert.equal(host.goal("p").obstruction?.reason, "user_stopped", "停止落盘 user_stopped");
+    assert.equal(host.goal("p").retryPlan, undefined, "停止不得排重试计划");
+    await host.clock.advance(600_000, 5_000);
+    await settle(40);
+    assert.equal(host.sendCalls.filter(c => c.text.includes("【目标模式续跑")).length, sentBefore, "停止后推进 10 分钟零新受理旧正文");
+  } finally {
+    await engine.dispose();
+  }
+
+  // B) 续跑已受理但仍在宿主队列挂起（未派发）：真实用户回合开始前必须撤回本插件挂起消息，绝不留在队列等后续放行。
+  const host2 = new R57FakeHost({ start: BASE });
+  host2.addAgent("q");
+  const engine2 = new GoalEngine({ tx: new MetadataTransactionManager(host2.api.agents), paseo: host2.api, clock: host2.clock, nonce: () => "st6b", log: () => {} });
+  try {
+    await engine2.control({ agentId: "q", action: "set", text: "挂起队列残留必须撤回", notify: false });
+    host2.pushEntries("q", [{ turnId: "t-done", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine2.onTurnAfter({ agent: { id: "q", provider: "claude" }, turnId: "t-done", outcome: { kind: "completed" } });
+    await settle(60);
+    assert.equal(host2.goal("q").continuationCount, 1, "已受理");
+    assert.equal(host2.pendingQueueFor("q").length, 1, "续跑消息仍在宿主队列挂起");
+    host2.agents.get("q")!.status = "running";
+    host2.pushEntries("q", [{ turnId: "t-real", seqStart: 2, item: { type: "user_message", text: "先停，我改需求", messageId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", clientMessageId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } }]);
+    await engine2.onTurnBefore({ agent: { id: "q", provider: "claude" }, turnId: "t-real" });
+    await settle(60);
+    assert.equal(host2.pendingQueueFor("q").length, 0, "真实用户回合解除前必须撤回本插件挂起消息，停止后不得再被宿主放行受理");
+  } finally {
+    await engine2.dispose();
+  }
+});
+
+test("R57-ST-7: 等待重试期间插件重启保持原计划编号/时间/首次失败时间；到点恰好续一次；重启期间已到期恢复后执行一次", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const tx = new MetadataTransactionManager(host.api.agents);
+  const opts = { tx, paseo: host.api, clock: host.clock, nonce: () => "st7", log: () => {}, cadence: { transientBackoffMs: [60_000], transientSteadyMs: 60_000, jitterMaxMs: 0 } };
+  const engine = new GoalEngine(opts);
+  let plan: any;
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "重启保持原计划", notify: false });
+    host.pushEntries("p", [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "network timeout" } } });
+    await settle(40);
+    plan = host.goal("p").retryPlan;
+    assert.ok(plan && plan.at > host.clock.now(), "失败排未来计划");
+    const firstFailureAt = host.goal("p").failureStreak.firstFailureAt;
+    await engine.dispose();
+
+    // 插件重启：同一持久文档新建引擎并启动扫描，计划编号/时间/首次失败时间不变。
+    const engine2 = new GoalEngine(opts);
+    try {
+      await engine2.startupScan();
+      await settle(40);
+      const after = host.goal("p").retryPlan;
+      assert.equal(after?.id, plan.id, "重启后计划编号不变");
+      assert.equal(after?.at, plan.at, "重启后计划时间不变");
+      assert.equal(host.goal("p").failureStreak?.firstFailureAt, firstFailureAt, "重启后首次失败时间不变");
+      assert.equal(host.clock.pendingCount(), 1, "重启重建唯一定时器");
+      await host.clock.advance(plan.at - host.clock.now() + 100, 500);
+      await settle(60);
+      assert.equal(host.sendCalls.filter(c => c.text.includes("【目标模式续跑")).length, 1, "到原计划点恰好续一次");
+    } finally {
+      await engine2.dispose();
+    }
+  } finally {
+    await engine.dispose().catch(() => {});
+  }
+
+  // 重启期间计划已到期：恢复后执行一次即可（不算缺陷），不提前、不重复。
+  const host3 = new R57FakeHost({ start: BASE });
+  host3.addAgent("r");
+  const tx3 = new MetadataTransactionManager(host3.api.agents);
+  const opts3 = { tx: tx3, paseo: host3.api, clock: host3.clock, nonce: () => "st7c", log: () => {}, cadence: { transientBackoffMs: [60_000], transientSteadyMs: 60_000, jitterMaxMs: 0 } };
+  const engine3 = new GoalEngine(opts3);
+  try {
+    await engine3.control({ agentId: "r", action: "set", text: "重启期间到期", notify: false });
+    host3.pushEntries("r", [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine3.onTurnAfter({ agent: { id: "r", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "network timeout" } } });
+    await settle(40);
+    const plan3 = host3.goal("r").retryPlan;
+    await engine3.dispose();
+    host3.clock.setNow(plan3.at + 5_000); // 重启期间已过原计划点
+    const engine4 = new GoalEngine(opts3);
+    try {
+      await engine4.startupScan();
+      await settle(80);
+      assert.equal(host3.sendCalls.filter(c => c.text.includes("【目标模式续跑")).length, 1, "到期计划恢复后执行一次");
+      assert.equal(host3.goal("r").failureStreak?.firstFailureAt, plan3.firstFailureAt, "首次失败时间不被恢复时刻改写");
+    } finally {
+      await engine4.dispose();
+    }
+  } finally {
+    await engine3.dispose().catch(() => {});
+  }
+});

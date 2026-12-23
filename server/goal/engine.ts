@@ -655,6 +655,29 @@ export class GoalEngine {
     return updated;
   }
 
+  /**
+   * 用户停止/暂停/关闭/归档或真实用户抢先使执行事实作废时，撤回本插件仍挂在宿主队列的消息。
+   * 0.22.3 宿主 Stop 只把队列挂起保留（delivery.js hold），后续任一提示受理会放行旧正文；
+   * 这里在作废边界主动 withdraw，保证停止后不再有旧正文被宿主新受理。只读查询+撤回，best-effort，
+   * 不新增定时器、不改变计数；already_dispatching/not_found 视为已离开队列，交由回合事实处理。
+   */
+  private async withdrawQueuedPluginMessages(agentId: string): Promise<void> {
+    if (this.disposed) return;
+    const queue = this.api().agents.ref(agentId).queue;
+    if (!queue || typeof queue.list !== "function" || typeof queue.withdraw !== "function") return;
+    try {
+      const state = await withIoTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      const items = (state?.items ?? []) as ReadonlyArray<{ id?: unknown; messageId?: unknown; clientMessageId?: unknown }>;
+      for (const item of items) {
+        const id = [item?.id, item?.messageId, item?.clientMessageId].find((v): v is string => typeof v === "string" && v.startsWith(GOAL_MESSAGE_PREFIX));
+        if (!id) continue;
+        await withIoTimeout(Promise.resolve(queue.withdraw(id)), GOAL_REMOTE_QUERY_TIMEOUT_MS).catch(() => undefined);
+      }
+    } catch {
+      // 查询/撤回失败不抛：结果未知时不改动计数，后续由回合事实与核对协议兜底。
+    }
+  }
+
   // ---- 控制 RPC ----
 
   async control(input: GoalControlInput): Promise<GoalControlOutput> {
@@ -769,6 +792,7 @@ export class GoalEngine {
     });
     this.syncDoc(agentId, doc);
     this.reschedule(agentId);
+    await this.withdrawQueuedPluginMessages(agentId);
     const snapshot = await this.api().agents.ref(agentId).refresh();
     if (snapshot?.agent?.status === "running") {
       await this.sendNoticeOrThrow(agentId, buildGoalPauseMessage(), "goal-pause", doc.revision, "目标已暂停，但暂停通知发送失败");
@@ -789,6 +813,7 @@ export class GoalEngine {
       return next;
     });
     this.evictRuntime(agentId);
+    await this.withdrawQueuedPluginMessages(agentId);
     if (closed && !goalVisible(closed)) this.syncGuardTarget(agentId, null, null);
     return closed;
   }
@@ -1104,6 +1129,7 @@ export class GoalEngine {
       }
       if (!deferredControl) {
         const inbound = latestInboundMessage(entries);
+        let realUserScrub = false;
         await this.options.tx.run(agentId, async tx => {
           const snap = (await tx.refresh())?.agent;
           const fresh = parseGoalDoc(snap?.metadata, agentId);
@@ -1118,6 +1144,7 @@ export class GoalEngine {
           const realUser = inbound?.kind === "user" && !ours;
           const autoTurn = ours || (!realUser && awaiting && (inbound?.kind === "plugin" || inbound?.kind === "non-user" || inbound === null));
           const cleaned = realUser ? this.scrubExecution(agentId, fresh, { resetProgress: true }) : fresh;
+          if (realUser) realUserScrub = true;
           const next: GoalDoc = stripUndefinedDeep({
             ...cleaned,
             updatedAt: now,
@@ -1136,6 +1163,7 @@ export class GoalEngine {
           await tx.write({ [GOAL_METADATA_KEY]: next });
           this.syncDoc(agentId, next);
         });
+        if (realUserScrub) await this.withdrawQueuedPluginMessages(agentId);
         shouldReconcile = true;
       }
     } catch (error) {
@@ -1154,6 +1182,7 @@ export class GoalEngine {
     if (this.disposed) return;
     const agentId = event.agent.id;
     let committed = false;
+    let stoppedByUser = false;
     this.beginOperation(agentId);
     try {
       await this.settleRemoteCaptures(agentId);
@@ -1240,7 +1269,7 @@ export class GoalEngine {
           }
         } else if (outcomeKind === "canceled") {
           if (!interruptedBySwitch) next = this.scrubExecution(agentId, next);
-          if (guardStatus === "idle") next.obstruction = { reason: "user_stopped", since: now };
+          if (guardStatus === "idle") { next.obstruction = { reason: "user_stopped", since: now }; stoppedByUser = true; }
         } else if (failureClass) {
           const fields = this.failureFields(fresh, now, failureClass, null);
           next.obstruction = fields.obstruction; next.retryPlan = fields.retryPlan; next.failureStreak = fields.failureStreak;
@@ -1257,6 +1286,7 @@ export class GoalEngine {
     } finally {
       this.endOperation(agentId);
     }
+    if (stoppedByUser) await this.withdrawQueuedPluginMessages(agentId);
     if (committed) await this.reconcile(agentId, { kind: "hook" });
   }
 
@@ -1335,6 +1365,7 @@ export class GoalEngine {
       });
       this.evictRuntime(agentId);
       this.syncGuardTarget(agentId, null, null);
+      await this.withdrawQueuedPluginMessages(agentId);
     } finally {
       this.endOperation(agentId);
     }
