@@ -38,6 +38,8 @@ export const goalStopReasonSchema = z.enum([
   /** 派单 143-B：连续 3 次自动续跑回合无任何进展（已停，等用户）。 */
   "no_progress",
   "send_failed",
+  /** R57 第三轮：待发消息满 10 分钟仍无法确认是否送达；停止自动重发，等用户「继续」生成新编号。 */
+  "delivery_unknown",
   "agent_error",
   /** 派单 109-B（F4）：全账号额度耗尽等待恢复（loop.state 仍为 stalled，4 态不变；不在 RETRYABLE_REASONS，
    *  不消耗重试次数，账号恢复切号落定后由 switch-settled 按需自动续跑；与 reporter 的 stalled 判定天然兼容）。 */
@@ -118,6 +120,8 @@ export const goalLastTurnSchema = z.object({
   cancelReason: z.string().max(200).optional(),
   /** 派单 143-B / R56：该回合的 canceled/failed 由确定的切换事件造成（账号切号守卫忙、Provider/模型切换），不算停止/故障。 */
   interruptedBySwitch: z.boolean().optional(),
+  /** R57 第三轮：由启动/重连补判从公开宿主事实恢复（与迟到 turn.after 按 turnId 幂等）。 */
+  recovered: z.boolean().optional(),
   at: z.number().int().nonnegative(),
 });
 export type GoalLastTurn = z.output<typeof goalLastTurnSchema>;
@@ -142,6 +146,13 @@ export const goalContinuationIntentSchema = z.object({
   sentAt: z.number().int().nonnegative().optional(),
   /** R57：本次授权实际发送给宿主的唯一 messageId；turn.before 按消息身份区分真实用户抢发与自动续跑，不靠 awaiting 猜测。 */
   messageId: z.string().min(1).max(400).optional(),
+  /** R57 第三轮：待发记录。授权时一次生成并落盘的完整正文、动作、尝试次数与最近尝试时刻；受理确认后清空正文。 */
+  text: z.string().max(400_000).optional(),
+  action: z.enum(["goal-relay", "goal-continue"]).optional(),
+  attempts: z.number().int().nonnegative().optional(),
+  lastAttemptAt: z.number().int().nonnegative().optional(),
+  /** 宿主已有同编号记录但指纹冲突：禁止再调用 send，只能查时间线确认。 */
+  lookupOnly: z.boolean().optional(),
 });
 export type GoalContinuationIntent = z.output<typeof goalContinuationIntentSchema>;
 

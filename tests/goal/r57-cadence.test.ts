@@ -438,3 +438,27 @@ test("R57-终审A 统一清理函数：同一次清空旧执行事实；各入�
   assert.equal(paused.retryPlan, undefined);
   assert.equal(paused.failureStreak, undefined);
 });
+
+test("R57第三轮 R1 分诊表：限流含 token/maximum 不判死、API_KEY_INVALID 与 Incorrect key 判永久、503/auth_service_unavailable 临时、冲突样例按表优先级", () => {
+  const cases: Array<[string, string, "transient" | "quota" | "unrecoverable"]> = [
+    ["", "Rate limit exceeded: too many tokens per minute. Please retry after 20 seconds.", "transient"],
+    ["", "Rate limit reached: request exceeds the maximum tokens per minute. Retry in 20 seconds.", "transient"],
+    ["auth_service_unavailable", "503 Service Unavailable, please retry shortly.", "transient"],
+    ["session_resolution_failed", "503 session_resolution_failed", "transient"],
+    ["dsh_supplier_unavailable", "dsh_supplier_unavailable: upstream 503", "transient"],
+    ["API_KEY_INVALID", "API key not valid. Please pass a valid API key.", "unrecoverable"],
+    ["", "Incorrect API key provided: sk-proj-***…", "unrecoverable"],
+    ["rate_limit_error", "You have reached your monthly spending limit for this workspace.", "quota"],
+    ["RATE_LIMIT", "Rate limit exceeded", "transient"],
+    ["insufficient_quota", "You exceeded your current quota", "quota"],
+    ["authentication_error", "Invalid API key · Please run /login", "unrecoverable"],
+    ["", "agent executor error: authentication expired; please sign in again", "unrecoverable"],
+    ["", "context length exceeded: maximum context length is 200000", "unrecoverable"],
+    ["", "Your workspace has been frozen by the provider billing department.", "transient"],
+  ];
+  for (const [code, message, kind] of cases) assert.equal(classifyGoalFailure(message, code, "idle").kind, kind, `${code}/${message}`);
+  // 冲突：明确永久认证码压过软 quota_wait 守卫；明确限额文案压过通用 rate_limit_error；但限流码压过含 token/maximum 的宽泛文案。
+  assert.equal(classifyGoalFailure("Invalid API key", "invalid_api_key", "quota_wait").kind, "unrecoverable");
+  assert.equal(classifyGoalFailure("Insufficient Balance", "RATE_LIMIT").kind, "quota");
+  assert.equal(classifyGoalFailure("Rate limit reached: exceeds maximum tokens per minute", "RATE_LIMIT").kind, "transient");
+});

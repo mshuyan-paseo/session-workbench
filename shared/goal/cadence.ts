@@ -98,10 +98,26 @@ export function parseGoalCadenceOverrides(raw: string | undefined | null): GoalC
   } catch { return undefined; }
 }
 
-const QUOTA_CODE_RE = /quota|usage[_ -]?limit|insufficient[_ -]?(?:quota|credit|credits|balance|funds)|credit[s]?[_ -]?(?:exhausted|exceeded)|billing|payment[_ -]?required|rejected.*limit|402/;
-const QUOTA_TEXT_RE = /quota|usage limit|usage credits|usage allocation|extra usage|insufficient (?:quota|credits?|balance|funds)|余额不足|欠费|充值|额度已?用?尽|额度不足|超出配额|hit your (?:[\w-]+ )?(?:limit|quota)|reached your (?:[\w-]+ )?(?:limit|quota)|out of (?:usage|extra usage|credits|quota)|plan limit|credit balance|credits? (?:exhausted|used up)|payment required|exceeded your current quota|increase (?:your )?(?:quota|usage limit|usage|limits?)/i;
-const FATAL_CODE_RE = /auth|unauthori[sz]ed|invalid[_ -]?api[_ -]?key|permission[_ -]?(?:error|denied)|forbidden|access[_ -]?denied|account[_ -]?(?:sign[_ -]?in[_ -]?required|token[_ -]?invalid|disabled|suspended)|signed[_ -]?out|missing[_ -]?credential|no[_ -]?credential|model[_ -]?(?:not[_ -]?found|unsupported)|not[_ -]?found[_ -]?error|context[_ -]?length[_ -]?exceeded|invalid[_ -]?request[_ -]?error.*(?:too[_ -]?long|context)|^(?:401|403|404)$/;
-const TRANSIENT_CODE_RE = /rate[_ -]?limit|too[_ -]?many[_ -]?requests|overload|server[_ -]?(?:error|unavailable)|service[_ -]?unavailable|temporarily[_ -]?unavailable|timeout|timed[_ -]?out|network|socket|^(?:429|500|502|503|504)$/;
+/*
+ * R57 第三轮 R1：有序、可读的分诊规则表。每条只做完整码/明确分段或明确文案匹配，不用 auth、limit 之类裸子串。
+ * 真实样例与出处：
+ * - DSH 0.3.0-rc.4：ACCOUNT_SIGN_IN_REQUIRED/ACCOUNT_TOKEN_INVALID/MISSING_CREDENTIAL；RATE_LIMIT("Rate limit exceeded")；
+ *   ACL "Sign in to DeepSeek..."、无 API key、Insufficient Balance/ACCOUNT_QUOTA。
+ * - agy 1.6.2 可执行文件：authentication expired；Agy 执行器错误以文本 "\n⚠ agent executor error: ...\n" 透传。
+ * - Claude Code 2.1.356/SDK：Invalid API key · Please run /login；OAuth token expired；5-hour/weekly usage credits 文案。
+ * - 复审真实 503：session_resolution_failed、dsh_supplier_unavailable（判临时）；Google API_KEY_INVALID "API key not valid"；
+ *   OpenAI "Incorrect API key provided"；rate_limit_error + monthly spending limit（判限额）。
+ */
+const TRIAGE = {
+  fatalCode: /(?:^|[_-])(?:authentication_error|authentication_failed|invalid_api_key|api_key_invalid|api_key_expired|api_key_revoked|invalid_grant|unauthorized|permission_error|permission_denied|forbidden|access_denied|model_not_found|model_not_supported|model_unsupported|not_found_error|context_length_exceeded|invalid_credential|invalid_credentials|missing_credential|no_credential_store|account_sign_in_required|account_token_invalid|signed_out)(?:$|[_-])|^(?:401|403|404)$/,
+  quotaCode: /(?:^|[_-])(?:quota|quota_exceeded|insufficient_quota|usage_limit|insufficient_balance|insufficient_credits|insufficient_credit|insufficient_funds|credit_exhausted|credits_exhausted|billing|billing_hard_limit|payment_required|spending_limit)(?:$|[_-])|^402$/,
+  transientCode: /(?:^|[_-])(?:rate_limit|rate_limit_error|rate_limited|too_many_requests|overload|overloaded|server_error|internal_server_error|service_unavailable|temporarily_unavailable|bad_gateway|gateway_timeout|unavailable|timeout|timed_out)(?:$|[_-])|^(?:429|500|502|503|504)$/,
+  networkCode: /timeout|timed[_ -]?out|etimedout|esockettimedout|econnaborted|eai_again|enotfound|econnreset|econnrefused|und_err|network|socket/,
+  quotaText: /quota|usage limit|usage credits|usage allocation|extra usage|insufficient (?:quota|credits?|balance|funds)|余额不足|欠费|充值|额度已?用?尽|额度不足|超出配额|hit your (?:[\w-]+ )?(?:limit|quota)|reached your (?:[\w-]+ )?(?:limit|quota)|out of (?:usage|extra usage|credits|quota)|plan limit|credit balance|credits? (?:exhausted|used up)|payment required|exceeded your current quota|monthly (?:spending )?limit|spending limit|billing (?:hard )?limit|increase (?:your )?(?:quota|usage limit|usage|limits?)/i,
+  fatalText: /invalid api key|api key (?:is )?not valid|incorrect api key|invalid x-api-key|authentication (?:error|failed|expired)|authentication_expired|oauth token (?:has expired|is invalid|expired)|please run \/login|not authenticated|login required|api key.*(?:invalid|not valid|expired|missing|revoked)|no api key for provider route|missing credential|no credential|please sign in again|\bsign in again\b|\bsign in to (?:deepseek|claude|anthropic|openai|antigravity|use)\b|signed out before this request finished|\baccount (?:has been )?(?:signed out|disabled|suspended)\b|\bnot signed in\b|unauthorized|密钥.*(?:失效|无效|缺失)|登录.*(?:失效|过期)|permission denied|do not have access|does not have access|not have permission|you may not have permission|not authorized|your organization has been disabled|your org is out of usage · contact your admin|this service is disabled for your org|无权限|没有权限|权限不足|model[: ] .*not found|model .*does not exist|model_not_found|there'?s an issue with the selected model|may not exist or you may not have access|模型不存在|prompt is too long|input is too long|context length exceeded|maximum context length|context window.*(?:exceed|too)|too many tokens (?:for|in) (?:the )?(?:context|prompt|model)|exceeds? (?:the )?(?:model'?s )?(?:maximum )?context|上下文.*(?:超长|过长|超过)/i,
+  networkText: /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|network error|network is unreachable|fetch failed|socket hang up|connection reset|request was aborted|temporarily unavailable|service unavailable|overloaded|连接超时|网络超时|网络错误|网络不可用/i,
+  transientText: /rate[ _-]?limit(?:ed|ing)? exceeded|rate limit reached|too many requests|internal (?:server )?error|bad gateway|gateway timeout|\b(?:429|500|502|503|504)\b/i,
+};
 const NETWORK_CODE_RE = /timeout|timed[_ -]?out|etimedout|esockettimedout|econnaborted|eai_again|enotfound|econnreset|econnrefused|und_err|network|socket/;
 const NETWORK_TEXT_RE = /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|network error|network is unreachable|fetch failed|socket hang up|connection reset|request was aborted|temporarily unavailable|service unavailable|overloaded|连接超时|网络超时|网络错误|网络不可用/i;
 const TRANSIENT_TEXT_RE = /rate[ _-]?limit(?:ed|ing)? exceeded|rate limit reached|too many requests|internal (?:server )?error|bad gateway|gateway timeout|\b(?:429|500|502|503|504)\b/i;
@@ -118,18 +134,18 @@ const FATAL_TEXT_RE = /invalid api key|invalid x-api-key|authentication (?:error
 
 /** 失败分类唯一入口；guardStatus=quota_wait 优先按限额。无法分类→临时错误(turn_failed)。 */
 export function classifyGoalFailure(message: string | undefined | null, code: string | undefined | null, guardStatus: "idle" | "switching" | "quota_wait" = "idle"): GoalFailureClassification {
-  if (guardStatus === "quota_wait") return { kind: "quota", reason: "quota_wait" };
   const c = (code ?? "").toLowerCase();
   const m = (message ?? "").toLowerCase();
-  // 1) 结构化错误码优先：认证/权限/模型/上下文；额度专用码；过载/限流类码。
-  if (FATAL_CODE_RE.test(c)) return { kind: "unrecoverable", reason: "unrecoverable" };
-  if (QUOTA_CODE_RE.test(c)) return { kind: "quota", reason: "quota_wait" };
-  // 2) 额度专用文案优先于登录/临时匹配："sign in to increase quota" 是额度提示不是登录失效；
-  //    Claude 真实限额可能带通用 rate_limit 错误码，故明确的额度文案压过通用限流码，但压不过上一步的明确认证码。
-  if (QUOTA_TEXT_RE.test(m)) return { kind: "quota", reason: "quota_wait" };
-  if (FATAL_TEXT_RE.test(m)) return { kind: "unrecoverable", reason: "unrecoverable" };
-  if (NETWORK_CODE_RE.test(c) || NETWORK_TEXT_RE.test(m)) return { kind: "transient", reason: "network_timeout" };
-  if (TRANSIENT_CODE_RE.test(c) || TRANSIENT_TEXT_RE.test(m)) return { kind: "transient", reason: "turn_failed" };
+  // 1 明确认证/无效密钥码；2 软守卫限额态（明确 unrecoverable 已先返回，不被守卫掩盖）；3 明确额度码；4 明确额度/套餐文案。
+  if (TRIAGE.fatalCode.test(c)) return { kind: "unrecoverable", reason: "unrecoverable" };
+  if (guardStatus === "quota_wait") return TRIAGE.fatalText.test(m) ? { kind: "unrecoverable", reason: "unrecoverable" } : { kind: "quota", reason: "quota_wait" };
+  if (TRIAGE.quotaCode.test(c)) return { kind: "quota", reason: "quota_wait" };
+  if (TRIAGE.quotaText.test(m)) return { kind: "quota", reason: "quota_wait" };
+  // 5 明确限流/429/过载/5xx 码先于上下文长度等文案，故 auth_service_unavailable/503/限流+too many tokens 都只临时。
+  if (TRIAGE.transientCode.test(c)) return { kind: "transient", reason: "turn_failed" };
+  if (TRIAGE.fatalText.test(m)) return { kind: "unrecoverable", reason: "unrecoverable" };
+  if (TRIAGE.networkCode.test(c) || TRIAGE.networkText.test(m)) return { kind: "transient", reason: "network_timeout" };
+  if (TRIAGE.transientText.test(m)) return { kind: "transient", reason: "turn_failed" };
   if (PROCESS_CODE_RE.test(c) || PROCESS_TEXT_RE.test(m)) return { kind: "transient", reason: "process_exit" };
   return { kind: "transient", reason: "turn_failed" };
 }
