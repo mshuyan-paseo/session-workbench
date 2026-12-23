@@ -57,6 +57,10 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 草稿无损迁移：新目录尚无草稿而旧 `plugin-data/chat-annotations-mobile`（兼容极早期 `chat-annotations`）存在草稿时，启动自动只读拷贝迁移；严禁删除旧目录，确保可安全回滚；新目录已有数据绝不覆盖。
 
+## 多选卡片（R48 / R62）
+
+会话需要用户从 ≥2 个离散条目中挑选或确认时，AI 调用 `request_user_choices` 弹出可勾选的多选卡片，替代长段文字让用户逐条回复（用户原话「在会话让我确认的时候，应该用多选卡片的形式……不要一下子给我很多文字」）。Antigravity、DSH（`dsh-managed`）与定时任务创建的顶层会话均可用（均走交互根会话 `purpose:"interactive"`、`background:false`、无 `paseo.parent-agent-id`，经 Paseo HTTP MCP 暴露）。工具立即返回不阻塞执行器（不产生原生 permission 请求，天然兼容定时任务）；卡片经时间线 `addTimelineTransformer`/`addTimelineRenderer` 自绘，桌面与手机严格按宿主传入的 `layout.compact` 区分（派单 161 紧凑简洁设计 + 16:50 追加修正）：头部合并为一行（左标题最多两行无装饰图标，右灰色「已选 X/Y」+ >5 条无底色文字按钮「全选/清空」），有 hint 时紧跟间距 2；条目行单行桌面高 32 / 手机高 40、行距 0、多行（带说明或换行标题）上下内边距统一为桌面 6 / 手机 8（相邻条目视觉间隔差 ≤4px）、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选不铺灰底（桌面悬停/键盘聚焦浅底/焦点框）、长标题自然换行不截断；列表基于实际内容高度与滚动位置判定（桌面最大高度 420 / 手机 360，超出不足 1 行半直接完整显示；仍需滚动且未到底时下沿固定占位显示细分隔线与「下方还有内容」，点击向下滚一屏，滚到底后隐藏且底部按钮不跳动）；底部动作按钮桌面高 30 / 手机高 40，零勾选禁用主按钮并将原因写入无障碍提示（勾选不导致卡片高度跳动），提交中显示「发送中…」且宽度不跳变、防连点；提交 RPC 错误经 `formatDisplayError` 统一脱敏展示。用户提交后会话收到 `<session-workbench-choices submitted>` 结构化消息（cardId/action/selectedIds 独立，确定性 messageId + steer），卡片收成紧凑摘要（「已提交」+「动作 · N 项 · HH:mm」+ 最多 3 行可「展开全部」，零选纯动作仅显示动作名与时间）；刷新/换设备经 `agent.metadata["session-workbench-choices"]` 权威广播仍显示已提交；双端并发首写获胜不重复发消息；发送失败保留已选摘要、红色短句「发送失败」与「重试」（messageId 不变）；过期/归档仅标题+状态+一行说明不列条目。匹配器双形态兼容 Antigravity（`mcp.server==="paseo"`）与 DSH（`name=mcp__paseo__*`），以 `choiceInputKey` 指纹定位权威卡片；提交态经 `useAgent` 响应式读取（不烘焙进 transform 缓存）。所有文案纯文本渲染防注入，UI 令牌取自宿主主题；移动端所有可点元素 ≥40pt、长列表有界滚动不塌陷、支持键盘 Tab/空格操作。v1 不做自由文本输入；TTL 默认 72h（1–168 可调），每会话保留最近 20 张（未提交不淘汰）。
+
 ## 共享基础设施
 
 - `shared/sanitize.ts`：全插件唯一日志/错误/显示脱敏限长入口。派单 145 起路径/凭据/邮箱规则全部委托共享 `shared/private-text-redaction.ts`（`sync-gates --apply --repos session-workbench` 按字节同步，三模板 SHA-256 对齐 `fix-144/shared-ready.md`；本文件不再自带路径或凭据正则）。`sanitizeText/sanitizeError` 用于服务端日志、抛错、RPC payload、agent 工具结果与降级公告：路径整段 `[路径已隐藏]`（含主目录、撇号、空格括号、UNC/file:///POSIX）、凭据 `[REDACTED]`、邮箱 `[邮箱已隐藏]`、控制字符折叠、先脱敏后限长 200；`formatDisplayError` 保留 fs 错误码中文映射（分类先于脱敏）与 `操作失败：` 本地化、全角标点边界、cap200、幂等，修复 SW-Z2-01。用户正文/目标全文/需求内容由各自存储原样保留，绝不经上述出口。`paseoGates.sanitizers` 三名称保持母版声明；`failureText` 以 `sanitizerTests` 声明真实降级行为测试。
@@ -76,13 +80,19 @@ npm.cmd test
 node scripts/check-host-compile.mjs . --managed-install
 ```
 
-`npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
+`npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移 + 多选卡片契约与服务）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期 + 多选卡片桌面/移动 E2E）。
 
 ## 版本说明 / Version notes
 
-### 未发布（`feat/requirement-order`，2026-12-23，仅功能分支待主控审阅，不改版本号不发版）
+### Unreleased
 
 - 派单 169（R66）需求清单按剩余工作量排序、依赖须有代码依据、尽量并行：新增可选 `size/remaining/blockedBy/userPriority/userPriorityReason`（旧数据无损、未知字段保留）；唯一 `sortRequirements` 供工具返回/未闭索引/面板共用；整批校验 evidence、引用不存在/已关闭/自身与循环等待；被等需求关闭自动移除 blockedBy 并在 latestNote 记历史、恢复可推进不改 status；`next`（排序第一已开始项否则第一可推进项）；upsert 只回本次改动条目 + summary/openIds/next/最多 3 条可执行提醒（顺序不合理、依赖已解除可以开工、doneWhen 缺失），取消停滞与膨胀提醒，staleTurns 仅兼容读取；提示词新增立项拆分/具体版本/先查代码/如实状态/小需求立即并行/大需求先设计再拆分/同插件并行开发逐个发版/汇报口径，规范 1046→1022 字符；14 项改 1 项返回 7793→1161 字节（-85.1%；追加一增加 summary.merged 后最终 1172 字节、-85.0%）；面板显示大小、还差、等待 Rx 与展开依据，真实无头浏览器桌面与 390 宽零横向溢出。追加一（合并与编批，2026-12-23 20:10）：新增可选 `area/batch/mergedInto`；同 area 未完成项 `sameArea` 提示（≤5，不刷屏）；同一件事/须一起验收合并保留双方原话与全部要求、目标同批写全 detail+doneWhen、原文/判据/历史保留、可拆回原状态；依赖自动改指目标/自指移除记历史；`summary.merged` 单列不计完成取消，已并入项 clearClosed 保留；同 batch 只编批一起开发测试发版各自验收关闭、绝不改变剩余工作量排序；面板显示批次标签与「已并入 Rx」并可展开看原要求，真实无头浏览器桌面/390 零溢出；提示词再压缩后最终 1046→1045（仅 upsert 869→868、仅 list 273→261）仍不增加。目标续跑与 choices 零改动。
+### v0.3.2（2026-12-23）
+
+- **本版给用户带来的变化（发版说明）**
+  - **新增会话交互式多选卡片（R48 + R62）**：当会话需要从多项条目中挑选或确认（如日报筛选发送、待办勾选、文件列表确认）时，AI 调用 `request_user_choices` 弹出可勾选多选卡片，一键勾选发送，不再用大段编号文字让用户手打 `123456` 回复。支持 Antigravity、DSH（`dsh-managed`）与定时任务顶层会话，不阻塞执行器；提交后跨设备与刷新保持紧凑摘要（最多 3 行可「展开全部」），双端并发首写获胜不重复发消息，发送失败保留已选并可原地重试（确定性 `messageId` 不重复发送），过期或归档明确提示不可提交。
+  - **桌面与手机紧凑自适应布局**：按宿主 `layout.compact` 区分桌面（单行 32px、按钮 30px、列表上限 420px）与手机（单行 40px、全部可点热区 ≥40pt、列表上限 360px）；头部合并单行（「已选 X/Y」+ 超阈值无底色「全选/清空」）；16px 实心主题勾/灰色描边勾选框，已选行不铺灰底；多行条目（带说明或换行标题）行距节奏统一；超出不足 1 行半直接完整显示，仍需滚动且未到底时下沿以固定占位显示细分隔线与「下方还有内容」（点击向下滚一屏，到底隐藏且按钮不跳动）；勾选/清空与提交中（「发送中…」）卡片高度与按钮宽度均不跳变；支持键盘 Tab/空格操作，浅/深主题对比度全部达标。
+  - **门禁与基础设施同步**：同步共享门禁母版 `scripts/check-docs.mjs`、`scripts/check-host-compile.mjs` 与 `server/local-daemon-connection.ts`，测试页面同步 RN-web 样式展开与真实 Lucide 图标保真。本版独立发布多选卡片，不包含 R57 目标续跑重构与 R50 `waiting-user`，目标模式逻辑与线上 v0.3.1 完全一致。
 
 ### v0.3.1（2026-12-23）
 

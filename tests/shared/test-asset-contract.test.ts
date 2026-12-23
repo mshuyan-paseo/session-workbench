@@ -11,11 +11,21 @@ import { join } from "node:path";
 const root = join(import.meta.dirname, "..", "..");
 const browser = readFileSync(join(root, "tests", "browser.mjs"), "utf8");
 const native = readFileSync(join(root, "tests", "native-ui.mjs"), "utf8");
+const choicesBrowser = readFileSync(join(root, "tests", "choices-browser.mjs"), "utf8");
+const choicesNative = readFileSync(join(root, "tests", "choices-native.mjs"), "utf8");
 
 test("SW-R46-03: 默认证据目录收回 tmpdir，绝不默认覆写仓外 choice-card-135", () => {
-  for (const [name, src] of [["browser", browser], ["native-ui", native]] as Array<[string, string]>) {
+  for (const [name, src] of [
+    ["browser", browser],
+    ["native-ui", native],
+    ["choices-browser", choicesBrowser],
+    ["choices-native", choicesNative],
+  ] as Array<[string, string]>) {
     assert.match(src, /R1_EVIDENCE_DIR\?\.trim\(\) \|\| join\(tmpdir\(\)/, `${name} 默认 R1 证据目录须为 tmpdir`);
     assert.ok(!src.includes("'choice-card-135'"), `${name} 不得默认写仓外战役证据目录`);
+  }
+  for (const [name, src] of [["choices-browser", choicesBrowser], ["choices-native", choicesNative]] as Array<[string, string]>) {
+    assert.match(src, /CHOICES_EVIDENCE_DIR\?\.trim\(\) \|\| join\(tmpdir\(\)/, `${name} 默认 CHOICES 证据目录须为 tmpdir`);
   }
 });
 
@@ -24,6 +34,15 @@ test("SW-R46-05: native-ui 收尾移植 SW-01 有界模式（5s 帽+SIGKILL+clos
   assert.match(native, /SIGKILL/, "native-ui 超时须强杀残留浏览器进程");
   assert.match(native, /closeAllConnections/, "native-ui 须关闭 keep-alive 连接防 server.close 不回调");
   assert.match(native, /5000/, "native-ui 收尾须 5s 有限超时");
+});
+
+test("SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）", () => {
+  for (const [name, src] of [["choices-browser", choicesBrowser], ["choices-native", choicesNative]] as Array<[string, string]>) {
+    assert.match(src, /closeWithTimeout/, `${name} 须有有界收尾助手`);
+    assert.match(src, /SIGKILL/, `${name} 超时须强杀残留浏览器进程`);
+    assert.match(src, /closeAllConnections/, `${name} 须关闭 keep-alive 连接防 server.close 不回调`);
+    assert.match(src, /5000/, `${name} 收尾须 5s 有限超时`);
+  }
 });
 
 test("SW-R46-06: browser catch 诊断 page.evaluate 包 try/catch，页面已死不覆盖原始主错误", () => {

@@ -8,6 +8,9 @@ import { requirementViewOf } from './shared/requirements.ts';
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE）。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
+// 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（零运行时依赖）。
+import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+export { Icon };
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
@@ -144,20 +147,16 @@ export function useRpc(contract) {
   const hostId = useContext(HostContext);
   return async input => hostRpc(hostId, contract, input);
 }
-const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   // RN View 基础样式：display:flex / flexDirection:column / alignItems:stretch / flexShrink:0，
   // box-sizing: border-box；testID 透传为 data-testid 供真实 DOM 定位与测高（派单 79 布局保真）。
-  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
 });
-// RN lineHeight 是绝对像素；CSS 无单位 lineHeight 会被当作 fontSize 乘数。忠实 RN 语义转 px（派单 83）。
-const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
 export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
-export const Icon = ({ name }) => <span data-icon={name} />;
 // 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
 // data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
 // 派单 135-B R1：文字色取主题 foreground（官方 Markdown 同语义），随主题切换重渲染。
@@ -165,8 +164,8 @@ export const Markdown = ({ children }) => { useFixtureRevision(); return <div da
 // RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
 // 派单 83：忠实 contentContainerStyle（内容容器包裹，承载 paddingBottom 等），与原生替身一致。
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
-  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
-    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
+    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
   </div>
 );
 export const useToast = () => ({
@@ -182,7 +181,7 @@ export const copyText = async text => {
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
-  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...flat(style) }}
+  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...rnStyle(style) }}
     {...(value !== undefined ? { value } : { defaultValue })}
     onChange={event => onChangeText(event.target.value)} />
 );
@@ -521,6 +520,9 @@ export function createClient(hostId = 's1') {
     addKeybinding() { return () => {}; },
     // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
     addSlashCommand() { return () => {}; },
+    // R48 多选卡片时间线注册替身（桌面/移动均支持）。
+    addTimelineRenderer() { return () => {}; },
+    addTimelineTransformer() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
   };
 }
