@@ -167,7 +167,7 @@ test("R46-01: 异步窗内 user_stopped 落盘不被覆写、零续跑", async (
   await f.engine.dispose(); await f.tx.dispose();
 });
 
-test("R46-01: 异步窗内 max_continuations 落盘不被覆写、零续跑", async () => {
+test("R57-07: 异步窗内旧 max_continuations 落盘在 R57 读取时视为不存在、零续跑", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "竞态目标" });
@@ -177,7 +177,7 @@ test("R46-01: 异步窗内 max_continuations 落盘不被覆写、零续跑", as
   await f.injectStop("a", "max_continuations", { continuationCount: 30 });
   gate.release();
   await pending; await flush();
-  assert.equal(f.goal("a")!.obstruction?.reason, "max_continuations");
+  assert.equal(f.goal("a")!.obstruction, undefined);
   assert.equal(f.sends.length, 0);
   assert.equal(f.goal("a")!.continuationCount, 30);
   await f.engine.dispose(); await f.tx.dispose();

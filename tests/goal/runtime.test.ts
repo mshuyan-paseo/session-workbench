@@ -169,8 +169,8 @@ test("decide 8 受阻：失败回合/发送失败/额度用尽分别如实显示
   assert.equal(failed.reason, "turn_failed");
 });
 // ---- 第 9 行：已停 ----
-test("decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原因，等用户", () => {
-  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["max_continuations", "续跑次数已用尽"], ["no_progress", "没有新进展"], ["unrecoverable", "不可恢复错误"], ["too_frequent", "续跑过于频繁"], ["retry_exhausted", "重试期限已到"]] as const) {
+test("decide 9 已停：被中止/连续无进展/不可恢复/过频/重试期限 → 已停 · 原因，等用户（max_continuations 旧上限视为不存在）", () => {
+  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["no_progress", "没有新进展"], ["unrecoverable", "不可恢复错误"], ["too_frequent", "续跑过于频繁"], ["retry_exhausted", "重试期限已到"]] as const) {
     const r = d(doc({ obstruction: { reason, since: NOW - 1 }, lastTurn: completed() }), live());
     assert.equal(r.state, "stopped");
     assert.equal(r.reason, reason);
@@ -181,6 +181,10 @@ test("decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原
   const canceled = d(doc({ lastTurn: { turnId: "t2", outcome: "canceled", cancelReason: "interrupted", at: NOW - 1 } }), live());
   assert.equal(canceled.state, "stopped");
   assert.equal(canceled.reason, "user_stopped");
+  // R57-07：旧总次数上限不再停；唯一迁移清除该阻碍后按上一回合 completed 重新判定。
+  const oldMax = d(doc({ obstruction: { reason: "max_continuations", since: NOW - 1 }, lastTurn: completed() }), live());
+  assert.equal(oldMax.state, "resuming");
+  assert.equal(oldMax.action, "continue");
 });
 
 // ---- 第 10 行：续跑 ----
@@ -199,10 +203,12 @@ test("decide 10 续跑：仅上一回合 completed 且以上都不命中才 acti
   assert.equal(expired.state, "blocked");
   assert.equal(expired.reason, "relay_missed");
   assert.equal(expired.action, "none");
-  // 意图已写入但未落定发送结果（崩溃窗口）→ 受阻 send_failed，不重发。
+  // R57-04：意图已写入但未落定发送结果（崩溃窗口）→ 核对中，保留原意图，不冒充失败。
   const unsent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 10 } }), live());
-  assert.equal(unsent.state, "blocked");
-  assert.equal(unsent.reason, "send_failed");
+  assert.equal(unsent.state, "verifying");
+  assert.equal(unsent.reason, null);
+  assert.equal(unsent.action, "none");
+  assert.equal(unsent.text, "核对中");
   // 幂等键已记录但没有待确认意图 → 不重发。
   const done = d(doc({ lastTurn: completed("t1"), continuedTurnIds: ["t1"] }), live());
   assert.equal(done.state, "unknown");
@@ -251,7 +257,7 @@ test("decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对�
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live({ waitingOn: 1 })).state, "waiting");
   // 受阻/已停压过可续跑。
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live()).state, "blocked");
-  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "stopped", "旧文档经154-B迁移出的只读旧结论仍如实显示已停");
+  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "resuming", "R57-07 旧上限由唯一迁移清除，按上一回合结果重新判定");
   assert.equal(d(doc({ obstruction: { reason: "too_frequent", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
 });
 
@@ -260,7 +266,7 @@ test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论�
   // 旧 stalled 原因无损换算为阻碍/已停。
   assert.equal(d(legacy(loop({ state: "stalled", reason: "turn_failed" })), live()).state, "blocked");
   assert.equal(d(legacy(loop({ state: "stalled", reason: "quota_wait" })), live({ status: "error" })).reason, "quota_wait");
-  assert.equal(d(legacy(loop({ state: "stalled", reason: "max_continuations" })), live()).state, "stopped");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "max_continuations" })), live()).state, "unknown", "旧上限原因不再产生阻碍；无真实上一回合结果保持未知");
   assert.equal(d(legacy(loop({ state: "stalled", reason: "user_stopped" })), live()).state, "stopped");
   // 旧 waiting（上一回合 completed 换算）→ 可续跑；仍有等待工作时等待。
   const legacyWaiting = legacy(loop({ state: "waiting", lastTurnId: "t7" }));
@@ -272,13 +278,13 @@ test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论�
   assert.equal(r.state, "resuming");
   assert.equal(r.action, "none");
   assert.equal(d(legacy(loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" })), live()).state, "blocked");
-  // 复现 2026-12-22 现场：continuationCount=30/max=30 但旧 loop 仍是 running → 已停·续跑次数已用尽，不误绿。
+  // R57-07：旧 count=30/max=30 的 running 文档没有真实 lastTurn，不凭旧上限停止也不自动续跑。
   const bug = legacy(loop({ state: "running", reason: null, lastTurnId: "t30" }), { continuationCount: 30, maxContinuations: 30 });
   const br = d(bug, live());
-  assert.equal(br.state, "stopped");
-  assert.equal(br.reason, "max_continuations");
-  assert.equal(d(bug, live({ status: "running" })).state, "conversing");
-  assert.equal(d(bug, live({ status: "running" })).reason, "max_continuations");
+  assert.equal(br.state, "unknown");
+  assert.equal(br.reason, null);
+  assert.equal(d(bug, live({ status: "running" })).state, "running");
+  assert.equal(d(bug, live({ status: "running" })).reason, null);
   // 新字段/迁移结果中不再保留 loop 结论。
   assert.equal("loop" in legacyWaiting, false);
   assert.equal("loop" in legacyResuming, false);

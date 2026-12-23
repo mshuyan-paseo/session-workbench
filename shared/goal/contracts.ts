@@ -243,6 +243,7 @@ const GOAL_STOP_REASONS = new Set<string>(goalStopReasonSchema.options);
 const NEW_GOAL_FACT_FIELDS = [
   "paused", "lastTurn", "obstruction", "noProgressCount", "continuationIntent", "resumeRequestedAt",
   "switchRelay", "lastSwitchId", "continuedTurnIds", "remoteWait", "waitingLocal", "awaitingAutoTurn", "autoTurn",
+  "retryPlan", "failureStreak", "recentContinuations",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -263,7 +264,7 @@ function legacyLoopSince(loop: Record<string, unknown>, value: Record<string, un
  * - stalled：user_paused→paused:true；agent_closed/agent_error 是旧实时镜像，丢弃结论保持未知；
  *   其余有效原因→obstruction{reason,since}，不认识的旧原因安全归为 unknown（不让整份文档失效）。
  * - waiting/resuming→lastTurn completed；resuming 另写 legacy-resuming 确认意图；
- *   running/resuming 且次数已用尽（且无新事实）→obstruction max_continuations，沿用旧 runtime 换算语义。
+ *   R57-07：旧 max_continuations 总次数上限视为不存在，不再迁成阻碍；running/resuming 是否续跑只按真实 lastTurn 结果判定。
  * - 旧顶层 obstruction.agent_closed/agent_error 同样丢弃并继续按旧 loop/其余新字段处理。
  */
 export function normalizeLegacyGoalDoc(raw: unknown): unknown {
@@ -276,7 +277,7 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
   if (changedTopObstruction && isPlainObject(value.obstruction)) {
     const obstruction = value.obstruction;
     const reason = obstruction.reason;
-    if (reason === "agent_closed" || reason === "agent_error") {
+    if (reason === "agent_closed" || reason === "agent_error" || reason === "max_continuations") {
       delete writable().obstruction;
     } else if (typeof reason !== "string" || !GOAL_STOP_REASONS.has(reason)) {
       const since = typeof obstruction.since === "number" && Number.isInteger(obstruction.since) && obstruction.since >= 0
@@ -307,6 +308,8 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
       out.paused = true;
     } else if (reason === "agent_closed" || reason === "agent_error" || reason === null || reason === undefined || reason === "") {
       // 旧版把宿主实时 closed/error 当停止原因，或旧文档无原因：不可靠，丢弃结论保持未知。
+    } else if (reason === "max_continuations") {
+      // R57-07：旧上限终态视为不存在；没有真实 lastTurn 就保持未知，绝不凭旧上限自动续跑。
     } else if (typeof reason === "string" && GOAL_STOP_REASONS.has(reason)) {
       out.obstruction = { reason, since };
     } else {
@@ -315,11 +318,7 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
     }
     return copy!;
   }
-  const count = value.continuationCount;
-  const max = value.maxContinuations;
-  if ((state === "running" || state === "resuming") && typeof count === "number" && typeof max === "number" && count >= max) {
-    out.obstruction = { reason: "max_continuations", since };
-  }
+  // R57-07：旧 maxContinuations/count>=max 不再换算成停止或阻碍。
   if (state === "waiting" || state === "resuming") {
     out.lastTurn = { turnId: lastTurnId, outcome: "completed", at: since };
   }

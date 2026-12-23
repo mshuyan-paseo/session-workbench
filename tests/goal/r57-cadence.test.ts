@@ -13,7 +13,7 @@ import {
 import { goalDocSchema, newGoalDoc, GOAL_METADATA_KEY, type GoalDoc, type GoalFailureStreak } from "../../shared/goal/contracts.ts";
 import { decide, GOAL_STOP_REASON_LABEL, GOAL_STOP_REASON_HINT, GOAL_DECISION_LABEL } from "../../shared/goal/runtime.ts";
 import { buildGoalContinuationMessage, buildGoalModePrompt } from "../../shared/goal/prompt.ts";
-import { classifyTurnFailure } from "../../server/goal/engine.ts";
+import { classifyTurnFailure, clearExecutionFacts } from "../../server/goal/engine.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -203,7 +203,7 @@ test("R57-05 计划规则：临时 1/2/5/10/30 分后每30分、满24小时停�
   assert.equal(un.stoppedObstruction?.reason, "unrecoverable");
 });
 
-test("R57-06 文档 schema：新字段；旧 maxContinuations 只读兼容不写；dev 154-B 迁移出的旧 max 终态仍如实显示但新引擎不设上限；提示词不再含 x/30", () => {
+test("R57-06/07 文档 schema：新字段；旧 maxContinuations 只读不写；唯一迁移清除旧 max 阻碍与旧满次数换算；提示词不再含 x/30", () => {
   const now = Date.parse("2026-01-15T00:00:00Z");
   const fresh = newGoalDoc("a", "目标", now);
   assert.equal("maxContinuations" in fresh, false, "新文档不再写总次数上限");
@@ -211,7 +211,7 @@ test("R57-06 文档 schema：新字段；旧 maxContinuations 只读兼容不写
   assert.equal((goalDocSchema.parse({ ...fresh, maxContinuations: 30 }) as any).maxContinuations, 30, "旧字段只读保留（154-B 迁移不归 R57 改），新文档不写");
   for (const legacy of [{ ...fresh, obstruction: { reason: "max_continuations", since: now } }, { ...fresh, continuationCount: 30, maxContinuations: 30, loop: { state: "running", reason: null, since: now, attempts: 0, lastTurnId: null } }]) {
     const parsed = goalDocSchema.parse(legacy);
-    assert.equal(parsed.obstruction?.reason, "max_continuations", "旧阻碍/旧 loop running 满次数由 dev 唯一入口迁移为旧终态，只用于既有旧文档显示");
+    assert.equal(parsed.obstruction, undefined, "R57-07：旧 max 阻碍不再存在，旧 running 满次数也不产生停止原因");
   }
   const withPlan: GoalDoc = { ...fresh, retryPlan: { id: "plan-1", at: now + MIN, reason: "turn_failed", failures: 2, firstFailureAt: now - 1000, mode: "transient" }, failureStreak: { count: 2, firstFailureAt: now - 1000, kind: "transient" }, recentContinuations: [now - 5, now - 4, now - 3, now - 2, now - 1], continuationCount: 123 };
   const parsed = goalDocSchema.parse(withPlan);
@@ -355,4 +355,86 @@ test("R57-09 固定种子随机时序：同一计划最多发送一次；每次�
   assert.equal(sentPlanIds.size, sent - normalSends, "每次计划发送都有唯一计划 ID，未重复");
   assert.ok(sentPlanIds.size > 10, `实际到期重试多次 ${sentPlanIds.size}`);
   assert.ok(sentPlanIds.size <= plans);
+});
+
+test("R57-终审D 结构化错误码先于文案：DSH 0.3.0-rc.4 / agy 1.6.2 / Claude 2.1.356 真实样本表驱动", () => {
+  // 来源：已安装 dsh-llm-deepseek-account/lib/index.js:131,145-158；dsh-llm-deepseek-api-key/lib/index.js:87；
+  // dsh-llm/lib/types/error.js:14-57；agy.exe 1.6.2 "authentication expired" 实串；Claude SDK usage-credit/5h 原文。
+  const dshAccount = "Internal error: turn failed: Sign in to DeepSeek to use the account provider. The request destination must allow account authentication.";
+  const dshSignedOut = "Internal error: turn failed: The DeepSeek account signed out before this request finished. Sign in to DeepSeek to use the account provider.";
+  const dshNoKey = "Internal error: turn failed: llm-deepseek: no API key for provider route \"deepseek-official\"; store DEEPSEEK_API_KEY through the credentials service";
+  for (const msg of [dshAccount, dshSignedOut, dshNoKey, "agent executor error: authentication expired; please sign in again", "authentication expired; please sign in again"]) {
+    assert.equal(classifyGoalFailure(msg, "-32603", "idle").kind, "unrecoverable", msg);
+    assert.equal(classifyGoalFailure(msg, undefined, "idle").kind, "unrecoverable", msg);
+  }
+  // 结构化认证码即使没有文案也优先；通用限流/过载/5xx 是临时，不是限额或登录失效。
+  assert.equal(classifyGoalFailure("opaque", "ACCOUNT_TOKEN_INVALID").kind, "unrecoverable");
+  for (const [msg, code] of [["Rate limit exceeded", "RATE_LIMIT"], ["Too Many Requests", "429"], ["Service overloaded", "503"], ["upstream unavailable", "502"]] as const) {
+    assert.equal(classifyGoalFailure(msg, code).kind, "transient", `${code} ${msg}`);
+  }
+  assert.equal(classifyGoalFailure("Insufficient Balance", "ACCOUNT_QUOTA").kind, "quota");
+  assert.equal(classifyGoalFailure("Insufficient Balance", undefined).kind, "quota");
+  assert.equal(classifyGoalFailure("Sign in to increase your quota", undefined).kind, "quota", "限额提示里的 sign in 不得误判登录失效");
+  assert.equal(classifyGoalFailure("You've hit your weekly limit · resets Monday 9am (America/Los_Angeles)", "rate_limit").kind, "quota");
+});
+
+test("R57-终审D 带星期重置：全称/缩写/at、当天未到/刚过宽限/过久、跨时区与夏令时、未知时区", () => {
+  const p = (word: string, at: string) => {
+    const epoch = parseQuotaResetAt(`You've hit your weekly limit · resets ${word} (America/Los_Angeles)`, Date.parse(at));
+    return epoch === null ? null : new Date(epoch).toISOString();
+  };
+  assert.equal(p("Monday 9am", "2026-01-15T22:00:00Z"), "2026-01-19T17:00:00.000Z", "周四 PST → 下周一9am PST");
+  assert.equal(p("Mon 9:05am", "2026-01-19T16:50:00Z"), "2026-01-19T17:05:00.000Z", "周一当地 8:50 未到 → 当天缩写带分钟");
+  assert.equal(p("on Monday at 9am", "2026-01-19T17:05:00Z"), "2026-01-19T17:00:00.000Z", "当天刚过 5 分钟在宽限内");
+  assert.equal(p("Monday at 9am", "2026-01-19T17:15:00Z"), "2026-01-26T17:00:00.000Z", "当天已过 15 分钟 → 下周同一墙钟");
+  assert.equal(p("Monday, 9am", "2026-03-05T12:00:00Z"), "2026-03-09T16:00:00.000Z", "春季切换后的周一 9am 为 PDT(UTC-7)");
+  assert.equal(p("Mon 9am", "2026-10-29T12:00:00Z"), "2026-11-02T17:00:00.000Z", "秋季切换后的周一 9am 为 PST(UTC-8)");
+  assert.equal(parseQuotaResetAt("resets Monday 9am (Mars/Olympus)", Date.parse("2026-01-15T22:00:00Z")), null, "未知时区绝不猜");
+});
+
+test("R57-终审F 时钟回拨：未来已记录续跑仍占频率窗口名额，不得解锁连发；追上并滑出窗口后才释放", () => {
+  const now = Date.parse("2026-01-15T00:00:00Z");
+  let recent: number[] = [];
+  for (let i = 0; i < 5; i++) recent = appendRecentContinuation(recent, now + i * 1000);
+  const rolled = now + 3500;
+  assert.equal(recentContinuationCount({ recentContinuations: recent }, rolled), 5);
+  assert.equal(isTooFrequent({ recentContinuations: recent }, rolled), true);
+  const doc: GoalDoc = { ...newGoalDoc("a", "g", now), lastTurn: { turnId: "t5", outcome: "completed", at: rolled }, recentContinuations: recent };
+  assert.equal(decide({ doc, live: { status: "idle" } }, rolled).reason, "too_frequent");
+  // 大幅前跳让最早记录滑出窗口；仍剩的条目按各自真实窗口计数。
+  assert.equal(recentContinuationCount({ recentContinuations: recent }, now + GOAL_FREQUENCY_WINDOW_MS + 1000), 3);
+  assert.equal(isTooFrequent({ recentContinuations: recent }, now + GOAL_FREQUENCY_WINDOW_MS + 1000), false);
+});
+
+test("R57-终审A 统一清理函数：同一次清空旧执行事实；各入口保留项仅由显式参数决定", () => {
+  const now = Date.parse("2026-01-15T00:00:00Z");
+  const full: GoalDoc = {
+    ...newGoalDoc("a", "g", now),
+    paused: true, obstruction: { reason: "network_timeout", since: now }, remoteWait: { hosts: [{ serverId: "srv", label: "cage", connectedAt: null }] }, waitingLocal: true,
+    continuationCount: 7, noProgressCount: 2, lastContinuedTurnId: "old", continuedTurnIds: ["old"], resumeRequestedAt: now,
+    retryPlan: { id: "p", at: now + 60000, reason: "network_timeout", failures: 1, firstFailureAt: now, mode: "transient" },
+    failureStreak: { count: 1, firstFailureAt: now, kind: "transient" }, recentContinuations: [now - 5, now - 4],
+    continuationIntent: { key: "old", turnId: "old", at: now, messageId: "m" }, awaitingAutoTurn: true, autoTurn: { turnId: "old" },
+  };
+  const plain = clearExecutionFacts(full);
+  for (const key of ["retryPlan", "failureStreak", "recentContinuations", "continuationIntent", "awaitingAutoTurn", "autoTurn", "resumeRequestedAt"] as const) {
+    assert.equal(plain[key], undefined, `默认必清 ${key}`);
+  }
+  assert.equal(plain.continuationCount, 7, "编辑/停止默认保留历史计数");
+  assert.equal(plain.obstruction?.reason, "network_timeout", "默认不改写阻碍，由调用入口显式决定");
+  assert.equal(plain.paused, true);
+  assert.equal(plain.remoteWait?.hosts.length, 1);
+  const replaced = clearExecutionFacts(full, { resetProgress: true, clearSuspension: true, clearWaiting: true });
+  assert.equal(replaced.continuationCount, 0);
+  assert.equal(replaced.noProgressCount, 0);
+  assert.equal(replaced.lastContinuedTurnId, null);
+  assert.equal(replaced.continuedTurnIds, undefined);
+  assert.equal(replaced.paused, undefined);
+  assert.equal(replaced.obstruction, undefined);
+  assert.equal(replaced.remoteWait, undefined);
+  assert.equal(replaced.waitingLocal, undefined);
+  const paused = clearExecutionFacts(full, { preserveRecentContinuations: true, clearWaiting: true });
+  assert.deepEqual(paused.recentContinuations, full.recentContinuations, "仅暂停搁置显式保留频率记录");
+  assert.equal(paused.retryPlan, undefined);
+  assert.equal(paused.failureStreak, undefined);
 });

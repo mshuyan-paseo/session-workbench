@@ -7,7 +7,7 @@ import { goalControlRpc, goalVisible, type GoalDoc } from "../../shared/goal/con
 import { goalDecisionHint } from "../../shared/goal/runtime";
 import { formatDisplayError } from "../../shared/sanitize";
 import { fontSizeOf, trackMetrics } from "../requirements/theme";
-import { useGoalRuntime, useGoalView } from "./goal-view";
+import { goalRuntimeDetailText, useGoalRuntime, useGoalView } from "./goal-view";
 import type { GoalLiveStore } from "./live-runtime";
 
 /**
@@ -353,7 +353,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: m.gap }}>
               {runtime && (
                 <Text style={{ fontSize: sm, color: statusColor }}>
-                  {`执行：${runtime.text}`}
+                  {`执行：${goalRuntimeDetailText(runtime)}`}
                 </Text>
               )}
               <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount} 次`}</Text>

@@ -1011,7 +1011,7 @@ test("R57-W1 远端等待未解除（宿主 error 镜像）：1/2/5/10/30 分钟
       assert.equal(g.retryPlan?.mode, "transient");
       assert.equal(g.retryPlan?.at - failedAt, CADENCE_RW.transientBackoffMs[tier], "该档退避时间已按规则算好并持久化");
       assert.ok(g.remoteWait && g.remoteWait.hosts.length > 0, "断线未核实期间远端事实保持");
-      assert.equal(f.clock.pending(), 0, "有未解除远端等待时，不得挂上会触发的重试/确认唤醒定时器");
+    assert.equal(f.clock.pending(), 1, "有未解除远端等待时只保留一个有界复核轮询，不挂重试发送唤醒");
       assert.equal(f.sends.length, 0, "失败本身零发送");
       await travel(f.clock, g.retryPlan!.at - f.clock.now() + 500, 100);
       f.emitUpdate(); await flush(80);
@@ -1036,13 +1036,13 @@ test("R57-W2 远端等待未解除：限额已知重置到点也不得触发；�
     assert.deepEqual(f.goal().remoteWait?.hosts?.map((h: any) => h.serverId), ["srv-cage"]);
     f.hosts.offline("srv-cage", "cage", BASE);
     f.agent().waitingOn = 0; f.agent().localWaitingOn = 0; f.agent().status = "error";
-    await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "u-run", outcome: { kind: "failed", error: { message: "rate limit exceeded", code: "rate_limit" } } });
+    await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "u-run", outcome: { kind: "failed", error: { message: "insufficient quota", code: "rate_limit" } } });
     await flush(120);
     const g = f.goal();
     assert.equal(g.retryPlan?.reason, "quota_wait");
     assert.equal(g.retryPlan?.mode, "quota_reset");
     assert.equal(g.retryPlan?.at, resetAt + 1_000, "官方用量窗口最晚 resetsAt + 测试基础60s缩短值1s(错峰0)");
-    assert.equal(f.clock.pending(), 0, "未解除远端等待不挂限额唤醒定时器");
+    assert.equal(f.clock.pending(), 1, "未解除远端等待只保留一个有界复核轮询，不挂限额发送唤醒");
     assert.equal(f.sends.length, 0);
     await travel(f.clock, g.retryPlan!.at - f.clock.now() + 700, 100);
     f.emitUpdate(); await flush(80);
@@ -1061,7 +1061,7 @@ test("R57-W3 远端等待未解除：限额无重置时间（未知档）到点�
     assert.equal(g.retryPlan?.reason, "quota_wait");
     assert.equal(g.retryPlan?.mode, "quota_unknown");
     assert.equal(g.retryPlan?.at - g.lastTurn.at, CADENCE_RW.quotaUnknownIntervalMs, "未知限额每30分钟(测试缩短1.5s)");
-    assert.equal(f.clock.pending(), 0, "未解除远端等待不挂未知限额唤醒定时器");
+    assert.equal(f.clock.pending(), 1, "未解除远端等待只保留一个有界复核轮询，不挂未知限额发送唤醒");
     await travel(f.clock, g.retryPlan!.at - f.clock.now() + 800, 100);
     f.emitUpdate(); await flush(80);
     assert.equal(f.sends.length, 0, "未知限额到点但远端仍未核实：零发送");

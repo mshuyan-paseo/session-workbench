@@ -37,7 +37,8 @@ export type GoalDecisionState =
   | "blocked"
   | "stopped"
   | "waiting_retry"
-  | "resuming";
+  | "resuming"
+  | "verifying";
 
 export interface GoalDecision {
   state: GoalDecisionState;
@@ -60,6 +61,8 @@ export type GoalRuntime = GoalDecision;
 
 /** 接力/续跑发出后的确认窗口（默认 30 秒，可配置、可注入时钟）。 */
 export const DEFAULT_RESUME_WINDOW_MS = 30_000;
+/** R57-04：已授权但结果未知（无 sentAt）时核对时间线/队列的轮询间隔；查询失败一直核对不重发。 */
+export const GOAL_SEND_VERIFY_POLL_MS = 2_000;
 
 /** 连续无进展自动续跑回合上限（设计第六节）。 */
 export const GOAL_NO_PROGRESS_LIMIT = 3;
@@ -67,8 +70,8 @@ export const GOAL_NO_PROGRESS_LIMIT = 3;
 const BLOCKED_REASONS = new Set<GoalStopReason>([
   "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
-// max_continuations 只用于 dev 154-B 唯一入口迁移出的旧文档终态；新引擎不再产生/写入这个总上限。
-const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
+// R57-07：用户规则不限总次数，max_continuations 视为不存在（旧文档由唯一迁移清理），不再是停止原因。
+const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
 
 /** 简短原因文案（胶囊“受阻/已停 · 原因”、面板执行行共用）。 */
 export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
@@ -122,6 +125,7 @@ export const GOAL_DECISION_LABEL: Record<GoalDecisionState, string> = {
   stopped: "已停",
   waiting_retry: "等待重试",
   resuming: "即将继续",
+  verifying: "核对中",
 };
 
 /** 旧导出名保留给既有 UI 代码/文档引用：状态基础文案与 decide 输出一一对应。 */
@@ -208,6 +212,13 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     return base({ state: "conversing", reason, text: `${GOAL_DECISION_LABEL.conversing} · ${GOAL_STOP_REASON_LABEL[reason]}` });
   }
 
+  // 7 等待子任务/远端等待：只要有等待事实，不论宿主状态是 idle/closed/error（running 已在上面处理不发送），
+  // 都优先返回等待态；计划即使到点也不能越过未确认的等待，由引擎复核解除后下一次 decide 再判续跑。
+  if (hasWaitingWork(doc, live)) {
+    const note = remoteNoteOf(doc);
+    return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
+  }
+
   // 派单150（四点六）：closed 只是未载入内存，与 idle 用同一套判定；error 是旧回合结果镜像，不单独作停止原因。
   const settled = live.status === "idle" || live.status === "closed";
   const resumeRequested = doc.resumeRequestedAt !== undefined;
@@ -216,15 +227,14 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
   const plan = doc.continuationIntent ? undefined : doc.retryPlan;
   const planDue = plan !== undefined && plan.at <= now;
   const errorQualified = live.status === "error" && (doc.switchRelay !== undefined || resumeRequested || planDue);
-  // 7 等待子任务（实时 idle/closed 且有子会话/后台工作，或已记录的远端等待；重启后不清除已记录 remoteWait）
-  if (settled && hasWaitingWork(doc, live)) {
-    const note = remoteNoteOf(doc);
-    return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
-  }
 
   // 9 已停：只据落盘终态事实（手动停止/旧迁移上限/无进展/不可恢复/过频/重试期限）。
   if (effective && STOPPED_REASONS.has(effective.reason)) {
     return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
+  }
+  // R57-04：已写授权意图但 sentAt 未落定=发送结果未知，保留原意图/messageId 核对，不冒充失败、不换编号。
+  if (doc.continuationIntent !== undefined && doc.continuationIntent.sentAt === undefined) {
+    return base({ state: "verifying", recheckAt: now + GOAL_SEND_VERIFY_POLL_MS });
   }
   // R57 等待重试 / 计划到期续跑：每个会话唯一计划；未到点显示原因+本地时间，到点且实时可用时只给一次 continue 判定。
   if (plan) {

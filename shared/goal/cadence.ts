@@ -98,10 +98,13 @@ export function parseGoalCadenceOverrides(raw: string | undefined | null): GoalC
   } catch { return undefined; }
 }
 
-const QUOTA_CODE_RE = /quota|rate[_ -]?limit|usage[_ -]?limit|insufficient[_ -]?(?:quota|credit|balance)|exhaust|billing|credit|rejected.*limit|429/;
-const QUOTA_TEXT_RE = /quota|usage limit|rate[ _-]?limit|insufficient quota|余额不足|额度已?用?尽|额度不足|超出配额|hit your|reached your|out of (?:usage|extra usage)|usage credits|usage allocation|extra usage|plan limit/i;
+const QUOTA_CODE_RE = /quota|usage[_ -]?limit|insufficient[_ -]?(?:quota|credit|credits|balance|funds)|credit[s]?[_ -]?(?:exhausted|exceeded)|billing|payment[_ -]?required|rejected.*limit|402/;
+const QUOTA_TEXT_RE = /quota|usage limit|usage credits|usage allocation|extra usage|insufficient (?:quota|credits?|balance|funds)|余额不足|欠费|充值|额度已?用?尽|额度不足|超出配额|hit your (?:[\w-]+ )?(?:limit|quota)|reached your (?:[\w-]+ )?(?:limit|quota)|out of (?:usage|extra usage|credits|quota)|plan limit|credit balance|credits? (?:exhausted|used up)|payment required|exceeded your current quota|increase (?:your )?(?:quota|usage limit|usage|limits?)/i;
+const FATAL_CODE_RE = /auth|unauthori[sz]ed|invalid[_ -]?api[_ -]?key|permission[_ -]?(?:error|denied)|forbidden|access[_ -]?denied|account[_ -]?(?:sign[_ -]?in[_ -]?required|token[_ -]?invalid|disabled|suspended)|signed[_ -]?out|missing[_ -]?credential|no[_ -]?credential|model[_ -]?(?:not[_ -]?found|unsupported)|not[_ -]?found[_ -]?error|context[_ -]?length[_ -]?exceeded|invalid[_ -]?request[_ -]?error.*(?:too[_ -]?long|context)|^(?:401|403|404)$/;
+const TRANSIENT_CODE_RE = /rate[_ -]?limit|too[_ -]?many[_ -]?requests|overload|server[_ -]?(?:error|unavailable)|service[_ -]?unavailable|temporarily[_ -]?unavailable|timeout|timed[_ -]?out|network|socket|^(?:429|500|502|503|504)$/;
 const NETWORK_CODE_RE = /timeout|timed[_ -]?out|etimedout|esockettimedout|econnaborted|eai_again|enotfound|econnreset|econnrefused|und_err|network|socket/;
 const NETWORK_TEXT_RE = /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|network error|network is unreachable|fetch failed|socket hang up|connection reset|request was aborted|temporarily unavailable|service unavailable|overloaded|连接超时|网络超时|网络错误|网络不可用/i;
+const TRANSIENT_TEXT_RE = /rate[ _-]?limit(?:ed|ing)? exceeded|rate limit reached|too many requests|internal (?:server )?error|bad gateway|gateway timeout|\b(?:429|500|502|503|504)\b/i;
 const PROCESS_CODE_RE = /process[_ -]?exit|agent[_ -]?exit|exited|exit[_ -]?code/;
 const PROCESS_TEXT_RE = /exited unexpectedly|process exited|agent process exited|exited with code|exited code|进程退出|子进程退出|agent exited/i;
 
@@ -111,24 +114,22 @@ const PROCESS_TEXT_RE = /exited unexpectedly|process exited|agent process exited
  * - Claude Code / Anthropic API 登录、权限、模型、上下文错误原文（SDK is_error result 透传）："Invalid API key · Please run /login"、"OAuth token has expired"、"authentication_error"、"permission_error"、"You do not have access to Claude"、"model: … not found"、"There's an issue with the selected model (…). It may not exist or you may not have access to it."、"prompt is too long: … tokens > … maximum"、"context_length_exceeded"。
  * 仅明确命中才判不可恢复；其余（含无法分类）按临时错误处理。
  */
-const UNRECOVERABLE_RULES: Array<{ reason: "unrecoverable"; code: RegExp; text: RegExp }> = [
-  {
-    reason: "unrecoverable",
-    code: /authentication_error|invalid_api_key|unauthorized|permission_error|forbidden|access_denied|model_not_found|not_found_error|context_length_exceeded|invalid_request_error.*(?:too long|context)|401|403|404/,
-    text: /invalid api key|authentication (?:error|failed)|invalid x-api-key|unauthorized|oauth token (?:has expired|is invalid)|please run \/login|not authenticated|login required|api key.*(?:invalid|expired)|密钥.*(?:失效|无效)|登录.*(?:失效|过期)|permission denied|do not have access|does not have access|not have permission|you may not have permission|not authorized|your organization has been disabled|your org is out of usage · contact your admin|this service is disabled for your org|无权限|没有权限|权限不足|model[: ] .*not found|model .*does not exist|model_not_found|there'?s an issue with the selected model|may not exist or you may not have access|模型不存在|prompt is too long|input is too long|context length exceeded|maximum context length|context window.*(?:exceed|too)|too many tokens|exceeds? (?:the )?(?:model'?s )?maximum|上下文.*(?:超长|过长|超过)/,
-  },
-];
+const FATAL_TEXT_RE = /invalid api key|invalid x-api-key|authentication (?:error|failed|expired)|authentication_expired|oauth token (?:has expired|is invalid|expired)|please run \/login|not authenticated|login required|api key.*(?:invalid|expired|missing)|no api key for provider route|missing credential|no credential|please sign in again|\bsign in again\b|\bsign in to (?:deepseek|claude|anthropic|openai|antigravity|use)\b|signed out before this request finished|\baccount (?:has been )?(?:signed out|disabled|suspended)\b|\bnot signed in\b|unauthorized|密钥.*(?:失效|无效|缺失)|登录.*(?:失效|过期)|permission denied|do not have access|does not have access|not have permission|you may not have permission|not authorized|your organization has been disabled|your org is out of usage · contact your admin|this service is disabled for your org|无权限|没有权限|权限不足|model[: ] .*not found|model .*does not exist|model_not_found|there'?s an issue with the selected model|may not exist or you may not have access|模型不存在|prompt is too long|input is too long|context length exceeded|maximum context length|context window.*(?:exceed|too)|too many tokens|exceeds? (?:the )?(?:model'?s )?maximum|上下文.*(?:超长|过长|超过)/i;
 
 /** 失败分类唯一入口；guardStatus=quota_wait 优先按限额。无法分类→临时错误(turn_failed)。 */
 export function classifyGoalFailure(message: string | undefined | null, code: string | undefined | null, guardStatus: "idle" | "switching" | "quota_wait" = "idle"): GoalFailureClassification {
   if (guardStatus === "quota_wait") return { kind: "quota", reason: "quota_wait" };
   const c = (code ?? "").toLowerCase();
   const m = (message ?? "").toLowerCase();
-  for (const rule of UNRECOVERABLE_RULES) {
-    if (rule.code.test(c) || rule.text.test(m)) return { kind: "unrecoverable", reason: "unrecoverable" };
-  }
-  if (QUOTA_CODE_RE.test(c) || QUOTA_TEXT_RE.test(m)) return { kind: "quota", reason: "quota_wait" };
+  // 1) 结构化错误码优先：认证/权限/模型/上下文；额度专用码；过载/限流类码。
+  if (FATAL_CODE_RE.test(c)) return { kind: "unrecoverable", reason: "unrecoverable" };
+  if (QUOTA_CODE_RE.test(c)) return { kind: "quota", reason: "quota_wait" };
+  // 2) 额度专用文案优先于登录/临时匹配："sign in to increase quota" 是额度提示不是登录失效；
+  //    Claude 真实限额可能带通用 rate_limit 错误码，故明确的额度文案压过通用限流码，但压不过上一步的明确认证码。
+  if (QUOTA_TEXT_RE.test(m)) return { kind: "quota", reason: "quota_wait" };
+  if (FATAL_TEXT_RE.test(m)) return { kind: "unrecoverable", reason: "unrecoverable" };
   if (NETWORK_CODE_RE.test(c) || NETWORK_TEXT_RE.test(m)) return { kind: "transient", reason: "network_timeout" };
+  if (TRANSIENT_CODE_RE.test(c) || TRANSIENT_TEXT_RE.test(m)) return { kind: "transient", reason: "turn_failed" };
   if (PROCESS_CODE_RE.test(c) || PROCESS_TEXT_RE.test(m)) return { kind: "transient", reason: "process_exit" };
   return { kind: "transient", reason: "turn_failed" };
 }
@@ -192,12 +193,18 @@ function addWallDays(year: number, month: number, day: number, delta: number): {
 
 const MONTHS: Record<string, number> = { jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12 };
 
-const RESET_RE = /\bresets?(?:\s+at|\s+on)?\s+(?:(?<month>[A-Za-z]{3,9})\s+(?<mday>\d{1,2})(?:,?\s+(?<myear>\d{4}))?|(?<iyear>\d{4})-(?<imonth>\d{2})-(?<iday>\d{2}))?(?:,?\s+(?:at\s+)?)?(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<ampm>am|pm)?\s*(?:\((?<tz>[A-Za-z][A-Za-z0-9_+\-/]*)\)|\b(?<tz2>(?:UTC|GMT|Etc\/[A-Za-z0-9_+\-]+|[A-Za-z]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?))\b)/i;
+const WEEKDAYS: Record<string, number> = {
+  sunday: 0, sun: 0, monday: 1, mon: 1, tuesday: 2, tue: 2, tues: 2, wednesday: 3, wed: 3,
+  thursday: 4, thu: 4, thur: 4, thurs: 4, friday: 5, fri: 5, saturday: 6, sat: 6,
+};
+const RESET_RE = /\bresets?(?:\s+at|\s+on)?\s+(?:(?<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues|tue|thurs|thur|thu|wed|fri|sat|sun)\b\s*,?\s*(?:at\s+)?|(?<month>[A-Za-z]{3,9})\s+(?<mday>\d{1,2})(?:,?\s+(?<myear>\d{4}))?|(?<iyear>\d{4})-(?<imonth>\d{2})-(?<iday>\d{2}))?(?:,?\s+(?:at\s+)?)?(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<ampm>am|pm)?\s*(?:\((?<tz>[A-Za-z][A-Za-z0-9_+\-/]*)\)|\b(?<tz2>(?:UTC|GMT|Etc\/[A-Za-z0-9_+\-]+|[A-Za-z]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?))\b)/i;
 
 /**
  * 解析失败文字中的重置时间，返回失败时刻之后最近一次（epoch ms）。
  * - 时区必填（IANA 括号内或 UTC/Area/City）；缺时区/非法时区返回 null，不猜。
  * - 仅时刻：当天将来说明未到；已过 ≤10 分钟视为刚已重置，返回当天该时刻（不再推到次日）；已过 >10 分钟取次日。
+ * - 星期：按目标时区当地日历取下一次该星期墙钟；当天尚未到取当天，刚过≤10分钟视作本次刚重置，
+ *   当天已过超过宽限取下周同一天；跨夏令时用日历日+IANA墙钟换算，春季不存在/无效墙钟返回 null。
  * - 带日期：严格按该日期时刻（过期超过宽限不滚动）。
  * - 无法解析/非法日期/非法墙钟（如 25:00）返回 null。
  */
@@ -220,6 +227,25 @@ export function parseQuotaResetAt(message: string | undefined | null, failedAt: 
   const localNow = partsIn(tz, failedAt);
   if (!localNow) return null;
   const GRACE_MS = 10 * 60_000;
+
+  if (m.groups.weekday) {
+    const targetDow = WEEKDAYS[m.groups.weekday.toLowerCase()];
+    if (targetDow === undefined) return null;
+    const localDow = new Date(Date.UTC(localNow.year, localNow.month - 1, localNow.day)).getUTCDay();
+    const delta = (targetDow - localDow + 7) % 7;
+    const candidateDate = addWallDays(localNow.year, localNow.month, localNow.day, delta);
+    const epochOf = (date: { year: number; month: number; day: number }): number | null => {
+      const epoch = zonedWallTimeToEpoch(date.year, date.month, date.day, hour, minute, tz);
+      if (epoch === null) return null;
+      const verify = partsIn(tz, epoch);
+      return verify && verify.year === date.year && verify.month === date.month && verify.day === date.day && verify.hour === hour && verify.minute === minute ? epoch : null;
+    };
+    const candidate = epochOf(candidateDate);
+    if (candidate === null) return null;
+    if (candidate >= failedAt || failedAt - candidate <= GRACE_MS) return candidate;
+    const nextWeek = addWallDays(candidateDate.year, candidateDate.month, candidateDate.day, 7);
+    return epochOf(nextWeek);
+  }
 
   let date: { year: number; month: number; day: number } | null = null;
   let hasExplicitDate = false;
@@ -361,7 +387,9 @@ export function buildFailurePlan(input: BuildFailurePlanInput): BuildFailurePlan
 
 /** 任意 5 分钟内已发次数（仅统计轨道内且有记录的续跑）。 */
 export function recentContinuationCount(doc: Pick<GoalDoc, "recentContinuations">, now: number, config: GoalCadenceConfig = DEFAULT_GOAL_CADENCE): number {
-  return (doc.recentContinuations ?? []).filter(t => Number.isFinite(t) && now - t < config.frequencyWindowMs && now - t >= 0).length;
+  // R57-08：回拨后已记录时间戳可能落在 now 之后；按“仍在窗口内”计入（now-t 为负必小于窗口），
+  // 不得因未来时间戳失真而释放可发送次数。时钟追上后仍按正常窗口滑出。
+  return (doc.recentContinuations ?? []).filter(t => Number.isFinite(t) && now - t < config.frequencyWindowMs).length;
 }
 
 export function isTooFrequent(doc: Pick<GoalDoc, "recentContinuations">, now: number, config: GoalCadenceConfig = DEFAULT_GOAL_CADENCE): boolean {

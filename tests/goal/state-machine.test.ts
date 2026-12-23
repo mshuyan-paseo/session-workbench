@@ -504,7 +504,7 @@ test("派单143-B 防空转：自动续跑回合有需求状态变化也算有�
   } finally { await f.cleanup(); }
 });
 
-test("派单143-B 幂等与重启：每个正常结束回合最多续跑一次；续跑发送途中重启不重发；未发出结果的意图转受阻不重发", async () => {
+test("派单143-B/R57-04 幂等与重启：每个正常结束回合最多续跑一次；已发出途中重启不重发；未落定 sentAt 重启进入核对中且不换编号", async () => {
   const f = setup();
   try {
     await f.engine.control({ agentId: "a", action: "set", text: "幂等目标" });
@@ -531,7 +531,7 @@ test("派单143-B 幂等与重启：每个正常结束回合最多续跑一次�
     assert.equal(f.goal().retryPlan?.reason, "relay_missed");
     await f.cleanup();
   } catch (e) { await f.cleanup(); throw e; }
-  // 发送前写入意图后崩溃（sentAt 未落定）：重启识别 send_failed，不重发。
+  // 发送前写入意图后崩溃（sentAt 未落定）：R57-04 进入核对中，保留原意图；稳定空闲满窗确认不存在才同编号重发。
   const g = setup();
   try {
     await g.engine.control({ agentId: "a", action: "set", text: "崩溃窗口目标" });
@@ -542,10 +542,12 @@ test("派单143-B 幂等与重启：每个正常结束回合最多续跑一次�
     g.agent().metadata[GOAL_METADATA_KEY] = doc;
     await g.restart();
     await flush();
-    assert.equal(g.sends.length, 0, "发送结果未落定：不重发");
-    assert.equal(g.goal().obstruction?.reason, "send_failed");
-    assert.equal(g.decision().state, "waiting_retry");
-    assert.equal(g.goal().retryPlan?.reason, "send_failed");
+  assert.equal(g.sends.length, 0, "发送结果未落定：不换编号、不立即重发");
+  assert.equal(g.goal().obstruction, undefined);
+  assert.equal(g.decision().state, "verifying");
+  assert.equal(g.decision().text, "核对中");
+  assert.equal(g.goal().retryPlan, undefined);
+  assert.equal(g.goal().continuationIntent?.key, "u0");
   } finally { await g.cleanup(); }
 });
 
@@ -793,7 +795,7 @@ test("R57-E3 限额文字重置时间到点续跑；用量窗口第二来源；�
   ] }) });
   try {
     await u.engine.control({ agentId: "a", action: "set", text: "R57 用量窗口重置" });
-    await failAuto(u, "q2", { message: "rate limit exceeded", code: "rate_limit" });
+    await failAuto(u, "q2", { message: "insufficient quota", code: "rate_limit" });
     const p = u.goal().retryPlan!;
     assert.equal(p.mode, "quota_reset");
     assert.equal(p.at, usageReset + 5000 + 1000, "多个用尽窗口取最晚 resetsAt 后 + 基础延迟");
@@ -801,7 +803,7 @@ test("R57-E3 限额文字重置时间到点续跑；用量窗口第二来源；�
   const noReset = setup({ cadence: TEST_CADENCE, random: () => 0 });
   try {
     await noReset.engine.control({ agentId: "a", action: "set", text: "R57 限额无重置" });
-    await failAuto(noReset, "q3", { message: "rate limit exceeded" });
+    await failAuto(noReset, "q3", { message: "insufficient quota", code: "rate_limit" });
     let count = 0;
     while (noReset.goal().retryPlan && count < 20) {
       const p = noReset.goal().retryPlan!;
@@ -810,7 +812,7 @@ test("R57-E3 限额文字重置时间到点续跑；用量窗口第二来源；�
       noReset.clock.advance(5_000); await flush();
       count += 1;
       if (!noReset.goal().retryPlan && noReset.goal().obstruction?.reason === "retry_exhausted") break;
-      await failAuto(noReset, `q3-${count}`, { message: "rate limit exceeded" });
+      await failAuto(noReset, `q3-${count}`, { message: "insufficient quota" });
     }
     assert.equal(noReset.goal().obstruction?.reason, "retry_exhausted");
     assert.equal(noReset.goal().retryPlan, undefined);
