@@ -84,13 +84,17 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased（feat/goal-cadence，R57 目标续跑重构，未发版）
+### v0.4.0（2026-12-23）
 
 - **R57 单一定时器状态机**：每会话唯一 `AgentRuntime` 内存记录与唯一 `reschedule` 调度入口，纯函数 `nextWakeAt` 统一计算重试计划/待发退避与 10 分钟截止/已受理确认窗/本机子会话稳定窗/closed 稳定窗/远端探测的最早唤醒；reconcile 串行、异常按退避重排不丢唤醒；归档/清除/完成/取消/dispose 淘汰记录（在途发送保留世代号至结束）。拆分 `server/goal/delivery.ts`（发送归属/撤回回滚）与 `remote-probe.ts`（按父标签完整翻页、在途合并）。
 - **续跑节奏（设计四点七）**：临时错误 1/2/5/10/30 分钟后稳态每 30 分钟、自首次失败满 24 小时停；限额有重置时间按重置后 60～120 秒、无重置每 30 分钟满 8 天停；不可恢复（登录/密钥/权限/模型不存在/上下文超长）零重试直接停；任意 5 分钟 5 次频繁保护；不限总次数、连续 3 轮无进展停。唯一持久 `retryPlan`，重启/休眠按原 id/at/firstFailureAt 保持。
 - **方案 A（2026-12-23 用户卡片 c-1 正式拍板）保守边界**：宿主 0.22.3 取消不回滚已流出的半截 `assistant_message`、也不删 `completed tool_call`，且 running→idle 一律写 `attentionReason:"finished"`，公开接口无法区分“插件离线窗口内正常完成”与“离线窗口内手动取消”。故**彻底废除离线窗口盲猜 finished 的补判自动续跑**（删除 `hasCompletedTurnTerminal` 及凭 finished 合成 `completed/recovered` 的分支）：离线未知回合一律保守停未知，不盲猜、不自动续跑、不自增 noProgressCount、不伪造 completed/recovered，绝不误复活手动取消的会话，等用户重新发话或手动继续。**完整保留确定性重启恢复**：在线已实时落盘 `lastTurn.completed` 整宿主重启后恰好续一次；在线已落盘有效 `retryPlan` 重启后按原 id/at/firstFailureAt 到点续跑。
 - **停止/编辑/切换撤回（S1）**：用户停止/暂停/关闭/归档/编辑/切号/切模型/真实用户抢先作废旧意图时，主动撤回仍挂宿主队列的本插件托管消息（仅 `goal-continue:`/`goal-relay:` 前缀，绝不误撤多选卡片 `choices:*`）。
-- **胶囊限宽**：可见 label 服从宿主 `ComposerPill maxWidth:160` 单行省略，状态词/关键时间在前；完整原因、绝对本地日期时间与目标全文保留在无障碍标签/tooltip 与面板。
+- **R55 防截断胶囊**：可见 label 服从宿主 `ComposerPill maxWidth:160` 单行省略，状态词/关键时间在前；完整原因、绝对本地日期时间与目标全文保留在无障碍标签/tooltip 与面板，窄屏不溢出。
+- **SDK 对齐 Paseo 0.22.4**：运行时 `@getpaseo/client` 与 dev `@getpaseo/plugin` 对齐宿主 0.22.4（`requirements.paseo>=0.22.2` 不变）；`shared/goal` 对外契约（状态/停止原因/重试模式）相对上一版零变化，灵动岛据此刷新 provenance。
+- **已知宿主/传输边界（诚实告知，非缺陷补丁）**：
+  1. **宿主 `cancelAgent` 仅中断活动 run**：在失败重试等待期（`wait-stop`）或授权待发毫秒窗（`stop@pending`）调用原始取消，宿主无活动 run 可中断、不产生取消事件（`not_running`），界面空闲态也无 Stop 按钮；要控制目标请用面板「暂停/编辑/删除」。此为宿主既定边界，不做人为延迟补丁。
+  2. **在途派发毫秒窗编辑（`edit@pending`）**：若旧正文在点击编辑前已进入宿主在途派发（`already_dispatching`，跨进程管道传输物理不可撤回），该在途旧回合等价于“运行中编辑”，完成后下一轮续跑严格使用新正文；编辑后插件不再重发旧正文。主控已逐毫秒核查放行，属跨进程在途派发边界，不做人为延迟补丁。
 
 ### v0.3.4（2026-12-23）
 
