@@ -1,4 +1,4 @@
-import React, { createContext, forwardRef, useContext, useState, useSyncExternalStore } from 'react';
+import React, { createContext, forwardRef, useContext, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
@@ -9,26 +9,61 @@ export { Icon };
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
 export const Platform = { OS: 'web', Version: 'test' };
 export const HostContext = createContext('s1');
-export const View = forwardRef(function View({ children, style, ...rest }, ref) {
-  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+
+function useLayoutCallback(ref, onLayout) {
+  const cbRef = useRef(onLayout);
+  cbRef.current = onLayout;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof cbRef.current !== 'function') return;
+    let lastW = -1;
+    let lastH = -1;
+    const report = () => {
+      if (typeof cbRef.current !== 'function') return;
+      const r = el.getBoundingClientRect();
+      const w = Math.round(r.width * 10) / 10;
+      const h = Math.round(r.height * 10) / 10;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      cbRef.current({ nativeEvent: { layout: { x: el.offsetLeft, y: el.offsetTop, width: w, height: h } } });
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+}
+
+export const View = forwardRef(function View({ children, style, onLayout, ...rest }, ref) {
+  const innerRef = useRef(null);
+  useImperativeHandle(ref, () => innerRef.current);
+  useLayoutCallback(innerRef, onLayout);
+  return <div ref={innerRef} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID }) => {
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID, onLayout }) => {
+  const ref = useRef(null);
+  useLayoutCallback(ref, onLayout);
   const clampStyle = typeof numberOfLines === 'number' && numberOfLines > 0
     ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden' }
     : {};
-  return <span data-testid={testID} style={{ ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+  return <span ref={ref} data-testid={testID} style={{ ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 };
 export const Pressable = ({
-  children, style, onPress, disabled, testID,
+  children, style, onPress, disabled, testID, onLayout,
   accessibilityLabel, accessibilityRole, accessibilityState, accessibilityHint,
   onHoverIn, onHoverOut, onFocus, onBlur,
 }) => {
+  const ref = useRef(null);
+  useLayoutCallback(ref, onLayout);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [pressed, setPressed] = useState(false);
   const resolvedStyle = typeof style === 'function' ? style({ pressed, hovered, focused }) : style;
   return (
     <div
+      ref={ref}
       data-testid={testID}
       role={accessibilityRole ?? 'button'}
       tabIndex={disabled ? undefined : 0}
@@ -58,11 +93,63 @@ export const Pressable = ({
     >{children}</div>
   );
 };
-export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
-  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 0, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
-    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
-  </div>
-);
+export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll }, ref) {
+  const outerRef = useRef(null);
+  const contentRef = useRef(null);
+  const onContentRef = useRef(onContentSizeChange);
+  onContentRef.current = onContentSizeChange;
+  useLayoutCallback(outerRef, onLayout);
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el || typeof onContentRef.current !== 'function') return;
+    let lastW = -1;
+    let lastH = -1;
+    const report = () => {
+      if (typeof onContentRef.current !== 'function') return;
+      const w = Math.round(el.scrollWidth * 10) / 10;
+      const h = Math.round(el.scrollHeight * 10) / 10;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      onContentRef.current(w, h);
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useImperativeHandle(ref, () => ({
+    scrollTo({ x = 0, y = 0 } = {}) {
+      const el = outerRef.current;
+      if (!el) return;
+      el.scrollLeft = x;
+      el.scrollTop = y;
+      el.dispatchEvent(new Event('scroll'));
+    },
+  }));
+  return (
+    <div
+      ref={outerRef}
+      data-scrollview="true"
+      data-testid={testID}
+      onScroll={(e) => {
+        if (typeof onScroll !== 'function') return;
+        const el = e.currentTarget;
+        onScroll({
+          nativeEvent: {
+            contentOffset: { x: el.scrollLeft, y: el.scrollTop },
+            contentSize: { width: el.scrollWidth, height: el.scrollHeight },
+            layoutMeasurement: { width: el.clientWidth, height: el.clientHeight },
+          },
+        });
+      }}
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 0, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}
+    >
+      <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
+    </div>
+  );
+});
 export const theme = {
   colors: { ...lightTheme.colors },
   fontSize: { ...lightTheme.fontSize },

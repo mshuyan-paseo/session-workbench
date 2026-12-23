@@ -56,13 +56,19 @@ try {
   await page.goto(url);
   await page.evaluate(() => window.fixture.setLayout({ compact: false, platform: 'web' }));
 
-  await check('桌面: Antigravity mcp 形态渲染日报多选卡片（标题+2 分组+8 勾选行）', async () => {
+  await check('桌面: Antigravity mcp 形态渲染日报多选卡片（标题+2 分组+8 勾选行且全部可见无截断）', async () => {
     await mount(page, 'antigravity', makeDailyReportInput());
+    await page.waitForTimeout(100);
     assert.ok(await card(page).getByText('选择要写入日报的内容').isVisible());
     assert.equal(await page.getByRole('checkbox').count(), 8);
     assert.ok(await card(page).getByText('已选 4/8', { exact: true }).isVisible());
     // 去掉标题前装饰图标（ListChecks 不再存在）
     assert.equal(await card(page).locator('[data-icon="ListChecks"]').count(), 0);
+    // 派单 161 追加：桌面 maxHeight 420，本次 8 条样例应全部完整可见，不截断、无需滚动
+    const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
+    const m = await scroll.evaluate(el => ({ sh: el.scrollHeight, ch: el.clientHeight }));
+    assert.ok(m.sh <= m.ch + 1, `桌面 8 条样例应全部可见无需滚动 sh=${m.sh} ch=${m.ch}`);
+    assert.equal(await card(page).getByText('下方还有内容', { exact: true }).count(), 0);
     await shot(page, 'desktop-01-antigravity-render.png');
   });
 
@@ -252,13 +258,73 @@ try {
     assert.ok(sends[0].text.includes('"selectedIds":[]'));
   });
 
-  await check('桌面: 50 项长列表最大高度 304 可滚到底，头部与底部按钮始终可见', async () => {
+  await check('桌面: 超出不足 1 行半（14 条=448px < 420+48）直接完整显示，不出现滚动与提示', async () => {
+    await mount(page, 'antigravity', makePlainChoicesInput(14));
+    await page.waitForTimeout(100);
+    const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
+    const metrics = await scroll.evaluate(el => ({ sh: el.scrollHeight, ch: el.clientHeight }));
+    assert.ok(metrics.sh <= metrics.ch + 1, `14 条超出不足 1 行半应完整显示 sh=${metrics.sh} ch=${metrics.ch}`);
+    assert.equal(await card(page).getByText('下方还有内容', { exact: true }).count(), 0, '未滚动时不应出现「下方还有内容」');
+    assert.ok(await checkbox(page, '工作进展事项 14').isVisible(), '末条应完整可见');
+  });
+
+  await check('桌面: 恰好落在行边界仍需滚动时显示分隔线+「下方还有内容」，点击滚一屏，到底隐藏且按钮不跳动', async () => {
+    // 构造内容在 y=420 处恰好落在行边界（2 条带说明=100 + 10 条单行=320 => 420，后再加 4 条单行=548 > 420+48）
+    const boundaryInput = {
+      title: '选择要写入日报的内容',
+      items: [
+        { id: 'b0', label: '带说明条目一', description: '用于对齐 420px 行边界的说明文字', defaultChecked: true },
+        { id: 'b1', label: '带说明条目二', description: '用于对齐 420px 行边界的说明文字' },
+        ...Array.from({ length: 14 }, (_, i) => ({ id: `b${i + 2}`, label: `边界校验事项 ${i + 1}` })),
+      ],
+      actions: [
+        { id: 'send_selected', label: '发送所选', kind: 'primary', submitsSelections: true },
+        { id: 'skip_today', label: '今天不发', kind: 'secondary', submitsSelections: false },
+      ],
+    };
+    await mount(page, 'antigravity', boundaryInput);
+    await page.waitForTimeout(100);
+    const moreBtn = button(page, '下方还有内容');
+    assert.ok(await moreBtn.isVisible(), '行边界截断时必须显示「下方还有内容」');
+    const divider = await moreBtn.evaluate(el => {
+      const slot = el.parentElement;
+      const cs = getComputedStyle(slot);
+      return { style: cs.borderTopStyle, width: parseFloat(cs.borderTopWidth) };
+    });
+    assert.ok(divider.style !== 'none' && divider.width >= 1, `提示上方应有细分隔线: ${JSON.stringify(divider)}`);
+    const btnYBefore = (await button(page, '发送所选').boundingBox()).y;
+    const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
+    await moreBtn.click();
+    await page.waitForTimeout(100);
+    const afterClick = await scroll.evaluate(el => ({ top: el.scrollTop, sh: el.scrollHeight, ch: el.clientHeight }));
+    assert.ok(afterClick.top > 0, `点击「下方还有内容」应向下滚动一屏，实际 scrollTop=${afterClick.top}`);
+    // 滚到底后提示消失，且底部按钮 y 位置不变
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll')); });
+    await page.waitForTimeout(100);
+    assert.equal(await card(page).getByText('下方还有内容', { exact: true }).count(), 0, '滚到底后「下方还有内容」应隐藏');
+    const btnYAfter = (await button(page, '发送所选').boundingBox()).y;
+    assert.ok(Math.abs(btnYAfter - btnYBefore) <= 0.5, `提示消失前后按钮不应跳动: ${btnYBefore} -> ${btnYAfter}`);
+  });
+
+  await check('桌面: 50 项长列表最大高度 420 显示「下方还有内容」，点击可滚、滚到底提示消失且按钮不跳动', async () => {
     await mount(page, 'antigravity', makePlainChoicesInput(50));
+    await page.waitForTimeout(100);
     const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
     const metrics = await scroll.evaluate(el => ({ sh: el.scrollHeight, ch: el.clientHeight, maxH: getComputedStyle(el).maxHeight }));
-    assert.equal(metrics.maxH, '304px', `桌面列表最大高度应为 304px，实际 ${metrics.maxH}`);
+    assert.equal(metrics.maxH, '420px', `桌面列表最大高度应为 420px，实际 ${metrics.maxH}`);
     assert.ok(metrics.sh > metrics.ch, `50 项应内部滚动 sh=${metrics.sh} ch=${metrics.ch}`);
-    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    const moreBtn = button(page, '下方还有内容');
+    assert.ok(await moreBtn.isVisible(), '50 项初始应显示「下方还有内容」');
+    const btnYBefore = (await button(page, '发送所选').boundingBox()).y;
+    await moreBtn.click();
+    await page.waitForTimeout(80);
+    const topAfterClick = await scroll.evaluate(el => el.scrollTop);
+    assert.ok(topAfterClick >= 350, `点击应向下滚动约一屏（~420px），实际 ${topAfterClick}`);
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll')); });
+    await page.waitForTimeout(100);
+    assert.equal(await card(page).getByText('下方还有内容', { exact: true }).count(), 0, '滚到底后应隐藏「下方还有内容」');
+    const btnYAfter = (await button(page, '发送所选').boundingBox()).y;
+    assert.ok(Math.abs(btnYAfter - btnYBefore) <= 0.5, `滚到底后底部按钮不应跳动: ${btnYBefore} -> ${btnYAfter}`);
     assert.ok(await checkbox(page, '工作进展事项 50').isVisible(), '滚到底后末条应可见');
     assert.ok(await card(page).getByText('选择要写入日报的内容').isVisible(), '滚动后头部应始终可见');
     assert.ok(await button(page, '发送所选').isVisible(), '滚动后底部主按钮应始终可见');
@@ -384,13 +450,63 @@ try {
     await shot(mpage, 'mobile-01-submitted.png');
   });
 
-  await check('手机: 50 条长列表最大高度 300 内部滚动到底（末条与按钮均可见）', async () => {
+  await check('手机: 多行条目（带说明/换行标题）上下内边距统一为 8，相邻条目视觉间隔差≤4px', async () => {
+    await mount(mpage, 'antigravity', makeDailyReportInput());
+    await mpage.waitForTimeout(120);
+    // 同组内（前 5 条：r1 带说明、r2 单行、r3 换行长标题、r4 单行、r5 带说明）量取文字块真实上下边界与行内上下边距
+    const stats = await mpage.getByRole('checkbox').evaluateAll(els => els.slice(0, 5).map(el => {
+      const r = el.getBoundingClientRect();
+      const spans = Array.from(el.querySelectorAll('span')).filter(s => !s.closest('[data-testid^="choice-box-"]'));
+      const top = Math.min(...spans.map(s => s.getBoundingClientRect().top));
+      const bottom = Math.max(...spans.map(s => s.getBoundingClientRect().bottom));
+      return {
+        label: el.getAttribute('aria-label'),
+        rowH: Math.round(r.height * 10) / 10,
+        padTop: Math.round((top - r.top) * 10) / 10,
+        padBottom: Math.round((r.bottom - bottom) * 10) / 10,
+        textTop: top,
+        textBottom: bottom,
+      };
+    }));
+    // 多行条目（r1 带说明、r3 换行标题、r5 带说明）上下内边距统一为 8±1
+    for (const idx of [0, 2, 4]) {
+      assert.ok(stats[idx].padTop >= 7 && stats[idx].padTop <= 9, `手机多行条目「${stats[idx].label}」上内边距应为 8±1，实际 ${stats[idx].padTop}`);
+      assert.ok(stats[idx].padBottom >= 7 && stats[idx].padBottom <= 9, `手机多行条目「${stats[idx].label}」下内边距应为 8±1，实际 ${stats[idx].padBottom}`);
+    }
+    // 相邻条目视觉文字间隔最大差 ≤ 4px
+    const gaps = [];
+    for (let i = 1; i < stats.length; i++) {
+      gaps.push(Math.round((stats[i].textTop - stats[i - 1].textBottom) * 10) / 10);
+    }
+    const spread = Math.max(...gaps) - Math.min(...gaps);
+    assert.ok(spread <= 4.1, `相邻条目视觉间隔差应 ≤4px，实际 gaps=${JSON.stringify(gaps)} spread=${spread}`);
+  });
+
+  await check('手机: 超出不足 1 行半（10 条=400px < 360+60）直接完整显示，不出现滚动与提示', async () => {
+    await mount(mpage, 'antigravity', makePlainChoicesInput(10));
+    await mpage.waitForTimeout(100);
+    const scroll = mpage.locator('[data-testid^="choice-scroll-"]').first();
+    const m = await scroll.evaluate(el => ({ sh: el.scrollHeight, ch: el.clientHeight }));
+    assert.ok(m.sh <= m.ch + 1, `手机 10 条超出不足 1 行半应完整显示 sh=${m.sh} ch=${m.ch}`);
+    assert.equal(await card(mpage).getByText('下方还有内容', { exact: true }).count(), 0);
+  });
+
+  await check('手机: 50 条长列表最大高度 360 显示「下方还有内容」（高≥40），滚到底隐藏且按钮不跳动', async () => {
     await mount(mpage, 'antigravity', makePlainChoicesInput(50));
+    await mpage.waitForTimeout(100);
     const scroll = mpage.locator('[data-testid^="choice-scroll-"]').first();
     const metrics = await scroll.evaluate(el => ({ sh: el.scrollHeight, ch: el.clientHeight, maxH: getComputedStyle(el).maxHeight }));
-    assert.equal(metrics.maxH, '300px', `手机列表最大高度应为 300px，实际 ${metrics.maxH}`);
+    assert.equal(metrics.maxH, '360px', `手机列表最大高度应为 360px，实际 ${metrics.maxH}`);
     assert.ok(metrics.sh > metrics.ch, `长列表应可滚动 sh=${metrics.sh} ch=${metrics.ch}`);
-    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    const moreBtn = button(mpage, '下方还有内容');
+    assert.ok(await moreBtn.isVisible(), '手机 50 条初始应显示「下方还有内容」');
+    assert.ok((await moreBtn.boundingBox()).height >= 40, '手机「下方还有内容」可点高度应 ≥40px');
+    const btnYBefore = (await button(mpage, '发送所选').boundingBox()).y;
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll')); });
+    await mpage.waitForTimeout(100);
+    assert.equal(await card(mpage).getByText('下方还有内容', { exact: true }).count(), 0, '滚到底后应隐藏「下方还有内容」');
+    const btnYAfter = (await button(mpage, '发送所选').boundingBox()).y;
+    assert.ok(Math.abs(btnYAfter - btnYBefore) <= 0.5, `手机滚到底后按钮不应跳动: ${btnYBefore} -> ${btnYAfter}`);
     assert.ok(await checkbox(mpage, '工作进展事项 50').isVisible(), '滚到底后末条应可见');
     assert.ok(await button(mpage, '发送所选').isVisible(), '滚到底后底部按钮应可见');
     await shot(mpage, 'mobile-02-long-list-bottom.png');

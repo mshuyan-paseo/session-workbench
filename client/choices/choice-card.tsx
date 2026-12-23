@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { choicesRpc, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceSubmission } from "../../shared/choices.ts";
@@ -15,6 +15,11 @@ export interface ChoiceTimelineData {
 
 const SUMMARY_COLLAPSE_LIMIT = 3;
 const MIN_BUTTON_WIDTH = 84;
+const DESKTOP_LIST_MAX_HEIGHT = 420;
+const MOBILE_LIST_MAX_HEIGHT = 360;
+const DESKTOP_OVERFLOW_GRACE = 48; // 1.5 × 32px
+const MOBILE_OVERFLOW_GRACE = 60;  // 1.5 × 40px
+const SCROLL_BOTTOM_EPSILON = 2;
 
 function formatTimeHM(ms: number): string {
   const d = new Date(ms);
@@ -24,11 +29,13 @@ function formatTimeHM(ms: number): string {
 }
 
 /**
- * 多选卡片时间线渲染组件（通道 A，派单 161 紧凑简洁设计）。
+ * 多选卡片时间线渲染组件（通道 A，派单 161 紧凑简洁设计 + 16:50 追加修正）。
  * 桌面/手机严格按宿主传入的 `layout.compact` 区分，不靠窗口宽度自判：
  * - 头部合并为一行：左侧标题（最多两行、无装饰图标），右侧「已选 X/Y」+ 超阈值文字按钮「全选/清空」；
- * - 条目行：桌面 32 / 手机 40、行距 0、16px 实心主题勾/灰色描边勾选框与首行居中对齐；已选行不铺灰底；
- * - 列表最大高度桌面 304 / 手机 300（底部露出半行提示可滚），不足不留空白；
+ * - 条目行：单行桌面 32 / 手机 40、行距 0；多行（带说明或换行标题）上下内边距统一为桌面 6 / 手机 8，
+ *   相邻条目视觉间隔差 ≤4px；16px 实心主题勾/灰色描边勾选框与首行居中对齐；已选行不铺灰底；
+ * - 列表滚动：基于实际内容高度与滚动位置判定（桌面 420 / 手机 360；超出不足 1 行半直接完整显示；
+ *   仍需滚动且未到底时下沿固定占位显示细分隔线 + 「下方还有内容」，点击向下滚一屏，到底隐藏且按钮不跳动）；
  * - 提交后收成摘要（动作 · N 项 · HH:mm + 最多 3 行可展开）；发送失败保留摘要 + 红色「发送失败」+「重试」；
  * - 所有文案纯文本渲染（不走 Markdown，防注入），全部颜色取自宿主主题。
  */
@@ -40,6 +47,10 @@ export function ChoiceCard({ agentId, item, theme, layout }: PluginTimelineItemP
   const [selected, setSelected] = useState<Set<string>>(() => new Set(data.input.items.filter(i => i.defaultChecked).map(i => i.id)));
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [lockedWidths, setLockedWidths] = useState<Record<string, number>>({});
+  const [wrappedIds, setWrappedIds] = useState<Record<string, boolean>>({});
+  const [contentHeight, setContentHeight] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [scrollY, setScrollY] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
@@ -47,6 +58,7 @@ export function ChoiceCard({ agentId, item, theme, layout }: PluginTimelineItemP
   const [hoveredBtnId, setHoveredBtnId] = useState<string | null>(null);
   const [focusedBtnId, setFocusedBtnId] = useState<string | null>(null);
   const operating = useRef(false);
+  const scrollRef = useRef<NativeScrollView | null>(null);
 
   const compact = Boolean(layout?.compact);
   const c = theme.colors;
@@ -60,6 +72,19 @@ export function ChoiceCard({ agentId, item, theme, layout }: PluginTimelineItemP
   const allSelected = view.items.length > 0 && view.items.every(i => selected.has(i.id));
   const labelOf = (id: string) => view.items.find(i => i.id === id)?.label ?? id;
   const actionLabelOf = (id: string) => view.actions.find(a => a.id === id)?.label ?? id;
+
+  // 基于真实测量内容高度与滚动位置判定是否滚动及下沿提示（不按条数估算）。
+  const baseMaxHeight = compact ? MOBILE_LIST_MAX_HEIGHT : DESKTOP_LIST_MAX_HEIGHT;
+  const overflowGrace = compact ? MOBILE_OVERFLOW_GRACE : DESKTOP_OVERFLOW_GRACE;
+  const overflowAmount = contentHeight > 0 ? contentHeight - baseMaxHeight : 0;
+  const absorbOverflow = overflowAmount > 0 && overflowAmount < overflowGrace;
+  const needsScroll = overflowAmount >= overflowGrace;
+  const effectiveMaxHeight = absorbOverflow ? baseMaxHeight + overflowGrace : baseMaxHeight;
+  const effectiveViewport = viewportHeight > 0 ? viewportHeight : effectiveMaxHeight;
+  const hasMoreBelow =
+    needsScroll &&
+    contentHeight > effectiveViewport + SCROLL_BOTTOM_EPSILON &&
+    scrollY + effectiveViewport < contentHeight - SCROLL_BOTTOM_EPSILON;
 
   async function doSubmit(actionId: string, submitsSelections: boolean, ids?: string[], busyKey = actionId) {
     if (operating.current || !resolved) return;
@@ -96,13 +121,28 @@ export function ChoiceCard({ agentId, item, theme, layout }: PluginTimelineItemP
     setLockedWidths(prev => (prev[key] && prev[key] >= width ? prev : { ...prev, [key]: Math.ceil(width) }));
   }
 
+  function markTitleHeight(id: string, height: number) {
+    if (!(height > 0)) return;
+    const isWrapped = height > lineH * 1.4;
+    setWrappedIds(prev => (Boolean(prev[id]) === isWrapped ? prev : { ...prev, [id]: isWrapped }));
+  }
+
+  function scrollDownOnePage() {
+    const step = Math.max(1, effectiveViewport);
+    const maxY = Math.max(0, contentHeight - effectiveViewport);
+    const nextY = Math.min(maxY, scrollY + step);
+    scrollRef.current?.scrollTo({ y: nextY, animated: true });
+  }
+
   const row = (id: string, label: string, description?: string) => {
     const checked = selected.has(id);
-    const hasDesc = Boolean(description);
+    const isMultiLine = Boolean(description) || Boolean(wrappedIds[id]);
     const isHovered = !compact && interactive && !busy && hoveredRowId === id;
     const isFocused = interactive && !busy && focusedRowId === id;
-    const padV = hasDesc ? 5 : (compact ? 9 : 5);
-    const minH = hasDesc ? (compact ? 40 : undefined) : (compact ? 40 : 32);
+    // 多行条目（带说明或换行标题）上下内边距统一为手机 8 / 桌面 6（含 1px 边框即 padV 7/5），
+    // 单行条目保持手机 40 / 桌面 32（padV 9/5），保证相邻条目视觉间隔差 ≤4px。
+    const padV = isMultiLine ? (compact ? 7 : 5) : (compact ? 9 : 5);
+    const minH = isMultiLine ? (compact ? 40 : undefined) : (compact ? 40 : 32);
     const boxMarginTop = Math.max(0, Math.floor((lineH - 16) / 2));
 
     return (
@@ -149,7 +189,12 @@ export function ChoiceCard({ agentId, item, theme, layout }: PluginTimelineItemP
           {checked ? <Icon name="Check" size={12} color={c.accentForeground} /> : null}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{label}</Text>
+          <Text
+            onLayout={e => markTitleHeight(id, e.nativeEvent.layout.height)}
+            style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}
+          >
+            {label}
+          </Text>
           {description ? <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{description}</Text> : null}
         </View>
       </Pressable>
@@ -318,16 +363,74 @@ export function ChoiceCard({ agentId, item, theme, layout }: PluginTimelineItemP
         </>
       ) : (
         <>
-          <ScrollView
-            testID={`choice-scroll-${data.callId}`}
-            style={{ maxHeight: compact ? 300 : 304, marginHorizontal: -8, flexGrow: 0, flexShrink: 1, minHeight: 0 }}
-            contentContainerStyle={{ gap: 0 }}
-          >
-            {body}
-            {ungrouped.length > 0 ? (
-              <View style={{ paddingTop: 8 }}>{ungrouped.map(i => row(i.id, i.label, i.description))}</View>
+          <View style={{ flexShrink: 1, minHeight: 0 }}>
+            <ScrollView
+              ref={scrollRef}
+              testID={`choice-scroll-${data.callId}`}
+              scrollEventThrottle={16}
+              onContentSizeChange={(_w, h) => {
+                const next = Math.ceil(h);
+                setContentHeight(prev => (prev === next ? prev : next));
+              }}
+              onLayout={e => {
+                const next = Math.ceil(e.nativeEvent.layout.height);
+                setViewportHeight(prev => (prev === next ? prev : next));
+              }}
+              onScroll={e => {
+                const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+                setScrollY(contentOffset.y);
+                const ch = Math.ceil(contentSize.height);
+                const vh = Math.ceil(layoutMeasurement.height);
+                if (ch > 0) setContentHeight(prev => (prev === ch ? prev : ch));
+                if (vh > 0) setViewportHeight(prev => (prev === vh ? prev : vh));
+              }}
+              style={{ maxHeight: effectiveMaxHeight, marginHorizontal: -8, flexGrow: 0, flexShrink: 1, minHeight: 0 }}
+              contentContainerStyle={{ gap: 0 }}
+            >
+              {body}
+              {ungrouped.length > 0 ? (
+                <View style={{ paddingTop: 8 }}>{ungrouped.map(i => row(i.id, i.label, i.description))}</View>
+              ) : null}
+            </ScrollView>
+            {needsScroll ? (
+              <View
+                testID={`choice-more-slot-${data.callId}`}
+                style={{
+                  height: compact ? 41 : 25,
+                  borderTopWidth: 1,
+                  borderTopColor: hasMoreBelow ? c.border : "transparent",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  flexShrink: 0,
+                }}
+              >
+                {hasMoreBelow ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="下方还有内容"
+                    onPress={scrollDownOnePage}
+                    onHoverIn={() => setHoveredBtnId("__more_below__")}
+                    onHoverOut={() => setHoveredBtnId(cur => (cur === "__more_below__" ? null : cur))}
+                    onFocus={() => setFocusedBtnId("__more_below__")}
+                    onBlur={() => setFocusedBtnId(cur => (cur === "__more_below__" ? null : cur))}
+                    style={({ pressed }) => ({
+                      width: "100%",
+                      height: "100%",
+                      minHeight: compact ? 40 : 24,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      borderRadius: 4,
+                      borderWidth: 1,
+                      borderColor: focusedBtnId === "__more_below__" ? c.accent : "transparent",
+                      backgroundColor: (!compact && hoveredBtnId === "__more_below__") || pressed ? c.surface2 : "transparent",
+                    })}
+                  >
+                    <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>下方还有内容</Text>
+                  </Pressable>
+                ) : null}
+              </View>
             ) : null}
-          </ScrollView>
+          </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             {view.actions.map(a => {
               const submits = a.submitsSelections === true;

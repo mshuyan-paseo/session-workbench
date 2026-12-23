@@ -68,21 +68,30 @@ try {
     assert.ok(btns.length >= 3, `应含全选与动作按钮: ${JSON.stringify(btns)}`);
     for (const b of btns) assert.ok(b.h >= 40, `按钮「${b.label}」高度 ${b.h} 应 ≥40`);
   });
-  await check('原生: 滚动容器 flexShrink:1/minHeight:0/maxHeight:300（不塌陷）', async () => {
+  await check('原生: 滚动容器 flexShrink:1/minHeight:0/maxHeight:360（不塌陷，含下方还有内容提示）', async () => {
     await mountInput(makePlainChoicesInput(50));
+    await page.waitForTimeout(100);
     const sizing = await page.locator('[data-testid^="choice-scroll-"]').first().evaluate(el => {
       const cs = getComputedStyle(el);
       return { flexShrink: cs.flexShrink, minHeight: cs.minHeight, maxHeight: cs.maxHeight, sh: el.scrollHeight, ch: el.clientHeight };
     });
     assert.equal(sizing.flexShrink, '1');
     assert.equal(sizing.minHeight, '0px');
-    assert.equal(sizing.maxHeight, '300px');
+    assert.equal(sizing.maxHeight, '360px');
     assert.ok(sizing.sh > sizing.ch, `长列表应可滚 sh=${sizing.sh} ch=${sizing.ch}`);
+    const moreBtn = page.getByRole('button', { name: '下方还有内容', exact: true });
+    assert.ok(await moreBtn.isVisible(), '长列表应显示「下方还有内容」');
+    assert.ok((await moreBtn.boundingBox()).height >= 40, '原生「下方还有内容」触控高度应 ≥40pt');
   });
-  await check('原生: 长列表滚到底末条可见', async () => {
+  await check('原生: 长列表滚到底末条可见且提示消失按钮不跳动', async () => {
+    const btnYBefore = (await page.getByRole('button', { name: '发送所选', exact: true }).boundingBox()).y;
     const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
-    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll')); });
+    await page.waitForTimeout(100);
     assert.ok(await page.getByRole('checkbox', { name: '工作进展事项 50', exact: true }).isVisible());
+    assert.equal(await page.getByText('下方还有内容', { exact: true }).count(), 0);
+    const btnYAfter = (await page.getByRole('button', { name: '发送所选', exact: true }).boundingBox()).y;
+    assert.ok(Math.abs(btnYAfter - btnYBefore) <= 0.5, `按钮位置不应跳动: ${btnYBefore} -> ${btnYAfter}`);
     await page.screenshot({ path: join(evidenceDir, 'native-01-long-list-bottom.png'), fullPage: true });
   });
   await check('原生: 窄屏卡片不溢出且提交摘要完整', async () => {
