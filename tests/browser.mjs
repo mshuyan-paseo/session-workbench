@@ -914,7 +914,7 @@ try {
       });
       window.fixture.setAgentStatus('a1', 'error');
     }, { shortGoal: SHORT_GOAL, target });
-    const goalPill = page.locator('[data-testid="message-input-root"]').getByRole('button', { name: '会话目标', exact: true });
+    const goalPill = page.locator('main[data-host-panel="s1"] [data-testid="message-input-root"]').getByRole('button', { name: '会话目标', exact: true });
     await goalPill.waitFor({ state: 'visible' });
     for (const [width, height, tag] of [[1200, 900, 'desktop'], [390, 800, 'mobile390']]) {
       await page.setViewportSize({ width, height });
