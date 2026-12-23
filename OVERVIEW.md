@@ -103,7 +103,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.5.1（2026-12-24）
 
 - **派单 196（R196，分支 `feat/r50-goal-pill-waiting-user-fix`，基于 `v0.5.0` `aedc2ab7`，插件版本保持 0.5.0 / SDK 0.22.4，待验收后随 v0.5.1 发版）**：根治家-pc 真机实测暴露的两处前端缺陷——①目标胶囊前端漏传待确认卡片状态导致服务端已 `waiting_user` 而底栏仍显示「续跑中」：`GoalLiveStore` 观察全量快照 metadata、`useGoalRuntime` 兼容 `useAgent` 与 store 两端 metadata 并优选最新有效文档，经唯一权威 `summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], now)` 传入 `pendingChoicesCount`/`pendingChoicesEarliestExpiresAt`；idle 无子会话且有待确认卡时目标胶囊显示「等待你确认」（绝非「续跑中」），running/waitingOn>0 仍显示运行中/等待子会话，提交/撤回/归档/过期后恢复续跑流转，`recheckAt` 到点自动重算不卡死；②单选模式 `Pressable` 同步 `accessibilityState={{ selected: checked, checked }}`，真实浏览器 `aria-selected="true"` 与 `aria-checked="true"` 同步，复选保持仅 `checked`。先红后绿：旧 `v0.5.0` 上新增 2 条 live-runtime 单测全红、6 条 ui-structure 真实组件结构测试全红、choices-r50-browser 在新增 aria-selected 检查失败（前 10 条既有 PASS）、browser 真实无头 E2E 在新增目标胶囊检查失败（前 70 条既有 PASS）（红基线 `artifacts/self-check-133/fix-196/red-196.log`，不入 Git）；修复后全套门禁与真实无头浏览器回归见 `fix-196/gates-196.log`（不入 Git）。
 
