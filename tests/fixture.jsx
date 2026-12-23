@@ -82,10 +82,14 @@ function WorkbenchHost() {
   const [reqOpen, setReqOpen] = useState(true);
   controls.reopenGoalPanel = () => setGoalOpen(true);
   controls.reopenRequirementPanel = () => setReqOpen(true);
+  // 派单 169（R66）：真实无头浏览器 390 宽检查——窄视口按宿主移动端 compact 布局挂载并贴边，
+  // 桌面（1200 宽）仍保持原 400 宽 AnchoredSurface 与既有几何断言。
+  const narrow = typeof window !== 'undefined' && window.innerWidth <= 500;
+  const workbenchLayout = narrow ? { compact: true, platform: 'web' } : layout;
   return <HostContext.Provider value="s1">
-    <div data-workbench-host="true" style={{ position: 'fixed', right: 20, top: 20, display: 'flex', flexDirection: 'column', gap: 16, zIndex: 100 }}>
-      {goalOpen && <AnchoredSurface testID="goal-shell"><GoalPanel agentId="a1" theme={theme} layout={layout} close={() => setGoalOpen(false)} store={null} /></AnchoredSurface>}
-      {reqOpen && <AnchoredSurface testID="requirement-shell"><RequirementPanel agentId="a1" theme={theme} layout={layout} close={() => setReqOpen(false)} seed={null} /></AnchoredSurface>}
+    <div data-workbench-host="true" style={{ position: 'fixed', right: narrow ? 0 : 20, left: narrow ? 0 : undefined, top: 20, display: 'flex', flexDirection: 'column', gap: 16, zIndex: 100 }}>
+      {goalOpen && <AnchoredSurface testID="goal-shell"><GoalPanel agentId="a1" theme={theme} layout={workbenchLayout} close={() => setGoalOpen(false)} store={null} /></AnchoredSurface>}
+      {reqOpen && <AnchoredSurface testID="requirement-shell"><RequirementPanel agentId="a1" theme={theme} layout={workbenchLayout} close={() => setReqOpen(false)} seed={null} /></AnchoredSurface>}
     </div>
   </HostContext.Provider>;
 }

@@ -1,10 +1,43 @@
-import type { RequirementBriefItem, RequirementControlInput, RequirementItem, RequirementStatus, RequirementSummary, RequirementView } from "../../shared/contracts.ts";
+import type {
+  RequirementBlockedBy,
+  RequirementBriefItem,
+  RequirementControlInput,
+  RequirementItem,
+  RequirementSize,
+  RequirementStatus,
+  RequirementSummary,
+  RequirementView,
+} from "../../shared/contracts.ts";
 import { newRequirementSessionDoc, type RequirementSessionDoc } from "../../shared/contracts.ts";
-import { computeRequirementNudges, HIDDEN_VIEW, openRequirementIds, requirementViewOf, summarizeRequirements, toRequirementBriefItem } from "../../shared/requirements.ts";
+import {
+  AUTO_UNBLOCK_NOTE_PREFIX,
+  AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX,
+  computeRequirementNudges,
+  HIDDEN_VIEW,
+  isClosedRequirement,
+  isMergedRequirement,
+  isOpenRequirement,
+  nextRequirement,
+  openRequirementIds,
+  requirementSizeOf,
+  requirementViewOf,
+  sortRequirements,
+  summarizeRequirements,
+  toRequirementBriefItem,
+  type RequirementNext,
+} from "../../shared/requirements.ts";
 import { RequirementStore } from "./store.ts";
 
 /** 单会话有效/历史总条数上限（含已取消）；编号永不复用，取消不删除。 */
 export const MAX_ITEMS_PER_SESSION = 200;
+
+const VALID_SIZES: ReadonlySet<string> = new Set(["small", "medium", "large"]);
+const VALID_STATUSES: ReadonlySet<string> = new Set(["pending", "in_progress", "waiting", "done", "cancelled"]);
+const REMINDER_IDS_LIMIT = 8;
+/** 派单169 追加一：area/batch 短文本上限。 */
+export const MAX_AREA_LENGTH = 80;
+export const MAX_BATCH_LENGTH = 80;
+const SAME_AREA_LIMIT = 5;
 
 export interface UpsertEntry {
   id?: string;
@@ -18,24 +51,182 @@ export interface UpsertEntry {
    * 非空 → trim 后覆写。
    */
   doneWhen?: string;
+  /** 派单 169（R66）：剩余工作量 small/medium/large（未传保留；新增可省略，排序按 medium）。 */
+  size?: RequirementSize;
+  /** 派单 169（R66）：还差什么（一句话 ≤120 字）；传空串/纯空白清除，未传保留。 */
+  remaining?: string;
+  /** 派单 169（R66）：在等的需求及代码依据；[] 清空，未传保留（被等需求关闭时程序自动移除对应项）。 */
+  blockedBy?: RequirementBlockedBy[];
+  /** 派单 169（R66）：只在用户明确要求优先时置 true，必须带 userPriorityReason；false 取消优先并清除理由。 */
+  userPriority?: boolean;
+  /** 派单 169（R66）：用户要求优先的原话要点（≤300 字）。 */
+  userPriorityReason?: string;
+  /** 派单 169 追加一：所属插件/模块（短文本 ≤80，比较忽略大小写与首尾空格）；空串/纯空白清除。 */
+  area?: string;
+  /** 派单 169 追加一：批次名（短文本 ≤80，同批表示同一次发版）；空串/纯空白清除。绝不参与剩余工作量排序。 */
+  batch?: string;
+  /**
+   * 派单 169 追加一：把本条并入目标编号（被并入项原文/判据/历史由程序保留，存储层 status 写 cancelled）。
+   * 仅清空操作（""/纯空白/null）用于拆回：恢复并入前原状态并保留原内容；其余读写见服务校验。
+   */
+  mergedInto?: string | null;
+}
+
+/** 同 area 提示条目（派单169 追加一）：编号、标题、大小、还差什么、batch（无则 null）；最多 5 条。 */
+export interface RequirementAreaPeer {
+  id: string;
+  title: string;
+  size: RequirementSize;
+  remaining: string;
+  batch: string | null;
 }
 
 export interface RequirementListResult {
   ok: true;
   summary: RequirementSummary;
+  /** 未关闭编号，按新执行顺序（sortRequirements 唯一实现）。 */
   openIds: string[];
+  /** 下一个该关闭：排序第一的已开始项；没有则第一可推进项；没有可推进项为 null。 */
+  next: RequirementNext | null;
   /** 默认精简（RequirementBriefItem[]，不含 detail）；includeDetail:true 时为完整条目。 */
   items: Array<RequirementBriefItem | RequirementItem>;
-  /** 确定性提醒（派单 77 R24）：始终返回，无提醒为空数组。 */
+  /** 确定性提醒（最多 3 条）：顺序不合理、依赖已解除可以开工、doneWhen 缺失；无提醒为空数组。 */
   nudges: string[];
 }
 
 export interface RequirementUpsertResult extends RequirementListResult {
   createdIds: string[];
+  /** 本次事务实际被写入的既有条目：显式更新 + 因被等需求关闭而自动解除依赖的等待者。 */
   updatedIds: string[];
+  /**
+   * 派单169 追加一：仅当本批新增需求或首次填写 area 且存在同 area（忽略大小写/首尾空格）未完成需求时返回，
+   * 最多 5 条；没有同类时整个字段不出现，也不产生额外 nudges。
+   */
+  sameArea?: RequirementAreaPeer[];
 }
 
 export type ListStatusFilter = "all" | "open" | RequirementStatus;
+
+type ClosedStatus = "done" | "cancelled";
+
+interface RemovedDependency {
+  id: string;
+  status: ClosedStatus;
+}
+
+const CLOSED_STATUS_LABEL: Record<ClosedStatus, string> = { done: "已完成", cancelled: "已取消" };
+
+function statusLabel(status: RequirementStatus): string {
+  if (status === "done") return "已完成";
+  if (status === "cancelled") return "已取消";
+  if (status === "waiting") return "待确认";
+  if (status === "in_progress") return "进行中";
+  return "待办";
+}
+
+function validationFailure(doc: RequirementSessionDoc, errors: readonly string[]): Error {
+  const validIds = doc.items.map(item => item.id);
+  return new Error(`需求批量校验失败，整批未写入：${errors.join("；")}。当前有效编号：${validIds.length ? validIds.join(", ") : "（无）"}`);
+}
+
+/** 深拷贝一条需求（保留未知字段；blockedBy 逐项复制，避免校验/自动解除时改到入参或旧文档）。 */
+function cloneItem(item: RequirementItem): RequirementItem {
+  const copy: RequirementItem = { ...item };
+  if (item.blockedBy !== undefined) copy.blockedBy = item.blockedBy.map(entry => ({ ...entry }));
+  return copy;
+}
+
+/** 显式传入的 blockedBy：trim、去重（同 id 只保留首项）。证据必填/长度已由校验阶段拒绝。 */
+function normalizeBlockedByInput(entries: readonly RequirementBlockedBy[]): RequirementBlockedBy[] {
+  const seen = new Set<string>();
+  const normalized: RequirementBlockedBy[] = [];
+  for (const entry of entries) {
+    const id = entry.id.trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    normalized.push({ id, evidence: entry.evidence.trim() });
+  }
+  return normalized;
+}
+
+/** area/batch 规范化存储：trim；空串返回 undefined（清除字段）。比较 area 时再忽略大小写。 */
+function normalizedShortText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** area 比较键：忽略大小写和首尾空格（存储已 trim，这里仍防御旧数据）。 */
+export function requirementAreaKey(value: string | undefined | null): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+/** 被并入项除 id/mergedInto 外一律不可在 upsert 中携带的字段（保留原文与历史）。 */
+const MERGED_LOCKED_FIELDS = [
+  "title", "detail", "status", "changeNote", "doneWhen", "size", "remaining", "blockedBy",
+  "userPriority", "userPriorityReason", "area", "batch",
+] as const;
+
+function hasOtherFieldsBesidesMerge(entry: UpsertEntry): boolean {
+  return MERGED_LOCKED_FIELDS.some(field => entry[field] !== undefined);
+}
+
+/** 依赖改指/移除的 latestNote 历史记录（派单169 追加一）。 */
+function buildMergeRedirectNote(input: {
+  redirected: ReadonlyArray<{ from: string; to: string }>;
+  removedSelf: readonly string[];
+}): string {
+  const parts: string[] = [];
+  if (input.redirected.length > 0) {
+    const detail = [...new Set(input.redirected.map(entry => `${entry.from}已并入${entry.to}，等待改指${entry.to}`))].join("；");
+    parts.push(`依赖改指：${detail}。`);
+  }
+  if (input.removedSelf.length > 0) {
+    parts.push(`依赖移除：等待的${[...new Set(input.removedSelf)].join("、")}已并入自身，对应 blockedBy 自动移除。`);
+  }
+  return limitedNote(parts.join(""));
+}
+
+function compactIds(ids: readonly string[]): string {
+  if (ids.length <= REMINDER_IDS_LIMIT) return ids.join("、");
+  return `${ids.slice(0, REMINDER_IDS_LIMIT).join("、")} 等 ${ids.length} 项`;
+}
+
+function limitedNote(text: string, max = 300): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * 自动解除依赖时写入 latestNote（需求账本历史）的一条记录。
+ * 全部解除且等待者仍可推进（pending/in_progress）时以 AUTO_UNBLOCK_NOTE_PREFIX 开头并写明“现在可以开工”，
+ * 供 requirement_list 持续提醒；部分解除用 PARTIAL 前缀并列出仍等待的编号。
+ */
+function buildAutoUnblockNote(input: {
+  waiterStatus: RequirementStatus;
+  removed: readonly RemovedDependency[];
+  remainingIds: readonly string[];
+}): string {
+  const removedText = input.removed.length <= REMINDER_IDS_LIMIT
+    ? input.removed.map(entry => `${entry.id}（${CLOSED_STATUS_LABEL[entry.status]}）`).join("、")
+    : `${input.removed.slice(0, REMINDER_IDS_LIMIT).map(entry => `${entry.id}（${CLOSED_STATUS_LABEL[entry.status]}）`).join("、")} 等 ${input.removed.length} 项`;
+  const fully = input.remainingIds.length === 0;
+  if (!fully) {
+    return limitedNote(`${AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX}${removedText}已关闭，已自动移除对应 blockedBy，仍等待 ${compactIds(input.remainingIds)}。`);
+  }
+  const canStart = input.waiterStatus === "pending" || input.waiterStatus === "in_progress";
+  return limitedNote(`${AUTO_UNBLOCK_NOTE_PREFIX}${removedText}已关闭，已自动移除 blockedBy。${canStart ? "现在可以开工。" : ""}`);
+}
+
+/** 同一批次既显式写了 changeNote 又触发自动解除：历史以自动解除记录开头，并保留本次说明（总长 ≤300）。 */
+function combineAutoNote(autoNote: string, explicitNote: string | undefined): string {
+  if (explicitNote === undefined || explicitNote.trim() === "") return limitedNote(autoNote);
+  const separator = " 本次说明：";
+  const room = 300 - autoNote.length - separator.length;
+  if (room <= 0) return limitedNote(autoNote);
+  if (explicitNote.length <= room) return `${autoNote}${separator}${explicitNote}`;
+  if (room <= 1) return limitedNote(autoNote);
+  return `${autoNote}${separator}${explicitNote.slice(0, room - 1)}…`;
+}
 
 /**
  * 会话级需求服务：官方 agent.metadata 串行事务。
@@ -49,6 +240,10 @@ export type ListStatusFilter = "all" | "open" | RequirementStatus;
  * 整批校验一次写入，任一条非法整批拒绝；损坏 fail-closed 明确报错。
  * 数据随代理存亡：代理被删除时其需求数据一并消失（修复旧文件账本永不清理已删除会话的泄漏），
  * 不再有 30 天保留期定时器。
+ *
+ * 派单 169（R66）：新增剩余工作量/依赖/用户指定优先字段与校验；被等需求 done/cancelled 后
+ * 自动从等待者移除对应 blockedBy 并在 latestNote 记一条历史，不擅自改等待者 status；
+ * upsert 只回本次实际改动条目 + summary/openIds/next/必要提醒（≤3）。
  */
 export class RequirementService {
   private disposed = false;
@@ -84,14 +279,40 @@ export class RequirementService {
    * 清理已完成（done）与已取消（cancelled）条目：完整保留全部未完成条目，
    * nextSeq 绝不重置（编号永不复用）。清理到 0 条时视图自动隐藏，客户端 useAgent
    * 经宿主广播同步收起 PC/移动端胶囊。空会话、已归档或无可清理条目时幂等安全，不做冗余写入。
+   * 派单 169（R66）：若仍有未完成条目在等待被清理的已关闭条目（旧脏数据），同步自动移除并记历史。
    */
   clearClosed(agentId: string): Promise<RequirementView> {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readSessionLocked(agentId);
       if (!doc || doc.archivedAt !== null || doc.items.length === 0) return HIDDEN_VIEW;
-      const remaining = doc.items.filter(item => item.status === "pending" || item.status === "in_progress" || item.status === "waiting");
+      // 派单169 追加一：已并入项虽在存储层为 cancelled，但它是目标的原文/判据/历史可查来源——clear_closed 保留，不清入垃圾。
+      const remaining = doc.items.filter(item => isOpenRequirement(item) || isMergedRequirement(item));
       if (remaining.length === doc.items.length) return requirementViewOf(doc);
-      const next: RequirementSessionDoc = { ...doc, items: remaining, updatedAt: Date.now() };
+      const removedClosed = new Map(doc.items.filter(item => isClosedRequirement(item) && !isMergedRequirement(item)).map(item => [item.id, item]));
+      const now = Date.now();
+      const items = remaining.map(item => {
+        if (isMergedRequirement(item)) return { ...item }; // 保留被并入项原样（含原文/历史/依赖字段），不改写其历史
+        if (!item.blockedBy?.length) return { ...item };
+        const removed: RemovedDependency[] = [];
+        const kept: RequirementBlockedBy[] = [];
+        for (const entry of item.blockedBy) {
+          const target = removedClosed.get(entry.id);
+          if (target && (target.status === "done" || target.status === "cancelled")) {
+            removed.push({ id: target.id, status: target.status });
+          } else {
+            kept.push({ ...entry });
+          }
+        }
+        if (removed.length === 0) return { ...item };
+        const updated: RequirementItem = { ...item };
+        if (kept.length > 0) updated.blockedBy = kept;
+        else delete updated.blockedBy;
+        updated.latestNote = buildAutoUnblockNote({ waiterStatus: item.status, removed, remainingIds: kept.map(entry => entry.id) });
+        updated.revision = item.revision + 1;
+        updated.updatedAt = now;
+        return updated;
+      });
+      const next: RequirementSessionDoc = { ...doc, items, updatedAt: now };
       await this.store.writeSessionLocked(agentId, next);
       return requirementViewOf(next);
     });
@@ -100,8 +321,9 @@ export class RequirementService {
   /**
    * 面板手动关单（set_status）：在串行事务内新鲜读 metadata，仅允许把条目置为 done/cancelled。
    * 无文档或已归档、找不到 itemId 时抛明确中文错误；已是目标状态则幂等返回当前视图，
-   * 不做冗余写入；否则置状态、写固定 latestNote、revision +1、更新条目与文档 updatedAt，
-   * 写入成功后宿主原生广播全端（与 upsert 的「写后广播」对称）。
+   * 不做冗余写入；否则置状态、写固定 latestNote、revision +1、更新条目与文档 updatedAt。
+   * 派单 169（R66）：关闭后自动从其他需求的 blockedBy 移除对它的等待，等待者 revision +1、
+   * latestNote 记一条自动解除历史，绝不擅自改等待者状态。
    */
   setStatus(agentId: string, itemId: string, status: "done" | "cancelled"): Promise<RequirementView> {
     return this.store.transaction(agentId, async () => {
@@ -114,17 +336,35 @@ export class RequirementService {
         const validIds = doc.items.map(item => item.id);
         throw new Error(`需求编号 ${itemId} 不存在，无法修改状态。当前有效编号：${validIds.length ? validIds.join(", ") : "（无）"}`);
       }
+      if (isMergedRequirement(target)) {
+        throw new Error(`需求 ${itemId} 已并入 ${target.mergedInto}，不可直接修改；如需改动请先拆回（清空 mergedInto 恢复原状态）`);
+      }
       if (target.status === status) return requirementViewOf(doc);
       const now = Date.now();
-      const items = doc.items.map(item => item.id === itemId
-        ? {
+      const items = doc.items.map(item => {
+        if (item.id === itemId) {
+          return {
             ...item,
             status,
             latestNote: status === "done" ? "用户手动标记完成" : "用户手动取消",
             revision: item.revision + 1,
             updatedAt: now,
-          }
-        : { ...item });
+          };
+        }
+        // 已并入项保留原文/历史/依赖原样，不因其他需求关闭而改写其历史。
+        if (isMergedRequirement(item)) return { ...item };
+        if (!item.blockedBy?.length) return { ...item };
+        const removed = item.blockedBy.filter(entry => entry.id === itemId).map(() => ({ id: itemId, status }));
+        if (removed.length === 0) return { ...item };
+        const kept = item.blockedBy.filter(entry => entry.id !== itemId).map(entry => ({ ...entry }));
+        const updated: RequirementItem = { ...item };
+        if (kept.length > 0) updated.blockedBy = kept;
+        else delete updated.blockedBy;
+        updated.latestNote = buildAutoUnblockNote({ waiterStatus: item.status, removed, remainingIds: kept.map(entry => entry.id) });
+        updated.revision = item.revision + 1;
+        updated.updatedAt = now;
+        return updated;
+      });
       const next: RequirementSessionDoc = { ...doc, items, updatedAt: now };
       await this.store.writeSessionLocked(agentId, next);
       return requirementViewOf(next);
@@ -132,9 +372,9 @@ export class RequirementService {
   }
 
   /**
-   * requirement_list 的服务端实现：summary/openIds/nudges 始终基于全量清单，items 按状态筛选。
-   * 派单 77（R24）：默认精简回显（不含 detail）；includeDetail:true 返回原文；
-   * ids 精确筛选指定编号（与状态筛选可叠加，保持清单顺序）；始终返回 nudges。
+   * requirement_list 的服务端实现：summary/openIds/next/nudges 始终基于全量清单，
+   * items 按状态/编号筛选后仍按新执行顺序输出（派单 169 R66）。
+   * 默认精简回显（不含 detail）；includeDetail:true 返回原文；ids 精确筛选指定编号。
    */
   async list(
     agentId: string,
@@ -143,9 +383,10 @@ export class RequirementService {
   ): Promise<RequirementListResult> {
     const doc = await this.store.readSession(agentId);
     const items = doc?.items ?? [];
-    let filtered = status === "all" ? items
-      : status === "open" ? items.filter(item => item.status === "pending" || item.status === "in_progress" || item.status === "waiting")
-      : items.filter(item => item.status === status);
+    const ordered = sortRequirements(items);
+    let filtered = status === "all" ? ordered
+      : status === "open" ? ordered.filter(isOpenRequirement)
+      : ordered.filter(item => item.status === status);
     if (options.ids !== undefined) {
       const wanted = new Set(options.ids);
       filtered = filtered.filter(item => wanted.has(item.id));
@@ -154,6 +395,7 @@ export class RequirementService {
       ok: true,
       summary: summarizeRequirements(items),
       openIds: openRequirementIds(items),
+      next: nextRequirement(items),
       items: options.includeDetail === true ? filtered.map(item => ({ ...item })) : filtered.map(toRequirementBriefItem),
       nudges: computeRequirementNudges(items),
     };
@@ -162,6 +404,11 @@ export class RequirementService {
   /**
    * requirement_upsert 的事务实现：先整批校验、再一次写入 metadata。
    * 任一条非法则整批拒绝，不产生半残状态；未知 id 明确报错并列出有效编号，绝不静默当新增。
+   *
+   * 派单 169（R66）：
+   *   - 新字段校验（evidence 必填、引用不存在/已关闭/自身拒绝、循环等待拒绝）全部按整批应用后的结果判断；
+   *   - 被等需求在本批变为 done/cancelled 时，未显式重写 blockedBy 的等待者自动移除对应引用并记历史；
+   *   - 只返回本次实际改动条目（创建/显式更新/自动解除的等待者）、summary、openIds、next 与必要提醒。
    */
   upsert(agentId: string, entries: readonly UpsertEntry[]): Promise<RequirementUpsertResult> {
     return this.store.transaction(agentId, async () => {
@@ -170,6 +417,9 @@ export class RequirementService {
       const errors: string[] = [];
       const seen = new Set<string>();
       let creates = 0;
+      let plannedSeq = doc.nextSeq;
+      const assignedIds = new Map<number, string>();
+
       entries.forEach((entry, index) => {
         const label = `第 ${index + 1} 条`;
         if (entry.id !== undefined) {
@@ -179,28 +429,120 @@ export class RequirementService {
           if (entry.title !== undefined && !entry.title.trim()) errors.push(`${label}：title 不能为空`);
         } else {
           creates += 1;
+          assignedIds.set(index, `R${plannedSeq++}`);
           if (!entry.title || !entry.title.trim()) errors.push(`${label}：新增需求必须提供非空 title`);
         }
-        if (entry.doneWhen !== undefined && entry.doneWhen.length > 300) errors.push(`${label}：doneWhen 不能超过 300 字`);
+        if (entry.doneWhen !== undefined && (typeof entry.doneWhen !== "string" || entry.doneWhen.length > 300)) {
+          errors.push(`${label}：doneWhen 不能超过 300 字`);
+        }
+        if (entry.size !== undefined && !VALID_SIZES.has(entry.size)) {
+          errors.push(`${label}：size 只能是 small、medium 或 large`);
+        }
+        if (entry.remaining !== undefined) {
+          if (typeof entry.remaining !== "string") errors.push(`${label}：remaining 必须是一句话文本`);
+          else if (entry.remaining.trim().length > 120) errors.push(`${label}：remaining 不能超过 120 字`);
+        }
+        if (entry.blockedBy !== undefined) {
+          if (!Array.isArray(entry.blockedBy)) {
+            errors.push(`${label}：blockedBy 必须是 [{id,evidence}] 数组`);
+          } else {
+            const localSeen = new Set<string>();
+            entry.blockedBy.forEach((raw, depIndex) => {
+              const dlabel = `blockedBy 第 ${depIndex + 1} 项`;
+              const dep = raw as Partial<RequirementBlockedBy> | null | undefined;
+              const depId = typeof dep?.id === "string" ? dep.id.trim() : "";
+              const evidence = typeof dep?.evidence === "string" ? dep.evidence.trim() : "";
+              if (!depId) errors.push(`${label}：${dlabel}缺少需求编号 id`);
+              else if (depId.length > 32) errors.push(`${label}：${dlabel}的编号不能超过 32 字`);
+              if (!evidence) {
+                errors.push(`${label}：blockedBy 引用 ${depId || "（无编号）"} 缺少依据 evidence（必填：写具体代码位置、接口或“改同一处代码：<文件>”）`);
+              } else if (evidence.length > 200) {
+                errors.push(`${label}：blockedBy 引用 ${depId || "（无编号）"} 的 evidence 不能超过 200 字`);
+              }
+              if (depId) {
+                if (localSeen.has(depId)) errors.push(`${label}：blockedBy 重复引用 ${depId}`);
+                localSeen.add(depId);
+              }
+            });
+          }
+        }
+        if (entry.userPriority !== undefined && typeof entry.userPriority !== "boolean") {
+          errors.push(`${label}：userPriority 必须是布尔值`);
+        }
+        if (entry.userPriorityReason !== undefined) {
+          if (typeof entry.userPriorityReason !== "string") errors.push(`${label}：userPriorityReason 必须是文本`);
+          else if (entry.userPriorityReason.trim().length > 300) errors.push(`${label}：userPriorityReason 不能超过 300 字`);
+        }
+        const existing = entry.id !== undefined ? byId.get(entry.id) : undefined;
+        const finalPriority = entry.userPriority !== undefined ? entry.userPriority : existing?.userPriority === true;
+        if (finalPriority === true) {
+          const effectiveReason = entry.userPriorityReason !== undefined
+            ? (typeof entry.userPriorityReason === "string" ? entry.userPriorityReason.trim() : "")
+            : (existing?.userPriorityReason ?? "").trim();
+          if (!effectiveReason) errors.push(`${label}：设置 userPriority:true 必须同时提供 userPriorityReason（用户明确要求优先的原话要点）`);
+        } else if (entry.userPriorityReason !== undefined) {
+          errors.push(`${label}：userPriorityReason 只能与 userPriority:true 一起使用（未要求优先时请勿填写）`);
+        }
+        // 派单169 追加一：area/batch 短文本与 mergedInto 基本校验（合并目标/成环/目标 detail 在整批结果上校验）。
+        if (entry.area !== undefined) {
+          if (typeof entry.area !== "string") errors.push(`${label}：area 必须是短文本`);
+          else if (entry.area.trim().length > MAX_AREA_LENGTH) errors.push(`${label}：area 不能超过 ${MAX_AREA_LENGTH} 字`);
+        }
+        if (entry.batch !== undefined) {
+          if (typeof entry.batch !== "string") errors.push(`${label}：batch 必须是短文本`);
+          else if (entry.batch.trim().length > MAX_BATCH_LENGTH) errors.push(`${label}：batch 不能超过 ${MAX_BATCH_LENGTH} 字`);
+        }
+        if (entry.mergedInto !== undefined && entry.mergedInto !== null) {
+          if (typeof entry.mergedInto !== "string") errors.push(`${label}：mergedInto 必须是目标需求编号文本`);
+          else if (entry.mergedInto.trim().length > 32) errors.push(`${label}：mergedInto 不能超过 32 字`);
+        }
+        const mergeClear = entry.mergedInto === null || (typeof entry.mergedInto === "string" && entry.mergedInto.trim() === "");
+        const mergeSet = typeof entry.mergedInto === "string" && entry.mergedInto.trim().length > 0;
+        if (entry.id === undefined) {
+          if (mergeSet) errors.push(`${label}：新增需求不能直接设置 mergedInto，请先创建再合并`);
+        } else if (existing) {
+          if (isMergedRequirement(existing)) {
+            if (!mergeClear) {
+              errors.push(`${label}：需求 ${existing.id} 已并入 ${existing.mergedInto}，不可再直接修改内容或重复并入；如需改动请先拆回（清空 mergedInto）`);
+            } else if (hasOtherFieldsBesidesMerge(entry)) {
+              errors.push(`${label}：需求 ${existing.id} 拆回时只能清空 mergedInto，不能同时改写原内容`);
+            }
+          } else if (mergeSet && hasOtherFieldsBesidesMerge(entry)) {
+            errors.push(`${label}：合并 ${existing.id} → ${entry.mergedInto!.trim()} 时不能同时改写被并入项的其他字段（须保留原文与历史）`);
+          }
+        }
       });
       if (doc.items.length + creates > MAX_ITEMS_PER_SESSION) {
         errors.push(`单会话需求总条数不能超过 ${MAX_ITEMS_PER_SESSION}（含已取消历史），当前已有 ${doc.items.length} 条、本批新增 ${creates} 条`);
       }
-      if (errors.length) {
-        const validIds = doc.items.map(item => item.id);
-        throw new Error(`需求批量校验失败，整批未写入：${errors.join("；")}。当前有效编号：${validIds.length ? validIds.join(", ") : "（无）"}`);
-      }
+      if (errors.length) throw validationFailure(doc, errors);
 
       const now = Date.now();
-      const items = doc.items.map(item => ({ ...item }));
+      const items = doc.items.map(cloneItem);
+      const finalById = new Map(items.map(item => [item.id, item]));
       let nextSeq = doc.nextSeq;
       const createdIds: string[] = [], updatedIds: string[] = [];
-      for (const entry of entries) {
+      const explicitUpdatedIds = new Set<string>();
+      const explicitChangeNoteIds = new Set<string>();
+      const explicitBlockedIds = new Set<string>();
+      const markedInProgressIds = new Set<string>();
+      const batchEntryByFinalId = new Map<string, UpsertEntry>();
+      const requestedMerges = new Map<string, { target: string; label: string }>();
+      const areaTriggerIds = new Set<string>();
+
+      entries.forEach((entry, index) => {
         // doneWhen 清空语义：""/纯空白 → 删除字段；非空 → trim 覆写；未传 → 不动。
         const doneWhen = entry.doneWhen === undefined ? undefined : entry.doneWhen.trim();
+        const finalId = entry.id ?? assignedIds.get(index)!;
+        batchEntryByFinalId.set(finalId, entry);
         if (entry.id === undefined) {
-          const id = `R${nextSeq++}`;
-          items.push({
+          const id = assignedIds.get(index) ?? `R${nextSeq}`;
+          nextSeq = Math.max(nextSeq, Number(/^R(\d+)$/.exec(id)?.[1] ?? 0) + 1);
+          const remaining = entry.remaining === undefined ? undefined : entry.remaining.trim();
+          const blocked = entry.blockedBy === undefined ? [] : normalizeBlockedByInput(entry.blockedBy);
+          const area = normalizedShortText(entry.area);
+          const batch = normalizedShortText(entry.batch);
+          const created: RequirementItem = {
             id,
             title: entry.title!.trim(),
             detail: entry.detail ?? "",
@@ -208,12 +550,52 @@ export class RequirementService {
             revision: 1,
             ...(entry.changeNote !== undefined ? { latestNote: entry.changeNote } : {}),
             ...(doneWhen ? { doneWhen } : {}),
+            ...(entry.size !== undefined ? { size: entry.size } : {}),
+            ...(remaining ? { remaining } : {}),
+            ...(blocked.length ? { blockedBy: blocked } : {}),
+            ...(entry.userPriority !== undefined ? { userPriority: entry.userPriority } : {}),
+            ...(entry.userPriority === true && entry.userPriorityReason !== undefined ? { userPriorityReason: entry.userPriorityReason.trim() } : {}),
+            ...(area ? { area } : {}),
+            ...(batch ? { batch } : {}),
             createdAt: now,
             updatedAt: now,
-          });
+          };
+          items.push(created);
+          finalById.set(id, created);
           createdIds.push(id);
+          if (entry.changeNote !== undefined) explicitChangeNoteIds.add(id);
+          if (entry.blockedBy !== undefined) explicitBlockedIds.add(id);
+          if (entry.status === "in_progress") markedInProgressIds.add(id);
+          if (area) areaTriggerIds.add(id);
         } else {
-          const target = items.find(item => item.id === entry.id)!;
+          const original = byId.get(entry.id)!;
+          const target = finalById.get(entry.id)!;
+          // 派单169 追加一：已被并入项唯一允许的操作是清空 mergedInto 拆回（基本校验已确保未夹带其他字段）。
+          if (isMergedRequirement(original)) {
+            const saved = original.mergedFromStatus;
+            const restored: RequirementStatus = saved !== undefined && VALID_STATUSES.has(saved) ? saved : "pending";
+            target.status = restored;
+            delete target.mergedInto;
+            delete target.mergedFromStatus;
+            target.revision += 1;
+            target.updatedAt = now;
+            updatedIds.push(target.id);
+            explicitUpdatedIds.add(target.id);
+            return;
+          }
+          // 合并：被并入项只改存储层状态/并入指针与内部恢复位；原文 detail、doneWhen、历史 latestNote 原样保留。
+          const mergeTarget = typeof entry.mergedInto === "string" && entry.mergedInto.trim() !== "" ? entry.mergedInto.trim() : undefined;
+          if (mergeTarget !== undefined) {
+            target.mergedFromStatus = target.status;
+            target.status = "cancelled";
+            target.mergedInto = mergeTarget;
+            target.revision += 1;
+            target.updatedAt = now;
+            updatedIds.push(target.id);
+            explicitUpdatedIds.add(target.id);
+            requestedMerges.set(target.id, { target: mergeTarget, label: `第 ${index + 1} 条` });
+            return;
+          }
           if (entry.title !== undefined) target.title = entry.title.trim();
           // detail 直接合并覆写为最新唯一要求，清除过时假设（不是追加）。
           if (entry.detail !== undefined) target.detail = entry.detail;
@@ -223,28 +605,294 @@ export class RequirementService {
             if (doneWhen) target.doneWhen = doneWhen;
             else delete target.doneWhen;
           }
+          if (entry.size !== undefined) target.size = entry.size;
+          if (entry.remaining !== undefined) {
+            const remaining = entry.remaining.trim();
+            if (remaining) target.remaining = remaining;
+            else delete target.remaining;
+          }
+          if (entry.blockedBy !== undefined) {
+            explicitBlockedIds.add(target.id);
+            const blocked = normalizeBlockedByInput(entry.blockedBy);
+            if (blocked.length > 0) target.blockedBy = blocked;
+            else delete target.blockedBy;
+          }
+          if (entry.userPriority !== undefined) {
+            target.userPriority = entry.userPriority;
+            if (entry.userPriority === false) {
+              delete target.userPriorityReason;
+            } else {
+              const reason = entry.userPriorityReason !== undefined ? entry.userPriorityReason.trim() : (target.userPriorityReason ?? "").trim();
+              target.userPriorityReason = reason;
+            }
+          } else if (entry.userPriorityReason !== undefined) {
+            target.userPriorityReason = entry.userPriorityReason.trim();
+          }
+          if (entry.area !== undefined) {
+            const area = normalizedShortText(entry.area);
+            if (area) target.area = area;
+            else delete target.area;
+            if (area && requirementAreaKey(original.area) === "") areaTriggerIds.add(target.id);
+          }
+          if (entry.batch !== undefined) {
+            const batch = normalizedShortText(entry.batch);
+            if (batch) target.batch = batch;
+            else delete target.batch;
+          }
           // 派单 77（R24）：被触碰的条目停滞轮数归零——仅当原值非 0/未定义时清零，
           // 避免给旧条目冗余添加 staleTurns:0 字段（新增条目天然不带该字段）。
           if (target.staleTurns) target.staleTurns = 0;
           target.revision += 1;
           target.updatedAt = now;
-          updatedIds.push(entry.id);
+          updatedIds.push(target.id);
+          explicitUpdatedIds.add(target.id);
+          if (entry.changeNote !== undefined) explicitChangeNoteIds.add(target.id);
+          if (entry.status === "in_progress") markedInProgressIds.add(target.id);
+        }
+      });
+
+      // 派单169 追加一：合并关系整批校验（成环、自并、目标不存在/已关闭/已并入、目标 detail 未同批更新）。
+      const mergeErrors: string[] = [];
+      if (requestedMerges.size > 0) {
+        const mergeGraph = new Map<string, string>();
+        for (const item of items) {
+          if (isMergedRequirement(item)) mergeGraph.set(item.id, item.mergedInto!.trim());
+        }
+        const mcolor = new Map<string, 0 | 1 | 2>();
+        const mpath: string[] = [];
+        let mergeCycle: string[] | undefined;
+        const visitMerge = (id: string): void => {
+          if (mergeCycle) return;
+          const state = mcolor.get(id) ?? 0;
+          if (state === 1) {
+            mergeCycle = [...mpath.slice(mpath.indexOf(id)), id];
+            return;
+          }
+          if (state === 2) return;
+          mcolor.set(id, 1);
+          mpath.push(id);
+          const next = mergeGraph.get(id);
+          if (next !== undefined && mergeGraph.has(next)) visitMerge(next);
+          mpath.pop();
+          mcolor.set(id, 2);
+        };
+        for (const id of mergeGraph.keys()) {
+          if ((mcolor.get(id) ?? 0) === 0) visitMerge(id);
+          if (mergeCycle) break;
+        }
+        if (mergeCycle) mergeErrors.push(`并入关系成环：${(mergeCycle as string[]).join(" → ")}`);
+        for (const [sourceId, request] of requestedMerges) {
+          if (request.target === sourceId) {
+            mergeErrors.push(`${request.label}：需求 ${sourceId} 不能并入自身`);
+            continue;
+          }
+          const targetFinal = finalById.get(request.target);
+          if (!targetFinal) {
+            mergeErrors.push(`${request.label}：并入目标 ${request.target} 不存在`);
+            continue;
+          }
+          if (isMergedRequirement(targetFinal)) {
+            mergeErrors.push(`${request.label}：并入目标 ${request.target} 自身已被并入 ${targetFinal.mergedInto}，不得作为目标`);
+            continue;
+          }
+          if (isClosedRequirement(targetFinal)) {
+            mergeErrors.push(`${request.label}：并入目标 ${request.target} 已关闭（${statusLabel(targetFinal.status)}），不能并入已关闭项`);
+            continue;
+          }
+          const targetEntry = batchEntryByFinalId.get(request.target);
+          const detailUpdated = targetEntry !== undefined && typeof targetEntry.detail === "string" && targetEntry.detail.trim().length > 0;
+          if (!detailUpdated) {
+            mergeErrors.push(`${request.label}：并入 ${sourceId} → ${request.target} 必须由 AI 在同一批用目标 ${request.target} 的 detail 写成合并后的完整要求（未更新目标 detail，整批拒绝）`);
+          }
         }
       }
+      if (mergeErrors.length) throw validationFailure(doc, mergeErrors);
+
+      // 派单169 追加一：其他开放需求的 blockedBy 指向被并入项时自动改指目标（保留 evidence）；
+      // 改指后若指向自身则移除并在 latestNote 记一条历史；重复目标引用去重。已并入/已关闭项的原记录不动。
+      const redirectChangedIds = new Set<string>();
+      const mergedTargets = new Map<string, string>();
+      for (const item of items) {
+        if (isMergedRequirement(item)) mergedTargets.set(item.id, item.mergedInto!.trim());
+      }
+      if (mergedTargets.size > 0) {
+        for (const item of items) {
+          // 其他需求（含已结束但未并入的历史条目）指向被并入项的引用一律改指；已并入项自身历史原样保留。
+          if (isMergedRequirement(item) || !item.blockedBy?.length) continue;
+          const nextDeps: RequirementBlockedBy[] = [];
+          const seenDeps = new Set<string>();
+          const redirected: Array<{ from: string; to: string }> = [];
+          const removedSelf: string[] = [];
+          let changed = false;
+          for (const dep of item.blockedBy) {
+            let depId = dep.id;
+            let wasRedirected = false;
+            let hop = mergedTargets.get(depId);
+            let guard = 0;
+            while (hop !== undefined && guard++ <= items.length) {
+              wasRedirected = true;
+              changed = true;
+              redirected.push({ from: dep.id, to: hop });
+              depId = hop;
+              hop = mergedTargets.get(depId);
+            }
+            if (wasRedirected && depId === item.id) {
+              removedSelf.push(dep.id);
+              continue;
+            }
+            if (seenDeps.has(depId)) {
+              changed = true;
+              continue;
+            }
+            seenDeps.add(depId);
+            nextDeps.push(depId === dep.id ? { ...dep } : { ...dep, id: depId });
+          }
+          if (!changed) continue;
+          if (nextDeps.length > 0) item.blockedBy = nextDeps;
+          else delete item.blockedBy;
+          const redirectNote = buildMergeRedirectNote({ redirected, removedSelf });
+          const explicitNote = explicitChangeNoteIds.has(item.id) ? item.latestNote : undefined;
+          item.latestNote = combineAutoNote(redirectNote, explicitNote);
+          if (!explicitUpdatedIds.has(item.id) && !createdIds.includes(item.id)) {
+            item.revision += 1;
+            item.updatedAt = now;
+          }
+          redirectChangedIds.add(item.id);
+        }
+      }
+
+      // 显式 blockedBy 的引用合法性按整批应用后的结果判断（含同批重开/关闭/新增的编号）。
+      const referenceErrors: string[] = [];
+      entries.forEach((entry, index) => {
+        if (entry.blockedBy === undefined) return;
+        const label = `第 ${index + 1} 条`;
+        const ownerId = entry.id ?? assignedIds.get(index)!;
+        const owner = finalById.get(ownerId)!;
+        for (const dep of owner.blockedBy ?? []) {
+          if (dep.id === ownerId) {
+            referenceErrors.push(`${label}：blockedBy 不能引用自身 ${ownerId}`);
+            continue;
+          }
+          const target = finalById.get(dep.id);
+          if (!target) {
+            referenceErrors.push(`${label}：blockedBy 引用的需求 ${dep.id} 不存在`);
+            continue;
+          }
+          if (isClosedRequirement(target)) {
+            referenceErrors.push(`${label}：blockedBy 引用的需求 ${dep.id} 已关闭（${statusLabel(target.status)}），不能等待它`);
+          }
+        }
+      });
+      if (referenceErrors.length) throw validationFailure(doc, referenceErrors);
+
+      // 被等需求关闭 → 自动解除等待者仍携带的对应 blockedBy，并在 latestNote 记一条历史。
+      const autoChangedIds = new Set<string>();
+      const releasedBy = new Map<string, readonly string[]>();
+      for (const item of items) {
+        // 已并入项保留原文/历史原样，不参与关闭触发的自动解除改写。
+        if (isMergedRequirement(item)) continue;
+        if (explicitBlockedIds.has(item.id)) continue;
+        if (!item.blockedBy?.length) continue;
+        const removed: RemovedDependency[] = [];
+        const kept: RequirementBlockedBy[] = [];
+        for (const entry of item.blockedBy) {
+          const target = finalById.get(entry.id);
+          if (target && (target.status === "done" || target.status === "cancelled")) {
+            removed.push({ id: target.id, status: target.status });
+          } else {
+            kept.push({ ...entry });
+          }
+        }
+        if (removed.length === 0) continue;
+        if (kept.length > 0) item.blockedBy = kept;
+        else delete item.blockedBy;
+        const autoNote = buildAutoUnblockNote({ waiterStatus: item.status, removed, remainingIds: kept.map(entry => entry.id) });
+        const priorSideNote = (explicitChangeNoteIds.has(item.id) || redirectChangedIds.has(item.id)) ? item.latestNote : undefined;
+        item.latestNote = combineAutoNote(autoNote, priorSideNote);
+        if (!explicitUpdatedIds.has(item.id) && !redirectChangedIds.has(item.id)) {
+          item.revision += 1;
+          item.updatedAt = now;
+        }
+        autoChangedIds.add(item.id);
+        if (kept.length === 0) releasedBy.set(item.id, removed.map(entry => entry.id));
+      }
+
+      // 循环等待检测：整批最终状态里仍开放的需求及其生效 blockedBy 构成有向图，任一环即整批拒绝。
+      const color = new Map<string, 0 | 1 | 2>();
+      const stack: string[] = [];
+      let cycle: string[] | undefined;
+      const visit = (id: string): void => {
+        if (cycle) return;
+        const current = finalById.get(id);
+        if (!current || !isOpenRequirement(current)) return;
+        const state = color.get(id) ?? 0;
+        if (state === 1) {
+          cycle = [...stack.slice(stack.indexOf(id)), id];
+          return;
+        }
+        if (state === 2) return;
+        color.set(id, 1);
+        stack.push(id);
+        for (const dep of current.blockedBy ?? []) {
+          const target = finalById.get(dep.id);
+          if (target && isOpenRequirement(target)) visit(dep.id);
+          if (cycle) break;
+        }
+        stack.pop();
+        color.set(id, 2);
+      };
+      for (const entry of items) {
+        if (!isOpenRequirement(entry)) continue;
+        visit(entry.id);
+        if (cycle) break;
+      }
+      if (cycle) throw validationFailure(doc, [`检测到循环等待：${(cycle as string[]).join(" → ")}`]);
+
+      // 派单169 追加一：仅对“新增需求”或“首次填写 area”的触发器，返回同 area（忽略大小写/首尾空格）的
+      // 其他未完成需求（最多 5 条，按剩余工作量排序）；没有同类则字段不出现，不额外产生提醒。
+      let sameArea: RequirementAreaPeer[] | undefined;
+      if (areaTriggerIds.size > 0) {
+        const areaKeys = new Set<string>();
+        for (const id of areaTriggerIds) {
+          const key = requirementAreaKey(finalById.get(id)?.area);
+          if (key) areaKeys.add(key);
+        }
+        const peers = items.filter(item =>
+          !areaTriggerIds.has(item.id)
+          && isOpenRequirement(item)
+          && areaKeys.has(requirementAreaKey(item.area)));
+        if (peers.length > 0) {
+          sameArea = sortRequirements(peers).slice(0, SAME_AREA_LIMIT).map(item => ({
+            id: item.id,
+            title: item.title,
+            size: requirementSizeOf(item),
+            remaining: item.remaining ?? "",
+            batch: item.batch ?? null,
+          }));
+        }
+      }
+
       // 显式清零归档标记：已归档会话被唤醒直接写入需求时，立即恢复可见状态。
       const next: RequirementSessionDoc = { ...doc, items, nextSeq, updatedAt: now, archivedAt: null };
       await this.store.writeSessionLocked(agentId, next);
       const view = requirementViewOf(next);
+      const responseUpdatedIds = [...updatedIds];
+      for (const id of [...redirectChangedIds, ...autoChangedIds]) {
+        if (!responseUpdatedIds.includes(id) && !createdIds.includes(id)) responseUpdatedIds.push(id);
+      }
+      const changedIds = new Set<string>([...createdIds, ...responseUpdatedIds]);
       return {
         ok: true,
         createdIds,
-        updatedIds,
+        updatedIds: responseUpdatedIds,
         summary: view.summary,
         openIds: openRequirementIds(items),
-        // 派单 77（R24）：回显改为精简数组，绝不再回吐全量 detail（长会话输出截断根因）；
-        // nudges 基于写入后的最新状态，本批触碰的条目排除陈旧提醒。
-        items: items.map(toRequirementBriefItem),
-        nudges: computeRequirementNudges(items, { touchedIds: new Set([...createdIds, ...updatedIds]) }),
+        next: nextRequirement(items),
+        // 派单 169（R66）：只回本次实际改动的条目（精简、按新排序），不再回吐全部未完成条目。
+        items: sortRequirements(items).filter(item => changedIds.has(item.id)).map(toRequirementBriefItem),
+        // 必要提醒：顺序不合理（仅本批标 in_progress 触发）、依赖已解除可以开工、doneWhen 缺失；最多 3 条。
+        nudges: computeRequirementNudges(items, { markedInProgressIds, releasedBy }),
+        ...(sameArea ? { sameArea } : {}),
       };
     });
   }
@@ -253,6 +901,7 @@ export class RequirementService {
    * agent.turn.after 静默累计停滞轮数（派单 77 R24）：事务内新鲜读，
    * 文档存在且未归档、且有 in_progress 条目时把这些条目的 staleTurns +1（封顶 999）。
    * 不修改 revision、不修改条目与文档的 updatedAt；无 in_progress 或全部已达上限时零写入。
+   * 派单 169（R66）：按轮数的停滞提醒已取消，staleTurns 仅作为旧数据兼容读取字段继续静默维护。
    * 绝不向任何会话发消息；错误由调用方按非致命脱敏警告处理。
    */
   bumpStaleTurns(agentId: string): Promise<void> {
@@ -279,7 +928,7 @@ export class RequirementService {
   async openItems(agentId: string): Promise<RequirementItem[]> {
     const doc = await this.store.readSession(agentId);
     if (!doc || doc.archivedAt !== null) return [];
-    return doc.items.filter(item => item.status === "pending" || item.status === "in_progress" || item.status === "waiting");
+    return doc.items.filter(isOpenRequirement);
   }
 
   /** agent.turn.before：会话有需求且曾被归档时，清除归档标记（宿主广播后客户端恢复展示）。 */

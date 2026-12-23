@@ -49,16 +49,20 @@ describe("R24 共享契约扩展：doneWhen/staleTurns/精简条目", () => {
     expect(requirementSessionSchema.safeParse(legacyDoc).success).toBe(true);
   });
 
-  it("requirementBriefItemSchema 严格不含 detail（也不含 createdAt），字段边界与完整条目一致", () => {
+  it("requirementBriefItemSchema 严格不含 detail（也不含 createdAt/staleTurns），R66 新字段可选且边界一致", () => {
     expect("detail" in requirementBriefItemSchema.shape).toBe(false);
     expect("createdAt" in requirementBriefItemSchema.shape).toBe(false);
+    // 派单169 R66：staleTurns 停止在工具回显展示（仅兼容读取完整条目），新字段按可选收录。
+    expect("staleTurns" in requirementBriefItemSchema.shape).toBe(false);
     const brief: RequirementBriefItem = { id: "R1", title: "需求", status: "pending", revision: 1, updatedAt: 1 };
     expect(requirementBriefItemSchema.safeParse(brief).success).toBe(true);
-    expect(requirementBriefItemSchema.safeParse({ ...brief, doneWhen: "判据", latestNote: "备注", staleTurns: 3 }).success).toBe(true);
+    expect(requirementBriefItemSchema.safeParse({ ...brief, doneWhen: "判据", latestNote: "备注" }).success).toBe(true);
+    expect(requirementBriefItemSchema.safeParse({ ...brief, size: "small", remaining: "只差发版", blockedBy: [{ id: "R2", evidence: "接口 POST /x" }], userPriority: true, userPriorityReason: "用户原话" }).success).toBe(true);
     expect(requirementBriefItemSchema.safeParse({ ...brief, title: "" }).success).toBe(false);
     expect(requirementBriefItemSchema.safeParse({ ...brief, revision: 0 }).success).toBe(false);
-    expect(requirementBriefItemSchema.safeParse({ ...brief, staleTurns: 1000 }).success).toBe(false);
     expect(requirementBriefItemSchema.safeParse({ ...brief, doneWhen: "x".repeat(301) }).success).toBe(false);
+    expect(requirementBriefItemSchema.safeParse({ ...brief, size: "huge" }).success).toBe(false);
+    expect(requirementBriefItemSchema.safeParse({ ...brief, remaining: "x".repeat(121) }).success).toBe(false);
   });
 
   it("toRequirementBriefItem 只保留约定字段：绝不泄漏 detail/createdAt，可选字段仅有值才出现", () => {
@@ -66,10 +70,11 @@ describe("R24 共享契约扩展：doneWhen/staleTurns/精简条目", () => {
     const brief = toRequirementBriefItem(full);
     expect(brief).toEqual({
       id: "R1", title: "需求", status: "pending", revision: 1,
-      doneWhen: "判据", latestNote: "备注", staleTurns: 4, updatedAt: 1,
+      doneWhen: "判据", latestNote: "备注", updatedAt: 1,
     });
     expect("detail" in brief).toBe(false);
     expect("createdAt" in brief).toBe(false);
+    expect("staleTurns" in brief).toBe(false);
     const minimal = toRequirementBriefItem(item());
     expect(minimal).toEqual({ id: "R1", title: "需求", status: "pending", revision: 1, updatedAt: 1 });
     expect("doneWhen" in minimal).toBe(false);
@@ -79,31 +84,26 @@ describe("R24 共享契约扩展：doneWhen/staleTurns/精简条目", () => {
   });
 });
 
-describe("R24 computeRequirementNudges 三类提醒与边界", () => {
-  it("陈旧在办提醒：in_progress 且 staleTurns>=3 才提醒；本批 touchedIds 排除；waiting/pending 不触发", () => {
+describe("R24 computeRequirementNudges 旧提醒按派单169（R66）收敛", () => {
+  it("旧“陈旧在办”停滞提醒已取消：staleTurns 再大也不提醒；数据仍兼容读取", () => {
+    // 派单169 R66：取消按轮数的“停滞”提醒（子会话回报触发的回合也被计入，轮数大但无意义）。
     const stale = item({ status: "in_progress", staleTurns: 3, doneWhen: "判据" });
-    const nudges = computeRequirementNudges([stale]);
-    expect(nudges.some(text => text.includes("R1") && text.includes("停滞"))).toBe(true);
-    expect(computeRequirementNudges([item({ status: "in_progress", staleTurns: 2, doneWhen: "判据" })])).toEqual([]);
-    expect(computeRequirementNudges([item({ status: "in_progress", doneWhen: "判据" })])).toEqual([]);
-    expect(computeRequirementNudges([stale], { touchedIds: new Set(["R1"]) })).toEqual([]);
+    expect(computeRequirementNudges([stale])).toEqual([]);
+    expect(computeRequirementNudges([item({ id: "R1", status: "in_progress", staleTurns: 999, doneWhen: "判据" })])).toEqual([]);
     expect(computeRequirementNudges([item({ id: "R2", status: "waiting", staleTurns: 9, doneWhen: "判据" })])).toEqual([]);
     expect(computeRequirementNudges([item({ id: "R3", status: "pending", staleTurns: 9 })])).toEqual([]);
-    // 提醒文案引导核查 doneWhen 关单或改标 waiting。
-    expect(nudges[0]).toContain("doneWhen");
-    expect(nudges[0]).toContain("waiting");
+    // 数据字段本身仍可读取（完整条目 schema 保留可选 staleTurns）。
+    expect(requirementItemSchema.safeParse(stale).success).toBe(true);
   });
 
-  it("雪球膨胀提醒：未关闭且 detail>=800 或 revision>=6；已结束条目不提醒", () => {
-    const byDetail = computeRequirementNudges([item({ detail: "x".repeat(800) })]);
-    expect(byDetail.some(text => text.includes("R1") && text.includes("拆"))).toBe(true);
-    const byRevision = computeRequirementNudges([item({ revision: 6 })]);
-    expect(byRevision.some(text => text.includes("R1"))).toBe(true);
-    expect(computeRequirementNudges([item({ detail: "x".repeat(799), revision: 5 })])).toEqual([]);
+  it("旧“雪球膨胀”提醒已取消：detail/revision 再高也不提醒（拆分改由立项拆分规则约束）", () => {
+    // 派单169 R66：取消按正文长度/修订次数的“膨胀”提醒，避免每次 upsert 刷出大量同质提醒。
+    expect(computeRequirementNudges([item({ detail: "x".repeat(800) })])).toEqual([]);
+    expect(computeRequirementNudges([item({ revision: 6 })])).toEqual([]);
+    expect(computeRequirementNudges([item({ detail: "x".repeat(4000), revision: 30, status: "in_progress", doneWhen: "判据" })])).toEqual([]);
+    expect(computeRequirementNudges([item({ status: "waiting", revision: 6 })])).toEqual([]);
     expect(computeRequirementNudges([item({ status: "done", detail: "x".repeat(4000), revision: 20 })])).toEqual([]);
     expect(computeRequirementNudges([item({ status: "cancelled", detail: "x".repeat(4000), revision: 20 })])).toEqual([]);
-    // waiting 也属于未关闭，同样提醒拆分。
-    expect(computeRequirementNudges([item({ status: "waiting", revision: 6 })]).length).toBeGreaterThan(0);
   });
 
   it("缺完成判据提醒：in_progress 且 doneWhen 缺失/纯空白才提醒", () => {
@@ -123,32 +123,40 @@ describe("R24 computeRequirementNudges 三类提醒与边界", () => {
     const first = computeRequirementNudges(mixed);
     expect(computeRequirementNudges(mixed)).toEqual(first);
     expect(JSON.stringify(mixed)).toBe(snapshot);
-    expect(first.length).toBe(3); // R1 陈旧 + R1 缺判据 + R2 膨胀
+    // 只剩 R1 缺 doneWhen 这一条可执行提醒；旧停滞/膨胀均不再出现。
+    expect(first).toHaveLength(1);
+    expect(first[0]).toContain("R1");
+    expect(first[0]).toContain("doneWhen");
   });
 });
 
-describe("R24 formatOpenRequirementsIndex 精简未闭索引", () => {
-  it("空清单与纯已结束清单返回 undefined；有未闭包裹在 <session-requirements-open> 中", () => {
+describe("R24 formatOpenRequirementsIndex 精简未闭索引（派单169 R66 重排精简）", () => {
+  it("空清单与纯已结束清单返回 undefined；有未闭包裹在 <session-requirements-open> 中并按新格式输出", () => {
     expect(formatOpenRequirementsIndex([])).toBeUndefined();
     expect(formatOpenRequirementsIndex([item({ status: "done" }), item({ id: "R2", status: "cancelled" })])).toBeUndefined();
     const output = formatOpenRequirementsIndex([item({ status: "in_progress", doneWhen: "判据" })])!;
     expect(output.startsWith("<session-requirements-open>")).toBe(true);
     expect(output.endsWith("</session-requirements-open>")).toBe(true);
     expect(output).toContain("R1");
-    expect(output).toContain("in_progress");
-    expect(output).toContain("rev");
-    expect(output).toContain("完成标准：判据");
+    // 派单169 R66：每项一行含编号/标题/大小/还差什么/等谁；不再输出 doneWhen、rev、停滞数。
+    expect(output).toContain("- R1 | 需求 | medium | 还差：未填写 | 等：无");
+    expect(output).not.toContain("完成标准");
+    expect(output).not.toContain("判据");
+    expect(output).not.toContain("rev");
     expect(output).not.toContain("detail");
   });
 
-  it("staleTurns>=1 标出停滞轮数；0/未定义不标；latestNote 精简展示", () => {
+  it("不再展示停滞轮数与备注：staleTurns/latestNote 不进未闭索引，doneWhen 仍保留在完整数据供面板展开", () => {
     const stalled = formatOpenRequirementsIndex([item({ status: "in_progress", staleTurns: 2, latestNote: "等用户确认格式", doneWhen: "判据" })])!;
-    expect(stalled).toContain("停滞 2 轮");
-    expect(stalled).toContain("等用户确认格式");
+    expect(stalled).not.toContain("停滞");
+    expect(stalled).not.toContain("等用户确认格式");
+    expect(stalled).not.toContain("判据");
     const fresh = formatOpenRequirementsIndex([item({ status: "in_progress", staleTurns: 0, doneWhen: "判据" })])!;
     expect(fresh).not.toContain("停滞");
     const undefinedStale = formatOpenRequirementsIndex([item({ status: "in_progress", doneWhen: "判据" })])!;
     expect(undefinedStale).not.toContain("停滞");
+    // 完整条目数据仍兼容读取。
+    expect(requirementItemSchema.safeParse(item({ staleTurns: 2, latestNote: "等用户确认格式", doneWhen: "判据" })).success).toBe(true);
   });
 
   it("每条单行：标题截断、换行折叠；超长 detail 绝不进入索引", () => {
@@ -232,7 +240,7 @@ describe("R24 requirement_upsert 精简回显与 doneWhen 语义", () => {
     } finally { await f.dispose(); }
   });
 
-  it("upsert 更新后 staleTurns 归零（仅原值非 0 时清零）；未触碰条目保持；新增不带 staleTurns", async () => {
+  it("upsert 更新后 staleTurns 仍归零（仅原值非 0 时清零）；未触碰条目保持；新增不带 staleTurns；旧停滞提醒与回显已取消（R66）", async () => {
     const f = await fixture("r24-upsert-stale-");
     try {
       f.paseo.seedDoc("agent-a", {
@@ -250,12 +258,14 @@ describe("R24 requirement_upsert 精简回显与 doneWhen 语义", () => {
       expect(doc.items.find(entry => entry.id === "R2")!.staleTurns).toBe(4);
       expect(doc.items.find(entry => entry.id === "R3")!.staleTurns).toBe(0);
       expect("staleTurns" in doc.items.find(entry => entry.id === "R4")!).toBe(false);
-      // 本批触碰的 R1 不再收到陈旧提醒；未触碰的 R2（staleTurns 4>=3）仍提醒。
+      // 派单169 R66：按轮数的停滞提醒取消——R1、R2 都不再出现“停滞”提醒；数据字段仍如实维护。
       const nudges: string[] = result.structuredContent.nudges;
-      expect(nudges.some(text => text.includes("R2") && text.includes("停滞"))).toBe(true);
+      expect(nudges.some(text => text.includes("停滞"))).toBe(false);
       expect(nudges.some(text => text.includes("R1") && text.includes("停滞"))).toBe(false);
-      // 回显精简且带 staleTurns 现值。
-      expect(result.structuredContent.items.find((entry: any) => entry.id === "R1").staleTurns).toBe(0);
+      expect(nudges).toEqual([]);
+      // 回显精简：staleTurns 停止展示（完整数据仍保留），items 只含本批改动条目。
+      expect(result.structuredContent.items.map((entry: any) => entry.id)).toEqual(["R1", "R3", "R4"]);
+      expect("staleTurns" in result.structuredContent.items.find((entry: any) => entry.id === "R1")).toBe(false);
       expect("detail" in result.structuredContent.items[0]).toBe(false);
     } finally { await f.dispose(); }
   });
@@ -270,7 +280,7 @@ describe("R24 requirement_upsert 精简回显与 doneWhen 语义", () => {
     } finally { await f.dispose(); }
   });
 
-  it("upsert 后 nudges 立即反映缺判据/膨胀：in_progress 无 doneWhen 当批提醒", async () => {
+  it("upsert 后 nudges 立即反映缺判据：in_progress 无 doneWhen 当批提醒；旧膨胀提醒已取消（R66）", async () => {
     const f = await fixture("r24-upsert-nudges-");
     try {
       const created = await f.callUpsert("agent-a", [{ title: "甲", status: "in_progress" }]);
@@ -279,13 +289,13 @@ describe("R24 requirement_upsert 精简回显与 doneWhen 语义", () => {
       // 补上 doneWhen 后提醒消失。
       const fixed = await f.callUpsert("agent-a", [{ id: "R1", doneWhen: "实测通过" }]);
       expect(fixed.structuredContent.nudges).toEqual([]);
-      // 膨胀条目（revision>=6）持续提醒拆分。
+      // 派单169 R66：旧“雪球膨胀”提醒取消，revision/detail 再高也不再提醒。
       f.paseo.seedDoc("agent-b", {
         version: 1, agentId: "agent-b", nextSeq: 2, archivedAt: null, updatedAt: 1,
         items: [{ id: "R1", title: "雪球", detail: "x".repeat(900), status: "pending", revision: 7, createdAt: 1, updatedAt: 1 }],
       });
       const listed = await f.callList("agent-b");
-      expect(listed.structuredContent.nudges.some((text: string) => text.includes("R1") && text.includes("拆"))).toBe(true);
+      expect(listed.structuredContent.nudges).toEqual([]);
     } finally { await f.dispose(); }
   });
 });
@@ -306,15 +316,16 @@ describe("R24 requirement_list 精简/includeDetail/ids", () => {
     try {
       const result = await f.callList("agent-a");
       expect(result.isError).toBeUndefined();
-      expect(result.structuredContent.items.map((entry: any) => entry.id)).toEqual(["R1", "R2", "R3"]);
+      // 派单169 R66：list 按新执行顺序输出——同为 medium 时已开始的 R2 在 R1 前，已结束 R3 沉底。
+      expect(result.structuredContent.items.map((entry: any) => entry.id)).toEqual(["R2", "R1", "R3"]);
       for (const entry of result.structuredContent.items) {
         expect("detail" in entry).toBe(false);
         expect("createdAt" in entry).toBe(false);
       }
-      expect(result.structuredContent.items[1]).toMatchObject({ id: "R2", doneWhen: "判据二" });
+      expect(result.structuredContent.items[0]).toMatchObject({ id: "R2", doneWhen: "判据二" });
       expect(Array.isArray(result.structuredContent.nudges)).toBe(true);
       expect(result.structuredContent.summary.total).toBe(3);
-      expect(result.structuredContent.openIds).toEqual(["R1", "R2"]);
+      expect(result.structuredContent.openIds).toEqual(["R2", "R1"]);
       // 空会话同样携带空 nudges。
       const empty = await f.callList("agent-empty");
       expect(empty.structuredContent.nudges).toEqual([]);
@@ -326,11 +337,11 @@ describe("R24 requirement_list 精简/includeDetail/ids", () => {
     const f = await seeded();
     try {
       const full = await f.callList("agent-a", { includeDetail: true });
-      expect(full.structuredContent.items.map((entry: any) => entry.detail)).toEqual(["正文一", "正文二", "正文三"]);
+      expect(full.structuredContent.items.map((entry: any) => entry.detail)).toEqual(["正文二", "正文一", "正文三"]);
       const picked = await f.callList("agent-a", { ids: ["R3", "R1"] });
       expect(picked.structuredContent.items.map((entry: any) => entry.id)).toEqual(["R1", "R3"]);
       expect(picked.structuredContent.summary.total).toBe(3);
-      expect(picked.structuredContent.openIds).toEqual(["R1", "R2"]);
+      expect(picked.structuredContent.openIds).toEqual(["R2", "R1"]);
       const combined = await f.callList("agent-a", { status: "in_progress", ids: ["R1", "R2"] });
       expect(combined.structuredContent.items.map((entry: any) => entry.id)).toEqual(["R2"]);
       const unknown = await f.callList("agent-a", { ids: ["R99"] });

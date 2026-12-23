@@ -129,22 +129,22 @@ describe("状态实时同步契约", () => {
     const both = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL, REQUIREMENT_UPSERT_TOOL])!;
     expect(both).toContain("in_progress");
     expect(both).toContain("done");
-    expect(both).toContain("当轮回复用户前立即");
-    expect(both).toContain("严禁攒到全部需求完成后再统一关闭");
+    // 派单169 R66/追加一精简规范：保留“达标当轮立即关单、不攒到最后”的硬约束，压缩措辞以满足总字数不增加。
+    expect(both).toContain("达标当轮即标done+changeNote");
+    expect(both).toContain("禁攒到最后再关");
     expect(both).toContain("阶段验收或子任务回报后");
   });
 
   it("双工具提示词要求阶段性交付后停下等待时当轮改标 waiting 并写清待确认事项", () => {
     const both = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL, REQUIREMENT_UPSERT_TOOL])!;
     expect(both).toContain("waiting");
-    expect(both).toContain("当阶段性交付后停下来等待用户确认、拍板、补充信息或外部条件恢复时");
-    expect(both).toContain("当轮回复前须改标");
-    expect(both).toContain("写清待确认事项");
-    expect(both).toContain("不要继续挂着");
+    // 派单169 R66/追加一精简规范：停下等用户确认/拍板/补信息/外部恢复仍须当轮改标 waiting 并写 changeNote。
+    expect(both).toContain("停下等用户确认/拍板/补信息/外部恢复，当轮改标waiting+changeNote");
+    expect(both).toContain("勿挂in_progress");
     // 仅 upsert 可用时同样携带 waiting 规则；仅 list 可用时不泄漏 upsert 状态流转细节。
     const onlyUpsert = buildRequirementChecklistPrompt([REQUIREMENT_UPSERT_TOOL])!;
     expect(onlyUpsert).toContain("waiting");
-    expect(onlyUpsert).toContain("不要继续挂着");
+    expect(onlyUpsert).toContain("勿挂in_progress");
   });
 
   it("裁剪后的提示词绝不泄漏另一个工具", () => {

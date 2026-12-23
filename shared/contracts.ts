@@ -27,6 +27,23 @@ export const LEGACY_METADATA_KEY = "requirement-checklist";
 export const requirementStatusSchema = z.enum(["pending", "in_progress", "waiting", "done", "cancelled"]);
 export type RequirementStatus = z.output<typeof requirementStatusSchema>;
 
+/**
+ * 剩余工作量大小（派单 169 R66 新增，可选，向后兼容旧条目）：表示「还差多少」，可随进展改小或改大。
+ * 未填写按 medium 排序与展示。
+ */
+export const requirementSizeSchema = z.enum(["small", "medium", "large"]);
+export type RequirementSize = z.output<typeof requirementSizeSchema>;
+
+/**
+ * 阻塞依赖（派单 169 R66 新增）：在等的需求编号与依据。evidence 必填（程序校验非空且 ≤200 字），
+ * 须写具体代码位置、接口或“改同一处代码：<文件>”。.passthrough() 保留未来版本写入的未知字段。
+ */
+export const requirementBlockedBySchema = z.object({
+  id: z.string().min(1).max(32),
+  evidence: z.string().min(1).max(200),
+}).passthrough();
+export type RequirementBlockedBy = z.output<typeof requirementBlockedBySchema>;
+
 /** 一条用户需求。`id` 由服务端按 R1, R2... 单调签发，永不复用；`revision` 每次合并覆写 +1。 */
 export const requirementItemSchema = z.object({
   id: z.string().min(1).max(32),
@@ -46,9 +63,33 @@ export const requirementItemSchema = z.object({
    * 工具入参禁止传入（requirement_upsert 输入 schema .strict() 拒收）。
    */
   staleTurns: z.number().int().nonnegative().max(999).optional(),
+  /**
+   * 以下为派单 169（R66）新增可选字段：旧数据没有这些字段时照常读取，不强制迁移。
+   * size 表示剩余工作量 small/medium/large；remaining 是还差什么（一句话 ≤120 字）；
+   * blockedBy 是在等的需求及代码依据；userPriority 只在用户明确要求优先时置 true 并须带 userPriorityReason。
+   */
+  size: requirementSizeSchema.optional(),
+  remaining: z.string().max(120).optional(),
+  blockedBy: z.array(requirementBlockedBySchema).optional(),
+  userPriority: z.boolean().optional(),
+  userPriorityReason: z.string().max(300).optional(),
+  /**
+   * 派单 169 追加一（合并与编批，2026-12-23）可选字段：
+   * area 所属插件/模块、batch 同一次发版的批次名（均短文本 ≤80，比较 area 时忽略大小写与首尾空格）；
+   * mergedInto 已并入的目标需求编号——被并入项存储层 status 写 cancelled 并带 mergedInto（旧版插件可读），
+   * 对外一律显示“已并入 Rx”，summary.merged 单列，不计完成也不计取消。
+   */
+  area: z.string().max(80).optional(),
+  batch: z.string().max(80).optional(),
+  mergedInto: z.string().min(1).max(32).optional(),
+  /**
+   * 存储层内部恢复位：记录被并入前的原状态，仅供拆回（清空 mergedInto）时恢复原状态。
+   * 不作为工具入参、精简回显或面板展示；旧版插件剥离未知字段时不影响原文与历史。
+   */
+  mergedFromStatus: requirementStatusSchema.optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
-});
+}).passthrough();
 export type RequirementItem = z.output<typeof requirementItemSchema>;
 
 /**
@@ -63,12 +104,20 @@ export const requirementBriefItemSchema = z.object({
   revision: z.number().int().positive(),
   doneWhen: z.string().max(300).optional(),
   latestNote: z.string().max(300).optional(),
-  staleTurns: z.number().int().nonnegative().max(999).optional(),
+  /** 派单 169（R66）：精简回显携带排序/依赖/优先所需新字段；staleTurns 仅兼容读取，不再展示。 */
+  size: requirementSizeSchema.optional(),
+  remaining: z.string().max(120).optional(),
+  blockedBy: z.array(requirementBlockedBySchema).optional(),
+  userPriority: z.boolean().optional(),
+  userPriorityReason: z.string().max(300).optional(),
+  area: z.string().max(80).optional(),
+  batch: z.string().max(80).optional(),
+  mergedInto: z.string().min(1).max(32).optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;
 
-/** 统计口径：activeTotal = pending + inProgress + waiting + done；total = activeTotal + cancelled。 */
+/** 统计口径：activeTotal = pending + inProgress + waiting + done；total = activeTotal + cancelled + merged。 */
 export const requirementSummarySchema = z.object({
   total: z.number().int().nonnegative(),
   activeTotal: z.number().int().nonnegative(),
@@ -77,6 +126,8 @@ export const requirementSummarySchema = z.object({
   waiting: z.number().int().nonnegative(),
   done: z.number().int().nonnegative(),
   cancelled: z.number().int().nonnegative(),
+  /** 已并入项单独计数：存储层 status=cancelled+mergedInto，但对外不计完成也不计取消。 */
+  merged: z.number().int().nonnegative(),
 });
 export type RequirementSummary = z.output<typeof requirementSummarySchema>;
 
@@ -105,7 +156,7 @@ export const requirementSessionSchema = z.object({
   archivedAt: z.number().int().nonnegative().nullable(),
   updatedAt: z.number().int().nonnegative(),
   items: z.array(requirementItemSchema),
-});
+}).passthrough();
 export type RequirementSessionDoc = z.output<typeof requirementSessionSchema>;
 
 /** 新会话文档：编号从 R1 开始单调签发，永不复用。 */

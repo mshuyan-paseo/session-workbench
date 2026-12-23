@@ -1,6 +1,7 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
 import { requirementRpc } from "./shared/contracts.ts";
+import { choicesRpc } from "./shared/choices.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { sanitizeText } from "./shared/sanitize.ts";
@@ -9,6 +10,7 @@ import { GoalEngine } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
+import { createChoiceHandlers } from "./server/choices/index.ts";
 import {
   createLocalGoalWake,
   createRetryScheduler,
@@ -44,6 +46,7 @@ export default function contribute(server: PluginServerContext, options: Session
   const log = options.log ?? ((message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`));
   const tx = new MetadataTransactionManager();
   const requirements = createRequirementHandlers({ tx });
+  const choices = createChoiceHandlers({ tx });
   // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
@@ -106,14 +109,15 @@ export default function contribute(server: PluginServerContext, options: Session
   };
 
   const unhooks = [
-    // 合并 open.before：先需求工具注入，再目标规则/工具注入（同一请求链式叠加）。
+    // 合并 open.before：需求工具 → 多选卡片工具 → 目标规则/工具（同一请求链式叠加）。
     server.addHook("agent.open.before", async ({ request }, context) => {
       bind(context.paseo);
       const withRequirements = await requirements.openBefore({ request });
-      // withRequirements 运行时是同一 request 的完整展开；类型上补齐必填字段后交给目标引擎。
-      const base = { ...request, ...(withRequirements ?? {}) } as typeof request;
+      const afterRequirements = { ...request, ...(withRequirements ?? {}) } as typeof request;
+      const withChoices = await choices.openBefore({ request: afterRequirements });
+      const base = { ...afterRequirements, ...(withChoices ?? {}) } as typeof request;
       const withGoal = goal.onOpenBefore(base);
-      return withGoal ?? withRequirements;
+      return withGoal ?? withChoices ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
@@ -130,6 +134,7 @@ export default function contribute(server: PluginServerContext, options: Session
     server.addHook("agent.archive.after", async (event, context) => {
       bind(context.paseo);
       await requirements.archiveAfter(event, context);
+      await choices.archiveAfter(event, context);
       await annotations.archiveAfter(event);
       try {
         await goal.archive(event.agent.id);
@@ -146,6 +151,10 @@ export default function contribute(server: PluginServerContext, options: Session
   unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
 
   server.handle(requirementRpc, requirements.control);
+  server.handle(choicesRpc, async (input, context) => {
+    bind(context.paseo);
+    return choices.control(input, context);
+  });
   server.handle(goalControlRpc, async (input, context) => {
     bind(context.paseo);
     return goal.control(input);
@@ -191,6 +200,7 @@ export default function contribute(server: PluginServerContext, options: Session
     await Promise.allSettled(pendingLoops.map(loop => loop.stop()));
     for (const unhook of unhooks) unhook();
     await requirements.dispose();
+    await choices.dispose();
     annotations.dispose();
     await goal.dispose();
     await tx.dispose();

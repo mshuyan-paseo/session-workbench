@@ -46,6 +46,10 @@ export function useRequirementView(agentId: string, seed?: RequirementView | nul
 export function requirementPill(view: RequirementView | null): { title: string; label: string } | null {
   if (!view?.visible || view.items.length === 0) return null;
   const summary = view.summary;
+  // 派单169 追加一：仅剩已并入项时胶囊明确显示已并入数量（不计完成/取消）。
+  if (summary.activeTotal === 0 && summary.merged > 0) {
+    return { title: "需求清单", label: `需求 · 已并入 ${summary.merged}` };
+  }
   if (summary.activeTotal === 0 && summary.cancelled > 0) {
     return { title: "需求清单", label: "需求 · 已取消" };
   }

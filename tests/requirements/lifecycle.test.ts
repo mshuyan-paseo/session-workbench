@@ -185,7 +185,7 @@ describe("清理已结束需求 clear_closed", () => {
       const cleared = await f.callControl("agent-a", "clear_closed");
       expect(cleared.visible).toBe(true);
       expect(cleared.items.map(item => item.id)).toEqual(["R1", "R2"]);
-      expect(cleared.summary).toEqual({ total: 2, activeTotal: 2, pending: 1, inProgress: 1, waiting: 0, done: 0, cancelled: 0 });
+      expect(cleared.summary).toEqual({ total: 2, activeTotal: 2, pending: 1, inProgress: 1, waiting: 0, done: 0, cancelled: 0, merged: 0 });
       const doc = f.paseo.readDoc("agent-a")!;
       expect(doc.items.map(item => item.id)).toEqual(["R1", "R2"]);
       expect(doc.nextSeq).toBe(5);
@@ -193,7 +193,8 @@ describe("清理已结束需求 clear_closed", () => {
       const next = await f.callUpsert("agent-a", [{ title: "新需求" }]);
       expect(next.structuredContent.createdIds).toEqual(["R5"]);
       const listed = await f.callList("agent-a");
-      expect(listed.structuredContent.items.map((item: any) => item.id)).toEqual(["R1", "R2", "R5"]);
+      // 派单169 R66：存储顺序不变（R1,R2,R5），list/工具返回按新执行顺序——已开始的 R2 先于未开始的 R1、R5。
+      expect(listed.structuredContent.items.map((item: any) => item.id)).toEqual(["R2", "R1", "R5"]);
     } finally { await f.dispose(); }
   });
 
@@ -210,7 +211,7 @@ describe("清理已结束需求 clear_closed", () => {
       const cleared = await f.callControl("agent-a", "clear_closed");
       expect(cleared.visible).toBe(true);
       expect(cleared.items.map(item => item.id)).toEqual(["R1", "R2", "R3"]);
-      expect(cleared.summary).toEqual({ total: 3, activeTotal: 3, pending: 1, inProgress: 1, waiting: 1, done: 0, cancelled: 0 });
+      expect(cleared.summary).toEqual({ total: 3, activeTotal: 3, pending: 1, inProgress: 1, waiting: 1, done: 0, cancelled: 0, merged: 0 });
       const doc = f.paseo.readDoc("agent-a")!;
       expect(doc.items.find(item => item.id === "R3")).toMatchObject({ status: "waiting", latestNote: "等用户拍板" });
       expect(doc.nextSeq).toBe(6);

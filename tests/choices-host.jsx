@@ -1,0 +1,302 @@
+import React, { createContext, forwardRef, useContext, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
+// 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
+import { lightTheme, darkTheme } from './tests/host-theme.mjs';
+// 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（paddingHorizontal/Vertical、borderStyle、真实复选框图标）。
+import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+export { Icon };
+
+// ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
+export const Platform = { OS: 'web', Version: 'test' };
+export const HostContext = createContext('s1');
+
+function useLayoutCallback(ref, onLayout) {
+  const cbRef = useRef(onLayout);
+  cbRef.current = onLayout;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof cbRef.current !== 'function') return;
+    let lastW = -1;
+    let lastH = -1;
+    const report = () => {
+      if (typeof cbRef.current !== 'function') return;
+      const r = el.getBoundingClientRect();
+      const w = Math.round(r.width * 10) / 10;
+      const h = Math.round(r.height * 10) / 10;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      cbRef.current({ nativeEvent: { layout: { x: el.offsetLeft, y: el.offsetTop, width: w, height: h } } });
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+}
+
+export const View = forwardRef(function View({ children, style, onLayout, ...rest }, ref) {
+  const innerRef = useRef(null);
+  useImperativeHandle(ref, () => innerRef.current);
+  useLayoutCallback(innerRef, onLayout);
+  return <div ref={innerRef} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+});
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID, onLayout }) => {
+  const ref = useRef(null);
+  useLayoutCallback(ref, onLayout);
+  const clampStyle = typeof numberOfLines === 'number' && numberOfLines > 0
+    ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden' }
+    : {};
+  return <span ref={ref} data-testid={testID} style={{ ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+};
+export const Pressable = ({
+  children, style, onPress, disabled, testID, onLayout,
+  accessibilityLabel, accessibilityRole, accessibilityState, accessibilityHint,
+  onHoverIn, onHoverOut, onFocus, onBlur,
+}) => {
+  const ref = useRef(null);
+  useLayoutCallback(ref, onLayout);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  const resolvedStyle = typeof style === 'function' ? style({ pressed, hovered, focused }) : style;
+  return (
+    <div
+      ref={ref}
+      data-testid={testID}
+      role={accessibilityRole ?? 'button'}
+      tabIndex={disabled ? undefined : 0}
+      aria-label={accessibilityLabel}
+      aria-description={accessibilityHint}
+      data-accessibility-hint={accessibilityHint}
+      aria-disabled={disabled ? true : undefined}
+      aria-checked={accessibilityState?.checked}
+      onClick={disabled ? undefined : onPress}
+      onKeyDown={disabled ? undefined : (e) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          onPress?.(e);
+        }
+      }}
+      onMouseEnter={(e) => { setHovered(true); onHoverIn?.(e); }}
+      onMouseLeave={(e) => { setHovered(false); setPressed(false); onHoverOut?.(e); }}
+      onMouseDown={() => { if (!disabled) setPressed(true); }}
+      onMouseUp={() => setPressed(false)}
+      onFocus={(e) => { setFocused(true); onFocus?.(e); }}
+      onBlur={(e) => { setFocused(false); onBlur?.(e); }}
+      style={{
+        boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch',
+        flexShrink: 0, cursor: disabled ? 'default' : 'pointer', outline: 'none',
+        ...rnStyle(resolvedStyle),
+      }}
+    >{children}</div>
+  );
+};
+export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll }, ref) {
+  const outerRef = useRef(null);
+  const contentRef = useRef(null);
+  const onContentRef = useRef(onContentSizeChange);
+  onContentRef.current = onContentSizeChange;
+  useLayoutCallback(outerRef, onLayout);
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el || typeof onContentRef.current !== 'function') return;
+    let lastW = -1;
+    let lastH = -1;
+    const report = () => {
+      if (typeof onContentRef.current !== 'function') return;
+      const w = Math.round(el.scrollWidth * 10) / 10;
+      const h = Math.round(el.scrollHeight * 10) / 10;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      onContentRef.current(w, h);
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useImperativeHandle(ref, () => ({
+    scrollTo({ x = 0, y = 0 } = {}) {
+      const el = outerRef.current;
+      if (!el) return;
+      el.scrollLeft = x;
+      el.scrollTop = y;
+      el.dispatchEvent(new Event('scroll'));
+    },
+  }));
+  return (
+    <div
+      ref={outerRef}
+      data-scrollview="true"
+      data-testid={testID}
+      onScroll={(e) => {
+        if (typeof onScroll !== 'function') return;
+        const el = e.currentTarget;
+        onScroll({
+          nativeEvent: {
+            contentOffset: { x: el.scrollLeft, y: el.scrollTop },
+            contentSize: { width: el.scrollWidth, height: el.scrollHeight },
+            layoutMeasurement: { width: el.clientWidth, height: el.clientHeight },
+          },
+        });
+      }}
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 0, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}
+    >
+      <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
+    </div>
+  );
+});
+export const theme = {
+  colors: { ...lightTheme.colors },
+  fontSize: { ...lightTheme.fontSize },
+};
+export const layout = { compact: false, platform: 'web' };
+export function defineRpc(c) { return c; }
+
+// ---- 宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
+export const controls = window.fixture = {
+  revision: 0, listeners: new Set(),
+  submitCalls: [], sendCalls: [],
+  transformer: null, renderer: null,
+};
+const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
+// 派单 135-B R1 / 158：浅/深主题切换（同步文档背景色，emit 触发组件重渲染）。
+controls.setTheme = (mode) => {
+  const t = mode === 'dark' ? darkTheme : lightTheme;
+  theme.colors = { ...t.colors };
+  theme.fontSize = { ...t.fontSize };
+  document.body.style.background = t.colors.surface0;
+  document.body.style.color = t.colors.foreground;
+  emit();
+};
+// 派单 161：切换宿主 layout.compact / platform（桌面/手机由宿主 layout.compact 驱动，不靠窗口宽度自判）。
+controls.setLayout = (next) => {
+  if (next && typeof next === 'object') Object.assign(layout, next);
+  emit();
+};
+export const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
+const agentSnapshots = new Map();
+// localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，
+// storage 事件跨页广播（忠实宿主写入广播全端）。RPC 调用时新鲜读盘，模拟事务新鲜读。
+const metaKey = agentId => 'choices.test.meta.' + agentId;
+const archKey = agentId => 'choices.test.arch.' + agentId;
+function readMeta(agentId) { try { return JSON.parse(localStorage.getItem(metaKey(agentId)) ?? '{}'); } catch { return {}; } }
+function readArchived(agentId) { return localStorage.getItem(archKey(agentId)) ?? null; }
+function agentSnapshot(agentId) {
+  return { id: agentId, workspaceId: 'w1', title: '会话 ' + agentId, status: 'idle', metadata: readMeta(agentId), archivedAt: readArchived(agentId) };
+}
+window.addEventListener('storage', e => { if (e.key && (e.key.startsWith('choices.test.meta.') || e.key.startsWith('choices.test.arch.'))) emit(); });
+export const useAgent = (id, selector) => { useFixtureRevision(); return selector(agentSnapshot(typeof id === 'string' ? id : id.id)); };
+controls.setAgentMetadata = (agentId, patch) => { localStorage.setItem(metaKey(agentId), JSON.stringify({ ...readMeta(agentId), ...patch })); emit(); };
+controls.setArchived = (agentId, archived) => {
+  if (archived) localStorage.setItem(archKey(agentId), new Date().toISOString()); else localStorage.removeItem(archKey(agentId));
+  // 忠实 archive.after：同步置文档 archivedAt（客户端视图据此判归档）。
+  const doc = readMeta(agentId)[CHOICES_METADATA_KEY];
+  if (doc) controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: { ...doc, archivedAt: archived ? Date.now() : null } });
+  emit();
+};
+
+// ---- 忠实 choices RPC 替身（对齐 server/choices/service 语义：首写获胜/幂等/重试/过期/归档）----
+let sendFailure = null;
+let rpcFailure = null;
+let submitDelayMs = 0;
+controls.failNextSubmitSend = msg => { sendFailure = msg; };
+controls.failNextSubmitRpc = msg => { rpcFailure = msg; };
+controls.delayNextSubmitRpc = ms => { submitDelayMs = ms; };
+controls.seedCard = (agentId, input, opts = {}) => {
+  const now = Date.now();
+  const cardId = opts.cardId ?? 'c-1';
+  const card = {
+    cardId, inputKey: choiceInputKey(input), title: input.title, hint: input.hint, groups: input.groups ?? [],
+    items: input.items, actions: input.actions, createdAt: opts.createdAt ?? now,
+    expiresAt: opts.expiresAt ?? now + 72 * 3600_000, submission: opts.submission ?? null,
+  };
+  const doc = { version: 1, agentId, nextSeq: 2, archivedAt: null, updatedAt: now, cards: { [cardId]: card } };
+  controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: doc });
+  return card;
+};
+controls.cardDoc = agentId => agentSnapshot(agentId).metadata[CHOICES_METADATA_KEY] ?? null;
+function doChoicesRpc(input) {
+  controls.submitCalls.push(input);
+  const agentId = input.agentId;
+  const doc = controls.cardDoc(agentId);
+  if (input.action === 'get' || input.action === 'refresh') {
+    const archived = doc?.archivedAt != null || agentSnapshot(agentId).archivedAt != null;
+    const cards = Object.values(doc?.cards ?? {}).map(c => ({ ...c, state: archived ? 'archived' : c.submission ? (c.submission.sendFailed ? 'send_failed' : 'submitted') : Date.now() > c.expiresAt ? 'expired' : 'awaiting' }));
+    return Promise.resolve({ cards });
+  }
+  if (input.action === 'submit') {
+    if (rpcFailure) { const m = rpcFailure; rpcFailure = null; return Promise.reject(new Error(m)); }
+    if (!doc || !doc.cards[input.cardId]) return Promise.reject(new Error('卡片不存在'));
+    if (doc.archivedAt != null || agentSnapshot(agentId).archivedAt != null) return Promise.reject(new Error('会话已归档'));
+    const card = doc.cards[input.cardId];
+    const now = Date.now();
+    const messageId = choiceSubmitMessageId(agentId, input.cardId);
+    if (card.submission && !card.submission.sendFailed) return Promise.resolve({ card: { ...card, state: 'submitted' } });
+    const doSend = sub => {
+      controls.sendCalls.push({ agentId, messageId, text: buildChoiceSubmitMessage(card, sub) });
+      if (sendFailure) { const m = sendFailure; sendFailure = null; throw new Error(m); }
+    };
+    if (card.submission && card.submission.sendFailed) {
+      const sub = { ...card.submission, sendFailed: false };
+      try { doSend(sub); } catch { return Promise.resolve({ card: { ...card, state: 'send_failed' } }); }
+      const next = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: sub } } };
+      controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: next });
+      return Promise.resolve({ card: { ...next.cards[input.cardId], state: 'submitted' } });
+    }
+    if (now > card.expiresAt) return Promise.reject(new Error('卡片已过期'));
+    if (!card.actions.some(a => a.id === input.actionId)) return Promise.reject(new Error('动作不存在'));
+    const itemIds = new Set(card.items.map(i => i.id));
+    if (input.selectedIds.some(id => !itemIds.has(id))) return Promise.reject(new Error('条目不存在'));
+    const action = card.actions.find(a => a.id === input.actionId);
+    const selectedIds = action.submitsSelections === false ? [] : input.selectedIds;
+    const sub = { action: input.actionId, selectedIds, messageId, submittedAt: now, sendFailed: false };
+    const recorded = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: sub } } };
+    controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: recorded });
+    try { doSend(sub); } catch {
+      const failed = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: { ...sub, sendFailed: true } } } };
+      controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: failed });
+      return Promise.resolve({ card: { ...failed.cards[input.cardId], state: 'send_failed' } });
+    }
+    return Promise.resolve({ card: { ...recorded.cards[input.cardId], state: 'submitted' } });
+  }
+  return Promise.reject(new Error('unexpected action ' + input.action));
+}
+// 串行队列：忠实 MetadataTransactionManager 按 agentId 串行（并发提交首写获胜）。
+let rpcQueue = Promise.resolve();
+function hostChoicesRpc(input) {
+  const delay = input.action === 'submit' && submitDelayMs > 0 ? submitDelayMs : 0;
+  if (delay > 0) submitDelayMs = 0;
+  const run = rpcQueue.catch(() => {}).then(async () => {
+    if (delay > 0) await new Promise(r => setTimeout(r, delay));
+    return doChoicesRpc(input);
+  });
+  rpcQueue = run.catch(() => {});
+  return run;
+}
+export function useRpc(contract) {
+  useContext(HostContext);
+  return async input => {
+    if (contract.name === 'session-workbench.choices.control') return hostChoicesRpc(input);
+    throw new Error('unexpected rpc ' + contract.name);
+  };
+}
+controls.callChoicesRpc = input => hostChoicesRpc(input);
+
+// ---- 忠实时间线宿主：捕获真实 transformer/renderer 并渲染插件条目 ----
+export function createClient() {
+  return {
+    addTimelineTransformer(t) { controls.transformer = t; return () => { controls.transformer = null; }; },
+    addTimelineRenderer(r) { controls.renderer = r; return () => { controls.renderer = null; }; },
+  };
+}
+// 构造忠实 tool_call 条目（Antigravity mcp 形态 / DSH name 形态，取自 design §2 真实结构）。
+controls.toolCallItem = (form, input, status = 'completed') => {
+  const base = { type: 'tool_call', callId: 'call-' + Math.random().toString(36).slice(2, 8), detail: { type: 'unknown', input, output: null }, status, error: null };
+  if (form === 'antigravity') return { ...base, name: `paseo.${CHOICES_TOOL}`, mcp: { server: 'paseo', tool: CHOICES_TOOL } };
+  return { ...base, name: `mcp__paseo__${CHOICES_TOOL}` };
+};

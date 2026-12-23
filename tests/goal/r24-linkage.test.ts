@@ -174,10 +174,12 @@ test("R24 续跑联动：有未闭需求时续跑消息附带 <session-requireme
   const text = f.sends[0]!.text;
   assert.ok(text.includes("<session-requirements-open>"), "续跑必须附带未闭需求索引");
   assert.ok(text.includes("</session-requirements-open>"));
-  assert.ok(text.includes("R1") && text.includes("in_progress"));
-  assert.ok(text.includes("完成标准：实测导出成功"));
-  assert.ok(text.includes("停滞 2 轮"));
-  assert.ok(text.includes("R2"));
+  // 派单169 R66：续跑附带同一新排序精简索引（编号/标题/大小/还差/等谁），不再输出 doneWhen、停滞轮数、状态与备注。
+  assert.ok(text.includes("- R1 | 需求甲 | medium | 还差：未填写 | 等：无"));
+  assert.ok(text.includes("- R2 | 需求乙 | medium | 还差：未填写 | 等：用户"));
+  assert.ok(text.indexOf("- R1 ") < text.indexOf("- R2 "), "可推进的 R1 排在等用户的 R2 前");
+  assert.ok(!text.includes("完成标准：实测导出成功"), "doneWhen 不再进入索引，仍可在面板展开查看");
+  assert.ok(!text.includes("停滞 2 轮"), "按轮数停滞数不再展示");
   assert.ok(!text.includes("R3"), "已结束条目不进入索引");
   assert.ok(text.includes("doneWhen"), "续跑必须引导每轮自检并及时关闭已达成判据的条目");
   assert.ok(!BARE_GOAL.test(text), "零裸斜杠 goal 字样");
@@ -361,12 +363,13 @@ test("R24 统一入口：turn.after 停滞累计与目标续跑协同（同一 t
       assert.equal(doc.items[0].revision, 1);
       assert.equal(doc.items[0].updatedAt, 100);
       assert.equal(doc.updatedAt, 100);
-      // 目标侧：续跑已发送且携带刚累计的停滞轮数索引。
+      // 目标侧：续跑已发送且携带同一事务落定后的最新未闭索引（派单169 R66 起不再展示停滞轮数，数据仍静默累计）。
       assert.equal(fake.sends.length, 1);
       const text = fake.sends[0]!.text;
       assert.ok(text.includes("<session-requirements-open>"));
-      assert.ok(text.includes("停滞 1 轮"), "续跑索引必须反映同一回合累计后的停滞轮数");
-      assert.ok(text.includes("完成标准：实测导出成功"));
+      assert.ok(text.includes("- R1 | 需求甲 | medium | 还差：未填写 | 等：无"), "续跑索引反映同一回合后的最新未闭条目（新排序精简格式）");
+      assert.ok(!text.includes("停滞 1 轮"), "停滞轮数仅兼容读取，不再展示");
+      assert.ok(!text.includes("完成标准：实测导出成功"), "doneWhen 仍保留在完整数据与面板，但不进精简索引");
       assert.ok(!BARE_GOAL.test(text));
       assert.equal(fake.goal("a")!.continuationCount, 1);
       assert.equal(fake.goal("a")!.active, true);

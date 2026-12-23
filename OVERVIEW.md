@@ -39,9 +39,11 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 交互式根会话自动注入 `requirement_upsert` 与 `requirement_list` 工具（工具名与 cross-host-orchestrator 等提示词 100% 兼容；后台/子会话/非交互不注入，尊重宿主工具策略）。用户陆续提出的需求自动归集、按 R1..Rn 编号合并覆写为最新唯一要求、状态实时流转（pending/in_progress/waiting/done/cancelled），整批校验一次写入，防止长会话遗漏与前后矛盾。
 
-派单 77（R24）精简回显与完成判据：`requirement_upsert` / `requirement_list` 默认返回精简条目（不含全文 detail，根治长会话输出被截断落盘导致 AI 看不到其他未关闭条目），并始终附带确定性 nudges 提醒（陈旧在办停滞 ≥3 轮、雪球膨胀 detail≥800 字或 revision≥6、缺 doneWhen 完成判据）；`requirement_list` 可传 `includeDetail: true` 取全文、`ids`（最多 50 个）精确拉取指定编号。每条需求可写一句话 `doneWhen` 完成判据（实测达成什么即标 done；upsert 传空串/纯空白清空），提示词明确区分「修改原需求前提 → 更新原 id」与「可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条叠罗汉。每次打开交互根会话，确有未关闭需求时在需求规范之后注入 `<session-requirements-open>` 精简索引（默认 ≤12 条，超出附其余 N 条指引）；metadata 损坏按脱敏警告静默降级绝不阻塞打开，工具被禁用时仅注入只读索引不引导调用被禁工具。每回合结束静默累计 in_progress 条目的停滞轮数 staleTurns（封顶 999，不改 revision/updatedAt，无 in_progress 零写入，绝不向会话发消息），upsert 触碰条目即归零；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。
+派单 77（R24）精简回显与完成判据：`requirement_upsert` / `requirement_list` 默认返回精简条目（不含全文 detail，根治长会话输出被截断落盘导致 AI 看不到其他未关闭条目），并始终附带确定性 nudges 提醒；`requirement_list` 可传 `includeDetail: true` 取全文、`ids`（最多 50 个）精确拉取指定编号。每条需求可写一句话 `doneWhen` 完成判据（实测达成什么即标 done；upsert 传空串/纯空白清空），提示词明确区分「修改原需求前提 → 更新原 id」与「可独立验收的新阶段 → 单开新条并写清 doneWhen」，不再诱导往旧大条叠罗汉。每次打开交互根会话，确有未关闭需求时在需求规范之后注入 `<session-requirements-open>` 精简索引（默认 ≤12 条，超出附其余 N 条指引）；metadata 损坏按脱敏警告静默降级绝不阻塞打开，工具被禁用时仅注入只读索引不引导调用被禁工具。每回合结束静默累计 in_progress 条目的停滞轮数 staleTurns（封顶 999，不改 revision/updatedAt，无 in_progress 零写入，绝不向会话发消息），upsert 触碰条目即归零；旧 metadata（无 doneWhen/staleTurns）100% 无损兼容。
 
-输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按原生任务轨道几何展示：waiting 待确认醒目、单条手风琴展开进展备注、未完成项手动标记完成/取消、已结束项一键清理（清理到 0 胶囊自动收起）。视图经官方 useAgent 原生响应式读取，宿主广播全端同步，守护进程重启水合后自动恢复，绝不串会话。展开态在进展备注上方克制展示「完成标准：doneWhen」一行（派单 77 R24：让用户看到做到哪一步即关单；旧条目无完成判据不渲染），折叠态视觉 100% 保持原样。
+派单 169（R66，功能分支 `feat/requirement-order`，未发版）：需求清单改按「剩余工作量最小优先」排序并让依赖有代码依据。每项新增可选字段 `size`（small/medium/large，表示剩余量）、`remaining`（还差什么 ≤120 字）、`blockedBy:[{id,evidence}]`（在等谁及具体代码位置/接口/同一处代码文件依据，evidence 必填 ≤200 字）、`userPriority/userPriorityReason`（仅用户明确要求优先并写原话要点）；旧数据无新字段照常读取、不强制迁移，未知字段经 passthrough 保留不丢。程序整批校验 evidence 必填、引用不存在/已关闭/自身拒绝、按整批最终状态检测并拒绝循环等待；被等需求 done/cancelled 后（含 upsert、面板 set_status、clear_closed）自动从等待者移除对应 blockedBy，在 latestNote 记一条 `依赖已解除：`/`依赖部分解除：` 历史，全部解除恢复可推进但不擅改 status。唯一纯排序 `sortRequirements` 用于工具返回/注入索引/面板：可推进在前，被阻塞与等用户在后；可推进按 用户指定优先→剩余量小到大（未填按 medium）→已开始先于未开始→编号。返回 `next:{id,title,remaining}`（排序第一的已开始项，否则第一可推进项）；`requirement_upsert` 只回本次实际改动条目、summary、openIds、next 与最多 3 条可执行提醒——顺序不合理（标较大 in_progress 时列出可推进更小未开始项，要求立即并行或 changeNote 写原因）、依赖已解除可以开工、doneWhen 缺失；取消按轮数停滞提醒与膨胀提醒（staleTurns 仅兼容静默维护不再展示）。未关闭索引按新排序每项一行 `编号 | 标题 | 大小 | 还差：remaining | 等：等待编号/用户/无`，不再输出 doneWhen/latestNote/依据/停滞数，面板展开仍可见 doneWhen。需求工具规范重写压缩并新增立项拆分到可独立上线验收、doneWhen 写具体版本不写“最新版”、依赖先查代码、status 如实（没动手就是 pending）、更小新需求立即并行不叠大需求分支、大需求先设计再拆分、同插件并行开发逐个发版、汇报还剩几项/刚关闭哪项/下一个关闭哪项，总字数 1046→1022 不增。目标续跑逻辑与 choices 零改动（仅继续复用同一索引构造器）。追加一（合并与编批）：每项新增可选 `area`（所属插件/模块，≤80，比较忽略大小写与首尾空格）、`batch`（同一次发版的批次名，≤80）、`mergedInto`（已并入目标编号）；同批只表示一起开发/测试/发版并各自验收关闭，绝不参与排序、不让小项等大项。新增或首次填写 area 且有同 area 未完成项时，upsert 额外返回 `sameArea`（编号/标题/有效 size/remaining/batch，最多 5 条，无同类字段不出现、不是提醒不刷屏）。合并：对 ≤被并入项传 `mergedInto`，目标须存在、未关闭、非自身、未被并入、不成环，且同批由 AI 用目标条目的 `detail`+`doneWhen` 写成合并后完整要求（未更新目标 detail 整批拒绝）；程序只把被并入项存储层写成 `status:"cancelled"`+`mergedInto`（并保留内部恢复位供拆回），原文 detail、doneWhen 与 latestNote 历史原样保留供查询，绝不自动拼接重复正文；`summary.merged` 单列，不计完成也不计取消，胶囊/面板显示“已并入 Rx”。被并入项不可再直接改内容/状态/再并入；清空 `mergedInto`（空串/null）可拆回并恢复原状态，原内容完整。其他开放需求 `blockedBy` 指向被并入项时自动改指目标并保留 evidence；因此指向自身的引用移除并记历史，重复目标引用去重，后续目标关闭仍照常自动解除。`clear_closed` 与面板清理不计也不删除已并入来源。工具规范压缩旧句后纳入合并/编批规则，最终两工具齐备 1046→1045、仅 upsert 869→868、仅 list 273→261 字符均不增加。
+
+输入框上方「需求 · X/Y」胶囊（全完成/全取消/只剩待确认各有口径），点开面板按原生任务轨道几何展示：waiting 待确认醒目、单条手风琴展开进展备注、未完成项手动标记完成/取消、已结束项一键清理（清理到 0 胶囊自动收起）。视图经官方 useAgent 原生响应式读取，宿主广播全端同步，守护进程重启水合后自动恢复，绝不串会话。展开态在进展备注上方克制展示「完成标准：doneWhen」一行（派单 77 R24：让用户看到做到哪一步即关单；旧条目无完成判据不渲染）。派单 169（R66）起面板按同一 `sortRequirements` 顺序显示：标题下方紧凑元信息行展示大小徽标（小/中/大，旧数据默认中）、被阻塞「等待 Rx」与「还差：remaining」（旧数据未填写），展开被阻塞项逐条显示 `等待 Rx 的依据：evidence`；仅只读展示不做拖动，沿用宿主主题令牌与轨道几何，桌面与 390 宽均不溢出、不增多余留白，行高随元信息自然贴合。追加一：有 `batch` 的行在元信息行显示同一主题 accent 文本「批次：xxx」；已并入项收在已关闭区、无障碍标签与可见文字显示「已并入 Rx」（不再显示已取消），折叠不展示原文正文，展开额外显示「原要求：detail」并保留原完成标准与历史备注，已结束/已并入行无等待标签与关单按钮；仅只读展示，不做拖动。
 
 无损双键兼容：优先读新键 `session-workbench-requirements`，新键不存在时无缝回退旧键 `requirement-checklist`；首次写入迁至新键，旧键原样保留可安全回滚。极早期 `PASEO_HOME/plugin-settings/requirement-checklist` 文件账本继续一次性无损迁入（已有新/旧键跳过绝不覆盖、损坏隔离、失败幂等重试、旧文件原样保留）。
 
@@ -54,6 +56,10 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 未发送草稿统一保存在连接主机（`plugin-data/session-workbench` 下按会话隔离的 v2 存储），PC/浏览器/手机经官方订阅 `annotations.state.watch` 实时同步；快照携带 epoch 与单调 seq，重启/乱序不回退旧状态；写入失败不保存并经 `shared/sanitize.ts` 脱敏显示错误。归档保护：`workspace.archive.before` 先警告未发送草稿阻止非强制归档（派单 100-C L-5：底线 `>=0.22.0` 内该钩子必然在位，旧宿主降级分支已移除），用户确认后才由 `agent.archive.after` 清理；启动清扫只清理宿主明确确认归档（archivedAt）会话的草稿，不完整遍历零删除。
 
 草稿无损迁移：新目录尚无草稿而旧 `plugin-data/chat-annotations-mobile`（兼容极早期 `chat-annotations`）存在草稿时，启动自动只读拷贝迁移；严禁删除旧目录，确保可安全回滚；新目录已有数据绝不覆盖。
+
+## 多选卡片（R48 / R62）
+
+会话需要用户从 ≥2 个离散条目中挑选或确认时，AI 调用 `request_user_choices` 弹出可勾选的多选卡片，替代长段文字让用户逐条回复（用户原话「在会话让我确认的时候，应该用多选卡片的形式……不要一下子给我很多文字」）。Antigravity、DSH（`dsh-managed`）与定时任务创建的顶层会话均可用（均走交互根会话 `purpose:"interactive"`、`background:false`、无 `paseo.parent-agent-id`，经 Paseo HTTP MCP 暴露）。工具立即返回不阻塞执行器（不产生原生 permission 请求，天然兼容定时任务）；卡片经时间线 `addTimelineTransformer`/`addTimelineRenderer` 自绘，桌面与手机严格按宿主传入的 `layout.compact` 区分（派单 161 紧凑简洁设计 + 16:50 追加修正）：头部合并为一行（左标题最多两行无装饰图标，右灰色「已选 X/Y」+ >5 条无底色文字按钮「全选/清空」），有 hint 时紧跟间距 2；条目行单行桌面高 32 / 手机高 40、行距 0、多行（带说明或换行标题）上下内边距统一为桌面 6 / 手机 8（相邻条目视觉间隔差 ≤4px）、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选不铺灰底（桌面悬停/键盘聚焦浅底/焦点框）、长标题自然换行不截断；列表基于实际内容高度与滚动位置判定（桌面最大高度 420 / 手机 360，超出不足 1 行半直接完整显示；仍需滚动且未到底时下沿固定占位显示细分隔线与「下方还有内容」，点击向下滚一屏，滚到底后隐藏且底部按钮不跳动）；底部动作按钮桌面高 30 / 手机高 40，零勾选禁用主按钮并将原因写入无障碍提示（勾选不导致卡片高度跳动），提交中显示「发送中…」且宽度不跳变、防连点；提交 RPC 错误经 `formatDisplayError` 统一脱敏展示。用户提交后会话收到 `<session-workbench-choices submitted>` 结构化消息（cardId/action/selectedIds 独立，确定性 messageId + steer），卡片收成紧凑摘要（「已提交」+「动作 · N 项 · HH:mm」+ 最多 3 行可「展开全部」，零选纯动作仅显示动作名与时间）；刷新/换设备经 `agent.metadata["session-workbench-choices"]` 权威广播仍显示已提交；双端并发首写获胜不重复发消息；发送失败保留已选摘要、红色短句「发送失败」与「重试」（messageId 不变）；过期/归档仅标题+状态+一行说明不列条目。匹配器双形态兼容 Antigravity（`mcp.server==="paseo"`）与 DSH（`name=mcp__paseo__*`），以 `choiceInputKey` 指纹定位权威卡片；提交态经 `useAgent` 响应式读取（不烘焙进 transform 缓存）。所有文案纯文本渲染防注入，UI 令牌取自宿主主题；移动端所有可点元素 ≥40pt、长列表有界滚动不塌陷、支持键盘 Tab/空格操作。v1 不做自由文本输入；TTL 默认 72h（1–168 可调），每会话保留最近 20 张（未提交不淘汰）。
 
 ## 共享基础设施
 
@@ -74,9 +80,25 @@ npm.cmd test
 node scripts/check-host-compile.mjs . --managed-install
 ```
 
-`npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
+`npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移 + 多选卡片契约与服务）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期 + 多选卡片桌面/移动 E2E）。
 
 ## 版本说明 / Version notes
+
+### v0.3.3（2026-12-23）
+
+- 派单 169（R66）需求清单按剩余工作量排序、依赖须有代码依据、尽量并行：新增可选 `size/remaining/blockedBy/userPriority/userPriorityReason`（旧数据无损、未知字段保留）；唯一 `sortRequirements` 供工具返回/未闭索引/面板共用；整批校验 evidence、引用不存在/已关闭/自身与循环等待；被等需求关闭自动移除 blockedBy 并在 latestNote 记历史、恢复可推进不改 status；`next`（排序第一已开始项否则第一可推进项）；upsert 只回本次改动条目 + summary/openIds/next/最多 3 条可执行提醒（顺序不合理、依赖已解除可以开工、doneWhen 缺失），取消停滞与膨胀提醒，staleTurns 仅兼容读取；提示词新增立项拆分/具体版本/先查代码/如实状态/小需求立即并行/大需求先设计再拆分/同插件并行开发逐个发版/汇报口径，规范 1046→1022 字符；14 项改 1 项返回 7793→1161 字节（-85.1%；追加一增加 summary.merged 后最终 1172 字节、-85.0%）；面板显示大小、还差、等待 Rx 与展开依据，真实无头浏览器桌面与 390 宽零横向溢出。追加一（合并与编批，2026-12-23 20:10）：新增可选 `area/batch/mergedInto`；同 area 未完成项 `sameArea` 提示（≤5，不刷屏）；同一件事/须一起验收合并保留双方原话与全部要求、目标同批写全 detail+doneWhen、原文/判据/历史保留、可拆回原状态；依赖自动改指目标/自指移除记历史；`summary.merged` 单列不计完成取消，已并入项 clearClosed 保留；同 batch 只编批一起开发测试发版各自验收关闭、绝不改变剩余工作量排序；面板显示批次标签与「已并入 Rx」并可展开看原要求，真实无头浏览器桌面/390 零溢出；提示词再压缩后最终 1046→1045（仅 upsert 869→868、仅 list 273→261）仍不增加。目标续跑与 choices 零改动。
+### v0.3.2（2026-12-23）
+
+- **本版给用户带来的变化（发版说明）**
+  - **新增会话交互式多选卡片（R48 + R62）**：当会话需要从多项条目中挑选或确认（如日报筛选发送、待办勾选、文件列表确认）时，AI 调用 `request_user_choices` 弹出可勾选多选卡片，一键勾选发送，不再用大段编号文字让用户手打 `123456` 回复。支持 Antigravity、DSH（`dsh-managed`）与定时任务顶层会话，不阻塞执行器；提交后跨设备与刷新保持紧凑摘要（最多 3 行可「展开全部」），双端并发首写获胜不重复发消息，发送失败保留已选并可原地重试（确定性 `messageId` 不重复发送），过期或归档明确提示不可提交。
+  - **桌面与手机紧凑自适应布局**：按宿主 `layout.compact` 区分桌面（单行 32px、按钮 30px、列表上限 420px）与手机（单行 40px、全部可点热区 ≥40pt、列表上限 360px）；头部合并单行（「已选 X/Y」+ 超阈值无底色「全选/清空」）；16px 实心主题勾/灰色描边勾选框，已选行不铺灰底；多行条目（带说明或换行标题）行距节奏统一；超出不足 1 行半直接完整显示，仍需滚动且未到底时下沿以固定占位显示细分隔线与「下方还有内容」（点击向下滚一屏，到底隐藏且按钮不跳动）；勾选/清空与提交中（「发送中…」）卡片高度与按钮宽度均不跳变；支持键盘 Tab/空格操作，浅/深主题对比度全部达标。
+  - **门禁与基础设施同步**：同步共享门禁母版 `scripts/check-docs.mjs`、`scripts/check-host-compile.mjs` 与 `server/local-daemon-connection.ts`，测试页面同步 RN-web 样式展开与真实 Lucide 图标保真。本版独立发布多选卡片，不包含 R57 目标续跑重构与 R50 `waiting-user`，目标模式逻辑与线上 v0.3.1 完全一致。
+
+### v0.3.1（2026-12-23）
+
+- **v0.3.1 修复：通过 Paseo 宿主正常安装或自动更新后可直接启动（家-pc v0.3.0 安装失败）**
+  - **给用户的变化**：v0.3.0 开始，工作台启动时需要使用随插件安装的 `@getpaseo/client`，但安装清单漏写了“先安装运行时依赖”这一步，导致家-pc 在宿主里更新 v0.3.0 时编译找不到 `@getpaseo/client/node/lean`，更新失败并继续运行旧版 v0.2.1。v0.3.1 已在清单补上宿主认可的 `npm ci --omit=dev`，由宿主导入新版本时先安装工作台自己的运行依赖再编译启动；不需要手工删除重装，目标正文、需求、批注和旧目标迁移行为均不变。仍支持 Paseo `>=0.22.2`，SDK 对齐 0.22.3。
+  - **防复发门禁**：同步新版 `scripts/check-host-compile.mjs`。`--managed-install` 现在严格按真实 Paseo 0.22.3 宿主规则执行：仓库外干净副本中按 `paseo-plugin.json` 的 `build` 逐条原样运行；清单没写 `build` 就什么都不安装；有运行时 `dependencies` 却无安装步骤直接失败；`build` 试图运行仓库内脚本（如账号插件 v0.8.2 的 `node scripts/embed-runtime.mjs`）直接失败；依赖安装参数不同（灵动岛含 `--ignore-scripts`）或无依赖插件照常通过并真实编译。母版自测旧版 0/4→新版 4/4；证据与真实隔离宿主从 v0.2.1 Git 安装再 `paseo plugin update` 升级 v0.3.1 的安装、运行、旧目标迁移记录见 `fix-154/report-154-b.md` 第五阶段（不入 Git）。
 
 ### v0.3.0（2026-12-23）
 

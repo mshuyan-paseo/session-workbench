@@ -48,7 +48,7 @@ const fireTurnAfter = (f: Awaited<ReturnType<typeof fixture>>, agentId: string) 
   ) as Promise<void>;
 
 describe("R24 agent.open.before 注入未闭需求精简索引", () => {
-  it("有未关闭需求：规范提示词之后追加 <session-requirements-open> 索引（含 id/status/doneWhen）", async () => {
+  it("有未关闭需求：规范提示词之后追加 <session-requirements-open> 索引（派单169 R66：含编号/标题/大小/还差/等谁，不含 doneWhen 与停滞数）", async () => {
     const f = await fixture("r24-open-inject-");
     try {
       f.paseo.seedDoc("agent-a", docWith("agent-a", [
@@ -63,9 +63,13 @@ describe("R24 agent.open.before 注入未闭需求精简索引", () => {
       const index = prompts.find(text => text.startsWith("<session-requirements-open>"));
       expect(index).toBeTruthy();
       expect(index).toContain("R1");
-      expect(index).toContain("in_progress");
-      expect(index).toContain("完成标准：实测导出成功");
-      expect(index).toContain("停滞 2 轮");
+      // 派单169 R66：按新排序逐项精简输出；旧数据未填大小按 medium、未填剩余标“未填写”。
+      expect(index).toContain("- R1 | 需求R1 | medium | 还差：未填写 | 等：无");
+      expect(index).toContain("- R2 | 待办 | medium | 还差：未填写 | 等：无");
+      expect(index!.indexOf("- R1 ")).toBeLessThan(index!.indexOf("- R2 ")); // 同为 medium 时已开始的 R1 在前
+      expect(index).not.toContain("完成标准");
+      expect(index).not.toContain("实测导出成功");
+      expect(index).not.toContain("停滞");
       expect(index).toContain("R2");
       expect(index).not.toContain("R3"); // 已结束不进入索引
       expect(index).not.toContain("x".repeat(50));

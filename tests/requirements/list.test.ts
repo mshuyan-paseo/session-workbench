@@ -39,8 +39,9 @@ describe("requirement_list 筛选与统计", () => {
       // 派单 77（R24）：list 始终返回 nudges（无提醒为空数组）。
       expect(result.structuredContent).toEqual({
         ok: true,
-        summary: { total: 0, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 0 },
+        summary: { total: 0, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 0, merged: 0 },
         openIds: [],
+        next: null,
         items: [],
         nudges: [],
       });
@@ -52,11 +53,12 @@ describe("requirement_list 筛选与统计", () => {
     try {
       await f.seed("agent-a");
       const result = await f.callList("agent-a");
-      expect(result.structuredContent.items.map((item: any) => item.id)).toEqual(["R1", "R2", "R3", "R4", "R5"]);
+      // 派单169 R66：未完成按剩余工作量新顺序（同为 medium：已开始 R3 先于未开始 R1/R2），已结束沉底 done→cancelled。
+      expect(result.structuredContent.items.map((item: any) => item.id)).toEqual(["R3", "R1", "R2", "R4", "R5"]);
       expect(result.structuredContent.summary).toEqual({
-        total: 5, activeTotal: 4, pending: 2, inProgress: 1, waiting: 0, done: 1, cancelled: 1,
+        total: 5, activeTotal: 4, pending: 2, inProgress: 1, waiting: 0, done: 1, cancelled: 1, merged: 0,
       });
-      expect(result.structuredContent.openIds).toEqual(["R1", "R2", "R3"]);
+      expect(result.structuredContent.openIds).toEqual(["R3", "R1", "R2"]);
     } finally { await f.dispose(); }
   });
 
@@ -66,7 +68,7 @@ describe("requirement_list 筛选与统计", () => {
       await f.seed("agent-a");
       const ids = async (status: string) =>
         (await f.callList("agent-a", { status })).structuredContent.items.map((item: any) => item.id);
-      expect(await ids("open")).toEqual(["R1", "R2", "R3"]);
+      expect(await ids("open")).toEqual(["R3", "R1", "R2"]);
       expect(await ids("pending")).toEqual(["R1", "R2"]);
       expect(await ids("in_progress")).toEqual(["R3"]);
       expect(await ids("waiting")).toEqual([]);
@@ -75,7 +77,7 @@ describe("requirement_list 筛选与统计", () => {
       // 筛选不影响全量统计与 openIds。
       const done = await f.callList("agent-a", { status: "done" });
       expect(done.structuredContent.summary.total).toBe(5);
-      expect(done.structuredContent.openIds).toEqual(["R1", "R2", "R3"]);
+      expect(done.structuredContent.openIds).toEqual(["R3", "R1", "R2"]);
     } finally { await f.dispose(); }
   });
 
@@ -87,12 +89,12 @@ describe("requirement_list 筛选与统计", () => {
       await f.callUpsert("agent-a", [{ id: "R2", status: "waiting", changeNote: "等用户确认导出格式" }]);
       const all = await f.callList("agent-a");
       expect(all.structuredContent.summary).toEqual({
-        total: 5, activeTotal: 4, pending: 1, inProgress: 1, waiting: 1, done: 1, cancelled: 1,
+        total: 5, activeTotal: 4, pending: 1, inProgress: 1, waiting: 1, done: 1, cancelled: 1, merged: 0,
       });
-      expect(all.structuredContent.openIds).toEqual(["R1", "R2", "R3"]);
+      expect(all.structuredContent.openIds).toEqual(["R3", "R1", "R2"]);
       const ids = async (status: string) =>
         (await f.callList("agent-a", { status })).structuredContent.items.map((item: any) => item.id);
-      expect(await ids("open")).toEqual(["R1", "R2", "R3"]);
+      expect(await ids("open")).toEqual(["R3", "R1", "R2"]);
       expect(await ids("waiting")).toEqual(["R2"]);
       const waiting = (await f.callList("agent-a", { status: "waiting" })).structuredContent.items[0];
       expect(waiting).toMatchObject({ id: "R2", status: "waiting", latestNote: "等用户确认导出格式" });

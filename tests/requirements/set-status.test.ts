@@ -46,7 +46,7 @@ describe("set_status 手动关单事务", () => {
       await f.callUpsert("agent-a", [{ title: "甲" }, { title: "乙" }]);
       const view = await f.setStatus("agent-a", "R2", "cancelled");
       expect(view.items.find(entry => entry.id === "R2")).toMatchObject({ status: "cancelled", latestNote: "用户手动取消", revision: 2 });
-      expect(view.summary).toEqual({ total: 2, activeTotal: 1, pending: 1, inProgress: 0, waiting: 0, done: 0, cancelled: 1 });
+      expect(view.summary).toEqual({ total: 2, activeTotal: 1, pending: 1, inProgress: 0, waiting: 0, done: 0, cancelled: 1, merged: 0 });
       expect(view.sessionState).toBe("active");
       // 编号永不复用：后续新增继续前进。
       const next = await f.callUpsert("agent-a", [{ title: "丙" }]);
@@ -127,7 +127,7 @@ describe("set_status 手动关单事务", () => {
       ]);
       const view = await f.callControl("agent-a");
       expect(view.summary).toEqual({
-        total: 3, activeTotal: 2, pending: 0, inProgress: 0, waiting: 1, done: 1, cancelled: 1,
+        total: 3, activeTotal: 2, pending: 0, inProgress: 0, waiting: 1, done: 1, cancelled: 1, merged: 0,
       });
     } finally { await f.dispose(); }
   });

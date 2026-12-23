@@ -8,6 +8,9 @@ import { requirementViewOf } from './shared/requirements.ts';
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE）。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
+// 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（零运行时依赖）。
+import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+export { Icon };
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
@@ -152,26 +155,23 @@ export function useRpc(contract) {
   const hostId = useContext(HostContext);
   return async input => hostRpc(hostId, contract, input);
 }
-const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   // RN View 基础样式：display:flex / flexDirection:column / alignItems:stretch / flexShrink:0，
   // box-sizing: border-box；testID 透传为 data-testid 供真实 DOM 定位与测高（派单 79 布局保真）。
-  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
 });
-// RN lineHeight 是绝对像素；CSS 无单位 lineHeight 会被当作 fontSize 乘数。忠实 RN 语义转 px（派单 83）。
-const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
 export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
-// R57 待改项（未提交）：对齐真实宿主 0.22.3 ComposerPill 布局。
+// R57：对齐真实宿主 0.22.3 ComposerPill 布局（保留分支的真实限宽）。
 // 安装包 app-dist 中 ComposerPill 给 Pill 传 style:{maxWidth:160}，Pill 的 Text numberOfLines:1 + flexShrink:1，
 // 即胶囊最宽 160、单行省略号截断；旧替身裸 button 无 maxWidth 导致 390 宽假超宽。
+// Icon 采用主分支共享 rn-test-primitives.jsx 的真实 Lucide 图标（文件头部已 import 并 re-export），不再本地裸 span。
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}
   style={{ maxWidth: 160, display: 'inline-flex', alignItems: 'center', minWidth: 0, flexShrink: 1 }}>
   <span data-composer-pill-label="true" style={{ display: 'block', minWidth: 0, flexShrink: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
 </button>;
-export const Icon = ({ name }) => <span data-icon={name} />;
 // 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
 // data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
 // 派单 135-B R1：文字色取主题 foreground（官方 Markdown 同语义），随主题切换重渲染。
@@ -179,8 +179,8 @@ export const Markdown = ({ children }) => { useFixtureRevision(); return <div da
 // RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
 // 派单 83：忠实 contentContainerStyle（内容容器包裹，承载 paddingBottom 等），与原生替身一致。
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
-  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
-    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
+    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
   </div>
 );
 export const useToast = () => ({
@@ -196,7 +196,7 @@ export const copyText = async text => {
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
-  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...flat(style) }}
+  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...rnStyle(style) }}
     {...(value !== undefined ? { value } : { defaultValue })}
     onChange={event => onChangeText(event.target.value)} />
 );
@@ -367,7 +367,20 @@ controls.seedRequirements = (agentId, items) => {
     version: 1, agentId, nextSeq: items.length + 1, archivedAt: null, updatedAt: now,
     items: items.map((item, index) => ({
       id: 'R' + (index + 1), title: item.title, detail: item.detail ?? '', status: item.status ?? 'pending',
-      revision: 1, latestNote: item.latestNote, doneWhen: item.doneWhen, createdAt: now, updatedAt: now,
+      revision: 1,
+      ...(item.latestNote !== undefined ? { latestNote: item.latestNote } : {}),
+      ...(item.doneWhen !== undefined ? { doneWhen: item.doneWhen } : {}),
+      ...(item.size !== undefined ? { size: item.size } : {}),
+      ...(item.remaining !== undefined ? { remaining: item.remaining } : {}),
+      ...(item.blockedBy !== undefined ? { blockedBy: item.blockedBy } : {}),
+      ...(item.userPriority !== undefined ? { userPriority: item.userPriority } : {}),
+      ...(item.userPriorityReason !== undefined ? { userPriorityReason: item.userPriorityReason } : {}),
+      ...(item.area !== undefined ? { area: item.area } : {}),
+      ...(item.batch !== undefined ? { batch: item.batch } : {}),
+      ...(item.mergedInto !== undefined ? { mergedInto: item.mergedInto } : {}),
+      ...(item.mergedFromStatus !== undefined ? { mergedFromStatus: item.mergedFromStatus } : {}),
+      ...(item.staleTurns !== undefined ? { staleTurns: item.staleTurns } : {}),
+      createdAt: now, updatedAt: now,
     })),
   };
   controls.setAgentMetadata(agentId, { [REQ_KEY]: doc });
@@ -383,7 +396,8 @@ function hostRequirementRpc(hostId, input) {
   if (input.action === 'clear_closed') {
     // 派单 89-B：对齐 service.clearClosed（service.ts:88-98）——无文档/已归档/空清单幂等返回隐藏视图，无可清理项零写入。
     if (!doc || doc.archivedAt !== null || doc.items.length === 0) return Promise.resolve(requirementViewOf(doc));
-    const items = doc.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    // 派单169 追加一：已并入项（cancelled+mergedInto）是目标可查来源，clear_closed 保留。
+    const items = doc.items.filter(item => (item.status !== 'done' && item.status !== 'cancelled') || (typeof item.mergedInto === 'string' && item.mergedInto.trim().length > 0));
     if (items.length === doc.items.length) return Promise.resolve(requirementViewOf(doc));
     const next = { ...doc, items, updatedAt: now };
     controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
@@ -399,9 +413,27 @@ function hostRequirementRpc(hostId, input) {
       return Promise.reject(new Error(`需求编号 ${input.itemId} 不存在，无法修改状态。当前有效编号：${validIds.length ? validIds.join(', ') : '（无）'}`));
     }
     if (target.status === input.status) return Promise.resolve(requirementViewOf(doc));
-    const items = doc.items.map(item => item.id === input.itemId
-      ? { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now }
-      : { ...item });
+    if (typeof target.mergedInto === 'string' && target.mergedInto.trim().length > 0) {
+      return Promise.reject(new Error(`需求 ${input.itemId} 已并入 ${target.mergedInto}，不可直接修改；如需改动请先拆回（清空 mergedInto 恢复原状态）`));
+    }
+    // 派单 169（R66）：对齐 service.setStatus——关闭后被等需求从其他条目的 blockedBy 自动移除，
+    // 等待者 revision+1 并在 latestNote 记一条自动解除历史（不改等待者 status）。
+    const closedLabel = input.status === 'done' ? '已完成' : '已取消';
+    const items = doc.items.map(item => {
+      if (item.id === input.itemId) return { ...item, status: input.status, latestNote: input.status === 'done' ? '用户手动标记完成' : '用户手动取消', revision: item.revision + 1, updatedAt: now };
+      if (typeof item.mergedInto === 'string' && item.mergedInto.trim().length > 0) return { ...item };
+      if (!Array.isArray(item.blockedBy) || !item.blockedBy.some(dep => dep.id === input.itemId)) return { ...item };
+      const kept = item.blockedBy.filter(dep => dep.id !== input.itemId);
+      const nextItem = { ...item };
+      if (kept.length > 0) nextItem.blockedBy = kept; else delete nextItem.blockedBy;
+      const canStart = item.status === 'pending' || item.status === 'in_progress';
+      nextItem.latestNote = kept.length === 0
+        ? `依赖已解除：${input.itemId}（${closedLabel}）已关闭，已自动移除 blockedBy。${canStart ? '现在可以开工。' : ''}`
+        : `依赖部分解除：${input.itemId}（${closedLabel}）已关闭，已自动移除对应 blockedBy，仍等待 ${kept.map(dep => dep.id).join('、')}。`;
+      nextItem.revision = item.revision + 1;
+      nextItem.updatedAt = now;
+      return nextItem;
+    });
     const next = { ...doc, items, updatedAt: now };
     controls.setAgentMetadata(agentId, { [REQ_KEY]: next });
     return Promise.resolve(requirementViewOf(next));
@@ -503,6 +535,9 @@ export function createClient(hostId = 's1') {
     addKeybinding() { return () => {}; },
     // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
     addSlashCommand() { return () => {}; },
+    // R48 多选卡片时间线注册替身（桌面/移动均支持）。
+    addTimelineRenderer() { return () => {}; },
+    addTimelineTransformer() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
     // R57 pending：官方 usePaseo().agents.list({subscribe}) 观察替身，供真实 goalStore 补齐 waiting/permissions 字段。
     paseo: {

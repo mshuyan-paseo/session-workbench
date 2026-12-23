@@ -131,11 +131,11 @@ describe("统计口径与视图构造", () => {
 
   it("activeTotal = pending + inProgress + waiting + done；total = activeTotal + cancelled", () => {
     expect(summarizeRequirements(mixed)).toEqual({
-      total: 5, activeTotal: 4, pending: 1, inProgress: 1, waiting: 0, done: 2, cancelled: 1,
+      total: 5, activeTotal: 4, pending: 1, inProgress: 1, waiting: 0, done: 2, cancelled: 1, merged: 0,
     });
     expect(summarizeRequirements([])).toEqual(EMPTY_SUMMARY);
     expect(summarizeRequirements([item({ status: "cancelled" })])).toEqual({
-      total: 1, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 1,
+      total: 1, activeTotal: 0, pending: 0, inProgress: 0, waiting: 0, done: 0, cancelled: 1, merged: 0,
     });
   });
 
@@ -146,7 +146,7 @@ describe("统计口径与视图构造", () => {
       item({ id: "R3", status: "cancelled" }),
     ];
     expect(summarizeRequirements(withWaiting)).toEqual({
-      total: 3, activeTotal: 2, pending: 0, inProgress: 0, waiting: 1, done: 1, cancelled: 1,
+      total: 3, activeTotal: 2, pending: 0, inProgress: 0, waiting: 1, done: 1, cancelled: 1, merged: 0,
     });
     expect(requirementSessionState(summarizeRequirements(withWaiting))).toBe("active");
     expect(requirementSessionState(summarizeRequirements([item({ status: "waiting" })]))).toBe("active");
@@ -163,8 +163,9 @@ describe("统计口径与视图构造", () => {
     expect(requirementSessionState(summarizeRequirements([item({ status: "done" }), item({ id: "R2", status: "in_progress" })]))).toBe("active");
   });
 
-  it("openIds 含 pending / in_progress / waiting，保持清单顺序", () => {
-    expect(openRequirementIds(mixed)).toEqual(["R1", "R2"]);
+  it("openIds 含 pending / in_progress / waiting，按新执行顺序输出（派单169 R66）", () => {
+    // 同为默认 medium：已开始的 R2(in_progress) 先于未开始的 R1(pending)。
+    expect(openRequirementIds(mixed)).toEqual(["R2", "R1"]);
     expect(openRequirementIds([])).toEqual([]);
     expect(openRequirementIds([item({ status: "done" }), item({ id: "R2", status: "cancelled" })])).toEqual([]);
     expect(openRequirementIds([
@@ -172,7 +173,7 @@ describe("统计口径与视图构造", () => {
       item({ id: "R2", status: "done" }),
       item({ id: "R3", status: "in_progress" }),
       item({ id: "R4", status: "pending" }),
-    ])).toEqual(["R1", "R3", "R4"]);
+    ])).toEqual(["R3", "R4", "R1"]);
   });
 
   it("HIDDEN_VIEW 是冻结的零值视图", () => {
@@ -231,8 +232,8 @@ describe("clearableRequirementCount 可清理条数", () => {
   });
 });
 
-describe("partitionRequirements 未完成置顶/已结束沉底", () => {
-  it("open 组 in_progress → waiting → pending，closed 组 done 先于 cancelled，同状态严格保持原顺序", () => {
+describe("partitionRequirements 未完成置顶/已结束沉底（顺序取自 sortRequirements 唯一实现）", () => {
+  it("open 组可推进在前（同为 medium 时已开始先于未开始），等用户在后；closed 组 done 先于 cancelled 保持稳定", () => {
     const items = [
       item({ id: "R1", status: "pending" }),
       item({ id: "R2", status: "done" }),
@@ -246,7 +247,7 @@ describe("partitionRequirements 未完成置顶/已结束沉底", () => {
       item({ id: "R10", status: "waiting" }),
     ];
     const { open, closed } = partitionRequirements(items);
-    expect(open.map(entry => entry.id)).toEqual(["R3", "R6", "R9", "R10", "R1", "R5"]);
+    expect(open.map(entry => entry.id)).toEqual(["R3", "R6", "R1", "R5", "R9", "R10"]);
     expect(closed.map(entry => entry.id)).toEqual(["R2", "R7", "R4", "R8"]);
   });
 

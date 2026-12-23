@@ -161,7 +161,7 @@ describe("requirement_upsert 事务语义", () => {
       await f.callUpsert("agent-a", [{ title: "甲" }, { title: "乙" }, { title: "丙" }]);
       const cancelled = await f.callUpsert("agent-a", [{ id: "R2", status: "cancelled", changeNote: "用户撤销" }]);
       expect(cancelled.structuredContent.summary).toEqual({
-        total: 3, activeTotal: 2, pending: 2, inProgress: 0, waiting: 0, done: 0, cancelled: 1,
+        total: 3, activeTotal: 2, pending: 2, inProgress: 0, waiting: 0, done: 0, cancelled: 1, merged: 0,
       });
       expect(cancelled.structuredContent.openIds).toEqual(["R1", "R3"]);
       expect(cancelled.structuredContent.items.find((item: any) => item.id === "R2")).toMatchObject({ status: "cancelled", latestNote: "用户撤销" });
