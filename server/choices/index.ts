@@ -3,13 +3,16 @@ import { buildChoicePrompt, CHOICES_METADATA_KEY, choicesRpc, shouldInjectChoice
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { createChoiceTools } from "./agent-tools.ts";
-import { ChoiceService } from "./service.ts";
+import { ChoiceService, type ChoiceClock } from "./service.ts";
 import { ChoiceStore } from "./store.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
 export interface ChoiceServerOptions {
   tx?: MetadataTransactionManager;
+  clock?: ChoiceClock;
+  /** 统一入口与 R50 waitingUser 协同时传入：同事务同步等待项，提示词改由 waitingUser 合并一次注入不重复。 */
+  waitingUser?: unknown;
 }
 
 /**
@@ -19,6 +22,7 @@ export interface ChoiceServerOptions {
 export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
   const ownsTx = options.tx === undefined;
   const tx = options.tx ?? new MetadataTransactionManager();
+  const hasWaitingUser = options.waitingUser !== undefined;
   let service: ChoiceService | undefined;
   let disposed = false;
   const log = (message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`);
@@ -30,7 +34,7 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       const store = new ChoiceStore(paseo.agents, tx);
       const send = (agentId: string, text: string, opts: { messageId: string; activeTurnBehavior: string }) =>
         paseo.agents.ref(agentId).send(text, { messageId: opts.messageId, activeTurnBehavior: "steer" });
-      service = new ChoiceService(store, { send });
+      service = new ChoiceService(store, { send, clock: options.clock, syncWaitingUser: hasWaitingUser });
     }
     return service;
   };
@@ -42,7 +46,8 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       const tools = request.capabilities?.tools === false
         ? []
         : createChoiceTools(ensure).filter(tool => !disabled.has(tool.name));
-      const prompt = request.capabilities?.appendSystemPrompt === false
+      // 与 R50 waitingUser 协同时，由 waitingUser.openBefore 按合并工具集一次性注入 ≤4 行指引，避免重复。
+      const prompt = hasWaitingUser || request.capabilities?.appendSystemPrompt === false
         ? undefined
         : buildChoicePrompt(tools.map(tool => tool.name));
       if (!tools.length && !prompt) return;

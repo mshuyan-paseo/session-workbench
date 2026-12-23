@@ -10,6 +10,7 @@ import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
+import { createWaitingUserHandlers } from "./server/waiting-user/index.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import {
   createLocalGoalWake,
@@ -46,8 +47,10 @@ export default function contribute(server: PluginServerContext, options: Session
   const log = options.log ?? ((message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`));
   const tx = new MetadataTransactionManager();
   const requirements = createRequirementHandlers({ tx });
-  // R48（派单 170 / 135 移植）：多选卡片与目标/需求共享同一按 agentId 串行事务管理器。
-  const choices = createChoiceHandlers({ tx });
+  // R50（派单 158 第一段）：等待用户确认与多选卡片/目标/需求共享同一按 agentId 串行事务管理器。
+  const waitingUser = createWaitingUserHandlers({ tx });
+  // R48（派单 170 / 135 移植）：多选卡片与等待用户确认同事务原子同步，提示词由 waitingUser 合并一次注入。
+  const choices = createChoiceHandlers({ tx, waitingUser });
   // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
@@ -119,11 +122,14 @@ export default function contribute(server: PluginServerContext, options: Session
       const withGoal = goal.onOpenBefore(base);
       const goalReq = (withGoal ?? base) as typeof request;
       const withChoices = await choices.openBefore({ request: goalReq });
-      return withChoices ?? withGoal ?? withRequirements;
+      const choiceReq = (withChoices ?? goalReq) as typeof request;
+      const withWaitingUser = await waitingUser.openBefore({ request: choiceReq });
+      return withWaitingUser ?? withChoices ?? withGoal ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
       await requirements.turnBefore(event, context);
+      await waitingUser.turnBefore(event, context);
       await goal.onTurnBefore(event);
     }),
     server.addHook("agent.turn.after", async (event, context) => {
@@ -131,6 +137,7 @@ export default function contribute(server: PluginServerContext, options: Session
       // 派单 77（R24）：需求停滞累计先行（与目标共用同一按 agentId 串行事务队列），
       // 目标续跑附带的未闭索引因此反映本回合累计后的最新停滞轮数。
       await requirements.turnAfter(event, context);
+      await waitingUser.turnAfter(event, context);
       await goal.onTurnAfter(event);
     }),
     server.addHook("agent.archive.after", async (event, context) => {
@@ -138,6 +145,7 @@ export default function contribute(server: PluginServerContext, options: Session
       await requirements.archiveAfter(event, context);
       await annotations.archiveAfter(event);
       await choices.archiveAfter(event, context);
+      await waitingUser.archiveAfter(event, context);
       try {
         await goal.archive(event.agent.id);
       } catch (error) {
@@ -200,6 +208,7 @@ export default function contribute(server: PluginServerContext, options: Session
     for (const unhook of unhooks) unhook();
     await requirements.dispose();
     await choices.dispose();
+    await waitingUser.dispose();
     annotations.dispose();
     await goal.dispose();
     await tx.dispose();

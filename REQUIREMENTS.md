@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-23`（派单 155：将 R48 通用多选卡片 REQ-25 移植到 R57 基线 `feat/choice-card-r57`，适配 0.22.3 宿主与 REQ-24 显示漏斗/共享事务/有界测试资产契约）
+- 最后更新：`2026-12-23`（派单 158：根治测试页面 RN 样式与 Lucide 图标失真，新增 R50「等待用户确认」第一段 REQ-26，不碰 goal 目录与灵动岛）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -800,6 +800,7 @@
   - `tests/choices/service.test.ts` :: `submit: 发送失败写脱敏 warning 日志且按卡节流`
   - `tests/choices/service.test.ts` :: `dispose: 共享 MetadataTransactionManager 不被 choices.dispose 提前销毁`
   - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染卡片（标题+6 勾选行）`
+  - `tests/choices-browser.mjs` :: `桌面: 视觉保真——未选/已选图标真实可见且不同、按钮左右内边距≥10px、卡片可见边框、行高≥44px`
   - `tests/choices-browser.mjs` :: `桌面: DSH name 形态渲染卡片`
   - `tests/choices-browser.mjs` :: `桌面: 勾选切换（真实点击）`
   - `tests/choices-browser.mjs` :: `桌面: 全选/全不选（>5 条）`
@@ -822,6 +823,32 @@
   - `tests/choices-native.mjs` :: `原生: 窄屏卡片不溢出且提交回显完整`
   - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
 
+### REQ-26：「等待用户确认」唯一事实数据、轻量文字确认工具与精确清除（R50 第一段）
+- 状态：`active`
+- 来源：派单 155 设计（`artifacts/self-check-133/design-waiting-user.md` 主控批准）+ 派单 158（`artifacts/self-check-133/dispatch-158-r50-impl.md` 第一段修订，本段不碰 `shared/goal/**`、`server/goal/**`、`client/goal/**` 与灵动岛）。
+- 原始需求：在 `agent.metadata["session-workbench-waiting-user"]` 维护会话级唯一的「等待用户确认」事实（来源为未提交多选卡片 + 轻量纯文字确认工具 `request_user_confirmation`），附一句摘要与过期时间；在用户回复、卡片提交、模型撤销、归档或过期后准确清除，排除子会话通知、跨会话消息、定时任务、变更请求更新、续跑消息与卡片提交消息；不误清同回合新建卡片；提示词精简合并且不与 Claude 原生提问重复登记。
+- 验收场景与真实宿主契约：
+  1. 唯一存储键 `agent.metadata["session-workbench-waiting-user"]`（`shared/waiting-user.ts`），与 `choices`/`requirements`/`goal` 共享同一按 `agentId` 串行的 `MetadataTransactionManager`，并发写互不覆盖；损坏或归属不符读侧返回 `null` 绝不抛错、写侧保护原数据不覆写。过期完全由读侧纯函数 `deriveActiveWaitingUser`/`deriveExpiredWaitingUser` 按当前时间现算（本段不写目标停机事实）。
+  2. 两大来源：① `ChoiceService.createCard` 同事务原子写入 `card:<cardId>`（摘要取 `card.title`、过期取 `card.expiresAt`）；`ChoiceService.submit` 仅在发送成功（`sendFailed===false`）后同事务移除对应 `card:<cardId>`（多张卡提交一张另一张保留；发送失败保留待重试成功后清除）；② 轻量工具 `request_user_confirmation`（与 `request_user_choices` 同开放范围）：`action:"wait"` 执行前查实时快照 `pendingPermissions` 防重（Claude 原生提问在位时跳过不写盘），覆盖更新 `text_confirm` 不动卡片；`action:"clear"` 默认仅撤销 `text_confirm`，撤销指定卡片必须传 `cardId`，不提供 `scope:"all"`。不挂 `agent.permission.before`。
+  3. 合并提示词 `buildUserConfirmationPrompt` ≤4 行，仅工具实际附着时一次性注入，不与多选卡片重复，含 Claude `AskUserQuestion` 防重说明。
+  4. 精确清除（对照 Paseo 0.22.3 源码：`envelope.js:293-366`、`agent-manager.js:201-205`、`sqlite-backend.js:144`、`source-row.js:2-16` 毫秒 ISO 时间戳 + 单调 `seqStart`）：同一清除函数 `WaitingUserService.reconcileUserReplies` 同时接入 `agent.turn.before` 与 `agent.turn.after`（`completed`/`failed`/`canceled` 全覆盖），读取本回合全部入站消息；排除 `paseo-agent-message:` / `paseo-system:` / `paseo-change-request:` 及 `session-workbench:` 插件合成消息；仅清除 `item.createdAt < 用户消息时间` 的等待项（同毫秒同刻以时间线先后为准，判不出先后保守保留，绝不误清同回合先消息后新建卡片，且覆盖运行中插话与 `turn.before` 空时间线）；读时间线失败保留等待并在下一次钩子放宽窗口补判（无轮询）；归档 `agent.archive.after` 清空并记 `archivedAt`。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/waiting-user/contract.test.ts` :: `R50 schema: request_user_confirmation wait/clear 契约与禁止 scope:all`
+  - `tests/waiting-user/contract.test.ts` :: `R50 parse: 损坏或归属不符的 metadata 返回 null 且绝不抛错`
+  - `tests/waiting-user/contract.test.ts` :: `R50 derive: 读侧按时间判定活跃与自然过期（归档优先屏蔽）`
+  - `tests/waiting-user/contract.test.ts` :: `R50 inbound: 识别全部入站并严格排除子会话通知/跨会话消息/定时任务/变更请求/续跑/卡片提交`
+  - `tests/waiting-user/contract.test.ts` :: `R50 ordering: item.createdAt < 用户消息时间清除；同回合先消息后建卡保留；同刻以时间线先后为准；判不出保留`
+  - `tests/waiting-user/contract.test.ts` :: `R50 prompt: 合并后提示词≤4行、按附着工具按需生成、含 Claude 原生提问防重说明`
+  - `tests/waiting-user/service.test.ts` :: `R50 必测 1: 用户回复但 turn.before 读到空时间线 → 回合结束后（completed/failed/canceled）清除`
+  - `tests/waiting-user/service.test.ts` :: `R50 必测 2: 运行中插入用户消息 → 该回合结束后清除（即使无新 turn.before）`
+  - `tests/waiting-user/service.test.ts` :: `R50 必测 3: 同一回合先收到用户消息、后新建卡片 → 卡片等待保留`
+  - `tests/waiting-user/service.test.ts` :: `R50 必测 4: 子会话通知/跨会话消息/定时任务/变更请求/续跑消息/卡片提交消息均不误清`
+  - `tests/waiting-user/service.test.ts` :: `R50 必测 5: 两张卡片提交一张另一张保留；发送失败保留、重试成功后清除`
+  - `tests/waiting-user/service.test.ts` :: `R50 修订 #3/#4: clear 默认只撤 text_confirm、撤卡须给 cardId；原生 pendingPermissions 防重不写盘`
+  - `tests/waiting-user/service.test.ts` :: `R50 必测 6: 读取时间线失败保留等待并在下一次钩子补判（零轮询）；归档清除；损坏数据不抛错；与需求/目标并发写互不覆盖`
+  - `tests/shared/unified-server.test.ts` :: `统一入口：R48 工具经真实 open.before 链提供给 Antigravity、DSH 与定时任务顶层会话（子会话/background 不附着）`
+
 ## 非目标与显式取舍
 
 - 多选卡片 v1 不做自由文本输入；不向子会话/background/非交互会话开放（与 requirement/goal 同过滤；只读会话无 workspace.write 权限时模型退回文字编号列表）。
@@ -838,6 +865,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-23`（派单 158，测试页面视觉保真根治 + R50 第一段实现，`feat/choice-card-r57`，不碰 `goal/` 目录与灵动岛、不合 dev 不发版）：① 测试页面视觉失真先红后绿根治（红日志 `artifacts/self-check-133/fix-151/evidence-choice-card/red-baseline-158-ui.log`）：新建 `tests/shared/rn-test-primitives.jsx`（按 react-native-web 语义展开 `paddingHorizontal/Vertical`/`marginHorizontal/Vertical`/`borderStyle:solid` + 真实 Lucide 24×24 SVG 图标），同步接入 `tests/choices-host.jsx`、`tests/browser-host.jsx`、`tests/native-ui.mjs`；`tests/choices-browser.mjs` 新增视觉保真硬断言并重拍桌面/390 宽/深色截图，既有 UI 断言零回归。② 新增 **REQ-26**（R50 第一段，红日志 `artifacts/self-check-133/fix-151/evidence-choice-card/red-baseline-158-r50.log`）：新增 `shared/waiting-user.ts` 与 `server/waiting-user/{store,service,agent-tools,index}.ts`，`ChoiceService` 同事务原子同步等待项，`index.server.ts` 接入 `open.before`/`turn.before`/`turn.after`/`archive.after`/`dispose`（不挂 `agent.permission.before`、不增 RPC）；`request_user_confirmation` 仅支持 `wait`（原生 `pendingPermissions` 防重）与 `clear`（默认仅撤 `text_confirm`，撤卡须给 `cardId`，无 `scope:"all"`）；同一清除函数在 `turn.before`/`turn.after`（completed/failed/canceled）读取回合全部入站并依据 0.22.3 毫秒时间戳+同刻时间线先后精准清除，读失败保留并下次钩子补判（零轮询）；合并提示词 ≤4 行不重复。真实 0.22.3 隔离 daemon 实测见 `artifacts/self-check-133/fix-151/report-170-choice-card.md`。
 
 - `2026-12-23`（派单 155，R48 多选卡片移植到 R57 基线 `feat/choice-card-r57`，不合 dev 不发版）：新增 **REQ-25**（原旧分支编号 REQ-24 与当前基线显示漏斗 REQ-24 冲突，重编为 REQ-25）。完整移植 `shared/choices.ts`、`server/choices/{store,service,agent-tools,index}.ts`、`client/choices/{choices-view,choice-card,timeline}.tsx`、`index.server.ts`、`index.client.tsx` 与全套单测/真实浏览器/原生布局 E2E，并按 0.22.3 宿主与当前基线规范先红后绿修复适配缺口（红基线日志留存 `artifacts/self-check-133/fix-151/evidence-choice-card/red-baseline-155.log`，不入 Git）：① `client/choices/choice-card.tsx` 错误展示改走 `formatDisplayError`（红基线 `display-funnel-wiring` 2 失败→全绿，新增提交报错零路径泄漏浏览器断言）；② `server/choices/index.ts` `dispose()` 仅在自建 tx 时销毁 `MetadataTransactionManager`（红基线共享 tx 提前销毁→绿），`archiveAfter` 无本模块键零 RPC 跳过；③ `tests/choices-browser.mjs` 与 `tests/choices-native.mjs` 默认证据目录收回 `tmpdir()` 并接入 SW-01 有界收尾（红基线 `test-asset-contract` SW-R46-03/05 2 失败→绿）；④ 对照 0.22.3 宿主源码证实 Antigravity、DSH 与定时任务顶层会话均注入工具，新增统一入口 `open.before` 集成测试（红基线去掉接入代码 1 失败→绿）与定时任务标签过滤单测；⑤ 桌面与 390 宽截图落盘 `artifacts/self-check-133/fix-151/evidence-choice-card/`（不入 Git）。真实 Antigravity/DSH/定时任务在线会话实测由主控后续安排。
 

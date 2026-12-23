@@ -2,23 +2,23 @@ import React, { createContext, forwardRef, useContext, useSyncExternalStore } fr
 import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
+// 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（paddingHorizontal/Vertical、borderStyle、真实复选框图标）。
+import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+export { Icon };
 
-// ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + lineHeight px）----
+// ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
 export const Platform = { OS: 'web', Version: 'test' };
 export const HostContext = createContext('s1');
-const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
-  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
 export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, cursor: disabled ? 'default' : 'pointer', ...rnStyle(style) }}>{children}</div>
 );
-export const Icon = ({ name }) => <span data-icon={name} />;
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
-  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
-    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
+    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
   </div>
 );
 export const theme = {
@@ -35,8 +35,15 @@ export const controls = window.fixture = {
   transformer: null, renderer: null,
 };
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
-// 派单 135-B R1：浅/深主题切换（emit 触发组件重渲染，卡片背景/文字随主题更新）。
-controls.setTheme = (mode) => { const t = mode === 'dark' ? darkTheme : lightTheme; theme.colors = { ...t.colors }; theme.fontSize = { ...t.fontSize }; emit(); };
+// 派单 135-B R1 / 158：浅/深主题切换（同步文档背景色，emit 触发组件重渲染）。
+controls.setTheme = (mode) => {
+  const t = mode === 'dark' ? darkTheme : lightTheme;
+  theme.colors = { ...t.colors };
+  theme.fontSize = { ...t.fontSize };
+  document.body.style.background = t.colors.surface0;
+  document.body.style.color = t.colors.foreground;
+  emit();
+};
 const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
 const agentSnapshots = new Map();
 // localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，

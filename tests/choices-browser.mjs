@@ -71,6 +71,49 @@ try {
     assert.equal(await page.getByRole('checkbox').count(), 6);
     await shot(page, 'desktop-01-antigravity-render.png');
   });
+  await check('桌面: 视觉保真——未选/已选图标真实可见且不同、按钮左右内边距≥10px、卡片可见边框、行高≥44px', async () => {
+    await mount(page, 'antigravity', makeInput(6));
+    // 1) 卡片可见边框（RN borderWidth 必须展开 borderStyle:solid）
+    const cardBorder = await card(page).evaluate(el => {
+      const cs = getComputedStyle(el);
+      return { style: cs.borderTopStyle, width: parseFloat(cs.borderTopWidth) };
+    });
+    assert.ok(cardBorder.style !== 'none' && cardBorder.width >= 1, `卡片应有可见边框: ${JSON.stringify(cardBorder)}`);
+    // 2) 未选/已选图标真实可见（SVG 宽/高>0 且含路径）且切换勾选前后不同
+    const row1 = checkbox(page, '条目 1');
+    const iconInfo = async () => row1.evaluate(el => {
+      const icon = el.querySelector('[data-icon]');
+      const svg = icon?.querySelector('svg');
+      const rect = svg?.getBoundingClientRect();
+      return {
+        name: icon?.getAttribute('data-icon') ?? null,
+        hasSvg: Boolean(svg),
+        width: rect?.width ?? 0,
+        height: rect?.height ?? 0,
+        markup: svg?.innerHTML ?? '',
+      };
+    });
+    const beforeIcon = await iconInfo();
+    assert.ok(beforeIcon.hasSvg && beforeIcon.width > 0 && beforeIcon.height > 0 && beforeIcon.markup.length > 0, `未选图标应渲染可见 SVG: ${JSON.stringify(beforeIcon)}`);
+    await row1.click();
+    const afterIcon = await iconInfo();
+    assert.ok(afterIcon.hasSvg && afterIcon.width > 0 && afterIcon.height > 0 && afterIcon.markup.length > 0, `已选图标应渲染可见 SVG: ${JSON.stringify(afterIcon)}`);
+    assert.notEqual(beforeIcon.name, afterIcon.name, '勾选前后图标名应切换');
+    assert.notEqual(beforeIcon.markup, afterIcon.markup, '未选/已选 SVG 图形应不同');
+    // 3) 按钮文字与按钮左右边至少 10px（覆盖主/次动作与全选/全不选按钮）
+    for (const label of ['发送所选', '今天不发', '全选', '全不选']) {
+      const pad = await button(page, label).evaluate(btn => {
+        const span = btn.querySelector('span');
+        const br = btn.getBoundingClientRect();
+        const sr = span ? span.getBoundingClientRect() : br;
+        return { left: sr.left - br.left, right: br.right - sr.right };
+      });
+      assert.ok(pad.left >= 10 && pad.right >= 10, `按钮「${label}」文字距左右边应≥10px: ${JSON.stringify(pad)}`);
+    }
+    // 4) 触屏勾选行高至少 44px
+    const rowHeights = await page.getByRole('checkbox').evaluateAll(els => els.map(el => el.getBoundingClientRect().height));
+    assert.ok(rowHeights.every(h => h >= 44), `所有勾选行高应≥44px: ${JSON.stringify(rowHeights)}`);
+  });
   await check('桌面: DSH name 形态渲染卡片', async () => {
     await mount(page, 'dsh', makeInput(6));
     assert.equal(await page.getByRole('checkbox').count(), 6);

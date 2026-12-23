@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
     "test": "npm run test:unit && npm run test:vitest && npm run test:ui-structure && npm run verify:ui",
-    "test:unit": "node --experimental-strip-types --test tests/annotations/*.test.ts tests/goal/*.test.ts tests/shared/*.test.ts tests/choices/*.test.ts",
+    "test:unit": "node --experimental-strip-types --test tests/annotations/*.test.ts tests/goal/*.test.ts tests/shared/*.test.ts tests/choices/*.test.ts tests/waiting-user/*.test.ts",
     "test:vitest": "vitest run",
     "test:ui-structure": "vitest run --config vitest.ui-structure.config.ts",
     "test:browser": "node tests/browser.mjs",

@@ -93,8 +93,10 @@ test("统一入口：R48 工具经真实 open.before 链提供给 Antigravity、
       const out = await open({ request: request(over) }, { paseo });
       const tools = (out?.tools ?? []) as Array<{ name: string }>;
       assert.equal(tools.filter(tool => tool.name === "request_user_choices").length, 1, `${name} 应恰好获得一次 request_user_choices`);
+      assert.equal(tools.filter(tool => tool.name === "request_user_confirmation").length, 1, `${name} 应恰好获得一次 request_user_confirmation`);
       const prompts = (out?.appendSystemPrompt ?? []) as string[];
-      assert.equal(prompts.filter(prompt => prompt.includes("request_user_choices")).length, 1, `${name} 应恰好注入一次卡片使用指引`);
+      assert.equal(prompts.filter(prompt => prompt.includes("request_user_choices")).length, 1, `${name} 应恰好注入一次合并确认指引（不重复）`);
+      assert.equal(prompts.filter(prompt => prompt.includes("request_user_confirmation")).length, 1, `${name} 合并确认指引应包含 request_user_confirmation`);
       assert.ok(tools.some(tool => tool.name === "requirement_list"), `${name} 仍保留需求工具`);
     }
     for (const over of [
@@ -105,6 +107,7 @@ test("统一入口：R48 工具经真实 open.before 链提供给 Antigravity、
       const out = await open({ request: request(over) }, { paseo });
       const tools = (out?.tools ?? []) as Array<{ name: string }>;
       assert.equal(tools.some(tool => tool.name === "request_user_choices"), false, `不应向 ${JSON.stringify(over)} 附着卡片工具`);
+      assert.equal(tools.some(tool => tool.name === "request_user_confirmation"), false, `不应向 ${JSON.stringify(over)} 附着文字确认工具`);
     }
   } finally {
     await cleanup();

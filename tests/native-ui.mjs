@@ -23,21 +23,19 @@ import { requirementViewOf } from './shared/requirements.ts';
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE）。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
+// 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标。
+import { flat, rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+export { Icon };
 
 export const Platform = { OS: 'ios', Version: 'test' };
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
-const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
-  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-// RN lineHeight 是绝对像素；CSS 无单位 lineHeight 会被当作 fontSize 乘数（20→20×14=280px）。
-// 忠实 RN 语义：数值 lineHeight 一律转 px，避免行高失真（派单 83 滚动测高保真）。
-const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
 export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
-export const Icon = ({ name }) => <span data-icon={name} />;
 
 // Markdown double: in 'present'/'broken' modes it exposes the private native
 // selection surface (viewConfig + canonical + setNativeProps) on a fake fiber
@@ -99,7 +97,7 @@ function resolveSheetCanvasScrollContentHeight(input) {
 }
 // bottom-sheet-scope.tsx:65-71 getScrollStyleSizing。
 function getScrollStyleSizing(style) {
-  const s = flat(style);
+  const s = rnStyle(style);
   const flexible = (typeof s.flex === 'number' && s.flex > 0) || (typeof s.flexGrow === 'number' && s.flexGrow > 0);
   return { flexible, key: flexible + ':' + (s.height ?? '') + ':' + (s.maxHeight ?? '') };
 }
@@ -116,8 +114,8 @@ export const ScrollView = ({ children, style, contentContainerStyle, testID, hor
     if (!scope || horizontal) return;
     scope.reportStyleSizing(sizing);
   }, [scope, horizontal, sizing.key]);
-  return <div ref={ref} data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
-    <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  return <div ref={ref} data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
+    <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
   </div>;
 };
 export function BottomSheetScope({ children, windowHeight = 800 }) {
@@ -270,7 +268,7 @@ export const Modal = ({ open, title, children }) => open ? createPortal(<div rol
 Modal.Content = ({ children }) => <div>{children}</div>;
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style, multiline, scrollEnabled }) => {
   const ref = useRef(null);
-  const s = flat(style);
+  const s = rnStyle(style);
   // 派单 86 原生保真：RN multiline TextInput scrollEnabled={false}（BottomSheetTextInput/UITextView）
   // 按多行内容自然撑高、无内部滚动、无硬 maxHeight；滚动全部交由外层唯一 ScrollView。
   // 替身用 scrollHeight 模拟 UITextView 内在撑高（短目标紧凑贴合 minHeight，长目标自然展开）。
