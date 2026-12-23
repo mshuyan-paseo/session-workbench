@@ -110,12 +110,13 @@ test("派单106-A：极简 Markdown 排版规范统一接入启动提示与权�
 // ---- 派单 109-B（F2）：跨插件契约锁死 ----
 // antigravity-accounts #recordBlockedPrompt 的文本兜底判别依赖这两套双行精确前缀；
 // 未来改文案必须同步更新对侧正则，否则合成续跑会漏入闸门补发队列造成重复续跑。
-test("派单 109-B F2 契约锁死：续跑/接力消息双行头部精确匹配 antigravity-accounts 兜底正则", () => {
+test("派单 109-B F2（R57改）：续跑仅显示序号不再带/30，接力头部保持；双行头精确匹配", () => {
   const continuation = buildGoalContinuationMessage(doc, 1);
   const relay = buildGoalRelayMessage(doc);
-  assert.match(continuation, /^【目标模式续跑 \d+\/\d+】\r?\n会话目标仍然有效且尚未完成。/, "续跑消息双行头部契约");
+  assert.match(continuation, /^【目标模式续跑 \d+】\r?\n会话目标仍然有效且尚未完成。/, "续跑消息双行头部契约(无总次数分母)");
+  assert.ok(!continuation.includes("/30"));
   assert.match(relay, /^【目标模式接力 · 跨 Provider 续跑】\r?\n本会话已切换 Provider，但会话目标仍然有效。/, "接力消息双行头部契约");
   // 带未闭需求索引的续跑消息头部不变。
   const withIndex = buildGoalContinuationMessage(doc, 2, "<session-requirements-open>\nR1 需求\n</session-requirements-open>");
-  assert.match(withIndex, /^【目标模式续跑 \d+\/\d+】\r?\n会话目标仍然有效且尚未完成。/);
+  assert.match(withIndex, /^【目标模式续跑 \d+】\r?\n会话目标仍然有效且尚未完成。/);
 });

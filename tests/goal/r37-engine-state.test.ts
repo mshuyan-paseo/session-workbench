@@ -215,7 +215,7 @@ test("R37-B2（派单145 改契约）: 切号期间 canceled 是切换中断暂�
   } finally { await f.cleanup(); }
 });
 
-test("R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂重试定时器；落定后仍停在受阻等用户", async () => {
+test("R37-B3（R57改）：普通失败按临时错误排重试计划、零耗次；切号期间暂缓发送，守卫落定后按真实切号/计划处理", async () => {
   const f = engineFixture();
   try {
     f.seed("a");
@@ -224,7 +224,8 @@ test("R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂
     await flush();
     assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed");
     assert.equal(f.goal("a")!.continuationCount, 0);
-    assert.equal(f.clock.pending(), 0, "失败后没有重试定时器");
+    assert.equal(f.clock.pending(), 1, "R57：临时失败排唯一重试唤醒定时器");
+    assert.equal(f.goal("a")!.retryPlan?.reason, "turn_failed");
     f.gf.write({ active: true, phase: "draining", gateBlocked: true });
     f.clock.advance(30_000);
     await flush();
@@ -238,8 +239,12 @@ test("R37-B3: 切号期间失败不覆盖已有阻碍、不消耗次数、不挂
     assert.equal(f.sends.length, 0);
     assert.equal(f.goal("a")!.continuationCount, 0);
     await f.settleGuard();
-    assert.equal(f.sends.length, 0, "落定后仍受阻等用户，不自动重试");
-    assert.equal(f.decision().state, "blocked");
+    assert.equal(f.sends.length, 0, "未确认真实切号（无 lastSwitch/Provider/模型变化）不接力");
+    assert.equal(f.decision().state, "waiting_retry", "切号期间临时失败仍保留重试计划，守卫已空闲可等待到点");
+    const plan = f.goal("a")!.retryPlan!;
+    f.clock.advance(plan.at - f.clock.now()); await flush();
+    assert.equal(f.sends.length, 1, "到点自动重试恰好一次");
+    assert.equal(f.goal("a")!.continuationCount, 1);
   } finally { await f.cleanup(); }
 });
 
@@ -370,13 +375,14 @@ test("R37-B6（派单145 改契约）: 切号前已 user_stopped / max_continuat
     m.seed("a");
     await m.engine.control({ agentId: "a", action: "set", text: "上限目标" });
     await m.baseline("a", "s0");
-    m.setFacts("a", { continuationCount: 30, maxContinuations: 30, obstruction: { reason: "max_continuations", since: BASE }, lastTurn: { turnId: "t0", outcome: "completed", at: BASE } });
+    m.setFacts("a", { continuationCount: 30, maxContinuations: 30, obstruction: { reason: "max_continuations", since: BASE }, lastTurn: { turnId: "t0", outcome: "completed", at: BASE } } as any);
     m.gf.write({ active: true, phase: "switching", gateBlocked: true });
     await m.turnAfter("a", "t1", { kind: "canceled" });
     await m.settleGuard("s1");
-    assert.equal(m.sends.length, 0, "上限阻碍落定后不误恢复");
-    assert.equal(m.goal("a")!.obstruction?.reason, "max_continuations");
+    assert.equal(m.sends.length, 1, "R57：旧 max_continuations 视为不存在，真实切号落定正常接力一次");
+    assert.equal(m.goal("a")!.obstruction, undefined);
     assert.equal(m.goal("a")!.lastSwitchId, "s1");
+    assert.equal(m.goal("a")!.continuationCount, 31, "R57 不限总次数：历史30次保留，接力后仅+1");
   } finally { await m.cleanup(); }
 });
 
@@ -449,7 +455,7 @@ test("R37-B9: 守卫文件缺失/陈旧时引擎放行，completed 事实照常�
   } finally { await f.cleanup(); }
 });
 
-test("R37-B10: 全耗尽 quota_wait 期间零发送零耗次，loop 不写结论而是落盘阻碍 quota_wait 等用户", async () => {
+test("R37-B10（R57改）：全耗尽 quota_wait 期间零发送零耗次，落盘额度阻碍并进入等待重试计划", async () => {
   const f = engineFixture();
   try {
     f.seed("a", { status: "error" });
@@ -462,9 +468,11 @@ test("R37-B10: 全耗尽 quota_wait 期间零发送零耗次，loop 不写结论
     assert.equal(loop.obstruction?.reason, "quota_wait");
     assert.equal(loop.continuationCount, 0, "不消耗次数");
     assert.equal("loop" in loop, false, "不再写旧 loop 结论");
-    assert.equal(f.decision().state, "blocked");
+    assert.equal(f.decision().state, "waiting_retry");
     assert.equal(f.decision().reason, "quota_wait");
-    assert.equal(f.decision().text, "受阻 · 额度已用完");
+    assert.ok(f.decision().text.startsWith("额度已用完 · ") && f.decision().text.endsWith(" 自动继续"));
+    assert.equal(loop.retryPlan?.reason, "quota_wait");
+    assert.equal(loop.retryPlan?.mode, "quota_unknown", "无重置文字/用量源时每30分钟重试");
     f.emitUpdate("a");
     await flush();
     assert.equal(f.goal("a")!.obstruction?.reason, "quota_wait");
@@ -472,7 +480,7 @@ test("R37-B10: 全耗尽 quota_wait 期间零发送零耗次，loop 不写结论
   } finally { await f.cleanup(); }
 });
 
-test("R37-B10b（143-B 改契约）: 账号恢复/额度不再等待也不自动续跑；只停在受阻等用户点继续或发消息", async () => {
+test("R37-B10b（R57改）：账号恢复后额度计划仍在等待重试；到点自动续跑恰好一次（点继续可立即恢复另测）", async () => {
   const f = engineFixture();
   try {
     f.seed("a", { status: "error" });
@@ -484,15 +492,17 @@ test("R37-B10b（143-B 改契约）: 账号恢复/额度不再等待也不自动
     f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
     f.gf.clock.advance(1500 + 350);
     await flush();
-    assert.equal(f.sends.length, 0, "新准则：不再按账号切换/额度恢复自动续跑，不探测不重试");
+    assert.equal(f.sends.length, 0, "R57：守卫直接恢复不立即发送，仍等持久计划到点");
     assert.equal(f.goal("a")!.obstruction?.reason, "quota_wait");
-    assert.equal(f.decision().state, "blocked");
-    assert.ok(f.gf.clock.pending() > 0, "切号直接恢复后仍保留唯一常驻守卫观察（不按时间自动续跑）");
-    // 用户显式点继续才允许尝试一次。
-    await f.engine.control({ agentId: "a", action: "resume" });
-    await flush();
-    assert.equal(f.sends.length, 1);
+    assert.equal(f.decision().state, "waiting_retry");
+    assert.equal(f.decision().reason, "quota_wait");
+    assert.ok(f.gf.clock.pending() > 0, "切号直接恢复后仍保留唯一常驻守卫观察");
+    const plan = f.goal("a")!.retryPlan!;
+    assert.equal(plan.mode, "quota_unknown");
+    f.clock.advance(plan.at - f.clock.now()); await flush();
+    assert.equal(f.sends.length, 1, "额度无重置每30分钟到点自动重试一次");
     assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-continue:"));
+    assert.equal(f.goal("a")!.continuationCount, 1);
   } finally { await f.cleanup(); }
 });
 
@@ -543,8 +553,8 @@ test("R37-B12（R56 改契约）: switching 动态跃迁 quota_wait → 同步�
   } finally { await f.cleanup(); }
 });
 
-test("R37-B13: 暂停/被中止/已停终态在 onOpenBefore 切 Provider 与重开时不覆写、不排接力定时器", async () => {
-  for (const terminalReason of ["user_paused", "user_stopped", "max_continuations"] as const) {
+test("R37-B13（R57改）: 暂停/被中止/无进展/不可恢复终态在 onOpenBefore 切 Provider 与重开时不覆写、不排接力定时器", async () => {
+  for (const terminalReason of ["user_paused", "user_stopped", "no_progress", "unrecoverable"] as const) {
     for (const scenario of ["provider-change", "resume", "create"] as const) {
       const f = engineFixture();
       try {
@@ -552,7 +562,7 @@ test("R37-B13: 暂停/被中止/已停终态在 onOpenBefore 切 Provider 与重
         await f.engine.control({ agentId: "a", action: "set", text: `终态重开保护 ${terminalReason} ${scenario}` });
         if (terminalReason === "user_paused") await f.engine.control({ agentId: "a", action: "pause" });
         else if (terminalReason === "user_stopped") await f.turnAfter("a", "t0", { kind: "canceled" });
-        else f.setFacts("a", { continuationCount: 30, maxContinuations: 30, obstruction: { reason: "max_continuations", since: BASE }, lastTurn: { turnId: "t0", outcome: "completed", at: BASE } });
+        else f.setFacts("a", { obstruction: { reason: terminalReason, since: BASE }, lastTurn: { turnId: "t0", outcome: "completed", at: BASE } });
         await flush();
         const before = f.goal("a")!;
         assert.equal(before.paused === true ? "user_paused" : before.obstruction?.reason, terminalReason);

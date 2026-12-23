@@ -15,7 +15,7 @@ import { startWebAnnotations } from './client/annotations/web.ts';
 import { RequirementPanel } from './client/requirements/requirement-panel';
 import { requirementPill, useRequirementView } from './client/requirements/requirement-view';
 import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
-import { goalPillLabel, useGoalRuntime, useGoalView } from './client/goal/goal-view';
+import { goalPillAccessibilityLabel, goalPillLabel, useGoalRuntime, useGoalView } from './client/goal/goal-view';
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
 
@@ -34,7 +34,9 @@ function createGoalPillItem(store: GoalLiveStore) {
     const goal = useGoalView(agentId);
     const runtime = useGoalRuntime(agentId, store);
     if (!goalVisible(goal)) return null;
-    return <ComposerPill icon="Target" title="会话目标" label={goalPillLabel(goal, runtime)}
+    const now = Date.now();
+    // 可见 label 服从宿主 maxWidth:160 的紧凑排版；title 是真实 ComposerPill 的 accessibilityLabel+tooltip，保留完整信息。
+    return <ComposerPill icon="Target" title={goalPillAccessibilityLabel(goal, runtime, now)} label={goalPillLabel(goal, runtime, now)}
       onPress={() => openPopover(props => <GoalPanel key={agentId} {...props} store={store} />)} />;
   };
 }

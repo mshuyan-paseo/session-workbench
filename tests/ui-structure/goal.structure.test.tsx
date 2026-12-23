@@ -24,7 +24,16 @@ import { harness, resetHarness } from "../../scripts/ui-structure/harness-state"
 import contribute from "../../index.client";
 import { GoalEditScreen, GoalPanel } from "../../client/goal/goal-panel";
 import { createGoalLiveStore } from "../../client/goal/live-runtime";
-import { goalPillLabel, goalViewFromMetadata } from "../../client/goal/goal-view";
+import {
+  formatGoalFullDateTime,
+  formatGoalPillWhen,
+  goalPillAccessibilityLabel,
+  goalPillLabel,
+  goalPillRefreshAt,
+  goalRuntimeDetailText,
+  goalViewFromMetadata,
+  nextLocalMidnightAfter,
+} from "../../client/goal/goal-view";
 import { GOAL_METADATA_KEY, goalControlRpc, goalDocSchema, newGoalDoc, type GoalDoc, type GoalLoop } from "../../shared/goal/contracts";
 import { goalControlInputSchema } from "../../shared/goal/contracts";
 import { GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
@@ -133,7 +142,7 @@ const assertNoNestedButtons = (tree: any) => {
 // 胶囊显隐与文案
 // ---------------------------------------------------------------------------
 
-test("GoalPill 胶囊：无快照/无目标/非 active/已归档一律隐藏；active 显示单行截断摘要", async () => {
+test("GoalPill 胶囊：无快照/无目标/非 active/已归档一律隐藏；active 只显示完整短状态，摘要/全文在无障碍标签", async () => {
   const Component = pillComponent("session-goal");
   expect(await pillNode(Component, pillProps())).toBeNull(); // 无快照
   setGoalSnapshot("agent-a", null);
@@ -148,16 +157,19 @@ test("GoalPill 胶囊：无快照/无目标/非 active/已归档一律隐藏；a
   setGoalSnapshot("agent-a", goalDoc());
   const pill = await pillNode(Component, pillProps());
   expect(pill.icon).toBe("Target");
-  expect(pill.title).toBe("会话目标");
-  // REQ-17：胶囊文案含实时执行状态（harness 快照 status=running → 运行中）。
-  expect(pill.label).toBe(goalPillLabel(goalDoc(), { state: "running", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "运行中" }));
-  expect(pill.label.startsWith("目标 · ")).toBe(true);
-  // 长目标单行截断（前缀 5 + 摘要 24 + 省略号 1）。
+  // 追加16:05：可见胶囊只显示短状态；完整目标摘要/状态在无障碍标签（宿主 title 同时为 tooltip）。
+  const runningRuntime = { state: "running" as const, reason: null, note: null, recheckAt: null, action: "none" as const, cause: null, text: "运行中" };
+  expect(pill.label).toBe(goalPillLabel(goalDoc(), runningRuntime));
+  expect(pill.label).toBe("运行中");
+  expect(pill.title).toBe(goalPillAccessibilityLabel(goalDoc(), runningRuntime));
+  expect(pill.title).toBe("目标，运行中 · 完成统一会话工作台的全部实测验证");
+  // 长目标不再进入可见胶囊，不可能挤掉状态词。
   const long = goalDoc({ text: "这是一个非常长的目标文本".repeat(10) });
-  expect(goalPillLabel(long).length).toBeLessThanOrEqual(30);
-  expect(goalPillLabel(long).endsWith("…")).toBe(true);
-  // 多行目标折叠为单行。
-  expect(goalPillLabel(goalDoc({ text: "第一行\n第二行" }))).toBe("目标 · 第一行 第二行");
+  expect(goalPillLabel(long)).toBe("目标");
+  expect(goalPillLabel(long).length).toBeLessThanOrEqual(4);
+  expect(goalPillLabel(long).endsWith("…")).toBe(false);
+  // 多行/无 runtime 也不把目标内容塞进可见胶囊。
+  expect(goalPillLabel(goalDoc({ text: "第一行\n第二行" }))).toBe("目标");
 });
 
 test("GoalPill 胶囊：onPress 打开的弹层渲染真实 GoalPanel", async () => {
@@ -197,7 +209,7 @@ test("GoalPanel 查看态：全文/状态/Provider/模型/续跑次数；结构�
   expect(texts).toContain("状态：进行中");
   expect(texts).toContain("Provider：claude");
   expect(texts).toContain("模型：qwen4-max");
-  expect(texts).toContain("已续跑 2/30");
+  expect(texts).toContain("已续跑 2 次");
   await unmountStructure(renderer);
 });
 
@@ -359,7 +371,7 @@ test("GoalPanel 清除：二次确认防误触；确认经 RPC delete 并关闭�
   assertNoNestedButtons(renderer.toJSON());
   // 取消回到查看态。
   await pressByLabel(renderer, "取消清除");
-  expect(textsOf(renderer.toJSON()).join(" ")).toContain("已续跑 2/30");
+  expect(textsOf(renderer.toJSON()).join(" ")).toContain("已续跑 2 次");
   // 再次清除并确认。
   await pressByLabel(renderer, "清除会话目标");
   await pressByLabel(renderer, "确认清除会话目标");
@@ -379,7 +391,7 @@ test("GoalPanel 清除失败：脱敏错误展示并回到查看态，不关闭�
   expect(texts).toContain("[REDACTED]");
   expect(texts).not.toContain("hunter2hunter2");
   expect(closed).toBe(0);
-  expect(texts).toContain("已续跑 2/30"); // 回到查看态
+  expect(texts).toContain("已续跑 2 次"); // 回到查看态
   await unmountStructure(renderer);
 });
 
@@ -450,21 +462,21 @@ test("GoalPill 胶囊文案随实时执行状态变化（派单 143-B）：运�
   // running → 运行中。
   setGoalSnapshot("agent-a", goalDoc());
   expect((await pillNode(Component, pillProps())).label).toContain("运行中");
-  // 实时 running 但目标已受阻（上一回合失败）→ 未运行 · 回合失败，绝不因对话变绿。
+  // 实时 running 但目标已受阻（上一回合失败）→ 短状态「未运行」，原因只进面板/无障碍，绝不因对话变绿。
   setGoalSnapshot("agent-a", goalDoc({ obstruction: { reason: "turn_failed", since: 1 } }));
-  expect((await pillNode(Component, pillProps())).label).toContain("未运行 · 回合失败");
+  expect((await pillNode(Component, pillProps())).label).toBe("未运行");
   expect((await pillNode(Component, pillProps())).label).not.toContain("运行中");
-  // 实时 idle 且已受阻 → 受阻 · 回合失败。
+  // 实时 idle 且已受阻 → 短状态「受阻」，原因只在面板/无障碍。
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
-  expect((await pillNode(Component, pillProps())).label).toContain("受阻 · 回合失败");
+  expect((await pillNode(Component, pillProps())).label).toBe("受阻");
   // idle 且上一回合结果无法确认（无 lastTurn 事实）→ 状态未知，不沿用旧结论、不冒充未运行原因。
   setGoalSnapshot("agent-a", goalDoc());
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
-  expect((await pillNode(Component, pillProps())).label).toContain("状态未知");
-  // 旧文档 loop.resuming 只读换算为已发出续跑意图：确认窗口内即将继续。
+  expect((await pillNode(Component, pillProps())).label).toBe("状态未知");
+  // 旧文档 loop.resuming 只读换算为已发出续跑意图：胶囊用主控定稿状态词「续跑中」，完整运行时说明仍在无障碍标签。
   setGoalSnapshot("agent-a", legacyGoalDoc({ state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
-  expect((await pillNode(Component, pillProps())).label).toContain("即将继续");
+  expect((await pillNode(Component, pillProps())).label).toContain("续跑中");
 });
 
 test("GoalPanel 已停/受阻：展示真实原因与恢复提示 + 继续按钮，点击经 RPC resume（REQ-17 / 派单 143-B）", async () => {
@@ -504,11 +516,15 @@ test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §
   const Component = pillComponent("session-goal");
   setGoalSnapshot("agent-a", goalDoc({ text: "会话甲的目标全文" }));
   setGoalSnapshot("agent-b", goalDoc({ agentId: "agent-b", text: "会话乙的目标全文" }));
-  // 胶囊：两个会话各自文案，互不串。
+  // 胶囊：两个会话各自仅短状态，不带彼此目标全文；目标全文严格由各自无障碍标签及面板读取，互不串。
   const pillA = await pillNode(Component, pillProps({ agentId: "agent-a" }));
   const pillB = await pillNode(Component, pillProps({ agentId: "agent-b" }));
-  expect(pillA.label).toContain("会话甲的目标全文");
-  expect(pillB.label).toContain("会话乙的目标全文");
+  expect(pillA.label).toBe("运行中");
+  expect(pillB.label).toBe("运行中");
+  expect(pillA.title).toContain("会话甲的目标全文");
+  expect(pillB.title).toContain("会话乙的目标全文");
+  expect(pillA.title).not.toContain("会话乙");
+  expect(pillB.title).not.toContain("会话甲");
   expect(pillB.label).not.toContain("会话甲");
   // 面板：先渲染甲（进入确认清除态），再渲染乙必须回到乙的查看态，不残留甲的文本/确认态。
   const panelA = await renderStructure(h(GoalPanel, panelProps({ agentId: "agent-a" })));
@@ -530,7 +546,7 @@ test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §
 // 返工 1 §1/§2：时间窗口自动重评估 / 外部 store 响应式
 // ---------------------------------------------------------------------------
 
-test("返工1 §1（143-B 改口径）：旧 loop.resuming 换算的续跑确认窗口到期自动重渲染，从即将继续转为受阻·续跑未生效", async () => {
+test("返工1 §1（143-B/R57第三轮）：旧 loop.resuming 续跑确认窗口到期自动重渲染，从紧凑「续跑中」转为状态未知·点继续（不再冒充 relay_missed 自动重试）", async () => {
   vi.useFakeTimers();
   try {
     const Component = pillComponent("session-goal");
@@ -539,14 +555,15 @@ test("返工1 §1（143-B 改口径）：旧 loop.resuming 换算的续跑确认
     harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
     const renderer = await renderStructure(h(Component, pillProps()));
     const label = () => renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props.label;
-    expect(label()).toContain("即将继续");
+    expect(label()).toContain("续跑中");
     // 窗口到期前：快照/metadata 不变，仍即将继续。
     await act(async () => { vi.advanceTimersByTime(29_000); });
-    expect(label()).toContain("即将继续");
-    // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 受阻·续跑未生效（不重发）。
+    expect(label()).toContain("续跑中");
+    // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 状态未知、点继续（不重发）。
     await act(async () => { vi.advanceTimersByTime(1_000); });
-    expect(label()).toContain("受阻 · 续跑未生效");
-    expect(label()).not.toContain("即将继续");
+    expect(label()).toBe("状态未知");
+    expect(renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props.title).toContain("状态未知，点继续");
+    expect(label()).not.toContain("续跑中");
     await unmountStructure(renderer);
   } finally {
     vi.useRealTimers();
@@ -632,13 +649,12 @@ test("GoalPanel 来源精简（派单91）：origin ai + rationale + history 齐
   await unmountStructure(legacyRenderer);
 });
 
-test("GoalPill 胶囊：origin ai 清楚标出 AI 根据你的消息启动，执行状态仍在（REQ-18）", async () => {
+test("GoalPill 胶囊（R57）：可见文案状态词优先，AI 来源完整保留在无障碍标签/提示（REQ-18）", async () => {
   const Component = pillComponent("session-goal");
   setGoalSnapshot("agent-a", goalDoc({ origin: "ai", rationale: "用户要求持续执行" }));
   const pill = await pillNode(Component, pillProps());
-  expect(pill.label).toContain("AI 根据你的消息启动");
-  expect(pill.label).toContain("运行中");
-  expect(pill.label.startsWith("目标 · ")).toBe(true);
+  expect(pill.label).toBe("运行中");
+  expect(pill.title).toBe("目标，AI 根据你的消息启动 · 运行中 · 完成统一会话工作台的全部实测验证");
 });
 
 test("GoalPanel 修订历史精简（派单91）：多条 history 时面板绝不渲染修订历史/changeNote/历史正文，滚动区仅目标全文（REQ-20）", async () => {
@@ -888,7 +904,7 @@ test("派单106-A：查看/确认清除双态三段骨架——Markdown 在 Scro
     expect(md.props.children).toBe("完成统一会话工作台的全部实测验证");
     expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(0);
     expect(flat.some((n) => n.props?.accessibilityRole === "switch")).toBe(false);
-    expect(textsOf(tree).join(" ")).toContain("已续跑 2/30");
+    expect(textsOf(tree).join(" ")).toContain("已续跑 2 次");
   };
   // ---- 桌面 web 分支 ----
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
@@ -920,15 +936,17 @@ test("派单106-A：查看/确认清除双态三段骨架——Markdown 在 Scro
   }
 });
 
-test("派单74：goalPillLabel paused 态含已暂停（即使实时 running）", async () => {
+test("派单74/R57：goalPillLabel paused 态以「已暂停」开头（即使实时 running），AI 来源保留在无障碍标签", async () => {
   const pausedLoop: GoalLoop = { state: "stalled", reason: "user_paused", since: Date.now(), attempts: 0, lastTurnId: null };
   const runtime = { state: "paused" as const, reason: "user_paused" as const, recheckAt: null, note: null, action: "none" as const, cause: null, text: "已暂停" };
   expect(goalPillLabel(legacyGoalDoc(pausedLoop), runtime)).toContain("已暂停");
-  expect(goalPillLabel(legacyGoalDoc(pausedLoop), runtime).startsWith("目标 · ")).toBe(true);
-  // AI 来源 + 暂停。
+  expect(goalPillLabel(legacyGoalDoc(pausedLoop), runtime)).toBe("已暂停");
+  // AI 来源 + 暂停：可见状态词不被长来源前缀挤掉，来源在 title/无障碍标签。
   const aiLabel = goalPillLabel(legacyGoalDoc(pausedLoop, { origin: "ai" }), runtime);
-  expect(aiLabel).toContain("AI 根据你的消息启动");
-  expect(aiLabel).toContain("已暂停");
+  expect(aiLabel).toBe("已暂停");
+  const aiAccessible = goalPillAccessibilityLabel(legacyGoalDoc(pausedLoop, { origin: "ai" }), runtime);
+  expect(aiAccessible).toContain("AI 根据你的消息启动");
+  expect(aiAccessible).toContain("已暂停");
   // 真实渲染：实时 running + user_paused → 胶囊已暂停（deriveGoalRuntime 最先判断）。
   const Component = pillComponent("session-goal");
   setGoalSnapshot("agent-a", legacyGoalDoc(pausedLoop)); // harness 快照 status=running
@@ -1109,4 +1127,171 @@ test("SW-06: createGoalLiveStore.start 与 stop 竞态在 agents.list 返回后�
   expect(subscribed).toBe(0);
   expect(released).toBe(1);
   expect(store.getSnapshot("agent-a")).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// R57 追加（主控定稿胶囊文案）：160px 紧凑标签、用户本地日期、跨零点刷新、完整信息落面板/无障碍。
+// ---------------------------------------------------------------------------
+const pillRuntime = (patch: Record<string, unknown> = {}): any => ({
+  state: "running", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "运行中", ...patch,
+});
+const LOCAL_GOAL = "跨零点复核胶囊关键时间与状态摘要可读性";
+
+test("R57 胶囊文案：等待重试今天/明天/更远本地日期与临时/限额定稿；时间动作最前，不带目标前缀与摘要", () => {
+  const now = new Date(2026, 11, 23, 13, 45, 0, 0).getTime();
+  const today = new Date(2026, 11, 23, 13, 56, 0, 0).getTime();
+  const tomorrow = new Date(2026, 11, 24, 9, 5, 0, 0).getTime();
+  const far = new Date(2026, 11, 27, 9, 5, 0, 0).getTime();
+  expect(nextLocalMidnightAfter(now)).toBe(new Date(2026, 11, 24, 0, 0, 0, 0).getTime());
+  expect(formatGoalPillWhen(today, now)).toBe("13:56");
+  expect(formatGoalPillWhen(tomorrow, now)).toBe("明天 09:05");
+  expect(formatGoalPillWhen(far, now)).toBe("12-27 09:05");
+  // 用户本地时区跨月/跨年也按本地日历日期，不按 UTC 日切。
+  expect(formatGoalPillWhen(new Date(2027, 0, 2, 9, 5).getTime(), new Date(2026, 11, 31, 23, 50).getTime())).toBe("01-02 09:05");
+  expect(formatGoalPillWhen(new Date(2027, 0, 1, 0, 5).getTime(), new Date(2026, 11, 31, 23, 50).getTime())).toBe("明天 00:05");
+  const doc = goalDoc({ text: LOCAL_GOAL, origin: "ai" });
+  const transient = pillRuntime({ state: "waiting_retry", reason: "network_timeout", recheckAt: today, text: "网络超时 · 13:56 重试" });
+  expect(goalPillLabel(doc, transient, now)).toBe("13:56 续跑");
+  const quotaToday = pillRuntime({ state: "waiting_retry", reason: "quota_wait", recheckAt: new Date(2026, 11, 23, 15, 20).getTime(), text: "额度已用完 · 15:20 自动继续" });
+  expect(goalPillLabel(doc, quotaToday, now)).toBe("15:20 续跑");
+  const quotaTomorrow = { ...quotaToday, recheckAt: tomorrow };
+  expect(goalPillLabel(doc, quotaTomorrow, now)).toBe("明天 09:05 续跑");
+  const quotaFar = { ...quotaToday, recheckAt: far };
+  expect(goalPillLabel(doc, quotaFar, now)).toBe("12-27 09:05 续跑");
+  for (const label of [goalPillLabel(doc, transient, now), goalPillLabel(doc, quotaToday, now), goalPillLabel(doc, quotaTomorrow, now), goalPillLabel(doc, quotaFar, now)]) {
+    expect(label.startsWith("目标")).toBe(false);
+    expect(label).not.toContain("重试");
+    expect(label).not.toContain("限额");
+    expect(label).not.toContain(LOCAL_GOAL.slice(0, 5));
+    expect(label).not.toContain("AI 根据你的消息启动");
+  }
+});
+
+test("R57追加 胶囊文案：其他短状态独占胶囊、不带摘要/原因；完整原因/绝对时间/全文只进面板与无障碍标签", () => {
+  const now = new Date(2026, 11, 23, 13, 45).getTime();
+  const target = new Date(2026, 11, 24, 9, 5).getTime();
+  const doc = goalDoc({ text: LOCAL_GOAL, origin: "ai" });
+  const cases: Array<[any, string, string]> = [
+    [pillRuntime({ state: "running", text: "运行中" }), "运行中", "目标，AI 根据你的消息启动 · 运行中 · " + LOCAL_GOAL],
+    [pillRuntime({ state: "waiting", text: "等待子任务（cage 离线）" }), "等待子会话", `目标，AI 根据你的消息启动 · 等待子任务（cage 离线） · ${LOCAL_GOAL}`],
+    [pillRuntime({ state: "paused", reason: "user_paused", text: "已暂停" }), "已暂停", `目标，AI 根据你的消息启动 · 已暂停 · ${LOCAL_GOAL}`],
+    [pillRuntime({ state: "stopped", reason: "unrecoverable", text: "已停 · 不可恢复错误" }), "已停", `目标，AI 根据你的消息启动 · 已停 · 不可恢复错误 · ${LOCAL_GOAL}`],
+    [pillRuntime({ state: "waiting_user", text: "等待你确认" }), "等待你确认", `目标，AI 根据你的消息启动 · 等待你确认 · ${LOCAL_GOAL}`],
+    [pillRuntime({ state: "resuming", reason: "quota_wait", text: "即将继续" }), "续跑中", `目标，AI 根据你的消息启动 · 即将继续 · 额度已用完 · ${LOCAL_GOAL}`],
+  ];
+  for (const [runtime, status, accessible] of cases) {
+    const label = goalPillLabel(doc, runtime, now);
+    expect(label).toBe(status);
+    expect(label).not.toContain("·");
+    expect(label).not.toContain("…");
+    expect(goalPillAccessibilityLabel(doc, runtime, now)).toBe(accessible);
+  }
+  const waitingRetry = pillRuntime({ state: "waiting_retry", reason: "network_timeout", recheckAt: target, text: "网络超时 · 09:05 重试" });
+  expect(goalRuntimeDetailText(waitingRetry, now)).toBe("网络超时 · 2026-12-24 09:05 重试");
+  expect(goalPillAccessibilityLabel(doc, waitingRetry, now)).toBe(`目标，AI 根据你的消息启动 · 网络超时 · 2026-12-24 09:05 重试 · ${LOCAL_GOAL}`);
+  const quota = { ...waitingRetry, reason: "quota_wait" };
+  expect(goalRuntimeDetailText(quota, now)).toBe("额度已用完 · 2026-12-24 09:05 自动继续");
+  expect(formatGoalFullDateTime(target)).toBe("2026-12-24 09:05");
+  // 面板/无障碍不因紧凑文案丢原因：旧 runtime.text 中的完整原因保持不变。
+  for (const [runtime, , accessible] of cases) {
+    expect(goalRuntimeDetailText(runtime, now)).not.toContain("…");
+    expect(accessible).toContain(runtime.text.includes(" · ") ? runtime.text.split(" · ").at(-1) : runtime.text);
+  }
+});
+
+test("R57 刷新时刻：等待重试最早在下一个本地零点或计划点重评估；非等待状态保持原 recheckAt", () => {
+  const late = new Date(2026, 11, 23, 23, 59, 30).getTime();
+  const midnight = new Date(2026, 11, 24, 0, 0, 0, 0).getTime();
+  const tomorrow = new Date(2026, 11, 24, 9, 5).getTime();
+  const tomorrowRuntime = pillRuntime({ state: "waiting_retry", reason: "quota_wait", recheckAt: tomorrow });
+  expect(goalPillRefreshAt(tomorrowRuntime, late)).toBe(midnight);
+  const today = new Date(2026, 11, 23, 23, 59, 50).getTime();
+  const todayRuntime = { ...tomorrowRuntime, recheckAt: today };
+  expect(goalPillRefreshAt(todayRuntime, late)).toBe(today);
+  const resuming = pillRuntime({ state: "resuming", recheckAt: tomorrow });
+  expect(goalPillRefreshAt(resuming, late)).toBe(tomorrow);
+});
+
+test("R57 跨零点自动更新：真实 GoalPill hook 的定时器在本地零点后把「明天 09:05」切为当天「09:05」，不依赖 metadata/快照变化", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 23, 23, 59, 30, 0));
+  let renderer: any;
+  try {
+    const Component = pillComponent("session-goal");
+    const target = new Date(2026, 11, 24, 9, 5, 0, 0).getTime();
+    const failedAt = new Date(2026, 11, 23, 23, 50, 0, 0).getTime();
+    setGoalSnapshot("agent-a", goalDoc({
+      text: LOCAL_GOAL,
+      obstruction: { reason: "quota_wait", since: failedAt },
+      lastTurn: { turnId: "r57-midnight", outcome: "failed", message: "insufficient quota", code: "insufficient_quota", at: failedAt },
+      retryPlan: { id: "r57-midnight-plan", at: target, reason: "quota_wait", failures: 1, firstFailureAt: failedAt, mode: "quota_reset" },
+      failureStreak: { count: 1, firstFailureAt: failedAt, kind: "quota" },
+    }));
+    harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
+    renderer = await renderStructure(h(Component, pillProps()));
+    const pill = () => renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props;
+    expect(pill().label).toBe("明天 09:05 续跑");
+    expect(pill().title).toBe(`目标，额度已用完 · 2026-12-24 09:05 自动继续 · ${LOCAL_GOAL}`);
+    // 零点前 1ms 仍是明天。
+    await act(async () => { vi.advanceTimersByTime(29_999); });
+    expect(pill().label).toBe("明天 09:05 续跑");
+    // 跨过本地零点：仅 hook 定时强制重渲染，无新广播/无 metadata 写入；同一绝对计划显示切为当天 09:05。
+    await act(async () => { vi.advanceTimersByTime(1); });
+    expect(pill().label).toBe("09:05 续跑");
+    expect(pill().title).toBe(`目标，额度已用完 · 2026-12-24 09:05 自动继续 · ${LOCAL_GOAL}`);
+    await unmountStructure(renderer); renderer = null;
+  } finally {
+    if (renderer) await unmountStructure(renderer);
+    vi.useRealTimers();
+  }
+});
+
+// 追加（2026-12-23 16:05）：胶囊只放短状态，状态词不得被摘要/原因挤出160px。
+test("派单156追加 胶囊短状态：所有运行时状态只显示短词/时间+续跑，无前缀/摘要/原因/次数；无障碍保留目标，完整状态+全文", () => {
+  const now = new Date(2026, 11, 23, 13, 45).getTime();
+  const doc = goalDoc({ text: LOCAL_GOAL, origin: "ai" });
+  const cases: Array<[any, string]> = [
+    [pillRuntime({ state: "running", text: "运行中" }), "运行中"],
+    [pillRuntime({ state: "waiting", text: "等待子任务（cage 离线）" }), "等待子会话"],
+    [pillRuntime({ state: "waiting_user", text: "等待你确认" }), "等待你确认"],
+    [pillRuntime({ state: "paused", reason: "user_paused", text: "已暂停" }), "已暂停"],
+    [pillRuntime({ state: "stopped", reason: "unrecoverable", text: "已停 · 不可恢复错误" }), "已停"],
+    [pillRuntime({ state: "resuming", reason: "quota_wait", text: "即将继续" }), "续跑中"],
+    [pillRuntime({ state: "verifying", text: "核对中" }), "核对中"],
+    [pillRuntime({ state: "blocked", reason: "delivery_unknown", text: "未确认是否已发送" }), "受阻"],
+    [pillRuntime({ state: "conversing", reason: "turn_failed", text: "未运行 · 回合失败" }), "未运行"],
+    [pillRuntime({ state: "unknown", cause: "turn_unknown", text: "状态未知，点继续" }), "状态未知"],
+  ];
+  for (const [runtime, expected] of cases) {
+    const label = goalPillLabel(doc, runtime, now);
+    expect(label, runtime.state).toBe(expected);
+    expect(label).not.toContain("目标");
+    expect(label).not.toContain("·");
+    expect(label).not.toContain("…");
+    expect(label).not.toContain("完成统一");
+    expect(label.length).toBeLessThanOrEqual(10);
+    const aria = goalPillAccessibilityLabel(doc, runtime, now);
+    expect(aria.startsWith("目标，")).toBe(true);
+    expect(aria).toContain(LOCAL_GOAL);
+    expect(aria).toContain(goalRuntimeDetailText(runtime, now));
+  }
+  const today = new Date(2026, 11, 23, 16, 30).getTime();
+  const tomorrow = new Date(2026, 11, 24, 9, 0).getTime();
+  const far = new Date(2026, 11, 27, 9, 5).getTime();
+  const transient = pillRuntime({ state: "waiting_retry", reason: "network_timeout", recheckAt: today, text: "网络超时 · 16:30 重试" });
+  const quota = { ...transient, reason: "quota_wait" as const, text: "额度已用完 · 16:30 自动继续" };
+  expect(goalPillLabel(doc, transient, now)).toBe("16:30 续跑");
+  expect(goalPillLabel(doc, { ...transient, recheckAt: tomorrow }, now)).toBe("明天 09:00 续跑");
+  expect(goalPillLabel(doc, { ...quota, recheckAt: far }, now)).toBe("12-27 09:05 续跑");
+  expect(goalPillLabel(doc, quota, now)).toBe("16:30 续跑");
+  for (const r of [transient, { ...transient, recheckAt: tomorrow }, { ...quota, recheckAt: far }, quota]) {
+    const label = goalPillLabel(doc, r, now);
+    expect(label).not.toMatch(/重试|限额|网络|额度|原因|次数|\/30|目标|·|…/);
+    const aria = goalPillAccessibilityLabel(doc, r, now);
+    expect(aria.startsWith("目标，")).toBe(true);
+    expect(aria).toContain(r.reason === "quota_wait" ? "额度已用完" : "网络超时");
+    expect(aria).toContain(LOCAL_GOAL);
+  }
+  expect(goalPillLabel(doc, null, now)).toBe("目标");
+  expect(goalPillAccessibilityLabel(doc, null, now)).toBe(`目标，AI 根据你的消息启动 · ${LOCAL_GOAL}`);
 });

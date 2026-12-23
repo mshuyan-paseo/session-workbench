@@ -82,8 +82,8 @@ test("154-B 唯一入口迁移：全部旧版状态×原因换算为新字段、
       assert.equal(inside.action, "none");
       assert.equal(inside.recheckAt, raw.loop.since + 30_000);
       const expired = decide({ doc: parsed, live: live() }, raw.loop.since + 40_000);
-      assert.equal(expired.state, "blocked", `${sample.id}: 超窗转 relay_missed 不重发`);
-      assert.equal(expired.reason, "relay_missed");
+      assert.equal(expired.state, "unknown", `${sample.id}: 超窗无权威结果转状态未知不重发`);
+      assert.equal(expired.cause, "turn_unknown");
       assert.equal(expired.action, "none");
     } else if (state === "stalled") {
       assert.equal(parsed.lastTurn, undefined, `${sample.id}: stalled 无可靠上一回合结果不造 completed`);
@@ -93,15 +93,15 @@ test("154-B 唯一入口迁移：全部旧版状态×原因换算为新字段、
         assert.equal(parsed.obstruction, undefined);
         assert.equal(idle.state, "paused");
         assert.equal(idle.action, "none");
-      } else if (reason === "agent_closed" || reason === "agent_error" || reason === null) {
+      } else if (reason === "agent_closed" || reason === "agent_error" || reason === "max_continuations" || reason === null) {
         assert.equal(parsed.paused, undefined);
-        assert.equal(parsed.obstruction, undefined, `${sample.id}: 旧实时镜像/空原因丢弃结论`);
+        assert.equal(parsed.obstruction, undefined, `${sample.id}: 旧实时镜像/空原因/已退役总次数上限丢弃结论`);
         assert.equal(idle.state, "unknown", `${sample.id}: 保持未知不自动续跑`);
         assert.equal(idle.action, "none");
       } else {
         assert.equal(parsed.paused, undefined);
         assert.deepEqual(parsed.obstruction, { reason, since: raw.loop.since }, `${sample.id}: stalled 原因无损换算`);
-        const expectedState = ["user_stopped", "max_continuations"].includes(reason) ? "stopped" : "blocked";
+        const expectedState = reason === "user_stopped" ? "stopped" : "blocked";
         assert.equal(idle.state, expectedState);
         assert.equal(idle.reason, reason);
         assert.equal(idle.action, "none");
@@ -218,23 +218,24 @@ test("154-B 旧 user_stopped：单纯切模型保持已停零接力；真实用�
     assert.equal(stored.obstruction, undefined);
     assert.equal(stored.lastTurn?.outcome, "completed");
     assert.equal(f.sends.length, 1);
-    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
     assert.ok(f.sends[0]!.text.includes(raw.text));
     assert.equal(stored.continuationCount, 1);
   } finally { await f.cleanup(); }
 });
 
-test("154-B 旧 running 次数用尽/旧 waiting/旧 resuming 引擎启动语义保持", async () => {
-  // running 且 count=max：旧 runtime 换算 max_continuations，重启零发送保持已停。
+test("R57-07 旧 running 次数用尽不再停/旧 waiting/旧 resuming 引擎启动语义", async () => {
+  // R57-07：running 且 count=max 的旧文档已无总次数上限；没有真实上一回合结果，不猜不续跑、不写旧阻碍。
   const runningRaw = fixture.generated.find(f => f.id === "running/null")!.doc;
   const runningMax = { ...runningRaw, continuationCount: runningRaw.maxContinuations };
   {
     const f = setup({ raw: runningMax, start: NOW });
     try {
       await f.engine.startupScan(); await flush();
-      assert.equal(f.decide().state, "stopped");
-      assert.equal(f.decide().reason, "max_continuations");
-      assert.equal(f.parsed()?.obstruction?.since, runningRaw.loop.since);
+      assert.equal(f.decide().state, "unknown");
+      assert.equal(f.decide().reason, null);
+      assert.equal(f.parsed()?.obstruction, undefined);
+      assert.equal(f.parsed()?.maxContinuations, runningRaw.maxContinuations);
       assert.equal(f.sends.length, 0);
     } finally { await f.cleanup(); }
   }
@@ -254,7 +255,7 @@ test("154-B 旧 running 次数用尽/旧 waiting/旧 resuming 引擎启动语义
     try {
       await f.engine.startupScan(); await flush();
       assert.equal(f.sends.length, 1, "旧 waiting 空闲时正常续跑一次");
-      assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+      assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
       assert.ok(f.sends[0]!.text.includes(waitingRaw.text));
       assert.equal(f.parsed()?.continuationCount, 1);
     } finally { await f.cleanup(); }
@@ -269,9 +270,9 @@ test("154-B 旧 running 次数用尽/旧 waiting/旧 resuming 引擎启动语义
       assert.equal(f.decide().action, "none");
       assert.equal(f.sends.length, 0, "旧 resuming 窗口内不重发");
       f.clock.advance(30_000); await flush();
-      assert.equal(f.decide().state, "blocked");
-      assert.equal(f.decide().reason, "relay_missed");
-      assert.equal(f.parsed()?.obstruction?.reason, "relay_missed");
+      assert.equal(f.decide().state, "unknown", "R57 第三轮：旧 resuming 超窗不重发，公开事实无法判完成/失败 → 状态未知、点继续");
+      assert.equal(f.decide().cause, "turn_unknown");
+      assert.equal(f.parsed()?.retryPlan, undefined);
       assert.equal(f.sends.length, 0, "旧 resuming 超窗不重发");
       assert.equal("loop" in (f.agent.metadata[GOAL_METADATA_KEY] as Record<string, any>), false);
     } finally { await f.cleanup(); }

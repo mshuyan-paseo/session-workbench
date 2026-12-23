@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from '../index.client.tsx';
-import { controls, client, createClient, PillHost, AnchoredSurface, HostContext, theme, layout } from 'browser-test-host';
+import { controls, client, createClient, PillHost, GoalPillGallery, AnchoredSurface, HostContext, theme, layout } from 'browser-test-host';
 import { GoalEditScreen, GoalPanel } from '../client/goal/goal-panel';
 import { RequirementPanel } from '../client/requirements/requirement-panel';
 
@@ -109,6 +109,7 @@ function App() {
   const [epoch, setEpoch] = useState(0);
   const [workbench, setWorkbench] = useState(false);
   const [goalEdit, setGoalEdit] = useState(false);
+  const [gallery, setGallery] = useState(false);
   controls.switchAgent = setAgent;
   // Remount the panel so the pill re-runs tagComposerPane against the current
   // scroll-anchor variant (a DOM attribute change alone never re-tags).
@@ -128,8 +129,10 @@ function App() {
   controls.unmountWorkbench = () => setWorkbench(false);
   controls.mountGoalEdit = () => setGoalEdit(true);
   controls.unmountGoalEdit = () => setGoalEdit(false);
+  controls.mountGoalPillGallery = () => setGallery(true);
+  controls.unmountGoalPillGallery = () => setGallery(false);
   return <>
-    {panelOpen && <AgentPanel key={`${agent}-${epoch}`} agentId={agent} />}
+    {gallery ? <GoalPillGallery /> : panelOpen && <AgentPanel key={`${agent}-${epoch}`} agentId={agent} />}
     {hostB && <HostBPanel />}
     {workbench && <WorkbenchHost />}
     {goalEdit && <GoalEditHost />}

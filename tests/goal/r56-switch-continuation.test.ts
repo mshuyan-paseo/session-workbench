@@ -8,6 +8,7 @@ import { createSwitchGuard } from "../../server/goal/switch-guard.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { decide } from "../../shared/goal/runtime.ts";
+import type { GoalCadenceOverrides } from "../../shared/goal/cadence.ts";
 
 /** 派单 143-B / R56（2026-12-23）：切换后目标必须延续。 */
 
@@ -45,7 +46,7 @@ function guardFixture() {
 }
 
 interface FakeAgent extends GoalAgentSnapshot { id: string; metadata: Record<string, unknown>; }
-function setup() {
+function setup(cadenceOptions: { cadence?: GoalCadenceOverrides; random?: () => number } = {}) {
   const agents = new Map<string, FakeAgent>();
   const timelines = new Map<string, Array<{ turnId: string | null; item: { type: string; text?: string; callId?: string; messageId?: string } }>>();
   const sends: Array<{ agentId: string; text: string; messageId: string }> = [];
@@ -71,7 +72,7 @@ function setup() {
   let tx = new MetadataTransactionManager(api.agents);
   let nonce = 0;
   const gf = guardFixture();
-  const make = () => new GoalEngine({ tx, paseo: api, clock, switchGuard: gf.guard, nonce: () => `n${++nonce}`, log: () => {}, continuationDelayMs: 1500, resumeWindowMs: 30_000, reconcileDebounceMs: 200 });
+  const make = () => new GoalEngine({ tx, paseo: api, clock, switchGuard: gf.guard, nonce: () => `n${++nonce}`, log: () => {}, continuationDelayMs: 1500, resumeWindowMs: 30_000, reconcileDebounceMs: 200, cadence: cadenceOptions.cadence, random: cadenceOptions.random ?? (() => 0) });
   let engine = make();
   const agent = () => agents.get("a")!;
   const goal = (): GoalDoc => parseGoalDoc(agent().metadata, "a")!;
@@ -217,12 +218,11 @@ test("R56 等待子会话时切换：切换落定不发送；子会话结束后�
   } finally { await f.cleanup(); }
 });
 
-test("R56 切换解除故障类受阻（额度/网络/Provider报错/发送失败/未送达）：空闲后接力一次并计数", async () => {
+test("R56 切换解除故障类受阻（额度/网络/Provider报错/未送达）：空闲后接力一次并计数（发送失败已由R57第三轮持久待发协议接管，不再冒充受阻）", async () => {
   const cases: Array<{ name: string; prep: (f: F) => Promise<void>; via: "provider" | "model" }> = [
     { name: "额度受阻后切 Provider", via: "provider", prep: async f => { await f.turnAfter("t1", { kind: "failed", error: { message: "insufficient quota", code: "insufficient_quota" } }); } },
     { name: "网络超时受阻后切模型", via: "model", prep: async f => { await f.turnAfter("t1", { kind: "failed", error: { message: "request timed out", code: "ETIMEDOUT" } }); } },
     { name: "Provider 报错受阻后切 Provider", via: "provider", prep: async f => { await f.turnAfter("t1", { kind: "failed", error: { message: "provider returned 500" } }); } },
-    { name: "发送失败受阻后切模型", via: "model", prep: async f => { f.setSendFailure(new Error("send down")); await f.turnAfter("t1", { kind: "completed" }, { text: "用户回合正常完成" }); assert.equal(f.goal().obstruction?.reason, "send_failed"); f.setSendFailure(null); } },
   ];
   for (const c of cases) {
     const f = setup();
@@ -241,11 +241,11 @@ test("R56 切换解除故障类受阻（额度/网络/Provider报错/发送失�
   }
 });
 
-test("R56 不解除暂停/用户手动停止/次数上限/无进展：切换落定零接力，目标数据保留", async () => {
+test("R56 不解除暂停/用户手动停止/不可恢复/无进展：切换落定零接力，目标数据保留", async () => {
   const cases: Array<{ name: string; setupState: (f: F) => Promise<void>; check: (g: GoalDoc) => void }> = [
     { name: "手动暂停", setupState: async f => { await f.engine.control({ agentId: "a", action: "pause" }); }, check: g => { assert.equal(g.paused, true); assert.equal(g.text, "保护目标"); } },
     { name: "用户手动停止", setupState: async f => { await f.turnAfter("t1", { kind: "canceled", reason: "interrupted" }); }, check: g => { assert.equal(g.obstruction?.reason, "user_stopped"); } },
-    { name: "次数上限", setupState: async f => { const g = f.goal(); g.continuationCount = 30; g.maxContinuations = 30; g.obstruction = { reason: "max_continuations", since: BASE }; g.lastTurn = { turnId: "t30", outcome: "completed", at: BASE }; f.agent().metadata[GOAL_METADATA_KEY] = g; }, check: g => { assert.equal(g.obstruction?.reason, "max_continuations"); } },
+    { name: "不可恢复", setupState: async f => { const g = f.goal(); g.obstruction = { reason: "unrecoverable", since: BASE }; g.lastTurn = { turnId: "t30", outcome: "failed", at: BASE, message: "Invalid API key · Please run /login" }; f.agent().metadata[GOAL_METADATA_KEY] = g; }, check: g => { assert.equal(g.obstruction?.reason, "unrecoverable"); } },
     { name: "连续无进展", setupState: async f => { const g = f.goal(); g.obstruction = { reason: "no_progress", since: BASE }; g.noProgressCount = 3; f.agent().metadata[GOAL_METADATA_KEY] = g; }, check: g => { assert.equal(g.obstruction?.reason, "no_progress"); } },
   ];
   for (const c of cases) {
@@ -262,7 +262,7 @@ test("R56 不解除暂停/用户手动停止/次数上限/无进展：切换落�
   }
 });
 
-test("R56 切换后再次失败：转受阻等用户，不因同一轮切换再接力；下一次真实切换才解除", async () => {
+test("R56 切换后再次失败（R57改）：按临时错误转等待重试，不因同一轮切换立即重发；下一次真实切换才清故障并接力", async () => {
   const f = setup();
   try {
     await continuedGoal(f, "切换后再失败目标");
@@ -272,8 +272,9 @@ test("R56 切换后再次失败：转受阻等用户，不因同一轮切换再�
     // 模拟接力回合自动续跑开始并失败。
     await f.turnAfter("auto-1", { kind: "failed", error: { message: "provider crashed" } }, { auto: true });
     assert.equal(f.goal().obstruction?.reason, "turn_failed");
-    assert.equal(f.sends.length, 1, "切换后再次失败绝不续跑/重试");
-    assert.equal(f.decision().state, "blocked");
+    assert.equal(f.sends.length, 1, "切换后再次失败不立即重发/不因同一轮切换再接力");
+    assert.equal(f.decision().state, "waiting_retry", "R57 临时失败进入等待重试计划");
+    assert.equal(f.goal().retryPlan?.reason, "turn_failed");
     await f.emit();
     assert.equal(f.sends.length, 1);
     // 下一次真实切换（模型再次变化）才清除故障并接力一次。
@@ -284,13 +285,10 @@ test("R56 切换后再次失败：转受阻等用户，不因同一轮切换再�
   } finally { await f.cleanup(); }
 });
 
-test("R56 反复切换受次数上限约束：接力计入连续续跑次数，用尽后切换不再发送", async () => {
+test("R56 反复切换（R57改）：不限总次数，接力计入已续跑次数，每次真实切换仍继续发送一条", async () => {
   const f = setup();
   try {
     await f.engine.control({ agentId: "a", action: "set", text: "上限切换目标" });
-    let g = f.goal();
-    g.maxContinuations = 2;
-    f.agent().metadata[GOAL_METADATA_KEY] = g;
     // 第一次切换（已用0→1）。
     f.agent().model = "m1"; await f.emit();
     assert.equal(f.sends.length, 1);
@@ -301,8 +299,9 @@ test("R56 反复切换受次数上限约束：接力计入连续续跑次数，�
     assert.equal(f.goal().continuationCount, 2);
     const sentBefore = f.sends.length;
     f.agent().model = "m2"; await f.emit();
-    assert.equal(f.sends.length, sentBefore, "次数已用尽：切换不再发送接力");
-    assert.equal(f.goal().obstruction?.reason, "max_continuations");
+    assert.equal(f.sends.length, sentBefore + 1, "R57 无总次数上限：第二次切换继续接力一条");
+    assert.equal(f.goal().continuationCount, 3);
+    assert.equal(f.goal().obstruction, undefined);
   } finally { await f.cleanup(); }
 });
 
@@ -409,7 +408,7 @@ test("146-S/S1-④ 空闲正常结束后首次切号：原普通续跑保留，�
     await f.engine.control({ agentId: "a", action: "set", text: "空闲正常结束后首次切号目标" });
     await f.turnAfter("t1", { kind: "completed" }, { text: "真实用户正常结束" });
     assert.equal(f.sends.length, 1, "正常结束先有且仅有一条普通续跑");
-    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
     assert.equal(f.goal().continuationCount, 1);
     f.sends.length = 0;
     f.gf.clock.advance(600);
@@ -547,7 +546,7 @@ test("R56 自动切号解除额度受阻：守卫 quota_wait 落盘受阻 → �
   } finally { await g.cleanup(); }
 });
 
-test("派单145-B4 旧版账号插件无 lastSwitch：仅 switching→idle 不算切换、不清受阻、零接力，保持等用户", async () => {
+test("派单145-B4（R57改）旧版账号插件无 lastSwitch：仅 switching→idle 不算切号/零接力；取消已停，失败按临时错误等待重试", async () => {
   for (const outcome of [
     { kind: "canceled", reason: "interrupted" },
     { kind: "failed", error: { message: "provider crashed" } },
@@ -566,7 +565,11 @@ test("派单145-B4 旧版账号插件无 lastSwitch：仅 switching→idle 不�
       assert.equal(f.goal().lastSwitchId, undefined, "无字段不记编号");
       assert.equal(f.sends.length, 0, "旧写入器：不识别为切号，绝不自动接力");
       assert.equal(f.goal().obstruction?.reason, outcome.kind === "canceled" ? "user_stopped" : "turn_failed", "未确认的切换中断按真实回合结果落盘等用户");
-      assert.equal(f.decision().state, outcome.kind === "canceled" ? "stopped" : "blocked");
+      assert.equal(f.decision().state, outcome.kind === "canceled" ? "stopped" : "waiting_retry");
+      if (outcome.kind === "failed") {
+        assert.equal(f.goal().retryPlan?.mode, "transient");
+        assert.equal(f.goal().obstruction?.reason, "turn_failed");
+      }
       assert.equal(f.goal().continuationCount, 0);
     } finally { await f.cleanup(); }
   }
@@ -634,7 +637,7 @@ test("派单145-B7/B8 重启后补判新编号：故障受阻清一次并接力�
     assert.equal(a.goal().continuationCount, 1);
   } finally { await a.cleanup(); }
   // 暂停/手动停止/上限/无进展：编号更新记录已处理，但一律零接力且终态保留。
-  for (const kind of ["paused", "user_stopped", "max_continuations", "no_progress"] as const) {
+  for (const kind of ["paused", "user_stopped", "no_progress"] as const) {
     const f = setup();
     try {
       f.agent().provider = "antigravity";
@@ -644,7 +647,7 @@ test("派单145-B7/B8 重启后补判新编号：故障受阻清一次并接力�
       else if (kind === "user_stopped") await f.turnAfter("t1", { kind: "canceled", reason: "interrupted" });
       else {
         const g = f.goal();
-        g.continuationCount = kind === "max_continuations" ? 30 : 1;
+        g.continuationCount = 1;
         g.obstruction = { reason: kind, since: BASE };
         g.lastTurn = { turnId: "t30", outcome: "completed", at: BASE };
         f.agents.get("a")!.metadata["session-workbench-goal"] = g;
@@ -657,7 +660,7 @@ test("派单145-B7/B8 重启后补判新编号：故障受阻清一次并接力�
       assert.equal(f.sends.length, 0, `${kind}: 切号不解除，零接力`);
       if (kind === "paused") assert.equal(f.goal().paused, true);
       else assert.equal(f.goal().obstruction?.reason, kind);
-      assert.equal(f.goal().continuationCount, kind === "max_continuations" ? 30 : kind === "no_progress" ? 1 : 0);
+      assert.equal(f.goal().continuationCount, kind === "no_progress" ? 1 : 0);
     } finally { await f.cleanup(); }
   }
   // 快速多次：未观察期间编号 s1→s2→s3，只按最终 s3 一次。
@@ -720,18 +723,25 @@ test("150-B closed×{failed,canceled,暂停,上限,无进展,等本机/远端子
       f.agent().status = "closed"; f.agent().metadata = {};
       await f.engine.control({ agentId: "a", action: "set", text: `closed-${outcome}` });
       await f.turnAfter(`t-${outcome}`, { kind: outcome });
-      f.clock.advance(60_000); await flush();
-      assert.equal(f.sends.length, 0, `closed ${outcome} 零发送`);
-      assert.equal(f.goal().obstruction?.reason, outcome === "failed" ? "turn_failed" : "user_stopped");
+      if (outcome === "failed") {
+        assert.equal(f.goal().obstruction?.reason, "turn_failed");
+        assert.equal(f.goal().retryPlan?.mode, "transient");
+        assert.equal(f.decision().state, "waiting_retry");
+        f.clock.advance(1_000); await flush();
+        assert.equal(f.sends.length, 0, "closed 临时失败未到计划点零发送");
+      } else {
+        f.clock.advance(60_000); await flush();
+        assert.equal(f.sends.length, 0, "closed canceled 零发送");
+        assert.equal(f.goal().obstruction?.reason, "user_stopped");
+      }
     }
-    for (const mode of ["paused", "max", "no_progress", "local", "remote"] as const) {
+    for (const mode of ["paused", "no_progress", "local", "remote"] as const) {
       f.agent().status = "closed"; f.agent().metadata = {}; f.agent().waitingOn = mode === "remote" ? 1 : 0; f.agent().localWaitingOn = mode === "local" ? 1 : 0;
       await f.engine.control({ agentId: "a", action: "set", text: `closed-${mode}` });
       if (mode === "paused") await f.engine.control({ agentId: "a", action: "pause" });
       const d0 = f.goal();
       f.agent().metadata[GOAL_METADATA_KEY] = {
         ...d0,
-        ...(mode === "max" ? { continuationCount: d0.maxContinuations, obstruction: { reason: "max_continuations", since: f.clock.now() } } : {}),
         ...(mode === "no_progress" ? { obstruction: { reason: "no_progress", since: f.clock.now() } } : {}),
         ...(mode === "remote" ? { remoteWait: { hosts: [{ serverId: "srv-r", label: "r", connectedAt: new Date(f.clock.now()).toISOString() }], offline: [] } } : {}),
         ...(mode !== "paused" ? { paused: undefined } : {}),
@@ -741,7 +751,7 @@ test("150-B closed×{failed,canceled,暂停,上限,无进展,等本机/远端子
       await f.emit();
       f.clock.advance(60_000); await flush();
       assert.equal(f.sends.length, 0, `closed ${mode} 零发送`);
-      if (mode === "paused" || mode === "max" || mode === "no_progress") assert.equal(f.goal().paused === true || f.goal().obstruction?.reason === mode || f.goal().obstruction?.reason === "max_continuations", true);
+      if (mode === "paused" || mode === "no_progress") assert.equal(f.goal().paused === true || f.goal().obstruction?.reason === mode, true);
       else assert.equal(f.decision().state, "waiting", `closed ${mode} 等待事实保留`);
     }
   } finally { await f.cleanup(); }
@@ -814,4 +824,60 @@ test("150-E 固定种子随机序列：closed 只有 completed 且持续稳定�
       if (f.sends.length) assert.ok(f.sends[0]!.text.includes(`随机-${i}-${outcome}`));
     } finally { await f.cleanup(); }
   }
+});
+
+// ---- 派单151 / R57：守卫限额重分类、切号作废重试计划并只接力一次 ----
+const R57_GUARD_CADENCE: GoalCadenceOverrides = { transientBackoffMs: [1_000, 2_000], transientSteadyMs: 3_000, transientWindowMs: 60_000, quotaUnknownIntervalMs: 5_000, quotaUnknownWindowMs: 60_000, quotaResetBaseDelayMs: 1_000, quotaResetMaxDelayMs: 2_000, jitterMaxMs: 0, frequencyLimit: 100 };
+test("R57-G1 守卫转 quota_wait：已有普通 turn_failed 阻碍按限额重新分类为额度等待，保留失败串次数/首次时间，不重复加失败", async () => {
+  const f = setup({ cadence: R57_GUARD_CADENCE, random: () => 0 });
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "R57 守卫限额重分类" });
+    await f.baseline("s0");
+    f.gf.clock.advance(f.clock.now() - f.gf.clock.now());
+    await f.turnAfter("t1", { kind: "failed", error: { message: "provider returned 500" } });
+    assert.equal(f.goal().obstruction?.reason, "turn_failed");
+    assert.equal(f.goal().retryPlan?.mode, "transient");
+    assert.equal(f.goal().failureStreak?.count, 1);
+    const firstFailureAt = f.goal().retryPlan!.firstFailureAt;
+    // 外部账号插件守卫转 quota_wait（文件仍合法心跳）；全局 observe 触发 reconcile，旧阻碍应重分类。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: true, lastSwitch: { id: "s0", at: f.gf.clock.now() } });
+    f.gf.clock.advance(1_500);
+    await flush(60);
+    const g = f.goal();
+    assert.equal(g.obstruction?.reason, "quota_wait", "普通失败阻碍按限额重新分类");
+    assert.equal(g.retryPlan?.reason, "quota_wait");
+    assert.equal(g.retryPlan?.mode, "quota_unknown");
+    assert.equal(g.retryPlan?.failures, 1, "只是重新分类同一失败，不重复增加失败次数");
+    assert.equal(g.retryPlan?.firstFailureAt, firstFailureAt);
+    assert.equal(f.decision().state, "waiting_retry");
+    assert.ok(f.decision().text.startsWith("额度已用完 · "));
+    assert.equal(f.sends.length, 0, "守卫 quota_wait 期间绝不发送");
+  } finally { await f.cleanup(); }
+});
+
+test("R57-G2 切号成功：作废原重试计划并立即接力恰好一次，旧计划到点/长期不再发送", async () => {
+  const f = setup({ cadence: R57_GUARD_CADENCE, random: () => 0 });
+  try {
+    f.agent().provider = "antigravity";
+    await f.engine.control({ agentId: "a", action: "set", text: "R57 切号作废重试计划" });
+    await f.baseline("s0");
+    await f.turnAfter("t1", { kind: "failed", error: { message: "socket hang up" } });
+    const oldPlan = f.goal().retryPlan!;
+    assert.equal(oldPlan.reason, "network_timeout");
+    assert.equal(f.sends.length, 0);
+    // 真实账号插件成功切换写出新 lastSwitch.id；全局守卫观察落定驱动引擎。
+    f.gf.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: "tx-ok", quotaWaiting: false, lastSwitch: { id: "s1", at: f.gf.clock.now() } });
+    f.gf.clock.advance(1_500 + 350);
+    await flush(80);
+    assert.equal(f.sends.length, 1, "切号成功立即接力一次");
+    assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-relay:"), "走切换接力而非重试计划");
+    assert.ok(f.sends[0]!.text.includes("R57 切号作废重试计划"));
+    assert.equal(f.goal().retryPlan, undefined, "原计划已作废");
+    assert.equal(f.goal().lastSwitchId, "s1");
+    const sentAt = f.clock.now();
+    f.clock.advance(Math.max(60_000, oldPlan.at - sentAt + 10_000));
+    await flush(80);
+    assert.equal(f.sends.length, 1, "旧计划到点及长期均不再重发，切换接力只一次");
+  } finally { await f.cleanup(); }
 });

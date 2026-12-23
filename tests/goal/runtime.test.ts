@@ -98,6 +98,9 @@ test("decide 6 对话中：目标受阻或已停时真实会话在跑 → 未运
     [{ reason: "turn_failed", since: NOW - 1 }, "未运行 · 回合失败"],
     [{ reason: "user_stopped", since: NOW - 1 }, "未运行 · 上一回合被中止"],
     [{ reason: "max_continuations", since: NOW - 1 }, "未运行 · 续跑次数已用尽"],
+    [{ reason: "unrecoverable", since: NOW - 1 }, "未运行 · 不可恢复错误"],
+    [{ reason: "too_frequent", since: NOW - 1 }, "未运行 · 续跑过于频繁"],
+    [{ reason: "retry_exhausted", since: NOW - 1 }, "未运行 · 重试期限已到"],
     [{ reason: "no_progress", since: NOW - 1 }, "未运行 · 没有新进展"],
     [{ reason: "quota_wait", since: NOW - 1 }, "未运行 · 额度已用完"],
   ];
@@ -148,7 +151,7 @@ test("decide 8 受阻：失败回合/发送失败/额度用尽分别如实显示
     assert.equal(r.text, `受阻 · ${GOAL_STOP_REASON_LABEL[reason]}`);
   }
   assert.equal(GOAL_STOP_REASON_LABEL.quota_wait, "额度已用完");
-  assert.ok((goalDecisionHint(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live())) ?? "").includes("不会自动重试"));
+  assert.ok((goalDecisionHint(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live())) ?? "").includes("自动重试"), "R57：临时失败按节奏自动重试");
   // 派单150：error 无接力/继续资格只现场显示受阻（优先 lastTurn 失败分类，否则会话报错），closed 与 idle 同判定。
   const err = d(doc({ lastTurn: completed() }), live({ status: "error" }));
   assert.equal(err.state, "blocked");
@@ -166,8 +169,8 @@ test("decide 8 受阻：失败回合/发送失败/额度用尽分别如实显示
   assert.equal(failed.reason, "turn_failed");
 });
 // ---- 第 9 行：已停 ----
-test("decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原因，等用户", () => {
-  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["max_continuations", "续跑次数已用尽"], ["no_progress", "没有新进展"]] as const) {
+test("decide 9 已停：被中止/连续无进展/不可恢复/过频/重试期限 → 已停 · 原因，等用户（max_continuations 旧上限视为不存在）", () => {
+  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["no_progress", "没有新进展"], ["unrecoverable", "不可恢复错误"], ["too_frequent", "续跑过于频繁"], ["retry_exhausted", "重试期限已到"]] as const) {
     const r = d(doc({ obstruction: { reason, since: NOW - 1 }, lastTurn: completed() }), live());
     assert.equal(r.state, "stopped");
     assert.equal(r.reason, reason);
@@ -178,6 +181,10 @@ test("decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原
   const canceled = d(doc({ lastTurn: { turnId: "t2", outcome: "canceled", cancelReason: "interrupted", at: NOW - 1 } }), live());
   assert.equal(canceled.state, "stopped");
   assert.equal(canceled.reason, "user_stopped");
+  // R57-07：旧总次数上限不再停；唯一迁移清除该阻碍后按上一回合 completed 重新判定。
+  const oldMax = d(doc({ obstruction: { reason: "max_continuations", since: NOW - 1 }, lastTurn: completed() }), live());
+  assert.equal(oldMax.state, "resuming");
+  assert.equal(oldMax.action, "continue");
 });
 
 // ---- 第 10 行：续跑 ----
@@ -187,19 +194,21 @@ test("decide 10 续跑：仅上一回合 completed 且以上都不命中才 acti
   assert.equal(r.action, "continue");
   assert.equal(r.text, "即将继续");
   assert.equal(r.reason, null);
-  // 已发出续跑意图：确认窗口内只等待不重发，窗口到期只转受阻 relay_missed。
+  // 已发出续跑意图：确认窗口内只等待不重发；窗口到期无权威结果 → 状态未知、点继续，不再冒充 relay_missed 自动重试。
   const sent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 1000, sentAt: NOW - 1000 } }), live());
   assert.equal(sent.state, "resuming");
   assert.equal(sent.action, "none");
   assert.equal(sent.recheckAt, NOW - 1000 + DEFAULT_RESUME_WINDOW_MS);
   const expired = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 40_000, sentAt: NOW - 40_000 } }), live());
-  assert.equal(expired.state, "blocked");
-  assert.equal(expired.reason, "relay_missed");
+  assert.equal(expired.state, "unknown");
+  assert.equal(expired.reason, null);
+  assert.equal(expired.cause, "turn_unknown");
   assert.equal(expired.action, "none");
-  // 意图已写入但未落定发送结果（崩溃窗口）→ 受阻 send_failed，不重发。
+  // 旧版无待发正文的散落意图无法安全重发：保持旧 send_failed；新版完整待发记录另有 R57 第三轮测试。
   const unsent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 10 } }), live());
   assert.equal(unsent.state, "blocked");
   assert.equal(unsent.reason, "send_failed");
+  assert.equal(unsent.action, "none");
   // 幂等键已记录但没有待确认意图 → 不重发。
   const done = d(doc({ lastTurn: completed("t1"), continuedTurnIds: ["t1"] }), live());
   assert.equal(done.state, "unknown");
@@ -248,7 +257,8 @@ test("decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对�
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live({ waitingOn: 1 })).state, "waiting");
   // 受阻/已停压过可续跑。
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live()).state, "blocked");
-  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
+  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "resuming", "R57-07 旧上限由唯一迁移清除，按上一回合结果重新判定");
+  assert.equal(d(doc({ obstruction: { reason: "too_frequent", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
 });
 
 // ---- 旧文档 loop.state 经入口迁移为新字段后再判定 ----
@@ -256,25 +266,25 @@ test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论�
   // 旧 stalled 原因无损换算为阻碍/已停。
   assert.equal(d(legacy(loop({ state: "stalled", reason: "turn_failed" })), live()).state, "blocked");
   assert.equal(d(legacy(loop({ state: "stalled", reason: "quota_wait" })), live({ status: "error" })).reason, "quota_wait");
-  assert.equal(d(legacy(loop({ state: "stalled", reason: "max_continuations" })), live()).state, "stopped");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "max_continuations" })), live()).state, "unknown", "旧上限原因不再产生阻碍；无真实上一回合结果保持未知");
   assert.equal(d(legacy(loop({ state: "stalled", reason: "user_stopped" })), live()).state, "stopped");
   // 旧 waiting（上一回合 completed 换算）→ 可续跑；仍有等待工作时等待。
   const legacyWaiting = legacy(loop({ state: "waiting", lastTurnId: "t7" }));
   assert.equal(d(legacyWaiting, live()).action, "continue");
   assert.equal(d(legacyWaiting, live({ waitingOn: 1 })).state, "waiting");
-  // 旧 resuming：确认窗口内不重发，超窗转受阻 relay_missed。
+  // 旧 resuming：确认窗口内不重发，超窗无权威结果 → 状态未知、点继续。
   const legacyResuming = legacy(loop({ state: "resuming", since: NOW - 1000, lastTurnId: "t8" }));
   const r = d(legacyResuming, live());
   assert.equal(r.state, "resuming");
   assert.equal(r.action, "none");
-  assert.equal(d(legacy(loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" })), live()).state, "blocked");
-  // 复现 2026-12-22 现场：continuationCount=30/max=30 但旧 loop 仍是 running → 已停·续跑次数已用尽，不误绿。
+  assert.equal(d(legacy(loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" })), live()).state, "unknown");
+  // R57-07：旧 count=30/max=30 的 running 文档没有真实 lastTurn，不凭旧上限停止也不自动续跑。
   const bug = legacy(loop({ state: "running", reason: null, lastTurnId: "t30" }), { continuationCount: 30, maxContinuations: 30 });
   const br = d(bug, live());
-  assert.equal(br.state, "stopped");
-  assert.equal(br.reason, "max_continuations");
-  assert.equal(d(bug, live({ status: "running" })).state, "conversing");
-  assert.equal(d(bug, live({ status: "running" })).reason, "max_continuations");
+  assert.equal(br.state, "unknown");
+  assert.equal(br.reason, null);
+  assert.equal(d(bug, live({ status: "running" })).state, "running");
+  assert.equal(d(bug, live({ status: "running" })).reason, null);
   // 新字段/迁移结果中不再保留 loop 结论。
   assert.equal("loop" in legacyWaiting, false);
   assert.equal("loop" in legacyResuming, false);
@@ -282,17 +292,18 @@ test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论�
 });
 
 test("decide 文案与提示：状态标签表齐全，受阻/已停都有恢复指引，无进展上限为 3", () => {
-  for (const key of ["hidden", "paused", "unknown", "waiting_user", "running", "conversing", "waiting", "blocked", "stopped", "resuming"] as const) {
+  for (const key of ["hidden", "paused", "unknown", "waiting_user", "running", "conversing", "waiting", "blocked", "stopped", "waiting_retry", "resuming"] as const) {
     assert.equal(typeof GOAL_DECISION_LABEL[key], "string");
   }
   assert.equal(GOAL_DECISION_LABEL.waiting_user, "等待你确认");
   assert.equal(GOAL_DECISION_LABEL.resuming, "即将继续");
   assert.equal(GOAL_NO_PROGRESS_LIMIT, 3);
-  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused"] as const) {
+  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused", "unrecoverable", "too_frequent", "retry_exhausted"] as const) {
     assert.ok(GOAL_STOP_REASON_LABEL[reason].length > 0);
     assert.ok(GOAL_STOP_REASON_HINT[reason].includes("继续") || GOAL_STOP_REASON_HINT[reason].includes("清除") || GOAL_STOP_REASON_HINT[reason].includes("会话"), `${reason} 有恢复指引`);
   }
-  assert.ok(GOAL_STOP_REASON_HINT.quota_wait.includes("不会自动重试"));
+  assert.ok(GOAL_STOP_REASON_HINT.quota_wait.includes("自动重试"), "R57：额度按重置时间/节奏自动重试");
+  assert.ok(!GOAL_STOP_REASON_HINT.quota_wait.includes("不会自动重试"));
   assert.ok(GOAL_STOP_REASON_HINT.user_paused.includes("普通对话不会解除暂停"));
   // 派单145：手动停止由真实用户的下一条消息解除，提示不得再暗示只能点「继续」才恢复。
   assert.ok(GOAL_STOP_REASON_HINT.user_stopped.includes("直接发消息"), "user_stopped 提示说明发消息即可恢复");

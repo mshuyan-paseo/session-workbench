@@ -1,4 +1,5 @@
-import { goalVisible, type GoalDoc, type GoalLastTurn, type GoalObstruction, type GoalStopReason } from "./contracts.ts";
+import { goalVisible, type GoalContinuationIntent, type GoalDoc, type GoalLastTurn, type GoalObstruction, type GoalStopReason } from "./contracts.ts";
+import { DEFAULT_GOAL_CADENCE, formatLocalRetryTime, isTooFrequent, type GoalCadenceConfig } from "./cadence.ts";
 
 /**
  * 派单 143-B（目标模式状态机，主控定稿 2026-12-23）：唯一状态判定。
@@ -35,7 +36,9 @@ export type GoalDecisionState =
   | "waiting"
   | "blocked"
   | "stopped"
-  | "resuming";
+  | "waiting_retry"
+  | "resuming"
+  | "verifying";
 
 export interface GoalDecision {
   state: GoalDecisionState;
@@ -58,14 +61,58 @@ export type GoalRuntime = GoalDecision;
 
 /** 接力/续跑发出后的确认窗口（默认 30 秒，可配置、可注入时钟）。 */
 export const DEFAULT_RESUME_WINDOW_MS = 30_000;
+/** R57-04：已授权但结果未知（无 sentAt）时核对时间线/队列的轮询间隔；查询失败一直核对不重发。 */
+export const GOAL_SEND_VERIFY_POLL_MS = 2_000;
+/** 持久重试计划超过到期时刻如此久仍未被引擎消费：只能视为调度事实已丢失，不能冒充仍在等待或可自动续跑。 */
+export const GOAL_RETRY_PLAN_STALE_GRACE_MS = 60 * 60_000;
+/** R57 第三轮待发重发节奏：2、5、10、30 秒，之后每 30 秒；满 10 分钟仍无结论停 delivery_unknown。 */
+export const GOAL_DELIVERY_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
+export const GOAL_DELIVERY_CONFIRM_WINDOW_MS = 10 * 60_000;
+/** 派单150（四点六.3）：closed 会话续跑前的唯一稳定期常量。 */
+export const GOAL_CLOSED_STABLE_MS = 10_000;
+/** 无订阅本机子会话清空后的短稳定窗。 */
+export const GOAL_LOCAL_RELEASE_STABLE_MS = 500;
+/** 单个唤醒定时器的最长分段上限（防 32 位超时上限及休眠时钟跳变）。 */
+export const GOAL_RETRY_TIMER_CHUNK_MS = 60 * 60_000;
+/** 等待复核与异常退避共享档位（秒级）。 */
+export const GOAL_WAIT_POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
+
+export interface GoalWakeFacts {
+  /** 本机子会话观察到清空的起点时刻；仍运行或无本机等待时置空。 */
+  localClearSince?: number | null;
+  /** closed 会话进入可续跑状态后的稳定期起点；非 closed 或不可续跑时置空。 */
+  closedSince?: number | null;
+  /** 远端/活跃等待探测最近一次记录与退避档位；无需轮询时置空。 */
+  remoteProbe?: { level: number; lastAt: number } | null;
+  /** open.before 重开/切换短延迟起点；消费或取消后置空。 */
+  openSince?: number | null;
+  openDelayMs?: number;
+  /** 短时延迟核对（去抖/异常退避）；到期后置空。 */
+  deferUntil?: number | null;
+  /** 外部切号守卫忙（switching/quota_wait）时由守卫观察唤醒，不另排本会话定时器。 */
+  guardBusy?: boolean;
+  windowMs?: number;
+  cadence?: GoalCadenceConfig;
+}
+
+export function goalDeliveryNextAt(intent: GoalContinuationIntent, now?: number): number {
+  // R57 第四轮 E/T6：墙钟回拨产生的未来戳以当前时刻收敛，不能把退避/确认窗整体向后推。
+  const cap = now === undefined ? Number.POSITIVE_INFINITY : now;
+  const base = Math.min(intent.lastAttemptAt ?? intent.at, cap);
+  if ((intent.attempts ?? 0) === 0) return base;
+  const attempts = Math.max(1, intent.attempts ?? 1);
+  const delay = GOAL_DELIVERY_BACKOFF_MS[Math.min(attempts - 1, GOAL_DELIVERY_BACKOFF_MS.length - 1)]!;
+  return base + delay;
+}
 
 /** 连续无进展自动续跑回合上限（设计第六节）。 */
 export const GOAL_NO_PROGRESS_LIMIT = 3;
 
 const BLOCKED_REASONS = new Set<GoalStopReason>([
-  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "native_loop_lost", "unknown",
+  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "delivery_unknown", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
-const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress"]);
+// R57-07：用户规则不限总次数，max_continuations 视为不存在（旧文档由唯一迁移清理），不再是停止原因。
+const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
 
 /** 简短原因文案（胶囊“受阻/已停 · 原因”、面板执行行共用）。 */
 export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
@@ -75,8 +122,12 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
   network_timeout: "网络超时",
   process_exit: "进程退出",
   max_continuations: "续跑次数已用尽",
+  unrecoverable: "不可恢复错误",
+  too_frequent: "续跑过于频繁",
+  retry_exhausted: "重试期限已到",
   no_progress: "没有新进展",
   send_failed: "续跑发送失败",
+  delivery_unknown: "未确认是否已发送",
   agent_error: "会话报错",
   quota_wait: "额度已用完",
   relay_missed: "续跑未生效",
@@ -88,17 +139,21 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
 export const GOAL_STOP_REASON_HINT: Record<GoalStopReason, string> = {
   user_stopped: "直接发消息即可恢复：该轮正常结束后目标继续推进；也可以点「继续」立即恢复。",
   user_paused: "点「继续」后恢复自动续跑；普通对话不会解除暂停。",
-  turn_failed: "查看会话报错并处理后再点「继续」；不会自动重试。",
-  network_timeout: "检查网络后再点「继续」；不会自动重试。",
-  process_exit: "会话进程已退出；重新打开会话后再点「继续」。",
+  turn_failed: "临时失败会按节奏自动重试；也可排查后点「继续」立即重试。",
+  network_timeout: "临时网络错误会按节奏自动重试；也可检查网络后点「继续」立即重试。",
+  process_exit: "会话进程退出属临时错误，会按节奏自动重试；也可重新打开会话后点「继续」立即重试。",
   max_continuations: "点「继续」会清零续跑次数并重新开始；也可直接发消息继续目标。",
+  unrecoverable: "请检查登录、密钥、权限、模型名称或上下文长度，处理后点「继续」或直接发消息；不会自动重试。",
+  too_frequent: "5 分钟内已自动续跑 5 次，已停下避免空转；点「继续」或发消息可清零频率并立即恢复。",
+  retry_exhausted: "自动重试已达期限；检查故障后点「继续」或直接发消息恢复。",
   no_progress: "点「继续」或发消息补充目标后再继续；连续 3 次无进展会自动停下。",
-  send_failed: "续跑消息没有发出去；确认会话可用后点「继续」。",
+  send_failed: "续跑消息没有发出去，会按临时错误节奏重试；也可确认会话可用后点「继续」立即重试。",
+  delivery_unknown: "消息可能已送达但无法确认，已停止自动重发。可查看会话记录；确认需要再次推进时点「继续」或发消息，将以新编号重新发送。",
   agent_error: "查看会话错误状态并处理后再点「继续」。",
-  quota_wait: "额度用完后不会自动重试；补充额度或更换账号后点「继续」或发消息。",
-  relay_missed: "续跑消息已发出但回合没有开始；请检查会话后点「继续」。",
+  quota_wait: "额度用完后会按重置时间或节奏自动重试；补充额度/更换账号后点「继续」或发消息可立即恢复。",
+  relay_missed: "续跑消息已发出但回合没有开始，会按临时错误节奏重试；也可检查会话后点「继续」。",
   native_loop_lost: "点「继续」重新交由引擎接管。",
-  unknown: "点「继续」重新判定。",
+  unknown: "无法分类的失败按临时错误节奏重试；也可点「继续」立即重新判定。",
 };
 
 export const GOAL_DECISION_LABEL: Record<GoalDecisionState, string> = {
@@ -111,7 +166,9 @@ export const GOAL_DECISION_LABEL: Record<GoalDecisionState, string> = {
   waiting: "等待子任务",
   blocked: "受阻",
   stopped: "已停",
+  waiting_retry: "等待重试",
   resuming: "即将继续",
+  verifying: "核对中",
 };
 
 /** 旧导出名保留给既有 UI 代码/文档引用：状态基础文案与 decide 输出一一对应。 */
@@ -149,7 +206,8 @@ function remoteNoteOf(doc: GoalDoc): string | null {
   return null;
 }
 
-function hasWaitingWork(doc: GoalDoc, live: GoalLiveSnapshot): boolean {
+/** R57：重试节奏与远端/本机等待共享的等待事实判定（引擎发送闸门与 decide 使用同一口径）。 */
+export function hasWaitingWork(doc: GoalDoc, live: GoalLiveSnapshot): boolean {
   const waitingOn = live.waitingOn ?? 0;
   const localWaitingOn = live.localWaitingOn ?? 0;
   if (waitingOn > 0 || localWaitingOn > 0) return true;
@@ -165,7 +223,7 @@ function turnKey(turn: GoalLastTurn): string {
 /**
  * 目标模式唯一状态判定（纯函数）。按设计第三节顺序取第一个命中状态。
  */
-export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT_RESUME_WINDOW_MS): GoalDecision {
+export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT_RESUME_WINDOW_MS, cadence: GoalCadenceConfig = DEFAULT_GOAL_CADENCE): GoalDecision {
   const { doc, live } = facts;
   const base = (patch: Partial<GoalDecision> & Pick<GoalDecision, "state">): GoalDecision => ({
     reason: null,
@@ -197,28 +255,60 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     return base({ state: "conversing", reason, text: `${GOAL_DECISION_LABEL.conversing} · ${GOAL_STOP_REASON_LABEL[reason]}` });
   }
 
-  // 派单150（四点六）：closed 只是未载入内存，与 idle 用同一套判定；error 是旧回合结果镜像，不单独作停止原因。
-  const settled = live.status === "idle" || live.status === "closed";
-  const resumeRequested = doc.resumeRequestedAt !== undefined;
-  const errorQualified = live.status === "error" && (doc.switchRelay !== undefined || resumeRequested);
-  // 7 等待子任务（实时 idle/closed 且有子会话/后台工作，或已记录的远端等待；重启后不清除已记录 remoteWait）
-  if (settled && hasWaitingWork(doc, live)) {
+  // 7 等待子任务/远端等待：只要有等待事实，不论宿主状态是 idle/closed/error（running 已在上面处理不发送），
+  // 都优先返回等待态；计划即使到点也不能越过未确认的等待，由引擎复核解除后下一次 decide 再判续跑。
+  if (hasWaitingWork(doc, live)) {
     const note = remoteNoteOf(doc);
     return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
   }
 
-  // 8 受阻 / 9 已停：只据落盘事实（旧 loop 已由入口迁移；旧 agent_error/agent_closed 不会落为新阻碍）。
-  // error 无切换资格且未点继续时，仅现场推导受阻文案，绝不落盘成 obstacle。
+  // 派单150（四点六）：closed 只是未载入内存，与 idle 用同一套判定；error 是旧回合结果镜像，不单独作停止原因。
+  const settled = live.status === "idle" || live.status === "closed";
+  const resumeRequested = doc.resumeRequestedAt !== undefined;
+  const effective: { reason: GoalStopReason; since: number } | null = obstruction;
+  // R57：只有当前没有待确认续跑意图时才把持久计划当作等待重试；到期时仍须走本函数其余判定。
+  const plan = doc.continuationIntent ? undefined : doc.retryPlan;
+  if (plan && now - plan.at > GOAL_RETRY_PLAN_STALE_GRACE_MS) {
+    // R57 第三轮 E：与灵动岛共用同一超期边界；冻结/失联的孤儿计划到期一小时后转状态未知、点继续，不自动续跑。
+    return base({ state: "unknown", cause: "turn_unknown", text: `${GOAL_DECISION_LABEL.unknown}，点继续` });
+  }
+  const planDue = plan !== undefined && plan.at <= now;
+  const errorQualified = live.status === "error" && (doc.switchRelay !== undefined || resumeRequested || planDue);
+
+  // 9 已停：只据落盘终态事实（手动停止/旧迁移上限/无进展/不可恢复/过频/重试期限）。
+  if (effective && STOPPED_REASONS.has(effective.reason)) {
+    return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
+  }
+  // R57 第三轮：待发记录（同事务已落编号+正文）由唯一 deliver 路径按退避重发；满 10 分钟仍无结论转 delivery_unknown。
+  const pendingIntent = doc.continuationIntent;
+  if (pendingIntent !== undefined && pendingIntent.sentAt === undefined && pendingIntent.messageId) {
+    // R57 第四轮 E/T5：d472 已编号但缺正文/动作的崩溃记录不能冒充可重发；两端统一迁为 delivery_unknown。
+    if (!pendingIntent.text || !pendingIntent.action) return base({ state: "blocked", reason: "delivery_unknown", text: GOAL_STOP_REASON_LABEL.delivery_unknown });
+    const startedAt = Math.min(pendingIntent.at, now);
+    if (now - startedAt >= GOAL_DELIVERY_CONFIRM_WINDOW_MS) {
+      return base({ state: "blocked", reason: "delivery_unknown", text: GOAL_STOP_REASON_LABEL.delivery_unknown });
+    }
+    const nextAt = goalDeliveryNextAt(pendingIntent, now);
+    return base({ state: "verifying", recheckAt: nextAt, action: now >= nextAt ? "continue" : "none" });
+  }
+  // R57 等待重试 / 计划到期续跑：每个会话唯一计划；未到点显示原因+本地时间，到点且实时可用时只给一次 continue 判定。
+  if (plan) {
+    const nowAt = formatLocalRetryTime(plan.at);
+    const suffix = plan.reason === "quota_wait" ? "自动继续" : "重试";
+    if (now < plan.at) return base({ state: "waiting_retry", reason: plan.reason, recheckAt: plan.at, text: `${GOAL_STOP_REASON_LABEL[plan.reason]} · ${nowAt} ${suffix}` });
+    if (settled || live.status === "error") {
+      if (isTooFrequent(doc, now, cadence)) return base({ state: "stopped", reason: "too_frequent", text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL.too_frequent}` });
+      return base({ state: "resuming", action: "continue", reason: plan.reason });
+    }
+    return base({ state: "unknown", cause: "live_not_ready" });
+  }
+  // 8 受阻：error 无切换/继续/到期计划资格且未点继续时，仅现场推导受阻文案，绝不落盘成 obstacle。
   if (!obstruction && live.status === "error" && !errorQualified) {
     const turn = lastTurnOf(doc);
     const derived: GoalStopReason = turn?.outcome === "failed" ? "turn_failed" : "agent_error";
     return base({ state: "blocked", reason: derived, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[derived]}` });
   }
-  const effective: { reason: GoalStopReason; since: number } | null = obstruction;
   if (effective) {
-    if (STOPPED_REASONS.has(effective.reason)) {
-      return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
-    }
     if (BLOCKED_REASONS.has(effective.reason)) {
       return base({ state: "blocked", reason: effective.reason, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
     }
@@ -237,10 +327,13 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     if (intent.sentAt === undefined) {
       return base({ state: "blocked", reason: "send_failed", text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL.send_failed}` });
     }
-    if (now - intent.sentAt >= windowMs) {
-      return base({ state: "blocked", reason: "relay_missed", text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL.relay_missed}` });
+    const sentAt = Math.min(intent.sentAt, now);
+    if (now - sentAt >= windowMs) {
+      // R57 第三轮 B：已发出但插件不在场期间回合结束且公开事实无法权威判定 → 状态未知、点继续；
+      // 不再冒充 relay_missed 临时失败自动重试，也不静默停住。
+      return base({ state: "unknown", cause: "turn_unknown", text: `${GOAL_DECISION_LABEL.unknown}，点继续` });
     }
-    return base({ state: "resuming", recheckAt: intent.sentAt + windowMs });
+    return base({ state: "resuming", recheckAt: sentAt + windowMs });
   }
   // 用户显式要求继续（点「继续」/真实用户回合中 AI 调 session_goal_update）：清除停止原因后放宽一次上一回合结果限制。
   if (resumeRequested) return base({ state: "resuming", action: "continue" });
@@ -262,7 +355,74 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     // 该回合已经触发过续跑（幂等键在位）且没有待确认意图：不重发，也不冒充即将继续。
     return base({ state: "unknown", cause: "turn_unknown" });
   }
+  if (isTooFrequent(doc, now, cadence)) return base({ state: "stopped", reason: "too_frequent", text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL.too_frequent}` });
   return base({ state: "resuming", action: "continue" });
+}
+
+/**
+ * 单一定时器唯一纯函数：综合持久事实与观察起点，返回本会话下一次需要唤醒的最早时刻；
+ * 无需唤醒返回 null。过去时间按 now 处理，未来的“上次/起点时间”按 now 收敛。
+ */
+export function nextWakeAt(
+  doc: GoalDoc | null | undefined,
+  live: GoalLiveSnapshot | null | undefined,
+  facts: GoalWakeFacts | null | undefined,
+  now: number,
+): number | null {
+  if (!Number.isFinite(now)) return null;
+  const f = facts ?? {};
+  const clamp = (at: number): number => Math.min(at, now);
+  const finite = (v: number | null | undefined): v is number => v !== null && v !== undefined && Number.isFinite(v);
+  let earliest: number | null = null;
+  const consider = (at: number | null | undefined): void => {
+    if (!finite(at)) return;
+    const bounded = Math.max(now, at);
+    if (earliest === null || bounded < earliest) earliest = bounded;
+  };
+
+  if (doc != null && !goalVisible(doc)) return null;
+  if (f.guardBusy === true) return null;
+  consider(f.deferUntil);
+  if (!doc || doc.paused === true) return earliest;
+  if (finite(f.openSince)) consider(clamp(f.openSince) + Math.max(0, f.openDelayMs ?? 1500));
+  if (!live) return earliest;
+
+  const windowMs = f.windowMs ?? DEFAULT_RESUME_WINDOW_MS;
+  const decision = decide({ doc, live }, now, windowMs, f.cadence ?? DEFAULT_GOAL_CADENCE);
+
+  // 1) 重试计划到点（等待子任务/已停/待发意图期间不挂计划唤醒）
+  if (doc.retryPlan && !doc.continuationIntent && (
+    decision.state === "waiting_retry"
+    || (decision.state === "resuming" && decision.action === "continue" && !(live.status === "closed" && f.closedSince != null))
+  )) {
+    consider(doc.retryPlan.at);
+  }
+  // 2) 未受理待发记录：仅 verifying 态按退避或 10 分钟截止唤醒（运行中/等待中不空转）
+  const intent = doc.continuationIntent;
+  if (decision.state === "verifying" && intent && intent.sentAt === undefined && intent.messageId && intent.text && intent.action) {
+    const deadline = clamp(intent.at) + GOAL_DELIVERY_CONFIRM_WINDOW_MS;
+    if (now < deadline) { consider(deadline); consider(goalDeliveryNextAt(intent, now)); }
+  }
+  // 3) 已受理待确认：确认窗口结束
+  if (intent?.sentAt !== undefined && decision.state === "resuming" && decision.action === "none") {
+    const confirmEnd = clamp(intent.sentAt) + windowMs;
+    if (now < confirmEnd) consider(confirmEnd);
+  }
+  // 4) 本机子会话清空稳定窗
+  if (doc.waitingLocal === true && finite(f.localClearSince)) consider(clamp(f.localClearSince) + GOAL_LOCAL_RELEASE_STABLE_MS);
+  // 5) closed 会话稳定等待
+  if (live.status === "closed" && decision.state === "resuming" && decision.action === "continue" && finite(f.closedSince)) {
+    consider(clamp(f.closedSince) + GOAL_CLOSED_STABLE_MS);
+  }
+  // 6) 远端/等待探测下次时间（含重连稳定期截止）
+  if (hasWaitingWork(doc, live) && live.status !== "running" && live.status !== "initializing" && live.nextTurnPending !== true) {
+    if (f.remoteProbe && finite(f.remoteProbe.lastAt)) {
+      const level = Math.max(0, Math.min(Math.floor(f.remoteProbe.level), GOAL_WAIT_POLL_BACKOFF_MS.length - 1));
+      consider(clamp(f.remoteProbe.lastAt) + GOAL_WAIT_POLL_BACKOFF_MS[level]!);
+    }
+    if (finite(doc.remoteWait?.stableUntil) && doc.remoteWait!.stableUntil! > now) consider(doc.remoteWait!.stableUntil);
+  }
+  return earliest;
 }
 
 /** 面板展示的恢复提示（停下状态才有）。 */

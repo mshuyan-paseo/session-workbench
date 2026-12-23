@@ -12,9 +12,6 @@ import { z } from "zod";
 
 export const GOAL_METADATA_KEY = "session-workbench-goal";
 
-/** 默认续跑上限：达到后自动停止续跑（目标仍 active，等待用户处置）。 */
-export const DEFAULT_MAX_CONTINUATIONS = 30;
-
 export const goalStatusSchema = z.enum(["active", "completed", "cancelled", "deleted"]);
 export type GoalStatus = z.output<typeof goalStatusSchema>;
 
@@ -34,16 +31,25 @@ export const goalStopReasonSchema = z.enum([
   "network_timeout",
   /** 派单 143-B：Provider/会话进程退出导致回合失败（受阻，等用户）。 */
   "process_exit",
+  /** R57：仅保留给旧文档迁移结果（154-B 唯一入口）的只读旧结论；新引擎不写、不设总次数上限。 */
   "max_continuations",
   /** 派单 143-B：连续 3 次自动续跑回合无任何进展（已停，等用户）。 */
   "no_progress",
   "send_failed",
+  /** R57 第三轮：待发消息满 10 分钟仍无法确认是否送达；停止自动重发，等用户「继续」生成新编号。 */
+  "delivery_unknown",
   "agent_error",
   /** 派单 109-B（F4）：全账号额度耗尽等待恢复（loop.state 仍为 stalled，4 态不变；不在 RETRYABLE_REASONS，
    *  不消耗重试次数，账号恢复切号落定后由 switch-settled 按需自动续跑；与 reporter 的 stalled 判定天然兼容）。 */
   "quota_wait",
   "relay_missed",
   "native_loop_lost",
+  /** R57：登录/密钥/权限/模型不存在/上下文超限等不可恢复错误，立即停、零自动重发。 */
+  "unrecoverable",
+  /** R57：任意 5 分钟内已发 5 次，主动停下等用户继续或真实用户消息。 */
+  "too_frequent",
+  /** R57：临时失败自首次起满 24 小时或限额未知满 8 天，有界重试期限到。 */
+  "retry_exhausted",
   "unknown",
 ]);
 export type GoalStopReason = z.output<typeof goalStopReasonSchema>;
@@ -112,6 +118,8 @@ export const goalLastTurnSchema = z.object({
   cancelReason: z.string().max(200).optional(),
   /** 派单 143-B / R56：该回合的 canceled/failed 由确定的切换事件造成（账号切号守卫忙、Provider/模型切换），不算停止/故障。 */
   interruptedBySwitch: z.boolean().optional(),
+  /** R57 第三轮：由启动/重连补判从公开宿主事实恢复（与迟到 turn.after 按 turnId 幂等）。 */
+  recovered: z.boolean().optional(),
   at: z.number().int().nonnegative(),
 });
 export type GoalLastTurn = z.output<typeof goalLastTurnSchema>;
@@ -134,8 +142,35 @@ export const goalContinuationIntentSchema = z.object({
   turnId: z.string().nullable(),
   at: z.number().int().nonnegative(),
   sentAt: z.number().int().nonnegative().optional(),
+  /** R57：本次授权实际发送给宿主的唯一 messageId；turn.before 按消息身份区分真实用户抢发与自动续跑，不靠 awaiting 猜测。 */
+  messageId: z.string().min(1).max(400).optional(),
+  /** R57 第三轮：待发记录。授权时一次生成并落盘的完整正文、动作、尝试次数与最近尝试时刻；受理确认后清空正文。 */
+  text: z.string().max(400_000).optional(),
+  action: z.enum(["goal-relay", "goal-continue"]).optional(),
+  attempts: z.number().int().nonnegative().optional(),
+  lastAttemptAt: z.number().int().nonnegative().optional(),
+  /** 宿主已有同编号记录但指纹冲突：禁止再调用 send，只能查时间线确认。 */
+  lookupOnly: z.boolean().optional(),
 });
 export type GoalContinuationIntent = z.output<typeof goalContinuationIntentSchema>;
+
+export const goalFailureStreakSchema = z.object({
+  count: z.number().int().nonnegative(),
+  firstFailureAt: z.number().int().nonnegative(),
+  kind: z.enum(["transient", "quota"]),
+});
+export type GoalFailureStreak = z.output<typeof goalFailureStreakSchema>;
+
+/** 每个会话唯一的下次续跑计划（持久化；任何新回合开始/切号/暂停/停止/目标结束即作废）。 */
+export const goalRetryPlanSchema = z.object({
+  id: z.string().min(1).max(240),
+  at: z.number().int().nonnegative(),
+  reason: goalStopReasonSchema,
+  failures: z.number().int().positive(),
+  firstFailureAt: z.number().int().nonnegative(),
+  mode: z.enum(["transient", "quota_reset", "quota_unknown"]),
+});
+export type GoalRetryPlan = z.output<typeof goalRetryPlanSchema>;
 
 export const goalLoopSchema = z.object({
   state: goalLoopStateSchema,
@@ -162,11 +197,15 @@ const rawGoalDocSchema = z.object({
   nativeGoalProvider: z.string().nullable(),
   continuationCount: z.number().int().nonnegative(),
   lastContinuedTurnId: z.string().nullable(),
-  maxContinuations: z.number().int().positive(),
+  /** R57：旧文档只读保留字段（迁移入口不归 R57 改）；新写入不含，运行时不据此限制次数。 */
+  maxContinuations: z.number().int().positive().optional(),
   /** 派单 143-B：用户手动暂停事实（解除只能由 resume 或用户明确要求继续的目标更新）。 */
   paused: z.boolean().optional(),
   /** 派单 143-B：宿主 agent.turn.after 报告的上一回合结果事实。 */
   lastTurn: goalLastTurnSchema.optional(),
+  /** R57 第四轮 C/T2：设定或编辑目标时的宿主最新轮次基线；仅基线之后开始的新回合可补判。 */
+  baselineTurnId: z.string().nullable().optional(),
+  baselineAt: z.number().int().nonnegative().optional(),
   /** 派单 143-B：未解除的阻碍/停止原因及发生时间。 */
   obstruction: goalObstructionSchema.optional(),
   /** 派单 143-B：连续无进展的自动续跑回合数（达到 3 转已停·没有新进展）。 */
@@ -205,23 +244,30 @@ const rawGoalDocSchema = z.object({
   triggerMessageId: z.string().max(256).optional(),
   /** 修订历史（可选，保留最近 GOAL_HISTORY_LIMIT 条；旧文档无此字段）。 */
   history: z.array(goalHistoryEntrySchema).max(GOAL_HISTORY_LIMIT).optional(),
+  /** R57：唯一持久重试计划与失败串（成功/不可恢复/终态清零）。 */
+  retryPlan: goalRetryPlanSchema.optional(),
+  failureStreak: goalFailureStreakSchema.optional(),
+  /** R57：最近实际自动续跑发送时间（授权时记录，最多 5 条，用于 5 分钟 5 次保护）。 */
+  recentContinuations: z.array(z.number().int().nonnegative()).max(5).optional(),
 });
 const GOAL_STOP_REASONS = new Set<string>(goalStopReasonSchema.options);
 /** 旧版没有的新事实字段：任一已存在即视为新格式文档，旧 loop 只丢弃不参与换算。 */
 const NEW_GOAL_FACT_FIELDS = [
   "paused", "lastTurn", "obstruction", "noProgressCount", "continuationIntent", "resumeRequestedAt",
   "switchRelay", "lastSwitchId", "continuedTurnIds", "remoteWait", "waitingLocal", "awaitingAutoTurn", "autoTurn",
+  "retryPlan", "failureStreak", "recentContinuations",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
 function legacyLoopSince(loop: Record<string, unknown>, value: Record<string, unknown>): number {
-  const since = loop.since;
-  if (typeof since === "number" && Number.isInteger(since) && since >= 0) return since;
-  const updatedAt = value.updatedAt;
-  return typeof updatedAt === "number" && Number.isInteger(updatedAt) && updatedAt >= 0 ? updatedAt : 0;
+  return isNonNegInt(loop.since) ? loop.since : isNonNegInt(value.updatedAt) ? value.updatedAt : 0;
 }
 
 /**
@@ -231,7 +277,7 @@ function legacyLoopSince(loop: Record<string, unknown>, value: Record<string, un
  * - stalled：user_paused→paused:true；agent_closed/agent_error 是旧实时镜像，丢弃结论保持未知；
  *   其余有效原因→obstruction{reason,since}，不认识的旧原因安全归为 unknown（不让整份文档失效）。
  * - waiting/resuming→lastTurn completed；resuming 另写 legacy-resuming 确认意图；
- *   running/resuming 且次数已用尽（且无新事实）→obstruction max_continuations，沿用旧 runtime 换算语义。
+ *   R57-07：旧 max_continuations 总次数上限视为不存在，不再迁成阻碍；running/resuming 是否续跑只按真实 lastTurn 结果判定。
  * - 旧顶层 obstruction.agent_closed/agent_error 同样丢弃并继续按旧 loop/其余新字段处理。
  */
 export function normalizeLegacyGoalDoc(raw: unknown): unknown {
@@ -244,28 +290,49 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
   if (changedTopObstruction && isPlainObject(value.obstruction)) {
     const obstruction = value.obstruction;
     const reason = obstruction.reason;
-    if (reason === "agent_closed" || reason === "agent_error") {
+    if (reason === "agent_closed" || reason === "agent_error" || reason === "max_continuations") {
       delete writable().obstruction;
     } else if (typeof reason !== "string" || !GOAL_STOP_REASONS.has(reason)) {
-      const since = typeof obstruction.since === "number" && Number.isInteger(obstruction.since) && obstruction.since >= 0
-        ? obstruction.since
-        : legacyLoopSince({}, value);
-      writable().obstruction = { ...obstruction, reason: "unknown", since };
+      writable().obstruction = { ...obstruction, reason: "unknown", since: isNonNegInt(obstruction.since) ? obstruction.since : legacyLoopSince({}, value) };
     }
   }
   const current = copy ?? value;
+  // R57 第四轮 T5：带编号但无正文/动作的旧 d472 待发记录在解析入口统一迁为 delivery_unknown，不留悬空意图。
+  const rawIntent = current.continuationIntent;
+  if (isPlainObject(rawIntent) && rawIntent.sentAt === undefined
+    && typeof rawIntent.messageId === "string" && rawIntent.messageId.length > 0
+    && (typeof rawIntent.text !== "string" || rawIntent.text.length === 0 || typeof rawIntent.action !== "string")) {
+    const out = writable();
+    delete out.continuationIntent;
+    if (!out.obstruction) out.obstruction = { reason: "delivery_unknown", since: isNonNegInt(rawIntent.at) ? rawIntent.at : legacyLoopSince({}, value) };
+  }
+  const normalized = copy ?? value;
   const loop = value.loop;
   const hasLoop = Object.prototype.hasOwnProperty.call(value, "loop");
+  const applyBaselineFallback = (doc: Record<string, unknown>): void => {
+    if (doc.baselineAt === undefined && isPlainObject(doc.lastTurn) && isNonNegInt(doc.lastTurn.at)) {
+      const out = writable();
+      out.baselineTurnId = typeof doc.lastTurn.turnId === "string" ? doc.lastTurn.turnId : null;
+      out.baselineAt = doc.lastTurn.at;
+    }
+  };
   // 2) 已有新版事实：以新字段为准，只移除残留 loop。
-  if (NEW_GOAL_FACT_FIELDS.some(field => Object.prototype.hasOwnProperty.call(current, field) && current[field] !== undefined)) {
+  if (NEW_GOAL_FACT_FIELDS.some(field => Object.prototype.hasOwnProperty.call(normalized, field) && normalized[field] !== undefined)) {
     if (hasLoop) delete writable().loop;
+    applyBaselineFallback(copy ?? value);
     return copy ?? raw;
   }
-  // 无 loop 可迁移时仅返回顶层旧阻碍清理后的副本（或原对象）。
-  if (!hasLoop) return copy ?? raw;
+  // 无 loop 可迁移时仅返回清理/补基线后的副本（或原对象）。
+  if (!hasLoop) {
+    applyBaselineFallback(copy ?? value);
+    return copy ?? raw;
+  }
   const out = writable();
   delete out.loop;
-  if (!isPlainObject(loop)) return copy ?? raw;
+  if (!isPlainObject(loop)) {
+    applyBaselineFallback(out);
+    return copy ?? raw;
+  }
   const state = loop.state;
   const since = legacyLoopSince(loop, value);
   const lastTurnId = typeof loop.lastTurnId === "string" ? loop.lastTurnId : null;
@@ -275,6 +342,8 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
       out.paused = true;
     } else if (reason === "agent_closed" || reason === "agent_error" || reason === null || reason === undefined || reason === "") {
       // 旧版把宿主实时 closed/error 当停止原因，或旧文档无原因：不可靠，丢弃结论保持未知。
+    } else if (reason === "max_continuations") {
+      // R57-07：旧上限终态视为不存在；没有真实 lastTurn 就保持未知，绝不凭旧上限自动续跑。
     } else if (typeof reason === "string" && GOAL_STOP_REASONS.has(reason)) {
       out.obstruction = { reason, since };
     } else {
@@ -283,17 +352,14 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
     }
     return copy!;
   }
-  const count = value.continuationCount;
-  const max = value.maxContinuations;
-  if ((state === "running" || state === "resuming") && typeof count === "number" && typeof max === "number" && count >= max) {
-    out.obstruction = { reason: "max_continuations", since };
-  }
+  // R57-07：旧 maxContinuations/count>=max 不再换算成停止或阻碍。
   if (state === "waiting" || state === "resuming") {
     out.lastTurn = { turnId: lastTurnId, outcome: "completed", at: since };
   }
   if (state === "resuming") {
     out.continuationIntent = { key: "legacy-resuming", turnId: lastTurnId, at: since, sentAt: since };
   }
+  applyBaselineFallback(out);
   return copy!;
 }
 export const goalDocSchema = z.preprocess(normalizeLegacyGoalDoc, rawGoalDocSchema);
@@ -316,7 +382,6 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
     nativeGoalProvider: null,
     continuationCount: 0,
     lastContinuedTurnId: null,
-    maxContinuations: DEFAULT_MAX_CONTINUATIONS,
     origin: "user",
   };
 }

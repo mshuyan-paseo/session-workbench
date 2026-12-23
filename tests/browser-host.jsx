@@ -136,6 +136,14 @@ controls.removeAgentMetadataKeys = (agentId, keys) => {
   emit();
 };
 controls.setAgentStatus = (agentId, status) => { agentSnapshot(agentId).status = status; emit(); };
+/** R57 pending：真实 GoalRuntime 还读取投影的等待/权限字段；仅测试替身提供可控实时事实。 */
+controls.setAgentLive = (agentId, patch) => {
+  Object.assign(agentSnapshot(agentId), patch);
+  emit();
+  for (const observer of liveObservers.get('s1') ?? []) {
+    try { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: { id: agentId, ...patch } } }); } catch {}
+  }
+};
 export const useAgent = (id, selector) => {
   useFixtureRevision();
   const agentId = typeof id === 'string' ? id : (id && id.id) || 'a1';
@@ -156,7 +164,14 @@ export const Text = ({ children, style, accessibilityRole, accessibilityLabel })
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
   <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
-export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
+// R57：对齐真实宿主 0.22.3 ComposerPill 布局（保留分支的真实限宽）。
+// 安装包 app-dist 中 ComposerPill 给 Pill 传 style:{maxWidth:160}，Pill 的 Text numberOfLines:1 + flexShrink:1，
+// 即胶囊最宽 160、单行省略号截断；旧替身裸 button 无 maxWidth 导致 390 宽假超宽。
+// Icon 采用主分支共享 rn-test-primitives.jsx 的真实 Lucide 图标（文件头部已 import 并 re-export），不再本地裸 span。
+export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}
+  style={{ maxWidth: 160, display: 'inline-flex', alignItems: 'center', minWidth: 0, flexShrink: 1 }}>
+  <span data-composer-pill-label="true" style={{ display: 'block', minWidth: 0, flexShrink: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+</button>;
 // 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
 // data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
 // 派单 135-B R1：文字色取主题 foreground（官方 Markdown 同语义），随主题切换重渲染。
@@ -524,9 +539,25 @@ export function createClient(hostId = 's1') {
     addTimelineRenderer() { return () => {}; },
     addTimelineTransformer() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
+    // R57 pending：官方 usePaseo().agents.list({subscribe}) 观察替身，供真实 goalStore 补齐 waiting/permissions 字段。
+    paseo: {
+      agents: {
+        async list() {
+          return {
+            entries: [], pageInfo: { hasMore: false },
+            subscription: {
+              ready: Promise.resolve(),
+              subscribe(observer) { const set = liveObservers.get(hostId) ?? new Set(); set.add(observer); liveObservers.set(hostId, set); return () => set.delete(observer); },
+              async release() { liveObservers.delete(hostId); },
+            },
+          };
+        },
+      },
+    },
   };
 }
 export const client = createClient('s1');
+const liveObservers = new Map();
 controls.attachmentSources = registrationFor('s1').attachmentSources;
 export function PillHost({ agentId, hostId = 's1' }) {
   useFixtureRevision();
@@ -538,4 +569,22 @@ export function PillHost({ agentId, hostId = 's1' }) {
     {reg.pillItems.map(item => <item.Component key={item.id} {...props} />)}
     {PopoverContent && createPortal(<div data-ca-popover="true"><PopoverContent {...props} close={() => setPopover(null)} /></div>, document.body)}
   </HostContext.Provider>;
+}
+
+// R57 pending：用真实注册的 session-goal 胶囊组件渲染各状态的汇总画廊（仅浏览器证据用，不参与生产入口）。
+export function GoalPillGallery() {
+  useFixtureRevision();
+  const goalItem = registrationFor('s1').pillItems.find(item => item.id === 'session-goal');
+  const GoalPill = goalItem?.Component;
+  const rows = controls.goalGalleryRows ?? [];
+  return <div data-testid="goal-pill-gallery" style={{ position: 'fixed', inset: 0, zIndex: 1000, overflowY: 'auto', background: '#f5f5f6', color: '#252529', font: '14px system-ui', padding: '24px 16px 32px', boxSizing: 'border-box' }}>
+    <div style={{ maxWidth: 760, margin: '0 auto' }}>
+      <h1 style={{ fontSize: 22, margin: '0 0 4px' }}>R57 目标胶囊 · 宿主 160px 真实限宽</h1>
+      <p style={{ margin: '0 0 16px', color: '#666' }}>真实 goal-view 派生 / 真实 ComposerPill 替身：只显示完整短状态或本地时间+续跑，摘要/原因/次数仅在面板与无障碍标签。</p>
+      {rows.map(row => <div key={row.key} data-goal-gallery-row={row.key} style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 42, padding: '6px 10px', marginBottom: 6, background: 'white', borderRadius: 10, border: '1px solid #e4e4e8' }}>
+        <span style={{ width: 150, flexShrink: 0, color: '#555' }}>{row.caption}</span>
+        <span data-goal-gallery-pill="true">{GoalPill ? <GoalPill agentId={row.agentId} openPopover={() => {}} /> : null}</span>
+      </div>)}
+    </div>
+  </div>;
 }

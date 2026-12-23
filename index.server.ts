@@ -16,6 +16,7 @@ import {
   createRetryScheduler,
   type RetryScheduler,
 } from "./server/goal/wake-bootstrap.ts";
+import { parseGoalCadenceOverrides, type GoalCadenceOverrides } from "./shared/goal/cadence.ts";
 
 /** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -26,7 +27,10 @@ export interface SessionWorkbenchOptions {
   autoWake?: boolean;
   setTimer?: (callback: () => void, ms: number) => number;
   clearTimer?: (handle: number) => void;
-  log?: (line: string) => void;
+    log?: (line: string) => void;
+    /** 测试注入；真实隔离宿主可用 SESSION_WORKBENCH_TEST_CADENCE 环境缩短，生产缺省全部默认值。 */
+    cadence?: GoalCadenceOverrides;
+    random?: () => number;
 }
 
 /**
@@ -52,7 +56,9 @@ export default function contribute(server: PluginServerContext, options: Session
     log,
     // 派单 107-C（R37）：切号守卫——真实切号期间暂缓合成续跑/接力/重试，落定后按需续跑；
     // 读取 fail-open（缺失/损坏/PID 死亡/心跳陈旧一律放行），绝不锁死目标模式。
-    switchGuard: createSwitchGuard({ log }),
+      switchGuard: createSwitchGuard({ log }),
+      ...(options.cadence ?? parseGoalCadenceOverrides(process.env.SESSION_WORKBENCH_TEST_CADENCE) ? { cadence: options.cadence ?? parseGoalCadenceOverrides(process.env.SESSION_WORKBENCH_TEST_CADENCE) } : {}),
+      ...(options.random ? { random: options.random } : {}),
     getOpenRequirements: async agentId => {
       if (!currentPaseo) return [];
       try {
