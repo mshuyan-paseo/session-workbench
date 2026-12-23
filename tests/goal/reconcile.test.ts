@@ -368,15 +368,15 @@ test("reconcile 确认窗口内无回合开始：转受阻 relay_missed，只显
   assert.equal(f.sends.length, 1, "确认失败不自动重发");
 });
 
-test("reconcile 会话 error/closed：如实受阻 agent_error/agent_closed，零发送零重试", async () => {
-  for (const [status, reason] of [["error", "agent_error"], ["closed", "agent_closed"]] as const) {
+test("reconcile 会话 error/closed（147-S 契约更新为150）：实时状态绝不落盘成阻碍，error 无资格现场显示受阻，closed 同 idle", async () => {
+  for (const [status, state, reason] of [["error", "blocked", "agent_error"], ["closed", "unknown", null]] as const) {
     const f = setup();
     f.seed("a", { status });
     await f.engine.control({ agentId: "a", action: "set", text: "错误目标" });
     await f.engine.startupScan();
     await flush();
-    assert.equal(f.goal("a")!.obstruction?.reason, reason);
-    assert.deepEqual(runtimeOf(f, "a"), { ...runtimeOf(f, "a"), state: "blocked", reason, action: "none" });
+    assert.equal(f.goal("a")!.obstruction, undefined, `${status} 只是运行状态，不得写 obstruction`);
+    assert.deepEqual(runtimeOf(f, "a"), { ...runtimeOf(f, "a"), state, reason, action: "none" });
     assert.equal(f.sends.length, 0);
     f.clock.advance(600_000);
     await flush();

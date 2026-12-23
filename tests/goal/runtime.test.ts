@@ -136,8 +136,8 @@ test("decide 7 等待子任务：本机/后台/远端等待事实与主机离线
 });
 
 // ---- 第 8 行：受阻 ----
-test("decide 8 受阻：失败回合/发送失败/会话关闭/额度用尽分别如实显示具体原因", () => {
-  const reasons = ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "native_loop_lost", "unknown"] as const;
+test("decide 8 受阻：失败回合/发送失败/额度用尽分别如实显示具体原因；agent_closed 死文案删除", () => {
+  const reasons = ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "relay_missed", "native_loop_lost", "unknown"] as const;
   for (const reason of reasons) {
     const r = d(doc({ obstruction: { reason, since: NOW - 1 }, lastTurn: { turnId: "t1", outcome: "failed", at: NOW - 2 } }), live());
     assert.equal(r.state, "blocked");
@@ -147,13 +147,17 @@ test("decide 8 受阻：失败回合/发送失败/会话关闭/额度用尽分�
   }
   assert.equal(GOAL_STOP_REASON_LABEL.quota_wait, "额度已用完");
   assert.ok((goalDecisionHint(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live())) ?? "").includes("不会自动重试"));
-  // 实时快照 error/closed 无落盘阻碍时也立即受阻（新会话失败未及落盘）。
+  // 派单150：error 无接力/继续资格只现场显示受阻（优先 lastTurn 失败分类，否则会话报错），closed 与 idle 同判定。
   const err = d(doc({ lastTurn: completed() }), live({ status: "error" }));
   assert.equal(err.state, "blocked");
   assert.equal(err.reason, "agent_error");
+  const errFailed = d(doc({ lastTurn: { turnId: "t1", outcome: "failed", at: NOW - 1 } }), live({ status: "error" }));
+  assert.equal(errFailed.state, "blocked");
+  assert.equal(errFailed.reason, "turn_failed");
   const closed = d(doc({ lastTurn: completed() }), live({ status: "closed" }));
-  assert.equal(closed.state, "blocked");
-  assert.equal(closed.reason, "agent_closed");
+  assert.equal(closed.state, "resuming");
+  assert.equal(closed.action, "continue");
+  assert.equal("agent_closed" in GOAL_STOP_REASON_LABEL, false);
   // 上一回合 failed 事实（引擎尚未落阻碍）同样受阻。
   const failed = d(doc({ lastTurn: { turnId: "t1", outcome: "failed", message: "timeout", at: NOW - 1 } }), live());
   assert.equal(failed.state, "blocked");
@@ -278,7 +282,7 @@ test("decide 文案与提示：状态标签表齐全，受阻/已停都有恢复
   assert.equal(GOAL_DECISION_LABEL.waiting_user, "等待你确认");
   assert.equal(GOAL_DECISION_LABEL.resuming, "即将继续");
   assert.equal(GOAL_NO_PROGRESS_LIMIT, 3);
-  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused"] as const) {
+  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused"] as const) {
     assert.ok(GOAL_STOP_REASON_LABEL[reason].length > 0);
     assert.ok(GOAL_STOP_REASON_HINT[reason].includes("继续") || GOAL_STOP_REASON_HINT[reason].includes("清除") || GOAL_STOP_REASON_HINT[reason].includes("会话"), `${reason} 有恢复指引`);
   }

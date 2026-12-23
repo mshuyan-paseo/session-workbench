@@ -369,15 +369,14 @@ test("R55 自主续跑触发的 session_goal_update 不清零、不恢复停止�
   } finally { await f.cleanup(); }
 });
 
-test("派单143-B 错误分类：额度/网络超时/Provider报错/进程退出/发送失败/会话关闭各一例，零续跑零耗次零重试，胶囊显示真实原因", async () => {
-  const cases: Array<{ name: string; run: (f: F) => Promise<void>; reason: string; text: string }> = [
+test("派单143-B 错误分类（150改）：额度/网络超时/Provider报错/进程退出/发送失败各一例；error 仅现场只读受阻、closed 不再算错", async () => {
+  const cases: Array<{ name: string; run: (f: F) => Promise<void>; reason: string; text: string; persisted?: boolean }> = [
     { name: "网络超时", reason: "network_timeout", text: "受阻 · 网络超时", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "request timed out", code: "ETIMEDOUT" } } }); await flush(); } },
     { name: "Provider 报错", reason: "turn_failed", text: "受阻 · 回合失败", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "provider returned 500 internal error" } } }); await flush(); } },
     { name: "进程退出", reason: "process_exit", text: "受阻 · 进程退出", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "ACP agent exited unexpectedly (code 1)" } } }); await flush(); } },
     { name: "额度耗尽", reason: "quota_wait", text: "受阻 · 额度已用完", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "insufficient quota for model", code: "insufficient_quota" } } }); await flush(); } },
     { name: "发送失败", reason: "send_failed", text: "受阻 · 续跑发送失败", run: async f => { f.sendFailures.add("a"); await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } }); await flush(); } },
-    { name: "会话关闭", reason: "agent_closed", text: "受阻 · 会话已关闭", run: async f => { f.agent().status = "closed"; await f.restart(); await flush(); } },
-    { name: "会话报错", reason: "agent_error", text: "受阻 · 会话报错", run: async f => { f.agent().status = "error"; await f.restart(); await flush(); } },
+    { name: "会话报错", reason: "agent_error", text: "受阻 · 会话报错", persisted: false, run: async f => { f.agent().status = "error"; await f.restart(); await flush(); } },
   ];
   for (const c of cases) {
     const f = setup();
@@ -396,7 +395,8 @@ test("派单143-B 错误分类：额度/网络超时/Provider报错/进程退出
         f.clock.advance(wait);
         await flush(10);
         assert.equal(f.sends.length, 0, `${c.name}: 等 ${wait}ms 也不自动重试`);
-        assert.equal(f.goal().obstruction?.reason, c.reason, `${c.name}: 阻碍保持`);
+        if (c.persisted !== false) assert.equal(f.goal().obstruction?.reason, c.reason, `${c.name}: 阻碍保持`);
+        else assert.equal(f.goal().obstruction, undefined, `${c.name}: 实时镜像只现算不落盘，重启后仍不生成持久阻碍`);
       }
     } finally { await f.cleanup(); }
   }

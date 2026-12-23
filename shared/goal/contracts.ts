@@ -40,7 +40,6 @@ export const goalStopReasonSchema = z.enum([
   "no_progress",
   "send_failed",
   "agent_error",
-  "agent_closed",
   /** 派单 109-B（F4）：全账号额度耗尽等待恢复（loop.state 仍为 stalled，4 态不变；不在 RETRYABLE_REASONS，
    *  不消耗重试次数，账号恢复切号落定后由 switch-settled 按需自动续跑；与 reporter 的 stalled 判定天然兼容）。 */
   "quota_wait",
@@ -148,7 +147,7 @@ export const goalLoopSchema = z.object({
 });
 export type GoalLoop = z.output<typeof goalLoopSchema>;
 
-export const goalDocSchema = z.object({
+const rawGoalDocSchema = z.object({
   version: z.literal(1),
   agentId: z.string().min(1).max(256),
   active: z.boolean(),
@@ -210,6 +209,19 @@ export const goalDocSchema = z.object({
   /** 修订历史（可选，保留最近 GOAL_HISTORY_LIMIT 条；旧文档无此字段）。 */
   history: z.array(goalHistoryEntrySchema).max(GOAL_HISTORY_LIMIT).optional(),
 });
+/** 旧文档只读兼容（派单150）：agent_closed/落盘 agent_error 均是旧版把宿主实时状态误当停止原因，解析时丢弃，由 lastTurn 重新判定。 */
+function normalizeLegacyGoalDoc(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const value = raw as Record<string, unknown>;
+  const obstruction = value.obstruction;
+  if (!obstruction || typeof obstruction !== "object" || Array.isArray(obstruction)) return raw;
+  const reason = (obstruction as Record<string, unknown>).reason;
+  if (reason !== "agent_closed" && reason !== "agent_error") return raw;
+  const copy = { ...value };
+  delete copy.obstruction;
+  return copy;
+}
+export const goalDocSchema = z.preprocess(normalizeLegacyGoalDoc, rawGoalDocSchema);
 export type GoalDoc = z.output<typeof goalDocSchema>;
 
 /** 新建目标文档：revision 从 1 开始，续跑计数清零。 */

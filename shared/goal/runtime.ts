@@ -63,7 +63,7 @@ export const DEFAULT_RESUME_WINDOW_MS = 30_000;
 export const GOAL_NO_PROGRESS_LIMIT = 3;
 
 const BLOCKED_REASONS = new Set<GoalStopReason>([
-  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "native_loop_lost", "unknown",
+  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress"]);
 
@@ -78,7 +78,6 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
   no_progress: "没有新进展",
   send_failed: "续跑发送失败",
   agent_error: "会话报错",
-  agent_closed: "会话已关闭",
   quota_wait: "额度已用完",
   relay_missed: "续跑未生效",
   native_loop_lost: "原生目标循环丢失",
@@ -96,7 +95,6 @@ export const GOAL_STOP_REASON_HINT: Record<GoalStopReason, string> = {
   no_progress: "点「继续」或发消息补充目标后再继续；连续 3 次无进展会自动停下。",
   send_failed: "续跑消息没有发出去；确认会话可用后点「继续」。",
   agent_error: "查看会话错误状态并处理后再点「继续」。",
-  agent_closed: "重新打开会话后再点「继续」。",
   quota_wait: "额度用完后不会自动重试；补充额度或更换账号后点「继续」或发消息。",
   relay_missed: "续跑消息已发出但回合没有开始；请检查会话后点「继续」。",
   native_loop_lost: "点「继续」重新交由引擎接管。",
@@ -128,7 +126,11 @@ function pendingPermissionsCount(live: GoalLiveSnapshot): number {
 
 /** 旧文档 loop.state 只读兼容：换算为暂停/阻碍事实，不再作为结论信任。 */
 function obstructionOf(doc: GoalDoc): GoalObstruction | null {
-  if (doc.obstruction) return doc.obstruction;
+  // 派单150：旧版落盘的实时状态镜像不作为事实；agent_error 由 lastTurn 重判，agent_closed 视为不存在。
+  if (doc.obstruction) {
+    const legacyReason = (doc.obstruction.reason as string);
+    if (legacyReason !== "agent_closed" && legacyReason !== "agent_error") return doc.obstruction;
+  }
   const loop = doc.loop;
   if (loop?.state === "stalled" && loop.reason && loop.reason !== "user_paused") {
     return { reason: loop.reason, since: loop.since };
@@ -213,18 +215,24 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     return base({ state: "conversing", reason, text: `${GOAL_DECISION_LABEL.conversing} · ${GOAL_STOP_REASON_LABEL[reason]}` });
   }
 
-  // 7 等待子任务（实时 idle 且有子会话/后台工作，或因主机离线无法确认结束）
-  if (live.status === "idle" && hasWaitingWork(doc, live)) {
+  // 派单150（四点六）：closed 只是未载入内存，与 idle 用同一套判定；error 是旧回合结果镜像，不单独作停止原因。
+  const settled = live.status === "idle" || live.status === "closed";
+  const resumeRequested = doc.resumeRequestedAt !== undefined;
+  const errorQualified = live.status === "error" && (doc.switchRelay !== undefined || resumeRequested);
+  // 7 等待子任务（实时 idle/closed 且有子会话/后台工作，或已记录的远端等待；重启后不清除已记录 remoteWait）
+  if (settled && hasWaitingWork(doc, live)) {
     const note = remoteNoteOf(doc);
     return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
   }
 
-  // 8 受阻 / 9 已停：上一回合失败、续跑发送失败、会话关闭、被中止、达到上限、连续无进展。
-  //   实时 error/closed 同样以最新快照为准立即反映为受阻。
-  const resumeRequested = doc.resumeRequestedAt !== undefined;
-  let effective: { reason: GoalStopReason; since: number } | null = obstruction;
-  if (!effective && !resumeRequested && live.status === "error") effective = { reason: "agent_error", since: now };
-  if (!effective && !resumeRequested && live.status === "closed") effective = { reason: "agent_closed", since: now };
+  // 8 受阻 / 9 已停：只据落盘事实（旧 agent_error 已在上游按 lastTurn 重判）。
+  // error 无切换资格且未点继续时，仅现场推导受阻文案，绝不落盘成 obstacle。
+  if (!obstruction && live.status === "error" && !errorQualified) {
+    const turn = lastTurnOf(doc);
+    const derived: GoalStopReason = turn?.outcome === "failed" ? "turn_failed" : "agent_error";
+    return base({ state: "blocked", reason: derived, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[derived]}` });
+  }
+  const effective: { reason: GoalStopReason; since: number } | null = obstruction;
   if (effective) {
     if (STOPPED_REASONS.has(effective.reason)) {
       return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
@@ -233,9 +241,7 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
       return base({ state: "blocked", reason: effective.reason, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
     }
   }
-  if (live.status !== "idle") {
-    // 用户显式点「继续」：即使会话当前处于 error/closed，也按用户要求重新判定并允许尝试一次续跑（发送失败则如实受阻）。
-    if (resumeRequested && (live.status === "error" || live.status === "closed")) return base({ state: "resuming", action: "continue" });
+  if (!settled && !errorQualified) {
     return base({ state: "unknown", cause: "live_not_ready" });
   }
   // R56：确定发生的切换（切号守卫落定 / Provider 或模型变化）授予本次切换的接力资格：

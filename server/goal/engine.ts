@@ -203,12 +203,15 @@ export type GoalReconcileTrigger =
   | { kind: "resume" }
   | { kind: "switch-settled" }
   | { kind: "switch-status" }
-  | { kind: "remote-wait" };
+  | { kind: "remote-wait" }
+  | { kind: "closed-stable" };
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress"]);
 const BLOCKED_REASONS = new Set<GoalStopReason>([
-  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "agent_closed", "relay_missed", "native_loop_lost", "unknown",
+  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
+/** 派单150（四点六.3）：closed 会话续跑前的唯一稳定期常量。 */
+export const GOAL_CLOSED_STABLE_MS = 10_000;
 
 export function parseGoalDoc(metadata: Readonly<Record<string, unknown>> | null | undefined, agentId: string): GoalDoc | null {
   const raw = metadata?.[GOAL_METADATA_KEY];
@@ -279,6 +282,8 @@ export class GoalEngine {
   private offlineLookbackUsers: number;
   private disposed = false;
   private timers = new Map<string, Set<number>>();
+  /** closed 续跑稳定期已排的句柄；同一会话只保留一个，不因后续事件顺延。 */
+  private closedWait = new Map<string, number>();
   private inFlight = new Set<string>();
   private pendingTrigger = new Map<string, GoalReconcileTrigger>();
   /** 已发出续跑意图、等待回合开始的会话（确认窗口定时器归集；不含结论）。 */
@@ -338,6 +343,29 @@ export class GoalEngine {
   private cancelTimers(agentId: string): void {
     const set = this.timers.get(agentId);
     if (set) { for (const handle of set) this.clock.clearTimer(handle); set.clear(); }
+    this.closedWait.delete(agentId);
+  }
+
+  private clearClosedWait(agentId: string): void {
+    const handle = this.closedWait.get(agentId);
+    if (handle === undefined) return;
+    this.closedWait.delete(agentId);
+    this.clock.clearTimer(handle);
+    this.timers.get(agentId)?.delete(handle);
+  }
+
+  private armClosedWait(agentId: string): void {
+    if (this.disposed || this.closedWait.has(agentId)) return;
+    let handle = 0;
+    handle = this.clock.setTimer(() => {
+      this.closedWait.delete(agentId);
+      this.timers.get(agentId)?.delete(handle);
+      this.track(this.reconcile(agentId, { kind: "closed-stable" }));
+    }, GOAL_CLOSED_STABLE_MS);
+    this.closedWait.set(agentId, handle);
+    let set = this.timers.get(agentId);
+    if (!set) { set = new Set(); this.timers.set(agentId, set); }
+    set.add(handle);
   }
 
   private guardStatusOf(provider: string, agentId: string): SwitchGuardStatus {
@@ -389,9 +417,16 @@ export class GoalEngine {
     return parseGoalDoc(snapshot?.agent?.metadata, agentId);
   }
 
-  private async sendGoal(agentId: string, text: string, action: string, ref: string): Promise<void> {
+  private async sendGoal(agentId: string, text: string, action: string, ref: string): Promise<boolean> {
+    // 派单150（四点六.5）：任何发送前的最终实时检查都必须包含未归档；向已归档发送会让宿主取消归档。
+    const latest = await this.api().agents.ref(agentId).refresh();
+    const latestSnap = latest?.agent;
+    if (!latestSnap || this.isArchivedSnapshot(latestSnap)) return false;
+    const latestGoal = parseGoalDoc(latestSnap.metadata, agentId);
+    if (latestGoal && latestGoal.archivedAt !== null) return false;
     const messageId = `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`;
     await this.api().agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "steer" });
+    return true;
   }
 
   /** 读-改-写目标文档事实（保留并发写入的其他字段；新写入不再携带旧 loop 结论）。 */
@@ -1004,6 +1039,9 @@ export class GoalEngine {
           loop: undefined,
           switchRelay: undefined,
           resumeRequestedAt: undefined,
+          // 派单150（四点六.6）：任何回合一开始，旧 lastTurn 即不再是“最近回合结果”；若本轮未收到结束结果（如宿主被杀），
+          // 上一回合必须为未知，绝不沿用更早一轮 completed 在重启后续跑（真实用户/自动续跑/插件回合一致）。
+          lastTurn: undefined,
           awaitingAutoTurn: realUser ? undefined : (autoTurn ? false : fresh.awaitingAutoTurn),
           continuationIntent: (awaiting || realUser) ? undefined : fresh.continuationIntent,
           ...(autoTurn ? {
@@ -1019,7 +1057,6 @@ export class GoalEngine {
             // 新一轮真实用户回合开始后，上一回合的旧结果不再是“最近回合结果”：一并清掉，
             // 防止宿主尚未把实时状态切到 running 时，turn.before 触发的 reconcile 仍据旧
             // lastTurn=canceled/failed 把刚解除的 user_stopped（或旧故障）重新推导落盘。
-            lastTurn: undefined,
             // 派单145（设计四点五.8）：真实用户发消息开始新一轮即解除手动停止；手动暂停不在此解除。
             ...(fresh.obstruction?.reason === "user_stopped" ? { obstruction: undefined } : {}),
           } : {}),
@@ -1408,6 +1445,11 @@ export class GoalEngine {
     }
   }
 
+  private isArchivedSnapshot(snapshot: any): boolean {
+    if (!snapshot) return false;
+    return snapshot.archived === true || (snapshot.archivedAt !== undefined && snapshot.archivedAt !== null);
+  }
+
   private liveOf(snapshot: GoalAgentSnapshot): GoalLiveSnapshot {
     return {
       status: snapshot.status,
@@ -1419,10 +1461,19 @@ export class GoalEngine {
     };
   }
 
-  private async writeObstruction(agentId: string, obstruction: GoalObstruction): Promise<GoalDoc | null> {
+  /**
+   * 派单150：由快照事实派生的阻碍，只在事务内 fresh 事实仍与判定时一致才写。
+   * 期间落了更新的 lastTurn、消费/更换了切换接力/继续资格，或已有更具体阻碍，一律不覆盖。
+   */
+  private async writeObstruction(agentId: string, obstruction: GoalObstruction, expected?: GoalDoc): Promise<GoalDoc | null> {
     return await this.patchGoal(agentId, (fresh, now) => {
       if (fresh.paused === true) return null;
-      if (fresh.obstruction && fresh.obstruction.reason === obstruction.reason && fresh.obstruction.detail === obstruction.detail) return null;
+      if (fresh.obstruction) return null;
+      if (expected) {
+        if (!sameJson(fresh.lastTurn ?? null, expected.lastTurn ?? null)) return null;
+        if ((fresh.switchRelay?.id ?? null) !== (expected.switchRelay?.id ?? null)) return null;
+        if ((fresh.resumeRequestedAt ?? null) !== (expected.resumeRequestedAt ?? null)) return null;
+      }
       return stripUndefinedDeep({
         ...fresh,
         updatedAt: now,
@@ -1443,6 +1494,13 @@ export class GoalEngine {
     const snap = snapshot?.agent;
     let goal = parseGoalDoc(snap?.metadata, agentId);
     if (!snap) { this.syncGuardTarget(agentId, null, null); return; }
+    if (this.isArchivedSnapshot(snap)) {
+      // 派单150：已归档会话绝不发送（宿主发送会取消归档），也不落任何新阻碍/续跑意图。
+      this.cancelTimers(agentId);
+      this.confirmPending.delete(agentId);
+      this.syncGuardTarget(agentId, null, null);
+      return;
+    }
     if (!goalVisible(goal)) { this.syncGuardTarget(agentId, snap.provider, null); return; }
     this.syncGuardTarget(agentId, snap.provider, goal);
     const now = this.clock.now();
@@ -1460,7 +1518,7 @@ export class GoalEngine {
       if (guardStatus === "quota_wait") {
         // 手动暂停/终态不被额度受阻覆写；但仍保持观察，等真实落定后只记录已处理的切号编号，不解除终态、不接力。
         if (goal.paused !== true && !terminal && (goal.obstruction === undefined || goal.obstruction.reason !== "quota_wait")) {
-          const updated = await this.writeObstruction(agentId, { reason: "quota_wait", since: now });
+          const updated = await this.writeObstruction(agentId, { reason: "quota_wait", since: now }, goal);
           if (updated) goal = updated;
         }
         // 保持/建立守卫观察：之后是否真实切号只看空闲时读到的持久编号，quota_wait 直接恢复 idle 不改编号就不算切换。
@@ -1514,28 +1572,22 @@ export class GoalEngine {
       if (updated) goal = updated;
     }
 
-    // 2) 回落事实：守卫已放行时把切号期间暂缓的失败/中止落盘为阻碍；实时 error/closed 也落盘为阻碍。
+    // 2) 回落事实：守卫已放行时把切号期间暂缓的失败/中止落盘为阻碍。error/closed 只是宿主实时状态，绝不落盘为阻碍。
     if (goal.paused !== true && !goal.obstruction && goal.resumeRequestedAt === undefined && goal.lastTurn?.interruptedBySwitch !== true) {
       const liveRunning = snap.status === "running" || snap.nextTurnPending === true;
       if (goal.lastTurn?.outcome === "failed") {
         const reason = this.guardStatusOf(provider, agentId) === "idle" ? classifyTurnFailure(goal.lastTurn.message, goal.lastTurn.code, "idle") : "turn_failed";
         const detail = truncated(goal.lastTurn.message, 300);
-        const updated = await this.writeObstruction(agentId, { reason, since: goal.lastTurn.at, ...(detail ? { detail } : {}) });
+        const updated = await this.writeObstruction(agentId, { reason, since: goal.lastTurn.at, ...(detail ? { detail } : {}) }, goal);
         if (updated) goal = updated;
       } else if (goal.lastTurn?.outcome === "canceled" && !liveRunning && snap.status !== "running" && !snap.nextTurnPending) {
-        const updated = await this.writeObstruction(agentId, { reason: "user_stopped", since: goal.lastTurn.at });
-        if (updated) goal = updated;
-      } else if (snap.status === "error" && goal.lastTurn?.outcome !== "canceled") {
-        const updated = await this.writeObstruction(agentId, { reason: "agent_error", since: now });
-        if (updated) goal = updated;
-      } else if (snap.status === "closed" && goal.lastTurn?.outcome !== "canceled") {
-        const updated = await this.writeObstruction(agentId, { reason: "agent_closed", since: now });
+        const updated = await this.writeObstruction(agentId, { reason: "user_stopped", since: goal.lastTurn.at }, goal);
         if (updated) goal = updated;
       }
     }
 
     // 3) 等待事实：本机子会话/后台工作/跨主机远端等待（断线、重连稳定期、子会话复核），绝不设上限、到期不续跑。
-    if (snap.status === "idle" && goal.paused !== true) {
+    if ((snap.status === "idle" || snap.status === "closed") && goal.paused !== true) {
       const waitingOn = snap.waitingOn ?? 0;
       const localWaitingOn = snap.localWaitingOn ?? 0;
       const backgroundActive = (snap.backgroundWork?.count ?? 0) > 0;
@@ -1610,7 +1662,7 @@ export class GoalEngine {
 
     // 4) 由事实派生的受阻（崩溃前未落盘/切号期间暂缓/续跑未生效）补写为阻碍事实，保持重启后仍等用户。
     if (!goal.obstruction && decision.state === "blocked" && (decision.reason === "relay_missed" || decision.reason === "send_failed" || decision.reason === "turn_failed")) {
-      const updated = await this.writeObstruction(agentId, { reason: decision.reason, since: now });
+      const updated = await this.writeObstruction(agentId, { reason: decision.reason, since: now }, goal);
       if (updated) goal = updated;
       decision = decide({ doc: goal, live }, now, this.windowMs);
     }
@@ -1633,7 +1685,12 @@ export class GoalEngine {
       return;
     }
 
-    if (decision.state !== "resuming" || decision.action !== "continue") return;
+    if (decision.state !== "resuming" || decision.action !== "continue") { this.clearClosedWait(agentId); return; }
+    if (snap.status === "closed" && trigger.kind !== "closed-stable") {
+      // 派单150（四点六.3）：closed 与 idle 同判定，但续跑前必须稳定10秒；期间新事件不顺延、不发送；到点重新读取再判定。
+      this.armClosedWait(agentId);
+      return;
+    }
     await this.sendContinuation(agentId, goal, snap, trigger);
   }
 
@@ -1774,7 +1831,7 @@ export class GoalEngine {
     // 发送前重新取一次实时事实再判定（约束 7.3）；结果有变就放弃发送。
     const freshSnapshot = await this.api().agents.ref(agentId).refresh();
     const freshSnap = freshSnapshot?.agent;
-    if (!freshSnap) return;
+    if (!freshSnap || this.isArchivedSnapshot(freshSnap)) return;
     const freshDoc = parseGoalDoc(freshSnap.metadata, agentId);
     if (!goalVisible(freshDoc)) return;
     const pre = decide({ doc: freshDoc, live: this.liveOf(freshSnap) }, this.clock.now(), this.windowMs);
@@ -1816,7 +1873,15 @@ export class GoalEngine {
 
     const sentAt = this.clock.now();
     try {
-      await this.sendGoal(agentId, text, action, ref);
+      const accepted = await this.sendGoal(agentId, text, action, ref);
+      if (!accepted) {
+        // 最终发送检查发现已归档/不再可见：撤回本次意图，绝不触达宿主 send，也不消耗次数。
+        await this.patchGoal(agentId, (fresh) => {
+          if (fresh.continuationIntent?.key !== key) return null;
+          return stripUndefinedDeep({ ...fresh, continuationIntent: undefined });
+        });
+        return;
+      }
     } catch (error) {
       this.fail("续跑发送", error);
       // 发送失败：不消耗次数、不重发、不重试；转为受阻 send_failed（若期间被用户暂停则保留暂停）。
