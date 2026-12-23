@@ -567,7 +567,7 @@ test("R57第三轮 A key_conflict：标记lookupOnly后绝不再调用send；按
   } finally { await f.engine.dispose(); }
 });
 
-test("R57第四轮 A/T1 世代闸门：暂停/清除/编辑/真实用户新回合在最终发送前到达，旧授权消息零投递、计数零","",async () => {
+test("R57第四轮 A/T1 世代闸门：暂停/清除/编辑/真实用户新回合在最终发送前到达，旧授权消息零投递、计数零",async () => {
   for (const operation of ["pause", "delete", "edit", "user-turn"]) {
     const f = setup(); f.seed("a");
     try {
