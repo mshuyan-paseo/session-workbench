@@ -68,11 +68,14 @@ export const GOAL_RETRY_PLAN_STALE_GRACE_MS = 60 * 60_000;
 /** R57 第三轮待发重发节奏：2、5、10、30 秒，之后每 30 秒；满 10 分钟仍无结论停 delivery_unknown。 */
 export const GOAL_DELIVERY_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
 export const GOAL_DELIVERY_CONFIRM_WINDOW_MS = 10 * 60_000;
-export function goalDeliveryNextAt(intent: GoalContinuationIntent): number {
-  if ((intent.attempts ?? 0) === 0) return intent.lastAttemptAt ?? intent.at;
+export function goalDeliveryNextAt(intent: GoalContinuationIntent, now?: number): number {
+  // R57 第四轮 E/T6：墙钟回拨产生的未来戳以当前时刻收敛，不能把退避/确认窗整体向后推。
+  const cap = now === undefined ? Number.POSITIVE_INFINITY : now;
+  const base = Math.min(intent.lastAttemptAt ?? intent.at, cap);
+  if ((intent.attempts ?? 0) === 0) return base;
   const attempts = Math.max(1, intent.attempts ?? 1);
   const delay = GOAL_DELIVERY_BACKOFF_MS[Math.min(attempts - 1, GOAL_DELIVERY_BACKOFF_MS.length - 1)]!;
-  return (intent.lastAttemptAt ?? intent.at) + delay;
+  return base + delay;
 }
 
 /** 连续无进展自动续跑回合上限（设计第六节）。 */
@@ -251,11 +254,14 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
   }
   // R57 第三轮：待发记录（同事务已落编号+正文）由唯一 deliver 路径按退避重发；满 10 分钟仍无结论转 delivery_unknown。
   const pendingIntent = doc.continuationIntent;
-  if (pendingIntent !== undefined && pendingIntent.sentAt === undefined && pendingIntent.messageId && pendingIntent.text) {
-    if (now - pendingIntent.at >= GOAL_DELIVERY_CONFIRM_WINDOW_MS) {
+  if (pendingIntent !== undefined && pendingIntent.sentAt === undefined && pendingIntent.messageId) {
+    // R57 第四轮 E/T5：d472 已编号但缺正文/动作的崩溃记录不能冒充可重发；两端统一迁为 delivery_unknown。
+    if (!pendingIntent.text || !pendingIntent.action) return base({ state: "blocked", reason: "delivery_unknown", text: GOAL_STOP_REASON_LABEL.delivery_unknown });
+    const startedAt = Math.min(pendingIntent.at, now);
+    if (now - startedAt >= GOAL_DELIVERY_CONFIRM_WINDOW_MS) {
       return base({ state: "blocked", reason: "delivery_unknown", text: GOAL_STOP_REASON_LABEL.delivery_unknown });
     }
-    const nextAt = goalDeliveryNextAt(pendingIntent);
+    const nextAt = goalDeliveryNextAt(pendingIntent, now);
     return base({ state: "verifying", recheckAt: nextAt, action: now >= nextAt ? "continue" : "none" });
   }
   // R57 等待重试 / 计划到期续跑：每个会话唯一计划；未到点显示原因+本地时间，到点且实时可用时只给一次 continue 判定。

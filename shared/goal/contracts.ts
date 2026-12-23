@@ -205,6 +205,9 @@ const rawGoalDocSchema = z.object({
   paused: z.boolean().optional(),
   /** 派单 143-B：宿主 agent.turn.after 报告的上一回合结果事实。 */
   lastTurn: goalLastTurnSchema.optional(),
+  /** R57 第四轮 C/T2：设定或编辑目标时的宿主最新轮次基线；仅基线之后开始的新回合可补判。 */
+  baselineTurnId: z.string().nullable().optional(),
+  baselineAt: z.number().int().nonnegative().optional(),
   /** 派单 143-B：未解除的阻碍/停止原因及发生时间。 */
   obstruction: goalObstructionSchema.optional(),
   /** 派单 143-B：连续无进展的自动续跑回合数（达到 3 转已停·没有新进展）。 */

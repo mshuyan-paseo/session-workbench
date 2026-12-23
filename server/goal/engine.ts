@@ -375,6 +375,10 @@ export class GoalEngine {
 private random: () => number;
 /** R57-04：本进程内已授权但 send Promise 尚未落定的 messageId；重启后为空才进入持久核对。 */
   private pendingSends = new Map<string, string>();
+  /** R57 第四轮 A/T1：每会话单调世代号；控制/外部回合/切换同步递增，发送最终同步比较后才允许调用宿主。 */
+  private generations = new Map<string, number>();
+  private generationOf(agentId: string): number { return this.generations.get(agentId) ?? 0; }
+  private bumpGeneration(agentId: string): number { const next = this.generationOf(agentId) + 1; this.generations.set(agentId, next); return next; }
   /** R57 第三轮 D：全引擎共用一个等待兜底定时器；记录每目标下次到期与退避档位。 */
   private waitPollDue = new Map<string, number>();
   private waitPollLevel = new Map<string, number>();
@@ -439,6 +443,9 @@ private random: () => number;
     if (set) { for (const handle of set) this.clock.clearTimer(handle); set.clear(); }
     this.closedWait.delete(agentId);
     this.retryWake.delete(agentId);
+    // R57 第四轮 T4：取消句柄同时清稳定窗账本，绝不允许“句柄已清、账本仍武装”。
+    this.localReleaseWait.delete(agentId);
+    this.localReleaseReady.delete(agentId);
   }
 
   /** R57-03：唯一清理入口（同时取消本会话全部定时器/确认窗）。所有作废旧执行事实的调用点共用。 */
@@ -612,14 +619,39 @@ private random: () => number;
   }
 
   private async sendGoal(agentId: string, text: string, action: string, ref: string, explicitMessageId?: string): Promise<boolean> {
-    // 派单150（四点六.5）：任何发送前的最终实时检查都必须包含未归档；向已归档发送会让宿主取消归档。
+    const gen = this.generationOf(agentId);
+    const managed = action === "goal-continue" || action === "goal-relay";
     const latest = await this.api().agents.ref(agentId).refresh();
     const latestSnap = latest?.agent;
     if (!latestSnap || this.isArchivedSnapshot(latestSnap)) return false;
     const latestGoal = parseGoalDoc(latestSnap.metadata, agentId);
     if (latestGoal && latestGoal.archivedAt !== null) return false;
     const messageId = explicitMessageId ?? `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`;
-    await this.api().agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "steer" });
+    if (managed) {
+      const current = latestGoal?.continuationIntent;
+      if (!latestGoal || !goalVisible(latestGoal) || latestGoal.paused === true || !current || current.sentAt !== undefined
+        || current.messageId !== messageId || current.text !== text || current.action !== action) return false;
+      const live = this.liveOf(latestSnap);
+      if (!(live.status === "idle" || live.status === "closed" || live.status === "error")) return false;
+      if (live.nextTurnPending === true || (live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || (live.backgroundWork?.count ?? 0) > 0) return false;
+    }
+    const refHandle = this.api().agents.ref(agentId);
+    // 最终同步闸门：比较 gen 与立即调用 send 之间没有 await；此前所有 refresh 已完成。
+    if (this.generationOf(agentId) !== gen) return false;
+    const dispatched = refHandle.send(text, { messageId, activeTurnBehavior: managed ? "queue" : "steer" });
+    await dispatched;
+    // 公开 SDK 0.22.3：PaseoAgentHandle.queue.withdraw(messageId) 可按编号撤回；只有“本引擎消息已在队列且期间世代变了/宿主仍跑别人的回合”才撤。
+    try {
+      const queue: any = (refHandle as any).queue;
+      if (managed && queue && typeof queue.list === "function" && typeof queue.withdraw === "function") {
+        const state = await this.withTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+        const mine = Array.isArray(state?.items) && state.items.some((item: any) => item?.messageId === messageId);
+        if (mine && this.generationOf(agentId) !== gen) {
+          const withdrawn = await this.withTimeout(Promise.resolve(queue.withdraw(messageId)), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+          if (withdrawn?.withdrawn === true) return false;
+        }
+      }
+    } catch { /* 撤回查询失败不能把可能已受理误记为失败；由确认窗/只查时间线兜底 */ }
     return true;
   }
 
@@ -644,6 +676,7 @@ private random: () => number;
     if (this.disposed) throw new Error("会话工作台插件已停止");
     const agentId = input.agentId;
     if (input.action === "get") return { goal: await this.readGoal(agentId) };
+    this.bumpGeneration(agentId);
 
     if (input.action === "set") {
       const { doc, replaced } = await this.setGoalTransaction(agentId, input.text, "user");
@@ -660,6 +693,7 @@ private random: () => number;
     }
 
     if (input.action === "update") {
+      const baseline = await this.hostTurnBaseline(agentId);
       const doc = await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!existing) throw new Error(`会话 ${agentId} 没有会话目标，无法编辑`);
@@ -674,6 +708,8 @@ private random: () => number;
           status: "active",
           archivedAt: null,
           updatedAt: now,
+          baselineTurnId: baseline.ok ? baseline.turnId : undefined,
+          baselineAt: baseline.ok ? now : undefined,
           history: [...(existing.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
         };
         await tx.write({ [GOAL_METADATA_KEY]: next });
@@ -852,6 +888,7 @@ private random: () => number;
   ): Promise<{ doc: GoalDoc | null; replaced: boolean }> {
     let replaced = false;
     let rejected = false;
+    const baseline = await this.hostTurnBaseline(agentId);
     const doc = await this.options.tx.run(agentId, async tx => {
       const snapshot = await tx.refresh();
       const existing = parseGoalDoc(snapshot?.agent?.metadata, agentId);
@@ -873,6 +910,8 @@ private random: () => number;
         nativeGoalProvider: null,
         paused: undefined,
         lastTurn: undefined,
+        baselineTurnId: baseline.ok ? baseline.turnId : undefined,
+        baselineAt: baseline.ok ? now : undefined,
         obstruction: undefined,
         noProgressCount: 0,
         continuationIntent: undefined,
@@ -1172,6 +1211,7 @@ private random: () => number;
 
   async onTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
     if (this.disposed) return;
+    this.bumpGeneration(event.agent.id);
     try {
       const agentId = event.agent.id;
       await this.settleRemoteCaptures(agentId);
@@ -1250,6 +1290,7 @@ private random: () => number;
 
   async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
     if (this.disposed) return;
+    this.bumpGeneration(event.agent.id);
     try {
       const agentId = event.agent.id;
       await this.settleRemoteCaptures(agentId);
@@ -1547,6 +1588,7 @@ private random: () => number;
     snap: GoalAgentSnapshot,
     accountSwitchId?: string,
   ): Promise<GoalDoc | undefined> {
+    this.bumpGeneration(agentId);
     let updated: GoalDoc | undefined;
     await this.options.tx.run(agentId, async tx => {
       const freshSnap = await tx.refresh();
@@ -2238,30 +2280,45 @@ private random: () => number;
     cache.remote ??= new Map();
     for (const rec of next.hosts) {
       if (!hostsApi.client) { probeFailed = true; break; }
-      let probe = cache.remote.get(rec.serverId);
+      // R57 第四轮 D/T3：过滤条件必须交给服务端，同父同主机请求可合并；每父独立翻完所有页，未知绝不当成运行。
+      const probeKey = `${rec.serverId}\u0000${agentId}`;
+      let probe = cache.remote.get(probeKey);
       if (!probe) {
         probe = (async () => {
           let client: GoalHostClient | undefined;
           try {
             client = await this.withTimeout(hostsApi.client!(rec.serverId), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-            const result = await this.withTimeout(client.agents.list({
-              filter: { includeBackground: true },
-              page: { limit: 200 },
-            }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-            const runningParents = new Set<string>();
-            for (const { agent } of result?.entries ?? []) {
-              if (agent.status !== "running" && agent.status !== "initializing") continue;
-              const parentId = agent.labels?.["paseo.parent-agent-id"];
-              if (typeof parentId === "string" && parentId.length > 0) runningParents.add(parentId);
+            let cursor: string | undefined;
+            const seen = new Set<string>();
+            let running = false;
+            for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
+              const result: any = await this.withTimeout(client.agents.list({
+                filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
+                page: { limit: 200, ...(cursor ? { cursor } : {}) },
+              }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+              if (!result || !Array.isArray(result.entries)) return { failed: true, hasMore: false, runningParents: new Set<string>() };
+              for (const { agent } of result.entries) {
+                const parentId = agent.labels?.["paseo.parent-agent-id"];
+                if (typeof parentId === "string" && parentId !== agentId) continue;
+                if (agent.status === "running" || agent.status === "initializing") running = true;
+              }
+              const more = result.pageInfo?.hasMore === true;
+              if (!more) return { failed: false, hasMore: false, runningParents: running ? new Set([agentId]) : new Set<string>() };
+              const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
+              if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) {
+                return { failed: true, hasMore: true, runningParents: new Set<string>() };
+              }
+              seen.add(nextCursor);
+              cursor = nextCursor;
             }
-            return { failed: false, hasMore: result?.pageInfo?.hasMore === true, runningParents };
+            return { failed: true, hasMore: true, runningParents: new Set<string>() };
           } catch {
             return { failed: true, hasMore: false, runningParents: new Set<string>() };
           } finally {
             if (client?.dispose) { try { await client.dispose(); } catch { /* 释放失败不影响判定 */ } }
           }
         })();
-        cache.remote.set(rec.serverId, probe);
+        cache.remote.set(probeKey, probe);
       }
       const probed = await probe;
       if (probed.failed) probeFailed = true;
@@ -2519,9 +2576,9 @@ private random: () => number;
     const intent = goal.continuationIntent;
     if (!goalVisible(goal) || !intent || intent.sentAt !== undefined) return;
     this.cancelTimers(agentId); this.confirmPending.delete(agentId);
-    const deadline = intent.at + GOAL_DELIVERY_CONFIRM_WINDOW_MS;
+    const deadline = Math.min(intent.at, now) + GOAL_DELIVERY_CONFIRM_WINDOW_MS;
     if (now >= deadline) return;
-    const target = Math.min(deadline, Math.max(now + 1, goalDeliveryNextAt(intent)));
+    const target = Math.min(deadline, Math.max(now + 1, goalDeliveryNextAt(intent, now)));
     this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "verify-outcome" })); }, Math.max(1, target - now));
   }
 
@@ -2531,54 +2588,28 @@ private random: () => number;
    * 只有明确完成/失败/取消事实才调用正常 onTurnAfter（recovered 标记），其余保持未知由 UI 显示状态未知、点继续，不猜不续跑。
    */
   private async reconcileMissedTurn(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot): Promise<GoalDoc> {
-    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || (snap.backgroundWork?.count ?? 0) > 0) return goal;
-    if (goal.paused === true || goal.obstruction !== undefined) return goal;
-    if (goal.continuationIntent !== undefined && goal.continuationIntent.sentAt === undefined) return goal;
-    let page;
-    try {
-      page = await this.withTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 30, wholeTurns: true })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-    } catch { return goal; }
-    if (!page || !Array.isArray(page.entries) || (page.hasOlder === true && !page.startCursor)) return goal;
-    const entries = page.entries;
-    let latestTurnId: string | null = null;
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i]!;
-      const type = entry.item?.type;
-      if (typeof entry.turnId === "string" && entry.turnId.length > 0 && (type === "user_message" || type === "assistant_message" || type === "tool_call")) { latestTurnId = entry.turnId; break; }
-    }
-    if (!latestTurnId || goal.lastTurn?.turnId === latestTurnId) return goal;
-    const own = entries.filter(entry => entry.turnId === latestTurnId);
-    const extra = snap as GoalAgentSnapshot & { attentionMessage?: string | null; errorMessage?: string | null };
-    const attention = String(extra.attentionReason ?? extra.error ?? "").trim().toLowerCase();
-    const lastAssistant = [...own].reverse().find(entry => entry.item?.type === "assistant_message");
-    const assistantText = typeof lastAssistant?.item?.text === "string" ? lastAssistant.item.text.trim() : "";
-    const statusOf = (entry: GoalTimelineEntry): string => String(entry.item?.outcome ?? entry.item?.status ?? entry.item?.state ?? "").toLowerCase();
-    const errorItem = [...own].reverse().find(entry => entry.item?.error || statusOf(entry) === "failed" || statusOf(entry) === "error" || entry.item?.type === "turn_failed");
-    const asDetail = (value: unknown): { message?: string; code?: string } | null => value && typeof value === "object" ? value as { message?: string; code?: string } : typeof value === "string" ? { message: value } : null;
-    const explicitError = asDetail(lastAssistant?.item?.error) ?? asDetail(errorItem?.item?.error);
-    const isCancel = /^(?:cancelled|canceled|interrupted|aborted)$/.test(attention) || own.some(entry => /^(?:cancelled|canceled|interrupted|aborted)$/.test(statusOf(entry))) || /^(?:cancelled|canceled|interrupted|aborted|\[request interrupted by user(?:\.[^\]]*)?\])$/i.test(assistantText);
-    const isError = /^(?:error|failed|failure|turn_failed)$/.test(attention) || !!errorItem;
-    const isFinished = /^(?:finished|completed|complete|success|succeeded)$/.test(attention) || (!isError && !isCancel && assistantText.length > 0);
-    if (isError) {
-      const lastErrorText = typeof extra.lastError === "string" ? extra.lastError : extra.lastError?.message;
-      const lastErrorCode = typeof extra.lastError === "object" && extra.lastError ? extra.lastError.code : undefined;
-      const message = explicitError?.message ?? lastErrorText ?? (typeof extra.error === "object" && extra.error ? extra.error.message : undefined) ?? extra.errorMessage ?? extra.attentionMessage ?? undefined;
-      const code = explicitError?.code ?? lastErrorCode ?? (typeof extra.error === "object" && extra.error ? extra.error.code : undefined);
-      // attentionReason=error 是权威失败，但公开接口可能不给错误原文；无原文时交引擎统一按临时失败分类，仍绝不冒充正常完成续跑。
-      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider }, turnId: latestTurnId, outcome: { kind: "failed", error: { ...(message ? { message } : {}), ...(code ? { code } : {}) } }, recovered: true });
+    // R57 第四轮 C/T2：只补判“目标基线之后开始、宿主明确给出整轮关注原因”的回合；过程工具失败/取消/部分文本一律不推定整轮结论。
+    if (goal.baselineAt === undefined || goal.paused === true || goal.obstruction !== undefined) return goal;
+    if (!(snap.status === "idle" || snap.status === "closed" || snap.status === "error") || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || (snap.backgroundWork?.count ?? 0) > 0) return goal;
+    const pending = goal.continuationIntent;
+    if (pending && pending.sentAt === undefined) return goal;
+    const attention = typeof snap.attentionReason === "string" ? snap.attentionReason.toLowerCase() : "";
+    const finished = attention === "finished" && snap.status !== "error";
+    const errored = attention === "error" || snap.status === "error";
+    if (!finished && !errored) return goal;
+    const latest = await this.hostTurnBaseline(agentId);
+    if (!latest.ok || latest.turnId === null) return goal;
+    if (latest.turnId === goal.baselineTurnId || latest.turnId === goal.lastTurn?.turnId) return goal;
+    if (finished) {
+      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider ?? "unknown" }, turnId: latest.turnId, outcome: { kind: "completed" }, recovered: true });
       return (await this.readGoal(agentId)) ?? goal;
     }
-    if (isCancel) {
-      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider }, turnId: latestTurnId, outcome: { kind: "canceled", reason: "interrupted" }, recovered: true });
-      return (await this.readGoal(agentId)) ?? goal;
-    }
-    if (isFinished) {
-      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider }, turnId: latestTurnId, outcome: { kind: "completed" }, recovered: true });
-      return (await this.readGoal(agentId)) ?? goal;
-    }
-    return goal;
+    const rawError: any = (snap as any).lastError ?? (snap as any).error;
+    const errorMessage = typeof rawError === "string" ? rawError : typeof rawError?.message === "string" ? rawError.message : "宿主报告回合错误";
+    const errorCode = typeof rawError?.code === "string" ? rawError.code : undefined;
+    await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider ?? "unknown" }, turnId: latest.turnId, outcome: { kind: "failed", error: { message: errorMessage, ...(errorCode ? { code: errorCode } : {}) } }, recovered: true });
+    return (await this.readGoal(agentId)) ?? goal;
   }
-
   private async reconcilePendingDelivery(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot, now: number): Promise<void> {
     const live = this.liveOf(snap);
     const decision = decide({ doc: goal, live }, now, this.windowMs, this.cadence);
@@ -2663,6 +2694,18 @@ private random: () => number;
     } catch { return { ok: false }; }
     if (latestTurnId !== null && goal.lastTurn?.turnId && latestTurnId !== goal.lastTurn.turnId) return { ok: false };
     return { ok: true, snap };
+  }
+
+  /** R57 第四轮 C/T2：读取宿主最新 user_message 轮次，作为目标创建/编辑的补判基线；失败不冒充空基线。 */
+  private async hostTurnBaseline(agentId: string): Promise<{ ok: boolean; turnId: string | null }> {
+    try {
+      const page: any = await this.withTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 30, wholeTurns: true })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      if (page?.hasOlder === true && !page.startCursor) return { ok: false, turnId: null };
+      for (const entry of [...(page?.entries ?? [])].reverse()) {
+        if (typeof entry.turnId === "string" && entry.turnId.length > 0 && entry.item?.type === "user_message") return { ok: true, turnId: entry.turnId };
+      }
+      return { ok: true, turnId: null };
+    } catch { return { ok: false, turnId: null }; }
   }
 
   async dispose(): Promise<void> {

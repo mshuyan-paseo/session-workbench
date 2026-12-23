@@ -342,7 +342,7 @@ test("R52 断线期间子会话完成：重连稳定窗口结束后探测无运�
   assert.equal(f.goal().remoteWait, undefined, "放行后续跑记录清除 remoteWait");
   assert.ok(f.hosts.probeCalls.length >= 1);
   assert.equal(f.hosts.probeCalls[0]!.serverId, "srv-cage");
-  assert.deepEqual(f.hosts.probeCalls[0]!.options.filter, { includeBackground: true }, "R57 第三轮 D：同主机一次公共子会话查询按 parent 标签分发给多目标");
+  assert.deepEqual(f.hosts.probeCalls[0]!.options.filter, { labels: { "paseo.parent-agent-id": "p" }, includeBackground: true }, "R57 第四轮 D/T3：服务端按父标签过滤；同父同主机请求合并、完整翻页");
   assert.ok(f.hosts.disposeCalls() >= 1, "hosts.client 路由句柄用完释放");
 });
 

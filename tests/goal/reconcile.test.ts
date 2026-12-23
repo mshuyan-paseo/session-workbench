@@ -566,3 +566,39 @@ test("R57第三轮 A key_conflict：标记lookupOnly后绝不再调用send；按
     assert.ok(p >= 0);
   } finally { await f.engine.dispose(); }
 });
+
+test("R57第四轮 A/T1 世代闸门：暂停/清除/编辑/真实用户新回合在最终发送前到达，旧授权消息零投递、计数零","",async () => {
+  for (const operation of ["pause", "delete", "edit", "user-turn"]) {
+    const f = setup(); f.seed("a");
+    try {
+      await f.engine.control({ agentId: "a", action: "set", text: "旧目标全文不可越权投递" });
+      const original = (f.engine as any).sendGoal.bind(f.engine);
+      let injected = false;
+      (f.engine as any).sendGoal = async (...args: any[]) => {
+        if (!injected) {
+          injected = true;
+          if (operation === "pause") await f.engine.control({ agentId: "a", action: "pause" });
+          else if (operation === "delete") await f.engine.control({ agentId: "a", action: "delete" });
+          else if (operation === "edit") await f.engine.control({ agentId: "a", action: "update", text: "用户刚改成全新正文", changeNote: "新要求" } as any);
+          else {
+            f.setTimeline("a", [{ turnId: "u-new-user", item: { type: "user_message", text: "用户真实新要求" } }]);
+            await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "u-new-user" });
+          }
+        }
+        return original(...args);
+      };
+      await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+      await flush(60);
+      assert.equal(injected, true, `${operation}: 确实穿过发送最终阶段`);
+      assert.equal(f.sends.some(send => send.text.includes("旧目标全文不可越权投递")), false, `${operation}: 旧授权正文零投递`);
+      assert.equal([...f.receipts.values()].some(text => text.includes("旧目标全文不可越权投递")), false, `${operation}: 宿主未收到任何旧 request key/旧正文`);
+      if (operation !== "edit") {
+        assert.equal(f.sends.length, 0, `${operation}: 无新授权时零发送`);
+        assert.equal(f.goal("a")?.continuationCount ?? 0, 0, `${operation}: 未发出不虚增计数`);
+      } else {
+        // 编辑后的新事实可独立重新授权，只允许包含用户新正文的新消息，绝不能混入旧目标全文。
+        for (const sent of f.sends) { assert.ok(sent.text.includes("用户刚改成全新正文")); assert.ok(!sent.text.includes("旧目标全文不可越权投递")); }
+      }
+    } finally { await f.engine.dispose(); }
+  }
+});

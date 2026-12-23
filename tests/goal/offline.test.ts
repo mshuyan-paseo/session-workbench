@@ -201,14 +201,11 @@ test("离线回查：无目标文档且最后 /goal X 无完成标记 → 启动
   assert.equal(goal.triggerMessageId, undefined);
   assert.equal(goal.active, true);
   assert.equal(goal.revision, 1);
-// R57 第三轮 B：插件不在场时结束的回合由公开时间线末尾回合补判（t1 有正常 assistant 终态）→ 走同一处理并续跑一次。
-assert.equal(f.sends.length, 1, "启动补建后从官方时间线权威完成事实恢复并续跑一次");
-assert.equal(goal.lastTurn?.turnId, "t1");
-assert.equal(goal.lastTurn?.recovered, true);
-// 迟到的真实 turn.after 同 turnId 幂等，不再多续跑。
-await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+// R57 第四轮 C/T2：仅 assistant 文本/时间线不是整轮权威终态，补建的无基线目标不自动猜完成或续跑。
+assert.equal(f.sends.length, 0, "离线补建后无宿主明确整轮事实，不自动猜完成或续跑");
+await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: null, outcome: { kind: "completed" } });
 await flush();
-assert.equal(f.sends.length, 1, "迟到的 turn.after 同 turnId 不重复推进");
+assert.equal(f.sends.length, 1, "宿主明确报告正常结束后才续跑");
 assert.ok(f.sends[0]!.text.includes("离线期间设置的目标"));
 });
 
@@ -225,11 +222,10 @@ test("离线回查：open.before resume 异步补建不 await 写入，补建本
 assert.equal(f.sends.length, 0, "刚补建短延迟未到不发送");
 f.clock.advance(1500);
 await flush();
-assert.equal(f.sends.length, 1, "R57 第三轮 B：已补建的目标从时间线末尾正常完成恢复，自动续跑一次");
-assert.equal(f.goal("a")!.lastTurn?.recovered, true);
-await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+assert.equal(f.sends.length, 0, "补建本身没有明确整轮终态：延迟到点也不自动猜完成");
+await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: null, outcome: { kind: "completed" } });
 await flush();
-assert.equal(f.sends.length, 1, "迟到的同 turnId turn.after 幂等，不重复续跑");
+assert.equal(f.sends.length, 1, "宿主补报正常结束后续跑恢复");
   assert.ok(f.sends[0]!.text.includes("重开时要找回的目标"));
 
   // reason refresh 不属于设计指定的 resume/create 触发源。
