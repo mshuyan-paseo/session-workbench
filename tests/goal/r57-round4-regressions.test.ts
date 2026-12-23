@@ -306,7 +306,7 @@ test("T3: 远端探测按 parent 标签完整翻页；目标子在第2页仍等�
   const remoteWait = { hosts: [{ serverId: "srv-remote", label: "remote", connectedAt: new Date(BASE - 60_000).toISOString() }] };
   const doc = { ...newGoalDoc("p", "等待远端分页子会话", BASE - 60_000), remoteWait, lastTurn: { turnId: "t-old", outcome: "completed", at: BASE - 2000 }, continuedTurnIds: [] as string[] };
   host.addAgent("p", { metadata: { [GOAL_METADATA_KEY]: doc } });
-  const children = Array.from({ length: 205 }, (_, index) => ({
+  const children: Array<{ id: string; status: string; labels: Record<string, string> }> = Array.from({ length: 205 }, (_, index) => ({
     id: `child-${index + 1}`, status: index === 204 ? "running" : "idle",
     labels: index % 2 === 0 ? { "paseo.parent-agent-id": "p" } : { "paseo.parent-agent-id": "other-parent" },
   }));
