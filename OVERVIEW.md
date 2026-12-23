@@ -98,7 +98,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.5.0（2026-12-24）
 
 - **R50（派单 184，独立分支 `feat/r50-pending-choices-capsule`，基于 v0.4.1 `f2d6c23`，插件版本保持 0.4.1 / SDK 0.22.4，待主控验收后授权发版）**：顶栏橙色「待确认 · N」胶囊（0 隐藏、单卡直展、多卡第 1 张展开其余折叠标题条可切换、提交自动移出减计数并展开下一张、全答完自动关闭）；三模式单一卡片（multi 兼容旧调用，single 互斥单选且多 defaultChecked schema 拒绝，text 纯文字问答 + 0–8 快捷推荐 + 默认「提交回答」+ 空回答禁提提示）；三模式 `allowNote/notePlaceholder/noteRequired` 可选补充说明非空随 `submission.note` 落盘与回传 JSON；客户端运行时内存 Map 按 `${hostId}:${agentId}:${cardId}` 保留未提交草稿（无 localStorage，提交/撤回/过期/归档清理），时间线原卡实时同步已提交/撤回/过期/归档；子会话双层硬拦截（注入信号 parentAgentId/parentAgent/parent-server-id/dsh worker + 工具执行前实时 `agents.get`/`ref.refresh` 核验，命中 `isError` 中文要求回报父会话/主控，零写盘零元数据零发送）；提交事务内先落盘 `submission`（sendFailed 不再计待确认）并统一 `activeTurnBehavior:"queue"` 回传，重试保持 messageId/note；新增 `resolve_user_choices` 按卡精准撤回（已提交拒绝、已撤回幂等零写、未知卡报错），`ttlHours` 到期自动退场；目标引擎 `decide()` 在活跃目标有待确认卡且 `running`/`waitingOn>0` 时继续并发/等待，非运行且无在跑子会话时返回 `waiting_user`/`action:"none"`/`recheckAt=earliestExpiresAt` 停止空转，`onChoicesChanged` 回调即时重评估并刷新唯一调度定时器，清零/到期后恢复流转；唯一权威元数据 `session-workbench-choices` 与纯函数 `summarizePendingChoices(rawMetadataValue, now)`（`{ count, cardIds, earliestExpiresAt }`，`archivedAt===null && submission===null && resolved==null && expiresAt>now`）供灵动岛与侧边栏零轮询共用；`buildChoicePrompt` 与 REQUIREMENTS/OVERVIEW 同步；红基线 `fix-184/red-r50.log`（旧 v0.4.1 上 23 单元测试全红 + 新客户端构建失败），全套门禁与真实无头浏览器桌面 1280/390 浅深色 13 项断言 + 28 张截图证据在 `artifacts/self-check-133/fix-184/`（不入 Git）。
 
