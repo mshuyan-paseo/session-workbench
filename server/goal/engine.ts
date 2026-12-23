@@ -49,7 +49,7 @@ import {
   buildGoalPauseMessage,
   buildGoalCompleteNoticeMessage,
 } from "../../shared/goal/prompt.ts";
-import { decide, hasWaitingWork, GOAL_NO_PROGRESS_LIMIT, GOAL_SEND_VERIFY_POLL_MS, type GoalDecision, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
+import { decide, hasWaitingWork, goalDeliveryNextAt, GOAL_DELIVERY_CONFIRM_WINDOW_MS, GOAL_NO_PROGRESS_LIMIT, type GoalDecision, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
@@ -77,12 +77,17 @@ export interface GoalAgentSnapshot {
   waitingOn?: number;
   localWaitingOn?: number;
   pendingPermissions?: readonly unknown[];
+  /** R57 第三轮：0.22.3 公开快照的完成/错误关注原因（读取本身可能清空，故补判须同时看时间线）。 */
+  attentionReason?: string | null;
+  requiresAttention?: boolean;
+  lastError?: string | { message?: string; code?: string } | null;
+  error?: { message?: string; code?: string } | string | null;
 }
 
 export interface GoalTimelineEntry {
   turnId?: string | null;
   seqStart?: number;
-  item?: { type?: string; text?: unknown; messageId?: unknown; clientMessageId?: unknown; callId?: unknown } | null;
+  item?: { type?: string; text?: unknown; messageId?: unknown; clientMessageId?: unknown; callId?: unknown; outcome?: unknown; status?: unknown; state?: unknown; error?: unknown } | null;
 }
 
 export interface GoalListSubscription {
@@ -118,7 +123,7 @@ export interface GoalHostClient {
     list(options: {
       filter?: { labels?: Record<string, string>; includeBackground?: boolean };
       page?: { limit: number; cursor?: string };
-    }): Promise<{ entries: ReadonlyArray<{ agent: { id?: string; status?: string } }>; pageInfo?: { hasMore?: boolean } }>;
+    }): Promise<{ entries: ReadonlyArray<{ agent: { id?: string; status?: string; labels?: Readonly<Record<string, string>> | null } }>; pageInfo?: { hasMore?: boolean } }>;
   };
   dispose?: () => Promise<void> | void;
 }
@@ -234,17 +239,28 @@ export type GoalReconcileTrigger =
   | { kind: "remote-wait" }
   | { kind: "closed-stable" }
   | { kind: "retry-watch"; finalChunk?: boolean; planId?: string; planAt?: number }
-  | { kind: "verify-outcome" };
+  | { kind: "verify-outcome" }
+  | { kind: "child-change" }
+  | { kind: "local-release" };
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
 const RETRYABLE_REASONS = new Set<GoalStopReason>(["turn_failed", "network_timeout", "process_exit", "send_failed", "relay_missed", "unknown", "quota_wait", "native_loop_lost"]);
 const BLOCKED_REASONS = new Set<GoalStopReason>([
-  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "native_loop_lost", "unknown",
+  "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "delivery_unknown", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
 /** 派单150（四点六.3）：closed 会话续跑前的唯一稳定期常量。 */
 export const GOAL_CLOSED_STABLE_MS = 10_000;
 /** R57：单个重试定时器分段上限；长计划/系统休眠后按当前时钟重新读取事实。 */
 export const GOAL_RETRY_TIMER_CHUNK_MS = 60 * 60_000;
+/** R57 第三轮 D：所有等待目标共用的兜底轮询退避（秒级）；状态通知/子会话事件会复位。 */
+export const GOAL_WAIT_POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
+/** 无订阅本机子会话刚空闲时，先让宿主通知队列/回合启动一小段稳定窗，再恢复续跑。 */
+export const GOAL_LOCAL_RELEASE_STABLE_MS = 500;
+
+interface GoalWaitPollCache {
+  directory?: Promise<{ self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> }>;
+  remote?: Map<string, Promise<{ failed: boolean; hasMore: boolean; runningParents: Set<string> }>>;
+}
 
 export function parseGoalDoc(metadata: Readonly<Record<string, unknown>> | null | undefined, agentId: string): GoalDoc | null {
   const raw = metadata?.[GOAL_METADATA_KEY];
@@ -358,7 +374,17 @@ export class GoalEngine {
   private cadence: GoalCadenceConfig;
 private random: () => number;
 /** R57-04：本进程内已授权但 send Promise 尚未落定的 messageId；重启后为空才进入持久核对。 */
-private pendingSends = new Map<string, string>();
+  private pendingSends = new Map<string, string>();
+  /** R57 第三轮 D：全引擎共用一个等待兜底定时器；记录每目标下次到期与退避档位。 */
+  private waitPollDue = new Map<string, number>();
+  private waitPollLevel = new Map<string, number>();
+  private waitPollTimer: number | null = null;
+  /** 本机子会话状态事件 → 父目标立即核对；记住已见子会话的父标签以覆盖 remove 事件。 */
+  private childParents = new Map<string, string>();
+  private childStatuses = new Map<string, string>();
+  /** 无订阅本机子会话刚结束的短稳定窗（确认宿主没有已排队/刚启动的回合后再恢复）。 */
+  private localReleaseWait = new Map<string, number>();
+  private localReleaseReady = new Set<string>();
   /** 派单147-S B-2：本引擎当前可见的 antigravity 目标（全局守卫观察只在非空时存在一份）。 */
   private guardTargets = new Set<string>();
   private guardUnobserve: (() => void) | null = null;
@@ -419,7 +445,69 @@ private pendingSends = new Map<string, string>();
   private scrubExecution(agentId: string, doc: GoalDoc, options: ExecutionCleanupOptions = {}): GoalDoc {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
+    this.resetWaitPollState(agentId);
+    this.clearLocalRelease(agentId);
     return clearExecutionFacts(doc, options);
+  }
+
+  /** 只占用一个全引擎计时器；每目标独立退避，统一调度下一次最早到期轮次。 */
+  private scheduleWaitPoll(agentId: string, now: number): void {
+    if (this.disposed) return;
+    const level = Math.min(this.waitPollLevel.get(agentId) ?? 0, GOAL_WAIT_POLL_BACKOFF_MS.length - 1);
+    this.waitPollDue.set(agentId, now + GOAL_WAIT_POLL_BACKOFF_MS[level]!);
+    this.rearmWaitPoller(now);
+  }
+
+  private resetWaitPollState(agentId: string): void {
+    this.waitPollDue.delete(agentId);
+    this.waitPollLevel.delete(agentId);
+    this.rearmWaitPoller(this.clock.now());
+  }
+
+  private rearmWaitPoller(now: number): void {
+    if (this.waitPollTimer !== null) { this.clock.clearTimer(this.waitPollTimer); this.waitPollTimer = null; }
+    if (this.disposed || this.waitPollDue.size === 0) return;
+    let next = Number.POSITIVE_INFINITY;
+    for (const due of this.waitPollDue.values()) if (due < next) next = due;
+    this.waitPollTimer = this.clock.setTimer(() => {
+      this.waitPollTimer = null;
+      if (this.disposed) return;
+      const at = this.clock.now();
+      const dueIds: string[] = [];
+      for (const [id, due] of [...this.waitPollDue]) {
+        if (due > at) continue;
+        this.waitPollDue.delete(id);
+        this.waitPollLevel.set(id, Math.min((this.waitPollLevel.get(id) ?? 0) + 1, GOAL_WAIT_POLL_BACKOFF_MS.length - 1));
+        dueIds.push(id);
+      }
+      if (dueIds.length === 0) return;
+      const poll: GoalWaitPollCache = { remote: new Map() };
+      const work = (async () => { for (const id of dueIds) await this.reconcile(id, { kind: "remote-wait" }, poll); })();
+      this.track(work);
+    }, Math.max(0, next - now));
+  }
+
+  private armLocalRelease(agentId: string): void {
+    if (this.disposed || this.localReleaseWait.has(agentId)) return;
+    let handle = 0;
+    handle = this.clock.setTimer(() => {
+      if (this.localReleaseWait.get(agentId) !== handle) return;
+      this.localReleaseWait.delete(agentId);
+      this.timers.get(agentId)?.delete(handle);
+      this.localReleaseReady.add(agentId);
+      this.track(this.reconcile(agentId, { kind: "local-release" }));
+    }, GOAL_LOCAL_RELEASE_STABLE_MS);
+    this.localReleaseWait.set(agentId, handle);
+    let set = this.timers.get(agentId);
+    if (!set) { set = new Set(); this.timers.set(agentId, set); }
+    set.add(handle);
+  }
+
+  private clearLocalRelease(agentId: string): void {
+    const handle = this.localReleaseWait.get(agentId);
+    if (handle !== undefined) { this.clock.clearTimer(handle); this.timers.get(agentId)?.delete(handle); }
+    this.localReleaseWait.delete(agentId);
+    this.localReleaseReady.delete(agentId);
   }
 
   private clearRetryWake(agentId: string): void {
@@ -1121,6 +1209,8 @@ private pendingSends = new Map<string, string>();
         const next: GoalDoc = {
           ...cleaned,
           updatedAt: now,
+          // 宿主已开启新一轮（含子会话完成通知唤醒的父回合）：本机等待已自然结束，撤销兜底稳定窗，绝不抢发续跑。
+          waitingLocal: undefined,
           switchRelay: undefined,
           resumeRequestedAt: undefined,
           // R57：任何新回合开始即作废唯一计划；自动续跑保留连续失败串与频率记录直到本轮正常结束。
@@ -1142,6 +1232,7 @@ private pendingSends = new Map<string, string>();
           // 派单145（设计四点五.8）：真实用户发消息开始新一轮即解除手动停止；手动暂停不在此解除。
           ...(realUser && fresh.obstruction?.reason === "user_stopped" ? { obstruction: undefined } : {}),
         };
+        this.clearLocalRelease(agentId);
         await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
       });
       if (inbound?.kind === "user" && !autoOwnedByMessageIdentity) { this.confirmPending.delete(agentId); }
@@ -1157,7 +1248,7 @@ private pendingSends = new Map<string, string>();
     return "unknown";
   }
 
-  async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string } }): Promise<void> {
+  async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
     if (this.disposed) return;
     try {
       const agentId = event.agent.id;
@@ -1224,6 +1315,7 @@ private pendingSends = new Map<string, string>();
           };
         } else lastTurn = { turnId: event.turnId, outcome: "unknown", at: now };
         if (interruptedBySwitch) lastTurn.interruptedBySwitch = true;
+        if (event.recovered) lastTurn.recovered = true;
 
         let next: GoalDoc = {
           ...fresh,
@@ -1411,7 +1503,8 @@ private pendingSends = new Map<string, string>();
   async startObservation(): Promise<boolean> {
     if (this.disposed || this.observation) return true;
     try {
-      const result = await this.api().agents.list({ filter: { includeArchived: false }, page: { limit: 200 }, subscribe: {} });
+      // R57追加D真机：带 parent-agent-id 的本机子会话可能是 background:true；观察订阅必须包含后台代理才能收到其完成/报错/关闭/移除事件。
+      const result = await this.api().agents.list({ filter: { includeArchived: false, includeBackground: true }, page: { limit: 200 }, subscribe: {} });
       const subscription = result.subscription;
       if (!subscription) return false;
       if (this.disposed) {
@@ -1422,6 +1515,8 @@ private pendingSends = new Map<string, string>();
       const seed = (entries: ReadonlyArray<{ agent: GoalAgentListItem }>) => {
         for (const { agent } of entries) {
           if (!agent.id) continue;
+          const parentId = typeof agent.labels?.["paseo.parent-agent-id"] === "string" ? agent.labels["paseo.parent-agent-id"]! : undefined;
+          if (parentId) { this.childParents.set(agent.id, parentId); this.childStatuses.set(agent.id, String(agent.status ?? "")); }
           const goal = parseGoalDoc(agent.metadata, agent.id);
           this.syncGuardTarget(agent.id, agent.provider, goal);
           if (goalVisible(goal)) this.fingerprint.set(agent.id, this.fingerprintOf(agent, goal));
@@ -1560,30 +1655,58 @@ private pendingSends = new Map<string, string>();
 
   onAgentUpdate(payload: any): void {
     if (this.disposed || !payload) return;
-    if (payload.kind === "remove") { this.fingerprint.delete(payload.agentId); this.syncGuardTarget(payload.agentId, null, null); return; }
+    if (payload.kind === "remove") {
+      const childId = payload.agentId;
+      const parent = typeof childId === "string" ? this.childParents.get(childId) : undefined;
+      if (typeof childId === "string") { this.fingerprint.delete(childId); this.childParents.delete(childId); this.childStatuses.delete(childId); }
+      this.syncGuardTarget(payload.agentId, null, null);
+      if (parent) { this.resetWaitPollState(parent); this.track(this.reconcile(parent, { kind: "child-change" })); }
+      return;
+    }
     if (payload.kind !== "upsert" || !payload.agent) return;
     const agent = payload.agent as GoalAgentListItem;
     const id = agent.id;
     if (!id) return;
+    // R57 追加D：真实本机子会话有 parent-agent-id 标签。其完成/报错/关闭/归档（或移除）时立即核对父目标，不依赖父会话订阅通知。
+    const parentId = typeof agent.labels?.["paseo.parent-agent-id"] === "string" ? agent.labels["paseo.parent-agent-id"]! : undefined;
+    if (parentId) {
+      const prevStatus = this.childStatuses.get(id);
+      const status = String(agent.status ?? "");
+      this.childParents.set(id, parentId);
+      this.childStatuses.set(id, status);
+      if (status !== "running" && status !== "initializing" && prevStatus !== status) {
+        this.resetWaitPollState(parentId);
+        this.track(this.reconcile(parentId, { kind: "child-change" }));
+      }
+    } else if (this.childParents.has(id)) {
+      // 子会话标签被清掉时仍按已知父子关系收尾，避免旧等待永久悬挂。
+      const oldParent = this.childParents.get(id)!;
+      this.childParents.delete(id); this.childStatuses.delete(id);
+      this.resetWaitPollState(oldParent);
+      this.track(this.reconcile(oldParent, { kind: "child-change" }));
+    }
     const goal = parseGoalDoc(agent.metadata, id);
     this.syncGuardTarget(id, agent.provider, goal);
     if (!goalVisible(goal)) { this.fingerprint.delete(id); return; }
+    if (agent.status === "running") this.clearLocalRelease(id);
     // 先于指纹去重/去抖计时器：每个原始快照都在入口立即确认是否处于“运行中且远端等待为正”。
     this.observeRunningRemoteWait(agent, goal);
     const fp = this.fingerprintOf(agent, goal);
     if (this.fingerprint.get(id) === fp) return;
     this.fingerprint.set(id, fp);
+    // 状态通知可用时事件驱动并立即复位该目标轮询退避；兜底沿用共享调度器。
+    this.resetWaitPollState(id);
     this.addTimer(id, () => { this.track(this.reconcile(id, { kind: "agent-update" })); }, this.debounceMs);
   }
 
   // ---- 统一重新判定 ----
 
-  private async reconcile(agentId: string, trigger: GoalReconcileTrigger): Promise<void> {
+  private async reconcile(agentId: string, trigger: GoalReconcileTrigger, poll?: GoalWaitPollCache): Promise<void> {
     if (this.disposed) return;
     if (this.inFlight.has(agentId)) { this.pendingTrigger.set(agentId, trigger); return; }
     this.inFlight.add(agentId);
     try {
-      await this.reconcileNow(agentId, trigger);
+      await this.reconcileNow(agentId, trigger, poll);
     } catch (error) {
       this.fail("reconcile", error);
     } finally {
@@ -1672,7 +1795,7 @@ private pendingSends = new Map<string, string>();
     }
   }
 
-  private async reconcileNow(agentId: string, trigger: GoalReconcileTrigger): Promise<void> {
+  private async reconcileNow(agentId: string, trigger: GoalReconcileTrigger, poll?: GoalWaitPollCache): Promise<void> {
     const snapshot = await this.api().agents.ref(agentId).refresh();
     const snap = snapshot?.agent;
     let goal = parseGoalDoc(snap?.metadata, agentId);
@@ -1696,6 +1819,16 @@ private pendingSends = new Map<string, string>();
       });
       if (clamped) goal = clamped;
       now = this.clock.now();
+    }
+    // R57 第三轮 B：插件停用/重载/升级/宿主强杀后，启动、观察重连与后续 reconcile 都以 turnId 对账最新回合并补走同一条 turn.after 处理。
+    if (trigger.kind === "startup" || trigger.kind === "agent-update" || trigger.kind === "open.before" || trigger.kind === "closed-stable" || trigger.kind === "switch-settled") {
+      goal = await this.reconcileMissedTurn(agentId, goal, snap);
+    }
+    const rawGoal = snap.metadata?.[GOAL_METADATA_KEY];
+    if (goal && rawGoal && typeof rawGoal === "object" && Object.prototype.hasOwnProperty.call(rawGoal, "loop")) {
+      // 旧 loop 只在唯一读取入口迁移；首次实际核对时顺手把同一规范化结果落盘，避免旧 loop 长期残留。
+      const canonical = await this.patchGoal(agentId, (fresh, at) => stripUndefinedDeep({ ...fresh, updatedAt: at }));
+      if (canonical) goal = canonical;
     }
     let live = this.liveOf(snap);
     const provider = snap.provider;
@@ -1859,15 +1992,17 @@ private pendingSends = new Map<string, string>();
       } else if (!backgroundActive) {
         const localPre = await this.hasLocalChildren(agentId);
         if (goal.remoteWait && goal.remoteWait.hosts.length > 0) {
-          const evaluated = await this.evaluateRemoteWait(agentId, goal.remoteWait, now);
+          const evaluated = await this.evaluateRemoteWait(agentId, goal.remoteWait, now, poll);
           if (!evaluated.resolved) {
+            const observedChange = !sameJson(goal.remoteWait, evaluated.rw);
             const updated = await this.patchGoal(agentId, (fresh, at) => {
               if (sameJson(fresh.remoteWait, evaluated.rw)) return null;
               return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: evaluated.rw });
             });
             if (updated) goal = updated;
             this.cancelTimers(agentId);
-            this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
+            if (observedChange || evaluated.rw.stableUntil !== undefined) this.waitPollLevel.delete(agentId);
+            this.scheduleWaitPoll(agentId, now);
             return;
           }
           // 所有记录主机在线、重连稳定期已过且探针确认无运行中子会话 → 清除远端等待事实后继续判定。
@@ -1878,20 +2013,32 @@ private pendingSends = new Map<string, string>();
           if (updated) goal = updated;
         } else if (goal.remoteWait && goal.remoteWait.unconfirmed === true) {
           // 观测等待时主机目录不可用或无法定位主机：与已记录候选同一公开接口核验路径（稳定期+探针），无法核实绝不续跑。
-          const evaluated = await this.evaluateRemoteWait(agentId, goal.remoteWait, now);
+          const evaluated = await this.evaluateRemoteWait(agentId, goal.remoteWait, now, poll);
+          const observedChange = !sameJson(goal.remoteWait, evaluated.rw);
           const updated = await this.patchGoal(agentId, (fresh, at) => {
             if (sameJson(fresh.remoteWait, evaluated.rw)) return null;
             return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: evaluated.rw });
           });
           if (updated) goal = updated;
           this.cancelTimers(agentId);
-          this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
+          if (observedChange) this.waitPollLevel.delete(agentId);
+          this.scheduleWaitPoll(agentId, now);
           return;
         } else {
-          if (localPre && goal.waitingLocal !== true) {
-            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, waitingLocal: true }));
-            if (updated) goal = updated;
-          } else if (!localPre && goal.waitingLocal === true) {
+          if (localPre) {
+            this.clearLocalRelease(agentId);
+            if (goal.waitingLocal !== true) {
+              const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, waitingLocal: true }));
+              if (updated) goal = updated;
+            }
+          } else if (goal.waitingLocal === true) {
+            // 无订阅子会话刚结束：不立即抢发，留很短稳定窗确认宿主没有排队/刚启动的回合；有订阅的宿主通知会先开启父回合使本等待自然消失。
+            if (trigger.kind !== "local-release" || !this.localReleaseReady.has(agentId)) {
+              this.armLocalRelease(agentId);
+              this.scheduleWaitPoll(agentId, now);
+              return;
+            }
+            this.localReleaseReady.delete(agentId);
             const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? stripUndefinedDeep({ ...fresh, updatedAt: at, waitingLocal: undefined }) : null);
             if (updated) goal = updated;
           }
@@ -1906,14 +2053,13 @@ private pendingSends = new Map<string, string>();
     if (waitingNow && (goal.retryPlan !== undefined || snap.status !== "running")) {
       this.cancelTimers(agentId);
       this.clearClosedWait(agentId);
-      if (snap.status !== "running" && snap.status !== "initializing") {
-        this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
-      }
+      if (snap.status !== "running" && snap.status !== "initializing") this.scheduleWaitPoll(agentId, now);
       return;
     }
-    // R57-04：授权意图存在但没有 sentAt，且不是本进程正在等待 send Promise 的同一条消息 → 核对时间线/队列。
+    if (!waitingNow) this.resetWaitPollState(agentId);
+    // R57 第三轮：存在持久待发记录且不是本进程在途 → 仅由待发协议决定重发/确认/到期人工。
     if (goal.continuationIntent !== undefined && goal.continuationIntent.sentAt === undefined && this.pendingSends.get(agentId) !== goal.continuationIntent.messageId) {
-      await this.reconcileUnknownContinuation(agentId, goal, snap, now);
+      await this.reconcilePendingDelivery(agentId, goal, snap, now);
       return;
     }
     let decision: GoalDecision = decide({ doc: goal, live }, now, this.windowMs, this.cadence);
@@ -2042,12 +2188,15 @@ private pendingSends = new Map<string, string>();
     return rw;
   }
 
-  private async evaluateRemoteWait(agentId: string, rw: GoalRemoteWait, now: number): Promise<{ rw: GoalRemoteWait; resolved: boolean }> {
+  private async evaluateRemoteWait(agentId: string, rw: GoalRemoteWait, now: number, pollCache?: GoalWaitPollCache): Promise<{ rw: GoalRemoteWait; resolved: boolean }> {
     const hostsApi = this.api().hosts;
     if (!hostsApi?.list) return { rw: { ...rw, unconfirmed: true, offline: undefined, childrenUnknown: undefined }, resolved: false };
+    const cache: GoalWaitPollCache = pollCache ?? { remote: new Map() };
     let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
     try {
-      directory = await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      // 同一轮所有等待目标共享一次主机目录 RPC。
+      cache.directory ??= Promise.resolve(hostsApi.list());
+      directory = await this.withTimeout(cache.directory, GOAL_REMOTE_QUERY_TIMEOUT_MS);
     } catch {
       return { rw: { ...rw, unconfirmed: true, offline: undefined, childrenUnknown: undefined }, resolved: false };
     }
@@ -2083,25 +2232,40 @@ private pendingSends = new Map<string, string>();
     if (stableUntil !== undefined && now < stableUntil) {
       return { rw: { ...next, stableUntil }, resolved: false };
     }
-    // 稳定期已过（或同连接）：逐台探测记录主机上属于本会话且仍在运行的子会话。
+    // 稳定期已过（或同连接）：同一轮同一主机只建一次客户端、只列一次子会话，再按 parent-agent-id 分发给各父目标。
     let anyRunning = false;
     let probeFailed = false;
+    cache.remote ??= new Map();
     for (const rec of next.hosts) {
       if (!hostsApi.client) { probeFailed = true; break; }
-      let client: GoalHostClient | undefined;
-      try {
-        client = await this.withTimeout(hostsApi.client(rec.serverId), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-        const result = await this.withTimeout(client.agents.list({
-          filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
-          page: { limit: 200 },
-        }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-        if (result?.pageInfo?.hasMore) anyRunning = true;
-        if ((result?.entries ?? []).some(({ agent }) => agent.status === "running" || agent.status === "initializing")) anyRunning = true;
-      } catch {
-        probeFailed = true;
-      } finally {
-        if (client?.dispose) { try { await client.dispose(); } catch { /* 释放失败不影响判定 */ } }
+      let probe = cache.remote.get(rec.serverId);
+      if (!probe) {
+        probe = (async () => {
+          let client: GoalHostClient | undefined;
+          try {
+            client = await this.withTimeout(hostsApi.client!(rec.serverId), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+            const result = await this.withTimeout(client.agents.list({
+              filter: { includeBackground: true },
+              page: { limit: 200 },
+            }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+            const runningParents = new Set<string>();
+            for (const { agent } of result?.entries ?? []) {
+              if (agent.status !== "running" && agent.status !== "initializing") continue;
+              const parentId = agent.labels?.["paseo.parent-agent-id"];
+              if (typeof parentId === "string" && parentId.length > 0) runningParents.add(parentId);
+            }
+            return { failed: false, hasMore: result?.pageInfo?.hasMore === true, runningParents };
+          } catch {
+            return { failed: true, hasMore: false, runningParents: new Set<string>() };
+          } finally {
+            if (client?.dispose) { try { await client.dispose(); } catch { /* 释放失败不影响判定 */ } }
+          }
+        })();
+        cache.remote.set(rec.serverId, probe);
       }
+      const probed = await probe;
+      if (probed.failed) probeFailed = true;
+      if (probed.hasMore || probed.runningParents.has(agentId)) anyRunning = true;
     }
     if (probeFailed) return { rw: { ...next, childrenUnknown: true }, resolved: false };
     if (anyRunning) return { rw: next, resolved: false };
@@ -2160,6 +2324,8 @@ private pendingSends = new Map<string, string>();
       const switchOverride = fresh.switchRelay !== undefined;
       const planOverride = !switchOverride && !resumeOverride && fresh.retryPlan !== undefined && fresh.retryPlan.at <= now;
       if (fresh.paused === true || (fresh.obstruction !== undefined && !planOverride)) return;
+      // 裁决2：授权写入前于同一事务窗口重读实时宿主；稳定窗后宿主才开始的父回合/排队回合会让本次授权放弃。
+      if (!(await this.hostReadyForDelivery(agentId, fresh)).ok) return;
       const authKey = switchOverride && fresh.switchRelay
         ? `switch:${fresh.switchRelay.id}:${turnKeyOf(fresh.lastTurn)}`
         : planOverride && fresh.retryPlan
@@ -2172,7 +2338,8 @@ private pendingSends = new Map<string, string>();
         if (isTooFrequent(fresh, now, this.cadence)) return;
       }
       // R57 追加：授权那一刻就固定并持久本次续跑的唯一 messageId（发送时原样复用），turn.before 以它对照入站消息身份。
-      const intent: GoalContinuationIntent = { key: authKey, turnId, at: now, messageId: `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}` };
+      // R57 第三轮：编号、完整正文、动作、授权时间、尝试次数在同一授权事务落盘；之后只重发这份记录，正文不重拼。
+      const intent: GoalContinuationIntent = { key: authKey, turnId, at: now, messageId: `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`, text, action, attempts: 0, lastAttemptAt: now };
       outboundMessageId = intent.messageId;
       const continued = [...(fresh.continuedTurnIds ?? [])];
       if (!continued.includes(authKey)) continued.push(authKey);
@@ -2194,64 +2361,7 @@ private pendingSends = new Map<string, string>();
       authorized = true;
     });
     if (!authorized || !outboundMessageId) return;
-
-    const sentAt = this.clock.now();
-    const identity = outboundMessageId;
-    this.pendingSends.set(agentId, identity);
-    try {
-      const accepted = await this.sendGoal(agentId, text, action, ref, outboundMessageId);
-      if (!accepted) {
-        this.pendingSends.delete(agentId);
-        // 最终发送检查发现已归档/不再可见：撤回本次意图并恢复授权前事实，绝不触达宿主 send，也不消耗次数/计划。
-        await this.patchGoal(agentId, (fresh) => {
-          if (fresh.continuationIntent?.messageId !== identity) return null;
-          return stripUndefinedDeep({
-            ...fresh,
-            continuationIntent: undefined,
-            lastContinuedTurnId: goal.lastContinuedTurnId,
-            continuedTurnIds: goal.continuedTurnIds,
-            recentContinuations: goal.recentContinuations,
-            retryPlan: goal.retryPlan,
-            obstruction: goal.obstruction,
-            switchRelay: goal.switchRelay,
-            resumeRequestedAt: goal.resumeRequestedAt,
-          });
-        });
-        return;
-      }
-    } catch (error) {
-      this.pendingSends.delete(agentId);
-      this.fail("续跑发送", error);
-      // 发送失败：不消耗次数、不重发同一意图；R57 作为临时错误 send_failed 进入自动重试节奏（若期间被用户暂停则保留暂停）。
-      await this.patchGoal(agentId, (fresh, at) => {
-        if (fresh.paused === true) return null;
-        if (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason)) return null;
-        if (fresh.continuationIntent !== undefined && fresh.continuationIntent.messageId !== identity) return null;
-        const detail = truncated(sanitizeText(error), 300);
-        const fields = this.failureFields(fresh, at, { kind: "transient", reason: "send_failed" }, null, detail);
-        return stripUndefinedDeep({
-          ...fresh,
-          updatedAt: at,
-          ...fields,
-          continuationIntent: undefined,
-          awaitingAutoTurn: undefined,
-          autoTurn: undefined,
-          resumeRequestedAt: undefined,
-        } as GoalDoc);
-      });
-      this.cancelTimers(agentId);
-      this.confirmPending.delete(agentId);
-      this.track(this.reconcile(agentId, { kind: "retry" }));
-      return;
-    }
-
-    // 发送已受理：按 messageId（不是授权键 authKey）原子确认原意图、计数与 sentAt，进入确认窗口。
-    const postCommitted = await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), freshSnap);
-    if (this.pendingSends.get(agentId) === identity) this.pendingSends.delete(agentId);
-    if (!postCommitted) return;
-    this.confirmPending.add(agentId);
-    this.cancelTimers(agentId);
-    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: sentAt })); }, this.windowMs);
+    await this.deliverPending(agentId, outboundMessageId);
   }
 
   /** R57-04：同一 messageId 的受理确认/恢复确认共用；意图身份永远按 messageId 对齐。 */
@@ -2262,7 +2372,8 @@ private pendingSends = new Map<string, string>();
       if (!fresh || !goalVisible(fresh)) return;
       if (fresh.paused === true || fresh.obstruction !== undefined) return;
       if (fresh.continuationIntent?.messageId !== messageId || fresh.continuationIntent.sentAt !== undefined) return;
-      const committedIntent: GoalContinuationIntent = { ...fresh.continuationIntent, sentAt };
+      // 已受理：保留编号/授权事实用于 turn.before 身份与确认窗；清掉待发正文/动作/尝试计数，后续不再重发。
+      const committedIntent: GoalContinuationIntent = { key: fresh.continuationIntent.key, turnId: fresh.continuationIntent.turnId, at: fresh.continuationIntent.at, messageId, sentAt };
       const next: GoalDoc = {
         ...fresh,
         updatedAt: this.clock.now(),
@@ -2281,68 +2392,204 @@ private pendingSends = new Map<string, string>();
   }
 
   /**
-   * R57-04：已授权但缺 sentAt 的结果核对。真实宿主 0.22.3 MessageReceipts 以
-   * sha256(["send",agentId,messageId]) 串行去重：completed 重发直接成功且不触达 provider，pending 报 outcome_unknown；
-   * 时间线/队列出现同一 messageId 即已受理。查询失败只继续核对；只有权威查询确认不存在且空闲稳定满一个确认窗，
-   * 才用同一个 messageId 重发（指纹/正文/动作与原授权一致），绝不另开计划或换编号。
+   * R57 第三轮发送协议唯一入口。待发记录里的正文/动作/编号在授权事务生成并落盘，本方法永不重新拼正文：
+   * 成功→原子受理确认并清正文、计数+1；outcome_unknown→只查时间线，确认则受理，否则退避后同记录重试；
+   * key_conflict→宿主已有该编号，只查时间线确认，绝不重发；连接失败/超时→保持待发，退避后同记录重发。
    */
-  private async reconcileUnknownContinuation(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot, now: number): Promise<void> {
+  private async deliverPending(agentId: string, expectedMessageId?: string): Promise<void> {
+    const snap = (await this.api().agents.ref(agentId).refresh())?.agent;
+    if (!snap || this.isArchivedSnapshot(snap)) return;
+    let goal = parseGoalDoc(snap.metadata, agentId);
+    if (!goal || !goalVisible(goal)) return;
     const intent = goal.continuationIntent;
-    if (!intent || intent.sentAt !== undefined || typeof intent.messageId !== "string" || intent.messageId.length === 0) return;
-    const identity: string = intent.messageId;
-    this.cancelTimers(agentId);
-    this.confirmPending.delete(agentId);
-    const outcome = await this.lookupContinuationOutcome(agentId, identity);
-    if (outcome === "delivered") {
-      const committed = await this.commitAcceptedContinuation(agentId, identity, now, snap);
-      if (committed) {
-        this.confirmPending.add(agentId);
-        this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: now })); }, this.windowMs);
-      }
+    if (!intent || intent.sentAt !== undefined || !intent.messageId) return;
+    const identity = intent.messageId;
+    if (expectedMessageId !== undefined && identity !== expectedMessageId) return;
+    if (this.pendingSends.has(agentId)) return;
+    const now = this.clock.now();
+    const live = this.liveOf(snap);
+    const decision = decide({ doc: goal, live }, now, this.windowMs, this.cadence);
+    if (decision.state === "blocked" && decision.reason === "delivery_unknown") {
+      this.cancelTimers(agentId); this.confirmPending.delete(agentId);
+      if (!goal.obstruction) await this.patchGoal(agentId, (fresh, at) => fresh.paused === true || fresh.obstruction ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, obstruction: { reason: "delivery_unknown", since: at } }));
       return;
     }
-    const stableIdle = (snap.status === "idle" || snap.status === "closed")
-      && snap.nextTurnPending !== true
-      && !hasWaitingWork(goal, this.liveOf(snap));
-    let retryTimerAt = now + GOAL_SEND_VERIFY_POLL_MS;
-    if (outcome === "absent" && stableIdle && now - intent.at >= this.windowMs) {
-      const parsed = this.parseContinuationIdentity(identity, agentId);
-      if (parsed) {
-        let openRequirements: string | undefined;
-        if (parsed.action === "goal-continue" && this.options.getOpenRequirements) {
-          try {
-            openRequirements = formatOpenRequirementsIndex(await this.options.getOpenRequirements(agentId));
-          } catch (error) {
-            this.fail("未闭需求索引读取", error);
-          }
-        }
-        const text = parsed.action === "goal-relay"
-          ? buildGoalRelayMessage(goal)
-          : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
-        this.pendingSends.set(agentId, identity);
-        let accepted = false;
-        try {
-          accepted = await this.sendGoal(agentId, text, parsed.action, parsed.ref, identity);
-        } catch (error) {
-          // 同编号重发只会得到宿主 completed幂等成功或 outcome_unknown/key_conflict；后者仍属未决，保留原意图继续核对。
-          this.fail("续跑结果核对重发", error);
-          accepted = false;
-        } finally {
-          if (this.pendingSends.get(agentId) === identity) this.pendingSends.delete(agentId);
-        }
-        if (accepted) {
-          const committed = await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), snap);
-          if (committed) {
-            this.confirmPending.add(agentId);
-            this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: now })); }, this.windowMs);
-            return;
-          }
+    if (decision.state !== "verifying") return;
+    const parsed = this.parseContinuationIdentity(identity, agentId);
+    // 旧版 d472 待发只有编号没有正文：不能安全重拼；只允许查时间线确认或到期转人工，不再调用 send。
+    if (!parsed || typeof intent.text !== "string" || intent.text.length === 0 || intent.action === undefined || intent.lookupOnly === true) {
+      if (intent.lookupOnly === true) {
+        const checked = await this.patchGoal(agentId, (fresh, at) => {
+          const current = fresh.continuationIntent;
+          if (!current || current.sentAt !== undefined || current.messageId !== identity || current.lookupOnly !== true) return null;
+          return stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
+        });
+        if (checked) goal = checked;
+      }
+      const outcome = await this.lookupContinuationOutcome(agentId, identity);
+      if (outcome === "delivered") {
+        const freshSnap = (await this.api().agents.ref(agentId).refresh())?.agent;
+        if (freshSnap && await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), freshSnap)) {
+          this.confirmPending.add(agentId); this.cancelTimers(agentId);
+          this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: this.clock.now() })); }, this.windowMs);
+          return;
         }
       }
-    } else if (outcome === "absent" && stableIdle) {
-      retryTimerAt = Math.min(retryTimerAt, intent.at + this.windowMs);
+      await this.schedulePendingWake(agentId, (await this.readGoal(agentId)) ?? goal, this.clock.now());
+      return;
     }
-    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "verify-outcome" })); }, Math.max(1, retryTimerAt - this.clock.now()));
+    if (decision.action !== "continue") { await this.schedulePendingWake(agentId, goal, this.clock.now()); return; }
+    // 裁决2：每次首发/重发确认前在同一事务窗口重读宿主实时事实与最新 turnId；有变化就放弃这次投递，待发原文保留。
+    const attemptBox: { doc?: GoalDoc } = {};
+    await this.options.tx.run(agentId, async tx => {
+      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      const current = fresh?.continuationIntent;
+      if (!fresh || !current || current.sentAt !== undefined || current.messageId !== identity || typeof current.text !== "string") return;
+      if (!(await this.hostReadyForDelivery(agentId, fresh)).ok) return;
+      const at = this.clock.now();
+      const next: GoalDoc = stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
+      await tx.write({ [GOAL_METADATA_KEY]: next });
+      attemptBox.doc = next;
+    });
+    const attempted = attemptBox.doc;
+    if (!attempted?.continuationIntent?.text || !attempted.continuationIntent.action) {
+      // 宿主此刻 running/刚排队或最新 turnId 已变化：本次授权放弃，但绝不丢待发记录；按退避稍后重新 decide。
+      const deferred = await this.patchGoal(agentId, (fresh, at) => {
+        const current = fresh.continuationIntent;
+        if (!current || current.sentAt !== undefined || current.messageId !== identity) return null;
+        return stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
+      });
+      const settled = deferred ?? (await this.readGoal(agentId)) ?? goal;
+      if (settled.continuationIntent?.sentAt === undefined) await this.schedulePendingWake(agentId, settled, this.clock.now());
+      return;
+    }
+    const record = attempted.continuationIntent;
+    const outboundText = record.text as string;
+    const outboundAction = record.action as "goal-relay" | "goal-continue";
+    this.pendingSends.set(agentId, identity);
+    let accepted = false;
+    try {
+      accepted = await this.sendGoal(agentId, outboundText, outboundAction, parsed.ref, identity);
+    } catch (error) {
+      this.pendingSends.delete(agentId);
+      const detail = String((error as { message?: unknown })?.message ?? error);
+      const normalized = detail.toLowerCase();
+      if (/key_conflict|agent_request_key_conflict/.test(normalized)) {
+        // 指纹/记录冲突：宿主已有该编号回执，严禁再次 send；标记只查时间线。
+        const marked = await this.patchGoal(agentId, (fresh, at) => {
+          const current = fresh.continuationIntent;
+          if (!current || current.messageId !== identity || current.sentAt !== undefined) return null;
+          return stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, lookupOnly: true } });
+        });
+        await this.confirmFromTimelineOrWait(agentId, identity, marked ?? (await this.readGoal(agentId)) ?? attempted);
+        return;
+      }
+      if (/outcome_unknown|agent_request_outcome_unknown/.test(normalized)) {
+        await this.confirmFromTimelineOrWait(agentId, identity, (await this.readGoal(agentId)) ?? attempted);
+        return;
+      }
+      this.fail("续跑发送", error);
+      await this.schedulePendingWake(agentId, (await this.readGoal(agentId)) ?? attempted, this.clock.now());
+      return;
+    }
+    if (this.pendingSends.get(agentId) === identity) this.pendingSends.delete(agentId);
+    if (!accepted) { await this.schedulePendingWake(agentId, (await this.readGoal(agentId)) ?? attempted, this.clock.now()); return; }
+    const freshSnap = (await this.api().agents.ref(agentId).refresh())?.agent;
+    if (!freshSnap) return;
+    const committed = await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), freshSnap);
+    if (!committed) return;
+    this.confirmPending.add(agentId);
+    this.cancelTimers(agentId);
+    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: this.clock.now() })); }, this.windowMs);
+  }
+
+  private async confirmFromTimelineOrWait(agentId: string, identity: string, goal: GoalDoc): Promise<void> {
+    if (await this.lookupContinuationOutcome(agentId, identity) === "delivered") {
+      const freshSnap = (await this.api().agents.ref(agentId).refresh())?.agent;
+      if (freshSnap && await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), freshSnap)) {
+        this.confirmPending.add(agentId); this.cancelTimers(agentId);
+        this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "confirm", since: this.clock.now() })); }, this.windowMs);
+        return;
+      }
+    }
+    await this.schedulePendingWake(agentId, (await this.readGoal(agentId)) ?? goal, this.clock.now());
+  }
+
+  private async schedulePendingWake(agentId: string, goal: GoalDoc, now: number): Promise<void> {
+    const intent = goal.continuationIntent;
+    if (!goalVisible(goal) || !intent || intent.sentAt !== undefined) return;
+    this.cancelTimers(agentId); this.confirmPending.delete(agentId);
+    const deadline = intent.at + GOAL_DELIVERY_CONFIRM_WINDOW_MS;
+    if (now >= deadline) return;
+    const target = Math.min(deadline, Math.max(now + 1, goalDeliveryNextAt(intent)));
+    this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "verify-outcome" })); }, Math.max(1, target - now));
+  }
+
+  /**
+   * R57 第三轮 B：补判插件不在场时结束的回合。只采信 0.22.3 公开 fetchAgent 快照关注原因与官方时间线末尾回合：
+   * 最新 turnId 与文档 lastTurn.turnId 相同即已处理（迟到 turn.after 再由同一 turnId 幂等挡重）；
+   * 只有明确完成/失败/取消事实才调用正常 onTurnAfter（recovered 标记），其余保持未知由 UI 显示状态未知、点继续，不猜不续跑。
+   */
+  private async reconcileMissedTurn(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot): Promise<GoalDoc> {
+    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || (snap.backgroundWork?.count ?? 0) > 0) return goal;
+    if (goal.paused === true || goal.obstruction !== undefined) return goal;
+    if (goal.continuationIntent !== undefined && goal.continuationIntent.sentAt === undefined) return goal;
+    let page;
+    try {
+      page = await this.withTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 30, wholeTurns: true })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    } catch { return goal; }
+    if (!page || !Array.isArray(page.entries) || (page.hasOlder === true && !page.startCursor)) return goal;
+    const entries = page.entries;
+    let latestTurnId: string | null = null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      const type = entry.item?.type;
+      if (typeof entry.turnId === "string" && entry.turnId.length > 0 && (type === "user_message" || type === "assistant_message" || type === "tool_call")) { latestTurnId = entry.turnId; break; }
+    }
+    if (!latestTurnId || goal.lastTurn?.turnId === latestTurnId) return goal;
+    const own = entries.filter(entry => entry.turnId === latestTurnId);
+    const extra = snap as GoalAgentSnapshot & { attentionMessage?: string | null; errorMessage?: string | null };
+    const attention = String(extra.attentionReason ?? extra.error ?? "").trim().toLowerCase();
+    const lastAssistant = [...own].reverse().find(entry => entry.item?.type === "assistant_message");
+    const assistantText = typeof lastAssistant?.item?.text === "string" ? lastAssistant.item.text.trim() : "";
+    const statusOf = (entry: GoalTimelineEntry): string => String(entry.item?.outcome ?? entry.item?.status ?? entry.item?.state ?? "").toLowerCase();
+    const errorItem = [...own].reverse().find(entry => entry.item?.error || statusOf(entry) === "failed" || statusOf(entry) === "error" || entry.item?.type === "turn_failed");
+    const asDetail = (value: unknown): { message?: string; code?: string } | null => value && typeof value === "object" ? value as { message?: string; code?: string } : typeof value === "string" ? { message: value } : null;
+    const explicitError = asDetail(lastAssistant?.item?.error) ?? asDetail(errorItem?.item?.error);
+    const isCancel = /^(?:cancelled|canceled|interrupted|aborted)$/.test(attention) || own.some(entry => /^(?:cancelled|canceled|interrupted|aborted)$/.test(statusOf(entry))) || /^(?:cancelled|canceled|interrupted|aborted|\[request interrupted by user(?:\.[^\]]*)?\])$/i.test(assistantText);
+    const isError = /^(?:error|failed|failure|turn_failed)$/.test(attention) || !!errorItem;
+    const isFinished = /^(?:finished|completed|complete|success|succeeded)$/.test(attention) || (!isError && !isCancel && assistantText.length > 0);
+    if (isError) {
+      const lastErrorText = typeof extra.lastError === "string" ? extra.lastError : extra.lastError?.message;
+      const lastErrorCode = typeof extra.lastError === "object" && extra.lastError ? extra.lastError.code : undefined;
+      const message = explicitError?.message ?? lastErrorText ?? (typeof extra.error === "object" && extra.error ? extra.error.message : undefined) ?? extra.errorMessage ?? extra.attentionMessage ?? undefined;
+      const code = explicitError?.code ?? lastErrorCode ?? (typeof extra.error === "object" && extra.error ? extra.error.code : undefined);
+      // attentionReason=error 是权威失败，但公开接口可能不给错误原文；无原文时交引擎统一按临时失败分类，仍绝不冒充正常完成续跑。
+      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider }, turnId: latestTurnId, outcome: { kind: "failed", error: { ...(message ? { message } : {}), ...(code ? { code } : {}) } }, recovered: true });
+      return (await this.readGoal(agentId)) ?? goal;
+    }
+    if (isCancel) {
+      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider }, turnId: latestTurnId, outcome: { kind: "canceled", reason: "interrupted" }, recovered: true });
+      return (await this.readGoal(agentId)) ?? goal;
+    }
+    if (isFinished) {
+      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider }, turnId: latestTurnId, outcome: { kind: "completed" }, recovered: true });
+      return (await this.readGoal(agentId)) ?? goal;
+    }
+    return goal;
+  }
+
+  private async reconcilePendingDelivery(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot, now: number): Promise<void> {
+    const live = this.liveOf(snap);
+    const decision = decide({ doc: goal, live }, now, this.windowMs, this.cadence);
+    if (decision.state === "blocked" && decision.reason === "delivery_unknown") {
+      this.cancelTimers(agentId); this.confirmPending.delete(agentId);
+      if (!goal.obstruction) await this.patchGoal(agentId, (fresh, at) => fresh.paused === true || fresh.obstruction ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, obstruction: { reason: "delivery_unknown", since: at } }));
+      return;
+    }
+    if (decision.state !== "verifying") return;
+    if (decision.action === "continue") await this.deliverPending(agentId, goal.continuationIntent?.messageId);
+    else await this.schedulePendingWake(agentId, goal, now);
   }
 
   private parseContinuationIdentity(messageId: string, agentId: string): { action: "goal-relay" | "goal-continue"; ref: string } | null {
@@ -2356,7 +2603,6 @@ private pendingSends = new Map<string, string>();
     if (action !== "goal-relay" && action !== "goal-continue") return null;
     return { action, ref };
   }
-
   /** 权威只读查询：分页时间线 + 可选只读队列；任何异常/截断/空响应都是 unknown，绝不当作 absent 重发。 */
   private async lookupContinuationOutcome(agentId: string, messageId: string): Promise<"delivered" | "absent" | "unknown"> {
     const ref = this.api().agents.ref(agentId);
@@ -2373,7 +2619,9 @@ private pendingSends = new Map<string, string>();
         })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
         if (!page || !Array.isArray(page.entries)) return "unknown";
         if (page.entries.some(entry => matches(entry.item))) return "delivered";
-        if (!page.hasOlder || !page.startCursor) break;
+        if (page.hasOlder === true && !page.startCursor) return "unknown";
+        if (!page.hasOlder) break;
+        if (!page.startCursor) return "unknown";
         cursor = page.startCursor;
         if (pageNo === 19) return "unknown";
       }
@@ -2393,6 +2641,30 @@ private pendingSends = new Map<string, string>();
     return "absent";
   }
 
+  /**
+   * R57 第三轮裁决2：稳定窗只减少竞争，发送前在同一事务里再次读取宿主事实：
+   * 有进行中/排队回合、等待计数/后台工作非零，或最新 turnId 已不同于文档上一回合 → 放弃本次发送。
+   */
+  private async hostReadyForDelivery(agentId: string, goal: GoalDoc): Promise<{ ok: boolean; snap?: GoalAgentSnapshot }> {
+    let snap: GoalAgentSnapshot | null | undefined;
+    try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { return { ok: false }; }
+    if (!snap || this.isArchivedSnapshot(snap)) return { ok: false };
+    if (snap.status !== "idle" && snap.status !== "closed" && snap.status !== "error") return { ok: false };
+    if (snap.nextTurnPending === true) return { ok: false };
+    const live = this.liveOf(snap);
+    if ((live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || (live.backgroundWork?.count ?? 0) > 0 || hasWaitingWork(goal, live)) return { ok: false };
+    let latestTurnId: string | null = null;
+    try {
+      const page = await this.withTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 2, wholeTurns: true })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      if (page?.hasOlder === true && !page.startCursor) return { ok: false };
+      for (const entry of [...(page?.entries ?? [])].reverse()) {
+        if (typeof entry.turnId === "string" && entry.turnId.length > 0 && entry.item?.type === "user_message") { latestTurnId = entry.turnId; break; }
+      }
+    } catch { return { ok: false }; }
+    if (latestTurnId !== null && goal.lastTurn?.turnId && latestTurnId !== goal.lastTurn.turnId) return { ok: false };
+    return { ok: true, snap };
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
     if (this.guardUnobserve !== null) { const stop = this.guardUnobserve; this.guardUnobserve = null; stop(); }
@@ -2401,6 +2673,10 @@ private pendingSends = new Map<string, string>();
     this.timers.clear();
     this.closedWait.clear();
     this.retryWake.clear();
+    if (this.waitPollTimer !== null) { this.clock.clearTimer(this.waitPollTimer); this.waitPollTimer = null; }
+    this.waitPollDue.clear(); this.waitPollLevel.clear();
+    for (const handle of this.localReleaseWait.values()) this.clock.clearTimer(handle);
+    this.localReleaseWait.clear(); this.localReleaseReady.clear();
     this.confirmPending.clear();
     this.pendingSends.clear();
     this.switchGuard?.dispose();

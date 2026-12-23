@@ -201,14 +201,15 @@ test("离线回查：无目标文档且最后 /goal X 无完成标记 → 启动
   assert.equal(goal.triggerMessageId, undefined);
   assert.equal(goal.active, true);
   assert.equal(goal.revision, 1);
-  // 派单 143-B：离线补建的目标没有任何宿主 agent.turn.after 事实 → 不靠 idle 推断上一回合正常结束，不自动续跑。
-  assert.equal(f.sends.length, 0, "上一回合结果无法确认时不自动续跑（不确定就不动）");
-  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: null, outcome: { kind: "completed" } });
-  await flush();
-  assert.equal(f.sends.length, 1, "宿主报告上一回合正常结束后按正常流程续跑");
-  assert.ok(f.sends[0]!.text.includes("离线期间设置的目标"));
-  // turnId 为空时续跑 ref 定长 r{revision}-c{序号}（不带哈希段）。
-  assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1:n\d+$/);
+// R57 第三轮 B：插件不在场时结束的回合由公开时间线末尾回合补判（t1 有正常 assistant 终态）→ 走同一处理并续跑一次。
+assert.equal(f.sends.length, 1, "启动补建后从官方时间线权威完成事实恢复并续跑一次");
+assert.equal(goal.lastTurn?.turnId, "t1");
+assert.equal(goal.lastTurn?.recovered, true);
+// 迟到的真实 turn.after 同 turnId 幂等，不再多续跑。
+await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+await flush();
+assert.equal(f.sends.length, 1, "迟到的 turn.after 同 turnId 不重复推进");
+assert.ok(f.sends[0]!.text.includes("离线期间设置的目标"));
 });
 
 test("离线回查：open.before resume 异步补建不 await 写入，补建本身不自动接力（无 completed 事实）；宿主补报正常结束后续跑；refresh 不回查", async () => {
@@ -221,13 +222,14 @@ test("离线回查：open.before resume 异步补建不 await 写入，补建本
   await flush();
   assert.ok(f.goal("a"), "异步回查补建目标");
   assert.equal(f.goal("a")!.text, "重开时要找回的目标");
-  assert.equal(f.sends.length, 0, "短延迟未到不发送");
-  f.clock.advance(1500);
-  await flush();
-  assert.equal(f.sends.length, 0, "补建后没有上一回合宿主结果事实：延迟到点也不自动续跑");
-  await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: null, outcome: { kind: "completed" } });
-  await flush();
-  assert.equal(f.sends.length, 1, "宿主报告正常结束后续跑恢复");
+assert.equal(f.sends.length, 0, "刚补建短延迟未到不发送");
+f.clock.advance(1500);
+await flush();
+assert.equal(f.sends.length, 1, "R57 第三轮 B：已补建的目标从时间线末尾正常完成恢复，自动续跑一次");
+assert.equal(f.goal("a")!.lastTurn?.recovered, true);
+await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+await flush();
+assert.equal(f.sends.length, 1, "迟到的同 turnId turn.after 幂等，不重复续跑");
   assert.ok(f.sends[0]!.text.includes("重开时要找回的目标"));
 
   // reason refresh 不属于设计指定的 resume/create 触发源。

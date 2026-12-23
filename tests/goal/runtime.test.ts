@@ -194,21 +194,21 @@ test("decide 10 续跑：仅上一回合 completed 且以上都不命中才 acti
   assert.equal(r.action, "continue");
   assert.equal(r.text, "即将继续");
   assert.equal(r.reason, null);
-  // 已发出续跑意图：确认窗口内只等待不重发，窗口到期只转受阻 relay_missed。
+  // 已发出续跑意图：确认窗口内只等待不重发；窗口到期无权威结果 → 状态未知、点继续，不再冒充 relay_missed 自动重试。
   const sent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 1000, sentAt: NOW - 1000 } }), live());
   assert.equal(sent.state, "resuming");
   assert.equal(sent.action, "none");
   assert.equal(sent.recheckAt, NOW - 1000 + DEFAULT_RESUME_WINDOW_MS);
   const expired = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 40_000, sentAt: NOW - 40_000 } }), live());
-  assert.equal(expired.state, "blocked");
-  assert.equal(expired.reason, "relay_missed");
+  assert.equal(expired.state, "unknown");
+  assert.equal(expired.reason, null);
+  assert.equal(expired.cause, "turn_unknown");
   assert.equal(expired.action, "none");
-  // R57-04：意图已写入但未落定发送结果（崩溃窗口）→ 核对中，保留原意图，不冒充失败。
+  // 旧版无待发正文的散落意图无法安全重发：保持旧 send_failed；新版完整待发记录另有 R57 第三轮测试。
   const unsent = d(doc({ lastTurn: completed("t1"), continuationIntent: { key: "t1", turnId: "t1", at: NOW - 10 } }), live());
-  assert.equal(unsent.state, "verifying");
-  assert.equal(unsent.reason, null);
+  assert.equal(unsent.state, "blocked");
+  assert.equal(unsent.reason, "send_failed");
   assert.equal(unsent.action, "none");
-  assert.equal(unsent.text, "核对中");
   // 幂等键已记录但没有待确认意图 → 不重发。
   const done = d(doc({ lastTurn: completed("t1"), continuedTurnIds: ["t1"] }), live());
   assert.equal(done.state, "unknown");
@@ -272,12 +272,12 @@ test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论�
   const legacyWaiting = legacy(loop({ state: "waiting", lastTurnId: "t7" }));
   assert.equal(d(legacyWaiting, live()).action, "continue");
   assert.equal(d(legacyWaiting, live({ waitingOn: 1 })).state, "waiting");
-  // 旧 resuming：确认窗口内不重发，超窗转受阻 relay_missed。
+  // 旧 resuming：确认窗口内不重发，超窗无权威结果 → 状态未知、点继续。
   const legacyResuming = legacy(loop({ state: "resuming", since: NOW - 1000, lastTurnId: "t8" }));
   const r = d(legacyResuming, live());
   assert.equal(r.state, "resuming");
   assert.equal(r.action, "none");
-  assert.equal(d(legacy(loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" })), live()).state, "blocked");
+  assert.equal(d(legacy(loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" })), live()).state, "unknown");
   // R57-07：旧 count=30/max=30 的 running 文档没有真实 lastTurn，不凭旧上限停止也不自动续跑。
   const bug = legacy(loop({ state: "running", reason: null, lastTurnId: "t30" }), { continuationCount: 30, maxContinuations: 30 });
   const br = d(bug, live());

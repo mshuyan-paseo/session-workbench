@@ -539,7 +539,7 @@ test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §
 // 返工 1 §1/§2：时间窗口自动重评估 / 外部 store 响应式
 // ---------------------------------------------------------------------------
 
-test("返工1 §1（143-B/R57）：旧 loop.resuming 续跑确认窗口到期自动重渲染，从紧凑「续跑中」转为受阻·续跑未生效", async () => {
+test("返工1 §1（143-B/R57第三轮）：旧 loop.resuming 续跑确认窗口到期自动重渲染，从紧凑「续跑中」转为状态未知·点继续（不再冒充 relay_missed 自动重试）", async () => {
   vi.useFakeTimers();
   try {
     const Component = pillComponent("session-goal");
@@ -552,9 +552,9 @@ test("返工1 §1（143-B/R57）：旧 loop.resuming 续跑确认窗口到期自
     // 窗口到期前：快照/metadata 不变，仍即将继续。
     await act(async () => { vi.advanceTimersByTime(29_000); });
     expect(label()).toContain("续跑中");
-    // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 受阻·续跑未生效（不重发）。
+    // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 状态未知、点继续（不重发）。
     await act(async () => { vi.advanceTimersByTime(1_000); });
-    expect(label()).toContain("受阻 · 续跑未生效");
+    expect(label()).toContain("状态未知，点继续");
     expect(label()).not.toContain("续跑中");
     await unmountStructure(renderer);
   } finally {

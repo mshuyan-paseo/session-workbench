@@ -82,8 +82,8 @@ test("154-B 唯一入口迁移：全部旧版状态×原因换算为新字段、
       assert.equal(inside.action, "none");
       assert.equal(inside.recheckAt, raw.loop.since + 30_000);
       const expired = decide({ doc: parsed, live: live() }, raw.loop.since + 40_000);
-      assert.equal(expired.state, "blocked", `${sample.id}: 超窗转 relay_missed 不重发`);
-      assert.equal(expired.reason, "relay_missed");
+      assert.equal(expired.state, "unknown", `${sample.id}: 超窗无权威结果转状态未知不重发`);
+      assert.equal(expired.cause, "turn_unknown");
       assert.equal(expired.action, "none");
     } else if (state === "stalled") {
       assert.equal(parsed.lastTurn, undefined, `${sample.id}: stalled 无可靠上一回合结果不造 completed`);
@@ -270,10 +270,9 @@ test("R57-07 旧 running 次数用尽不再停/旧 waiting/旧 resuming 引擎�
       assert.equal(f.decide().action, "none");
       assert.equal(f.sends.length, 0, "旧 resuming 窗口内不重发");
       f.clock.advance(30_000); await flush();
-      assert.equal(f.decide().state, "waiting_retry", "R57：旧 resuming 超窗仍不重发原意图，转为临时失败等待下一计划");
-      assert.equal(f.decide().reason, "relay_missed");
-      assert.equal(f.parsed()?.obstruction?.reason, "relay_missed");
-      assert.equal(f.parsed()?.retryPlan?.reason, "relay_missed");
+      assert.equal(f.decide().state, "unknown", "R57 第三轮：旧 resuming 超窗不重发，公开事实无法判完成/失败 → 状态未知、点继续");
+      assert.equal(f.decide().cause, "turn_unknown");
+      assert.equal(f.parsed()?.retryPlan, undefined);
       assert.equal(f.sends.length, 0, "旧 resuming 超窗不重发");
       assert.equal("loop" in (f.agent.metadata[GOAL_METADATA_KEY] as Record<string, any>), false);
     } finally { await f.cleanup(); }

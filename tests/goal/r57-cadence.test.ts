@@ -11,7 +11,7 @@ import {
   formatLocalRetryTime, zonedWallTimeToEpoch,
 } from "../../shared/goal/cadence.ts";
 import { goalDocSchema, newGoalDoc, GOAL_METADATA_KEY, type GoalDoc, type GoalFailureStreak } from "../../shared/goal/contracts.ts";
-import { decide, GOAL_STOP_REASON_LABEL, GOAL_STOP_REASON_HINT, GOAL_DECISION_LABEL } from "../../shared/goal/runtime.ts";
+import { decide, goalDeliveryNextAt, GOAL_RETRY_PLAN_STALE_GRACE_MS, GOAL_STOP_REASON_LABEL, GOAL_STOP_REASON_HINT, GOAL_DECISION_LABEL } from "../../shared/goal/runtime.ts";
 import { buildGoalContinuationMessage, buildGoalModePrompt } from "../../shared/goal/prompt.ts";
 import { classifyTurnFailure, clearExecutionFacts } from "../../server/goal/engine.ts";
 
@@ -461,4 +461,37 @@ test("R57第三轮 R1 分诊表：限流含 token/maximum 不判死、API_KEY_IN
   assert.equal(classifyGoalFailure("Invalid API key", "invalid_api_key", "quota_wait").kind, "unrecoverable");
   assert.equal(classifyGoalFailure("Insufficient Balance", "RATE_LIMIT").kind, "quota");
   assert.equal(classifyGoalFailure("Rate limit reached: exceeds maximum tokens per minute", "RATE_LIMIT").kind, "transient");
+});
+
+test("R57第三轮 A 待发退避与超期：2/5/10/30/30 秒；满10分钟 delivery_unknown 不再自动发送", () => {
+  const now = Date.parse("2026-01-15T00:00:00Z");
+  const base={key:"k",turnId:"t",at:now-240_000,messageId:"session-workbench:goal-continue:a:r1:n",text:"完整正文",action:"goal-continue" as const};
+  for (const [attempts, delay] of [[0,0],[1,2000],[2,5000],[3,10000],[4,30000],[5,30000],[6,30000]] as const) {
+    const lastAttemptAt=now-delay;
+    const intent={...base,attempts,lastAttemptAt};
+    assert.equal(goalDeliveryNextAt(intent),lastAttemptAt+(delay===0?0:delay),`attempts ${attempts}`);
+  }
+  const pending={...base,at:now,attempts:1,lastAttemptAt:now};
+  const early=decide({doc:{...newGoalDoc("a","g",now),continuationIntent:pending},live:{status:"error"}},now+1000);
+  assert.equal(early.state,"verifying"); assert.equal(early.action,"none"); assert.equal(early.recheckAt,now+2000);
+  const due=decide({doc:{...newGoalDoc("a","g",now),continuationIntent:pending},live:{status:"error"}},now+2000);
+  assert.equal(due.state,"verifying"); assert.equal(due.action,"continue");
+  const unknown=decide({doc:{...newGoalDoc("a","g",now),continuationIntent:{...pending,at:now-10*60_000}},live:{status:"closed"}},now);
+  assert.equal(unknown.state,"blocked"); assert.equal(unknown.reason,"delivery_unknown"); assert.equal(unknown.text,"未确认是否已发送"); assert.equal(unknown.action,"none");
+});
+
+test("R57第三轮 E 两端共享边界：孤儿retryPlan超过一小时宽限转unknown点继续；旧running@max由统一解析不落停不停", () => {
+  const now=Date.parse("2026-01-15T00:00:00Z");
+  const base=newGoalDoc("a","g",now-2*60*60_000);
+  const plan={id:"transient:network_timeout:1:n",at:now-2*60*60_000,reason:"network_timeout" as const,failures:1,firstFailureAt:now-2*60*60_000,mode:"transient" as const};
+  const doc={...base,obstruction:{reason:"network_timeout" as const,since:now-2*60*60_000},retryPlan:plan};
+  assert.equal(GOAL_RETRY_PLAN_STALE_GRACE_MS,60*60_000);
+  const boundary=decide({doc, live:{status:"idle"}},plan.at+GOAL_RETRY_PLAN_STALE_GRACE_MS);
+  assert.equal(boundary.state,"resuming","宽限含边界仍由到期计划接管续跑");
+  assert.equal(boundary.action,"continue");
+  const stale=decide({doc, live:{status:"idle"}},plan.at+GOAL_RETRY_PLAN_STALE_GRACE_MS+1);
+  assert.equal(stale.state,"unknown");
+  assert.equal(stale.cause,"turn_unknown");
+  assert.equal(stale.action,"none");
+  assert.ok(stale.text!.includes("点继续"));
 });

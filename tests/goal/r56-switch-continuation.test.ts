@@ -218,12 +218,11 @@ test("R56 等待子会话时切换：切换落定不发送；子会话结束后�
   } finally { await f.cleanup(); }
 });
 
-test("R56 切换解除故障类受阻（额度/网络/Provider报错/发送失败/未送达）：空闲后接力一次并计数", async () => {
+test("R56 切换解除故障类受阻（额度/网络/Provider报错/未送达）：空闲后接力一次并计数（发送失败已由R57第三轮持久待发协议接管，不再冒充受阻）", async () => {
   const cases: Array<{ name: string; prep: (f: F) => Promise<void>; via: "provider" | "model" }> = [
     { name: "额度受阻后切 Provider", via: "provider", prep: async f => { await f.turnAfter("t1", { kind: "failed", error: { message: "insufficient quota", code: "insufficient_quota" } }); } },
     { name: "网络超时受阻后切模型", via: "model", prep: async f => { await f.turnAfter("t1", { kind: "failed", error: { message: "request timed out", code: "ETIMEDOUT" } }); } },
     { name: "Provider 报错受阻后切 Provider", via: "provider", prep: async f => { await f.turnAfter("t1", { kind: "failed", error: { message: "provider returned 500" } }); } },
-    { name: "发送失败受阻后切模型", via: "model", prep: async f => { f.setSendFailure(new Error("send down")); await f.turnAfter("t1", { kind: "completed" }, { text: "用户回合正常完成" }); assert.equal(f.goal().obstruction?.reason, "send_failed"); f.setSendFailure(null); } },
   ];
   for (const c of cases) {
     const f = setup();

@@ -382,13 +382,12 @@ test("R55 自主续跑触发的 session_goal_update 不清零、不恢复停止�
   } finally { await f.cleanup(); }
 });
 
-test("派单143-B 错误分类（R57改）：网络/Provider报错/进程退出/额度/发送失败均落事实并等待重试；error 无资格仅现场只读受阻；不可恢复直接停", async () => {
+test("派单143-B 错误分类（R57改）：网络/Provider报错/进程退出/额度均落事实并等待重试；error 无资格仅现场只读受阻；不可恢复直接停（发送失败由R57第三轮持久待发协议另行测试）", async () => {
   const cases: Array<{ name: string; run: (f: F) => Promise<void>; reason: string; suffix?: string; persisted?: boolean }> = [
     { name: "网络超时", reason: "network_timeout", suffix: " 重试", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "request timed out", code: "ETIMEDOUT" } } }); await flush(); } },
     { name: "Provider 报错", reason: "turn_failed", suffix: " 重试", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "provider returned 500 internal error" } } }); await flush(); } },
     { name: "进程退出", reason: "process_exit", suffix: " 重试", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "ACP agent exited unexpectedly (code 1)" } } }); await flush(); } },
     { name: "额度耗尽", reason: "quota_wait", suffix: " 自动继续", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "insufficient quota for model", code: "insufficient_quota" } } }); await flush(); } },
-    { name: "发送失败", reason: "send_failed", suffix: " 重试", run: async f => { f.sendFailures.add("a"); await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } }); await flush(); } },
     { name: "会话报错", reason: "agent_error", persisted: false, run: async f => { f.agent().status = "error"; await f.restart(); await flush(); } },
     { name: "不可恢复", reason: "unrecoverable", run: async f => { await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "t1", outcome: { kind: "failed", error: { message: "Invalid API key · Please run /login", code: "invalid_api_key" } } }); await flush(); } },
   ];
@@ -522,16 +521,17 @@ test("派单143-B/R57-04 幂等与重启：每个正常结束回合最多续跑�
     await flush();
     assert.equal(f.sends.length, 1, "重启后不重发已发出的续跑");
     assert.equal(f.decision().state, "resuming");
-    // 确认窗口超时只转受阻，不重发。
+  // R57 第三轮 B：确认窗口超时且无权威回合结果 → 状态未知、点继续；不冒充 relay_missed 自动重试也不重发。
     f.clock.advance(30_000 + 100);
     await flush();
     assert.equal(f.sends.length, 1);
-    assert.equal(f.goal().obstruction?.reason, "relay_missed");
-    assert.equal(f.decision().state, "waiting_retry");
-    assert.equal(f.goal().retryPlan?.reason, "relay_missed");
+  assert.equal(f.goal().obstruction, undefined);
+  assert.equal(f.decision().state, "unknown");
+  assert.equal(f.decision().cause, "turn_unknown");
+  assert.equal(f.goal().retryPlan, undefined);
     await f.cleanup();
   } catch (e) { await f.cleanup(); throw e; }
-  // 发送前写入意图后崩溃（sentAt 未落定）：R57-04 进入核对中，保留原意图；稳定空闲满窗确认不存在才同编号重发。
+// 旧版 d472 遗留意图没有待发正文：R57 第三轮不重拼、不发送，按旧 send_failed 受阻提示人工继续（新版完整待发记录见 reconcile 测试）。
   const g = setup();
   try {
     await g.engine.control({ agentId: "a", action: "set", text: "崩溃窗口目标" });
@@ -542,12 +542,11 @@ test("派单143-B/R57-04 幂等与重启：每个正常结束回合最多续跑�
     g.agent().metadata[GOAL_METADATA_KEY] = doc;
     await g.restart();
     await flush();
-  assert.equal(g.sends.length, 0, "发送结果未落定：不换编号、不立即重发");
-  assert.equal(g.goal().obstruction, undefined);
-  assert.equal(g.decision().state, "verifying");
-  assert.equal(g.decision().text, "核对中");
-  assert.equal(g.goal().retryPlan, undefined);
-  assert.equal(g.goal().continuationIntent?.key, "u0");
+  assert.equal(g.sends.length, 0, "旧版无正文意图：不重拼、不重发");
+  assert.equal(g.goal().obstruction?.reason, "send_failed");
+  assert.equal(g.decision().state, "waiting_retry");
+  assert.equal(g.goal().retryPlan?.reason, "send_failed");
+  assert.equal(g.goal().continuationIntent, undefined, "旧版无正文意图由既有失败处理消费；新版待发记录永不丢失正文");
   } finally { await g.cleanup(); }
 });
 
@@ -735,7 +734,7 @@ test("R57-E1 临时失败按 1/2/5/10/30 分钟(注入缩短)自动重试，之�
   } finally { await f.cleanup(); }
 });
 
-test("R57-E2 成功清零失败串：计划到期续跑后自动回合 completed 即清失败串/计划并立即续跑下一轮；发送失败按临时错误排计划", async () => {
+test("R57-E2 成功清零失败串：计划到期续跑后自动回合 completed 即清失败串/计划并立即续跑下一轮；R57第三轮发送失败保留同记录待发、2秒后重发成功", async () => {
   const f = setup({ cadence: TEST_CADENCE, random: () => 0 });
   try {
     await f.engine.control({ agentId: "a", action: "set", text: "R57 恢复后清零失败串" });
@@ -751,20 +750,25 @@ test("R57-E2 成功清零失败串：计划到期续跑后自动回合 completed
     assert.equal(f.goal().obstruction, undefined);
     assert.equal(f.sends.length, 2, "成功自动回合后立即正常续跑下一轮");
     assert.equal(f.goal().continuationCount, 2);
-    // 发送失败：作为临时错误 send_failed 排计划而非等用户。
+  // R57 第三轮 A：发送连接失败不再造 send_failed 重试计划，保留授权时落盘的完整待发记录；2秒后退避重发同一份。
     const beforeSendFail = f.sends.length;
     f.sendFailures.add("a");
     await autoTurn(f, "a2", { kind: "completed" }, { toolCall: true });
     const g = f.goal();
     assert.equal(f.sends.length, beforeSendFail, "send failed not appended");
-    assert.equal(g.obstruction?.reason, "send_failed");
-    assert.equal(g.retryPlan?.reason, "send_failed");
-    assert.equal(g.retryPlan?.failures, 1, "上一回合成功已清失败串，发送失败重新从1计");
-    assert.equal(g.continuationCount, 2, "发送失败不消耗次数");
-    f.sendFailures.delete("a");
-    f.clock.advance(g.retryPlan!.at - f.clock.now()); await flush();
-    assert.equal(f.sends.length, beforeSendFail + 1, "发送恢复后按计划重试成功");
-    assert.equal(f.goal().continuationCount, 3);
+  assert.equal(g.obstruction, undefined);
+  assert.equal(g.retryPlan, undefined);
+  assert.equal(g.continuationIntent?.attempts, 1);
+  assert.equal(g.continuationIntent?.sentAt, undefined);
+  assert.ok(g.continuationIntent?.text && g.continuationIntent.action === "goal-continue");
+  const originalText = g.continuationIntent.text;
+  assert.equal(g.continuationCount, 2, "发送失败不消耗次数");
+  f.sendFailures.delete("a");
+  f.clock.advance(2000); await flush();
+  assert.equal(f.sends.length, beforeSendFail + 1, "发送恢复后2秒用同记录重发成功");
+  assert.equal(f.sends[f.sends.length - 1]!.text, originalText, "重发正文与授权落盘原文逐字一致");
+  assert.equal(f.goal().continuationCount, 3);
+  assert.equal(f.goal().continuationIntent?.text, undefined, "受理后清掉待发正文");
   } finally { await f.cleanup(); }
 });
 

@@ -318,7 +318,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
   );
 
   // 暂停/继续互斥主控按钮（派单 143-B 状态机）：任何停下/受阻/未知状态显示「继续」，运行/等待/即将继续显示「暂停」。
-  const showResume = !!runtime && ["paused", "blocked", "stopped", "unknown", "conversing"].includes(runtime.state);
+  const showResume = !!runtime && ["paused", "blocked", "stopped", "unknown", "conversing", "verifying"].includes(runtime.state);
   const statusColor = !runtime ? c.foregroundMuted
     : runtime.state === "blocked" || runtime.state === "stopped" || runtime.state === "conversing" ? c.statusDanger
     : runtime.state === "running" ? c.statusSuccess

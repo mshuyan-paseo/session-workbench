@@ -340,26 +340,32 @@ test("reconcile 旧文档兼容：native_loop_lost 阻碍在真实用户回合�
   assert.equal("loop" in f.goal("a")!, false);
 });
 
-test("reconcile sendGoal 失败（R57改）：按临时错误 send_failed 排计划、零耗次；发送恢复后到点自动重试一条", async () => {
+test("R57第三轮 reconcile sendGoal 连接失败：保留含完整正文的待发记录、零耗次；2秒后用同一份记录重发成功", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "发送失败目标" });
   f.sendFailures.set("a", new Error("宿主暂时不可用"));
   await f.turnAfter("a", "claude", "t1", { kind: "completed" });
   await flush();
-  assert.equal(f.goal("a")!.obstruction?.reason, "send_failed");
-  assert.equal(f.sends.length, 0);
+  assert.equal(f.goal("a")!.obstruction, undefined);
+  assert.equal(f.sends.length, 0, "第一次投递失败，宿主未受理");
   assert.equal(f.goal("a")!.continuationCount, 0, "发送失败不消耗次数");
-  assert.equal(f.goal("a")!.retryPlan?.reason, "send_failed");
-  assert.equal(f.goal("a")!.retryPlan?.mode, "transient");
+  assert.equal(f.goal("a")!.retryPlan, undefined);
+  const pending = f.goal("a")!.continuationIntent!;
+  assert.equal(pending.sentAt, undefined);
+  assert.equal(pending.attempts, 1);
+  assert.ok(pending.text && pending.action === "goal-continue");
+  const originalBody = pending.text;
   f.sendFailures.delete("a");
-  const plan = f.goal("a")!.retryPlan!;
-  f.clock.advance(plan.at - f.clock.now()); await flush();
-  assert.equal(f.sends.length, 1, "R57 发送恢复后到点自动重试成功一次");
+  f.clock.advance(2000); await flush();
+  assert.equal(f.sends.length, 1, "2秒后用同一待发记录重发成功一次");
+  assert.equal(f.sends[0]!.text, originalBody, "重发正文与授权落盘原文逐字一致");
   assert.equal(f.goal("a")!.continuationCount, 1);
+  assert.equal(f.goal("a")!.continuationIntent?.sentAt !== undefined, true);
+  assert.equal(f.goal("a")!.continuationIntent?.text, undefined, "受理后清掉待发正文");
 });
 
-test("reconcile 确认窗口内无回合开始（R57改）：转 relay_missed 临时错误并排下一计划；同失败回合可按新计划重试一次", async () => {
+test("R57第三轮 确认窗口内无权威回合结果：不冒充 relay_missed 自动重试，转状态未知、点继续；原编号不重发", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "接力目标" });
@@ -371,18 +377,13 @@ test("reconcile 确认窗口内无回合开始（R57改）：转 relay_missed �
   assert.equal(runtimeOf(f, "a").action, "none", "已发出意图窗口内不重复发送");
   f.clock.advance(30_000);
   await flush();
-  assert.equal(f.goal("a")!.obstruction?.reason, "relay_missed");
-  assert.equal(f.goal("a")!.retryPlan?.reason, "relay_missed");
-  assert.equal(f.goal("a")!.retryPlan?.mode, "transient");
-  assert.equal(runtimeOf(f, "a").state, "waiting_retry");
-  assert.equal(runtimeOf(f, "a").reason, "relay_missed");
-  const plan = f.goal("a")!.retryPlan!;
-  assert.ok(plan.id.includes("relay_missed"));
-  f.clock.advance(plan.at - f.clock.now() - 1); await flush();
-  assert.equal(f.sends.length, 1, "原确认窗内不重发");
-  f.clock.advance(1); await flush();
-  assert.equal(f.sends.length, 2, "到新计划点按新计划标识重试恰好一次");
-  assert.equal(f.goal("a")!.continuationCount, 2);
+  assert.equal(f.goal("a")!.retryPlan, undefined);
+  assert.equal(runtimeOf(f, "a").state, "unknown");
+  assert.equal(runtimeOf(f, "a").cause, "turn_unknown");
+  assert.ok(runtimeOf(f, "a").text.includes("点继续"));
+  f.clock.advance(65_000); await flush();
+  assert.equal(f.sends.length, 1, "无权威结果不自动换号重发");
+  assert.equal(f.goal("a")!.continuationCount, 1);
 });
 
 test("reconcile 会话 error/closed（147-S 契约更新为150）：实时状态绝不落盘成阻碍，error 无资格现场显示受阻，closed 同 idle", async () => {
@@ -446,4 +447,122 @@ test("reconcile 真实用户回合正常结束：清除受阻与计数，重新�
   assert.equal(f.goal("a")!.obstruction, undefined);
   assert.equal(f.sends.length, 1, "错误后用户回合正常结束恢复续跑一次");
   assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
+});
+
+
+test("R57第三轮 A 待发退避真实引擎：连接持续失败按2/5/10/30/30秒重发同一记录，从不改正文/编号/计数", async () => {
+  const f = setup();
+  try {
+    f.seed("a");
+    await f.engine.control({ agentId: "a", action: "set", text: "连接持续失败退避目标" });
+    f.sendFailures.set("a", new Error("connect ECONNREFUSED 127.0.0.1:65000"));
+    await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+    await flush();
+    let g = f.goal("a")!;
+    const id = g.continuationIntent!.messageId!;
+    const body = g.continuationIntent!.text!;
+    assert.equal(g.continuationIntent!.attempts, 1);
+    assert.equal(g.continuationCount, 0);
+    for (const [index, delay] of [2000, 5000, 10000, 30000, 30000].entries()) {
+      f.clock.advance(delay - 1); await flush(10);
+      assert.equal(f.goal("a")!.continuationIntent!.attempts, index + 1, `退避${delay}ms未到不重发`);
+      f.clock.advance(1); await flush();
+      g = f.goal("a")!;
+      assert.equal(g.continuationIntent!.attempts, index + 2, `到点第${index + 2}次尝试`);
+      assert.equal(g.continuationIntent!.messageId, id, "始终同一 messageId");
+      assert.equal(g.continuationIntent!.text, body, "始终同一份授权正文");
+    }
+    assert.equal(g.continuationCount, 0);
+    assert.equal(g.retryPlan, undefined);
+    assert.equal(g.obstruction, undefined);
+    assert.equal(f.sends.length, 0, "宿主未受理零成功发送");
+  } finally { await f.engine.dispose(); }
+});
+
+test("R57第三轮 A outcome_unknown：只查时间线；absent 时2秒后用同编号原正文重发，成功后计一次并清正文", async () => {
+  const f = setup();
+  try {
+    f.seed("a");
+    await f.engine.control({ agentId: "a", action: "set", text: "未知结果同记录重发目标" });
+    f.sendFailures.set("a", new Error("agent_request_outcome_unknown"));
+    await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+    await flush();
+    let g = f.goal("a")!;
+    const id = g.continuationIntent!.messageId!;
+    const body = g.continuationIntent!.text!;
+    assert.equal(g.continuationIntent!.attempts, 1);
+    assert.equal(g.continuationIntent!.sentAt, undefined);
+    assert.equal(f.sends.length, 0, "outcome_unknown 不记成功");
+    f.sendFailures.delete("a");
+    f.clock.advance(1999); await flush(10);
+    assert.equal(f.sends.length, 0, "2秒退避内不重发");
+    f.clock.advance(10); await flush();
+    g = f.goal("a")!;
+    assert.equal(f.sends.length, 1, "2秒后同记录重发一次");
+    assert.equal(f.sends[0]!.messageId, id);
+    assert.equal(f.sends[0]!.text, body);
+    assert.equal(g.continuationIntent!.sentAt !== undefined, true);
+    assert.equal(g.continuationIntent!.text, undefined);
+    assert.equal(g.continuationCount, 1);
+  } finally { await f.engine.dispose(); }
+});
+
+test("R57第三轮 A key_conflict：标记lookupOnly后绝不再调用send；按2/5秒退避只查时间线，10分钟转delivery_unknown人工继续", async () => {
+  const f = setup();
+  try {
+    f.seed("a");
+    await f.engine.control({ agentId: "a", action: "set", text: "宿主已有同编号异正文冲突目标" });
+    const apiAny = f.api as any;
+    const originalRef = apiAny.agents.ref.bind(apiAny.agents);
+    let attempts = 0;
+    apiAny.agents.ref = (agentId: string) => {
+      const ref = originalRef(agentId);
+      if (agentId === "a") {
+        const originalSend = ref.send.bind(ref);
+        ref.send = async (text: string, options: any) => {
+          attempts += 1;
+          if (attempts === 1) {
+            f.receipts.set(options.messageId, "宿主已经持久化的另一份正文");
+            throw new Error("agent_request_key_conflict");
+          }
+          return originalSend(text, options);
+        };
+      }
+      return ref;
+    };
+    await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+    await flush();
+    let g = f.goal("a")!;
+    assert.equal(attempts, 1);
+    assert.equal(g.continuationIntent!.lookupOnly, true);
+    assert.equal(g.obstruction, undefined, "冲突未决不冒充失败");
+    assert.equal(runtimeOf(f, "a").state, "verifying");
+    f.clock.advance(1999); await flush(10);
+    assert.equal(g.continuationIntent!.attempts, 1, "首次冲突后2秒内不查不重发");
+    f.clock.advance(1); await flush();
+    g = f.goal("a")!;
+    assert.equal(g.continuationIntent!.attempts, 2, "第一次lookup按2秒退避");
+    assert.equal(attempts, 1, "key_conflict后绝不再次调用send");
+    f.clock.advance(4999); await flush(10);
+    assert.equal(f.goal("a")!.continuationIntent!.attempts, 2);
+    f.clock.advance(10); await flush();
+    g = f.goal("a")!;
+    assert.equal(g.continuationIntent!.attempts, 3, "继续核对按5秒退避");
+    assert.equal(attempts, 1);
+    assert.equal(f.sends.length, 0);
+    // 满10分钟仍无法确认：停在受阻 delivery_unknown，零自动发送，等待人工继续。
+    for (let i = 0; i < 80; i++) { f.clock.advance(10_000); await flush(4); }
+    g = f.goal("a")!;
+    assert.equal(attempts, 1, "全程只发生过最初一次send，从未重发冲突记录");
+    assert.equal(f.sends.length, 0);
+    assert.equal(g.obstruction?.reason, "delivery_unknown");
+    assert.equal(runtimeOf(f, "a").state, "blocked");
+    assert.equal(runtimeOf(f, "a").reason, "delivery_unknown");
+    assert.equal(runtimeOf(f, "a").text, "未确认是否已发送");
+    const p = f.clock.pending();
+    f.clock.advance(3600_000); await flush(20);
+    assert.equal(attempts, 1);
+    assert.equal(f.sends.length, 0, "满10分钟后停止一切自动重试");
+    assert.ok(p >= 0);
+  } finally { await f.engine.dispose(); }
 });
