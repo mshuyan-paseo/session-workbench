@@ -60,7 +60,7 @@ test("T5: d472 带 messageId 无正文的待发记录在解析/判定入口统�
   assert.equal(decision.action, "none");
 });
 
-test("T6: 系统回拨后未来 lastAttemptAt/at 以当前时间为起点收敛，不把退避或10分钟出口整体后移", () => {
+test("T6: 系统回拨后未来 lastAttemptAt/at 以当前时间为起点收敛并持久生效，不无限后移重试与10分钟出口", async () => {
   const now = BASE - 3_600_000; // clock rolled back one hour
   const pending = { key: "t", turnId: "t", at: BASE, messageId: "m", text: "body", action: "goal-continue" as const, attempts: 1, lastAttemptAt: BASE };
   assert.ok(goalDeliveryNextAt(pending, now) <= now + 2000, "第一次失败退避应从现在起2秒，而非未来戳+2秒");
@@ -68,11 +68,26 @@ test("T6: 系统回拨后未来 lastAttemptAt/at 以当前时间为起点收敛�
   const fresh = decide({ doc, live: { status: "idle" } }, now);
   assert.equal(fresh.state, "verifying");
   assert.equal(fresh.recheckAt, now + 2000, "回拨后的下一次重试应从现在起2秒，而非未来戳+2秒");
-  const due = decide({ doc, live: { status: "idle" } }, now + 2001);
-  assert.equal(due.action, "continue", "从现在起经过真实退避时长必须可重试");
-  const old = decide({ doc, live: { status: "idle" } }, now + 10 * 60_000 + 1);
-  assert.equal(old.state, "blocked", "经过真实10分钟后必须能进入 delivery_unknown");
-  assert.equal(old.reason, "delivery_unknown");
+  const host = new R57FakeHost({ start: now });
+  const oldId = "session-workbench:goal-continue:p:r1-c1-1234abcd:rollback";
+  host.addAgent("p", { metadata: { [GOAL_METADATA_KEY]: { ...doc, continuationIntent: { ...pending, messageId: oldId } } } });
+  const engine = createEngine(host);
+  try {
+    await engine.startupScan();
+    await settle();
+    const firstAt = host.clock.pendingAt();
+    assert.ok(firstAt.length >= 1 && firstAt.some(at => at <= now + 2000), "回拨后首个重试唤醒必须从现在起不超过2秒");
+    await host.clock.advance(5000, 100);
+    await settle(100);
+    assert.ok(host.sendCalls.some(call => call.messageId === oldId), "退避2秒后必须真实重试原编号，不能每轮把未来戳重新垫到当前之后");
+    // Advance across real elapsed time; the written confirmation deadline must also be
+    // measured from clamped current time, not the future persisted authorization stamp.
+    await host.clock.advance(10 * 60_000, 5000);
+    await settle(120);
+    const decision = decide({ doc: host.goal("p"), live: { status: "idle" } }, host.clock.now());
+    assert.equal(decision.state, "blocked", "回拨不延后人工 delivery_unknown 出口");
+    assert.equal(decision.reason, "delivery_unknown");
+  } finally { await engine.dispose(); }
 });
 
 async function emitUpdate(engine: GoalEngine, host: R57FakeHost, agentId = "p"): Promise<void> {
@@ -138,6 +153,152 @@ test("T2: 无整轮 attention、只有部分 assistant 文本的已中止回合�
     assert.equal(host.sendCalls.length, 0, "部分文本不是整轮完成事实");
     assert.notEqual(host.goal("p")?.lastTurn?.outcome, "completed");
   } finally { await engine.dispose(); }
+});
+
+test("续派2: 最新回合只含 tool_call（子会话通知/定时任务/跨会话消息）也必须作为基线与补判依据，不限 user_message", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  host.setTimeline("p", [
+    { turnId: "t-baseline", seqStart: 1, item: { type: "user_message", text: "旧回合", messageId: "u-b", clientMessageId: "u-b" } },
+    { turnId: "t-baseline", seqStart: 2, item: { type: "assistant_message", text: "旧完成" } },
+  ]);
+  const engine = createEngine(host);
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "等待子会话通知后继续目标", notify: false });
+    // 子会话完成通知唤醒父代理：这一轮没有 user_message，时间线只有 tool_call。
+    host.pushEntries("p", [
+      { turnId: "t-child-wake", seqStart: 3, item: { type: "tool_call", name: "child_notification", status: "completed", callId: "c1" } },
+    ]);
+    host.agents.get("p")!.attentionReason = "finished";
+    await emitUpdate(engine, host);
+    assert.equal(host.goal("p")?.lastTurn?.turnId, "t-child-wake", "整轮 finished 的 tool_call-only 新回合必须被识别");
+    assert.equal(host.goal("p")?.lastTurn?.outcome, "completed");
+    assert.equal(host.sendCalls.filter(call => call.text.includes("【目标模式续跑")).length, 1, "补判后正常续跑一次");
+  } finally { await engine.dispose(); }
+});
+
+test("续派3: 升级前旧目标无 baselineAt —— 有 lastTurn 以它作基线；无 lastTurn 首次核对登记当前最新回合，绝不回填历史", async () => {
+  // Parse/migration half: recorded lastTurn is the historical baseline.
+  const raw = {
+    ...newGoalDoc("p", "旧版已运行目标", BASE - 60_000),
+    lastTurn: { turnId: "t-recorded", outcome: "completed", at: BASE - 10_000 },
+    continuedTurnIds: ["t-recorded"], lastContinuedTurnId: "t-recorded",
+  };
+  const parsed = goalDocSchema.parse(raw);
+  assert.equal(parsed.baselineTurnId, "t-recorded", "解析时为无 baseline 的旧目标补 lastTurn 基线 turnId");
+  assert.equal(parsed.baselineAt, BASE - 10_000, "基线时间取已记录 lastTurn.at，不得重置为当前");
+
+  // Runtime half: a legacy draft without any recorded turn registers the current latest
+  // turn as its starting baseline. That old/new-to-document turn is not backfilled.
+  const host = new R57FakeHost({ start: BASE });
+  const legacy = { ...newGoalDoc("p", "无 lastTurn 的旧目标", BASE - 60_000) };
+  delete (legacy as any).baselineAt; delete (legacy as any).baselineTurnId;
+  host.addAgent("p", { metadata: { [GOAL_METADATA_KEY]: legacy } });
+  host.setTimeline("p", [
+    { turnId: "t-before-first-seen", seqStart: 1, item: { type: "tool_call", name: "scheduled_wake", status: "completed", callId: "old" } },
+    { turnId: "t-before-first-seen", seqStart: 2, item: { type: "assistant_message", text: "在插件首次看见之前已经完成。" } },
+  ]);
+  host.agents.get("p")!.attentionReason = "finished";
+  const engine = createEngine(host);
+  try {
+    await engine.startupScan();
+    await settle();
+    assert.equal(host.sendCalls.length, 0, "首次见到且没有既有 lastTurn 的旧目标不得把当前历史当新完成自动续跑");
+    const migrated = host.goal("p");
+    assert.equal(migrated?.baselineTurnId, "t-before-first-seen", "首次核对登记当前最新回合为基线");
+    assert.equal(typeof migrated?.baselineAt, "number");
+  } finally { await engine.dispose(); }
+});
+
+test("续派1: 操作已开始但尚未落盘时（同步前缀已 bump gen/inflight）发送最终闸门必须放弃旧授权", async () => {
+  // Black-box schedule: pause control reaches its metadata write RPC; hold that write
+  // until after the completion hook's delivery decision has passed earlier awaits.
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const engine = createEngine(host);
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "暂停未落盘时不可发旧消息", notify: false });
+    host.pushEntries("p", [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: "完成", messageId: "u1", clientMessageId: "u1" } }]);
+    let pausePromise: Promise<unknown> | undefined;
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+    let gated = false;
+    host.api.agents.ref = ((original: any) => (agentId: string) => {
+      const handle = original(agentId);
+      return { ...handle, async setMetadata(patch: any) {
+        if (!gated && pausePromise && patch?.[GOAL_METADATA_KEY]?.paused === true) { gated = true; await writeGate; }
+        return handle.setMetadata(patch);
+      } };
+    })(host.api.agents.ref.bind(host.api.agents));
+    // Start a real delivery decision first, then launch pause while its async reads are outstanding.
+    const completing = engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" } });
+    // Yielding once lets onTurnAfter enter its own first host RPC; pause's synchronous
+    // prefix runs before its disk write reaches the held setMetadata boundary.
+    await Promise.resolve();
+    pausePromise = engine.control({ agentId: "p", action: "pause" }).catch(error => error);
+    await settle(40);
+    // Allow the held pause write to finish after the delivery decision has had every
+    // chance to observe the already-started operation.
+    releaseWrite();
+    await pausePromise;
+    await completing;
+    await settle(80);
+    await host.clock.advance(500, 50);
+    assert.equal(host.sendCalls.filter(call => call.text.includes("【目标模式续跑")).length, 0, "暂停已开始即使尚未写盘，旧授权也不可送达");
+    assert.equal(host.goal("p")?.paused, true);
+    assert.equal(host.goal("p")?.continuationCount ?? 0, 0);
+  } finally { await engine.dispose(); }
+});
+
+test("续派4/5: 排队后宿主跑起别的回合→撤回并回到未发；撤回查询异常→结果未知不计数不自动重发", async () => {
+  for (const withdrawFailure of [false, true]) {
+    const host = new R57FakeHost({ start: BASE });
+    host.addAgent("p");
+    const engine = createEngine(host);
+    host.hookSink = null;
+    try {
+      await engine.control({ agentId: "p", action: "set", text: "排队后不可混入其他回合", notify: false });
+      host.pushEntries("p", [{ turnId: "t-old", seqStart: 1, item: { type: "user_message", text: "旧请求", messageId: "u-old", clientMessageId: "u-old" } }]);
+      let injected = false;
+      const originalRef = host.api.agents.ref.bind(host.api.agents);
+      host.api.agents.ref = (agentId: string) => {
+        const handle = originalRef(agentId);
+        return { ...handle, queue: {
+          async list() {
+            const items = host.pendingQueueFor(agentId);
+            if (!injected && host.sendCalls.some(call => call.outcome === "queued")) {
+              injected = true;
+              // Generation unchanged: the host itself starts a different, human turn.
+              const a = host.agents.get(agentId)!;
+              a.status = "running";
+              host.pushEntries(agentId, [{ turnId: "host-other-turn", seqStart: 2, item: { type: "user_message", text: "用户新的人类请求", messageId: "human-new", clientMessageId: "human-new" } }]);
+            }
+            return { items: items.map(item => ({ ...item })) };
+          },
+          async withdraw(messageId: string) { return handle.queue.withdraw(messageId); },
+        } };
+      };
+      if (withdrawFailure) host.withdrawMode = "throw";
+      await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-old", outcome: { kind: "completed" } });
+      await settle(100);
+      assert.equal(injected, true, "发送后必须查询排队身份以决定是否撤回");
+      assert.equal(host.sendCalls.filter(call => call.outcome === "queued").length, 1);
+      const goal = host.goal("p");
+      if (!withdrawFailure) {
+        assert.equal(host.pendingQueueFor("p").length, 0, "宿主运行别的回合时本引擎排队消息必须被移除");
+        assert.equal(goal?.continuationCount ?? 0, 0, "成功撤回按未发处理，不虚增计数");
+        assert.equal(goal?.continuationIntent?.sentAt, undefined, "撤回后不得标为已受理");
+      } else {
+        assert.ok(host.calls.some(call => call.method === "queue.withdraw"), "即使撤回查询抛错也必须尝试撤回并留下结果未知路径");
+        assert.equal(goal?.continuationCount ?? 0, 0, "撤回异常不能静默当已受理计数");
+        assert.equal(goal?.continuationIntent?.sentAt, undefined, "结果未知不得写受理 sentAt");
+        // Unknown delivery may only confirm from timeline; it must not blindly resend a new body/id.
+        const before = host.sendCalls.length;
+        await host.clock.advance(31_000, 1000); await settle();
+        assert.ok(host.sendCalls.slice(before).every(call => call.text.includes("【目标模式续跑") === false || call.messageId === host.sendCalls[0]?.messageId), "异常后只能核对原编号，不得换号重发");
+      }
+    } finally { await engine.dispose(); }
+  }
 });
 
 test("T3: 远端探测按 parent 标签完整翻页；目标子在第2页仍等待，全部结束后解除并只续跑一次", async () => {

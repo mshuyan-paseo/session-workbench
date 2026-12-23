@@ -106,6 +106,8 @@ export interface FakeHostOptions {
   beforeCall?: (call: HostCall) => void | Promise<void>;
   /** Automatic queue delivery when admitted. Disabled by default for deterministic withdrawal tests. */
   autoDispatchQueue?: boolean;
+  /** Observational hook fired synchronously when send is admitted (never alters admission). */
+  onSendCall?: (call: FakeSendCall) => void;
 }
 
 export class R57FakeHost {
@@ -124,6 +126,8 @@ export class R57FakeHost {
   private turnSeq = 1;
   /** Controls next queue.withdraw call. */
   withdrawMode: "normal" | "already_dispatching" | "throw" | "omit-like" = "normal";
+  /** Simulates a transport failure of the public queue.list query. */
+  queueListError: Error | null = null;
   readonly api: any;
 
   constructor(options: FakeHostOptions = {}) {
@@ -162,6 +166,7 @@ export class R57FakeHost {
             queue: {
               async list() {
                 await host.note({ method: "queue.list", agentId });
+                if (host.queueListError) throw host.queueListError;
                 return { items: host.queue.filter(item => item.agentId === agentId && (item.state === "queued" || item.state === "dispatching")).map(item => ({ ...item })) };
               },
               async withdraw(messageId: string) {
@@ -251,6 +256,7 @@ export class R57FakeHost {
     const behavior = sendOptions.activeTurnBehavior ?? "interrupt";
     const call: FakeSendCall = { agentId, text, messageId, activeTurnBehavior: behavior, outcome: "direct-delivered" };
     this.sendCalls.push(call);
+    this.options.onSendCall?.(call);
     const key = messageId ? this.receiptKey(agentId, messageId) : "";
     const fp = this.fingerprint(text, behavior);
     const existing = key ? this.receipts.get(key) : undefined;
