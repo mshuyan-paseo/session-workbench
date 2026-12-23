@@ -78,7 +78,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.3.1（2026-12-23）
 
 - **v0.3.1 修复：通过 Paseo 宿主正常安装或自动更新后可直接启动（家-pc v0.3.0 安装失败）**
   - **给用户的变化**：v0.3.0 开始，工作台启动时需要使用随插件安装的 `@getpaseo/client`，但安装清单漏写了“先安装运行时依赖”这一步，导致家-pc 在宿主里更新 v0.3.0 时编译找不到 `@getpaseo/client/node/lean`，更新失败并继续运行旧版 v0.2.1。v0.3.1 已在清单补上宿主认可的 `npm ci --omit=dev`，由宿主导入新版本时先安装工作台自己的运行依赖再编译启动；不需要手工删除重装，目标正文、需求、批注和旧目标迁移行为均不变。仍支持 Paseo `>=0.22.2`，SDK 对齐 0.22.3。
