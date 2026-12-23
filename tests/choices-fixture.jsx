@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { registerChoiceTimeline } from '../client/choices/timeline.tsx';
-import { createClient, controls, theme, layout, HostContext } from 'choices-test-host';
+import { createClient, controls, theme, layout, HostContext, useFixtureRevision } from 'choices-test-host';
 
 // 忠实时间线宿主：把种子 tool_call 条目经真实 transformer 投影为插件条目，再用真实 renderer 渲染。
 function TimelineHost({ agentId, items }) {
+  useFixtureRevision();
   const t = controls.transformer, r = controls.renderer;
   if (!t || !r) return null;
   const pluginItems = [];
@@ -14,9 +15,11 @@ function TimelineHost({ agentId, items }) {
     if (res) for (const p of res.items) pluginItems.push(p);
   }
   const C = r.Component;
+  const liveTheme = { colors: { ...theme.colors }, fontSize: { ...theme.fontSize } };
+  const liveLayout = { ...layout };
   return <HostContext.Provider value="s1">
     <div data-testid="timeline-host" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      {pluginItems.map((p, i) => <C key={p.data.callId + '-' + i} agentId={agentId} item={p} timestamp={new Date()} host={{ id: 's1', label: 'h' }} theme={theme} layout={layout} />)}
+      {pluginItems.map((p, i) => <C key={p.data.callId + '-' + i} agentId={agentId} item={p} timestamp={new Date()} host={{ id: 's1', label: 'h' }} theme={liveTheme} layout={liveLayout} />)}
     </div>
   </HostContext.Provider>;
 }

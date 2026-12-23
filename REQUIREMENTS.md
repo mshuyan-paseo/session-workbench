@@ -760,9 +760,9 @@
   1. 工具 `request_user_choices` 经 `agent.open.before` 附着，开放范围与 requirement/goal 同过滤（`shouldInjectChoiceTools`：交互根会话、非 background、非 history、无 `paseo.parent-agent-id` 父标签），尊重 `capabilities.tools/disabledTools/appendSystemPrompt`。0.22.3 宿主源码核实：Antigravity 与 DSH（`dsh-managed`）均基于 `runAcpProvider` 经 `plugin-provider.js:1956-1965` 声明 `supportsMcpServers:true`/`supportsAppendSystemPrompt:true`，由 `agent-manager.js:6707-6739` 产出 `capabilities.tools:true` 并经 HTTP MCP（`plugin-tools.js:5-41` + `acp-internal/connection.js:652-756`）暴露；定时任务顶层会话由 `schedule/service.js:870-886` 创建（仅带 `paseo.schedule-id`/`paseo.schedule-run` 无父标签、`background:false`）并由 `agent-manager.js:1540-1547` 以 `purpose:"interactive"` 打开，同样注入；工具立即返回不触发原生 permission 请求，规避 `schedule/service.js:839-841,905-907` 遇 permission 判失败与工具超时。
   2. 时间线匹配双形态：Antigravity `item.mcp.server==="paseo" && item.mcp.tool===CHOICES_TOOL`（`builtin-plugins/antigravity-provider/server/tool-calls.ts:489-519` 归一为 `paseo.<tool>`）；DSH `name` 为 `mcp__paseo__<tool>`/`mcp_paseo_<tool>`/`paseo.<tool>`（`acp-internal/connection.js:2855`）。`matchChoiceToolCall` 校验 `detail.input` 可被 `choiceCardInputSchema` 解析后才渲染；以 `choiceInputKey` 指纹（服务端/客户端同算）定位 `agent.metadata["session-workbench-choices"]` 权威卡片，不依赖 tool_call output。
   3. 提交态经 `useAgent` 响应式读 `agent.metadata["session-workbench-choices"]`（不烘焙进 transform 缓存）；写入与目标/需求共享按 agentId 串行的 `MetadataTransactionManager`（`createChoiceHandlers` 仅在自建 tx 时销毁 tx，绝不提前销毁共享 tx）；回传经 `agents.ref(agentId).send(text,{messageId,activeTurnBehavior:"steer"})`，确定性 messageId `session-workbench:choices:<agentId>:<cardId>`；归档 `agent.archive.after` 无本模块键零 RPC 跳过，有卡片时标 `archivedAt` 拒绝提交。
-  4. 状态机：awaiting 可交互（>5 条提供全选/全不选；`submitsSelections:true` 零勾选客户端禁用并提示且服务端拦截拒绝；提交中禁用防连点；RPC 失败经 `formatDisplayError` 展示中文脱敏错误且零路径泄漏）；submitted 只读回显所选条目+动作+时间；expired（`now > expiresAt`）/archived 只读提示；send_failed 显示「选择已记录，但通知发送失败，请重试。」并可重试（messageId 不变，服务端写脱敏按卡节流 warning）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
+  4. 状态机（派单 161 紧凑简洁设计，桌面/手机严格按宿主传入的 `layout.compact` 区分，不靠窗口宽度自判）：awaiting 头部合并为一行（左标题 14/600 最多两行、去掉装饰图标；右灰色「已选 X/Y」，>5 条加无底色文字按钮「全选/清空」，手机热区 ≥40）；有 hint 时紧跟标题间距 2；条目行桌面 32 / 手机 40、行距 0、水平内边距 8、圆角 6、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选不铺灰底（仅桌面悬停/键盘聚焦浅底/焦点框）、带说明时上下各 6 不强限高、长标题自然换行不截断；分组组名 12 灰色、组前 8（首组 0）组后 2；底部按钮桌面 30 / 手机 40、主实心/次描边或无底色/危险用危险色文字、零勾选禁用主按钮并将原因写入无障碍提示（删除“请至少勾选一项后再提交”文本行，勾选前后卡片高度不跳变），服务端同样拒绝零勾选；提交中按钮显示「发送中…」且宽度不跳变、防重复点击；RPC 失败经 `formatDisplayError` 展示中文脱敏错误且零路径泄漏；submitted 收成摘要（头部右侧「已提交」，次行「动作 · N 项 · HH:mm」，所选条目最多 3 行超出「展开全部」，无旧标签/提示；零选纯动作仅显示动作名与时间）；expired/archived 仅标题+右侧状态+一行说明不列条目；send_failed 保留已选摘要 + 红色短句「发送失败」+「重试」（messageId 不变，服务端写脱敏按卡节流 warning）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
   5. 入参上限整批拒绝：title≤120、hint≤300、items 1–50（id≤32 字符集 `^[a-z0-9][a-z0-9_-]*$`、label≤160、description≤300）、groups≤8、actions 1–4（label≤40）、ttlHours 1–168；items/actions id 唯一、groupId 必须存在、至少一个 `submitsSelections:true`。每会话保留最近 20 张，超出只淘汰最旧已提交卡、未提交卡绝不淘汰。
-  6. 移动端与可读性：内联时间线条目，勾选行触控命中区 ≥44pt、按钮 ≥40pt，滚动容器 `flexShrink:1, minHeight:0, maxHeight:280` 长列表 50 条可滚到底不塌陷、390 宽不溢出；浅/深真实主题下全部状态可见文字 WCAG 对比度达标（正文 ≥4.5:1、次要 ≥3:1）。测试默认证据目录收回 `tmpdir()`，收尾采用 5s 有界超时 + SIGKILL + `closeAllConnections`。
+  6. 移动端与可读性（派单 161 修订触屏行高：由 44pt 调整为 40pt，依据是本设计条目行与行相连、行距 0 且整行可点；其余可读性与布局门槛均不放宽）：内联时间线条目，卡片圆角 12 / 1px 边框 / 内边距 12 / 区块间距 8 / 无阴影；手机所有可点元素（勾选行、全选/清空、底部动作、展开全部）高度 ≥40pt，列表滚动容器 `flexShrink:1, minHeight:0`（桌面 `maxHeight:304`、手机 `maxHeight:300`，底部露出半行提示可滚，不足不留空白），50 条可滚到底且头部与按钮始终可见、390 宽不溢出；浅/深真实主题下全部状态可见文字 WCAG 对比度达标（正文 ≥4.5:1、次要 ≥3:1）；键盘 Tab/空格可操作。测试默认证据目录收回 `tmpdir()`，收尾采用 5s 有界超时 + SIGKILL + `closeAllConnections`。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/choices/contract.test.ts` :: `schema: 合法最小卡片通过`
@@ -799,28 +799,31 @@
   - `tests/choices/service.test.ts` :: `submit: 提交类动作零勾选服务端拒绝（不只客户端禁用）`
   - `tests/choices/service.test.ts` :: `submit: 发送失败写脱敏 warning 日志且按卡节流`
   - `tests/choices/service.test.ts` :: `dispose: 共享 MetadataTransactionManager 不被 choices.dispose 提前销毁`
-  - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染卡片（标题+6 勾选行）`
-  - `tests/choices-browser.mjs` :: `桌面: 视觉保真——未选/已选图标真实可见且不同、按钮左右内边距≥10px、卡片可见边框、行高≥44px`
-  - `tests/choices-browser.mjs` :: `桌面: DSH name 形态渲染卡片`
-  - `tests/choices-browser.mjs` :: `桌面: 勾选切换（真实点击）`
-  - `tests/choices-browser.mjs` :: `桌面: 全选/全不选（>5 条）`
-  - `tests/choices-browser.mjs` :: `桌面: 零勾选禁用提交并提示`
-  - `tests/choices-browser.mjs` :: `桌面: 提交→已提交只读回显 + 回传消息`
-  - `tests/choices-browser.mjs` :: `桌面: 纯动作「今天不发」不携带勾选`
-  - `tests/choices-browser.mjs` :: `桌面: 已过期只读`
-  - `tests/choices-browser.mjs` :: `桌面: 会话已归档只读`
-  - `tests/choices-browser.mjs` :: `桌面: 发送失败→重试（messageId 不变）`
+  - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染日报多选卡片（标题+2 分组+8 勾选行）`
+  - `tests/choices-browser.mjs` :: `桌面: 紧凑行高 32±1、行间距 0、勾选框可区分且已选行不铺灰底、按钮左右内边距≥10px、可见边框`
+  - `tests/choices-browser.mjs` :: `桌面: 勾选前后卡片高度不变；零勾选禁用主按钮并写入无障碍提示`
+  - `tests/choices-browser.mjs` :: `桌面: 头部单行「已选 X/Y」+「全选/清空」无底色文字按钮`
+  - `tests/choices-browser.mjs` :: `桌面: DSH name 形态渲染卡片与长标题自然换行不溢出`
+  - `tests/choices-browser.mjs` :: `桌面: 勾选切换（真实点击）与键盘 Tab/空格操作`
+  - `tests/choices-browser.mjs` :: `桌面: 提交中显示「发送中…」且按钮宽度不跳变、防重复点击`
+  - `tests/choices-browser.mjs` :: `桌面: 提交后收成紧凑摘要（含 3 行折叠与「展开全部」、无旧标签与提示）`
+  - `tests/choices-browser.mjs` :: `桌面: 纯动作「今天不发」仅显示动作名与时间，不携带勾选`
+  - `tests/choices-browser.mjs` :: `桌面: 50 项长列表最大高度 304 可滚到底，头部与底部按钮始终可见`
+  - `tests/choices-browser.mjs` :: `桌面: 已过期只读（标题+右侧状态+一行说明，不列条目）`
+  - `tests/choices-browser.mjs` :: `桌面: 会话已归档只读（标题+右侧状态+一行说明，不列条目）`
+  - `tests/choices-browser.mjs` :: `桌面: 发送失败保留已选摘要、红色短句「发送失败」、按钮「重试」（messageId 不变）`
   - `tests/choices-browser.mjs` :: `桌面: 提交 RPC 报错经 formatDisplayError 脱敏展示且零路径泄漏`
   - `tests/choices-browser.mjs` :: `桌面: 并发提交首写获胜，仅一条消息`
   - `tests/choices-browser.mjs` :: `桌面: 跨页同步（第二页见已提交态）`
-  - `tests/choices-browser.mjs` :: `手机: 渲染+勾选+全选+提交全链路`
-  - `tests/choices-browser.mjs` :: `手机: 50 条长列表内部滚动到底（末条可见）`
-  - `tests/choices-browser.mjs` :: `手机: 卡片不溢出窄屏 viewport`
-  - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 ≥44pt`
-  - `tests/choices-native.mjs` :: `原生: 动作按钮命中区 ≥40pt`
-  - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0（不塌陷）`
+  - `tests/choices-browser.mjs` :: `手机: 行高 40±1、行间距 0、所有可点元素高度≥40px`
+  - `tests/choices-browser.mjs` :: `手机: 渲染+勾选+全选+提交+展开全部全链路（含可点热区≥40）`
+  - `tests/choices-browser.mjs` :: `手机: 50 条长列表最大高度 300 内部滚动到底（末条与按钮均可见）`
+  - `tests/choices-browser.mjs` :: `手机: 卡片与长标题不溢出 390 窄屏 viewport`
+  - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 40±1pt 且行间距 0（派单 161 紧凑设计）`
+  - `tests/choices-native.mjs` :: `原生: 全部可点按钮命中区 ≥40pt（含全选与底部动作）`
+  - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0/maxHeight:300（不塌陷）`
   - `tests/choices-native.mjs` :: `原生: 长列表滚到底末条可见`
-  - `tests/choices-native.mjs` :: `原生: 窄屏卡片不溢出且提交回显完整`
+  - `tests/choices-native.mjs` :: `原生: 窄屏卡片不溢出且提交摘要完整`
   - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
 
 ### REQ-26：「等待用户确认」唯一事实数据、轻量文字确认工具与精确清除（R50 第一段）
@@ -865,6 +868,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-23`（派单 161，多选卡片紧凑简洁视觉重设计，`feat/choice-card-r57`，仅改 `client/choices/**` 与卡片测试/文档，不改 `goal/`、协议与服务端，不合 dev 不发版）：响应用户“上下间距过大”反馈，严格按宿主 `layout.compact` 区分桌面/手机重构 `client/choices/choice-card.tsx`——① 头部合并为一行（左标题 14/600 最多两行、去装饰图标，右灰色「已选 X/Y」+ 超阈值无底色文字按钮「全选/清空」），有 hint 时紧跟间距 2；② 条目行桌面 32 / 手机 40（触屏行高由 44 调至 40，依据派单 161 行与行相连、行距 0 且整行可点）、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选行不铺灰底（桌面悬停/键盘聚焦浅底/焦点框）、带说明时行内上下各 6 不强限高、长标题自然换行不截断；③ 分组组前 8（首组 0）组后 2；列表滚动上限桌面 304 / 手机 300（露出半行提示可滚，不足不留空白）；④ 底部按钮桌面 30 / 手机 40，删除“请至少勾选一项后再提交”行防勾选高度跳变（零选禁用主按钮并写入无障碍提示），提交中显示「发送中…」且宽度不跳变；⑤ 提交后收成紧凑摘要（「动作 · N 项 · HH:mm」+ 最多 3 行可「展开全部」，无旧标签/提示；纯动作仅动作名与时间）；过期/归档标题+状态+说明不列条目；发送失败保留摘要 + 红色「发送失败」+「重试」。先红后绿（红日志 `artifacts/self-check-133/fix-151/evidence-choice-card/red-baseline-161.log`）并出真实 5c444e1 vs 新版对比图及四态拼图（`evidence-choice-card/redesign/`）。
 
 - `2026-12-23`（派单 158，测试页面视觉保真根治 + R50 第一段实现，`feat/choice-card-r57`，不碰 `goal/` 目录与灵动岛、不合 dev 不发版）：① 测试页面视觉失真先红后绿根治（红日志 `artifacts/self-check-133/fix-151/evidence-choice-card/red-baseline-158-ui.log`）：新建 `tests/shared/rn-test-primitives.jsx`（按 react-native-web 语义展开 `paddingHorizontal/Vertical`/`marginHorizontal/Vertical`/`borderStyle:solid` + 真实 Lucide 24×24 SVG 图标），同步接入 `tests/choices-host.jsx`、`tests/browser-host.jsx`、`tests/native-ui.mjs`；`tests/choices-browser.mjs` 新增视觉保真硬断言并重拍桌面/390 宽/深色截图，既有 UI 断言零回归。② 新增 **REQ-26**（R50 第一段，红日志 `artifacts/self-check-133/fix-151/evidence-choice-card/red-baseline-158-r50.log`）：新增 `shared/waiting-user.ts` 与 `server/waiting-user/{store,service,agent-tools,index}.ts`，`ChoiceService` 同事务原子同步等待项，`index.server.ts` 接入 `open.before`/`turn.before`/`turn.after`/`archive.after`/`dispose`（不挂 `agent.permission.before`、不增 RPC）；`request_user_confirmation` 仅支持 `wait`（原生 `pendingPermissions` 防重）与 `clear`（默认仅撤 `text_confirm`，撤卡须给 `cardId`，无 `scope:"all"`）；同一清除函数在 `turn.before`/`turn.after`（completed/failed/canceled）读取回合全部入站并依据 0.22.3 毫秒时间戳+同刻时间线先后精准清除，读失败保留并下次钩子补判（零轮询）；合并提示词 ≤4 行不重复。真实 0.22.3 隔离 daemon 实测见 `artifacts/self-check-133/fix-151/report-170-choice-card.md`。
 

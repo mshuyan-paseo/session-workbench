@@ -1,4 +1,4 @@
-import React, { createContext, forwardRef, useContext, useSyncExternalStore } from 'react';
+import React, { createContext, forwardRef, useContext, useState, useSyncExternalStore } from 'react';
 import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
@@ -12,12 +12,54 @@ export const HostContext = createContext('s1');
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
-export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, cursor: disabled ? 'default' : 'pointer', ...rnStyle(style) }}>{children}</div>
-);
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID }) => {
+  const clampStyle = typeof numberOfLines === 'number' && numberOfLines > 0
+    ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden' }
+    : {};
+  return <span data-testid={testID} style={{ ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+};
+export const Pressable = ({
+  children, style, onPress, disabled, testID,
+  accessibilityLabel, accessibilityRole, accessibilityState, accessibilityHint,
+  onHoverIn, onHoverOut, onFocus, onBlur,
+}) => {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  const resolvedStyle = typeof style === 'function' ? style({ pressed, hovered, focused }) : style;
+  return (
+    <div
+      data-testid={testID}
+      role={accessibilityRole ?? 'button'}
+      tabIndex={disabled ? undefined : 0}
+      aria-label={accessibilityLabel}
+      aria-description={accessibilityHint}
+      data-accessibility-hint={accessibilityHint}
+      aria-disabled={disabled ? true : undefined}
+      aria-checked={accessibilityState?.checked}
+      onClick={disabled ? undefined : onPress}
+      onKeyDown={disabled ? undefined : (e) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          onPress?.(e);
+        }
+      }}
+      onMouseEnter={(e) => { setHovered(true); onHoverIn?.(e); }}
+      onMouseLeave={(e) => { setHovered(false); setPressed(false); onHoverOut?.(e); }}
+      onMouseDown={() => { if (!disabled) setPressed(true); }}
+      onMouseUp={() => setPressed(false)}
+      onFocus={(e) => { setFocused(true); onFocus?.(e); }}
+      onBlur={(e) => { setFocused(false); onBlur?.(e); }}
+      style={{
+        boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch',
+        flexShrink: 0, cursor: disabled ? 'default' : 'pointer', outline: 'none',
+        ...rnStyle(resolvedStyle),
+      }}
+    >{children}</div>
+  );
+};
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
-  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 0, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}>
     <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
   </div>
 );
@@ -26,7 +68,7 @@ export const theme = {
   fontSize: { ...lightTheme.fontSize },
 };
 export const layout = { compact: false, platform: 'web' };
-export const defineRpc = c => c;
+export function defineRpc(c) { return c; }
 
 // ---- 宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
 export const controls = window.fixture = {
@@ -44,7 +86,12 @@ controls.setTheme = (mode) => {
   document.body.style.color = t.colors.foreground;
   emit();
 };
-const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
+// 派单 161：切换宿主 layout.compact / platform（桌面/手机由宿主 layout.compact 驱动，不靠窗口宽度自判）。
+controls.setLayout = (next) => {
+  if (next && typeof next === 'object') Object.assign(layout, next);
+  emit();
+};
+export const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
 const agentSnapshots = new Map();
 // localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，
 // storage 事件跨页广播（忠实宿主写入广播全端）。RPC 调用时新鲜读盘，模拟事务新鲜读。
@@ -69,8 +116,10 @@ controls.setArchived = (agentId, archived) => {
 // ---- 忠实 choices RPC 替身（对齐 server/choices/service 语义：首写获胜/幂等/重试/过期/归档）----
 let sendFailure = null;
 let rpcFailure = null;
+let submitDelayMs = 0;
 controls.failNextSubmitSend = msg => { sendFailure = msg; };
 controls.failNextSubmitRpc = msg => { rpcFailure = msg; };
+controls.delayNextSubmitRpc = ms => { submitDelayMs = ms; };
 controls.seedCard = (agentId, input, opts = {}) => {
   const now = Date.now();
   const cardId = opts.cardId ?? 'c-1';
@@ -133,7 +182,12 @@ function doChoicesRpc(input) {
 // 串行队列：忠实 MetadataTransactionManager 按 agentId 串行（并发提交首写获胜）。
 let rpcQueue = Promise.resolve();
 function hostChoicesRpc(input) {
-  const run = rpcQueue.catch(() => {}).then(() => doChoicesRpc(input));
+  const delay = input.action === 'submit' && submitDelayMs > 0 ? submitDelayMs : 0;
+  if (delay > 0) submitDelayMs = 0;
+  const run = rpcQueue.catch(() => {}).then(async () => {
+    if (delay > 0) await new Promise(r => setTimeout(r, delay));
+    return doChoicesRpc(input);
+  });
   rpcQueue = run.catch(() => {});
   return run;
 }

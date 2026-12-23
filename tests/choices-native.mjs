@@ -8,11 +8,12 @@ import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { sanitizeError } from '../shared/sanitize.ts';
 // 派单 135-B R1：真实主题 + WCAG 可读性自动断言（卡片状态，浅/深）。
 import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
+import { makeDailyReportInput, makePlainChoicesInput } from './choices-sample.mjs';
 
-// R48 多选卡片移动端布局/滚动断言（忠实 RN 宿主替身，真实浏览器排版测量）。
-// 复用 choices-fixture/choices-host（与桌面 E2E 同一生产 transformer/renderer）。
-// 核验 REQ-01/派单 83 教训：触控命中区 ≥44pt、滚动容器 flexShrink:1/minHeight:0（不塌陷）、
-// 长列表内部可滚到底、窄屏不溢出、已提交回显布局完整。
+// R48 多选卡片移动端布局/滚动断言（忠实 RN 宿主替身，layout.compact=true，真实浏览器排版测量）。
+// 派单 161：手机行高 40pt（行与行相连、整行可点，依据派单 161 设计，REQUIREMENTS.md 已记录）、
+// 所有可点元素 ≥40pt、滚动容器 flexShrink:1/minHeight:0/maxHeight:300（不塌陷）、
+// 长列表内部可滚到底、窄屏不溢出、已提交紧凑摘要完整。
 const bundle = await build({
   entryPoints: ['tests/choices-fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
   plugins: [{
@@ -33,68 +34,77 @@ const browser = await launchHeadlessChromium();
 let count = 0;
 const errors = [];
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
-function makeInput(n) {
-  return {
-    title: '选择要发送的日报条目',
-    items: Array.from({ length: n }, (_, i) => ({ id: `opt-${i}`, label: `条目 ${i}` })),
-    actions: [{ id: 'send_selected', label: '发送所选', kind: 'primary', submitsSelections: true }],
-  };
-}
+
 try {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(e.stack ?? e.message));
   page.setDefaultTimeout(7000);
   await page.goto(url);
-  const mount = async (n) => {
-    await page.evaluate(({ input }) => { window.fixture.seedCard('a1', input); window.fixture.mountCards([window.fixture.toolCallItem('antigravity', input)]); }, { input: makeInput(n) });
+  await page.evaluate(() => window.fixture.setLayout({ compact: true, platform: 'ios' }));
+  const mountInput = async (input, opts) => {
+    await page.evaluate(({ input, opts }) => {
+      window.fixture.seedCard('a1', input, opts);
+      window.fixture.mountCards([window.fixture.toolCallItem('antigravity', input)]);
+    }, { input, opts });
     await page.waitForSelector('[data-testid^="choice-card-"]');
   };
 
-  await check('原生: 勾选行触控命中区 ≥44pt', async () => {
-    await mount(6);
-    const heights = await page.getByRole('checkbox').evaluateAll(els => els.map(el => el.getBoundingClientRect().height));
-    assert.ok(heights.every(h => h >= 44), `命中区高度 ${heights} 应均 ≥44`);
+  await check('原生: 勾选行触控命中区 40±1pt 且行间距 0（派单 161 紧凑设计）', async () => {
+    await mountInput(makePlainChoicesInput(6));
+    const metrics = await page.getByRole('checkbox').evaluateAll(els => els.map(el => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, height: r.height };
+    }));
+    assert.ok(metrics.every(m => m.height >= 39 && m.height <= 41), `命中区高度 ${JSON.stringify(metrics)} 应均 40±1`);
+    for (let i = 1; i < metrics.length; i++) {
+      assert.ok(Math.abs(metrics[i].top - metrics[i - 1].bottom) <= 0.5, '原生手机行间距应为 0');
+    }
   });
-  await check('原生: 动作按钮命中区 ≥40pt', async () => {
-    const h = await page.getByRole('button', { name: '发送所选', exact: true }).evaluate(el => el.getBoundingClientRect().height);
-    assert.ok(h >= 40, `按钮高度 ${h} 应 ≥40`);
+  await check('原生: 全部可点按钮命中区 ≥40pt（含全选与底部动作）', async () => {
+    const btns = await page.locator('[data-testid^="choice-card-"] [role="button"]').evaluateAll(els =>
+      els.map(el => ({ label: el.getAttribute('aria-label') || el.textContent, h: el.getBoundingClientRect().height })),
+    );
+    assert.ok(btns.length >= 3, `应含全选与动作按钮: ${JSON.stringify(btns)}`);
+    for (const b of btns) assert.ok(b.h >= 40, `按钮「${b.label}」高度 ${b.h} 应 ≥40`);
   });
-  await check('原生: 滚动容器 flexShrink:1/minHeight:0（不塌陷）', async () => {
-    await mount(50);
+  await check('原生: 滚动容器 flexShrink:1/minHeight:0/maxHeight:300（不塌陷）', async () => {
+    await mountInput(makePlainChoicesInput(50));
     const sizing = await page.locator('[data-testid^="choice-scroll-"]').first().evaluate(el => {
       const cs = getComputedStyle(el);
-      return { flexShrink: cs.flexShrink, minHeight: cs.minHeight, sh: el.scrollHeight, ch: el.clientHeight };
+      return { flexShrink: cs.flexShrink, minHeight: cs.minHeight, maxHeight: cs.maxHeight, sh: el.scrollHeight, ch: el.clientHeight };
     });
     assert.equal(sizing.flexShrink, '1');
     assert.equal(sizing.minHeight, '0px');
+    assert.equal(sizing.maxHeight, '300px');
     assert.ok(sizing.sh > sizing.ch, `长列表应可滚 sh=${sizing.sh} ch=${sizing.ch}`);
   });
   await check('原生: 长列表滚到底末条可见', async () => {
     const scroll = page.locator('[data-testid^="choice-scroll-"]').first();
     await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
-    assert.ok(await page.getByRole('checkbox', { name: '条目 49', exact: true }).isVisible());
+    assert.ok(await page.getByRole('checkbox', { name: '工作进展事项 50', exact: true }).isVisible());
     await page.screenshot({ path: join(evidenceDir, 'native-01-long-list-bottom.png'), fullPage: true });
   });
-  await check('原生: 窄屏卡片不溢出且提交回显完整', async () => {
-    await mount(6);
+  await check('原生: 窄屏卡片不溢出且提交摘要完整', async () => {
+    await mountInput(makeDailyReportInput());
     const box = await page.locator('[data-testid^="choice-card-"]').first().boundingBox();
     assert.ok(box.width <= 390);
-    await page.getByRole('checkbox', { name: '条目 0', exact: true }).click();
     await page.getByRole('button', { name: '发送所选', exact: true }).click();
     await page.locator('[data-testid^="choice-card-"]').first().getByText('已提交', { exact: true }).waitFor();
-    const echo = await page.locator('[data-testid^="choice-card-"]').first().getByText(/所选条目：条目 0/).isVisible();
-    assert.ok(echo);
+    const text = await page.locator('[data-testid^="choice-card-"]').first().innerText();
+    assert.match(text, /发送所选 · 4 项 · \d{2}:\d{2}/);
+    assert.ok(await page.locator('[data-testid^="choice-card-"]').first().getByText('完成订单导出接口性能优化').isVisible());
     await page.screenshot({ path: join(evidenceDir, 'native-02-submitted-echo.png'), fullPage: true });
   });
+
   // ---- 派单 135-B R1：卡片状态浅/深可读性自动断言 + 截图 ----
   const r1Dir = process.env.R1_EVIDENCE_DIR?.trim() || join(tmpdir(), 'session-workbench-choices-native-r1-evidence');
   await mkdir(r1Dir, { recursive: true });
   const nativeStates = [
-    ['awaiting', async () => { await mount(6); }],
-    ['submitted', async () => { await mount(6); await page.getByRole('checkbox', { name: '条目 0', exact: true }).click(); await page.getByRole('button', { name: '发送所选', exact: true }).click(); await page.locator('[data-testid^="choice-card-"]').first().getByText('已提交', { exact: true }).waitFor(); }],
-    ['expired', async () => { await page.evaluate(() => { const input = { title: '选择要发送的日报条目', items: Array.from({ length: 6 }, (_, i) => ({ id: `opt-${i}`, label: `条目 ${i}` })), actions: [{ id: 'send_selected', label: '发送所选', kind: 'primary', submitsSelections: true }] }; window.fixture.seedCard('a1', input, { expiresAt: Date.now() - 1000 }); window.fixture.mountCards([window.fixture.toolCallItem('antigravity', input)]); }); await page.waitForSelector('[data-testid^="choice-card-"]'); }],
-    ['send-failed', async () => { await page.evaluate(() => window.fixture.failNextSubmitSend('网络中断')); await mount(6); await page.getByRole('checkbox', { name: '条目 1', exact: true }).click(); await page.getByRole('button', { name: '发送所选', exact: true }).click(); await page.locator('[data-testid^="choice-card-"]').first().getByText('选择已记录，但通知发送失败，请重试。').waitFor(); }],
+    ['awaiting', async () => { await mountInput(makeDailyReportInput()); }],
+    ['submitted', async () => { await mountInput(makeDailyReportInput()); await page.getByRole('button', { name: '发送所选', exact: true }).click(); await page.locator('[data-testid^="choice-card-"]').first().getByText('已提交', { exact: true }).waitFor(); }],
+    ['expired', async () => { await mountInput(makeDailyReportInput(), { expiresAt: Date.now() - 1000 }); }],
+    ['send-failed', async () => { await page.evaluate(() => window.fixture.failNextSubmitSend('网络中断')); await mountInput(makeDailyReportInput()); await page.getByRole('button', { name: '发送所选', exact: true }).click(); await page.locator('[data-testid^="choice-card-"]').first().getByText('发送失败', { exact: true }).waitFor(); }],
   ];
   for (const [state, setup] of nativeStates) {
     await setup();
