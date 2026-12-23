@@ -380,7 +380,7 @@ test("R37-B6（派单145 改契约）: 切号前已 user_stopped / max_continuat
   } finally { await m.cleanup(); }
 });
 
-test("R37-B7: pause/archive/close/dispose 均释放切号监听，落定不再触发续跑", async () => {
+test("R37-B7（147-S B-2 改契约）: pause 保留唯一常驻观察并记录已处理编号；archive/close/dispose 无可见目标即释放，落定不再触发续跑", async () => {
   for (const action of ["pause", "archive", "close", "dispose"] as const) {
     const f = engineFixture();
     try {
@@ -400,7 +400,13 @@ test("R37-B7: pause/archive/close/dispose 均释放切号监听，落定不再�
       f.gf.clock.advance(60_000);
       await flush();
       assert.equal(f.sends.length, 0, `${action} 后落定绝不触发续跑`);
-      assert.equal(f.gf.clock.pending(), 0, `${action} 释放全部监听定时器`);
+      if (action === "pause") {
+        assert.ok(f.gf.clock.pending() > 0, "暂停仍是可见 antigravity 目标：保留常驻守卫观察");
+        assert.equal(f.goal("a")!.paused, true);
+        assert.equal(f.goal("a")!.lastSwitchId, "s1", "常驻观察在暂停态记下已处理编号");
+      } else {
+        assert.equal(f.gf.clock.pending(), 0, `${action} 后无可见目标释放常驻观察定时器`);
+      }
     } finally { await f.cleanup(); }
   }
 });
@@ -481,7 +487,7 @@ test("R37-B10b（143-B 改契约）: 账号恢复/额度不再等待也不自动
     assert.equal(f.sends.length, 0, "新准则：不再按账号切换/额度恢复自动续跑，不探测不重试");
     assert.equal(f.goal("a")!.obstruction?.reason, "quota_wait");
     assert.equal(f.decision().state, "blocked");
-    assert.equal(f.gf.clock.pending(), 0, "watcher 已释放，无常驻轮询");
+    assert.ok(f.gf.clock.pending() > 0, "切号直接恢复后仍保留唯一常驻守卫观察（不按时间自动续跑）");
     // 用户显式点继续才允许尝试一次。
     await f.engine.control({ agentId: "a", action: "resume" });
     await flush();
@@ -507,7 +513,7 @@ test("R37-B11: quota_wait 不覆写 user_stopped/max_continuations，暂停意�
     f.emitUpdate("a");
     await flush();
     assert.equal(f.goal("a")!.paused, true);
-    assert.equal(f.gf.clock.pending(), 0, "暂停后不挂切号监听");
+    assert.ok(f.gf.clock.pending() > 0, "暂停仍是可见目标：常驻守卫观察不按会话注销");
   } finally { await f.cleanup(); }
 });
 
@@ -597,7 +603,7 @@ test("R37-B15: closeVerified（AI 工具 complete/cancel）释放 switchGuard wa
       assert.ok(f.gf.clock.pending() > 0, "暂缓期间守卫监听在位");
       const verdict = await f.engine.closeVerified("a", status, { parentAgentId: null, background: false });
       assert.equal(verdict.ok, true);
-      assert.equal(f.gf.clock.pending(), 0, `closeVerified(${status}) 必须释放 switchGuard watcher`);
+      assert.equal(f.gf.clock.pending(), 0, `closeVerified(${status}) 后目标不再可见，必须释放全局守卫观察`);
       f.gf.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
       f.gf.clock.advance(60_000);
       await flush();

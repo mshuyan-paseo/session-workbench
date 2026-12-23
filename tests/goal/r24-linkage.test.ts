@@ -337,7 +337,7 @@ test("R24 统一入口：turn.after 停滞累计与目标续跑协同（同一 t
       addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); },
       handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); },
     };
-    const cleanup = contribute(server as any);
+    const cleanup = contribute(server as any, { autoWake: false });
     try {
       fake.seed("a");
       const record = fake.agents.get("a")!;
@@ -391,7 +391,7 @@ test("R24 统一入口：完成守卫经真实接线生效——有未关需求�
       addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); },
       handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); },
     };
-    const cleanup = contribute(server as any);
+    const cleanup = contribute(server as any, { autoWake: false });
     try {
       fake.seed("a");
       const record = fake.agents.get("a")!;

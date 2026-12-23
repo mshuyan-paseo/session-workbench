@@ -288,6 +288,9 @@ export class GoalEngine {
   private observation: GoalListSubscription | null = null;
   private background = new Set<Promise<unknown>>();
   private switchGuard: SwitchGuard | undefined;
+  /** 派单147-S B-2：本引擎当前可见的 antigravity 目标（全局守卫观察只在非空时存在一份）。 */
+  private guardTargets = new Set<string>();
+  private guardUnobserve: (() => void) | null = null;
 
   constructor(options: GoalEngineOptions) {
     this.options = options;
@@ -342,19 +345,38 @@ export class GoalEngine {
       ?? (this.switchGuard?.isBusy(provider, agentId) ? "switching" : "idle");
   }
 
-  /** 守卫忙时只做“此刻不发消息”的暂缓与状态观察；是否发生过真实切号一律由持久 lastSwitch 编号判定（派单145）。 */
+  /** 守卫忙时只做“此刻不发消息”的暂缓；观察由绑定后的唯一全局守卫观察负责（派单147-S B-2），不再按会话注册。 */
   private deferForSwitch(agentId: string, provider: string): void {
+    void provider;
     this.cancelTimers(agentId);
-    this.switchGuard?.watchAgent(
-      agentId,
-      provider,
-      () => {
-        this.track(this.reconcile(agentId, { kind: "switch-settled" }));
-      },
-      () => {
-        this.track(this.reconcile(agentId, { kind: "switch-status" }));
-      },
-    );
+  }
+
+  private static supportsGuard(provider: string | null | undefined): boolean {
+    return provider === "antigravity" || Boolean(provider?.startsWith("antigravity/"));
+  }
+
+  private syncGuardTarget(agentId: string, provider: string | null | undefined, goal: GoalDoc | null): void {
+    const tracked = goalVisible(goal) && GoalEngine.supportsGuard(provider);
+    const changed = tracked ? !this.guardTargets.has(agentId) : this.guardTargets.has(agentId);
+    if (tracked) this.guardTargets.add(agentId); else this.guardTargets.delete(agentId);
+    if (changed) this.syncGuardObservation();
+  }
+
+  /** 全局仅一份：有 antigravity 可见目标才常驻；最后一个目标消失/关闭即释放轮询与目录句柄。 */
+  private syncGuardObservation(): void {
+    if (this.disposed) return;
+    const shouldObserve = this.guardTargets.size > 0 && typeof this.switchGuard?.observe === "function";
+    if (shouldObserve && this.guardUnobserve === null) {
+      this.guardUnobserve = this.switchGuard!.observe((event) => {
+        if (this.disposed) return;
+        const trigger: GoalReconcileTrigger = event.kind === "status" ? { kind: "switch-status" } : { kind: "switch-settled" };
+        for (const id of [...this.guardTargets]) this.track(this.reconcile(id, trigger));
+      });
+    } else if (!shouldObserve && this.guardUnobserve !== null) {
+      const stop = this.guardUnobserve;
+      this.guardUnobserve = null;
+      stop();
+    }
   }
 
   /** 派单145：读取账号插件持久切号编号；旧写入器/非 antigravity/无守卫一律 null。 */
@@ -536,7 +558,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.switchGuard?.unwatchAgent(agentId);
-    return await this.options.tx.run(agentId, async tx => {
+    const closed = await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!existing) return null;
       if (!existing.active && existing.status === status) return existing;
@@ -558,6 +580,8 @@ export class GoalEngine {
       await tx.write({ [GOAL_METADATA_KEY]: next });
       return next;
     });
+    if (closed && !goalVisible(closed)) this.syncGuardTarget(agentId, null, null);
+    return closed;
   }
 
   // ---- /goal 命令应用 ----
@@ -841,6 +865,7 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.switchGuard?.unwatchAgent(agentId);
+    this.syncGuardTarget(agentId, null, null);
     return { ok: true, goal: closed, ...(openRequirementsOverride ? { openRequirementsOverride } : {}) };
   }
 
@@ -1216,12 +1241,13 @@ export class GoalEngine {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
     this.switchGuard?.unwatchAgent(agentId);
+    this.syncGuardTarget(agentId, null, null);
   }
 
   // ---- 启动扫描与宿主状态事件观察 ----
 
-  async startupScan(): Promise<void> {
-    if (this.disposed) return;
+  async startupScan(): Promise<boolean> {
+    if (this.disposed) return true;
     try {
       let cursor: string | undefined;
       for (let page = 0; page < 50; page++) {
@@ -1230,6 +1256,7 @@ export class GoalEngine {
           const id = agent.id;
           if (!id) continue;
           const goal = parseGoalDoc(agent.metadata, id);
+          this.syncGuardTarget(id, agent.provider, goal);
           if (goalVisible(goal)) {
             this.fingerprint.set(id, this.fingerprintOf(agent, goal));
             await this.reconcile(id, { kind: "startup" });
@@ -1245,39 +1272,44 @@ export class GoalEngine {
         if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
         cursor = result.pageInfo.nextCursor;
       }
+      return true;
     } catch (error) {
       this.fail("启动扫描", error);
+      return false;
     }
   }
 
-  async startObservation(): Promise<void> {
-    if (this.disposed || this.observation) return;
+  async startObservation(): Promise<boolean> {
+    if (this.disposed || this.observation) return true;
     try {
       const result = await this.api().agents.list({ filter: { includeArchived: false }, page: { limit: 200 }, subscribe: {} });
       const subscription = result.subscription;
-      if (!subscription) return;
+      if (!subscription) return false;
       if (this.disposed) {
         void subscription.release().catch(() => {});
-        return;
+        return true;
       }
       this.observation = subscription;
       const seed = (entries: ReadonlyArray<{ agent: GoalAgentListItem }>) => {
         for (const { agent } of entries) {
           if (!agent.id) continue;
           const goal = parseGoalDoc(agent.metadata, agent.id);
+          this.syncGuardTarget(agent.id, agent.provider, goal);
           if (goalVisible(goal)) this.fingerprint.set(agent.id, this.fingerprintOf(agent, goal));
         }
       };
       seed(result.entries);
       this.observationUnsub = subscription.subscribe({
         snapshot: (snap: any) => { if (snap?.entries) seed(snap.entries); },
-        update: (message: any) => {
-          if (message?.type !== "agent_update") return;
-          this.onAgentUpdate(message.payload);
-        },
-      });
+          update: (message: any) => {
+            if (message?.type !== "agent_update") return;
+            this.onAgentUpdate(message.payload);
+          },
+        });
+      return true;
     } catch (error) {
       this.fail("状态观察建立", error);
+      return false;
     }
   }
 
@@ -1351,12 +1383,13 @@ export class GoalEngine {
 
   onAgentUpdate(payload: any): void {
     if (this.disposed || !payload) return;
-    if (payload.kind === "remove") { this.fingerprint.delete(payload.agentId); return; }
+    if (payload.kind === "remove") { this.fingerprint.delete(payload.agentId); this.syncGuardTarget(payload.agentId, null, null); return; }
     if (payload.kind !== "upsert" || !payload.agent) return;
     const agent = payload.agent as GoalAgentListItem;
     const id = agent.id;
     if (!id) return;
     const goal = parseGoalDoc(agent.metadata, id);
+    this.syncGuardTarget(id, agent.provider, goal);
     if (!goalVisible(goal)) { this.fingerprint.delete(id); return; }
     const fp = this.fingerprintOf(agent, goal);
     if (this.fingerprint.get(id) === fp) return;
@@ -1415,7 +1448,9 @@ export class GoalEngine {
     const snapshot = await this.api().agents.ref(agentId).refresh();
     const snap = snapshot?.agent;
     let goal = parseGoalDoc(snap?.metadata, agentId);
-    if (!snap || !goalVisible(goal)) return;
+    if (!snap) { this.syncGuardTarget(agentId, null, null); return; }
+    if (!goalVisible(goal)) { this.syncGuardTarget(agentId, snap.provider, null); return; }
+    this.syncGuardTarget(agentId, snap.provider, goal);
     const now = this.clock.now();
     let live = this.liveOf(snap);
     const provider = snap.provider;
@@ -1842,6 +1877,8 @@ export class GoalEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    if (this.guardUnobserve !== null) { const stop = this.guardUnobserve; this.guardUnobserve = null; stop(); }
+    this.guardTargets.clear();
     for (const set of this.timers.values()) for (const handle of set) this.clock.clearTimer(handle);
     this.timers.clear();
     this.confirmPending.clear();

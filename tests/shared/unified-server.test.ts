@@ -30,13 +30,13 @@ function createFakeServer(options: { rejectArchiveBefore?: boolean } = {}) {
 
 test("统一入口：workspace.archive.before 注册且 dispose 时解除（重载泄漏回归）", async () => {
   const f = createFakeServer();
-  const cleanup = contribute(f.server as any);
+  const cleanup = contribute(f.server as any, { autoWake: false });
   assert.equal(typeof f.hooks.get("workspace.archive.before"), "function", "0.22.0 宿主注册归档前检查");
   assert.equal(typeof f.hooks.get("agent.open.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 7, "需求/目标/批注共 7 个 RPC 与订阅");
+  assert.equal(f.handlers.length, 8, "需求/目标(含内部 goal.wake)/批注共 8 个 RPC 与订阅");
   await cleanup();
   for (const name of ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after", "workspace.archive.before"]) {
     assert.ok(f.removed.includes(name), `dispose 必须解除 ${name}`);
@@ -49,5 +49,5 @@ test("统一入口：L-5 底线 >=0.22.0——宿主拒绝 workspace.archive.bef
   // 四机已统一 0.22.1，manifest 底线 >=0.22.0 内 workspace.archive.before 必然在位；
   // 不支持的宿主由 manifest 底线拒装，代码不再吞错降级。
   const f = createFakeServer({ rejectArchiveBefore: true });
-  assert.throws(() => contribute(f.server as any), /Unknown lifecycle hook: workspace.archive.before/);
+  assert.throws(() => contribute(f.server as any, { autoWake: false }), /Unknown lifecycle hook: workspace.archive.before/);
 });

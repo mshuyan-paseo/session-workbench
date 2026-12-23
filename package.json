@@ -50,5 +50,8 @@
         "needle": "派单145-C5 failureText 行为：原生选区菜单降级 console 日志与上报 detail 遮罩带空格/撇号路径、邮箱和带前缀凭据，保留失败原因"
       }
     }
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.22.2"
   }
 }

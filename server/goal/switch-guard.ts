@@ -49,6 +49,12 @@ export interface SwitchGuardLastSwitch {
   at: number;
 }
 
+/** 派单147-S B-2：引擎绑定后的常驻切号观察事件（全局一份，不对每个会话分别订阅）。 */
+export type SwitchGuardObservation =
+  | { kind: "id-changed" }
+  | { kind: "status"; status: "switching" | "quota_wait" }
+  | { kind: "settled" };
+
 export interface SwitchGuard {
   isBusy(provider: string, agentId: string): boolean;
   /** 派单 109-B（F4）：三态权威——idle 放行 / switching 切号进行中 / quota_wait 全耗尽等待额度恢复。 */
@@ -59,6 +65,15 @@ export interface SwitchGuard {
    * 插件重启后仍可补判。守卫忙闲只决定“此刻能否处理”，由引擎另行查询 status。
    */
   lastSwitch(provider: string, agentId: string): SwitchGuardLastSwitch | null;
+  /**
+   * 派单147-S B-2：常驻守卫观察。目录 fs.watch + 1500ms 轮询兜底（与旧兼容接口共用同一轮循环）。
+   * - lastSwitch.id 变化且文件仍忙：立即 id-changed；若已空闲：经 settleDebounceMs 去抖二次确认后 settled。
+   * - 忙→空闲落定：经 settleDebounceMs 二次确认后 settled；去抖内回到忙则取消。
+   * - switching ↔ quota_wait / 进入 quota_wait：立即 status。
+   * 返回取消函数；无订阅（且无旧 watchAgent 订阅）时零轮询零句柄。
+   */
+  observe(listener: (event: SwitchGuardObservation) => void): () => void;
+  /** 旧兼容适配；GoalEngine 已改用全局 observe，不再按会话调用。 */
   watchAgent(
     agentId: string,
     provider: string,
@@ -149,6 +164,10 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
   let disposed = false;
   let pollTimer: number | null = null;
   let dirWatcher: FSWatcher | null = null;
+  let globalListener: ((event: SwitchGuardObservation) => void) | null = null;
+  let globalStatus: SwitchGuardStatus = "idle";
+  let globalLastSwitchId: string | null = null;
+  let globalDebounce: number | null = null;
   const watchers = new Map<string, {
     provider: string;
     onSettled: () => void;
@@ -200,6 +219,87 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     return status(provider, agentId) !== "idle";
   }
 
+  /** 文件级三态（全局观察不区分待续跑名单里的具体 agentId；任一 pending 都算切号未落定）。 */
+  function globalFileStatus(file: GuardFile | null): SwitchGuardStatus {
+    if (!file) return "idle";
+    if (!pidAlive(file.pid)) return "idle";
+    const age = now() - file.updatedAt;
+    if (file.active && BUSY_PHASES.has(file.phase)) return age > STALE_GUARD_TTL_MS ? "idle" : "switching";
+    if (file.gateBlocked) return age > STALE_GUARD_TTL_MS ? "idle" : "switching";
+    if (!file.active && !file.gateBlocked && file.quotaWaiting && file.pendingResumeAgentIds.length > 0) return age > STALE_GUARD_TTL_MS ? "idle" : "quota_wait";
+    if (!file.active && !file.gateBlocked && !file.quotaWaiting && file.pendingResumeAgentIds.length > 0) return age > RESUME_SETTLE_TTL_MS ? "idle" : "switching";
+    return "idle";
+  }
+
+  function emitGlobal(event: SwitchGuardObservation): void {
+    try { globalListener?.(event); } catch { /* 阅读器不因消费者回调异常而崩溃 */ }
+  }
+
+  function scheduleGlobalSettle(): void {
+    if (disposed || !globalListener || globalDebounce !== null) return;
+    globalDebounce = setTimer(() => {
+      globalDebounce = null;
+      if (disposed || !globalListener) return;
+      const file = readValid();
+      const nextStatus = globalFileStatus(file);
+      const nextId = file?.lastSwitch?.id ?? null;
+      if (nextStatus !== "idle") {
+        const previous = globalStatus;
+        const changed = previous !== nextStatus;
+        globalStatus = nextStatus;
+        globalLastSwitchId = nextId;
+        if (changed && (nextStatus === "quota_wait" || previous !== "idle")) emitGlobal({ kind: "status", status: nextStatus });
+        return;
+      }
+      globalStatus = "idle";
+      globalLastSwitchId = nextId;
+      emitGlobal({ kind: "settled" });
+    }, debounceMs);
+  }
+
+  function checkGlobal(): void {
+    if (!globalListener || disposed) return;
+    const file = readValid();
+    const nextStatus = globalFileStatus(file);
+    const nextId = file?.lastSwitch?.id ?? null;
+    const idChanged = nextId !== globalLastSwitchId;
+    if (nextStatus !== "idle") {
+      if (globalDebounce !== null) { clearTimer(globalDebounce); globalDebounce = null; }
+      const previous = globalStatus;
+      const changed = previous !== nextStatus;
+      globalStatus = nextStatus;
+      globalLastSwitchId = nextId;
+      if (idChanged) emitGlobal({ kind: "id-changed" });
+      else if (changed && (nextStatus === "quota_wait" || previous !== "idle")) emitGlobal({ kind: "status", status: nextStatus });
+      return;
+    }
+    if (idChanged) globalLastSwitchId = nextId;
+    if (idChanged || globalStatus !== "idle") {
+      // 空闲下新编号或忙→空闲：沿用现有短去抖二次确认，由 settled 统一驱动一次全目标 reconcile。
+      scheduleGlobalSettle();
+    } else {
+      globalStatus = "idle";
+    }
+  }
+
+  function observe(listener: (event: SwitchGuardObservation) => void): () => void {
+    if (disposed) return () => {};
+    globalListener = listener;
+    globalStatus = "idle";
+    globalLastSwitchId = readValid()?.lastSwitch?.id ?? null;
+    if (globalDebounce !== null) { clearTimer(globalDebounce); globalDebounce = null; }
+    ensurePolling();
+    checkGlobal();
+    return () => {
+      if (globalListener !== listener) return;
+      globalListener = null;
+      if (globalDebounce !== null) { clearTimer(globalDebounce); globalDebounce = null; }
+      globalStatus = "idle";
+      globalLastSwitchId = null;
+      if (watchers.size === 0) stopPolling();
+    };
+  }
+
   /**
    * 派单 145：持久切号事实读取。只受文件形状/版本/provider 与“是否 antigravity”约束；
    * 不检查 PID 存活、心跳 TTL 或忙闲相位（那些只决定此刻能否发消息），以便落定后/插件重启后补判。
@@ -217,10 +317,11 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
   }
 
   function ensurePolling(): void {
-    if (disposed || pollTimer !== null || watchers.size === 0) return;
+    if (disposed || pollTimer !== null || (watchers.size === 0 && !globalListener)) return;
     pollTimer = setTimer(() => {
       pollTimer = null;
-      checkAll();
+      if (watchers.size > 0) checkAll();
+      checkGlobal();
       ensurePolling();
     }, pollMs);
     // 目录级 watch 加速感知（原子 rename 在部分平台丢事件，轮询兜底）；不可用环境静默降级。
@@ -228,7 +329,7 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
       const dir = dirname(filePath);
       try {
         if (existsSync(dir)) {
-          const watcher = watch(dir, () => checkAll());
+          const watcher = watch(dir, () => { if (watchers.size > 0) checkAll(); checkGlobal(); });
           watcher.on("error", () => {
             if (dirWatcher === watcher) dirWatcher = null;
             watcher.close();
@@ -303,7 +404,7 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     if (!watcher) return;
     if (watcher.debounce !== null) clearTimer(watcher.debounce);
     watchers.delete(agentId);
-    if (watchers.size === 0) stopPolling();
+    if (watchers.size === 0 && !globalListener) stopPolling();
   }
 
   function dispose(): void {
@@ -312,8 +413,12 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
       if (watcher.debounce !== null) clearTimer(watcher.debounce);
     }
     watchers.clear();
+    globalListener = null;
+    if (globalDebounce !== null) { clearTimer(globalDebounce); globalDebounce = null; }
+    globalStatus = "idle";
+    globalLastSwitchId = null;
     stopPolling();
   }
 
-  return { isBusy, status, lastSwitch, watchAgent, unwatchAgent, dispose };
+  return { isBusy, status, lastSwitch, observe, watchAgent, unwatchAgent, dispose };
 }

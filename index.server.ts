@@ -1,5 +1,5 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { goalControlRpc } from "./shared/goal/contracts.ts";
+import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
 import { requirementRpc } from "./shared/contracts.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
@@ -9,9 +9,23 @@ import { GoalEngine } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
+import {
+  createLocalGoalWake,
+  createRetryScheduler,
+  type RetryScheduler,
+} from "./server/goal/wake-bootstrap.ts";
 
 /** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
 type PaseoApi = PluginHandlerContext["paseo"];
+
+/** 派单147-S B-1：服务端自举的可注入运行参数（宿主只传 server；测试注入时钟/唤醒/日志）。 */
+export interface SessionWorkbenchOptions {
+  wake?: (signal: AbortSignal) => Promise<boolean>;
+  autoWake?: boolean;
+  setTimer?: (callback: () => void, ms: number) => number;
+  clearTimer?: (handle: number) => void;
+  log?: (line: string) => void;
+}
 
 /**
  * 会话工作台统一服务端入口（3 合 1）：
@@ -22,8 +36,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
  * agent.archive.after / workspace.archive.before）各只注册一次，内部合并三模块逻辑；
  * 目标与需求共享同一个按 agentId 串行的 MetadataTransactionManager，绝不互相覆盖。
  */
-export default function contribute(server: PluginServerContext) {
-  const log = (message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`);
+export default function contribute(server: PluginServerContext, options: SessionWorkbenchOptions = {}) {
+  const log = options.log ?? ((message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`));
   const tx = new MetadataTransactionManager();
   const requirements = createRequirementHandlers({ tx });
   // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
@@ -48,16 +62,41 @@ export default function contribute(server: PluginServerContext) {
   });
   const annotations = createAnnotationsHandlers();
   let bound = false;
-  const bind = (paseo: PaseoApi) => {
-    if (bound) return;
+  let disposed = false;
+  let wakeAbort: AbortController | null = null;
+  let wakeLoop: RetryScheduler | null = null;
+  let startupLoop: RetryScheduler | null = null;
+  const retryTimers = { setTimer: options.setTimer, clearTimer: options.clearTimer };
+  const cancelWakeAttempt = () => {
+    const abort = wakeAbort;
+    wakeAbort = null;
+    try { abort?.abort(); } catch { /* abort is best effort */ }
+  };
+  const runStartup = async (): Promise<boolean> => {
+    if (disposed || !bound) return true;
+    const observed = await goal.startObservation();
+    if (!observed || disposed) return observed || disposed;
+    return await goal.startupScan();
+  };
+  const bind = (paseo: PaseoApi, fromWake = false): boolean => {
+    if (bound) return true;
+    if (disposed) return false;
     bound = true;
     currentPaseo = paseo;
     tx.bind(paseo.agents);
     goal.bind(paseo);
-    // 派单 58 §3.2：建立宿主状态变化观察 + 启动扫描全部带目标会话（覆盖 daemon/切号重启）。
-    void goal.startObservation().then(() => goal.startupScan()).catch(error => {
-      log(`目标状态观察/启动扫描失败（非致命）：${sanitizeText(error)}`);
+    // 派单147-S B-1：非自举路径先取消回连；自举 RPC 返回后再由官方 client 自己断开。
+    if (!fromWake) cancelWakeAttempt();
+    // 派单 58 §3.2 + 147-S B-1：观察/启动扫描首次失败仍要有界退避重试，不能一次失败永久失效。
+    startupLoop = createRetryScheduler({
+      label: "目标状态观察/启动扫描",
+      attempt: runStartup,
+      isCancelled: () => disposed || !bound,
+      log,
+      ...retryTimers,
     });
+    startupLoop.start();
+    return true;
   };
 
   const unhooks = [
@@ -105,14 +144,45 @@ export default function contribute(server: PluginServerContext) {
     bind(context.paseo);
     return goal.control(input);
   });
+  // 派单147-S B-1：仅绑定上下文的内部唤醒 RPC；由插件自己的自举连接调用，不暴露给客户端。
+  server.handle(goalWakeRpc, (_input, context) => bind(context.paseo, true));
   server.handle(mobileStateRpc, annotations.mobileState);
   server.handle(annotationsStateSubscription, annotations.watchState);
   server.handle(mobileDiagnosticRpc, annotations.mobileDiagnostic);
   server.handle(webDiagnosticRpc, annotations.webDiagnostic);
   server.handle(annotationSearchRpc, annotations.search);
 
-  // 完整幂等清理：解除钩子 → 停需求服务 → 停批注 → 取消目标定时器 → 事务队列落定。
+  if (options.autoWake !== false) {
+    const wake = options.wake ?? createLocalGoalWake();
+    wakeLoop = createRetryScheduler({
+      label: "目标引擎自举唤醒",
+      attempt: async () => {
+        if (bound || disposed) return true;
+        const abort = new AbortController();
+        wakeAbort = abort;
+        try {
+          const ok = await wake(abort.signal);
+          return ok || bound;
+        } finally {
+          if (wakeAbort === abort) wakeAbort = null;
+        }
+      },
+      isCancelled: () => disposed || bound,
+      log,
+      ...retryTimers,
+    });
+    // 贡献完成后异步开始，不阻塞插件启动；只回连调用本插件 goal.wake。
+    wakeLoop.start();
+  }
+
+  // 完整幂等清理：取消自举重试/在途连接 → 解除钩子 → 停需求/批注/目标/事务。
   return async () => {
+    disposed = true;
+    cancelWakeAttempt();
+    const pendingLoops = [wakeLoop, startupLoop].filter((loop): loop is RetryScheduler => loop !== null);
+    wakeLoop = null;
+    startupLoop = null;
+    await Promise.allSettled(pendingLoops.map(loop => loop.stop()));
     for (const unhook of unhooks) unhook();
     await requirements.dispose();
     annotations.dispose();
