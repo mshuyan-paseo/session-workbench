@@ -84,7 +84,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.3.4（2026-12-23）
 
 - 派单 171（R69）需求面板元信息克制展示：去掉无意义占位行——不再渲染「还差：未填写」，未显式设置 `size` 的旧条目不画默认兜底「中」徽标（`requirementSizeOf`/`sortRequirements` 仍按默认 `medium` 排序，工具 schema、共享索引格式与排序算法零改动），已关闭（`done`/`cancelled`，含已并入）条目不再显示剩余大小徽标与「还差：…」，只按需保留有历史意义的「批次：…」「已并入 Rx」等标签；某条没有任何实际要显示的元信息时整行不渲染元信息 `<View>` 容器（连 `marginTop: 2` 都不占，桌面宽屏 32 / 触屏 44 保持原生最小行高）。显式 `size`（含显式 `medium`）与 `remaining.trim()` 非空时照常展示，`等待 Rx`、批次与已并入标签以及展开态等待依据/原要求/完成标准/备注全部保留；仅改 `client/requirements/card.tsx` 展示与测试、文档。先红后绿：旧 v0.3.3 `da7a566` 上新增 `tests/requirements/r69-meta-display.test.ts` 7/7 红、真实结构测试 R69 2/2 红、真实无头 Chromium 新增 R69 检查在旧实现收到旧数据行元信息 `中`+`还差：未填写` 而红；实现后全绿，真实浏览器全套 66 checks PASS，前后对比截图与基线日志在 `artifacts/self-check-133/fix-171/`（不入 Git）。
 
