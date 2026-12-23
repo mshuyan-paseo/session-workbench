@@ -78,6 +78,12 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
+### Unreleased
+
+- **v0.3.1 修复：通过 Paseo 宿主正常安装或自动更新后可直接启动（家-pc v0.3.0 安装失败）**
+  - **给用户的变化**：v0.3.0 开始，工作台启动时需要使用随插件安装的 `@getpaseo/client`，但安装清单漏写了“先安装运行时依赖”这一步，导致家-pc 在宿主里更新 v0.3.0 时编译找不到 `@getpaseo/client/node/lean`，更新失败并继续运行旧版 v0.2.1。v0.3.1 已在清单补上宿主认可的 `npm ci --omit=dev`，由宿主导入新版本时先安装工作台自己的运行依赖再编译启动；不需要手工删除重装，目标正文、需求、批注和旧目标迁移行为均不变。仍支持 Paseo `>=0.22.2`，SDK 对齐 0.22.3。
+  - **防复发门禁**：同步新版 `scripts/check-host-compile.mjs`。`--managed-install` 现在严格按真实 Paseo 0.22.3 宿主规则执行：仓库外干净副本中按 `paseo-plugin.json` 的 `build` 逐条原样运行；清单没写 `build` 就什么都不安装；有运行时 `dependencies` 却无安装步骤直接失败；`build` 试图运行仓库内脚本（如账号插件 v0.8.2 的 `node scripts/embed-runtime.mjs`）直接失败；依赖安装参数不同（灵动岛含 `--ignore-scripts`）或无依赖插件照常通过并真实编译。母版自测旧版 0/4→新版 4/4；证据与真实隔离宿主从 v0.2.1 Git 安装再 `paseo plugin update` 升级 v0.3.1 的安装、运行、旧目标迁移记录见 `fix-154/report-154-b.md` 第五阶段（不入 Git）。
+
 ### v0.3.0（2026-12-23）
 
 - **本版给用户带来的变化（发版说明）**
