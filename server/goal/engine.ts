@@ -95,6 +95,7 @@ export interface GoalHostRow {
   label?: string | null;
   status: string;
   connectedAt?: string | null;
+  enabled?: boolean;
 }
 
 export interface GoalHostClient {
@@ -292,6 +293,8 @@ export class GoalEngine {
   private observationUnsub: (() => void) | null = null;
   private observation: GoalListSubscription | null = null;
   private background = new Set<Promise<unknown>>();
+  /** R52：运行中观测到远端等待后立即落盘的异步快照写入；回合钩子开始前先收敛，防丢失中间态。 */
+  private remoteCaptures = new Map<string, Set<Promise<void>>>();
   private switchGuard: SwitchGuard | undefined;
   /** 派单147-S B-2：本引擎当前可见的 antigravity 目标（全局守卫观察只在非空时存在一份）。 */
   private guardTargets = new Set<string>();
@@ -1008,6 +1011,7 @@ export class GoalEngine {
     if (this.disposed) return;
     try {
       const agentId = event.agent.id;
+      await this.settleRemoteCaptures(agentId);
       const entries = await this.turnEntries(agentId, event.turnId);
       const text = lastUserMessageText(entries);
       const command = text === null ? null : parseGoalCommand(text);
@@ -1071,6 +1075,7 @@ export class GoalEngine {
     if (this.disposed) return;
     try {
       const agentId = event.agent.id;
+      await this.settleRemoteCaptures(agentId);
       const entries = await this.turnEntries(agentId, event.turnId);
       const text = lastUserMessageText(entries);
       const command = text === null ? null : parseGoalCommand(text);
@@ -1401,6 +1406,55 @@ export class GoalEngine {
     ].join("|"));
   }
 
+  /**
+   * R52 补洞：回合处于 running 时收到 waitingOn>localWaitingOn 的原始快照，说明本回合已派出远端任务。
+   * 必须在 onAgentUpdate 入口立即记录，不能等 200ms 去抖后的 reconcile（期间 waitingOn 可能已归零）。
+   * 只读主机目录并持久化事实，不排任何轮询；运行中重复/相同内容由 patchGoal 的 sameJson 去重不重复写。
+   */
+  private observeRunningRemoteWait(agent: GoalAgentListItem, goal: GoalDoc): void {
+    const agentId = agent.id;
+    if (!agentId || this.disposed || goal.paused === true || !goalVisible(goal)) return;
+    const waitingOn = agent.waitingOn ?? 0;
+    const localWaitingOn = agent.localWaitingOn ?? 0;
+    if (waitingOn <= localWaitingOn) return;
+    const running = agent.status === "running" || agent.status === "initializing" || agent.nextTurnPending === true;
+    if (!running) return;
+    const work = this.captureRunningRemoteWait(agentId, goal).catch(error => this.fail("运行中远端等待记录", error));
+    let set = this.remoteCaptures.get(agentId);
+    if (!set) { set = new Set(); this.remoteCaptures.set(agentId, set); }
+    set.add(work);
+    this.track(work);
+    void work.then(() => {
+      const current = this.remoteCaptures.get(agentId);
+      current?.delete(work);
+      if (current && current.size === 0) this.remoteCaptures.delete(agentId);
+    });
+  }
+
+  /** 等待同一会话已启动的运行中快照落盘（含落盘过程中新到达的），不新增查询或定时器。 */
+  private async settleRemoteCaptures(agentId: string): Promise<void> {
+    for (;;) {
+      const set = this.remoteCaptures.get(agentId);
+      if (!set || set.size === 0) return;
+      await Promise.allSettled([...set]);
+    }
+  }
+
+  /**
+   * 记录“本次回合运行中确实出现过远端等待”的权威事实。主机目录暂时不可用、没有在线候选或探针无法确认时
+   * 由 recordAuthoritativeRemoteHosts / evaluateRemoteWait 落为 unconfirmed/offline，绝不把空 hosts 当已确认完成。
+   */
+  private async captureRunningRemoteWait(agentId: string, goal: GoalDoc): Promise<void> {
+    if (this.disposed) return;
+    const rw = await this.recordAuthoritativeRemoteHosts(agentId, goal);
+    if (rw === undefined || this.disposed) return;
+    await this.patchGoal(agentId, (fresh, at) => {
+      if (this.disposed || !goalVisible(fresh) || fresh.paused === true) return null;
+      if (sameJson(fresh.remoteWait, rw) && fresh.waitingLocal === undefined) return null;
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: rw, waitingLocal: undefined });
+    });
+  }
+
   onAgentUpdate(payload: any): void {
     if (this.disposed || !payload) return;
     if (payload.kind === "remove") { this.fingerprint.delete(payload.agentId); this.syncGuardTarget(payload.agentId, null, null); return; }
@@ -1411,6 +1465,8 @@ export class GoalEngine {
     const goal = parseGoalDoc(agent.metadata, id);
     this.syncGuardTarget(id, agent.provider, goal);
     if (!goalVisible(goal)) { this.fingerprint.delete(id); return; }
+    // 先于指纹去重/去抖计时器：每个原始快照都在入口立即确认是否处于“运行中且远端等待为正”。
+    this.observeRunningRemoteWait(agent, goal);
     const fp = this.fingerprintOf(agent, goal);
     if (this.fingerprint.get(id) === fp) return;
     this.fingerprint.set(id, fp);
@@ -1574,6 +1630,24 @@ export class GoalEngine {
       }
     }
 
+    // 2.5) R52：运行中的权威快照已显示 waitingOn>localWaitingOn（本回合正在等远端任务）：立即记录候选主机事实，
+    // 不等到 idle；只读目录落盘、不排轮询。否则回合内断线使 waitingOn 归零后，结束回合会误以为无等待而续跑。
+    if ((snap.status === "running" || snap.status === "initializing") && goal.paused !== true) {
+      const waitingOn = snap.waitingOn ?? 0;
+      const localWaitingOn = snap.localWaitingOn ?? 0;
+      if (waitingOn > localWaitingOn) {
+        const rw = await this.recordAuthoritativeRemoteHosts(agentId, goal);
+        if (rw !== undefined) {
+          const updated = await this.patchGoal(agentId, (fresh, at) => {
+            if (!goalVisible(fresh) || fresh.paused === true) return null;
+            if (sameJson(fresh.remoteWait, rw) && fresh.waitingLocal === undefined) return null;
+            return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: rw, waitingLocal: undefined });
+          });
+          if (updated) goal = updated;
+        }
+      }
+    }
+
     // 3) 等待事实：本机子会话/后台工作/跨主机远端等待（断线、重连稳定期、子会话复核），绝不设上限、到期不续跑。
     if ((snap.status === "idle" || snap.status === "closed") && goal.paused !== true) {
       const waitingOn = snap.waitingOn ?? 0;
@@ -1619,20 +1693,16 @@ export class GoalEngine {
           if (updated) goal = updated;
           if (localPre) { this.cancelTimers(agentId); return; }
         } else if (goal.remoteWait && goal.remoteWait.unconfirmed === true) {
-          // 观测等待时主机目录不可用、没有记录到主机：主机目录恢复可用前继续等待。
-          const hostsApi = this.api().hosts;
-          let listed = false;
-          if (hostsApi?.list) {
-            try { await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS); listed = true; } catch { listed = false; }
-          }
-          if (!listed) {
-            this.cancelTimers(agentId);
-            this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
-            return;
-          }
-          const updated = await this.patchGoal(agentId, (fresh, at) => stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) }));
+          // 观测等待时主机目录不可用或无法定位主机：与已记录候选同一公开接口核验路径（稳定期+探针），无法核实绝不续跑。
+          const evaluated = await this.evaluateRemoteWait(agentId, goal.remoteWait, now);
+          const updated = await this.patchGoal(agentId, (fresh, at) => {
+            if (sameJson(fresh.remoteWait, evaluated.rw)) return null;
+            return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: evaluated.rw });
+          });
           if (updated) goal = updated;
-          if (localPre) { this.cancelTimers(agentId); return; }
+          this.cancelTimers(agentId);
+          this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
+          return;
         } else {
           if (localPre && goal.waitingLocal !== true) {
             const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, waitingLocal: true }));
@@ -1709,17 +1779,11 @@ export class GoalEngine {
     }
   }
 
-  private async recordAuthoritativeRemoteHosts(agentId: string, goal: GoalDoc): Promise<GoalRemoteWait | undefined> {
-    const hostsApi = this.api().hosts;
-    const prev = goal.remoteWait;
-    // 旧宿主/替身未提供 hosts 接口：不做跨主机持久等待（真实 Paseo 0.22.2 始终提供）。
-    if (!hostsApi?.list) return undefined;
-    let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
-    try {
-      directory = await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-    } catch {
-      return { ...(prev ?? { hosts: [] }), unconfirmed: true, offline: undefined, childrenUnknown: undefined };
-    }
+  /**
+   * 将主机目录快照收敛为等待候选：已有候选原样保留并刷新在线连接指纹；无任何候选但已有权威的
+   * “远端等待为正”观测时，至少把目录中未禁用的其他主机列为离线/不可核实候选，绝不伪造成空的已确认记录。
+   */
+  private remoteWaitCandidates(directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> }, prev?: GoalRemoteWait): GoalRemoteWaitHost[] {
     const selfId = directory.self?.serverId;
     const byId = new Map<string, GoalRemoteWaitHost>((prev?.hosts ?? []).map(h => [h.serverId, { ...h }]));
     for (const row of directory.hosts ?? []) {
@@ -1727,8 +1791,30 @@ export class GoalEngine {
       if (row.status !== "online" || !row.connectedAt) continue;
       byId.set(row.serverId, { serverId: row.serverId, label: row.label ?? byId.get(row.serverId)?.label ?? null, connectedAt: row.connectedAt });
     }
-    const rw: GoalRemoteWait = { hosts: [...byId.values()] };
+    if (byId.size === 0) {
+      for (const row of directory.hosts ?? []) {
+        if (!row?.serverId || row.serverId === selfId || row.enabled === false || row.status === "disabled") continue;
+        byId.set(row.serverId, { serverId: row.serverId, label: row.label ?? null, connectedAt: null });
+      }
+    }
+    return [...byId.values()];
+  }
+
+  private async recordAuthoritativeRemoteHosts(agentId: string, goal: GoalDoc): Promise<GoalRemoteWait | undefined> {
+    const hostsApi = this.api().hosts;
+    const prev = goal.remoteWait;
+    // 旧宿主/替身未提供 hosts 接口：不做跨主机持久等待（真实 Paseo 0.22.2+ 始终提供）。
+    if (!hostsApi?.list) return undefined;
+    let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
+    try {
+      directory = await this.withTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    } catch {
+      return { ...(prev ?? { hosts: [] }), unconfirmed: true, offline: undefined, childrenUnknown: undefined };
+    }
+    const rw: GoalRemoteWait = { hosts: this.remoteWaitCandidates(directory, prev) };
     if (prev?.since !== undefined) rw.since = prev.since;
+    // 已权威观测到 waitingOn>localWaitingOn，但目录给不出任何可定位主机：按状态未知继续等待，不能当已确认无等待。
+    if (rw.hosts.length === 0) rw.unconfirmed = true;
     return rw;
   }
 
@@ -1742,7 +1828,13 @@ export class GoalEngine {
       return { rw: { ...rw, unconfirmed: true, offline: undefined, childrenUnknown: undefined }, resolved: false };
     }
     const byId = new Map((directory.hosts ?? []).map(row => [row.serverId, row]));
-    const next: GoalRemoteWait = { hosts: rw.hosts.map(h => ({ ...h })) };
+    let hosts = rw.hosts.map(h => ({ ...h }));
+    if (hosts.length === 0) {
+      // 观测时目录失败/无在线候选的 unconfirmed 记录：目录恢复后据实落为具名候选并照常稳定期+探针，不直接放行。
+      hosts = this.remoteWaitCandidates(directory, undefined);
+      if (hosts.length === 0) return { rw: { hosts: [], unconfirmed: true, offline: undefined, childrenUnknown: undefined, ...(rw.since !== undefined ? { since: rw.since } : {}) }, resolved: false };
+    }
+    const next: GoalRemoteWait = { hosts };
     if (rw.since !== undefined) next.since = rw.since;
     let stableUntil = rw.stableUntil;
     const offline: string[] = [];
