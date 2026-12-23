@@ -769,7 +769,87 @@
   - `tests/shared/host-install-manifest.test.ts` :: `派单154-B R53 宿主安装契约：运行时依赖 @getpaseo/client 必须由清单 build 的 npm ci --omit=dev 安装，且仓库携带 host-faithful managed-install 母版`
   - 母版自测（不在仓内绑定，维护目录运行）：`paseo-plugins-repos/scripts/check-host-compile-selftest.mjs` 4条历史/对照组用例；证据 `fix-154/evidence-c/host-compile-selftest-{red1,green1}.log`。
 
+### REQ-26：会话交互式多选卡片（通道 A，R48 + R62，独立发版 v0.3.2）
+- 状态：`active`
+- 来源：用户原话（2026-12-22）：「在会话让我确认的时候，应该用多选卡片的形式，然后让我多选之后点击发送就可以了，不要一下子给我很多文字，然后让我回复 123456 这种的，这样子用户体验特别差。」+ 派单 155/161（含 16:50 追加修正）+ 派单 167（脱离续跑重构、不带 `waiting-user`，基于 `0bf1914` 单独发版 v0.3.2）。
+- 原始需求：当会话需要用户从 ≥2 个离散条目中挑选或确认（如日报筛选发送、待办勾选、文件列表确认）时，AI 调用工具弹出交互式多选卡片（支持分组、默认勾选、说明、多个自定义动作按钮如「发送所选 / 今天不发」），用户勾选后一键发送，不再用大段编号文字让用户手打 `123456` 回复。Antigravity、DSH（`dsh-managed`）与定时任务创建的顶层会话均可用；桌面与手机严格按宿主 `layout.compact` 区分提供紧凑美观的交互体验；提交后跨设备/刷新保持已提交摘要，双端并发首写获胜，发送失败保留已选并可重试（不重复发消息），过期/归档明确提示不可提交。
+- 验收场景与真实宿主契约：
+  1. 工具 `request_user_choices` 经 `agent.open.before` 附着，开放范围与 requirement/goal 同过滤（`shouldInjectChoiceTools`：交互根会话、非 background、非 history、无 `paseo.parent-agent-id` 父标签），尊重 `capabilities.tools/disabledTools/appendSystemPrompt`。0.22.3 宿主源码核实：Antigravity 与 DSH（`dsh-managed`）均经 HTTP MCP 暴露，定时任务顶层会话以 `purpose:"interactive"` 创建且无父标签同样注入；工具立即返回不触发原生 permission 请求，天然兼容定时任务。
+  2. 时间线匹配双形态：Antigravity `item.mcp.server==="paseo" && item.mcp.tool===CHOICES_TOOL`；DSH `name` 为 `mcp__paseo__<tool>`/`mcp_paseo_<tool>`/`paseo.<tool>`。`matchChoiceToolCall` 校验 `detail.input` 可被 `choiceCardInputSchema` 解析后才渲染；以 `choiceInputKey` 指纹（服务端/客户端同算）定位 `agent.metadata["session-workbench-choices"]` 权威卡片，不依赖 tool_call output。
+  3. 提交态经 `useAgent` 响应式读 `agent.metadata["session-workbench-choices"]`（不烘焙进 transform 缓存）；写入与目标/需求共享按 agentId 串行的 `MetadataTransactionManager`（`createChoiceHandlers` 仅在自建 tx 时销毁 tx，绝不提前销毁共享 tx）；回传经 `agents.ref(agentId).send(text,{messageId,activeTurnBehavior:"steer"})`，确定性 messageId `session-workbench:choices:<agentId>:<cardId>`；归档 `agent.archive.after` 无本模块键零 RPC 跳过，有卡片时标 `archivedAt` 拒绝提交。本版不注册也不依赖 `waiting-user`。
+  4. 状态机（派单 161 紧凑简洁设计 + 16:50 追加修正，桌面/手机严格按宿主传入的 `layout.compact` 区分，不靠窗口宽度自判）：awaiting 头部合并为一行（左标题 14/600 最多两行、去掉装饰图标；右灰色「已选 X/Y」，>5 条加无底色文字按钮「全选/清空」，手机热区 ≥40）；有 hint 时紧跟标题间距 2；条目行单行桌面 32 / 手机 40、行距 0、水平内边距 8、圆角 6、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选不铺灰底（仅桌面悬停/键盘聚焦浅底/焦点框）；多行条目（带说明或换行标题）上下内边距统一为手机 8 / 桌面 6，相邻条目视觉间隔差 ≤4px；长标题自然换行不截断；分组组名 12 灰色、组前 8（首组 0）组后 2；底部按钮桌面 30 / 手机 40、主实心/次描边或无底色/危险用危险色文字、零勾选禁用主按钮并将原因写入无障碍提示（删除“请至少勾选一项后再提交”文本行，勾选前后卡片高度不跳变），服务端同样拒绝零勾选；提交中按钮显示「发送中…」且宽度不跳变、防重复点击；RPC 失败经 `formatDisplayError` 展示中文脱敏错误且零路径泄漏；submitted 收成摘要（头部右侧「已提交」，次行「动作 · N 项 · HH:mm」，所选条目最多 3 行超出「展开全部」，无旧标签/提示；零选纯动作仅显示动作名与时间）；expired/archived 仅标题+右侧状态+一行说明不列条目；send_failed 保留已选摘要 + 红色短句「发送失败」+「重试」（messageId 不变，服务端写脱敏按卡节流 warning）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
+  5. 入参上限整批拒绝：title≤120、hint≤300、items 1–50（id≤32 字符集 `^[a-z0-9][a-z0-9_-]*$`、label≤160、description≤300）、groups≤8、actions 1–4（label≤40）、ttlHours 1–168；items/actions id 唯一、groupId 必须存在、至少一个 `submitsSelections:true`。每会话保留最近 20 张，超出只淘汰最旧已提交卡、未提交卡绝不淘汰。
+  6. 移动端与可读性（派单 161 修订触屏行高：由 44pt 调整为 40pt，依据是本设计条目行与行相连、行距 0 且整行可点；其余可读性与布局门槛均不放宽）：内联时间线条目，卡片圆角 12 / 1px 边框 / 内边距 12 / 区块间距 8 / 无阴影；手机所有可点元素（勾选行、全选/清空、底部动作、展开全部、下方还有内容）高度 ≥40pt；列表滚动容器 `flexShrink:1, minHeight:0`，基于实际测量内容高度与滚动位置判定（桌面最大高度 420、手机 360；超出部分不足 1 行半直接完整显示不出现滚动；仍需滚动且未到底时下沿固定占位显示细分隔线与灰色小字「下方还有内容」，点击向下滚动一屏，滚到底后隐藏且底部按钮不跳动），50 条可滚到底且头部与按钮始终可见、390 宽不溢出；浅/深真实主题下全部状态可见文字 WCAG 对比度达标（正文 ≥4.5:1、次要 ≥3:1）；键盘 Tab/空格可操作。测试默认证据目录收回 `tmpdir()`，收尾采用 5s 有界超时 + SIGKILL + `closeAllConnections`。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/choices/contract.test.ts` :: `schema: 合法最小卡片通过`
+  - `tests/choices/contract.test.ts` :: `schema: 至少一个 submitsSelections:true 动作（refine）`
+  - `tests/choices/contract.test.ts` :: `schema: items 1–50、groups≤8、actions 1–4 上限`
+  - `tests/choices/contract.test.ts` :: `schema: 标题≤120、label≤160、description≤300、id≤32 且字符集`
+  - `tests/choices/contract.test.ts` :: `schema: ttlHours 1–168，缺省默认 72`
+  - `tests/choices/contract.test.ts` :: `schema: groupId 必须存在于 groups`
+  - `tests/choices/contract.test.ts` :: `inputKey: 同入参同指纹、与字段顺序无关、不同入参不同指纹`
+  - `tests/choices/contract.test.ts` :: `matcher: Antigravity mcp 形态命中`
+  - `tests/choices/contract.test.ts` :: `matcher: DSH 三种 name 拼法均命中（mcp__paseo__ / mcp_paseo_ / paseo.）`
+  - `tests/choices/contract.test.ts` :: `matcher: 非本工具 / input 不可解析 → 不命中`
+  - `tests/choices/contract.test.ts` :: `matcher: 其它 MCP server 不误匹配`
+  - `tests/choices/contract.test.ts` :: `view: awaiting / submitted / expired / archived / send_failed`
+  - `tests/choices/contract.test.ts` :: `message: 固定围栏 + JSON 含 cardId/action/selectedIds/messageId`
+  - `tests/choices/contract.test.ts` :: `prompt: 含工具名时注入简短指引（≤6 行），不含时不注入`
+  - `tests/choices/contract.test.ts` :: `filter: 交互根会话（含定时任务顶层会话）注入；background/非交互/父标签拒绝`
+  - `tests/shared/unified-server.test.ts` :: `统一入口：R48 工具经真实 open.before 链提供给 Antigravity、DSH 与定时任务顶层会话（子会话/background 不附着）`
+  - `tests/choices/service.test.ts` :: `create: 工具立即返回 awaiting_user + cardId，落盘 metadata`
+  - `tests/choices/service.test.ts` :: `create: 非法入参整批拒绝 isError，不落盘`
+  - `tests/choices/service.test.ts` :: `submit: 首写获胜，回传消息含确定性 messageId 与 steer`
+  - `tests/choices/service.test.ts` :: `submit: 重复提交幂等，首写获胜不产生第二条消息`
+  - `tests/choices/service.test.ts` :: `submit: 未知 actionId 或未知 selectedIds 拒绝，不落盘不发消息`
+  - `tests/choices/service.test.ts` :: `submit: 纯动作 submitsSelections false 不携带勾选`
+  - `tests/choices/service.test.ts` :: `submit: send 失败转 send_failed，选择保留，可重试且 messageId 不变`
+  - `tests/choices/service.test.ts` :: `submit: 已过期卡片拒绝提交`
+  - `tests/choices/service.test.ts` :: `archive: 归档后卡片视图 archived，提交拒绝`
+  - `tests/choices/service.test.ts` :: `prune: 超过 20 张淘汰最旧已提交卡，未提交卡不淘汰`
+  - `tests/choices/service.test.ts` :: `concurrency: 同卡并发提交首写获胜，仅一条消息`
+  - `tests/choices/service.test.ts` :: `openBefore: 交互根会话附着工具与提示词`
+  - `tests/choices/service.test.ts` :: `openBefore: background 与父标签会话不附着`
+  - `tests/choices/service.test.ts` :: `openBefore: capabilities.tools false 不附着工具`
+  - `tests/choices/service.test.ts` :: `metadata 键独占：不触碰其它模块键`
+  - `tests/choices/service.test.ts` :: `submit: 提交类动作零勾选服务端拒绝（不只客户端禁用）`
+  - `tests/choices/service.test.ts` :: `submit: 发送失败写脱敏 warning 日志且按卡节流`
+  - `tests/choices/service.test.ts` :: `dispose: 共享 MetadataTransactionManager 不被 choices.dispose 提前销毁`
+  - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染日报多选卡片（标题+2 分组+8 勾选行且全部可见无截断）`
+  - `tests/choices-browser.mjs` :: `桌面: 紧凑行高 32±1、行间距 0、勾选框可区分且已选行不铺灰底、按钮左右内边距≥10px、可见边框`
+  - `tests/choices-browser.mjs` :: `桌面: 勾选前后卡片高度不变；零勾选禁用主按钮并写入无障碍提示`
+  - `tests/choices-browser.mjs` :: `桌面: 头部单行「已选 X/Y」+「全选/清空」无底色文字按钮`
+  - `tests/choices-browser.mjs` :: `桌面: DSH name 形态渲染卡片与长标题自然换行不溢出`
+  - `tests/choices-browser.mjs` :: `桌面: 勾选切换（真实点击）与键盘 Tab/空格操作`
+  - `tests/choices-browser.mjs` :: `桌面: 提交中显示「发送中…」且按钮宽度不跳变、防重复点击`
+  - `tests/choices-browser.mjs` :: `桌面: 提交后收成紧凑摘要（含 3 行折叠与「展开全部」、无旧标签与提示）`
+  - `tests/choices-browser.mjs` :: `桌面: 纯动作「今天不发」仅显示动作名与时间，不携带勾选`
+  - `tests/choices-browser.mjs` :: `桌面: 超出不足 1 行半（14 条=448px < 420+48）直接完整显示，不出现滚动与提示`
+  - `tests/choices-browser.mjs` :: `桌面: 恰好落在行边界仍需滚动时显示分隔线+「下方还有内容」，点击滚一屏，到底隐藏且按钮不跳动`
+  - `tests/choices-browser.mjs` :: `桌面: 50 项长列表最大高度 420 显示「下方还有内容」，点击可滚、滚到底提示消失且按钮不跳动`
+  - `tests/choices-browser.mjs` :: `桌面: 已过期只读（标题+右侧状态+一行说明，不列条目）`
+  - `tests/choices-browser.mjs` :: `桌面: 会话已归档只读（标题+右侧状态+一行说明，不列条目）`
+  - `tests/choices-browser.mjs` :: `桌面: 发送失败保留已选摘要、红色短句「发送失败」、按钮「重试」（messageId 不变）`
+  - `tests/choices-browser.mjs` :: `桌面: 提交 RPC 报错经 formatDisplayError 脱敏展示且零路径泄漏`
+  - `tests/choices-browser.mjs` :: `桌面: 并发提交首写获胜，仅一条消息`
+  - `tests/choices-browser.mjs` :: `桌面: 跨页同步（第二页见已提交态）`
+  - `tests/choices-browser.mjs` :: `手机: 行高 40±1、行间距 0、所有可点元素高度≥40px`
+  - `tests/choices-browser.mjs` :: `手机: 渲染+勾选+全选+提交+展开全部全链路（含可点热区≥40）`
+  - `tests/choices-browser.mjs` :: `手机: 多行条目（带说明/换行标题）上下内边距统一为 8，相邻条目视觉间隔差≤4px`
+  - `tests/choices-browser.mjs` :: `手机: 超出不足 1 行半（10 条=400px < 360+60）直接完整显示，不出现滚动与提示`
+  - `tests/choices-browser.mjs` :: `手机: 50 条长列表最大高度 360 显示「下方还有内容」（高≥40），滚到底隐藏且按钮不跳动`
+  - `tests/choices-browser.mjs` :: `手机: 卡片与长标题不溢出 390 窄屏 viewport`
+  - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 40±1pt 且行间距 0（派单 161 紧凑设计）`
+  - `tests/choices-native.mjs` :: `原生: 全部可点按钮命中区 ≥40pt（含全选与底部动作）`
+  - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0/maxHeight:360（不塌陷，含下方还有内容提示）`
+  - `tests/choices-native.mjs` :: `原生: 长列表滚到底末条可见且提示消失按钮不跳动`
+  - `tests/choices-native.mjs` :: `原生: 窄屏卡片不溢出且提交摘要完整`
+  - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
+
 ## 非目标与显式取舍
+
+- 多选卡片 v1 不做自由文本输入；不向子会话/background/非交互会话开放（与 requirement/goal 同过滤；只读会话无 workspace.write 权限时模型退回文字编号列表）；v0.3.2 独立发版不含 R50 `waiting-user`，后续再接回。
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
 - 目标续跑上限默认 30：达到后只停续跑、不自动关闭目标，等待用户处置（派单 §1 明确）。
@@ -784,6 +864,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 167，R48 + R62 多选卡片脱离续跑重构、不带 `waiting-user`，基于 `0bf1914` 独立发版 **v0.3.2**）：① 新增 **REQ-26**（避开 `0bf1914` 已占用的 REQ-25 托管安装门禁），从 `feat/choice-card-r57` 纯净移植 `shared/choices.ts`、`server/choices/**`（取 `87043fb`，零 `waiting-user` 依赖）、`client/choices/**`（取 `bc58bd7`，含派单 161 紧凑设计与 16:50 显式滚动提示/多行行距一致修正）、`tests/choices*` 与 `tests/shared/rn-test-primitives.jsx`（测试页面 RN-web 样式展开与真实 Lucide 图标保真），并接入 `index.server.ts`/`index.client.tsx`/`package.json`；② `goal` 运行时与协议目录（`shared/goal/**`、`server/goal/**`、`client/goal/**`）零改动，仅同步测试桩（`tests/goal/r147-bootstrap-observer.test.ts` RPC 总数 8→9 与结构测试客户端替身 `addTimelineRenderer`/`addTimelineTransformer`）；③ 同步门禁母版 `scripts/check-docs.mjs`、`scripts/check-host-compile.mjs` 与 `server/local-daemon-connection.ts`；④ 经真实 Paseo 0.22.3 隔离网页端完成桌面与 390 宽「显示 → 勾选 → 提交 → 会话收到所选内容」全链路实测与全套门禁验收后按选项 B 发版 v0.3.2。
 - `2026-12-23`（派单 154-B R53 上线安装事故修复，基线 dev `v0.3.0`/`4766385`，patch 目标 v0.3.1）：家-pc真实Git更新v0.3.0失败仍运行v0.2.1（日志`artifacts/upgrade-0223/sw030-home-pc.log`: `server/goal/wake-bootstrap.ts:1:37 Could not resolve "@getpaseo/client/node/lean"`）。根因：v0.3.0新增运行时依赖但`paseo-plugin.json`缺`build`，真实Paseo0.22.3宿主不自动装dependencies；门禁`--managed-install`不看清单永远硬编码`npm ci --omit=dev`掩盖缺陷。修复：①本仓清单补`build:[["npm","ci","--omit=dev"]]`；②母版`paseo-plugins-repos/scripts/templates/check-host-compile.mjs`（真实0.22.3 `manifest.js`/`preparation-build.js`核实）新增静态审计（runtime deps无npm安装步骤FAIL；build执行仓内脚本FAIL）及host-faithful managed-install（仓库外干净副本、无NODE_PATH/仓库node_modules逃逸断言、逐条原样执行清单build、无build零安装、再真实编译）；新增维护自测`scripts/check-host-compile-selftest.mjs`，旧母版红0/4→新母版绿4/4；未修真实v0.3.0 normal/managed与真实v0.8.2快照均静态exit1；reporter(含`--omit=dev --ignore-scripts`)与无依赖cross-host真实编译PASS；修后本仓Node24与免安装Node20.19.0/npm10.8.2均按清单`npm ci --omit=dev`装出runtime client并编译PASS（Node20首次共享系统TEMP mkdtemp EPERM环境失败日志保留，改专用可写TEMP后成功；npm EBADENGINE仅针对dev-only锁内包的warn exit0）；③`sync-gates --apply --repos session-workbench`只同步工作台，其他仓旧母版未动；④新增REQ-25与仓内安装契约回归；真实隔离宿主v0.2.1 Git安装→`paseo plugin update` v0.3.1安装/运行/旧目标迁移证据见`fix-154/report-154-b.md`第五阶段；正式v0.3.1发版待互斥门禁通过后原子推送。业务运行代码与v0.3.0用户可见行为零回退。
 - `2026-12-23`（派单 154-B R52 补洞，基线 dev `dabc915`，独立提交，仅推 dev 不发版不改版本号）：**先红后绿证实主控疑点**。红基线 `fix-154/evidence-b/r52-running-remote-red1.log`：新增4条中3红1绿——①运行中 waitingOn 升高后断线归零、正常 completed，旧代码 `remoteWait` 始终 undefined；②等待一升高立即归零（200ms去抖合并窗），旧代码同样无事实；③运行中目录已无在线候选，旧代码无事实无法保持等待；④从未派远端子会话+无关主机离线原代码即绿（零hosts查询正常续跑）。修复 `server/goal/engine.ts` 小范围：`GoalHostRow.enabled?`；新增 `remoteCaptures` 收敛运行中快照捕获；`observeRunningRemoteWait` 在 `onAgentUpdate` 指纹去重/去抖前入口捕获；`captureRunningRemoteWait` 复用 `recordAuthoritativeRemoteHosts`/`patchGoal`，sameJson 不重复写；`onTurnBefore/onTurnAfter` 先 `settleRemoteCaptures`；`reconcileNow` 运行中 positive 权威快照同样记录（只写事实不排轮询）；`remoteWaitCandidates` 仅已有候选/在线主机，或全无候选时的未禁用离线候选；目录失败/完全无可定位主机返回 `unconfirmed`；`evaluateRemoteWait` 对 `unconfirmed` 空候选目录恢复后先具名再稳定期+探针，不再仅据目录可读放行；`unconfirmed` 后续走同一轮询核验路径。绿：`r52-running-remote-green-final.log` 24/24；全 goal `r52-goal-tests-green1.log` 275/275；`r52-typecheck2.log` 通过；R52 后 `npm run build:check` → `r52-build-check.log` PASS（host=0.22.3 installedSdk=0.22.3，serverBytes=5047692）。**真实隔离双守护进程** `fix-154/logs/r52verify-master-1797997134736/result-r52.json` `ok:true`（控制台 `evidence-b/r52-real-dual-daemon-console-final.log`）：两套全新 PASEO_HOME 真实 Paseo 0.22.3 daemon，master `srv_Z5GCT2utgn_A` 注册 cage `srv_RTiLid5jLrR3` online，routed `hosts.client(cage).agents.create(parent={master,serverId})` 在 cage 启动真实 running 子会话，master父 running 实际 `waitingOn=1/localWaitingOn=0` 时待发引擎已落 `remoteWait.hosts[cage].connectedAt=2026-12-23T03:39:56.445Z`。经官方 `hosts.update(enabled:false)` 断开连接后 host disabled、cage子进程保持 running、master父仍 running 而真实 `waitingOn` 降为0；父回合在断线中正常 completed（goal `lastTurn.outcome=completed`、`remoteWait.offline=["cage"]`、计数0），断线实际保持61019ms，期间多次采样自动目标续跑提示 **0**。重新启用后新连接 `connectedAt=2026-12-23T03:41:13.211Z`，高频真实采样捕获 **online 但 waitingOn 未恢复窗口**：host=online,parent=idle,waitingOn=0 两条（1797997273225、1797997273240），31ms后（1797997273256）才回升 waitingOn=1；随后保持子会话 running 观察10余秒仍0自动续跑，恢复稳定期+真实远端探针保持等待；cage取消子会话至 idle 后 master waitingOn=0，真实提示日志1797997288258仅产生一条 `【目标模式续跑 1/30】`（携带完整目标、behavior=hang），最终 `continuationCount=1,active=true,awaitingAutoTurn=true,remoteWait` 已清除，全程自动目标续跑总数为1。证据级别如实注明：确定性假 agy 不调用真实 agent-message MCP 工具，夹具在隔离 master 的持久 `agent_subscriptions` 表预置 awaited 关系后重启 master，由真实 host 代码恢复订阅并真实计算 waitingOn；断线用真实 host 公开开关断开连接而非物理拔网；其余引擎/实际宿主钩子/通知/探针均真实。跨仓复验 `paseo-island-reporter` 7/7（`reporter-contract-after-r52.log`）。
 - `2026-12-23`（派单 154-B 发版前置，基线 dev `0dce6c6`，独立提交，仅推 dev 不发版不改版本号）：本机宿主已为 `0.22.3`，按 `check-host-compile` 依赖/宿主对齐要求，将 `package.json` 中既有 `@getpaseo/*` 精确升级——runtime `dependencies.@getpaseo/client`、`devDependencies.@getpaseo/plugin` 均 `0.22.2→0.22.3`；`package-lock.json` 同步 root pins、integrity/resolved 及传递 `@getpaseo/protocol`、`@getpaseo/relay` `0.22.3`。`paseo-plugin.json requirements.paseo` 保持 `>=0.22.2`，不改版本号/tag/main、不动 `scripts/` 母版、历史记录中的旧版本叙述保留。现时态 `OVERVIEW.md` 头部 SDK pin 同步 `0.22.3` 并在 Unreleased 入档。实跑 `npm run typecheck` PASS；`npm run build:check` PASS：`[check-host-compile] PASS host=0.22.3 installedSdk=0.22.3 id=session-workbench clientBytes=141582 serverBytes=5043927 compileMs=9353` + `UI contract check passed (fast hint): 30 client-reachable source files; U1/U3/U4/U5a clean`。证据 `fix-154/evidence-b/sw-sdk-0223-typecheck.log`、`sw-sdk-0223-build-check.log`、`sw-sdk-0223-{client,plugin}-install.log`。

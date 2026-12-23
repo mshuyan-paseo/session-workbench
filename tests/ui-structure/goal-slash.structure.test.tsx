@@ -20,6 +20,8 @@ function slashClient(options: { withSlash?: boolean } = {}) {
     addCommandCenterItem: () => () => {},
     addAction: () => () => {},
     addKeybinding: () => () => {},
+    addTimelineRenderer: () => () => {},
+    addTimelineTransformer: () => () => {},
     rpc: async (contract: any, input: any) => { rpcCalls.push({ name: contract.name, input }); return { goal: null }; },
     subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
     composers: () => [],
