@@ -503,6 +503,9 @@ export function createClient(hostId = 's1') {
     addKeybinding() { return () => {}; },
     // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
     addSlashCommand() { return () => {}; },
+    // R48：多选卡片时间线公开注册面；真实 transformer/renderer 行为由 choices-browser/native 覆盖。
+    addTimelineRenderer() { return () => {}; },
+    addTimelineTransformer() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
     // R57 pending：官方 usePaseo().agents.list({subscribe}) 观察替身，供真实 goalStore 补齐 waiting/permissions 字段。
     paseo: {

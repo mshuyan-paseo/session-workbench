@@ -9,6 +9,8 @@ import { GoalEngine } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
+import { createChoiceHandlers } from "./server/choices/index.ts";
+import { choicesRpc } from "./shared/choices.ts";
 import {
   createLocalGoalWake,
   createRetryScheduler,
@@ -44,6 +46,8 @@ export default function contribute(server: PluginServerContext, options: Session
   const log = options.log ?? ((message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`));
   const tx = new MetadataTransactionManager();
   const requirements = createRequirementHandlers({ tx });
+  // R48（派单 170 / 135 移植）：多选卡片与目标/需求共享同一按 agentId 串行事务管理器。
+  const choices = createChoiceHandlers({ tx });
   // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
@@ -113,7 +117,9 @@ export default function contribute(server: PluginServerContext, options: Session
       // withRequirements 运行时是同一 request 的完整展开；类型上补齐必填字段后交给目标引擎。
       const base = { ...request, ...(withRequirements ?? {}) } as typeof request;
       const withGoal = goal.onOpenBefore(base);
-      return withGoal ?? withRequirements;
+      const goalReq = (withGoal ?? base) as typeof request;
+      const withChoices = await choices.openBefore({ request: goalReq });
+      return withChoices ?? withGoal ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
@@ -131,6 +137,7 @@ export default function contribute(server: PluginServerContext, options: Session
       bind(context.paseo);
       await requirements.archiveAfter(event, context);
       await annotations.archiveAfter(event);
+      await choices.archiveAfter(event, context);
       try {
         await goal.archive(event.agent.id);
       } catch (error) {
@@ -146,6 +153,7 @@ export default function contribute(server: PluginServerContext, options: Session
   unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
 
   server.handle(requirementRpc, requirements.control);
+  server.handle(choicesRpc, choices.control);
   server.handle(goalControlRpc, async (input, context) => {
     bind(context.paseo);
     return goal.control(input);
@@ -191,6 +199,7 @@ export default function contribute(server: PluginServerContext, options: Session
     await Promise.allSettled(pendingLoops.map(loop => loop.stop()));
     for (const unhook of unhooks) unhook();
     await requirements.dispose();
+    await choices.dispose();
     annotations.dispose();
     await goal.dispose();
     await tx.dispose();

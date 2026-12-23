@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-23`（派单 154-B：旧线上 `goal.loop` 全部状态/原因在唯一解析入口 `normalizeLegacyGoalDoc` 迁移为新事实并删除 loop，删除 runtime/engine 分散兼容分支；旧 paused/stopped 经消息、切模型/Provider/切号不丢事实、不误续跑；发版前置 SDK 精确对齐本机宿主 `0.22.3`，清单底线仍 `>=0.22.2`；R52 补齐运行中首次派出远端子会话即断线缺口：原始快照入口立即持久化远端等待候选，去抖合并不丢事实，回合正常结束时不再误续跑）
+- 最后更新：`2026-12-23`（派单 155：将 R48 通用多选卡片 REQ-25 移植到 R57 基线 `feat/choice-card-r57`，适配 0.22.3 宿主与 REQ-24 显示漏斗/共享事务/有界测试资产契约）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -752,7 +752,80 @@
   - `tests/shared/path-redaction-vectors.test.ts` :: `path-redaction anchor: full-width punctuation hard boundary keeps guidance (win-cjk-guidance)`
   - `tests/shared/path-redaction-vectors.test.ts` :: `path-redaction anchor: long prefix crosses the cap boundary with no fragment (win-unquoted-space)`
 
+### REQ-25：通用多选卡片——会话需用户挑选/确认时弹勾选卡片（R48，Antigravity 与 DSH 均可用）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-22 派单 135-A/B 三句原话：①「在会话让我确认的时候，应该用多选卡片的形式，让我选择哪些是用来发送的，而不要一下子给我很多文字，我看不过来」；②「我希望 antigravity 和 DSH 都能支持多选卡片」；③「按照你的建议做到这个插件里」；2026-12-23 派单 155 移植到 R57 基线 `feat/choice-card-r57`）。设计依据 `design-135a.md`（通道 A）：v1 不做自由文本、TTL 默认 72h（1–168 可调）、每会话保留最近 20 张（未提交不淘汰）、保留「至少一个 submitsSelections:true 动作」refine。
+- 原始需求：会话需要用户从 ≥2 个离散条目中挑选或确认时，优先弹出可勾选的多选卡片（分组标题 + 勾选行 + 默认勾选 + 动作按钮），替代长段文字让用户逐条回复；Antigravity、DSH 与定时任务创建的顶层会话都要可用。用户勾选后点动作按钮提交，会话收到结构化消息并继续；卡片转「已提交（所选条目 + 所点动作 + 时间）」只读回显，刷新/换设备后仍显示已提交；双端并发提交首写获胜不重复发消息；发送失败可重试（messageId 不变）；过期/归档只读提示；提交异常走统一显示漏斗脱敏展示且零路径泄漏。工具实际附着时注入简短主动使用指引（≤6 行），未附着不注入。所有文案纯文本渲染防注入，UI 令牌取自宿主主题。
+- 验收场景与真实宿主契约：
+  1. 工具 `request_user_choices` 经 `agent.open.before` 附着，开放范围与 requirement/goal 同过滤（`shouldInjectChoiceTools`：交互根会话、非 background、非 history、无 `paseo.parent-agent-id` 父标签），尊重 `capabilities.tools/disabledTools/appendSystemPrompt`。0.22.3 宿主源码核实：Antigravity 与 DSH（`dsh-managed`）均基于 `runAcpProvider` 经 `plugin-provider.js:1956-1965` 声明 `supportsMcpServers:true`/`supportsAppendSystemPrompt:true`，由 `agent-manager.js:6707-6739` 产出 `capabilities.tools:true` 并经 HTTP MCP（`plugin-tools.js:5-41` + `acp-internal/connection.js:652-756`）暴露；定时任务顶层会话由 `schedule/service.js:870-886` 创建（仅带 `paseo.schedule-id`/`paseo.schedule-run` 无父标签、`background:false`）并由 `agent-manager.js:1540-1547` 以 `purpose:"interactive"` 打开，同样注入；工具立即返回不触发原生 permission 请求，规避 `schedule/service.js:839-841,905-907` 遇 permission 判失败与工具超时。
+  2. 时间线匹配双形态：Antigravity `item.mcp.server==="paseo" && item.mcp.tool===CHOICES_TOOL`（`builtin-plugins/antigravity-provider/server/tool-calls.ts:489-519` 归一为 `paseo.<tool>`）；DSH `name` 为 `mcp__paseo__<tool>`/`mcp_paseo_<tool>`/`paseo.<tool>`（`acp-internal/connection.js:2855`）。`matchChoiceToolCall` 校验 `detail.input` 可被 `choiceCardInputSchema` 解析后才渲染；以 `choiceInputKey` 指纹（服务端/客户端同算）定位 `agent.metadata["session-workbench-choices"]` 权威卡片，不依赖 tool_call output。
+  3. 提交态经 `useAgent` 响应式读 `agent.metadata["session-workbench-choices"]`（不烘焙进 transform 缓存）；写入与目标/需求共享按 agentId 串行的 `MetadataTransactionManager`（`createChoiceHandlers` 仅在自建 tx 时销毁 tx，绝不提前销毁共享 tx）；回传经 `agents.ref(agentId).send(text,{messageId,activeTurnBehavior:"steer"})`，确定性 messageId `session-workbench:choices:<agentId>:<cardId>`；归档 `agent.archive.after` 无本模块键零 RPC 跳过，有卡片时标 `archivedAt` 拒绝提交。
+  4. 状态机：awaiting 可交互（>5 条提供全选/全不选；`submitsSelections:true` 零勾选客户端禁用并提示且服务端拦截拒绝；提交中禁用防连点；RPC 失败经 `formatDisplayError` 展示中文脱敏错误且零路径泄漏）；submitted 只读回显所选条目+动作+时间；expired（`now > expiresAt`）/archived 只读提示；send_failed 显示「选择已记录，但通知发送失败，请重试。」并可重试（messageId 不变，服务端写脱敏按卡节流 warning）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
+  5. 入参上限整批拒绝：title≤120、hint≤300、items 1–50（id≤32 字符集 `^[a-z0-9][a-z0-9_-]*$`、label≤160、description≤300）、groups≤8、actions 1–4（label≤40）、ttlHours 1–168；items/actions id 唯一、groupId 必须存在、至少一个 `submitsSelections:true`。每会话保留最近 20 张，超出只淘汰最旧已提交卡、未提交卡绝不淘汰。
+  6. 移动端与可读性：内联时间线条目，勾选行触控命中区 ≥44pt、按钮 ≥40pt，滚动容器 `flexShrink:1, minHeight:0, maxHeight:280` 长列表 50 条可滚到底不塌陷、390 宽不溢出；浅/深真实主题下全部状态可见文字 WCAG 对比度达标（正文 ≥4.5:1、次要 ≥3:1）。测试默认证据目录收回 `tmpdir()`，收尾采用 5s 有界超时 + SIGKILL + `closeAllConnections`。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/choices/contract.test.ts` :: `schema: 合法最小卡片通过`
+  - `tests/choices/contract.test.ts` :: `schema: 至少一个 submitsSelections:true 动作（refine）`
+  - `tests/choices/contract.test.ts` :: `schema: items 1–50、groups≤8、actions 1–4 上限`
+  - `tests/choices/contract.test.ts` :: `schema: 标题≤120、label≤160、description≤300、id≤32 且字符集`
+  - `tests/choices/contract.test.ts` :: `schema: ttlHours 1–168，缺省默认 72`
+  - `tests/choices/contract.test.ts` :: `schema: groupId 必须存在于 groups`
+  - `tests/choices/contract.test.ts` :: `inputKey: 同入参同指纹、与字段顺序无关、不同入参不同指纹`
+  - `tests/choices/contract.test.ts` :: `matcher: Antigravity mcp 形态命中`
+  - `tests/choices/contract.test.ts` :: `matcher: DSH 三种 name 拼法均命中（mcp__paseo__ / mcp_paseo_ / paseo.）`
+  - `tests/choices/contract.test.ts` :: `matcher: 非本工具 / input 不可解析 → 不命中`
+  - `tests/choices/contract.test.ts` :: `matcher: 其它 MCP server 不误匹配`
+  - `tests/choices/contract.test.ts` :: `view: awaiting / submitted / expired / archived / send_failed`
+  - `tests/choices/contract.test.ts` :: `message: 固定围栏 + JSON 含 cardId/action/selectedIds/messageId`
+  - `tests/choices/contract.test.ts` :: `prompt: 含工具名时注入简短指引（≤6 行），不含时不注入`
+  - `tests/choices/contract.test.ts` :: `filter: 交互根会话（含定时任务顶层会话）注入；background/非交互/父标签拒绝`
+  - `tests/shared/unified-server.test.ts` :: `统一入口：R48 工具经真实 open.before 链提供给 Antigravity、DSH 与定时任务顶层会话（子会话/background 不附着）`
+  - `tests/choices/service.test.ts` :: `create: 工具立即返回 awaiting_user + cardId，落盘 metadata`
+  - `tests/choices/service.test.ts` :: `create: 非法入参整批拒绝 isError，不落盘`
+  - `tests/choices/service.test.ts` :: `submit: 首写获胜，回传消息含确定性 messageId 与 steer`
+  - `tests/choices/service.test.ts` :: `submit: 重复提交幂等，首写获胜不产生第二条消息`
+  - `tests/choices/service.test.ts` :: `submit: 未知 actionId 或未知 selectedIds 拒绝，不落盘不发消息`
+  - `tests/choices/service.test.ts` :: `submit: 纯动作 submitsSelections false 不携带勾选`
+  - `tests/choices/service.test.ts` :: `submit: send 失败转 send_failed，选择保留，可重试且 messageId 不变`
+  - `tests/choices/service.test.ts` :: `submit: 已过期卡片拒绝提交`
+  - `tests/choices/service.test.ts` :: `archive: 归档后卡片视图 archived，提交拒绝`
+  - `tests/choices/service.test.ts` :: `prune: 超过 20 张淘汰最旧已提交卡，未提交卡不淘汰`
+  - `tests/choices/service.test.ts` :: `concurrency: 同卡并发提交首写获胜，仅一条消息`
+  - `tests/choices/service.test.ts` :: `openBefore: 交互根会话附着工具与提示词`
+  - `tests/choices/service.test.ts` :: `openBefore: background 与父标签会话不附着`
+  - `tests/choices/service.test.ts` :: `openBefore: capabilities.tools false 不附着工具`
+  - `tests/choices/service.test.ts` :: `metadata 键独占：不触碰其它模块键`
+  - `tests/choices/service.test.ts` :: `submit: 提交类动作零勾选服务端拒绝（不只客户端禁用）`
+  - `tests/choices/service.test.ts` :: `submit: 发送失败写脱敏 warning 日志且按卡节流`
+  - `tests/choices/service.test.ts` :: `dispose: 共享 MetadataTransactionManager 不被 choices.dispose 提前销毁`
+  - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染卡片（标题+6 勾选行）`
+  - `tests/choices-browser.mjs` :: `桌面: DSH name 形态渲染卡片`
+  - `tests/choices-browser.mjs` :: `桌面: 勾选切换（真实点击）`
+  - `tests/choices-browser.mjs` :: `桌面: 全选/全不选（>5 条）`
+  - `tests/choices-browser.mjs` :: `桌面: 零勾选禁用提交并提示`
+  - `tests/choices-browser.mjs` :: `桌面: 提交→已提交只读回显 + 回传消息`
+  - `tests/choices-browser.mjs` :: `桌面: 纯动作「今天不发」不携带勾选`
+  - `tests/choices-browser.mjs` :: `桌面: 已过期只读`
+  - `tests/choices-browser.mjs` :: `桌面: 会话已归档只读`
+  - `tests/choices-browser.mjs` :: `桌面: 发送失败→重试（messageId 不变）`
+  - `tests/choices-browser.mjs` :: `桌面: 提交 RPC 报错经 formatDisplayError 脱敏展示且零路径泄漏`
+  - `tests/choices-browser.mjs` :: `桌面: 并发提交首写获胜，仅一条消息`
+  - `tests/choices-browser.mjs` :: `桌面: 跨页同步（第二页见已提交态）`
+  - `tests/choices-browser.mjs` :: `手机: 渲染+勾选+全选+提交全链路`
+  - `tests/choices-browser.mjs` :: `手机: 50 条长列表内部滚动到底（末条可见）`
+  - `tests/choices-browser.mjs` :: `手机: 卡片不溢出窄屏 viewport`
+  - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 ≥44pt`
+  - `tests/choices-native.mjs` :: `原生: 动作按钮命中区 ≥40pt`
+  - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0（不塌陷）`
+  - `tests/choices-native.mjs` :: `原生: 长列表滚到底末条可见`
+  - `tests/choices-native.mjs` :: `原生: 窄屏卡片不溢出且提交回显完整`
+  - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
+  - `tests/shared/unified-server.test.ts` :: `统一入口：R48 工具经真实 open.before 链提供给 Antigravity、DSH 与定时任务顶层会话（子会话/background 不附着）`
+
 ## 非目标与显式取舍
+
+- 多选卡片 v1 不做自由文本输入；不向子会话/background/非交互会话开放（与 requirement/goal 同过滤；只读会话无 workspace.write 权限时模型退回文字编号列表）。
 
 - 其余 9 个插件保持独立，不并入本插件（2026-12-19 用户批准）。
 - 目标续跑上限默认 30：达到后只停续跑、不自动关闭目标，等待用户处置（派单 §1 明确）。
@@ -766,6 +839,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-23`（派单 155，R48 多选卡片移植到 R57 基线 `feat/choice-card-r57`，不合 dev 不发版）：新增 **REQ-25**（原旧分支编号 REQ-24 与当前基线显示漏斗 REQ-24 冲突，重编为 REQ-25）。完整移植 `shared/choices.ts`、`server/choices/{store,service,agent-tools,index}.ts`、`client/choices/{choices-view,choice-card,timeline}.tsx`、`index.server.ts`、`index.client.tsx` 与全套单测/真实浏览器/原生布局 E2E，并按 0.22.3 宿主与当前基线规范先红后绿修复 5 项适配缺口：① `client/choices/choice-card.tsx` 错误展示改走 `formatDisplayError`（红基线 `display-funnel-wiring` 2 失败→全绿，新增提交报错零路径泄漏浏览器断言）；② `server/choices/index.ts` `dispose()` 仅在自建 tx 时销毁 `MetadataTransactionManager`（红基线共享 tx 提前销毁→绿），`archiveAfter` 无本模块键零 RPC 跳过；③ `tests/choices-browser.mjs` 与 `tests/choices-native.mjs` 默认证据目录收回 `tmpdir()` 并接入 SW-01 有界收尾（红基线 `test-asset-contract` SW-R46-03/05 2 失败→绿）；④ 对照 0.22.3 宿主源码证实 Antigravity、DSH 与定时任务顶层会话均注入工具，新增定时任务标签过滤回归；⑤ 桌面与 390 宽截图落盘 `artifacts/self-check-133/fix-151/evidence-choice-card/`（不入 Git）。真实 Antigravity/DSH/定时任务在线会话实测由主控后续安排。
 
 - `2026-12-23`（派单 154-B R52 补洞，基线 dev `dabc915`，独立提交，仅推 dev 不发版不改版本号）：**先红后绿证实主控疑点**。红基线 `fix-154/evidence-b/r52-running-remote-red1.log`：新增4条中3红1绿——①运行中 waitingOn 升高后断线归零、正常 completed，旧代码 `remoteWait` 始终 undefined；②等待一升高立即归零（200ms去抖合并窗），旧代码同样无事实；③运行中目录已无在线候选，旧代码无事实无法保持等待；④从未派远端子会话+无关主机离线原代码即绿（零hosts查询正常续跑）。修复 `server/goal/engine.ts` 小范围：`GoalHostRow.enabled?`；新增 `remoteCaptures` 收敛运行中快照捕获；`observeRunningRemoteWait` 在 `onAgentUpdate` 指纹去重/去抖前入口捕获；`captureRunningRemoteWait` 复用 `recordAuthoritativeRemoteHosts`/`patchGoal`，sameJson 不重复写；`onTurnBefore/onTurnAfter` 先 `settleRemoteCaptures`；`reconcileNow` 运行中 positive 权威快照同样记录（只写事实不排轮询）；`remoteWaitCandidates` 仅已有候选/在线主机，或全无候选时的未禁用离线候选；目录失败/完全无可定位主机返回 `unconfirmed`；`evaluateRemoteWait` 对 `unconfirmed` 空候选目录恢复后先具名再稳定期+探针，不再仅据目录可读放行；`unconfirmed` 后续走同一轮询核验路径。绿：`r52-running-remote-green-final.log` 24/24；全 goal `r52-goal-tests-green1.log` 275/275；`r52-typecheck2.log` 通过；R52 后 `npm run build:check` → `r52-build-check.log` PASS（host=0.22.3 installedSdk=0.22.3，serverBytes=5047692）。**真实隔离双守护进程** `fix-154/logs/r52verify-master-1797997134736/result-r52.json` `ok:true`（控制台 `evidence-b/r52-real-dual-daemon-console-final.log`）：两套全新 PASEO_HOME 真实 Paseo 0.22.3 daemon，master `srv_Z5GCT2utgn_A` 注册 cage `srv_RTiLid5jLrR3` online，routed `hosts.client(cage).agents.create(parent={master,serverId})` 在 cage 启动真实 running 子会话，master父 running 实际 `waitingOn=1/localWaitingOn=0` 时待发引擎已落 `remoteWait.hosts[cage].connectedAt=2026-12-23T03:39:56.445Z`。经官方 `hosts.update(enabled:false)` 断开连接后 host disabled、cage子进程保持 running、master父仍 running 而真实 `waitingOn` 降为0；父回合在断线中正常 completed（goal `lastTurn.outcome=completed`、`remoteWait.offline=["cage"]`、计数0），断线实际保持61019ms，期间多次采样自动目标续跑提示 **0**。重新启用后新连接 `connectedAt=2026-12-23T03:41:13.211Z`，高频真实采样捕获 **online 但 waitingOn 未恢复窗口**：host=online,parent=idle,waitingOn=0 两条（1797997273225、1797997273240），31ms后（1797997273256）才回升 waitingOn=1；随后保持子会话 running 观察10余秒仍0自动续跑，恢复稳定期+真实远端探针保持等待；cage取消子会话至 idle 后 master waitingOn=0，真实提示日志1797997288258仅产生一条 `【目标模式续跑 1/30】`（携带完整目标、behavior=hang），最终 `continuationCount=1,active=true,awaitingAutoTurn=true,remoteWait` 已清除，全程自动目标续跑总数为1。证据级别如实注明：确定性假 agy 不调用真实 agent-message MCP 工具，夹具在隔离 master 的持久 `agent_subscriptions` 表预置 awaited 关系后重启 master，由真实 host 代码恢复订阅并真实计算 waitingOn；断线用真实 host 公开开关断开连接而非物理拔网；其余引擎/实际宿主钩子/通知/探针均真实。跨仓复验 `paseo-island-reporter` 7/7（`reporter-contract-after-r52.log`）。
 - `2026-12-23`（派单 151-S / R57 及主控追加，设计 design-goal-state-machine.md 四点七；变基最新 origin/dev 489b92c（含 0e1d7b4 运行中远端等待），仅推 feat/goal-cadence 不发版）：**取消新续跑总次数上限，改为有界节奏自动重试与频繁保护；真实用户抢先消息按身份归属**。① 临时失败（网络/进程/Provider/发送失败/未知）按 1、2、5、10、30 分钟后稳态每30分钟重试，自首次失败满24小时停 `retry_exhausted`；任意回合正常结束清零失败串。② 额度失败优先解析真实 Claude/SDK 限额文案的时区重置时刻或 Paseo 用量窗口第二来源：有重置在重置后60～120秒内错峰续跑；未知每30分钟、满8天停；守卫转 `quota_wait` 重新分类不重复计失败。③ 不可恢复错误（登录/密钥/权限/模型不存在/上下文超限）立即停 `unrecoverable` 零计划零自动重发。④ 任意5分钟内已发5次停 `too_frequent`，点继续/真实用户消息清频率并立即恢复。⑤ 唯一持久化 `retryPlan` 到点自动续跑一次；重启/休眠不丢不重，暂停/归档/真实新回合/切号成功/子会话等待按规则作废或延后；界面只显示已续跑次数，续跑标题不再带 /30。⑥ 旧字段迁移不改：旧 `loop` 归一完全沿用 dev 154-B `normalizeLegacyGoalDoc`；旧字段 `maxContinuations` 解析只读保留、新文档不写；迁移出的旧 `max_continuations` 终态只读显示，运行时不据此限制新续跑。⑦ 主控追加抢先消息竞态：`continuationIntent` 授权即持久本次实际发送唯一 `messageId` 并在发送原样复用；`onTurnBefore` 以入站 `messageId/clientMessageId` 对照已发送续跑编号及插件前缀判归属，真实用户 UUID 即使 `awaitingAutoTurn=true` 也必须按真实新回合清零已续跑计数/频率/失败串、作废自动意图与自动回合基线，不再误吞旧自动失败为连续失败或误记上限；插件自身续跑编号仍归自动回合保留失败串。测试：`tests/goal/r57-cadence.test.ts` 9 条纯规则（固定种子随机唯一计划与最终 dev 迁移语义对齐）；引擎层 R57-E1..E5、切号 R57-G1..G2、抢先竞态 R57-R1/R2（在修复前代码实测 2 红，修复后 2 绿）；dev 154-B legacy-goal-migration 7 条迁移测试保留并通过（仅两处续跑头部断言随无 /30 更新、超窗旧 resuming 期望按 R57 等待重试更新，不改迁移实现）。真实隔离宿主（安装 CLI 实测为 0.22.3，见报告环境偏差）验证临时失败自动重试恢复清零、真实限额文字到点续跑、计划中优雅重启一次、不可恢复零重发；⑧ 复测保留 0e1d7b4 全部 R52 运行中远端捕获并新增 R57-W1..W3：有未解除远端等待/断线未确认时，transient 五档退避及 quota_reset/quota_unknown 到点均不挂唤醒、不发送、不耗计划；等待确认解除后原到期计划恰好续跑一次（修复前3红，修复后3绿），dev remote-wait 24条全过另加3条。浏览器桌面/390 留图。⑨ **胶囊文案（主控 R57 定稿，待终审一起提交，尚未提交）**：真实宿主 0.22.3 `ComposerPill` 固定 maxWidth160 + 单行省略；可见 label 改为状态/关键时间在前：等待重试临时「HH:mm 重试 · 网络超时」、限额「HH:mm 续跑 · 限额」（去掉“目标 · ”前缀和摘要，只允许末尾原因截断）；非今天本地日期用「明天 HH:mm」「MM-DD HH:mm」，hook 在下一次本地零点强制重渲染；其他状态用紧凑状态词（运行中/等待子会话/已暂停/已停/等待用户/续跑中）+ 剩余宽度摘要，状态词不被裁。完整原因、绝对本地日期时间与目标全文保留在 ComposerPill title（真实宿主 accessibilityLabel+tooltip）、可见胶囊的 label 传完整 `goalPillAccessibilityLabel`，GoalPanel 执行行展示完整 `goalRuntimeDetailText`。

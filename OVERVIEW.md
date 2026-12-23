@@ -55,10 +55,14 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 草稿无损迁移：新目录尚无草稿而旧 `plugin-data/chat-annotations-mobile`（兼容极早期 `chat-annotations`）存在草稿时，启动自动只读拷贝迁移；严禁删除旧目录，确保可安全回滚；新目录已有数据绝不覆盖。
 
+## 多选卡片（R48）
+
+会话需要用户从 ≥2 个离散条目中挑选或确认时，AI 调用 `request_user_choices` 弹出可勾选的多选卡片，替代长段文字让用户逐条回复（用户原话「在会话让我确认的时候，应该用多选卡片的形式……不要一下子给我很多文字」）。Antigravity、DSH（`dsh-managed`）与定时任务创建的顶层会话均可用（均走交互根会话 `purpose:"interactive"`、`background:false`、无 `paseo.parent-agent-id`，经 Paseo HTTP MCP 暴露）。工具立即返回不阻塞执行器（不产生原生 permission 请求，天然兼容定时任务）；卡片经时间线 `addTimelineTransformer`/`addTimelineRenderer` 自绘：分组标题 + 勾选行（按 `defaultChecked` 默认勾选）+ 动作按钮（按 `kind` 区分样式，`submitsSelections:true` 零勾选禁用并提示）；条目 >5 提供全选/全不选；提交中禁用防连点；提交 RPC 错误经 `formatDisplayError` 统一脱敏展示。用户提交后会话收到 `<session-workbench-choices submitted>` 结构化消息（cardId/action/selectedIds 独立，确定性 messageId + steer），卡片转「已提交（所选条目 + 所点动作 + 时间）」只读回显；刷新/换设备经 `agent.metadata["session-workbench-choices"]` 权威广播仍显示已提交；双端并发首写获胜不重复发消息；发送失败显示「选择已记录，但通知发送失败，请重试。」并可重试（messageId 不变）；过期/归档只读提示。匹配器双形态兼容 Antigravity（`mcp.server==="paseo"`）与 DSH（`name=mcp__paseo__*`），以 `choiceInputKey` 指纹定位权威卡片；提交态经 `useAgent` 响应式读取（不烘焙进 transform 缓存）。工具实际附着时注入 ≤6 行主动使用指引、未附着不注入。所有文案纯文本渲染防注入，UI 令牌取自宿主主题；内联时间线条目，移动端勾选命中区 ≥44pt、长列表有界滚动不塌陷。v1 不做自由文本输入；TTL 默认 72h（1–168 可调），每会话保留最近 20 张（未提交不淘汰）。
+
 ## 共享基础设施
 
 - `shared/sanitize.ts`：全插件唯一日志/错误/显示脱敏限长入口。派单 145 起路径/凭据/邮箱规则全部委托共享 `shared/private-text-redaction.ts`（`sync-gates --apply --repos session-workbench` 按字节同步，三模板 SHA-256 对齐 `fix-144/shared-ready.md`；本文件不再自带路径或凭据正则）。`sanitizeText/sanitizeError` 用于服务端日志、抛错、RPC payload、agent 工具结果与降级公告：路径整段 `[路径已隐藏]`（含主目录、撇号、空格括号、UNC/file:///POSIX）、凭据 `[REDACTED]`、邮箱 `[邮箱已隐藏]`、控制字符折叠、先脱敏后限长 200；`formatDisplayError` 保留 fs 错误码中文映射（分类先于脱敏）与 `操作失败：` 本地化、全角标点边界、cap200、幂等，修复 SW-Z2-01。用户正文/目标全文/需求内容由各自存储原样保留，绝不经上述出口。`paseoGates.sanitizers` 三名称保持母版声明；`failureText` 以 `sanitizerTests` 声明真实降级行为测试。
-- `server/metadata-tx.ts`：按 agentId 串行的 MetadataTransactionManager，目标与需求共享，事务内新鲜读、只改本模块键、写回；单次失败不毒化队列。
+- `server/metadata-tx.ts`：按 agentId 串行的 MetadataTransactionManager，目标、需求与多选卡片共享，事务内新鲜读、只改本模块键、写回；单次失败不毒化队列。
 - 统一入口合并同名钩子（agent.open.before / turn.before / turn.after / archive.after / workspace.archive.before 各注册一次），返回完整幂等清理：全部钩子解除函数（含 workspace.archive.before）纳入 cleanup，重载/停止零泄漏。
 
 ## 数据与边界
@@ -74,9 +78,13 @@ npm.cmd test
 node scripts/check-host-compile.mjs . --managed-install
 ```
 
-`npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期）。
+`npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移 + 多选卡片契约与服务）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期 + 多选卡片桌面/移动 E2E）。
 
 ## 版本说明 / Version notes
+
+### Unreleased
+
+- 派单 155（R48 多选卡片移植到 R57 基线 `feat/choice-card-r57`，仅推特性分支不合 dev 不发版）：从旧分支 `feat/choice-card` 移植全部多选卡片能力（REQ-25）并按 0.22.3 宿主与当前基线规范适配：① `client/choices/choice-card.tsx` 错误展示改走 `formatDisplayError`（对齐 REQ-24 显示漏斗与 wiring 锁，补真实浏览器零路径脱敏断言）；② `server/choices/index.ts` `dispose()` 仅在自建事务时销毁 `tx`（防提前销毁与目标/需求共享的 `MetadataTransactionManager`），`archiveAfter` 无本模块键零 RPC 跳过；③ `tests/choices-browser.mjs` / `tests/choices-native.mjs` 默认证据目录收回 `tmpdir()` 并接入 SW-01 有界收尾（5s 帽 + SIGKILL + closeAllConnections），同步纳入 `tests/shared/test-asset-contract.test.ts`；④ 对照 0.22.3 宿主源码核实 Antigravity、DSH 与定时任务顶层会话均命中交互根会话工具注入，补定时任务标签过滤单测。真实会话 E2E 由主控后续安排。
 
 ### v0.3.0（2026-12-23）
 

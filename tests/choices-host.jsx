@@ -1,0 +1,154 @@
+import React, { createContext, forwardRef, useContext, useSyncExternalStore } from 'react';
+import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
+// 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
+import { lightTheme, darkTheme } from './tests/host-theme.mjs';
+
+// ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + lineHeight px）----
+export const Platform = { OS: 'web', Version: 'test' };
+export const HostContext = createContext('s1');
+const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
+export const View = forwardRef(function View({ children, style, ...rest }, ref) {
+  return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+});
+const rnTextStyle = style => { const s = flat(style); return typeof s.lineHeight === 'number' ? { ...s, lineHeight: s.lineHeight + 'px' } : s; };
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...flat(style) }}>{children}</div>
+);
+export const Icon = ({ name }) => <span data-icon={name} />;
+export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (
+  <div data-scrollview="true" data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', ...flat(style) }}>
+    <div data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>{children}</div>
+  </div>
+);
+export const theme = {
+  colors: { ...lightTheme.colors },
+  fontSize: { ...lightTheme.fontSize },
+};
+export const layout = { compact: false, platform: 'web' };
+export const defineRpc = c => c;
+
+// ---- 宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
+export const controls = window.fixture = {
+  revision: 0, listeners: new Set(),
+  submitCalls: [], sendCalls: [],
+  transformer: null, renderer: null,
+};
+const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
+// 派单 135-B R1：浅/深主题切换（emit 触发组件重渲染，卡片背景/文字随主题更新）。
+controls.setTheme = (mode) => { const t = mode === 'dark' ? darkTheme : lightTheme; theme.colors = { ...t.colors }; theme.fontSize = { ...t.fontSize }; emit(); };
+const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
+const agentSnapshots = new Map();
+// localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，
+// storage 事件跨页广播（忠实宿主写入广播全端）。RPC 调用时新鲜读盘，模拟事务新鲜读。
+const metaKey = agentId => 'choices.test.meta.' + agentId;
+const archKey = agentId => 'choices.test.arch.' + agentId;
+function readMeta(agentId) { try { return JSON.parse(localStorage.getItem(metaKey(agentId)) ?? '{}'); } catch { return {}; } }
+function readArchived(agentId) { return localStorage.getItem(archKey(agentId)) ?? null; }
+function agentSnapshot(agentId) {
+  return { id: agentId, workspaceId: 'w1', title: '会话 ' + agentId, status: 'idle', metadata: readMeta(agentId), archivedAt: readArchived(agentId) };
+}
+window.addEventListener('storage', e => { if (e.key && (e.key.startsWith('choices.test.meta.') || e.key.startsWith('choices.test.arch.'))) emit(); });
+export const useAgent = (id, selector) => { useFixtureRevision(); return selector(agentSnapshot(typeof id === 'string' ? id : id.id)); };
+controls.setAgentMetadata = (agentId, patch) => { localStorage.setItem(metaKey(agentId), JSON.stringify({ ...readMeta(agentId), ...patch })); emit(); };
+controls.setArchived = (agentId, archived) => {
+  if (archived) localStorage.setItem(archKey(agentId), new Date().toISOString()); else localStorage.removeItem(archKey(agentId));
+  // 忠实 archive.after：同步置文档 archivedAt（客户端视图据此判归档）。
+  const doc = readMeta(agentId)[CHOICES_METADATA_KEY];
+  if (doc) controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: { ...doc, archivedAt: archived ? Date.now() : null } });
+  emit();
+};
+
+// ---- 忠实 choices RPC 替身（对齐 server/choices/service 语义：首写获胜/幂等/重试/过期/归档）----
+let sendFailure = null;
+let rpcFailure = null;
+controls.failNextSubmitSend = msg => { sendFailure = msg; };
+controls.failNextSubmitRpc = msg => { rpcFailure = msg; };
+controls.seedCard = (agentId, input, opts = {}) => {
+  const now = Date.now();
+  const cardId = opts.cardId ?? 'c-1';
+  const card = {
+    cardId, inputKey: choiceInputKey(input), title: input.title, hint: input.hint, groups: input.groups ?? [],
+    items: input.items, actions: input.actions, createdAt: opts.createdAt ?? now,
+    expiresAt: opts.expiresAt ?? now + 72 * 3600_000, submission: opts.submission ?? null,
+  };
+  const doc = { version: 1, agentId, nextSeq: 2, archivedAt: null, updatedAt: now, cards: { [cardId]: card } };
+  controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: doc });
+  return card;
+};
+controls.cardDoc = agentId => agentSnapshot(agentId).metadata[CHOICES_METADATA_KEY] ?? null;
+function doChoicesRpc(input) {
+  controls.submitCalls.push(input);
+  const agentId = input.agentId;
+  const doc = controls.cardDoc(agentId);
+  if (input.action === 'get' || input.action === 'refresh') {
+    const archived = doc?.archivedAt != null || agentSnapshot(agentId).archivedAt != null;
+    const cards = Object.values(doc?.cards ?? {}).map(c => ({ ...c, state: archived ? 'archived' : c.submission ? (c.submission.sendFailed ? 'send_failed' : 'submitted') : Date.now() > c.expiresAt ? 'expired' : 'awaiting' }));
+    return Promise.resolve({ cards });
+  }
+  if (input.action === 'submit') {
+    if (rpcFailure) { const m = rpcFailure; rpcFailure = null; return Promise.reject(new Error(m)); }
+    if (!doc || !doc.cards[input.cardId]) return Promise.reject(new Error('卡片不存在'));
+    if (doc.archivedAt != null || agentSnapshot(agentId).archivedAt != null) return Promise.reject(new Error('会话已归档'));
+    const card = doc.cards[input.cardId];
+    const now = Date.now();
+    const messageId = choiceSubmitMessageId(agentId, input.cardId);
+    if (card.submission && !card.submission.sendFailed) return Promise.resolve({ card: { ...card, state: 'submitted' } });
+    const doSend = sub => {
+      controls.sendCalls.push({ agentId, messageId, text: buildChoiceSubmitMessage(card, sub) });
+      if (sendFailure) { const m = sendFailure; sendFailure = null; throw new Error(m); }
+    };
+    if (card.submission && card.submission.sendFailed) {
+      const sub = { ...card.submission, sendFailed: false };
+      try { doSend(sub); } catch { return Promise.resolve({ card: { ...card, state: 'send_failed' } }); }
+      const next = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: sub } } };
+      controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: next });
+      return Promise.resolve({ card: { ...next.cards[input.cardId], state: 'submitted' } });
+    }
+    if (now > card.expiresAt) return Promise.reject(new Error('卡片已过期'));
+    if (!card.actions.some(a => a.id === input.actionId)) return Promise.reject(new Error('动作不存在'));
+    const itemIds = new Set(card.items.map(i => i.id));
+    if (input.selectedIds.some(id => !itemIds.has(id))) return Promise.reject(new Error('条目不存在'));
+    const action = card.actions.find(a => a.id === input.actionId);
+    const selectedIds = action.submitsSelections === false ? [] : input.selectedIds;
+    const sub = { action: input.actionId, selectedIds, messageId, submittedAt: now, sendFailed: false };
+    const recorded = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: sub } } };
+    controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: recorded });
+    try { doSend(sub); } catch {
+      const failed = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: { ...sub, sendFailed: true } } } };
+      controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: failed });
+      return Promise.resolve({ card: { ...failed.cards[input.cardId], state: 'send_failed' } });
+    }
+    return Promise.resolve({ card: { ...recorded.cards[input.cardId], state: 'submitted' } });
+  }
+  return Promise.reject(new Error('unexpected action ' + input.action));
+}
+// 串行队列：忠实 MetadataTransactionManager 按 agentId 串行（并发提交首写获胜）。
+let rpcQueue = Promise.resolve();
+function hostChoicesRpc(input) {
+  const run = rpcQueue.catch(() => {}).then(() => doChoicesRpc(input));
+  rpcQueue = run.catch(() => {});
+  return run;
+}
+export function useRpc(contract) {
+  useContext(HostContext);
+  return async input => {
+    if (contract.name === 'session-workbench.choices.control') return hostChoicesRpc(input);
+    throw new Error('unexpected rpc ' + contract.name);
+  };
+}
+controls.callChoicesRpc = input => hostChoicesRpc(input);
+
+// ---- 忠实时间线宿主：捕获真实 transformer/renderer 并渲染插件条目 ----
+export function createClient() {
+  return {
+    addTimelineTransformer(t) { controls.transformer = t; return () => { controls.transformer = null; }; },
+    addTimelineRenderer(r) { controls.renderer = r; return () => { controls.renderer = null; }; },
+  };
+}
+// 构造忠实 tool_call 条目（Antigravity mcp 形态 / DSH name 形态，取自 design §2 真实结构）。
+controls.toolCallItem = (form, input, status = 'completed') => {
+  const base = { type: 'tool_call', callId: 'call-' + Math.random().toString(36).slice(2, 8), detail: { type: 'unknown', input, output: null }, status, error: null };
+  if (form === 'antigravity') return { ...base, name: `paseo.${CHOICES_TOOL}`, mcp: { server: 'paseo', tool: CHOICES_TOOL } };
+  return { ...base, name: `mcp__paseo__${CHOICES_TOOL}` };
+};

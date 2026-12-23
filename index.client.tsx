@@ -17,6 +17,7 @@ import { requirementPill, useRequirementView } from './client/requirements/requi
 import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
 import { goalPillAccessibilityLabel, goalPillLabel, useGoalRuntime, useGoalView } from './client/goal/goal-view';
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
+import { registerChoiceTimeline } from './client/choices/timeline';
 
 /** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
 function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) {
@@ -136,6 +137,9 @@ export default function contribute(client: PluginClientContext) {
     },
   }));
   if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
+  // R48（派单 170 / 135 移植）：多选卡片时间线 transformer/renderer，桌面与移动共用同一公开 API。
+  // 注册顺序保持在原生批注表面之后，避免改变已有 native transform 测试替身的捕获顺序。
+  removers.push(registerChoiceTimeline(client));
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {
     // Desktop/browser: the same annotation flow as the context menu, reachable
