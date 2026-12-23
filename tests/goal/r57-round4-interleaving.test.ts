@@ -116,6 +116,14 @@ function continuations(s: Scenario): string[] {
   return s.host.sendCalls.filter(call => call.text.includes("【目标模式续跑") || call.text.includes("【目标模式接力")).map(call => call.messageId);
 }
 
+/** 宿主已受理的续跑数（排队中 + 已投递），只计续跑/接力消息：与 continuationCount 语义严格一致，
+ *  排除 goal-complete-exit 等控制通知（主控 2026-12-23 核实授权修正；与 continuations() 同口径，不削弱其他断言）。 */
+function acceptedContinuationCount(s: Scenario): number {
+  const isContinuation = (text: string): boolean => text.includes("【目标模式续跑") || text.includes("【目标模式接力");
+  return s.host.pendingQueueFor("p").filter(item => isContinuation(item.text)).length
+    + s.host.actualDeliveriesFor("p").filter(delivery => isContinuation(delivery.text)).length;
+}
+
 test("R57-T1 交错穷举：全部操作 × 发送链每个宿主RPC等待边界，旧正文永不在操作生效后送达", async () => {
   // Trace uncontended run. Boundary indexes are derived from the current implementation's
   // observable host RPC count, so the matrix survives private scheduler/refactor changes.
@@ -168,9 +176,9 @@ test("R57-T1 交错穷举：全部操作 × 发送链每个宿主RPC等待边界
           // but it must never deliver the already-suspended authorization.
           if (oldBodySent) failures.push(`${operation}@RPC${boundary}: 继续操作后仍送达被作废的旧编号 ${s.suspendedId}`);
         }
-        // Overall invariant: accepted/queued host count equals recorded continuation count.
+        // Overall invariant: accepted/queued host continuation count equals recorded continuation count.
         {
-          const accepted = s.host.pendingQueueFor("p").length + s.host.actualDeliveriesFor("p").length;
+          const accepted = acceptedContinuationCount(s);
           const counted = goalNow?.continuationCount ?? 0;
           if (counted !== accepted) failures.push(`${operation}@RPC${boundary}: 计数${counted}≠宿主实际/排队${accepted}`);
         }
@@ -192,7 +200,7 @@ test("R57-T1 随机双操作交错（固定种子42例）：两操作落在随�
     const s = await buildScenario(Math.min(b1, b2), b1 <= b2 ? op1 : op2, { boundary: Math.max(b1, b2), operation: b1 <= b2 ? op2 : op1 });
     try {
       const acceptedCalls = s.host.sendCalls.filter(call => (call.text.includes("【目标模式续跑") || call.text.includes("【目标模式接力")) && (call.outcome === "queued" || call.outcome === "direct-delivered"));
-      const actualOrQueued = s.host.pendingQueueFor("p").length + s.host.actualDeliveriesFor("p").length;
+      const actualOrQueued = acceptedContinuationCount(s);
       const counted = s.host.goal("p")?.continuationCount ?? 0;
       if (acceptedCalls.length > 1) failures.push(`#${index} ${op1}@${b1}+${op2}@${b2}: 同轮受理${acceptedCalls.length}>1`);
       if (counted !== actualOrQueued) failures.push(`#${index} ${op1}@${b1}+${op2}@${b2}: 计数${counted}≠宿主实际/排队${actualOrQueued}`);
