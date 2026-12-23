@@ -18,6 +18,8 @@ import { z } from "zod";
 export const CHOICES_METADATA_KEY = "session-workbench-choices";
 /** 工具名（符合宿主 ^[a-z][a-z0-9_]*$ ≤64）。 */
 export const CHOICES_TOOL = "request_user_choices";
+/** Agent 主动撤回/标已解决工具名（R50）。 */
+export const RESOLVE_CHOICES_TOOL = "resolve_user_choices";
 /** 控制 RPC 名。 */
 export const CHOICES_RPC_NAME = "session-workbench.choices.control";
 /** 每会话保留最近卡片数（未提交卡不淘汰）。 */
@@ -26,6 +28,18 @@ export const MAX_CARDS = 20;
 export const DEFAULT_TTL_HOURS = 72;
 /** 条目较多时提供「全选/全不选」的阈值。 */
 export const SELECT_ALL_THRESHOLD = 5;
+/** 补充说明/纯文字回答最大长度。 */
+export const MAX_NOTE_LENGTH = 4000;
+/** 纯文字问答快捷推荐上限。 */
+export const MAX_TEXT_QUICK_ITEMS = 8;
+/** 撤回/标记已解决原因。 */
+export const CHOICE_RESOLVE_REASONS = ["answered_in_chat", "withdrawn", "superseded"] as const;
+export const choiceResolveReasonSchema = z.enum(CHOICE_RESOLVE_REASONS);
+export type ChoiceResolveReason = z.output<typeof choiceResolveReasonSchema>;
+/** 单一卡片三模式。 */
+export const CHOICE_MODES = ["multi", "single", "text"] as const;
+export const choiceModeSchema = z.enum(CHOICE_MODES);
+export type ChoiceMode = z.output<typeof choiceModeSchema>;
 
 const idSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
 const actionIdSchema = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/);
@@ -53,65 +67,117 @@ export const choiceActionSchema = z.object({
 }).strict();
 export type ChoiceAction = z.output<typeof choiceActionSchema>;
 
-/** 工具入参 schema（整批校验，超限/非法整批拒绝）。 */
-export const choiceCardInputSchema = z.object({
+/** 纯文字问答省略 actions 时的默认主按钮。 */
+export function defaultTextActions(): ChoiceAction[] {
+  return [{ id: "submit", label: "提交回答", kind: "primary", submitsSelections: true }];
+}
+
+/** 工具入参 schema（整批校验，超限/非法整批拒绝；旧调用方无 mode 默认 multi）。 */
+const rawChoiceCardInputSchema = z.object({
   title: z.string().trim().min(1).max(120),
   hint: z.string().trim().max(300).optional(),
+  mode: choiceModeSchema.default("multi"),
+  allowNote: z.boolean().optional(),
+  notePlaceholder: z.string().trim().max(200).optional(),
+  noteRequired: z.boolean().optional(),
   groups: z.array(choiceGroupSchema).max(8).optional(),
-  items: z.array(choiceItemSchema).min(1).max(50),
-  actions: z.array(choiceActionSchema).min(1).max(4),
+  items: z.array(choiceItemSchema).max(50).optional(),
+  actions: z.array(choiceActionSchema).max(4).optional(),
   ttlHours: z.number().int().min(1).max(168).optional(),
 }).strict().superRefine((value, ctx) => {
+  const mode = value.mode;
+  const items = value.items ?? [];
+  const actions = value.actions ?? [];
+  if (mode === "text") {
+    if (items.length > MAX_TEXT_QUICK_ITEMS) {
+      ctx.addIssue({ code: "custom", path: ["items"], message: `纯文字问答快捷推荐答案最多 ${MAX_TEXT_QUICK_ITEMS} 个` });
+    }
+  } else {
+    if (items.length < 1) ctx.addIssue({ code: "custom", path: ["items"], message: "items 至少 1 项" });
+    if (actions.length < 1) ctx.addIssue({ code: "custom", path: ["actions"], message: "至少需要一个动作按钮" });
+    if (mode === "single" && items.filter(item => item.defaultChecked === true).length > 1) {
+      ctx.addIssue({ code: "custom", path: ["items"], message: "单选模式（mode: single）最多只能有一个 defaultChecked: true 的条目" });
+    }
+  }
   const itemIds = new Set<string>();
-  for (const item of value.items) {
+  for (const item of items) {
     if (itemIds.has(item.id)) ctx.addIssue({ code: "custom", message: `条目 id 重复：${item.id}` });
     itemIds.add(item.id);
   }
   const actionIds = new Set<string>();
-  for (const action of value.actions) {
+  for (const action of actions) {
     if (actionIds.has(action.id)) ctx.addIssue({ code: "custom", message: `动作 id 重复：${action.id}` });
     actionIds.add(action.id);
   }
   const groupIds = new Set((value.groups ?? []).map(g => g.id));
-  for (const item of value.items) {
+  for (const item of items) {
     if (item.groupId !== undefined && !groupIds.has(item.groupId)) {
       ctx.addIssue({ code: "custom", message: `条目 ${item.id} 的 groupId 不存在：${item.groupId}` });
     }
   }
-  if (!value.actions.some(a => a.submitsSelections === true)) {
+  // text 省略或传空 actions 走默认主按钮；其余只要显式提供了 actions 就必须含提交类动作。
+  if (actions.length > 0 && !actions.some(a => a.submitsSelections === true)) {
     ctx.addIssue({ code: "custom", message: "至少需要一个 submitsSelections:true 的动作" });
   }
+});
+export const choiceCardInputSchema = rawChoiceCardInputSchema.transform(value => {
+  const mode = value.mode;
+  const actions = value.actions && value.actions.length > 0
+    ? value.actions
+    : (mode === "text" ? defaultTextActions() : []);
+  return {
+    ...value,
+    mode,
+    items: value.items ?? [],
+    actions,
+  };
 });
 export type ChoiceCardInput = z.output<typeof choiceCardInputSchema>;
 
 /**
  * 卡片指纹：服务端落盘与客户端匹配同算（确定性、与字段顺序无关）。
  * 取标题 + 条目 id 序列 + 动作 id 序列；同指纹多卡时客户端取最新 createdAt。
+ * 旧 multi 卡片保持 v0.4.1 原指纹格式（零破坏旧文档匹配）；single/text 带模式前缀区分。
  */
 export function choiceInputKey(input: ChoiceCardInput): string {
-  return [input.title, ...input.items.map(i => i.id), ...input.actions.map(a => a.id)].join("\u0001");
+  const base = [input.title, ...input.items.map(i => i.id), ...input.actions.map(a => a.id)].join("\u0001");
+  const mode = input.mode ?? "multi";
+  return mode === "multi" ? base : `${mode}\u0001${base}`;
 }
 
 export const choiceSubmissionSchema = z.object({
   action: z.string().min(1).max(32),
   selectedIds: z.array(z.string().min(1).max(32)).max(50),
+  note: z.string().min(1).max(MAX_NOTE_LENGTH).optional(),
   messageId: z.string().min(1).max(256),
   submittedAt: z.number().int().nonnegative(),
   sendFailed: z.boolean(),
 }).strict();
 export type ChoiceSubmission = z.output<typeof choiceSubmissionSchema>;
 
+export const choiceResolvedSchema = z.object({
+  at: z.number().int().nonnegative(),
+  reason: choiceResolveReasonSchema,
+  note: z.string().min(1).max(300).optional(),
+}).strict();
+export type ChoiceResolved = z.output<typeof choiceResolvedSchema>;
+
 export const storedChoiceCardSchema = z.object({
   cardId: z.string().min(1).max(64),
   inputKey: z.string().min(1).max(8000),
   title: z.string().min(1).max(120),
   hint: z.string().max(300).optional(),
+  mode: choiceModeSchema.default("multi"),
+  allowNote: z.boolean().default(false),
+  notePlaceholder: z.string().max(200).optional(),
+  noteRequired: z.boolean().optional(),
   groups: z.array(choiceGroupSchema).max(8),
-  items: z.array(choiceItemSchema).min(1).max(50),
+  items: z.array(choiceItemSchema).max(50),
   actions: z.array(choiceActionSchema).min(1).max(4),
   createdAt: z.number().int().nonnegative(),
   expiresAt: z.number().int().nonnegative(),
   submission: choiceSubmissionSchema.nullable(),
+  resolved: choiceResolvedSchema.nullable().optional(),
 }).strict();
 export type StoredChoiceCard = z.output<typeof storedChoiceCardSchema>;
 
@@ -130,13 +196,17 @@ export function newChoicesDoc(agentId: string): ChoicesDoc {
 }
 
 /** 卡片视图状态机。 */
-export const choiceCardStateSchema = z.enum(["awaiting", "submitted", "expired", "archived", "send_failed"]);
+export const choiceCardStateSchema = z.enum(["awaiting", "submitted", "expired", "archived", "send_failed", "resolved"]);
 export type ChoiceCardState = z.output<typeof choiceCardStateSchema>;
 
 export const choiceCardViewSchema = z.object({
   cardId: z.string(),
   title: z.string(),
   hint: z.string().optional(),
+  mode: choiceModeSchema,
+  allowNote: z.boolean(),
+  notePlaceholder: z.string().optional(),
+  noteRequired: z.boolean().optional(),
   groups: z.array(choiceGroupSchema),
   items: z.array(choiceItemSchema),
   actions: z.array(choiceActionSchema),
@@ -144,31 +214,44 @@ export const choiceCardViewSchema = z.object({
   submission: z.object({
     action: z.string(),
     selectedIds: z.array(z.string()),
+    note: z.string().optional(),
     submittedAt: z.number(),
   }).nullable(),
+  resolved: choiceResolvedSchema.nullable(),
   createdAt: z.number(),
   expiresAt: z.number(),
 }).strict();
 export type ChoiceCardView = z.output<typeof choiceCardViewSchema>;
 
-/** 纯函数：从存储卡片派生视图状态（归档优先；已提交保持；过期仅对未提交生效）。 */
+/** 纯函数：从存储卡片派生视图状态（归档优先；已提交保持；已撤回；过期仅对未提交未撤回生效）。 */
 export function deriveChoiceCardView(card: StoredChoiceCard, now: number, archived: boolean): ChoiceCardView {
   let state: ChoiceCardState;
   if (archived) state = "archived";
   else if (card.submission) state = card.submission.sendFailed ? "send_failed" : "submitted";
-  else if (now > card.expiresAt) state = "expired";
+  else if (card.resolved != null) state = "resolved";
+  else if (!(card.expiresAt > now)) state = "expired";
   else state = "awaiting";
   return {
     cardId: card.cardId,
     title: card.title,
     ...(card.hint !== undefined ? { hint: card.hint } : {}),
+    mode: card.mode ?? "multi",
+    allowNote: card.allowNote ?? false,
+    ...(card.notePlaceholder !== undefined ? { notePlaceholder: card.notePlaceholder } : {}),
+    ...(card.noteRequired !== undefined ? { noteRequired: card.noteRequired } : {}),
     groups: card.groups,
     items: card.items,
     actions: card.actions,
     state,
     submission: card.submission
-      ? { action: card.submission.action, selectedIds: card.submission.selectedIds, submittedAt: card.submission.submittedAt }
+      ? {
+          action: card.submission.action,
+          selectedIds: card.submission.selectedIds,
+          ...(card.submission.note !== undefined && card.submission.note.length > 0 ? { note: card.submission.note } : {}),
+          submittedAt: card.submission.submittedAt,
+        }
       : null,
+    resolved: card.resolved ?? null,
     createdAt: card.createdAt,
     expiresAt: card.expiresAt,
   };
@@ -176,10 +259,12 @@ export function deriveChoiceCardView(card: StoredChoiceCard, now: number, archiv
 
 /** 回传消息（design §3.3）：固定围栏 + 单行 JSON + 指引。 */
 export function buildChoiceSubmitMessage(card: StoredChoiceCard, submission: ChoiceSubmission): string {
+  const note = typeof submission.note === "string" ? submission.note.trim() : "";
   const payload = {
     cardId: card.cardId,
     action: submission.action,
     selectedIds: submission.selectedIds,
+    ...(note.length > 0 ? { note } : {}),
     submittedAt: new Date(submission.submittedAt).toISOString(),
     messageId: submission.messageId,
   };
@@ -187,7 +272,7 @@ export function buildChoiceSubmitMessage(card: StoredChoiceCard, submission: Cho
     "<session-workbench-choices submitted>",
     JSON.stringify(payload),
     "</session-workbench-choices>",
-    "用户已在多选卡片上作出选择（action 为所点动作，selectedIds 为所选条目 id，二者独立）。请按该选择继续；selectedIds 为空且 action 非提交类动作时，按 action 语义处理。",
+    "用户已在确认卡片上完成选择或回答（action 为所点动作，selectedIds 为所选条目 id，note 为补充说明或纯文字回答；字段相互独立）。请按该回复继续；selectedIds 为空且 action 非提交类动作时，按 action 语义处理。",
   ].join("\n");
 }
 
@@ -202,19 +287,86 @@ export function choiceSubmitMessageId(agentId: string, cardId: string): string {
  */
 export function buildChoicePrompt(toolNames: readonly string[]): string | undefined {
   if (!toolNames.includes(CHOICES_TOOL)) return undefined;
+  const hasResolve = toolNames.includes(RESOLVE_CHOICES_TOOL);
   return [
-    "【多选卡片工具规范】",
-    `1. 需要用户从 ≥2 个离散条目中挑选或确认时，优先调用 \`${CHOICES_TOOL}\` 弹出勾选卡片，不要输出长段文字让用户逐条回复。`,
-    `2. 调用后只用一句话告知用户去卡片上选择，然后结束本轮；用户提交后会以 <session-workbench-choices submitted> 消息送达。`,
-    "3. 工具不可用或调用失败时，退回简短的编号列表让用户选择。",
+    "【确认卡片工具规范】",
+    `1. 需要用户拍板、选择或回答时统一调用 \`${CHOICES_TOOL}\`（mode: multi 多选 / single 互斥单选 / text 纯文字问答；可选 allowNote 补充说明），不要输出长段文字让用户逐条回复编号。`,
+    "2. 发卡后只用一句话告知用户去卡片处理；随后可继续执行不依赖用户的其他任务或派生子会话，无需干等，也不要反复催促。",
+    hasResolve
+      ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`
+      : "3. 用户已在聊天中直接答复或问题已解决时可直接继续；过期卡片自动退场。",
+    "4. 用户提交后以 <session-workbench-choices submitted> 消息送达；工具不可用或调用失败时退回简短编号列表让用户选择。",
+    "5. 子会话不得发卡或撤回卡片，须回报父会话/主控处理；若已使用 Claude 原生 AskUserQuestion，不要重复调用本卡片工具。",
   ].join("\n");
 }
 
-/** 开放范围：与 requirement/goal 同过滤——交互根会话（非 background、非 history、无父标签）。 */
-export function shouldInjectChoiceTools(request: { background: boolean; purpose: string; labels?: Readonly<Record<string, unknown>> | null }): boolean {
+export interface ChoiceSessionSignals {
+  background: boolean;
+  purpose: string;
+  labels?: Readonly<Record<string, unknown>> | null;
+  parentAgentId?: unknown;
+  parentAgent?: unknown;
+}
+
+/**
+ * 子会话信号唯一判定（与 paseo-island-reporter/server/filter.ts 一致并覆盖 R50 全信号）：
+ * parentAgentId / parentAgent、labels["paseo.parent-agent-id"]、labels["paseo.parent-server-id"]、
+ * labels["dsh-orchestrator.role"] === "worker"。
+ */
+export function isChildSessionSignals(signals: { labels?: Readonly<Record<string, unknown>> | null; parentAgentId?: unknown; parentAgent?: unknown }): boolean {
+  const parentAgentId = signals.parentAgentId;
+  if (parentAgentId !== undefined && parentAgentId !== null) {
+    if (typeof parentAgentId !== "string" || parentAgentId.trim().length > 0) return true;
+  }
+  const parentAgent = signals.parentAgent;
+  if (parentAgent !== undefined && parentAgent !== null) {
+    if (typeof parentAgent === "string") {
+      if (parentAgent.trim().length > 0) return true;
+    } else if (typeof parentAgent === "object" || Boolean(parentAgent)) {
+      return true;
+    }
+  }
+  const labels = signals.labels;
+  if (labels && typeof labels === "object") {
+    if (Object.prototype.hasOwnProperty.call(labels, "paseo.parent-agent-id")) return true;
+    if (Object.prototype.hasOwnProperty.call(labels, "paseo.parent-server-id")) return true;
+    if (labels["dsh-orchestrator.role"] === "worker") return true;
+  }
+  return false;
+}
+
+/** 开放范围：交互根会话（非 background、非 history、无任何子会话信号）。 */
+export function shouldInjectChoiceTools(request: ChoiceSessionSignals): boolean {
   if (request.background || request.purpose !== "interactive") return false;
-  const parentLabel = request.labels?.["paseo.parent-agent-id"];
-  return !(typeof parentLabel === "string" && parentLabel.trim().length > 0);
+  return !isChildSessionSignals(request);
+}
+
+export interface PendingChoicesSummary {
+  count: number;
+  cardIds: string[];
+  earliestExpiresAt: number | null;
+}
+
+const EMPTY_PENDING_SUMMARY: PendingChoicesSummary = Object.freeze({ count: 0, cardIds: [], earliestExpiresAt: null });
+
+/**
+ * R50 唯一权威待确认汇总（服务端目标防空转、客户端胶囊/弹层、跨仓灵动岛/侧边栏共用）：
+ * 仅统计 doc.archivedAt === null 且 card.submission === null && card.resolved == null && card.expiresAt > now。
+ * 损坏/归属异常/缺失值 fail-closed 返回零计数，绝不猜测字段。
+ */
+export function summarizePendingChoices(rawMetadataValue: unknown, now: number): PendingChoicesSummary {
+  if (rawMetadataValue === undefined || rawMetadataValue === null) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
+  const parsed = choicesDocSchema.safeParse(rawMetadataValue);
+  if (!parsed.success) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
+  const doc = parsed.data;
+  if (doc.archivedAt !== null) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
+  const pending = Object.values(doc.cards)
+    .filter(card => card.submission === null && card.resolved == null && card.expiresAt > now)
+    .sort((a, b) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0));
+  if (pending.length === 0) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
+  let earliest = pending[0]!.expiresAt;
+  for (const card of pending) if (card.expiresAt < earliest) earliest = card.expiresAt;
+  return { count: pending.length, cardIds: pending.map(card => card.cardId), earliestExpiresAt: earliest };
 }
 
 /** 匹配器双形态：命中本工具且 detail.input 可被本插件 schema 解析才返回。 */
@@ -244,9 +396,18 @@ export const choiceControlInputSchema = z.discriminatedUnion("action", [
     cardId: z.string().min(1).max(64),
     actionId: z.string().min(1).max(32),
     selectedIds: z.array(z.string().min(1).max(32)).max(50),
+    note: z.string().max(MAX_NOTE_LENGTH).optional(),
   }).strict(),
 ]);
 export type ChoiceControlInput = z.output<typeof choiceControlInputSchema>;
+
+/** Agent 撤回/标已解决工具入参。 */
+export const choiceResolveInputSchema = z.object({
+  cardId: z.string().min(1).max(64),
+  reason: choiceResolveReasonSchema.optional(),
+  note: z.string().trim().max(300).optional(),
+}).strict();
+export type ChoiceResolveInput = z.output<typeof choiceResolveInputSchema>;
 
 export const choiceControlOutputSchema = z.object({
   card: choiceCardViewSchema.optional(),

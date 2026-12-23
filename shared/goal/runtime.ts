@@ -19,6 +19,10 @@ export interface GoalLiveSnapshot {
   backgroundWork?: { count: number } | null;
   /** 未处理的权限请求/问询卡片（宿主完整快照 pendingPermissions；可为数量或数组）。 */
   pendingPermissions?: number | readonly unknown[];
+  /** R50：本会话未提交未撤回未过期（expiresAt > now）的确认卡片数量（权威 summarizePendingChoices 派生）。 */
+  pendingChoicesCount?: number;
+  /** R50：最早到期待确认卡的 expiresAt；无待确认卡或缺失时为 null。 */
+  pendingChoicesEarliestExpiresAt?: number | null;
 }
 
 export interface GoalFacts {
@@ -243,7 +247,10 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
   if (!live) return base({ state: "unknown", cause: "live_missing" });
   if (live.status === "initializing") return base({ state: "unknown", cause: "live_not_ready" });
   // 4 等待你（未处理的权限请求或显式确认）
-  if (pendingPermissionsCount(live) > 0) return base({ state: "waiting_user" });
+  const choicesEarliest = typeof live.pendingChoicesEarliestExpiresAt === "number" && Number.isFinite(live.pendingChoicesEarliestExpiresAt)
+    ? live.pendingChoicesEarliestExpiresAt : null;
+  const hasPendingChoices = (live.pendingChoicesCount ?? 0) > 0;
+  if (pendingPermissionsCount(live) > 0) return base({ state: "waiting_user", ...(hasPendingChoices && choicesEarliest !== null ? { recheckAt: choicesEarliest } : {}) });
 
   const obstruction = obstructionOf(doc);
   const liveRunning = live.status === "running" || live.nextTurnPending === true;
@@ -260,6 +267,12 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
   if (hasWaitingWork(doc, live)) {
     const note = remoteNoteOf(doc);
     return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
+  }
+
+  // 7.5 R50 等待用户确认卡片：仅当会话非 running 且无在跑子会话/其他等待工作（所有不依赖用户的活已干完）时
+  // 停下自动续跑，recheckAt 指向最早到期卡片 earliestExpiresAt（到期自动退场后恢复流转）。
+  if (hasPendingChoices) {
+    return base({ state: "waiting_user", recheckAt: choicesEarliest });
   }
 
   // 派单150（四点六）：closed 只是未载入内存，与 idle 用同一套判定；error 是旧回合结果镜像，不单独作停止原因。
@@ -389,6 +402,9 @@ export function nextWakeAt(
 
   const windowMs = f.windowMs ?? DEFAULT_RESUME_WINDOW_MS;
   const decision = decide({ doc, live }, now, windowMs, f.cadence ?? DEFAULT_GOAL_CADENCE);
+
+  // 0) R50 待确认卡片最早到期退场：waiting_user 的 recheckAt（earliestExpiresAt）到点唤醒重评估。
+  if (decision.state === "waiting_user" && decision.recheckAt !== null) consider(decision.recheckAt);
 
   // 1) 重试计划到点（等待子任务/已停/待发意图期间不挂计划唤醒）
   if (doc.retryPlan && !doc.continuationIntent && (

@@ -46,7 +46,6 @@ export default function contribute(server: PluginServerContext, options: Session
   const log = options.log ?? ((message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`));
   const tx = new MetadataTransactionManager();
   const requirements = createRequirementHandlers({ tx });
-  const choices = createChoiceHandlers({ tx });
   // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
@@ -67,6 +66,13 @@ export default function contribute(server: PluginServerContext, options: Session
         log(`未闭需求读取失败（非致命，降级为空数组）：${sanitizeText(error)}`);
         return [];
       }
+    },
+  });
+  // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。
+  const choices = createChoiceHandlers({
+    tx,
+    onChoicesChanged: agentId => {
+      void goal.onChoicesChanged(agentId).catch(error => log(`确认卡片变更后目标重评估失败（非致命）：${sanitizeText(error)}`));
     },
   });
   const annotations = createAnnotationsHandlers();

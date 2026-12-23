@@ -10,6 +10,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 
 export interface ChoiceServerOptions {
   tx?: MetadataTransactionManager;
+  /** R50：卡片创建/提交/撤回后通知目标引擎立即重评估并刷新定时器。 */
+  onChoicesChanged?: (agentId: string) => void;
 }
 
 /**
@@ -28,9 +30,10 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
     if (!service) {
       tx.bind(paseo.agents);
       const store = new ChoiceStore(paseo.agents, tx);
+      // R50：回传统一 activeTurnBehavior:"queue"（不打断后台正在执行的其他任务；idle/waiting_user 立即唤醒）。
       const send = (agentId: string, text: string, opts: { messageId: string; activeTurnBehavior: string }) =>
-        paseo.agents.ref(agentId).send(text, { messageId: opts.messageId, activeTurnBehavior: "steer" });
-      service = new ChoiceService(store, { send });
+        paseo.agents.ref(agentId).send(text, { messageId: opts.messageId, activeTurnBehavior: "queue" });
+      service = new ChoiceService(store, { send, onChoicesChanged: options.onChoicesChanged });
     }
     return service;
   };

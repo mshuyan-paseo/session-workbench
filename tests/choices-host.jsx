@@ -1,5 +1,6 @@
 import React, { createContext, forwardRef, useContext, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
+import { clearChoiceDraftsForAgent } from './client/choices/draft-store.ts';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 // 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（paddingHorizontal/Vertical、borderStyle、真实复选框图标）。
@@ -150,6 +151,18 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
     </div>
   );
 });
+export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style }) => (
+  <textarea
+    aria-label={accessibilityLabel}
+    placeholder={placeholder}
+    disabled={editable === false}
+    maxLength={maxLength}
+    rows={numberOfLines}
+    style={{ boxSizing: 'border-box', font: 'inherit', resize: multiline ? 'vertical' : 'none', ...rnStyle(style) }}
+    {...(value !== undefined ? { value } : {})}
+    onChange={event => onChangeText?.(event.target.value)}
+  />
+);
 export const theme = {
   colors: { ...lightTheme.colors },
   fontSize: { ...lightTheme.fontSize },
@@ -161,7 +174,7 @@ export function defineRpc(c) { return c; }
 export const controls = window.fixture = {
   revision: 0, listeners: new Set(),
   submitCalls: [], sendCalls: [],
-  transformer: null, renderer: null,
+  transformer: null, renderer: null, pillItem: null,
 };
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
 // 派单 135-B R1 / 158：浅/深主题切换（同步文档背景色，emit 触发组件重渲染）。
@@ -199,6 +212,13 @@ controls.setArchived = (agentId, archived) => {
   if (doc) controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: { ...doc, archivedAt: archived ? Date.now() : null } });
   emit();
 };
+controls.clearChoices = (agentId) => {
+  const meta = readMeta(agentId);
+  delete meta[CHOICES_METADATA_KEY];
+  localStorage.setItem(metaKey(agentId), JSON.stringify(meta));
+  clearChoiceDraftsForAgent('s1', agentId);
+  emit();
+};
 
 // ---- 忠实 choices RPC 替身（对齐 server/choices/service 语义：首写获胜/幂等/重试/过期/归档）----
 let sendFailure = null;
@@ -207,16 +227,38 @@ let submitDelayMs = 0;
 controls.failNextSubmitSend = msg => { sendFailure = msg; };
 controls.failNextSubmitRpc = msg => { rpcFailure = msg; };
 controls.delayNextSubmitRpc = ms => { submitDelayMs = ms; };
-controls.seedCard = (agentId, input, opts = {}) => {
+controls.seedCards = (agentId, defs) => {
   const now = Date.now();
-  const cardId = opts.cardId ?? 'c-1';
-  const card = {
-    cardId, inputKey: choiceInputKey(input), title: input.title, hint: input.hint, groups: input.groups ?? [],
-    items: input.items, actions: input.actions, createdAt: opts.createdAt ?? now,
-    expiresAt: opts.expiresAt ?? now + 72 * 3600_000, submission: opts.submission ?? null,
-  };
-  const doc = { version: 1, agentId, nextSeq: 2, archivedAt: null, updatedAt: now, cards: { [cardId]: card } };
+  clearChoiceDraftsForAgent('s1', agentId);
+  const cards = {};
+  let seq = 1;
+  for (const def of defs) {
+    const { input, opts = {} } = def;
+    const cardId = opts.cardId ?? `c-${seq}`;
+    seq += 1;
+    const mode = input.mode ?? 'multi';
+    const items = input.items ?? [];
+    const actions = input.actions && input.actions.length > 0
+      ? input.actions
+      : (mode === 'text' ? [{ id: 'submit', label: '提交回答', kind: 'primary', submitsSelections: true }] : []);
+    const normalized = { ...input, mode, items, actions };
+    cards[cardId] = {
+      cardId, inputKey: choiceInputKey(normalized), title: input.title, hint: input.hint, groups: input.groups ?? [],
+      items, actions,
+      mode,
+      allowNote: input.allowNote === true || mode === 'text',
+      ...(input.notePlaceholder !== undefined ? { notePlaceholder: input.notePlaceholder } : {}),
+      ...(input.noteRequired !== undefined ? { noteRequired: input.noteRequired } : {}),
+      createdAt: opts.createdAt ?? now, expiresAt: opts.expiresAt ?? now + 72 * 3600_000,
+      submission: opts.submission ?? null, resolved: opts.resolved ?? null,
+    };
+  }
+  const doc = { version: 1, agentId, nextSeq: seq, archivedAt: null, updatedAt: now, cards };
   controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: doc });
+  return Object.values(cards);
+};
+controls.seedCard = (agentId, input, opts = {}) => {
+  const [card] = controls.seedCards(agentId, [{ input, opts: { cardId: 'c-1', ...opts } }]);
   return card;
 };
 controls.cardDoc = agentId => agentSnapshot(agentId).metadata[CHOICES_METADATA_KEY] ?? null;
@@ -226,7 +268,7 @@ function doChoicesRpc(input) {
   const doc = controls.cardDoc(agentId);
   if (input.action === 'get' || input.action === 'refresh') {
     const archived = doc?.archivedAt != null || agentSnapshot(agentId).archivedAt != null;
-    const cards = Object.values(doc?.cards ?? {}).map(c => ({ ...c, state: archived ? 'archived' : c.submission ? (c.submission.sendFailed ? 'send_failed' : 'submitted') : Date.now() > c.expiresAt ? 'expired' : 'awaiting' }));
+    const cards = Object.values(doc?.cards ?? {}).map(c => ({ ...c, state: archived ? 'archived' : c.submission ? (c.submission.sendFailed ? 'send_failed' : 'submitted') : c.resolved ? 'resolved' : Date.now() >= c.expiresAt ? 'expired' : 'awaiting' }));
     return Promise.resolve({ cards });
   }
   if (input.action === 'submit') {
@@ -237,8 +279,9 @@ function doChoicesRpc(input) {
     const now = Date.now();
     const messageId = choiceSubmitMessageId(agentId, input.cardId);
     if (card.submission && !card.submission.sendFailed) return Promise.resolve({ card: { ...card, state: 'submitted' } });
+    if (card.resolved) return Promise.reject(new Error('卡片已撤回'));
     const doSend = sub => {
-      controls.sendCalls.push({ agentId, messageId, text: buildChoiceSubmitMessage(card, sub) });
+      controls.sendCalls.push({ agentId, messageId, text: buildChoiceSubmitMessage(card, sub), activeTurnBehavior: 'queue', note: sub.note });
       if (sendFailure) { const m = sendFailure; sendFailure = null; throw new Error(m); }
     };
     if (card.submission && card.submission.sendFailed) {
@@ -248,13 +291,21 @@ function doChoicesRpc(input) {
       controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: next });
       return Promise.resolve({ card: { ...next.cards[input.cardId], state: 'submitted' } });
     }
-    if (now > card.expiresAt) return Promise.reject(new Error('卡片已过期'));
+    if (now >= card.expiresAt) return Promise.reject(new Error('卡片已过期'));
     if (!card.actions.some(a => a.id === input.actionId)) return Promise.reject(new Error('动作不存在'));
     const itemIds = new Set(card.items.map(i => i.id));
     if (input.selectedIds.some(id => !itemIds.has(id))) return Promise.reject(new Error('条目不存在'));
     const action = card.actions.find(a => a.id === input.actionId);
-    const selectedIds = action.submitsSelections === false ? [] : input.selectedIds;
-    const sub = { action: input.actionId, selectedIds, messageId, submittedAt: now, sendFailed: false };
+    const mode = card.mode ?? 'multi';
+    const note = typeof input.note === 'string' ? input.note.trim() : '';
+    if (mode === 'single' && input.selectedIds.length > 1) return Promise.reject(new Error('单选卡片最多只能选择 1 项'));
+    if (mode === 'text') {
+      if (action.submitsSelections !== false && (card.noteRequired ?? true) && !note) return Promise.reject(new Error('文本回答不能为空，请输入回答或选择推荐答案'));
+    } else if (action.submitsSelections !== false && input.selectedIds.length === 0) {
+      return Promise.reject(new Error('请至少选择一项后再提交'));
+    }
+    const selectedIds = mode === 'text' || action.submitsSelections === false ? [] : input.selectedIds;
+    const sub = { action: input.actionId, selectedIds, ...(note ? { note } : {}), messageId, submittedAt: now, sendFailed: false };
     const recorded = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: sub } } };
     controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: recorded });
     try { doSend(sub); } catch {
@@ -292,6 +343,7 @@ export function createClient() {
   return {
     addTimelineTransformer(t) { controls.transformer = t; return () => { controls.transformer = null; }; },
     addTimelineRenderer(r) { controls.renderer = r; return () => { controls.renderer = null; }; },
+    addComposerPillItem(item) { controls.pillItem = item; emit(); return () => { if (controls.pillItem === item) controls.pillItem = null; }; },
   };
 }
 // 构造忠实 tool_call 条目（Antigravity mcp 形态 / DSH name 形态，取自 design §2 真实结构）。

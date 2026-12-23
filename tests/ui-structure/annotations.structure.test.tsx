@@ -313,9 +313,10 @@ test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销
   expect(registered).toContain("annotations");
   expect(registered).toContain("requirement-checklist");
   expect(registered).toContain("session-goal");
+  expect(registered).toContain("choices-pending");
   expect(registered).toContain("source:chat-annotations");
   expect(registered).toContain("screen:manual-annotation".replace("manual-annotation", "session-goal-edit"));
   expect(registered).toContain("slash:goal");
   await cleanup();
-  expect(released).toEqual(["annotations", "requirement-checklist", "session-goal", "slash:goal"]);
+  expect(released).toEqual(["annotations", "requirement-checklist", "session-goal", "slash:goal", "choices-pending"]);
 });

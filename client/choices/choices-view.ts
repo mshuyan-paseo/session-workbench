@@ -1,6 +1,7 @@
 import { useAgent } from "@getpaseo/plugin/client";
 import {
   CHOICES_METADATA_KEY, choicesDocSchema, deriveChoiceCardView,
+  defaultTextActions,
   type ChoiceCardInput, type ChoiceCardView, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 
@@ -32,15 +33,25 @@ export function matchStoredCard(doc: ChoicesDoc | null, inputKey: string): Store
 
 /** 从工具入参派生预览视图（metadata 尚未广播时的流式占位，提交禁用直至权威卡到达）。 */
 export function previewViewFromInput(input: ChoiceCardInput): ChoiceCardView {
+  const mode = input.mode ?? "multi";
+  const items = input.items ?? [];
+  const actions = input.actions && input.actions.length > 0
+    ? input.actions
+    : (mode === "text" ? defaultTextActions() : []);
   return {
     cardId: "",
     title: input.title,
     ...(input.hint !== undefined ? { hint: input.hint } : {}),
+    mode,
+    allowNote: input.allowNote === true || mode === "text",
+    ...(input.notePlaceholder !== undefined ? { notePlaceholder: input.notePlaceholder } : {}),
+    ...(input.noteRequired !== undefined ? { noteRequired: input.noteRequired } : {}),
     groups: input.groups ?? [],
-    items: input.items,
-    actions: input.actions,
+    items,
+    actions,
     state: "awaiting",
     submission: null,
+    resolved: null,
     createdAt: 0,
     expiresAt: 0,
   };

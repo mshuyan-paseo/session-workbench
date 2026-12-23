@@ -60,6 +60,7 @@ import {
   type GoalLiveSnapshot,
 } from "../../shared/goal/runtime.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
+import { CHOICES_METADATA_KEY, summarizePendingChoices } from "../../shared/choices.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
@@ -1114,6 +1115,15 @@ export class GoalEngine {
 
   // ---- 生命周期钩子 ----
 
+  /**
+   * R50：ChoiceService 在创建/提交/撤回卡片落盘后主动通知。立即以宿主新鲜快照重评估目标状态并刷新唯一
+   * 定时器（待确认 → waiting_user/recheckAt=最早到期；清零后恢复原状态流转）；与在途 reconcile 串行合并。
+   */
+  async onChoicesChanged(agentId: string): Promise<void> {
+    if (this.disposed || !agentId) return;
+    await this.reconcile(agentId, { kind: "hook" });
+  }
+
   async onTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
     if (this.disposed) return;
     const agentId = event.agent.id;
@@ -1489,6 +1499,7 @@ export class GoalEngine {
   }
 
   private fingerprintOf(agent: GoalAgentListItem, goal: GoalDoc): string {
+    const pendingChoices = summarizePendingChoices(agent.metadata?.[CHOICES_METADATA_KEY], this.clock.now());
     return JSON.stringify([
       agent.status, agent.provider ?? "", agent.model ?? "", goal.lastActiveProvider ?? "", goal.lastActiveModel ?? "",
       goal.revision, goal.continuationCount,
@@ -1505,6 +1516,7 @@ export class GoalEngine {
       goal.waitingLocal === true,
       agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork?.count ?? "", agent.nextTurnPending ?? false,
       Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : "",
+      pendingChoices.count, pendingChoices.earliestExpiresAt ?? "",
     ].join("|"));
   }
 
@@ -1627,7 +1639,8 @@ export class GoalEngine {
     return snapshot.archived === true || (snapshot.archivedAt !== undefined && snapshot.archivedAt !== null);
   }
 
-  private liveOf(snapshot: Pick<GoalAgentSnapshot, "status" | "nextTurnPending" | "waitingOn" | "localWaitingOn" | "backgroundWork" | "pendingPermissions">): GoalLiveSnapshot {
+  private liveOf(snapshot: Pick<GoalAgentSnapshot, "status" | "nextTurnPending" | "waitingOn" | "localWaitingOn" | "backgroundWork" | "pendingPermissions" | "metadata">): GoalLiveSnapshot {
+    const pendingChoices = summarizePendingChoices(snapshot.metadata?.[CHOICES_METADATA_KEY], this.clock.now());
     return {
       status: snapshot.status,
       nextTurnPending: snapshot.nextTurnPending,
@@ -1635,6 +1648,8 @@ export class GoalEngine {
       localWaitingOn: snapshot.localWaitingOn,
       backgroundWork: snapshot.backgroundWork ?? null,
       pendingPermissions: snapshot.pendingPermissions,
+      pendingChoicesCount: pendingChoices.count,
+      pendingChoicesEarliestExpiresAt: pendingChoices.earliestExpiresAt,
     };
   }
 

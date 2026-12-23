@@ -28,7 +28,7 @@ test("create: 非法入参整批拒绝 isError，不落盘", async () => {
   await f.dispose();
 });
 
-test("submit: 首写获胜，回传消息含确定性 messageId 与 steer", async () => {
+test("submit: 首写获胜，回传消息含确定性 messageId 与 queue", async () => {
   const f = await fixture();
   const { cardId } = await f.callTool("a1", validInput());
   const out = await f.callControl({ agentId: "a1", action: "submit", cardId, actionId: "send_selected", selectedIds: ["opt-b"] });
@@ -37,7 +37,7 @@ test("submit: 首写获胜，回传消息含确定性 messageId 与 steer", asyn
   assert.equal(f.paseo.calls.send.length, 1);
   const sent = f.paseo.calls.send[0];
   assert.equal(sent.messageId, `session-workbench:choices:a1:${cardId}`);
-  assert.equal(sent.activeTurnBehavior, "steer");
+  assert.equal(sent.activeTurnBehavior, "queue");
   assert.ok(sent.text.includes("<session-workbench-choices submitted>"));
   await f.dispose();
 });

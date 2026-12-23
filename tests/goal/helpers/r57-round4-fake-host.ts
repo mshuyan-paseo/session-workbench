@@ -136,6 +136,11 @@ export class R57FakeHost {
     const host = this;
     this.api = {
       agents: {
+        /** R50：新版宿主实时会话查询（返回 {agent} 包装由生产适配层兼容）。 */
+        async get(agentId: string) {
+          const a = host.agents.get(agentId);
+          return a ? { agent: structuredClone(a) } : null;
+        },
         ref(agentId: string) {
           return {
             async refresh() {

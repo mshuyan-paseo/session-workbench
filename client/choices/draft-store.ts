@@ -1,0 +1,116 @@
+import { useSyncExternalStore } from "react";
+
+/**
+ * R50 未提交草稿客户端运行时内存 Map：键 `${hostId}:${agentId}:${cardId}`。
+ * 严禁使用任何浏览器持久化存储 / DOM 存储（跨平台 UI 契约）；关闭抽屉再打开不丢，
+ * 仅在提交成功、卡片被撤回/过期或会话归档时清理（由 pruneChoiceDrafts 统一执行）。
+ */
+export interface ChoiceDraft {
+  selectedIds: string[];
+  /** text 模式的主回答输入框内容。 */
+  text: string;
+  /** multi/single 模式可选补充说明输入框内容。 */
+  note: string;
+  /** 草稿所属卡片内容签名（同 cardId 被重建/换模式时自动作废旧草稿）。 */
+  signature: string;
+}
+
+const drafts = new Map<string, ChoiceDraft>();
+const listeners = new Set<() => void>();
+
+function emit(): void {
+  for (const listener of [...listeners]) listener();
+}
+
+export function choiceDraftKey(hostId: string, agentId: string, cardId: string): string {
+  return `${hostId}:${agentId}:${cardId}`;
+}
+
+export function defaultChoiceDraft(mode: string | undefined, items: ReadonlyArray<{ id: string; defaultChecked?: boolean }>, signature = ""): ChoiceDraft {
+  let selectedIds: string[] = [];
+  if (mode === "single") {
+    const first = items.find(item => item.defaultChecked === true);
+    selectedIds = first ? [first.id] : [];
+  } else if (!mode || mode === "multi") {
+    selectedIds = items.filter(item => item.defaultChecked === true).map(item => item.id);
+  }
+  return { selectedIds, text: "", note: "", signature };
+}
+
+export function subscribeChoiceDrafts(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function getChoiceDraft(key: string): ChoiceDraft | undefined {
+  return drafts.get(key);
+}
+
+function sameDraft(a: ChoiceDraft, b: ChoiceDraft): boolean {
+  if (a === b) return true;
+  if (a.selectedIds.length !== b.selectedIds.length) return false;
+  for (let i = 0; i < a.selectedIds.length; i += 1) if (a.selectedIds[i] !== b.selectedIds[i]) return false;
+  return a.text === b.text && a.note === b.note && a.signature === b.signature;
+}
+
+export function setChoiceDraft(key: string, draft: ChoiceDraft): void {
+  const previous = drafts.get(key);
+  if (previous && sameDraft(previous, draft)) return;
+  drafts.set(key, { selectedIds: [...draft.selectedIds], text: draft.text, note: draft.note, signature: draft.signature });
+  emit();
+}
+
+export function updateChoiceDraft(key: string, base: ChoiceDraft, updater: (current: ChoiceDraft) => ChoiceDraft): void {
+  const current = drafts.get(key) ?? base;
+  setChoiceDraft(key, updater(current));
+}
+
+export function clearChoiceDraft(key: string): void {
+  if (drafts.delete(key)) emit();
+}
+
+export function clearChoiceDraftsForAgent(hostId: string, agentId: string): void {
+  const prefix = `${hostId}:${agentId}:`;
+  let changed = false;
+  for (const key of [...drafts.keys()]) {
+    if (key.startsWith(prefix)) { drafts.delete(key); changed = true; }
+  }
+  if (changed) emit();
+}
+
+/** 只清理已不可能再作答的卡：提交成功（含 send_failed）、撤回/已解决、过期或会话归档。 */
+export function pruneChoiceDrafts(
+  hostId: string,
+  agentId: string,
+  doc: { archivedAt: number | null; cards: Readonly<Record<string, { submission: unknown; resolved?: unknown; expiresAt: number }>> } | null,
+  now: number,
+): void {
+  if (!doc) return;
+  const prefix = `${hostId}:${agentId}:`;
+  let changed = false;
+  for (const key of [...drafts.keys()]) {
+    if (!key.startsWith(prefix)) continue;
+    const cardId = key.slice(prefix.length);
+    const card = doc.cards[cardId];
+    const stale = doc.archivedAt !== null
+      || !card
+      || card.submission !== null
+      || card.resolved != null
+      || !(card.expiresAt > now);
+    if (stale) { drafts.delete(key); changed = true; }
+  }
+  if (changed) emit();
+}
+
+/** 仅测试/诊断读取，不暴露任何存储键到 DOM 存储。 */
+export function listChoiceDraftKeys(): string[] {
+  return [...drafts.keys()];
+}
+
+export function useChoiceDraft(key: string): ChoiceDraft | undefined {
+  return useSyncExternalStore(
+    subscribeChoiceDrafts,
+    () => drafts.get(key),
+    () => drafts.get(key),
+  );
+}

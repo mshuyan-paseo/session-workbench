@@ -11,7 +11,15 @@ import { CHOICES_METADATA_KEY, type ChoicesDoc } from "../../shared/choices.ts";
 export type HookFn = (...args: any[]) => any;
 export const CONTROL = "session-workbench.choices.control";
 
-export interface FakeAgentRecord { metadata: Record<string, unknown>; deleted?: boolean; archivedAt?: string | null }
+export interface FakeAgentRecord {
+  metadata: Record<string, unknown>;
+  deleted?: boolean;
+  archivedAt?: string | null;
+  labels?: Record<string, string>;
+  parentAgentId?: string | null;
+  parentAgent?: unknown;
+  background?: boolean;
+}
 
 export function createFakePaseo() {
   const agents = new Map<string, FakeAgentRecord>();
@@ -25,11 +33,29 @@ export function createFakePaseo() {
   let sendFailure: Error | null = null;
   const ensureRecord = (agentId: string): FakeAgentRecord => {
     let record = agents.get(agentId);
-    if (!record) { record = { metadata: {} }; agents.set(agentId, record); }
+    if (!record) { record = { metadata: {}, labels: {} }; agents.set(agentId, record); }
     return record;
+  };
+  const snapshotOf = (agentId: string) => {
+    const record = agents.get(agentId);
+    if (!record || record.deleted) return null;
+    return {
+      id: agentId,
+      metadata: { ...record.metadata },
+      labels: { ...(record.labels ?? {}) },
+      parentAgentId: record.parentAgentId ?? null,
+      ...(record.parentAgent !== undefined ? { parentAgent: record.parentAgent } : {}),
+      background: record.background ?? false,
+      archivedAt: record.archivedAt ?? null,
+    };
   };
   const api = {
     agents: {
+      /** R50 服务端工具执行前实时子会话核验（官方新版 agents.get；旧版用 ref.refresh 兜底）。 */
+      async get(agentId: string) {
+        const record = agents.get(agentId) ?? ensureRecord(agentId);
+        return record.deleted ? null : snapshotOf(agentId);
+      },
       ref(agentId: string) {
         return {
           id: agentId,
@@ -37,9 +63,9 @@ export function createFakePaseo() {
             calls.refresh.push(agentId);
             const failure = failReads.get(agentId);
             if (failure) throw failure;
-            const record = agents.get(agentId);
-            if (!record || record.deleted) return null;
-            return { agent: { id: agentId, metadata: { ...record.metadata }, archivedAt: record.archivedAt ?? null }, project: null };
+            const snapshot = snapshotOf(agentId);
+            if (!snapshot) return null;
+            return { agent: snapshot, project: null };
           },
           async setMetadata(patch: Record<string, unknown>) {
             calls.setMetadata.push({ agentId, patch });
@@ -73,7 +99,7 @@ export function createFakePaseo() {
       const raw = agents.get(agentId)?.metadata[CHOICES_METADATA_KEY];
       return raw === undefined || raw === null ? null : raw as ChoicesDoc;
     },
-    hookAgent(agentId: string) { return { id: agentId, metadata: { ...(agents.get(agentId)?.metadata ?? {}) } }; },
+    hookAgent(agentId: string) { return { id: agentId, metadata: { ...(agents.get(agentId)?.metadata ?? {}) }, workspaceId: null, parentAgentId: null, provider: "test", cwd: "", title: null, background: false }; },
   };
 }
 export type FakePaseo = ReturnType<typeof createFakePaseo>;

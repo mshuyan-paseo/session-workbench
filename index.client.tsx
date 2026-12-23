@@ -18,6 +18,7 @@ import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
 import { goalPillAccessibilityLabel, goalPillLabel, useGoalRuntime, useGoalView } from './client/goal/goal-view';
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
+import { registerChoicePill } from './client/choices/pending-choices.tsx';
 
 /** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
 function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) {
@@ -139,6 +140,8 @@ export default function contribute(client: PluginClientContext) {
   if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
   // R48 多选卡片时间线渲染器与 transformer（桌面/移动共用，提交态经 useAgent 响应式读取）。
   removers.push(registerChoiceTimeline(client));
+  // R50 统一待确认胶囊（顶栏「待确认 · N」橙色 statusWarning 语义）与三模式卡片弹层。
+  removers.push(registerChoicePill(client));
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {
     // Desktop/browser: the same annotation flow as the context menu, reachable
