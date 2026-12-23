@@ -12,8 +12,6 @@ import { z } from "zod";
 
 export const GOAL_METADATA_KEY = "session-workbench-goal";
 
-/** 默认续跑上限：达到后自动停止续跑（目标仍 active，等待用户处置）。 */
-
 export const goalStatusSchema = z.enum(["active", "completed", "cancelled", "deleted"]);
 export type GoalStatus = z.output<typeof goalStatusSchema>;
 
@@ -264,11 +262,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
 function legacyLoopSince(loop: Record<string, unknown>, value: Record<string, unknown>): number {
-  const since = loop.since;
-  if (typeof since === "number" && Number.isInteger(since) && since >= 0) return since;
-  const updatedAt = value.updatedAt;
-  return typeof updatedAt === "number" && Number.isInteger(updatedAt) && updatedAt >= 0 ? updatedAt : 0;
+  return isNonNegInt(loop.since) ? loop.since : isNonNegInt(value.updatedAt) ? value.updatedAt : 0;
 }
 
 /**
@@ -294,25 +293,46 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
     if (reason === "agent_closed" || reason === "agent_error" || reason === "max_continuations") {
       delete writable().obstruction;
     } else if (typeof reason !== "string" || !GOAL_STOP_REASONS.has(reason)) {
-      const since = typeof obstruction.since === "number" && Number.isInteger(obstruction.since) && obstruction.since >= 0
-        ? obstruction.since
-        : legacyLoopSince({}, value);
-      writable().obstruction = { ...obstruction, reason: "unknown", since };
+      writable().obstruction = { ...obstruction, reason: "unknown", since: isNonNegInt(obstruction.since) ? obstruction.since : legacyLoopSince({}, value) };
     }
   }
   const current = copy ?? value;
+  // R57 第四轮 T5：带编号但无正文/动作的旧 d472 待发记录在解析入口统一迁为 delivery_unknown，不留悬空意图。
+  const rawIntent = current.continuationIntent;
+  if (isPlainObject(rawIntent) && rawIntent.sentAt === undefined
+    && typeof rawIntent.messageId === "string" && rawIntent.messageId.length > 0
+    && (typeof rawIntent.text !== "string" || rawIntent.text.length === 0 || typeof rawIntent.action !== "string")) {
+    const out = writable();
+    delete out.continuationIntent;
+    if (!out.obstruction) out.obstruction = { reason: "delivery_unknown", since: isNonNegInt(rawIntent.at) ? rawIntent.at : legacyLoopSince({}, value) };
+  }
+  const normalized = copy ?? value;
   const loop = value.loop;
   const hasLoop = Object.prototype.hasOwnProperty.call(value, "loop");
+  const applyBaselineFallback = (doc: Record<string, unknown>): void => {
+    if (doc.baselineAt === undefined && isPlainObject(doc.lastTurn) && isNonNegInt(doc.lastTurn.at)) {
+      const out = writable();
+      out.baselineTurnId = typeof doc.lastTurn.turnId === "string" ? doc.lastTurn.turnId : null;
+      out.baselineAt = doc.lastTurn.at;
+    }
+  };
   // 2) 已有新版事实：以新字段为准，只移除残留 loop。
-  if (NEW_GOAL_FACT_FIELDS.some(field => Object.prototype.hasOwnProperty.call(current, field) && current[field] !== undefined)) {
+  if (NEW_GOAL_FACT_FIELDS.some(field => Object.prototype.hasOwnProperty.call(normalized, field) && normalized[field] !== undefined)) {
     if (hasLoop) delete writable().loop;
+    applyBaselineFallback(copy ?? value);
     return copy ?? raw;
   }
-  // 无 loop 可迁移时仅返回顶层旧阻碍清理后的副本（或原对象）。
-  if (!hasLoop) return copy ?? raw;
+  // 无 loop 可迁移时仅返回清理/补基线后的副本（或原对象）。
+  if (!hasLoop) {
+    applyBaselineFallback(copy ?? value);
+    return copy ?? raw;
+  }
   const out = writable();
   delete out.loop;
-  if (!isPlainObject(loop)) return copy ?? raw;
+  if (!isPlainObject(loop)) {
+    applyBaselineFallback(out);
+    return copy ?? raw;
+  }
   const state = loop.state;
   const since = legacyLoopSince(loop, value);
   const lastTurnId = typeof loop.lastTurnId === "string" ? loop.lastTurnId : null;
@@ -339,6 +359,7 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
   if (state === "resuming") {
     out.continuationIntent = { key: "legacy-resuming", turnId: lastTurnId, at: since, sentAt: since };
   }
+  applyBaselineFallback(out);
   return copy!;
 }
 export const goalDocSchema = z.preprocess(normalizeLegacyGoalDoc, rawGoalDocSchema);

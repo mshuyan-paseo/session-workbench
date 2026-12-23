@@ -435,8 +435,8 @@
   - `tests/goal/single-track.test.ts` :: `closeGoal 复位：/goal clear 同样将旧 loop 迁移清除且新落盘无 loop`
   - `tests/goal/single-track.test.ts` :: `resume 拒绝：已删除/已完成/已取消目标不得复活`
   - `tests/goal/single-track.test.ts` :: `resume 拒绝：无目标文档同样报错`
-  - `tests/goal/reconcile.test.ts` :: `reconcile sendGoal 失败（R57改）：按临时错误 send_failed 排计划、零耗次；发送恢复后到点自动重试一条`
-  - `tests/goal/reconcile.test.ts` :: `reconcile 确认窗口内无回合开始（R57改）：转 relay_missed 临时错误并排下一计划；同失败回合可按新计划重试一次`
+  - `tests/goal/reconcile.test.ts` :: `R57第三轮 reconcile sendGoal 连接失败：保留含完整正文的待发记录、零耗次；2秒后用同一份记录重发成功`
+  - `tests/goal/reconcile.test.ts` :: `R57第三轮 确认窗口内无权威回合结果：不冒充 relay_missed 自动重试，转状态未知、点继续；原编号不重发`
   - `tests/goal/reconcile.test.ts` :: `reconcile 会话 error/closed（147-S 契约更新为150）：实时状态绝不落盘成阻碍，error 无资格现场显示受阻，closed 同 idle`
   - `tests/goal/reconcile.test.ts` :: `reconcile 真实用户回合正常结束：清除受阻与计数，重新满足三条件后续跑`
   - `tests/goal/live-runtime.test.ts` :: `live store 降级：paseo 缺省或 list 失败时 get 返回 null`
@@ -444,7 +444,7 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 已停/受阻：展示真实原因与恢复提示 + 继续按钮，点击经 RPC resume（REQ-17 / 派单 143-B）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 恢复失败：脱敏错误展示不吞异常`
   - `tests/ui-structure/goal.structure.test.tsx` :: `切会话不残留：胶囊与面板严格绑定当前 agentId`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §1（143-B/R57）：旧 loop.resuming 续跑确认窗口到期自动重渲染，从紧凑「续跑中」转为受阻·续跑未生效`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §1（143-B/R57第三轮）：旧 loop.resuming 续跑确认窗口到期自动重渲染，从紧凑「续跑中」转为状态未知·点继续（不再冒充 relay_missed 自动重试）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `返工1 §2：store 更新经 useSyncExternalStore 触发重渲染`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊文案随实时执行状态变化`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 清除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）`
@@ -479,7 +479,7 @@
   - `tests/goal/pause-race.test.ts` :: `R46-01: pause 落窗后显式 resume 仍解除并立即续跑（合法恢复不破坏)`
   - `tests/goal/pause-race.test.ts` :: `R46-01（143-B 改契约）: open.before 重开不再自动接力覆盖 user_stopped/失败等停止原因，只如实保持已停`
   - `tests/goal/pause-race.test.ts` :: `R1-A: pause 插入原双事务间隙（守卫后/写resuming前）绝不照发 sendGoal`
-  - `tests/goal/pause-race.test.ts` :: `R1-B: sendGoal 期间 pause 成功返回后零 confirm 定时器且无 confirmPending`
+  - `tests/goal/pause-race.test.ts` :: `R1-B: sendGoal 期间 pause 成功返回后零 confirm 定时器且不泄漏确认状态`
   - `tests/goal/pause-race.test.ts` :: `R1-C: sendGoal 期间 pause 且发送失败时 stallAndRetry 不覆写 user_paused 且零 retry 定时器`
   - `tests/goal/runtime.test.ts` :: `decide 1 隐藏：无目标/已删除/已取消/已完成/已归档都隐藏`
   - `tests/goal/runtime.test.ts` :: `decide 4 等待你确认：未处理权限请求/显式确认优先于运行中与等待子任务`
@@ -490,7 +490,7 @@
   - `tests/goal/state-machine.test.ts` :: `派单145-A5/A6 手动暂停不被真实用户消息解除；自主续跑/子会话通知/无入站消息等非真实用户回合不清除 user_stopped`
   - `tests/goal/state-machine.test.ts` :: `R55/R143-B 用户明确要求继续：真实用户回合中 session_goal_update 清除停止原因与计数、恢复循环；工具返回值说明已恢复`
   - `tests/goal/state-machine.test.ts` :: `R55 自主续跑触发的 session_goal_update 不清零、不恢复停止原因；工具返回值说明未恢复`
-  - `tests/goal/state-machine.test.ts` :: `派单143-B 错误分类（R57改）：网络/Provider报错/进程退出/额度/发送失败均落事实并等待重试；error 无资格仅现场只读受阻；不可恢复直接停`
+  - `tests/goal/state-machine.test.ts` :: `派单143-B 错误分类（R57改）：网络/Provider报错/进程退出/额度均落事实并等待重试；error 无资格仅现场只读受阻；不可恢复直接停（发送失败由R57第三轮持久待发协议另行测试）`
   - `tests/goal/state-machine.test.ts` :: `派单143-B 防空转：连续 3 次自动续跑回合无工具调用/需求变化/子会话变化 → 已停·没有新进展；有工具调用即重置计数`
   - `tests/goal/state-machine.test.ts` :: `派单143-B/R57-04 幂等与重启：每个正常结束回合最多续跑一次；已发出途中重启不重发；未落定 sentAt 重启进入核对中且不换编号`
   - `tests/goal/state-machine.test.ts` :: `派单143-B §七 随机事件序列（固定种子）：约束始终成立——失败绝不发送、每回合至多一次、发送必计数、受阻后无用户操作不恢复`
@@ -502,6 +502,11 @@
   - `tests/goal/remote-wait.test.ts` :: `R52 从未派出远端子会话的目标：即使存在长期离线的无关主机，也零查询不受阻并正常续跑一次`
   - `tests/goal/live-runtime.test.ts` :: `live store：从 agent_update upsert 补齐 waitingOn/localWaitingOn/nextTurnPending`
   - `tests/goal/live-runtime.test.ts` :: `live store：重连 snapshot 重新播种；stop 后清空`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-1: model not found / unknown model / model does not exist 归为 unrecoverable 且零重试计划`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-2: 纯函数 nextWakeAt 覆盖 6 类唤醒来源、最早优先、未来起点收敛与静默态返回 null`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-3: reconcile 遇短暂宿主错误自动按退避重排、不丢唤醒且全程至多 1 个定时器`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-4: queue.withdraw 成功后完整回滚意图、计数、recentContinuations、continuedTurnIds 与 lastContinuedTurnId（兼容真实 0.22.3 队列项 id 字段）`
+  - `tests/goal/r57-single-timer.test.ts` :: `R57-ST-5: 归档/删除/完成/取消/dispose 完整淘汰会话记录与定时器；在途发送期间保留 gen 至结束再淘汰`
 
 ### REQ-18：用户要求目标模式运营时 AI 可经确定性边界核实自启目标
 - 状态：`active`
@@ -710,7 +715,7 @@
   - `tests/goal/r56-switch-continuation.test.ts` :: `R56 模型切换（不重开会话）：会话状态更新识别 model 与 lastActiveModel 不同，同一流程恰一条接力；重复事件不重发`
   - `tests/goal/r56-switch-continuation.test.ts` :: `R56 连续快速切换两次：只按最终 Provider 接力恰好一次，目标全文仍送达`
   - `tests/goal/r56-switch-continuation.test.ts` :: `R56 等待子会话时切换：切换落定不发送；子会话结束后仍由本次切换接力一次`
-  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 切换解除故障类受阻（额度/网络/Provider报错/发送失败/未送达）：空闲后接力一次并计数`
+  - `tests/goal/r56-switch-continuation.test.ts` :: `R56 切换解除故障类受阻（额度/网络/Provider报错/未送达）：空闲后接力一次并计数（发送失败已由R57第三轮持久待发协议接管，不再冒充受阻）`
   - `tests/goal/r56-switch-continuation.test.ts` :: `150-A closed completed：稳定满10秒后重新读取才续跑1次；期间归档/运行/dispose 零发送`
   - `tests/goal/r56-switch-continuation.test.ts` :: `150-B closed×{failed,canceled,暂停,上限,无进展,等本机/远端子会话}：均不续跑`
   - `tests/goal/r56-switch-continuation.test.ts` :: `150-C 已归档任何触发零发送、不被取消归档；error 有切换资格恰好接力1次、无资格零发送且不落盘`
@@ -766,6 +771,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-23`（派单 164 / R57 第四轮单一定时器状态机重构，仅推 `feat/goal-cadence` 不发版不合 dev）：① **单一内存记录与唯一定时器**：`server/goal/engine.ts` 删除原多套定时器与分散账本（`timers`/`retryWake`/`closedWait`/`waitPollDue`/`Level`/`Timer`/`localReleaseWait`/`Ready`/`confirmPending` 等），收敛为每会话唯一 `AgentRuntime` 与唯一 `reschedule(agentId)` 调度入口；纯函数 `nextWakeAt(doc, live, facts, now)` 落盘于 `shared/goal/runtime.ts`，统一计算重试计划、未受理待发退避与 10 分钟截止、已受理确认窗、本机子会话清空稳定窗、closed 10 秒稳定窗及远端探测下一次唤醒，未来起点按 `now` 收敛；`reconcile` 异常按退避重排不丢唤醒，归档/删除/完成/取消/`dispose` 淘汰会话记录（在途发送期间保留 `gen` 至结束再删）。② **拆分与清理**：抽出 `server/goal/remote-probe.ts`（在途请求合并、零额外定时器、按 `paseo.parent-agent-id` 完整翻页）与 `server/goal/delivery.ts`（不限条目类型的 `hostTurnBaseline`/`hostReadyForDelivery`、排队归属判定 `settleDispatchedOwnership`、撤回完整回滚 `rollbackWithdrawnDoc`）；删除 `shared/goal/cadence.ts` 4 条死正则与 `engine.ts` 无生产者 `relay_missed` 死分支。③ **缺口根治**：修复 `model <name> not found`/`unknown model`/`model does not exist` 分诊为 `unrecoverable` 零重试；`normalizeLegacyGoalDoc` 统一迁移旧 d472 无正文编号意图为 `delivery_unknown` 并为无 `baselineAt` 但有 `lastTurn` 的旧目标补基线；系统时钟回拨未来待发戳持久收敛；`queue.withdraw` 成功完整回滚意图、计数、`recentContinuations`、`continuedTurnIds`、`lastContinuedTurnId`；核实 0.22.3 宿主源码确认空闲 `cancelAgent` 无事件且界面无 Stop 按钮。测试：`tests/goal/r57-single-timer.test.ts` 5 条单测锁定上述契约，同步 REQ-17/REQ-23 绑定。
 
 - `2026-12-23`（派单156追加16:05，R57第三轮胶囊短状态，独立提交，仅推feat/goal-cadence不发版不删文件）：实测旧胶囊“状态词 · 24字摘要/原因”在宿主160px下把状态截断。先红 `fix-151/live-r57/pill-short-red-unit.log`（旧 goalPillLabel 仍输出“运行中 · 摘要”）、`pill-short-red-browser.log`（真实浏览器 desktop running scrollWidth=305 > clientWidth=144）。`client/goal/goal-view.ts` 的可见投影只消费唯一 `decide()` 的 runtime.state/recheckAt：运行中/等待子会话/等待你确认/已暂停/已停/续跑中/核对中/受阻/状态未知/未运行；waiting_retry 只显示本地“HH:mm 续跑”“明天 HH:mm 续跑”“MM-DD HH:mm 续跑”，不再显示重试原因、限额、摘要、次数或“目标 ·”前缀；完整原因/绝对日期/全文只在面板和以“目标，”开头的无障碍标签/tooltip。真实浏览器 R57追加-P1/P2 覆盖15行（含今天/明天/更远、全部可见状态）桌面1200与390宽，每行断言 `scrollWidth <= clientWidth`、整词可见、完整短文案与无障碍全文；`goal.structure.test.tsx` 41/41；截图 `fix151/evidence/r57-round3-capsule-short/`。其余第三轮真实验收缺口仍沿用上条记录，不由本UI提交冒充完成。
 
