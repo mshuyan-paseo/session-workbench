@@ -822,23 +822,27 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     return kids.some((k: any) => k && k.type === Pressable && String(k.props?.accessibilityLabel ?? "").startsWith(`${id} `));
   })!;
 
-  it("折叠态（派单169 R66）：每行恰 1 个手风琴 Pressable，标题下方展示大小徽标与「还差：…」；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
+  it("折叠态（派单169 R66；派单171 R69 修订）：每行恰 1 个手风琴 Pressable，仅显式大小与非空还差才展示，旧数据不画默认「中」或「还差：未填写」且不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     expect(pressables(tree)).toHaveLength(items.length);
     expect(pressables(tree).every(el => el.props.accessibilityRole === "button")).toBe(true);
     expect(tree.some(el => el.type === TextInput)).toBe(false);
     const all = texts(tree);
-    // 新排序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4；每行 = 标题 + 剩余量徽标（旧数据默认中）+ 还差。
-    const meta = ["中", "还差：未填写"];
+    // 新排序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4。
+    // 派单171 R69：本组全是未填 size/remaining 的旧数据，每行只剩标题——不画默认兜底的「中」徽标与「还差：未填写」，
+    // 元信息 View 整行不渲染；排序仍按共享函数默认 medium（顺序不变）。
     expect(all).toEqual([
-      "进行中需求", ...meta,
-      "待办需求", ...meta,
-      "正文与标题相同", ...meta,
-      "空白正文", ...meta,
-      "待确认需求", ...meta,
-      "已完成需求", ...meta,
-      "已取消需求", ...meta,
+      "进行中需求",
+      "待办需求",
+      "正文与标题相同",
+      "空白正文",
+      "待确认需求",
+      "已完成需求",
+      "已取消需求",
     ]);
+    expect(tree.filter(el => el.type === View && el.props.style?.flexDirection === "row" && el.props.style?.flexWrap === "wrap")).toHaveLength(0);
+    expect(all).not.toContain("中");
+    expect(all.some(t => t.includes("还差：") || t.includes("未填写"))).toBe(false);
     expect(all.some(t => /^R\d/.test(t))).toBe(false);
     expect(all.some(t => t.includes("最新合并要求正文"))).toBe(false);
     expect(all.some(t => t.includes("变更："))).toBe(false);
@@ -982,8 +986,9 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     const rowIds = tree.filter(el => el.props?.accessibilityRole === "button").map(el => String(el.props.accessibilityLabel).split(" ")[0]);
     // 派单169 R66：同为默认 medium，可推进的已开始 R3、待办 R1 在前，等用户 R5 在后，已结束沉底。
     expect(rowIds).toEqual(["R3", "R1", "R5", "R2", "R4"]);
-    const meta = ["中", "还差：未填写"];
-    expect(texts(tree)).toEqual(["进行中", ...meta, "待办", ...meta, "待确认", ...meta, "已完成", ...meta, "已取消", ...meta]);
+    // 派单171 R69：五条均为未设 size/remaining 的旧数据，渲染结果只有标题；元信息 View 整行不渲染。
+    expect(texts(tree)).toEqual(["进行中", "待办", "待确认", "已完成", "已取消"]);
+    expect(tree.filter(el => el.type === View && el.props.style?.flexDirection === "row" && el.props.style?.flexWrap === "wrap")).toHaveLength(0);
     const dividers = tree.filter(el => el.type === View && el.props.style?.height === 1);
     expect(dividers).toHaveLength(1);
     expect(dividers[0].props.style.backgroundColor).toBe(theme.colors.border);

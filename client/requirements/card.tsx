@@ -2,7 +2,7 @@ import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { RequirementItem, RequirementSize } from "../../shared/contracts";
-import { effectiveBlockedBy, isMergedRequirement, partitionRequirements, requirementSizeOf } from "../../shared/requirements";
+import { effectiveBlockedBy, isMergedRequirement, partitionRequirements } from "../../shared/requirements";
 import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from "./theme";
 
 /**
@@ -11,6 +11,10 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  * paddingVertical 触屏 8 鼠标 4 / minHeight 触屏 44 鼠标 32 / gap 8 / radius 6）。
  * 派单 169（R66）：折叠态在标题正下方增加一行克制元信息——剩余工作量大小徽标、remaining 还差什么、
  * 被阻塞时显示「等待 Rx」；展开态在备注上方逐条展示阻塞依据 evidence。仍无行背景、无竖条、无可见编号。
+ * 派单 171（R69）：元信息只展示有实际信息量的内容——仅显式设置的 size 才画大小徽标（未设不画默认「中」；
+ * 排序函数 requirementSizeOf / sortRequirements 仍按默认 medium，不变）；仅 remaining.trim() 非空才画
+ * 「还差：…」，为空绝不画「还差：未填写」；已关闭（done/cancelled）不再画剩余大小与还差，只按需保留
+ * 「批次：…」「已并入 Rx」等历史标签；无任何可显示元信息时整行不渲染元信息 View（不占 marginTop 与行高）。
  * 追加一（合并与编批）：有 batch 的行显示同一「批次：xxx」标签；已并入项收在已关闭区显示「已并入 Rx」，
  * 折叠态保留原题，展开态额外显示「原要求：detail」与保留的判据/历史；仅展示不提供拖动或编辑。
  * 行框架是普通 View（承载轨道几何）；仅标题行 [图标 + 标题] 是 Pressable
@@ -96,11 +100,15 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
   const expanded = expandedId === item.id;
   const note = item.latestNote && item.latestNote.trim() ? item.latestNote : "暂无进展备注";
-  const size = requirementSizeOf(item);
-  const remaining = item.remaining?.trim() ? item.remaining.trim() : "未填写";
+  // 派单 171（R69）：未显式设置 size 的旧数据不画默认兜底的「中」徽标（排序仍按 medium，见 shared/requirements.ts）；
+  // 已关闭条目不再展示剩余工作量大小与还差，只保留有历史意义的批次/已并入标签。
+  const sizeLabel = !closed && item.size !== undefined ? SIZE_LABEL[item.size] : null;
+  const remainingText = !closed && item.remaining?.trim() ? item.remaining.trim() : null;
   // 已关闭/已并入行不再展示等待标签或依据；只有仍开放的阻塞项可提示/展开依据。
   const blockers = closed ? [] : effectiveBlockedBy(item, byId);
   const blockedLabel = blockers.length > 0 ? `等待 ${blockers.map(entry => entry.id).join("、")}` : null;
+  // 没有任何实际要显示的元信息时整行不渲染元信息 View（连 marginTop: 2 都不占，保持列表紧凑）。
+  const hasMeta = batchLabel !== null || mergedLabel !== null || sizeLabel !== null || blockedLabel !== null || remainingText !== null;
   const metaLineHeight = textLineHeight(sm);
   return (
     <View
@@ -147,23 +155,29 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
             >
               {item.title}
             </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 6, rowGap: 2, marginTop: 2 }}>
-              {batchLabel ? (
-                <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.accent, flexShrink: 0 }}>{batchLabel}</Text>
-              ) : null}
-              {mergedLabel ? (
-                <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{mergedLabel}</Text>
-              ) : null}
-              <View style={{ paddingHorizontal: 6, borderRadius: m.radius, backgroundColor: colors.surface2, flexShrink: 0 }}>
-                <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.foregroundMuted }}>{SIZE_LABEL[size]}</Text>
+            {hasMeta && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 6, rowGap: 2, marginTop: 2 }}>
+                {batchLabel ? (
+                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.accent, flexShrink: 0 }}>{batchLabel}</Text>
+                ) : null}
+                {mergedLabel ? (
+                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{mergedLabel}</Text>
+                ) : null}
+                {sizeLabel ? (
+                  <View style={{ paddingHorizontal: 6, borderRadius: m.radius, backgroundColor: colors.surface2, flexShrink: 0 }}>
+                    <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.foregroundMuted }}>{sizeLabel}</Text>
+                  </View>
+                ) : null}
+                {blockedLabel ? (
+                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{blockedLabel}</Text>
+                ) : null}
+                {/* 仅 remaining.trim() 非空时渲染；以 flexBasis 0 + flexGrow 1 占满徽标/等待标签右侧余宽并在自身内换行，
+                    长文本不会把徽标单独挤成一行产生多余留白；极窄时仍可整体换行。 */}
+                {remainingText ? (
+                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.foregroundMuted, flexGrow: 1, flexBasis: 0, flexShrink: 1, minWidth: 0 }}>{`还差：${remainingText}`}</Text>
+                ) : null}
               </View>
-              {blockedLabel ? (
-                <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{blockedLabel}</Text>
-              ) : null}
-              {/* remaining 以 flexBasis 0 + flexGrow 1 占满徽标/等待标签右侧余宽并在自身内换行，
-                  长文本不会把徽标单独挤成一行产生多余留白；极窄时仍可整体换行。 */}
-              <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.foregroundMuted, flexGrow: 1, flexBasis: 0, flexShrink: 1, minWidth: 0 }}>{`还差：${remaining}`}</Text>
-            </View>
+            )}
           </View>
         </View>
       </Pressable>
