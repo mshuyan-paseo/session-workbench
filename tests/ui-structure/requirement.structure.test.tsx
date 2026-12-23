@@ -87,6 +87,8 @@ function pillComponent(id = "requirement-checklist"): any {
     addKeybinding: () => () => {},
     // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
     addSlashCommand: () => () => {},
+    addTimelineRenderer: () => () => {},
+    addTimelineTransformer: () => () => {},
     rpc: async () => ({}),
     subscribe: () => subscribeHandle,
     composers: () => [],

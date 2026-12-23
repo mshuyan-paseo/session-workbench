@@ -187,12 +187,13 @@ describe("胶囊注册与清理", () => {
     });
     const cleanup = contribute(client as any);
     // 3 合 1 统一入口：三个胶囊 + 批注附件源/动作/快捷键 + 目标屏幕与 Command Center
-    // + /goal 客户端斜杠命令接管（派单 67）。
+    // + /goal 客户端斜杠命令接管（派单 67）+ R48 多选卡片时间线 renderer/transformer。
     expect(calls).toEqual([
       "addAttachmentSource",
       "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
       "addScreen", "addCommandCenterItem",
       "addSlashCommand",
+      "addTimelineRenderer", "addTimelineTransformer",
       "addAction", "addKeybinding",
     ]);
     const contribution = pills.find(pill => pill.id === "requirement-checklist");
