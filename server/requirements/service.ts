@@ -717,7 +717,8 @@ export class RequirementService {
       }
       if (mergedTargets.size > 0) {
         for (const item of items) {
-          if (!isOpenRequirement(item) || !item.blockedBy?.length) continue;
+          // 其他需求（含已结束但未并入的历史条目）指向被并入项的引用一律改指；已并入项自身历史原样保留。
+          if (isMergedRequirement(item) || !item.blockedBy?.length) continue;
           const nextDeps: RequirementBlockedBy[] = [];
           const seenDeps = new Set<string>();
           const redirected: Array<{ from: string; to: string }> = [];

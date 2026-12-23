@@ -401,6 +401,11 @@ describe("R67 合并：保留原文与历史、目标同批写全、可拆回", 
       // 面板手动 set_status 也不可改已并入项，更不能把它当作可清理取消项。
       await expect(f.setStatus("agent-a", "R2", "done")).rejects.toThrow(/已并入|拆回/);
       expect(f.paseo.readDoc("agent-a")!.items[1]!.status).toBe("cancelled");
+      // 清理后仍可拆回，恢复并入前的 in_progress 原状态，原文/判据/历史/批次字段完整。
+      const unmerged = await f.callUpsert("agent-a", [{ id: "R2", mergedInto: "" }]);
+      expect(unmerged.isError).toBeUndefined();
+      expect(f.paseo.readDoc("agent-a")!.items[1]).toMatchObject({ status: "in_progress", title: "并入源", detail: "源原文", area: "p-core", batch: "v1" });
+      expect("mergedInto" in f.paseo.readDoc("agent-a")!.items[1]!).toBe(false);
     } finally { await f.dispose(); }
   });
 });
@@ -414,6 +419,7 @@ describe("R67 依赖改指与同批排序", () => {
         { title: "续跑状态机重复项", detail: "状态机原文", status: "pending", size: "large", remaining: "将被并入", changeNote: "状态机历史SH" },
         { title: "等待状态机的小项", detail: "", status: "pending", size: "small", remaining: "等状态机接口", blockedBy: [{ id: "R2", evidence: "接口 onTurnAfter 状态机落盘" }] },
         { title: "等待状态机的另一项", detail: "", status: "pending", size: "small", remaining: "等状态机回归", blockedBy: [{ id: "R2", evidence: "改同一处代码：server/goal/engine.ts" }] },
+        { title: "已完成但历史上曾等待状态机", detail: "历史完成项原文", status: "done", doneWhen: "早已达成", blockedBy: [{ id: "R2", evidence: "历史依赖依据" }] },
       ]);
       // 目标 R1 自己也在等 R2（合并后应指向自身→移除记历史）。
       await f.callUpsert("agent-a", [{ id: "R1", blockedBy: [{ id: "R2", evidence: "目标原本等待重复项完成" }] }]);
@@ -424,7 +430,7 @@ describe("R67 依赖改指与同批排序", () => {
       ]);
       expect(merged.isError).toBeUndefined();
       const doc = f.paseo.readDoc("agent-a")!;
-      const target = doc.items[0]!, source = doc.items[1]!, waiterA = doc.items[2]!, waiterB = doc.items[3]!;
+      const target = doc.items[0]!, source = doc.items[1]!, waiterA = doc.items[2]!, waiterB = doc.items[3]!, closedWaiter = doc.items[4]!;
       expect(source).toMatchObject({ status: "cancelled", mergedInto: "R1", detail: "状态机原文", latestNote: "状态机历史SH" });
       expect(target).toMatchObject({ status: "pending", detail: "续跑新规则：合并状态机后的完整要求", doneWhen: "合并后状态机回归通过" });
       // R1 自身不再等待已并入的 R2（改指后指向自身被移除），并在历史里记一条。
@@ -444,9 +450,15 @@ describe("R67 依赖改指与同批排序", () => {
       expect(waiterA.latestNote).toContain("R1");
       expect(waiterA.latestNote).toContain("并入");
       expect(waiterB.latestNote).toContain("改指");
+      // 已结束但未并入的等待者同样改指目标并保留依据/历史，不保留指向已并入项的悬空引用。
+      expect(closedWaiter).toMatchObject({ status: "done", detail: "历史完成项原文", doneWhen: "早已达成", revision: before.items[4]!.revision + 1 });
+      expect(closedWaiter.blockedBy).toEqual([{ id: "R1", evidence: "历史依赖依据" }]);
+      expect(closedWaiter.latestNote).toContain("R2");
+      expect(closedWaiter.latestNote).toContain("R1");
+      expect(closedWaiter.latestNote).toContain("并入");
       // 目标成为可推进；等待者改等目标仍被阻塞，不误报依赖已解除可开工。
-      expect(merged.structuredContent.summary).toMatchObject({ total: 4, pending: 3, activeTotal: 3, cancelled: 0, merged: 1 });
-      expect(sortRequirements(doc.items).map(entry => entry.id)).toEqual(["R1", "R3", "R4", "R2"]);
+      expect(merged.structuredContent.summary).toMatchObject({ total: 5, pending: 3, done: 1, activeTotal: 4, cancelled: 0, merged: 1 });
+      expect(sortRequirements(doc.items).map(entry => entry.id)).toEqual(["R1", "R3", "R4", "R5", "R2"]);
       expect(merged.structuredContent.openIds).toEqual(["R1", "R3", "R4"]);
       expect(merged.structuredContent.next).toEqual({ id: "R1", title: "续跑新规则目标", remaining: "合并状态机" });
       expect(merged.structuredContent.nudges.some((text: string) => text.includes("依赖已解除") && (text.includes("R3") || text.includes("R4")))).toBe(false);
