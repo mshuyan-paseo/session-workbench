@@ -984,18 +984,108 @@ try {
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
   });
-  // ---- 派单 169（R66）：真实无头浏览器桌面与 390 宽——按剩余工作量排序、大小/还差展示、等待 Rx 与展开依据 ----
-  const R66_REQ_ITEMS = [
-    { title: '旧数据：沿用原字段的需求', status: 'pending', latestNote: '旧备注', staleTurns: 77, revision: 8 },
-    { title: '目标续跑重构：状态机、停顿重试、单轨化、切号守卫与远程等待核验的超长标题会完整换行而不截断', status: 'in_progress', size: 'large', remaining: '收敛续跑竞态并补齐回归测试', doneWhen: '目标状态机全量回归通过', latestNote: '正在重构', staleTurns: 12 },
-    { title: '多选卡片脱离续跑重构单独发版', status: 'in_progress', size: 'small', remaining: '只差发版与实测', doneWhen: 'v0.3.2 实测通过' },
-    { title: '手机端需求面板底抽屉', status: 'waiting', size: 'medium', remaining: '等用户确认验收窗口' },
-    { title: '灵动岛改用官方会话状态判定', status: 'pending', size: 'medium', remaining: '补全官方状态桶映射' },
-    { title: '需求清单按剩余工作量排序与依赖依据', status: 'pending', size: 'medium', remaining: '实现排序、依赖校验与面板展示', blockedBy: [{ id: 'R2', evidence: '接口 onTurnAfter 回报时目标续跑仍占用' }, { id: 'R5', evidence: '改同一处代码：shared/requirements.ts' }] },
-    { title: '跨主机派单提示词并行与瓶颈规则', status: 'pending', size: 'small', remaining: '等目标续跑状态先稳定', blockedBy: [{ id: 'R2', evidence: '接口 onTurnAfter 的等待事实' }] },
-    { title: 'SDK 门禁母版同步与发版回收清单', status: 'pending', size: 'large', remaining: '同步三份门禁母版、核对依赖锁定、更新变更记录与旧版本回收清单，并等待上游发布后再实测全部路径' },
+  // ---- 派单 176（R71）：需求卡片彻底精简——先跑 R71 真实浏览器断言（旧 v0.3.4 上必须报红） ----
+  // 真实需求面板 DOM 快照：行顺序、按钮无障碍标签、折叠行标题列子节点数、整行文本叶子、行高。
+  const snapshotReqPanel = () => page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="requirement-checklist-panel"]');
+    if (!panel) return { ok: false, reason: 'panel missing' };
+    const buttons = [...panel.querySelectorAll('[role="button"]')].filter(el => /^R\d+ /.test(el.getAttribute('aria-label') || ''));
+    const order = [];
+    const rows = {};
+    for (const button of buttons) {
+      const label = button.getAttribute('aria-label') || '';
+      const id = label.split(' ')[0];
+      order.push(id);
+      const frame = button.parentElement;
+      const column = button.firstElementChild?.children?.[1];
+      const titleNode = column?.children?.[0] ?? null;
+      const frameLeaves = [];
+      if (frame) {
+        const walker = document.createTreeWalker(frame, NodeFilter.SHOW_TEXT);
+        for (let node; (node = walker.nextNode());) { const text = node.data.trim(); if (text) frameLeaves.push(text); }
+      }
+      rows[id] = {
+        ariaLabel: label,
+        columnChildren: column ? column.children.length : null,
+        titleText: titleNode?.textContent ?? '',
+        titleTag: titleNode?.tagName ?? null,
+        titleHasElementChildren: titleNode ? titleNode.children.length > 0 : null,
+        frameText: frame ? frame.innerText.trim() : '',
+        frameLeaves,
+        frameHeight: frame ? Math.round(frame.getBoundingClientRect().height * 100) / 100 : null,
+      };
+    }
+    const leafTexts = [];
+    const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walker.nextNode());) { const text = node.data.trim(); if (text) leafTexts.push(text); }
+    // 仅统计需求行内部的横向换行容器（原元信息行 / R71 展开详情的历史标签行）。
+    const wrapRows = buttons.flatMap(button => [...(button.parentElement?.querySelectorAll('*') ?? [])].filter(el => {
+      const style = getComputedStyle(el);
+      return style.display === 'flex' && style.flexDirection === 'row' && style.flexWrap === 'wrap';
+    })).map(el => el.innerText.replace(/\s+/g, ' ').trim());
+    return { ok: true, order, rows, leafTexts, wrapRows, panelText: panel.innerText };
+  });
+  const titleOfIndexed = (items, id) => items[Number(id.slice(1)) - 1].title;
+  /** R71 折叠行唯一合法形态：标题列恰好 1 个子节点即标题（无元素子节点），整行文本叶子只有标题。 */
+  const assertTitleOnlyRow = (label, snap, items, id) => {
+    const title = titleOfIndexed(items, id);
+    const row = snap.rows[id];
+    assert.ok(row, `${label}: row ${id} present`);
+    assert.equal(row.titleText, title, `${label}: ${id} 标题列唯一内容就是标题`);
+    assert.equal(row.columnChildren, 1, `${label}: ${id} 折叠行标题列只有 1 个子节点（标题 Text）`);
+    assert.equal(row.titleHasElementChildren, false, `${label}: ${id} 标题节点内部不得嵌套徽标/子元素`);
+    assert.deepEqual(row.frameLeaves, [title], `${label}: ${id} 折叠行只剩标题文本，无第二条元信息行`);
+    assert.equal(row.frameText, title, `${label}: ${id} 折叠行整行可读文本只有标题`);
+  };
+  const assertTitleOnlyCollapsed = (label, snap, items, expectedOrder, { minRowHeight, exactHeight = false } = {}) => {
+    assert.ok(snap.ok, `${label}: panel snapshot available: ${JSON.stringify(snap)}`);
+    assert.deepEqual(snap.order, expectedOrder, `${label}: order must equal shared remaining-work sort`);
+    for (const id of expectedOrder) {
+      assertTitleOnlyRow(label, snap, items, id);
+      const row = snap.rows[id];
+      if (minRowHeight !== undefined) {
+        if (exactHeight) assert.equal(row.frameHeight, minRowHeight, `${label}: ${id} 折叠行高保持原生最小行高 ${minRowHeight}（无元信息占位）`);
+        else assert.ok(row.frameHeight >= minRowHeight - 0.01, `${label}: ${id} 折叠行高不得低于原生最小触控/桌面行高 ${minRowHeight}，实际 ${row.frameHeight}`);
+      }
+    }
+  };
+  /** R71：面板任何状态（折叠/展开）都不得出现小/中/大徽标、以「还差：」开头的文本或存量 remaining 原文。 */
+  const assertNoWorkloadUi = (label, snap, forbiddenRemaining = []) => {
+    assert.ok(snap.ok, `${label}: panel snapshot available`);
+    assert.deepEqual(snap.leafTexts.filter(text => text === '小' || text === '中' || text === '大'), [], `${label}: 不渲染小/中/大徽标（原实际收到 ${JSON.stringify(snap.leafTexts.filter(text => text === '小' || text === '中' || text === '大'))}）`);
+    assert.deepEqual(snap.leafTexts.filter(text => text.startsWith('还差：') || text.startsWith('还差:')), [], `${label}: 不渲染「还差：…」字样`);
+    assert.ok(!snap.leafTexts.some(text => text.includes('未填写')), `${label}: 不渲染「未填写」占位`);
+    for (const forbidden of forbiddenRemaining) {
+      assert.ok(!snap.leafTexts.some(text => text.includes(forbidden)), `${label}: 不向用户泄露 remaining 原文「${forbidden}」`);
+    }
+  };
+  const clickRequirementRow = async (reqPanel, id) => {
+    await reqPanel.getByRole('button', { name: new RegExp(`^${id} `) }).click();
+    await page.waitForTimeout(140);
+    return snapshotReqPanel();
+  };
+  const assertExpandedRowLeaves = (label, snap, id, expectedLeaves) => {
+    const row = snap.rows[id];
+    assert.ok(row, `${label}: expanded row ${id} present`);
+    assert.deepEqual(row.frameLeaves, expectedLeaves, `${label}: ${id} 展开详情按需可见且顺序稳定`);
+    assert.equal(row.columnChildren, 1, `${label}: ${id} 展开后标题列仍只有 1 个子节点即标题（展开块是兄弟节点）`);
+  };
+  const R69_ITEMS = [
+    { title: '显式小项：大小与还差都展示', status: 'in_progress', size: 'small', remaining: '只差回归与实测', doneWhen: 'v0.3.4 实测通过', latestNote: '正在收尾', area: 'session-workbench', batch: 'v0.3.4' },
+    { title: '旧数据：未填大小与剩余', status: 'pending' },
+    { title: '只填还差：不补默认徽标', status: 'pending', remaining: '补一轮桌面实测' },
+    { title: '显式大项：剩余纯空白只留大小', status: 'waiting', size: 'large', remaining: '   ' },
+    { title: '已完成：保留批次隐藏大小与还差', status: 'done', size: 'large', remaining: '完成后旧剩余不应显示', doneWhen: '验收通过', area: 'session-workbench', batch: 'v0.3.4' },
+    { title: '已取消：显式大小与还差都隐藏', status: 'cancelled', size: 'medium', remaining: '取消前剩余不应显示' },
+    { title: '已并入来源：保留历史标签', status: 'cancelled', mergedInto: 'R1', size: 'small', remaining: '并入后剩余不应显示', detail: '被并入原文：历史标签保留', doneWhen: '主题可读性达标', latestNote: '并入历史', area: 'session-workbench', batch: 'v0.3.4' },
+    { title: '仅被阻塞的旧需求', status: 'pending', blockedBy: [{ id: 'R2', evidence: '接口 onTurnAfter 的等待事实' }] },
+    { title: '已完成：显式大小与还差均隐藏', status: 'done', size: 'large', remaining: '完成后无批次旧剩余' },
+    { title: '显式中项：大小与还差都展示', status: 'pending', size: 'medium', remaining: '补回归测试' },
   ];
-  const R66_ADVANCEABLE_ORDER = ['R3', 'R1', 'R5', 'R2', 'R8', 'R7', 'R4', 'R6'];
+  // 排序仍由共享 sortRequirements 决定：旧数据 R2/R3 未设 size 仍按默认 medium 排在 R1(小) 之后、R4(大) 之前；
+  // 已关闭 done→cancelled→merged 沉底。R71 只改展示，不改变顺序。
+  const R69_ORDER = ['R1', 'R2', 'R3', 'R10', 'R8', 'R4', 'R5', 'R9', 'R6', 'R7'];
+  const R69_FORBIDDEN_REST = ['只差回归与实测', '补一轮桌面实测', '补回归测试', '完成后旧剩余不应显示', '取消前剩余不应显示', '并入后剩余不应显示', '完成后无批次旧剩余'];
   const r66Overflow = async () => page.evaluate(() => {
     const panel = document.querySelector('[data-testid="requirement-checklist-panel"]');
     if (!panel) return { ok: false, reason: 'panel missing' };
@@ -1017,7 +1107,127 @@ try {
       scrollWidth: scroll?.scrollWidth, clientWidth: scroll?.clientWidth, bad: bad.slice(0, 5),
     };
   });
-  await check('派单169 R66；派单171 R69 修订: 桌面真实无头浏览器——按剩余工作量排序、仅显式大小与非空还差才显示、阻塞显示等待 Rx、展开可见依据、旧数据不画默认中与还差未填写', async () => {
+  await check('派单176 R71: 桌面 1280 真实无头浏览器——显式 small/medium/large 与非空 remaining 在折叠态和展开态都不渲染小/中/大徽标或「还差：…」，折叠行标题列仅 1 个子节点即标题 Text，展开仍见依据/原要求/批次/完成标准/备注/关单按钮', async () => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(items => {
+      window.fixture.removeGoal('a1');
+      window.fixture.removeRequirements('a1');
+      window.fixture.seedRequirements('a1', items);
+      window.fixture.mountWorkbench();
+    }, R69_ITEMS);
+    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
+    await reqPanel.waitFor({ state: 'visible' });
+    const collapsed = await snapshotReqPanel();
+    // 折叠态：10 行全部只剩 [状态图标 + 标题]，标题列仅 1 个子节点即标题 Text；行高保持桌面原生 32。
+    assertTitleOnlyCollapsed('R71 desktop1280 collapsed', collapsed, R69_ITEMS, R69_ORDER, { minRowHeight: 32, exactHeight: true });
+    assertNoWorkloadUi('R71 desktop1280 collapsed', collapsed, R69_FORBIDDEN_REST);
+    assert.ok(!collapsed.leafTexts.some(text => /^等待 R\d/.test(text)), 'R71 collapsed: 不再画「等待 Rx」标签');
+    assert.ok(!collapsed.leafTexts.some(text => text.startsWith('批次：')), 'R71 collapsed: 不再画「批次：…」标签');
+    assert.ok(!collapsed.leafTexts.some(text => text.startsWith('已并入 ')), 'R71 collapsed: 不再画「已并入 Rx」标签');
+    assert.deepEqual(collapsed.wrapRows, [], 'R71 collapsed: 整块元信息换行容器已删除');
+    const overflowCollapsed = await r66Overflow();
+    assert.ok(overflowCollapsed.ok, 'R71 desktop collapsed must not overflow horizontally: ' + JSON.stringify(overflowCollapsed));
+    await mkdir(evidenceDir, { recursive: true });
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r71-desktop-collapsed.png') });
+    // 展开显式小项 R1（带批次/完成标准/备注）：必要详情齐全，仍无小/还差。
+    let snap = await clickRequirementRow(reqPanel, 'R1');
+    assertExpandedRowLeaves('R71 desktop1280 expanded R1', snap, 'R1', ['显式小项：大小与还差都展示', '批次：v0.3.4', '完成标准：v0.3.4 实测通过', '正在收尾', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R71 desktop1280 expanded R1', snap, R69_FORBIDDEN_REST);
+    assert.ok(!snap.rows.R1.frameLeaves.includes('等待 R2'), 'R71 expanded R1: 无纯「等待 Rx」标签');
+    assert.ok(!snap.rows.R1.frameLeaves.some(text => text.startsWith('原要求：')), 'R71 expanded R1: 普通目标不出现原要求');
+    assert.ok(!snap.rows.R1.frameLeaves.some(text => text.includes('的依据：')), 'R71 expanded R1: 未阻塞项不出现任何等待依据');
+    let overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'R71 desktop expanded R1 must not overflow horizontally: ' + JSON.stringify(overflow));
+    // 展开显式中项 R10：无批次/无依据/无 doneWhen，仍只有备注与关单按钮，无中/还差。
+    snap = await clickRequirementRow(reqPanel, 'R10');
+    assertExpandedRowLeaves('R71 desktop1280 expanded R10', snap, 'R10', ['显式中项：大小与还差都展示', '暂无进展备注', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R71 desktop1280 expanded R10', snap, R69_FORBIDDEN_REST);
+    // 展开显式大项 R4：无「大」徽标、无还差；同时展开块不含已并入/批次等其他行的标签。
+    snap = await clickRequirementRow(reqPanel, 'R4');
+    assertExpandedRowLeaves('R71 desktop1280 expanded R4', snap, 'R4', ['显式大项：剩余纯空白只留大小', '暂无进展备注', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R71 desktop1280 expanded R4', snap, R69_FORBIDDEN_REST);
+    assert.ok(!snap.leafTexts.some(text => text.startsWith('批次：')), 'R71 desktop: 展开未带批次项时面板没有批次标签');
+    // 展开被阻塞的旧需求 R8：等待依据保留，但纯「等待 Rx」标签不再绘制，也无默认中/还差。
+    snap = await clickRequirementRow(reqPanel, 'R8');
+    assertExpandedRowLeaves('R71 desktop1280 expanded R8', snap, 'R8', ['仅被阻塞的旧需求', '等待 R2 的依据：接口 onTurnAfter 的等待事实', '暂无进展备注', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R71 desktop1280 expanded R8', snap, R69_FORBIDDEN_REST);
+    assert.ok(!snap.leafTexts.some(text => /^等待 R\d+$/.test(text)), 'R71 desktop: 任何状态都不显示纯「等待 Rx」标签（只保留带「的依据：」的展开依据行）');
+    // 展开已完成且带批次 R5：批次历史标签只在展开详情按需出现，显式 large/remaining 不显示，已结束无关单按钮。
+    snap = await clickRequirementRow(reqPanel, 'R5');
+    assertExpandedRowLeaves('R71 desktop1280 expanded R5', snap, 'R5', ['已完成：保留批次隐藏大小与还差', '批次：v0.3.4', '完成标准：验收通过', '暂无进展备注']);
+    assertNoWorkloadUi('R71 desktop1280 expanded R5', snap, R69_FORBIDDEN_REST);
+    assert.equal(await reqPanel.getByRole('button', { name: '标记完成 R5', exact: true }).count(), 0, 'R71 expanded done row has no close button');
+    assert.equal(await reqPanel.getByRole('button', { name: '取消需求 R5', exact: true }).count(), 0, 'R71 expanded done row has no cancel button');
+    // 展开已并入来源 R7：原要求/已并入 Rx/批次/完成标准/历史备注齐全，仍无 small/remaining、无关单按钮。
+    snap = await clickRequirementRow(reqPanel, 'R7');
+    assertExpandedRowLeaves('R71 desktop1280 expanded R7', snap, 'R7', ['已并入来源：保留历史标签', '原要求：被并入原文：历史标签保留', '批次：v0.3.4', '已并入 R1', '完成标准：主题可读性达标', '并入历史']);
+    assertNoWorkloadUi('R71 desktop1280 expanded R7', snap, R69_FORBIDDEN_REST);
+    assert.equal(snap.rows.R7.ariaLabel, 'R7 已并入来源：保留历史标签，已并入 R1', 'R71: 已并入项无障碍标签保留编号/标题/状态文案');
+    assert.equal(await reqPanel.getByRole('button', { name: '标记完成 R7', exact: true }).count(), 0, 'R71 expanded merged row has no close button');
+    assert.equal(await reqPanel.getByRole('button', { name: '取消需求 R7', exact: true }).count(), 0, 'R71 expanded merged row has no cancel button');
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'R71 desktop expanded merged row must not overflow horizontally: ' + JSON.stringify(overflow));
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r71-desktop-expanded-merged.png') });
+  });
+  await check('派单176 R71: 390 宽真实无头浏览器——显式大小与非空 remaining 仍不出现于折叠/展开态，折叠行标题列仅 1 个子节点即标题 Text、触屏行高 44、长文本零溢出', async () => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.evaluate(items => { window.fixture.removeGoal('a1'); window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R69_ITEMS);
+    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
+    await reqPanel.waitFor({ state: 'visible' });
+    const collapsed = await snapshotReqPanel();
+    // 390 窄屏 compact：每行只剩标题且行高恰为触屏原生最小 44。
+    assertTitleOnlyCollapsed('R71 mobile390 collapsed', collapsed, R69_ITEMS, R69_ORDER, { minRowHeight: 44, exactHeight: true });
+    assertNoWorkloadUi('R71 mobile390 collapsed', collapsed, R69_FORBIDDEN_REST);
+    assert.ok(!collapsed.leafTexts.some(text => /^等待 R\d/.test(text)), 'R71 mobile390 collapsed: no 等待 Rx label');
+    assert.ok(!collapsed.leafTexts.some(text => text.startsWith('批次：')), 'R71 mobile390 collapsed: no 批次 label');
+    assert.ok(!collapsed.leafTexts.some(text => text.startsWith('已并入 ')), 'R71 mobile390 collapsed: no 已并入 label');
+    assert.deepEqual(collapsed.wrapRows, [], 'R71 mobile390 collapsed: no meta wrap rows');
+    let overflow = await r66Overflow();
+    assert.ok(overflow.ok && overflow.width >= 380, 'R71 mobile390 collapsed must fill width without overflow: ' + JSON.stringify(overflow));
+    await mkdir(evidenceDir, { recursive: true });
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r71-mobile390-collapsed.png') });
+    // 展开带批次的显式小项 R1：详情换行不溢出，仍无小/还差。
+    let snap = await clickRequirementRow(reqPanel, 'R1');
+    assertExpandedRowLeaves('R71 mobile390 expanded R1', snap, 'R1', ['显式小项：大小与还差都展示', '批次：v0.3.4', '完成标准：v0.3.4 实测通过', '正在收尾', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R71 mobile390 expanded R1', snap, R69_FORBIDDEN_REST);
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'R71 mobile390 expanded R1 must wrap without horizontal overflow: ' + JSON.stringify(overflow));
+    // 滚到底并展开已并入来源 R7：详情完整可读，仍无大小/还差，无关单按钮。
+    await scrollToBottom('[data-testid="requirement-checklist-panel"]');
+    await page.waitForTimeout(100);
+    snap = await clickRequirementRow(reqPanel, 'R7');
+    await page.evaluate(() => {
+      const scroll = document.querySelector('[data-testid="requirement-checklist-panel"] [data-scrollview="true"]');
+      if (scroll) scroll.scrollTop = scroll.scrollHeight;
+    });
+    await page.waitForTimeout(140);
+    snap = await snapshotReqPanel();
+    assertExpandedRowLeaves('R71 mobile390 expanded R7', snap, 'R7', ['已并入来源：保留历史标签', '原要求：被并入原文：历史标签保留', '批次：v0.3.4', '已并入 R1', '完成标准：主题可读性达标', '并入历史']);
+    assertNoWorkloadUi('R71 mobile390 expanded R7', snap, R69_FORBIDDEN_REST);
+    assert.equal(await reqPanel.getByRole('button', { name: '标记完成 R7', exact: true }).count(), 0, 'R71 mobile390 merged row has no close button');
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'R71 mobile390 expanded merged row must wrap without horizontal overflow: ' + JSON.stringify(overflow));
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r71-mobile390-expanded-merged.png') });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.setViewportSize({ width: 1280, height: 900 });
+  });
+  // ---- 派单 169（R66）：真实无头浏览器桌面与 390 宽——按剩余工作量排序不变；R71 起折叠/展开均不画大小/还差/等待标签，展开仍见依据 ----
+  const R66_REQ_ITEMS = [
+    { title: '旧数据：沿用原字段的需求', status: 'pending', latestNote: '旧备注', staleTurns: 77, revision: 8 },
+    { title: '目标续跑重构：状态机、停顿重试、单轨化、切号守卫与远程等待核验的超长标题会完整换行而不截断', status: 'in_progress', size: 'large', remaining: '收敛续跑竞态并补齐回归测试', doneWhen: '目标状态机全量回归通过', latestNote: '正在重构', staleTurns: 12 },
+    { title: '多选卡片脱离续跑重构单独发版', status: 'in_progress', size: 'small', remaining: '只差发版与实测', doneWhen: 'v0.3.2 实测通过' },
+    { title: '手机端需求面板底抽屉', status: 'waiting', size: 'medium', remaining: '等用户确认验收窗口' },
+    { title: '灵动岛改用官方会话状态判定', status: 'pending', size: 'medium', remaining: '补全官方状态桶映射' },
+    { title: '需求清单按剩余工作量排序与依赖依据', status: 'pending', size: 'medium', remaining: '实现排序、依赖校验与面板展示', blockedBy: [{ id: 'R2', evidence: '接口 onTurnAfter 回报时目标续跑仍占用' }, { id: 'R5', evidence: '改同一处代码：shared/requirements.ts' }] },
+    { title: '跨主机派单提示词并行与瓶颈规则', status: 'pending', size: 'small', remaining: '等目标续跑状态先稳定', blockedBy: [{ id: 'R2', evidence: '接口 onTurnAfter 的等待事实' }] },
+    { title: 'SDK 门禁母版同步与发版回收清单', status: 'pending', size: 'large', remaining: '同步三份门禁母版、核对依赖锁定、更新变更记录与旧版本回收清单，并等待上游发布后再实测全部路径' },
+  ];
+  const R66_ADVANCEABLE_ORDER = ['R3', 'R1', 'R5', 'R2', 'R8', 'R7', 'R4', 'R6'];
+  const R66_FORBIDDEN_REST = ['收敛续跑竞态并补齐回归测试', '只差发版与实测', '等用户确认验收窗口', '补全官方状态桶映射', '实现排序、依赖校验与面板展示', '等目标续跑状态先稳定', '同步三份门禁母版'];
+  await check('派单169 R66；派单171 R69；派单176 R71 修订: 桌面真实无头浏览器——排序不变、折叠与展开均不画大小/还差/等待/批次/已并入标签，折叠行只剩标题且零溢出，展开仍见阻塞依据/关单按钮', async () => {
     await page.setViewportSize({ width: 1200, height: 900 });
     await page.evaluate(items => {
       window.fixture.removeGoal('a1');
@@ -1027,46 +1237,42 @@ try {
     }, R66_REQ_ITEMS);
     const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
     await reqPanel.waitFor({ state: 'visible' });
-    const rowIds = await page.evaluate(() => [...document.querySelectorAll('[data-testid="requirement-checklist-panel"] [role="button"]')]
-      .map(el => (el.getAttribute('aria-label') || '').split(' ')[0]).filter(id => /^R\d+$/.test(id)));
-    assert.deepEqual(rowIds, R66_ADVANCEABLE_ORDER, 'desktop panel order must equal shared remaining-work sort');
-    const panelText = await reqPanel.innerText();
-    for (const expected of ['还差：只差发版与实测', '还差：收敛续跑竞态并补齐回归测试', '还差：实现排序、依赖校验与面板展示', '还差：等目标续跑状态先稳定']) {
-      assert.ok(panelText.includes(expected), `collapsed panel must show remaining text: ${expected}`);
-    }
-    assert.ok(panelText.includes('等待 R2、R5'), 'multi-blocked row shows all waiting ids');
-    assert.ok(panelText.includes('等待 R2'), 'second waiter shows its own waiting id');
-    assert.equal(await reqPanel.getByText('小', { exact: true }).count(), 2, 'two small badges');
-    assert.equal(await reqPanel.getByText('中', { exact: true }).count(), 3, 'three explicit medium badges only (legacy R1 unset no longer draws default 中)');
-    assert.equal(await reqPanel.getByText('大', { exact: true }).count(), 2, 'two large badges');
-    // 折叠态不泄漏依据/完成标准/旧停滞数；派单171 R69：旧数据未设 size/remaining 不再硬画默认「中」与「还差：未填写」，
-    // 该行整行不渲染元信息（R69 专项检查还验证 DOM 列只有一个标题节点、行高等于原生最小行高）。
-    assert.ok(!panelText.includes('还差：未填写'), 'legacy row must not render 还差：未填写');
-    assert.ok(!panelText.includes('未填写'), 'panel must not contain 未填写 placeholder');
-    for (const hidden of ['的依据：', '完成标准：', '停滞', '接口 onTurnAfter 回报时目标续跑仍占用']) assert.ok(!panelText.includes(hidden), `collapsed rows must not show ${hidden}`);
-    assert.ok(!panelText.includes('R99'), 'no ghost ids');
+    const collapsed = await snapshotReqPanel();
+    // 排序不变：可推进小项/旧数据默认中照常参与；R71 折叠行只剩 [状态图标 + 标题]。
+    assertTitleOnlyCollapsed('R66 desktop1200 collapsed', collapsed, R66_REQ_ITEMS, R66_ADVANCEABLE_ORDER, { minRowHeight: 32 });
+    assertNoWorkloadUi('R66 desktop1200 collapsed', collapsed, R66_FORBIDDEN_REST);
+    assert.ok(!collapsed.leafTexts.some(text => /^等待 R\d/.test(text)), 'R66 collapsed: 等待 Rx 标签不再显示');
+    assert.ok(!collapsed.leafTexts.some(text => text.startsWith('批次：') || text.startsWith('已并入 ')), 'R66 collapsed: 无批次/已并入视觉标签');
+    // 折叠态不泄漏依据/完成标准/旧停滞数/remaining 原文（R66 经 R71 修订：旧数据与显式项都不画元信息）。
+    const panelText = collapsed.panelText;
+    for (const hidden of ['的依据：', '完成标准：', '停滞', '接口 onTurnAfter 回报时目标续跑仍占用', 'R99', '批次：', '已并入 R']) assert.ok(!panelText.includes(hidden), `R66 collapsed rows must not show ${hidden}`);
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-desktop-collapsed.png') });
-    // 真实点击被阻塞项展开：逐条显示依据；其他行仍折叠。
-    await page.getByRole('button', { name: /^R6 / }).click();
+    // 真实点击被阻塞项 R6 展开：逐条显示依据与备注/关单按钮；展开态同样无大小/还差/纯等待标签。
+    let snap = await clickRequirementRow(reqPanel, 'R6');
+    assertExpandedRowLeaves('R66 desktop1200 expanded R6', snap, 'R6', ['需求清单按剩余工作量排序与依赖依据', '等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', '等待 R5 的依据：改同一处代码：shared/requirements.ts', '暂无进展备注', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R66 desktop1200 expanded R6', snap, R66_FORBIDDEN_REST);
+    assert.ok(!snap.leafTexts.some(text => /^等待 R\d+(、R\d+)*$/.test(text)), 'R66 expanded: 不再绘制纯「等待 Rx、Ry」标签');
     await reqPanel.getByText('等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('等待 R5 的依据：改同一处代码：shared/requirements.ts', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await reqPanel.getByText('的依据：', { exact: false }).count(), 2, 'exactly the expanded row evidence lines');
-    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-desktop-expanded.png') });
-    // 展开态同样无横向溢出。
-    let overflow = await r66Overflow();
+    // 其他行仍折叠只剩标题（如 R2 显式 large + remaining + doneWhen）。
+    assertTitleOnlyRow('R66 desktop1200 expanded R6 other rows', snap, R66_REQ_ITEMS, 'R2');
+    const overflow = await r66Overflow();
     assert.ok(overflow.ok, 'desktop expanded panel must not overflow horizontally: ' + JSON.stringify(overflow));
+    await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-desktop-expanded.png') });
   });
-  await check('派单169 R66: 390 宽真实无头浏览器——长标题/120字剩余/多个等待/旧数据完整换行不溢出、不增多余留白', async () => {
+  await check('派单169 R66；派单176 R71 修订: 390 宽真实无头浏览器——长标题/120字剩余/多个等待/旧数据折叠只剩标题且触屏行高≥44、完整换行零溢出，展开依据仍可见无大小/还差', async () => {
     await page.setViewportSize({ width: 390, height: 700 });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
-    await page.evaluate(items => { window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R66_REQ_ITEMS);
+    await page.evaluate(items => { window.fixture.removeGoal('a1'); window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R66_REQ_ITEMS);
     const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
     await reqPanel.waitFor({ state: 'visible' });
-    const rowIds = await page.evaluate(() => [...document.querySelectorAll('[data-testid="requirement-checklist-panel"] [role="button"]')]
-      .map(el => (el.getAttribute('aria-label') || '').split(' ')[0]).filter(id => /^R\d+$/.test(id)));
-    assert.deepEqual(rowIds, R66_ADVANCEABLE_ORDER, '390-wide panel order must equal shared remaining-work sort');
+    const collapsed = await snapshotReqPanel();
+    assertTitleOnlyCollapsed('R66 mobile390 collapsed', collapsed, R66_REQ_ITEMS, R66_ADVANCEABLE_ORDER, { minRowHeight: 44 });
+    assertNoWorkloadUi('R66 mobile390 collapsed', collapsed, R66_FORBIDDEN_REST);
+    assert.ok(!collapsed.leafTexts.some(text => text.startsWith('批次：') || text.startsWith('已并入 ') || /^等待 R\d/.test(text)), 'R66 mobile390 collapsed: no meta badges/labels');
     let overflow = await r66Overflow();
     assert.ok(overflow.ok && overflow.width >= 380, '390-wide collapsed panel must fill viewport width and not overflow: ' + JSON.stringify(overflow));
     const metrics = await page.evaluate(() => {
@@ -1075,12 +1281,11 @@ try {
       const scroll = document.querySelector('[data-testid="requirement-checklist-panel"] [data-scrollview="true"]');
       return { shellHeight: shell.height, shellWidth: shell.width, panelWidth: panel.width, panelTop: panel.top, shellTop: shell.top, scrollHeight: scroll.scrollHeight, clientHeight: scroll.clientHeight };
     });
-    // 无多余留白：面板铺满 390 宽、顶端不额外留大空白；8 条含长文本在 440 限高内可滚动到底。
+    // 无多余留白：面板铺满 390 宽、顶端不额外留大空白；原生 440 限高内可滚/贴合，绝不被截断。
     assert.ok(metrics.panelWidth >= 380 && metrics.panelWidth <= 390, 'panel width fills narrow viewport: ' + JSON.stringify(metrics));
     assert.ok(metrics.shellHeight <= 441 && metrics.shellHeight >= 300, 'shell height clamped to native <=440: ' + JSON.stringify(metrics));
-    // 8 条含长文本在 440 原生限高内或完整贴合或仅超出可滚动，绝不被截断；不要求为了滚动而人为撑高。
     assert.ok(metrics.scrollHeight >= metrics.clientHeight && metrics.shellHeight <= 441, 'content bounded by native 440 limit: ' + JSON.stringify(metrics));
-    assert.ok(!(await reqPanel.innerText()).includes('的依据：'), 'collapsed by default');
+    assert.ok(!collapsed.panelText.includes('的依据：'), 'collapsed by default');
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-mobile390-collapsed.png') });
     await scrollToBottom('[data-testid="requirement-checklist-panel"]');
@@ -1095,7 +1300,10 @@ try {
     });
     assert.ok(bottomIds.includes('R6') && bottomIds.includes('R4'), 'blocked and waiting rows reachable at bottom: ' + JSON.stringify(bottomIds));
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-mobile390-bottom.png') });
-    await page.getByRole('button', { name: /^R6 / }).click();
+    // 真实点击 R6 展开：390 宽依据完整换行，仍无大小/还差。
+    let snap = await clickRequirementRow(reqPanel, 'R6');
+    assertExpandedRowLeaves('R66 mobile390 expanded R6', snap, 'R6', ['需求清单按剩余工作量排序与依赖依据', '等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', '等待 R5 的依据：改同一处代码：shared/requirements.ts', '暂无进展备注', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R66 mobile390 expanded R6', snap, R66_FORBIDDEN_REST);
     await reqPanel.getByText('等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('等待 R5 的依据：改同一处代码：shared/requirements.ts', { exact: true }).waitFor({ state: 'visible' });
     overflow = await r66Overflow();
@@ -1105,7 +1313,7 @@ try {
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
     await page.setViewportSize({ width: 1200, height: 900 });
   });
-  // ---- 派单 169 追加一（合并与编批）：真实无头浏览器桌面与 390 宽——批次标签、已并入 Rx、展开原要求、不溢出 ----
+  // ---- 派单 169 追加一（R67）：批次/已并入标签 R71 起只进展开详情；已并入收在已关闭区、展开看原要求、不溢出 ----
   const R67_ITEMS = [
     { title: '多选卡片：多选与提交', status: 'in_progress', size: 'small', remaining: '只差发版与实测', doneWhen: 'v0.3.3 实测通过', latestNote: '正在收尾', area: 'session-workbench', batch: 'v0.3.3' },
     { title: '卡片样式：与宿主主题一致', status: 'cancelled', mergedInto: 'R1', size: 'small', remaining: '样式回归', detail: '被并入原文B：浅深主题、滚动条、选择态全部保留', doneWhen: '浅深主题可读性达标', latestNote: '被并入历史SH', area: 'session-workbench', batch: 'v0.3.3' },
@@ -1115,70 +1323,83 @@ try {
     { title: '等用户确认验收窗口', status: 'waiting', size: 'medium', remaining: '等用户确认' },
   ];
   const R67_ORDER = ['R1', 'R3', 'R4', 'R6', 'R5', 'R2'];
-  const r67PanelChecks = async (label) => {
+  // R6 的标题本身含「等用户确认验收窗口」：其 remaining「等用户确认」由「还差：」前缀断言与逐行只剩标题锁定，不做裸子串匹配。
+  const R67_FORBIDDEN_REST = ['只差发版与实测', '样式回归', '接入合并校验与面板批次标签'];
+  const R67_EXPANDED_MERGED = [
+    '卡片样式：与宿主主题一致',
+    '原要求：被并入原文B：浅深主题、滚动条、选择态全部保留',
+    '批次：v0.3.3',
+    '已并入 R1',
+    '完成标准：浅深主题可读性达标',
+    '被并入历史SH',
+  ];
+  const r67PanelChecks = async (label, minRowHeight) => {
     const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
     await reqPanel.waitFor({ state: 'visible' });
-    const rowIds = await page.evaluate(() => [...document.querySelectorAll('[data-testid="requirement-checklist-panel"] [role="button"]')]
-      .map(el => (el.getAttribute('aria-label') || '').split(' ')[0]).filter(id => /^R\d+$/.test(id)));
-    assert.deepEqual(rowIds, R67_ORDER, `${label}: same-batch must not change remaining-work order; merged sinks to closed area`);
-    const text = await reqPanel.innerText();
-    assert.ok(text.includes('批次：v0.3.3'), `${label}: batch label visible`);
-    assert.ok(text.includes('已并入 R1'), `${label}: merged label visible`);
-    assert.ok(!text.includes('被并入原文B'), `${label}: merged original detail stays collapsed until expand`);
-    assert.equal(await reqPanel.getByText('批次：v0.3.3', { exact: true }).count(), 3, `${label}: same batch label shared by R1/R2/R3`);
-    // 派单171 R69：已关闭/已并入行不再画剩余大小与还差，只保留批次/已并入历史标签；开放显式项照常显示。
-    assert.ok(!text.includes('还差：样式回归'), `${label}: merged closed row must not show its remaining text`);
-    assert.equal(await reqPanel.getByText('小', { exact: true }).count(), 1, `${label}: only open explicit R1 shows 小 (merged R2 hidden)`);
-    assert.equal(await reqPanel.getByText('大', { exact: true }).count(), 0, `${label}: done explicit large R5 hides its size badge`);
-    assert.ok(text.includes('还差：只差发版与实测'), `${label}: open explicit R1 keeps remaining`);
-    assert.ok(text.includes('还差：接入合并校验与面板批次标签'), `${label}: open explicit R3 keeps remaining`);
-    assert.ok(text.includes('还差：等用户确认'), `${label}: open explicit R6 keeps remaining`);
-    const mergedRowText = await page.evaluate(() => {
-      const button = [...document.querySelectorAll('[data-testid="requirement-checklist-panel"] [role="button"]')]
-        .find(el => (el.getAttribute('aria-label') || '').startsWith('R2 '));
-      return button?.parentElement?.innerText ?? '';
-    });
-    assert.ok(!mergedRowText.includes('还差：'), `${label}: merged row meta has no remaining line`);
-    assert.ok(!mergedRowText.includes('小'), `${label}: merged row meta has no size badge`);
-    assert.ok(mergedRowText.includes('批次：v0.3.3') && mergedRowText.includes('已并入 R1'), `${label}: merged row keeps history labels`);
-    const merg = page.getByRole('button', { name: /^R2 / });
-    assert.ok((await merg.getAttribute('aria-label')).includes('已并入 R1'), `${label}: merged row accessibility label`);
+    const snap = await snapshotReqPanel();
+    // 同批不改变剩余工作量顺序；已并入沉底。R71 折叠态：R1/R3 的批次、R2 的已并入/批次、显式大小/还差全部不进列表。
+    assertTitleOnlyCollapsed(`${label} R67 collapsed`, snap, R67_ITEMS, R67_ORDER, { minRowHeight, exactHeight: true });
+    assertNoWorkloadUi(`${label} R67 collapsed`, snap, R67_FORBIDDEN_REST);
+    assert.ok(!snap.leafTexts.some(text => text.startsWith('批次：') || text.startsWith('已并入 ')), `${label}: collapsed rows keep batch/merged history hidden`);
+    assert.deepEqual(snap.wrapRows, [], `${label}: no meta/history wrap row before expand`);
+    assert.equal(snap.rows.R2.ariaLabel, 'R2 卡片样式：与宿主主题一致，已并入 R1', `${label}: merged row accessibility label`);
+    assert.equal(snap.rows.R1.ariaLabel, 'R1 多选卡片：多选与提交，进行中', `${label}: open row accessibility label`);
     return reqPanel;
   };
-  await check('派单169 追加一 R67: 桌面真实无头浏览器——同批次标签、已并入收在已关闭区显示已并入 Rx、展开看原要求且零溢出', async () => {
+  await check('派单169 追加一 R67；派单176 R71 修订: 桌面真实无头浏览器——折叠只列标题不显示批次/已并入，已并入收在已关闭区，展开可见原要求/批次/已并入历史标签/完成标准且零溢出', async () => {
     await page.setViewportSize({ width: 1200, height: 900 });
     await page.evaluate(items => {
       window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1');
       window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench();
     }, R67_ITEMS);
-    const reqPanel = await r67PanelChecks('desktop');
+    const reqPanel = await r67PanelChecks('desktop1200', 32);
     let overflow = await r66Overflow();
     assert.ok(overflow.ok, 'desktop R67 collapsed must not overflow: ' + JSON.stringify(overflow));
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-desktop-collapsed.png') });
-    await page.getByRole('button', { name: /^R2 / }).click();
+    let snap = await clickRequirementRow(reqPanel, 'R2');
+    assertExpandedRowLeaves('R67 desktop1200 expanded merged R2', snap, 'R2', R67_EXPANDED_MERGED);
+    assert.deepEqual(snap.wrapRows, ['批次：v0.3.3 已并入 R1'], 'R67 expanded: 批次与已并入历史标签移入展开详情');
+    assertNoWorkloadUi('R67 desktop1200 expanded merged R2', snap, R67_FORBIDDEN_REST);
     await reqPanel.getByText('原要求：被并入原文B：浅深主题、滚动条、选择态全部保留', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('完成标准：浅深主题可读性达标', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('被并入历史SH', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await reqPanel.getByRole('button', { name: '标记完成 R2', exact: true }).count(), 0, 'merged row cannot be closed again');
     assert.equal(await reqPanel.getByRole('button', { name: '取消需求 R2', exact: true }).count(), 0, 'merged row cannot be cancelled again');
+    assertTitleOnlyRow('R67 desktop1200 expanded R2 other rows', snap, R67_ITEMS, 'R1');
+    assertTitleOnlyRow('R67 desktop1200 expanded R2 other rows', snap, R67_ITEMS, 'R3');
     overflow = await r66Overflow();
     assert.ok(overflow.ok, 'desktop R67 expanded must not overflow: ' + JSON.stringify(overflow));
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-desktop-expanded.png') });
+    // 再展开开放目标 R1：自己的批次只进详情，完成标准/最新备注/关单按钮齐全，仍无小/还差/原要求。
+    snap = await clickRequirementRow(reqPanel, 'R1');
+    assertExpandedRowLeaves('R67 desktop1200 expanded open R1', snap, 'R1', ['多选卡片：多选与提交', '批次：v0.3.3', '完成标准：v0.3.3 实测通过', '正在收尾', '标记完成', '取消需求']);
+    assertNoWorkloadUi('R67 desktop1200 expanded open R1', snap, R67_FORBIDDEN_REST);
+    assert.ok(!snap.rows.R1.frameLeaves.some(text => text.startsWith('原要求：')), 'open target never shows 原要求');
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, 'desktop R67 expanded open target must not overflow: ' + JSON.stringify(overflow));
   });
-  await check('派单169 追加一 R67: 390 宽真实无头浏览器——批次标签与已并入 Rx/展开原要求完整可读、横向零溢出', async () => {
+  await check('派单169 追加一 R67；派单176 R71 修订: 390 宽真实无头浏览器——折叠只剩标题且触屏行高 44 零溢出，展开已并入项/开放项详情完整可读（批次/已并入历史标签只在展开出现）', async () => {
     await page.setViewportSize({ width: 390, height: 700 });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
-    await page.evaluate(items => { window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R67_ITEMS);
-    const reqPanel = await r67PanelChecks('390');
+    await page.evaluate(items => { window.fixture.removeGoal('a1'); window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R67_ITEMS);
+    const reqPanel = await r67PanelChecks('mobile390', 44);
     let overflow = await r66Overflow();
     assert.ok(overflow.ok && overflow.width >= 380, '390 R67 collapsed must fill width without overflow: ' + JSON.stringify(overflow));
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r67-mobile390-collapsed.png') });
     await scrollToBottom('[data-testid="requirement-checklist-panel"]');
     await page.waitForTimeout(80);
-    await page.getByRole('button', { name: /^R2 / }).click();
+    let snap = await clickRequirementRow(reqPanel, 'R2');
+    await page.evaluate(() => {
+      const scroll = document.querySelector('[data-testid="requirement-checklist-panel"] [data-scrollview="true"]');
+      if (scroll) scroll.scrollTop = scroll.scrollHeight;
+    });
+    await page.waitForTimeout(140);
+    snap = await snapshotReqPanel();
+    assertExpandedRowLeaves('R67 mobile390 expanded merged R2', snap, 'R2', R67_EXPANDED_MERGED);
+    assertNoWorkloadUi('R67 mobile390 expanded merged R2', snap, R67_FORBIDDEN_REST);
     await reqPanel.getByText('原要求：被并入原文B：浅深主题、滚动条、选择态全部保留', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('完成标准：浅深主题可读性达标', { exact: true }).waitFor({ state: 'visible' });
     overflow = await r66Overflow();
@@ -1188,122 +1409,8 @@ try {
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
     await page.setViewportSize({ width: 1200, height: 900 });
   });
-  // ---- 派单 171（R69）：面板元信息克制展示——旧数据/已关闭不画默认中与「还差：未填写」，显式大小/非空还差正常显示，批次与已并入保留，空元信息整行不渲染 ----
-  const R69_ITEMS = [
-    { title: '显式小项：大小与还差都展示', status: 'in_progress', size: 'small', remaining: '只差回归与实测', doneWhen: 'v0.3.4 实测通过', latestNote: '正在收尾', area: 'session-workbench', batch: 'v0.3.4' },
-    { title: '旧数据：未填大小与剩余', status: 'pending' },
-    { title: '只填还差：不补默认徽标', status: 'pending', remaining: '补一轮桌面实测' },
-    { title: '显式大项：剩余纯空白只留大小', status: 'waiting', size: 'large', remaining: '   ' },
-    { title: '已完成：保留批次隐藏大小与还差', status: 'done', size: 'large', remaining: '完成后旧剩余不应显示', doneWhen: '验收通过', area: 'session-workbench', batch: 'v0.3.4' },
-    { title: '已取消：显式大小与还差都隐藏', status: 'cancelled', size: 'medium', remaining: '取消前剩余不应显示' },
-    { title: '已并入来源：保留历史标签', status: 'cancelled', mergedInto: 'R1', size: 'small', remaining: '并入后剩余不应显示', detail: '被并入原文：历史标签保留', doneWhen: '主题可读性达标', latestNote: '并入历史', area: 'session-workbench', batch: 'v0.3.4' },
-    { title: '仅被阻塞的旧需求', status: 'pending', blockedBy: [{ id: 'R2', evidence: '接口 onTurnAfter 的等待事实' }] },
-    { title: '已完成：显式大小与还差均隐藏', status: 'done', size: 'large', remaining: '完成后无批次旧剩余' },
-    { title: '显式中项：大小与还差都展示', status: 'pending', size: 'medium', remaining: '补回归测试' },
-  ];
-  // 排序仍由共享 sortRequirements 决定：旧数据 R2/R3 未设 size 仍按默认 medium 排在 R1(小) 之后、R4(大) 之前；
-  // 已关闭 done→cancelled→merged 沉底。UI 不画未设的「中」徽标，但顺序不变。
-  const R69_ORDER = ['R1', 'R2', 'R3', 'R10', 'R8', 'R4', 'R5', 'R9', 'R6', 'R7'];
-  const R69_EXPECTED_META = {
-    R1: ['批次：v0.3.4', '小', '还差：只差回归与实测'],
-    R2: [],
-    R3: ['还差：补一轮桌面实测'],
-    R10: ['中', '还差：补回归测试'],
-    R8: ['等待 R2'],
-    R4: ['大'],
-    R5: ['批次：v0.3.4'],
-    R9: [],
-    R6: [],
-    R7: ['批次：v0.3.4', '已并入 R1'],
-  };
-  const r69Snapshot = async () => page.evaluate(() => {
-    const panel = document.querySelector('[data-testid="requirement-checklist-panel"]');
-    if (!panel) return { ok: false, reason: 'panel missing' };
-    const buttons = [...panel.querySelectorAll('[role="button"]')].filter(el => /^R\d+ /.test(el.getAttribute('aria-label') || ''));
-    const order = buttons.map(el => (el.getAttribute('aria-label') || '').split(' ')[0]);
-    const rows = {};
-    for (const button of buttons) {
-      const id = (button.getAttribute('aria-label') || '').split(' ')[0];
-      const frame = button.parentElement;
-      const column = button.firstElementChild?.children?.[1];
-      if (!frame || !column) return { ok: false, reason: `row ${id} DOM shape unexpected` };
-      const titleNode = column.children[0];
-      const meta = column.children.length > 1 ? column.children[1] : null;
-      let metaTexts = [];
-      let flexWrap = null;
-      let marginTop = null;
-      if (meta) {
-        const walker = document.createTreeWalker(meta, NodeFilter.SHOW_TEXT);
-        for (let node; (node = walker.nextNode());) {
-          const text = node.data.trim();
-          if (text) metaTexts.push(text);
-        }
-        const style = getComputedStyle(meta);
-        flexWrap = style.flexWrap;
-        marginTop = style.marginTop;
-      }
-      rows[id] = {
-        title: titleNode?.textContent ?? '',
-        columnChildren: column.children.length,
-        hasMeta: meta !== null,
-        metaTexts,
-        flexWrap,
-        marginTop,
-        frameHeight: Math.round(frame.getBoundingClientRect().height * 100) / 100,
-      };
-    }
-    return { ok: true, order, rows };
-  });
-  const R69_FORBIDDEN_REST = ['完成后旧剩余不应显示', '取消前剩余不应显示', '并入后剩余不应显示', '完成后无批次旧剩余'];
-  const r69PanelChecks = async (label, minRowHeight) => {
-    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
-    await reqPanel.waitFor({ state: 'visible' });
-    const snap = await r69Snapshot();
-    assert.ok(snap.ok, `${label}: R69 DOM snapshot available: ${JSON.stringify(snap)}`);
-    assert.deepEqual(snap.order, R69_ORDER, `${label}: sort order still uses shared default-medium ranking`);
-    for (const [id, expectedMeta] of Object.entries(R69_EXPECTED_META)) {
-      const row = snap.rows[id];
-      assert.ok(row, `${label}: row ${id} present`);
-      assert.equal(row.title, R69_ITEMS[Number(id.slice(1)) - 1].title, `${label}: ${id} title`);
-      assert.deepEqual(row.metaTexts, expectedMeta, `${label}: ${id} visible meta texts`);
-      if (expectedMeta.length === 0) {
-        // 空元信息整行隐藏：标题列只有标题 Text，没有元信息 View 容器，行高保持原生最小行高（桌 32 / 触屏 44），不占 marginTop: 2。
-        assert.equal(row.columnChildren, 1, `${label}: ${id} must not render an empty meta View`);
-        assert.equal(row.hasMeta, false, `${label}: ${id} has no meta node`);
-        assert.equal(row.frameHeight, minRowHeight, `${label}: ${id} quiet row keeps native minHeight ${minRowHeight}`);
-      } else {
-        assert.equal(row.columnChildren, 2, `${label}: ${id} renders exactly title + meta View`);
-        assert.equal(row.hasMeta, true, `${label}: ${id} meta node present`);
-        assert.equal(row.flexWrap, 'wrap', `${label}: ${id} meta row keeps wrap layout`);
-        assert.equal(row.marginTop, '2px', `${label}: ${id} meta row marginTop stays 2px only when it exists`);
-        assert.ok(row.frameHeight > minRowHeight, `${label}: ${id} meta row naturally grows beyond ${minRowHeight}: ${row.frameHeight}`);
-      }
-    }
-    const leafTexts = await reqPanel.evaluate(panel => {
-      const out = [];
-      const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
-      for (let node; (node = walker.nextNode());) {
-        const text = node.data.trim();
-        if (text) out.push(text);
-      }
-      return out;
-    });
-    // 无意义占位绝不渲染；已关闭条目的剩余大小/还差内容一个字都不出现。
-    assert.ok(!leafTexts.includes('还差：未填写'), `${label}: no meaningless "还差：未填写" placeholder`);
-    assert.ok(!leafTexts.some(text => text.includes('未填写')), `${label}: no "未填写" anywhere in panel`);
-    for (const forbidden of R69_FORBIDDEN_REST) assert.ok(!leafTexts.some(text => text.includes(forbidden)), `${label}: closed row must not show remaining text: ${forbidden}`);
-    // 显式设置的大小仍正常显示：小仅开放的 R1；中仅显式 medium 的 R10；大仅显式 large 的 R4（已关闭的 large/small/medium 均隐藏）。
-    assert.deepEqual(leafTexts.filter(text => text === '小'), ['小'], `${label}: only explicit open small badge`);
-    assert.deepEqual(leafTexts.filter(text => text === '中'), ['中'], `${label}: only explicit open medium badge`);
-    assert.deepEqual(leafTexts.filter(text => text === '大'), ['大'], `${label}: only explicit open large badge`);
-    // 「还差：」只出现在 R1/R3/R10 三条显式非空 remaining 的开放行；纯空白与已关闭行都没有。
-    assert.deepEqual(leafTexts.filter(text => text.startsWith('还差：')), ['还差：只差回归与实测', '还差：补一轮桌面实测', '还差：补回归测试'], `${label}: only non-empty open remaining lines`);
-    assert.ok(leafTexts.includes('批次：v0.3.4'), `${label}: batch history label kept`);
-    assert.ok(leafTexts.includes('已并入 R1'), `${label}: merged label kept`);
-    assert.ok(leafTexts.includes('等待 R2'), `${label}: blocked label still shown`);
-    return reqPanel;
-  };
-  await check('派单171 R69: 桌面真实无头浏览器——旧数据与已关闭行不画默认中/还差未填写（整行不渲染元信息），显式大小与非空还差正常显示，批次与已并入保留', async () => {
+  // ---- 派单 171（R69）→ 派单 176（R71）：面板元信息克制展示彻底收敛为「列表只列标题」；历史标签/依据只在展开详情 ----
+  await check('派单171 R69；派单176 R71 修订: 桌面真实无头浏览器——显式大小/还差、等待/批次/已并入标签一律不绘制，折叠行只剩标题且标题列仅标题 Text，零溢出', async () => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.evaluate(items => {
       window.fixture.removeGoal('a1');
@@ -1311,40 +1418,51 @@ try {
       window.fixture.seedRequirements('a1', items);
       window.fixture.mountWorkbench();
     }, R69_ITEMS);
-    const reqPanel = await r69PanelChecks('desktop1280', 32);
+    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
+    await reqPanel.waitFor({ state: 'visible' });
+    const snap = await snapshotReqPanel();
+    assertTitleOnlyCollapsed('R69 desktop1280 collapsed', snap, R69_ITEMS, R69_ORDER, { minRowHeight: 32, exactHeight: true });
+    assertNoWorkloadUi('R69 desktop1280 collapsed', snap, R69_FORBIDDEN_REST);
+    assert.ok(!snap.leafTexts.some(text => /^等待 R\d/.test(text) || text.startsWith('批次：') || text.startsWith('已并入 ')), 'R69 desktop1280 collapsed: no waiting/batch/merged meta labels');
+    assert.deepEqual(snap.wrapRows, [], 'R69 desktop1280 collapsed: no meta wrap rows');
     const overflow = await r66Overflow();
     assert.ok(overflow.ok, 'desktop R69 panel must not overflow horizontally: ' + JSON.stringify(overflow));
-    assert.ok(!(await reqPanel.innerText()).includes('的依据：'), 'collapsed rows keep evidence hidden');
+    assert.ok(!snap.panelText.includes('的依据：'), 'collapsed rows keep evidence hidden');
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r69-desktop-collapsed.png') });
   });
-  await check('派单171 R69: 390 宽真实无头浏览器——旧数据/已关闭行元信息整行隐藏保持触屏行高，显式大小与非空还差正常显示，批次/已并入标签保留且零溢出', async () => {
+  await check('派单171 R69；派单176 R71 修订: 390 宽真实无头浏览器——折叠只剩标题且触屏行高 44、零溢出，展开已并入项仍显示原要求/批次/已并入历史标签/判据/备注且无大小/还差/关单按钮', async () => {
     await page.setViewportSize({ width: 390, height: 700 });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeRequirements('a1'); });
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
-    await page.evaluate(items => { window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R69_ITEMS);
-    const reqPanel = await r69PanelChecks('mobile390', 44);
+    await page.evaluate(items => { window.fixture.removeGoal('a1'); window.fixture.seedRequirements('a1', items); window.fixture.mountWorkbench(); }, R69_ITEMS);
+    const reqPanel = page.locator('[data-testid="requirement-checklist-panel"]');
+    await reqPanel.waitFor({ state: 'visible' });
+    const collapsed = await snapshotReqPanel();
+    assertTitleOnlyCollapsed('R69 mobile390 collapsed', collapsed, R69_ITEMS, R69_ORDER, { minRowHeight: 44, exactHeight: true });
+    assertNoWorkloadUi('R69 mobile390 collapsed', collapsed, R69_FORBIDDEN_REST);
+    assert.ok(!collapsed.leafTexts.some(text => /^等待 R\d/.test(text) || text.startsWith('批次：') || text.startsWith('已并入 ')), 'R69 mobile390 collapsed: no waiting/batch/merged meta labels');
+    assert.deepEqual(collapsed.wrapRows, [], 'R69 mobile390 collapsed: no meta wrap rows');
     let overflow = await r66Overflow();
     assert.ok(overflow.ok && overflow.width >= 380, '390 R69 panel must fill width without overflow: ' + JSON.stringify(overflow));
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r69-mobile390-collapsed.png') });
-    // 滚到底：沉底的已并入来源行可达；真实点击展开仍显示历史原文/判据/备注，且不含剩余大小/还差、已并入行无关单按钮。
+    // 滚到底：沉底的已并入来源行可达；真实点击展开仍显示历史原文/判据/备注与移入详情的批次/已并入标签，且无大小/还差、无关单按钮。
     await scrollToBottom('[data-testid="requirement-checklist-panel"]');
     await page.waitForTimeout(80);
-    await page.getByRole('button', { name: /^R7 / }).click();
+    let snap = await clickRequirementRow(reqPanel, 'R7');
+    await page.evaluate(() => {
+      const scroll = document.querySelector('[data-testid="requirement-checklist-panel"] [data-scrollview="true"]');
+      if (scroll) scroll.scrollTop = scroll.scrollHeight;
+    });
+    await page.waitForTimeout(140);
+    snap = await snapshotReqPanel();
+    assertExpandedRowLeaves('R69 mobile390 expanded merged R7', snap, 'R7', ['已并入来源：保留历史标签', '原要求：被并入原文：历史标签保留', '批次：v0.3.4', '已并入 R1', '完成标准：主题可读性达标', '并入历史']);
+    assertNoWorkloadUi('R69 mobile390 expanded merged R7', snap, R69_FORBIDDEN_REST);
     await reqPanel.getByText('原要求：被并入原文：历史标签保留', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('完成标准：主题可读性达标', { exact: true }).waitFor({ state: 'visible' });
     await reqPanel.getByText('并入历史', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await reqPanel.getByRole('button', { name: '标记完成 R7', exact: true }).count(), 0, 'merged row has no close button');
-    const r7Text = await page.evaluate(() => {
-      const button = [...document.querySelectorAll('[data-testid="requirement-checklist-panel"] [role="button"]')]
-        .find(el => (el.getAttribute('aria-label') || '').startsWith('R7 '));
-      return button?.parentElement?.innerText ?? '';
-    });
-    assert.ok(r7Text.includes('原要求：被并入原文：历史标签保留'), 'merged row expands its original requirement');
-    assert.ok(!r7Text.includes('还差：'), 'expanded merged row keeps no remaining line');
-    assert.ok(!r7Text.includes('并入后剩余不应显示'), 'closed row never leaks its stored remaining text');
-    assert.ok(r7Text.includes('批次：v0.3.4') && r7Text.includes('已并入 R1'), 'expanded merged row keeps history labels');
     overflow = await r66Overflow();
     assert.ok(overflow.ok, '390 R69 expanded merged row must not overflow horizontally: ' + JSON.stringify(overflow));
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r69-mobile390-expanded-merged.png') });

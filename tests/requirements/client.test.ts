@@ -822,15 +822,15 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     return kids.some((k: any) => k && k.type === Pressable && String(k.props?.accessibilityLabel ?? "").startsWith(`${id} `));
   })!;
 
-  it("折叠态（派单169 R66；派单171 R69 修订）：每行恰 1 个手风琴 Pressable，仅显式大小与非空还差才展示，旧数据不画默认「中」或「还差：未填写」且不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
+  it("折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     expect(pressables(tree)).toHaveLength(items.length);
     expect(pressables(tree).every(el => el.props.accessibilityRole === "button")).toBe(true);
     expect(tree.some(el => el.type === TextInput)).toBe(false);
     const all = texts(tree);
     // 新排序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4。
-    // 派单171 R69：本组全是未填 size/remaining 的旧数据，每行只剩标题——不画默认兜底的「中」徽标与「还差：未填写」，
-    // 元信息 View 整行不渲染；排序仍按共享函数默认 medium（顺序不变）。
+    // 派单171 R69 → 派单176 R71：本组全是未填 size/remaining 的旧数据，每行只剩标题——不画默认兜底的「中」徽标与「还差：未填写」，
+    // 元信息 View 整行不渲染；即使显式填写 size/remaining 也不再绘制（见 r71-card-minimal 专项）；排序仍按共享函数默认 medium（顺序不变）。
     expect(all).toEqual([
       "进行中需求",
       "待办需求",

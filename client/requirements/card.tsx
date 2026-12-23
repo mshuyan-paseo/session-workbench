@@ -1,7 +1,7 @@
 import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { RequirementItem, RequirementSize } from "../../shared/contracts";
+import type { RequirementItem } from "../../shared/contracts";
 import { effectiveBlockedBy, isMergedRequirement, partitionRequirements } from "../../shared/requirements";
 import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from "./theme";
 
@@ -9,14 +9,18 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  * 需求清单列表：对齐 Paseo v0.21.4 原生「任务 / 子代理」轨道面板的行框架
  * （composer/tracks.tsx trackRow：marginHorizontal 4 / paddingHorizontal 8 /
  * paddingVertical 触屏 8 鼠标 4 / minHeight 触屏 44 鼠标 32 / gap 8 / radius 6）。
- * 派单 169（R66）：折叠态在标题正下方增加一行克制元信息——剩余工作量大小徽标、remaining 还差什么、
- * 被阻塞时显示「等待 Rx」；展开态在备注上方逐条展示阻塞依据 evidence。仍无行背景、无竖条、无可见编号。
- * 派单 171（R69）：元信息只展示有实际信息量的内容——仅显式设置的 size 才画大小徽标（未设不画默认「中」；
- * 排序函数 requirementSizeOf / sortRequirements 仍按默认 medium，不变）；仅 remaining.trim() 非空才画
- * 「还差：…」，为空绝不画「还差：未填写」；已关闭（done/cancelled）不再画剩余大小与还差，只按需保留
- * 「批次：…」「已并入 Rx」等历史标签；无任何可显示元信息时整行不渲染元信息 View（不占 marginTop 与行高）。
- * 追加一（合并与编批）：有 batch 的行显示同一「批次：xxx」标签；已并入项收在已关闭区显示「已并入 Rx」，
- * 折叠态保留原题，展开态额外显示「原要求：detail」与保留的判据/历史；仅展示不提供拖动或编辑。
+ * 派单 169（R66）曾按剩余工作量在标题下追加大小徽标/剩余量/等待标签；派单 171（R69）先去掉了
+ * 未填写与默认「中」的占位。派单 176（R71）按用户明确纠偏彻底精简：
+ *  需求卡片不向用户展示大中小与「还差：…」，折叠列表只简洁列出有哪些需求。
+ *  - 折叠态每一行只有 [状态图标 + 标题]（对齐原生任务轨道行几何，无第二行、无元信息换行容器）：
+ *    不渲染 sizeLabel / remainingText / blockedLabel / batchLabel / mergedLabel，hasMeta 整块删除；
+ *    标题列永远只有标题 <Text> 一个子节点；已关闭项只保留灰化删除线标题。
+ *  - 展开态按需展示必要详情：原要求（仅已并入项）、已并入 Rx / 批次：xxx（如有，历史标签只在此处出现）、
+ *    等待 Rx 的依据 evidence（仅开放阻塞）、完成标准 doneWhen（如有）、最新备注，以及未完成条目的
+ *    「标记完成 / 取消需求」按钮；展开态同样不渲染任何大小徽标或「还差：…」。
+ *  - size / remaining / blockedBy / batch / mergedInto 仍完整保留在数据结构、shared/requirements.ts
+ *    排序算法与工具契约/系统提示词中，仅供 AI 内部排序调度；本组件只读展示，不改写条目、不参与排序计算。
+ *  - 仍无行背景、无竖条、无可见编号；仅展示必要详情，不提供拖动或编辑。
  * 行框架是普通 View（承载轨道几何）；仅标题行 [图标 + 标题] 是 Pressable
  * （accessibilityRole="button" + accessibilityState.expanded），点击原地手风琴展开单条
  * expandedId（仅展开一条，再点收起）。展开块是标题行 Pressable 的兄弟节点而非子节点：
@@ -28,9 +32,9 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  * 「标记完成 / 取消需求」两个行内按钮，受面板统一 busy 锁保护。
  * 未完成置顶、已结束沉底：顺序完全取自 pure sortRequirements（唯一实现，经 partitionRequirements）：
  * 可推进在前（用户指定优先→剩余量小到大→已开始先于未开始→编号），被阻塞/等用户在中间后段，
- * closed 组（done → cancelled）在下；当且仅当两组均非空时中间放一条
+ * closed 组（done → cancelled → 已并入）在下；当且仅当两组均非空时中间放一条
  * 原生 MenuSeparator 式分隔线（height 1、marginVertical 4、border 色、无左右缩进）。
- * item.id 保留在 accessibilityLabel 中供无障碍与定位使用。
+ * item.id 与状态文案（含已并入 Rx）保留在 accessibilityLabel 中供无障碍与定位使用。
  */
 export function RequirementCard({ items, theme, compact = false, expandedId = null, onToggle, busy = false, onSetStatus }: {
   items: readonly RequirementItem[];
@@ -64,17 +68,16 @@ const STATUS_LABEL: Record<RequirementItem["status"], string> = {
   cancelled: "已取消",
 };
 
-/** 剩余工作量大小的面板短标签（派单169 R66）：仅用宿主主题字号/颜色，紧凑不溢出。 */
-const SIZE_LABEL: Record<RequirementSize, string> = { small: "小", medium: "中", large: "大" };
-
 /**
  * 一条轨道行。外层普通 View 承载轨道几何并用 justifyContent:"center"（纵向主轴）让单行内容在
  * minHeight 内垂直居中；仅标题行是 Pressable（accessible/button/expanded），其内层
  * row + alignItems:"flex-start" 保证多行标题时状态图标贴首行。展开块与标题行 Pressable
  * 平级（兄弟节点），内部关单按钮绝不嵌套在标题行 Pressable 内。
  * 图标盒高度 = 标题行高，图标在盒内居中：单行时与文字中线对齐，多行时与首行中线对齐。
- * 折叠态视觉与 v0.2.2 已验收样式完全一致（无按压填充、无行背景）；展开态仅在标题下方
- * 追加备注与（未完成条目的）手动关单按钮，不改变标题行本身。
+ * 折叠态视觉与 v0.2.2 已验收样式完全一致（无按压填充、无行背景、只有 [状态图标 + 标题]）；
+ * 派单176（R71）起展开态在标题下方按需追加：原要求（仅已并入项）、批次/已并入历史标签（如有）、
+ * 等待依据（仅开放阻塞）、完成标准、最新备注与（未完成条目的）手动关单按钮；不改变标题行本身，
+ * 也绝不在任何状态展示大小徽标或「还差：…」。
  */
 function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSetStatus, byId }: {
   item: RequirementItem;
@@ -100,16 +103,12 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
   const expanded = expandedId === item.id;
   const note = item.latestNote && item.latestNote.trim() ? item.latestNote : "暂无进展备注";
-  // 派单 171（R69）：未显式设置 size 的旧数据不画默认兜底的「中」徽标（排序仍按 medium，见 shared/requirements.ts）；
-  // 已关闭条目不再展示剩余工作量大小与还差，只保留有历史意义的批次/已并入标签。
-  const sizeLabel = !closed && item.size !== undefined ? SIZE_LABEL[item.size] : null;
-  const remainingText = !closed && item.remaining?.trim() ? item.remaining.trim() : null;
-  // 已关闭/已并入行不再展示等待标签或依据；只有仍开放的阻塞项可提示/展开依据。
+  // 派单 176（R71）：size / remaining 仍完整保留在 item 与 shared 排序算法中供 AI 内部调度，
+  // 但面板任何状态都不读取、不渲染它们；blockedBy 只用于展开详情里的依据（开放阻塞项）。
+  // 已关闭/已并入行不再展示依据；只有仍开放的阻塞项可在展开详情逐条核对 evidence。
   const blockers = closed ? [] : effectiveBlockedBy(item, byId);
-  const blockedLabel = blockers.length > 0 ? `等待 ${blockers.map(entry => entry.id).join("、")}` : null;
-  // 没有任何实际要显示的元信息时整行不渲染元信息 View（连 marginTop: 2 都不占，保持列表紧凑）。
-  const hasMeta = batchLabel !== null || mergedLabel !== null || sizeLabel !== null || blockedLabel !== null || remainingText !== null;
-  const metaLineHeight = textLineHeight(sm);
+  // 展开详情里的批次/已并入历史标签专用行高（与旧元信息同令牌，只出现在展开块内）。
+  const historyLineHeight = textLineHeight(sm);
   return (
     <View
       style={{
@@ -140,8 +139,8 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
           >
             <StatusIcon status={item.status} theme={theme} size={m.statusIcon} />
           </View>
-          {/* 标题 + 元信息同列：标题仍完整换行不截断；元信息行紧贴标题下方（仅 2 间距），
-              批次标签 / 已并入 Rx / 大小徽标 / 等待 Rx / 还差什么 按可用宽度自动换行，390 窄宽与长文本不溢出。 */}
+          {/* 标题列：R71 起永远只有标题 <Text> 一个子节点——标题完整换行不截断，390 窄宽与长文本不溢出；
+              折叠态不再有任何第二行元信息（大小徽标 / 还差 / 等待 Rx / 批次 / 已并入 全部不进列表）。 */}
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text
               style={{
@@ -155,29 +154,6 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
             >
               {item.title}
             </Text>
-            {hasMeta && (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 6, rowGap: 2, marginTop: 2 }}>
-                {batchLabel ? (
-                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.accent, flexShrink: 0 }}>{batchLabel}</Text>
-                ) : null}
-                {mergedLabel ? (
-                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{mergedLabel}</Text>
-                ) : null}
-                {sizeLabel ? (
-                  <View style={{ paddingHorizontal: 6, borderRadius: m.radius, backgroundColor: colors.surface2, flexShrink: 0 }}>
-                    <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.foregroundMuted }}>{sizeLabel}</Text>
-                  </View>
-                ) : null}
-                {blockedLabel ? (
-                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{blockedLabel}</Text>
-                ) : null}
-                {/* 仅 remaining.trim() 非空时渲染；以 flexBasis 0 + flexGrow 1 占满徽标/等待标签右侧余宽并在自身内换行，
-                    长文本不会把徽标单独挤成一行产生多余留白；极窄时仍可整体换行。 */}
-                {remainingText ? (
-                  <Text style={{ fontSize: sm, lineHeight: metaLineHeight, fontWeight: "400", color: colors.foregroundMuted, flexGrow: 1, flexBasis: 0, flexShrink: 1, minWidth: 0 }}>{`还差：${remainingText}`}</Text>
-                ) : null}
-              </View>
-            )}
           </View>
         </View>
       </Pressable>
@@ -189,8 +165,20 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
           {merged && item.detail.trim() ? (
             <Text style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{`原要求：${item.detail}`}</Text>
           ) : null}
+          {/* 派单176（R71）：批次与已并入 Rx 是有历史意义的核对信息，只放进展开详情按需查看，
+              不污染折叠列表；未设置时不渲染该行。 */}
+          {batchLabel !== null || mergedLabel !== null ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 6, rowGap: 2, marginBottom: 2 }}>
+              {batchLabel !== null ? (
+                <Text style={{ fontSize: sm, lineHeight: historyLineHeight, fontWeight: "400", color: colors.accent, flexShrink: 0 }}>{batchLabel}</Text>
+              ) : null}
+              {mergedLabel !== null ? (
+                <Text style={{ fontSize: sm, lineHeight: historyLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{mergedLabel}</Text>
+              ) : null}
+            </View>
+          ) : null}
           {/* 派单169 R66：被阻塞条目展开后逐条展示等待依据（具体代码位置/接口/同一处代码文件）；
-              旧条目或未阻塞条目不渲染任何依据行。 */}
+              旧条目或未阻塞条目不渲染任何依据行；R71 起折叠态也不再画「等待 Rx」标签。 */}
           {blockers.map(entry => (
             <Text key={entry.id} style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{`等待 ${entry.id} 的依据：${entry.evidence}`}</Text>
           ))}
