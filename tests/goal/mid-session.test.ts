@@ -286,7 +286,9 @@ test("忠实单次 open.before 生命周期：中途 start → 续跑自包含 �
   assert.equal(completed.isError, undefined);
   assert.equal(completed.structuredContent.ok, true);
   assert.equal(f.goal("a")!.status, "completed");
-  assert.equal(f.goal("a")!.loop, undefined, "关闭必须清空 loop");
+  assert.equal("loop" in f.goal("a")!, false, "关闭后新文档无旧 loop 结论");
+  assert.equal(f.goal("a")!.continuationIntent, undefined, "关闭必须清空续跑意图");
+  assert.equal(f.goal("a")!.paused, undefined, "关闭必须清空暂停事实");
   assert.equal(goalVisible(f.goal("a")), false);
   assert.equal(f.clock.pending(), 0, "关闭必须取消全部定时器");
   f.clock.advance(600_000);

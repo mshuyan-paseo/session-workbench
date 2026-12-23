@@ -19,9 +19,8 @@ export const goalStatusSchema = z.enum(["active", "completed", "cancelled", "del
 export type GoalStatus = z.output<typeof goalStatusSchema>;
 
 /**
- * 执行记录（派单 58 §3.1）：意图层（active/status/text）之外的「执行是否在进行」层。
- * 可选字段——旧文档没有 loop 也必须能解析，不升 schema version，不破坏 REQ-14 并发写保护。
- * 持久化记录只用来解释停下的原因；绿色/蓝色只能由实时快照证明（deriveGoalRuntime 铁律）。
+ * 旧版执行记录形状（仅用于读取迁移旧文档，不再属于 GoalDoc，也不再被新引擎写入）。
+ * 线上 ≤v0.2.1 把执行结论持久化在 goal.loop；派单154-B 起在唯一解析入口换算为新字段。
  */
 export const goalLoopStateSchema = z.enum(["running", "waiting", "resuming", "stalled"]);
 export type GoalLoopState = z.output<typeof goalLoopStateSchema>;
@@ -164,8 +163,6 @@ const rawGoalDocSchema = z.object({
   continuationCount: z.number().int().nonnegative(),
   lastContinuedTurnId: z.string().nullable(),
   maxContinuations: z.number().int().positive(),
-  /** 执行记录（可选，旧文档无此字段）。 */
-  loop: goalLoopSchema.optional(),
   /** 派单 143-B：用户手动暂停事实（解除只能由 resume 或用户明确要求继续的目标更新）。 */
   paused: z.boolean().optional(),
   /** 派单 143-B：宿主 agent.turn.after 报告的上一回合结果事实。 */
@@ -209,17 +206,95 @@ const rawGoalDocSchema = z.object({
   /** 修订历史（可选，保留最近 GOAL_HISTORY_LIMIT 条；旧文档无此字段）。 */
   history: z.array(goalHistoryEntrySchema).max(GOAL_HISTORY_LIMIT).optional(),
 });
-/** 旧文档只读兼容（派单150）：agent_closed/落盘 agent_error 均是旧版把宿主实时状态误当停止原因，解析时丢弃，由 lastTurn 重新判定。 */
-function normalizeLegacyGoalDoc(raw: unknown): unknown {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+const GOAL_STOP_REASONS = new Set<string>(goalStopReasonSchema.options);
+/** 旧版没有的新事实字段：任一已存在即视为新格式文档，旧 loop 只丢弃不参与换算。 */
+const NEW_GOAL_FACT_FIELDS = [
+  "paused", "lastTurn", "obstruction", "noProgressCount", "continuationIntent", "resumeRequestedAt",
+  "switchRelay", "lastSwitchId", "continuedTurnIds", "remoteWait", "waitingLocal", "awaitingAutoTurn", "autoTurn",
+] as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function legacyLoopSince(loop: Record<string, unknown>, value: Record<string, unknown>): number {
+  const since = loop.since;
+  if (typeof since === "number" && Number.isInteger(since) && since >= 0) return since;
+  const updatedAt = value.updatedAt;
+  return typeof updatedAt === "number" && Number.isInteger(updatedAt) && updatedAt >= 0 ? updatedAt : 0;
+}
+
+/**
+ * 唯一读取入口迁移（派单154-B；服务端 parseGoalDoc 与客户端 goalViewFromMetadata 共用）：
+ * - 旧版 loop 全部换算成新事实并删除 loop；不修改调用方传入的原始对象，迁移结果再次解析幂等。
+ * - 已含任一新版事实字段的文档以新字段为准，只丢掉残留 loop。
+ * - stalled：user_paused→paused:true；agent_closed/agent_error 是旧实时镜像，丢弃结论保持未知；
+ *   其余有效原因→obstruction{reason,since}，不认识的旧原因安全归为 unknown（不让整份文档失效）。
+ * - waiting/resuming→lastTurn completed；resuming 另写 legacy-resuming 确认意图；
+ *   running/resuming 且次数已用尽（且无新事实）→obstruction max_continuations，沿用旧 runtime 换算语义。
+ * - 旧顶层 obstruction.agent_closed/agent_error 同样丢弃并继续按旧 loop/其余新字段处理。
+ */
+export function normalizeLegacyGoalDoc(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
   const value = raw as Record<string, unknown>;
-  const obstruction = value.obstruction;
-  if (!obstruction || typeof obstruction !== "object" || Array.isArray(obstruction)) return raw;
-  const reason = (obstruction as Record<string, unknown>).reason;
-  if (reason !== "agent_closed" && reason !== "agent_error") return raw;
-  const copy = { ...value };
-  delete copy.obstruction;
-  return copy;
+  const changedTopObstruction = Object.prototype.hasOwnProperty.call(value, "obstruction");
+  let copy: Record<string, unknown> | null = null;
+  const writable = (): Record<string, unknown> => (copy ??= { ...value });
+  // 1) 旧顶层实时镜像：先丢弃/归一，确保它们不被误当成“已有新事实”。
+  if (changedTopObstruction && isPlainObject(value.obstruction)) {
+    const obstruction = value.obstruction;
+    const reason = obstruction.reason;
+    if (reason === "agent_closed" || reason === "agent_error") {
+      delete writable().obstruction;
+    } else if (typeof reason !== "string" || !GOAL_STOP_REASONS.has(reason)) {
+      const since = typeof obstruction.since === "number" && Number.isInteger(obstruction.since) && obstruction.since >= 0
+        ? obstruction.since
+        : legacyLoopSince({}, value);
+      writable().obstruction = { ...obstruction, reason: "unknown", since };
+    }
+  }
+  const current = copy ?? value;
+  const loop = value.loop;
+  const hasLoop = Object.prototype.hasOwnProperty.call(value, "loop");
+  // 2) 已有新版事实：以新字段为准，只移除残留 loop。
+  if (NEW_GOAL_FACT_FIELDS.some(field => Object.prototype.hasOwnProperty.call(current, field) && current[field] !== undefined)) {
+    if (hasLoop) delete writable().loop;
+    return copy ?? raw;
+  }
+  // 无 loop 可迁移时仅返回顶层旧阻碍清理后的副本（或原对象）。
+  if (!hasLoop) return copy ?? raw;
+  const out = writable();
+  delete out.loop;
+  if (!isPlainObject(loop)) return copy ?? raw;
+  const state = loop.state;
+  const since = legacyLoopSince(loop, value);
+  const lastTurnId = typeof loop.lastTurnId === "string" ? loop.lastTurnId : null;
+  if (state === "stalled") {
+    const reason = loop.reason;
+    if (reason === "user_paused") {
+      out.paused = true;
+    } else if (reason === "agent_closed" || reason === "agent_error" || reason === null || reason === undefined || reason === "") {
+      // 旧版把宿主实时 closed/error 当停止原因，或旧文档无原因：不可靠，丢弃结论保持未知。
+    } else if (typeof reason === "string" && GOAL_STOP_REASONS.has(reason)) {
+      out.obstruction = { reason, since };
+    } else {
+      // 未知/未来新增原因：安全归为 unknown，目标仍可见可恢复。
+      out.obstruction = { reason: "unknown", since };
+    }
+    return copy!;
+  }
+  const count = value.continuationCount;
+  const max = value.maxContinuations;
+  if ((state === "running" || state === "resuming") && typeof count === "number" && typeof max === "number" && count >= max) {
+    out.obstruction = { reason: "max_continuations", since };
+  }
+  if (state === "waiting" || state === "resuming") {
+    out.lastTurn = { turnId: lastTurnId, outcome: "completed", at: since };
+  }
+  if (state === "resuming") {
+    out.continuationIntent = { key: "legacy-resuming", turnId: lastTurnId, at: since, sentAt: since };
+  }
+  return copy!;
 }
 export const goalDocSchema = z.preprocess(normalizeLegacyGoalDoc, rawGoalDocSchema);
 export type GoalDoc = z.output<typeof goalDocSchema>;

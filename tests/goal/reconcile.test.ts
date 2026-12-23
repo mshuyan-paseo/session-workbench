@@ -199,9 +199,11 @@ test("reconcile 启动扫描：只有持久化事实为上一回合 completed �
   const unknown = setup();
   unknown.seed("a", { status: "idle" });
   await unknown.engine.control({ agentId: "a", action: "set", text: "无法确认目标" });
-  // 旧文档 loop.running（没有 completed 事实）或崩溃前无 lastTurn → 无法确认，不自动接力。
-  const legacy = unknown.goal("a")!;
-  legacy.loop = { state: "running", reason: null, since: BASE, attempts: 0, lastTurnId: "t1" };
+  // 原始旧文档 loop.running（没有 completed 事实）或崩溃前无 lastTurn → 入口迁移后无法确认，不自动接力。
+  const legacy = {
+    ...newGoalDoc("a", "无法确认目标", BASE),
+    loop: { state: "running", reason: null, since: BASE, attempts: 0, lastTurnId: "t1" },
+  };
   unknown.agents.get("a")!.metadata[GOAL_METADATA_KEY] = legacy;
   const tx3 = new MetadataTransactionManager(unknown.api.agents);
   const engine3 = new GoalEngine({ tx: tx3, paseo: unknown.api, clock: unknown.clock, nonce: () => `u${Math.random()}`, log: () => {} });
@@ -309,7 +311,7 @@ test("reconcile 单轨：antigravity 回合结束由引擎统一接管，无原�
 
 test("reconcile 旧文档兼容：native_loop_lost 阻碍在真实用户回合正常结束后清除并接管", async () => {
   const f = setup();
-  const legacy: GoalDoc = {
+  const legacy = {
     ...newGoalDoc("a", "历史目标", BASE),
     nativeGoalProvider: "antigravity",
     loop: { state: "stalled", reason: "native_loop_lost", since: BASE, attempts: 1, lastTurnId: null },
@@ -317,13 +319,14 @@ test("reconcile 旧文档兼容：native_loop_lost 阻碍在真实用户回合�
   f.seed("a", { provider: "antigravity", metadata: { [GOAL_METADATA_KEY]: legacy } });
   const parsed = parseGoalDoc(f.agents.get("a")!.metadata, "a")!;
   assert.equal(parsed.nativeGoalProvider, "antigravity", "旧字段无损解析");
-  assert.equal(parsed.loop!.reason, "native_loop_lost");
+  assert.deepEqual(parsed.obstruction, { reason: "native_loop_lost", since: BASE });
+  assert.equal("loop" in parsed, false, "旧 loop 已在唯一读取入口迁移");
   await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 1, "真实用户回合正常结束清除受阻后接管");
   assert.ok(f.sends[0]!.text.includes("历史目标"));
   assert.equal(f.goal("a")!.nativeGoalProvider, null, "新写入统一 null");
-  assert.equal(f.goal("a")!.loop, undefined);
+  assert.equal("loop" in f.goal("a")!, false);
 });
 
 test("reconcile sendGoal 失败：转受阻 send_failed，零次数消耗、零重试；清除故障也不自动重发", async () => {

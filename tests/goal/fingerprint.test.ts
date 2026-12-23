@@ -194,7 +194,7 @@ test("指纹严格区分 undefined 与 0：waitingOn 缺失→0 同样触发 rec
   f.seed("a", { status: "idle", backgroundWork: { count: 0 } });
   await f.engine.control({ agentId: "a", action: "set", text: "字段缺失目标" });
   const doc = f.goal("a")!;
-  doc.loop = { state: "waiting", reason: null, since: BASE, attempts: 0, lastTurnId: null };
+  doc.lastTurn = { turnId: "t-waiting", outcome: "completed", at: BASE };
   f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = doc;
   await f.engine.startObservation();
   f.emitUpdate("a");

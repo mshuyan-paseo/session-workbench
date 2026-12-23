@@ -1,7 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-23`（派单 145：手动停止由真实用户下一条消息解除并同步提示文案；切号事实改用守卫持久编号 `lastSwitch`/目标 `lastSwitchId`，删除内存 `switching→idle` 判定；接入共享脱敏模块并关闭 SW-Z2-01 与日志门禁 3 个声明项）
+- 最后更新：`2026-12-23`（派单 154-B：旧线上 `goal.loop` 全部状态/原因在唯一解析入口 `normalizeLegacyGoalDoc` 迁移为新事实并删除 loop，删除 runtime/engine 分散兼容分支；旧 paused/stopped 经消息、切模型/Provider/切号不丢事实、不误续跑）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -26,7 +26,7 @@
   - `tests/goal/engine.test.ts` :: `complete/cancel 关闭目标并隐藏胶囊`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalEditScreen`
-  - `tests/goal/engine.test.ts` :: `delete 退出指令发送失败：目标已删除且 loop 清空，统一脱敏报错，后续无续跑（R2-G5-04）`
+  - `tests/goal/engine.test.ts` :: `delete 退出指令发送失败：目标已删除且执行态清空，统一脱敏报错，后续无续跑（R2-G5-04）`
   - `tests/goal/pause.test.ts` :: `pause 写 user_paused 并取消全部待发续跑定时器；无生效目标拒绝`
   - `tests/goal/pause.test.ts` :: `pause 运行中发暂停通知（goal-pause 唯一 messageId）；空闲不发`
   - `tests/goal/pause.test.ts` :: `pause 通知发送失败：目标已暂停，统一脱敏报错`
@@ -69,6 +69,8 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `SW-03: 已关闭文档（active:false, status:deleted, continuationCount:30）下 goalViewFromMetadata 返回 null，GoalEditScreen 走 set，GoalPanel 渲染 R2-G5-04 错误关闭态`
 
 ### REQ-02：切换 Provider、模型或切号重启后目标模式持续执行
+
+> **2026-12-23 派单 154-B 旧文档入口迁移（优先于下方各注中关于旧 `loop` 只读换算/写入的描述）**：线上 ≤v0.2.1 把执行结论写在 `loop`，新版不再写该字段。① **唯一解析入口**：`shared/goal/contracts.ts normalizeLegacyGoalDoc`（`goalDocSchema` preprocess，服务端/客户端共用）在读取时一次性迁移旧字段并从结果删除 `loop`；`runtime.ts` 与 `engine.ts` 不再保留分散的旧 loop 兼容分支或写入 `loop:undefined`。② **换算表**：`stalled+user_paused`→`paused:true`；`stalled+user_stopped|max_continuations|turn_failed|quota_wait|send_failed|relay_missed|native_loop_lost|unknown` 等有效原因→`obstruction{reason,since}`；`stalled+agent_closed|agent_error`（旧版误把宿主实时状态当结论）丢弃结论且不得使文档整体解析失败，无可靠上一回合事实保持未知不自动续跑；不认识的旧原因安全归为 `unknown` 阻碍（空/缺失原因不造阻碍），未知/畸形 loop 状态只丢 loop，正文/历史/计数等全部保留。`waiting/resuming` 换算 `lastTurn{outcome:"completed",at:loop.since}`，`resuming` 另写 `continuationIntent{key:"legacy-resuming",...}` 确认窗口；`running/resuming` 且 `continuationCount>=maxContinuations`（无新 lastTurn 事实）换算 `obstruction max_continuations`，与旧 runtime 语义一致。③ **优先与幂等**：文档已有任一新版事实字段（paused/lastTurn/obstruction/continuationIntent/switchRelay 等）时以新字段为准，只丢残留 loop；不修改调用方原始对象，对迁移结果再次解析完全相等。④ **写入行为**：旧 paused 后真实用户普通消息、切模型/Provider/切号落定均不得解除暂停或续跑（只保留 `paused:true`，普通回合完成不耗次），只有显式 `resume`（或真实用户回合中 AI 明确要求继续的 `session_goal_update`）才解除；旧 `user_stopped` 单纯切模型/Provider/切号零接力并保留阻碍，真实用户下一条消息开始新一轮时按 145 口径解除，该轮正常结束后续跑。⑤ **测试样例**：`tests/goal/fixtures/legacy-goal-docs.json` 由 `git archive origin/main(24fc9b8)` 线上旧 `GoalEngine.control/writeLoop` 真实落盘生成（running/waiting/resuming + stalled 旧枚举 11 原因与 null），并收录 fix-154 两次真实隔离宿主 online-sw 原始文档快照；禁止用手写猜形状替代。
 > **2026-12-23 派单 145 改定（设计四点五节第 8、9 条，优先于下方 143-B/R56 旧注中冲突内容）**：
 > ① **手动停止的解除**：`onTurnAfter` 不再对真实用户回合跳过 `user_stopped`。真实用户消息开始新一轮时（`onTurnBefore` 判定入站为真实 `user_message` 且非等待中的自动回合）立即清除 `user_stopped`；该轮 `completed` 清零计数并清除受阻/无进展/上限后空闲续跑一条（含目标全文），`failed` 转受阻零续跑，再次 `canceled` 重新记 `user_stopped`；手动暂停仍只由用户点「继续」/显式继续解除。自主续跑、子会话通知/其他会话消息/定时任务/无入站消息的回合都不算用户操作，不清除 `user_stopped`。提示文案 `GOAL_STOP_REASON_HINT.user_stopped` 同步改为「直接发消息即可恢复：该轮正常结束后目标继续推进；也可以点「继续」立即恢复。」切换 Provider 后宿主带交接内容（handoff attachment + provider_switch 标记）的首条消息须由真实 0.22.2 宿主确认仍被识别为真实用户消息。真实宿主联调补充：`turn.before` 钩子可能早于实时快照切到 running，真实用户回合开始时除清 `user_stopped` 外同时清空上一回合的旧 `lastTurn`，避免同次 reconcile 再据旧 `canceled/failed` 把刚解除的停止原因写回（回归 `派单145-A7`）。
 > ② **切号事实持久编号**：`switch-guard.json` 新增可选 `lastSwitch:{id:string,at:number}`（账号插件仅在确实换到另一账号且事务成功时更新，跨重启保留，不含账号信息）。`SwitchGuard.lastSwitch(provider, agentId)` 只读该持久编号（缺失/非法/非 antigravity 为 null；不因心跳陈旧/PID 退出丢失）。目标文档新增可选 `lastSwitchId`：编号变化且守卫空闲记一次真实切号（清故障类受阻、授予本次接力一次），守卫忙期间零发送且不更新基线；删除内存 `settledSwitch`/`guardLastStatus` 判定，不留两套。**派单146-S S-1 改定**：首次见到编号且目标尚无 `lastSwitchId` 不再一律只记基线——`lastSwitch.at` 不早于目标最近一次回合结果/受阻时间（`lastTurn.at` 与 `obstruction.since` 取较晚者；`lastTurn.at` 是回合结束时间）说明切号发生在其后，首次即按真实切号处理（写编号并 `applySwitchFact`，可清故障受阻并接力一次）；`lastSwitch.at` 早于它，或 `lastTurn`/阻碍两者都没有，才是升级前/守卫重建前的历史编号，只记基线不接力不清受阻。手动暂停/手动停止/上限/无进展等终态仍只记已处理编号不解除、不接力不计数。旧版账号插件无该字段时仅 `switching→idle` 不算切号，不接力，未确认的切换中断还原为真实上一回合结果（受阻/已停等用户）。规则7 仍成立：`quota_wait` 直接恢复 idle 且编号不变不算切换。
@@ -123,6 +125,13 @@
   - `tests/goal/r147-bootstrap-observer.test.ts` :: `147-S/B1-S5 自举在途时 dispose：同步取消定时器、abort 连接、在途 settle 后零句柄零尝试`
   - `tests/goal/state-machine.test.ts` :: `派单145-A7 真实宿主时序回归：turn.before 时实时快照尚未变 running，不据旧 lastTurn=canceled 重新落盘 user_stopped；完成后照常续跑`
   - `tests/goal/r37-switch-guard.test.ts` :: `派单145-B1: lastSwitch 可选持久编号——缺省/旧写入器返回 null，合法对象原样读取，非法形状 fail-open，非 antigravity 不读`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 夹具来源：来自线上旧版 24fc9b8 的真实写入输出，覆盖旧版全部 loop 状态与旧原因`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 唯一入口迁移：全部旧版状态×原因换算为新字段、去掉 loop、保留正文/历史且幂等`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 线上旧版 agent_closed/agent_error 不再消失：未知可见、正文历史完整、更新后无 loop`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 旧 paused：真实用户消息与切模型都不续跑不解除，仅显式继续才发送`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 旧 user_stopped：单纯切模型保持已停零接力；真实用户消息开始解除，正常完成后续跑`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 旧 running 次数用尽/旧 waiting/旧 resuming 引擎启动语义保持`
+  - `tests/goal/legacy-goal-migration.test.ts` :: `154-B 已有新字段时以新字段为准，仅丢弃 loop；未知原因/状态不使文档消失`
 
 ### REQ-03：续跑不误催、不盲续、有上限
 > **2026-12-23 派单 145 改定（设计四点五.8、§五.2）**：手动停止（`user_stopped`）改由真实用户的下一条消息解除——该消息开始新一轮时即清除，正常结束按正常流程续跑一次，失败转受阻零续跑，再次中止重新记为已停；手动暂停仍只由「继续」/显式要求继续解除。非真实用户回合（自主续跑、子会话通知、其他会话消息、定时任务、无入站消息）不清除 `user_stopped` 也不清零计数。下方 143-B 注中“真实用户回合正常结束不解除被中止”的旧表述被本条取代。
@@ -420,8 +429,8 @@
   - `tests/goal/runtime.test.ts` :: `decide 旧文档兼容：loop.state 换算为事实、不再写回结论，旧 waiting 正常续跑、旧 running 空闲不猜`
   - `tests/goal/runtime.test.ts` :: `decide 10 续跑：仅上一回合 completed 且以上都不命中才 action=continue`
   - `tests/goal/runtime.test.ts` :: `decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原因，等用户`
-  - `tests/goal/single-track.test.ts` :: `closeGoal 复位：delete/complete/cancel 均将 loop 清为 undefined`
-  - `tests/goal/single-track.test.ts` :: `closeGoal 复位：/goal clear 同样将 loop 清为 undefined`
+  - `tests/goal/single-track.test.ts` :: `closeGoal 复位：delete/complete/cancel 均清除暂停/阻碍/续跑意图且结果与落盘均无 loop`
+  - `tests/goal/single-track.test.ts` :: `closeGoal 复位：/goal clear 同样将旧 loop 迁移清除且新落盘无 loop`
   - `tests/goal/single-track.test.ts` :: `resume 拒绝：已删除/已完成/已取消目标不得复活`
   - `tests/goal/single-track.test.ts` :: `resume 拒绝：无目标文档同样报错`
   - `tests/goal/reconcile.test.ts` :: `reconcile sendGoal 失败：转受阻 send_failed，零次数消耗、零重试；清除故障也不自动重发`
@@ -751,6 +760,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-23`（派单 154-B，基线 dev `a1dbfe8` / v0.2.1，仅推 dev 不发版不改版本号）：**旧线上目标文档唯一入口迁移，根治升级丢暂停/停止与误续跑**。红基线 `fix-154/evidence-b/legacy-migration-red.log`（新回归 7 条中 6 红：整份 agent_closed 解析 NULL、旧 paused 普通消息/切模型被抹掉并真发 goal-continue/goal-relay、旧 user_stopped 切模型误接力、新字段优先/未知原因等）→ 修复后 `legacy-migration-green1.log` 7/7 绿。`shared/goal/contracts.ts`：新增 `normalizeLegacyGoalDoc`，`goalDocSchema` preprocess 把旧 `loop` 换算为 paused/obstruction/lastTurn/continuationIntent 并删除 loop，新字段优先、未知原因安全归 unknown、结果幂等且不改原对象；`rawGoalDocSchema`/`GoalDoc` 移除 loop、新写入不再保存旧结论。`shared/goal/runtime.ts`：`obstructionOf/pausedOf/lastTurnOf/decide` 删除全部旧 loop 兼容分支，只消费迁移后的新事实。`server/goal/engine.ts`：删除 `onTurnBefore/onTurnAfter/applySwitchFact` 等全部 `loop:undefined` 写入与 `hadStop` 旧 loop 分支，行为由入口迁移统一承载。`tests/goal/fixtures/legacy-goal-docs.json` 由线上旧版 `24fc9b8` 真实 `GoalEngine.control/writeLoop` 生成 15 份（各状态×旧原因含 null）并收录真实宿主 online-sw 快照 8 份；新增 `tests/goal/legacy-goal-migration.test.ts` 7 条锁定全部换算/幂等/新字段优先/未知安全/旧 paused 普通消息与切模型零发送仅 resume 解除/旧 stopped 切模型零接力且真实用户消息恢复/旧 running 次数用尽·waiting·resuming 语义/agent_closed 正文与历史更新后完整。既有 runtime/reconcile/pause-race/remote-wait/single-track/engine/pause/r37/UI 结构测试按新契约改为经入口迁移或直接使用新事实，不削弱断言。定向 `node --experimental-strip-types --test tests/goal/*.test.ts` 271/271、`npm run typecheck`、goal UI structure 36/36 通过；真实隔离宿主升级复测与报告见 `artifacts/self-check-133/fix-154/report-154-b.md`（不入 Git）。
 
 - `2026-12-23`（派单 143-B，基线 dev `73e26dd`，依据 `artifacts/self-check-133/design-goal-state-machine.md` 主控定稿与 `dispatch-143-b.md` §五；仅推 dev 不发版不改版本号）：**目标模式状态机重写（R52 + R55）**——`shared/goal/runtime.ts` 用纯函数 `decide(facts, now)` 取代 `deriveGoalRuntime`，11 级顺序现算隐藏/已暂停/未知/等待你确认/运行中/对话中未运行·原因/等待子任务(主机离线注明)/受阻/已停/续跑/未知，引擎与胶囊/面板共用；`shared/goal/contracts.ts` 只增可选事实字段（paused/lastTurn/obstruction/noProgressCount/continuationIntent/continuedTurnIds/resumeRequestedAt/remoteWait/waitingLocal/awaitingAutoTurn/autoTurn），旧文档 version 1 无损读取、旧 loop.state 只读换算不再写回；`server/goal/engine.ts` 清理有界重试/失败退避/额度恢复自动续跑/异常自动接力/loop 结论写入，任何失败零续跑零重试零耗次停在受阻显示真实原因，仅 decide 的 resuming+continue 能发送一次续跑（发送前重取实时事实、发送前写 turnId 幂等键与意图、失败不耗次转受阻、确认超时只转受阻不重发）；连续无进展 3 次转已停；`session_goal_update` 在真实用户回合中清除停止原因与计数并返回 restored，自主续跑更新不清零；R52 远端等待改事实记录（hosts/offline/unconfirmed/childrenUnknown/stableUntil），断线/探针失败/主机持续离线一律继续等待、无到期续跑，主机恢复且稳定后探针确认无运行子会话才按三条件判定。测试：新增 `tests/goal/state-machine.test.ts`（错误分类七例、恢复、自主更新、防空转、幂等重启、固定种子随机事件序列约束）、重写 `runtime.test.ts`（decide 表驱动覆盖 11 行与相邻优先级、旧文档兼容）与 `remote-wait.test.ts`（断线 13s/稳定期/闪断/离线 1 小时/探针失败/多主机/重启）；旧 engine/reconcile/pause/pause-race/r37/offline/UI 结构断言按新契约改写（未删除用例、未削弱断言），新增 `r37-engine-state.test.ts` 承接 B 组。证据 `artifacts/self-check-133/fix-143b/`。
 

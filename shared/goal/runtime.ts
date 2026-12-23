@@ -124,37 +124,19 @@ function pendingPermissionsCount(live: GoalLiveSnapshot): number {
   return 0;
 }
 
-/** 旧文档 loop.state 只读兼容：换算为暂停/阻碍事实，不再作为结论信任。 */
+/** 阻碍事实只读已迁移的新字段；旧 loop 的换算已统一收敛到 contracts.ts normalizeLegacyGoalDoc。 */
 function obstructionOf(doc: GoalDoc): GoalObstruction | null {
-  // 派单150：旧版落盘的实时状态镜像不作为事实；agent_error 由 lastTurn 重判，agent_closed 视为不存在。
-  if (doc.obstruction) {
-    const legacyReason = (doc.obstruction.reason as string);
-    if (legacyReason !== "agent_closed" && legacyReason !== "agent_error") return doc.obstruction;
-  }
-  const loop = doc.loop;
-  if (loop?.state === "stalled" && loop.reason && loop.reason !== "user_paused") {
-    return { reason: loop.reason, since: loop.since };
-  }
-  // 旧版 bug 现场：续跑次数已用尽但 loop 仍是 running 且无新的上一回合事实 → 换算为已停·达到上限。
-  if (!doc.lastTurn && loop && (loop.state === "running" || loop.state === "resuming") && doc.continuationCount >= doc.maxContinuations) {
-    return { reason: "max_continuations", since: loop.since };
-  }
-  return null;
+  return doc.obstruction ?? null;
 }
 
 function pausedOf(doc: GoalDoc): boolean {
-  if (doc.paused === true) return true;
-  return doc.loop?.state === "stalled" && doc.loop.reason === "user_paused";
+  return doc.paused === true;
 }
 
-/** 旧文档 loop.state 只读兼容：waiting/resuming 代表上一回合正常结束（由引擎旧版写入的结论换算为事实）。 */
+/** 上一回合事实：只认新字段；interruptedBySwitch 的中断回合不作为可续跑结果。 */
 function lastTurnOf(doc: GoalDoc): GoalLastTurn | undefined {
-  if (doc.lastTurn) return doc.lastTurn.interruptedBySwitch === true ? undefined : doc.lastTurn;
-  const loop = doc.loop;
-  if (loop && (loop.state === "waiting" || loop.state === "resuming")) {
-    return { turnId: loop.lastTurnId ?? null, outcome: "completed", at: loop.since };
-  }
-  return undefined;
+  if (!doc.lastTurn) return undefined;
+  return doc.lastTurn.interruptedBySwitch === true ? undefined : doc.lastTurn;
 }
 
 function remoteNoteOf(doc: GoalDoc): string | null {
@@ -225,7 +207,7 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
   }
 
-  // 8 受阻 / 9 已停：只据落盘事实（旧 agent_error 已在上游按 lastTurn 重判）。
+  // 8 受阻 / 9 已停：只据落盘事实（旧 loop 已由入口迁移；旧 agent_error/agent_closed 不会落为新阻碍）。
   // error 无切换资格且未点继续时，仅现场推导受阻文案，绝不落盘成 obstacle。
   if (!obstruction && live.status === "error" && !errorQualified) {
     const turn = lastTurnOf(doc);
@@ -250,10 +232,7 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
 
   // 10 续跑 / 11 未知：上一回合结果以宿主 agent.turn.after 为准，不靠 idle 推断。
   // 已发出续跑意图（含发送结果待落定/确认窗口）：只等回合开始，不重复发送。
-  const intent = doc.continuationIntent
-    ?? (!doc.lastTurn && doc.loop?.state === "resuming"
-      ? { key: "legacy-resuming", turnId: doc.loop.lastTurnId, at: doc.loop.since, sentAt: doc.loop.since }
-      : undefined);
+  const intent = doc.continuationIntent;
   if (intent) {
     if (intent.sentAt === undefined) {
       return base({ state: "blocked", reason: "send_failed", text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL.send_failed}` });

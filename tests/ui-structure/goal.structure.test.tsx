@@ -25,7 +25,7 @@ import contribute from "../../index.client";
 import { GoalEditScreen, GoalPanel } from "../../client/goal/goal-panel";
 import { createGoalLiveStore } from "../../client/goal/live-runtime";
 import { goalPillLabel, goalViewFromMetadata } from "../../client/goal/goal-view";
-import { GOAL_METADATA_KEY, goalControlRpc, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts";
+import { GOAL_METADATA_KEY, goalControlRpc, goalDocSchema, newGoalDoc, type GoalDoc, type GoalLoop } from "../../shared/goal/contracts";
 import { goalControlInputSchema } from "../../shared/goal/contracts";
 import { GOAL_STOP_REASON_LABEL } from "../../shared/goal/runtime";
 
@@ -47,6 +47,8 @@ const goalDoc = (patch: Partial<GoalDoc> = {}): GoalDoc => ({
   lastActiveModel: "qwen4-max",
   ...patch,
 });
+/** 旧线上 loop 形状经唯一入口 goalDocSchema 迁移后的新文档（UI 只消费迁移结果） */
+const legacyGoalDoc = (legacyLoop: GoalLoop, patch: Partial<GoalDoc> = {}): GoalDoc => goalDocSchema.parse({ ...goalDoc(patch), loop: legacyLoop });
 
 beforeEach(() => {
   resetHarness();
@@ -458,7 +460,7 @@ test("GoalPill 胶囊文案随实时执行状态变化（派单 143-B）：运�
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   expect((await pillNode(Component, pillProps())).label).toContain("状态未知");
   // 旧文档 loop.resuming 只读换算为已发出续跑意图：确认窗口内即将继续。
-  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } }));
+  setGoalSnapshot("agent-a", legacyGoalDoc({ state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   expect((await pillNode(Component, pillProps())).label).toContain("即将继续");
 });
@@ -467,7 +469,7 @@ test("GoalPanel 已停/受阻：展示真实原因与恢复提示 + 继续按钮
   setGoalSnapshot("agent-a", goalDoc({ obstruction: { reason: "user_stopped", since: 1 } }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
-    if (input?.action === "resume") return { goal: goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } }) };
+    if (input?.action === "resume") return { goal: legacyGoalDoc({ state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null }) };
     return { goal: null };
   };
   const renderer = await renderStructure(h(GoalPanel, panelProps()));
@@ -531,7 +533,7 @@ test("返工1 §1（143-B 改口径）：旧 loop.resuming 换算的续跑确认
   try {
     const Component = pillComponent("session-goal");
     const since = Date.now();
-    setGoalSnapshot("agent-a", goalDoc({ loop: { state: "resuming", reason: null, since, attempts: 0, lastTurnId: null } }));
+    setGoalSnapshot("agent-a", legacyGoalDoc({ state: "resuming", reason: null, since, attempts: 0, lastTurnId: null }));
     harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
     const renderer = await renderStructure(h(Component, pillProps()));
     const label = () => renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props.label;
@@ -798,12 +800,12 @@ test("派单74：running 显示暂停并调用 pause；paused/stalled 显示继�
   setGoalSnapshot("agent-a", goalDoc()); // harness 快照 status=running
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
     if (input?.action === "pause") {
-      const next = goalDoc({ loop: { state: "stalled", reason: "user_paused", since: Date.now(), attempts: 0, lastTurnId: null } });
+      const next = legacyGoalDoc({ state: "stalled", reason: "user_paused", since: Date.now(), attempts: 0, lastTurnId: null });
       setGoalSnapshot("agent-a", next);
       return { goal: next };
     }
     if (input?.action === "resume") {
-      const next = goalDoc({ loop: { state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null } });
+      const next = legacyGoalDoc({ state: "resuming", reason: null, since: Date.now(), attempts: 0, lastTurnId: null });
       setGoalSnapshot("agent-a", next);
       return { goal: next };
     }
@@ -828,7 +830,7 @@ test("派单74：running 显示暂停并调用 pause；paused/stalled 显示继�
   await unmountStructure(renderer);
 
   // stalled（user_stopped，idle）→ 同样显示「继续」而非「暂停」。
-  setGoalSnapshot("agent-a", goalDoc({ loop: { state: "stalled", reason: "user_stopped", since: 1, attempts: 0, lastTurnId: null } }));
+  setGoalSnapshot("agent-a", legacyGoalDoc({ state: "stalled", reason: "user_stopped", since: 1, attempts: 0, lastTurnId: null }));
   harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle" };
   const stalled = await renderStructure(h(GoalPanel, panelProps()));
   // 只数宿主 Pressable 节点（复合组件 ActionButton 也携带同名 prop，避免重复计数）。
@@ -917,17 +919,17 @@ test("派单106-A：查看/确认清除双态三段骨架——Markdown 在 Scro
 });
 
 test("派单74：goalPillLabel paused 态含已暂停（即使实时 running）", async () => {
-  const pausedLoop = { state: "stalled" as const, reason: "user_paused" as const, since: Date.now(), attempts: 0, lastTurnId: null };
+  const pausedLoop: GoalLoop = { state: "stalled", reason: "user_paused", since: Date.now(), attempts: 0, lastTurnId: null };
   const runtime = { state: "paused" as const, reason: "user_paused" as const, recheckAt: null, note: null, action: "none" as const, cause: null, text: "已暂停" };
-  expect(goalPillLabel(goalDoc({ loop: pausedLoop }), runtime)).toContain("已暂停");
-  expect(goalPillLabel(goalDoc({ loop: pausedLoop }), runtime).startsWith("目标 · ")).toBe(true);
+  expect(goalPillLabel(legacyGoalDoc(pausedLoop), runtime)).toContain("已暂停");
+  expect(goalPillLabel(legacyGoalDoc(pausedLoop), runtime).startsWith("目标 · ")).toBe(true);
   // AI 来源 + 暂停。
-  const aiLabel = goalPillLabel(goalDoc({ origin: "ai", loop: pausedLoop }), runtime);
+  const aiLabel = goalPillLabel(legacyGoalDoc(pausedLoop, { origin: "ai" }), runtime);
   expect(aiLabel).toContain("AI 根据你的消息启动");
   expect(aiLabel).toContain("已暂停");
   // 真实渲染：实时 running + user_paused → 胶囊已暂停（deriveGoalRuntime 最先判断）。
   const Component = pillComponent("session-goal");
-  setGoalSnapshot("agent-a", goalDoc({ loop: pausedLoop })); // harness 快照 status=running
+  setGoalSnapshot("agent-a", legacyGoalDoc(pausedLoop)); // harness 快照 status=running
   const pill = await pillNode(Component, pillProps());
   expect(pill.label).toContain("已暂停");
 });
@@ -1026,7 +1028,6 @@ test("SW-03: 已关闭文档（active:false, status:deleted, continuationCount:3
     status: "deleted",
     continuationCount: 30,
     origin: "ai",
-    loop: undefined,
     history: [{ text: "旧正文", changeNote: "旧说明", source: "ai", at: 1 }],
   });
   expect(goalViewFromMetadata({ [GOAL_METADATA_KEY]: closedDoc }, "agent-a")).toBeNull();
@@ -1057,7 +1058,7 @@ test("SW-03: 已关闭文档（active:false, status:deleted, continuationCount:3
   let closed = 0;
   harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
     if (input?.action === "delete") {
-      setGoalSnapshot("agent-a", goalDoc({ active: false, status: "deleted", loop: undefined }));
+      setGoalSnapshot("agent-a", goalDoc({ active: false, status: "deleted" }));
       throw new Error("目标已删除，但退出指令发送失败：宿主暂时不可用 token=abcdefghijklmnop");
     }
     return { goal: null };

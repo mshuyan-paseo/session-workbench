@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as EngineModule from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY } from "../../shared/goal/contracts.ts";
@@ -21,6 +24,7 @@ const QUERY_TIMEOUT_MS: number = (EngineModule as any).GOAL_REMOTE_QUERY_TIMEOUT
 const BASE = Date.parse("2026-01-01T00:00:00.000Z");
 const ONE_HOUR = 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
+const legacyFixture = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures/legacy-goal-docs.json"), "utf8"));
 
 function createClock() {
   let current = BASE;
@@ -735,18 +739,20 @@ test("R52 探针持续失败 1 小时：如实显示子会话状态未知且不�
 
 test("R52 兼容：旧 waiting 文档（无新事实字段、无 remoteWait）只读换算为上一回合正常结束，仍按新契约续跑一次", async () => {
   const f = setup();
-  await f.engine.control({ agentId: "p", action: "set", text: "旧文档目标" });
-  const old = f.goal();
-  assert.equal(old.version, 1);
-  f.agent().metadata[GOAL_METADATA_KEY] = {
-    ...old,
-    loop: { state: "waiting", reason: null, since: f.clock.now(), attempts: 0, lastTurnId: "old-t1" },
+  const sample = legacyFixture.generated.find((entry: any) => entry.id === "waiting/null").doc;
+  // 线上旧版真实写出的 waiting 文档：仅换成本测试隔离 agentId/当前时钟，不手写猜测字段。
+  const oldRaw = {
+    ...sample,
+    agentId: "p",
+    loop: { ...sample.loop, since: f.clock.now(), lastTurnId: "old-t1" },
   };
+  f.agent().metadata[GOAL_METADATA_KEY] = oldRaw;
   f.emitUpdate();
   await travel(f.clock, 200);
   await flush(60);
   assert.equal(f.sends.length, 1, "旧 waiting 文档换算 completed 后按新契约续跑一次");
   assert.equal(f.hosts.listCalls(), 0);
   assert.equal(f.goal().version, 1);
-  assert.equal(f.goal().loop, undefined, "新写入不再保留旧结论 loop");
+  assert.equal("loop" in f.goal(), false, "入口迁移后新写入不再保留旧结论 loop");
+  assert.equal(f.goal().lastTurn?.outcome, "completed", "旧 waiting 已换算成新 lastTurn 事实");
 });

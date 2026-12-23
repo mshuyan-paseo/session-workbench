@@ -171,7 +171,7 @@ test("pause 写 user_paused 并取消全部待发续跑定时器；无生效目�
   assert.equal(paused.goal!.active, true, "暂停不关闭目标");
   assert.equal(paused.goal!.status, "active");
   assert.equal(paused.goal!.paused, true, "暂停写为意图事实 paused=true（不再写 loop 结论）");
-  assert.equal(paused.goal!.loop, undefined);
+  assert.equal("loop" in paused.goal!, false);
   assert.equal(paused.goal!.continuationIntent, undefined);
   assert.equal(f.clock.pending(), 0, "暂停立即取消全部定时器");
   f.clock.advance(600_000);
@@ -276,7 +276,7 @@ test("暂停期间 open.before（切 Provider 或重开）不写 resuming、不�
   const switched = f.engine.onOpenBefore(f.openRequest("a", "claude"))!;
   await flush();
   assert.equal(f.goal("a")!.paused, true, "不写 loop 结论，暂停意图保持");
-  assert.equal(f.goal("a")!.loop, undefined);
+  assert.equal("loop" in f.goal("a")!, false);
   assert.equal(f.sends.length, 0, "暂停切换不立即发送");
   assert.equal(switched.tools.length, 4, "仍注入 4 工具以便点「继续」后立即可用");
   f.clock.advance(1500);
@@ -348,7 +348,9 @@ test("complete 运行中发结束通知（goal-complete-exit）；空闲不发",
   const completed = await f.engine.control({ agentId: "a", action: "complete" });
   assert.equal(completed.goal!.status, "completed");
   assert.equal(completed.goal!.active, false);
-  assert.equal(completed.goal!.loop, undefined, "关闭即清空 loop");
+  assert.equal("loop" in completed.goal!, false, "关闭后新文档无旧 loop 结论");
+  assert.equal(completed.goal!.paused, undefined, "关闭清空暂停事实");
+  assert.equal(completed.goal!.obstruction, undefined, "关闭清空阻碍事实");
   assert.equal(f.sends.length, 1, "运行中同步发结束通知");
   assert.match(f.sends[0]!.messageId, /^session-workbench:goal-complete-exit:a:1:n\d+$/);
   assert.equal(f.sends[0]!.activeTurnBehavior, "steer");
@@ -370,7 +372,7 @@ test("complete 结束通知发送失败：目标已标记完成，统一脱敏�
   f.sendFailures.set("a", new Error("宿主暂时不可用 token=abcdefghijklmnop"));
   await assert.rejects(f.engine.control({ agentId: "a", action: "complete" }), /目标已标记完成，但结束通知发送失败/);
   assert.equal(f.goal("a")!.status, "completed", "目标本体已标记完成");
-  assert.equal(f.goal("a")!.loop, undefined);
+  assert.equal("loop" in f.goal("a")!, false);
   try {
     await f.engine.control({ agentId: "a", action: "complete" });
     assert.fail("应当抛出脱敏错误");

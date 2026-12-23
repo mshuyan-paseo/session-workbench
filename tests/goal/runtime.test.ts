@@ -10,7 +10,7 @@ import {
   goalDecisionHint,
   type GoalLiveSnapshot,
 } from "../../shared/goal/runtime.ts";
-import { newGoalDoc, type GoalDoc, type GoalLastTurn, type GoalLoop, type GoalObstruction } from "../../shared/goal/contracts.ts";
+import { goalDocSchema, newGoalDoc, type GoalDoc, type GoalLastTurn, type GoalLoop, type GoalObstruction } from "../../shared/goal/contracts.ts";
 
 /**
  * 派单 143-B（目标模式状态机）：decide(facts, now) 表驱动测试。
@@ -25,6 +25,8 @@ const loop = (patch: Partial<GoalLoop> = {}): GoalLoop => ({
 const live = (patch: Partial<GoalLiveSnapshot> = {}): GoalLiveSnapshot => ({ status: "idle", ...patch });
 const completed = (turnId: string | null = "t1"): GoalLastTurn => ({ turnId, outcome: "completed", at: NOW - 500 });
 const d = (docArg: GoalDoc | null, liveArg: GoalLiveSnapshot | null, windowMs?: number) => decide({ doc: docArg, live: liveArg }, NOW, windowMs);
+/** 旧版原始文档（只有 loop、没有新字段）经唯一入口 goalDocSchema 迁移后再交给 decide。 */
+const legacy = (legacyLoop: GoalLoop, patch: Partial<GoalDoc> = {}): GoalDoc => goalDocSchema.parse({ ...newGoalDoc("a", "目标", NOW - 10_000), ...patch, loop: legacyLoop });
 
 // ---- 第 1 行：隐藏 ----
 test("decide 1 隐藏：无目标/已删除/已取消/已完成/已归档都隐藏", () => {
@@ -47,12 +49,12 @@ test("decide 2 已暂停：paused 事实最先命中，即使实时 running/有�
     assert.equal(r.action, "none");
   }
   // 旧文档 loop.state stalled/user_paused 只读换算为暂停事实。
-  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "user_paused" }) }), live({ status: "running" })).state, "paused");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "user_paused" })), live({ status: "running" })).state, "paused");
 });
 
 // ---- 第 3 行：未知（拿不到实时快照） ----
 test("decide 3 未知：拿不到实时快照或快照尚不可用 → 状态未知，不沿用旧状态", () => {
-  for (const value of [doc({ loop: loop({ state: "running" }) }), doc({ lastTurn: completed() })]) {
+  for (const value of [legacy(loop({ state: "running" })), doc({ lastTurn: completed() })]) {
     const r = d(value, null);
     assert.equal(r.state, "unknown");
     assert.equal(r.cause, "live_missing");
@@ -87,7 +89,7 @@ test("decide 5 运行中：只有实时在跑/有排队回合且无未解除停�
   }
   // 旧文档无 loop/loop running 且次数未用尽：实时 running 仍如实显示运行中。
   assert.equal(d(doc(), live({ status: "running" })).state, "running");
-  assert.equal(d(doc({ loop: loop({ state: "running" }) }), live({ status: "running" })).state, "running");
+  assert.equal(d(legacy(loop({ state: "running" })), live({ status: "running" })).state, "running");
 });
 
 // ---- 第 6 行：对话中 ----
@@ -218,7 +220,7 @@ test("decide 10 续跑：仅上一回合 completed 且以上都不命中才 acti
 
 // ---- 第 11 行：未知（上一回合结果无法确认） ----
 test("decide 11 未知：没有可确认的上一回合结果（旧 loop running / idle 推断不算正常结束）", () => {
-  for (const value of [doc(), doc({ lastTurn: { turnId: "t1", outcome: "unknown", at: NOW } }), doc({ loop: loop({ state: "running" }) })]) {
+  for (const value of [doc(), doc({ lastTurn: { turnId: "t1", outcome: "unknown", at: NOW } }), legacy(loop({ state: "running" }))]) {
     const r = d(value, live());
     assert.equal(r.state, "unknown");
     assert.equal(r.cause, "turn_unknown");
@@ -249,30 +251,34 @@ test("decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对�
   assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
 });
 
-// ---- 旧文档 loop.state 只读换算 ----
+// ---- 旧文档 loop.state 经入口迁移为新字段后再判定 ----
 test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论，旧 waiting 正常续跑、旧 running 空闲不猜", () => {
   // 旧 stalled 原因无损换算为阻碍/已停。
-  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "turn_failed" }) }), live()).state, "blocked");
-  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "quota_wait" }) }), live({ status: "error" })).reason, "quota_wait");
-  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "max_continuations" }) }), live()).state, "stopped");
-  assert.equal(d(doc({ loop: loop({ state: "stalled", reason: "user_stopped" }) }), live()).state, "stopped");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "turn_failed" })), live()).state, "blocked");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "quota_wait" })), live({ status: "error" })).reason, "quota_wait");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "max_continuations" })), live()).state, "stopped");
+  assert.equal(d(legacy(loop({ state: "stalled", reason: "user_stopped" })), live()).state, "stopped");
   // 旧 waiting（上一回合 completed 换算）→ 可续跑；仍有等待工作时等待。
-  const legacyWaiting = doc({ loop: loop({ state: "waiting", lastTurnId: "t7" }) });
+  const legacyWaiting = legacy(loop({ state: "waiting", lastTurnId: "t7" }));
   assert.equal(d(legacyWaiting, live()).action, "continue");
   assert.equal(d(legacyWaiting, live({ waitingOn: 1 })).state, "waiting");
   // 旧 resuming：确认窗口内不重发，超窗转受阻 relay_missed。
-  const legacyResuming = doc({ loop: loop({ state: "resuming", since: NOW - 1000, lastTurnId: "t8" }) });
+  const legacyResuming = legacy(loop({ state: "resuming", since: NOW - 1000, lastTurnId: "t8" }));
   const r = d(legacyResuming, live());
   assert.equal(r.state, "resuming");
   assert.equal(r.action, "none");
-  assert.equal(d(doc({ loop: loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" }) }), live()).state, "blocked");
+  assert.equal(d(legacy(loop({ state: "resuming", since: NOW - 40_000, lastTurnId: "t8" })), live()).state, "blocked");
   // 复现 2026-12-22 现场：continuationCount=30/max=30 但旧 loop 仍是 running → 已停·续跑次数已用尽，不误绿。
-  const bug = doc({ continuationCount: 30, maxContinuations: 30, loop: loop({ state: "running", reason: null, lastTurnId: "t30" }) });
+  const bug = legacy(loop({ state: "running", reason: null, lastTurnId: "t30" }), { continuationCount: 30, maxContinuations: 30 });
   const br = d(bug, live());
   assert.equal(br.state, "stopped");
   assert.equal(br.reason, "max_continuations");
   assert.equal(d(bug, live({ status: "running" })).state, "conversing");
   assert.equal(d(bug, live({ status: "running" })).reason, "max_continuations");
+  // 新字段/迁移结果中不再保留 loop 结论。
+  assert.equal("loop" in legacyWaiting, false);
+  assert.equal("loop" in legacyResuming, false);
+  assert.equal("loop" in bug, false);
 });
 
 test("decide 文案与提示：状态标签表齐全，受阻/已停都有恢复指引，无进展上限为 3", () => {

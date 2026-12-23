@@ -1,0 +1,899 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "24fc9b8a4dce79dddf884c74691aaf3b774fbacb",
+  "generatedAt": "2026-12-23T02:36:03.646Z",
+  "oldReasons": [
+    "user_stopped",
+    "user_paused",
+    "turn_failed",
+    "max_continuations",
+    "send_failed",
+    "agent_error",
+    "agent_closed",
+    "quota_wait",
+    "relay_missed",
+    "native_loop_lost",
+    "unknown"
+  ],
+  "generated": [
+    {
+      "id": "running/null",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-running-null",
+        "active": true,
+        "status": "active",
+        "text": "【旧版running/无原因】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000000,
+        "updatedAt": 1797840000003,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版running/无原因】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000001
+          },
+          {
+            "text": "【旧版running/无原因】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000002
+          }
+        ],
+        "loop": {
+          "state": "running",
+          "reason": null,
+          "since": 1797840000500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-0"
+        }
+      }
+    },
+    {
+      "id": "waiting/null",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-waiting-null",
+        "active": true,
+        "status": "active",
+        "text": "【旧版waiting/无原因】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000004,
+        "updatedAt": 1797840000007,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版waiting/无原因】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000005
+          },
+          {
+            "text": "【旧版waiting/无原因】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000006
+          }
+        ],
+        "loop": {
+          "state": "waiting",
+          "reason": null,
+          "since": 1797840001500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-1"
+        }
+      }
+    },
+    {
+      "id": "resuming/null",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-resuming-null",
+        "active": true,
+        "status": "active",
+        "text": "【旧版resuming/无原因】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000008,
+        "updatedAt": 1797840000011,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版resuming/无原因】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000009
+          },
+          {
+            "text": "【旧版resuming/无原因】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000010
+          }
+        ],
+        "loop": {
+          "state": "resuming",
+          "reason": null,
+          "since": 1797840002500,
+          "attempts": 1,
+          "lastTurnId": "legacy-turn-2"
+        }
+      }
+    },
+    {
+      "id": "stalled/user_stopped",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-user_stopped",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/user_stopped】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000012,
+        "updatedAt": 1797840000015,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/user_stopped】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000013
+          },
+          {
+            "text": "【旧版stalled/user_stopped】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000014
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "user_stopped",
+          "since": 1797840003500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-3"
+        }
+      }
+    },
+    {
+      "id": "stalled/user_paused",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-user_paused",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/user_paused】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000016,
+        "updatedAt": 1797840000019,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/user_paused】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000017
+          },
+          {
+            "text": "【旧版stalled/user_paused】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000018
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "user_paused",
+          "since": 1797840004500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-4"
+        }
+      }
+    },
+    {
+      "id": "stalled/turn_failed",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-turn_failed",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/turn_failed】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000020,
+        "updatedAt": 1797840000023,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/turn_failed】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000021
+          },
+          {
+            "text": "【旧版stalled/turn_failed】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000022
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "turn_failed",
+          "since": 1797840005500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-5"
+        }
+      }
+    },
+    {
+      "id": "stalled/max_continuations",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-max_continuations",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/max_continuations】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000024,
+        "updatedAt": 1797840000027,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/max_continuations】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000025
+          },
+          {
+            "text": "【旧版stalled/max_continuations】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000026
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "max_continuations",
+          "since": 1797840006500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-6"
+        }
+      }
+    },
+    {
+      "id": "stalled/send_failed",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-send_failed",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/send_failed】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000028,
+        "updatedAt": 1797840000031,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/send_failed】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000029
+          },
+          {
+            "text": "【旧版stalled/send_failed】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000030
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "send_failed",
+          "since": 1797840007500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-7"
+        }
+      }
+    },
+    {
+      "id": "stalled/agent_error",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-agent_error",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/agent_error】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000032,
+        "updatedAt": 1797840000035,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/agent_error】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000033
+          },
+          {
+            "text": "【旧版stalled/agent_error】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000034
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "agent_error",
+          "since": 1797840008500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-8"
+        }
+      }
+    },
+    {
+      "id": "stalled/agent_closed",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-agent_closed",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/agent_closed】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000036,
+        "updatedAt": 1797840000039,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/agent_closed】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000037
+          },
+          {
+            "text": "【旧版stalled/agent_closed】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000038
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "agent_closed",
+          "since": 1797840009500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-9"
+        }
+      }
+    },
+    {
+      "id": "stalled/quota_wait",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-quota_wait",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/quota_wait】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000040,
+        "updatedAt": 1797840000043,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/quota_wait】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000041
+          },
+          {
+            "text": "【旧版stalled/quota_wait】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000042
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "quota_wait",
+          "since": 1797840010500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-10"
+        }
+      }
+    },
+    {
+      "id": "stalled/relay_missed",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-relay_missed",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/relay_missed】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000044,
+        "updatedAt": 1797840000047,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/relay_missed】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000045
+          },
+          {
+            "text": "【旧版stalled/relay_missed】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000046
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "relay_missed",
+          "since": 1797840011500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-11"
+        }
+      }
+    },
+    {
+      "id": "stalled/native_loop_lost",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-native_loop_lost",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/native_loop_lost】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000048,
+        "updatedAt": 1797840000051,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/native_loop_lost】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000049
+          },
+          {
+            "text": "【旧版stalled/native_loop_lost】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000050
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "native_loop_lost",
+          "since": 1797840012500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-12"
+        }
+      }
+    },
+    {
+      "id": "stalled/unknown",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-unknown",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/unknown】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000052,
+        "updatedAt": 1797840000055,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/unknown】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000053
+          },
+          {
+            "text": "【旧版stalled/unknown】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000054
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": "unknown",
+          "since": 1797840013500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-13"
+        }
+      }
+    },
+    {
+      "id": "stalled/null",
+      "provenance": "origin/main 24fc9b8 GoalEngine.control(set/update)+writeLoop 真实落盘；未改写文档对象",
+      "doc": {
+        "version": 1,
+        "agentId": "legacy-stalled-null",
+        "active": true,
+        "status": "active",
+        "text": "【旧版stalled/无原因】保留正文（旧版修订 2）",
+        "revision": 3,
+        "createdAt": 1797840000056,
+        "updatedAt": 1797840000059,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [
+          {
+            "text": "【旧版stalled/无原因】保留正文（旧版修订 1）",
+            "changeNote": "旧版真实 update #1",
+            "source": "user",
+            "at": 1797840000057
+          },
+          {
+            "text": "【旧版stalled/无原因】保留正文（旧版修订 2）",
+            "changeNote": "旧版真实 update #2",
+            "source": "user",
+            "at": 1797840000058
+          }
+        ],
+        "loop": {
+          "state": "stalled",
+          "reason": null,
+          "since": 1797840014500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-14"
+        }
+      }
+    }
+  ],
+  "realHostSamples": [
+    {
+      "id": "real-host 1797991939107/P",
+      "provenance": "fix-154/logs/upgrade-main-1797991939107/result.json onlineDocs.P.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "73915ae3-0f8e-4943-9e01-2c2291509d04",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-P·暂停】旧版手动暂停目标，普通对话不应解除暂停。",
+        "revision": 1,
+        "createdAt": 1797991979193,
+        "updatedAt": 1797991989580,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "stalled",
+          "reason": "user_paused",
+          "since": 1797991989580,
+          "attempts": 0,
+          "lastTurnId": "acp:session-workbench:goal-continue:73915ae3-0f8e-4943-9e01-2c2291509d04:r1-c1:c1d0cae7"
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797991939107/P2",
+      "provenance": "fix-154/logs/upgrade-main-1797991939107/result.json onlineDocs.P2.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "c5215190-a5f4-4a91-a849-df0f56da0622",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-P2·暂停】旧版手动暂停目标，切模型不应解除暂停。",
+        "revision": 1,
+        "createdAt": 1797991982712,
+        "updatedAt": 1797991989711,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "stalled",
+          "reason": "user_paused",
+          "since": 1797991989711,
+          "attempts": 0,
+          "lastTurnId": null
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797991939107/S",
+      "provenance": "fix-154/logs/upgrade-main-1797991939107/result.json onlineDocs.S.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "2131ca92-1211-4032-8d5d-4693c72849bf",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-S·已停】旧版手动停止目标，切模型不应续跑。",
+        "revision": 1,
+        "createdAt": 1797991986231,
+        "updatedAt": 1797991990457,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "stalled",
+          "reason": "user_stopped",
+          "since": 1797991990454,
+          "attempts": 0,
+          "lastTurnId": "acp:c1a43084-59f4-4413-931d-f0971172776e"
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797991939107/N",
+      "provenance": "fix-154/logs/upgrade-main-1797991939107/result.json onlineDocs.N.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "05da4b8f-19c7-499e-9c6a-ade7ce29a144",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-N·正常】旧版目标升级后，真实用户回合正常完成应恰好续跑一次。",
+        "revision": 1,
+        "createdAt": 1797991989482,
+        "updatedAt": 1797991990153,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "running",
+          "reason": null,
+          "since": 1797991990152,
+          "attempts": 0,
+          "lastTurnId": null
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797992105869/P",
+      "provenance": "fix-154/logs/upgrade-main-1797992105869/result.json onlineDocs.P.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "4dc5f52c-bfb7-41a3-aebe-72b8dc10d0ac",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-P·暂停】旧版手动暂停目标，普通对话不应解除暂停。",
+        "revision": 1,
+        "createdAt": 1797992152156,
+        "updatedAt": 1797992197201,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "stalled",
+          "reason": "user_paused",
+          "since": 1797992197201,
+          "attempts": 0,
+          "lastTurnId": null
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797992105869/P2",
+      "provenance": "fix-154/logs/upgrade-main-1797992105869/result.json onlineDocs.P2.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "2b3ab0ef-ef05-4f80-b631-3abef57edc1e",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-P2·暂停】旧版手动暂停目标，切模型不应解除暂停。",
+        "revision": 1,
+        "createdAt": 1797992161137,
+        "updatedAt": 1797992197476,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "stalled",
+          "reason": "user_paused",
+          "since": 1797992197476,
+          "attempts": 0,
+          "lastTurnId": null
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797992105869/S",
+      "provenance": "fix-154/logs/upgrade-main-1797992105869/result.json onlineDocs.S.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "12facaa6-6506-4118-af0f-5e7d2e054b79",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-S·已停】旧版手动停止目标，切模型不应续跑。",
+        "revision": 1,
+        "createdAt": 1797992172136,
+        "updatedAt": 1797992203202,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "stalled",
+          "reason": "user_stopped",
+          "since": 1797992202385,
+          "attempts": 0,
+          "lastTurnId": "acp:7376c087-f7a9-437d-b302-8c40e8918fd0"
+        },
+        "origin": "user"
+      }
+    },
+    {
+      "id": "real-host 1797992105869/N",
+      "provenance": "fix-154/logs/upgrade-main-1797992105869/result.json onlineDocs.N.goal（真实隔离 Paseo 0.22.3 + online-sw 线上代码）",
+      "doc": {
+        "version": 1,
+        "agentId": "e54c68cf-5702-4135-8436-e28fe1f9a296",
+        "active": true,
+        "status": "active",
+        "text": "【UPG-N·正常】旧版目标升级后，真实用户回合正常完成应恰好续跑一次。",
+        "revision": 1,
+        "createdAt": 1797992191351,
+        "updatedAt": 1797992198004,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "loop": {
+          "state": "running",
+          "reason": null,
+          "since": 1797992198003,
+          "attempts": 0,
+          "lastTurnId": null
+        },
+        "origin": "user"
+      }
+    }
+  ]
+}

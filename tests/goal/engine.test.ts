@@ -354,7 +354,7 @@ test("R56 切换 Provider：上一回合 completed 也按切换接力（同 turn
   await flush();
   const afterOpen = f.goal("a")!;
   assert.equal(afterOpen.lastActiveProvider, "antigravity", "open.before 不提前改写基线；等待延迟判定确认切换");
-  assert.equal(afterOpen.loop, undefined, "不再写 loop.resuming 结论");
+  assert.equal("loop" in afterOpen, false, "不再写 loop.resuming 结论");
   assert.equal(f.sends.length, 0, "延迟未到不续跑");
   f.clock.advance(1500);
   await flush();
@@ -728,12 +728,13 @@ test("set 通知发送失败：目标已保存并明确报错（与 update 同�
   assert.equal(f.goal("a")!.text, "目标", "目标本体已保存");
 });
 
-test("delete 退出指令发送失败：目标已删除且 loop 清空，统一脱敏报错，后续无续跑（R2-G5-04）", async () => {
+test("delete 退出指令发送失败：目标已删除且执行态清空，统一脱敏报错，后续无续跑（R2-G5-04）", async () => {
   const f = setup();
   f.seed("a", { status: "running" });
   await f.engine.control({ agentId: "a", action: "set", text: "运行中目标" });
   const doc = f.goal("a")!;
-  doc.loop = { state: "running", reason: null, since: BASE, attempts: 0, lastTurnId: "t0" };
+  doc.continuationIntent = { key: "t0", turnId: "t0", at: BASE };
+  doc.switchRelay = { id: "relay-t0", at: BASE };
   f.agents.get("a")!.metadata[GOAL_METADATA_KEY] = doc;
   const originalRef = f.api.agents.ref.bind(f.api.agents);
   f.api.agents.ref = (id: string) => {
@@ -747,7 +748,10 @@ test("delete 退出指令发送失败：目标已删除且 loop 清空，统一�
   const deleted = f.goal("a")!;
   assert.equal(deleted.active, false, "目标本体已删除");
   assert.equal(deleted.status, "deleted");
-  assert.equal(deleted.loop, undefined, "loop 已清空");
+  assert.equal(deleted.continuationIntent, undefined, "续跑意图已清空");
+  assert.equal(f.goal("a")!.paused, undefined);
+  assert.equal(f.goal("a")!.obstruction, undefined);
+  assert.equal("loop" in deleted, false, "新文档无旧 loop 字段");
   // 错误经统一脱敏：不含明文秘密。
   try {
     await f.engine.control({ agentId: "a", action: "delete" });

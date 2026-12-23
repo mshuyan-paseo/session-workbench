@@ -184,7 +184,7 @@ test("R37-B1: 真实切号进行中（draining/switching/reloading/recovery）�
       await flush();
       assert.equal(f.sends.length, 0, `${phase} 期间零发送`);
       assert.equal(f.clock.pending(), 0, `${phase} 期间引擎不排任何续跑/重试/确认定时器`);
-      assert.equal(f.goal("a")!.loop, undefined, "不再写回 loop 结论");
+      assert.equal("loop" in f.goal("a")!, false, "不再写回 loop 结论");
       assert.equal(f.goal("a")!.obstruction, undefined, "切号期间失败/中止暂不落阻碍，等落定按最后事实判断");
       assert.equal(f.goal("a")!.lastTurn?.outcome, "canceled", "最后回合事实如实记录");
     } finally { await f.cleanup(); }
@@ -425,7 +425,7 @@ test("R37-B8: open.before 撞切号——completed 事实在位才暂缓不排 1
     await flush();
     assert.equal(f.clock.pending(), 0, "严禁启动 1500ms open.before 续跑定时器");
     assert.equal(f.sends.length, 0);
-    assert.equal(f.goal("a")!.loop, undefined, "不再写 loop.resuming 结论");
+    assert.equal("loop" in f.goal("a")!, false, "不再写 loop.resuming 结论");
     await f.engine.control({ agentId: "a", action: "pause" });
     f.engine.onOpenBefore(f.openRequest("a", "antigravity"));
     await flush();
@@ -461,7 +461,7 @@ test("R37-B10: 全耗尽 quota_wait 期间零发送零耗次，loop 不写结论
     const loop = f.goal("a")!;
     assert.equal(loop.obstruction?.reason, "quota_wait");
     assert.equal(loop.continuationCount, 0, "不消耗次数");
-    assert.equal(loop.loop, undefined, "不再写旧 loop 结论");
+    assert.equal("loop" in loop, false, "不再写旧 loop 结论");
     assert.equal(f.decision().state, "blocked");
     assert.equal(f.decision().reason, "quota_wait");
     assert.equal(f.decision().text, "受阻 · 额度已用完");

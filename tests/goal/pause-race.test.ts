@@ -106,11 +106,11 @@ function setup(opts: { getOpenRequirements?: (agentId: string) => Promise<any> }
     ]);
     return engine.onTurnAfter({ agent: { id: agentId, provider: "claude" }, turnId, outcome });
   };
-  // 模拟宿主 Stop/达上限在异步窗内落盘（与引擎 canceled/max 分支同形状的停机态写入）。
+  // 模拟宿主 Stop/达上限在异步窗内落盘（新版引擎只写新事实 obstruction，不再写旧 loop）。
   const injectStop = (agentId: string, reason: "user_stopped" | "max_continuations", extra: Partial<GoalDoc> = {}) =>
     tx.run(agentId, async t => {
       const fresh = parseGoalDoc((await t.refresh())?.agent?.metadata, agentId)!;
-      await t.write({ [GOAL_METADATA_KEY]: { ...fresh, ...extra, loop: { state: "stalled", reason, since: clock.now(), attempts: 0, lastTurnId: fresh.loop?.lastTurnId ?? null } } });
+      await t.write({ [GOAL_METADATA_KEY]: { ...fresh, ...extra, obstruction: { reason, since: clock.now() } } });
     });
   return { ...fake, engine, clock, tx, turnAfter, injectStop };
 }
@@ -161,7 +161,7 @@ test("R46-01: 异步窗内 user_stopped 落盘不被覆写、零续跑", async (
   await f.injectStop("a", "user_stopped");
   gate.release();
   await pending; await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "user_stopped");
+  assert.equal(f.goal("a")!.obstruction?.reason, "user_stopped");
   assert.equal(f.sends.length, 0);
   assert.equal(f.goal("a")!.continuationCount, 0);
   await f.engine.dispose(); await f.tx.dispose();
@@ -177,7 +177,7 @@ test("R46-01: 异步窗内 max_continuations 落盘不被覆写、零续跑", as
   await f.injectStop("a", "max_continuations", { continuationCount: 30 });
   gate.release();
   await pending; await flush();
-  assert.equal(f.goal("a")!.loop?.reason, "max_continuations");
+  assert.equal(f.goal("a")!.obstruction?.reason, "max_continuations");
   assert.equal(f.sends.length, 0);
   assert.equal(f.goal("a")!.continuationCount, 30);
   await f.engine.dispose(); await f.tx.dispose();
@@ -267,6 +267,6 @@ test("R46-01（143-B 改契约）: open.before 重开不再自动接力覆盖 us
   f.clock.advance(60_000);
   await flush();
   assert.equal(f.sends.length, 0, "停止原因只能由用户继续/明确要求/真实用户回合正常结束解除，open.before 不得自动接力");
-  assert.equal(f.goal("a")!.loop?.reason, "user_stopped", "旧文档 loop 只读保留，open.before 不改写也不据此自动接力");
+  assert.equal(f.goal("a")!.obstruction?.reason, "user_stopped", "已停阻碍保留，open.before 不改写也不据此自动接力");
   await f.engine.dispose(); await f.tx.dispose();
 });

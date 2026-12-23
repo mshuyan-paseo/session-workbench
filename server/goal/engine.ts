@@ -429,7 +429,7 @@ export class GoalEngine {
     return true;
   }
 
-  /** 读-改-写目标文档事实（保留并发写入的其他字段；新写入不再携带旧 loop 结论）。 */
+  /** 读-改-写目标文档事实（保留并发写入的其他字段；旧 loop 已在解析入口迁移，新写入只含新字段）。 */
   private async patchGoal(agentId: string, mutate: (fresh: GoalDoc, now: number) => GoalDoc | null): Promise<GoalDoc | null> {
     let updated: GoalDoc | null = null;
     await this.options.tx.run(agentId, async tx => {
@@ -437,7 +437,7 @@ export class GoalEngine {
       if (!fresh) return;
       const next = mutate(fresh, this.clock.now());
       if (!next) return;
-      if (sameJson(stripUndefinedDeep({ ...fresh, loop: undefined }), next)) { updated = fresh; return; }
+      if (sameJson(stripUndefinedDeep(fresh), next)) { updated = fresh; return; }
       await tx.write({ [GOAL_METADATA_KEY]: next });
       updated = next;
     });
@@ -515,7 +515,6 @@ export class GoalEngine {
           awaitingAutoTurn: undefined,
           autoTurn: undefined,
           resumeRequestedAt: now,
-          loop: undefined,
         };
         await tx.write({ [GOAL_METADATA_KEY]: next });
         return next;
@@ -571,7 +570,6 @@ export class GoalEngine {
         autoTurn: undefined,
         remoteWait: undefined,
         waitingLocal: undefined,
-        loop: undefined,
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
       return next;
@@ -599,7 +597,6 @@ export class GoalEngine {
         active: false,
         status,
         updatedAt: this.clock.now(),
-        loop: undefined,
         paused: undefined,
         obstruction: undefined,
         continuationIntent: undefined,
@@ -645,7 +642,6 @@ export class GoalEngine {
         lastActiveProvider: provider,
         lastActiveModel: model,
         nativeGoalProvider: null,
-        loop: undefined,
         paused: undefined,
         lastTurn: undefined,
         obstruction: undefined,
@@ -695,7 +691,6 @@ export class GoalEngine {
         continuationCount: 0,
         lastContinuedTurnId: null,
         nativeGoalProvider: null,
-        loop: undefined,
         paused: undefined,
         lastTurn: undefined,
         obstruction: undefined,
@@ -806,7 +801,6 @@ export class GoalEngine {
       const now = this.clock.now();
       const entry: GoalHistoryEntry = { text, changeNote, source: "ai", at: now };
       const hadStop = fresh.paused === true || fresh.obstruction !== undefined
-        || (fresh.loop?.state === "stalled" && fresh.loop.reason !== null)
         || fresh.continuationCount > 0 || (fresh.noProgressCount ?? 0) > 0;
       const next: GoalDoc = {
         ...fresh,
@@ -823,7 +817,6 @@ export class GoalEngine {
           awaitingAutoTurn: undefined,
           autoTurn: undefined,
           resumeRequestedAt: now,
-          loop: undefined,
         } : {}),
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
@@ -879,7 +872,6 @@ export class GoalEngine {
         ...fresh,
         active: false,
         status,
-        loop: undefined,
         paused: undefined,
         obstruction: undefined,
         continuationIntent: undefined,
@@ -1036,7 +1028,6 @@ export class GoalEngine {
         const next: GoalDoc = {
           ...fresh,
           updatedAt: now,
-          loop: undefined,
           switchRelay: undefined,
           resumeRequestedAt: undefined,
           // 派单150（四点六.6）：任何回合一开始，旧 lastTurn 即不再是“最近回合结果”；若本轮未收到结束结果（如宿主被杀），
@@ -1137,7 +1128,6 @@ export class GoalEngine {
         let next: GoalDoc = {
           ...fresh,
           updatedAt: now,
-          loop: undefined,
           nativeGoalProvider: null,
           switchRelay: undefined,
           lastTurn,
@@ -1365,7 +1355,6 @@ export class GoalEngine {
       const next: GoalDoc = {
         ...fresh,
         updatedAt: now,
-        loop: undefined,
         lastActiveProvider: snap.provider,
         lastActiveModel: snap.model ?? null,
         ...(accountSwitchId !== undefined ? { lastSwitchId: accountSwitchId } : {}),
@@ -1477,7 +1466,6 @@ export class GoalEngine {
       return stripUndefinedDeep({
         ...fresh,
         updatedAt: now,
-        loop: undefined,
         obstruction,
         continuationIntent: undefined,
         awaitingAutoTurn: undefined,
@@ -1567,7 +1555,7 @@ export class GoalEngine {
         if (!fresh.lastTurn?.interruptedBySwitch || fresh.switchRelay !== undefined || fresh.continuationIntent !== undefined) return null;
         const lastTurn: GoalLastTurn = { ...fresh.lastTurn };
         delete lastTurn.interruptedBySwitch;
-        return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, lastTurn });
+        return stripUndefinedDeep({ ...fresh, updatedAt: at, lastTurn });
       });
       if (updated) goal = updated;
     }
@@ -1598,14 +1586,14 @@ export class GoalEngine {
           if (rw !== undefined) {
             const updated = await this.patchGoal(agentId, (fresh, at) => {
               if (sameJson(fresh.remoteWait, rw) && fresh.waitingLocal === undefined) return null;
-              return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: rw, waitingLocal: undefined });
+              return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: rw, waitingLocal: undefined });
             });
             if (updated) goal = updated;
           }
         } else if (goal.remoteWait !== undefined || goal.waitingLocal === true) {
           const updated = await this.patchGoal(agentId, (fresh, at) => {
             if (fresh.remoteWait === undefined && fresh.waitingLocal !== true) return null;
-            return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: undefined, waitingLocal: undefined });
+            return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: undefined, waitingLocal: undefined });
           });
           if (updated) goal = updated;
         }
@@ -1616,7 +1604,7 @@ export class GoalEngine {
           if (!evaluated.resolved) {
             const updated = await this.patchGoal(agentId, (fresh, at) => {
               if (sameJson(fresh.remoteWait, evaluated.rw)) return null;
-              return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: evaluated.rw });
+              return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: evaluated.rw });
             });
             if (updated) goal = updated;
             this.cancelTimers(agentId);
@@ -1626,7 +1614,7 @@ export class GoalEngine {
           // 所有记录主机在线、重连稳定期已过且探针确认无运行中子会话 → 清除远端等待事实后继续判定。
           const updated = await this.patchGoal(agentId, (fresh, at) => {
             if (fresh.remoteWait === undefined) return null;
-            return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) });
+            return stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) });
           });
           if (updated) goal = updated;
           if (localPre) { this.cancelTimers(agentId); return; }
@@ -1642,15 +1630,15 @@ export class GoalEngine {
             this.addTimer(agentId, () => { this.track(this.reconcile(agentId, { kind: "remote-wait" })); }, GOAL_REMOTE_WAIT_POLL_MS);
             return;
           }
-          const updated = await this.patchGoal(agentId, (fresh, at) => stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) }));
+          const updated = await this.patchGoal(agentId, (fresh, at) => stripUndefinedDeep({ ...fresh, updatedAt: at, remoteWait: undefined, ...(localPre ? { waitingLocal: true } : { waitingLocal: undefined }) }));
           if (updated) goal = updated;
           if (localPre) { this.cancelTimers(agentId); return; }
         } else {
           if (localPre && goal.waitingLocal !== true) {
-            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, waitingLocal: true }));
+            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, waitingLocal: true }));
             if (updated) goal = updated;
           } else if (!localPre && goal.waitingLocal === true) {
-            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, waitingLocal: undefined }) : null);
+            const updated = await this.patchGoal(agentId, (fresh, at) => fresh.waitingLocal === true ? stripUndefinedDeep({ ...fresh, updatedAt: at, waitingLocal: undefined }) : null);
             if (updated) goal = updated;
           }
         }
@@ -1671,7 +1659,7 @@ export class GoalEngine {
     if (goal.switchRelay !== undefined && ["blocked", "stopped", "conversing", "paused", "hidden"].includes(decision.state)) {
       const updated = await this.patchGoal(agentId, (fresh, at) => {
         if (!fresh.switchRelay) return null;
-        return stripUndefinedDeep({ ...fresh, updatedAt: at, loop: undefined, switchRelay: undefined });
+        return stripUndefinedDeep({ ...fresh, updatedAt: at, switchRelay: undefined });
       });
       if (updated) goal = updated;
     }
@@ -1857,7 +1845,6 @@ export class GoalEngine {
       const next: GoalDoc = {
         ...fresh,
         updatedAt: this.clock.now(),
-        loop: undefined,
         lastContinuedTurnId: turnId,
         continuedTurnIds: continued.slice(-64),
         continuationIntent: intent,
@@ -1892,7 +1879,6 @@ export class GoalEngine {
         return stripUndefinedDeep({
           ...fresh,
           updatedAt: at,
-          loop: undefined,
           obstruction: { reason: "send_failed", since: at, ...(detail ? { detail } : {}) },
           continuationIntent: undefined,
           awaitingAutoTurn: undefined,
@@ -1916,7 +1902,6 @@ export class GoalEngine {
       const next: GoalDoc = {
         ...fresh,
         updatedAt: this.clock.now(),
-        loop: undefined,
         continuationCount: fresh.continuationCount + 1,
         continuationIntent: committedIntent,
         awaitingAutoTurn: true,
