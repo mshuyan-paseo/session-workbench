@@ -521,3 +521,118 @@ test("R57-S1-3: applySwitchFact 切模型作废旧意图后主动撤回挂起队
     assert.ok(!host.pendingQueueFor("p").some(m => m.messageId === oldMessageId), "切换作废意图后旧续跑必须被撤回");
   } finally { await engine.dispose(); }
 });
+
+// ---- 派单173 方案 A（用户拍板）：彻底废除离线窗口盲猜 finished 补判，保留确定性重启恢复 ----
+// 宿主 0.22.3 取消不回滚已流出的半截 assistant_message、也不删除 completed tool_call，且 running→idle
+// 一律写 attentionReason:"finished"（review-r57-final.md 10.2 真实 daemon 铁证）。公开接口无法区分离线窗口内
+// “正常完成”与“手动取消”，故离线补判一律保守停未知，绝不凭 finished/末尾条目猜完成、绝不自动续跑。
+
+function seedOfflineCanceled(host: R57FakeHost, tailItem: Record<string, unknown>): void {
+  const doc: GoalDoc = {
+    ...newGoalDoc("p", "离线窗口取消不得盲猜复活", BASE),
+    baselineTurnId: "t-old", baselineAt: BASE,
+    lastTurn: { turnId: "t-old", outcome: "completed", at: BASE },
+    continuedTurnIds: ["t-old"], continuationCount: 1,
+    awaitingAutoTurn: true,
+    continuationIntent: { key: "t-old", turnId: "t-old", at: BASE, sentAt: BASE, messageId: "session-workbench:goal-continue:p:r1-c1:optA" },
+  };
+  seedGoal(host, "p", doc);
+  host.setTimeline("p", [
+    { turnId: "t-old", seqStart: 1, item: { type: "user_message", text: "旧请求", messageId: "u-old", clientMessageId: "u-old" } },
+    { turnId: "t-old", seqStart: 2, item: { type: "assistant_message", text: "旧完成" } },
+    { turnId: "t-canceled", seqStart: 3, item: { type: "user_message", text: "【目标模式续跑 2】继续旧目标", messageId: "session-workbench:goal-continue:p:r1-c1:optA", clientMessageId: "session-workbench:goal-continue:p:r1-c1:optA" } },
+    { turnId: "t-canceled", seqStart: 4, item: tailItem },
+  ]);
+  host.agents.get("p")!.status = "idle";
+  host.agents.get("p")!.attentionReason = "finished";
+}
+
+test("R57-OPTA-A: 离线窗口半截非空 assistant_message＋idle＋finished → 零续跑、零 recovered:true、零 noProgressCount 自增", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  seedOfflineCanceled(host, { type: "assistant_message", text: "我已经改完第一个文件，正在继续处理第二个文件时被用", messageId: "amd-1" });
+  const engine = mkEngine(host);
+  try {
+    await engine.startupScan();
+    await settle(80);
+    assert.equal(contSends(host), 0, "离线半截 assistant 被取消不得盲猜续跑");
+    const g = host.goal("p");
+    assert.ok(!(g.lastTurn?.outcome === "completed" && g.lastTurn?.recovered === true), "不得伪造 completed/recovered");
+    assert.equal(g.continuationCount, 1, "计数不得自增");
+    assert.equal(g.noProgressCount ?? 0, 0, "noProgressCount 不得自增");
+  } finally { await engine.dispose(); }
+});
+
+test("R57-OPTA-B: 离线窗口末尾 completed tool_call＋idle＋finished → 零续跑、零 recovered:true", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  seedOfflineCanceled(host, { type: "tool_call", callId: "c1", name: "edit", status: "completed", error: null });
+  const engine = mkEngine(host);
+  try {
+    await engine.startupScan();
+    await settle(80);
+    assert.equal(contSends(host), 0, "离线 completed tool_call 后被取消不得盲猜续跑");
+    const g = host.goal("p");
+    assert.ok(!(g.lastTurn?.outcome === "completed" && g.lastTurn?.recovered === true), "不得伪造 completed/recovered");
+    assert.equal(g.continuationCount, 1, "计数不得自增");
+  } finally { await engine.dispose(); }
+});
+
+test("R57-OPTA-C: 在线已落盘 lastTurn.completed（未续跑完）经重启 startupScan → 确定性恰好续跑一次", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const doc: GoalDoc = {
+    ...newGoalDoc("p", "在线完成重启后恰好续一次", BASE),
+    baselineTurnId: "t-baseline", baselineAt: BASE,
+    lastTurn: { turnId: "t-done", outcome: "completed", at: BASE },
+    continuationCount: 0,
+  };
+  seedGoal(host, "p", doc);
+  host.setTimeline("p", [
+    { turnId: "t-baseline", seqStart: 1, item: { type: "user_message", text: "早先", messageId: "u-b", clientMessageId: "u-b" } },
+    { turnId: "t-baseline", seqStart: 2, item: { type: "assistant_message", text: "早先完成" } },
+    { turnId: "t-done", seqStart: 3, item: { type: "user_message", text: "干活", messageId: "u-done", clientMessageId: "u-done" } },
+    { turnId: "t-done", seqStart: 4, item: { type: "assistant_message", text: "本轮正常完成" } },
+  ]);
+  host.agents.get("p")!.status = "idle";
+  const engine = mkEngine(host);
+  try {
+    await engine.startupScan();
+    await settle(80);
+    assert.equal(contSends(host), 1, "在线已落盘 completed 重启后确定性恰好续跑一次");
+    assert.equal(host.goal("p").continuationCount, 1);
+  } finally { await engine.dispose(); }
+});
+
+test("R57-OPTA-D: 在线已落盘有效 retryPlan 经重启 startupScan → 保持原 id/at/firstFailureAt 到点续跑一次", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const planAt = BASE + 60_000;
+  const doc: GoalDoc = {
+    ...newGoalDoc("p", "在线失败计划重启后保持", BASE),
+    baselineTurnId: "t-baseline", baselineAt: BASE,
+    lastTurn: { turnId: "t-fail", outcome: "failed", at: BASE, message: "network timeout" },
+    obstruction: { reason: "network_timeout", since: BASE },
+    retryPlan: { id: "transient:network_timeout:optA", at: planAt, reason: "network_timeout", failures: 1, firstFailureAt: BASE, mode: "transient" },
+    failureStreak: { count: 1, firstFailureAt: BASE, kind: "transient" },
+  };
+  seedGoal(host, "p", doc);
+  host.setTimeline("p", [
+    { turnId: "t-baseline", seqStart: 1, item: { type: "user_message", text: "早先", messageId: "u-b", clientMessageId: "u-b" } },
+    { turnId: "t-fail", seqStart: 2, item: { type: "user_message", text: "干活", messageId: "u-f", clientMessageId: "u-f" } },
+  ]);
+  host.agents.get("p")!.status = "idle";
+  const engine = mkEngine(host);
+  try {
+    await engine.startupScan();
+    await settle(80);
+    const g = host.goal("p");
+    assert.equal(g.retryPlan?.id, "transient:network_timeout:optA", "重启保持原计划编号");
+    assert.equal(g.retryPlan?.at, planAt, "重启保持原计划时间");
+    assert.equal(g.failureStreak?.firstFailureAt, BASE, "重启保持首次失败时间");
+    assert.equal(contSends(host), 0, "未到点不提前发送");
+    await host.clock.advance(planAt - host.clock.now() + 100, 500);
+    await settle(80);
+    assert.equal(contSends(host), 1, "到原计划点恰好续跑一次");
+  } finally { await engine.dispose(); }
+});

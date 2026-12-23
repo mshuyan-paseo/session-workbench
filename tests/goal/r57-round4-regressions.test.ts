@@ -9,6 +9,7 @@ import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, goalDocSchema } from "../../shared/goal/contracts.ts";
 import { classifyGoalFailure } from "../../shared/goal/cadence.ts";
 import { decide, goalDeliveryNextAt } from "../../shared/goal/runtime.ts";
+import { hostTurnBaseline } from "../../server/goal/delivery.ts";
 import { R57FakeHost, settle, type HostCall } from "./helpers/r57-round4-fake-host.ts";
 
 const BASE = Date.parse("2026-01-23T00:00:00.000Z");
@@ -114,7 +115,7 @@ test("T2: 新建目标之前的旧完成历史不补判、不自动续跑", asyn
   } finally { await engine.dispose(); }
 });
 
-test("T2: 整轮 attentionReason=finished 时，工具 failed/canceled 只是过程，必须补判 completed 且恰好续跑一次", async () => {
+test("T2/方案A: 离线窗口 finished（完整 assistant＋tool failed/canceled）不盲猜补判，零续跑零 recovered", async () => {
   for (const toolStatus of ["failed", "canceled"] as const) {
     const host = new R57FakeHost({ start: BASE });
     host.addAgent("p");
@@ -130,9 +131,10 @@ test("T2: 整轮 attentionReason=finished 时，工具 failed/canceled 只是过
       host.agents.get("p")!.attentionReason = "finished";
       await emitUpdate(engine, host);
       const goal = host.goal("p");
-      assert.equal(goal.lastTurn?.outcome, "completed", `${toolStatus}: 整轮权威 finished 不得被工具过程推翻`);
+      // 派单173 方案 A：宿主取消不回滚已流出的 assistant，finished 无法区分完成/取消，离线一律不盲猜补判。
+      assert.ok(!(goal.lastTurn?.outcome === "completed" && goal.lastTurn?.recovered === true), `${toolStatus}: 离线 finished 不得盲猜补判 completed/recovered`);
       const queued = host.sendCalls.filter(call => call.text.includes("【目标模式续跑"));
-      assert.equal(queued.length, 1, `${toolStatus}: 正常完成只续跑一次，不能因工具失败排重试`);
+      assert.equal(queued.length, 0, `${toolStatus}: 方案A 离线窗口不自动续跑（在线实时 completed 的 tool 过程不推翻整轮另由实时钩子路径覆盖）`);
     } finally { await engine.dispose(); }
   }
 });
@@ -155,7 +157,7 @@ test("T2: 无整轮 attention、只有部分 assistant 文本的已中止回合�
   } finally { await engine.dispose(); }
 });
 
-test("续派2: 最新回合只含 tool_call（子会话通知/定时任务/跨会话消息）也必须作为基线与补判依据，不限 user_message", async () => {
+test("续派2/方案A: tool_call-only 回合仍是合法基线证据（不限 user_message），但离线窗口不盲猜补判续跑", async () => {
   const host = new R57FakeHost({ start: BASE });
   host.addAgent("p");
   host.setTimeline("p", [
@@ -170,10 +172,14 @@ test("续派2: 最新回合只含 tool_call（子会话通知/定时任务/跨�
       { turnId: "t-child-wake", seqStart: 3, item: { type: "tool_call", name: "child_notification", status: "completed", callId: "c1" } },
     ]);
     host.agents.get("p")!.attentionReason = "finished";
+    // 基线识别仍不限条目类型：hostTurnBaseline 必须能取到 tool_call-only 回合的 turnId。
+    const baseline = await hostTurnBaseline(host.api, "p");
+    assert.equal(baseline.ok, true);
+    assert.equal(baseline.turnId, "t-child-wake", "tool_call-only 回合仍是合法基线/最新回合证据");
     await emitUpdate(engine, host);
-    assert.equal(host.goal("p")?.lastTurn?.turnId, "t-child-wake", "整轮 finished 的 tool_call-only 新回合必须被识别");
-    assert.equal(host.goal("p")?.lastTurn?.outcome, "completed");
-    assert.equal(host.sendCalls.filter(call => call.text.includes("【目标模式续跑")).length, 1, "补判后正常续跑一次");
+    // 派单173 方案 A：离线 finished 不盲猜补判，零续跑零 recovered。
+    assert.ok(!(host.goal("p")?.lastTurn?.outcome === "completed" && host.goal("p")?.lastTurn?.recovered === true), "tool_call-only 离线回合不得盲猜补判完成");
+    assert.equal(host.sendCalls.filter(call => call.text.includes("【目标模式续跑")).length, 0, "方案A 离线窗口不自动续跑");
   } finally { await engine.dispose(); }
 });
 

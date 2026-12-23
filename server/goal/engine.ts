@@ -75,7 +75,6 @@ import {
   type RemoteProbeCache,
 } from "./remote-probe.ts";
 import {
-  hasCompletedTurnTerminal,
   hostReadyForDelivery,
   hostTurnBaseline,
   lookupContinuationOutcome,
@@ -2189,21 +2188,17 @@ export class GoalEngine {
       || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || (snap.backgroundWork?.count ?? 0) > 0) return goal;
     if (goal.continuationIntent && goal.continuationIntent.sentAt === undefined) return goal;
     const attention = typeof snap.attentionReason === "string" ? snap.attentionReason.toLowerCase() : "";
-    const finished = attention === "finished" && snap.status !== "error";
     const errored = attention === "error" || snap.status === "error";
-    if (!finished && !errored) return goal;
+    // 派单173 方案 A（用户拍板）：彻底废除“离线窗口盲猜 attentionReason:finished 补判自动续跑”。
+    // 宿主 0.22.3 取消不回滚已流出的半截 assistant_message、也不删 completed tool_call，且 running→idle
+    // 一律写 finished（review-r57-final.md 10.2 真实 daemon 铁证）；公开接口无法区分离线窗口内“正常完成”
+    // 与“手动取消”。故离线 finished 一律保守停未知，绝不合成 completed/recovered、绝不自动续跑、不自增
+    // noProgressCount。确定性重启恢复只走已落盘事实：在线已落盘 lastTurn.completed 由 decide 恰好续一次，
+    // 在线已落盘 retryPlan 按原 id/at/firstFailureAt 到点续跑（均不依赖本补判）。
+    if (!errored) return goal;
     const latest = await hostTurnBaseline(this.api(), agentId);
     if (!latest.ok || latest.turnId === null) return goal;
     if (latest.turnId === goal.baselineTurnId || latest.turnId === goal.lastTurn?.turnId) return goal;
-    if (finished) {
-      // R57-F1：attentionReason:"finished" 对取消回合同样成立（宿主 running→idle 即写），
-      // 绝不能仅凭它判 completed。必须拿到该回合的权威成功终局证据（最终 assistant_message 或
-      // completed tool_call 终局项）；取不到（被中止/无终局项）保守停未知，绝不自动续跑。
-      const turnEntries = await this.turnEntries(agentId, latest.turnId);
-      if (!hasCompletedTurnTerminal(turnEntries)) return goal;
-      await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider ?? "unknown" }, turnId: latest.turnId, outcome: { kind: "completed" }, recovered: true });
-      return (await this.readGoal(agentId)) ?? goal;
-    }
     const rawError: any = (snap as any).lastError ?? (snap as any).error;
     const errorMessage = typeof rawError === "string" ? rawError : typeof rawError?.message === "string" ? rawError.message : "宿主报告回合错误";
     const errorCode = typeof rawError?.code === "string" ? rawError.code : undefined;
