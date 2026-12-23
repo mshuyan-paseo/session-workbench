@@ -379,6 +379,11 @@ private random: () => number;
   private generations = new Map<string, number>();
   private generationOf(agentId: string): number { return this.generations.get(agentId) ?? 0; }
   private bumpGeneration(agentId: string): number { const next = this.generationOf(agentId) + 1; this.generations.set(agentId, next); return next; }
+  /** R57第四轮续派 A1：操作从同步入口开始即占位并递增世代，finally 退出再递增；发送最终闸门同时要求无在途操作。 */
+  private activeOperations = new Map<string, number>();
+  private inFlightSends = new Map<string, Promise<unknown>>();
+  private beginOperation(agentId: string): void { this.bumpGeneration(agentId); this.activeOperations.set(agentId, (this.activeOperations.get(agentId) ?? 0) + 1); }
+  private endOperation(agentId: string): void { this.bumpGeneration(agentId); const n = (this.activeOperations.get(agentId) ?? 1) - 1; if (n <= 0) this.activeOperations.delete(agentId); else this.activeOperations.set(agentId, n); }
   /** R57 第三轮 D：全引擎共用一个等待兜底定时器；记录每目标下次到期与退避档位。 */
   private waitPollDue = new Map<string, number>();
   private waitPollLevel = new Map<string, number>();
@@ -637,23 +642,60 @@ private random: () => number;
     }
     const refHandle = this.api().agents.ref(agentId);
     // 最终同步闸门：比较 gen 与立即调用 send 之间没有 await；此前所有 refresh 已完成。
-    if (this.generationOf(agentId) !== gen) return false;
+    if (this.generationOf(agentId) !== gen || (managed && (this.activeOperations.get(agentId) ?? 0) !== 0)) return false;
     const dispatched = refHandle.send(text, { messageId, activeTurnBehavior: managed ? "queue" : "steer" });
-    await dispatched;
+    const tracked: Promise<unknown> = dispatched.then(() => undefined, () => undefined);
+    this.inFlightSends.set(agentId, tracked);
+    try {
+      await dispatched;
+      await this.settleDispatchedOwnership(agentId, refHandle, messageId, gen, managed);
+    } finally {
+      if (this.inFlightSends.get(agentId) === tracked) this.inFlightSends.delete(agentId);
+    }
+    // 撤回/未知结果由 settleDispatchedOwnership 返回后重新查时间线或重新决定，不在此处直接计受理。
+    if (this.retractedDeliveries.delete(messageId)) return false;
+    if (this.queueLookupOnly.delete(messageId)) {
+      await this.patchGoal(agentId, (fresh, at) => {
+        const current = fresh.continuationIntent;
+        if (!current || current.messageId !== messageId || current.sentAt !== undefined) return null;
+        return stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, lookupOnly: true } });
+      });
+      return false;
+    }
+    return true;
+  }
+
+  private retractedDeliveries = new Set<string>();
+
+  private async settleDispatchedOwnership(agentId: string, refHandle: any, messageId: string, gen: number, managed: boolean): Promise<void> {
     // 公开 SDK 0.22.3：PaseoAgentHandle.queue.withdraw(messageId) 可按编号撤回；只有“本引擎消息已在队列且期间世代变了/宿主仍跑别人的回合”才撤。
     try {
-      const queue: any = (refHandle as any).queue;
+      const queue: any = refHandle.queue;
       if (managed && queue && typeof queue.list === "function" && typeof queue.withdraw === "function") {
         const state = await this.withTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
         const mine = Array.isArray(state?.items) && state.items.some((item: any) => item?.messageId === messageId);
-        if (mine && this.generationOf(agentId) !== gen) {
+        let otherTurnRunning = false;
+        if (mine) {
+          try {
+            const refreshed = await this.withTimeout(Promise.resolve(refHandle.refresh()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+            const snap = refreshed?.agent;
+            const autoId = snap?.metadata?.[GOAL_METADATA_KEY]?.autoTurn?.turnId;
+            const activeTurnId = snap?.activeTurn?.turnId ?? snap?.activeTurn?.id;
+            otherTurnRunning = snap?.status === "running" && typeof activeTurnId === "string" && typeof autoId === "string" && activeTurnId !== autoId;
+          } catch { otherTurnRunning = false; }
+        }
+        if (mine && (this.generationOf(agentId) !== gen || otherTurnRunning)) {
           const withdrawn = await this.withTimeout(Promise.resolve(queue.withdraw(messageId)), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-          if (withdrawn?.withdrawn === true) return false;
+          if (withdrawn?.withdrawn === true) { this.retractedDeliveries.add(messageId); return; }
         }
       }
-    } catch { /* 撤回查询失败不能把可能已受理误记为失败；由确认窗/只查时间线兜底 */ }
-    return true;
+    } catch {
+      // 续派缺陷4：撤回查询异常不得当已受理；标记仅核对，deliverPending 将按未知结果只查时间线，绝不自动重发。
+      this.queueLookupOnly.add(messageId);
+    }
   }
+
+  private queueLookupOnly = new Set<string>();
 
   /** 读-改-写目标文档事实（保留并发写入的其他字段；旧 loop 已在解析入口迁移，新写入只含新字段）。 */
   private async patchGoal(agentId: string, mutate: (fresh: GoalDoc, now: number) => GoalDoc | null): Promise<GoalDoc | null> {
@@ -674,9 +716,20 @@ private random: () => number;
 
   async control(input: GoalControlInput): Promise<GoalControlOutput> {
     if (this.disposed) throw new Error("会话工作台插件已停止");
+    if (input.action === "get") return { goal: await this.readGoal(input.agentId) };
+    this.beginOperation(input.agentId);
+    try {
+      // 控制在途发送：有界等待旧 send 先返回，再按其真实受理/撤回结果落盘，避免控制写入与回执互相覆盖。
+      const pending = this.inFlightSends.get(input.agentId);
+      if (pending) await Promise.race([pending.catch(() => undefined), new Promise<void>(resolve => { const timer = setTimeout(resolve, 2_000); (timer as any).unref?.(); })]);
+      return await this.controlInner(input);
+    } finally { this.endOperation(input.agentId); }
+  }
+
+  private async controlInner(input: GoalControlInput): Promise<GoalControlOutput> {
+    if (this.disposed) throw new Error("会话工作台插件已停止");
     const agentId = input.agentId;
     if (input.action === "get") return { goal: await this.readGoal(agentId) };
-    this.bumpGeneration(agentId);
 
     if (input.action === "set") {
       const { doc, replaced } = await this.setGoalTransaction(agentId, input.text, "user");
@@ -745,7 +798,8 @@ private random: () => number;
       });
       this.cancelTimers(agentId);
       this.confirmPending.delete(agentId);
-        await this.reconcile(agentId, { kind: "resume" });
+      this.activeOperations.delete(agentId);
+      await this.reconcile(agentId, { kind: "resume" });
       return { goal: (await this.readGoal(agentId)) ?? doc };
     }
 
@@ -1211,7 +1265,12 @@ private random: () => number;
 
   async onTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
     if (this.disposed) return;
-    this.bumpGeneration(event.agent.id);
+    this.beginOperation(event.agent.id);
+    try { await this.onTurnBeforeInner(event); } finally { this.endOperation(event.agent.id); }
+  }
+
+  private async onTurnBeforeInner(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
+    if (this.disposed) return;
     try {
       const agentId = event.agent.id;
       await this.settleRemoteCaptures(agentId);
@@ -1276,7 +1335,8 @@ private random: () => number;
         await tx.write({ [GOAL_METADATA_KEY]: stripUndefinedDeep(next) });
       });
       if (inbound?.kind === "user" && !autoOwnedByMessageIdentity) { this.confirmPending.delete(agentId); }
-      await this.reconcile(agentId, { kind: "turn.before", turnId: event.turnId });
+        this.activeOperations.delete(agentId);
+        await this.reconcile(agentId, { kind: "turn.before", turnId: event.turnId });
     } catch (error) {
       this.fail("回合前处理", error);
     }
@@ -1290,7 +1350,12 @@ private random: () => number;
 
   async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
     if (this.disposed) return;
-    this.bumpGeneration(event.agent.id);
+    this.beginOperation(event.agent.id);
+    try { await this.onTurnAfterInner(event); } finally { this.endOperation(event.agent.id); }
+  }
+
+  private async onTurnAfterInner(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
+    if (this.disposed) return;
     try {
       const agentId = event.agent.id;
       await this.settleRemoteCaptures(agentId);
@@ -1425,6 +1490,7 @@ private random: () => number;
       if (!committed) return;
       this.cancelTimers(agentId);
       this.confirmPending.delete(agentId);
+      this.activeOperations.delete(agentId);
       await this.reconcile(agentId, { kind: "turn.after", turnId: event.turnId, outcome: { kind: outcomeKind }, provider: event.agent.provider });
     } catch (error) {
       this.fail("回合后处理", error);
@@ -1588,7 +1654,17 @@ private random: () => number;
     snap: GoalAgentSnapshot,
     accountSwitchId?: string,
   ): Promise<GoalDoc | undefined> {
-    this.bumpGeneration(agentId);
+    this.beginOperation(agentId);
+    try { return await this.applySwitchFactInner(agentId, kind, snap, accountSwitchId); }
+    finally { this.endOperation(agentId); }
+  }
+
+  private async applySwitchFactInner(
+    agentId: string,
+    kind: "guard" | "provider" | "model" | "provider-model",
+    snap: GoalAgentSnapshot,
+    accountSwitchId?: string,
+  ): Promise<GoalDoc | undefined> {
     let updated: GoalDoc | undefined;
     await this.options.tx.run(agentId, async tx => {
       const freshSnap = await tx.refresh();
@@ -2589,7 +2665,15 @@ private random: () => number;
    */
   private async reconcileMissedTurn(agentId: string, goal: GoalDoc, snap: GoalAgentSnapshot): Promise<GoalDoc> {
     // R57 第四轮 C/T2：只补判“目标基线之后开始、宿主明确给出整轮关注原因”的回合；过程工具失败/取消/部分文本一律不推定整轮结论。
-    if (goal.baselineAt === undefined || goal.paused === true || goal.obstruction !== undefined) return goal;
+    if (goal.paused === true || goal.obstruction !== undefined) return goal;
+    if (goal.baselineAt === undefined) {
+      // 续派缺陷3：升级前目标无基线；已有 lastTurn 则以它为基线，连 lastTurn 都没有则登记当前最新回合且本轮不补判历史。
+      const initial = await this.hostTurnBaseline(agentId);
+      if (!initial.ok) return goal;
+      const baselineTurnId = goal.lastTurn ? goal.lastTurn.turnId : initial.turnId;
+      const migrated = await this.patchGoal(agentId, (fresh, at) => stripUndefinedDeep({ ...fresh, updatedAt: at, baselineTurnId, baselineAt: at }));
+      return migrated ?? goal;
+    }
     if (!(snap.status === "idle" || snap.status === "closed" || snap.status === "error") || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || (snap.backgroundWork?.count ?? 0) > 0) return goal;
     const pending = goal.continuationIntent;
     if (pending && pending.sentAt === undefined) return goal;
@@ -2702,7 +2786,7 @@ private random: () => number;
       const page: any = await this.withTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 30, wholeTurns: true })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       if (page?.hasOlder === true && !page.startCursor) return { ok: false, turnId: null };
       for (const entry of [...(page?.entries ?? [])].reverse()) {
-        if (typeof entry.turnId === "string" && entry.turnId.length > 0 && entry.item?.type === "user_message") return { ok: true, turnId: entry.turnId };
+        if (typeof entry.turnId === "string" && entry.turnId.length > 0) return { ok: true, turnId: entry.turnId };
       }
       return { ok: true, turnId: null };
     } catch { return { ok: false, turnId: null }; }
