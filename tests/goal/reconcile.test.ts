@@ -114,7 +114,7 @@ function createFakePaseo() {
   };
 }
 
-function setup() {
+function setup(options: { cadence?: import("../../shared/goal/cadence.ts").GoalCadenceOverrides; random?: () => number } = {}) {
   const fake = createFakePaseo();
   const clock = createClock();
   const logs: string[] = [];
@@ -127,6 +127,8 @@ function setup() {
     continuationDelayMs: 1500,
     resumeWindowMs: 30_000,
     reconcileDebounceMs: 200,
+    cadence: options.cadence,
+    random: options.random ?? (() => 0),
   });
   const openRequest = (agentId: string, provider: string, overrides: Record<string, unknown> = {}) => ({
     agentId, provider, cwd: "/w", workspaceId: "ws", reason: "resume", purpose: "interactive", title: null,
@@ -215,7 +217,7 @@ test("reconcile 启动扫描：只有持久化事实为上一回合 completed �
   await tx3.dispose();
 });
 
-test("reconcile 回合失败：停在受阻 turn_failed，零续跑、零重试、零次数消耗；时间再长也不恢复", async () => {
+test("reconcile 回合失败（R57改）：落盘 turn_failed 并进入等待重试，零耗次；到计划点自动续跑一次", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "失败目标" });
@@ -224,15 +226,23 @@ test("reconcile 回合失败：停在受阻 turn_failed，零续跑、零重试�
   assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed");
   assert.equal(f.sends.length, 0);
   assert.equal(f.goal("a")!.continuationCount, 0, "失败不消耗次数");
-  assert.equal(f.clock.pending(), 0, "没有重试/确认定时器");
-  for (const delay of [30_000, 120_000, 300_000, 600_000]) {
-    f.clock.advance(delay);
-    await flush();
-    assert.equal(f.sends.length, 0, "任何时间推移都不重试/不续跑");
-  }
-  assert.equal(f.goal("a")!.obstruction?.reason, "turn_failed");
-  assert.equal(f.goal("a")!.continuationCount, 0);
-  assert.deepEqual(runtimeOf(f, "a"), { ...runtimeOf(f, "a"), state: "blocked", reason: "turn_failed", action: "none", text: "受阻 · 回合失败" });
+  const plan = f.goal("a")!.retryPlan!;
+  assert.equal(plan.mode, "transient");
+  assert.equal(plan.reason, "turn_failed");
+  assert.equal(plan.failures, 1);
+  assert.ok(plan.at - f.clock.now() >= 60_000 && plan.at - f.clock.now() <= 120_000, "首次临时失败1分钟后重试+0～60s错峰");
+  assert.equal(f.clock.pending(), 1, "仅一个重试唤醒定时器");
+  assert.equal(runtimeOf(f, "a").state, "waiting_retry");
+  assert.equal(runtimeOf(f, "a").reason, "turn_failed");
+  f.clock.advance(plan.at - f.clock.now() - 1); await flush();
+  assert.equal(f.sends.length, 0, "未到计划点零发送");
+  f.clock.advance(1); await flush();
+  assert.equal(f.sends.length, 1, "R57 到点自动重试恰好一次");
+  assert.equal(f.goal("a")!.continuationCount, 1);
+  assert.equal(f.goal("a")!.obstruction, undefined);
+  assert.equal(f.goal("a")!.retryPlan, undefined);
+  assert.equal(runtimeOf(f, "a").state, "resuming");
+  assert.equal(runtimeOf(f, "a").action, "none", "已发出续跑等回合开始，不重复");
 });
 
 test("reconcile 手动 Stop：user_stopped 不自动恢复；用户点「继续」清零并恢复一次", async () => {
@@ -258,8 +268,8 @@ test("reconcile 手动 Stop：user_stopped 不自动恢复；用户点「继续�
   assert.equal(f.goal("a")!.continuationCount, 1);
 });
 
-test("reconcile 续跑上限：第 31 个自动回合起停在 max_continuations（已停）；resume 清零计数后恢复", async () => {
-  const f = setup();
+test("reconcile 续跑上限（R57改）：无总次数上限，第31个自动回合仍继续并计数31；resume清零重新计数", async () => {
+  const f = setup({ cadence: { frequencyLimit: 100 }, random: () => 0 });
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "上限目标" });
   await f.turnAfter("a", "claude", "t0", { kind: "completed" });
@@ -288,13 +298,14 @@ test("reconcile 续跑上限：第 31 个自动回合起停在 max_continuations
   ]);
   await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId, outcome: { kind: "completed" } });
   await flush();
-  assert.equal(f.sends.length, 30, "次数用尽不再发送第 31 条");
-  assert.equal(f.goal("a")!.obstruction?.reason, "max_continuations");
-  assert.equal(runtimeOf(f, "a").state, "stopped");
+  assert.equal(f.sends.length, 31, "R57 不限总次数：第31个自动回合正常发送下一条续跑");
+  assert.equal(f.goal("a")!.obstruction, undefined);
+  assert.equal(f.goal("a")!.continuationCount, 31);
+  assert.equal(runtimeOf(f, "a").state, "resuming");
   const resumed = await f.engine.control({ agentId: "a", action: "resume" });
   await flush();
   assert.equal(resumed.goal!.continuationCount, 1, "resume 清零后立即续跑一次（0→1）");
-  assert.equal(f.sends.length, 31, "清零后恢复续跑");
+  assert.equal(f.sends.length, 32, "清零后立即恢复再发送一条");
 });
 
 test("reconcile 单轨：antigravity 回合结束由引擎统一接管，无原生宽限等待", async () => {
@@ -329,7 +340,7 @@ test("reconcile 旧文档兼容：native_loop_lost 阻碍在真实用户回合�
   assert.equal("loop" in f.goal("a")!, false);
 });
 
-test("reconcile sendGoal 失败：转受阻 send_failed，零次数消耗、零重试；清除故障也不自动重发", async () => {
+test("reconcile sendGoal 失败（R57改）：按临时错误 send_failed 排计划、零耗次；发送恢复后到点自动重试一条", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "发送失败目标" });
@@ -339,19 +350,16 @@ test("reconcile sendGoal 失败：转受阻 send_failed，零次数消耗、零�
   assert.equal(f.goal("a")!.obstruction?.reason, "send_failed");
   assert.equal(f.sends.length, 0);
   assert.equal(f.goal("a")!.continuationCount, 0, "发送失败不消耗次数");
+  assert.equal(f.goal("a")!.retryPlan?.reason, "send_failed");
+  assert.equal(f.goal("a")!.retryPlan?.mode, "transient");
   f.sendFailures.delete("a");
-  f.clock.advance(600_000);
-  await flush();
-  assert.equal(f.sends.length, 0, "不按时间重试");
-  assert.equal(runtimeOf(f, "a").state, "blocked");
-  assert.equal(runtimeOf(f, "a").reason, "send_failed");
-  // 用户点「继续」才恢复。
-  await f.engine.control({ agentId: "a", action: "resume" });
-  await flush();
-  assert.equal(f.sends.length, 1, "用户继续后发送成功一次");
+  const plan = f.goal("a")!.retryPlan!;
+  f.clock.advance(plan.at - f.clock.now()); await flush();
+  assert.equal(f.sends.length, 1, "R57 发送恢复后到点自动重试成功一次");
+  assert.equal(f.goal("a")!.continuationCount, 1);
 });
 
-test("reconcile 确认窗口内无回合开始：转受阻 relay_missed，只显示不重发", async () => {
+test("reconcile 确认窗口内无回合开始（R57改）：转 relay_missed 临时错误并排下一计划；同失败回合可按新计划重试一次", async () => {
   const f = setup();
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "接力目标" });
@@ -364,11 +372,17 @@ test("reconcile 确认窗口内无回合开始：转受阻 relay_missed，只显
   f.clock.advance(30_000);
   await flush();
   assert.equal(f.goal("a")!.obstruction?.reason, "relay_missed");
-  assert.equal(runtimeOf(f, "a").state, "blocked");
+  assert.equal(f.goal("a")!.retryPlan?.reason, "relay_missed");
+  assert.equal(f.goal("a")!.retryPlan?.mode, "transient");
+  assert.equal(runtimeOf(f, "a").state, "waiting_retry");
   assert.equal(runtimeOf(f, "a").reason, "relay_missed");
-  f.clock.advance(600_000);
-  await flush();
-  assert.equal(f.sends.length, 1, "确认失败不自动重发");
+  const plan = f.goal("a")!.retryPlan!;
+  assert.ok(plan.id.includes("relay_missed"));
+  f.clock.advance(plan.at - f.clock.now() - 1); await flush();
+  assert.equal(f.sends.length, 1, "原确认窗内不重发");
+  f.clock.advance(1); await flush();
+  assert.equal(f.sends.length, 2, "到新计划点按新计划标识重试恰好一次");
+  assert.equal(f.goal("a")!.continuationCount, 2);
 });
 
 test("reconcile 会话 error/closed（147-S 契约更新为150）：实时状态绝不落盘成阻碍，error 无资格现场显示受阻，closed 同 idle", async () => {
@@ -431,5 +445,5 @@ test("reconcile 真实用户回合正常结束：清除受阻与计数，重新�
   await flush();
   assert.equal(f.goal("a")!.obstruction, undefined);
   assert.equal(f.sends.length, 1, "错误后用户回合正常结束恢复续跑一次");
-  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
 });

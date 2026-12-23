@@ -195,7 +195,7 @@ test("GoalPanel 查看态：全文/状态/Provider/模型/续跑次数；结构�
   expect(texts).toContain("状态：进行中");
   expect(texts).toContain("Provider：claude");
   expect(texts).toContain("模型：qwen4-max");
-  expect(texts).toContain("已续跑 2/30");
+  expect(texts).toContain("已续跑 2 次");
   await unmountStructure(renderer);
 });
 
@@ -357,7 +357,7 @@ test("GoalPanel 清除：二次确认防误触；确认经 RPC delete 并关闭�
   assertNoNestedButtons(renderer.toJSON());
   // 取消回到查看态。
   await pressByLabel(renderer, "取消清除");
-  expect(textsOf(renderer.toJSON()).join(" ")).toContain("已续跑 2/30");
+  expect(textsOf(renderer.toJSON()).join(" ")).toContain("已续跑 2 次");
   // 再次清除并确认。
   await pressByLabel(renderer, "清除会话目标");
   await pressByLabel(renderer, "确认清除会话目标");
@@ -377,7 +377,7 @@ test("GoalPanel 清除失败：脱敏错误展示并回到查看态，不关闭�
   expect(texts).toContain("[REDACTED]");
   expect(texts).not.toContain("hunter2hunter2");
   expect(closed).toBe(0);
-  expect(texts).toContain("已续跑 2/30"); // 回到查看态
+  expect(texts).toContain("已续跑 2 次"); // 回到查看态
   await unmountStructure(renderer);
 });
 
@@ -886,7 +886,7 @@ test("派单106-A：查看/确认清除双态三段骨架——Markdown 在 Scro
     expect(md.props.children).toBe("完成统一会话工作台的全部实测验证");
     expect(renderer.root.findAll((n: any) => (n.type as string) === "TextInput").length).toBe(0);
     expect(flat.some((n) => n.props?.accessibilityRole === "switch")).toBe(false);
-    expect(textsOf(tree).join(" ")).toContain("已续跑 2/30");
+    expect(textsOf(tree).join(" ")).toContain("已续跑 2 次");
   };
   // ---- 桌面 web 分支 ----
   const renderer = await renderStructure(h(GoalPanel, panelProps()));

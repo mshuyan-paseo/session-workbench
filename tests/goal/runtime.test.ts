@@ -98,6 +98,9 @@ test("decide 6 对话中：目标受阻或已停时真实会话在跑 → 未运
     [{ reason: "turn_failed", since: NOW - 1 }, "未运行 · 回合失败"],
     [{ reason: "user_stopped", since: NOW - 1 }, "未运行 · 上一回合被中止"],
     [{ reason: "max_continuations", since: NOW - 1 }, "未运行 · 续跑次数已用尽"],
+    [{ reason: "unrecoverable", since: NOW - 1 }, "未运行 · 不可恢复错误"],
+    [{ reason: "too_frequent", since: NOW - 1 }, "未运行 · 续跑过于频繁"],
+    [{ reason: "retry_exhausted", since: NOW - 1 }, "未运行 · 重试期限已到"],
     [{ reason: "no_progress", since: NOW - 1 }, "未运行 · 没有新进展"],
     [{ reason: "quota_wait", since: NOW - 1 }, "未运行 · 额度已用完"],
   ];
@@ -148,7 +151,7 @@ test("decide 8 受阻：失败回合/发送失败/额度用尽分别如实显示
     assert.equal(r.text, `受阻 · ${GOAL_STOP_REASON_LABEL[reason]}`);
   }
   assert.equal(GOAL_STOP_REASON_LABEL.quota_wait, "额度已用完");
-  assert.ok((goalDecisionHint(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live())) ?? "").includes("不会自动重试"));
+  assert.ok((goalDecisionHint(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live())) ?? "").includes("自动重试"), "R57：临时失败按节奏自动重试");
   // 派单150：error 无接力/继续资格只现场显示受阻（优先 lastTurn 失败分类，否则会话报错），closed 与 idle 同判定。
   const err = d(doc({ lastTurn: completed() }), live({ status: "error" }));
   assert.equal(err.state, "blocked");
@@ -167,7 +170,7 @@ test("decide 8 受阻：失败回合/发送失败/额度用尽分别如实显示
 });
 // ---- 第 9 行：已停 ----
 test("decide 9 已停：被中止/达到上限/连续无进展 → 已停 · 原因，等用户", () => {
-  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["max_continuations", "续跑次数已用尽"], ["no_progress", "没有新进展"]] as const) {
+  for (const [reason, label] of [["user_stopped", "上一回合被中止"], ["max_continuations", "续跑次数已用尽"], ["no_progress", "没有新进展"], ["unrecoverable", "不可恢复错误"], ["too_frequent", "续跑过于频繁"], ["retry_exhausted", "重试期限已到"]] as const) {
     const r = d(doc({ obstruction: { reason, since: NOW - 1 }, lastTurn: completed() }), live());
     assert.equal(r.state, "stopped");
     assert.equal(r.reason, reason);
@@ -248,7 +251,8 @@ test("decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对�
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live({ waitingOn: 1 })).state, "waiting");
   // 受阻/已停压过可续跑。
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live()).state, "blocked");
-  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
+  assert.equal(d(doc({ obstruction: { reason: "max_continuations", since: NOW }, lastTurn: completed() }), live()).state, "stopped", "旧文档经154-B迁移出的只读旧结论仍如实显示已停");
+  assert.equal(d(doc({ obstruction: { reason: "too_frequent", since: NOW }, lastTurn: completed() }), live()).state, "stopped");
 });
 
 // ---- 旧文档 loop.state 经入口迁移为新字段后再判定 ----
@@ -282,17 +286,18 @@ test("decide 旧文档兼容：loop.state 换算为事实、不再写回结论�
 });
 
 test("decide 文案与提示：状态标签表齐全，受阻/已停都有恢复指引，无进展上限为 3", () => {
-  for (const key of ["hidden", "paused", "unknown", "waiting_user", "running", "conversing", "waiting", "blocked", "stopped", "resuming"] as const) {
+  for (const key of ["hidden", "paused", "unknown", "waiting_user", "running", "conversing", "waiting", "blocked", "stopped", "waiting_retry", "resuming"] as const) {
     assert.equal(typeof GOAL_DECISION_LABEL[key], "string");
   }
   assert.equal(GOAL_DECISION_LABEL.waiting_user, "等待你确认");
   assert.equal(GOAL_DECISION_LABEL.resuming, "即将继续");
   assert.equal(GOAL_NO_PROGRESS_LIMIT, 3);
-  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused"] as const) {
+  for (const reason of ["turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "user_stopped", "max_continuations", "no_progress", "user_paused", "unrecoverable", "too_frequent", "retry_exhausted"] as const) {
     assert.ok(GOAL_STOP_REASON_LABEL[reason].length > 0);
     assert.ok(GOAL_STOP_REASON_HINT[reason].includes("继续") || GOAL_STOP_REASON_HINT[reason].includes("清除") || GOAL_STOP_REASON_HINT[reason].includes("会话"), `${reason} 有恢复指引`);
   }
-  assert.ok(GOAL_STOP_REASON_HINT.quota_wait.includes("不会自动重试"));
+  assert.ok(GOAL_STOP_REASON_HINT.quota_wait.includes("自动重试"), "R57：额度按重置时间/节奏自动重试");
+  assert.ok(!GOAL_STOP_REASON_HINT.quota_wait.includes("不会自动重试"));
   assert.ok(GOAL_STOP_REASON_HINT.user_paused.includes("普通对话不会解除暂停"));
   // 派单145：手动停止由真实用户的下一条消息解除，提示不得再暗示只能点「继续」才恢复。
   assert.ok(GOAL_STOP_REASON_HINT.user_stopped.includes("直接发消息"), "user_stopped 提示说明发消息即可恢复");

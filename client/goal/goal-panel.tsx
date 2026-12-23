@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { Icon, Markdown, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -324,13 +324,13 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
     : runtime.state === "running" ? c.statusSuccess
     : runtime.state === "waiting" ? c.accent
     : runtime.state === "unknown" || runtime.state === "hidden" ? c.foregroundMuted
-    : c.statusWarning; // resuming / paused / waiting_user 橙
+    : c.statusWarning; // resuming / paused / waiting_user / waiting_retry 橙（等待重试非故障，不用危险红）
   const hint = goalDecisionHint(runtime);
 
   return (
     <View
       testID="session-goal-panel"
-      style={{ width: compact ? "100%" : 380, maxWidth: "100%", ...(goal ? { flex: 1 } : { flexShrink: 1 }), minHeight: 0, paddingTop: compact ? 0 : 8, paddingBottom: 8, paddingHorizontal: 12, gap: m.gap }}
+      style={{ width: compact ? "100%" : 380, maxWidth: Platform.OS === "web" ? ("72vw" as unknown as number) : "100%", ...(Platform.OS === "web" ? { marginLeft: "max(0px, calc(420px - 100vw))" as unknown as number } : {}), ...(goal ? { flex: 1 } : { flexShrink: 1 }), minHeight: 0, paddingTop: compact ? 0 : 8, paddingBottom: 8, paddingHorizontal: 12, gap: m.gap }}
     >
       {!goal ? (
         error ? (
@@ -349,14 +349,14 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
         <>
           {/* 顶部固定区（派单 106-A）：查看/确认清除双态共用同一三段骨架，原地切换零跳动。flexShrink: 0 永不被长目标顶出裁切边界。 */}
           <View testID="goal-panel-header" style={{ flexShrink: 0, gap: m.gap }}>
-            {/* 第一行（原位保留不动）：执行状态（含停止原因）+ 已续跑 n/30，双态全部显示。 */}
+            {/* 第一行（原位保留不动）：执行状态（含等待重试原因+本地时间/停止原因）+ 已续跑 N 次（不限总次数）。 */}
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: m.gap }}>
               {runtime && (
                 <Text style={{ fontSize: sm, color: statusColor }}>
                   {`执行：${runtime.text}`}
                 </Text>
               )}
-              <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount}/${goal.maxContinuations}`}</Text>
+              <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount} 次`}</Text>
             </View>
             {/* 第二行（同一排按钮槽，统一 minHeight）：双态原地切换；兄弟 Pressable + 官方 Icon，绝不嵌套。 */}
             {mode === "confirm-delete" ? (

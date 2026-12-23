@@ -120,7 +120,7 @@ export function buildGoalRelayMessage(doc: GoalDoc): string {
  */
 export function buildGoalContinuationMessage(doc: GoalDoc, continuationNumber: number, openRequirements?: string): string {
   const lines = [
-    `【目标模式续跑 ${continuationNumber}/${doc.maxContinuations}】`,
+    `【目标模式续跑 ${continuationNumber}】`,
     "会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：",
     goalBlock(doc.text),
     "请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。",

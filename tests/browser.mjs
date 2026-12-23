@@ -829,30 +829,109 @@ try {
     assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '清除会话目标']);
     assert.equal(await goalPanel().locator('[data-markdown="true"]').count(), 1);
   });
-  await check('派单143-B G17: quota_wait 只显示受阻·额度已用完与等用户处理的恢复提示（不自动重试/不假黄接力中），原因行 440px 壳体完整可见', async () => {
-    // F4：全账号耗尽等待（写侧 quotaWaiting:true → 引擎写 stalled/quota_wait）期间，
-    // 面板红色原因直白显示「所有账号额度已用尽，等待账号额度恢复后自动续跑」，
-    // 绝不因写侧心跳保鲜而永久停留假黄「接力中」。真实浏览器渲染 + 真实布局量取。
-    await page.evaluate(({ shortGoal }) => {
-      window.fixture.seedGoal('a1', shortGoal, { loop: { state: 'stalled', reason: 'quota_wait', since: Date.now(), attempts: 0, lastTurnId: null } });
-      window.fixture.setAgentStatus('a1', 'error');
-    }, { shortGoal: SHORT_GOAL });
-    const header = goalPanel().locator('[data-testid="goal-panel-header"]');
-    await header.filter({ hasText: '受阻 · 额度已用完' }).waitFor({ state: 'visible' });
-    const headerText = await header.textContent();
-    assert.ok(headerText.includes('受阻 · 额度已用完'), '新状态机如实显示受阻原因');
-    assert.ok(headerText.includes('不会自动重试'), '提示不自动重试，等用户处理');
-    assert.ok(headerText.includes('继续'), '提供恢复按钮');
-    assert.ok(!headerText.includes('接力中'), 'quota_wait 期间绝不显示假黄接力中');
-    assert.ok(!headerText.includes('等待账号额度恢复后自动续跑'), '不再承诺自动续跑');
-    await assertVisibleInShell(header);
-    const shell = await rectOf(GOAL_SHELL);
-    assert.ok(shell && shell.height > 0 && shell.height <= 440, `bounded shell: ${shell && shell.height}`);
+  await check('派单143-B G17（R57改）真实浏览器：等待重试与频繁停下两状态，桌面1200与390宽文案不溢出、截图留存', async () => {
     await mkdir(evidenceDir, { recursive: true });
-    await page.screenshot({ path: join(evidenceDir, 'dispatch109b-goal-quota-wait.png') });
+    const header = goalPanel().locator('[data-testid="goal-panel-header"]');
+    const seedWaiting = async () => {
+      await page.evaluate(({ shortGoal }) => {
+        const now = Date.now();
+        window.fixture.seedGoal('a1', shortGoal, {
+          obstruction: { reason: 'quota_wait', since: now - 1000 },
+          retryPlan: { id: 'browser-plan-1', at: now + 8 * 60_000 + 30_000, reason: 'quota_wait', failures: 1, firstFailureAt: now - 1000, mode: 'quota_reset' },
+          failureStreak: { count: 1, firstFailureAt: now - 1000, kind: 'quota' },
+        });
+        window.fixture.setAgentStatus('a1', 'error');
+      }, { shortGoal: SHORT_GOAL });
+      await header.filter({ hasText: '额度已用完 · ' }).waitFor({ state: 'visible' });
+    };
+    const seedFrequent = async () => {
+      await page.evaluate(({ shortGoal }) => {
+        window.fixture.seedGoal('a1', shortGoal, {
+          obstruction: { reason: 'too_frequent', since: Date.now() },
+          lastTurn: { turnId: 't-frequent', outcome: 'completed', at: Date.now() - 1000 },
+        });
+        window.fixture.setAgentStatus('a1', 'idle');
+      }, { shortGoal: SHORT_GOAL });
+      await header.filter({ hasText: '已停 · 续跑过于频繁' }).waitFor({ state: 'visible' });
+    };
+    const assertNoOverflow = async (label) => {
+      const metrics = await page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="session-goal-panel"]');
+        const head = document.querySelector('[data-testid="goal-panel-header"]');
+        const rect = panel.getBoundingClientRect();
+        return { viewport: innerWidth, panelLeft: rect.left, panelRight: rect.right, panelWidth: rect.width, headScroll: head.scrollWidth, headClient: head.clientWidth, bodyScroll: document.documentElement.scrollWidth };
+      });
+      // 390 宽下宿主 AnchoredSurface 以触发器为锚水平定位；R57 将 web compact 面板宽收至 80vw，面板与页面均须完整落在视口内。
+      assert.ok(metrics.panelLeft >= -1 && metrics.panelRight <= metrics.viewport + 1, `${label}: panel within viewport ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.panelWidth <= metrics.viewport && metrics.headClient <= metrics.viewport, `${label}: panel width fits viewport ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.headScroll <= metrics.headClient + 2, `${label}: header copy no horizontal overflow ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.bodyScroll <= metrics.viewport + 1, `${label}: page no horizontal overflow ${JSON.stringify(metrics)}`);
+    };
+    await seedWaiting();
+    for (const [width, tag] of [[1200, 'desktop'], [390, 'mobile390']]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(120);
+      const text = await goalPanel().textContent();
+      assert.ok(text.includes('额度已用完 · ') && text.includes('自动继续'), '等待重试展示原因与本地时间(自动继续)');
+      assert.ok(text.includes('已续跑 2 次'), '只显示已续跑 N 次');
+      assert.ok(!text.includes('/30') && !text.includes('2/30'), '不再显示 x/30');
+      assert.ok(!text.includes('接力中') && !text.includes('不会自动重试'), '不显示旧文案');
+      await assertNoOverflow(`waiting-${tag}`);
+      await page.screenshot({ path: join(evidenceDir, `fix151-waiting-retry-${tag}.png`) });
+    }
+    await seedFrequent();
+    for (const [width, tag] of [[1200, 'desktop'], [390, 'mobile390']]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(120);
+      const text = await goalPanel().textContent();
+      assert.ok(text.includes('已停 · 续跑过于频繁'), '频繁停下如实显示已停原因');
+      assert.ok(text.includes('已续跑 2 次'), '只显示已续跑 N 次');
+      assert.ok(text.includes('5 分钟内已自动续跑 5 次') && text.includes('继续'), '彻底停下显示恢复办法');
+      assert.ok(!text.includes('/30') && !text.includes('2/30'), '频繁停下不再显示旧上限');
+      await assertNoOverflow(`frequent-${tag}`);
+      await page.screenshot({ path: join(evidenceDir, `fix151-too-frequent-${tag}.png`) });
+    }
+    await page.setViewportSize({ width: 1200, height: 900 });
     // 恢复运行态，不影响后续暂停/继续用例。
     await page.evaluate(({ shortGoal }) => { window.fixture.setAgentStatus('a1', 'running'); window.fixture.seedGoal('a1', shortGoal); }, { shortGoal: SHORT_GOAL });
     await header.filter({ hasText: '运行中' }).waitFor({ state: 'visible' });
+  });
+  await check('R57-P1 目标胶囊等待重试显示下次续跑本地时间：真实桌面1200与390宽截图', async () => {
+    await mkdir(evidenceDir, { recursive: true });
+    const target = Math.ceil((Date.now() + 8 * 60_000) / 60_000) * 60_000;
+    const hh = String(new Date(target).getHours()).padStart(2, '0');
+    const mm = String(new Date(target).getMinutes()).padStart(2, '0');
+    // 仅卸载面板/workbench，保留真实 Composer 内的目标胶囊；注入已受理? 否：失败的持久计划等待到点。
+    await page.evaluate(({ shortGoal, target }) => {
+      window.fixture.unmountWorkbench();
+      const now = Date.now();
+      window.fixture.seedGoal('a1', shortGoal, {
+        continuationCount: 2,
+        obstruction: { reason: 'network_timeout', since: now - 1_000 },
+        lastTurn: { turnId: 't-capsule-wait', outcome: 'failed', message: 'socket hang up', code: 'ECONNRESET', at: now - 1_000 },
+        retryPlan: { id: 'capsule-wait-plan', at: target, reason: 'network_timeout', failures: 2, firstFailureAt: now - 70_000, mode: 'transient' },
+        failureStreak: { count: 2, firstFailureAt: now - 70_000, kind: 'transient' },
+      });
+      window.fixture.setAgentStatus('a1', 'error');
+    }, { shortGoal: SHORT_GOAL, target });
+    const goalPill = page.getByRole('button', { name: '会话目标', exact: true });
+    await goalPill.waitFor({ state: 'visible' });
+    for (const [width, height, tag] of [[1200, 900, 'desktop'], [390, 800, 'mobile390']]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(180);
+      const label = await goalPill.textContent();
+      assert.ok(label.startsWith('目标 · '), `capsule prefix: ${label}`);
+      assert.ok(label.includes(`网络超时 · ${hh}:${mm} 重试`), `目标胶囊必须含下次续跑本地时刻 ${hh}:${mm}，实际：${label}`);
+      assert.ok(label.includes('重试 ·'), '状态后接摘要分隔');
+      assert.ok(!label.includes('/30') && !label.includes('接力中') && !label.includes('已停'), `等待重试不得显示旧上限/接力中/已停：${label}`);
+      const box = await goalPill.boundingBox();
+      assert.ok(box && box.x >= -1 && box.x + box.width <= width + 1 && box.y >= -1 && box.y + box.height <= height + 1, `${tag}: capsule fully inside viewport ${JSON.stringify(box)}`);
+      await page.screenshot({ path: join(evidenceDir, `fix151-capsule-next-retry-${tag}.png`) });
+    }
+    await page.setViewportSize({ width: 1200, height: 900 });
+    // 恢复 workbench/运行态供后续 G6 起暂停继续回归使用。
+    await page.evaluate(({ shortGoal }) => { window.fixture.setAgentStatus('a1', 'running'); window.fixture.seedGoal('a1', shortGoal); window.fixture.mountWorkbench(); window.fixture.reopenGoalPanel(); }, { shortGoal: SHORT_GOAL });
+    await goalPanel().locator('[data-testid="goal-panel-header"]').filter({ hasText: '运行中' }).waitFor({ state: 'visible' });
   });
   await check('派单79 G6: 暂停→RPC pause 且按钮切「继续」；继续→RPC resume 且切回「暂停」', async () => {
     await page.getByRole('button', { name: '暂停目标模式', exact: true }).click();

@@ -7,6 +7,7 @@ import * as EngineModule from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY } from "../../shared/goal/contracts.ts";
 import { decide } from "../../shared/goal/runtime.ts";
+import { resolveGoalCadence, type GoalCadenceOverrides } from "../../shared/goal/cadence.ts";
 
 /**
  * 派单 143-B（目标模式状态机 / R52）：远端等待防误续跑回归。
@@ -142,7 +143,7 @@ function createFakeHosts() {
   };
 }
 
-function setup() {
+function setup(cadenceOptions: { cadence?: GoalCadenceOverrides; random?: () => number; quotaResetAt?: number } = {}) {
   const agents = new Map<string, any>();
   const timelines = new Map<string, any[]>();
   const localChildren: Array<{ agent: any }> = [];
@@ -185,6 +186,16 @@ function setup() {
       },
     },
     hosts: hosts.api,
+    ...(cadenceOptions.quotaResetAt !== undefined ? {
+      providers: {
+        async listUsage() {
+          return { providers: [{ providerId: "claude", status: "available", windows: [
+            { label: "5小时", usedPct: 100, remainingPct: 0, resetsAt: new Date(cadenceOptions.quotaResetAt!).toISOString() },
+            { label: "周", usedPct: 100, remainingPct: 0, resetsAt: null },
+          ] }] };
+        },
+      },
+    } : {}),
   };
   agents.set("p", {
     id: "p", provider: "claude", model: "m1", status: "idle", metadata: {}, labels: {},
@@ -194,6 +205,7 @@ function setup() {
   const tx = new MetadataTransactionManager(api.agents);
   let nonceSeq = 0;
   const logs: string[] = [];
+  const cadenceConfig = resolveGoalCadence(cadenceOptions.cadence);
   const makeEngine = (sharedTx: any) => new GoalEngine({
     tx: sharedTx, paseo: api, clock,
     nonce: () => `n${++nonceSeq}`,
@@ -201,6 +213,8 @@ function setup() {
     continuationDelayMs: 1500,
     resumeWindowMs: 30_000,
     reconcileDebounceMs: 200,
+    cadence: cadenceOptions.cadence,
+    random: cadenceOptions.random ?? (() => 0),
   });
   const engine = makeEngine(tx);
   const emitUpdate = (agentId = "p") => {
@@ -226,7 +240,7 @@ function setup() {
       return decide({
         doc: parseGoalDoc(a.metadata, "p"),
         live: { status: a.status, waitingOn: a.waitingOn, localWaitingOn: a.localWaitingOn, backgroundWork: a.backgroundWork, nextTurnPending: a.nextTurnPending, pendingPermissions: a.pendingPermissions },
-      }, clock.now());
+      }, clock.now(), 30_000, cadenceConfig);
     },
   };
 }
@@ -323,7 +337,7 @@ test("R52 断线期间子会话完成：重连稳定窗口结束后探测无运�
   assert.equal(f.sends.length, 0, "重连稳定时间未到不得续跑");
   await travel(f.clock, 1_000 + POLL_MS * 2);
   assert.equal(f.sends.length, 1, "稳定后探测远端无运行子会话，恰好续跑一次");
-  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
   assert.equal(f.goal().continuationCount, 1);
   assert.equal(f.goal().remoteWait, undefined, "放行后续跑记录清除 remoteWait");
   assert.ok(f.hosts.probeCalls.length >= 1);
@@ -355,7 +369,7 @@ test("R52 重连后订阅首帧延迟：查询到远端子会话仍运行则继�
   await dropWaiting(f);
   await flush(80);
   assert.equal(f.sends.length, 1, "同连接子完成后恰好续跑一次");
-  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
 });
 
 test("R52 连续多次闪断：每轮重连都重新核验，全程总续跑恰一次", async () => {
@@ -413,7 +427,7 @@ test("R52 主机一直离线：连续 1 小时零续跑零耗次，胶囊如实�
   f.hosts.online("srv-cage", "cage", f.clock.now());
   await travel(f.clock, STABLE_MS + POLL_MS * 2 + 500);
   assert.equal(f.sends.length, 1, "主机恢复且子会话已结束后才续跑");
-  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
   assert.ok(!f.sends[0]!.text.includes("等待上限提醒"));
   assert.equal(f.goal().continuationCount, 1);
 });
@@ -829,7 +843,7 @@ test("R52 运行中派出远端子会话后主机离线：waitingOn 归零且回
   f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
   await travel(f.clock, POLL_MS + 500, 250);
   assert.equal(f.sends.length, 1, "探针确认远端无运行子会话后恰续跑一次");
-  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
   assert.equal(f.goal().continuationCount, 1);
   assert.equal(f.goal().remoteWait, undefined);
   await travel(f.clock, 5_000, 250);
@@ -912,9 +926,146 @@ test("R52 从未派出远端子会话的目标：即使存在长期离线的无�
   await travel(f.clock, 200);
   await normalTurnEnds(f);
   assert.equal(f.sends.length, 1, "从未有远端等待的目标不得因无关主机离线停止续跑");
-  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+  assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
   assert.equal(f.goal().continuationCount, 1);
   assert.equal(f.goal().remoteWait, undefined);
   assert.equal(f.hosts.listCalls(), 0);
   assert.equal(f.hosts.clientCalls(), 0);
+});
+
+// ---- 派单151追加（复测）：R57 节奏重试 × R52 远端等待/断线未确认 ----
+const CADENCE_RW = {
+  transientBackoffMs: [1_000, 2_000, 3_000, 4_000, 5_000], transientSteadyMs: 6_000, transientWindowMs: 600_000,
+  quotaUnknownIntervalMs: 1_500, quotaUnknownWindowMs: 600_000,
+  quotaResetBaseDelayMs: 1_000, quotaResetMaxDelayMs: 2_000, jitterMaxMs: 0,
+  frequencyWindowMs: 300_000, frequencyLimit: 100,
+};
+
+/** 真实宿主 R52 路径：running 快照 waitingOn>local → 立刻捕获远端候选事实；随后断线归零、本轮以临时错误结束。 */
+async function armRemoteThenFail(f: Fixture, error: { message: string; code?: string }) {
+  f.hosts.online("srv-cage", "cage", BASE);
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+  await beginRunningGoal(f, "R57 远端等待遇临时失败");
+  f.agent().waitingOn = 1;
+  f.agent().localWaitingOn = 0;
+  f.emitUpdate();
+  await travel(f.clock, 200);
+  assert.deepEqual(f.goal().remoteWait?.hosts?.map((h: any) => h.serverId), ["srv-cage"], "运行中快照已立即落盘远端事实");
+  // 同一回合内主机断线、宿主等待数归零，随后本回合失败（宿主 error 镜像）。远端事实未核实前不得被重试节奏越过。
+  f.hosts.offline("srv-cage", "cage", BASE);
+  f.agent().waitingOn = 0;
+  f.agent().localWaitingOn = 0;
+  f.agent().status = "error";
+  await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "u-run", outcome: { kind: "failed", error } });
+  await flush(120);
+}
+
+async function releaseRemoteAndAssertOnce(f: Fixture) {
+  // 主机恢复在线（新 connectedAt）且远端记录的无运行子会话，宿主实时回到 idle。
+  f.hosts.online("srv-cage", "cage", f.clock.now());
+  f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "idle", labels: { "paseo.parent-agent-id": "p" } }]);
+  f.agent().status = "idle";
+  f.agent().waitingOn = 0;
+  f.agent().localWaitingOn = 0;
+  f.emitUpdate();
+  await travel(f.clock, STABLE_MS + POLL_MS * 3 + 1_000, 250);
+  assert.equal(f.sends.length, 1, "远端等待确认解除后，到期计划恰好续跑一次");
+  assert.equal(f.goal().continuationCount, 1);
+  assert.equal(f.goal().remoteWait, undefined);
+  assert.equal(f.goal().retryPlan, undefined);
+  assert.equal(f.goal().obstruction, undefined);
+  assert.equal(f.goal().awaitingAutoTurn, true);
+  assert.ok(f.sends[0]!.messageId.startsWith("session-workbench:goal-continue:"));
+  const sentAt = f.clock.now();
+  await travel(f.clock, 5_000, 250);
+  assert.equal(f.sends.length, 1, "释放后不重复触发同一计划");
+  assert.ok(f.clock.now() - sentAt >= 5_000);
+}
+
+test("R57-W1 远端等待未解除（宿主 error 镜像）：1/2/5/10/30 分钟退避各档计划都不得触发/不挂重试定时器；解除后到期计划恰发一次", async () => {
+  for (let tier = 0; tier < CADENCE_RW.transientBackoffMs.length; tier++) {
+    const f = setup({ cadence: CADENCE_RW, random: () => 0 });
+    try {
+      await beginRunningGoal(f, `R57 远端等待 × 临时退避第${tier + 1}档`);
+      // 复现运行中即时捕获。
+      f.hosts.online("srv-cage", "cage", BASE);
+      f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+      // beginRunningGoal 已启动；触发权威 waitingOn>local 快照。
+      f.agent().waitingOn = 1; f.agent().localWaitingOn = 0; f.emitUpdate();
+      await travel(f.clock, 200);
+      assert.deepEqual(f.goal().remoteWait?.hosts?.map((h: any) => h.serverId), ["srv-cage"]);
+      // 预置已有连续失败串，下一真实失败应落对应档位（注入缩短值 1/2/3/4/5 秒分别代表生产 1/2/5/10/30 分钟）。
+      if (tier > 0) {
+        const seeded = f.goal();
+        seeded.failureStreak = { count: tier, firstFailureAt: f.clock.now() - 10_000, kind: "transient" };
+        f.agent().metadata[GOAL_METADATA_KEY] = seeded;
+      }
+      f.hosts.offline("srv-cage", "cage", BASE);
+      f.agent().waitingOn = 0; f.agent().localWaitingOn = 0; f.agent().status = "error";
+      const failedAt = f.clock.now();
+      await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "u-run", outcome: { kind: "failed", error: { message: "socket hang up", code: "ECONNRESET" } } });
+      await flush(120);
+      const g = f.goal();
+      assert.equal(g.retryPlan?.failures, tier + 1, `第${tier + 1}次连续失败`);
+      assert.equal(g.retryPlan?.reason, "network_timeout");
+      assert.equal(g.retryPlan?.mode, "transient");
+      assert.equal(g.retryPlan?.at - failedAt, CADENCE_RW.transientBackoffMs[tier], "该档退避时间已按规则算好并持久化");
+      assert.ok(g.remoteWait && g.remoteWait.hosts.length > 0, "断线未核实期间远端事实保持");
+      assert.equal(f.clock.pending(), 0, "有未解除远端等待时，不得挂上会触发的重试/确认唤醒定时器");
+      assert.equal(f.sends.length, 0, "失败本身零发送");
+      await travel(f.clock, g.retryPlan!.at - f.clock.now() + 500, 100);
+      f.emitUpdate(); await flush(80);
+      assert.equal(f.sends.length, 0, `计划到点(${tier + 1}档)但远端仍未解除：零发送、不耗次`);
+      assert.equal(f.goal().continuationCount, 0);
+      assert.equal(f.goal().retryPlan?.id, g.retryPlan!.id, "计划未被误消费，保留原 id/at 等待解除");
+      await releaseRemoteAndAssertOnce(f);
+      assert.equal(f.goal().failureStreak?.count, tier + 1, "解除后只执行原计划一次，失败串直到该自动回合成功才清零");
+    } finally { await f.engine.dispose(); }
+  }
+});
+
+test("R57-W2 远端等待未解除：限额已知重置到点也不得触发；确认解除后已到期计划只续跑一次", async () => {
+  const resetAt = BASE + 8_000;
+  const f = setup({ cadence: CADENCE_RW, random: () => 0, quotaResetAt: resetAt });
+  try {
+    await beginRunningGoal(f, "R57 远端等待 × 限额重置到点");
+    f.hosts.online("srv-cage", "cage", BASE);
+    f.hosts.setChildren("srv-cage", [{ id: "child-1", status: "running", labels: { "paseo.parent-agent-id": "p" } }]);
+    f.agent().waitingOn = 1; f.agent().localWaitingOn = 0; f.emitUpdate();
+    await travel(f.clock, 200);
+    assert.deepEqual(f.goal().remoteWait?.hosts?.map((h: any) => h.serverId), ["srv-cage"]);
+    f.hosts.offline("srv-cage", "cage", BASE);
+    f.agent().waitingOn = 0; f.agent().localWaitingOn = 0; f.agent().status = "error";
+    await f.engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "u-run", outcome: { kind: "failed", error: { message: "rate limit exceeded", code: "rate_limit" } } });
+    await flush(120);
+    const g = f.goal();
+    assert.equal(g.retryPlan?.reason, "quota_wait");
+    assert.equal(g.retryPlan?.mode, "quota_reset");
+    assert.equal(g.retryPlan?.at, resetAt + 1_000, "官方用量窗口最晚 resetsAt + 测试基础60s缩短值1s(错峰0)");
+    assert.equal(f.clock.pending(), 0, "未解除远端等待不挂限额唤醒定时器");
+    assert.equal(f.sends.length, 0);
+    await travel(f.clock, g.retryPlan!.at - f.clock.now() + 700, 100);
+    f.emitUpdate(); await flush(80);
+    assert.ok(f.clock.now() >= g.retryPlan!.at + 700);
+    assert.equal(f.sends.length, 0, "限额重置时刻已过但远端等待未解除：绝不触发");
+    assert.equal(f.goal().retryPlan?.id, g.retryPlan!.id);
+    await releaseRemoteAndAssertOnce(f);
+  } finally { await f.engine.dispose(); }
+});
+
+test("R57-W3 远端等待未解除：限额无重置时间（未知档）到点不得触发；解除后恰好一次", async () => {
+  const f = setup({ cadence: CADENCE_RW, random: () => 0 });
+  try {
+    await armRemoteThenFail(f, { message: "insufficient quota", code: "insufficient_quota" });
+    const g = f.goal();
+    assert.equal(g.retryPlan?.reason, "quota_wait");
+    assert.equal(g.retryPlan?.mode, "quota_unknown");
+    assert.equal(g.retryPlan?.at - g.lastTurn.at, CADENCE_RW.quotaUnknownIntervalMs, "未知限额每30分钟(测试缩短1.5s)");
+    assert.equal(f.clock.pending(), 0, "未解除远端等待不挂未知限额唤醒定时器");
+    await travel(f.clock, g.retryPlan!.at - f.clock.now() + 800, 100);
+    f.emitUpdate(); await flush(80);
+    assert.equal(f.sends.length, 0, "未知限额到点但远端仍未核实：零发送");
+    assert.equal(f.goal().retryPlan?.id, g.retryPlan!.id);
+    await releaseRemoteAndAssertOnce(f);
+  } finally { await f.engine.dispose(); }
 });

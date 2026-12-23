@@ -163,7 +163,7 @@ test("/goal 激活目标：记录 Provider/模型；原生段标记统一 null�
   assert.equal(goal.lastActiveModel, "gemini-3");
   assert.equal(goal.nativeGoalProvider, null, "单一权威引擎不再写原生段标记");
   assert.equal(goal.continuationCount, 0);
-  assert.equal(goal.maxContinuations, 30);
+  assert.equal("maxContinuations" in goal, false, "R57 不再写总次数上限");
 });
 
 test("/goal clear 与 /goal cancel 退出目标模式", async () => {
@@ -411,7 +411,8 @@ test("非 antigravity Provider 回合完成：通用续跑 + 原子计数 + turn
   await flush();
   assert.equal(f.sends.length, 1);
   assert.ok(f.sends[0]!.text.includes("通用目标"));
-  assert.ok(f.sends[0]!.text.includes("续跑 1/30"));
+  assert.ok(f.sends[0]!.text.includes("【目标模式续跑 1】"));
+  assert.ok(!f.sends[0]!.text.includes("/30"));
   // 派单 73-A：续跑 ref 定长 r{revision}-c{序号}-{turnId sha256 前 8 位}，不再拼接原始 turnId。
   assert.match(f.sends[0]!.messageId, /^session-workbench:goal-continue:a:r1-c1-[0-9a-f]{8}:n\d+$/);
   const goal = f.goal("a")!;

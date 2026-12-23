@@ -13,7 +13,6 @@ import { z } from "zod";
 export const GOAL_METADATA_KEY = "session-workbench-goal";
 
 /** 默认续跑上限：达到后自动停止续跑（目标仍 active，等待用户处置）。 */
-export const DEFAULT_MAX_CONTINUATIONS = 30;
 
 export const goalStatusSchema = z.enum(["active", "completed", "cancelled", "deleted"]);
 export type GoalStatus = z.output<typeof goalStatusSchema>;
@@ -34,6 +33,7 @@ export const goalStopReasonSchema = z.enum([
   "network_timeout",
   /** 派单 143-B：Provider/会话进程退出导致回合失败（受阻，等用户）。 */
   "process_exit",
+  /** R57：仅保留给旧文档迁移结果（154-B 唯一入口）的只读旧结论；新引擎不写、不设总次数上限。 */
   "max_continuations",
   /** 派单 143-B：连续 3 次自动续跑回合无任何进展（已停，等用户）。 */
   "no_progress",
@@ -44,6 +44,12 @@ export const goalStopReasonSchema = z.enum([
   "quota_wait",
   "relay_missed",
   "native_loop_lost",
+  /** R57：登录/密钥/权限/模型不存在/上下文超限等不可恢复错误，立即停、零自动重发。 */
+  "unrecoverable",
+  /** R57：任意 5 分钟内已发 5 次，主动停下等用户继续或真实用户消息。 */
+  "too_frequent",
+  /** R57：临时失败自首次起满 24 小时或限额未知满 8 天，有界重试期限到。 */
+  "retry_exhausted",
   "unknown",
 ]);
 export type GoalStopReason = z.output<typeof goalStopReasonSchema>;
@@ -134,8 +140,28 @@ export const goalContinuationIntentSchema = z.object({
   turnId: z.string().nullable(),
   at: z.number().int().nonnegative(),
   sentAt: z.number().int().nonnegative().optional(),
+  /** R57：本次授权实际发送给宿主的唯一 messageId；turn.before 按消息身份区分真实用户抢发与自动续跑，不靠 awaiting 猜测。 */
+  messageId: z.string().min(1).max(400).optional(),
 });
 export type GoalContinuationIntent = z.output<typeof goalContinuationIntentSchema>;
+
+export const goalFailureStreakSchema = z.object({
+  count: z.number().int().nonnegative(),
+  firstFailureAt: z.number().int().nonnegative(),
+  kind: z.enum(["transient", "quota"]),
+});
+export type GoalFailureStreak = z.output<typeof goalFailureStreakSchema>;
+
+/** 每个会话唯一的下次续跑计划（持久化；任何新回合开始/切号/暂停/停止/目标结束即作废）。 */
+export const goalRetryPlanSchema = z.object({
+  id: z.string().min(1).max(240),
+  at: z.number().int().nonnegative(),
+  reason: goalStopReasonSchema,
+  failures: z.number().int().positive(),
+  firstFailureAt: z.number().int().nonnegative(),
+  mode: z.enum(["transient", "quota_reset", "quota_unknown"]),
+});
+export type GoalRetryPlan = z.output<typeof goalRetryPlanSchema>;
 
 export const goalLoopSchema = z.object({
   state: goalLoopStateSchema,
@@ -162,7 +188,8 @@ const rawGoalDocSchema = z.object({
   nativeGoalProvider: z.string().nullable(),
   continuationCount: z.number().int().nonnegative(),
   lastContinuedTurnId: z.string().nullable(),
-  maxContinuations: z.number().int().positive(),
+  /** R57：旧文档只读保留字段（迁移入口不归 R57 改）；新写入不含，运行时不据此限制次数。 */
+  maxContinuations: z.number().int().positive().optional(),
   /** 派单 143-B：用户手动暂停事实（解除只能由 resume 或用户明确要求继续的目标更新）。 */
   paused: z.boolean().optional(),
   /** 派单 143-B：宿主 agent.turn.after 报告的上一回合结果事实。 */
@@ -205,6 +232,11 @@ const rawGoalDocSchema = z.object({
   triggerMessageId: z.string().max(256).optional(),
   /** 修订历史（可选，保留最近 GOAL_HISTORY_LIMIT 条；旧文档无此字段）。 */
   history: z.array(goalHistoryEntrySchema).max(GOAL_HISTORY_LIMIT).optional(),
+  /** R57：唯一持久重试计划与失败串（成功/不可恢复/终态清零）。 */
+  retryPlan: goalRetryPlanSchema.optional(),
+  failureStreak: goalFailureStreakSchema.optional(),
+  /** R57：最近实际自动续跑发送时间（授权时记录，最多 5 条，用于 5 分钟 5 次保护）。 */
+  recentContinuations: z.array(z.number().int().nonnegative()).max(5).optional(),
 });
 const GOAL_STOP_REASONS = new Set<string>(goalStopReasonSchema.options);
 /** 旧版没有的新事实字段：任一已存在即视为新格式文档，旧 loop 只丢弃不参与换算。 */
@@ -316,7 +348,6 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
     nativeGoalProvider: null,
     continuationCount: 0,
     lastContinuedTurnId: null,
-    maxContinuations: DEFAULT_MAX_CONTINUATIONS,
     origin: "user",
   };
 }

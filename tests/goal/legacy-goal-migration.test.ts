@@ -218,7 +218,7 @@ test("154-B 旧 user_stopped：单纯切模型保持已停零接力；真实用�
     assert.equal(stored.obstruction, undefined);
     assert.equal(stored.lastTurn?.outcome, "completed");
     assert.equal(f.sends.length, 1);
-    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+    assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
     assert.ok(f.sends[0]!.text.includes(raw.text));
     assert.equal(stored.continuationCount, 1);
   } finally { await f.cleanup(); }
@@ -254,7 +254,7 @@ test("154-B 旧 running 次数用尽/旧 waiting/旧 resuming 引擎启动语义
     try {
       await f.engine.startupScan(); await flush();
       assert.equal(f.sends.length, 1, "旧 waiting 空闲时正常续跑一次");
-      assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1/30】"));
+      assert.ok(f.sends[0]!.text.startsWith("【目标模式续跑 1】"));
       assert.ok(f.sends[0]!.text.includes(waitingRaw.text));
       assert.equal(f.parsed()?.continuationCount, 1);
     } finally { await f.cleanup(); }
@@ -269,9 +269,10 @@ test("154-B 旧 running 次数用尽/旧 waiting/旧 resuming 引擎启动语义
       assert.equal(f.decide().action, "none");
       assert.equal(f.sends.length, 0, "旧 resuming 窗口内不重发");
       f.clock.advance(30_000); await flush();
-      assert.equal(f.decide().state, "blocked");
+      assert.equal(f.decide().state, "waiting_retry", "R57：旧 resuming 超窗仍不重发原意图，转为临时失败等待下一计划");
       assert.equal(f.decide().reason, "relay_missed");
       assert.equal(f.parsed()?.obstruction?.reason, "relay_missed");
+      assert.equal(f.parsed()?.retryPlan?.reason, "relay_missed");
       assert.equal(f.sends.length, 0, "旧 resuming 超窗不重发");
       assert.equal("loop" in (f.agent.metadata[GOAL_METADATA_KEY] as Record<string, any>), false);
     } finally { await f.cleanup(); }

@@ -1,4 +1,5 @@
 import { goalVisible, type GoalDoc, type GoalLastTurn, type GoalObstruction, type GoalStopReason } from "./contracts.ts";
+import { DEFAULT_GOAL_CADENCE, formatLocalRetryTime, isTooFrequent, type GoalCadenceConfig } from "./cadence.ts";
 
 /**
  * 派单 143-B（目标模式状态机，主控定稿 2026-12-23）：唯一状态判定。
@@ -35,6 +36,7 @@ export type GoalDecisionState =
   | "waiting"
   | "blocked"
   | "stopped"
+  | "waiting_retry"
   | "resuming";
 
 export interface GoalDecision {
@@ -65,7 +67,8 @@ export const GOAL_NO_PROGRESS_LIMIT = 3;
 const BLOCKED_REASONS = new Set<GoalStopReason>([
   "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
-const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress"]);
+// max_continuations 只用于 dev 154-B 唯一入口迁移出的旧文档终态；新引擎不再产生/写入这个总上限。
+const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "max_continuations", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
 
 /** 简短原因文案（胶囊“受阻/已停 · 原因”、面板执行行共用）。 */
 export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
@@ -75,6 +78,9 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
   network_timeout: "网络超时",
   process_exit: "进程退出",
   max_continuations: "续跑次数已用尽",
+  unrecoverable: "不可恢复错误",
+  too_frequent: "续跑过于频繁",
+  retry_exhausted: "重试期限已到",
   no_progress: "没有新进展",
   send_failed: "续跑发送失败",
   agent_error: "会话报错",
@@ -88,17 +94,20 @@ export const GOAL_STOP_REASON_LABEL: Record<GoalStopReason, string> = {
 export const GOAL_STOP_REASON_HINT: Record<GoalStopReason, string> = {
   user_stopped: "直接发消息即可恢复：该轮正常结束后目标继续推进；也可以点「继续」立即恢复。",
   user_paused: "点「继续」后恢复自动续跑；普通对话不会解除暂停。",
-  turn_failed: "查看会话报错并处理后再点「继续」；不会自动重试。",
-  network_timeout: "检查网络后再点「继续」；不会自动重试。",
-  process_exit: "会话进程已退出；重新打开会话后再点「继续」。",
+  turn_failed: "临时失败会按节奏自动重试；也可排查后点「继续」立即重试。",
+  network_timeout: "临时网络错误会按节奏自动重试；也可检查网络后点「继续」立即重试。",
+  process_exit: "会话进程退出属临时错误，会按节奏自动重试；也可重新打开会话后点「继续」立即重试。",
   max_continuations: "点「继续」会清零续跑次数并重新开始；也可直接发消息继续目标。",
+  unrecoverable: "请检查登录、密钥、权限、模型名称或上下文长度，处理后点「继续」或直接发消息；不会自动重试。",
+  too_frequent: "5 分钟内已自动续跑 5 次，已停下避免空转；点「继续」或发消息可清零频率并立即恢复。",
+  retry_exhausted: "自动重试已达期限；检查故障后点「继续」或直接发消息恢复。",
   no_progress: "点「继续」或发消息补充目标后再继续；连续 3 次无进展会自动停下。",
-  send_failed: "续跑消息没有发出去；确认会话可用后点「继续」。",
+  send_failed: "续跑消息没有发出去，会按临时错误节奏重试；也可确认会话可用后点「继续」立即重试。",
   agent_error: "查看会话错误状态并处理后再点「继续」。",
-  quota_wait: "额度用完后不会自动重试；补充额度或更换账号后点「继续」或发消息。",
-  relay_missed: "续跑消息已发出但回合没有开始；请检查会话后点「继续」。",
+  quota_wait: "额度用完后会按重置时间或节奏自动重试；补充额度/更换账号后点「继续」或发消息可立即恢复。",
+  relay_missed: "续跑消息已发出但回合没有开始，会按临时错误节奏重试；也可检查会话后点「继续」。",
   native_loop_lost: "点「继续」重新交由引擎接管。",
-  unknown: "点「继续」重新判定。",
+  unknown: "无法分类的失败按临时错误节奏重试；也可点「继续」立即重新判定。",
 };
 
 export const GOAL_DECISION_LABEL: Record<GoalDecisionState, string> = {
@@ -111,6 +120,7 @@ export const GOAL_DECISION_LABEL: Record<GoalDecisionState, string> = {
   waiting: "等待子任务",
   blocked: "受阻",
   stopped: "已停",
+  waiting_retry: "等待重试",
   resuming: "即将继续",
 };
 
@@ -149,7 +159,8 @@ function remoteNoteOf(doc: GoalDoc): string | null {
   return null;
 }
 
-function hasWaitingWork(doc: GoalDoc, live: GoalLiveSnapshot): boolean {
+/** R57：重试节奏与远端/本机等待共享的等待事实判定（引擎发送闸门与 decide 使用同一口径）。 */
+export function hasWaitingWork(doc: GoalDoc, live: GoalLiveSnapshot): boolean {
   const waitingOn = live.waitingOn ?? 0;
   const localWaitingOn = live.localWaitingOn ?? 0;
   if (waitingOn > 0 || localWaitingOn > 0) return true;
@@ -165,7 +176,7 @@ function turnKey(turn: GoalLastTurn): string {
 /**
  * 目标模式唯一状态判定（纯函数）。按设计第三节顺序取第一个命中状态。
  */
-export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT_RESUME_WINDOW_MS): GoalDecision {
+export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT_RESUME_WINDOW_MS, cadence: GoalCadenceConfig = DEFAULT_GOAL_CADENCE): GoalDecision {
   const { doc, live } = facts;
   const base = (patch: Partial<GoalDecision> & Pick<GoalDecision, "state">): GoalDecision => ({
     reason: null,
@@ -200,25 +211,39 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
   // 派单150（四点六）：closed 只是未载入内存，与 idle 用同一套判定；error 是旧回合结果镜像，不单独作停止原因。
   const settled = live.status === "idle" || live.status === "closed";
   const resumeRequested = doc.resumeRequestedAt !== undefined;
-  const errorQualified = live.status === "error" && (doc.switchRelay !== undefined || resumeRequested);
+  const effective: { reason: GoalStopReason; since: number } | null = obstruction;
+  // R57：只有当前没有待确认续跑意图时才把持久计划当作等待重试；到期时仍须走本函数其余判定。
+  const plan = doc.continuationIntent ? undefined : doc.retryPlan;
+  const planDue = plan !== undefined && plan.at <= now;
+  const errorQualified = live.status === "error" && (doc.switchRelay !== undefined || resumeRequested || planDue);
   // 7 等待子任务（实时 idle/closed 且有子会话/后台工作，或已记录的远端等待；重启后不清除已记录 remoteWait）
   if (settled && hasWaitingWork(doc, live)) {
     const note = remoteNoteOf(doc);
     return base({ state: "waiting", note, text: `${GOAL_DECISION_LABEL.waiting}${note ?? ""}` });
   }
 
-  // 8 受阻 / 9 已停：只据落盘事实（旧 loop 已由入口迁移；旧 agent_error/agent_closed 不会落为新阻碍）。
-  // error 无切换资格且未点继续时，仅现场推导受阻文案，绝不落盘成 obstacle。
+  // 9 已停：只据落盘终态事实（手动停止/旧迁移上限/无进展/不可恢复/过频/重试期限）。
+  if (effective && STOPPED_REASONS.has(effective.reason)) {
+    return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
+  }
+  // R57 等待重试 / 计划到期续跑：每个会话唯一计划；未到点显示原因+本地时间，到点且实时可用时只给一次 continue 判定。
+  if (plan) {
+    const nowAt = formatLocalRetryTime(plan.at);
+    const suffix = plan.reason === "quota_wait" ? "自动继续" : "重试";
+    if (now < plan.at) return base({ state: "waiting_retry", reason: plan.reason, recheckAt: plan.at, text: `${GOAL_STOP_REASON_LABEL[plan.reason]} · ${nowAt} ${suffix}` });
+    if (settled || live.status === "error") {
+      if (isTooFrequent(doc, now, cadence)) return base({ state: "stopped", reason: "too_frequent", text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL.too_frequent}` });
+      return base({ state: "resuming", action: "continue", reason: plan.reason });
+    }
+    return base({ state: "unknown", cause: "live_not_ready" });
+  }
+  // 8 受阻：error 无切换/继续/到期计划资格且未点继续时，仅现场推导受阻文案，绝不落盘成 obstacle。
   if (!obstruction && live.status === "error" && !errorQualified) {
     const turn = lastTurnOf(doc);
     const derived: GoalStopReason = turn?.outcome === "failed" ? "turn_failed" : "agent_error";
     return base({ state: "blocked", reason: derived, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[derived]}` });
   }
-  const effective: { reason: GoalStopReason; since: number } | null = obstruction;
   if (effective) {
-    if (STOPPED_REASONS.has(effective.reason)) {
-      return base({ state: "stopped", reason: effective.reason, text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
-    }
     if (BLOCKED_REASONS.has(effective.reason)) {
       return base({ state: "blocked", reason: effective.reason, text: `${GOAL_DECISION_LABEL.blocked} · ${GOAL_STOP_REASON_LABEL[effective.reason]}` });
     }
@@ -262,6 +287,7 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
     // 该回合已经触发过续跑（幂等键在位）且没有待确认意图：不重发，也不冒充即将继续。
     return base({ state: "unknown", cause: "turn_unknown" });
   }
+  if (isTooFrequent(doc, now, cadence)) return base({ state: "stopped", reason: "too_frequent", text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL.too_frequent}` });
   return base({ state: "resuming", action: "continue" });
 }
 
