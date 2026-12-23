@@ -487,8 +487,7 @@ export class GoalEngine {
       });
       this.cancelTimers(agentId);
       this.confirmPending.delete(agentId);
-      this.switchGuard?.unwatchAgent(agentId);
-      await this.reconcile(agentId, { kind: "resume" });
+        await this.reconcile(agentId, { kind: "resume" });
       return { goal: (await this.readGoal(agentId)) ?? doc };
     }
 
@@ -524,7 +523,6 @@ export class GoalEngine {
   private async pauseGoal(agentId: string): Promise<GoalDoc> {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
-    this.switchGuard?.unwatchAgent(agentId);
     const doc = await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效目标，无法暂停（已删除/已完成/已取消的目标不能暂停）`);
@@ -557,7 +555,6 @@ export class GoalEngine {
   private async closeGoal(agentId: string, status: "completed" | "cancelled" | "deleted"): Promise<GoalDoc | null> {
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
-    this.switchGuard?.unwatchAgent(agentId);
     const closed = await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!existing) return null;
@@ -802,8 +799,7 @@ export class GoalEngine {
     if (userRequested) {
       this.confirmPending.delete(agentId);
       this.cancelTimers(agentId);
-      this.switchGuard?.unwatchAgent(agentId);
-    }
+      }
     return { ok: true, goal: updated, restored, userRequested };
   }
 
@@ -864,7 +860,6 @@ export class GoalEngine {
     if (!closed) return { ok: false, reason: "本会话当前没有生效目标，无需关闭" };
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
-    this.switchGuard?.unwatchAgent(agentId);
     this.syncGuardTarget(agentId, null, null);
     return { ok: true, goal: closed, ...(openRequirementsOverride ? { openRequirementsOverride } : {}) };
   }
@@ -1240,7 +1235,6 @@ export class GoalEngine {
     });
     this.cancelTimers(agentId);
     this.confirmPending.delete(agentId);
-    this.switchGuard?.unwatchAgent(agentId);
     this.syncGuardTarget(agentId, null, null);
   }
 

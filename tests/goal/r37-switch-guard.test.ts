@@ -11,7 +11,7 @@ import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/c
 /**
  * R37（派单 107-C）：切号期间禁止目标续跑打扰切号，落定后按需续跑。
  * 第一组覆盖守卫读取器 fail-open 契约（缺失/损坏/PID 死亡/TTL 陈旧/非 antigravity）、
- * allowedAgentIds 放行、pendingResumeAgentIds 短 TTL 与 watchAgent busy→idle 去抖落定；
+ * allowedAgentIds 放行、pendingResumeAgentIds 短 TTL 与全局 observe busy→idle 去抖落定；
  * 第二组以真实守卫文件 + 双注入时钟驱动 GoalEngine 最坏时序对抗：切号期间任何触发源
  * 零发送、canceled 不误判 user_stopped、闸门错误不消耗重试、落定后按权威快照恰好续跑一次、
  * 切号前已 user_stopped/max_continuations 保持阻断、生命周期释放监听。
@@ -205,73 +205,77 @@ test("R37-A5: active 四相位约束；recovery 关闸约束未放行会话、�
   } finally { f.cleanup(); }
 });
 
-// ---- A6：watchAgent busy→idle 去抖落定 ----
+// ---- A6：全局 observe busy→idle 去抖落定（原 per-agent watchAgent 用例迁入） ----
 
-test("R37-A6: watchAgent 检测 busy→idle 经去抖二次确认后回调恰好一次并自动释放", () => {
+test("R37-A6: observe 检测 busy→idle 经去抖二次确认后回调恰好一次且保持常驻", () => {
   const f = guardFixture();
   try {
     f.write();
-    let settled = 0;
-    f.guard.watchAgent("a", "antigravity", () => { settled += 1; });
-    assert.equal(f.clock.pending() > 0, true, "有暂缓会话才启动轮询");
+    const events: string[] = [];
+    const stop = f.guard.observe(e => { events.push(e.kind); });
+    assert.equal(f.clock.pending() > 0, true, "有观察订阅才启动轮询");
     // 仍 busy：推进多个轮询周期不落定。
     f.clock.advance(10_000);
-    assert.equal(settled, 0);
+    assert.deepEqual(events, []);
     // 落定：idle 文件 → 下一个轮询周期（10500）发现 → 去抖 350ms 二次确认 → 回调。
     f.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
     f.clock.advance(500);
-    assert.equal(settled, 0, "去抖窗口内不立即回调");
+    assert.deepEqual(events, [], "去抖窗口内不立即回调");
     f.clock.advance(350);
-    assert.equal(settled, 1, "二次确认后回调恰好一次");
+    assert.deepEqual(events, ["settled"], "二次确认后回调恰好一次");
     f.clock.advance(60_000);
-    assert.equal(settled, 1, "自动 unwatch，不再重复回调");
-    assert.equal(f.clock.pending(), 0, "无暂缓会话时零常驻定时器");
+    assert.deepEqual(events, ["settled"], "常驻观察不因落定重复回调");
+    assert.ok(f.clock.pending() > 0, "全局观察保持常驻直到目标消失/取消订阅");
+    stop();
+    assert.equal(f.clock.pending(), 0, "取消订阅后零定时器零句柄");
   } finally { f.cleanup(); }
 });
 
-test("R37-A6b: 去抖窗口内回到 busy 则取消落定，恢复 idle 后重新去抖回调", () => {
+test("R37-A6b: observe 去抖窗口内回到 busy 则取消落定，恢复 idle 后重新去抖回调", () => {
   const f = guardFixture();
   try {
     f.write();
-    let settled = 0;
-    f.guard.watchAgent("a", "antigravity", () => { settled += 1; });
+    const settled: string[] = [];
+    const stop = f.guard.observe(e => { if (e.kind === "settled") settled.push(e.kind); });
     f.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
     f.clock.advance(1500); // 发现 idle，进入去抖
     f.write(); // 去抖窗口内回到 busy
     f.clock.advance(350);
-    assert.equal(settled, 0, "去抖二次确认仍 busy → 不落定");
+    assert.equal(settled.length, 0, "去抖二次确认仍 busy → 不落定");
     f.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
     f.clock.advance(1500 + 350);
-    assert.equal(settled, 1, "恢复 idle 后落定恰好一次");
-  } finally { f.cleanup(); }
-});
-
-// ---- A7：unwatch/dispose 释放 ----
-
-test("R37-A7: unwatchAgent 与 dispose 彻底释放监听，落定不再回调", () => {
-  const f = guardFixture();
-  try {
-    f.write();
-    let settled = 0;
-    f.guard.watchAgent("a", "antigravity", () => { settled += 1; });
-    f.guard.unwatchAgent("a");
-    f.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
-    f.clock.advance(60_000);
-    assert.equal(settled, 0);
-    assert.equal(f.clock.pending(), 0, "unwatch 后零常驻定时器");
-    f.guard.watchAgent("a", "antigravity", () => { settled += 1; });
-    f.guard.dispose();
-    f.clock.advance(60_000);
-    assert.equal(settled, 0, "dispose 后绝不回调");
+    assert.equal(settled.length, 1, "恢复 idle 后落定恰好一次");
+    stop();
     assert.equal(f.clock.pending(), 0);
   } finally { f.cleanup(); }
 });
 
-test("R37-A8: 无暂缓会话时零轮询零句柄，isBusy 仍按需读取", () => {
+// ---- A7：取消订阅/dispose 释放 ----
+
+test("R37-A7: observe 返回的取消函数与 dispose 彻底释放监听，落定不再回调", () => {
   const f = guardFixture();
   try {
     f.write();
-    assert.equal(f.clock.pending(), 0, "未 watch 任何会话 → 零定时器");
+    const events: string[] = [];
+    const stop = f.guard.observe(e => { events.push(e.kind); });
+    stop();
+    f.write({ active: false, phase: "idle", gateBlocked: false, pendingResumeAgentIds: [], txId: null });
+    f.clock.advance(60_000);
+    assert.equal(events.length, 0);
+    assert.equal(f.clock.pending(), 0, "取消订阅后零常驻定时器");
+    f.guard.observe(e => { events.push(e.kind); });
+    f.guard.dispose();
+    f.clock.advance(60_000);
+    assert.equal(events.length, 0, "dispose 后绝不回调");
+    assert.equal(f.clock.pending(), 0);
+  } finally { f.cleanup(); }
+});
+
+test("R37-A8: 无 observe 订阅时零轮询零句柄，isBusy 仍按需读取", () => {
+  const f = guardFixture();
+  try {
+    f.write();
+    assert.equal(f.clock.pending(), 0, "未 observe → 零定时器");
     assert.equal(f.guard.isBusy("antigravity", "a"), true);
   } finally { f.cleanup(); }
 });
@@ -416,22 +420,21 @@ test("R37-A9: quotaWaiting 文件 → status quota_wait；非布尔 fail-open；
   } finally { dead.cleanup(); }
 });
 
-test("R37-A10 (SW-01): watchAgent 三态 lastStatus——switching ↔ quota_wait 动态跃迁立即回调 onStatusChange 且不取消 watcher", () => {
+test("R37-A10 (SW-01): observe 三态——switching ↔ quota_wait 动态跃迁立即回调 status 且保持常驻", () => {
   const f = guardFixture();
   try {
     f.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: null, quotaWaiting: false });
     const changes: string[] = [];
-    let settled = 0;
-    const watch = f.guard.watchAgent as (agentId: string, provider: string, onSettled: () => void, onStatusChange?: (s: "switching" | "quota_wait") => void) => void;
-    watch("a", "antigravity", () => { settled += 1; }, (s) => { changes.push(s); });
+    const events: string[] = [];
+    const stop = f.guard.observe(e => { events.push(e.kind); if (e.kind === "status") changes.push(e.status); });
     assert.equal(f.guard.status("antigravity", "a"), "switching");
     assert.deepEqual(changes, []);
     // switching → quota_wait
     f.write(QUOTA_WAIT_FILE);
     f.clock.advance(1500);
     assert.deepEqual(changes, ["quota_wait"], "switching → quota_wait 必须立即回调 onStatusChange");
-    assert.equal(settled, 0, "仍处于 busy 态，绝不触发 onSettled");
-    assert.ok(f.clock.pending() > 0, "watcher 必须保持武装不取消");
+    assert.equal(events.includes("settled"), false, "仍处于 busy 态，绝不触发 settled");
+    assert.ok(f.clock.pending() > 0, "常驻观察必须保持武装");
     // 相同状态重复轮询不重复回调
     f.clock.advance(3000);
     assert.deepEqual(changes, ["quota_wait"]);
@@ -439,11 +442,13 @@ test("R37-A10 (SW-01): watchAgent 三态 lastStatus——switching ↔ quota_wai
     f.write({ active: true, phase: "switching", gateBlocked: true, allowedAgentIds: [], pendingResumeAgentIds: ["a"], txId: "tx-2", quotaWaiting: false });
     f.clock.advance(1500);
     assert.deepEqual(changes, ["quota_wait", "switching"], "quota_wait → switching 必须立即回调 onStatusChange");
-    assert.equal(settled, 0);
+    assert.equal(events.includes("settled"), false);
     // busy → idle 去抖落定
     f.write({ active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
     f.clock.advance(1500 + 350);
-    assert.equal(settled, 1);
+    assert.equal(events.filter(k => k === "settled").length, 1);
+    assert.ok(f.clock.pending() > 0, "全局观察落定后仍保持");
+    stop();
     assert.equal(f.clock.pending(), 0);
   } finally { f.cleanup(); }
 });

@@ -14,9 +14,9 @@ import { resolvePaseoHome } from "../paseo-home.ts";
  *   2. 关闸且该会话不在已核验放行名单（覆盖 recovery 阶段未核验会话）；
  *   3. 该会话仍在切号插件自己的待续跑名单（等待其续跑/补发落定，避免重复续跑）。
  *
- * watchAgent 仅在有会话因切号被暂缓时启动：目录级 fs.watch（容错不可用环境）+ 有界 1500ms
- * 轮询兜底（防跨平台/原子 rename 丢事件）；busy→idle 经短去抖二次确认后自动释放并回调。
- * 无暂缓会话时零常驻轮询、零文件句柄。路径/时钟/PID 存活检测均可注入用于确定性单测。
+ * 派单147-S B-2：唯一的观察入口是全局 observe（由 GoalEngine 在存在可见 antigravity 目标时持有）：
+ * 目录级 fs.watch（容错不可用环境）+ 有界 1500ms 轮询兜底；id 变化/忙闲三态跃迁/去抖落定回调。
+ * 无订阅时零轮询、零文件句柄。旧 per-agent watchAgent/unwatchAgent 已删除，不并存第二套机制。
  */
 
 export const STALE_GUARD_TTL_MS = 5 * 60_000;
@@ -70,17 +70,9 @@ export interface SwitchGuard {
    * - lastSwitch.id 变化且文件仍忙：立即 id-changed；若已空闲：经 settleDebounceMs 去抖二次确认后 settled。
    * - 忙→空闲落定：经 settleDebounceMs 二次确认后 settled；去抖内回到忙则取消。
    * - switching ↔ quota_wait / 进入 quota_wait：立即 status。
-   * 返回取消函数；无订阅（且无旧 watchAgent 订阅）时零轮询零句柄。
+   * 返回取消函数；无订阅时零轮询零句柄。
    */
   observe(listener: (event: SwitchGuardObservation) => void): () => void;
-  /** 旧兼容适配；GoalEngine 已改用全局 observe，不再按会话调用。 */
-  watchAgent(
-    agentId: string,
-    provider: string,
-    onSettled: () => void,
-    onStatusChange?: (status: "switching" | "quota_wait") => void,
-  ): void;
-  unwatchAgent(agentId: string): void;
   dispose(): void;
 }
 
@@ -168,13 +160,6 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
   let globalStatus: SwitchGuardStatus = "idle";
   let globalLastSwitchId: string | null = null;
   let globalDebounce: number | null = null;
-  const watchers = new Map<string, {
-    provider: string;
-    onSettled: () => void;
-    onStatusChange?: (status: "switching" | "quota_wait") => void;
-    lastStatus: SwitchGuardStatus;
-    debounce: number | null;
-  }>();
 
   function readValid(): GuardFile | null {
     let raw: string;
@@ -191,7 +176,7 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
    *  - switching：active 四相位，或关闸未放行，或（非 quotaWaiting 的）待续跑名单在 90s settle TTL 内；
    *  - quota_wait：!active && !gateBlocked && quotaWaiting===true && 待续跑名单含该会话，5min 心跳 TTL 内
    *    （全耗尽 wait 期间写侧 30s 心跳保鲜，诚实展示等待额度恢复而非假黄接力中）；
-   *  - idle：其余全部。isBusy === status !== "idle"，watchAgent 在两种 busy 态均保持武装。
+   *  - idle：其余全部。isBusy === status !== "idle"。
    */
   function status(provider: string, agentId: string): "idle" | "switching" | "quota_wait" {
     if (provider !== "antigravity" && !provider.startsWith("antigravity/")) return "idle";
@@ -296,7 +281,7 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
       if (globalDebounce !== null) { clearTimer(globalDebounce); globalDebounce = null; }
       globalStatus = "idle";
       globalLastSwitchId = null;
-      if (watchers.size === 0) stopPolling();
+      stopPolling();
     };
   }
 
@@ -317,10 +302,9 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
   }
 
   function ensurePolling(): void {
-    if (disposed || pollTimer !== null || (watchers.size === 0 && !globalListener)) return;
+    if (disposed || pollTimer !== null || !globalListener) return;
     pollTimer = setTimer(() => {
       pollTimer = null;
-      if (watchers.size > 0) checkAll();
       checkGlobal();
       ensurePolling();
     }, pollMs);
@@ -329,7 +313,7 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
       const dir = dirname(filePath);
       try {
         if (existsSync(dir)) {
-          const watcher = watch(dir, () => { if (watchers.size > 0) checkAll(); checkGlobal(); });
+          const watcher = watch(dir, () => checkGlobal());
           watcher.on("error", () => {
             if (dirWatcher === watcher) dirWatcher = null;
             watcher.close();
@@ -342,77 +326,8 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     }
   }
 
-  function evaluate(agentId: string, watcher: {
-    provider: string;
-    onSettled: () => void;
-    onStatusChange?: (status: "switching" | "quota_wait") => void;
-    lastStatus: SwitchGuardStatus;
-    debounce: number | null;
-  }): void {
-    const current = status(watcher.provider, agentId);
-    if (current !== "idle") {
-      const prev = watcher.lastStatus;
-      watcher.lastStatus = current;
-      if (watcher.debounce !== null) { clearTimer(watcher.debounce); watcher.debounce = null; }
-      // SW-01：switching ↔ quota_wait 跃迁时立即回调通知引擎 reconcile，保留 watcher 不取消。
-      if (prev !== "idle" && prev !== current) watcher.onStatusChange?.(current);
-      return;
-    }
-    if (watcher.debounce !== null) return;
-    // busy→idle（或注册时已落定的竞态）：短去抖后二次确认仍 idle 才释放回调。
-    watcher.debounce = setTimer(() => {
-      watcher.debounce = null;
-      if (disposed || watchers.get(agentId) !== watcher) return;
-      const rechecked = status(watcher.provider, agentId);
-      if (rechecked !== "idle") {
-        const prev = watcher.lastStatus;
-        watcher.lastStatus = rechecked;
-        if (prev !== "idle" && prev !== rechecked) watcher.onStatusChange?.(rechecked);
-        return;
-      }
-      watcher.lastStatus = "idle";
-      unwatchAgent(agentId);
-      watcher.onSettled();
-    }, debounceMs);
-  }
-
-  function checkAll(): void {
-    for (const [agentId, watcher] of [...watchers]) evaluate(agentId, watcher);
-  }
-
-  function watchAgent(
-    agentId: string,
-    provider: string,
-    onSettled: () => void,
-    onStatusChange?: (status: "switching" | "quota_wait") => void,
-  ): void {
-    if (disposed) return;
-    const existing = watchers.get(agentId);
-    if (existing) {
-      existing.provider = provider;
-      existing.onSettled = onSettled;
-      existing.onStatusChange = onStatusChange;
-    } else {
-      watchers.set(agentId, { provider, onSettled, onStatusChange, lastStatus: status(provider, agentId), debounce: null });
-    }
-    ensurePolling();
-    evaluate(agentId, watchers.get(agentId)!);
-  }
-
-  function unwatchAgent(agentId: string): void {
-    const watcher = watchers.get(agentId);
-    if (!watcher) return;
-    if (watcher.debounce !== null) clearTimer(watcher.debounce);
-    watchers.delete(agentId);
-    if (watchers.size === 0 && !globalListener) stopPolling();
-  }
-
   function dispose(): void {
     disposed = true;
-    for (const watcher of watchers.values()) {
-      if (watcher.debounce !== null) clearTimer(watcher.debounce);
-    }
-    watchers.clear();
     globalListener = null;
     if (globalDebounce !== null) { clearTimer(globalDebounce); globalDebounce = null; }
     globalStatus = "idle";
@@ -420,5 +335,5 @@ export function createSwitchGuard(options: SwitchGuardOptions = {}): SwitchGuard
     stopPolling();
   }
 
-  return { isBusy, status, lastSwitch, observe, watchAgent, unwatchAgent, dispose };
+  return { isBusy, status, lastSwitch, observe, dispose };
 }
