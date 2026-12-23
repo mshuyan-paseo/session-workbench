@@ -1122,7 +1122,9 @@ export class GoalEngine {
           // 上一回合必须为未知，绝不沿用更早一轮 completed 在重启后续跑（真实用户/自动续跑/插件回合一致）。
           lastTurn: undefined,
           awaitingAutoTurn: realUser ? undefined : (autoTurn ? false : fresh.awaitingAutoTurn),
-          continuationIntent: (ours || awaiting || realUser) ? undefined : fresh.continuationIntent,
+          // R57 复测：真实宿主可能在 send 的 Promise 尚未返回（post-commit 还没写 sentAt/递增计数）时就先触发本插件自身续跑的 turn.before；
+          // 此时保留这份待受理意图供 post-commit 完成原子计数，不能因 ours 提前清掉。已受理(sentAt 存在)的意图仍在此消费，真实用户则一律作废。
+          continuationIntent: (realUser || awaiting || (ours && intent?.sentAt !== undefined)) ? undefined : fresh.continuationIntent,
           ...(autoTurn ? {
             autoTurn: {
               turnId: event.turnId,
@@ -2232,8 +2234,10 @@ export class GoalEngine {
         updatedAt: this.clock.now(),
         continuationCount: fresh.continuationCount + 1,
         continuationIntent: committedIntent,
-        awaitingAutoTurn: true,
-        autoTurn: undefined,
+        // R57 复测：宿主可能先触发本插件自身续跑的 turn.before（已登记 autoTurn/awaitingAutoTurn=false）再让 send Promise 返回；
+        // post-commit 必须保留该回合进展基线，未先触发时才进入等待自动回合状态。
+        awaitingAutoTurn: fresh.autoTurn !== undefined ? fresh.awaitingAutoTurn : true,
+        autoTurn: fresh.autoTurn,
         nativeGoalProvider: null,
         lastActiveProvider: freshSnap.provider,
         lastActiveModel: freshSnap.model,

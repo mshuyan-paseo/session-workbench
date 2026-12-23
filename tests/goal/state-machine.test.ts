@@ -40,14 +40,14 @@ interface FakeAgent extends GoalAgentSnapshot { id: string; metadata: Record<str
 
 type Entry = { turnId: string | null; item: { type: string; text?: string; callId?: string; messageId?: string; clientMessageId?: string } };
 
-function setup(options: { cadence?: GoalCadenceOverrides; random?: () => number; listUsage?: () => Promise<unknown> } = {}) {
+function setup(fixtureOptions: { cadence?: GoalCadenceOverrides; random?: () => number; listUsage?: () => Promise<unknown>; beforeSendResolve?: (sent: { messageId: string }) => Promise<void> } = {}) {
   const agents = new Map<string, FakeAgent>();
   const timelines = new Map<string, Entry[]>();
   const localChildren: Array<{ agent: { status: string } }> = [];
   const sends: Array<{ agentId: string; text: string; messageId: string }> = [];
   const sendFailures = new Set<string>();
   const observers: Array<{ update(m: any): void }> = [];
-  const cadenceConfig = resolveGoalCadence(options.cadence);
+  const cadenceConfig = resolveGoalCadence(fixtureOptions.cadence);
   const api: GoalPaseoApi = {
     agents: {
       ref(agentId: string) {
@@ -56,6 +56,7 @@ function setup(options: { cadence?: GoalCadenceOverrides; random?: () => number;
           async send(text: string, options?: { messageId?: string }) {
             if (sendFailures.has(agentId)) throw new Error("send unavailable");
             sends.push({ agentId, text, messageId: options?.messageId ?? "" });
+            if (fixtureOptions.beforeSendResolve) await fixtureOptions.beforeSendResolve({ messageId: options?.messageId ?? "" });
           },
           async setMetadata(patch: Record<string, unknown>) { const r = agents.get(agentId)!; for (const [k, v] of Object.entries(patch)) { if (v === null) delete r.metadata[k]; else r.metadata[k] = v; } },
           timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
@@ -67,13 +68,13 @@ function setup(options: { cadence?: GoalCadenceOverrides; random?: () => number;
         return { entries, pageInfo: { hasMore: false }, subscription: { ready: Promise.resolve(), subscribe(o: any) { observers.push(o); return () => {}; }, release: async () => {} } };
       },
     },
-    ...(options.listUsage ? { providers: { listUsage: options.listUsage } } : {}),
+    ...(fixtureOptions.listUsage ? { providers: { listUsage: fixtureOptions.listUsage } } : {}),
   };
   const clock = createClock();
   const make = (sharedTx: MetadataTransactionManager, suffix: string) => new GoalEngine({
     tx: sharedTx, paseo: api, clock, nonce: () => `${suffix}${sends.length}${clock.now()}`, log: () => {},
     continuationDelayMs: 1500, resumeWindowMs: 30_000, reconcileDebounceMs: 200,
-    cadence: options.cadence, random: options.random ?? (() => 0),
+    cadence: fixtureOptions.cadence, random: fixtureOptions.random ?? (() => 0),
   });
   let tx = new MetadataTransactionManager(api.agents);
   let engine = make(tx, "a");
@@ -998,4 +999,68 @@ test("R57-R2 抢先消息竞态：等待重试已发出、真实用户抢先发�
     assert.equal(f.decision().state, "waiting_retry");
     assert.equal(f.decision().reason, "network_timeout");
   } finally { await f.cleanup(); }
+});
+
+test("R57-R3 宿主先到 turn.before 后 send 才受理：本插件自身续跑的待受理意图不被提前清掉，post-commit 仍原子计数1并保留 autoTurn 基线", async () => {
+  let releaseSend!: () => void;
+  const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+  let markEntered!: () => void;
+  const sendEntered = new Promise<void>(resolve => { markEntered = resolve; });
+  let intercepted = 0;
+  const f = setup({
+    cadence: TEST_CADENCE, random: () => 0,
+    beforeSendResolve: async () => { intercepted += 1; if (intercepted === 1) { markEntered(); await sendGate; } },
+  });
+  try {
+    await f.engine.control({ agentId: "a", action: "set", text: "R57 宿主先钩子后 send 受理" });
+    const realId = "9a2c1a7e-3f51-4f0e-9c77-6c151race0003";
+    f.setTimeline([
+      { turnId: "u0", item: { type: "user_message", text: "真实用户初始要求", messageId: realId, clientMessageId: realId } },
+      { turnId: "u0", item: { type: "assistant_message", text: "已完成" } },
+    ]);
+    f.agent().status = "idle";
+    const initialTurn = f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "u0", outcome: { kind: "completed" } });
+    await Promise.race([sendEntered, new Promise((_, reject) => setTimeout(() => reject(new Error("send not entered")), 500))]);
+    await flush(10);
+    assert.equal(f.sends.length, 1);
+    const sent = f.sends[0]!;
+    const pending = f.goal();
+    assert.equal(pending.continuationCount, 0, "send Promise 尚未返回：受理后计数未提交");
+    assert.equal(pending.continuationIntent?.messageId, sent.messageId);
+    assert.equal(pending.continuationIntent?.sentAt, undefined);
+    // 真实宿主 0.22.3 复测形态：send Promise 尚未返回，插件自身续跑的 turn.before 已先到（入站 messageId=实际发送编号）。
+    f.setTimeline([{ turnId: "auto-early", item: { type: "user_message", text: "自动续跑", messageId: sent.messageId, clientMessageId: sent.messageId } }]);
+    f.agent().status = "running";
+    await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId: "auto-early" });
+    await flush(10);
+    const during = f.goal();
+    assert.equal(during.continuationCount, 0);
+    assert.equal(during.continuationIntent?.messageId, sent.messageId, "ours 回合先到也不得清掉尚待 post-commit 的授权意图");
+    assert.equal(during.continuationIntent?.sentAt, undefined);
+    assert.equal(during.autoTurn?.turnId, "auto-early", "自动回合进展基线已记录");
+    assert.equal(during.obstruction, undefined);
+    releaseSend();
+    await initialTurn;
+    await flush(60);
+    const accepted = f.goal();
+    assert.equal(accepted.continuationCount, 1, "send 受理后 post-commit 仍能找到原意图并恰好递增一次");
+    assert.equal(accepted.continuationIntent?.messageId, sent.messageId);
+    assert.equal(typeof accepted.continuationIntent?.sentAt, "number");
+    assert.equal(accepted.autoTurn?.turnId, "auto-early", "post-commit 不得擦除已到达回合的 autoTurn 基线");
+    assert.notEqual(accepted.awaitingAutoTurn, true, "回合已开始，不再停留等待开始状态");
+    assert.ok(!accepted.obstruction && !accepted.retryPlan);
+    // 该自动回合正常结束（有工具进展）：失败串清零，正常继续下一条，计数2；无任何重复消费。
+    f.agent().status = "idle";
+    f.setTimeline([
+      { turnId: "auto-early", item: { type: "user_message", text: "自动续跑", messageId: sent.messageId, clientMessageId: sent.messageId } },
+      { turnId: "auto-early", item: { type: "tool_call", callId: "auto-early-tool" } },
+      { turnId: "auto-early", item: { type: "assistant_message", text: "继续完成" } },
+    ]);
+    await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId: "auto-early", outcome: { kind: "completed" } });
+    await flush();
+    assert.equal(f.goal().continuationCount, 2);
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.goal().failureStreak, undefined);
+    assert.equal(f.goal().obstruction, undefined);
+  } finally { releaseSend(); await f.cleanup(); }
 });
