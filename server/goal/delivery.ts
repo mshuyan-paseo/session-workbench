@@ -82,6 +82,27 @@ export async function hostTurnBaseline(api: GoalPaseoApi, agentId: string, limit
   }
 }
 
+/**
+ * R57-F1：整轮“权威成功终局证据”判定（补判离线回合专用）。
+ * 宿主 0.22.3 的 attentionReason:"finished" 只衡量 running→idle 的未读完成提醒
+ *（agent-manager.js checkAndSetAttention），取消回合同样写 finished；公开时间线也没有
+ * turn_completed/turn_canceled 终局条目（它们是流事件）。因此补判绝不能仅凭 finished 判 completed。
+ * 这里以“该回合最后一个 assistant_message/tool_call 终局项”作为可公开核验的成功证据：
+ *   - 末尾是非空 assistant_message（模型最终回答）→ 成功终局；
+ *   - 末尾是 status:"completed" 的 tool_call（如子会话通知回合）→ 成功终局；
+ *   - 末尾是 canceled/running/failed 的 tool_call，或没有任何终局项（被中止/无输出）→ 非成功，保守未知。
+ * 工具过程中的 failed/canceled 若其后仍有最终 assistant_message，则不影响整轮成功判定。
+ */
+export function hasCompletedTurnTerminal(entries: ReadonlyArray<{ item?: { type?: string; text?: unknown; status?: unknown } | null }>): boolean {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i]?.item;
+    if (!item) continue;
+    if (item.type === "assistant_message") return typeof item.text === "string" && item.text.trim().length > 0;
+    if (item.type === "tool_call") return item.status === "completed";
+  }
+  return false;
+}
+
 /** 裁决 2：授权/重发前在事务内重读宿主状态与最新 turnId（不限条目类型）；变化即放弃本次发送。 */
 export async function hostReadyForDelivery(
   api: GoalPaseoApi,

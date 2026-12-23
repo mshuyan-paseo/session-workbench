@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyGoalFailure } from "../../shared/goal/cadence.ts";
-import { newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import {
   GOAL_CLOSED_STABLE_MS,
   GOAL_DELIVERY_CONFIRM_WINDOW_MS,
@@ -363,4 +363,161 @@ test("R57-ST-7: 等待重试期间插件重启保持原计划编号/时间/首�
   } finally {
     await engine3.dispose().catch(() => {});
   }
+});
+
+// ---- R57-F1（P0）：补判不得把“取消/中止后的 finished”误判为正常完成 ----
+// 宿主 0.22.3 事实：checkAndSetAttention 只要 running→idle 即写 attentionReason:"finished"
+//（agent-manager.js:6447/6458），取消回合同样得到 finished；公开时间线无 turn_completed/canceled
+// 终局条目（它们是流事件），故补判必须要求“整轮权威成功终局证据”，取不到保守停未知，绝不凭 finished 自动续跑。
+
+function seedGoal(host: R57FakeHost, agentId: string, doc: GoalDoc): void {
+  host.agents.get(agentId)!.metadata[GOAL_METADATA_KEY] = doc;
+}
+function mkEngine(host: R57FakeHost): GoalEngine {
+  return new GoalEngine({ tx: new MetadataTransactionManager(host.api.agents), paseo: host.api, clock: host.clock, nonce: () => "f1", log: () => {} });
+}
+const contSends = (host: R57FakeHost): number => host.sendCalls.filter(c => c.text.includes("【目标模式续跑") || c.text.includes("【目标模式接力")).length;
+
+test("R57-F1-1: 插件离线期间自动回合被用户取消（idle+finished 但无权威成功终局）→ startupScan 零发送、不落 completed/recovered", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const doc: GoalDoc = {
+    ...newGoalDoc("p", "离线取消不得复活续跑", BASE),
+    baselineTurnId: "t-old", baselineAt: BASE,
+    lastTurn: { turnId: "t-old", outcome: "completed", at: BASE },
+    continuedTurnIds: ["t-old"], continuationCount: 1,
+    awaitingAutoTurn: true,
+    continuationIntent: { key: "t-old", turnId: "t-old", at: BASE, sentAt: BASE, messageId: "session-workbench:goal-continue:p:r1-c1:aaaa" },
+  };
+  seedGoal(host, "p", doc);
+  host.setTimeline("p", [
+    { turnId: "t-old", seqStart: 1, item: { type: "user_message", text: "旧请求", messageId: "u-old", clientMessageId: "u-old" } },
+    { turnId: "t-old", seqStart: 2, item: { type: "assistant_message", text: "旧完成" } },
+    { turnId: "t-canceled", seqStart: 3, item: { type: "user_message", text: "【目标模式续跑 2】继续旧目标", messageId: "session-workbench:goal-continue:p:r1-c1:aaaa", clientMessageId: "session-workbench:goal-continue:p:r1-c1:aaaa" } },
+    { turnId: "t-canceled", seqStart: 4, item: { type: "tool_call", callId: "c1", name: "edit", status: "canceled", error: null } },
+  ]);
+  host.agents.get("p")!.status = "idle";
+  host.agents.get("p")!.attentionReason = "finished";
+  const engine = mkEngine(host);
+  try {
+    await engine.startupScan();
+    await settle(80);
+    assert.equal(contSends(host), 0, "离线被取消的自动回合重启后零自动续跑");
+    const g = host.goal("p");
+    assert.ok(!(g.lastTurn?.outcome === "completed" && g.lastTurn?.recovered === true), "不得把取消回合补判为 completed/recovered");
+    assert.equal(g.continuationCount, 1, "计数不得因误补判增加");
+  } finally { await engine.dispose(); }
+});
+
+test("R57-F1-2: 插件离线期间真实用户回合被取消 → 重启零发送、保持停止、不清空阻碍", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const doc: GoalDoc = {
+    ...newGoalDoc("p", "离线取消的真实用户回合不得清阻碍", BASE),
+    baselineTurnId: "t-old", baselineAt: BASE,
+    lastTurn: { turnId: "t-old", outcome: "completed", at: BASE },
+    continuedTurnIds: ["t-old"], continuationCount: 1,
+  };
+  seedGoal(host, "p", doc);
+  host.setTimeline("p", [
+    { turnId: "t-old", seqStart: 1, item: { type: "user_message", text: "旧请求", messageId: "u-old", clientMessageId: "u-old" } },
+    { turnId: "t-old", seqStart: 2, item: { type: "assistant_message", text: "旧完成" } },
+    { turnId: "t-user-canceled", seqStart: 3, item: { type: "user_message", text: "先停，我改需求", messageId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", clientMessageId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" } },
+    { turnId: "t-user-canceled", seqStart: 4, item: { type: "tool_call", callId: "c1", name: "edit", status: "canceled", error: null } },
+  ]);
+  host.agents.get("p")!.status = "idle";
+  host.agents.get("p")!.attentionReason = "finished";
+  const engine = mkEngine(host);
+  try {
+    await engine.startupScan();
+    await settle(80);
+    assert.equal(contSends(host), 0, "离线取消的真实用户回合重启后零发送（不得走 realUser 清空后续跑）");
+    const g = host.goal("p");
+    assert.ok(!(g.lastTurn?.outcome === "completed" && g.lastTurn?.recovered === true), "不得把取消的真实用户回合补判完成");
+    assert.equal(g.continuationCount, 1, "计数不得被误补判清零/增加");
+  } finally { await engine.dispose(); }
+});
+
+test("R57-F1-3: recovered 补判遇已落盘 user_stopped/同 turnId 终态 → 绝不覆盖 lastTurn/不增 noProgress/不清阻碍", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const engine = mkEngine(host);
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "并发取消不得被补判覆盖", notify: false });
+    host.pushEntries("p", [{ turnId: "t-run", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    // 实时取消先落盘 user_stopped + lastTurn canceled。
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-run", outcome: { kind: "canceled", reason: "interrupted" } });
+    await settle(40);
+    const before = host.goal("p");
+    assert.equal(before.obstruction?.reason, "user_stopped");
+    assert.equal(before.lastTurn?.outcome, "canceled");
+    const noProgressBefore = before.noProgressCount ?? 0;
+    // 并发的 wake 补判以 recovered completed 到达（同一 turnId），事务内必须拒绝覆盖。
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-run", outcome: { kind: "completed" }, recovered: true });
+    await settle(40);
+    const g = host.goal("p");
+    assert.equal(g.lastTurn?.outcome, "canceled", "lastTurn 保持 canceled，不被 recovered completed 覆盖");
+    assert.equal(g.obstruction?.reason, "user_stopped", "user_stopped 阻碍不被清除");
+    assert.equal(g.noProgressCount ?? 0, noProgressBefore, "noProgressCount 不因误补判增加");
+    assert.equal(contSends(host), 0, "停止后零续跑");
+  } finally { await engine.dispose(); }
+});
+
+// ---- S1：撤回前缀收窄（绝不误撤多选卡片）＋ update/applySwitchFact 主动撤回 ----
+
+test("R57-S1-1: withdrawQueuedPluginMessages 只撤 goal-continue/goal-relay，绝不撤 session-workbench:choices:*", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const engine = mkEngine(host);
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "撤回前缀收窄", notify: false });
+    host.pushEntries("p", [{ turnId: "t-done", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-done", outcome: { kind: "completed" } });
+    await settle(60);
+    assert.equal(host.pendingQueueFor("p").length, 1, "续跑消息已入队");
+    // 多选卡片提交消息（v0.3.2）同前缀 session-workbench: 但非目标引擎托管。
+    host.queue.push({ agentId: "p", messageId: "session-workbench:choices:p:c-1", text: "多选卡片提交", state: "queued" });
+    await engine.control({ agentId: "p", action: "pause" });
+    await settle(60);
+    const remaining = host.pendingQueueFor("p");
+    assert.equal(remaining.length, 1, "仅续跑消息被撤回，choices 消息保留");
+    assert.equal(remaining[0].messageId, "session-workbench:choices:p:c-1", "留下的必须是 choices 消息");
+  } finally { await engine.dispose(); }
+});
+
+test("R57-S1-2: update 编辑目标作废旧意图后主动撤回挂起队列的续跑消息", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const engine = mkEngine(host);
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "编辑前旧正文", notify: false });
+    host.pushEntries("p", [{ turnId: "t-done", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-done", outcome: { kind: "completed" } });
+    await settle(60);
+    assert.equal(host.pendingQueueFor("p").length, 1, "旧续跑已入队");
+    await engine.control({ agentId: "p", action: "update", text: "编辑后全新正文", notify: false });
+    await settle(60);
+    assert.equal(host.pendingQueueFor("p").length, 0, "编辑作废意图后旧续跑必须被撤回");
+  } finally { await engine.dispose(); }
+});
+
+test("R57-S1-3: applySwitchFact 切模型作废旧意图后主动撤回挂起队列的续跑消息", async () => {
+  const host = new R57FakeHost({ start: BASE });
+  host.addAgent("p");
+  const engine = mkEngine(host);
+  try {
+    await engine.control({ agentId: "p", action: "set", text: "切换前旧正文", notify: false });
+    host.pushEntries("p", [{ turnId: "t-done", seqStart: 1, item: { type: "user_message", text: "干活", messageId: "u1" } }]);
+    await engine.onTurnAfter({ agent: { id: "p", provider: "claude" }, turnId: "t-done", outcome: { kind: "completed" } });
+    await settle(60);
+    assert.equal(host.pendingQueueFor("p").length, 1, "旧续跑已入队");
+    const oldMessageId = host.pendingQueueFor("p")[0].messageId;
+    assert.ok(oldMessageId.startsWith("session-workbench:goal-continue:"), "旧消息是 goal-continue");
+    // 切模型：宿主 model 变化触发 applySwitchFact（切换可能另发新接力，故只断言旧续跑被撤回）。
+    host.agents.get("p")!.model = "m2";
+    engine.onAgentUpdate({ kind: "upsert", agent: host.agents.get("p") });
+    await host.clock.advance(400, 50);
+    await settle(120);
+    assert.ok(!host.pendingQueueFor("p").some(m => m.messageId === oldMessageId), "切换作废意图后旧续跑必须被撤回");
+  } finally { await engine.dispose(); }
 });

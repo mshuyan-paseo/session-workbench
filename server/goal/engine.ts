@@ -75,6 +75,7 @@ import {
   type RemoteProbeCache,
 } from "./remote-probe.ts";
 import {
+  hasCompletedTurnTerminal,
   hostReadyForDelivery,
   hostTurnBaseline,
   lookupContinuationOutcome,
@@ -660,16 +661,20 @@ export class GoalEngine {
    * 0.22.3 宿主 Stop 只把队列挂起保留（delivery.js hold），后续任一提示受理会放行旧正文；
    * 这里在作废边界主动 withdraw，保证停止后不再有旧正文被宿主新受理。只读查询+撤回，best-effort，
    * 不新增定时器、不改变计数；already_dispatching/not_found 视为已离开队列，交由回合事实处理。
+   * S1：前缀收窄为仅目标引擎托管的 goal-continue/goal-relay，绝不误撤同前缀的其他模块消息
+   *（如 v0.3.2 多选卡片提交 session-workbench:choices:*）。
    */
   private async withdrawQueuedPluginMessages(agentId: string): Promise<void> {
     if (this.disposed) return;
     const queue = this.api().agents.ref(agentId).queue;
     if (!queue || typeof queue.list !== "function" || typeof queue.withdraw !== "function") return;
+    const managedPrefixes = [`${GOAL_MESSAGE_PREFIX}goal-continue:`, `${GOAL_MESSAGE_PREFIX}goal-relay:`];
+    const isManaged = (v: unknown): v is string => typeof v === "string" && managedPrefixes.some(p => v.startsWith(p));
     try {
       const state = await withIoTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       const items = (state?.items ?? []) as ReadonlyArray<{ id?: unknown; messageId?: unknown; clientMessageId?: unknown }>;
       for (const item of items) {
-        const id = [item?.id, item?.messageId, item?.clientMessageId].find((v): v is string => typeof v === "string" && v.startsWith(GOAL_MESSAGE_PREFIX));
+        const id = [item?.id, item?.messageId, item?.clientMessageId].find(isManaged);
         if (!id) continue;
         await withIoTimeout(Promise.resolve(queue.withdraw(id)), GOAL_REMOTE_QUERY_TIMEOUT_MS).catch(() => undefined);
       }
@@ -754,6 +759,8 @@ export class GoalEngine {
       });
       this.syncDoc(agentId, doc);
       this.reschedule(agentId);
+      // S1：编辑作废旧意图后主动撤回仍挂起的本插件续跑消息，避免宿主后续放行旧正文。
+      await this.withdrawQueuedPluginMessages(agentId);
       if (input.notify !== false) {
         await this.sendNoticeOrThrow(agentId, buildGoalUpdateMessage(doc), "goal-update", doc.revision, "目标已保存，但变更通知发送失败");
       }
@@ -1218,6 +1225,14 @@ export class GoalEngine {
         if (!fresh || !goalVisible(fresh)) return;
         const mapped = outcomeKind === "completed" || outcomeKind === "failed" || outcomeKind === "canceled" ? outcomeKind : "unknown";
         if (event.turnId !== null && fresh.lastTurn && fresh.lastTurn.turnId === event.turnId && fresh.lastTurn.outcome === mapped) return;
+        // R57-F1 硬不变量：recovered 补判在事务内拿到最新持久文档后，凡已存在 paused/阻碍（尤其
+        // user_stopped）或同 turnId 已有 canceled/failed 终态，一律绝不覆盖 lastTurn、绝不增 noProgressCount、
+        // 绝不清除阻碍。实时权威 turn.after（非 recovered）不受此限，仍可正常落盘。
+        if (event.recovered === true) {
+          if (fresh.paused === true || fresh.obstruction !== undefined) return;
+          if (event.turnId !== null && fresh.lastTurn?.turnId === event.turnId
+            && (fresh.lastTurn.outcome === "canceled" || fresh.lastTurn.outcome === "failed")) return;
+        }
         const ours = inbound?.kind === "plugin" && (inbound.messageId ?? "").startsWith(GOAL_MESSAGE_PREFIX);
         const externalPlugin = inbound?.kind === "plugin" && !ours;
         const realUser = inbound?.kind === "user";
@@ -1466,6 +1481,8 @@ export class GoalEngine {
         updated = clean;
       });
       if (updated) this.syncDoc(agentId, updated);
+      // S1：切号/切 Provider/切模型作废旧续跑意图后主动撤回仍挂起的本插件续跑消息。
+      await this.withdrawQueuedPluginMessages(agentId);
       return updated;
     } finally {
       this.endOperation(agentId);
@@ -2179,6 +2196,11 @@ export class GoalEngine {
     if (!latest.ok || latest.turnId === null) return goal;
     if (latest.turnId === goal.baselineTurnId || latest.turnId === goal.lastTurn?.turnId) return goal;
     if (finished) {
+      // R57-F1：attentionReason:"finished" 对取消回合同样成立（宿主 running→idle 即写），
+      // 绝不能仅凭它判 completed。必须拿到该回合的权威成功终局证据（最终 assistant_message 或
+      // completed tool_call 终局项）；取不到（被中止/无终局项）保守停未知，绝不自动续跑。
+      const turnEntries = await this.turnEntries(agentId, latest.turnId);
+      if (!hasCompletedTurnTerminal(turnEntries)) return goal;
       await this.onTurnAfter({ agent: { id: agentId, provider: snap.provider ?? "unknown" }, turnId: latest.turnId, outcome: { kind: "completed" }, recovered: true });
       return (await this.readGoal(agentId)) ?? goal;
     }
