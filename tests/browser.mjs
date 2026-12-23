@@ -915,7 +915,7 @@ try {
     const line = text.replace(/\s+/g, ' ').trim();
     return line.length > 24 ? `${line.slice(0, 24)}…` : line;
   };
-  const r57GoalPill = () => page.locator('main[data-host-panel="s1"] [data-testid="message-input-root"] button').filter({ hasText: '重试' });
+  const r57GoalPill = () => page.locator('main[data-host-panel="s1"] [data-testid="message-input-root"] button').filter({ hasText: '续跑' });
   const r57Measure = async (locator, critical, summaryNeedle) => locator.evaluate((el, { needle, summaryNeedle }) => {
     const span = el.querySelector('[data-composer-pill-label="true"]');
     const node = span.firstChild;
@@ -924,7 +924,7 @@ try {
     const rectFor = (text, from = 0) => { const start = node.data.indexOf(text, from); if (start < 0) return null; const range = document.createRange(); range.setStart(node, start); range.setEnd(node, start + text.length); return range.getBoundingClientRect(); };
     const criticalRect = rectFor(needle); const summaryRect = summaryNeedle ? rectFor(summaryNeedle) : null;
     return {
-      buttonWidth: box.width, textClientWidth: textBox.width, clipRight: textBox.right, scrollWidth: span.scrollWidth, clientWidth: span.clientWidth,
+      buttonWidth: box.width, textClientWidth: textBox.width, clipRight: textBox.right, textClientRight: textBox.right, scrollWidth: span.scrollWidth, clientWidth: span.clientWidth,
       overflowX: style.overflowX, textOverflow: style.textOverflow, whiteSpace: style.whiteSpace,
       criticalFound: !!criticalRect, criticalRight: criticalRect?.right ?? null, criticalVisible: !!criticalRect && criticalRect.right <= textBox.right + 0.5,
       summaryFound: summaryNeedle ? !!summaryRect : true, summaryStartVisible: summaryNeedle ? !!summaryRect && summaryRect.left < textBox.right : true,
@@ -932,7 +932,7 @@ try {
     };
   }, { needle: critical, summaryNeedle });
 
-  await check('R57-P1 等待重试胶囊：时间/动作在前且160px内完整可见；展开面板与无障碍标签保留完整原因、绝对本地日期时间和全文', async () => {
+  await check('R57追加-P1 等待重试胶囊：仅显示「时间 续跑」短状态且160px内完整可见；展开面板与无障碍标签保留完整原因、绝对本地日期时间和全文', async () => {
     await mkdir(evidenceDir, { recursive: true });
     const target = Math.ceil((Date.now() + 8 * 60_000) / 60_000) * 60_000;
     const seedAt = Date.now();
@@ -949,19 +949,20 @@ try {
     }, { shortGoal: SHORT_GOAL, target, seedAt });
     const goalPill = r57GoalPill();
     await goalPill.waitFor({ state: 'visible' });
-    const expectedLabel = `${r57When(target, Date.now())} 重试 · 网络超时`;
+    const expectedLabel = `${r57When(target, Date.now())} 续跑`;
     const fullGoal = SHORT_GOAL.replace(/\s+/g, ' ').trim();
-    const expectedAria = `目标 · 网络超时 · ${r57FullDateTime(target)} 重试 · ${fullGoal}`;
+    const expectedAria = `目标，网络超时 · ${r57FullDateTime(target)} 重试 · ${fullGoal}`;
     for (const [width, height, tag] of [[1200, 900, 'desktop'], [390, 800, 'mobile390']]) {
       await page.setViewportSize({ width, height });
       await page.waitForTimeout(180);
       const label = await goalPill.textContent();
-      assert.equal(label, expectedLabel, `${tag}: 胶囊只保留时间/动作与原因，不带走“目标 · ”前缀或摘要`);
+      assert.equal(label, expectedLabel, `${tag}: 胶囊只保留时间+续跑短状态，不带走目标前缀、摘要、停止原因或次数`);
       assert.equal(await goalPill.getAttribute('aria-label'), expectedAria, `${tag}: 无障碍标签必须保留完整原因+绝对日期时间+完整目标摘要`);
       const m = await r57Measure(goalPill, expectedLabel);
       assert.ok(m.buttonWidth > 0 && m.buttonWidth <= 160.5, `${tag}: 宿主160px限宽 ${JSON.stringify(m)}`);
       assert.ok(m.criticalFound && m.criticalVisible, `${tag}: 时间/动作/原因整段真实可见 ${JSON.stringify(m)}`);
-      assert.ok(!label.includes('/30') && !label.includes('接力中') && !label.includes('已停') && !label.startsWith('目标 · '), `等待重试不得显示旧文案：${label}`);
+      assert.ok(m.scrollWidth <= m.clientWidth, `${tag}: 整段短状态不得溢出 scroll=${m.scrollWidth} client=${m.clientWidth}`);
+      assert.ok(!label.includes('/30') && !label.includes('接力中') && !label.includes('已停') && !label.includes('重试') && !label.includes('网络') && !label.includes('限额') && !label.includes('·') && !label.startsWith('目标'), `等待重试胶囊只显示完整短状态：${label}`);
       await page.screenshot({ path: join(evidenceDir, `fix151-capsule-next-retry-${tag}.png`) });
     }
     await page.setViewportSize({ width: 1200, height: 900 });
@@ -1002,18 +1003,23 @@ try {
       failureStreak: { count: 1, firstFailureAt: failedAt, kind: 'quota' },
     });
     const rows = [
-      { key: 'waiting-net-today', caption: '等待重试 · 临时（今天）', status: 'idle', patch: transientPatch('g-net-today', todayNet), expected: `${r57When(todayNet, now)} 重试 · 网络超时`, critical: `${r57When(todayNet, now)} 重试`, ariaDetail: `网络超时 · ${r57FullDateTime(todayNet)} 重试` },
-      { key: 'waiting-quota-today', caption: '等待重试 · 限额（今天）', status: 'idle', patch: quotaPatch('g-quota-today', todayQuota), expected: `${r57When(todayQuota, now)} 续跑 · 限额`, critical: `${r57When(todayQuota, now)} 续跑`, ariaDetail: `额度已用完 · ${r57FullDateTime(todayQuota)} 自动继续` },
-      { key: 'waiting-quota-tomorrow', caption: '等待重试 · 限额（明天）', status: 'idle', patch: quotaPatch('g-quota-tomorrow', tomorrowQuota), expected: `明天 09:05 续跑 · 限额`, critical: `明天 09:05 续跑`, ariaDetail: `额度已用完 · ${r57FullDateTime(tomorrowQuota)} 自动继续` },
-      { key: 'waiting-quota-far', caption: '等待重试 · 限额（更远日期）', status: 'idle', patch: quotaPatch('g-quota-far', farQuota), expected: `${r57When(farQuota, now)} 续跑 · 限额`, critical: `${r57When(farQuota, now)} 续跑`, ariaDetail: `额度已用完 · ${r57FullDateTime(farQuota)} 自动继续` },
-      { key: 'running', caption: '运行中', status: 'running', patch: {}, expected: `运行中 · ${summary}`, critical: '运行中', ariaDetail: '运行中' },
-      { key: 'waiting-child', caption: '等待子会话', status: 'idle', patch: { waitingLocal: true }, expected: `等待子会话 · ${summary}`, critical: '等待子会话', ariaDetail: '等待子任务' },
-      { key: 'paused', caption: '已暂停', status: 'running', patch: { paused: true }, expected: `已暂停 · ${summary}`, critical: '已暂停', ariaDetail: '已暂停' },
-      { key: 'stopped', caption: '已停', status: 'idle', patch: { obstruction: { reason: 'unrecoverable', since: now }, lastTurn: { turnId: 't-stop', outcome: 'failed', at: now } }, expected: `已停 · ${summary}`, critical: '已停', ariaDetail: '已停 · 不可恢复错误' },
-      { key: 'waiting-user', caption: '等待用户', status: 'running', pendingPermissions: [{ requestId: 'r57-perm' }], patch: {}, expected: `等待用户 · ${summary}`, critical: '等待用户', ariaDetail: '等待你确认' },
-      { key: 'resuming', caption: '续跑中', status: 'idle', patch: { lastTurn: { turnId: 'r57-done', outcome: 'completed', at: now } }, expected: `续跑中 · ${summary}`, critical: '续跑中', ariaDetail: '即将继续' },
+      { key: 'waiting-net-today', caption: '等待重试 · 临时（今天）', status: 'idle', patch: transientPatch('g-net-today', todayNet), expected: `${r57When(todayNet, now)} 续跑`, critical: `${r57When(todayNet, now)} 续跑`, ariaDetail: `网络超时 · ${r57FullDateTime(todayNet)} 重试` },
+      { key: 'waiting-quota-today', caption: '等待重试 · 限额（今天）', status: 'idle', patch: quotaPatch('g-quota-today', todayQuota), expected: `${r57When(todayQuota, now)} 续跑`, critical: `${r57When(todayQuota, now)} 续跑`, ariaDetail: `额度已用完 · ${r57FullDateTime(todayQuota)} 自动继续` },
+      { key: 'waiting-quota-tomorrow', caption: '等待重试 · 限额（明天）', status: 'idle', patch: quotaPatch('g-quota-tomorrow', tomorrowQuota), expected: `明天 09:05 续跑`, critical: `明天 09:05 续跑`, ariaDetail: `额度已用完 · ${r57FullDateTime(tomorrowQuota)} 自动继续` },
+      { key: 'waiting-quota-far', caption: '等待重试 · 限额（更远日期）', status: 'idle', patch: quotaPatch('g-quota-far', farQuota), expected: `${r57When(farQuota, now)} 续跑`, critical: `${r57When(farQuota, now)} 续跑`, ariaDetail: `额度已用完 · ${r57FullDateTime(farQuota)} 自动继续` },
+      { key: 'running', caption: '运行中', status: 'running', patch: {}, expected: '运行中', critical: '运行中', ariaDetail: '运行中' },
+      { key: 'waiting-child', caption: '等待子会话', status: 'idle', patch: { waitingLocal: true }, expected: '等待子会话', critical: '等待子会话', ariaDetail: '等待子任务' },
+      { key: 'paused', caption: '已暂停', status: 'running', patch: { paused: true }, expected: '已暂停', critical: '已暂停', ariaDetail: '已暂停' },
+      { key: 'stopped', caption: '已停', status: 'idle', patch: { obstruction: { reason: 'unrecoverable', since: now }, lastTurn: { turnId: 't-stop', outcome: 'failed', at: now } }, expected: '已停', critical: '已停', ariaDetail: '已停 · 不可恢复错误' },
+      { key: 'waiting-user', caption: '等待你确认', status: 'running', pendingPermissions: [{ requestId: 'r57-perm' }], patch: {}, expected: '等待你确认', critical: '等待你确认', ariaDetail: '等待你确认' },
+      { key: 'resuming', caption: '续跑中', status: 'idle', patch: { lastTurn: { turnId: 'r57-done', outcome: 'completed', at: now } }, expected: '续跑中', critical: '续跑中', ariaDetail: '即将继续' },
+      { key: 'verifying', caption: '核对中', status: 'idle', patch: { lastTurn: { turnId: 'r57-pending', outcome: 'failed', at: now }, obstruction: { reason: 'network_timeout', since: now }, continuationIntent: { key: 'r57-pending', turnId: 'r57-pending', at: now, messageId: 'session-workbench:goal-continue:gallery:r1-c1:x:n1', text: '待发原文', action: 'goal-continue', attempts: 1, lastAttemptAt: now } }, expected: '核对中', critical: '核对中', ariaDetail: '核对中' },
+      { key: 'blocked', caption: '受阻', status: 'idle', patch: { obstruction: { reason: 'delivery_unknown', since: now }, lastTurn: { turnId: 't-blocked', outcome: 'completed', at: now } }, expected: '受阻', critical: '受阻', ariaDetail: '受阻 · 未确认是否已发送' },
+      { key: 'unknown', caption: '状态未知', status: 'idle', patch: { lastTurn: { turnId: 't-unknown', outcome: 'unknown', at: now } }, expected: '状态未知', critical: '状态未知', ariaDetail: '状态未知' },
+      { key: 'conversing', caption: '未运行（对话中受阻）', status: 'running', patch: { obstruction: { reason: 'turn_failed', since: now } }, expected: '未运行', critical: '未运行', ariaDetail: '未运行 · 回合失败' },
     ];
     for (const row of rows) row.agentId = `gallery-${row.key}`;
+    const displayRows = [rows.find(row => row.key === 'running'), ...rows.filter(row => row.key !== 'running')];
     await page.evaluate(({ rows, galleryGoal }) => {
       window.fixture.goalGalleryRows = rows.map(row => ({ key: row.key, caption: row.caption, agentId: row.agentId }));
       for (const row of rows) {
@@ -1026,33 +1032,22 @@ try {
     for (const [width, height, tag] of [[1200, 900, 'desktop'], [390, 800, 'mobile390']]) {
       await page.setViewportSize({ width, height });
       await page.waitForTimeout(220);
-      for (const row of rows) {
+      for (const row of displayRows) {
         const pill = page.locator(`[data-goal-gallery-row="${row.key}"] button`);
         await pill.waitFor({ state: 'visible' });
         const actual = await pill.textContent();
-        assert.equal(actual, row.expected, `${tag} ${row.key}: 胶囊文案`);
-        const expectedAria = `目标 · ${row.ariaDetail} · ${galleryGoal}`;
-        assert.equal(await pill.getAttribute('aria-label'), expectedAria, `${tag} ${row.key}: 无障碍标签保留完整原因/日期时间/摘要`);
+        const expectedAria = `目标，${row.ariaDetail} · ${galleryGoal}`;
         const m = await r57Measure(pill, row.critical, row.critical ? undefined : undefined);
         assert.ok(m.buttonWidth > 0 && m.buttonWidth <= 160.5, `${tag} ${row.key}: 替身/真实宿主同宽<=160px，实际 ${m.buttonWidth}`);
+        // 追加（16:05）：每一种可见状态只放短状态/时间+续跑，整段文字真实布局不得溢出（scrollWidth <= clientWidth），不靠省略号截状态。
+        assert.ok(m.scrollWidth <= m.clientWidth, `${tag} ${row.key}: 胶囊文字必须完整显示，无横向溢出 scroll=${m.scrollWidth} client=${m.clientWidth} ${JSON.stringify(m)}`);
         assert.ok(m.criticalFound && m.criticalVisible, `${tag} ${row.key}: 关键文字「${row.critical}」必须按实际排版宽度完整可见 ${JSON.stringify(m)}`);
+        assert.equal(actual, row.expected, `${tag} ${row.key}: 胶囊文案`);
+        assert.equal(await pill.getAttribute('aria-label'), expectedAria, `${tag} ${row.key}: 无障碍标签保留完整原因/日期时间/摘要`);
         assert.deepEqual({ overflowX: m.overflowX, textOverflow: m.textOverflow, whiteSpace: m.whiteSpace }, { overflowX: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
-        if (!row.key.startsWith('waiting-')) {
-          // 其他状态：状态词在前完整可见；摘要从分隔符后开始占用剩余宽度，尾部以宿主省略号截断。
-          const sm = await r57Measure(pill, row.critical, summary);
-          assert.ok(sm.summaryFound && sm.summaryStartVisible, `${tag} ${row.key}: 摘要应从状态词后剩余宽度开始可见 ${JSON.stringify(sm)}`);
-          assert.ok(sm.scrollWidth > sm.clientWidth, `${tag} ${row.key}: 长摘要必须由宿主真实省略而非撑宽 ${JSON.stringify(sm)}`);
-        } else {
-          // 等待重试：完整关键串（日期+时间+动作）必须可见；允许只截断末尾原因。
-          const criticalEnd = row.expected.indexOf(row.critical) + row.critical.length;
-          const trailing = row.expected.slice(criticalEnd).replace(/^ · /, '');
-          const rm = await r57Measure(pill, row.critical);
-          assert.ok(rm.criticalVisible, `${tag} ${row.key}: 关键串可见 ${JSON.stringify(rm)}`);
-          if (width === 390) {
-            // 末尾原因即使被宿主截断，也只能是省略号结尾；不能反过来挤掉前面的时间/动作。
-            assert.ok(rm.renderedText.startsWith(row.critical), `${tag} ${row.key}: 渲染文本以关键串开头，末尾原因 ${trailing} 可截断`);
-          }
-        }
+        assert.equal(m.renderedText, row.expected, `${tag} ${row.key}: 只显示完整短状态，不带摘要/原因/次数/目标前缀`);
+        assert.ok(!row.expected.includes(summary) && !row.expected.includes('目标 ·') && !row.expected.includes('·'), `${tag} ${row.key}: 胶囊不得含摘要/原因/旧前缀`);
+        assert.ok(m.criticalFound && m.criticalVisible && m.criticalRight <= m.textClientRight + 0.5, `${tag} ${row.key}: 状态词整词可见`);
       }
       const metrics = await page.evaluate(() => ({ viewport: innerWidth, bodyScroll: document.documentElement.scrollWidth, rows: [...document.querySelectorAll('[data-goal-gallery-row]')].length, pills: [...document.querySelectorAll('[data-goal-gallery-row] button')].map(el => ({ width: el.getBoundingClientRect().width, text: el.textContent })) }));
       assert.equal(metrics.rows, rows.length);

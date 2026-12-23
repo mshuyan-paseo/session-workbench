@@ -545,7 +545,7 @@ export function GoalPillGallery() {
   return <div data-testid="goal-pill-gallery" style={{ position: 'fixed', inset: 0, zIndex: 1000, overflowY: 'auto', background: '#f5f5f6', color: '#252529', font: '14px system-ui', padding: '24px 16px 32px', boxSizing: 'border-box' }}>
     <div style={{ maxWidth: 760, margin: '0 auto' }}>
       <h1 style={{ fontSize: 22, margin: '0 0 4px' }}>R57 目标胶囊 · 宿主 160px 真实限宽</h1>
-      <p style={{ margin: '0 0 16px', color: '#666' }}>真实 goal-view 派生 / 真实 ComposerPill 替身：关键时间与状态词完整可见，摘要只用剩余宽度。</p>
+      <p style={{ margin: '0 0 16px', color: '#666' }}>真实 goal-view 派生 / 真实 ComposerPill 替身：只显示完整短状态或本地时间+续跑，摘要/原因/次数仅在面板与无障碍标签。</p>
       {rows.map(row => <div key={row.key} data-goal-gallery-row={row.key} style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 42, padding: '6px 10px', marginBottom: 6, background: 'white', borderRadius: 10, border: '1px solid #e4e4e8' }}>
         <span style={{ width: 150, flexShrink: 0, color: '#555' }}>{row.caption}</span>
         <span data-goal-gallery-pill="true">{GoalPill ? <GoalPill agentId={row.agentId} openPopover={() => {}} /> : null}</span>

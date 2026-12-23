@@ -117,40 +117,36 @@ export function goalPillRefreshAt(runtime: GoalRuntime, now: number): number | n
   return refreshAt;
 }
 
-/** 160px 宿主胶囊的紧凑状态词（主控 R57 定稿）；blocked/conversing 等保留完整运行时短句。 */
-const COMPACT_GOAL_STATUS: Partial<Record<GoalRuntime["state"], string>> = {
+/**
+ * 160px 宿主胶囊的完整短状态词（追加 2026-12-23 16:05）。
+ * 只是 runtime.state 的展示投影，不重新判断业务状态；原因/摘要/次数/日期时间细节只进面板与无障碍说明。
+ */
+const COMPACT_GOAL_STATUS: Record<GoalRuntime["state"], string> = {
+  hidden: "",
   paused: "已暂停",
-  waiting_user: "等待用户",
+  waiting_user: "等待你确认",
   running: "运行中",
   waiting: "等待子会话",
   stopped: "已停",
   resuming: "续跑中",
   verifying: "核对中",
-};
-
-const goalSummaryOf = (doc: GoalDoc): string => {
-  const line = doc.text.replace(/\s+/g, " ").trim();
-  return line.length > 24 ? `${line.slice(0, 24)}…` : line;
+  blocked: "受阻",
+  conversing: "未运行",
+  unknown: "状态未知",
+  waiting_retry: "等待重试",
 };
 
 /**
- * 胶囊可见文案（R57 主控定稿，宿主真实 maxWidth:160 + 单行省略）：
- * - waiting_retry：时间/动作放最前（今天 HH:mm、明天、更远 MM-DD），去掉“目标 · ”前缀与摘要；
- *   临时错误「HH:mm 重试 · 原因」，限额「HH:mm 续跑 · 限额」，只允许末尾原因被省略。
- * - 其他状态：状态词在前，目标摘要只用剩余宽度（宿主 ellipsis 截摘要尾部，不裁状态词）；去掉长前缀/origin。
- * - 无 runtime 保持原降级文案。完整原因/绝对日期时间/完整目标在 goalRuntimeDetailText、GoalPanel 与无障碍标签。
+ * 胶囊可见文案（追加 2026-12-23 16:05）：只从唯一 decide() 的 runtime.state/recheckAt 取短状态，绝不拼摘要、原因、次数或“目标 ·”前缀。
+ * - 等待重试：本地今天「HH:mm 续跑」、明天「明天 HH:mm 续跑」、更远「MM-DD HH:mm 续跑」；不显示重试原因或限额字样。
+ * - 其他状态：完整短状态词；桌面与390宽整段文字必须无省略地放下（真实浏览器 scrollWidth <= clientWidth）。
+ * - 完整原因/绝对日期时间/全文只进 goalRuntimeDetailText、GoalPanel 与无障碍标签。
  */
 export function goalPillLabel(doc: GoalDoc, runtime?: GoalRuntime | null, now: number = Date.now()): string {
-  const summary = goalSummaryOf(doc);
-  const origin = (doc.origin ?? "user") === "ai" ? "AI 根据你的消息启动 · " : "";
-  if (!runtime) return `目标 · ${origin}${summary}`;
-  if (runtime.state === "waiting_retry" && runtime.recheckAt !== null) {
-    const when = formatGoalPillWhen(runtime.recheckAt, now);
-    if (runtime.reason === "quota_wait") return `${when} 续跑 · 限额`;
-    const reason = runtime.reason ? GOAL_STOP_REASON_LABEL[runtime.reason] : "";
-    return reason ? `${when} 重试 · ${reason}` : `${when} 重试`;
-  }
-  return `${COMPACT_GOAL_STATUS[runtime.state] ?? runtime.text} · ${summary}`;
+  void doc;
+  if (!runtime) return "目标";
+  if (runtime.state === "waiting_retry" && runtime.recheckAt !== null) return `${formatGoalPillWhen(runtime.recheckAt, now)} 续跑`;
+  return COMPACT_GOAL_STATUS[runtime.state];
 }
 
 /**
@@ -160,6 +156,6 @@ export function goalPillLabel(doc: GoalDoc, runtime?: GoalRuntime | null, now: n
 export function goalPillAccessibilityLabel(doc: GoalDoc, runtime?: GoalRuntime | null, now: number = Date.now()): string {
   const fullGoal = doc.text.replace(/\s+/g, " ").trim();
   const origin = (doc.origin ?? "user") === "ai" ? "AI 根据你的消息启动 · " : "";
-  if (!runtime) return `目标 · ${origin}${fullGoal}`;
-  return `目标 · ${origin}${goalRuntimeDetailText(runtime, now)} · ${fullGoal}`;
+  if (!runtime) return `目标，${origin}${fullGoal}`;
+  return `目标，${origin}${goalRuntimeDetailText(runtime, now)} · ${fullGoal}`;
 }
