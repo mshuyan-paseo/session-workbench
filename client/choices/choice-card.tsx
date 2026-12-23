@@ -200,7 +200,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         key={id}
         accessibilityRole={isSingle ? "radio" : "checkbox"}
         accessibilityLabel={label}
-        accessibilityState={{ checked }}
+        accessibilityState={isSingle ? { selected: checked, checked } : { checked }}
         disabled={!interactiveNow || busy}
         onPress={() => toggle(id)}
         onHoverIn={() => setHoveredRowId(id)}

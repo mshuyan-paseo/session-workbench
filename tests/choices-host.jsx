@@ -73,6 +73,7 @@ export const Pressable = ({
       data-accessibility-hint={accessibilityHint}
       aria-disabled={disabled ? true : undefined}
       aria-checked={accessibilityState?.checked}
+      aria-selected={accessibilityState?.selected}
       onClick={disabled ? undefined : onPress}
       onKeyDown={disabled ? undefined : (e) => {
         if (e.key === ' ' || e.key === 'Enter') {

@@ -372,6 +372,29 @@ try {
     assert.ok(overflow.sw <= overflow.cw + 1, `面板自身不应横向溢出: ${JSON.stringify(overflow)}`);
     await closePanel(page);
   });
+
+  await check('R196 缺陷2 桌面1280: 单选模式无障碍——选中项 aria-selected="true" 且 aria-checked="true"，其余 false，点选互斥同步', async () => {
+    await seed(page, [{ input: singleInput('R196 单选无障碍：请拍板发布方案') }]);
+    await pill(page).click();
+    const card = pendingCard(page, 'c-1');
+    await card.waitFor({ state: 'visible' });
+    const rowA = radioIn(card, '方案 A：今晚灰度发布');
+    const rowB = radioIn(card, '方案 B：明早全量发布');
+    assert.equal(await rowA.getAttribute('aria-selected'), 'false', '未选中单选项 aria-selected 应为 false');
+    assert.equal(await rowA.getAttribute('aria-checked'), 'false');
+    await rowA.click();
+    assert.equal(await rowA.getAttribute('aria-selected'), 'true', '选中单选项 aria-selected 必须为 true');
+    assert.equal(await rowA.getAttribute('aria-checked'), 'true');
+    assert.equal(await rowB.getAttribute('aria-selected'), 'false');
+    assert.equal(await rowB.getAttribute('aria-checked'), 'false');
+    await rowB.click();
+    assert.equal(await rowA.getAttribute('aria-selected'), 'false', '互斥切换后原选项 aria-selected 回到 false');
+    assert.equal(await rowA.getAttribute('aria-checked'), 'false');
+    assert.equal(await rowB.getAttribute('aria-selected'), 'true');
+    assert.equal(await rowB.getAttribute('aria-checked'), 'true');
+    assert.equal(await card.locator('[role="radio"][aria-selected="true"]').count(), 1, '同时仅一个单选项 aria-selected=true');
+    await closePanel(page);
+  });
   await ctx.close();
 
   // ---------- 390 窄屏（compact=true） ----------

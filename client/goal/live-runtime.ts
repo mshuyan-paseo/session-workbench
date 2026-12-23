@@ -1,4 +1,5 @@
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
+import { CHOICES_METADATA_KEY, summarizePendingChoices } from "../../shared/choices.ts";
 
 /**
  * 目标胶囊实时执行字段观察（派单 58 §3.1 客户端降级口径）。
@@ -22,6 +23,12 @@ export interface GoalLiveFields {
   nextTurnPending?: boolean;
   /** 派单 143-B：未处理的权限请求/显式确认数量（宿主完整快照 pendingPermissions）。 */
   pendingPermissions?: number;
+  /** 派单 196：全量快照携带的 agent.metadata（供与 useAgent 投影合并重算待确认卡片状态）。 */
+  metadata?: Readonly<Record<string, unknown>> | null;
+  /** 派单 196：经唯一权威 summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], now) 派生的待确认数量。 */
+  pendingChoicesCount?: number;
+  /** 派单 196：最早到期待确认卡 expiresAt；无则 null。 */
+  pendingChoicesEarliestExpiresAt?: number | null;
 }
 
 export interface GoalLiveStore {
@@ -44,14 +51,37 @@ export const EMPTY_GOAL_LIVE_STORE: GoalLiveStore = {
 
 interface AgentUpdatePayload {
   kind: "upsert" | "remove";
-  agent?: { id?: string; waitingOn?: number; localWaitingOn?: number; nextTurnPending?: boolean; pendingPermissions?: unknown };
+  agent?: {
+    id?: string;
+    waitingOn?: number;
+    localWaitingOn?: number;
+    nextTurnPending?: boolean;
+    pendingPermissions?: unknown;
+    metadata?: unknown;
+  };
   agentId?: string;
+}
+
+function metadataRecord(value: unknown): Readonly<Record<string, unknown>> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : null;
+}
+
+/** 仅比较本模块关心的待确认元数据内容，内容一致的新对象更新不触发无谓通知。 */
+function choicesSignature(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
+  try {
+    const raw = metadata?.[CHOICES_METADATA_KEY];
+    return raw === undefined ? "" : (JSON.stringify(raw) ?? "");
+  } catch {
+    return "";
+  }
 }
 
 function sameFields(a: GoalLiveFields | null, b: GoalLiveFields | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.waitingOn === b.waitingOn && a.localWaitingOn === b.localWaitingOn && a.nextTurnPending === b.nextTurnPending && a.pendingPermissions === b.pendingPermissions;
+  return a.waitingOn === b.waitingOn && a.localWaitingOn === b.localWaitingOn && a.nextTurnPending === b.nextTurnPending && a.pendingPermissions === b.pendingPermissions
+    && (a.metadata != null) === (b.metadata != null)
+    && choicesSignature(a.metadata) === choicesSignature(b.metadata);
 }
 
 export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): GoalLiveStore {
@@ -71,14 +101,25 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined): G
     }
     const agent = payload.agent;
     if (!agent?.id) return;
+    const prev = fields.get(agent.id) ?? null;
+    const incomingMetadata = metadataRecord(agent.metadata);
+    // 优先最新有效数据：部分 upsert 未携带 metadata 时保留既有有效元数据，不丢失待确认状态。
+    const metadata = incomingMetadata ?? prev?.metadata ?? null;
+    const pendingChoices = summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], Date.now());
     const next: GoalLiveFields = {
       waitingOn: agent.waitingOn,
       localWaitingOn: agent.localWaitingOn,
       nextTurnPending: agent.nextTurnPending,
+      ...(metadata !== null
+        ? {
+            metadata,
+            pendingChoicesCount: pendingChoices.count,
+            pendingChoicesEarliestExpiresAt: pendingChoices.earliestExpiresAt,
+          }
+        : {}),
     };
     if (Array.isArray(agent.pendingPermissions)) next.pendingPermissions = agent.pendingPermissions.length;
     else if (typeof agent.pendingPermissions === "number") next.pendingPermissions = agent.pendingPermissions;
-    const prev = fields.get(agent.id) ?? null;
     if (sameFields(prev, next)) return; // 值未变化：保持同一引用，不通知。
     fields.set(agent.id, next);
     notify();

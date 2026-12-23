@@ -61,7 +61,7 @@ AI 持续更新（`session_goal_update(text, changeNote)`）：交互式根会�
 
 会话需要用户从 ≥2 个离散条目中挑选或确认时，AI 调用 `request_user_choices` 弹出可勾选的多选卡片，替代长段文字让用户逐条回复（用户原话「在会话让我确认的时候，应该用多选卡片的形式……不要一下子给我很多文字」）。Antigravity、DSH（`dsh-managed`）与定时任务创建的顶层会话均可用（均走交互根会话 `purpose:"interactive"`、`background:false`、无 `paseo.parent-agent-id`，经 Paseo HTTP MCP 暴露）。工具立即返回不阻塞执行器（不产生原生 permission 请求，天然兼容定时任务）；卡片经时间线 `addTimelineTransformer`/`addTimelineRenderer` 自绘，桌面与手机严格按宿主传入的 `layout.compact` 区分（派单 161 紧凑简洁设计 + 16:50 追加修正）：头部合并为一行（左标题最多两行无装饰图标，右灰色「已选 X/Y」+ >5 条无底色文字按钮「全选/清空」），有 hint 时紧跟间距 2；条目行单行桌面高 32 / 手机高 40、行距 0、多行（带说明或换行标题）上下内边距统一为桌面 6 / 手机 8（相邻条目视觉间隔差 ≤4px）、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选不铺灰底（桌面悬停/键盘聚焦浅底/焦点框）、长标题自然换行不截断；列表基于实际内容高度与滚动位置判定（桌面最大高度 420 / 手机 360，超出不足 1 行半直接完整显示；仍需滚动且未到底时下沿固定占位显示细分隔线与「下方还有内容」，点击向下滚一屏，滚到底后隐藏且底部按钮不跳动）；底部动作按钮桌面高 30 / 手机高 40，零勾选禁用主按钮并将原因写入无障碍提示（勾选不导致卡片高度跳动），提交中显示「发送中…」且宽度不跳变、防连点；提交 RPC 错误经 `formatDisplayError` 统一脱敏展示。用户提交后会话收到 `<session-workbench-choices submitted>` 结构化消息（cardId/action/selectedIds 独立，确定性 messageId + steer），卡片收成紧凑摘要（「已提交」+「动作 · N 项 · HH:mm」+ 最多 3 行可「展开全部」，零选纯动作仅显示动作名与时间）；刷新/换设备经 `agent.metadata["session-workbench-choices"]` 权威广播仍显示已提交；双端并发首写获胜不重复发消息；发送失败保留已选摘要、红色短句「发送失败」与「重试」（messageId 不变）；过期/归档仅标题+状态+一行说明不列条目。匹配器双形态兼容 Antigravity（`mcp.server==="paseo"`）与 DSH（`name=mcp__paseo__*`），以 `choiceInputKey` 指纹定位权威卡片；提交态经 `useAgent` 响应式读取（不烘焙进 transform 缓存）。所有文案纯文本渲染防注入，UI 令牌取自宿主主题；移动端所有可点元素 ≥40pt、长列表有界滚动不塌陷、支持键盘 Tab/空格操作。v1 不做自由文本输入；TTL 默认 72h（1–168 可调），每会话保留最近 20 张（未提交不淘汰）。
 
-### 确认卡片统一体系（R50，Unreleased）
+### 确认卡片统一体系（R50，v0.5.0 起）
 
 R50 将所有需要用户拍板、选择或回答的事项统一收口到顶栏胶囊与单一卡片体系：
 
@@ -74,6 +74,11 @@ R50 将所有需要用户拍板、选择或回答的事项统一收口到顶栏�
 - **目标模式防空转**：`GoalLiveSnapshot` 新增 `pendingChoicesCount?: number` 与 `pendingChoicesEarliestExpiresAt?: number | null`，`GoalEngine.liveOf/fingerprintOf` 用 `summarizePendingChoices` 从实时快照派生。`shared/goal/runtime.ts decide()`：活跃目标且有未回答未过期卡时，会话 `running`/`nextTurnPending` 继续 `running`、有在跑子会话/等待工作（`waitingOn>0` 等）继续 `waiting`，不阻碍并发推进且子会话完成正常唤醒主控；非 `running` 且无等待工作（`waitingOn===0`，不依赖用户的活已干完）返回 `state:"waiting_user"`、`action:"none"`、`recheckAt` 指向最早到期卡 `earliestExpiresAt`，彻底停止自动续跑空转；目标胶囊/面板共享 `waiting_user` 显示「等待你确认」。`nextWakeAt` 在 `waiting_user` 的 `recheckAt` 到点唤醒重评估。`ChoiceService` 每次创建/提交/撤回成功变更后回调 `onChoicesChanged(agentId)`（`index.server.ts` 接线到 `GoalEngine.onChoicesChanged` 立即 `reconcile` 并刷新唯一调度定时器）；卡片全部提交/撤回或到期后若满足续跑条件恢复正常流转。
 - **跨仓唯一权威元数据契约**：独占键 `agent.metadata["session-workbench-choices"]`（`CHOICES_METADATA_KEY`），与目标/需求共享同一 `MetadataTransactionManager` 按 `agentId` 串行新鲜读改写，随会话重启/切号/切模型持久跟随。`shared/choices.ts` 导出纯函数 `summarizePendingChoices(rawMetadataValue: unknown, now: number): { count: number; cardIds: string[]; earliestExpiresAt: number | null }`，唯一口径：`doc.archivedAt === null` 且仅统计 `card.submission === null && (card.resolved == null) && card.expiresAt > now` 的卡；`cardIds` 按 `createdAt` 升序，`earliestExpiresAt` 取其中最早 `expiresAt`，无则 `null`，损坏/缺失 fail-closed 返回零。`ChoicesDoc` 结构 `{ version: 1, agentId, nextSeq, archivedAt, updatedAt, cards: Record<cardId, StoredChoiceCard> }`；每卡 `StoredChoiceCard` 含 `cardId, inputKey, title?, hint?, mode, allowNote, notePlaceholder?, noteRequired?, groups, items, actions, createdAt, expiresAt, submission: null | { action, selectedIds, note?, messageId, submittedAt, sendFailed }, resolved?: null | { at, reason, note? }`；旧已提交文档无 `mode`/`resolved`/`allowNote` 字段默认 `multi`/缺失/`false` 无损解析，不引入第二套平行键。
 - **提示词与文档**：`buildChoicePrompt(...)` 简洁说明多选/互斥单选/纯文字问答统一卡片、发卡后可继续执行不依赖用户的其他任务或派生子会话无需干等、用户已聊天答复/已解决/过期按 cardId 调 `resolve_user_choices` 撤回、子会话不得发卡须回报父会话/主控，并保留 Claude 原生 `AskUserQuestion` 不重复调用的既有约定；`REQUIREMENTS.md` 新增 REQ-31，`OVERVIEW.md` 本节与 `### Unreleased` 入档。
+
+### 前端目标投影与单选无障碍（R196，Unreleased）
+
+- **目标胶囊待确认投影**：`client/goal/live-runtime.ts` 的 `GoalLiveStore` 观察全量快照 `agent.metadata["session-workbench-choices"]`，与 `useAgent` 的 `snapshot.metadata` 一并交给 `client/goal/goal-view.ts` 的 `pendingChoicesLiveFromMetadata`；两端各自校验 `ChoicesDoc` 后优选 `updatedAt` 最新的有效文档，统一调用 `shared/choices.ts summarizePendingChoices(raw, now)` 派生 `pendingChoicesCount` / `pendingChoicesEarliestExpiresAt` 并传入客户端 `GoalLiveSnapshot`，与服务器 `decide()` 100% 同口径。活跃目标 + 未回答未过期卡片 + 会话 idle 且无在跑子会话时，目标胶囊与目标面板显示「等待你确认」（不再误显「续跑中」）；`running` / `waitingOn>0` 时仍分别显示「运行中」/「等待子会话」；提交、撤回、归档或 `recheckAt`（最早到期 `earliestExpiresAt`）到点自动重算恢复续跑流转，不卡死等待态；损坏的较新 metadata 不覆盖有效状态，缺少 metadata 的增量更新保留既有待确认投影。
+- **单选模式无障碍 selected**：`client/choices/choice-card.tsx` 的 `single` 单选项 `Pressable` 同步设置 `accessibilityState={{ selected: checked, checked }}`（复选模式保持 `{ checked }`），桌面 UIA/Web 的 `aria-selected` 与视觉勾选、提交互斥状态一致；`tests/choices-host.jsx` 忠实映射 `aria-selected` 供真实浏览器断言。
 
 ## 共享基础设施
 
@@ -97,6 +102,10 @@ node scripts/check-host-compile.mjs . --managed-install
 `npm test` 串联：node 原生单测（批注继承套件 + 目标引擎/事务/脱敏/迁移 + 多选卡片契约与服务）、vitest 需求套件、G2 UI 结构门禁（GoalPanel/RequirementPanel/批注胶囊与编辑弹窗）、verify:ui（真实 Chromium 浏览器 E2E + 原生 React 生命周期 + 多选卡片桌面/移动 E2E）。
 
 ## 版本说明 / Version notes
+
+### Unreleased
+
+- **派单 196（R196，分支 `feat/r50-goal-pill-waiting-user-fix`，基于 `v0.5.0` `aedc2ab7`，插件版本保持 0.5.0 / SDK 0.22.4，待验收后随 v0.5.1 发版）**：根治家-pc 真机实测暴露的两处前端缺陷——①目标胶囊前端漏传待确认卡片状态导致服务端已 `waiting_user` 而底栏仍显示「续跑中」：`GoalLiveStore` 观察全量快照 metadata、`useGoalRuntime` 兼容 `useAgent` 与 store 两端 metadata 并优选最新有效文档，经唯一权威 `summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], now)` 传入 `pendingChoicesCount`/`pendingChoicesEarliestExpiresAt`；idle 无子会话且有待确认卡时目标胶囊显示「等待你确认」（绝非「续跑中」），running/waitingOn>0 仍显示运行中/等待子会话，提交/撤回/归档/过期后恢复续跑流转，`recheckAt` 到点自动重算不卡死；②单选模式 `Pressable` 同步 `accessibilityState={{ selected: checked, checked }}`，真实浏览器 `aria-selected="true"` 与 `aria-checked="true"` 同步，复选保持仅 `checked`。先红后绿：旧 `v0.5.0` 上新增 2 条 live-runtime 单测全红、6 条 ui-structure 真实组件结构测试全红、choices-r50-browser 在新增 aria-selected 检查失败（前 10 条既有 PASS）、browser 真实无头 E2E 在新增目标胶囊检查失败（前 70 条既有 PASS）（红基线 `artifacts/self-check-133/fix-196/red-196.log`，不入 Git）；修复后全套门禁与真实无头浏览器回归见 `fix-196/gates-196.log`（不入 Git）。
 
 ### v0.5.0（2026-12-24）
 

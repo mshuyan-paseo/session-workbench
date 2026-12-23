@@ -2,6 +2,7 @@ import { useEffect, useReducer, useSyncExternalStore } from "react";
 import { useAgent } from "@getpaseo/plugin/client";
 import { GOAL_METADATA_KEY, goalDocSchema, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
 import { decide, GOAL_STOP_REASON_LABEL, type GoalDecision, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
+import { CHOICES_METADATA_KEY, choicesDocSchema, summarizePendingChoices } from "../../shared/choices";
 import { EMPTY_GOAL_LIVE_STORE, type GoalLiveStore } from "./live-runtime";
 
 /**
@@ -29,6 +30,47 @@ export function useGoalView(agentId: string): GoalDoc | null {
   return goalViewFromMetadata(metadata, agentId);
 }
 
+function metadataRecord(value: unknown): Readonly<Record<string, unknown>> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : null;
+}
+
+function validChoicesDoc(raw: unknown): { updatedAt: number } | null {
+  if (raw === undefined || raw === null) return null;
+  const parsed = choicesDocSchema.safeParse(raw);
+  return parsed.success ? { updatedAt: parsed.data.updatedAt } : null;
+}
+
+export interface PendingChoicesLiveProjection {
+  pendingChoicesCount: number;
+  pendingChoicesEarliestExpiresAt: number | null;
+}
+
+/**
+ * 派单 196：客户端目标模式的前端投影与服务端 decide() 必须同口径。
+ * 同时接收 useAgent 的 snapshot.metadata 与 GoalLiveStore 全量快照 metadata，各自取出
+ * agent.metadata[CHOICES_METADATA_KEY] 并用唯一权威 summarizePendingChoices(raw, now) 现算：
+ *  - 两端均为有效 ChoicesDoc 时优选 updatedAt 更新者；
+ *  - 仅一端有效时选有效者（损坏值绝不覆盖有效状态）；均无效时 fail-closed 零待确认；
+ *  - 每次渲染以当前 now 重算，因此最早到期 earliestExpiresAt 到点后自然退场，不卡死等待态。
+ */
+export function pendingChoicesLiveFromMetadata(
+  metadataFromAgent: unknown,
+  metadataFromStore: unknown,
+  now: number,
+): PendingChoicesLiveProjection {
+  const rawAgent = metadataRecord(metadataFromAgent)?.[CHOICES_METADATA_KEY];
+  const rawStore = metadataRecord(metadataFromStore)?.[CHOICES_METADATA_KEY];
+  const docAgent = validChoicesDoc(rawAgent);
+  const docStore = validChoicesDoc(rawStore);
+  let selected: unknown;
+  if (docAgent && docStore) selected = docStore.updatedAt > docAgent.updatedAt ? rawStore : rawAgent;
+  else if (docStore) selected = rawStore;
+  else if (docAgent) selected = rawAgent;
+  else selected = rawAgent !== undefined ? rawAgent : rawStore;
+  const summary = summarizePendingChoices(selected, now);
+  return { pendingChoicesCount: summary.count, pendingChoicesEarliestExpiresAt: summary.earliestExpiresAt };
+}
+
 /**
  * 执行状态派生（派单 58 §3.1）：与服务端共用 deriveGoalRuntime。
  * 实时快照取 useAgent 全量投影（status/backgroundWork，宿主每次 agent_update 重渲染）；
@@ -44,6 +86,10 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
   const activeStore = store ?? EMPTY_GOAL_LIVE_STORE;
   const extra = useSyncExternalStore(activeStore.subscribe, () => activeStore.getSnapshot(agentId));
   const [, forceRender] = useReducer((count: number) => count + 1, 0);
+  // 派单 196：前端投影补齐待确认卡片状态（useAgent snapshot.metadata 与 store 全量 metadata 优选最新有效文档），
+  // 否则服务端已 waiting_user 时前端仍按上一回合 completed 误显示「续跑中」。
+  const now = Date.now();
+  const pendingChoices = pendingChoicesLiveFromMetadata(snapshot?.metadata, extra?.metadata, now);
   const live: GoalLiveSnapshot | null = goal && snapshot ? {
     status: snapshot.status,
     backgroundWork: snapshot.backgroundWork ?? null,
@@ -51,11 +97,13 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
     waitingOn: extra?.waitingOn,
     localWaitingOn: extra?.localWaitingOn,
     pendingPermissions: extra?.pendingPermissions,
+    pendingChoicesCount: pendingChoices.pendingChoicesCount,
+    pendingChoicesEarliestExpiresAt: pendingChoices.pendingChoicesEarliestExpiresAt,
   } : null;
-  const runtime = decide({ doc: goal, live }, Date.now());
+  const runtime = decide({ doc: goal, live }, now);
   // 返工 1 §1：按 recheckAt 设定时器，到点强制重渲染（接力窗口到期不再停留在「接力中」）。
   // R57：等待重试的胶囊时间依赖“用户本地今天/明天/更远日期”，即使计划在明天以后，本地跨零点也要重渲染换相对日期。
-  const refreshAt = runtime ? goalPillRefreshAt(runtime, Date.now()) : null;
+  const refreshAt = runtime ? goalPillRefreshAt(runtime, now) : null;
   useEffect(() => {
     if (refreshAt === null) return;
     const timer = setTimeout(forceRender, Math.max(0, refreshAt - Date.now()));

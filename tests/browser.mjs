@@ -2024,6 +2024,83 @@ try {
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.setViewportSize({ width: 1200, height: 900 });
   });
+  await check('R196 缺陷1 桌面真实无头浏览器: 活跃目标+待确认卡 idle 无子会话→底栏目标胶囊显示等待你确认（绝非续跑中）；running/waitingOn>0 保持运行中/等待子会话；提交/撤回/过期后恢复', async () => {
+    const CHOICES_KEY = 'session-workbench-choices';
+    const now = Date.now();
+    const card = (patch = {}) => ({
+      cardId: 'r196-c1', inputKey: 'r196-key', title: 'R196 真机回归：请确认下一步', mode: 'multi', allowNote: false,
+      groups: [], items: [{ id: 'opt-a', label: '继续发布' }],
+      actions: [{ id: 'send', label: '发送所选', kind: 'primary', submitsSelections: true }],
+      createdAt: now, expiresAt: now + 5 * 60_000, submission: null, resolved: null,
+      ...patch,
+    });
+    const doc = (patch = {}, docPatch = {}) => ({
+      version: 1, agentId: 'a1', nextSeq: 2, archivedAt: null, updatedAt: Date.now(),
+      cards: { 'r196-c1': card(patch) }, ...docPatch,
+    });
+    const goalPatch = { lastTurn: { turnId: 'r196-turn-ref', outcome: 'completed', at: now - 1_000 } };
+    await page.evaluate(() => window.fixture.switchAgent('a1'));
+    await page.waitForSelector('[data-testid="message-input-root"]');
+    const goalPill = () => page.locator('[data-testid="message-input-root"] button[aria-label^="目标，"]');
+    const waitGoalLabel = label => page.waitForFunction(expected => document.querySelector('[data-testid="message-input-root"] button[aria-label^="目标，"]')?.textContent?.trim() === expected, label, { timeout: 5000 });
+    await page.evaluate(({ CHOICES_KEY, doc, goalPatch }) => {
+      window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: doc });
+      window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] });
+      window.fixture.seedGoal('a1', 'R196 真机回归目标：待确认时前端投影必须等待你确认', goalPatch);
+    }, { CHOICES_KEY, doc: doc(), goalPatch });
+    await goalPill().waitFor({ state: 'visible' });
+    await waitGoalLabel('等待你确认');
+    let pill = goalPill();
+    assert.equal((await pill.innerText()).trim(), '等待你确认', '活跃目标+未回答卡 idle 无子会话：底栏目标胶囊必须显示等待你确认');
+    let aria = await pill.getAttribute('aria-label');
+    assert.ok(aria.includes('等待你确认'), `无障碍标签应包含等待你确认: ${aria}`);
+    assert.ok(!aria.includes('即将继续') && !aria.includes('续跑中'), `绝不能仍显示即将继续/续跑中: ${aria}`);
+    await page.screenshot({ path: join(evidenceDir, 'r196-goal-pill-waiting-user.png') });
+
+    // running 并发推进：有待确认卡也保持运行中。
+    await page.evaluate(() => window.fixture.setAgentLive('a1', { status: 'running', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] }));
+    await waitGoalLabel('运行中');
+    assert.ok((await goalPill().getAttribute('aria-label')).includes('运行中'));
+    // waitingOn>0 等待子会话：保持等待子会话，不被卡片抢占。
+    await page.evaluate(() => window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 1, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] }));
+    await waitGoalLabel('等待子会话');
+    // 子会话结束 waitingOn 归零：回到等待你确认。
+    await page.evaluate(() => window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] }));
+    await waitGoalLabel('等待你确认');
+
+    // 提交落盘（submission 非空）→ 立即恢复正常续跑流转。
+    await page.evaluate(({ CHOICES_KEY, nextDoc }) => {
+      window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: nextDoc });
+    }, { CHOICES_KEY, nextDoc: doc({
+      submission: { action: 'send', selectedIds: ['opt-a'], messageId: 'r196-submit', submittedAt: now + 1, sendFailed: false },
+    }, { updatedAt: now + 1 }) });
+    await waitGoalLabel('续跑中');
+    assert.ok((await goalPill().getAttribute('aria-label')).includes('即将继续'), '提交后无障碍标签恢复即将继续');
+    // 撤回（resolved 非空）→ 待确认出现再消失，恢复续跑流转。
+    await page.evaluate(({ CHOICES_KEY, nextDoc }) => {
+      window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: nextDoc });
+    }, { CHOICES_KEY, nextDoc: doc({}, { updatedAt: now + 2 }) });
+    await waitGoalLabel('等待你确认');
+    await page.evaluate(({ CHOICES_KEY, nextDoc }) => {
+      window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: nextDoc });
+    }, { CHOICES_KEY, nextDoc: doc({
+      resolved: { at: now + 2, reason: 'answered_in_chat', note: '已在聊天回复' },
+    }, { updatedAt: now + 3 }) });
+    await waitGoalLabel('续跑中');
+    // 过期自动退场：仅靠 recheckAt 定时重算（不修改 metadata），到期后自动恢复续跑流转。
+    await page.evaluate(({ CHOICES_KEY, nextDoc }) => {
+      window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: nextDoc });
+    }, { CHOICES_KEY, nextDoc: doc({ expiresAt: Date.now() + 900 }, { updatedAt: now + 4 }) });
+    await waitGoalLabel('等待你确认');
+    await waitGoalLabel('续跑中');
+    assert.ok((await goalPill().getAttribute('aria-label')).includes('即将继续'), '最近到期卡片过期后目标胶囊无障碍标签恢复即将继续，不再卡死在等待你确认');
+
+    // 清理本用例 metadata，避免影响后续断言。
+    await page.evaluate(({ CHOICES_KEY }) => {
+      window.fixture.removeAgentMetadataKeys('a1', [CHOICES_KEY]);
+      window.fixture.removeGoal('a1');
+    }, { CHOICES_KEY });
+  });
   await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
 } catch (error) {
