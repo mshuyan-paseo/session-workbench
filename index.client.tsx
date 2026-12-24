@@ -43,8 +43,11 @@ function createGoalPillItem(store: GoalLiveStore, slot: Exclude<GoalPillSlot, 'n
     const now = Date.now();
     // R78：可见 label 只显示短状态；title 是真实 ComposerPill 的 accessibilityLabel+悬停 tooltip，
     // 只传极简短标题「会话目标 · 短状态」，绝不把整篇目标/Markdown 原文交给宿主渲染成半屏 tooltip。
+    // R82（派单 226）：把本注册槽位作为 ownerSlot 交给面板。宿主每个注册项独立帧持有 popover/popoverOpen，
+    // 组件因切槽返回 null 只让旧按钮消失、不会关闭旧帧弹层；GoalPanel 据此在桌面端切槽时自行 close，
+    // 移动端（compact 底部抽屉）保持打开实时刷新。
     return <ComposerPill icon="Target" title={goalPillTitle(runtime)} label={goalPillLabel(goal, runtime, now)}
-      onPress={() => openPopover(props => <GoalPanel key={agentId} {...props} store={store} />)} />;
+      onPress={() => openPopover(props => <GoalPanel key={agentId} {...props} store={store} ownerSlot={slot} />)} />;
   };
 }
 

@@ -1,9 +1,10 @@
 import { act } from "react-test-renderer";
 import { createElement as h, Fragment } from "react";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import { renderStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import contribute from "../../index.client";
+import { GoalPanel } from "../../client/goal/goal-panel";
 import { goalPillSlot, type GoalPillSlot } from "../../client/goal/goal-view";
 import { CHOICES_METADATA_KEY } from "../../shared/choices";
 import { GOAL_METADATA_KEY, goalControlRpc, newGoalDoc } from "../../shared/goal/contracts";
@@ -223,4 +224,144 @@ test("R81 目标状态矩阵: 每个 GoalDecisionState 恰好一个目标胶囊�
     expect(all[0].props.title).toBe(row.title);
     await unmountStructure(both);
   }
+});
+
+// ---------------------------------------------------------------------------
+// R82（派单 226）：目标胶囊切槽位后桌面端旧槽位弹层自动关闭；手机底部抽屉保持打开实时刷新。
+// 宿主 0.22.4 模块 3680：popover/popoverOpen 由每个注册项独立帧持有，胶囊组件返回 null 只让按钮消失、
+// 不会关闭弹层；公开 API 只有 openPopover 与弹层 props.close，没有公开重锚定能力。
+// ---------------------------------------------------------------------------
+const goalPanelProps = (patch: Record<string, unknown> = {}) => ({
+  agentId: "agent-a", workspaceId: "ws", theme, layout: wide,
+  close: () => {}, openScreen: () => {}, host: { id: "h", label: "H" }, store: null, ...patch,
+});
+const refreshPanel = async (renderer: any, element: any) => {
+  await act(async () => { renderer.update(element); });
+};
+const panelTexts = (renderer: any): string => textsOf(renderer.toJSON()).join(" ");
+const pressPanelButton = async (renderer: any, label: string) => {
+  const node = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === label)[0];
+  expect(node, `missing pressable: ${label}`).toBeTruthy();
+  await act(async () => { await node.props.onPress(); });
+};
+// textsOf 在 goal.structure 中定义；此处保持本文件自包含。
+function textsOf(node: any, out: string[] = []): string[] {
+  if (node == null) return out;
+  if (typeof node === "string") { out.push(node); return out; }
+  if (Array.isArray(node)) { for (const child of node) textsOf(child, out); return out; }
+  for (const child of node.children ?? []) textsOf(child, out);
+  return out;
+}
+
+test("R82 槽位归属: 目标胶囊两个注册槽位分别把自身 slot 作为 ownerSlot 交给 GoalPanel", async () => {
+  const { defs } = registerPills();
+  for (const row of [
+    { id: GOAL_ID, slot: "rest", doc: goalDoc(), status: "running" },
+    { id: GOAL_ATTENTION_ID, slot: "attention", doc: goalDoc({ paused: true }), status: "running" },
+  ]) {
+    setAgentState(row.doc, row.status);
+    const Component = defs.find(def => def.id === row.id)!.Component;
+    let Content: any = null;
+    const renderer = await renderStructure(h(Component, pillProps({ openPopover: (fn: any) => { Content = fn; } })));
+    const pill = hostPills(renderer)[0];
+    expect(pill, `${row.id}: 对应状态应渲染唯一胶囊`).toBeTruthy();
+    await act(async () => { pill.props.onPress(); });
+    expect(typeof Content, `${row.id}: onPress 应调用宿主 openPopover`).toBe("function");
+    const element = Content({ ...pillProps(), close: () => {} });
+    expect(element.type, `${row.id}: 打开的必须是真实 GoalPanel`).toBe(GoalPanel);
+    expect(element.props.store, `${row.id}: GoalPanel 仍接收实时 store`).toBeTruthy();
+    expect(element.props.ownerSlot, `${row.id}: 槽位组件必须把自身注册槽位 ${row.slot} 交给面板作为 ownerSlot`).toBe(row.slot);
+    await unmountStructure(renderer);
+  }
+});
+
+test("R82 桌面末端→停下位: 运行中面板打开后目标暂停切槽，旧末位弹层自动关闭（close 恰一次）", async () => {
+  setAgentState(goalDoc(), "running");
+  const close = vi.fn();
+  const element = () => h(GoalPanel, goalPanelProps({ layout: wide, ownerSlot: "rest", close }) as any);
+  const renderer = await renderStructure(element());
+  expect(panelTexts(renderer)).toContain("执行：运行中");
+  expect(close, "打开后尚未切槽，不得误关").not.toHaveBeenCalled();
+  // 宿主广播暂停后的目标文档：runtime 派生为 paused → 唯一胶囊移到停下位 attention。
+  setAgentState(goalDoc({ paused: true }), "running");
+  await refreshPanel(renderer, element());
+  expect(panelTexts(renderer)).toContain("执行：已暂停");
+  expect(close, "桌面端旧末位弹层必须自动关闭一次").toHaveBeenCalledTimes(1);
+  // 同一状态再渲染（例如 store 通知）不得重复关闭。
+  await refreshPanel(renderer, element());
+  expect(close).toHaveBeenCalledTimes(1);
+  await unmountStructure(renderer);
+});
+
+test("R82 桌面停下位→末端: 从第三位已暂停胶囊打开面板后目标恢复运行，旧停下位弹层自动关闭（close 恰一次）", async () => {
+  setAgentState(goalDoc({ paused: true }), "running");
+  const close = vi.fn();
+  const element = () => h(GoalPanel, goalPanelProps({ layout: wide, ownerSlot: "attention", close }) as any);
+  const renderer = await renderStructure(element());
+  expect(panelTexts(renderer)).toContain("执行：已暂停");
+  expect(close, "打开后仍在停下位，不得误关").not.toHaveBeenCalled();
+  setAgentState(goalDoc(), "running");
+  await refreshPanel(renderer, element());
+  expect(panelTexts(renderer)).toContain("执行：运行中");
+  expect(close, "桌面端第三位旧弹层必须自动关闭一次").toHaveBeenCalledTimes(1);
+  await refreshPanel(renderer, element());
+  expect(close).toHaveBeenCalledTimes(1);
+  await unmountStructure(renderer);
+});
+
+test("R82 桌面外部隐藏: 目标被清除/归档导致 goal 不可见（activeSlot=none）时旧弹层自动关闭", async () => {
+  setAgentState(goalDoc(), "running");
+  const close = vi.fn();
+  const element = () => h(GoalPanel, goalPanelProps({ layout: wide, ownerSlot: "rest", close }) as any);
+  const renderer = await renderStructure(element());
+  expect(close).not.toHaveBeenCalled();
+  setAgentState(goalDoc({ archivedAt: NOW }), "running");
+  await refreshPanel(renderer, element());
+  expect(close, "goal 隐藏后 activeSlot=none 与旧 ownerSlot 不同，桌面端应自动关闭").toHaveBeenCalledTimes(1);
+  await unmountStructure(renderer);
+});
+
+test("R82 手机/窄屏保持打开: 同一底部抽屉内运行中→已暂停→运行中实时刷新状态文案与主控按钮，绝不自动关闭", async () => {
+  setAgentState(goalDoc(), "running");
+  const close = vi.fn();
+  const element = () => h(GoalPanel, goalPanelProps({ layout: { compact: true, platform: "ios" }, ownerSlot: "rest", close }) as any);
+  const renderer = await renderStructure(element());
+  expect(panelTexts(renderer)).toContain("执行：运行中");
+  expect(panelTexts(renderer)).toContain("暂停");
+  setAgentState(goalDoc({ paused: true }), "running");
+  await refreshPanel(renderer, element());
+  expect(panelTexts(renderer)).toContain("执行：已暂停");
+  expect(panelTexts(renderer)).toContain("继续");
+  expect(close, "compact 底部抽屉点暂停后保持打开，绝不调用 close").not.toHaveBeenCalled();
+  setAgentState(goalDoc(), "running");
+  await refreshPanel(renderer, element());
+  expect(panelTexts(renderer)).toContain("执行：运行中");
+  expect(panelTexts(renderer)).toContain("暂停");
+  expect(close, "compact 底部抽屉点继续后保持打开，绝不调用 close").not.toHaveBeenCalled();
+  await unmountStructure(renderer);
+});
+
+test("R82 报错保护（R2-G5-04）: 桌面清除成功但退出发送失败、目标已隐藏且面板报错时不被自动误关，用户点关闭按钮才关闭", async () => {
+  setAgentState(goalDoc(), "running");
+  const close = vi.fn();
+  harness.rpcImpls[goalControlRpc.name] = async (input: any) => {
+    if (input?.action === "delete") {
+      // 宿主广播先于 RPC 失败返回：目标已删除（goal 不可见），退出指令发送失败。
+      setAgentState(null, "running");
+      throw new Error("目标已删除，但退出指令发送失败：宿主暂时不可用");
+    }
+    return { goal: null };
+  };
+  const renderer = await renderStructure(h(GoalPanel, goalPanelProps({ layout: wide, ownerSlot: "rest", close }) as any));
+  await pressPanelButton(renderer, "清除会话目标");
+  await pressPanelButton(renderer, "确认清除会话目标");
+  const texts = panelTexts(renderer);
+  expect(texts).toContain("目标已删除，但退出指令发送失败");
+  expect(texts).not.toContain("正在读取会话目标");
+  expect(close, "报错态必须保留弹层展示错误与关闭按钮，不得被桌面自动关闭").not.toHaveBeenCalled();
+  const closeButton = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "关闭目标面板")[0];
+  expect(closeButton, "报错态保留关闭按钮").toBeTruthy();
+  await pressPanelButton(renderer, "关闭目标面板");
+  expect(close, "只有用户主动点关闭按钮才关闭").toHaveBeenCalledTimes(1);
+  await unmountStructure(renderer);
 });

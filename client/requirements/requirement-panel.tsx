@@ -1,11 +1,11 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { requirementRpc, type RequirementView } from "../../shared/contracts";
 import { clearableRequirementCount } from "../../shared/requirements";
 import { RequirementCard } from "./card";
-import { useRequirementView } from "./requirement-view";
+import { requirementPill, useRequirementView } from "./requirement-view";
 import { fontSizeOf, trackMetrics } from "./theme";
 import { formatDisplayError } from "../../shared/sanitize";
 
@@ -41,6 +41,15 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [hovered, setHovered] = useState(false);
   const operating = useRef(false);
+  // R82：面板自身只请求宿主关闭一次（显式清理到 0 与 effect 自动关闭共用），避免成功清理时重复 close。
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const closeRequested = useRef(false);
+  const requestClose = () => {
+    if (closeRequested.current) return;
+    closeRequested.current = true;
+    closeRef.current();
+  };
   const c = theme.colors;
   const compact = layout.compact;
   const m = trackMetrics(compact);
@@ -50,6 +59,19 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const clearableCount = clearableRequirementCount(view);
   const hasRows = Boolean(view && view.items.length > 0);
 
+  /**
+   * R82（派单 226）同类横扫：宿主 0.22.4 模块 3680 的弹层由每个注册帧持有，需求胶囊返回 null 只让按钮消失、
+   * 不会关闭已打开的抽屉/弹层。桌面端锚定气泡（!compact）在需求胶囊因外部元数据更新隐藏时必须自行 close，
+   * 绝不能悬停在旧胶囊坐标；移动端/窄屏 compact 是贴底全宽抽屉，无锚点错位，保持打开实时刷新为空态。
+   * error 非空时保留 R2-G5-03 脱敏错误展示；RPC 在途（busy）不抢先关闭，等结果落定后由 error/显式 close 决定。
+   * 面板自身清理到 0 的 existing 显式 close（clearClosed）保持不变。
+   */
+  const pillHidden = requirementPill(view) === null;
+  useEffect(() => {
+    if (compact || !pillHidden || error !== null || busy !== null) return;
+    requestClose();
+  }, [compact, pillHidden, error, busy]);
+
   async function clearClosed() {
     if (operating.current) return;
     operating.current = true; setBusy("clear"); setError(null);
@@ -58,7 +80,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
       // 展开卫生：展开项若已不在清理后的清单中，复位展开态，避免残留指向已移除条目。
       setExpandedId(current => current === null || next.items.some(item => item.id === current) ? current : null);
       // 清理到 0 条：胶囊自动隐藏，关闭面板；仍有未完成项：保持面板打开展示剩余列表。
-      if (!next.visible) close();
+      if (!next.visible) requestClose();
     } catch (e) { setError({ kind: "clear", message: formatDisplayError(e) }); }
     finally { operating.current = false; setBusy(null); }
   }

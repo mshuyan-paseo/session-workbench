@@ -7,7 +7,7 @@ import { goalControlRpc, goalVisible, type GoalDoc } from "../../shared/goal/con
 import { goalDecisionHint } from "../../shared/goal/runtime";
 import { formatDisplayError } from "../../shared/sanitize";
 import { fontSizeOf, trackMetrics } from "../requirements/theme";
-import { goalRuntimeDetailText, useGoalRuntime, useGoalView } from "./goal-view";
+import { goalPillSlot, goalRuntimeDetailText, useGoalRuntime, useGoalView, type GoalPillSlot } from "./goal-view";
 import type { GoalLiveStore } from "./live-runtime";
 
 /**
@@ -264,7 +264,7 @@ export function GoalEditor({ agentId, theme, layout, goal, bounded = false, onBa
  * → 底部紧凑元信息行。面板只读：修改目标直接在对话里让 AI 调整或经 Command Center 全屏编辑屏（派单 106-A）。
  * 外层双态（Paseo v0.22.1 官方画布弹层契约）：有 goal 挂载 ScrollView 时 flex: 1 / minHeight: 0（弹性可滚到底）；
  * !goal 无 ScrollView 时 flexShrink: 1 / minHeight: 0（无 flex: 1，静态自动测高绝不 Yoga 塌陷）。 */
-export function GoalPanel({ agentId, theme, layout, close, store }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null }) {
+export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null; ownerSlot?: Exclude<GoalPillSlot, "none"> }) {
   const call = useRpc(goalControlRpc);
   const goal = useGoalView(agentId);
   const runtime = useGoalRuntime(agentId, store);
@@ -272,6 +272,13 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const operating = useRef(false);
+  // R82：面板请求宿主关闭至多一次（显式清除成功与桌面切槽自动关闭共用同一闸门，避免重复 close）。
+  const closeRequested = useRef(false);
+  const requestClose = () => {
+    if (closeRequested.current) return;
+    closeRequested.current = true;
+    close();
+  };
   const c = theme.colors;
   const compact = layout.compact;
   // R78（用户原话「pc上的目标面板要按照移动端风格做」）：桌面与移动端统一使用同一套清爽卡片令牌——
@@ -279,12 +286,28 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
   const m = trackMetrics(true);
   const sm = Math.max(GOAL_CARD_MIN_SM, fontSizeOf(theme, "sm", GOAL_CARD_MIN_SM));
 
+  /**
+   * R82（派单 226）：目标胶囊切槽位后关闭旧槽位持有的桌面弹层。
+   * 本机 Paseo 0.22.4 宿主模块 3680 为每个注册项建独立帧持有 popover；公开 API 只有 openPopover 与弹层 props.close，
+   * 没有重锚定接口。旧槽位组件返回 null 后按钮消失，但宿主帧里的弹层仍留在旧坐标——由面板自己 close 根治。
+   * - 仅桌面端（!compact）：宽屏气泡弹层锚定在胶囊上方 12px，锚点消失后绝不允许悬停旧位置；
+   *   移动端/窄屏 compact 是贴底全宽抽屉，无水平胶囊锚点，点暂停/继续后保持打开并实时刷新状态体验最佳。
+   * - ownerSlot 与当前有效槽位一致（或未由胶囊传入）时绝不关闭；goal 不可见时有效槽位为 none。
+   * - error 非空时严格保留 R2-G5-04 错误展示（优先展示脱敏错误与关闭按钮）；busy 期间（暂停/继续/清除 RPC 在途）
+   *   也不抢先关闭：若广播先到而 RPC 随后失败（如清除已落盘但退出指令发送失败），必须等结果落定后按 error 保留弹层。
+   */
+  const activeSlot = goalVisible(goal) ? goalPillSlot(runtime) : "none";
+  useEffect(() => {
+    if (compact || !ownerSlot || error || busy) return;
+    if (activeSlot !== ownerSlot) requestClose();
+  }, [compact, ownerSlot, activeSlot, error, busy, close]);
+
   async function remove() {
     if (operating.current) return;
     operating.current = true; setBusy(true); setError(null);
     try {
       await call({ agentId, action: "delete" });
-      close();
+      requestClose();
     } catch (e) {
       setError(formatDisplayError(e));
       setMode("view");
@@ -355,7 +378,7 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
           <>
             <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning, paddingVertical: 12 }}>{error}</Text>
             <View style={{ flexDirection: "row", justifyContent: "flex-start" }}>
-              {actionButton("关闭", "关闭目标面板", () => close())}
+              {actionButton("关闭", "关闭目标面板", () => requestClose())}
             </View>
           </>
         ) : (

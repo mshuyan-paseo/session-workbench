@@ -1,8 +1,8 @@
 /**
- * Unified path-redaction acceptance vectors (dispatch 139 supplement; dispatch 145 refresh).
+ * Unified path-redaction acceptance vectors (dispatch 139 supplement; dispatch 145 refresh; 228-M refresh).
  * The fixture `tests/shared/path-redaction-vectors.json` is the shared master vector set
- * synchronized byte-for-byte by scripts/sync-gates.mjs (237 vectors: original 20 + audit-142
- * findings + rework samples). It documents the shared module `shared/private-text-redaction.ts`
+ * synchronized byte-for-byte by scripts/sync-gates.mjs (487 vectors: original 20 + audit-142
+ * findings + rework samples + later master additions through d228m-* PEM private-key blocks). It documents the shared module `shared/private-text-redaction.ts`
  * with per-vector optional `options`; the loop below mirrors the master selftest contract
  * (base redactPrivateText(input, options): mustNotContain absent, mustContain present, idempotent;
  * plus this repo's 200-char cap applied AFTER redaction). Repo-specific display behavior of
@@ -36,7 +36,8 @@ function longPrefix(input: string): string {
   return "pad ".repeat(Math.ceil(len / 4)).slice(0, len) + " ";
 }
 
-assert.ok(Array.isArray(vectors) && vectors.length >= 237, `shared vectors fixture too short: ${vectors?.length}`);
+// 228-M：母版当前为 487 条（含 d228m-* PEM 整块脱敏与证书/公钥保留对照）；只允许随母版同步增补，绝不允许变短。
+assert.ok(Array.isArray(vectors) && vectors.length >= 487, `shared vectors fixture too short: ${vectors?.length}`);
 
 for (const v of vectors) {
   const opts = v.options ?? {};
@@ -62,7 +63,7 @@ for (const v of vectors) {
 }
 
 // Static anchors with literal names (bindable in REQUIREMENTS.md); the dynamic loop
-// above covers all 237 shared vectors, these pin the two key rules explicitly for this repo's UI funnel.
+// above covers all 487 shared vectors, these pin the two key rules explicitly for this repo's UI funnel.
 test("path-redaction anchor: full-width punctuation hard boundary keeps guidance (win-cjk-guidance)", () => {
   const out = funnel("无法读取 E:\\私有目录\\a.txt，请检查权限后重试");
   assert.ok(!out.includes("私有目录") && !out.includes("a.txt"), out);

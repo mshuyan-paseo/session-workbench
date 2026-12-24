@@ -347,3 +347,48 @@ test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销
   await cleanup();
   expect(released).toEqual(["choices-pending", "annotations", "session-goal-attention", "requirement-checklist", "session-goal", "slash:goal"]);
 });
+
+// ---------------------------------------------------------------------------
+// R82（派单 226）同类胶囊横扫：批注管理弹层由宿主批注胶囊帧持有；草稿清空后批注胶囊隐藏，
+// 桌面端（!compact）旧锚点管理弹层必须由 Manager 自动 close；手机底部抽屉保持打开实时刷新为 0 条。
+// ---------------------------------------------------------------------------
+async function openManager(layout: any, close: () => void) {
+  await storage.apply({ op: "add", scope, anchor, question: "R82 批注管理弹层锚点验证" });
+  let Manager: any;
+  const pillRenderer = await renderPill(pillProps({ openPopover: (Content: any) => { Manager = Content; } }));
+  const pill = pillRenderer.root.findAll((n: any) => (n.type as string) === "ComposerPill")[0]!;
+  await act(async () => { pill.props.onPress(); });
+  expect(Manager).toBeTruthy();
+  await unmountStructure(pillRenderer);
+  const element = h(Manager, { ...pillProps({ layout }), close });
+  const renderer = await renderStructure(element);
+  await act(async () => { await Promise.resolve(); });
+  return renderer;
+}
+
+test("R82 同类 批注管理弹层: 草稿清空、批注胶囊隐藏后桌面端旧锚点管理弹层自动关闭", async () => {
+  let closed = 0;
+  const renderer = await openManager(wide, () => { closed += 1; });
+  expect(textsOf(renderer.toJSON()).join("")).toContain("1 条批注");
+  expect(closed, "草稿仍存在时不得误关").toBe(0);
+  const note = storage.notes()[0];
+  // 外部存储变更（例如用户从输入框移除聚合附件触发对账清理）：草稿归零 → 批注胶囊隐藏。
+  await act(async () => { await storage.apply({ op: "remove", scope, id: note.id, revision: note.revision }); await Promise.resolve(); });
+  expect(storage.notes()).toHaveLength(0);
+  expect(textsOf(renderer.toJSON()).join("")).toContain("0 条批注");
+  expect(closed, "桌面端草稿清空后旧槽位管理弹层必须自动关闭一次").toBe(1);
+  await unmountStructure(renderer);
+});
+
+test("R82 同类 批注管理弹层: 草稿清空、批注胶囊隐藏后手机底部抽屉保持打开并实时刷新为 0 条", async () => {
+  let closed = 0;
+  const renderer = await openManager(compact, () => { closed += 1; });
+  expect(textsOf(renderer.toJSON()).join("")).toContain("1 条批注");
+  const note = storage.notes()[0];
+  await act(async () => { await storage.apply({ op: "remove", scope, id: note.id, revision: note.revision }); await Promise.resolve(); });
+  const texts = textsOf(renderer.toJSON()).join("");
+  expect(texts).toContain("0 条批注");
+  expect(texts).toContain("暂无待发送批注");
+  expect(closed, "compact 底部抽屉保持打开、绝不自动 close").toBe(0);
+  await unmountStructure(renderer);
+});

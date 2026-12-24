@@ -91,6 +91,23 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
     useSessionRevision(session);
     useEffect(() => session.retain(), [session]);
     const notes = session.store.drafts(scope);
+    /**
+     * R82（派单 226）同类横扫：批注管理弹层由宿主批注胶囊帧持有，草稿清空后根 View 仍挂载但 ComposerPill 隐藏，
+     * 宿主不会因此关闭弹层。桌面端锚定气泡（!compact）在草稿归零时必须自行 close，不能悬停在旧锚点；
+     * 移动端/窄屏 compact 贴底全宽抽屉无水平锚点，保持打开实时刷新为「0 条批注 / 暂无待发送批注」。
+     * session.error 非空时保留错误展示，不抢先关闭。
+     */
+    const compact = Boolean(props.layout?.compact);
+    const { close } = props;
+    const sessionError = session.error;
+    const closeRef = useRef(close);
+    closeRef.current = close;
+    const autoCloseRequested = useRef(false);
+    useEffect(() => {
+      if (compact || notes.length > 0 || sessionError || autoCloseRequested.current) return;
+      autoCloseRequested.current = true;
+      closeRef.current();
+    }, [compact, notes.length, sessionError]);
     return <View style={{ gap: 12, padding: 12 }}>
       <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: fontSizeOf(props.theme, 'base', 13) }}>{notes.length} 条批注</Text>
       {notes.length > 0

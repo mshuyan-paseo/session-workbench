@@ -1188,3 +1188,58 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：已关闭/已�
     await unmountStructure(renderer);
   }
 });
+
+// ---------------------------------------------------------------------------
+// R82（派单 226）同类胶囊横扫：宿主帧持有弹层，需求胶囊返回 null 不会关闭面板。
+// 桌面端（!compact）锚定弹层在胶囊隐藏时必须由面板自动 close；手机底部抽屉保持打开实时刷新。
+// ---------------------------------------------------------------------------
+test("R82 同类 需求面板: 需求胶囊因外部状态隐藏后——桌面旧锚点弹层自动关闭，手机底部抽屉保持打开并实时刷新为空态", async () => {
+  const visible = viewOf([item({ title: "R82 需求弹层锚点", status: "in_progress" }), item({ id: "R2", status: "done" })]);
+  // 桌面：打开时胶囊可见，外部广播移除需求文档 → 胶囊隐藏（requirementPill 返回 null）→ 旧槽位弹层面板必须自动关闭一次。
+  setAgentView("agent-a", visible);
+  let wideClosed = 0;
+  const wideEl = () => h(RequirementPanel, panelProps({ layout: wide, seed: visible, close: () => { wideClosed += 1; } }));
+  const wideRenderer = await renderStructure(wideEl());
+  expect(textsOf(wideRenderer.toJSON())).toContain("R82 需求弹层锚点");
+  expect(wideClosed, "胶囊仍可见时不得误关").toBe(0);
+  setAgentSnapshot("agent-a", {}); // 宿主广播：需求文档被移除/清空，胶囊隐藏
+  await refresh(wideRenderer, wideEl());
+  expect(textsOf(wideRenderer.toJSON())).toContain("暂无需求");
+  expect(wideClosed, "桌面端需求胶囊隐藏后旧锚点弹层必须自动关闭一次").toBe(1);
+  await refresh(wideRenderer, wideEl());
+  expect(wideClosed, "同一状态重复渲染不得重复关闭").toBe(1);
+  await unmountStructure(wideRenderer);
+
+  // 手机/窄屏：同一底部抽屉保持打开，内容实时刷新为空态，不调用 close。
+  setAgentView("agent-a", visible);
+  let compactClosed = 0;
+  const compactEl = () => h(RequirementPanel, panelProps({ layout: compact, seed: visible, close: () => { compactClosed += 1; } }));
+  const compactRenderer = await renderStructure(compactEl());
+  expect(textsOf(compactRenderer.toJSON())).toContain("R82 需求弹层锚点");
+  setAgentSnapshot("agent-a", {});
+  await refresh(compactRenderer, compactEl());
+  expect(textsOf(compactRenderer.toJSON())).toContain("暂无需求");
+  expect(compactClosed, "compact 底部抽屉胶囊隐藏后保持打开、绝不自动 close").toBe(0);
+  await unmountStructure(compactRenderer);
+});
+
+test("R82 同类 需求面板报错保护（R2-G5-03）: 清理已使胶囊隐藏但 RPC 报错时，桌面旧锚点弹层保留脱敏错误不被自动误关", async () => {
+  const visible = viewOf([item({ status: "done", title: "已完成待清理" })]);
+  setAgentView("agent-a", visible);
+  harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+    if (input?.action !== "clear_closed") return HIDDEN_VIEW;
+    // 宿主广播先到：清理已落盘使视图隐藏；RPC 回执随后失败。
+    setAgentSnapshot("agent-a", {});
+    throw new Error("需求清单索引无法读取");
+  };
+  let closed = 0;
+  const element = h(RequirementPanel, panelProps({ layout: wide, seed: visible, close: () => { closed += 1; } }));
+  const renderer = await renderStructure(element);
+  await act(async () => { renderer.root.findAll((n) => (n.type as string) === "Pressable")[0]!.props.onPress(); });
+  const texts = textsOf(renderer.toJSON());
+  expect(texts).toContain("需求清单索引无法读取");
+  expect(texts).toContain("暂无需求");
+  expect(closed, "有错误待展示时桌面端不得自动关闭旧弹层").toBe(0);
+  expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(1);
+  await unmountStructure(renderer);
+});

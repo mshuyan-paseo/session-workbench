@@ -391,6 +391,29 @@ async function inspectGoalArea(page) {
   }, { goalAttention: GOAL_ATTENTION_ID, goal: GOAL_ID });
 }
 
+/** R82（派单 226）同类胶囊横扫：通用读取可见宿主胶囊、宿主帧弹层（含位置/形态/文案）与指定面板节点。 */
+async function inspectPillArea(page, panelTestId = null) {
+  return page.evaluate(panelId => {
+    const round = value => Math.round(value * 1000) / 1000;
+    const rectOf = el => { const r = el.getBoundingClientRect(); return { left: round(r.left), right: round(r.right), top: round(r.top), bottom: round(r.bottom), width: round(r.width), height: round(r.height) }; };
+    const pills = [...document.querySelectorAll('[data-host-composer-pill="true"]')].map(el => ({
+      testId: el.getAttribute('data-testid'), text: el.textContent.trim(), raised: el.getAttribute('data-host-popover-open') === 'true', rect: rectOf(el),
+    }));
+    const panels = panelId ? [...document.querySelectorAll(`[data-testid="${panelId}"]`)] : [];
+    return {
+      pills,
+      panelCount: panelId ? panels.length : null,
+      panelOpen: panelId ? panels.some(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) : null,
+      panelText: panelId && panels[0] ? panels[0].textContent.replace(/\s+/g, ' ').slice(0, 400) : null,
+      popoverHosts: [...document.querySelectorAll('[data-host-pill-popover="true"]')].map(el => ({
+        pillId: el.getAttribute('data-host-pill-id'), placement: el.getAttribute('data-placement'), anchorTestId: el.getAttribute('data-anchor-testid'),
+        text: el.textContent.replace(/\s+/g, ' ').slice(0, 400), rect: rectOf(el),
+      })),
+      toastErrors: [...(window.__toastErrors ?? [])],
+    };
+  }, panelTestId);
+}
+
 try {
   // ---------- 1) 桌面 1280 / 手机 390 × 浅色 / 深色：两序布局、无批注间距、真实批注选区标记 ----------
   for (const view of VIEWPORTS) {
@@ -732,7 +755,7 @@ try {
       const afterPause = await inspectGoalArea(page);
       measurements[tag].afterPause = afterPause;
 
-      await check(`R81 ${tag}: 面板内点暂停后目标操作成功切到停下位、恰一枚目标胶囊不报错；如实记录弹层保持或关闭`, async () => {
+      await check(`R82 ${tag}: 面板内点暂停后切到停下位恰一枚目标胶囊不报错；桌面旧槽位弹层自动关闭、手机抽屉保持打开并实时刷新`, async () => {
         assert.ok(afterPause.goalCalls.some(c => c.action === 'pause'), `${tag}: 暂停 RPC 已发出并成功完成`);
         assert.equal(afterPause.goalPills.length, 1, `${tag}: 暂停后绝不出现两个目标胶囊: ${JSON.stringify(afterPause.goalPills)}`);
         assert.equal(afterPause.goalPills[0].testId, GOAL_ATTENTION_ID, `${tag}: 已暂停目标唯一渲染在批注之后需求之前的停下位`);
@@ -742,20 +765,56 @@ try {
         assert.equal(afterPause.alertTextsInPanel.length, 0, `${tag}: 面板内无错误提示: ${JSON.stringify(afterPause.alertTextsInPanel)}`);
         measurements[tag].popoverAfterPause = afterPause.panelOpen ? '保持打开' : '关闭';
         console.log(`OBSERVE ${tag}: 暂停后弹层${afterPause.panelOpen ? '保持打开' : '关闭'}；panelOpen=${afterPause.panelOpen} panelCount=${afterPause.panelCount} popoverHosts=${JSON.stringify(afterPause.popoverHosts)} raised=${afterPause.goalPills[0].raised}`);
-        if (afterPause.panelOpen) {
+        if (view.compact) {
+          // R82（派单 226）：移动端/窄屏是贴底全宽抽屉，没有水平胶囊锚点，点暂停后继续实时刷新状态与主控按钮。
+          assert.equal(afterPause.panelCount, 1, `${tag}: 手机抽屉保持挂载（旧槽位帧持有同一抽屉）`);
+          assert.equal(afterPause.panelOpen, true, `${tag}: 手机抽屉保持打开`);
+          assert.equal(afterPause.popoverHosts.length, 1, `${tag}: 手机仍只有宿主的一个底部抽屉`);
+          assert.equal(afterPause.popoverHosts[0].placement, 'bottom-sheet', `${tag}: 手机弹层形态是 bottom-sheet`);
           assert.ok(afterPause.panelText.includes('执行：已暂停'), `${tag}: 保持打开的面板内容随状态更新: ${afterPause.panelText}`);
           assert.ok(afterPause.buttons.some(button => button.label === '继续目标模式' && button.visible), `${tag}: 保持打开的面板显示继续按钮`);
+        } else {
+          // R82（派单 226）：桌面端弹层锚定在旧槽位胶囊上；旧槽位卸载后宿主帧仍持有弹层，必须由面板在桌面端自动关闭，绝不悬停在旧锚点。
+          assert.equal(afterPause.panelCount, 0, `${tag}: 桌面端旧槽位弹层已自动卸载（panelCount 必为 0）: ${JSON.stringify({ panelCount: afterPause.panelCount, popoverHosts: afterPause.popoverHosts })}`);
+          assert.equal(afterPause.panelOpen, false, `${tag}: 桌面端旧槽位弹层不再可见`);
+          assert.equal(afterPause.popoverHosts.length, 0, `${tag}: 宿主旧槽位帧不再残留任何弹层: ${JSON.stringify(afterPause.popoverHosts)}`);
+          assert.equal(afterPause.goalPills[0].raised, false, `${tag}: 新停下位胶囊不处于 raised（没有锚定到它的弹层）`);
         }
       });
+      await saveShot(page, `goal-switch-${view.vp}-after-pause`);
 
-      // 在面板里点「继续」：若弹层保持打开直接点；若宿主已关闭则重新点开当前停下位胶囊再点。两种真实行为都如实记录。
+      // 在面板里点「继续」：桌面端旧槽位弹层已自动关闭，须重新点开第三位的「已暂停」胶囊并验证正确锚定；
+      // 手机端抽屉仍打开且实时刷新，直接在同一个抽屉里点「继续」。
       let resumedFrom = null;
+      let reopenedFromAttention = null;
       if (afterPause.panelOpen && afterPause.buttons.some(button => button.label === '继续目标模式' && button.visible)) {
         await page.getByRole('button', { name: '继续目标模式', exact: true }).click();
         resumedFrom = '保持打开的同一面板';
       } else {
         await page.locator(`[data-testid="${GOAL_ATTENTION_ID}"]`).click();
         await panel.waitFor({ state: 'visible', timeout: 5000 });
+        await page.waitForTimeout(80);
+        reopenedFromAttention = await inspectGoalArea(page);
+        measurements[tag].reopenedFromAttention = reopenedFromAttention;
+        await check(`R82 ${tag}: 从第三位「已暂停」胶囊重新打开面板——弹层正确打开并锚定在第三位新胶囊正上方 12px`, async () => {
+          const pill = reopenedFromAttention.goalPills[0];
+          assert.equal(reopenedFromAttention.panelCount, 1, `${tag}: 重新打开后恰一个目标面板`);
+          assert.equal(reopenedFromAttention.panelOpen, true, `${tag}: 重新打开的面板真实可见`);
+          assert.ok(reopenedFromAttention.panelText.includes('执行：已暂停'), `${tag}: 重新打开的面板显示已暂停: ${reopenedFromAttention.panelText}`);
+          assert.ok(reopenedFromAttention.buttons.some(button => button.label === '继续目标模式' && button.visible), `${tag}: 重新打开的面板显示继续按钮`);
+          assert.equal(pill.testId, GOAL_ATTENTION_ID, `${tag}: 第三位胶囊是停下位 session-goal-attention`);
+          assert.equal(pill.raised, true, `${tag}: 弹层打开后第三位胶囊处于 raised`);
+          assert.equal(reopenedFromAttention.popoverHosts.length, 1, `${tag}: 恰一个宿主弹层`);
+          const host = reopenedFromAttention.popoverHosts[0];
+          assert.equal(host.pillId, 'session-goal-attention', `${tag}: 弹层由第三位停下位帧持有: ${JSON.stringify(host)}`);
+          assert.equal(host.anchorTestId, GOAL_ATTENTION_ID, `${tag}: 弹层锚点 testID 指向第三位新胶囊`);
+          assert.equal(host.placement, 'anchored', `${tag}: 桌面端锚定弹层`);
+          const expectedLeft = Math.max(8, Math.min(pill.rect.left, view.viewport.width - 8 - 440));
+          assert.ok(Math.abs(host.rect.left - expectedLeft) <= 0.6, `${tag}: 弹层左缘对齐第三位胶囊锚点（期望 ${expectedLeft}，实际 ${host.rect.left}；新胶囊 left=${pill.rect.left}）`);
+          assert.ok(Math.abs(host.rect.left - pill.rect.left) <= 0.6, `${tag}: 弹层左缘与第三位新胶囊 left 对齐（不再使用旧末位坐标）`);
+          assert.ok(Math.abs(host.rect.bottom - (pill.rect.top - 12)) <= 0.6, `${tag}: 弹层底缘位于第三位胶囊顶缘上方 12px（期望 ${pill.rect.top - 12}，实际 ${host.rect.bottom}）`);
+        });
+        await saveShot(page, 'goal-switch-desktop-reopened-from-attention');
         await page.getByRole('button', { name: '继续目标模式', exact: true }).click();
         resumedFrom = '重新打开停下位胶囊后的面板';
       }
@@ -766,7 +825,7 @@ try {
       const afterResume = await inspectGoalArea(page);
       measurements[tag].afterResume = { ...afterResume, resumedFrom };
 
-      await check(`R81 ${tag}: 面板内点继续后（${resumedFrom}）恢复运行中末位、恰一枚目标胶囊、操作成功不报错；如实记录弹层状态`, async () => {
+      await check(`R82 ${tag}: 面板内点继续后（${resumedFrom}）恢复运行中末位、恰一枚目标胶囊、操作成功不报错；桌面第三位旧弹层自动关闭、手机抽屉保持打开并实时刷新`, async () => {
         assert.ok(afterResume.goalCalls.some(c => c.action === 'resume'), `${tag}: 继续 RPC 已发出并成功完成`);
         assert.equal(afterResume.goalPills.length, 1, `${tag}: 继续后绝不出现两个目标胶囊: ${JSON.stringify(afterResume.goalPills)}`);
         assert.equal(afterResume.goalPills[0].testId, GOAL_ID, `${tag}: 恢复运行中目标唯一渲染在末位（需求之后）`);
@@ -777,17 +836,288 @@ try {
         measurements[tag].popoverAfterResume = afterResume.panelOpen ? '保持打开' : '关闭';
         measurements[tag].raisedAfterResume = afterResume.goalPills[0].raised;
         console.log(`OBSERVE ${tag}: 继续后弹层${afterResume.panelOpen ? '保持打开' : '关闭'}（经由 ${resumedFrom}）；panelCount=${afterResume.panelCount} popoverHosts=${JSON.stringify(afterResume.popoverHosts)} raised=${afterResume.goalPills[0].raised}`);
-        if (afterResume.panelOpen) {
+        if (view.compact) {
+          assert.equal(afterResume.panelCount, 1, `${tag}: 手机抽屉在点继续后仍保持挂载`);
+          assert.equal(afterResume.panelOpen, true, `${tag}: 手机抽屉在点继续后保持打开`);
+          assert.equal(afterResume.popoverHosts.length, 1, `${tag}: 手机仍只有宿主的一个底部抽屉`);
+          assert.equal(afterResume.popoverHosts[0].placement, 'bottom-sheet', `${tag}: 手机弹层形态仍是 bottom-sheet`);
           assert.ok(afterResume.panelText.includes('执行：运行中'), `${tag}: 保持打开的面板内容回到运行中: ${afterResume.panelText}`);
           assert.ok(afterResume.buttons.some(button => button.label === '暂停目标模式' && button.visible), `${tag}: 面板恢复暂停按钮`);
+        } else {
+          assert.equal(afterResume.panelCount, 0, `${tag}: 桌面端第三位旧槽位弹层在继续回末位后已自动卸载: ${JSON.stringify({ panelCount: afterResume.panelCount, popoverHosts: afterResume.popoverHosts })}`);
+          assert.equal(afterResume.panelOpen, false, `${tag}: 桌面端第三位旧弹层不再可见`);
+          assert.equal(afterResume.popoverHosts.length, 0, `${tag}: 宿主第三位旧帧不再残留任何弹层: ${JSON.stringify(afterResume.popoverHosts)}`);
+          assert.equal(afterResume.goalPills[0].raised, false, `${tag}: 回末位后的新胶囊不处于 raised（没有悬停弹层）`);
         }
       });
+      await saveShot(page, `goal-switch-${view.vp}-after-resume`);
     } catch (error) {
       const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
       failures.push({ name: `R81 ${tag}: prepare/render`, message });
       console.error(`FAIL ${tag} prepare/render: ${message}`);
     } finally {
       await opened?.ctx.close().catch(() => {});
+    }
+  }
+
+  // ---------- 4) R82（派单 226）：桌面端后台外部状态推送（不经面板按钮）同样自动关闭旧槽位弹层 ----------
+  {
+    const tag = 'R82-external-desktop';
+    const viewport = { width: 1280, height: 900 };
+    let opened;
+    try {
+      opened = await openCombo(browser, { vp: 'desktop', viewport, compact: false });
+      const { page } = opened;
+      await prepareBase(page, { mode: 'light', compact: false });
+      const panel = page.locator('[data-testid="session-goal-panel"]');
+      measurements[tag] = {};
+      const noGoalMutationRpc = info => assert.equal(info.goalCalls.some(c => ['pause', 'resume', 'delete', 'set', 'update', 'complete', 'cancel'].includes(c.action)), false, `${tag}: 外部推送路径不得经面板按钮发出任何目标写 RPC`);
+
+      await check('R82 桌面外部推送: 运行中→已暂停（rest→attention）不经按钮也自动关闭旧末位弹层，胶囊唯一移到第三位', async () => {
+        await page.mouse.move(1, 1);
+        await page.locator(`[data-testid="${GOAL_ID}"]`).click();
+        await panel.waitFor({ state: 'visible', timeout: 5000 });
+        await page.waitForTimeout(80);
+        const openedInfo = await inspectGoalArea(page);
+        assert.equal(openedInfo.panelCount, 1, `${tag}: 前置条件——从末位运行中胶囊打开面板`);
+        await page.evaluate(({ goalText }) => { window.fixture.seedGoal('a1', goalText, { paused: true }); }, { goalText: GOAL_TEXT });
+        await page.waitForFunction(id => { const el = document.querySelector(`[data-testid="${id}"]`); return !!el && el.textContent.trim() === '已暂停'; }, GOAL_ATTENTION_ID, { timeout: 5000 });
+        await page.waitForFunction(id => !document.querySelector(`[data-testid="${id}"]`), GOAL_ID, { timeout: 5000 });
+        await page.waitForFunction(() => document.querySelectorAll('[data-testid="session-goal-panel"]').length === 0, null, { timeout: 5000 });
+        await page.waitForTimeout(120);
+        const info = await inspectGoalArea(page);
+        measurements[tag].runningToPaused = { opened: openedInfo, after: info };
+        noGoalMutationRpc(info);
+        assert.equal(info.goalPills.length, 1, `${tag}: 外部暂停后恰一枚目标胶囊: ${JSON.stringify(info.goalPills)}`);
+        assert.equal(info.goalPills[0].testId, GOAL_ATTENTION_ID, `${tag}: 唯一胶囊在第三位停下位`);
+        assert.equal(info.goalPills[0].text, '已暂停', `${tag}: 短状态实时更新为已暂停`);
+        assert.equal(info.panelCount, 0, `${tag}: 旧末位弹层自动卸载（panelCount=0）`);
+        assert.equal(info.panelOpen, false, `${tag}: 旧末位弹层不可见`);
+        assert.equal(info.popoverHosts.length, 0, `${tag}: 无残留宿主弹层: ${JSON.stringify(info.popoverHosts)}`);
+        assert.equal(info.goalPills[0].raised, false, `${tag}: 新胶囊无 raised`);
+        assert.equal(info.toastErrors.length, 0, `${tag}: 无 toast 错误`);
+        await saveShot(page, 'external-running-to-paused-closed');
+      });
+
+      await check('R82 桌面外部推送: 已暂停→运行中（attention→rest）不经按钮也自动关闭第三位旧弹层，胶囊唯一回末位', async () => {
+        await page.locator(`[data-testid="${GOAL_ATTENTION_ID}"]`).click();
+        await panel.waitFor({ state: 'visible', timeout: 5000 });
+        await page.waitForTimeout(80);
+        const openedInfo = await inspectGoalArea(page);
+        assert.equal(openedInfo.panelCount, 1, `${tag}: 前置条件——从第三位已暂停胶囊打开面板`);
+        assert.equal(openedInfo.popoverHosts[0]?.pillId, 'session-goal-attention', `${tag}: 前置条件——弹层由第三位帧持有`);
+        await page.evaluate(({ goalText }) => { window.fixture.seedGoal('a1', goalText, {}); }, { goalText: GOAL_TEXT });
+        await page.waitForFunction(id => { const el = document.querySelector(`[data-testid="${id}"]`); return !!el && el.textContent.trim() === '运行中'; }, GOAL_ID, { timeout: 5000 });
+        await page.waitForFunction(id => !document.querySelector(`[data-testid="${id}"]`), GOAL_ATTENTION_ID, { timeout: 5000 });
+        await page.waitForFunction(() => document.querySelectorAll('[data-testid="session-goal-panel"]').length === 0, null, { timeout: 5000 });
+        await page.waitForTimeout(120);
+        const info = await inspectGoalArea(page);
+        measurements[tag].pausedToRunning = { opened: openedInfo, after: info };
+        noGoalMutationRpc(info);
+        assert.equal(info.goalPills.length, 1, `${tag}: 外部恢复后恰一枚目标胶囊`);
+        assert.equal(info.goalPills[0].testId, GOAL_ID, `${tag}: 唯一胶囊回末位`);
+        assert.equal(info.goalPills[0].text, '运行中', `${tag}: 短状态实时恢复运行中`);
+        assert.equal(info.panelCount, 0, `${tag}: 第三位旧弹层自动卸载（panelCount=0）`);
+        assert.equal(info.panelOpen, false, `${tag}: 第三位旧弹层不可见`);
+        assert.equal(info.popoverHosts.length, 0, `${tag}: 无残留宿主弹层: ${JSON.stringify(info.popoverHosts)}`);
+        assert.equal(info.goalPills[0].raised, false, `${tag}: 末位新胶囊无 raised`);
+        await saveShot(page, 'external-paused-to-running-closed');
+      });
+
+      await check('R82 桌面外部推送: 运行中→已停（rest→attention，user_stopped）同样自动关闭旧末位弹层', async () => {
+        // 先清掉 prepareBase 的待确认卡：有未答卡时非 running 的实时状态按唯一 decide() 优先判为 waiting_user（等待你确认）；
+        // 本用例专测 user_stopped → stopped（已停）这一 rest→attention 后台推送路径。
+        await page.evaluate(() => window.fixture.clearChoices('a1'));
+        await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
+        await page.mouse.move(1, 1);
+        await page.locator(`[data-testid="${GOAL_ID}"]`).click();
+        await panel.waitFor({ state: 'visible', timeout: 5000 });
+        await page.waitForTimeout(80);
+        const openedInfo = await inspectGoalArea(page);
+        assert.equal(openedInfo.panelCount, 1, `${tag}: 前置条件——再次从末位运行中胶囊打开面板`);
+        await page.evaluate(({ goalText }) => {
+          const fixture = window.fixture;
+          fixture.setAgentStatus('a1', 'idle');
+          fixture.seedGoal('a1', goalText, { obstruction: { reason: 'user_stopped', since: Date.now() - 1000 } });
+        }, { goalText: GOAL_TEXT });
+        await page.waitForFunction(id => { const el = document.querySelector(`[data-testid="${id}"]`); return !!el && el.textContent.trim() === '已停'; }, GOAL_ATTENTION_ID, { timeout: 5000 });
+        await page.waitForFunction(id => !document.querySelector(`[data-testid="${id}"]`), GOAL_ID, { timeout: 5000 });
+        await page.waitForFunction(() => document.querySelectorAll('[data-testid="session-goal-panel"]').length === 0, null, { timeout: 5000 });
+        await page.waitForTimeout(120);
+        const info = await inspectGoalArea(page);
+        measurements[tag].runningToStopped = { opened: openedInfo, after: info };
+        noGoalMutationRpc(info);
+        assert.equal(info.goalPills.length, 1, `${tag}: 外部已停后恰一枚目标胶囊`);
+        assert.equal(info.goalPills[0].testId, GOAL_ATTENTION_ID, `${tag}: 已停目标唯一渲染在第三位停下位`);
+        assert.equal(info.goalPills[0].text, '已停', `${tag}: 短状态实时更新为已停`);
+        assert.equal(info.panelCount, 0, `${tag}: 旧末位弹层自动卸载`);
+        assert.equal(info.popoverHosts.length, 0, `${tag}: 无残留宿主弹层: ${JSON.stringify(info.popoverHosts)}`);
+        assert.equal(info.goalPills[0].raised, false, `${tag}: 新胶囊无 raised`);
+        await saveShot(page, 'external-running-to-stopped-closed');
+      });
+    } catch (error) {
+      const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
+      failures.push({ name: `R82 桌面外部推送 prepare/render`, message });
+      console.error(`FAIL ${tag} prepare/render: ${message}`);
+    } finally {
+      await opened?.ctx.close().catch(() => {});
+    }
+  }
+
+  // ---------- 5) R82 桌面端报错态保护（R2-G5-04）：!goal && error 时弹层保留展示错误与关闭按钮，不被自动误关 ----------
+  {
+    const tag = 'R82-error-desktop';
+    let opened;
+    try {
+      opened = await openCombo(browser, { vp: 'desktop', viewport: { width: 1280, height: 900 }, compact: false });
+      const { page } = opened;
+      await prepareBase(page, { mode: 'light', compact: false });
+      const panel = page.locator('[data-testid="session-goal-panel"]');
+      await page.mouse.move(1, 1);
+      await page.locator(`[data-testid="${GOAL_ID}"]`).click();
+      await panel.waitFor({ state: 'visible', timeout: 5000 });
+      await page.waitForTimeout(80);
+
+      await check('R82 桌面报错保护（R2-G5-04）: 清除成功但退出发送失败、目标已隐藏时面板保留展示脱敏错误与关闭按钮，不被自动误关', async () => {
+        await page.evaluate(() => window.fixture.failNextGoalRpc('目标已删除，但退出指令发送失败：宿主暂时不可用', { clearGoal: true }));
+        await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
+        await page.getByRole('button', { name: '确认清除会话目标', exact: true }).click();
+        await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'delete'), null, { timeout: 5000 });
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="session-goal-panel"]');
+          return !!el && el.textContent.includes('目标已删除') && el.textContent.includes('退出指令发送失败');
+        }, null, { timeout: 5000 });
+        // 留出多轮 effect/微任务时间：若桌面自动关闭未尊重 error 保护，弹层此时已被宿主卸载。
+        await page.waitForTimeout(240);
+        const info = await inspectGoalArea(page);
+        measurements[tag] = { info };
+        assert.ok(info.goalCalls.some(c => c.action === 'delete'), `${tag}: delete RPC 已发出并失败`);
+        assert.equal(info.goalPills.length, 0, `${tag}: 目标已被宿主广播置为已删除/隐藏，两槽均无目标胶囊`);
+        assert.equal(info.panelCount, 1, `${tag}: R2-G5-04——报错态旧槽位弹层必须保留挂载`);
+        assert.equal(info.panelOpen, true, `${tag}: R2-G5-04——报错态弹层仍可见`);
+        assert.equal(info.popoverHosts.length, 1, `${tag}: 宿主帧仍持有唯一报错弹层`);
+        assert.ok(info.alertTextsInPanel.some(text => text.includes('目标已删除') && text.includes('退出指令发送失败')), `${tag}: 面板内展示脱敏后的退出失败错误: ${JSON.stringify(info.alertTextsInPanel)}`);
+        assert.ok(!info.panelText.includes('正在读取会话目标'), `${tag}: 报错态不得退化为读取占位: ${info.panelText}`);
+        assert.ok(info.buttons.some(button => button.label === '关闭目标面板' && button.visible), `${tag}: 报错态保留关闭按钮`);
+        await saveShot(page, 'error-state-kept');
+        await page.getByRole('button', { name: '关闭目标面板', exact: true }).click();
+        await page.waitForFunction(() => document.querySelectorAll('[data-testid="session-goal-panel"]').length === 0, null, { timeout: 5000 });
+        await page.waitForTimeout(80);
+        const closed = await inspectGoalArea(page);
+        measurements[tag].afterManualClose = closed;
+        assert.equal(closed.panelCount, 0, `${tag}: 用户点关闭按钮后才关闭`);
+        assert.equal(closed.popoverHosts.length, 0, `${tag}: 用户关闭后无残留弹层`);
+      });
+    } catch (error) {
+      const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
+      failures.push({ name: `R82 桌面报错保护 prepare/render`, message });
+      console.error(`FAIL ${tag} prepare/render: ${message}`);
+    } finally {
+      await opened?.ctx.close().catch(() => {});
+    }
+  }
+
+  // ---------- 6) R82 同类胶囊横扫（真实 Chromium）：需求胶囊与批注胶囊在宿主帧内隐藏后是否残留旧锚点弹层 ----------
+  for (const view of [{ vp: 'desktop', viewport: { width: 1280, height: 900 }, compact: false }, { vp: 'mobile', viewport: { width: 390, height: 844 }, compact: true }]) {
+    const reqTag = `R82-requirement-${view.vp}`;
+    let reqOpened;
+    try {
+      reqOpened = await openCombo(browser, view);
+      const { page } = reqOpened;
+      await prepareBase(page, { mode: 'light', compact: view.compact });
+      await page.mouse.move(1, 1);
+      await check(`R82 同类横扫 ${reqTag}: 需求胶囊因外部状态隐藏后，桌面旧锚点弹层自动关闭、手机抽屉保持打开并实时刷新为空态`, async () => {
+        await page.locator(`[data-testid="${REQUIREMENT_ID}"]`).click();
+        await page.locator('[data-testid="requirement-checklist-panel"]').waitFor({ state: 'visible', timeout: 5000 });
+        await page.waitForTimeout(80);
+        const openedInfo = await inspectPillArea(page, 'requirement-checklist-panel');
+        assert.equal(openedInfo.popoverHosts.length, 1, `${reqTag}: 前置条件——需求面板已打开且有宿主弹层`);
+        assert.equal(openedInfo.popoverHosts[0].pillId, 'requirement-checklist', `${reqTag}: 弹层由需求胶囊帧持有`);
+        assert.equal(openedInfo.pills.some(p => p.testId === REQUIREMENT_ID && p.raised), true, `${reqTag}: 打开时需求胶囊 raised`);
+        // 外部状态推送：会话需求文档被移除/清空 → 需求胶囊隐藏。面板内没有任何按钮被点击。
+        await page.evaluate(() => window.fixture.removeRequirements('a1'));
+        await page.locator(`[data-testid="${REQUIREMENT_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
+        if (view.compact) {
+          await page.waitForFunction(() => { const el = document.querySelector('[data-testid="requirement-checklist-panel"]'); return !!el && el.textContent.includes('暂无需求'); }, null, { timeout: 5000 });
+        } else {
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="requirement-checklist-panel"]').length === 0, null, { timeout: 5000 });
+        }
+        await page.waitForTimeout(160);
+        const info = await inspectPillArea(page, 'requirement-checklist-panel');
+        measurements[reqTag] = { opened: openedInfo, after: info };
+        assert.equal(info.pills.some(p => p.testId === REQUIREMENT_ID), false, `${reqTag}: 需求胶囊已隐藏`);
+        assert.equal(info.toastErrors.length, 0, `${reqTag}: 无 toast 错误`);
+        if (view.compact) {
+          assert.equal(info.panelCount, 1, `${reqTag}: 手机底部抽屉保持挂载`);
+          assert.equal(info.panelOpen, true, `${reqTag}: 手机底部抽屉保持打开`);
+          assert.equal(info.popoverHosts.length, 1, `${reqTag}: 手机仍只有宿主的一个底部抽屉`);
+          assert.equal(info.popoverHosts[0].placement, 'bottom-sheet', `${reqTag}: 手机弹层形态是 bottom-sheet`);
+          assert.ok(info.panelText.includes('暂无需求'), `${reqTag}: 抽屉内容实时刷新为空态: ${info.panelText}`);
+        } else {
+          assert.equal(info.panelCount, 0, `${reqTag}: 桌面端需求胶囊隐藏后旧弹层自动卸载（不悬停旧锚点）: ${JSON.stringify({ panelCount: info.panelCount, popoverHosts: info.popoverHosts })}`);
+          assert.equal(info.panelOpen, false, `${reqTag}: 桌面端旧需求弹层不再可见`);
+          assert.equal(info.popoverHosts.length, 0, `${reqTag}: 宿主需求胶囊帧不再残留弹层: ${JSON.stringify(info.popoverHosts)}`);
+        }
+        await saveShot(page, `requirement-${view.vp}-after-external-hide`);
+      });
+    } catch (error) {
+      const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
+      failures.push({ name: `R82 同类横扫 ${reqTag} prepare/render`, message });
+      console.error(`FAIL ${reqTag} prepare/render: ${message}`);
+    } finally {
+      await reqOpened?.ctx.close().catch(() => {});
+    }
+
+    const annTag = `R82-annotations-${view.vp}`;
+    let annOpened;
+    try {
+      annOpened = await openCombo(browser, view);
+      const { page } = annOpened;
+      await prepareBase(page, { mode: 'light', compact: view.compact });
+      await page.mouse.move(1, 1);
+      await check(`R82 同类横扫 ${annTag}: 批注草稿清空、批注胶囊隐藏后，桌面旧锚点管理弹层自动关闭、手机抽屉保持打开并实时刷新为 0 条`, async () => {
+        await page.evaluate(async () => { await window.fixture.seedAnnotationDraft('a1', 'R82 批注管理弹层锚点验证草稿'); });
+        await page.locator(`[data-testid="${ANNOTATION_ID}"]`).waitFor({ state: 'visible', timeout: 5000 });
+        await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1, null, { timeout: 5000 });
+        // 等宿主发布渲染快照、批注会话完成一次真实观察（之后移除附件才会进入清理草稿路径）。
+        await page.waitForFunction(() => window.fixture.attachmentScans > 0, null, { timeout: 5000 });
+        await page.waitForTimeout(220);
+        await page.mouse.move(1, 1);
+        await page.locator(`[data-testid="${ANNOTATION_ID}"]`).click();
+        await page.waitForFunction(() => { const el = document.querySelector('[data-host-pill-popover="true"][data-host-pill-id="annotations"]'); return !!el && el.textContent.includes('1 条批注'); }, null, { timeout: 5000 });
+        await page.waitForTimeout(80);
+        const openedInfo = await inspectPillArea(page);
+        assert.equal(openedInfo.popoverHosts.length, 1, `${annTag}: 前置条件——批注管理弹层已打开`);
+        assert.equal(openedInfo.popoverHosts[0].pillId, 'annotations', `${annTag}: 弹层由批注胶囊帧持有`);
+        assert.equal(openedInfo.pills.some(p => p.testId === ANNOTATION_ID && p.raised), true, `${annTag}: 打开时批注胶囊 raised`);
+        // 真实外部路径：用户从输入框移除官方聚合附件 → 批注对账清理草稿 → 批注胶囊隐藏（不经管理弹层内按钮）。
+        await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
+        await page.locator(`[data-testid="${ANNOTATION_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
+        if (view.compact) {
+          await page.waitForFunction(() => { const el = document.querySelector('[data-host-pill-popover="true"][data-host-pill-id="annotations"]'); return !!el && el.textContent.includes('0 条批注'); }, null, { timeout: 5000 });
+        } else {
+          await page.waitForFunction(() => !document.querySelector('[data-host-pill-popover="true"][data-host-pill-id="annotations"]'), null, { timeout: 5000 });
+        }
+        await page.waitForTimeout(160);
+        const info = await inspectPillArea(page);
+        measurements[annTag] = { opened: openedInfo, after: info };
+        assert.equal(info.pills.some(p => p.testId === ANNOTATION_ID), false, `${annTag}: 批注胶囊已隐藏（0 草稿）`);
+        assert.equal(info.toastErrors.length, 0, `${annTag}: 无 toast 错误`);
+        if (view.compact) {
+          assert.equal(info.popoverHosts.length, 1, `${annTag}: 手机底部抽屉保持挂载`);
+          assert.equal(info.popoverHosts[0].placement, 'bottom-sheet', `${annTag}: 手机弹层形态是 bottom-sheet`);
+          assert.ok(info.popoverHosts[0].text.includes('0 条批注') && info.popoverHosts[0].text.includes('暂无待发送批注'), `${annTag}: 抽屉内容实时刷新为 0 条: ${info.popoverHosts[0].text}`);
+        } else {
+          assert.equal(info.popoverHosts.length, 0, `${annTag}: 桌面端批注胶囊隐藏后旧管理弹层自动卸载（不悬停旧锚点）: ${JSON.stringify(info.popoverHosts)}`);
+        }
+        await saveShot(page, `annotations-${view.vp}-after-external-hide`);
+      });
+    } catch (error) {
+      const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
+      failures.push({ name: `R82 同类横扫 ${annTag} prepare/render`, message });
+      console.error(`FAIL ${annTag} prepare/render: ${message}`);
+    } finally {
+      await annOpened?.ctx.close().catch(() => {});
     }
   }
 } catch (error) {
