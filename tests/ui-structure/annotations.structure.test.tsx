@@ -317,6 +317,9 @@ test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销
   expect(registered).toContain("source:chat-annotations");
   expect(registered).toContain("screen:manual-annotation".replace("manual-annotation", "session-goal-edit"));
   expect(registered).toContain("slash:goal");
+  // 派单 221（R80）：宿主按注册顺序渲染胶囊——重要胶囊在前：待确认 → 目标 → 需求 → 批注（空 View 殿后）。
+  const pillIds = ["choices-pending", "session-goal", "requirement-checklist", "annotations"];
+  expect(registered.filter(id => pillIds.includes(id))).toEqual(pillIds);
   await cleanup();
-  expect(released).toEqual(["annotations", "requirement-checklist", "session-goal", "slash:goal", "choices-pending"]);
+  expect(released).toEqual(["choices-pending", "session-goal", "requirement-checklist", "annotations", "slash:goal"]);
 });

@@ -1,15 +1,20 @@
-import React, { createContext, forwardRef, useContext, useState, useSyncExternalStore } from 'react';
+import React, { createContext, forwardRef, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { AnnotationStore } from './shared/store.ts';
 import { scopeKey } from './shared/model.ts';
 // 派单 79：需求视图派生复用服务端/客户端共用的权威纯函数（仅类型导入 contracts，无运行时循环）。
 import { requirementViewOf } from './shared/requirements.ts';
+// 说明：此处不直接 import shared/choices.ts——它 import { defineRpc } from "@getpaseo/plugin"，
+// 在本夹具中 @getpaseo/plugin 被别名到本文件，会形成 browser-host → shared/choices → browser-host 循环导致 defineRpc 未初始化。
+// 仅在本替身内使用与 shared/choices.ts 一致的键名与卡片形状（由浏览器用例与 schema 实际校验）。
+const CHOICES_METADATA_KEY = 'session-workbench-choices';
 // 派单 106-A：官方 <Markdown> 块级渲染替身（与原生 E2E 共用同一模块，纯文本逐字保真）。
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE）。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 // 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（零运行时依赖）。
 import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+import { HostComposerPill, HostComposerPillFrameProvider } from './tests/shared/host-composer-pill.jsx';
 export { Icon };
 
 // ---- fixture state: models the official composer attachment contract ----
@@ -136,6 +141,37 @@ controls.removeAgentMetadataKeys = (agentId, keys) => {
   emit();
 };
 controls.setAgentStatus = (agentId, status) => { agentSnapshot(agentId).status = status; emit(); };
+/** R80：种待确认卡片（形状与 shared/choices.ts ChoicesDoc / choiceCardSchema 一致，供四胶囊同屏浏览器用例）。 */
+controls.seedChoices = (agentId, defs) => {
+  const now = Date.now();
+  const cards = {};
+  let seq = 1;
+  for (const def of defs) {
+    const input = def.input;
+    const opts = def.opts ?? {};
+    const cardId = opts.cardId ?? `c-${seq}`;
+    seq += 1;
+    const mode = input.mode ?? 'multi';
+    const items = input.items ?? [];
+    const actions = input.actions && input.actions.length > 0
+      ? input.actions
+      : (mode === 'text' ? [{ id: 'submit', label: '提交回答', kind: 'primary', submitsSelections: true }] : []);
+    cards[cardId] = {
+      cardId, inputKey: `r80-input-${cardId}`, title: input.title, hint: input.hint ?? '',
+      ...(input.detail !== undefined ? { detail: input.detail } : {}),
+      groups: input.groups ?? [], items, actions, mode,
+      allowNote: input.allowNote === true || mode === 'text',
+      ...(input.notePlaceholder !== undefined ? { notePlaceholder: input.notePlaceholder } : {}),
+      ...(input.noteRequired !== undefined ? { noteRequired: input.noteRequired } : {}),
+      createdAt: opts.createdAt ?? now, expiresAt: opts.expiresAt ?? now + 72 * 3600_000,
+      submission: opts.submission ?? null, resolved: opts.resolved ?? null,
+    };
+  }
+  const doc = { version: 1, agentId, nextSeq: seq, archivedAt: null, updatedAt: now, cards };
+  controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: doc });
+  return Object.values(cards);
+};
+controls.clearChoices = agentId => controls.removeAgentMetadataKeys(agentId, [CHOICES_METADATA_KEY]);
 /** R57 pending：真实 GoalRuntime 还读取投影的等待/权限字段；仅测试替身提供可控实时事实。 */
 controls.setAgentLive = (agentId, patch) => {
   Object.assign(agentSnapshot(agentId), patch);
@@ -164,14 +200,11 @@ export const Text = ({ children, style, accessibilityRole, accessibilityLabel, t
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }) => (
   <div data-testid={testID} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
-// R57：对齐真实宿主 0.22.3 ComposerPill 布局（保留分支的真实限宽）。
-// 安装包 app-dist 中 ComposerPill 给 Pill 传 style:{maxWidth:160}，Pill 的 Text numberOfLines:1 + flexShrink:1，
-// 即胶囊最宽 160、单行省略号截断；旧替身裸 button 无 maxWidth 导致 390 宽假超宽。
-// Icon 采用主分支共享 rn-test-primitives.jsx 的真实 Lucide 图标（文件头部已 import 并 re-export），不再本地裸 span。
-export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}
-  style={{ maxWidth: 160, display: 'inline-flex', alignItems: 'center', minWidth: 0, flexShrink: 1 }}>
-  <span data-composer-pill-label="true" style={{ display: 'block', minWidth: 0, flexShrink: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
-</button>;
+// 派单 221（R80）：旧替身是无尺寸裸 button（只有 maxWidth160），把宿主胶囊画错成无图标/无内边距/无圆角的文字按钮，
+// 导致旧自绘待确认胶囊（手机 minHeight40、fontSize14、600）在测试里看不出与宿主 Pill 不一致。
+// 现统一改用 tests/shared/host-composer-pill.jsx 的真实 0.22.4 规格替身（32 高、12×4 内边距、16 圆角、1px 边框、
+// 图标容器16/图标14、fontSize.sm=12、surface1/surface2、图标组件原样接收 size/color）。
+export function ComposerPill(props) { return <HostComposerPill {...props} theme={theme} />; }
 // 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
 // data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
 // 派单 135-B R1：文字色取主题 foreground（官方 Markdown 同语义），随主题切换重渲染。
@@ -260,6 +293,12 @@ async function runOp(server, hostId, request) {
   return snapshotOf(server, id);
 }
 function enqueue(server, work) { const result = server.queue.then(work, work); server.queue = result.catch(() => {}); return result; }
+/** R80：经真实 host storage 写一条批注草稿（与批注面板 add 操作同一路径），让批注胶囊真实出现。 */
+controls.seedAnnotationDraft = (agentId, question = 'R80 批注草稿', hostId = 's1') => {
+  const scope = { serverId: hostId, workspaceId: 'w1', agentId };
+  const anchor = { messageId: 'm1', rowId: 'r1', start: 0, end: 4, quote: '这里是', prefix: '', suffix: '' };
+  return runOp(serverFor(hostId), hostId, { op: 'add', scope, anchor, question });
+};
 
 // ---- 派单 79：目标/需求控制 RPC 替身（忠实 shared/goal/contracts 与 server/goal/engine 语义）----
 // metadata 键与 shared/goal/contracts.ts GOAL_METADATA_KEY、shared/contracts.ts METADATA_KEY 一致
@@ -522,6 +561,7 @@ export const theme = {
 };
 controls.setTheme = (mode) => { const t = mode === 'dark' ? darkTheme : lightTheme; theme.colors = { ...t.colors }; theme.fontSize = { ...t.fontSize }; emit(); };
 export const layout = { compact: false, platform: 'web' };
+controls.setLayout = next => { if (next && typeof next === 'object') Object.assign(layout, next); emit(); };
 export function createClient(hostId = 's1') {
   const reg = registrationFor(hostId);
   return {
@@ -559,15 +599,76 @@ export function createClient(hostId = 's1') {
 export const client = createClient('s1');
 const liveObservers = new Map();
 controls.attachmentSources = registrationFor('s1').attachmentSources;
-export function PillHost({ agentId, hostId = 's1' }) {
+/**
+ * R80：对齐宿主 0.22.4 PluginComposerPillItems（模块 3679）的胶囊帧与桌面/移动弹层语义：
+ * 宿主为每个已注册胶囊提供稳定 testID `plugin-composer-pill-<pluginId>-<itemId>`、popoverOpen 与
+ * anchorTo/isAnchoredTo/offerAnchor/releaseAnchor；ComposerPill 打开且仍锚定到本胶囊时 raised（surface2）。
+ * 桌面 PluginPopoverSurface(side:"top", align:"start", offset:12) 固定锚定在胶囊上方 12px；
+ * compact（手机）仍为贴底抽屉（data-placement="bottom-sheet"）。
+ */
+function PillItemFrameHost({ item, agentId, hostId }) {
   useFixtureRevision();
   const [popover, setPopover] = useState(null);
+  const anchorRef = useRef(null);
+  const anchorTo = useCallback(element => { if (element) anchorRef.current = element; }, []);
+  const offerAnchor = useCallback(element => { if (element) anchorRef.current = element; }, []);
+  const releaseAnchor = useCallback(element => { if (anchorRef.current === element) anchorRef.current = null; }, []);
+  const isAnchoredTo = useCallback(element => anchorRef.current !== null && anchorRef.current === element, []);
+  const showPopover = useCallback(Content => {
+    if (typeof Content !== 'function') { setPopover(null); return; }
+    setPopover(() => Content);
+  }, []);
+  const close = useCallback(() => setPopover(null), []);
+  const open = popover !== null;
+  const hostProps = { host: { id: hostId, label: `Test host ${hostId}` }, workspaceId: 'w1', agentId, theme, layout, openScreen() {}, openPopover: showPopover };
+  const frame = {
+    title: item.title,
+    testID: `plugin-composer-pill-session-workbench-${item.id}`,
+    popoverOpen: open,
+    isAnchoredTo,
+    anchorTo,
+    offerAnchor,
+    releaseAnchor,
+  };
+  const Content = popover;
+  let portal = null;
+  if (Content) {
+    const contentProps = { ...hostProps, close };
+    if (layout.compact) {
+      portal = createPortal(
+        <div data-ca-popover="true" data-host-pill-popover="true" data-host-pill-id={item.id} data-placement="bottom-sheet" style={{ position: 'fixed', inset: 0, zIndex: 2000, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'stretch', boxSizing: 'border-box' }}>
+          <div data-host-bottom-sheet="true" style={{ width: '100%', maxWidth: '100%', maxHeight: '85vh', minHeight: 0, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', background: theme.colors.surface0, borderTopLeftRadius: 16, borderTopRightRadius: 16, boxShadow: '0 -8px 32px rgba(0,0,0,0.24)', overflow: 'hidden' }}>
+            <Content {...contentProps} />
+          </div>
+        </div>,
+        document.body,
+      );
+    } else {
+      const rect = anchorRef.current?.getBoundingClientRect?.();
+      const viewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
+      const viewportHeight = typeof window === 'undefined' ? 900 : window.innerHeight;
+      const left = rect ? Math.max(8, Math.min(rect.left, viewportWidth - 8 - 440)) : 24;
+      const bottom = rect ? viewportHeight - rect.top + 12 : 96;
+      portal = createPortal(
+        <div data-ca-popover="true" data-host-pill-popover="true" data-host-pill-id={item.id} data-placement="anchored" data-anchor-testid={frame.testID} style={{ position: 'fixed', left, bottom, zIndex: 2000, maxWidth: 'calc(100vw - 16px)' }}>
+          <Content {...contentProps} />
+        </div>,
+        document.body,
+      );
+    }
+  }
+  return <>
+    <HostComposerPillFrameProvider frame={frame}>
+      <item.Component {...hostProps} />
+    </HostComposerPillFrameProvider>
+    {portal}
+  </>;
+}
+export function PillHost({ agentId, hostId = 's1' }) {
+  useFixtureRevision();
   const reg = registrationFor(hostId);
-  const props = { host: { id: hostId, label: `Test host ${hostId}` }, workspaceId: 'w1', agentId, theme, layout, openScreen() {}, openPopover: Content => setPopover(() => Content) };
-  const PopoverContent = popover;
   return <HostContext.Provider value={hostId}>
-    {reg.pillItems.map(item => <item.Component key={item.id} {...props} />)}
-    {PopoverContent && createPortal(<div data-ca-popover="true"><PopoverContent {...props} close={() => setPopover(null)} /></div>, document.body)}
+    {reg.pillItems.map(item => <PillItemFrameHost key={item.id} item={item} agentId={agentId} hostId={hostId} />)}
   </HostContext.Provider>;
 }
 

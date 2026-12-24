@@ -188,19 +188,19 @@ describe("胶囊注册与清理", () => {
     const cleanup = contribute(client as any);
     // 3 合 1 统一入口：三个原有胶囊 + R50「待确认 · N」胶囊 + 批注附件源/动作/快捷键 + 目标屏幕与 Command Center
     // + /goal 客户端斜杠命令接管（派单 67）+ R48 多选卡片时间线 renderer/transformer。
+    // 派单 221（R80）：宿主按注册顺序渲染胶囊，改为 待确认 → 目标 → 需求 → 批注（重要胶囊在前）。
     expect(calls).toEqual([
       "addAttachmentSource",
-      "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
+      "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
       "addScreen", "addCommandCenterItem",
       "addSlashCommand",
       "addTimelineRenderer", "addTimelineTransformer",
-      "addComposerPillItem",
       "addAction", "addKeybinding",
     ]);
     const contribution = pills.find(pill => pill.id === "requirement-checklist");
     expect(contribution).toMatchObject({ id: "requirement-checklist", title: "需求清单" });
     expect(typeof contribution.Component).toBe("function");
-    expect(pills.map(pill => pill.id)).toEqual(["annotations", "requirement-checklist", "session-goal", "choices-pending"]);
+    expect(pills.map(pill => pill.id)).toEqual(["choices-pending", "session-goal", "requirement-checklist", "annotations"]);
     await cleanup();
     expect(released).toEqual(calls);
   });

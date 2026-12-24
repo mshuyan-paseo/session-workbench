@@ -93,9 +93,13 @@ export default function contribute(client: PluginClientContext) {
       searchPlaceholder: '批注从聊天选区创建',
       search: annotationSearchRpc,
     }),
-    client.addComposerPillItem({ id: 'annotations', title: '聊天批注', Component: createAnnotationPillItem(runtime) }),
-    client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
+    // R80（派单 221）：宿主按注册顺序从左到右渲染插件胶囊，重要胶囊在前：
+    // 待确认 → 目标 → 需求 → 批注。批注组件无草稿时仍挂一个空 View（含编辑器容器），
+    // 放最后可避免它排在前面时把更重要的胶囊挤到右侧/额外占位；其 DOM 标记由自身 pane Ref 驱动，不依赖注册顺序。
+    registerChoicePill(client),
     client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: createGoalPillItem(goalStore) }),
+    client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
+    client.addComposerPillItem({ id: 'annotations', title: '聊天批注', Component: createAnnotationPillItem(runtime) }),
     client.addScreen({ id: 'session-goal-edit', title: '设置会话目标', Component: GoalEditScreen }),
     // /goal 已由客户端斜杠命令统一接管（派单 67，发送前拦截、单一权威）；
     // Command Center 为辅助快捷入口，适用于所有 Provider。
@@ -141,8 +145,8 @@ export default function contribute(client: PluginClientContext) {
   if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
   // R48 多选卡片时间线渲染器与 transformer（桌面/移动共用，提交态经 useAgent 响应式读取）。
   removers.push(registerChoiceTimeline(client));
-  // R50 统一待确认胶囊（顶栏「待确认 · N」橙色 statusWarning 语义）与三模式卡片弹层。
-  removers.push(registerChoicePill(client));
+  // R50 统一待确认胶囊（顶栏「待确认 · N」，R80 起直接复用宿主 ComposerPill，仅图标保留 statusWarning）与三模式卡片弹层；
+  // 其注册已移至上方胶囊区首位（待确认 → 目标 → 需求 → 批注），解除函数仍由同一 removers 统一完整执行。
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {
     // Desktop/browser: the same annotation flow as the context menu, reachable

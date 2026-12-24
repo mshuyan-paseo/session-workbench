@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { sanitizeError } from '../shared/sanitize.ts';
-import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
+import { scanReadability, hexToRgb, lightTheme, darkTheme, hostPillTokens } from './host-theme.mjs';
 
 // R50（派单 184）真实无头浏览器 E2E：顶栏橙色「待确认 · N」胶囊、单一卡片三模式、多卡顺滑切换、
 // 草稿关闭重开保留、提交自动关闭/切下一张、溢出滚动；桌面 1280 与 390 窄屏、浅/深色真实截图。
@@ -32,7 +32,8 @@ let count = 0;
 const errors = [];
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
 
-const pill = page => page.locator('[data-testid="choices-pending-pill"]');
+// 派单 221（R80）：待确认胶囊直接复用宿主 ComposerPill，不再有插件自建 testID；按宿主无障碍名（label）定位。
+const pill = page => page.getByRole('button', { name: /^待确认 · \d+$/ });
 const panel = page => page.locator('[data-testid="choices-pending-panel"]');
 const pendingCard = (page, id) => panel(page).locator(`[data-testid="choice-pending-card-${id}"]`);
 const collapsed = (page, id) => panel(page).locator(`[data-testid="choice-pending-collapsed-${id}"]`);
@@ -118,16 +119,30 @@ try {
     assert.equal(await page.locator('[data-testid="composer-pills"]').innerText(), '');
   });
 
-  await check('R50 桌面1280: 有待确认卡渲染橙色语义（statusWarning）「待确认 · N」胶囊，单卡点击直接展开内容', async () => {
+  await check('R50 桌面1280: 有待确认卡直接复用宿主 ComposerPill 渲染图标 statusWarning 的「待确认 · N」胶囊，单卡点击直接展开内容', async () => {
     await seed(page, [{ input: multiInput('单卡直展：选择要写入日报的内容') }]);
     const p = pill(page);
     await p.waitFor({ state: 'visible' });
     assert.equal((await p.innerText()).trim(), '待确认 · 1');
-    const style = await p.evaluate(el => ({ color: getComputedStyle(el).color, border: getComputedStyle(el).borderTopColor }));
+    const style = await p.evaluate(el => {
+      const glyph = el.querySelector('[data-icon="MessageSquareText"]');
+      const label = el.querySelector('[data-composer-pill-label="true"]');
+      return {
+        icon: glyph ? getComputedStyle(glyph).color : null,
+        text: label ? getComputedStyle(label).color : null,
+        border: getComputedStyle(el).borderTopColor,
+        background: getComputedStyle(el).backgroundColor,
+        height: el.getBoundingClientRect().height,
+      };
+    });
     const warning = hexToRgb(lightTheme.colors.statusWarning).slice(0, 3);
     const rgb = `rgb(${warning[0]}, ${warning[1]}, ${warning[2]})`;
-    assert.equal(style.color, rgb, `胶囊文字必须是 statusWarning 橙色语义: ${JSON.stringify(style)}`);
-    assert.equal(style.border, rgb, `胶囊边框应为 statusWarning 语义: ${JSON.stringify(style)}`);
+    const muted = hexToRgb(lightTheme.colors.foregroundMuted).slice(0, 3);
+    assert.equal(style.icon, rgb, `橙色只保留在图标：MessageSquareText 必须取 statusWarning: ${JSON.stringify(style)}`);
+    assert.equal(style.text, `rgb(${muted[0]}, ${muted[1]}, ${muted[2]})`, `胶囊文字跟随宿主 foregroundMuted，不再自绘橙色: ${JSON.stringify(style)}`);
+    assert.equal(style.border, hostPillTokens.light.colors.borderAccent, `胶囊边框跟随宿主 borderAccent: ${JSON.stringify(style)}`);
+    assert.equal(style.background, 'rgb(250, 250, 250)', `胶囊背景跟随宿主 surface1: ${JSON.stringify(style)}`);
+    assert.equal(style.height, hostPillTokens.light.minHeight, `胶囊高度遵循宿主 minHeight 32: ${JSON.stringify(style)}`);
     assert.equal(await p.getAttribute('aria-label'), '待确认 · 1');
     await p.click();
     const body = pendingCard(page, 'c-1');
@@ -457,14 +472,14 @@ try {
   await mpage.evaluate(() => window.fixture.setLayout({ compact: true, platform: 'ios' }));
   await mpage.evaluate(() => window.fixture.setTheme('light'));
 
-  await check('R50 390窄屏: 胶囊触控高度≥40、橙色语义、单卡直展、文字问答快捷填入全链路', async () => {
+  await check('R50 390窄屏: 胶囊遵循宿主规格高度32、图标橙色语义、单卡直展、文字问答快捷填入全链路', async () => {
     await seed(mpage, [{ input: textInput('390 窄屏文字问答：今天优先推进什么？') }]);
     await mpage.evaluate(() => { window.fixture.sendCalls = []; });
     const p = pill(mpage);
     await p.waitFor({ state: 'visible' });
     assert.equal((await p.innerText()).trim(), '待确认 · 1');
     const box = await p.boundingBox();
-    assert.ok(box.height >= 40, `移动端胶囊触控高度应 ≥40，实际 ${box.height}`);
+    assert.equal(box.height, hostPillTokens.light.minHeight, `手机端与桌面端同一宿主规格：minHeight 32，实际 ${box.height}`);
     await p.click();
     const shell = mpage.locator('[data-testid="choices-popover-shell"]');
     assert.equal(await shell.getAttribute('data-placement'), 'bottom-sheet');
@@ -572,7 +587,11 @@ try {
       await pill(vpage).waitFor({ state: 'visible' });
       if (mode === 'dark') {
         const warning = hexToRgb(darkTheme.colors.statusWarning).slice(0, 3);
-        assert.equal(await pill(vpage).evaluate(el => getComputedStyle(el).color), `rgb(${warning[0]}, ${warning[1]}, ${warning[2]})`, '深色主题胶囊同样取 statusWarning 语义色');
+        const iconColor = await pill(vpage).evaluate(el => {
+          const glyph = el.querySelector('[data-icon="MessageSquareText"]');
+          return glyph ? getComputedStyle(glyph).color : null;
+        });
+        assert.equal(iconColor, `rgb(${warning[0]}, ${warning[1]}, ${warning[2]})`, '深色主题下橙色同样只保留在图标并取 statusWarning');
       }
       await readability('pill');
       await shot('01-pill');

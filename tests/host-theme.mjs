@@ -47,6 +47,60 @@ export const darkTheme = {
   fontSize: { sm: 12, base: 14 },
 };
 
+/**
+ * 派单 221（R80）：宿主 0.22.4 内部主题中 Pill / ComposerPill 实际消费的令牌（非插件 11 色映射）。
+ * PROVENANCE：只读求值本机已装 Paseo 客户端 bundle
+ * `D:\software\Paseo\resources\app-dist\_expo\static\js\web\index-dce8ff286672cf877bc45ef7a9c5ed08.js`
+ * 模块 350（buildLightTheme/buildDarkTheme）与模块 2265（Pill 样式），探针与原始输出见
+ * `artifacts/self-check-204/r80-pill/tools/extract-host-pill-contract.mjs` 与 `host-pill-contract-extracted.json`。
+ * Pill：minHeight 32、paddingHorizontal spacing[3]=12、paddingVertical spacing[1]=4、gap spacing[2]=8、
+ * borderRadius["2xl"]=16、borderWidth[1]=1、背景 surface1/悬停或打开态 surface2、图标容器 16×16、
+ * PILL_ICON_SIZE=14、文字 fontSize.sm=12（不设字重/行高，numberOfLines:1）、maxWidth 160/flexShrink 1/minWidth 0。
+ */
+export const hostPillTokens = {
+  light: {
+    minHeight: 32,
+    iconSize: 14,
+    iconBox: 16,
+    maxWidth: 160,
+    spacing: { 1: 4, 2: 8, 3: 12 },
+    fontSize: { sm: 12 },
+    borderRadius: { "2xl": 16 },
+    borderWidth: { 1: 1 },
+    opacity: { 50: 0.5 },
+    colors: {
+      surface1: "#fafafa",
+      surface2: "#f4f4f5",
+      borderAccent: "rgba(26, 26, 30, 0.09)",
+      foregroundMuted: "#71717a",
+      statusWarning: "#7b5d39",
+    },
+  },
+  dark: {
+    minHeight: 32,
+    iconSize: 14,
+    iconBox: 16,
+    maxWidth: 160,
+    spacing: { 1: 4, 2: 8, 3: 12 },
+    fontSize: { sm: 12 },
+    borderRadius: { "2xl": 16 },
+    borderWidth: { 1: 1 },
+    opacity: { 50: 0.5 },
+    colors: {
+      surface1: "#1e2120",
+      surface2: "#272a29",
+      borderAccent: "rgba(250, 250, 250, 0.059)",
+      foregroundMuted: "#a1a5a4",
+      statusWarning: "#c09664",
+    },
+  },
+};
+
+/** 按宿主当前浅/深主题取 Pill 令牌（替身主题对象与真实宿主一样随 setTheme 原位更新）。 */
+export function hostPillTokensFor(theme) {
+  return theme?.colors?.surface1 === darkTheme.colors.surface1 ? hostPillTokens.dark : hostPillTokens.light;
+}
+
 /** WCAG 阈值（不得调低）：正文 ≥4.5:1，次要文字（foregroundMuted）≥3:1。 */
 export const BODY_MIN_CONTRAST = 4.5;
 export const MUTED_MIN_CONTRAST = 3;

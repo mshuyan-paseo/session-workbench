@@ -5,6 +5,7 @@ import { clearChoiceDraftsForAgent } from './client/choices/draft-store.ts';
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 // 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（paddingHorizontal/Vertical、borderStyle、真实复选框图标）。
 import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
 export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
@@ -170,6 +171,8 @@ export const theme = {
   fontSize: { ...lightTheme.fontSize },
 };
 export const layout = { compact: false, platform: 'web' };
+// 派单 221（R80）：宿主 ComposerPill 忠实替身（真实 Pill 规格，见 tests/shared/host-composer-pill.jsx）。
+export const ComposerPill = props => <HostComposerPill {...props} theme={theme} />;
 export function defineRpc(c) { return c; }
 
 // ---- 宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
