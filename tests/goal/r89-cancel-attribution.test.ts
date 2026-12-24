@@ -76,6 +76,7 @@ class R89Host {
   readonly subscriptions = new Map<string, Set<(message: any) => void>>();
   readonly subscribeAttempts = new Map<string, number>();
   readonly refetchFailures = new Map<string, number>();
+  readonly refetchCalls: Array<{ agentId: string; options: Record<string, unknown> }> = [];
   private readonly readyRejected = new Set<string>();
   onRefetch: ((agentId: string) => Promise<void> | void) | null = null;
   readonly api: GoalPaseoApi;
@@ -105,14 +106,32 @@ class R89Host {
               }
             },
             timeline: {
-              async refetch() {
+              async refetch(options: Record<string, any> = {}) {
                 if (host.onRefetch) await host.onRefetch(agentId);
                 const failures = host.refetchFailures.get(agentId) ?? 0;
                 if (failures > 0) {
                   host.refetchFailures.set(agentId, failures - 1);
                   throw new Error("timeline refetch transient unavailable");
                 }
-                return { entries: structuredClone(host.timelines.get(agentId) ?? []) };
+                host.refetchCalls.push({ agentId, options: structuredClone(options) });
+                // R2-S1：忠实于真实 Paseo 0.22.4 / R57FakeHost.timelinePage 的分页契约：
+                // tail 只取末尾 limit 个条目；wholeTurns 仅向前补齐被截断的最旧那一整轮，绝不吐全部历史。
+                const all = structuredClone(host.timelines.get(agentId) ?? []);
+                const limit = Math.max(1, Number(options.limit ?? 50));
+                let slice: TimelineEntry[];
+                if (options.direction === "before" && options.cursor?.seq !== undefined) {
+                  slice = all.filter(entry => Number(entry.seqStart ?? 0) < Number(options.cursor.seq)).slice(-limit);
+                } else {
+                  slice = all.slice(-limit);
+                }
+                if (options.wholeTurns && slice.length > 0) {
+                  const oldest = slice[0]!.turnId;
+                  const firstSeq = Number(slice[0]!.seqStart ?? 0);
+                  slice = [...all.filter(entry => entry.turnId === oldest && Number(entry.seqStart ?? 0) < firstSeq), ...slice];
+                }
+                const first = slice[0];
+                const hasOlder = Boolean(first) && all.some(entry => Number(entry.seqStart ?? 0) < Number(first.seqStart ?? 0));
+                return { entries: slice, hasOlder, startCursor: first ? { epoch: "r89-epoch", seq: Number(first.seqStart ?? 0) } : null };
               },
               ...(host.timelineSubscribe === "missing" ? {} : {
                 subscribe(handler: (message: any) => void) {
@@ -1008,4 +1027,165 @@ test("R89-R2 S-N02 dispose 等待进行中的 lifecycle lane：tx.write 前收�
     await Promise.allSettled([pendingAfter, pendingDispose]);
     await tx.dispose();
   }
+});
+
+// ---------------------------------------------------------------------------
+// R3（245-R88 R2 终审）：真实 limit/wholeTurns 分页、冷启动宽尾页核查、双丢 hook 新回合接管。
+// ---------------------------------------------------------------------------
+
+test("R89-R3 R2-F2 双丢 hook：A.before 后 A.after 丢失、B.before 也丢失，仅 B.after(completed) 到达仍按新回合落盘并正常续跑", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  try {
+    await beginGoal(host, engine);
+    await startTurn(host, engine, "A", { type: "user_message", text: "旧回合 A（after 将丢失）", messageId: "u-a" });
+    assert.equal(runtimeState(engine).openTurnId, "A");
+    assert.equal(runtimeState(engine).seenTurnSeq.get("A"), 1);
+    // A.after 永远丢失；B.before 也丢失（内存从未见过 B）；真实 timeline 已出现完整 B 回合。
+    host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+    host.append("a", [
+      { turnId: "B", seqStart: host.nextSeq("a"), item: { type: "user_message", text: "外部目标更新通知", messageId: "session-workbench:goal-update:a:r3-double-drop", clientMessageId: "session-workbench:goal-update:a:r3-double-drop" } },
+      { turnId: "B", seqStart: host.nextSeq("a") + 1, item: { type: "assistant_message", text: "新回合 B 正常完成" } },
+    ]);
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "B", outcome: { kind: "completed" } });
+    await flush();
+    const g = host.goal();
+    assert.equal(g.lastTurn?.turnId, "B", "未见 before 的新回合 after 不得因旧 openTurnId=A 被误丢弃");
+    assert.equal(g.lastTurn?.outcome, "completed");
+    assert.equal(g.obstruction, undefined);
+    const rt = runtimeState(engine);
+    assert.equal(rt.openTurnId, null, "提交成功后清理旧 A 丢失 after 遗留的 openTurnId");
+    assert.equal(rt.finishedTurnIds.has("B"), true);
+    assert.equal(rt.finishedTurnIds.has("A"), false, "旧 A 尚未收到终局，不冒充已收口");
+    assert.equal(rt.seenTurnSeq.get("B") > rt.seenTurnSeq.get("A"), true, "提交后才为未见过的新 B 分配更新序号");
+    assert.equal(rt.latestCommittedTurnSeq, rt.seenTurnSeq.get("B"));
+    assert.equal(managedSends(host).length, 1, "B completed 正常触发续跑恰一次");
+    assert.equal(g.continuationCount, 1);
+    assert.ok(g.continuationIntent?.messageId, "续跑意图按正常 completed 路径落盘");
+  } finally { await engine.dispose(); await tx.dispose(); }
+});
+
+test("R89-R3 R2-F1a 冷启动真实 limit:1/wholeTurns 尾页只含 B：旧 A 在更宽尾页中早于 B，含续跑意图在位也必须零写入拒收", async () => {
+  const host = new R89Host(); host.addAgent(); const first = makeEngine(host);
+  let beforeLate: GoalDoc;
+  try {
+    await beginGoal(host, first.engine);
+    await startTurn(host, first.engine, "A", { type: "user_message", text: "旧回合 A", messageId: "u-a" });
+    await startTurn(host, first.engine, "B", { type: "user_message", text: "外部目标更新通知", messageId: "session-workbench:goal-update:a:r3-f1a", clientMessageId: "session-workbench:goal-update:a:r3-f1a" });
+    await finishTurn(host, first.engine, "B", { kind: "completed" });
+    beforeLate = structuredClone(host.goal());
+    assert.equal(beforeLate.lastTurn?.turnId, "B");
+    assert.equal(beforeLate.lastTurn?.outcome, "completed");
+    assert.ok(beforeLate.continuationIntent?.messageId);
+    assert.ok(beforeLate.continuationIntent?.sentAt !== undefined, "B 续跑意图已受理在位");
+    assert.equal(managedSends(host).length, 1);
+    assert.ok(host.timelines.get("a")!.some(entry => entry.turnId === "A") && host.timelines.get("a")!.some(entry => entry.turnId === "B"));
+  } finally { await first.engine.dispose(); await first.tx.dispose(); }
+  host.refetchCalls.length = 0;
+  const second = makeEngine(host);
+  try {
+    await second.engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+    await flush();
+    const g = host.goal();
+    assert.deepEqual(g.lastTurn, beforeLate.lastTurn, "真实 limit:1 尾页不含 A 时仍拒收旧 A，B completed 原样");
+    assert.deepEqual(g.continuationIntent, beforeLate.continuationIntent, "B 的 sentAt 续跑意图原样保留");
+    assert.equal(g.awaitingAutoTurn, beforeLate.awaitingAutoTurn);
+    assert.equal(g.continuationCount, beforeLate.continuationCount);
+    assert.equal(g.obstruction, undefined);
+    assert.equal(g.updatedAt, beforeLate.updatedAt, "陈旧判定零 metadata 写入");
+    const rt = runtimeState(second.engine);
+    assert.equal(rt.finishedTurnIds.has("A"), true, "明确陈旧的旧 A 记 finished 防重复");
+    assert.equal(rt.seenTurnSeq.has("A"), false, "陈旧事件不分配/污染内存回合序");
+    assert.equal(rt.latestCommittedTurnSeq, 0);
+    assert.equal(managedSends(host).length, 1, "无重复发送");
+    // 第一次常规尾读真实只回最新整轮 B；仅歧义分支再按需一次更宽只读页，从中看见 A 严格早于 B。
+    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
+    const wideCalls = host.refetchCalls.filter(call => call.options.direction === "tail" && call.options.limit === 10 && call.options.wholeTurns === true);
+    assert.equal(wideCalls.length, 1, "歧义冷启动仅一次 limit:10 宽尾页核查");
+    assert.equal(host.refetchCalls.every(call => call.agentId === "a"), true);
+  } finally { await second.engine.dispose(); await second.tx.dispose(); }
+});
+
+test("R89-R3 R2-F1b 冷启动后同进程已先打开新 B，旧 A 首次迟到：以 openTurnId=B 为锚点宽页证实 A 更旧，保留 open=B 零写盘", async () => {
+  const host = new R89Host(); host.addAgent(); const first = makeEngine(host);
+  try {
+    await beginGoal(host, first.engine);
+    await startTurn(host, first.engine, "A", { type: "user_message", text: "重启前未收到终局的旧回合 A", messageId: "u-a" });
+    // A.after 在重启前丢失；宿主 timeline 继续推进了 B。
+    host.append("a", [
+      { turnId: "B", seqStart: host.nextSeq("a"), item: { type: "user_message", text: "重启前已开始的新回合 B", messageId: "session-workbench:goal-update:a:r3-f1b", clientMessageId: "session-workbench:goal-update:a:r3-f1b" } },
+      { turnId: "B", seqStart: host.nextSeq("a") + 1, item: { type: "assistant_message", text: "B 正在运行" } },
+    ]);
+  } finally { await first.engine.dispose(); await first.tx.dispose(); }
+  host.agent().status = "running"; host.agent().nextTurnPending = undefined;
+  const second = makeEngine(host);
+  try {
+    // 重启后的首个合法边界：先收到 B.before，内存只知 B(seq1)，对旧 A 从未见过。
+    await second.engine.onTurnBefore({ agent: hookAgent, turnId: "B" });
+    await flush();
+    const rt = runtimeState(second.engine);
+    assert.equal(rt.openTurnId, "B");
+    assert.equal(rt.seenTurnSeq.get("B"), 1);
+    assert.equal(rt.seenTurnSeq.has("A"), false);
+    const beforeLate = structuredClone(host.goal());
+    assert.equal(beforeLate.obstruction, undefined);
+    host.refetchCalls.length = 0;
+    await second.engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+    await flush();
+    const g = host.goal();
+    assert.deepEqual(g, beforeLate, "旧 A 迟到对其余持久目标事实零改动");
+    assert.equal(g.obstruction, undefined, "不写 user_stopped");
+    assert.equal(g.lastTurn, undefined, "不覆盖新 B 正在运行的回合事实");
+    assert.equal(rt.openTurnId, "B", "旧 A 不清新 B 的 openTurnId");
+    assert.equal(rt.finishedTurnIds.has("A"), true, "确认陈旧的 A 才记 finished");
+    assert.equal(rt.seenTurnSeq.has("A"), false, "陈旧 A 不进入 seenTurnSeq");
+    assert.equal(managedSends(host).length, 0);
+    assert.deepEqual(host.withdrawCalls, []);
+    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
+    assert.equal(host.refetchCalls.filter(call => call.options.limit === 10 && call.options.wholeTurns === true).length, 1, "以 openTurnId=B 为锚点做一次宽页核查");
+  } finally { await second.engine.dispose(); await second.tx.dispose(); }
+});
+
+test("R89-R3 R2-F1c 已通过 before 见过的新回合 C（seenSeq=2 > committed）遇到 timeline 尾页延迟仍停 B：不误判冷启动陈旧，正常 completed 落盘并续跑", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  try {
+    await beginGoal(host, engine);
+    await startTurn(host, engine, "B", { type: "user_message", text: "外部目标更新通知", messageId: "session-workbench:goal-update:a:r3-f1c-b", clientMessageId: "session-workbench:goal-update:a:r3-f1c-b" });
+    await finishTurn(host, engine, "B", { kind: "completed" });
+    assert.equal(host.goal().lastTurn?.turnId, "B");
+    assert.ok(host.goal().continuationIntent?.messageId);
+    assert.equal(managedSends(host).length, 1);
+    // 新回合 C 的 before 已真实到达并分配新序号；随后模拟宿主 timeline tail 写入/传播延迟，只读仍停在 B。
+    await startTurn(host, engine, "C", { type: "user_message", text: "外部目标更新通知", messageId: "session-workbench:goal-update:a:r3-f1c-c", clientMessageId: "session-workbench:goal-update:a:r3-f1c-c" });
+    const rt = runtimeState(engine);
+    assert.equal(rt.openTurnId, "C");
+    assert.equal(rt.seenTurnSeq.get("C"), 2);
+    assert.equal(rt.latestOpenedTurnSeq, 2);
+    assert.equal(rt.latestCommittedTurnSeq, 1);
+    const delayedCEntries = structuredClone(host.timelines.get("a")!.filter(entry => entry.turnId === "C"));
+    assert.ok(delayedCEntries.length >= 1);
+    host.timelines.set("a", host.timelines.get("a")!.filter(entry => entry.turnId !== "C"));
+    assert.equal(host.timelines.get("a")!.at(-1)?.turnId, "B", "尾读只能看到旧 B 整轮");
+    host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+    host.refetchCalls.length = 0;
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "C", outcome: { kind: "completed" } });
+    await flush();
+    const g = host.goal();
+    assert.equal(g.lastTurn?.turnId, "C", "已 before 的新回合 C 即使尾页暂未见 C 也绝不被冷启动守卫误拒");
+    assert.equal(g.lastTurn?.outcome, "completed");
+    assert.equal(g.obstruction, undefined);
+    assert.equal(rt.openTurnId, null);
+    assert.equal(rt.finishedTurnIds.has("C"), true);
+    assert.equal(rt.latestCommittedTurnSeq, 2, "成功提交后才推进 committed 到 C 的序号");
+    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
+    assert.equal(host.refetchCalls.some(call => call.options.limit === 10), false, "seenSeq 已知的在线新回合零额外宽页请求");
+    // 尾页延迟时 hostReadyForDelivery 仍按既有投递安全闸不抢发；待 timeline 追上 C 后正常 reconcile 只续跑一次。
+    assert.equal(managedSends(host).length, 1, "尾页尚未追上时不基于陈旧宿主事实抢发");
+    host.append("a", delayedCEntries);
+    await engine.onChoicesChanged("a"); await flush();
+    const done = host.goal();
+    assert.equal(managedSends(host).length, 2, "tail 追上 C 后 B 与 C 各自正常续跑恰一次");
+    assert.equal(done.continuationCount, 2);
+    assert.equal(done.lastContinuedTurnId, "C");
+    assert.equal(done.obstruction, undefined);
+  } finally { await engine.dispose(); await tx.dispose(); }
 });

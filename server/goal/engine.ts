@@ -568,6 +568,36 @@ export class GoalEngine {
     return eventIndex >= 0 && persistedIndex >= 0 && persistedIndex > eventIndex;
   }
 
+  /** timeline 有序整轮里最后一个非空 turnId。 */
+  private latestTurnIdOf(entries: readonly GoalTimelineEntry[]): string | null {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const id = entries[index]?.turnId;
+      if (typeof id === "string" && id.length > 0) return id;
+    }
+    return null;
+  }
+
+  /**
+   * R89-R3（R2-F1）：仅对冷启动歧义的未见 turnId 使用更宽只读尾页。它只能证明“更旧”，绝不把缺席当成更新：
+   * 1) 宽页中明确看见 event 整轮位于 anchor 之前 → 陈旧；
+   * 2) event 为 canceled、宽页最新仍是 anchor 且完全不见 event → 远古取消；
+   *    但本引擎自身正在投递续跑（preAuth/sending 在途）时不得套用 2)——宿主可能尚未把被停止的新回合写入 timeline，
+   *    此时 manual-stop 是来作废在途旧授权的合法新事件（R57-T1 交错矩阵护栏），必须放行。
+   * 其余（宽页明确 event 晚于 anchor、anchor 非最新、非 canceled 缺席、宽页读取失败）一律不判陈旧。
+   */
+  private widerTailProvesStale(
+    entries: readonly GoalTimelineEntry[] | null,
+    eventTurnId: string,
+    anchorTurnId: string,
+    outcomeKind: string | undefined,
+    allowAbsentCanceled: boolean,
+  ): boolean {
+    if (entries === null || anchorTurnId === eventTurnId) return false;
+    if (this.persistedTurnIsNewer(entries, eventTurnId, anchorTurnId)) return true;
+    if (!allowAbsentCanceled || outcomeKind !== "canceled") return false;
+    return this.latestTurnIdOf(entries) === anchorTurnId && !entries.some(entry => entry.turnId === eventTurnId);
+  }
+
   private rememberFinishedTurn(rt: AgentRuntime, turnId: string): void {
     rt.finishedTurnIds.add(turnId);
     while (rt.finishedTurnIds.size > GoalEngine.FINISHED_TURN_LIMIT) {
@@ -1438,20 +1468,16 @@ export class GoalEngine {
     // R89-R2 N-02/N-03：只有已明确陈旧或已成功提交/同终态幂等的 turnId 才在 finishedTurnIds 中。
     // 同一 turnId 已收口则永不重复触碰事实；旧回合首次迟到必须早于一切事务写入被拒收。
     if (event.turnId !== null && rt0.finishedTurnIds.has(event.turnId)) return;
-    if (event.turnId !== null) {
-      // 1) 新回合正在打开：旧终局不得清掉新回合 openTurnId，更不得进入事务。
-      if (rt0.openTurnId !== null && rt0.openTurnId !== event.turnId) {
+    // R89-R3（R2-F2）：入口只丢弃“内存明确见过且严格更旧”的回合；未见过的 turnId 既可能是双丢 hook 的新回合，
+    // 也可能是冷启动后迟到的旧回合，必须继续读 timeline 由权威最新整轮/更宽尾页证明，绝不在此盲目丢弃或占序号。
+    const seenSeqAtEntry = event.turnId !== null ? rt0.seenTurnSeq.get(event.turnId) : undefined;
+    if (event.turnId !== null && seenSeqAtEntry !== undefined) {
+      const openConflictOlder = rt0.openTurnId !== null && rt0.openTurnId !== event.turnId && seenSeqAtEntry < rt0.latestOpenedTurnSeq;
+      const strictlyOlder = seenSeqAtEntry < Math.max(rt0.latestOpenedTurnSeq, rt0.latestCommittedTurnSeq);
+      if (openConflictOlder || strictlyOlder) {
         this.dropStaleTerminal(rt0, event.turnId);
         return;
       }
-      // 2) 新回合已打开或已提交：旧 seenSeq 严格小于 max(latestOpened, latestCommitted) 即陈旧。
-      //    覆盖 B 已 completed（openTurnId 已回 null）之后旧 A 首次迟到。
-      const seenSeq = rt0.seenTurnSeq.get(event.turnId);
-      if (seenSeq !== undefined && seenSeq < Math.max(rt0.latestOpenedTurnSeq, rt0.latestCommittedTurnSeq)) {
-        this.dropStaleTerminal(rt0, event.turnId);
-        return;
-      }
-      if (seenSeq === undefined) this.allocateTurnSeq(rt0, event.turnId, false);
     }
     const wasOpenTurn = event.turnId !== null && rt0.openTurnId === event.turnId;
     let committed = false;
@@ -1465,6 +1491,35 @@ export class GoalEngine {
     try {
       await this.settleRemoteCaptures(agentId);
       const observed = await this.turnObservation(agentId, event.turnId);
+      // R89-R3：seenSeq 已知且未在入口淘汰的回合由内存序证明不旧（含 C 已 before 但 tail 暂未追上的在线新回合），
+      // 直接免于冷启动歧义核查；未见过的回合若 observed.latest===event，则宿主权威证实它就是最新整轮（双丢 hook 的新 B）。
+      const observedIsLatest = event.turnId !== null && observed.latestTurnId === event.turnId;
+      const coldAmbiguous = event.turnId !== null && seenSeqAtEntry === undefined && !observedIsLatest;
+      let widerEntries: readonly GoalTimelineEntry[] | null | undefined;
+      const loadWiderEntries = async (): Promise<readonly GoalTimelineEntry[] | null> => {
+        if (widerEntries !== undefined) return widerEntries;
+        try {
+          const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 10, wholeTurns: true });
+          widerEntries = page?.entries ?? [];
+        } catch (error) {
+          this.fail("旧回合宽尾页顺序核查", error);
+          widerEntries = null;
+        }
+        return widerEntries;
+      };
+      // 事务前唯一锚点：旧 openTurnId 仍是宿主最新整轮，而未见过的 event 声称自己刚终局。
+      // 仅此罕见歧义分支按需读取一次更宽尾页；正常热态/最新即 event 零额外请求。
+      if (coldAmbiguous && event.turnId !== null) {
+        const openAnchor = rt0.openTurnId;
+        if (openAnchor !== null && openAnchor !== event.turnId && observed.latestTurnId === openAnchor) {
+          const wider = await loadWiderEntries();
+          if (this.disposed) return;
+          if (this.widerTailProvesStale(wider, event.turnId, openAnchor, event.outcome?.kind, rt0.sending === null && rt0.preAuth === null)) {
+            this.dropStaleTerminal(rt0, event.turnId);
+            return;
+          }
+        }
+      }
       const entries = observed.entries;
       const text = lastUserMessageText(entries);
       const command = text === null ? null : parseGoalCommand(text);
@@ -1502,14 +1557,22 @@ export class GoalEngine {
         if (this.disposed) return;
         const fresh = parseGoalDoc(snap?.metadata, agentId);
         if (!fresh || !goalVisible(fresh)) return;
-        // R89-R2 N-02：冷启动/重启后无内存回合序时，在事务内用新鲜持久 lastTurn 与有序 timeline 整轮比较。
-        // 持久已是严格更新的另一回合 → 本次是迟到旧终局，零写入且不清理新回合任何事实。
-        // 只认有序 timeline 整轮里可证明的先后（或持久 lastTurn 是最新且 event 在其之前出现），不凭“缺席”猜新旧：
-        // 真宿主 turn.after 可能先于该回合条目进入 tail 页；缺席不能证明它更旧，内存单调回合序已先行拦截。
-        if (event.turnId !== null && fresh.lastTurn?.turnId && fresh.lastTurn.turnId !== event.turnId
-          && this.persistedTurnIsNewer(observed.rawEntries, event.turnId, fresh.lastTurn.turnId)) {
-          staleTerminal = true;
-          return;
+        // R89-R3（R2-F1）：冷启动未见过的 turnId 在事务内用新鲜持久 lastTurn 做锚点，先看已取回的整轮 raw；
+        // 若真实 limit:1 尾页只有 anchor（更早的 event 不在页内），仅在此歧义分支按需读一次 limit:10 宽尾页再证明。
+        if (event.turnId !== null && fresh.lastTurn?.turnId && fresh.lastTurn.turnId !== event.turnId) {
+          const anchor = fresh.lastTurn.turnId;
+          if (this.persistedTurnIsNewer(observed.rawEntries, event.turnId, anchor)) {
+            staleTerminal = true;
+            return;
+          }
+          if (coldAmbiguous && observed.latestTurnId === anchor) {
+            const wider = await loadWiderEntries();
+            if (this.disposed) return;
+            if (this.widerTailProvesStale(wider, event.turnId, anchor, event.outcome?.kind, rt0.sending === null && rt0.preAuth === null)) {
+              staleTerminal = true;
+              return;
+            }
+          }
         }
         const mapped = outcomeKind === "completed" || outcomeKind === "failed" || outcomeKind === "canceled" ? outcomeKind : "unknown";
         if (event.turnId !== null && fresh.lastTurn && fresh.lastTurn.turnId === event.turnId && fresh.lastTurn.outcome === mapped) {
@@ -1628,11 +1691,15 @@ export class GoalEngine {
       this.dropStaleTerminal(rt0, event.turnId);
     } else if (event.turnId !== null && (committed || idempotentTerminal)) {
       this.rememberFinishedTurn(rt0, event.turnId);
-      if (rt0.openTurnId === event.turnId) rt0.openTurnId = null;
       rt0.cancelMarkers.delete(event.turnId);
       if (committed) {
-        const seq = rt0.seenTurnSeq.get(event.turnId);
-        if (seq !== undefined) rt0.latestCommittedTurnSeq = Math.max(rt0.latestCommittedTurnSeq, seq);
+        // R89-R3：未见过的合法新回合（如双丢 hook 的 B，或冷启动首个 NEW.after）只在真正提交成功后才登记序号；
+        // 若旧回合 after 丢失遗留 openTurnId，也在此次成功提交时一并清空。
+        const seq = rt0.seenTurnSeq.get(event.turnId) ?? this.allocateTurnSeq(rt0, event.turnId, false);
+        rt0.latestCommittedTurnSeq = Math.max(rt0.latestCommittedTurnSeq, seq);
+        rt0.openTurnId = null;
+      } else if (rt0.openTurnId === event.turnId) {
+        rt0.openTurnId = null;
       }
     }
     if (committed && outcomeKind === "completed") {
