@@ -56,7 +56,7 @@ interface FakeAgent {
 
 function createFakePaseo() {
   const agents = new Map<string, FakeAgent>();
-  const timelines = new Map<string, Array<{ turnId: string | null; item: { type: string; text?: string } }>>();
+  const timelines = new Map<string, Array<{ turnId: string | null; item: { type: string; text?: string; messageId?: string } }>>();
   const children: Array<{ agent: { status: string } }> = [];
   const sends: Array<{ agentId: string; text: string; messageId: string; activeTurnBehavior: string }> = [];
   // Paseo 0.22.0 send dedup contract: persistent receipt Map<messageId, text>.
@@ -105,7 +105,7 @@ function createFakePaseo() {
     goal(agentId: string): GoalDoc | null {
       return parseGoalDoc(agents.get(agentId)?.metadata, agentId);
     },
-    setTimeline(agentId: string, entries: Array<{ turnId: string | null; item: { type: string; text?: string } }>) {
+    setTimeline(agentId: string, entries: Array<{ turnId: string | null; item: { type: string; text?: string; messageId?: string } }>) {
       timelines.set(agentId, entries);
     },
   };
@@ -130,8 +130,8 @@ function setup() {
     appendSystemPrompt: [] as string[], tools: [] as any[], env: {}, mcpServers: {},
     ...overrides,
   }) as any;
-  const turnBefore = (agentId: string, provider: string, turnId: string, userText: string) => {
-    fake.setTimeline(agentId, [{ turnId, item: { type: "user_message", text: userText } }]);
+  const turnBefore = (agentId: string, provider: string, turnId: string, userText: string, messageId?: string) => {
+    fake.setTimeline(agentId, [{ turnId, item: { type: "user_message", text: userText, ...(messageId === undefined ? {} : { messageId }) } }]);
     return engine.onTurnBefore({ agent: { id: agentId, provider }, turnId });
   };
   const turnAfter = (agentId: string, provider: string, turnId: string, outcome: { kind: string }, assistantText = "普通回复") => {
@@ -485,6 +485,10 @@ test("切号重开：上一回合 completed 事实在位时 resume 重开延迟�
   assert.match(f.sends[0]!.messageId, /^session-workbench:goal-relay:a:1:n\d+$/);
   assert.equal(f.goal("a")!.continuationCount, 1);
   // 原生同段跳过不再适用：后续回合续跑同样由插件接管。
+  // R2：真实宿主每回合都有 turn.before；t2 是 relay 消息被受理后的自动回合（同 messageId，不是新的真实用户回合）。
+  f.agents.get("a")!.status = "running";
+  await f.turnBefore("a", "antigravity", "t2", "继续", f.sends[0]!.messageId);
+  f.agents.get("a")!.status = "idle";
   await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 2);
@@ -558,6 +562,9 @@ test("send 判重契约：唯一 messageId 绝不冲突；替身严格还原 0.2
   f.seed("a");
   await f.engine.control({ agentId: "a", action: "set", text: "目标" });
   await f.turnAfter("a", "claude", "t1", { kind: "completed" });
+  f.agents.get("a")!.status = "running";
+  await f.turnBefore("a", "claude", "t2", "继续", "session-workbench:goal-update:a:r2-wait-t2");
+  f.agents.get("a")!.status = "idle";
   await f.turnAfter("a", "claude", "t2", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 2);
@@ -647,11 +654,17 @@ test("跨主机子会话等待：waitingOn/localWaitingOn 优先于 idle 判定�
   // localWaitingOn 同样权威。
   f.agents.get("a")!.waitingOn = 0;
   f.agents.get("a")!.localWaitingOn = 1;
+  f.agents.get("a")!.status = "running";
+  await f.turnBefore("a", "claude", "t3", "继续", "session-workbench:goal-update:a:r2-wait-t3");
+  f.agents.get("a")!.status = "idle";
   await f.turnAfter("a", "claude", "t3", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 0, "localWaitingOn>0 不续跑");
   // 等待清零后恢复正常续跑。
   f.agents.get("a")!.localWaitingOn = 0;
+  f.agents.get("a")!.status = "running";
+  await f.turnBefore("a", "claude", "t4", "继续", "session-workbench:goal-update:a:r2-wait-t4");
+  f.agents.get("a")!.status = "idle";
   await f.turnAfter("a", "claude", "t4", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 1, "等待清零后恢复续跑");
@@ -663,11 +676,17 @@ test("切模型续跑：插件接管后连续多回合持续续跑并清空原�
   await f.turnBefore("a", "antigravity", "t1", "/goal 切模型目标");
   // 同 Provider 切模型（未重开）：turn-2 因模型不同触发续跑。
   f.agents.get("a")!.model = "gemini-4";
+  f.agents.get("a")!.status = "running";
+  await f.turnBefore("a", "antigravity", "t2", "继续", "session-workbench:goal-update:a:r2-model-t2");
+  f.agents.get("a")!.status = "idle";
   await f.turnAfter("a", "antigravity", "t2", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 1, "turn-2 切模型续跑");
   assert.equal(f.goal("a")!.nativeGoalProvider, null, "插件一旦接管续跑即清空原生段");
   // turn-3：模型已相等，若保留原生段会静默停跑。
+  f.agents.get("a")!.status = "running";
+  await f.turnBefore("a", "antigravity", "t3", "继续", "session-workbench:goal-update:a:r2-model-t3");
+  f.agents.get("a")!.status = "idle";
   await f.turnAfter("a", "antigravity", "t3", { kind: "completed" });
   await flush();
   assert.equal(f.sends.length, 2, "turn-3 必须继续续跑，不得静默停跑");

@@ -279,6 +279,11 @@ export interface AgentRuntime {
   openTurnId: string | null;
   /** R89：已处理终局的 turnId（有界），重复/迟到同一终局幂等忽略。 */
   finishedTurnIds: Set<string>;
+  /** R89-R2：本进程观察到的单调回合序号（有界），用于拒绝已打开/已提交新回合之后才首次到达的旧终局。 */
+  turnSeqCounter: number;
+  seenTurnSeq: Map<string, number>;
+  latestOpenedTurnSeq: number;
+  latestCommittedTurnSeq: number;
 }
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
@@ -394,6 +399,7 @@ export class GoalEngine {
 
   private static readonly CANCEL_MARKER_LIMIT = 64;
   private static readonly FINISHED_TURN_LIMIT = 64;
+  private static readonly SEEN_TURN_SEQ_LIMIT = 128;
 
   constructor(options: GoalEngineOptions) {
     this.options = options;
@@ -440,6 +446,7 @@ export class GoalEngine {
         deferUntil: null, errorStreak: 0, lastDoc: null, lastLive: null, lastGuardBusy: false,
         preAuth: null, evictAfterSend: false, requirementBaseline: null, guardOpportunity: null,
         cancelMarkers: new Map(), timelineUnsub: null, openTurnId: null, finishedTurnIds: new Set(),
+        turnSeqCounter: 0, seenTurnSeq: new Map(), latestOpenedTurnSeq: 0, latestCommittedTurnSeq: 0,
       };
       this.runtimes.set(agentId, rt);
     }
@@ -482,7 +489,7 @@ export class GoalEngine {
     try {
       const timeline = this.paseo?.agents?.ref(agentId)?.timeline;
       if (!timeline || typeof timeline.subscribe !== "function") return;
-      const stop = timeline.subscribe(message => this.observeTurnMarker(agentId, message));
+      const stop = timeline.subscribe(message => this.observeTurnMarker(agentId, message, stop));
       if (typeof stop !== "function") return;
       rt.timelineUnsub = stop;
       const ready = stop.ready;
@@ -497,12 +504,23 @@ export class GoalEngine {
     }
   }
 
-  private observeTurnMarker(agentId: string, message: unknown): void {
+  /**
+   * R89-R2 N-01：@getpaseo/client 0.22.4 `handle.timeline.subscribe(handler)` 交付的是协议 payload
+   * `{ agentId, event }`（外层没有 `type:"agent_stream"`）；兼容读取外层直传对象，但必须先核对 agentId。
+   * error/replacement/rewind/restored 同样是 `{ agentId, event:{type,...} }`。
+   */
+  private observeTurnMarker(agentId: string, message: unknown, stop?: (() => void) & { ready?: Promise<unknown> }): void {
     if (this.disposed || !message || typeof message !== "object") return;
-    const raw = message as { type?: unknown; event?: unknown };
-    const event = raw.type === "agent_stream" ? raw.event : raw.type === "turn_canceled" ? raw : null;
-    if (!event || typeof event !== "object") return;
-    const e = event as { type?: unknown; turnId?: unknown; nextTurnPending?: unknown };
+    const raw = message as { agentId?: unknown; event?: unknown; type?: unknown; turnId?: unknown; nextTurnPending?: unknown };
+    if (raw.agentId !== undefined && raw.agentId !== agentId) return;
+    const event = raw.event && typeof raw.event === "object" ? raw.event : raw;
+    const e = event as { type?: unknown; error?: unknown; turnId?: unknown; nextTurnPending?: unknown };
+    if (e.type === "error") {
+      // S-N01：SDK 在交付 error 后已自动 release 旧订阅；清掉失效句柄，下一次合法边界才能重新订阅。
+      const existing = this.runtimes.get(agentId);
+      if (existing && stop && existing.timelineUnsub === stop) existing.timelineUnsub = null;
+      return;
+    }
     if (e.type !== "turn_canceled" || typeof e.turnId !== "string" || e.turnId.length === 0) return;
     const rt = this.runtimeOf(agentId);
     rt.cancelMarkers.set(e.turnId, e.nextTurnPending === true);
@@ -511,6 +529,43 @@ export class GoalEngine {
       if (typeof oldest !== "string") break;
       rt.cancelMarkers.delete(oldest);
     }
+  }
+
+  /** R89-R2 N-02：分配本进程单调回合序号；before 同时推进 latestOpened，终局首次出现只登记不冒充已提交。 */
+  private allocateTurnSeq(rt: AgentRuntime, turnId: string, opened: boolean): number {
+    rt.turnSeqCounter += 1;
+    const seq = rt.turnSeqCounter;
+    rt.seenTurnSeq.set(turnId, seq);
+    while (rt.seenTurnSeq.size > GoalEngine.SEEN_TURN_SEQ_LIMIT) {
+      let oldestId: string | null = null;
+      let oldestSeq = Number.POSITIVE_INFINITY;
+      for (const [id, n] of rt.seenTurnSeq) {
+        if (n < oldestSeq) { oldestId = id; oldestSeq = n; }
+      }
+      if (oldestId === null) break;
+      rt.seenTurnSeq.delete(oldestId);
+    }
+    if (opened) rt.latestOpenedTurnSeq = Math.max(rt.latestOpenedTurnSeq, seq);
+    return seq;
+  }
+
+  /** 只有明确陈旧的旧终局可提前占 finished；异常/硬闸早退/当前打开回合的失败都绝不调用。 */
+  private dropStaleTerminal(rt: AgentRuntime, turnId: string): void {
+    this.rememberFinishedTurn(rt, turnId);
+    rt.cancelMarkers.delete(turnId);
+  }
+
+  /** timeline 有序整轮：持久 lastTurn 的回合严格晚于本次迟到 event 的回合才允许在事务内拒收。 */
+  private persistedTurnIsNewer(entries: readonly GoalTimelineEntry[], eventTurnId: string, persistedTurnId: string): boolean {
+    if (eventTurnId === persistedTurnId) return false;
+    let eventIndex = -1;
+    let persistedIndex = -1;
+    for (let index = 0; index < entries.length; index += 1) {
+      const id = entries[index]?.turnId;
+      if (eventIndex < 0 && id === eventTurnId) eventIndex = index;
+      if (persistedIndex < 0 && id === persistedTurnId) persistedIndex = index;
+    }
+    return eventIndex >= 0 && persistedIndex >= 0 && persistedIndex > eventIndex;
   }
 
   private rememberFinishedTurn(rt: AgentRuntime, turnId: string): void {
@@ -556,6 +611,10 @@ export class GoalEngine {
     rt.cancelMarkers.clear();
     rt.openTurnId = null;
     rt.finishedTurnIds.clear();
+    rt.turnSeqCounter = 0;
+    rt.seenTurnSeq.clear();
+    rt.latestOpenedTurnSeq = 0;
+    rt.latestCommittedTurnSeq = 0;
     this.clearRuntimeTimer(rt);
     this.resetRuntimeFacts(rt);
     rt.rerun = false;
@@ -1238,14 +1297,14 @@ export class GoalEngine {
   }
 
   /** R89：一次公开尾读同时给出本回合条目与最新整轮 turnId，供“后继已出现”的乱序/迟到回退。 */
-  private async turnObservation(agentId: string, turnId: string | null): Promise<{ entries: readonly GoalTimelineEntry[]; latestTurnId: string | null }> {
+  private async turnObservation(agentId: string, turnId: string | null): Promise<{ entries: readonly GoalTimelineEntry[]; rawEntries: readonly GoalTimelineEntry[]; latestTurnId: string | null }> {
     const raw = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
     let latestTurnId: string | null = null;
     for (let index = raw.length - 1; index >= 0; index -= 1) {
       const id = raw[index]?.turnId;
       if (typeof id === "string" && id.length > 0) { latestTurnId = id; break; }
     }
-    return { entries: turnId === null ? raw : raw.filter(entry => entry.turnId === turnId), latestTurnId };
+    return { entries: turnId === null ? raw : raw.filter(entry => entry.turnId === turnId), rawEntries: raw, latestTurnId };
   }
 
   private requirementDigest(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
@@ -1273,13 +1332,16 @@ export class GoalEngine {
   }
 
   async onTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
+    if (this.disposed) return;
     await this.enqueueLifecycle(event.agent.id, () => this.processTurnBefore(event));
   }
 
   private async processTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<(() => Promise<void> | void) | void> {
     if (this.disposed) return;
     const agentId = event.agent.id;
-    this.runtimeOf(agentId).openTurnId = event.turnId;
+    const rtBefore = this.runtimeOf(agentId);
+    rtBefore.openTurnId = event.turnId;
+    if (event.turnId !== null) this.allocateTurnSeq(rtBefore, event.turnId, true);
     let shouldReconcile = false;
     let deferredControl: "resume" | "pause" | "cancel" | null = null;
     this.beginOperation(agentId);
@@ -1306,7 +1368,9 @@ export class GoalEngine {
         const guardWakeInbound = inbound?.kind === "plugin-control" && isRequirementWakeMessageId(inbound.messageId);
         let realUserScrub = false;
         await this.options.tx.run(agentId, async tx => {
+          if (this.disposed) return;
           const snap = (await tx.refresh())?.agent;
+          if (this.disposed) return;
           const fresh = parseGoalDoc(snap?.metadata, agentId);
           if (!fresh || !goalVisible(fresh)) return;
           this.ensureTurnObservation(agentId);
@@ -1339,7 +1403,9 @@ export class GoalEngine {
           });
           const rt = this.runtimes.get(agentId);
           if (rt) { rt.localClearSince = null; rt.closedSince = null; rt.openSince = null; }
+          if (this.disposed) return;
           await tx.write({ [GOAL_METADATA_KEY]: next });
+          if (this.disposed) return;
           this.syncDoc(agentId, next);
         });
         if (realUserScrub) await this.withdrawQueuedPluginMessages(agentId);
@@ -1351,15 +1417,17 @@ export class GoalEngine {
       this.endOperation(agentId);
     }
     return async () => {
+      if (this.disposed) return;
       if (deferredControl) {
         try { await this.control({ agentId, action: deferredControl }); } catch (error) { this.fail("回合前命令执行", error); }
         return;
       }
-      if (shouldReconcile) await this.reconcile(agentId, { kind: "hook" });
+      if (shouldReconcile && !this.disposed) await this.reconcile(agentId, { kind: "hook" });
     };
   }
 
   async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
+    if (this.disposed) return;
     await this.enqueueLifecycle(event.agent.id, () => this.processTurnAfter(event));
   }
 
@@ -1367,14 +1435,28 @@ export class GoalEngine {
     if (this.disposed) return;
     const agentId = event.agent.id;
     const rt0 = this.runtimeOf(agentId);
-    // R89：按到达顺序串行后的终局幂等/迟到守卫；同一 turnId 已处理过则不再触碰任何事实。
+    // R89-R2 N-02/N-03：只有已明确陈旧或已成功提交/同终态幂等的 turnId 才在 finishedTurnIds 中。
+    // 同一 turnId 已收口则永不重复触碰事实；旧回合首次迟到必须早于一切事务写入被拒收。
     if (event.turnId !== null && rt0.finishedTurnIds.has(event.turnId)) return;
-    const wasOpenTurn = event.turnId !== null && rt0.openTurnId === event.turnId;
     if (event.turnId !== null) {
-      this.rememberFinishedTurn(rt0, event.turnId);
-      if (wasOpenTurn) rt0.openTurnId = null;
+      // 1) 新回合正在打开：旧终局不得清掉新回合 openTurnId，更不得进入事务。
+      if (rt0.openTurnId !== null && rt0.openTurnId !== event.turnId) {
+        this.dropStaleTerminal(rt0, event.turnId);
+        return;
+      }
+      // 2) 新回合已打开或已提交：旧 seenSeq 严格小于 max(latestOpened, latestCommitted) 即陈旧。
+      //    覆盖 B 已 completed（openTurnId 已回 null）之后旧 A 首次迟到。
+      const seenSeq = rt0.seenTurnSeq.get(event.turnId);
+      if (seenSeq !== undefined && seenSeq < Math.max(rt0.latestOpenedTurnSeq, rt0.latestCommittedTurnSeq)) {
+        this.dropStaleTerminal(rt0, event.turnId);
+        return;
+      }
+      if (seenSeq === undefined) this.allocateTurnSeq(rt0, event.turnId, false);
     }
+    const wasOpenTurn = event.turnId !== null && rt0.openTurnId === event.turnId;
     let committed = false;
+    let idempotentTerminal = false;
+    let staleTerminal = false;
     let stoppedByUser = false;
     let handledForTurn: string[] = [];
     let handledReliable = true;
@@ -1415,11 +1497,27 @@ export class GoalEngine {
         failureClass = { kind: "transient", reason: "unknown" };
       }
       await this.options.tx.run(agentId, async tx => {
+        if (this.disposed) return;
         const snap = (await tx.refresh())?.agent;
+        if (this.disposed) return;
         const fresh = parseGoalDoc(snap?.metadata, agentId);
         if (!fresh || !goalVisible(fresh)) return;
+        // R89-R2 N-02：冷启动/重启后无内存回合序时，在事务内用新鲜持久 lastTurn 与有序 timeline 整轮比较。
+        // 持久已是严格更新的另一回合 → 本次是迟到旧终局，零写入且不清理新回合任何事实。
+        // 只认有序 timeline 整轮里可证明的先后（或持久 lastTurn 是最新且 event 在其之前出现），不凭“缺席”猜新旧：
+        // 真宿主 turn.after 可能先于该回合条目进入 tail 页；缺席不能证明它更旧，内存单调回合序已先行拦截。
+        if (event.turnId !== null && fresh.lastTurn?.turnId && fresh.lastTurn.turnId !== event.turnId
+          && this.persistedTurnIsNewer(observed.rawEntries, event.turnId, fresh.lastTurn.turnId)) {
+          staleTerminal = true;
+          return;
+        }
         const mapped = outcomeKind === "completed" || outcomeKind === "failed" || outcomeKind === "canceled" ? outcomeKind : "unknown";
-        if (event.turnId !== null && fresh.lastTurn && fresh.lastTurn.turnId === event.turnId && fresh.lastTurn.outcome === mapped) return;
+        if (event.turnId !== null && fresh.lastTurn && fresh.lastTurn.turnId === event.turnId && fresh.lastTurn.outcome === mapped) {
+          // N-03：实时权威的同 turnId 同映射终态幂等命中视为已收口（可清 open/占 finished）；
+          // recovered 是补判而非权威落盘，即使命中同终态也绝不占位，后续实时钩子仍可按原语义处理。
+          if (event.recovered !== true) idempotentTerminal = true;
+          return;
+        }
         // R57-F1 硬不变量：recovered 补判在事务内拿到最新持久文档后，凡已存在 paused/阻碍（尤其
         // user_stopped）或同 turnId 已有 canceled/failed 终态，一律绝不覆盖 lastTurn、绝不增 noProgressCount、
         // 绝不清除阻碍。实时权威 turn.after（非 recovered）不受此限，仍可正常落盘。
@@ -1483,7 +1581,6 @@ export class GoalEngine {
           // 替换型插队（CHO promote / 用户 interrupt）只是旧回合被新回合替代，是可审计事实，绝非用户停止。
           const hasMarker = event.turnId !== null && rt0.cancelMarkers.has(event.turnId);
           const markerPending = hasMarker && event.turnId !== null ? rt0.cancelMarkers.get(event.turnId) === true : false;
-          if (event.turnId !== null) rt0.cancelMarkers.delete(event.turnId);
           // §5.2 优先级：switch > 影子标记 true/false > 无标记时 fresh running/pending > 后继新 turnId > 保守 terminal。
           const successorObserved = wasOpenTurn && event.turnId !== null && observed.latestTurnId !== null && observed.latestTurnId !== event.turnId;
           // fresh 运行态必须与本次取消的回合相关（本引擎见过它的 before，或 timeline 最新整轮就是它）；
@@ -1512,6 +1609,8 @@ export class GoalEngine {
           next.obstruction = fields.obstruction; next.retryPlan = fields.retryPlan; next.failureStreak = fields.failureStreak;
         }
         const clean = stripUndefinedDeep(next);
+        // S-N02：dispose 置位后、真正写 metadata 前最后收口；此后到达的放行只允许结束 lane，不得落盘。
+        if (this.disposed) return;
         await tx.write({ [GOAL_METADATA_KEY]: clean });
         this.syncDoc(agentId, clean);
         const rt = this.runtimes.get(agentId);
@@ -1523,6 +1622,19 @@ export class GoalEngine {
     } finally {
       this.endOperation(agentId);
     }
+    // R89-R2 N-03：只有真正落盘或命中原终态幂等才收口 memory；任何观察异常、事务异常、recovered/!fresh 早退
+    // 都不得提前写 finishedTurnIds 或清 openTurnId，否则同 turnId 重投/实时权威会被永久吞掉。
+    if (event.turnId !== null && staleTerminal) {
+      this.dropStaleTerminal(rt0, event.turnId);
+    } else if (event.turnId !== null && (committed || idempotentTerminal)) {
+      this.rememberFinishedTurn(rt0, event.turnId);
+      if (rt0.openTurnId === event.turnId) rt0.openTurnId = null;
+      rt0.cancelMarkers.delete(event.turnId);
+      if (committed) {
+        const seq = rt0.seenTurnSeq.get(event.turnId);
+        if (seq !== undefined) rt0.latestCommittedTurnSeq = Math.max(rt0.latestCommittedTurnSeq, seq);
+      }
+    }
     if (committed && outcomeKind === "completed") {
       const rt = this.runtimes.get(agentId);
       if (rt) rt.guardOpportunity = { turnId: event.turnId, handledIds: handledForTurn, reliable: handledReliable };
@@ -1530,9 +1642,10 @@ export class GoalEngine {
     const currentRt = this.runtimes.get(agentId);
     if (currentRt) currentRt.requirementBaseline = null;
     return async () => {
+      if (this.disposed) return;
       // lane 已释放：真实用户新回合的 before 可立即抢先影响这里的撤回/发送；不把网络探测放进事实临界区。
-      if (stoppedByUser) await this.withdrawQueuedPluginMessages(agentId);
-      if (committed) await this.reconcile(agentId, { kind: "hook" });
+      if (stoppedByUser && !this.disposed) await this.withdrawQueuedPluginMessages(agentId);
+      if (committed && !this.disposed) await this.reconcile(agentId, { kind: "hook" });
     };
   }
 
@@ -2808,6 +2921,8 @@ export class GoalEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // S-N02：先快照已进入的 lifecycle lane；置位 disposed 后它们会在 tx.write 前/写后 post 入口自行收口。
+    const lifecycleLanes = [...this.lifecycleLanes.values()];
     if (this.guardUnobserve !== null) { const stop = this.guardUnobserve; this.guardUnobserve = null; stop(); }
     this.guardTargets.clear();
     const inFlight: Promise<unknown>[] = [];
@@ -2821,7 +2936,9 @@ export class GoalEngine {
     this.observationUnsub?.();
     this.observationUnsub = null;
     if (this.observation) { await this.observation.release().catch(() => {}); this.observation = null; }
-    await Promise.all([...this.background, ...inFlight]);
+    // 必须等已进入的事实临界区全部 settle；lane 内部已在写盘前检查 disposed，等待期间不会再有新写入。
+    await Promise.all([...this.background, ...inFlight, ...lifecycleLanes]);
+    this.lifecycleLanes.clear();
     this.runtimes.clear();
   }
 }

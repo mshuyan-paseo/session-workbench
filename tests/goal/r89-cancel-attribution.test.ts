@@ -12,7 +12,8 @@ import type { SwitchGuard } from "../../server/goal/switch-guard.ts";
  *  - replacement（CHO promote / 用户 interrupt）时 live=running+nextTurnPending，wire turn_canceled.nextTurnPending=true；
  *  - Stop/cancel_agent 时 live=idle、wire 无 nextTurnPending；queue hold/withdraw 只体现在公开队列；
  *  - 外部通知回合入站按真实 timeline 投影（paseo-system tool_call / session-workbench:* plugin-control）；
- *  - timeline.subscribe 交付 normalized {type:"agent_stream",agentId,event,...}。
+ *  - timeline.subscribe 交付真实 SDK payload：{ agentId, event }（外层没有 type:"agent_stream"）；
+ *    error 事件同形 { agentId, event:{type:"error",error} } 且 SDK 会自动 release，业务侧须允许下次边界重订。
  */
 
 const BASE = Date.parse("2026-01-09T00:00:00Z");
@@ -61,7 +62,7 @@ interface QueueItem {
 }
 
 interface HostOptions {
-  timelineSubscribe?: "normal" | "missing" | "throw";
+  timelineSubscribe?: "normal" | "missing" | "throw" | "ready-reject-once";
 }
 
 class R89Host {
@@ -73,8 +74,12 @@ class R89Host {
   readonly withdrawCalls: string[] = [];
   readonly logs: string[] = [];
   readonly subscriptions = new Map<string, Set<(message: any) => void>>();
+  readonly subscribeAttempts = new Map<string, number>();
+  readonly refetchFailures = new Map<string, number>();
+  private readonly readyRejected = new Set<string>();
+  onRefetch: ((agentId: string) => Promise<void> | void) | null = null;
   readonly api: GoalPaseoApi;
-  readonly timelineSubscribe: "normal" | "missing" | "throw";
+  readonly timelineSubscribe: "normal" | "missing" | "throw" | "ready-reject-once";
   private seq = 0;
 
   constructor(options: HostOptions = {}) {
@@ -101,11 +106,18 @@ class R89Host {
             },
             timeline: {
               async refetch() {
+                if (host.onRefetch) await host.onRefetch(agentId);
+                const failures = host.refetchFailures.get(agentId) ?? 0;
+                if (failures > 0) {
+                  host.refetchFailures.set(agentId, failures - 1);
+                  throw new Error("timeline refetch transient unavailable");
+                }
                 return { entries: structuredClone(host.timelines.get(agentId) ?? []) };
               },
               ...(host.timelineSubscribe === "missing" ? {} : {
                 subscribe(handler: (message: any) => void) {
                   if (host.timelineSubscribe === "throw") throw new Error("timeline subscribe unavailable");
+                  host.subscribeAttempts.set(agentId, (host.subscribeAttempts.get(agentId) ?? 0) + 1);
                   let set = host.subscriptions.get(agentId);
                   if (!set) { set = new Set(); host.subscriptions.set(agentId, set); }
                   set.add(handler);
@@ -114,7 +126,16 @@ class R89Host {
                     current?.delete(handler);
                     if (current && current.size === 0) host.subscriptions.delete(agentId);
                   }) as (() => void) & { ready?: Promise<unknown> };
-                  stop.ready = Promise.resolve();
+                  const rejectReady = host.timelineSubscribe === "ready-reject-once" && !host.readyRejected.has(agentId);
+                  if (rejectReady) {
+                    host.readyRejected.add(agentId);
+                    const rejected = Promise.reject(new Error("timeline subscribe ready rejected"));
+                    stop.ready = rejected;
+                    // 真实 SDK 的 ready 拒绝会 notify error 并自动 release；这里同样释放 handler。
+                    void rejected.catch(() => stop()).catch(() => undefined);
+                  } else {
+                    stop.ready = Promise.resolve();
+                  }
                   return stop;
                 },
               }),
@@ -159,8 +180,22 @@ class R89Host {
   entries(id: string, list: TimelineEntry[]): void { this.timelines.set(id, structuredClone(list)); }
   append(id: string, entries: TimelineEntry[]): void { this.timelines.get(id)!.push(...structuredClone(entries)); }
   nextSeq(id: string): number { return (this.timelines.get(id) ?? []).reduce((m, e) => Math.max(m, e.seqStart ?? 0), 0) + 1; }
+  /** 与 @getpaseo/client 0.22.4 handle.timeline.subscribe(handler) 完全一致：只交付 { agentId, event }。 */
   emitWire(id: string, event: Record<string, unknown>): void {
-    for (const handler of this.subscriptions.get(id) ?? []) handler({ type: "agent_stream", agentId: id, event });
+    for (const handler of [...(this.subscriptions.get(id) ?? [])]) handler({ agentId: id, event });
+  }
+  /** 测试越权/错投：把指定 agentId 的 envelope 投给另一个订阅 handler，业务应忽略。 */
+  emitRawTo(id: string, message: Record<string, unknown>): void {
+    for (const handler of [...(this.subscriptions.get(id) ?? [])]) handler(message);
+  }
+  /** 模拟 SDK 运行期 agent.timeline.error：先 notify({agentId,event:{type:"error"}})，随后自动 release。 */
+  emitSubscriptionError(id: string, error = "socket reset"): void {
+    const handlers = [...(this.subscriptions.get(id) ?? [])];
+    for (const handler of handlers) handler({ agentId: id, event: { type: "error", error } });
+    this.subscriptions.delete(id);
+  }
+  failNextRefetch(id: string, times = 1): void {
+    this.refetchFailures.set(id, (this.refetchFailures.get(id) ?? 0) + times);
   }
   live(id = "a") {
     const a = this.agent(id);
@@ -679,6 +714,298 @@ test("R89 影子订阅随 dispose 释放，无泄漏句柄", async () => {
   } finally {
     await engine.dispose();
     assert.equal(host.subscriptions.size, 0, "dispose 释放所有影子订阅");
+    await tx.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R2（245-R88 联合审查 N-01/N-02/N-03/S-N01/S-N02）：真实 SDK payload、真乱序、提交后占位、dispose 收口。
+// ---------------------------------------------------------------------------
+
+const runtimeState = (engine: GoalEngine): any => (engine as any).runtimes.get("a");
+
+test("R89-R2 N-01a 真实 SDK {agentId,event}：marker true 即使处理时快照已 idle 仍严格判 REPLACED；错投 agentId 被忽略", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  try {
+    await beginGoal(host, engine);
+    assert.equal(host.subscribeAttempts.get("a"), 1, "目标建立即订阅公开 live stream");
+    await startTurn(host, engine, "A", { type: "user_message", text: "旧回合", messageId: "u-a" });
+    // 错投 envelope（raw.agentId 不属于本订阅）必须直接忽略，不能污染 A 的标记。
+    host.emitRawTo("a", { agentId: "other-agent", event: { type: "turn_canceled", provider: "antigravity", turnId: "A", nextTurnPending: true } });
+    assert.equal(runtimeState(engine).cancelMarkers.size, 0, "不同 agentId 的 envelope 被忽略");
+    // 真实 @getpaseo/client 0.22.4 index.js:389-392：handler 收到 message.payload = {agentId,event}，外层无 type。
+    host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A", reason: "Canceled by provider", nextTurnPending: true });
+    assert.equal(runtimeState(engine).cancelMarkers.get("A"), true, "真实 payload 形状写入 marker true");
+    host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+    await flush();
+    const g = host.goal();
+    assert.equal(g.obstruction, undefined, "真实 marker 压过迟到的 idle 快照");
+    assert.equal(g.lastTurn?.outcome, "canceled");
+    assert.equal(g.lastTurn?.interruptedByReplacement, true, "必判 REPLACED：只记 R，不写 user_stopped");
+    assert.equal(host.decision().state, "unknown");
+    assert.equal(managedSends(host).length, 0);
+  } finally { await engine.dispose(); await tx.dispose(); }
+});
+
+test("R89-R2 N-01b 真实 SDK {agentId,event}：nextTurnPending 缺省即 marker false，严格压过 running 回退→写 user_stopped", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  try {
+    await beginGoal(host, engine);
+    await startTurn(host, engine, "A", { type: "user_message", text: "用户真 Stop 的回合", messageId: "u-a" });
+    // 真 Stop：wire turn_canceled 不带 nextTurnPending（undefined→false），随后外部通知可能很快把 live 拉起。
+    host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A", reason: "Canceled by provider" });
+    assert.equal(runtimeState(engine).cancelMarkers.has("A"), true, "真实 payload 形状写入布尔 marker");
+    assert.equal(runtimeState(engine).cancelMarkers.get("A"), false, "nextTurnPending 缺省按 false");
+    // 外部通知短时唤起导致 canceled 钩子处理时 snapshot 已 running（且即便 pending=true），marker false 仍必须更高优先。
+    host.agent().status = "running"; host.agent().nextTurnPending = true;
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+    await flush();
+    const g = host.goal();
+    assert.equal(g.obstruction?.reason, "user_stopped", "marker false 压过 running/pending 回退，绝不误判替换");
+    assert.equal(g.lastTurn?.outcome, "canceled");
+    assert.equal(g.lastTurn?.interruptedByReplacement, undefined);
+    assert.equal(host.decision().state, "stopped");
+    assert.equal(host.decision().text, "已停 · 上一回合被中止（会话运行中，目标保持停止）");
+    assert.equal(managedSends(host).length, 0);
+  } finally { await engine.dispose(); await tx.dispose(); }
+});
+
+test("R89-R2 N-01c / S-N01 ready 拒绝与运行期 error 后：释放失效句柄，下次合法边界重新订阅并恢复真实标记", async () => {
+  // ready 拒绝：SDK/引擎的 ready.catch 收口，不能在句柄上永久卡死。
+  {
+    const host = new R89Host({ timelineSubscribe: "ready-reject-once" }); host.addAgent(); const { engine, tx } = makeEngine(host);
+    try {
+      await beginGoal(host, engine); await flush();
+      assert.equal(host.subscribeAttempts.get("a"), 1);
+      assert.equal(runtimeState(engine).timelineUnsub, null, "ready 拒绝后失效句柄清空");
+      assert.equal(host.subscriptions.get("a")?.size ?? 0, 0, "真实 ready 拒绝会 release 旧订阅");
+      // 下一次合法边界（下回合 before）必须重新订阅。
+      await startTurn(host, engine, "A", { type: "user_message", text: "ready 重订后的回合", messageId: "u-a" });
+      assert.equal(host.subscribeAttempts.get("a"), 2, "ready 拒绝后可重新订阅");
+      assert.equal(host.subscriptions.get("a")?.size ?? 0, 1);
+      host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A", nextTurnPending: true });
+      assert.equal(runtimeState(engine).cancelMarkers.get("A"), true, "重订后的真实 payload 生效");
+    } finally { await engine.dispose(); await tx.dispose(); }
+  }
+  // 运行期 error：SDK 先交付 {agentId,event:{type:"error"}} 再自动 release；SW 必须同步清 timelineUnsub，否则永不重订。
+  {
+    const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+    try {
+      await beginGoal(host, engine);
+      assert.equal(host.subscribeAttempts.get("a"), 1);
+      assert.ok(runtimeState(engine).timelineUnsub, "初始订阅在位");
+      host.emitSubscriptionError("a", "socket reset");
+      assert.equal(runtimeState(engine).timelineUnsub, null, "运行期 error 后清空已自动释放的句柄");
+      assert.equal(host.subscriptions.get("a")?.size ?? 0, 0);
+      await startTurn(host, engine, "A", { type: "user_message", text: "error 重订后的回合", messageId: "u-a" });
+      assert.equal(host.subscribeAttempts.get("a"), 2, "运行期 error 后下次合法边界重新订阅");
+      assert.equal(host.subscriptions.get("a")?.size ?? 0, 1);
+      host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A", nextTurnPending: true });
+      assert.equal(runtimeState(engine).cancelMarkers.get("A"), true, "重订后的 marker true 真实生效");
+      host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+      await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+      assert.equal(host.goal().obstruction, undefined);
+      assert.equal(host.goal().lastTurn?.interruptedByReplacement, true);
+    } finally { await engine.dispose(); await tx.dispose(); }
+  }
+});
+
+test("R89-R2 N-02a 真乱序旧 A 迟到（B 正打开）：marker true/false/无 marker 均丢弃，不写 user_stopped、不动 openTurnId=B", async () => {
+  for (const variant of ["marker-true", "marker-false", "no-marker"] as const) {
+    const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+    try {
+      await beginGoal(host, engine);
+      await startTurn(host, engine, "A", { type: "user_message", text: "旧回合 A", messageId: "u-a" });
+      await startTurn(host, engine, "B", { type: "tool_call", callId: "paseo-system:subagent:started" });
+      assert.equal(runtimeState(engine).openTurnId, "B");
+      if (variant === "marker-true") host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A", nextTurnPending: true });
+      if (variant === "marker-false") host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A" });
+      // A.after 首次迟到：B 已 before 正在打开；绝不能进入事务改写 B 的回合事实。
+      await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+      await flush();
+      const g = host.goal();
+      assert.equal(g.obstruction, undefined, `${variant}: 迟到旧 A 不写 user_stopped`);
+      assert.equal(g.lastTurn, undefined, `${variant}: B 正打开，lastTurn 保持空`);
+      assert.equal(runtimeState(engine).openTurnId, "B", `${variant}: 不清理 B 的 openTurnId`);
+      assert.equal(runtimeState(engine).finishedTurnIds.has("A"), true, `${variant}: 明确陈旧记入 finished 幂等`);
+      assert.equal(managedSends(host).length, 0);
+      assert.deepEqual(host.withdrawCalls, []);
+      assert.equal(host.decision().state, "running");
+    } finally { await engine.dispose(); await tx.dispose(); }
+  }
+});
+
+test("R89-R2 N-02b 真乱序旧 A 迟到（B 已 before+completed 且已触发续跑意图）：marker true/false/无 marker 均丢弃，B 事实与意图原样", async () => {
+  for (const variant of ["marker-true", "marker-false", "no-marker"] as const) {
+    const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+    try {
+      await beginGoal(host, engine);
+      await startTurn(host, engine, "A", { type: "user_message", text: "旧回合 A", messageId: "u-a" });
+      await startTurn(host, engine, "B", { type: "user_message", text: "外部目标更新通知", messageId: `session-workbench:goal-update:a:r2-${variant}`, clientMessageId: `session-workbench:goal-update:a:r2-${variant}` });
+      await finishTurn(host, engine, "B", { kind: "completed" });
+      const beforeLate = structuredClone(host.goal());
+      assert.equal(beforeLate.lastTurn?.turnId, "B");
+      assert.equal(beforeLate.lastTurn?.outcome, "completed");
+      assert.ok(beforeLate.continuationIntent?.messageId, `${variant}: B 已完成并落盘续跑意图`);
+      assert.ok(beforeLate.continuationIntent?.sentAt !== undefined, "续跑已被宿主受理");
+      assert.equal(runtimeState(engine).openTurnId, null, "B 提交后 open 正常清空");
+      assert.equal(managedSends(host).length, 1);
+      if (variant === "marker-true") host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A", nextTurnPending: true });
+      if (variant === "marker-false") host.emitWire("a", { type: "turn_canceled", provider: "antigravity", turnId: "A" });
+      // B 已 before 且已 completed，openTurnId 回到 null；旧 A.after 此时才首次到达，仍必须被单调回合序拒收。
+      await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+      await flush();
+      const g = host.goal();
+      assert.deepEqual(g.lastTurn, beforeLate.lastTurn, `${variant}: 绝不覆写 B completed`);
+      assert.deepEqual(g.continuationIntent, beforeLate.continuationIntent, `${variant}: 绝不吞掉已触发的续跑意图`);
+      assert.equal(g.awaitingAutoTurn, beforeLate.awaitingAutoTurn);
+      assert.equal(g.continuationCount, beforeLate.continuationCount);
+      assert.equal(g.obstruction, undefined);
+      assert.equal(runtimeState(engine).openTurnId, null, `${variant}: 迟到 A 不移动当前 open 状态`);
+      assert.equal(runtimeState(engine).finishedTurnIds.has("A"), true);
+      assert.equal(managedSends(host).length, 1, `${variant}: 不重复发送`);
+      assert.equal(host.clock.pending(), 1, `${variant}: 仅保留 B 的原确认窗 timer`);
+    } finally { await engine.dispose(); await tx.dispose(); }
+  }
+});
+
+test("R89-R2 N-02c 冷启动/重启无内存序：持久 lastTurn=B 且 timeline 中 B 严格晚于首次迟到的 A → 事务内拒收旧 A 不写盘", async () => {
+  const host = new R89Host(); host.addAgent(); const first = makeEngine(host);
+  let beforeLate: GoalDoc;
+  try {
+    await beginGoal(host, first.engine);
+    await startTurn(host, first.engine, "A", { type: "user_message", text: "旧回合 A", messageId: "u-a" });
+    await startTurn(host, first.engine, "B", { type: "user_message", text: "外部目标更新通知", messageId: "session-workbench:goal-update:a:r2-cold", clientMessageId: "session-workbench:goal-update:a:r2-cold" });
+    await finishTurn(host, first.engine, "B", { kind: "completed" });
+    beforeLate = structuredClone(host.goal());
+    assert.equal(beforeLate.lastTurn?.turnId, "B");
+    assert.ok(beforeLate.continuationIntent?.messageId);
+    assert.equal(managedSends(host).length, 1);
+  } finally { await first.engine.dispose(); await first.tx.dispose(); }
+  // 新实例：无 seenTurnSeq/latestOpened/latestCommitted/finished 内存；首个送达的是旧 A 的 canceled。
+  // 事务内用有序整轮 [A..., B...] 比较：持久 lastTurn=B 严格晚于 A，即使 A 完全不在本次过滤后的 entries 中也必须拒收。
+  const second = makeEngine(host);
+  try {
+    const rt = runtimeState(second.engine);
+    assert.equal(rt, undefined, "冷启动尚无该会话内存事实");
+    const entry = second.engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: CANCELED });
+    await entry; await flush();
+    const g = host.goal();
+    assert.deepEqual(g.lastTurn, beforeLate.lastTurn, "事务内按 timeline 顺序判 A 早于持久 lastTurn=B，直接陈旧返回且不写文档");
+    assert.deepEqual(g.continuationIntent, beforeLate.continuationIntent, "持久续跑意图不被旧事件清空");
+    assert.equal(g.obstruction, undefined);
+    assert.equal(g.updatedAt, beforeLate.updatedAt, "陈旧返回零 metadata 写入");
+    assert.equal(runtimeState(second.engine).finishedTurnIds.has("A"), true, "冷启动明确判陈旧后可记 finished");
+    assert.equal(managedSends(host).length, 1);
+  } finally { await second.engine.dispose(); await second.tx.dispose(); }
+});
+
+test("R89-R2 N-03a 首次 completed 的 timeline 瞬时异常：不提前占 finished/不丢 openTurnId，故障恢复后同 turnId 重投正常落盘并续跑一次", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  try {
+    await beginGoal(host, engine);
+    await startTurn(host, engine, "A", { type: "user_message", text: "瞬时故障也要恢复", messageId: "u-a" });
+    const rt = runtimeState(engine);
+    host.failNextRefetch("a", 1);
+    host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+    host.append("a", [{ turnId: "A", seqStart: host.nextSeq("a"), item: { type: "assistant_message", text: "正常完成正文" } }]);
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: { kind: "completed" } });
+    await flush();
+    assert.equal(host.goal().lastTurn, undefined, "首次瞬时异常未写任何回合事实");
+    assert.equal(rt.finishedTurnIds.has("A"), false, "失败绝不提前占 finishedTurnIds");
+    assert.equal(rt.openTurnId, "A", "失败不清 openTurnId");
+    assert.equal(managedSends(host).length, 0);
+    assert.ok(host.logs.some(line => line.includes("回合后处理") && line.includes("timeline refetch transient unavailable")));
+    // 故障恢复后宿主/重试同 turnId 重投权威终局。
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: { kind: "completed" } });
+    await flush();
+    const g = host.goal();
+    assert.equal(g.lastTurn?.turnId, "A");
+    assert.equal(g.lastTurn?.outcome, "completed");
+    assert.equal(g.obstruction, undefined);
+    assert.equal(rt.finishedTurnIds.has("A"), true, "成功提交后才记 finished");
+    assert.equal(rt.openTurnId, null, "成功提交后才清 openTurnId");
+    assert.equal(managedSends(host).length, 1, "恢复后正常续跑恰一次");
+    assert.equal(g.continuationCount, 1);
+  } finally { await engine.dispose(); await tx.dispose(); }
+});
+
+test("R89-R2 N-03b recovered 被 R57-F1 硬闸早退：不占 finished，随后同 turnId 实时权威仍按原语义落盘", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  try {
+    await beginGoal(host, engine);
+    // 先用真 Stop 形成持久 user_stopped 锁存。
+    await startTurn(host, engine, "S", { type: "user_message", text: "真 Stop 回合", messageId: "u-s" });
+    host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+    host.append("a", [{ turnId: "S", seqStart: host.nextSeq("a"), item: { type: "assistant_message", text: "已中止" } }]);
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "S", outcome: CANCELED });
+    await flush();
+    assert.equal(host.goal().obstruction?.reason, "user_stopped");
+    // 插件离线期间外部回合 T 的证据（非真实用户入站）。
+    host.append("a", [
+      { turnId: "T", seqStart: host.nextSeq("a"), item: { type: "user_message", text: "外部目标更新通知", messageId: "session-workbench:goal-update:a:r2-recovered", clientMessageId: "session-workbench:goal-update:a:r2-recovered" } },
+      { turnId: "T", seqStart: host.nextSeq("a") + 1, item: { type: "assistant_message", text: "离线补判的失败证据" } },
+    ]);
+    const rt = runtimeState(engine);
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "T", outcome: { kind: "failed", error: { message: "provider 500" } }, recovered: true });
+    await flush();
+    assert.equal(rt.finishedTurnIds.has("T"), false, "recovered 被持久锁存硬闸拒绝时绝不占 finishedTurnIds");
+    assert.equal(host.goal().obstruction?.reason, "user_stopped", "R57-F1 硬闸保持");
+    assert.equal(host.goal().lastTurn?.turnId, "S", "被拒 recovered 零写入");
+    // 同一 turnId 的实时权威 hook（非 recovered）仍必须按原语义处理：可记 completed 回合事实，但 externalPlugin 仍不清 user_stopped。
+    await engine.onTurnAfter({ agent: hookAgent, turnId: "T", outcome: { kind: "completed" } });
+    await flush();
+    const g = host.goal();
+    assert.equal(g.lastTurn?.turnId, "T", "实时权威不被早退 recovered 永久封杀");
+    assert.equal(g.lastTurn?.outcome, "completed");
+    assert.equal(g.lastTurn?.recovered, undefined);
+    assert.equal(g.obstruction?.reason, "user_stopped", "外部 completed 仍绝不清锁存");
+    assert.equal(rt.finishedTurnIds.has("T"), true, "实时权威成功提交后才占位");
+    assert.equal(managedSends(host).length, 0);
+    assert.equal(host.decision().state, "stopped");
+  } finally { await engine.dispose(); await tx.dispose(); }
+});
+
+test("R89-R2 S-N02 dispose 等待进行中的 lifecycle lane：tx.write 前收口，关闭后绝不写 metadata/发送/清理其它会话", async () => {
+  const host = new R89Host(); host.addAgent(); const { engine, tx } = makeEngine(host);
+  let releaseGate!: () => void;
+  const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+  let enteredResolve!: () => void;
+  const entered = new Promise<void>(resolve => { enteredResolve = resolve; });
+  let pendingAfter: Promise<void> | null = null;
+  let pendingDispose: Promise<void> | null = null;
+  try {
+    await beginGoal(host, engine);
+    await startTurn(host, engine, "A", { type: "user_message", text: "dispose 时仍在途的回合", messageId: "u-a" });
+    const rt = runtimeState(engine);
+    host.onRefetch = async agentId => {
+      if (agentId !== "a") return;
+      enteredResolve();
+      await gate;
+    };
+    host.agent().status = "idle"; host.agent().nextTurnPending = undefined;
+    host.append("a", [{ turnId: "A", seqStart: host.nextSeq("a"), item: { type: "assistant_message", text: "不再落盘的完成" } }]);
+    pendingAfter = engine.onTurnAfter({ agent: hookAgent, turnId: "A", outcome: { kind: "completed" } });
+    await entered;
+    assert.ok(pendingAfter, "onTurnAfter 已进入 lane 并阻塞在观察读取");
+    let disposed = false;
+    pendingDispose = engine.dispose().then(() => { disposed = true; });
+    await flush(6);
+    assert.equal(disposed, false, "dispose 必须等待已进入的 lifecycleLanes 全部 settle");
+    assert.equal(host.goal().lastTurn, undefined, "等待期间尚未写盘");
+    releaseGate();
+    await Promise.all([pendingAfter, pendingDispose]);
+    assert.equal(disposed, true);
+    const g = host.goal();
+    assert.equal(g.lastTurn, undefined, "dispose 后 even gate 放行也不得写 metadata");
+    assert.equal(g.continuationIntent, undefined);
+    assert.equal(rt.finishedTurnIds.has("A"), false, "被 dispose 收口的未提交工作不占 finished");
+    assert.equal(managedSends(host).length, 0, "dispose 后不发送续跑");
+    assert.equal(host.subscriptions.size, 0);
+  } finally {
+    releaseGate();
+    await Promise.allSettled([pendingAfter, pendingDispose]);
     await tx.dispose();
   }
 });
