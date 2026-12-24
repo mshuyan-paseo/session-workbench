@@ -1186,7 +1186,7 @@
   2. `ChoiceService`/`ChoiceStore`/真实 `MetadataTransactionManager`：慢 send 挂起期间同 agent 目标 + 需求写入在 send 释放前完成；在途重复提交只发送一次且首写获胜；挂死 send 有界超时返回 `send_failed` 保留 submission，重试同 messageId 恢复，迟到 reject 零未处理拒绝；跨会话同 `c-1` 首次失败各自告警且邮箱/凭据脱敏；300 个不同键后节流表稳定 256 并淘汰最旧键；22 张含 5 张过期未提交+17 张活跃卡创建新卡后淘汰 3 张最旧过期卡、活跃卡全保留；全活跃超限时绝不淘汰活跃卡。
   3. 远端探针：真实 `evaluateRemoteWait` 在 `hosts.client` 超过 3s 未返回时 fail-closed `childrenUnknown`，迟到 resolve 后 `dispose` 恰好 1 次、不再查询；快速路径用完即释放 1 次。
   4. 真实浏览器：`choices-r50-browser.mjs` 新增 S-02 桌面 1280 回归——省略 `submitsSelections` 的缺省主动作勾选后提交携带所选；缺省次要动作（暂不决定）多选零勾选与文本空回答均可提交并关闭面板（旧代码红→修后 15/15）。
-  5. 收口：`sync-gates --check --repos session-workbench,paseo-island-reporter` PASS；`guardMainSession` 源码无 `agents.get` 分支；共享 SDK logger 与本地邮箱兜底断言通过。
+  5. 收口：`sync-gates --check --repos session-workbench,paseo-island-reporter` PASS；`guardMainSession` 源码无 `agents.get` 分支；共享 SDK logger 与 213-M 共享母版统一邮箱遮罩断言通过（派单 215-B 已移除 207-A 本地残余邮箱正则兜底，`sanitizeText`/`sanitizeError`/`formatDisplayError` 与 wake-bootstrap 自定义 sink 全部只经唯一共享母版）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/goal/r57-r50-cross.test.ts` :: `S-01 红绿基线`
@@ -1210,6 +1210,10 @@
   - `tests/shared/audit-r207a-email-logger.test.ts` :: `R207A 邮箱横扫`
   - `tests/shared/audit-r207a-email-logger.test.ts` :: `R207A SDK logger`
   - `tests/shared/audit-r207a-email-logger.test.ts` :: `R207A 自建 lean client`
+  - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: shared master masks sentence-final and Markdown-wrapped addresses while preserving punctuation`
+  - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: sanitizeText/sanitizeError/formatDisplayError mask alice@example.com. forms through the sole shared master`
+  - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: non-email @2x asset names and prerelease package versions are not mis-masked`
+  - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: 0–220 char prefix scan keeps the 200-char cap and never leaks alice@example.com. fragments`
   - `tests/shared/host-install-manifest.test.ts` :: `派单154-B R53 宿主安装契约`
 
 

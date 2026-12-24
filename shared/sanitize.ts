@@ -2,7 +2,7 @@
  * 全插件唯一日志/错误/显示脱敏限长入口（零 Node/RN 副作用，服务端与客户端共用）。
  *
  * 派单 145 起，路径/凭据/邮箱的识别规则全部委托共享母版 `shared/private-text-redaction.ts`
- * （由 scripts/sync-gates.mjs 按字节同步）；本文件不再自带任何路径或凭据正则，只保留本仓特例：
+ * （由 scripts/sync-gates.mjs 按字节同步）；本文件不再自带任何路径、凭据或邮箱正则，只保留本仓特例：
  *   - sanitizeText / sanitizeError：服务端日志、抛错正文、RPC payload、agent 工具结果与降级公告。
  *     路径与主目录类整段遮为 `[路径已隐藏]`、凭据遮为 `[REDACTED]`、邮箱遮为 `[邮箱已隐藏]`；
  *     控制字符与换行折叠为空格，先脱敏后限长 200 字符（`…` 计入上限）。
@@ -22,19 +22,8 @@ const EMAIL_PLACEHOLDER = "[邮箱已隐藏]";
 const CREDENTIAL_PLACEHOLDER = "[REDACTED]";
 const TRUNCATION_MARKER = "…";
 
-/**
- * 派单 207-A 邮箱横扫兜底：共享母版的线性邮箱遮罩要求域名以字母 TLD 结尾，遇到紧跟句末标点
- * （如 `alice@example.com.`）会整段漏出。这里对共享模块输出再做一次幂等残余邮箱遮罩，
- * 保证所有日志/错误/显示出口的普通邮箱（含句末句号、逗号、括号等）都被完整遮蔽。
- */
-const RESIDUAL_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
-export function redactResidualEmails(text: string): string {
-  if (!text.includes("@")) return text;
-  return text.replace(RESIDUAL_EMAIL_RE, EMAIL_PLACEHOLDER);
-}
-
 function redactExitText(text: string): string {
-  const redacted = redactPrivateText(text, {
+  return redactPrivateText(text, {
     mode: "all",
     placeholder: PATH_PLACEHOLDER,
     homePlaceholder: PATH_PLACEHOLDER,
@@ -42,7 +31,6 @@ function redactExitText(text: string): string {
     emailPlaceholder: EMAIL_PLACEHOLDER,
     credentialPlaceholder: CREDENTIAL_PLACEHOLDER,
   });
-  return redactResidualEmails(redacted);
 }
 
 /** 日志/错误正文出口：先脱敏（共享模块）→ 折叠控制字符 → 限长 200；输入可为任意值（Error 取 message）。 */

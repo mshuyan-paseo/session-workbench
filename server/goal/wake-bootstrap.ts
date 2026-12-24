@@ -1,5 +1,5 @@
 import { createLeanHostClient } from "@getpaseo/client/node/lean";
-import { redactResidualEmails, sanitizeText } from "../../shared/sanitize.ts";
+import { sanitizeText } from "../../shared/sanitize.ts";
 import {
   assertResolutionReady,
   createSanitizedSdkLogger,
@@ -131,16 +131,8 @@ export function createLocalGoalWake(options: LocalWakeOptions = {}): (signal: Ab
     const endpoint = resolution.fallbackListen as string;
     if (signal.aborted) throw new Error("goal wake aborted");
     const factory = options.createClient ?? createLeanHostClient;
-    // 共享母版 logger 已脱敏/限长/限流；sink 再叠加本地残余邮箱兜底（覆盖句末标点紧邻邮箱的普通文本）。
-    const logger = createSanitizedSdkLogger({
-      sink: (line, level) => {
-        const safe = redactResidualEmails(line);
-        if (level === "error") console.error(safe);
-        else if (level === "warn") console.warn(safe);
-        else if (level === "info") console.info(safe);
-        else console.debug(safe);
-      },
-    });
+    // 共享母版 logger 已在限长前统一脱敏（含句末标点邮箱）并按级别分派 console；本仓不再叠加局部兜底。
+    const logger = createSanitizedSdkLogger();
     const client = factory(endpoint, {
       clientId: `${options.clientId ?? "session-workbench-goal-wake"}-${process.pid}-${++seq}`,
       clientType: "cli",

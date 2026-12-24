@@ -30,7 +30,10 @@ function longPrefix(input: string): string {
   const off = pathOffset(input);
   const len = off >= 0 ? Math.max(0, CAP - 6 - off) : CAP;
   // Always separate filler prose from the sample so CLI-style `--flag value` tokens stay token-aligned.
-  return "x".repeat(len) + " ";
+  // Dispatch 215-B: the 213-M vectors assert that email/non-email samples never fall through to the
+  // credential placeholder; filler itself must therefore be ordinary prose (no >=32-char run) so
+  // only the sample decides whether `[REDACTED]` may appear.
+  return "pad ".repeat(Math.ceil(len / 4)).slice(0, len) + " ";
 }
 
 assert.ok(Array.isArray(vectors) && vectors.length >= 237, `shared vectors fixture too short: ${vectors?.length}`);
