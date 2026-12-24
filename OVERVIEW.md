@@ -115,7 +115,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.5.3（2026-12-24）
 
 - **派单 207-A 阶段二集中根治（A 组，版本号保持 `0.5.2`，仅推 `dev`，不碰 `main`/tag/发版/装机）**：
   - **R78（用户新需求「pc上的目标面板要按照移动端风格做」「悬停不必展示这个面板」）**：`index.client.tsx` 与 `client/goal/goal-view.ts` 新增 `goalPillTitle(runtime)`，真实 `ComposerPill.title` 只输出极简短标题「会话目标 · <短状态>」（如 `会话目标 · 运行中` / `会话目标 · 等待你确认` / `会话目标 · 等待重试`，≤24 字），绝不再把整篇 `goal.text`/Markdown/原因/日期/次数拼进 `title`，根治 PC 悬停目标胶囊时宿主把长 Markdown 原文渲染成盖满半屏暗灰 tooltip；`goalPillAccessibilityLabel` 仅保留为纯完整摘要辅助函数，绝不喂给宿主 `title`。桌面 `GoalPanel` 对齐移动端清爽卡片：宽 `432px`（420–440 内，web 受 `maxWidth:"72vw"` 约束，560px 视口实测收至 403.2px）、水平 12 / 底部 8 / gap 8 留白、状态与按钮字号 `≥13`、按钮 `minHeight:36`/竖向留白 8，与 390px 移动端令牌一致；顶部固定状态与「暂停/继续」「清除」操作栏 + 1px 分隔线、中间官方 `<Markdown>` 独立滚动正文、底部元信息行；双态测高契约（有 goal `flex:1`；`!goal` `flexShrink:1` 绝不 `flex:1`；ScrollView 不设 `flexGrow`、`contentContainerStyle` 仅 `paddingBottom:4`）零回归。真实无头浏览器 1280 浅/深色 + 390px 截图与属性对比证据见 `artifacts/self-check-204/fix-207a/screenshots/`（不入 Git）。
