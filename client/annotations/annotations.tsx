@@ -10,6 +10,14 @@ import { fontSizeOf } from './theme.ts';
 import { tagComposerPane } from './web.ts';
 import { formatDisplayError } from '../../shared/sanitize.ts';
 
+/**
+ * R81（派单 223）：批注胶囊排在待确认之后、全轨第二注册位。无草稿时不渲染胶囊，
+ * 但根 View 仍须挂载以承载 paneRef/编辑器容器并供 tagComposerPane 打标；用 position:'absolute'
+ * 让它脱离横向轨道排版，不占宽度、不参与 gap，避免多占一个胶囊间距或形成前置空隙。
+ * 有草稿时根 View 不带该样式，恢复常规流式布局，胶囊几何完全由宿主 ComposerPill 决定。
+ */
+const DETACHED_EMPTY_PANE_STYLE = { position: 'absolute' as const };
+
 function useSessionRevision(session: AnnotationSession): number {
   return useSyncExternalStore(session.subscribe, () => session.revision);
 }
@@ -71,7 +79,7 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [props.host.id, props.workspaceId, props.agentId, runtime.instanceId]);
     const drafts = session.store.drafts(scope);
-    return <View ref={paneRef} collapsable={false}>
+    return <View ref={paneRef} collapsable={false} style={drafts.length > 0 ? undefined : DETACHED_EMPTY_PANE_STYLE}>
       {drafts.length > 0 && <ComposerPill icon="MessageSquareText" label={`批注 · ${drafts.length}`} title="聊天批注" onPress={() => props.openPopover(Manager)} />}
       <EditorModal runtime={runtime} session={session} theme={props.theme} />
     </View>;

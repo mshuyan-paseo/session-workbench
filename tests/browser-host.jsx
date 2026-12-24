@@ -675,8 +675,11 @@ export function PillHost({ agentId, hostId = 's1' }) {
 // R57 pending：用真实注册的 session-goal 胶囊组件渲染各状态的汇总画廊（仅浏览器证据用，不参与生产入口）。
 export function GoalPillGallery() {
   useFixtureRevision();
-  const goalItem = registrationFor('s1').pillItems.find(item => item.id === 'session-goal');
-  const GoalPill = goalItem?.Component;
+  // R81（派单 223）：逻辑上的「会话目标」胶囊由同一工厂注册到两个位置——停下位 session-goal-attention
+  // 与末位 session-goal，任一状态恰好一个渲染。汇总画廊与真实宿主一样同时挂载两槽，观察真实投影。
+  const goalItems = ['session-goal-attention', 'session-goal']
+    .map(id => registrationFor('s1').pillItems.find(item => item.id === id))
+    .filter(Boolean);
   const rows = controls.goalGalleryRows ?? [];
   return <div data-testid="goal-pill-gallery" style={{ position: 'fixed', inset: 0, zIndex: 1000, overflowY: 'auto', background: '#f5f5f6', color: '#252529', font: '14px system-ui', padding: '24px 16px 32px', boxSizing: 'border-box' }}>
     <div style={{ maxWidth: 760, margin: '0 auto' }}>
@@ -684,7 +687,7 @@ export function GoalPillGallery() {
       <p style={{ margin: '0 0 16px', color: '#666' }}>真实 goal-view 派生 / 真实 ComposerPill 替身：只显示完整短状态或本地时间+续跑，摘要/原因/次数仅在面板与无障碍标签。</p>
       {rows.map(row => <div key={row.key} data-goal-gallery-row={row.key} style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 42, padding: '6px 10px', marginBottom: 6, background: 'white', borderRadius: 10, border: '1px solid #e4e4e8' }}>
         <span style={{ width: 150, flexShrink: 0, color: '#555' }}>{row.caption}</span>
-        <span data-goal-gallery-pill="true">{GoalPill ? <GoalPill agentId={row.agentId} openPopover={() => {}} /> : null}</span>
+        <span data-goal-gallery-pill="true">{goalItems.map(item => <item.Component key={item.id} agentId={row.agentId} openPopover={() => {}} />)}</span>
       </div>)}
     </div>
   </div>;

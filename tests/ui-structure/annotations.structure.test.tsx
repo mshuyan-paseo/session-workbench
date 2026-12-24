@@ -295,6 +295,29 @@ test("批注结构卫生：胶囊/弹层/弹窗 × wide/compact 全状态按钮�
   }
 });
 
+test("R81 批注结构: 无草稿时仍保留根 View（pane Ref 与编辑器容器宿主）但脱离排版（position absolute），有草稿时恢复常规流式布局", async () => {
+  const empty = await renderPill();
+  const emptyTree = empty.toJSON() as any;
+  // 空草稿仍有一个根 View 承载 paneRef 与 EditorModal；仅用 position:'absolute' 让它不参与轨道排版。
+  expect(emptyTree.type).toBe("View");
+  expect(emptyTree.props.collapsable).toBe(false);
+  expect(emptyTree.props.style).toMatchObject({ position: "absolute" });
+  expect(empty.root.findAll((n: any) => n.type === "View")).toHaveLength(1);
+  expect(empty.root.findAll((n: any) => n.type === "ComposerPill")).toHaveLength(0);
+  assertCleanStructure(empty.toJSON());
+  await unmountStructure(empty);
+
+  await storage.apply({ op: "add", scope, anchor, question: "有草稿时回到常规布局" });
+  const filled = await renderPill();
+  const filledTree = filled.toJSON() as any;
+  expect(filledTree.type).toBe("View");
+  expect(filledTree.props.style?.position).not.toBe("absolute");
+  expect(filled.root.findAll((n: any) => n.type === "ComposerPill")).toHaveLength(1);
+  expect(filled.root.findAll((n: any) => n.type === "ComposerPill")[0]!.props.label).toBe("批注 · 1");
+  assertCleanStructure(filled.toJSON());
+  await unmountStructure(filled);
+});
+
 test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销全部注册", async () => {
   const registered: string[] = [];
   const released: string[] = [];
@@ -317,9 +340,10 @@ test("统一入口注册：contribute 注册 annotations 胶囊，cleanup 注销
   expect(registered).toContain("source:chat-annotations");
   expect(registered).toContain("screen:manual-annotation".replace("manual-annotation", "session-goal-edit"));
   expect(registered).toContain("slash:goal");
-  // 派单 221（R80）：宿主按注册顺序渲染胶囊——重要胶囊在前：待确认 → 目标 → 需求 → 批注（空 View 殿后）。
-  const pillIds = ["choices-pending", "session-goal", "requirement-checklist", "annotations"];
+  // 派单 223（R81）：宿主按注册顺序渲染胶囊——待确认 → 批注 → 目标（停下位）→ 需求 → 目标（末位）。
+  // 无草稿时批注的空 View 必须脱离排版，否则排在前面会多占一个胶囊间距。
+  const pillIds = ["choices-pending", "annotations", "session-goal-attention", "requirement-checklist", "session-goal"];
   expect(registered.filter(id => pillIds.includes(id))).toEqual(pillIds);
   await cleanup();
-  expect(released).toEqual(["choices-pending", "session-goal", "requirement-checklist", "annotations", "slash:goal"]);
+  expect(released).toEqual(["choices-pending", "annotations", "session-goal-attention", "requirement-checklist", "session-goal", "slash:goal"]);
 });

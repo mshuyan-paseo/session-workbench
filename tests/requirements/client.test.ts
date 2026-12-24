@@ -188,10 +188,12 @@ describe("胶囊注册与清理", () => {
     const cleanup = contribute(client as any);
     // 3 合 1 统一入口：三个原有胶囊 + R50「待确认 · N」胶囊 + 批注附件源/动作/快捷键 + 目标屏幕与 Command Center
     // + /goal 客户端斜杠命令接管（派单 67）+ R48 多选卡片时间线 renderer/transformer。
-    // 派单 221（R80）：宿主按注册顺序渲染胶囊，改为 待确认 → 目标 → 需求 → 批注（重要胶囊在前）。
+    // 派单 223（R81）：宿主按注册顺序渲染胶囊——待确认 → 批注 → 目标（停下位）→ 需求 → 目标（末位）。
+    // 正常态目标只在末位渲染；目标不会自己继续时只在停下位渲染（同一工厂、两个注册位置，任一时刻至多一枚）。
     expect(calls).toEqual([
       "addAttachmentSource",
-      "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
+      // R81（派单 223）：待确认 + 批注 + 目标停下位 + 需求 + 目标末位，共五个胶囊注册。
+      "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
       "addScreen", "addCommandCenterItem",
       "addSlashCommand",
       "addTimelineRenderer", "addTimelineTransformer",
@@ -200,7 +202,8 @@ describe("胶囊注册与清理", () => {
     const contribution = pills.find(pill => pill.id === "requirement-checklist");
     expect(contribution).toMatchObject({ id: "requirement-checklist", title: "需求清单" });
     expect(typeof contribution.Component).toBe("function");
-    expect(pills.map(pill => pill.id)).toEqual(["choices-pending", "session-goal", "requirement-checklist", "annotations"]);
+    expect(pills.map(pill => pill.id)).toEqual(["choices-pending", "annotations", "session-goal-attention", "requirement-checklist", "session-goal"]);
+    expect(pills.filter(pill => pill.id.startsWith("session-goal")).map(pill => pill.title)).toEqual(["会话目标", "会话目标"]);
     await cleanup();
     expect(released).toEqual(calls);
   });

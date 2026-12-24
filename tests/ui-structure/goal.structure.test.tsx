@@ -10,7 +10,7 @@
  * GoalEditor / useGoalEditorState（含 SW-1 baseText 防丢草稿）完整保留零回归。
  */
 import { act } from "react-test-renderer";
-import { createElement as h } from "react";
+import { createElement as h, Fragment } from "react";
 import { Platform } from "react-native";
 import { beforeEach, expect, test, vi } from "vitest";
 
@@ -73,10 +73,10 @@ function textsOf(node: JsonNode | Array<JsonNode | string> | string | null, out:
 }
 
 function pillComponent(id: string): any {
-  let Component: any;
+  const components: Record<string, any> = {};
   const subscribeHandle = Object.assign(() => {}, { ready: Promise.resolve() });
   const client = {
-    addComposerPillItem: (def: any) => { if (def.id === id) Component = def.Component; return () => {}; },
+    addComposerPillItem: (def: any) => { components[def.id] = def.Component; return () => {}; },
     addAttachmentSource: () => () => {},
     addScreen: () => () => {},
     addCommandCenterItem: () => () => {},
@@ -91,7 +91,15 @@ function pillComponent(id: string): any {
     composers: () => [],
   } as any;
   contribute(client);
-  return Component;
+  // 派单 223（R81）：目标胶囊改由同一工厂注册到停下位（session-goal-attention）与末位（session-goal），
+  // 任一状态恰好一个位置渲染。旧用例以逻辑胶囊「会话目标」取组件：两槽一起挂载即真实宿主形状。
+  if (id === "session-goal") {
+    const slots = ["session-goal-attention", "session-goal"].map(key => components[key]).filter(Boolean);
+    return function GoalPillAnySlot(props: any) {
+      return h(Fragment, null, ...slots.map((Component, index) => h(Component, { ...props, key: index })));
+    };
+  }
+  return components[id];
 }
 
 const pillProps = (patch: any = {}) => ({

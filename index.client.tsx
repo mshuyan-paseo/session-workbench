@@ -15,7 +15,7 @@ import { startWebAnnotations } from './client/annotations/web.ts';
 import { RequirementPanel } from './client/requirements/requirement-panel';
 import { requirementPill, useRequirementView } from './client/requirements/requirement-view';
 import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
-import { goalPillLabel, goalPillTitle, useGoalRuntime, useGoalView } from './client/goal/goal-view';
+import { goalPillLabel, goalPillSlot, goalPillTitle, useGoalRuntime, useGoalView, type GoalPillSlot } from './client/goal/goal-view';
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
 import { registerChoicePill } from './client/choices/pending-choices.tsx';
@@ -29,12 +29,17 @@ function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) 
     onPress={() => openPopover(props => <RequirementPanel {...props} seed={view} />)} />;
 }
 
-/** 会话目标胶囊工厂：严格绑定当前 agentId，执行状态经共用 deriveGoalRuntime 派生。 */
-function createGoalPillItem(store: GoalLiveStore) {
+/**
+ * 会话目标胶囊工厂（R81，派单 223）：严格绑定当前 agentId，执行状态经共用 deriveGoalRuntime 派生。
+ * 同一工厂注册两个位置——前位 attention（批注之后、需求之前）与后位 rest（末位）；
+ * 位置只由穷举纯函数 goalPillSlot(runtime) 判定，任一时刻恰好一个位置渲染，另一个返回 null。
+ */
+function createGoalPillItem(store: GoalLiveStore, slot: Exclude<GoalPillSlot, 'none'>) {
   return function GoalPill({ agentId, openPopover }: PluginComposerPillItemProps) {
     const goal = useGoalView(agentId);
     const runtime = useGoalRuntime(agentId, store);
     if (!goalVisible(goal)) return null;
+    if (goalPillSlot(runtime) !== slot) return null;
     const now = Date.now();
     // R78：可见 label 只显示短状态；title 是真实 ComposerPill 的 accessibilityLabel+悬停 tooltip，
     // 只传极简短标题「会话目标 · 短状态」，绝不把整篇目标/Markdown 原文交给宿主渲染成半屏 tooltip。
@@ -93,13 +98,17 @@ export default function contribute(client: PluginClientContext) {
       searchPlaceholder: '批注从聊天选区创建',
       search: annotationSearchRpc,
     }),
-    // R80（派单 221）：宿主按注册顺序从左到右渲染插件胶囊，重要胶囊在前：
-    // 待确认 → 目标 → 需求 → 批注。批注组件无草稿时仍挂一个空 View（含编辑器容器），
-    // 放最后可避免它排在前面时把更重要的胶囊挤到右侧/额外占位；其 DOM 标记由自身 pane Ref 驱动，不依赖注册顺序。
+    // R81（派单 223，取代 R80 顺序）：宿主按注册顺序从左到右渲染插件胶囊；宿主自带的后台任务/心跳/父会话/任务列表/子会话
+    // 已固定在插件之前，插件只需按「是否要用户操作、是否常看」排自己的胶囊：
+    // 待确认 → 批注 → 目标（停下位 session-goal-attention）→ 需求 → 目标（末位 session-goal）。
+    // 目标平时（自己会继续）只出现在末位；blocked/stopped/conversing/paused/waiting_user 时只出现在批注之后、需求之前。
+    // 批注排在第二位：无草稿时其根 View 用 position:'absolute' 脱离排版（仍承载 paneRef/编辑器容器并供 tagComposerPane 打标），
+    // 不额外占间距；有草稿时恢复常规流式布局。两处目标注册由同一 createGoalPillItem 工厂生成。
     registerChoicePill(client),
-    client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: createGoalPillItem(goalStore) }),
-    client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
     client.addComposerPillItem({ id: 'annotations', title: '聊天批注', Component: createAnnotationPillItem(runtime) }),
+    client.addComposerPillItem({ id: 'session-goal-attention', title: '会话目标', Component: createGoalPillItem(goalStore, 'attention') }),
+    client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),
+    client.addComposerPillItem({ id: 'session-goal', title: '会话目标', Component: createGoalPillItem(goalStore, 'rest') }),
     client.addScreen({ id: 'session-goal-edit', title: '设置会话目标', Component: GoalEditScreen }),
     // /goal 已由客户端斜杠命令统一接管（派单 67，发送前拦截、单一权威）；
     // Command Center 为辅助快捷入口，适用于所有 Provider。
@@ -146,7 +155,7 @@ export default function contribute(client: PluginClientContext) {
   // R48 多选卡片时间线渲染器与 transformer（桌面/移动共用，提交态经 useAgent 响应式读取）。
   removers.push(registerChoiceTimeline(client));
   // R50 统一待确认胶囊（顶栏「待确认 · N」，R80 起直接复用宿主 ComposerPill，仅图标保留 statusWarning）与三模式卡片弹层；
-  // 其注册已移至上方胶囊区首位（待确认 → 目标 → 需求 → 批注），解除函数仍由同一 removers 统一完整执行。
+  // 其注册在 removers 胶囊区首位（R81 顺序：待确认 → 批注 → 目标停下位 → 需求 → 目标末位），解除函数仍由同一 removers 统一完整执行。
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {
     // Desktop/browser: the same annotation flow as the context menu, reachable

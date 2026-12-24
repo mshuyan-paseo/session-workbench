@@ -1,5 +1,5 @@
 import { act } from "react-test-renderer";
-import { createElement as h } from "react";
+import { createElement as h, Fragment } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { renderStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
@@ -63,10 +63,10 @@ function agentSnapshot(metadata: Record<string, unknown>, patch: Record<string, 
 }
 
 function pillComponent(id: string): any {
-  let Component: any;
+  const components: Record<string, any> = {};
   const subscribeHandle = Object.assign(() => {}, { ready: Promise.resolve() });
   const client = {
-    addComposerPillItem: (def: any) => { if (def.id === id) Component = def.Component; return () => {}; },
+    addComposerPillItem: (def: any) => { components[def.id] = def.Component; return () => {}; },
     addAttachmentSource: () => () => {},
     addScreen: () => () => {},
     addCommandCenterItem: () => () => {},
@@ -80,7 +80,15 @@ function pillComponent(id: string): any {
     composers: () => [],
   } as any;
   contribute(client);
-  return Component;
+  // 派单 223（R81）：目标胶囊拆为停下位与末位两个注册；这里取逻辑胶囊「会话目标」的两槽整体，
+  // 任一状态恰好一个渲染，既有等待你确认/续跑中投影断言仍作用于真实注册组件。
+  if (id === "session-goal") {
+    const slots = ["session-goal-attention", "session-goal"].map(key => components[key]).filter(Boolean);
+    return function GoalPillAnySlot(props: Record<string, unknown>) {
+      return h(Fragment, null, ...slots.map((Component, index) => h(Component, { ...props, key: index })));
+    };
+  }
+  return components[id];
 }
 
 const pillProps = (patch: Record<string, unknown> = {}) => ({

@@ -14,7 +14,8 @@ import { lightTheme, darkTheme, hostPillTokens, hexToRgb } from './host-theme.mj
  * （待确认/目标/需求/批注），由忠实宿主 ComposerPill 替身（真实 0.22.4 Pill 规格）渲染：
  * - 待确认直接复用宿主 ComposerPill：高度、字号、字重、左右内边距、图标尺寸、圆角、边框宽度与其它三个宿主胶囊相等且命中真实规格；
  * - 橙色只保留在待确认图标（statusWarning），文字/边框/背景跟随宿主，与其它胶囊一致；
- * - 注册顺序即宿主渲染顺序：待确认 → 目标 → 需求 → 批注，从左到右 x 严格递增；
+ * - 注册顺序即宿主渲染顺序：R81（派单 223）起平时顺序为 待确认 → 批注 → 需求 → 目标（运行中/其余状态的目标在末位），
+ *   本文件四胶囊同屏夹具使用运行中目标 + 一条批注草稿，故断言从左到右 x 严格递增的可见顺序为 待确认→批注→需求→目标；
  * - 手机 390 宽度下不滚动即可完整看到排在最前的待确认胶囊（轨道 scrollLeft=0、整胶囊与文字均在可见区域且未被截断）；
  * - 宿主接管悬停/打开态（surface2）与弹层：桌面弹层固定锚定在待确认胶囊上方 12px，手机仍为贴底抽屉；点击打开原待确认面板，关闭后恢复。
  *
@@ -41,11 +42,12 @@ const prefix = process.env.R80_SCREENSHOT_PREFIX?.trim() || 'r80';
 await mkdir(evidenceDir, { recursive: true });
 
 const PENDING_ID = 'plugin-composer-pill-session-workbench-choices-pending';
+// R81（派单 223）：平时顺序 待确认 → 批注 → 需求 → 目标（运行中目标在末位 session-goal）。
 const PILL_IDS = [
   PENDING_ID,
-  'plugin-composer-pill-session-workbench-session-goal',
-  'plugin-composer-pill-session-workbench-requirement-checklist',
   'plugin-composer-pill-session-workbench-annotations',
+  'plugin-composer-pill-session-workbench-requirement-checklist',
+  'plugin-composer-pill-session-workbench-session-goal',
 ];
 const VIEWPORTS = [
   { vp: 'desktop', viewport: { width: 1280, height: 900 }, compact: false },
@@ -262,13 +264,15 @@ try {
         let metrics = await collectMetrics(page);
         measurements[tag] = { viewport: view.viewport, compact: view.compact, mode, expected: tokens, pills: metrics };
 
-        await check(`R80 ${tag}: 四胶囊统一复用宿主 ComposerPill，按重要性从待确认→目标→需求→批注 注册并从左到右排列`, async () => {
+        await check(`R80 ${tag}: 四胶囊统一复用宿主 ComposerPill，按 R81 平时顺序从待确认→批注→需求→目标 注册并从左到右排列`, async () => {
           assert.deepEqual(metrics.map(m => m.testId), PILL_IDS, `DOM 顺序必须等于注册顺序（宿主按注册顺序渲染）: ${JSON.stringify(metrics.map(m => m.testId))}`);
           assert.equal(metrics[0].text, '待确认 · 1', '最前且唯一橙色的必须是待确认胶囊');
           assert.equal(metrics[0].ariaLabel, '待确认 · 1', '宿主默认以 label 作为可访问名');
-          assert.ok(metrics[1].text.length > 0, '第二枚必须是会话目标胶囊（宿主 label 短状态）');
+          assert.equal(metrics[1].text, '批注 · 1', '第二枚必须是批注胶囊（有待发送批注草稿）');
+          assert.equal(metrics[1].ariaLabel, '聊天批注', '批注胶囊沿用宿主 title 可访问名');
           assert.equal(metrics[2].text, '需求 · 0/2', '第三枚必须是需求胶囊');
-          assert.equal(metrics[3].text, '批注 · 1', '最后必须是批注胶囊（空 View/编辑器容器殿后）');
+          assert.ok(metrics[3].text.length > 0, '最后必须是会话目标胶囊（运行中在末位，宿主 label 短状态）');
+          assert.equal(metrics[3].ariaLabel, '会话目标 · 运行中', '末位目标胶囊 title 为极简短标题');
           assert.ok(metrics.every(m => m.width > 0 && m.height > 0), '四枚胶囊均真实渲染');
           for (let i = 1; i < metrics.length; i += 1) {
             assert.ok(metrics[i].rect.left > metrics[i - 1].rect.left, `从左到右 x 必须严格递增: ${metrics.map(m => `${m.text}@${m.rect.left}`).join(' | ')}`);
@@ -334,7 +338,7 @@ try {
           for (let i = 1; i < metrics.length; i += 1) {
             assert.equal(metrics[i].iconColor, expectedMuted, `${tag}: 其它胶囊图标保持宿主 foregroundMuted (${metrics[i].text})`);
           }
-          assert.deepEqual(metrics.map(m => m.iconName), ['MessageSquareText', 'Target', 'ClipboardList', 'MessageSquareText'], '四枚胶囊均使用真实 Lucide 图标');
+          assert.deepEqual(metrics.map(m => m.iconName), ['MessageSquareText', 'MessageSquareText', 'ClipboardList', 'Target'], '四枚胶囊均使用真实 Lucide 图标（待确认/批注 MessageSquareText、需求 ClipboardList、目标 Target）');
           for (const m of metrics) {
             assert.equal(m.textColor, expectedMuted, `${tag} ${m.text}: 文字跟随宿主 foregroundMuted`);
             assert.equal(cssRgbaNormalized(m.borderColor), expectedBorder, `${tag} ${m.text}: 边框跟随宿主 borderAccent`);

@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useSyncExternalStore } from "react";
 import { useAgent } from "@getpaseo/plugin/client";
 import { GOAL_METADATA_KEY, goalDocSchema, goalVisible, type GoalDoc } from "../../shared/goal/contracts";
-import { decide, GOAL_STOP_REASON_LABEL, type GoalDecision, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
+import { decide, GOAL_STOP_REASON_LABEL, type GoalDecision, type GoalDecisionState, type GoalLiveSnapshot, type GoalRuntime } from "../../shared/goal/runtime";
 import { CHOICES_METADATA_KEY, choicesDocSchema, summarizePendingChoices } from "../../shared/choices";
 import { EMPTY_GOAL_LIVE_STORE, type GoalLiveStore } from "./live-runtime";
 
@@ -183,6 +183,35 @@ const COMPACT_GOAL_STATUS: Record<GoalRuntime["state"], string> = {
   unknown: "状态未知",
   waiting_retry: "等待重试",
 };
+
+/**
+ * 派单 223（R81）：顶栏目标胶囊的注册位置（纯展示投影，不改 shared/goal/runtime.ts 的唯一状态判定）。
+ * - "attention"：目标不会自己继续、需要用户处置或确认的状态——显示在批注之后、需求之前（前位 id session-goal-attention）；
+ * - "rest"：目标自己会继续/仅需偶尔确认的状态——留在末位（后位 id session-goal）；
+ * - "none"：文档不可见（hidden），两个位置都不渲染。
+ * 用 Record<GoalDecisionState, GoalPillSlot> 穷举全部状态：新增状态时 typecheck 强制补齐位置，不写散落字符串判断。
+ */
+export type GoalPillSlot = "none" | "attention" | "rest";
+
+const GOAL_PILL_SLOT: Record<GoalDecisionState, GoalPillSlot> = {
+  hidden: "none",
+  paused: "attention",
+  waiting_user: "attention",
+  blocked: "attention",
+  stopped: "attention",
+  conversing: "attention",
+  running: "rest",
+  waiting: "rest",
+  resuming: "rest",
+  verifying: "rest",
+  waiting_retry: "rest",
+  unknown: "rest",
+};
+
+/** R81：唯一位置判定入口；runtime 为空（尚未派生执行态）按末位处理，实际可见性仍由 goalVisible 把关。 */
+export function goalPillSlot(runtime?: GoalRuntime | null): GoalPillSlot {
+  return runtime ? GOAL_PILL_SLOT[runtime.state] : "rest";
+}
 
 /**
  * 胶囊可见文案（追加 2026-12-23 16:05）：只从唯一 decide() 的 runtime.state/recheckAt 取短状态，绝不拼摘要、原因、次数或“目标 ·”前缀。
