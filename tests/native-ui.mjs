@@ -25,6 +25,7 @@ import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 // 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标。
 import { flat, rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
+import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
 export { Icon };
 
 export const Platform = { OS: 'ios', Version: 'test' };
@@ -292,7 +293,8 @@ export const useToast = () => ({
   error(message) { toastErrors.push(message); },
 });
 export const copyText = async () => {};
-export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
+// 派单 221（R80）：原生 UI 夹具同样改用真实宿主机 0.22.4 Pill 规格替身（此前为无尺寸/无图标裸 button）。
+export const ComposerPill = props => <HostComposerPill {...props} theme={theme} />;
 export const defineRpc = contract => contract;
 export const defineSubscription = contract => contract;
 export const PluginAttachmentSearchPayloadSchema = { safeParse: value => ({ success: true, data: value }) };

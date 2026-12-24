@@ -33,7 +33,8 @@ let count = 0;
 const errors = [];
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
 
-const pill = page => page.locator('[data-testid="choices-pending-pill"]');
+// 派单 221（R80）：待确认胶囊直接复用宿主 ComposerPill，按宿主无障碍名（label）定位。
+const pill = page => page.getByRole('button', { name: /^待确认 · \d+$/ });
 const panel = page => page.locator('[data-testid="choices-pending-panel"]');
 const pendingCard = (page, id) => panel(page).locator(`[data-testid="choice-pending-card-${id}"]`);
 const collapsed = (page, id) => panel(page).locator(`[data-testid="choice-pending-collapsed-${id}"]`);

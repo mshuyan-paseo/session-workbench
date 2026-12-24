@@ -1,6 +1,6 @@
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { ComposerPill, Icon, ScrollView, type PluginIconProps } from "@getpaseo/plugin/client/ui";
 import {
   useAgent,
   type PluginClientContext,
@@ -60,45 +60,29 @@ export function usePendingChoiceState(agentId: string, hostId: string): PendingC
 
 /**
  * 顶栏「待确认 · N」胶囊（addComposerPillItem）：
- * pendingCount === 0 彻底隐藏（返回 null）；>0 渲染 statusWarning 橙色语义胶囊。
- * 宿主 ComposerPill 无颜色入参（label 固定 foregroundMuted），故以宿主主题令牌自绘同几何胶囊。
+ * pendingCount === 0 彻底隐藏（返回 null）；>0 直接复用宿主 ComposerPill（与需求、目标胶囊写法一致），
+ * 几何、字号、字重、边框、背景、悬停/按下/打开态、弹层锚定与无障碍全部交还宿主，不自绘胶囊外壳。
+ * 唯一保留的橙色语义在图标：SDK 0.22.4 的 icon 接受组件（PluginIconProps: size/color），
+ * 按宿主传入的 size 渲染 MessageSquareText，颜色取 theme.colors.statusWarning；组件引用按颜色 useMemo 稳定。
  */
-export function PendingChoicesPill({ agentId, openPopover, theme, layout, host }: PluginComposerPillItemProps) {
+export function PendingChoicesPill({ agentId, openPopover, theme, host }: PluginComposerPillItemProps) {
   const hostId = host?.id ?? "web";
   const { summary } = usePendingChoiceState(agentId, hostId);
+  const warning = theme.colors.statusWarning;
+  const icon = useMemo(() => {
+    function PendingChoicesIcon({ size }: PluginIconProps) {
+      return <Icon name="MessageSquareText" size={size} color={warning} />;
+    }
+    return PendingChoicesIcon;
+  }, [warning]);
   if (summary.count === 0) return null;
-  const compact = Boolean(layout?.compact);
-  const c = theme.colors;
-  const base = theme.fontSize?.base ?? 14;
   const label = `待确认 · ${summary.count}`;
   return (
-    <Pressable
-      testID="choices-pending-pill"
-      accessibilityRole="button"
-      accessibilityLabel={label}
+    <ComposerPill
+      icon={icon}
+      label={label}
       onPress={() => openPopover(props => <PendingChoicesPanel {...props} />)}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        minHeight: compact ? 40 : 32,
-        paddingHorizontal: 12,
-        paddingVertical: compact ? 8 : 5,
-        borderRadius: 16,
-        borderWidth: 1,
-        borderColor: c.statusWarning,
-        color: c.statusWarning,
-        backgroundColor: pressed ? c.surface2 : c.surface1,
-        maxWidth: "100%",
-        flexShrink: 1,
-        minWidth: 0,
-      })}
-    >
-      <Icon name="MessageSquareText" size={14} color={c.statusWarning} />
-      <Text numberOfLines={1} style={{ color: c.statusWarning, fontSize: base, lineHeight: base + 4, fontWeight: "600", flexShrink: 1 }}>
-        {label}
-      </Text>
-    </Pressable>
+    />
   );
 }
 
