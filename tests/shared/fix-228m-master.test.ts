@@ -127,11 +127,11 @@ test("228-M SDK 诊断日志默认 mode=all：createSanitizedSdkLogger 未传 pa
   assert.equal(legacyLine.includes("[路径已隐藏]"), false, "显式 home 模式不对非主目录路径使用 all 占位符");
 });
 
-test("228-M 同步清单：本仓向量夹具为 487 条且含 d228m-* PEM 整块/证书对照向量，同步后的母版文件与模板字节一致（LF 归一）", async () => {
+test("228-M/229-1 同步清单：本仓向量夹具为 560 条（原 487 + 73 条 d229-*）且含 d228m-* PEM 整块/证书对照向量，同步后的母版文件与模板字节一致（LF 归一）", async () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const repo = join(here, "..", "..");
   const fixture = JSON.parse(readFileSync(join(here, "path-redaction-vectors.json"), "utf8")) as { vectors: Array<{ id: string }> };
-  assert.equal(fixture.vectors.length, 487, "228-M 母版向量 487 条");
+  assert.equal(fixture.vectors.length, 560, "229-1 母版向量 560 条（保留全部 487 条基线 + 新增 73 条）");
   const ids = new Set(fixture.vectors.map((v) => v.id));
   for (const id of [
     "d228m-pem-ec-private-key",
@@ -146,6 +146,9 @@ test("228-M 同步清单：本仓向量夹具为 487 条且含 d228m-* PEM 整�
     "d228m-pem-public-keys-preserved",
   ]) {
     assert.ok(ids.has(id), `缺少 228-M 向量 ${id}`);
+  }
+  for (const id of ["d229-u1-chinese-period-suffix", "d229-p2-keep-stable", "d229-network-default-off"]) {
+    assert.ok(ids.has(id), `缺少 229-1 向量 ${id}`);
   }
   const templates = join(repo, "..", "scripts", "templates");
   for (const [repoRel, templateName] of [

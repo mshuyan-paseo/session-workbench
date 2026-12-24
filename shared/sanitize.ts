@@ -5,7 +5,8 @@
  * （由 scripts/sync-gates.mjs 按字节同步）；本文件不再自带任何路径、凭据或邮箱正则，只保留本仓特例：
  *   - sanitizeText / sanitizeError：服务端日志、抛错正文、RPC payload、agent 工具结果与降级公告。
  *     路径与主目录类整段遮为 `[路径已隐藏]`、凭据遮为 `[REDACTED]`、邮箱遮为 `[邮箱已隐藏]`；
- *     控制字符与换行折叠为空格，先脱敏后限长 200 字符（`…` 计入上限）。
+ *     控制字符与换行折叠为空格，先脱敏后由共享母版 maxLength 限长 200 字符（`…` 计入上限，
+ *     截断不切开 P2 包坐标或已渲染占位符）。
  *   - formatDisplayError：面向用户的错误/告警显示漏斗。错误分类（Node fs 错误码 → 固定中文）
  *     必须在脱敏前用原始错误完成；其余文本按共享模块遮罩后保留中文说明前缀、空白折叠、
  *     先脱敏后限长（`…` 计入上限）与幂等。
@@ -22,7 +23,7 @@ const EMAIL_PLACEHOLDER = "[邮箱已隐藏]";
 const CREDENTIAL_PLACEHOLDER = "[REDACTED]";
 const TRUNCATION_MARKER = "…";
 
-function redactExitText(text: string): string {
+function redactExitText(text: string, maxLength?: number): string {
   return redactPrivateText(text, {
     mode: "all",
     placeholder: PATH_PLACEHOLDER,
@@ -30,6 +31,7 @@ function redactExitText(text: string): string {
     redactEmails: true,
     emailPlaceholder: EMAIL_PLACEHOLDER,
     credentialPlaceholder: CREDENTIAL_PLACEHOLDER,
+    ...(maxLength === undefined ? {} : { maxLength, truncationMarker: TRUNCATION_MARKER }),
   });
 }
 
@@ -41,10 +43,7 @@ export function sanitizeText(input: unknown): string {
   else if (input === null || input === undefined) text = String(input);
   else text = String(input);
   const singleLine = text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
-  const redacted = redactExitText(singleLine);
-  return redacted.length > SANITIZE_MAX_LENGTH
-    ? `${redacted.slice(0, SANITIZE_MAX_LENGTH - TRUNCATION_MARKER.length)}${TRUNCATION_MARKER}`
-    : redacted;
+  return redactExitText(singleLine, SANITIZE_MAX_LENGTH);
 }
 
 /** 错误对象 → 脱敏单行消息（日志/抛错/RPC 共用；不用于用户正文）。 */
@@ -98,9 +97,16 @@ export function formatDisplayError(error: unknown, maxChars: number = SANITIZE_M
       .replace(/\s{2,}/g, " ")
       .trim();
     if (!cleaned) cleaned = "操作失败，请稍后重试。";
-    else if (!localized) cleaned = `操作失败：${cleaned}`;
+    // 229-1: if a leading Chinese word was glued to a masked span, cleaned may now start
+    // with a placeholder. Add the generic Chinese explanation in that case too; the next
+    // pass sees a Chinese prefix and is a fixed point.
+    else if (!localized || !/^[\u4e00-\u9fff]/.test(cleaned)) cleaned = `操作失败：${cleaned}`;
     text = cleaned;
   }
   if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 1))}${TRUNCATION_MARKER}`;
+  if (maxChars <= 0) return TRUNCATION_MARKER;
+  // Cap-only second pass through the same master: the text is already redacted/localized, so
+  // it is an idempotent fixed point; maxLength applies the boundary without slicing P2 or a
+  // placeholder in half.
+  return redactExitText(text, maxChars);
 }
