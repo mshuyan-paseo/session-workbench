@@ -21,6 +21,34 @@ interface ProbedRemoteChild {
   labels: Record<string, string>;
 }
 
+const VALID_CHILD_STATUSES: ReadonlySet<string> = new Set(["initializing", "idle", "running", "error", "closed"]);
+
+/**
+ * F-03：探针条目严格校验。任何畸形（缺 agent/id/status、未知 status、labels 非字符串字典）一律 fail-closed，
+ * 绝不再静默跳过把「本应 childrenUnknown」退化为「没有运行中子会话」。
+ */
+function validateChildEntry(entry: unknown, parentId: string): { ok: true; child: ProbedRemoteChild | null } | { ok: false } {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return { ok: false };
+  const agent = (entry as { agent?: unknown }).agent;
+  if (!agent || typeof agent !== "object" || Array.isArray(agent)) return { ok: false };
+  const record = agent as { id?: unknown; status?: unknown; labels?: unknown };
+  if (typeof record.id !== "string" || record.id.trim().length === 0) return { ok: false };
+  if (typeof record.status !== "string" || !VALID_CHILD_STATUSES.has(record.status)) return { ok: false };
+  if (record.labels !== undefined && record.labels !== null) {
+    if (typeof record.labels !== "object" || Array.isArray(record.labels)) return { ok: false };
+  }
+  const labels: Record<string, string> = {};
+  if (record.labels && typeof record.labels === "object") {
+    for (const [key, value] of Object.entries(record.labels as Record<string, unknown>)) {
+      if (typeof value !== "string") return { ok: false };
+      labels[key] = value;
+    }
+  }
+  const parent = labels["paseo.parent-agent-id"];
+  if (typeof parent === "string" && parent !== parentId) return { ok: true, child: null };
+  return { ok: true, child: { agentId: record.id, status: record.status, labels } };
+}
+
 export interface RemoteProbeCache {
   directory?: Promise<{ self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> }>;
   remote: Map<string, Promise<{ failed: boolean; running: boolean }>>;
@@ -203,14 +231,10 @@ async function probeRemoteHostChildrenDetailed(
         page: { limit: 200, ...(cursor ? { cursor } : {}) },
       }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
-      for (const { agent } of result.entries) {
-        const parentId = agent?.labels?.["paseo.parent-agent-id"];
-        if (typeof parentId === "string" && parentId !== agentId) continue;
-        const labels: Record<string, string> = {};
-        if (agent?.labels && typeof agent.labels === "object") {
-          for (const [key, value] of Object.entries(agent.labels)) if (typeof value === "string") labels[key] = value;
-        }
-        children.push({ agentId: typeof agent?.id === "string" ? agent.id : "", status: String(agent?.status ?? ""), labels });
+      for (const entry of result.entries) {
+        const checked = validateChildEntry(entry, agentId);
+        if (!checked.ok) return { failed: true, children: [] };
+        if (checked.child) children.push(checked.child);
       }
       if (result.pageInfo?.hasMore !== true) return { failed: false, children };
       const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
@@ -248,19 +272,16 @@ async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string
         page: { limit: 200, ...(cursor ? { cursor } : {}) },
       })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       if (!result || !Array.isArray(result.entries)) return { ok: false, children: [] };
-      for (const { agent } of result.entries) {
-        const parent = agent?.labels?.["paseo.parent-agent-id"];
-        if (typeof parent === "string" && parent !== parentId) continue;
-        if (!agent || typeof agent.id !== "string" || agent.id.length === 0) continue;
-        const labels: Record<string, string> = {};
-        if (agent.labels && typeof agent.labels === "object") {
-          for (const [key, value] of Object.entries(agent.labels)) if (typeof value === "string") labels[key] = value;
-        }
+      for (const entry of result.entries) {
+        const checked = validateChildEntry(entry, parentId);
+        if (!checked.ok) return { ok: false, children: [] };
+        if (!checked.child) continue;
+        const agent = (entry as any).agent;
         children.push({
           hostId: "self",
-          agentId: agent.id,
-          status: String(agent.status ?? ""),
-          labels,
+          agentId: checked.child.agentId,
+          status: checked.child.status,
+          labels: checked.child.labels,
           title: typeof (agent as any).title === "string" ? (agent as any).title : typeof (agent as any).name === "string" ? (agent as any).name : null,
         });
       }
@@ -299,36 +320,42 @@ export async function probeRequirementChildren(api: GoalPaseoApi, parentId: stri
   ]);
   const children: RequirementWakeChildFact[] = [...local.children];
   const remotes: RequirementWakeRemoteFact[] = [];
-  if (directory.ok) {
+  const validHostRow = (row: unknown): row is GoalHostRow =>
+    !!row && typeof row === "object" && !Array.isArray(row)
+    && typeof (row as { serverId?: unknown }).serverId === "string"
+    && ((row as { serverId: string }).serverId.trim().length > 0);
+  const directoryOk = directory.ok && directory.hosts.every(validHostRow);
+  if (directoryOk) {
     for (const row of directory.hosts) {
-      if (!row || typeof row.serverId !== "string" || row.serverId.length === 0) continue;
-      if (row.serverId === directory.selfId) continue;
+      const serverId = row.serverId;
+      if (typeof serverId !== "string" || serverId.trim().length === 0) continue;
+      if (serverId === directory.selfId) continue;
       if (row.enabled === false || row.status === "disabled") continue;
       const label = row.label ?? null;
       if (row.status !== "online" || !row.connectedAt) {
-        remotes.push({ serverId: row.serverId, label, status: "offline" });
+        remotes.push({ serverId, label, status: "offline" });
         continue;
       }
       if (!api.hosts?.client) {
-        remotes.push({ serverId: row.serverId, label, status: "failed" });
+        remotes.push({ serverId, label, status: "failed" });
         continue;
       }
-      const probed = await probeRemoteHostChildrenDetailed(api.hosts.client.bind(api.hosts), row.serverId, parentId);
+      const probed = await probeRemoteHostChildrenDetailed(api.hosts.client.bind(api.hosts), serverId, parentId);
       if (probed.failed) {
-        remotes.push({ serverId: row.serverId, label, status: "failed" });
+        remotes.push({ serverId, label, status: "failed" });
         continue;
       }
-      remotes.push({ serverId: row.serverId, label, status: "complete" });
+      remotes.push({ serverId, label, status: "complete" });
       for (const child of probed.children) {
         if (!child.agentId) continue;
-        children.push({ hostId: row.serverId, agentId: child.agentId, status: child.status, labels: child.labels });
+        children.push({ hostId: serverId, agentId: child.agentId, status: child.status, labels: child.labels });
       }
     }
   }
   return {
     children,
     observation: {
-      directoryOk: directory.ok,
+      directoryOk,
       localComplete: local.ok,
       ...(local.ok ? {} : { localError: "local children probe failed" }),
       remotes,

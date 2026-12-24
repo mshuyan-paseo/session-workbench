@@ -59,13 +59,10 @@ export default function contribute(server: PluginServerContext, options: Session
       ...(options.cadence ?? parseGoalCadenceOverrides(process.env.SESSION_WORKBENCH_TEST_CADENCE) ? { cadence: options.cadence ?? parseGoalCadenceOverrides(process.env.SESSION_WORKBENCH_TEST_CADENCE) } : {}),
       ...(options.random ? { random: options.random } : {}),
     getOpenRequirements: async agentId => {
-      if (!currentPaseo) return [];
-      try {
-        return await requirements.openItems(agentId, currentPaseo);
-      } catch (error) {
-        log(`未闭需求读取失败（非致命，降级为空数组）：${sanitizeText(error)}`);
-        return [];
-      }
+      // S-01：读取失败 ≠ 没有开放需求。把异常如实交给目标引擎各读取方：
+      // 续跑索引沿用既有 catch 降级为空索引；需求守卫把本轮基线/handled 判为不可靠并降级未知不误报。
+      if (!currentPaseo) throw new Error("宿主上下文尚未绑定，无法读取需求清单");
+      return await requirements.openItems(agentId, currentPaseo);
     },
   });
   // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。

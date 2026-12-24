@@ -615,7 +615,39 @@ test("不修改入参：判定前后深拷贝一致", () => {
 test("纯 JS SHA-256 指纹哈希：零 node 依赖且与标准向量/非 ASCII 字节一致", () => {
   assert.equal(sha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
   assert.equal(sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  for (const sample of ["R83:in_progress:2|R84:pending:1", "中文需求·守卫", "emoji-😀-𠮷", "a".repeat(1000)]) {
+  const samples = [
+    "R83:in_progress:2|R84:pending:1", "中文需求·守卫", "emoji-😀-𠮷", "a".repeat(1000),
+    ...[0, 1, 53, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129].map(n => "a".repeat(n)),
+    "\ud800", "\udc00", "a\ud800b", "\ud83d", "中文\udfff尾", "\ud800\ud800\udc00",
+  ];
+  for (const sample of samples) {
     assert.equal(sha256Hex(sample), createHash("sha256").update(sample, "utf8").digest("hex"), sample.slice(0, 30));
   }
+});
+
+test("abandonedFingerprint：有界放弃的同一事实不自动重建提醒，事实变化或正常离开空着态后可重新开始", () => {
+  const base = facts({ requirements: [item("R83", { status: "in_progress", revision: 2 })] });
+  const fp = judgeRequirementWake(base).fingerprint!;
+  const abandoned = judgeRequirementWake({ ...base, previous: { remindedFingerprint: null, abandonedFingerprint: fp } });
+  assert.equal(abandoned.action, "silent");
+  assert.equal(abandoned.reason, "abandoned_same_facts");
+  assert.equal(abandoned.text, undefined);
+  assert.equal(abandoned.nextRememberedFingerprint, null);
+  // 事实变化（新增空着需求）→ 新指纹可正常提醒。
+  const changed = judgeRequirementWake({
+    ...base,
+    requirements: [...base.requirements, item("R84")],
+    previous: { remindedFingerprint: null, abandonedFingerprint: fp },
+  });
+  assert.equal(changed.action, "remind");
+  assert.deepEqual(changed.emptyIds, ["R83", "R84"]);
+  // 正常离开空着态（waiting）→ 清空基线，未来再空着可重新提醒。
+  const left = judgeRequirementWake({
+    ...base,
+    requirements: [item("R83", { status: "waiting", revision: 2 })],
+    previous: { remindedFingerprint: null, abandonedFingerprint: fp },
+  });
+  assert.equal(left.action, "silent");
+  assert.equal(left.reason, "no_empty");
+  assert.equal(left.nextRememberedFingerprint, null);
 });

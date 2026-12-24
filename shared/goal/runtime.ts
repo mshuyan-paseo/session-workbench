@@ -82,17 +82,23 @@ export const GOAL_RETRY_TIMER_CHUNK_MS = 60 * 60_000;
 export const GOAL_WAIT_POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
 /** R88 需求守卫：等待期专用提醒待发（pending）未确认时的重试/核对退避（仅复用本会话唯一定时器，不新建轮询）。 */
 export const GOAL_REQUIREMENT_WAKE_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
+/** R88 专用提醒有界重试上限（含首次失败后的重试计数；达到即释放为 abandoned，不永久轮询）。 */
+export const GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS = 6;
+/** R88 专用提醒确认/重试截止窗（与普通续跑 10 分钟确认窗同口径）。 */
+export const GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS = GOAL_DELIVERY_CONFIRM_WINDOW_MS;
 const REQUIREMENT_WAKE_MESSAGE_PREFIX = "session-workbench:goal-requirement-wake:";
 
-/** 专用守卫提醒的 pending 下一次核对/重试时刻；普通续跑捎带的 pending 由 R57 确认窗自行调度。 */
+/** 专用守卫提醒的 pending 下一次核对/重试时刻（封顶截止时间）；普通续跑捎带的 pending 由 R57 确认窗自行调度。 */
 export function requirementWakePendingNextAt(doc: GoalDoc | null | undefined, now: number): number | null {
   const pending = doc?.requirementWake?.pending;
   if (!doc || doc.paused === true || !pending || !pending.messageId.startsWith(REQUIREMENT_WAKE_MESSAGE_PREFIX)) return null;
   const base = Math.min(pending.lastAttemptAt ?? pending.at, now);
   const attempts = Math.max(0, pending.attempts ?? 0);
-  if (attempts === 0) return base;
+  const windowDeadline = pending.at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS;
+  const deadline = pending.deadline === undefined ? windowDeadline : Math.min(pending.deadline, windowDeadline);
+  if (attempts === 0 || attempts >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS) return Math.min(base, deadline);
   const delay = GOAL_REQUIREMENT_WAKE_BACKOFF_MS[Math.min(attempts - 1, GOAL_REQUIREMENT_WAKE_BACKOFF_MS.length - 1)]!;
-  return base + delay;
+  return Math.min(base + delay, deadline);
 }
 
 export interface GoalWakeFacts {
@@ -411,13 +417,18 @@ export function nextWakeAt(
   if (f.guardBusy === true) return null;
   consider(f.deferUntil);
   if (!doc || doc.paused === true) return earliest;
-  // R88 需求守卫：等待期专用提醒已落盘待发/待核对时，沿用本会话唯一唤醒时刻表重试（不新增定时器）。
-  if (goalVisible(doc)) consider(requirementWakePendingNextAt(doc, now));
   if (finite(f.openSince)) consider(clamp(f.openSince) + Math.max(0, f.openDelayMs ?? 1500));
   if (!live) return earliest;
 
   const windowMs = f.windowMs ?? DEFAULT_RESUME_WINDOW_MS;
   const decision = decide({ doc, live }, now, windowMs, f.cadence ?? DEFAULT_GOAL_CADENCE);
+
+  // R88 需求守卫：仅当主控空闲/关闭且无新一轮待处理、专用 pending 确实可投递核对时才排重试/截止唤醒；
+  // 主控 running/initializing/error 或快照未知时不空转轮询，等待既有 turn.after / 观察事件再推进。
+  if (goalVisible(doc) && (live.status === "idle" || live.status === "closed") && live.nextTurnPending !== true) {
+    const pendingAt = requirementWakePendingNextAt(doc, now);
+    if (pendingAt !== null) consider(pendingAt);
+  }
 
   // 0) R50 待确认卡片最早到期退场：waiting_user 的 recheckAt（earliestExpiresAt）到点唤醒重评估。
   if (decision.state === "waiting_user" && decision.recheckAt !== null) consider(decision.recheckAt);

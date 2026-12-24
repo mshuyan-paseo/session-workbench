@@ -66,6 +66,9 @@ import {
   GOAL_NO_PROGRESS_LIMIT,
   GOAL_RETRY_TIMER_CHUNK_MS,
   GOAL_WAIT_POLL_BACKOFF_MS,
+  GOAL_REQUIREMENT_WAKE_BACKOFF_MS,
+  GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS,
+  GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS,
   type GoalDecision,
   type GoalLiveSnapshot,
 } from "../../shared/goal/runtime.ts";
@@ -263,10 +266,10 @@ export interface AgentRuntime {
   lastGuardBusy: boolean;
   preAuth: PreAuthSnapshot | null;
   evictAfterSend: boolean;
-  /** R88 需求守卫：回合开始前的开放需求修订基线（仅内存，用于判定主控本轮自己处理过哪些需求）。 */
-  requirementBaseline: Map<string, number> | null;
-  /** R88：主控正常完成一轮后交给下一次 reconcile 的 handled 事实（消费即清）。 */
-  guardOpportunity: { handledIds: string[] } | null;
+  /** R88 需求守卫：回合开始前的开放需求修订基线（仅内存；reliable=false 表示读取失败，本轮守卫降级未知）。 */
+  requirementBaseline: { reliable: boolean; revisions: Map<string, number> } | null;
+  /** R88：主控正常完成一轮的 handled 事实，绑定该 turnId 覆盖整个回合内的多次 reconcile，仅新回合 onTurnBefore/evict 才重置。 */
+  guardOpportunity: { turnId: string | null; handledIds: string[]; reliable: boolean } | null;
 }
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
@@ -1182,6 +1185,8 @@ export class GoalEngine {
       }
       if (!deferredControl) {
         const inbound = latestInboundMessage(entries);
+        // S-03：等待期专用守卫提醒是插件一次性事实通知，不是用户/普通续跑回合；消费它时不得清掉等待子会话事实。
+        const guardWakeInbound = inbound?.kind === "plugin-control" && isRequirementWakeMessageId(inbound.messageId);
         let realUserScrub = false;
         await this.options.tx.run(agentId, async tx => {
           const snap = (await tx.refresh())?.agent;
@@ -1204,7 +1209,7 @@ export class GoalEngine {
           const next: GoalDoc = stripUndefinedDeep({
             ...cleaned,
             updatedAt: now,
-            waitingLocal: undefined,
+            waitingLocal: guardWakeInbound ? fresh.waitingLocal : undefined,
             switchRelay: undefined,
             resumeRequestedAt: undefined,
             retryPlan: undefined,
@@ -1240,6 +1245,7 @@ export class GoalEngine {
     let committed = false;
     let stoppedByUser = false;
     let handledForTurn: string[] = [];
+    let handledReliable = true;
     let outcomeKind = "unknown";
     this.beginOperation(agentId);
     try {
@@ -1262,7 +1268,11 @@ export class GoalEngine {
       const inbound = latestInboundMessage(entries);
       const guardStatus = this.guardStatusOf(event.agent.provider, agentId);
       outcomeKind = event.outcome?.kind ?? "unknown";
-      if (outcomeKind === "completed") handledForTurn = await this.computeHandledRequirementIds(agentId);
+      if (outcomeKind === "completed") {
+        const computed = await this.computeHandledRequirementIds(agentId);
+        handledForTurn = computed.handledIds;
+        handledReliable = computed.reliable;
+      }
       let failureClass: GoalFailureClassification | undefined;
       let resetAt: number | null = null;
       if (guardStatus !== "switching" && outcomeKind === "failed") {
@@ -1336,7 +1346,8 @@ export class GoalEngine {
             next.obstruction = fields.obstruction; next.retryPlan = fields.retryPlan; next.failureStreak = fields.failureStreak;
           }
         } else if (outcomeKind === "canceled") {
-          if (!interruptedBySwitch) next = this.scrubExecution(agentId, next);
+          // F-04：非切号中断的取消按用户作废处理，manual cancel 必须连同 remindedFingerprint/普通续跑捎带的 pending 一并清净。
+          if (!interruptedBySwitch) next = this.scrubExecution(agentId, next, { clearRequirementWake: true });
           if (guardStatus === "idle") { next.obstruction = { reason: "user_stopped", since: now }; stoppedByUser = true; }
         } else if (failureClass) {
           const fields = this.failureFields(fresh, now, failureClass, null);
@@ -1356,7 +1367,7 @@ export class GoalEngine {
     }
     if (committed && outcomeKind === "completed") {
       const rt = this.runtimes.get(agentId);
-      if (rt) rt.guardOpportunity = { handledIds: handledForTurn };
+      if (rt) rt.guardOpportunity = { turnId: event.turnId, handledIds: handledForTurn, reliable: handledReliable };
     }
     const currentRt = this.runtimes.get(agentId);
     if (currentRt) currentRt.requirementBaseline = null;
@@ -1774,29 +1785,33 @@ export class GoalEngine {
     if (!this.options.getOpenRequirements) { rt.requirementBaseline = null; return; }
     try {
       const items = await this.options.getOpenRequirements(agentId);
-      rt.requirementBaseline = new Map(items.map(item => [item.id, item.revision]));
+      rt.requirementBaseline = { reliable: true, revisions: new Map(items.map(item => [item.id, item.revision])) };
     } catch (error) {
-      rt.requirementBaseline = null;
+      // S-01：读取失败 ≠ 确定没有开放需求。保留不可靠基线，本轮 handled 判定降级未知不误报。
+      rt.requirementBaseline = { reliable: false, revisions: new Map() };
       this.fail("需求守卫回合基线读取", error);
     }
   }
 
-  private async computeHandledRequirementIds(agentId: string): Promise<string[]> {
+  private async computeHandledRequirementIds(agentId: string): Promise<{ reliable: boolean; handledIds: string[] }> {
     const rt = this.runtimes.get(agentId);
     const baseline = rt?.requirementBaseline ?? null;
-    if (!baseline || !this.options.getOpenRequirements) return [];
+    if (!baseline || !baseline.reliable || !this.options.getOpenRequirements) return { reliable: false, handledIds: [] };
     try {
       const items = await this.options.getOpenRequirements(agentId);
-      return items.filter(item => !baseline.has(item.id) || baseline.get(item.id) !== item.revision).map(item => item.id);
+      return {
+        reliable: true,
+        handledIds: items.filter(item => !baseline.revisions.has(item.id) || baseline.revisions.get(item.id) !== item.revision).map(item => item.id),
+      };
     } catch (error) {
       this.fail("需求守卫本轮处理核对", error);
-      return [];
+      return { reliable: false, handledIds: [] };
     }
   }
 
-  /** 主控时间线尾部是否已有「尚未处理」的真实用户消息（与刚结束回合的 turnId 不同）。查询失败按未发现处理。 */
+  /** 主控时间线尾部是否已有「尚未处理」的真实用户消息（与刚结束回合的 turnId 不同）。S-02：查询失败/边界未知按已发现处理（让位不发）。 */
   private async hasUnprocessedUserMessage(agentId: string, lastTurnId: string | null | undefined): Promise<boolean> {
-    if (!lastTurnId) return false;
+    if (!lastTurnId) return true;
     try {
       const page = await withIoTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({
         direction: "tail", limit: 20, wholeTurns: true,
@@ -1817,7 +1832,7 @@ export class GoalEngine {
       }
       return false;
     } catch {
-      return false;
+      return true;
     }
   }
 
@@ -1826,7 +1841,7 @@ export class GoalEngine {
     rt: AgentRuntime,
     goal: GoalDoc,
     snap: GoalAgentSnapshot,
-    opportunity: { handledIds: string[] } | null,
+    opportunity: { turnId: string | null; handledIds: string[]; reliable: boolean } | null,
   ): Promise<RequirementWakeDecision | null> {
     if (this.disposed) return null;
     if (!goalVisible(goal) || goal.paused === true) return null;
@@ -1843,7 +1858,15 @@ export class GoalEngine {
       return null;
     }
     const openItems = items.filter(isOpenRequirement);
-    if (openItems.length === 0) return null;
+    if (openItems.length === 0) {
+      // O-02：所有开放需求已关闭/清空且无待发时，旧已提醒/放弃指纹属状态残留，一并清净。
+      if (!goal.requirementWake?.pending) {
+        try { await this.clearRequirementWakeRemembered(agentId); } catch (error) { this.fail("需求守卫旧指纹清理", error); }
+      }
+      return null;
+    }
+    // S-01：本轮基线或回合后核对任一读取失败 → 主控本轮处理事实未知，降级不判定（宁可不发也不误报）。
+    if (opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) && opportunity.reliable !== true) return null;
     const byId = new Map(items.map(item => [item.id, item]));
     const requirements = openItems.map(item => ({
       id: item.id,
@@ -1858,10 +1881,11 @@ export class GoalEngine {
     if (this.disposed) return null;
     const justMessaged = await this.hasUnprocessedUserMessage(agentId, goal.lastTurn?.turnId);
     const state = goal.requirementWake;
+    const handledIds = opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) ? opportunity.handledIds : [];
     const facts: RequirementWakeFacts = {
       goal: { visible: true, paused: false, stopped: false, lastTurnOutcome: goal.lastTurn.outcome },
       main: { settled: true },
-      turn: { endedNormally: true, handledRequirementIds: opportunity?.handledIds ?? [] },
+      turn: { endedNormally: true, handledRequirementIds: handledIds },
       user: { justMessaged },
       requirements,
       children: probe.children,
@@ -1869,6 +1893,7 @@ export class GoalEngine {
       previous: {
         remindedFingerprint: state?.remindedFingerprint ?? null,
         pendingFingerprint: state?.pending && isRequirementWakeMessageId(state.pending.messageId) ? state.pending.fingerprint : null,
+        abandonedFingerprint: state?.abandonedFingerprint ?? null,
       },
     };
     return judgeRequirementWake(facts);
@@ -1898,32 +1923,73 @@ export class GoalEngine {
   private async clearRequirementWakeRemembered(agentId: string): Promise<void> {
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
-      if (!wake || wake.remindedFingerprint === undefined) return null;
-      const { remindedFingerprint: _fingerprint, remindedAt: _at, ...rest } = wake;
+      if (!wake || (wake.remindedFingerprint === undefined && wake.abandonedFingerprint === undefined)) return null;
+      const { remindedFingerprint: _fingerprint, remindedAt: _at, abandonedFingerprint: _abandoned, abandonedAt: _abandonedAt, ...rest } = wake;
       return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: Object.keys(rest).length > 0 ? rest : undefined });
     });
   }
 
-  private async bumpRequirementWakePending(agentId: string, messageId: string): Promise<void> {
+  /** 专用 pending 的确认截止时刻：新 pending 持久化 deadline；旧文档无该字段时按 at+10 分钟窗口兜底。 */
+  private requirementWakeDeadlineOf(pending: GoalRequirementWakePending): number {
+    const windowDeadline = pending.at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS;
+    return pending.deadline === undefined ? windowDeadline : Math.min(pending.deadline, windowDeadline);
+  }
+
+  /**
+   * F-01：专用 pending 一次失败/未知后的有界记账。
+   * 未达上限且未过截止 → 仅递增 attempts/lastAttemptAt 留待退避重试；
+   * 达到最大尝试次数或到达截止 → 原子释放 pending 并落盘 abandonedFingerprint（不冒充已提醒，同事实不再自动重建）。
+   */
+  private async recordRequirementWakeFailure(agentId: string, messageId: string): Promise<void> {
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
       const pending = wake?.pending;
       if (!wake || !pending || pending.messageId !== messageId) return null;
+      const attempts = (pending.attempts ?? 0) + 1;
+      const deadline = this.requirementWakeDeadlineOf(pending);
+      if (attempts >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || at >= deadline) {
+        const { pending: _pending, ...rest } = wake;
+        return stripUndefinedDeep({
+          ...fresh, updatedAt: at,
+          requirementWake: { ...rest, abandonedFingerprint: pending.fingerprint, abandonedAt: at },
+        });
+      }
       return stripUndefinedDeep({
         ...fresh, updatedAt: at,
-        requirementWake: { ...wake, pending: { ...pending, attempts: (pending.attempts ?? 0) + 1, lastAttemptAt: at } },
+        requirementWake: { ...wake, pending: { ...pending, attempts, lastAttemptAt: at } },
+      });
+    });
+  }
+
+  /** 专用 pending 已到截止或旧文档 attempts 已超限：不再查询/发送，直接释放为 abandoned。 */
+  private async abandonRequirementWakePending(agentId: string, pending: GoalRequirementWakePending): Promise<void> {
+    await this.patchGoal(agentId, (fresh, at) => {
+      const wake = fresh.requirementWake;
+      const current = wake?.pending;
+      if (!wake || !current || current.messageId !== pending.messageId) return null;
+      const { pending: _pending, ...rest } = wake;
+      return stripUndefinedDeep({
+        ...fresh, updatedAt: at,
+        requirementWake: { ...rest, abandonedFingerprint: pending.fingerprint, abandonedAt: at },
       });
     });
   }
 
   /** 专用提醒唯一投递：pending 已落盘；先按 messageId 核对（重启/不确定路径），absent 才用原编号重发。 */
-  private async attemptRequirementWakeDelivery(agentId: string, rt: AgentRuntime, pending: GoalRequirementWakePending, lookupFirst: boolean): Promise<boolean> {
+  private async attemptRequirementWakeDelivery(agentId: string, rt: AgentRuntime, pending: GoalRequirementWakePending, lookupFirst: boolean, due = true): Promise<boolean> {
     if (this.disposed) return false;
+    const now = this.clock.now();
+    if ((pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= this.requirementWakeDeadlineOf(pending)) {
+      await this.abandonRequirementWakePending(agentId, pending);
+      return false;
+    }
     if (lookupFirst) {
       const outcome = await lookupContinuationOutcome(this.api(), agentId, pending.messageId);
       if (outcome === "delivered") return await this.markRequirementWakeDelivered(agentId, pending.messageId);
+      // 尚未到退避重试时刻：只做只读提前确认（已送达可立即落盘释放），不消耗尝试次数也不提前重发。
+      if (!due) return false;
       if (outcome === "unknown") {
-        await this.bumpRequirementWakePending(agentId, pending.messageId);
+        await this.recordRequirementWakeFailure(agentId, pending.messageId);
         return false;
       }
     }
@@ -1934,7 +2000,7 @@ export class GoalEngine {
         return true;
       }
       const stillPending = this.runtimes.get(agentId)?.lastDoc?.requirementWake?.pending?.messageId === pending.messageId;
-      if (stillPending) await this.bumpRequirementWakePending(agentId, pending.messageId);
+      if (stillPending) await this.recordRequirementWakeFailure(agentId, pending.messageId);
       return false;
     } catch (error) {
       const normalized = String((error as { message?: unknown })?.message ?? error).toLowerCase();
@@ -1944,7 +2010,7 @@ export class GoalEngine {
       }
       this.fail("需求守卫提醒发送", error);
       const stillPending = this.runtimes.get(agentId)?.lastDoc?.requirementWake?.pending?.messageId === pending.messageId;
-      if (stillPending) await this.bumpRequirementWakePending(agentId, pending.messageId);
+      if (stillPending) await this.recordRequirementWakeFailure(agentId, pending.messageId);
       return false;
     }
   }
@@ -1959,11 +2025,14 @@ export class GoalEngine {
       if (!fresh || !goalVisible(fresh) || fresh.paused === true) return;
       if (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason)) return;
       if (fresh.requirementWake?.pending) return;
-      if (fresh.requirementWake?.remindedFingerprint === decision.fingerprint) return;
+      if (fresh.requirementWake?.remindedFingerprint === decision.fingerprint || fresh.requirementWake?.abandonedFingerprint === decision.fingerprint) return;
       if (!snap || !(snap.status === "idle" || snap.status === "closed") || (snap as { nextTurnPending?: boolean }).nextTurnPending === true) return;
       const at = this.clock.now();
       const messageId = `${REQUIREMENT_WAKE_MESSAGE_PREFIX}${agentId}:${decision.fingerprint}:${this.nonce()}`;
-      const pending: GoalRequirementWakePending = { fingerprint: decision.fingerprint!, messageId, text: decision.text!, at, attempts: 0 };
+      const pending: GoalRequirementWakePending = {
+        fingerprint: decision.fingerprint!, messageId, text: decision.text!, at, attempts: 0,
+        deadline: at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS,
+      };
       const next: GoalDoc = stripUndefinedDeep({
         ...fresh, updatedAt: at,
         requirementWake: { ...(fresh.requirementWake ?? {}), pending },
@@ -1983,8 +2052,24 @@ export class GoalEngine {
   private async resumeDedicatedRequirementWake(agentId: string, rt: AgentRuntime, goal: GoalDoc): Promise<boolean> {
     const pending = goal.requirementWake?.pending;
     if (!pending || !isRequirementWakeMessageId(pending.messageId)) return false;
+    const now = this.clock.now();
+    const deadline = this.requirementWakeDeadlineOf(pending);
+    if ((pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= deadline) {
+      await this.abandonRequirementWakePending(agentId, pending);
+      return false;
+    }
+    // 未到本次退避时刻：仍允许只读提前确认（guard 回合结束的新事件可立即收敛 delivered）；absent/unknown 不消耗尝试也不提前重发。
+    let due = true;
+    if ((pending.attempts ?? 0) > 0) {
+      const base = Math.min(pending.lastAttemptAt ?? pending.at, now);
+      const delay = GOAL_REQUIREMENT_WAKE_BACKOFF_MS[Math.min((pending.attempts ?? 1) - 1, GOAL_REQUIREMENT_WAKE_BACKOFF_MS.length - 1)]!;
+      due = now >= Math.min(base + delay, deadline);
+    }
     let snap: GoalAgentSnapshot | null | undefined;
-    try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { return false; }
+    try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch {
+      await this.recordRequirementWakeFailure(agentId, pending.messageId);
+      return false;
+    }
     if (!snap || this.isArchivedSnapshot(snap)) return false;
     const fresh = parseGoalDoc(snap.metadata, agentId);
     if (!fresh || !goalVisible(fresh) || fresh.paused === true || (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason))) {
@@ -1998,7 +2083,7 @@ export class GoalEngine {
       await this.clearRequirementWakePending(agentId, pending.messageId);
       return false;
     }
-    return await this.attemptRequirementWakeDelivery(agentId, rt, pending, true);
+    return await this.attemptRequirementWakeDelivery(agentId, rt, pending, true, due);
   }
 
   private async applyFailurePlan(
@@ -2047,10 +2132,16 @@ export class GoalEngine {
     rt.lastLive = live;
     let now = this.clock.now();
 
-    // R88：目标文档遗留等待期专用守卫提醒（已落盘 pending）→ 只做原编号核对/续传/让位撤回，不另发普通续跑。
+    // R88 F-01：目标文档遗留等待期专用守卫提醒（已落盘 pending）先做有界原编号核对/续传/让位/释放，
+    // 但绝不独占或短路整条 reconcile 链：无论确认送达、放弃释放、退避中还是主控 running，都继续正常状态机与唤醒排期。
     if (isRequirementWakeMessageId(goal.requirementWake?.pending?.messageId)) {
-      await this.resumeDedicatedRequirementWake(agentId, rt, goal);
-      return;
+      try {
+        await this.resumeDedicatedRequirementWake(agentId, rt, goal);
+      } catch (error) {
+        this.fail("需求守卫待发核对", error);
+      }
+      goal = this.runtimes.get(agentId)?.lastDoc ?? goal;
+      now = this.clock.now();
     }
 
     // T6：持久化待发/确认时间戳若落在未来（系统时钟回拨），收敛到当前时刻并落盘，避免每次唤醒继续后推。
@@ -2213,12 +2304,11 @@ export class GoalEngine {
     let guardDecision: RequirementWakeDecision | null = null;
     try {
       guardDecision = await this.evaluateRequirementGuard(agentId, rt, goal, snap, rt.guardOpportunity);
-      if (guardDecision !== null) rt.guardOpportunity = null;
     } catch (error) {
       this.fail("需求守卫判定", error);
     }
     if (guardDecision?.action === "silent" && guardDecision.reason === "no_empty" && guardDecision.nextRememberedFingerprint === null
-      && goal.requirementWake?.remindedFingerprint !== undefined) {
+      && (goal.requirementWake?.remindedFingerprint !== undefined || goal.requirementWake?.abandonedFingerprint !== undefined)) {
       try {
         await this.clearRequirementWakeRemembered(agentId);
         goal = this.runtimes.get(agentId)?.lastDoc ?? goal;

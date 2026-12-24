@@ -1,6 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
+- R88 复审核查整改记录（2026-12-24，派单 245-R88，依据 `artifacts/self-check-204/parallel-guard-231/review-r88-diff.md`，基线 `4840b73181daa841ae5a41147192164efb50a2a2`，版本保持 `0.5.7`，仅推 `origin/dev` 不发版）：集中先红后绿修净 F-01/F-02/F-03/F-04 与 S-01/S-02/S-03、O-01/O-02。① 专用 `goal-requirement-wake` pending 增加持久化 `deadline`（10 分钟确认窗）与最大 6 次有界重试，达限/到期原子释放为可诊断 `abandonedFingerprint`（不冒充已提醒、同事实不自动重建）；`nextWakeAt` 只在主控 idle/closed 且无新一轮时排退避/截止唤醒；删除 `reconcileNow` 的整链独占早退，确认送达/放弃/退避/主控 running 均继续正常状态机与续跑排期。② `handledRequirementIds` 绑定 `turnId` 覆盖整个回合同的多次 reconcile（仅新回合 `onTurnBefore`/evict 重置）。③ `remote-probe` 远端/本机畸形条目与畸形主机目录行恢复严格 fail-closed（`evaluateRemoteWait` childrenUnknown/resolved:false，守卫 failed/localComplete:false/directoryOk:false）。④ `onTurnAfter` canceled→user_stopped 的 `scrubExecution` 传 `clearRequirementWake:true`，手动取消一并清净指纹与普通续跑捎带的 pending。⑤ 建议项：S-01 生产 `getOpenRequirements` 读取失败不再伪装空数组、守卫基线/handled 不可靠整轮降级未知；S-02 真实用户消息判定查询失败 fail-closed 让位；S-03 消费专用 `goal-requirement-wake` 的 `onTurnBefore` 保留 `waitingLocal`；O-01 纯 JS SHA-256 对孤立代理项按 UTF-8 U+FFFD 并与边界长度向量对照；O-02 无开放需求且无 pending 时清净旧已提醒/放弃指纹。先红日志与末次绿日志在 `artifacts/self-check-204/parallel-guard-231/guard/r88-fix-logs/`（不入 Git）。
 - R88 接入记录（2026-12-24，派单 231-乙，基线 `dev` `34a8a7e4bf4b75c593cb91a38787f7eeb5bf6587`，版本保持 `0.5.7`，仅推 `origin/dev` 不发版）：新增 **REQ-40 需求守卫**——主控正常完成一轮且目标生效时，程序用现有子会话探查读取 `create_agent` 写入的 `requirement=R编号` 标签与真实状态，确定性判定空着需求并借目标续跑/等待期一次性提醒主动唤醒主控；同一组事实指纹只提醒一次，覆盖不完整记未知冻结旧指纹，暂停/停止/真实用户抢发零提醒并撤回排队提醒，重启按 `pending`/`remindedFingerprint` 去重。新增纯函数 `shared/requirement-wake.ts`（零 `node:*` 依赖）、`tests/requirements/requirement-wake.test.ts`（21 条）与忠实假宿主 `tests/goal/requirement-wake-engine.test.ts`（12 条，先红后绿）；`server/goal/{engine,delivery,remote-probe}.ts`、`shared/goal/{contracts,runtime}.ts`、`server/requirements/agent-tools.ts`（提示词旧句合并，字数 1046/869/272 零增长）接入。不改变用户可见界面，不新增轮询/常驻定时器。证据日志在 `artifacts/self-check-204/parallel-guard-231/guard/integration-logs/`（不入 Git）。
 - 229-1 接入记录（2026-12-24，派单 229-1 第一批）：经 `scripts/sync-gates.mjs --apply --repos` 精确同步新母版 `shared/private-text-redaction.ts`（SHA-256 `70c3f6ab…`）与 560 条共享向量（原 487 条 + 73 条 d229-*，SHA-256 `dcb110af…`）：U1 固定闭集分隔符保 `, ; : < > ( ) [ ] "`、中文标点与空白，ASCII `. - *` 等非分隔符及右侧紧贴无标点中文随跨度整段遮（隐私 `mustNotContain` 零减、仅按 U2 反转 32 条资源/非法字面量旧反断言）；U2 仅放行结构安全 P2 包坐标；U3/U5 由 AG/AE 后续批次接入，本仓不声明 network；cap 由母版 `maxLength` 完成，marker 计入且不切占位符/P2/键值语法（预算边界可回退使行长略短）；`redactEmails:false` 忽略、邮箱默认遮、回调不调用。已知边界（新旧两版均漏，不属本次引入、本轮不扩改）：`alice%40example.com`、全角 `＠`、`alice(comment)@example.com`、`alice@10.0.0`。 本仓 `shared/sanitize.ts` 的 `sanitizeText`/`formatDisplayError` 最终截断改由母版 `maxLength`（marker 计入、不切占位符/P2）并修复本地化前缀被吞后的二遍幂等；`tests/shared/fix-215b-email-master.test.ts` 更新 U1/U2 期望与绑定标题，`tests/shared/fix-228m-master.test.ts` 夹具计数 487→560 并追加 d229 绑定。版本不变，不改版本号/不发版/不重载。
 - 历史更新：`2026-12-24`（派单 200 / R74：在独占工作树 `C:\ai-work\sw-r74` 分支 `feat/r74-progressive-choice-card` 基于 `origin/main` v0.5.1 `de41dfbbcc3932168a5ae387f69d8a268605db01` 实现确认卡片「言简意赅 + 按需展开」两层自包含结构：共享契约新增可选 `detail`（≤2000）与选项 `recommended`/`detail`（≤600）并完整透传持久化，旧文档/旧 multi 指纹无损兼容；问题区默认极简仅 `view.detail` 非空时可按需展开多行背景；三模式选项/快捷推荐 `recommended: true` 显示柔和「推荐」小标签与单行副文案，独立同级 `详情 ▸`/`收起 ▾` 不嵌套 Pressable 且绝不误改勾选/单选/输入框态；纯文字问答快捷推荐升级为紧凑条目卡片（主体填 label，详情只看理由）；弹层/抽屉内长文展开中间滚动、底部提交/取消吸底、零横向溢出且 390 可点控件热区≥40；时间线历史卡背景/选项详情仍可按需回看；提示词与工具描述同步分层约束；先红后绿＋全套 10 项门禁＋真实无头浏览器 1280/390 浅深色截图；插件版本保持 `0.5.1`、SDK 保持 `0.22.4`，仅推送功能分支待验收发版 `v0.5.2`，不合 dev/main 不发版不打 tag 不装机）
@@ -1424,6 +1425,20 @@
   - `tests/goal/requirement-wake-engine.test.ts` :: `⑤-用户插话 真实用户消息刚到达：让位并撤回排队守卫提醒、清空守卫状态，不抢占用户回合`
   - `tests/goal/requirement-wake-engine.test.ts` :: `⑤-重启 remindedFingerprint：重启后同一事实不重复提醒，且不改写已送达指纹`
   - `tests/goal/requirement-wake-engine.test.ts` :: `⑤-重启 pending：已落盘待发提醒（含已送达但未回写）按原 messageId 核对/续传恰好一次，随后指纹去重`
+  - `tests/requirements/requirement-wake.test.ts` :: `abandonedFingerprint：有界放弃的同一事实不自动重建提醒，事实变化或正常离开空着态后可重新开始`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `F-01a 专用提醒确认失败一次后送达完成：不独占 reconcile，正常 goal-continue 按期发送且 running 时不空转定时器`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `F-01b 专用提醒确认持续 unknown：有界上限后落盘释放为 abandoned，不无限轮询也不堵死正常续跑`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `F-02 同一回合重复 reconcile 仍保留 main_handled：onChoicesChanged 二次触发绝不重提醒或误报 R83 未处理`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `F-04a 手动取消运行中的 guard 回合（turn.after canceled）：terminal user_stopped 清净 requirementWake`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `F-04b 普通续跑捎带 pending 且确认 lookup_only 后手动取消：continuationIntent 与 requirementWake.pending 一并清净无孤儿`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `②-c S-03 专用提醒被宿主真实消费进入 guard 回合后 waitingLocal 保留，续跑计数仍为零`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `S-01 需求读取失败不当作确实为空：基线不可靠时本轮守卫降级不误报，下一正常回合恢复`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `S-02 真实用户消息判定查询失败时 fail-closed 让位：本轮零提醒，不抢发`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `O-02 所有开放需求已关闭而清空清单时，旧 remindedFingerprint 一并清净`
+  - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 远端畸形条目严格 fail-closed：{agent: undefined}/null、缺 id、缺 status、畸形 labels 均判 failed/childrenUnknown`
+  - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 远端正常规范条目行为不变：running 阻塞等待、idle 放行且覆盖 complete`
+  - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 本机畸形/缺 id 条目严格 fail-closed：localComplete:false 且不静默忽略运行中子会话`
+  - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 主机目录行畸形（缺 serverId 等）不得静默跳过：observation.directoryOk:false 判不完整`
 
 ## 非目标与显式取舍
 

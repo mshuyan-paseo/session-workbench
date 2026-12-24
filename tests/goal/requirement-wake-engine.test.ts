@@ -103,6 +103,7 @@ function setup(options: {
   remotes?: RemoteSpec[];
   autoDispatchQueue?: boolean;
   host?: R57FakeHost;
+  getOpenRequirements?: () => Promise<readonly RequirementItem[]>;
 } = {}): Harness {
   const host = options.host ?? new R57FakeHost({ start: BASE, autoDispatchQueue: options.autoDispatchQueue ?? false });
   if (!options.host) {
@@ -127,7 +128,7 @@ function setup(options: {
     nonce: () => `rw${++nonceSeq}`,
     log: message => logs.push(message),
     continuationDelayMs: 1500,
-    getOpenRequirements: async () => state.items,
+    getOpenRequirements: options.getOpenRequirements ?? (async () => state.items),
   });
   host.hookSink = async event => {
     const provider = host.agents.get(event.agentId)?.provider ?? "claude";
@@ -537,4 +538,278 @@ test("⑤-重启 pending：已落盘待发提醒（含已送达但未回写）�
   assert.equal(hB.guardSends().length, 1, "重启后 remindedFingerprint 去重，不再提醒");
   await again.dispose();
   await hA.engine.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// 派单 245-R88 审查整改回归（F-01/F-02/F-04 与 S/O 项）
+// ---------------------------------------------------------------------------
+
+test("F-01a 专用提醒确认失败一次后送达完成：不独占 reconcile，正常 goal-continue 按期发送且 running 时不空转定时器", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [
+      req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+      req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+    ],
+  });
+  const c83 = h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  h.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(h, "t-confirm");
+  const first = h.guardSends();
+  assert.equal(first.length, 1);
+  const pending = h.goal().requirementWake?.pending;
+  assert.ok(pending, "首次确认未知只 bump 保留 pending 待核对");
+  assert.equal(pending.attempts, 1);
+  assert.equal(pending.lastAttemptAt, BASE);
+  assert.ok(pending.deadline > BASE, "pending 必须有有界截止时间");
+
+  // 宿主随后真实消费该排队提醒，进入 guard 回合（主控 running）；queued 已送达、查询已恢复。
+  c83.status = "idle";
+  h.host.queueListError = null;
+  assert.equal(await h.host.dispatchQueued(MAIN), true);
+  await flush();
+  assert.equal(h.host.agents.get(MAIN)!.status, "running");
+  assert.equal(h.goal().waitingLocal, true, "S-03：guard 来源回合不得误清 waitingLocal");
+  assert.equal(h.host.clock.pendingCount(), 0, "主控 running 时不得为专用 pending 安排空转定时器");
+
+  // 主控在 guard 回合完成了实际工作：R83 关闭、R84 开工；回合正常结束。
+  h.state.items = [
+    req("R83", { title: "在跑的 R83", status: "done", revision: 3 }),
+    req("R84", { title: "空着的 R84", status: "in_progress", revision: 2 }),
+  ];
+  const guardTurn = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "已开工 R84" });
+  assert.ok(guardTurn);
+  await flush();
+  assert.equal(h.goal().requirementWake?.pending, undefined, "确认已送达后自动清 pending");
+  // 释放本机等待稳定窗后，普通 goal-continue 必须按期发送，不被守卫恢复分支吞掉。
+  await h.host.clock.advance(1500, 250);
+  await flush();
+  const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.equal(continuations.length, 1, "正常 goal-continue 仍按期发送");
+  assert.ok(!continuations[0]!.text.includes(GUARD_HEAD), "已完成/已提醒的同轮工作不重复附带守卫提醒");
+  assert.equal(h.guardSends().length, 1, "专用提醒不换号重发");
+});
+
+test("F-01b 专用提醒确认持续 unknown：有界上限后落盘释放为 abandoned，不无限轮询也不堵死正常续跑", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [
+      req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+      req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+    ],
+  });
+  const c83 = h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  h.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(h, "t-bounded");
+  const fp = h.goal().requirementWake?.pending?.fingerprint;
+  assert.equal(typeof fp, "string");
+  assert.equal(h.guardSends().length, 1);
+  // 主控空闲等待子会话期间持续 unknown：只能按退避有界重试，达到上限/截止后释放。
+  await h.host.clock.advance(3 * 60_000, 1000);
+  await flush();
+  const bounded = h.goal().requirementWake;
+  assert.equal(bounded?.pending, undefined, "持续 unknown 超过有界上限后必须清除 pending");
+  assert.equal(bounded?.abandonedFingerprint, fp, "释放后落盘可诊断的放弃指纹，阻断同事实立即重建轮询");
+  assert.equal(bounded?.remindedFingerprint, undefined, "未确认送达不得冒充已提醒");
+  assert.equal(h.guardSends().length, 1, "核对未知期间不换号重发、不无限新增提醒");
+
+  // 远超释放时刻仍不再为守卫空转，也不再对同一事实重建提醒。
+  const callsAfterRelease = h.host.calls.length;
+  await h.host.clock.advance(5 * 60_000, 2000);
+  await flush();
+  assert.equal(h.guardSends().length, 1, "abandoned 同事实不自动重试");
+  assert.ok(h.goal().requirementWake?.pending === undefined);
+  // 子会话结束、等待稳定窗释放后，正常 goal-continue 照常发送（不被守卫 pending 堵死）。
+  // 同时 R83 已被主控完成关闭（仅剩与 abandoned 完全相同的 R84 空着事实）。
+  h.state.items = [
+    req("R83", { title: "在跑的 R83", status: "done", revision: 3 }),
+    req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+  ];
+  c83.status = "idle";
+  await h.engine.onAgentUpdate({ kind: "upsert", agent: structuredClone(c83) });
+  await flush();
+  await h.host.clock.advance(3000, 250);
+  await flush();
+  const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.ok(continuations.length >= 1, "释放后正常续跑恢复发送");
+  assert.equal(h.guardSends().length, 1, "正常续跑恢复后也不得把 abandoned 同事实再当提醒发送");
+  assert.ok(h.host.calls.length >= callsAfterRelease);
+});
+
+test("F-02 同一回合重复 reconcile 仍保留 main_handled：onChoicesChanged 二次触发绝不重提醒或误报 R83 未处理", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [
+      req("R83", { title: "需求 R83", status: "in_progress", revision: 2 }),
+      req("R84", { title: "需求 R84", status: "pending", revision: 1 }),
+      req("R85", { title: "需求 R85", status: "in_progress", revision: 1 }),
+    ],
+  });
+  h.host.addAgent(C1, { status: "running", labels: { requirement: "R85", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  const main = h.host.agents.get(MAIN)!;
+  const turnId = "t-same-turn";
+  h.host.setTimeline(MAIN, [
+    { turnId, seqStart: 1, item: { type: "user_message", text: "继续推进", messageId: `u-${turnId}`, clientMessageId: `u-${turnId}`, source: "user" } },
+    { turnId, seqStart: 2, item: { type: "assistant_message", text: "已更新 R83 进度", messageId: `a-${turnId}`, clientMessageId: `a-${turnId}` } },
+  ]);
+  main.status = "running";
+  await h.engine.onTurnBefore({ agent: { id: MAIN, provider: "claude" }, turnId });
+  // 主控本轮真实更新 R83（revision 2→3），R84 仍空，R85 仍有人在做。
+  h.state.items = [
+    req("R83", { title: "需求 R83", status: "in_progress", revision: 3, latestNote: "本轮已更新进度" }),
+    req("R84", { title: "需求 R84", status: "pending", revision: 1 }),
+    req("R85", { title: "需求 R85", status: "in_progress", revision: 1 }),
+  ];
+  main.status = "idle";
+  main.attentionReason = "finished";
+  await h.engine.onTurnAfter({ agent: { id: MAIN, provider: "claude" }, turnId, outcome: { kind: "completed" } });
+  await flush();
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1);
+  assert.ok(guards[0]!.text.includes("- R84"));
+  assert.ok(!guards[0]!.text.includes("- R83"), "主控本轮更新的 R83 不算空着");
+  const fp = h.goal().requirementWake?.remindedFingerprint;
+  assert.equal(typeof fp, "string");
+
+  // 同一 still-completed 回合被既有公开钩子再次 reconcile：main_handled 仍绑定当前 turnId。
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(h.guardSends().length, 1, "同回合二次评估不得发第二条提醒");
+  assert.ok(!h.guardSends().some(call => call.text.includes("- R83")), "绝不把 R83 说成主控本轮未处理");
+  assert.equal(h.goal().requirementWake?.remindedFingerprint, fp, "去重基线不被污染");
+  // 第三次由子会话状态更新唤醒也不重提醒。
+  await h.engine.onAgentUpdate({ kind: "upsert", agent: { id: C2, status: "idle", labels: { "paseo.parent-agent-id": MAIN } } });
+  await flush();
+  assert.equal(h.guardSends().length, 1);
+});
+
+test("F-04a 手动取消运行中的 guard 回合（turn.after canceled）：terminal user_stopped 清净 requirementWake", async () => {
+  const h = await waitingHarnessWithQueuedGuard();
+  assert.equal(h.goal().requirementWake.remindedFingerprint.length > 0, true);
+  h.host.queueListError = null;
+  assert.equal(await h.host.dispatchQueued(MAIN), true);
+  await flush();
+  assert.equal(h.host.agents.get(MAIN)!.status, "running");
+  await h.host.finishTurn(MAIN, { kind: "canceled" });
+  await flush();
+  const goal = h.goal();
+  assert.equal(goal.lastTurn?.outcome, "canceled");
+  assert.equal(goal.obstruction?.reason, "user_stopped");
+  assert.equal(goal.requirementWake, undefined, "手动取消必须清净 remindedFingerprint/pending 等守卫状态");
+  assert.equal(goal.continuationIntent, undefined);
+  assert.equal(h.guardSends().length, 1, "取消后不再新增提醒");
+});
+
+test("F-04b 普通续跑捎带 pending 且确认 lookup_only 后手动取消：continuationIntent 与 requirementWake.pending 一并清净无孤儿", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [req("R83", { title: "空着的 R83", status: "pending", revision: 1 })],
+  });
+  await flush();
+  h.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(h, "t-attached");
+  const before = h.goal();
+  assert.ok(before.requirementWake?.pending, "续跑正文捎带的守卫提醒同事务落 pending");
+  assert.ok(String(before.requirementWake.pending.messageId).includes(":goal-continue:"));
+  assert.equal(before.continuationIntent?.lookupOnly, true);
+  assert.equal(h.host.pendingQueueFor(MAIN).length, 1);
+  // 宿主真实消费该续跑消息进入运行中回合，随后用户手动取消。
+  h.host.queueListError = null;
+  assert.equal(await h.host.dispatchQueued(MAIN), true);
+  await flush();
+  assert.equal(h.host.agents.get(MAIN)!.status, "running");
+  await h.host.finishTurn(MAIN, { kind: "canceled" });
+  await flush();
+  const goal = h.goal();
+  assert.equal(goal.lastTurn?.outcome, "canceled");
+  assert.equal(goal.obstruction?.reason, "user_stopped");
+  assert.equal(goal.continuationIntent, undefined);
+  assert.equal(goal.requirementWake, undefined, "父续跑 pending 与指纹一并清净，绝不留跨重启孤儿");
+});
+
+test("②-c S-03 专用提醒被宿主真实消费进入 guard 回合后 waitingLocal 保留，续跑计数仍为零", async () => {
+  const h = setup({
+    autoDispatchQueue: true,
+    goal: baseGoal(),
+    items: [
+      req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+      req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+    ],
+  });
+  h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  await runNormalMainTurn(h, "t-consumed");
+  assert.equal(h.guardSends().length, 1);
+  assert.equal(h.host.agents.get(MAIN)!.status, "running", "宿主真实消费专用提醒开始 guard 回合");
+  const goal = h.goal();
+  assert.equal(goal.waitingLocal, true, "guard 来源回合 onTurnBefore 不得清 waitingLocal");
+  assert.equal(goal.continuationCount, 0);
+  assert.equal(goal.continuationIntent, undefined);
+  assert.equal(goal.awaitingAutoTurn, undefined);
+  assert.equal(goal.autoTurn, undefined);
+  assert.equal(goal.noProgressCount ?? 0, 0);
+  assert.equal(typeof goal.requirementWake?.remindedFingerprint, "string");
+  assert.equal(goal.requirementWake?.pending, undefined);
+});
+
+test("S-01 需求读取失败不当作确实为空：基线不可靠时本轮守卫降级不误报，下一正常回合恢复", async () => {
+  let failOnce = true;
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [req("R83", { title: "需求 R83", status: "in_progress", revision: 2 })],
+    getOpenRequirements: async () => {
+      if (failOnce) { failOnce = false; throw new Error("metadata read failed Bearer secret-xyz"); }
+      return h.state.items;
+    },
+  });
+  await flush();
+  await runNormalMainTurn(h, "t-read-fail");
+  assert.equal(h.guardSends().length, 0, "读取失败语义为未知：不得把现存需求误认成主控新建或空着");
+  assert.ok(!h.sends().some(call => call.text.includes(GUARD_HEAD)));
+  // 下一回合正常读取：基线可靠，空着 R83 提醒一次。
+  await runNormalMainTurn(h, "t-read-ok");
+  assert.equal(h.guardSends().length, 1);
+  assert.ok(h.guardSends()[0]!.text.includes("- R83"));
+});
+
+test("S-02 真实用户消息判定查询失败时 fail-closed 让位：本轮零提醒，不抢发", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [req("R83", { title: "需求 R83", status: "pending", revision: 1 })],
+  });
+  const originalRef = h.host.api.agents.ref.bind(h.host.api.agents);
+  h.host.api.agents.ref = (agentId: string) => {
+    const ref = originalRef(agentId);
+    const originalFetch = ref.timeline.refetch.bind(ref.timeline);
+    ref.timeline.refetch = async (options: any = {}) => {
+      if (agentId === MAIN && options.limit === 20) throw new Error("timeline tail query down");
+      return originalFetch(options);
+    };
+    return ref;
+  };
+  await flush();
+  await runNormalMainTurn(h, "t-timeline-fail");
+  assert.equal(h.guardSends().length, 0, "无法确认是否有新用户消息时必须让位");
+  assert.ok(!h.sends().some(call => call.text.includes(GUARD_HEAD)));
+});
+
+test("O-02 所有开放需求已关闭而清空清单时，旧 remindedFingerprint 一并清净", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal({ requirementWake: { remindedFingerprint: "0123456789abcdef", remindedAt: BASE - 1000 } as any }),
+    items: [],
+  });
+  await flush();
+  await runAutoMainTurn(h, "t-empty");
+  assert.equal(h.goal().requirementWake, undefined, "无开放需求且无 pending 时清掉旧已提醒指纹");
+  assert.equal(h.guardSends().length, 0);
 });

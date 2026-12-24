@@ -103,6 +103,8 @@ export interface RequirementWakeFacts {
     remindedFingerprint: string | null;
     /** 已落盘但尚未确认送达的提醒指纹（重启恢复中）：与当前事实相同则不另起新提醒，由投递层续传。 */
     pendingFingerprint?: string | null;
+    /** 有界重试耗尽/过期后放弃的同事实指纹：不再自动重建提醒，直至事实变化或正常离开空着态清空。 */
+    abandonedFingerprint?: string | null;
   };
 }
 
@@ -143,6 +145,7 @@ export type RequirementWakeAction = "remind" | "silent" | "yield_user" | "inacti
 export type RequirementWakeReason =
   | "empty_requirements"
   | "dedup_same_facts"
+  | "abandoned_same_facts"
   | "already_pending"
   | "no_empty"
   | "observation_incomplete"
@@ -262,7 +265,13 @@ function utf8Bytes(text: string): number[] {
       if (next >= 0xdc00 && next <= 0xdfff) {
         code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
         i += 1;
+      } else {
+        // 未配对高代理项：按 WHATWG UTF-8 / TextEncoder 替换为 U+FFFD，而非编码原始代理值。
+        code = 0xfffd;
       }
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      // 孤立低代理项同样替换为 U+FFFD。
+      code = 0xfffd;
     }
     if (code < 0x80) out.push(code);
     else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
@@ -485,6 +494,7 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   unassignedRunningChildren.sort((a, b) => (a.hostId < b.hostId ? -1 : a.hostId > b.hostId ? 1 : 0) || (a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0));
   const previousReminded = facts.previous?.remindedFingerprint ?? null;
   const pendingFingerprint = facts.previous?.pendingFingerprint ?? null;
+  const abandonedFingerprint = facts.previous?.abandonedFingerprint ?? null;
 
   const base = { verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint };
   const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null): RequirementWakeDecision => ({
@@ -516,6 +526,10 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   // 5) 已落盘待确认的同一事实：不另起新提醒，由投递层续传原编号。
   if (pendingFingerprint !== null && pendingFingerprint === fingerprint) {
     return silent("already_pending", previousReminded);
+  }
+  // 5.5) 同一组事实已因有界重试耗尽/过期被放弃（落盘可诊断事实）：不自动重建提醒，事实变化或离开空着态后才重置。
+  if (abandonedFingerprint !== null && abandonedFingerprint === fingerprint) {
+    return silent("abandoned_same_facts", previousReminded);
   }
   // 6) 同一组事实已提醒过（含重启后从持久文档恢复）：只提醒一次。
   if (previousReminded === fingerprint) {

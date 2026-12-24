@@ -207,11 +207,16 @@ export const goalRequirementWakePendingSchema = z.object({
   at: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative().optional(),
   lastAttemptAt: z.number().int().nonnegative().optional(),
+  /** 专用 goal-requirement-wake 的有界确认截止时刻（毫秒时间戳）；到期未确认即释放为 abandoned 事实。 */
+  deadline: z.number().int().nonnegative().optional(),
 });
 export type GoalRequirementWakePending = z.output<typeof goalRequirementWakePendingSchema>;
 export const goalRequirementWakeSchema = z.object({
   remindedFingerprint: z.string().min(1).max(64).optional(),
   remindedAt: z.number().int().nonnegative().optional(),
+  /** 有界重试耗尽/过期后落盘的放弃指纹：同事实不再自动重建提醒，可诊断且不阻塞正常续跑。 */
+  abandonedFingerprint: z.string().min(1).max(64).optional(),
+  abandonedAt: z.number().int().nonnegative().optional(),
   pending: goalRequirementWakePendingSchema.optional(),
 });
 export type GoalRequirementWake = z.output<typeof goalRequirementWakeSchema>;
