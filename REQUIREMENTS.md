@@ -1188,6 +1188,7 @@
   4. 真实浏览器：`choices-r50-browser.mjs` 新增 S-02 桌面 1280 回归——省略 `submitsSelections` 的缺省主动作勾选后提交携带所选；缺省次要动作（暂不决定）多选零勾选与文本空回答均可提交并关闭面板（旧代码红→修后 15/15）。
   5. 收口：`sync-gates --check --repos session-workbench,paseo-island-reporter` PASS；`guardMainSession` 源码无 `agents.get` 分支；共享 SDK logger 与 213-M 共享母版统一邮箱遮罩断言通过（派单 215-B 已移除 207-A 本地残余邮箱正则兜底，`sanitizeText`/`sanitizeError`/`formatDisplayError` 与 wake-bootstrap 自定义 sink 全部只经唯一共享母版）。
 - 验证级别：`auto`
+  6. **217-M 续同步与五类边界强回归（派单 218-B）**：`sync-gates --apply --repos session-workbench` 将 `shared/private-text-redaction.ts`（SHA-256 `dbf9a776…`）与 353 条向量同步为 217-M 根治版。`redactPrivateText(input,{redactEmails:true})`、`sanitizeText`、`sanitizeError(new Error(input))`、`formatDisplayError(new Error(input))` 精确输出并幂等：`SMTP rejected alice@example.com-please` → `SMTP rejected [邮箱已隐藏]-please`；`alice@example.中国`、`alice&bob@example.com`、`"alice ops"@example.com` → `[邮箱已隐藏]`（展示前缀 `操作失败：`）；`联系 alice@例子.公司失败` → `联系 [邮箱已隐藏]失败`，尾词「失败」绝不被吞；`icon@2x.webp`、`left-pad@1.3.0-rc` 及句内形态原样保留。`tests/shared/fix-215b-email-master.test.ts` 两条 218-B 强回归绑定如下。
 - 自动化验证：
   - `tests/goal/r57-r50-cross.test.ts` :: `S-01 红绿基线`
   - `tests/goal/r57-r50-cross.test.ts` :: `S-01 对照`
@@ -1214,6 +1215,8 @@
   - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: sanitizeText/sanitizeError/formatDisplayError mask alice@example.com. forms through the sole shared master`
   - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: non-email @2x asset names and prerelease package versions are not mis-masked`
   - `tests/shared/fix-215b-email-master.test.ts` :: `215-B SW: 0–220 char prefix scan keeps the 200-char cap and never leaks alice@example.com. fragments`
+  - `tests/shared/fix-215b-email-master.test.ts` :: `218-B SW: 217-M master masks hyphen-suffix, IDN, ampersand and quoted-local emails with exact boundaries`
+  - `tests/shared/fix-215b-email-master.test.ts` :: `218-B SW: icon@2x.webp and left-pad@1.3.0-rc stay readable through the production funnels`
   - `tests/shared/host-install-manifest.test.ts` :: `派单154-B R53 宿主安装契约`
 
 
@@ -1273,6 +1276,8 @@
 - AI 自启目标的意图由 AI 判断（用户批注：不必用户原话、不必意图词字样），程序只守确定性边界（根会话 / 无生效目标 / 真实用户消息触发）；AI 误判意图的风险由提示词与 rationale 审计约束，不做语义校验（派单 63 返工 1 既定取舍）。
 - 触发来源判定的宿主边界：其他插件经 SDK 直发（无 source）的消息与用户消息在宿主层不可区分，不在排除范围；用户消息含保留语法时宿主打 user-message 标记并投影回 user_message，仍按用户消息处理（envelope.js:48-49/127-130/311-312）。
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
+
+- `2026-12-24`（派单 218-B，阶段二终轮收敛 B 批；基线 dev v0.5.4 `ca9721f`，仅普通推送 `origin dev`、版本保持 0.5.4、不改 main、不打 tag、不运行 `release.mjs`、不安装/重载线上插件）：续同步 217-M 共享脱敏母版 `shared/private-text-redaction.ts`（SHA-256 `dbf9a776…`）与 353 条 `tests/shared/path-redaction-vectors.json`；`tests/shared/fix-215b-email-master.test.ts` 追加两条 218-B 强回归锁定五类输入在三出口的精确输出、幂等与尾词保留，以及 `icon@2x.webp`/`left-pad@1.3.0-rc` 不误伤。先红 `artifacts/self-check-204/fix-218b/red-218b.log`（六仓 30 FAIL）后绿 `green-218b.log`（42/42 PASS）；全套门禁经 `suite-lock.mjs` 串行锁通过，证据均不入 Git。
 
 ## 需求变更记录
 

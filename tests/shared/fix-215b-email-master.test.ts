@@ -86,3 +86,42 @@ test("215-B SW: 0–220 char prefix scan keeps the 200-char cap and never leaks 
     assertNoEmailFragment(shown, `formatDisplayError prefix=${length}`);
   }
 });
+
+// 派单 218-B：217-M 母版根治连字符后缀 / IDN / atext 特殊字符 / 带引号 local-part
+// 与 CJK TLD 尾词吞并；六仓同步后这里锁定 SW 三个生产出口的精确边界。
+test("218-B SW: 217-M master masks hyphen-suffix, IDN, ampersand and quoted-local emails with exact boundaries", () => {
+  const cases: Array<[string, string, string]> = [
+    ["SMTP rejected alice@example.com-please", "SMTP rejected [邮箱已隐藏]-please", "操作失败：SMTP rejected [邮箱已隐藏]-please"],
+    ["alice@example.中国", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+    ["alice&bob@example.com", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+    ['"alice ops"@example.com', "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+    ["联系 alice@例子.公司失败", "联系 [邮箱已隐藏]失败", "联系 [邮箱已隐藏]失败"],
+  ];
+  for (const [input, expected, display] of cases) {
+    assert.equal(redactPrivateText(input, { redactEmails: true }), expected, `shared master exact output for ${input}`);
+    assert.equal(sanitizeText(input), expected, `sanitizeText exact output for ${input}`);
+    assert.equal(sanitizeError(new Error(input)), expected, `sanitizeError exact output for ${input}`);
+    assert.equal(formatDisplayError(new Error(input)), display, `formatDisplayError exact output for ${input}`);
+    assert.equal(sanitizeText(expected), expected, `sanitizeText idempotent for ${input}`);
+    assert.equal(formatDisplayError(new Error(display)), display, `formatDisplayError idempotent for ${input}`);
+  }
+  const cjkTail = sanitizeText("联系 alice@例子.公司失败");
+  assert.equal(cjkTail, "联系 [邮箱已隐藏]失败", "CJK TLD boundary keeps the trailing prose word 失败");
+  assert.ok(cjkTail.endsWith("失败"), "the failure reason after the address is never swallowed");
+});
+
+test("218-B SW: icon@2x.webp and left-pad@1.3.0-rc stay readable through the production funnels", () => {
+  for (const input of [
+    "icon@2x.webp",
+    "Cannot decode icon@2x.webp",
+    "left-pad@1.3.0-rc",
+    "Cannot resolve package left-pad@1.3.0-rc from registry",
+  ]) {
+    assert.equal(redactPrivateText(input, { redactEmails: true }), input, `shared master keeps ${input}`);
+    assert.equal(sanitizeText(input), input, `sanitizeText keeps ${input}`);
+    assert.equal(sanitizeError(new Error(input)), input, `sanitizeError keeps ${input}`);
+    const shown = formatDisplayError(new Error(input));
+    assert.ok(shown.includes(input), `formatDisplayError keeps ${input}: ${shown}`);
+    assert.ok(!shown.includes("[邮箱已隐藏]"), `formatDisplayError does not mask ${input}: ${shown}`);
+  }
+});
