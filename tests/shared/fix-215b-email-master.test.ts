@@ -165,3 +165,63 @@ test("220-M SW: clip@2x.mov resource name stays verbatim and idempotent through 
   assert.equal(sanitizeText(display), display, "220-M sanitizeText keeps the already localized clip@2x.mov display idempotent");
   assert.ok(!formatDisplayError(new Error(asset)).includes("[邮箱已隐藏]"), "220-M does not mis-mask clip@2x.mov as an email");
 });
+
+// 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
+// 预发布词表外的真实 TLD、com1 类数字尾标签一律整封遮蔽；完整版本、资源扩展名、数字密度资源名
+// 与非邮箱令牌保持原样。经共享母版与 SW 三个生产出口精确断言并幂等。
+const EMAIL_CASES_224M: Array<[string, string, string]> = [
+  ["alice@example.vermögensberater", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+  ["alice@example.vermögensberatung.", "[邮箱已隐藏].", "操作失败：[邮箱已隐藏]."],
+  ["alice@v1.2.3-rc.example.com", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+  ["SMTP rejected alice@v2.0.0-beta.example.com.", "SMTP rejected [邮箱已隐藏].", "操作失败：SMTP rejected [邮箱已隐藏]."],
+  ["pkg@1.2.3-rc.dev", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+  ["pkg@1.2.3-rc.next", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+  ["alice@v1.2.3-rc.example.zip", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+  ["alice@example.com1", "[邮箱已隐藏]", "操作失败：[邮箱已隐藏]"],
+  ["SMTP rejected alice@example.com1.", "SMTP rejected [邮箱已隐藏].", "操作失败：SMTP rejected [邮箱已隐藏]."],
+  ["contact alice@example.co1m now", "contact [邮箱已隐藏] now", "操作失败：contact [邮箱已隐藏] now"],
+  ["contact alice@example.com2024年", "contact [邮箱已隐藏]年", "操作失败：contact [邮箱已隐藏]年"],
+  ["alice@example.com1-please", "[邮箱已隐藏]-please", "操作失败：[邮箱已隐藏]-please"],
+];
+
+test("224-M SW: mixed IDN, version-prefixed real TLD and digit-suffix labels are masked whole and idempotently through production funnels", () => {
+  for (const [input, expected, display] of EMAIL_CASES_224M) {
+    assert.equal(redactPrivateText(input, { redactEmails: true }), expected, `224-M shared master exact output for ${input}`);
+    assert.equal(sanitizeText(input), expected, `224-M sanitizeText exact output for ${input}`);
+    assert.equal(sanitizeError(new Error(input)), expected, `224-M sanitizeError exact output for ${input}`);
+    assert.equal(formatDisplayError(new Error(input)), display, `224-M formatDisplayError exact output for ${input}`);
+    assert.ok(!expected.includes(input), `224-M no raw address survives for ${input}: ${expected}`);
+    assert.equal(redactPrivateText(expected, { redactEmails: true }), expected, `224-M shared master idempotent for ${input}`);
+    assert.equal(sanitizeText(expected), expected, `224-M sanitizeText idempotent for ${input}`);
+    assert.equal(sanitizeError(new Error(expected)), expected, `224-M sanitizeError idempotent for ${input}`);
+    assert.equal(formatDisplayError(new Error(display)), display, `224-M formatDisplayError idempotent for ${input}`);
+    assert.equal(sanitizeText(display), display, `224-M sanitizeText keeps display output idempotent for ${input}`);
+  }
+});
+
+test("224-M SW: asset extensions, numeric-density resources, complete versions and non-address tokens stay readable through production funnels", () => {
+  for (const input of [
+    "report@example.docx",
+    "photo@1.5x.png",
+    "clip@2x.mov",
+    "data@2x.map",
+    "icon@example.woff2",
+    "pkg@2.0.0-beta.1",
+    "pkg@1.3.0-rc",
+    "pkg@1.2.3",
+    "actions/checkout@v4.1.1",
+    "left-pad@1.3.0-rc",
+    "alice@example.c",
+    "alice@example.com1.2",
+  ]) {
+    assert.equal(redactPrivateText(input, { redactEmails: true }), input, `224-M shared master keeps ${input}`);
+    assert.equal(sanitizeText(input), input, `224-M sanitizeText keeps ${input}`);
+    assert.equal(sanitizeError(new Error(input)), input, `224-M sanitizeError keeps ${input}`);
+    const shown = formatDisplayError(new Error(input));
+    assert.ok(shown.includes(input), `224-M formatDisplayError keeps ${input}: ${shown}`);
+    assert.ok(!shown.includes("[邮箱已隐藏]"), `224-M formatDisplayError does not mask ${input}: ${shown}`);
+    assert.equal(redactPrivateText(input, { redactEmails: true }), input, `224-M shared master idempotent on ${input}`);
+    assert.equal(sanitizeText(input), input, `224-M sanitizeText idempotent on ${input}`);
+    assert.equal(formatDisplayError(new Error(shown)), shown, `224-M formatDisplayError idempotent on ${input}`);
+  }
+});
