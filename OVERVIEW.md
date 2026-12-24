@@ -117,7 +117,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.5.4（2026-12-24）
 
 - **派单 210 / R79 需求清单程序守卫彻底根治（基线 dev v0.5.3 `493eac5435ef51542e0666d17e3d779b7a5348af`；版本号保持 `0.5.3`，仅普通推送 `origin/dev`，待主控验收后独立发版 v0.5.4；不改 `main`、不打 tag、不跑 `release.mjs`、不装机）**：
   - **顺序提醒触达面（守卫①）**：`shared/requirements.ts` 的 `RequirementNudgeOptions` 扩展 `candidateChangedIds` 与 `touchedBatchNames`。已有 `large`（或 `medium`）需求在 `in_progress`、本次 upsert 未把它重新标为 `in_progress` 时，只要本次新增、把既有 pending 的 `size` 改小、取消阻塞/解除依赖（显式 `blockedBy: []` 或依赖关闭自动解除）或把状态置回 `pending`，最终产生了比该在办目标更小、可推进且尚未开始的 pending 候选，就立即弹「顺序提醒」，点名候选编号并要求「立即并行开始它们，不要叠在大需求上等待或拖进大任务批次」。`server/requirements/service.ts` 仅把本次真正新产生/改小/解阻/置回 pending 的可推进候选送入触发集合；只给在办大需求补 `remaining` 进展、未触碰更小候选时不重复提醒，而 `requirement_list` 与未闭索引仍按全量清单评估并报告所有顺序不合理项。
