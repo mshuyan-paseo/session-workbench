@@ -115,7 +115,7 @@ node scripts/check-host-compile.mjs . --managed-install
 
 ## 版本说明 / Version notes
 
-### Unreleased
+### v0.5.2（2026-12-24）
 
 - **R74（派单 200，确认卡片「言简意赅 + 按需展开」两层自包含结构，基于 v0.5.1 `de41dfb` 功能分支 `feat/r74-progressive-choice-card`，插件版本保持 `0.5.1` / SDK `0.22.4`，待验收后授权发版 `v0.5.2`）**：`shared/choices.ts` 新增 `MAX_CARD_DETAIL_LENGTH=2000`/`MAX_ITEM_DETAIL_LENGTH=600` 与可选卡片 `detail`、选项 `recommended`/`detail`，`StoredChoiceCard`/`ChoiceCardView`/`choicesDocSchema`/`service`/预览完整透传持久化，旧文档与旧 `multi` 指纹无损兼容；问题区默认只显示标题+简短导语，仅 `view.detail` 非空时渲染 `▸ 查看背景与依据` ↔ `▾ 收起背景`（`accessibilityState.expanded`）原地展开保留换行的多行背景；选项行 `recommended:true` 显示柔和强调色「推荐」小标签、description 单行省略，右侧同级独立 `详情 ▸`/`收起 ▾` 绝不嵌套 Pressable、只展开该项详述且绝不改变勾选/单选态；纯文字问答快捷推荐改为紧凑条目卡片，点主体把 `label` 填入文字框，点独立详情只展开推荐理由、不填入也不覆盖输入框；`PendingChoicesPanel` 把列表高度预算作为卡片 `maxHeight`，长背景+多选项详情同时展开时中间内容可纵向滚动、底部提交/取消始终吸底可见、零横向溢出，390 可点控件热区 ≥40，多卡折叠条仍只显示标题；已提交/发送失败摘要中所选项详情可回看，过期/归档/撤回只读卡的背景与带 detail 选项经「选项详情回看」按需展开；`buildChoicePrompt` 与 `request_user_choices` 描述同步「自包含且分层填写、详情入折叠 detail（≤2000/≤600）、recommended:true 并置顶、不翻聊天记录即可拍板」。先红后绿：旧 v0.5.1 上 R74 单测 7 条全红、真实结构 7 条全红、真实无头浏览器 0 条通过（`fix-200/red-r74.log`）；实现后 R74 单测 7/7、真实结构 7/7、真实浏览器 9/9（桌面 1280 + 390 窄屏 × 浅/深可读性），既有 R48/R50/R196 套件零回归；20 张截图与全套 10 项门禁日志在 `artifacts/self-check-133/fix-200/`（不入 Git）；同步新增 REQ-33 与 `OVERVIEW.md` 现时态说明。
 
