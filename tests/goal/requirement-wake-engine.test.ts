@@ -734,6 +734,33 @@ test("F-04b 普通续跑捎带 pending 且确认 lookup_only 后手动取消：c
   assert.equal(goal.requirementWake, undefined, "父续跑 pending 与指纹一并清净，绝不留跨重启孤儿");
 });
 
+test("R89 守卫衔接：受控插队 replacement 取代旧回合（nextTurnPending=true）只记 R，不清 requirementWake、不撤 guard、不写 user_stopped", async () => {
+  const h = await waitingHarnessWithQueuedGuard();
+  h.host.queueListError = null;
+  const sentBefore = h.sends().length;
+  // 宿主先消费等待期专用提醒，开始一个 running 的旧回合；随后 CHO/用户 interrupt 以新回合替换它。
+  assert.equal(await h.host.dispatchQueued(MAIN), true);
+  await flush();
+  const running = h.host.agents.get(MAIN)!;
+  assert.equal(running.status, "running");
+  const turnId = [...(h.host.timelines.get(MAIN) ?? [])].reverse().find(entry => typeof entry.turnId === "string" && entry.turnId.startsWith("host-turn-"))?.turnId;
+  assert.ok(turnId, "旧回合已进入 timeline");
+  const wakeBefore = structuredClone(h.goal().requirementWake);
+  assert.ok(wakeBefore?.remindedFingerprint, "等待期 guard 状态在位");
+  // 宿主 replacement 公开事实：旧回合 canceled 时仍 running 且 nextTurnPending=true（R57 替身无 timeline.subscribe，走 fresh 快照回退）。
+  running.status = "running";
+  running.nextTurnPending = true;
+  await h.engine.onTurnAfter({ agent: { id: MAIN, provider: "claude" }, turnId, outcome: { kind: "canceled", reason: "Canceled by provider" } });
+  await flush();
+  const goal = h.goal();
+  assert.equal(goal.obstruction, undefined, "受控插队不是用户停止，不写 user_stopped");
+  assert.equal(goal.lastTurn?.outcome, "canceled");
+  assert.equal(goal.lastTurn?.interruptedByReplacement, true, "记 replacement 回合事实");
+  assert.deepEqual(goal.requirementWake, wakeBefore, "R89 REPLACED 不传 clearRequirementWake：去重指纹/待发状态原样保留");
+  assert.equal(h.host.calls.some(call => call.method === "queue.withdraw" && String(call.options?.messageId ?? "").startsWith(WAKE_PREFIX)), false, "不撤已提升/已受理的 guard 消息");
+  assert.equal(h.sends().length, sentBefore, "插队取消本身不发送任何新的 guard/续跑消息");
+});
+
 test("②-c S-03 专用提醒被宿主真实消费进入 guard 回合后 waitingLocal 保留，续跑计数仍为零", async () => {
   const h = setup({
     autoDispatchQueue: true,

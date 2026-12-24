@@ -214,10 +214,10 @@ function pausedOf(doc: GoalDoc): boolean {
   return doc.paused === true;
 }
 
-/** 上一回合事实：只认新字段；interruptedBySwitch 的中断回合不作为可续跑结果。 */
+/** 上一回合事实：只认新字段；切号/替换型打断的回合既不是可续跑 completed，也不是用户停止。 */
 function lastTurnOf(doc: GoalDoc): GoalLastTurn | undefined {
   if (!doc.lastTurn) return undefined;
-  return doc.lastTurn.interruptedBySwitch === true ? undefined : doc.lastTurn;
+  return doc.lastTurn.interruptedBySwitch === true || doc.lastTurn.interruptedByReplacement === true ? undefined : doc.lastTurn;
 }
 
 function remoteNoteOf(doc: GoalDoc): string | null {
@@ -279,6 +279,15 @@ export function decide(facts: GoalFacts, now: number, windowMs: number = DEFAULT
   if (liveRunning) {
     if (!obstruction) return base({ state: "running" });
     const reason = obstruction.reason;
+    // R89：user_stopped 是持久“目标已停”锁存。用户真 Stop 后被外部通知短时唤起时，宿主实时在跑但目标仍停；
+    // 必须如实报已停，绝不谎称会话“未运行”，也不因跑的是外部回合就把它当目标在运行/恢复。其他 conversing 规则不变。
+    if (reason === "user_stopped") {
+      return base({
+        state: "stopped",
+        reason,
+        text: `${GOAL_DECISION_LABEL.stopped} · ${GOAL_STOP_REASON_LABEL[reason]}（会话运行中，目标保持停止）`,
+      });
+    }
     return base({ state: "conversing", reason, text: `${GOAL_DECISION_LABEL.conversing} · ${GOAL_STOP_REASON_LABEL[reason]}` });
   }
 

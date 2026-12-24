@@ -131,12 +131,14 @@ async function autoTurn(f: F, turnId: string, outcome: { kind: string; error?: {
     { turnId, item: { type: "assistant_message", text: "自动回合结束" } },
   ];
   f.setTimeline(entries);
+  f.agent().status = "running";
   await f.engine.onTurnBefore({ agent: { id: "a", provider: "claude" }, turnId });
   await flush(10);
   if (opts.beforeOnly) return;
   if (opts.reqChange) {
     f.agent().metadata[REQUIREMENTS_METADATA_KEY] = { version: 1, items: [{ id: "R1", status: "done" }] };
   }
+  f.agent().status = "idle";
   await f.engine.onTurnAfter({ agent: { id: "a", provider: "claude" }, turnId, outcome });
   await flush();
 }
@@ -591,7 +593,8 @@ test("派单143-B §七 随机事件序列（固定种子）：约束始终成�
           else await autoTurn(f, `autofail-${run}-${turnSeq}`, pick(failures));
           assert.equal(f.sends.length, before, "错误/中止绝不发送续跑");
           const after = f.goal();
-          assert.equal(after.obstruction?.reason === "user_stopped" || after.obstruction?.reason !== undefined, true, "失败/中止必须留下阻碍或已停原因");
+          // R89：paused 是更高优先级的显式停止意图，暂停下取消只记诊断 lastTurn，不再额外叠写 user_stopped。
+          assert.equal(after.paused === true || after.obstruction !== undefined, true, "失败/中止必须留下阻碍或已停/暂停原因");
         } else if (roll < 0.52) {
           // 用户点继续：只有真正恢复时才可能发送。
           userAction = true;
@@ -629,7 +632,7 @@ test("派单143-B §七 随机事件序列（固定种子）：约束始终成�
           await flush(10);
           assert.ok(f.sends.length - before <= 1);
         } else {
-          // 实时 running 且目标已停 → 对话中不绿；否则无停止原因才绿。
+          // 实时 running 且目标已停 → 普通受阻呈对话中不绿；R89 user_stopped 锁存如实呈已停（会话运行中，目标保持停止）。
           f.agent().status = "running";
           const d = f.decision();
           if (d.state === "paused") {
@@ -637,6 +640,9 @@ test("派单143-B §七 随机事件序列（固定种子）：约束始终成�
           } else if (d.state === "running") {
             assert.equal(d.reason, null);
             assert.equal(f.decision().action, "none");
+          } else if (d.state === "stopped" && d.reason === "user_stopped") {
+            assert.equal(d.text, "已停 · 上一回合被中止（会话运行中，目标保持停止）");
+            assert.equal(d.action, "none");
           } else {
             assert.equal(d.state, "conversing");
             assert.ok(d.reason !== null);

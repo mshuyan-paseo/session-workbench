@@ -131,6 +131,12 @@ export const goalLastTurnSchema = z.object({
   cancelReason: z.string().max(200).optional(),
   /** 派单 143-B / R56：该回合的 canceled/failed 由确定的切换事件造成（账号切号守卫忙、Provider/模型切换），不算停止/故障。 */
   interruptedBySwitch: z.boolean().optional(),
+  /**
+   * R89：该 canceled 是宿主用新回合替代旧回合（pendingTurnClaim="replacement"）造成的受控插队——
+   * 事件时 nextTurnPending=true，或同回合实时 running/nextTurnPending、或后继新回合已出现。
+   * 仅作回合事实/审计：不派生 user_stopped，不参与可续跑结果判定，不跨回合粘滞。
+   */
+  interruptedByReplacement: z.boolean().optional(),
   /** R57 第三轮：由启动/重连补判从公开宿主事实恢复（与迟到 turn.after 按 turnId 幂等）。 */
   recovered: z.boolean().optional(),
   at: z.number().int().nonnegative(),

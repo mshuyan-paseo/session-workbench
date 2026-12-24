@@ -93,10 +93,25 @@ test("decide 5 运行中：只有实时在跑/有排队回合且无未解除停�
 });
 
 // ---- 第 6 行：对话中 ----
-test("decide 6 对话中：目标受阻或已停时真实会话在跑 → 未运行 · 原因，不因对话变绿", () => {
+test("decide 6 对话中：目标受阻或已停时真实会话在跑 → 未运行 · 原因，不因对话变绿；R89 user_stopped 锁存例外地如实报已停+会话运行中", () => {
+  // R89：user_stopped 是持久“目标已停”锁存。真 Stop 后外部通知短时唤起时，宿主 running 但目标仍停；
+  // 必须报 stopped/reason=user_stopped，文案明确会话运行中而目标保持停止，绝不谎称会话“未运行”。
+  for (const livePatch of [{ status: "running" }, { status: "idle", nextTurnPending: true }]) {
+    const r = d(doc({ obstruction: { reason: "user_stopped", since: NOW - 1 } }), live(livePatch));
+    assert.equal(r.state, "stopped");
+    assert.equal(r.reason, "user_stopped");
+    assert.equal(r.text, "已停 · 上一回合被中止（会话运行中，目标保持停止）");
+    assert.notEqual(r.state, "running");
+    assert.notEqual(r.state, "conversing");
+    assert.equal(r.action, "none");
+  }
+  // 空闲稳态仍用原短文案，不追加“会话运行中”。
+  const idleStopped = d(doc({ obstruction: { reason: "user_stopped", since: NOW - 1 } }), live({ status: "idle" }));
+  assert.equal(idleStopped.state, "stopped");
+  assert.equal(idleStopped.text, "已停 · 上一回合被中止");
+
   const cases: Array<[GoalObstruction, string]> = [
     [{ reason: "turn_failed", since: NOW - 1 }, "未运行 · 回合失败"],
-    [{ reason: "user_stopped", since: NOW - 1 }, "未运行 · 上一回合被中止"],
     [{ reason: "max_continuations", since: NOW - 1 }, "未运行 · 续跑次数已用尽"],
     [{ reason: "unrecoverable", since: NOW - 1 }, "未运行 · 不可恢复错误"],
     [{ reason: "too_frequent", since: NOW - 1 }, "未运行 · 续跑过于频繁"],
@@ -114,6 +129,24 @@ test("decide 6 对话中：目标受阻或已停时真实会话在跑 → 未运
       assert.equal(r.action, "none");
     }
   }
+});
+
+test("R89 decide：interruptedByReplacement 的 canceled 回合不作为可续跑结果，空闲保守 unknown、不冒充已停；真实结果/显式继续仍可用", () => {
+  const replaced = doc({
+    lastTurn: { turnId: "t-replaced", outcome: "canceled", at: NOW - 1, interruptedByReplacement: true } as any,
+  });
+  const idle = d(replaced, live({ status: "idle" }));
+  assert.equal(idle.state, "unknown");
+  assert.equal(idle.cause, "turn_unknown");
+  assert.equal(idle.action, "none");
+  // 旧形如带 R 的 canceled 即使在 idle 也不报 user_stopped（那是锁存 obstruction 的职责）。
+  assert.notEqual(idle.state, "stopped");
+  // 后继真实/外部回合完成即覆盖 lastTurn；这里验证显式继续的既有优先权不被 R 阻断。
+  const resumed = d({ ...replaced, resumeRequestedAt: NOW }, live());
+  assert.equal(resumed.state, "resuming");
+  assert.equal(resumed.action, "continue");
+  // 切号归因与替换归因互不冒充：仅 interruptedBySwitch 走 switchRelay 路径，R 不给自动 continue。
+  assert.equal(d({ ...replaced, switchRelay: { id: "sw1", at: NOW } as any }, live()).action, "continue");
 });
 
 // ---- 第 7 行：等待子任务 ----
@@ -251,7 +284,8 @@ test("decide 优先级：暂停 > 未知(无快照) > 等待你 > 运行中/对�
   // 等待你压过运行中。
   assert.equal(d(doc(), live({ status: "running", pendingPermissions: [1] })).state, "waiting_user");
   // 运行中/对话中压过等待子任务。
-  assert.equal(d(doc({ obstruction: { reason: "user_stopped", since: NOW } }), live({ status: "running", waitingOn: 2 })).state, "conversing");
+  assert.equal(d(doc({ obstruction: { reason: "user_stopped", since: NOW } }), live({ status: "running", waitingOn: 2 })).state, "stopped");
+  assert.equal(d(doc({ obstruction: { reason: "no_progress", since: NOW } }), live({ status: "running", waitingOn: 2 })).state, "conversing");
   assert.equal(d(doc({ lastTurn: completed() }), live({ status: "running", waitingOn: 2 })).state, "running");
   // 等待子任务（idle）压过受阻/已停事实：设计第三节顺序 7 先于 8/9。
   assert.equal(d(doc({ obstruction: { reason: "turn_failed", since: NOW }, lastTurn: completed() }), live({ waitingOn: 1 })).state, "waiting");

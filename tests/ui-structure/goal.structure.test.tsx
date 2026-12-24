@@ -526,6 +526,34 @@ test("GoalPanel 恢复失败：脱敏错误展示不吞异常（REQ-17 §3.3）"
   await unmountStructure(renderer);
 });
 
+test("R89 已停锁存遇外部通知短时运行：胶囊仍「已停」不谎称运行中/未运行，面板如实写会话运行中而目标保持停止", async () => {
+  setGoalSnapshot("agent-a", goalDoc({ obstruction: { reason: "user_stopped", since: 1 } }));
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "running", nextTurnPending: true } as any;
+  const Component = pillComponent("session-goal");
+  const pill = await pillNode(Component, pillProps());
+  expect(pill.label).toBe("已停");
+  expect(pill.label).not.toContain("运行中");
+  expect(pill.label).not.toContain("未运行");
+  // 面板：不再显示自相矛盾的“执行：未运行 · 上一回合被中止”，而明确目标仍停。
+  const renderer = await renderStructure(h(GoalPanel, panelProps()));
+  let texts = textsOf(renderer.toJSON()).join(" ");
+  expect(texts).toContain("执行：已停 · 上一回合被中止（会话运行中，目标保持停止）");
+  expect(texts).not.toContain("执行：未运行");
+  expect(texts).toContain("直接发消息即可恢复");
+  assertNoNestedButtons(renderer.toJSON());
+  await unmountStructure(renderer);
+  // 外部通知回合结束回到 idle：仍保持已停，文案回到原短句，不出现虚假绿色。
+  harness.clientState.agents[0] = { ...harness.clientState.agents[0], status: "idle", nextTurnPending: undefined } as any;
+  expect((await pillNode(Component, pillProps())).label).toBe("已停");
+  const rendererIdle = await renderStructure(h(GoalPanel, panelProps()));
+  const textsIdle = textsOf(rendererIdle.toJSON()).join(" ");
+  expect(textsIdle).toContain("执行：已停 · 上一回合被中止");
+  expect(textsIdle).not.toContain("（会话运行中，目标保持停止）");
+  await pressByLabel(rendererIdle, "继续目标模式");
+  expect(harness.rpcCalls.some(c => c.name === goalControlRpc.name && c.input?.action === "resume" && c.input?.agentId === "agent-a")).toBe(true);
+  await unmountStructure(rendererIdle);
+});
+
 test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §3.4 结构测试）", async () => {
   const Component = pillComponent("session-goal");
   setGoalSnapshot("agent-a", goalDoc({ text: "会话甲的目标全文" }));
