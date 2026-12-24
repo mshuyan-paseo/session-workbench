@@ -82,7 +82,13 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 2);
     await pill().waitFor({ state: 'visible' });
     assert.equal(await pill().textContent(), '批注 · 2');
-    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
+    // 派单 226 阶段二诊断：宿主忠实替身按真实节奏用 setTimeout 异步发布聚合附件，旧修订（批注 · 1）与新修订
+    // 在待发布窗口内 attachmentCount 都等于 1；仅等 count===1 会在负载下提前读到旧修订。这里必须等发布快照
+    // 真正推进到包含第二问的「批注 · 2」，下方 identifier/text 断言保持原样（不放宽，只补齐就绪门）。
+    await page.waitForFunction(() => {
+      const items = window.fixture.attachmentItems('a1');
+      return items.length === 1 && items[0].identifier === '批注 · 2' && items[0].text.includes('第二问');
+    });
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
     const items = await attachmentItems();
     assert.equal(items[0].identifier, '批注 · 2');
