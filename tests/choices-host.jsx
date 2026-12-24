@@ -1,5 +1,5 @@
 import React, { createContext, forwardRef, useContext, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
+import { actionSubmitsSelections, choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
 import { clearChoiceDraftsForAgent } from './client/choices/draft-store.ts';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
 import { lightTheme, darkTheme } from './tests/host-theme.mjs';
@@ -303,12 +303,14 @@ function doChoicesRpc(input) {
     const mode = card.mode ?? 'multi';
     const note = typeof input.note === 'string' ? input.note.trim() : '';
     if (mode === 'single' && input.selectedIds.length > 1) return Promise.reject(new Error('单选卡片最多只能选择 1 项'));
+    // 派单 207-A S-02：替身服务端与真实服务端/客户端共用唯一权威 actionSubmitsSelections（省略口径一致）。
+    const submits = actionSubmitsSelections(action);
     if (mode === 'text') {
-      if (action.submitsSelections !== false && (card.noteRequired ?? true) && !note) return Promise.reject(new Error('文本回答不能为空，请输入回答或选择推荐答案'));
-    } else if (action.submitsSelections !== false && input.selectedIds.length === 0) {
+      if (submits && (card.noteRequired ?? true) && !note) return Promise.reject(new Error('文本回答不能为空，请输入回答或选择推荐答案'));
+    } else if (submits && input.selectedIds.length === 0) {
       return Promise.reject(new Error('请至少选择一项后再提交'));
     }
-    const selectedIds = mode === 'text' || action.submitsSelections === false ? [] : input.selectedIds;
+    const selectedIds = mode === 'text' || !submits ? [] : input.selectedIds;
     const sub = { action: input.actionId, selectedIds, ...(note ? { note } : {}), messageId, submittedAt: now, sendFailed: false };
     const recorded = { ...doc, cards: { ...doc.cards, [input.cardId]: { ...card, submission: sub } } };
     controls.setAgentMetadata(agentId, { [CHOICES_METADATA_KEY]: recorded });

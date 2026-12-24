@@ -11,6 +11,8 @@
 - 来源：用户原始指令（2026-12-19 用户批准，`paseo-island/dispatch-52-session-workbench.md` 第 2/§1 节；2026-12-20 用户实机反馈「当前目标胶囊没有看到编辑，暂停继续，删除等功能只能看到目标文字」，要求参考 Codex 做目标时的功能面板重做，`paseo-island/dispatch-74-sw-codex-panel-and-pause.md`；2026-12-20 用户实机反馈点击「编辑」白屏、「完成」与「删除」功能重复，`paseo-island/dispatch-79-sw-edit-fix-and-real-ui-e2e.md`；2026-12-21 用户确认 R36 目标面板官方 Markdown 渲染并移除面板编辑，`paseo-island/dispatch-106a-r36-sw-markdown.md`）
 - 原始需求：会话处于目标模式时，输入框上方显示极简目标胶囊；点开能看到目标全文、状态、当前 Provider/模型与续跑次数；用户可以原地编辑目标（保存即更新胶囊，默认立即通知会话按新目标执行，也可关闭通知），也可以删除目标（二次确认防误触；删除即彻底退出目标模式，正在运行时同步通知 AI 终止循环）；删除/完成/取消/归档后胶囊立即隐藏；操作失败在面板内看到脱敏错误信息。派单 74 用户增补：面板必须提供编辑、暂停/继续、标记完成、删除的完整功能按钮（参考 Codex 目标功能面板，用本插件方式实现），长目标文本绝不可把操作按钮顶出弹层裁切边界。派单 79 用户修订：① 点击「编辑」绝不可白屏（移动端底抽屉静态测高下根容器 flex:1 塌陷根治）；② 「完成」与「删除」功能重复（都停止循环、隐藏胶囊、运行中通知 AI 停止），面板移除「完成」按钮，仅保留编辑/暂停·继续/删除三正交按钮（Codex 目标命令只有 set/pause/resume/clear 四个正交操作，Paseo 0.22.1 app.asar 核实无单独「完成」命令）；服务端 complete RPC 与 AI session_goal_complete 工具保留向后兼容。派单 79 批注 2 修订：退出目标按钮统一改名为与 Codex 一致的「清除」（accessibilityLabel「清除会话目标」，红色危险态与 Trash2 保留；二次确认文案「清除后将彻底退出目标模式；若会话正在运行，会同步通知 AI 终止目标循环。确认清除？」；确认按钮「确认清除」/取消「取消清除」）；服务端 action delete 与历史 status deleted 不变保向后兼容。批注 1 修订：白屏已在手机端实证、电脑端尚未测过，要求桌面与移动两端全部操作与边界充分测试（空白禁用保存/返回不丢原目标/保存失败保留草稿/暂停继续切换与失败/清除确认链路/加载与错误态无塌陷/需求面板折叠展开关单清理）。派单 106-A（R36，2026-12-21 用户确认，`paseo-island/dispatch-106a-r36-sw-markdown.md`）修订：① 目标面板查看态改经 Paseo 官方 `<Markdown>` 组件渲染 `goal.text`；② 彻底移除面板「编辑」按钮与原地编辑态，顶部仅保留「暂停/继续」与「清除」，后续修改目标直接在对话里让 AI 调整（或经 Command Center 全屏编辑屏）；③ Command Center `GoalEditScreen`/`GoalEditor`/`useGoalEditorState`（含 SW-1 baseText 防丢草稿）与服务端 `goalControlRpc` `update` 动作完整保留（协议向后兼容）；④ `shared/goal/prompt.ts` 唯一权威常量 `GOAL_MARKDOWN_FORMAT_RULE` 统一接入启动提示、权威规则 6 更新指引与 `session_goal_start`/`session_goal_update` 工具描述（极简 Markdown 排版，零裸 /goal）。
 - 验收场景与真实宿主契约：
+  > **派单 207-A R78 修订（优先于下文旧口径）**：目标胶囊 `ComposerPill.title`（宿主同时用作无障碍标签与悬停 tooltip）改为只输出 `goalPillTitle(runtime)` 的极简短标题「会话目标 · <短状态>」，绝不把整篇目标/Markdown 原文/原因/日期放进 title（用户原话「悬停不必展示这个面板」，PC 截图显示旧 title 被宿主渲染成盖满半屏的未渲染 Markdown 暗灰大框）；`goalPillAccessibilityLabel` 仅保留为纯完整摘要辅助函数，不再喂给宿主 title。桌面点击打开的 `GoalPanel` 对齐移动端清爽卡片风格（用户原话「pc上的目标面板要按照移动端风格做」）：宽 432px（420–440 内，web 受 `maxWidth:"72vw"` 约束）、水平 12 / 底部 8 / gap 8 留白、字号≥13、按钮高 36/竖向留白 8 与 390px 移动端一致；顶部固定状态与暂停·继续/清除操作栏 + 1px 分隔线、中间官方 Markdown 独立滚动、底部元信息行；有 goal `flex:1` / `!goal` `flexShrink:1` 与 ScrollView 不设 `flexGrow:1` 的双态测高契约零回归。详见 REQ-34。
+
   1. 真实宿主中目标持久化于 `agent.metadata["session-workbench-goal"]`，客户端经官方 `useAgent` 原生响应式读取，宿主写入广播后 PC/移动端胶囊同步更新，守护进程重启水合后自动恢复；编辑经 RPC 串行事务 `revision+1`，默认通知经 `paseo.agents.ref().send` 携带唯一 `messageId`（`session-workbench:goal-update:<agentId>:<rev>:<nonce>`）与 `activeTurnBehavior: "steer"`；新建目标（set）同样透传界面默认勾选的通知开关，`notify: true` 时按派单 67 语义收口：新建发唯一 `messageId`（`session-workbench:goal-set:<agentId>:<rev>:<nonce>`）启动通知，替换已有生效目标发变更通知（`goal-update`），缺省/false 仅保存，发送失败按「目标已保存，但通知发送失败」明确报错。
      目标创建入口自派单 63 起含面板/Command Center set 与 AI 经确定性边界核实的 `session_goal_start` 自启（REQ-18）；面板 set/update/delete 行为不变，AI 自启额外携带 `origin/rationale/triggerMessageId` 来源字段（旧文档按 user 处理）。
   2. 清除（面板按钮名，批注 2；RPC 仍为 `action: "delete"`）时若会话 `status === "running"`，同步发送唯一 `messageId` 的退出指令（含 `<!-- GOAL_CANCELLED -->` 指引）；空闲清除不发指令；任何待发续跑定时器被取消；面板写操作有互斥锁，失败展示脱敏错误不吞异常。
@@ -569,7 +571,7 @@
   - `tests/goal/trigger-source.test.ts` :: `start 允许：续跑之后用户新消息 steer 进来（最新入站是真实用户）→ 成功`
   - `tests/goal/trigger-source.test.ts` :: `start 拒绝：整页无入站消息（纯 AI 输出回合）→ 拒绝且不写数据`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 来源精简（派单91）：origin ai + rationale + history 齐全时滚动区仅展示 goal.text，整个面板绝不渲染来源/理由（REQ-18）`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊（R57）：可见文案状态词优先，AI 来源完整保留在无障碍标签/提示（REQ-18）`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊（R57/R78）：可见文案状态词优先，title 仅保留极简短标题；AI 来源只留服务端留痕，未经 title 泄露（REQ-18）`
   - `tests/browser.mjs` :: `派单79 G8: 8000 字长目标`
   - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
 
@@ -1148,6 +1150,66 @@
   - `tests/choices-r74-browser.mjs` :: `R74 390窄屏: 默认精简、背景/选项详情可点开、推荐标签可见；所有可点控件热区≥40且零横向溢出`
   - `tests/choices-r74-browser.mjs` :: `R74 390窄屏: 同时展开长背景+多个长选项详情——中间可纵向滚动、底部提交/取消吸底始终在视口内、零横向溢出`
   - `tests/choices-r74-browser.mjs` :: `R74 390窄屏: 纯文字问答推荐条目卡片——点主体填入 label、点独立详情只展开理由不覆盖输入框，控件热区≥40且零横向溢出`
+### REQ-34：R78 PC 目标胶囊悬停收敛为极简短标题 + 桌面目标面板对齐移动端清爽卡片风格（派单 207-A，2026-12-24 用户新需求）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 207-A R78）——用户原话「pc上的目标面板要按照移动端风格做」且明确「悬停不必展示这个面板」，附 PC 截图：悬停目标胶囊时宿主把 `ComposerPill.title` 渲染成盖满半屏的未渲染 Markdown/Markdown 纯文本暗灰 tooltip。
+- 原始需求：R78 用户新需求（原话「pc上的目标面板要按照移动端风格做」且明确「悬停不必展示这个面板」）：①取消悬停大框——在 `index.client.tsx` 与 `client/goal/goal-view.ts` 把传给 `ComposerPill` 的 `title` 收敛为极简短标题（`会话目标` 或 `会话目标 · <短状态>`，如 `会话目标 · 运行中`/`会话目标 · 等待你确认`/`会话目标 · 等待重试`，≤24 字），绝不再把整篇 `doc.text`/Markdown 原文/原因/日期/次数拼进 `ComposerPill.title`，对齐需求胶囊 `title:"需求清单"` 的克制风格；若保留纯无障碍摘要函数 `goalPillAccessibilityLabel` 也不得将长正文作为 `ComposerPill.title`；②PC 点击目标面板对齐移动端风格——桌面 `GoalPanel` 宽 420–440px（取 432，受 `maxWidth:"72vw"` 约束）、与移动端一致的留白/字号/按钮高度与视觉层次、顶部固定状态与暂停继续/清除操作栏+1px分隔线+中间官方 Markdown 独立滚动+底部元信息行，保持双态测高契约零回归；③全屏编辑屏与只读三段骨架零回归。
+  1. **根治①（取消悬停大框）细则**：在 `index.client.tsx` 与 `client/goal/goal-view.ts` 中，将传给 `ComposerPill` 的 `title` 收敛为极简短标题（`会话目标` 或 `会话目标 · <短状态>`），绝不再把整篇 `doc.text`/Markdown 原文拼进 `ComposerPill.title`；对齐需求胶囊 `title: "需求清单"` 的克制风格。若仍保留纯无障碍摘要函数 `goalPillAccessibilityLabel`，仅供面板/测试等辅助使用，不得作为 `ComposerPill.title` 触发悬停大面板。
+  2. **根治②（PC 点击目标面板对齐移动端风格）**：核对 `client/goal/goal-panel.tsx`（以及移动端 `compact=true` 与桌面 `compact=false` 的差异），把桌面端点击打开的 `GoalPanel` 统一对齐移动端清爽卡片风格——更舒适的桌面宽度（420–440px，取 432px，并受 `maxWidth:"72vw"` 约束，560px 窄桌面视口实测收至 403.2px）、与移动端一致的清爽留白/字号/按钮高度与视觉层次（水平 12、底部 8、gap 8；状态/按钮/元信息字号≥13；按钮 `minHeight:36`、竖向留白 8、圆角 6、1px 描边）、顶部固定状态与「暂停/继续」「清除」操作栏 + 1px 分隔线 + 中间官方 `<Markdown>` 独立滚动正文区 + 底部元信息行；保持双态测高契约（`goal ? flex:1 : flexShrink:1`、`ScrollView` 不设 `flexGrow:1`、`contentContainerStyle` 仅 `paddingBottom:4`）零回归。
+  3. 全屏 `GoalEditScreen`/`GoalEditor`（Command Center 设置目标）行为与 SW-1 防丢草稿不变；暂停/继续/清除二次确认与只读三段骨架零回归。
+- 验收场景与真实宿主契约：
+  1. 真实宿主 `ComposerPill` 把 `title` 同时作为无障碍标签与悬停 tooltip（tests/browser-host.jsx 的 `aria-label={title}` 忠实复现）；目标正文无论多长、是否 Markdown、是否 AI 自启，`title` 只能是对应运行时短状态词映射的 `会话目标 · <短状态>`，不得出现 `###`、正文摘要、原因、日期或「AI 根据你的消息启动」。可见 `label` 仍为 `goalPillLabel` 短状态（等待重试为本地时间+续跑）。
+  2. 桌面 `GoalPanel` 在 1280 浅/深色下宽 432px、`maxWidth` 为 72vw、字号/按钮高度/留白与 390px 移动端一致；浅/深主题真实切换、长 Markdown 正文块级渲染并在中间 ScrollView 独立滚动、顶部操作栏与底部元信息固定不裁切；403.2px 约束实测生效；`!goal` 加载态桌面/移动端均 `flexShrink:1` 无 `flex:1` 塌陷。
+  3. 证据：红基线旧代码 `tests/browser.mjs` 在 R57-P1 实测 `aria-label='目标，网络超时 · 2026-12-24 11:06 重试 · 短目标：…'` 与期望 `会话目标 · 等待重试` 不符（`artifacts/self-check-204/fix-207a/logs/red-207a-r78-browser.log`）；旧 UI 结构 4 红（`red-207a-r78-structure.log`）；修后结构 43/43、真实无头浏览器 72 checks 全 PASS，截图落盘 `artifacts/self-check-204/fix-207a/screenshots/`：`r78-desktop-light-1280.png`、`r78-desktop-dark-1280.png`、`r78-goal-panel-light-1280.png`、`r78-goal-panel-dark-1280.png`、`r78-mobile-390-light.png`、`r78-goal-panel-mobile-390.png`、`r78-goal-pill-light-1280.png`、`r78-goal-pill-dark-1280.png`、`r78-goal-pill-mobile-390.png` 与 `r78-evidence.json`（胶囊 title/label、面板几何/字号/按钮高度对比）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/ui-structure/goal.structure.test.tsx` :: `R78 胶囊 title 收敛`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `R78 桌面 GoalPanel 对齐移动端卡片`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel：桌面 R78 卡片宽 432`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊（R57/R78）`
+  - `tests/browser.mjs` :: `R78 真实无头浏览器`
+  - `tests/browser.mjs` :: `R57追加-P1/R78 等待重试胶囊`
+  - `tests/browser.mjs` :: `R57-P2 汇总`
+
+### REQ-35：派单 207-A 阶段二根治——R50×R57 答卡身份、缺省动作语义、锁外发送/超时、节流与淘汰边界、远端迟到句柄、底线抬升与邮箱/SDK logger（S-01～S-06 / C-03 / C-04）
+- 状态：`active`
+- 来源：权威审计 `artifacts/self-check-204/audit-205-a.md` S-01（必修）、S-02（建议必修）、S-03（高价值）、S-04/S-05/S-06（可选优化）、C-03/C-04（底线抬升与现时态）；用户派单 207-A。
+- 原始需求：派单 207-A 阶段二集中根治 S-01～S-06 / C-03 / C-04：S-01 唯一身份识别只认 `session-workbench:goal-continue:` 与 `session-workbench:goal-relay:`（不认 `session-workbench:choices:`），用户答卡按真实用户主动交互回合处理（不置 autoTurn、不累计续跑/无进展计数，清零进度并清除可恢复阻碍，手动暂停仍不被解除）；S-02 在 `shared/choices.ts` 建唯一权威 `actionSubmitsSelections(action)` 统一前后端省略口径（主要动作默认提交、次要动作默认不提交）；S-03 `ChoiceService.submit` 将 `send()` 移出元数据事务锁，两阶段落盘+锁外有界超时发送+失败短事务回写 `sendFailed:true` 保留 submission 与幂等 messageId；S-04 warning 节流键 `${agentId}:${cardId}` 且有界 256、S-05 过期未提交卡纳入 MAX_CARDS 淘汰候选、S-06 `hosts.client` 3s 超时后迟到 routed API 立即 dispose；C-03 `requirements.paseo` 抬至 `>=0.22.4`、同步共享门禁/连接模板、删 `guardMainSession` 的 `agents.get` 死分支与旧措辞；全部 `redactPrivateText`/`formatDisplayError` 出口遮蔽普通邮箱；自建 `createLeanHostClient` 注入 `createSanitizedSdkLogger`；`OVERVIEW.md` 增 `### Unreleased` 且版本号保持 0.5.2。
+  1. **S-01 细则**：唯一身份识别只认 `session-workbench:goal-continue:` 与 `session-workbench:goal-relay:`；用户答卡（`session-workbench:choices:*`）按真实用户主动交互回合处理——不置 autoTurn、不累计续跑/无进展计数，清零进度并清除可恢复阻碍（手动暂停仍不被解除）。
+  2. **S-02**：`shared/choices.ts` 唯一权威 `actionSubmitsSelections(action)`；显式布尔优先，省略时主要动作默认提交、次要动作（secondary）默认不提交；schema 归一化/服务端校验/客户端禁用与载荷共用，前后端与旧持久化卡一致。
+  3. **S-03**：`ChoiceService.submit` 将 `send()` 移出 metadata 事务锁——阶段 1 短事务落盘提交态后立即释放锁；锁外有界超时发送；失败/超时进短事务标记 `sendFailed:true`（保留已有 submission 不回退 pending、幂等 messageId 不变、重试同号）；慢/挂 send 不阻塞同会话目标/需求写入。
+  4. **S-04/S-05/S-06**：warning 节流键 `${agentId}:${cardId}` 且有界 256、dispose 清空；过期未提交卡纳入 `MAX_CARDS` 淘汰候选、活跃未过期待确认卡永不淘汰；`hosts.client` 3s 超时后迟到 routed API 立即 `dispose()`。
+  5. **C-03/C-04**：`requirements.paseo` 抬至 `>=0.22.4` 并同步共享门禁/连接模板；删除 `guardMainSession` 的 `agents.get` 死分支与 0.22.4「旧宿主」措辞；全部 `redactPrivateText`/`formatDisplayError`/`sanitizeText`/`sanitizeError` 出口遮蔽普通邮箱（含句末标点紧邻形态）；自建 `createLeanHostClient` 注入共享 `createSanitizedSdkLogger`。
+- 验收场景与真实宿主契约：
+  1. 忠实 `R57FakeHost`（`messageId.startsWith("session-workbench:")` 投影与真实 0.22.4 宿主一致）+ 真实 `GoalEngine`/`MetadataTransactionManager`：活跃目标连续 3 次纯文本答卡 `noProgressCount` 恒 0、无 `autoTurn`、无 `no_progress`；`goal-continue/goal-relay` 仍累计无进展；真实用户消息与答卡均清除 `no_progress`/`turn_failed` 阻碍并清零计数；暂停不被答卡解除。
+  2. `ChoiceService`/`ChoiceStore`/真实 `MetadataTransactionManager`：慢 send 挂起期间同 agent 目标 + 需求写入在 send 释放前完成；在途重复提交只发送一次且首写获胜；挂死 send 有界超时返回 `send_failed` 保留 submission，重试同 messageId 恢复，迟到 reject 零未处理拒绝；跨会话同 `c-1` 首次失败各自告警且邮箱/凭据脱敏；300 个不同键后节流表稳定 256 并淘汰最旧键；22 张含 5 张过期未提交+17 张活跃卡创建新卡后淘汰 3 张最旧过期卡、活跃卡全保留；全活跃超限时绝不淘汰活跃卡。
+  3. 远端探针：真实 `evaluateRemoteWait` 在 `hosts.client` 超过 3s 未返回时 fail-closed `childrenUnknown`，迟到 resolve 后 `dispose` 恰好 1 次、不再查询；快速路径用完即释放 1 次。
+  4. 真实浏览器：`choices-r50-browser.mjs` 新增 S-02 桌面 1280 回归——省略 `submitsSelections` 的缺省主动作勾选后提交携带所选；缺省次要动作（暂不决定）多选零勾选与文本空回答均可提交并关闭面板（旧代码红→修后 15/15）。
+  5. 收口：`sync-gates --check --repos session-workbench,paseo-island-reporter` PASS；`guardMainSession` 源码无 `agents.get` 分支；共享 SDK logger 与本地邮箱兜底断言通过。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/goal/r57-r50-cross.test.ts` :: `S-01 红绿基线`
+  - `tests/goal/r57-r50-cross.test.ts` :: `S-01 对照`
+  - `tests/goal/r57-r50-cross.test.ts` :: `S-01 阻碍恢复`
+  - `tests/goal/r57-r50-cross.test.ts` :: `S-01 暂停保护`
+  - `tests/choices/audit-s02-defaults.test.ts` :: `S-02 契约`
+  - `tests/choices/audit-s02-defaults.test.ts` :: `S-02 schema 归一化`
+  - `tests/choices/audit-s02-defaults.test.ts` :: `S-02 服务端多选`
+  - `tests/choices/audit-s02-defaults.test.ts` :: `S-02 服务端文本`
+  - `tests/choices/audit-s02-defaults.test.ts` :: `S-02 服务端旧文档兼容`
+  - `tests/choices-r50-browser.mjs` :: `派单207-A S-02 桌面真实浏览器`
+  - `tests/choices/audit-s03-hardening.test.ts` :: `S-03 对抗`
+  - `tests/choices/audit-s03-hardening.test.ts` :: `S-03 并发幂等`
+  - `tests/choices/audit-s03-hardening.test.ts` :: `S-03 有界超时与失败回写`
+  - `tests/choices/audit-s03-hardening.test.ts` :: `S-04 warning 节流键含 agentId`
+  - `tests/choices/audit-s03-hardening.test.ts` :: `S-04 warning 节流表有界`
+  - `tests/choices/audit-s03-hardening.test.ts` :: `S-05 MAX_CARDS 淘汰`
+  - `tests/goal/audit-s06-remote-probe-dispose.test.ts` :: `S-06 超时后迟到路由 API 立即释放`
+  - `tests/goal/audit-s06-remote-probe-dispose.test.ts` :: `S-06 正常快速路径`
+  - `tests/shared/audit-r207a-email-logger.test.ts` :: `R207A 邮箱横扫`
+  - `tests/shared/audit-r207a-email-logger.test.ts` :: `R207A SDK logger`
+  - `tests/shared/audit-r207a-email-logger.test.ts` :: `R207A 自建 lean client`
+  - `tests/shared/host-install-manifest.test.ts` :: `派单154-B R53 宿主安装契约`
 
 
 ## 非目标与显式取舍
@@ -1166,6 +1228,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-24`（派单 207-A / R78 + S-01～S-06 + C-03/C-04，基线 dev v0.5.2 `28d6539f`，仅推 `dev` 不发版不改版本号/不动 main/不打 tag/不装机）：**阶段二集中根治**。新增 REQ-34（R78：目标胶囊 `ComposerPill.title` 改 `goalPillTitle(runtime)` 极简短标题「会话目标 · 短状态」≤24 字，根治 PC 悬停长 Markdown tooltip；桌面 GoalPanel 宽 432 受 maxWidth 72vw 约束、与移动端一致的字号≥13/按钮高 36/留白，三段骨架与双态测高零回归；旧 `goalPillAccessibilityLabel` 悬停原文断言按 R78 需求依据同步为短 title 断言，纯函数保留为辅助摘要不再喂给宿主）与 REQ-35（S-01 唯一 `isGoalManagedMessageId` 仅认 goal-continue/goal-relay + `user-card` 用户交互语义，S-02 `actionSubmitsSelections` 统一省略口径，S-03 submit 两阶段锁外有界发送+失败短事务回写，S-04 节流键 `${agentId}:${cardId}` 有界 256，S-05 过期未提交卡纳入淘汰，S-06 迟到 routed API 立即 dispose；C-03 manifest >=0.22.4 + 清 `agents.get` 死分支，`wake-bootstrap` 注入共享 `createSanitizedSdkLogger`，邮箱横扫新增残余邮箱兜底覆盖句末标点）。先红后绿：旧代码新增定向测试 13 红 2 绿对照 → 修后 17/17；旧 UI 结构 4 红 → goal.structure 43/43；旧真实浏览器捕获旧长 title 红基线 → browser 72/72；旧 S-02 浏览器红 → choices-r50-browser 15/15。全套门禁与证据 `artifacts/self-check-204/fix-207a/`（不入 Git）。
 
 - `2026-12-24`（派单 200 / R74，独立工作树 `C:\ai-work\sw-r74` 分支 `feat/r74-progressive-choice-card` 基于 `origin/main` v0.5.1 `de41dfbbcc3932168a5ae387f69d8a268605db01`；仅普通推送功能分支待主控验收后授权发版 `v0.5.2`，不合 dev/main、不发版、不打 tag、不装机，插件版本保持 `0.5.1`、SDK 保持 `0.22.4`）：**确认卡片「言简意赅 + 按需展开」两层自包含结构**。先红后绿：在旧 v0.5.1 生产代码未改时先写 R74 测试并跑红基线——`tests/choices/r74-contract.test.ts` 7 条全红（新常量缺失、schema 拒收 detail/recommended、旧提示词缺分层约束、工具描述/服务未透传），`tests/ui-structure/r74-choice-card.structure.test.tsx` 7 条全红（无背景折叠开关/推荐标签/独立详情按钮与历史回看），真实无头浏览器 `tests/choices-r74-browser.mjs` 0 条通过（旧 `storedChoiceCardSchema.strict()` 拒绝持久化卡片 detail 导致待确认胶囊不渲染）；红日志 `artifacts/self-check-133/fix-200/red-r74.log` 不入 Git。实现：①`shared/choices.ts` 导出 `MAX_CARD_DETAIL_LENGTH=2000`/`MAX_ITEM_DETAIL_LENGTH=600`，`choiceCardInputSchema.detail`、`choiceItemSchema.recommended/detail` 可选 trim 限长，`storedChoiceCardSchema`/`choiceCardViewSchema`/`deriveChoiceCardView` 完整透传，`choiceInputKey` 不改；`buildChoicePrompt` 仍为 6 行并新增自包含/分层/精简摘要/折叠 detail 上限/recommended 置顶/不翻聊天记录约束；`server/choices/agent-tools.ts` 同步 description。②`server/choices/service.ts` 持久化卡片 detail（空串/纯空白不落字段），选项新字段随 items 原样落盘，`client/choices/choices-view.ts` 预览视图同步透传。③`client/choices/choice-card.tsx`：头部在标题/导语下方仅 `view.detail` 非空时渲染 `▸ 查看背景与依据` ↔ `▾ 收起背景`（`accessibilityState.expanded`，紧凑 40/桌面 24 热区）；背景正文与选项区进入中间纵向 `ScrollView`（保留换行 pre-wrap；多行/桌面 420、手机 360 既有高度规则不变）；选项行改为外层横向行「左选中区 `flex:1` + 右侧同级独立 `详情 ▸`/`收起 ▾`」，严禁嵌套 Pressable，点详情仅切换该项详述不触碰草稿；`recommended===true` 才显示柔和 accent 混合底色的「推荐」小标签（自动选对比度≥4.5 的主题前景色，浅/深色均通过 WCAG 扫描）；description 单行省略；纯文字问答快捷推荐由窄药丸改为纵向紧凑推荐条目卡片（flex:1 主体 label+推荐+单行 description，点击填 label；右侧独立详情按钮只展开理由不覆盖输入框），输入框与推荐条目一起进入可滚动中间区；历史卡（已提交/发送失败/已过期/已归档/已撤回）保留背景折叠，已提交/发送失败摘要中所选项可展开详述，终态只读以「选项详情回看」列出带 detail 的选项并可按需展开（不渲染任何 checkbox/radio 选择控件）。④`client/choices/pending-choices.tsx` 把列表可见高度预算（桌面 480/手机 560）作为 `maxHeight` 传给展开的 `ChoiceCardSurface`，卡片根 `minHeight:0` 可收缩，头部与底部操作栏固定在滚动区外；同时展开长背景与多个长选项详情时中间滚动、提交/取消吸底在视口与弹层/面板/卡片内、位置稳定，零横向溢出；多卡折叠标题条保持仅 title。⑤测试宿主 `tests/choices-host.jsx` 同步持久化 card detail、映射 `aria-expanded`、Text 以 pre-wrap 保留换行（仅测试替身）。全套 10 项门禁（`suite-lock.mjs` 串行锁零绕过）与真实无头浏览器 1280/390 浅深色截图证据存 `artifacts/self-check-133/fix-200/screenshots/`（均不入 Git），结果见 `fix-200/gates-r74.log`。
 - `2026-12-24`（派单 196 / R196，独立工作树 `C:\ai-work\sw-r50` 分支 `feat/r50-goal-pill-waiting-user-fix` 基于 `origin/main` v0.5.0 `aedc2ab7ca26c1ceaf4a122b93ca799daf0b0d4a`，暂不发版不合 dev/main 不打 tag 不装机，插件版本保持 0.5.0、SDK 保持 0.22.4）：**根治家-pc 真机实测暴露的两处前端投影/无障碍缺陷**。先红后绿（旧 v0.5.0 生产代码未改）：新增 `tests/goal/r196-live-runtime-choices.test.ts` 2 条全红（GoalLiveStore 未观察 metadata，pendingChoicesCount 为 undefined）；新增 `tests/ui-structure/r196-fix.structure.test.tsx` 6 条全红（真实 GoalPill 在 idle+待确认卡时显示「续跑中」非「等待你确认」、GoalPanel 显示「即将继续」非「等待你确认」，单选 Pressable accessibilityState 仅 `{checked:false}` 缺 `selected`）；`tests/choices-r50-browser.mjs` 新增 R196 单选无障碍检查在旧代码失败（前 10 条既有 PASS 后 `aria-selected` 期望 'false' 实际 null）；`tests/browser.mjs` 新增 R196 真实目标胶囊检查在旧代码失败（前 70 条既有 PASS 后 5s 等待「等待你确认」超时，页面实际渲染「续跑中」+「待确认 · 1」）；红日志 `artifacts/self-check-133/fix-196/red-196.log` 不入 Git。实现：①`client/goal/live-runtime.ts`：`GoalLiveFields` 增加 `metadata`/`pendingChoicesCount`/`pendingChoicesEarliestExpiresAt`；`apply` 兼容全量快照 metadata 与缺 metadata 的增量 upsert（保留既有有效 metadata），调用 `shared/choices.ts summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], Date.now())` 派生；`sameFields` 比较等待字段、待确认派生值及 choices 元数据签名（同内容新对象更新不通知、引用稳定，损坏/过期 fail-closed）。②`client/goal/goal-view.ts`：新增导出纯函数 `pendingChoicesLiveFromMetadata(metadataFromAgent, metadataFromStore, now)`，两端取 `agent.metadata[CHOICES_METADATA_KEY]`，以 `choicesDocSchema` 校验有效后优选 `updatedAt` 最新有效文档（损坏不覆盖有效），统一 `summarizePendingChoices(raw, now)` 返回 `{ pendingChoicesCount, pendingChoicesEarliestExpiresAt }`；`useGoalRuntime` 将二者传入客户端 `GoalLiveSnapshot` 并以同一 `now` 调 `decide()`；已有 `goalPillRefreshAt`/定时器按 `recheckAt` 到点强制重渲染，到期自动重算。③`client/choices/choice-card.tsx`：单选行 `accessibilityState={isSingle ? { selected: checked, checked } : { checked }}`；`tests/choices-host.jsx` Pressable 替身补 `aria-selected={accessibilityState?.selected}` 供真实浏览器断言。④`tests/choices-r50-browser.mjs` 新增 R196 缺陷2 桌面 1280 真实浏览器 aria-selected/aria-checked 互斥同步检查；`tests/browser.mjs` 新增 R196 缺陷1 桌面真实无头目标胶囊检查（idle 待确认→等待你确认，running→运行中，waitingOn>0→等待子会话，提交/撤回/TTL 过期自动恢复续跑并产出截图 `r196-goal-pill-waiting-user.png`）；`test:choices-r50-browser` 仍纳入 `verify:ui`。⑤`OVERVIEW.md` 追加 `### Unreleased` 与现时态「前端目标投影与单选无障碍（R196，Unreleased）」说明、历史版本未改；`REQUIREMENTS.md` 新增 REQ-32 并同步非目标与变更记录。全套门禁与真实无头回归结果见 `artifacts/self-check-133/fix-196/gates-196.log`（不入 Git）。

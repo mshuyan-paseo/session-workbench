@@ -395,6 +395,57 @@ try {
     assert.equal(await card.locator('[role="radio"][aria-selected="true"]').count(), 1, '同时仅一个单选项 aria-selected=true');
     await closePanel(page);
   });
+  await check('派单207-A S-02 桌面真实浏览器: submitsSelections 省略时前后端统一——省略的主动作默认提交并携带勾选；省略的次要动作（暂不决定）多选/文本空回答均可提交', async () => {
+    const cases = [
+      {
+        name: 'multi 省略字段的主动作',
+        input: {
+          title: 'S-02 多选缺省主动作', hint: '确认默认提交并携带所选条目',
+          items: [{ id: 'opt-a', label: '条目 A' }, { id: 'opt-b', label: '条目 B' }],
+          actions: [{ id: 'ok_default', label: '确认默认提交', kind: 'primary' }, { id: 'later', label: '暂不决定', kind: 'secondary' }],
+        },
+        run: async card => { await checkboxIn(card, '条目 A').click(); await buttonIn(card, '确认默认提交').click(); },
+        expect: { action: 'ok_default', selectedIds: ['opt-a'] },
+      },
+      {
+        name: 'multi 省略字段的次要动作',
+        input: {
+          title: 'S-02 多选缺省次要动作', hint: '暂不决定无需勾选',
+          items: [{ id: 'opt-a', label: '条目 A' }],
+          actions: [{ id: 'ok_default', label: '确认默认提交', kind: 'primary' }, { id: 'later', label: '暂不决定', kind: 'secondary' }],
+        },
+        run: async card => { await buttonIn(card, '暂不决定').click(); },
+        expect: { action: 'later', selectedIds: [] },
+      },
+      {
+        name: 'text 省略字段的次要动作',
+        input: {
+          title: 'S-02 文本问答缺省次要动作', hint: '暂不决定允许空回答', mode: 'text',
+          items: [{ id: 'q1', label: '好的，继续' }],
+          actions: [{ id: 'ok_text', label: '提交回答', kind: 'primary' }, { id: 'later', label: '暂不决定', kind: 'secondary' }],
+        },
+        run: async card => { await buttonIn(card, '暂不决定').click(); },
+        expect: { action: 'later', selectedIds: [] },
+      },
+    ];
+    for (const c of cases) {
+      await seed(page, [{ input: c.input }]);
+      await page.evaluate(() => { window.fixture.submitCalls = []; window.fixture.sendCalls = []; });
+      await pill(page).click();
+      const card = pendingCard(page, 'c-1');
+      await card.waitFor({ state: 'visible' });
+      // 旧客户端把省略当作非提交：主动作勾选后仍发空 selectedIds；旧服务端把省略当作提交：次要动作空勾选/空回答必拒。
+      await c.run(card);
+      await page.waitForTimeout(280);
+      assert.equal(await page.evaluate(() => window.fixture.sendCalls.length), 1, `${c.name}: 点击后必须成功提交并发送回传，而不是报错停在卡片上（错误：${await card.locator('[role="alert"]').count() ? await card.locator('[role="alert"]').first().textContent() : '无'}）`);
+      const sent = await page.evaluate(() => window.fixture.sendCalls[0]);
+      const payload = JSON.parse(sent.text.split('\n')[1]);
+      assert.equal(payload.action, c.expect.action, `${c.name}: action 正确`);
+      assert.deepEqual(payload.selectedIds, c.expect.selectedIds, `${c.name}: selectedIds 口径正确`);
+      await pill(page).waitFor({ state: 'detached' });
+      assert.equal(await panel(page).count(), 0, `${c.name}: 全部答完后待确认面板自动关闭`);
+    }
+  });
   await ctx.close();
 
   // ---------- 390 窄屏（compact=true） ----------

@@ -15,7 +15,7 @@ import { startWebAnnotations } from './client/annotations/web.ts';
 import { RequirementPanel } from './client/requirements/requirement-panel';
 import { requirementPill, useRequirementView } from './client/requirements/requirement-view';
 import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
-import { goalPillAccessibilityLabel, goalPillLabel, useGoalRuntime, useGoalView } from './client/goal/goal-view';
+import { goalPillLabel, goalPillTitle, useGoalRuntime, useGoalView } from './client/goal/goal-view';
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
 import { registerChoicePill } from './client/choices/pending-choices.tsx';
@@ -36,8 +36,9 @@ function createGoalPillItem(store: GoalLiveStore) {
     const runtime = useGoalRuntime(agentId, store);
     if (!goalVisible(goal)) return null;
     const now = Date.now();
-    // 可见 label 服从宿主 maxWidth:160 的紧凑排版；title 是真实 ComposerPill 的 accessibilityLabel+tooltip，保留完整信息。
-    return <ComposerPill icon="Target" title={goalPillAccessibilityLabel(goal, runtime, now)} label={goalPillLabel(goal, runtime, now)}
+    // R78：可见 label 只显示短状态；title 是真实 ComposerPill 的 accessibilityLabel+悬停 tooltip，
+    // 只传极简短标题「会话目标 · 短状态」，绝不把整篇目标/Markdown 原文交给宿主渲染成半屏 tooltip。
+    return <ComposerPill icon="Target" title={goalPillTitle(runtime)} label={goalPillLabel(goal, runtime, now)}
       onPress={() => openPopover(props => <GoalPanel key={agentId} {...props} store={store} />)} />;
   };
 }

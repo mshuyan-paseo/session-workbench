@@ -63,6 +63,9 @@ export function createFakePaseo() {
             calls.refresh.push(agentId);
             const failure = failReads.get(agentId);
             if (failure) throw failure;
+            // 真实 PaseoApi.agents 以 ref(agentId).refresh() 为唯一权威新鲜读（0.22.4 无 agents.get）；
+            // 本替身代表「该会话已存在」的内存宿主：未显式 seed 的活跃会话在权威读时按空 metadata 建档。
+            if (!agents.has(agentId)) ensureRecord(agentId);
             const snapshot = snapshotOf(agentId);
             if (!snapshot) return null;
             return { agent: snapshot, project: null };

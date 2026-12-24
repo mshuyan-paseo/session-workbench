@@ -198,8 +198,21 @@ export function goalPillLabel(doc: GoalDoc, runtime?: GoalRuntime | null, now: n
 }
 
 /**
- * 无障碍标签 + 宿主悬浮提示（真实 ComposerPill title）：不省略地保留来源、完整原因、
- * 绝对本地日期时间（若在等待/续跑）与完整目标正文；可见胶囊的省略号绝不丢信息。
+ * 派单 207-A R78：真实 ComposerPill.title 的唯一权威投影（宿主把 title 同时用作无障碍标签与悬停 tooltip）。
+ * 只返回极简短标题「会话目标 · 短状态」（不携带目标正文、Markdown、原因、日期时间或次数）：
+ * 与需求胶囊 title「需求清单」的克制风格一致，彻底杜绝 PC 悬停目标胶囊时宿主把整篇 Markdown
+ * 原文渲染成盖满半屏的暗灰 tooltip。状态细节与全文只保留在点击展开的 GoalPanel 内。
+ */
+export function goalPillTitle(runtime?: GoalRuntime | null): string {
+  if (!runtime) return "会话目标";
+  const status = COMPACT_GOAL_STATUS[runtime.state];
+  return status ? `会话目标 · ${status}` : "会话目标";
+}
+
+/**
+ * 纯无障碍摘要（历史完整文本辅助，面板/测试可独立调用）：不省略地保留来源、完整原因、
+ * 绝对本地日期时间与完整目标正文。R78 起绝不传给 ComposerPill.title（避免宿主悬停大框）；
+ * 可见胶囊的省略号不丢信息的目标由点击展开的 GoalPanel 与 goalPillTitle 的短状态共同承担。
  */
 export function goalPillAccessibilityLabel(doc: GoalDoc, runtime?: GoalRuntime | null, now: number = Date.now()): string {
   const fullGoal = doc.text.replace(/\s+/g, " ").trim();

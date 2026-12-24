@@ -160,9 +160,9 @@ export const View = forwardRef(function View({ children, style, ...rest }, ref) 
   // box-sizing: border-box；testID 透传为 data-testid 供真实 DOM 定位与测高（派单 79 布局保真）。
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
-export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
-  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel, testID }) => <span data-testid={testID} style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }) => (
+  <div data-testid={testID} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
 // R57：对齐真实宿主 0.22.3 ComposerPill 布局（保留分支的真实限宽）。
 // 安装包 app-dist 中 ComposerPill 给 Pill 传 style:{maxWidth:160}，Pill 的 Text numberOfLines:1 + flexShrink:1，
@@ -449,7 +449,7 @@ export function AnchoredSurface({ testID, children }) {
   // 真实宿主 MenuSurface 背景随主题；此处保真，布局尺寸（440/maxHeight）不变。
   useFixtureRevision(); // 主题切换（setTheme emit）时壳体重渲染，背景随主题更新。
   return (
-    <div data-testid={testID} data-anchored-surface="true" style={{ boxSizing: 'border-box', width: 400, maxWidth: '100%', maxHeight: 440, overflow: 'hidden', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, border: `1px solid ${theme.colors.border}`, borderRadius: 10, boxShadow: '0 8px 30px #0002' }}>
+    <div data-testid={testID} data-anchored-surface="true" style={{ boxSizing: 'border-box', width: 440, maxWidth: '100%', maxHeight: 440, overflow: 'hidden', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, border: `1px solid ${theme.colors.border}`, borderRadius: 10, boxShadow: '0 8px 30px #0002' }}>
       <div data-bounded-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minHeight: 0, overflow: 'hidden' }}>
         <div data-menu-page="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minHeight: 0 }}>
           {children}

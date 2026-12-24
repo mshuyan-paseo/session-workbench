@@ -1,4 +1,4 @@
-import { GOAL_MESSAGE_PREFIX, type GoalDoc, type GoalObstruction, type GoalRetryPlan } from "../../shared/goal/contracts.ts";
+import { GOAL_MESSAGE_PREFIX, isGoalManagedMessageId, type GoalDoc, type GoalObstruction, type GoalRetryPlan } from "../../shared/goal/contracts.ts";
 import { hasWaitingWork, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import type { GoalAgentSnapshot, GoalPaseoApi } from "./engine.ts";
 import { GOAL_REMOTE_QUERY_TIMEOUT_MS, withIoTimeout } from "./remote-probe.ts";
@@ -14,7 +14,7 @@ export interface PreAuthSnapshot {
 export type OwnershipSettlement = "accepted" | "withdrawn" | "lookup_only";
 
 export function parseContinuationIdentity(messageId: string, agentId: string): { action: "goal-relay" | "goal-continue"; ref: string } | null {
-  if (!messageId.startsWith(GOAL_MESSAGE_PREFIX)) return null;
+  if (!isGoalManagedMessageId(messageId)) return null;
   const parts = messageId.slice(GOAL_MESSAGE_PREFIX.length).split(":");
   if (parts.length < 4) return null;
   const action = parts.shift();

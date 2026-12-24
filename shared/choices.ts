@@ -22,7 +22,7 @@ export const CHOICES_TOOL = "request_user_choices";
 export const RESOLVE_CHOICES_TOOL = "resolve_user_choices";
 /** 控制 RPC 名。 */
 export const CHOICES_RPC_NAME = "session-workbench.choices.control";
-/** 每会话保留最近卡片数（未提交卡不淘汰）。 */
+/** 每会话保留最近卡片数（未提交且未过期的活跃待确认卡不淘汰；已提交/已撤回/已过期未提交卡超限时可淘汰）。 */
 export const MAX_CARDS = 20;
 /** 默认 TTL（小时），ttlHours 1–168 可调。 */
 export const DEFAULT_TTL_HOURS = 72;
@@ -77,6 +77,18 @@ export const choiceActionSchema = z.object({
 }).strict();
 export type ChoiceAction = z.output<typeof choiceActionSchema>;
 
+/**
+ * 派单 207-A S-02 唯一权威动作提交语义（schema 归一化、服务端校验、客户端按钮禁用/载荷共用）：
+ * - 显式 submitsSelections 布尔永远优先；
+ * - 省略时：主要确认动作（primary / 未标 kind / danger）默认提交所选/所填内容；
+ * - 省略时：次要动作（secondary，例如「暂不决定」）默认不提交，允许零勾选/空回答直接回传动作语义。
+ * 旧持久化卡片缺该可选字段时同样按此函数解释，前后端与新旧文档口径一致。
+ */
+export function actionSubmitsSelections(action: { submitsSelections?: boolean; kind?: ChoiceAction["kind"] }): boolean {
+  if (typeof action.submitsSelections === "boolean") return action.submitsSelections;
+  return action.kind !== "secondary";
+}
+
 /** 纯文字问答省略 actions 时的默认主按钮。 */
 export function defaultTextActions(): ChoiceAction[] {
   return [{ id: "submit", label: "提交回答", kind: "primary", submitsSelections: true }];
@@ -128,15 +140,17 @@ const rawChoiceCardInputSchema = z.object({
     }
   }
   // text 省略或传空 actions 走默认主按钮；其余只要显式提供了 actions 就必须含提交类动作。
-  if (actions.length > 0 && !actions.some(a => a.submitsSelections === true)) {
-    ctx.addIssue({ code: "custom", message: "至少需要一个 submitsSelections:true 的动作" });
+  if (actions.length > 0 && !actions.some(actionSubmitsSelections)) {
+    ctx.addIssue({ code: "custom", message: "至少需要一个提交类动作（主要动作默认提交；次要动作需显式 submitsSelections:true）" });
   }
 });
 export const choiceCardInputSchema = rawChoiceCardInputSchema.transform(value => {
   const mode = value.mode;
-  const actions = value.actions && value.actions.length > 0
+  const rawActions = value.actions && value.actions.length > 0
     ? value.actions
     : (mode === "text" ? defaultTextActions() : []);
+  // 归一为显式布尔（旧调用方省略字段时按唯一权威语义补齐），后续持久化/消费不再依赖 undefined 猜测。
+  const actions: ChoiceAction[] = rawActions.map(action => ({ ...action, submitsSelections: actionSubmitsSelections(action) }));
   return {
     ...value,
     mode,

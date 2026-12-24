@@ -1,7 +1,8 @@
 import { createLeanHostClient } from "@getpaseo/client/node/lean";
-import { sanitizeText } from "../../shared/sanitize.ts";
+import { redactResidualEmails, sanitizeText } from "../../shared/sanitize.ts";
 import {
   assertResolutionReady,
+  createSanitizedSdkLogger,
   resolveLocalDaemonCandidates,
   resolvePaseoHome,
   strictOwnerValidator,
@@ -125,16 +126,29 @@ export function createLocalGoalWake(options: LocalWakeOptions = {}): (signal: Ab
   return async (signal: AbortSignal) => {
     if (signal.aborted) throw new Error("goal wake aborted");
     const resolution = resolveLocalDaemonCandidates(home, strictOwnerValidator);
-    // 当前 Paseo 0.22.2 的 --home 隔离/多机环境都写 pid.listen 或 config listen；无合法回环候选时按未就绪重试。
+    // 当前 Paseo 0.22.4 的 --home 隔离/多机环境都写 pid.listen 或 config listen；无合法回环候选时按未就绪重试。
     if (!resolution.fallbackListen) assertResolutionReady(resolution);
     const endpoint = resolution.fallbackListen as string;
     if (signal.aborted) throw new Error("goal wake aborted");
     const factory = options.createClient ?? createLeanHostClient;
+    // 共享母版 logger 已脱敏/限长/限流；sink 再叠加本地残余邮箱兜底（覆盖句末标点紧邻邮箱的普通文本）。
+    const logger = createSanitizedSdkLogger({
+      sink: (line, level) => {
+        const safe = redactResidualEmails(line);
+        if (level === "error") console.error(safe);
+        else if (level === "warn") console.warn(safe);
+        else if (level === "info") console.info(safe);
+        else console.debug(safe);
+      },
+    });
     const client = factory(endpoint, {
       clientId: `${options.clientId ?? "session-workbench-goal-wake"}-${process.pid}-${++seq}`,
       clientType: "cli",
       connectTimeoutMs: options.connectTimeoutMs ?? 3_000,
       reconnect: { enabled: false },
+      // 派单 207-A：自建 lean client 同样注入共享母版的脱敏/限长/稳定键限流 SDK logger，
+      // 不让 SDK 默认 console logger 绕过本仓统一日志漏斗直写原始 Error/路径/邮箱。
+      logger,
     });
     let closed = false;
     const close = async () => {

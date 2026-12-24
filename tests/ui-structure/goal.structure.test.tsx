@@ -157,12 +157,14 @@ test("GoalPill 胶囊：无快照/无目标/非 active/已归档一律隐藏；a
   setGoalSnapshot("agent-a", goalDoc());
   const pill = await pillNode(Component, pillProps());
   expect(pill.icon).toBe("Target");
-  // 追加16:05：可见胶囊只显示短状态；完整目标摘要/状态在无障碍标签（宿主 title 同时为 tooltip）。
+  // R78（派单 207-A）：可见胶囊只显示短状态；ComposerPill.title 收敛为极简短标题
+  // （宿主会把 title 渲染为悬停 tooltip，绝不能再放整篇目标/Markdown 原文）。
   const runningRuntime = { state: "running" as const, reason: null, note: null, recheckAt: null, action: "none" as const, cause: null, text: "运行中" };
   expect(pill.label).toBe(goalPillLabel(goalDoc(), runningRuntime));
   expect(pill.label).toBe("运行中");
-  expect(pill.title).toBe(goalPillAccessibilityLabel(goalDoc(), runningRuntime));
-  expect(pill.title).toBe("目标，运行中 · 完成统一会话工作台的全部实测验证");
+  expect(pill.title).toBe("会话目标 · 运行中");
+  expect(pill.title.length).toBeLessThanOrEqual(24);
+  expect(pill.title).not.toContain("完成统一会话工作台的全部实测验证");
   // 长目标不再进入可见胶囊，不可能挤掉状态词。
   const long = goalDoc({ text: "这是一个非常长的目标文本".repeat(10) });
   expect(goalPillLabel(long)).toBe("目标");
@@ -213,13 +215,17 @@ test("GoalPanel 查看态：全文/状态/Provider/模型/续跑次数；结构�
   await unmountStructure(renderer);
 });
 
-test("GoalPanel：wide 380 宽 / compact 全宽，读取中占位不闪烁", async () => {
+test("GoalPanel：桌面 R78 卡片宽 432（420–440，maxWidth 72vw）/ compact 全宽，读取中占位不闪烁", async () => {
   setGoalSnapshot("agent-a", goalDoc());
   const wideRenderer = await renderStructure(h(GoalPanel, panelProps()));
-  expect((wideRenderer.toJSON() as JsonNode).props.style.width).toBe(380);
+  const wideStyle = (wideRenderer.toJSON() as JsonNode).props.style;
+  expect(wideStyle.width).toBe(432);
+  expect(wideStyle.maxWidth).toBe("72vw");
   await unmountStructure(wideRenderer);
   const compactRenderer = await renderStructure(h(GoalPanel, panelProps({ layout: compact })));
-  expect((compactRenderer.toJSON() as JsonNode).props.style.width).toBe("100%");
+  const compactStyle = (compactRenderer.toJSON() as JsonNode).props.style;
+  expect(compactStyle.width).toBe("100%");
+  expect(compactStyle.maxWidth).toBe("100%");
   await unmountStructure(compactRenderer);
   // 快照未到达：读取中占位。
   harness.clientState.agents = [];
@@ -516,13 +522,15 @@ test("切会话不残留：胶囊与面板严格绑定当前 agentId（REQ-17 §
   const Component = pillComponent("session-goal");
   setGoalSnapshot("agent-a", goalDoc({ text: "会话甲的目标全文" }));
   setGoalSnapshot("agent-b", goalDoc({ agentId: "agent-b", text: "会话乙的目标全文" }));
-  // 胶囊：两个会话各自仅短状态，不带彼此目标全文；目标全文严格由各自无障碍标签及面板读取，互不串。
+  // 胶囊：两个会话各自仅短状态，不带彼此目标全文；R78 起 title 也只保留会话目标极简短标题，互不串。
   const pillA = await pillNode(Component, pillProps({ agentId: "agent-a" }));
   const pillB = await pillNode(Component, pillProps({ agentId: "agent-b" }));
   expect(pillA.label).toBe("运行中");
   expect(pillB.label).toBe("运行中");
-  expect(pillA.title).toContain("会话甲的目标全文");
-  expect(pillB.title).toContain("会话乙的目标全文");
+  expect(pillA.title).toBe("会话目标 · 运行中");
+  expect(pillB.title).toBe("会话目标 · 运行中");
+  expect(pillA.title).not.toContain("会话甲的目标全文");
+  expect(pillB.title).not.toContain("会话乙的目标全文");
   expect(pillA.title).not.toContain("会话乙");
   expect(pillB.title).not.toContain("会话甲");
   expect(pillB.label).not.toContain("会话甲");
@@ -562,7 +570,7 @@ test("返工1 §1（143-B/R57第三轮）：旧 loop.resuming 续跑确认窗口
     // 到期时刻：无任何快照/metadata 变化，recheckAt 定时器触发重渲染 → 状态未知、点继续（不重发）。
     await act(async () => { vi.advanceTimersByTime(1_000); });
     expect(label()).toBe("状态未知");
-    expect(renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props.title).toContain("状态未知，点继续");
+    expect(renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props.title).toBe("会话目标 · 状态未知");
     expect(label()).not.toContain("续跑中");
     await unmountStructure(renderer);
   } finally {
@@ -649,12 +657,14 @@ test("GoalPanel 来源精简（派单91）：origin ai + rationale + history 齐
   await unmountStructure(legacyRenderer);
 });
 
-test("GoalPill 胶囊（R57）：可见文案状态词优先，AI 来源完整保留在无障碍标签/提示（REQ-18）", async () => {
+test("GoalPill 胶囊（R57/R78）：可见文案状态词优先，title 仅保留极简短标题；AI 来源只留服务端留痕，未经 title 泄露（REQ-18）", async () => {
   const Component = pillComponent("session-goal");
   setGoalSnapshot("agent-a", goalDoc({ origin: "ai", rationale: "用户要求持续执行" }));
   const pill = await pillNode(Component, pillProps());
   expect(pill.label).toBe("运行中");
-  expect(pill.title).toBe("目标，AI 根据你的消息启动 · 运行中 · 完成统一会话工作台的全部实测验证");
+  expect(pill.title).toBe("会话目标 · 运行中");
+  expect(pill.title).not.toContain("AI 根据你的消息启动");
+  expect(pill.title).not.toContain("完成统一会话工作台的全部实测验证");
 });
 
 test("GoalPanel 修订历史精简（派单91）：多条 history 时面板绝不渲染修订历史/changeNote/历史正文，滚动区仅目标全文（REQ-20）", async () => {
@@ -1231,14 +1241,14 @@ test("R57 跨零点自动更新：真实 GoalPill hook 的定时器在本地零�
     renderer = await renderStructure(h(Component, pillProps()));
     const pill = () => renderer.root.findAll((n: any) => n.type === "ComposerPill")[0].props;
     expect(pill().label).toBe("明天 09:05 续跑");
-    expect(pill().title).toBe(`目标，额度已用完 · 2026-12-24 09:05 自动继续 · ${LOCAL_GOAL}`);
+    expect(pill().title).toBe("会话目标 · 等待重试");
     // 零点前 1ms 仍是明天。
     await act(async () => { vi.advanceTimersByTime(29_999); });
     expect(pill().label).toBe("明天 09:05 续跑");
     // 跨过本地零点：仅 hook 定时强制重渲染，无新广播/无 metadata 写入；同一绝对计划显示切为当天 09:05。
     await act(async () => { vi.advanceTimersByTime(1); });
     expect(pill().label).toBe("09:05 续跑");
-    expect(pill().title).toBe(`目标，额度已用完 · 2026-12-24 09:05 自动继续 · ${LOCAL_GOAL}`);
+    expect(pill().title).toBe("会话目标 · 等待重试");
     await unmountStructure(renderer); renderer = null;
   } finally {
     if (renderer) await unmountStructure(renderer);
@@ -1294,4 +1304,135 @@ test("派单156追加 胶囊短状态：所有运行时状态只显示短词/时
   }
   expect(goalPillLabel(doc, null, now)).toBe("目标");
   expect(goalPillAccessibilityLabel(doc, null, now)).toBe(`目标，AI 根据你的消息启动 · ${LOCAL_GOAL}`);
+});
+
+// ---------------------------------------------------------------------------
+// R78（派单 207-A）：PC 目标胶囊悬停收敛 + 桌面目标面板对齐移动端卡片风格
+// ---------------------------------------------------------------------------
+
+test("R78 胶囊 title 收敛：ComposerPill.title 只输出「会话目标 · 短状态」极简短标题，整篇目标/Markdown 原文绝不进入 title 触发宿主悬停大框", async () => {
+  const view: any = await import("../../client/goal/goal-view.ts");
+  expect(typeof view.goalPillTitle).toBe("function");
+  const now = Date.now();
+  const longMarkdown = `### 超长目标正文\n\n- ${"这是一段非常长的目标正文与 Markdown 原文，绝不应出现在悬停提示里。".repeat(30)}\n\n**加粗结论**`;
+  const Component = pillComponent("session-goal");
+  setGoalSnapshot("agent-a", goalDoc({ text: longMarkdown, origin: "ai", rationale: "用户要求持续执行" }));
+  const pill = await pillNode(Component, pillProps());
+  expect(pill.label).toBe("运行中");
+  expect(pill.title).toBe("会话目标 · 运行中");
+  expect(pill.title).toBe(view.goalPillTitle({ state: "running", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "运行中" }));
+  expect(pill.title.length).toBeLessThanOrEqual(24);
+  expect(pill.title).not.toContain("###");
+  expect(pill.title).not.toContain("超长目标正文");
+  expect(pill.title).not.toContain("加粗结论");
+  expect(pill.title).not.toContain("AI 根据你的消息启动");
+  // 所有运行时状态的 title 都只是会话目标 + 完整短状态词，永不夹带摘要/原因/日期/全文。
+  const states: Array<[any, string]> = [
+    [{ state: "running", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "运行中" }, "会话目标 · 运行中"],
+    [{ state: "waiting_user", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "等待你确认" }, "会话目标 · 等待你确认"],
+    [{ state: "waiting", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "等待子任务（cage 离线）" }, "会话目标 · 等待子会话"],
+    [{ state: "paused", reason: "user_paused", note: null, recheckAt: null, action: "none", cause: null, text: "已暂停" }, "会话目标 · 已暂停"],
+    [{ state: "stopped", reason: "unrecoverable", note: null, recheckAt: null, action: "none", cause: null, text: "已停 · 不可恢复错误" }, "会话目标 · 已停"],
+    [{ state: "resuming", reason: "quota_wait", note: null, recheckAt: null, action: "continue", cause: null, text: "即将继续" }, "会话目标 · 续跑中"],
+    [{ state: "waiting_retry", reason: "network_timeout", note: null, recheckAt: now + 60_000, action: "none", cause: null, text: "网络超时 · 09:05 重试" }, "会话目标 · 等待重试"],
+    [{ state: "blocked", reason: "delivery_unknown", note: null, recheckAt: null, action: "none", cause: null, text: "受阻 · 未确认是否已发送" }, "会话目标 · 受阻"],
+  ];
+  for (const [runtime, expected] of states) {
+    const title = view.goalPillTitle(runtime);
+    expect(title).toBe(expected);
+    expect(title.length).toBeLessThanOrEqual("会话目标 · 等待你确认".length);
+    expect(title).not.toMatch(/###|\n|超长|加粗|额度|网络|重试时间/);
+  }
+  expect(view.goalPillTitle(null)).toBe("会话目标");
+  // 旧的完整摘要纯函数仍可独立使用（仅作无障碍/面板辅助），但绝不再喂给 ComposerPill.title。
+  const summary = goalPillAccessibilityLabel(goalDoc({ text: longMarkdown, origin: "ai" }), { state: "running", reason: null, note: null, recheckAt: null, action: "none", cause: null, text: "运行中" });
+  expect(summary).toContain("超长目标正文");
+  expect(pill.title).not.toBe(summary);
+});
+
+test("R78 桌面 GoalPanel 对齐移动端卡片：宽 432（420–440，maxWidth 72vw）、字号≥13、按钮高 36/竖向留白 8 与移动端一致；三段骨架与双态测高契约零回归", async () => {
+  setGoalSnapshot("agent-a", goalDoc({
+    text: "### 目标\n\n- 桌面目标面板与移动端一致\n- **清爽卡片**层次\n\n长正文继续。".repeat(10),
+    origin: "ai", rationale: "用户要求",
+  }));
+  const styleOf = (node: any) => typeof node.props.style === "function" ? node.props.style({ pressed: false }) : node.props.style;
+  for (const layout of [wide, compact]) {
+    const renderer = await renderStructure(h(GoalPanel, panelProps({ layout })));
+    const tree = flattenTree(renderer.toJSON());
+    const root = tree[0];
+    const rootStyle = styleOf(root);
+    if (layout === wide) {
+      expect(rootStyle.width).toBe(432);
+      expect(rootStyle.maxWidth).toBe("72vw");
+      expect(rootStyle.flex).toBe(1);
+      expect(rootStyle.minHeight).toBe(0);
+    } else {
+      expect(rootStyle.width).toBe("100%");
+      expect(rootStyle.maxWidth).toBe("100%");
+    }
+    // 与移动端一致的清爽留白/层次：水平 12、底部 8、gap 8。
+    expect(rootStyle.paddingHorizontal).toBe(12);
+    expect(rootStyle.paddingBottom).toBe(8);
+    expect(rootStyle.gap).toBe(8);
+    // 顶部操作按钮：与移动端同款 36 高 / 竖向 8 / sm13（桌面主题 sm12 时也抬到 13，保持移动端字号）。
+    const buttons = tree.filter((n: any) => n.type === "Pressable" && ["暂停目标模式", "清除会话目标"].includes(n.props?.accessibilityLabel));
+    expect(buttons.length).toBe(2);
+    for (const button of buttons) {
+      const s = styleOf(button);
+      expect(s.minHeight).toBe(36);
+      expect(s.paddingVertical).toBe(8);
+      expect(s.paddingHorizontal).toBe(10);
+      expect(s.borderRadius).toBe(6);
+      expect(s.borderWidth).toBe(1);
+      const labelText = (button.children ?? []).find((child: any) => child?.type === "Text");
+      expect(labelText?.props?.style?.fontSize).toBe(13);
+    }
+    // 状态/续跑行与底部元信息行字号 13，层次清晰。
+    const meta = tree.find((n: any) => n.props?.testID === "goal-panel-meta" || (typeof n.type === "string" && n.type === "Text" && String(n.props?.testID ?? "") === "goal-panel-meta"));
+    expect(meta, "goal-panel-meta must exist").toBeTruthy();
+    expect(meta.props.style.fontSize).toBe(13);
+    expect(meta.props.style.flexShrink).toBe(0);
+    const header = tree.find((n: any) => n.props?.testID === "goal-panel-header");
+    expect(header).toBeTruthy();
+    expect(header.props.style.flexShrink).toBe(0);
+    const statusTexts = flattenTree(header).filter((n: any) => n.type === "Text" && typeof (n.children?.[0]) === "string");
+    expect(statusTexts.some((n: any) => String(n.children[0]).startsWith("执行：") && n.props.style.fontSize === 13)).toBe(true);
+    const countText = statusTexts.find((n: any) => String(n.children?.[0]).startsWith("已续跑 "));
+    expect(countText?.props?.style?.fontSize).toBe(13);
+
+    // 三段骨架：header（含 1px 分隔线）→ 唯一 ScrollView（flex:1/minHeight:0，contentContainerStyle 仅 paddingBottom:4 无 flexGrow）→ meta。
+    const scrollIndex = tree.findIndex((n: any) => n.props?.testID === "goal-panel-scroll" || n.type === "ScrollView");
+    const scroll = tree.find((n: any) => n.props?.testID === "goal-panel-scroll") ?? tree.find((n: any) => n.type === "ScrollView");
+    expect(scroll, "goal scroll must exist").toBeTruthy();
+    const scrollStyle = styleOf(scroll);
+    expect(scrollStyle.flex).toBe(1);
+    expect(scrollStyle.minHeight).toBe(0);
+    expect(scrollStyle.flexGrow).toBeUndefined();
+    expect(scroll.props.contentContainerStyle).toEqual({ paddingBottom: 4 });
+    const markdown = tree.find((n: any) => n.type === "Markdown");
+    expect(markdown, "official Markdown body must render inside scroll").toBeTruthy();
+    const headerIndex = tree.findIndex((n: any) => n.props?.testID === "goal-panel-header");
+    const metaIndex = tree.findIndex((n: any) => n.props?.testID === "goal-panel-meta");
+    expect(headerIndex).toBeGreaterThanOrEqual(0);
+    expect(scrollIndex).toBeGreaterThan(headerIndex);
+    expect(metaIndex).toBeGreaterThan(scrollIndex);
+    const divider = flattenTree(header).find((n: any) => n.props?.style?.height === 1 && n.props?.style?.backgroundColor === theme.colors.border);
+    expect(divider, "header must end with 1px border divider").toBeTruthy();
+    await unmountStructure(renderer);
+  }
+
+  // !goal 加载态：即使桌面改宽也绝不 flex:1 塌陷（保持静态测高 flexShrink:1）。
+  harness.clientState.agents = [];
+  for (const layout of [wide, compact]) {
+    const loading = await renderStructure(h(GoalPanel, panelProps({ layout })));
+    const loadingStyle = styleOf(flattenTree(loading.toJSON())[0]);
+    expect(loadingStyle.flex).toBeUndefined();
+    expect(loadingStyle.flexShrink).toBe(1);
+    expect(loadingStyle.minHeight).toBe(0);
+    if (layout === wide) {
+      expect(loadingStyle.width).toBe(432);
+      expect(loadingStyle.maxWidth).toBe("72vw");
+    }
+    await unmountStructure(loading);
+  }
 });

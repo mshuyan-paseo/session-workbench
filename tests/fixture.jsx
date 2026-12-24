@@ -87,7 +87,7 @@ function WorkbenchHost() {
   const narrow = typeof window !== 'undefined' && window.innerWidth <= 500;
   const workbenchLayout = narrow ? { compact: true, platform: 'web' } : layout;
   return <HostContext.Provider value="s1">
-    <div data-workbench-host="true" style={{ position: 'fixed', right: narrow ? 0 : 20, left: narrow ? 0 : undefined, top: 20, display: 'flex', flexDirection: 'column', gap: 16, zIndex: 100 }}>
+    <div data-workbench-host="true" style={{ position: 'fixed', right: narrow ? 0 : 20, left: narrow ? 0 : undefined, top: 20, display: 'flex', flexDirection: 'column', gap: 16, zIndex: 100, ...(narrow ? {} : { maxWidth: 'calc(100vw - 40px)' }) }}>
       {goalOpen && <AnchoredSurface testID="goal-shell"><GoalPanel agentId="a1" theme={theme} layout={workbenchLayout} close={() => setGoalOpen(false)} store={null} /></AnchoredSurface>}
       {reqOpen && <AnchoredSurface testID="requirement-shell"><RequirementPanel agentId="a1" theme={theme} layout={workbenchLayout} close={() => setReqOpen(false)} seed={null} /></AnchoredSurface>}
     </div>

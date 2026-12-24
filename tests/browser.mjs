@@ -932,7 +932,7 @@ try {
     };
   }, { needle: critical, summaryNeedle });
 
-  await check('R57追加-P1 等待重试胶囊：仅显示「时间 续跑」短状态且160px内完整可见；展开面板与无障碍标签保留完整原因、绝对本地日期时间和全文', async () => {
+  await check('R57追加-P1/R78 等待重试胶囊：仅显示「时间 续跑」短状态且160px内完整可见；title 收敛为极简短标题，展开面板保留完整原因、绝对本地日期时间和全文', async () => {
     await mkdir(evidenceDir, { recursive: true });
     const target = Math.ceil((Date.now() + 8 * 60_000) / 60_000) * 60_000;
     const seedAt = Date.now();
@@ -951,13 +951,14 @@ try {
     await goalPill.waitFor({ state: 'visible' });
     const expectedLabel = `${r57When(target, Date.now())} 续跑`;
     const fullGoal = SHORT_GOAL.replace(/\s+/g, ' ').trim();
-    const expectedAria = `目标，网络超时 · ${r57FullDateTime(target)} 重试 · ${fullGoal}`;
+    const expectedTitle = '会话目标 · 等待重试';
     for (const [width, height, tag] of [[1200, 900, 'desktop'], [390, 800, 'mobile390']]) {
       await page.setViewportSize({ width, height });
       await page.waitForTimeout(180);
       const label = await goalPill.textContent();
       assert.equal(label, expectedLabel, `${tag}: 胶囊只保留时间+续跑短状态，不带走目标前缀、摘要、停止原因或次数`);
-      assert.equal(await goalPill.getAttribute('aria-label'), expectedAria, `${tag}: 无障碍标签必须保留完整原因+绝对日期时间+完整目标摘要`);
+      assert.equal(await goalPill.getAttribute('aria-label'), expectedTitle, `${tag}: R78 ComposerPill.title 只保留极简短标题，绝不把整篇目标/Markdown 原文交给宿主悬停 tooltip`);
+      assert.ok((await goalPill.getAttribute('aria-label')).length <= 24);
       const m = await r57Measure(goalPill, expectedLabel);
       assert.ok(m.buttonWidth > 0 && m.buttonWidth <= 160.5, `${tag}: 宿主160px限宽 ${JSON.stringify(m)}`);
       assert.ok(m.criticalFound && m.criticalVisible, `${tag}: 时间/动作/原因整段真实可见 ${JSON.stringify(m)}`);
@@ -1036,14 +1037,20 @@ try {
         const pill = page.locator(`[data-goal-gallery-row="${row.key}"] button`);
         await pill.waitFor({ state: 'visible' });
         const actual = await pill.textContent();
-        const expectedAria = `目标，${row.ariaDetail} · ${galleryGoal}`;
+        const statusWord = {
+          'waiting-net-today': '等待重试', 'waiting-quota-today': '等待重试', 'waiting-quota-tomorrow': '等待重试', 'waiting-quota-far': '等待重试',
+          running: '运行中', 'waiting-child': '等待子会话', paused: '已暂停', stopped: '已停', 'waiting-user': '等待你确认',
+          resuming: '续跑中', verifying: '核对中', blocked: '受阻', unknown: '状态未知', conversing: '未运行',
+        }[row.key];
+        const expectedTitle = `会话目标 · ${statusWord}`;
         const m = await r57Measure(pill, row.critical, row.critical ? undefined : undefined);
         assert.ok(m.buttonWidth > 0 && m.buttonWidth <= 160.5, `${tag} ${row.key}: 替身/真实宿主同宽<=160px，实际 ${m.buttonWidth}`);
         // 追加（16:05）：每一种可见状态只放短状态/时间+续跑，整段文字真实布局不得溢出（scrollWidth <= clientWidth），不靠省略号截状态。
         assert.ok(m.scrollWidth <= m.clientWidth, `${tag} ${row.key}: 胶囊文字必须完整显示，无横向溢出 scroll=${m.scrollWidth} client=${m.clientWidth} ${JSON.stringify(m)}`);
         assert.ok(m.criticalFound && m.criticalVisible, `${tag} ${row.key}: 关键文字「${row.critical}」必须按实际排版宽度完整可见 ${JSON.stringify(m)}`);
         assert.equal(actual, row.expected, `${tag} ${row.key}: 胶囊文案`);
-        assert.equal(await pill.getAttribute('aria-label'), expectedAria, `${tag} ${row.key}: 无障碍标签保留完整原因/日期时间/摘要`);
+        assert.equal(await pill.getAttribute('aria-label'), expectedTitle, `${tag} ${row.key}: R78 title 只保留会话目标与短状态词`);
+        assert.ok(expectedTitle.length <= 24 && !expectedTitle.includes(galleryGoal) && !expectedTitle.includes('\n'));
         assert.deepEqual({ overflowX: m.overflowX, textOverflow: m.textOverflow, whiteSpace: m.whiteSpace }, { overflowX: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
         assert.equal(m.renderedText, row.expected, `${tag} ${row.key}: 只显示完整短状态，不带摘要/原因/次数/目标前缀`);
         assert.ok(!row.expected.includes(summary) && !row.expected.includes('目标 ·') && !row.expected.includes('·'), `${tag} ${row.key}: 胶囊不得含摘要/原因/旧前缀`);
@@ -2041,8 +2048,8 @@ try {
     const goalPatch = { lastTurn: { turnId: 'r196-turn-ref', outcome: 'completed', at: now - 1_000 } };
     await page.evaluate(() => window.fixture.switchAgent('a1'));
     await page.waitForSelector('[data-testid="message-input-root"]');
-    const goalPill = () => page.locator('[data-testid="message-input-root"] button[aria-label^="目标，"]');
-    const waitGoalLabel = label => page.waitForFunction(expected => document.querySelector('[data-testid="message-input-root"] button[aria-label^="目标，"]')?.textContent?.trim() === expected, label, { timeout: 5000 });
+    const goalPill = () => page.locator('[data-testid="message-input-root"] button[aria-label^="会话目标"]');
+    const waitGoalLabel = label => page.waitForFunction(expected => document.querySelector('[data-testid="message-input-root"] button[aria-label^="会话目标"]')?.textContent?.trim() === expected, label, { timeout: 5000 });
     await page.evaluate(({ CHOICES_KEY, doc, goalPatch }) => {
       window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: doc });
       window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] });
@@ -2075,7 +2082,7 @@ try {
       submission: { action: 'send', selectedIds: ['opt-a'], messageId: 'r196-submit', submittedAt: now + 1, sendFailed: false },
     }, { updatedAt: now + 1 }) });
     await waitGoalLabel('续跑中');
-    assert.ok((await goalPill().getAttribute('aria-label')).includes('即将继续'), '提交后无障碍标签恢复即将继续');
+    assert.equal(await goalPill().getAttribute('aria-label'), '会话目标 · 续跑中', '提交后 title 恢复短状态「续跑中」');
     // 撤回（resolved 非空）→ 待确认出现再消失，恢复续跑流转。
     await page.evaluate(({ CHOICES_KEY, nextDoc }) => {
       window.fixture.setAgentMetadata('a1', { [CHOICES_KEY]: nextDoc });
@@ -2093,13 +2100,178 @@ try {
     }, { CHOICES_KEY, nextDoc: doc({ expiresAt: Date.now() + 900 }, { updatedAt: now + 4 }) });
     await waitGoalLabel('等待你确认');
     await waitGoalLabel('续跑中');
-    assert.ok((await goalPill().getAttribute('aria-label')).includes('即将继续'), '最近到期卡片过期后目标胶囊无障碍标签恢复即将继续，不再卡死在等待你确认');
+    assert.equal(await goalPill().getAttribute('aria-label'), '会话目标 · 续跑中', '最近到期卡片过期后目标胶囊 title 恢复「会话目标 · 续跑中」，不再卡死在等待你确认');
 
     // 清理本用例 metadata，避免影响后续断言。
     await page.evaluate(({ CHOICES_KEY }) => {
       window.fixture.removeAgentMetadataKeys('a1', [CHOICES_KEY]);
       window.fixture.removeGoal('a1');
     }, { CHOICES_KEY });
+  });
+
+  await check('R78 真实无头浏览器：PC 目标胶囊悬停 title 收敛为极简短标题（整篇 Markdown/目标原文永不进入 tooltip）；桌面 GoalPanel 对齐移动端清爽卡片（1280 浅/深色 + 390px 截图与属性对比）', async () => {
+    await mkdir(evidenceDir, { recursive: true });
+    const R78_GOAL = '### 发布目标\n\n- 完成桌面确认卡片可读性根治\n- **对齐移动端清爽卡片风格**\n- 长正文独立滚动且顶部操作栏固定\n\n' + '背景与验收细节：目标面板在桌面端也需要舒适的字号、留白与按钮高度，悬停胶囊不再弹出盖满半屏的原始 Markdown 文本。'.repeat(14);
+    const r78Evidence = { goalText: R78_GOAL, states: {} };
+    const measureR78 = async () => page.evaluate(() => {
+      const panel = document.querySelector('[data-testid="session-goal-panel"]');
+      const shell = document.querySelector('[data-testid="goal-shell"]');
+      const pill = document.querySelector('[data-testid="message-input-root"] button[aria-label^="会话目标"]');
+      const scroll = document.querySelector('[data-testid="goal-panel-scroll"]');
+      const header = document.querySelector('[data-testid="goal-panel-header"]');
+      const meta = document.querySelector('[data-testid="goal-panel-meta"]');
+      const buttons = [...document.querySelectorAll('[data-testid="session-goal-panel"] [role="button"]')];
+      const spans = [...panel.querySelectorAll('span')].filter(el => /^执行：|^已续跑 /.test(el.textContent ?? ''));
+      const rect = el => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
+      const cs = el => el ? getComputedStyle(el) : null;
+      return {
+        viewport: { width: innerWidth, height: innerHeight },
+        panel: rect(panel), shell: rect(shell), pill: pill ? rect(pill) : null, header: rect(header), meta: rect(meta), scroll: rect(scroll),
+        panelInline: panel ? { width: panel.style.width, maxWidth: panel.style.maxWidth, paddingLeft: cs(panel).paddingLeft, paddingRight: cs(panel).paddingRight, paddingBottom: cs(panel).paddingBottom, gap: cs(panel).gap, flex: cs(panel).flex, minHeight: cs(panel).minHeight } : null,
+        shellBackground: shell ? cs(shell).backgroundColor : null,
+        buttons: buttons.map(el => ({ label: el.getAttribute('aria-label'), height: el.getBoundingClientRect().height, minHeight: cs(el).minHeight, paddingTop: cs(el).paddingTop, paddingBottom: cs(el).paddingBottom, paddingLeft: cs(el).paddingLeft, paddingRight: cs(el).paddingRight, fontSize: cs([...el.querySelectorAll('span')].filter(s => !s.hasAttribute('data-icon') && (s.textContent ?? '').trim().length > 0).at(-1))?.fontSize, text: el.textContent })),
+        metaFont: meta ? cs(meta).fontSize : null, metaText: meta?.textContent ?? null, headerScroll: header ? { scrollHeight: header.scrollHeight, clientHeight: header.clientHeight } : null,
+        statusFonts: spans.map(el => ({ text: el.textContent, fontSize: cs(el).fontSize })),
+        scrollMetrics: scroll ? { scrollHeight: scroll.scrollHeight, clientHeight: scroll.clientHeight, flex: cs(scroll).flex, overflowY: cs(scroll).overflowY, scrollTop: scroll.scrollTop } : null,
+        markdownCount: panel.querySelectorAll('[data-markdown="true"]').length,
+        markdownBlockTypes: [...panel.querySelectorAll('[data-md-block]')].map(el => el.getAttribute('data-md-block')),
+        panelText: panel.textContent,
+        pillAttr: pill ? { title: pill.getAttribute('aria-label'), label: pill.textContent.trim(), htmlTitle: pill.getAttribute('title') } : null,
+        documentScrollWidth: document.documentElement.scrollWidth,
+      };
+    });
+    const assertCardStyle = (m, tag, { mobile }) => {
+      assert.ok(m.panel && m.panel.width > 0 && m.panel.height > 0, `${tag}: panel visible`);
+      if (mobile) {
+        assert.ok(m.panel.width >= 385 && m.panel.width <= 392, `${tag}: 390px 移动端卡片全宽，实际 ${m.panel.width}`);
+        assert.equal(m.panelInline.maxWidth, '100%');
+      } else {
+        assert.ok(m.panel.width >= 420 && m.panel.width <= 440, `${tag}: 桌面舒适宽度 420–440，实际 ${m.panel.width}`);
+        assert.ok(Math.abs(m.panel.width - 432) <= 1, `${tag}: 桌面卡片宽 432，实际 ${m.panel.width}`);
+        assert.equal(m.panelInline.maxWidth, '72vw', `${tag}: 受 maxWidth 72vw 约束`);
+      }
+      assert.equal(m.panelInline.paddingLeft, '12px', `${tag}: 水平留白对齐移动端 12`);
+      assert.equal(m.panelInline.paddingBottom, '8px', `${tag}: 底部留白 8`);
+      assert.equal(m.panelInline.gap, '8px', `${tag}: 行间层次 gap 8`);
+      assert.ok(m.shell && m.shell.height > 0 && m.shell.height <= 440.5, `${tag}: 宿主 440 边界内`);
+      assert.equal(m.buttons.length, 2, `${tag}: 仅暂停/继续与清除两个正交按钮`);
+      for (const b of m.buttons) {
+        assert.ok(b.height >= 35.5, `${tag}: 按钮触控/鼠标统一高度 >=36，实际 ${b.height} (${b.label})`);
+        assert.equal(b.minHeight, '36px');
+        assert.equal(b.paddingTop, '8px');
+        assert.equal(b.paddingBottom, '8px');
+        assert.equal(b.fontSize, '13px', `${tag}: 按钮字号 13px (${b.label})`);
+      }
+      assert.equal(m.metaFont, '13px', `${tag}: 底部元信息字号 13px`);
+      assert.ok(m.statusFonts.length >= 2 && m.statusFonts.every(s => s.fontSize === '13px'), `${tag}: 状态/续跑行字号 13px ${JSON.stringify(m.statusFonts)}`);
+      assert.ok(m.header && m.meta && m.scroll, `${tag}: 三段骨架齐全`);
+      assert.ok(m.header.bottom <= m.scroll.top + 2, `${tag}: 顶部操作栏固定在正文前`);
+      assert.ok(m.scroll.bottom <= m.meta.top + 2, `${tag}: 底部元信息固定`);
+      assert.equal(m.markdownCount, 1, `${tag}: 唯一官方 Markdown 正文`);
+      assert.ok(m.markdownBlockTypes.includes('heading') && m.markdownBlockTypes.includes('list-item'), `${tag}: Markdown 块级渲染`);
+      assert.ok(m.scrollMetrics && m.scrollMetrics.scrollHeight > m.scrollMetrics.clientHeight + 30, `${tag}: 长正文在独立滚动区内可滚动 ${JSON.stringify(m.scrollMetrics)}`);
+      assert.equal(m.scrollMetrics.overflowY, 'auto');
+      assert.ok(m.panelText.includes('发布目标') && m.panelText.includes('对齐移动端清爽卡片风格'), `${tag}: 正文渲染完整`);
+      assert.ok(m.documentScrollWidth <= m.viewport.width + 1, `${tag}: 无横向溢出`);
+      // R78 核心：悬浮 title 只含会话目标+短状态，绝不含原文/Markdown。
+      assert.ok(m.pillAttr, `${tag}: 目标胶囊在位`);
+      assert.equal(m.pillAttr.title, '会话目标 · 运行中', `${tag}: title 极简短标题`);
+      assert.equal(m.pillAttr.label, '运行中', `${tag}: 可见文案仍短状态`);
+      assert.ok(m.pillAttr.title.length <= 24 && !m.pillAttr.title.includes('###') && !m.pillAttr.title.includes('发布目标') && !m.pillAttr.title.includes('验收细节'), `${tag}: title 不含整篇目标/Markdown`);
+      assert.ok(m.pillAttr.htmlTitle === null || m.pillAttr.htmlTitle === m.pillAttr.title, `${tag}: 无额外长原生 tooltip`);
+    };
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => { window.fixture.setTheme('light'); window.fixture.unmountWorkbench(); });
+    await page.waitForTimeout(80);
+    await page.evaluate(({ text }) => {
+      window.fixture.setAgentLive('a1', { status: 'running', pendingPermissions: [], waitingOn: 0, localWaitingOn: 0, nextTurnPending: false });
+      window.fixture.setAgentStatus('a1', 'running');
+      window.fixture.seedGoal('a1', text, { origin: 'ai', rationale: '用户要求持续执行并记录留痕' });
+      window.fixture.remountPanel();
+      window.fixture.mountWorkbench();
+    }, { text: R78_GOAL });
+    await goalPanel().waitFor({ state: 'visible' });
+    await goalPanel().locator('[data-testid="goal-panel-header"]').filter({ hasText: '运行中' }).waitFor({ state: 'visible' });
+    await page.locator('[data-testid="message-input-root"] button[aria-label^="会话目标"]').waitFor({ state: 'visible' });
+    await page.waitForTimeout(140);
+
+    // 1280 浅色
+    const light1280 = await measureR78();
+    assertCardStyle(light1280, '1280-light', { mobile: false });
+    assert.ok(light1280.header.bottom <= light1280.scroll.top + 2, '1280-light: header pinned above scroll');
+    r78Evidence.states['1280-light'] = light1280;
+    await page.screenshot({ path: join(evidenceDir, 'r78-desktop-light-1280.png') });
+    await page.locator(GOAL_SHELL).screenshot({ path: join(evidenceDir, 'r78-goal-panel-light-1280.png') });
+    const pillBox = await page.locator('[data-testid="message-input-root"] button[aria-label^="会话目标"]').boundingBox();
+    if (pillBox) await page.screenshot({ path: join(evidenceDir, 'r78-goal-pill-light-1280.png'), clip: { x: Math.max(0, pillBox.x - 24), y: Math.max(0, pillBox.y - 16), width: Math.min(1280, pillBox.width + 48), height: pillBox.height + 32 } });
+
+    // 1280 深色
+    await page.evaluate(() => window.fixture.setTheme('dark'));
+    await page.waitForTimeout(160);
+    const dark1280 = await measureR78();
+    assertCardStyle(dark1280, '1280-dark', { mobile: false });
+    assert.notEqual(dark1280.shellBackground, light1280.shellBackground, '浅/深色主题壳体背景真实切换');
+    r78Evidence.states['1280-dark'] = dark1280;
+    await page.screenshot({ path: join(evidenceDir, 'r78-desktop-dark-1280.png') });
+    await page.locator(GOAL_SHELL).screenshot({ path: join(evidenceDir, 'r78-goal-panel-dark-1280.png') });
+    if (pillBox) await page.screenshot({ path: join(evidenceDir, 'r78-goal-pill-dark-1280.png'), clip: { x: Math.max(0, pillBox.x - 24), y: Math.max(0, pillBox.y - 16), width: Math.min(1280, pillBox.width + 48), height: pillBox.height + 32 } });
+    await page.evaluate(() => window.fixture.setTheme('light'));
+    await page.waitForTimeout(120);
+
+    // maxWidth: 72vw 约束实际生效：窄桌面视口 560px → 72vw=403.2，小于 432。
+    await page.setViewportSize({ width: 560, height: 900 });
+    await page.waitForTimeout(140);
+    const constrained = await measureR78();
+    const expectedMax = 560 * 0.72;
+    assert.ok(constrained.panel.width <= expectedMax + 1 && constrained.panel.width >= expectedMax - 1.5, `72vw 约束生效：期望约 ${expectedMax}px，实际 ${constrained.panel.width}`);
+    assert.ok(constrained.panel.left >= -1 && constrained.panel.right <= 561, `窄桌面视口内完整可见 ${JSON.stringify(constrained.panel)}`);
+    r78Evidence.states['560-constraint'] = constrained;
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForTimeout(120);
+
+    // 390px 移动端卡片（重新挂载以让宿主按窄屏传入 compact:true）
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.evaluate(() => { window.fixture.unmountWorkbench(); });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.evaluate(({ text }) => {
+      window.fixture.setTheme('light');
+      window.fixture.setAgentLive('a1', { status: 'running', pendingPermissions: [], waitingOn: 0, localWaitingOn: 0, nextTurnPending: false });
+      window.fixture.setAgentStatus('a1', 'running');
+      window.fixture.seedGoal('a1', text, { origin: 'ai', rationale: '用户要求持续执行并记录留痕' });
+      window.fixture.mountWorkbench();
+    }, { text: R78_GOAL });
+    await goalPanel().waitFor({ state: 'visible' });
+    await goalPanel().locator('[data-testid="goal-panel-header"]').filter({ hasText: '运行中' }).waitFor({ state: 'visible' });
+    await page.locator('[data-testid="message-input-root"] button[aria-label^="会话目标"]').waitFor({ state: 'visible' });
+    await page.waitForTimeout(160);
+    const mobile390 = await measureR78();
+    assertCardStyle(mobile390, '390-mobile', { mobile: true });
+    r78Evidence.states['390-mobile'] = mobile390;
+    // 桌面与移动端卡片风格令牌一致（字号/按钮高度/留白）。
+    for (const key of ['metaFont', 'panelInline']) {
+      if (key === 'metaFont') assert.equal(mobile390.metaFont, light1280.metaFont);
+    }
+    assert.deepEqual(mobile390.buttons.map(b => [b.minHeight, b.paddingTop, b.paddingBottom, b.fontSize]), light1280.buttons.map(b => [b.minHeight, b.paddingTop, b.paddingBottom, b.fontSize]), '桌面与 390px 按钮高度/留白/字号完全一致');
+    for (const key of ['paddingLeft', 'paddingRight', 'paddingBottom', 'gap']) assert.equal(mobile390.panelInline[key], light1280.panelInline[key], `桌面与 390px 卡片 ${key} 一致`);
+    await page.screenshot({ path: join(evidenceDir, 'r78-mobile-390-light.png') });
+    await page.locator(GOAL_SHELL).screenshot({ path: join(evidenceDir, 'r78-goal-panel-mobile-390.png') });
+    const mPillBox = await page.locator('[data-testid="message-input-root"] button[aria-label^="会话目标"]').boundingBox();
+    if (mPillBox) await page.screenshot({ path: join(evidenceDir, 'r78-goal-pill-mobile-390.png'), clip: { x: Math.max(0, mPillBox.x - 24), y: Math.max(0, mPillBox.y - 16), width: Math.min(390, mPillBox.width + 48), height: mPillBox.height + 32 } });
+    r78Evidence.pillTitleComparison = {
+      expected: '会话目标 · 运行中',
+      desktopLight: light1280.pillAttr,
+      desktopDark: dark1280.pillAttr,
+      mobile390: mobile390.pillAttr,
+      legacyLongTextInTitle: false,
+    };
+    await writeFile(join(evidenceDir, 'r78-evidence.json'), JSON.stringify(r78Evidence, null, 2));
+    await page.evaluate(() => {
+      window.fixture.setTheme('light');
+      window.fixture.unmountWorkbench();
+      window.fixture.removeGoal('a1');
+    });
+    await page.setViewportSize({ width: 1280, height: 900 });
   });
   await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);

@@ -74,8 +74,21 @@ export const goalHistoryEntrySchema = z.object({
 });
 export type GoalHistoryEntry = z.output<typeof goalHistoryEntrySchema>;
 
-/** 本插件所有 send 的 messageId 前缀（触发来源判定据此识别插件自己的续跑/接力/通知消息）。 */
+/** 本插件所有 send 的 messageId 命名空间前缀（仅用于构造/命名；归属判定必须走 isGoalManagedMessageId）。 */
 export const GOAL_MESSAGE_PREFIX = "session-workbench:";
+
+/** 目标引擎托管、会改变续跑/无进展计数的自动回合消息 action（与 server/goal/delivery.ts 校验同源）。 */
+export const GOAL_MANAGED_MESSAGE_ACTIONS = ["goal-continue", "goal-relay"] as const;
+
+/**
+ * 派单 207-A S-01 唯一身份识别：只有目标引擎托管的续跑/接力消息属于「自动续跑回合」。
+ * 同命名空间下的确认卡片回传（session-workbench:choices:*）是用户主动交互，绝不是 ours；
+ * 其余插件通知（goal-set/goal-update/goal-pause/goal-exit 等）也不计入自动续跑。
+ */
+export function isGoalManagedMessageId(messageId: string | null | undefined): boolean {
+  if (typeof messageId !== "string") return false;
+  return GOAL_MANAGED_MESSAGE_ACTIONS.some(action => messageId.startsWith(`${GOAL_MESSAGE_PREFIX}${action}:`));
+}
 
 /**
  * 派单 143-B：远端等待事实记录（可选，旧文档无此字段；不升 schema version）。

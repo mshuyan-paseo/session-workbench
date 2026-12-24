@@ -162,8 +162,11 @@ async function probeRemoteHostChildren(
   agentId: string,
 ): Promise<{ failed: boolean; running: boolean }> {
   let client: GoalHostClient | undefined;
+  // S-06：getClient（真实 SDK hosts.client）必须单独持有原始 promise。超时/异常放弃时若 routed API
+  // 之后才迟到建成，立刻 dispose 释放 route scope，绝不让句柄悬空累积到插件停止。
+  const pendingClient = Promise.resolve().then(() => getClient(serverId));
   try {
-    client = await withIoTimeout(getClient(serverId), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    client = await withIoTimeout(pendingClient, GOAL_REMOTE_QUERY_TIMEOUT_MS);
     let cursor: string | undefined;
     const seen = new Set<string>();
     let running = false;
@@ -190,6 +193,14 @@ async function probeRemoteHostChildren(
   } catch {
     return { failed: true, running: false };
   } finally {
-    if (client?.dispose) { try { await client.dispose(); } catch { /* best effort */ } }
+    if (client?.dispose) {
+      try { await client.dispose(); } catch { /* best effort */ }
+    } else {
+      // 超时/放弃路径：client 尚未赋值。挂迟到释放；getClient 自身 reject 时由 catch 静默消费。
+      void pendingClient.then(late => {
+        if (!late?.dispose) return undefined;
+        try { return Promise.resolve(late.dispose()); } catch { return undefined; }
+      }).catch(() => undefined);
+    }
   }
 }

@@ -6,7 +6,7 @@
  *   - /goal pause → { kind: "pause" }、/goal resume → { kind: "resume" }（派单 74 CLI 兜底）；
  *   - 裸 /goal 或无关文本 → null（不做任何事）。
  */
-import { GOAL_CANCELLED_MARKER, GOAL_COMPLETE_MARKER, GOAL_MESSAGE_PREFIX } from "./contracts.ts";
+import { GOAL_CANCELLED_MARKER, GOAL_COMPLETE_MARKER, GOAL_MESSAGE_PREFIX, isGoalManagedMessageId } from "./contracts.ts";
 
 export type GoalCommand = { kind: "set"; text: string } | { kind: "clear" } | { kind: "pause" } | { kind: "resume" };
 
@@ -90,7 +90,9 @@ export function detectGoalMarker(text: string): GoalMarker | null {
 /**
  * 触发来源判定（派单 63 返工 1 §A，依据 _scratch/trigger-source-evidence.md 的宿主源码链）：
  * 从时间线页尾部向前找最新一条「入站消息」——
- *   - user_message：真实用户消息（user）；messageId/clientMessageId 带本插件前缀 → 插件续跑/接力/通知（plugin）；
+ *   - user_message：真实用户消息（user）；messageId/clientMessageId 是目标引擎托管的续跑/接力 → plugin；
+ *     确认卡片回传（session-workbench:choices:*）→ user-card（用户主动交互回合，与真实用户同级语义）；
+ *     其余本插件通知（goal-set/goal-update/goal-pause/goal-exit 等）→ plugin-control（非用户、也不计入自动续跑）；
  *   - tool_call 且 callId 前缀为 paseo-agent-message: / paseo-system: / paseo-change-request:：
  *     其他会话消息、完成/出错/权限/关闭通知、定时任务、PR 更新（non-user）——宿主投影决定它们不是 user_message
  *     （envelope.js:315-366）；
@@ -100,6 +102,8 @@ export function detectGoalMarker(text: string): GoalMarker | null {
 export type InboundMessage =
   | { kind: "user"; messageId: string | null; clientMessageId: string | null }
   | { kind: "plugin"; messageId: string | null }
+  | { kind: "user-card"; messageId: string | null; clientMessageId: string | null }
+  | { kind: "plugin-control"; messageId: string | null }
   | { kind: "non-user" };
 
 const INBOUND_TOOL_CALL_PREFIXES = ["paseo-agent-message:", "paseo-system:", "paseo-change-request:"];
@@ -114,8 +118,16 @@ export function latestInboundMessage(entries: readonly InboundTimelineEntry[]): 
     if (item?.type === "user_message") {
       const messageId = typeof item.messageId === "string" ? item.messageId : null;
       const clientMessageId = typeof item.clientMessageId === "string" ? item.clientMessageId : null;
-      if (messageId?.startsWith(GOAL_MESSAGE_PREFIX) || clientMessageId?.startsWith(GOAL_MESSAGE_PREFIX)) {
+      const ids = [messageId, clientMessageId].filter((id): id is string => typeof id === "string");
+      // S-01：唯一身份函数只认 goal-continue/goal-relay；choices 回传单独分类，绝不落入 plugin/ours。
+      if (ids.some(isGoalManagedMessageId)) {
         return { kind: "plugin", messageId: messageId ?? clientMessageId };
+      }
+      if (ids.some(id => id.startsWith(`${GOAL_MESSAGE_PREFIX}choices:`))) {
+        return { kind: "user-card", messageId, clientMessageId };
+      }
+      if (ids.some(id => id.startsWith(GOAL_MESSAGE_PREFIX))) {
+        return { kind: "plugin-control", messageId: messageId ?? clientMessageId };
       }
       return { kind: "user", messageId, clientMessageId };
     }

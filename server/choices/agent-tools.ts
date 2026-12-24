@@ -6,7 +6,7 @@ import {
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { ChoiceService } from "./service.ts";
 
-/** 实时核验用会话快照结构（兼容 agents.get 直返与 {agent} 包装/旧版 refresh）。 */
+/** 实时核验用会话快照结构（兼容 ref().refresh() 的 {agent} 包装与直接返回代理对象的结构化替身）。 */
 interface LiveAgentSnapshot {
   id?: string;
   parentAgentId?: unknown;
@@ -26,21 +26,18 @@ function unwrapAgent(value: unknown): LiveAgentSnapshot | null {
 }
 
 /**
- * R50 第二层硬拦截：工具执行前实时读取宿主会话身份（优先 paseo.agents.get(agentId)；
- * 旧宿主 SDK 0.22.4 无 get 时回退同一权威快照 ref(agentId).refresh()）。无法核验/读取失败一律拒绝，
- * 命中任一子会话信号即直接返回 isError，零写盘、零元数据、零发送。
+ * R50 第二层硬拦截：工具执行前实时读取宿主会话身份。Paseo 0.22.4 的 PaseoApi.agents 只有
+ * list/ref/create/subscribe（没有 get），ref(agentId).refresh() 是唯一权威新鲜快照入口。
+ * 无法核验/读取失败一律拒绝，命中任一子会话信号即直接返回 isError，零写盘、零元数据、零发送。
  */
 async function guardMainSession(paseo: any, agentId: string): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
     const agents = paseo?.agents;
-    let raw: unknown;
-    if (agents && typeof agents.get === "function") {
-      raw = await agents.get(agentId);
-    } else if (agents && typeof agents.ref === "function" && typeof agents.ref(agentId)?.refresh === "function") {
-      raw = await agents.ref(agentId).refresh();
-    } else {
+    const ref = typeof agents?.ref === "function" ? agents.ref(agentId) : null;
+    if (typeof ref?.refresh !== "function") {
       return { ok: false, error: "宿主未提供会话实时核验接口，已拒绝确认卡片操作" };
     }
+    const raw: unknown = await ref.refresh();
     const agent = unwrapAgent(raw);
     if (!agent) return { ok: false, error: `会话 ${agentId} 不存在或无法实时核验身份，已拒绝确认卡片操作` };
     if (isChildSessionSignals({ labels: agent.labels, parentAgentId: agent.parentAgentId, parentAgent: agent.parentAgent })) {

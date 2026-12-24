@@ -51,6 +51,10 @@ const STATUS_LABEL: Record<GoalDoc["status"], string> = {
   deleted: "已删除",
 };
 
+/** R78：桌面目标面板与移动端共用同一套清爽卡片令牌（宽度 432 受宿主 72vw 约束；字号最小 13；按钮高 36）。 */
+const GOAL_CARD_DESKTOP_WIDTH = 432;
+const GOAL_CARD_MIN_SM = 13;
+
 /** 面板操作按钮：兄弟 Pressable + 官方 Icon，绝不嵌套；危险态红边红字。 */
 function ActionButton({ label, accessibilityLabel, onPress, theme, layout, danger = false, disabled = false, icon }: {
   label: string;
@@ -63,9 +67,9 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
   icon?: string;
 }) {
   const c = theme.colors;
-  const compact = layout.compact;
-  const m = trackMetrics(compact);
-  const sm = fontSizeOf(theme, "sm", compact ? 13 : 12);
+  // R78：桌面也采用移动端同款舒适触控尺寸（minHeight 36 / 竖向留白 8 / 字号≥13），不再用桌面紧凑 28 高。
+  const m = trackMetrics(true);
+  const sm = Math.max(GOAL_CARD_MIN_SM, fontSizeOf(theme, "sm", GOAL_CARD_MIN_SM));
   return (
     <Pressable
       accessibilityRole="button"
@@ -76,9 +80,9 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
         flexDirection: "row",
         alignItems: "center",
         gap: 4,
-        minHeight: compact ? 36 : 28,
+        minHeight: 36,
         paddingHorizontal: 10,
-        paddingVertical: compact ? 8 : 4,
+        paddingVertical: 8,
         borderRadius: m.radius,
         borderWidth: 1,
         borderColor: danger ? c.statusDanger : c.border,
@@ -270,8 +274,10 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
   const operating = useRef(false);
   const c = theme.colors;
   const compact = layout.compact;
-  const m = trackMetrics(compact);
-  const sm = fontSizeOf(theme, "sm", compact ? 13 : 12);
+  // R78（用户原话「pc上的目标面板要按照移动端风格做」）：桌面与移动端统一使用同一套清爽卡片令牌——
+  // 宽 432（420–440 内，web 受 maxWidth 72vw 约束）、水平 12/底部 8 留白、gap 8、字号 ≥13、按钮高 36。
+  const m = trackMetrics(true);
+  const sm = Math.max(GOAL_CARD_MIN_SM, fontSizeOf(theme, "sm", GOAL_CARD_MIN_SM));
 
   async function remove() {
     if (operating.current) return;
@@ -330,7 +336,17 @@ export function GoalPanel({ agentId, theme, layout, close, store }: PluginCompos
   return (
     <View
       testID="session-goal-panel"
-      style={{ width: compact ? "100%" : 380, maxWidth: Platform.OS === "web" ? ("72vw" as unknown as number) : "100%", ...(Platform.OS === "web" ? { marginLeft: "max(0px, calc(420px - 100vw))" as unknown as number } : {}), ...(goal ? { flex: 1 } : { flexShrink: 1 }), minHeight: 0, paddingTop: compact ? 0 : 8, paddingBottom: 8, paddingHorizontal: 12, gap: m.gap }}
+      style={{
+        width: compact ? "100%" : GOAL_CARD_DESKTOP_WIDTH,
+        maxWidth: compact ? "100%" : (Platform.OS === "web" ? ("72vw" as unknown as number) : "100%"),
+        ...(!compact && Platform.OS === "web" ? { marginLeft: "max(0px, calc(440px - 100vw))" as unknown as number } : {}),
+        ...(goal ? { flex: 1 } : { flexShrink: 1 }),
+        minHeight: 0,
+        paddingTop: compact ? 0 : 8,
+        paddingBottom: 8,
+        paddingHorizontal: 12,
+        gap: m.gap,
+      }}
     >
       {!goal ? (
         error ? (

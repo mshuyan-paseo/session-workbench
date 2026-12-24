@@ -4,6 +4,7 @@ import {
   GOAL_METADATA_KEY,
   GOAL_HISTORY_LIMIT,
   GOAL_MESSAGE_PREFIX,
+  isGoalManagedMessageId,
   goalDocSchema,
   goalVisible,
   newGoalDoc,
@@ -668,8 +669,8 @@ export class GoalEngine {
     if (this.disposed) return;
     const queue = this.api().agents.ref(agentId).queue;
     if (!queue || typeof queue.list !== "function" || typeof queue.withdraw !== "function") return;
-    const managedPrefixes = [`${GOAL_MESSAGE_PREFIX}goal-continue:`, `${GOAL_MESSAGE_PREFIX}goal-relay:`];
-    const isManaged = (v: unknown): v is string => typeof v === "string" && managedPrefixes.some(p => v.startsWith(p));
+    // 唯一身份函数：只撤目标引擎托管的 goal-continue/goal-relay，绝不误撤 choices 回传或插件通知。
+    const isManaged = (v: unknown): v is string => typeof v === "string" && isGoalManagedMessageId(v);
     try {
       const state = await withIoTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       const items = (state?.items ?? []) as ReadonlyArray<{ id?: unknown; messageId?: unknown; clientMessageId?: unknown }>;
@@ -930,6 +931,7 @@ export class GoalEngine {
     const inbound = latestInboundMessage(entries);
     if (!inbound) return { ok: false, reason: "本回合没有找到入站消息，无法核实触发来源，未启动目标模式" };
     if (inbound.kind === "plugin") return { ok: false, reason: "本回合由插件自身的续跑/接力消息触发，不能自行启动目标模式" };
+    if (inbound.kind === "plugin-control") return { ok: false, reason: "本回合由插件自身发出的通知消息触发，不能自行启动目标模式" };
     if (inbound.kind === "non-user") return { ok: false, reason: "本回合由其他会话的消息/通知或定时任务触发，不能自行启动目标模式" };
     const triggerMessageId = inbound.messageId ?? inbound.clientMessageId ?? undefined;
     const { doc } = await this.setGoalTransaction(agentId, text, "ai", { rationale, triggerMessageId, rejectIfActive: true });
@@ -940,7 +942,9 @@ export class GoalEngine {
   private async isRealUserTurn(agentId: string): Promise<boolean> {
     try {
       const entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
-      return latestInboundMessage(entries)?.kind === "user";
+      const kind = latestInboundMessage(entries)?.kind;
+      // 用户主动答卡与真实用户消息同级：均属于用户交互回合（S-01）。
+      return kind === "user" || kind === "user-card";
     } catch { return false; }
   }
 
@@ -1153,12 +1157,15 @@ export class GoalEngine {
           const now = this.clock.now();
           const intent = fresh.continuationIntent;
           const sentMessageId = intent?.messageId ?? null;
-          const inboundMessageId = inbound?.kind === "user" ? (inbound.messageId ?? inbound.clientMessageId ?? null) : inbound?.kind === "plugin" ? inbound.messageId : null;
+          const inboundMessageId = inbound?.kind === "user" || inbound?.kind === "user-card"
+            ? (inbound.messageId ?? inbound.clientMessageId ?? null)
+            : inbound?.kind === "plugin" || inbound?.kind === "plugin-control" ? inbound.messageId : null;
           const matchesSent = sentMessageId !== null && inboundMessageId !== null && inboundMessageId === sentMessageId;
-          const ours = matchesSent || (inbound?.kind === "plugin" && (inbound.messageId ?? "").startsWith(GOAL_MESSAGE_PREFIX));
+          // S-01：唯一身份函数只认 goal-continue/goal-relay；choices 回传（user-card）是用户主动交互。
+          const ours = matchesSent || (inbound?.kind === "plugin" && isGoalManagedMessageId(inbound.messageId));
           const awaiting = fresh.awaitingAutoTurn === true && !fresh.autoTurn;
-          const realUser = inbound?.kind === "user" && !ours;
-          const autoTurn = ours || (!realUser && awaiting && (inbound?.kind === "plugin" || inbound?.kind === "non-user" || inbound === null));
+          const realUser = (inbound?.kind === "user" || inbound?.kind === "user-card") && !ours;
+          const autoTurn = ours || (!realUser && awaiting && (inbound?.kind === "non-user" || inbound === null));
           const cleaned = realUser ? this.scrubExecution(agentId, fresh, { resetProgress: true }) : fresh;
           if (realUser) realUserScrub = true;
           const next: GoalDoc = stripUndefinedDeep({
@@ -1172,7 +1179,7 @@ export class GoalEngine {
             awaitingAutoTurn: realUser ? undefined : (autoTurn ? false : fresh.awaitingAutoTurn),
             continuationIntent: (realUser || awaiting || (ours && intent?.sentAt !== undefined)) ? undefined : fresh.continuationIntent,
             ...(autoTurn ? { autoTurn: { turnId: event.turnId, requirementDigest: this.requirementDigest(snap?.metadata), childDigest: this.childDigest(snap as any) } } : {}),
-            ...(realUser && fresh.obstruction?.reason === "user_stopped" ? { obstruction: undefined } : {}),
+            ...(realUser && (fresh.obstruction?.reason === "user_stopped" || fresh.obstruction?.reason === "no_progress") ? { obstruction: undefined } : {}),
           });
           const rt = this.runtimes.get(agentId);
           if (rt) { rt.localClearSince = null; rt.closedSince = null; rt.openSince = null; }
@@ -1242,9 +1249,10 @@ export class GoalEngine {
           if (event.turnId !== null && fresh.lastTurn?.turnId === event.turnId
             && (fresh.lastTurn.outcome === "canceled" || fresh.lastTurn.outcome === "failed")) return;
         }
-        const ours = inbound?.kind === "plugin" && (inbound.messageId ?? "").startsWith(GOAL_MESSAGE_PREFIX);
-        const externalPlugin = inbound?.kind === "plugin" && !ours;
-        const realUser = inbound?.kind === "user";
+        // S-01：唯一身份函数只认 goal-continue/goal-relay；choices 回传按用户主动交互回合处理。
+        const ours = inbound?.kind === "plugin" && isGoalManagedMessageId(inbound.messageId);
+        const externalPlugin = inbound?.kind === "plugin-control" || (inbound?.kind === "plugin" && !ours);
+        const realUser = inbound?.kind === "user" || inbound?.kind === "user-card";
         const autoRecorded = fresh.autoTurn !== undefined && (fresh.autoTurn.turnId === null || event.turnId === null || fresh.autoTurn.turnId === event.turnId);
         const auto = autoRecorded || (fresh.autoTurn === undefined && fresh.awaitingAutoTurn === true) || ours;
         const interruptedBySwitch = guardStatus === "switching" && (outcomeKind === "failed" || outcomeKind === "canceled");

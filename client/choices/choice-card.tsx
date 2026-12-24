@@ -3,7 +3,7 @@ import { Pressable, Text, View, type ScrollView as NativeScrollView } from "reac
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { choicesRpc, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceItem, type ChoiceSubmission } from "../../shared/choices.ts";
+import { actionSubmitsSelections, choicesRpc, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceItem, type ChoiceSubmission } from "../../shared/choices.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { deriveRenderView, useChoicesDoc } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
@@ -824,7 +824,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             {view.actions.map(a => {
-              const submits = a.submitsSelections === true;
+              const submits = actionSubmitsSelections(a);
               const zeroDisabled = submits && (view.noteRequired ?? true) && textTrimmed.length === 0;
               const disabled = !interactiveNow || busy || zeroDisabled;
               const isBusyThis = busyActionId === a.id;
@@ -934,7 +934,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           ) : null}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             {view.actions.map(a => {
-              const submits = a.submitsSelections === true;
+              const submits = actionSubmitsSelections(a);
               const zeroDisabled = submits && (isSingle ? selected.size !== 1 : selected.size === 0);
               const disabled = !interactiveNow || busy || zeroDisabled;
               const isBusyThis = busyActionId === a.id;

@@ -22,8 +22,19 @@ const EMAIL_PLACEHOLDER = "[邮箱已隐藏]";
 const CREDENTIAL_PLACEHOLDER = "[REDACTED]";
 const TRUNCATION_MARKER = "…";
 
+/**
+ * 派单 207-A 邮箱横扫兜底：共享母版的线性邮箱遮罩要求域名以字母 TLD 结尾，遇到紧跟句末标点
+ * （如 `alice@example.com.`）会整段漏出。这里对共享模块输出再做一次幂等残余邮箱遮罩，
+ * 保证所有日志/错误/显示出口的普通邮箱（含句末句号、逗号、括号等）都被完整遮蔽。
+ */
+const RESIDUAL_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+export function redactResidualEmails(text: string): string {
+  if (!text.includes("@")) return text;
+  return text.replace(RESIDUAL_EMAIL_RE, EMAIL_PLACEHOLDER);
+}
+
 function redactExitText(text: string): string {
-  return redactPrivateText(text, {
+  const redacted = redactPrivateText(text, {
     mode: "all",
     placeholder: PATH_PLACEHOLDER,
     homePlaceholder: PATH_PLACEHOLDER,
@@ -31,6 +42,7 @@ function redactExitText(text: string): string {
     emailPlaceholder: EMAIL_PLACEHOLDER,
     credentialPlaceholder: CREDENTIAL_PLACEHOLDER,
   });
+  return redactResidualEmails(redacted);
 }
 
 /** 日志/错误正文出口：先脱敏（共享模块）→ 折叠控制字符 → 限长 200；输入可为任意值（Error 取 message）。 */
