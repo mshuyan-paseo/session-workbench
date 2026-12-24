@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.5.8（2026-12-25）
 
 - **R76 脱敏母版口径（2026-12-25，随 `v0.5.8` 发布）**：本版交付 R88 需求守卫与 R89 目标中止规则重构，脱敏母版保持全舰队稳定基线 **`70c3f6abe7fc12ebbf4ea32269afcc7ed1c73404fdad4809de2a7cce48f0ba8f`**（与权威 `scripts/templates/private-text-redaction.ts` 逐字节一致，`sync-gates --check` 对齐）；未终审的 R76 `f4a21091…` 草稿已移至独立草稿目录，不计入本版。
 
