@@ -1,7 +1,8 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
-- 最后更新：`2026-12-24`（派单 200 / R74：在独占工作树 `C:\ai-work\sw-r74` 分支 `feat/r74-progressive-choice-card` 基于 `origin/main` v0.5.1 `de41dfbbcc3932168a5ae387f69d8a268605db01` 实现确认卡片「言简意赅 + 按需展开」两层自包含结构：共享契约新增可选 `detail`（≤2000）与选项 `recommended`/`detail`（≤600）并完整透传持久化，旧文档/旧 multi 指纹无损兼容；问题区默认极简仅 `view.detail` 非空时可按需展开多行背景；三模式选项/快捷推荐 `recommended: true` 显示柔和「推荐」小标签与单行副文案，独立同级 `详情 ▸`/`收起 ▾` 不嵌套 Pressable 且绝不误改勾选/单选/输入框态；纯文字问答快捷推荐升级为紧凑条目卡片（主体填 label，详情只看理由）；弹层/抽屉内长文展开中间滚动、底部提交/取消吸底、零横向溢出且 390 可点控件热区≥40；时间线历史卡背景/选项详情仍可按需回看；提示词与工具描述同步分层约束；先红后绿＋全套 10 项门禁＋真实无头浏览器 1280/390 浅深色截图；插件版本保持 `0.5.1`、SDK 保持 `0.22.4`，仅推送功能分支待验收发版 `v0.5.2`，不合 dev/main 不发版不打 tag 不装机）
+- 历史更新：`2026-12-24`（派单 200 / R74：在独占工作树 `C:\ai-work\sw-r74` 分支 `feat/r74-progressive-choice-card` 基于 `origin/main` v0.5.1 `de41dfbbcc3932168a5ae387f69d8a268605db01` 实现确认卡片「言简意赅 + 按需展开」两层自包含结构：共享契约新增可选 `detail`（≤2000）与选项 `recommended`/`detail`（≤600）并完整透传持久化，旧文档/旧 multi 指纹无损兼容；问题区默认极简仅 `view.detail` 非空时可按需展开多行背景；三模式选项/快捷推荐 `recommended: true` 显示柔和「推荐」小标签与单行副文案，独立同级 `详情 ▸`/`收起 ▾` 不嵌套 Pressable 且绝不误改勾选/单选/输入框态；纯文字问答快捷推荐升级为紧凑条目卡片（主体填 label，详情只看理由）；弹层/抽屉内长文展开中间滚动、底部提交/取消吸底、零横向溢出且 390 可点控件热区≥40；时间线历史卡背景/选项详情仍可按需回看；提示词与工具描述同步分层约束；先红后绿＋全套 10 项门禁＋真实无头浏览器 1280/390 浅深色截图；插件版本保持 `0.5.1`、SDK 保持 `0.22.4`，仅推送功能分支待验收发版 `v0.5.2`，不合 dev/main 不发版不打 tag 不装机）
+- 最后更新：`2026-12-24`（派单 210 / R79：在独占仓库 `session-workbench` 的 `dev` 分支基于刚发布的 v0.5.3 `493eac5435ef51542e0666d17e3d779b7a5348af` 根治需求清单程序守卫——已有较大需求 in_progress 时本次新增/改小/解阻/置回 pending 的更小可推进 pending 当次 requirement_upsert 必弹顺序提醒；新增确定性分批提醒拦截同 batch 未关闭需求大小悬殊或跨 area 混批；`<session-requirements-open>` 每轮索引末尾透传当前活跃 nudges 短行；零 AI 判断、确定性排序、默认最多 3 条且顺序/分批交替保留名额；先红后绿并同步规则文案；仅普通推送 `origin/dev` 待主控独立发版 v0.5.4，版本号保持 `0.5.3`、不动 `main`、不打 tag、不跑 `release.mjs`、不装机）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -967,7 +968,7 @@
   - `tests/requirements/r67-merge-batch.test.ts` :: `summary 单独计 merged：不计完成、不计取消；total 含 merged；仅 merged 不算 completed`
   - `tests/requirements/r67-merge-batch.test.ts` :: `已并入（存储 status=cancelled+mergedInto）对外不进 openIds/next/可推进排序/可执行提醒；旧版插件读取新数据不报错`
   - `tests/requirements/r67-merge-batch.test.ts` :: `工具入参 schema 收录 area/batch/mergedInto：合并传目标编号、拆回可传空串或 null，边界严格且拒收内部恢复位/未知键`
-  - `tests/requirements/r67-merge-batch.test.ts` :: `新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回`
+  - `tests/requirements/r67-merge-batch.test.ts` :: `新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；同批 small+large 按 R79 仅弹一条分批提醒`
   - `tests/requirements/r67-merge-batch.test.ts` :: `最多返回 5 条且只含同 area 未完成项（不含自身/已关闭/已并入），按剩余工作量排序`
   - `tests/requirements/r67-merge-batch.test.ts` :: `卡片样式并入多选卡片：保留原文/判据/历史；目标同批写全 detail+doneWhen；summary.merged=1 不计完成取消`
   - `tests/requirements/r67-merge-batch.test.ts` :: `校验：目标未更新 detail/目标不存在/已关闭/已并入/自并/成环一律整批拒绝零写入`
@@ -1212,6 +1213,48 @@
   - `tests/shared/host-install-manifest.test.ts` :: `派单154-B R53 宿主安装契约`
 
 
+### REQ-36：R79 需求清单程序守卫彻底根治——顺序提醒触达面、确定性分批提醒与未闭索引活跃提醒透传（派单 210，待主控验收后独立发版 v0.5.4）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 210 / R79；基线 dev v0.5.3 `493eac5435ef51542e0666d17e3d779b7a5348af`，独占可写 `session-workbench` 的 `dev` 分支，仅普通推送 `origin/dev` 待主控验收后独立发版 v0.5.4；本派单不改版本号 `0.5.3`、不动 `main`、不打 tag、不跑 `release.mjs`、不装机）。
+- 原始需求：用户实测发现已有 `large` 大需求处于 `in_progress` 时，中途新来一个 `small` 小需求并被标为 `pending` 或放进大任务的 `batch`，当前插件程序层返回 `nudges: []` 未拦住，导致小需求被大任务批次拖延。用户要求从插件程序层彻底根治，保持完全确定性、零 AI 判断、排序稳定、总条数上限清晰且关键提醒不被挤掉：① **顺序提醒**：已有较大需求在 `in_progress` 时，当次 `requirement_upsert` 新增更小可推进 `pending`、把已有 `pending` 的 `size` 改小、取消阻塞/解除依赖（含显式清空或依赖关闭自动解除）或把状态置回 `pending` 产生更小可推进候选，必须当次立即弹「顺序提醒」，点名更小需求编号，要求立刻并行开始、不要叠在大需求上等待；仅给已在办大需求补一句进展 `remaining`、未触碰更小可推进候选时不无故重复轰炸，但 `requirement_list` 仍按全量清单评估所有顺序不合理项。② **分批提醒**：同一个非空 `batch` 下存在 ≥2 条未关闭（open，含 pending/in_progress/waiting 且未并入）需求，同时含 `small` 与 `large`（size 排名极差 ≥2），或含两个及以上不同非空 `area`（去首尾空白、忽略大小写）时，程序确定性产生「分批提醒」，在 `requirement_list` 与涉及该 `batch` 的 `requirement_upsert` 中均生效；文案点名批次名与冲突条目编号，明确要求「将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住」。同插件同 `area` 且大小相近（small+small、medium+medium、small+medium）的合理编批不得误报，已关闭/已取消/已并入项不参与告警。③ **未闭索引透传**：每轮系统提示词 `<session-requirements-open>` 末尾，当 `computeRequirementNudges(items)` 非空时追加紧凑的「待处理提醒：」短行（最多 3 条，每条含前缀 ≤220 字符、严格单行），同步呈现当前活跃的顺序提醒/分批提醒/依赖已解除/缺 `doneWhen`；`nudges` 为空时完全不增加任何多余行，保持既有索引精简风格与零噪声。④ `agent-tools.ts` 的规则文案（规则 6 / 规则 8，以及仅 list / 仅 upsert 的分支）与工具描述同步「分批提醒」「先完成先发」「清空/拆出」口径，规范总长度仍不超过既有上限。
+- 验收场景与真实宿主契约：
+  1. **顺序提醒纯函数**：`computeRequirementNudges(items, options)` 扩展 `candidateChangedIds`（本次实际新产生或进一步改小的可推进 pending 候选）与 `touchedBatchNames`（本次 upsert 涉及的批次）。既有 large/medium `in_progress` 目标未被本次标为 `in_progress` 时，仅当最终为 pending 且可推进、size 严格更小、且编号在 `candidateChangedIds` 中才弹提醒，点名目标与本次更小候选，文案含「已在 in_progress」「立即并行」「不要叠在大需求上等待」；仅传入 `candidateChangedIds` 的纯函数调用同口径，不伪装成本次新标 `in_progress`。仍被阻塞或 `waiting` 的候选不触发；只改大需求 `remaining` 时服务端不把未触碰的既有小 pending 放入候选集合，因此当次零重复顺序提醒，而全量 `computeRequirementNudges(items)` 与 `requirement_list` 仍报告。
+  2. **顺序提醒服务层**：真实 `RequirementService.upsert`/`requirement_list`（官方工具入口与落盘 metadata）回归：已有 large `in_progress` 时新建 small pending、已有 pending 从 large 改小为 small、显式 `blockedBy: []` 解阻、被等需求 `done` 触发自动解除并同时保留「依赖已解除」、小需求从 `waiting` 置回 `pending`，五种当次 `requirement_upsert` 均必弹顺序提醒；只给在办大项补 `remaining` 当次不重复，`requirement_list` 仍报告；提醒不改变原有排序、状态与落盘字段。
+  3. **分批提醒纯函数**：只按 `isOpenRequirement` 统计未关闭项；同一非空 `batch`（去首尾空白后精确分组）≥2 条且 size 排名极值差 ≥2 或非空 `area` 去空白小写后 ≥2 个不同值即触发，同一 batch 只出一条；同 area 的 small+small、medium+medium、small+medium、medium+large 不误报，缺失/纯空白 area 不计跨 area，缺失/纯空白 batch 不参与，done/cancelled/merged(cancelled+mergedInto) 均不参与；大小悬殊与跨 area 同时命中合并为一条并保留两类原因；文案含「分批提醒：」、批次名、相关开放条目编号（最多列 8 条，超出标总数）、size 与 area 信息，以及「将更小或独立模块的需求清空/拆出该 batch」「先完成先发版关闭」「不要被大任务拖住」。
+  4. **提醒优先级与长度边界**：默认 `limit=3`，顺序提醒与分批提醒为高优先类别并交替保留名额（顺序→分批轮转），仅当二者耗尽后才补入依赖已解除与缺 `doneWhen`；多条顺序提醒不会把分批提醒挤出，顺序+分批+doneWhen 可同时各占 1 条，`limit=2` 保留顺序与分批，`limit=0` 为空，重复调用结果全等且不修改入参。`formatOpenRequirementsIndex` 复用同一 `computeRequirementNudges(items)`，仅活跃提醒非空时在条目/溢出指引之后、闭合标签之前逐条追加 `待处理提醒：<单行>`，每行含前缀长度 ≤ `OPEN_REQUIREMENTS_NUDGE_LINE_MAX_CHARS=220`，长标题（160 字）、80 字批次名、80 字 area 与 10 条超大批次下仍单行且有界；无活跃提醒时输出与既有精简格式逐字一致、零新增行。
+  5. **规则文案单一权威**：`buildRequirementChecklistPrompt` 两工具齐备 1046 字、仅 upsert 869 字、仅 list 272 字（均 ≤ R66 既有上限 1046/869/273）；规则 6 明确「大小悬殊或跨area不得同batch→同时开发，先完成先发」，规则 8 明确「分批提醒→清空/拆出更小或独立模块，先完成先发版关闭」，仅 list 分支也说明分批提醒先完成先发；`requirement_list`/`requirement_upsert` 工具描述同步四类提醒（顺序/分批/依赖已解除/缺 doneWhen）与拆批口径，同时保留既有合并、同插件同批、当前批/下一版等断言。
+  6. **服务端分批与防噪声**：`requirement_upsert` 仅对本次实际涉及（创建、显式更新、合并恢复/改指、依赖自动解除的等待者所属，含变更前与变更后）的非空 batch 评估分批提醒；冲突批次内新增/改小/跨 area/改回 open 当次必弹并落盘，之后仅改无关 batch 的条目零分批噪声，`requirement_list` 始终全量报告所有冲突批次；已关闭项被忽略，关闭冲突中的小项后当次与后续 list 的分批提醒消失；同 area 大小相近合理编批在 upsert 与 list 均零误报，新增不同 area 的同批中项后当次立即提醒且点名全部开放冲突编号。
+  7. **先红后绿与门禁证据**：在未改生产代码的旧 v0.5.3（`493eac54`）上先新增 `tests/requirements/r79-guards.test.ts` 并运行：25 条中 20 红 5 绿（5 条绿均为防误报/零噪声/不重复对照，20 条新守卫与规则断言全部红），红基线日志 `artifacts/self-check-204/fix-210/red-r79.log`（不入 Git）。实现后 R79 25/25 绿、`r66-prompt.test.ts` 8/8 绿、全量 `test:vitest` 22 文件 278/278 绿；旧 `r67-merge-batch` 中仅一条表达旧版「同批 small+large 的 nudges 为空」的断言按 R79 新口径加强为「sameArea 仍不占 nudges，但该混批当次仅弹一条分批提醒」。全套门禁经 `suite-lock.mjs` 串行执行，日志落盘 `artifacts/self-check-204/fix-210/`（不入 Git），本派单仅提交并普通推送 `origin/dev`。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/r79-guards.test.ts` :: `R79 顺序提醒：已有大需求在办，本次新建 small 可推进 pending 立即弹提醒并点名新需求`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 顺序提醒：已有 pending 条目改小为更小尺寸后立即提醒（large→small / medium→small）`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 顺序提醒：解阻后的可推进小 pending 当次提醒；仍被阻塞或 waiting 不误报`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 顺序提醒：只给在办大需求补进展不重复轰炸，requirement_list 全量视角仍报告`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 分批提醒：同 batch 混入 small+large 未关闭需求立即点名批次冲突编号并给出拆批口径`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 分批提醒：同 batch 跨不同非空 area（忽略大小写与首尾空格）立即提醒，不靠大小悬殊`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 分批提醒：同 area 且 small/small、medium/medium、small/medium、medium/large 合理编批不误报`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 分批提醒：已关闭、已并入、缺失或空白 batch 均不参与混批告警`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 分批提醒：大小悬殊与跨 area 同时命中只生成一条提醒且信息完整`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 提醒上限：多条顺序提醒不挤掉分批提醒，默认最多 3 条且结果确定`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 提醒上限：顺序、分批、doneWhen 同时活跃时均保留，limit 截断仍优先高优先类别`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 未闭索引：有活跃顺序与分批提醒时末尾追加「待处理提醒：」短行，最多 3 条`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 未闭索引：依赖已解除与缺 doneWhen 活跃时同样透传且每条严格单行`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 未闭索引：无活跃 nudges 时零多余行，输出与既有精简格式逐字一致`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 未闭索引：超长标题、超大批次与长 area 下提醒仍单行且有严格长度上限`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：已有大需求在办，新来 small pending 当次 upsert 立即弹顺序提醒且 list 同步`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：已有 pending 从 large 改小为 small 当次 upsert 立即弹顺序提醒`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：显式清空 blockedBy 解阻小 pending 当次 upsert 立即弹顺序提醒`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：依赖自动解除的小 pending 当次同时弹顺序提醒与依赖已解除`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：小需求状态置回 pending 当次 upsert 立即弹顺序提醒`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：只给在办大需求补 remaining 不重复弹顺序提醒，requirement_list 全量仍报告`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：同 batch 混入 small+large 时 upsert 与 list 立即提醒，已关闭项忽略且关闭后消失`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：同 area 大小相近合理编批不误报，跨不同 area 混批当次立即提醒`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：已有冲突 batch 仅在被本次 upsert 涉及时提醒，无关条目零噪声，list 始终全量报告`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 规则文案：工具规范与工具描述统一分批提醒与先完成先发拆批口径，规范总长度仍守既有上限`
+  - `tests/requirements/r67-merge-batch.test.ts` :: `同批 small+large 按 R79 仅弹一条分批提醒`
+
+
 ## 非目标与显式取舍
 
 - R48 v0.3.2 独立发版时不做自由文本输入且不向子会话/background/非交互会话开放、不含 R50 目标等待；R50 已随 v0.5.0 以 text 纯文字问答、子会话程序级双层硬拦截与目标模式 `waiting_user` 防空转补齐，R196（REQ-32，待随 v0.5.1 发版）进一步补齐客户端目标胶囊待确认投影与单选无障碍 selected；只读会话无 workspace.write 权限时模型退回文字编号列表。
@@ -1228,6 +1271,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-24`（派单 210 / R79，基线 dev v0.5.3 `493eac5435ef51542e0666d17e3d779b7a5348af`，独占可写 `session-workbench` 的 `dev`，仅普通推送 `origin/dev` 待主控验收后独立发版 v0.5.4；不改版本号 `0.5.3`、不动 `main`、不打 tag、不跑 `release.mjs`、不装机）：**需求清单程序守卫彻底根治**。新增 REQ-36（R79）：① `shared/requirements.ts` 的 `computeRequirementNudges` 扩展 `candidateChangedIds` / `touchedBatchNames`：既有较大需求在 `in_progress` 时，本次新增、改小、清空 blockedBy/依赖自动解除或把状态置回 `pending` 产生的更小可推进 pending 当次即弹「顺序提醒」，点名新候选并要求立即并行、不要叠在大需求上等待；只补大需求进展不重复轰炸，全量 list/索引仍评估所有既有顺序问题。② 新增确定性「分批提醒」：同一非空 batch 的未关闭需求含 small+large（排名极差≥2）或 ≥2 个不同非空 area（trim+忽略大小写）即提醒，点名批次与冲突编号并要求「将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住」；同 area 大小相近与已关闭/已取消/已并入项零误报。③ 默认最多 3 条，顺序与分批交替优先保留名额，依赖解除/缺 doneWhen 随后补入，排序稳定可复现。④ `formatOpenRequirementsIndex` 在 `<session-requirements-open>` 末尾仅当活跃 nudges 非空时追加最多 3 条严格单行「待处理提醒：」短行，每条含前缀 ≤220 字符；无 nudges 时输出逐字不变零多余行。⑤ `server/requirements/service.ts` upsert 仅把本次真正新产生/改小/解阻/置回 pending 的可推进候选交给顺序提醒，并按本次实际涉及（创建、显式更新、合并恢复/改指、自动解除等待者，含变更前后）的 batch 触发分批提醒；`requirement_list` 全量报告。⑥ `server/requirements/agent-tools.ts` 规则 6/8（含仅 list 分支）与两工具描述同步「分批提醒」「先完成先发」「清空/拆出」口径，规范长度保持两工具齐备 1046、仅 upsert 869、仅 list 272（≤旧上限 1046/869/273）。先红后绿：旧 v0.5.3 生产代码未改时新增 `tests/requirements/r79-guards.test.ts` 25 条，20 红 5 绿对照（5 绿均为防误报/零噪声/不重复对照），红基线 `artifacts/self-check-204/fix-210/red-r79.log`；实现后 R79 25/25、全量 `test:vitest` 22 文件 278/278 绿。旧 `r67-merge-batch` 仅一条旧版「同批 small+large nudges 为空」断言按 R79 加强为 mixedBatch 仅弹一条分批提醒并保留 sameArea 断言。同步新增 REQ-36、更新顶栏最后更新与 REQ-28 对应绑定、`OVERVIEW.md` 新增 `### Unreleased` 记录 R79（版本号保持 `0.5.3`）；全套门禁经 `suite-lock.mjs` 串行执行并落盘 `artifacts/self-check-204/fix-210/`（不入 Git）。
 
 - `2026-12-24`（派单 207-A / R78 + S-01～S-06 + C-03/C-04，基线 dev v0.5.2 `28d6539f`，仅推 `dev` 不发版不改版本号/不动 main/不打 tag/不装机）：**阶段二集中根治**。新增 REQ-34（R78：目标胶囊 `ComposerPill.title` 改 `goalPillTitle(runtime)` 极简短标题「会话目标 · 短状态」≤24 字，根治 PC 悬停长 Markdown tooltip；桌面 GoalPanel 宽 432 受 maxWidth 72vw 约束、与移动端一致的字号≥13/按钮高 36/留白，三段骨架与双态测高零回归；旧 `goalPillAccessibilityLabel` 悬停原文断言按 R78 需求依据同步为短 title 断言，纯函数保留为辅助摘要不再喂给宿主）与 REQ-35（S-01 唯一 `isGoalManagedMessageId` 仅认 goal-continue/goal-relay + `user-card` 用户交互语义，S-02 `actionSubmitsSelections` 统一省略口径，S-03 submit 两阶段锁外有界发送+失败短事务回写，S-04 节流键 `${agentId}:${cardId}` 有界 256，S-05 过期未提交卡纳入淘汰，S-06 迟到 routed API 立即 dispose；C-03 manifest >=0.22.4 + 清 `agents.get` 死分支，`wake-bootstrap` 注入共享 `createSanitizedSdkLogger`，邮箱横扫新增残余邮箱兜底覆盖句末标点）。先红后绿：旧代码新增定向测试 13 红 2 绿对照 → 修后 17/17；旧 UI 结构 4 红 → goal.structure 43/43；旧真实浏览器捕获旧长 title 红基线 → browser 72/72；旧 S-02 浏览器红 → choices-r50-browser 15/15。全套门禁与证据 `artifacts/self-check-204/fix-207a/`（不入 Git）。
 

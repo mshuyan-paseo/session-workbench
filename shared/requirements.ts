@@ -221,9 +221,22 @@ export const AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX = "依赖部分解除：";
 export interface RequirementNudgeOptions {
   /**
    * 本次 upsert 明确把哪些需求标为 in_progress（顺序提醒只针对这些触发动作）。
-   * 省略时（requirement_list）按当前清单评估所有 in_progress 项的顺序问题。
+   * 与 candidateChangedIds 均省略时（requirement_list / 未闭索引）按当前清单评估所有 in_progress 项。
+   * 若只传 candidateChangedIds，则按“已有 in_progress 目标 + 本次新候选”口径评估。
    */
   markedInProgressIds?: ReadonlySet<string>;
+  /**
+   * 本次 upsert 新增、改小、取消阻塞/解除依赖或把状态置回 pending，从而新产生（或进一步改小）的
+   * 可推进 pending 候选编号。既有 in_progress 大需求未被本次重新标为 in_progress 时，仅当这些
+   * 候选触发才弹出顺序提醒；只更新大需求进展、不产生更小可推进候选时不重复轰炸。
+   * 与 markedInProgressIds 均省略时按全量清单评估；仅传它时不会把既有目标伪装成“本次标为 in_progress”。
+   */
+  candidateChangedIds?: ReadonlySet<string>;
+  /**
+   * 本次 upsert 实际涉及的非空 batch 名（含条目变更前与变更后的批次）；仅在这些批次上评估分批提醒，
+   * 避免更新无关条目时重复轰炸。省略时（requirement_list / 未闭索引）按全量清单评估所有非空 batch。
+   */
+  touchedBatchNames?: ReadonlySet<string>;
   /** 本次 upsert 自动解除依赖后已完全无阻塞的等待者 → 被关闭的依赖编号；用于“依赖已解除可以开工”提醒。 */
   releasedBy?: ReadonlyMap<string, readonly string[]>;
   /** 最多返回条数，默认 3（派单 169 R66）。 */
@@ -231,11 +244,18 @@ export interface RequirementNudgeOptions {
 }
 
 /**
- * 确定性提醒（零 AI 判断；派单 169 R66 起只保留可执行的三类，最多 3 条）：
- *   ① 顺序不合理：把较大的需求标为 in_progress 时，若有可推进、更小、尚未开始（pending）的需求，
- *      列出这些编号，要求立即并行开始它们或把原因写进 changeNote；不设同时进行数量上限。
- *   ② 依赖已解除可以开工：等待者被等需求关闭自动解除后恢复可推进，提醒立即开始处理。
- *   ③ 缺完成判据：in_progress 且 doneWhen 缺失/纯空白。
+ * 确定性提醒（零 AI 判断；派单 169 R66 收敛为可执行提醒，派单 210 R79 增补顺序触达面与分批提醒，最多 3 条）：
+ *   ① 顺序提醒：本次把较大需求标为 in_progress，或已有较大需求在 in_progress 而本次新增/改小/解阻/
+ *      置回 pending 产生了更小、可推进且尚未开始的 pending 候选时，点名这些编号，要求立即并行开始它们
+ *      （不要叠在大需求上等待）或把原因写进 changeNote；不设同时进行数量上限。
+ *   ② 分批提醒：同一非空 batch 下 ≥2 条未关闭需求，且 small/medium/large 排名极差 ≥2（small+large）
+ *      或包含 ≥2 个不同非空 area（trim + 忽略大小写）时，点名批次与冲突条目，要求将更小或独立模块的
+ *      需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住；同一 area 且大小相近不误报，
+ *      已完成/已取消/已并入项不参与，同一 batch 只出一条。
+ *   ③ 依赖已解除可以开工：等待者被等需求关闭自动解除后恢复可推进，提醒立即开始处理。
+ *   ④ 缺完成判据：in_progress 且 doneWhen 缺失/纯空白。
+ * 输出上限默认 3 条：顺序与分批为高优先类别，按顺序→分批交替轮转；仅当两者耗尽后才补入依赖解除、
+ * 缺完成判据，避免多条顺序提醒把分批提醒或低优先项把关键告警挤掉。各提醒按 open 的确定性顺序生成。
  * 已取消按轮数的“停滞”提醒与按正文/修订次数的“膨胀”提醒；staleTurns 仅兼容读取。
  * 按排序后的清单顺序输出，结果确定；不修改入参。
  */
@@ -246,18 +266,65 @@ export function computeRequirementNudges(
   const byId = new Map(items.map(item => [item.id, item]));
   const open = sortRequirements(items).filter(isOpenRequirement);
   const limit = Math.max(0, options.limit ?? 3);
-  const orderNudges: string[] = [];
+  // 本次变更直接产生的候选提醒优先于旧口径“本次标为 in_progress”的提醒；两组内部保持 open 顺序。
+  const candidateOrderNudges: string[] = [];
+  const markedOrderNudges: string[] = [];
   const releaseNudges: string[] = [];
   const doneWhenNudges: string[] = [];
+  const fullOrderView = options.markedInProgressIds === undefined && options.candidateChangedIds === undefined;
   for (const target of open) {
     if (target.status !== "in_progress") continue;
-    if (options.markedInProgressIds !== undefined && !options.markedInProgressIds.has(target.id)) continue;
-    const smaller = open.filter(candidate =>
+    const title = truncate(oneLine(target.title), 60);
+    const smaller = () => open.filter(candidate =>
       candidate.status === "pending"
       && isAdvanceableRequirement(candidate, byId)
       && requirementSizeRank(candidate) < requirementSizeRank(target));
-    if (smaller.length === 0) continue;
-    orderNudges.push(`顺序提醒：需求 ${target.id}「${target.title}」标为 in_progress，但仍有更小、可推进且尚未开始的需求：${smaller.map(entry => entry.id).join("、")}。请立即并行开始它们；若确要先做大需求，请在 changeNote 写明原因。`);
+    if (fullOrderView || options.markedInProgressIds?.has(target.id) === true) {
+      const pendingSmaller = smaller();
+      if (pendingSmaller.length === 0) continue;
+      markedOrderNudges.push(`顺序提醒：需求 ${target.id}「${title}」标为 in_progress，但仍有更小、可推进且尚未开始的需求：${pendingSmaller.map(entry => entry.id).join("、")}。请立即并行开始它们；若确要先做大需求，请在 changeNote 写明原因。`);
+      continue;
+    }
+    if (options.candidateChangedIds === undefined) continue;
+    const triggered = smaller().filter(candidate => options.candidateChangedIds!.has(candidate.id));
+    if (triggered.length === 0) continue;
+    candidateOrderNudges.push(`顺序提醒：需求 ${target.id}「${title}」已在 in_progress，但本次变更产生了更小、可推进且尚未开始的需求：${triggered.map(entry => entry.id).join("、")}。请立即并行开始它们，不要叠在大需求上等待或拖进大任务批次；若确要先做大需求，请在 changeNote 写明原因。`);
+  }
+  // 分批提醒：只统计未关闭条目；batch 去首尾空白后精确分组，area 去首尾空白并忽略大小写。
+  const batchGroups = new Map<string, RequirementItem[]>();
+  for (const entry of open) {
+    const batchName = typeof entry.batch === "string" ? entry.batch.trim() : "";
+    if (!batchName) continue;
+    const group = batchGroups.get(batchName);
+    if (group) group.push(entry);
+    else batchGroups.set(batchName, [entry]);
+  }
+  const touchedBatchNames = options.touchedBatchNames === undefined
+    ? undefined
+    : new Set([...options.touchedBatchNames].map(name => name.trim()).filter(Boolean));
+  const batchNudges: string[] = [];
+  for (const [batchName, group] of batchGroups) {
+    if (group.length < 2) continue;
+    if (touchedBatchNames !== undefined && !touchedBatchNames.has(batchName)) continue;
+    const ranks = group.map(requirementSizeRank);
+    const mixedSize = Math.max(...ranks) - Math.min(...ranks) >= 2;
+    const areaKeys = new Set<string>();
+    for (const entry of group) {
+      const areaKey = typeof entry.area === "string" ? entry.area.trim().toLowerCase() : "";
+      if (areaKey) areaKeys.add(areaKey);
+    }
+    const crossArea = areaKeys.size >= 2;
+    if (!mixedSize && !crossArea) continue;
+    const reason = mixedSize && crossArea
+      ? "存在大小悬殊（small+large）且跨 area"
+      : mixedSize ? "存在大小悬殊（small+large）" : "跨 area";
+    const listed = group.slice(0, 8).map(entry => {
+      const size = requirementSizeOf(entry);
+      const area = typeof entry.area === "string" ? entry.area.trim() : "";
+      return area ? `${entry.id}（${size}，area=${truncate(oneLine(area), 24)}）` : `${entry.id}（${size}）`;
+    }).join("、");
+    const more = group.length > 8 ? ` 等 ${group.length} 项` : "";
+    batchNudges.push(`分批提醒：批次「${truncate(oneLine(batchName), 80)}」${reason}，不得混批；请将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住。冲突未关闭需求：${listed}${more}。`);
   }
   for (const entry of open) {
     const fromBatch = options.releasedBy?.has(entry.id) === true;
@@ -273,7 +340,21 @@ export function computeRequirementNudges(
     if (entry.status !== "in_progress" || entry.doneWhen?.trim()) continue;
     doneWhenNudges.push(`需求 ${entry.id}「${entry.title}」正在办理但缺少完成判据：请补充一句话 doneWhen（实测达成什么即标 done）。`);
   }
-  return [...orderNudges, ...releaseNudges, ...doneWhenNudges].slice(0, limit);
+  // 高优先类别交替保留名额；顺序与分批都耗尽后才轮到依赖解除、缺完成判据（原有相对次序不变）。
+  const orderNudges = [...candidateOrderNudges, ...markedOrderNudges];
+  const result: string[] = [];
+  let orderIndex = 0;
+  let batchIndex = 0;
+  while (result.length < limit && (orderIndex < orderNudges.length || batchIndex < batchNudges.length)) {
+    if (orderIndex < orderNudges.length) result.push(orderNudges[orderIndex++]!);
+    if (result.length >= limit) break;
+    if (batchIndex < batchNudges.length) result.push(batchNudges[batchIndex++]!);
+  }
+  for (const nudge of [...releaseNudges, ...doneWhenNudges]) {
+    if (result.length >= limit) break;
+    result.push(nudge);
+  }
+  return result;
 }
 
 /** 折叠换行/连续空白为单个空格，保证索引每条单行。 */
@@ -286,12 +367,18 @@ function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** 未闭索引中每条「待处理提醒：」行的硬上限（含前缀），防止长标题/大批次把每轮系统提示词撑爆。 */
+export const OPEN_REQUIREMENTS_NUDGE_LINE_MAX_CHARS = 220;
+const OPEN_REQUIREMENTS_NUDGE_PREFIX = "待处理提醒：";
+
 /**
- * 未关闭需求精简索引（agent.open.before 注入与目标续跑共用；派单 169 R66 重排精简）：
+ * 未关闭需求精简索引（agent.open.before 注入与目标续跑共用；派单 169 R66 重排精简；派单 210 R79 透传提醒）：
  * 仅取未关闭条目，按唯一排序函数 sortRequirements 输出，为空返回 undefined；
  * 默认上限 12 条，每项严格单行：编号 | 标题 | 剩余工作量大小（未填按 medium）| 还差什么（remaining，旧数据未填写）
  * | 等谁（生效中的 blockedBy 编号；status=waiting 且无依赖时为“用户”；否则“无”）。
  * 不再输出冗长 doneWhen、latestNote、依据 evidence 与停滞轮数。整体包裹 <session-requirements-open>。
+ * 末尾仅在 computeRequirementNudges(items) 非空时追加最多 3 条严格单行的「待处理提醒：」短行
+ * （每条含前缀 ≤ OPEN_REQUIREMENTS_NUDGE_LINE_MAX_CHARS 字符）；无活跃提醒时零多余行，保持既有精简输出。
  *
  * 边界约定（派单 77 §3.3.1）：allowToolHints:false 用于本次打开没有可用
  * requirement_list 工具的场景——溢出提示改为纯只读陈述，绝不引导调用被禁工具。
@@ -322,6 +409,12 @@ export function formatOpenRequirementsIndex(
     lines.push(options.allowToolHints === false
       ? `其余 ${open.length - maxItems} 条未在本索引展示`
       : `其余 ${open.length - maxItems} 条请调用 \`requirement_list\` 查看`);
+  }
+  for (const nudge of computeRequirementNudges(items)) {
+    // truncate() 超长时保留 max 个字符再补一个省略号，因此正文预算需先留出 1 字符的省略号位。
+    const contentBudget = OPEN_REQUIREMENTS_NUDGE_LINE_MAX_CHARS - OPEN_REQUIREMENTS_NUDGE_PREFIX.length;
+    const content = truncate(oneLine(nudge), contentBudget - 1);
+    lines.push(`${OPEN_REQUIREMENTS_NUDGE_PREFIX}${content}`);
   }
   return `<session-requirements-open>\n当前未关闭需求（共 ${open.length} 条，按剩余工作量顺序）：\n${lines.join("\n")}\n</session-requirements-open>`;
 }

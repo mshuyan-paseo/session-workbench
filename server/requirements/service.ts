@@ -14,12 +14,14 @@ import {
   AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX,
   computeRequirementNudges,
   HIDDEN_VIEW,
+  isAdvanceableRequirement,
   isClosedRequirement,
   isMergedRequirement,
   isOpenRequirement,
   nextRequirement,
   openRequirementIds,
   requirementSizeOf,
+  requirementSizeRank,
   requirementViewOf,
   sortRequirements,
   summarizeRequirements,
@@ -90,7 +92,7 @@ export interface RequirementListResult {
   next: RequirementNext | null;
   /** 默认精简（RequirementBriefItem[]，不含 detail）；includeDetail:true 时为完整条目。 */
   items: Array<RequirementBriefItem | RequirementItem>;
-  /** 确定性提醒（最多 3 条）：顺序不合理、依赖已解除可以开工、doneWhen 缺失；无提醒为空数组。 */
+  /** 确定性提醒（最多 3 条）：顺序提醒、分批提醒、依赖已解除可以开工、doneWhen 缺失；无提醒为空数组。 */
   nudges: string[];
 }
 
@@ -529,6 +531,8 @@ export class RequirementService {
       const batchEntryByFinalId = new Map<string, UpsertEntry>();
       const requestedMerges = new Map<string, { target: string; label: string }>();
       const areaTriggerIds = new Set<string>();
+      // 派单210 R79：记录本次 upsert 实际涉及的批次（含变更前与变更后），仅在这些批次上触发分批提醒。
+      const touchedBatchNames = new Set<string>();
 
       entries.forEach((entry, index) => {
         // doneWhen 清空语义：""/纯空白 → 删除字段；非空 → trim 覆写；未传 → 不动。
@@ -563,6 +567,7 @@ export class RequirementService {
           items.push(created);
           finalById.set(id, created);
           createdIds.push(id);
+          if (batch) touchedBatchNames.add(batch);
           if (entry.changeNote !== undefined) explicitChangeNoteIds.add(id);
           if (entry.blockedBy !== undefined) explicitBlockedIds.add(id);
           if (entry.status === "in_progress") markedInProgressIds.add(id);
@@ -570,6 +575,8 @@ export class RequirementService {
         } else {
           const original = byId.get(entry.id)!;
           const target = finalById.get(entry.id)!;
+          const existingBatch = typeof target.batch === "string" ? target.batch.trim() : "";
+          if (existingBatch) touchedBatchNames.add(existingBatch);
           // 派单169 追加一：已被并入项唯一允许的操作是清空 mergedInto 拆回（基本校验已确保未夹带其他字段）。
           if (isMergedRequirement(original)) {
             const saved = original.mergedFromStatus;
@@ -638,6 +645,7 @@ export class RequirementService {
             const batch = normalizedShortText(entry.batch);
             if (batch) target.batch = batch;
             else delete target.batch;
+            if (batch) touchedBatchNames.add(batch);
           }
           // 派单 77（R24）：被触碰的条目停滞轮数归零——仅当原值非 0/未定义时清零，
           // 避免给旧条目冗余添加 staleTurns:0 字段（新增条目天然不带该字段）。
@@ -848,6 +856,25 @@ export class RequirementService {
       }
       if (cycle) throw validationFailure(doc, [`检测到循环等待：${(cycle as string[]).join(" → ")}`]);
 
+      // 派单210 R79：仅把本次真正新产生/改小/解阻/置回 pending 的可推进 pending 候选交给顺序提醒。
+      // 未触碰的既有较小 pending 不入集合，避免只给在办大需求补进展时重复轰炸；requirement_list 仍全量评估。
+      const candidateChangedIds = new Set<string>();
+      for (const item of items) {
+        if (item.status !== "pending" || !isAdvanceableRequirement(item, finalById)) continue;
+        const before = byId.get(item.id);
+        const newlyProduced = before === undefined
+          || before.status !== "pending"
+          || !isAdvanceableRequirement(before, byId)
+          || requirementSizeRank(item) < requirementSizeRank(before);
+        if (newlyProduced) candidateChangedIds.add(item.id);
+      }
+      // 自动解除依赖/合并改指实际写入的等待者也属于本次涉及条目：其所在批次一并纳入分批评估。
+      for (const id of [...redirectChangedIds, ...autoChangedIds]) {
+        const changedItem = finalById.get(id);
+        const batch = typeof changedItem?.batch === "string" ? changedItem.batch.trim() : "";
+        if (batch) touchedBatchNames.add(batch);
+      }
+
       // 派单169 追加一：仅对“新增需求”或“首次填写 area”的触发器，返回同 area（忽略大小写/首尾空格）的
       // 其他未完成需求（最多 5 条，按剩余工作量排序）；没有同类则字段不出现，不额外产生提醒。
       let sameArea: RequirementAreaPeer[] | undefined;
@@ -890,8 +917,9 @@ export class RequirementService {
         next: nextRequirement(items),
         // 派单 169（R66）：只回本次实际改动的条目（精简、按新排序），不再回吐全部未完成条目。
         items: sortRequirements(items).filter(item => changedIds.has(item.id)).map(toRequirementBriefItem),
-        // 必要提醒：顺序不合理（仅本批标 in_progress 触发）、依赖已解除可以开工、doneWhen 缺失；最多 3 条。
-        nudges: computeRequirementNudges(items, { markedInProgressIds, releasedBy }),
+        // 必要提醒：顺序（本批标 in_progress 或本次产生更小可推进 pending）、分批（本次涉及的冲突 batch）、
+        // 依赖已解除可以开工、doneWhen 缺失；最多 3 条，顺序/分批交替优先。
+        nudges: computeRequirementNudges(items, { markedInProgressIds, releasedBy, candidateChangedIds, touchedBatchNames }),
         ...(sameArea ? { sameArea } : {}),
       };
     });
