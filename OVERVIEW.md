@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.5.9（2026-12-25）
 
 - **R76 终审共享脱敏母版同步（派单 258-C，2026-12-25，仅推 `origin/dev`）**：经 `node scripts/sync-gates.mjs --apply --repos session-workbench,archived-session-cleanup,antigravity-accounts` 将 `shared/private-text-redaction.ts` 更新为全舰队终审权威母版 **`8d87cd8229261e8ac6f418ca1302c677956d0cc1e108b0af4896ad2806face6a`**（`8d87cd82…`），`tests/shared/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）；`sync-gates --check` 三仓对齐，定向脱敏与主控契约测试、`typecheck`、`build:check`、日志脱敏/需求/文档门禁通过。开发期未改版本号、`main`/tag，未安装或重载插件。
 
