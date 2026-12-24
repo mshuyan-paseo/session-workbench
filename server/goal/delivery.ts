@@ -143,6 +143,12 @@ export async function settleDispatchedOwnership(
 export function rollbackWithdrawnDoc(fresh: GoalDoc, identity: string, now: number, snapshot?: PreAuthSnapshot): GoalDoc | null {
   const intent = fresh.continuationIntent;
   if (!intent || intent.messageId !== identity || intent.sentAt !== undefined) return null;
+  // R88：普通续跑正文捎带的需求守卫提醒随续跑意图一起撤回时，必须同时清掉它的待确认 pending（不写已提醒指纹）。
+  let requirementWake = fresh.requirementWake;
+  if (requirementWake?.pending?.messageId === identity) {
+    const { pending: _pending, ...rest } = requirementWake;
+    requirementWake = Object.keys(rest).length > 0 ? rest : undefined;
+  }
   let recent: number[] | undefined = fresh.recentContinuations ? [...fresh.recentContinuations] : undefined;
   if (recent) {
     const idx = recent.lastIndexOf(intent.at);
@@ -162,6 +168,7 @@ export function rollbackWithdrawnDoc(fresh: GoalDoc, identity: string, now: numb
     ...fresh,
     updatedAt: now,
     continuationIntent: undefined,
+    requirementWake,
     awaitingAutoTurn: undefined,
     autoTurn: undefined,
     recentContinuations: recent,

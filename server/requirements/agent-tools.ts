@@ -29,7 +29,7 @@ export function buildRequirementChecklistPrompt(toolNames: readonly string[]): s
     lines.push(`${step++}. 开始实质改造、长会话恢复、阶段验收或子任务回报后、以及准备宣告全部完成前，先调用 \`${REQUIREMENT_LIST_TOOL}\` 核对（默认精简回显；需要全文传 \`includeDetail: true\`，精确拉取指定编号传 \`ids\`）；若已有满足条件的条目尚未关闭，当轮同步更新；只要 \`openIds\` 非空，必须继续完成或如实向用户说明阻塞/取舍。`);
   }
   if (hasUpsert) {
-    lines.push(`${step++}. nudges或未闭索引即办：顺序提醒→立即并行更小项或changeNote写原因；分批提醒→清空/拆出更小或独立模块，先完成先发版关闭；依赖已解除→马上开工；缺doneWhen→补上；达标即关单。汇报写清还剩几项、刚关闭哪项、下一个关闭哪项（next）。`);
+    lines.push(`${step++}. nudges/未闭索引即办：顺序提醒→并行更小项或changeNote写「暂不开工：原因」（写全id）；分批提醒→清空/拆出更小/独立项先完成先发；依赖解除→开工；缺doneWhen→补；达标即关单。汇报还剩几项、刚关闭哪项、下一个关闭哪项（next）。`);
   } else {
     lines.push(`${step++}. 收到 \`nudges\` 或 \`<session-requirements-open>\` 后逐条办：分批提醒→清空/拆出冲突项，先完成先发；其余当轮推进或说明阻塞。`);
   }

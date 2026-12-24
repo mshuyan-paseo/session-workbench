@@ -21,6 +21,7 @@ import {
   type GoalRemoteWaitHost,
   type GoalRetryPlan,
   type GoalStopReason,
+  type GoalRequirementWakePending,
 } from "../../shared/goal/contracts.ts";
 import {
   appendRecentContinuation,
@@ -36,7 +37,15 @@ import {
 } from "../../shared/goal/cadence.ts";
 import { METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
 import { detectGoalMarker, latestInboundMessage, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
-import { formatOpenRequirementsIndex } from "../../shared/requirements.ts";
+import { effectiveBlockedBy, formatOpenRequirementsIndex, isOpenRequirement } from "../../shared/requirements.ts";
+import {
+  judgeRequirementWake,
+  isRequirementWakeMessageId,
+  REQUIREMENT_WAKE_ACTION,
+  REQUIREMENT_WAKE_MESSAGE_PREFIX,
+  type RequirementWakeDecision,
+  type RequirementWakeFacts,
+} from "../../shared/requirement-wake.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
@@ -72,6 +81,7 @@ import {
   createRemoteProbeCache,
   evaluateRemoteWait,
   hasLocalChildren,
+  probeRequirementChildren,
   recordAuthoritativeRemoteHosts,
   withIoTimeout,
   type RemoteProbeCache,
@@ -253,6 +263,10 @@ export interface AgentRuntime {
   lastGuardBusy: boolean;
   preAuth: PreAuthSnapshot | null;
   evictAfterSend: boolean;
+  /** R88 需求守卫：回合开始前的开放需求修订基线（仅内存，用于判定主控本轮自己处理过哪些需求）。 */
+  requirementBaseline: Map<string, number> | null;
+  /** R88：主控正常完成一轮后交给下一次 reconcile 的 handled 事实（消费即清）。 */
+  guardOpportunity: { handledIds: string[] } | null;
 }
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
@@ -315,6 +329,8 @@ export interface ExecutionCleanupOptions {
   clearSuspension?: boolean;
   clearWaiting?: boolean;
   preserveRecentContinuations?: boolean;
+  /** R88：暂停/停止/关闭/归档/真实用户回合/目标改写时清空守卫去重与待发状态。 */
+  clearRequirementWake?: boolean;
 }
 
 export function clearExecutionFacts(doc: GoalDoc, options: ExecutionCleanupOptions = {}): GoalDoc {
@@ -330,6 +346,7 @@ export function clearExecutionFacts(doc: GoalDoc, options: ExecutionCleanupOptio
     ...(options.resetProgress ? { continuationCount: 0, noProgressCount: 0, lastContinuedTurnId: null, continuedTurnIds: undefined } : {}),
     ...(options.clearSuspension ? { paused: undefined, obstruction: undefined } : {}),
     ...(options.clearWaiting ? { remoteWait: undefined, waitingLocal: undefined } : {}),
+    ...(options.clearRequirementWake ? { requirementWake: undefined } : {}),
   };
   return stripUndefinedDeep(next);
 }
@@ -404,7 +421,7 @@ export class GoalEngine {
         gen: 0, ops: 0, timer: null, sending: null, running: false, rerun: false,
         localClearSince: null, closedSince: null, remoteProbe: null, openSince: null,
         deferUntil: null, errorStreak: 0, lastDoc: null, lastLive: null, lastGuardBusy: false,
-        preAuth: null, evictAfterSend: false,
+        preAuth: null, evictAfterSend: false, requirementBaseline: null, guardOpportunity: null,
       };
       this.runtimes.set(agentId, rt);
     }
@@ -447,6 +464,8 @@ export class GoalEngine {
     rt.lastLive = null;
     rt.lastGuardBusy = false;
     rt.preAuth = null;
+    rt.requirementBaseline = null;
+    rt.guardOpportunity = null;
     if (rt.sending !== null || rt.ops > 0 || rt.running) {
       rt.evictAfterSend = true;
     } else {
@@ -585,6 +604,7 @@ export class GoalEngine {
     const rt = this.runtimeOf(agentId);
     const gen = rt.gen;
     const managed = action === "goal-continue" || action === "goal-relay";
+    const guardWake = action === REQUIREMENT_WAKE_ACTION;
     const latest = await this.api().agents.ref(agentId).refresh();
     const latestSnap = latest?.agent;
     if (!latestSnap || this.isArchivedSnapshot(latestSnap)) return false;
@@ -603,10 +623,11 @@ export class GoalEngine {
     // 最终同步闸门：比较 gen 与 ops 后立即同步调用 send，中间没有任何 await。
     const cur = this.runtimes.get(agentId);
     if (!cur || cur.gen !== gen || (managed && cur.ops !== 0)) return false;
-    const dispatched = refHandle.send(text, { messageId, activeTurnBehavior: managed ? "queue" : "steer" });
+    const owned = managed || guardWake;
+    const dispatched = refHandle.send(text, { messageId, activeTurnBehavior: owned ? "queue" : "steer" });
     const fullWork = (async (): Promise<"accepted" | "withdrawn" | "lookup_only"> => {
       await dispatched;
-      if (!managed) return "accepted";
+      if (!owned) return "accepted";
       return await settleDispatchedOwnership(refHandle, messageId, () => {
         const nowRt = this.runtimes.get(agentId);
         return !nowRt || nowRt.gen !== gen || nowRt.ops > 0;
@@ -620,6 +641,14 @@ export class GoalEngine {
     } finally {
       if (cur.sending?.promise === tracked) cur.sending = null;
       this.maybeFinishEvict(agentId, cur);
+    }
+    if (guardWake) {
+      if (settlement === "accepted") return true;
+      if (settlement === "withdrawn") {
+        // 排队提醒在投递前被竞争回合/操作挤掉：清掉同编号 pending，绝不改写已提醒指纹。
+        await this.clearRequirementWakePending(agentId, messageId);
+      }
+      return false;
     }
     if (!managed) return true;
     if (settlement === "withdrawn") {
@@ -669,8 +698,9 @@ export class GoalEngine {
     if (this.disposed) return;
     const queue = this.api().agents.ref(agentId).queue;
     if (!queue || typeof queue.list !== "function" || typeof queue.withdraw !== "function") return;
-    // 唯一身份函数：只撤目标引擎托管的 goal-continue/goal-relay，绝不误撤 choices 回传或插件通知。
-    const isManaged = (v: unknown): v is string => typeof v === "string" && isGoalManagedMessageId(v);
+    // 唯一身份函数：撤目标引擎托管的 goal-continue/goal-relay 与 R88 专用守卫提醒 goal-requirement-wake；
+    // 绝不误撤 choices 回传或其他插件通知。
+    const isManaged = (v: unknown): v is string => typeof v === "string" && (isGoalManagedMessageId(v) || isRequirementWakeMessageId(v));
     try {
       const state = await withIoTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       const items = (state?.items ?? []) as ReadonlyArray<{ id?: unknown; messageId?: unknown; clientMessageId?: unknown }>;
@@ -700,7 +730,7 @@ export class GoalEngine {
           if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效目标，无法恢复（已删除/已完成/已取消的目标不能复活）`);
           const now = this.clock.now();
           const next: GoalDoc = {
-            ...this.scrubExecution(agentId, existing, { resetProgress: true, clearSuspension: true, clearWaiting: true }),
+            ...this.scrubExecution(agentId, existing, { resetProgress: true, clearSuspension: true, clearWaiting: true, clearRequirementWake: true }),
             active: true, status: "active", archivedAt: null, updatedAt: now, resumeRequestedAt: now,
           };
           await tx.write({ [GOAL_METADATA_KEY]: next });
@@ -749,7 +779,7 @@ export class GoalEngine {
         const now = this.clock.now();
         const entry: GoalHistoryEntry = { text: input.text, changeNote: input.changeNote?.trim() || "用户手动编辑目标", source: "user", at: now };
         const next: GoalDoc = stripUndefinedDeep({
-          ...this.scrubExecution(agentId, existing),
+          ...this.scrubExecution(agentId, existing, { clearRequirementWake: true }),
           text: input.text, revision: existing.revision + 1, active: true, status: "active", archivedAt: null, updatedAt: now,
           baselineTurnId: baseline.ok ? baseline.turnId : undefined,
           baselineAt: baseline.ok ? now : undefined,
@@ -791,7 +821,7 @@ export class GoalEngine {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效目标，无法暂停（已删除/已完成/已取消的目标不能暂停）`);
       const next: GoalDoc = {
-        ...this.scrubExecution(agentId, existing, { preserveRecentContinuations: true, clearWaiting: true }),
+        ...this.scrubExecution(agentId, existing, { preserveRecentContinuations: true, clearWaiting: true, clearRequirementWake: true }),
         updatedAt: this.clock.now(),
         paused: true,
       };
@@ -814,7 +844,7 @@ export class GoalEngine {
       if (!existing) return null;
       if (!existing.active && existing.status === status) return existing;
       const next: GoalDoc = {
-        ...this.scrubExecution(agentId, existing, { resetProgress: true, clearSuspension: true, clearWaiting: true }),
+        ...this.scrubExecution(agentId, existing, { resetProgress: true, clearSuspension: true, clearWaiting: true, clearRequirementWake: true }),
         active: false, status, updatedAt: this.clock.now(),
       };
       await tx.write({ [GOAL_METADATA_KEY]: next });
@@ -837,7 +867,7 @@ export class GoalEngine {
   ): GoalDoc {
     const base = existing ?? newGoalDoc(agentId, text, now);
     return stripUndefinedDeep({
-      ...this.scrubExecution(agentId, base, { resetProgress: true, clearSuspension: true, clearWaiting: true }),
+      ...this.scrubExecution(agentId, base, { resetProgress: true, clearSuspension: true, clearWaiting: true, clearRequirementWake: true }),
       text, active: true, status: "active", archivedAt: null,
       revision: existing ? existing.revision + 1 : 1, createdAt: existing?.createdAt ?? now, updatedAt: now,
       nativeGoalProvider: null, lastTurn: undefined, origin: "user", rationale: undefined, triggerMessageId: undefined, history: undefined,
@@ -963,7 +993,7 @@ export class GoalEngine {
         const now = this.clock.now();
         const entry: GoalHistoryEntry = { text, changeNote, source: "ai", at: now };
         const hadStop = fresh.paused === true || fresh.obstruction !== undefined || fresh.continuationCount > 0 || (fresh.noProgressCount ?? 0) > 0;
-        const cleaned = this.scrubExecution(agentId, fresh, userRequested ? { resetProgress: true, clearSuspension: true } : {});
+        const cleaned = this.scrubExecution(agentId, fresh, userRequested ? { resetProgress: true, clearSuspension: true, clearRequirementWake: true } : {});
         const next: GoalDoc = {
           ...cleaned, text, revision: fresh.revision + 1, updatedAt: now,
           history: [...(fresh.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
@@ -1018,7 +1048,7 @@ export class GoalEngine {
         const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!goalVisible(fresh)) return;
         closed = {
-          ...this.scrubExecution(agentId, fresh, { resetProgress: true, clearSuspension: true, clearWaiting: true }),
+          ...this.scrubExecution(agentId, fresh, { resetProgress: true, clearSuspension: true, clearWaiting: true, clearRequirementWake: true }),
           active: false, status, updatedAt: this.clock.now(),
         };
         await tx.write({ [GOAL_METADATA_KEY]: closed });
@@ -1135,6 +1165,9 @@ export class GoalEngine {
     let deferredControl: "resume" | "pause" | "cancel" | null = null;
     this.beginOperation(agentId);
     try {
+      const rt = this.runtimes.get(agentId);
+      if (rt) rt.guardOpportunity = null;
+      await this.captureRequirementBaseline(agentId);
       await this.settleRemoteCaptures(agentId);
       const entries = await this.turnEntries(agentId, event.turnId);
       const text = lastUserMessageText(entries);
@@ -1166,7 +1199,7 @@ export class GoalEngine {
           const awaiting = fresh.awaitingAutoTurn === true && !fresh.autoTurn;
           const realUser = (inbound?.kind === "user" || inbound?.kind === "user-card") && !ours;
           const autoTurn = ours || (!realUser && awaiting && (inbound?.kind === "non-user" || inbound === null));
-          const cleaned = realUser ? this.scrubExecution(agentId, fresh, { resetProgress: true }) : fresh;
+        const cleaned = realUser ? this.scrubExecution(agentId, fresh, { resetProgress: true, clearRequirementWake: true }) : fresh;
           if (realUser) realUserScrub = true;
           const next: GoalDoc = stripUndefinedDeep({
             ...cleaned,
@@ -1206,6 +1239,8 @@ export class GoalEngine {
     const agentId = event.agent.id;
     let committed = false;
     let stoppedByUser = false;
+    let handledForTurn: string[] = [];
+    let outcomeKind = "unknown";
     this.beginOperation(agentId);
     try {
       await this.settleRemoteCaptures(agentId);
@@ -1226,7 +1261,8 @@ export class GoalEngine {
       const now = this.clock.now();
       const inbound = latestInboundMessage(entries);
       const guardStatus = this.guardStatusOf(event.agent.provider, agentId);
-      const outcomeKind = event.outcome?.kind ?? "unknown";
+      outcomeKind = event.outcome?.kind ?? "unknown";
+      if (outcomeKind === "completed") handledForTurn = await this.computeHandledRequirementIds(agentId);
       let failureClass: GoalFailureClassification | undefined;
       let resetAt: number | null = null;
       if (guardStatus !== "switching" && outcomeKind === "failed") {
@@ -1318,6 +1354,12 @@ export class GoalEngine {
     } finally {
       this.endOperation(agentId);
     }
+    if (committed && outcomeKind === "completed") {
+      const rt = this.runtimes.get(agentId);
+      if (rt) rt.guardOpportunity = { handledIds: handledForTurn };
+    }
+    const currentRt = this.runtimes.get(agentId);
+    if (currentRt) currentRt.requirementBaseline = null;
     if (stoppedByUser) await this.withdrawQueuedPluginMessages(agentId);
     if (committed) await this.reconcile(agentId, { kind: "hook" });
   }
@@ -1392,7 +1434,7 @@ export class GoalEngine {
       await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (existing && existing.archivedAt === null) {
-          await tx.write({ [GOAL_METADATA_KEY]: this.scrubExecution(agentId, { ...existing, archivedAt: this.clock.now() }, { clearWaiting: true }) });
+          await tx.write({ [GOAL_METADATA_KEY]: this.scrubExecution(agentId, { ...existing, archivedAt: this.clock.now() }, { clearWaiting: true, clearRequirementWake: true }) });
         }
       });
       this.evictRuntime(agentId);
@@ -1522,6 +1564,9 @@ export class GoalEngine {
       goal.remoteWait?.hosts?.map(h => `${h.serverId}:${h.connectedAt}`).join(",") ?? "",
       goal.remoteWait?.offline?.join(",") ?? "", goal.remoteWait?.unconfirmed === true, goal.remoteWait?.childrenUnknown === true,
       goal.waitingLocal === true,
+      goal.requirementWake?.remindedFingerprint ?? "", goal.requirementWake?.remindedAt ?? "",
+      goal.requirementWake?.pending?.fingerprint ?? "", goal.requirementWake?.pending?.messageId ?? "",
+      goal.requirementWake?.pending?.attempts ?? "", goal.requirementWake?.pending?.lastAttemptAt ?? "",
       agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork?.count ?? "", agent.nextTurnPending ?? false,
       Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : "",
       pendingChoices.count, pendingChoices.earliestExpiresAt ?? "",
@@ -1721,6 +1766,241 @@ export class GoalEngine {
     ))) ?? goal;
   }
 
+  // ---- R88 需求守卫：事实基线、只读探查、普通续跑捎带与等待期专用提醒 ----
+
+  private async captureRequirementBaseline(agentId: string): Promise<void> {
+    const rt = this.runtimes.get(agentId);
+    if (!rt) return;
+    if (!this.options.getOpenRequirements) { rt.requirementBaseline = null; return; }
+    try {
+      const items = await this.options.getOpenRequirements(agentId);
+      rt.requirementBaseline = new Map(items.map(item => [item.id, item.revision]));
+    } catch (error) {
+      rt.requirementBaseline = null;
+      this.fail("需求守卫回合基线读取", error);
+    }
+  }
+
+  private async computeHandledRequirementIds(agentId: string): Promise<string[]> {
+    const rt = this.runtimes.get(agentId);
+    const baseline = rt?.requirementBaseline ?? null;
+    if (!baseline || !this.options.getOpenRequirements) return [];
+    try {
+      const items = await this.options.getOpenRequirements(agentId);
+      return items.filter(item => !baseline.has(item.id) || baseline.get(item.id) !== item.revision).map(item => item.id);
+    } catch (error) {
+      this.fail("需求守卫本轮处理核对", error);
+      return [];
+    }
+  }
+
+  /** 主控时间线尾部是否已有「尚未处理」的真实用户消息（与刚结束回合的 turnId 不同）。查询失败按未发现处理。 */
+  private async hasUnprocessedUserMessage(agentId: string, lastTurnId: string | null | undefined): Promise<boolean> {
+    if (!lastTurnId) return false;
+    try {
+      const page = await withIoTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({
+        direction: "tail", limit: 20, wholeTurns: true,
+      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      const entries = Array.isArray(page?.entries) ? page!.entries : [];
+      const choicesPrefix = `${GOAL_MESSAGE_PREFIX}choices:`;
+      // 只认出现在刚结束回合（lastTurnId）之后、尚未处理的新真实用户消息；
+      // 已处理过的更早用户消息（例如自动续跑回合之前的原始指令）不是用户抢发。
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (typeof entry.turnId === "string" && entry.turnId === lastTurnId) break;
+        const item = entry?.item;
+        if (item?.type !== "user_message") continue;
+        const messageId = typeof item.messageId === "string" ? item.messageId : typeof item.clientMessageId === "string" ? item.clientMessageId : null;
+        // 本插件托管的续跑/通知不是用户消息；choices 回传是用户主动交互，按用户消息对待。
+        if (messageId && messageId.startsWith(GOAL_MESSAGE_PREFIX) && !messageId.startsWith(choicesPrefix)) continue;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private async evaluateRequirementGuard(
+    agentId: string,
+    rt: AgentRuntime,
+    goal: GoalDoc,
+    snap: GoalAgentSnapshot,
+    opportunity: { handledIds: string[] } | null,
+  ): Promise<RequirementWakeDecision | null> {
+    if (this.disposed) return null;
+    if (!goalVisible(goal) || goal.paused === true) return null;
+    if (goal.obstruction && STOPPED_REASONS.has(goal.obstruction.reason)) return null;
+    if (goal.lastTurn?.outcome !== "completed") return null;
+    if (goal.continuationIntent !== undefined || rt.sending !== null) return null;
+    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) return null;
+    if (!this.options.getOpenRequirements) return null;
+    let items: readonly RequirementItem[];
+    try {
+      items = await this.options.getOpenRequirements(agentId);
+    } catch (error) {
+      this.fail("需求守卫清单读取", error);
+      return null;
+    }
+    const openItems = items.filter(isOpenRequirement);
+    if (openItems.length === 0) return null;
+    const byId = new Map(items.map(item => [item.id, item]));
+    const requirements = openItems.map(item => ({
+      id: item.id,
+      title: item.title,
+      status: item.status,
+      mergedInto: item.mergedInto,
+      effectiveBlockedBy: effectiveBlockedBy(item, byId).map(entry => entry.id),
+      latestNote: item.latestNote,
+      revision: item.revision,
+    }));
+    const probe = await probeRequirementChildren(this.api(), agentId);
+    if (this.disposed) return null;
+    const justMessaged = await this.hasUnprocessedUserMessage(agentId, goal.lastTurn?.turnId);
+    const state = goal.requirementWake;
+    const facts: RequirementWakeFacts = {
+      goal: { visible: true, paused: false, stopped: false, lastTurnOutcome: goal.lastTurn.outcome },
+      main: { settled: true },
+      turn: { endedNormally: true, handledRequirementIds: opportunity?.handledIds ?? [] },
+      user: { justMessaged },
+      requirements,
+      children: probe.children,
+      observation: probe.observation,
+      previous: {
+        remindedFingerprint: state?.remindedFingerprint ?? null,
+        pendingFingerprint: state?.pending && isRequirementWakeMessageId(state.pending.messageId) ? state.pending.fingerprint : null,
+      },
+    };
+    return judgeRequirementWake(facts);
+  }
+
+  private async markRequirementWakeDelivered(agentId: string, messageId: string): Promise<boolean> {
+    let marked = false;
+    await this.patchGoal(agentId, (fresh, at) => {
+      const pending = fresh.requirementWake?.pending;
+      if (!pending || pending.messageId !== messageId) return null;
+      marked = true;
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: { remindedFingerprint: pending.fingerprint, remindedAt: at } });
+    });
+    return marked;
+  }
+
+  private async clearRequirementWakePending(agentId: string, messageId: string): Promise<void> {
+    await this.patchGoal(agentId, (fresh, at) => {
+      const wake = fresh.requirementWake;
+      if (!wake?.pending || wake.pending.messageId !== messageId) return null;
+      const { pending: _pending, ...rest } = wake;
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: Object.keys(rest).length > 0 ? rest : undefined });
+    });
+  }
+
+  /** 覆盖完整且已确认不存在空着需求（如主控派了带标签子会话但未改需求修订号）：清掉旧已提醒指纹，会话结束后可重新提醒。 */
+  private async clearRequirementWakeRemembered(agentId: string): Promise<void> {
+    await this.patchGoal(agentId, (fresh, at) => {
+      const wake = fresh.requirementWake;
+      if (!wake || wake.remindedFingerprint === undefined) return null;
+      const { remindedFingerprint: _fingerprint, remindedAt: _at, ...rest } = wake;
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: Object.keys(rest).length > 0 ? rest : undefined });
+    });
+  }
+
+  private async bumpRequirementWakePending(agentId: string, messageId: string): Promise<void> {
+    await this.patchGoal(agentId, (fresh, at) => {
+      const wake = fresh.requirementWake;
+      const pending = wake?.pending;
+      if (!wake || !pending || pending.messageId !== messageId) return null;
+      return stripUndefinedDeep({
+        ...fresh, updatedAt: at,
+        requirementWake: { ...wake, pending: { ...pending, attempts: (pending.attempts ?? 0) + 1, lastAttemptAt: at } },
+      });
+    });
+  }
+
+  /** 专用提醒唯一投递：pending 已落盘；先按 messageId 核对（重启/不确定路径），absent 才用原编号重发。 */
+  private async attemptRequirementWakeDelivery(agentId: string, rt: AgentRuntime, pending: GoalRequirementWakePending, lookupFirst: boolean): Promise<boolean> {
+    if (this.disposed) return false;
+    if (lookupFirst) {
+      const outcome = await lookupContinuationOutcome(this.api(), agentId, pending.messageId);
+      if (outcome === "delivered") return await this.markRequirementWakeDelivered(agentId, pending.messageId);
+      if (outcome === "unknown") {
+        await this.bumpRequirementWakePending(agentId, pending.messageId);
+        return false;
+      }
+    }
+    try {
+      const accepted = await this.sendGoal(agentId, pending.text, REQUIREMENT_WAKE_ACTION, `rw-${pending.fingerprint}`, pending.messageId);
+      if (accepted) {
+        await this.markRequirementWakeDelivered(agentId, pending.messageId);
+        return true;
+      }
+      const stillPending = this.runtimes.get(agentId)?.lastDoc?.requirementWake?.pending?.messageId === pending.messageId;
+      if (stillPending) await this.bumpRequirementWakePending(agentId, pending.messageId);
+      return false;
+    } catch (error) {
+      const normalized = String((error as { message?: unknown })?.message ?? error).toLowerCase();
+      if (/key_conflict|agent_request_key_conflict|outcome_unknown|agent_request_outcome_unknown/.test(normalized)) {
+        const outcome = await lookupContinuationOutcome(this.api(), agentId, pending.messageId);
+        if (outcome === "delivered") return await this.markRequirementWakeDelivered(agentId, pending.messageId);
+      }
+      this.fail("需求守卫提醒发送", error);
+      const stillPending = this.runtimes.get(agentId)?.lastDoc?.requirementWake?.pending?.messageId === pending.messageId;
+      if (stillPending) await this.bumpRequirementWakePending(agentId, pending.messageId);
+      return false;
+    }
+  }
+
+  /** 等待子会话期间不破坏普通续跑闸门：仅把一条事实性一次性提醒以写前 pending 落盘后投递，不动续跑字段。 */
+  private async createDedicatedRequirementWake(agentId: string, rt: AgentRuntime, goal: GoalDoc, decision: RequirementWakeDecision): Promise<boolean> {
+    if (this.disposed || decision.action !== "remind" || !decision.text || !decision.fingerprint) return false;
+    let prepared: GoalRequirementWakePending | null = null;
+    await this.options.tx.run(agentId, async tx => {
+      const snap = (await tx.refresh())?.agent;
+      const fresh = parseGoalDoc(snap?.metadata, agentId);
+      if (!fresh || !goalVisible(fresh) || fresh.paused === true) return;
+      if (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason)) return;
+      if (fresh.requirementWake?.pending) return;
+      if (fresh.requirementWake?.remindedFingerprint === decision.fingerprint) return;
+      if (!snap || !(snap.status === "idle" || snap.status === "closed") || (snap as { nextTurnPending?: boolean }).nextTurnPending === true) return;
+      const at = this.clock.now();
+      const messageId = `${REQUIREMENT_WAKE_MESSAGE_PREFIX}${agentId}:${decision.fingerprint}:${this.nonce()}`;
+      const pending: GoalRequirementWakePending = { fingerprint: decision.fingerprint!, messageId, text: decision.text!, at, attempts: 0 };
+      const next: GoalDoc = stripUndefinedDeep({
+        ...fresh, updatedAt: at,
+        requirementWake: { ...(fresh.requirementWake ?? {}), pending },
+      });
+      await tx.write({ [GOAL_METADATA_KEY]: next });
+      this.syncDoc(agentId, next);
+      prepared = pending;
+    });
+    if (!prepared) return false;
+    return await this.attemptRequirementWakeDelivery(agentId, rt, prepared, false);
+  }
+
+  /**
+   * 重启/恢复：目标文档遗留专用 pending 时按原 messageId 核对/续传；仅主控空闲可用时投递，
+   * 用户刚发消息则让位撤回并清 pending；主控运行中保留待后续通知，绝不重复换号。
+   */
+  private async resumeDedicatedRequirementWake(agentId: string, rt: AgentRuntime, goal: GoalDoc): Promise<boolean> {
+    const pending = goal.requirementWake?.pending;
+    if (!pending || !isRequirementWakeMessageId(pending.messageId)) return false;
+    let snap: GoalAgentSnapshot | null | undefined;
+    try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { return false; }
+    if (!snap || this.isArchivedSnapshot(snap)) return false;
+    const fresh = parseGoalDoc(snap.metadata, agentId);
+    if (!fresh || !goalVisible(fresh) || fresh.paused === true || (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason))) {
+      await this.clearRequirementWakePending(agentId, pending.messageId);
+      return false;
+    }
+    if (fresh.requirementWake?.pending?.messageId !== pending.messageId) return false;
+    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) return false;
+    if (await this.hasUnprocessedUserMessage(agentId, fresh.lastTurn?.turnId)) {
+      await this.withdrawQueuedPluginMessages(agentId);
+      await this.clearRequirementWakePending(agentId, pending.messageId);
+      return false;
+    }
+    return await this.attemptRequirementWakeDelivery(agentId, rt, pending, true);
+  }
+
   private async applyFailurePlan(
     agentId: string,
     goal: GoalDoc,
@@ -1766,6 +2046,12 @@ export class GoalEngine {
     rt.lastDoc = goal;
     rt.lastLive = live;
     let now = this.clock.now();
+
+    // R88：目标文档遗留等待期专用守卫提醒（已落盘 pending）→ 只做原编号核对/续传/让位撤回，不另发普通续跑。
+    if (isRequirementWakeMessageId(goal.requirementWake?.pending?.messageId)) {
+      await this.resumeDedicatedRequirementWake(agentId, rt, goal);
+      return;
+    }
 
     // T6：持久化待发/确认时间戳若落在未来（系统时钟回拨），收敛到当前时刻并落盘，避免每次唤醒继续后推。
     const rawIntent = goal.continuationIntent;
@@ -1924,11 +2210,31 @@ export class GoalEngine {
     live = this.liveOf(snap);
     rt.lastLive = live;
     const waitingNow = hasWaitingWork(goal, live);
+    let guardDecision: RequirementWakeDecision | null = null;
+    try {
+      guardDecision = await this.evaluateRequirementGuard(agentId, rt, goal, snap, rt.guardOpportunity);
+      if (guardDecision !== null) rt.guardOpportunity = null;
+    } catch (error) {
+      this.fail("需求守卫判定", error);
+    }
+    if (guardDecision?.action === "silent" && guardDecision.reason === "no_empty" && guardDecision.nextRememberedFingerprint === null
+      && goal.requirementWake?.remindedFingerprint !== undefined) {
+      try {
+        await this.clearRequirementWakeRemembered(agentId);
+        goal = this.runtimes.get(agentId)?.lastDoc ?? goal;
+      } catch (error) {
+        this.fail("需求守卫旧指纹清理", error);
+      }
+    }
     if (waitingNow) {
       rt.closedSince = null;
       if (snap.status === "running" || snap.status === "initializing" || snap.nextTurnPending === true) {
         rt.remoteProbe = null;
         rt.localClearSince = null;
+      }
+      // 等待其他子会话时普通续跑仍被本分支阻止；仅对确有空着需求发一条一次性事实提醒，不改续跑/等待事实。
+      if (guardDecision?.action === "remind") {
+        try { await this.createDedicatedRequirementWake(agentId, rt, goal, guardDecision); } catch (error) { this.fail("需求守卫专用提醒", error); }
       }
       return;
     }
@@ -1982,12 +2288,12 @@ export class GoalEngine {
       isOpenRelay = true;
       rt.openSince = null;
     }
-    await this.sendContinuation(agentId, goal, isOpenRelay);
+    await this.sendContinuation(agentId, goal, isOpenRelay, guardDecision);
   }
 
   // ---- 授权、唯一待发协议与统一受理确认 ----
 
-  private async sendContinuation(agentId: string, goal: GoalDoc, isOpenRelay: boolean): Promise<void> {
+  private async sendContinuation(agentId: string, goal: GoalDoc, isOpenRelay: boolean, guardDecision?: RequirementWakeDecision | null): Promise<void> {
     const isSwitchGrant = goal.switchRelay !== undefined;
     const isRelay = isSwitchGrant || isOpenRelay;
     let openRequirements: string | undefined;
@@ -2003,7 +2309,11 @@ export class GoalEngine {
       : isPlanGrant && goal.retryPlan
         ? `plan:${goal.retryPlan.id}:${turnKeyOf(lastTurn)}`
         : turnKeyOf(lastTurn);
-    const text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
+    let text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
+    // R88：普通续跑本就要发时，守卫提醒只作为同一正文附加段，不另发消息；等待期专用分支见 createDedicatedRequirementWake。
+    const guardFingerprint = !isRelay && guardDecision?.action === "remind" && guardDecision.text && guardDecision.fingerprint ? guardDecision.fingerprint : undefined;
+    const guardText = guardFingerprint ? guardDecision!.text! : undefined;
+    if (guardFingerprint && guardText) text = `${text}\n\n${guardText}`;
     const action: "goal-relay" | "goal-continue" = isRelay ? "goal-relay" : "goal-continue";
     const continuationRef = `r${goal.revision}-c${goal.continuationCount + 1}`;
     const ref = isRelay
@@ -2065,6 +2375,9 @@ export class GoalEngine {
         autoTurn: undefined,
         awaitingAutoTurn: undefined,
         switchRelay: undefined,
+        ...(guardFingerprint && guardText && messageId
+          ? { requirementWake: { ...(fresh.requirementWake ?? {}), pending: { fingerprint: guardFingerprint, messageId, text: guardText, at: now, attempts: 0 } } }
+          : {}),
       });
       await tx.write({ [GOAL_METADATA_KEY]: next });
       this.syncDoc(agentId, next);
@@ -2084,11 +2397,14 @@ export class GoalEngine {
       if (!fresh || !goalVisible(fresh) || fresh.paused === true || fresh.obstruction !== undefined) return;
       if (fresh.continuationIntent?.messageId !== messageId || fresh.continuationIntent.sentAt !== undefined) return;
       const committedIntent: GoalContinuationIntent = { key: fresh.continuationIntent.key, turnId: fresh.continuationIntent.turnId, at: fresh.continuationIntent.at, messageId, sentAt };
+      const wake = fresh.requirementWake;
+      const attached = wake?.pending?.messageId === messageId ? { remindedFingerprint: wake.pending.fingerprint, remindedAt: this.clock.now() } : wake;
       const next: GoalDoc = stripUndefinedDeep({
         ...fresh,
         updatedAt: this.clock.now(),
         continuationCount: fresh.continuationCount + 1,
         continuationIntent: committedIntent,
+        requirementWake: attached,
         awaitingAutoTurn: fresh.autoTurn !== undefined ? fresh.awaitingAutoTurn : true,
         autoTurn: fresh.autoTurn,
         nativeGoalProvider: null,

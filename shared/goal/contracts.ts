@@ -194,6 +194,28 @@ export const goalLoopSchema = z.object({
 });
 export type GoalLoop = z.output<typeof goalLoopSchema>;
 
+/**
+ * 派单 231-乙（R88 需求守卫）：目标文档内持久化的守卫去重/待发事实（全部可选，旧文档无损）。
+ * - remindedFingerprint：已确认送达（或已随普通续跑受理）的空着事实指纹；
+ * - pending：已落盘但尚未确认送达的提醒（普通续跑捎带或等待期专用 goal-requirement-wake），
+ *   重启后按 messageId 核对/续传，绝不换号重发；确认受理时转写 remindedFingerprint。
+ */
+export const goalRequirementWakePendingSchema = z.object({
+  fingerprint: z.string().min(1).max(64),
+  messageId: z.string().min(1).max(400),
+  text: z.string().min(1).max(40_000),
+  at: z.number().int().nonnegative(),
+  attempts: z.number().int().nonnegative().optional(),
+  lastAttemptAt: z.number().int().nonnegative().optional(),
+});
+export type GoalRequirementWakePending = z.output<typeof goalRequirementWakePendingSchema>;
+export const goalRequirementWakeSchema = z.object({
+  remindedFingerprint: z.string().min(1).max(64).optional(),
+  remindedAt: z.number().int().nonnegative().optional(),
+  pending: goalRequirementWakePendingSchema.optional(),
+});
+export type GoalRequirementWake = z.output<typeof goalRequirementWakeSchema>;
+
 const rawGoalDocSchema = z.object({
   version: z.literal(1),
   agentId: z.string().min(1).max(256),
@@ -262,6 +284,8 @@ const rawGoalDocSchema = z.object({
   failureStreak: goalFailureStreakSchema.optional(),
   /** R57：最近实际自动续跑发送时间（授权时记录，最多 5 条，用于 5 分钟 5 次保护）。 */
   recentContinuations: z.array(z.number().int().nonnegative()).max(5).optional(),
+  /** 派单 231-乙（R88）：需求守卫去重/待发状态（程序维护，可选，旧文档无损）。 */
+  requirementWake: goalRequirementWakeSchema.optional(),
 });
 const GOAL_STOP_REASONS = new Set<string>(goalStopReasonSchema.options);
 /** 旧版没有的新事实字段：任一已存在即视为新格式文档，旧 loop 只丢弃不参与换算。 */

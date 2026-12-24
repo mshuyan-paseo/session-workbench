@@ -80,6 +80,20 @@ export const GOAL_LOCAL_RELEASE_STABLE_MS = 500;
 export const GOAL_RETRY_TIMER_CHUNK_MS = 60 * 60_000;
 /** 等待复核与异常退避共享档位（秒级）。 */
 export const GOAL_WAIT_POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
+/** R88 需求守卫：等待期专用提醒待发（pending）未确认时的重试/核对退避（仅复用本会话唯一定时器，不新建轮询）。 */
+export const GOAL_REQUIREMENT_WAKE_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000] as const;
+const REQUIREMENT_WAKE_MESSAGE_PREFIX = "session-workbench:goal-requirement-wake:";
+
+/** 专用守卫提醒的 pending 下一次核对/重试时刻；普通续跑捎带的 pending 由 R57 确认窗自行调度。 */
+export function requirementWakePendingNextAt(doc: GoalDoc | null | undefined, now: number): number | null {
+  const pending = doc?.requirementWake?.pending;
+  if (!doc || doc.paused === true || !pending || !pending.messageId.startsWith(REQUIREMENT_WAKE_MESSAGE_PREFIX)) return null;
+  const base = Math.min(pending.lastAttemptAt ?? pending.at, now);
+  const attempts = Math.max(0, pending.attempts ?? 0);
+  if (attempts === 0) return base;
+  const delay = GOAL_REQUIREMENT_WAKE_BACKOFF_MS[Math.min(attempts - 1, GOAL_REQUIREMENT_WAKE_BACKOFF_MS.length - 1)]!;
+  return base + delay;
+}
 
 export interface GoalWakeFacts {
   /** 本机子会话观察到清空的起点时刻；仍运行或无本机等待时置空。 */
@@ -397,6 +411,8 @@ export function nextWakeAt(
   if (f.guardBusy === true) return null;
   consider(f.deferUntil);
   if (!doc || doc.paused === true) return earliest;
+  // R88 需求守卫：等待期专用提醒已落盘待发/待核对时，沿用本会话唯一唤醒时刻表重试（不新增定时器）。
+  if (goalVisible(doc)) consider(requirementWakePendingNextAt(doc, now));
   if (finite(f.openSince)) consider(clamp(f.openSince) + Math.max(0, f.openDelayMs ?? 1500));
   if (!live) return earliest;
 

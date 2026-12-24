@@ -1,4 +1,5 @@
 import type { GoalDoc, GoalRemoteWait, GoalRemoteWaitHost } from "../../shared/goal/contracts.ts";
+import type { RequirementWakeChildFact, RequirementWakeObservation, RequirementWakeRemoteFact } from "../../shared/requirement-wake.ts";
 import type { GoalHostClient, GoalHostRow, GoalPaseoApi } from "./engine.ts";
 
 /** 远端等待复核基础间隔（兼容常量导出）。 */
@@ -7,6 +8,18 @@ export const GOAL_REMOTE_WAIT_POLL_MS = 2_000;
 export const GOAL_REMOTE_RECONNECT_STABLE_MS = 5_000;
 /** 远端/宿主只读查询超时。 */
 export const GOAL_REMOTE_QUERY_TIMEOUT_MS = 3_000;
+
+/** 需求守卫详细子会话探查结果：本机 + 各启用远端主机的直接子会话与覆盖度（不轮询、只按需查询）。 */
+export interface RequirementChildrenProbe {
+  children: RequirementWakeChildFact[];
+  observation: RequirementWakeObservation;
+}
+
+interface ProbedRemoteChild {
+  agentId: string;
+  status: string;
+  labels: Record<string, string>;
+}
 
 export interface RemoteProbeCache {
   directory?: Promise<{ self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> }>;
@@ -161,6 +174,20 @@ async function probeRemoteHostChildren(
   serverId: string,
   agentId: string,
 ): Promise<{ failed: boolean; running: boolean }> {
+  const probed = await probeRemoteHostChildrenDetailed(getClient, serverId, agentId);
+  const running = probed.children.some(child => child.status === "running" || child.status === "initializing");
+  return { failed: probed.failed, running };
+}
+
+/**
+ * 详细版远端探测（供 R88 需求守卫读取真实标签/状态；既有 evaluateRemoteWait 仍只派生 running 布尔，行为不变）。
+ * 超时/异常/游标缺失或循环一律 failed 且丢弃半截数据；S-06 迟到 routed API dispose 契约保持不变。
+ */
+async function probeRemoteHostChildrenDetailed(
+  getClient: (serverId: string) => Promise<GoalHostClient>,
+  serverId: string,
+  agentId: string,
+): Promise<{ failed: boolean; children: ProbedRemoteChild[] }> {
   let client: GoalHostClient | undefined;
   // S-06：getClient（真实 SDK hosts.client）必须单独持有原始 promise。超时/异常放弃时若 routed API
   // 之后才迟到建成，立刻 dispose 释放 route scope，绝不让句柄悬空累积到插件停止。
@@ -169,29 +196,33 @@ async function probeRemoteHostChildren(
     client = await withIoTimeout(pendingClient, GOAL_REMOTE_QUERY_TIMEOUT_MS);
     let cursor: string | undefined;
     const seen = new Set<string>();
-    let running = false;
+    const children: ProbedRemoteChild[] = [];
     for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
       const result: any = await withIoTimeout(client.agents.list({
         filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
         page: { limit: 200, ...(cursor ? { cursor } : {}) },
       }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-      if (!result || !Array.isArray(result.entries)) return { failed: true, running: false };
+      if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
       for (const { agent } of result.entries) {
-        const parentId = agent.labels?.["paseo.parent-agent-id"];
+        const parentId = agent?.labels?.["paseo.parent-agent-id"];
         if (typeof parentId === "string" && parentId !== agentId) continue;
-        if (agent.status === "running" || agent.status === "initializing") running = true;
+        const labels: Record<string, string> = {};
+        if (agent?.labels && typeof agent.labels === "object") {
+          for (const [key, value] of Object.entries(agent.labels)) if (typeof value === "string") labels[key] = value;
+        }
+        children.push({ agentId: typeof agent?.id === "string" ? agent.id : "", status: String(agent?.status ?? ""), labels });
       }
-      if (result.pageInfo?.hasMore !== true) return { failed: false, running };
+      if (result.pageInfo?.hasMore !== true) return { failed: false, children };
       const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
       if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) {
-        return { failed: true, running: false };
+        return { failed: true, children: [] };
       }
       seen.add(nextCursor);
       cursor = nextCursor;
     }
-    return { failed: true, running: false };
+    return { failed: true, children: [] };
   } catch {
-    return { failed: true, running: false };
+    return { failed: true, children: [] };
   } finally {
     if (client?.dispose) {
       try { await client.dispose(); } catch { /* best effort */ }
@@ -203,4 +234,104 @@ async function probeRemoteHostChildren(
       }).catch(() => undefined);
     }
   }
+}
+
+/** 本机直接子会话：翻完全部分页并保留真实 labels/status；任何失败/畸形/游标异常按覆盖不完整处理。 */
+async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string): Promise<{ ok: boolean; children: RequirementWakeChildFact[] }> {
+  try {
+    const children: RequirementWakeChildFact[] = [];
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
+      const result: any = await withIoTimeout(Promise.resolve(api.agents.list({
+        filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
+        page: { limit: 200, ...(cursor ? { cursor } : {}) },
+      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      if (!result || !Array.isArray(result.entries)) return { ok: false, children: [] };
+      for (const { agent } of result.entries) {
+        const parent = agent?.labels?.["paseo.parent-agent-id"];
+        if (typeof parent === "string" && parent !== parentId) continue;
+        if (!agent || typeof agent.id !== "string" || agent.id.length === 0) continue;
+        const labels: Record<string, string> = {};
+        if (agent.labels && typeof agent.labels === "object") {
+          for (const [key, value] of Object.entries(agent.labels)) if (typeof value === "string") labels[key] = value;
+        }
+        children.push({
+          hostId: "self",
+          agentId: agent.id,
+          status: String(agent.status ?? ""),
+          labels,
+          title: typeof (agent as any).title === "string" ? (agent as any).title : typeof (agent as any).name === "string" ? (agent as any).name : null,
+        });
+      }
+      if (result.pageInfo?.hasMore !== true) return { ok: true, children };
+      const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
+      if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) return { ok: false, children: [] };
+      seen.add(nextCursor);
+      cursor = nextCursor;
+    }
+    return { ok: false, children: [] };
+  } catch {
+    return { ok: false, children: [] };
+  }
+}
+
+/**
+ * R88 需求守卫事实探查（仅由现有 GoalEngine 唤醒/回合钩子按需调用，不新增轮询）：
+ * - 本机完整翻页；远端目录逐个启用非本机主机检查 online+connectedAt 再路由翻页；
+ * - 任一启用主机离线/失败、本机失败或目录失败 → 覆盖不完整（纯函数据此把空着需求记未知）；
+ * - 无 hosts API 的精简测试替身按「仅本机覆盖」处理，保持既有单测兼容。
+ */
+export async function probeRequirementChildren(api: GoalPaseoApi, parentId: string): Promise<RequirementChildrenProbe> {
+  const [local, directory] = await Promise.all([
+    probeLocalRequirementChildren(api, parentId),
+    (async (): Promise<{ ok: boolean; selfId?: string; hosts: ReadonlyArray<GoalHostRow> }> => {
+      const hostsApi = api.hosts;
+      if (!hostsApi?.list) return { ok: true, hosts: [] };
+      try {
+        const result = await withIoTimeout(Promise.resolve(hostsApi.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+        if (!result || !Array.isArray(result.hosts)) return { ok: false, hosts: [] };
+        return { ok: true, selfId: result.self?.serverId, hosts: result.hosts };
+      } catch {
+        return { ok: false, hosts: [] };
+      }
+    })(),
+  ]);
+  const children: RequirementWakeChildFact[] = [...local.children];
+  const remotes: RequirementWakeRemoteFact[] = [];
+  if (directory.ok) {
+    for (const row of directory.hosts) {
+      if (!row || typeof row.serverId !== "string" || row.serverId.length === 0) continue;
+      if (row.serverId === directory.selfId) continue;
+      if (row.enabled === false || row.status === "disabled") continue;
+      const label = row.label ?? null;
+      if (row.status !== "online" || !row.connectedAt) {
+        remotes.push({ serverId: row.serverId, label, status: "offline" });
+        continue;
+      }
+      if (!api.hosts?.client) {
+        remotes.push({ serverId: row.serverId, label, status: "failed" });
+        continue;
+      }
+      const probed = await probeRemoteHostChildrenDetailed(api.hosts.client.bind(api.hosts), row.serverId, parentId);
+      if (probed.failed) {
+        remotes.push({ serverId: row.serverId, label, status: "failed" });
+        continue;
+      }
+      remotes.push({ serverId: row.serverId, label, status: "complete" });
+      for (const child of probed.children) {
+        if (!child.agentId) continue;
+        children.push({ hostId: row.serverId, agentId: child.agentId, status: child.status, labels: child.labels });
+      }
+    }
+  }
+  return {
+    children,
+    observation: {
+      directoryOk: directory.ok,
+      localComplete: local.ok,
+      ...(local.ok ? {} : { localError: "local children probe failed" }),
+      remotes,
+    },
+  };
 }
