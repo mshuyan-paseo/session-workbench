@@ -3,7 +3,7 @@ import { Pressable, Text, View, type ScrollView as NativeScrollView } from "reac
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { choicesRpc, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceSubmission } from "../../shared/choices.ts";
+import { choicesRpc, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceItem, type ChoiceSubmission } from "../../shared/choices.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { deriveRenderView, useChoicesDoc } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
@@ -37,6 +37,59 @@ function formatTimeHM(ms: number): string {
   return `${hh}:${mm}`;
 }
 
+type RgbTriplet = [number, number, number];
+
+function parseColorTriplet(value: string): RgbTriplet | null {
+  const s = value.trim();
+  let m = /^#([0-9a-f]{6})$/i.exec(s);
+  if (m) return [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16)];
+  m = /^#([0-9a-f]{3})$/i.exec(s);
+  if (m) return [parseInt(m[1][0] + m[1][0], 16), parseInt(m[1][1] + m[1][1], 16), parseInt(m[1][2] + m[1][2], 16)];
+  m = /^rgba?\(([^)]+)\)$/i.exec(s);
+  if (m) {
+    const parts = m[1].split(/[,/\s]+/).filter(Boolean).map(Number);
+    if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) return [parts[0], parts[1], parts[2]];
+  }
+  return null;
+}
+
+function relativeLuminance(rgb: RgbTriplet): number {
+  const channel = (c: number) => {
+    const s = Math.max(0, Math.min(255, c)) / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2]);
+}
+
+function contrastRatio(a: RgbTriplet, b: RgbTriplet): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function toHexColor(rgb: RgbTriplet): string {
+  return `#${rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * R74 柔和强调色「推荐」小标签：在 surface1 上叠加 12% accent 得到轻量强调底色，
+ * 前景色取 accent → statusSuccess → foreground 中第一个对底色对比度 ≥4.5 的主题令牌（浅/深色均可读）。
+ */
+function recommendedBadgePalette(colors: PluginTheme["colors"]): { bg: string; fg: string } {
+  const base = parseColorTriplet(colors.surface1) ?? [250, 250, 250];
+  const accent = parseColorTriplet(colors.accent);
+  const bg: RgbTriplet = accent
+    ? [accent[0] * 0.12 + base[0] * 0.88, accent[1] * 0.12 + base[1] * 0.88, accent[2] * 0.12 + base[2] * 0.88]
+    : (parseColorTriplet(colors.surface2) ?? [244, 244, 245]);
+  const candidates = [colors.accent, colors.statusSuccess, colors.foreground];
+  let fg: RgbTriplet = parseColorTriplet(colors.foreground) ?? [26, 26, 30];
+  for (const candidate of candidates) {
+    const parsed = parseColorTriplet(candidate);
+    if (parsed && contrastRatio(parsed, bg) >= 4.5) { fg = parsed; break; }
+  }
+  return { bg: toHexColor(bg), fg: toHexColor(fg) };
+}
+
 export interface ChoiceCardSurfaceProps {
   agentId: string;
   hostId: string;
@@ -45,6 +98,8 @@ export interface ChoiceCardSurfaceProps {
   testID: string;
   theme: PluginTheme;
   layout: { compact?: boolean };
+  /** R74：宿主弹层/底抽屉传入的卡片高度上限，使中间内容收缩滚动、底部操作栏吸底可见。 */
+  maxHeight?: number;
   /** 提交成功（RPC 已落盘 submission，含 sendFailed）后通知弹层移出该卡/切下一张/全部关闭。 */
   onSubmitted?: (cardId: string) => void;
 }
@@ -57,7 +112,7 @@ export interface ChoiceCardSurfaceProps {
  * - 三模式支持 allowNote/notePlaceholder（text 默认强制输入框；noteRequired 默认 true）；
  * - 未提交草稿存客户端运行时内存 Map（按 hostId:agentId:cardId），提交成功/撤回/过期/归档才清理。
  */
-export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, onSubmitted }: ChoiceCardSurfaceProps) {
+export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted }: ChoiceCardSurfaceProps) {
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -74,6 +129,9 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const [scrollY, setScrollY] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  // R74：两层自包含展开态——卡片背景默认折叠、每个选项/快捷推荐详情独立折叠。
+  const [backgroundExpanded, setBackgroundExpanded] = useState(false);
+  const [expandedItemDetails, setExpandedItemDetails] = useState<Record<string, boolean>>({});
   const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [hoveredBtnId, setHoveredBtnId] = useState<string | null>(null);
@@ -83,6 +141,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
 
   const compact = Boolean(layout?.compact);
   const c = theme.colors;
+  const badgePalette = recommendedBadgePalette(c);
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const lineH = base + 6;
@@ -97,8 +156,114 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const textValue = draft.text;
   const textTrimmed = textValue.trim();
   const noteValue = draft.note;
+  const hasBackgroundDetail = typeof view.detail === "string" && view.detail.trim().length > 0;
+  const isItemDetailOpen = (id: string) => expandedItemDetails[id] === true;
+  const toggleItemDetail = (id: string) => setExpandedItemDetails(prev => ({ ...prev, [id]: !prev[id] }));
 
   const patchDraft = (updater: (current: ChoiceDraft) => ChoiceDraft) => setChoiceDraft(draftKey, updater(draft));
+
+  const recommendedBadge = (itemId: string) => (
+    <View
+      testID={`choice-recommended-${itemId}`}
+      style={{ flexShrink: 0, paddingHorizontal: 6, paddingVertical: 1, borderRadius: 8, backgroundColor: badgePalette.bg }}
+    >
+      <Text style={{ color: badgePalette.fg, fontSize: sm, lineHeight: smLineH, fontWeight: "600" }}>推荐</Text>
+    </View>
+  );
+
+  // R74：独立详情触发器（绝不能嵌在选中/填入 Pressable 内；点击只切换详述，不触碰草稿）。
+  const detailToggle = (id: string, scopeKey: string, testID: string) => {
+    const open = isItemDetailOpen(id);
+    const label = open ? "收起 ▾" : "详情 ▸";
+    const focusKey = `__detail_${scopeKey}_${id}__`;
+    const isHovered = !compact && (hoveredBtnId === focusKey);
+    const isFocused = focusedBtnId === focusKey;
+    return (
+      <Pressable
+        key={`${scopeKey}-${id}`}
+        testID={testID}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ expanded: open }}
+        onPress={() => toggleItemDetail(id)}
+        onHoverIn={() => setHoveredBtnId(focusKey)}
+        onHoverOut={() => setHoveredBtnId(cur => (cur === focusKey ? null : cur))}
+        onFocus={() => setFocusedBtnId(focusKey)}
+        onBlur={() => setFocusedBtnId(cur => (cur === focusKey ? null : cur))}
+        style={({ pressed }) => ({
+          flexShrink: 0,
+          minHeight: compact ? 40 : 24,
+          minWidth: compact ? 52 : 48,
+          paddingHorizontal: compact ? 8 : 6,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: isFocused ? c.accent : "transparent",
+          backgroundColor: open || isHovered || pressed ? c.surface2 : "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+        })}
+      >
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "500" }}>{label}</Text>
+      </Pressable>
+    );
+  };
+
+  const itemDetailBlock = (id: string, detail: string | undefined) => {
+    if (typeof detail !== "string" || detail.trim().length === 0 || !isItemDetailOpen(id)) return null;
+    return (
+      <View
+        testID={`choice-item-detail-${id}`}
+        style={{
+          flexShrink: 0,
+          marginTop: 2,
+          marginBottom: 4,
+          marginLeft: compact ? 24 : 28,
+          marginRight: 2,
+          paddingHorizontal: 8,
+          paddingVertical: 6,
+          borderRadius: 6,
+          backgroundColor: c.surface2,
+        }}
+      >
+        <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{detail}</Text>
+      </View>
+    );
+  };
+
+  const backgroundFocusKey = "__background_detail__";
+  const backgroundToggle = hasBackgroundDetail ? (
+    <Pressable
+      testID="choice-background-toggle"
+      accessibilityRole="button"
+      accessibilityLabel={backgroundExpanded ? "▾ 收起背景" : "▸ 查看背景与依据"}
+      accessibilityState={{ expanded: backgroundExpanded }}
+      onPress={() => setBackgroundExpanded(value => !value)}
+      onHoverIn={() => setHoveredBtnId(backgroundFocusKey)}
+      onHoverOut={() => setHoveredBtnId(cur => (cur === backgroundFocusKey ? null : cur))}
+      onFocus={() => setFocusedBtnId(backgroundFocusKey)}
+      onBlur={() => setFocusedBtnId(cur => (cur === backgroundFocusKey ? null : cur))}
+      style={({ pressed }) => ({
+        alignSelf: "flex-start",
+        minHeight: compact ? 40 : 24,
+        marginLeft: -2,
+        marginVertical: compact ? -8 : -2,
+        paddingHorizontal: 2,
+        borderRadius: 4,
+        borderWidth: 1,
+        borderColor: focusedBtnId === backgroundFocusKey ? c.accent : "transparent",
+        backgroundColor: (hoveredBtnId === backgroundFocusKey && !compact) || pressed ? c.surface2 : "transparent",
+        justifyContent: "center",
+      })}
+    >
+      <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{backgroundExpanded ? "▾ 收起背景" : "▸ 查看背景与依据"}</Text>
+    </Pressable>
+  ) : null;
+
+  const backgroundBlock = hasBackgroundDetail && backgroundExpanded ? (
+    <View testID="choice-background-detail" style={{ flexShrink: 0 }}>
+      <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{view.detail}</Text>
+    </View>
+  ) : null;
 
   useEffect(() => {
     if (rawStoredDraft && rawStoredDraft.signature !== signature) clearChoiceDraft(draftKey);
@@ -183,7 +348,9 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     scrollRef.current?.scrollTo({ y: nextY, animated: true });
   }
 
-  const row = (id: string, label: string, description?: string) => {
+  const row = (item: ChoiceItem) => {
+    const { id, label, description } = item;
+    const hasItemDetail = typeof item.detail === "string" && item.detail.trim().length > 0;
     const checked = selected.has(id);
     const isMultiLine = Boolean(description) || Boolean(wrappedIds[id]);
     const isHovered = !compact && interactiveNow && !busy && hoveredRowId === id;
@@ -196,78 +363,88 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     const isSingle = mode === "single";
 
     return (
-      <Pressable
-        key={id}
-        accessibilityRole={isSingle ? "radio" : "checkbox"}
-        accessibilityLabel={label}
-        accessibilityState={isSingle ? { selected: checked, checked } : { checked }}
-        disabled={!interactiveNow || busy}
-        onPress={() => toggle(id)}
-        onHoverIn={() => setHoveredRowId(id)}
-        onHoverOut={() => setHoveredRowId(cur => (cur === id ? null : cur))}
-        onFocus={() => setFocusedRowId(id)}
-        onBlur={() => setFocusedRowId(cur => (cur === id ? null : cur))}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "flex-start",
-          gap: 8,
-          paddingHorizontal: 8,
-          paddingVertical: padV,
-          ...(minH !== undefined ? { minHeight: minH } : {}),
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: isFocused ? c.accent : "transparent",
-          backgroundColor: isHovered || isFocused || (interactiveNow && !busy && pressed) ? c.surface2 : "transparent",
-          opacity: interactiveNow && !busy ? 1 : 0.65,
-        })}
-      >
-        {isSingle ? (
-          <View
-            testID={`choice-box-${id}`}
-            style={{
-              width: 16,
-              height: 16,
-              marginTop: boxMarginTop,
-              borderRadius: 8,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-              backgroundColor: "transparent",
-              borderWidth: checked ? 1.5 : 1.5,
-              borderColor: checked ? c.accent : c.foregroundMuted,
-            }}
+      <View key={id} style={{ flexShrink: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "stretch", gap: 4 }}>
+          <Pressable
+            accessibilityRole={isSingle ? "radio" : "checkbox"}
+            accessibilityLabel={label}
+            accessibilityState={isSingle ? { selected: checked, checked } : { checked }}
+            disabled={!interactiveNow || busy}
+            onPress={() => toggle(id)}
+            onHoverIn={() => setHoveredRowId(id)}
+            onHoverOut={() => setHoveredRowId(cur => (cur === id ? null : cur))}
+            onFocus={() => setFocusedRowId(id)}
+            onBlur={() => setFocusedRowId(cur => (cur === id ? null : cur))}
+            style={({ pressed }) => ({
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              alignItems: "flex-start",
+              gap: 8,
+              paddingHorizontal: 8,
+              paddingVertical: padV,
+              ...(minH !== undefined ? { minHeight: minH } : {}),
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: isFocused ? c.accent : "transparent",
+              backgroundColor: isHovered || isFocused || (interactiveNow && !busy && pressed) ? c.surface2 : "transparent",
+              opacity: interactiveNow && !busy ? 1 : 0.65,
+            })}
           >
-            {checked ? <View testID={`choice-radio-dot-${id}`} style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: c.accent }} /> : null}
-          </View>
-        ) : (
-          <View
-            testID={`choice-box-${id}`}
-            style={{
-              width: 16,
-              height: 16,
-              marginTop: boxMarginTop,
-              borderRadius: 4,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-              backgroundColor: checked ? c.accent : "transparent",
-              borderWidth: checked ? 1 : 1.5,
-              borderColor: checked ? c.accent : c.foregroundMuted,
-            }}
-          >
-            {checked ? <Icon name="Check" size={12} color={c.accentForeground} /> : null}
-          </View>
-        )}
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text
-            onLayout={e => markTitleHeight(id, e.nativeEvent.layout.height)}
-            style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}
-          >
-            {label}
-          </Text>
-          {description ? <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{description}</Text> : null}
+            {isSingle ? (
+              <View
+                testID={`choice-box-${id}`}
+                style={{
+                  width: 16,
+                  height: 16,
+                  marginTop: boxMarginTop,
+                  borderRadius: 8,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  backgroundColor: "transparent",
+                  borderWidth: checked ? 1.5 : 1.5,
+                  borderColor: checked ? c.accent : c.foregroundMuted,
+                }}
+              >
+                {checked ? <View testID={`choice-radio-dot-${id}`} style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: c.accent }} /> : null}
+              </View>
+            ) : (
+              <View
+                testID={`choice-box-${id}`}
+                style={{
+                  width: 16,
+                  height: 16,
+                  marginTop: boxMarginTop,
+                  borderRadius: 4,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  backgroundColor: checked ? c.accent : "transparent",
+                  borderWidth: checked ? 1 : 1.5,
+                  borderColor: checked ? c.accent : c.foregroundMuted,
+                }}
+              >
+                {checked ? <Icon name="Check" size={12} color={c.accentForeground} /> : null}
+              </View>
+            )}
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <Text
+                  onLayout={e => markTitleHeight(id, e.nativeEvent.layout.height)}
+                  style={{ color: c.foreground, fontSize: base, lineHeight: lineH, flexShrink: 1 }}
+                >
+                  {label}
+                </Text>
+                {item.recommended === true ? recommendedBadge(id) : null}
+              </View>
+              {description ? <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{description}</Text> : null}
+            </View>
+          </Pressable>
+          {hasItemDetail ? detailToggle(id, "row", `choice-detail-toggle-${id}`) : null}
         </View>
-      </Pressable>
+        {hasItemDetail ? itemDetailBlock(id, item.detail) : null}
+      </View>
     );
   };
 
@@ -291,11 +468,21 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         ) : null}
         {visibleIds.length > 0 ? (
           <View style={{ gap: 2 }}>
-            {visibleIds.map(id => (
-              <Text key={id} numberOfLines={expanded ? undefined : 1} style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>
-                {labelOf(id)}
-              </Text>
-            ))}
+            {visibleIds.map(id => {
+              const item = view.items.find(i => i.id === id);
+              const hasItemDetail = typeof item?.detail === "string" && item.detail.trim().length > 0;
+              return (
+                <View key={id} style={{ flexShrink: 0 }}>
+                  <View style={{ flexDirection: "row", alignItems: "stretch", gap: 4 }}>
+                    <Text numberOfLines={expanded ? undefined : 1} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: sm, lineHeight: smLineH }}>
+                      {item?.label ?? labelOf(id)}
+                    </Text>
+                    {hasItemDetail ? detailToggle(id, "summary", `choice-detail-toggle-${id}`) : null}
+                  </View>
+                  {hasItemDetail ? itemDetailBlock(id, item!.detail) : null}
+                </View>
+              );
+            })}
           </View>
         ) : null}
         {ids.length > SUMMARY_COLLAPSE_LIMIT ? (
@@ -330,37 +517,52 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const isText = mode === "text";
   const resolvedLabel = view.resolved ? (RESOLVED_REASON_LABEL[view.resolved.reason] ?? "已撤回") : "已撤回";
 
-  // 快捷推荐答案（仅 text 模式）：点一下直接把文案填入文字框。
+  // R74 快捷推荐条目（仅 text 模式）：紧凑推荐条目卡片——左侧主体展示 label+推荐标签+单行 description，
+  // 点主体把 label 填入文字框；右侧同级独立「详情 ▸」只展开完整推荐理由，绝不覆盖输入框。
   const quickItems = isText && view.items.length > 0 ? (
     <View style={{ gap: 6, flexShrink: 0 }}>
       <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>快捷推荐（点一下填入文字框）</Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      <View style={{ gap: 6 }}>
         {view.items.map(item => {
           const active = textValue === item.label;
           const disabled = !interactiveNow || busy;
+          const hasItemDetail = typeof item.detail === "string" && item.detail.trim().length > 0;
           return (
-            <Pressable
-              key={item.id}
-              testID={`choice-quick-${item.id}`}
-              accessibilityRole="button"
-              accessibilityLabel={item.label}
-              disabled={disabled}
-              onPress={() => patchDraft(current => ({ ...current, text: item.label }))}
-              style={({ pressed }) => ({
-                minHeight: compact ? 40 : 32,
-                paddingVertical: compact ? 8 : 5,
-                paddingHorizontal: 12,
-                borderRadius: 16,
-                borderWidth: 1,
-                borderColor: active ? c.accent : c.border,
-                backgroundColor: active ? c.surface2 : (pressed ? c.surface2 : "transparent"),
-                justifyContent: "center",
-                alignItems: "center",
-                opacity: disabled ? 0.55 : 1,
-              })}
-            >
-              <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: base, lineHeight: btnLineH }}>{item.label}</Text>
-            </Pressable>
+            <View key={item.id} style={{ flexShrink: 0 }}>
+              <View style={{ flexDirection: "row", alignItems: "stretch", gap: 4 }}>
+                <Pressable
+                  testID={`choice-quick-${item.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={item.label}
+                  disabled={disabled}
+                  onPress={() => patchDraft(current => ({ ...current, text: item.label }))}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minWidth: 0,
+                    minHeight: compact ? 40 : 36,
+                    paddingVertical: compact ? 8 : 6,
+                    paddingHorizontal: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: active ? c.accent : c.border,
+                    backgroundColor: active ? c.surface2 : (pressed ? c.surface2 : "transparent"),
+                    justifyContent: "center",
+                    alignItems: "stretch",
+                    opacity: disabled ? 0.55 : 1,
+                  })}
+                >
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                    <Text style={{ color: c.foreground, fontSize: base, lineHeight: btnLineH, fontWeight: "500", flexShrink: 1 }}>{item.label}</Text>
+                    {item.recommended === true ? recommendedBadge(item.id) : null}
+                  </View>
+                  {item.description ? (
+                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{item.description}</Text>
+                  ) : null}
+                </Pressable>
+                {hasItemDetail ? detailToggle(item.id, "quick", `choice-detail-toggle-${item.id}`) : null}
+              </View>
+              {hasItemDetail ? itemDetailBlock(item.id, item.detail) : null}
+            </View>
           );
         })}
       </View>
@@ -374,10 +576,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "500", paddingHorizontal: 8, paddingBottom: 2 }}>
             {g.label}
           </Text>
-          {view.items.filter(i => i.groupId === g.id).map(i => row(i.id, i.label, i.description))}
+          {view.items.filter(i => i.groupId === g.id).map(i => row(i))}
         </View>
       ))
-    : view.items.map(i => row(i.id, i.label, i.description));
+    : view.items.map(i => row(i));
   const ungrouped = view.groups.length > 0 ? view.items.filter(i => !i.groupId || !view.groups.some(g => g.id === i.groupId)) : [];
 
   const toggleAllLabel = allSelected ? "清空" : "全选";
@@ -420,10 +622,59 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     )
   ) : null;
 
+  const reviewableItems = view.items.filter(item => typeof item.detail === "string" && item.detail.trim().length > 0);
+  // 多选/单选与纯文字问答共用的「下方还有内容」滚动提示位（位于中间滚动区底部、操作栏之外）。
+  const moreSlot = needsScroll ? (
+    <View
+      testID={`choice-more-slot-${testID}`}
+      style={{
+        height: compact ? 41 : 25,
+        borderTopWidth: 1,
+        borderTopColor: hasMoreBelow ? c.border : "transparent",
+        justifyContent: "center",
+        alignItems: "center",
+        flexShrink: 0,
+      }}
+    >
+      {hasMoreBelow ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="下方还有内容"
+          onPress={scrollDownOnePage}
+          onHoverIn={() => setHoveredBtnId("__more_below__")}
+          onHoverOut={() => setHoveredBtnId(cur => (cur === "__more_below__" ? null : cur))}
+          onFocus={() => setFocusedBtnId("__more_below__")}
+          onBlur={() => setFocusedBtnId(cur => (cur === "__more_below__" ? null : cur))}
+          style={({ pressed }) => ({
+            width: "100%",
+            height: "100%",
+            minHeight: compact ? 40 : 24,
+            justifyContent: "center",
+            alignItems: "center",
+            borderRadius: 4,
+            borderWidth: 1,
+            borderColor: focusedBtnId === "__more_below__" ? c.accent : "transparent",
+            backgroundColor: (!compact && hoveredBtnId === "__more_below__") || pressed ? c.surface2 : "transparent",
+          })}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>下方还有内容</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : null;
+
   return (
     <View
       testID={testID}
-      style={{ gap: 8, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
+      style={{
+        gap: 8,
+        padding: 12,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: c.border,
+        backgroundColor: c.surface1,
+        ...(maxHeight !== undefined ? { maxHeight, minHeight: 0 } : {}),
+      }}
     >
       {/* 头部区块：标题 + 右侧状态/计数与全选，紧跟 hint（间距 2）。 */}
       <View style={{ gap: 2, flexShrink: 0 }}>
@@ -446,7 +697,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         {view.state === "awaiting" && view.hint ? (
           <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{view.hint}</Text>
         ) : null}
+        {backgroundToggle}
       </View>
+
+      {view.state !== "awaiting" && backgroundBlock ? <View style={{ flexShrink: 0 }}>{backgroundBlock}</View> : null}
 
       {view.state === "submitted" && view.submission ? (
         renderSelectedSummary(view.submission, true)
@@ -461,6 +715,22 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           </Text>
           {view.state === "resolved" && view.resolved?.note ? (
             <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{`说明：${view.resolved.note}`}</Text>
+          ) : null}
+          {reviewableItems.length > 0 ? (
+            <View testID="choice-history-option-review" style={{ gap: 2, flexShrink: 0, marginTop: 4 }}>
+              <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>选项详情回看</Text>
+              {reviewableItems.map(item => (
+                <View key={item.id} style={{ flexShrink: 0 }}>
+                  <View style={{ flexDirection: "row", alignItems: "stretch", gap: 4 }}>
+                    <Text style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: sm, lineHeight: smLineH, paddingVertical: compact ? 10 : 4 }}>
+                      {item.label}
+                    </Text>
+                    {detailToggle(item.id, "review", `choice-detail-toggle-${item.id}`)}
+                  </View>
+                  {itemDetailBlock(item.id, item.detail)}
+                </View>
+              ))}
+            </View>
           ) : null}
         </View>
       ) : view.state === "send_failed" ? (
@@ -498,33 +768,59 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         </>
       ) : isText ? (
         <>
-          <View style={{ gap: 8, flexShrink: 1, minHeight: 0 }}>
-            {quickItems}
-            <TextInput
-              accessibilityLabel="回答内容"
-              multiline
-              value={textValue}
-              onChangeText={value => patchDraft(current => ({ ...current, text: String(value ?? "") }))}
-              editable={interactiveNow && !busy}
-              placeholder={view.notePlaceholder ?? "输入你的回答…"}
-              placeholderTextColor={c.foregroundMuted}
-              maxLength={4000}
-              style={{
-                minHeight: compact ? 88 : 72,
-                maxHeight: 180,
-                color: c.foreground,
-                fontSize: base,
-                lineHeight: lineH,
-                borderWidth: 1,
-                borderColor: c.border,
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: compact ? 10 : 8,
-                textAlignVertical: "top",
-                backgroundColor: c.surface0,
-                opacity: interactiveNow && !busy ? 1 : 0.65,
+          <View style={{ flexShrink: 1, minHeight: 0 }}>
+            <ScrollView
+              ref={scrollRef}
+              testID={`choice-scroll-${testID}`}
+              scrollEventThrottle={16}
+              onContentSizeChange={(_w, h) => {
+                const next = Math.ceil(h);
+                setContentHeight(prev => (prev === next ? prev : next));
               }}
-            />
+              onLayout={e => {
+                const next = Math.ceil(e.nativeEvent.layout.height);
+                setViewportHeight(prev => (prev === next ? prev : next));
+              }}
+              onScroll={e => {
+                const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+                setScrollY(contentOffset.y);
+                const ch = Math.ceil(contentSize.height);
+                const vh = Math.ceil(layoutMeasurement.height);
+                if (ch > 0) setContentHeight(prev => (prev === ch ? prev : ch));
+                if (vh > 0) setViewportHeight(prev => (prev === vh ? prev : vh));
+              }}
+              style={{ maxHeight: effectiveMaxHeight, marginHorizontal: -8, flexGrow: 0, flexShrink: 1, minHeight: 0 }}
+              contentContainerStyle={{ paddingHorizontal: 8, gap: 8 }}
+            >
+              {backgroundBlock}
+              {quickItems}
+              <TextInput
+                accessibilityLabel="回答内容"
+                multiline
+                value={textValue}
+                onChangeText={value => patchDraft(current => ({ ...current, text: String(value ?? "") }))}
+                editable={interactiveNow && !busy}
+                placeholder={view.notePlaceholder ?? "输入你的回答…"}
+                placeholderTextColor={c.foregroundMuted}
+                maxLength={4000}
+                style={{
+                  minHeight: compact ? 88 : 72,
+                  maxHeight: 180,
+                  color: c.foreground,
+                  fontSize: base,
+                  lineHeight: lineH,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                  borderRadius: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: compact ? 10 : 8,
+                  textAlignVertical: "top",
+                  backgroundColor: c.surface0,
+                  opacity: interactiveNow && !busy ? 1 : 0.65,
+                }}
+              />
+            </ScrollView>
+            {moreSlot}
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             {view.actions.map(a => {
@@ -598,49 +894,13 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               style={{ maxHeight: effectiveMaxHeight, marginHorizontal: -8, flexGrow: 0, flexShrink: 1, minHeight: 0 }}
               contentContainerStyle={{ gap: 0 }}
             >
+              {backgroundBlock ? <View style={{ paddingHorizontal: 8, paddingBottom: 6 }}>{backgroundBlock}</View> : null}
               {body}
               {ungrouped.length > 0 ? (
-                <View style={{ paddingTop: 8 }}>{ungrouped.map(i => row(i.id, i.label, i.description))}</View>
+                <View style={{ paddingTop: 8 }}>{ungrouped.map(i => row(i))}</View>
               ) : null}
             </ScrollView>
-            {needsScroll ? (
-              <View
-                testID={`choice-more-slot-${testID}`}
-                style={{
-                  height: compact ? 41 : 25,
-                  borderTopWidth: 1,
-                  borderTopColor: hasMoreBelow ? c.border : "transparent",
-                  justifyContent: "center",
-                  alignItems: "center",
-                  flexShrink: 0,
-                }}
-              >
-                {hasMoreBelow ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="下方还有内容"
-                    onPress={scrollDownOnePage}
-                    onHoverIn={() => setHoveredBtnId("__more_below__")}
-                    onHoverOut={() => setHoveredBtnId(cur => (cur === "__more_below__" ? null : cur))}
-                    onFocus={() => setFocusedBtnId("__more_below__")}
-                    onBlur={() => setFocusedBtnId(cur => (cur === "__more_below__" ? null : cur))}
-                    style={({ pressed }) => ({
-                      width: "100%",
-                      height: "100%",
-                      minHeight: compact ? 40 : 24,
-                      justifyContent: "center",
-                      alignItems: "center",
-                      borderRadius: 4,
-                      borderWidth: 1,
-                      borderColor: focusedBtnId === "__more_below__" ? c.accent : "transparent",
-                      backgroundColor: (!compact && hoveredBtnId === "__more_below__") || pressed ? c.surface2 : "transparent",
-                    })}
-                  >
-                    <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>下方还有内容</Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null}
+            {moreSlot}
           </View>
           {view.allowNote ? (
             <View style={{ gap: 4, flexShrink: 0 }}>

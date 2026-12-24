@@ -32,6 +32,10 @@ export const SELECT_ALL_THRESHOLD = 5;
 export const MAX_NOTE_LENGTH = 4000;
 /** 纯文字问答快捷推荐上限。 */
 export const MAX_TEXT_QUICK_ITEMS = 8;
+/** 确认卡片背景/依据 detail 最大长度（R74：默认折叠，按需展开）。 */
+export const MAX_CARD_DETAIL_LENGTH = 2000;
+/** 选项/快捷推荐条目详情 detail 最大长度（R74：默认折叠，按需展开）。 */
+export const MAX_ITEM_DETAIL_LENGTH = 600;
 /** 撤回/标记已解决原因。 */
 export const CHOICE_RESOLVE_REASONS = ["answered_in_chat", "withdrawn", "superseded"] as const;
 export const choiceResolveReasonSchema = z.enum(CHOICE_RESOLVE_REASONS);
@@ -43,6 +47,8 @@ export type ChoiceMode = z.output<typeof choiceModeSchema>;
 
 const idSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
 const actionIdSchema = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/);
+/** R74 可选长文 detail：trim、限长、保留换行分段；空串/纯空白由落盘与展示层按未提供处理。 */
+const optionalDetailSchema = (max: number) => z.string().trim().max(max).optional();
 
 export const choiceGroupSchema = z.object({
   id: idSchema,
@@ -54,6 +60,10 @@ export const choiceItemSchema = z.object({
   id: idSchema,
   label: z.string().trim().min(1).max(160),
   description: z.string().trim().max(300).optional(),
+  /** R74：推荐方案标记（UI 仅渲染柔和强调色「推荐」小标签）。 */
+  recommended: z.boolean().optional(),
+  /** R74：该选项的具体做法、利弊、风险与后果（默认折叠，按需展开；≤600 字，支持多行分段）。 */
+  detail: optionalDetailSchema(MAX_ITEM_DETAIL_LENGTH),
   groupId: idSchema.optional(),
   defaultChecked: z.boolean().optional(),
 }).strict();
@@ -76,6 +86,8 @@ export function defaultTextActions(): ChoiceAction[] {
 const rawChoiceCardInputSchema = z.object({
   title: z.string().trim().min(1).max(120),
   hint: z.string().trim().max(300).optional(),
+  /** R74：前因后果、背景前提与复杂利弊（默认折叠，按需展开；≤2000 字，支持多行分段）。 */
+  detail: optionalDetailSchema(MAX_CARD_DETAIL_LENGTH),
   mode: choiceModeSchema.default("multi"),
   allowNote: z.boolean().optional(),
   notePlaceholder: z.string().trim().max(200).optional(),
@@ -167,6 +179,7 @@ export const storedChoiceCardSchema = z.object({
   inputKey: z.string().min(1).max(8000),
   title: z.string().min(1).max(120),
   hint: z.string().max(300).optional(),
+  detail: z.string().max(MAX_CARD_DETAIL_LENGTH).optional(),
   mode: choiceModeSchema.default("multi"),
   allowNote: z.boolean().default(false),
   notePlaceholder: z.string().max(200).optional(),
@@ -203,6 +216,7 @@ export const choiceCardViewSchema = z.object({
   cardId: z.string(),
   title: z.string(),
   hint: z.string().optional(),
+  detail: z.string().optional(),
   mode: choiceModeSchema,
   allowNote: z.boolean(),
   notePlaceholder: z.string().optional(),
@@ -235,6 +249,7 @@ export function deriveChoiceCardView(card: StoredChoiceCard, now: number, archiv
     cardId: card.cardId,
     title: card.title,
     ...(card.hint !== undefined ? { hint: card.hint } : {}),
+    ...(card.detail !== undefined ? { detail: card.detail } : {}),
     mode: card.mode ?? "multi",
     allowNote: card.allowNote ?? false,
     ...(card.notePlaceholder !== undefined ? { notePlaceholder: card.notePlaceholder } : {}),
@@ -290,7 +305,7 @@ export function buildChoicePrompt(toolNames: readonly string[]): string | undefi
   const hasResolve = toolNames.includes(RESOLVE_CHOICES_TOOL);
   return [
     "【确认卡片工具规范】",
-    `1. 需要用户拍板、选择或回答时统一调用 \`${CHOICES_TOOL}\`（mode: multi 多选 / single 互斥单选 / text 纯文字问答；可选 allowNote 补充说明），不要输出长段文字让用户逐条回复编号。`,
+    `1. 需要用户拍板、选择或回答时统一调用 \`${CHOICES_TOOL}\`（mode: multi 多选 / single 互斥单选 / text 纯文字问答；可选 allowNote 补充说明），不要输出长段文字让用户逐条回复编号。卡片必须自包含且分层填写：title/hint/item.label/item.description 言简意赅、突出结论与核心取舍（默认一眼能选）；前因后果、背景前提与复杂利弊放进默认折叠的卡片 detail（≤2000 字）与选项 detail（≤600 字），有推荐方案时设 recommended:true 并置顶，确保用户点开胶囊不翻聊天记录就能看懂并拍板。`,
     "2. 发卡后只用一句话告知用户去卡片处理；随后可继续执行不依赖用户的其他任务或派生子会话，无需干等，也不要反复催促。",
     hasResolve
       ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`

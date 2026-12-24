@@ -73,6 +73,7 @@ export class ChoiceService {
         inputKey: choiceInputKey(input),
         title: input.title,
         ...(input.hint !== undefined ? { hint: input.hint } : {}),
+        ...(input.detail !== undefined && input.detail.length > 0 ? { detail: input.detail } : {}),
         mode,
         allowNote: input.allowNote === true || mode === "text",
         ...(input.notePlaceholder !== undefined ? { notePlaceholder: input.notePlaceholder } : {}),

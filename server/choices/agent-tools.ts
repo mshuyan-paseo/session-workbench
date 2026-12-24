@@ -66,7 +66,7 @@ export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceS
     name: CHOICES_TOOL,
     title: "向用户展示确认卡片（多选/单选/纯文字问答）",
     description:
-      "需要用户拍板、选择或回答时统一调用本工具弹出确认卡片：mode 默认 multi 多选（items/actions 兼容旧调用），single 为互斥单选（最多一个 defaultChecked:true），text 为纯文字问答（items 可省略或传 0–8 个快捷推荐答案，actions 省略默认主按钮「提交回答」）。三种模式均可用 allowNote/notePlaceholder 提供可选补充说明（text 默认强制输入框，noteRequired 默认 true）。调用立即返回，发卡后可继续执行不依赖用户的其他任务或派生子会话，无需干等；用户提交后以 <session-workbench-choices submitted> 消息（含非空 note）送达。子会话禁用本工具。",
+      "需要用户拍板、选择或回答时统一调用本工具弹出确认卡片：mode 默认 multi 多选（items/actions 兼容旧调用），single 为互斥单选（最多一个 defaultChecked:true），text 为纯文字问答（items 可省略或传 0–8 个快捷推荐答案，actions 省略默认主按钮「提交回答」）。三种模式均可用 allowNote/notePlaceholder 提供可选补充说明（text 默认强制输入框，noteRequired 默认 true）。卡片必须自包含且分层填写：title/hint/item.label/item.description 言简意赅、突出结论与核心取舍（默认一眼能选）；前因后果、背景前提与复杂利弊放进默认折叠的 detail（卡片 ≤2000 字、选项 ≤600 字），有推荐方案时设 recommended:true 并置顶，确保用户点开胶囊不翻聊天记录就能看懂并拍板。调用立即返回，发卡后可继续执行不依赖用户的其他任务或派生子会话，无需干等；用户提交后以 <session-workbench-choices submitted> 消息（含非空 note）送达。子会话禁用本工具。",
     input: choiceCardInputSchema,
     async execute(input, context) {
       try {

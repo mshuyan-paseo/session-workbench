@@ -15,6 +15,9 @@ import { ChoiceCardSurface } from "./choice-card.tsx";
 import { pruneChoiceDrafts } from "./draft-store.ts";
 
 const TIMER_MAX_MS = 2_147_483_000;
+/** R74：弹层/底抽屉内待确认列表的可见高度上限；同一预算传给展开卡片，保证底部操作栏始终吸底可见。 */
+const DESKTOP_LIST_MAX_HEIGHT = 480;
+const MOBILE_LIST_MAX_HEIGHT = 560;
 
 export interface PendingChoiceState {
   doc: ChoicesDoc | null;
@@ -112,6 +115,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
   const sm = theme.fontSize?.sm ?? 12;
   const [expandedId, setExpandedId] = useState<string | null>(() => summary.cardIds[0] ?? null);
   const pendingKey = summary.cardIds.join("|");
+  const listMaxHeight = compact ? MOBILE_LIST_MAX_HEIGHT : DESKTOP_LIST_MAX_HEIGHT;
 
   useEffect(() => {
     if (summary.count > 0) {
@@ -170,7 +174,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       {pendingViews.length > 0 ? (
         <ScrollView
           testID="choices-pending-scroll"
-          style={{ flexShrink: 1, minHeight: 0, maxHeight: compact ? 560 : 480 }}
+          style={{ flexShrink: 1, minHeight: 0, maxHeight: listMaxHeight }}
           contentContainerStyle={{ gap: 8, paddingBottom: 4 }}
           keyboardShouldPersistTaps="handled"
         >
@@ -186,6 +190,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
                   testID={`choice-pending-card-${view.cardId}`}
                   theme={theme}
                   layout={layout}
+                  maxHeight={listMaxHeight}
                   onSubmitted={handleSubmitted}
                 />
               );

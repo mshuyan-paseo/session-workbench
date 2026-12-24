@@ -49,7 +49,7 @@ export const Text = ({ children, style, accessibilityRole, accessibilityLabel, n
   const clampStyle = typeof numberOfLines === 'number' && numberOfLines > 0
     ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden' }
     : {};
-  return <span ref={ref} data-testid={testID} style={{ ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+  return <span ref={ref} data-testid={testID} style={{ whiteSpace: 'pre-wrap', ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 };
 export const Pressable = ({
   children, style, onPress, disabled, testID, onLayout,
@@ -74,6 +74,7 @@ export const Pressable = ({
       aria-disabled={disabled ? true : undefined}
       aria-checked={accessibilityState?.checked}
       aria-selected={accessibilityState?.selected}
+      aria-expanded={accessibilityState?.expanded}
       onClick={disabled ? undefined : onPress}
       onKeyDown={disabled ? undefined : (e) => {
         if (e.key === ' ' || e.key === 'Enter') {
@@ -244,7 +245,9 @@ controls.seedCards = (agentId, defs) => {
       : (mode === 'text' ? [{ id: 'submit', label: '提交回答', kind: 'primary', submitsSelections: true }] : []);
     const normalized = { ...input, mode, items, actions };
     cards[cardId] = {
-      cardId, inputKey: choiceInputKey(normalized), title: input.title, hint: input.hint, groups: input.groups ?? [],
+      cardId, inputKey: choiceInputKey(normalized), title: input.title, hint: input.hint,
+      ...(input.detail !== undefined ? { detail: input.detail } : {}),
+      groups: input.groups ?? [],
       items, actions,
       mode,
       allowNote: input.allowNote === true || mode === 'text',
