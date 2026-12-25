@@ -332,7 +332,7 @@ export function buildChoicePrompt(toolNames: readonly string[]): string | undefi
   const hasResolve = toolNames.includes(RESOLVE_CHOICES_TOOL);
   return [
     "【确认卡片工具规范】",
-    `1. 凡需用户执行操作、线下配合（如切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天文字提醒；标 waiting 前必须先发卡。模式：multi 多选 / single 互斥单选 / text 纯文字问答，可选 allowNote/notePlaceholder（text 默认强制输入框，noteRequired 默认 true）。行动确认用 single 仅 1 项：item {id:"done",label:"我已完成，请继续",recommended:true,defaultChecked:true} + actions confirm「确认并继续」(primary) 与可选 defer「暂不处理」(secondary)，allowNote:true；已默认勾选，点一次确认即提交并唤醒主控，不要凑假选项。卡片自包含且分层：title/hint/item.label/item.description 言简意赅；前因后果/利弊放默认折叠的 detail（≤2000 字、选项 ≤600 字），推荐方案设 recommended:true 并置顶，用户点开胶囊不翻聊天记录即可拍板。`,
+    `1. 凡需用户执行操作、线下配合（切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天文字提醒；标 waiting 前必须先发卡；纯外部自动等待无需用户操作保持in_progress并在remaining写明进度、勿标waiting。模式：multi多选/single互斥单选/text纯文字问答；allowNote/notePlaceholder（text默认必填，noteRequired默认true）。行动确认用single仅1 项：item {id:"done",label:"我已完成，请继续",recommended:true,defaultChecked:true} + actions confirm「确认并继续」(primary) 与可选 defer「暂不处理」(secondary)，allowNote:true；已默认勾选，点一次确认即提交并唤醒主控，不要凑假选项。卡片自包含分层：title/hint/item.label/item.description 言简意赅；前因后果/利弊放默认折叠detail（≤2000/选项≤600字）；推荐方案recommended:true置顶，胶囊内不翻聊天记录可拍板。`,
     "2. 发卡后只用一句话告知用户去卡片处理；随后可继续执行不依赖用户的其他任务或派生子会话，无需干等，不要反复催促。",
     hasResolve
       ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`
@@ -391,15 +391,25 @@ export interface PendingChoicesSummary {
 
 const EMPTY_PENDING_SUMMARY: PendingChoicesSummary = Object.freeze({ count: 0, cardIds: [], earliestExpiresAt: null });
 
+/** 解析 CHOICES_METADATA_KEY 原始值；缺失/损坏/归档一律 null（fail-closed）。 */
+function activeChoiceDoc(rawMetadataValue: unknown): ChoicesDoc | null {
+  if (rawMetadataValue === undefined || rawMetadataValue === null) return null;
+  const parsed = choicesDocSchema.safeParse(rawMetadataValue);
+  if (!parsed.success || parsed.data.archivedAt !== null) return null;
+  return parsed.data;
+}
+
+/** 活跃待确认卡唯一状态机谓词：canonical awaiting。 */
+function isActiveChoiceCard(card: StoredChoiceCard, now: number): boolean {
+  return deriveChoiceCardView(card, now, false).state === "awaiting";
+}
+
 /** 内部唯一权威：从 CHOICES_METADATA_KEY 的原始值解析活跃待确认卡（状态机派生，fail-closed）。 */
 function activeChoiceCards(rawMetadataValue: unknown, now: number): StoredChoiceCard[] {
-  if (rawMetadataValue === undefined || rawMetadataValue === null) return [];
-  const parsed = choicesDocSchema.safeParse(rawMetadataValue);
-  if (!parsed.success) return [];
-  const doc = parsed.data;
-  if (doc.archivedAt !== null) return [];
+  const doc = activeChoiceDoc(rawMetadataValue);
+  if (!doc) return [];
   return Object.values(doc.cards)
-    .filter(card => deriveChoiceCardView(card, now, false).state === "awaiting")
+    .filter(card => isActiveChoiceCard(card, now))
     .sort((a, b) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0));
 }
 
@@ -413,6 +423,22 @@ function activeChoiceCards(rawMetadataValue: unknown, now: number): StoredChoice
  */
 export function listActiveChoiceCardIds(metadata: Readonly<Record<string, unknown>> | null | undefined, now: number): string[] {
   return activeChoiceCards(metadata?.[CHOICES_METADATA_KEY], now).map(card => card.cardId);
+}
+
+/**
+ * R112 r2 / F3：省略 waitingCardId 时自动绑定的最新活跃待确认卡。
+ * 主键 createdAt 最大者（最新创建）；同一时间戳按 cards 写入顺序取末张。
+ * 与 listActiveChoiceCardIds 共用同一活跃谓词；无活跃卡返回 undefined。
+ */
+export function latestActiveChoiceCardId(metadata: Readonly<Record<string, unknown>> | null | undefined, now: number): string | undefined {
+  const doc = activeChoiceDoc(metadata?.[CHOICES_METADATA_KEY]);
+  if (!doc) return undefined;
+  let latest: StoredChoiceCard | undefined;
+  for (const card of Object.values(doc.cards)) {
+    if (!isActiveChoiceCard(card, now)) continue;
+    if (latest === undefined || card.createdAt >= latest.createdAt) latest = card;
+  }
+  return latest?.cardId;
 }
 
 /**

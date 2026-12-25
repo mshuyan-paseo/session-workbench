@@ -102,6 +102,11 @@ export const requirementItemSchema = z.object({
    * 不作为工具入参、精简回显或面板展示；旧版插件剥离未知字段时不影响原文与历史。
    */
   mergedFromStatus: requirementStatusSchema.optional(),
+  /**
+   * R112 r2 / F2 存储层内部恢复位：并入前为 waiting 且已有精确卡片绑定时保存原 waitingCardId，
+   * 供拆回时在同快照仍活跃的前提下精确恢复；不作为工具入参、精简回显或面板展示。
+   */
+  mergedFromWaitingCardId: z.string().min(1).max(64).optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 }).passthrough();

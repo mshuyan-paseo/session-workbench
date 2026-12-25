@@ -15,7 +15,7 @@ import {
   type RequirementSessionDoc,
 } from "../../shared/contracts.ts";
 import { parseDeferReason } from "../../shared/requirement-wake.ts";
-import { listActiveChoiceCardIds } from "../../shared/choices.ts";
+import { latestActiveChoiceCardId, listActiveChoiceCardIds } from "../../shared/choices.ts";
 import {
   AUTO_UNBLOCK_NOTE_PREFIX,
   AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX,
@@ -201,8 +201,9 @@ const MERGED_LOCKED_FIELDS = [
   "userPriority", "userPriorityReason", "area", "batch", "assignees", "waitingCardId",
 ] as const;
 
-function hasOtherFieldsBesidesMerge(entry: UpsertEntry): boolean {
-  return MERGED_LOCKED_FIELDS.some(field => entry[field] !== undefined);
+function hasOtherFieldsBesidesMerge(entry: UpsertEntry, allowUnmergeOverrides = false): boolean {
+  return MERGED_LOCKED_FIELDS.some(field =>
+    entry[field] !== undefined && !(allowUnmergeOverrides && (field === "status" || field === "waitingCardId")));
 }
 
 /** 依赖改指/移除的 latestNote 历史记录（派单169 追加一）。 */
@@ -300,33 +301,45 @@ interface BatchRuleViolation {
 }
 
 /**
- * R112 层1：waiting 卡片硬约束违规。
+ * R112 层1 / r2 F1：waiting 卡片硬约束违规。
  * - no_active：本次新设 waiting，但同快照当前会话没有任何活跃待确认卡；
- * - invalid_binding：显式 waitingCardId 不在同快照活跃集合（未发出/已提交/已撤回/已过期/发送失败/归档）；
+ * - invalid_binding：显式/继承绑定不在同快照活跃集合（未发出/已提交/已撤回/已过期/发送失败/归档）；
  * - misplaced：非 waiting 条目携带 waitingCardId。
+ * 注意：invalid_binding 故意不携带任何卡片原始值，错误正文绝不拼接原始或预截断 waitingCardId
+ * （预截断会破坏 secret/ JSON / URL 凭据识别并回显秘密片段；短凭据脱敏膨胀还会挤掉尾段指引）。
  */
-type WaitingCardViolation =
-  | { id: string; kind: "no_active" }
-  | { id: string; kind: "invalid_binding"; cardId: string }
-  | { id: string; kind: "misplaced" };
+type WaitingCardViolationKind = "no_active" | "invalid_binding" | "misplaced";
+interface WaitingCardViolation { id: string; kind: WaitingCardViolationKind; }
+
+const WAITING_CARD_ERROR_HEAD = "待确认卡片校验失败（请用 request_user_choices 发卡），整批未写入：";
+const WAITING_CARD_ERROR_TAIL = "①先发待确认卡再标 waiting；②纯外部自动等待保持 in_progress 并在 remaining 写明进度，不要标 waiting。";
+const WAITING_CARD_ERROR_INVALID_HINT = "绑定失效可补发卡后显式传 waitingCardId 或改 in_progress/pending。";
+const WAITING_CARD_ERROR_MAX_ITEMS = 5;
+
+function waitingCardViolationLabel(kind: WaitingCardViolationKind): string {
+  if (kind === "no_active") return "无活跃待确认卡片";
+  if (kind === "invalid_binding") return "绑定卡已失效";
+  return "非 waiting 不能传 waitingCardId";
+}
 
 /**
- * R112：整个错误（含两条改法）必须 ≤ SANITIZE_MAX_LENGTH=200，经工具 errorResult 的 sanitizeText 后不被截断。
- * 固定前缀/指引保持完整，只按剩余预算压缩违规编号明细（超长时带省略号，总长仍 ≤200）。
+ * R112 r2：错误只输出受影响需求编号 + 固定违规标签；长列表折叠为前 k 项 + 等N项。
+ * 固定前缀/尾段逐字锁死，动态 k 保证整条消息（含真实 sanitizeText 后）≤200 且无省略号截断。
  */
 function waitingCardFailure(violations: readonly WaitingCardViolation[]): Error {
-  const head = "待确认卡片校验失败，整批未写入：";
-  const tail = "①先调用 request_user_choices 发卡再标 waiting；②纯外部自动等待无需用户操作请保持 in_progress 并在 remaining 写明进度，不要标 waiting。";
-  const details = violations.map(violation => {
-    if (violation.kind === "no_active") return `${violation.id} 无活跃待确认卡片`;
-    if (violation.kind === "invalid_binding") {
-      return `${violation.id} 的 waitingCardId=${truncateForError(violation.cardId, 20)} 非活跃（未发出/已提交/已撤回/已过期）`;
-    }
-    return `${violation.id} 非 waiting 不能传 waitingCardId`;
-  }).join("；");
-  const separator = "。";
-  const budget = Math.max(1, SANITIZE_MAX_LENGTH - head.length - separator.length - tail.length);
-  return new Error(`${head}${truncateForError(details, budget)}${separator}${tail}`);
+  const hasInvalidBinding = violations.some(violation => violation.kind === "invalid_binding");
+  let includeInvalidHint = hasInvalidBinding;
+  let limit = Math.min(violations.length, WAITING_CARD_ERROR_MAX_ITEMS);
+  for (;;) {
+    const shown = violations.slice(0, limit).map(violation => `${violation.id} ${waitingCardViolationLabel(violation.kind)}`).join("、");
+    const body = limit < violations.length ? `${shown}等${violations.length - limit}项` : shown;
+    const hint = includeInvalidHint ? WAITING_CARD_ERROR_INVALID_HINT : "";
+    const message = `${WAITING_CARD_ERROR_HEAD}${body}。${hint}${WAITING_CARD_ERROR_TAIL}`;
+    if (message.length <= SANITIZE_MAX_LENGTH) return new Error(message);
+    if (limit > 1) { limit -= 1; continue; }
+    if (includeInvalidHint) { includeInvalidHint = false; continue; }
+    return new Error(`${WAITING_CARD_ERROR_HEAD}共${violations.length}项。${WAITING_CARD_ERROR_TAIL}`);
+  }
 }
 
 /** 与 computeRequirementNudges 的分批口径一致：同一非空 batch 的未关闭需求，size 极差 ≥2 或含 ≥2 个非空 area。 */
@@ -659,6 +672,7 @@ export class RequirementService {
       const doc = snapshot.doc ?? newRequirementSessionDoc(agentId);
       const now = Date.now();
       const activeChoiceCardIds = new Set(listActiveChoiceCardIds(snapshot.metadata, now));
+      const latestActiveCardId = latestActiveChoiceCardId(snapshot.metadata, now);
       const byId = new Map(doc.items.map(item => [item.id, item]));
       const errors: string[] = [];
       const seen = new Set<string>();
@@ -776,8 +790,8 @@ export class RequirementService {
           if (isMergedRequirement(existing)) {
             if (!mergeClear) {
               errors.push(`${label}：需求 ${existing.id} 已并入 ${existing.mergedInto}，不可再直接修改内容或重复并入；如需改动请先拆回（清空 mergedInto）`);
-            } else if (hasOtherFieldsBesidesMerge(entry)) {
-              errors.push(`${label}：需求 ${existing.id} 拆回时只能清空 mergedInto，不能同时改写原内容`);
+            } else if (hasOtherFieldsBesidesMerge(entry, true)) {
+              errors.push(`${label}：需求 ${existing.id} 拆回时只能清空 mergedInto（可按需同时传 status 或 waitingCardId），不能同时改写原内容`);
             }
           } else if (mergeSet && hasOtherFieldsBesidesMerge(entry)) {
             errors.push(`${label}：合并 ${existing.id} → ${entry.mergedInto!.trim()} 时不能同时改写被并入项的其他字段（须保留原文与历史）`);
@@ -800,7 +814,7 @@ export class RequirementService {
       // R92 硬约束：本次从其他状态改为 in_progress 的编号；显式设置 batch/area 的编号（用于反事实归因）。
       const newlyMarkedInProgressIds = new Set<string>();
       // R112 硬约束：本次从非 waiting 新设为 waiting（含新增即 waiting）的条目，写盘前统一核验活跃卡片。
-      const newlyWaitingEntries: Array<{ id: string; label: string; entry: UpsertEntry }> = [];
+      const newlyWaitingEntries: Array<{ id: string; label: string; entry: UpsertEntry; restoreCardId?: string }> = [];
       const explicitBatchIds = new Set<string>();
       const explicitAreaIds = new Set<string>();
       const batchEntryByFinalId = new Map<string, UpsertEntry>();
@@ -861,14 +875,30 @@ export class RequirementService {
           const target = finalById.get(entry.id)!;
           const existingBatch = typeof target.batch === "string" ? target.batch.trim() : "";
           if (existingBatch) touchedBatchNames.add(existingBatch);
-          // 派单169 追加一：已被并入项唯一允许的操作是清空 mergedInto 拆回（基本校验已确保未夹带其他字段）。
+          // 派单169 追加一：已被并入项唯一允许的操作是清空 mergedInto 拆回；R112 r2 起可按需同时传 status / waitingCardId。
+          // 拆回恢复 waiting 时绝不提前绕过层1闸门：统一登记 newlyWaitingEntries，由同快照活跃卡校验/自动绑定/精确恢复。
           if (isMergedRequirement(original)) {
             const saved = original.mergedFromStatus;
             const restored: RequirementStatus = saved !== undefined && VALID_STATUSES.has(saved) ? saved : "pending";
-            target.status = restored;
+            const savedWaitingCardId = typeof original.mergedFromWaitingCardId === "string" && original.mergedFromWaitingCardId.trim().length > 0
+              ? original.mergedFromWaitingCardId.trim()
+              : undefined;
+            const finalStatus = entry.status ?? restored;
+            target.status = finalStatus;
             delete target.mergedInto;
             delete target.mergedFromStatus;
+            delete target.mergedFromWaitingCardId;
             delete target.waitingCardId;
+            if (finalStatus === "waiting") {
+              if (entry.waitingCardId !== undefined) {
+                target.waitingCardId = entry.waitingCardId.trim();
+                newlyWaitingEntries.push({ id: target.id, label: `第 ${index + 1} 条`, entry });
+              } else if (savedWaitingCardId !== undefined) {
+                newlyWaitingEntries.push({ id: target.id, label: `第 ${index + 1} 条`, entry, restoreCardId: savedWaitingCardId });
+              } else {
+                newlyWaitingEntries.push({ id: target.id, label: `第 ${index + 1} 条`, entry });
+              }
+            }
             target.revision += 1;
             target.updatedAt = now;
             updatedIds.push(target.id);
@@ -878,7 +908,13 @@ export class RequirementService {
           // 合并：被并入项只改存储层状态/并入指针与内部恢复位；原文 detail、doneWhen、历史 latestNote 原样保留。
           const mergeTarget = typeof entry.mergedInto === "string" && entry.mergedInto.trim() !== "" ? entry.mergedInto.trim() : undefined;
           if (mergeTarget !== undefined) {
+            const mergedWaitingCardId = target.status === "waiting"
+              && typeof target.waitingCardId === "string" && target.waitingCardId.trim().length > 0
+              ? target.waitingCardId.trim()
+              : undefined;
             target.mergedFromStatus = target.status;
+            if (mergedWaitingCardId !== undefined) target.mergedFromWaitingCardId = mergedWaitingCardId;
+            else delete target.mergedFromWaitingCardId;
             target.status = "cancelled";
             target.mergedInto = mergeTarget;
             delete target.waitingCardId;
@@ -893,8 +929,8 @@ export class RequirementService {
           // detail 直接合并覆写为最新唯一要求，清除过时假设（不是追加）。
           if (entry.detail !== undefined) target.detail = entry.detail;
           if (entry.status !== undefined) target.status = entry.status;
-          // R112：waiting 卡片绑定生命周期——新设/改绑须显式传 waitingCardId；未显式传时原 waiting 保留旧绑定，
-          // 从非 waiting 新进入则保持未绑定；离开 waiting（含被关闭/合并）自动清除，绝不携带僵尸绑定。
+          // R112 r2：waiting 卡片绑定生命周期——新设/改绑可显式传 waitingCardId；未显式传时原 waiting 保留旧绑定，
+          // 从非 waiting 新进入则清除旧值，由下方同快照闸门自动绑定最新活跃卡；离开 waiting（含关闭/合并）清绑定。
           const wasWaiting = original.status === "waiting";
           const willWait = entry.status !== undefined ? entry.status === "waiting" : wasWaiting;
           if (willWait) {
@@ -964,9 +1000,9 @@ export class RequirementService {
         }
       });
 
-      // R112 层1硬约束：本次新设 waiting 必须有活跃待确认卡；显式 waitingCardId 必须在同快照活跃集合。
-      // 只检查本次“新进入 waiting”的条目与显式传入的 waitingCardId；旧 waiting 条目仅改其它字段不被误拒。
-      // 此时尚未调用 writeSessionLocked，任一违规整批拒绝、零落盘。
+      // R112 层1 / r2 F2+F3：本次新设/新增/拆回 waiting 必须过同快照活跃卡闸门；
+      // 显式 waitingCardId 须在活跃集合；未显式传时——拆回旧绑定仍活跃则精确恢复，否则自动绑定最新活跃卡；
+      // 旧 waiting 条目仅改其它字段不自动补绑、不被误拒。此时尚未 writeSessionLocked，任一违规整批拒绝零落盘。
       const waitingCardViolations: WaitingCardViolation[] = [];
       entries.forEach((entry, index) => {
         if (entry.waitingCardId === undefined) return;
@@ -978,12 +1014,24 @@ export class RequirementService {
         }
         const requested = entry.waitingCardId.trim();
         if (!activeChoiceCardIds.has(requested)) {
-          waitingCardViolations.push({ id: ownerId, kind: "invalid_binding", cardId: requested });
+          waitingCardViolations.push({ id: ownerId, kind: "invalid_binding" });
         }
       });
       for (const pending of newlyWaitingEntries) {
         if (pending.entry.waitingCardId !== undefined) continue; // 显式绑定已在上面按活跃集合精确核验
-        if (activeChoiceCardIds.size === 0) waitingCardViolations.push({ id: pending.id, kind: "no_active" });
+        const owner = finalById.get(pending.id);
+        if (pending.restoreCardId !== undefined) {
+          // 合并前绑定的旧卡：仍活跃才恢复原精确绑定；已过期/撤回/提交则拒绝，不拿别的卡顶替掩盖。
+          if (activeChoiceCardIds.has(pending.restoreCardId)) owner!.waitingCardId = pending.restoreCardId;
+          else waitingCardViolations.push({ id: pending.id, kind: "invalid_binding" });
+          continue;
+        }
+        if (activeChoiceCardIds.size === 0 || latestActiveCardId === undefined) {
+          waitingCardViolations.push({ id: pending.id, kind: "no_active" });
+          continue;
+        }
+        // F3：省略 waitingCardId 时实际落盘绑定最新创建的活跃待确认卡（同时间戳取写入顺序末张）。
+        owner!.waitingCardId = latestActiveCardId;
       }
       if (waitingCardViolations.length > 0) throw waitingCardFailure(waitingCardViolations);
 

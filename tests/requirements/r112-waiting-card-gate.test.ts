@@ -179,7 +179,7 @@ describe("R112 层1：waiting 必须存在活跃待确认卡片（程序硬约�
     }
   });
 
-  it("先发待确认卡再标 waiting 成功：可省略 waitingCardId（任一活跃卡即可）或精准绑定；回显/持久化绑定；同一 upsert 只刷新一次快照", async () => {
+  it("先发待确认卡再标 waiting 成功：显式 waitingCardId 精准绑定；省略则自动绑定最新活跃卡并回显落盘；同一 upsert 只刷新一次快照", async () => {
     const f = await fixture("r112-waiting-pass-");
     const choices = await attachChoices(f);
     try {
@@ -211,12 +211,12 @@ describe("R112 层1：waiting 必须存在活跃待确认卡片（程序硬约�
       // 不触碰 choices 文档。
       expect(storedChoices(f.paseo, "agent-a")).toEqual(choicesBefore);
 
-      // 新增即 waiting、不指定 cardId：当前会话有活跃卡即可；未指定不凭空写绑定。
+      // 新增即 waiting、不指定 cardId：R2 自动绑定当前最新活跃卡（本场景唯一卡 c-1）并实际落盘回显。
       const unbound = await f.callUpsert("agent-a", [{ title: "等待用户真机核验", status: "waiting", changeNote: "等真机" }]);
       expect(unbound.isError).toBeUndefined();
       const r2 = f.paseo.readDoc("agent-a")!.items.find(entry => entry.id === "R2")!;
-      expect(r2).toMatchObject({ status: "waiting" });
-      expect(r2.waitingCardId).toBeUndefined();
+      expect(r2).toMatchObject({ status: "waiting", waitingCardId: cardId });
+      expect(unbound.structuredContent.items.find((entry: any) => entry.id === "R2")).toMatchObject({ waitingCardId: cardId });
     } finally {
       await choices.dispose();
       await f.dispose();
