@@ -2317,25 +2317,41 @@ export class GoalEngine {
   }
 
   /**
-   * r3-2：v0.5.9 旧文档的 v1 指纹静默迁移为当前 v2 语义指纹。只在判定确认属于同一组已提醒事实时调用：
-   * 保留原送达时间/计数/送达回合（旧文档读取归一已绑定 lastTurn.turnId），不新发消息、不推进预算；pending 原样保留。
+   * r3-2/r4：v0.5.9 旧文档的 v1 指纹静默原位迁移为当前 v2 语义指纹。只在判定确认命中同一组事实时调用：
+   * - remindedFingerprint：保留原 remindedAt/原计数/送达回合（旧文档读取归一已绑定 lastTurn.turnId）；
+   * - abandonedFingerprint：仅替换指纹，保留 abandonedAt 与其它字段，不伪造 reminded/pending；
+   * - pending.fingerprint：仅原地替换指纹，保留原 messageId/正文/at/attempts/deadline/turnId 等，不另建消息；
+   * 零额外提醒；各字段由细粒度 legacyMatches 独立决定，未命中的字段绝不改写。
    */
-  private async migrateRequirementWakeFingerprint(agentId: string, fingerprint: string, preservedCount: number): Promise<void> {
+  private async migrateRequirementWakeFingerprint(
+    agentId: string,
+    fingerprint: string,
+    preservedCount: number,
+    legacyMatches: { reminded?: boolean; pending?: boolean; abandoned?: boolean },
+  ): Promise<void> {
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
-      if (!wake || typeof wake.remindedFingerprint !== "string" || wake.remindedFingerprint === fingerprint) return null;
-      const count = Number.isFinite(preservedCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(preservedCount))) : 1;
-      return stripUndefinedDeep({
-        ...fresh,
-        updatedAt: at,
-        requirementWake: {
-          ...wake,
-          remindedFingerprint: fingerprint,
-          remindedAt: wake.remindedAt ?? at,
-          remindedCount: count,
-          remindedTurnId: wake.remindedTurnId !== undefined ? wake.remindedTurnId : (fresh.lastTurn?.turnId ?? null),
-        },
-      });
+      if (!wake) return null;
+      const nextWake: GoalRequirementWake = { ...wake };
+      let changed = false;
+      if (legacyMatches.reminded === true && typeof wake.remindedFingerprint === "string" && wake.remindedFingerprint !== fingerprint) {
+        const count = Number.isFinite(preservedCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(preservedCount))) : 1;
+        nextWake.remindedFingerprint = fingerprint;
+        nextWake.remindedAt = wake.remindedAt ?? at;
+        nextWake.remindedCount = count;
+        nextWake.remindedTurnId = wake.remindedTurnId !== undefined ? wake.remindedTurnId : (fresh.lastTurn?.turnId ?? null);
+        changed = true;
+      }
+      if (legacyMatches.abandoned === true && typeof wake.abandonedFingerprint === "string" && wake.abandonedFingerprint !== fingerprint) {
+        nextWake.abandonedFingerprint = fingerprint;
+        changed = true;
+      }
+      if (legacyMatches.pending === true && wake.pending && typeof wake.pending.fingerprint === "string" && wake.pending.fingerprint !== fingerprint) {
+        nextWake.pending = { ...wake.pending, fingerprint };
+        changed = true;
+      }
+      if (!changed) return null;
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: nextWake });
     });
   }
 
@@ -2725,18 +2741,30 @@ export class GoalEngine {
     } catch (error) {
       this.fail("需求守卫判定", error);
     }
-    // r3-2：命中真实 v0.5.9 v1 旧指纹 → 同一组事实，先静默迁移落盘为 v2 并保留原计数/回合；
+    // r3-2/r4：命中真实 v0.5.9 v1 旧指纹 → 同一组事实，按细粒度命中分别静默原位迁移 reminded / pending / abandoned；
     // 若本轮判定为可提醒（真实新回合），迁移保留的是提醒前计数（nextRemindedCount - 1），投递确认时再 +1。
-    if (guardDecision?.legacyFingerprintMatched === true && guardDecision.fingerprint
+    const legacyReminded = guardDecision?.legacyRemindedFingerprintMatched === true;
+    const legacyPending = guardDecision?.legacyPendingFingerprintMatched === true;
+    const legacyAbandoned = guardDecision?.legacyAbandonedFingerprintMatched === true;
+    if (guardDecision?.fingerprint && (legacyReminded || legacyPending || legacyAbandoned)
       && (guardDecision.action === "remind"
-        || (guardDecision.action === "silent" && (guardDecision.reason === "dedup_same_facts" || guardDecision.reason === "already_pending" || guardDecision.reason === "abandoned_same_facts")))
-      && goal.requirementWake?.remindedFingerprint !== guardDecision.fingerprint) {
-      const preservedCount = guardDecision.action === "remind" ? Math.max(1, guardDecision.nextRemindedCount - 1) : guardDecision.nextRemindedCount;
-      try {
-        await this.migrateRequirementWakeFingerprint(agentId, guardDecision.fingerprint, preservedCount);
-        goal = this.runtimes.get(agentId)?.lastDoc ?? goal;
-      } catch (error) {
-        this.fail("需求守卫旧指纹迁移", error);
+        || (guardDecision.action === "silent" && (guardDecision.reason === "dedup_same_facts" || guardDecision.reason === "already_pending" || guardDecision.reason === "abandoned_same_facts")))) {
+      const wake = goal.requirementWake;
+      const needsMigration = (legacyReminded && wake?.remindedFingerprint !== guardDecision.fingerprint)
+        || (legacyPending && wake?.pending?.fingerprint !== guardDecision.fingerprint)
+        || (legacyAbandoned && wake?.abandonedFingerprint !== guardDecision.fingerprint);
+      if (needsMigration) {
+        const preservedCount = guardDecision.action === "remind" ? Math.max(1, guardDecision.nextRemindedCount - 1) : guardDecision.nextRemindedCount;
+        try {
+          await this.migrateRequirementWakeFingerprint(agentId, guardDecision.fingerprint, preservedCount, {
+            reminded: legacyReminded,
+            pending: legacyPending,
+            abandoned: legacyAbandoned,
+          });
+          goal = this.runtimes.get(agentId)?.lastDoc ?? goal;
+        } catch (error) {
+          this.fail("需求守卫旧指纹迁移", error);
+        }
       }
     }
     if (guardDecision?.action === "silent" && guardDecision.reason === "no_empty" && guardDecision.nextRememberedFingerprint === null

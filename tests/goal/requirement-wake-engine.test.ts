@@ -1196,3 +1196,83 @@ test("r3-2 真实 v0.5.9 旧指纹字节 980148b9fb7e728e（R83/in_progress/rev2
   assert.equal(wake.remindedTurnId, "T2");
   await h.engine.dispose();
 });
+
+test("r4 真实 v0.5.9 旧 abandonedFingerprint 字节 980148b9fb7e728e（无 reminded）：startupScan 0 发送、原位迁移 v2 保留 abandonedAt、不复活提醒", async () => {
+  const OLD_V1_FINGERPRINT = "980148b9fb7e728e";
+  const v2Fingerprint = fingerprintEmptyFacts([{ id: "R83", status: "in_progress", revision: 2 } as any])!;
+  assert.notEqual(v2Fingerprint, OLD_V1_FINGERPRINT);
+  const abandonedAt = BASE - 2000;
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T1", outcome: "completed", at: BASE },
+    requirementWake: { abandonedFingerprint: OLD_V1_FINGERPRINT, abandonedAt },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 2 })] });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "旧 abandoned v1 命中同一组空着事实：不复活、不提醒");
+  const wake = h.goal().requirementWake;
+  assert.equal(wake.abandonedFingerprint, v2Fingerprint, "abandonedFingerprint 原位迁移为 v2");
+  assert.equal(wake.abandonedAt, abandonedAt, "原 abandonedAt 保留");
+  assert.equal(wake.remindedFingerprint, undefined, "不伪造 remindedFingerprint");
+  assert.equal(wake.remindedCount, undefined, "不伪造提醒计数");
+  assert.equal(wake.pending, undefined, "不新建 pending");
+  // 后续真实新回合 T2 仍受 abandoned 封存，不因已迁移而重新提醒。
+  await runAutoMainTurn(h, "T2", { progress: true });
+  assert.equal(h.guardSends().length, 0, "新回合仍静默到事实变化");
+  assert.equal(h.goal().requirementWake?.abandonedFingerprint, v2Fingerprint);
+  assert.equal(h.goal().requirementWake?.remindedFingerprint, undefined);
+  await h.engine.dispose();
+});
+
+test("r4 真实 v0.5.9 旧 pending.fingerprint 字节 980148b9fb7e728e：startupScan 不误判新事实、静默原位迁移 v2 保留 messageId/正文/退避字段，退避到点后仅按原编号原文续传一次", async () => {
+  const OLD_V1_FINGERPRINT = "980148b9fb7e728e";
+  const v2Fingerprint = fingerprintEmptyFacts([{ id: "R83", status: "in_progress", revision: 2 } as any])!;
+  assert.notEqual(v2Fingerprint, OLD_V1_FINGERPRINT);
+  const messageId = `${WAKE_PREFIX}${MAIN}:legacy-r4:1`;
+  const text = `${GUARD_HEAD} 旧版待发提醒正文原文（必须原样保留）`;
+  const pendingAt = BASE;
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T1", outcome: "completed", at: BASE },
+    requirementWake: {
+      pending: { fingerprint: OLD_V1_FINGERPRINT, messageId, text, at: pendingAt, attempts: 1, lastAttemptAt: BASE },
+    },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 2 })] });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "退避中的旧 pending 命中 already_pending：不另建新提醒、不发新消息");
+  const wake = h.goal().requirementWake;
+  assert.equal(wake.pending?.fingerprint, v2Fingerprint, "pending.fingerprint 原位迁移为 v2");
+  assert.equal(wake.pending?.messageId, messageId, "原 messageId 保留");
+  assert.equal(wake.pending?.text, text, "原正文保留");
+  assert.equal(wake.pending?.at, pendingAt, "原 at 保留");
+  assert.equal(wake.pending?.attempts, 1, "原 attempts 保留");
+  assert.equal(wake.pending?.lastAttemptAt, BASE, "原 lastAttemptAt 保留");
+  assert.equal(wake.remindedFingerprint, undefined, "尚未送达不写 remindedFingerprint");
+  // 退避到点：沿用原 messageId/正文续传恰好一次，确认送达后写回 v2 指纹与计数 1。
+  await h.host.clock.advance(5_000, 500);
+  await flush();
+  const sends = h.guardSends();
+  assert.equal(sends.length, 1, "到点后只续传原待发提醒一次，不另建新提醒");
+  assert.equal(sends[0]!.messageId, messageId, "续传沿用旧文档原 messageId");
+  assert.equal(sends[0]!.text, text, "续传沿用旧文档原正文");
+  const delivered = h.goal().requirementWake;
+  assert.equal(delivered.pending, undefined);
+  assert.equal(delivered.remindedFingerprint, v2Fingerprint);
+  assert.equal(delivered.remindedCount, 1);
+  await h.engine.dispose();
+});

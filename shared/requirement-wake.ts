@@ -191,10 +191,14 @@ export interface RequirementWakeDecision {
   /** 仅有空着需求时非空的规范事实指纹（sha256 前 16 位）。 */
   fingerprint: string | null;
   /**
-   * r3-2：上一次持久化的 remindedFingerprint 是 v0.5.9 真实 v1 指纹（id:status:revision），
-   * 命中了当前同一组空着事实的 v1 指纹但不同于 v2 语义指纹；引擎据此静默迁移为新 v2 指纹并保留旧计数/回合。
+   * r3-2/r4：持久化的旧字段（remindedFingerprint / pending.fingerprint / abandonedFingerprint）中至少一项
+   * 命中当前同一组空着事实的 v0.5.9 v1 旧指纹（且不同于当前 v2）；引擎据此静默原位迁移对应字段为 v2。
    */
   legacyFingerprintMatched?: boolean;
+  /** r4：细粒度迁移指示——哪些旧字段各自命中了 v1 旧指纹（可同时多项）。 */
+  legacyRemindedFingerprintMatched?: boolean;
+  legacyPendingFingerprintMatched?: boolean;
+  legacyAbandonedFingerprintMatched?: boolean;
   /** 供适配层持久化的下一次「已提醒指纹」：remind→新指纹；已知事实回到非空着→null；未知/让位/未生效→保持不变。 */
   nextRememberedFingerprint: string | null;
   /**
@@ -474,6 +478,22 @@ export function fingerprintEmptyFactsV1(empty: readonly Pick<RequirementWakeItem
   return sha256Hex(ordered.map(item => `${item.id}:${item.status}:${item.revision}`).join("|")).slice(0, 16);
 }
 
+/**
+ * r4：v0.5.9 v1 旧指纹统一匹配辅助。持久旧值必须非空、当前 v2/v1 指纹均存在、旧值 !== 当前 v2 且 === 当前空着项 v1；
+ * 同时用于 remindedFingerprint、pending.fingerprint、abandonedFingerprint，避免同构字段各自遗漏或规则漂移。
+ */
+export function matchesLegacyWakeFingerprintV1(
+  stored: string | null | undefined,
+  currentV2: string | null | undefined,
+  currentV1: string | null | undefined,
+): boolean {
+  return typeof stored === "string" && stored.length > 0
+    && typeof currentV2 === "string" && currentV2.length > 0
+    && typeof currentV1 === "string" && currentV1.length > 0
+    && stored !== currentV2
+    && stored === currentV1;
+}
+
 function normalizedAgentKey(agentId: string): string {
   return String(agentId ?? "").trim().toLowerCase();
 }
@@ -727,15 +747,21 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     : Number.isFinite(rawPreviousCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(rawPreviousCount))) : 1;
   const currentTurnId = facts.turn?.turnId ?? null;
   const remindedTurnId = facts.previous?.remindedTurnId === undefined ? undefined : (facts.previous.remindedTurnId ?? null);
-  // r3-2：v0.5.9 落盘的是 v1 哈希。previous 命中当前空着项的 v1 旧指纹时仍视为同一组已提醒事实，
-  // nextRememberedFingerprint 输出当前 v2 供引擎静默迁移；不限计数与显式新回合规则照常按同一组执行。
+  // r3-2/r4：v0.5.9 落盘的是 v1 哈希。reminded / pending / abandoned 三个同构字段统一用 matchesLegacyWakeFingerprintV1
+  // 判断是否命中当前空着项的 v1 旧指纹；命中即视为同一组事实并带对应迁移指示，由引擎静默原位迁移为 v2。
   const legacyFingerprint = fingerprintEmptyFactsV1(emptyItems);
-  const legacyFingerprintMatched = previousReminded !== null
-    && previousReminded !== fingerprint
-    && legacyFingerprint !== null
-    && previousReminded === legacyFingerprint;
+  const legacyRemindedMatched = matchesLegacyWakeFingerprintV1(previousReminded, fingerprint, legacyFingerprint);
+  const legacyPendingMatched = matchesLegacyWakeFingerprintV1(pendingFingerprint, fingerprint, legacyFingerprint);
+  const legacyAbandonedMatched = matchesLegacyWakeFingerprintV1(abandonedFingerprint, fingerprint, legacyFingerprint);
+  const legacyFingerprintMatched = legacyRemindedMatched || legacyPendingMatched || legacyAbandonedMatched;
 
-  const base = { verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint, ...(legacyFingerprintMatched ? { legacyFingerprintMatched: true } : {}) };
+  const base = {
+    verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint,
+    ...(legacyFingerprintMatched ? { legacyFingerprintMatched: true } : {}),
+    ...(legacyRemindedMatched ? { legacyRemindedFingerprintMatched: true } : {}),
+    ...(legacyPendingMatched ? { legacyPendingFingerprintMatched: true } : {}),
+    ...(legacyAbandonedMatched ? { legacyAbandonedFingerprintMatched: true } : {}),
+  };
   const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RequirementWakeDecision => ({
     ...base, action: "silent", reason, nextRememberedFingerprint, nextRemindedCount,
   });
@@ -770,11 +796,11 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     return silent("no_empty", null, 0);
   }
   // 5) 已落盘待确认的同一事实：不另起新提醒，由投递层续传原编号。
-  if (pendingFingerprint !== null && pendingFingerprint === fingerprint) {
+  if (pendingFingerprint !== null && (pendingFingerprint === fingerprint || legacyPendingMatched)) {
     return silent("already_pending", previousReminded);
   }
   // 5.5) 同一组事实已因有界重试耗尽/过期被放弃（落盘可诊断事实）：不自动重建提醒，事实变化或离开空着态后才重置。
-  if (abandonedFingerprint !== null && abandonedFingerprint === fingerprint) {
+  if (abandonedFingerprint !== null && (abandonedFingerprint === fingerprint || legacyAbandonedMatched)) {
     return silent("abandoned_same_facts", previousReminded);
   }
   // 6) R92.3：同一组事实已提醒过（含重启后从持久文档恢复）。
@@ -782,8 +808,8 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   //      同一回合重复评估、旧文档缺 remindedTurnId（未迁移时保守视为同回合）、当前 turnId 缺失 → 静默去重；
   //    - 累计已达 3 次 → 静默到事实变化/离开空着态；
   //    - 上次送达后主控又正常结束了新的一轮（turnId 变化）且仍未处理 → 再次提醒，累计 +1。
-  if (previousReminded === fingerprint || legacyFingerprintMatched) {
-    const rememberedFingerprint = legacyFingerprintMatched ? fingerprint : previousReminded;
+  if (previousReminded === fingerprint || legacyRemindedMatched) {
+    const rememberedFingerprint = legacyRemindedMatched ? fingerprint : previousReminded;
     if (previousCount >= REQUIREMENT_WAKE_MAX_REMINDERS) return silent("dedup_same_facts", rememberedFingerprint);
     const explicitNewTurn = remindedTurnId !== undefined && currentTurnId !== null && remindedTurnId !== currentTurnId;
     if (!explicitNewTurn) return silent("dedup_same_facts", rememberedFingerprint);
