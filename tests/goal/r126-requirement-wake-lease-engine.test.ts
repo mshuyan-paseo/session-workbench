@@ -889,6 +889,26 @@ function restartWithLease(
   return { host, h: setup({ host, items }) };
 }
 
+/** R126 r4：真实产出旧专用混合 pending（R84 空着 + R85 waiting），剥回旧格式并按需覆写 attempts/deadline 后随重启夹具返回。 */
+async function legacyDedicatedMixedFixture(turnId: string, pendingOverrides: Record<string, unknown> = {}): Promise<{ items: RequirementItem[]; legacyGoal: any; timeline: any[]; oldPending: any }> {
+  const items = [
+    req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+    req("R84", { title: "空着的 R84", revision: 1 }),
+    req("R85", { title: "待确认失联的 R85", status: "waiting", revision: 1 }),
+  ];
+  const source = setup({ autoDispatchQueue: false, items });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, turnId);
+  const oldPending = source.goal().requirementWake?.pending;
+  assert.ok(oldPending && String(oldPending.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(oldPending.text.includes(GUARD_HEAD) && oldPending.text.includes(WAIT_HEAD));
+  const legacyGoal = asLegacyPendingGoal(source.goal());
+  Object.assign(legacyGoal.requirementWake.pending, pendingOverrides);
+  return { items, legacyGoal, timeline: structuredClone(source.host.timelines.get(MAIN) ?? []), oldPending: structuredClone(oldPending) };
+}
+
 test("R126 r3 旧专用纯空着 pending + 有效租约：重判无 waiting → 清 pending 不落 abandoned 不计已提醒，到期真实恢复空着提醒", async () => {
   const items = [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })];
   const source = setup({ autoDispatchQueue: false, items });
@@ -1209,6 +1229,146 @@ test("R126 r3 必修-1 路径C（到期瞬间仍 main_not_settled）：+61s 租�
   assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
   assert.equal(h.goal().requirementWake?.remindedCount, 1);
   assert.equal(h.host.clock.now(), BASE + 70_000);
+});
+
+// ---------------------------------------------------------------------------
+// R126 r4 最终封箱：过期/超限旧专用 pending 必须完整通过统一门控
+// ---------------------------------------------------------------------------
+
+test("R126 r4 门控①：旧专用混合 pending attempts=6 + 有效租约、重启时主控 running → 不抢发不计数保留 pending+leaseUntil；空闲后正常迁移发出", async () => {
+  const fixture = await legacyDedicatedMixedFixture("t-r4-gate-running", { attempts: 6 });
+  const { host, h } = restartWithLease(fixture.legacyGoal, fixture.timeline, fixture.items, { busyChild: true });
+  h.host.agents.get(MAIN)!.status = "running";
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "主控 running 时超限旧混合 pending 绝不抢发 waiting-only");
+  const held = h.goal();
+  assert.equal(held.requirementWake?.pending?.messageId, fixture.oldPending.messageId, "未 settled 期间保留原 pending");
+  assert.equal(held.requirementWake?.pending?.attempts, 6);
+  assert.equal(held.requirementWake?.pending?.hasEmptySegment, undefined, "保留为待迁移旧格式，不提前原位迁移");
+  assert.equal(held.requirementWake?.remindedFingerprint, undefined, "绝不计数/写已提醒指纹");
+  assert.equal(held.requirementWake?.remindedCount, undefined);
+  assert.equal(held.requirementWake?.abandonedFingerprint, undefined);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "主控未 settled 保留有效 leaseUntil 待事件驱动再评估");
+
+  // 主控回到 idle 后同一旧 pending 仍可按实时重判迁移并正常发出一次 waiting-only（不是丢弃/超限放弃）。
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "空闲后超限旧混合 pending 仍应正常迁移发出一次");
+  assert.equal(guards[0]!.messageId, fixture.oldPending.messageId, "沿用原 pending messageId");
+  assert.ok(guards[0]!.text.includes(WAIT_HEAD) && guards[0]!.text.includes("- R85"));
+  assert.ok(!guards[0]!.text.includes(GUARD_HEAD) && !guards[0]!.text.includes("- R84"));
+  const after = h.goal();
+  assert.equal(after.requirementWake?.pending, undefined);
+  assert.equal(after.requirementWake?.remindedFingerprint, fixture.oldPending.fingerprint);
+  assert.equal(after.requirementWake?.remindedCount, 1);
+});
+
+test("R126 r4 门控②：旧专用混合 pending attempts=6 + 有效租约、目标 obstruction user_stopped → 绝不发送/不计数，直接清 pending", async () => {
+  const fixture = await legacyDedicatedMixedFixture("t-r4-gate-stopped", { attempts: 6 });
+  const { h } = restartWithLease(fixture.legacyGoal, fixture.timeline, fixture.items, { busyChild: true });
+  h.host.metadata(MAIN)[GOAL_METADATA_KEY].obstruction = { reason: "user_stopped", since: BASE };
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "用户已停止：旧混合 pending 即使 attempts=6 且有租约也绝不发送");
+  const after = h.goal();
+  assert.equal(after.requirementWake?.pending, undefined, "按既有非活跃规则清理 pending");
+  assert.equal(after.requirementWake?.remindedFingerprint, undefined);
+  assert.equal(after.requirementWake?.remindedCount, undefined);
+  assert.equal(after.requirementWake?.abandonedFingerprint, undefined, "非活跃清理不落 abandoned");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, null, "非活跃目标清租约");
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(h.guardSends().length, 0, "后续事件也不得复活已停止目标的旧提醒");
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+});
+
+test("R126 r4 门控③：旧专用混合 pending attempts=6 + 有效租约、主控 idle 但已有更新未处理真实用户消息 yield_user → 绝不发送/不计数，让位清理", async () => {
+  const fixture = await legacyDedicatedMixedFixture("t-r4-gate-yield", { attempts: 6 });
+  const newerTimeline = structuredClone(fixture.timeline);
+  newerTimeline.push({
+    turnId: "t-r4-newer-real-user",
+    seqStart: 3,
+    item: { type: "user_message", text: "用户刚刚发来的更新真实消息", messageId: "u-r4-newer-real-user", clientMessageId: "u-r4-newer-real-user", source: "user" },
+  });
+  const { h } = restartWithLease(fixture.legacyGoal, newerTimeline, fixture.items, { busyChild: true });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "yield_user 让位：旧混合 pending 即使 attempts=6 且有租约也绝不发送 waiting-only");
+  const after = h.goal();
+  assert.equal(after.requirementWake?.pending, undefined, "让位真实用户消息：撤回/清理旧 pending");
+  assert.equal(after.requirementWake?.remindedFingerprint, undefined, "不写已提醒指纹");
+  assert.equal(after.requirementWake?.remindedCount, undefined, "不递增 remindedCount");
+  assert.equal(after.requirementWake?.abandonedFingerprint, undefined, "让位不是放弃");
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(h.guardSends().length, 0, "未处理真实用户消息仍在时重复 reconcile 仍不发送");
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+});
+
+test("R126 r4 门控④（deadline 边界）：旧专用混合 pending attempts=1 但已超过 deadline + 有效租约、主控 running → 不抢发不计数保留；空闲后正常迁移发出", async () => {
+  const fixture = await legacyDedicatedMixedFixture("t-r4-gate-deadline", { attempts: 1, lastAttemptAt: BASE, deadline: BASE - 1 });
+  const { h } = restartWithLease(fixture.legacyGoal, fixture.timeline, fixture.items, { busyChild: true });
+  h.host.agents.get(MAIN)!.status = "running";
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "旧 pending 已过 deadline 且主控 running：仍不得抢发");
+  const held = h.goal();
+  assert.equal(held.requirementWake?.pending?.messageId, fixture.oldPending.messageId);
+  assert.equal(held.requirementWake?.pending?.hasEmptySegment, undefined);
+  assert.equal(held.requirementWake?.remindedCount, undefined);
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, BASE + 60_000);
+
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "空闲后已过期旧混合 pending 仍按有效租约实时重判迁移发出一次");
+  assert.equal(guards[0]!.messageId, fixture.oldPending.messageId);
+  assert.ok(guards[0]!.text.includes(WAIT_HEAD) && guards[0]!.text.includes("- R85"));
+  assert.ok(!guards[0]!.text.includes(GUARD_HEAD) && !guards[0]!.text.includes("- R84"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+});
+
+test("R126 r4 门控⑤（纯空着保底）：旧专用纯空着 pending attempts=6 + 有效租约、主控 running → 不发旧全文/不计数/不落 abandoned，安全清理 pending 并保留 leaseUntil 到期真实恢复", async () => {
+  const items = [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })];
+  const source = setup({ autoDispatchQueue: false, items });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, "t-r4-gate-pure-empty");
+  const oldPending = source.goal().requirementWake?.pending;
+  assert.ok(oldPending && String(oldPending.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(oldPending.text.includes(GUARD_HEAD) && oldPending.text.includes("- R84"));
+  const legacyGoal = asLegacyPendingGoal(source.goal());
+  legacyGoal.requirementWake.pending.attempts = 6;
+  const { host, h } = restartWithLease(legacyGoal, structuredClone(source.host.timelines.get(MAIN) ?? []), items, { busyChild: true });
+  h.host.agents.get(MAIN)!.status = "running";
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "running 下旧纯空着绝不发旧全文");
+  const cleared = h.goal();
+  assert.equal(cleared.requirementWake?.pending, undefined, "实时确认无 waiting 的旧纯空着在 running 下可安全清理");
+  assert.equal(cleared.requirementWake?.remindedFingerprint, undefined);
+  assert.equal(cleared.requirementWake?.remindedCount, undefined);
+  assert.equal(cleared.requirementWake?.abandonedFingerprint, undefined, "不落 abandoned 永久静默");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "纯空着清理仍保留有效 leaseUntil 到期重查");
+
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await h_fakeAdvance(host, 61_000);
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "租约到期后必须真实恢复空着提醒，绝不因超限清理而永久漏发");
+  assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
 });
 
 async function h_fakeAdvance(host: R57FakeHost, ms: number): Promise<void> {

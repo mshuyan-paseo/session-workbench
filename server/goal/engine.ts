@@ -2743,16 +2743,33 @@ export class GoalEngine {
     let snap: GoalAgentSnapshot | null | undefined;
     try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { return { kind: "deferred" }; }
     if (!snap) return { kind: "deferred" };
-    const leaseRead = readRequirementWakeLease(snap.metadata, agentId, this.clock.now());
-    if (!leaseRead.active) return { kind: "not_legacy" };
-    const activeLease = leaseRead.lease;
+    // R126 r4：先过目标活跃/停止门控（无论是否过期/超限、无论是否有租约）：非活跃目标绝不发送/计数，只清 pending。
     const goal = parseGoalDoc(snap.metadata, agentId);
-    if (!goal || !goalVisible(goal) || goal.paused === true) return { kind: "deferred" };
+    const stopped = Boolean(goal?.obstruction && STOPPED_REASONS.has(goal.obstruction.reason));
+    if (this.isArchivedSnapshot(snap) || !goal || !goalVisible(goal) || goal.paused === true || stopped) {
+      await this.clearRequirementWakePending(agentId, pending.messageId);
+      rt.requirementWakeLeaseUntil = null;
+      return { kind: "cleared" };
+    }
     const current = goal.requirementWake?.pending;
     if (!current || current.messageId !== pending.messageId) return { kind: "deferred" };
     if (current.hasEmptySegment !== undefined) return { kind: "not_legacy" };
-    // 重判期间先保留有效租约；随后 evaluate 会按真实事实写回（纯 waiting 应为 null，纯空着/混合保留 leaseUntil）。
+    const leaseRead = readRequirementWakeLease(snap.metadata, agentId, this.clock.now());
+    if (!leaseRead.active) return { kind: "not_legacy" };
+    const activeLease = leaseRead.lease;
+    // 重判期间先保留有效租约；随后 evaluate 会按真实事实写回，未 settled/让位等分支再显式保留。
     rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
+    const hostSettled = (snap.status === "idle" || snap.status === "closed") && snap.nextTurnPending !== true;
+    // R126 r4：主控已 idle/closed 才检查新用户消息；与既有新 pending 的 yield_user 语义一致——撤回排队旧提醒并清 pending，绝不发送/计数。
+    if (hostSettled) {
+      let unprocessedUser = true;
+      try { unprocessedUser = await this.hasUnprocessedUserMessage(agentId, goal.lastTurn?.turnId); } catch { unprocessedUser = true; }
+      if (unprocessedUser) {
+        try { await this.withdrawQueuedPluginMessages(agentId); } catch (error) { this.fail("旧格式 pending 让位用户消息", error); }
+        await this.clearRequirementWakePending(agentId, pending.messageId);
+        return { kind: "cleared" };
+      }
+    }
     let evaluation: RequirementWakeEvaluation | null = null;
     try {
       evaluation = await this.evaluateRequirementGuard(agentId, rt, goal, snap, rt.guardOpportunity);
@@ -2760,14 +2777,46 @@ export class GoalEngine {
       this.fail("旧格式 pending 重判迁移", error);
     }
     const decision = evaluation?.decision ?? null;
-    if (!decision || (decision.action === "silent" && decision.reason === "observation_incomplete")) {
-      rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
-      return { kind: "deferred" };
-    }
-    const waitingOnly = decision.waitingWithoutCardIds.length > 0
+    const waitingOnly = decision && decision.waitingWithoutCardIds.length > 0
       && typeof decision.waitingOnlyText === "string" && decision.waitingOnlyText.length > 0
       ? decision.waitingOnlyText
       : undefined;
+    const outcomeUnknown = !decision || decision.hasDispatchableWork === null
+      || (decision.action === "silent" && decision.reason === "observation_incomplete");
+    if (!hostSettled) {
+      // R126 r4 主控未 settled 门控（running/initializing/nextTurnPending 等）：绝不抢发/计数；未知与任何 waiting 事实保留 pending+leaseUntil。
+      if (outcomeUnknown || waitingOnly !== undefined) {
+        rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
+        return { kind: "deferred" };
+      }
+      // 已知无 waiting 段（实时纯空着被抑制或已无空着）：即使主控未 settled/超限/过期，也安全清旧 pending，不落 abandoned/不计数/不发送。
+      await this.clearRequirementWakePending(agentId, pending.messageId);
+      if (decision!.hasDispatchableWork === true) rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
+      return { kind: "cleared" };
+    }
+    if (!decision) {
+      rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
+      return { kind: "deferred" };
+    }
+    if (decision.action === "inactive") {
+      if (decision.reason === "goal_inactive") {
+        rt.requirementWakeLeaseUntil = null;
+        await this.clearRequirementWakePending(agentId, pending.messageId);
+        return { kind: "cleared" };
+      }
+      // main_not_settled / turn_not_normal：不发送，保留原 pending 与有效租约待后续正常回合/事件再评估。
+      rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
+      return { kind: "deferred" };
+    }
+    if (decision.action === "yield_user") {
+      try { await this.withdrawQueuedPluginMessages(agentId); } catch (error) { this.fail("旧格式 pending 让位用户消息", error); }
+      await this.clearRequirementWakePending(agentId, pending.messageId);
+      return { kind: "cleared" };
+    }
+    if (decision.action === "silent" && decision.reason === "observation_incomplete") {
+      rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
+      return { kind: "deferred" };
+    }
     if (waitingOnly !== undefined) {
       let updated: GoalRequirementWakePending | null = null;
       await this.patchGoal(agentId, (fresh, at) => {
@@ -3128,12 +3177,8 @@ export class GoalEngine {
     if (!pending || !isRequirementWakeMessageId(pending.messageId)) return false;
     const now = this.clock.now();
     const deadline = this.requirementWakeDeadlineOf(pending);
-    if ((pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= deadline) {
-      // R126 r3：旧格式 pending（缺 hasEmptySegment）即使已到重试上限/截止，也先交给统一投递入口按租约实时重判迁移；
-      // 有效租约下仍有 waiting → 结构化为 waiting-only 立即发；纯空着/无 waiting → 清理不落 abandoned；重判失败 → 暂缓。
-      if (pending.hasEmptySegment === undefined) {
-        return await this.attemptRequirementWakeDelivery(agentId, rt, pending, true, true);
-      }
+    const expired = (pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= deadline;
+    if (expired && pending.hasEmptySegment !== undefined) {
       // R126：纯空着 pending 在有效租约下属于让位而非投递失败——即使已到重试上限/截止，也只清 pending 不落 abandoned，
       // 否则租约过期后会因同指纹 abandoned 永久静默（故障方向必须恢复提醒）。
       const leaseHere = currentSnap ? readRequirementWakeLease(currentSnap.metadata, agentId, now) : null;
@@ -3145,9 +3190,10 @@ export class GoalEngine {
       await this.abandonRequirementWakePending(agentId, pending);
       return false;
     }
-    // 未到本次退避时刻：仍允许只读提前确认（guard 回合结束的新事件可立即收敛 delivered）；absent/unknown 不消耗尝试也不提前重发。
+    // R126 r4：旧格式 pending 即使已过期/超限也不得在此旁路 paused/stopped/不可见、未 settled、未处理用户消息门控；
+    // 与正常路径共用下面的统一 gate 后再进入 attempt（helper 内按有效租约重判迁移/安全清理）。未到退避时刻仍允许只读提前确认。
     let due = true;
-    if ((pending.attempts ?? 0) > 0) {
+    if (!expired && (pending.attempts ?? 0) > 0) {
       const base = Math.min(pending.lastAttemptAt ?? pending.at, now);
       const delay = GOAL_REQUIREMENT_WAKE_BACKOFF_MS[Math.min((pending.attempts ?? 1) - 1, GOAL_REQUIREMENT_WAKE_BACKOFF_MS.length - 1)]!;
       due = now >= Math.min(base + delay, deadline);
@@ -3164,7 +3210,18 @@ export class GoalEngine {
       return false;
     }
     if (fresh.requirementWake?.pending?.messageId !== pending.messageId) return false;
-    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) return false;
+    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) {
+      // R126 r4 主控未 settled：结构化旧 pending 保持既有直接等待；旧格式在有效租约下交 helper 分类——waiting 保留 pending+leaseUntil，
+      // 实时确认无 waiting 的纯空着可安全清理且仍保留 leaseUntil 到期重查。
+      const leaseHere = readRequirementWakeLease(snap.metadata, agentId, now);
+      if (leaseHere.active) {
+        rt.requirementWakeLeaseUntil = leaseHere.lease.leaseUntil;
+        if (pending.hasEmptySegment === undefined) {
+          return await this.attemptRequirementWakeDelivery(agentId, rt, pending, true, true);
+        }
+      }
+      return false;
+    }
     if (await this.hasUnprocessedUserMessage(agentId, fresh.lastTurn?.turnId)) {
       await this.withdrawQueuedPluginMessages(agentId);
       await this.clearRequirementWakePending(agentId, pending.messageId);
