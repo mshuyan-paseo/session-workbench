@@ -115,15 +115,39 @@ const qaAnswersDocBaseSchema = z.object({
   }
 });
 /**
- * R122 r3 / R-01：对外仍是同一个 `qaAnswersDocSchema`，但在 Zod 对象解析之前先扫描原始 items
- * 自有键（含 JSON.parse 得到的自有 "__proto__"）。z.record 会剥离该键，必须预先拒绝，绝不静默清洗。
+ * R122 r4 / M3-01：单一入口归一化为纯 JSON 数据。
+ * JSON.stringify 在同一次受控调用内触发全部 getter/toJSON/Proxy get/enumerable ownKeys；任何异常
+ * （getter/Proxy 抛错、循环引用、BigInt、不可序列化值）与顶层 undefined/function/symbol 均返回失败。
+ * JSON.parse 的产物只含普通对象/数组/字符串/数字/布尔/null，getter/Proxy/Symbol/原型链在结构上消失；
+ * 自有 `"__proto__"` 键会被保留为普通自有数据键，继续交给 R-01 原始自有键扫描拒绝。
+ */
+export type QaRawJsonNormalization = { ok: true; value: unknown } | { ok: false };
+export function normalizeQaRawJson(raw: unknown): QaRawJsonNormalization {
+  try {
+    const serialized = JSON.stringify(raw);
+    if (typeof serialized !== "string") return { ok: false };
+    return { ok: true, value: JSON.parse(serialized) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * R122 r3 / R-01 + r4 / M3-01：对外仍是同一个 `qaAnswersDocSchema`。
+ * 先归一化为纯 JSON 数据，再对纯数据的 items 做自有键扫描（含 JSON.parse 得到的自有 "__proto__"），
+ * 最后才交基础 schema。任何畸形 JS 对象都在 preprocess 内转为 Zod issue，safeParse 不抛异常。
  */
 export const qaAnswersDocSchema = z.preprocess((raw, ctx) => {
-  if (!qaRawItemsHaveOnlyValidKeys(raw)) {
+  const normalized = normalizeQaRawJson(raw);
+  if (!normalized.ok) {
+    ctx.addIssue({ code: "custom", path: [], message: "原始问答文档无法归一化为纯 JSON 数据（畸形对象/getter/Proxy/循环引用/BigInt）" });
+    return z.NEVER;
+  }
+  if (!qaRawItemsHaveOnlyValidKeys(normalized.value)) {
     ctx.addIssue({ code: "custom", path: ["items"], message: "items 含非法自有键（仅允许 qa-N）" });
     return z.NEVER;
   }
-  return raw;
+  return normalized.value;
 }, qaAnswersDocBaseSchema);
 export type QaAnswersDoc = z.output<typeof qaAnswersDocSchema>;
 
@@ -185,13 +209,24 @@ export function qaRawItemsHaveOnlyValidKeys(raw: unknown): boolean {
 }
 
 /**
- * 唯一权威原始文档解析入口：先做原始自有键 fail-closed 扫描，再交 Zod 完整不变量校验与归属核验。
- * 客户端 summary/list 与服务端 readDocLocked 共用本函数，损坏/非法键/错属同一出口返回 null。
+ * 唯一权威原始文档解析入口（R122 r4 / M3-01 类级边界）：
+ * ① 最前面 try/catch 归一化为纯 JSON 数据；任何异常直接 null；
+ * ② R-01 原始自有键扫描与 Zod 只作用归一化后的纯数据；
+ * ③ safeParse 外再包 try/catch 纵深防护；④ 归属核验。
+ * 客户端 summary/list 与服务端 readDocLocked 共用本函数，损坏/畸形/非法键/错属同一出口返回 null，
+ * 归一化结果仅用于校验与只读投影，绝不写回原始 metadata。
  */
 export function parseQaAnswersDocStrict(raw: unknown, expectedAgentId?: string): QaAnswersDoc | null {
   if (raw === undefined || raw === null) return null;
-  if (!qaRawItemsHaveOnlyValidKeys(raw)) return null;
-  const parsed = qaAnswersDocSchema.safeParse(raw);
+  const normalized = normalizeQaRawJson(raw);
+  if (!normalized.ok) return null;
+  if (!qaRawItemsHaveOnlyValidKeys(normalized.value)) return null;
+  let parsed: ReturnType<typeof qaAnswersDocSchema.safeParse>;
+  try {
+    parsed = qaAnswersDocSchema.safeParse(normalized.value);
+  } catch {
+    return null;
+  }
   if (!parsed.success) return null;
   if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
   return parsed.data;
