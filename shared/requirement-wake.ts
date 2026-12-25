@@ -280,6 +280,17 @@ export interface RequirementWakeDecision {
   nextRemindedCount: number;
   /** 仅 action==="remind" 时存在的提醒正文。 */
   text?: string;
+  /**
+   * R126 r2：`text` 的结构化段组成（由判定/渲染过程显式产生，绝不从自然语言正文做子串猜测）。
+   * 仅 action==="remind" 的载荷可能有段；空着段与 waiting 段可同时为 true。
+   */
+  textHasEmptySegment: boolean;
+  textHasWaitingSegment: boolean;
+  /**
+   * R126 r2：同一组事实独立渲染的 waiting-only 提醒正文（不依赖 `text`，禁止从拼好的正文反拆）。
+   * 仅当 waitingWithoutCardIds 非空且本次判定会产出提醒正文时存在；即使需求标题含空着抬头/未归属字面量也逐字节保留。
+   */
+  waitingOnlyText?: string;
 }
 
 const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -987,7 +998,7 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     ...(legacyPendingMatched ? { legacyPendingFingerprintMatched: true } : {}),
     ...(legacyAbandonedMatched ? { legacyAbandonedFingerprintMatched: true } : {}),
   };
-  type RawRequirementWakeDecision = Omit<RequirementWakeDecision, "hasDispatchableWork" | "emptyWakeEligible">;
+  type RawRequirementWakeDecision = Omit<RequirementWakeDecision, "hasDispatchableWork" | "emptyWakeEligible" | "textHasEmptySegment" | "textHasWaitingSegment" | "waitingOnlyText">;
   const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RawRequirementWakeDecision => ({
     ...base, action: "silent", reason, nextRememberedFingerprint, nextRemindedCount,
   });
@@ -1051,9 +1062,21 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const hasDispatchableWork = coverageComplete ? emptyIds.length > 0 : null;
   // R126：忽略 CHO 抑制时是否本会发空着提醒（原始判定为准，供 CHO 尊重回合/用户/去重门槛）。
   const emptyWakeEligible = rawDecision.action === "remind" && rawDecision.reason === "empty_requirements";
+  // R126 r2：在判定阶段显式记录正文由哪些结构化段组成，并单独渲染 waiting-only（供租约让位时直接换载荷）。
+  const rawWaitingOnlyText = rawDecision.action === "remind" && waitingWithoutCardIds.length > 0
+    ? renderRequirementWakeReminder({ ...rawDecision, emptyRequirementsSuppressed: true })
+    : undefined;
   // R126：有效租约只让位空着段；无租约或本来不归空着提醒负责时逐字节保持原决定。
   if (facts.suppressEmptyRequirements !== true || !emptyWakeEligible || rawDecision.action !== "remind") {
-    return { ...rawDecision, hasDispatchableWork, emptyWakeEligible };
+    const rawRemind = rawDecision.action === "remind";
+    return {
+      ...rawDecision,
+      hasDispatchableWork,
+      emptyWakeEligible,
+      textHasEmptySegment: rawRemind && emptyIds.length > 0,
+      textHasWaitingSegment: rawRemind && waitingWithoutCardIds.length > 0,
+      ...(rawWaitingOnlyText !== undefined ? { waitingOnlyText: rawWaitingOnlyText } : {}),
+    };
   }
   if (waitingWithoutCardIds.length > 0) {
     // 空着 + waiting_without_card 同组：沿用原合并指纹/去重/计数，正文只渲染 waiting 段（空着段让位）。
@@ -1063,7 +1086,15 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
       emptyRequirementsSuppressed: true,
     };
     mixedDecision.text = renderRequirementWakeReminder(mixedDecision);
-    return { ...mixedDecision, hasDispatchableWork, emptyWakeEligible, emptyRequirementsSuppressed: true };
+    return {
+      ...mixedDecision,
+      hasDispatchableWork,
+      emptyWakeEligible,
+      emptyRequirementsSuppressed: true,
+      textHasEmptySegment: false,
+      textHasWaitingSegment: true,
+      ...(rawWaitingOnlyText !== undefined ? { waitingOnlyText: rawWaitingOnlyText } : {}),
+    };
   }
   // 只有空着项：静默让位，不写 pending、不增加计数、不冒充送达；保持已持久化指纹/计数不变。
   return {
@@ -1075,6 +1106,8 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     hasDispatchableWork,
     emptyWakeEligible,
     emptyRequirementsSuppressed: true,
+    textHasEmptySegment: false,
+    textHasWaitingSegment: false,
   };
 }
 
@@ -1127,35 +1160,158 @@ export function buildRequirementWakeProjection(input: BuildRequirementWakeProjec
   };
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+class StrictJsonShapeRejection extends Error {}
+
+function rejectStrictJson(): never {
+  throw new StrictJsonShapeRejection("strict JSON shape rejected");
 }
 
-/** 严格解析本插件自己发布的投影（供去重比较；任何畸形/版本不符返回 null，调用方重写）。 */
+/**
+ * R126 r2：唯一严格纯对象入口的图校验（在 JSON.stringify 之前执行）：
+ * - 只允许 null/boolean/string/有限 number/纯数组/原型为 Object.prototype 或 null 的纯对象；
+ * - 拒绝 Date/Map/Set/RegExp/类实例/自定义原型、任意自有 getter/accessor（含非枚举）、Symbol 键、
+ *   非枚举自有属性、稀疏/带额外属性数组、函数/undefined/BigInt/非有限数；
+ * - 所有反射/原型/描述符读取均在调用方 try/catch 内，抛错 Proxy 一律拒绝；
+ * - 用 stack 检出循环引用（共享引用不算循环，允许 JSON 复制）。
+ */
+function assertStrictJsonGraph(value: unknown, stack: Set<object>): void {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) rejectStrictJson();
+    return;
+  }
+  if (typeof value !== "object") rejectStrictJson(); // undefined / bigint / function / symbol
+  const obj = value as object;
+  if (stack.has(obj)) rejectStrictJson();
+  const proto = Object.getPrototypeOf(obj);
+  if (Array.isArray(obj)) {
+    if (proto !== Array.prototype) rejectStrictJson();
+    stack.add(obj);
+    const keys = Reflect.ownKeys(obj);
+    let length = -1;
+    for (const key of keys) {
+      if (typeof key !== "string") rejectStrictJson();
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (!desc || !("value" in desc)) rejectStrictJson();
+      if (key === "length") {
+        if (typeof desc.value !== "number" || !Number.isSafeInteger(desc.value) || desc.value < 0) rejectStrictJson();
+        length = desc.value;
+        continue;
+      }
+      if (!/^(0|[1-9]\d*)$/.test(key)) rejectStrictJson();
+      const index = Number(key);
+      if (!Number.isSafeInteger(index) || index < 0 || desc.enumerable !== true) rejectStrictJson();
+      assertStrictJsonGraph(desc.value, stack);
+    }
+    if (length < 0) rejectStrictJson();
+    for (let index = 0; index < length; index += 1) {
+      const desc = Object.getOwnPropertyDescriptor(obj, String(index));
+      if (!desc || !("value" in desc)) rejectStrictJson(); // 稀疏空洞/缺失索引
+    }
+    stack.delete(obj);
+    return;
+  }
+  if (proto !== Object.prototype && proto !== null) rejectStrictJson();
+  stack.add(obj);
+  for (const key of Reflect.ownKeys(obj)) {
+    if (typeof key !== "string") rejectStrictJson();
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc || !("value" in desc)) rejectStrictJson(); // 任意自有 getter/setter/accessor
+    if (desc.enumerable !== true) rejectStrictJson(); // 非 JSON 语义隐藏属性
+    assertStrictJsonGraph(desc.value, stack);
+  }
+  stack.delete(obj);
+}
+
+/**
+ * R126 r2：唯一严格纯对象校验 + JSON 归一化入口（零 I/O、零时钟、绝不抛错）。
+ * 先做原型/accessor/键/值图校验，再 JSON.stringify + JSON.parse 得到脱离恶意原型/getter/Proxy 的纯 JSON 对象。
+ * 任一异常或非法形状返回 null。
+ */
+export function normalizeStrictPlainJsonObject(raw: unknown): Record<string, unknown> | null {
+  try {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    assertStrictJsonGraph(raw, new Set<object>());
+    const serialized = JSON.stringify(raw);
+    if (typeof serialized !== "string") return null;
+    const normalized: unknown = JSON.parse(serialized);
+    if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) return null;
+    if (Object.getPrototypeOf(normalized) !== Object.prototype) return null;
+    return normalized as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/** 严格白名单：归一化后的对象必须恰为 allowed 字段（不缺不 extra），杜绝自有 __proto__/隐藏字段夹带。 */
+function hasExactlyAllowedKeys(record: Record<string, unknown>, allowed: readonly string[]): boolean {
+  try {
+    const keys = Reflect.ownKeys(record);
+    if (keys.length !== allowed.length) return false;
+    const allowedSet = new Set<string>(allowed);
+    for (const key of keys) {
+      if (typeof key !== "string" || !allowedSet.has(key)) return false;
+    }
+    return allowed.every(key => Object.prototype.hasOwnProperty.call(record, key));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * R126 r2：安全读取容器自有数据属性（Engine 读取 metadata 顶层键的唯一入口）。
+ * getter/accessor 视为缺失；Proxy/任何异常吞掉返回 undefined；绝不因恶意 metadata 抛出。
+ */
+export function readSafeOwnDataProperty(container: unknown, key: string): unknown {
+  try {
+    if (container === null || typeof container !== "object") return undefined;
+    // 容器本身也只接受纯对象（Object.prototype 或 null 原型）；Date/Map/类实例/数组等恶意 metadata 一律按缺失处理。
+    const proto = Object.getPrototypeOf(container);
+    if (proto !== Object.prototype && proto !== null) return undefined;
+    const desc = Object.getOwnPropertyDescriptor(container, key);
+    if (!desc || !("value" in desc)) return undefined;
+    return desc.value;
+  } catch {
+    return undefined;
+  }
+}
+
+const PROJECTION_FIELDS = [
+  "schema", "instanceId", "seq", "publishedAt", "validUntil", "capabilities",
+  "hasDispatchableWork", "emptyIds", "emptyWakeEligible", "fingerprint",
+] as const;
+const LEASE_FIELDS = [
+  "schema", "producer", "instanceId", "agentId", "capabilities",
+  "heartbeatAt", "ttlMs", "leaseUntil", "seq",
+] as const;
+
+/** 严格解析本插件自己发布的投影（供去重比较；任何畸形/版本不符/非法形状返回 null，调用方重写）。 */
 export function parseRequirementWakeProjection(raw: unknown): RequirementWakeProjection | null {
-  if (!isPlainRecord(raw)) return null;
-  if (raw.schema !== REQUIREMENT_WAKE_PROJECTION_SCHEMA) return null;
-  if (typeof raw.instanceId !== "string" || raw.instanceId.trim().length === 0) return null;
-  if (typeof raw.seq !== "number" || !Number.isSafeInteger(raw.seq) || raw.seq < 1) return null;
-  if (typeof raw.publishedAt !== "number" || !Number.isFinite(raw.publishedAt) || raw.publishedAt < 0) return null;
-  if (typeof raw.validUntil !== "number" || !Number.isFinite(raw.validUntil) || raw.validUntil <= raw.publishedAt) return null;
-  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0 || !raw.capabilities.every(item => typeof item === "string")) return null;
-  if (!raw.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) return null;
-  if (raw.hasDispatchableWork !== null && typeof raw.hasDispatchableWork !== "boolean") return null;
-  if (!Array.isArray(raw.emptyIds) || !raw.emptyIds.every(item => typeof item === "string")) return null;
-  if (typeof raw.emptyWakeEligible !== "boolean") return null;
-  if (raw.fingerprint !== null && typeof raw.fingerprint !== "string") return null;
+  const normalized = normalizeStrictPlainJsonObject(raw);
+  if (!normalized || !hasExactlyAllowedKeys(normalized, PROJECTION_FIELDS)) return null;
+  const value = normalized;
+  if (value.schema !== REQUIREMENT_WAKE_PROJECTION_SCHEMA) return null;
+  if (typeof value.instanceId !== "string" || value.instanceId.trim().length === 0) return null;
+  if (typeof value.seq !== "number" || !Number.isSafeInteger(value.seq) || value.seq < 1) return null;
+  if (typeof value.publishedAt !== "number" || !Number.isFinite(value.publishedAt) || value.publishedAt < 0) return null;
+  if (typeof value.validUntil !== "number" || !Number.isFinite(value.validUntil) || value.validUntil <= value.publishedAt) return null;
+  if (!Array.isArray(value.capabilities) || value.capabilities.length === 0 || !value.capabilities.every(item => typeof item === "string")) return null;
+  if (!value.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) return null;
+  if (value.hasDispatchableWork !== null && typeof value.hasDispatchableWork !== "boolean") return null;
+  if (!Array.isArray(value.emptyIds) || !value.emptyIds.every(item => typeof item === "string")) return null;
+  if (typeof value.emptyWakeEligible !== "boolean") return null;
+  if (value.fingerprint !== null && typeof value.fingerprint !== "string") return null;
   return {
-    schema: raw.schema,
-    instanceId: raw.instanceId,
-    seq: raw.seq,
-    publishedAt: raw.publishedAt,
-    validUntil: raw.validUntil,
-    capabilities: [...raw.capabilities] as string[],
-    hasDispatchableWork: raw.hasDispatchableWork,
-    emptyIds: [...raw.emptyIds] as string[],
-    emptyWakeEligible: raw.emptyWakeEligible,
-    fingerprint: raw.fingerprint,
+    schema: value.schema as string,
+    instanceId: value.instanceId,
+    seq: value.seq,
+    publishedAt: value.publishedAt,
+    validUntil: value.validUntil,
+    capabilities: [...value.capabilities] as string[],
+    hasDispatchableWork: value.hasDispatchableWork as boolean | null,
+    emptyIds: [...value.emptyIds] as string[],
+    emptyWakeEligible: value.emptyWakeEligible,
+    fingerprint: value.fingerprint as string | null,
   };
 }
 
@@ -1208,73 +1364,112 @@ export function readRequirementWakeLease(
   now: number,
 ): RequirementWakeLeaseRead {
   if (typeof now !== "number" || !Number.isFinite(now)) return { active: false, reason: "invalid_now" };
-  if (!isPlainRecord(metadata)) return { active: false, reason: "missing" };
-  const raw = metadata[REQUIREMENT_WAKE_LEASE_METADATA_KEY];
+  // R126 r2：只经安全自有数据属性描述符读取；恶意 getter/Proxy 绝不抛错，严格归一化后才做白名单校验。
+  const raw = readSafeOwnDataProperty(metadata, REQUIREMENT_WAKE_LEASE_METADATA_KEY);
   if (raw === undefined || raw === null) return { active: false, reason: "missing" };
-  if (!isPlainRecord(raw)) return { active: false, reason: "malformed" };
-  if (raw.schema !== REQUIREMENT_WAKE_LEASE_SCHEMA) return { active: false, reason: "schema" };
-  if (!nonEmptyLeaseString(raw.producer, 200)) return { active: false, reason: "producer" };
-  if (!nonEmptyLeaseString(raw.instanceId, 240)) return { active: false, reason: "instance_id" };
-  if (!nonEmptyLeaseString(expectedAgentId, 256) || typeof raw.agentId !== "string" || raw.agentId !== expectedAgentId) {
+  const normalized = normalizeStrictPlainJsonObject(raw);
+  if (!normalized || !hasExactlyAllowedKeys(normalized, LEASE_FIELDS)) return { active: false, reason: "malformed" };
+  const value = normalized;
+  if (value.schema !== REQUIREMENT_WAKE_LEASE_SCHEMA) return { active: false, reason: "schema" };
+  if (!nonEmptyLeaseString(value.producer, 200)) return { active: false, reason: "producer" };
+  if (!nonEmptyLeaseString(value.instanceId, 240)) return { active: false, reason: "instance_id" };
+  if (!nonEmptyLeaseString(expectedAgentId, 256) || typeof value.agentId !== "string" || value.agentId !== expectedAgentId) {
     return { active: false, reason: "agent_id" };
   }
-  if (!Array.isArray(raw.capabilities) || raw.capabilities.length > 64
-    || !raw.capabilities.every(item => typeof item === "string" && item.length <= 160)
-    || !raw.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) {
+  if (!Array.isArray(value.capabilities) || value.capabilities.length > 64
+    || !value.capabilities.every(item => typeof item === "string" && item.length <= 160)
+    || !value.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) {
     return { active: false, reason: "capabilities" };
   }
-  if (typeof raw.heartbeatAt !== "number" || !Number.isFinite(raw.heartbeatAt) || raw.heartbeatAt < 0) {
+  if (typeof value.heartbeatAt !== "number" || !Number.isFinite(value.heartbeatAt) || value.heartbeatAt < 0) {
     return { active: false, reason: "heartbeat_at" };
   }
-  if (typeof raw.ttlMs !== "number" || !Number.isInteger(raw.ttlMs) || raw.ttlMs <= 0 || raw.ttlMs > REQUIREMENT_WAKE_LEASE_MAX_TTL_MS) {
+  if (typeof value.ttlMs !== "number" || !Number.isInteger(value.ttlMs) || value.ttlMs <= 0 || value.ttlMs > REQUIREMENT_WAKE_LEASE_MAX_TTL_MS) {
     return { active: false, reason: "ttl_ms" };
   }
-  if (typeof raw.leaseUntil !== "number" || !Number.isFinite(raw.leaseUntil) || raw.leaseUntil <= 0) {
+  if (typeof value.leaseUntil !== "number" || !Number.isFinite(value.leaseUntil) || value.leaseUntil <= 0) {
     return { active: false, reason: "lease_until" };
   }
-  if (typeof raw.seq !== "number" || !Number.isSafeInteger(raw.seq) || raw.seq < 0) {
+  if (typeof value.seq !== "number" || !Number.isSafeInteger(value.seq) || value.seq < 0) {
     return { active: false, reason: "seq" };
   }
-  if (raw.leaseUntil <= raw.heartbeatAt) return { active: false, reason: "lease_until" };
+  const heartbeatAt = value.heartbeatAt;
+  const ttlMs = value.ttlMs;
+  const leaseUntil = value.leaseUntil;
+  if (leaseUntil <= heartbeatAt) return { active: false, reason: "lease_until" };
   // leaseUntil 只能落在 heartbeatAt 起算的 ttlMs 窗内（防伪造超长未来租约）。
-  if (raw.leaseUntil > raw.heartbeatAt + raw.ttlMs) return { active: false, reason: "lease_until" };
+  if (leaseUntil > heartbeatAt + ttlMs) return { active: false, reason: "lease_until" };
   // 心跳异常未来（超出集中允许偏差）→ 视为无效，恢复提醒而不是长期静默。
-  if (raw.heartbeatAt > now + REQUIREMENT_WAKE_LEASE_MAX_FUTURE_SKEW_MS) return { active: false, reason: "future" };
+  if (heartbeatAt > now + REQUIREMENT_WAKE_LEASE_MAX_FUTURE_SKEW_MS) return { active: false, reason: "future" };
   // 到期（now >= leaseUntil）即失效，到期余量由唯一调度器在 leaseUntil + margin 唤醒复查。
-  if (now >= raw.leaseUntil) return { active: false, reason: "expired" };
+  if (now >= leaseUntil) return { active: false, reason: "expired" };
   return {
     active: true,
     lease: {
-      schema: raw.schema,
-      producer: raw.producer,
-      instanceId: raw.instanceId,
-      agentId: raw.agentId,
-      capabilities: [...raw.capabilities] as string[],
-      heartbeatAt: raw.heartbeatAt,
-      ttlMs: raw.ttlMs,
-      leaseUntil: raw.leaseUntil,
-      seq: raw.seq,
+      schema: value.schema as string,
+      producer: value.producer,
+      instanceId: value.instanceId,
+      agentId: value.agentId,
+      capabilities: [...(value.capabilities as string[])],
+      heartbeatAt,
+      ttlMs,
+      leaseUntil,
+      seq: value.seq,
     },
   };
 }
 
-/** 正文/已持久化 pending 文本是否含空着提醒段（租约有效时发送前复查）。 */
-export function hasRequirementWakeEmptySegment(text: unknown): boolean {
-  return typeof text === "string" && text.includes(REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER);
+/**
+ * R126 r2：结构化待发送/持久化 pending 载荷（绝不从自然语言正文猜段）。
+ * - hasEmptySegment===true 表示载荷含空着提醒段；hasWaitingSegment===true 表示含 R112 waiting 段；
+ * - baseText 存在表示这是附着在普通续跑上的守卫提醒段（text 仅为守卫段原文，baseText 为续跑本体）；
+ * - waitingOnlyText 为独立渲染的 waiting-only 文本（混合载荷在租约让位时直接切换使用）。
+ * 旧版 pending 缺结构化字段（undefined）→ 视为不透明旧载荷，永不因租约被猜测剥离或延迟。
+ */
+export interface RequirementWakeLeasePayloadLike {
+  text: string;
+  hasEmptySegment?: boolean;
+  hasWaitingSegment?: boolean;
+  waitingOnlyText?: string;
+  baseText?: string;
 }
 
+export type RequirementWakeLeasePayloadSelection =
+  | { action: "send"; text: string; suppressedEmpty: boolean; detachPending: boolean }
+  | { action: "suppress"; reason: "empty_only_dedicated" };
+
 /**
- * R126：租约有效但发送前复查发现待发/pending 文本是租约生效前渲染的混合正文时，
- * 只剥离空着段并保留 waiting_without_card 段（逐字节保留该段与收尾）；纯空着返回空串（整条不发送）；
- * 不含空着段（纯 waiting 或旧普通正文）原样返回（幂等）。
+ * R126 r2 唯一结构化载荷 resolver（纯函数、零正文子串匹配）：
+ * - 只有 hasEmptySegment===true 的结构化载荷才可能受租约让位；waiting-only（即使标题含空着抬头/未归属字面量）与旧载荷永不剥、永不延迟；
+ * - 专用纯空着 + 有效租约 → suppress（投递层清 pending，不落 abandoned、不记已提醒，并登记 leaseUntil 重查）；
+ * - 专用混合 + 有效租约 → 直接发送独立 waitingOnlyText（沿用原 messageId/合并指纹/计数）；
+ * - 普通续跑附加段 + 有效租约 → 纯空着只发结构化 baseText（detachPending=true）；混合发 baseText+"\n\n"+waitingOnlyText；普通续跑本体永不饿死。
  */
-export function stripRequirementWakeEmptySegment(text: string): string {
-  if (typeof text !== "string") return "";
-  const emptyIndex = text.indexOf(REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER);
-  if (emptyIndex < 0) return text;
-  const waitingIndex = text.indexOf(REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER, emptyIndex + REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER.length);
-  if (waitingIndex < 0) return "";
-  const unassignedIndex = text.indexOf(REQUIREMENT_WAKE_UNASSIGNED_SEGMENT_MARKER, waitingIndex + REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER.length);
-  const waiting = unassignedIndex >= 0 ? text.slice(waitingIndex, unassignedIndex) : text.slice(waitingIndex);
-  return waiting.trimEnd();
+export function resolveRequirementWakeLeasePayload(
+  payload: RequirementWakeLeasePayloadLike,
+  leaseActive: boolean,
+): RequirementWakeLeasePayloadSelection {
+  const hasEmpty = payload.hasEmptySegment === true;
+  const hasWaiting = payload.hasWaitingSegment === true;
+  const waitingOnly = hasWaiting && typeof payload.waitingOnlyText === "string" && payload.waitingOnlyText.length > 0
+    ? payload.waitingOnlyText
+    : undefined;
+  if (typeof payload.baseText === "string" && payload.baseText.length > 0) {
+    if (leaseActive && hasEmpty) {
+      return {
+        action: "send",
+        text: waitingOnly !== undefined ? `${payload.baseText}\n\n${waitingOnly}` : payload.baseText,
+        suppressedEmpty: true,
+        detachPending: waitingOnly === undefined,
+      };
+    }
+    return { action: "send", text: `${payload.baseText}\n\n${payload.text}`, suppressedEmpty: false, detachPending: false };
+  }
+  if (leaseActive && hasEmpty) {
+    if (waitingOnly !== undefined) {
+      return { action: "send", text: waitingOnly, suppressedEmpty: true, detachPending: false };
+    }
+    return { action: "suppress", reason: "empty_only_dedicated" };
+  }
+  return { action: "send", text: payload.text, suppressedEmpty: false, detachPending: false };
 }

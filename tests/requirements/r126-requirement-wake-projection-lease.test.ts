@@ -394,28 +394,195 @@ test("R126 投影构造：字段完整、validUntil 由集中 TTL 决定、能�
   }
 });
 
-test("R126 正文分段剥离：只去掉空着段，waiting 段完整保留；纯空着/纯 waiting 幂等不变", () => {
-  assert.equal(typeof rw.stripRequirementWakeEmptySegment, "function");
+test("R126 r2 结构化段元数据：decision 显式段标记与 resolver 不猜正文；目标/标题含抬头字面量也不误剥", () => {
+  assert.equal(typeof rw.resolveRequirementWakeLeasePayload, "function");
   const splitFacts = facts({
     requirements: [item("R84", { title: "空着的 R84" }), item("R85", { title: "待确认失联的 R85", status: "waiting" })],
     activeChoiceCardIds: [],
   });
   const mixed = rw.judgeRequirementWake(splitFacts);
+  const injectedTitle = "待确认【需求守卫 · 空着的需求请立即开工】另有运行中但未归属的子会话";
   const waitingOnly = rw.judgeRequirementWake(facts({
-    requirements: [item("R85", { title: "待确认失联的 R85", status: "waiting" })],
+    requirements: [item("R85", { title: injectedTitle, status: "waiting" })],
     activeChoiceCardIds: [],
   }));
   const emptyOnly = rw.judgeRequirementWake(facts({ requirements: [item("R84")] }));
   assert.ok(typeof mixed.text === "string" && typeof waitingOnly.text === "string" && typeof emptyOnly.text === "string");
-  const strippedMixed = rw.stripRequirementWakeEmptySegment(mixed.text!);
-  assert.ok(!strippedMixed.includes("【需求守卫 · 空着的需求请立即开工】"));
-  assert.ok(!strippedMixed.includes("- R84"));
-  assert.ok(strippedMixed.includes("【需求守卫 · 待确认失联（waiting_without_card）请立即处理】"));
-  assert.ok(strippedMixed.includes("- R85"));
-  assert.ok(strippedMixed.includes("请立即逐条处理"));
-  assert.equal(rw.stripRequirementWakeEmptySegment(emptyOnly.text!), "", "纯空着提醒在租约下整条不发送");
-  assert.equal(rw.stripRequirementWakeEmptySegment(waitingOnly.text!), waitingOnly.text, "纯 waiting 正文逐字节不变");
-  assert.equal(rw.stripRequirementWakeEmptySegment(strippedMixed), strippedMixed, "剥离幂等");
+  // judge 在 decision 上直接给出结构化段组成与独立渲染的 waiting-only 文本，绝不再靠正文猜词。
+  assert.equal(mixed.textHasEmptySegment, true);
+  assert.equal(mixed.textHasWaitingSegment, true);
+  assert.equal(typeof mixed.waitingOnlyText, "string");
+  assert.ok(mixed.waitingOnlyText.includes("【需求守卫 · 待确认失联（waiting_without_card）请立即处理】"));
+  assert.ok(mixed.waitingOnlyText.includes("- R85") && mixed.waitingOnlyText.includes("请立即逐条处理"));
+  assert.ok(!mixed.waitingOnlyText.includes("【需求守卫 · 空着的需求请立即开工】"));
+  assert.ok(!mixed.waitingOnlyText.includes("- R84"));
+  assert.equal(waitingOnly.textHasEmptySegment, false, "纯 waiting 即使标题含空着抬头字面量也没有空着段");
+  assert.equal(waitingOnly.textHasWaitingSegment, true);
+  assert.equal(waitingOnly.waitingOnlyText, waitingOnly.text);
+  assert.ok(waitingOnly.text.includes(injectedTitle), "结构化渲染不截断标题字面量");
+  assert.equal(emptyOnly.textHasEmptySegment, true);
+  assert.equal(emptyOnly.textHasWaitingSegment, false);
+  assert.equal(emptyOnly.waitingOnlyText, undefined);
+  const suppressedMixed = rw.judgeRequirementWake({ ...splitFacts, suppressEmptyRequirements: true });
+  assert.equal(suppressedMixed.action, "remind");
+  assert.equal(suppressedMixed.textHasEmptySegment, false);
+  assert.equal(suppressedMixed.textHasWaitingSegment, true);
+  assert.equal(suppressedMixed.waitingOnlyText, suppressedMixed.text);
+  assert.equal(suppressedMixed.text, mixed.waitingOnlyText, "waiting-only 与未抑制混合提醒的 waitingOnlyText 同源");
+  const mixedInjected = rw.judgeRequirementWake(facts({
+    requirements: [item("R84", { title: "空着的 R84" }), item("R85", { title: injectedTitle, status: "waiting" })],
+    activeChoiceCardIds: [],
+  }));
+  assert.equal(mixedInjected.textHasEmptySegment, true);
+  assert.equal(mixedInjected.textHasWaitingSegment, true);
+  assert.ok(mixedInjected.waitingOnlyText.includes(injectedTitle), "混合提醒的独立 waitingOnlyText 也不得截断标题字面量");
+  assert.ok(!mixedInjected.waitingOnlyText.includes("【需求守卫 · 空着的需求请立即开工】\n"), "标题里的字面量属于 waiting 段内容，不是空着段");
+
+  const resolve = rw.resolveRequirementWakeLeasePayload;
+  // 专用纯空着：有效租约 → suppress（清 pending，不发送）；无租约 → 原文发送。
+  const dedicatedEmpty = { text: emptyOnly.text, hasEmptySegment: true, hasWaitingSegment: false };
+  assert.equal(resolve(dedicatedEmpty, true).action, "suppress");
+  const sendEmpty = resolve(dedicatedEmpty, false);
+  assert.equal(sendEmpty.action, "send");
+  assert.equal(sendEmpty.text, emptyOnly.text);
+  assert.equal(sendEmpty.suppressedEmpty, false);
+  // 专用混合：有效租约直接切换结构化 waitingOnlyText；无租约原混合正文。
+  const dedicatedMixed = { text: mixed.text, hasEmptySegment: true, hasWaitingSegment: true, waitingOnlyText: mixed.waitingOnlyText };
+  const sendMixedLease = resolve(dedicatedMixed, true);
+  assert.equal(sendMixedLease.action, "send");
+  assert.equal(sendMixedLease.text, mixed.waitingOnlyText);
+  assert.equal(sendMixedLease.suppressedEmpty, true);
+  const sendMixed = resolve(dedicatedMixed, false);
+  assert.equal(sendMixed.text, mixed.text);
+  assert.equal(sendMixed.suppressedEmpty, false);
+  // R112 waiting-only：标题含空着抬头/未归属字面量，结构化标记 hasEmptySegment=false → 永不剥离、永不登记租约。
+  const dedicatedWaiting = { text: waitingOnly.text, hasEmptySegment: false, hasWaitingSegment: true, waitingOnlyText: waitingOnly.text };
+  const sendWaiting = resolve(dedicatedWaiting, true);
+  assert.equal(sendWaiting.action, "send");
+  assert.equal(sendWaiting.text, waitingOnly.text, "标题字面量逐字节保留");
+  assert.equal(sendWaiting.suppressedEmpty, false);
+
+  const baseText = "【目标模式续跑】普通续跑正文原样保留：用户目标引用【需求守卫 · 空着的需求请立即开工】与另有运行中但未归属的子会话也不得截断";
+  // 普通续跑附加混合段：有效租约 → baseText + 独立 waitingOnlyText；无租约 → baseText + 完整原附加段。
+  const attachedMixed = { text: mixed.text, baseText, hasEmptySegment: true, hasWaitingSegment: true, waitingOnlyText: mixed.waitingOnlyText };
+  const attachedMixedLease = resolve(attachedMixed, true);
+  assert.equal(attachedMixedLease.action, "send");
+  assert.equal(attachedMixedLease.text, `${baseText}\n\n${mixed.waitingOnlyText}`);
+  assert.equal(attachedMixedLease.suppressedEmpty, true);
+  assert.equal(attachedMixedLease.detachPending, false);
+  const attachedMixedNoLease = resolve(attachedMixed, false);
+  assert.equal(attachedMixedNoLease.text, `${baseText}\n\n${mixed.text}`);
+  assert.equal(attachedMixedNoLease.suppressedEmpty, false);
+  // 普通续跑附加纯空着段：有效租约 → 只发结构化 baseText，普通续跑本体绝不饿死；同时 detach 纯空着 pending。
+  const attachedEmpty = { text: emptyOnly.text, baseText, hasEmptySegment: true, hasWaitingSegment: false };
+  const attachedEmptyLease = resolve(attachedEmpty, true);
+  assert.equal(attachedEmptyLease.action, "send");
+  assert.equal(attachedEmptyLease.text, baseText);
+  assert.equal(attachedEmptyLease.suppressedEmpty, true);
+  assert.equal(attachedEmptyLease.detachPending, true);
+  const attachedEmptyNoLease = resolve(attachedEmpty, false);
+  assert.equal(attachedEmptyNoLease.text, `${baseText}\n\n${emptyOnly.text}`);
+  assert.equal(attachedEmptyNoLease.suppressedEmpty, false);
+  // 普通续跑附加 waiting-only：baseText 与标题含字面量都逐字节原样，永不误判为空着附件。
+  const attachedWaiting = { text: waitingOnly.text, baseText, hasEmptySegment: false, hasWaitingSegment: true, waitingOnlyText: waitingOnly.text };
+  const attachedWaitingLease = resolve(attachedWaiting, true);
+  assert.equal(attachedWaitingLease.action, "send");
+  assert.equal(attachedWaitingLease.text, `${baseText}\n\n${waitingOnly.text}`);
+  assert.equal(attachedWaitingLease.suppressedEmpty, false);
+  // 旧版 pending 无结构化字段：不猜词、按不透明原文发送，绝不因租约误吞。
+  const legacy = { text: `旧载荷前缀 ${emptyOnly.text}` };
+  const legacySend = resolve(legacy, true);
+  assert.equal(legacySend.action, "send");
+  assert.equal(legacySend.text, legacy.text);
+  assert.equal(legacySend.suppressedEmpty, false);
+});
+
+test("R126 r2 恶意 metadata fail-closed：原型/类实例/accessor/Proxy/循环/BigInt/toJSON 等 16+ 类一律 null 或无接管且不抛错", () => {
+  const validRawLease = validLease();
+  const validProjection = rw.buildRequirementWakeProjection({
+    instanceId: "sw-instance-1", seq: 1, now: BASE, hasDispatchableWork: true, emptyIds: ["R84"], emptyWakeEligible: true, fingerprint: "0123456789abcdef",
+  });
+  class LeaseLike {
+    constructor(source: Record<string, unknown>) { Object.assign(this, source); }
+  }
+  const overrideAccessor = (source: Record<string, any>, key: string, getter: () => unknown, enumerable = true) => {
+    const clone = { ...source };
+    Object.defineProperty(clone, key, { get: getter, enumerable, configurable: true });
+    return clone;
+  };
+  const withExtra = (source: Record<string, any>, mutate: (clone: any) => void) => {
+    const clone: any = { ...source };
+    if (Array.isArray(clone.capabilities)) clone.capabilities = [...clone.capabilities];
+    mutate(clone);
+    return clone;
+  };
+  const malicious: Array<[string, (source: Record<string, any>) => unknown]> = [
+    ["Date 实例", source => Object.assign(new Date(BASE), source)],
+    ["Map 实例", source => Object.assign(new Map(), source)],
+    ["Set 实例", source => Object.assign(new Set(), source)],
+    ["RegExp 实例", source => Object.assign(/x/, source)],
+    ["class 实例", source => new LeaseLike(source)],
+    ["原型继承（字段全在非 Object 原型上）", source => Object.create(source)],
+    ["顶层 getter accessor", source => overrideAccessor(source, "schema", () => source.schema)],
+    ["顶层非枚举 getter accessor", source => overrideAccessor(source, "schema", () => source.schema, false)],
+    ["嵌套数组 accessor（capabilities[0] getter）", source => withExtra(source, clone => {
+      Object.defineProperty(clone.capabilities, "0", { get: () => CAP, enumerable: true, configurable: true });
+    })],
+    ["Proxy 抛错 get trap", source => new Proxy({ ...source }, { get() { throw new Error("proxy get trap"); } })],
+    ["Proxy 抛错 ownKeys trap", source => new Proxy({ ...source }, { ownKeys() { throw new Error("proxy ownKeys trap"); } })],
+    ["Proxy 抛错 getOwnPropertyDescriptor trap", source => new Proxy({ ...source }, { getOwnPropertyDescriptor() { throw new Error("proxy gopd trap"); } })],
+    ["嵌套 Proxy 数组 ownKeys 抛错", source => withExtra(source, clone => {
+      clone.capabilities = new Proxy([CAP], { ownKeys() { throw new Error("nested proxy ownKeys"); } });
+    })],
+    ["循环引用 extra.self", source => withExtra(source, clone => { clone.self = clone; })],
+    ["BigInt 字段", source => withExtra(source, clone => { clone.extra = 1n; })],
+    ["抛错 toJSON", source => withExtra(source, clone => {
+      Object.defineProperty(clone, "toJSON", { value() { throw new Error("toJSON boom"); }, enumerable: true, configurable: true });
+    })],
+    ["函数字段", source => withExtra(source, clone => { clone.extra = () => 1; })],
+    ["Symbol 自有键", source => withExtra(source, clone => { clone[Symbol("extra")] = 1; })],
+    ["自有 __proto__ 数据键", source => withExtra(source, clone => {
+      Object.defineProperty(clone, "__proto__", { value: { polluted: true }, enumerable: true, configurable: true, writable: true });
+    })],
+    ["非法原始类型 undefined 字段", source => withExtra(source, clone => { clone.extra = undefined; })],
+  ];
+  assert.ok(malicious.length >= 16, `至少 16 类恶意对象，实际 ${malicious.length}`);
+  for (const [label, make] of malicious) {
+    const rawLease = make(validRawLease);
+    let leaseResult: any;
+    assert.doesNotThrow(() => { leaseResult = rw.readRequirementWakeLease({ [LEASE_KEY]: rawLease }, MAIN, BASE + 1_000); }, `租约读取不得抛错：${label}`);
+    assert.equal(leaseResult.active, false, `恶意租约必须无接管：${label}`);
+    assert.equal(leaseResult.lease, undefined, `恶意租约不得返回对象：${label}`);
+
+    const rawProjection = make(validProjection);
+    let parsed: any;
+    assert.doesNotThrow(() => { parsed = rw.parseRequirementWakeProjection(rawProjection); }, `投影解析不得抛错：${label}`);
+    assert.equal(parsed, null, `恶意投影必须返回 null：${label}`);
+  }
+  // metadata 容器本身的恶意 getter / Proxy 也绝不抛错；只读自有数据属性。
+  const metadataGetter = overrideAccessor({}, LEASE_KEY, () => { throw new Error("metadata getter boom"); });
+  assert.doesNotThrow(() => {
+    const result = rw.readRequirementWakeLease(metadataGetter, MAIN, BASE + 1_000);
+    assert.equal(result.active, false);
+  });
+  const metadataProxy = new Proxy({}, {
+    get() { throw new Error("metadata proxy get boom"); },
+    getOwnPropertyDescriptor() { throw new Error("metadata proxy gopd boom"); },
+  });
+  assert.doesNotThrow(() => {
+    const result = rw.readRequirementWakeLease(metadataProxy, MAIN, BASE + 1_000);
+    assert.equal(result.active, false);
+  });
+  // 合法 null 原型纯数据对象必须仍可接管/解析（不是一刀切拒绝 null 原型）。
+  const nullProtoLease = Object.assign(Object.create(null), validLease());
+  const valid = rw.readRequirementWakeLease({ [LEASE_KEY]: nullProtoLease }, MAIN, BASE + 1_000);
+  assert.equal(valid.active, true);
+  assert.equal(valid.lease.schema, LEASE_SCHEMA);
+  const nullProtoProjection = Object.assign(Object.create(null), validProjection);
+  assert.deepEqual(rw.parseRequirementWakeProjection(nullProtoProjection), validProjection);
+  // 额外未知白名单字段/缺字段严格拒绝。
+  assert.equal(rw.readRequirementWakeLease({ [LEASE_KEY]: { ...validRawLease, unexpected: "x" } }, MAIN, BASE + 1_000).active, false);
+  assert.equal(rw.parseRequirementWakeProjection({ ...validProjection, unexpected: "x" }), null);
 });
 
 test("R126 nudges 不受租约影响：computeRequirementNudges 输出与租约/元数据完全无关", () => {

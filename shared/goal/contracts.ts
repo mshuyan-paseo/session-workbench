@@ -217,6 +217,16 @@ export const goalRequirementWakePendingSchema = z.object({
   deadline: z.number().int().nonnegative().optional(),
   /** R92.3：产生本次提醒时所对应的主控已完成回合 turnId；确认送达时转写 remindedTurnId（旧文档缺省兼容）。 */
   turnId: z.string().max(300).nullable().optional(),
+  /**
+   * R126 r2：结构化段组成（判定/渲染时显式写入；租约复查绝不从 text 猜词）。
+   * 旧版 pending 缺省 → 视为不透明旧载荷，不因租约被剥离/延迟。
+   */
+  hasEmptySegment: z.boolean().optional(),
+  hasWaitingSegment: z.boolean().optional(),
+  /** 独立渲染的 waiting-only 提醒正文（仅 waiting 段；混合载荷在租约让位时直接切换使用）。 */
+  waitingOnlyText: z.string().min(1).max(40_000).optional(),
+  /** 附着在普通续跑上的守卫提醒专用：普通续跑本体 baseText（无守卫段），text 仅保存守卫段原文。 */
+  baseText: z.string().min(1).max(40_000).optional(),
 });
 export type GoalRequirementWakePending = z.output<typeof goalRequirementWakePendingSchema>;
 export const goalRequirementWakeSchema = z.object({

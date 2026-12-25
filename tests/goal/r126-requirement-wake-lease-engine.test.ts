@@ -116,7 +116,7 @@ function validLease(over: Record<string, unknown> = {}): Record<string, unknown>
 interface Harness {
   host: R57FakeHost;
   engine: GoalEngine;
-  state: { items: RequirementItem[] };
+  state: { items: RequirementItem[]; openError: Error | null };
   logs: string[];
   sends: () => any[];
   guardSends: () => any[];
@@ -139,7 +139,7 @@ function setup(options: {
     if (options.leasePresent === true) metadata[LEASE_KEY] = options.lease;
     host.addAgent(MAIN, { status: "idle", provider: "claude", model: "m1", labels: {}, metadata });
   }
-  const state = { items: options.items ?? [] };
+  const state: Harness["state"] = { items: options.items ?? [], openError: null };
   const logs: string[] = [];
   const tx = new MetadataTransactionManager(host.api.agents);
   let nonceSeq = 0;
@@ -150,8 +150,8 @@ function setup(options: {
     nonce: () => `rw${++nonceSeq}`,
     log: message => logs.push(message),
     continuationDelayMs: 1500,
-    getOpenRequirements: async () => state.items,
-    getAllRequirements: async () => state.items,
+    getOpenRequirements: async () => { if (state.openError) throw state.openError; return state.items; },
+    getAllRequirements: async () => { if (state.openError) throw state.openError; return state.items; },
   });
   host.hookSink = async event => {
     const provider = host.agents.get(event.agentId)?.provider ?? "claude";
@@ -528,6 +528,8 @@ test("R126 待发送 pending 发送前复查租约：重启遗留纯空着 pendi
   const pending = source.goal().requirementWake?.pending;
   assert.ok(pending && String(pending.messageId).startsWith(WAKE_PREFIX), "先产生真实 pending");
   assert.ok(pending.text.includes(GUARD_HEAD) && pending.text.includes("- R84"));
+  assert.equal(pending.hasEmptySegment, true, "pending 必须结构化标记含空着段");
+  assert.equal(pending.hasWaitingSegment, false, "纯空着 pending 无 waiting 段");
   const persistedGoal = structuredClone(source.goal());
   const persistedTimeline = structuredClone(source.host.timelines.get(MAIN) ?? []);
 
@@ -584,6 +586,12 @@ test("R126 待发送混合 pending 发送前复查租约：原位只保留 waiti
   assert.ok(pending && String(pending.messageId).startsWith(WAKE_PREFIX));
   assert.ok(pending.text.includes(GUARD_HEAD) && pending.text.includes(WAIT_HEAD), "源 pending 为混合两段正文");
   assert.ok(pending.text.includes("- R84") && pending.text.includes("- R85"));
+  assert.equal(pending.hasEmptySegment, true, "混合 pending 结构化标记含空着段");
+  assert.equal(pending.hasWaitingSegment, true, "混合 pending 结构化标记含 waiting 段");
+  assert.equal(typeof pending.waitingOnlyText, "string", "混合 pending 结构化保存独立渲染的 waitingOnlyText");
+  assert.ok(pending.waitingOnlyText.includes(WAIT_HEAD) && pending.waitingOnlyText.includes("- R85"));
+  assert.ok(!pending.waitingOnlyText.includes(GUARD_HEAD) && !pending.waitingOnlyText.includes("- R84"));
+  assert.equal(pending.baseText, undefined, "专用 pending 无普通续跑 baseText");
   const persistedGoal = structuredClone(source.goal());
   const persistedTimeline = structuredClone(source.host.timelines.get(MAIN) ?? []);
   const expectedFingerprint = fingerprintRequirementWakeFacts(
@@ -625,6 +633,222 @@ test("R126 待发送混合 pending 发送前复查租约：原位只保留 waiti
   assert.equal(after.requirementWake?.remindedFingerprint, expectedFingerprint, "确认送达后沿用原合并指纹");
   assert.equal(after.requirementWake?.remindedCount, 1);
   assert.equal(after.requirementWake?.abandonedFingerprint, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// R126 r2：独立审查 240-SW-r126-rev 阻断回归
+// ---------------------------------------------------------------------------
+
+test("R126 r2 必修-1 引擎：metadata 上租约/投影键抛错 getter/Proxy 不中断 reconcile，照常提醒并发布投影", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    items: [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })],
+  });
+  addBusyChild(h, "R83");
+  // 在宿主快照边界注入恶意 metadata：仅对 R126 的租约/投影顶层键抛错（get 与 getOwnPropertyDescriptor 都抛）。
+  const originalRef = h.host.api.agents.ref.bind(h.host.api.agents);
+  (h.host.api.agents as any).ref = (agentId: string) => {
+    const handle: any = originalRef(agentId);
+    if (agentId !== MAIN) return handle;
+    const originalRefresh = handle.refresh.bind(handle);
+    return {
+      ...handle,
+      async refresh() {
+        const result = await originalRefresh();
+        const metadata = result?.agent?.metadata;
+        if (metadata && typeof metadata === "object") {
+          result.agent.metadata = new Proxy(metadata, {
+            get(target, prop, receiver) {
+              if (prop === LEASE_KEY || prop === PROJECTION_KEY) throw new Error("malicious metadata get trap");
+              return Reflect.get(target, prop, receiver);
+            },
+            getOwnPropertyDescriptor(target, prop) {
+              if (prop === LEASE_KEY || prop === PROJECTION_KEY) throw new Error("malicious metadata descriptor trap");
+              return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+          });
+        }
+        return result;
+      },
+    };
+  };
+  await runNormalMainTurn(h, "t-malicious-metadata");
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "恶意 metadata 键不得中断守卫判定导致零提醒");
+  assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
+  const p = projection(h);
+  assert.ok(p, "恶意旧 metadata 键不得阻止发布合法新投影");
+  assert.equal(p.hasDispatchableWork, true);
+  assert.deepEqual(p.emptyIds, ["R84"]);
+});
+
+test("R126 r2 必修-2：pause 清理投影后普通宿主 upsert 触发的 reconcile 绝不写回投影，且残留键被清理、刷新时刻清零", async () => {
+  const h = setup({ autoDispatchQueue: false, items: [req("R84", { title: "空着的 R84", revision: 1 })] });
+  await runNormalMainTurn(h, "t-pause-projection");
+  const originalProjection = projection(h);
+  assert.ok(originalProjection && originalProjection.hasDispatchableWork === true);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.ok(rt.requirementProjectionRefreshAt > BASE, "活跃态投影发布时排续写时刻");
+
+  await h.engine.control({ agentId: MAIN, action: "pause" });
+  await flush();
+  assert.equal(h.goal().paused, true);
+  assert.equal(projection(h), undefined, "pause 清理本插件投影键");
+  assert.equal(rt.requirementProjectionRefreshAt, null, "pause 后刷新时刻清空");
+
+  // 普通宿主 upsert（非用户主动操作）触发既有 debounce reconcile。
+  await h.engine.onAgentUpdate({ kind: "upsert", agent: structuredClone(h.host.agents.get(MAIN)) });
+  await h.host.clock.advance(400, 250);
+  await flush();
+  assert.equal(projection(h), undefined, "paused 目标收到普通 upsert 后绝不重新写回投影");
+  assert.equal(rt.requirementProjectionRefreshAt, null, "非活跃目标不得再排投影刷新定时器");
+
+  // 人为残留旧投影：paused 目标的下一次 reconcile 必须检测并清理，且不写新投影。
+  h.host.metadata(MAIN)[PROJECTION_KEY] = structuredClone(originalProjection);
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(projection(h), undefined, "paused 目标 reconcile 发现残留投影键应清理");
+  assert.equal(rt.requirementProjectionRefreshAt, null);
+});
+
+test("R126 r2 必修-3/建议-2：需求读取失败显式发布 fail-closed null 覆盖旧 true 且语义去重不刷写；恢复后回写 true，覆盖不完整同样覆盖", async () => {
+  const h = setup({ autoDispatchQueue: false, items: [req("R84", { title: "空着的 R84", revision: 1 })] });
+  await runNormalMainTurn(h, "t-read-failure");
+  const p1 = structuredClone(projection(h));
+  assert.ok(p1);
+  assert.equal(p1.hasDispatchableWork, true);
+  assert.deepEqual(p1.emptyIds, ["R84"]);
+  const writesBeforeError = h.host.calls.filter(call => call.method === "setMetadata" && call.agentId === MAIN).length;
+
+  h.state.openError = new Error("requirement store transport down");
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const p2 = projection(h);
+  assert.ok(p2, "读取失败时不得跳过发布而让旧 true 残留");
+  assert.equal(p2.hasDispatchableWork, null, "读取失败必须显式覆盖为 null");
+  assert.deepEqual(p2.emptyIds, []);
+  assert.equal(p2.emptyWakeEligible, false);
+  assert.equal(p2.fingerprint, null);
+  assert.equal(p2.seq, p1.seq + 1, "与旧 true 语义不同必须写一次");
+  assert.equal(h.host.calls.filter(call => call.method === "setMetadata" && call.agentId === MAIN).length, writesBeforeError + 1);
+
+  // 读取持续失败：语义相同的 null 不重复写 metadata、不递增 seq、不刷 publishedAt。
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const p2b = projection(h);
+  assert.deepEqual(p2b, p2, "持续失败时核心语义/序号/时间均不刷写");
+  assert.equal(h.host.calls.filter(call => call.method === "setMetadata" && call.agentId === MAIN).length, writesBeforeError + 1, "语义相同零额外写 metadata");
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementProjectionRefreshAt, null, "fail-closed 投影不排无效续写");
+
+  // 读取恢复：完整观测重新发布 true。
+  h.state.openError = null;
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const p3 = projection(h);
+  assert.equal(p3.hasDispatchableWork, true, "读取恢复后回写真实原始事实");
+  assert.deepEqual(p3.emptyIds, ["R84"]);
+  assert.equal(p3.seq, p2.seq + 1);
+  assert.equal(p3.fingerprint, p1.fingerprint);
+
+  // 覆盖度不完整（远端离线）：同样必须覆盖旧的 true 为 null/空集合/不可提醒。
+  h.host.api.hosts.list = async () => ({
+    self: { serverId: "srv_self" },
+    hosts: [{ serverId: "srv_home", label: "家-pc", status: "offline", connectedAt: null, enabled: true }],
+  });
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const p4 = projection(h);
+  assert.equal(p4.hasDispatchableWork, null, "覆盖不完整必须覆盖旧 true 为 null");
+  assert.deepEqual(p4.emptyIds, []);
+  assert.equal(p4.emptyWakeEligible, false);
+  assert.equal(p4.fingerprint, null);
+  assert.equal(p4.seq, p3.seq + 1);
+});
+
+test("R126 r2 必修-3/建议-2：reconcile 因本机等待稳定窗早退时清掉已过期 requirementProjectionRefreshAt，避免 nextWakeAt 夹到 now 无效退避重跑", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    items: [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })],
+  });
+  addBusyChild(h, "R83");
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease({ ttlMs: LEASE_MAX_TTL_MS, leaseUntil: BASE + LEASE_MAX_TTL_MS });
+  await flush();
+  await runNormalMainTurn(h, "t-early-return-refresh");
+  const p = projection(h);
+  assert.ok(p && p.hasDispatchableWork === true);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementProjectionRefreshAt, p.validUntil - PROJECTION_REFRESH_MARGIN_MS, "活跃且仍有可推进事实时排定投影续写");
+
+  // 子会话结束 → 下一轮 reconcile 进入本机等待稳定窗早退（不经过守卫评估/投影发布）。
+  h.host.agents.get(C1)!.status = "idle";
+  h.host.clock.setNow(p.validUntil + 1_000);
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(rt.requirementProjectionRefreshAt, null, "早退未发布时必须清理过期刷新时刻，不能留 past 值使 nextWakeAt 夹到 now");
+});
+
+test("R126 r2 必修-4：无活跃卡普通续跑排队时，30s 确认窗中间 reconcile 因 main_not_settled 不提醒也不得清租约到期唤醒；到期定时器保留", async () => {
+  const h = setup({ autoDispatchQueue: false, items: [req("R84", { title: "空着的 R84", revision: 1 })] });
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease({ heartbeatAt: BASE, ttlMs: 60_000, leaseUntil: BASE + 60_000, seq: 1 });
+  await flush();
+  await runNormalMainTurn(h, "t-queued-continuation");
+  assert.equal(h.guardSends().length, 0, "空着提醒被有效租约让位");
+  const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.equal(continuations.length, 1, "普通续跑照常排队发出");
+  assert.ok(!continuations[0]!.text.includes(GUARD_HEAD));
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "首次让位登记 leaseUntil");
+
+  // 既有普通续跑 30s 确认窗触发中间 reconcile：main_not_settled，本轮不会发提醒，但仍有空着需求且租约有效。
+  await h.host.clock.advance(30_000, 250);
+  await flush();
+  assert.equal(h.guardSends().length, 0, "确认窗中间态仍处于租约让位，不抢发");
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "中间 main_not_settled 不得把 leaseUntil 清成 null");
+  const pendingAt = h.host.clock.pendingAt();
+  assert.ok(pendingAt.includes(BASE + 60_000 + LEASE_EXPIRY_MARGIN_MS), `nextWakeAt 必须保留 leaseUntil+余量=${BASE + 61_000}，实际 ${pendingAt.join(",")}`);
+});
+
+test("R126 r2 修复引入-1：目标原文含空着段抬头字面量时，有效租约下普通续跑仍必须整条发出且不被子串拦死", async () => {
+  const literal = "【需求守卫 · 空着的需求请立即开工】";
+  const injectedGoal = baseGoal({ text: `${literal}这是用户目标原文，只是引用该标题；继续完成目标工作。` });
+  const h = setup({ autoDispatchQueue: false, goal: injectedGoal, items: [req("R84", { title: "空着的 R84", revision: 1 })] });
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease();
+  await flush();
+  await runNormalMainTurn(h, "t-literal-goal-continuation");
+  const sends = h.sends();
+  const continuations = sends.filter(call => call.text.includes("【目标模式续跑"));
+  const dedicated = sends.filter(call => String(call.messageId).startsWith(WAKE_PREFIX));
+  assert.equal(dedicated.length, 0, "空着提醒仍被让位");
+  assert.equal(continuations.length, 1, "普通续跑本体绝不得因目标原文含抬头字面量被 sendGoal 拦死");
+  assert.ok(continuations[0]!.text.includes(`${literal}这是用户目标原文`), "目标原文逐字节保留在普通续跑正文");
+  assert.equal(h.goal().continuationCount, 1, "普通续跑计数照常推进");
+});
+
+test("R126 r2 修复引入-2：R112 waiting-only 标题含空着抬头字面量与“未归属”时，有效租约下仍完整送达、不剥标题、不清 pending、不登记 leaseUntil", async () => {
+  const injectedTitle = "待确认【需求守卫 · 空着的需求请立即开工】另有运行中但未归属的子会话";
+  const h = setup({
+    autoDispatchQueue: false,
+    items: [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R85", { title: injectedTitle, status: "waiting", revision: 1 })],
+  });
+  addBusyChild(h, "R83");
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease();
+  await flush();
+  await runNormalMainTurn(h, "t-waiting-title-literal");
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "R112 waiting-only 在有效租约下必须照常发送，不得被误判为空着段");
+  assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(guards[0]!.text.includes(WAIT_HEAD));
+  assert.ok(guards[0]!.text.includes(injectedTitle), "需求标题含空着抬头/未归属字面量必须逐字节完整保留");
+  assert.ok(guards[0]!.text.includes("请立即逐条处理"));
+  const goal = h.goal();
+  assert.equal(typeof goal.requirementWake?.remindedFingerprint, "string");
+  assert.equal(goal.requirementWake?.remindedCount, 1);
+  assert.equal(goal.requirementWake?.pending, undefined);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, null, "纯 waiting 提醒绝不得登记租约延迟/压制");
 });
 
 async function h_fakeAdvance(host: R57FakeHost, ms: number): Promise<void> {
