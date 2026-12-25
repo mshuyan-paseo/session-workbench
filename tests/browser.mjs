@@ -1841,35 +1841,88 @@ try {
   });
   // ---- 派单 89-B（R3-G4-01）：RPC 替身契约保真回归（对齐真实 engine.ts:324-351/517-557 与 service.ts:88-132）----
   // 直接驱动替身 RPC（与生产 useRpc 同一入口），验证 set 替换重置、update 历史新正文、set_status 完整契约。
-  await check('派单89-B G14: set 替换目标清零续跑计数/历史/loop/来源并保留 createdAt/revision（engine.setGoalTransaction 契约）', async () => {
-    const seeded = await page.evaluate(() => window.fixture.seedGoal('a1', '旧目标', {
+  await check('派单89-B G14 / R109: set 仅活跃旧目标保留 createdAt/revision+1 并清旧执行事实；已关闭或归档旧目标重设为全新目标 createdAt=now、revision 仍递增', async () => {
+    // R109（240-Q r2）：与 engine.buildActiveGoalDoc 同口径——仅 goalVisible(existing)（active 且未归档）
+    // 沿用旧 createdAt 与旧文档基底；completed/deleted/cancelled/archived 旧目标从 newGoalDoc 同形 fresh 文档开始。
+    const stale = {
       origin: 'ai', rationale: '旧理由', triggerMessageId: 'msg-old',
-      history: [{ source: 'user', changeNote: '旧修订', text: '更旧目标', at: 1 }],
+      history: [{ source: 'ai', changeNote: '旧修订', text: '更旧目标', at: 1 }],
       loop: { state: 'stalled', reason: 'user_paused', since: 1, attempts: 0, lastTurnId: 't-old' },
+      paused: true,
+      obstruction: { reason: 'turn_failed', since: 1 },
+      retryPlan: { id: 'plan-old', at: 2, reason: 'turn_failed', failures: 2, firstFailureAt: 1, mode: 'transient' },
+      failureStreak: { count: 2, firstFailureAt: 1, kind: 'transient' },
+      recentContinuations: [1, 2],
+      noProgressCount: 2,
+      continuedTurnIds: ['t-old'],
+      continuationIntent: { key: 'intent-old', turnId: 't-old', at: 1, messageId: 'session-workbench:goal-continue:a1:r1-c1-deadbeef:n1', text: '旧续跑', action: 'goal-continue', attempts: 1, lastAttemptAt: 1 },
+      awaitingAutoTurn: true,
+      autoTurn: { turnId: 't-old', requirementDigest: 'old-req', childDigest: 'old-child' },
+      resumeRequestedAt: 1,
+      lastSwitchId: 'switch-old',
+      switchRelay: { id: 'provider:1:n1', at: 1 },
+      remoteWait: { hosts: [{ serverId: 'srv-old', label: '旧主机', connectedAt: null }] },
+      waitingLocal: true,
+      requirementWake: { remindedFingerprint: 'fp-old', remindedAt: 1, remindedCount: 1, remindedTurnId: 't-old', pending: { fingerprint: 'fp-old', messageId: 'session-workbench:goal-requirement-wake:a1:fp-old:n1', text: '旧提醒', at: 1, attempts: 0, deadline: 2 } },
+      lastTurn: { turnId: 't-old', outcome: 'failed', at: 1, message: '旧错误' },
+      baselineTurnId: 't-old', baselineAt: 1,
       lastContinuedTurnId: 't-old', continuationCount: 7,
-    }));
+      lastActiveProvider: 'antigravity', lastActiveModel: 'gemini-old', maxContinuations: 30,
+    };
+    const seeded = await page.evaluate(({ stale }) => {
+      const old = Date.now() - 60_000;
+      return window.fixture.seedGoal('a1', '旧目标', { ...stale, revision: 4, createdAt: old, updatedAt: old });
+    }, { stale });
     const doc = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'set', text: '新目标' }))).goal;
-    assert.equal(doc.continuationCount, 0, 'set must reset continuationCount to 0');
-    assert.equal(doc.lastContinuedTurnId, null, 'set must reset lastContinuedTurnId');
+    assert.equal(doc.continuationCount, 0, 'active replace must reset continuationCount to 0');
+    assert.equal(doc.lastContinuedTurnId, null, 'active replace must reset lastContinuedTurnId');
     assert.equal(doc.nativeGoalProvider, null);
-    assert.equal(doc.loop, undefined, 'set must clear loop');
+    assert.equal(doc.loop, undefined, 'active replace must clear legacy loop');
     assert.equal(doc.origin, 'user', 'panel set origin is user');
     assert.equal(doc.rationale, undefined);
     assert.equal(doc.triggerMessageId, undefined);
-    assert.equal(doc.history, undefined, 'set must clear revision history');
+    assert.equal(doc.history, undefined, 'active replace must clear revision history');
     assert.equal(doc.revision, seeded.revision + 1);
-    assert.equal(doc.createdAt, seeded.createdAt, 'createdAt must be preserved');
+    assert.equal(doc.createdAt, seeded.createdAt, 'active replace must preserve createdAt');
     assert.equal(doc.active, true); assert.equal(doc.status, 'active'); assert.equal(doc.archivedAt, null);
     assert.equal(doc.text, '新目标');
-    // 非生效（deleted）文档同样作为 base：继承 createdAt、revision 递增（engine 用任意 existing）。
+    // 活跃旧目标走 engine.clearExecutionFacts 全部清理项（暂停/阻碍/重试/等待/自动回合/需求守卫/旧回合基线）。
+    assert.equal(doc.noProgressCount, 0, 'active replace must reset noProgressCount');
+    for (const key of ['paused', 'obstruction', 'retryPlan', 'failureStreak', 'recentContinuations', 'continuedTurnIds', 'continuationIntent', 'awaitingAutoTurn', 'autoTurn', 'resumeRequestedAt', 'remoteWait', 'waitingLocal', 'requirementWake', 'lastTurn', 'baselineTurnId', 'baselineAt']) {
+      assert.equal(doc[key], undefined, `active replace must clear ${key}`);
+    }
+    // 关闭（deleted/completed/cancelled）或归档旧目标：revision 单调递增、createdAt 取新 now、旧事实全部清空。
     await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'delete' }));
     const deleted = await page.evaluate(() => window.fixture.goalDoc('a1'));
     assert.equal(deleted.active, false);
-    const revived = (await page.evaluate(() => window.fixture.callGoalRpc({ agentId: 'a1', action: 'set', text: '复活目标' }))).goal;
-    assert.equal(revived.revision, deleted.revision + 1);
-    assert.equal(revived.createdAt, deleted.createdAt);
-    assert.equal(revived.continuationCount, 0);
-    assert.equal(revived.history, undefined);
+    const closedCases = [
+      { label: 'deleted', patch: { active: false, status: 'deleted' }, archived: false },
+      { label: 'completed', patch: { active: false, status: 'completed' }, archived: false },
+      { label: 'cancelled', patch: { active: false, status: 'cancelled' }, archived: false },
+      { label: 'archived', patch: { active: true, status: 'active' }, archived: true },
+    ];
+    const freshClearedKeys = ['loop', 'paused', 'obstruction', 'retryPlan', 'failureStreak', 'recentContinuations', 'continuedTurnIds', 'continuationIntent', 'awaitingAutoTurn', 'autoTurn', 'resumeRequestedAt', 'lastSwitchId', 'switchRelay', 'remoteWait', 'waitingLocal', 'requirementWake', 'lastTurn', 'baselineTurnId', 'baselineAt', 'rationale', 'triggerMessageId', 'history', 'maxContinuations'];
+    for (const closedCase of closedCases) {
+      const closed = await page.evaluate(({ stale, label, patch, archived }) => {
+        const old = Date.now() - 120_000;
+        return window.fixture.seedGoal('a1', `${label} 旧目标`, { ...stale, ...patch, archivedAt: archived ? old : null, revision: 9, createdAt: old, updatedAt: old });
+      }, { stale, ...closedCase });
+      const beforeReset = await page.evaluate(() => Date.now());
+      const revived = (await page.evaluate(({ label }) => window.fixture.callGoalRpc({ agentId: 'a1', action: 'set', text: `${label} 新目标` }), { label: closedCase.label })).goal;
+      assert.equal(revived.revision, closed.revision + 1, `${closedCase.label}: revision must stay monotonic`);
+      assert.ok(revived.createdAt >= beforeReset, `${closedCase.label}: fresh goal createdAt must be the new now`);
+      assert.ok(revived.createdAt > closed.createdAt, `${closedCase.label}: createdAt must not inherit the closed/archived old doc value`);
+      assert.equal(revived.active, true); assert.equal(revived.status, 'active'); assert.equal(revived.archivedAt, null);
+      assert.equal(revived.text, `${closedCase.label} 新目标`);
+      assert.equal(revived.origin, 'user');
+      assert.equal(revived.continuationCount, 0);
+      assert.equal(revived.noProgressCount, 0);
+      assert.equal(revived.lastContinuedTurnId, null);
+      assert.equal(revived.nativeGoalProvider, null);
+      assert.equal(revived.lastActiveProvider, null, `${closedCase.label}: fresh goal must not inherit old provider`);
+      assert.equal(revived.lastActiveModel, null);
+      for (const key of freshClearedKeys) assert.equal(revived[key], undefined, `${closedCase.label}: fresh goal must clear old ${key}`);
+    }
     await page.evaluate(() => window.fixture.removeGoal('a1'));
   });
   await check('派单89-B G15: update 历史末条为新正文/默认 changeNote/上限 20/复活非生效文档/无文档拒绝（engine.control update 契约）', async () => {
