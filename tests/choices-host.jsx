@@ -53,12 +53,13 @@ export const Text = forwardRef(function Text({ children, style, accessibilityRol
     : {};
   return <span ref={ref} data-testid={testID} style={{ whiteSpace: 'pre-wrap', ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 });
-export const Pressable = ({
+export const Pressable = forwardRef(function Pressable({
   children, style, onPress, disabled, testID, onLayout,
   accessibilityLabel, accessibilityRole, accessibilityState, accessibilityHint,
   onHoverIn, onHoverOut, onFocus, onBlur,
-}) => {
+}, forwardedRef) {
   const ref = useRef(null);
+  useImperativeHandle(forwardedRef, () => ref.current);
   useLayoutCallback(ref, onLayout);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -97,7 +98,7 @@ export const Pressable = ({
       }}
     >{children}</div>
   );
-};
+});
 export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll }, ref) {
   const outerRef = useRef(null);
   const contentRef = useRef(null);
@@ -195,6 +196,11 @@ controls.setTheme = (mode) => {
 // 派单 161：切换宿主 layout.compact / platform（桌面/手机由宿主 layout.compact 驱动，不靠窗口宽度自判）。
 controls.setLayout = (next) => {
   if (next && typeof next === 'object') Object.assign(layout, next);
+  emit();
+};
+// R120 r3：供动态字号回归模拟宿主实时更新 theme.fontSize（真实组件仍只读 theme.fontSize.sm/base）。
+controls.setFontSize = (next) => {
+  if (next && typeof next === 'object') Object.assign(theme.fontSize, next);
   emit();
 };
 export const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);

@@ -33,6 +33,14 @@ export const EMOJI_WIDTH_RATIO = 1.38;
 const FALLBACK_FONT_SIZE = 12;
 const WIDTH_EPSILON_PX = 0.5;
 
+/**
+ * R120 r3 W1：仅用于展示的换行归一化（绝不修改调用方原始 schema/payload 字符串）。
+ * CRLF（\r\n）与独立 CR（\r）统一为 LF（\n）；已有 LF、空白、emoji/中文保持逐字不变，函数幂等。
+ */
+export function normalizeChoiceDescriptionNewlines(text: string): string {
+  return typeof text === "string" ? text.replace(/\r\n?/g, "\n") : "";
+}
+
 function isRegionalIndicator(codePoint: number): boolean {
   return codePoint >= 0x1f1e6 && codePoint <= 0x1f1ff;
 }
@@ -175,7 +183,8 @@ export function estimateChoiceDescriptionWidth(text: string, fontSize: number = 
  */
 export function descriptionNeedsExpand(description: string | null | undefined, options: DescriptionOverflowOptions = {}): boolean {
   if (typeof description !== "string" || description.length === 0) return false;
-  if (/[\r\n]/.test(description)) return true;
+  // W1：换行判断与展示统一采用规范化后的 LF；CRLF/独立 CR 仍等同于显式多行并强制展开。
+  if (normalizeChoiceDescriptionNewlines(description).includes("\n")) return true;
   const fontSize = typeof options.fontSize === "number" && Number.isFinite(options.fontSize) && options.fontSize > 0
     ? options.fontSize
     : FALLBACK_FONT_SIZE;

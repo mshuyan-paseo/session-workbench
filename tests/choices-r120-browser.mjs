@@ -1068,6 +1068,390 @@ try {
     });
   });
 
+  // ======================= R120 r3（240-F2 r2 复审唯一阻断 R2-1 动态 resize/compact/font/content + 可选 W1 独立 CR） =======================
+  const R3_RESIZE_URL = 'https://example.com/' + 'a'.repeat(20); // 真实字体固有宽≈256.69px：390完整行312放得下，320完整行242/桌面缩窄后真实截断
+  const R3_C30 = '中'.repeat(30); // 真实固有宽360px：桌面1280完整行364放得下；390/320或compact=false@438放不下；sm=16放大到480px
+  async function r3ToggleBoxWidth(card, id) {
+    const box = await descToggle(card, id).boundingBox();
+    return box?.width ?? 0;
+  }
+  function assertR3SameNode(isSame, label) {
+    assert.equal(isSame, true, `${label}: 必须仍是同一挂载的 DOM 实例，未重挂载/重建节点`);
+  }
+  async function r3ReseedContent(p, title, description) {
+    await p.evaluate(({ title, description }) => {
+      window.fixture.seedCards('a1', [{
+        input: {
+          title, hint: 'R120 r3 同卡同id描述内容更新', allowNote: false, mode: 'multi',
+          items: [{ id: 'r3-content', label: '动态内容选项', description }],
+          actions: [{ id: 'confirm', label: '确认方案', kind: 'primary', submitsSelections: true }],
+        },
+        opts: { cardId: 'c-1' },
+      }]);
+    }, { title, description });
+  }
+
+  await check('R120 r3 R2-1 动态resize 390→320: 同一挂载长URL由放得下变为真实截断后自动出现展开按钮并可展开全文、零横溢、不振荡', async () => {
+    await withFreshR2Page({ width: 390, height: 844 }, true, async p => {
+      const title = 'R120 r3 动态resize长URL';
+      const card = await openR2Card(p, [{ input: r2Multi(title, [{ id: 'r3-url', label: '动态长URL选项', description: R3_RESIZE_URL }]) }]);
+      const desc = descEl(card, 'r3-url');
+      const toggle = descToggle(card, 'r3-url');
+      await p.waitForTimeout(360);
+      assert.equal(await toggle.count(), 0, '390完整行312px > URL固有宽≈256.69px，初始不得误出按钮');
+      const before390 = await descMetrics(card, 'r3-url');
+      assert.equal(before390.text, R3_RESIZE_URL);
+      assertCollapsed(before390, '390 动态长URL初始');
+      assert.ok(before390.scrollW <= before390.clientW + 1, `390 长URL完整单行不裁切 ${before390.scrollW}/${before390.clientW}`);
+      await desc.evaluate(el => { window.__r3UrlNode = el; });
+
+      await p.setViewportSize({ width: 320, height: 844 });
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await desc.evaluate(el => el === window.__r3UrlNode), true, '390→320 同一说明DOM节点未重挂载');
+      assert.equal(await toggle.count(), 1, '320完整行242px < URL固有宽≈256.69px，同一挂载实例必须自动出现按钮');
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      const before320 = await descMetrics(card, 'r3-url');
+      assertCollapsed(before320, '320 动态长URL按钮出现后折叠');
+      const toggleW320 = await r3ToggleBoxWidth(card, 'r3-url');
+      const fullWidthWithButton = before320.w + toggleW320 + 4;
+      assert.ok(Math.abs(fullWidthWithButton - 242) < 1, `320无按钮完整行宽应恒定≈242，descW+toggleW+4实际 ${fullWidthWithButton} (${before320.w}+${toggleW320}+4)`);
+      await toggle.tap();
+      await p.waitForTimeout(220);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'r3-url');
+      assertExpandedFull(expanded, R3_RESIZE_URL, before320.h, '390→320 长URL展开');
+      assert.equal(await descEl(card, 'r3-url').evaluate(el => getComputedStyle(el).overflowWrap), 'anywhere');
+      const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+      assert.ok(inner.sw <= inner.cw + 1, `390→320 长URL展开后中间ScrollView零横溢 ${JSON.stringify(inner)}`);
+      await assertNoHorizontalOverflow(p, card);
+      await p.waitForTimeout(520);
+      assert.equal(await toggle.count(), 1, '320按钮占位被恒定完整行宽公式抵消，等待520ms仍稳定不消失');
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      evidence.r3 ??= {};
+      evidence.r3['mobile390to320-url'] = { widthAt390: before390.w, widthAt320WithButton: before320.w, toggleW: toggleW320, fullWidthComputed: fullWidthWithButton, collapsedH: before320.h, expandedH: expanded.h };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 R2-1 动态resize 320→390: 同一挂载 😀×18 由真实截断变为放得下后按钮自动消失、清理展开态；再缩回320重新出现且默认折叠', async () => {
+    await withFreshR2Page({ width: 320, height: 844 }, true, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r3 动态resize笑脸', [{ id: 'r3-e18', label: '动态18笑脸', description: R2_SMILE.repeat(18) }]) }]);
+      const desc = descEl(card, 'r3-e18');
+      const toggle = descToggle(card, 'r3-e18');
+      await p.waitForTimeout(360);
+      assert.equal(await toggle.count(), 1, '320完整行242px下 😀×18(≈296.58px)初始必须显示按钮');
+      await desc.evaluate(el => { window.__r3EmojiNode = el; });
+      const before = await descMetrics(card, 'r3-e18');
+      assertCollapsed(before, '320 😀×18初始');
+      await toggle.tap();
+      await p.waitForTimeout(220);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const expanded320 = await descMetrics(card, 'r3-e18');
+      assertExpandedFull(expanded320, R2_SMILE.repeat(18), before.h, '320 😀×18展开');
+
+      await p.setViewportSize({ width: 390, height: 844 });
+      await p.waitForTimeout(520);
+      assert.equal(await desc.evaluate(el => el === window.__r3EmojiNode), true, '320→390 同一说明DOM节点未重挂载');
+      assert.equal(await descToggle(card, 'r3-e18').count(), 0, '390完整行312px > 😀×18真实≈296.58px，放得下后按钮必须自动消失');
+      const widened = await descMetrics(card, 'r3-e18');
+      assert.equal(widened.text, R2_SMILE.repeat(18));
+      assertCollapsed(widened, '390 😀×18自动收起为完整单行');
+      assert.ok(widened.scrollW <= widened.clientW + 1, `390 😀×18完整显示不横溢 ${widened.scrollW}/${widened.clientW}`);
+
+      await p.setViewportSize({ width: 320, height: 844 });
+      await descToggle(card, 'r3-e18').waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await desc.evaluate(el => el === window.__r3EmojiNode), true, '320→390→320 同一说明DOM节点未重挂载');
+      assert.equal(await descToggle(card, 'r3-e18').count(), 1, '缩回320后按钮应重新出现');
+      assert.equal(await descToggle(card, 'r3-e18').getAttribute('aria-expanded'), 'false', '由放得下变回截断时必须清理旧展开态，重新出现默认折叠');
+      const back = await descMetrics(card, 'r3-e18');
+      assertCollapsed(back, '缩回320重新出现为折叠态');
+      assert.ok(back.h < expanded320.h - 8, '旧展开态不得残留，重新出现高度应回到单行');
+      evidence.r3 ??= {};
+      evidence.r3['mobile320to390-emoji18'] = { collapsedH: before.h, expandedH: expanded320.h, widthAt390: widened.w, heightBackAt320: back.h };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 R2-1 动态resize 桌面1280→390→320: 同一挂载中文30字由放得下→缩窄自动出现按钮并可展开→回宽自动消失清展开态→320再次折叠出现', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r3 桌面缩放中文30字', [{ id: 'r3-c30', label: '动态中文三十字', description: R3_C30 }]) }]);
+      const desc = descEl(card, 'r3-c30');
+      const toggle = descToggle(card, 'r3-c30');
+      await p.waitForTimeout(360);
+      assert.equal(await toggle.count(), 0, '桌面1280完整行364px > 中文30字360px，初始不得误出按钮');
+      const at1280 = await descMetrics(card, 'r3-c30');
+      assert.equal(at1280.text, R3_C30);
+      assertCollapsed(at1280, '桌面1280中文30字初始');
+      assert.ok(at1280.scrollW <= at1280.clientW + 1, `桌面1280中文30字完整单行不裁切 ${at1280.scrollW}/${at1280.clientW}`);
+      await desc.evaluate(el => { window.__r3C30Node = el; });
+
+      await p.setViewportSize({ width: 390, height: 900 });
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await desc.evaluate(el => el === window.__r3C30Node), true, '1280→390 同一说明DOM节点未重挂载');
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      const before390 = await descMetrics(card, 'r3-c30');
+      assertCollapsed(before390, '桌面缩放390中文30字');
+      await toggle.click();
+      await p.waitForTimeout(220);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const expanded390 = await descMetrics(card, 'r3-c30');
+      assertExpandedFull(expanded390, R3_C30, before390.h, '桌面缩窄390中文30字展开');
+      await assertNoHorizontalOverflow(p, card);
+
+      await p.setViewportSize({ width: 1280, height: 900 });
+      await p.waitForTimeout(520);
+      assert.equal(await desc.evaluate(el => el === window.__r3C30Node), true, '1280→390→1280 同一说明DOM节点未重挂载');
+      assert.equal(await descToggle(card, 'r3-c30').count(), 0, '回宽1280放得下后按钮必须自动消失');
+      assertCollapsed(await descMetrics(card, 'r3-c30'), '回宽1280中文30字自动恢复单行');
+      await p.setViewportSize({ width: 320, height: 900 });
+      await descToggle(card, 'r3-c30').waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await desc.evaluate(el => el === window.__r3C30Node), true, '1280→…→320 同一说明DOM节点未重挂载');
+      assert.equal(await descToggle(card, 'r3-c30').getAttribute('aria-expanded'), 'false', '1280回宽清理展开态后，再次缩窄到320应以折叠态出现');
+      const at320 = await descMetrics(card, 'r3-c30');
+      assertCollapsed(at320, '桌面缩放320中文30字重新出现折叠');
+      assert.ok(at320.h < expanded390.h - 8, '桌面1280→390→320 不残留390展开高度');
+      const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+      assert.ok(inner.sw <= inner.cw + 1, `桌面缩放320中文30字零横溢 ${JSON.stringify(inner)}`);
+      await assertNoHorizontalOverflow(p, card);
+      evidence.r3 ??= {};
+      evidence.r3['desktop1280-390-320-c30'] = { widthAt1280: at1280.w, collapsedAt390: before390.h, expandedAt390: expanded390.h, heightBackAt320: at320.h };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 R2-1 动态compact切换: 同一挂载438px中文30字 compact=true放得下无按钮 → compact=false自动出现并可展开 → 切回true自动消失清展开态 → 再切false重新折叠出现', async () => {
+    await withFreshR2Page({ width: 438, height: 844 }, true, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r3 动态compact中文30字', [{ id: 'r3-c30', label: '动态紧凑切换中文三十字', description: R3_C30 }]) }]);
+      const desc = descEl(card, 'r3-c30');
+      const toggle = descToggle(card, 'r3-c30');
+      await p.waitForTimeout(360);
+      assert.equal(await toggle.count(), 0, '438px compact=true完整行360px容得下中文30字360px，不得出按钮');
+      const compactTrue = await descMetrics(card, 'r3-c30');
+      assert.equal(compactTrue.text, R3_C30);
+      assertCollapsed(compactTrue, '438 compact=true中文30字初始');
+      assert.ok(Math.abs(compactTrue.w - 360) < 1);
+      assert.ok(compactTrue.scrollW <= compactTrue.clientW + 1);
+      await desc.evaluate(el => { window.__r3CompactNode = el; });
+
+      await p.evaluate(() => window.fixture.setLayout({ compact: false, platform: 'web' }));
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await desc.evaluate(el => el === window.__r3CompactNode), true, 'compact=true→false 同一说明DOM节点未重挂载');
+      assert.equal(await toggle.count(), 1, '同宽切换compact=false后完整行≈336px < 360px，必须自动出现按钮');
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      const compactFalse = await descMetrics(card, 'r3-c30');
+      assertCollapsed(compactFalse, 'compact=false中文30字折叠');
+      const toggleW = await r3ToggleBoxWidth(card, 'r3-c30');
+      assert.ok(Math.abs((compactFalse.w + toggleW + 4) - 336) < 1, `compact=false恒定完整行宽应≈336，实际 ${compactFalse.w}+${toggleW}+4=${compactFalse.w + toggleW + 4}`);
+      await toggle.click();
+      await p.waitForTimeout(220);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'r3-c30');
+      assertExpandedFull(expanded, R3_C30, compactFalse.h, 'compact=false中文30字展开');
+      await assertNoHorizontalOverflow(p, card);
+
+      await p.evaluate(() => window.fixture.setLayout({ compact: true, platform: 'ios' }));
+      await p.waitForTimeout(520);
+      assert.equal(await desc.evaluate(el => el === window.__r3CompactNode), true, 'compact=false→true 同一说明DOM节点未重挂载');
+      assert.equal(await descToggle(card, 'r3-c30').count(), 0, '切回compact=true放得下后按钮必须自动消失');
+      assertCollapsed(await descMetrics(card, 'r3-c30'), 'compact=true中文30字恢复完整单行');
+      await p.evaluate(() => window.fixture.setLayout({ compact: false, platform: 'web' }));
+      await descToggle(card, 'r3-c30').waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await descToggle(card, 'r3-c30').getAttribute('aria-expanded'), 'false', 'compact切回true已清展开态，再切false应默认折叠');
+      const reappeared = await descMetrics(card, 'r3-c30');
+      assertCollapsed(reappeared, 'compact=false再次出现折叠');
+      assert.ok(reappeared.h < expanded.h - 8);
+      evidence.r3 ??= {};
+      evidence.r3['compact438-c30'] = { compactTrueWidth: compactTrue.w, compactFalseDescW: compactFalse.w, toggleW, fullWidthComputed: compactFalse.w + toggleW + 4, expandedH: expanded.h, heightAfterReappear: reappeared.h };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 R2-1 动态字号sm变化: 同一挂载桌面中文30字 sm12放得下无按钮 → sm16真实固有宽480px自动出现按钮并可展开 → 回sm12自动消失清展开态 → 再sm16折叠出现', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r3 动态字号中文30字', [{ id: 'r3-c30', label: '动态字号中文三十字', description: R3_C30 }]) }]);
+      const desc = descEl(card, 'r3-c30');
+      const toggle = descToggle(card, 'r3-c30');
+      await p.waitForTimeout(360);
+      assert.equal(await toggle.count(), 0, 'sm12桌面完整行364 > 中文30字360，初始不得出按钮');
+      await desc.evaluate(el => { window.__r3FontNode = el; });
+      const before = await descMetrics(card, 'r3-c30');
+      assert.equal(await desc.evaluate(el => getComputedStyle(el).fontSize), '12px');
+
+      await p.evaluate(() => window.fixture.setFontSize({ sm: 16 }));
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(240);
+      assert.equal(await desc.evaluate(el => el === window.__r3FontNode), true, 'sm12→16 同一说明DOM节点未重挂载');
+      assert.equal(await desc.evaluate(el => getComputedStyle(el).fontSize), '16px');
+      assert.equal(await toggle.count(), 1, 'sm16真实固有宽480px > 完整行364px，必须自动出现按钮');
+      const at16 = await descMetrics(card, 'r3-c30');
+      assert.equal(at16.text, R3_C30);
+      assert.equal(at16.clamp, '1');
+      assert.ok(at16.h > 0 && at16.h <= 26, `sm16折叠单行高度应约20px，实际 ${at16.h}`);
+      await toggle.click();
+      await p.waitForTimeout(220);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'r3-c30');
+      assertExpandedFull(expanded, R3_C30, at16.h, 'sm16中文30字展开');
+      await assertNoHorizontalOverflow(p, card);
+
+      await p.evaluate(() => window.fixture.setFontSize({ sm: 12 }));
+      await p.waitForTimeout(520);
+      assert.equal(await desc.evaluate(el => el === window.__r3FontNode), true, 'sm16→12 同一说明DOM节点未重挂载');
+      assert.equal(await desc.evaluate(el => getComputedStyle(el).fontSize), '12px');
+      assert.equal(await descToggle(card, 'r3-c30').count(), 0, '回sm12放得下后按钮必须自动消失');
+      const back = await descMetrics(card, 'r3-c30');
+      assertCollapsed(back, '回sm12中文30字完整单行');
+      assert.ok(back.h < expanded.h - 8, '字号回12后不得残留sm16展开高度');
+      await p.evaluate(() => window.fixture.setFontSize({ sm: 16 }));
+      await descToggle(card, 'r3-c30').waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(240);
+      assert.equal(await descToggle(card, 'r3-c30').getAttribute('aria-expanded'), 'false', 'sm16再次出现应默认折叠，旧展开态已清理');
+      assert.equal(await descToggle(card, 'r3-c30').count(), 1);
+      evidence.r3 ??= {};
+      evidence.r3['font-sm12-16-c30'] = { collapsedAt12: before.h, collapsedAt16: at16.h, expandedAt16: expanded.h, heightBackAt12: back.h };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 R2-1 动态description内容变化: 同一挂载同id短说明无按钮 → 原地更新为长URL自动出现并可展开 → 更新回短说明自动消失清展开态 → 再更新长URL折叠出现', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const title = 'R120 r3 动态描述内容同id';
+      const shortA = '短说明放得下';
+      const shortB = '改短后仍放得下';
+      const card = await openR2Card(p, [{ input: r2Multi(title, [{ id: 'r3-content', label: '动态内容选项', description: shortA }]) }]);
+      const desc = descEl(card, 'r3-content');
+      await p.waitForTimeout(360);
+      assert.equal(await descToggle(card, 'r3-content').count(), 0, '初始短说明不应出按钮');
+      assert.equal((await descMetrics(card, 'r3-content')).text, shortA);
+      await desc.evaluate(el => { window.__r3ContentNode = el; });
+
+      await r3ReseedContent(p, title, R2_URL);
+      await descToggle(card, 'r3-content').waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(240);
+      assert.equal(await desc.evaluate(el => el === window.__r3ContentNode), true, 'description原地更新为长URL后仍是同一说明DOM节点（未重挂载）');
+      assert.equal(await descToggle(card, 'r3-content').count(), 1, '同id说明内容由短变长后必须自动重测并出现按钮');
+      const before = await descMetrics(card, 'r3-content');
+      assert.equal(before.text, R2_URL);
+      assertCollapsed(before, '动态长URL折叠');
+      await descToggle(card, 'r3-content').click();
+      await p.waitForTimeout(220);
+      assert.equal(await descToggle(card, 'r3-content').getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'r3-content');
+      assertExpandedFull(expanded, R2_URL, before.h, '动态长URL展开');
+      await assertNoHorizontalOverflow(p, card);
+
+      await r3ReseedContent(p, title, shortB);
+      await p.waitForTimeout(520);
+      assert.equal(await desc.evaluate(el => el === window.__r3ContentNode), true, 'description原地更新回短说明后仍是同一说明DOM节点');
+      assert.equal(await descToggle(card, 'r3-content').count(), 0, '同id内容变短放得下后按钮必须自动消失');
+      const shortened = await descMetrics(card, 'r3-content');
+      assert.equal(shortened.text, shortB);
+      assertCollapsed(shortened, '更新回短说明恢复单行');
+      assert.ok(shortened.h < expanded.h - 8, '内容变短后旧长URL展开高度不得残留');
+      await r3ReseedContent(p, title, R2_URL);
+      await descToggle(card, 'r3-content').waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(240);
+      assert.equal(await desc.evaluate(el => el === window.__r3ContentNode), true, 'description再次更新为长URL仍是同一节点');
+      assert.equal(await descToggle(card, 'r3-content').getAttribute('aria-expanded'), 'false', '内容更新回长URL重新出现时应已清理旧展开态，默认折叠');
+      const reappeared = await descMetrics(card, 'r3-content');
+      assert.equal(reappeared.text, R2_URL);
+      assertCollapsed(reappeared, '长URL再次出现折叠');
+      evidence.r3 ??= {};
+      evidence.r3['description-content-update'] = { initial: shortA, collapsedLongH: before.h, expandedLongH: expanded.h, shortenedH: shortened.h, heightReappeared: reappeared.h, sameNode: true };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 W1 可选独立CR: 说明含独立 \\r / \\r\\n 仅展示归一化为 \\n，展开后真实多行高度>16px；itemDetailBlock detail 同样归一化真实折行', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const rawRow = '第一行短说明\r第二行短说明\r\n第三行短说明';
+      const normRow = '第一行短说明\n第二行短说明\n第三行短说明';
+      const rawDetailDesc = '说明甲\r说明乙';
+      const normDetailDesc = '说明甲\n说明乙';
+      const rawDetail = '详情甲\r详情乙\r\n详情丙';
+      const normDetail = '详情甲\n详情乙\n详情丙';
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r3 W1 独立CR换行', [
+        { id: 'cr-row', label: '独立CR说明选项', description: rawRow },
+        { id: 'cr-detail', label: '独立CR带详情选项', description: rawDetailDesc, detail: rawDetail },
+      ]) }]);
+      await p.waitForTimeout(300);
+      const rowToggle = descToggle(card, 'cr-row');
+      assert.equal(await rowToggle.count(), 1, '含独立 CR 的短说明必须提供展开入口');
+      const before = await descMetrics(card, 'cr-row');
+      assert.equal(before.text, normRow, '独立 CR/CRLF 展示必须归一化为 LF');
+      assertCollapsed(before, '独立CR说明折叠');
+      await rowToggle.click();
+      await p.waitForTimeout(180);
+      assert.equal(await rowToggle.getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'cr-row');
+      assertExpandedFull(expanded, normRow, before.h, '独立CR说明展开真实多行');
+      assert.ok(expanded.h > 16, `独立 CR 展开后高度必须>16px真实多行，实际 ${expanded.h}`);
+      assert.ok(expanded.h >= before.h + 32, `三行说明展开高度至少增加两行，实际 ${before.h}→${expanded.h}`);
+      const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+      assert.ok(inner.sw <= inner.cw + 1);
+      await assertNoHorizontalOverflow(p, card);
+
+      assert.equal(await descToggle(card, 'cr-detail').count(), 0, '同时带 detail 继续保留原详情按钮契约');
+      assert.equal(await detailToggle(card, 'cr-detail').count(), 1);
+      assert.equal((await descMetrics(card, 'cr-detail')).text, normDetailDesc, '带详情选项的 description 中独立 CR 同样展示归一化');
+      await detailToggle(card, 'cr-detail').click();
+      await itemDetail(card, 'cr-detail').waitFor({ state: 'visible' });
+      await p.waitForTimeout(180);
+      await assertR2DetailWrapped(card, 'cr-detail', normDetail, 'itemDetailBlock 独立CR detail');
+      evidence.r3 ??= {};
+      evidence.r3['w1-cr-newlines'] = { normalized: true, collapsedH: before.h, expandedH: expanded.h };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r3 R2-1 无ResizeObserver回退 window.resize: 真机环境禁用RO后同一挂载390→320长URL仍自动重测出现按钮并可展开', async () => {
+    const cctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const p = await cctx.newPage();
+    p.on('pageerror', e => errors.push(e.stack ?? e.message));
+    p.setDefaultTimeout(8000);
+    try {
+      await p.addInitScript(() => {
+        try { Object.defineProperty(window, 'ResizeObserver', { value: undefined, writable: true, configurable: true }); } catch { window.ResizeObserver = undefined; }
+      });
+      await p.goto(url);
+      await p.evaluate(() => window.fixture.setLayout({ compact: true, platform: 'ios' }));
+      await p.evaluate(() => window.fixture.setTheme('light'));
+      assert.equal(await p.evaluate(() => typeof window.ResizeObserver), 'undefined', '本用例必须真实禁用 ResizeObserver 以验证 window.resize 回退');
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r3 回退window.resize', [{ id: 'r3-url-fallback', label: 'RO缺失动态长URL', description: R3_RESIZE_URL }]) }]);
+      const desc = descEl(card, 'r3-url-fallback');
+      const toggle = descToggle(card, 'r3-url-fallback');
+      await p.waitForTimeout(360);
+      assert.equal(await toggle.count(), 0, '390长URL放得下初始无按钮');
+      await desc.evaluate(el => { window.__r3FallbackNode = el; });
+      await p.setViewportSize({ width: 320, height: 844 });
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      await p.waitForTimeout(220);
+      assert.equal(await desc.evaluate(el => el === window.__r3FallbackNode), true, 'window.resize回退路径同一DOM节点未重挂载');
+      assert.equal(await toggle.count(), 1, '无ResizeObserver时必须由window.resize监听自动重测并显示320截断按钮');
+      const before = await descMetrics(card, 'r3-url-fallback');
+      assertCollapsed(before, 'RO缺失320折叠');
+      await toggle.tap();
+      await p.waitForTimeout(220);
+      const expanded = await descMetrics(card, 'r3-url-fallback');
+      assertExpandedFull(expanded, R3_RESIZE_URL, before.h, 'RO缺失window.resize回退展开');
+      await assertNoHorizontalOverflow(p, card);
+      evidence.r3 ??= {};
+      evidence.r3['fallback-window-resize'] = { resizeObserverAvailable: false, collapsedH: before.h, expandedH: expanded.h };
+      await closePanel(p);
+      // 面板卸载后再触发窗口 resize，不应出现已卸载节点异常（pageerror 由 errors 收口）。
+      await p.setViewportSize({ width: 360, height: 844 });
+      await p.waitForTimeout(180);
+    } finally {
+      await cctx.close();
+    }
+  });
+
   if (errors.length) {
     failures.push({ name: 'pageerror', message: sanitizeError(errors.join('\n')) });
     console.error('PAGE ERRORS:\n' + errors.join('\n'));
