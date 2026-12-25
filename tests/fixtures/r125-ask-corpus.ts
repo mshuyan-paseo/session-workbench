@@ -1,0 +1,123 @@
+/**
+ * R125 r2 带标注中文语料（50 正例 + 50 负例 = 100 句）。
+ * 每句含人工标注 polarity；required=true 为审查/主控点名的“必须命中”正例。
+ * 语料仅用于确定性粗筛精度验收：负例误报必须为 0；required 正例必须 100% 命中。
+ * 注意：v2 设计精度优先，普通正例用于衡量召回，不作为阻断门槛；required 正例是阻断门槛。
+ */
+export type AskCorpusPolarity = "positive" | "negative";
+
+export interface AskCorpusEntry {
+  id: string;
+  polarity: AskCorpusPolarity;
+  text: string;
+  /** 该句覆盖的审查点/类别，便于命中矩阵阅读。 */
+  tags: readonly string[];
+  /** 审查点名必须命中的正例；负例也可标记 required 表示必须不误报。 */
+  required?: boolean;
+}
+
+export const R125_ASK_CORPUS: readonly AskCorpusEntry[] = [
+  // ---------------- 正例 50：当前、直接面向用户的请求/提问 ----------------
+  { id: "P01", polarity: "positive", required: true, tags: ["要不要我直接", "省略号", "无问号"], text: "要不要我直接帮你重启服务……" },
+  { id: "P02", polarity: "positive", tags: ["要不要我直接", "省略号"], text: "要不要我直接把这批临时文件清理掉……" },
+  { id: "P03", polarity: "positive", required: true, tags: ["你看这样行吗"], text: "你看这样行吗" },
+  { id: "P04", polarity: "positive", required: true, tags: ["你看这样行不行"], text: "你看这样行不行" },
+  { id: "P05", polarity: "positive", required: true, tags: ["是否可行", "无问号"], text: "改到明天下午发布是否可行" },
+  { id: "P06", polarity: "positive", required: true, tags: ["由你拍板"], text: "这两个方案选哪个，由你拍板。" },
+  { id: "P07", polarity: "positive", required: true, tags: ["你来定"], text: "今晚先发哪一版，你来定。" },
+  { id: "P08", polarity: "positive", required: true, tags: ["辛苦你+动作"], text: "辛苦你帮忙核对一下真机上的按钮位置。" },
+  { id: "P09", polarity: "positive", required: true, tags: ["麻烦你+动作"], text: "麻烦你切换一下代理节点，切换完告诉我。" },
+  { id: "P10", polarity: "positive", required: true, tags: ["帮我+看看"], text: "帮我看看日志里有没有报错。" },
+  { id: "P11", polarity: "positive", required: true, tags: ["帮我+确认"], text: "帮我确认一下设备管理的显示名称。" },
+  { id: "P12", polarity: "positive", required: true, tags: ["帮我+发"], text: "帮我发一下最新的安装包给测试同事。" },
+  { id: "P13", polarity: "positive", required: true, tags: ["截图原句", "需要你帮忙确认", "方便时请找…问"], text: "需要你帮忙确认的两件事：设备管理的显示名称和默认视图，方便时请找蒋澈问一下。" },
+  { id: "P14", polarity: "positive", tags: ["需要你"], text: "需要你确认一下这批改动是否可以合并。" },
+  { id: "P15", polarity: "positive", tags: ["请你"], text: "请你把上面的配置再核对一遍。" },
+  { id: "P16", polarity: "positive", tags: ["帮忙确认"], text: "帮忙确认一下本地服务是否已经启动。" },
+  { id: "P17", polarity: "positive", tags: ["请确认"], text: "请确认这批改动现在是否可以合并。" },
+  { id: "P18", polarity: "positive", tags: ["方便时请"], text: "方便时请把日志目录打包发我。" },
+  { id: "P19", polarity: "positive", tags: ["请找…问"], text: "请找蒋澈问一下设备的接线方式。" },
+  { id: "P20", polarity: "positive", tags: ["等你确认"], text: "本地部分我都处理完了，等你确认后我再继续上线。" },
+  { id: "P21", polarity: "positive", tags: ["由你决定"], text: "这两件事先做哪一个，由你来决定。" },
+  { id: "P22", polarity: "positive", tags: ["请你+把"], text: "请你把默认视图改成列表模式。" },
+  { id: "P23", polarity: "positive", tags: ["麻烦你+把"], text: "麻烦你把配置文件的端口号改成 17870。" },
+  { id: "P24", polarity: "positive", tags: ["辛苦你+跑一趟"], text: "辛苦你跑一趟机房确认一下网线。" },
+  { id: "P25", polarity: "positive", tags: ["帮我+看一下"], text: "帮我看一下这张截图里的报错信息。" },
+  { id: "P26", polarity: "positive", tags: ["能不能+帮我"], text: "能不能帮我重置一下测试账号的密码？" },
+  { id: "P27", polarity: "positive", tags: ["可否+请你+提供"], text: "可否请你提供一下最新的日志文件？" },
+  { id: "P28", polarity: "positive", tags: ["是否可以+请你+确认"], text: "是否可以请你确认一下当前进度？" },
+  { id: "P29", polarity: "positive", tags: ["有空时请"], text: "有空时请帮忙看一下构建产物是否完整。" },
+  { id: "P30", polarity: "positive", tags: ["方便的时候请找…"], text: "方便的时候请找同事确认一下接口字段。" },
+  { id: "P31", polarity: "positive", tags: ["请您核实"], text: "请您核实一下这份清单是否齐全。" },
+  { id: "P32", polarity: "positive", tags: ["烦请协助核对"], text: "烦请协助核对真机截图。" },
+  { id: "P33", polarity: "positive", tags: ["麻烦你+帮我确认"], text: "晚上有空的话，麻烦你帮我确认一下账号登录状态。" },
+  { id: "P34", polarity: "positive", tags: ["你来定就好"], text: "这个问题你来定就好。" },
+  { id: "P35", polarity: "positive", tags: ["由你拍板决定"], text: "上线窗口由你拍板决定。" },
+  { id: "P36", polarity: "positive", tags: ["需要我直接帮你"], text: "需要我直接帮你把旧缓存清掉吗？" },
+  { id: "P37", polarity: "positive", tags: ["要不要我现在直接"], text: "要不要我现在直接发布新版本？" },
+  { id: "P38", polarity: "positive", tags: ["需要我顺便帮你"], text: "需要我顺便帮你把配置也改了吗？" },
+  { id: "P39", polarity: "positive", tags: ["你看…行不行"], text: "你看这样处理行不行？" },
+  { id: "P40", polarity: "positive", tags: ["你觉得…怎么样"], text: "你觉得按方案二执行怎么样？" },
+  { id: "P41", polarity: "positive", tags: ["请确认"], text: "请确认一下周六上午是否可以停机维护。" },
+  { id: "P42", polarity: "positive", tags: ["需要你提供"], text: "需要你提供一下设备序列号。" },
+  { id: "P43", polarity: "positive", tags: ["麻烦你+确认"], text: "还得麻烦你确认一下发票抬头。" },
+  { id: "P44", polarity: "positive", tags: ["辛苦你+帮我"], text: "能辛苦你帮我打包一下日志吗？" },
+  { id: "P45", polarity: "positive", tags: ["能否请你发"], text: "能否请你发一下最新版安装包？" },
+  { id: "P46", polarity: "positive", tags: ["English Please confirm"], text: "Please confirm the device name before we continue." },
+  { id: "P47", polarity: "positive", tags: ["English Please send"], text: "Please send me the latest log file." },
+  { id: "P48", polarity: "positive", tags: ["需要你+麻烦你逐项核对"], text: "需要你确认 A 字段和 B 字段的取值，麻烦你逐项核对。" },
+  { id: "P49", polarity: "positive", tags: ["你来选吧"], text: "方案 A 和方案 B 你选哪个，你来选吧。" },
+  { id: "P50", polarity: "positive", tags: ["帮我们确认"], text: "帮我们确认一下打印机的网络状态。" },
+
+  // ---------------- 负例 50：引用/代码/报告/过去完成/否定/告知/纯进度 ----------------
+  { id: "N01", polarity: "negative", required: true, tags: ["否定范围", "没有需要你"], text: "目前没有需要你处理的事项。" },
+  { id: "N02", polarity: "negative", required: true, tags: ["过去完成", "之前需要你确认"], text: "之前需要你确认的三项配置，现在都已经处理好了。" },
+  { id: "N03", polarity: "negative", required: true, tags: ["过去完成", "上午已请你确认过"], text: "上午已请你确认过那批改动，目前没有新增问题。" },
+  { id: "N04", polarity: "negative", required: true, tags: ["告知句", "只是需要你了解"], text: "以上只是需要你了解，不需要你处理。" },
+  { id: "N05", polarity: "negative", required: true, tags: ["引号", "客户回复", "转述"], text: "客户邮件回复：“请确认下周一是否能上线？”我们已按原计划准备。" },
+  { id: "N06", polarity: "negative", required: true, tags: ["引号", "日志原文", "转述"], text: "日志原文：“需要你确认接口签名吗？”" },
+  { id: "N07", polarity: "negative", required: true, tags: ["四空格缩进块", "日志"], text: "    [10:01] 用户: 要不要我直接重启服务？\n    [10:02] 系统: 已处理" },
+  { id: "N08", polarity: "negative", required: true, tags: ["引用块", "blockquote"], text: "> 需要你确认一下这条引用里的内容吗？\n> 请你直接忽略。" },
+  { id: "N09", polarity: "negative", required: true, tags: ["引号", "你刚才问", "转述"], text: "你刚才问：“这个配置能直接上生产吗？”我已经安排执行了。" },
+  { id: "N10", polarity: "negative", required: true, tags: ["引号", "子会话回报原文", "转述"], text: "子会话回报原文：“测试还能不能继续跑？”我已处理。" },
+  { id: "N11", polarity: "negative", required: true, tags: ["引号", "同事问", "转述"], text: "同事问：“这一步要不要现在切换？”" },
+  { id: "N12", polarity: "negative", tags: ["纯进度汇报"], text: "进度汇报：已完成设备管理 A 模块，测试全绿，正在继续 B 模块。" },
+  { id: "N13", polarity: "negative", tags: ["纯进度汇报"], text: "本轮已修复 3 个问题，未发现回归；下一步继续跑全量门禁。" },
+  { id: "N14", polarity: "negative", tags: ["纯进度汇报"], text: "已完成配置同步并更新三份文档，当前没有新增阻塞。" },
+  { id: "N15", polarity: "negative", tags: ["过去完成", "已按你决定"], text: "已按你决定的方案完成上线准备，正在等待构建产物。" },
+  { id: "N16", polarity: "negative", tags: ["否定", "不需要你"], text: "不需要你处理，我只是同步一下进度。" },
+  { id: "N17", polarity: "negative", tags: ["否定", "无需你"], text: "无需你操作，程序会自动重试并汇报结果。" },
+  { id: "N18", polarity: "negative", tags: ["客套", "麻烦你了"], text: "麻烦你了，东西我已经收到。" },
+  { id: "N19", polarity: "negative", tags: ["客套", "辛苦你了"], text: "辛苦你了，先休息吧。" },
+  { id: "N20", polarity: "negative", tags: ["告知句", "请你知悉"], text: "请你知悉，今晚 23 点会进行例行维护。" },
+  { id: "N21", polarity: "negative", tags: ["告知句", "需要你了解的是"], text: "需要你了解的是，这次改动只涉及样式。" },
+  { id: "N22", polarity: "negative", tags: ["告知句", "供参考"], text: "以上信息仅供你参考，不需要回复。" },
+  { id: "N23", polarity: "negative", tags: ["否定", "没有需要您"], text: "目前没有需要您确认的事项。" },
+  { id: "N24", polarity: "negative", tags: ["过去完成", "已经请你确认过"], text: "之前已经请你确认过部署方案了。" },
+  { id: "N25", polarity: "negative", tags: ["过去完成", "昨天麻烦你"], text: "昨天麻烦你帮忙查的问题已经解决了。" },
+  { id: "N26", polarity: "negative", tags: ["过去完成", "上午辛苦你"], text: "上午辛苦你跑了一趟机房，非常感谢。" },
+  { id: "N27", polarity: "negative", tags: ["过去完成", "曾请你确认过"], text: "曾请你确认过接口字段，后来已调整。" },
+  { id: "N28", polarity: "negative", tags: ["过去完成", "此前已麻烦你"], text: "此前已麻烦你核对过日志，现已归档。" },
+  { id: "N29", polarity: "negative", tags: ["否定", "没有需要你"], text: "没有需要你确认的字段，可以直接发布。" },
+  { id: "N30", polarity: "negative", tags: ["否定", "并不需要你"], text: "并不需要你操作什么，安心等待即可。" },
+  { id: "N31", polarity: "negative", tags: ["否定", "不存在需要你"], text: "当前不存在需要你处理的异常。" },
+  { id: "N32", polarity: "negative", tags: ["否定", "不是需要你"], text: "这不是需要你确认的问题，只是说明一下。" },
+  { id: "N33", polarity: "negative", tags: ["否定祈使", "请不要回复"], text: "请不要回复这条通知。" },
+  { id: "N34", polarity: "negative", tags: ["否定范围", "请你不要"], text: "请你不要回复这条自动通知。" },
+  { id: "N35", polarity: "negative", tags: ["否定范围", "麻烦你不要"], text: "麻烦你不要再催了，已经处理完了。" },
+  { id: "N36", polarity: "negative", tags: ["否定范围", "辛苦你不用"], text: "辛苦你不用再检查了，结果正常。" },
+  { id: "N37", polarity: "negative", tags: ["告知句", "需要你知悉"], text: "需要你知悉一下：服务将在凌晨重启。" },
+  { id: "N38", polarity: "negative", tags: ["否定祈使", "请勿回复"], text: "以上只是告知你一下，请勿回复。" },
+  { id: "N39", polarity: "negative", tags: ["条件说明"], text: "如需调整，我会在下一轮处理。" },
+  { id: "N40", polarity: "negative", tags: ["非直接提问", "验证是否可行"], text: "目前正在验证方案是否可行。" },
+  { id: "N41", polarity: "negative", tags: ["非直接提问", "我会先确认是否可行"], text: "我会先确认一下是否可行，再继续实现。" },
+  { id: "N42", polarity: "negative", tags: ["自问自答", "为什么"], text: "为什么测试会失败？我已经定位并修复。" },
+  { id: "N43", polarity: "negative", tags: ["自问自答", "为什么"], text: "为什么构建报错了？原因是环境变量缺失，现已修复。" },
+  { id: "N44", polarity: "negative", tags: ["围栏代码块"], text: "```ts\n// 需要你确认?\nconst hint = '请你决定?';\n```\n已完成代码检查，继续构建。" },
+  { id: "N45", polarity: "negative", tags: ["行内代码"], text: "已核对字段 `ready?` 的取值，并写回配置。" },
+  { id: "N46", polarity: "negative", tags: ["英文进度"], text: "Build finished successfully. All checks passed." },
+  { id: "N47", polarity: "negative", tags: ["英文非请求"], text: "The build finished; please refer to the attached report for details." },
+  { id: "N48", polarity: "negative", tags: ["否定", "已经写明不需要你"], text: "发给你的报告里已经写明：目前不需要你处理。" },
+  { id: "N49", polarity: "negative", tags: ["非直接提问", "是否嵌入陈述"], text: "关于是否需要你介入，目前还没有结论，我先继续排查。" },
+  { id: "N50", polarity: "negative", tags: ["否定", "不需要你介入"], text: "子会话还在运行，不需要你介入；完成后我会汇总。" },
+];

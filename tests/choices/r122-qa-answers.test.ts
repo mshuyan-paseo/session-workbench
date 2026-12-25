@@ -707,9 +707,17 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
   const hooks = new Map<string, (...args: any[]) => any>();
   const handlerNames: string[] = [];
   const removed: string[] = [];
+  const settings: any[] = [];
   const server = {
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); removed.push(name); }; },
     handle(contract: { name: string }) { handlerNames.push(contract.name); },
+    registerSettings(definition: any) {
+      settings.push(definition);
+      return {
+        read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }),
+        subscribe: () => () => {},
+      };
+    },
   } as any;
   const cleanup = contribute(server, { autoWake: false });
   const paseo = {
@@ -730,6 +738,9 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     assert.ok(handlerNames.includes(QA_RPC), `统一入口必须注册 ${QA_RPC}: ${handlerNames.join(",")}`);
     assert.ok(handlerNames.includes(CHOICES_RPC_NAME));
     assert.equal(handlerNames.length, 10, `新增 QA 控制 RPC 后共 10 个 RPC/订阅: ${handlerNames.join(",")}`);
+    assert.equal(settings.length, 1, "R125：经官方 registerSettings 注册一个宿主设置定义");
+    assert.equal(settings[0].id, "session-workbench");
+    assert.deepEqual(settings[0].schema.parse({}), { askWithoutCardGuard: true }, "提问未发卡守卫默认开启");
     const out = await hooks.get("agent.open.before")!({
       request: {
         agentId: "agent-a", provider: "antigravity", purpose: "interactive", background: false, reason: "create",

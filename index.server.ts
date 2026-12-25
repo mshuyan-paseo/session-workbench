@@ -8,7 +8,7 @@ import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webD
 import { sanitizeText } from "./shared/sanitize.ts";
 import { sessionWorkbenchSettings } from "./shared/settings.ts";
 import { MetadataTransactionManager } from "./server/metadata-tx.ts";
-import { GoalEngine } from "./server/goal/engine.ts";
+import { GoalEngine, type GoalClock } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAskWithoutCardGuard } from "./server/ask-without-card-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
@@ -35,6 +35,12 @@ export interface SessionWorkbenchOptions {
     /** 测试注入；真实隔离宿主可用 SESSION_WORKBENCH_TEST_CADENCE 环境缩短，生产缺省全部默认值。 */
     cadence?: GoalCadenceOverrides;
     random?: () => number;
+    /** 测试注入与 GoalEngine/ask 评估器共享的时钟（真实宿主缺省走系统时钟）。 */
+    clock?: GoalClock;
+    /** R125 r2 测试注入：短超时/并发上限。 */
+    askGuardTimeoutMs?: number;
+    askGuardMaxConcurrent?: number;
+    askGuardNow?: () => number;
 }
 
 /**
@@ -54,9 +60,22 @@ export default function contribute(server: PluginServerContext, options: Session
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
   let currentPaseo: PaseoApi | undefined;
+  // R125 r2：官方宿主设置开关（默认开）+ 高精度粗筛评估器；GoalEngine 单一协调本回合全部提醒。
+  // 不注册新钩子/RPC/定时器；ask 评估器只读，pending/送达/重试由 GoalEngine 统一落盘与投递。
+  const settings = server.registerSettings(sessionWorkbenchSettings);
+  const askGuardNow = options.askGuardNow ?? (options.clock ? () => options.clock!.now() : undefined);
+  const askGuard = createAskWithoutCardGuard({
+    settings,
+    log,
+    ...(askGuardNow ? { now: askGuardNow } : {}),
+    ...(options.askGuardTimeoutMs !== undefined ? { timeoutMs: options.askGuardTimeoutMs } : {}),
+    ...(options.askGuardMaxConcurrent !== undefined ? { maxConcurrent: options.askGuardMaxConcurrent } : {}),
+  });
   const goal = new GoalEngine({
     tx,
     log,
+    askGuard,
+    ...(options.clock ? { clock: options.clock } : {}),
     // 派单 107-C（R37）：切号守卫——真实切号期间暂缓合成续跑/接力/重试，落定后按需续跑；
     // 读取 fail-open（缺失/损坏/PID 死亡/心跳陈旧一律放行），绝不锁死目标模式。
       switchGuard: createSwitchGuard({ log }),
@@ -84,10 +103,6 @@ export default function contribute(server: PluginServerContext, options: Session
   // R122：问答回答独立 metadata 键 + 同一串行事务管理器，与 choices/R112 守卫严格隔离。
   const qaAnswers = createQaHandlers({ tx });
   const annotations = createAnnotationsHandlers();
-  // R125：提问未发卡守卫——官方宿主设置开关（默认开）+ 顶层交互式回合结束检查；
-  // 提醒复用 GoalEngine 唯一 sendGoal/需求守卫队列通道，不注册新钩子、不新增 RPC/定时器。
-  const settings = server.registerSettings(sessionWorkbenchSettings);
-  const askGuard = createAskWithoutCardGuard({ tx, goal, settings, log });
   let bound = false;
   let disposed = false;
   let wakeAbort: AbortController | null = null;
@@ -155,9 +170,8 @@ export default function contribute(server: PluginServerContext, options: Session
       // 目标续跑附带的未闭索引因此反映本回合累计后的最新停滞轮数。
       await requirements.turnAfter(event, context);
       await goal.onTurnAfter(event);
-      // R125：在其他模块完成本回合事实落盘/目标 reconcile 后，独立检查提问未发卡；
-      // 内部全量捕获异常并只记脱敏非致命日志，绝不改变 R112/目标/需求/卡片行为。
-      await askGuard.onTurnAfter(event, context);
+      // R125 r2：提问未发卡粗筛与目标续跑/R112 的合并、独立发送、pending 重试全部由
+      // goal.onTurnAfter 内的 GoalEngine reconcile 单一协调，此处不再另发第二条提醒。
     }),
     server.addHook("agent.archive.after", async (event, context) => {
       bind(context.paseo);

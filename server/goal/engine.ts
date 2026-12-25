@@ -49,9 +49,21 @@ import {
   type RequirementWakeFacts,
 } from "../../shared/requirement-wake.ts";
 import {
+  ASK_WITHOUT_CARD_GUARD_STATE_KEY,
   ASK_WITHOUT_CARD_WAKE_ACTION,
+  ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX,
+  abandonAskGuardPending,
+  askGuardKnownKeys,
+  claimAskGuardPending,
   isAskWithoutCardWakeMessageId,
+  listCardIdsCreatedBetween,
+  markAskGuardDelivered,
+  readAskGuardState,
+  recordAskGuardAttempt,
+  type AskGuardPending,
+  type AskGuardState,
 } from "../../shared/ask-without-card.ts";
+import type { AskGuardEvaluator, AskGuardOffer } from "../ask-without-card-guard.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
@@ -252,6 +264,8 @@ export interface GoalEngineOptions {
   /** R117 S-03：目标观察订阅失效后的有界重建退避（测试可注入更短档位）。 */
   observationRetryDelaysMs?: readonly number[];
   observationRetrySteadyMs?: number;
+  /** R125 r2：提问未发卡高精度粗筛评估器；GoalEngine 单一协调本回合全部提醒与 pending 重试。 */
+  askGuard?: AskGuardEvaluator;
 }
 
 export type GoalWriteVerdict =
@@ -295,6 +309,12 @@ export interface AgentRuntime {
   seenTurnSeq: Map<string, number>;
   latestOpenedTurnSeq: number;
   latestCommittedTurnSeq: number;
+  /** R125：本回合 ask 自检候选（评估通过但尚未被任何载体消费）；由 reconcile 合并或 post 独立发送。 */
+  askOffer: AskGuardOffer | null;
+  /** R125：独立 ask pending 退避定时器（与目标唯一调度定时器分离，仅在有 ask pending 重试时存在）。 */
+  askRetryTimer: number | null;
+  /** R125：是否存在已知持久 ask pending（避免纯进度回合在 reconcile 后再做无意义的恢复 refresh）。 */
+  askPendingTracked: boolean;
 }
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
@@ -408,6 +428,7 @@ export class GoalEngine {
   private remoteCaptures = new Map<string, Set<Promise<void>>>();
   private probeCache: RemoteProbeCache = createRemoteProbeCache();
   private switchGuard: SwitchGuard | undefined;
+  private askGuard: AskGuardEvaluator | undefined;
   private cadence: GoalCadenceConfig;
   private random: () => number;
   private childParents = new Map<string, string>();
@@ -432,6 +453,7 @@ export class GoalEngine {
     this.debounceMs = options.reconcileDebounceMs ?? 200;
     this.offlineLookbackUsers = options.offlineLookbackUsers ?? 50;
     this.switchGuard = options.switchGuard;
+    this.askGuard = options.askGuard;
     this.cadence = resolveGoalCadence(options.cadence);
     this.random = options.random ?? Math.random;
     const configuredDelays = options.observationRetryDelaysMs?.filter(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
@@ -472,6 +494,7 @@ export class GoalEngine {
         preAuth: null, evictAfterSend: false, requirementBaseline: null, guardOpportunity: null,
         cancelMarkers: new Map(), timelineUnsub: null, openTurnId: null, finishedTurnIds: new Set(),
         turnSeqCounter: 0, seenTurnSeq: new Map(), latestOpenedTurnSeq: 0, latestCommittedTurnSeq: 0,
+        askOffer: null, askRetryTimer: null, askPendingTracked: false,
       };
       this.runtimes.set(agentId, rt);
     }
@@ -482,6 +505,13 @@ export class GoalEngine {
     if (rt.timer !== null) {
       this.clock.clearTimer(rt.timer);
       rt.timer = null;
+    }
+  }
+
+  private clearAskRetryTimer(rt: AgentRuntime): void {
+    if (rt.askRetryTimer !== null) {
+      this.clock.clearTimer(rt.askRetryTimer);
+      rt.askRetryTimer = null;
     }
   }
 
@@ -652,6 +682,7 @@ export class GoalEngine {
   private maybeFinishEvict(agentId: string, rt: AgentRuntime): boolean {
     if (rt.evictAfterSend && rt.sending === null && rt.ops === 0 && !rt.running) {
       this.clearRuntimeTimer(rt);
+      this.clearAskRetryTimer(rt);
       this.runtimes.delete(agentId);
       return true;
     }
@@ -671,6 +702,9 @@ export class GoalEngine {
     rt.latestOpenedTurnSeq = 0;
     rt.latestCommittedTurnSeq = 0;
     this.clearRuntimeTimer(rt);
+    this.clearAskRetryTimer(rt);
+    rt.askOffer = null;
+    rt.askPendingTracked = false;
     this.resetRuntimeFacts(rt);
     rt.rerun = false;
     rt.lastDoc = null;
@@ -875,6 +909,8 @@ export class GoalEngine {
         const rolled = rollbackWithdrawnDoc(fresh, messageId, at, snapshot);
         return rolled ? stripUndefinedDeep(rolled) : null;
       });
+      // R125 r2：续跑载体在投递前被撤回（从未送达），随载体合并的 ask pending 一并放弃，绝不重启换号。
+      await this.abandonAskCarrier(agentId, messageId);
       return false;
     }
     if (settlement === "lookup_only") {
@@ -1437,7 +1473,10 @@ export class GoalEngine {
       if (!deferredControl) {
         const inbound = latestInboundMessage(entries);
         // S-03：等待期专用守卫提醒是插件一次性事实通知，不是用户/普通续跑回合；消费它时不得清掉等待子会话事实。
-        const guardWakeInbound = inbound?.kind === "plugin-control" && isRequirementWakeMessageId(inbound.messageId);
+    // R112/R125 r2：一次性守卫事实通知（R112 专用提醒 + 独立 ask 自检）都是非托管插件控制消息，
+    // 入站回合必须保留 waitingLocal；此前只认 R112 前缀，ask 前缀被归为普通 plugin-control 误清等待事实。
+    const oneTimeGuardFactInbound = inbound?.kind === "plugin-control"
+      && (isRequirementWakeMessageId(inbound.messageId) || isAskWithoutCardWakeMessageId(inbound.messageId));
         let realUserScrub = false;
         await this.options.tx.run(agentId, async tx => {
           if (this.disposed) return;
@@ -1463,7 +1502,7 @@ export class GoalEngine {
           const next: GoalDoc = stripUndefinedDeep({
             ...cleaned,
             updatedAt: now,
-            waitingLocal: guardWakeInbound ? fresh.waitingLocal : undefined,
+    waitingLocal: oneTimeGuardFactInbound ? fresh.waitingLocal : undefined,
             switchRelay: undefined,
             resumeRequestedAt: undefined,
             retryPlan: undefined,
@@ -1750,11 +1789,28 @@ export class GoalEngine {
     }
     const currentRt = this.runtimes.get(agentId);
     if (currentRt) currentRt.requirementBaseline = null;
+    // R125 r2：在 reconcile/目标续跑排队之前做一次高精度粗筛（只读，短超时/取消在评估器内）。
+    // 评估结果挂在 runtime.askOffer，由随后的 reconcile 统一决定并入普通续跑/R112 还是独立发送。
+    let askOffer: AskGuardOffer | null = null;
+    if (!this.disposed && this.askGuard && outcomeKind === "completed" && event.turnId !== null && !staleTerminal) {
+      try {
+        askOffer = await this.askGuard.evaluate(event as any, { paseo: this.api() as any, signal: new AbortController().signal });
+      } catch (error) {
+        this.fail("提问未发卡守卫评估", error);
+      }
+    }
+    const rtForAsk = this.runtimes.get(agentId);
+    if (rtForAsk) {
+      rtForAsk.askOffer = askOffer;
+      if (this.askGuard?.hasObservedPending?.(agentId) === true) rtForAsk.askPendingTracked = true;
+    }
     return async () => {
       if (this.disposed) return;
       // lane 已释放：真实用户新回合的 before 可立即抢先影响这里的撤回/发送；不把网络探测放进事实临界区。
       if (stoppedByUser && !this.disposed) await this.withdrawQueuedPluginMessages(agentId);
       if (committed && !this.disposed) await this.reconcile(agentId, { kind: "hook" });
+      // R125 r2：reconcile 未把候选并入任何续跑/R112 时，在此走独立 ask 自检 outbox（含 pending 重试/核对）。
+      if (!this.disposed && this.askGuard) await this.settleAskAfterTurn(agentId);
     };
   }
 
@@ -1856,10 +1912,12 @@ export class GoalEngine {
             this.fingerprint.set(id, this.fingerprintOf(agent, goal));
             this.ensureTurnObservation(id);
             await this.reconcile(id, { kind: "wake" });
+            this.recoverAskPendingFromMetadata(id, agent.metadata);
             continue;
           }
           const parent = agent.labels?.["paseo.parent-agent-id"];
           if (typeof parent === "string" && parent.trim().length > 0) continue;
+          this.recoverAskPendingFromMetadata(id, agent.metadata);
           if (agent.metadata?.[GOAL_METADATA_KEY] != null) continue;
           if (await this.recoverOfflineGoal(id)) await this.reconcile(id, { kind: "wake" });
         }
@@ -2439,16 +2497,21 @@ export class GoalEngine {
       const turnId = pending.turnId !== undefined ? pending.turnId : (fresh.lastTurn?.turnId ?? null);
       return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: this.requirementWakeDeliveredState(fresh.requirementWake, pending.fingerprint, turnId, at) });
     });
+    // R125 r2：若 ask 自检合并进这条 R112 专用提醒，载体确认送达时同步收敛 ask pending → reminded。
+    if (marked) await this.completeAskCarrier(agentId, messageId);
     return marked;
   }
 
   private async clearRequirementWakePending(agentId: string, messageId: string): Promise<void> {
+    let cleared = false;
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
       if (!wake?.pending || wake.pending.messageId !== messageId) return null;
+      cleared = true;
       const { pending: _pending, ...rest } = wake;
       return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: Object.keys(rest).length > 0 ? rest : undefined });
     });
+    if (cleared) await this.abandonAskCarrier(agentId, messageId);
   }
 
   /** 覆盖完整且已确认不存在空着需求（如主控派了带标签子会话但未改需求修订号）：清掉旧已提醒指纹，会话结束后可重新提醒。 */
@@ -2516,6 +2579,7 @@ export class GoalEngine {
    * 达到最大尝试次数或到达截止 → 原子释放 pending 并落盘 abandonedFingerprint（不冒充已提醒，同事实不再自动重建）。
    */
   private async recordRequirementWakeFailure(agentId: string, messageId: string): Promise<void> {
+    let abandoned = false;
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
       const pending = wake?.pending;
@@ -2523,6 +2587,7 @@ export class GoalEngine {
       const attempts = (pending.attempts ?? 0) + 1;
       const deadline = this.requirementWakeDeadlineOf(pending);
       if (attempts >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || at >= deadline) {
+        abandoned = true;
         const { pending: _pending, ...rest } = wake;
         return stripUndefinedDeep({
           ...fresh, updatedAt: at,
@@ -2534,20 +2599,24 @@ export class GoalEngine {
         requirementWake: { ...wake, pending: { ...pending, attempts, lastAttemptAt: at } },
       });
     });
+    if (abandoned) await this.abandonAskCarrier(agentId, messageId);
   }
 
   /** 专用 pending 已到截止或旧文档 attempts 已超限：不再查询/发送，直接释放为 abandoned。 */
   private async abandonRequirementWakePending(agentId: string, pending: GoalRequirementWakePending): Promise<void> {
+    let abandoned = false;
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
       const current = wake?.pending;
       if (!wake || !current || current.messageId !== pending.messageId) return null;
+      abandoned = true;
       const { pending: _pending, ...rest } = wake;
       return stripUndefinedDeep({
         ...fresh, updatedAt: at,
         requirementWake: { ...rest, abandonedFingerprint: pending.fingerprint, abandonedAt: at },
       });
     });
+    if (abandoned) await this.abandonAskCarrier(agentId, pending.messageId);
   }
 
   /** 专用提醒唯一投递：pending 已落盘；先按 messageId 核对（重启/不确定路径），absent 才用原编号重发。 */
@@ -2593,6 +2662,7 @@ export class GoalEngine {
   /** 等待子会话期间不破坏普通续跑闸门：仅把一条事实性一次性提醒以写前 pending 落盘后投递，不动续跑字段。 */
   private async createDedicatedRequirementWake(agentId: string, rt: AgentRuntime, goal: GoalDoc, decision: RequirementWakeDecision): Promise<boolean> {
     if (this.disposed || decision.action !== "remind" || !decision.text || !decision.fingerprint) return false;
+    const askOffer = rt.askOffer;
     let prepared: GoalRequirementWakePending | null = null;
     await this.options.tx.run(agentId, async tx => {
       const snap = (await tx.refresh())?.agent;
@@ -2610,8 +2680,13 @@ export class GoalEngine {
       if (!snap || !(snap.status === "idle" || snap.status === "closed") || (snap as { nextTurnPending?: boolean }).nextTurnPending === true) return;
       const at = this.clock.now();
       const messageId = `${REQUIREMENT_WAKE_MESSAGE_PREFIX}${agentId}:${decision.fingerprint}:${this.nonce()}`;
+      // R125 r2 修复引入-1：R112 专用提醒与 ask 自检同一回合只发一条——自检段并入 R112 正文，
+      // ask pending 以同一载体 messageId 落盘；R112 确认送达/撤回/放弃时同步收敛 ask 状态。
+      const askState = askOffer ? readAskGuardState(snap.metadata) : null;
+      const includeAsk = !!(askOffer && askState && this.askOfferClaimable(askState, askOffer) && this.askOfferCardsClear(snap.metadata, agentId, askOffer, at));
+      const combinedText = includeAsk ? `${decision.text!}\n\n${askOffer!.text}` : decision.text!;
       const pending: GoalRequirementWakePending = {
-        fingerprint: decision.fingerprint!, messageId, text: decision.text!, at, attempts: 0,
+        fingerprint: decision.fingerprint!, messageId, text: combinedText, at, attempts: 0,
         deadline: at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS,
         turnId: fresh.lastTurn?.turnId ?? null,
       };
@@ -2619,8 +2694,15 @@ export class GoalEngine {
         ...fresh, updatedAt: at,
         requirementWake: { ...(fresh.requirementWake ?? {}), pending },
       });
-      await tx.write({ [GOAL_METADATA_KEY]: next });
+      const askNext: AskGuardState | null = includeAsk && askState && askOffer
+        ? claimAskGuardPending(askState, {
+          dedupeKey: askOffer.dedupeKey, messageId, text: askOffer.text, at, attempts: 0,
+          deadline: at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS, mode: "merged",
+        })
+        : null;
+      await tx.write({ [GOAL_METADATA_KEY]: next, ...(askNext ? { [ASK_WITHOUT_CARD_GUARD_STATE_KEY]: askNext } : {}) });
       this.syncDoc(agentId, next);
+      if (askNext) { rt.askOffer = null; rt.askPendingTracked = true; }
       prepared = pending;
     });
     if (!prepared) return false;
@@ -2666,6 +2748,326 @@ export class GoalEngine {
       return false;
     }
     return await this.attemptRequirementWakeDelivery(agentId, rt, pending, true, due);
+  }
+
+  // ---- R125 r2：提问未发卡守卫 outbox（GoalEngine 单一协调 + pending/已送达 + 幂等重试） ----
+
+  private askOfferClaimable(state: AskGuardState, offer: AskGuardOffer): boolean {
+    return !state.pending && !askGuardKnownKeys(state).includes(offer.dedupeKey);
+  }
+
+  private askOfferCardsClear(
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    agentId: string,
+    offer: AskGuardOffer,
+    now: number,
+  ): boolean {
+    if (listActiveChoiceCardIds(metadata, now, agentId).length > 0) return false;
+    return listCardIdsCreatedBetween(metadata, agentId, offer.windowLow, offer.windowHigh).length === 0;
+  }
+
+  /** 仅修改本守卫独占 metadata 键的事务；失败只记非致命日志并返回 null，绝不拖垮目标/需求钩子。 */
+  private async patchAskGuardState(agentId: string, mutate: (state: AskGuardState, at: number) => AskGuardState | null): Promise<AskGuardState | null> {
+    let written: AskGuardState | null = null;
+    try {
+      await this.options.tx.run(agentId, async tx => {
+        if (this.disposed) return;
+        const snap = (await tx.refresh())?.agent;
+        if (!snap || this.disposed) return;
+        const at = this.clock.now();
+        const current = readAskGuardState(snap.metadata);
+        const next = mutate(current, at);
+        if (!next || this.disposed) return;
+        await tx.write({ [ASK_WITHOUT_CARD_GUARD_STATE_KEY]: next });
+        written = next;
+      });
+    } catch (error) {
+      this.fail("提问未发卡守卫状态写入", error);
+      return null;
+    }
+    return written;
+  }
+
+  /**
+   * 独立 ask 自检：在一个共享 metadata 事务内新鲜复核卡片事实与去重键，先落盘 pending（含最终幂等 messageId）
+   * 再返回待投递记录。写键后若已 dispose 则只保留 pending 不发，由重启恢复核对/续传，绝不丢失也不重复轰炸。
+   */
+  private async claimStandaloneAskOffer(agentId: string, rt: AgentRuntime): Promise<AskGuardPending | null> {
+    const offer = rt.askOffer;
+    if (!offer || this.disposed) return null;
+    let pending: AskGuardPending | null = null;
+    try {
+      await this.options.tx.run(agentId, async tx => {
+        if (this.disposed) return;
+        const snap = (await tx.refresh())?.agent;
+        if (!snap || this.disposed) return;
+        const at = this.clock.now();
+        const state = readAskGuardState(snap.metadata);
+        if (!this.askOfferClaimable(state, offer)) return;
+        if (!this.askOfferCardsClear(snap.metadata, agentId, offer, at)) return;
+        const digest = createHash("sha256").update(offer.dedupeKey).digest("hex").slice(0, 16);
+        const messageId = `${ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX}${agentId}:${digest}:${this.nonce()}`;
+        const record: AskGuardPending = {
+          dedupeKey: offer.dedupeKey,
+          messageId,
+          text: offer.text,
+          at,
+          attempts: 0,
+          deadline: at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS,
+          mode: "standalone",
+        };
+        const next = claimAskGuardPending(state, record);
+        if (this.disposed) return;
+        await tx.write({ [ASK_WITHOUT_CARD_GUARD_STATE_KEY]: next });
+        pending = record;
+      });
+    } catch (error) {
+      this.fail("独立提醒占位落盘", error);
+      return null;
+    }
+    if (pending) {
+      rt.askOffer = null;
+      rt.askPendingTracked = true;
+    }
+    return pending;
+  }
+
+  private clearAskRetryTimerFor(agentId: string): void {
+    const rt = this.runtimes.get(agentId);
+    if (rt) this.clearAskRetryTimer(rt);
+  }
+
+  /** 按载体 messageId 标记 ask 已送达（pending → reminded）；载体确认受理/时间线核对已送达都走这里。 */
+  private async markAskDeliveredByMessageId(agentId: string, messageId: string): Promise<boolean> {
+    const next = await this.patchAskGuardState(agentId, (state, at) => {
+      const pending = state.pending;
+      if (!pending || pending.messageId !== messageId) return null;
+      return markAskGuardDelivered(state, pending.dedupeKey, at);
+    });
+    if (!next) return false;
+    this.clearAskRetryTimerFor(agentId);
+    const rt = this.runtimes.get(agentId);
+    if (rt) rt.askPendingTracked = false;
+    return true;
+  }
+
+  /** 载体/独立提醒确定未送达且不再重试（撤回、放弃、载体消失）：清 pending 入 abandoned，同键永不重建。 */
+  private async abandonAskCarrier(agentId: string, messageId: string): Promise<boolean> {
+    const next = await this.patchAskGuardState(agentId, (state, at) => {
+      const pending = state.pending;
+      if (!pending || pending.messageId !== messageId) return null;
+      return abandonAskGuardPending(state, messageId, at);
+    });
+    if (!next) return false;
+    this.clearAskRetryTimerFor(agentId);
+    const rt = this.runtimes.get(agentId);
+    if (rt) rt.askPendingTracked = false;
+    return true;
+  }
+
+  /** 其他协调器确认某 messageId 已受理/已送达时回调（R112 专用提醒、普通目标续跑）。 */
+  private async completeAskCarrier(agentId: string, messageId: string): Promise<void> {
+    try {
+      await this.markAskDeliveredByMessageId(agentId, messageId);
+    } catch (error) {
+      this.fail("提问未发卡守卫送达记账", error);
+    }
+  }
+
+  private async recordAskFailureAndSchedule(agentId: string, rt: AgentRuntime, messageId: string): Promise<void> {
+    let keptPending: AskGuardPending | undefined;
+    try {
+      await this.options.tx.run(agentId, async tx => {
+        if (this.disposed) return;
+        const snap = (await tx.refresh())?.agent;
+        if (!snap || this.disposed) return;
+        const state = readAskGuardState(snap.metadata);
+        if (!state.pending || state.pending.messageId !== messageId) return;
+        const at = this.clock.now();
+        const next = recordAskGuardAttempt(state, messageId, at);
+        if (this.disposed) return;
+        await tx.write({ [ASK_WITHOUT_CARD_GUARD_STATE_KEY]: next });
+        if (next.pending?.messageId === messageId) keptPending = next.pending;
+      });
+    } catch (error) {
+      this.fail("独立提醒失败记账", error);
+      return;
+    }
+    if (!keptPending) {
+      this.clearAskRetryTimer(rt);
+      return;
+    }
+    const now = this.clock.now();
+    const pending = keptPending;
+    const base = Math.min(pending.lastAttemptAt ?? pending.at, now);
+    const delay = GOAL_REQUIREMENT_WAKE_BACKOFF_MS[Math.min((pending.attempts ?? 1) - 1, GOAL_REQUIREMENT_WAKE_BACKOFF_MS.length - 1)]!;
+    const deadline = pending.deadline ?? pending.at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS;
+    const wait = Math.max(0, Math.min(base + delay, deadline) - now);
+    this.clearAskRetryTimer(rt);
+    if (this.disposed) return;
+    rt.askRetryTimer = this.clock.setTimer(() => {
+      rt.askRetryTimer = null;
+      if (this.disposed) return;
+      this.track(this.retryStandaloneAsk(agentId, messageId));
+    }, wait);
+  }
+
+  private async retryStandaloneAsk(agentId: string, messageId: string): Promise<void> {
+    if (this.disposed) return;
+    const rt = this.runtimes.get(agentId);
+    if (!rt) return;
+    let snap: GoalAgentSnapshot | null | undefined;
+    try {
+      snap = (await this.api().agents.ref(agentId).refresh())?.agent;
+    } catch (error) {
+      this.fail("独立提醒重试快照读取", error);
+      await this.recordAskFailureAndSchedule(agentId, rt, messageId);
+      return;
+    }
+    if (this.disposed || !snap || this.isArchivedSnapshot(snap)) return;
+    // 主控不在空闲终态（运行中/有新回合排队）时让位；pending 保留，下一回合结束后的 settle 继续核对/重试。
+    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) return;
+    const state = readAskGuardState(snap.metadata);
+    const pending = state.pending;
+    if (!pending || pending.messageId !== messageId || pending.mode !== "standalone") return;
+    await this.attemptStandaloneAskDelivery(agentId, rt, pending, true, true);
+  }
+
+  private async resumeStandaloneAskPending(agentId: string, rt: AgentRuntime, pending: AskGuardPending, lookupFirst: boolean): Promise<boolean> {
+    if (this.disposed) return false;
+    const now = this.clock.now();
+    const deadline = pending.deadline ?? pending.at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS;
+    if ((pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= deadline) {
+      await this.abandonAskCarrier(agentId, pending.messageId);
+      return false;
+    }
+    let due = true;
+    if ((pending.attempts ?? 0) > 0) {
+      const base = Math.min(pending.lastAttemptAt ?? pending.at, now);
+      const delay = GOAL_REQUIREMENT_WAKE_BACKOFF_MS[Math.min((pending.attempts ?? 1) - 1, GOAL_REQUIREMENT_WAKE_BACKOFF_MS.length - 1)]!;
+      due = now >= Math.min(base + delay, deadline);
+    }
+    let snap: GoalAgentSnapshot | null | undefined;
+    try {
+      snap = (await this.api().agents.ref(agentId).refresh())?.agent;
+    } catch (error) {
+      this.fail("独立提醒核对快照读取", error);
+      if (due) await this.recordAskFailureAndSchedule(agentId, rt, pending.messageId);
+      return false;
+    }
+    if (this.disposed || !snap || this.isArchivedSnapshot(snap)) return false;
+    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) return false;
+    const state = readAskGuardState(snap.metadata);
+    const current = state.pending;
+    if (!current || current.messageId !== pending.messageId || current.mode !== "standalone") return false;
+    return await this.attemptStandaloneAskDelivery(agentId, rt, current, lookupFirst, due);
+  }
+
+  /** 独立 ask 自检唯一投递：pending 已落盘；失败/未知保留 pending，按同幂等 messageId 核对后重试，有界放弃。 */
+  private async attemptStandaloneAskDelivery(agentId: string, rt: AgentRuntime, pending: AskGuardPending, lookupFirst: boolean, due = true): Promise<boolean> {
+    if (this.disposed) return false;
+    const now = this.clock.now();
+    const deadline = pending.deadline ?? pending.at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS;
+    if ((pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= deadline) {
+      await this.abandonAskCarrier(agentId, pending.messageId);
+      return false;
+    }
+    if (lookupFirst) {
+      const outcome = await lookupContinuationOutcome(this.api(), agentId, pending.messageId);
+      if (outcome === "delivered") {
+        const marked = await this.markAskDeliveredByMessageId(agentId, pending.messageId);
+        return marked;
+      }
+      if (!due) return false;
+      if (outcome === "unknown") {
+        await this.recordAskFailureAndSchedule(agentId, rt, pending.messageId);
+        return false;
+      }
+    }
+    if (this.disposed) return false;
+    try {
+      const accepted = await this.sendGoal(agentId, pending.text, ASK_WITHOUT_CARD_WAKE_ACTION, `ask-${createHash("sha256").update(pending.dedupeKey).digest("hex").slice(0, 8)}`, pending.messageId);
+      if (accepted) {
+        await this.markAskDeliveredByMessageId(agentId, pending.messageId);
+        return true;
+      }
+      // false：sendGoal 未确认受理（闸门/撤回/队列查询不确定）；绝不冒充已送达，保留 pending 等待核对/重试。
+      await this.recordAskFailureAndSchedule(agentId, rt, pending.messageId);
+      return false;
+    } catch (error) {
+      const normalized = String((error as { message?: unknown })?.message ?? error).toLowerCase();
+      if (/key_conflict|agent_request_key_conflict|outcome_unknown|agent_request_outcome_unknown/.test(normalized)) {
+        const outcome = await lookupContinuationOutcome(this.api(), agentId, pending.messageId);
+        if (outcome === "delivered") {
+          await this.markAskDeliveredByMessageId(agentId, pending.messageId);
+          return true;
+        }
+      }
+      this.fail("提问未发卡独立提醒发送", error);
+      await this.recordAskFailureAndSchedule(agentId, rt, pending.messageId);
+      return false;
+    }
+  }
+
+  /** 合并载体（普通目标续跑/R112）的 ask pending 收敛：载体已受理则记送达；载体消失且确认未送达才放弃。 */
+  private async settleMergedAskPending(agentId: string, snap: GoalAgentSnapshot, pending: AskGuardPending): Promise<void> {
+    const goal = parseGoalDoc(snap.metadata, agentId);
+    if (goal?.continuationIntent?.messageId === pending.messageId) {
+      if (goal.continuationIntent.sentAt !== undefined) await this.markAskDeliveredByMessageId(agentId, pending.messageId);
+      return;
+    }
+    if (goal?.requirementWake?.pending?.messageId === pending.messageId) return;
+    const outcome = await lookupContinuationOutcome(this.api(), agentId, pending.messageId);
+    if (outcome === "delivered") await this.markAskDeliveredByMessageId(agentId, pending.messageId);
+    else if (outcome === "absent") await this.abandonAskCarrier(agentId, pending.messageId);
+  }
+
+  /**
+   * 回合后收尾（在 reconcile 之后调用）：若 reconcile 已把候选并入普通续跑/R112，则 offer 已消费；
+   * 否则把未消费 offer 作为独立 ask 自检落 pending 并投递。已有 pending 时只做核对/重试或载体收敛。
+   */
+  private async settleAskAfterTurn(agentId: string): Promise<void> {
+    if (this.disposed || !this.askGuard) return;
+    const rt = this.runtimes.get(agentId);
+    if (!rt) return;
+    // 常规纯进度回合：既无本回合候选也无已知 pending → 零额外 refresh（评估器已完成每回合唯一一次读取）。
+    if (!rt.askOffer && !rt.askPendingTracked) return;
+    let snap: GoalAgentSnapshot | null | undefined;
+    try {
+      snap = (await this.api().agents.ref(agentId).refresh())?.agent;
+    } catch (error) {
+      this.fail("提问未发卡守卫回合后快照读取", error);
+      return;
+    }
+    if (this.disposed || !snap || this.isArchivedSnapshot(snap)) return;
+    const state = readAskGuardState(snap.metadata);
+    if (state.pending) {
+      rt.askPendingTracked = true;
+      if (state.pending.mode === "merged") {
+        await this.settleMergedAskPending(agentId, snap, state.pending);
+        return;
+      }
+      await this.resumeStandaloneAskPending(agentId, rt, state.pending, true);
+      return;
+    }
+    rt.askPendingTracked = false;
+    if (!rt.askOffer) return;
+    const pending = await this.claimStandaloneAskOffer(agentId, rt);
+    if (!pending || this.disposed) return;
+    await this.attemptStandaloneAskDelivery(agentId, rt, pending, false);
+  }
+
+  /** 启动扫描/重载恢复：发现持久 standalone pending 时立即走同一核对/重试通道（有界、同一 messageId）。 */
+  private recoverAskPendingFromMetadata(agentId: string, metadata: Readonly<Record<string, unknown>> | null | undefined): void {
+    if (this.disposed || !this.askGuard) return;
+    const pending = readAskGuardState(metadata).pending;
+    if (!pending) return;
+    this.runtimeOf(agentId).askPendingTracked = true;
+    if (pending.mode === "merged") {
+      this.track(this.settleMergedAskPending(agentId, { metadata } as GoalAgentSnapshot, pending));
+      return;
+    }
+    this.track(this.retryStandaloneAsk(agentId, pending.messageId));
   }
 
   private async applyFailurePlan(
@@ -3018,6 +3420,10 @@ export class GoalEngine {
     const guardFingerprint = !isRelay && guardDecision?.action === "remind" && guardDecision.text && guardDecision.fingerprint ? guardDecision.fingerprint : undefined;
     const guardText = guardFingerprint ? guardDecision!.text! : undefined;
     if (guardFingerprint && guardText) text = `${text}\n\n${guardText}`;
+    // R125 r2：GoalEngine 单一协调——若本回合 ask 粗筛命中，则作为附加段并入这条唯一续跑消息，不另发独立消息。
+    const rtForOffer = this.runtimes.get(agentId);
+    const askOffer = rtForOffer?.askOffer ?? null;
+    if (askOffer) text = `${text}\n\n${askOffer.text}`;
     const action: "goal-relay" | "goal-continue" = isRelay ? "goal-relay" : "goal-continue";
     const continuationRef = `r${goal.revision}-c${goal.continuationCount + 1}`;
     const ref = isRelay
@@ -3037,7 +3443,8 @@ export class GoalEngine {
     let outboundMessageId: string | undefined;
     let preAuth: PreAuthSnapshot | null = null;
     await this.options.tx.run(agentId, async tx => {
-      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      const txSnap = (await tx.refresh())?.agent;
+      const fresh = parseGoalDoc(txSnap?.metadata, agentId);
       if (!fresh || !goalVisible(fresh) || hasWaitingWork(fresh, freshLive)) return;
       const resumeOverride = fresh.resumeRequestedAt !== undefined;
       const switchOverride = fresh.switchRelay !== undefined;
@@ -3055,6 +3462,16 @@ export class GoalEngine {
         if (isTooFrequent(fresh, now, this.cadence)) return;
       }
       const messageId = `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`;
+      // R125 r2：ask 自检随普通续跑/R112 附加段同一载体 messageId 落 pending；载体确认受理后统一记送达。
+      let askNext: AskGuardState | null = null;
+      if (askOffer) {
+        const askState = readAskGuardState(txSnap?.metadata);
+        if (!this.askOfferClaimable(askState, askOffer) || !this.askOfferCardsClear(txSnap?.metadata, agentId, askOffer, this.clock.now())) return;
+        askNext = claimAskGuardPending(askState, {
+          dedupeKey: askOffer.dedupeKey, messageId, text: askOffer.text, at: this.clock.now(), attempts: 0,
+          deadline: this.clock.now() + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS, mode: "merged",
+        });
+      }
       const intent: GoalContinuationIntent = { key: authKey, turnId, at: now, messageId, text, action, attempts: 0, lastAttemptAt: now };
       const hadAuthKey = (fresh.continuedTurnIds ?? []).includes(authKey);
       const continued = [...(fresh.continuedTurnIds ?? [])];
@@ -3083,8 +3500,9 @@ export class GoalEngine {
           ? { requirementWake: { ...(fresh.requirementWake ?? {}), pending: { fingerprint: guardFingerprint, messageId, text: guardText, at: now, attempts: 0, turnId } } }
           : {}),
       });
-      await tx.write({ [GOAL_METADATA_KEY]: next });
+      await tx.write({ [GOAL_METADATA_KEY]: next, ...(askNext ? { [ASK_WITHOUT_CARD_GUARD_STATE_KEY]: askNext } : {}) });
       this.syncDoc(agentId, next);
+      if (askNext && rtForOffer) { rtForOffer.askOffer = null; rtForOffer.askPendingTracked = true; }
       outboundMessageId = messageId;
       authorized = true;
     });
@@ -3135,6 +3553,8 @@ export class GoalEngine {
     if (!freshSnap) return false;
     const committed = await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), freshSnap);
     if (committed) {
+      // R125 r2：自检段随普通目标续跑（含已附 R112 段）被宿主受理并提交后，ask pending → reminded。
+      await this.completeAskCarrier(agentId, identity);
       const rt = this.runtimes.get(agentId);
       if (rt) { rt.preAuth = null; rt.lastLive = this.liveOf(freshSnap, agentId); }
     }
@@ -3275,6 +3695,8 @@ export class GoalEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // R125 r2：先取消在途高精度粗筛（短超时/取消竞速立即结算），避免 dispose 等待挂起评估。
+    try { await this.askGuard?.dispose(); } catch { /* 守卫取消失败不影响其他模块清理 */ }
     // S-N02：先快照已进入的 lifecycle lane；置位 disposed 后它们会在 tx.write 前/写后 post 入口自行收口。
     const lifecycleLanes = [...this.lifecycleLanes.values()];
     if (this.guardUnobserve !== null) { const stop = this.guardUnobserve; this.guardUnobserve = null; stop(); }
@@ -3284,6 +3706,8 @@ export class GoalEngine {
       this.releaseTurnObservation(rt);
       rt.cancelMarkers.clear();
       this.clearRuntimeTimer(rt);
+      this.clearAskRetryTimer(rt);
+      rt.askOffer = null;
       if (rt.sending) inFlight.push(rt.sending.promise);
     }
     this.switchGuard?.dispose();

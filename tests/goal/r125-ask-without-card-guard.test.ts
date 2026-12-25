@@ -17,7 +17,7 @@ import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
 const MAIN = "main-root";
 const WAKE_PREFIX = "session-workbench:ask-without-card-wake:";
-const GUIDANCE = "把待用户处理的事项改用问答卡发出，若确实无需用户处理就忽略";
+const GUIDANCE = "如果你刚才向用户提出了需要其处理、确认或线下配合的事项，请改用问答卡发出；若没有，忽略本提醒即可。";
 const ASK_TEXT = "需要你帮忙确认的两件事：设备管理的显示名称和默认视图。方便时请找蒋澈问一下，其余我继续处理。";
 
 function makeCard(cardId: string, overrides: Record<string, unknown> = {}) {

@@ -67,6 +67,11 @@ describe("R125 提问未发卡：集中式确定性规则", () => {
       expect(rule.description.length).toBeGreaterThan(0);
       expect(rule.pattern).toBeInstanceOf(RegExp);
       expect(rule.pattern.global).toBe(false);
+      expect(["request", "question"]).toContain(rule.kind);
+      expect(["clause", "sentence"]).toContain(rule.scope);
+      expect(rule.positiveExample.length).toBeGreaterThan(0);
+      expect(rule.negativeExample.length).toBeGreaterThan(0);
+      expect(rule.positiveExample).not.toBe(rule.negativeExample);
     }
   });
 
@@ -91,16 +96,15 @@ describe("R125 提问未发卡：集中式确定性规则", () => {
   });
 
   it.each([
-    ["问号结尾的段落（即使不是最后一段）", "我先同步进度：已完成 A 模块的改造。\n\n你看这两项先处理哪一个？\n\n其余部分我继续推进。"],
-    ["问号结尾的独立段落", "是否需要我继续跑全量门禁？"],
-    ["URL 之外的普通问句结尾", "这几个用例的优先级怎么排？\n\n我先去准备环境。"],
-    ["中文问句语气词收尾（无问号）", "我先按方案一准备，这样安排可以吗"],
-    ["Markdown 强调包住问号", "方案 A 和方案 B 你更倾向哪一个**？**"],
-    ["引号包住的问句", "同事问：“这一步要不要现在切换？”"],
-  ])("命中问句段落：%s", (_label, text) => {
+    ["问号结尾的句子（即使不是最后一段）", "我先同步进度：已完成 A 模块的改造。\n\n你先看这两项先处理哪一个？\n\n其余部分我继续推进。", "question-mark"],
+    ["问号结尾的独立问句", "是否需要我继续跑全量门禁？", "question-mark"],
+    ["普通问句结尾", "这几个用例的优先级怎么排？\n\n我先去准备环境。", "question-mark"],
+    ["中文问句语气词收尾（无问号）", "我先按方案一准备，这样安排可以吗", "question-particle"],
+    ["Markdown 强调包住问号", "方案 A 和方案 B 你更倾向哪一个**？**", "question-mark"],
+  ])("命中问句：%s", (_label, text, expectedRule) => {
     const result = detectAskWithoutCard(text);
     expect(result.matched).toBe(true);
-    expect(result.ruleIds).toContain("question-paragraph");
+    expect(result.ruleIds).toContain(expectedRule);
   });
 
   it.each([
@@ -113,6 +117,7 @@ describe("R125 提问未发卡：集中式确定性规则", () => {
     ["代码块里的问句与请求词不算", "```ts\n// 需要你确认?\nconst hint = '请你决定?';\n```\n已完成代码检查，继续构建。"],
     ["行内代码里的问句不算", "已核对字段 `ready?` 的取值，并写回配置。"],
     ["普通英文说明", "Build finished successfully. All checks passed."],
+    ["引号包住的转述问句（r2 改负例）", "同事问：“这一步要不要现在切换？”"],
   ])("纯进度汇报/说明不命中：%s", (_label, text) => {
     expect(detectAskWithoutCard(text).matched).toBe(false);
   });
@@ -149,7 +154,7 @@ describe("R125 提问未发卡：纯判定与去重键", () => {
     expect(decision.matchedRuleIds.length).toBeGreaterThan(0);
     expect(decision.text).toContain("问答卡");
     expect(decision.text).toContain("request_user_choices");
-    expect(decision.text).toContain("把待用户处理的事项改用问答卡发出，若确实无需用户处理就忽略");
+    expect(decision.text).toContain("如果你刚才向用户提出了需要其处理、确认或线下配合的事项，请改用问答卡发出；若没有，忽略本提醒即可。");
     expect(buildAskWithoutCardReminder()).toBe(decision.text);
   });
 
@@ -173,13 +178,13 @@ describe("R125 提问未发卡：纯判定与去重键", () => {
     expect(decision.text).toBeUndefined();
   });
 
-  it("去重键优先回合 id，其次助手消息 id；两者都缺返回 null", () => {
-    expect(askWithoutCardDedupeKey("turn-a", "msg-a")).toBe("turn:turn-a");
-    expect(askWithoutCardDedupeKey("  turn-b  ", "msg-b")).toBe("turn:turn-b");
-    expect(askWithoutCardDedupeKey(null, "msg-c")).toBe("msg:msg-c");
-    expect(askWithoutCardDedupeKey("", "msg-d")).toBe("msg:msg-d");
-    expect(askWithoutCardDedupeKey(null, null)).toBeNull();
-    expect(askWithoutCardDedupeKey("   ", "  ")).toBeNull();
+  it("去重键只认回合 id（assistantMessageId 回退不可达已删除）；空/空白返回 null", () => {
+    expect(askWithoutCardDedupeKey("turn-a")).toBe("turn:turn-a");
+    expect(askWithoutCardDedupeKey("  turn-b  ")).toBe("turn:turn-b");
+    expect(askWithoutCardDedupeKey(null)).toBeNull();
+    expect(askWithoutCardDedupeKey(undefined)).toBeNull();
+    expect(askWithoutCardDedupeKey("")).toBeNull();
+    expect(askWithoutCardDedupeKey("   ")).toBeNull();
   });
 
   it("身份判定：只认本守卫专用前缀，不误认 R112/目标续跑/卡片/其他消息", () => {
