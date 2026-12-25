@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.6.0（2026-12-25）
 
 - **R91 归属登记（`assignees`，240-B 初版记录；r2 改定见下条）**：`requirement_upsert` 条目新增可选 `assignees`（会话 agentId 数组，完整 UUID、去重后上限 10、整体覆写、`[]` 清空）；`shared/contracts.ts` 条目/精简 schema、工具入参 schema、`server/requirements/service.ts` 校验存储与精简回显、旧数据读取与旧账本迁移同步支持，旧条目无该字段照常可用；被并入项锁定不可改/不可夹带。守卫 `shared/requirement-wake.ts` 新增覆盖判定与未归属提醒，远端探测带回标题；提醒正文列出完整 agentId、主机与标题，并给出 `requirement_upsert` 传需求 id 与 `assignees` 的示例写法；只有未归属会话而无空着需求时不单独发消息。
 - **R92.1 开工顺序硬约束（初版记录；r2 改定见下条）**：`requirement_upsert` 整批最终结果中，本次从其他状态改为 `in_progress` 的需求若仍有更小、可推进的 `pending` 需求且未写有效「暂不开工：原因」→整批拒绝、零落盘；同批一并开工、同批为小项写明原因即通过，目标最终 `userPriority:true` 放行；错误点名目标与小项编号并给出三种以内改法（工具错误在 200 字脱敏限长内）。
