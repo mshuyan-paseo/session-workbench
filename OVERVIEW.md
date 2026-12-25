@@ -6,6 +6,10 @@
 
 ### Unreleased
 
+- **R120 r4 极速1行修复：清零 r3 复审唯一阻断 R3-1（无按钮时不得多加4px gap，近阈值溢出0.5~4.5px文本漏按钮）（同一分支 `fix/r120-choice-description-expand`，基于 `d8f6b407` 追加提交不 amend；版本保持 0.6.4）**：
+  - `client/choices/choice-card.tsx:434` 将恒定完整行宽修正为 `descRect.width + (toggleWidth > 0 ? toggleWidth + DESCRIPTION_TOGGLE_GAP_PX : 0)`：无按钮时严格取整行 `descRect.width`，仅按钮真实渲染时才补回 `toggleWidth + 4px gap`；r3 的 `ResizeObserver`/`window.resize` 动态重测、翻转才 setState/清展开态及 W1 归一化保持。
+  - `tests/choices-r120-browser.mjs` 增至 **29 checks**，新增近阈值回归：桌面1280下英文 `a×55+i` 固有宽≈367.998px、Windows路径 `…\resources\app\choices.jsx` 固有宽≈367.0195px，相对无按钮364px分别溢出≈3.998/3.0195px，修复后初始即出按钮并可展开16→32px零横溢；移动375px下 `中×25` 固有宽300px>297px溢出3px，初始即出按钮、触控展开16→32px零横溢，375→390自动消失恢复单行清展开态、再回375重现默认折叠16px且不振荡。旧 `d8f6b407` 实测新增第29条红（desktop english=0/path=0、mobile375 actual=0；原28条仍绿）→ 修复后 **29/29全绿**；同步 REQ-52 与报告 `artifacts/work-240-SW-r120/report-240-SW-r120-r4.md`（不入 Git）。
+
 - **R120 r3 闪电收口：清零 r2 复审唯一阻断 R2-1（动态 resize/compact/字号/内容变化失效）+ 可选 W1（独立 `\r` 折行）（同一分支 `fix/r120-choice-description-expand`，基于 `a9172eba` 追加提交不 amend；版本保持 0.6.4）**：
   - **R2-1 恒定完整行宽 + ResizeObserver，零冻结零振荡**：`client/choices/choice-card.tsx` 取消 r2 的一次性冻结跳过；给 `descriptionToggle` 的独立 `Pressable` 绑真实 DOM ref，每次重测用 `fullAvailableWidth = descRect.width`（无按钮）或 `descRect.width + toggleRect.width + 4`（已渲染按钮，ROW_GAP=4），与真实字体 `intrinsicWidth` 比较。按钮出现/消失前后对照同一完整行宽，彻底免疫占位收缩反馈；卡片根 `View` 挂 `ResizeObserver`，无RO回退 `window.resize`，卸载 `disconnect`/`removeEventListener`；每次提交 layout effect 重测（compact/sm/description props 变化），仅 `needsExpand` 真正翻转才 setState，变回放得下时同步清除残留展开态。Native 非Web `onTextLayout`/`onLayout` 路径保留。
   - **W1 展示换行归一化**：`description-overflow.ts` 导出 `normalizeChoiceDescriptionNewlines`（`\r\n`/独立 `\r`→`\n`，幂等不改入参）；row/quick description、`itemDetailBlock` detail、背景 detail 仅展示时归一化，原始 schema/payload 不改；含独立 CR 仍强制展开并真实多行。测试宿主 `tests/choices-host.jsx` 的 `Pressable` 补 `forwardRef` 转发 DOM ref，并新增仅供动态字号回归的 `setFontSize`。

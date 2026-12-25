@@ -431,7 +431,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         const toggleRect = toggleEl.getBoundingClientRect();
         if (toggleRect.width > 0) toggleWidth = toggleRect.width;
       }
-      const fullAvailableWidth = descRect.width + toggleWidth + DESCRIPTION_TOGGLE_GAP_PX;
+      const fullAvailableWidth = descRect.width + (toggleWidth > 0 ? toggleWidth + DESCRIPTION_TOGGLE_GAP_PX : 0);
       const normalized = normalizeChoiceDescriptionNewlines(description);
       if (normalized.includes("\n")) {
         measuredItems.push([id, { needsExpand: true, source: "web-intrinsic", availableWidth: fullAvailableWidth }]);

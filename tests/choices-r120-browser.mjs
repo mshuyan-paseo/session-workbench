@@ -1452,6 +1452,107 @@ try {
     }
   });
 
+  // ======================= R120 r4（240-F2 r3 复审唯一阻断 R3-1：无按钮时不得多加 4px gap） =======================
+  const R4_EN = 'a'.repeat(55) + 'i'; // 真实字体固有宽≈367.998px：桌面无按钮完整行364px，真实溢出≈3.998px，旧代码无按钮也加4px → 368.5阈值漏判
+  const R4_PATH = 'C:\\AppData\\Local\\SessionWorkbench\\resources\\app\\choices.jsx'; // 真实字体固有宽≈367.0195px：真实溢出≈3.0195px，旧代码同样漏判
+  const R4_CJK25 = '中'.repeat(25); // 真实固有宽300px：375px compact完整行297px，真实溢出3px；390px完整行312px放得下
+
+  await check('R120 r4 R3-1 近阈值边界: 桌面1280下溢出约3~4px的英文/Windows路径与375px下25个中文(300px>297px溢出3px)初始即出现按钮、可展开零横溢；375↔390动态显隐清展开态无振荡', async () => {
+    const missing = [];
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r4 R3-1 桌面近阈值', [
+        { id: 'r4-en', label: '近阈值无空格英文', description: R4_EN },
+        { id: 'r4-path', label: '近阈值Windows路径', description: R4_PATH },
+      ]) }]);
+      await p.waitForTimeout(380);
+      const counts = { english: await descToggle(card, 'r4-en').count(), path: await descToggle(card, 'r4-path').count() };
+      if (counts.english !== 1 || counts.path !== 1) {
+        missing.push({ viewport: 'desktop1280', expected: { english: 1, path: 1 }, actual: counts });
+      } else {
+        evidence.r4 ??= {};
+        for (const [id, text, key] of [['r4-en', R4_EN, 'english'], ['r4-path', R4_PATH, 'path']]) {
+          const toggle = descToggle(card, id);
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+          const before = await descMetrics(card, id);
+          assert.equal(before.text, text);
+          assertCollapsed(before, `桌面 R3-1 近阈值 ${key} 初始`);
+          const toggleW = await r3ToggleBoxWidth(card, id);
+          const fullComputed = before.w + toggleW + 4;
+          assert.ok(Math.abs(fullComputed - 364) < 1, `桌面有按钮时恒定完整行宽仍应≈364，实际 ${before.w}+${toggleW}+4=${fullComputed}`);
+          await toggle.click();
+          await p.waitForTimeout(220);
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+          const expanded = await descMetrics(card, id);
+          assertExpandedFull(expanded, text, before.h, `桌面 R3-1 近阈值 ${key} 展开`);
+          const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+          assert.ok(inner.sw <= inner.cw + 1, `桌面 R3-1 近阈值 ${key} 展开后中间ScrollView零横溢 ${JSON.stringify(inner)}`);
+          await assertNoHorizontalOverflow(p, card);
+          evidence.r4[`desktop-${key}`] = { intrinsicWidth: key === 'english' ? 367.998 : 367.0195, noButtonFullWidth: 364, overflowPx: key === 'english' ? 3.998 : 3.0195, descWWithToggle: before.w, toggleW, fullWidthComputed: fullComputed, collapsedH: before.h, expandedH: expanded.h };
+        }
+      }
+      await closePanel(p);
+    });
+
+    await withFreshR2Page({ width: 375, height: 844 }, true, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r4 R3-1 移动375近阈值', [{ id: 'r4-cjk25', label: '近阈值25个中文', description: R4_CJK25 }]) }]);
+      const toggle = descToggle(card, 'r4-cjk25');
+      await p.waitForTimeout(380);
+      const initialCount = await toggle.count();
+      if (initialCount !== 1) {
+        missing.push({ viewport: 'mobile375-cjk25', expected: 1, actual: initialCount });
+      } else {
+        const desc = descEl(card, 'r4-cjk25');
+        await desc.evaluate(el => { window.__r4CjkNode = el; });
+        const before = await descMetrics(card, 'r4-cjk25');
+        assert.equal(before.text, R4_CJK25);
+        assertCollapsed(before, '375 中文25字初始');
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        const toggleW = await r3ToggleBoxWidth(card, 'r4-cjk25');
+        const fullComputed = before.w + toggleW + 4;
+        assert.ok(Math.abs(fullComputed - 297) < 1, `375有按钮时恒定完整行宽应≈297（无按钮297，真实固有300溢出3），实际 ${before.w}+${toggleW}+4=${fullComputed}`);
+        await toggle.tap();
+        await p.waitForTimeout(220);
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+        const expanded = await descMetrics(card, 'r4-cjk25');
+        assertExpandedFull(expanded, R4_CJK25, before.h, '375 中文25字展开');
+        assert.ok(expanded.h > before.h + 8, `25中文300px在压缩后可用宽真实折成多行，高度 ${before.h}→${expanded.h}`);
+        const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+        assert.ok(inner.sw <= inner.cw + 1, `375 中文25字展开中间ScrollView零横溢 ${JSON.stringify(inner)}`);
+        await assertNoHorizontalOverflow(p, card);
+        await p.waitForTimeout(420);
+        assert.equal(await toggle.count(), 1, '375按钮出现后占位不振荡，等待420ms仍保持');
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+
+        await p.setViewportSize({ width: 390, height: 844 });
+        await toggle.waitFor({ state: 'detached', timeout: 5000 });
+        await p.waitForTimeout(320);
+        assert.equal(await desc.evaluate(el => el === window.__r4CjkNode), true, '375→390同一说明DOM节点未重挂载');
+        assert.equal(await descToggle(card, 'r4-cjk25').count(), 0, '390完整行312px > 中文25字300px，放得下后按钮自动消失');
+        const widened = await descMetrics(card, 'r4-cjk25');
+        assert.equal(widened.text, R4_CJK25);
+        assertCollapsed(widened, '390 中文25字自动恢复完整单行');
+        assert.ok(widened.scrollW <= widened.clientW + 1, `390中文25字放得下无裁切 ${widened.scrollW}/${widened.clientW}`);
+        await p.waitForTimeout(260);
+        assert.equal(await descToggle(card, 'r4-cjk25').count(), 0, '390放得下后不振荡复出');
+
+        await p.setViewportSize({ width: 375, height: 844 });
+        await descToggle(card, 'r4-cjk25').waitFor({ state: 'visible', timeout: 5000 });
+        await p.waitForTimeout(240);
+        assert.equal(await desc.evaluate(el => el === window.__r4CjkNode), true, '375→390→375同一说明DOM节点未重挂载');
+        assert.equal(await descToggle(card, 'r4-cjk25').getAttribute('aria-expanded'), 'false', '缩回375重现有按钮但必须默认折叠（390时已清展开态）');
+        const back = await descMetrics(card, 'r4-cjk25');
+        assertCollapsed(back, '缩回375重现为折叠16px单行入口');
+        assert.ok(back.h < expanded.h - 8, '旧展开高度不得残留');
+        await p.waitForTimeout(420);
+        assert.equal(await descToggle(card, 'r4-cjk25').count(), 1, '375重现后保持稳定不振荡');
+        evidence.r4 ??= {};
+        evidence.r4['mobile375-cjk25'] = { intrinsicWidth: 300, noButtonFullWidthAt375: 297, overflowPx: 3, descWWithToggle: before.w, toggleW, fullWidthComputed: fullComputed, collapsedAt375: before.h, expandedAt375: expanded.h, widthAt390: widened.w, heightBackAt375: back.h };
+      }
+      await closePanel(p);
+    });
+    assert.deepEqual(missing, [], `R3-1近阈值漏报（旧实现无按钮也加4px gap）: ${missing.map(x => `${x.viewport} expected=${JSON.stringify(x.expected)} actual=${JSON.stringify(x.actual)}`).join('；')}`);
+  });
+
   if (errors.length) {
     failures.push({ name: 'pageerror', message: sanitizeError(errors.join('\n')) });
     console.error('PAGE ERRORS:\n' + errors.join('\n'));
