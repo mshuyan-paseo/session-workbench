@@ -5,8 +5,11 @@
  *  - `subscribe(observer)` 立即投递当前 snapshot，随后投递 update(message)；
  *  - 订阅请求失败时 SDK 调用 observer.error(error) 并 release 自己；
  *  - `ready` 拒绝 / `list` 拒绝即首次启动失败，调用方必须清理并自动重试，绝不能永久锁死；
- *  - 传输层断开由 SDK 自己 restore 后重新投递 snapshot，但 observation error 或本地关闭回调
- *    需由 store 释放旧句柄并走同一有界退避重建。
+ *  - 真实 SubscriptionObserver 只有 snapshot/update/binary?/error?（无 close/onClose）；传输层断开重连由
+ *    SDK OwnedSubscriptions.restore() 复用同一句柄并经 observer.snapshot 重新投递最新全量快照；
+ *    store 对后续 snapshot 必须完整原子替换 fields（清除新快照中已缺席的旧会话）。
+ *  - 订阅请求失败时 SDK 调用 observer.error(error) 并 release 自己；observation error 由 store
+ *    释放旧句柄并走同一有界退避重建。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -209,15 +212,14 @@ test("R111 已建立订阅触发 error：清空旧字段、释放句柄并按退
   }
 });
 
-test("R111 已建立订阅触发关闭回调：释放旧句柄并按退避自动重建", async () => {
+test("R111 真实 SubscriptionObserver 契约：仅注册 snapshot/update/error，不虚构 close/onClose 回调", async () => {
   const paseo = retryPaseo([
     { kind: "ok", entries: [entry("a", { waitingOn: 2 })] },
-    { kind: "ok", entries: [entry("a", { waitingOn: 9 })] },
   ]);
   const scheduler = manualScheduler();
   const store = createGoalLiveStore(paseo, {
-    baseDelayMs: 25,
-    maxDelayMs: 100,
+    baseDelayMs: 20,
+    maxDelayMs: 80,
     setTimer: scheduler.setTimer,
     clearTimer: scheduler.clearTimer,
     warn: () => {},
@@ -225,18 +227,61 @@ test("R111 已建立订阅触发关闭回调：释放旧句柄并按退避自动
   try {
     await store.start();
     assert.equal(store.get("a")?.waitingOn, 2);
-    const firstObserver = paseo.observers[0];
-    assert.equal(typeof firstObserver.close, "function", "store 必须注册关闭回调入口");
-    firstObserver.close();
+    const observer = paseo.observers[0];
+    assert.equal(typeof observer.snapshot, "function", "真实 SubscriptionObserver 必须有 snapshot");
+    assert.equal(typeof observer.update, "function", "真实 SubscriptionObserver 必须有 update");
+    assert.equal(typeof observer.error, "function", "真实 SubscriptionObserver 必须有 error");
+    assert.equal("close" in observer, false, "真实 SubscriptionObserver 无 close 回调，store 不得虚构");
+    assert.equal("onClose" in observer, false, "真实 SubscriptionObserver 无 onClose 回调，store 不得虚构");
+    assert.deepEqual(Object.keys(observer).sort(), ["error", "snapshot", "update"], "仅注册真实存在的观察者方法");
+  } finally {
+    store.stop();
+  }
+});
+
+test("R111 真实 OwnedSubscriptions 静默重连：同一订阅再次 snapshot 完整原子替换 fields，清除缺席旧会话且同值不通知", async () => {
+  const paseo = retryPaseo([
+    { kind: "ok", entries: [entry("a", { waitingOn: 2 }), entry("b", { waitingOn: 3 })] },
+  ]);
+  const scheduler = manualScheduler();
+  const store = createGoalLiveStore(paseo, {
+    baseDelayMs: 20,
+    maxDelayMs: 80,
+    setTimer: scheduler.setTimer,
+    clearTimer: scheduler.clearTimer,
+    warn: () => {},
+  } as any);
+  try {
+    await store.start();
+    assert.equal(store.get("a")?.waitingOn, 2);
+    assert.equal(store.get("b")?.waitingOn, 3);
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => { notifications += 1; });
+    const observer = paseo.observers[0];
+    // 真实 OwnedSubscriptions.restore()：传输层断线重连复用同一 observer，重新投递最新全量 snapshot。
+    observer.snapshot({ entries: [entry("b", { waitingOn: 5 }), entry("c", { waitingOn: 1 })] });
     await flush();
-    assert.equal(store.get("a"), null, "订阅关闭后必须清空旧字段");
-    assert.ok(paseo.releases[0]! >= 1, "关闭后必须释放旧订阅句柄");
-    assert.equal(scheduler.timers.length, 1);
-    assert.equal(scheduler.timers[0]!.ms, 25);
-    scheduler.timers[0]!.callback();
+    assert.equal(store.get("a"), null, "新快照中已缺席的旧会话字段必须被清除，绝不残留");
+    assert.equal(store.get("b")?.waitingOn, 5, "仍在快照中的会话更新为最新字段");
+    assert.equal(store.get("c")?.waitingOn, 1, "新出现的会话写入");
+    assert.equal(notifications, 1, "一次重连 snapshot 必须原子替换并只通知 React 一次");
+    assert.equal(paseo.listCalls, 1, "同一订阅静默重连快照不新建连接");
+    const snapB = store.getSnapshot("b");
+    const snapC = store.getSnapshot("c");
+    // 后续同值 snapshot 仍应保持引用稳定且不重复通知。
+    observer.snapshot({ entries: [entry("b", { waitingOn: 5 }), entry("c", { waitingOn: 1 })] });
     await flush();
-    assert.equal(paseo.listCalls, 2, "关闭后应自动重建订阅");
-    assert.equal(store.get("a")?.waitingOn, 9);
+    assert.equal(notifications, 1, "同值 snapshot 重投不通知");
+    assert.equal(store.getSnapshot("b"), snapB, "未变化会话引用稳定");
+    assert.equal(store.getSnapshot("c"), snapC, "未变化会话引用稳定");
+    // 空快照清除全部缺席会话。
+    observer.snapshot({ entries: [] });
+    await flush();
+    assert.equal(store.get("a"), null);
+    assert.equal(store.get("b"), null);
+    assert.equal(store.get("c"), null);
+    assert.equal(notifications, 2, "空快照原子清空剩余旧会话并通知一次");
+    unsubscribe();
   } finally {
     store.stop();
   }

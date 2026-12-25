@@ -350,3 +350,115 @@ test("R110 旧数据兼容：缺省 delivery 的旧文档按 sendFailed 解释�
     await failedService.dispose();
   }
 });
+
+test("R110-r2 时间线核对：同 id 但无有效 turnId 的 rejected user_message wire 投影 → unknown 转可重试 failed，不补记 sent", { timeout: 5000 }, async () => {
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    for (const variant of [
+      { name: "无 turnId 字段（rejected wire 投影）", options: { turnId: null } },
+      { name: "空串 turnId", options: { turnId: "" } },
+      { name: "纯空白 turnId", options: { turnId: "   " } },
+      { name: "非字符串 turnId", options: { turnId: 123 } },
+    ]) {
+      const paseo = createFakePaseo();
+      paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
+      const expectedId = choiceSubmitMessageId("a1", "c-1");
+      paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>", variant.options as any);
+      const harness = createHarness(paseo.api);
+      const handlers = createChoiceHandlers() as any;
+      try {
+        await handlers.recoverPending(paseo.api);
+        const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
+        assert.equal((persisted as any).delivery, "failed", `${variant.name}: 缺少 accepted turnId 只能转可重试 failed，绝不能补记 sent`);
+        assert.equal(persisted.sendFailed, true, `${variant.name}: sendFailed 必须为 true`);
+        assert.equal(paseo.calls.send.length, 0, `${variant.name}: unknown 不得自动重投`);
+        const out = await handlers.control({ agentId: "a1", action: "get" }, harness.context);
+        assert.equal(out.cards[0].state, "send_failed", `${variant.name}: 视图应为可重试发送失败`);
+      } finally {
+        await handlers.dispose();
+      }
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("R110-r2 时间线核对：显式 rejected:true 或 outcome:rejected 即使带 turnId 也绝不判 delivered", { timeout: 5000 }, async () => {
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    for (const variant of [
+      { name: "item.rejected:true + 有效 turnId", options: { turnId: "turn-rejected-1", item: { rejected: true } } },
+      { name: "entry.rejected:true + 有效 turnId", options: { turnId: "turn-rejected-2", entry: { rejected: true } } },
+      { name: "entry.outcome:rejected + 有效 turnId", options: { turnId: "turn-rejected-3", entry: { outcome: "rejected" } } },
+      { name: "item.outcome:rejected + 无 turnId", options: { turnId: null, item: { outcome: "rejected" } } },
+    ]) {
+      const paseo = createFakePaseo();
+      paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
+      const expectedId = choiceSubmitMessageId("a1", "c-1");
+      paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>", variant.options as any);
+      const harness = createHarness(paseo.api);
+      const handlers = createChoiceHandlers() as any;
+      try {
+        await handlers.recoverPending(paseo.api);
+        const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
+        assert.equal((persisted as any).delivery, "failed", `${variant.name}: 显式 rejected 记录绝不能补记 sent`);
+        assert.equal(persisted.sendFailed, true);
+        assert.equal(paseo.calls.send.length, 0, `${variant.name}: rejected 记录应转可重试而非自动重投`);
+        const out = await handlers.control({ agentId: "a1", action: "get" }, harness.context);
+        assert.equal(out.cards[0].state, "send_failed");
+      } finally {
+        await handlers.dispose();
+      }
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("R110-r2 时间线核对：响应缺 entries 或 entries 非数组 → unknown，不判 absent、不重投、不补记 sent", { timeout: 5000 }, async () => {
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    for (const variant of [
+      { name: "缺 entries", response: { hasOlder: false, error: null, direction: "tail" } },
+      { name: "entries 为对象", response: { entries: {}, hasOlder: false, error: null } },
+      { name: "entries 为 null", response: { entries: null, hasOlder: false, error: null } },
+      { name: "entries 为字符串", response: { entries: "not-array", hasOlder: false, error: null } },
+    ]) {
+      const paseo = createFakePaseo();
+      paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
+      paseo.setTimelineResponse(variant.response);
+      const handlers = createChoiceHandlers() as any;
+      try {
+        await handlers.recoverPending(paseo.api);
+        const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
+        assert.equal((persisted as any).delivery, "failed", `${variant.name}: 畸形响应必须按 unknown 转可重试 failed`);
+        assert.equal(persisted.sendFailed, true);
+        assert.equal(paseo.calls.send.length, 0, `${variant.name}: 畸形响应绝不能被当 absent 触发重投`);
+      } finally {
+        await handlers.dispose();
+      }
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("R110-r2 时间线核对：带有效非空 turnId 的 accepted user_message 正常补记 sent 且零重投", { timeout: 5000 }, async () => {
+  const paseo = createFakePaseo();
+  paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
+  const expectedId = choiceSubmitMessageId("a1", "c-1");
+  paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>", { turnId: "turn-accepted-r2" });
+  const handlers = createChoiceHandlers() as any;
+  try {
+    await handlers.recoverPending(paseo.api);
+    assert.equal(paseo.calls.send.length, 0, "accepted 正证据应补记且不重投");
+    const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
+    assert.equal((persisted as any).delivery, "sent");
+    assert.equal(persisted.sendFailed, false);
+  } finally {
+    await handlers.dispose();
+  }
+});

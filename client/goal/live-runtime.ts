@@ -10,13 +10,17 @@ import { sanitizeText } from "../../shared/sanitize.ts";
  * usePaseo().agents.list({subscribe}) 的 OwnedSubscription 补齐实时字段，喂给与服务端同一个
  * deriveGoalRuntime。绿色/蓝色仍只由实时快照证明，铁律不破。
  *
- * 真实 Paseo 0.22.4 契约：
+ * 真实 Paseo 0.22.4 契约（@getpaseo/client SubscriptionObserver 仅 snapshot/update/binary?/error?，
+ * 没有 close/onClose 回调，store 不注册任何虚构方法）：
  *  - `paseo.agents.list({subscribe:{}})` 返回 `{...snapshot, subscription}`；subscription 有
  *    `subscribe(observer)`（立即投递当前 snapshot；之后 update(message)；请求失败 error(error)）、
- *    `release()`；SDK 在传输断开时自行 restore 并重新投递 snapshot；
+ *    `release()`；
+ *  - 传输断开/重连由 SDK OwnedSubscriptions.restore() 复用同一订阅句柄并经 observer.snapshot 重新投递
+ *    最新全量快照；store 对后续 snapshot 必须完整原子替换 fields（清除新快照中已缺席的旧会话），
+ *    值未变化时保持引用稳定且不通知；
  *  - `list` 拒绝/`ready` 拒绝 → 首次启动失败：不锁死 started，清残余句柄后按有界指数退避
  *    （1s→2s→4s…封顶30s）自动重试；再次 start() 取消防退避定时器立即唤醒，并发 start 复用同一在途尝试；
- *  - 已建立订阅收到 error / 关闭回调 → 取消本地 observer、释放旧句柄、清空失效字段并通知 React
+ *  - 已建立订阅收到 error(error) → 取消本地 observer、释放旧句柄、清空失效字段并通知 React
  *    立即退回未知态，再走同一有界退避重建；
  *  - stop() 取消退避定时器、使在途启动失效（返回后立即 release 且不写入）、释放当前句柄，卸载后绝不重试；
  *  - 失败日志统一脱敏限长（sanitizeText ≤200）并按签名节流去重，有界表不刷爆日志。
@@ -161,15 +165,8 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     try { warn(line); } catch { /* 日志出口失败绝不影响观察重试 */ }
   };
 
-  const apply = (payload: AgentUpdatePayload) => {
-    if (!payload || typeof payload !== "object") return;
-    if (payload.kind === "remove") {
-      if (payload.agentId && fields.delete(payload.agentId)) notify();
-      return;
-    }
-    const agent = payload.agent;
-    if (!agent?.id) return;
-    const prev = fields.get(agent.id) ?? null;
+  /** 从一条全量/增量 agent 快照构建本模块关心的字段；部分 upsert 缺 metadata 时沿用 prev 的有效值。 */
+  const buildFields = (agent: NonNullable<AgentUpdatePayload["agent"]>, prev: GoalLiveFields | null): GoalLiveFields => {
     const incomingMetadata = metadataRecord(agent.metadata);
     // 优先最新有效数据：部分 upsert 未携带 metadata 时保留既有有效元数据，不丢失待确认状态。
     const metadata = incomingMetadata ?? prev?.metadata ?? null;
@@ -188,8 +185,50 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     };
     if (Array.isArray(agent.pendingPermissions)) next.pendingPermissions = agent.pendingPermissions.length;
     else if (typeof agent.pendingPermissions === "number") next.pendingPermissions = agent.pendingPermissions;
+    return next;
+  };
+
+  const apply = (payload: AgentUpdatePayload) => {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.kind === "remove") {
+      if (payload.agentId && fields.delete(payload.agentId)) notify();
+      return;
+    }
+    const agent = payload.agent;
+    if (!agent?.id) return;
+    const prev = fields.get(agent.id) ?? null;
+    const next = buildFields(agent, prev);
     if (sameFields(prev, next)) return; // 值未变化：保持同一引用，不通知。
     fields.set(agent.id, next);
+    notify();
+  };
+
+  /**
+   * R111-r2：全量 snapshot 完整原子替换 fields。
+   * OwnedSubscriptions.restore() 静默重连复用同一 observer 并重投最新全量 snapshot——新快照中已缺席的
+   * 旧会话必须删除，仍在且字段未变化者保持原引用，所有增删改完成后只 notify 一次（React 原子看到新世界）。
+   */
+  const replaceFromSnapshot = (entries: readonly unknown[]) => {
+    const next = new Map<string, GoalLiveFields>();
+    for (const rawEntry of entries) {
+      const agent = (rawEntry as { agent?: NonNullable<AgentUpdatePayload["agent"]> } | null)?.agent;
+      if (!agent?.id) continue;
+      const prev = fields.get(agent.id) ?? null;
+      const built = buildFields(agent, prev);
+      next.set(agent.id, prev && sameFields(prev, built) ? prev : built);
+    }
+    let changed = next.size !== fields.size;
+    if (!changed) {
+      for (const [agentId, value] of next) {
+        if (fields.get(agentId) !== value) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+    fields.clear();
+    for (const [agentId, value] of next) fields.set(agentId, value);
     notify();
   };
 
@@ -232,7 +271,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
 
   const isActive = (conn: LiveConnection): boolean => !stopped && currentConn === conn && !conn.closed;
 
-  /** 已建立订阅遇 error/关闭或订阅建立异常：释放旧句柄、标记需重建、清空旧字段通知未知态，再退避重建。 */
+  /** 已建立订阅遇真实 observer.error 或订阅建立异常：释放旧句柄、标记需重建、清空旧字段通知未知态，再退避重建。 */
   const breakConnection = (conn: LiveConnection, kind: string, error: unknown) => {
     if (conn.closed || stopped || currentConn !== conn) return;
     conn.closed = true;
@@ -269,22 +308,18 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     currentConn = conn;
     let unsubscribe: (() => void) | null = null;
     try {
-      for (const entry of result.entries ?? []) {
-        const agent = (entry as { agent?: any }).agent;
-        if (agent?.id) apply({ kind: "upsert", agent });
-      }
+      replaceFromSnapshot(Array.isArray(result.entries) ? result.entries : []);
       unsubscribe = subscription.subscribe({
         snapshot: (snap: any) => {
           if (!isActive(conn)) return;
-          for (const entry of snap?.entries ?? []) apply({ kind: "upsert", agent: (entry as any).agent });
+          if (!Array.isArray(snap?.entries)) return;
+          replaceFromSnapshot(snap.entries);
         },
         update: (message: any) => {
           if (!isActive(conn)) return;
           if (message?.type === "agent_update") apply(message.payload);
         },
         error: (error: unknown) => { breakConnection(conn, "订阅失败", error); },
-        close: (error?: unknown) => { breakConnection(conn, "订阅关闭", error ?? new Error("订阅已关闭")); },
-        onClose: (error?: unknown) => { breakConnection(conn, "订阅关闭", error ?? new Error("订阅已关闭")); },
       } as any);
       if (typeof unsubscribe === "function") conn.unsubscribe = unsubscribe;
     } catch (error) {
@@ -299,7 +334,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       return;
     }
     if (conn.closed) {
-      // observer 在 subscribe 同步投递期间即报错/关闭：确保返回的本地退订函数也被清理，状态由 breakConnection 负责。
+      // observer 在 subscribe 同步投递期间即报错：确保返回的本地退订函数也被清理，状态由 breakConnection 负责。
       try { unsubscribe?.(); } catch { /* best effort */ }
       conn.unsubscribe = null;
       return;

@@ -34,18 +34,37 @@ export function createFakePaseo() {
   /** R110：按真实 Paseo 0.22.4 fetch_agent_timeline_response 形状记录已提交的用户消息。 */
   const timelines = new Map<string, any[]>();
   let timelineError: Error | null = null;
+  /** R2：畸形时间线响应注入（缺 entries / entries 非数组等），直接作为 refetch 返回值。 */
+  let timelineResponseOverride: any = undefined;
   let sendFailure: Error | null = null;
-  const pushTimelineUserMessage = (agentId: string, messageId: string, text = "<session-workbench-choices submitted>") => {
+  interface TimelineRowOptions {
+    /** 默认生成有效 accepted turnId；显式 null 省略该字段（rejected wire 投影）；空串/非字符串用于畸形用例。 */
+    turnId?: unknown;
+    item?: Record<string, unknown>;
+    entry?: Record<string, unknown>;
+  }
+  const pushTimelineUserMessage = (
+    agentId: string,
+    messageId: string,
+    text = "<session-workbench-choices submitted>",
+    options: TimelineRowOptions = {},
+  ) => {
     const rows = timelines.get(agentId) ?? [];
-    rows.push({
+    const row: any = {
       provider: "test",
-      item: { type: "user_message", text, messageId, clientMessageId: messageId },
+      item: { type: "user_message", text, messageId, clientMessageId: messageId, ...(options.item ?? {}) },
       timestamp: new Date().toISOString(),
       seqStart: rows.length + 1,
       seqEnd: rows.length + 1,
       sourceSeqRanges: [{ startSeq: rows.length + 1, endSeq: rows.length + 1 }],
       collapsed: [],
-    });
+      ...(options.entry ?? {}),
+    };
+    // 真实 accepted 入回合记录必带非空 turnId（agent-manager.js recordSubmittedPrompt options.turnId）。
+    if (options.turnId === null) delete row.turnId;
+    else if (options.turnId !== undefined) row.turnId = options.turnId;
+    else row.turnId = `turn-accepted-${rows.length + 1}`;
+    rows.push(row);
     timelines.set(agentId, rows);
   };
   const ensureRecord = (agentId: string): FakeAgentRecord => {
@@ -117,6 +136,7 @@ export function createFakePaseo() {
             async refetch(options?: any) {
               calls.timelineRefetch.push({ agentId, options });
               if (timelineError) throw timelineError;
+              if (timelineResponseOverride !== undefined) return timelineResponseOverride;
               const entries = [...(timelines.get(agentId) ?? [])];
               return {
                 type: "fetch_agent_timeline_response",
@@ -151,6 +171,7 @@ export function createFakePaseo() {
     api, agents, calls, failWrites, failReads, ensureRecord,
     failNextSend(message: string) { sendFailure = new Error(message); },
     setTimelineFailure(error: Error | null) { timelineError = error; },
+    setTimelineResponse(response: any) { timelineResponseOverride = response; },
     pushTimelineUserMessage,
     seedDoc(agentId: string, doc: ChoicesDoc) { ensureRecord(agentId).metadata[CHOICES_METADATA_KEY] = doc; },
     readDoc(agentId: string): ChoicesDoc | null {
