@@ -9,7 +9,7 @@ import {
 } from "../../shared/contracts";
 import { toRequirementBriefItem } from "../../shared/requirements";
 import { legacySessionFileFor } from "../../server/requirements/store";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * 派单 240-B：R91 归属登记（assignees）与 R92 需求 upsert 硬约束（整批拒绝、零落盘）。
@@ -364,6 +364,7 @@ describe("R92.1 开工顺序硬约束（整批拒绝、零落盘）", () => {
 
     const g = await fixture("r92-order-not-advanceable-");
     try {
+      seedActiveChoiceCard(g.paseo, "agent-a");
       const seeded = await g.callUpsert("agent-a", [
         { title: "被等的大前置", size: "large", status: "pending" },
         { title: "受阻小修", size: "small", status: "pending", blockedBy: [{ id: "R1", evidence: "改同一处代码：shared/a.ts" }] },

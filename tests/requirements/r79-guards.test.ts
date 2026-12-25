@@ -11,7 +11,7 @@ import {
   REQUIREMENT_LIST_TOOL,
   REQUIREMENT_UPSERT_TOOL,
 } from "../../server/requirements/agent-tools";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * 派单 210（R79）先红后绿回归：
@@ -461,6 +461,7 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
   it("R79 服务端顺序：小需求状态置回 pending 当次 upsert 立即弹顺序提醒", async () => {
     const f = await fixture("r79-svc-back-pending-");
     try {
+      seedActiveChoiceCard(f.paseo, "agent-a");
       const first = await f.callUpsert("agent-a", [
         { title: "大重构", size: "large", status: "in_progress", doneWhen: "全量回归通过" },
         { title: "等用户的小修", size: "small", status: "waiting", changeNote: "等用户确认" },

@@ -93,10 +93,20 @@ export const requirementItemSchema = z.object({
   /** R91：登记到本需求的子会话 agentId（完整 UUID、去重、≤10）；旧数据没有该字段照常读取。 */
   assignees: z.array(requirementAssigneeSchema).max(REQUIREMENT_ASSIGNEE_LIMIT).optional(),
   /**
+   * R112：waiting 需求可选精准绑定的活跃待确认卡片编号（如 c-1，≤64）。
+   * 旧数据无此字段照常读取（守卫退化为“当前会话至少有一张活跃待确认卡”）；离开 waiting 时程序自动清除。
+   */
+  waitingCardId: z.string().min(1).max(64).optional(),
+  /**
    * 存储层内部恢复位：记录被并入前的原状态，仅供拆回（清空 mergedInto）时恢复原状态。
    * 不作为工具入参、精简回显或面板展示；旧版插件剥离未知字段时不影响原文与历史。
    */
   mergedFromStatus: requirementStatusSchema.optional(),
+  /**
+   * R112 r2 / F2 存储层内部恢复位：并入前为 waiting 且已有精确卡片绑定时保存原 waitingCardId，
+   * 供拆回时在同快照仍活跃的前提下精确恢复；不作为工具入参、精简回显或面板展示。
+   */
+  mergedFromWaitingCardId: z.string().min(1).max(64).optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 }).passthrough();
@@ -124,6 +134,8 @@ export const requirementBriefItemSchema = z.object({
   batch: z.string().max(80).optional(),
   mergedInto: z.string().min(1).max(32).optional(),
   assignees: z.array(requirementAssigneeSchema).max(REQUIREMENT_ASSIGNEE_LIMIT).optional(),
+  /** R112：waiting 条目可选绑定卡编号，随精简回显返回；非 waiting/未绑定不输出。 */
+  waitingCardId: z.string().min(1).max(64).optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;

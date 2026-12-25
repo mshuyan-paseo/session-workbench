@@ -6,6 +6,7 @@ import { createRequirementChecklistServer } from "../../server/requirements/inde
 import { REQUIREMENT_LIST_TOOL, REQUIREMENT_UPSERT_TOOL } from "../../server/requirements/agent-tools";
 import { METADATA_KEY, type RequirementSessionDoc } from "../../shared/contracts";
 import type { RequirementView } from "../../shared/contracts";
+import { CHOICES_METADATA_KEY, choicesDocSchema } from "../../shared/choices";
 
 /**
  * 官方 agent.metadata 架构的共享测试替身。
@@ -100,6 +101,38 @@ export function createFakePaseo() {
 }
 
 export type FakePaseo = ReturnType<typeof createFakePaseo>;
+
+/**
+ * R112：为只验证需求其它语义的既有夹具播种一张当前活跃待确认卡（真实 Date.now 验证期）。
+ * waiting 硬约束/守卫失联专项测试不调用本函数，或另行撤回/过期后再断言。
+ */
+export function seedActiveChoiceCard(paseo: FakePaseo, agentId: string, cardId = "c-active"): void {
+  const now = Date.now();
+  const doc = choicesDocSchema.parse({
+    version: 1,
+    agentId,
+    nextSeq: 2,
+    archivedAt: null,
+    updatedAt: now,
+    cards: {
+      [cardId]: {
+        cardId,
+        inputKey: `seed-${cardId}`,
+        title: "测试用活跃待确认卡",
+        mode: "single",
+        allowNote: false,
+        groups: [],
+        items: [{ id: "done", label: "我已完成" }],
+        actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+        createdAt: now,
+        expiresAt: now + 3_600_000,
+        submission: null,
+        resolved: null,
+      },
+    },
+  });
+  paseo.ensureRecord(agentId).metadata[CHOICES_METADATA_KEY] = doc;
+}
 
 export function createHarness(paseo: FakePaseo["api"]) {
   const hooks = new Map<string, HookFn>(), handlers = new Map<string, HookFn>();

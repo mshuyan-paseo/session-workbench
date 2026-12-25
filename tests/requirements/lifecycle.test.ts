@@ -5,7 +5,7 @@ import { METADATA_KEY } from "../../shared/contracts";
 import { HIDDEN_VIEW } from "../../shared/requirements";
 import { RequirementService } from "../../server/requirements/service";
 import { MIGRATION_MARKER } from "../../server/requirements/migration";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * agent.metadata 架构的生命周期集成测试（真实 SDK 入口 + 假官方 PaseoApi）。
@@ -201,6 +201,7 @@ describe("清理已结束需求 clear_closed", () => {
   it("清理保留 waiting：待确认条目与 pending/in_progress 一样绝不被 clear_closed 移除", async () => {
     const f = await fixture("req-clear-waiting-");
     try {
+      seedActiveChoiceCard(f.paseo, "agent-a");
       await f.callUpsert("agent-a", [
         { title: "待办" },
         { title: "进行中", status: "in_progress" },

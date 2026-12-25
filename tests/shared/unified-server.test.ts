@@ -94,7 +94,11 @@ test("统一入口：R48 工具经真实 open.before 链提供给 Antigravity、
       const tools = (out?.tools ?? []) as Array<{ name: string }>;
       assert.equal(tools.filter(tool => tool.name === "request_user_choices").length, 1, `${name} 应恰好获得一次 request_user_choices`);
       const prompts = (out?.appendSystemPrompt ?? []) as string[];
-      assert.equal(prompts.filter(prompt => prompt.includes("request_user_choices")).length, 1, `${name} 应恰好注入一次卡片使用指引`);
+      // R112：需求提示词也硬性引用 request_user_choices（先发卡再标 waiting）；
+      // 专属确认卡片指引仍必须恰好注入一次（以卡片规范抬头识别，而非仅凭工具名出现次数）。
+      assert.equal(prompts.filter(prompt => prompt.includes("【确认卡片工具规范】")).length, 1, `${name} 应恰好注入一次卡片使用指引`);
+      assert.ok(prompts.some(prompt => prompt.includes("【确认卡片工具规范】") && prompt.includes("request_user_choices")), `${name} 卡片指引必须点名工具`);
+      assert.ok(prompts.some(prompt => prompt.includes("【需求清单工具规范】") && prompt.includes("request_user_choices")), `${name} 需求提示词必须要求先发卡再标 waiting`);
       assert.ok(tools.some(tool => tool.name === "requirement_list"), `${name} 仍保留需求工具`);
     }
     for (const over of [

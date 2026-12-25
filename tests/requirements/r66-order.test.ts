@@ -16,7 +16,7 @@ import {
   sortRequirements,
   toRequirementBriefItem,
 } from "../../shared/requirements";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * 派单 169（R66）回归：需求清单按剩余工作量排序、依赖必须有代码依据、
@@ -533,6 +533,7 @@ describe("R66 依赖自动解除与历史留痕", () => {
   it("等待者自身处于 waiting 或已完成时自动解除不擅自改状态；部分解除记部分历史", async () => {
     const f = await fixture("r66-unblock-waiting-");
     try {
+      seedActiveChoiceCard(f.paseo, "agent-a");
       await f.callUpsert("agent-a", [
         { title: "依赖一", status: "pending" },
         { title: "依赖二", status: "pending" },

@@ -32,6 +32,12 @@ export interface AgentMetadataAccess {
   ref(agentId: string): AgentMetadataHandle;
 }
 
+/** 同一次 tx.refresh() 快照里的需求文档与完整 agent.metadata（R112：choices 活跃卡从同一快照解析，零额外 RPC）。 */
+export interface RequirementSessionSnapshot {
+  doc: RequirementSessionDoc | null;
+  metadata: Readonly<Record<string, unknown>> | null;
+}
+
 /** Rename failures Windows reports while antivirus, an indexer or an editor briefly holds the target. */
 const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Bounded short backoff (ms) between rename retries; the initial attempt plus one per entry. */
@@ -131,17 +137,21 @@ export class RequirementStore {
    * 无损双键兼容：优先新键 session-workbench-requirements；新键不存在时无缝回退
    * 旧 requirement-checklist 键（历史会话零丢失）。
    */
-  async readSessionLocked(agentId: string): Promise<RequirementSessionDoc | null> {
+  async readSessionSnapshotLocked(agentId: string): Promise<RequirementSessionSnapshot> {
     const snapshot = await this.access.ref(agentId).refresh();
-    if (!snapshot?.agent) return null;
-    const metadata = snapshot.agent.metadata;
+    if (!snapshot?.agent) return { doc: null, metadata: null };
+    const metadata = snapshot.agent.metadata ?? null;
     const raw = metadata?.[METADATA_KEY] ?? metadata?.[LEGACY_METADATA_KEY];
-    if (raw === undefined || raw === null) return null;
+    if (raw === undefined || raw === null) return { doc: null, metadata };
     const parsed = requirementSessionSchema.safeParse(raw);
     if (!parsed.success || parsed.data.agentId !== agentId) {
       throw new Error(`会话 ${agentId} 的需求 metadata 损坏或归属不符，已保留原数据`);
     }
-    return parsed.data;
+    return { doc: parsed.data, metadata };
+  }
+
+  async readSessionLocked(agentId: string): Promise<RequirementSessionDoc | null> {
+    return (await this.readSessionSnapshotLocked(agentId)).doc;
   }
 
   /**

@@ -135,11 +135,14 @@ describe("状态实时同步契约", () => {
     expect(both).toContain("阶段验收或子任务回报后");
   });
 
-  it("双工具提示词要求阶段性交付后停下等待时当轮改标 waiting 并写清待确认事项", () => {
+  it("双工具提示词要求需用户操作/线下配合时先发待确认卡再标 waiting 并写清事项", () => {
     const both = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL, REQUIREMENT_UPSERT_TOOL])!;
     expect(both).toContain("waiting");
-    // 派单169 R66/追加一精简规范：停下等用户确认/拍板/补信息/外部恢复仍须当轮改标 waiting 并写 changeNote。
-    expect(both).toContain("停下等用户确认/拍板/补信息/外部恢复，当轮改标waiting+changeNote");
+    // R112 r2：需用户操作/线下配合/拍板/补信息时先发卡再标 waiting；纯外部自动等待无需用户操作保持 in_progress+remaining，勿标 waiting；篇幅仍守 R66 上限。
+    expect(both).toContain("需用户操作/线下配合/拍板/补信息：先request_user_choices发待确认卡再标waiting+changeNote");
+    expect(both).toContain("纯外部自动等待无需用户操作保持in_progress+remaining写明进度，勿标waiting");
+    expect(both).not.toContain("外部恢复");
+    expect(both).toContain("严禁只聊天");
     expect(both).toContain("勿挂in_progress");
     // 仅 upsert 可用时同样携带 waiting 规则；仅 list 可用时不泄漏 upsert 状态流转细节。
     const onlyUpsert = buildRequirementChecklistPrompt([REQUIREMENT_UPSERT_TOOL])!;
@@ -167,7 +170,11 @@ describe("状态实时同步契约", () => {
     expect(upsertTool.description).toContain("单项需求完成并验收确认后必须在当轮立即标为 done");
     expect(upsertTool.description).toContain("不要攒到全部完成再关闭");
     expect(upsertTool.description).toContain("waiting");
-    expect(upsertTool.description).toContain("当轮回复前改标 waiting");
+    expect(upsertTool.description).toContain("必须先发待确认卡片：调用 request_user_choices 发卡后再标 waiting");
+    expect(upsertTool.description).toContain("严禁只聊天文字提醒");
+    expect(upsertTool.description).toContain("纯外部自动等待无需用户操作保持 in_progress 并在 remaining 写明进度、勿标 waiting");
+    expect(upsertTool.description).toContain("waitingCardId");
+    expect(upsertTool.description).toContain("省略时自动绑定最新创建的活跃待确认卡，多卡并行建议显式传入以免绑错");
     expect(upsertTool.description).toContain("不要继续挂着 in_progress");
     const upsertInput = upsertTool.input as z.ZodObject;
     const itemsSchema = upsertInput.shape.items as z.ZodArray;
@@ -176,7 +183,7 @@ describe("状态实时同步契约", () => {
     expect(statusSchema.description).toContain("开工标 in_progress");
     expect(statusSchema.description).toContain("单项完成验收即当轮标 done");
     expect(statusSchema.description).toContain("waiting");
-    expect(statusSchema.description).toBe("pending/in_progress/waiting/done/cancelled；新增默认 pending，开工标 in_progress，阶段性交付后停下等用户确认/拍板/补充信息或外部条件恢复时当轮改标 waiting 并在 changeNote 写清待确认事项，单项完成验收即当轮标 done，撤销只能传 cancelled");
+    expect(statusSchema.description).toBe("pending/in_progress/waiting/done/cancelled；新增默认 pending，开工标 in_progress；需用户操作、线下配合（切换代理节点、登录账号、改本机配置、真机核验）、拍板或补充信息：先调用 request_user_choices 发待确认卡片，再当轮改标 waiting（可传 waitingCardId 精准绑定；省略时自动绑定最新创建的活跃待确认卡，多卡并行建议显式传入）并在 changeNote 写清事项，严禁只聊天文字提醒；纯外部自动等待无需用户操作保持 in_progress 并在 remaining 写明进度、勿标 waiting；单项完成验收即当轮标 done，撤销只能传 cancelled");
     // list 工具的状态筛选枚举包含 waiting，描述说明 open 的三口径。
     const listInput = listTool.input as z.ZodObject;
     const listStatus = listInput.shape.status as z.ZodType;

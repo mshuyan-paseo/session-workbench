@@ -55,6 +55,11 @@ export interface RequirementWakeItemFact {
    * 运行中子会话只要被登记到任一未关闭需求，就以登记为准并忽略其旧标签；未登记才按标签算。
    */
   assignees?: readonly string[];
+  /**
+   * R112：waiting 可选精准绑定的待确认卡片编号。提供时该卡必须仍在 activeChoiceCardIds；
+   * 缺省（旧数据/未绑定）时只要求当前会话至少有一张活跃待确认卡片。
+   */
+  waitingCardId?: string;
 }
 
 /** 一个被探到的子会话（本机或远端）；labels 为宿主原样返回的字符串字典。 */
@@ -113,6 +118,13 @@ export interface RequirementWakeFacts {
   /** 真实用户刚刚发来消息/有用户消息待处理：提醒必须让位，不得抢占或打断用户回合。 */
   user: { justMessaged: boolean };
   requirements: readonly RequirementWakeItemFact[];
+  /**
+   * R112：当前会话活跃待确认卡片编号（同一 agent.metadata 经 shared/choices.ts
+   * listActiveChoiceCardIds(metadata, now) 唯一权威提取，零额外 RPC）。仅 deriveChoiceCardView
+   * canonical state === "awaiting" 的卡计入；空数组表示顶部「待确认」胶囊已熄灭。
+   * 兼容旧调用/未提供时按空数组（无活跃卡）处理。
+   */
+  activeChoiceCardIds?: readonly string[];
   children: readonly RequirementWakeChildFact[];
   observation: RequirementWakeObservation;
   previous: {
@@ -132,6 +144,7 @@ export interface RequirementWakeFacts {
 export type RequirementWakeItemState =
   | "closed"
   | "waiting_user"
+  | "waiting_without_card"
   | "blocked"
   | "busy"
   | "main_handled"
@@ -152,6 +165,8 @@ export interface RequirementWakeVerdict {
   referencedSessionIds: string[];
   /** 真正已失效的引用会话 ID：观测为非运行，或覆盖完整探查时已从快照消失（不含仍在运行的引用会话）。 */
   expiredSessionIds: string[];
+  /** R112：waiting 条目显式绑定的待确认卡编号（未绑定/非 waiting 不出现）。 */
+  waitingCardId?: string;
 }
 
 export interface RequirementWakeUnassignedChild {
@@ -167,6 +182,7 @@ export type RequirementWakeAction = "remind" | "silent" | "yield_user" | "inacti
 
 export type RequirementWakeReason =
   | "empty_requirements"
+  | "waiting_without_card"
   | "dedup_same_facts"
   | "abandoned_same_facts"
   | "already_pending"
@@ -184,6 +200,8 @@ export interface RequirementWakeDecision {
   verdicts: RequirementWakeVerdict[];
   /** 本次可确认空着的需求编号（已排序）。 */
   emptyIds: string[];
+  /** R112：本次确认为待确认失联（waiting_without_card）的需求编号（已排序）。 */
+  waitingWithoutCardIds: string[];
   /** 因探针覆盖不完整而记未知的需求编号（已排序）；既不是空着也不是有人在做。 */
   unknownIds: string[];
   /** 运行中但未带 requirement 标签的子会话（按 hostId、agentId 排序）；仅提示，不阻塞任何需求。 */
@@ -440,8 +458,9 @@ function normalizedIdSet(values: readonly string[] | undefined, lowerCase: boole
 export function buildRequirementWakeFingerprint(
   empty: readonly RequirementWakeFingerprintFact[],
   unassigned: readonly RequirementWakeFingerprintUnassigned[] = [],
+  waitingWithoutCard: readonly Pick<RequirementWakeItemFact, "id" | "revision">[] = [],
 ): string | null {
-  if (empty.length === 0) return null;
+  if (empty.length === 0 && waitingWithoutCard.length === 0) return null;
   const items = [...empty].sort((a, b) => compareIds(a.id, b.id)).map(item => [
     item.id,
     item.status,
@@ -460,12 +479,32 @@ export function buildRequirementWakeFingerprint(
   }
   const unassignedCanonical = [...unassignedByIdentity.values()]
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-  return sha256Hex(JSON.stringify({ v: 2, items, unassigned: unassignedCanonical })).slice(0, 16);
+  if (waitingWithoutCard.length === 0) {
+    // 仅空着/未归属事实：字节级保持既有 v2 指纹，既有去重与 v1 迁移不受 R112 影响。
+    return sha256Hex(JSON.stringify({ v: 2, items, unassigned: unassignedCanonical })).slice(0, 16);
+  }
+  // R112：空着 + 待确认失联同组时使用扩展稳定指纹。空着条目继续使用不含 revision 的 v2 语义事实；
+  // 失联条目沿用 R112 固定前缀 token（waiting_without_card:id:revision），成员/状态/修订变化即新事实组。
+  const waitingWithoutCardCanonical = [...waitingWithoutCard]
+    .sort((a, b) => compareIds(a.id, b.id))
+    .map(item => `waiting_without_card:${item.id}:${Number.isFinite(item.revision) ? item.revision : 0}`);
+  return sha256Hex(JSON.stringify({ v: 3, items, unassigned: unassignedCanonical, waitingWithoutCard: waitingWithoutCardCanonical })).slice(0, 16);
 }
 
 /** 兼容入口：仅空着条目的稳定语义指纹（tests/适配层可直接使用）；revision 不参与。 */
 export function fingerprintEmptyFacts(empty: readonly RequirementWakeFingerprintFact[]): string | null {
   return buildRequirementWakeFingerprint(empty, []);
+}
+
+/**
+ * R112：空着需求 + 待确认失联（waiting_without_card）合并稳定指纹入口。
+ * 仅空着时与 v2 fingerprintEmptyFacts 完全一致；失联条目使用 waiting_without_card:id:revision token。
+ */
+export function fingerprintRequirementWakeFacts(
+  empty: readonly RequirementWakeFingerprintFact[],
+  waitingWithoutCard: readonly Pick<RequirementWakeItemFact, "id" | "revision">[] = [],
+): string | null {
+  return buildRequirementWakeFingerprint(empty, [], waitingWithoutCard);
 }
 
 /**
@@ -611,12 +650,18 @@ function verdictFor(
   let reasonExpired = false;
   let referenced: string[] = [];
   let expired: string[] = [];
+  const waitingCardId = item.status === "waiting" && typeof item.waitingCardId === "string" && item.waitingCardId.trim().length > 0
+    ? item.waitingCardId.trim()
+    : undefined;
   const closed = typeof item.mergedInto === "string" && item.mergedInto.trim().length > 0
     || item.status === "done" || item.status === "cancelled";
   if (closed) {
     state = "closed";
   } else if (item.status === "waiting") {
-    state = "waiting_user";
+    // R112：只有仍存在活跃待确认卡才算正常等待；绑定卡须在活跃集合，未绑定则要求至少一张活跃卡。
+    const activeCardIds = facts.activeChoiceCardIds ?? [];
+    const hasActiveCard = waitingCardId !== undefined ? activeCardIds.includes(waitingCardId) : activeCardIds.length > 0;
+    state = hasActiveCard ? "waiting_user" : "waiting_without_card";
   } else if ((item.effectiveBlockedBy ?? []).length > 0) {
     state = "blocked";
   } else if (activeChildIds.length > 0) {
@@ -638,7 +683,11 @@ function verdictFor(
       state = coverageComplete ? "empty" : "unknown";
     }
   }
-  return { id: item.id, title: item.title, status: item.status, state, reasonExpired, activeChildIds, referencedSessionIds: referenced, expiredSessionIds: expired };
+  return {
+    id: item.id, title: item.title, status: item.status, state, reasonExpired, activeChildIds,
+    referencedSessionIds: referenced, expiredSessionIds: expired,
+    ...(waitingCardId !== undefined ? { waitingCardId } : {}),
+  };
 }
 
 function basisText(verdict: RequirementWakeVerdict): string {
@@ -652,6 +701,11 @@ function basisText(verdict: RequirementWakeVerdict): string {
     }
     return base;
   }
+  if (verdict.state === "waiting_without_card") {
+    return verdict.waitingCardId !== undefined
+      ? `待确认失联（waiting_without_card）：绑定的待确认卡片 ${truncate(oneLine(verdict.waitingCardId), 32)} 已不活跃（未发出/已提交/已撤回/已过期），顶部「待确认」胶囊已不含该卡`
+      : "待确认失联（waiting_without_card）：当前会话没有任何活跃待确认卡片（未发卡/已提交/已撤回/已过期/发送失败或已归档），顶部「待确认」胶囊已熄灭，用户看不到确认入口";
+  }
   return verdict.state;
 }
 
@@ -659,15 +713,35 @@ function basisText(verdict: RequirementWakeVerdict): string {
 export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDecision, "action" | "verdicts" | "unassignedRunningChildren">): string | undefined {
   if (decision.action !== "remind") return undefined;
   const empties = decision.verdicts.filter(verdict => verdict.state === "empty").sort((a, b) => compareIds(a.id, b.id));
-  if (empties.length === 0) return undefined;
-  const lines: string[] = [
-    "【需求守卫 · 空着的需求请立即开工】",
-    "会话目标仍生效，但下列需求目前空着（未关闭、非 waiting、无生效中的 blockedBy、没有运行中的在办子会话，主控本轮也未处理）。在办口径：运行中子会话只要在任意需求的 assignees 登记过（含已关闭/已并入）就绝不回退旧标签，只覆盖仍未关闭且登记它的需求；登记所在需求均已关闭/并入则按未归属点名；从未登记才看指向未关闭需求的 requirement 标签：",
-  ];
-  for (const verdict of empties) {
-    lines.push(`- ${verdict.id}「${truncate(oneLine(verdict.title), 60)}」：${basisText(verdict)}`);
+  const stranded = decision.verdicts.filter(verdict => verdict.state === "waiting_without_card").sort((a, b) => compareIds(a.id, b.id));
+  if (empties.length === 0 && stranded.length === 0) return undefined;
+  const lines: string[] = [];
+  if (empties.length > 0) {
+    lines.push(
+      "【需求守卫 · 空着的需求请立即开工】",
+      "会话目标仍生效，但下列需求目前空着（未关闭、非 waiting、无生效中的 blockedBy、没有运行中的在办子会话，主控本轮也未处理）。在办口径：运行中子会话只要在任意需求的 assignees 登记过（含已关闭/已并入）就绝不回退旧标签，只覆盖仍未关闭且登记它的需求；登记所在需求均已关闭/并入则按未归属点名；从未登记才看指向未关闭需求的 requirement 标签：",
+    );
+    for (const verdict of empties) {
+      lines.push(`- ${verdict.id}「${truncate(oneLine(verdict.title), 60)}」：${basisText(verdict)}`);
+    }
+    lines.push("请立即开工：用 create_agent 派单并在 labels 写 requirement=<编号>（多个用逗号分隔）；已在运行的会话用 requirement_upsert 传该需求 id 与 assignees（完整 agentId 数组，登记后忽略其旧标签）；确实暂不开工，就在 requirement_upsert 的 changeNote 以「暂不开工：」写明原因——引用的会话要写完整 agentId，该会话结束即自动失效；有真实依赖用 blockedBy 写明依据，等用户则标 waiting。");
   }
-  lines.push("请立即开工：用 create_agent 派单并在 labels 写 requirement=<编号>（多个用逗号分隔）；已在运行的会话用 requirement_upsert 传该需求 id 与 assignees（完整 agentId 数组，登记后忽略其旧标签）；确实暂不开工，就在 requirement_upsert 的 changeNote 以「暂不开工：」写明原因——引用的会话要写完整 agentId，该会话结束即自动失效；有真实依赖用 blockedBy 写明依据，等用户则标 waiting。");
+  if (stranded.length > 0) {
+    if (empties.length > 0) lines.push("");
+    lines.push(
+      "【需求守卫 · 待确认失联（waiting_without_card）请立即处理】",
+      "会话目标仍生效，但下列需求标为 waiting（待确认）却已失去活跃待确认卡片：顶部「待确认 · N」胶囊不再提醒用户，用户不看长聊天记录就会漏掉。强制口径：凡需用户执行操作、线下配合、恢复外部环境、真机核验、拍板、选择或补充信息，一律调用卡片工具，严禁只聊天文字提醒；标 waiting 前必须先发卡。",
+    );
+    for (const verdict of stranded) {
+      lines.push(`- ${verdict.id}「${truncate(oneLine(verdict.title), 60)}」：${basisText(verdict)}`);
+    }
+    const hasBound = stranded.some(verdict => verdict.waitingCardId !== undefined);
+    lines.push(
+      "请立即逐条处理：①若仍需用户处理、操作、线下配合或拍板，立即调用 request_user_choices 补发待确认卡片（严禁只聊天文字提醒；行动确认可用 single 仅 1 项 + recommended:true + defaultChecked:true + 主动作 confirm + 可选次动作 defer + allowNote:true）"
+      + (hasBound ? "，并用 requirement_upsert 把对应需求的 waitingCardId 更新为新卡的 cardId" : "")
+      + "；②若用户已处理完毕或不再需要等待，立即用 requirement_upsert 将需求改为 in_progress / done / cancelled，严禁继续挂着 waiting 空等。",
+    );
+  }
   if (decision.unassignedRunningChildren.length > 0) {
     const shown = decision.unassignedRunningChildren.slice(0, 12);
     lines.push("另有运行中但未归属的子会话（既没有用 assignees 登记到未关闭需求，标签也没有指向任何未关闭需求——含标签写错或指向已关闭需求）：");
@@ -681,7 +755,7 @@ export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDeci
       lines.push(`- 其余 ${decision.unassignedRunningChildren.length - shown.length} 个未归属会话未逐条展开（共 ${decision.unassignedRunningChildren.length} 个）`);
     }
     const exampleChild = shown[0]!;
-    const exampleRequirement = empties[0]!.id;
+    const exampleRequirement = (empties[0] ?? stranded[0])!.id;
     lines.push(`若它们正在做某条需求，请用 requirement_upsert 传该需求 id 与 assignees 登记归属（assignees 写完整 agentId 数组）；例如 ${exampleChild.agentId} 在做 ${exampleRequirement}：{"items":[{"id":"${exampleRequirement}","assignees":["${exampleChild.agentId}"]}]}。不影响这些旧会话继续运行。`);
   }
   return lines.join("\n");
@@ -700,7 +774,9 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     .map(item => verdictFor(item, facts, handled, coverageComplete, coverage));
   const verdictById = new Map(verdicts.map(verdict => [verdict.id, verdict]));
   const emptyItems = [...facts.requirements].filter(item => verdictById.get(item.id)?.state === "empty");
+  const strandedItems = [...facts.requirements].filter(item => verdictById.get(item.id)?.state === "waiting_without_card");
   const emptyIds = verdicts.filter(v => v.state === "empty").map(v => v.id);
+  const waitingWithoutCardIds = verdicts.filter(v => v.state === "waiting_without_card").map(v => v.id);
   const unknownIds = verdicts.filter(v => v.state === "unknown").map(v => v.id);
   const unassignedRunningChildren: RequirementWakeUnassignedChild[] = [];
   const seenChildren = new Set<string>();
@@ -736,6 +812,7 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
       status: child.status,
       title: child.title ?? null,
     })),
+    strandedItems,
   );
   const previousReminded = facts.previous?.remindedFingerprint ?? null;
   const pendingFingerprint = facts.previous?.pendingFingerprint ?? null;
@@ -749,14 +826,15 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const remindedTurnId = facts.previous?.remindedTurnId === undefined ? undefined : (facts.previous.remindedTurnId ?? null);
   // r3-2/r4：v0.5.9 落盘的是 v1 哈希。reminded / pending / abandoned 三个同构字段统一用 matchesLegacyWakeFingerprintV1
   // 判断是否命中当前空着项的 v1 旧指纹；命中即视为同一组事实并带对应迁移指示，由引擎静默原位迁移为 v2。
-  const legacyFingerprint = fingerprintEmptyFactsV1(emptyItems);
+  // R112：旧 v1 指纹只编码过空着需求；混有待确认失联时不得以空着子集冒领旧迁移命中，须作为新事实组提醒。
+  const legacyFingerprint = strandedItems.length === 0 ? fingerprintEmptyFactsV1(emptyItems) : null;
   const legacyRemindedMatched = matchesLegacyWakeFingerprintV1(previousReminded, fingerprint, legacyFingerprint);
   const legacyPendingMatched = matchesLegacyWakeFingerprintV1(pendingFingerprint, fingerprint, legacyFingerprint);
   const legacyAbandonedMatched = matchesLegacyWakeFingerprintV1(abandonedFingerprint, fingerprint, legacyFingerprint);
   const legacyFingerprintMatched = legacyRemindedMatched || legacyPendingMatched || legacyAbandonedMatched;
 
   const base = {
-    verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint,
+    verdicts, emptyIds, waitingWithoutCardIds, unknownIds, unassignedRunningChildren, fingerprint,
     ...(legacyFingerprintMatched ? { legacyFingerprintMatched: true } : {}),
     ...(legacyRemindedMatched ? { legacyRemindedFingerprintMatched: true } : {}),
     ...(legacyPendingMatched ? { legacyPendingFingerprintMatched: true } : {}),
@@ -767,7 +845,7 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   });
   const remind = (nextRemindedCount: number): RequirementWakeDecision => {
     const decision: RequirementWakeDecision = {
-      ...base, action: "remind", reason: "empty_requirements", nextRememberedFingerprint: fingerprint, nextRemindedCount,
+      ...base, action: "remind", reason: emptyIds.length > 0 ? "empty_requirements" : "waiting_without_card", nextRememberedFingerprint: fingerprint, nextRemindedCount,
     };
     decision.text = renderRequirementWakeReminder(decision);
     return decision;
@@ -791,8 +869,8 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   if (!coverageComplete) {
     return silent("observation_incomplete", previousReminded);
   }
-  // 4) 覆盖完整：已知不存在空着需求 → 事实已离开空着状态，清空已提醒指纹，下次再空着可重新提醒。
-  if (emptyIds.length === 0 || fingerprint === null) {
+  // 4) 覆盖完整：已知既无空着需求也无待确认失联 → 事实已离开需提醒状态，清空已提醒指纹，下次再出现可重新提醒。
+  if ((emptyIds.length === 0 && waitingWithoutCardIds.length === 0) || fingerprint === null) {
     return silent("no_empty", null, 0);
   }
   // 5) 已落盘待确认的同一事实：不另起新提醒，由投递层续传原编号。

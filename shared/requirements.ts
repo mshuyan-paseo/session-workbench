@@ -213,6 +213,8 @@ export function toRequirementBriefItem(item: RequirementItem): RequirementBriefI
   if (item.mergedInto !== undefined) brief.mergedInto = item.mergedInto;
   // R91：归属登记随精简回显返回（空数组视为未登记，不输出空字段）；完整副本避免调用方改动存储数组。
   if (item.assignees !== undefined && item.assignees.length > 0) brief.assignees = [...item.assignees];
+  // R112：waiting 条目可选精准绑定卡编号随精简回显，便于主控核对与改绑；未绑定不输出。
+  if (item.waitingCardId !== undefined) brief.waitingCardId = item.waitingCardId;
   return brief;
 }
 

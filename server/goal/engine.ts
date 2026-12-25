@@ -75,7 +75,7 @@ import {
   type GoalLiveSnapshot,
 } from "../../shared/goal/runtime.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
-import { CHOICES_METADATA_KEY, summarizePendingChoices } from "../../shared/choices.ts";
+import { CHOICES_METADATA_KEY, listActiveChoiceCardIds, summarizePendingChoices } from "../../shared/choices.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
@@ -2250,6 +2250,7 @@ export class GoalEngine {
       revision: item.revision,
       size: item.size,
       assignees: item.assignees,
+      waitingCardId: item.waitingCardId,
     }));
     const probe = await probeRequirementChildren(this.api(), agentId);
     if (this.disposed) return null;
@@ -2262,6 +2263,8 @@ export class GoalEngine {
       turn: { endedNormally: true, handledRequirementIds: handledIds, turnId: goal.lastTurn?.turnId ?? null },
       user: { justMessaged },
       requirements,
+      // R112：与 snap 同一份 refresh 快照解析活跃待确认卡，零额外 RPC；状态机唯一权威口径。
+      activeChoiceCardIds: listActiveChoiceCardIds(snap.metadata, this.clock.now()),
       children: probe.children,
       observation: probe.observation,
       previous: {
@@ -2832,6 +2835,11 @@ export class GoalEngine {
 
     if (decision.state !== "resuming" || decision.action !== "continue") {
       rt.closedSince = null;
+      // R112：目标可能因其他活跃待确认卡/权限停在 waiting_user，普通续跑不会发出；
+      // 但本会话仍有待确认失联需求（例如绑定卡已撤回而别卡仍亮）时不能丢失守卫提醒，改走一次性专用提醒。
+      if (guardDecision?.action === "remind" && decision.state === "waiting_user") {
+        try { await this.createDedicatedRequirementWake(agentId, rt, goal, guardDecision); } catch (error) { this.fail("需求守卫专用提醒", error); }
+      }
       return;
     }
 
