@@ -4,6 +4,17 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
+### Unreleased
+
+- **R117 / 240-F4 全量终审缺陷根治（分支 `fix/r117-sw-audit`，基于 v0.6.3 `53c74f9`，版本号与依赖锁保持基线不变）**：
+  - **M-01**：新增 `server/host-delivery.ts` 统一严格送达证据与未定回执识别；`server/choices/service.ts` 的 `pending` 恢复、`send_failed` 重试前、外发抛 `outcome_unknown`/`key_conflict`/重复/待定/超时结果均先核对时间线与 `queue.list`：accepted/queued 补记 `sent` 零重发，未知/真正 absent 才按规则转可重试 `failed` 或同号重发；本地有界超时后的迟到成功自动幂等收敛。`delivery-probe.ts` 新增 `queued` 结果与队列查询失败 fail-closed，绝不把宿主仍持有的消息误判 absent。
+  - **M-02**：`server/choices/delivery-probe.ts` 与 `server/goal/delivery.ts` 共用同一严格契约：仅 `item.type==="user_message"`、同 id、非 rejected、`entry.turnId` 非空才 `delivered`；rejected/无 turnId/畸形/异常一律 `unknown`，队列项对目标续跑/R88 只作未完成证据返回 `unknown`，绝不虚增 `continuationCount`/`remindedCount`。
+  - **R-01**：`client/goal/live-runtime.ts` 初始拉取沿 `pageInfo.nextCursor` 翻完全部页（200/页、上限 50 页，非法/空/缺失游标、回环、超限、后续页失败均 fail-closed 并退避），仅完整快照全部页加载成功才 `isAvailable()=true`；重连 snapshot 同样完整分页后原子替换，`agent_update` 对页外目标实时生效；新增 `hasObservationSource()` 保留真实来源未就绪窗口的未知态保护。
+  - **S-01/S-02**：`server/requirements/service.ts` 拆回最终恢复/设为 `in_progress` 一律纳入 R92.1 顺序硬约束（含原 `in_progress` 无参拆回），同批开工/有效暂不开工原因/userPriority 仍放行；R92 硬约束拒单先为固定三改法预留不可裁剪预算，再动态折叠/短显示 32 字符合法长编号，纯顺序/纯分批/双规则 raw 与 `sanitizeText` 后均 ≤200、三改法完整且保留核心定位。
+  - **S-03**：`server/goal/engine.ts` 目标观察订阅注册真实 `error` 回调，仅当前订阅身份匹配时清理失效 `observation/observationUnsub`、释放句柄并走 500/1000/2000/5000/10000ms→30s 有界退避重建与重新 seed；重建连续失败继续下一档，`dispose` 取消重建。
+  - **O-01**：确认卡片阶段一落盘 `pending`（首次提交或失败重试恢复）后即同步通知 `onChoicesChanged`，同一次提交不重复通知。
+  - **验证**：新增 `tests/choices/r117-delivery-idempotency.test.ts`、`tests/goal/r117-delivery-contract.test.ts`、`tests/goal/r117-live-pagination.test.ts`、`tests/goal/r117-observation-recovery.test.ts`、`tests/requirements/r117-unmerge-in-progress-order.test.ts`、`tests/requirements/r117-hard-rule-budget.test.ts` 并加强 `tests/requirements/r112-r3-unmerge-order.test.ts` 拆回断言；先红基线 34 失败/15 通过，实现后定向全绿，完整门禁与无头浏览器实测见 `artifacts/work-240-SW-r117/report-240-SW-r117.md`（不入 Git）。
+
 ### v0.6.3（2026-12-25）
 
 - **R112 层1 程序硬约束（`waiting` 必须有活跃待确认卡片；r2 F1/F2/F3）**：`shared/choices.ts` 新增唯一权威 `listActiveChoiceCardIds(metadata, now)`（同一 `CHOICES_METADATA_KEY`，仅 `archivedAt===null` 且状态机 `deriveChoiceCardView(...).state==="awaiting"` 计入；排除已提交、`send_failed`、已撤回、已过期、归档、损坏/缺键），`summarizePendingChoices` 复用同一内部函数；r2 新增 `latestActiveChoiceCardId(metadata, now)` 共用同一活跃谓词，取 `createdAt` 最新的活跃卡、同时间戳取 `cards` 写入顺序末张。`shared/contracts.ts` 的条目/精简 schema 与 `server/requirements/agent-tools.ts` 入参新增可选 `waitingCardId`（≤64）及内部恢复位 `mergedFromWaitingCardId`（仅存储层，不进 brief/工具入参），`server/requirements/store.ts` 以 `readSessionSnapshotLocked` 一次 `tx.refresh()` 同时返回需求与完整 metadata；`server/requirements/service.ts` 对本次新设/新增/拆回恢复 `waiting` 的未关闭需求核验同快照活跃集合：显式 `waitingCardId` 必须在集合；省略时本轮新进入 waiting 自动绑定最新活跃卡并实际落盘回显（显式绑定优先），多卡并行建议显式传以免绑错；旧历史无绑定 waiting 仅改其它字段不自动补绑，守卫保留任意活跃卡兼容兜底。旧 `waiting` 仅改 `remaining`/`changeNote`、关闭其它需求不误拒；离开 `waiting`/手动关单/合并自动清当前绑定；合并原 waiting 把旧绑定保存至 `mergedFromWaitingCardId`，拆回恢复 waiting 统一进入 `newlyWaitingEntries` 闸门：旧卡仍活跃精确恢复（即使有更新活跃卡也不顶替），旧卡过期/撤回/提交或已无活跃卡整批拒绝零落盘（提示补发后显式传 `waitingCardId` 或改 `in_progress`/`pending`），拆回可按需同时传 `status`/`waitingCardId` 显式改状态/改绑，旧版无恢复位 merged waiting 拆回自动绑定最新活跃卡或拒绝。报错不再回显原始/预截断 `waitingCardId`，只输出受影响编号（前 k 项 + 等 N 项）与固定违规标签（无活跃待确认卡片/绑定卡已失效/非 waiting 不能传 waitingCardId），经真实工具 `errorResult → sanitizeText` 后 ≤200 字符、无 `…`、尾段两条指引逐字完整、凭据零回显，同一 upsert 零额外 RPC。

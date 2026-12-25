@@ -28,6 +28,7 @@ export function createFakePaseo() {
     setMetadata: [] as Array<{ agentId: string; patch: Record<string, unknown> }>,
     send: [] as Array<{ agentId: string; text: string; messageId?: string; activeTurnBehavior?: string }>,
     timelineRefetch: [] as Array<{ agentId: string; options?: any }>,
+    queueList: [] as Array<{ agentId: string }>,
   };
   const failWrites = new Map<string, Error>();
   const failReads = new Map<string, Error>();
@@ -37,6 +38,11 @@ export function createFakePaseo() {
   /** R2：畸形时间线响应注入（缺 entries / entries 非数组等），直接作为 refetch 返回值。 */
   let timelineResponseOverride: any = undefined;
   let sendFailure: Error | null = null;
+  /** R117：可注入发送实现（模拟宿主 receipt pending/outcome_unknown、迟到成功等真实时序）。 */
+  let sendImpl: ((agentId: string, text: string, options?: { messageId?: string; activeTurnBehavior?: string }) => Promise<void> | void) | null = null;
+  /** R117：宿主待发送队列（queue.list）与可选查询失败注入。 */
+  const queues = new Map<string, any[]>();
+  let queueListFailure: Error | null = null;
   interface TimelineRowOptions {
     /** 默认生成有效 accepted turnId；显式 null 省略该字段（rejected wire 投影）；空串/非字符串用于畸形用例。 */
     turnId?: unknown;
@@ -129,8 +135,16 @@ export function createFakePaseo() {
           async send(text: string, options?: { messageId?: string; activeTurnBehavior?: string }) {
             calls.send.push({ agentId, text, messageId: options?.messageId, activeTurnBehavior: options?.activeTurnBehavior });
             if (sendFailure) { const failure = sendFailure; sendFailure = null; throw failure; }
+            if (sendImpl) { await sendImpl(agentId, text, options); return; }
             // 成功受理后宿主时间线会记录确定性 messageId；恢复扫描据此判定已送达。
             if (options?.messageId) pushTimelineUserMessage(agentId, options.messageId, text.split("\n")[0] ?? text);
+          },
+          queue: {
+            async list() {
+              calls.queueList.push({ agentId });
+              if (queueListFailure) throw queueListFailure;
+              return { items: [...(queues.get(agentId) ?? [])].map(item => ({ ...item })) };
+            },
           },
           timeline: {
             async refetch(options?: any) {
@@ -172,6 +186,14 @@ export function createFakePaseo() {
     failNextSend(message: string) { sendFailure = new Error(message); },
     setTimelineFailure(error: Error | null) { timelineError = error; },
     setTimelineResponse(response: any) { timelineResponseOverride = response; },
+    setSendImpl(impl: typeof sendImpl) { sendImpl = impl; },
+    setQueueFailure(error: Error | null) { queueListFailure = error; },
+    pushQueueItem(agentId: string, item: Record<string, unknown>) {
+      const rows = queues.get(agentId) ?? [];
+      rows.push({ ...item });
+      queues.set(agentId, rows);
+    },
+    clearQueue(agentId: string) { queues.delete(agentId); },
     pushTimelineUserMessage,
     seedDoc(agentId: string, doc: ChoicesDoc) { ensureRecord(agentId).metadata[CHOICES_METADATA_KEY] = doc; },
     readDoc(agentId: string): ChoicesDoc | null {

@@ -123,7 +123,7 @@ describe("R112 r3 / N1：拆回显式 in_progress 统一受 R92.1 开工顺序�
     }
   });
 
-  it("不误伤：原 mergedFromStatus==='in_progress' 的无参拆回保持原恢复语义；显式传 status:'in_progress' 才视为本次开工意图", async () => {
+  it("R117 S-01 收严（取代 v0.6.3 不误伤口径）：原 mergedFromStatus==='in_progress' 的无参拆回恢复 in_progress 且存在更小可推进 pending 无原因 → R92.1 拒绝零落盘", async () => {
     const f = await fixture("r112r3-order-plain-restore-");
     try {
       // R1 先在无更小 pending 时合法开工；随后才加入更小 pending R3，再合并 R1。
@@ -142,16 +142,16 @@ describe("R112 r3 / N1：拆回显式 in_progress 统一受 R92.1 开工顺序�
       let merged = await merge();
       expect(merged.isError, JSON.stringify(merged)).toBeUndefined();
       expect(f.paseo.readDoc("agent-a")!.items[0]).toMatchObject({ status: "cancelled", mergedFromStatus: "in_progress", mergedInto: "R2", size: "large" });
-      // 无参拆回：原本就是 in_progress，恢复原状态而非本次新开工 → 不触发 R92.1，仍成功恢复。
-      const plainRestored = await f.callUpsert("agent-a", [{ id: "R1", mergedInto: "" }]);
-      expect(plainRestored.isError, JSON.stringify(plainRestored)).toBeUndefined();
-      expect(f.paseo.readDoc("agent-a")!.items[0]).toMatchObject({ id: "R1", status: "in_progress", revision: 3 });
-      expect("mergedInto" in f.paseo.readDoc("agent-a")!.items[0]!).toBe(false);
-      // 再次合并后显式传 status:"in_progress"：按本次开工意图统一过 R92.1，小项仍未暂缓 → 拒绝零落盘。
-      merged = await merge();
-      expect(merged.isError, JSON.stringify(merged)).toBeUndefined();
+      // R117 S-01：若最终恢复为 in_progress（包括原本就是 in_progress 后并入、期间新增了更小 pending 再拆回），
+      // 统一纳入 R92.1 顺序硬约束，消除无参拆回绕过；小项 R3 仍在可推进 pending 且无暂不开工原因 → 拒绝零落盘。
       const before = structuredClone(f.paseo.readDoc("agent-a")!);
       const writes = f.paseo.calls.setMetadata.length;
+      const plainRestored = await f.callUpsert("agent-a", [{ id: "R1", mergedInto: "" }]);
+      expectR92OrderReject(plainRestored, "R1", "R3");
+      expect(f.paseo.calls.setMetadata.length).toBe(writes);
+      expect(f.paseo.readDoc("agent-a")).toEqual(before);
+      expect(f.paseo.readDoc("agent-a")!.items[0]).toMatchObject({ status: "cancelled", mergedFromStatus: "in_progress", mergedInto: "R2", revision: 2 });
+      // 显式传 status:"in_progress" 同样并入 R92.1，小项仍未暂缓 → 拒绝零落盘。
       const rejected = await f.callUpsert("agent-a", [{ id: "R1", mergedInto: "", status: "in_progress" }]);
       expectR92OrderReject(rejected, "R1", "R3");
       expect(f.paseo.calls.setMetadata.length).toBe(writes);

@@ -145,7 +145,7 @@ export interface GoalTimelineEntry {
 
 export interface GoalListSubscription {
   ready: Promise<unknown>;
-  subscribe(observer: { snapshot(snapshot: any): void; update(message: any): void }): () => void;
+  subscribe(observer: { snapshot(snapshot: any): void; update(message: any): void; error?(error: unknown): void }): () => void;
   release(): Promise<void>;
 }
 
@@ -245,6 +245,9 @@ export interface GoalEngineOptions {
   switchGuard?: SwitchGuard;
   cadence?: GoalCadenceOverrides;
   random?: () => number;
+  /** R117 S-03：目标观察订阅失效后的有界重建退避（测试可注入更短档位）。 */
+  observationRetryDelaysMs?: readonly number[];
+  observationRetrySteadyMs?: number;
 }
 
 export type GoalWriteVerdict =
@@ -297,6 +300,9 @@ const BLOCKED_REASONS = new Set<GoalStopReason>([
 ]);
 const OFFLINE_PAGE_LIMIT = 100;
 const OFFLINE_MAX_PAGES = 10;
+/** R117 S-03：服务端目标观察订阅失效后的受控退避档位（首档 500ms 起，之后稳定 30s）。 */
+export const GOAL_OBSERVATION_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000, 10_000] as const;
+export const GOAL_OBSERVATION_RETRY_STEADY_MS = 30_000;
 
 export function parseGoalDoc(metadata: Readonly<Record<string, unknown>> | null | undefined, agentId: string): GoalDoc | null {
   const raw = metadata?.[GOAL_METADATA_KEY];
@@ -388,6 +394,12 @@ export class GoalEngine {
   private fingerprint = new Map<string, string>();
   private observationUnsub: (() => void) | null = null;
   private observation: GoalListSubscription | null = null;
+  private observationRetryTimer: number | null = null;
+  private observationRetryAttempts = 0;
+  private observationConnecting: Promise<boolean> | null = null;
+  private observationLastRebuildError: unknown = null;
+  private observationRetryDelays: readonly number[];
+  private observationRetrySteadyMs: number;
   private background = new Set<Promise<unknown>>();
   private remoteCaptures = new Map<string, Set<Promise<void>>>();
   private probeCache: RemoteProbeCache = createRemoteProbeCache();
@@ -418,6 +430,11 @@ export class GoalEngine {
     this.switchGuard = options.switchGuard;
     this.cadence = resolveGoalCadence(options.cadence);
     this.random = options.random ?? Math.random;
+    const configuredDelays = options.observationRetryDelaysMs?.filter(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
+    this.observationRetryDelays = configuredDelays && configuredDelays.length > 0 ? [...configuredDelays] : GOAL_OBSERVATION_RETRY_DELAYS_MS;
+    const configuredSteady = options.observationRetrySteadyMs;
+    this.observationRetrySteadyMs = typeof configuredSteady === "number" && Number.isFinite(configuredSteady) && configuredSteady >= 0
+      ? configuredSteady : GOAL_OBSERVATION_RETRY_STEADY_MS;
   }
 
   bind(paseo: GoalPaseoApi): void {
@@ -1848,33 +1865,137 @@ export class GoalEngine {
     }
   }
 
-  async startObservation(): Promise<boolean> {
-    if (this.disposed || this.observation) return true;
+  private clearObservationRetry(): void {
+    if (this.observationRetryTimer === null) return;
+    try { this.clock.clearTimer(this.observationRetryTimer); } catch { /* stale timer cleanup best effort */ }
+    this.observationRetryTimer = null;
+  }
+
+  /** R117 S-03：观察订阅失效后的受控退避重建（首档起按配置档位，之后稳定值；dispose 取消）。 */
+  private scheduleObservationRetry(error: unknown): void {
+    if (this.disposed) return;
+    this.observationRetryAttempts += 1;
+    const attempt = this.observationRetryAttempts;
+    const delay = attempt <= this.observationRetryDelays.length
+      ? this.observationRetryDelays[attempt - 1]!
+      : this.observationRetrySteadyMs;
+    if (attempt === 1 || attempt % 10 === 0) this.fail("状态观察重建", error);
+    this.clearObservationRetry();
+    let handle = 0;
+    handle = this.clock.setTimer(() => {
+      if (this.observationRetryTimer !== handle) return;
+      this.observationRetryTimer = null;
+      if (this.disposed || this.observation) return;
+      this.track(this.rebuildObservation());
+    }, Math.max(0, delay));
+    this.observationRetryTimer = handle;
+  }
+
+  /** 退避重建尝试：列表查询/无订阅等 startObservation 返回 false 的失败也必须继续排下一档退避，不能静默停摆。 */
+  private async rebuildObservation(): Promise<void> {
+    if (this.disposed || this.observation) return;
+    let ok = false;
     try {
-      const result = await this.api().agents.list({ filter: { includeArchived: false, includeBackground: true }, page: { limit: 200 }, subscribe: {} });
-      const subscription = result.subscription;
-      if (!subscription) return false;
-      if (this.disposed) { void subscription.release().catch(() => {}); return true; }
-      this.observation = subscription;
-      const seed = (entries: ReadonlyArray<{ agent: GoalAgentListItem }>) => {
-        for (const { agent } of entries) {
-          if (!agent.id) continue;
-          const parentId = typeof agent.labels?.["paseo.parent-agent-id"] === "string" ? agent.labels["paseo.parent-agent-id"]! : undefined;
-          if (parentId) { this.childParents.set(agent.id, parentId); this.childStatuses.set(agent.id, String(agent.status ?? "")); }
-          const goal = parseGoalDoc(agent.metadata, agent.id);
-          this.syncGuardTarget(agent.id, agent.provider, goal);
-          if (goalVisible(goal)) this.fingerprint.set(agent.id, this.fingerprintOf(agent, goal));
-        }
-      };
-      seed(result.entries);
-      this.observationUnsub = subscription.subscribe({
-        snapshot: (snap: any) => { if (snap?.entries) seed(snap.entries); },
-        update: (message: any) => { if (message?.type === "agent_update") this.onAgentUpdate(message.payload); },
-      });
-      return true;
+      ok = await this.startObservation();
     } catch (error) {
+      this.observationLastRebuildError = error;
+    }
+    if (this.disposed || this.observation) return;
+    if (!ok && this.observationRetryTimer === null) {
+      this.scheduleObservationRetry(this.observationLastRebuildError ?? new Error("目标状态观察重建未成功"));
+    }
+  }
+
+  private async establishObservation(): Promise<boolean> {
+    let result: Awaited<ReturnType<GoalPaseoApi["agents"]["list"]>>;
+    try {
+      result = await this.api().agents.list({ filter: { includeArchived: false, includeBackground: true }, page: { limit: 200 }, subscribe: {} });
+    } catch (error) {
+      this.observationLastRebuildError = error;
       this.fail("状态观察建立", error);
       return false;
+    }
+    const subscription = result?.subscription;
+    if (!subscription) {
+      this.observationLastRebuildError = new Error("宿主未返回目标状态观察订阅句柄");
+      return false;
+    }
+    if (this.disposed) {
+      void Promise.resolve().then(() => subscription.release()).catch(() => {});
+      return true;
+    }
+    this.observation = subscription;
+    let cleaned = false;
+    /** 仅当前订阅身份可清理：释放失效句柄、取消本地 observer，并触发受控退避重建。 */
+    const failCurrent = (error: unknown) => {
+      if (cleaned || this.disposed) return;
+      cleaned = true;
+      if (this.observation !== subscription) return;
+      this.observation = null;
+      const unsub = this.observationUnsub;
+      this.observationUnsub = null;
+      try { unsub?.(); } catch { /* local observer removal best effort */ }
+      void Promise.resolve().then(() => subscription.release()).catch(releaseError => this.fail("状态观察释放", releaseError));
+      this.scheduleObservationRetry(error);
+    };
+    const seed = (entries: ReadonlyArray<{ agent: GoalAgentListItem }>) => {
+      for (const { agent } of entries) {
+        if (!agent.id) continue;
+        const parentId = typeof agent.labels?.["paseo.parent-agent-id"] === "string" ? agent.labels["paseo.parent-agent-id"]! : undefined;
+        if (parentId) { this.childParents.set(agent.id, parentId); this.childStatuses.set(agent.id, String(agent.status ?? "")); }
+        const goal = parseGoalDoc(agent.metadata, agent.id);
+        this.syncGuardTarget(agent.id, agent.provider, goal);
+        if (goalVisible(goal)) this.fingerprint.set(agent.id, this.fingerprintOf(agent, goal));
+      }
+    };
+    let unsubscribe: (() => void) | null = null;
+    try {
+      seed(result.entries ?? []);
+      unsubscribe = subscription.subscribe({
+        snapshot: (snap: any) => {
+          if (this.disposed || this.observation !== subscription) return;
+          try {
+            if (snap?.entries) seed(snap.entries);
+          } catch (error) {
+            failCurrent(error);
+          }
+        },
+        update: (message: any) => {
+          if (this.disposed || this.observation !== subscription) return;
+          if (message?.type === "agent_update") this.onAgentUpdate(message.payload);
+        },
+        error: (error: unknown) => { failCurrent(error); },
+      });
+    } catch (error) {
+      try { unsubscribe?.(); } catch { /* best effort */ }
+      failCurrent(error);
+      return false;
+    }
+    if (this.disposed || this.observation !== subscription) {
+      // dispose 竞态或 subscribe 同步投递期间 error/snapshot seed 已触发清理：不保留任何本地 observer/句柄。
+      try { unsubscribe?.(); } catch { /* best effort */ }
+      if (this.observation === subscription) {
+        this.observation = null;
+        void Promise.resolve().then(() => subscription.release()).catch(() => {});
+      }
+      return this.disposed;
+    }
+    this.observationUnsub = typeof unsubscribe === "function" ? unsubscribe : null;
+    return true;
+  }
+
+  async startObservation(): Promise<boolean> {
+    if (this.disposed || this.observation) return true;
+    if (this.observationConnecting) return this.observationConnecting;
+    this.clearObservationRetry();
+    const work = this.establishObservation();
+    this.observationConnecting = work;
+    try {
+      const ok = await work;
+      if (ok && this.observation && !this.disposed) this.observationRetryAttempts = 0;
+      return ok;
+    } finally {
+      if (this.observationConnecting === work) this.observationConnecting = null;
     }
   }
 
@@ -3144,9 +3265,13 @@ export class GoalEngine {
       if (rt.sending) inFlight.push(rt.sending.promise);
     }
     this.switchGuard?.dispose();
-    this.observationUnsub?.();
+    this.clearObservationRetry();
+    const observationUnsub = this.observationUnsub;
     this.observationUnsub = null;
-    if (this.observation) { await this.observation.release().catch(() => {}); this.observation = null; }
+    try { observationUnsub?.(); } catch { /* local observer removal best effort */ }
+    const observation = this.observation;
+    this.observation = null;
+    if (observation) await Promise.resolve().then(() => observation.release()).catch(() => {});
     // 必须等已进入的事实临界区全部 settle；lane 内部已在写盘前检查 disposed，等待期间不会再有新写入。
     await Promise.all([...this.background, ...inFlight, ...lifecycleLanes]);
     this.lifecycleLanes.clear();

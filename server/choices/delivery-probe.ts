@@ -1,5 +1,5 @@
 /**
- * R110：确认卡片回传送达核对（只读宿主公开时间线）。
+ * R110/R117：确认卡片回传送达核对（只读宿主公开时间线 + 待发送队列）。
  *
  * 真实 Paseo 0.22.4 契约（@getpaseo/client@0.22.4 的 PaseoAgentHandle.timeline.refetch →
  * daemonClient.fetchAgentTimeline → fetch_agent_timeline_request；宿主 session.js:
@@ -11,7 +11,8 @@
  *  - **关键正向证据**：宿主在回合启动失败/取消时也会用同一 clientMessageId/messageId 记一条
  *    `outcome:"rejected"`、无 turnId 的 user_message（agent-manager.js:3644-3651,3684-3690），
  *    而 wire 投影（session.js:7857-7877）不下发 rejected 字段；真正 accepted 入回合的记录
- *    （agent-manager.js:3930-3937,4210-4216）必带非空 turnId。故匹配 id 后还必须：
+ *    （agent-manager.js:3930-3937,4210-4216）必带非空 turnId。故严格判定统一由
+ *    `server/host-delivery.ts#classifyHostTimelineEntries` 提供（choices 与 goal/R88 共用同一权威契约）：
  *    ① entry/item 显式 rejected===true 或 outcome==="rejected" → 绝不 delivered；
  *    ② entry.turnId 必须是非空字符串（trim 后非空）才返回 delivered；
  *    ③ 匹配到无有效 turnId 或 rejected 的记录一律 unknown（走可重试，绝不补记 sent）。
@@ -20,16 +21,78 @@
  *    继续向前翻页，直到找到或确认历史耗尽；
  *  - 任何接口缺失、抛错、payload.error、畸形 entries、分页游标不推进或超过有界页数 → unknown，
  *    绝不盲判已送达/未送达。
+ *
+ * R117 M-01：时间线确认 absent 时还必须核对宿主待发送队列 `agents.ref(id).queue.list()`：
+ *  - 队列仍持有同一 messageId 的未完成项 → `queued`（宿主已接收、不重发不假报失败，由 service 推进 sent）；
+ *  - 队列查询缺失接口按无队列（旧替身兼容）；查询抛错/返回空或畸形 → unknown，绝不误判 absent 重发；
+ *  - 时间线显式 rejected/无 turnId 证据优先，即使队列意外同号也只 unknown，绝不 delivered/queued。
  */
+
+import { classifyHostTimelineEntries, lookupHostQueueMessage } from "../host-delivery.ts";
+
+export type ChoiceDeliveryProbeUnknownReason = "rejected" | "missing_turn" | "malformed" | "unavailable" | "page_limit" | "queue_error";
 
 export type ChoiceDeliveryProbeResult =
   | { status: "delivered" }
+  | { status: "queued" }
   | { status: "absent" }
-  | { status: "unknown"; error: unknown };
+  | { status: "unknown"; error: unknown; reason?: ChoiceDeliveryProbeUnknownReason };
 
 /** 单次核对最多向前翻 20 页 × 200 条；更早历史未核完时按 unknown 保守转可重试，不冒充结论。 */
 export const CHOICE_TIMELINE_PROBE_PAGE_LIMIT = 200;
 export const CHOICE_TIMELINE_PROBE_MAX_PAGES = 20;
+
+type TimelineScanResult =
+  | { status: "delivered" }
+  | { status: "absent" }
+  | { status: "unknown"; error: Error; reason: ChoiceDeliveryProbeUnknownReason };
+
+async function scanTimeline(timeline: any, messageId: string): Promise<TimelineScanResult> {
+  let cursor: { epoch?: unknown; seq?: unknown } | undefined;
+  let direction: "tail" | "before" = "tail";
+  for (let page = 0; page < CHOICE_TIMELINE_PROBE_MAX_PAGES; page += 1) {
+    const payload = await timeline.refetch({
+      direction,
+      limit: CHOICE_TIMELINE_PROBE_PAGE_LIMIT,
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    if (!payload || payload.error !== undefined && payload.error !== null) {
+      return { status: "unknown", reason: "unavailable", error: new Error(String(payload?.error ?? "时间线查询返回空结果")) };
+    }
+    // 严格校验响应形状：缺 entries / entries 非数组是畸形响应，绝不能被当成“历史为空”而判 absent。
+    if (!Array.isArray(payload.entries)) {
+      return { status: "unknown", reason: "malformed", error: new Error("时间线响应缺少 entries 数组，无法核对送达状态") };
+    }
+    const match = classifyHostTimelineEntries(payload.entries, messageId);
+    if (match.status === "accepted") return { status: "delivered" };
+    if (match.status === "unaccepted") {
+      return {
+        status: "unknown",
+        reason: match.reason,
+        error: new Error(match.reason === "rejected"
+          ? "时间线匹配到宿主 rejected 的 user_message，不能认定已送达"
+          : "时间线匹配的 user_message 缺少有效 accepted turnId，无法确认已送达"),
+      };
+    }
+    if (match.status === "malformed") {
+      return { status: "unknown", reason: "malformed", error: new Error("时间线响应含畸形条目，无法核对送达状态") };
+    }
+    if (payload.hasOlder !== true) return { status: "absent" };
+    const next = payload.startCursor as { epoch?: unknown; seq?: unknown } | null | undefined;
+    if (!next || typeof next !== "object") {
+      return { status: "unknown", reason: "page_limit", error: new Error("时间线仍有更早历史但缺少分页游标") };
+    }
+    if (cursor && next.epoch === cursor.epoch && next.seq === cursor.seq) {
+      return { status: "unknown", reason: "page_limit", error: new Error("时间线分页游标未推进") };
+    }
+    if (page === CHOICE_TIMELINE_PROBE_MAX_PAGES - 1) {
+      return { status: "unknown", reason: "page_limit", error: new Error("时间线历史超过核对页数上限") };
+    }
+    cursor = next;
+    direction = "before";
+  }
+  return { status: "unknown", reason: "page_limit", error: new Error("时间线历史未能完成核对") };
+}
 
 export async function probeChoiceTimelineDelivery(
   paseo: any,
@@ -37,65 +100,43 @@ export async function probeChoiceTimelineDelivery(
   messageId: string,
 ): Promise<ChoiceDeliveryProbeResult> {
   try {
-    const timeline = paseo?.agents?.ref?.(agentId)?.timeline;
+    let ref: any;
+    try {
+      ref = paseo?.agents?.ref?.(agentId);
+    } catch (error) {
+      return { status: "unknown", reason: "unavailable", error };
+    }
+    const timeline = ref?.timeline;
+    let timelineResult: TimelineScanResult;
     if (!timeline || typeof timeline.refetch !== "function") {
-      return { status: "unknown", error: new Error("宿主未提供会话时间线查询接口") };
+      timelineResult = { status: "unknown", reason: "unavailable", error: new Error("宿主未提供会话时间线查询接口") };
+    } else {
+      timelineResult = await scanTimeline(timeline, messageId);
     }
-    let cursor: { epoch?: unknown; seq?: unknown } | undefined;
-    let direction: "tail" | "before" = "tail";
-    for (let page = 0; page < CHOICE_TIMELINE_PROBE_MAX_PAGES; page += 1) {
-      const payload = await timeline.refetch({
-        direction,
-        limit: CHOICE_TIMELINE_PROBE_PAGE_LIMIT,
-        ...(cursor !== undefined ? { cursor } : {}),
-      });
-      if (!payload || payload.error !== undefined && payload.error !== null) {
-        return { status: "unknown", error: new Error(String(payload?.error ?? "时间线查询返回空结果")) };
-      }
-      // 严格校验响应形状：缺 entries / entries 非数组是畸形响应，绝不能被当成“历史为空”而判 absent。
-      if (!Array.isArray(payload.entries)) {
-        return { status: "unknown", error: new Error("时间线响应缺少 entries 数组，无法核对送达状态") };
-      }
-      const entries: unknown[] = payload.entries;
-      for (const rawEntry of entries) {
-        const entry = rawEntry as {
-          item?: { type?: unknown; messageId?: unknown; clientMessageId?: unknown; rejected?: unknown; outcome?: unknown };
-          turnId?: unknown;
-          rejected?: unknown;
-          outcome?: unknown;
-        } | null;
-        const item = entry?.item;
-        if (item?.type !== "user_message") continue;
-        if (item.messageId !== messageId && item.clientMessageId !== messageId) continue;
-        // 匹配到同一确定性 id：显式 rejected 记录即使意外带 turnId 也绝不认作已送达。
-        const explicitlyRejected = entry?.rejected === true || entry?.outcome === "rejected"
-          || item.rejected === true || item.outcome === "rejected";
-        if (explicitlyRejected) {
-          return { status: "unknown", error: new Error("时间线匹配到宿主 rejected 的 user_message，不能认定已送达") };
-        }
-        // 只有真正 accepted 入回合的记录才带有效非空 turnId（rejected / 无回合启动记录不带）。
-        const turnId = entry?.turnId;
-        if (typeof turnId !== "string" || turnId.trim().length === 0) {
-          return { status: "unknown", error: new Error("时间线匹配的 user_message 缺少有效 accepted turnId，无法确认已送达") };
-        }
-        return { status: "delivered" };
-      }
-      if (payload.hasOlder !== true) return { status: "absent" };
-      const next = payload.startCursor as { epoch?: unknown; seq?: unknown } | null | undefined;
-      if (!next || typeof next !== "object") {
-        return { status: "unknown", error: new Error("时间线仍有更早历史但缺少分页游标") };
-      }
-      if (cursor && next.epoch === cursor.epoch && next.seq === cursor.seq) {
-        return { status: "unknown", error: new Error("时间线分页游标未推进") };
-      }
-      if (page === CHOICE_TIMELINE_PROBE_MAX_PAGES - 1) {
-        return { status: "unknown", error: new Error("时间线历史超过核对页数上限") };
-      }
-      cursor = next;
-      direction = "before";
+    if (timelineResult.status === "delivered") return { status: "delivered" };
+    if (timelineResult.status === "unknown" && (timelineResult.reason === "rejected" || timelineResult.reason === "missing_turn")) {
+      return { status: "unknown", reason: timelineResult.reason, error: timelineResult.error };
     }
-    return { status: "unknown", error: new Error("时间线历史未能完成核对") };
+
+    // 时间线 absent 或查询不明时继续核对宿主待发送队列：队列持有正面证据可救回；队列不清不判 absent。
+    let queuePresent = false;
+    let queueError: Error | undefined;
+    const queue = ref?.queue;
+    if (queue && typeof queue.list === "function") {
+      try {
+        const listed = await Promise.resolve().then(() => queue.list());
+        const lookup = lookupHostQueueMessage(listed, messageId);
+        if (!lookup.ok) queueError = lookup.error;
+        else queuePresent = lookup.present;
+      } catch (error) {
+        queueError = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (queuePresent) return { status: "queued" };
+    if (timelineResult.status === "unknown") return timelineResult;
+    if (queueError) return { status: "unknown", reason: "queue_error", error: queueError };
+    return { status: "absent" };
   } catch (error) {
-    return { status: "unknown", error };
+    return { status: "unknown", reason: "unavailable", error };
   }
 }

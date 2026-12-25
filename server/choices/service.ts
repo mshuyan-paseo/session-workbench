@@ -7,6 +7,7 @@ import {
 import { ChoiceStore } from "./store.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { ChoiceDeliveryProbeResult } from "./delivery-probe.ts";
+import { isUncertainHostSendError } from "../host-delivery.ts";
 
 /** 回传发送面：真实 PaseoApi.agents.ref(id).send 满足该契约（R50 统一 queue，不打断并发任务）。 */
 export type ChoiceSend = (agentId: string, text: string, options: { messageId: string; activeTurnBehavior: string }) => Promise<void>;
@@ -52,6 +53,10 @@ interface DeliveryAttempt {
   resolve: (view: ChoiceCardView) => void;
   controller: AbortController;
   settled: boolean;
+  /** R117 O-01：阶段一落盘 pending 后已同步通知，promote/markFailed 不再重复通知。 */
+  stageOneNotified: boolean;
+  /** R117 M-01：由 send_failed 用户重试恢复 pending 的路径，先严格核对再决定是否同号重发。 */
+  retryFromFailed: boolean;
 }
 
 /** submit 阶段 1（metadata 事务锁内）产出：已送达幂等返回 / 合并既有在途 / 新发或恢复 pending。 */
@@ -154,7 +159,7 @@ export class ChoiceService {
     const controller = new AbortController();
     let resolve!: (view: ChoiceCardView) => void;
     const promise = new Promise<ChoiceCardView>(accept => { resolve = accept; });
-    return { promise, resolve, controller, settled: false };
+    return { promise, resolve, controller, settled: false, stageOneNotified: false, retryFromFailed: false };
   }
 
   private finishAttempt(key: string, attempt: DeliveryAttempt, view: ChoiceCardView): void {
@@ -173,20 +178,37 @@ export class ChoiceService {
     return deriveChoiceCardView(projection, now, false);
   }
 
-  /** 锁外有界发送：支持 dispose 立即中止等待并清定时器；底层超时/中止后迟到的 resolve/reject 均被安全消费。 */
-  private async sendOutsideLock(agentId: string, text: string, messageId: string, signal?: AbortSignal): Promise<void> {
+  /**
+   * 锁外有界发送：支持 dispose 立即中止等待并清定时器；底层超时/中止后迟到的 resolve/reject 均被安全消费。
+   * R117 M-01：本地有界超时后底层 send 若迟到成功（宿主实际已接收），回调 onLateSuccess 走幂等收敛补记 sent。
+   */
+  private async sendOutsideLock(
+    agentId: string,
+    text: string,
+    messageId: string,
+    signal?: AbortSignal,
+    onLateSuccess?: () => void,
+  ): Promise<void> {
     if (signal?.aborted) throw new Error("多选卡片回传等待已取消");
     const timeoutMs = this.sendTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
+    let timedOut = false;
     const attempt = Promise.resolve().then(() => this.send(agentId, text, { messageId, activeTurnBehavior: "queue" }));
     // 无论竞态胜者是谁，底层 attempt 的迟到 rejection 都必须有处理器。
     void attempt.catch(() => {});
+    void attempt.then(() => {
+      if (!timedOut) return;
+      try { onLateSuccess?.(); } catch { /* 迟到成功收敛失败绝不产生未处理拒绝 */ }
+    }, () => {});
     try {
       const racers: Array<Promise<void>> = [
         attempt,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`多选卡片回传发送超时（${timeoutMs}ms），选择已保留，可稍后重试`)), timeoutMs);
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`多选卡片回传发送超时（${timeoutMs}ms），选择已保留，可稍后重试`));
+          }, timeoutMs);
           (timer as { unref?: () => void }).unref?.();
         }),
       ];
@@ -239,6 +261,7 @@ export class ChoiceService {
     messageId: string,
     fallbackCard: StoredChoiceCard,
     fallbackSubmission: ChoiceSubmission,
+    options: { suppressNotify?: boolean } = {},
   ): Promise<TransitionResult> {
     try {
       const outcome = await this.store.transaction(agentId, async (): Promise<TransitionResult> => {
@@ -263,7 +286,7 @@ export class ChoiceService {
         await this.store.writeDocLocked(agentId, next);
         return { view: deriveChoiceCardView(sentCard, now, next.archivedAt !== null), persisted: true, changed: true };
       });
-      if (outcome.changed) this.notifyChanged(agentId);
+      if (outcome.changed && options.suppressNotify !== true) this.notifyChanged(agentId);
       return outcome;
     } catch (error) {
       // 实际 send 已成功但状态短事务未能落盘（dispose/宿主写入失败）：保留 pending（或已落盘 sent），绝不反向标 failed。
@@ -311,6 +334,33 @@ export class ChoiceService {
     }
   }
 
+  /** R117 M-01：唯一严格宿主核对入口（时间线 accepted + queue.list 待发队列），dispose 可立即中止等待。 */
+  private async probeHostDelivery(agentId: string, messageId: string, signal?: AbortSignal): Promise<ChoiceDeliveryProbeResult> {
+    if (!this.probeDelivery) return { status: "unknown", error: new Error("未配置宿主时间线核对接口"), reason: "unavailable" };
+    try {
+      const invoke = Promise.resolve().then(() => this.probeDelivery!(agentId, messageId));
+      return signal ? await this.awaitAbort(invoke, signal) : await invoke;
+    } catch (error) {
+      return { status: "unknown", reason: "unavailable", error };
+    }
+  }
+
+  /** R117 M-01：本地超时后底层 send 迟到成功 → 幂等推进 sent（已 sent 零写、已失败可纠正、dispose 后不写）。 */
+  private async reconcileLateSuccess(
+    agentId: string,
+    cardId: string,
+    messageId: string,
+    card: StoredChoiceCard,
+    submission: ChoiceSubmission,
+    suppressNotify: boolean,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const promoted = await this.promoteSent(agentId, cardId, messageId, card, submission, { suppressNotify });
+    if (this.disposed) return;
+    // promoteSent 内部仅在 changed 且未抑制时通知；此处无需额外状态回写。
+    void promoted;
+  }
+
   /** 锁外实际发送 + 两阶段状态推进；dispose 中止时立即返回 sending 投影，安全保留持久化 pending。 */
   private async deliverAndFinalize(
     agentId: string,
@@ -322,15 +372,29 @@ export class ChoiceService {
     const pendingSubmission: ChoiceSubmission = { ...submission, delivery: "pending", sendFailed: false };
     const pendingView = this.submissionView(card, pendingSubmission, "pending");
     try {
-      await this.sendOutsideLock(agentId, buildChoiceSubmitMessage(card, pendingSubmission), pendingSubmission.messageId, attempt.controller.signal);
+      const onLateSuccess = () => {
+        void this.reconcileLateSuccess(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission, attempt.stageOneNotified).catch(() => {});
+      };
+      await this.sendOutsideLock(agentId, buildChoiceSubmitMessage(card, pendingSubmission), pendingSubmission.messageId, attempt.controller.signal, onLateSuccess);
       if (this.disposed) return pendingView;
-      const promoted = await this.promoteSent(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission);
+      const promoted = await this.promoteSent(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission, { suppressNotify: attempt.stageOneNotified });
       return promoted.view;
     } catch (error) {
       if (this.disposed) return pendingView;
+      // R117 M-01：宿主 outcome_unknown/key_conflict/重复/待定回执/超时等未定结果，绝不直接伪失败或重投；
+      // 先经统一严格时间线+队列核对：accepted/queued → 补记 sent；其余才转可重试 failed。
+      if (isUncertainHostSendError(error)) {
+        const probe = await this.probeHostDelivery(agentId, pendingSubmission.messageId, attempt.controller.signal);
+        if (this.disposed) return pendingView;
+        if (probe.status === "delivered" || probe.status === "queued") {
+          const promoted = await this.promoteSent(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission, { suppressNotify: attempt.stageOneNotified });
+          return promoted.view;
+        }
+        this.warnRecoveryFailure(agentId, cardId, probe.status === "unknown" ? probe.error : error);
+      }
       this.warnSendFailure(agentId, cardId, error);
       const failed = await this.markFailed(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission);
-      if (failed.changed) this.notifyChanged(agentId);
+      if (failed.changed && !attempt.stageOneNotified) this.notifyChanged(agentId);
       return failed.view;
     }
   }
@@ -414,8 +478,11 @@ export class ChoiceService {
         const retryDoc: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: retryCard }, updatedAt: now };
         await this.store.writeDocLocked(agentId, retryDoc);
         const attempt = this.createAttempt();
+        // R117 M-01/O-01：阶段一落盘 pending 即通知；锁外先经统一核对，再决定补记 sent 或同号重发。
+        attempt.stageOneNotified = true;
+        attempt.retryFromFailed = true;
         this.inFlight.set(key, attempt);
-        return { kind: "send", key, attempt, card: retryCard, submission: retrySubmission };
+        return { kind: "recover", key, attempt, card: retryCard, submission: retrySubmission };
       }
 
       // 已撤回/标记已解决：不可再提交。
@@ -462,12 +529,15 @@ export class ChoiceService {
       const recorded: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: recordedCard }, updatedAt: now };
       await this.store.writeDocLocked(agentId, recorded);
       const attempt = this.createAttempt();
+      attempt.stageOneNotified = true;
       this.inFlight.set(key, attempt);
       return { kind: "send", key, attempt, card: recordedCard, submission };
     });
 
     if (prepared.kind === "done") return prepared.view;
     if (prepared.kind === "join") return prepared.attempt.promise;
+    // R117 O-01：阶段一事务提交后立即同步通知目标引擎重评估（不等 promoteSent/markFailed/20s 超时窗）。
+    if (prepared.attempt.stageOneNotified) this.notifyChanged(agentId);
     if (this.disposed) {
       // dispose 发生在阶段一落盘/登记竞态窗口：立即收敛为 sending 投影，不启动发送，不泄漏 attempt。
       const pendingView = this.submissionView(prepared.card, prepared.submission, "pending");
@@ -496,7 +566,11 @@ export class ChoiceService {
     }
   }
 
-  /** 恢复 pending 卡：核对时间线 → 已送达补记 sent / 确认未送达同号重投 / 不明转 failed 可重试；dispose 时安全留在 pending。 */
+  /**
+   * 恢复 pending 卡 / R117 failed 重试前核对：统一严格时间线+队列核对 →
+   * 已送达或宿主队列已持有补记 sent（零重投）/ 确认 absent 同号重投 / 不明转 failed 可重试（不盲目重发）；
+   * 仅旧失败重试遇到核对通道本身不可用（历史 R110 兼容）时允许同号幂等重发；dispose 时安全留在 pending。
+   */
   private async runRecoveryAttempt(
     key: string,
     attempt: DeliveryAttempt,
@@ -516,7 +590,7 @@ export class ChoiceService {
         if (this.disposed) return;
         this.warnRecoveryFailure(agentId, cardId, error);
         const failed = await this.markFailed(agentId, cardId, expectedMessageId, fallbackCard, fallbackSubmission);
-        if (failed.changed) this.notifyChanged(agentId);
+        if (failed.changed && !attempt.stageOneNotified) this.notifyChanged(agentId);
         finalView = failed.view;
         return;
       }
@@ -530,20 +604,10 @@ export class ChoiceService {
         finalView = deriveChoiceCardView(freshCard, Date.now(), false);
         return;
       }
-      let probe: ChoiceDeliveryProbeResult;
-      if (!this.probeDelivery) {
-        probe = { status: "unknown", error: new Error("未配置宿主时间线核对接口") };
-      } else {
-        try {
-          probe = await this.awaitAbort(Promise.resolve().then(() => this.probeDelivery!(agentId, expectedMessageId)), attempt.controller.signal);
-        } catch (error) {
-          if (this.disposed) return;
-          probe = { status: "unknown", error };
-        }
-      }
+      const probe = await this.probeHostDelivery(agentId, expectedMessageId, attempt.controller.signal);
       if (this.disposed) return;
-      if (probe.status === "delivered") {
-        const promoted = await this.promoteSent(agentId, cardId, expectedMessageId, freshCard, freshSubmission);
+      if (probe.status === "delivered" || probe.status === "queued") {
+        const promoted = await this.promoteSent(agentId, cardId, expectedMessageId, freshCard, freshSubmission, { suppressNotify: attempt.stageOneNotified });
         finalView = promoted.view;
         return;
       }
@@ -551,15 +615,23 @@ export class ChoiceService {
         finalView = await this.deliverAndFinalize(agentId, cardId, freshCard, freshSubmission, attempt);
         return;
       }
+      // R117 M-01：失败重试在时间线核对通道本身瞬时不可用（reason=unavailable，兼容 R110 既有测试/旧宿主）时，按原需求保持
+      // 「同 messageId 幂等重发」兼容（宿主同号同指纹会自动去重）；rejected/无 turnId/畸形证据一律禁止重发。
+      const transientLookupFailure = probe.status === "unknown"
+        && probe.reason === "unavailable";
+      if (attempt.retryFromFailed && transientLookupFailure) {
+        finalView = await this.deliverAndFinalize(agentId, cardId, freshCard, freshSubmission, attempt);
+        return;
+      }
       this.warnRecoveryFailure(agentId, cardId, probe.error);
       const failed = await this.markFailed(agentId, cardId, expectedMessageId, freshCard, freshSubmission);
-      if (failed.changed) this.notifyChanged(agentId);
+      if (failed.changed && !attempt.stageOneNotified) this.notifyChanged(agentId);
       finalView = failed.view;
     } catch (error) {
       if (!this.disposed) {
         this.warnRecoveryFailure(agentId, cardId, error);
         const failed = await this.markFailed(agentId, cardId, expectedMessageId, fallbackCard, fallbackSubmission);
-        if (failed.changed) this.notifyChanged(agentId);
+        if (failed.changed && !attempt.stageOneNotified) this.notifyChanged(agentId);
         finalView = failed.view;
       }
     } finally {

@@ -32,6 +32,9 @@ import { sanitizeText } from "../../shared/sanitize.ts";
 export const GOAL_LIVE_RETRY_BASE_MS = 1_000;
 export const GOAL_LIVE_RETRY_MAX_DELAY_MS = 30_000;
 const GOAL_LIVE_WARN_MAX_KEYS = 32;
+/** R117 R-01：agents.list 单页上限与完整分页翻页页数上限（与服务端恢复扫描同口径）。 */
+export const GOAL_LIVE_LIST_PAGE_LIMIT = 200;
+export const GOAL_LIVE_LIST_MAX_PAGES = 50;
 
 export interface GoalLiveRetryOptions {
   /** 首次失败后的退避基数（毫秒），默认 1000；每次再失败翻倍。 */
@@ -67,10 +70,15 @@ export interface GoalLiveStore {
   start(): Promise<void>;
   stop(): void;
   /**
-   * R111：此 store 是否具备实时观察来源（真实宿主 paseo 注入成功）。false 表示旧宿主/测试无 paseo 的
-   * 纯降级模式；true 时 getSnapshot(id)===null 代表该会话 extra 尚未到达或订阅正在重建，goal-view 必须按未知处理。
+   * R117 R-01：观察是否完整可用——真实宿主注入、已建立订阅且**完整分页快照全部页加载成功**才为 true。
+   * 初始/重连分页未完成或失败重建窗口为 false（goal-view 仍按 hasObservationSource 识别真实来源并退回未知）。
    */
   isAvailable(): boolean;
+  /**
+   * R117 R-01：是否存在真实宿主观察来源（paseo 注入）。用于区分旧宿主无 paseo 的纯降级模式与
+   * 「真实来源存在但快照尚未完整/正在重建」的未知窗口（后者 extraReady 必须为 false 而不是 undefined 当 0）。
+   */
+  hasObservationSource(): boolean;
 }
 
 /** store 缺省时的空外部 store（订阅无操作、快照恒 null、无观察来源），保证 hook 顺序稳定。 */
@@ -81,6 +89,7 @@ export const EMPTY_GOAL_LIVE_STORE: GoalLiveStore = {
   start: async () => {},
   stop: () => {},
   isAvailable: () => false,
+  hasObservationSource: () => false,
 };
 
 interface AgentUpdatePayload {
@@ -100,6 +109,10 @@ interface LiveConnection {
   subscription: any;
   unsubscribe: (() => void) | null;
   closed: boolean;
+  /** R117 R-01：重连分页快照序号；异步补齐完成时仅当前序号生效。 */
+  snapshotSeq: number;
+  hydrating: boolean;
+  pendingUpdates: any[];
 }
 
 function metadataRecord(value: unknown): Readonly<Record<string, unknown>> | null {
@@ -137,6 +150,8 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
   let retryTimer: unknown = null;
   let stopped = false;
   let failures = 0;
+  /** R117 R-01：仅完整快照所有页加载成功才置 true；任何失败/重建/stop 立即清 false。 */
+  let snapshotComplete = false;
 
   const baseDelayMs = positiveDelay(options.baseDelayMs, GOAL_LIVE_RETRY_BASE_MS);
   const maxDelayMs = Math.max(baseDelayMs, positiveDelay(options.maxDelayMs, GOAL_LIVE_RETRY_MAX_DELAY_MS));
@@ -238,6 +253,50 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     notify();
   };
 
+  const readPageInfo = (pageInfo: unknown, label: string): { hasMore: boolean; nextCursor?: string } => {
+    if (pageInfo === null || typeof pageInfo !== "object" || Array.isArray(pageInfo)) {
+      throw new Error(`${label}缺少合法 pageInfo`);
+    }
+    const info = pageInfo as { hasMore?: unknown; nextCursor?: unknown };
+    if (info.hasMore === false || info.hasMore === undefined) return { hasMore: false };
+    if (info.hasMore !== true) throw new Error(`${label} pageInfo.hasMore 非法`);
+    const cursor = info.nextCursor;
+    if (typeof cursor !== "string" || cursor.trim().length === 0) {
+      throw new Error(`${label} hasMore=true 但 nextCursor 为空/非法`);
+    }
+    return { hasMore: true, nextCursor: cursor };
+  };
+
+  /**
+   * R117 R-01：从首屏 entries + pageInfo 起沿 nextCursor 翻完所有页（仅读不订阅）。
+   * 非数组 entries、缺失/非法 pageInfo、非法/空游标、回环游标、超过页数上限、后续页请求失败一律抛错 fail-closed。
+   */
+  const collectAllPages = async (firstEntries: unknown, firstPageInfo: unknown, label: string): Promise<unknown[]> => {
+    if (!Array.isArray(firstEntries)) throw new Error(`${label}缺少 entries 数组`);
+    const entries: unknown[] = [...firstEntries];
+    let pageInfo = readPageInfo(firstPageInfo, label);
+    const seenCursors = new Set<string>();
+    let loadedPages = 1;
+    while (pageInfo.hasMore) {
+      if (stopped || !paseo) throw new Error("观察已停止");
+      const cursor = pageInfo.nextCursor!;
+      if (seenCursors.has(cursor)) throw new Error(`${label}分页游标回环，拒绝不完整快照`);
+      seenCursors.add(cursor);
+      if (loadedPages >= GOAL_LIVE_LIST_MAX_PAGES) {
+        throw new Error(`${label}分页超过上限 ${GOAL_LIVE_LIST_MAX_PAGES} 页，拒绝不完整快照`);
+      }
+      const next: any = await paseo.agents.list({
+        filter: { includeArchived: false },
+        page: { limit: GOAL_LIVE_LIST_PAGE_LIMIT, cursor },
+      });
+      if (!next || !Array.isArray(next.entries)) throw new Error(`${label}后续页缺少 entries 数组`);
+      entries.push(...next.entries);
+      loadedPages += 1;
+      pageInfo = readPageInfo(next.pageInfo, `${label}后续页`);
+    }
+    return entries;
+  };
+
   const releaseSubscription = (subscription: any): Promise<void> => {
     if (!subscription || typeof subscription.release !== "function") return Promise.resolve();
     let pending: Promise<unknown>;
@@ -275,7 +334,10 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
   const breakConnection = (conn: LiveConnection, kind: string, error: unknown) => {
     if (conn.closed || stopped || currentConn !== conn) return;
     conn.closed = true;
+    conn.hydrating = false;
+    conn.pendingUpdates = [];
     currentConn = null;
+    snapshotComplete = false;
     const unsubscribe = conn.unsubscribe;
     conn.unsubscribe = null;
     try { unsubscribe?.(); } catch { /* local observer removal best effort */ }
@@ -284,11 +346,67 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     scheduleRetry(kind, error);
   };
 
+  const hydrateConnectionSnapshot = async (
+    conn: LiveConnection,
+    firstEntries: readonly unknown[],
+    firstPageInfo: unknown,
+    seq: number,
+  ): Promise<void> => {
+    let fullEntries: unknown[];
+    try {
+      fullEntries = await collectAllPages(firstEntries, firstPageInfo, "agents.list 重连快照");
+    } catch (error) {
+      if (!isActive(conn) || conn.snapshotSeq !== seq) return;
+      conn.hydrating = false;
+      conn.pendingUpdates = [];
+      breakConnection(conn, "订阅失败", error);
+      return;
+    }
+    if (!isActive(conn) || conn.snapshotSeq !== seq) return;
+    const pendingUpdates = conn.pendingUpdates;
+    conn.hydrating = false;
+    conn.pendingUpdates = [];
+    replaceFromSnapshot(fullEntries);
+    for (const message of pendingUpdates) {
+      if (message?.type === "agent_update") apply(message.payload);
+    }
+    snapshotComplete = true;
+    failures = 0;
+  };
+
+  /** R117 R-01：重连 snapshot 也代表全量视图（可能仍只含首屏 + hasMore）；必须补齐所有页后一次原子替换。 */
+  const handleSnapshot = (conn: LiveConnection, snap: any) => {
+    if (!Array.isArray(snap?.entries)) return;
+    const seq = ++conn.snapshotSeq;
+    let pageInfo: { hasMore: boolean; nextCursor?: string };
+    try {
+      // 兼容 R111 既有精简快照（无 pageInfo 视为完整单页）；显式携带 pageInfo 时严格校验。
+      pageInfo = snap.pageInfo === undefined
+        ? { hasMore: false }
+        : readPageInfo(snap.pageInfo, "agents.list 重连快照");
+    } catch (error) {
+      breakConnection(conn, "订阅失败", error);
+      return;
+    }
+    if (pageInfo.hasMore) {
+      conn.hydrating = true;
+      conn.pendingUpdates = [];
+      snapshotComplete = false;
+      void hydrateConnectionSnapshot(conn, snap.entries, snap.pageInfo, seq);
+      return;
+    }
+    conn.hydrating = false;
+    conn.pendingUpdates = [];
+    replaceFromSnapshot(snap.entries);
+    snapshotComplete = true;
+    failures = 0;
+  };
+
   const connectOnce = async (): Promise<void> => {
     if (stopped || !paseo) return;
     let result: any;
     try {
-      result = await paseo.agents.list({ filter: { includeArchived: false }, page: { limit: 200 }, subscribe: {} });
+      result = await paseo.agents.list({ filter: { includeArchived: false }, page: { limit: GOAL_LIVE_LIST_PAGE_LIMIT }, subscribe: {} });
     } catch (error) {
       if (!stopped) scheduleRetry("订阅失败", error);
       return;
@@ -301,30 +419,62 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     const subscription = result?.subscription;
     if (!subscription || typeof subscription.subscribe !== "function") {
       await releaseSubscription(subscription);
-      scheduleRetry("订阅失败", new Error("宿主未返回 agents.list 订阅句柄"));
+      if (!stopped) {
+        snapshotComplete = false;
+        scheduleRetry("订阅失败", new Error("宿主未返回 agents.list 订阅句柄"));
+      }
       return;
     }
-    const conn: LiveConnection = { subscription, unsubscribe: null, closed: false };
+    let initialEntries: unknown[];
+    try {
+      // R117 R-01：首屏只是第 1 页；必须沿 nextCursor 翻完所有页，任何非法/空游标/回环/超限/失败都 fail-closed。
+      initialEntries = await collectAllPages(result.entries, result.pageInfo, "agents.list 初始响应");
+    } catch (error) {
+      await releaseSubscription(subscription);
+      if (!stopped) {
+        snapshotComplete = false;
+        clearFieldsAndNotify();
+        scheduleRetry("订阅失败", error);
+      }
+      return;
+    }
+    if (stopped) {
+      await releaseSubscription(subscription);
+      return;
+    }
+    const conn: LiveConnection = { subscription, unsubscribe: null, closed: false, snapshotSeq: 0, hydrating: false, pendingUpdates: [] };
     currentConn = conn;
     let unsubscribe: (() => void) | null = null;
+    let subscribing = true;
     try {
-      replaceFromSnapshot(Array.isArray(result.entries) ? result.entries : []);
+      // 完整全页快照原子落位；随后的 subscribe 同步投递首屏 snapshot 必须忽略（真实 OwnedSubscription 行为）。
+      replaceFromSnapshot(initialEntries);
+      snapshotComplete = true;
       unsubscribe = subscription.subscribe({
         snapshot: (snap: any) => {
           if (!isActive(conn)) return;
-          if (!Array.isArray(snap?.entries)) return;
-          replaceFromSnapshot(snap.entries);
+          if (subscribing) return;
+          handleSnapshot(conn, snap);
         },
         update: (message: any) => {
           if (!isActive(conn)) return;
+          if (conn.hydrating) {
+            if (conn.pendingUpdates.length < 1024) conn.pendingUpdates.push(message);
+            return;
+          }
           if (message?.type === "agent_update") apply(message.payload);
         },
         error: (error: unknown) => { breakConnection(conn, "订阅失败", error); },
       } as any);
+      subscribing = false;
       if (typeof unsubscribe === "function") conn.unsubscribe = unsubscribe;
     } catch (error) {
+      subscribing = false;
       conn.closed = true;
+      conn.hydrating = false;
+      conn.pendingUpdates = [];
       if (currentConn === conn) currentConn = null;
+      snapshotComplete = false;
       try { unsubscribe?.(); } catch { /* best effort */ }
       await releaseSubscription(subscription);
       if (!stopped) {
@@ -334,6 +484,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       return;
     }
     if (conn.closed) {
+      subscribing = false;
       // observer 在 subscribe 同步投递期间即报错：确保返回的本地退订函数也被清理，状态由 breakConnection 负责。
       try { unsubscribe?.(); } catch { /* best effort */ }
       conn.unsubscribe = null;
@@ -372,6 +523,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     stop() {
       if (stopped) return;
       stopped = true;
+      snapshotComplete = false;
       if (retryTimer !== null) {
         try { clearTimer(retryTimer); } catch { /* best effort */ }
         retryTimer = null;
@@ -380,6 +532,8 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       currentConn = null;
       if (conn) {
         conn.closed = true;
+        conn.hydrating = false;
+        conn.pendingUpdates = [];
         const unsubscribe = conn.unsubscribe;
         conn.unsubscribe = null;
         try { unsubscribe?.(); } catch { /* best effort */ }
@@ -389,6 +543,9 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       listeners.clear();
       warned.clear();
     },
-    isAvailable() { return paseo !== null && paseo !== undefined; },
+    isAvailable() {
+      return paseo !== null && paseo !== undefined && snapshotComplete && currentConn !== null && !currentConn.closed;
+    },
+    hasObservationSource() { return paseo !== null && paseo !== undefined; },
   };
 }

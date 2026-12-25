@@ -486,9 +486,26 @@ function collectBatchRuleViolations(
   return violations.sort((a, b) => (a.batchName < b.batchName ? -1 : a.batchName > b.batchName ? 1 : 0));
 }
 
-function foldErrorIds(ids: readonly string[], keep: number, threshold: number): string {
+function foldErrorIdsFormatted(ids: readonly string[], keep: number, threshold: number, formatId: (id: string) => string): string {
   const unique = [...new Set(ids)];
-  return unique.length <= threshold ? unique.join("、") : `${unique.slice(0, keep).join("、")}等${unique.length}项`;
+  return unique.length <= threshold
+    ? unique.map(formatId).join("、")
+    : `${unique.slice(0, keep).map(formatId).join("、")}等${unique.length}项`;
+}
+
+function foldErrorIds(ids: readonly string[], keep: number, threshold: number): string {
+  return foldErrorIdsFormatted(ids, keep, threshold, id => id);
+}
+
+/**
+ * R117 S-02：32 字符合法长编号在 200 字预算内的稳定短显示（保留可区分首段与尾段；未超长原样返回）。
+ * 仅用于已预留完整改法①②③后的动态折叠兜底，不改变正常短编号（R1..）输出。
+ */
+function shortErrorId(id: string, maxLen: number): string {
+  if (id.length <= maxLen) return id;
+  if (maxLen <= 5) return `${id.slice(0, Math.max(1, maxLen - 1))}…`;
+  const head = Math.max(1, maxLen - 5);
+  return `${id.slice(0, head)}…${id.slice(-4)}`;
 }
 
 /**
@@ -504,6 +521,11 @@ const REQUIREMENT_BATCH_REASON_COMPACT = (violation: BatchRuleViolation): string
   violation.types.includes("mixed_size") ? "small+large" : "",
   violation.types.includes("cross_area") ? "跨 area" : "",
 ].filter(Boolean).join("+");
+/** R117 S-02：超长编号兜底使用的固定尾部——先预留完整三改法，正文只做受控折叠/短显示。 */
+const REQUIREMENT_ORDER_FIX_TAIL_COMPACT = "改法：①同批将小项改in_progress；②changeNote写「暂不开工：原因」；③目标设userPriority:true+userPriorityReason。";
+const REQUIREMENT_DUAL_FIX_TAIL_COMPACT = "。改法：①小项同批开工/写暂不开工原因或目标设userPriority:true；②移出batch（batch:\"\"）或统一size/area；③撤回后分次提交。";
+const REQUIREMENT_EXPIRED_SHORT_TEXT = "（会话已结束）";
+const REQUIREMENT_ERROR_ID_BUDGETS = [32, 30, 28, 26, 24, 22, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6] as const;
 
 /**
  * 违规批摘要（纯分批与双规则共用）：最多展示前 k 批，每批只保留截短批名 + 冲突维度 + 首批成员编号（超过少量折叠等N项），
@@ -511,11 +533,11 @@ const REQUIREMENT_BATCH_REASON_COMPACT = (violation: BatchRuleViolation): string
  */
 function compactBatchViolationsSummary(
   violations: readonly BatchRuleViolation[],
-  options: { count: number; nameMax: number; memberKeep: number; memberFold: number; withReason?: boolean },
+  options: { count: number; nameMax: number; memberKeep: number; memberFold: number; withReason?: boolean; formatId?: (id: string) => string },
 ): string {
   const shown = violations.slice(0, Math.min(options.count, violations.length)).map(violation => {
     const reason = options.withReason === false ? "" : `${REQUIREMENT_BATCH_REASON_COMPACT(violation)}混批`;
-    const memberText = foldErrorIds(violation.members.map(item => item.id), options.memberKeep, options.memberFold);
+    const memberText = foldErrorIdsFormatted(violation.members.map(item => item.id), options.memberKeep, options.memberFold, options.formatId ?? (id => id));
     // 至少保留 3 个字面字符再截断，避免共享前缀（如「批…」）时首批关键标识被压成无区分度省略号。
     return `「${truncateForError(violation.batchName, Math.max(4, options.nameMax))}」${reason}（${memberText}）`;
   }).join("；");
@@ -538,9 +560,33 @@ function hardRuleFailure(orderViolations: readonly OrderRuleViolation[], batchVi
         + `③${targets}确属用户要求优先时设userPriority:true+userPriorityReason。`;
       if (candidate.length <= REQUIREMENT_ERROR_TEXT_LIMIT) return new Error(candidate);
     }
-    const smaller = foldErrorIds(smallerIds, 1, 1);
-    const targets = foldErrorIds(targetIds, 1, 1);
-    return new Error(`${prefix}开工顺序：更小可推进pending ${smaller}无有效暂不开工原因${expiredText}。改法：①同批把${smaller}一并改为 in_progress；②同批在${smaller}的changeNote写「暂不开工：原因」；③${targets}确属用户要求优先时设userPriority:true+userPriorityReason。`);
+    // R117 S-02：先为固定三改法预留不可裁剪空间，再按剩余预算动态折叠/短显示超长编号（含多条目标/小项与过期原因）。
+    const orderTails = [REQUIREMENT_ORDER_FIX_TAIL_COMPACT];
+    const expiredVariants = expired ? [expiredText, REQUIREMENT_EXPIRED_SHORT_TEXT] : [""];
+    // 先积极折叠数量（保留首个目标/小项并标明等N项），再逐步缩短仍超长的单个编号，尽量多保留可辨识前缀。
+    for (const level of [{ keep: 1, fold: 1 }, { keep: 1, fold: 2 }, { keep: 2, fold: 2 }]) {
+      for (const maxIdLen of REQUIREMENT_ERROR_ID_BUDGETS) {
+        const formatId = (id: string) => shortErrorId(id, maxIdLen);
+        const targets = foldErrorIdsFormatted(targetIds, level.keep, level.fold, formatId);
+        const smaller = foldErrorIdsFormatted(smallerIds, level.keep, level.fold, formatId);
+        for (const expiredVariant of expiredVariants) {
+          const bodies = [
+            `开工顺序：${targets}改in_progress，更小可推进pending ${smaller}无有效暂不开工原因${expiredVariant}。`,
+            `开工顺序：${targets}改in_progress，更小pending ${smaller}无暂不开工原因${expiredVariant}。`,
+          ];
+          for (const body of bodies) {
+            for (const tail of orderTails) {
+              const candidate = `${prefix}${body}${tail}`;
+              if (candidate.length <= REQUIREMENT_ERROR_TEXT_LIMIT) return new Error(candidate);
+            }
+          }
+        }
+      }
+    }
+    // 理论上预算降到 6 字符/编号前必已命中；仍保留同型最小兜底保证任何合法输入都不超 200。
+    const smallestTarget = shortErrorId(targetIds[0] ?? "?", 6);
+    const smallestPending = shortErrorId(smallerIds[0] ?? "?", 6);
+    return new Error(`${prefix}开工顺序：${smallestTarget}改in_progress，更小pending ${smallestPending}无暂不开工${expired ? REQUIREMENT_EXPIRED_SHORT_TEXT : ""}${REQUIREMENT_ORDER_FIX_TAIL_COMPACT}`);
   }
   if (orderViolations.length === 0) {
     // 单批详细版保留编号/大小/area 诊断（既有旧批提醒门禁）；超预算即进入共用分批摘要预算器。
@@ -575,13 +621,20 @@ function hardRuleFailure(orderViolations: readonly OrderRuleViolation[], batchVi
         if (candidate.length <= REQUIREMENT_ERROR_TEXT_LIMIT) return new Error(candidate);
       }
     }
-    // 仅当编号超长到连首批首成员+完整改法都超预算时到达；仍保留首批截短批名、首成员编号与完整三改法。
+    // 仅当编号超长到连首批首成员+完整改法都超预算时到达；R117 S-02：预留固定三改法后按预算短显示首成员编号，
+    // 仍保留首批截短批名、可定位首成员与完整三改法（原始长度恒 ≤200）。
     const first = batchViolations[0]!;
-    return new Error(`${prefix}分批：「${truncateForError(first.batchName, 4)}」${REQUIREMENT_BATCH_REASON_COMPACT(first)}混批（${first.members[0]?.id ?? "?"}）等${batchViolations.length}批${REQUIREMENT_BATCH_FIX_TAIL}`);
+    for (const maxIdLen of REQUIREMENT_ERROR_ID_BUDGETS) {
+      const memberId = shortErrorId(first.members[0]?.id ?? "?", maxIdLen);
+      const candidate = `${prefix}分批：「${truncateForError(first.batchName, 4)}」${REQUIREMENT_BATCH_REASON_COMPACT(first)}混批（${memberId}）等${batchViolations.length}批${REQUIREMENT_BATCH_FIX_TAIL}`;
+      if (candidate.length <= REQUIREMENT_ERROR_TEXT_LIMIT) return new Error(candidate);
+    }
+    return new Error(`${prefix}分批：「${truncateForError(first.batchName, 4)}」混批（${shortErrorId(first.members[0]?.id ?? "?", 6)}）等${batchViolations.length}批${REQUIREMENT_BATCH_FIX_TAIL}`);
   }
   // 两条硬约束同时命中：与纯分批共用违规批摘要/预算；锁死三种完整改法，超预算先折叠目标/小项数量与批数 k、截短批名。
   const foldLevels = [{ keep: 2, fold: 2 }, { keep: 1, fold: 2 }, { keep: 1, fold: 1 }];
   const styles: Array<"normal" | "ultra" | "tight"> = ["normal", "ultra", "tight"];
+  const compactFoldLevels = [{ keep: 1, fold: 1 }, { keep: 1, fold: 2 }, { keep: 2, fold: 2 }];
   for (const fold of foldLevels) {
     const targets = foldErrorIds(targetIds, fold.keep, fold.fold);
     const smaller = foldErrorIds(smallerIds, fold.keep, fold.fold);
@@ -605,12 +658,35 @@ function hardRuleFailure(orderViolations: readonly OrderRuleViolation[], batchVi
       }
     }
   }
-  // 极端超长编号兜底：仍锁死首目标/受阻首项/首批名与首成员编号 + 完整三改法，绝不退化为无标识错误。
-  const finalTargets = foldErrorIds(targetIds, 1, 1);
-  const finalSmaller = foldErrorIds(smallerIds, 1, 1);
-  const finalBatch = batchViolations[0]!;
-  const finalBatchText = `「${truncateForError(finalBatch.batchName, 4)}」${REQUIREMENT_BATCH_REASON_COMPACT(finalBatch)}（${finalBatch.members[0]?.id ?? "?"}）等${batchViolations.length}批`;
-  return new Error(`${prefix}顺序：${finalTargets}改in_progress，更小pending ${finalSmaller}无暂不开工${expiredText}；分批：${finalBatchText}。改法：①${finalSmaller}同批开工/写暂不开工原因或${finalTargets}设userPriority:true；②移出batch（batch:""）或统一size/area；③撤回改动后分次提交。`);
+  // R117 S-02 极端超长编号兜底：先锁死固定尾部完整三改法（不再把长编号反复拼进改法），
+  // 再按剩余预算动态折叠目标/小项/批次数量并短显示仍超长的编号，确保 raw 恒 ≤200 且核心定位可辨识。
+  const expiredVariants = expired ? [expiredText, REQUIREMENT_EXPIRED_SHORT_TEXT] : [""];
+  for (const fold of compactFoldLevels) {
+    for (const maxIdLen of REQUIREMENT_ERROR_ID_BUDGETS) {
+      const formatId = (id: string) => shortErrorId(id, maxIdLen);
+      const targets = foldErrorIdsFormatted(targetIds, fold.keep, fold.fold, formatId);
+      const smaller = foldErrorIdsFormatted(smallerIds, fold.keep, fold.fold, formatId);
+      for (const expiredVariant of expiredVariants) {
+        for (const style of ["normal", "tight"] as const) {
+          const orderText = style === "normal"
+            ? `开工顺序：${targets}改in_progress，更小可推进pending ${smaller}无暂不开工原因${expiredVariant}；分批：`
+            : `开工顺序：${targets}改in_progress，更小pending ${smaller}无暂不开工${expiredVariant}；分批：`;
+          for (const nameMax of [8, 6, 4]) {
+            for (let k = batchViolations.length; k >= 1; k -= 1) {
+              const mixed = compactBatchViolationsSummary(batchViolations, {
+                count: k, nameMax, memberKeep: fold.keep, memberFold: fold.fold, withReason: true, formatId,
+              });
+              const candidate = `${prefix}${orderText}${mixed}${REQUIREMENT_DUAL_FIX_TAIL_COMPACT}`;
+              if (candidate.length <= REQUIREMENT_ERROR_TEXT_LIMIT) return new Error(candidate);
+            }
+          }
+        }
+      }
+    }
+  }
+  // 预算降到 6 字符/编号前必已命中；仍保留最小同型兜底确保任何合法输入都不超 200。
+  const firstBatch = batchViolations[0]!;
+  return new Error(`${prefix}开工顺序：${shortErrorId(targetIds[0] ?? "?", 6)}改in_progress，更小pending ${shortErrorId(smallerIds[0] ?? "?", 6)}无暂不开工；分批：「${truncateForError(firstBatch.batchName, 4)}」${REQUIREMENT_BATCH_REASON_COMPACT(firstBatch)}混批（${shortErrorId(firstBatch.members[0]?.id ?? "?", 6)}）等${batchViolations.length}批${REQUIREMENT_DUAL_FIX_TAIL_COMPACT}`);
 }
 
 function truncateForError(text: string, max: number): string {
@@ -1025,10 +1101,10 @@ export class RequirementService {
                 newlyWaitingEntries.push({ id: target.id, label: `第 ${index + 1} 条`, entry });
               }
             }
-            // R112 r3 / N1：拆回可按需显式传 status，不能借提前 return 绕过 R92.1 开工顺序硬约束。
-            // 显式传 in_progress，或恢复结果由非 in_progress 进入 in_progress，一律记入本次开工；
-            // 原 mergedFromStatus 本就是 in_progress 的无参拆回仅恢复原状态，不计为本次新开工、不误伤。
-            if (finalStatus === "in_progress" && (entry.status === "in_progress" || restored !== "in_progress")) {
+            // R112 r3 / N1 + R117 S-01：拆回可按需显式传 status，绝不能借提前 return 绕过 R92.1 开工顺序硬约束。
+            // 最终恢复/设为 in_progress 的拆回（含原本就是 in_progress 后并入、期间新增更小可推进 pending 再拆回）
+            // 一律视为本次新开工，统一进入下方 collectOrderRuleViolations 校验；原因/同批开工/userPriority 优先仍放行。
+            if (finalStatus === "in_progress") {
               markedInProgressIds.add(target.id);
               newlyMarkedInProgressIds.add(target.id);
             }

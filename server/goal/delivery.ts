@@ -2,6 +2,7 @@ import { GOAL_MESSAGE_PREFIX, isGoalManagedMessageId, type GoalDoc, type GoalObs
 import { hasWaitingWork, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import type { GoalAgentSnapshot, GoalPaseoApi } from "./engine.ts";
 import { GOAL_REMOTE_QUERY_TIMEOUT_MS, withIoTimeout } from "./remote-probe.ts";
+import { classifyHostTimelineEntries, lookupHostQueueMessage } from "../host-delivery.ts";
 
 export interface PreAuthSnapshot {
   messageId: string;
@@ -29,7 +30,13 @@ function matchesMessageId(entry: { id?: unknown; messageId?: unknown; clientMess
   return entry?.id === messageId || entry?.messageId === messageId || entry?.clientMessageId === messageId;
 }
 
-/** 权威只读查询：分页时间线 + 可选只读队列；任何异常/截断/空响应均返回 unknown，绝不当 absent 重发。 */
+/**
+ * R117 M-02：权威只读查询统一复用 `server/host-delivery.ts` 的严格送达契约。
+ * - 只有 item.type==="user_message"、同 id 命中、非 rejected 且 entry.turnId 非空才 delivered；
+ * - 匹配到 rejected / 无有效 turnId / 畸形条目 / 畸形 entries / 查询异常/超限 → unknown；
+ * - 队列项只证明宿主仍持有未完成消息：命中 → unknown（绝不当已入回合，不补记 sent/reminded），
+ *   队列查询失败/返回空 → unknown；时间线与队列均确认无该 id 才 absent。
+ */
 export async function lookupContinuationOutcome(api: GoalPaseoApi, agentId: string, messageId: string): Promise<"delivered" | "absent" | "unknown"> {
   const ref = api.agents.ref(agentId);
   let cursor: { epoch: string; seq: number } | undefined;
@@ -42,12 +49,16 @@ export async function lookupContinuationOutcome(api: GoalPaseoApi, agentId: stri
         ...(cursor ? { cursor } : {}),
       })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       if (!page || !Array.isArray(page.entries)) return "unknown";
-      if (page.entries.some(entry => matchesMessageId(entry.item, messageId))) return "delivered";
-      if (page.hasOlder === true && !page.startCursor) return "unknown";
-      if (!page.hasOlder) break;
+      if ((page as { error?: unknown }).error !== undefined && (page as { error?: unknown }).error !== null) return "unknown";
+      const match = classifyHostTimelineEntries(page.entries, messageId);
+      if (match.status === "accepted") return "delivered";
+      if (match.status === "unaccepted" || match.status === "malformed") return "unknown";
+      if (page.hasOlder !== true) break;
       if (!page.startCursor) return "unknown";
-      cursor = page.startCursor;
+      const next = page.startCursor;
+      if (cursor && next.epoch === cursor.epoch && next.seq === cursor.seq) return "unknown";
       if (pageNo === 19) return "unknown";
+      cursor = next;
     }
   } catch {
     return "unknown";
@@ -56,8 +67,10 @@ export async function lookupContinuationOutcome(api: GoalPaseoApi, agentId: stri
     const queue = ref.queue;
     if (queue && typeof queue.list === "function") {
       const result = await withIoTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-      if (result === null || result === undefined) return "unknown";
-      if ((result.items ?? []).some(item => matchesMessageId(item, messageId))) return "delivered";
+      const lookup = lookupHostQueueMessage(result, messageId);
+      if (!lookup.ok) return "unknown";
+      // 仍在宿主待发送队列：只能证明「未完成/尚未入回合」，绝不冒充 accepted。
+      if (lookup.present) return "unknown";
     }
   } catch {
     return "unknown";
