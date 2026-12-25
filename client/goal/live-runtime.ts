@@ -223,7 +223,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
    * OwnedSubscriptions.restore() 静默重连复用同一 observer 并重投最新全量 snapshot——新快照中已缺席的
    * 旧会话必须删除，仍在且字段未变化者保持原引用，所有增删改完成后只 notify 一次（React 原子看到新世界）。
    */
-  const replaceFromSnapshot = (entries: readonly unknown[]) => {
+  const replaceFromSnapshot = (entries: readonly unknown[], beforeNotify?: () => void): boolean => {
     const next = new Map<string, GoalLiveFields>();
     for (const rawEntry of entries) {
       const agent = (rawEntry as { agent?: NonNullable<AgentUpdatePayload["agent"]> } | null)?.agent;
@@ -241,10 +241,14 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
         }
       }
     }
-    if (!changed) return;
+    if (!changed) return false;
     fields.clear();
     for (const [agentId, value] of next) fields.set(agentId, value);
+    // R117 复审 Y-01：允许完成路径在最终通知前先置 snapshotComplete=true/failures=0，
+    // 让同步订阅者在回调内读 isAvailable() 即得到真实恢复后的可用性。
+    beforeNotify?.();
     notify();
+    return true;
   };
 
   const clearFieldsAndNotify = () => {
@@ -258,8 +262,10 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       throw new Error(`${label}缺少合法 pageInfo`);
     }
     const info = pageInfo as { hasMore?: unknown; nextCursor?: unknown };
-    if (info.hasMore === false || info.hasMore === undefined) return { hasMore: false };
-    if (info.hasMore !== true) throw new Error(`${label} pageInfo.hasMore 非法`);
+    // R117 复审 S-01：hasMore 必须严格为布尔值；缺失/undefined/null/字符串/数字一律 fail-closed 拒收，
+    // 仅完全未携带 pageInfo 的 R111 精简重连快照由 handleSnapshot 单独兼容为完整单页。
+    if (typeof info.hasMore !== "boolean") throw new Error(`${label} pageInfo.hasMore 必须为布尔值`);
+    if (info.hasMore === false) return { hasMore: false };
     const cursor = info.nextCursor;
     if (typeof cursor !== "string" || cursor.trim().length === 0) {
       throw new Error(`${label} hasMore=true 但 nextCursor 为空/非法`);
@@ -366,17 +372,32 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     const pendingUpdates = conn.pendingUpdates;
     conn.hydrating = false;
     conn.pendingUpdates = [];
-    replaceFromSnapshot(fullEntries);
+    // R117 复审 Y-01：完成时先置 snapshotComplete=true/failures=0，再触发最终通知；
+    // 即便完整快照为空或与重连前同值，也必须通知订阅者感知可用性从 invalid 恢复为 valid。
+    let completed = false;
+    const markComplete = () => {
+      snapshotComplete = true;
+      failures = 0;
+      completed = true;
+    };
+    replaceFromSnapshot(fullEntries, markComplete);
+    if (!completed) {
+      // replaceFromSnapshot 仅在字段变化时回调 beforeNotify；空结果/同值恢复同样要完成并通知。
+      markComplete();
+      notify();
+    }
     for (const message of pendingUpdates) {
       if (message?.type === "agent_update") apply(message.payload);
     }
-    snapshotComplete = true;
-    failures = 0;
   };
 
   /** R117 R-01：重连 snapshot 也代表全量视图（可能仍只含首屏 + hasMore）；必须补齐所有页后一次原子替换。 */
   const handleSnapshot = (conn: LiveConnection, snap: any) => {
-    if (!Array.isArray(snap?.entries)) return;
+    // R117 复审 S-01：畸形重连全量快照严禁静默忽略并保留旧可用缓存；走统一断连清理/释放/退避重连。
+    if (!Array.isArray(snap?.entries)) {
+      breakConnection(conn, "订阅失败", new Error("agents.list 重连快照缺少 entries 数组"));
+      return;
+    }
     const seq = ++conn.snapshotSeq;
     let pageInfo: { hasMore: boolean; nextCursor?: string };
     try {
@@ -392,14 +413,29 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       conn.hydrating = true;
       conn.pendingUpdates = [];
       snapshotComplete = false;
+      // R117 复审 Y-01：进入异步补页窗口即视为对外快照失效；清空旧缓存并立刻通知，
+      // 让已挂载订阅者同步从可用翻转为 unknown，而不是保留旧引用且零通知。
+      fields.clear();
+      notify();
       void hydrateConnectionSnapshot(conn, snap.entries, snap.pageInfo, seq);
       return;
     }
     conn.hydrating = false;
     conn.pendingUpdates = [];
-    replaceFromSnapshot(snap.entries);
-    snapshotComplete = true;
-    failures = 0;
+    const wasComplete = snapshotComplete;
+    let completed = false;
+    const markComplete = () => {
+      snapshotComplete = true;
+      failures = 0;
+      completed = true;
+    };
+    replaceFromSnapshot(snap.entries, markComplete);
+    if (!completed) {
+      markComplete();
+      // 已完整可用的同值直接 snapshot 保持 R111「不通知、引用稳定」；只有此前失效（如补页中被
+      // 完整单页 snapshot 抢先恢复）才必须补一次可用性恢复通知。
+      if (!wasComplete) notify();
+    }
   };
 
   const connectOnce = async (): Promise<void> => {

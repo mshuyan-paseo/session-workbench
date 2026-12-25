@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { GoalEngine } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import type { RequirementItem } from "../../shared/contracts.ts";
 import { isOpenRequirement } from "../../shared/requirements.ts";
 import { CHOICES_METADATA_KEY } from "../../shared/choices.ts";
-import { fingerprintEmptyFacts } from "../../shared/requirement-wake.ts";
+import { fingerprintEmptyFacts, fingerprintRequirementWakeFacts } from "../../shared/requirement-wake.ts";
 import { R57FakeHost, iso, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
@@ -21,6 +22,10 @@ const C1 = "11111111-1111-4111-8111-111111111111";
 const C2 = "22222222-2222-4222-8222-222222222222";
 const GUARD_HEAD = "【需求守卫 · 空着的需求请立即开工】";
 const WAKE_PREFIX = "session-workbench:goal-requirement-wake:";
+/** v0.6.3 真实旧 v3 指纹：失联 R2/rev3/bound c-old，旧公式含 revision，与状态机/绑定卡号无关。 */
+const LEGACY_V3_R2_REV3 = createHash("sha256")
+  .update(JSON.stringify({ v: 3, items: [], unassigned: [], waitingWithoutCard: ["waiting_without_card:R2:3"] }))
+  .digest("hex").slice(0, 16);
 
 interface RemoteSpec {
   serverId: string;
@@ -1289,4 +1294,129 @@ test("r4 真实 v0.5.9 旧 pending.fingerprint 字节 980148b9fb7e728e：startup
   assert.equal(delivered.remindedFingerprint, v2Fingerprint);
   assert.equal(delivered.remindedCount, 1);
   await h.engine.dispose();
+});
+
+test("R117 S02 引擎升级真实 v0.6.3 旧 v3 失联指纹 d7f9cb0691d3dd6a（remindedCount=3）：startupScan 零额外提醒，静默迁移 v4 保留 count3/T3/remindedAt，下一新回合仍受上限封存", async () => {
+  assert.equal(LEGACY_V3_R2_REV3, "d7f9cb0691d3dd6a", "旧公式必须复现 v0.6.3 真实落盘字节");
+  const newV4 = fingerprintRequirementWakeFacts([], [{ id: "R2", waitingCardId: "c-old", revision: 3 }])!;
+  assert.notEqual(newV4, LEGACY_V3_R2_REV3, "v4 纯语义指纹必须与旧 v3 不同，靠 legacy 匹配平滑迁移");
+  assert.notEqual(newV4, "260f29432b2b8d1c", "协议版本必须升为 v4，不得复用 75bb545 语义 v3 哈希");
+  const remindedAt = BASE - 1000;
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T3", outcome: "completed", at: BASE },
+    requirementWake: {
+      remindedFingerprint: LEGACY_V3_R2_REV3,
+      remindedAt,
+      remindedCount: 3,
+      remindedTurnId: "T3",
+    },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R2", { title: "等用户切换代理节点后真机验收", status: "waiting", revision: 3, waitingCardId: "c-old" } as any)] });
+  try {
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.guardSends().length, 0, "已达 3 次上限的旧 v3 失联指纹：升级启动扫描绝不能额外重置再提醒一次");
+    const migrated = h.goal().requirementWake;
+    assert.equal(migrated.remindedFingerprint, newV4, "remindedFingerprint 静默原地迁移为 v4");
+    assert.equal(migrated.remindedCount, 3, "已达上限的提醒计数 3 原样保留");
+    assert.equal(migrated.remindedTurnId, "T3", "原送达回合保留");
+    assert.equal(migrated.remindedAt, remindedAt, "原送达时间保留");
+    assert.equal(migrated.pending, undefined);
+    assert.equal(migrated.abandonedFingerprint, undefined);
+
+    // 后续真实新回合仍处于同一事实组且已满 3 次：继续静默不重发。
+    await runAutoMainTurn(h, "T4", { progress: true });
+    assert.equal(h.guardSends().length, 0, "迁移到 v4 后新回合仍 dedup_same_facts，不产生第 4 次或重置后的第 1 次");
+    assert.equal(h.goal().requirementWake?.remindedFingerprint, newV4);
+    assert.equal(h.goal().requirementWake?.remindedCount, 3);
+  } finally {
+    await h.engine.dispose();
+  }
+});
+
+test("R117 S02 引擎升级真实 v0.6.3 旧 v3 abandonedFingerprint：startupScan 静默原位迁移 v4 保留 abandonedAt，不复活提醒或伪造计数", async () => {
+  assert.equal(LEGACY_V3_R2_REV3, "d7f9cb0691d3dd6a");
+  const newV4 = fingerprintRequirementWakeFacts([], [{ id: "R2", waitingCardId: "c-old", revision: 3 }])!;
+  const abandonedAt = BASE - 2000;
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T1", outcome: "completed", at: BASE },
+    requirementWake: { abandonedFingerprint: LEGACY_V3_R2_REV3, abandonedAt },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R2", { title: "等用户切换代理节点后真机验收", status: "waiting", revision: 3, waitingCardId: "c-old" } as any)] });
+  try {
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.guardSends().length, 0, "旧 v3 abandoned 命中 abandoned_same_facts：升级不复活已放弃提醒");
+    const wake = h.goal().requirementWake;
+    assert.equal(wake.abandonedFingerprint, newV4, "abandonedFingerprint 静默原位迁移为 v4");
+    assert.equal(wake.abandonedAt, abandonedAt, "原 abandonedAt 保留");
+    assert.equal(wake.remindedFingerprint, undefined, "不伪造 remindedFingerprint");
+    assert.equal(wake.remindedCount, undefined, "不伪造提醒计数");
+    assert.equal(wake.pending, undefined, "不新建 pending");
+    await runAutoMainTurn(h, "T2", { progress: true });
+    assert.equal(h.guardSends().length, 0, "迁移后新回合仍受 abandoned 封存，不额外提醒");
+    assert.equal(h.goal().requirementWake?.abandonedFingerprint, newV4);
+  } finally {
+    await h.engine.dispose();
+  }
+});
+
+test("R117 S02 引擎升级真实 v0.6.3 旧 v3 pending.fingerprint：startupScan 静默原位迁移 v4 保留原编号/正文/退避字段，到点仅按原编号原文续传一次并写回 v4", async () => {
+  assert.equal(LEGACY_V3_R2_REV3, "d7f9cb0691d3dd6a");
+  const newV4 = fingerprintRequirementWakeFacts([], [{ id: "R2", waitingCardId: "c-old", revision: 3 }])!;
+  const messageId = `${WAKE_PREFIX}${MAIN}:legacy-r117-s02:1`;
+  const text = `${GUARD_HEAD} 旧版待发失联提醒正文原文（必须原样保留）`;
+  const pendingAt = BASE;
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T1", outcome: "completed", at: BASE },
+    requirementWake: {
+      pending: { fingerprint: LEGACY_V3_R2_REV3, messageId, text, at: pendingAt, attempts: 1, lastAttemptAt: BASE },
+    },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R2", { title: "等用户切换代理节点后真机验收", status: "waiting", revision: 3, waitingCardId: "c-old" } as any)] });
+  try {
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.guardSends().length, 0, "退避中的旧 v3 pending 命中 already_pending：不另建新提醒、不发新消息");
+    const wake = h.goal().requirementWake;
+    assert.equal(wake.pending?.fingerprint, newV4, "pending.fingerprint 原位迁移为 v4");
+    assert.equal(wake.pending?.messageId, messageId, "原 messageId 保留");
+    assert.equal(wake.pending?.text, text, "原正文保留");
+    assert.equal(wake.pending?.at, pendingAt, "原 at 保留");
+    assert.equal(wake.pending?.attempts, 1, "原 attempts 保留");
+    assert.equal(wake.pending?.lastAttemptAt, BASE, "原 lastAttemptAt 保留");
+    assert.equal(wake.remindedFingerprint, undefined, "尚未送达不写 remindedFingerprint");
+    assert.equal(wake.remindedCount, undefined, "尚未送达不伪造提醒计数");
+
+    await h.host.clock.advance(5_000, 500);
+    await flush();
+    const sends = h.guardSends();
+    assert.equal(sends.length, 1, "退避到点仅续传原待发提醒一次，不因旧 v3 指纹失配另建新消息");
+    assert.equal(sends[0]!.messageId, messageId, "续传沿用旧文档原 messageId");
+    assert.equal(sends[0]!.text, text, "续传沿用旧文档原正文");
+    const delivered = h.goal().requirementWake;
+    assert.equal(delivered.pending, undefined);
+    assert.equal(delivered.remindedFingerprint, newV4, "确认送达后写回 v4 指纹");
+    assert.equal(delivered.remindedCount, 1);
+  } finally {
+    await h.engine.dispose();
+  }
 });

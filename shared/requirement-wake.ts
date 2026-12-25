@@ -209,11 +209,12 @@ export interface RequirementWakeDecision {
   /** 仅有空着需求时非空的规范事实指纹（sha256 前 16 位）。 */
   fingerprint: string | null;
   /**
-   * r3-2/r4：持久化的旧字段（remindedFingerprint / pending.fingerprint / abandonedFingerprint）中至少一项
-   * 命中当前同一组空着事实的 v0.5.9 v1 旧指纹（且不同于当前 v2）；引擎据此静默原位迁移对应字段为 v2。
+   * r3-2/r4 + R117 S02：持久化的旧字段（remindedFingerprint / pending.fingerprint / abandonedFingerprint）中至少一项
+   * 命中当前同一组事实的旧指纹且不同于当前指纹（纯空着 v0.5.9 v1→v2，或 v0.6.3 含失联旧 v3→当前 v4）；
+   * 引擎据此静默原位迁移对应字段为当前指纹。
    */
   legacyFingerprintMatched?: boolean;
-  /** r4：细粒度迁移指示——哪些旧字段各自命中了 v1 旧指纹（可同时多项）。 */
+  /** r4 + R117 S02：细粒度迁移指示——哪些旧字段各自命中了旧指纹（v1 或 v3；可同时多项）。 */
   legacyRemindedFingerprintMatched?: boolean;
   legacyPendingFingerprintMatched?: boolean;
   legacyAbandonedFingerprintMatched?: boolean;
@@ -448,19 +449,10 @@ function normalizedIdSet(values: readonly string[] | undefined, lowerCase: boole
   return [...set].sort().join(",");
 }
 
-/**
- * 守卫事实唯一稳定语义指纹（不含 revision，严格 JSON 规范化防拼接歧义）：
- * - 空着需求集合：id、状态、剩余量 size（缺省 medium）、effectiveBlockedBy、assignees、原因状态及失效引用集合；
- * - 未归属运行中会话集合：仅稳定身份 hostId + agentId（r3-4：标题自动生成/远端改名/hostLabel/status 抖动不刷新预算）。
- * 无实质变化的重复 upsert（只改 revision/标题/普通进展备注等）指纹不变，不刷新提醒预算；
- * 实质事实变化产生新事实组，允许重新从第 1 次提醒。
- */
-export function buildRequirementWakeFingerprint(
+function canonicalWakeFingerprintBase(
   empty: readonly RequirementWakeFingerprintFact[],
-  unassigned: readonly RequirementWakeFingerprintUnassigned[] = [],
-  waitingWithoutCard: readonly (Pick<RequirementWakeItemFact, "id"> & { waitingCardId?: unknown; revision?: number })[] = [],
-): string | null {
-  if (empty.length === 0 && waitingWithoutCard.length === 0) return null;
+  unassigned: readonly RequirementWakeFingerprintUnassigned[],
+): { items: unknown[]; unassignedCanonical: Array<[string, string]> } {
   const items = [...empty].sort((a, b) => compareIds(a.id, b.id)).map(item => [
     item.id,
     item.status,
@@ -479,22 +471,51 @@ export function buildRequirementWakeFingerprint(
   }
   const unassignedCanonical = [...unassignedByIdentity.values()]
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-  if (waitingWithoutCard.length === 0) {
-    // 仅空着/未归属事实：字节级保持既有 v2 指纹，既有去重与 v1 迁移不受 R112 影响。
-    return sha256Hex(JSON.stringify({ v: 2, items, unassigned: unassignedCanonical })).slice(0, 16);
-  }
-  // R112 + R117 Y-01：空着 + 待确认失联同组时使用扩展稳定指纹。空着条目继续使用不含 revision 的 v2 语义事实；
-  // 失联条目只编码纯语义事实：id + 绑定状态（unbound / bound:<waitingCardId 稳定摘要>），绝不含全量写盘版本号
-  // revision。普通改标题/remaining/changeNote 或自动解除依赖导致 revision+1 均保持同一事实组与提醒预算；
-  // 真正从失联未绑定变绑定、换绑另一张卡才视为语义变化开新组。摘要不进入展示正文。
-  const waitingWithoutCardCanonical = [...waitingWithoutCard]
+  return { items, unassignedCanonical };
+}
+
+function waitingWithoutCardTokensV4(
+  waitingWithoutCard: readonly (Pick<RequirementWakeItemFact, "id"> & { waitingCardId?: unknown; revision?: number })[],
+): string[] {
+  return [...waitingWithoutCard]
     .sort((a, b) => compareIds(a.id, b.id))
     .map(item => {
       const boundCardId = typeof item.waitingCardId === "string" ? item.waitingCardId.trim() : "";
       const binding = boundCardId.length > 0 ? `bound:${sha256Hex(boundCardId).slice(0, 16)}` : "unbound";
       return `waiting_without_card:${item.id}:${binding}`;
     });
-  return sha256Hex(JSON.stringify({ v: 3, items, unassigned: unassignedCanonical, waitingWithoutCard: waitingWithoutCardCanonical })).slice(0, 16);
+}
+
+/**
+ * 守卫事实唯一稳定语义指纹（不含 revision，严格 JSON 规范化防拼接歧义）：
+ * - 空着需求集合：id、状态、剩余量 size（缺省 medium）、effectiveBlockedBy、assignees、原因状态及失效引用集合；
+ * - 未归属运行中会话集合：仅稳定身份 hostId + agentId（r3-4：标题自动生成/远端改名/hostLabel/status 抖动不刷新预算）。
+ * 无实质变化的重复 upsert（只改 revision/标题/普通进展备注等）指纹不变，不刷新提醒预算；
+ * 实质事实变化产生新事实组，允许重新从第 1 次提醒。
+ */
+export function buildRequirementWakeFingerprint(
+  empty: readonly RequirementWakeFingerprintFact[],
+  unassigned: readonly RequirementWakeFingerprintUnassigned[] = [],
+  waitingWithoutCard: readonly (Pick<RequirementWakeItemFact, "id"> & { waitingCardId?: unknown; revision?: number })[] = [],
+): string | null {
+  if (empty.length === 0 && waitingWithoutCard.length === 0) return null;
+  const { items, unassignedCanonical } = canonicalWakeFingerprintBase(empty, unassigned);
+  if (waitingWithoutCard.length === 0) {
+    // 仅空着/未归属事实：字节级保持既有 v2 指纹，既有去重与 v1 迁移不受 R112 影响。
+    return sha256Hex(JSON.stringify({ v: 2, items, unassigned: unassignedCanonical })).slice(0, 16);
+  }
+  // R112 + R117 Y-01 + R117 复审 S02：空着 + 待确认失联同组时使用扩展稳定指纹 v4（协议版本独立于旧 v3）。
+  // 空着条目继续使用不含 revision 的 v2 语义事实；
+  // 失联条目只编码纯语义事实：id + 绑定状态（unbound / bound:<waitingCardId 稳定摘要>），绝不含全量写盘版本号
+  // revision。普通改标题/remaining/changeNote 或自动解除依赖导致 revision+1 均保持同一事实组与提醒预算；
+  // 真正从失联未绑定变绑定、换绑另一张卡才视为语义变化开新组。摘要不进入展示正文。v4 与 v0.6.3 旧 v3
+  // 的协议标记/公式均不同，旧落盘 v3 仅经下方 legacy 匹配识别迁移，绝不与新指纹混用。
+  return sha256Hex(JSON.stringify({
+    v: 4,
+    items,
+    unassigned: unassignedCanonical,
+    waitingWithoutCard: waitingWithoutCardTokensV4(waitingWithoutCard),
+  })).slice(0, 16);
 }
 
 /** 兼容入口：仅空着条目的稳定语义指纹（tests/适配层可直接使用）；revision 不参与。 */
@@ -503,7 +524,7 @@ export function fingerprintEmptyFacts(empty: readonly RequirementWakeFingerprint
 }
 
 /**
- * R112：空着需求 + 待确认失联（waiting_without_card）合并稳定指纹入口。
+ * R112 + R117 S02：空着需求 + 待确认失联（waiting_without_card）合并稳定指纹入口（v4 协议）。
  * 仅空着时与 v2 fingerprintEmptyFacts 完全一致；失联条目使用纯语义 token
  * waiting_without_card:id:unbound 或 waiting_without_card:id:bound:<sha256(waitingCardId) 前16位>，不含 revision。
  */
@@ -538,6 +559,47 @@ export function matchesLegacyWakeFingerprintV1(
     && typeof currentV1 === "string" && currentV1.length > 0
     && stored !== currentV2
     && stored === currentV1;
+}
+
+/**
+ * R117 复审 S02：保留 v0.6.3 曾真实落盘的旧版 v3 指纹公式（协议标记 v:3；失联 token 为
+ * `waiting_without_card:<id>:<revision>`，revision 非有限数按 0）。仅用于识别/迁移 v0.6.3 的
+ * remindedFingerprint/pending.fingerprint/abandonedFingerprint 到当前 v4，不用于生成新提醒预算指纹。
+ * 仅含待确认失联条目时旧版才走 v3 分支；未提供失联（纯空着/未归属）返回 null，那段旧版仍为 v2。
+ * 真实向量：失联 R2/rev3（无空着/未归属）→ d7f9cb0691d3dd6a；当前同事实 v4 → bf017c23cea3afc4。
+ */
+export function fingerprintRequirementWakeFactsLegacyV3(
+  empty: readonly RequirementWakeFingerprintFact[],
+  unassigned: readonly RequirementWakeFingerprintUnassigned[] = [],
+  waitingWithoutCard: readonly (Pick<RequirementWakeItemFact, "id"> & { revision?: number })[] = [],
+): string | null {
+  if (waitingWithoutCard.length === 0) return null;
+  const { items, unassignedCanonical } = canonicalWakeFingerprintBase(empty, unassigned);
+  const waitingWithoutCardCanonical = [...waitingWithoutCard]
+    .sort((a, b) => compareIds(a.id, b.id))
+    .map(item => `waiting_without_card:${item.id}:${Number.isFinite(item.revision) ? item.revision : 0}`);
+  return sha256Hex(JSON.stringify({
+    v: 3,
+    items,
+    unassigned: unassignedCanonical,
+    waitingWithoutCard: waitingWithoutCardCanonical,
+  })).slice(0, 16);
+}
+
+/**
+ * R117 复审 S02：v0.6.3 旧 v3 → 当前 v4 统一匹配辅助。与 v1 匹配同构：持久旧值必须非空且严格等于
+ * 由当前事实复算出的旧 v3，并不同于当前 v4；同时用于 reminded/pending/abandoned 三字段。
+ */
+export function matchesLegacyWakeFingerprintV3(
+  stored: string | null | undefined,
+  currentV4: string | null | undefined,
+  currentLegacyV3: string | null | undefined,
+): boolean {
+  return typeof stored === "string" && stored.length > 0
+    && typeof currentV4 === "string" && currentV4.length > 0
+    && typeof currentLegacyV3 === "string" && currentLegacyV3.length > 0
+    && stored !== currentV4
+    && stored === currentLegacyV3;
 }
 
 function normalizedAgentKey(agentId: string): string {
@@ -798,6 +860,13 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   }
   unassignedRunningChildren.sort((a, b) => (a.hostId < b.hostId ? -1 : a.hostId > b.hostId ? 1 : 0) || (a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0));
   // r2-10：稳定语义指纹（不含 revision）；空着条目的原因状态/失效引用与未归属会话集合都纳入同一事实组。
+  const unassignedFingerprintFacts = unassignedRunningChildren.map(child => ({
+    hostId: child.hostId,
+    hostLabel: child.hostLabel ?? null,
+    agentId: child.agentId,
+    status: child.status,
+    title: child.title ?? null,
+  }));
   const fingerprint = buildRequirementWakeFingerprint(
     emptyItems.map(item => {
       const verdict = verdictById.get(item.id);
@@ -812,13 +881,7 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
         expiredSessionIds: expired ? verdict?.expiredSessionIds ?? [] : [],
       };
     }),
-    unassignedRunningChildren.map(child => ({
-      hostId: child.hostId,
-      hostLabel: child.hostLabel ?? null,
-      agentId: child.agentId,
-      status: child.status,
-      title: child.title ?? null,
-    })),
+    unassignedFingerprintFacts,
     strandedItems,
   );
   const previousReminded = facts.previous?.remindedFingerprint ?? null;
@@ -831,13 +894,24 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     : Number.isFinite(rawPreviousCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(rawPreviousCount))) : 1;
   const currentTurnId = facts.turn?.turnId ?? null;
   const remindedTurnId = facts.previous?.remindedTurnId === undefined ? undefined : (facts.previous.remindedTurnId ?? null);
-  // r3-2/r4：v0.5.9 落盘的是 v1 哈希。reminded / pending / abandoned 三个同构字段统一用 matchesLegacyWakeFingerprintV1
-  // 判断是否命中当前空着项的 v1 旧指纹；命中即视为同一组事实并带对应迁移指示，由引擎静默原位迁移为 v2。
-  // R112：旧 v1 指纹只编码过空着需求；混有待确认失联时不得以空着子集冒领旧迁移命中，须作为新事实组提醒。
-  const legacyFingerprint = strandedItems.length === 0 ? fingerprintEmptyFactsV1(emptyItems) : null;
-  const legacyRemindedMatched = matchesLegacyWakeFingerprintV1(previousReminded, fingerprint, legacyFingerprint);
-  const legacyPendingMatched = matchesLegacyWakeFingerprintV1(pendingFingerprint, fingerprint, legacyFingerprint);
-  const legacyAbandonedMatched = matchesLegacyWakeFingerprintV1(abandonedFingerprint, fingerprint, legacyFingerprint);
+  // r3-2/r4：v0.5.9 落盘的是 v1 哈希（仅空着事实，升级迁移到当前 v2）；旧 v1 指纹只编码过空着需求，
+  // 混有待确认失联时不得以空着子集冒领旧迁移命中，须作为新事实组提醒。
+  const legacyEmptyV1 = strandedItems.length === 0 ? fingerprintEmptyFactsV1(emptyItems) : null;
+  // R117 复审 S02：v0.6.3 四机可能已落盘含 revision 的旧 v3 失联指纹（协议 v:3）。按当前完整事实复算旧公式，
+  // reminded / pending / abandoned 三字段分别匹配后与原机制共用迁移指示，由引擎静默原位迁移为当前 v4。
+  // 纯空着/未归属不含失联条目，旧版从未写 v3（当时仍是 v2），legacyStrandedV3 为 null 不干扰旧 v1/v2 路径。
+  const legacyStrandedV3 = strandedItems.length > 0
+    ? fingerprintRequirementWakeFactsLegacyV3(emptyItems, unassignedFingerprintFacts, strandedItems)
+    : null;
+  const legacyRemindedMatchedV1 = matchesLegacyWakeFingerprintV1(previousReminded, fingerprint, legacyEmptyV1);
+  const legacyPendingMatchedV1 = matchesLegacyWakeFingerprintV1(pendingFingerprint, fingerprint, legacyEmptyV1);
+  const legacyAbandonedMatchedV1 = matchesLegacyWakeFingerprintV1(abandonedFingerprint, fingerprint, legacyEmptyV1);
+  const legacyRemindedMatchedV3 = matchesLegacyWakeFingerprintV3(previousReminded, fingerprint, legacyStrandedV3);
+  const legacyPendingMatchedV3 = matchesLegacyWakeFingerprintV3(pendingFingerprint, fingerprint, legacyStrandedV3);
+  const legacyAbandonedMatchedV3 = matchesLegacyWakeFingerprintV3(abandonedFingerprint, fingerprint, legacyStrandedV3);
+  const legacyRemindedMatched = legacyRemindedMatchedV1 || legacyRemindedMatchedV3;
+  const legacyPendingMatched = legacyPendingMatchedV1 || legacyPendingMatchedV3;
+  const legacyAbandonedMatched = legacyAbandonedMatchedV1 || legacyAbandonedMatchedV3;
   const legacyFingerprintMatched = legacyRemindedMatched || legacyPendingMatched || legacyAbandonedMatched;
 
   const base = {

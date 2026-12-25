@@ -2457,7 +2457,8 @@ export class GoalEngine {
   }
 
   /**
-   * r3-2/r4：v0.5.9 旧文档的 v1 指纹静默原位迁移为当前 v2 语义指纹。只在判定确认命中同一组事实时调用：
+   * r3-2/r4 + R117 S02：旧文档指纹静默原位迁移为当前语义指纹（纯空着 v0.5.9 v1→v2；含失联 v0.6.3 旧 v3→v4）。
+   * 只在判定确认命中同一组事实时调用：
    * - remindedFingerprint：保留原 remindedAt/原计数/送达回合（旧文档读取归一已绑定 lastTurn.turnId）；
    * - abandonedFingerprint：仅替换指纹，保留 abandonedAt 与其它字段，不伪造 reminded/pending；
    * - pending.fingerprint：仅原地替换指纹，保留原 messageId/正文/at/attempts/deadline/turnId 等，不另建消息；
@@ -2881,7 +2882,7 @@ export class GoalEngine {
     } catch (error) {
       this.fail("需求守卫判定", error);
     }
-    // r3-2/r4：命中真实 v0.5.9 v1 旧指纹 → 同一组事实，按细粒度命中分别静默原位迁移 reminded / pending / abandoned；
+    // r3-2/r4 + R117 S02：命中真实旧指纹（空着 v0.5.9 v1→v2 或 v0.6.3 含失联旧 v3→v4）→ 同一组事实，按细粒度命中分别静默原位迁移 reminded / pending / abandoned；
     // 若本轮判定为可提醒（真实新回合），迁移保留的是提醒前计数（nextRemindedCount - 1），投递确认时再 +1。
     const legacyReminded = guardDecision?.legacyRemindedFingerprintMatched === true;
     const legacyPending = guardDecision?.legacyPendingFingerprintMatched === true;

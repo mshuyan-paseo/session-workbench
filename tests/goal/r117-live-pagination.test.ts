@@ -166,7 +166,8 @@ test("R117 R-01 第 2 页后续 agent_update 实时生效；重连 snapshot 重�
     assert.equal(store.getSnapshot("target-on-page2")?.localWaitingOn, 2);
 
     let notifications = 0;
-    store.subscribe(() => { notifications += 1; });
+    const availabilitySeen: boolean[] = [];
+    store.subscribe(() => { notifications += 1; availabilitySeen.push(store.isAvailable()); });
     // 真实 OwnedSubscriptions.restore()：复用同一 observer 重投最新 snapshot（仍只带首屏 200 条 + hasMore）。
     page2Rows = [
       entry("target-on-page2", { waitingOn: 9, localWaitingOn: 0, nextTurnPending: true }),
@@ -186,7 +187,10 @@ test("R117 R-01 第 2 页后续 agent_update 实时生效；重连 snapshot 重�
     assert.equal(store.getSnapshot("page2-old"), null, "新完整快照中已缺席的第 2 页旧会话必须清除");
     assert.equal(store.getSnapshot("p1-001"), null, "新完整快照中缺席的首屏旧会话同样清除");
     assert.equal(store.getSnapshot("p1-000")?.waitingOn, 7, "首屏仍在的会话原子更新");
-    assert.equal(notifications, 1, "完整重连快照必须一次性原子替换并只通知一次");
+    // R117 复审 Y-01：多页重连先通知一次可用性 true→false（清空旧缓存、禁止暴露半成品），
+    // 补页全部完成后先置可用再通知一次最终原子替换；两次均为可用性翻转所需，完整字段只在第二次后对外可见。
+    assert.equal(notifications, 2, "多页重连必须通知失效与最终原子完成各一次");
+    assert.deepEqual(availabilitySeen, [false, true], "通知回调内可用性严格按 invalid→valid 翻转");
     assert.equal(scheduler.timers.length, 0, "重连分页成功不排重建定时器");
   } finally {
     store.stop();
