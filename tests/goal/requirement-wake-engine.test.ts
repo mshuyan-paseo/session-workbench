@@ -1161,3 +1161,38 @@ test("r2-8 旧版文档仅 remindedFingerprint/remindedAt（无 remindedTurnId/�
   assert.equal(wake.remindedTurnId, "T2");
   await h.engine.dispose();
 });
+
+test("r3-2 真实 v0.5.9 旧指纹字节 980148b9fb7e728e（R83/in_progress/rev2，lastTurn T1，无 remindedTurnId/计数）升级重启：启动扫描 0 发送并静默迁移为 v2、保留 count1/T1；T2 才发第 2 次", async () => {
+  const OLD_V1_FINGERPRINT = "980148b9fb7e728e";
+  const v2Fingerprint = fingerprintEmptyFacts([{ id: "R83", status: "in_progress", revision: 2 } as any])!;
+  assert.notEqual(v2Fingerprint, OLD_V1_FINGERPRINT, "v2 语义指纹与真实旧 v1 字节不同，必须靠 v1 兼容识别");
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T1", outcome: "completed", at: BASE },
+    requirementWake: { remindedFingerprint: OLD_V1_FINGERPRINT, remindedAt: BASE - 1000 },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 2 })] });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "真实旧指纹命中同一组已提醒事实：升级重启同回合 T1 零发送");
+  const migrated = h.goal().requirementWake;
+  assert.equal(migrated.remindedFingerprint, v2Fingerprint, "静默迁移落盘为当前 v2 语义指纹");
+  assert.equal(migrated.remindedCount, 1, "旧文档缺省计数保留为 1");
+  assert.equal(migrated.remindedTurnId, "T1", "绑定旧 lastTurn.turnId=T1");
+  assert.equal(migrated.remindedAt, BASE - 1000, "原送达时间保留");
+  await runAutoMainTurn(h, "T2", { progress: true });
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "真实新回合 T2 才发送第 2 次提醒");
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD));
+  const wake = h.goal().requirementWake;
+  assert.equal(wake.remindedFingerprint, v2Fingerprint);
+  assert.equal(wake.remindedCount, 2);
+  assert.equal(wake.remindedTurnId, "T2");
+  await h.engine.dispose();
+});

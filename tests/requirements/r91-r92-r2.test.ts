@@ -710,7 +710,7 @@ describe("r2-10 稳定语义指纹不含 revision：同值重写不刷新 3 次�
     expect(expiredA).not.toBe(expiredB);
   });
 
-  it("未归属会话集合参与稳定指纹：满 3 次后未归属集合/标题变化才重置；纯 revision 重写不重置", () => {
+  it("未归属会话仅稳定身份 hostId+agentId 参与指纹：满 3 次后改标题/hostLabel/running↔initializing 均静默不重置；仅新增未归属会话 ID 或实质需求变化才重置", () => {
     const children = () => [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "running", {}, { hostId: "srv_r", title: "未归属旧会话" })];
     const d1 = judgeRequirementWake(turnAt("T1", { requirements: [wakeItem("R84", { revision: 2 })], children: children() }));
     expect(d1.action).toBe("remind");
@@ -729,10 +729,28 @@ describe("r2-10 稳定语义指纹不含 revision：同值重写不刷新 3 次�
     expect(newUnassigned.nextRemindedCount).toBe(1);
     const retitled = judgeRequirementWake(turnAt("T4", {
       requirements: [wakeItem("R84", { revision: 2 })],
-      children: [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "running", {}, { hostId: "srv_r", title: "未归属新标题" })],
+      children: [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "running", {}, { hostId: "srv_r", title: "未归属新标题", hostLabel: "改名后的主机" })],
       previous: atCap,
     }));
-    expect(retitled.action).toBe("remind");
-    expect(retitled.nextRemindedCount).toBe(1);
+    expect(retitled.action).toBe("silent");
+    expect(retitled.reason).toBe("dedup_same_facts");
+    expect(retitled.fingerprint).toBe(fp);
+    expect(retitled.nextRemindedCount).toBe(3);
+    const statusFlap = judgeRequirementWake(turnAt("T4", {
+      requirements: [wakeItem("R84", { revision: 2 })],
+      children: [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "initializing", {}, { hostId: "srv_r", title: "自动生成的另一标题", hostLabel: "另一展示名" })],
+      previous: atCap,
+    }));
+    expect(statusFlap.action).toBe("silent");
+    expect(statusFlap.fingerprint).toBe(fp);
+    expect(statusFlap.nextRemindedCount).toBe(3);
+    const substantive = judgeRequirementWake(turnAt("T4", {
+      requirements: [wakeItem("R84", { revision: 2, size: "large" })],
+      children: children(),
+      previous: atCap,
+    }));
+    expect(substantive.action).toBe("remind");
+    expect(substantive.fingerprint).not.toBe(fp);
+    expect(substantive.nextRemindedCount).toBe(1);
   });
 });

@@ -2316,6 +2316,29 @@ export class GoalEngine {
     });
   }
 
+  /**
+   * r3-2：v0.5.9 旧文档的 v1 指纹静默迁移为当前 v2 语义指纹。只在判定确认属于同一组已提醒事实时调用：
+   * 保留原送达时间/计数/送达回合（旧文档读取归一已绑定 lastTurn.turnId），不新发消息、不推进预算；pending 原样保留。
+   */
+  private async migrateRequirementWakeFingerprint(agentId: string, fingerprint: string, preservedCount: number): Promise<void> {
+    await this.patchGoal(agentId, (fresh, at) => {
+      const wake = fresh.requirementWake;
+      if (!wake || typeof wake.remindedFingerprint !== "string" || wake.remindedFingerprint === fingerprint) return null;
+      const count = Number.isFinite(preservedCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(preservedCount))) : 1;
+      return stripUndefinedDeep({
+        ...fresh,
+        updatedAt: at,
+        requirementWake: {
+          ...wake,
+          remindedFingerprint: fingerprint,
+          remindedAt: wake.remindedAt ?? at,
+          remindedCount: count,
+          remindedTurnId: wake.remindedTurnId !== undefined ? wake.remindedTurnId : (fresh.lastTurn?.turnId ?? null),
+        },
+      });
+    });
+  }
+
   /** 专用 pending 的确认截止时刻：新 pending 持久化 deadline；旧文档无该字段时按 at+10 分钟窗口兜底。 */
   private requirementWakeDeadlineOf(pending: GoalRequirementWakePending): number {
     const windowDeadline = pending.at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS;
@@ -2701,6 +2724,20 @@ export class GoalEngine {
       guardDecision = await this.evaluateRequirementGuard(agentId, rt, goal, snap, rt.guardOpportunity);
     } catch (error) {
       this.fail("需求守卫判定", error);
+    }
+    // r3-2：命中真实 v0.5.9 v1 旧指纹 → 同一组事实，先静默迁移落盘为 v2 并保留原计数/回合；
+    // 若本轮判定为可提醒（真实新回合），迁移保留的是提醒前计数（nextRemindedCount - 1），投递确认时再 +1。
+    if (guardDecision?.legacyFingerprintMatched === true && guardDecision.fingerprint
+      && (guardDecision.action === "remind"
+        || (guardDecision.action === "silent" && (guardDecision.reason === "dedup_same_facts" || guardDecision.reason === "already_pending" || guardDecision.reason === "abandoned_same_facts")))
+      && goal.requirementWake?.remindedFingerprint !== guardDecision.fingerprint) {
+      const preservedCount = guardDecision.action === "remind" ? Math.max(1, guardDecision.nextRemindedCount - 1) : guardDecision.nextRemindedCount;
+      try {
+        await this.migrateRequirementWakeFingerprint(agentId, guardDecision.fingerprint, preservedCount);
+        goal = this.runtimes.get(agentId)?.lastDoc ?? goal;
+      } catch (error) {
+        this.fail("需求守卫旧指纹迁移", error);
+      }
     }
     if (guardDecision?.action === "silent" && guardDecision.reason === "no_empty" && guardDecision.nextRememberedFingerprint === null
       && (goal.requirementWake?.remindedFingerprint !== undefined || goal.requirementWake?.abandonedFingerprint !== undefined)) {

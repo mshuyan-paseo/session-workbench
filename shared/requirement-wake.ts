@@ -190,6 +190,11 @@ export interface RequirementWakeDecision {
   unassignedRunningChildren: RequirementWakeUnassignedChild[];
   /** 仅有空着需求时非空的规范事实指纹（sha256 前 16 位）。 */
   fingerprint: string | null;
+  /**
+   * r3-2：上一次持久化的 remindedFingerprint 是 v0.5.9 真实 v1 指纹（id:status:revision），
+   * 命中了当前同一组空着事实的 v1 指纹但不同于 v2 语义指纹；引擎据此静默迁移为新 v2 指纹并保留旧计数/回合。
+   */
+  legacyFingerprintMatched?: boolean;
   /** 供适配层持久化的下一次「已提醒指纹」：remind→新指纹；已知事实回到非空着→null；未知/让位/未生效→保持不变。 */
   nextRememberedFingerprint: string | null;
   /**
@@ -401,6 +406,7 @@ export interface RequirementWakeFingerprintFact {
 export interface RequirementWakeFingerprintUnassigned {
   hostId: string;
   agentId: string;
+  /** 以下展示字段保留在类型中兼容调用方，但不参与提醒预算指纹（r3-4）。 */
   status: string;
   title?: string | null;
   hostLabel?: string | null;
@@ -423,7 +429,7 @@ function normalizedIdSet(values: readonly string[] | undefined, lowerCase: boole
 /**
  * 守卫事实唯一稳定语义指纹（不含 revision，严格 JSON 规范化防拼接歧义）：
  * - 空着需求集合：id、状态、剩余量 size（缺省 medium）、effectiveBlockedBy、assignees、原因状态及失效引用集合；
- * - 未归属运行中会话集合：hostId、agentId、状态、标题、hostLabel。
+ * - 未归属运行中会话集合：仅稳定身份 hostId + agentId（r3-4：标题自动生成/远端改名/hostLabel/status 抖动不刷新预算）。
  * 无实质变化的重复 upsert（只改 revision/标题/普通进展备注等）指纹不变，不刷新提醒预算；
  * 实质事实变化产生新事实组，允许重新从第 1 次提醒。
  */
@@ -441,15 +447,31 @@ export function buildRequirementWakeFingerprint(
     typeof item.reasonState === "string" && item.reasonState.length > 0 ? item.reasonState : "none",
     normalizedIdSet(item.expiredSessionIds, true),
   ]);
-  const unassignedCanonical = [...unassigned]
-    .sort((a, b) => (a.hostId < b.hostId ? -1 : a.hostId > b.hostId ? 1 : 0) || (a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0))
-    .map(child => [child.hostId, child.agentId, child.status, child.title ?? "", child.hostLabel ?? ""]);
+  const unassignedByIdentity = new Map<string, [string, string]>();
+  for (const child of unassigned) {
+    const hostId = String(child.hostId ?? "").trim();
+    const agentId = String(child.agentId ?? "").trim();
+    if (!hostId || !agentId) continue;
+    unassignedByIdentity.set(`${hostId}\u0000${agentId}`, [hostId, agentId]);
+  }
+  const unassignedCanonical = [...unassignedByIdentity.values()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
   return sha256Hex(JSON.stringify({ v: 2, items, unassigned: unassignedCanonical })).slice(0, 16);
 }
 
 /** 兼容入口：仅空着条目的稳定语义指纹（tests/适配层可直接使用）；revision 不参与。 */
 export function fingerprintEmptyFacts(empty: readonly RequirementWakeFingerprintFact[]): string | null {
   return buildRequirementWakeFingerprint(empty, []);
+}
+
+/**
+ * r3-2：保留 v0.5.9 已落盘旧版 v1 指纹公式（空着项按编号数值序，`id:status:revision` 以 `|` 连接，sha256 前16位）。
+ * 仅用于识别/迁移旧文档已送达指纹，不用于生成新提醒预算指纹。示例：R83/in_progress/rev2 → 980148b9fb7e728e。
+ */
+export function fingerprintEmptyFactsV1(empty: readonly Pick<RequirementWakeItemFact, "id" | "status" | "revision">[]): string | null {
+  if (empty.length === 0) return null;
+  const ordered = [...empty].sort((a, b) => compareIds(a.id, b.id));
+  return sha256Hex(ordered.map(item => `${item.id}:${item.status}:${item.revision}`).join("|")).slice(0, 16);
 }
 
 function normalizedAgentKey(agentId: string): string {
@@ -705,8 +727,15 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     : Number.isFinite(rawPreviousCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(rawPreviousCount))) : 1;
   const currentTurnId = facts.turn?.turnId ?? null;
   const remindedTurnId = facts.previous?.remindedTurnId === undefined ? undefined : (facts.previous.remindedTurnId ?? null);
+  // r3-2：v0.5.9 落盘的是 v1 哈希。previous 命中当前空着项的 v1 旧指纹时仍视为同一组已提醒事实，
+  // nextRememberedFingerprint 输出当前 v2 供引擎静默迁移；不限计数与显式新回合规则照常按同一组执行。
+  const legacyFingerprint = fingerprintEmptyFactsV1(emptyItems);
+  const legacyFingerprintMatched = previousReminded !== null
+    && previousReminded !== fingerprint
+    && legacyFingerprint !== null
+    && previousReminded === legacyFingerprint;
 
-  const base = { verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint };
+  const base = { verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint, ...(legacyFingerprintMatched ? { legacyFingerprintMatched: true } : {}) };
   const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RequirementWakeDecision => ({
     ...base, action: "silent", reason, nextRememberedFingerprint, nextRemindedCount,
   });
@@ -753,10 +782,11 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   //      同一回合重复评估、旧文档缺 remindedTurnId（未迁移时保守视为同回合）、当前 turnId 缺失 → 静默去重；
   //    - 累计已达 3 次 → 静默到事实变化/离开空着态；
   //    - 上次送达后主控又正常结束了新的一轮（turnId 变化）且仍未处理 → 再次提醒，累计 +1。
-  if (previousReminded === fingerprint) {
-    if (previousCount >= REQUIREMENT_WAKE_MAX_REMINDERS) return silent("dedup_same_facts", previousReminded);
+  if (previousReminded === fingerprint || legacyFingerprintMatched) {
+    const rememberedFingerprint = legacyFingerprintMatched ? fingerprint : previousReminded;
+    if (previousCount >= REQUIREMENT_WAKE_MAX_REMINDERS) return silent("dedup_same_facts", rememberedFingerprint);
     const explicitNewTurn = remindedTurnId !== undefined && currentTurnId !== null && remindedTurnId !== currentTurnId;
-    if (!explicitNewTurn) return silent("dedup_same_facts", previousReminded);
+    if (!explicitNewTurn) return silent("dedup_same_facts", rememberedFingerprint);
     return remind(previousCount + 1);
   }
   // 7) 新的事实组：从第 1 次重新计数。
