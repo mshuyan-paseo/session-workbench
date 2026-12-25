@@ -149,6 +149,9 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     /** 目标模式联动只读面（派单 77 R24）：index.server.ts 接入 GoalEngine.getOpenRequirements。 */
     openItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
       (await ensure(paseo)).openItems(agentId),
+    /** r2-6：需求全集（含已关闭/已并入）供目标引擎守卫锁定曾登记过的运行中子会话。 */
+    allItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
+      (await ensure(paseo)).allItems(agentId),
     dispose: async () => {
       disposed = true;
       await starting?.catch(() => {});

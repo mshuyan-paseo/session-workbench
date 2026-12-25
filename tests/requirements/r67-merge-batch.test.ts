@@ -135,7 +135,7 @@ describe("R67 契约与统计：area/batch/mergedInto 可选，merged 单列", (
 });
 
 describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，不额外提醒不刷屏", () => {
-  it("新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；size 进展形成同批 small+large 按 R79 仅弹一条分批提醒", async () => {
+  it("新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；r2 新规：size 进展新形成同批 small+large 被硬约束拒绝并零落盘", async () => {
     const f = await fixture("r67-same-area-");
     try {
       const first = await f.callUpsert("agent-a", [
@@ -155,15 +155,16 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
       ]);
       // sameArea 不是提醒，不计入 nudges；small+medium 同 area 合理编批零提醒。
       expect(second.structuredContent.nudges).toEqual([]);
-      // 仅随进展把 R2 的剩余量改为 large（不显式动 batch/area）：R92.2 放行，R79 分批提醒保留且仅一条。
+      const beforeGrowth = structuredClone(f.paseo.readDoc("agent-a")!);
+      // r2-3/4：即使不显式动 batch/area，仅随进展把 R2 的剩余量改为 large 也新形成 small+large 混批 → 整批拒绝、零落盘。
       const grown = await f.callUpsert("agent-a", [{ id: "R2", size: "large" }]);
-      expect(grown.isError).toBeUndefined();
-      const mixedBatchNudges = grown.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："));
-      expect(mixedBatchNudges).toHaveLength(1);
-      expect(mixedBatchNudges[0]).toContain("v0.3.3");
-      expect(mixedBatchNudges[0]).toContain("R1");
-      expect(mixedBatchNudges[0]).toContain("R2");
-      expect(grown.structuredContent.nudges).toHaveLength(1);
+      expect(grown.isError).toBe(true);
+      expect(grown.structuredContent.error).toContain("v0.3.3");
+      expect(grown.structuredContent.error).toContain("small+large");
+      expect(grown.structuredContent.error).toContain("R1");
+      expect(grown.structuredContent.error).toContain("R2");
+      expect(f.paseo.readDoc("agent-a")).toEqual(beforeGrowth);
+      expect(f.paseo.readDoc("agent-a")!.items[1]!.size).toBe("medium");
 
       // 已填写 area 后再次更新（含重复传同 area）不重复提示；大小写/首尾空格规范化后仍相同。
       for (const patch of [{ remaining: "实现依赖改指" }, { area: "  SESSION-WORKBENCH  " }, { area: "session-workbench", batch: "v0.3.3" }]) {
@@ -178,7 +179,7 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
       const fill = await f.callUpsert("agent-a", [{ id: "R3", area: "Session-Workbench" }]);
       expect(fill.isError).toBeUndefined();
       expect(fill.structuredContent.sameArea.map((entry: any) => entry.id)).toEqual(["R1", "R2"]);
-      expect(fill.structuredContent.sameArea[1]).toMatchObject({ id: "R2", title: "需求清单排序", size: "large", remaining: "实现依赖改指", batch: "v0.3.3" });
+      expect(fill.structuredContent.sameArea[1]).toMatchObject({ id: "R2", title: "需求清单排序", size: "medium", remaining: "实现依赖改指", batch: "v0.3.3" });
       const again = await f.callUpsert("agent-a", [{ id: "R3", area: "Session-Workbench", remaining: "继续处理" }]);
       expect("sameArea" in again.structuredContent).toBe(false);
       // 清空 area 后不再参与同 area；重新首次填写可再次获得提示（此时同 area 未完成项仍在）。

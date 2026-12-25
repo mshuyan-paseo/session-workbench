@@ -78,7 +78,7 @@ test("R91 登记覆盖旧标签：登记到多个未关闭需求同时覆盖；�
   assert.deepEqual(d.emptyIds, ["R85"]);
 });
 
-test("R91 没登记的仍按标签算；登记到已关闭需求不覆盖旧标签（旧标签指向未关闭需求仍算有人在做）", () => {
+test("R91 没登记的仍按标签算；在任一需求登记过（含已关闭）绝不回退旧标签：旧标签指向未关闭需求也不算有人在做，归入未归属点名", () => {
   const byTag = judgeRequirementWake(facts({
     requirements: [
       item("R82", { status: "done", assignees: [S2] }),
@@ -88,18 +88,19 @@ test("R91 没登记的仍按标签算；登记到已关闭需求不覆盖旧标�
     children: [
       // S1 未登记，按标签覆盖 R83。
       child(S1, "running", { requirement: "R83" }),
-      // S2 只登记在已关闭的 R82 上：不算登记到未关闭需求，仍按其旧标签 R84 覆盖。
+      // r2-6：S2 曾登记在已关闭的 R82 上 → 严禁回退旧标签 R84；登记所在需求均已关闭，覆盖为空，按未归属点名。
       child(S2, "running", { requirement: "R84" }),
     ],
   }));
   assert.equal(verdict(byTag, "R83").state, "busy");
   assert.deepEqual(verdict(byTag, "R83").activeChildIds, [S1]);
-  assert.equal(verdict(byTag, "R84").state, "busy");
-  assert.deepEqual(verdict(byTag, "R84").activeChildIds, [S2]);
+  assert.equal(verdict(byTag, "R84").state, "empty");
+  assert.deepEqual(verdict(byTag, "R84").activeChildIds, []);
   assert.equal(verdict(byTag, "R82").state, "closed");
-  assert.equal(byTag.action, "silent");
-  assert.equal(byTag.reason, "no_empty");
-  assert.deepEqual(byTag.unassignedRunningChildren, []);
+  assert.equal(byTag.action, "remind");
+  assert.deepEqual(byTag.emptyIds, ["R84"]);
+  assert.deepEqual(byTag.unassignedRunningChildren.map(entry => entry.agentId), [S2]);
+  assert.ok(byTag.text?.includes(S2), "未归属点名完整 agentId");
 });
 
 test("R91 会话结束后不再算有人在做：登记仍在但子会话 idle/closed/missing → 需求重新变空并提醒", () => {

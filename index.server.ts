@@ -64,6 +64,11 @@ export default function contribute(server: PluginServerContext, options: Session
       if (!currentPaseo) throw new Error("宿主上下文尚未绑定，无法读取需求清单");
       return await requirements.openItems(agentId, currentPaseo);
     },
+    getAllRequirements: async agentId => {
+      // r2-6：守卫需要需求全集（含已关闭/已并入）的 assignees 来锁定曾登记过的子会话，禁止回退旧标签。
+      if (!currentPaseo) throw new Error("宿主上下文尚未绑定，无法读取需求清单");
+      return await requirements.allItems(agentId, currentPaseo);
+    },
   });
   // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。
   const choices = createChoiceHandlers({

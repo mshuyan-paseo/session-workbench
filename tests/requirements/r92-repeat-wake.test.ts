@@ -115,11 +115,19 @@ test("R92.3 第 1/2/3 次提醒逐轮递增，第 4 次起静默到事实变化�
   assert.notEqual(fresh.fingerprint, fp);
   assert.equal(fresh.nextRemindedCount, 1);
   assert.ok(fresh.text?.includes("- R84") && fresh.text?.includes("- R85"));
-  // 事实变化：同一条需求被更新（修订号变化）→ 新指纹，重新从第 1 次开始。
+  // r2-10：同一条需求仅 revision 变化（重写同值、无实质变化）→ 稳定语义指纹不变、上限仍封顶静默，绝不重置为第 1 次。
   const revisedFacts = turn(base, "T7", { requirements: [item("R84", { title: "空着的小修", status: "pending", revision: 3 })] });
   const revised = judgeRequirementWake(withPrevious(revisedFacts, state));
-  assert.equal(revised.action, "remind");
-  assert.equal(revised.nextRemindedCount, 1);
+  assert.equal(revised.action, "silent");
+  assert.equal(revised.reason, "dedup_same_facts");
+  assert.equal(revised.fingerprint, fp);
+  assert.equal(revised.nextRemindedCount, 3);
+  // 实质事实变化（剩余量 size 由缺省 medium 变为 large）→ 新指纹，重新从第 1 次开始。
+  const substantiveFacts = turn(base, "T8", { requirements: [item("R84", { title: "空着的小修", status: "pending", revision: 4, size: "large" })] });
+  const substantive = judgeRequirementWake(withPrevious(substantiveFacts, state));
+  assert.equal(substantive.action, "remind");
+  assert.notEqual(substantive.fingerprint, fp);
+  assert.equal(substantive.nextRemindedCount, 1);
   // 事实离开空着态（有人在做）→ 清空已提醒与计数；之后同一修订再次空着可重新从第 1 次开始。
   const busyFacts = turn(base, "T7", { children: [child(S1, "running", { requirement: "R84" })] });
   const busy = judgeRequirementWake(withPrevious(busyFacts, state));
@@ -163,19 +171,28 @@ test("R92.3 重启恢复：持久化的计数与轮次经 JSON 往返后继续�
   assert.equal(afterRestart4.reason, "dedup_same_facts");
 });
 
-test("R92.3 旧文档只有 remindedFingerprint 没有计数/轮次：按已提醒 1 次兼容，下一正常新回合可第 2 次，累计仍封顶 3", () => {
+test("R92.3 旧文档只有 remindedFingerprint 没有计数/轮次：纯函数保守视为同回合不重发；读取迁移绑定旧 lastTurn 后新回合才第 2 次，累计封顶 3", () => {
   const base = facts();
   const fp = judgeRequirementWake(turn(base, "T0")).fingerprint!;
   const legacy: Persisted = { remindedFingerprint: fp };
   // 旧文档无 remindedTurnId：同一无 turnId 的评估按同回合静默（保持旧语义）。
   const legacySame = judgeRequirementWake({ ...base, turn: { endedNormally: true, handledRequirementIds: [] }, previous: { remindedFingerprint: fp } });
   assert.equal(legacySame.action, "silent");
-  // 明确进入新回合 T2：旧已提醒计 1 次，可再次提醒为第 2 次。
-  const d2 = judgeRequirementWake(withPrevious(turn(base, "T2"), legacy));
+  // r2-8：纯函数面对缺少 remindedTurnId 的旧持久状态，无论当前 turnId 是否存在都保守按同回合静默（无明确新旧回合可比）。
+  for (const turnId of ["T2", "T3", null]) {
+    const conservative = judgeRequirementWake(withPrevious(turn(base, turnId as any), legacy));
+    assert.equal(conservative.action, "silent", `legacy no remindedTurnId turn=${turnId}`);
+    assert.equal(conservative.nextRemindedCount, 1, "缺省计数兼容为 1 且不推进");
+  }
+  // 适配层读取迁移：旧文档未带 remindedTurnId 时绑定到当时 lastTurn 的回合（T0）并固化计数缺省 1。
+  const migrated: Persisted = { ...legacy, remindedTurnId: "T0", remindedCount: 1 };
+  // 旧提醒回合 T0 重放仍静默；明确进入新回合 T2 后才可再次提醒为第 2 次。
+  assert.equal(judgeRequirementWake(withPrevious(turn(base, "T0"), migrated)).action, "silent");
+  const d2 = judgeRequirementWake(withPrevious(turn(base, "T2"), migrated));
   assert.equal(d2.action, "remind");
   assert.equal(d2.nextRemindedCount, 2);
   // 持久化计数 2 后下一轮为第 3 次，再到上限静默。
-  const state2 = delivered({ ...legacy, committedTurnId: "T0" }, d2);
+  const state2 = delivered({ ...migrated, committedTurnId: "T2" }, d2);
   assert.equal(state2.remindedCount, 2);
   const d3 = judgeRequirementWake(withPrevious(turn(base, "T3"), state2));
   assert.equal(d3.action, "remind");

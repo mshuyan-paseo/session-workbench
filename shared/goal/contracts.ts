@@ -340,6 +340,22 @@ export function normalizeLegacyGoalDoc(raw: unknown): unknown {
   const changedTopObstruction = Object.prototype.hasOwnProperty.call(value, "obstruction");
   let copy: Record<string, unknown> | null = null;
   const writable = (): Record<string, unknown> => (copy ??= { ...value });
+  // R92.3-r2（修复引入 8）：v0.5.9 旧文档只有 remindedFingerprint/remindedAt、没有 remindedTurnId/remindedCount。
+  // 读取迁移时把缺失的送达回合保守绑定为旧文档当时已记录的 lastTurn?.turnId，旧计数缺省固化为 1，
+  // 使升级重启的启动扫描不会把「旧提醒所在回合」误当成新回合而重发第 2 次；后续真实新回合 turnId 变化才可再提醒。
+  const rawWake = value.requirementWake;
+  if (isPlainObject(rawWake) && typeof rawWake.remindedFingerprint === "string" && rawWake.remindedTurnId === undefined) {
+    const rawLastTurn = isPlainObject(value.lastTurn) ? value.lastTurn : null;
+    const legacyTurnId = rawLastTurn && typeof rawLastTurn.turnId === "string" ? rawLastTurn.turnId : null;
+    copy = {
+      ...value,
+      requirementWake: {
+        ...rawWake,
+        remindedTurnId: legacyTurnId,
+        ...(rawWake.remindedCount === undefined ? { remindedCount: 1 } : {}),
+      },
+    };
+  }
   // 1) 旧顶层实时镜像：先丢弃/归一，确保它们不被误当成“已有新事实”。
   if (changedTopObstruction && isPlainObject(value.obstruction)) {
     const obstruction = value.obstruction;

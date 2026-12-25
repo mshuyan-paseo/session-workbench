@@ -4,6 +4,8 @@ import { GoalEngine } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import type { RequirementItem } from "../../shared/contracts.ts";
+import { isOpenRequirement } from "../../shared/requirements.ts";
+import { fingerprintEmptyFacts } from "../../shared/requirement-wake.ts";
 import { R57FakeHost, iso, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
@@ -104,6 +106,7 @@ function setup(options: {
   autoDispatchQueue?: boolean;
   host?: R57FakeHost;
   getOpenRequirements?: () => Promise<readonly RequirementItem[]>;
+  getAllRequirements?: () => Promise<readonly RequirementItem[]>;
 } = {}): Harness {
   const host = options.host ?? new R57FakeHost({ start: BASE, autoDispatchQueue: options.autoDispatchQueue ?? false });
   if (!options.host) {
@@ -129,6 +132,7 @@ function setup(options: {
     log: message => logs.push(message),
     continuationDelayMs: 1500,
     getOpenRequirements: options.getOpenRequirements ?? (async () => state.items),
+    ...(options.getAllRequirements ? { getAllRequirements: options.getAllRequirements } : {}),
   });
   host.hookSink = async event => {
     const provider = host.agents.get(event.agentId)?.provider ?? "claude";
@@ -1074,4 +1078,86 @@ test("R92.3 提醒期间真实用户发消息：用户优先、撤队列并清�
   assert.ok(guards[1]!.text.includes(GUARD_HEAD));
   assert.equal(h.goal().requirementWake?.remindedCount, 1, "用户消息已作废旧周期，新周期从 1 开始");
   assert.equal(h.goal().requirementWake?.remindedTurnId, userIdleTurn);
+});
+
+// ---------------------------------------------------------------------------
+// 派单 240-B-r2 集中返工引擎集成回归
+// ---------------------------------------------------------------------------
+
+test("r2-6 引擎接线：已关闭 R83 上的 assignees 仍锁定 C1，不得回退旧标签 R84；提醒 R84 空着并点名未归属 C1", async () => {
+  const allItems: RequirementItem[] = [
+    req("R83", { title: "已关闭但登记仍在", status: "done", assignees: [C1], revision: 2, doneWhen: "已验收" }),
+    req("R84", { title: "真正空着", status: "pending", revision: 1 }),
+  ];
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: allItems,
+    getOpenRequirements: async () => allItems.filter(isOpenRequirement),
+    getAllRequirements: async () => allItems,
+  });
+  h.host.addAgent(C1, { status: "running", labels: { requirement: "R84", "paseo.parent-agent-id": MAIN } });
+  (h.host.agents.get(C1) as any).title = "旧标签会话";
+  await flush();
+  await runNormalMainTurn(h, "t-r2-closed-assignee");
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "R84 必须被判空着并提醒");
+  const text: string = guards[0]!.text;
+  assert.ok(text.includes("- R84"), "空着提醒点名 R84");
+  assert.ok(!text.includes("- R83"), "R83 已关闭不出现在空着列表");
+  assert.ok(text.includes(C1), "未归属提醒列出完整 agentId");
+  assert.ok(text.includes("旧标签会话"), "未归属提醒列出标题");
+  await h.engine.dispose();
+});
+
+test("r2-10 引擎集成：同一空着需求已被同值重写（revision 2→5，仅剩量文字变化），满 3 次后新回合仍静默、不重置预算", async () => {
+  const fp = fingerprintEmptyFacts([{ id: "R83", status: "in_progress", revision: 2 } as any])!;
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal({
+      requirementWake: { remindedFingerprint: fp, remindedCount: 3, remindedTurnId: "T-old", remindedAt: BASE - 2000 },
+    }),
+    items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 5, remaining: "同值重写进展（仅 revision 与文字变化）" })],
+  });
+  h.host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  // 自动续跑回合（插件 goal-continue）代表真实用户消息之外的新主控回合，不会 scrub 已持久化的守卫状态。
+  await runAutoMainTurn(h, "t-r2-same-rewrite", { progress: true });
+  assert.equal(h.guardSends().length, 0, "语义指纹相同且已满 3 次：重写同值不重发、不重置预算");
+  assert.equal(h.goal().requirementWake?.remindedFingerprint, fp);
+  assert.equal(h.goal().requirementWake?.remindedCount, 3);
+  assert.equal(h.goal().requirementWake?.remindedTurnId, "T-old");
+  await h.engine.dispose();
+});
+
+test("r2-8 旧版文档仅 remindedFingerprint/remindedAt（无 remindedTurnId/计数）升级重启：同回合 0 发送；真实新回合 T2 才发送第 2 次", async () => {
+  const legacyFp = fingerprintEmptyFacts([{ id: "R83", status: "in_progress", revision: 2 } as any])!;
+  assert.equal(typeof legacyFp, "string");
+  const legacyGoal = baseGoal({
+    lastTurn: { turnId: "T1", outcome: "completed", at: BASE },
+    requirementWake: { remindedFingerprint: legacyFp, remindedAt: BASE - 1000 },
+  });
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: { [GOAL_METADATA_KEY]: structuredClone(legacyGoal) },
+  });
+  const h = setup({ host, items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 2 })] });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0, "升级重启启动扫描处于旧提醒同一回合 T1，绝不重发第 2 次");
+  // 旧文档兼容：仍保留旧指纹；旧计数缺省视为 1。
+  assert.equal(h.goal().requirementWake.remindedFingerprint, legacyFp);
+  // 主控随后真实正常结束新回合 T2，仍未处理 → 才允许第 2 次。
+  await runAutoMainTurn(h, "T2", { progress: true });
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "新回合 T2 才发送第 2 次提醒");
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD));
+  const wake = h.goal().requirementWake;
+  assert.equal(wake.remindedFingerprint, legacyFp);
+  assert.equal(wake.remindedCount, 2, "旧计数缺省 1，新回合累计为 2");
+  assert.equal(wake.remindedTurnId, "T2");
+  await h.engine.dispose();
 });

@@ -565,30 +565,40 @@ describe("R92.2 分批硬约束（整批拒绝、零落盘）", () => {
     } finally { await f.dispose(); }
   });
 
-  it("放行二：仅因 size 随进展变化形成的混批不拒绝，保留现有分批提醒（不显式设 batch/area 或仅重设同值）", async () => {
+  it("r2 合同变更：仅 size 随进展从 medium 变为 large 新形成 small+large 混批同样拒绝且零落盘（不再以未显式写 batch/area 豁免）；显式同值重设也不放行新维度", async () => {
     const f = await fixture("r92-batch-size-progress-");
     try {
       await f.callUpsert("agent-a", [
         { title: "小项", size: "small", status: "pending", area: "core", batch: "v1" },
         { title: "中项", size: "medium", status: "pending", area: "core", batch: "v1" },
       ]);
-      // 仅改 size → 新形成 small+large，但并非显式 batch/area 造成 → 放行并保留提醒。
+      const before = structuredClone(f.paseo.readDoc("agent-a")!);
+      // 仅改 size（不显式动 batch/area）→ 新形成 small+large 新维度 → 拒绝、零落盘。
       const grown = await f.callUpsert("agent-a", [{ id: "R2", size: "large", remaining: "越做越大" }]);
-      expect(grown.isError).toBeUndefined();
-      expect(grown.structuredContent.updatedIds).toEqual(["R2"]);
-      const alerts = grown.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："));
-      expect(alerts).toHaveLength(1);
-      expect(alerts[0]).toContain("v1");
-      expect(alerts[0]).toContain("大小悬殊");
-      expect(f.paseo.readDoc("agent-a")!.items[1]!.size).toBe("large");
-      // 显式同时重设同一 batch / 同 area，冲突仍仅由 size 变化造成 → 仍放行。
+      expect(grown.isError).toBe(true);
+      expect(grown.structuredContent.error).toContain("整批未写入");
+      expect(grown.structuredContent.error).toContain("small+large");
+      expect(grown.structuredContent.error).toContain("v1");
+      expect(f.paseo.readDoc("agent-a")).toEqual(before);
+      expect(f.paseo.readDoc("agent-a")!.items[1]).toMatchObject({ size: "medium" });
+      // 同批显式重设相同 batch/area 也不能洗白由 size 新引入的维度 → 仍拒绝。
       const withSame = await f.callUpsert("agent-a", [{ id: "R2", size: "large", batch: "v1", area: "core", remaining: "继续大改" }]);
-      expect(withSame.isError).toBeUndefined();
-      expect(withSame.structuredContent.nudges.some((text: string) => text.startsWith("分批提醒："))).toBe(true);
-      // 已存在 size 混批的属性维护不拒绝；后续普通进展更新保留提醒。
-      const shrink = await f.callUpsert("agent-a", [{ id: "R2", size: "small", remaining: "缩回小项" }]);
-      expect(shrink.isError).toBeUndefined();
-      expect(shrink.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："))).toEqual([]);
+      expect(withSame.isError).toBe(true);
+      expect(f.paseo.readDoc("agent-a")).toEqual(before);
+      // 旧数据中已经存在的 size 混批（仅该既有维度）被普通更新时仍放行并保留分批提醒；缩回合理范围属移除冲突，也放行。
+      const legacy = await fixture("r92-batch-size-legacy-");
+      try {
+        legacy.paseo.seedDoc("agent-a", docWith("agent-a", [
+          storedItem("R1", { title: "旧批小项", size: "small", status: "pending", area: "core", batch: "v1" }),
+          storedItem("R2", { title: "旧批大项", size: "large", status: "pending", area: "core", batch: "v1" }),
+        ]));
+        const touched = await legacy.callUpsert("agent-a", [{ id: "R2", remaining: "旧混批上普通进展" }]);
+        expect(touched.isError).toBeUndefined();
+        expect(touched.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："))).toHaveLength(1);
+        const shrink = await legacy.callUpsert("agent-a", [{ id: "R2", size: "medium", remaining: "缩回合理范围" }]);
+        expect(shrink.isError).toBeUndefined();
+        expect(shrink.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："))).toEqual([]);
+      } finally { await legacy.dispose(); }
     } finally { await f.dispose(); }
   });
 

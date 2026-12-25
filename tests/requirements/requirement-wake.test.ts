@@ -303,7 +303,7 @@ test("探查只拿到部分主机：已探到的运行中子会话仍算有人�
   assert.equal(remoteOnly.action, "remind");
 });
 
-test("重启后不重复提醒：持久化的已提醒指纹经序列化恢复后抑制同一事实组；事实变化才再提醒", () => {
+test("重启后不重复提醒：持久化的已提醒指纹经序列化恢复后抑制同一事实组；仅 revision 变化不重置，实质事实变化才再提醒", () => {
   const f = facts({
     requirements: [item("R83", { status: "in_progress", revision: 2 }), item("R84", { status: "pending", revision: 1 })],
     children: [child(S1, "idle", { requirement: "R83" })],
@@ -322,13 +322,21 @@ test("重启后不重复提醒：持久化的已提醒指纹经序列化恢复�
   assert.equal(added.action, "remind");
   assert.deepEqual(added.emptyIds, ["R83", "R84", "R85"]);
   assert.notEqual(added.fingerprint, beforeRestart.fingerprint);
-  // 事实变化二：主控改写了空着条目的修订号（例如补了进展但没开工）→ 新事实组。
+  // 事实变化二（r2-10）：仅 revision 递增（重写同值，空着集合与实质事实未变）→ 稳定语义指纹不变、仍去重静默。
   const revised = judgeRequirementWake(withPrevious({
     ...f,
     requirements: [item("R83", { status: "in_progress", revision: 3 }), item("R84", { status: "pending", revision: 1 })],
   }, persisted.remindedFingerprint));
-  assert.equal(revised.action, "remind");
-  assert.notEqual(revised.fingerprint, beforeRestart.fingerprint);
+  assert.equal(revised.action, "silent");
+  assert.equal(revised.reason, "dedup_same_facts");
+  assert.equal(revised.fingerprint, beforeRestart.fingerprint);
+  // 事实变化三：实质事实变化（空着 R84 的剩余量 medium→large）→ 新事实组，再提醒一次。
+  const substantive = judgeRequirementWake(withPrevious({
+    ...f,
+    requirements: [item("R83", { status: "in_progress", revision: 3 }), item("R84", { status: "pending", revision: 1, size: "large" })],
+  }, persisted.remindedFingerprint));
+  assert.equal(substantive.action, "remind");
+  assert.notEqual(substantive.fingerprint, beforeRestart.fingerprint);
 });
 
 test("用户刚发消息时让位：有真实用户消息待处理时零提醒且不记指纹；之后主控正常结束同一事实仍能提醒", () => {
@@ -556,7 +564,7 @@ test("状态表优先级与旧数据：closed/merged > waiting > blocked > busy 
   assert.equal(unblocked.action, "remind");
 });
 
-test("指纹确定性：输入顺序/标签顺序/空白不影响同一事实组；空着集合成员、状态或修订变化才产生新指纹", () => {
+test("指纹确定性：输入顺序/标签顺序/空白不影响同一事实组；空着集合成员、状态或 size/assignees/blockedBy/原因等实质事实变化才产生新指纹（不含 revision）", () => {
   const reqs = [item("R83", { status: "in_progress", revision: 2 }), item("R84", { status: "pending", revision: 1 })];
   const a = judgeRequirementWake(facts({ requirements: reqs, children: [child(S1, "idle", { requirement: "R83" })] }));
   const b = judgeRequirementWake(facts({ requirements: [...reqs].reverse(), children: [child(S2, "idle", { requirement: "R84,R83" }), child(S1, "idle", { requirement: " R83 " })] }));
@@ -568,17 +576,31 @@ test("指纹确定性：输入顺序/标签顺序/空白不影响同一事实组
   const numeric2 = fingerprintEmptyFacts([{ id: "R2", status: "pending", revision: 1 }, { id: "R10", status: "pending", revision: 1 }]);
   assert.equal(numeric, numeric2);
   assert.equal(fingerprintEmptyFacts([]), null);
-  // 状态或修订变化 → 新指纹。
+  // 状态变化 → 新指纹。
   const statusChanged = judgeRequirementWake(facts({
     requirements: [item("R83", { status: "pending", revision: 2 }), reqs[1]!],
     children: [],
   }));
   assert.notEqual(statusChanged.fingerprint, a.fingerprint);
+  // r2-10：仅修订号递增 → 稳定语义指纹不变（绝不刷新 3 次预算）。
   const revisionChanged = judgeRequirementWake(facts({
     requirements: [item("R83", { status: "in_progress", revision: 3 }), reqs[1]!],
     children: [],
   }));
-  assert.notEqual(revisionChanged.fingerprint, a.fingerprint);
+  assert.equal(revisionChanged.fingerprint, a.fingerprint);
+  assert.equal(fingerprintEmptyFacts([{ id: "R84", status: "pending", revision: 1 }]), fingerprintEmptyFacts([{ id: "R84", status: "pending", revision: 99 }]));
+  // 实质事实变化：剩余量 size / 登记 assignees / 依赖 blockedBy 任一变化 → 新指纹。
+  for (const [label, patch] of [
+    ["size", { size: "large" as const }],
+    ["assignees", { assignees: [S1] }],
+    ["effectiveBlockedBy", { effectiveBlockedBy: ["R82"] }],
+  ] as const) {
+    const substantive = judgeRequirementWake(facts({
+      requirements: [item("R83", { status: "in_progress", revision: 2, ...patch }), reqs[1]!],
+      children: [child(S1, "idle", { requirement: "R83" }), child(S2, "idle", { requirement: "R84,R83" })],
+    }));
+    assert.notEqual(substantive.fingerprint, a.fingerprint, `${label} 实质变化必须改变指纹`);
+  }
 });
 
 test("提醒正文：列编号与依据、要求立即开工/设真实依赖/写原因；消息命名空间属于插件通知而非自动续跑", () => {

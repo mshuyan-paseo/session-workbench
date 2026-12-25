@@ -497,24 +497,29 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
     } finally { await f.dispose(); }
   });
 
-  it("R79 服务端分批：同 batch 混入 small+large 时 upsert 与 list 立即提醒，已关闭项忽略且关闭后消失", async () => {
+  it("R79 服务端分批：历史遗留的 small+large 同批数据在普通 upsert 与 list 保留提醒（新写入同批由 r2 硬约束拒绝），已关闭项忽略且关闭小项后消失", async () => {
     const f = await fixture("r79-svc-batch-size-");
     try {
-      const first = await f.callUpsert("agent-a", [
-        { title: "小修", size: "small", status: "pending", area: "core", batch: "v0.3.4", remaining: "小改" },
-      ]);
-      expect(first.isError).toBeUndefined();
-      expect(batchNudges(first.structuredContent.nudges)).toEqual([]);
-      // R92.2：同批新增 large 会被硬约束拒绝；先合理编入 medium（同 area、大小相近），再仅因剩余量随进展变大形成混批。
-      const second = await f.callUpsert("agent-a", [
-        { title: "大重构", size: "medium", status: "pending", area: "core", batch: "v0.3.4", remaining: "待评估" },
-        { title: "已完成历史小项", size: "small", status: "done", doneWhen: "早已完成", area: "other-module", batch: "v0.3.4" },
-      ]);
-      expect(second.isError).toBeUndefined();
-      expect(batchNudges(second.structuredContent.nudges)).toEqual([]);
-      const grown = await f.callUpsert("agent-a", [{ id: "R2", size: "large", remaining: "大改" }]);
-      expect(grown.isError).toBeUndefined();
-      const mixed = batchNudges(grown.structuredContent.nudges);
+      // r2-3/4：规则升级前已存在的 size 混批（仅该既有维度）属于历史数据，后续普通更新不再重造混批、保留现有提醒。
+      f.paseo.seedDoc("agent-a", {
+        version: 1, agentId: "agent-a", nextSeq: 4, archivedAt: null, updatedAt: 1,
+        items: [
+          item({ id: "R1", title: "小修", size: "small", status: "pending", area: "core", batch: "v0.3.4", remaining: "小改" }),
+          item({ id: "R2", title: "大重构", size: "large", status: "pending", area: "core", batch: "v0.3.4", remaining: "待评估" }),
+          item({ id: "R3", title: "已完成历史小项", size: "small", status: "done", doneWhen: "早已完成", area: "other-module", batch: "v0.3.4" }),
+        ],
+      });
+      const listedBefore = await f.callList("agent-a");
+      const initial = batchNudges(listedBefore.structuredContent.nudges);
+      expect(initial).toHaveLength(1);
+      expect(initial[0]).toContain("v0.3.4");
+      expect(initial[0]).toContain("R1");
+      expect(initial[0]).toContain("R2");
+      expect(initial[0]).not.toContain("R3");
+      // 普通更新旧批成员（不改 size/batch/area，不新引入维度）→ 放行并保留一条分批提醒。
+      const touched = await f.callUpsert("agent-a", [{ id: "R2", remaining: "大改" }]);
+      expect(touched.isError).toBeUndefined();
+      const mixed = batchNudges(touched.structuredContent.nudges);
       expect(mixed).toHaveLength(1);
       expect(mixed[0]).toContain("v0.3.4");
       expect(mixed[0]).toContain("R1");

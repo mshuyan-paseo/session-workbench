@@ -632,7 +632,8 @@ test("R89-C15 R88 衔接：真 Stop 清 pending/reminded 并撤 guard；replacem
       const g = host.goal();
       assert.equal(g.obstruction, undefined);
       assert.equal(g.lastTurn?.interruptedByReplacement, true);
-      assert.deepEqual(g.requirementWake, beforeWake, "REPLACED 不清 R88 去重/待发状态");
+      // r2-8：旧形态（仅 remindedFingerprint/remindedAt）读取迁移会补齐保守绑定字段；待发/已送达事实必须原样保留。
+      assert.deepEqual(g.requirementWake, { ...beforeWake, remindedCount: 1, remindedTurnId: null }, "REPLACED 不清 R88 去重/待发状态（仅按 r2 迁移补齐旧回合绑定）");
       assert.deepEqual(host.withdrawCalls, [], "REPLACED 不撤 guard/任何托管队列");
       assert.equal(host.queue.find(item => item.messageId === guardId)?.state, "queued");
       assert.equal(managedSends(host).length, 0);

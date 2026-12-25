@@ -240,6 +240,8 @@ export interface GoalEngineOptions {
   reconcileDebounceMs?: number;
   offlineLookbackUsers?: number;
   getOpenRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
+  /** r2-6：需求全集（含已关闭/已并入），守卫用其 assignees 锁定曾登记过的子会话、严禁回退旧标签。 */
+  getAllRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
   switchGuard?: SwitchGuard;
   cadence?: GoalCadenceOverrides;
   random?: () => number;
@@ -2204,7 +2206,16 @@ export class GoalEngine {
       this.fail("需求守卫清单读取", error);
       return null;
     }
-    const openItems = items.filter(isOpenRequirement);
+    let allItems: readonly RequirementItem[] = items;
+    if (this.options.getAllRequirements) {
+      try {
+        allItems = await this.options.getAllRequirements(agentId);
+      } catch (error) {
+        this.fail("需求守卫全集读取", error);
+        return null;
+      }
+    }
+    const openItems = allItems.filter(isOpenRequirement);
     if (openItems.length === 0) {
       // O-02：所有开放需求已关闭/清空且无待发时，旧已提醒/放弃指纹属状态残留，一并清净。
       if (!goal.requirementWake?.pending) {
@@ -2214,8 +2225,9 @@ export class GoalEngine {
     }
     // S-01：本轮基线或回合后核对任一读取失败 → 主控本轮处理事实未知，降级不判定（宁可不发也不误报）。
     if (opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) && opportunity.reliable !== true) return null;
-    const byId = new Map(items.map(item => [item.id, item]));
-    const requirements = openItems.map(item => ({
+    const byId = new Map(allItems.map(item => [item.id, item]));
+    // r2-6：把需求全集（含 done/cancelled/已并入）的 assignees 交给守卫；verdict 仍只把未关闭项视作可空着。
+    const requirements = allItems.map(item => ({
       id: item.id,
       title: item.title,
       status: item.status,
@@ -2223,6 +2235,7 @@ export class GoalEngine {
       effectiveBlockedBy: effectiveBlockedBy(item, byId).map(entry => entry.id),
       latestNote: item.latestNote,
       revision: item.revision,
+      size: item.size,
       assignees: item.assignees,
     }));
     const probe = await probeRequirementChildren(this.api(), agentId);
@@ -2242,8 +2255,10 @@ export class GoalEngine {
         remindedFingerprint: state?.remindedFingerprint ?? null,
         pendingFingerprint: state?.pending && isRequirementWakeMessageId(state.pending.messageId) ? state.pending.fingerprint : null,
         abandonedFingerprint: state?.abandonedFingerprint ?? null,
-        remindedCount: state?.remindedCount,
-        remindedTurnId: state?.remindedTurnId,
+        remindedCount: state?.remindedCount ?? (state?.remindedFingerprint !== undefined ? 1 : undefined),
+        remindedTurnId: state?.remindedFingerprint !== undefined && state.remindedTurnId === undefined
+          ? (goal.lastTurn?.turnId ?? null)
+          : state?.remindedTurnId,
       },
     };
     return judgeRequirementWake(facts);

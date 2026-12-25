@@ -8,6 +8,9 @@ export const GOAL_REMOTE_WAIT_POLL_MS = 2_000;
 export const GOAL_REMOTE_RECONNECT_STABLE_MS = 5_000;
 /** 远端/宿主只读查询超时。 */
 export const GOAL_REMOTE_QUERY_TIMEOUT_MS = 3_000;
+/** r2-7：后代跨主机 BFS 安全上限——最大深度 8（直接子会话为第 1 层）、最多收集 200 个后代，超限标记覆盖不完整。 */
+export const REQUIREMENT_PROBE_MAX_DEPTH = 8;
+export const REQUIREMENT_PROBE_MAX_DESCENDANTS = 200;
 
 /** 需求守卫详细子会话探查结果：本机 + 各启用远端主机的直接子会话与覆盖度（不轮询、只按需查询）。 */
 export interface RequirementChildrenProbe {
@@ -301,34 +304,104 @@ async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string
   }
 }
 
+/** 单页循环：用已持有的 routed client 按 parent 标签翻完全部页；任何超时/异常/畸形/游标异常一律 failed 且丢弃本层半截数据。 */
+async function listRemoteChildrenWithClient(
+  client: GoalHostClient,
+  parentId: string,
+): Promise<{ failed: boolean; children: ProbedRemoteChild[] }> {
+  try {
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    const children: ProbedRemoteChild[] = [];
+    for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
+      const result: any = await withIoTimeout(Promise.resolve().then(() => client.agents.list({
+        filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
+        page: { limit: 200, ...(cursor ? { cursor } : {}) },
+      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
+      for (const entry of result.entries) {
+        const checked = validateChildEntry(entry, parentId);
+        if (!checked.ok) return { failed: true, children: [] };
+        if (checked.child) children.push(checked.child);
+      }
+      if (result.pageInfo?.hasMore !== true) return { failed: false, children };
+      const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
+      if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) {
+        return { failed: true, children: [] };
+      }
+      seen.add(nextCursor);
+      cursor = nextCursor;
+    }
+    return { failed: true, children: [] };
+  } catch {
+    return { failed: true, children: [] };
+  }
+}
+
+/** 取得一台远端的唯一 routed client（BFS 全程复用）；超时/异常后的迟到建成句柄沿用 S-06 立即 dispose 契约。 */
+async function acquireRemoteProbeClient(
+  getClient: (serverId: string) => Promise<GoalHostClient>,
+  serverId: string,
+): Promise<{ ok: true; client: GoalHostClient; dispose: () => Promise<void> } | { ok: false }> {
+  const pendingClient = Promise.resolve().then(() => getClient(serverId));
+  let client: GoalHostClient;
+  try {
+    client = await withIoTimeout(pendingClient, GOAL_REMOTE_QUERY_TIMEOUT_MS);
+  } catch {
+    void pendingClient.then(late => {
+      if (!late?.dispose) return undefined;
+      try { return Promise.resolve(late.dispose()); } catch { return undefined; }
+    }).catch(() => undefined);
+    return { ok: false };
+  }
+  let disposed = false;
+  return {
+    ok: true,
+    client,
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (client?.dispose) {
+        try { await client.dispose(); } catch { /* best effort */ }
+      }
+    },
+  };
+}
+
+interface RemoteBfsSlot {
+  serverId: string;
+  label: string | null;
+  status: "offline" | "failed" | "complete";
+  route?: { ok: true; client: GoalHostClient; dispose: () => Promise<void> } | { ok: false };
+}
+
 /**
- * R88 需求守卫事实探查（仅由现有 GoalEngine 唤醒/回合钩子按需调用，不新增轮询）：
- * - 本机完整翻页；远端目录逐个启用非本机主机检查 online+connectedAt 再路由翻页；
- * - 任一启用主机离线/失败、本机失败或目录失败 → 覆盖不完整（纯函数据此把空着需求记未知）；
- * - 无 hosts API 的精简测试替身按「仅本机覆盖」处理，保持既有单测兼容。
+ * R88/r2-7 需求守卫事实探查（仅由目标引擎钩子或 requirement_upsert 顺序硬约束按需调用，不新增轮询）：
+ * - 从 root 出发做有界跨主机 BFS：对每个节点在本机与全部在线远端按 `paseo.parent-agent-id` 分页查直接子会话，
+ *   收集任意层级后代（孙会话/跨主机派生会话对守卫与顺序硬约束同样可见）；
+ * - 深度上限 REQUIREMENT_PROBE_MAX_DEPTH、后代总数上限 REQUIREMENT_PROBE_MAX_DESCENDANTS，超限停止扩张并标记不完整；
+ * - expanded/scheduled 防止 parent 标签成环；同一 agentId 跨主机同时出现时保留各自 hostId/hostLabel 事实但只展开一次；
+ * - 每台在线远端全程只取一个 routed client 并在 finally 统一 dispose 恰一次；离线/失败/本机任一查询失败或目录畸形
+ *   → 覆盖不完整（纯函数把空着记未知；顺序硬约束只用已观测到的 expired 证据）；无 hosts API 替身按仅本机覆盖。
  */
 export async function probeRequirementChildren(api: GoalPaseoApi, parentId: string): Promise<RequirementChildrenProbe> {
-  const [local, directory] = await Promise.all([
-    probeLocalRequirementChildren(api, parentId),
-    (async (): Promise<{ ok: boolean; selfId?: string; hosts: ReadonlyArray<GoalHostRow> }> => {
-      const hostsApi = api.hosts;
-      if (!hostsApi?.list) return { ok: true, hosts: [] };
-      try {
-        const result = await withIoTimeout(Promise.resolve(hostsApi.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-        if (!result || !Array.isArray(result.hosts)) return { ok: false, hosts: [] };
-        return { ok: true, selfId: result.self?.serverId, hosts: result.hosts };
-      } catch {
-        return { ok: false, hosts: [] };
-      }
-    })(),
-  ]);
-  const children: RequirementWakeChildFact[] = [...local.children];
-  const remotes: RequirementWakeRemoteFact[] = [];
+  const directory = await (async (): Promise<{ ok: boolean; selfId?: string; hosts: ReadonlyArray<GoalHostRow> }> => {
+    const hostsApi = api.hosts;
+    if (!hostsApi?.list) return { ok: true, hosts: [] };
+    try {
+      const result = await withIoTimeout(Promise.resolve(hostsApi.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      if (!result || !Array.isArray(result.hosts)) return { ok: false, hosts: [] };
+      return { ok: true, selfId: result.self?.serverId, hosts: result.hosts };
+    } catch {
+      return { ok: false, hosts: [] };
+    }
+  })();
   const validHostRow = (row: unknown): row is GoalHostRow =>
     !!row && typeof row === "object" && !Array.isArray(row)
     && typeof (row as { serverId?: unknown }).serverId === "string"
     && ((row as { serverId: string }).serverId.trim().length > 0);
   const directoryOk = directory.ok && directory.hosts.every(validHostRow);
+  const slots: RemoteBfsSlot[] = [];
   if (directoryOk) {
     for (const row of directory.hosts) {
       const serverId = row.serverId;
@@ -337,31 +410,93 @@ export async function probeRequirementChildren(api: GoalPaseoApi, parentId: stri
       if (row.enabled === false || row.status === "disabled") continue;
       const label = row.label ?? null;
       if (row.status !== "online" || !row.connectedAt) {
-        remotes.push({ serverId, label, status: "offline" });
+        slots.push({ serverId, label, status: "offline" });
         continue;
       }
       if (!api.hosts?.client) {
-        remotes.push({ serverId, label, status: "failed" });
+        slots.push({ serverId, label, status: "failed" });
         continue;
       }
-      const probed = await probeRemoteHostChildrenDetailed(api.hosts.client.bind(api.hosts), serverId, parentId);
-      if (probed.failed) {
-        remotes.push({ serverId, label, status: "failed" });
-        continue;
-      }
-      remotes.push({ serverId, label, status: "complete" });
-      for (const child of probed.children) {
-        if (!child.agentId) continue;
-        children.push({ hostId: serverId, agentId: child.agentId, status: child.status, labels: child.labels, title: child.title ?? null });
-      }
+      slots.push({ serverId, label, status: "complete" });
     }
   }
+  const onlineSlots = slots.filter(slot => slot.status === "complete");
+  const getClient = api.hosts?.client?.bind(api.hosts);
+  if (onlineSlots.length > 0 && getClient) {
+    await Promise.all(onlineSlots.map(async slot => {
+      slot.route = await acquireRemoteProbeClient(getClient, slot.serverId);
+      if (!slot.route.ok) slot.status = "failed";
+    }));
+  }
+  const children: RequirementWakeChildFact[] = [];
+  let localOk = true;
+  let limitExceeded = false;
+  try {
+    const queue: Array<{ agentId: string; depth: number }> = [{ agentId: parentId, depth: 0 }];
+    const scheduled = new Set<string>([parentId]);
+    const expanded = new Set<string>();
+    const seenFacts = new Set<string>();
+    const consider = (fact: RequirementWakeChildFact, depth: number, hostId: string, hostLabel: string | null): void => {
+      if (limitExceeded) return;
+      const agentId = fact.agentId;
+      if (!agentId || expanded.has(agentId)) return; // 环/回边：祖先或已展开节点不再收集/扩张
+      const factKey = `${hostId}\u0000${agentId}`;
+      if (seenFacts.has(factKey)) return;
+      if (depth + 1 > REQUIREMENT_PROBE_MAX_DEPTH || children.length >= REQUIREMENT_PROBE_MAX_DESCENDANTS) {
+        limitExceeded = true;
+        return;
+      }
+      seenFacts.add(factKey);
+      children.push({ ...fact, hostId, hostLabel, title: fact.title ?? null });
+      if (!scheduled.has(agentId)) {
+        scheduled.add(agentId);
+        queue.push({ agentId, depth: depth + 1 });
+      }
+    };
+    while (queue.length > 0 && !limitExceeded) {
+      const current = queue.shift()!;
+      expanded.add(current.agentId);
+      if (localOk) {
+        const local = await probeLocalRequirementChildren(api, current.agentId);
+        if (!local.ok) {
+          localOk = false;
+        } else {
+          for (const child of local.children) {
+            consider(child, current.depth, "self", null);
+            if (limitExceeded) break;
+          }
+        }
+      }
+      if (limitExceeded) break;
+      for (const slot of slots) {
+        if (slot.status !== "complete" || !slot.route?.ok) continue;
+        const probed = await listRemoteChildrenWithClient(slot.route.client, current.agentId);
+        if (probed.failed) {
+          slot.status = "failed";
+          continue;
+        }
+        for (const child of probed.children) {
+          consider({ hostId: slot.serverId, hostLabel: slot.label, agentId: child.agentId, status: child.status, labels: child.labels, title: child.title ?? null }, current.depth, slot.serverId, slot.label);
+          if (limitExceeded) break;
+        }
+        if (limitExceeded) break;
+      }
+    }
+  } finally {
+    await Promise.all(slots.map(slot => slot.route?.ok ? slot.route.dispose() : undefined).filter(Boolean));
+  }
+  const remotes: RequirementWakeRemoteFact[] = slots.map(slot => ({
+    serverId: slot.serverId,
+    ...(slot.label !== null ? { label: slot.label } : {}),
+    status: slot.status,
+  }));
   return {
     children,
     observation: {
       directoryOk,
-      localComplete: local.ok,
-      ...(local.ok ? {} : { localError: "local children probe failed" }),
+      localComplete: localOk && !limitExceeded,
+      ...(localOk ? {} : { localError: "local children probe failed" }),
+      ...(limitExceeded ? { descendantLimitExceeded: true } : {}),
       remotes,
     },
   };
