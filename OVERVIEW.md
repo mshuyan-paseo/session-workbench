@@ -6,6 +6,11 @@
 
 ### Unreleased
 
+- **R120 r2 严格独立复审 F1+F2 根治（家-pc 240-F2 真实 Edge 审查；同一分支 `fix/r120-choice-description-expand`，基于 `673bb72c` 追加提交不 amend；版本保持 0.6.4）**：
+  - **F1 长无空格英文/URL/路径展开不再单行横溢**：`client/choices/choice-card.tsx` 新增 `LONG_TOKEN_TEXT_STYLE`（Web `overflowWrap:"anywhere"` + `wordBreak:"break-word"` + `minWidth:0`/`flexShrink:1`），展开态 description（row + text 快捷推荐）与 `itemDetailBlock`/背景详情正文均显式应用，收起同步移除；`A`×64、长URL、长Windows路径、中文+URL混排桌面1280与移动390/360/320真实折成多行、高度显著增长，说明/详情/中间 ScrollView `scrollWidth<=clientWidth`（实测桌面16→32/96/48/64px、320窄屏16→64/176/80/112px，scrollW=clientW）。
+  - **F2 真实字体度量 + Grapheme Cluster 校准 + 切断按钮占位反馈**：Web 端 `useLayoutEffect` 在按钮未展示的完整行测量真实可用宽度（实测桌面364/390=312/360=282/320=242）与真实字体单行 `intrinsicWidth`（canvas `measureText` 同 computed font，探针回退），判定一次后冻结；按钮出现后压缩的 onLayout 不再参与判定，消除 `😀`×18在360漏判、`😀`×16/18在320漏判、ZWJ家庭/国旗/48字小写/短URL/路径误报与振荡。React Native 非Web接 `onTextLayout` 多行信号升级；`client/choices/description-overflow.ts` 改用 `Intl.Segmenter` 字素簇（安全回退）：ZWJ/国旗/肤色/变体/keycap 单簇计宽，彩色emoji `EMOJI_WIDTH_RATIO=1.38`（16.56px@12），ASCII窄字符校准；换行仍强制展开。`tests/choices-host.jsx` Text 补齐 `forwardRef` 忠实转发 DOM ref（测试替身保真）。
+  - **验证**：新增 `tests/choices/r120-r2-overflow-calibration.test.ts`（5 node 单测）、`tests/ui-structure/r120-r2-description-overflow.structure.test.tsx`（4 结构/交互）、`tests/choices-r120-browser.mjs` 追加8条（原12+新8=20 checks真实无头 Chromium/msedge，桌面1280+移动390/360/320与浅/深色）；先红 r2 新回归 **17 failed / 0 passed**（旧16px不增高、漏判/误报）→ 实现后 **17/17 全绿、R120浏览器20/20**，全量 `npm test` 与五项静态门禁0失败。同步 REQ-50 与报告 `artifacts/work-240-SW-r120/report-240-SW-r120-r2.md`（不入 Git）。
+
 - **R120 待确认卡片选项说明小字（`item.description`）支持按需展开全文（分支 `fix/r120-choice-description-expand`，基于 v0.6.4 `79988ce`；不改版本号/锁文件/manifest/共享脱敏母版）**：
   - **统一入口**：`client/choices/choice-card.tsx` 的 `single/multi` 选项行与 `text` 快捷推荐条目统一接入说明展开；无 `item.detail` 的长说明在右侧同级独立渲染 `展开 ▸ / 收起 ▾`（`choice-description-toggle-${id}`），绝不嵌入选区/填入 `Pressable`，只切展开态、不误选不改互斥不改 note/输入草稿；展开解除 `numberOfLines` 单行完整换行展示全部小字，收起恢复单行。短说明（“仅 6 个字”）不显示多余按钮；含换行符的短说明必可展开。
   - **真实宽度判定与兜底**：新增纯函数 `client/choices/description-overflow.ts`；`description` Text 上报真实 `onLayout` 宽度优先，静态测高/无 DOM 时用确定性视觉宽度估算与保守兜底（桌面296px/移动240px），30+中文字符稳定可展开；非法/未测宽度不抖动。短说明或宽裕真实宽度下按钮自动消失。

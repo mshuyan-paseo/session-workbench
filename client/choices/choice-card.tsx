@@ -1,5 +1,5 @@
-import { useEffect, useReducer, useRef, useState } from "react";
-import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { Platform, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -24,6 +24,68 @@ const DESKTOP_OVERFLOW_GRACE = 48; // 1.5 × 32px
 const MOBILE_OVERFLOW_GRACE = 60;  // 1.5 × 40px
 const SCROLL_BOTTOM_EPSILON = 2;
 const TIMER_MAX_MS = 2_147_483_000;
+const DESCRIPTION_WEB_EPSILON_PX = 0.5;
+
+/**
+ * R120 r2（240-F2）：真实排版/渲染度量结果。
+ * - web-intrinsic：在按钮尚未展示时用完整行可用宽度 + 同字体 canvas/DOM 探针测得的单行固有宽度（intrinsicWidth）
+ *   判定一次并冻结；之后按钮占位使说明变窄的 onLayout 永不回流参与判定，消除反馈回路/振荡。
+ * - native-lines：React Native onTextLayout 报出多行布局信号时升级为需要展开。
+ */
+interface DescriptionLayoutMeasurement {
+  needsExpand: boolean;
+  source: "web-intrinsic" | "native-lines";
+  intrinsicWidth?: number;
+  availableWidth?: number;
+}
+
+function canMeasureDescriptionInDom(): boolean {
+  const g = globalThis as any;
+  return Platform.OS === "web" && typeof g.document !== "undefined" && typeof g.getComputedStyle === "function";
+}
+
+/**
+ * 纯只读真实字体度量：优先用 canvas measureText（同 computed font），不可用时用脱离文档流的同字体 nowrap 探针。
+ * 不修改可见 DOM/布局，不依赖测试替身；失败返回 null（调用方等待后续布局或使用校准后的字素兜底）。
+ */
+function measureTextIntrinsicWidth(el: any, text: string): number | null {
+  try {
+    const g = globalThis as any;
+    const doc = el?.ownerDocument ?? g.document ?? null;
+    const view = doc?.defaultView ?? g.window ?? null;
+    if (!doc || !view || typeof view.getComputedStyle !== "function") return null;
+    const cs = view.getComputedStyle(el);
+    if (!cs) return null;
+    const stylePrefix = cs.fontStyle && cs.fontStyle !== "normal" ? `${cs.fontStyle} ` : "";
+    const weightPrefix = cs.fontWeight && cs.fontWeight !== "normal" && cs.fontWeight !== "400" ? `${cs.fontWeight} ` : "";
+    const font = `${stylePrefix}${weightPrefix}${cs.fontSize || "12px"} ${cs.fontFamily || "system-ui"}`;
+    const ctx = typeof doc.createElement === "function" ? doc.createElement("canvas").getContext?.("2d") : null;
+    if (ctx) {
+      ctx.font = font;
+      const measured = ctx.measureText(text).width;
+      if (Number.isFinite(measured) && measured > 0) return measured;
+    }
+    if (typeof doc.createElement !== "function" || !doc.body) return null;
+    const probe = doc.createElement("span");
+    probe.style.cssText = "position:absolute;left:-99999px;top:-99999px;visibility:hidden;white-space:pre;pointer-events:none;";
+    probe.style.font = font;
+    probe.textContent = text;
+    doc.body.appendChild(probe);
+    const width = probe.getBoundingClientRect?.().width ?? Number.NaN;
+    probe.remove?.();
+    return Number.isFinite(width) && width > 0 ? width : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * R120 r2 F1：展开后的说明小字与详情正文显式长词断行/零横溢。
+ * Web 用 RN-Web 兼容的 CSS 逻辑属性 overflowWrap:anywhere + wordBreak:break-word；非 Web 仅保留安全 flex 约束。
+ */
+const LONG_TOKEN_TEXT_STYLE: any = Platform.OS === "web"
+  ? { overflowWrap: "anywhere", wordBreak: "break-word", minWidth: 0, flexShrink: 1 }
+  : { minWidth: 0, flexShrink: 1 };
 
 const RESOLVED_REASON_LABEL: Record<string, string> = {
   answered_in_chat: "已在聊天中回答",
@@ -136,6 +198,8 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   // R120：无 item.detail 但说明小字超单行/含换行时的独立展开态与真实排版宽度测量（按选项 id 隔离）。
   const [expandedItemDescriptions, setExpandedItemDescriptions] = useState<Record<string, boolean>>({});
   const [descriptionWidths, setDescriptionWidths] = useState<Record<string, number>>({});
+  const [descriptionMeasurements, setDescriptionMeasurements] = useState<Record<string, DescriptionLayoutMeasurement>>({});
+  const descriptionRefs = useRef<Record<string, any>>({});
   const cardScopeRef = useRef(view.cardId);
   const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
@@ -153,6 +217,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const smLineH = sm + 4;
   const btnLineH = base + 4;
   const busy = busyActionId !== null;
+  const domDescriptionMeasurement = canMeasureDescriptionInDom();
   const selected = new Set(draft.selectedIds);
   const interactiveNow = interactive && view.state === "awaiting";
   const allSelected = view.items.length > 0 && view.items.every(i => selected.has(i.id));
@@ -272,7 +337,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           backgroundColor: c.surface2,
         }}
       >
-        <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{detail}</Text>
+        <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, ...LONG_TOKEN_TEXT_STYLE }}>{detail}</Text>
       </View>
     );
   };
@@ -308,7 +373,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
 
   const backgroundBlock = hasBackgroundDetail && backgroundExpanded ? (
     <View testID="choice-background-detail" style={{ flexShrink: 0 }}>
-      <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{view.detail}</Text>
+      <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, ...LONG_TOKEN_TEXT_STYLE }}>{view.detail}</Text>
     </View>
   ) : null;
 
@@ -326,7 +391,53 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     setExpandedItemDetails({});
     setExpandedItemDescriptions({});
     setDescriptionWidths({});
+    setDescriptionMeasurements({});
   }, [view.cardId]);
+
+  // R120 r2 F2：Web 端真实字体/排版度量。必须在“尚未展示说明按钮”的完整行上取可用宽度与字体固有宽度，
+  // 判定一次后冻结；之后按钮占位导致 onLayout 变窄绝不回流影响判定（消除按钮收缩反馈回路/振荡）。
+  // 使用 layout effect 在浏览器绘制前完成，避免先显示错误兜底按钮再消失的闪烁。
+  useLayoutEffect(() => {
+    if (!domDescriptionMeasurement) return;
+    const measuredItems: Array<[string, DescriptionLayoutMeasurement]> = [];
+    for (const item of view.items) {
+      const id = item.id;
+      const description = item.description;
+      if (typeof description !== "string" || description.length === 0) continue;
+      if (typeof item.detail === "string" && item.detail.trim().length > 0) continue;
+      if (descriptionMeasurements[id]) continue;
+      const el = descriptionRefs.current[id];
+      if (!el || typeof el.getBoundingClientRect !== "function") continue;
+      const availableWidth = el.getBoundingClientRect().width;
+      if (!(availableWidth > 0)) continue;
+      if (/[\r\n]/.test(description)) {
+        measuredItems.push([id, { needsExpand: true, source: "web-intrinsic", availableWidth }]);
+        continue;
+      }
+      const intrinsicWidth = measureTextIntrinsicWidth(el, description);
+      const needsExpand = intrinsicWidth === null
+        ? descriptionNeedsExpand(description, { compact, fontSize: sm, measuredWidth: availableWidth })
+        : intrinsicWidth > availableWidth + DESCRIPTION_WEB_EPSILON_PX;
+      measuredItems.push([id, {
+        needsExpand,
+        source: "web-intrinsic",
+        ...(intrinsicWidth === null ? {} : { intrinsicWidth }),
+        availableWidth,
+      }]);
+    }
+    if (measuredItems.length === 0) return;
+    setDescriptionMeasurements(prev => {
+      const next = { ...prev };
+      let changed = false;
+      for (const [id, measurement] of measuredItems) {
+        if (!(id in next)) {
+          next[id] = measurement;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  });
 
   // 基于真实测量内容高度与滚动位置判定是否滚动及下沿提示（不按条数估算）。
   const baseMaxHeight = compact ? MOBILE_LIST_MAX_HEIGHT : DESKTOP_LIST_MAX_HEIGHT;
@@ -400,10 +511,30 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     setWrappedIds(prev => (Boolean(prev[id]) === isWrapped ? prev : { ...prev, [id]: isWrapped }));
   }
 
-  /** R120：记录说明 Text 的真实可用排版宽度（onLayout 上报）；非正/非法值忽略并继续用确定性兜底。 */
+  /**
+   * R120：记录说明 Text 的可用排版宽度（非 Web/静态结构的 onLayout 兜底路径）。
+   * R120 r2：Web 端已有真实字体 intrinsicWidth + 无按钮完整行宽度度量，忽略按钮出现后压缩的 onLayout 宽度，避免反馈回路。
+   */
   function markDescriptionWidth(id: string, width: number) {
+    if (domDescriptionMeasurement) return;
     if (!(width > 0)) return;
     setDescriptionWidths(prev => (typeof prev[id] === "number" && Math.abs(prev[id]! - width) < 0.5 ? prev : { ...prev, [id]: width }));
+  }
+
+  /** R120 r2：React Native 非 Web 端 onTextLayout 多行信号升级为需要展开；单行信号可能因折叠截断只报1行，不据此误清除。 */
+  function markDescriptionNativeLines(id: string, event: any) {
+    if (domDescriptionMeasurement) return;
+    const lines = event?.nativeEvent?.lines;
+    if (!Array.isArray(lines) || lines.length <= 1) return;
+    setDescriptionMeasurements(prev => (prev[id]?.needsExpand === true ? prev : { ...prev, [id]: { needsExpand: true, source: "native-lines" } }));
+  }
+
+  /** R120 r2：统一判定某个无 detail 的说明是否需要独立展开入口。 */
+  function descriptionNeedsToggleFor(description: string, id: string): boolean {
+    const measured = descriptionMeasurements[id];
+    if (domDescriptionMeasurement) return measured?.needsExpand === true;
+    if (measured?.needsExpand === true) return true;
+    return descriptionNeedsExpand(description, { compact, fontSize: sm, measuredWidth: descriptionWidths[id] });
   }
 
   function scrollDownOnePage() {
@@ -420,7 +551,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     // 才提供独立「展开 ▸/收起 ▾」入口，短说明不出现多余按钮。
     const hasDescription = typeof description === "string" && description.length > 0;
     const needsDescriptionToggle = hasDescription && !hasItemDetail
-      && descriptionNeedsExpand(description, { compact, fontSize: sm, measuredWidth: descriptionWidths[id] });
+      && descriptionNeedsToggleFor(description, id);
     const descriptionExpanded = hasItemDetail ? isItemDetailOpen(id) : (needsDescriptionToggle && isItemDescriptionOpen(id));
     const checked = selected.has(id);
     const isMultiLine = Boolean(description) || Boolean(wrappedIds[id]);
@@ -511,10 +642,12 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               </View>
               {hasDescription ? (
                 <Text
+                  ref={(node: any) => { if (node) descriptionRefs.current[id] = node; else delete descriptionRefs.current[id]; }}
                   testID={`choice-description-${id}`}
                   numberOfLines={descriptionExpanded ? undefined : 1}
                   onLayout={e => markDescriptionWidth(id, e.nativeEvent.layout.width)}
-                  style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}
+                  onTextLayout={domDescriptionMeasurement ? undefined : e => markDescriptionNativeLines(id, e)}
+                  style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, ...(descriptionExpanded ? LONG_TOKEN_TEXT_STYLE : null) }}
                 >
                   {description}
                 </Text>
@@ -611,7 +744,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           const hasItemDetail = typeof item.detail === "string" && item.detail.trim().length > 0;
           const hasDescription = typeof item.description === "string" && item.description.length > 0;
           const needsDescriptionToggle = hasDescription && !hasItemDetail
-            && descriptionNeedsExpand(item.description, { compact, fontSize: sm, measuredWidth: descriptionWidths[item.id] });
+            && descriptionNeedsToggleFor(item.description!, item.id);
           const descriptionExpanded = hasItemDetail ? isItemDetailOpen(item.id) : (needsDescriptionToggle && isItemDescriptionOpen(item.id));
           return (
             <View key={item.id} style={{ flexShrink: 0 }}>
@@ -643,10 +776,12 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   </View>
                   {hasDescription ? (
                     <Text
+                      ref={(node: any) => { if (node) descriptionRefs.current[item.id] = node; else delete descriptionRefs.current[item.id]; }}
                       testID={`choice-description-${item.id}`}
                       numberOfLines={descriptionExpanded ? undefined : 1}
                       onLayout={e => markDescriptionWidth(item.id, e.nativeEvent.layout.width)}
-                      style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}
+                      onTextLayout={domDescriptionMeasurement ? undefined : e => markDescriptionNativeLines(item.id, e)}
+                      style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, ...(descriptionExpanded ? LONG_TOKEN_TEXT_STYLE : null) }}
                     >
                       {item.description}
                     </Text>

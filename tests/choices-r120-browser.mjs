@@ -749,6 +749,325 @@ try {
       });
   }
 
+  // ======================= R120 r2（240-F2 独立审查）F1 长词断行 + F2 真实宽度/字素簇校准 =======================
+  const R2_A64 = 'A'.repeat(64);
+  const R2_URL = 'https://example.com/' + 'very-long-path-segment/'.repeat(8) + 'resource?query=' + 'x'.repeat(40);
+  const R2_PATH = 'C:\\Users\\Administrator\\AppData\\Local\\SessionWorkbench\\resources\\very-long-directory-name\\another-long-folder\\file-without-breaks.txt';
+  const R2_MIXED = '请打开下面这个链接核对发布记录与回滚步骤：https://example.com/release/2026/12/25/very-long-path-without-any-spaces?token=abcdefghijklmnopqrstuvwxyz0123456789';
+  const R2_DETAIL = 'https://example.com/' + 'detail-segment-without-spaces/'.repeat(12) + 'C:\\Users\\Administrator\\AppData\\Local\\very-long-detail-file-name.txt';
+  const R2_F1_TOKENS = [['ascii', R2_A64], ['url', R2_URL], ['path', R2_PATH], ['mixed', R2_MIXED]];
+  const R2_FAMILY = '👨‍👩‍👧‍👦';
+  const R2_FLAG = '🇨🇳';
+  const R2_SMILE = '😀';
+  const R2_LOWER48 = 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv';
+  const R2_SHORT_URL = 'https://example.com/docs/r120';
+  const R2_SHORT_PATH = 'C:\\Users\\Dev\\Documents\\r120\\notes.txt';
+  function r2Multi(title, items, over = {}) {
+    return {
+      title, hint: 'R120 r2 真实字体宽度与长词断行', allowNote: false, items,
+      actions: [
+        { id: 'confirm', label: '确认方案', kind: 'primary', submitsSelections: true },
+        { id: 'hold', label: '暂不决定', kind: 'secondary', submitsSelections: false },
+      ],
+      ...over,
+    };
+  }
+  function r2Text(title, items) {
+    return { title, hint: '快捷推荐真实宽度与长词断行', mode: 'text', items, actions: [{ id: 'submit', label: '提交回答', kind: 'primary', submitsSelections: true }] };
+  }
+  async function withFreshR2Page(viewport, compact, fn) {
+    const cctx = await browser.newContext(compact ? { viewport, isMobile: true, hasTouch: true } : { viewport });
+    const p = await cctx.newPage();
+    p.on('pageerror', e => errors.push(e.stack ?? e.message));
+    p.setDefaultTimeout(8000);
+    try {
+      await p.goto(url);
+      await p.evaluate(({ compact }) => window.fixture.setLayout({ compact, platform: compact ? 'ios' : 'web' }), { compact });
+      await p.evaluate(() => window.fixture.setTheme('light'));
+      return await fn(p);
+    } finally {
+      await cctx.close();
+    }
+  }
+  async function openR2Card(p, defs, cardId = 'c-1') {
+    await seed(p, defs);
+    await pill(p).click();
+    const card = pendingCard(p, cardId);
+    await card.waitFor({ state: 'visible' });
+    return card;
+  }
+  async function r2DetailMetrics(card, id) {
+    const text = itemDetail(card, id).locator('span').first();
+    return text.evaluate(el => {
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return {
+        text: el.textContent, h: r.height, w: r.width, clientH: el.clientHeight, scrollH: el.scrollHeight,
+        clientW: el.clientWidth, scrollW: el.scrollWidth, overflowWrap: cs.overflowWrap, wordBreak: cs.wordBreak,
+        whiteSpace: cs.whiteSpace, minWidth: cs.minWidth,
+      };
+    });
+  }
+  async function assertR2DetailWrapped(card, id, expected, label) {
+    const m = await r2DetailMetrics(card, id);
+    assert.equal(m.text, expected, `${label}: detail 全文完整`);
+    assert.equal(m.overflowWrap, 'anywhere', `${label}: detail overflowWrap:anywhere`);
+    assert.equal(m.wordBreak, 'break-word', `${label}: detail wordBreak:break-word`);
+    assert.equal(m.whiteSpace, 'pre-wrap', `${label}: detail 保留换行`);
+    assert.equal(m.minWidth, '0px', `${label}: detail minWidth:0`);
+    assert.ok(m.h > 24, `${label}: 长 URL/路径 detail 必须真实折成多行高度显著大于单行，实际 ${m.h}`);
+    assert.ok(m.scrollW <= m.clientW + 1, `${label}: detail 文本不得横向溢出 scrollW=${m.scrollW} clientW=${m.clientW}`);
+    assert.ok(m.scrollH <= m.clientH + 1, `${label}: detail 文本不得纵向裁切 scrollH=${m.scrollH} clientH=${m.clientH}`);
+    const block = await itemDetail(card, id).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+    assert.ok(block.sw <= block.cw + 1, `${label}: itemDetailBlock 不得横向溢出 ${JSON.stringify(block)}`);
+  }
+
+  await check('R120 r2 F1 桌面1280: A×64/长URL/长Windows路径/中文+URL混排无空格说明展开后真实折成多行、高度显著增加、说明与中间ScrollView零横溢', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const items = R2_F1_TOKENS.map(([id, text], index) => ({ id: `f1-${id}`, label: `长词说明 ${id}`, description: text, ...(index === 0 ? { defaultChecked: true } : {}) }));
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r2 F1 桌面长词断行', items) }]);
+      for (const [id, text] of R2_F1_TOKENS) {
+        const elementId = `f1-${id}`;
+        const toggle = descToggle(card, elementId);
+        await toggle.waitFor({ state: 'visible' });
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        const before = await descMetrics(card, elementId);
+        assert.equal(before.text, text);
+        assertCollapsed(before, `桌面 F1 ${id} 折叠`);
+        await toggle.click();
+        await p.waitForTimeout(140);
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+        const expanded = await descMetrics(card, elementId);
+        assertExpandedFull(expanded, text, before.h, `桌面 F1 ${id} 展开`);
+        const css = await descEl(card, elementId).evaluate(el => ({ overflowWrap: getComputedStyle(el).overflowWrap, wordBreak: getComputedStyle(el).wordBreak, minWidth: getComputedStyle(el).minWidth }));
+        assert.equal(css.overflowWrap, 'anywhere', `桌面 F1 ${id} 展开必须 overflowWrap:anywhere`);
+        assert.equal(css.wordBreak, 'break-word', `桌面 F1 ${id} 展开必须 wordBreak:break-word`);
+        assert.equal(css.minWidth, '0px', `桌面 F1 ${id} minWidth:0`);
+        const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+        assert.ok(inner.sw <= inner.cw + 1, `桌面 F1 ${id} 中间 ScrollView 不得横向溢出 ${JSON.stringify(inner)}`);
+        await assertNoHorizontalOverflow(p, card);
+        evidence.r2 ??= {};
+        evidence.r2[`desktop-f1-${id}`] = { collapsedH: before.h, expandedH: expanded.h, scrollW: expanded.scrollW, clientW: expanded.clientW };
+        await toggle.click();
+        await p.waitForTimeout(100);
+        assertCollapsed(await descMetrics(card, elementId), `桌面 F1 ${id} 收起恢复单行`);
+      }
+      assert.equal(await checkboxIn(card, '长词说明 ascii').getAttribute('aria-checked'), 'true', '展开/收起长词说明不得改变已勾选状态');
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r2 F1 桌面1280 带detail: A×64说明与itemDetailBlock长URL/Windows路径详情展开均真实折行、零横溢且不重叠', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r2 F1 桌面详情断行', [{ id: 'd1', label: '带详情长词选项', description: R2_A64, detail: R2_DETAIL }]) }]);
+      assert.equal(await detailToggle(card, 'd1').count(), 1);
+      assert.equal(await descToggle(card, 'd1').count(), 0);
+      const before = await descMetrics(card, 'd1');
+      assertCollapsed(before, '桌面详情说明折叠');
+      assert.equal(await itemDetail(card, 'd1').count(), 0);
+      await detailToggle(card, 'd1').click();
+      await itemDetail(card, 'd1').waitFor({ state: 'visible' });
+      await p.waitForTimeout(140);
+      const descExpanded = await descMetrics(card, 'd1');
+      assertExpandedFull(descExpanded, R2_A64, before.h, '桌面带详情 A×64 说明同步折行');
+      assert.equal(descExpanded.scrollW <= descExpanded.clientW + 1, true);
+      assert.equal(await descEl(card, 'd1').evaluate(el => getComputedStyle(el).overflowWrap), 'anywhere');
+      await assertR2DetailWrapped(card, 'd1', R2_DETAIL, '桌面 itemDetailBlock 长URL/路径');
+      const descBox = await descEl(card, 'd1').boundingBox();
+      const detailBox = await itemDetail(card, 'd1').boundingBox();
+      assert.ok(descBox.y + descBox.height <= detailBox.y + 0.5, '展开说明与详情块不得重叠');
+      const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+      assert.ok(inner.sw <= inner.cw + 1, `桌面详情中间 ScrollView 不得横向溢出 ${JSON.stringify(inner)}`);
+      await assertNoHorizontalOverflow(p, card);
+      evidence.r2 ??= {};
+      evidence.r2['desktop-detail'] = { descCollapsedH: before.h, descExpandedH: descExpanded.h, descScrollW: descExpanded.scrollW, descClientW: descExpanded.clientW };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r2 F1 移动390/360/320: A×64/长URL/长Windows路径/中文+URL混排及带detail长词展开后真实多行、高度增加、说明/详情/中间ScrollView零横溢', async () => {
+    for (const width of [390, 360, 320]) {
+      await withFreshR2Page({ width, height: 844 }, true, async p => {
+        const items = R2_F1_TOKENS.map(([id, text], index) => ({ id: `f1-${id}`, label: `长词说明 ${id}`, description: text, ...(index === 0 ? { defaultChecked: true } : {}) }));
+        items.push({ id: 'f1-detail', label: '带详情长词说明', description: R2_PATH, detail: R2_DETAIL });
+        const card = await openR2Card(p, [{ input: r2Multi(`R120 r2 F1 移动${width}长词断行`, items) }]);
+        for (const [id, text] of [...R2_F1_TOKENS, ['detail', R2_PATH]]) {
+          const elementId = `f1-${id}`;
+          const toggle = id === 'detail' ? detailToggle(card, elementId) : descToggle(card, elementId);
+          await toggle.waitFor({ state: 'visible' });
+          const before = await descMetrics(card, elementId);
+          assert.equal(before.text, text);
+          assertCollapsed(before, `移动${width} F1 ${id} 折叠`);
+          await toggle.tap();
+          await p.waitForTimeout(160);
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+          const expanded = await descMetrics(card, elementId);
+          assertExpandedFull(expanded, text, before.h, `移动${width} F1 ${id} 展开`);
+          assert.equal(await descEl(card, elementId).evaluate(el => getComputedStyle(el).overflowWrap), 'anywhere');
+          if (id === 'detail') {
+            await itemDetail(card, elementId).waitFor({ state: 'visible' });
+            await assertR2DetailWrapped(card, elementId, R2_DETAIL, `移动${width} itemDetailBlock`);
+          }
+          const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+          assert.ok(inner.sw <= inner.cw + 1, `移动${width} F1 ${id} 中间 ScrollView 不得横向溢出 ${JSON.stringify(inner)}`);
+          await assertNoHorizontalOverflow(p, card);
+          evidence.r2 ??= {};
+          evidence.r2[`mobile${width}-f1-${id}`] = { collapsedH: before.h, expandedH: expanded.h, scrollW: expanded.scrollW, clientW: expanded.clientW };
+        }
+        assert.equal(await checkboxIn(card, '长词说明 ascii').getAttribute('aria-checked'), 'true', `移动${width}: 展开长词不改勾选`);
+        await closePanel(p);
+      });
+    }
+  });
+
+  await check('R120 r2 F2 移动360漏判修复: 😀×18真实截断必须出现按钮且展开全文不横溢；😀×16放得下无按钮；按钮出现后不因占位反馈消失/振荡', async () => {
+    await withFreshR2Page({ width: 360, height: 844 }, true, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r2 F2 360彩色emoji', [
+        { id: 'e18', label: '18个彩色笑脸', description: R2_SMILE.repeat(18) },
+        { id: 'e16', label: '16个彩色笑脸', description: R2_SMILE.repeat(16) },
+      ]) }]);
+      await p.waitForTimeout(320);
+      const t18 = descToggle(card, 'e18');
+      assert.equal(await t18.count(), 1, '360窄屏 😀×18 真实已截断必须显示展开按钮');
+      assert.equal(await t18.isVisible(), true);
+      assert.equal(await descToggle(card, 'e16').count(), 0, '360窄屏 😀×16 真实约265px<可用282px，不得误出按钮');
+      const before = await descMetrics(card, 'e18');
+      assert.equal(before.text, R2_SMILE.repeat(18));
+      assertCollapsed(before, '360 😀×18 折叠');
+      assert.ok(await descEl(card, 'e16').evaluate(el => el.scrollWidth <= el.clientWidth + 1), '😀×16 未出按钮时整行完整无横向裁切');
+      await t18.tap();
+      await p.waitForTimeout(220);
+      assert.equal(await t18.getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'e18');
+      assertExpandedFull(expanded, R2_SMILE.repeat(18), before.h, '360 😀×18 展开');
+      const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+      assert.ok(inner.sw <= inner.cw + 1, `360 😀×18 展开中间滚动区零横溢 ${JSON.stringify(inner)}`);
+      await assertNoHorizontalOverflow(p, card);
+      // 反馈回路：按钮占位后即使等多次重排，仍稳定保持按钮与展开态，不消失不折叠。
+      await p.waitForTimeout(520);
+      assert.equal(await t18.count(), 1, '按钮出现后不得因自身占位压缩宽度而被 onLayout 反馈误撤');
+      assert.equal(await t18.getAttribute('aria-expanded'), 'true');
+      assert.ok((await descMetrics(card, 'e18')).h > before.h + 8);
+      assert.equal(await descToggle(card, 'e16').count(), 0, '😀×16 始终不出现多余按钮');
+      await t18.tap();
+      await p.waitForTimeout(220);
+      assert.equal(await t18.getAttribute('aria-expanded'), 'false');
+      assertCollapsed(await descMetrics(card, 'e18'), '360 😀×18 收起');
+      await p.waitForTimeout(320);
+      assert.equal(await t18.count(), 1, '收起后仍保持可展开入口，不振荡');
+      evidence.r2 ??= {};
+      evidence.r2['mobile360-emoji18'] = { collapsedH: before.h, expandedH: expanded.h, buttonStableMs: 520 };
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r2 F2 移动320漏判修复: 😀×16与😀×18均真实截断出现按钮，展开后完整多行、零横溢且按钮稳定', async () => {
+    await withFreshR2Page({ width: 320, height: 844 }, true, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r2 F2 320彩色emoji', [
+        { id: 'e16', label: '16个彩色笑脸', description: R2_SMILE.repeat(16) },
+        { id: 'e18', label: '18个彩色笑脸', description: R2_SMILE.repeat(18) },
+      ]) }]);
+      await p.waitForTimeout(320);
+      for (const [id, text] of [['e16', R2_SMILE.repeat(16)], ['e18', R2_SMILE.repeat(18)]]) {
+        const toggle = descToggle(card, id);
+        assert.equal(await toggle.count(), 1, `320窄屏 😀×${id.slice(1)} 真实截断必须显示展开按钮`);
+        const before = await descMetrics(card, id);
+        assert.equal(before.text, text);
+        assertCollapsed(before, `320 😀×${id.slice(1)} 折叠`);
+        await toggle.tap();
+        await p.waitForTimeout(220);
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+        const expanded = await descMetrics(card, id);
+        assertExpandedFull(expanded, text, before.h, `320 😀×${id.slice(1)} 展开`);
+        const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+        assert.ok(inner.sw <= inner.cw + 1, `320 😀×${id.slice(1)} 中间滚动区零横溢 ${JSON.stringify(inner)}`);
+        await assertNoHorizontalOverflow(p, card);
+        await p.waitForTimeout(360);
+        assert.equal(await toggle.count(), 1, `320 😀×${id.slice(1)} 展开后按钮持续稳定`);
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+        evidence.r2 ??= {};
+        evidence.r2[`mobile320-emoji${id.slice(1)}`] = { collapsedH: before.h, expandedH: expanded.h, scrollW: expanded.scrollW, clientW: expanded.clientW };
+      }
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r2 F2 防误报: 桌面1280/移动390/360/320 下 ZWJ 家庭序列×10 与国旗×12 真实放得下，绝不出现多余展开按钮（行模式）', async () => {
+    for (const [width, height, compact] of [[1280, 900, false], [390, 844, true], [360, 844, true], [320, 844, true]]) {
+      await withFreshR2Page({ width, height }, compact, async p => {
+        const family10 = R2_FAMILY.repeat(10);
+        const flag12 = R2_FLAG.repeat(12);
+        const card = await openR2Card(p, [{ input: r2Multi(`R120 r2 F2 ${width}防误报家庭国旗`, [
+          { id: 'family', label: '家庭序列十个', description: family10 },
+          { id: 'flag', label: '国旗十二面', description: flag12 },
+        ]) }]);
+        await p.waitForTimeout(340);
+        assert.equal(await descToggle(card, 'family').count(), 0, `${width}: ZWJ 家庭序列×10 不得误报按钮`);
+        assert.equal(await descToggle(card, 'flag').count(), 0, `${width}: 国旗×12 不得误报按钮`);
+        const fm = await descMetrics(card, 'family');
+        const fg = await descMetrics(card, 'flag');
+        assert.equal(fm.text, family10);
+        assert.equal(fg.text, flag12);
+        assert.ok(fm.h <= 22 && fg.h <= 22, `${width}: family/flag 说明保持一行`);
+        assert.ok(fm.scrollW <= fm.clientW + 1, `${width}: family序列实际可完整显示不横溢 ${fm.scrollW}/${fm.clientW}`);
+        assert.ok(fg.scrollW <= fg.clientW + 1, `${width}: 国旗实际可完整显示不横溢 ${fg.scrollW}/${fg.clientW}`);
+        evidence.r2 ??= {};
+        evidence.r2[`no-false-${width}`] = { familyWidth: fm.w, flagWidth: fg.w, toggles: 0 };
+        await closePanel(p);
+      });
+    }
+  });
+
+  await check('R120 r2 F2 文字问答入口: 移动360 快捷推荐家庭序列/国旗不误报；😀×18真实截断显示按钮并可展开全文，输入草稿保持不变', async () => {
+    await withFreshR2Page({ width: 360, height: 844 }, true, async p => {
+      const card = await openR2Card(p, [{ input: r2Text('R120 r2 F2 快捷推荐真实宽度', [
+        { id: 'q-family', label: '家庭推荐', description: R2_FAMILY.repeat(8) },
+        { id: 'q-flag', label: '国旗推荐', description: R2_FLAG.repeat(12) },
+        { id: 'q-emoji18', label: '笑脸推荐', description: R2_SMILE.repeat(18) },
+      ]) }]);
+      await p.waitForTimeout(340);
+      assert.equal(await descToggle(card, 'q-family').count(), 0, '快捷推荐 ZWJ 家庭序列不得误报多余按钮');
+      assert.equal(await descToggle(card, 'q-flag').count(), 0, '快捷推荐国旗不得误报多余按钮');
+      const toggle = descToggle(card, 'q-emoji18');
+      assert.equal(await toggle.count(), 1, '快捷推荐 😀×18 在360真实截断必须显示展开按钮');
+      const input = card.getByRole('textbox', { name: '回答内容', exact: true });
+      await input.fill('快捷推荐展开不得覆盖此草稿');
+      const before = await descMetrics(card, 'q-emoji18');
+      assertCollapsed(before, '360快捷推荐😀×18折叠');
+      await toggle.tap();
+      await p.waitForTimeout(220);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const expanded = await descMetrics(card, 'q-emoji18');
+      assertExpandedFull(expanded, R2_SMILE.repeat(18), before.h, '360快捷推荐😀×18展开');
+      assert.equal(await input.inputValue(), '快捷推荐展开不得覆盖此草稿', '快捷推荐说明展开不覆盖输入草稿');
+      const inner = await innerScroll(card).evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+      assert.ok(inner.sw <= inner.cw + 1, `快捷推荐展开中间滚动区零横溢 ${JSON.stringify(inner)}`);
+      await assertNoHorizontalOverflow(p, card);
+      await closePanel(p);
+    });
+  });
+
+  await check('R120 r2 F2 桌面短 ASCII 边界: 48字小写串/短URL/短Windows路径真实完全放得下，不出现误报按钮也不横向裁切', async () => {
+    await withFreshR2Page({ width: 1280, height: 900 }, false, async p => {
+      const card = await openR2Card(p, [{ input: r2Multi('R120 r2 F2 桌面短ASCII边界', [
+        { id: 'lower48', label: '四十八字符小写', description: R2_LOWER48 },
+        { id: 'url', label: '短链接', description: R2_SHORT_URL },
+        { id: 'path', label: '短Windows路径', description: R2_SHORT_PATH },
+      ]) }]);
+      await p.waitForTimeout(360);
+      for (const [id, text] of [['lower48', R2_LOWER48], ['url', R2_SHORT_URL], ['path', R2_SHORT_PATH]]) {
+        assert.equal(await descToggle(card, id).count(), 0, `桌面短ASCII「${id}」真实放得下不得误报按钮`);
+        const m = await descMetrics(card, id);
+        assert.equal(m.text, text);
+        assertCollapsed(m, `桌面短ASCII ${id}`);
+        assert.ok(m.scrollW <= m.clientW + 1, `桌面短ASCII ${id} 完整显示不横向裁切 scrollW=${m.scrollW} clientW=${m.clientW}`);
+        evidence.r2 ??= {};
+        evidence.r2[`ascii-${id}`] = { width: m.w, scrollW: m.scrollW, clientW: m.clientW, toggles: 0 };
+      }
+      await closePanel(p);
+    });
+  });
+
   if (errors.length) {
     failures.push({ name: 'pageerror', message: sanitizeError(errors.join('\n')) });
     console.error('PAGE ERRORS:\n' + errors.join('\n'));

@@ -44,14 +44,15 @@ export const View = forwardRef(function View({ children, style, onLayout, ...res
   useLayoutCallback(innerRef, onLayout);
   return <div ref={innerRef} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID, onLayout }) => {
+export const Text = forwardRef(function Text({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID, onLayout }, forwardedRef) {
   const ref = useRef(null);
+  useImperativeHandle(forwardedRef, () => ref.current);
   useLayoutCallback(ref, onLayout);
   const clampStyle = typeof numberOfLines === 'number' && numberOfLines > 0
     ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden' }
     : {};
   return <span ref={ref} data-testid={testID} style={{ whiteSpace: 'pre-wrap', ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
-};
+});
 export const Pressable = ({
   children, style, onPress, disabled, testID, onLayout,
   accessibilityLabel, accessibilityRole, accessibilityState, accessibilityHint,
