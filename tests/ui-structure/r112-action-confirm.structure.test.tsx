@@ -8,7 +8,7 @@ import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
 import { choicesRpc } from "../../shared/choices";
 
 /**
- * R112 r2 / O1：极简行动确认卡（single + 仅 1 项 + defaultChecked:true）UI 结构回归。
+ * R112 r2 / O1（r3 参数化桌面 + 移动端）：极简行动确认卡（single + 仅 1 项 + defaultChecked:true）UI 结构回归。
  * 真实生产组件 ChoiceCardSurface + 真实 draft-store 默认草稿 + 真实点击流：
  *  - 首屏即预选唯一默认项（radio checked/selected=true），不需要用户先勾选；
  *  - 主确认按钮直接可点（disabled=false、opacity=1），零前置点击；
@@ -25,13 +25,15 @@ const theme = {
   fontSize: { base: 14, sm: 12 },
 } as any;
 const wide = { compact: false, platform: "web" } as any;
+const compact = { compact: true, platform: "ios" } as any;
 
 beforeEach(() => {
   resetHarness();
   clearChoiceDraftsForAgent("h", "agent-a");
 });
 
-test("R112 结构 O1: single + defaultChecked:true 行动确认卡首屏预选、确认按钮直接可点、无需勾选单点提交 selectedIds:['done']", async () => {
+for (const [variant, layout] of [["桌面 compact:false", wide], ["移动端 compact:true", compact]] as const) {
+test(`R112 结构 O1（${variant}）: single + defaultChecked:true 行动确认卡首屏预选、确认按钮直接可点、无需勾选单点提交 selectedIds:['done']`, async () => {
   const now = Date.now();
   const view = {
     cardId: "r112-action-confirm",
@@ -64,7 +66,7 @@ test("R112 结构 O1: single + defaultChecked:true 行动确认卡首屏预选�
   };
 
   const renderer = await renderStructure(h(ChoiceCardSurface, {
-    agentId: "agent-a", hostId: "h", view, interactive: true, testID: "r112-action-confirm-card", theme, layout: wide,
+    agentId: "agent-a", hostId: "h", view, interactive: true, testID: "r112-action-confirm-card", theme, layout,
   }));
   try {
     const pressables = (role?: string) => renderer.root.findAll((n: any) => n.type === "Pressable" && (role === undefined || n.props.accessibilityRole === role));
@@ -114,3 +116,4 @@ test("R112 结构 O1: single + defaultChecked:true 行动确认卡首屏预选�
     await unmountStructure(renderer);
   }
 });
+}

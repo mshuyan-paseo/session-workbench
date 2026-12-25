@@ -899,6 +899,13 @@ export class RequirementService {
                 newlyWaitingEntries.push({ id: target.id, label: `第 ${index + 1} 条`, entry });
               }
             }
+            // R112 r3 / N1：拆回可按需显式传 status，不能借提前 return 绕过 R92.1 开工顺序硬约束。
+            // 显式传 in_progress，或恢复结果由非 in_progress 进入 in_progress，一律记入本次开工；
+            // 原 mergedFromStatus 本就是 in_progress 的无参拆回仅恢复原状态，不计为本次新开工、不误伤。
+            if (finalStatus === "in_progress" && (entry.status === "in_progress" || restored !== "in_progress")) {
+              markedInProgressIds.add(target.id);
+              newlyMarkedInProgressIds.add(target.id);
+            }
             target.revision += 1;
             target.updatedAt = now;
             updatedIds.push(target.id);
