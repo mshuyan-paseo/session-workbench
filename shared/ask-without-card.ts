@@ -2,13 +2,14 @@ import { z } from "zod";
 import { CHOICES_METADATA_KEY, choicesDocSchema } from "./choices.ts";
 
 /**
- * R125 r2：提问未发卡守卫的纯判定核心（零 I/O、零定时器、零随机数、零时钟依赖）。
+ * R125 r4 方案 A 定稿：提问未发卡守卫的纯判定核心（零 I/O、零定时器、零随机数、零时钟依赖）。
  *
- * 设计（主控 r2 定稿）：程序做高精度粗筛 + 主控（AI）做最终判断。
- *  - 精度优先，宁可漏报（漏报仍有提示词硬规则兜底），不要误报（误报给用户多一轮噪音）；
- *  - 只判定主控当前、直接面向用户的话：先剥离代码块/缩进块/引用块/成对引号内容/转述句；
- *  - 按句子/子句判定，不整篇子串匹配；排除过去完成时、否定范围、“只是需要你了解/供参考”告知句；
- *  - 提醒是自检：“如果你刚才向用户提出了…请改用问答卡发出；若没有，忽略本提醒即可。”模糊情况由 AI 判断。
+ * 设计（用户卡片 c-8 拍板方案 A）：精简核心规则 + 自检提醒，优先不漏真实请求，容忍极少数复杂自然汇报
+ * 触发一次无害自检（“若没有，忽略本提醒即可”，且设置开关可随时关闭）。
+ *  - 只保留低误杀确定性预处理：代码/缩进/行内代码/引用块/成对引号，明确空事项声明，客观载体/第三方报告句；
+ *  - 历史自动完成只作用于当前最小子句内的定语结构；纯第一人称自述只跳过当前最小子句，绝不整句连坐；
+ *  - 不做跨子句/跨句的“后文已闭环/自答”或整句历史词一刀切，同句其他子句的当前请求/拍板照常命中；
+ *  - 提醒是自检：“如果你刚才向用户提出了…请改用问答卡发出；若没有，忽略本提醒即可。”由主控 AI 最终判断。
  *
  * 规则唯一集中表：ASK_WITHOUT_CARD_RULES（每条带正例/负例注释与示例字段，便于扩充）。
  * 服务端适配层（server/ask-without-card-guard.ts）只负责读取宿主事实与短超时/并发控制；
@@ -285,8 +286,8 @@ const SENTENCE_SPLIT = /(?<=[。！？!?；;\n])/u;
 const CLAUSE_SPLIT = /[，,：:；;。！？!?、]/u;
 
 // ---------------------------------------------------------------------------
-// r3 子句语用过滤：空事项、历史/自动完成定语、客观载体/第三人称、第一人称自述、句间闭环
-// 规则只负责“像请求/问句”；下面这层负责把日常汇报里同形但语用非请求的句式剥掉。
+// r4 方案 A 精简过滤：空事项、单子句历史/自动完成定语、客观载体/第三人称、单子句纯第一人称自述。
+// 规则只负责“像请求/问句”；这层只剔除低误杀、明确不面向用户的同形报告，不追求纯正则对抗任意自然汇报。
 // ---------------------------------------------------------------------------
 
 /** 客观载体 + 冒号引述：冒号后的内容是界面/日志/接口等在“说”，不是主控当前直接请求。 */
@@ -296,31 +297,28 @@ const OBJECTIVE_CARRIER_COLON = /(?:用户|你刚才|对方团队|对方|客户|
 const THIRD_PARTY_REPORT_CUE = /^(?:(?:刚才|刚刚|今天|昨天|上午|下午|另外|此外|补充一下|顺带一提)[，,]?\s*)?(?:客户|同事|对方团队|对方|用户|子会话|上游|下游|产品(?:同学|团队|部门)?|测试(?:报告|同学|团队|人员|用例)?|接口|系统|邮件|工单|消息|评审|审查|日志|文档|说明|示例|模板|截图|旧版|新版|弹窗|对话框|提示框|界面|页面)[^。！？!\n]{0,16}?(?:回信|回复|来信|留言|邮件|反馈|提问|问|说|提到|要求|提示|显示|返回|报|通知|写明|写着|标注|说明)/u;
 
 /** 类1：空事项/零待办声明（后置空值）——只剥声明本身，保留同句可能的其他直接请求。 */
-const EMPTY_DECLARATION = /(?:需要你|待你|请你|由你)[^。！？!\n：:]{0,20}?(?:事项|问题|内容|清单|条目)?\s*[：:]\s*(?:无|暂无|没有|0\s*项?|空)(?=$|[。；;，,\s])/u;
+const EMPTY_DECLARATION = /(?:需要你|待你|请你|由你)[^。！？!\n：:]{0,20}?(?:事项|问题|内容|清单|条目)?\s*[：:]\s*(?:暂时没有|暂时为空|还没有新增|还没有|没有新增|暂无新增|无新增|暂无|没有|无|0\s*项?|空)(?=$|[。；;，,\s])/u;
 
-/** 类2：历史/过去/自动完成/已解决谓语（仅在定语名词短语语境作为非请求证据）。 */
+/** 单子句历史/过去/自动完成/已解决谓语：只在当前子句的定语名词短语语境作为非请求证据，绝不测整句/邻句。 */
 const RESOLVED_HISTORICAL_CONTEXT = /(?:原先|原本|起初|本来|此前|先前|曾经|刚才|刚刚|上午|昨天|之前|现已|其实|后来|早已|早就|已经|已(?:自动|全部|完成|解决|处理|补齐|确认|核对|校验|更新|归档|合并|迁移|就绪|准备|决定|采用|经|生成|推导|恢复|转为|改为)|均已|全部已|已全部|全部自动|自动(?:生成|推导|确认|补齐|处理|核对|校验|完成|恢复)|(?:都|均|已经|已|现已)[^。！？!\n]{0,8}?(?:处理完|核对完|确认完|校验完|补齐|归档|解决|改完|修复完|准备好|齐了|好了|定了|完成|落地)|无需|不再需要)/u;
 
 /** 类2：“需要你确认的 XX / 请你确认的 XX”这类定语名词短语。 */
-const ATTRIBUTIVE_REQUEST = /(?:需要|待|请|由)(?:你|您)(?:帮忙|协助|抽空|先|再|亲自)?(?:确认|拍板|处理|配合|核对|决定|选择|选|定|提供|补充|检查|查看|回复|解决|整理|完成|修改|改|填|填写)(?:一下|下)?的/u;
+const ATTRIBUTIVE_REQUEST = /(?:需要|待|请|由)(?:你|您)(?:帮忙|协助|抽空|先|再|亲自)?(?:确认|拍板|处理|配合|核对|复核|复验|决定|选择|选|定|提供|补充|检查|查看|回复|解决|整理|完成|修改|改|填|填写)(?:一下|下)?的/u;
 
 /** 明确的当前待办列表引入（冒号后非空）；仅这类定语结构可放行，如“需要你确认的两件事：A 和 B”。 */
 const ATTRIBUTIVE_LIST_WITH_CONTENT = /的[^。！？!\n：:]{0,12}[：:]\s*\S/u;
 const ATTRIBUTIVE_LIST_COLON_AT_END = /的[^。！？!\n：:]{0,12}[：:]\s*$/u;
 const EMPTY_LIST_PREFIX = /^(?:无|暂无|没有|0\s*项?|空)(?:$|[。；;，,、\s])/u;
 
-/** 类4：第一人称/自身行动前缀 + 调查/判断动词 + 征询词（“我先看看…是否可行”是主控自述）。 */
-const SELF_INVESTIGATION = "(?:我先|我去|我来|我将|我会|我正在|我准备|我打算|我计划|我再|我继续|我接下来|下一步我|接下来我|正在|准备|接着|先)(?:先去|先来|先|再去|再来|再|去|来|会|将|要|准备|正在|接着|继续|顺便|抽空)?(?:看看|看一看|看一下|看下|看|查查|查一下|查下|查|检查|验证|测试|评估|确认|试试|排查|核对|核查|判断|研究)";
+/**
+ * 方案 A（r4）：第一人称自述只跳过“当前最小子句”本身，绝不整句 skip。
+ * 同一句里的后续“由你决定/你来定/需要你确认/请你确认”等用户请求子句必须继续被独立识别。
+ */
+const SELF_INVESTIGATION = "(?:我先|我去|我来|我将|我会|我正在|我准备|我打算|我计划|我再|我继续|我接下来|下一步我|接下来我|正在|准备|接着|先)(?:先去|先来|先|再去|再来|再|去|来|会|将|要|准备|正在|接着|继续|顺便|抽空)?(?:看看|看一看|看一下|看下|看|查查|查一下|查下|查|检查|验证|测试|评估|确认|试试|排查|核对|核查|判断|研究|复核|复验|复核一下|跑一遍|跑一下|跑个|过一遍|扫一遍|核实)";
 const SELF_DELIBERATION_ENDING = "(?:是否可行|行不行|行吗|要不要|能否|可不可行|是否合适|是否妥当)";
 const SELF_DIRECTED_LOCAL = new RegExp(`${SELF_INVESTIGATION}[^。！？!\\n，,；;]{0,24}?${SELF_DELIBERATION_ENDING}`, "u");
-const SELF_DIRECTED_BROAD = new RegExp(`${SELF_INVESTIGATION}[^。！？!\\n]{0,24}?${SELF_DELIBERATION_ENDING}`, "u");
-const SECOND_PERSON_DIRECT_ADDRESS = /(?:你看|您看|你觉得|您觉得|你这边|您这边|请问|请你|请您|麻烦你|麻烦您|辛苦你|辛苦您|帮我|帮我们|能否请你|可否请你|是否可以请)/u;
-/** 类4：问句后的自答词。 */
-const SELF_ANSWER_CUE = /(?:答案是|结论是|原因是|其实|实际上|经过核实|结果是|已经验证|验证结果|实测结果|已确认)/u;
-const SELF_ANSWER_NEXT = /^(?:答案|结论|原因|结果|其实|实际上|经过核实|已经验证|验证结果|实测结果|已确认)/u;
-
-/** 类5：主控自行闭环完成态（同句后半段或紧邻下一句）。 */
-const CLOSED_LOOP = /(?:(?:我(?:这边)?|这边|系统|程序|脚本)(?:已经|已)|已经自动|已自动)[^。！？!\n]{0,16}?(?:确认|处理|回复|解决|改完|改掉|替换|关闭|补齐|完成|导出|修复|归档|决定|选定|采用|核对|验证通过)|(?:我已|我已经)将其/u;
+/** 客观载体冒号前若已经出现直接面向用户的请求核心，则该冒号属于祈使句自身的宾语/清单，不是第三方引述。 */
+const DIRECT_REQUEST_BEFORE_COLON = /(?:需要(?:你|您)|请你|请您|麻烦你|麻烦您|辛苦你|辛苦您|由你|由您|你来|您来|帮我|帮我们|能否|能不能|可否|可不可以|是否可以)/u;
 
 const PAST_BEFORE = /(?:原先|原本|起初|本来|之前|以前|先前|此前|早先|刚才|刚刚|上午|下午|昨天|昨晚|前天|上周|上次|早些时候|曾经|曾|已经|已)[^，,。！？!?；;\n]{0,16}$/u;
 // 过去完成体紧跟请求动作（如“请你确认过的配置”“需要你帮忙核对过了”）；不把“确认之前发过的版本”误判为过去请求。
@@ -353,11 +351,18 @@ const FEASIBILITY_DIRECT_ADDRESS = /(?:请你|请您|麻烦你|麻烦您|辛苦�
 const FEASIBILITY_STANDALONE_TAIL = /(?:是否可行|是否合适|是否妥当|是否同意|是否批准)[\s。.!！~…]*$/u;
 const FEASIBILITY_UNCERTAIN_MODAL = /(?:不确定|不清楚|还不知道|不好说|有待|待定|还需要(?:评估|验证|确认|研究|观察)|尚需(?:评估|验证|确认))/u;
 
-/** 剥离客观载体冒号后的整段引述（保留冒号前的说明前缀，供其中可能的显式请求继续被识别）。 */
+/**
+ * 剥离客观载体冒号后的整段引述（保留冒号前的说明前缀，供其中可能的显式请求继续被识别）。
+ * 方案 A 防误杀：若冒号前已经含有主控直接面向用户的请求核心（需要你/请你/麻烦你/由你/帮我…），
+ * 该冒号是在引出请求自身的宾语或待办清单（如“需要你核对的三项页面文案：按钮、弹窗和提示语”），
+ * 不是第三方/界面引述，绝不剥离。
+ */
 function stripObjectiveCarrierQuotes(sentence: string): string {
   const found = OBJECTIVE_CARRIER_COLON.exec(sentence);
   if (!found) return sentence;
-  return `${sentence.slice(0, found.index + found[0].length)} `;
+  const prefix = sentence.slice(0, found.index + found[0].length);
+  if (DIRECT_REQUEST_BEFORE_COLON.test(prefix)) return sentence;
+  return `${prefix} `;
 }
 
 /** 剥离空事项/零待办声明本身（最多处理数个并列声明），不吞掉同句后面真正的直接请求。 */
@@ -379,21 +384,6 @@ function hasExplicitNonEmptyAttributiveList(sentence: string, nextSentence: stri
   return next.length > 0 && !EMPTY_LIST_PREFIX.test(next);
 }
 
-/** 纯自我思量句：有自身调查前缀，且没有“你看/你觉得/请问…”等把问题交给用户的直接称呼。 */
-function isSelfDirectedSentence(sentence: string): boolean {
-  return SELF_DIRECTED_BROAD.test(sentence) && !SECOND_PERSON_DIRECT_ADDRESS.test(sentence);
-}
-
-function isSelfAnswered(sentence: string, matchEnd: number, nextSentence: string | undefined): boolean {
-  if (SELF_ANSWER_CUE.test(sentence.slice(matchEnd))) return true;
-  return !!nextSentence && SELF_ANSWER_NEXT.test(nextSentence.trim());
-}
-
-function isClosedLoopAfter(sentence: string, matchEnd: number, nextSentence: string | undefined): boolean {
-  if (CLOSED_LOOP.test(sentence.slice(matchEnd))) return true;
-  return !!nextSentence && CLOSED_LOOP.test(nextSentence);
-}
-
 /** 去掉句尾 Markdown 装饰（强调/删除线/代码标记）便于判断问号/语气词结尾。 */
 function cleanSentenceTail(sentence: string): string {
   return sentence.trim().replace(/[\s*_~`]+$/u, "");
@@ -405,21 +395,23 @@ function isPastSettledQuestion(sentence: string): boolean {
   return PAST_SETTLED_QUESTION.test(sentence) || /(?:已经|已)[^。！？!?]{0,16}(?:了|完成|结束)/u.test(sentence);
 }
 
-function sentenceQuestionMatched(rule: AskWithoutCardRule, sentence: string, nextSentence: string | undefined): boolean {
+function sentenceQuestionMatched(rule: AskWithoutCardRule, sentence: string): boolean {
   const tail = cleanSentenceTail(sentence);
   if (!rule.pattern.test(tail)) return false;
   if (isPastSettledQuestion(sentence)) return false;
   if (rule.id === "question-mark" && SELF_RHETORICAL_QUESTION.test(tail)) return false;
-  if (isSelfDirectedSentence(sentence)) return false;
-  if (isSelfAnswered(sentence, sentence.length, nextSentence)) return false;
-  if (isClosedLoopAfter(sentence, sentence.length, nextSentence)) return false;
+  // 句级问句规则只以承载问号的最后子句判断是否纯自述；同句前面的自述不会连坐后面的用户提问。
+  const questionClauses = sentence.split(CLAUSE_SPLIT).map(part => part.trim()).filter(part => part.length > 0);
+  const questionClause = questionClauses[questionClauses.length - 1] ?? sentence;
+  if (SELF_DIRECTED_LOCAL.test(questionClause)) return false;
   return true;
 }
 
-function clauseQuestionMatched(rule: AskWithoutCardRule, clause: string, sentence: string, nextSentence: string | undefined, clauseOffset: number): boolean {
+function clauseQuestionMatched(rule: AskWithoutCardRule, clause: string, sentence: string): boolean {
   const found = rule.pattern.exec(clause);
   if (!found) return false;
-  if (SELF_DIRECTED_LOCAL.test(clause) || isSelfDirectedSentence(sentence)) return false;
+  // 方案 A：仅跳过当前最小子句为纯第一人称调查自述的情况，绝不因同句其他子句自述而连坐。
+  if (SELF_DIRECTED_LOCAL.test(clause)) return false;
   if (rule.id === "feasibility-question") {
     const hasDirectAddress = FEASIBILITY_DIRECT_ADDRESS.test(clause);
     if (FEASIBILITY_PROGRESS.test(clause) && !hasDirectAddress) return false;
@@ -428,28 +420,26 @@ function clauseQuestionMatched(rule: AskWithoutCardRule, clause: string, sentenc
       const tailSentence = cleanSentenceTail(sentence);
       if (!FEASIBILITY_STANDALONE_TAIL.test(tailSentence)) return false;
       if (/[，,；;]/.test(tailSentence) || tailSentence.length > 30) return false;
-      if (FEASIBILITY_UNCERTAIN_MODAL.test(tailSentence) || RESOLVED_HISTORICAL_CONTEXT.test(tailSentence)) return false;
+      if (FEASIBILITY_UNCERTAIN_MODAL.test(tailSentence)) return false;
     }
   }
-  const absoluteEnd = clauseOffset + found.index + found[0].length;
-  if (isSelfAnswered(sentence, absoluteEnd, nextSentence)) return false;
-  if (isClosedLoopAfter(sentence, absoluteEnd, nextSentence)) return false;
   return true;
 }
 
-/** 请求规则单次命中的语用闸门：时态/否定/告知/定语已解决/自答/闭环。 */
-function requestMatchAllowed(rule: AskWithoutCardRule, clause: string, sentence: string, matchIndex: number, matchedText: string, nextSentence: string | undefined, clauseOffset: number): boolean {
+/**
+ * 请求规则单次命中的子句内语用闸门：告知/否定范围/否定后置/过去完成/单子句历史-自动完成定语。
+ * 方案 A 严禁整句历史词、后文闭环词或前文自述词一刀切——这里只检查当前最小子句 clause 本身
+ * （定语非空列表所需的冒号后内容仍在同一句的宾语里，属于当前请求自身语法结构）。
+ */
+function requestMatchAllowed(_rule: AskWithoutCardRule, clause: string, sentence: string, matchIndex: number, matchedText: string, nextSentence: string | undefined): boolean {
   if (isInformationalClause(clause)) return false;
   if (isNegatedRequest(clause, matchIndex)) return false;
   if (isNegatedAfterMatch(clause, matchIndex + matchedText.length)) return false;
   if (isPastRequest(clause, matchIndex, matchedText)) return false;
   if (ATTRIBUTIVE_REQUEST.test(clause)) {
-    if (RESOLVED_HISTORICAL_CONTEXT.test(sentence)) return false;
+    if (RESOLVED_HISTORICAL_CONTEXT.test(clause)) return false;
     if (!hasExplicitNonEmptyAttributiveList(sentence, nextSentence)) return false;
   }
-  const absoluteEnd = clauseOffset + matchIndex + matchedText.length;
-  if (isSelfAnswered(sentence, absoluteEnd, nextSentence)) return false;
-  if (isClosedLoopAfter(sentence, absoluteEnd, nextSentence)) return false;
   return true;
 }
 
@@ -471,8 +461,9 @@ export interface DetectAskWithoutCardOptions {
 
 /**
  * 唯一粗筛入口：输入最后一条助手消息文本，输出是否在“当前、直接”向用户提问/请求配合。
- * 管道：块/行内代码/成对引号剥离 → 客观载体冒号引述与第三人称转述剔除 → 空事项声明剥离 →
- * 句/子句语用闸门（历史定语、自述自答、句间闭环、否定/过去/告知）→ 直接规则匹配。
+ * 管道（方案 A）：块/行内代码/成对引号剥离 → 明确客观载体冒号引述与第三人称转述剔除（冒号前已有直接请求不剥）→
+ * 空事项声明子句剥离 → 句/子句语用闸门（仅当前最小子句的历史定语、纯自述；保留否定/过去/告知）→ 直接规则匹配。
+ * 高召回优先：不因前文历史词、后文主控已完成别的事项或同句前一子句自述而杀掉当前真实请求。
  * 非字符串/空文本/纯空白不命中；不修改入参、不读外部状态。
  */
 export function detectAskWithoutCard(text: unknown, options: DetectAskWithoutCardOptions = {}): AskWithoutCardDetection {
@@ -496,24 +487,20 @@ export function detectAskWithoutCard(text: unknown, options: DetectAskWithoutCar
   for (let sentenceIndex = 0; sentenceIndex < directSentences.length; sentenceIndex += 1) {
     const sentence = directSentences[sentenceIndex]!;
     const nextSentence = directSentences[sentenceIndex + 1];
-    // 纯第一人称自述/自问句（无第二人称直接称呼）整句不参与任何规则命中。
-    if (isSelfDirectedSentence(sentence)) continue;
     // 1) 整句级问句规则（保留句尾问号/语气词）。
     for (const rule of ASK_WITHOUT_CARD_RULES) {
       if (rule.scope !== "sentence" || matched.has(rule.id)) continue;
-      if (sentenceQuestionMatched(rule, sentence, nextSentence)) matched.add(rule.id);
+      if (sentenceQuestionMatched(rule, sentence)) matched.add(rule.id);
     }
     // 2) 子句级规则：请求按每个匹配位置检查时态/否定/告知上下文；问句按子句征询语气判断。
+    // 方案 A：纯第一人称自述只跳过当前子句本身，同句后续由用户拍板/确认的子句照常逐条独立匹配。
     const clauses = sentence.split(CLAUSE_SPLIT).map(part => part.trim()).filter(part => part.length > 0);
-    let clauseSearchFrom = 0;
     for (const clause of clauses) {
-      // 记录子句在原句中的绝对起点：闭环/自答只能看命中点之后的内容，绝不能用子句内相对下标去切整句误伤前文。
-      const clauseOffset = Math.max(0, sentence.indexOf(clause, clauseSearchFrom));
-      clauseSearchFrom = clauseOffset + clause.length;
+      if (SELF_DIRECTED_LOCAL.test(clause)) continue;
       for (const rule of ASK_WITHOUT_CARD_RULES) {
         if (rule.scope !== "clause" || matched.has(rule.id)) continue;
         if (rule.kind === "question") {
-          if (clauseQuestionMatched(rule, clause, sentence, nextSentence, clauseOffset)) matched.add(rule.id);
+          if (clauseQuestionMatched(rule, clause, sentence)) matched.add(rule.id);
           continue;
         }
         const entry = GLOBAL_REQUEST_RULES.find(item => item.rule.id === rule.id)!;
@@ -524,7 +511,7 @@ export function detectAskWithoutCard(text: unknown, options: DetectAskWithoutCar
           const matchIndex = found.index;
           const matchedText = found[0];
           if (matchedText.length === 0) { entry.pattern.lastIndex += 1; continue; }
-          if (!requestMatchAllowed(rule, clause, sentence, matchIndex, matchedText, nextSentence, clauseOffset)) continue;
+          if (!requestMatchAllowed(rule, clause, sentence, matchIndex, matchedText, nextSentence)) continue;
           matched.add(rule.id);
           break;
         }
