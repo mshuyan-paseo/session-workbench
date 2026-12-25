@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { GoalEngine } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
-import type { RequirementItem } from "../../shared/contracts.ts";
+import { METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
 import { fingerprintRequirementWakeFacts } from "../../shared/requirement-wake.ts";
 import { CHOICES_METADATA_KEY } from "../../shared/choices.ts";
 import {
@@ -1728,6 +1728,144 @@ test("R126 r6 混合旧格式 pending + merged ask 门控边界：paused/user_st
     assert.equal(h.goal().requirementWake?.remindedFingerprint, undefined);
     assert.equal(h.goal().requirementWake?.remindedCount, undefined);
     assertAskCarrierAbandoned(h, f.dedupeKey);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R126 r7：不可见/归档目标的 requirementWake.pending 与 merged ask 孤儿清理（真实 GoalEngine 重启恢复）
+// ---------------------------------------------------------------------------
+
+type R7PendingForm = { form: "structured" | "legacy"; kind: "empty" | "mixed"; label: string };
+type R7InactiveState = "deleted" | "completed" | "goalArchived" | "snapshotArchived";
+
+const R7_FORMS: readonly R7PendingForm[] = [
+  { form: "structured", kind: "empty", label: "纯空着结构化" },
+  { form: "structured", kind: "mixed", label: "混合结构化" },
+  { form: "legacy", kind: "empty", label: "纯空着旧格式" },
+  { form: "legacy", kind: "mixed", label: "混合旧格式" },
+];
+const R7_STATES: readonly { state: R7InactiveState; label: string }[] = [
+  { state: "deleted", label: "active:false,status:deleted" },
+  { state: "completed", label: "active:false,status:completed" },
+  { state: "goalArchived", label: "goal.archivedAt 非空" },
+  { state: "snapshotArchived", label: "快照 archived/archivedAt 非空" },
+];
+
+/** 复用 r6 真实源待发夹具，重启为终态/归档目标并保留有效 CHO 租约与未送达 merged ask。 */
+function restartR7InactiveFixture(fixture: DedicatedAskFixture, form: "structured" | "legacy", state: R7InactiveState): { host: R57FakeHost; h: Harness } {
+  const goal = form === "legacy" ? asLegacyPendingGoal(fixture.goal) : structuredClone(fixture.goal);
+  if (state === "deleted") { goal.active = false; goal.status = "deleted"; }
+  else if (state === "completed") { goal.active = false; goal.status = "completed"; }
+  else if (state === "goalArchived") { goal.archivedAt = BASE - 1; }
+  const { host, h } = restartWithLease(goal, fixture.timeline, fixture.items, { busyChild: true, askState: fixture.askState, askGuard: true });
+  if (state === "snapshotArchived") {
+    const agent = host.agents.get(MAIN)!;
+    agent.archived = true;
+    agent.archivedAt = iso(BASE);
+  }
+  return { host, h };
+}
+
+async function assertR7InactiveCleanup(pendingForm: R7PendingForm, inactive: { state: R7InactiveState; label: string }): Promise<void> {
+  const f = await makeDedicatedAskFixture(`t-r7-${pendingForm.form}-${pendingForm.kind}-${inactive.state}`, pendingForm.kind);
+  const { h } = restartR7InactiveFixture(f, pendingForm.form, inactive.state);
+  assert.equal(await h.engine.startupScan(), true, "startupScan 正常完成");
+  await flush();
+  assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, "终态/归档绝不发送任何提醒（包括独立 ask）");
+  const goal = h.goal();
+  assert.equal(goal?.requirementWake?.pending, undefined, "残留 requirementWake.pending 必须清掉（无视有效租约与结构化/旧格式）");
+  assert.equal(goal?.requirementWake?.remindedFingerprint, undefined, "绝不记 R112 remindedFingerprint");
+  assert.equal(goal?.requirementWake?.remindedCount, undefined, "绝不增 R112 remindedCount");
+  assert.equal(goal?.requirementWake?.abandonedFingerprint, undefined, "清孤儿不是放弃 R112 指纹");
+  const ask = readAskGuardState(h.host.metadata(MAIN));
+  assert.equal(ask.pending, undefined, "merged ask 孤儿必须清掉，不得阻塞后续 askOffer");
+  assert.ok(!ask.reminded.some(entry => entry.key === f.dedupeKey), "绝不假记 ask reminded");
+  assert.ok((ask.abandoned ?? []).some(entry => entry.key === f.dedupeKey), "对应 ask 必须 abandonAskCarrier 记入 abandoned");
+}
+
+test("R126 r7 重启清理：纯空着结构化专用 pending + merged ask × active:false,status:deleted → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[0]!, R7_STATES[0]!));
+test("R126 r7 重启清理：纯空着结构化专用 pending + merged ask × active:false,status:completed → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[0]!, R7_STATES[1]!));
+test("R126 r7 重启清理：纯空着结构化专用 pending + merged ask × goal.archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[0]!, R7_STATES[2]!));
+test("R126 r7 重启清理：纯空着结构化专用 pending + merged ask × 快照 archived/archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[0]!, R7_STATES[3]!));
+test("R126 r7 重启清理：混合结构化专用 pending + merged ask × active:false,status:deleted → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[1]!, R7_STATES[0]!));
+test("R126 r7 重启清理：混合结构化专用 pending + merged ask × active:false,status:completed → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[1]!, R7_STATES[1]!));
+test("R126 r7 重启清理：混合结构化专用 pending + merged ask × goal.archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[1]!, R7_STATES[2]!));
+test("R126 r7 重启清理：混合结构化专用 pending + merged ask × 快照 archived/archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[1]!, R7_STATES[3]!));
+test("R126 r7 重启清理：纯空着旧格式专用 pending + merged ask × active:false,status:deleted → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[2]!, R7_STATES[0]!));
+test("R126 r7 重启清理：纯空着旧格式专用 pending + merged ask × active:false,status:completed → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[2]!, R7_STATES[1]!));
+test("R126 r7 重启清理：纯空着旧格式专用 pending + merged ask × goal.archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[2]!, R7_STATES[2]!));
+test("R126 r7 重启清理：纯空着旧格式专用 pending + merged ask × 快照 archived/archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[2]!, R7_STATES[3]!));
+test("R126 r7 重启清理：混合旧格式专用 pending + merged ask × active:false,status:deleted → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[3]!, R7_STATES[0]!));
+test("R126 r7 重启清理：混合旧格式专用 pending + merged ask × active:false,status:completed → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[3]!, R7_STATES[1]!));
+test("R126 r7 重启清理：混合旧格式专用 pending + merged ask × goal.archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[3]!, R7_STATES[2]!));
+test("R126 r7 重启清理：混合旧格式专用 pending + merged ask × 快照 archived/archivedAt 非空 → 清 requirementWake.pending、ask 入 abandoned，绝不发送/reminded/计数", () => assertR7InactiveCleanup(R7_FORMS[3]!, R7_STATES[3]!));
+
+test("R126 r7 同会话续用：四类终态残留清理后新建目标触发新 askOffer，askOfferClaimable 正常 claim 并独立送达，不被旧孤儿阻塞", async () => {
+  for (const pendingForm of R7_FORMS) {
+    const f = await makeDedicatedAskFixture(`t-r7-reuse-${pendingForm.form}-${pendingForm.kind}`, pendingForm.kind);
+    const { host, h } = restartR7InactiveFixture(f, pendingForm.form, "deleted");
+    assert.equal(await h.engine.startupScan(), true);
+    await flush();
+    const abandonedBefore = readAskGuardState(host.metadata(MAIN));
+    assert.equal(abandonedBefore.pending, undefined, `${pendingForm.label}：旧孤儿先清理`);
+    assert.ok((abandonedBefore.abandoned ?? []).some(entry => entry.key === f.dedupeKey));
+    const newTurn = `t-r7-reuse-new-goal-${pendingForm.form}-${pendingForm.kind}`;
+    h.state.items = [];
+    delete host.agents.get(MAIN)!.metadata[REQUIREMENTS_METADATA_KEY];
+    host.agents.get(MAIN)!.metadata[GOAL_METADATA_KEY] = newGoalDoc(MAIN, `R126 r7 ${pendingForm.label}清理后新目标`, BASE + 1_000);
+    await runNormalMainTurn(h, newTurn);
+    const asks = askGuardSendsOf(h);
+    assert.equal(asks.length, 1, `${pendingForm.label}：旧孤儿清理后新 askOffer 必须正常 claim 并发送独立 ask`);
+    assert.ok(String(asks[0]!.messageId).startsWith(ASK_WAKE_PREFIX));
+    assert.equal(asks[0]!.text, ASK_GUIDANCE);
+    const after = readAskGuardState(host.metadata(MAIN));
+    assert.equal(after.pending, undefined, "新 ask 已真实送达清 pending");
+    assert.ok(after.reminded.some(entry => entry.key === `turn:${newTurn}`), "新目标的新 askOffer 记 reminded");
+    assert.ok(!after.reminded.some(entry => entry.key === f.dedupeKey), "旧孤儿仍是 abandoned，不被错记 delivered");
+    assert.ok((after.abandoned ?? []).some(entry => entry.key === f.dedupeKey));
+  }
+});
+
+test("R126 r7 终态路径同源清理：四类专用 pending+merged ask 经真实 control delete/complete/cancel 后 goal.pending 移除且 ask 立即 abandoned，不留待重启孤儿", async () => {
+  for (const action of ["delete", "complete", "cancel"] as const) {
+    for (const pendingForm of R7_FORMS) {
+      const f = await makeDedicatedAskFixture(`t-r7-control-${action}-${pendingForm.form}-${pendingForm.kind}`, pendingForm.kind);
+      const goal = pendingForm.form === "legacy" ? asLegacyPendingGoal(f.goal) : structuredClone(f.goal);
+      const { h } = restartWithLease(goal, f.timeline, f.items, { busyChild: true, askState: f.askState, askGuard: true });
+      const result = await h.engine.control({ agentId: MAIN, action });
+      await flush();
+      assert.equal(result.goal?.active, false);
+      assert.equal(result.goal?.status, action === "delete" ? "deleted" : action === "complete" ? "completed" : "cancelled");
+      const afterGoal = h.goal();
+      assert.equal(afterGoal?.requirementWake?.pending, undefined);
+      assert.equal(afterGoal?.requirementWake?.remindedFingerprint, undefined);
+      assert.equal(afterGoal?.requirementWake?.remindedCount, undefined);
+      const ask = readAskGuardState(h.host.metadata(MAIN));
+      assert.equal(ask.pending, undefined, `${action}/${pendingForm.label}：终态清理不得遗留 merged ask pending`);
+      assert.ok(!ask.reminded.some(entry => entry.key === f.dedupeKey), `${action}/${pendingForm.label}：终态清理不假记 reminded`);
+      assert.ok((ask.abandoned ?? []).some(entry => entry.key === f.dedupeKey), `${action}/${pendingForm.label}：终态 ask 立即 abandonment`);
+      assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, `${action}/${pendingForm.label}：终态不发送任何提醒`);
+    }
+  }
+});
+
+test("R126 r7 archive 终态路径同源清理：四类专用 pending+merged ask 经真实 archive 后 goal.pending/ask.pending 立即清理入 abandoned", async () => {
+  for (const pendingForm of R7_FORMS) {
+    const f = await makeDedicatedAskFixture(`t-r7-archive-${pendingForm.form}-${pendingForm.kind}`, pendingForm.kind);
+    const goal = pendingForm.form === "legacy" ? asLegacyPendingGoal(f.goal) : structuredClone(f.goal);
+    const { h } = restartWithLease(goal, f.timeline, f.items, { busyChild: true, askState: f.askState, askGuard: true });
+    await h.engine.archive(MAIN);
+    await flush();
+    const afterGoal = h.goal();
+    assert.equal(typeof afterGoal?.archivedAt, "number", "archive 写入目标 archivedAt");
+    assert.equal(afterGoal?.requirementWake?.pending, undefined);
+    assert.equal(afterGoal?.requirementWake?.remindedFingerprint, undefined);
+    assert.equal(afterGoal?.requirementWake?.remindedCount, undefined);
+    const ask = readAskGuardState(h.host.metadata(MAIN));
+    assert.equal(ask.pending, undefined, `archive/${pendingForm.label}：不得遗留 merged ask pending`);
+    assert.ok(!ask.reminded.some(entry => entry.key === f.dedupeKey), "archive 清理不假记 reminded");
+    assert.ok((ask.abandoned ?? []).some(entry => entry.key === f.dedupeKey), "archive ask 立即 abandonment");
+    assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, "archive 清理不发送任何提醒");
   }
 });
 

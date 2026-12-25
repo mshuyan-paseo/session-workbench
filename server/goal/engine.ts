@@ -1186,8 +1186,11 @@ export class GoalEngine {
   }
 
   private async closeGoal(agentId: string, status: "completed" | "cancelled" | "deleted"): Promise<GoalDoc | null> {
+    let terminalSnapshot: { metadata?: Readonly<Record<string, unknown>> | null; archived?: unknown; archivedAt?: unknown } | null = null;
     const closed = await this.options.tx.run(agentId, async tx => {
-      const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      const snapshot = await tx.refresh();
+      terminalSnapshot = snapshot?.agent ?? null;
+      const existing = parseGoalDoc(terminalSnapshot?.metadata, agentId);
       if (!existing) return null;
       if (!existing.active && existing.status === status) return existing;
       const next: GoalDoc = {
@@ -1197,6 +1200,10 @@ export class GoalEngine {
       await tx.write({ [GOAL_METADATA_KEY]: next });
       return next;
     });
+    // R126 r7：delete/complete/cancel 终态清理同源收敛：scrub 已移除 requirementWake.pending 时仍须按旧载体/ask state 放弃 merged ask，防孤儿占住后续新目标。
+    if (terminalSnapshot) {
+      try { await this.cleanupInactiveRequirementWakeCarriers(agentId, terminalSnapshot, { forceTerminal: true }); } catch (error) { this.fail("目标终态需求唤醒残留清理", error); }
+    }
     this.evictRuntime(agentId);
     await this.withdrawQueuedPluginMessages(agentId);
     try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
@@ -1975,12 +1982,19 @@ export class GoalEngine {
     this.beginOperation(agentId);
     try {
       await this.waitInFlightSend(agentId);
+      let terminalSnapshot: { metadata?: Readonly<Record<string, unknown>> | null; archived?: unknown; archivedAt?: unknown } | null = null;
       await this.options.tx.run(agentId, async tx => {
-        const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+        const snapshot = await tx.refresh();
+        terminalSnapshot = snapshot?.agent ?? null;
+        const existing = parseGoalDoc(terminalSnapshot?.metadata, agentId);
         if (existing && existing.archivedAt === null) {
           await tx.write({ [GOAL_METADATA_KEY]: this.scrubExecution(agentId, { ...existing, archivedAt: this.clock.now() }, { clearWaiting: true, clearRequirementWake: true }) });
         }
       });
+      // R126 r7：archive 终态清理同源收敛：不因 scrub 清掉 goal.pending 而遗留 merged ask 孤儿；已归档残留也在本次显式清理。
+      if (terminalSnapshot) {
+        try { await this.cleanupInactiveRequirementWakeCarriers(agentId, terminalSnapshot, { forceTerminal: true }); } catch (error) { this.fail("归档需求唤醒残留清理", error); }
+      }
       this.evictRuntime(agentId);
       this.syncGuardTarget(agentId, null, null);
       await this.withdrawQueuedPluginMessages(agentId);
@@ -1997,22 +2011,31 @@ export class GoalEngine {
     try {
       let cursor: string | undefined;
       for (let page = 0; page < 50; page++) {
-        const result = await this.api().agents.list({ filter: { includeArchived: false }, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+        // R126 r7：重启扫描必须能看见归档快照，才能清理其残留 requirementWake.pending 与 merged ask 孤儿；归档会话仅做终态清理后跳过。
+        const result = await this.api().agents.list({ filter: { includeArchived: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
         for (const { agent } of result.entries) {
           const id = agent.id;
           if (!id) continue;
           const goal = parseGoalDoc(agent.metadata, id);
+          if (this.isArchivedSnapshot(agent)) {
+            try { await this.cleanupInactiveRequirementWakeCarriers(id, agent); } catch (error) { this.fail("归档目标需求唤醒残留清理", error); }
+            this.evictRuntime(id);
+            this.syncGuardTarget(id, null, null);
+            continue;
+          }
           this.syncGuardTarget(id, agent.provider, goal);
           if (goalVisible(goal)) {
             this.fingerprint.set(id, this.fingerprintOf(agent, goal));
             this.ensureTurnObservation(id);
             await this.reconcile(id, { kind: "wake" });
-            this.recoverAskPendingFromMetadata(id, agent.metadata);
+            this.recoverAskPendingFromMetadata(id, agent.metadata, agent as GoalAgentSnapshot);
             continue;
           }
+          // R126 r7：不可见目标（deleted/completed/cancelled、goal.archivedAt 非空）不进入 reconcile，恢复前先清残留 pending 并 abandon merged ask。
+          try { await this.cleanupInactiveRequirementWakeCarriers(id, agent); } catch (error) { this.fail("非可见目标需求唤醒残留清理", error); }
           const parent = agent.labels?.["paseo.parent-agent-id"];
           if (typeof parent === "string" && parent.trim().length > 0) continue;
-          this.recoverAskPendingFromMetadata(id, agent.metadata);
+          this.recoverAskPendingFromMetadata(id, agent.metadata, agent as GoalAgentSnapshot);
           if (agent.metadata?.[GOAL_METADATA_KEY] != null) continue;
           if (await this.recoverOfflineGoal(id)) await this.reconcile(id, { kind: "wake" });
         }
@@ -2985,6 +3008,34 @@ export class GoalEngine {
   }
 
   /**
+   * R126 r7：目标已不可见（active:false/status deleted|completed|cancelled 或 goal.archivedAt 非空）或快照已归档
+   * （archived/archivedAt 非空）时，残留的 requirementWake.pending 与绑定的未送达 merged ask 已无有效载体：
+   * 统一立即清 requirementWake.pending 并 abandonAskCarrier 记入 abandoned；不分租约、结构化/旧格式，不发送、不记 reminded、不增 R112 计数。
+   * 同时处理 requirementWake.pending 已被其他终态清理移除、但 ask state 仍 mode="merged" 的孤儿；forceTerminal 供 closeGoal/archive 写入终态后使用。
+   * 对仍可见且未归档的活跃目标返回 false，绝不触碰 r6 租约让位/正常投递路径。
+   */
+  private async cleanupInactiveRequirementWakeCarriers(
+    agentId: string,
+    snapshot: (Pick<GoalAgentSnapshot, "metadata"> & { archived?: unknown; archivedAt?: unknown }) | null | undefined,
+    options: { forceTerminal?: boolean } = {},
+  ): Promise<boolean> {
+    if (this.disposed || !snapshot) return false;
+    const goal = parseGoalDoc(snapshot.metadata, agentId);
+    if (options.forceTerminal !== true && !this.isArchivedSnapshot(snapshot) && goalVisible(goal)) return false;
+    let changed = false;
+    const residual = goal?.requirementWake?.pending;
+    if (residual) {
+      const cleared = await this.removeRequirementWakePendingOnly(agentId, residual.messageId);
+      if (cleared) changed = true;
+      // 即使 pending 已被其他路径清掉，也按原载体 messageId 收敛仍绑定的 merged ask。
+      if (await this.abandonAskCarrier(agentId, residual.messageId)) changed = true;
+    }
+    const merged = readAskGuardState(snapshot.metadata).pending;
+    if (merged?.mode === "merged" && await this.abandonAskCarrier(agentId, merged.messageId)) changed = true;
+    return changed;
+  }
+
+  /**
    * R126 r6：仅因有效 CHO 租约让位空着段时，把绑定该载体（mode="merged" 同 messageId）但尚未送达的 ask 安全交棒/降级为独立
    * askGuardWake pending：保留 dedupeKey/ask 正文，换独立身份 messageId、重置独立重试窗口；settled 时立即投递；running/未 settled 只落 pending。
    * 独立 ask 走 R125 既有重试/恢复/送达记账，不受 requirement-wake 租约拦截，绝不假记 R112 reminded，也不会在租约到期后重复发 ask。
@@ -3628,9 +3679,26 @@ export class GoalEngine {
     }
   }
 
-  /** 合并载体（普通目标续跑/R112）的 ask pending 收敛：载体已受理则记送达；载体消失且确认未送达才放弃。 */
-  private async settleMergedAskPending(agentId: string, snap: GoalAgentSnapshot, pending: AskGuardPending): Promise<void> {
-    const goal = parseGoalDoc(snap.metadata, agentId);
+  /** 合并载体（普通目标续跑/R112）的 ask pending 收敛：载体已受理则记送达；载体消失且确认未送达才放弃；目标不可见/归档则统一清残留并放弃。 */
+  private async settleMergedAskPending(agentId: string, snap: GoalAgentSnapshot, pending: AskGuardPending, refreshAuthoritative = false): Promise<void> {
+    if (this.disposed) return;
+    let currentSnap = snap;
+    if (refreshAuthoritative) {
+      try {
+        const refreshed = (await this.api().agents.ref(agentId).refresh())?.agent;
+        if (refreshed) currentSnap = refreshed;
+      } catch { /* 刷新失败时沿用启动扫描快照（仍含归档/终态事实，清理可继续） */ }
+      const current = readAskGuardState(currentSnap.metadata).pending;
+      if (!current || current.mode !== "merged" || current.messageId !== pending.messageId) return;
+      pending = current;
+    }
+    const goal = parseGoalDoc(currentSnap.metadata, agentId);
+    // R126 r7：不可见/归档目标绝不能把同 messageId 的 requirementWake.pending 当成“仍有合法载体”而提前 return；统一清残留并放弃孤儿。
+    if (this.isArchivedSnapshot(currentSnap) || !goalVisible(goal)) {
+      try { await this.cleanupInactiveRequirementWakeCarriers(agentId, currentSnap); } catch (error) { this.fail("非可见目标需求唤醒残留清理", error); }
+      await this.abandonAskCarrier(agentId, pending.messageId);
+      return;
+    }
     if (goal?.continuationIntent?.messageId === pending.messageId) {
       if (goal.continuationIntent.sentAt !== undefined) await this.markAskDeliveredByMessageId(agentId, pending.messageId);
       return;
@@ -3676,14 +3744,18 @@ export class GoalEngine {
     await this.attemptStandaloneAskDelivery(agentId, rt, pending, false);
   }
 
-  /** 启动扫描/重载恢复：发现持久 standalone pending 时立即走同一核对/重试通道（有界、同一 messageId）。 */
-  private recoverAskPendingFromMetadata(agentId: string, metadata: Readonly<Record<string, unknown>> | null | undefined): void {
+  /** 启动扫描/重载恢复：发现持久 standalone pending 时立即走同一核对/重试通道（有界、同一 messageId）；merged 先刷新权威事实再由统一入口清理/收敛。 */
+  private recoverAskPendingFromMetadata(
+    agentId: string,
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    snapshot?: GoalAgentSnapshot,
+  ): void {
     if (this.disposed || !this.askGuard) return;
     const pending = readAskGuardState(metadata).pending;
     if (!pending) return;
     this.runtimeOf(agentId).askPendingTracked = true;
     if (pending.mode === "merged") {
-      this.track(this.settleMergedAskPending(agentId, { metadata } as GoalAgentSnapshot, pending));
+      this.track(this.settleMergedAskPending(agentId, snapshot ?? ({ metadata } as GoalAgentSnapshot), pending, snapshot !== undefined));
       return;
     }
     this.track(this.retryStandaloneAsk(agentId, pending.messageId));
@@ -3719,6 +3791,8 @@ export class GoalEngine {
       return;
     }
     if (this.isArchivedSnapshot(snap)) {
+      // R126 r7：归档快照即使 goal 文档仍可见也立即清残留 requirementWake.pending 并 abandon merged ask，绝不留下孤儿。
+      try { await this.cleanupInactiveRequirementWakeCarriers(agentId, snap); } catch (error) { this.fail("归档目标需求唤醒残留清理", error); }
       try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
       this.evictRuntime(agentId);
       this.syncGuardTarget(agentId, null, null);
@@ -3726,6 +3800,8 @@ export class GoalEngine {
     }
     let goal = parseGoalDoc(snap.metadata, agentId);
     if (!goalVisible(goal)) {
+      // R126 r7：不可见目标的残留专用 pending/merged ask 与归档同源立即清理；不被后续投影清理早退遗留。
+      try { await this.cleanupInactiveRequirementWakeCarriers(agentId, snap); } catch (error) { this.fail("非可见目标需求唤醒残留清理", error); }
       // R126 r2 必修-2：非活跃目标残留投影键必须在 reconcile 清理，绝不因早退留到 validUntil。
       try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
       this.syncGuardTarget(agentId, snap.provider, null);
