@@ -347,19 +347,41 @@ function hostGoalRpc(hostId, input) {
   const now = Date.now();
   if (input.action === 'get') return Promise.resolve({ goal: existing });
   if (input.action === 'set') {
-    // 派单 89-B（R3-G4-01）：对齐 engine.setGoalTransaction（engine.ts:517-557）——
-    // 任意 existing（含 deleted/completed）作 base 继承 createdAt/revision；续跑计数/历史/loop/来源显式重置。
-    // 替身快照无 provider/model：lastActiveProvider 回退 existing、lastActiveModel 为 null
-    // （与 engine `snapshot?.agent?.provider ?? existing?.lastActiveProvider ?? null` / `snapshot?.agent?.model ?? null` 同形）。
+    // R109（240-Q r2）：对齐 engine.buildActiveGoalDoc / clearExecutionFacts——
+    // 仅仍活跃可见（active === true && archivedAt === null，即 goalVisible）的旧目标沿用旧 createdAt 与旧文档基底；
+    // completed/deleted/cancelled 或已归档旧目标从 newGoalDoc 同形 fresh 文档开始：
+    // 仅 revision = (existing?.revision ?? 0) + 1、createdAt = now，绝不继承 paused/obstruction/retryPlan/
+    // failureStreak/lastSwitchId/switchRelay/remoteWait/waitingLocal/requirementWake 等旧执行事实。
+    // 替身快照无 provider/model：活跃替换沿用旧 lastActiveProvider；全新目标从 null 开始，lastActiveModel 恒为 null。
+    const activeExisting = existing && existing.active === true && existing.archivedAt === null ? existing : null;
+    const base = activeExisting
+      ? { ...activeExisting }
+      : {
+          version: 1, agentId, active: true, status: 'active', text: input.text,
+          revision: 1, createdAt: now, updatedAt: now, archivedAt: null,
+          lastActiveProvider: null, lastActiveModel: null, nativeGoalProvider: null,
+          continuationCount: 0, lastContinuedTurnId: null, origin: 'user',
+        };
+    // 对齐 engine.clearExecutionFacts(resetProgress/clearSuspension/clearWaiting/clearRequirementWake)
+    // 与 buildActiveGoalDoc 的显式覆盖：旧执行/暂停/阻碍/重试/换号/等待/自动回合/守卫/旧基线一律清空；
+    // fresh 基底不含这些字段，仅活跃旧目标可能带有，需逐项删除（生产 stripUndefinedDeep 后为无键）。
+    for (const key of [
+      'loop', 'retryPlan', 'failureStreak', 'recentContinuations', 'continuationIntent',
+      'awaitingAutoTurn', 'autoTurn', 'resumeRequestedAt', 'continuedTurnIds',
+      'paused', 'obstruction', 'remoteWait', 'waitingLocal', 'requirementWake',
+      'lastTurn', 'baselineTurnId', 'baselineAt', 'rationale', 'triggerMessageId', 'history',
+    ]) delete base[key];
+    // 活跃旧目标保留其非执行元数据（如 legacy maxContinuations、lastSwitchId/switchRelay）；fresh 目标不含这些旧字段。
+    // revision 单调递增（不回退 1）、noProgressCount 归零与 buildActiveGoalDoc 输出一致。
     const doc = {
-      version: 1, agentId, maxContinuations: 30,
-      ...(existing ?? {}),
+      ...base,
       text: input.text, active: true, status: 'active', archivedAt: null,
       revision: (existing?.revision ?? 0) + 1,
-      createdAt: existing?.createdAt ?? now, updatedAt: now,
-      continuationCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null, loop: undefined,
+      createdAt: activeExisting ? activeExisting.createdAt : now, updatedAt: now,
+      continuationCount: 0, noProgressCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null,
       origin: 'user', rationale: undefined, triggerMessageId: undefined, history: undefined,
-      lastActiveProvider: existing?.lastActiveProvider ?? null, lastActiveModel: null,
+      lastActiveProvider: activeExisting ? (activeExisting.lastActiveProvider ?? null) : null,
+      lastActiveModel: null,
     };
     writeGoal(agentId, doc);
     return Promise.resolve({ goal: doc });

@@ -748,6 +748,119 @@ test("set 通知发送失败：目标已保存并明确报错（与 update 同�
   assert.equal(f.goal("a")!.text, "目标", "目标本体已保存");
 });
 
+// ---- R109：旧目标已关闭后再次 set(notify:true) 是新建目标，不是整体替换 ----
+
+/**
+ * completed / deleted / cancelled 三种已关闭旧目标之后再次 set(notify:true)：
+ * - 必须发 goal-set 启动通知（buildGoalStartMessage），绝不发 goal-update / "旧目标及未完成步骤作废"；
+ * - revision 沿用旧文档单调递增（既有 REQ-18/20 契约，避免回退到 1 后与旧 revision 标识混淆）；
+ * - createdAt 必须取本次 now（全新目标），绝不沿用已关闭旧目标的创建时间。
+ */
+async function assertSetAfterClosedSendsStart(
+  closeAction: "complete" | "delete" | "cancel",
+  closedStatus: "completed" | "deleted" | "cancelled",
+) {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "旧目标" });
+  const old = f.goal("a")!;
+  assert.equal(old.revision, 1);
+  assert.equal(old.createdAt, BASE);
+  assert.equal(f.sends.length, 0);
+  await f.engine.control({ agentId: "a", action: closeAction });
+  const closed = f.goal("a")!;
+  assert.equal(closed.status, closedStatus, `${closeAction} 应把旧目标关闭为 ${closedStatus}`);
+  assert.equal(closed.active, false);
+  assert.equal(goalVisible(closed), false, `${closedStatus} 旧目标不可见`);
+  assert.equal(f.sends.length, 0, "空闲关闭不发退出/结束通知");
+  f.clock.advance(60_000);
+  const now = BASE + 60_000;
+  const result = await f.engine.control({ agentId: "a", action: "set", text: `${closedStatus} 后的新目标`, notify: true });
+  const goal = result.goal!;
+  assert.equal(goal.text, `${closedStatus} 后的新目标`);
+  assert.equal(goal.active, true);
+  assert.equal(goal.status, "active");
+  assert.equal(goal.archivedAt, null);
+  assert.equal(goal.origin, "user");
+  assert.equal(f.sends.length, 1, "set(notify:true) 应恰好发出一条通知");
+  const sent = f.sends[0]!;
+  assert.match(sent.messageId, /^session-workbench:goal-set:a:2:n\d+$/, `${closedStatus} 后必须发 goal-set 而不是 goal-update`);
+  assert.equal(sent.activeTurnBehavior, "steer");
+  assert.ok(sent.text.includes("会话目标已设置"), "必须使用启动文案");
+  assert.ok(sent.text.includes(`${closedStatus} 后的新目标`));
+  assert.ok(!sent.text.includes("会话目标变更"), "绝不能发变更文案");
+  assert.ok(!sent.text.includes("旧目标及其未完成步骤作废"), "绝不能声明旧目标作废");
+  assert.equal(goal.revision, 2, "revision 必须沿用旧文档单调递增，回退到 1 会与旧目标修订号冲突");
+  assert.equal(goal.createdAt, now, "全新目标的 createdAt 必须取当前 now，绝不沿用已关闭旧目标的创建时间");
+  assert.equal(goal.updatedAt, now);
+}
+
+test("R109：已完成旧目标后 set(notify:true) 发 goal-set 启动通知并新建目标（不发 goal-update）", async () => {
+  await assertSetAfterClosedSendsStart("complete", "completed");
+});
+
+test("R109：已删除旧目标后 set(notify:true) 发 goal-set 启动通知并新建目标（不发 goal-update）", async () => {
+  await assertSetAfterClosedSendsStart("delete", "deleted");
+});
+
+test("R109：已取消旧目标后 set(notify:true) 发 goal-set 启动通知并新建目标（不发 goal-update）", async () => {
+  await assertSetAfterClosedSendsStart("cancel", "cancelled");
+});
+
+test("R109 对照：活跃旧目标被 set(notify:true) 整体替换仍发 goal-update 并沿用 createdAt", async () => {
+  const f = setup();
+  f.seed("a");
+  await f.engine.control({ agentId: "a", action: "set", text: "旧目标" });
+  f.clock.advance(60_000);
+  const now = BASE + 60_000;
+  const result = await f.engine.control({ agentId: "a", action: "set", text: "替换目标", notify: true });
+  const goal = result.goal!;
+  assert.equal(goal.revision, 2);
+  assert.equal(goal.createdAt, BASE, "活跃旧目标整体替换沿用原 createdAt");
+  assert.equal(goal.updatedAt, now);
+  assert.equal(f.sends.length, 1);
+  const sent = f.sends[0]!;
+  assert.match(sent.messageId, /^session-workbench:goal-update:a:2:n\d+$/);
+  assert.ok(sent.text.includes("会话目标变更"), "活跃替换仍发变更文案");
+  assert.ok(sent.text.includes("旧目标及其未完成步骤作废"));
+  assert.ok(sent.text.includes("替换目标"));
+  assert.ok(!sent.text.includes("会话目标已设置"));
+});
+
+test("R109：关闭后连续重设 revision 单调递增、createdAt 每次取当前 now，goal-set messageId 不重复", async () => {
+  const f = setup();
+  f.seed("a");
+  let expectedNow = BASE;
+  const first = await f.engine.control({ agentId: "a", action: "set", text: "目标 1", notify: true });
+  assert.equal(first.goal!.revision, 1);
+  assert.equal(first.goal!.createdAt, expectedNow);
+  const actualRevisions = [first.goal!.revision];
+  const actualCreatedAt = [first.goal!.createdAt];
+  for (const [index, closeAction] of (["complete", "delete", "cancel"] as const).entries()) {
+    await f.engine.control({ agentId: "a", action: closeAction });
+    f.clock.advance(60_000);
+    expectedNow += 60_000;
+    const result = await f.engine.control({ agentId: "a", action: "set", text: `目标 ${index + 2}`, notify: true });
+    actualRevisions.push(result.goal!.revision);
+    actualCreatedAt.push(result.goal!.createdAt);
+    assert.equal(result.goal!.revision, index + 2, "每次关闭后重设 revision 持续单调递增");
+    assert.equal(result.goal!.createdAt, expectedNow, "每次重设 createdAt 都取本次 now");
+  }
+  assert.equal(f.sends.length, 4);
+  for (const [index, sent] of f.sends.entries()) {
+    const rev = index + 1;
+    assert.equal(sent.messageId, `session-workbench:goal-set:a:${rev}:n${rev}`, "四次重设都发 goal-set，且 messageId 随 revision 与 nonce 变化不重复");
+    assert.ok(sent.text.includes("会话目标已设置"));
+    assert.ok(!sent.text.includes("会话目标变更"));
+  }
+  assert.equal(new Set(f.sends.map(sent => sent.messageId)).size, 4, "四次 goal-set 的 messageId 互不相同");
+  const finalGoal = f.goal("a")!;
+  assert.equal(finalGoal.revision, 4);
+  assert.equal(finalGoal.createdAt, expectedNow);
+  assert.deepEqual(actualRevisions, [1, 2, 3, 4]);
+  assert.deepEqual(actualCreatedAt, [BASE, BASE + 60_000, BASE + 120_000, BASE + 180_000]);
+});
+
 test("delete 退出指令发送失败：目标已删除且执行态清空，统一脱敏报错，后续无续跑（R2-G5-04）", async () => {
   const f = setup();
   f.seed("a", { status: "running" });

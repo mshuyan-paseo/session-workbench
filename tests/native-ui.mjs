@@ -406,18 +406,41 @@ function nativeGoalRpc(input) {
   const write = doc => window.nativeSetAgentMetadata(agentId, { [NATIVE_GOAL_KEY]: doc });
   if (input.action === 'get') return Promise.resolve({ goal: existing });
   if (input.action === 'set') {
-    // 派单 89-B（R3-G4-01）：对齐 engine.setGoalTransaction（engine.ts:517-557）——
-    // 任意 existing（含 deleted/completed）作 base 继承 createdAt/revision；续跑计数/历史/loop/来源显式重置。
-    // 替身快照无 provider/model：lastActiveProvider 回退 existing、lastActiveModel 为 null（与 engine 同形）。
+    // R109（240-Q r2）：对齐 engine.buildActiveGoalDoc / clearExecutionFacts——
+    // 仅仍活跃可见（active === true && archivedAt === null，即 goalVisible）的旧目标沿用旧 createdAt 与旧文档基底；
+    // completed/deleted/cancelled 或已归档旧目标从 newGoalDoc 同形 fresh 文档开始：
+    // 仅 revision = (existing?.revision ?? 0) + 1、createdAt = now，绝不继承 paused/obstruction/retryPlan/
+    // failureStreak/lastSwitchId/switchRelay/remoteWait/waitingLocal/requirementWake 等旧执行事实。
+    // 替身快照无 provider/model：活跃替换沿用旧 lastActiveProvider；全新目标从 null 开始，lastActiveModel 恒为 null。
+    const activeExisting = existing && existing.active === true && existing.archivedAt === null ? existing : null;
+    const base = activeExisting
+      ? { ...activeExisting }
+      : {
+          version: 1, agentId, active: true, status: 'active', text: input.text,
+          revision: 1, createdAt: now, updatedAt: now, archivedAt: null,
+          lastActiveProvider: null, lastActiveModel: null, nativeGoalProvider: null,
+          continuationCount: 0, lastContinuedTurnId: null, origin: 'user',
+        };
+    // 对齐 engine.clearExecutionFacts(resetProgress/clearSuspension/clearWaiting/clearRequirementWake)
+    // 与 buildActiveGoalDoc 的显式覆盖：旧执行/暂停/阻碍/重试/换号/等待/自动回合/守卫/旧基线一律清空；
+    // fresh 基底不含这些字段，仅活跃旧目标可能带有，需逐项删除（生产 stripUndefinedDeep 后为无键）。
+    for (const key of [
+      'loop', 'retryPlan', 'failureStreak', 'recentContinuations', 'continuationIntent',
+      'awaitingAutoTurn', 'autoTurn', 'resumeRequestedAt', 'continuedTurnIds',
+      'paused', 'obstruction', 'remoteWait', 'waitingLocal', 'requirementWake',
+      'lastTurn', 'baselineTurnId', 'baselineAt', 'rationale', 'triggerMessageId', 'history',
+    ]) delete base[key];
+    // 活跃旧目标保留其非执行元数据（如 legacy maxContinuations、lastSwitchId/switchRelay）；fresh 目标不含这些旧字段。
+    // revision 单调递增（不回退 1）、noProgressCount 归零与 buildActiveGoalDoc 输出一致。
     const doc = {
-      version: 1, agentId, maxContinuations: 30,
-      ...(existing || {}),
+      ...base,
       text: input.text, active: true, status: 'active', archivedAt: null,
       revision: (existing?.revision ?? 0) + 1,
-      createdAt: existing?.createdAt ?? now, updatedAt: now,
-      continuationCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null, loop: undefined,
+      createdAt: activeExisting ? activeExisting.createdAt : now, updatedAt: now,
+      continuationCount: 0, noProgressCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null,
       origin: 'user', rationale: undefined, triggerMessageId: undefined, history: undefined,
-      lastActiveProvider: existing?.lastActiveProvider ?? null, lastActiveModel: null,
+      lastActiveProvider: activeExisting ? (activeExisting.lastActiveProvider ?? null) : null,
+      lastActiveModel: null,
     };
     write(doc);
     return Promise.resolve({ goal: doc });
@@ -1426,32 +1449,86 @@ try {
   await reqSheet.page.close();
   // ---- 派单 89-B（R3-G4-01）：原生 RPC 替身契约保真回归（与 browser G14/G15/R6 同型，对齐真实 engine/service）----
   const rpcSheet = await openPage('?workbench=goal');
-  await check('派单89-B N17: set 替换目标清零续跑计数/历史/loop/来源并保留 createdAt/revision（engine.setGoalTransaction 契约）', async () => {
-    const seeded = await rpcSheet.page.evaluate(() => window.nativeSeedGoal('a1', '旧目标', {
+  await check('派单89-B N17 / R109: set 仅活跃旧目标保留 createdAt/revision+1 并清旧执行事实；已关闭或归档旧目标重设为全新目标 createdAt=now、revision 仍递增', async () => {
+    // R109（240-Q r2）：与 engine.buildActiveGoalDoc 同口径——仅 goalVisible(existing)（active 且未归档）
+    // 沿用旧 createdAt 与旧文档基底；completed/deleted/cancelled/archived 旧目标从 newGoalDoc 同形 fresh 文档开始。
+    const stale = {
       origin: 'ai', rationale: '旧理由', triggerMessageId: 'msg-old',
-      history: [{ source: 'user', changeNote: '旧修订', text: '更旧目标', at: 1 }],
+      history: [{ source: 'ai', changeNote: '旧修订', text: '更旧目标', at: 1 }],
       loop: { state: 'stalled', reason: 'user_paused', since: 1, attempts: 0, lastTurnId: 't-old' },
+      paused: true,
+      obstruction: { reason: 'turn_failed', since: 1 },
+      retryPlan: { id: 'plan-old', at: 2, reason: 'turn_failed', failures: 2, firstFailureAt: 1, mode: 'transient' },
+      failureStreak: { count: 2, firstFailureAt: 1, kind: 'transient' },
+      recentContinuations: [1, 2],
+      noProgressCount: 2,
+      continuedTurnIds: ['t-old'],
+      continuationIntent: { key: 'intent-old', turnId: 't-old', at: 1, messageId: 'session-workbench:goal-continue:a1:r1-c1-deadbeef:n1', text: '旧续跑', action: 'goal-continue', attempts: 1, lastAttemptAt: 1 },
+      awaitingAutoTurn: true,
+      autoTurn: { turnId: 't-old', requirementDigest: 'old-req', childDigest: 'old-child' },
+      resumeRequestedAt: 1,
+      lastSwitchId: 'switch-old',
+      switchRelay: { id: 'provider:1:n1', at: 1 },
+      remoteWait: { hosts: [{ serverId: 'srv-old', label: '旧主机', connectedAt: null }] },
+      waitingLocal: true,
+      requirementWake: { remindedFingerprint: 'fp-old', remindedAt: 1, remindedCount: 1, remindedTurnId: 't-old', pending: { fingerprint: 'fp-old', messageId: 'session-workbench:goal-requirement-wake:a1:fp-old:n1', text: '旧提醒', at: 1, attempts: 0, deadline: 2 } },
+      lastTurn: { turnId: 't-old', outcome: 'failed', at: 1, message: '旧错误' },
+      baselineTurnId: 't-old', baselineAt: 1,
       lastContinuedTurnId: 't-old', continuationCount: 7,
-    }));
+      lastActiveProvider: 'antigravity', lastActiveModel: 'gemini-old', maxContinuations: 30,
+    };
+    const seeded = await rpcSheet.page.evaluate(({ stale }) => {
+      const old = Date.now() - 60_000;
+      return window.nativeSeedGoal('a1', '旧目标', { ...stale, revision: 4, createdAt: old, updatedAt: old });
+    }, { stale });
     const doc = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'set', text: '新目标' }))).goal;
-    assert.equal(doc.continuationCount, 0, 'set must reset continuationCount to 0');
-    assert.equal(doc.lastContinuedTurnId, null);
+    assert.equal(doc.continuationCount, 0, 'active replace must reset continuationCount to 0');
+    assert.equal(doc.lastContinuedTurnId, null, 'active replace must reset lastContinuedTurnId');
     assert.equal(doc.nativeGoalProvider, null);
-    assert.equal(doc.loop, undefined, 'set must clear loop');
+    assert.equal(doc.loop, undefined, 'active replace must clear legacy loop');
     assert.equal(doc.origin, 'user');
     assert.equal(doc.rationale, undefined);
     assert.equal(doc.triggerMessageId, undefined);
-    assert.equal(doc.history, undefined, 'set must clear revision history');
+    assert.equal(doc.history, undefined, 'active replace must clear revision history');
     assert.equal(doc.revision, seeded.revision + 1);
-    assert.equal(doc.createdAt, seeded.createdAt, 'createdAt must be preserved');
+    assert.equal(doc.createdAt, seeded.createdAt, 'active replace must preserve createdAt');
     assert.equal(doc.active, true); assert.equal(doc.status, 'active'); assert.equal(doc.archivedAt, null);
+    assert.equal(doc.noProgressCount, 0, 'active replace must reset noProgressCount');
+    for (const key of ['paused', 'obstruction', 'retryPlan', 'failureStreak', 'recentContinuations', 'continuedTurnIds', 'continuationIntent', 'awaitingAutoTurn', 'autoTurn', 'resumeRequestedAt', 'remoteWait', 'waitingLocal', 'requirementWake', 'lastTurn', 'baselineTurnId', 'baselineAt']) {
+      assert.equal(doc[key], undefined, `active replace must clear ${key}`);
+    }
+    // 关闭（deleted/completed/cancelled）或归档旧目标：revision 单调递增、createdAt 取新 now、旧事实全部清空。
     await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'delete' }));
     const deleted = await rpcSheet.page.evaluate(() => window.nativeGoalDoc('a1'));
-    const revived = (await rpcSheet.page.evaluate(() => window.nativeCallGoalRpc({ agentId: 'a1', action: 'set', text: '复活目标' }))).goal;
-    assert.equal(revived.revision, deleted.revision + 1);
-    assert.equal(revived.createdAt, deleted.createdAt);
-    assert.equal(revived.continuationCount, 0);
-    assert.equal(revived.history, undefined);
+    assert.equal(deleted.active, false);
+    const closedCases = [
+      { label: 'deleted', patch: { active: false, status: 'deleted' }, archived: false },
+      { label: 'completed', patch: { active: false, status: 'completed' }, archived: false },
+      { label: 'cancelled', patch: { active: false, status: 'cancelled' }, archived: false },
+      { label: 'archived', patch: { active: true, status: 'active' }, archived: true },
+    ];
+    const freshClearedKeys = ['loop', 'paused', 'obstruction', 'retryPlan', 'failureStreak', 'recentContinuations', 'continuedTurnIds', 'continuationIntent', 'awaitingAutoTurn', 'autoTurn', 'resumeRequestedAt', 'lastSwitchId', 'switchRelay', 'remoteWait', 'waitingLocal', 'requirementWake', 'lastTurn', 'baselineTurnId', 'baselineAt', 'rationale', 'triggerMessageId', 'history', 'maxContinuations'];
+    for (const closedCase of closedCases) {
+      const closed = await rpcSheet.page.evaluate(({ stale, label, patch, archived }) => {
+        const old = Date.now() - 120_000;
+        return window.nativeSeedGoal('a1', `${label} 旧目标`, { ...stale, ...patch, archivedAt: archived ? old : null, revision: 9, createdAt: old, updatedAt: old });
+      }, { stale, ...closedCase });
+      const beforeReset = await rpcSheet.page.evaluate(() => Date.now());
+      const revived = (await rpcSheet.page.evaluate(({ label }) => window.nativeCallGoalRpc({ agentId: 'a1', action: 'set', text: `${label} 新目标` }), { label: closedCase.label })).goal;
+      assert.equal(revived.revision, closed.revision + 1, `${closedCase.label}: revision must stay monotonic`);
+      assert.ok(revived.createdAt >= beforeReset, `${closedCase.label}: fresh goal createdAt must be the new now`);
+      assert.ok(revived.createdAt > closed.createdAt, `${closedCase.label}: createdAt must not inherit the closed/archived old doc value`);
+      assert.equal(revived.active, true); assert.equal(revived.status, 'active'); assert.equal(revived.archivedAt, null);
+      assert.equal(revived.text, `${closedCase.label} 新目标`);
+      assert.equal(revived.origin, 'user');
+      assert.equal(revived.continuationCount, 0);
+      assert.equal(revived.noProgressCount, 0);
+      assert.equal(revived.lastContinuedTurnId, null);
+      assert.equal(revived.nativeGoalProvider, null);
+      assert.equal(revived.lastActiveProvider, null, `${closedCase.label}: fresh goal must not inherit old provider`);
+      assert.equal(revived.lastActiveModel, null);
+      for (const key of freshClearedKeys) assert.equal(revived[key], undefined, `${closedCase.label}: fresh goal must clear old ${key}`);
+    }
     await rpcSheet.page.evaluate(() => window.nativeRemoveGoal('a1'));
   });
   await check('派单89-B N18: update 历史末条为新正文/默认 changeNote/上限 20/复活非生效文档/无文档拒绝（engine.control update 契约）', async () => {
