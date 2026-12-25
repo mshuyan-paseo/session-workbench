@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.7.3（2026-12-25）
 
 - **240-SW-r128 r2 / R128：问答卡片按刷屏风险动态分流——移除会冻结误导的 `agent.open.before` 静态快照态，落地无冻结每回合实时自检契约（纯问答答完即停不发卡；目标模式含运行中或等待自动重试 / 在跑等待中子会话 / 原生子代理 / 后台任务 / 未关闭开放需求 / 答完还要继续执行必发卡；分支 `feat/r128-qa-scroll-risk-gating`，在 r1 提交上追加新提交不 amend，基线 `origin/main` v0.7.2 `6bee460fa4e05872142d34eadc0da69eb531be`，版本保持 `0.7.2`；不改 `package.json`/lock/manifest/共享母版/共享向量/`client/choices/*`/R125 业务，不发版/不装插件/不重载/不重启 Paseo）**：
   - **架构止损（D1/D2/D3/Z1-Z4/W1 全部归零）**：真实 `@getpaseo/plugin@0.22.4` 的 `agent.open.before` 仅开会话/插件重载时运行一次（新代理尚未入库，`refresh()` 可能返回 `agent:null`），不会每回合重跑，`agent.turn.before` 只读不能改写 system prompt；r1 注入的「当前态：无风险请勿调用」会在纯聊天开局后中途开启目标模式或派子会话时成为冻结毒药。同时 r1 的 `obstruction===undefined` 误判带 `obstruction+retryPlan` 的等待自动重试活跃目标，宿主 `runningProviderSubagents` 原生子代理与未订阅子会话不在 `AgentSnapshotPayload`，服务端快照天然不完备；异步 `refresh()`/300ms 超时、畸形 metadata 攻击面与失真替身一并根治。**`index.server.ts` 与 `server/qa/index.ts` 恢复与 `origin/main` 零 diff**：撤回 `resolveScrollRisk`/`qaScrollRiskFromSnapshot`/`readScrollRisk`/`scrollRiskTimeoutMs`/超时常量及全部 `agents.get`/`agents.ref(agentId).refresh()` 注入，仅保留既有 `createQaHandlers({ tx })` 与 `qaAnswers.openBefore({ request: afterChoices })`。交互式顶层根会话始终挂载 `publish_qa_answer` + 同一份无冻结通用规范；`open.before` 零额外网络往返/写盘/发送/超时等待/冻结状态行；子会话/后台/历史/非交互仍严禁挂载与调用，能力降级原契约不变。
