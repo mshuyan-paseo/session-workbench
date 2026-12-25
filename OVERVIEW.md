@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.6.4（2026-12-25）
 
 - **派单 240-H / R98 共享脱敏母版同步与 v0.6.4 发布准备（2026-12-25，基线 `dev` R117 `97f3a42`，目标版本 v0.6.4）**：在 R117 已快进合入 `dev` 后，仅对 `session-workbench` 执行 `node scripts/sync-gates.mjs --apply --repos session-workbench` 与同范围 `--check`，将 `shared/private-text-redaction.ts` 同步为经 R90 原子晋升的 R98 权威共享脱敏母版（SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`，190,312 字节；取代历史 R76 `8d87cd82…`/140098 字节）。`tests/shared/path-redaction-vectors.json` 保持 `revision:"229-1"`、189,542 字节、SHA-256 `dcb110af…`、560 条向量不变；共享门禁/发布脚本与 `server/local-daemon-connection.ts` 随母仓模板按字节校验通过。R117 已获 240-F4 r2 独立终核 **0 必修 / 0 修复引入** 放行，原四个提交 `c7b281f`→`69fd431`→`75bb545`→`97f3a42` 完整保留；R98 同步仅做母版、测试与文档登记，业务源码零改动。
 - **R117 严格独立复审清零（240-F4-r117，同一分支 `fix/r117-sw-audit`，基于 `75bb545` 追加提交不 amend；版本保持 0.6.3）**：
