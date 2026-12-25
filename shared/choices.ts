@@ -417,11 +417,20 @@ export interface PendingChoicesSummary {
 
 const EMPTY_PENDING_SUMMARY: PendingChoicesSummary = Object.freeze({ count: 0, cardIds: [], earliestExpiresAt: null });
 
-/** 解析 CHOICES_METADATA_KEY 原始值；缺失/损坏/归档一律 null（fail-closed）。 */
-function activeChoiceDoc(rawMetadataValue: unknown): ChoicesDoc | null {
+/**
+ * 解析 CHOICES_METADATA_KEY 原始值；缺失/损坏/归档一律 null（fail-closed）。
+ * R117 S-01：传入 expectedAgentId 时同时核验 ChoicesDoc.agentId 归属（与 server/choices/store.ts、
+ * client/choices/choices-view.ts 对齐）；错属文档视同不存在，绝不采信其卡片。
+ */
+function activeChoiceDoc(rawMetadataValue: unknown, expectedAgentId?: string, requireOwner = false): ChoicesDoc | null {
   if (rawMetadataValue === undefined || rawMetadataValue === null) return null;
   const parsed = choicesDocSchema.safeParse(rawMetadataValue);
   if (!parsed.success || parsed.data.archivedAt !== null) return null;
+  if (requireOwner) {
+    if (typeof expectedAgentId !== "string" || expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId) return null;
+  } else if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) {
+    return null;
+  }
   return parsed.data;
 }
 
@@ -431,8 +440,8 @@ function isActiveChoiceCard(card: StoredChoiceCard, now: number): boolean {
 }
 
 /** 内部唯一权威：从 CHOICES_METADATA_KEY 的原始值解析活跃待确认卡（状态机派生，fail-closed）。 */
-function activeChoiceCards(rawMetadataValue: unknown, now: number): StoredChoiceCard[] {
-  const doc = activeChoiceDoc(rawMetadataValue);
+function activeChoiceCards(rawMetadataValue: unknown, now: number, expectedAgentId?: string, requireOwner = false): StoredChoiceCard[] {
+  const doc = activeChoiceDoc(rawMetadataValue, expectedAgentId, requireOwner);
   if (!doc) return [];
   return Object.values(doc.cards)
     .filter(card => isActiveChoiceCard(card, now))
@@ -447,8 +456,13 @@ function activeChoiceCards(rawMetadataValue: unknown, now: number): StoredChoice
  * 已归档、损坏或缺失一律不算；fail-closed 返回空数组。排序与 summarizePendingChoices 完全一致。
  * 需求 upsert 硬约束、需求守卫等待失联判定、顶部胶囊计数全部共用本函数，零额外 RPC。
  */
-export function listActiveChoiceCardIds(metadata: Readonly<Record<string, unknown>> | null | undefined, now: number): string[] {
-  return activeChoiceCards(metadata?.[CHOICES_METADATA_KEY], now).map(card => card.cardId);
+export function listActiveChoiceCardIds(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  now: number,
+  expectedAgentId: string,
+): string[] {
+  // R117 S-01：归属必填且默认拒绝——缺失/空/错属 owner 一律 fail-closed 空数组，绝不返回裸文档卡片。
+  return activeChoiceCards(metadata?.[CHOICES_METADATA_KEY], now, expectedAgentId, true).map(card => card.cardId);
 }
 
 /**
@@ -456,8 +470,13 @@ export function listActiveChoiceCardIds(metadata: Readonly<Record<string, unknow
  * 主键 createdAt 最大者（最新创建）；同一时间戳按 cards 写入顺序取末张。
  * 与 listActiveChoiceCardIds 共用同一活跃谓词；无活跃卡返回 undefined。
  */
-export function latestActiveChoiceCardId(metadata: Readonly<Record<string, unknown>> | null | undefined, now: number): string | undefined {
-  const doc = activeChoiceDoc(metadata?.[CHOICES_METADATA_KEY]);
+export function latestActiveChoiceCardId(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  now: number,
+  expectedAgentId: string,
+): string | undefined {
+  // R117 S-01：归属必填且默认拒绝——缺失/空/错属 owner 按无活跃卡返回 undefined。
+  const doc = activeChoiceDoc(metadata?.[CHOICES_METADATA_KEY], expectedAgentId, true);
   if (!doc) return undefined;
   let latest: StoredChoiceCard | undefined;
   for (const card of Object.values(doc.cards)) {
@@ -473,8 +492,8 @@ export function latestActiveChoiceCardId(metadata: Readonly<Record<string, unkno
  * 损坏/归属异常/缺失值 fail-closed 返回零计数，绝不猜测字段。
  * R112 起活跃判定复用 listActiveChoiceCardIds 同一状态机口径，杜绝两套判定漂移。
  */
-export function summarizePendingChoices(rawMetadataValue: unknown, now: number): PendingChoicesSummary {
-  const pending = activeChoiceCards(rawMetadataValue, now);
+export function summarizePendingChoices(rawMetadataValue: unknown, now: number, expectedAgentId?: string): PendingChoicesSummary {
+  const pending = activeChoiceCards(rawMetadataValue, now, expectedAgentId);
   if (pending.length === 0) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
   let earliest = pending[0]!.expiresAt;
   for (const card of pending) if (card.expiresAt < earliest) earliest = card.expiresAt;

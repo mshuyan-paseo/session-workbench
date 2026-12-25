@@ -458,7 +458,7 @@ function normalizedIdSet(values: readonly string[] | undefined, lowerCase: boole
 export function buildRequirementWakeFingerprint(
   empty: readonly RequirementWakeFingerprintFact[],
   unassigned: readonly RequirementWakeFingerprintUnassigned[] = [],
-  waitingWithoutCard: readonly Pick<RequirementWakeItemFact, "id" | "revision">[] = [],
+  waitingWithoutCard: readonly (Pick<RequirementWakeItemFact, "id"> & { waitingCardId?: unknown; revision?: number })[] = [],
 ): string | null {
   if (empty.length === 0 && waitingWithoutCard.length === 0) return null;
   const items = [...empty].sort((a, b) => compareIds(a.id, b.id)).map(item => [
@@ -483,11 +483,17 @@ export function buildRequirementWakeFingerprint(
     // 仅空着/未归属事实：字节级保持既有 v2 指纹，既有去重与 v1 迁移不受 R112 影响。
     return sha256Hex(JSON.stringify({ v: 2, items, unassigned: unassignedCanonical })).slice(0, 16);
   }
-  // R112：空着 + 待确认失联同组时使用扩展稳定指纹。空着条目继续使用不含 revision 的 v2 语义事实；
-  // 失联条目沿用 R112 固定前缀 token（waiting_without_card:id:revision），成员/状态/修订变化即新事实组。
+  // R112 + R117 Y-01：空着 + 待确认失联同组时使用扩展稳定指纹。空着条目继续使用不含 revision 的 v2 语义事实；
+  // 失联条目只编码纯语义事实：id + 绑定状态（unbound / bound:<waitingCardId 稳定摘要>），绝不含全量写盘版本号
+  // revision。普通改标题/remaining/changeNote 或自动解除依赖导致 revision+1 均保持同一事实组与提醒预算；
+  // 真正从失联未绑定变绑定、换绑另一张卡才视为语义变化开新组。摘要不进入展示正文。
   const waitingWithoutCardCanonical = [...waitingWithoutCard]
     .sort((a, b) => compareIds(a.id, b.id))
-    .map(item => `waiting_without_card:${item.id}:${Number.isFinite(item.revision) ? item.revision : 0}`);
+    .map(item => {
+      const boundCardId = typeof item.waitingCardId === "string" ? item.waitingCardId.trim() : "";
+      const binding = boundCardId.length > 0 ? `bound:${sha256Hex(boundCardId).slice(0, 16)}` : "unbound";
+      return `waiting_without_card:${item.id}:${binding}`;
+    });
   return sha256Hex(JSON.stringify({ v: 3, items, unassigned: unassignedCanonical, waitingWithoutCard: waitingWithoutCardCanonical })).slice(0, 16);
 }
 
@@ -498,11 +504,12 @@ export function fingerprintEmptyFacts(empty: readonly RequirementWakeFingerprint
 
 /**
  * R112：空着需求 + 待确认失联（waiting_without_card）合并稳定指纹入口。
- * 仅空着时与 v2 fingerprintEmptyFacts 完全一致；失联条目使用 waiting_without_card:id:revision token。
+ * 仅空着时与 v2 fingerprintEmptyFacts 完全一致；失联条目使用纯语义 token
+ * waiting_without_card:id:unbound 或 waiting_without_card:id:bound:<sha256(waitingCardId) 前16位>，不含 revision。
  */
 export function fingerprintRequirementWakeFacts(
   empty: readonly RequirementWakeFingerprintFact[],
-  waitingWithoutCard: readonly Pick<RequirementWakeItemFact, "id" | "revision">[] = [],
+  waitingWithoutCard: readonly (Pick<RequirementWakeItemFact, "id"> & { waitingCardId?: unknown; revision?: number })[] = [],
 ): string | null {
   return buildRequirementWakeFingerprint(empty, [], waitingWithoutCard);
 }

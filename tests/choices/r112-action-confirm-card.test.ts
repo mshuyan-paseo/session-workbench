@@ -50,13 +50,13 @@ function choicesDoc(cards: Record<string, unknown>, patch: Record<string, unknow
 
 test("R112 listActiveChoiceCardIds: 只认 deriveChoiceCardView.state==='awaiting'，排除已提交/发送失败/已撤回/已过期/已归档/损坏/缺键", () => {
   const listActive = (choices as any).listActiveChoiceCardIds as
-    | ((metadata: Readonly<Record<string, unknown>> | null | undefined, now: number) => string[])
+    | ((metadata: Readonly<Record<string, unknown>> | null | undefined, now: number, expectedAgentId: string) => string[])
     | undefined;
-  assert.equal(typeof listActive, "function", "shared/choices.ts 必须导出唯一权威 listActiveChoiceCardIds(metadata, now)");
-  assert.deepEqual(listActive!(undefined, NOW), []);
-  assert.deepEqual(listActive!(null, NOW), []);
-  assert.deepEqual(listActive!({ "other-plugin": { cards: {} } }, NOW), []);
-  assert.deepEqual(listActive!({ [choices.CHOICES_METADATA_KEY]: { version: 1, broken: true } }, NOW), []);
+  assert.equal(typeof listActive, "function", "shared/choices.ts 必须导出唯一权威 listActiveChoiceCardIds(metadata, now, expectedAgentId)");
+  assert.deepEqual(listActive!(undefined, NOW, "a1"), []);
+  assert.deepEqual(listActive!(null, NOW, "a1"), []);
+  assert.deepEqual(listActive!({ "other-plugin": { cards: {} } }, NOW, "a1"), []);
+  assert.deepEqual(listActive!({ [choices.CHOICES_METADATA_KEY]: { version: 1, broken: true } }, NOW, "a1"), []);
 
   const doc = choicesDoc({
     "c-2": storedCard("c-2", { createdAt: NOW - 500 }),
@@ -71,7 +71,7 @@ test("R112 listActiveChoiceCardIds: 只认 deriveChoiceCardView.state==='awaitin
     }),
   });
   const metadata = { [choices.CHOICES_METADATA_KEY]: doc };
-  const active = listActive!(metadata, NOW);
+  const active = listActive!(metadata, NOW, "a1");
   assert.deepEqual(active, ["c-1", "c-2"]);
   // 与既有待确认汇总同口径：状态机里的 canonical awaiting 才计入。
   const summary = choices.summarizePendingChoices(doc, NOW);
@@ -81,7 +81,10 @@ test("R112 listActiveChoiceCardIds: 只认 deriveChoiceCardView.state==='awaitin
   assert.equal(choices.deriveChoiceCardView(doc.cards["c-5"] as any, NOW, false).state, "expired");
   assert.equal(choices.deriveChoiceCardView(doc.cards["c-6"] as any, NOW, false).state, "send_failed");
   // 归档文档全部不算活跃。
-  assert.deepEqual(listActive!({ [choices.CHOICES_METADATA_KEY]: choicesDoc(doc.cards, { archivedAt: NOW }) }, NOW), []);
+  assert.deepEqual(listActive!({ [choices.CHOICES_METADATA_KEY]: choicesDoc(doc.cards, { archivedAt: NOW }) }, NOW, "a1"), []);
+  // R117 S-01：归属错配/缺失默认拒绝，即使同一个 awaiting 文档也不计入。
+  assert.deepEqual(listActive!(metadata, NOW, "agent-other"), []);
+  assert.deepEqual(listActive!(metadata, NOW, undefined as any), []);
 });
 
 test("R112 行动确认卡: single 已支持 1 项 + defaultChecked:true + confirm/defer，默认草稿已勾选，点一次主按钮即提交并唤醒主控", async () => {
@@ -150,7 +153,7 @@ test("R112 行动确认卡: single 已支持 1 项 + defaultChecked:true + confi
 
 test("R112 活跃计数: 1 项行动确认卡被 listActiveChoiceCardIds 计入；提交/撤回/过期后立即移出", async () => {
   const listActive = (choices as any).listActiveChoiceCardIds as
-    | ((metadata: Readonly<Record<string, unknown>> | null | undefined, now: number) => string[])
+    | ((metadata: Readonly<Record<string, unknown>> | null | undefined, now: number, expectedAgentId: string) => string[])
     | undefined;
   assert.equal(typeof listActive, "function");
   const f = await fixture();
@@ -158,18 +161,18 @@ test("R112 活跃计数: 1 项行动确认卡被 listActiveChoiceCardIds 计入�
     const created = await f.callTool("a1", ACTION_CONFIRM_INPUT);
     const cardId = created.cardId as string;
     const metadataNow = () => f.paseo.agents.get("a1")!.metadata;
-    assert.deepEqual(listActive!(metadataNow(), Date.now()), [cardId]);
+    assert.deepEqual(listActive!(metadataNow(), Date.now(), "a1"), [cardId]);
     assert.equal(choices.summarizePendingChoices(metadataNow()[choices.CHOICES_METADATA_KEY], Date.now()).count, 1);
 
     const submitted = await f.callControl({
       agentId: "a1", action: "submit", cardId, actionId: "confirm", selectedIds: ["done"],
     });
     assert.equal(submitted.card.state, "submitted");
-    assert.deepEqual(listActive!(metadataNow(), Date.now()), []);
+    assert.deepEqual(listActive!(metadataNow(), Date.now(), "a1"), []);
 
     const second = await f.callTool("a1", { ...ACTION_CONFIRM_INPUT, title: "第二张行动确认" });
     const secondId = second.cardId as string;
-    assert.deepEqual(listActive!(metadataNow(), Date.now()), [secondId]);
+    assert.deepEqual(listActive!(metadataNow(), Date.now(), "a1"), [secondId]);
     // 撤回走公开 resolve_user_choices 工具入口。
     const resolveTool = f.opened.tools.find((tool: any) => tool.name === choices.RESOLVE_CHOICES_TOOL) as any;
     assert.ok(resolveTool, "根会话应附着 resolve_user_choices");
@@ -179,15 +182,15 @@ test("R112 活跃计数: 1 项行动确认卡被 listActiveChoiceCardIds 计入�
     );
     assert.equal(withdrawn.structuredContent.ok, true, JSON.stringify(withdrawn.structuredContent));
     assert.equal(withdrawn.structuredContent.state, "resolved");
-    assert.deepEqual(listActive!(metadataNow(), Date.now()), []);
+    assert.deepEqual(listActive!(metadataNow(), Date.now(), "a1"), []);
 
     const third = await f.callTool("a1", { ...ACTION_CONFIRM_INPUT, title: "第三张行动确认" });
     const thirdId = third.cardId as string;
-    assert.deepEqual(listActive!(metadataNow(), Date.now()), [thirdId]);
+    assert.deepEqual(listActive!(metadataNow(), Date.now(), "a1"), [thirdId]);
     const doc = f.paseo.readDoc("a1")!;
     doc.cards[thirdId]!.expiresAt = Date.now() - 1;
     f.paseo.seedDoc("a1", doc);
-    assert.deepEqual(listActive!(metadataNow(), Date.now()), []);
+    assert.deepEqual(listActive!(metadataNow(), Date.now(), "a1"), []);
     assert.equal(choices.summarizePendingChoices(metadataNow()[choices.CHOICES_METADATA_KEY], Date.now()).count, 0);
   } finally {
     await f.dispose();

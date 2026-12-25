@@ -6,6 +6,11 @@
 
 ### Unreleased
 
+- **R117 增量并入（240-F4-v063 独立终核，同一分支 `fix/r117-sw-audit`，版本保持 0.6.3）**：
+  - **Y-01（修复引入）**：`shared/requirement-wake.ts` 的 `waiting_without_card` v3 指纹 token 由 `waiting_without_card:id:revision` 改为纯语义事实 `waiting_without_card:id:unbound` 或 `waiting_without_card:id:bound:<sha256(trim(waitingCardId)) 前16位>`，彻底移除写盘版本号 `revision`；普通更新 remaining/标题/备注或自动解除依赖/改指导致 revision+1 不再重置提醒预算，count=2 → 新回合 count=3 → 再新回合静默；未绑定/换绑另一张卡仍区分事实组；仅空着/未归属的 v2 指纹字节不变。
+  - **S-01（建议）**：`shared/choices.ts` 的 `activeChoiceDoc`/`activeChoiceCards`/`listActiveChoiceCardIds`/`latestActiveChoiceCardId`/`summarizePendingChoices` 增加 `expectedAgentId` 归属校验，`ChoicesDoc.agentId` 错属按无活跃卡 fail-closed；`server/requirements/service.ts` 硬闸门/自动绑定、`server/goal/engine.ts` 守卫与 `fingerprintOf`/`liveOf`/`hostReadyForDelivery` 摘要、`client/goal/live-runtime.ts`、`client/goal/goal-view.ts`（`pendingChoicesLiveFromMetadata` 新增可选 `expectedAgentId`）、`client/choices/pending-choices.tsx` 全部传当前 `agentId`。
+  - **验证**：新增 `tests/requirements/r117-y01-wake-fingerprint.test.ts`（3）、`tests/requirements/r117-s01-active-card-owner.test.ts`（3）、`tests/goal/r117-active-card-owner.test.ts`（3）共 9 条；先红基线 requirements 6/6 失败、goal 2 失败/1 通过 → 实现后 9/9 全绿，完整门禁与报告见 `artifacts/work-240-SW-r117/report-240-SW-r117.md`（不入 Git）。
+
 - **R117 / 240-F4 全量终审缺陷根治（分支 `fix/r117-sw-audit`，基于 v0.6.3 `53c74f9`，版本号与依赖锁保持基线不变）**：
   - **M-01**：新增 `server/host-delivery.ts` 统一严格送达证据与未定回执识别；`server/choices/service.ts` 的 `pending` 恢复、`send_failed` 重试前、外发抛 `outcome_unknown`/`key_conflict`/重复/待定/超时结果均先核对时间线与 `queue.list`：accepted/queued 补记 `sent` 零重发，未知/真正 absent 才按规则转可重试 `failed` 或同号重发；本地有界超时后的迟到成功自动幂等收敛。`delivery-probe.ts` 新增 `queued` 结果与队列查询失败 fail-closed，绝不把宿主仍持有的消息误判 absent。
   - **M-02**：`server/choices/delivery-probe.ts` 与 `server/goal/delivery.ts` 共用同一严格契约：仅 `item.type==="user_message"`、同 id、非 rejected、`entry.turnId` 非空才 `delivered`；rejected/无 turnId/畸形/异常一律 `unknown`，队列项对目标续跑/R88 只作未完成证据返回 `unknown`，绝不虚增 `continuationCount`/`remindedCount`。

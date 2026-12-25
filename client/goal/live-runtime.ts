@@ -185,7 +185,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     const incomingMetadata = metadataRecord(agent.metadata);
     // 优先最新有效数据：部分 upsert 未携带 metadata 时保留既有有效元数据，不丢失待确认状态。
     const metadata = incomingMetadata ?? prev?.metadata ?? null;
-    const pendingChoices = summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], Date.now());
+    const pendingChoices = summarizePendingChoices(metadata?.[CHOICES_METADATA_KEY], Date.now(), agent.id ?? "");
     const next: GoalLiveFields = {
       waitingOn: agent.waitingOn,
       localWaitingOn: agent.localWaitingOn,

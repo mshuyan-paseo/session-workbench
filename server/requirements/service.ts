@@ -877,8 +877,9 @@ export class RequirementService {
       const snapshot = await this.store.readSessionSnapshotLocked(agentId);
       const doc = snapshot.doc ?? newRequirementSessionDoc(agentId);
       const now = Date.now();
-      const activeChoiceCardIds = new Set(listActiveChoiceCardIds(snapshot.metadata, now));
-      const latestActiveCardId = latestActiveChoiceCardId(snapshot.metadata, now);
+      // R117 S-01：传入当前 agentId 校验 ChoicesDoc.agentId 归属；错属 choices 文档按无活跃卡 fail-closed。
+      const activeChoiceCardIds = new Set(listActiveChoiceCardIds(snapshot.metadata, now, agentId));
+      const latestActiveCardId = latestActiveChoiceCardId(snapshot.metadata, now, agentId);
       const byId = new Map(doc.items.map(item => [item.id, item]));
       const errors: string[] = [];
       const seen = new Set<string>();

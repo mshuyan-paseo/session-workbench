@@ -34,10 +34,12 @@ function metadataRecord(value: unknown): Readonly<Record<string, unknown>> | nul
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : null;
 }
 
-function validChoicesDoc(raw: unknown): { updatedAt: number } | null {
+function validChoicesDoc(raw: unknown, expectedAgentId?: string): { updatedAt: number } | null {
   if (raw === undefined || raw === null) return null;
   const parsed = choicesDocSchema.safeParse(raw);
-  return parsed.success ? { updatedAt: parsed.data.updatedAt } : null;
+  if (!parsed.success) return null;
+  if (expectedAgentId !== undefined && parsed.data.agentId !== expectedAgentId) return null;
+  return { updatedAt: parsed.data.updatedAt };
 }
 
 export interface PendingChoicesLiveProjection {
@@ -57,17 +59,18 @@ export function pendingChoicesLiveFromMetadata(
   metadataFromAgent: unknown,
   metadataFromStore: unknown,
   now: number,
+  expectedAgentId?: string,
 ): PendingChoicesLiveProjection {
   const rawAgent = metadataRecord(metadataFromAgent)?.[CHOICES_METADATA_KEY];
   const rawStore = metadataRecord(metadataFromStore)?.[CHOICES_METADATA_KEY];
-  const docAgent = validChoicesDoc(rawAgent);
-  const docStore = validChoicesDoc(rawStore);
+  const docAgent = validChoicesDoc(rawAgent, expectedAgentId);
+  const docStore = validChoicesDoc(rawStore, expectedAgentId);
   let selected: unknown;
   if (docAgent && docStore) selected = docStore.updatedAt > docAgent.updatedAt ? rawStore : rawAgent;
   else if (docStore) selected = rawStore;
   else if (docAgent) selected = rawAgent;
   else selected = rawAgent !== undefined ? rawAgent : rawStore;
-  const summary = summarizePendingChoices(selected, now);
+  const summary = summarizePendingChoices(selected, now, expectedAgentId);
   return { pendingChoicesCount: summary.count, pendingChoicesEarliestExpiresAt: summary.earliestExpiresAt };
 }
 
@@ -98,7 +101,7 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
   // 派单 196：前端投影补齐待确认卡片状态（useAgent snapshot.metadata 与 store 全量 metadata 优选最新有效文档），
   // 否则服务端已 waiting_user 时前端仍按上一回合 completed 误显示「续跑中」。
   const now = Date.now();
-  const pendingChoices = pendingChoicesLiveFromMetadata(snapshot?.metadata, extra?.metadata, now);
+  const pendingChoices = pendingChoicesLiveFromMetadata(snapshot?.metadata, extra?.metadata, now, agentId);
   const live: GoalLiveSnapshot | null = goal && snapshot && extraReady ? {
     status: snapshot.status,
     backgroundWork: snapshot.backgroundWork ?? null,

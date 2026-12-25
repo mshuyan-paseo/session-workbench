@@ -824,7 +824,7 @@ export class GoalEngine {
       const current = latestGoal?.continuationIntent;
       if (!latestGoal || !goalVisible(latestGoal) || latestGoal.paused === true || !current || current.sentAt !== undefined
         || current.messageId !== messageId || current.text !== text || current.action !== action) return false;
-      const live = this.liveOf(latestSnap);
+      const live = this.liveOf(latestSnap, agentId);
       if (!(live.status === "idle" || live.status === "closed" || live.status === "error")) return false;
       if (live.nextTurnPending === true || (live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || (live.backgroundWork?.count ?? 0) > 0) return false;
     }
@@ -2040,7 +2040,7 @@ export class GoalEngine {
   }
 
   private fingerprintOf(agent: GoalAgentListItem, goal: GoalDoc): string {
-    const pendingChoices = summarizePendingChoices(agent.metadata?.[CHOICES_METADATA_KEY], this.clock.now());
+    const pendingChoices = summarizePendingChoices(agent.metadata?.[CHOICES_METADATA_KEY], this.clock.now(), agent.id ?? "");
     return JSON.stringify([
       agent.status, agent.provider ?? "", agent.model ?? "", goal.lastActiveProvider ?? "", goal.lastActiveModel ?? "",
       goal.revision, goal.continuationCount,
@@ -2145,7 +2145,7 @@ export class GoalEngine {
     const rt = this.runtimeOf(id);
     rt.evictAfterSend = false;
     rt.lastDoc = goal;
-    rt.lastLive = this.liveOf(agent);
+    rt.lastLive = this.liveOf(agent, id);
     rt.remoteProbe = null;
     rt.deferUntil = this.clock.now() + this.debounceMs;
     if (rt.running) rt.rerun = true;
@@ -2186,8 +2186,11 @@ export class GoalEngine {
     return snapshot.archived === true || (snapshot.archivedAt !== undefined && snapshot.archivedAt !== null);
   }
 
-  private liveOf(snapshot: Pick<GoalAgentSnapshot, "status" | "nextTurnPending" | "waitingOn" | "localWaitingOn" | "backgroundWork" | "pendingPermissions" | "metadata">): GoalLiveSnapshot {
-    const pendingChoices = summarizePendingChoices(snapshot.metadata?.[CHOICES_METADATA_KEY], this.clock.now());
+  private liveOf(
+    snapshot: Pick<GoalAgentSnapshot, "status" | "nextTurnPending" | "waitingOn" | "localWaitingOn" | "backgroundWork" | "pendingPermissions" | "metadata">,
+    expectedAgentId?: string,
+  ): GoalLiveSnapshot {
+    const pendingChoices = summarizePendingChoices(snapshot.metadata?.[CHOICES_METADATA_KEY], this.clock.now(), expectedAgentId);
     return {
       status: snapshot.status,
       nextTurnPending: snapshot.nextTurnPending,
@@ -2384,8 +2387,8 @@ export class GoalEngine {
       turn: { endedNormally: true, handledRequirementIds: handledIds, turnId: goal.lastTurn?.turnId ?? null },
       user: { justMessaged },
       requirements,
-      // R112：与 snap 同一份 refresh 快照解析活跃待确认卡，零额外 RPC；状态机唯一权威口径。
-      activeChoiceCardIds: listActiveChoiceCardIds(snap.metadata, this.clock.now()),
+      // R112/R117 S-01：与 snap 同一份 refresh 快照解析活跃待确认卡并校验 ChoicesDoc.agentId 归属，零额外 RPC；状态机唯一权威口径。
+      activeChoiceCardIds: listActiveChoiceCardIds(snap.metadata, this.clock.now(), agentId),
       children: probe.children,
       observation: probe.observation,
       previous: {
@@ -2697,7 +2700,7 @@ export class GoalEngine {
       return;
     }
     this.syncGuardTarget(agentId, snap.provider, goal);
-    let live = this.liveOf(snap);
+    let live = this.liveOf(snap, agentId);
     rt.lastDoc = goal;
     rt.lastLive = live;
     let now = this.clock.now();
@@ -2869,7 +2872,7 @@ export class GoalEngine {
       }
     }
 
-    live = this.liveOf(snap);
+    live = this.liveOf(snap, agentId);
     rt.lastLive = live;
     const waitingNow = hasWaitingWork(goal, live);
     let guardDecision: RequirementWakeDecision | null = null;
@@ -3016,7 +3019,7 @@ export class GoalEngine {
     if (!freshSnap || this.isArchivedSnapshot(freshSnap)) return;
     const freshDoc = parseGoalDoc(freshSnap.metadata, agentId);
     if (!goalVisible(freshDoc)) return;
-    const freshLive = this.liveOf(freshSnap);
+    const freshLive = this.liveOf(freshSnap, agentId);
     if (hasWaitingWork(freshDoc, freshLive)) return;
     const pre = decide({ doc: freshDoc, live: freshLive }, this.clock.now(), this.windowMs, this.cadence);
     if (pre.state !== "resuming" || pre.action !== "continue") return;
@@ -3031,7 +3034,7 @@ export class GoalEngine {
       const switchOverride = fresh.switchRelay !== undefined;
       const planOverride = !switchOverride && !resumeOverride && fresh.retryPlan !== undefined && fresh.retryPlan.at <= now;
       if (fresh.paused === true || (fresh.obstruction !== undefined && !planOverride)) return;
-      if (!(await hostReadyForDelivery(this.api(), agentId, fresh, s => this.liveOf(s), s => this.isArchivedSnapshot(s))).ok) return;
+    if (!(await hostReadyForDelivery(this.api(), agentId, fresh, s => this.liveOf(s, agentId), s => this.isArchivedSnapshot(s))).ok) return;
       const authKey = switchOverride && fresh.switchRelay
         ? `switch:${fresh.switchRelay.id}:${turnKeyOf(fresh.lastTurn)}`
         : planOverride && fresh.retryPlan
@@ -3124,7 +3127,7 @@ export class GoalEngine {
     const committed = await this.commitAcceptedContinuation(agentId, identity, this.clock.now(), freshSnap);
     if (committed) {
       const rt = this.runtimes.get(agentId);
-      if (rt) { rt.preAuth = null; rt.lastLive = this.liveOf(freshSnap); }
+      if (rt) { rt.preAuth = null; rt.lastLive = this.liveOf(freshSnap, agentId); }
     }
     return committed;
   }
@@ -3154,7 +3157,7 @@ export class GoalEngine {
     const identity = intent.messageId;
     if (expectedMessageId !== undefined && identity !== expectedMessageId) return;
     if (this.runtimes.get(agentId)?.sending) return;
-    const decision = decide({ doc: goal, live: this.liveOf(snap) }, this.clock.now(), this.windowMs, this.cadence);
+    const decision = decide({ doc: goal, live: this.liveOf(snap, agentId) }, this.clock.now(), this.windowMs, this.cadence);
     if (decision.state === "blocked" && decision.reason === "delivery_unknown") {
       if (!goal.obstruction) {
         await this.patchGoal(agentId, (fresh, at) => fresh.paused === true || fresh.obstruction ? null : stripUndefinedDeep({ ...fresh, updatedAt: at, obstruction: { reason: "delivery_unknown", since: at } }));
@@ -3174,7 +3177,7 @@ export class GoalEngine {
       const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       const current = fresh?.continuationIntent;
       if (!fresh || !current || current.sentAt !== undefined || current.messageId !== identity || typeof current.text !== "string") return;
-      if (!(await hostReadyForDelivery(this.api(), agentId, fresh, s => this.liveOf(s), s => this.isArchivedSnapshot(s))).ok) return;
+    if (!(await hostReadyForDelivery(this.api(), agentId, fresh, s => this.liveOf(s, agentId), s => this.isArchivedSnapshot(s))).ok) return;
       const at = this.clock.now();
       const next: GoalDoc = stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
       await tx.write({ [GOAL_METADATA_KEY]: next });

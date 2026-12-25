@@ -37,7 +37,7 @@ export function usePendingChoiceState(agentId: string, hostId: string): PendingC
   const now = Date.now();
   const parsed = choicesDocSchema.safeParse(raw);
   const doc = parsed.success && parsed.data.agentId === agentId ? parsed.data : null;
-  const summary = summarizePendingChoices(raw, now);
+  const summary = summarizePendingChoices(raw, now, agentId);
   const pendingViews = doc
     ? summary.cardIds.map(id => doc.cards[id]).filter((card): card is NonNullable<typeof card> => Boolean(card)).map(card => deriveChoiceCardView(card, now, false))
     : [];
