@@ -22,6 +22,7 @@ import {
   type GoalRetryPlan,
   type GoalStopReason,
   type GoalRequirementWakePending,
+  type GoalRequirementWake,
 } from "../../shared/goal/contracts.ts";
 import {
   appendRecentContinuation,
@@ -42,6 +43,7 @@ import {
   judgeRequirementWake,
   isRequirementWakeMessageId,
   REQUIREMENT_WAKE_ACTION,
+  REQUIREMENT_WAKE_MAX_REMINDERS,
   REQUIREMENT_WAKE_MESSAGE_PREFIX,
   type RequirementWakeDecision,
   type RequirementWakeFacts,
@@ -1919,8 +1921,10 @@ export class GoalEngine {
       goal.remoteWait?.offline?.join(",") ?? "", goal.remoteWait?.unconfirmed === true, goal.remoteWait?.childrenUnknown === true,
       goal.waitingLocal === true,
       goal.requirementWake?.remindedFingerprint ?? "", goal.requirementWake?.remindedAt ?? "",
+      goal.requirementWake?.remindedCount ?? "", goal.requirementWake?.remindedTurnId ?? "",
       goal.requirementWake?.pending?.fingerprint ?? "", goal.requirementWake?.pending?.messageId ?? "",
       goal.requirementWake?.pending?.attempts ?? "", goal.requirementWake?.pending?.lastAttemptAt ?? "",
+      goal.requirementWake?.pending?.turnId ?? "",
       agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork?.count ?? "", agent.nextTurnPending ?? false,
       Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : "",
       pendingChoices.count, pendingChoices.earliestExpiresAt ?? "",
@@ -2219,6 +2223,7 @@ export class GoalEngine {
       effectiveBlockedBy: effectiveBlockedBy(item, byId).map(entry => entry.id),
       latestNote: item.latestNote,
       revision: item.revision,
+      assignees: item.assignees,
     }));
     const probe = await probeRequirementChildren(this.api(), agentId);
     if (this.disposed) return null;
@@ -2228,7 +2233,7 @@ export class GoalEngine {
     const facts: RequirementWakeFacts = {
       goal: { visible: true, paused: false, stopped: false, lastTurnOutcome: goal.lastTurn.outcome },
       main: { settled: true },
-      turn: { endedNormally: true, handledRequirementIds: handledIds },
+      turn: { endedNormally: true, handledRequirementIds: handledIds, turnId: goal.lastTurn?.turnId ?? null },
       user: { justMessaged },
       requirements,
       children: probe.children,
@@ -2237,9 +2242,29 @@ export class GoalEngine {
         remindedFingerprint: state?.remindedFingerprint ?? null,
         pendingFingerprint: state?.pending && isRequirementWakeMessageId(state.pending.messageId) ? state.pending.fingerprint : null,
         abandonedFingerprint: state?.abandonedFingerprint ?? null,
+        remindedCount: state?.remindedCount,
+        remindedTurnId: state?.remindedTurnId,
       },
     };
     return judgeRequirementWake(facts);
+  }
+
+  /**
+   * R92.3：确认送达后的唯一持久状态。同一指纹累计 +1（封顶 3），新指纹从 1 开始；记录本次提醒对应的主控回合。
+   * 旧文档没有 remindedCount 时按已提醒 1 次兼容。
+   */
+  private requirementWakeDeliveredState(wake: GoalRequirementWake | undefined, fingerprint: string, turnId: string | null, at: number): GoalRequirementWake {
+    const sameFingerprint = wake?.remindedFingerprint === fingerprint;
+    const rawCount = wake?.remindedCount;
+    const previousCount = sameFingerprint
+      ? (typeof rawCount === "number" && Number.isFinite(rawCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(rawCount))) : 1)
+      : 0;
+    return {
+      remindedFingerprint: fingerprint,
+      remindedAt: at,
+      remindedCount: Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, previousCount + 1),
+      remindedTurnId: turnId,
+    };
   }
 
   private async markRequirementWakeDelivered(agentId: string, messageId: string): Promise<boolean> {
@@ -2248,7 +2273,8 @@ export class GoalEngine {
       const pending = fresh.requirementWake?.pending;
       if (!pending || pending.messageId !== messageId) return null;
       marked = true;
-      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: { remindedFingerprint: pending.fingerprint, remindedAt: at } });
+      const turnId = pending.turnId !== undefined ? pending.turnId : (fresh.lastTurn?.turnId ?? null);
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: this.requirementWakeDeliveredState(fresh.requirementWake, pending.fingerprint, turnId, at) });
     });
     return marked;
   }
@@ -2267,7 +2293,10 @@ export class GoalEngine {
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
       if (!wake || (wake.remindedFingerprint === undefined && wake.abandonedFingerprint === undefined)) return null;
-      const { remindedFingerprint: _fingerprint, remindedAt: _at, abandonedFingerprint: _abandoned, abandonedAt: _abandonedAt, ...rest } = wake;
+      const {
+        remindedFingerprint: _fingerprint, remindedAt: _at, remindedCount: _count, remindedTurnId: _turnId,
+        abandonedFingerprint: _abandoned, abandonedAt: _abandonedAt, ...rest
+      } = wake;
       return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: Object.keys(rest).length > 0 ? rest : undefined });
     });
   }
@@ -2368,13 +2397,20 @@ export class GoalEngine {
       if (!fresh || !goalVisible(fresh) || fresh.paused === true) return;
       if (fresh.obstruction && STOPPED_REASONS.has(fresh.obstruction.reason)) return;
       if (fresh.requirementWake?.pending) return;
-      if (fresh.requirementWake?.remindedFingerprint === decision.fingerprint || fresh.requirementWake?.abandonedFingerprint === decision.fingerprint) return;
+      if (fresh.requirementWake?.abandonedFingerprint === decision.fingerprint) return;
+      // R92.3：同一指纹再次提醒时，若持久计数已达到本次判定应写入的次数（并发/重复投递），或已达上限，则不再新建 pending。
+      if (fresh.requirementWake?.remindedFingerprint === decision.fingerprint) {
+        const rawCount = fresh.requirementWake.remindedCount;
+        const persistedCount = typeof rawCount === "number" && Number.isFinite(rawCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(rawCount))) : 1;
+        if (persistedCount >= REQUIREMENT_WAKE_MAX_REMINDERS || persistedCount >= decision.nextRemindedCount) return;
+      }
       if (!snap || !(snap.status === "idle" || snap.status === "closed") || (snap as { nextTurnPending?: boolean }).nextTurnPending === true) return;
       const at = this.clock.now();
       const messageId = `${REQUIREMENT_WAKE_MESSAGE_PREFIX}${agentId}:${decision.fingerprint}:${this.nonce()}`;
       const pending: GoalRequirementWakePending = {
         fingerprint: decision.fingerprint!, messageId, text: decision.text!, at, attempts: 0,
         deadline: at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS,
+        turnId: fresh.lastTurn?.turnId ?? null,
       };
       const next: GoalDoc = stripUndefinedDeep({
         ...fresh, updatedAt: at,
@@ -2810,7 +2846,7 @@ export class GoalEngine {
         awaitingAutoTurn: undefined,
         switchRelay: undefined,
         ...(guardFingerprint && guardText && messageId
-          ? { requirementWake: { ...(fresh.requirementWake ?? {}), pending: { fingerprint: guardFingerprint, messageId, text: guardText, at: now, attempts: 0 } } }
+          ? { requirementWake: { ...(fresh.requirementWake ?? {}), pending: { fingerprint: guardFingerprint, messageId, text: guardText, at: now, attempts: 0, turnId } } }
           : {}),
       });
       await tx.write({ [GOAL_METADATA_KEY]: next });
@@ -2832,7 +2868,14 @@ export class GoalEngine {
       if (fresh.continuationIntent?.messageId !== messageId || fresh.continuationIntent.sentAt !== undefined) return;
       const committedIntent: GoalContinuationIntent = { key: fresh.continuationIntent.key, turnId: fresh.continuationIntent.turnId, at: fresh.continuationIntent.at, messageId, sentAt };
       const wake = fresh.requirementWake;
-      const attached = wake?.pending?.messageId === messageId ? { remindedFingerprint: wake.pending.fingerprint, remindedAt: this.clock.now() } : wake;
+      const attached = wake?.pending?.messageId === messageId
+        ? this.requirementWakeDeliveredState(
+          wake,
+          wake.pending.fingerprint,
+          wake.pending.turnId !== undefined ? wake.pending.turnId : (fresh.lastTurn?.turnId ?? null),
+          this.clock.now(),
+        )
+        : wake;
       const next: GoalDoc = stripUndefinedDeep({
         ...fresh,
         updatedAt: this.clock.now(),

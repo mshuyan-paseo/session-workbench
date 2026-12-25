@@ -1,6 +1,11 @@
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { requirementSizeSchema, requirementStatusSchema } from "../../shared/contracts.ts";
+import {
+  REQUIREMENT_ASSIGNEE_LIMIT,
+  REQUIREMENT_ASSIGNEE_PATTERN,
+  requirementSizeSchema,
+  requirementStatusSchema,
+} from "../../shared/contracts.ts";
 import type { ListStatusFilter, RequirementService } from "./service.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 
@@ -18,18 +23,18 @@ export function buildRequirementChecklistPrompt(toolNames: readonly string[]): s
   const lines = ["【需求清单工具规范】"];
   let step = 1;
   if (hasUpsert) {
-    lines.push(`${step++}. 新需求第一时间用${REQUIREMENT_UPSERT_TOOL}（无id）单开新条：拆到能单独上线和验收，doneWhen写具体版本、不写会变的最新版；标size（small/medium/large＝剩余量）、remaining（还差≤120字）；依赖先查代码，blockedBy的evidence必填代码位置/接口或改同一处代码：<文件>。`);
-    lines.push(`${step++}. 改前传原id合并覆写detail、changeNote清假设，不要重复建条；doneWhen变同步更新（空串清）；撤销传cancelled，无删除。`);
-    lines.push(`${step++}. status如实：没动手就是 pending；开工标in_progress补doneWhen；停下等用户确认/拍板/补信息/外部恢复，当轮改标waiting+changeNote，勿挂in_progress；达标当轮即标done+changeNote，禁攒到最后再关；仅用户明说优先→userPriority:true+userPriorityReason。`);
-    lines.push(`${step++}. 更小新需求立即并行开始，不叠在大需求分支上；大需求先定设计再拆分；同插件并行开发、逐个发版。`);
-    lines.push(`${step++}. 同一件事或须一起验收→合并成一项：传mergedInto，保留双方原话与全部要求；同批用目标detail+doneWhen写全（未更新目标detail拒）。清空mergedInto可拆回原状态。area标插件/模块，batch标同次发版。`);
-    lines.push(`${step++}. 同插件改动/完工近→同batch：一起开发测试发版，各自验收关闭；大小悬殊或跨area不得同batch→同时开发，先完成先发。同插件写码中新需求→进当前批；最后测试/发版→紧接下一版。新增/首填area看sameArea定合并/编批/分开。`);
+    lines.push(`${step++}. 第一时间用${REQUIREMENT_UPSERT_TOOL}建条：能单独上线和验收，doneWhen写具体版本、不写会变的最新版；标size（small/medium/large）、remaining；依赖先查代码，blockedBy evidence写位置/接口或改同一处代码：<文件>`);
+    lines.push(`${step++}. 改传原id合并覆写detail、changeNote清假设，不要重复建条；doneWhen变即更新；撤销传cancelled`);
+    lines.push(`${step++}. 没动手就是 pending；开工标in_progress；停下等用户确认/拍板/补信息/外部恢复，当轮改标waiting+changeNote，勿挂in_progress；达标当轮即标done+changeNote，禁攒到最后再关；用户明说优先→userPriority:true+userPriorityReason`);
+    lines.push(`${step++}. 立即并行开始，不叠在大需求分支上；大需求先定设计再拆分；同插件并行开发、逐个发版`);
+    lines.push(`${step++}. 同一件事或须一起验收→合并成一项：传mergedInto，保留双方原话与全部要求；目标detail+doneWhen写全（未更新目标detail拒）；清空mergedInto可拆回原状态。area标插件/模块，batch标同次发版`);
+    lines.push(`${step++}. 改动近→同batch：一起开发测试发版，各自验收关闭；大小悬殊/跨area不得同batch→同时开发，先完成先发。新需求→进当前批；最后测试/发版→紧接下一版。新增/首填area看sameArea合并/编批/分开`);
   }
   if (hasList) {
-    lines.push(`${step++}. 开始实质改造、长会话恢复、阶段验收或子任务回报后、以及准备宣告全部完成前，先调用 \`${REQUIREMENT_LIST_TOOL}\` 核对（默认精简回显；需要全文传 \`includeDetail: true\`，精确拉取指定编号传 \`ids\`）；若已有满足条件的条目尚未关闭，当轮同步更新；只要 \`openIds\` 非空，必须继续完成或如实向用户说明阻塞/取舍。`);
+    lines.push(`${step++}. 实质改造/长会话恢复/阶段验收或子任务回报后及准备宣告全部完成前，先调 \`${REQUIREMENT_LIST_TOOL}\` 核对（全文 \`includeDetail:true\`，指定编号 \`ids\`）；已有满足条件条目未关闭当轮同步更新；openIds 非空就继续或说明阻塞/取舍。`);
   }
   if (hasUpsert) {
-    lines.push(`${step++}. nudges/未闭索引即办：顺序提醒→并行更小项或changeNote写「暂不开工：原因」（写全id）；分批提醒→清空/拆出更小/独立项先完成先发；依赖解除→开工；缺doneWhen→补；达标即关单。汇报还剩几项、刚关闭哪项、下一个关闭哪项（next）。`);
+    lines.push(`${step++}. nudges：顺序→并行小项或changeNote写「暂不开工：原因」；分批提醒→清空/拆出更小/独立项先完成先发；依赖解除→开工；缺判据→补；达标即关单。还剩几项、刚关闭哪项、下一个关闭哪项、next。硬约束：更小可推进pending无暂不开工原因禁改in_progress（同批开工/写原因/优先放行）；显式batch/area新混批拒；在办会话${REQUIREMENT_UPSERT_TOOL}传id+assignees，旧标签失效`);
   } else {
     lines.push(`${step++}. 收到 \`nudges\` 或 \`<session-requirements-open>\` 后逐条办：分批提醒→清空/拆出冲突项，先完成先发；其余当轮推进或说明阻塞。`);
   }
@@ -91,6 +96,7 @@ const upsertInputSchema = z.object({
     area: z.string().trim().max(80).optional().describe("所属插件或模块短文本（≤80 字）；比较忽略大小写与首尾空格；新增或首次填写时返回同 area 未完成项 sameArea，空串清除"),
     batch: z.string().trim().max(80).optional().describe("批次名短文本（≤80 字）：同批表示同一次发版、一起开发测试发版但各自验收关闭；同批绝不改变按剩余工作量的排序；空串清除"),
     mergedInto: z.string().trim().max(32).nullable().optional().describe("把本条并入目标需求编号：同一件事或须一起验收才合并，双方原话与全部要求保留；目标须未关闭/非自身/未被并入/不成环，且必须同一批用目标条目的 detail（和 doneWhen）写成合并后完整要求，否则整批拒绝。被并入项存储 status=cancelled+mergedInto、原文历史保留、不可再改；传空串或 null 拆回并恢复原状态"),
+    assignees: z.array(z.string().trim().regex(REQUIREMENT_ASSIGNEE_PATTERN, "必须是完整 UUID 的会话 agentId")).max(REQUIREMENT_ASSIGNEE_LIMIT).optional().describe("把运行中的子会话登记到本条未关闭需求：完整 UUID 的会话 agentId 数组，去重后上限 10，整体覆写（不是追加），传 [] 清空；守卫以登记为准并忽略该会话旧标签，会话结束后不再算有人在做"),
   }).strict()).min(1).max(50).describe("1–50 条；整批校验、一次落盘，任一条非法则整批拒绝"),
 }).strict();
 
@@ -101,7 +107,7 @@ export function createRequirementTools(
     name: REQUIREMENT_LIST_TOOL,
     title: "读取需求清单",
     description:
-      "只读列出当前会话的用户需求清单：summary 统计（merged 单列已并入，不计完成/取消）、openIds 未完成编号（按剩余工作量顺序）、next 下一个该关闭、按同一排序的 items 条目与最多 3 条可执行 nudges 提醒（顺序提醒、分批提醒、依赖已解除、缺 doneWhen）；已并入项收在已关闭区并带 mergedInto，includeDetail 可查其原文/判据/历史。开始实质改造、长会话恢复、阶段验收或子任务回报后、以及宣告全部完成前先调用核对。默认精简回显（不含 detail）；需要全文传 includeDetail: true；精确拉取指定编号传 ids（最多 50 个）。收到 nudges 第一时间按提醒处理：分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住。",
+      "只读列出本会话需求清单：summary 统计（merged 单列已并入，不计完成/取消）、openIds 未完成编号（按剩余工作量顺序）、next 下一个该关闭、按同一排序的 items（精简含 assignees，无 detail）与最多 3 条可执行 nudges（顺序提醒、分批提醒、依赖已解除、缺 doneWhen）；已并入项收在已关闭区并带 mergedInto，includeDetail 可查原文/判据/历史。开始实质改造、长会话恢复、阶段验收或子任务回报后、以及宣告全部完成前先调用核对。默认精简（不含 detail）；需要全文传 includeDetail: true；精确拉取指定编号传 ids（最多 50 个）。收到 nudges 第一时间处理：分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭。",
     input: listInputSchema,
     async execute(input, context) {
       try {
@@ -121,7 +127,7 @@ export function createRequirementTools(
     name: REQUIREMENT_UPSERT_TOOL,
     title: "登记、更新与同步需求状态",
     description:
-      "把用户在对话中提出或补充的需求写入会话清单，并实时同步每条需求的状态流转（pending → in_progress → waiting/done/cancelled，1–50 条，整批校验、一次落盘）。新增不传 id 且 title 必填，写一句话 doneWhen 完成判据（实测达成什么即标 done）；新问题/新功能/可独立验收的新阶段必须单开新条，不要叠进旧条。立项时拆到能单独上线和验收，doneWhen 写具体版本，标 size 与 remaining（还差什么 ≤120 字）；依赖须先查代码，blockedBy [{id,evidence}] 的 evidence 必填 ≤200 字。更新必须传已存在的 id，detail 合并覆写为最新唯一要求；完成判据变化同步更新 doneWhen（传空串或纯空白清空）。status 如实：没动手就是 pending；阶段性交付后停下来等待用户确认、拍板、补充信息或外部条件恢复时，当轮回复前改标 waiting 并在 changeNote 写清待确认事项，不要继续挂着 in_progress；单项需求完成并验收确认后必须在当轮立即标为 done，不要攒到全部完成再关闭；撤销传 status: cancelled，没有删除接口。收到更小新需求立即并行开始，不叠在大需求分支；大需求先定设计再拆分；同一插件并行开发、逐个发版；不设同时进行数量上限。用 area 标所属插件/模块、batch 标同一次发版的批次：同一件事或必须一起验收→合并成一项（传 mergedInto，保留双方原话与全部要求，同批用目标 detail+doneWhen 写全，未更新目标 detail 拒绝；被并入项不可再改，清空 mergedInto 可拆回原状态）；同插件改动位置相近且完成时间相近→同 batch 一起开发测试发版、各自验收关闭；大小悬殊或跨不同 area 不得混入同一 batch→同时开发，先完成先发不互等；新需求遇同插件仍在写码→加入当前批，已在最后测试或发版→紧接下一版。返回只含本次改动条目的精简 items（不含 detail）、summary（merged 单列不计完成/取消）、openIds、next（下一个该关闭）与最多 3 条可执行 nudges 提醒（顺序提醒、分批提醒、依赖已解除、缺 doneWhen）；新增或首次填写 area 且同类有未完成项时另返回 sameArea（同 area，≤5 条，不是提醒不刷屏）；收到提醒第一时间处理：分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住。",
+      "把用户提出或补充的需求写入清单并同步状态（pending→in_progress→waiting/done/cancelled，1–50 条，整批校验、一次落盘）。新增不传 id、title 必填，写 doneWhen（达标记 done）；新问题/新功能/可独立验收阶段单开新条。拆到单独上线和验收，doneWhen 写具体版本，标 size 与 remaining；依赖先查代码，blockedBy [{id,evidence}] 的 evidence 必填 ≤200 字。更新传已存在 id，detail 覆写为最新要求；doneWhen 更新（空串清空）。没动手就是 pending；停等用户确认/拍板/补信息/外部恢复时，当轮回复前改标 waiting 并写清待确认事项，不要继续挂着 in_progress；单项需求完成并验收确认后必须在当轮立即标为 done，不要攒到全部完成再关闭；撤销传 status: cancelled。立即并行开始，不叠大需求分支；大需求先定设计再拆分；同插件并行开发、逐个发版。area 标插件/模块、batch 标同次发版：同件事或须一起验收→合并成一项（传 mergedInto 保留双方原话与全部要求，同批用目标 detail+doneWhen 写全，未更新目标 detail 拒；被并入项不可改，清空 mergedInto 可拆回原状态）；同插件近改动→同 batch 一起开发测试发版、各自验收关闭；大小悬殊或跨 area 不得同 batch→同时开发，先完成先发不互等；写码中新需求进当前批，最后测试/发版→紧接下一版。assignees：在办子会话完整 UUID 数组（去重≤10，整体覆写，[] 清空）；登记到未关闭需求即以登记为准、忽略旧标签，会话结束不算有人在做。硬约束（整批拒绝、零落盘）：①本次把需求改为 in_progress，结果有更小可推进 pending 无有效「暂不开工：原因」→拒绝；同批一并开工、写原因或目标 userPriority:true 放行。②本次显式设 batch/area 新形成大小悬殊（small+large）或跨 area 混批→拒绝；旧混批、仅 size 变化不拒，保留提醒。返回精简 items（含 assignees，无 detail）、summary（merged 单列）、openIds、next 与最多 3 条 nudges；新增/首填 area 有同类未完项另回 sameArea（≤5 条）；收到提醒即办：分批提醒须清空/拆出更小或独立模块先完成先发。守卫同组空着事实最多提醒 3 次。",
     input: upsertInputSchema,
     async execute(input, context) {
       try {

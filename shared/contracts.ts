@@ -44,6 +44,14 @@ export const requirementBlockedBySchema = z.object({
 }).passthrough();
 export type RequirementBlockedBy = z.output<typeof requirementBlockedBySchema>;
 
+/**
+ * 派单 240-B（R91）归属登记：把运行中的子会话登记到未关闭需求（需求守卫以登记为准并忽略其旧标签）。
+ * 只接受完整会话 UUID（大小写不敏感，存储层规范化小写）；去重后每条需求最多 10 个。
+ */
+export const REQUIREMENT_ASSIGNEE_LIMIT = 10;
+export const REQUIREMENT_ASSIGNEE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const requirementAssigneeSchema = z.string().trim().regex(REQUIREMENT_ASSIGNEE_PATTERN, "必须是完整 UUID 的会话 agentId");
+
 /** 一条用户需求。`id` 由服务端按 R1, R2... 单调签发，永不复用；`revision` 每次合并覆写 +1。 */
 export const requirementItemSchema = z.object({
   id: z.string().min(1).max(32),
@@ -82,6 +90,8 @@ export const requirementItemSchema = z.object({
   area: z.string().max(80).optional(),
   batch: z.string().max(80).optional(),
   mergedInto: z.string().min(1).max(32).optional(),
+  /** R91：登记到本需求的子会话 agentId（完整 UUID、去重、≤10）；旧数据没有该字段照常读取。 */
+  assignees: z.array(requirementAssigneeSchema).max(REQUIREMENT_ASSIGNEE_LIMIT).optional(),
   /**
    * 存储层内部恢复位：记录被并入前的原状态，仅供拆回（清空 mergedInto）时恢复原状态。
    * 不作为工具入参、精简回显或面板展示；旧版插件剥离未知字段时不影响原文与历史。
@@ -113,6 +123,7 @@ export const requirementBriefItemSchema = z.object({
   area: z.string().max(80).optional(),
   batch: z.string().max(80).optional(),
   mergedInto: z.string().min(1).max(32).optional(),
+  assignees: z.array(requirementAssigneeSchema).max(REQUIREMENT_ASSIGNEE_LIMIT).optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;

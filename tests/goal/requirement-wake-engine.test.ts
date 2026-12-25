@@ -25,7 +25,7 @@ interface RemoteSpec {
   status: "online" | "offline" | "error" | "disabled" | "connecting";
   connectedAt?: string | null;
   enabled?: boolean;
-  children?: Array<{ agentId: string; status: string; labels?: Record<string, string> }>;
+  children?: Array<{ agentId: string; status: string; labels?: Record<string, string>; title?: string }>;
   failClient?: boolean;
 }
 
@@ -52,7 +52,7 @@ function installHosts(host: R57FakeHost, remotes: RemoteSpec[] = []): { disposed
             if (options.filter?.labels) {
               rows = rows.filter(agent => Object.entries(options.filter.labels).every(([key, value]) => (agent.labels ?? {})[key] === value));
             }
-            return { entries: rows.map(agent => ({ agent: { id: agent.agentId, status: agent.status, labels: structuredClone(agent.labels ?? {}) } })), pageInfo: { hasMore: false } };
+            return { entries: rows.map(agent => ({ agent: { id: agent.agentId, status: agent.status, labels: structuredClone(agent.labels ?? {}), ...(agent.title !== undefined ? { title: agent.title } : {}) } })), pageInfo: { hasMore: false } };
           },
         },
         async dispose() { disposed.push(serverId); },
@@ -166,12 +166,16 @@ async function runNormalMainTurn(h: Harness, turnId: string, options: { beforeAf
 }
 
 /** 主控自动续跑回合正常完成（入站是本插件 goal-continue，不是真实用户；守卫指纹不被用户回合 scrub 重置）。 */
-async function runAutoMainTurn(h: Harness, turnId: string): Promise<void> {
+async function runAutoMainTurn(h: Harness, turnId: string, options: { progress?: boolean } = {}): Promise<void> {
   const agent = h.host.agents.get(MAIN)!;
   const messageId = `session-workbench:goal-continue:${MAIN}:r1-${turnId}:auto1`;
+  const progressEntry = options.progress
+    ? [{ turnId, seqStart: 3, item: { type: "tool_call", name: "bash", callId: `call-${turnId}`, arguments: { command: "echo progress" } } }]
+    : [];
   h.host.setTimeline(MAIN, [
     { turnId, seqStart: 1, item: { type: "user_message", text: "【目标模式续跑】继续推进", messageId, clientMessageId: messageId, source: "plugin" } },
-    { turnId, seqStart: 2, item: { type: "assistant_message", text: "普通回复", messageId: `a-${turnId}`, clientMessageId: `a-${turnId}` } },
+    ...progressEntry,
+    { turnId, seqStart: options.progress ? 4 : 2, item: { type: "assistant_message", text: "普通回复", messageId: `a-${turnId}`, clientMessageId: `a-${turnId}` } },
   ]);
   agent.status = "running";
   await h.engine.onTurnBefore({ agent: { id: MAIN, provider: "claude" }, turnId });
@@ -181,11 +185,18 @@ async function runAutoMainTurn(h: Harness, turnId: string): Promise<void> {
   await flush();
 }
 
+/** 给当前正在运行的宿主自动回合追加一次真实 tool_call，使目标是「有进展地正常完成」（避免 3 次无进展自然受阻干扰守卫计数断言）。 */
+function markRunningHostTurnProgress(h: Harness): void {
+  const turnId = [...(h.host.timelines.get(MAIN) ?? [])].reverse().find(entry => typeof entry.turnId === "string" && entry.turnId.startsWith("host-turn-"))?.turnId;
+  assert.ok(turnId, "当前应有正在运行的宿主回合");
+  h.host.pushEntries(MAIN, [{ turnId, seqStart: 900, item: { type: "tool_call", name: "bash", callId: `call-${turnId}`, arguments: { command: "echo progress" } } }]);
+}
+
 // ---------------------------------------------------------------------------
 // ① 今天的真实空等场景：标 in_progress 的子会话已结束 + 另有可开工需求 → 唤醒主控一次且只一次
 // ---------------------------------------------------------------------------
 
-test("① 真实空等场景：in_progress 子会话已结束且另有可开工需求 → 主控被唤醒一次，忽略后同一事实不再重复提醒", async () => {
+test("① 真实空等场景：in_progress 子会话已结束且另有可开工需求 → 主控被唤醒；忽略后下一正常回合再次提醒（R92.3，上限 3）", async () => {
   const h = setup({
     autoDispatchQueue: true,
     goal: baseGoal(),
@@ -209,17 +220,20 @@ test("① 真实空等场景：in_progress 子会话已结束且另有可开工�
   assert.equal(typeof fp, "string");
   assert.equal(goalAfterFirst.requirementWake?.pending, undefined);
 
-  // 主控收到提醒后没开工、也没改需求，正常结束下一轮：普通续跑可继续，但需求守卫对同一组事实只提醒一次。
+  // 主控收到提醒后没开工、也没改需求，正常结束下一轮：按 R92.3 同一组空着事实可再次提醒（第 2 次），普通续跑照常。
   assert.equal(h.host.agents.get(MAIN)!.status, "running", "正常续跑把主控带入新一轮");
   const autoTurn = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "收到，稍后处理" });
   assert.ok(autoTurn);
   await flush();
-  assert.equal(h.guardSends().length, 1, "同一组事实只提醒一次，绝不重复轰炸");
+  assert.equal(h.guardSends().length, 2, "又正常结束新的一轮仍未处理 → 第 2 次提醒");
+  assert.ok(h.guardSends()[1]!.text.includes("- R83") && h.guardSends()[1]!.text.includes("- R84"));
   assert.equal(h.goal().requirementWake?.remindedFingerprint, fp);
-  // 第二轮仍然有普通续跑（守卫不关闭原有续跑机制），只是正文不再含守卫提醒。
+  assert.equal(h.goal().requirementWake?.remindedCount, 2);
+  assert.equal(h.goal().requirementWake?.remindedTurnId, autoTurn);
+  // 普通续跑机制不受影响（守卫不关闭原有续跑），且仍附带同一事实组的提醒正文。
   const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
   assert.ok(continuations.length >= 2, "普通续跑照常");
-  assert.ok(continuations.slice(1).every(call => !call.text.includes(GUARD_HEAD)));
+  assert.ok(continuations.every(call => call.text.includes(GUARD_HEAD)));
 });
 
 test("①-b 自动续跑回合正常结束也是主控正常结束：不会把更早的真实用户历史误判成用户抢发，事实变化照常再提醒", async () => {
@@ -241,14 +255,25 @@ test("①-b 自动续跑回合正常结束也是主控正常结束：不会把�
   const t2 = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "普通回复" });
   assert.ok(t2);
   await flush();
-  // t2 期间新增的 R84 按「主控本轮处理」只豁免 t2 这一拍；主控忽略后进入下一自动回合 t3，t3 正常结束应就新事实组提醒。
+  const reminderOf = (call: { text: string }): string => call.text.slice(call.text.lastIndexOf(GUARD_HEAD));
+  // t2 期间新增的 R84 被记为主控本轮处理（不算空着）：t2 正常结束仍是同一组空着事实（仅 R83），
+  // 但这是主控又正常结束的新一轮 → 按 R92.3 再次提醒（第 2 次），且不误判成用户抢发。
+  let guards = h.guardSends();
+  assert.equal(guards.length, 2, "自动续跑回合正常结束也是主控正常结束：同一事实再次提醒");
+  assert.ok(reminderOf(guards[1]!).includes("- R83") && !reminderOf(guards[1]!).includes("- R84"), "本轮新增的 R84 按主控本轮处理不算空着");
+  assert.ok(!guards[1]!.text.includes("用户刚"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 2, "同一事实组累计到第 2 次");
+  assert.equal(h.goal().requirementWake?.remindedTurnId, t2);
+  // 主控忽略后进入下一自动回合 t3，t3 正常结束：R84 不再被本轮豁免，空着集合变为 R83+R84（新指纹）→ 新事实组从第 1 次计。
   const t3 = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "普通回复" });
   assert.ok(t3);
   await flush();
-  const guards = h.guardSends();
-  assert.equal(guards.length, 2, "自动续跑回合正常结束仍能就新事实提醒");
-  assert.ok(guards[1]!.text.includes("- R83") && guards[1]!.text.includes("- R84"));
-  assert.ok(!guards[1]!.text.includes("用户刚"));
+  guards = h.guardSends();
+  assert.equal(guards.length, 3, "自动续跑回合正常结束仍能就新事实提醒");
+  assert.ok(reminderOf(guards[2]!).includes("- R83") && reminderOf(guards[2]!).includes("- R84"));
+  assert.ok(!guards[2]!.text.includes("用户刚"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1, "新事实组重新从第 1 次计");
+  assert.equal(h.goal().requirementWake?.remindedTurnId, t3);
 });
 
 test("①-c 空着提醒后主控派了带标签子会话（即使没改需求修订号）→ 清旧指纹；该会话结束 → 同一修订号也能重新提醒", async () => {
@@ -839,4 +864,214 @@ test("O-02 所有开放需求已关闭而清空清单时，旧 remindedFingerpri
   await runAutoMainTurn(h, "t-empty");
   assert.equal(h.goal().requirementWake, undefined, "无开放需求且无 pending 时清掉旧已提醒指纹");
   assert.equal(h.guardSends().length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 派单 240-B：R91 归属登记接线 / R92.3 守卫按轮再次提醒（持久计数封顶 3）
+// ---------------------------------------------------------------------------
+
+test("R91 引擎接线：运行中子会话登记在 R83 assignees 上，旧标签指向 R84 也以登记为准，只提醒真正空着的 R84", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [
+      req("R83", { title: "已登记在办", status: "in_progress", assignees: [C1], revision: 2 }),
+      req("R84", { title: "被旧标签误指的待办", status: "pending", revision: 1 }),
+    ],
+  });
+  h.host.addAgent(C1, { status: "running", labels: { requirement: "R84", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  await runNormalMainTurn(h, "t-assignee");
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1);
+  assert.ok(guards[0]!.text.includes("- R84"), "R84 没有登记也没有标签指向它 → 真正空着");
+  assert.ok(!guards[0]!.text.includes("- R83"), "R83 以 assignees 登记为准，旧标签忽略");
+  assert.ok(!guards[0]!.text.includes(C1), "已登记会话不算未归属");
+});
+
+test("R91 引擎接线：远端运行中子会话未归属时列出完整 agentId、主机、标题与 requirement_upsert/assignees 写法", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [req("R84", { title: "空着的 R84", status: "pending", revision: 1 })],
+    remotes: [{
+      serverId: "srv_remote",
+      label: "家-pc",
+      status: "online",
+      children: [{ agentId: C1, status: "running", labels: { "paseo.parent-agent-id": MAIN }, title: "远端同名会话" }],
+    }],
+  });
+  await runNormalMainTurn(h, "t-remote-unassigned");
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1);
+  const text: string = guards[0]!.text;
+  assert.ok(text.includes("- R84"));
+  assert.ok(text.includes(C1), "完整 agentId");
+  assert.ok(text.includes("srv_remote"), "主机");
+  assert.ok(text.includes("远端同名会话"), "远端标题");
+  assert.ok(text.includes("requirement_upsert") && text.includes("assignees"));
+  assert.ok(text.includes(`"id":"R84"`) && text.includes(`"${C1}"`));
+});
+
+test("R92.3 第 1/2/3 次提醒逐轮递增并持久计数，同回合重复评估不重发，第 4 次起静默到事实变化", async () => {
+  const h = setup({
+    autoDispatchQueue: true,
+    goal: baseGoal(),
+    items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 2 })],
+  });
+  h.host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  await runNormalMainTurn(h, "t-repeat-1");
+  let guards = h.guardSends();
+  assert.equal(guards.length, 1, "第 1 次提醒");
+  const fp = h.goal().requirementWake?.remindedFingerprint;
+  assert.equal(typeof fp, "string");
+  assert.deepEqual(
+    { count: h.goal().requirementWake?.remindedCount, turnId: h.goal().requirementWake?.remindedTurnId },
+    { count: 1, turnId: "t-repeat-1" },
+    "计数与送达回合已持久化",
+  );
+  assert.equal(h.host.agents.get(MAIN)!.status, "running", "正常续跑进入下一轮");
+  // 同一回合 T1 的重复 reconcile：绝不重复提醒，也不推进计数。
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  await h.engine.onAgentUpdate({ kind: "upsert", agent: { id: C2, status: "idle", labels: { "paseo.parent-agent-id": MAIN } } });
+  await flush();
+  assert.equal(h.guardSends().length, 1, "同一回合重复评估不重发");
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+
+  // 第 2 次：主控又正常结束新的一轮（自动续跑回合 completed），同一组事实仍未处理 → 再次提醒。
+  markRunningHostTurnProgress(h);
+  const t2 = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "收到，稍后处理" });
+  assert.ok(t2);
+  await flush();
+  guards = h.guardSends();
+  assert.equal(guards.length, 2, "第 2 次提醒");
+  assert.ok(guards[1]!.text.includes(GUARD_HEAD));
+  assert.deepEqual(
+    { count: h.goal().requirementWake?.remindedCount, turnId: h.goal().requirementWake?.remindedTurnId, fp: h.goal().requirementWake?.remindedFingerprint },
+    { count: 2, turnId: t2, fp },
+    "第 2 次送达后计数 2、送达回合为 T2（此时宿主已自动开始 T3，lastTurn 已清空属正常）",
+  );
+  // 同一回合 T2 再评估不重发。
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(h.guardSends().length, 2);
+
+  // 第 3 次：T3 正常结束仍无人处理。
+  markRunningHostTurnProgress(h);
+  const t3 = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "又一轮普通回复" });
+  assert.ok(t3);
+  await flush();
+  guards = h.guardSends();
+  assert.equal(guards.length, 3, "第 3 次提醒");
+  assert.ok(guards[2]!.text.includes(GUARD_HEAD));
+  assert.deepEqual(
+    { count: h.goal().requirementWake?.remindedCount, turnId: h.goal().requirementWake?.remindedTurnId, fp: h.goal().requirementWake?.remindedFingerprint },
+    { count: 3, turnId: t3, fp },
+  );
+
+  // 第 4 次：T4 正常结束仍无人处理 → 静默到事实变化，普通续跑照常但不携带守卫段。
+  markRunningHostTurnProgress(h);
+  const t4 = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "仍然只是普通回复" });
+  assert.ok(t4);
+  await flush();
+  assert.equal(h.guardSends().length, 3, "第 4 次起静默");
+  assert.ok(t4);
+  assert.deepEqual(
+    { count: h.goal().requirementWake?.remindedCount, turnId: h.goal().requirementWake?.remindedTurnId, fp: h.goal().requirementWake?.remindedFingerprint },
+    { count: 3, turnId: t3, fp },
+    "上限后不再推进计数也不丢基线",
+  );
+  const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.ok(continuations.length >= 4, "普通续跑机制不受影响");
+  assert.ok(continuations[3]!.text.includes("【目标模式续跑") && !continuations[3]!.text.includes(GUARD_HEAD), "第 4 轮普通续跑照常发出且不再携带守卫段");
+});
+
+test("R92.3 重启恢复：持久计数在插件重启后不清零、启动扫描不重复发送，下一正常回合继续第 3 次后封顶", async () => {
+  const h = setup({
+    autoDispatchQueue: false,
+    goal: baseGoal(),
+    items: [req("R83", { title: "需求守卫", status: "in_progress", revision: 2 })],
+  });
+  h.host.addAgent(C1, { status: "idle", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  await flush();
+  // T1 真实用户回合正常结束：第 1 次提醒（附带在普通续跑上）。
+  await runNormalMainTurn(h, "t-restart-1");
+  assert.equal(h.guardSends().length, 1);
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  assert.equal(h.goal().requirementWake?.remindedTurnId, "t-restart-1");
+  // T2 主控又正常结束新的一轮（自动续跑回合，插件消息不触发真实用户清除）：第 2 次提醒。
+  const t2 = "t-restart-2";
+  await runAutoMainTurn(h, t2, { progress: true });
+  await flush();
+  assert.equal(h.guardSends().length, 2);
+  const beforeRestart = h.goal();
+  const fp = beforeRestart.requirementWake.remindedFingerprint;
+  assert.equal(beforeRestart.requirementWake.remindedCount, 2);
+  assert.equal(beforeRestart.requirementWake.remindedTurnId, t2);
+  assert.equal(beforeRestart.requirementWake.pending, undefined);
+  assert.equal(beforeRestart.lastTurn?.turnId, t2);
+  const sendsBeforeRestart = h.guardSends().length;
+
+  // 模拟插件进程重启（主控空闲）：旧引擎停止收事件并释放，新引擎从同一持久目标文档恢复计数。
+  h.host.hookSink = null;
+  await h.engine.dispose();
+  const tx = new MetadataTransactionManager(h.host.api.agents);
+  let nonce = 0;
+  const restarted = new GoalEngine({
+    tx, paseo: h.host.api, clock: h.host.clock, nonce: () => `restart${++nonce}`,
+    getOpenRequirements: async () => h.state.items,
+  });
+  await restarted.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, sendsBeforeRestart, "重启启动扫描不重复发送已确认的提醒");
+  assert.deepEqual(
+    { count: h.goal().requirementWake.remindedCount, turnId: h.goal().requirementWake.remindedTurnId, fp: h.goal().requirementWake.remindedFingerprint },
+    { count: 2, turnId: t2, fp },
+    "重启后计数、送达回合、指纹原样保留",
+  );
+  // 重启后主控正常结束 T3（自动续跑回合 normal completed）：同一组事实仍未处理 → 第 3 次（不是重新从第 1 次计）。
+  h.engine = restarted;
+  const t3 = "t-restart-3";
+  await runAutoMainTurn(h, t3, { progress: true });
+  await flush();
+  assert.equal(h.guardSends().length, sendsBeforeRestart + 1, "重启后下一正常回合继续累计为第 3 次");
+  assert.ok(h.guardSends()[sendsBeforeRestart]!.text.includes(GUARD_HEAD));
+  assert.deepEqual(
+    { count: h.goal().requirementWake.remindedCount, turnId: h.goal().requirementWake.remindedTurnId, fp: h.goal().requirementWake.remindedFingerprint },
+    { count: 3, turnId: t3, fp },
+  );
+  // T4 仍无人处理 → 静默（累计封顶 3，重启不清零也不超发）。
+  const t4 = "t-restart-4";
+  await runAutoMainTurn(h, t4, { progress: true });
+  await flush();
+  assert.equal(h.guardSends().length, sendsBeforeRestart + 1, "重启后达到 3 次上限仍静默");
+  assert.equal(h.goal().requirementWake.remindedCount, 3);
+  assert.equal(h.goal().requirementWake.remindedTurnId, t3);
+  await restarted.dispose();
+});
+
+test("R92.3 提醒期间真实用户发消息：用户优先、撤队列并清净旧守卫状态；用户回合正常结束后才允许重新提醒", async () => {
+  const h = await waitingHarnessWithQueuedGuard();
+  assert.equal(h.guardSends().length, 1);
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  const beforeUser = structuredClone(h.goal().requirementWake);
+  // 用户消息到达：现有用户优先规则不变——不追加提醒、清旧指纹与计数、撤回排队提醒。
+  await h.host.api.agents.ref(MAIN).send("用户插话：先处理这个", { messageId: "user-during-remind-1", activeTurnBehavior: "steer" });
+  await flush();
+  assert.equal(h.goal().requirementWake, undefined, "真实用户回合使旧提醒/计数作废（现有规则）");
+  assert.notEqual(beforeUser, undefined);
+  const queuedGuard = h.host.queue.filter(item => item.agentId === MAIN && item.messageId.startsWith(WAKE_PREFIX));
+  assert.ok(queuedGuard.length >= 1 && queuedGuard.every(item => item.state === "withdrawn"), "排队守卫提醒让位撤回");
+  assert.equal(h.guardSends().length, 1, "用户回合进行中不追加提醒");
+  // 用户这一轮正常结束且仍未开工：重新按新的提醒周期提醒第 1 次，不继承被用户作废的旧计数。
+  const userIdleTurn = await h.host.finishTurn(MAIN, { kind: "completed" }, { assistantText: "好的先处理用户消息" });
+  assert.ok(userIdleTurn);
+  await flush();
+  const guards = h.guardSends();
+  assert.equal(guards.length, 2, "用户回合正常结束后可再次提醒");
+  assert.ok(guards[1]!.text.includes(GUARD_HEAD));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1, "用户消息已作废旧周期，新周期从 1 开始");
+  assert.equal(h.goal().requirementWake?.remindedTurnId, userIdleTurn);
 });

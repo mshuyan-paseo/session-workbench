@@ -19,6 +19,8 @@ interface ProbedRemoteChild {
   agentId: string;
   status: string;
   labels: Record<string, string>;
+  /** R91：远端宿主若返回标题/名称则带回，用于未归属提醒列出主机与标题；缺失不影响覆盖判定。 */
+  title?: string | null;
 }
 
 const VALID_CHILD_STATUSES: ReadonlySet<string> = new Set(["initializing", "idle", "running", "error", "closed"]);
@@ -46,7 +48,9 @@ function validateChildEntry(entry: unknown, parentId: string): { ok: true; child
   }
   const parent = labels["paseo.parent-agent-id"];
   if (typeof parent === "string" && parent !== parentId) return { ok: true, child: null };
-  return { ok: true, child: { agentId: record.id, status: record.status, labels } };
+  const rawAgent = agent as { title?: unknown; name?: unknown };
+  const title = typeof rawAgent.title === "string" ? rawAgent.title : typeof rawAgent.name === "string" ? rawAgent.name : null;
+  return { ok: true, child: { agentId: record.id, status: record.status, labels, title } };
 }
 
 export interface RemoteProbeCache {
@@ -348,7 +352,7 @@ export async function probeRequirementChildren(api: GoalPaseoApi, parentId: stri
       remotes.push({ serverId, label, status: "complete" });
       for (const child of probed.children) {
         if (!child.agentId) continue;
-        children.push({ hostId: serverId, agentId: child.agentId, status: child.status, labels: child.labels });
+        children.push({ hostId: serverId, agentId: child.agentId, status: child.status, labels: child.labels, title: child.title ?? null });
       }
     }
   }

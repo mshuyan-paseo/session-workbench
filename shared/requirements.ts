@@ -211,6 +211,8 @@ export function toRequirementBriefItem(item: RequirementItem): RequirementBriefI
   if (item.area !== undefined) brief.area = item.area;
   if (item.batch !== undefined) brief.batch = item.batch;
   if (item.mergedInto !== undefined) brief.mergedInto = item.mergedInto;
+  // R91：归属登记随精简回显返回（空数组视为未登记，不输出空字段）；完整副本避免调用方改动存储数组。
+  if (item.assignees !== undefined && item.assignees.length > 0) brief.assignees = [...item.assignees];
   return brief;
 }
 

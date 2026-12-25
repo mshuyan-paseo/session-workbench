@@ -363,7 +363,7 @@ test("用户刚发消息时让位：有真实用户消息待处理时零提醒�
 // 设计稿乙节其余条目：未带标签、原因过期、主控本轮处理、状态表与指纹
 // ---------------------------------------------------------------------------
 
-test("没带 requirement 标签的运行中子会话单独列出提示补归属；不影响旧会话也不阻塞任何需求", () => {
+test("未归属的运行中子会话（R91：未登记且标签未指向未关闭需求）单独列出完整 agentId、主机与标题并给出 requirement_upsert/assignees 写法；不影响旧会话也不阻塞任何需求", () => {
   const untagged = child(S2, "running", { "paseo.parent-agent-id": "main" }, { title: "旧派单" });
   // 只有空着需求 R84 时：仍只提醒 R84，并附带未归属提示。
   const d = judgeRequirementWake(facts({
@@ -374,8 +374,11 @@ test("没带 requirement 标签的运行中子会话单独列出提示补归属�
   assert.deepEqual(d.emptyIds, ["R84"]);
   assert.equal(d.unassignedRunningChildren.length, 1);
   assert.equal(d.unassignedRunningChildren[0]!.agentId, S2);
-  assert.ok(d.text?.includes(S2.slice(0, 8)));
-  assert.ok(d.text?.includes("未带 requirement 标签"));
+  assert.ok(d.text?.includes(S2), "完整 agentId");
+  assert.ok(d.text?.includes(`主机 ${SELF}`) && d.text?.includes("旧派单"), "主机与标题");
+  assert.ok(d.text?.includes("未归属"));
+  assert.ok(d.text?.includes("requirement_upsert") && d.text?.includes("assignees"));
+  assert.ok(d.text?.includes(`"id":"R84"`) && d.text?.includes(`"${S2}"`), "给出可直接照做的登记写法");
   assert.ok(d.text?.includes("不影响这些旧会话"));
   // 未带标签的旧会话绝不会让其他需求被算作 busy。
   assert.equal(verdict(d, "R84").state, "empty");
@@ -434,10 +437,13 @@ test("原因过期边界：引用多个会话时任一结束即失效；引用�
   assert.equal(verdict(oneEnded, "R83").reasonExpired, true);
   assert.deepEqual(verdict(oneEnded, "R83").referencedSessionIds, [S1, S2]);
   assert.deepEqual(verdict(oneEnded, "R83").expiredSessionIds, [S2]);
-  // 文案只点名真正失效的 S2，绝不把仍在运行的 S1 说成已结束。
-  assert.ok(oneEnded.text?.includes(S2.slice(0, 8)));
-  assert.ok(!oneEnded.text?.includes(S1.slice(0, 8)), "仍在运行的引用会话不应出现在已失效名单");
-  assert.ok(oneEnded.text?.includes("已结束，原因已失效"));
+  // 空着需求的依据行只点名真正失效的 S2，绝不把仍在运行的 S1 说成已结束。
+  // （S1 带的是不存在的 R90 标签，按 R91 它会单独出现在未归属会话区，不属于已失效名单。）
+  const expiredLine = oneEnded.text!.split("\n").find(line => line.startsWith("- R83「"))!;
+  assert.ok(expiredLine.includes(S2.slice(0, 8)));
+  assert.ok(!expiredLine.includes(S1.slice(0, 8)), "仍在运行的引用会话不应出现在已失效名单");
+  assert.ok(expiredLine.includes("已结束，原因已失效"));
+  assert.deepEqual(oneEnded.unassignedRunningChildren.map(entry => entry.agentId), [S1]);
   // 两个会话都已归档/不在快照里（完整覆盖下找不到）→ 视为结束，原因失效。
   const bothGone = judgeRequirementWake(facts({ requirements: reqs, children: [] }));
   assert.equal(bothGone.action, "remind");
@@ -585,14 +591,15 @@ test("提醒正文：列编号与依据、要求立即开工/设真实依赖/写
   }));
   assert.equal(d.action, "remind");
   const text = d.text!;
-  assert.ok(text.includes("- R83「很长的 标题带换行」：in_progress，无运行中的带该标签子会话，主控本轮未处理"));
-  assert.ok(text.includes("- R84「待办项」：pending，无运行中的带该标签子会话，主控本轮未处理"));
+  assert.ok(text.includes("- R83「很长的 标题带换行」：in_progress，无运行中的在办子会话（assignees 未登记到本需求，也无 requirement 标签指向本需求），主控本轮未处理"));
+  assert.ok(text.includes("- R84「待办项」：pending，无运行中的在办子会话（assignees 未登记到本需求，也无 requirement 标签指向本需求），主控本轮未处理"));
   assert.ok(text.includes("create_agent"));
   assert.ok(text.includes("labels 写 requirement=<编号>"));
   assert.ok(text.includes("暂不开工："));
   assert.ok(text.includes("blockedBy"));
   assert.ok(text.includes("waiting"));
-  assert.ok(text.includes("未带 requirement 标签") && text.includes(S2.slice(0, 8)));
+  assert.ok(text.includes("未归属") && text.includes(S2) && text.includes("（无标题）"));
+  assert.ok(text.includes("requirement_upsert") && text.includes("assignees"));
   assert.ok(!/\/goal\b/.test(text), "插件文案不得含裸 /goal");
   assert.equal(REQUIREMENT_WAKE_MESSAGE_PREFIX.startsWith("session-workbench:"), true);
   assert.equal(REQUIREMENT_WAKE_MESSAGE_PREFIX.includes("goal-continue"), false);

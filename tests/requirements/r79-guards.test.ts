@@ -477,11 +477,12 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
     } finally { await f.dispose(); }
   });
 
-  it("R79 服务端顺序：只给在办大需求补 remaining 不重复弹顺序提醒，requirement_list 全量仍报告", async () => {
+  it("R79 服务端顺序：用户指定优先的大需求放行开工（R92.1）；之后只给在办大需求补 remaining 不重复弹顺序提醒，requirement_list 全量仍报告", async () => {
     const f = await fixture("r79-svc-no-repeat-");
     try {
       const created = await f.callUpsert("agent-a", [
-        { title: "大重构", size: "large", status: "in_progress", doneWhen: "全量回归通过", remaining: "搭骨架" },
+        // R92.1：同批把 large 标为 in_progress 而仍有更小可推进 pending 时，只有目标 userPriority:true 才放行；顺序提醒仍照常产生。
+        { title: "大重构", size: "large", status: "in_progress", doneWhen: "全量回归通过", remaining: "搭骨架", userPriority: true, userPriorityReason: "用户明确要求先做大重构" },
         { title: "已有小修", size: "small", status: "pending", remaining: "只差发版" },
       ]);
       expect(created.isError).toBeUndefined();
@@ -504,12 +505,16 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
       ]);
       expect(first.isError).toBeUndefined();
       expect(batchNudges(first.structuredContent.nudges)).toEqual([]);
+      // R92.2：同批新增 large 会被硬约束拒绝；先合理编入 medium（同 area、大小相近），再仅因剩余量随进展变大形成混批。
       const second = await f.callUpsert("agent-a", [
-        { title: "大重构", size: "large", status: "pending", area: "core", batch: "v0.3.4", remaining: "大改" },
+        { title: "大重构", size: "medium", status: "pending", area: "core", batch: "v0.3.4", remaining: "待评估" },
         { title: "已完成历史小项", size: "small", status: "done", doneWhen: "早已完成", area: "other-module", batch: "v0.3.4" },
       ]);
       expect(second.isError).toBeUndefined();
-      const mixed = batchNudges(second.structuredContent.nudges);
+      expect(batchNudges(second.structuredContent.nudges)).toEqual([]);
+      const grown = await f.callUpsert("agent-a", [{ id: "R2", size: "large", remaining: "大改" }]);
+      expect(grown.isError).toBeUndefined();
+      const mixed = batchNudges(grown.structuredContent.nudges);
       expect(mixed).toHaveLength(1);
       expect(mixed[0]).toContain("v0.3.4");
       expect(mixed[0]).toContain("R1");
@@ -526,7 +531,7 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
     } finally { await f.dispose(); }
   });
 
-  it("R79 服务端分批：同 area 大小相近合理编批不误报，跨不同 area 混批当次立即提醒", async () => {
+  it("R79 服务端分批：同 area 大小相近合理编批不误报；显式把不同 area 新编入同批被 R92.2 拒绝且整批零落盘", async () => {
     const f = await fixture("r79-svc-batch-area-");
     try {
       expect(batchNudges((await f.callUpsert("agent-a", [
@@ -542,30 +547,28 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
       const crossArea = await f.callUpsert("agent-a", [
         { title: "另一模块中项", size: "medium", status: "pending", area: "Other", batch: "v1" },
       ]);
-      expect(crossArea.isError).toBeUndefined();
-      const alerts = batchNudges(crossArea.structuredContent.nudges);
-      expect(alerts).toHaveLength(1);
-      expect(alerts[0]).toContain("v1");
-      expect(alerts[0]).toContain("R1");
-      expect(alerts[0]).toContain("R2");
-      expect(alerts[0]).toContain("R3");
-      expect(alerts[0]).toContain("跨 area");
-      expect(alerts[0]).not.toContain("大小悬殊");
-      for (const fragment of RELEVANT_INSTRUCTION) expect(alerts[0]).toContain(fragment);
-      expect(batchNudges((await f.callList("agent-a")).structuredContent.nudges)).toHaveLength(1);
+      expect(crossArea.isError).toBe(true);
+      expect(crossArea.structuredContent.error).toContain("跨 area");
+      expect(crossArea.structuredContent.error).toContain("v1");
+      expect(crossArea.structuredContent.error).toContain("R1");
+      expect(crossArea.structuredContent.error).toContain("Other");
+      expect(f.paseo.readDoc("agent-a")!.items.map(entry => entry.id)).toEqual(["R1", "R2"]);
+      expect(batchNudges((await f.callList("agent-a")).structuredContent.nudges)).toEqual([]);
     } finally { await f.dispose(); }
   });
 
   it("R79 服务端分批：已有冲突 batch 仅在被本次 upsert 涉及时提醒，无关条目零噪声，list 始终全量报告", async () => {
     const f = await fixture("r79-svc-batch-touched-");
     try {
-      await f.callUpsert("agent-a", [
-        { title: "旧批小项", size: "small", status: "pending", area: "core", batch: "LegacyBatch" },
-      ]);
-      const conflicting = await f.callUpsert("agent-a", [
-        { title: "旧批大项", size: "large", status: "pending", area: "core", batch: "LegacyBatch" },
-      ]);
-      expect(batchNudges(conflicting.structuredContent.nudges)).toHaveLength(1);
+      // R92.2：此前已存在的混批（规则上线前旧数据）不拒绝，保留现有分批提醒；新写入不再允许形成这种混批。
+      f.paseo.seedDoc("agent-a", {
+        version: 1, agentId: "agent-a", nextSeq: 3, archivedAt: null, updatedAt: 1,
+        items: [
+          item({ id: "R1", title: "旧批小项", size: "small", status: "pending", area: "core", batch: "LegacyBatch" }),
+          item({ id: "R2", title: "旧批大项", size: "large", status: "pending", area: "core", batch: "LegacyBatch" }),
+        ],
+      });
+      expect(batchNudges((await f.callList("agent-a")).structuredContent.nudges)).toHaveLength(1);
       const unrelated = await f.callUpsert("agent-a", [
         { title: "另一批小项", size: "small", status: "pending", area: "other", batch: "OtherBatch" },
       ]);
@@ -582,6 +585,8 @@ describe("R79 服务端端到端：requirement_upsert 与 requirement_list", () 
       const touchedAlerts = batchNudges(touched.structuredContent.nudges);
       expect(touchedAlerts).toHaveLength(1);
       expect(touchedAlerts[0]).toContain("LegacyBatch");
+      expect(touchedAlerts[0]).toContain("R1");
+      expect(touchedAlerts[0]).toContain("R2");
     } finally { await f.dispose(); }
   });
 });

@@ -135,7 +135,7 @@ describe("R67 契约与统计：area/batch/mergedInto 可选，merged 单列", (
 });
 
 describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，不额外提醒不刷屏", () => {
-  it("新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；同批 small+large 按 R79 仅弹一条分批提醒", async () => {
+  it("新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；size 进展形成同批 small+large 按 R79 仅弹一条分批提醒", async () => {
     const f = await fixture("r67-same-area-");
     try {
       const first = await f.callUpsert("agent-a", [
@@ -147,18 +147,23 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
       expect(first.structuredContent.nudges).toEqual([]);
       expect(f.paseo.readDoc("agent-a")!.items[0]).toMatchObject({ area: "Session-Workbench", batch: "v0.3.3" });
 
-      const second = await f.callUpsert("agent-a", [{ title: "需求清单排序", area: "session-workbench", size: "large", remaining: "实现合并编批", batch: "v0.3.3", doneWhen: "R67 回归通过" }]);
+      // R92.2：同批新增大项会被硬约束拒绝；此处先以 medium 合理入批（同 area、大小相近），随后仅因剩余工作量随进展变大才形成混批。
+      const second = await f.callUpsert("agent-a", [{ title: "需求清单排序", area: "session-workbench", size: "medium", remaining: "实现合并编批", batch: "v0.3.3", doneWhen: "R67 回归通过" }]);
       expect(second.isError).toBeUndefined();
       expect(second.structuredContent.sameArea).toEqual([
         { id: "R1", title: "侧边栏状态", size: "small", remaining: "补回归", batch: "v0.3.3" },
       ]);
-      // sameArea 不是提醒，不计入 nudges，也不挤占 3 条上限；但同批混入 small+large 自 R79 起必弹且仅弹一条分批提醒。
-      const mixedBatchNudges = second.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："));
+      // sameArea 不是提醒，不计入 nudges；small+medium 同 area 合理编批零提醒。
+      expect(second.structuredContent.nudges).toEqual([]);
+      // 仅随进展把 R2 的剩余量改为 large（不显式动 batch/area）：R92.2 放行，R79 分批提醒保留且仅一条。
+      const grown = await f.callUpsert("agent-a", [{ id: "R2", size: "large" }]);
+      expect(grown.isError).toBeUndefined();
+      const mixedBatchNudges = grown.structuredContent.nudges.filter((text: string) => text.startsWith("分批提醒："));
       expect(mixedBatchNudges).toHaveLength(1);
       expect(mixedBatchNudges[0]).toContain("v0.3.3");
       expect(mixedBatchNudges[0]).toContain("R1");
       expect(mixedBatchNudges[0]).toContain("R2");
-      expect(second.structuredContent.nudges).toHaveLength(1);
+      expect(grown.structuredContent.nudges).toHaveLength(1);
 
       // 已填写 area 后再次更新（含重复传同 area）不重复提示；大小写/首尾空格规范化后仍相同。
       for (const patch of [{ remaining: "实现依赖改指" }, { area: "  SESSION-WORKBENCH  " }, { area: "session-workbench", batch: "v0.3.3" }]) {

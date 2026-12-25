@@ -1,6 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
+- 240-B 开发记录（2026-12-25，派单 240-B / R91+R92，基线 `dev` `f129b56` v0.5.9；仅本仓普通提交 `dev`，不发版、不推远端、不改线上插件；版本号留给发版脚本）：需求守卫新增**归属登记 `assignees`**（R91）：`requirement_upsert` 条目可选完整 UUID 的会话 agentId 数组，去重后上限 10、整体覆写、`[]` 清空；存储、精简回显、工具/共享 schema、旧数据与旧账本迁移无损兼容；运行中子会话只要被登记到任一未关闭需求即以登记为准并忽略旧标签（登记到多条则同时覆盖；只登记到已关闭需求或未登记才按标签算），会话结束（非 running/initializing）不再算有人在做；未归属会话=运行中且既未登记到未关闭需求、标签也未指向任何未关闭需求（含标签写错或指向已关闭），提醒正文列出完整 agentId、主机与标题并给出可直接照做的 `requirement_upsert` 传需求 id 与 `assignees` 写法。新增 **requirement_upsert 硬约束**（R92，整批拒绝、零落盘，工具错误在 200 字脱敏限长内点名编号并写明三种以内改法）：①本次把需求从其他状态改为 `in_progress` 时，按本次调用后的结果仍有更小、可推进的 `pending` 需求且无有效「暂不开工：原因」→拒绝；目标 `userPriority:true` 放行，同批一并开工或在 changeNote 写明原因即通过（大小/可推进复用 `requirementSizeRank`/`isAdvanceableRequirement`）；②本次显式设置 `batch`/`area` 新形成大小悬殊（small+large）或跨 area 混批→拒绝；此前已存在的混批、仅因 `size` 随进展变化或状态重开形成的混批不拒绝，保留现有提醒，无关更新不受影响（反事实还原本次显式 batch/area 后冲突仍存在即非本次新造）。需求守卫**再次提醒**（R92.3）：同一组空着事实在上次提醒确认送达后，目标文档持久 `remindedCount`/`remindedTurnId` 与 pending.turnId；主控又正常结束新一轮（turnId 变化）仍未处理可再提醒，同一指纹累计 1→2→3，第 4 次起静默到事实变化/离开空着态；同一回合重复 reconcile 不重发，重启不清零不重复，用户消息优先/探查不完整冻结/手动停止或暂停零提醒等现有规则不变。`agent-tools.ts` 工具描述与注入规则同步替换精简（实测 both=1007 / onlyUpsert=869 / onlyList=233 字符；描述 list=372 / upsert=1100 均不超基线 373/1108）。先红：旧代码上新测试 35 项 **28 失败 / 7 通过**、引擎 27 项 **5 失败 / 22 通过**；实现后见 `artifacts/self-check-240/report-240-B.md`（不入 Git）。
 - R76 脱敏母版口径（2026-12-25，随 `v0.5.8` 交付）：本版交付 R88 需求守卫与 R89 目标中止规则重构，脱敏母版保持全舰队稳定基线 `70c3f6abe7fc12ebbf4ea32269afcc7ed1c73404fdad4809de2a7cce48f0ba8f`，与权威 `scripts/templates/private-text-redaction.ts` 逐字节一致；未终审的 `f4a21091…` 草稿已移至独立草稿目录并已 revert 本仓同步提交 `2839cf5`，不计入本版。
 - R89-R3 终审归零记录（2026-12-25，依据 `artifacts/self-check-204/r89-goal-cancel-fix/review-r88-r89-joint-r2.md`，基线 `dev` `c0f502d73b0add3c5b199bc47a9137dcdc730869`；开发期版本保持 `0.5.7`，随 `v0.5.8` 发布；本次仅改 SW 并推 `origin/dev`，CHO/共享 `scripts` 未改）：一次闭环 **R2-F1（必修）、R2-F2（修复引入）、R2-S1（建议）**。① **R2-F2**：`processTurnAfter` 入口只在 `seenSeq !== undefined` 且（open 冲突且 `seenSeq<latestOpened`，或 `seenSeq<max(latestOpened,latestCommitted)`）时直接陈旧丢弃；内存从未见过的 `turnId` 严禁入口丢弃或提前占序号。读权威 `observed` 后若 `observed.latestTurnId===event.turnId` 即证实最新整轮，放行正常处理；成功提交后为未见过的合法新回合分配新序号、更新 `latestCommittedTurnSeq`，并把旧回合 after 丢失遗留的 `openTurnId` 清空。新增 A.before→A.after 丢→B.before 丢→仅 B.after(completed) 到达的双丢 hook 回归。② **R2-F1**：仅对 `seenSeq===undefined && observed.latestTurnId!==event.turnId` 的冷启动歧义事件，以 `openTurnId`（若为 observed 最新）或事务内 `fresh.lastTurn`（若为 observed 最新）为 `anchorTurnId`，按需只读一次 `refetch({direction:"tail",limit:10,wholeTurns:true})`；宽页中 event 整轮严格早于 anchor → 100% 陈旧；或宽页最新仍是 anchor、全页不见 event 且 event 为 canceled → 远古取消陈旧；其余（明确 event 晚于 anchor、宽页异常等）保守放行。该昂贵核查正常热态 0 次、仅极罕见歧义分支一次；R57 在途续跑（`preAuth/sending` 非空）时后一“缺席取消”规则不适用，以免误杀用于作废在途旧授权的 synthetic manual-stop（R57-T1 160 例交错矩阵保持全绿）。入口不再提前给未见过的 turnId 写 `seenTurnSeq`；只在成功 `committed` 后登记新序号/推进 committed，瞬时失败/陈旧绝不污染内存序。新增真实 `limit:1` 尾页只含 B 的冷启动旧 A（含 continuationIntent）零写入拒收、冷启动先打开 B 后旧 A 迟到以 open=B 为锚点宽页拒收、已 before 新 C（tail 延迟仍停 B）不误拒并在 tail 追上后续跑恰一次三个回归。③ **R2-S1**：`R89Host.refetch` 重写为忠实 `direction/limit/wholeTurns` 尾分页（仅取末尾 limit 条并向前往前补齐最旧被截断整轮，绝不返回全部历史），冷启动用例自然复现旧引擎红。先红 `logs/r3-red-baseline.log`：R89 套件 **27 项 23 通过 / 4 失败**（N-02c、R2-F2、R2-F1a、R2-F1b）；修复后见 `logs/r3-*` 最终门禁（不入 Git）。
 - R89-R2 联合审查整改记录（2026-12-25，依据 `artifacts/self-check-204/r89-goal-cancel-fix/review-r88-r89-joint.md`，基线 `dev` `adabec7746648208aa941d6a0f1aacf8ba707401`；开发期版本保持 `0.5.7`，随 `v0.5.8` 发布；本次仅改 SW 并推 `origin/dev`，CHO/共享 `scripts` 未改）：一次性修净 **N-01（必修）、N-02（必修）、N-03（修复引入）与 S-N01/S-N02（建议）**。① N-01/S-N01：`observeTurnMarker(agentId,message,stop)` 对齐真实 `@getpaseo/client` 0.22.4 `handle.timeline.subscribe` 交付的 `message.payload`——先核对 `raw.agentId`，再取 `raw.event`（无外层 `type:"agent_stream"`）；`turn_canceled` 写布尔标记，`event.type==="error"` 且 `rt.timelineUnsub===stop` 时清失效句柄，下一次合法边界重新订阅。测试替身 `R89Host.emitWire` 只投递真实 `{agentId,event}`，新增 marker true/idle、marker false/running、ready 拒绝与运行期 error 重订回归。② N-02：`AgentRuntime` 增加 `turnSeqCounter/seenTurnSeq(有界128)/latestOpenedTurnSeq/latestCommittedTurnSeq`；`onTurnBefore(t)` 单调分配序号；`processTurnAfter(t)` 入口在 `openTurnId!==null && !==t` 或 `seenSeq<max(latestOpened,latestCommitted)` 时直接判陈旧、记 finished 并返回，不进事务/不动 open；事务内对冷启动以 `fresh.lastTurn` 与有序 raw timeline 整轮比较（持久回合严格更晚才拒收），零写盘；成功 `tx.write` 后才推进 `latestCommitted`。新增 B 正打开 / B 已 completed 且已触发续跑意图后旧 A 首次迟到（marker true/false/无）及冷启动事务内拒收回归，保留既有 A→B 顺序。③ N-03：删除入口提前写 `finishedTurnIds`/清 `openTurnId`；仅明确陈旧或 `committed` 或非 recovered 的同 turnId 同映射持久幂等命中才收口，任何 timeline/事务瞬时异常、`!fresh`、R57-F1 recovered 硬闸早退均不占位。新增瞬时 refetch 失败后同 turnId 重投恢复、recovered 被硬闸拒绝后同 turnId 实时权威正常处理回归。④ S-N02：`dispose()` 置位后 await 已进入的 `lifecycleLanes` 全部 settle 并清空；before/after 在 `tx.write` 前与 post 入口检查 `disposed`，新增 gate 阻塞 onTurnAfter 期间 dispose 不提前完成、放行后零落盘/零发送回归。旧 `engine.test.ts` 三处缺 before 的 t2+ 改为先真实 `turn.before`（自动/外部通知入站、running→idle），不削弱断言；R57-T1 交错矩阵保持全绿。先红基线 `logs/r2-red-baseline.log`：R89 全套 **13 通过 / 10 失败**（N-01a/b/c、N-02a/b/c、N-03a/b、S-N02 及改真形状后原 C02 全部复现）；后绿见 `logs/r2-*` 与最终门禁日志（不入 Git）。
@@ -1010,7 +1011,7 @@
   - `tests/requirements/r67-merge-batch.test.ts` :: `summary 单独计 merged：不计完成、不计取消；total 含 merged；仅 merged 不算 completed`
   - `tests/requirements/r67-merge-batch.test.ts` :: `已并入（存储 status=cancelled+mergedInto）对外不进 openIds/next/可推进排序/可执行提醒；旧版插件读取新数据不报错`
   - `tests/requirements/r67-merge-batch.test.ts` :: `工具入参 schema 收录 area/batch/mergedInto：合并传目标编号、拆回可传空串或 null，边界严格且拒收内部恢复位/未知键`
-  - `tests/requirements/r67-merge-batch.test.ts` :: `新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；同批 small+large 按 R79 仅弹一条分批提醒`
+  - `tests/requirements/r67-merge-batch.test.ts` :: `新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；size 进展形成同批 small+large 按 R79 仅弹一条分批提醒`
   - `tests/requirements/r67-merge-batch.test.ts` :: `最多返回 5 条且只含同 area 未完成项（不含自身/已关闭/已并入），按剩余工作量排序`
   - `tests/requirements/r67-merge-batch.test.ts` :: `卡片样式并入多选卡片：保留原文/判据/历史；目标同批写全 detail+doneWhen；summary.merged=1 不计完成取消`
   - `tests/requirements/r67-merge-batch.test.ts` :: `校验：目标未更新 detail/目标不存在/已关闭/已并入/自并/成环一律整批拒绝零写入`
@@ -1308,9 +1309,9 @@
   - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：显式清空 blockedBy 解阻小 pending 当次 upsert 立即弹顺序提醒`
   - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：依赖自动解除的小 pending 当次同时弹顺序提醒与依赖已解除`
   - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：小需求状态置回 pending 当次 upsert 立即弹顺序提醒`
-  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：只给在办大需求补 remaining 不重复弹顺序提醒，requirement_list 全量仍报告`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：用户指定优先的大需求放行开工（R92.1）；之后只给在办大需求补 remaining 不重复弹顺序提醒，requirement_list 全量仍报告`
   - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：同 batch 混入 small+large 时 upsert 与 list 立即提醒，已关闭项忽略且关闭后消失`
-  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：同 area 大小相近合理编批不误报，跨不同 area 混批当次立即提醒`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：同 area 大小相近合理编批不误报；显式把不同 area 新编入同批被 R92.2 拒绝且整批零落盘`
   - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：已有冲突 batch 仅在被本次 upsert 涉及时提醒，无关条目零噪声，list 始终全量报告`
   - `tests/requirements/r79-guards.test.ts` :: `R79 规则文案：工具规范与工具描述统一分批提醒与先完成先发拆批口径，规范总长度仍守既有上限`
   - `tests/requirements/r67-merge-batch.test.ts` :: `同批 small+large 按 R79 仅弹一条分批提醒`
@@ -1415,6 +1416,8 @@
   - `tests/choices-r81-browser.mjs` :: `R82 同类横扫 ${annTag}: 批注草稿清空、批注胶囊隐藏后，桌面旧锚点管理弹层自动关闭、手机抽屉保持打开并实时刷新为 0 条`
 
 ### REQ-40：R88 需求守卫——空着没人做的需求由程序主动唤醒主控（派单 231-乙接入，随 `v0.5.8` 发布；R88 首轮整改、R89 目标中止规则重构已纳入本版；R76 母版保持稳定基线 `8d87cd82…`，`f4a21091` 草稿隔离不计入）
+
+> **派单 240-B（R91+R92，2026-12-25）改定，优先于下文旧口径（并入 REQ-41）**：① 归属登记新增 `requirement_upsert.assignees`，运行中子会话只要被登记到任一未关闭需求即以登记为准并忽略其旧 `requirement` 标签；未登记（或只登记到已关闭需求）才按标签算；会话结束不再算有人在做；未归属会话=运行中且未登记到未关闭需求、标签也未指向任何未关闭需求（含写错/指向已关闭），提醒列出完整 agentId、主机、标题并给出 `requirement_upsert` 传该需求 id 与 `assignees` 的写法。② 同一组空着事实不再只提醒一次：上次提醒送达后主控又正常结束新的一轮仍未处理可再次提醒，同一指纹累计最多 3 次（持久 `remindedCount`/`remindedTurnId`，重启不清零、同回合不重发），第 4 次起静默到事实变化；用户消息优先、探查不完整冻结、手动停止/暂停零提醒等规则不变。③ 同时新增 R92 `requirement_upsert` 开工顺序与分批硬约束（整批拒绝、零落盘），工具描述与提示词同步替换精简。完整条款、验收与测试绑定见 REQ-41。
 - 状态：`active`
 - 来源：用户原始要求「保证质量的前提下，尽可能地去发挥主机的性能，能同时做的尽可能同时去做」「找到违反这个规则的根因，不希望以后再去违反，从根本上永远解决」；主控根因定稿 `artifacts/self-check-204/parallel-guard-231/design-231.md` 乙节与 `guard/integration-design-231b.md`；主控已审核通过设计与纯函数原型（Linux 复跑 20/20 全绿）后正式放行接入（R88）。
 - 原始需求：主控在 `create_agent` 的 `labels` 写 `requirement=R编号`（可多个，ASCII 逗号分隔）作为唯一归属事实来源，不新增由主控手工维护的需求字段；守卫用现有本机+远端子会话探查读回标签与真实状态，确定性判定「空着」需求：未关闭、非 waiting、无生效中的 blockedBy、没有运行中的带该标签子会话、主控自己本轮也未处理；探查失败或主机离线记「未知」，既不得当作空着也不得当作有人在做。主控一轮正常结束且目标生效时，若存在空着需求，由目标续跑机制主动发提醒列出编号与依据，要求立即开工、设真实依赖或写明原因；同一组事实只提醒一次，事实变化（会话结束、依赖解除、需求新增/改写）才再提醒；不轮询、不新增常驻定时器；用户暂停/手动停止目标、上一回合非正常完成或真实用户消息刚到达时零提醒并撤回排队提醒。运行中未带 `requirement` 标签的子会话单独列出提示补归属，不影响旧会话。主控写明的「暂不开工：」原因若引用会话，该会话结束后原因自动失效、需求重新算空着并再次提醒。不改变用户可见界面、不增加卡片或通知；提示词总长不增加，旧句合并。
@@ -1441,7 +1444,7 @@
   - `tests/requirements/requirement-wake.test.ts` :: `探查只拿到部分主机：已探到的运行中子会话仍算有人在做，但其余需求一律未知不提醒`
   - `tests/requirements/requirement-wake.test.ts` :: `重启后不重复提醒：持久化的已提醒指纹经序列化恢复后抑制同一事实组；事实变化才再提醒`
   - `tests/requirements/requirement-wake.test.ts` :: `用户刚发消息时让位：有真实用户消息待处理时零提醒且不记指纹；之后主控正常结束同一事实仍能提醒`
-  - `tests/requirements/requirement-wake.test.ts` :: `没带 requirement 标签的运行中子会话单独列出提示补归属；不影响旧会话也不阻塞任何需求`
+  - `tests/requirements/requirement-wake.test.ts` :: `未归属的运行中子会话（R91：未登记且标签未指向未关闭需求）单独列出完整 agentId、主机与标题并给出 requirement_upsert/assignees 写法；不影响旧会话也不阻塞任何需求`
   - `tests/requirements/requirement-wake.test.ts` :: `原因过期：写明「暂不开工：」并引用运行中会话时暂缓；该会话结束后原因自动失效、需求重新算空着并提醒`
   - `tests/requirements/requirement-wake.test.ts` :: `原因过期边界：引用多个会话时任一结束即失效；引用会话在完整探查中消失视为已结束；覆盖不完整时不冒充失效也不提醒`
   - `tests/requirements/requirement-wake.test.ts` :: `原因解析：只认「暂不开工：」/「暂不开工:」前缀；无会话引用的原因持续有效直到被改写；普通备注不算原因`
@@ -1452,7 +1455,7 @@
   - `tests/requirements/requirement-wake.test.ts` :: `提醒正文：列编号与依据、要求立即开工/设真实依赖/写原因；消息命名空间属于插件通知而非自动续跑`
   - `tests/requirements/requirement-wake.test.ts` :: `不修改入参：判定前后深拷贝一致`
   - `tests/requirements/requirement-wake.test.ts` :: `纯 JS SHA-256 指纹哈希：零 node 依赖且与标准向量/非 ASCII 字节一致`
-  - `tests/goal/requirement-wake-engine.test.ts` :: `① 真实空等场景：in_progress 子会话已结束且另有可开工需求 → 主控被唤醒一次，忽略后同一事实不再重复提醒`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `① 真实空等场景：in_progress 子会话已结束且另有可开工需求 → 主控被唤醒；忽略后下一正常回合再次提醒（R92.3，上限 3）`
   - `tests/goal/requirement-wake-engine.test.ts` :: `①-b 自动续跑回合正常结束也是主控正常结束：不会把更早的真实用户历史误判成用户抢发，事实变化照常再提醒`
   - `tests/goal/requirement-wake-engine.test.ts` :: `①-c 空着提醒后主控派了带标签子会话（即使没改需求修订号）→ 清旧指纹；该会话结束 → 同一修订号也能重新提醒`
   - `tests/goal/requirement-wake-engine.test.ts` :: `② 等待其他子会话：普通续跑仍被抑制，专用 goal-requirement-wake 只提醒空着需求，不动计数/等待事实`
@@ -1478,6 +1481,75 @@
   - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 远端正常规范条目行为不变：running 阻塞等待、idle 放行且覆盖 complete`
   - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 本机畸形/缺 id 条目严格 fail-closed：localComplete:false 且不静默忽略运行中子会话`
   - `tests/goal/requirement-wake-probe.test.ts` :: `F-03 主机目录行畸形（缺 serverId 等）不得静默跳过：observation.directoryOk:false 判不完整`
+
+### REQ-41：R91 归属登记 + R92 需求 upsert 硬约束与守卫再次提醒（派单 240-B，v0.6.0 候选，开发期版本保持 `0.5.9`）
+- 状态：`active`
+- 来源：派单 240-B（`artifacts/self-check-240/240-B-sw-rules.md`，2026-12-25；主控已核实 `agent.create.before` 无 labels、`agent.open.before` 在目标主机且会误伤孙会话，故全部在主控侧需求服务与守卫完成，不做创建时拦截）。R91/R92 为新的用户原始要求，取代 REQ-40 中「标签为唯一归属来源」「同一组事实只提醒一次」等旧口径；REQ-20/REQ-28/REQ-36 的既有提醒继续保留，仅在本次未违反新硬约束的开放/旧混批/进展混批上生效。
+- 原始需求：**R91 归属登记**：① `requirement_upsert` 条目新增 `assignees`：会话 agentId 数组（完整 UUID、去重、上限 10、整体覆写、`[]` 清空）；存储、精简回显、旧数据读取、迁移与各处 schema 同步支持；旧数据没有该字段照常可读。② 守卫判定：运行中的子会话只要被登记到某条未关闭需求，就以登记为准、忽略它的旧标签；没登记的仍按标签算；会话结束后不再算有人在做。③ 未归属会话 = 运行中，既没有登记到未关闭需求，标签也没有指向任何未关闭需求（含标签写错、指向已关闭需求）；提醒正文列出完整 agentId、主机与标题，并给出可直接照做的写法：`requirement_upsert` 传该需求 id 与 `assignees`。**R92 硬约束（整批拒绝、零落盘；错误信息点名编号并写明三种以内的改法）**：① 本次调用把某需求从其他状态改为 `in_progress`，而按本次调用后的结果仍有更小、可推进的 `pending` 需求，且后者没有有效的「暂不开工：原因」→拒绝；同一次调用里一并开工或写明原因即通过；目标需求 `userPriority: true` 时放行；大小与可推进判断复用现有 `requirementSizeRank`/`isAdvanceableRequirement`。② 本次调用显式设置 `batch` 或 `area`，新形成大小悬殊（small+large）或跨 area 的混批→拒绝；此前已存在的混批、仅因 `size` 随进展变化形成的混批不拒绝，保留现有提醒；无关更新不受影响。③ 守卫再次提醒：同一组空着事实，在上次提醒送达后主控又正常结束了新的一轮却仍未处理时，可再次提醒，同一组事实累计最多 3 次，之后静默到事实变化；计数须持久化，重启不清零、不重复发送；用户消息优先、探查不完整不提醒、手动停止不提醒等现有规则全部不变。**文案与文档**：`agent-tools.ts` 工具描述与注入规则同步更新，用替换和精简、不净增篇幅；`REQUIREMENTS.md`、`OVERVIEW.md`（本仓无 `CHANGELOG.md`，按共享 `check-docs` 规则版本说明唯一源为 `OVERVIEW.md`）与测试绑定同一提交更新，版本号留给发版脚本；只本地提交 `dev`，不推送、不发版、不改线上插件。
+- 验收场景与真实宿主契约：
+  1. **R91 契约与迁移**：`shared/contracts.ts` 的 `requirementItemSchema`/`requirementBriefItemSchema` 新增可选 `assignees`（完整 UUID、≤10），旧条目/旧文档无该字段 100% 可读；`server/requirements/agent-tools.ts` 入参 schema 收录并拒绝畸形；`server/requirements/service.ts` 整批校验完整 UUID、去重后 ≤10、小写规范化、整体覆写、只改其他字段保留、`[]` 删除字段；`toRequirementBriefItem` 仅在非空时回显副本；`cloneItem` 复制数组；`MERGED_LOCKED_FIELDS` 含 `assignees`（被并入项不可改、合并/拆回不得夹带）；旧账本迁移复用同一 schema 无损保留。
+  2. **R91 守卫覆盖判定**：`shared/requirement-wake.ts` 的 `computeActiveChildCoverage` 只纳入 `running/initializing`；完整 agentId 大小写不敏感匹配未关闭需求的 `assignees`（已并入/done/cancelled 不算未关闭）；命中登记只覆盖登记的那些需求并忽略旧标签，登记多条同时覆盖；只登记到已关闭需求或未登记仍按标签，且标签只对仍存在且未关闭的需求有效；会话 idle/closed/error/missing 或重新变空后不再算有人在做；远端同名 agentId 与登记一致覆盖；本机/远端重复同一 agentId 在 `activeChildIds` 去重。
+  3. **R91 未归属会话与提醒**：运行中且覆盖集为空（未登记，标签空白/写错/指向不存在或已关闭需求）进入 `unassignedRunningChildren`（按 hostId+agentId 去重、排序）；正文逐条列出完整 agentId、主机 `hostId`、标题（缺失写「（无标题）」，换行折叠），最多展开 12 条并注明其余数量；给出示例 JSON `{"items":[{"id":"<空着需求id>","assignees":["<完整agentId>"]}]}` 与 `requirement_upsert`/`assignees` 说明；已登记会话不再列入且其需求算 busy；只有未归属会话而无空着需求时不单独发消息；`server/goal/remote-probe.ts` 远端探测带回 `agent.title/name`，`server/goal/engine.ts` 把 `item.assignees` 与 `state.remindedCount/remindedTurnId`、`lastTurn.turnId` 传入纯函数。
+  4. **R92.1 开工顺序**：`RequirementService.upsert` 在整批校验、合并/改指/自动解除/循环检测之后、写盘之前统一评估最终清单；仅对本次显式把新条目或非 `in_progress` 既有条目置为 `in_progress` 的编号检查（已是 `in_progress` 的继续更新、重复传 `in_progress` 不触发）；候选为最终 `status=pending`、`isAdvanceableRequirement`（未关闭、非 waiting、无生效 blockedBy）、`requirementSizeRank` 严格小于目标；已有有效 `parseDeferReason(latestNote)`（`暂不开工：`/`暂不开工:` 非空）不阻挡，空原因/普通备注不豁免；目标最终 `userPriority===true` 放行；同批把候选一并开工或同批写原因即通过；多个候选中任一未写原因即拒并只点名未解决者；拒绝错误点名目标与更小 pending 编号并给出一并开工/changeNote 写原因/目标 userPriority:true+userPriorityReason 三种改法。
+  5. **R92.2 分批硬约束**：按最终未关闭（非 merged/done/cancelled）条目的非空 `batch`（trim 精确）分组，复用 `requirementSizeRank` 极差 ≥2 或 `requirementAreaKey` ≥2 个非空 area 的现有混批口径；评估每一最终冲突批次：调用前该批已存在任一冲突（旧混批）→放行；把本次显式设置 `batch`/`area` 的条目还原为调用前值做反事实，若冲突仍存在（仅因 size 随进展变化、状态重开等非显式编批原因）→放行并保留现有 `computeRequirementNudges` 分批提醒；仅当冲突由本次显式 batch/area 新造成才拒绝；拒绝零落盘并点名批次、冲突成员编号/大小/area 及移出/统一/拆分三种以内改法；合理编批（同 area、rank 差 ≤1）、清空/移出 batch、无关更新、显式重设与旧值相同均不受影响。
+  6. **整批拒绝与零落盘**：任一条基本校验、合并/依赖校验或 R92.1/R92.2 硬约束失败都在 `tx.write` 之前抛错，不改变 `items`/`nextSeq`/`revision`/metadata 写入次数；被拒批次中合法新条目/合法更新一并回滚（仅内存副本）；之后按放行方式重试可成功；并发 upsert 经共享事务管理器串行，不同需求 assignees 不丢、同一需求整体覆写收敛为最后一次、一笔被拒不阻塞另一笔合法写入。
+  7. **R92.3 持久计数与再次提醒**：`RequirementWakeFacts.turn.turnId` 与 `previous.remindedCount/remindedTurnId` 进入纯判定；`judgeRequirementWake` 输出 `nextRemindedCount`；新指纹从 1 起，同指纹上次已送达且计数 <3、当前 turnId 与 `remindedTurnId` 不同（主控又正常结束新一轮）才提醒 `previousCount+1`；同一回合重复评估、计数达 3、待确认 `already_pending`、已放弃 `abandoned_same_facts` 均静默；用户 justMessaged 为 `yield_user` 不改写计数、探查不完整 `observation_incomplete` 冻结旧指纹/计数、目标暂停/停止/关闭或回合非正常完成/主控未 settled 为 `inactive` 保留计数；旧文档无计数/轮次按已提醒 1 次兼容，脏计数收敛到 1..3；事实变化（新增/修订/处理导致空着集合变化）新指纹重置为 1；离开空着态 `nextRememberedFingerprint=null`、`nextRemindedCount=0`。`shared/goal/contracts.ts` 的 `goalRequirementWakeSchema` 持久可选 `remindedCount(1..3)/remindedTurnId`，`goalRequirementWakePendingSchema` 持久可选 `turnId`；`server/goal/engine.ts` 的 `requirementWakeDeliveredState` 在专用提醒确认送达或普通续跑捎带受理（`commitAcceptedContinuation`）时原子转写计数与送达回合，`createDedicatedRequirementWake` 拒绝并发已推进/已达上限的重复创建；`fingerprintOf` 纳入新字段，`clearRequirementWakeRemembered` 清理新字段，真实用户消息/暂停/停止/归档的既有清理与撤回不变。
+  8. **文案与文档**：`buildRequirementChecklistPrompt` 规则同步 `assignees` 登记覆盖旧标签、更小可推进 pending 禁改 `in_progress` 的三种放行/豁免、显式 batch/area 新混批拒、守卫同事实最多提醒 3 次；实测 both=1007 / onlyUpsert=869 / onlyList=233（均 ≤ 基线 1046/869/273）；`requirement_list` 描述 372（≤373）、`requirement_upsert` 描述 1100（≤1108）新增 assignees 与硬约束口径；`OVERVIEW.md` 更新现时态说明与 `### Unreleased` 版本说明。
+  9. **测试证据**：旧代码 `f129b56` 红基线：新需求定向套件（服务/纯函数）35 项 28 失败 7 通过（7 项通过为原本就应放行的正控/无违规场景），引擎 `tests/goal/requirement-wake-engine.test.ts` 27 项 5 失败 22 通过（新增 5 项全红）；穷尽放行/拒绝/整批零落盘/旧数据/迁移/登记覆盖旧标签/远端同名/idle 后变空/标签指向已关闭/第 1-4 次与重启/提醒期间用户消息/并发 upsert 等场景；实现后定向与全套门禁绿见报告 `artifacts/self-check-240/report-240-B.md`（不入 Git）。
+- 验证级别：`auto`
+- 渲染面：`host-native`（理由：R91/R92 为需求存储契约、Agent 工具 schema/描述、服务端硬约束、目标引擎守卫状态纯函数与持久字段，不新增或改动客户端组件、胶囊、卡片、通知或用户可见布局；`assignees` 仅随精简 items 数据回显。）
+- 自动化验证：
+  - `tests/requirements/r91-r92-service.test.ts` :: `旧数据无 assignees 照常解析；合法完整 UUID 数组可选；非法格式/超 10 个被 schema 拒绝`
+  - `tests/requirements/r91-r92-service.test.ts` :: `精简回显保留 assignees（无值/空数组不出现），仍不泄漏 detail 与未知字段`
+  - `tests/requirements/r91-r92-service.test.ts` :: `新增/更新 assignees：完整覆写、去重、小写规范化、[] 清空；只改其他字段时保留；精简与全文回显同步`
+  - `tests/requirements/r91-r92-service.test.ts` :: `assignees 校验：非完整 UUID、非数组、去重后超过 10 个一律整批拒绝零落盘；10 个通过`
+  - `tests/requirements/r91-r92-service.test.ts` :: `旧文档（无 assignees 字段）读取/列表/更新照常；被并入项不可改 assignees，合并时也不能夹带 assignees`
+  - `tests/requirements/r91-r92-service.test.ts` :: `工具入参 schema 收录 assignees 并拒绝畸形输入`
+  - `tests/requirements/r91-r92-service.test.ts` :: `旧账本迁移无损保留 assignees，同时旧数据（无该字段）照常可读`
+  - `tests/requirements/r91-r92-service.test.ts` :: `本次把大需求从 pending 改为 in_progress，仍有更小可推进 pending 且未写明原因 → 拒绝并点名编号与三类改法，整批零落盘`
+  - `tests/requirements/r91-r92-service.test.ts` :: `放行一：同一次调用把更小 pending 一并改为 in_progress`
+  - `tests/requirements/r91-r92-service.test.ts` :: `放行二：同一次调用给更小 pending 写明「暂不开工：原因」；此前已写明的有效原因同样放行`
+  - `tests/requirements/r91-r92-service.test.ts` :: `放行三：目标需求 userPriority:true（同批设置或此前已持久化）即放行`
+  - `tests/requirements/r91-r92-service.test.ts` :: `无效原因（空原因/无前缀）不算写明；被阻塞或 waiting 的更小 pending 不阻挡；同尺寸与更大 pending 不阻挡`
+  - `tests/requirements/r91-r92-service.test.ts` :: `新建即 in_progress 的大需求、从 done 重开为 in_progress 同样受约束；已是 in_progress 的继续更新不触发`
+  - `tests/requirements/r91-r92-service.test.ts` :: `多个更小 pending 中只要有一个未写明原因就拒绝，错误只点名未解决者并给出三种以内改法`
+  - `tests/requirements/r91-r92-service.test.ts` :: `显式把 large 放进已有 small 的 batch → 新形成大小悬殊混批，拒绝并点名批次与编号，整批零落盘`
+  - `tests/requirements/r91-r92-service.test.ts` :: `显式把不同 area 的条目放进同一 batch → 新形成跨 area 混批，拒绝；area 比较忽略大小写与首尾空格`
+  - `tests/requirements/r91-r92-service.test.ts` :: `显式 batch 把既有条目移入另一批造成新混批、或显式 area 改写既有条目造成跨 area → 拒绝`
+  - `tests/requirements/r91-r92-service.test.ts` :: `放行一：此前已存在的混批不拒绝（命中旧批、追加同类或显式重设旧 batch 值均保留原提醒）`
+  - `tests/requirements/r91-r92-service.test.ts` :: `放行二：仅因 size 随进展变化形成的混批不拒绝，保留现有分批提醒（不显式设 batch/area 或仅重设同值）`
+  - `tests/requirements/r91-r92-service.test.ts` :: `放行三：无关更新、合理编批（同 area 大小相近）、清空/移出 batch 均不受影响`
+  - `tests/requirements/r91-r92-service.test.ts` :: `并发登记不同需求的 assignees 全部保留；同一需求并发整体覆写按队列顺序收敛为最后一次`
+  - `tests/requirements/r91-r92-service.test.ts` :: `并发 upsert 中一笔违反硬约束整批拒绝零落盘，另一笔合法写入照常生效`
+  - `tests/requirements/r91-r92-service.test.ts` :: `同一批既把大项改 in_progress 又显式编入混批：整批零落盘，脱敏限长内同时点名两类编号/批次并给三种改法`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 登记覆盖旧标签：运行中子会话登记在未关闭需求上，只按登记算，旧标签指向的另一需求变空着`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 登记覆盖旧标签：登记到多个未关闭需求同时覆盖；登记匹配忽略大小写`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 没登记的仍按标签算；登记到已关闭需求不覆盖旧标签（旧标签指向未关闭需求仍算有人在做）`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 会话结束后不再算有人在做：登记仍在但子会话 idle/closed/missing → 需求重新变空并提醒`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 同名会话在远端：按完整 agentId 登记覆盖远端子会话的旧标签；本机与远端同名 ID 都按登记算`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 标签指向已关闭需求或写错：运行中子会话算未归属，提醒列出完整 agentId、主机与标题`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 未归属会话：未登记且标签空白/逗号/指向不存在需求；登记到未关闭需求后立即不再列入`
+  - `tests/requirements/r91-assignment-wake.test.ts` :: `R91 只有已归属会话在跑且没有空着需求 → 不因未归属提示单独打扰；未归属提示与空着提醒共用一条消息`
+  - `tests/requirements/r92-repeat-wake.test.ts` :: `R92.3 第 1/2/3 次提醒逐轮递增，第 4 次起静默到事实变化；同一回合重复评估绝不重复提醒`
+  - `tests/requirements/r92-repeat-wake.test.ts` :: `R92.3 重启恢复：持久化的计数与轮次经 JSON 往返后继续生效，不在重启时重复发送，也不清零`
+  - `tests/requirements/r92-repeat-wake.test.ts` :: `R92.3 旧文档只有 remindedFingerprint 没有计数/轮次：按已提醒 1 次兼容，下一正常新回合可第 2 次，累计仍封顶 3`
+  - `tests/requirements/r92-repeat-wake.test.ts` :: `R92.3 待确认/已放弃优先于再次提醒；让位用户、探查不完整、手动停止/暂停/非正常结束等现有规则不变`
+  - `tests/requirements/r92-repeat-wake.test.ts` :: `R92.3 主控本轮处理了部分需求导致指纹变化：按新事实组重新计为第 1 次；只剩同一事实组时沿用旧计数`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `R91 引擎接线：运行中子会话登记在 R83 assignees 上，旧标签指向 R84 也以登记为准，只提醒真正空着的 R84`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `R91 引擎接线：远端运行中子会话未归属时列出完整 agentId、主机、标题与 requirement_upsert/assignees 写法`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `R92.3 第 1/2/3 次提醒逐轮递增并持久计数，同回合重复评估不重发，第 4 次起静默到事实变化`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `R92.3 重启恢复：持久计数在插件重启后不清零、启动扫描不重复发送，下一正常回合继续第 3 次后封顶`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `R92.3 提醒期间真实用户发消息：用户优先、撤队列并清净旧守卫状态；用户回合正常结束后才允许重新提醒`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `① 真实空等场景：in_progress 子会话已结束且另有可开工需求 → 主控被唤醒；忽略后下一正常回合再次提醒（R92.3，上限 3）`
+  - `tests/goal/requirement-wake-engine.test.ts` :: `①-b 自动续跑回合正常结束也是主控正常结束：不会把更早的真实用户历史误判成用户抢发，事实变化照常再提醒`
+  - `tests/requirements/requirement-wake.test.ts` :: `未归属的运行中子会话（R91：未登记且标签未指向未关闭需求）单独列出完整 agentId、主机与标题并给出 requirement_upsert/assignees 写法；不影响旧会话也不阻塞任何需求`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端顺序：用户指定优先的大需求放行开工（R92.1）；之后只给在办大需求补 remaining 不重复弹顺序提醒，requirement_list 全量仍报告`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 服务端分批：同 area 大小相近合理编批不误报；显式把不同 area 新编入同批被 R92.2 拒绝且整批零落盘`
+  - `tests/requirements/r79-guards.test.ts` :: `R79 规则文案：工具规范与工具描述统一分批提醒与先完成先发拆批口径，规范总长度仍守既有上限`
+  - `tests/requirements/r67-merge-batch.test.ts` :: `新增返回同 area 未完成项（编号/标题/大小/还差/batch，按新排序）；无同类不返回；再次更新不重复返回；size 进展形成同批 small+large 按 R79 仅弹一条分批提醒`
+  - `tests/requirements/r66-order.test.ts` :: `被等需求 done 后自动移除对应 blockedBy 并记历史；仍有阻塞时不误报可开工，不改 status`
+  - `tests/requirements/r66-order.test.ts` :: `最后一项依赖取消后全部解除：恢复可推进、提醒可以开工、next 指向它而不是已完成/阻塞项`
+  - `tests/requirements/r66-order.test.ts` :: `面板手动 set_status 关单同样自动解除：等待者移除引用、记历史、不改状态；RPC 后 list 可提示开工`
 
 ## 非目标与显式取舍
 

@@ -215,6 +215,8 @@ export const goalRequirementWakePendingSchema = z.object({
   lastAttemptAt: z.number().int().nonnegative().optional(),
   /** 专用 goal-requirement-wake 的有界确认截止时刻（毫秒时间戳）；到期未确认即释放为 abandoned 事实。 */
   deadline: z.number().int().nonnegative().optional(),
+  /** R92.3：产生本次提醒时所对应的主控已完成回合 turnId；确认送达时转写 remindedTurnId（旧文档缺省兼容）。 */
+  turnId: z.string().max(300).nullable().optional(),
 });
 export type GoalRequirementWakePending = z.output<typeof goalRequirementWakePendingSchema>;
 export const goalRequirementWakeSchema = z.object({
@@ -223,6 +225,10 @@ export const goalRequirementWakeSchema = z.object({
   /** 有界重试耗尽/过期后落盘的放弃指纹：同事实不再自动重建提醒，可诊断且不阻塞正常续跑。 */
   abandonedFingerprint: z.string().min(1).max(64).optional(),
   abandonedAt: z.number().int().nonnegative().optional(),
+  /** R92.3：同一组空着事实累计已确认送达的提醒次数（1..3）；旧文档缺省按已提醒 1 次兼容，重启不清零。 */
+  remindedCount: z.number().int().positive().max(3).optional(),
+  /** R92.3：最近一次确认送达的提醒对应哪个主控回合之后；同回合重复评估不重复发送，新回合正常结束可再次提醒。 */
+  remindedTurnId: z.string().max(300).nullable().optional(),
   pending: goalRequirementWakePendingSchema.optional(),
 });
 export type GoalRequirementWake = z.output<typeof goalRequirementWakeSchema>;

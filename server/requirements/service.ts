@@ -8,7 +8,13 @@ import type {
   RequirementSummary,
   RequirementView,
 } from "../../shared/contracts.ts";
-import { newRequirementSessionDoc, type RequirementSessionDoc } from "../../shared/contracts.ts";
+import {
+  newRequirementSessionDoc,
+  REQUIREMENT_ASSIGNEE_LIMIT,
+  REQUIREMENT_ASSIGNEE_PATTERN,
+  type RequirementSessionDoc,
+} from "../../shared/contracts.ts";
+import { parseDeferReason } from "../../shared/requirement-wake.ts";
 import {
   AUTO_UNBLOCK_NOTE_PREFIX,
   AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX,
@@ -72,6 +78,11 @@ export interface UpsertEntry {
    * 仅清空操作（""/纯空白/null）用于拆回：恢复并入前原状态并保留原内容；其余读写见服务校验。
    */
   mergedInto?: string | null;
+  /**
+   * 派单 240-B（R91）：把运行中的子会话登记到本条需求（完整 UUID 数组，去重后上限 10）。
+   * 整体覆写：未传保留原值，[] 或去重后为空清空字段；登记到未关闭需求的会话在守卫判定中忽略其旧标签。
+   */
+  assignees?: string[];
 }
 
 /** 同 area 提示条目（派单169 追加一）：编号、标题、大小、还差什么、batch（无则 null）；最多 5 条。 */
@@ -135,6 +146,7 @@ function validationFailure(doc: RequirementSessionDoc, errors: readonly string[]
 function cloneItem(item: RequirementItem): RequirementItem {
   const copy: RequirementItem = { ...item };
   if (item.blockedBy !== undefined) copy.blockedBy = item.blockedBy.map(entry => ({ ...entry }));
+  if (item.assignees !== undefined) copy.assignees = [...item.assignees];
   return copy;
 }
 
@@ -147,6 +159,19 @@ function normalizeBlockedByInput(entries: readonly RequirementBlockedBy[]): Requ
     if (seen.has(id)) continue;
     seen.add(id);
     normalized.push({ id, evidence: entry.evidence.trim() });
+  }
+  return normalized;
+}
+
+/** R91：显式 assignees 规范化——trim、完整 UUID 校验后转小写，按首次出现顺序去重（校验阶段已拒绝非法项与超限）。 */
+function normalizeAssigneesInput(entries: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of entries) {
+    const id = raw.trim().toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    normalized.push(id);
   }
   return normalized;
 }
@@ -166,7 +191,7 @@ export function requirementAreaKey(value: string | undefined | null): string {
 /** 被并入项除 id/mergedInto 外一律不可在 upsert 中携带的字段（保留原文与历史）。 */
 const MERGED_LOCKED_FIELDS = [
   "title", "detail", "status", "changeNote", "doneWhen", "size", "remaining", "blockedBy",
-  "userPriority", "userPriorityReason", "area", "batch",
+  "userPriority", "userPriorityReason", "area", "batch", "assignees",
 ] as const;
 
 function hasOtherFieldsBesidesMerge(entry: UpsertEntry): boolean {
@@ -247,6 +272,180 @@ function combineAutoNote(autoNote: string, explicitNote: string | undefined): st
  * 自动从等待者移除对应 blockedBy 并在 latestNote 记一条历史，不擅自改等待者 status；
  * upsert 只回本次实际改动条目 + summary/openIds/next/必要提醒（≤3）。
  */
+
+// ---------------------------------------------------------------------------
+// 派单 240-B（R92.1 / R92.2）：requirement_upsert 硬约束（整批拒绝、零落盘）
+// ---------------------------------------------------------------------------
+
+interface OrderRuleViolation {
+  targetId: string;
+  targetTitle: string;
+  /** 本次调用后仍更小、可推进、pending 且没有有效「暂不开工：原因」的编号（按现有排序）。 */
+  smaller: RequirementItem[];
+}
+
+type BatchConflictType = "mixed_size" | "cross_area";
+
+interface BatchRuleViolation {
+  batchName: string;
+  types: BatchConflictType[];
+  members: RequirementItem[];
+}
+
+/** 与 computeRequirementNudges 的分批口径一致：同一非空 batch 的未关闭需求，size 极差 ≥2 或含 ≥2 个非空 area。 */
+function batchConflictOf(group: readonly RequirementItem[]): { mixedSize: boolean; crossArea: boolean } {
+  if (group.length < 2) return { mixedSize: false, crossArea: false };
+  const ranks = group.map(requirementSizeRank);
+  const mixedSize = Math.max(...ranks) - Math.min(...ranks) >= 2;
+  const areaKeys = new Set<string>();
+  for (const entry of group) {
+    const areaKey = requirementAreaKey(entry.area);
+    if (areaKey) areaKeys.add(areaKey);
+  }
+  return { mixedSize, crossArea: areaKeys.size >= 2 };
+}
+
+function openBatchGroups(items: readonly RequirementItem[]): Map<string, RequirementItem[]> {
+  const groups = new Map<string, RequirementItem[]>();
+  for (const item of items) {
+    if (!isOpenRequirement(item)) continue;
+    const batchName = typeof item.batch === "string" ? item.batch.trim() : "";
+    if (!batchName) continue;
+    const group = groups.get(batchName);
+    if (group) group.push(item);
+    else groups.set(batchName, [item]);
+  }
+  return groups;
+}
+
+/**
+ * R92.1：本次调用从其他状态改为 in_progress 的目标，按本次调用后的结果检查更小、可推进的 pending 需求；
+ * 目标 userPriority:true 放行；更小 pending 已有有效「暂不开工：原因」放行。大小与可推进判断复用 shared/requirements.ts。
+ */
+function collectOrderRuleViolations(
+  items: readonly RequirementItem[],
+  finalById: ReadonlyMap<string, RequirementItem>,
+  newlyMarkedInProgressIds: ReadonlySet<string>,
+): OrderRuleViolation[] {
+  const violations: OrderRuleViolation[] = [];
+  for (const targetId of newlyMarkedInProgressIds) {
+    const target = finalById.get(targetId);
+    if (!target || target.status !== "in_progress" || isMergedRequirement(target)) continue;
+    if (target.userPriority === true) continue;
+    const smaller = items.filter(candidate =>
+      candidate.id !== target.id
+      && candidate.status === "pending"
+      && isAdvanceableRequirement(candidate, finalById)
+      && requirementSizeRank(candidate) < requirementSizeRank(target));
+    const unresolved = smaller.filter(candidate => parseDeferReason(candidate.latestNote) === null);
+    if (unresolved.length === 0) continue;
+    violations.push({ targetId: target.id, targetTitle: target.title, smaller: sortRequirements(unresolved) });
+  }
+  return violations.sort((a, b) => (a.targetId < b.targetId ? -1 : a.targetId > b.targetId ? 1 : 0));
+}
+
+/**
+ * R92.2：本次显式设置 batch 或 area 新形成的混批。
+ * - 此前已存在的混批（任一冲突维度）不拒绝，保留现有提醒；
+ * - 反事实：把本次显式写入的 batch/area 还原为调用前值后，若该冲突仍存在，说明是 size 随进展变化/状态重开等
+ *   非显式编批原因造成 → 不拒绝；仅当冲突确实由本次显式 batch/area 新造成才拒绝。
+ */
+function collectBatchRuleViolations(
+  originalItems: readonly RequirementItem[],
+  finalItems: readonly RequirementItem[],
+  originalById: ReadonlyMap<string, RequirementItem>,
+  explicitBatchIds: ReadonlySet<string>,
+  explicitAreaIds: ReadonlySet<string>,
+): BatchRuleViolation[] {
+  if (explicitBatchIds.size === 0 && explicitAreaIds.size === 0) return [];
+  const beforeGroups = openBatchGroups(originalItems);
+  const finalGroups = openBatchGroups(finalItems);
+  const revertedItems = finalItems.map(item => {
+    const revertBatch = explicitBatchIds.has(item.id);
+    const revertArea = explicitAreaIds.has(item.id);
+    if (!revertBatch && !revertArea) return item;
+    const copy: RequirementItem = { ...item };
+    const original = originalById.get(item.id);
+    if (revertBatch) {
+      if (original?.batch !== undefined) copy.batch = original.batch;
+      else delete copy.batch;
+    }
+    if (revertArea) {
+      if (original?.area !== undefined) copy.area = original.area;
+      else delete copy.area;
+    }
+    return copy;
+  });
+  const revertedGroups = openBatchGroups(revertedItems);
+  const violations: BatchRuleViolation[] = [];
+  for (const [batchName, group] of finalGroups) {
+    const conflict = batchConflictOf(group);
+    if (!conflict.mixedSize && !conflict.crossArea) continue;
+    const before = batchConflictOf(beforeGroups.get(batchName) ?? []);
+    if (before.mixedSize || before.crossArea) continue; // 此前已存在的混批不拒绝
+    const reverted = batchConflictOf(revertedGroups.get(batchName) ?? []);
+    const types: BatchConflictType[] = [];
+    if (conflict.mixedSize && !reverted.mixedSize) types.push("mixed_size");
+    if (conflict.crossArea && !reverted.crossArea) types.push("cross_area");
+    if (types.length === 0) continue;
+    violations.push({ batchName, types, members: sortRequirements(group) });
+  }
+  return violations.sort((a, b) => (a.batchName < b.batchName ? -1 : a.batchName > b.batchName ? 1 : 0));
+}
+
+/** 硬约束拒绝信息：点名编号/批次并写明三种以内的改法（整批未写入，调用方尚未写盘）。 */
+function hardRuleFailure(orderViolations: readonly OrderRuleViolation[], batchViolations: readonly BatchRuleViolation[]): Error {
+  // 工具错误出口统一经 sanitizeText 限长 200：信息必须紧凑，编号与三种改法都落在上限内。
+  const prefix = "需求校验失败，整批未写入：";
+  const smallerIds = [...new Set(orderViolations.flatMap(violation => violation.smaller.map(item => item.id)))];
+  const targetIds = orderViolations.map(violation => violation.targetId);
+  const batchBrief = (withMemberSize: boolean): string => batchViolations.map(violation => {
+      const reason = [
+        violation.types.includes("mixed_size") ? "大小悬殊（small+large）" : "",
+        violation.types.includes("cross_area") ? "跨 area" : "",
+      ].filter(Boolean).join("+");
+      const batchName = truncateForError(violation.batchName, 24);
+      const members = violation.members.map(item => {
+        const size = requirementSizeOf(item);
+        const area = typeof item.area === "string" && item.area.trim() ? ` ${truncateForError(item.area.trim(), 16)}` : "";
+        return withMemberSize ? `${item.id}(${size}${area})` : item.id;
+      }).join("、");
+      return `「${batchName}」新形成${reason}混批（${members}）`;
+  }).join("；");
+  if (orderViolations.length > 0 && batchViolations.length > 0) {
+    // 两条同时命中时更要压缩：保证典型单目标/单批场景下编号与三种改法都落在 200 字脱敏限长内。
+    const mixed = batchViolations.map(violation => {
+      const reason = [
+        violation.types.includes("mixed_size") ? "small+large" : "",
+        violation.types.includes("cross_area") ? "跨area" : "",
+      ].filter(Boolean).join("+");
+      const memberIds = violation.members.map(item => item.id).join("、");
+      return `「${truncateForError(violation.batchName, 24)}」显式batch/area新成${reason}（${memberIds}）`;
+    }).join("；");
+    return new Error(
+      `${prefix}顺序：${targetIds.join("、")}改in_progress时更小可推进pending ${smallerIds.join("、")}无暂不开工原因；混批：${mixed}。`
+      + `改法：①同批把${smallerIds.join("、")}一并开工或写暂不开工原因，或为${targetIds.join("、")}设userPriority:true；`
+      + "②冲突项移出该batch（batch:\"\"）或统一size/area；③违规改动撤回后分别提交。",
+    );
+  } else if (orderViolations.length > 0) {
+    return new Error(
+      `${prefix}开工顺序：本次把 ${targetIds.join("、")} 从其他状态改为 in_progress，但按本批结果仍有更小可推进的 pending ${smallerIds.join("、")} 未写明有效「暂不开工：原因」。`
+      + `改法：①同批把 ${smallerIds.join("、")} 一并改为 in_progress；②同批在 ${smallerIds.join("、")} 的 changeNote 写「暂不开工：<原因>」；`
+      + `③${targetIds.join("、")} 确属用户明确要求优先时设 userPriority:true+userPriorityReason。`,
+    );
+  } else {
+    return new Error(
+      `${prefix}分批：本次显式设置 batch/area 使批次${batchBrief(true)}。`
+      + "改法：①把冲突项移出该 batch（传 batch:\"\"）或改批次；②统一该批 size 与 area 不混批；③撤掉本次 batch/area 显式改动分别提交。",
+    );
+  }
+}
+
+function truncateForError(text: string, max: number): string {
+  const compact = String(text ?? "").replace(/\s+/g, " ").trim();
+  return compact.length > max ? `${compact.slice(0, max - 1)}…` : compact;
+}
+
 export class RequirementService {
   private disposed = false;
   private started = false;
@@ -485,6 +684,25 @@ export class RequirementService {
         } else if (entry.userPriorityReason !== undefined) {
           errors.push(`${label}：userPriorityReason 只能与 userPriority:true 一起使用（未要求优先时请勿填写）`);
         }
+        // 派单 240-B（R91）：assignees 必须是完整 UUID 的会话 agentId 数组，去重后上限 10。
+        if (entry.assignees !== undefined) {
+          if (!Array.isArray(entry.assignees)) {
+            errors.push(`${label}：assignees 必须是会话 agentId（完整 UUID）数组`);
+          } else {
+            const uniqueAssignees = new Set<string>();
+            entry.assignees.forEach((raw, assigneeIndex) => {
+              const text = typeof raw === "string" ? raw.trim() : "";
+              if (!text || !REQUIREMENT_ASSIGNEE_PATTERN.test(text)) {
+                errors.push(`${label}：assignees 第 ${assigneeIndex + 1} 项必须是完整 UUID 的会话 agentId（形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）`);
+              } else {
+                uniqueAssignees.add(text.toLowerCase());
+              }
+            });
+            if (uniqueAssignees.size > REQUIREMENT_ASSIGNEE_LIMIT) {
+              errors.push(`${label}：assignees 去重后最多 ${REQUIREMENT_ASSIGNEE_LIMIT} 个会话 agentId（当前 ${uniqueAssignees.size} 个）`);
+            }
+          }
+        }
         // 派单169 追加一：area/batch 短文本与 mergedInto 基本校验（合并目标/成环/目标 detail 在整批结果上校验）。
         if (entry.area !== undefined) {
           if (typeof entry.area !== "string") errors.push(`${label}：area 必须是短文本`);
@@ -528,6 +746,10 @@ export class RequirementService {
       const explicitChangeNoteIds = new Set<string>();
       const explicitBlockedIds = new Set<string>();
       const markedInProgressIds = new Set<string>();
+      // R92 硬约束：本次从其他状态改为 in_progress 的编号；显式设置 batch/area 的编号（用于反事实归因）。
+      const newlyMarkedInProgressIds = new Set<string>();
+      const explicitBatchIds = new Set<string>();
+      const explicitAreaIds = new Set<string>();
       const batchEntryByFinalId = new Map<string, UpsertEntry>();
       const requestedMerges = new Map<string, { target: string; label: string }>();
       const areaTriggerIds = new Set<string>();
@@ -546,6 +768,7 @@ export class RequirementService {
           const blocked = entry.blockedBy === undefined ? [] : normalizeBlockedByInput(entry.blockedBy);
           const area = normalizedShortText(entry.area);
           const batch = normalizedShortText(entry.batch);
+          const assignees = entry.assignees === undefined ? [] : normalizeAssigneesInput(entry.assignees);
           const created: RequirementItem = {
             id,
             title: entry.title!.trim(),
@@ -561,6 +784,7 @@ export class RequirementService {
             ...(entry.userPriority === true && entry.userPriorityReason !== undefined ? { userPriorityReason: entry.userPriorityReason.trim() } : {}),
             ...(area ? { area } : {}),
             ...(batch ? { batch } : {}),
+            ...(assignees.length ? { assignees } : {}),
             createdAt: now,
             updatedAt: now,
           };
@@ -571,6 +795,9 @@ export class RequirementService {
           if (entry.changeNote !== undefined) explicitChangeNoteIds.add(id);
           if (entry.blockedBy !== undefined) explicitBlockedIds.add(id);
           if (entry.status === "in_progress") markedInProgressIds.add(id);
+          if (entry.status === "in_progress") newlyMarkedInProgressIds.add(id);
+          if (entry.batch !== undefined) explicitBatchIds.add(id);
+          if (entry.area !== undefined) explicitAreaIds.add(id);
           if (area) areaTriggerIds.add(id);
         } else {
           const original = byId.get(entry.id)!;
@@ -646,6 +873,13 @@ export class RequirementService {
             if (batch) target.batch = batch;
             else delete target.batch;
             if (batch) touchedBatchNames.add(batch);
+            explicitBatchIds.add(target.id);
+          }
+          if (entry.area !== undefined) explicitAreaIds.add(target.id);
+          if (entry.assignees !== undefined) {
+            const assignees = normalizeAssigneesInput(entry.assignees);
+            if (assignees.length > 0) target.assignees = assignees;
+            else delete target.assignees;
           }
           // 派单 77（R24）：被触碰的条目停滞轮数归零——仅当原值非 0/未定义时清零，
           // 避免给旧条目冗余添加 staleTurns:0 字段（新增条目天然不带该字段）。
@@ -656,6 +890,7 @@ export class RequirementService {
           explicitUpdatedIds.add(target.id);
           if (entry.changeNote !== undefined) explicitChangeNoteIds.add(target.id);
           if (entry.status === "in_progress") markedInProgressIds.add(target.id);
+          if (entry.status === "in_progress" && original.status !== "in_progress") newlyMarkedInProgressIds.add(target.id);
         }
       });
 
@@ -855,6 +1090,12 @@ export class RequirementService {
         if (cycle) break;
       }
       if (cycle) throw validationFailure(doc, [`检测到循环等待：${(cycle as string[]).join(" → ")}`]);
+
+      // 派单 240-B（R92）：开工顺序与分批硬约束在此统一判定；任一违反即整批拒绝，此时尚未写盘（零落盘）。
+      // 两条约束都在整批最终结果上评估（含同批开工/写明原因/userPriority、同批 batch/area 调整与自动解除）。
+      const orderViolations = collectOrderRuleViolations(items, finalById, newlyMarkedInProgressIds);
+      const batchViolations = collectBatchRuleViolations(doc.items, items, byId, explicitBatchIds, explicitAreaIds);
+      if (orderViolations.length > 0 || batchViolations.length > 0) throw hardRuleFailure(orderViolations, batchViolations);
 
       // 派单210 R79：仅把本次真正新产生/改小/解阻/置回 pending 的可推进 pending 候选交给顺序提醒。
       // 未触碰的既有较小 pending 不入集合，避免只给在办大需求补进展时重复轰炸；requirement_list 仍全量评估。

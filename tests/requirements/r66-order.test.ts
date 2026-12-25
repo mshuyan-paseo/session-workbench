@@ -448,7 +448,8 @@ describe("R66 依赖自动解除与历史留痕", () => {
     await f.callUpsert("agent-a", [
       { title: "被等甲", status: "in_progress", doneWhen: "判据甲" },
       { title: "被等乙", status: "pending" },
-      { title: "等待者", status: "pending", size: "small", remaining: "等甲和乙" },
+      // R92.1 硬约束：被阻塞的等待者不可推进，R1 开工不会把更小可推进的 R3 晾着；随后 linked 再显式绑定同一依赖。
+      { title: "等待者", status: "pending", size: "small", remaining: "等甲和乙", blockedBy: [dep("R1", "接口 A"), dep("R2", "改同一处代码：shared/b.ts")] },
     ]);
     const linked = await f.callUpsert("agent-a", [{ id: "R3", blockedBy: [dep("R1", "接口 A"), dep("R2", "改同一处代码：shared/b.ts")] }]);
     expect(linked.isError).toBeUndefined();

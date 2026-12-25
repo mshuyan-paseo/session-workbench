@@ -28,6 +28,8 @@ export function isRequirementWakeMessageId(messageId: unknown): messageId is str
 }
 /** 运行中（有人在做）的子会话状态：与现有 server/goal/remote-probe.ts 的 running/initializing 口径一致。 */
 export const ACTIVE_CHILD_STATUSES: ReadonlySet<string> = new Set(["running", "initializing"]);
+/** R92.3：同一组空着事实累计最多提醒次数（送达后计数；第 4 次起静默到事实变化）。 */
+export const REQUIREMENT_WAKE_MAX_REMINDERS = 3;
 
 export type RequirementWakeStatus = "pending" | "in_progress" | "waiting" | "done" | "cancelled";
 
@@ -44,6 +46,11 @@ export interface RequirementWakeItemFact {
   latestNote?: string;
   /** 条目修订号：进入空着集合时的指纹组成之一，主控改写条目后视为事实变化。 */
   revision: number;
+  /**
+   * R91 归属登记：登记到本需求的运行中子会话 agentId（完整 UUID，适配层取存储的 assignees）。
+   * 运行中子会话只要被登记到任一未关闭需求，就以登记为准并忽略其旧标签；未登记才按标签算。
+   */
+  assignees?: readonly string[];
 }
 
 /** 一个被探到的子会话（本机或远端）；labels 为宿主原样返回的字符串字典。 */
@@ -92,6 +99,8 @@ export interface RequirementWakeFacts {
     endedNormally: boolean;
     /** 主控自己在最近这一轮改过或新建的需求编号（适配层用回合前后 revision 基线求得）。 */
     handledRequirementIds: readonly string[];
+    /** R92.3：本次「正常结束」对应的主控回合标识（goal.lastTurn.turnId）；用于区分同一回合重复评估与又正常结束的新一轮。 */
+    turnId?: string | null;
   };
   /** 真实用户刚刚发来消息/有用户消息待处理：提醒必须让位，不得抢占或打断用户回合。 */
   user: { justMessaged: boolean };
@@ -105,6 +114,10 @@ export interface RequirementWakeFacts {
     pendingFingerprint?: string | null;
     /** 有界重试耗尽/过期后放弃的同事实指纹：不再自动重建提醒，直至事实变化或正常离开空着态清空。 */
     abandonedFingerprint?: string | null;
+    /** R92.3：上次确认送达的提醒所对应的已提醒次数（1..3）；旧文档缺省按已提醒 1 次兼容。 */
+    remindedCount?: number | null;
+    /** R92.3：上次确认送达的提醒发生在哪个主控回合之后（持久化；与当前 turnId 相同表示同一回合重复评估）。 */
+    remindedTurnId?: string | null;
   };
 }
 
@@ -169,6 +182,11 @@ export interface RequirementWakeDecision {
   fingerprint: string | null;
   /** 供适配层持久化的下一次「已提醒指纹」：remind→新指纹；已知事实回到非空着→null；未知/让位/未生效→保持不变。 */
   nextRememberedFingerprint: string | null;
+  /**
+   * R92.3：本次判定后应持久化的已提醒次数：remind→送达后累计次数（同一事实组 1→2→3）；silent→保留的当前次数；
+   * 已知事实离开空着态→0；未知/让位/未生效→保持不变。
+   */
+  nextRemindedCount: number;
   /** 仅 action==="remind" 时存在的提醒正文。 */
   text?: string;
 }
@@ -345,13 +363,59 @@ export function fingerprintEmptyFacts(empty: readonly Pick<RequirementWakeItemFa
   return sha256Hex(canonical).slice(0, 16);
 }
 
-function findActiveChildrenFor(requirementId: string, children: readonly RequirementWakeChildFact[]): string[] {
+function normalizedAgentKey(agentId: string): string {
+  return String(agentId ?? "").trim().toLowerCase();
+}
+
+/** 与 verdictFor 的 closed 判定同口径：已并入或 done/cancelled 都算已关闭。 */
+function isClosedItemFact(item: RequirementWakeItemFact): boolean {
+  return (typeof item.mergedInto === "string" && item.mergedInto.trim().length > 0)
+    || item.status === "done" || item.status === "cancelled";
+}
+
+type ActiveChildCoverage = Map<RequirementWakeChildFact, ReadonlySet<string>>;
+
+/**
+ * R91 覆盖判定：运行中（running/initializing）的子会话——
+ * 1) 只要被登记到任一未关闭需求（assignees，大小写不敏感匹配完整 agentId），就以登记为准，只覆盖其登记的那些
+ *    未关闭需求，并完全忽略它的旧 requirement 标签；登记到多条未关闭需求即同时覆盖多条；
+ * 2) 没有被登记到任何未关闭需求（含只登记到已关闭需求、未登记）时，仍按 requirement 标签算，但标签只对
+ *    仍存在且未关闭的需求生效（写错、指向已关闭/不存在需求的标签不覆盖任何需求）；
+ * 3) 非运行中状态（idle/closed/error 等）不进入覆盖表，会话结束后不再算有人在做；登记本身保留在需求上。
+ */
+function computeActiveChildCoverage(requirements: readonly RequirementWakeItemFact[], children: readonly RequirementWakeChildFact[]): ActiveChildCoverage {
+  const openItems = requirements.filter(item => !isClosedItemFact(item));
+  const openIds = new Set(openItems.map(item => item.id));
+  const assigneesByRequirement = new Map<string, Set<string>>();
+  for (const item of openItems) {
+    if (!Array.isArray(item.assignees) || item.assignees.length === 0) continue;
+    const keys = new Set<string>();
+    for (const raw of item.assignees) {
+      if (typeof raw === "string" && raw.trim()) keys.add(normalizedAgentKey(raw));
+    }
+    if (keys.size > 0) assigneesByRequirement.set(item.id, keys);
+  }
+  const coverage: ActiveChildCoverage = new Map();
+  for (const child of children) {
+    if (!isActiveChildStatus(child.status)) continue;
+    const childKey = normalizedAgentKey(child.agentId);
+    const registered = childKey
+      ? openItems.filter(item => assigneesByRequirement.get(item.id)?.has(childKey) === true).map(item => item.id)
+      : [];
+    if (registered.length > 0) {
+      coverage.set(child, new Set(registered));
+      continue;
+    }
+    coverage.set(child, new Set(parseRequirementLabels(child.labels).filter(token => openIds.has(token))));
+  }
+  return coverage;
+}
+
+function findActiveChildrenFor(requirementId: string, children: readonly RequirementWakeChildFact[], coverage: ActiveChildCoverage): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const child of children) {
-    if (!isActiveChildStatus(child.status)) continue;
-    const tokens = parseRequirementLabels(child.labels);
-    if (!tokens.includes(requirementId)) continue;
+    if (coverage.get(child)?.has(requirementId) !== true) continue;
     const key = child.agentId;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -397,8 +461,9 @@ function verdictFor(
   facts: RequirementWakeFacts,
   handled: ReadonlySet<string>,
   coverageComplete: boolean,
+  coverage: ActiveChildCoverage,
 ): RequirementWakeVerdict {
-  const activeChildIds = findActiveChildrenFor(item.id, facts.children);
+  const activeChildIds = findActiveChildrenFor(item.id, facts.children, coverage);
   let state: RequirementWakeItemState;
   let reasonExpired = false;
   let referenced: string[] = [];
@@ -435,7 +500,9 @@ function verdictFor(
 
 function basisText(verdict: RequirementWakeVerdict): string {
   if (verdict.state === "empty") {
-    const base = verdict.status === "in_progress" ? "in_progress，无运行中的带该标签子会话，主控本轮未处理" : "pending，无运行中的带该标签子会话，主控本轮未处理";
+    const base = verdict.status === "in_progress"
+      ? "in_progress，无运行中的在办子会话（assignees 未登记到本需求，也无 requirement 标签指向本需求），主控本轮未处理"
+      : "pending，无运行中的在办子会话（assignees 未登记到本需求，也无 requirement 标签指向本需求），主控本轮未处理";
     if (verdict.reasonExpired) {
       const refs = verdict.expiredSessionIds.map(shortId).join("、");
       return `${base}；原「暂不开工」引用的会话 ${refs} 已结束，原因已失效`;
@@ -452,17 +519,25 @@ export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDeci
   if (empties.length === 0) return undefined;
   const lines: string[] = [
     "【需求守卫 · 空着的需求请立即开工】",
-    "会话目标仍生效，但下列需求目前空着（未关闭、非 waiting、无生效中的 blockedBy、没有运行中的带 requirement 标签子会话，主控本轮也未处理）：",
+    "会话目标仍生效，但下列需求目前空着（未关闭、非 waiting、无生效中的 blockedBy、没有运行中的在办子会话，主控本轮也未处理）。在办口径：子会话被 assignees 登记到未关闭需求就以登记为准并忽略旧标签；未登记才看指向未关闭需求的 requirement 标签：",
   ];
   for (const verdict of empties) {
     lines.push(`- ${verdict.id}「${truncate(oneLine(verdict.title), 60)}」：${basisText(verdict)}`);
   }
-  lines.push("请立即开工：用 create_agent 派单并在 labels 写 requirement=<编号>（多个用逗号分隔）；确实暂不开工，就在 requirement_upsert 的 changeNote 以「暂不开工：」写明原因——引用的会话要写完整 agentId，该会话结束即自动失效；有真实依赖用 blockedBy 写明依据，等用户则标 waiting。");
+  lines.push("请立即开工：用 create_agent 派单并在 labels 写 requirement=<编号>（多个用逗号分隔）；已在运行的会话用 requirement_upsert 传该需求 id 与 assignees（完整 agentId 数组，登记后忽略其旧标签）；确实暂不开工，就在 requirement_upsert 的 changeNote 以「暂不开工：」写明原因——引用的会话要写完整 agentId，该会话结束即自动失效；有真实依赖用 blockedBy 写明依据，等用户则标 waiting。");
   if (decision.unassignedRunningChildren.length > 0) {
     const shown = decision.unassignedRunningChildren.slice(0, 12);
-    const listed = shown.map(child => `${shortId(child.agentId)}@${child.hostId}`).join("、");
-    const more = decision.unassignedRunningChildren.length > shown.length ? ` 等 ${decision.unassignedRunningChildren.length} 个` : "";
-    lines.push(`另有运行中但未带 requirement 标签的子会话：${listed}${more}。请为后续派单补上 requirement 归属；不影响这些旧会话继续运行。`);
+    lines.push("另有运行中但未归属的子会话（既没有用 assignees 登记到未关闭需求，标签也没有指向任何未关闭需求——含标签写错或指向已关闭需求）：");
+    for (const child of shown) {
+      const title = typeof child.title === "string" && child.title.trim() ? oneLine(child.title) : "（无标题）";
+      lines.push(`- ${child.agentId}｜主机 ${child.hostId}｜标题「${title}」`);
+    }
+    if (decision.unassignedRunningChildren.length > shown.length) {
+      lines.push(`- 其余 ${decision.unassignedRunningChildren.length - shown.length} 个未归属会话未逐条展开（共 ${decision.unassignedRunningChildren.length} 个）`);
+    }
+    const exampleChild = shown[0]!;
+    const exampleRequirement = empties[0]!.id;
+    lines.push(`若它们正在做某条需求，请用 requirement_upsert 传该需求 id 与 assignees 登记归属（assignees 写完整 agentId 数组）；例如 ${exampleChild.agentId} 在做 ${exampleRequirement}：{"items":[{"id":"${exampleRequirement}","assignees":["${exampleChild.agentId}"]}]}。不影响这些旧会话继续运行。`);
   }
   return lines.join("\n");
 }
@@ -474,9 +549,10 @@ export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDeci
 export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWakeDecision {
   const handled = new Set(facts.turn.handledRequirementIds ?? []);
   const coverageComplete = isObservationComplete(facts.observation);
+  const coverage = computeActiveChildCoverage(facts.requirements, facts.children);
   const verdicts = [...facts.requirements]
     .sort((a, b) => compareIds(a.id, b.id))
-    .map(item => verdictFor(item, facts, handled, coverageComplete));
+    .map(item => verdictFor(item, facts, handled, coverageComplete, coverage));
   const emptyItems = [...facts.requirements].filter(item => verdicts.find(v => v.id === item.id)?.state === "empty");
   const fingerprint = fingerprintEmptyFacts(emptyItems);
   const emptyIds = verdicts.filter(v => v.state === "empty").map(v => v.id);
@@ -485,7 +561,8 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const seenChildren = new Set<string>();
   for (const child of facts.children) {
     if (!isActiveChildStatus(child.status)) continue;
-    if (parseRequirementLabels(child.labels).length > 0) continue;
+    // R91：有登记（登记到任一未关闭需求）或标签指向任一未关闭需求 → 已归属；其余（未登记、标签写错/指向已关闭）均算未归属。
+    if ((coverage.get(child)?.size ?? 0) > 0) continue;
     const dedupeKey = `${child.hostId}\u0000${child.agentId}`;
     if (seenChildren.has(dedupeKey)) continue;
     seenChildren.add(dedupeKey);
@@ -495,25 +572,39 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const previousReminded = facts.previous?.remindedFingerprint ?? null;
   const pendingFingerprint = facts.previous?.pendingFingerprint ?? null;
   const abandonedFingerprint = facts.previous?.abandonedFingerprint ?? null;
+  // R92.3：已送达提醒次数（同一指纹累计 1..3；旧文档缺省/异常计数按 1 次兼容），以及送达时所处的主控回合。
+  const rawPreviousCount = Number(facts.previous?.remindedCount);
+  const previousCount = previousReminded === null
+    ? 0
+    : Number.isFinite(rawPreviousCount) ? Math.min(REQUIREMENT_WAKE_MAX_REMINDERS, Math.max(1, Math.trunc(rawPreviousCount))) : 1;
+  const currentTurnId = facts.turn?.turnId ?? null;
+  const remindedTurnId = facts.previous?.remindedTurnId === undefined ? undefined : (facts.previous.remindedTurnId ?? null);
 
   const base = { verdicts, emptyIds, unknownIds, unassignedRunningChildren, fingerprint };
-  const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null): RequirementWakeDecision => ({
-    ...base, action: "silent", reason, nextRememberedFingerprint,
+  const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RequirementWakeDecision => ({
+    ...base, action: "silent", reason, nextRememberedFingerprint, nextRemindedCount,
   });
+  const remind = (nextRemindedCount: number): RequirementWakeDecision => {
+    const decision: RequirementWakeDecision = {
+      ...base, action: "remind", reason: "empty_requirements", nextRememberedFingerprint: fingerprint, nextRemindedCount,
+    };
+    decision.text = renderRequirementWakeReminder(decision);
+    return decision;
+  };
 
   // 1) 目标不生效 / 被暂停或手动停止 / 非正常完成 / 主控仍忙 → 一律不提醒。
   if (facts.goal?.visible !== true || facts.goal.paused === true || facts.goal.stopped === true) {
-    return { ...base, action: "inactive", reason: "goal_inactive", nextRememberedFingerprint: previousReminded };
+    return { ...base, action: "inactive", reason: "goal_inactive", nextRememberedFingerprint: previousReminded, nextRemindedCount: previousCount };
   }
   if (facts.turn?.endedNormally !== true || facts.goal.lastTurnOutcome !== "completed") {
-    return { ...base, action: "inactive", reason: "turn_not_normal", nextRememberedFingerprint: previousReminded };
+    return { ...base, action: "inactive", reason: "turn_not_normal", nextRememberedFingerprint: previousReminded, nextRemindedCount: previousCount };
   }
   if (facts.main?.settled !== true) {
-    return { ...base, action: "inactive", reason: "main_not_settled", nextRememberedFingerprint: previousReminded };
+    return { ...base, action: "inactive", reason: "main_not_settled", nextRememberedFingerprint: previousReminded, nextRemindedCount: previousCount };
   }
   // 2) 用户刚发消息/有用户消息等待处理：让位，不写入提醒指纹（下次主控正常结束再判定）。
   if (facts.user?.justMessaged === true) {
-    return { ...base, action: "yield_user", reason: "user_just_messaged", nextRememberedFingerprint: previousReminded };
+    return { ...base, action: "yield_user", reason: "user_just_messaged", nextRememberedFingerprint: previousReminded, nextRemindedCount: previousCount };
   }
   // 3) 探查覆盖不完整：空着无法确认 → 未知；冻结上次已提醒指纹，避免主机恢复后对同一组事实重复提醒。
   if (!coverageComplete) {
@@ -521,7 +612,7 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   }
   // 4) 覆盖完整：已知不存在空着需求 → 事实已离开空着状态，清空已提醒指纹，下次再空着可重新提醒。
   if (emptyIds.length === 0 || fingerprint === null) {
-    return silent("no_empty", null);
+    return silent("no_empty", null, 0);
   }
   // 5) 已落盘待确认的同一事实：不另起新提醒，由投递层续传原编号。
   if (pendingFingerprint !== null && pendingFingerprint === fingerprint) {
@@ -531,19 +622,18 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   if (abandonedFingerprint !== null && abandonedFingerprint === fingerprint) {
     return silent("abandoned_same_facts", previousReminded);
   }
-  // 6) 同一组事实已提醒过（含重启后从持久文档恢复）：只提醒一次。
+  // 6) R92.3：同一组事实已提醒过（含重启后从持久文档恢复）。
+  //    - 同一回合（或旧文档无轮次信息且当前无轮次）的重复评估 → 静默去重，绝不重复发送；
+  //    - 累计已达 3 次 → 静默到事实变化/离开空着态；
+  //    - 上次送达后主控又正常结束了新的一轮（turnId 变化）且仍未处理 → 再次提醒，累计 +1。
   if (previousReminded === fingerprint) {
-    return silent("dedup_same_facts", previousReminded);
+    if (previousCount >= REQUIREMENT_WAKE_MAX_REMINDERS) return silent("dedup_same_facts", previousReminded);
+    const sameTurn = remindedTurnId === undefined ? currentTurnId === null : remindedTurnId === currentTurnId;
+    if (sameTurn) return silent("dedup_same_facts", previousReminded);
+    return remind(previousCount + 1);
   }
-  // 7) 新的事实组：提醒一次，记住本次指纹。
-  const decision: RequirementWakeDecision = {
-    ...base,
-    action: "remind",
-    reason: "empty_requirements",
-    nextRememberedFingerprint: fingerprint,
-  };
-  decision.text = renderRequirementWakeReminder(decision);
-  return decision;
+  // 7) 新的事实组：从第 1 次重新计数。
+  return remind(1);
 }
 
 /** 适配层参考：从 requirement_upsert 的入参文本无法预知，只读取已有的 RequirementItem.latestNote。 */
