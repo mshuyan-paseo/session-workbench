@@ -2165,6 +2165,47 @@
   - `tests/requirements/r125-ask-r3-precision.test.ts` :: `四类确定性过滤不是针对单句硬编码：同类换词/换对象/换标点仍稳定区分报告与当前请求；句间闭环按方案 A 仅观察`
   - `tests/requirements/r125-ask-r4-scheme-a.test.ts` :: `r4 30 条真实请求恢复集全部命中、确定性负例 0 误报；全部正例 100/100，r3 句间闭环仅观察容忍`
 
+### REQ-59：R128 问答卡片按刷屏风险动态分流——纯问答答完即停不发卡，目标模式/在跑子会话/后台任务/开放需求必发卡（派单 240-SW-r128，分支 `feat/r128-qa-scroll-risk-gating`，基线 `origin/main` v0.7.2 `6bee460fa4e05872142dcc34eadc0da69eb531be`，版本保持 `0.7.2`）
+- 状态：`active`
+- 来源：用户 2026-12-25 在问答卡片（R122/R127）上线后提出补充需求并明确拍板按推荐方案一实施（派单 240-SW-r128，执行器 `dsh-managed/["tokenplan","deepseek-v4.1-flash-1214"]`、`thinkingOptionId:"high"`，个人隔离空间 `pspace_53f4db048c5f_default`，独立克隆 `artifacts/work-240-SW-r128/repo`，不触碰其他既有目录）。从 `origin/main` `6bee460` 切出 `feat/r128-qa-scroll-risk-gating`；严禁改版本号/`package.json`/`package-lock.json`/`paseo-plugin.json`/共享母版/共享向量/`client/choices/*`/R125 业务文件，不推 main/dev、不打 tag、不发版、不安装/重载插件、不重启 Paseo；报告/日志/临时证据均在仓库外不入 Git。
+- 原始需求：用户原话（2026-12-25）：“关于问答卡片回答问题，我想提出一个补充：比如我问了他这个问题，他回答完之后，聊天并不会接着往下执行，也不会把他的答案刷掉。那这个时候就没必要放到问答卡片里了。但是注意一下，如果像当前对话刚才的形式，有子会话在运行，或者目标模式正在运行，那这个时候是有可能再次被刷掉的，需要放到问答卡片中。”用户已明确拍板推荐方案一：交互式顶层根会话始终保留 `publish_qa_answer` 工具挂载（绝不中途卸载，防止纯问答会话新开目标模式或派生子会话后调不到工具），由服务端实时只读事实确定性判定刷屏风险，提示词与工具描述同步分流——纯问答答完即停、不会被刷掉时不要发卡（避免徒增点「标已读」负担）；存在活跃目标模式、在跑/等待中子会话、后台任务、未关闭开放需求或答完后仍会继续刷屏时必须同步发卡。子会话/后台会话仍严格禁止挂载与调用，既有安全守卫零回归。
+- 验收场景与真实宿主契约：
+  1. **共享纯数据类型与判定零副作用**：`shared/qa-answers.ts` 导出 `QaScrollRiskState { goalActive?: boolean; openRequirementsCount?: number; hasActiveChildren?: boolean }` 与 `hasQaScrollRisk(state?: QaScrollRiskState | null): boolean`；空态/null/全关闭/0 条/非数字/非布尔真值均为 false，任一真实命中即 true，不修改入参；文件继续保持零 Node/RN 副作用，服务端/客户端可共用。
+  2. **提示词按刷屏风险分流（向后兼容）**：`buildQaAnswerPrompt(toolNames, scrollRisk?)` 仍仅在挂载 `publish_qa_answer` 时返回规范，未挂载返回 undefined；未传/undefined/null 实时态时不输出「当前会话状态：」行、仍输出完整分流规则；核心规则第 1 条明确会刷屏时（活跃目标模式 / 在跑等待中子会话 / 后台任务 / 未关闭开放需求 / 答完后继续多步或输出后续消息）面对明确提问、原理取舍方案对比或批注发问，除正常回复外必须调用 `publish_qa_answer` 发布「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」；普通一问一答/咨询（无活跃目标、无在跑子会话/后台任务、无开放需求）且答完即停等待用户、不会被刷掉时不要调用，并提示避免徒增一次点「标已读」负担；中途新开目标/派子会话/继续多步执行则同步发卡。原第 2（原位更新/未知 answerId 报错）、第 3（禁塞非问答/禁子会话）、第 4（禁代待确认卡/禁绑 waiting）逐字保留；极简 Markdown 规范与既有「标已读后从卡片移除」等 token 零丢失。无实时态规范实测 5 行 681 字（≤原 700 字上限，精炼不膨胀）；有实时态追加一行共 6 行。
+  3. **实时当前态提示精确**：传入非 null 实时态时在规范末尾追加一行。命中风险：`当前会话状态：存在持续执行或刷屏风险（<命中原因>），回答用户提问后请同步调用 publish_qa_answer，避免答案被后续消息刷掉。` 原因按「活跃目标模式 / 运行中子会话或后台任务 / N 条开放需求」顺序仅列真实命中项，以 ` / ` 分隔；无风险：`当前会话状态：暂无活跃目标模式、运行中子会话或开放需求；若本轮回答完即停下等待用户、不会继续刷屏，请勿调用 publish_qa_answer（若本回合或随后新开目标/派子会话/继续执行再调用）。`
+  4. **工具描述同步**：`server/qa/agent-tools.ts` 的 `publish_qa_answer.description` 明确「会刷屏时使用」（活跃目标模式、在跑子会话/后台任务/开放需求或答完后仍继续刷屏）与「答完即停不要调用」（普通问答/咨询答完即停下等待用户、答案留在聊天底部不会被刷掉），保留原有极简 Markdown、原位更新/answerId 报错、禁塞派单汇报/回调/执行确认、禁子会话、禁代待确认卡/绑 waiting 等全部禁止项与既有 token。
+  5. **可选只读上下文提供器与短超时 fail-safe**：`QaServerOptions` 新增可选 `resolveScrollRisk(request, paseo) => Promise<QaScrollRiskState | null> | QaScrollRiskState | null`（不强制耦合，测试可直接传 stub；无提供器默认安全降级为不输出实时状态行、仍输出完整分流规则）。`openBefore` 兼容原单参 `openBefore({ request })`，接收可选第二参 `context`；仅当存在提供器、`context?.paseo` 可用、该会话确为交互式顶层根会话且工具/规范将附着时调用一次；在 try/catch 与短超时（默认 300ms，`scrollRiskTimeoutMs` 仅供测试注入）内获取状态，同步抛错/异步 reject/挂起超时/返回非对象一律静默降级 null，不写盘、不发送、不阻断会话打开，超时定时器在 finally 清理；子会话/background/history/非交互或工具被禁/规范被禁时不触发读取。
+  6. **统一入口复用公开只读事实派生（零全量重查询）**：`server/qa/index.ts` 导出 `qaScrollRiskFromSnapshot(agentId, snapshot)`，`index.server.ts` 注入真实派生器——宿主提供 `paseo.agents.get(agentId)` 时优先单次轻量读；官方 Paseo 0.22.4 的 `PaseoApi.agents` 无 `get` 时改用 `paseo.agents.ref(agentId).refresh()` 单会话权威新鲜读，绝不调用 `agents.list` 全量查询。从快照 metadata 复用 `shared/goal/contracts.ts` 的 `goalDocSchema`/`goalVisible` 解析目标：仅归属本会话、可见活跃（`active:true`/`status:"active"`/未归档）、未暂停（`paused !== true`）且无 `obstruction` 才算 `goalActive`，已暂停/停止/完成/取消/删除/归档/active:false 均不算；复用 `shared/contracts.ts` 的 `requirementSessionSchema` 与 `shared/requirements.ts` 的 `isOpenRequirement` 统计需求清单中 `pending | in_progress | waiting` 且未并入的开放项数（`done/cancelled/merged` 不计，已归档清单按既有 openItems 口径为 0，兼容旧需求键回退）；`hasActiveChildren` 严格按 `(waitingOn ?? 0) > 0 || (localWaitingOn ?? 0) > 0 || (backgroundWork?.count ?? 0) > 0`。快照缺失/非对象、id 错配、metadata 非对象、目标或需求文档损坏/归属不符均返回 null 降级、绝不抛错。实时派生全程只读零 `setMetadata`/零 `send`。
+  7. **子会话/后台安全与既有契约零回归**：`shouldInjectChoiceTools(request)` 原有程序级拦截保持，子会话/后台/历史/非交互仍不挂载 `publish_qa_answer`、不注入 QA 规范、不触发实时读取；`capabilities.tools=false`、`appendSystemPrompt=false`、`disabledTools` 命中时维持原契约；发布/控制全部安全校验与 R122/R127 行为零改动；统一入口 RPC/钩子数量与清理契约不变，版本/lock/manifest/`client/choices/*`/R125 业务零改动。
+  8. **先红后绿与门禁**：先在未改动 `v0.7.2`（`6bee460`）上落盘 `checklist.md` 并运行新增 `tests/choices/r128-qa-scroll-risk-gating.test.ts`：**25 项 4 通过 / 21 失败**（4 条正控为旧行为已满足的第 2/3/4 条逐字保留、子会话不挂载、能力降级、统一入口子会话隔离；其余纯函数、提示词、描述、实时提示与统一入口状态派生全部真红，日志 `logs/r1-red-baseline.log`）。实现后新增 **25/25 全绿**，既有 R122 四套 + R127 + R128 共 **65/65**，R122/R127 既有断言未削弱（新规范仍 ≤700 字/5 行且 token 完整，无需放宽）；R128 不改客户端 `client/choices/*` 文件，故不改浏览器脚本。末次改动后全量 `npm test`（含全部真实浏览器套件）与五项静态门禁（`typecheck`/`build:check`/`check-docs` 0.7.2/`check-requirements` active=59/`check-log-sanitize`）全绿；报告与红绿/门禁日志在 `artifacts/work-240-SW-r128/`（不入 Git）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A01/A02 hasQaScrollRisk：空态/全关闭返回 false，仅命中才为 true，非布尔真值不误判`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A03/A04/A05/A06 hasQaScrollRisk：目标/开放需求/子会话后台三条独立命中与组合命中且不改入参`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A07/A08 提示词兼容：无实时态不输出状态行、未挂载工具返回 undefined、保留完整分流规则`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A09/A10/A12 提示词核心规则：会刷屏必须发卡、纯问答答完即停请勿调用、精炼规范与旧 token 零丢失`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A11 提示词第 2/3/4 条逐字保留：原位更新、禁非问答与子会话、禁代待确认卡与 waiting`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A13/A18 实时普通态：空对象与全 false 精确输出「请勿调用」当前态提示且位于末尾`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-A14/A15/A16/A17 实时风险态：单因与三因组合原因文案精确、顺序稳定`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B01/B02 无提供器/无 context/单参旧调用：安全降级不输出状态行，工具与通用分流规范照常`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B03/B04 直接注入 resolveScrollRisk：纯普通根会话仍挂载工具并注入请勿调用，实时状态随调用传递`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B04/B05 同一处理器状态切换：普通态→活跃目标→开放需求→子会话后台，工具始终挂载且提示随实时状态更新`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B06/B07/B08 提供器抛错/reject/挂起超时/null：静默降级不阻断打开，工具与通用规范仍附着`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B09 子会话/后台/历史/非交互：不挂载工具不注入规范且不触发 resolveScrollRisk 读取`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B10 工具描述分流同步：会刷屏时使用、答完即停不要调用，保留既有禁止项与 token`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-B11 能力降级维持原契约：tools=false / appendSystemPrompt=false / disabledTools 不泄露状态行`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C01 统一入口纯普通根会话：工具仍挂载，注入通用分流规则与请勿调用实时提示，零写盘零发送`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C02 统一入口活跃目标根会话：注入存在持续执行或刷屏风险（活跃目标模式）请同步调用`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C03/C04/C05 统一入口普通根会话等待子会话或后台任务：waitingOn/localWaitingOn/backgroundWork 均命中`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C06/C07 统一入口开放需求：逐状态与混合清单仅统计 open 需求并精确计数`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C08/C09 统一入口暂停/停止/关闭目标不算活跃：仅暂停目标+全部 done+waitingOn=0 判定无风险请勿调用`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C10 统一入口三因组合：原因文案精确列出活跃目标模式 / 运行中子会话或后台任务 / N 条开放需求`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C11/C13 统一入口 fail-safe：agents.get 抛错、目标/需求 metadata 损坏或错属均降级，不阻断打开且通用规范与工具仍附着`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C12 统一入口超时 fail-safe：agents.get 挂起短超时后降级，工具与通用规范仍正常附着`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C14 统一入口 0.22.4 兼容：无 agents.get 时走单会话 ref.refresh 轻量读并派生实时状态`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C15 统一入口子会话与后台会话：彻底不挂载工具、不注入规范、不触发实时读取`
+  - `tests/choices/r128-qa-scroll-risk-gating.test.ts` :: `R128-C17 统一入口多次打开状态切换：普通→活跃目标→开放需求→运行中子会话，每次均挂载工具并注入对应实时提示`
+
 ## 非目标与显式取舍
 
 - R48 v0.3.2 独立发版时不做自由文本输入且不向子会话/background/非交互会话开放、不含 R50 目标等待；R50 已随 v0.5.0 以 text 纯文字问答、子会话程序级双层硬拦截与目标模式 `waiting_user` 防空转补齐，R196（REQ-32，待随 v0.5.1 发版）进一步补齐客户端目标胶囊待确认投影与单选无障碍 selected；只读会话无 workspace.write 权限时模型退回文字编号列表。
@@ -2181,6 +2222,8 @@
 - Claude Code 的原生 /goal（会话级 Stop hook，/goal clear 清除）本次不处理，留待 64-G5 复查后统一方案（主控 2026-12-20 口径，不扩大本次范围）。
 
 ## 需求变更记录
+
+- `2026-12-25`（`240-SW-r128` / R128：问答卡片按刷屏风险动态分流——纯问答答完即停不发卡，活跃目标模式/在跑等待中子会话/后台任务/未关闭开放需求必发卡；独立隔离克隆 `artifacts/work-240-SW-r128/repo` 分支 `feat/r128-qa-scroll-risk-gating`，基于 `origin/main` v0.7.2 `6bee460fa4e05872142dcc34eadc0da69eb531be`，版本保持 `0.7.2`，严禁改版本/lock/manifest/共享母版/共享向量/`client/choices/*`/R125 业务，不发版/不装插件/不重载/不重启 Paseo；报告与红绿/门禁日志在 `artifacts/work-240-SW-r128/` 不入 Git）：新增 **REQ-59**。`shared/qa-answers.ts` 新增纯类型 `QaScrollRiskState`、纯判定 `hasQaScrollRisk(state?)`（任一 `goalActive===true` / 数字 `openRequirementsCount>0` / `hasActiveChildren===true` 即 true）与 `buildQaAnswerPrompt(toolNames, scrollRisk?)` 按风险分流：第 1 条区分会刷屏必须发卡 vs 普通问答答完即停不要调用，原第 2/3/4 条逐字保留；传入实时态时末尾追加精确当前态行（风险列明「活跃目标模式 / 运行中子会话或后台任务 / N 条开放需求」真实命中原因，无风险输出请勿调用提示），未传/`null`/无提供器只输出完整通用规则、无状态行；无实时态 5 行 681 字（≤700 上限）。`server/qa/index.ts` `QaServerOptions` 新增可选只读 `resolveScrollRisk(request, paseo)` 与测试用 `scrollRiskTimeoutMs`，`openBefore({request}, context?)` 兼容单参旧调用，在 try/catch+默认 300ms 短超时内取实时态，异常/reject/超时/非对象静默降级 null、不写盘不发送不阻断打开；新增 `qaScrollRiskFromSnapshot(agentId, snapshot)` 复用 `goalDocSchema`/`goalVisible`、`requirementSessionSchema`/`isOpenRequirement` 解析目标与需求并投影 `waitingOn/localWaitingOn/backgroundWork.count`，暂停/停止/完成/取消/删除/归档目标不算活跃，只统计 `pending|in_progress|waiting` 未并入需求，metadata 损坏/归属不符/快照畸形返回 null。`index.server.ts` 注入真实派生器：优先 `agents.get(agentId)` 单次轻量读，官方 Paseo 0.22.4 无 `get` 时走 `agents.ref(agentId).refresh()` 单会话新鲜读，绝不 `agents.list` 全量查询，实时派生零写盘零发送；`publish_qa_answer` 工具始终挂载于交互式顶层根会话，子会话/后台/历史/非交互仍彻底不挂载不注入不读取。`server/qa/agent-tools.ts` 工具描述同步「会刷屏时使用 / 答完即停不要调用」并保留全部既有禁止项与 token。先红后绿：未改动 `6bee460` 上新增 `tests/choices/r128-qa-scroll-risk-gating.test.ts` **25 项 4 通过/21 失败**（4 条为旧行为正控；日志 `logs/r1-red-baseline.log`），实现后 **25/25 全绿**，既有 R122 四套+R127+R128 共 **65/65**，R122/R127 原断言零削弱无需放宽；末次改动后全量 `npm test` 与五项静态门禁全绿（详见报告 `artifacts/work-240-SW-r128/report-240-SW-r128.md`）。
 
 - `2026-12-25`（240-SW-r125-r4 / R125 r4 用户 c-8 拍板方案 A 最终收口并变基到 v0.7.1 `2d0f78a583e3bd04da9721d8773c8767b395ec9a`；版本保持 `0.7.1`，仅改 `shared/ask-without-card.ts` 过滤层、r3/r4 测试语料与 REQ-58 绑定，工程协调/评估器/接线/R122+R127/版本 lock 零无关改动）：砍掉 r3 整句历史词、跨子句/下一句闭环、整句自述 skip 三类过度过滤，全部语用过滤只作用于当前最小子句；保留低误杀块/引号/空事项/客观载体剥离（冒号前已有直接请求不剥）、单子句历史自动完成定语与单子句纯自述；空事项扩至暂时没有/无新增/暂时为空/还没有/暂无新增/没有新增等。新增 r4 30 条真实请求恢复正例（前文已检查+定语拍板、请求+后文同步已导日志/已处理别项、前子句自述+后子句由你决定）+25 条确定性负例。旧 `2821f4a` 红基线：恢复正例仅 2/30 命中（误杀28）、确定性负例13/25误报；重构后 r4 正例30/30（required30/30）、确定性负例0/25，全部真实正例100/100、required48/48，合并高频确定性负例152条0误报；r3 句间自闭环18条仅观察容忍（17触发一次无害自检），诚实边界为方案A高召回优先、可经自检忽略或设置关闭。完整红绿/行号/全套门禁计数见 `artifacts/work-240-SW-r125/report-240-SW-r125-r4.md`（不入 Git）。
 
