@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.6.5（2026-12-25）
 
 - **R120 r4 极速1行修复：清零 r3 复审唯一阻断 R3-1（无按钮时不得多加4px gap，近阈值溢出0.5~4.5px文本漏按钮）（同一分支 `fix/r120-choice-description-expand`，基于 `d8f6b407` 追加提交不 amend；版本保持 0.6.4）**：
   - `client/choices/choice-card.tsx:434` 将恒定完整行宽修正为 `descRect.width + (toggleWidth > 0 ? toggleWidth + DESCRIPTION_TOGGLE_GAP_PX : 0)`：无按钮时严格取整行 `descRect.width`，仅按钮真实渲染时才补回 `toggleWidth + 4px gap`；r3 的 `ResizeObserver`/`window.resize` 动态重测、翻转才 setState/清展开态及 W1 归一化保持。
