@@ -108,6 +108,9 @@ export default function contribute(server: PluginServerContext, options: Session
       ...retryTimers,
     });
     startupLoop.start();
+    // R110：确认卡片待发（delivery:"pending"）启动恢复扫描——核对时间线补记/同号幂等重投/不明转可重试；
+    // 与首次工具/控制访问的 on-demand 核对共用进程内在途表，重复触发幂等合并，失败不影响目标/需求启动。
+    void choices.recoverPending(paseo).catch(error => log(`多选卡片启动恢复失败（非致命）：${sanitizeText(error)}`));
     return true;
   };
 

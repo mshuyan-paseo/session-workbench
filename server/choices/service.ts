@@ -1,29 +1,45 @@
 import {
-  actionSubmitsSelections, buildChoiceSubmitMessage, choiceInputKey, choiceSubmitMessageId, deriveChoiceCardView,
-  newChoicesDoc, DEFAULT_TTL_HOURS, MAX_CARDS, MAX_NOTE_LENGTH,
+  actionSubmitsSelections, buildChoiceSubmitMessage, choiceDeliveryOf, choiceInputKey, choiceSubmitMessageId, deriveChoiceCardView,
+  newChoicesDoc, CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, MAX_NOTE_LENGTH,
   type ChoiceCardInput, type ChoiceCardView, type ChoiceControlInput, type ChoiceControlOutput,
   type ChoiceResolved, type ChoiceResolveInput, type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import { ChoiceStore } from "./store.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
+import type { ChoiceDeliveryProbeResult } from "./delivery-probe.ts";
 
 /** 回传发送面：真实 PaseoApi.agents.ref(id).send 满足该契约（R50 统一 queue，不打断并发任务）。 */
 export type ChoiceSend = (agentId: string, text: string, options: { messageId: string; activeTurnBehavior: string }) => Promise<void>;
 
 /**
  * 派单 207-A S-03：单次 send 的有界等待上限。宿主 RPC 硬帽约 30s，SDK send 超时为 150s；
- * 插件在锁外只等待此有界时长，超时即按发送失败落 sendFailed:true 并允许幂等重试，绝不阻塞 metadata 事务锁。
+ * 插件在锁外只等待此有界时长，超时即按发送失败落 delivery:"failed"/sendFailed:true 并允许幂等重试，
+ * 绝不阻塞 metadata 事务锁。
  */
 export const CHOICE_SEND_TIMEOUT_MS = 20_000;
 /** 派单 207-A S-04：发送失败 warning 节流表的容量上限（按 ${agentId}:${cardId} 键，FIFO/LRU 淘汰）。 */
 export const SEND_FAILURE_WARN_MAX_KEYS = 256;
+/** R110：时间线核对/送达状态落盘失败 warning 的独立有界节流表容量。 */
+export const RECOVERY_WARN_MAX_KEYS = 256;
+
+/** R110：启动扫描枚举到的最小代理快照（真实 agents.list 条目带完整 metadata）。 */
+export interface ChoiceRecoveryAgent {
+  id: string;
+  metadata?: Readonly<Record<string, unknown>> | null;
+}
+
+export type ChoiceDeliveryProbe = (agentId: string, messageId: string) => Promise<ChoiceDeliveryProbeResult>;
 
 export interface ChoiceServiceOptions {
   send: ChoiceSend;
-  /** R50：每次创建/提交/撤回落盘后主动通知目标引擎立即重评估并刷新定时器。 */
+  /** R50：每次创建/提交/撤回/落盘后主动通知目标引擎立即重评估并刷新定时器。 */
   onChoicesChanged?: (agentId: string) => void;
   /** 发送有界超时（毫秒）；测试注入短超时，生产默认 CHOICE_SEND_TIMEOUT_MS。 */
   sendTimeoutMs?: number;
+  /** R110：只读宿主时间线核对确定性 messageId 是否已送达（createChoiceHandlers 注入真实 refetch）。 */
+  probeDelivery?: ChoiceDeliveryProbe;
+  /** R110：启动扫描枚举代理（真实实现经 paseo.agents.list 分页读取，只处理带 choices metadata 的代理）。 */
+  listAgents?: () => Promise<readonly ChoiceRecoveryAgent[]>;
 }
 
 export interface ChoiceResolveOutcome {
@@ -31,18 +47,35 @@ export interface ChoiceResolveOutcome {
   alreadyResolved: boolean;
 }
 
-/** submit 阶段 1（metadata 事务锁内）产出：要么幂等返回既有提交态，要么已落盘待发提交、需锁外发送。 */
+interface DeliveryAttempt {
+  promise: Promise<ChoiceCardView>;
+  resolve: (view: ChoiceCardView) => void;
+  controller: AbortController;
+  settled: boolean;
+}
+
+/** submit 阶段 1（metadata 事务锁内）产出：已送达幂等返回 / 合并既有在途 / 新发或恢复 pending。 */
 type PreparedSubmit =
   | { kind: "done"; view: ChoiceCardView }
-  | { kind: "send"; card: StoredChoiceCard; submission: ChoiceSubmission; view: ChoiceCardView };
+  | { kind: "join"; attempt: DeliveryAttempt }
+  | { kind: "send" | "recover"; key: string; attempt: DeliveryAttempt; card: StoredChoiceCard; submission: ChoiceSubmission };
+
+interface TransitionResult {
+  view: ChoiceCardView;
+  persisted: boolean;
+  changed: boolean;
+}
 
 /**
- * 会话确认卡片服务（R50 三模式统一 + 按卡撤回 + TTL）：
+ * 会话确认卡片服务（R50 三模式统一 + 按卡撤回 + TTL + R110 可恢复发件状态机）：
  * 官方 agent.metadata 串行事务，首写获胜 + 确定性 messageId 幂等。
- * 创建立即返回（不阻塞执行器）；提交采用两阶段（S-03）：
- *   ① 短事务内校验并落盘 submission（sendFailed:false，pending 计数立即清零）后立即释放事务锁；
- *   ② 锁外有界等待 send（queue 回传，不打断后台任务）；失败/超时再进第二个短事务标记 sendFailed:true，
- *      保留已有 submission 不回退 pending，后续重试复用同一 messageId 与原提交内容。
+ * 提交采用严格两阶段（S-03 + R110）：
+ *   ① 短事务内校验并只落盘 `submission.delivery:"pending"`（sendFailed:false，pending 计数立即清零）后释放事务锁；
+ *      在途登记在进程内 Map：同卡并发提交合并等待同一 attempt，绝不双发、绝不提前伪造 submitted；
+ *   ② 锁外有界等待 send（queue 回传，不打断后台任务）；成功后才经第二个短事务推进 `delivery:"sent"`（sendFailed:false）；
+ *      失败/超时落 `delivery:"failed"`（sendFailed:true），保留已有 submission 不回退 pending，后续重试复用同一 messageId。
+ *   重启/重载后：启动扫描与按需访问核对 `delivery:"pending"` 的宿主时间线——已送达补记 sent；确认未送达用原 messageId
+ *   幂等重投；时间线失败/无法确定不冒充 sent，转 failed 可重试并脱敏限长节流告警。旧文档缺省 delivery 时按 sendFailed 兼容解释。
  */
 export class ChoiceService {
   private disposed = false;
@@ -50,30 +83,55 @@ export class ChoiceService {
   private send: ChoiceSend;
   private onChoicesChanged: ((agentId: string) => void) | undefined;
   private sendTimeoutMs: number;
+  private probeDelivery: ChoiceDeliveryProbe | undefined;
+  private listAgents: (() => Promise<readonly ChoiceRecoveryAgent[]>) | undefined;
   /** 发送失败 warning 节流：键 `${agentId}:${cardId}`，Set 插入顺序即 FIFO/LRU，容量有界。 */
   private sendFailureWarned = new Set<string>();
+  /** R110：恢复核对/送达状态落盘失败 warning 的独立有界节流表（键 `${agentId}:${cardId}:${kind}`）。 */
+  private recoveryWarned = new Set<string>();
+  /** 进程内在途发送/恢复 attempt：键 `${agentId}\0${cardId}`。 */
+  private inFlight = new Map<string, DeliveryAttempt>();
+  private scanInFlight: Promise<void> | null = null;
 
   constructor(store: ChoiceStore, options: ChoiceServiceOptions) {
     this.store = store;
     this.send = options.send;
     this.onChoicesChanged = options.onChoicesChanged;
+    this.probeDelivery = options.probeDelivery;
+    this.listAgents = options.listAgents;
     const rawTimeout = options.sendTimeoutMs;
     this.sendTimeoutMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
       ? Math.max(1, Math.floor(rawTimeout))
       : CHOICE_SEND_TIMEOUT_MS;
   }
 
+  private warnBounded(table: Set<string>, key: string, maxKeys: number): boolean {
+    if (table.has(key)) return false;
+    table.add(key);
+    while (table.size > maxKeys) {
+      const oldest = table.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      table.delete(oldest);
+    }
+    return true;
+  }
+
   /** 发送失败脱敏 warning（界面行为不变，仅日志）；同会话同卡只记一次，节流表有界且 dispose 清空。 */
   private warnSendFailure(agentId: string, cardId: string, error: unknown): void {
-    const key = `${agentId}:${cardId}`;
-    if (this.sendFailureWarned.has(key)) return;
-    this.sendFailureWarned.add(key);
-    while (this.sendFailureWarned.size > SEND_FAILURE_WARN_MAX_KEYS) {
-      const oldest = this.sendFailureWarned.values().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.sendFailureWarned.delete(oldest);
-    }
+    if (!this.warnBounded(this.sendFailureWarned, `${agentId}:${cardId}`, SEND_FAILURE_WARN_MAX_KEYS)) return;
     console.warn(`[session-workbench] 多选卡片回传发送失败（非致命，选择已记录可重试）：${sanitizeText(error)}`);
+  }
+
+  /** R110：时间线核对失败/无法确定 → 转可重试 failed 前的脱敏限长告警，同卡同类只记一次，表有界。 */
+  private warnRecoveryFailure(agentId: string, cardId: string, error: unknown): void {
+    if (!this.warnBounded(this.recoveryWarned, `${agentId}:${cardId}:recovery`, RECOVERY_WARN_MAX_KEYS)) return;
+    console.warn(`[session-workbench] 多选卡片回传状态核对失败（转可重试，不冒充已送达）：${sanitizeText(error)}`);
+  }
+
+  /** R110：送达状态短事务写回失败（实际 send 已受理时）→ 保留 pending 并告警，下次启动核对补记。 */
+  private warnStateWriteFailure(agentId: string, cardId: string, error: unknown): void {
+    if (!this.warnBounded(this.recoveryWarned, `${agentId}:${cardId}:state`, RECOVERY_WARN_MAX_KEYS)) return;
+    console.warn(`[session-workbench] 多选卡片回传送达状态落盘失败（保留待核对，不冒充已送达）：${sanitizeText(error)}`);
   }
 
   private notifyChanged(agentId: string): void {
@@ -88,27 +146,196 @@ export class ChoiceService {
       .map(card => deriveChoiceCardView(card, now, archived));
   }
 
-  /** 锁外有界发送：超时按失败处理；底层超时后迟到的 resolve/reject 均被安全消费，绝不产生未处理拒绝。 */
-  private async sendOutsideLock(agentId: string, text: string, messageId: string): Promise<void> {
+  private attemptKey(agentId: string, cardId: string): string {
+    return `${agentId}\u0000${cardId}`;
+  }
+
+  private createAttempt(): DeliveryAttempt {
+    const controller = new AbortController();
+    let resolve!: (view: ChoiceCardView) => void;
+    const promise = new Promise<ChoiceCardView>(accept => { resolve = accept; });
+    return { promise, resolve, controller, settled: false };
+  }
+
+  private finishAttempt(key: string, attempt: DeliveryAttempt, view: ChoiceCardView): void {
+    if (attempt.settled) return;
+    attempt.settled = true;
+    if (this.inFlight.get(key) === attempt) this.inFlight.delete(key);
+    attempt.resolve(view);
+  }
+
+  /** 用当前卡片与原提交派生指定发件状态的只读视图（不写盘，不伪造持久化状态）。 */
+  private submissionView(card: StoredChoiceCard, submission: ChoiceSubmission, delivery: "pending" | "sent" | "failed", now = Date.now()): ChoiceCardView {
+    const projection: StoredChoiceCard = {
+      ...card,
+      submission: { ...submission, delivery, sendFailed: delivery === "failed" },
+    };
+    return deriveChoiceCardView(projection, now, false);
+  }
+
+  /** 锁外有界发送：支持 dispose 立即中止等待并清定时器；底层超时/中止后迟到的 resolve/reject 均被安全消费。 */
+  private async sendOutsideLock(agentId: string, text: string, messageId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error("多选卡片回传等待已取消");
     const timeoutMs = this.sendTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     const attempt = Promise.resolve().then(() => this.send(agentId, text, { messageId, activeTurnBehavior: "queue" }));
     // 无论竞态胜者是谁，底层 attempt 的迟到 rejection 都必须有处理器。
     void attempt.catch(() => {});
     try {
-      await Promise.race([
+      const racers: Array<Promise<void>> = [
         attempt,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error(`多选卡片回传发送超时（${timeoutMs}ms），选择已保留，可稍后重试`)), timeoutMs);
           (timer as { unref?: () => void }).unref?.();
         }),
-      ]);
+      ];
+      if (signal) {
+        racers.push(new Promise<never>((_, reject) => {
+          onAbort = () => reject(new Error("多选卡片回传等待已取消"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }));
+      }
+      await Promise.race(racers);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
 
-  /** 创建卡片：整批校验已由工具 schema 完成；落盘 + 超限时淘汰最旧已提交/已撤回/已过期未提交卡（活跃待确认卡永不淘汰）。 */
+  /** 等待时间线核对结果，但 dispose 时立即放弃等待（底层 promise 已有处理器，不会未处理拒绝）。 */
+  private awaitAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (signal.aborted) {
+        void promise.catch(() => {});
+        reject(new Error("多选卡片恢复核对已取消"));
+        return;
+      }
+      let done = false;
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        reject(new Error("多选卡片恢复核对已取消"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(value => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      }, error => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      });
+    });
+  }
+
+  /** 阶段二成功后的短事务：仅把该 messageId 的 pending 推进为 sent（sendFailed:false）；已 sent 幂等零写。 */
+  private async promoteSent(
+    agentId: string,
+    cardId: string,
+    messageId: string,
+    fallbackCard: StoredChoiceCard,
+    fallbackSubmission: ChoiceSubmission,
+  ): Promise<TransitionResult> {
+    try {
+      const outcome = await this.store.transaction(agentId, async (): Promise<TransitionResult> => {
+        const fresh = await this.store.readDocLocked(agentId);
+        const freshCard = fresh?.cards[cardId];
+        const now = Date.now();
+        if (!fresh || !freshCard) {
+          return { view: this.submissionView(fallbackCard, fallbackSubmission, "sent", now), persisted: false, changed: false };
+        }
+        const current = freshCard.submission;
+        if (!current || current.messageId !== messageId) {
+          return { view: deriveChoiceCardView(freshCard, now, fresh.archivedAt !== null), persisted: true, changed: false };
+        }
+        if (choiceDeliveryOf(current) === "sent") {
+          return { view: deriveChoiceCardView(freshCard, now, fresh.archivedAt !== null), persisted: true, changed: false };
+        }
+        const sentCard: StoredChoiceCard = {
+          ...freshCard,
+          submission: { ...current, delivery: "sent", sendFailed: false },
+        };
+        const next: ChoicesDoc = { ...fresh, cards: { ...fresh.cards, [cardId]: sentCard }, updatedAt: now };
+        await this.store.writeDocLocked(agentId, next);
+        return { view: deriveChoiceCardView(sentCard, now, next.archivedAt !== null), persisted: true, changed: true };
+      });
+      if (outcome.changed) this.notifyChanged(agentId);
+      return outcome;
+    } catch (error) {
+      // 实际 send 已成功但状态短事务未能落盘（dispose/宿主写入失败）：保留 pending（或已落盘 sent），绝不反向标 failed。
+      if (!this.disposed) this.warnStateWriteFailure(agentId, cardId, error);
+      return { view: this.submissionView(fallbackCard, fallbackSubmission, "pending"), persisted: false, changed: false };
+    }
+  }
+
+  /** 发送失败/超时/核对不明的短事务：pending → failed（sendFailed:true）；已 sent 绝不降级，已 failed 幂等零写。 */
+  private async markFailed(
+    agentId: string,
+    cardId: string,
+    messageId: string,
+    fallbackCard: StoredChoiceCard,
+    fallbackSubmission: ChoiceSubmission,
+  ): Promise<TransitionResult> {
+    try {
+      const outcome = await this.store.transaction(agentId, async (): Promise<TransitionResult> => {
+        const fresh = await this.store.readDocLocked(agentId);
+        const freshCard = fresh?.cards[cardId];
+        const now = Date.now();
+        if (!fresh || !freshCard) {
+          return { view: this.submissionView(fallbackCard, fallbackSubmission, "failed", now), persisted: false, changed: false };
+        }
+        const current = freshCard.submission;
+        if (!current || current.messageId !== messageId) {
+          return { view: deriveChoiceCardView(freshCard, now, fresh.archivedAt !== null), persisted: true, changed: false };
+        }
+        const delivery = choiceDeliveryOf(current);
+        if (delivery === "sent" || delivery === "failed") {
+          return { view: deriveChoiceCardView(freshCard, now, fresh.archivedAt !== null), persisted: true, changed: false };
+        }
+        const failedCard: StoredChoiceCard = {
+          ...freshCard,
+          submission: { ...current, delivery: "failed", sendFailed: true },
+        };
+        const next: ChoicesDoc = { ...fresh, cards: { ...fresh.cards, [cardId]: failedCard }, updatedAt: now };
+        await this.store.writeDocLocked(agentId, next);
+        return { view: deriveChoiceCardView(failedCard, now, next.archivedAt !== null), persisted: true, changed: true };
+      });
+      return outcome;
+    } catch (error) {
+      if (!this.disposed) this.warnStateWriteFailure(agentId, cardId, error);
+      return { view: this.submissionView(fallbackCard, fallbackSubmission, "failed"), persisted: false, changed: false };
+    }
+  }
+
+  /** 锁外实际发送 + 两阶段状态推进；dispose 中止时立即返回 sending 投影，安全保留持久化 pending。 */
+  private async deliverAndFinalize(
+    agentId: string,
+    cardId: string,
+    card: StoredChoiceCard,
+    submission: ChoiceSubmission,
+    attempt: DeliveryAttempt,
+  ): Promise<ChoiceCardView> {
+    const pendingSubmission: ChoiceSubmission = { ...submission, delivery: "pending", sendFailed: false };
+    const pendingView = this.submissionView(card, pendingSubmission, "pending");
+    try {
+      await this.sendOutsideLock(agentId, buildChoiceSubmitMessage(card, pendingSubmission), pendingSubmission.messageId, attempt.controller.signal);
+      if (this.disposed) return pendingView;
+      const promoted = await this.promoteSent(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission);
+      return promoted.view;
+    } catch (error) {
+      if (this.disposed) return pendingView;
+      this.warnSendFailure(agentId, cardId, error);
+      const failed = await this.markFailed(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission);
+      if (failed.changed) this.notifyChanged(agentId);
+      return failed.view;
+    }
+  }
+
+  /** 创建卡片：落盘 + 超限淘汰最旧已提交/已撤回/已过期未提交卡（活跃待确认卡与发送中 pending 卡永不淘汰）。 */
   async createCard(agentId: string, input: ChoiceCardInput): Promise<{ cardId: string; view: ChoiceCardView }> {
     const result = await this.store.transaction(agentId, async () => {
       const doc = (await this.store.readDocLocked(agentId)) ?? newChoicesDoc(agentId);
@@ -136,11 +363,11 @@ export class ChoiceService {
       };
       const cards = { ...doc.cards, [cardId]: card };
       // 派单 207-A S-05：超出 MAX_CARDS 时移除最旧已提交/已撤回/已过期未提交卡（同一 now 判定过期）；
-      // 过期未提交卡已无法作答（submit 明确拒绝），属终态垃圾可淘汰；活跃未过期待确认卡仍绝不淘汰。
+      // R110：pending（回传在途）必须保留供恢复，不可当终态垃圾淘汰。
       let entries = Object.values(cards);
       while (entries.length > MAX_CARDS) {
         const evictable = entries
-          .filter(c => c.submission !== null || c.resolved != null || !(c.expiresAt > now))
+          .filter(c => (c.submission !== null && choiceDeliveryOf(c.submission) !== "pending") || c.resolved != null || (c.submission === null && !(c.expiresAt > now)))
           .sort((a, b) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0))[0];
         if (!evictable) break;
         delete cards[evictable.cardId];
@@ -156,7 +383,7 @@ export class ChoiceService {
 
   /** 提交：首写获胜、幂等、send 失败可重试（messageId 不变）；两阶段落盘/外发，RPC 返回即状态已落盘。 */
   async submit(agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note?: string): Promise<ChoiceCardView> {
-    // ---------- 阶段 1：短事务（只做校验 + 落盘提交态/去重），不 await send ----------
+    // ---------- 阶段 1：短事务（只做校验 + 只落盘 pending；登记/合并进程内在途 attempt），不 await send ----------
     const prepared = await this.store.transaction(agentId, async (): Promise<PreparedSubmit> => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) throw new Error(`会话 ${agentId} 没有多选卡片`);
@@ -165,90 +392,246 @@ export class ChoiceService {
       if (doc.archivedAt !== null) throw new Error(`会话 ${agentId} 已归档，卡片不可提交`);
       const now = Date.now();
       const messageId = choiceSubmitMessageId(agentId, cardId);
+      const key = this.attemptKey(agentId, cardId);
 
-      // 已提交（非失败/在途）：首写获胜，幂等返回既有提交态，不再 send（在途并发提交同样在此收敛）。
-      if (card.submission && !card.submission.sendFailed) {
-        return { kind: "done", view: deriveChoiceCardView(card, now, false) };
+      if (card.submission) {
+        const delivery = choiceDeliveryOf(card.submission);
+        if (delivery === "sent") {
+          // 仅持久化 delivery:"sent" 才允许幂等短路（含旧文档缺省 delivery 且 sendFailed:false）。
+          return { kind: "done", view: deriveChoiceCardView(card, now, false) };
+        }
+        if (delivery === "pending") {
+          // 崩溃/重载后才可能无在途：此时允许核对时间线后恢复/重投，绝不当作 done。
+          const existingAttempt = this.inFlight.get(key);
+          if (existingAttempt) return { kind: "join", attempt: existingAttempt };
+          const attempt = this.createAttempt();
+          this.inFlight.set(key, attempt);
+          return { kind: "recover", key, attempt, card, submission: card.submission };
+        }
+        // 失败态重试：复用同一 messageId 与原提交内容，先只在事务内恢复为 pending 再锁外重发。
+        const retrySubmission: ChoiceSubmission = { ...card.submission, delivery: "pending", sendFailed: false };
+        const retryCard: StoredChoiceCard = { ...card, submission: retrySubmission };
+        const retryDoc: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: retryCard }, updatedAt: now };
+        await this.store.writeDocLocked(agentId, retryDoc);
+        const attempt = this.createAttempt();
+        this.inFlight.set(key, attempt);
+        return { kind: "send", key, attempt, card: retryCard, submission: retrySubmission };
       }
 
-      let submission: ChoiceSubmission;
-      if (card.submission && card.submission.sendFailed) {
-        // 重试发送失败态：messageId/原提交（含 note 与 selectedIds）不变，先恢复提交态再锁外重发。
-        submission = { ...card.submission, sendFailed: false };
+      // 已撤回/标记已解决：不可再提交。
+      if (card.resolved != null) throw new Error(`卡片 ${cardId} 已撤回，不可提交`);
+
+      // 首次提交：校验过期/动作/条目/模式；提交类语义统一走 actionSubmitsSelections。
+      if (!(card.expiresAt > now)) throw new Error(`卡片 ${cardId} 已过期，不可提交`);
+      const action = card.actions.find(a => a.id === actionId);
+      if (!action) throw new Error(`动作 ${actionId} 不存在于卡片 ${cardId}`);
+      const itemIds = new Set(card.items.map(i => i.id));
+      for (const id of selectedIds) {
+        if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${cardId}`);
+      }
+      const mode = card.mode ?? "multi";
+      const cleanNote = typeof note === "string" ? note.trim().slice(0, MAX_NOTE_LENGTH) : "";
+      const submits = actionSubmitsSelections(action);
+      let effectiveSelected: string[];
+      if (mode === "text") {
+        if (submits && (card.noteRequired ?? true) && cleanNote.length === 0) {
+          throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
+        }
+        effectiveSelected = [];
       } else {
-        // 已撤回/标记已解决：不可再提交。
-        if (card.resolved != null) throw new Error(`卡片 ${cardId} 已撤回，不可提交`);
-
-        // 首次提交：校验过期/动作/条目/模式；提交类语义统一走 actionSubmitsSelections。
-        if (!(card.expiresAt > now)) throw new Error(`卡片 ${cardId} 已过期，不可提交`);
-        const action = card.actions.find(a => a.id === actionId);
-        if (!action) throw new Error(`动作 ${actionId} 不存在于卡片 ${cardId}`);
-        const itemIds = new Set(card.items.map(i => i.id));
-        for (const id of selectedIds) {
-          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${cardId}`);
+        if (mode === "single" && selectedIds.length > 1) {
+          throw new Error(`单选卡片 ${cardId} 最多只能选择 1 项`);
         }
-        const mode = card.mode ?? "multi";
-        const cleanNote = typeof note === "string" ? note.trim().slice(0, MAX_NOTE_LENGTH) : "";
-        const submits = actionSubmitsSelections(action);
-        let effectiveSelected: string[];
-        if (mode === "text") {
-          if (submits && (card.noteRequired ?? true) && cleanNote.length === 0) {
-            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
-          }
-          effectiveSelected = [];
-        } else {
-          if (mode === "single" && selectedIds.length > 1) {
-            throw new Error(`单选卡片 ${cardId} 最多只能选择 1 项`);
-          }
-          // 服务端拦截零勾选（不只客户端禁用）：提交类动作必须至少勾选一项。
-          if (submits && selectedIds.length === 0) {
-            throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
-          }
-          effectiveSelected = submits ? [...selectedIds] : [];
+        // 服务端拦截零勾选（不只客户端禁用）：提交类动作必须至少勾选一项。
+        if (submits && selectedIds.length === 0) {
+          throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
         }
-        submission = {
-          action: actionId,
-          selectedIds: effectiveSelected,
-          ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
-          messageId,
-          submittedAt: now,
-          sendFailed: false,
-        };
+        effectiveSelected = submits ? [...selectedIds] : [];
       }
-      // 先落盘「选择已记录」，事务提交即释放锁；发送在锁外进行。
+      const submission: ChoiceSubmission = {
+        action: actionId,
+        selectedIds: effectiveSelected,
+        ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
+        messageId,
+        submittedAt: now,
+        delivery: "pending",
+        sendFailed: false,
+      };
+      // 先落盘「选择已记录、回传在途」，事务提交即释放锁；发送在锁外进行。
       const recordedCard: StoredChoiceCard = { ...card, submission };
       const recorded: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: recordedCard }, updatedAt: now };
       await this.store.writeDocLocked(agentId, recorded);
-      return { kind: "send", card: recordedCard, submission, view: deriveChoiceCardView(recordedCard, now, false) };
+      const attempt = this.createAttempt();
+      this.inFlight.set(key, attempt);
+      return { kind: "send", key, attempt, card: recordedCard, submission };
     });
 
     if (prepared.kind === "done") return prepared.view;
-
-    // ---------- 阶段 2：锁外有界发送；失败/超时回短事务标记 sendFailed:true（保留 submission） ----------
-    try {
-      await this.sendOutsideLock(agentId, buildChoiceSubmitMessage(prepared.card, prepared.submission), prepared.submission.messageId);
-      this.notifyChanged(agentId);
-      return prepared.view;
-    } catch (error) {
-      this.warnSendFailure(agentId, cardId, error);
-      const failedView = await this.store.transaction(agentId, async (): Promise<ChoiceCardView> => {
-        const fresh = await this.store.readDocLocked(agentId);
-        const freshCard = fresh?.cards[cardId];
-        const now = Date.now();
-        if (!fresh || !freshCard) return deriveChoiceCardView(prepared.card, now, false);
-        // 仅标记本次提交的发送失败；保留已有 submission，绝不清空选择、不回退 pending、不破坏幂等 messageId。
-        if (!freshCard.submission || freshCard.submission.messageId !== prepared.submission.messageId) {
-          return deriveChoiceCardView(freshCard, now, false);
-        }
-        if (freshCard.submission.sendFailed) return deriveChoiceCardView(freshCard, now, false);
-        const failedCard: StoredChoiceCard = { ...freshCard, submission: { ...freshCard.submission, sendFailed: true } };
-        const failed: ChoicesDoc = { ...fresh, cards: { ...fresh.cards, [cardId]: failedCard }, updatedAt: now };
-        await this.store.writeDocLocked(agentId, failed);
-        return deriveChoiceCardView(failedCard, now, false);
-      });
-      this.notifyChanged(agentId);
-      return failedView;
+    if (prepared.kind === "join") return prepared.attempt.promise;
+    if (this.disposed) {
+      // dispose 发生在阶段一落盘/登记竞态窗口：立即收敛为 sending 投影，不启动发送，不泄漏 attempt。
+      const pendingView = this.submissionView(prepared.card, prepared.submission, "pending");
+      this.finishAttempt(prepared.key, prepared.attempt, pendingView);
+      return pendingView;
     }
+    if (prepared.kind === "send") {
+      void this.runSendAttempt(prepared.key, prepared.attempt, prepared.card, prepared.submission).catch(() => {});
+    } else {
+      void this.runRecoveryAttempt(prepared.key, prepared.attempt, agentId, cardId, prepared.submission.messageId, prepared.card, prepared.submission).catch(() => {});
+    }
+    return prepared.attempt.promise;
+  }
+
+  private async runSendAttempt(key: string, attempt: DeliveryAttempt, card: StoredChoiceCard, submission: ChoiceSubmission): Promise<void> {
+    const agentId = key.split("\u0000")[0]!;
+    const cardId = key.split("\u0000")[1]!;
+    let finalView = this.submissionView(card, submission, "pending");
+    try {
+      finalView = await this.deliverAndFinalize(agentId, cardId, card, submission, attempt);
+    } catch (error) {
+      if (!this.disposed) this.warnSendFailure(agentId, cardId, error);
+      finalView = this.submissionView(card, submission, "pending");
+    } finally {
+      this.finishAttempt(key, attempt, finalView);
+    }
+  }
+
+  /** 恢复 pending 卡：核对时间线 → 已送达补记 sent / 确认未送达同号重投 / 不明转 failed 可重试；dispose 时安全留在 pending。 */
+  private async runRecoveryAttempt(
+    key: string,
+    attempt: DeliveryAttempt,
+    agentId: string,
+    cardId: string,
+    expectedMessageId: string,
+    fallbackCard: StoredChoiceCard,
+    fallbackSubmission: ChoiceSubmission,
+  ): Promise<void> {
+    let finalView = this.submissionView(fallbackCard, fallbackSubmission, "pending");
+    try {
+      if (this.disposed) return;
+      let doc: ChoicesDoc | null;
+      try {
+        doc = await this.store.readDoc(agentId);
+      } catch (error) {
+        if (this.disposed) return;
+        this.warnRecoveryFailure(agentId, cardId, error);
+        const failed = await this.markFailed(agentId, cardId, expectedMessageId, fallbackCard, fallbackSubmission);
+        if (failed.changed) this.notifyChanged(agentId);
+        finalView = failed.view;
+        return;
+      }
+      const freshCard = doc?.cards[cardId];
+      const freshSubmission = freshCard?.submission;
+      if (!doc || doc.archivedAt !== null || !freshCard || !freshSubmission || freshSubmission.messageId !== expectedMessageId) {
+        finalView = freshCard ? deriveChoiceCardView(freshCard, Date.now(), doc?.archivedAt !== null) : finalView;
+        return;
+      }
+      if (choiceDeliveryOf(freshSubmission) !== "pending") {
+        finalView = deriveChoiceCardView(freshCard, Date.now(), false);
+        return;
+      }
+      let probe: ChoiceDeliveryProbeResult;
+      if (!this.probeDelivery) {
+        probe = { status: "unknown", error: new Error("未配置宿主时间线核对接口") };
+      } else {
+        try {
+          probe = await this.awaitAbort(Promise.resolve().then(() => this.probeDelivery!(agentId, expectedMessageId)), attempt.controller.signal);
+        } catch (error) {
+          if (this.disposed) return;
+          probe = { status: "unknown", error };
+        }
+      }
+      if (this.disposed) return;
+      if (probe.status === "delivered") {
+        const promoted = await this.promoteSent(agentId, cardId, expectedMessageId, freshCard, freshSubmission);
+        finalView = promoted.view;
+        return;
+      }
+      if (probe.status === "absent") {
+        finalView = await this.deliverAndFinalize(agentId, cardId, freshCard, freshSubmission, attempt);
+        return;
+      }
+      this.warnRecoveryFailure(agentId, cardId, probe.error);
+      const failed = await this.markFailed(agentId, cardId, expectedMessageId, freshCard, freshSubmission);
+      if (failed.changed) this.notifyChanged(agentId);
+      finalView = failed.view;
+    } catch (error) {
+      if (!this.disposed) {
+        this.warnRecoveryFailure(agentId, cardId, error);
+        const failed = await this.markFailed(agentId, cardId, expectedMessageId, fallbackCard, fallbackSubmission);
+        if (failed.changed) this.notifyChanged(agentId);
+        finalView = failed.view;
+      }
+    } finally {
+      this.finishAttempt(key, attempt, finalView);
+    }
+  }
+
+  /** 按需核对单个卡（允许与 submit 在途合并；同一卡并发只登记一个 attempt）。 */
+  private recoverPendingCard(agentId: string, cardId: string, expectedMessageId: string, card: StoredChoiceCard, submission: ChoiceSubmission): Promise<ChoiceCardView> {
+    const key = this.attemptKey(agentId, cardId);
+    const existing = this.inFlight.get(key);
+    if (existing) return existing.promise;
+    const pendingView = this.submissionView(card, submission, "pending");
+    if (this.disposed) return Promise.resolve(pendingView);
+    const attempt = this.createAttempt();
+    this.inFlight.set(key, attempt);
+    void this.runRecoveryAttempt(key, attempt, agentId, cardId, expectedMessageId, card, submission).catch(() => {});
+    return attempt.promise;
+  }
+
+  /** 扫描/按需恢复某会话的全部 pending 卡；已归档会话保持安全 pending，不改写归档事实。 */
+  async recoverAgent(agentId: string): Promise<void> {
+    if (this.disposed) return;
+    let doc: ChoicesDoc | null;
+    try {
+      doc = await this.store.readDoc(agentId);
+    } catch (error) {
+      if (!this.disposed) {
+        if (this.warnBounded(this.recoveryWarned, `${agentId}:*:scan`, RECOVERY_WARN_MAX_KEYS)) {
+          console.warn(`[session-workbench] 多选卡片待发记录扫描读取失败（保留待核对）：${sanitizeText(error)}`);
+        }
+      }
+      return;
+    }
+    if (!doc || doc.archivedAt !== null) return;
+    for (const card of Object.values(doc.cards)) {
+      if (this.disposed) break;
+      if (!card.submission || choiceDeliveryOf(card.submission) !== "pending") continue;
+      await this.recoverPendingCard(agentId, card.cardId, card.submission.messageId, card, card.submission);
+    }
+  }
+
+  /** R110：服务启动/首次绑定后的全量 pending 扫描（并发调用合并为同一轮，内部失败不抛出、不刷屏）。 */
+  recoverPending(): Promise<void> {
+    if (this.disposed || !this.listAgents) return Promise.resolve();
+    if (this.scanInFlight) return this.scanInFlight;
+    const run = (async () => {
+      try {
+        const agents = await this.listAgents!();
+        for (const agent of agents ?? []) {
+          if (this.disposed) break;
+          if (!agent || typeof agent.id !== "string" || agent.id.length === 0) continue;
+          const metadata = agent.metadata;
+          if (metadata && typeof metadata === "object" && (metadata as Record<string, unknown>)[CHOICES_METADATA_KEY] === undefined) continue;
+          try {
+            await this.recoverAgent(agent.id);
+          } catch (error) {
+            if (!this.disposed && this.warnBounded(this.recoveryWarned, `${agent.id}:*:scan`, RECOVERY_WARN_MAX_KEYS)) {
+              console.warn(`[session-workbench] 多选卡片待发记录恢复失败（保留待核对）：${sanitizeText(error)}`);
+            }
+          }
+        }
+      } catch (error) {
+        if (!this.disposed && this.warnBounded(this.recoveryWarned, `*:*:scan`, RECOVERY_WARN_MAX_KEYS)) {
+          console.warn(`[session-workbench] 多选卡片待发记录启动扫描失败（非致命）：${sanitizeText(error)}`);
+        }
+      }
+    })();
+    this.scanInFlight = run;
+    const clearScan = () => { if (this.scanInFlight === run) this.scanInFlight = null; };
+    void run.then(clearScan, clearScan);
+    return run;
   }
 
   /** R50：按 cardId 精准撤回/标记已解决；已撤回幂等零写，已提交明确拒绝零写。 */
@@ -277,7 +660,11 @@ export class ChoiceService {
     return { card: outcome.card, alreadyResolved: outcome.alreadyResolved };
   }
 
+  /** 按需访问卡片：先核对本会话 pending 卡（已送达补记/未送达同号重投/不明转 failed），再返回权威视图。 */
   async getCards(agentId: string): Promise<ChoiceCardView[]> {
+    if (!this.disposed) {
+      try { await this.recoverAgent(agentId); } catch { /* 恢复内部已脱敏告警，读取仍返回已持久化事实 */ }
+    }
     const doc = await this.store.readDoc(agentId);
     return this.viewsOf(doc, Date.now());
   }
@@ -300,9 +687,22 @@ export class ChoiceService {
     });
   }
 
+  /**
+   * R110 dispose 优雅收尾：中止全部在途发送/恢复等待并清掉发送超时定时器，等待 attempt 收敛（不产生未处理拒绝、
+   * 不把 pending 误写 sent/failed），随后释放 store。阶段一已只落 pending，即使此刻卸载持久化也安全供下次启动恢复。
+   */
   async dispose(): Promise<void> {
+    if (this.disposed) return;
     this.disposed = true;
+    const attempts = [...this.inFlight.values()];
+    for (const attempt of attempts) {
+      try { attempt.controller.abort(); } catch { /* abort best effort */ }
+    }
+    await Promise.allSettled(attempts.map(attempt => attempt.promise));
+    this.inFlight.clear();
     this.sendFailureWarned.clear();
+    this.recoveryWarned.clear();
+    this.scanInFlight = null;
     await this.store.dispose();
   }
 }

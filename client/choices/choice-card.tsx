@@ -683,7 +683,9 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
             {view.title}
           </Text>
           {awaitingHeader ?? (
-            view.state === "submitted" ? (
+            view.state === "sending" ? (
+              <Text style={{ color: c.accent, fontSize: sm, lineHeight: smLineH, fontWeight: "600", flexShrink: 0 }}>发送中…</Text>
+            ) : view.state === "submitted" ? (
               <Text style={{ color: c.statusSuccess, fontSize: sm, lineHeight: smLineH, fontWeight: "600", flexShrink: 0 }}>已提交</Text>
             ) : view.state === "expired" ? (
               <Text style={{ color: c.statusWarning, fontSize: sm, lineHeight: smLineH, fontWeight: "600", flexShrink: 0 }}>已过期</Text>
@@ -702,7 +704,12 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
 
       {view.state !== "awaiting" && backgroundBlock ? <View style={{ flexShrink: 0 }}>{backgroundBlock}</View> : null}
 
-      {view.state === "submitted" && view.submission ? (
+      {view.state === "sending" && view.submission ? (
+        <>
+          {renderSelectedSummary(view.submission, false)}
+          <Text style={{ color: c.accent, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>发送中…</Text>
+        </>
+      ) : view.state === "submitted" && view.submission ? (
         renderSelectedSummary(view.submission, true)
       ) : view.state === "expired" || view.state === "archived" || view.state === "resolved" ? (
         <View style={{ gap: 2, flexShrink: 0 }}>
@@ -998,7 +1005,8 @@ export function ChoiceCard({ agentId, item, theme, layout, host }: PluginTimelin
   const now = Date.now();
   const { view, resolved } = deriveRenderView(doc, data.inputKey, data.input, now);
 
-  // 提交成功（含发送失败已记录）/撤回/过期/归档：清理该卡草稿；TTL 到点自动重渲染显示已过期。
+  // 提交已记录（含发送中/发送失败，原选择已在服务端落盘可恢复）/撤回/过期/归档：清理该卡草稿；
+  // TTL 到点自动重渲染显示已过期。pending 仅表示回传在途，绝不显示为已提交完成态。
   useEffect(() => {
     pruneChoiceDrafts(hostId, agentId, doc, Date.now());
   }, [doc, hostId, agentId, view.state]);

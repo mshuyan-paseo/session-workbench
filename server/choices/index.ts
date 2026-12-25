@@ -3,8 +3,9 @@ import { buildChoicePrompt, CHOICES_METADATA_KEY, choicesRpc, shouldInjectChoice
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { createChoiceTools } from "./agent-tools.ts";
-import { ChoiceService } from "./service.ts";
+import { ChoiceService, type ChoiceRecoveryAgent } from "./service.ts";
 import { ChoiceStore } from "./store.ts";
+import { probeChoiceTimelineDelivery } from "./delivery-probe.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -12,6 +13,43 @@ export interface ChoiceServerOptions {
   tx?: MetadataTransactionManager;
   /** R50：卡片创建/提交/撤回后通知目标引擎立即重评估并刷新定时器。 */
   onChoicesChanged?: (agentId: string) => void;
+  /** R110：测试/嵌入方可注入更短发送超时；生产缺省 CHOICE_SEND_TIMEOUT_MS。 */
+  sendTimeoutMs?: number;
+}
+
+/**
+ * R110：启动扫描枚举候选代理（真实 Paseo 0.22.4 agents.list 分页，entries[].agent 含完整 metadata）。
+ * 旧测试替身若未实现 list，按无候选返回空集，不把宿主能力缺失误报为恢复失败。
+ */
+async function listChoiceRecoveryAgents(paseo: PaseoApi): Promise<ChoiceRecoveryAgent[]> {
+  const agents = paseo?.agents as any;
+  if (!agents || typeof agents.list !== "function") return [];
+  const recovered: ChoiceRecoveryAgent[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < 50; page += 1) {
+    const listed: any = await agents.list({
+      filter: { includeArchived: false, includeBackground: true },
+      page: { limit: 200, ...(cursor !== undefined ? { cursor } : {}) },
+    });
+    for (const entry of listed?.entries ?? []) {
+      const agent = (entry as any)?.agent ?? entry;
+      if (typeof agent?.id !== "string" || agent.id.length === 0) continue;
+      recovered.push({
+        id: agent.id,
+        metadata: agent.metadata !== null && typeof agent.metadata === "object" && !Array.isArray(agent.metadata)
+          ? agent.metadata as Readonly<Record<string, unknown>>
+          : null,
+      });
+    }
+    if (listed?.pageInfo?.hasMore !== true) break;
+    const next = typeof listed.pageInfo.nextCursor === "string" && listed.pageInfo.nextCursor.length > 0
+      ? listed.pageInfo.nextCursor : null;
+    if (next === null || seenCursors.has(next)) break;
+    seenCursors.add(next);
+    cursor = next;
+  }
+  return recovered;
 }
 
 /**
@@ -23,6 +61,7 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
   const tx = options.tx ?? new MetadataTransactionManager();
   let service: ChoiceService | undefined;
   let disposed = false;
+  let startupRecoveryStarted = false;
   const log = (message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`);
 
   const ensure = async (paseo: PaseoApi): Promise<ChoiceService> => {
@@ -33,7 +72,18 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       // R50：回传统一 activeTurnBehavior:"queue"（不打断后台正在执行的其他任务；idle/waiting_user 立即唤醒）。
       const send = (agentId: string, text: string, opts: { messageId: string; activeTurnBehavior: string }) =>
         paseo.agents.ref(agentId).send(text, { messageId: opts.messageId, activeTurnBehavior: "queue" });
-      service = new ChoiceService(store, { send, onChoicesChanged: options.onChoicesChanged });
+      service = new ChoiceService(store, {
+        send,
+        onChoicesChanged: options.onChoicesChanged,
+        ...(options.sendTimeoutMs !== undefined ? { sendTimeoutMs: options.sendTimeoutMs } : {}),
+        probeDelivery: (agentId, messageId) => probeChoiceTimelineDelivery(paseo, agentId, messageId),
+        listAgents: () => listChoiceRecoveryAgents(paseo),
+      });
+      // R110：服务创建即启动异步 pending 扫描（不阻塞首次 open/工具调用）；on-demand getCards 再次兜底核对。
+      if (!startupRecoveryStarted) {
+        startupRecoveryStarted = true;
+        void service.recoverPending().catch(error => log(`多选卡片启动恢复失败（非致命）：${sanitizeText(error)}`));
+      }
     }
     return service;
   };
@@ -67,6 +117,15 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
     },
     control: async (input: ChoiceControlInput, context: PluginHandlerContext): Promise<ChoiceControlOutput> =>
       (await ensure(context.paseo)).control(input),
+    /** R110：index.server 绑定宿主后 await 此入口，完成启动扫描后才继续（测试可确定性等待）。 */
+    recoverPending: async (paseo: PaseoApi): Promise<void> => {
+      if (disposed) return;
+      try {
+        await (await ensure(paseo)).recoverPending();
+      } catch (error) {
+        log(`多选卡片启动恢复失败（非致命）：${sanitizeText(error)}`);
+      }
+    },
     async dispose() {
       disposed = true;
       await service?.dispose();

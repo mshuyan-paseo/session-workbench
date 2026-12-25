@@ -119,6 +119,8 @@ async function prepareBase(page, { mode, compact }) {
     fixture.setTheme(themeMode);
     fixture.setLayout({ compact: isCompact, platform: isCompact ? 'ios' : 'web' });
     fixture.setAgentStatus('a1', 'running');
+    // R111：真实观察可用时先提供完整 live 快照（确定字段），不再以缺失字段推断运行中。
+    fixture.setAgentLive('a1', { status: 'running', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [], backgroundWork: { count: 0 } });
     fixture.seedGoal('a1', goalText, {});
     fixture.seedRequirements('a1', [
       { title: 'R81 待确认→批注→需求→目标', status: 'in_progress' },

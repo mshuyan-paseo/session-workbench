@@ -117,6 +117,9 @@ async function prepare(page, { mode, compact }) {
     window.fixture.setTheme(themeMode);
     window.fixture.setLayout({ compact: isCompact, platform: isCompact ? 'ios' : 'web' });
     window.fixture.setAgentStatus('a1', 'running');
+    // R111：真实观察可用时必须已有该会话完整 live 快照（waitingOn/localWaitingOn/nextTurnPending/pendingPermissions），
+    // 未知字段不得当作 0 推断运行中；此夹具目标是确定运行中状态，故显式提供宿主全量字段。
+    window.fixture.setAgentLive('a1', { status: 'running', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [], backgroundWork: { count: 0 } });
     window.fixture.seedGoal('a1', 'R80 验证顶栏胶囊对齐与重要信息优先展示');
     window.fixture.seedRequirements('a1', [
       { title: 'R80 待确认胶囊直接复用宿主 ComposerPill', status: 'in_progress' },

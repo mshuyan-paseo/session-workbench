@@ -171,6 +171,11 @@ export function choiceInputKey(input: ChoiceCardInput): string {
   return mode === "multi" ? base : `${mode}\u0001${base}`;
 }
 
+/** R110：持久化发件状态；旧文档缺省 delivery 时由 sendFailed 兼容解释（false→sent / true→failed）。 */
+export const CHOICE_DELIVERY_STATES = ["pending", "sent", "failed"] as const;
+export const choiceDeliverySchema = z.enum(CHOICE_DELIVERY_STATES);
+export type ChoiceDeliveryState = z.output<typeof choiceDeliverySchema>;
+
 export const choiceSubmissionSchema = z.object({
   action: z.string().min(1).max(32),
   selectedIds: z.array(z.string().min(1).max(32)).max(50),
@@ -178,8 +183,26 @@ export const choiceSubmissionSchema = z.object({
   messageId: z.string().min(1).max(256),
   submittedAt: z.number().int().nonnegative(),
   sendFailed: z.boolean(),
-}).strict();
+  /** 旧持久化文档可缺省；新写入始终显式落 pending/sent/failed，且与 sendFailed 保持同步语义。 */
+  delivery: choiceDeliverySchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.delivery === undefined) return;
+  const expectedSendFailed = value.delivery === "failed";
+  if (value.sendFailed !== expectedSendFailed) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["sendFailed"],
+      message: `choice submission delivery=${value.delivery} 与 sendFailed=${String(value.sendFailed)} 不一致`,
+    });
+  }
+});
 export type ChoiceSubmission = z.output<typeof choiceSubmissionSchema>;
+
+/** R110 唯一权威有效发件状态：显式 delivery 优先；旧数据按 sendFailed 向后兼容解释。 */
+export function choiceDeliveryOf(submission: Pick<ChoiceSubmission, "delivery" | "sendFailed">): ChoiceDeliveryState {
+  if (submission.delivery !== undefined) return submission.delivery;
+  return submission.sendFailed ? "failed" : "sent";
+}
 
 export const choiceResolvedSchema = z.object({
   at: z.number().int().nonnegative(),
@@ -223,7 +246,7 @@ export function newChoicesDoc(agentId: string): ChoicesDoc {
 }
 
 /** 卡片视图状态机。 */
-export const choiceCardStateSchema = z.enum(["awaiting", "submitted", "expired", "archived", "send_failed", "resolved"]);
+export const choiceCardStateSchema = z.enum(["awaiting", "sending", "submitted", "expired", "archived", "send_failed", "resolved"]);
 export type ChoiceCardState = z.output<typeof choiceCardStateSchema>;
 
 export const choiceCardViewSchema = z.object({
@@ -251,11 +274,14 @@ export const choiceCardViewSchema = z.object({
 }).strict();
 export type ChoiceCardView = z.output<typeof choiceCardViewSchema>;
 
-/** 纯函数：从存储卡片派生视图状态（归档优先；已提交保持；已撤回；过期仅对未提交未撤回生效）。 */
+/** 纯函数：从存储卡片派生视图状态（归档优先；待发=sending 绝不标已提交；失败=send_failed；已撤回；过期仅对未提交未撤回生效）。 */
 export function deriveChoiceCardView(card: StoredChoiceCard, now: number, archived: boolean): ChoiceCardView {
   let state: ChoiceCardState;
   if (archived) state = "archived";
-  else if (card.submission) state = card.submission.sendFailed ? "send_failed" : "submitted";
+  else if (card.submission) {
+    const delivery = choiceDeliveryOf(card.submission);
+    state = delivery === "failed" ? "send_failed" : delivery === "pending" ? "sending" : "submitted";
+  }
   else if (card.resolved != null) state = "resolved";
   else if (!(card.expiresAt > now)) state = "expired";
   else state = "awaiting";
