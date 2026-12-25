@@ -36,7 +36,7 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 9, "需求/目标(含内部 goal.wake)/批注/R48 多选卡片共 9 个 RPC 与订阅");
+  assert.equal(f.handlers.length, 10, "需求/目标(含内部 goal.wake)/批注/R48 多选卡片/R122 问答面板共 10 个 RPC 与订阅");
   await cleanup();
   for (const name of ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after", "workspace.archive.before"]) {
     assert.ok(f.removed.includes(name), `dispose 必须解除 ${name}`);

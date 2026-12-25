@@ -71,7 +71,7 @@ test("R80 结构: 待确认胶囊渲染宿主 ComposerPill（label 待确认 · 
     const pills = hostPills(renderer);
     expect(pills, `${tag}: 恰好渲染一个宿主 ComposerPill`).toHaveLength(1);
     const pill = pills[0];
-    expect(pill.props.label).toBe("待确认 · 2");
+    expect(pill.props.label).toBe("问答 · 2待答");
     expect(typeof pill.props.icon).toBe("function");
     expect(typeof pill.props.onPress).toBe("function");
     // 与需求/目标胶囊写法一致：只传 icon/label/onPress，title 交由宿主默认取 label；不传 style、不自绘外壳。
@@ -103,7 +103,7 @@ test("R80 结构: 图标组件引用按 statusWarning 颜色 useMemo 稳定—�
   const props = pillProps();
   const renderer = await renderStructure(h(PendingChoicesPill, props));
   const firstIcon = hostPills(renderer)[0].props.icon;
-  expect(hostPills(renderer)[0].props.label).toBe("待确认 · 2");
+  expect(hostPills(renderer)[0].props.label).toBe("问答 · 2待答");
   // 同一胶囊实例重渲染（例如宿主广播无关字段）：仍取到同一个组件引用。
   await act(async () => {
     renderer.update(h(PendingChoicesPill, pillProps()));
@@ -114,7 +114,7 @@ test("R80 结构: 图标组件引用按 statusWarning 颜色 useMemo 稳定—�
   await act(async () => {
     renderer.update(h(PendingChoicesPill, pillProps()));
   });
-  expect(hostPills(renderer)[0].props.label).toBe("待确认 · 1");
+  expect(hostPills(renderer)[0].props.label).toBe("问答 · 1待答");
   expect(hostPills(renderer)[0].props.icon).toBe(firstIcon);
   // 主题切换导致 statusWarning 变色：按颜色依赖生成新组件（颜色来自新主题）。
   const darkProps = pillProps({ theme: darkTheme });

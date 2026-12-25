@@ -219,7 +219,7 @@ export function ComposerPill(props) { return <HostComposerPill {...props} theme=
 // 派单 106-A：块级/换行文本忠实渲染（### 小标题 / - 列表项 / **加粗** / 空行分段），
 // data-markdown="true" 包装保留；无标记纯文本 textContent 与原文逐字一致。
 // 派单 135-B R1：文字色取主题 foreground（官方 Markdown 同语义），随主题切换重渲染。
-export const Markdown = ({ children }) => { useFixtureRevision(); return <div data-markdown="true" style={{ color: theme.colors.foreground }}>{renderMarkdownBlocks(children)}</div>; };
+export const Markdown = ({ children }) => { useFixtureRevision(); return <div data-markdown="true" style={{ color: theme.colors.foreground, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word', lineHeight: 1.55 }}>{renderMarkdownBlocks(children)}</div>; };
 // RN ScrollView 基础样式 flexGrow:1/flexShrink:1/纵向列；插件显式 style 覆盖（派单 79 真实布局测量）。
 // 派单 83：忠实 contentContainerStyle（内容容器包裹，承载 paddingBottom 等），与原生替身一致。
 export const ScrollView = ({ children, style, contentContainerStyle, testID }) => (

@@ -28,7 +28,8 @@
     "test:choices-r80-browser": "node tests/choices-r80-browser.mjs",
     "test:choices-r81-browser": "node tests/choices-r81-browser.mjs",
     "test:choices-r120-browser": "node tests/choices-r120-browser.mjs",
-    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r74-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r120-browser"
+    "test:choices-r122-browser": "node tests/choices-r122-qa-browser.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r74-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r120-browser && npm run test:choices-r122-browser"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",

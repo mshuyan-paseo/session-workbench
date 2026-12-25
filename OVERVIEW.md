@@ -4,6 +4,10 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
+### Unreleased
+
+- **派单 240-SW-r122 / R122 将「待确认」胶囊升级为「问答面板」（分支 `feat/r122-qa-panel`，初始基于 v0.6.4 `79988ce`，现已变基到 v0.6.5 `1d9ef3f`，版本号保持 `0.6.5`（待随 v0.7.0 发版））**：新增独立 `shared/qa-answers.ts` 与 `server/qa/`——独占 metadata 键 `session-workbench-qa-answers`（`version:1/agentId/seq/order/items`，Zod 严格 trim/长度上限，`MAX_QA_ANSWERS=30` 优先淘汰最老已读否则最老创建），经共享 `MetadataTransactionManager` 原子读写，绝不混入 `session-workbench-choices`；新增交互式顶层根会话专属 `publish_qa_answer`（首条 `qa-1`、既有 `answerId` 原位更新并重标未读、不存在 ID 明确报错、子会话执行前实时二次拦截零写盘、紧凑 Markdown 规范抑制派单汇报/回调/执行确认等非问答内容）与 `session-workbench.qa-answers.control`（`mark_read`/`mark_unread`/`mark_all_read`/`remove` 幂等计数、未知 ID 报错、损坏/错属 fail-closed、错误全经共享脱敏）。客户端 `client/choices/pending-choices.tsx`：胶囊保持 `choices-pending` 注册位与宿主 `ComposerPill`，title 改「问答」，四层呈现 `问答 · N待答 · M新答`（statusWarning）/`问答 · N待答`（statusWarning）/`问答 · M新答`（accent）/`问答`（foregroundMuted）/全零 `null`；面板顶部标题「问答」+精炼状态与未读时「全部已读」及「关闭」，两区并存提供紧凑分段 `待我处理 (N)` / `AI 回答 (M)`（未读圆点）默认先展待处理，单区时省标签；待处理区继续原 `ChoiceCardSurface`（`client/choices/choice-card.tsx` 零改动兼容 R120），AI 回答区按 `updatedAt` 倒序、默认展开最新未读或最新一条、其余紧凑折叠、可选 summary 与默认折叠 detail 均以官方 `<Markdown>` 渲染，容器 `minWidth:0` 限宽断行，支持标已读/标未读/移除、全部已读、失败脱敏提示不丢状态可重试；提交最后一张待处理卡时无任何回答才自动 `close()`，有未读/历史回答则保持打开并自动切到 AI 回答视图。R112 隔离红线：真实 `requirement_upsert(status:"waiting", waitingCardId:"qa-1")` 必拒绝零落盘，QA 条目绝不进入 `listActiveChoiceCardIds`/`summarizePendingChoices`；`shared/choices.ts` 仅压缩原 6 行提示词冗余措辞并注明统一进入「问答」胶囊（899≤900 字）。先红基线：新 Node 单元 16/16 失败、新 UI 结构 11/11 失败、新真实无头浏览器 `tests/choices-r122-qa-browser.mjs` 0 checks/14 failures；实现后三项 16/16、11/11、14/14，全量门禁与既有文案等价适配清单见 `REQUIREMENTS.md` REQ-53 与 `artifacts/work-240-SW-r122/report-240-SW-r122.md`（不入 Git）。
+
 ### v0.6.5（2026-12-25）
 
 - **R120 r4 极速1行修复：清零 r3 复审唯一阻断 R3-1（无按钮时不得多加4px gap，近阈值溢出0.5~4.5px文本漏按钮）（同一分支 `fix/r120-choice-description-expand`，基于 `d8f6b407` 追加提交不 amend；版本保持 0.6.4）**：

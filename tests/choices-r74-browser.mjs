@@ -33,8 +33,8 @@ let count = 0;
 const errors = [];
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
 
-// 派单 221（R80）：待确认胶囊直接复用宿主 ComposerPill，按宿主无障碍名（label）定位。
-const pill = page => page.getByRole('button', { name: /^待确认 · \d+$/ });
+// 派单 221（R80）/ R122：问答胶囊直接复用宿主 ComposerPill，按宿主无障碍名（label）定位；仅有待处理时标签为「问答 · N待答」。
+const pill = page => page.getByRole('button', { name: /^问答 · \d+待答$/ });
 const panel = page => page.locator('[data-testid="choices-pending-panel"]');
 const pendingCard = (page, id) => panel(page).locator(`[data-testid="choice-pending-card-${id}"]`);
 const collapsed = (page, id) => panel(page).locator(`[data-testid="choice-pending-collapsed-${id}"]`);
@@ -135,7 +135,7 @@ async function seed(page, defs, { mountTimeline = false } = {}) {
 }
 async function closePanel(page) {
   if (await panel(page).count()) {
-    await panel(page).getByRole('button', { name: '关闭待确认面板', exact: true }).click();
+    await panel(page).getByRole('button', { name: '关闭问答面板', exact: true }).click();
     await panel(page).waitFor({ state: 'detached' });
   }
 }

@@ -8,7 +8,7 @@ import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { sanitizeError } from '../shared/sanitize.ts';
 import { scanReadability, hexToRgb, lightTheme, darkTheme, hostPillTokens } from './host-theme.mjs';
 
-// R50（派单 184）真实无头浏览器 E2E：顶栏橙色「待确认 · N」胶囊、单一卡片三模式、多卡顺滑切换、
+// R50（派单 184）真实无头浏览器 E2E：顶栏橙色「问答 · N待答」胶囊（R122 起由「待确认 · N」升级改名）、单一卡片三模式、多卡顺滑切换、
 // 草稿关闭重开保留、提交自动关闭/切下一张、溢出滚动；桌面 1280 与 390 窄屏、浅/深色真实截图。
 const bundle = await build({
   entryPoints: ['tests/choices-r50-fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
@@ -33,7 +33,7 @@ const errors = [];
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
 
 // 派单 221（R80）：待确认胶囊直接复用宿主 ComposerPill，不再有插件自建 testID；按宿主无障碍名（label）定位。
-const pill = page => page.getByRole('button', { name: /^待确认 · \d+$/ });
+const pill = page => page.getByRole('button', { name: /^问答 · \d+待答$/ });
 const panel = page => page.locator('[data-testid="choices-pending-panel"]');
 const pendingCard = (page, id) => panel(page).locator(`[data-testid="choice-pending-card-${id}"]`);
 const collapsed = (page, id) => panel(page).locator(`[data-testid="choice-pending-collapsed-${id}"]`);
@@ -98,7 +98,7 @@ async function seed(page, defs, { mountTimeline = false } = {}) {
 }
 async function closePanel(page) {
   if (await panel(page).count()) {
-    await panel(page).getByRole('button', { name: '关闭待确认面板', exact: true }).click();
+    await panel(page).getByRole('button', { name: '关闭问答面板', exact: true }).click();
     await panel(page).waitFor({ state: 'detached' });
   }
 }
@@ -123,7 +123,7 @@ try {
     await seed(page, [{ input: multiInput('单卡直展：选择要写入日报的内容') }]);
     const p = pill(page);
     await p.waitFor({ state: 'visible' });
-    assert.equal((await p.innerText()).trim(), '待确认 · 1');
+    assert.equal((await p.innerText()).trim(), '问答 · 1待答');
     const style = await p.evaluate(el => {
       const glyph = el.querySelector('[data-icon="MessageSquareText"]');
       const label = el.querySelector('[data-composer-pill-label="true"]');
@@ -143,13 +143,14 @@ try {
     assert.equal(style.border, hostPillTokens.light.colors.borderAccent, `胶囊边框跟随宿主 borderAccent: ${JSON.stringify(style)}`);
     assert.equal(style.background, 'rgb(250, 250, 250)', `胶囊背景跟随宿主 surface1: ${JSON.stringify(style)}`);
     assert.equal(style.height, hostPillTokens.light.minHeight, `胶囊高度遵循宿主 minHeight 32: ${JSON.stringify(style)}`);
-    assert.equal(await p.getAttribute('aria-label'), '待确认 · 1');
+    assert.equal(await p.getAttribute('aria-label'), '问答 · 1待答');
     await p.click();
     const body = pendingCard(page, 'c-1');
     await body.waitFor({ state: 'visible' });
     assert.ok(await body.getByText('单卡直展：选择要写入日报的内容', { exact: true }).isVisible());
     assert.equal(await panel(page).locator('[data-testid^="choice-pending-collapsed-"]').count(), 0, '只有 1 张卡时直接展开，不出现折叠标题条');
-    assert.equal(await panel(page).getByText('待确认 · 1', { exact: true }).count(), 1, '弹层标题同步显示待确认计数');
+    assert.equal(await panel(page).getByText('问答', { exact: true }).count(), 1, '弹层标题为「问答」');
+    assert.equal((await panel(page).locator('[data-testid="qa-panel-status"]').innerText()).trim(), '1待答', '顶栏精简状态同步显示待答计数');
     assert.ok(await buttonIn(body, '发送所选').isVisible(), '单卡直展后动作按钮直接可见');
     await closePanel(page);
   });
@@ -163,10 +164,11 @@ try {
     await page.evaluate(() => { window.fixture.submitCalls = []; window.fixture.sendCalls = []; });
     const p = pill(page);
     await p.waitFor({ state: 'visible' });
-    assert.equal((await p.innerText()).trim(), '待确认 · 3');
+    assert.equal((await p.innerText()).trim(), '问答 · 3待答');
     await p.click();
     await panel(page).waitFor({ state: 'visible' });
-    assert.equal(await panel(page).getByText('待确认 · 3', { exact: true }).count(), 1);
+    assert.equal(await panel(page).getByText('问答', { exact: true }).count(), 1);
+    assert.equal((await panel(page).locator('[data-testid="qa-panel-status"]').innerText()).trim(), '3待答');
     await pendingCard(page, 'c-1').waitFor({ state: 'visible' });
     assert.equal(await collapsed(page, 'c-2').isVisible(), true, '第 2 张默认为紧凑标题条');
     assert.equal(await collapsed(page, 'c-3').isVisible(), true, '第 3 张默认为紧凑标题条');
@@ -187,8 +189,8 @@ try {
     const first = pendingCard(page, 'c-1');
     await checkboxIn(first, '条目 A：整理发布说明').click();
     await buttonIn(first, '发送所选').click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="choices-pending-title"]')?.textContent?.trim() === '待确认 · 2');
-    assert.equal((await pill(page).innerText()).trim(), '待确认 · 2', '提交后胶囊立即减 1');
+    await page.waitForFunction(() => document.querySelector('[data-testid="qa-panel-status"]')?.textContent?.trim() === '2待答');
+    assert.equal((await pill(page).innerText()).trim(), '问答 · 2待答', '提交后胶囊立即减 1');
     assert.equal(await pendingCard(page, 'c-1').count(), 0, '已提交卡立即移出待确认弹层');
     await pendingCard(page, 'c-2').waitFor({ state: 'visible' });
     assert.equal(await collapsed(page, 'c-2').count(), 0, '下一张（第 2 张）自动展开');
@@ -198,8 +200,8 @@ try {
     const second = pendingCard(page, 'c-2');
     await radioIn(second, '方案 B：明早全量发布').click();
     await buttonIn(second, '确认方案').click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="choices-pending-title"]')?.textContent?.trim() === '待确认 · 1');
-    assert.equal((await pill(page).innerText()).trim(), '待确认 · 1');
+    await page.waitForFunction(() => document.querySelector('[data-testid="qa-panel-status"]')?.textContent?.trim() === '1待答');
+    assert.equal((await pill(page).innerText()).trim(), '问答 · 1待答');
     await pendingCard(page, 'c-3').waitFor({ state: 'visible' });
     // 答最后一张（文字问答）→ 自动关闭弹层，胶囊隐藏。
     const third = pendingCard(page, 'c-3');
@@ -293,7 +295,7 @@ try {
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter(k => !k.startsWith('choices.test.'))), [], '插件草稿绝不写入 window.localStorage');
     // 关闭弹层 → 胶囊仍在 → 重开草稿不丢。
     await closePanel(page);
-    assert.equal((await pill(page).innerText()).trim(), '待确认 · 1');
+    assert.equal((await pill(page).innerText()).trim(), '问答 · 1待答');
     await pill(page).click();
     card = pendingCard(page, 'c-1');
     await card.waitFor({ state: 'visible' });
@@ -335,7 +337,7 @@ try {
     const timeline = page.locator('[data-testid="timeline-host"]');
     assert.equal(await timeline.locator('[data-testid^="choice-card-"]').count(), 2);
     // 已撤回卡只读历史，不参与待确认计数（胶囊显示 1）。
-    assert.equal((await pill(page).innerText()).trim(), '待确认 · 1');
+    assert.equal((await pill(page).innerText()).trim(), '问答 · 1待答');
     const withdrawnCard = timeline.locator('[data-testid^="choice-card-"]').nth(1);
     assert.ok(await withdrawnCard.getByText('已在聊天中回答', { exact: true }).isVisible(), '时间线显示撤回原因');
     assert.equal(await withdrawnCard.getByRole('radio').count(), 0, '已撤回卡不再可作答');
@@ -502,7 +504,7 @@ try {
     await mpage.evaluate(() => { window.fixture.sendCalls = []; });
     const p = pill(mpage);
     await p.waitFor({ state: 'visible' });
-    assert.equal((await p.innerText()).trim(), '待确认 · 1');
+    assert.equal((await p.innerText()).trim(), '问答 · 1待答');
     const box = await p.boundingBox();
     assert.equal(box.height, hostPillTokens.light.minHeight, `手机端与桌面端同一宿主规格：minHeight 32，实际 ${box.height}`);
     await p.click();
@@ -546,7 +548,7 @@ try {
     await checkboxIn(first, '条目 A：整理发布说明').click();
     await buttonIn(first, '发送所选').click();
     await pendingCard(mpage, 'c-2').waitFor({ state: 'visible' });
-    assert.equal((await p.innerText()).trim(), '待确认 · 1');
+    assert.equal((await p.innerText()).trim(), '问答 · 1待答');
     const second = pendingCard(mpage, 'c-2');
     await radioIn(second, '方案 A：今晚灰度发布').click();
     await buttonIn(second, '确认方案').click();
@@ -669,7 +671,7 @@ try {
       await checkboxIn(fcard, '条目 A：整理发布说明').click();
       await buttonIn(fcard, '发送所选').click();
       await pendingCard(vpage, 'c-2').waitFor({ state: 'visible' });
-      assert.equal((await pill(vpage).innerText()).trim(), '待确认 · 1');
+      assert.equal((await pill(vpage).innerText()).trim(), '问答 · 1待答');
       await readability('after-submit-next');
       await shot('06-after-submit-next');
       // 07 全部提交后自动关闭：胶囊与弹层均消失（保留时间线历史）

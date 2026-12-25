@@ -6,6 +6,7 @@ import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 // 派单 158：共享 RN-web 样式展开与真实 Lucide SVG 图标（paddingHorizontal/Vertical、borderStyle、真实复选框图标）。
 import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
 import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
+import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
@@ -180,7 +181,7 @@ export function defineRpc(c) { return c; }
 // ---- 宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
 export const controls = window.fixture = {
   revision: 0, listeners: new Set(),
-  submitCalls: [], sendCalls: [],
+  submitCalls: [], sendCalls: [], qaCalls: [],
   transformer: null, renderer: null, pillItem: null,
 };
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
@@ -204,6 +205,12 @@ controls.setFontSize = (next) => {
   emit();
 };
 export const useFixtureRevision = () => useSyncExternalStore(l => { controls.listeners.add(l); return () => controls.listeners.delete(l); }, () => controls.revision);
+// R122：官方 <Markdown> 忠实替身（块级/行内渲染共用 tests/shared/markdown-blocks.jsx）。
+// 生产 PendingChoicesPanel 直接使用 @getpaseo/plugin/client/ui 的 Markdown，替身保留官方主题前景色与 data-markdown 包装。
+export const Markdown = ({ children }) => {
+  useFixtureRevision();
+  return <div data-markdown="true" style={{ color: theme.colors.foreground, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word', lineHeight: 1.55 }}>{renderMarkdownBlocks(children)}</div>;
+};
 const agentSnapshots = new Map();
 // localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，
 // storage 事件跨页广播（忠实宿主写入广播全端）。RPC 调用时新鲜读盘，模拟事务新鲜读。
@@ -230,6 +237,51 @@ controls.clearChoices = (agentId) => {
   localStorage.setItem(metaKey(agentId), JSON.stringify(meta));
   clearChoiceDraftsForAgent('s1', agentId);
   emit();
+};
+// R122：独立 AI 回答 metadata 键（绝不混入 choices 文档）。
+const QA_METADATA_KEY = 'session-workbench-qa-answers';
+const QA_RPC_NAME = 'session-workbench.qa-answers.control';
+controls.clearQaAnswers = (agentId) => {
+  const meta = readMeta(agentId);
+  delete meta[QA_METADATA_KEY];
+  localStorage.setItem(metaKey(agentId), JSON.stringify(meta));
+  emit();
+};
+controls.qaDoc = agentId => readMeta(agentId)[QA_METADATA_KEY] ?? null;
+let qaFailure = null;
+let qaDelayMs = 0;
+controls.failNextQaRpc = msg => { qaFailure = msg; };
+controls.delayNextQaRpc = ms => { qaDelayMs = ms; };
+function sortQaIds(items) {
+  return Object.keys(items).sort((a, b) => {
+    const delta = (items[b].updatedAt ?? 0) - (items[a].updatedAt ?? 0);
+    if (delta !== 0) return delta;
+    const seq = n => Number(/(\d+)$/.exec(n)?.[1] ?? 0);
+    return seq(b) - seq(a);
+  });
+}
+controls.seedQaAnswers = (agentId, defs, base = Date.now()) => {
+  const items = {};
+  defs.forEach((def, index) => {
+    const answerId = def.answerId ?? `qa-${index + 1}`;
+    const createdAt = def.createdAt ?? base + index * 1000;
+    const updatedAt = def.updatedAt ?? createdAt;
+    const read = def.read === true;
+    items[answerId] = {
+      answerId,
+      question: def.question ?? `问题 ${answerId}`,
+      ...(def.summary !== undefined && String(def.summary).trim() ? { summary: String(def.summary).trim() } : {}),
+      answer: def.answer ?? '回答正文',
+      ...(def.detail !== undefined && String(def.detail).trim() ? { detail: String(def.detail).trim() } : {}),
+      read,
+      readAt: read ? (def.readAt ?? updatedAt) : null,
+      createdAt,
+      updatedAt,
+    };
+  });
+  const doc = { version: 1, agentId, seq: defs.reduce((max, def, index) => Math.max(max, Number(/(\d+)$/.exec(def.answerId ?? `qa-${index + 1}`)?.[1] ?? 0)), 0), order: sortQaIds(items), items };
+  controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: doc });
+  return doc;
 };
 
 // ---- 忠实 choices RPC 替身（对齐 server/choices/service 语义：首写获胜/幂等/重试/过期/归档）----
@@ -349,10 +401,71 @@ export function useRpc(contract) {
   useContext(HostContext);
   return async input => {
     if (contract.name === 'session-workbench.choices.control') return hostChoicesRpc(input);
+    if (contract.name === QA_RPC_NAME) return hostQaRpc(input);
     throw new Error('unexpected rpc ' + contract.name);
   };
 }
 controls.callChoicesRpc = input => hostChoicesRpc(input);
+controls.callQaRpc = input => hostQaRpc(input);
+
+// R122：忠实问答控制 RPC（metadata 事务 + 幂等计数 + 失败注入），与真实 server/qa/service 同语义。
+function doQaRpc(input) {
+  controls.qaCalls.push(input);
+  if (qaFailure) { const message = qaFailure; qaFailure = null; return Promise.reject(new Error(message)); }
+  const agentId = input.agentId;
+  const doc = controls.qaDoc(agentId);
+  const countOf = items => ({
+    unreadCount: Object.values(items).filter(item => item && item.read !== true).length,
+    totalCount: Object.keys(items).length,
+  });
+  if (!doc) {
+    if (input.action === 'mark_all_read') return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
+    return Promise.reject(new Error(`回答 ${input.answerId ?? ''} 不存在`));
+  }
+  const now = Date.now();
+  if (input.action === 'mark_all_read') {
+    let changed = false;
+    const items = { ...doc.items };
+    for (const [id, item] of Object.entries(items)) {
+      if (item.read !== true) { items[id] = { ...item, read: true, readAt: now }; changed = true; }
+    }
+    if (changed) controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
+    return Promise.resolve({ ok: true, ...countOf(changed ? items : doc.items) });
+  }
+  const answerId = input.answerId;
+  const current = doc.items[answerId];
+  if (!current) return Promise.reject(new Error(`回答 ${answerId} 不存在`));
+  if (input.action === 'mark_read') {
+    if (current.read === true) return Promise.resolve({ ok: true, ...countOf(doc.items) });
+    const items = { ...doc.items, [answerId]: { ...current, read: true, readAt: now } };
+    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
+    return Promise.resolve({ ok: true, ...countOf(items) });
+  }
+  if (input.action === 'mark_unread') {
+    if (current.read !== true) return Promise.resolve({ ok: true, ...countOf(doc.items) });
+    const items = { ...doc.items, [answerId]: { ...current, read: false, readAt: null } };
+    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
+    return Promise.resolve({ ok: true, ...countOf(items) });
+  }
+  if (input.action === 'remove') {
+    const items = { ...doc.items };
+    delete items[answerId];
+    const order = (doc.order ?? Object.keys(doc.items)).filter(id => id !== answerId);
+    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items, order } });
+    return Promise.resolve({ ok: true, ...countOf(items) });
+  }
+  return Promise.reject(new Error('unexpected qa action ' + input.action));
+}
+function hostQaRpc(input) {
+  const delay = qaDelayMs > 0 ? qaDelayMs : 0;
+  if (delay > 0) qaDelayMs = 0;
+  const run = rpcQueue.catch(() => {}).then(async () => {
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+    return doQaRpc(input);
+  });
+  rpcQueue = run.catch(() => {});
+  return run;
+}
 
 // ---- 忠实时间线宿主：捕获真实 transformer/renderer 并渲染插件条目 ----
 export function createClient() {

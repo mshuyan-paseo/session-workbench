@@ -84,7 +84,7 @@ const cssRgbaNormalized = value => {
   if (parts.length !== 4) return value;
   return `rgba(${Number(parts[0])}, ${Number(parts[1])}, ${Number(parts[2])}, ${Number(Number(parts[3]).toFixed(2))})`;
 };
-const pendingButton = page => page.getByRole('button', { name: /^待确认 · \d+$/ });
+const pendingButton = page => page.getByRole('button', { name: /^问答 · \d+待答$/ });
 const pendingPanel = page => page.locator('[data-testid="choices-pending-panel"]');
 
 function multiInput(title) {
@@ -269,8 +269,8 @@ try {
 
         await check(`R80 ${tag}: 四胶囊统一复用宿主 ComposerPill，按 R81 平时顺序从待确认→批注→需求→目标 注册并从左到右排列`, async () => {
           assert.deepEqual(metrics.map(m => m.testId), PILL_IDS, `DOM 顺序必须等于注册顺序（宿主按注册顺序渲染）: ${JSON.stringify(metrics.map(m => m.testId))}`);
-          assert.equal(metrics[0].text, '待确认 · 1', '最前且唯一橙色的必须是待确认胶囊');
-          assert.equal(metrics[0].ariaLabel, '待确认 · 1', '宿主默认以 label 作为可访问名');
+          assert.equal(metrics[0].text, '问答 · 1待答', '最前且唯一橙色的必须是问答胶囊（有待答时）');
+          assert.equal(metrics[0].ariaLabel, '问答 · 1待答', '宿主默认以 label 作为可访问名');
           assert.equal(metrics[1].text, '批注 · 1', '第二枚必须是批注胶囊（有待发送批注草稿）');
           assert.equal(metrics[1].ariaLabel, '聊天批注', '批注胶囊沿用宿主 title 可访问名');
           assert.equal(metrics[2].text, '需求 · 0/2', '第三枚必须是需求胶囊');
@@ -399,7 +399,7 @@ try {
         await check(`R80 ${tag}: 复用宿主 ComposerPill 后悬停/打开态/弹层锚定与无障碍由宿主接管（${view.compact ? '手机贴底抽屉' : '桌面临胶囊上方锚定'}）`, async () => {
           const pending = pendingButton(page);
           const id = PENDING_ID;
-          assert.equal(await pending.getAttribute('aria-label'), '待确认 · 1', '无障碍名来自宿主 label');
+          assert.equal(await pending.getAttribute('aria-label'), '问答 · 1待答', '无障碍名来自宿主 label');
           assert.equal(await pending.getAttribute('aria-busy'), 'false', '宿主 aria-busy 状态在位');
           assert.equal(await pending.evaluate(el => getComputedStyle(el).backgroundColor), expectedSurface1, '常态 surface1');
 
@@ -449,9 +449,10 @@ try {
             assert.ok(geometry.host.right <= geometry.innerWidth + 0.5 && geometry.host.left >= -0.5, '桌面弹层完整在视口内');
             assert.ok(geometry.panel.left >= geometry.host.left - 0.75 && geometry.panel.right <= geometry.host.right + 0.75, '待确认面板位于锚定壳体内部');
           }
-          assert.equal(await pendingPanel(page).getByText('待确认 · 1', { exact: true }).count(), 1, '点击打开的是原待确认面板（标题同步计数）');
+          assert.equal(await pendingPanel(page).getByText('问答', { exact: true }).count(), 1, '点击打开的是原待确认面板升级后的问答面板（标题「问答」）');
+          assert.equal((await pendingPanel(page).locator('[data-testid="qa-panel-status"]').innerText()).trim(), '1待答', '顶栏状态同步显示待答计数');
 
-          await pendingPanel(page).getByRole('button', { name: '关闭待确认面板', exact: true }).click();
+          await pendingPanel(page).getByRole('button', { name: '关闭问答面板', exact: true }).click();
           await pendingPanel(page).waitFor({ state: 'detached' });
           await page.locator('[data-host-pill-popover="true"]').waitFor({ state: 'detached' });
           assert.equal(await pending.getAttribute('data-host-popover-open'), null, '关闭后退出打开态');

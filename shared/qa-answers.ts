@@ -1,0 +1,169 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * R122「问答面板」独立数据契约（零 Node/RN 副作用，服务端/客户端共用）。
+ *
+ * 与 `session-workbench-choices` 严格隔离：AI 回答只存独占键
+ * `session-workbench-qa-answers`，绝不进入 choices 活跃卡集合、R112 waiting 绑定或
+ * summarizePendingChoices；跨仓读取 choices 的模块无需感知本模块。
+ *
+ * 文档经现有 MetadataTransactionManager 按 agentId 串行原子读写：
+ *   { version:1, agentId, seq, order, items: Record<answerId, QaAnswerItem> }
+ * - seq：已分配过的最大 qa-N 序号（新文档 0；首条为 qa-1；移除/更新不回退、不复用 ID）；
+ * - order：按 updatedAt 倒序（同毫秒按序号倒序）的 answerId 展示顺序；
+ * - read/readAt：新建或正文更新重标未读；标已读写 readAt，标未读清空 readAt；
+ *   read 状态切换不修改 updatedAt，避免已读操作让列表跳动。
+ */
+
+export const QA_ANSWERS_METADATA_KEY = "session-workbench-qa-answers";
+export const QA_ANSWERS_TOOL = "publish_qa_answer";
+/** 语义化别名：仅用于调用方可读性，值与 QA_ANSWERS_TOOL 完全一致。 */
+export const PUBLISH_QA_ANSWER_TOOL = QA_ANSWERS_TOOL;
+export const QA_ANSWERS_RPC_NAME = "session-workbench.qa-answers.control";
+export const MAX_QA_ANSWERS = 30;
+export const MAX_QA_QUESTION_LENGTH = 200;
+export const MAX_QA_SUMMARY_LENGTH = 300;
+export const MAX_QA_ANSWER_LENGTH = 6000;
+export const MAX_QA_DETAIL_LENGTH = 4000;
+export const QA_ANSWERS_PROMPT_HEADING = "【问答面板工具规范】";
+
+const answerIdSchema = z.string().regex(/^qa-[1-9]\d{0,8}$/);
+const optionalBoundedText = (max: number) => z.string().trim().max(max).optional();
+
+/**
+ * Agent 工具 publish_qa_answer 入参：Zod 严格校验（未知字段整单拒绝）。
+ * question/answer 每次必填并 trim；summary/detail 可选，空串/纯空白由服务落盘时按未提供处理。
+ * answerId 可选：不传自动分配 qa-N；传入既有 ID 原位更新；传入不存在 ID 由服务明确报错。
+ */
+export const qaAnswerInputSchema = z.object({
+  answerId: z.string().trim().min(1).max(64).optional(),
+  question: z.string().trim().min(1).max(MAX_QA_QUESTION_LENGTH),
+  summary: optionalBoundedText(MAX_QA_SUMMARY_LENGTH),
+  answer: z.string().trim().min(1).max(MAX_QA_ANSWER_LENGTH),
+  detail: optionalBoundedText(MAX_QA_DETAIL_LENGTH),
+}).strict();
+export type QaAnswerInput = z.output<typeof qaAnswerInputSchema>;
+
+/** 持久化 AI 回答条目（严格 schema；read 与 readAt 必须一致）。 */
+export const qaAnswerItemSchema = z.object({
+  answerId: answerIdSchema,
+  question: z.string().trim().min(1).max(MAX_QA_QUESTION_LENGTH),
+  summary: z.string().trim().max(MAX_QA_SUMMARY_LENGTH).optional(),
+  answer: z.string().trim().min(1).max(MAX_QA_ANSWER_LENGTH),
+  detail: z.string().trim().max(MAX_QA_DETAIL_LENGTH).optional(),
+  read: z.boolean(),
+  readAt: z.number().int().nonnegative().nullable(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+}).strict().superRefine((value, ctx) => {
+  if (value.read) {
+    if (typeof value.readAt !== "number") {
+      ctx.addIssue({ code: "custom", path: ["readAt"], message: "read=true 时 readAt 必须是非负整数时间戳" });
+    }
+  } else if (value.readAt !== null) {
+    ctx.addIssue({ code: "custom", path: ["readAt"], message: "read=false 时 readAt 必须为 null" });
+  }
+});
+export type QaAnswerItem = z.output<typeof qaAnswerItemSchema>;
+
+export const qaAnswersDocSchema = z.object({
+  version: z.literal(1),
+  agentId: z.string().min(1).max(256),
+  seq: z.number().int().nonnegative(),
+  order: z.array(answerIdSchema).max(500),
+  items: z.record(z.string(), qaAnswerItemSchema),
+}).strict();
+export type QaAnswersDoc = z.output<typeof qaAnswersDocSchema>;
+
+export function newQaAnswersDoc(agentId: string): QaAnswersDoc {
+  return { version: 1, agentId, seq: 0, order: [], items: {} };
+}
+
+function numericSuffix(answerId: string): number {
+  return Number(/(\d+)$/.exec(answerId)?.[1] ?? 0);
+}
+
+/** 展示排序唯一口径：按最新更新倒序；同时间戳按 qa-N 数字序号倒序，保证新回答稳定在前。 */
+export function orderQaAnswers<T extends Record<string, QaAnswerItem>>(items: T): QaAnswerItem[] {
+  return Object.values(items).sort((a, b) =>
+    b.updatedAt - a.updatedAt
+    || numericSuffix(b.answerId) - numericSuffix(a.answerId)
+    || (a.answerId < b.answerId ? -1 : a.answerId > b.answerId ? 1 : 0));
+}
+export function orderedQaAnswerIds(items: Readonly<Record<string, QaAnswerItem>>): string[] {
+  return orderQaAnswers(items as Record<string, QaAnswerItem>).map(item => item.answerId);
+}
+
+export interface QaAnswersSummary {
+  totalAnswers: number;
+  unreadCount: number;
+}
+
+const QA_ZERO_SUMMARY: QaAnswersSummary = Object.freeze({ totalAnswers: 0, unreadCount: 0 });
+
+function parseQaDoc(raw: unknown, expectedAgentId?: string): QaAnswersDoc | null {
+  if (raw === undefined || raw === null) return null;
+  const parsed = qaAnswersDocSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
+  return parsed.data;
+}
+
+/**
+ * 独立响应式汇总：只读 QA_ANSWERS_METADATA_KEY 的原始值；缺失/损坏/错属 fail-closed 返回零。
+ * 与 summarizePendingChoices(raw, now, agentId) 完全独立，绝不相互推断。
+ */
+export function summarizeQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswersSummary {
+  const doc = parseQaDoc(raw, expectedAgentId);
+  if (!doc) return { ...QA_ZERO_SUMMARY };
+  const items = Object.values(doc.items);
+  let unreadCount = 0;
+  for (const item of items) if (!item.read) unreadCount += 1;
+  return { totalAnswers: items.length, unreadCount };
+}
+
+/** 客户端/测试只读列表：按 updatedAt 倒序；缺失/损坏/错属返回空数组。 */
+export function listQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswerItem[] {
+  const doc = parseQaDoc(raw, expectedAgentId);
+  if (!doc) return [];
+  return orderQaAnswers(doc.items);
+}
+
+/** 仅控制 RPC（标已读/标未读/全部已读/移除）；无 get/refresh 动作，客户端经 useAgent 实时读取 metadata。 */
+export const qaControlInputSchema = z.discriminatedUnion("action", [
+  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("mark_read"), answerId: z.string().trim().min(1).max(64) }).strict(),
+  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("mark_unread"), answerId: z.string().trim().min(1).max(64) }).strict(),
+  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("mark_all_read") }).strict(),
+  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("remove"), answerId: z.string().trim().min(1).max(64) }).strict(),
+]);
+export type QaControlInput = z.output<typeof qaControlInputSchema>;
+
+export const qaControlOutputSchema = z.object({
+  ok: z.literal(true),
+  unreadCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  item: qaAnswerItemSchema.nullable().optional(),
+}).strict();
+export type QaControlOutput = z.output<typeof qaControlOutputSchema>;
+
+export const qaAnswersRpc = defineRpc({
+  name: QA_ANSWERS_RPC_NAME,
+  input: qaControlInputSchema,
+  output: qaControlOutputSchema,
+});
+
+/**
+ * 系统提示词补充规范（仅 publish_qa_answer 实际附着时注入；精炼克制）。
+ * 原 choices 提示词仍由 shared/choices.ts buildChoicePrompt 独立维护，本规范不改变待确认卡片语义。
+ */
+export function buildQaAnswerPrompt(toolNames: readonly string[]): string | undefined {
+  if (!toolNames.includes(QA_ANSWERS_TOOL)) return undefined;
+  return [
+    QA_ANSWERS_PROMPT_HEADING,
+    `1. 当用户明确提问、请教原理/取舍/方案对比，或通过聊天批注发问时，除正常回复外，必须调用 \`${QA_ANSWERS_TOOL}\` 将「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」沉淀到「问答面板」供用户随时回看；回答只用小标题/短列表/少量加粗，避免宽表格与大段原始日志；可选 summary 给一句话核心结论、detail 放默认折叠的依据/细节（answer≤6000字）。`,
+    "2. 新问答不传 answerId（程序生成 qa-N）；补充完善同一问答时传既有 answerId 原位更新并重标未读；传入不存在的 answerId 会明确报错。",
+    "3. 严禁把常规派单汇报、子会话回调、执行确认等非问答内容塞入面板；严禁子会话调用（仅交互式顶层根会话可用，子会话请回报父会话/主控）。",
+    "4. 回答卡只用于沉淀问答，严禁代替待确认卡（`request_user_choices`）或用于绑定 waiting 需求。",
+  ].join("\n");
+}

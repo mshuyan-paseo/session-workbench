@@ -489,7 +489,7 @@ try {
 
           await check(`R81 ${tag}: 平时顺序 待确认→批注→需求→目标（运行中在末位），四胶囊从左到右排列且命中宿主规格`, async () => {
             assertVisibleOrder(`${tag} 平时`, normalDraft, [PENDING_ID, ANNOTATION_ID, REQUIREMENT_ID, GOAL_ID]);
-            assert.equal(normalDraft.pills[0].text, '待确认 · 1', `${tag}: 首枚待确认`);
+            assert.equal(normalDraft.pills[0].text, '问答 · 1待答', `${tag}: 首枚问答（有待答时高亮计数）`);
             assert.equal(normalDraft.pills[1].text, '批注 · 1', `${tag}: 第二枚批注（有真实草稿）`);
             assert.equal(normalDraft.pills[2].text, '需求 · 0/2', `${tag}: 第三枚需求`);
             assert.equal(normalDraft.pills[3].text, '运行中', `${tag}: 末位目标运行中`);
@@ -534,7 +534,7 @@ try {
 
           await check(`R81 ${tag}: 目标已暂停时顺序切换为 待确认→批注→目标→需求，目标位于批注之后需求之前且尺寸不变`, async () => {
             assertVisibleOrder(`${tag} 目标停下`, attentionDraft, [PENDING_ID, ANNOTATION_ID, GOAL_ATTENTION_ID, REQUIREMENT_ID]);
-            assert.equal(attentionDraft.pills[0].text, '待确认 · 1', `${tag}: 首枚待确认`);
+            assert.equal(attentionDraft.pills[0].text, '问答 · 1待答', `${tag}: 首枚问答（有待答时高亮计数）`);
             assert.equal(attentionDraft.pills[1].text, '批注 · 1', `${tag}: 第二枚批注`);
             assert.equal(attentionDraft.pills[2].text, '已暂停', `${tag}: 第三枚为不会自己继续的目标`);
             assert.equal(attentionDraft.pills[2].ariaLabel, '会话目标 · 已暂停', `${tag}: 目标停在停下位仍用同一短标题`);

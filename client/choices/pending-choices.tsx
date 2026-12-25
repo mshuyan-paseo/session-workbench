@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { ComposerPill, Icon, ScrollView, type PluginIconProps } from "@getpaseo/plugin/client/ui";
+import { ComposerPill, Icon, Markdown, ScrollView, type PluginIconProps } from "@getpaseo/plugin/client/ui";
 import {
   useAgent,
+  useRpc,
   type PluginClientContext,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
@@ -11,28 +12,46 @@ import {
   CHOICES_METADATA_KEY, choicesDocSchema, deriveChoiceCardView, summarizePendingChoices,
   type ChoiceCardView, type ChoicesDoc, type PendingChoicesSummary,
 } from "../../shared/choices.ts";
+import {
+  QA_ANSWERS_METADATA_KEY, listQaAnswers, qaAnswersRpc, summarizeQaAnswers,
+  type QaAnswerItem, type QaAnswersSummary, type QaControlInput,
+} from "../../shared/qa-answers.ts";
+import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface } from "./choice-card.tsx";
 import { pruneChoiceDrafts } from "./draft-store.ts";
 
 const TIMER_MAX_MS = 2_147_483_000;
-/** R74：弹层/底抽屉内待确认列表的可见高度上限；同一预算传给展开卡片，保证底部操作栏始终吸底可见。 */
+/** R74/R122：弹层/底抽屉内列表的可见高度上限；同一预算传给展开卡片，保证底部操作栏始终吸底可见。 */
 const DESKTOP_LIST_MAX_HEIGHT = 480;
 const MOBILE_LIST_MAX_HEIGHT = 560;
+const DESKTOP_PANEL_MAX_HEIGHT = 560;
+const MOBILE_PANEL_MAX_HEIGHT = 640;
+
+type QaActionRequest =
+  | { action: "mark_read"; answerId: string }
+  | { action: "mark_unread"; answerId: string }
+  | { action: "mark_all_read" }
+  | { action: "remove"; answerId: string };
 
 export interface PendingChoiceState {
   doc: ChoicesDoc | null;
   summary: PendingChoicesSummary;
   pendingViews: ChoiceCardView[];
+  /** R122：独立 QA 键的响应式汇总/列表；绝不混入上面的 choices 文档/待确认计数。 */
+  qaSummary: QaAnswersSummary;
+  qaItems: QaAnswerItem[];
 }
 
 /**
- * R50 待确认唯一响应式读取：经官方 useAgent 读取 agent.metadata[CHOICES_METADATA_KEY]，
- * 由共享 summarizePendingChoices(raw, now) 实时计算待确认数/最早到期，并在最早到期时刻
- * 定时重渲染让胶囊/弹层自动退场；同时清理已提交/撤回/过期/归档卡的本地内存草稿。
+ * R50/R122 统一响应式读取：经官方 useAgent 读取 agent.metadata，
+ * - choices 键：summarizePendingChoices(raw, now, agentId) 实时计算待确认数/最早到期，并在最早到期时刻定时重渲染；
+ *   同时清理已提交/撤回/过期/归档卡的本地内存草稿；
+ * - QA 键：summarizeQaAnswers(raw, agentId) 与 listQaAnswers(raw, agentId) 各自独立计算，更新广播即重渲染。
  */
 export function usePendingChoiceState(agentId: string, hostId: string): PendingChoiceState {
   const metadata = useAgent(agentId, agent => agent.metadata);
   const raw = metadata?.[CHOICES_METADATA_KEY];
+  const qaRaw = metadata?.[QA_ANSWERS_METADATA_KEY];
   const [, forceRender] = useReducer((count: number) => count + 1, 0);
   const now = Date.now();
   const parsed = choicesDocSchema.safeParse(raw);
@@ -41,6 +60,9 @@ export function usePendingChoiceState(agentId: string, hostId: string): PendingC
   const pendingViews = doc
     ? summary.cardIds.map(id => doc.cards[id]).filter((card): card is NonNullable<typeof card> => Boolean(card)).map(card => deriveChoiceCardView(card, now, false))
     : [];
+  const qaSummary = summarizeQaAnswers(qaRaw, agentId);
+  // metadata 引用变化时重新解析/排序；避免每次渲染产生新数组导致展开态 effect 抖动。
+  const qaItems = useMemo(() => listQaAnswers(qaRaw, agentId), [metadata, agentId]);
 
   useEffect(() => {
     if (!doc) return;
@@ -55,28 +77,40 @@ export function usePendingChoiceState(agentId: string, hostId: string): PendingC
     return () => clearTimeout(timer);
   }, [summary.earliestExpiresAt]);
 
-  return { doc, summary, pendingViews };
+  return { doc, summary, pendingViews, qaSummary, qaItems };
 }
 
 /**
- * 顶栏「待确认 · N」胶囊（addComposerPillItem）：
- * pendingCount === 0 彻底隐藏（返回 null）；>0 直接复用宿主 ComposerPill（与需求、目标胶囊写法一致），
- * 几何、字号、字重、边框、背景、悬停/按下/打开态、弹层锚定与无障碍全部交还宿主，不自绘胶囊外壳。
- * 唯一保留的橙色语义在图标：SDK 0.22.4 的 icon 接受组件（PluginIconProps: size/color），
- * 按宿主传入的 size 渲染 MessageSquareText，颜色取 theme.colors.statusWarning；组件引用按颜色 useMemo 稳定。
+ * 顶栏「问答」分层胶囊（addComposerPillItem，id 保持 choices-pending）：
+ * - 有待处理（原待确认）项：高亮提醒 statusWarning，文案「问答 · N待答[ · M新答]」；
+ * - 无待处理仅有未读 AI 回答：柔和提示 accent，「问答 · M新答」；
+ * - 两者皆 0 但有历史 AI 回答：安静常驻 foregroundMuted，「问答」；
+ * - 待处理与历史回答均为 0：返回 null 彻底隐藏。
+ * 仍直接复用宿主 ComposerPill，仅传 icon/label/onPress；图标组件按颜色 useMemo 稳定。
  */
 export function PendingChoicesPill({ agentId, openPopover, theme, host }: PluginComposerPillItemProps) {
   const hostId = host?.id ?? "web";
-  const { summary } = usePendingChoiceState(agentId, hostId);
-  const warning = theme.colors.statusWarning;
+  const { summary, qaSummary } = usePendingChoiceState(agentId, hostId);
+  const pendingCount = summary.count;
+  const unreadCount = qaSummary.unreadCount;
+  const totalAnswers = qaSummary.totalAnswers;
+  const iconColor = pendingCount > 0
+    ? theme.colors.statusWarning
+    : unreadCount > 0
+      ? theme.colors.accent
+      : theme.colors.foregroundMuted;
   const icon = useMemo(() => {
-    function PendingChoicesIcon({ size }: PluginIconProps) {
-      return <Icon name="MessageSquareText" size={size} color={warning} />;
+    function QaAnswersIcon({ size }: PluginIconProps) {
+      return <Icon name="MessageSquareText" size={size} color={iconColor} />;
     }
-    return PendingChoicesIcon;
-  }, [warning]);
-  if (summary.count === 0) return null;
-  const label = `待确认 · ${summary.count}`;
+    return QaAnswersIcon;
+  }, [iconColor]);
+  if (pendingCount === 0 && totalAnswers === 0) return null;
+  const label = pendingCount > 0
+    ? (unreadCount > 0 ? `问答 · ${pendingCount}待答 · ${unreadCount}新答` : `问答 · ${pendingCount}待答`)
+    : unreadCount > 0
+      ? `问答 · ${unreadCount}新答`
+      : "问答";
   return (
     <ComposerPill
       icon={icon}
@@ -86,136 +120,517 @@ export function PendingChoicesPill({ agentId, openPopover, theme, host }: Plugin
   );
 }
 
+/** 面板通用小按钮：兄弟节点 + 清晰可读前景色；移动端热区 ≥40。 */
+function PanelButton({ testID, label, accessibilityLabel, onPress, theme, compact, disabled = false, danger = false, expanded }: {
+  testID: string;
+  label: string;
+  accessibilityLabel?: string;
+  onPress: () => void;
+  theme: PluginComposerPillPopoverProps["theme"];
+  compact: boolean;
+  disabled?: boolean;
+  danger?: boolean;
+  expanded?: boolean;
+}) {
+  const c = theme.colors;
+  const sm = theme.fontSize?.sm ?? 12;
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={expanded !== undefined ? { expanded } : undefined}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        minHeight: compact ? 40 : 30,
+        paddingHorizontal: 10,
+        paddingVertical: compact ? 8 : 5,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: danger ? c.statusDanger : c.border,
+        backgroundColor: pressed && !disabled ? c.surface2 : "transparent",
+        justifyContent: "center",
+        alignItems: "center",
+        opacity: disabled ? 0.55 : 1,
+        flexShrink: 0,
+      })}
+    >
+      <Text style={{ color: danger ? c.statusDanger : c.foreground, fontSize: sm, lineHeight: sm + 4, fontWeight: "500" }}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+/** R122 AI 回答卡片：默认展开的正文/折叠的 detail 均完全交官方 <Markdown> 渲染，容器 minWidth:0 限宽断行。 */
+function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onToggle, onToggleDetail, onMark, onRemove }: {
+  item: QaAnswerItem;
+  expanded: boolean;
+  detailOpen: boolean;
+  busy: boolean;
+  theme: PluginComposerPillPopoverProps["theme"];
+  compact: boolean;
+  onToggle: () => void;
+  onToggleDetail: () => void;
+  onMark: () => void;
+  onRemove: () => void;
+}) {
+  const c = theme.colors;
+  const base = theme.fontSize?.base ?? 14;
+  const sm = theme.fontSize?.sm ?? 12;
+  const summary = typeof item.summary === "string" && item.summary.length > 0 ? item.summary : undefined;
+  const detail = typeof item.detail === "string" && item.detail.length > 0 ? item.detail : undefined;
+  return (
+    <View
+      testID={`qa-answer-card-${item.answerId}`}
+      style={{
+        minWidth: 0, maxWidth: "100%", width: "100%", boxSizing: "border-box",
+        padding: 10, gap: 8, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1,
+        overflow: "hidden",
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, minWidth: 0 }}>
+        <Pressable
+          testID={`qa-answer-toggle-${item.answerId}`}
+          accessibilityRole="button"
+          accessibilityLabel={`${expanded ? "折叠" : "展开"}回答：${item.question}`}
+          accessibilityState={{ expanded }}
+          onPress={onToggle}
+          style={({ pressed }) => ({
+            flex: 1, minWidth: 0, minHeight: compact ? 40 : 28,
+            paddingVertical: compact ? 4 : 2, paddingHorizontal: 2, borderRadius: 6,
+            backgroundColor: pressed ? c.surface2 : "transparent",
+          })}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0 }}>
+            {item.read ? null : (
+              <View testID={`qa-answer-unread-dot-${item.answerId}`} style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: c.accent, flexShrink: 0 }} />
+            )}
+            <Text style={{ flexShrink: 1, minWidth: 0, color: c.foreground, fontSize: base, lineHeight: base + 5, fontWeight: "600" }}>
+              {item.question}
+            </Text>
+            {item.read ? null : (
+              <View testID={`qa-answer-unread-badge-${item.answerId}`} style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface2, flexShrink: 0 }}>
+                <Text style={{ color: c.foreground, fontSize: Math.max(11, sm - 1), lineHeight: sm + 3, fontWeight: "600" }}>未读</Text>
+              </View>
+            )}
+          </View>
+          {summary ? (
+            <Text
+              testID={`qa-answer-summary-${item.answerId}`}
+              numberOfLines={expanded ? undefined : 2}
+              style={{ marginTop: 4, color: c.foreground, fontSize: sm, lineHeight: sm + 5, fontWeight: "500" }}
+            >
+              {summary}
+            </Text>
+          ) : null}
+        </Pressable>
+        <View style={{ paddingTop: compact ? 10 : 5, flexShrink: 0 }} pointerEvents="none">
+          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={16} color={c.foregroundMuted} />
+        </View>
+      </View>
+
+      {expanded ? (
+        <>
+          <View testID={`qa-answer-body-${item.answerId}`} style={{ minWidth: 0, maxWidth: "100%", width: "100%", alignSelf: "stretch", flexShrink: 1 }}>
+            <Markdown>{item.answer}</Markdown>
+          </View>
+          {detail ? (
+            <View style={{ gap: 6, minWidth: 0, maxWidth: "100%" }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <PanelButton
+                  testID={`qa-answer-detail-toggle-${item.answerId}`}
+                  label={detailOpen ? "收起依据/详情" : "展开依据/详情"}
+                  expanded={detailOpen}
+                  onPress={onToggleDetail}
+                  theme={theme}
+                  compact={compact}
+                />
+              </View>
+              {detailOpen ? (
+                <View testID={`qa-answer-detail-${item.answerId}`} style={{ minWidth: 0, maxWidth: "100%", width: "100%", alignSelf: "stretch", flexShrink: 1 }}>
+                  <Markdown>{detail}</Markdown>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0, flexShrink: 0 }}>
+            <PanelButton
+              testID={`qa-answer-mark-read-${item.answerId}`}
+              label={item.read ? "标未读" : "标已读"}
+              onPress={onMark}
+              disabled={busy}
+              theme={theme}
+              compact={compact}
+            />
+            <PanelButton
+              testID={`qa-answer-remove-${item.answerId}`}
+              label="移除"
+              onPress={onRemove}
+              disabled={busy}
+              danger
+              theme={theme}
+              compact={compact}
+            />
+          </View>
+        </>
+      ) : null}
+    </View>
+  );
+}
+
 /**
- * 待确认弹层/抽屉：单卡直展；≥2 张默认展开第 1 张、其余为紧凑标题条可点击切换；
- * 答完当前卡立即移出、计数减 1 并自动展开下一张，全部答完自动关闭（close）；提交失败 RPC 报错保留当前卡与草稿。
+ * R122 双分区「问答面板」（桌面 440px 弹层 / 移动底抽屉）：
+ * - 顶部栏「问答」+ 精简状态提示；未读 >0 时显示「全部已读」，始终有「关闭」；
+ * - 两类并存时紧凑分段「待我处理 (N)」「AI 回答 (M)」（未读圆点），默认先展待处理；
+ *   仅有一类时直接展示该区、省掉标签；「待我处理」100% 复用原 ChoiceCardSurface；
+ * - 「AI 回答」按 updatedAt 倒序，默认展开最新未读（无则最新），其余折叠；
+ * - 标已读/标未读/全部已读/移除经 QA 控制 RPC 持久化，失败脱敏提示不丢状态、不锁死；
+ * - 提交最后一张待处理卡：无任何 AI 回答沿用自动 close；有未读/历史回答则切到 AI 回答视图。
  */
 export function PendingChoicesPanel({ agentId, theme, layout, close, host }: PluginComposerPillPopoverProps) {
   const hostId = host?.id ?? "web";
-  const { summary, pendingViews } = usePendingChoiceState(agentId, hostId);
+  const { summary, pendingViews, qaSummary, qaItems } = usePendingChoiceState(agentId, hostId);
+  const qaRpc = useRpc(qaAnswersRpc);
   const compact = Boolean(layout?.compact);
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
-  const [expandedId, setExpandedId] = useState<string | null>(() => summary.cardIds[0] ?? null);
+  const pendingCount = summary.count;
+  const totalAnswers = qaSummary.totalAnswers;
+  const unreadCount = qaSummary.unreadCount;
+  const both = pendingCount > 0 && totalAnswers > 0;
   const pendingKey = summary.cardIds.join("|");
   const listMaxHeight = compact ? MOBILE_LIST_MAX_HEIGHT : DESKTOP_LIST_MAX_HEIGHT;
 
+  const [expandedId, setExpandedId] = useState<string | null>(() => summary.cardIds[0] ?? null);
+  const [activeTab, setActiveTab] = useState<"pending" | "answers">(() => (pendingCount > 0 ? "pending" : "answers"));
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
+    const first = qaItems.find(item => !item.read) ?? qaItems[0];
+    return new Set(first ? [first.answerId] : []);
+  });
+  const seenIdsRef = useRef<Set<string>>(new Set(qaItems.map(item => item.answerId)));
+  const [detailOpen, setDetailOpen] = useState<Record<string, boolean>>({});
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const operatingRef = useRef(false);
+  const hadPendingRef = useRef(pendingCount > 0);
+  const prevPendingRef = useRef(pendingCount);
+
+  // 原待处理卡展开态维护（与 R50/R74 一致）。
   useEffect(() => {
     if (summary.count > 0) {
       setExpandedId(prev => (prev !== null && summary.cardIds.includes(prev) ? prev : summary.cardIds[0] ?? null));
-    } else if (pendingKey === "") {
-      close();
     }
-  }, [pendingKey, summary.count, close]);
+  }, [pendingKey, summary.count]);
+
+  // 待处理清空/新增时切换分区：清空且仍有回答 → 自动切 AI 回答（最后一张提交场景）；新待办到达 → 回待处理。
+  useEffect(() => {
+    if (pendingCount > 0) {
+      hadPendingRef.current = true;
+      if (prevPendingRef.current === 0) setActiveTab("pending");
+    } else if (hadPendingRef.current) {
+      hadPendingRef.current = false;
+      if (totalAnswers > 0) setActiveTab("answers");
+    }
+    prevPendingRef.current = pendingCount;
+  }, [pendingCount, totalAnswers]);
+
+  // 两区皆空才自动关闭：仅有历史已读回答时绝不误关；有待处理时由 ChoiceCardSurface 提交/过期驱动计数。
+  useEffect(() => {
+    if (pendingCount === 0 && totalAnswers === 0) close();
+  }, [pendingCount, totalAnswers, close]);
+
+  // AI 回答条目集合变化（新增/移除）：清理已不存在 ID 的展开/详情态；新到的未读回答自动展开；若全部折叠后的唯一项被移除则展开最新未读/最新一条。
+  const qaIdsKey = qaItems.map(item => item.answerId).join("|");
+  useEffect(() => {
+    const ids = new Set(qaItems.map(item => item.answerId));
+    const fresh = qaItems.filter(item => !seenIdsRef.current.has(item.answerId));
+    seenIdsRef.current = ids;
+    setExpandedIds(prev => {
+      const next = new Set<string>();
+      for (const id of prev) if (ids.has(id)) next.add(id);
+      for (const item of fresh) if (!item.read) next.add(item.answerId);
+      if (next.size === 0 && qaItems.length > 0) {
+        const first = qaItems.find(item => !item.read) ?? qaItems[0];
+        if (first) next.add(first.answerId);
+      }
+      if (next.size === prev.size && [...next].every(id => prev.has(id))) return prev;
+      return next;
+    });
+    setDetailOpen(prev => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [id, value] of Object.entries(prev)) {
+        if (ids.has(id)) next[id] = value;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [qaIdsKey]);
+
+  const effectiveTab: "pending" | "answers" = both ? activeTab : pendingCount > 0 ? "pending" : "answers";
 
   function handleSubmitted(cardId: string) {
+    if (pendingCount === 0) return;
     const remaining = summary.cardIds.filter(id => id !== cardId);
     if (remaining.length === 0) {
-      close();
+      if (totalAnswers === 0) {
+        close();
+        return;
+      }
+      // 存在 AI 回答（未读新答优先，或历史已读可回看）：不强行关面板，自动切到 AI 回答视图。
+      setActiveTab("answers");
       return;
     }
     setExpandedId(remaining[0] ?? null);
   }
 
+  async function runQaAction(key: string, input: QaActionRequest) {
+    if (operatingRef.current) return;
+    operatingRef.current = true;
+    setBusyKey(key);
+    setError(null);
+    try {
+      await qaRpc({ agentId, ...input } as QaControlInput);
+    } catch (err) {
+      setError(formatDisplayError(err));
+    } finally {
+      operatingRef.current = false;
+      setBusyKey(null);
+    }
+  }
+
+  function toggleExpanded(answerId: string) {
+    setExpandedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(answerId)) next.delete(answerId);
+      else next.add(answerId);
+      return next;
+    });
+  }
+  function toggleDetail(answerId: string) {
+    setDetailOpen(prev => ({ ...prev, [answerId]: !prev[answerId] }));
+  }
+
+  const statusText = pendingCount > 0
+    ? (unreadCount > 0 ? `${pendingCount}待答 · ${unreadCount}新答` : `${pendingCount}待答`)
+    : unreadCount > 0
+      ? `${unreadCount}新答`
+      : totalAnswers > 0
+        ? `共 ${totalAnswers} 条`
+        : "";
+  const statusColor = pendingCount > 0 ? c.statusWarning : c.foregroundMuted;
+  const busy = busyKey !== null;
   const showAllExpanded = summary.count <= 1;
+
+  const headerButtonStyle = ({ pressed }: { pressed: boolean }) => ({
+    minHeight: compact ? 40 : 28,
+    paddingHorizontal: 10,
+    justifyContent: "center" as const,
+    alignItems: "center" as const,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: c.border,
+    backgroundColor: pressed ? c.surface2 : "transparent",
+    opacity: busy ? 0.55 : 1,
+    flexShrink: 0,
+  });
+
   return (
     <View
       testID="choices-pending-panel"
       style={{
         width: compact ? "100%" : 440,
         maxWidth: "100%",
-        maxHeight: compact ? 640 : 560,
+        maxHeight: compact ? MOBILE_PANEL_MAX_HEIGHT : DESKTOP_PANEL_MAX_HEIGHT,
         flexShrink: 1,
+        minWidth: 0,
         minHeight: 0,
         padding: 12,
         gap: 8,
         backgroundColor: c.surface0,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 }}>
-        <Text testID="choices-pending-title" style={{ color: c.statusWarning, fontSize: base, lineHeight: base + 6, fontWeight: "600" }}>
-          {`待确认 · ${summary.count}`}
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="关闭待确认面板"
-          onPress={close}
-          style={({ pressed }) => ({
-            minHeight: compact ? 40 : 28,
-            paddingHorizontal: 10,
-            justifyContent: "center",
-            alignItems: "center",
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: c.border,
-            backgroundColor: pressed ? c.surface2 : "transparent",
-          })}
-        >
-          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>关闭</Text>
-        </Pressable>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, flexShrink: 0, minWidth: 0 }}>
+        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <Text testID="choices-pending-title" style={{ color: c.foreground, fontSize: base, lineHeight: base + 6, fontWeight: "600", flexShrink: 0 }}>
+            问答
+          </Text>
+          {statusText ? (
+            <Text testID="qa-panel-status" style={{ color: statusColor, fontSize: sm, lineHeight: sm + 4, fontWeight: "500", flexShrink: 1 }}>
+              {statusText}
+            </Text>
+          ) : null}
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {unreadCount > 0 ? (
+            <Pressable
+              testID="qa-mark-all-read"
+              accessibilityRole="button"
+              accessibilityLabel="全部已读"
+              disabled={busy}
+              onPress={() => { void runQaAction("all", { action: "mark_all_read" }); }}
+              style={headerButtonStyle}
+            >
+              <Text style={{ color: c.foreground, fontSize: sm, lineHeight: sm + 4, fontWeight: "500" }}>全部已读</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            testID="qa-panel-close"
+            accessibilityRole="button"
+            accessibilityLabel="关闭问答面板"
+            onPress={close}
+            style={headerButtonStyle}
+          >
+            <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>关闭</Text>
+          </Pressable>
+        </View>
       </View>
-      {pendingViews.length > 0 ? (
+
+      {error ? (
+        <View
+          testID="qa-panel-error"
+          accessibilityRole="alert"
+          style={{ flexShrink: 0, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: c.statusDanger, backgroundColor: c.surface1 }}
+        >
+          <Text style={{ color: c.foreground, fontSize: sm, lineHeight: sm + 4 }}>{error}</Text>
+        </View>
+      ) : null}
+
+      {both ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0, minWidth: 0 }}>
+          <Pressable
+            testID="qa-tab-pending"
+            accessibilityRole="button"
+            accessibilityLabel={`待我处理 (${pendingCount})`}
+            accessibilityState={{ selected: effectiveTab === "pending" }}
+            onPress={() => setActiveTab("pending")}
+            style={({ pressed }) => ({
+              flex: 1, minWidth: 0, minHeight: compact ? 40 : 32, paddingHorizontal: 8, paddingVertical: 6,
+              flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6,
+              borderRadius: 8, borderWidth: 1,
+              borderColor: effectiveTab === "pending" ? c.border : "transparent",
+              backgroundColor: effectiveTab === "pending" ? c.surface2 : pressed ? c.surface1 : "transparent",
+            })}
+          >
+            <Text numberOfLines={1} style={{ color: effectiveTab === "pending" ? c.foreground : c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, fontWeight: effectiveTab === "pending" ? "600" : "400" }}>
+              {`待我处理 (${pendingCount})`}
+            </Text>
+          </Pressable>
+          <Pressable
+            testID="qa-tab-answers"
+            accessibilityRole="button"
+            accessibilityLabel={`AI 回答 (${totalAnswers})`}
+            accessibilityState={{ selected: effectiveTab === "answers" }}
+            onPress={() => setActiveTab("answers")}
+            style={({ pressed }) => ({
+              flex: 1, minWidth: 0, minHeight: compact ? 40 : 32, paddingHorizontal: 8, paddingVertical: 6,
+              flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6,
+              borderRadius: 8, borderWidth: 1,
+              borderColor: effectiveTab === "answers" ? c.border : "transparent",
+              backgroundColor: effectiveTab === "answers" ? c.surface2 : pressed ? c.surface1 : "transparent",
+            })}
+          >
+            {unreadCount > 0 ? (
+              <View testID="qa-tab-answers-dot" style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.accent, flexShrink: 0 }} />
+            ) : null}
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: effectiveTab === "answers" ? c.foreground : c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, fontWeight: effectiveTab === "answers" ? "600" : "400" }}>
+              {`AI 回答 (${totalAnswers})`}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {effectiveTab === "pending" ? (
+        pendingViews.length > 0 ? (
+          <ScrollView
+            testID="choices-pending-scroll"
+            style={{ flexShrink: 1, minHeight: 0, maxHeight: listMaxHeight }}
+            contentContainerStyle={{ gap: 8, paddingBottom: 4 }}
+            keyboardShouldPersistTaps="handled"
+          >
+            {pendingViews.map(view => {
+              if (showAllExpanded || view.cardId === expandedId) {
+                return (
+                  <ChoiceCardSurface
+                    key={view.cardId}
+                    agentId={agentId}
+                    hostId={hostId}
+                    view={view}
+                    interactive
+                    testID={`choice-pending-card-${view.cardId}`}
+                    theme={theme}
+                    layout={layout}
+                    maxHeight={listMaxHeight}
+                    onSubmitted={handleSubmitted}
+                  />
+                );
+              }
+              return (
+                <Pressable
+                  key={view.cardId}
+                  testID={`choice-pending-collapsed-${view.cardId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`展开待确认卡片：${view.title}`}
+                  onPress={() => setExpandedId(view.cardId)}
+                  style={({ pressed }) => ({
+                    minHeight: compact ? 44 : 36,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: compact ? 8 : 6,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                    backgroundColor: pressed ? c.surface2 : c.surface1,
+                  })}
+                >
+                  <Icon name="ChevronRight" size={14} color={c.foregroundMuted} />
+                  <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: base, lineHeight: base + 4, fontWeight: "500" }}>
+                    {view.title}
+                  </Text>
+                  <Text style={{ color: c.statusWarning, fontSize: sm, lineHeight: sm + 4, flexShrink: 0 }}>待确认</Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : (
+          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>当前没有待处理事项</Text>
+        )
+      ) : (
         <ScrollView
-          testID="choices-pending-scroll"
-          style={{ flexShrink: 1, minHeight: 0, maxHeight: listMaxHeight }}
+          testID="qa-answers-scroll"
+          style={{ flexShrink: 1, minHeight: 0, maxHeight: listMaxHeight, minWidth: 0 }}
           contentContainerStyle={{ gap: 8, paddingBottom: 4 }}
           keyboardShouldPersistTaps="handled"
         >
-          {pendingViews.map(view => {
-            if (showAllExpanded || view.cardId === expandedId) {
-              return (
-                <ChoiceCardSurface
-                  key={view.cardId}
-                  agentId={agentId}
-                  hostId={hostId}
-                  view={view}
-                  interactive
-                  testID={`choice-pending-card-${view.cardId}`}
-                  theme={theme}
-                  layout={layout}
-                  maxHeight={listMaxHeight}
-                  onSubmitted={handleSubmitted}
-                />
-              );
-            }
-            return (
-              <Pressable
-                key={view.cardId}
-                testID={`choice-pending-collapsed-${view.cardId}`}
-                accessibilityRole="button"
-                accessibilityLabel={`展开待确认卡片：${view.title}`}
-                onPress={() => setExpandedId(view.cardId)}
-                style={({ pressed }) => ({
-                  minHeight: compact ? 44 : 36,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: compact ? 8 : 6,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: c.border,
-                  backgroundColor: pressed ? c.surface2 : c.surface1,
-                })}
-              >
-                <Icon name="ChevronRight" size={14} color={c.foregroundMuted} />
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: base, lineHeight: base + 4, fontWeight: "500" }}>
-                  {view.title}
-                </Text>
-                <Text style={{ color: c.statusWarning, fontSize: sm, lineHeight: sm + 4, flexShrink: 0 }}>待确认</Text>
-              </Pressable>
-            );
-          })}
+          {qaItems.length === 0 ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>暂无 AI 回答</Text>
+          ) : qaItems.map(item => (
+            <QaAnswerCard
+              key={item.answerId}
+              item={item}
+              expanded={expandedIds.has(item.answerId)}
+              detailOpen={detailOpen[item.answerId] === true}
+              busy={busy}
+              theme={theme}
+              compact={compact}
+              onToggle={() => toggleExpanded(item.answerId)}
+              onToggleDetail={() => toggleDetail(item.answerId)}
+              onMark={() => { void runQaAction(`${item.read ? "unread" : "read"}:${item.answerId}`, { action: item.read ? "mark_unread" : "mark_read", answerId: item.answerId }); }}
+              onRemove={() => { void runQaAction(`remove:${item.answerId}`, { action: "remove", answerId: item.answerId }); }}
+            />
+          ))}
         </ScrollView>
-      ) : (
-        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>当前没有待确认事项</Text>
       )}
     </View>
   );
 }
 
-/** 注册顶栏待确认胶囊（返回解除函数，由统一入口 cleanup 释放）。 */
+/** 注册顶栏「问答」胶囊（保持 choices-pending 注册位，排在批注前第一位；返回解除函数）。 */
 export function registerChoicePill(client: PluginClientContext): () => void {
-  return client.addComposerPillItem({ id: "choices-pending", title: "待确认", Component: PendingChoicesPill });
+  return client.addComposerPillItem({ id: "choices-pending", title: "问答", Component: PendingChoicesPill });
 }

@@ -2,6 +2,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
 import { requirementRpc } from "./shared/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
+import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { sanitizeText } from "./shared/sanitize.ts";
@@ -11,6 +12,7 @@ import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
+import { createQaHandlers } from "./server/qa/index.ts";
 import {
   createLocalGoalWake,
   createRetryScheduler,
@@ -77,6 +79,8 @@ export default function contribute(server: PluginServerContext, options: Session
       void goal.onChoicesChanged(agentId).catch(error => log(`确认卡片变更后目标重评估失败（非致命）：${sanitizeText(error)}`));
     },
   });
+  // R122：问答回答独立 metadata 键 + 同一串行事务管理器，与 choices/R112 守卫严格隔离。
+  const qaAnswers = createQaHandlers({ tx });
   const annotations = createAnnotationsHandlers();
   let bound = false;
   let disposed = false;
@@ -120,15 +124,17 @@ export default function contribute(server: PluginServerContext, options: Session
   };
 
   const unhooks = [
-    // 合并 open.before：需求工具 → 多选卡片工具 → 目标规则/工具（同一请求链式叠加）。
+    // 合并 open.before：需求工具 → 多选卡片工具 → 问答面板工具 → 目标规则/工具（同一请求链式叠加）。
     server.addHook("agent.open.before", async ({ request }, context) => {
       bind(context.paseo);
       const withRequirements = await requirements.openBefore({ request });
       const afterRequirements = { ...request, ...(withRequirements ?? {}) } as typeof request;
       const withChoices = await choices.openBefore({ request: afterRequirements });
-      const base = { ...afterRequirements, ...(withChoices ?? {}) } as typeof request;
+      const afterChoices = { ...afterRequirements, ...(withChoices ?? {}) } as typeof request;
+      const withQaAnswers = await qaAnswers.openBefore({ request: afterChoices });
+      const base = { ...afterChoices, ...(withQaAnswers ?? {}) } as typeof request;
       const withGoal = goal.onOpenBefore(base);
-      return withGoal ?? withChoices ?? withRequirements;
+      return withGoal ?? withQaAnswers ?? withChoices ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
@@ -165,6 +171,10 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(choicesRpc, async (input, context) => {
     bind(context.paseo);
     return choices.control(input, context);
+  });
+  server.handle(qaAnswersRpc, async (input, context) => {
+    bind(context.paseo);
+    return qaAnswers.control(input, context);
   });
   server.handle(goalControlRpc, async (input, context) => {
     bind(context.paseo);
@@ -212,6 +222,7 @@ export default function contribute(server: PluginServerContext, options: Session
     for (const unhook of unhooks) unhook();
     await requirements.dispose();
     await choices.dispose();
+    await qaAnswers.dispose();
     annotations.dispose();
     await goal.dispose();
     await tx.dispose();
