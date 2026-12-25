@@ -292,50 +292,18 @@ export const qaAnswersRpc = defineRpc({
  * 系统提示词补充规范（仅 publish_qa_answer 实际附着时注入；精炼克制）。
  * 原 choices 提示词仍由 shared/choices.ts buildChoicePrompt 独立维护，本规范不改变待确认卡片语义。
  *
- * R128：按刷屏风险动态分流（纯问答答完即停不发卡；目标模式/在跑子会话/后台任务/开放需求必发卡）。
- * `scrollRisk` 为服务端实时只读事实的可选投影：未提供（undefined/null）时不输出当前态行、仍输出完整分流规则；
- * 传入对象时在规范末尾追加一行当前态提示。本函数保持纯函数，零 Node/RN 副作用。
+ * R128 r2：无冻结实时自检分流。真实 Paseo 0.22.4 的 agent.open.before 只在开会话/重载时运行一次，
+ * 不会每回合重跑，也拿不到原生子代理/未订阅子会话等宿主事实；因此规范绝不写入任何会话快照结论，
+ * 只给模型每回合对照自身真实上下文（目标标记、开放需求、本回合子会话/原生子代理/后台任务、答完后是否继续执行）
+ * 自行判断的确定性分流规则：答完即停且无刷屏风险不要调用；存在任何刷屏风险必须调用。
  */
-export interface QaScrollRiskState {
-  /** 是否存在活跃且未暂停/未停止的目标模式 */
-  goalActive?: boolean;
-  /** 当前未关闭的开放需求数量 */
-  openRequirementsCount?: number;
-  /** 是否有在跑/等待中的子会话或后台工作 */
-  hasActiveChildren?: boolean;
-}
-
-/** R128 刷屏风险确定性判定：任一事实成立即需要提示同步发卡（纯函数，零副作用）。 */
-export function hasQaScrollRisk(state?: QaScrollRiskState | null): boolean {
-  if (!state) return false;
-  return state.goalActive === true
-    || (typeof state.openRequirementsCount === "number" && state.openRequirementsCount > 0)
-    || state.hasActiveChildren === true;
-}
-
-/** 实时当前态提示行：列明真实命中的中文原因；无任何原因时为纯问答请勿调用提示。 */
-function buildQaScrollRiskNotice(state: QaScrollRiskState): string {
-  if (!hasQaScrollRisk(state)) {
-    return `当前会话状态：暂无活跃目标模式、运行中子会话或开放需求；若本轮回答完即停下等待用户、不会继续刷屏，请勿调用 ${QA_ANSWERS_TOOL}（若本回合或随后新开目标/派子会话/继续执行再调用）。`;
-  }
-  const reasons: string[] = [];
-  if (state.goalActive === true) reasons.push("活跃目标模式");
-  if (state.hasActiveChildren === true) reasons.push("运行中子会话或后台任务");
-  if (typeof state.openRequirementsCount === "number" && state.openRequirementsCount > 0) {
-    reasons.push(`${state.openRequirementsCount} 条开放需求`);
-  }
-  return `当前会话状态：存在持续执行或刷屏风险（${reasons.join(" / ")}），回答用户提问后请同步调用 ${QA_ANSWERS_TOOL}，避免答案被后续消息刷掉。`;
-}
-
-export function buildQaAnswerPrompt(toolNames: readonly string[], scrollRisk?: QaScrollRiskState | null): string | undefined {
+export function buildQaAnswerPrompt(toolNames: readonly string[]): string | undefined {
   if (!toolNames.includes(QA_ANSWERS_TOOL)) return undefined;
-  const lines = [
+  return [
     QA_ANSWERS_PROMPT_HEADING,
-    `1. 按刷屏风险分流是否发问答面板：当本会话处于活跃目标模式、有在跑/等待中的子会话或后台任务、有未关闭的开放需求，或回答完本条后还会继续执行多步操作/输出后续消息（可能把回答刷上去）时，面对用户明确提问、请教原理/取舍/方案对比或通过聊天批注发问，除正常回复外必须调用 \`${QA_ANSWERS_TOOL}\`，将「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」发布到「问答面板」；若为普通一问一答/咨询会话（无活跃目标、无在跑子会话/后台任务、无开放需求），且回答完这条就会停下来等用户、聊天不会继续把答案刷掉，不要调用 \`${QA_ANSWERS_TOOL}\`（避免徒增一次点「标已读」的负担）；若中途新开目标模式、派出子会话或继续多步执行，则按上条同步发卡。用户标已读后该回答会从面板移除，请确保回答自包含、简洁准确；回答只用小标题/短列表/少量加粗，避免宽表格与大段原始日志；可选 summary 给一句话核心结论、detail 放默认折叠的依据/细节（answer≤6000字）。`,
+    `1. 每回合按真实上下文自检分流：用户明确提问、请教原理/取舍/方案对比或通过聊天批注发问时，若答完即停、无刷屏风险——无生效目标模式（对照 <session-goal>）、无在跑/等待子会话/原生子代理/后台任务、无将自动推进的开放需求（对照 <session-requirements-open>），答完就停在聊天底部不再继续输出——只在聊天正文直接回答，不要调用 \`${QA_ANSWERS_TOOL}\`。只要处于目标模式（含运行中或等待自动重试）、有在跑子会话/原生子代理/后台任务或即将有回调推送、有未关闭开放需求，或答完后还要继续调用工具/输出后续消息把答案顶走，除正常回复外必须调用 \`${QA_ANSWERS_TOOL}\`，将「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」发布到「问答面板」；用户标已读后该回答会从面板移除，回答自包含、简洁准确；只用小标题/短列表/少量加粗，避免宽表格与大段原始日志；可选 summary 给一句话核心结论、detail 放默认折叠的依据/细节（answer≤6000字）。`,
     "2. 新问答不传 answerId（程序生成 qa-N）；补充完善同一问答时传既有 answerId 原位更新并重标未读；传入不存在的 answerId 会明确报错。",
     "3. 严禁把常规派单汇报、子会话回调、执行确认等非问答内容塞入面板；严禁子会话调用（仅交互式顶层根会话可用，子会话请回报父会话/主控）。",
     "4. 回答卡只用于沉淀问答，严禁代替待确认卡（`request_user_choices`）或用于绑定 waiting 需求。",
-  ];
-  if (scrollRisk !== undefined && scrollRisk !== null) lines.push(buildQaScrollRiskNotice(scrollRisk));
-  return lines.join("\n");
+  ].join("\n");
 }

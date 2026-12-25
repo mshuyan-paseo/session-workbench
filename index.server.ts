@@ -14,7 +14,7 @@ import { createAskWithoutCardGuard } from "./server/ask-without-card-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
-import { createQaHandlers, qaScrollRiskFromSnapshot } from "./server/qa/index.ts";
+import { createQaHandlers } from "./server/qa/index.ts";
 import {
   createLocalGoalWake,
   createRetryScheduler,
@@ -101,19 +101,7 @@ export default function contribute(server: PluginServerContext, options: Session
     },
   });
   // R122：问答回答独立 metadata 键 + 同一串行事务管理器，与 choices/R112 守卫严格隔离。
-  // R128：注入只读实时刷屏风险派生——仅单会话轻量读（宿主提供 agents.get 时优先使用；
-  // 官方 Paseo 0.22.4 无 agents.get，则用 ref(agentId).refresh() 单会话权威新鲜快照，绝不走全量 list），
-  // 解析同一 metadata 中的目标/需求文档并投影 waitingOn/localWaitingOn/backgroundWork；全程零写盘、零发送。
-  const qaAnswers = createQaHandlers({
-    tx,
-    resolveScrollRisk: async (request, paseo) => {
-      const agents = paseo.agents as typeof paseo.agents & { get?: (agentId: string) => Promise<unknown> | unknown };
-      const snapshot = typeof agents.get === "function"
-        ? await agents.get(request.agentId)
-        : await paseo.agents.ref(request.agentId).refresh();
-      return qaScrollRiskFromSnapshot(request.agentId, snapshot);
-    },
-  });
+  const qaAnswers = createQaHandlers({ tx });
   const annotations = createAnnotationsHandlers();
   let bound = false;
   let disposed = false;
@@ -157,14 +145,14 @@ export default function contribute(server: PluginServerContext, options: Session
   };
 
   const unhooks = [
-    // 合并 open.before：需求工具 → 多选卡片工具 → 问答面板工具（R128 实时刷屏风险只读上下文）→ 目标规则/工具（同一请求链式叠加）。
+    // 合并 open.before：需求工具 → 多选卡片工具 → 问答面板工具 → 目标规则/工具（同一请求链式叠加）。
     server.addHook("agent.open.before", async ({ request }, context) => {
       bind(context.paseo);
       const withRequirements = await requirements.openBefore({ request });
       const afterRequirements = { ...request, ...(withRequirements ?? {}) } as typeof request;
       const withChoices = await choices.openBefore({ request: afterRequirements });
       const afterChoices = { ...afterRequirements, ...(withChoices ?? {}) } as typeof request;
-      const withQaAnswers = await qaAnswers.openBefore({ request: afterChoices }, context);
+      const withQaAnswers = await qaAnswers.openBefore({ request: afterChoices });
       const base = { ...afterChoices, ...(withQaAnswers ?? {}) } as typeof request;
       const withGoal = goal.onOpenBefore(base);
       return withGoal ?? withQaAnswers ?? withChoices ?? withRequirements;
