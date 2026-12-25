@@ -1,4 +1,4 @@
-import { QA_ANSWERS_METADATA_KEY, qaAnswersDocSchema, type QaAnswersDoc } from "../../shared/qa-answers.ts";
+import { QA_ANSWERS_METADATA_KEY, parseQaAnswersDocStrict, qaAnswersDocSchema, type QaAnswersDoc } from "../../shared/qa-answers.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 
 /**
@@ -42,11 +42,13 @@ export class QaAnswerStore {
       ? snapshot.agent.metadata[QA_ANSWERS_METADATA_KEY]
       : undefined;
     if (raw === undefined || raw === null) return null;
-    const parsed = qaAnswersDocSchema.safeParse(raw);
-    if (!parsed.success || parsed.data.agentId !== agentId) {
+    // R122 r3 / R-01：与客户端 summary/list 共用唯一严格解析入口（含 Zod 前原始自有键扫描）；
+    // 含自有 "__proto__" 等非法键与既有损坏/错属文档同一出口抛错，绝不静默清洗或写回。
+    const parsed = parseQaAnswersDocStrict(raw, agentId);
+    if (!parsed) {
       throw new Error(`会话 ${agentId} 的问答回答 metadata 损坏或归属不符，已保留原数据`);
     }
-    return parsed.data;
+    return parsed;
   }
 
   async writeDocLocked(agentId: string, doc: QaAnswersDoc): Promise<void> {

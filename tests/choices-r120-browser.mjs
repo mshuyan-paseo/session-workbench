@@ -56,7 +56,8 @@ async function check(name, fn) {
   }
 }
 
-const pill = page => page.getByRole('button', { name: /^待确认 · \d+$/ });
+// R122 起「待确认」胶囊升级为「问答」分层胶囊：仅待处理时 label 为「问答 · N待答」；R120 全部行为断言不变。
+const pill = page => page.getByRole('button', { name: /^问答 · \d+待答$/ });
 const panel = page => page.locator('[data-testid="choices-pending-panel"]');
 const pendingCard = (page, id) => panel(page).locator(`[data-testid="choice-pending-card-${id}"]`);
 const collapsed = (page, id) => panel(page).locator(`[data-testid="choice-pending-collapsed-${id}"]`);
@@ -124,7 +125,7 @@ async function seed(page, defs) {
 }
 async function closePanel(page) {
   if (await panel(page).count()) {
-    await panel(page).getByRole('button', { name: '关闭待确认面板', exact: true }).click();
+await panel(page).getByRole('button', { name: '关闭问答面板', exact: true }).click();
     await panel(page).waitFor({ state: 'detached' });
   }
 }

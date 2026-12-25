@@ -76,7 +76,7 @@ export const qaAnswerItemSchema = z.object({
 });
 export type QaAnswerItem = z.output<typeof qaAnswerItemSchema>;
 
-export const qaAnswersDocSchema = z.object({
+const qaAnswersDocBaseSchema = z.object({
   version: z.literal(1),
   agentId: qaAgentIdSchema,
   seq: z.number().int().nonnegative(),
@@ -114,6 +114,17 @@ export const qaAnswersDocSchema = z.object({
     ctx.addIssue({ code: "custom", path: ["order"], message: "order 长度必须等于 items 自有键数量" });
   }
 });
+/**
+ * R122 r3 / R-01：对外仍是同一个 `qaAnswersDocSchema`，但在 Zod 对象解析之前先扫描原始 items
+ * 自有键（含 JSON.parse 得到的自有 "__proto__"）。z.record 会剥离该键，必须预先拒绝，绝不静默清洗。
+ */
+export const qaAnswersDocSchema = z.preprocess((raw, ctx) => {
+  if (!qaRawItemsHaveOnlyValidKeys(raw)) {
+    ctx.addIssue({ code: "custom", path: ["items"], message: "items 含非法自有键（仅允许 qa-N）" });
+    return z.NEVER;
+  }
+  return raw;
+}, qaAnswersDocBaseSchema);
 export type QaAnswersDoc = z.output<typeof qaAnswersDocSchema>;
 
 export function newQaAnswersDoc(agentId: string): QaAnswersDoc {
@@ -146,8 +157,40 @@ export interface QaAnswersSummary {
 
 const QA_ZERO_SUMMARY: QaAnswersSummary = Object.freeze({ totalAnswers: 0, unreadCount: 0 });
 
-function parseQaDoc(raw: unknown, expectedAgentId?: string): QaAnswersDoc | null {
+/**
+ * R122 r3 / R-01：Zod 解析前的原始 items 自有键扫描。
+ * `z.record` 解析含自有 `"__proto__"` 的原始对象时可能把它当原型赋值剥离，导致 `superRefine`
+ * 看不到非法键而静默清洗成功。用 `Reflect.ownKeys` 检查解析前的原始对象（JSON.parse 可保留
+ * 自有 `"__proto__"`）：任一自有键不是字符串或不匹配 `qaAnswerIdSchema` 即判原始文档损坏。
+ * 非对象/缺 items 等结构问题交回 `qaAnswersDocSchema` 统一判错。
+ */
+export function qaRawItemsHaveOnlyValidKeys(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return true;
+  let items: unknown;
+  try {
+    items = (raw as Record<string, unknown>).items;
+  } catch {
+    return false;
+  }
+  if (items === undefined || items === null || typeof items !== "object") return true;
+  if (Array.isArray(items)) return false;
+  try {
+    for (const key of Reflect.ownKeys(items)) {
+      if (typeof key !== "string" || !qaAnswerIdSchema.safeParse(key).success) return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 唯一权威原始文档解析入口：先做原始自有键 fail-closed 扫描，再交 Zod 完整不变量校验与归属核验。
+ * 客户端 summary/list 与服务端 readDocLocked 共用本函数，损坏/非法键/错属同一出口返回 null。
+ */
+export function parseQaAnswersDocStrict(raw: unknown, expectedAgentId?: string): QaAnswersDoc | null {
   if (raw === undefined || raw === null) return null;
+  if (!qaRawItemsHaveOnlyValidKeys(raw)) return null;
   const parsed = qaAnswersDocSchema.safeParse(raw);
   if (!parsed.success) return null;
   if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
@@ -159,7 +202,7 @@ function parseQaDoc(raw: unknown, expectedAgentId?: string): QaAnswersDoc | null
  * 与 summarizePendingChoices(raw, now, agentId) 完全独立，绝不相互推断。
  */
 export function summarizeQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswersSummary {
-  const doc = parseQaDoc(raw, expectedAgentId);
+  const doc = parseQaAnswersDocStrict(raw, expectedAgentId);
   if (!doc) return { ...QA_ZERO_SUMMARY };
   const items: QaAnswerItem[] = [];
   for (const key of Object.keys(doc.items)) {
@@ -172,7 +215,7 @@ export function summarizeQaAnswers(raw: unknown, expectedAgentId?: string): QaAn
 
 /** 客户端/测试只读列表：按 updatedAt 倒序；缺失/损坏/错属返回空数组。 */
 export function listQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswerItem[] {
-  const doc = parseQaDoc(raw, expectedAgentId);
+  const doc = parseQaAnswersDocStrict(raw, expectedAgentId);
   if (!doc) return [];
   return orderQaAnswers(doc.items);
 }
