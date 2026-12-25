@@ -7,6 +7,7 @@ import { actionSubmitsSelections, choicesRpc, SELECT_ALL_THRESHOLD, type ChoiceC
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { deriveRenderView, useChoicesDoc } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
+import { descriptionNeedsExpand } from "./description-overflow.ts";
 
 /** transformer 产出的插件条目数据（提交态由 useAgent 响应式读取，不烘焙于此）。 */
 export interface ChoiceTimelineData {
@@ -132,6 +133,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   // R74：两层自包含展开态——卡片背景默认折叠、每个选项/快捷推荐详情独立折叠。
   const [backgroundExpanded, setBackgroundExpanded] = useState(false);
   const [expandedItemDetails, setExpandedItemDetails] = useState<Record<string, boolean>>({});
+  // R120：无 item.detail 但说明小字超单行/含换行时的独立展开态与真实排版宽度测量（按选项 id 隔离）。
+  const [expandedItemDescriptions, setExpandedItemDescriptions] = useState<Record<string, boolean>>({});
+  const [descriptionWidths, setDescriptionWidths] = useState<Record<string, number>>({});
+  const cardScopeRef = useRef(view.cardId);
   const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [hoveredBtnId, setHoveredBtnId] = useState<string | null>(null);
@@ -159,6 +164,8 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const hasBackgroundDetail = typeof view.detail === "string" && view.detail.trim().length > 0;
   const isItemDetailOpen = (id: string) => expandedItemDetails[id] === true;
   const toggleItemDetail = (id: string) => setExpandedItemDetails(prev => ({ ...prev, [id]: !prev[id] }));
+  const isItemDescriptionOpen = (id: string) => expandedItemDescriptions[id] === true;
+  const toggleItemDescription = (id: string) => setExpandedItemDescriptions(prev => ({ ...prev, [id]: !prev[id] }));
 
   const patchDraft = (updater: (current: ChoiceDraft) => ChoiceDraft) => setChoiceDraft(draftKey, updater(draft));
 
@@ -186,6 +193,46 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         accessibilityLabel={label}
         accessibilityState={{ expanded: open }}
         onPress={() => toggleItemDetail(id)}
+        onHoverIn={() => setHoveredBtnId(focusKey)}
+        onHoverOut={() => setHoveredBtnId(cur => (cur === focusKey ? null : cur))}
+        onFocus={() => setFocusedBtnId(focusKey)}
+        onBlur={() => setFocusedBtnId(cur => (cur === focusKey ? null : cur))}
+        style={({ pressed }) => ({
+          flexShrink: 0,
+          minHeight: compact ? 40 : 24,
+          minWidth: compact ? 52 : 48,
+          paddingHorizontal: compact ? 8 : 6,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: isFocused ? c.accent : "transparent",
+          backgroundColor: open || isHovered || pressed ? c.surface2 : "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+        })}
+      >
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "500" }}>{label}</Text>
+      </Pressable>
+    );
+  };
+
+  /**
+   * R120：仅当无 item.detail 且 description 需要展开（含换行或超单行）时的独立说明触发器。
+   * 与 detailToggle 同构：绝不嵌在选项/填入 Pressable 内，只切换展开态，不触碰草稿或选中态。
+   */
+  const descriptionToggle = (id: string, scopeKey: string, testID: string) => {
+    const open = isItemDescriptionOpen(id);
+    const label = open ? "收起 ▾" : "展开 ▸";
+    const focusKey = `__description_${scopeKey}_${id}__`;
+    const isHovered = !compact && (hoveredBtnId === focusKey);
+    const isFocused = focusedBtnId === focusKey;
+    return (
+      <Pressable
+        key={`${scopeKey}-${id}`}
+        testID={testID}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ expanded: open }}
+        onPress={() => toggleItemDescription(id)}
         onHoverIn={() => setHoveredBtnId(focusKey)}
         onHoverOut={() => setHoveredBtnId(cur => (cur === focusKey ? null : cur))}
         onFocus={() => setFocusedBtnId(focusKey)}
@@ -269,6 +316,18 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     if (rawStoredDraft && rawStoredDraft.signature !== signature) clearChoiceDraft(draftKey);
   }, [rawStoredDraft, signature, draftKey]);
 
+  // R120：切到另一张卡（同一实例更换 cardId）时重置全部展开态与测量缓存，避免同名选项跨卡串扰；
+  // 面板关闭重开/多卡切换通常直接卸载重挂，本 effect 兜底复用实例的场景。同卡内容刷新不重置。
+  useEffect(() => {
+    if (cardScopeRef.current === view.cardId) return;
+    cardScopeRef.current = view.cardId;
+    setExpanded(false);
+    setBackgroundExpanded(false);
+    setExpandedItemDetails({});
+    setExpandedItemDescriptions({});
+    setDescriptionWidths({});
+  }, [view.cardId]);
+
   // 基于真实测量内容高度与滚动位置判定是否滚动及下沿提示（不按条数估算）。
   const baseMaxHeight = compact ? MOBILE_LIST_MAX_HEIGHT : DESKTOP_LIST_MAX_HEIGHT;
   const overflowGrace = compact ? MOBILE_OVERFLOW_GRACE : DESKTOP_OVERFLOW_GRACE;
@@ -341,6 +400,12 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     setWrappedIds(prev => (Boolean(prev[id]) === isWrapped ? prev : { ...prev, [id]: isWrapped }));
   }
 
+  /** R120：记录说明 Text 的真实可用排版宽度（onLayout 上报）；非正/非法值忽略并继续用确定性兜底。 */
+  function markDescriptionWidth(id: string, width: number) {
+    if (!(width > 0)) return;
+    setDescriptionWidths(prev => (typeof prev[id] === "number" && Math.abs(prev[id]! - width) < 0.5 ? prev : { ...prev, [id]: width }));
+  }
+
   function scrollDownOnePage() {
     const step = Math.max(1, effectiveViewport);
     const maxY = Math.max(0, contentHeight - effectiveViewport);
@@ -351,6 +416,12 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const row = (item: ChoiceItem) => {
     const { id, label, description } = item;
     const hasItemDetail = typeof item.detail === "string" && item.detail.trim().length > 0;
+    // R120：有 detail 沿用原详情开关（展开时一并解除说明单行）；无 detail 的说明仅在含换行或真实/兜底宽度确认超单行时
+    // 才提供独立「展开 ▸/收起 ▾」入口，短说明不出现多余按钮。
+    const hasDescription = typeof description === "string" && description.length > 0;
+    const needsDescriptionToggle = hasDescription && !hasItemDetail
+      && descriptionNeedsExpand(description, { compact, fontSize: sm, measuredWidth: descriptionWidths[id] });
+    const descriptionExpanded = hasItemDetail ? isItemDetailOpen(id) : (needsDescriptionToggle && isItemDescriptionOpen(id));
     const checked = selected.has(id);
     const isMultiLine = Boolean(description) || Boolean(wrappedIds[id]);
     const isHovered = !compact && interactiveNow && !busy && hoveredRowId === id;
@@ -438,10 +509,21 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                 </Text>
                 {item.recommended === true ? recommendedBadge(id) : null}
               </View>
-              {description ? <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{description}</Text> : null}
+              {hasDescription ? (
+                <Text
+                  testID={`choice-description-${id}`}
+                  numberOfLines={descriptionExpanded ? undefined : 1}
+                  onLayout={e => markDescriptionWidth(id, e.nativeEvent.layout.width)}
+                  style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}
+                >
+                  {description}
+                </Text>
+              ) : null}
             </View>
           </Pressable>
-          {hasItemDetail ? detailToggle(id, "row", `choice-detail-toggle-${id}`) : null}
+          {hasItemDetail
+            ? detailToggle(id, "row", `choice-detail-toggle-${id}`)
+            : (needsDescriptionToggle ? descriptionToggle(id, "row", `choice-description-toggle-${id}`) : null)}
         </View>
         {hasItemDetail ? itemDetailBlock(id, item.detail) : null}
       </View>
@@ -527,6 +609,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           const active = textValue === item.label;
           const disabled = !interactiveNow || busy;
           const hasItemDetail = typeof item.detail === "string" && item.detail.trim().length > 0;
+          const hasDescription = typeof item.description === "string" && item.description.length > 0;
+          const needsDescriptionToggle = hasDescription && !hasItemDetail
+            && descriptionNeedsExpand(item.description, { compact, fontSize: sm, measuredWidth: descriptionWidths[item.id] });
+          const descriptionExpanded = hasItemDetail ? isItemDetailOpen(item.id) : (needsDescriptionToggle && isItemDescriptionOpen(item.id));
           return (
             <View key={item.id} style={{ flexShrink: 0 }}>
               <View style={{ flexDirection: "row", alignItems: "stretch", gap: 4 }}>
@@ -555,11 +641,20 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                     <Text style={{ color: c.foreground, fontSize: base, lineHeight: btnLineH, fontWeight: "500", flexShrink: 1 }}>{item.label}</Text>
                     {item.recommended === true ? recommendedBadge(item.id) : null}
                   </View>
-                  {item.description ? (
-                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{item.description}</Text>
+                  {hasDescription ? (
+                    <Text
+                      testID={`choice-description-${item.id}`}
+                      numberOfLines={descriptionExpanded ? undefined : 1}
+                      onLayout={e => markDescriptionWidth(item.id, e.nativeEvent.layout.width)}
+                      style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}
+                    >
+                      {item.description}
+                    </Text>
                   ) : null}
                 </Pressable>
-                {hasItemDetail ? detailToggle(item.id, "quick", `choice-detail-toggle-${item.id}`) : null}
+                {hasItemDetail
+                  ? detailToggle(item.id, "quick", `choice-detail-toggle-${item.id}`)
+                  : (needsDescriptionToggle ? descriptionToggle(item.id, "quick", `choice-description-toggle-${item.id}`) : null)}
               </View>
               {hasItemDetail ? itemDetailBlock(item.id, item.detail) : null}
             </View>

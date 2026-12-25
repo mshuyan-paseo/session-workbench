@@ -4,6 +4,15 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
+### Unreleased
+
+- **R120 待确认卡片选项说明小字（`item.description`）支持按需展开全文（分支 `fix/r120-choice-description-expand`，基于 v0.6.4 `79988ce`；不改版本号/锁文件/manifest/共享脱敏母版）**：
+  - **统一入口**：`client/choices/choice-card.tsx` 的 `single/multi` 选项行与 `text` 快捷推荐条目统一接入说明展开；无 `item.detail` 的长说明在右侧同级独立渲染 `展开 ▸ / 收起 ▾`（`choice-description-toggle-${id}`），绝不嵌入选区/填入 `Pressable`，只切展开态、不误选不改互斥不改 note/输入草稿；展开解除 `numberOfLines` 单行完整换行展示全部小字，收起恢复单行。短说明（“仅 6 个字”）不显示多余按钮；含换行符的短说明必可展开。
+  - **真实宽度判定与兜底**：新增纯函数 `client/choices/description-overflow.ts`；`description` Text 上报真实 `onLayout` 宽度优先，静态测高/无 DOM 时用确定性视觉宽度估算与保守兜底（桌面296px/移动240px），30+中文字符稳定可展开；非法/未测宽度不抖动。短说明或宽裕真实宽度下按钮自动消失。
+  - **同时有 detail**：保持原 `choice-detail-toggle-${id}`「详情 ▸/收起 ▾」与 `choice-item-detail-${id}` 全部契约；展开详情同步解除 description 单行并与 `itemDetailBlock` 一起完整展示不重叠，收起一并恢复单行；不重复渲染说明按钮。
+  - **多端与状态**：桌面弹层 + 390 移动底抽屉；移动新按钮 compact 热区≥40、role=button、`expanded` 无障碍、键盘焦点 accent 高亮；长说明展开后中间可滚动、底部提交/取消吸底在视口/弹层/卡片内且不跳动、零横向溢出；按 `cardId` 重置展开/测量态，多卡切换/关闭重开/同名选项互不串扰。既有背景详情/选项详情/折叠摘要/时间线回看/热区设计保持。
+  - **验证**：新增 `tests/choices/r120-description-overflow.test.ts`（6 node 单测）、`tests/ui-structure/r120-choice-description.structure.test.tsx`（7 结构/点击流）、`tests/choices-r120-browser.mjs`（12 真实无头 Chromium/msedge：桌面1280+移动390、浅/深色、点击/触控、排版高度/line-clamp/滚动吸底/可读性）并接入 `verify:ui`/`npm test`；先红基线 **25 failed / 0 passed** → 实现后 **25/25 全绿**。同步 REQ-49 与自测报告 `artifacts/work-240-SW-r120/report-240-SW-r120.md`（不入 Git）。
+
 ### v0.6.4（2026-12-25）
 
 - **派单 240-H / R98 共享脱敏母版同步与 v0.6.4 发布准备（2026-12-25，基线 `dev` R117 `97f3a42`，目标版本 v0.6.4）**：在 R117 已快进合入 `dev` 后，仅对 `session-workbench` 执行 `node scripts/sync-gates.mjs --apply --repos session-workbench` 与同范围 `--check`，将 `shared/private-text-redaction.ts` 同步为经 R90 原子晋升的 R98 权威共享脱敏母版（SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`，190,312 字节；取代历史 R76 `8d87cd82…`/140098 字节）。`tests/shared/path-redaction-vectors.json` 保持 `revision:"229-1"`、189,542 字节、SHA-256 `dcb110af…`、560 条向量不变；共享门禁/发布脚本与 `server/local-daemon-connection.ts` 随母仓模板按字节校验通过。R117 已获 240-F4 r2 独立终核 **0 必修 / 0 修复引入** 放行，原四个提交 `c7b281f`→`69fd431`→`75bb545`→`97f3a42` 完整保留；R98 同步仅做母版、测试与文档登记，业务源码零改动。
