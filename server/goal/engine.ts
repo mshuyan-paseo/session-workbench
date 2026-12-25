@@ -933,16 +933,17 @@ export class GoalEngine {
     const latestGoal = parseGoalDoc(latestSnap.metadata, agentId);
     if (latestGoal && latestGoal.archivedAt !== null) return false;
     const messageId = explicitMessageId ?? `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`;
-    // R126 r3：发送前最后一道租约闸门仍只认结构化标记、绝不扫正文；但有效租约下采取 fail-closed：
+    // R126 r3/r5：发送前最后一道租约闸门仍只认结构化标记、绝不扫正文；但有效租约下采取 fail-closed：
     // carriesEmptySegment===false 才放行（确认不含空着段的结构化载荷：纯 waiting-only、clean baseText 普通续跑等）；
     // true（确含空着段，等待上层让位/切换）或 undefined（未迁移旧格式/未知元数据）一律拒发，并触发上层实时重判迁移。
-    if ((guardWake || managed) && wakePayload?.carriesEmptySegment !== false) {
+    // R125 的 ask-without-card 守卫是独立身份（askGuardWake）：复用 sendGoal 出口但绝不接 CHO requirement-wake 租约让位，保持上游 R125 逻辑原样。
+    if ((requirementGuardWake || managed) && wakePayload?.carriesEmptySegment !== false) {
     const lease = readRequirementWakeLease(latestSnap.metadata, agentId, this.clock.now());
     if (lease.active) {
           const curRt = this.runtimes.get(agentId);
           if (curRt) {
             curRt.requirementWakeLeaseUntil = lease.lease.leaseUntil;
-            if (guardWake) curRt.leaseBlockedGuardMessageId = messageId;
+            if (requirementGuardWake) curRt.leaseBlockedGuardMessageId = messageId;
           }
     // managed 续跑在下一轮 deliverPending 会按结构化 baseText/waitingOnlyText 选择载荷后照常发送；
     // 这里直接拒发整条只会发生在租约恰在两次快照之间出现的极窄竞态，普通续跑不会静默丢失。
@@ -4158,11 +4159,18 @@ export class GoalEngine {
       let nextWake = fresh.requirementWake;
       let wakeChanged = false;
       const attached = fresh.requirementWake?.pending?.messageId === identity ? fresh.requirementWake.pending : undefined;
+      // R125 r5 合并适配：ask 自检随普通续跑/旧格式迁移载体落盘在独立 ask guard state（mode="merged"，同 messageId）。
+      // R126 结构化 resolver 重建守卫段后，从该结构化持久状态恢复 ask 段，避免重算覆盖丢掉 R125 的自检提醒；无 ask state 时零影响。
+      const mergedAsk = readAskGuardState(rawAgent?.metadata).pending;
+      const mergedAskText = mergedAsk?.mode === "merged" && mergedAsk.messageId === identity && typeof mergedAsk.text === "string" && mergedAsk.text.length > 0
+        ? mergedAsk.text
+        : undefined;
       if (attached && typeof attached.baseText === "string" && attached.baseText.length > 0) {
         const leaseNow = readRequirementWakeLease(rawAgent?.metadata, agentId, at);
         const selection = resolveRequirementWakeLeasePayload(attached, leaseNow.active);
         if (selection.action === "send") {
           nextText = selection.text;
+          if (mergedAskText !== undefined) nextText = `${nextText}\n\n${mergedAskText}`;
           attemptBox.carriesEmptySegment = selection.suppressedEmpty ? false : attached.hasEmptySegment === true;
           if (leaseNow.active && attached.hasEmptySegment === true && selection.suppressedEmpty) {
             const rtNow = this.runtimes.get(agentId);
@@ -4217,6 +4225,7 @@ export class GoalEngine {
             const { pending: _pending, ...rest } = fresh.requirementWake ?? {};
             nextWake = Object.keys(rest).length > 0 ? rest as GoalRequirementWake : undefined;
           }
+          if (mergedAskText !== undefined) nextText = `${nextText}\n\n${mergedAskText}`;
           wakeChanged = true;
           attemptBox.carriesEmptySegment = false;
         } else {
