@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.7.4（2026-12-25）
 
 - **R126：发布“可推进需求”投影，并在 CHO 跨主机调度接管时只让位空着需求提醒（`feat/r126-requirement-wake-projection`，原实现基线 `origin/main` v0.6.5 `1d9ef3f614a58b10ccea038f2217a9f87ac87790`，已变基到 `origin/main` v0.7.0 `5e2c7ddde779b6ae6afeb953885467cc5e7be269`，版本号保持 `0.7.0`；与 R122/R125 文件零交叉，不发版/不装插件/不重启 Paseo）**：
   - `shared/requirement-wake.ts`：新增投影/租约集中常量与纯函数 `buildRequirementWakeProjection`、`parseRequirementWakeProjection`、`readRequirementWakeLease`、`stripRequirementWakeEmptySegment`、`hasRequirementWakeEmptySegment`；`RequirementWakeDecision` 增加 `hasDispatchableWork`（严格 `coverageComplete && emptyIds.length>0`，观测不完整为 `null`）、`emptyWakeEligible`（忽略 CHO 抑制本会发空着提醒）与让位标记。`judgeRequirementWake` 仅在有效租约且原判定会发空着提醒时让位：纯空着返回 `silent/empty_requirements_yielded_to_cho`（不写 pending、不增 `remindedCount`、不改旧指纹）；空着+`waiting_without_card` 同组返回 `remind/waiting_without_card`，沿用原 v4 合并指纹与去重/重试/计数，正文只保留 waiting 段。无租约与历史逐字节一致；`computeRequirementNudges`/需求工具 nudges 零改动。
