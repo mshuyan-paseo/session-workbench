@@ -851,6 +851,366 @@ test("R126 r2 修复引入-2：R112 waiting-only 标题含空着抬头字面量�
   assert.equal(rt.requirementWakeLeaseUntil, null, "纯 waiting 提醒绝不得登记租约延迟/压制");
 });
 
+// ---------------------------------------------------------------------------
+// R126 r3：旧格式 pending 升级兼容 + 无活跃卡到期真实发出恢复
+// ---------------------------------------------------------------------------
+
+/** 模拟升级窗口：把 r2 新建 pending 的可选结构化字段删掉，恢复成 v0.7.0/r1 持久化的旧文档形状。 */
+function asLegacyPendingGoal(goal: any): any {
+  const clone = structuredClone(goal);
+  const pending = clone.requirementWake?.pending;
+  if (pending) {
+    delete pending.hasEmptySegment;
+    delete pending.hasWaitingSegment;
+    delete pending.waitingOnlyText;
+    delete pending.baseText;
+  }
+  return clone;
+}
+
+/** 以同一目标文档/时间线在 BASE 重启忠实假宿主，并写入有效租约（默认 60s）。 */
+function restartWithLease(
+  goal: any,
+  timeline: any[],
+  items: RequirementItem[],
+  options: { busyChild?: boolean; lease?: unknown } = {},
+): { host: R57FakeHost; h: Harness } {
+  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+  installHosts(host, []);
+  if (options.busyChild === true) host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
+  host.addAgent(MAIN, {
+    status: "idle", provider: "claude", model: "m1", labels: {},
+    metadata: {
+      [GOAL_METADATA_KEY]: goal,
+      [LEASE_KEY]: options.lease ?? validLease({ heartbeatAt: BASE, ttlMs: 60_000, leaseUntil: BASE + 60_000, seq: 1 }),
+    },
+  });
+  if (timeline.length > 0) host.setTimeline(MAIN, timeline);
+  return { host, h: setup({ host, items }) };
+}
+
+test("R126 r3 旧专用纯空着 pending + 有效租约：重判无 waiting → 清 pending 不落 abandoned 不计已提醒，到期真实恢复空着提醒", async () => {
+  const items = [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })];
+  const source = setup({ autoDispatchQueue: false, items });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, "t-r3-legacy-empty");
+  const oldPending = source.goal().requirementWake?.pending;
+  assert.ok(oldPending && String(oldPending.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(oldPending.text.includes(GUARD_HEAD) && oldPending.text.includes("- R84"));
+  const legacyGoal = asLegacyPendingGoal(source.goal());
+  assert.equal(legacyGoal.requirementWake.pending.hasEmptySegment, undefined, "夹具确为缺 r2 字段的旧 pending");
+  const { host, h } = restartWithLease(legacyGoal, structuredClone(source.host.timelines.get(MAIN) ?? []), items, { busyChild: true });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0);
+
+  await h_fakeAdvance(host, 2_000);
+  assert.equal(h.guardSends().length, 0, "旧专用纯空着 pending 在有效租约下绝不得照发旧全文");
+  const afterYield = h.goal();
+  assert.equal(afterYield.requirementWake?.pending, undefined, "重判无 waiting 后清旧 pending");
+  assert.equal(afterYield.requirementWake?.remindedFingerprint, undefined, "不冒充已提醒");
+  assert.equal(afterYield.requirementWake?.remindedCount, undefined, "不递增 remindedCount");
+  assert.equal(afterYield.requirementWake?.abandonedFingerprint, undefined, "不落 abandoned 永久静默");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "仍需租约暂缓时空着恢复到期重查必须保留");
+
+  await h_fakeAdvance(host, 59_000);
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "租约到期定时器必须真实发出空着恢复提醒");
+  assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  assert.equal(rt.requirementWakeLeaseUntil, null);
+});
+
+test("R126 r3 旧专用混合 pending + 有效租约：重判生成结构化 waitingOnlyText 原位更新并立即发出，沿用原编号/合并指纹", async () => {
+  const items = [
+    req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+    req("R84", { title: "空着的 R84", revision: 1 }),
+    req("R85", { title: "待确认失联的 R85", status: "waiting", revision: 1 }),
+  ];
+  const source = setup({ autoDispatchQueue: false, items });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, "t-r3-legacy-mixed");
+  const oldPending = source.goal().requirementWake?.pending;
+  assert.ok(oldPending && String(oldPending.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(oldPending.text.includes(GUARD_HEAD) && oldPending.text.includes(WAIT_HEAD) && oldPending.text.includes("- R84") && oldPending.text.includes("- R85"));
+  const legacyGoal = asLegacyPendingGoal(source.goal());
+  assert.equal(legacyGoal.requirementWake.pending.hasEmptySegment, undefined);
+  assert.equal(legacyGoal.requirementWake.pending.waitingOnlyText, undefined);
+  const { host, h } = restartWithLease(legacyGoal, structuredClone(source.host.timelines.get(MAIN) ?? []), items, { busyChild: true });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0);
+
+  await h_fakeAdvance(host, 2_000);
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "旧混合 pending 重判仍有 waiting 段：必须原位迁移并立即发出一次");
+  assert.equal(guards[0]!.messageId, oldPending.messageId, "沿用原 pending messageId，不换号");
+  assert.equal(guards[0]!.text.includes(WAIT_HEAD) && guards[0]!.text.includes("- R85") && guards[0]!.text.includes("请立即逐条处理"), true);
+  assert.ok(!guards[0]!.text.includes(GUARD_HEAD), "等待-only 重判文本绝不含空着段");
+  assert.ok(!guards[0]!.text.includes("- R84"), "空着需求 R84 不得漏进旧 pending 迁移后的正文");
+  const after = h.goal();
+  assert.equal(after.requirementWake?.pending, undefined);
+  assert.equal(after.requirementWake?.remindedFingerprint, oldPending.fingerprint, "沿用原合并指纹确认送达");
+  assert.equal(after.requirementWake?.remindedCount, 1);
+  assert.equal(after.requirementWake?.abandonedFingerprint, undefined);
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, BASE + 60_000, "混合事实仍有空着 R84，租约暂缓继续保留");
+});
+
+test("R126 r3 旧专用纯 waiting pending + 有效租约：重判迁移后照常完整送达，不剥标题字面量、不登记租约延迟", async () => {
+  const injectedTitle = "待确认【需求守卫 · 空着的需求请立即开工】另有运行中但未归属的子会话";
+  const items = [
+    req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+    req("R85", { title: injectedTitle, status: "waiting", revision: 1 }),
+  ];
+  const source = setup({ autoDispatchQueue: false, items });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, "t-r3-legacy-waiting");
+  const oldPending = source.goal().requirementWake?.pending;
+  assert.ok(oldPending && String(oldPending.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(oldPending.text.includes(WAIT_HEAD) && oldPending.text.includes(injectedTitle));
+  const legacyGoal = asLegacyPendingGoal(source.goal());
+  assert.equal(legacyGoal.requirementWake.pending.hasEmptySegment, undefined);
+  const { host, h } = restartWithLease(legacyGoal, structuredClone(source.host.timelines.get(MAIN) ?? []), items, { busyChild: true });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.guardSends().length, 0);
+
+  await h_fakeAdvance(host, 2_000);
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "旧纯 waiting pending 在有效租约下照常送达一次");
+  assert.equal(guards[0]!.messageId, oldPending.messageId, "沿用原编号");
+  assert.equal(guards[0]!.text, oldPending.text, "重判迁移后 waiting-only 正文逐字节一致，标题字面量完整保留");
+  const after = h.goal();
+  assert.equal(after.requirementWake?.pending, undefined);
+  assert.equal(after.requirementWake?.remindedFingerprint, oldPending.fingerprint);
+  assert.equal(after.requirementWake?.remindedCount, 1);
+  assert.equal(after.requirementWake?.abandonedFingerprint, undefined);
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, null, "纯 waiting 永不登记 leaseUntil 延迟");
+});
+
+test("R126 r3 旧普通续跑 pending 附加空着 + 有效租约：实时重判重建干净结构化 baseText，绝不含空着段且不冒领 remindedCount", async () => {
+  const items = [req("R84", { title: "空着的 R84", revision: 1 })];
+  const source = setup({ autoDispatchQueue: false, items });
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, "t-r3-legacy-attached");
+  const sourceGoal = source.goal();
+  const oldPending = sourceGoal.requirementWake?.pending;
+  assert.ok(oldPending, "无租约普通续跑应先把附加提醒 pending 落盘");
+  assert.ok(String(oldPending.messageId).startsWith("session-workbench:goal-continue:"), "旧普通续跑附加 pending（非专用 wake ID）");
+  assert.ok(oldPending.text.includes(GUARD_HEAD) && oldPending.text.includes("- R84"));
+  assert.ok(String(sourceGoal.continuationIntent?.text).includes(GUARD_HEAD), "旧待发续跑正文含空着附加全文");
+  const legacyGoal = asLegacyPendingGoal(sourceGoal);
+  delete legacyGoal.continuationIntent.lookupOnly;
+  assert.equal(legacyGoal.requirementWake.pending.hasEmptySegment, undefined);
+  assert.equal(legacyGoal.requirementWake.pending.baseText, undefined);
+  const { host, h } = restartWithLease(legacyGoal, structuredClone(source.host.timelines.get(MAIN) ?? []), items, { busyChild: false });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.sends().length, 0, "启动时旧 pending 未到退避重试时刻不提前发送");
+  await h_fakeAdvance(host, 2_000);
+  const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.equal(continuations.length, 1, "升级后普通续跑本体必须照常发出");
+  assert.equal(continuations[0]!.messageId, oldPending.messageId, "沿用旧 continuationIntent.messageId");
+  assert.ok(continuations[0]!.text.includes("【目标模式续跑"));
+  assert.ok(!continuations[0]!.text.includes(GUARD_HEAD), "重建后的续跑正文绝不含旧空着段");
+  assert.ok(!continuations[0]!.text.includes("请立即开工：用 create_agent"), "不得携带空着开工指引");
+  const after = h.goal();
+  assert.equal(after.continuationCount, 1, "纯净的普通续跑照常计数");
+  assert.equal(after.requirementWake?.pending, undefined, "无 waiting 的旧附加 pending 发送前已迁移移除");
+  assert.equal(after.requirementWake?.remindedCount, undefined, "被抑制的空着段绝不冒领 remindedCount");
+  assert.equal(after.requirementWake?.remindedFingerprint, undefined);
+  assert.equal(after.requirementWake?.abandonedFingerprint, undefined);
+});
+
+test("R126 r3 旧专用 pending 迁移遇重判失败（decision===null）：保守暂缓不盲发旧全文，恢复读取后才释放", async () => {
+  const items = [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })];
+  const source = setup({ autoDispatchQueue: false, items });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, "t-r3-legacy-readfail");
+  const oldPending = source.goal().requirementWake?.pending;
+  assert.ok(oldPending);
+  const legacyGoal = asLegacyPendingGoal(source.goal());
+  const { host, h } = restartWithLease(legacyGoal, structuredClone(source.host.timelines.get(MAIN) ?? []), items, { busyChild: true });
+  h.state.openError = new Error("requirement store offline during upgrade");
+  await h.engine.startupScan();
+  await flush();
+  await h_fakeAdvance(host, 2_000);
+  assert.equal(h.guardSends().length, 0, "重判失败时旧空着 pending 必须保守暂缓，绝不盲发旧全文");
+  const pendingAfter = h.goal().requirementWake?.pending;
+  assert.ok(pendingAfter && pendingAfter.messageId === oldPending.messageId, "暂缓期间保留原 pending 以便恢复后迁移");
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "暂缓仍保留有效租约到期重查");
+
+  h.state.openError = null;
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  assert.equal(h.guardSends().length, 0, "恢复读取后重判为纯空着仍让位，不发送");
+  assert.equal(h.goal().requirementWake?.pending, undefined, "恢复读取后纯空着旧 pending 被清理");
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+  assert.equal(h.goal().requirementWake?.abandonedFingerprint, undefined);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000);
+});
+
+test("R126 r3 sendGoal 最终闸门：active lease 下 legacy 未知段元数据（carriesEmptySegment undefined）fail-closed 拒绝盲发", async () => {
+  const h = setup({ autoDispatchQueue: false, items: [req("R84", { title: "空着的 R84", revision: 1 })] });
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease();
+  await flush();
+  const legacyMessageId = `${WAKE_PREFIX}${MAIN}:legacy-unknown:gate`;
+  const accepted = await (h.engine as any).sendGoal(
+    MAIN, `${GUARD_HEAD}\n- R84 旧格式空着全文`, "goal-requirement-wake", "rw-legacy", legacyMessageId,
+    { carriesEmptySegment: undefined },
+  );
+  assert.equal(accepted, false, "租约有效时未知/未迁移 legacy 载荷绝不得由最终闸门放行");
+  assert.equal(h.sends().length, 0, "旧全文零出站");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "拒绝时登记租约到期唤醒");
+  assert.equal(rt.leaseBlockedGuardMessageId, legacyMessageId, "标记被闸门拦下，上层不记失败并可重判迁移");
+});
+
+test("R126 r3 必修-1 路径A（无活跃卡 + waiting_children）：+30s 中间 running/main_not_settled 保留租约，+45s 回 idle，+61.5s 租约到期真实发出 1 条专用空着恢复提醒", async () => {
+  const items = [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })];
+  const h = setup({ autoDispatchQueue: false, items });
+  addBusyChild(h, "R83");
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease({ heartbeatAt: BASE, ttlMs: 60_000, leaseUntil: BASE + 60_000, seq: 1 });
+  await flush();
+  await runNormalMainTurn(h, "t-r3-path-a-start");
+  assert.equal(h.guardSends().length, 0, "租约内不提醒");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000);
+
+  await h_fakeAdvance(h.host, 30_000);
+  assert.equal(h.host.clock.now(), BASE + 30_000);
+  assert.equal(h.guardSends().length, 0);
+  // +30s：主控短暂 running，触发一次真实的 turn.before/reconcile（main_not_settled 中间态）。
+  const agent = h.host.agents.get(MAIN)!;
+  agent.status = "running";
+  agent.attentionReason = null;
+  // 忠实模拟一个真实的短暂主控回合：宿主时间线包含本回合 user/assistant，而不是凭空只改 status。
+  h.host.pushEntries(MAIN, [
+    { turnId: "t-r3-path-a-mid", seqStart: 3, item: { type: "user_message", text: "继续推进需求", messageId: "u-t-r3-path-a-mid", clientMessageId: "u-t-r3-path-a-mid", source: "user" } },
+    { turnId: "t-r3-path-a-mid", seqStart: 4, item: { type: "assistant_message", text: "短暂处理完成", messageId: "a-t-r3-path-a-mid", clientMessageId: "a-t-r3-path-a-mid" } },
+  ]);
+  await h.engine.onTurnBefore({ agent: { id: MAIN, provider: "claude" }, turnId: "t-r3-path-a-mid" });
+  await flush();
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "+30s running/main_not_settled 中间 reconcile 必须保留 leaseUntil");
+  assert.equal(h.guardSends().length, 0, "主控忙时不抢发");
+
+  await h_fakeAdvance(h.host, 15_000);
+  assert.equal(h.host.clock.now(), BASE + 45_000);
+  agent.status = "idle";
+  agent.attentionReason = "finished";
+  await h.engine.onTurnAfter({ agent: { id: MAIN, provider: "claude" }, turnId: "t-r3-path-a-mid", outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "+45s 回到 idle 且仍在租约内：保留到期唤醒继续暂缓");
+  assert.equal(h.guardSends().length, 0, "租约内暂缓不发送");
+
+  await h_fakeAdvance(h.host, 16_500);
+  assert.equal(h.host.clock.now(), BASE + 61_500);
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "+61.5s 租约到期定时器必须真实发出 1 条专用空着恢复提醒（不是只留 timer）");
+  assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1, "恢复提醒真实送达并计数");
+  assert.equal(rt.requirementWakeLeaseUntil, null, "租约过期后不再登记延迟");
+});
+
+test("R126 r3 必修-1 路径B（无活跃卡 + 普通续跑）：+30s 确认窗保留租约，+40s 入队续跑真实执行完成并进入等待子会话，+61.5s 到期真实发出含空着段恢复提醒", async () => {
+  const items = [req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }), req("R84", { title: "空着的 R84", revision: 1 })];
+  const h = setup({ autoDispatchQueue: false, items });
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease({ heartbeatAt: BASE, ttlMs: 60_000, leaseUntil: BASE + 60_000, seq: 1 });
+  await flush();
+  await runNormalMainTurn(h, "t-r3-path-b-start");
+  assert.equal(h.guardSends().length, 0);
+  const continuationsAtStart = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.equal(continuationsAtStart.length, 1, "T=0 有效租约下普通续跑剥离空着段后真实入队");
+  assert.ok(!continuationsAtStart[0]!.text.includes(GUARD_HEAD));
+  assert.ok(h.goal().continuationIntent?.sentAt !== undefined, "普通续跑排队等待宿主执行");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000);
+
+  await h_fakeAdvance(h.host, 30_000);
+  assert.equal(h.host.clock.now(), BASE + 30_000);
+  assert.equal(h.guardSends().length, 0, "+30s 确认窗中间态 main_not_settled 不抢发");
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "+30s 中间 reconcile 必须保留租约唤醒");
+
+  await h_fakeAdvance(h.host, 10_000);
+  assert.equal(h.host.clock.now(), BASE + 40_000);
+  // +40s：R83 的在跑子会话 C1 成为等待子会话；宿主真正消费排队的普通续跑并正常完成该回合。
+  addBusyChild(h, "R83");
+  const dispatched = await h.host.dispatchQueued(MAIN);
+  assert.equal(dispatched, true, "宿主实际投递排队的普通续跑");
+  await flush();
+  const hostTurnId = await h.host.finishTurn(MAIN, { kind: "completed" });
+  assert.ok(hostTurnId && hostTurnId.startsWith("host-turn-"), "普通续跑真实执行完成一个宿主回合");
+  await flush();
+  const afterTurn = h.goal();
+  assert.equal(afterTurn.continuationIntent, undefined, "turn.after 已消费并清掉 continuationIntent");
+  assert.equal(afterTurn.requirementWake?.remindedFingerprint, undefined, "等待子会话期间仍处租约让位，不计数");
+  assert.equal(h.guardSends().length, 0, "+40s 完成时尚在租约内，暂缓不抢发");
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "等待子会话 + 仍在租约内继续保留到期唤醒");
+  const sentAtStart = h.sends().filter(call => call.text.includes("【目标模式续跑")).length;
+  assert.equal(sentAtStart, 1, "等待子会话期间不得再发新的普通续跑");
+
+  await h_fakeAdvance(h.host, 21_500);
+  assert.equal(h.host.clock.now(), BASE + 61_500);
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "+61.5s 租约到期必须真实发出 1 条含空着段的恢复提醒");
+  assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  assert.equal(rt.requirementWakeLeaseUntil, null);
+});
+
+test("R126 r3 必修-1 路径C（到期瞬间仍 main_not_settled）：+61s 租约到期不插队不误发，+70s 排队消息真实执行完成回到 settled 立即补发空着恢复提醒绝不丢失", async () => {
+  const items = [req("R84", { title: "空着的 R84", revision: 1 })];
+  const h = setup({ autoDispatchQueue: false, items });
+  h.host.metadata(MAIN)[LEASE_KEY] = validLease({ heartbeatAt: BASE, ttlMs: 60_000, leaseUntil: BASE + 60_000, seq: 1 });
+  await flush();
+  await runNormalMainTurn(h, "t-r3-path-c-start");
+  const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
+  assert.equal(continuations.length, 1);
+  assert.ok(!continuations[0]!.text.includes(GUARD_HEAD));
+  assert.equal(h.guardSends().length, 0);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000);
+
+  await h.host.clock.advance(61_000, 250);
+  await flush();
+  assert.equal(h.host.clock.now(), BASE + 61_000);
+  assert.ok(h.goal().continuationIntent?.sentAt !== undefined, "到期瞬间排队消息仍未执行（continuationIntent.sentAt 仍在）");
+  assert.equal(h.guardSends().length, 0, "到期瞬间 main_not_settled 不插队不误发");
+  assert.equal(rt.requirementWakeLeaseUntil, null, "租约已过期清掉延迟登记");
+
+  await h_fakeAdvance(h.host, 9_000);
+  assert.equal(h.host.clock.now(), BASE + 70_000);
+  assert.equal(h.guardSends().length, 0, "主控未 settle 前仍不误发");
+  const dispatched = await h.host.dispatchQueued(MAIN);
+  assert.equal(dispatched, true, "+70s 宿主实际执行排队的普通续跑");
+  await flush();
+  const nextTurn = await h.host.finishTurn(MAIN, { kind: "completed" });
+  assert.ok(nextTurn && nextTurn.startsWith("host-turn-"));
+  await flush();
+  const guards = h.guardSends();
+  assert.equal(guards.length, 1, "+70s 主控 settle 后必须立即补发空着恢复提醒，绝不丢失");
+  const recoveredId = String(guards[0]!.messageId);
+  assert.ok(recoveredId.startsWith(WAKE_PREFIX) || recoveredId.startsWith("session-workbench:goal-continue:"), "恢复提醒可以是专用提醒或普通续跑携带空着段");
+  assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  assert.equal(h.host.clock.now(), BASE + 70_000);
+});
+
 async function h_fakeAdvance(host: R57FakeHost, ms: number): Promise<void> {
   await host.clock.advance(ms, 250);
   await flush();

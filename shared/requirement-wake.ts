@@ -288,7 +288,8 @@ export interface RequirementWakeDecision {
   textHasWaitingSegment: boolean;
   /**
    * R126 r2：同一组事实独立渲染的 waiting-only 提醒正文（不依赖 `text`，禁止从拼好的正文反拆）。
-   * 仅当 waitingWithoutCardIds 非空且本次判定会产出提醒正文时存在；即使需求标题含空着抬头/未归属字面量也逐字节保留。
+   * 只要实时事实 waitingWithoutCardIds 非空即存在（即使 raw 判定因 already_pending/inactive 未产出正文，渲染器也独立同源生成）；
+   * 即使需求标题含空着抬头/未归属字面量也逐字节保留。r3 旧格式 pending 重判迁移直接使用，绝不从旧正文反拆。
    */
   waitingOnlyText?: string;
 }
@@ -1062,9 +1063,10 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const hasDispatchableWork = coverageComplete ? emptyIds.length > 0 : null;
   // R126：忽略 CHO 抑制时是否本会发空着提醒（原始判定为准，供 CHO 尊重回合/用户/去重门槛）。
   const emptyWakeEligible = rawDecision.action === "remind" && rawDecision.reason === "empty_requirements";
-  // R126 r2：在判定阶段显式记录正文由哪些结构化段组成，并单独渲染 waiting-only（供租约让位时直接换载荷）。
-  const rawWaitingOnlyText = rawDecision.action === "remind" && waitingWithoutCardIds.length > 0
-    ? renderRequirementWakeReminder({ ...rawDecision, emptyRequirementsSuppressed: true })
+  // R126 r3：只要当前实时事实确有 waiting_without_card，就由渲染器独立生成 waiting-only 明文（与 raw action 无关），
+  // 供旧格式 pending 在租约升级窗口重判（可能命中 already_pending 等 silent 分支）时原位迁移；仍绝不从旧正文猜词。
+  const rawWaitingOnlyText = waitingWithoutCardIds.length > 0
+    ? renderRequirementWakeReminder({ ...rawDecision, action: "remind", emptyRequirementsSuppressed: true })
     : undefined;
   // R126：有效租约只让位空着段；无租约或本来不归空着提醒负责时逐字节保持原决定。
   if (facts.suppressEmptyRequirements !== true || !emptyWakeEligible || rawDecision.action !== "remind") {
