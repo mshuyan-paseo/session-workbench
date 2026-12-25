@@ -6,6 +6,12 @@ import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/c
 import type { RequirementItem } from "../../shared/contracts.ts";
 import { fingerprintRequirementWakeFacts } from "../../shared/requirement-wake.ts";
 import { CHOICES_METADATA_KEY } from "../../shared/choices.ts";
+import {
+  ASK_WITHOUT_CARD_GUARD_STATE_KEY,
+  ASK_WITHOUT_CARD_REMINDER_TEXT,
+  ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX,
+  readAskGuardState,
+} from "../../shared/ask-without-card.ts";
 import { R57FakeHost, iso, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
@@ -31,6 +37,29 @@ const LEASE_EXPIRY_MARGIN_MS = 1_000;
 const LEASE_FUTURE_SKEW_MS = 5_000;
 const PROJECTION_TTL_MS = 15 * 60_000;
 const PROJECTION_REFRESH_MARGIN_MS = 60_000;
+const ASK_WAKE_PREFIX = ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX;
+const ASK_GUIDANCE = ASK_WITHOUT_CARD_REMINDER_TEXT;
+
+/** R126 r6 交叉测试：注入最小高精度 ask 候选（真实 GoalEngine/R125 outbox 全链路，不依赖自然语言评估器）。 */
+function askGuardForTest(): any {
+  return {
+    onTurnBefore() {},
+    async evaluate(event: any) {
+      const turnId = event?.turnId;
+      if (typeof turnId !== "string" || turnId.length === 0) return null;
+      return {
+        turnId,
+        dedupeKey: `turn:${turnId}`,
+        text: ASK_WITHOUT_CARD_REMINDER_TEXT,
+        matchedRuleIds: ["r6-test"],
+        windowLow: BASE - 1,
+        windowHigh: BASE + 1_000,
+      };
+    },
+    hasObservedPending() { return false; },
+    async dispose() {},
+  };
+}
 
 interface RemoteSpec {
   serverId: string;
@@ -131,6 +160,7 @@ function setup(options: {
   host?: R57FakeHost;
   lease?: unknown;
   leasePresent?: boolean;
+  askGuard?: boolean;
 } = {}): Harness {
   const host = options.host ?? new R57FakeHost({ start: BASE, autoDispatchQueue: options.autoDispatchQueue ?? false });
   if (!options.host) {
@@ -150,6 +180,7 @@ function setup(options: {
     nonce: () => `rw${++nonceSeq}`,
     log: message => logs.push(message),
     continuationDelayMs: 1500,
+    askGuard: options.askGuard ? askGuardForTest() : undefined,
     getOpenRequirements: async () => { if (state.openError) throw state.openError; return state.items; },
     getAllRequirements: async () => { if (state.openError) throw state.openError; return state.items; },
   });
@@ -873,7 +904,7 @@ function restartWithLease(
   goal: any,
   timeline: any[],
   items: RequirementItem[],
-  options: { busyChild?: boolean; lease?: unknown } = {},
+  options: { busyChild?: boolean; lease?: unknown; askState?: unknown; askGuard?: boolean } = {},
 ): { host: R57FakeHost; h: Harness } {
   const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
   installHosts(host, []);
@@ -883,10 +914,11 @@ function restartWithLease(
     metadata: {
       [GOAL_METADATA_KEY]: goal,
       [LEASE_KEY]: options.lease ?? validLease({ heartbeatAt: BASE, ttlMs: 60_000, leaseUntil: BASE + 60_000, seq: 1 }),
+      ...(options.askState !== undefined ? { [ASK_WITHOUT_CARD_GUARD_STATE_KEY]: structuredClone(options.askState) } : {}),
     },
   });
   if (timeline.length > 0) host.setTimeline(MAIN, timeline);
-  return { host, h: setup({ host, items }) };
+  return { host, h: setup({ host, items, askGuard: options.askGuard }) };
 }
 
 /** R126 r4：真实产出旧专用混合 pending（R84 空着 + R85 waiting），剥回旧格式并按需覆写 attempts/deadline 后随重启夹具返回。 */
@@ -1369,6 +1401,334 @@ test("R126 r4 门控⑤（纯空着保底）：旧专用纯空着 pending attemp
   assert.ok(String(guards[0]!.messageId).startsWith(WAKE_PREFIX));
   assert.ok(guards[0]!.text.includes(GUARD_HEAD) && guards[0]!.text.includes("- R84"));
   assert.equal(h.goal().requirementWake?.remindedCount, 1);
+});
+
+// ---------------------------------------------------------------------------
+// R126 r6：专用 pending 的 R125 merged ask 恢复/降级交棒（真实 GoalEngine + R125 outbox）
+// ---------------------------------------------------------------------------
+
+interface DedicatedAskFixture {
+  items: RequirementItem[];
+  goal: any;
+  timeline: any[];
+  askState: any;
+  oldPending: any;
+  dedupeKey: string;
+}
+
+/** 在无租约环境真实跑出 R112 专用提醒 pending，R125 协调把 ask 自检段并入 pending.text 并在 ask state 记 mode="merged"。 */
+async function makeDedicatedAskFixture(turnId: string, kind: "empty" | "mixed"): Promise<DedicatedAskFixture> {
+  const items = [
+    req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
+    req("R84", { title: "空着的 R84", revision: 1 }),
+    ...(kind === "mixed" ? [req("R85", { title: "待确认失联的 R85", status: "waiting", revision: 1 })] : []),
+  ];
+  const source = setup({ autoDispatchQueue: false, items, askGuard: true });
+  addBusyChild(source, "R83");
+  await flush();
+  source.host.queueListError = new Error("queue list transport down");
+  await runNormalMainTurn(source, turnId);
+  const goal = source.goal();
+  const pending = goal.requirementWake?.pending;
+  assert.ok(pending && String(pending.messageId).startsWith(WAKE_PREFIX), "源夹具必须先落盘真实 R112 专用 pending");
+  assert.ok(pending.text.includes(GUARD_HEAD) && pending.text.includes("- R84"));
+  assert.ok(pending.text.includes(ASK_GUIDANCE), "R125 已把 ask 自检段并入专用 pending.text");
+  if (kind === "mixed") assert.ok(pending.text.includes(WAIT_HEAD) && pending.text.includes("- R85"));
+  const askState = readAskGuardState(source.host.metadata(MAIN));
+  assert.ok(askState.pending);
+  assert.equal(askState.pending.mode, "merged", "源夹具 ask state 必须为 merged");
+  assert.equal(askState.pending.messageId, pending.messageId, "ask state 与专用 pending 绑定同一 messageId");
+  assert.equal(askState.pending.text, ASK_GUIDANCE, "ask state 只保存自检段正文");
+  return {
+    items,
+    goal: structuredClone(goal),
+    timeline: structuredClone(source.host.timelines.get(MAIN) ?? []),
+    askState: structuredClone(askState),
+    oldPending: structuredClone(pending),
+    dedupeKey: askState.pending.dedupeKey,
+  };
+}
+
+/** 重启忠实假宿主并写入有效 60s 租约；可按场景构造结构化/旧格式、attempts、running、paused、stopped、新真实用户消息。 */
+function restartAskFixture(
+  fixture: DedicatedAskFixture,
+  options: { form: "structured" | "legacy"; attempts?: number; status?: string; paused?: boolean; stopped?: boolean; newerUser?: boolean },
+): { host: R57FakeHost; h: Harness } {
+  const goal = options.form === "legacy" ? asLegacyPendingGoal(fixture.goal) : structuredClone(fixture.goal);
+  if (options.attempts !== undefined) goal.requirementWake.pending.attempts = options.attempts;
+  if (options.paused === true) goal.paused = true;
+  if (options.stopped === true) goal.obstruction = { reason: "user_stopped", since: BASE };
+  const timeline = structuredClone(fixture.timeline);
+  if (options.newerUser === true) {
+    timeline.push({
+      turnId: "t-r6-newer-real-user",
+      seqStart: 10,
+      item: { type: "user_message", text: "用户刚刚发来的更新真实消息", messageId: "u-r6-newer-real-user", clientMessageId: "u-r6-newer-real-user", source: "user" },
+    });
+  }
+  const { host, h } = restartWithLease(goal, timeline, fixture.items, { busyChild: true, askState: fixture.askState, askGuard: true });
+  if (options.status !== undefined) host.agents.get(MAIN)!.status = options.status;
+  return { host, h };
+}
+
+function askGuardSendsOf(h: Harness): any[] {
+  return h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WAKE_PREFIX));
+}
+
+function carrierSendsOf(h: Harness, oldMessageId: string): any[] {
+  return h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId) === oldMessageId);
+}
+
+function assertAskCarrierAbandoned(h: Harness, dedupeKey: string): void {
+  const state = readAskGuardState(h.host.metadata(MAIN));
+  assert.equal(state.pending, undefined, "失效清理后 ask pending 必须已清理");
+  assert.ok(!state.reminded.some(entry => entry.key === dedupeKey), "失效清理绝不假记 ask reminded");
+  assert.ok((state.abandoned ?? []).some(entry => entry.key === dedupeKey), "暂停/停止/新用户消息失效时按既有规则 abandonAskCarrier");
+}
+
+function assertAskCarrierDelivered(h: Harness, dedupeKey: string): void {
+  const state = readAskGuardState(h.host.metadata(MAIN));
+  assert.equal(state.pending, undefined, "ask 送达后 pending 清空");
+  assert.ok(state.reminded.some(entry => entry.key === dedupeKey), "ask 必须真实送达后才记 reminded");
+  assert.ok(!(state.abandoned ?? []).some(entry => entry.key === dedupeKey), "已送达 ask 不得同时 abandoned");
+}
+
+test("R126 r6 纯空着结构化 pending + merged ask：有效租约让位不假记 R112 已提醒，ask 降级为独立 askGuardWake 真实发出且不增 R112 计数", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-s-empty", "empty");
+  assert.equal(f.oldPending.hasEmptySegment, true, "夹具为结构化纯空着专用 pending");
+  const { h } = restartAskFixture(f, { form: "structured", attempts: 6 });
+  await h.engine.startupScan();
+  await flush();
+  const asks = askGuardSendsOf(h);
+  assert.equal(asks.length, 1, "有效租约仅让位空着段：绑定的未送达 merged ask 必须降级为独立 askGuardWake 发出");
+  assert.equal(asks[0]!.text, ASK_GUIDANCE, "独立 ask 正文仅为自检段");
+  assert.notEqual(asks[0]!.messageId, f.oldPending.messageId, "降级独立 ask 使用独立身份命名空间");
+  assert.equal(carrierSendsOf(h, f.oldPending.messageId).length, 0, "旧 R112 专用载体绝不带空着段出站");
+  const goal = h.goal();
+  assert.equal(goal.requirementWake?.pending, undefined);
+  assert.equal(goal.requirementWake?.remindedFingerprint, undefined, "绝不假记 R112 remindedFingerprint");
+  assert.equal(goal.requirementWake?.remindedCount, undefined, "独立 ask 不触发 R112 remindedCount");
+  assert.equal(goal.requirementWake?.abandonedFingerprint, undefined);
+  assertAskCarrierDelivered(h, f.dedupeKey);
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "租约让位仍正确登记 leaseUntil 供到期恢复空着段");
+});
+
+test("R126 r6 纯空着结构化 pending + merged ask：主控 running 时转为独立 ask pending 暂不抢发，settled 后立即发送且不假记 R112", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-s-empty-running", "empty");
+  const { h } = restartAskFixture(f, { form: "structured", attempts: 6, status: "running" });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, "running 未 settled：独立 ask 也绝不抢发");
+  assert.equal(h.goal().requirementWake?.pending, undefined, "纯空着旧载体可安全清理");
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined, "不计数");
+  const pendingAsk = readAskGuardState(h.host.metadata(MAIN)).pending;
+  assert.ok(pendingAsk, "未送达 ask 必须保留");
+  assert.equal(pendingAsk.mode, "standalone", "已降级为独立 ask pending");
+  assert.ok(String(pendingAsk.messageId).startsWith(ASK_WAKE_PREFIX));
+  assert.equal(pendingAsk.text, ASK_GUIDANCE);
+  assert.ok(!readAskGuardState(h.host.metadata(MAIN)).reminded.some(entry => entry.key === f.dedupeKey), "暂存期间绝不假记送达");
+  const rt: any = (h.engine as any).runtimes.get(MAIN);
+  assert.equal(rt.requirementWakeLeaseUntil, BASE + 60_000, "租约登记保留");
+
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await (h.engine as any).settleAskAfterTurn(MAIN);
+  await flush();
+  const asks = askGuardSendsOf(h);
+  assert.equal(asks.length, 1, "settled 后独立 ask 必须真实发送");
+  assert.equal(asks[0]!.messageId, pendingAsk.messageId, "独立 pending 沿用同一 messageId");
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined, "独立 ask 仍不触发 R112 计数");
+  assertAskCarrierDelivered(h, f.dedupeKey);
+});
+
+test("R126 r6 纯空着结构化 pending + merged ask 门控边界：paused/user_stopped/新未处理用户消息使提醒失效时正常 abandonAskCarrier，不降级不发送", async () => {
+  for (const mode of ["paused", "stopped", "newerUser"] as const) {
+    const f = await makeDedicatedAskFixture(`t-r6-s-gate-${mode}`, "empty");
+    const { h } = restartAskFixture(f, {
+      form: "structured", attempts: 6,
+      paused: mode === "paused", stopped: mode === "stopped", newerUser: mode === "newerUser",
+    });
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, `${mode}：失效提醒绝不发送独立 ask`);
+    assert.equal(h.goal().requirementWake?.pending, undefined, `${mode}：清 pending`);
+    assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+    assertAskCarrierAbandoned(h, f.dedupeKey);
+  }
+});
+
+test("R126 r6 纯空着旧格式 pending + merged ask：有效租约重判让位时 ask 降级独立发出，不落 abandoned/不假记 R112", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-l-empty", "empty");
+  const { h } = restartAskFixture(f, { form: "legacy", attempts: 6 });
+  await h.engine.startupScan();
+  await flush();
+  const asks = askGuardSendsOf(h);
+  assert.equal(asks.length, 1, "旧格式纯空着被租约让位时绑定的 ask 必须独立发出");
+  assert.equal(asks[0]!.text, ASK_GUIDANCE);
+  assert.ok(String(asks[0]!.messageId).startsWith(ASK_WAKE_PREFIX));
+  assert.equal(carrierSendsOf(h, f.oldPending.messageId).length, 0, "旧空着全文绝不出站");
+  const goal = h.goal();
+  assert.equal(goal.requirementWake?.pending, undefined);
+  assert.equal(goal.requirementWake?.remindedFingerprint, undefined);
+  assert.equal(goal.requirementWake?.remindedCount, undefined);
+  assert.equal(goal.requirementWake?.abandonedFingerprint, undefined, "租约让位不是放弃 R112");
+  assertAskCarrierDelivered(h, f.dedupeKey);
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, BASE + 60_000);
+});
+
+test("R126 r6 纯空着旧格式 pending + merged ask：主控 running 安全清旧载体为独立 ask pending 待 settled 再发", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-l-empty-running", "empty");
+  const { h } = restartAskFixture(f, { form: "legacy", attempts: 6, status: "running" });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0);
+  assert.equal(h.goal().requirementWake?.pending, undefined);
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+  const pendingAsk = readAskGuardState(h.host.metadata(MAIN)).pending;
+  assert.ok(pendingAsk && pendingAsk.mode === "standalone", "旧格式 running 清理也转独立 ask pending");
+  assert.ok(String(pendingAsk.messageId).startsWith(ASK_WAKE_PREFIX));
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, BASE + 60_000);
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await (h.engine as any).settleAskAfterTurn(MAIN);
+  await flush();
+  assert.equal(askGuardSendsOf(h).length, 1);
+  assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+  assertAskCarrierDelivered(h, f.dedupeKey);
+});
+
+test("R126 r6 纯空着旧格式 pending + merged ask 门控边界：paused/user_stopped/新真实用户消息让位时 abandonAskCarrier 不发送", async () => {
+  for (const mode of ["paused", "stopped", "newerUser"] as const) {
+    const f = await makeDedicatedAskFixture(`t-r6-l-gate-${mode}`, "empty");
+    const { h } = restartAskFixture(f, {
+      form: "legacy", attempts: 6,
+      paused: mode === "paused", stopped: mode === "stopped", newerUser: mode === "newerUser",
+    });
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, `${mode}：旧格式失效提醒绝不发送独立 ask`);
+    assert.equal(h.goal().requirementWake?.pending, undefined);
+    assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+    assertAskCarrierAbandoned(h, f.dedupeKey);
+  }
+});
+
+test("R126 r6 混合结构化 pending + merged ask：有效租约只发 waiting-only+ask 一条合并载体，真实送达后 R112 计数 1 且 ask reminded", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-s-mixed", "mixed");
+  assert.equal(f.oldPending.hasEmptySegment, true);
+  assert.equal(f.oldPending.hasWaitingSegment, true);
+  const { host, h } = restartAskFixture(f, { form: "structured", attempts: 1 });
+  await h.engine.startupScan();
+  await flush();
+  await h_fakeAdvance(host, 2_000);
+  const carriers = carrierSendsOf(h, f.oldPending.messageId);
+  assert.equal(carriers.length, 1, "结构化混合专用 pending 到期发送一条原载体");
+  assert.equal(carriers[0]!.text.includes(ASK_GUIDANCE), true, "R126 租约重算 waiting-only 后必须恢复同载体 merged ask 段，禁止只发 waitingOnly");
+  assert.ok(carriers[0]!.text.includes(WAIT_HEAD) && carriers[0]!.text.includes("- R85"));
+  assert.ok(!carriers[0]!.text.includes(GUARD_HEAD) && !carriers[0]!.text.includes("- R84"), "空着段仍让位");
+  assert.equal(askGuardSendsOf(h).length, 0, "已有合并载体真实包含 ask，不再另发独立 ask");
+  const goal = h.goal();
+  assert.equal(goal.requirementWake?.pending, undefined);
+  assert.equal(goal.requirementWake?.remindedFingerprint, f.oldPending.fingerprint);
+  assert.equal(goal.requirementWake?.remindedCount, 1, "合并载体真实送达 waiting 段后正常计 R112 1 次");
+  assertAskCarrierDelivered(h, f.dedupeKey);
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, BASE + 60_000);
+});
+
+test("R126 r6 混合结构化 pending + merged ask：running 期间等待保留，settled 后发送 waiting-only+ask 且计数/送达记录一致", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-s-mixed-running", "mixed");
+  const { host, h } = restartAskFixture(f, { form: "structured", attempts: 1, status: "running" });
+  await h.engine.startupScan();
+  await flush();
+  await h_fakeAdvance(host, 2_000);
+  assert.equal(carrierSendsOf(h, f.oldPending.messageId).length, 0, "running 期间绝不抢发专用载体");
+  assert.ok(h.goal().requirementWake?.pending, "running 期间保留原 pending");
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const carriers = carrierSendsOf(h, f.oldPending.messageId);
+  assert.equal(carriers.length, 1, "settled 后正常发送");
+  assert.ok(carriers[0]!.text.includes(WAIT_HEAD) && carriers[0]!.text.includes("- R85"));
+  assert.ok(carriers[0]!.text.includes(ASK_GUIDANCE), "settled 重算同样恢复 merged ask");
+  assert.ok(!carriers[0]!.text.includes(GUARD_HEAD));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  assertAskCarrierDelivered(h, f.dedupeKey);
+});
+
+test("R126 r6 混合结构化 pending + merged ask 门控边界：paused/user_stopped/新真实用户消息使提醒失效时清 pending + abandon ask，不计数不发送", async () => {
+  for (const mode of ["paused", "stopped", "newerUser"] as const) {
+    const f = await makeDedicatedAskFixture(`t-r6-s-mixed-gate-${mode}`, "mixed");
+    const { h } = restartAskFixture(f, {
+      form: "structured", attempts: 1,
+      paused: mode === "paused", stopped: mode === "stopped", newerUser: mode === "newerUser",
+    });
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, `${mode}：失效后既不发送 R112 也不降级发送 ask`);
+    assert.equal(h.goal().requirementWake?.pending, undefined);
+    assert.equal(h.goal().requirementWake?.remindedFingerprint, undefined);
+    assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+    assertAskCarrierAbandoned(h, f.dedupeKey);
+  }
+});
+
+test("R126 r6 混合旧格式 pending + merged ask：有效租约实时重判迁移 waiting-only+ask 同载体真实送达，R112 计数 1 且 ask reminded", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-l-mixed", "mixed");
+  const { h } = restartAskFixture(f, { form: "legacy", attempts: 6 });
+  await h.engine.startupScan();
+  await flush();
+  const carriers = carrierSendsOf(h, f.oldPending.messageId);
+  assert.equal(carriers.length, 1, "旧混合 pending 重判后沿用原编号发一条");
+  assert.ok(carriers[0]!.text.includes(WAIT_HEAD) && carriers[0]!.text.includes("- R85"), "waiting-only 正文保留");
+  assert.ok(carriers[0]!.text.includes(ASK_GUIDANCE), "旧格式迁移同样恢复 merged ask，禁止只发 waitingOnly");
+  assert.ok(!carriers[0]!.text.includes(GUARD_HEAD) && !carriers[0]!.text.includes("- R84"));
+  assert.equal(askGuardSendsOf(h).length, 0);
+  const goal = h.goal();
+  assert.equal(goal.requirementWake?.pending, undefined);
+  assert.equal(goal.requirementWake?.remindedFingerprint, f.oldPending.fingerprint);
+  assert.equal(goal.requirementWake?.remindedCount, 1);
+  assertAskCarrierDelivered(h, f.dedupeKey);
+  assert.equal((h.engine as any).runtimes.get(MAIN).requirementWakeLeaseUntil, BASE + 60_000);
+});
+
+test("R126 r6 混合旧格式 pending + merged ask：running 门控先保留，settled 后迁移 waiting-only+ask 真实送达并计数", async () => {
+  const f = await makeDedicatedAskFixture("t-r6-l-mixed-running", "mixed");
+  const { h } = restartAskFixture(f, { form: "legacy", attempts: 6, status: "running" });
+  await h.engine.startupScan();
+  await flush();
+  assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, "running 期间旧混合 pending 保留不发送");
+  assert.ok(h.goal().requirementWake?.pending, "pending 保留");
+  assert.ok(readAskGuardState(h.host.metadata(MAIN)).pending, "merged ask 仍待原载体，不提前标送达");
+  h.host.agents.get(MAIN)!.status = "idle";
+  h.host.agents.get(MAIN)!.attentionReason = "finished";
+  await h.engine.onChoicesChanged(MAIN);
+  await flush();
+  const carriers = carrierSendsOf(h, f.oldPending.messageId);
+  assert.equal(carriers.length, 1, "settled 后旧混合迁移发送");
+  assert.ok(carriers[0]!.text.includes(WAIT_HEAD) && carriers[0]!.text.includes("- R85"));
+  assert.ok(carriers[0]!.text.includes(ASK_GUIDANCE), "旧格式 settled 迁移同样恢复 ask");
+  assert.ok(!carriers[0]!.text.includes(GUARD_HEAD));
+  assert.equal(h.goal().requirementWake?.remindedCount, 1);
+  assertAskCarrierDelivered(h, f.dedupeKey);
+});
+
+test("R126 r6 混合旧格式 pending + merged ask 门控边界：paused/user_stopped/新真实用户消息让位时清 pending + abandon ask，不计数不发送", async () => {
+  for (const mode of ["paused", "stopped", "newerUser"] as const) {
+    const f = await makeDedicatedAskFixture(`t-r6-l-mixed-gate-${mode}`, "mixed");
+    const { h } = restartAskFixture(f, {
+      form: "legacy", attempts: 6,
+      paused: mode === "paused", stopped: mode === "stopped", newerUser: mode === "newerUser",
+    });
+    await h.engine.startupScan();
+    await flush();
+    assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, `${mode}：失效后既不发送 R112 也不降级发送 ask`);
+    assert.equal(h.goal().requirementWake?.pending, undefined);
+    assert.equal(h.goal().requirementWake?.remindedFingerprint, undefined);
+    assert.equal(h.goal().requirementWake?.remindedCount, undefined);
+    assertAskCarrierAbandoned(h, f.dedupeKey);
+  }
 });
 
 async function h_fakeAdvance(host: R57FakeHost, ms: number): Promise<void> {

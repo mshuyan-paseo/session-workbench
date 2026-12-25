@@ -63,6 +63,7 @@ import {
 } from "../../shared/requirement-wake.ts";
 import {
   ASK_WITHOUT_CARD_GUARD_STATE_KEY,
+  ASK_WITHOUT_CARD_REMINDER_TEXT,
   ASK_WITHOUT_CARD_WAKE_ACTION,
   ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX,
   abandonAskGuardPending,
@@ -440,6 +441,8 @@ interface RequirementWakeDedicatedPayload {
   text: string;
   /** true=确含空着段；false=结构化确认不含空着段；undefined=未迁移的旧格式/未知（最终闸门遇有效租约 fail-closed）。 */
   carriesEmptySegment: boolean | undefined;
+  /** R126 r6：本次真实出站正文是否确已包含绑定该载体的 R125 merged ask 自检段（决定送达时能否记 ask reminded）。 */
+  includesMergedAsk: boolean;
 }
 
 /** R126 r3：旧格式专用 pending 在有效租约下的实时重判迁移结果。 */
@@ -2734,6 +2737,31 @@ export class GoalEngine {
    * - 重判失败（decision===null）或观测不完整未知：保守暂缓保留原 pending，绝不把旧空着/混合全文泄露出站。
    * 当前有效租约失效/过期时返回 not_legacy，由既有旧 pending 正常投递/过期逻辑处理。
    */
+  /** R126 r6：读取当前仍绑定该载体 messageId 的未送达 R125 merged ask pending（唯一权威来自 ask guard state，不猜正文）。 */
+  private pendingMergedAskForCarrier(
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    messageId: string,
+  ): AskGuardPending | null {
+    const pending = readAskGuardState(metadata).pending;
+    return pending && pending.mode === "merged" && pending.messageId === messageId ? pending : null;
+  }
+
+  /**
+   * R126 r6：唯一 merged ask 恢复/校验入口（deliverPending、applyRequirementLeaseToDedicatedPending、legacy resolver 共用）。
+   * 仅当 ask state 确有 mode="merged" 且绑定本载体 messageId 的 pending 时，把结构化自检段无重复地拼到将要发送的正文；
+   * includesAsk 仅表示真实出站正文已包含该 ask 段，供 markRequirementWakeDelivered 决定是否可记 ask reminded。
+   */
+  private restoreMergedAskText(
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    messageId: string,
+    text: string,
+  ): { text: string; includesAsk: boolean; ask: AskGuardPending | null } {
+    const ask = this.pendingMergedAskForCarrier(metadata, messageId);
+    if (!ask) return { text, includesAsk: false, ask: null };
+    if (text.includes(ask.text)) return { text, includesAsk: true, ask };
+    return { text: `${text}\n\n${ask.text}`, includesAsk: true, ask };
+  }
+
   private async resolveLegacyDedicatedPendingUnderLease(
     agentId: string,
     rt: AgentRuntime,
@@ -2782,6 +2810,9 @@ export class GoalEngine {
       && typeof decision.waitingOnlyText === "string" && decision.waitingOnlyText.length > 0
       ? decision.waitingOnlyText
       : undefined;
+    const restoredWaiting = waitingOnly !== undefined
+      ? this.restoreMergedAskText(snap.metadata, pending.messageId, waitingOnly)
+      : null;
     const outcomeUnknown = !decision || decision.hasDispatchableWork === null
       || (decision.action === "silent" && decision.reason === "observation_incomplete");
     if (!hostSettled) {
@@ -2790,8 +2821,9 @@ export class GoalEngine {
         rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
         return { kind: "deferred" };
       }
-      // 已知无 waiting 段（实时纯空着被抑制或已无空着）：即使主控未 settled/超限/过期，也安全清旧 pending，不落 abandoned/不计数/不发送。
-      await this.clearRequirementWakePending(agentId, pending.messageId);
+      // 已知无 waiting 段（实时纯空着被抑制或已无空着）：即使主控未 settled/超限/过期，也安全清旧 pending，不落 abandoned/不计数不发送 R112；
+      // R126 r6：若绑定未送达 merged ask，仅因租约让位时降级为独立 ask pending 保留，待 settled 后发送（绝不 abandonAskCarrier 丢失）。
+      await this.yieldRequirementWakePendingUnderLease(agentId, pending.messageId, snap, rt);
       if (decision!.hasDispatchableWork === true) rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
       return { kind: "cleared" };
     }
@@ -2826,7 +2858,7 @@ export class GoalEngine {
         if (!wake || !cur || cur.messageId !== pending.messageId || cur.hasEmptySegment !== undefined) return null;
         updated = {
           ...cur,
-          text: waitingOnly,
+          text: restoredWaiting!.text,
           hasEmptySegment: false,
           hasWaitingSegment: true,
           waitingOnlyText: waitingOnly,
@@ -2838,14 +2870,15 @@ export class GoalEngine {
         ? this.runtimes.get(agentId)!.lastDoc!.requirementWake!.pending!
         : null);
       if (!effective) return { kind: "deferred" };
-      return { kind: "migrated", payload: { pending: effective, text: waitingOnly, carriesEmptySegment: false } };
+      return { kind: "migrated", payload: { pending: effective, text: restoredWaiting!.text, carriesEmptySegment: false, includesMergedAsk: restoredWaiting!.includesAsk } };
     }
     // 重判无 waiting 段，但实时空着事实仍未知：保守暂缓，既不盲发旧全文也不错误清 pending。
     if (decision.hasDispatchableWork === null) {
       rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
       return { kind: "deferred" };
     }
-    await this.clearRequirementWakePending(agentId, pending.messageId);
+    // R126 r6：纯空着/无 waiting 让位仅因有效租约；若绑定未送达 merged ask，降级为独立 askGuardWake，不能 abandon 丢失。
+    await this.yieldRequirementWakePendingUnderLease(agentId, pending.messageId, snap, rt);
     if (decision.hasDispatchableWork === true) rt.requirementWakeLeaseUntil = activeLease.leaseUntil;
     return { kind: "cleared" };
   }
@@ -2856,7 +2889,10 @@ export class GoalEngine {
     pending: GoalRequirementWakePending,
   ): Promise<RequirementWakeDedicatedPayload | null> {
     const fallbackCarries: boolean | undefined = pending.hasEmptySegment === true ? true : pending.hasEmptySegment === false ? false : undefined;
-    const fallback: RequirementWakeDedicatedPayload = { pending, text: pending.text, carriesEmptySegment: fallbackCarries };
+    const fallback: RequirementWakeDedicatedPayload = {
+      pending, text: pending.text, carriesEmptySegment: fallbackCarries,
+      includesMergedAsk: pending.text.includes(ASK_WITHOUT_CARD_REMINDER_TEXT),
+    };
     if (this.disposed) return fallback;
     let snap: GoalAgentSnapshot | null | undefined;
     try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { return fallback; }
@@ -2867,23 +2903,30 @@ export class GoalEngine {
     if (!current || current.messageId !== pending.messageId) return null;
     if (!leaseRead.active) {
       const carries: boolean | undefined = current.hasEmptySegment === true ? true : current.hasEmptySegment === false ? false : undefined;
-      return { pending: current, text: current.text, carriesEmptySegment: carries };
+      const restored = this.restoreMergedAskText(snap.metadata, current.messageId, current.text);
+      return { pending: current, text: restored.text, carriesEmptySegment: carries, includesMergedAsk: restored.includesAsk };
     }
     // 旧格式（undefined）必须先经 resolveLegacyDedicatedPendingUnderLease 重判迁移；若并发/异常到达此处则暂缓不盲发。
     if (current.hasEmptySegment === undefined) return null;
     // 结构化纯 waiting-only（hasEmptySegment===false）：永不剥段/登记租约/延迟，哪怕标题含任何字面量。
-    if (current.hasEmptySegment !== true) return { pending: current, text: current.text, carriesEmptySegment: false };
+    if (current.hasEmptySegment !== true) {
+      const restored = this.restoreMergedAskText(snap.metadata, current.messageId, current.text);
+      return { pending: current, text: restored.text, carriesEmptySegment: false, includesMergedAsk: restored.includesAsk };
+    }
     const selection = resolveRequirementWakeLeasePayload(current, true);
     if (selection.action === "suppress") {
       rt.requirementWakeLeaseUntil = leaseRead.lease.leaseUntil;
-      await this.clearRequirementWakePending(agentId, pending.messageId);
+      // R126 r6：结构化纯空着专用 pending 仅因有效租约让位：空着段不出站，但绑定的未送达 merged ask 必须降级独立发送/保留，绝不 abandon 丢失。
+      await this.yieldRequirementWakePendingUnderLease(agentId, pending.messageId, snap, rt);
       return null;
     }
     if (selection.suppressedEmpty) {
       rt.requirementWakeLeaseUntil = leaseRead.lease.leaseUntil;
-      return { pending: current, text: selection.text, carriesEmptySegment: false };
+      const restored = this.restoreMergedAskText(snap.metadata, current.messageId, selection.text);
+      return { pending: current, text: restored.text, carriesEmptySegment: false, includesMergedAsk: restored.includesAsk };
     }
-    return { pending: current, text: selection.text, carriesEmptySegment: current.hasEmptySegment === true };
+    const restored = this.restoreMergedAskText(snap.metadata, current.messageId, selection.text);
+    return { pending: current, text: restored.text, carriesEmptySegment: current.hasEmptySegment === true, includesMergedAsk: restored.includesAsk };
   }
 
   /**
@@ -2904,7 +2947,11 @@ export class GoalEngine {
     };
   }
 
-  private async markRequirementWakeDelivered(agentId: string, messageId: string): Promise<boolean> {
+  private async markRequirementWakeDelivered(
+    agentId: string,
+    messageId: string,
+    options: { askDelivered?: boolean } = {},
+  ): Promise<boolean> {
     let marked = false;
     await this.patchGoal(agentId, (fresh, at) => {
       const pending = fresh.requirementWake?.pending;
@@ -2913,12 +2960,14 @@ export class GoalEngine {
       const turnId = pending.turnId !== undefined ? pending.turnId : (fresh.lastTurn?.turnId ?? null);
       return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: this.requirementWakeDeliveredState(fresh.requirementWake, pending.fingerprint, turnId, at) });
     });
-    // R125 r2：若 ask 自检合并进这条 R112 专用提醒，载体确认送达时同步收敛 ask pending → reminded。
-    if (marked) await this.completeAskCarrier(agentId, messageId);
+    // R125 r2 + R126 r6：仅当实际出站正文确已包含绑定该载体的 merged ask 段（或外部只读核对确认该载体已真实送达）才收敛 ask pending → reminded；
+    // 守卫空着段被租约让位、只发 waiting-only/独立 ask 时绝不假记 ask 已送达。
+    if (marked && options.askDelivered !== false) await this.completeAskCarrier(agentId, messageId);
     return marked;
   }
 
-  private async clearRequirementWakePending(agentId: string, messageId: string): Promise<void> {
+  /** R126 r6：仅移除 requirementWake.pending，不触碰 ask state（交由调用方按失效 vs 租约让位选择 abandon 或降级交棒）。 */
+  private async removeRequirementWakePendingOnly(agentId: string, messageId: string): Promise<boolean> {
     let cleared = false;
     await this.patchGoal(agentId, (fresh, at) => {
       const wake = fresh.requirementWake;
@@ -2927,7 +2976,92 @@ export class GoalEngine {
       const { pending: _pending, ...rest } = wake;
       return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: Object.keys(rest).length > 0 ? rest : undefined });
     });
+    return cleared;
+  }
+
+  private async clearRequirementWakePending(agentId: string, messageId: string): Promise<void> {
+    const cleared = await this.removeRequirementWakePendingOnly(agentId, messageId);
     if (cleared) await this.abandonAskCarrier(agentId, messageId);
+  }
+
+  /**
+   * R126 r6：仅因有效 CHO 租约让位空着段时，把绑定该载体（mode="merged" 同 messageId）但尚未送达的 ask 安全交棒/降级为独立
+   * askGuardWake pending：保留 dedupeKey/ask 正文，换独立身份 messageId、重置独立重试窗口；settled 时立即投递；running/未 settled 只落 pending。
+   * 独立 ask 走 R125 既有重试/恢复/送达记账，不受 requirement-wake 租约拦截，绝不假记 R112 reminded，也不会在租约到期后重复发 ask。
+   */
+  private async handoffMergedAskCarrier(agentId: string, carrierMessageId: string, options: { deliver: boolean }): Promise<AskGuardPending | null> {
+    if (this.disposed) return null;
+    let converted: AskGuardPending | null = null;
+    const written = await this.patchAskGuardState(agentId, (state, at) => {
+      const cur = state.pending;
+      if (!cur || cur.mode !== "merged" || cur.messageId !== carrierMessageId) return null;
+      const digest = createHash("sha256").update(cur.dedupeKey).digest("hex").slice(0, 16);
+      const record: AskGuardPending = {
+        dedupeKey: cur.dedupeKey,
+        messageId: `${ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX}${agentId}:${digest}:${this.nonce()}`,
+        text: cur.text,
+        at,
+        attempts: 0,
+        deadline: at + GOAL_REQUIREMENT_WAKE_CONFIRM_WINDOW_MS,
+        mode: "standalone",
+      };
+      converted = record;
+      return claimAskGuardPending(state, record);
+    });
+    const record = converted as AskGuardPending | null;
+    if (!written || !record) return null;
+    const rt = this.runtimes.get(agentId);
+    if (rt) rt.askPendingTracked = true;
+    if (options.deliver && rt) {
+      try {
+        await this.attemptStandaloneAskDelivery(agentId, rt, record, false);
+      } catch (error) {
+        this.fail("合并 ask 降级独立提醒发送", error);
+      }
+    }
+    return record;
+  }
+
+  /**
+   * R126 r6：有效租约让位/安全清理纯空着或旧格式载体时的统一 ask 保护入口。
+   * - 目标暂停/停止/不可见/归档，或 settled 但已有更新未处理真实用户消息 → 提醒本身失效：正常清 pending + abandonAskCarrier（r4 门控不变）；
+   * - 仅租约让位且目标活跃：清 requirement pending 但绝不 abandon ask；仍绑定的未送达 merged ask 降级独立 pending，
+   *   仅 settled 且无未处理用户消息时立即发送，否则保留待 settled（running/nextTurnPending/未知态绝不抢发）。
+   */
+  private async yieldRequirementWakePendingUnderLease(
+    agentId: string,
+    messageId: string,
+    snapshot: GoalAgentSnapshot | null | undefined,
+    rt: AgentRuntime,
+  ): Promise<void> {
+    let snap = snapshot;
+    if (!snap) {
+      try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { snap = null; }
+    }
+    let invalidated = false;
+    let deliverAsk = false;
+    if (snap) {
+      const goal = parseGoalDoc(snap.metadata, agentId);
+      const stopped = Boolean(goal?.obstruction && STOPPED_REASONS.has(goal.obstruction.reason));
+      if (this.isArchivedSnapshot(snap) || !goal || !goalVisible(goal) || goal.paused === true || stopped) {
+        invalidated = true;
+      } else {
+        const settled = (snap.status === "idle" || snap.status === "closed") && snap.nextTurnPending !== true;
+        if (settled) {
+          let unprocessedUser = true;
+          try { unprocessedUser = await this.hasUnprocessedUserMessage(agentId, goal.lastTurn?.turnId); } catch { unprocessedUser = true; }
+          if (unprocessedUser) invalidated = true;
+          else deliverAsk = true;
+        }
+      }
+    }
+    const removed = await this.removeRequirementWakePendingOnly(agentId, messageId);
+    if (!removed) return;
+    if (invalidated) {
+      await this.abandonAskCarrier(agentId, messageId);
+      return;
+    }
+    await this.handoffMergedAskCarrier(agentId, messageId, { deliver: deliverAsk });
   }
 
   /** 覆盖完整且已确认不存在空着需求（如主控派了带标签子会话但未改需求修订号）：清掉旧已提醒指纹，会话结束后可重新提醒。 */
@@ -3042,6 +3176,7 @@ export class GoalEngine {
     let effectivePending = pending;
     let outboundText = pending.text;
     let outboundCarriesEmpty: boolean | undefined = pending.hasEmptySegment === true ? true : pending.hasEmptySegment === false ? false : undefined;
+    let outboundIncludesAsk = false;
     let migratedUnderLease = false;
     if (pending.hasEmptySegment === undefined) {
       try {
@@ -3051,6 +3186,7 @@ export class GoalEngine {
           effectivePending = legacy.payload.pending;
           outboundText = legacy.payload.text;
           outboundCarriesEmpty = legacy.payload.carriesEmptySegment;
+          outboundIncludesAsk = legacy.payload.includesMergedAsk;
           migratedUnderLease = true;
         }
       } catch (error) {
@@ -3081,6 +3217,7 @@ export class GoalEngine {
       effectivePending = adjusted.pending;
       outboundText = adjusted.text;
       outboundCarriesEmpty = adjusted.carriesEmptySegment;
+      outboundIncludesAsk = adjusted.includesMergedAsk;
     } catch (error) {
       this.fail("需求守卫租约复查", error);
       return false;
@@ -3091,7 +3228,7 @@ export class GoalEngine {
         { carriesEmptySegment: outboundCarriesEmpty },
       );
       if (accepted) {
-        await this.markRequirementWakeDelivered(agentId, effectivePending.messageId);
+        await this.markRequirementWakeDelivered(agentId, effectivePending.messageId, { askDelivered: outboundIncludesAsk });
         return true;
       }
       // R126 r2：sendGoal 最后一道结构化租约闸门在 refresh 与 send 之间发现有效租约并拦下仍携带空着段的提醒：
@@ -3185,7 +3322,8 @@ export class GoalEngine {
       const leaseHere = currentSnap ? readRequirementWakeLease(currentSnap.metadata, agentId, now) : null;
       if (leaseHere?.active && resolveRequirementWakeLeasePayload(pending, true).action === "suppress") {
         rt.requirementWakeLeaseUntil = leaseHere.lease.leaseUntil;
-        await this.clearRequirementWakePending(agentId, pending.messageId);
+        // R126 r6：过期/超限纯空着结构化 pending 因有效租约让位时沿用统一 ask 保护：失效则 abandon，仅租约让位则独立交棒。
+        await this.yieldRequirementWakePendingUnderLease(agentId, pending.messageId, currentSnap, rt);
         return false;
       }
       await this.abandonRequirementWakePending(agentId, pending);
@@ -4159,18 +4297,12 @@ export class GoalEngine {
       let nextWake = fresh.requirementWake;
       let wakeChanged = false;
       const attached = fresh.requirementWake?.pending?.messageId === identity ? fresh.requirementWake.pending : undefined;
-      // R125 r5 合并适配：ask 自检随普通续跑/旧格式迁移载体落盘在独立 ask guard state（mode="merged"，同 messageId）。
-      // R126 结构化 resolver 重建守卫段后，从该结构化持久状态恢复 ask 段，避免重算覆盖丢掉 R125 的自检提醒；无 ask state 时零影响。
-      const mergedAsk = readAskGuardState(rawAgent?.metadata).pending;
-      const mergedAskText = mergedAsk?.mode === "merged" && mergedAsk.messageId === identity && typeof mergedAsk.text === "string" && mergedAsk.text.length > 0
-        ? mergedAsk.text
-        : undefined;
       if (attached && typeof attached.baseText === "string" && attached.baseText.length > 0) {
         const leaseNow = readRequirementWakeLease(rawAgent?.metadata, agentId, at);
         const selection = resolveRequirementWakeLeasePayload(attached, leaseNow.active);
         if (selection.action === "send") {
-          nextText = selection.text;
-          if (mergedAskText !== undefined) nextText = `${nextText}\n\n${mergedAskText}`;
+          // R125 r5/r6：与专用 pending 同源使用唯一 restoreMergedAskText，从 ask guard state 恢复同载体 merged ask，禁止只发重算后的守卫/续跑段。
+          nextText = this.restoreMergedAskText(rawAgent?.metadata, identity, selection.text).text;
           attemptBox.carriesEmptySegment = selection.suppressedEmpty ? false : attached.hasEmptySegment === true;
           if (leaseNow.active && attached.hasEmptySegment === true && selection.suppressedEmpty) {
             const rtNow = this.runtimes.get(agentId);
@@ -4225,7 +4357,7 @@ export class GoalEngine {
             const { pending: _pending, ...rest } = fresh.requirementWake ?? {};
             nextWake = Object.keys(rest).length > 0 ? rest as GoalRequirementWake : undefined;
           }
-          if (mergedAskText !== undefined) nextText = `${nextText}\n\n${mergedAskText}`;
+          nextText = this.restoreMergedAskText(rawAgent?.metadata, identity, nextText).text;
           wakeChanged = true;
           attemptBox.carriesEmptySegment = false;
         } else {
