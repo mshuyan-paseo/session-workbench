@@ -81,7 +81,10 @@ function inputError(input: QaAnswerInput | unknown): Error {
 
 /**
  * R122 问答回答服务：独立 metadata 键 + 共享 MetadataTransactionManager 原子事务。
- * 所有写操作新鲜读后只替换 QA 键；标记读态幂等且无变化零写入；移除/更新不存在 ID 明确报错。
+ * 所有写操作新鲜读后只替换 QA 键。R127 起用户「标已读」即直接移除该回答、「全部已读」即清空全部回答
+ * （含旧版 read:true 残留），仅真实删除/清空时写盘且永远保留 seq 单调不回退；
+ * remove RPC 与 markRead 复用同一移除逻辑，mark_unread 与 read/readAt 字段仅作滚动升级兼容保留。
+ * 无文档/未知 answerId 明确报错不静默成功，更新不存在 ID 同样报错。
  */
 export class QaAnswerService {
   private disposed = false;
@@ -179,23 +182,18 @@ export class QaAnswerService {
     });
   }
 
-  /** 标已读：已读幂等零写；未读写 read=true/readAt=now（不改 updatedAt/排序）。 */
+  /**
+   * R127 标已读即直接移除：从未读或旧版 read:true 残留都直接删除该回答并同步 items/order，
+   * 保留 seq 单调不回退；返回剩余计数与被移除前的原 item。与 remove 复用同一移除逻辑。
+   */
   async markRead(agentId: string, answerId: string): Promise<QaControlOutput> {
-    return this.store.transaction(agentId, async () => {
-      const doc = await this.store.readDocLocked(agentId);
-      if (!doc) throw new Error(`回答 ${answerId} 不存在`);
-      if (!Object.hasOwn(doc.items, answerId)) throw new Error(`回答 ${answerId} 不存在`);
-      const existing = doc.items[answerId]!;
-      if (existing.read === true) return { ok: true, ...countsOf(doc.items), item: existing };
-      const now = this.timestamp();
-      const item: QaAnswerItem = { ...existing, read: true, readAt: now };
-      const items = { ...doc.items, [answerId]: item };
-      await this.writeValidated(agentId, { ...doc, items });
-      return { ok: true, ...countsOf(items), item };
-    });
+    return this.removeAnswer(agentId, answerId);
   }
 
-  /** 标未读：未读幂等零写；已读写 read=false/readAt=null。 */
+  /**
+   * 标未读（滚动升级兼容保留）：仅可能作用于旧版已落盘的 read:true 残留（或旧端显式调用）；
+   * 未读幂等零写；已读翻回 read=false/readAt=null，不改 updatedAt/排序。
+   */
   async markUnread(agentId: string, answerId: string): Promise<QaControlOutput> {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
@@ -210,30 +208,28 @@ export class QaAnswerService {
     });
   }
 
-  /** 全部标已读：无文档/无未读幂等零写；否则所有未读一次性写 readAt=now。 */
+  /**
+   * R127 全部已读即清空全部回答：items 置 {}、order 置 []，保留 doc.seq 单调不回退；
+   * 包括任何旧版 read:true 残留一并清除。无文档或 items 本身为空时幂等零写并返回精确零计数。
+   */
   async markAllRead(agentId: string): Promise<QaControlOutput> {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) return { ok: true, unreadCount: 0, totalCount: 0 };
-      const entries: QaAnswerItem[] = [];
-      for (const key of Object.keys(doc.items)) {
-        if (Object.hasOwn(doc.items, key) && doc.items[key]) entries.push(doc.items[key]!);
-      }
-      if (!entries.some(item => !item.read)) return { ok: true, ...countsOf(doc.items) };
-      const now = this.timestamp();
-      const items: Record<string, QaAnswerItem> = {};
-      for (const id of Object.keys(doc.items)) {
-        if (!Object.hasOwn(doc.items, id)) continue;
-        const item = doc.items[id]!;
-        items[id] = item.read ? item : { ...item, read: true, readAt: now };
-      }
-      await this.writeValidated(agentId, { ...doc, items });
-      return { ok: true, ...countsOf(items) };
+      if (countsOf(doc.items).totalCount === 0) return { ok: true, unreadCount: 0, totalCount: 0 };
+      // 清空全部回答但保留 seq（历史最高已分配序号），后续新回答仍取 seq+1，绝不复用任何已删 ID。
+      await this.writeValidated(agentId, { ...doc, items: {}, order: [] });
+      return { ok: true, unreadCount: 0, totalCount: 0 };
     });
   }
 
-  /** 单条移除：删除 items 条目并同步 order；未知 ID 明确报错不静默成功。 */
+  /** 单条移除（保留 action remove 兼容）：与 markRead 复用同一移除逻辑，未知 ID/无文档明确报错。 */
   async remove(agentId: string, answerId: string): Promise<QaControlOutput> {
+    return this.removeAnswer(agentId, answerId);
+  }
+
+  /** markRead 与 remove 的唯一移除实现：删除 items 条目并同步 order，保留 seq；返回原 item 与剩余计数。 */
+  private async removeAnswer(agentId: string, answerId: string): Promise<QaControlOutput> {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) throw new Error(`回答 ${answerId} 不存在`);

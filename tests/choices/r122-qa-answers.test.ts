@@ -244,9 +244,6 @@ test("R122-S02/S15 传入已有 answerId 原位更新：ID/createdAt 稳定、�
     f.advance(100);
     await f.callTool("a1", answerInput({ question: "第二个问题", answer: "第二条回答", summary: "第二个摘要", detail: "第二个依据" }));
     f.advance(100);
-    await f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
-    assert.equal(storedQa(f).items["qa-1"].read, true);
-    f.advance(100);
 
     const updated = await f.callTool("a1", {
       answerId: "qa-1",
@@ -274,6 +271,31 @@ test("R122-S02/S15 传入已有 answerId 原位更新：ID/createdAt 稳定、�
     assert.equal(item.readAt, null);
     assert.deepEqual(doc.order, ["qa-1", "qa-2"], "更新后的回答按最新更新倒序置顶");
     assert.equal(doc.seq, 2, "更新不递增 seq");
+
+    // R127 滚动升级兼容：旧版本可能已把 qa-1 落盘为 read:true/readAt（历史残留），
+    // 原位更新仍必须将其重标未读并推进 updatedAt（既有文档兼容，不因新“标已读即移除”契约而失效）。
+    const legacyReadDoc = structuredClone(f.paseo.agents.get("a1")!.metadata[QA_KEY]) as any;
+    legacyReadDoc.items["qa-1"] = { ...legacyReadDoc.items["qa-1"], read: true, readAt: f.clock() };
+    f.paseo.ensureRecord("a1").metadata[QA_KEY] = legacyReadDoc;
+    f.advance(100);
+    const updatedAgain = await f.callTool("a1", {
+      answerId: "qa-1",
+      question: "旧版已读残留更新后的问题",
+      answer: "旧版已读残留更新后的回答",
+      summary: "更新后的结论二",
+      detail: "更新后的依据二",
+    });
+    assert.equal(updatedAgain.ok, true, JSON.stringify(updatedAgain));
+    assert.equal(updatedAgain.created, false);
+    assert.equal(updatedAgain.answerId, "qa-1");
+    assert.deepEqual([updatedAgain.unreadCount, updatedAgain.totalCount], [2, 2], "旧已读残留更新后重标未读");
+    const refreshed = (await loadShared()).qaAnswersDocSchema.parse(f.paseo.agents.get("a1")!.metadata[QA_KEY]);
+    assert.equal(refreshed.items["qa-1"].read, false, "旧版 read:true 原位更新后重标未读");
+    assert.equal(refreshed.items["qa-1"].readAt, null);
+    assert.equal(refreshed.items["qa-1"].createdAt, 1_900_000_000_000, "重复更新 createdAt 仍保持不变");
+    assert.equal(refreshed.items["qa-1"].updatedAt, f.clock(), "updatedAt 单调推进到本次时钟");
+    assert.deepEqual(refreshed.order, ["qa-1", "qa-2"]);
+    assert.equal(refreshed.seq, 2, "更新旧已读残留仍不递增 seq");
 
     const writes = f.paseo.calls.setMetadata.length;
     const missing = await f.callTool("a1", { answerId: "qa-999", question: "不存在", answer: "不能写入" });
@@ -379,8 +401,10 @@ test("R122-C05 容量淘汰：超过 30 条优先淘汰最老的已读回答（�
   } finally { await f2.dispose(); }
 });
 
-test("R122-S10/S11/S12/S13 控制 RPC：标已读/标未读/全部已读幂等且零冗余写入，移除更新计数/顺序，未知 id 明确报错", async () => {
+test("R122-S10/S11/S12/S13 控制 RPC（R127 新契约）：标已读/移除直接移除条目、全部已读清空且 seq 不回退；旧版 mark_unread 兼容幂等零写，未知 id 明确报错", async () => {
+  // 一、新契约：mark_read 即移除、remove 兼容保留、mark_all_read 清空全部、seq 永不回退/复用。
   const f = await qaFixture();
+  let doc: any;
   try {
     await f.callTool("a1", answerInput({ question: "问题一", answer: "回答一" }));
     f.advance(10);
@@ -392,57 +416,70 @@ test("R122-S10/S11/S12/S13 控制 RPC：标已读/标未读/全部已读幂等�
     const writes0 = f.paseo.calls.setMetadata.length;
     const read1 = await f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
     assert.equal(read1.ok, true);
-    assert.equal(read1.unreadCount, 2);
-    assert.equal(read1.totalCount, 3);
-    let doc: any = storedQa(f);
-    assert.equal(doc.items["qa-1"].read, true);
-    assert.equal(doc.items["qa-1"].readAt, f.clock());
-    assert.equal(doc.items["qa-1"].updatedAt, 1_900_000_000_000, "标已读不改变内容 updatedAt/排序");
-    assert.deepEqual(doc.order, ["qa-3", "qa-2", "qa-1"]);
-    assert.equal(f.paseo.calls.setMetadata.length, writes0 + 1);
+    assert.equal(read1.unreadCount, 2, "移除已读条目后只统计剩余回答");
+    assert.equal(read1.totalCount, 2);
+    assert.equal(read1.item.answerId, "qa-1");
+    assert.equal(read1.item.read, false, "返回被移除前原条目，不改成 read:true 留存");
+    assert.equal(read1.item.readAt, null);
+    doc = storedQa(f);
+    assert.equal(Object.hasOwn(doc.items, "qa-1"), false, "标已读直接移除 items 条目");
+    assert.equal(doc.items["qa-2"].read, false);
+    assert.equal(doc.items["qa-3"].read, false);
+    assert.deepEqual(doc.order, ["qa-3", "qa-2"], "order 同步移除");
+    assert.equal(doc.seq, 3, "标已读移除后 seq 不回退");
+    assert.equal(f.paseo.calls.setMetadata.length, writes0 + 1, "标已读必须真实写盘移除");
 
     const writes1 = f.paseo.calls.setMetadata.length;
     const readAgain = await f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
-    assert.deepEqual([readAgain.unreadCount, readAgain.totalCount], [2, 3]);
-    assert.equal(f.paseo.calls.setMetadata.length, writes1, "重复标已读幂等零写");
-    assert.equal(storedQa(f).items["qa-1"].readAt, f.clock(), "readAt 不漂移");
+    assert.equal(readAgain.ok, false, "已移除的 answerId 再标已读明确报错，不静默成功");
+    assert.match(readAgain.error, /不存在/);
+    assert.equal(f.paseo.calls.setMetadata.length, writes1, "未知/已移除 id 零写盘");
 
-    f.advance(10);
-    const unread1 = await f.callRpc({ agentId: "a1", action: "mark_unread", answerId: "qa-1" });
-    assert.deepEqual([unread1.unreadCount, unread1.totalCount], [3, 3]);
+    // remove RPC 兼容保留：与 mark_read 同样是移除，计数/顺序/seq 规则一致。
+    const removed = await f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-2" });
+    assert.equal(removed.ok, true);
+    assert.equal(removed.unreadCount, 1);
+    assert.equal(removed.totalCount, 1);
+    assert.equal(removed.item.answerId, "qa-2");
+    assert.equal(removed.item.read, false);
     doc = storedQa(f);
-    assert.equal(doc.items["qa-1"].read, false);
-    assert.equal(doc.items["qa-1"].readAt, null);
+    assert.equal(Object.hasOwn(doc.items, "qa-2"), false);
+    assert.deepEqual(Object.keys(doc.items), ["qa-3"]);
+    assert.deepEqual(doc.order, ["qa-3"]);
+    assert.equal(doc.seq, 3, "移除后 seq 不回退、不复用 ID");
     assert.equal(f.paseo.calls.setMetadata.length, writes1 + 1);
-    const writes2 = f.paseo.calls.setMetadata.length;
-    const unreadAgain = await f.callRpc({ agentId: "a1", action: "mark_unread", answerId: "qa-1" });
-    assert.deepEqual([unreadAgain.unreadCount, unreadAgain.totalCount], [3, 3]);
-    assert.equal(f.paseo.calls.setMetadata.length, writes2, "重复标未读幂等零写");
 
+    // 已删 qa-1/qa-2 绝不复用：新回答取 qa-4。
+    f.advance(10);
+    const p4 = await f.callTool("a1", answerInput({ question: "问题四", answer: "回答四", summary: undefined, detail: undefined }));
+    assert.equal(p4.ok, true);
+    assert.equal(p4.answerId, "qa-4", "标已读/移除删过的 ID 永不复用");
+    assert.deepEqual([p4.unreadCount, p4.totalCount], [2, 2]);
+    doc = storedQa(f);
+    assert.equal(doc.seq, 4);
+    assert.deepEqual(doc.order, ["qa-4", "qa-3"]);
+
+    // 全部已读：直接清空全部回答（items/order 归零）并保留 seq；不是逐条置 read:true。
+    const writes2 = f.paseo.calls.setMetadata.length;
     const all = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
     assert.equal(all.ok, true);
     assert.equal(all.unreadCount, 0);
-    assert.equal(all.totalCount, 3);
+    assert.equal(all.totalCount, 0);
     doc = storedQa(f);
-    for (const item of Object.values<any>(doc.items)) {
-      assert.equal(item.read, true);
-      assert.equal(typeof item.readAt, "number");
-      assert.equal(item.readAt, f.clock());
-    }
-    assert.equal(f.paseo.calls.setMetadata.length, writes2 + 1);
+    assert.deepEqual(doc.items, {}, "全部已读清空全部回答");
+    assert.deepEqual(doc.order, [], "order 同步清空");
+    assert.equal(doc.seq, 4, "清空后 seq 仍不回退");
+    assert.equal(f.paseo.calls.setMetadata.length, writes2 + 1, "有回答时全部已读真实写盘一次");
     const writes3 = f.paseo.calls.setMetadata.length;
     const allAgain = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual([allAgain.unreadCount, allAgain.totalCount], [0, 3]);
-    assert.equal(f.paseo.calls.setMetadata.length, writes3, "全部已读后重复调用零写");
+    assert.deepEqual([allAgain.ok, allAgain.unreadCount, allAgain.totalCount], [true, 0, 0]);
+    assert.equal(f.paseo.calls.setMetadata.length, writes3, "清空后重复全部已读幂等零写");
 
-    const removed = await f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-2" });
-    assert.equal(removed.ok, true);
-    assert.equal(removed.totalCount, 2);
-    assert.equal(removed.unreadCount, 0);
-    doc = storedQa(f);
-    assert.equal(doc.items["qa-2"], undefined);
-    assert.deepEqual(doc.order, ["qa-3", "qa-1"]);
-    assert.equal(doc.seq, 3, "移除后 seq 不回退、不复用 ID");
+    // 清空后新回答从 seq+1 继续，永不复用。
+    f.advance(10);
+    const p5 = await f.callTool("a1", answerInput({ question: "问题五", answer: "回答五", summary: undefined, detail: undefined }));
+    assert.equal(p5.answerId, "qa-5", "全部已读清空后新回答取原 seq+1");
+    assert.equal(storedQa(f).seq, 5);
 
     const writesBeforeMissing = f.paseo.calls.setMetadata.length;
     for (const input of [
@@ -463,6 +500,38 @@ test("R122-S10/S11/S12/S13 控制 RPC：标已读/标未读/全部已读幂等�
     assert.equal(f.paseo.calls.setMetadata.filter(call => call.agentId === "empty-agent").length, 0);
     assert.equal(f.paseo.calls.setMetadata.length, writesEmpty);
   } finally { await f.dispose(); }
+
+  // 二、滚动升级兼容：旧端仍可能发送 mark_unread；对已落盘旧 read:true 残留翻转未读并清 readAt、幂等零写。
+  const legacy = await qaFixture();
+  try {
+    const legacyDoc = storedDoc("a1", [
+      storedItem(1, { createdAt: 100, updatedAt: 200, read: true, readAt: 150 }),
+      storedItem(2, { createdAt: 300, updatedAt: 100, read: false, readAt: null }),
+    ]);
+    legacy.paseo.ensureRecord("a1").metadata[QA_KEY] = legacyDoc;
+    legacy.paseo.calls.setMetadata.length = 0;
+    const unread1 = await legacy.callRpc({ agentId: "a1", action: "mark_unread", answerId: "qa-1" });
+    assert.equal(unread1.ok, true);
+    assert.deepEqual([unread1.unreadCount, unread1.totalCount], [2, 2], "旧 read:true 标未读恢复未读计数");
+    doc = storedQa(legacy);
+    assert.equal(doc.items["qa-1"].read, false);
+    assert.equal(doc.items["qa-1"].readAt, null);
+    assert.equal(doc.items["qa-1"].updatedAt, 200, "mark_unread 不修改 updatedAt/排序");
+    assert.deepEqual(doc.order, ["qa-1", "qa-2"]);
+    assert.equal(legacy.paseo.calls.setMetadata.length, 1);
+    const writes2 = legacy.paseo.calls.setMetadata.length;
+    const unreadAgain = await legacy.callRpc({ agentId: "a1", action: "mark_unread", answerId: "qa-1" });
+    assert.deepEqual([unreadAgain.ok, unreadAgain.unreadCount, unreadAgain.totalCount], [true, 2, 2]);
+    assert.equal(legacy.paseo.calls.setMetadata.length, writes2, "重复标未读幂等零写");
+    const unreadAlreadyUnread = await legacy.callRpc({ agentId: "a1", action: "mark_unread", answerId: "qa-2" });
+    assert.deepEqual([unreadAlreadyUnread.ok, unreadAlreadyUnread.unreadCount, unreadAlreadyUnread.totalCount], [true, 2, 2]);
+    assert.equal(legacy.paseo.calls.setMetadata.length, writes2, "原本未读项标未读幂等零写");
+    // 兼容面 mark_unread 之后仍可用新契约 mark_read 直接移除。
+    const cleared = await legacy.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.totalCount, 1);
+    assert.equal(Object.hasOwn(storedQa(legacy).items, "qa-1"), false);
+  } finally { await legacy.dispose(); }
 });
 
 test("R122-S14 控制 RPC 严格 schema；损坏/归属不符文档 fail-closed 明确报错且绝不改写原数据", async () => {
@@ -707,12 +776,22 @@ test("R122-I01/I02 释放隔离：仅存在 QA metadata 时待确认汇总/活�
     assert.deepEqual(summarizePendingChoices(meta[CHOICES_METADATA_KEY], now, "a1").cardIds, ["c-1"]);
     assert.equal(summarizePendingChoices(meta[CHOICES_METADATA_KEY], now, "a1").count, 1);
     assert.ok(!(summarizePendingChoices(meta[CHOICES_METADATA_KEY], now, "a1").cardIds as string[]).includes("qa-1"));
-    // QA 状态操作/更新也不触碰 choices。
+    // QA 状态操作/更新也不触碰 choices：R127 起标已读即直接移除；remove RPC 仍保留且同样只动 QA 独占键。
     const choicesBefore = structuredClone(meta[CHOICES_METADATA_KEY]);
-    await f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
-    await f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-1" });
+    const readRemoved = await f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
+    assert.equal(readRemoved.ok, true);
+    assert.equal(Object.hasOwn(storedQa(f).items, "qa-1"), false, "标已读直接移除 QA 条目");
+    const second = await f.callTool("a1", answerInput({ question: "第二个问题", answer: "第二条回答", summary: undefined, detail: undefined }));
+    assert.equal(second.ok, true);
+    assert.equal(second.answerId, "qa-2", "移除 qa-1 后新回答取 qa-2，不复用已删 ID");
+    const removeCompat = await f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-2" });
+    assert.equal(removeCompat.ok, true, "remove RPC action 兼容保留");
+    assert.equal(Object.hasOwn(storedQa(f).items, "qa-2"), false);
+    assert.deepEqual(storedQa(f).items, {});
+    assert.deepEqual(storedQa(f).order, []);
+    assert.equal(storedQa(f).seq, 2);
     assert.deepEqual(f.paseo.agents.get("a1")!.metadata[CHOICES_METADATA_KEY], choicesBefore);
-    assert.equal((storedQa(f).items as any)["qa-1"], undefined);
+    assert.deepEqual(summarizePendingChoices(f.paseo.agents.get("a1")!.metadata[CHOICES_METADATA_KEY], now, "a1").cardIds, ["c-1"]);
   } finally { await f.dispose(); }
 });
 

@@ -408,7 +408,9 @@ export function useRpc(contract) {
 controls.callChoicesRpc = input => hostChoicesRpc(input);
 controls.callQaRpc = input => hostQaRpc(input);
 
-// R122：忠实问答控制 RPC（metadata 事务 + 幂等计数 + 失败注入），与真实 server/qa/service 同语义。
+// R122/R127：忠实问答控制 RPC（metadata 事务 + 失败注入），与真实 server/qa/service 同语义：
+// mark_read/remove 复用同一移除逻辑（删 items/order、保留 seq、返回原 item 与剩余计数）；
+// mark_all_read 清空全部回答（含旧版 read:true 残留）并保留 seq，空 items 幂等零写；mark_unread 仅作旧端兼容。
 function doQaRpc(input) {
   controls.qaCalls.push(input);
   if (qaFailure) { const message = qaFailure; qaFailure = null; return Promise.reject(new Error(message)); }
@@ -424,35 +426,26 @@ function doQaRpc(input) {
   }
   const now = Date.now();
   if (input.action === 'mark_all_read') {
-    let changed = false;
-    const items = { ...doc.items };
-    for (const [id, item] of Object.entries(items)) {
-      if (item.read !== true) { items[id] = { ...item, read: true, readAt: now }; changed = true; }
-    }
-    if (changed) controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
-    return Promise.resolve({ ok: true, ...countOf(changed ? items : doc.items) });
+    if (Object.keys(doc.items ?? {}).length === 0) return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
+    // 清空 items/order 但保留 doc.seq；旧版 read:true 残留也一并清空。
+    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items: {}, order: [] } });
+    return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
   }
   const answerId = input.answerId;
   const current = doc.items[answerId];
   if (!current) return Promise.reject(new Error(`回答 ${answerId} 不存在`));
-  if (input.action === 'mark_read') {
-    if (current.read === true) return Promise.resolve({ ok: true, ...countOf(doc.items) });
-    const items = { ...doc.items, [answerId]: { ...current, read: true, readAt: now } };
-    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
-    return Promise.resolve({ ok: true, ...countOf(items) });
+  if (input.action === 'mark_read' || input.action === 'remove') {
+    const items = { ...doc.items };
+    delete items[answerId];
+    const order = (doc.order ?? Object.keys(doc.items)).filter(id => id !== answerId);
+    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items, order } });
+    return Promise.resolve({ ok: true, ...countOf(items), item: current });
   }
   if (input.action === 'mark_unread') {
     if (current.read !== true) return Promise.resolve({ ok: true, ...countOf(doc.items) });
     const items = { ...doc.items, [answerId]: { ...current, read: false, readAt: null } };
     controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
-    return Promise.resolve({ ok: true, ...countOf(items) });
-  }
-  if (input.action === 'remove') {
-    const items = { ...doc.items };
-    delete items[answerId];
-    const order = (doc.order ?? Object.keys(doc.items)).filter(id => id !== answerId);
-    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items, order } });
-    return Promise.resolve({ ok: true, ...countOf(items) });
+    return Promise.resolve({ ok: true, ...countOf(items), item: items[answerId] });
   }
   return Promise.reject(new Error('unexpected qa action ' + input.action));
 }

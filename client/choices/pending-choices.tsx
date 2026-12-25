@@ -29,9 +29,7 @@ const MOBILE_PANEL_MAX_HEIGHT = 640;
 
 type QaActionRequest =
   | { action: "mark_read"; answerId: string }
-  | { action: "mark_unread"; answerId: string }
-  | { action: "mark_all_read" }
-  | { action: "remove"; answerId: string };
+  | { action: "mark_all_read" };
 
 export interface PendingChoiceState {
   doc: ChoicesDoc | null;
@@ -121,7 +119,7 @@ export function PendingChoicesPill({ agentId, openPopover, theme, host }: Plugin
 }
 
 /** 面板通用小按钮：兄弟节点 + 清晰可读前景色；移动端热区 ≥40。 */
-function PanelButton({ testID, label, accessibilityLabel, onPress, theme, compact, disabled = false, danger = false, expanded }: {
+function PanelButton({ testID, label, accessibilityLabel, onPress, theme, compact, disabled = false, expanded }: {
   testID: string;
   label: string;
   accessibilityLabel?: string;
@@ -129,7 +127,6 @@ function PanelButton({ testID, label, accessibilityLabel, onPress, theme, compac
   theme: PluginComposerPillPopoverProps["theme"];
   compact: boolean;
   disabled?: boolean;
-  danger?: boolean;
   expanded?: boolean;
 }) {
   const c = theme.colors;
@@ -148,7 +145,7 @@ function PanelButton({ testID, label, accessibilityLabel, onPress, theme, compac
         paddingVertical: compact ? 8 : 5,
         borderRadius: 6,
         borderWidth: 1,
-        borderColor: danger ? c.statusDanger : c.border,
+        borderColor: c.border,
         backgroundColor: pressed && !disabled ? c.surface2 : "transparent",
         justifyContent: "center",
         alignItems: "center",
@@ -156,15 +153,19 @@ function PanelButton({ testID, label, accessibilityLabel, onPress, theme, compac
         flexShrink: 0,
       })}
     >
-      <Text style={{ color: danger ? c.statusDanger : c.foreground, fontSize: sm, lineHeight: sm + 4, fontWeight: "500" }}>
+      <Text style={{ color: c.foreground, fontSize: sm, lineHeight: sm + 4, fontWeight: "500" }}>
         {label}
       </Text>
     </Pressable>
   );
 }
 
-/** R122 AI 回答卡片：默认展开的正文/折叠的 detail 均完全交官方 <Markdown> 渲染，容器 minWidth:0 限宽断行。 */
-function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onToggle, onToggleDetail, onMark, onRemove }: {
+/**
+ * R122 AI 回答卡片：默认展开的正文/折叠的 detail 均完全交官方 <Markdown> 渲染，容器 minWidth:0 限宽断行。
+ * R127：不再提供单独「移除」按钮（不接收移除回调、无危险色按钮），唯一操作「标已读」点击即由服务端直接移除该回答；
+ * 即使渲染的是旧版残留 read:true 历史条目，也固定显示「标已读」并同样直接移除，不再出现「标未读」。
+ */
+function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onToggle, onToggleDetail, onMark }: {
   item: QaAnswerItem;
   expanded: boolean;
   detailOpen: boolean;
@@ -174,7 +175,6 @@ function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onTogg
   onToggle: () => void;
   onToggleDetail: () => void;
   onMark: () => void;
-  onRemove: () => void;
 }) {
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
@@ -258,18 +258,9 @@ function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onTogg
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0, flexShrink: 0 }}>
             <PanelButton
               testID={`qa-answer-mark-read-${item.answerId}`}
-              label={item.read ? "标未读" : "标已读"}
+              label="标已读"
               onPress={onMark}
               disabled={busy}
-              theme={theme}
-              compact={compact}
-            />
-            <PanelButton
-              testID={`qa-answer-remove-${item.answerId}`}
-              label="移除"
-              onPress={onRemove}
-              disabled={busy}
-              danger
               theme={theme}
               compact={compact}
             />
@@ -282,12 +273,16 @@ function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onTogg
 
 /**
  * R122 双分区「问答面板」（桌面 440px 弹层 / 移动底抽屉）：
- * - 顶部栏「问答」+ 精简状态提示；未读 >0 时显示「全部已读」，始终有「关闭」；
+ * - 顶部栏「问答」+ 精简状态提示；R127 起只要还有 AI 回答（totalAnswers>0，含旧版 read:true 残留）就显示「全部已读」，
+ *   始终有「关闭」；「全部已读」一键清空全部回答（含旧残留），绝不让旧已读条卡死在列表里；
  * - 两类并存时紧凑分段「待我处理 (N)」「AI 回答 (M)」（未读圆点），默认先展待处理；
  *   仅有一类时直接展示该区、省掉标签；「待我处理」100% 复用原 ChoiceCardSurface；
  * - 「AI 回答」按 updatedAt 倒序，默认展开最新未读（无则最新），其余折叠；
- * - 标已读/标未读/全部已读/移除经 QA 控制 RPC 持久化，失败脱敏提示不丢状态、不锁死；
- * - 提交最后一张待处理卡：无任何 AI 回答沿用自动 close；有未读/历史回答则切到 AI 回答视图。
+ * - R127：每张回答卡只有唯一「标已读」按钮，点击固定走 mark_read RPC 由服务端直接移除该回答（无单独移除/标未读按钮）；
+ *   移除后立即从列表消失并回退展开下一条最新回答；「全部已读」走 mark_all_read 一键清空；
+ *   mark_unread/remove 仅保留服务端兼容供滚动升级旧端使用；失败脱敏提示不丢状态、不锁死按钮可重试；
+ * - 提交最后一张待处理卡：无任何 AI 回答沿用自动 close；还有未读回答或旧版已读残留则切到 AI 回答视图；
+ * - 移除/清空最后一条回答：仍有待处理卡则自动回「待我处理」，两区皆空则自动 close 并隐藏胶囊。
  */
 export function PendingChoicesPanel({ agentId, theme, layout, close, host }: PluginComposerPillPopoverProps) {
   const hostId = host?.id ?? "web";
@@ -342,14 +337,16 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
     prevPendingRef.current = pendingCount;
   }, [pendingCount, totalAnswers]);
 
-  // 两区皆空才自动关闭：仅有历史已读回答时绝不误关；有待处理时由 ChoiceCardSurface 提交/过期驱动计数。
+  // 两区皆空才自动关闭：仅剩旧版已读残留时绝不误关（仍可查看/标已读/全部已读清空）；有待处理时由 ChoiceCardSurface 提交/过期驱动计数。
   useEffect(() => {
     if (pendingCount === 0 && totalAnswers === 0) close();
   }, [pendingCount, totalAnswers, close]);
 
   // AI 回答修订状态变化（新增/移除/原位更新/读态切换）：清理已不存在 ID 的展开/详情态；
   // 新到未读、原位更新重标未读、已读→未读自动展开；用户主动折叠的同一修订不被重渲染强行展开；
-  // 若先前展开的唯一项被移除则回退展开最新未读/最新一条（用户主动折叠全部时 prev.size===0 不触发回退）。
+  // R127：若先前展开的项（唯一或全部）被移除，必须回退展开下一条最新回答（未读优先/否则最新一条），
+  // 即使用户此前手动折叠过该下一条也要重新展开，保证标已读移除当前条后自然接续阅读下一条；
+  // 用户主动折叠全部时 prev.size===0 且非首次加载仍不触发回退，保持 O-01 同版折叠不被强行展开。
   const qaStateKey = qaItems.map(item => `${item.answerId}:${item.updatedAt}:${item.read ? 1 : 0}`).join("|");
   useEffect(() => {
     const ids = new Set(qaItems.map(item => item.answerId));
@@ -380,7 +377,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       }
       if (next.size === 0 && qaItems.length > 0 && (prev.size > 0 || !hadItems)) {
         const first = qaItems.find(item => !item.read) ?? qaItems[0];
-        if (first && !dismissedRevisionRef.current.has(first.answerId)) next.add(first.answerId);
+        if (first) next.add(first.answerId);
       }
       if (next.size === prev.size && [...next].every(id => prev.has(id))) return prev;
       return next;
@@ -406,7 +403,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
         close();
         return;
       }
-      // 存在 AI 回答（未读新答优先，或历史已读可回看）：不强行关面板，自动切到 AI 回答视图。
+      // 存在 AI 回答（未读新答优先，或兼容保留的旧版已读残留）：不强行关面板，自动切到 AI 回答视图。
       setActiveTab("answers");
       return;
     }
@@ -498,7 +495,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
           ) : null}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {unreadCount > 0 ? (
+          {totalAnswers > 0 ? (
             <Pressable
               testID="qa-mark-all-read"
               accessibilityRole="button"
@@ -653,8 +650,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
               compact={compact}
               onToggle={() => toggleExpanded(item.answerId)}
               onToggleDetail={() => toggleDetail(item.answerId)}
-              onMark={() => { void runQaAction(`${item.read ? "unread" : "read"}:${item.answerId}`, { action: item.read ? "mark_unread" : "mark_read", answerId: item.answerId }); }}
-              onRemove={() => { void runQaAction(`remove:${item.answerId}`, { action: "remove", answerId: item.answerId }); }}
+              onMark={() => { void runQaAction(`read:${item.answerId}`, { action: "mark_read", answerId: item.answerId }); }}
             />
           ))}
         </ScrollView>

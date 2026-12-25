@@ -281,9 +281,11 @@ test("R122-M01/M02/U21/U25 单条未读回答：默认展开并直接用官方 <
     const detailToggle = renderer.root.findAll((n: any) => n.props?.testID === "qa-answer-detail-toggle-qa-1" && typeof n.props?.onPress === "function" && typeof n.type === "string")[0];
     expect(detailToggle.props.accessibilityState).toMatchObject({ expanded: true });
 
-    // 读态按钮 + 移除按钮清晰可见（标已读走 RPC）。
+    // R127：唯一读态按钮「标已读」清晰可见（走 mark_read RPC，成功即移除）；彻底没有单独移除按钮。
     expect(textById(renderer, "qa-answer-mark-read-qa-1")).toBe("标已读");
-    expect(textById(renderer, "qa-answer-remove-qa-1")).toBe("移除");
+    expect(hasTestId(renderer, "qa-answer-remove-qa-1")).toBe(false);
+    expect(renderer.root.findAll((n: any) => typeof n.props?.testID === "string" && n.props.testID.startsWith("qa-answer-remove-"))).toHaveLength(0);
+    expect(textById(renderer, "choices-pending-panel")).not.toContain("移除");
     await press(renderer, "qa-answer-mark-read-qa-1");
     expect(harness.rpcCalls.filter(call => call.name === QA_RPC)).toContainEqual({
       name: QA_RPC, input: { agentId: "agent-a", action: "mark_read", answerId: "qa-1" },
@@ -293,20 +295,25 @@ test("R122-M01/M02/U21/U25 单条未读回答：默认展开并直接用官方 <
   }
 });
 
-test("R122-U22/U23 无 summary/detail 的已读单条回答：默认展开正文、无未读强调、无 detail 开关、无全部已读按钮、按钮为标未读，状态为共 N 条", async () => {
+test("R122-U22/U23 无 summary/detail 的旧版已读单条残留：默认展开正文、无未读强调、无 detail 开关、仍显示全部已读按钮、唯一按钮为标已读，状态为共 N 条", async () => {
   setBoth(null, qaDoc([{ answerId: "qa-1", question: "只读回看", answer: "正文仅有 **重点**。", read: true, readAt: 1234 }]));
   const renderer = await renderStructure(h(PendingChoicesPanel, panelProps()));
   try {
     expect(textById(renderer, "choices-pending-title")).toBe("问答");
     expect(textById(renderer, "qa-panel-status")).toBe("共 1 条");
-    expect(hasTestId(renderer, "qa-mark-all-read")).toBe(false);
+    // R127：只要 totalAnswers>0 就显示全部已读（旧 read:true 残留也绝不能卡死在列表里）。
+    expect(hasTestId(renderer, "qa-mark-all-read")).toBe(true);
+    expect(textById(renderer, "qa-mark-all-read")).toBe("全部已读");
     expect(markdownNodes(renderer)).toHaveLength(1);
     expect(markdownNodes(renderer)[0].props.children).toBe("正文仅有 **重点**。");
     expect(hasTestId(renderer, "qa-answer-summary-qa-1")).toBe(false);
     expect(hasTestId(renderer, "qa-answer-unread-dot-qa-1")).toBe(false);
     expect(hasTestId(renderer, "qa-answer-unread-badge-qa-1")).toBe(false);
     expect(hasTestId(renderer, "qa-answer-detail-toggle-qa-1")).toBe(false);
-    expect(textById(renderer, "qa-answer-mark-read-qa-1")).toBe("标未读");
+    // R127：旧残留也固定显示唯一「标已读」，不再出现「标未读」或单独移除按钮。
+    expect(textById(renderer, "qa-answer-mark-read-qa-1")).toBe("标已读");
+    expect(textById(renderer, "qa-answer-remove-qa-1")).toBe("");
+    expect(renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "标未读")).toHaveLength(0);
     const toggle = renderer.root.findAll((n: any) => n.props?.testID === "qa-answer-toggle-qa-1" && typeof n.props?.onPress === "function")[0];
     expect(toggle.props.accessibilityState).toMatchObject({ expanded: true });
   } finally {
@@ -406,7 +413,7 @@ test("R122-U10/U11/U12 双分区：并存时显示紧凑分段 待我处理 (N) 
   }
 });
 
-test("R122-U12/U26 双分区但回答全已读：仍有 待我处理 (N) / AI 回答 (M) 分段，无未读圆点、无全部已读按钮；仅待处理单区时省掉标签", async () => {
+test("R122-U12/U26 双分区但仅旧版已读残留：仍有 待我处理 (N) / AI 回答 (M) 分段，无未读圆点、仍显示全部已读按钮；仅待处理单区时省掉标签", async () => {
   setBoth({ "c-1": pendingCard("c-1") }, qaDoc([{ answerId: "qa-1", read: true, updatedAt: 2000 }, { answerId: "qa-2", read: true, updatedAt: 1000 }]));
   {
     const renderer = await renderStructure(h(PendingChoicesPanel, panelProps()));
@@ -414,7 +421,9 @@ test("R122-U12/U26 双分区但回答全已读：仍有 待我处理 (N) / AI �
       expect(textById(renderer, "qa-tab-pending")).toBe("待我处理 (1)");
       expect(textById(renderer, "qa-tab-answers")).toBe("AI 回答 (2)");
       expect(hasTestId(renderer, "qa-tab-answers-dot")).toBe(false);
-      expect(hasTestId(renderer, "qa-mark-all-read")).toBe(false);
+      // R127：旧版 read:true 残留仍有 totalAnswers=2，顶部必须显示「全部已读」供一键清空。
+      expect(hasTestId(renderer, "qa-mark-all-read")).toBe(true);
+      expect(textById(renderer, "qa-mark-all-read")).toBe("全部已读");
       expect(textById(renderer, "qa-panel-status")).toBe("1待答");
     } finally { await unmountStructure(renderer); }
   }
@@ -431,7 +440,7 @@ test("R122-U12/U26 双分区但回答全已读：仍有 待我处理 (N) / AI �
   }
 });
 
-test("R122-U24/U16 标已读/标未读/移除按钮均走 QA RPC；失败展示脱敏错误且不锁死 UI，后续仍可重试", async () => {
+test("R122-U24/U16 唯一标已读按钮走 mark_read RPC（无标未读/移除按钮）；失败展示脱敏错误且不锁死 UI，后续仍可重试", async () => {
   setBoth(null, qaDoc([{ answerId: "qa-1", question: "重试测试", answer: "回答正文", read: false }]));
   let calls = 0;
   harness.rpcImpls[QA_RPC] = async () => {
@@ -457,17 +466,20 @@ test("R122-U24/U16 标已读/标未读/移除按钮均走 QA RPC；失败展示�
     const before = calls;
     await press(renderer, "qa-answer-mark-read-qa-1");
     expect(calls).toBe(before + 1);
-    // 标未读/移除按钮路由：无未读时展开项显示标未读；移除也发起 remove。
+    // R127：旧版 read:true 残留也只有一个「标已读」按钮，点击仍固定发 mark_read；绝无标未读/remove 按钮或 RPC。
     await unmountStructure(renderer);
     setBoth(null, qaDoc([{ answerId: "qa-1", answer: "已读回答", read: true }]));
     const second = await renderStructure(h(PendingChoicesPanel, panelProps()));
     try {
-      expect(textById(second, "qa-answer-mark-read-qa-1")).toBe("标未读");
+      expect(textById(second, "qa-answer-mark-read-qa-1")).toBe("标已读");
+      expect(hasTestId(second, "qa-answer-remove-qa-1")).toBe(false);
+      expect(second.root.findAll((n: any) => n.props?.accessibilityLabel === "标未读" || n.props?.accessibilityLabel === "移除")).toHaveLength(0);
       await press(second, "qa-answer-mark-read-qa-1");
-      await press(second, "qa-answer-remove-qa-1");
       const inputs = harness.rpcCalls.filter(call => call.name === QA_RPC).map(call => call.input);
-      expect(inputs).toContainEqual({ agentId: "agent-a", action: "mark_unread", answerId: "qa-1" });
-      expect(inputs).toContainEqual({ agentId: "agent-a", action: "remove", answerId: "qa-1" });
+      expect(inputs).toHaveLength(3);
+      for (const input of inputs) expect(input).toEqual({ agentId: "agent-a", action: "mark_read", answerId: "qa-1" });
+      expect(inputs.some(input => input.action === "mark_unread" || input.action === "remove")).toBe(false);
+      expect(hasTestId(second, "qa-panel-error")).toBe(true);
     } finally { await unmountStructure(second); }
   } catch (error) {
     await unmountStructure(renderer).catch(() => {});

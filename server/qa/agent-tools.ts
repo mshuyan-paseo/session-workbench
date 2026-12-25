@@ -5,7 +5,7 @@ import { guardQaPublishSession } from "./guards.ts";
 import type { QaAnswerService } from "./service.ts";
 
 const TOOL_DESCRIPTION = [
-  "当用户明确提问、请教原理/取舍/方案对比，或通过聊天批注发问时，除正常回复外调用 publish_qa_answer，把「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」沉淀到「问答面板」供随时回看。",
+  "当用户明确提问、请教原理/取舍/方案对比，或通过聊天批注发问时，除正常回复外调用 publish_qa_answer，把「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」发布到「问答面板」供用户查看；用户标已读后该回答会从面板移除。",
   "回答只用小标题/短列表/少量加粗，避免宽表格与大段原始日志；可选 summary 一句话结论、detail 折叠依据。",
   "新问答不传 answerId（生成 qa-N），补充完善传既有 answerId 原位更新并重标未读；不存在 answerId 明确报错。",
   "严禁把常规派单汇报、子会话回调、执行确认等非问答内容塞入面板；严禁子会话调用（仅交互式顶层根会话可用）。回答卡严禁代替待确认卡（request_user_choices）或用于绑定 waiting 需求。",

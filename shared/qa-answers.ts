@@ -10,10 +10,12 @@ import { z } from "zod";
  *
  * 文档经现有 MetadataTransactionManager 按 agentId 串行原子读写：
  *   { version:1, agentId, seq, order, items: Record<answerId, QaAnswerItem> }
- * - seq：已分配过的最大 qa-N 序号（新文档 0；首条为 qa-1；移除/更新不回退、不复用 ID）；
- * - order：按 updatedAt 倒序（同毫秒按序号倒序）的 answerId 展示顺序；
- * - read/readAt：新建或正文更新重标未读；标已读写 readAt，标未读清空 readAt；
- *   read 状态切换不修改 updatedAt，避免已读操作让列表跳动。
+ * - seq：已分配过的最大 qa-N 序号（新文档 0；首条为 qa-1；移除/清空/更新不回退、永不复用已删 ID）；
+ * - order：按 updatedAt 倒序（同毫秒按序号倒序）的 answerId 展示顺序；移除/清空时同步维护；
+ * - read/readAt（滚动升级兼容字段）：R127 起用户标已读即直接移除该回答、全部已读即清空全部回答
+ *   （包括旧版 read:true 残留），服务端不再产生新的 read:true；字段与 mark_unread 仍保留，
+ *   以兼容旧端调用与历史已读数据：新建或正文更新重标未读（read:false/readAt:null），
+ *   旧端 mark_unread 可将仍存在的旧已读残留翻回未读（不改 updatedAt），移除/清空始终保留 seq。
  */
 
 export const QA_ANSWERS_METADATA_KEY = "session-workbench-qa-answers";
@@ -255,7 +257,10 @@ export function listQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswerI
   return orderQaAnswers(doc.items);
 }
 
-/** 仅控制 RPC（标已读/标未读/全部已读/移除）；无 get/refresh 动作，客户端经 useAgent 实时读取 metadata。 */
+/**
+ * 仅控制 RPC（标已读/标未读/全部已读/移除）；R127 起 mark_read 与 remove 同为直接移除、mark_all_read 清空全部回答，
+ * mark_unread 仅作滚动升级兼容保留；无 get/refresh 动作，客户端经 useAgent 实时读取 metadata。
+ */
 export const qaControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: qaAgentIdSchema, action: z.literal("mark_read"), answerId: answerIdSchema }).strict(),
   z.object({ agentId: qaAgentIdSchema, action: z.literal("mark_unread"), answerId: answerIdSchema }).strict(),
@@ -291,7 +296,7 @@ export function buildQaAnswerPrompt(toolNames: readonly string[]): string | unde
   if (!toolNames.includes(QA_ANSWERS_TOOL)) return undefined;
   return [
     QA_ANSWERS_PROMPT_HEADING,
-    `1. 当用户明确提问、请教原理/取舍/方案对比，或通过聊天批注发问时，除正常回复外，必须调用 \`${QA_ANSWERS_TOOL}\` 将「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」沉淀到「问答面板」供用户随时回看；回答只用小标题/短列表/少量加粗，避免宽表格与大段原始日志；可选 summary 给一句话核心结论、detail 放默认折叠的依据/细节（answer≤6000字）。`,
+    `1. 当用户明确提问、请教原理/取舍/方案对比，或通过聊天批注发问时，除正常回复外，必须调用 \`${QA_ANSWERS_TOOL}\` 将「精炼问题 + 言简意赅、突出重点的极简 Markdown 回答」发布到「问答面板」；用户标已读后该回答会从面板移除，请确保回答自包含、简洁准确；回答只用小标题/短列表/少量加粗，避免宽表格与大段原始日志；可选 summary 给一句话核心结论、detail 放默认折叠的依据/细节（answer≤6000字）。`,
     "2. 新问答不传 answerId（程序生成 qa-N）；补充完善同一问答时传既有 answerId 原位更新并重标未读；传入不存在的 answerId 会明确报错。",
     "3. 严禁把常规派单汇报、子会话回调、执行确认等非问答内容塞入面板；严禁子会话调用（仅交互式顶层根会话可用，子会话请回报父会话/主控）。",
     "4. 回答卡只用于沉淀问答，严禁代替待确认卡（`request_user_choices`）或用于绑定 waiting 需求。",
