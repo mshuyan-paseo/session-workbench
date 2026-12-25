@@ -2168,6 +2168,37 @@ try {
     }, { CHOICES_KEY });
   });
 
+  await check('R111 桌面真实无头浏览器: 实时订阅出错立即退回状态未知（不把未知当0续跑），有界退避自动重建后恢复真实等待子任务状态', async () => {
+    const goalPill = () => page.locator('[data-testid="message-input-root"] button[aria-label^="会话目标"]');
+    const waitGoalLabel = (label, timeout = 5000) => page.waitForFunction(expected => document.querySelector('[data-testid="message-input-root"] button[aria-label^="会话目标"]')?.textContent?.trim() === expected, label, { timeout });
+    await page.evaluate(() => {
+      window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] });
+      window.fixture.seedGoal('a1', 'R111 真机回归目标：实时订阅断连重建前必须如实显示状态未知', {
+        lastTurn: { turnId: 'r111-turn-ref', outcome: 'completed', at: Date.now() - 1_000 },
+      });
+    });
+    await goalPill().waitFor({ state: 'visible' });
+    await waitGoalLabel('续跑中');
+    assert.equal(await goalPill().getAttribute('aria-label'), '会话目标 · 续跑中');
+    const listCallsBefore = await page.evaluate(() => window.fixture.liveListCalls());
+    // 已建立订阅触发 error：旧字段立即失效 → 状态未知，不得继续按 waitingOn=0 推断续跑/暂停。
+    await page.evaluate(() => window.fixture.breakLiveSubscription('subscription dropped token=live-browser-secret'));
+    await waitGoalLabel('状态未知');
+    assert.equal((await goalPill().innerText()).trim(), '状态未知', '订阅出错后目标胶囊必须立即如实显示状态未知');
+    assert.equal(await goalPill().getAttribute('aria-label'), '会话目标 · 状态未知');
+    // 断连期间宿主真实状态变化为等待 2 个子会话；重试返回的全量快照应自动恢复为等待子任务。
+    await page.evaluate(() => window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 2, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] }));
+    await waitGoalLabel('等待子会话', 6000);
+    assert.equal(await goalPill().getAttribute('aria-label'), '会话目标 · 等待子会话');
+    const listCallsAfter = await page.evaluate(() => window.fixture.liveListCalls());
+    assert.ok(listCallsAfter > listCallsBefore, `出错后应自动重新 list({subscribe}) 重建：before=${listCallsBefore} after=${listCallsAfter}`);
+    // 清理目标并还原实时字段，避免影响后续用例。
+    await page.evaluate(() => {
+      window.fixture.removeGoal('a1');
+      window.fixture.setAgentLive('a1', { status: 'idle', waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [] });
+    });
+  });
+
   await check('R78 真实无头浏览器：PC 目标胶囊悬停 title 收敛为极简短标题（整篇 Markdown/目标原文永不进入 tooltip）；桌面 GoalPanel 对齐移动端清爽卡片（1280 浅/深色 + 390px 截图与属性对比）', async () => {
     await mkdir(evidenceDir, { recursive: true });
     const R78_GOAL = '### 发布目标\n\n- 完成桌面确认卡片可读性根治\n- **对齐移动端清爽卡片风格**\n- 长正文独立滚动且顶部操作栏固定\n\n' + '背景与验收细节：目标面板在桌面端也需要舒适的字号、留白与按钮高度，悬停胶囊不再弹出盖满半屏的原始 Markdown 文本。'.repeat(14);

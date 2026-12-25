@@ -150,7 +150,9 @@ test("R196 缺陷1: running / waitingOn>0 优先保持运行中 / 等待子任�
   await unmountStructure(running);
 
   // waitingOn>0：经 GoalLiveStore 补齐实时等待字段 → 等待子任务（不能误报等待你确认）。
-  const { paseo, observers } = fakeListPaseo([]);
+  // R111：真实宿主观察已可用，必须已有该会话 extra 快照（waitingOn:0 为确定事实）才可派生等待你确认；
+  // 尚未拿到快照/重连窗口一律按状态未知处理，不再把 undefined 伪装成 0。
+  const { paseo, observers } = fakeListPaseo([{ agent: { id: "agent-a", waitingOn: 0, localWaitingOn: 0, nextTurnPending: false } }]);
   const store = createGoalLiveStore(paseo);
   await store.start();
   harness.clientState.agents = [agentSnapshot({ [GOAL_METADATA_KEY]: goal, [CHOICES_METADATA_KEY]: choices }, { status: "idle" })];

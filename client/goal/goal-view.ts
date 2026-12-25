@@ -85,12 +85,19 @@ export function useGoalRuntime(agentId: string, store?: GoalLiveStore | null): G
   // 同一 agentId 值未变化时引用稳定，React 自动 bail-out）。store 缺省用空 store 保证 hook 顺序。
   const activeStore = store ?? EMPTY_GOAL_LIVE_STORE;
   const extra = useSyncExternalStore(activeStore.subscribe, () => activeStore.getSnapshot(agentId));
+  // R111：真实宿主观察可用时，该会话 extra 尚未到达（首次订阅失败/在途）或订阅 error/关闭后正在退避重建
+  // → store 已清空快照，getSnapshot 返回 null。此时 waitingOn/localWaitingOn/nextTurnPending/pendingPermissions
+  // 全为未知，绝不能包装成确定的 undefined 让 decide 按 0/false 误判续跑/权限并错切暂停槽位；
+  // 直接以 live=null 交给唯一 decide 契约，如实返回 unknown（live_missing），保留「状态未知 · 继续」。
+  // 旧宿主/纯降级模式（无观察来源）保持仅 useAgent 字段的既有降级口径。
+  const liveObservationAvailable = typeof activeStore.isAvailable === "function" ? activeStore.isAvailable() : activeStore !== EMPTY_GOAL_LIVE_STORE;
+  const extraReady = !liveObservationAvailable || extra !== null;
   const [, forceRender] = useReducer((count: number) => count + 1, 0);
   // 派单 196：前端投影补齐待确认卡片状态（useAgent snapshot.metadata 与 store 全量 metadata 优选最新有效文档），
   // 否则服务端已 waiting_user 时前端仍按上一回合 completed 误显示「续跑中」。
   const now = Date.now();
   const pendingChoices = pendingChoicesLiveFromMetadata(snapshot?.metadata, extra?.metadata, now);
-  const live: GoalLiveSnapshot | null = goal && snapshot ? {
+  const live: GoalLiveSnapshot | null = goal && snapshot && extraReady ? {
     status: snapshot.status,
     backgroundWork: snapshot.backgroundWork ?? null,
     nextTurnPending: extra?.nextTurnPending,

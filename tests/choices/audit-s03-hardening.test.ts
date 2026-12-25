@@ -118,14 +118,24 @@ test("S-03 并发幂等：submit 在途/完成后并发重复提交只发送一�
   try {
     const first = service.submit("a1", "c-1", "ok", ["opt-a"]);
     await started;
-    // 发送在途时第二个提交到达：阶段 1 已落盘 submission，直接幂等返回既有提交态，不再 send。
-    const second = await service.submit("a1", "c-1", "ok", ["opt-b"]);
-    assert.equal(second.state, "submitted");
-    assert.deepEqual(second.submission?.selectedIds, ["opt-a"], "首写获胜，第二次选择不覆盖");
+    // R110：发送在途时第二个提交到达：阶段 1 已落盘 pending（非 sent），只能合并等待同一 attempt，
+    // 绝不提前伪造 submitted，也不得触发第二条消息。
+    let secondSettled = false;
+    const secondPromise = service.submit("a1", "c-1", "ok", ["opt-b"]).then(view => {
+      secondSettled = true;
+      return view;
+    });
+    await delay(25);
+    assert.equal(secondSettled, false, "在途并发提交必须等待既有发送结果，不得提前返回伪 submitted");
+    const mid = paseo.readDoc("a1")!.cards["c-1"].submission!;
+    assert.equal((mid as any).delivery, "pending", "在途持久化只能处于 pending");
     assert.equal(calls, 1, "在途重复提交不得触发第二条消息");
     release();
     const out = await first;
+    const second = await secondPromise;
     assert.equal(out.state, "submitted");
+    assert.equal(second.state, "submitted");
+    assert.deepEqual(second.submission?.selectedIds, ["opt-a"], "首写获胜，第二次选择不覆盖");
     assert.equal(calls, 1);
     const third = await service.submit("a1", "c-1", "ok", ["opt-b"]);
     assert.equal(third.state, "submitted");

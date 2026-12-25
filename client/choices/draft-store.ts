@@ -78,7 +78,7 @@ export function clearChoiceDraftsForAgent(hostId: string, agentId: string): void
   if (changed) emit();
 }
 
-/** 只清理已不可能再作答的卡：提交成功（含 send_failed）、撤回/已解决、过期或会话归档。 */
+/** 只清理已不可能再作答的卡：提交已记录（发送中 pending/已送达/发送失败）、撤回/已解决、过期或会话归档。 */
 export function pruneChoiceDrafts(
   hostId: string,
   agentId: string,

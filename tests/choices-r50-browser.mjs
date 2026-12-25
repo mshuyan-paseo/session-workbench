@@ -351,6 +351,31 @@ try {
     assert.ok((await submittedCard.innerText()).includes('发送所选 · 1 项'));
   });
 
+  await check('R110 桌面1280: pending 回传在途时间线显示发送中…而非已提交/发送失败，不提供重试且不计入待确认', async () => {
+    await seed(page, [{
+      input: multiInput('R110 发件中：保留选择等待回传'),
+      opts: {
+        submission: {
+          action: 'send_selected', selectedIds: ['opt-a'], note: '保留说明',
+          messageId: 'session-workbench:choices:a1:c-1', submittedAt: Date.now() - 500,
+          delivery: 'pending', sendFailed: false,
+        },
+      },
+    }], { mountTimeline: true });
+    assert.equal(await pill(page).count(), 0, 'pending 已记录选择不再计入待确认胶囊');
+    const card = page.locator('[data-testid="timeline-host"] [data-testid^="choice-card-"]').first();
+    await card.waitFor({ state: 'visible' });
+    assert.ok(await card.getByText('发送中…', { exact: true }).first().isVisible(), 'pending 必须显示独立发送中状态');
+    assert.equal(await card.getByText('已提交', { exact: true }).count(), 0, 'pending 绝不可标成已提交完成态');
+    assert.equal(await card.getByText('发送失败', { exact: true }).count(), 0, 'pending 不是失败态');
+    assert.equal(await card.getByRole('button', { name: '重试', exact: true }).count(), 0, '发送中不提供失败重试入口');
+    assert.equal(await card.getByRole('button', { name: '发送所选', exact: true }).count(), 0, '发送中不提供可再次提交的按钮');
+    assert.equal(await card.getByRole('checkbox').count(), 0, '发送中历史卡只读');
+    const summary = await card.innerText();
+    assert.ok(summary.includes('发送所选 · 1 项'), '保留原选择摘要');
+    assert.ok(summary.includes('补充说明：保留说明'), '保留原说明摘要');
+  });
+
   await check('R50 桌面1280: 归档会话清理草稿并隐藏胶囊', async () => {
     await seed(page, [{ input: multiInput('归档清理：选择待办', { allowNote: true }) }]);
     await pill(page).click();

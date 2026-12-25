@@ -27,10 +27,46 @@ export function createFakePaseo() {
     refresh: [] as string[],
     setMetadata: [] as Array<{ agentId: string; patch: Record<string, unknown> }>,
     send: [] as Array<{ agentId: string; text: string; messageId?: string; activeTurnBehavior?: string }>,
+    timelineRefetch: [] as Array<{ agentId: string; options?: any }>,
   };
   const failWrites = new Map<string, Error>();
   const failReads = new Map<string, Error>();
+  /** R110：按真实 Paseo 0.22.4 fetch_agent_timeline_response 形状记录已提交的用户消息。 */
+  const timelines = new Map<string, any[]>();
+  let timelineError: Error | null = null;
+  /** R2：畸形时间线响应注入（缺 entries / entries 非数组等），直接作为 refetch 返回值。 */
+  let timelineResponseOverride: any = undefined;
   let sendFailure: Error | null = null;
+  interface TimelineRowOptions {
+    /** 默认生成有效 accepted turnId；显式 null 省略该字段（rejected wire 投影）；空串/非字符串用于畸形用例。 */
+    turnId?: unknown;
+    item?: Record<string, unknown>;
+    entry?: Record<string, unknown>;
+  }
+  const pushTimelineUserMessage = (
+    agentId: string,
+    messageId: string,
+    text = "<session-workbench-choices submitted>",
+    options: TimelineRowOptions = {},
+  ) => {
+    const rows = timelines.get(agentId) ?? [];
+    const row: any = {
+      provider: "test",
+      item: { type: "user_message", text, messageId, clientMessageId: messageId, ...(options.item ?? {}) },
+      timestamp: new Date().toISOString(),
+      seqStart: rows.length + 1,
+      seqEnd: rows.length + 1,
+      sourceSeqRanges: [{ startSeq: rows.length + 1, endSeq: rows.length + 1 }],
+      collapsed: [],
+      ...(options.entry ?? {}),
+    };
+    // 真实 accepted 入回合记录必带非空 turnId（agent-manager.js recordSubmittedPrompt options.turnId）。
+    if (options.turnId === null) delete row.turnId;
+    else if (options.turnId !== undefined) row.turnId = options.turnId;
+    else row.turnId = `turn-accepted-${rows.length + 1}`;
+    rows.push(row);
+    timelines.set(agentId, rows);
+  };
   const ensureRecord = (agentId: string): FakeAgentRecord => {
     let record = agents.get(agentId);
     if (!record) { record = { metadata: {}, labels: {} }; agents.set(agentId, record); }
@@ -55,6 +91,14 @@ export function createFakePaseo() {
       async get(agentId: string) {
         const record = agents.get(agentId) ?? ensureRecord(agentId);
         return record.deleted ? null : snapshotOf(agentId);
+      },
+      async list(_options?: any) {
+        const entries: Array<{ agent: any }> = [];
+        for (const agentId of agents.keys()) {
+          const snapshot = snapshotOf(agentId);
+          if (snapshot) entries.push({ agent: snapshot });
+        }
+        return { entries, pageInfo: { hasMore: false }, requestId: "test-list" };
       },
       ref(agentId: string) {
         return {
@@ -85,6 +129,35 @@ export function createFakePaseo() {
           async send(text: string, options?: { messageId?: string; activeTurnBehavior?: string }) {
             calls.send.push({ agentId, text, messageId: options?.messageId, activeTurnBehavior: options?.activeTurnBehavior });
             if (sendFailure) { const failure = sendFailure; sendFailure = null; throw failure; }
+            // 成功受理后宿主时间线会记录确定性 messageId；恢复扫描据此判定已送达。
+            if (options?.messageId) pushTimelineUserMessage(agentId, options.messageId, text.split("\n")[0] ?? text);
+          },
+          timeline: {
+            async refetch(options?: any) {
+              calls.timelineRefetch.push({ agentId, options });
+              if (timelineError) throw timelineError;
+              if (timelineResponseOverride !== undefined) return timelineResponseOverride;
+              const entries = [...(timelines.get(agentId) ?? [])];
+              return {
+                type: "fetch_agent_timeline_response",
+                payload: {
+                  agentId,
+                  direction: options?.direction ?? "tail",
+                  projection: "projected",
+                  entries,
+                  hasOlder: false,
+                  hasNewer: false,
+                  startCursor: entries.length ? { epoch: "test", seq: entries[0].seqStart } : null,
+                  endCursor: entries.length ? { epoch: "test", seq: entries[entries.length - 1].seqEnd } : null,
+                  error: null,
+                },
+                entries,
+                hasOlder: false,
+                startCursor: entries.length ? { epoch: "test", seq: entries[0].seqStart } : null,
+                endCursor: entries.length ? { epoch: "test", seq: entries[entries.length - 1].seqEnd } : null,
+                error: null,
+              };
+            },
           },
           current() {
             const record = agents.get(agentId);
@@ -97,6 +170,9 @@ export function createFakePaseo() {
   return {
     api, agents, calls, failWrites, failReads, ensureRecord,
     failNextSend(message: string) { sendFailure = new Error(message); },
+    setTimelineFailure(error: Error | null) { timelineError = error; },
+    setTimelineResponse(response: any) { timelineResponseOverride = response; },
+    pushTimelineUserMessage,
     seedDoc(agentId: string, doc: ChoicesDoc) { ensureRecord(agentId).metadata[CHOICES_METADATA_KEY] = doc; },
     readDoc(agentId: string): ChoicesDoc | null {
       const raw = agents.get(agentId)?.metadata[CHOICES_METADATA_KEY];

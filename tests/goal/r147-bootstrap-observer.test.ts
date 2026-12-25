@@ -16,10 +16,16 @@ function fakeServer() {
   return { hooks, handlers, server: { addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); }, handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); return () => handlers.delete(contract.name); } } };
 }
 function fakePaseo() {
-  const calls = { list: 0, send: 0, setMetadata: 0 };
+  const calls = { list: 0, goalList: 0, send: 0, setMetadata: 0 };
   const subscription = { release: async () => {}, subscribe: () => () => {} };
   const paseo = { agents: Object.assign({
-    async list() { calls.list += 1; return { entries: [], pageInfo: { hasMore: false }, subscription }; },
+    async list(options: any) {
+      calls.list += 1;
+      // R110：choices 启动恢复也会用 agents.list 分页枚举待发记录（includeBackground:true 且无 subscribe）；
+      // 此处单独统计目标引擎的 startObservation（带 subscribe）/startupScan（无 includeBackground）调用次数。
+      if (options?.subscribe || options?.filter?.includeBackground !== true) calls.goalList += 1;
+      return { entries: [], pageInfo: { hasMore: false }, subscription };
+    },
   }, { ref() { return { refresh: async () => null, send: async () => { calls.send += 1; }, setMetadata: async () => { calls.setMetadata += 1; }, timeline: { refetch: async () => ({ entries: [] }) } }; }, }), requirements: {} };
   return { paseo, calls };
 }
@@ -61,8 +67,8 @@ test("147-S/B1-S3 自举只调用内部 goal.wake：首次失败退避恢复；�
   assert.equal(f.handlers.size, 9, "新增内部 RPC 与 R48 多选卡片控制 RPC 后共 9 个；不暴露客户端发送入口");
   await flush(); assert.equal(wakeCalls, 1, "贡献后异步首次自举"); assert.ok(logs.length === 1 && logs[0]!.includes("将退避重试"), "首次失败记一次脱敏日志");
   clock.advance(500); await flush(); assert.equal(wakeCalls, 2, "0.5秒后恢复重试"); assert.equal(bound, true);
-  await flush(); assert.equal(calls.list, 2, "startObservation + startupScan 各列一次，无重复绑定/扫描"); assert.equal(calls.send, 0, "唤醒路径不发消息"); assert.equal(calls.setMetadata, 0, "唤醒路径不读写元数据");
-  assert.equal(f.handlers.get("session-workbench.goal.wake")!({}, { paseo }), true); await flush(); assert.equal(calls.list, 2, "再次 wake 已绑定不重复扫描");
+  await flush(); assert.equal(calls.goalList, 2, "startObservation + startupScan 各列一次，无重复绑定/扫描"); assert.equal(calls.send, 0, "唤醒路径不发消息"); assert.equal(calls.setMetadata, 0, "唤醒路径不读写元数据");
+  assert.equal(f.handlers.get("session-workbench.goal.wake")!({}, { paseo }), true); await flush(); assert.equal(calls.goalList, 2, "再次 wake 已绑定不重复扫描");
   await cleanup(); assert.equal(clock.pending(), 0, "dispose 后零退避定时器"); assert.equal(f.hooks.size, 0); assert.equal(clock.pending(), 0);
 });
 
@@ -73,8 +79,8 @@ test("147-S/B1-S4 hook 先到：立即绑定一次、取消在途自举并中止
   await flush(); assert.equal(wakeCalls, 1);
   const turnBefore = f.hooks.get("agent.turn.before")!; await turnBefore({ agent: { id: "a", provider: "claude" }, turnId: null }, { paseo });
   assert.equal(aborted, true, "hook bind 立即 abort 自举连接"); rejectWake(new Error("aborted")); await flush();
-  assert.equal(calls.list, 2, "hook 绑定启动观察+扫描各一次"); assert.equal(wakeCalls, 1, "取消后在途自举失败不再排重试"); assert.equal(clock.pending(), 0, "已绑定后自举定时器为零");
-  assert.equal(f.handlers.get("session-workbench.goal.wake")!({}, { paseo }), true); await flush(); assert.equal(calls.list, 2, "wake 返回已绑定，不二次 bind/scan"); assert.equal(calls.send, 0); assert.equal(calls.setMetadata, 0);
+  assert.equal(calls.goalList, 2, "hook 绑定启动观察+扫描各一次"); assert.equal(wakeCalls, 1, "取消后在途自举失败不再排重试"); assert.equal(clock.pending(), 0, "已绑定后自举定时器为零");
+  assert.equal(f.handlers.get("session-workbench.goal.wake")!({}, { paseo }), true); await flush(); assert.equal(calls.goalList, 2, "wake 返回已绑定，不二次 bind/scan"); assert.equal(calls.send, 0); assert.equal(calls.setMetadata, 0);
   await cleanup(); assert.equal(clock.pending(), 0);
 });
 

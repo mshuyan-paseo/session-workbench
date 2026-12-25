@@ -180,6 +180,17 @@ controls.setAgentLive = (agentId, patch) => {
     try { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: { id: agentId, ...patch } } }); } catch {}
   }
 };
+/** 派单 240-R R111：真实浏览器证据可注入首次/后续 list({subscribe}) 失败与已建立订阅断连。 */
+controls.failNextLiveList = (count = 1, message = 'live subscription list failed') => {
+  liveListFailuresRemaining = count;
+  liveListFailureMessage = message;
+};
+controls.breakLiveSubscription = (message = 'subscription dropped') => {
+  for (const observer of [...(liveObservers.get('s1') ?? [])]) {
+    try { observer.error?.(new Error(message)); } catch {}
+  }
+};
+controls.liveListCalls = () => liveListCalls;
 export const useAgent = (id, selector) => {
   useFixtureRevision();
   const agentId = typeof id === 'string' ? id : (id && id.id) || 'a1';
@@ -605,8 +616,28 @@ export function createClient(hostId = 's1') {
     paseo: {
       agents: {
         async list() {
+          liveListCalls += 1;
+          if (liveListFailuresRemaining > 0) {
+            liveListFailuresRemaining -= 1;
+            throw new Error(liveListFailureMessage);
+          }
+          // R111：重连/退避重试返回宿主全量快照（含该会话最近一次 setAgentLive 的真实字段）。
+          const entries = [];
+          for (const snap of agentSnapshots.values()) {
+            if (!('waitingOn' in snap) && !('nextTurnPending' in snap) && !('pendingPermissions' in snap)) continue;
+            entries.push({
+              agent: {
+                id: snap.id, workspaceId: snap.workspaceId, title: snap.title, status: snap.status,
+                backgroundWork: snap.backgroundWork, metadata: snap.metadata,
+                ...('waitingOn' in snap ? { waitingOn: snap.waitingOn } : {}),
+                ...('localWaitingOn' in snap ? { localWaitingOn: snap.localWaitingOn } : {}),
+                ...('nextTurnPending' in snap ? { nextTurnPending: snap.nextTurnPending } : {}),
+                ...('pendingPermissions' in snap ? { pendingPermissions: snap.pendingPermissions } : {}),
+              },
+            });
+          }
           return {
-            entries: [], pageInfo: { hasMore: false },
+            entries, pageInfo: { hasMore: false },
             subscription: {
               ready: Promise.resolve(),
               subscribe(observer) { const set = liveObservers.get(hostId) ?? new Set(); set.add(observer); liveObservers.set(hostId, set); return () => set.delete(observer); },
@@ -620,6 +651,9 @@ export function createClient(hostId = 's1') {
 }
 export const client = createClient('s1');
 const liveObservers = new Map();
+let liveListCalls = 0;
+let liveListFailuresRemaining = 0;
+let liveListFailureMessage = 'live subscription list failed';
 controls.attachmentSources = registrationFor('s1').attachmentSources;
 /**
  * R80：对齐宿主 0.22.4 PluginComposerPillItems（模块 3679）的胶囊帧与桌面/移动弹层语义：
