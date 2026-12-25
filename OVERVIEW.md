@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.7.1（2026-12-25）
 
 - **240-SW-r127 / R127：问答面板 AI 回答标已读即直接移除，取消单独移除按钮（分支 `feat/r127-qa-read-removes`，基线 v0.7.0 `5e2c7dd`，版本保持 `0.7.0`；不改 `package.json`/锁文件/manifest/共享脱敏母版/向量/`choice-card.tsx`/`description-overflow.ts`，不发版、不装插件）**：
   - **服务端（`server/qa/service.ts`）**：`markRead` 不再只置 `read:true/readAt` 留存，而是与 `remove` RPC 复用同一 `removeAnswer` 逻辑直接从 `items/order` 删除条目并保留 `doc.seq`，返回剩余计数与原 `item`；`markAllRead` 直接把 `items` 置 `{}`、`order` 置 `[]` 清空全部回答（含旧版 `read:true` 残留）并保留 `seq`，无文档/空 `items` 幂等零写返回精确零计数；新回答永不复用已删 ID。`remove` action 兼容保留，`mark_unread` 与 `read/readAt` schema 仅作滚动升级兼容保留；未知/已删 `answerId` 明确报错零写。`shared/qa-answers.ts`/`server/qa/agent-tools.ts` 提示词、工具描述与注释同步为“用户标已读后该回答会从面板移除”，工具 schema 与既有 r3/r4 等安全校验零回归。
