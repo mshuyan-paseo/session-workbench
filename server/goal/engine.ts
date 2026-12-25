@@ -1057,11 +1057,22 @@ export class GoalEngine {
     now: number,
     extra: Partial<GoalDoc>,
   ): GoalDoc {
-    const base = existing ?? newGoalDoc(agentId, text, now);
+    // R109：只有仍活跃可见（active && archivedAt === null）的旧目标才算“整体替换”；
+    // completed/deleted/cancelled（或已归档）的旧文档只是历史记录，此时写入的是全新目标，
+    // 不能沿用旧目标的执行事实与创建时间。
+    const activeExisting = goalVisible(existing) ? existing : null;
+    const base = activeExisting ?? newGoalDoc(agentId, text, now);
     return stripUndefinedDeep({
       ...this.scrubExecution(agentId, base, { resetProgress: true, clearSuspension: true, clearWaiting: true, clearRequirementWake: true }),
       text, active: true, status: "active", archivedAt: null,
-      revision: existing ? existing.revision + 1 : 1, createdAt: existing?.createdAt ?? now, updatedAt: now,
+      // revision 契约（R109 核查）：REQ-18/REQ-20、start.test「start 允许：目标已完成/已删除（非生效）时可新建，revision 递增」
+      // 与既有 set 通知 messageId 断言均要求修订号单调递增；通知 messageId 形状为
+      // session-workbench:<goal-set|goal-update>:<agentId>:<revision>:<nonce>，生产 nonce 每次取 randomUUID 片段（同 revision 也不会同 id），
+      // 但关闭后重设仍沿用 existing.revision + 1、绝不回退到 1：保持同一会话的修订号永不回卷，避免与旧目标的历史消息标识混淆。
+      revision: existing ? existing.revision + 1 : 1,
+      // createdAt 契约（R109）：仅活跃旧目标被整体替换时沿用原 createdAt；旧目标已关闭后新建的全新目标取本次 now。
+      createdAt: activeExisting ? activeExisting.createdAt : now,
+      updatedAt: now,
       nativeGoalProvider: null, lastTurn: undefined, origin: "user", rationale: undefined, triggerMessageId: undefined, history: undefined,
       ...extra,
     });
@@ -1075,7 +1086,7 @@ export class GoalEngine {
     await this.options.tx.run(agentId, async tx => {
       const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
       const now = this.clock.now();
-      if (existing && existing.active && existing.archivedAt === null && existing.text === command.text) {
+      if (goalVisible(existing) && existing.text === command.text) {
         if (existing.lastActiveProvider !== provider || existing.lastActiveModel !== model) {
           const patched = { ...existing, lastActiveProvider: provider, lastActiveModel: model, updatedAt: now };
           await tx.write({ [GOAL_METADATA_KEY]: patched });
@@ -1104,7 +1115,9 @@ export class GoalEngine {
       const snapshot = await tx.refresh();
       const existing = parseGoalDoc(snapshot?.agent?.metadata, agentId);
       if (extras.rejectIfActive && goalVisible(existing)) { rejected = true; return null; }
-      replaced = existing !== null;
+      // R109：replaced 只表示“替换仍活跃可见的旧目标”（goalVisible：active 且未归档）；
+      // 已 completed/deleted/cancelled 的旧文档不算替换，set(notify:true) 必须走 goal-set 启动通知与启动文案。
+      replaced = goalVisible(existing);
       const now = this.clock.now();
       const next = this.buildActiveGoalDoc(agentId, existing, text, now, {
         origin,
