@@ -310,7 +310,12 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
     const first = qaItems.find(item => !item.read) ?? qaItems[0];
     return new Set(first ? [first.answerId] : []);
   });
-  const seenIdsRef = useRef<Set<string>>(new Set(qaItems.map(item => item.answerId)));
+  // O-01：逐条记录已观察到的修订状态（updatedAt/read）与用户主动折叠的修订签名。
+  // 新到未读、已有回答原位更新重标未读（updatedAt 变更）、已读→未读均自动展开；仅对用户主动折叠的本次修订保持折叠。
+  const seenStatesRef = useRef<Map<string, { updatedAt: number; read: boolean }>>(
+    new Map(qaItems.map(item => [item.answerId, { updatedAt: item.updatedAt, read: item.read }])),
+  );
+  const dismissedRevisionRef = useRef<Map<string, string>>(new Map());
   const [detailOpen, setDetailOpen] = useState<Record<string, boolean>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -342,19 +347,40 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
     if (pendingCount === 0 && totalAnswers === 0) close();
   }, [pendingCount, totalAnswers, close]);
 
-  // AI 回答条目集合变化（新增/移除）：清理已不存在 ID 的展开/详情态；新到的未读回答自动展开；若全部折叠后的唯一项被移除则展开最新未读/最新一条。
-  const qaIdsKey = qaItems.map(item => item.answerId).join("|");
+  // AI 回答修订状态变化（新增/移除/原位更新/读态切换）：清理已不存在 ID 的展开/详情态；
+  // 新到未读、原位更新重标未读、已读→未读自动展开；用户主动折叠的同一修订不被重渲染强行展开；
+  // 若先前展开的唯一项被移除则回退展开最新未读/最新一条（用户主动折叠全部时 prev.size===0 不触发回退）。
+  const qaStateKey = qaItems.map(item => `${item.answerId}:${item.updatedAt}:${item.read ? 1 : 0}`).join("|");
   useEffect(() => {
     const ids = new Set(qaItems.map(item => item.answerId));
-    const fresh = qaItems.filter(item => !seenIdsRef.current.has(item.answerId));
-    seenIdsRef.current = ids;
+    const previousStates = seenStatesRef.current;
+    const hadItems = previousStates.size > 0;
+    const nextStates = new Map<string, { updatedAt: number; read: boolean }>();
+    const freshUnread: string[] = [];
+    for (const item of qaItems) {
+      const previous = previousStates.get(item.answerId);
+      nextStates.set(item.answerId, { updatedAt: item.updatedAt, read: item.read });
+      const revised = !previous || previous.updatedAt !== item.updatedAt;
+      const becameUnread = Boolean(previous && previous.read === true && item.read === false);
+      if (revised || becameUnread) {
+        // 新条目 / 新版修订 / 已读重新标未读：旧版本的主动折叠不再约束本次新状态。
+        dismissedRevisionRef.current.delete(item.answerId);
+        if (!item.read) freshUnread.push(item.answerId);
+      }
+    }
+    seenStatesRef.current = nextStates;
+    for (const id of Array.from(dismissedRevisionRef.current.keys())) {
+      if (!ids.has(id)) dismissedRevisionRef.current.delete(id);
+    }
     setExpandedIds(prev => {
       const next = new Set<string>();
       for (const id of prev) if (ids.has(id)) next.add(id);
-      for (const item of fresh) if (!item.read) next.add(item.answerId);
-      if (next.size === 0 && qaItems.length > 0) {
+      for (const id of freshUnread) {
+        if (ids.has(id) && !dismissedRevisionRef.current.has(id)) next.add(id);
+      }
+      if (next.size === 0 && qaItems.length > 0 && (prev.size > 0 || !hadItems)) {
         const first = qaItems.find(item => !item.read) ?? qaItems[0];
-        if (first) next.add(first.answerId);
+        if (first && !dismissedRevisionRef.current.has(first.answerId)) next.add(first.answerId);
       }
       if (next.size === prev.size && [...next].every(id => prev.has(id))) return prev;
       return next;
@@ -368,7 +394,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       }
       return changed ? next : prev;
     });
-  }, [qaIdsKey]);
+  }, [qaStateKey]);
 
   const effectiveTab: "pending" | "answers" = both ? activeTab : pendingCount > 0 ? "pending" : "answers";
 
@@ -393,7 +419,8 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
     setBusyKey(key);
     setError(null);
     try {
-      await qaRpc({ agentId, ...input } as QaControlInput);
+      const result = await qaRpc({ agentId, ...input } as QaControlInput);
+      if (result && result.ok === false) setError(formatDisplayError(result.error));
     } catch (err) {
       setError(formatDisplayError(err));
     } finally {
@@ -403,10 +430,16 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
   }
 
   function toggleExpanded(answerId: string) {
+    const item = qaItems.find(entry => entry.answerId === answerId);
     setExpandedIds(prev => {
       const next = new Set(prev);
-      if (next.has(answerId)) next.delete(answerId);
-      else next.add(answerId);
+      if (next.has(answerId)) {
+        next.delete(answerId);
+        if (item) dismissedRevisionRef.current.set(answerId, `${item.updatedAt}|${item.read ? 1 : 0}`);
+      } else {
+        next.add(answerId);
+        dismissedRevisionRef.current.delete(answerId);
+      }
       return next;
     });
   }

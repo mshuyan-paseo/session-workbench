@@ -4,6 +4,7 @@ import { buildQaAnswerPrompt, qaAnswersRpc, type QaControlInput, type QaControlO
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { createQaTools } from "./agent-tools.ts";
+import { guardQaControlTarget } from "./guards.ts";
 import { QaAnswerService } from "./service.ts";
 import { QaAnswerStore } from "./store.ts";
 
@@ -19,7 +20,8 @@ export interface QaServerOptions {
 /**
  * R122 问答面板服务端处理器集（独立模块，不与 choices metadata 混用）：
  * - open.before：仅交互式顶层根会话且 capabilities 允许时附着 publish_qa_answer + QA 规范；
- * - control：mark_read / mark_unread / mark_all_read / remove，全部经 metadata-tx 原子提交；
+ * - control：mark_read / mark_unread / mark_all_read / remove；写入前实时核验目标会话存在/非归档/非子会话/非后台，
+ *   再经 metadata-tx 新鲜读验文档归属并原子提交；任何拒绝明确返回 { ok:false, error } 且零写盘；
  * - dispose：释放自有 service/store/可选的独占 tx，共享 tx 由统一入口释放。
  */
 export function createQaHandlers(options: QaServerOptions = {}) {
@@ -57,10 +59,13 @@ export function createQaHandlers(options: QaServerOptions = {}) {
     },
     control: async (input: QaControlInput, context: PluginHandlerContext): Promise<QaControlOutput> => {
       try {
+        const agentId = input && typeof input.agentId === "string" ? input.agentId : "";
+        const target = await guardQaControlTarget(context.paseo, agentId);
+        if (!target.ok) return { ok: false, error: target.error };
         return await (await ensure(context.paseo)).control(input);
       } catch (error) {
-        // RPC 失败出口同样经共享脱敏漏斗（≤200 字），绝不把宿主/底层错误原文传给客户端或日志。
-        throw new Error(sanitizeText(error));
+        // 输入复核/文档缺失或损坏/跨属/事务错误统一明确 ok:false，错误经共享脱敏漏斗（≤200 字）且零写盘。
+        return { ok: false, error: sanitizeText(error) };
       }
     },
     async dispose() {

@@ -3,6 +3,7 @@ import {
   newQaAnswersDoc,
   orderedQaAnswerIds,
   qaAnswerInputSchema,
+  qaAnswersDocSchema,
   qaControlInputSchema,
   type QaAnswerInput,
   type QaAnswerItem,
@@ -29,28 +30,47 @@ function sequenceOf(answerId: string): number {
 }
 
 function countsOf(items: Readonly<Record<string, QaAnswerItem>>): { unreadCount: number; totalCount: number } {
-  const values = Object.values(items);
+  const values: QaAnswerItem[] = [];
+  for (const key of Object.keys(items)) {
+    if (Object.hasOwn(items, key) && items[key]) values.push(items[key]!);
+  }
   let unreadCount = 0;
   for (const item of values) if (!item.read) unreadCount += 1;
   return { unreadCount, totalCount: values.length };
 }
 
-/** 容量淘汰：优先最老的已读（createdAt 升序、同时间按序号升序）；全为未读时按最老创建时间淘汰。 */
+/**
+ * 容量淘汰：优先最老的已读（createdAt 升序、同时间按序号升序）；全为未读时按最老创建时间淘汰。
+ * R122-S-02：改用 Map 自有键删除并设确定性收敛防线，绝不通过 items[item.answerId] 命中原型链或死循环。
+ */
 function evictOverflow(items: Record<string, QaAnswerItem>): Record<string, QaAnswerItem> {
-  let entries = Object.values(items);
-  if (entries.length <= MAX_QA_ANSWERS) return items;
+  const working = new Map<string, QaAnswerItem>();
+  for (const key of Object.keys(items)) {
+    if (Object.hasOwn(items, key) && items[key]) working.set(key, items[key]!);
+  }
+  if (working.size <= MAX_QA_ANSWERS) return items;
   const oldestFirst = (a: QaAnswerItem, b: QaAnswerItem) =>
     a.createdAt - b.createdAt
     || sequenceOf(a.answerId) - sequenceOf(b.answerId)
     || (a.answerId < b.answerId ? -1 : a.answerId > b.answerId ? 1 : 0);
-  while (entries.length > MAX_QA_ANSWERS) {
-    const readCandidates = entries.filter(item => item.read).sort(oldestFirst);
-    const victim = readCandidates[0] ?? entries.slice().sort(oldestFirst)[0];
-    if (!victim) break;
-    delete items[victim.answerId];
-    entries = Object.values(items);
+  let guard = working.size + 1;
+  while (working.size > MAX_QA_ANSWERS && guard > 0) {
+    guard -= 1;
+    let victim: { key: string; item: QaAnswerItem } | null = null;
+    for (const [key, item] of working) {
+      if (item.read && (!victim || oldestFirst(item, victim.item) < 0)) victim = { key, item };
+    }
+    if (!victim) {
+      for (const [key, item] of working) {
+        if (!victim || oldestFirst(item, victim.item) < 0) victim = { key, item };
+      }
+    }
+    if (!victim || !working.delete(victim.key)) break;
   }
-  return items;
+  if (working.size > MAX_QA_ANSWERS) {
+    throw new Error("问答回答容量淘汰未能收敛，已拒绝写入");
+  }
+  return Object.fromEntries(working);
 }
 
 function inputError(input: QaAnswerInput | unknown): Error {
@@ -79,6 +99,15 @@ export class QaAnswerService {
     return Math.max(0, value);
   }
 
+  /** R122-S-02：服务层写盘前最终不变量硬校验；任何非法/错属状态在 setMetadata 前即抛错，绝不落盘。 */
+  private async writeValidated(agentId: string, nextDoc: QaAnswersDoc): Promise<void> {
+    const parsed = qaAnswersDocSchema.parse(nextDoc);
+    if (parsed.agentId !== agentId) {
+      throw new Error("问答回答归属校验失败，已拒绝写入");
+    }
+    await this.store.writeDocLocked(agentId, parsed);
+  }
+
   /** 发布新回答或按既有 answerId 原位更新（更新正文重标未读并置顶；不存在的 answerId 明确报错）。 */
   async publish(agentId: string, input: QaAnswerInput): Promise<QaPublishResult> {
     const parsed = qaAnswerInputSchema.safeParse(input);
@@ -97,8 +126,8 @@ export class QaAnswerService {
       let created: boolean;
 
       if (data.answerId !== undefined) {
-        const existing = doc.items[data.answerId];
-        if (!existing) throw new Error(`回答 ${data.answerId} 不存在，无法更新`);
+        if (!Object.hasOwn(doc.items, data.answerId)) throw new Error(`回答 ${data.answerId} 不存在，无法更新`);
+        const existing = doc.items[data.answerId]!;
         // 可选字段：更新时未传（undefined）保留旧值；传空串/纯空白显式清除；传非空替换。
         const summary = cleanSummary === undefined ? existing.summary : cleanSummary.length > 0 ? cleanSummary : undefined;
         const detail = cleanDetail === undefined ? existing.detail : cleanDetail.length > 0 ? cleanDetail : undefined;
@@ -118,7 +147,7 @@ export class QaAnswerService {
         created = false;
       } else {
         let next = Math.max(doc.seq, ...Object.keys(doc.items).map(sequenceOf)) + 1;
-        while (doc.items[`qa-${next}`] !== undefined) next += 1;
+        while (Object.hasOwn(doc.items, `qa-${next}`)) next += 1;
         seq = next;
         answerId = `qa-${next}`;
         item = {
@@ -144,7 +173,7 @@ export class QaAnswerService {
         order: orderedQaAnswerIds(items),
         items,
       };
-      await this.store.writeDocLocked(agentId, nextDoc);
+      await this.writeValidated(agentId, nextDoc);
       const counts = countsOf(nextDoc.items);
       return { answerId, created, ...counts };
     });
@@ -155,13 +184,13 @@ export class QaAnswerService {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) throw new Error(`回答 ${answerId} 不存在`);
-      const existing = doc.items[answerId];
-      if (!existing) throw new Error(`回答 ${answerId} 不存在`);
+      if (!Object.hasOwn(doc.items, answerId)) throw new Error(`回答 ${answerId} 不存在`);
+      const existing = doc.items[answerId]!;
       if (existing.read === true) return { ok: true, ...countsOf(doc.items), item: existing };
       const now = this.timestamp();
       const item: QaAnswerItem = { ...existing, read: true, readAt: now };
       const items = { ...doc.items, [answerId]: item };
-      await this.store.writeDocLocked(agentId, { ...doc, items });
+      await this.writeValidated(agentId, { ...doc, items });
       return { ok: true, ...countsOf(items), item };
     });
   }
@@ -171,12 +200,12 @@ export class QaAnswerService {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) throw new Error(`回答 ${answerId} 不存在`);
-      const existing = doc.items[answerId];
-      if (!existing) throw new Error(`回答 ${answerId} 不存在`);
+      if (!Object.hasOwn(doc.items, answerId)) throw new Error(`回答 ${answerId} 不存在`);
+      const existing = doc.items[answerId]!;
       if (existing.read !== true) return { ok: true, ...countsOf(doc.items), item: existing };
       const item: QaAnswerItem = { ...existing, read: false, readAt: null };
       const items = { ...doc.items, [answerId]: item };
-      await this.store.writeDocLocked(agentId, { ...doc, items });
+      await this.writeValidated(agentId, { ...doc, items });
       return { ok: true, ...countsOf(items), item };
     });
   }
@@ -186,14 +215,19 @@ export class QaAnswerService {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) return { ok: true, unreadCount: 0, totalCount: 0 };
-      const entries = Object.values(doc.items);
+      const entries: QaAnswerItem[] = [];
+      for (const key of Object.keys(doc.items)) {
+        if (Object.hasOwn(doc.items, key) && doc.items[key]) entries.push(doc.items[key]!);
+      }
       if (!entries.some(item => !item.read)) return { ok: true, ...countsOf(doc.items) };
       const now = this.timestamp();
       const items: Record<string, QaAnswerItem> = {};
-      for (const [id, item] of Object.entries(doc.items)) {
+      for (const id of Object.keys(doc.items)) {
+        if (!Object.hasOwn(doc.items, id)) continue;
+        const item = doc.items[id]!;
         items[id] = item.read ? item : { ...item, read: true, readAt: now };
       }
-      await this.store.writeDocLocked(agentId, { ...doc, items });
+      await this.writeValidated(agentId, { ...doc, items });
       return { ok: true, ...countsOf(items) };
     });
   }
@@ -203,15 +237,15 @@ export class QaAnswerService {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) throw new Error(`回答 ${answerId} 不存在`);
-      const existing = doc.items[answerId];
-      if (!existing) throw new Error(`回答 ${answerId} 不存在`);
+      if (!Object.hasOwn(doc.items, answerId)) throw new Error(`回答 ${answerId} 不存在`);
+      const existing = doc.items[answerId]!;
       const items = { ...doc.items };
       delete items[answerId];
       const order = doc.order.filter(id => id !== answerId);
       // 对历史 order 不完整的数据以 items 实际键兜底补齐（保序追加）。
       const missing = orderedQaAnswerIds(items).filter(id => !order.includes(id));
       const nextDoc: QaAnswersDoc = { ...doc, items, order: [...order, ...missing] };
-      await this.store.writeDocLocked(agentId, nextDoc);
+      await this.writeValidated(agentId, nextDoc);
       return { ok: true, ...countsOf(items), item: existing };
     });
   }

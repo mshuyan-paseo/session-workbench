@@ -37,8 +37,10 @@ export class QaAnswerStore {
   /** 新鲜权威读：代理不存在/无本键 → null；损坏/归属不符 → 明确报错，调用方不得写回。 */
   async readDocLocked(agentId: string): Promise<QaAnswersDoc | null> {
     const snapshot = await this.access.ref(agentId).refresh();
-    if (!snapshot?.agent) return null;
-    const raw = snapshot.agent.metadata?.[QA_ANSWERS_METADATA_KEY];
+    if (!snapshot || typeof snapshot !== "object" || !snapshot.agent || typeof snapshot.agent !== "object") return null;
+    const raw = snapshot.agent.metadata && typeof snapshot.agent.metadata === "object"
+      ? snapshot.agent.metadata[QA_ANSWERS_METADATA_KEY]
+      : undefined;
     if (raw === undefined || raw === null) return null;
     const parsed = qaAnswersDocSchema.safeParse(raw);
     if (!parsed.success || parsed.data.agentId !== agentId) {
@@ -48,7 +50,12 @@ export class QaAnswerStore {
   }
 
   async writeDocLocked(agentId: string, doc: QaAnswersDoc): Promise<void> {
-    await this.access.ref(agentId).setMetadata({ [QA_ANSWERS_METADATA_KEY]: doc });
+    // R122-S-02 最后防线：任何写盘（含未来新增动作）都必须再次通过完整不变量，归属不符/非法状态绝不落盘。
+    const validated = qaAnswersDocSchema.parse(doc);
+    if (validated.agentId !== agentId) {
+      throw new Error("问答回答归属校验失败，已拒绝写入");
+    }
+    await this.access.ref(agentId).setMetadata({ [QA_ANSWERS_METADATA_KEY]: validated });
   }
 
   async dispose(): Promise<void> {

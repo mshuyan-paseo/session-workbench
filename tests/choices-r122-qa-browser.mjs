@@ -786,6 +786,105 @@ try {
     } finally { await context.close(); }
   }
 
+  // =========================================================================
+  // 7) R122-O-01 原位更新重标未读自动展开
+  // =========================================================================
+  {
+    const { context, page } = await openClient({ viewport: { width: 1280, height: 900 }, compact: false, mode: 'light' });
+    try {
+      await check('R122-O-01 已有回答原位更新并重标未读：先折叠旧版 → metadata 原位更新 → 自动展开新版；折叠新版后同版重渲染/标已读保持折叠，再标未读重新自动展开', async () => {
+        const base = Date.now() - 5000;
+        await seed(page, {
+          qa: [{ answerId: 'qa-1', question: '原位更新问题', summary: '旧版摘要', answer: '### 旧版回答\n\n- 旧版内容', read: false, createdAt: base, updatedAt: base + 1000 }],
+        });
+        await openPanelViaPill(page, '问答 · 1新答');
+        try {
+          const card = qa(page, 'qa-1');
+          const toggle = card.locator('[data-testid="qa-answer-toggle-qa-1"]');
+          const body = card.locator('[data-testid="qa-answer-body-qa-1"]');
+          await body.waitFor({ state: 'visible' });
+          assert.equal(await body.locator('[data-md-block="heading"]').first().innerText(), '旧版回答');
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+
+          // 用户折叠旧版。
+          await toggle.click();
+          await body.waitFor({ state: 'detached' });
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+
+          // AI 通过 publish_qa_answer 原位补充完善同一 answerId：updatedAt 变更 + 重标未读，宿主广播 metadata。
+          const updatedAt = await page.evaluate(() => {
+            const fixture = window.fixture;
+            const doc = fixture.qaDoc('a1');
+            const old = doc.items['qa-1'];
+            const nextUpdatedAt = Math.max(old.updatedAt + 1, Date.now() + 10_000);
+            fixture.setAgentMetadata('a1', {
+              'session-workbench-qa-answers': {
+                ...doc,
+                order: ['qa-1'],
+                items: {
+                  ...doc.items,
+                  'qa-1': {
+                    ...old,
+                    summary: '新版摘要',
+                    answer: '### 新版回答\n\n- **新版内容**与新的依据',
+                    read: false,
+                    readAt: null,
+                    updatedAt: nextUpdatedAt,
+                  },
+                },
+              },
+            });
+            return nextUpdatedAt;
+          });
+          await body.waitFor({ state: 'visible' });
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true', '原位更新后应自动展开展示新版');
+          const newMd = body.locator('[data-markdown="true"]');
+          await newMd.waitFor({ state: 'visible' });
+          assert.equal(await newMd.locator('[data-md-block="heading"]').first().innerText(), '新版回答');
+          assert.equal(await newMd.locator('strong').first().innerText(), '新版内容');
+          assert.equal((await card.locator('[data-testid="qa-answer-summary-qa-1"]').innerText()).trim(), '新版摘要');
+          assert.ok(await card.locator('[data-testid="qa-answer-unread-badge-qa-1"]').isVisible(), '更新重标未读徽标可见');
+          assert.equal((await qaDoc(page)).items['qa-1'].updatedAt, updatedAt);
+          await page.screenshot({ path: join(evidenceDir, 'r122-o01-updated-answer-auto-expanded.png'), fullPage: false });
+
+          // 用户对本次新修订主动折叠：同版重渲染以及远端标已读不得强行展开。
+          await toggle.click();
+          await body.waitFor({ state: 'detached' });
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+          await page.evaluate((nextUpdatedAt) => {
+            const fixture = window.fixture;
+            const doc = fixture.qaDoc('a1');
+            fixture.setAgentMetadata('a1', {
+              'session-workbench-qa-answers': {
+                ...doc,
+                items: { ...doc.items, 'qa-1': { ...doc.items['qa-1'], updatedAt: nextUpdatedAt, read: false, readAt: null } },
+              },
+            });
+          }, updatedAt);
+          await page.waitForTimeout(120);
+          assert.equal(await body.count(), 0, '同版重渲染不得把用户主动折叠的新版强行展开');
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+          await page.evaluate(() => window.fixture.callQaRpc({ agentId: 'a1', action: 'mark_read', answerId: 'qa-1' }));
+          await page.waitForFunction(() => window.fixture.qaDoc('a1')?.items?.['qa-1']?.read === true);
+          await page.waitForTimeout(120);
+          assert.equal(await body.count(), 0, '已折叠状态下远端标已读不强行展开');
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+
+          // 远端/另一端的标未读（read true→false、updatedAt 不变）：重新视为新未读状态，自动展开。
+          await page.evaluate(() => window.fixture.callQaRpc({ agentId: 'a1', action: 'mark_unread', answerId: 'qa-1' }));
+          await page.waitForFunction(() => window.fixture.qaDoc('a1')?.items?.['qa-1']?.read === false);
+          await body.waitFor({ state: 'visible' });
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true', '已读→未读应重新自动展开');
+          assert.equal(await body.locator('[data-md-block="heading"]').first().innerText(), '新版回答');
+          assert.ok(await card.locator('[data-testid="qa-answer-unread-badge-qa-1"]').isVisible());
+          assert.equal(await card.locator('[data-testid="qa-answer-mark-read-qa-1"]').innerText(), '标已读');
+        } finally {
+          if (await panel(page).count()) await closePanel(page).catch(() => {});
+        }
+      });
+    } finally { await context.close(); }
+  }
+
   if (errors.length) {
     console.error('PAGE ERRORS:\n' + errors.join('\n'));
     failures.push({ name: 'pageerror', message: sanitizeError(errors.join('\n')) });

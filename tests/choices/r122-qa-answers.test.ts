@@ -329,19 +329,14 @@ test("R122-S04 非法入参整批拒绝且零落盘；R122-S09 敏感错误经�
     assert.ok(res.error.length <= 200, `错误回执限长 ≤200，实际 ${res.error.length}`);
     assert.equal(f.paseo.calls.setMetadata.length, writes, "身份核验失败零写盘");
 
-    // 控制 RPC 的失败出口同样脱敏限长，不把宿主底层错误原文抛给客户端。
-    let rpcError: unknown;
-    try {
-      await f.callRpc({ agentId: "a1", action: "mark_all_read" });
-    } catch (error) {
-      rpcError = error;
-    }
-    assert.ok(rpcError instanceof Error, "RPC 应拒绝并抛出 Error");
-    assert.match(rpcError.message, /\[REDACTED\]|已隐藏/);
+    // 控制 RPC 的失败出口（R122 审查起统一结构化 ok:false）同样脱敏限长，不把宿主底层错误原文返回给客户端。
+    const rpcError = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
+    assert.equal(rpcError.ok, false, "RPC 失败应返回结构化 ok:false");
+    assert.match(rpcError.error, /\[REDACTED\]|已隐藏/);
     for (const leaked of ["abcdefghijklmnopqrstuvwxyz", "alice@example.com", "/opt/company/private/secret.txt", "C:\\Users\\Alice", "detail-detail-"]) {
-      assert.ok(!rpcError.message.includes(leaked), `RPC 错误不得泄露 ${leaked}: ${rpcError.message}`);
+      assert.ok(!rpcError.error.includes(leaked), `RPC 错误不得泄露 ${leaked}: ${rpcError.error}`);
     }
-    assert.ok(rpcError.message.length <= 200, `RPC 错误限长 ≤200，实际 ${rpcError.message.length}`);
+    assert.ok(rpcError.error.length <= 200, `RPC 错误限长 ≤200，实际 ${rpcError.error.length}`);
     assert.equal(f.paseo.calls.setMetadata.length, writes, "RPC 读取失败零写盘");
   } finally { await f.dispose(); }
 });
@@ -449,9 +444,17 @@ test("R122-S10/S11/S12/S13 控制 RPC：标已读/标未读/全部已读幂等�
     assert.deepEqual(doc.order, ["qa-3", "qa-1"]);
     assert.equal(doc.seq, 3, "移除后 seq 不回退、不复用 ID");
 
-    await assert.rejects(() => f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-2" }), /不存在/);
-    await assert.rejects(() => f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-404" }), /不存在/);
-    await assert.rejects(() => f.callRpc({ agentId: "a1", action: "mark_unread", answerId: "qa-404" }), /不存在/);
+    const writesBeforeMissing = f.paseo.calls.setMetadata.length;
+    for (const input of [
+      { agentId: "a1", action: "remove", answerId: "qa-2" },
+      { agentId: "a1", action: "mark_read", answerId: "qa-404" },
+      { agentId: "a1", action: "mark_unread", answerId: "qa-404" },
+    ]) {
+      const missing = await f.callRpc(input);
+      assert.equal(missing.ok, false, `未知 id 必须明确 ok:false: ${JSON.stringify(input)}`);
+      assert.match(missing.error, /不存在/);
+    }
+    assert.equal(f.paseo.calls.setMetadata.length, writesBeforeMissing, "未知 id 零写盘");
 
     // 无文档/空会话 mark_all_read 幂等安全返回零计数且零写。
     const writesEmpty = f.paseo.calls.setMetadata.length;
@@ -484,8 +487,12 @@ test("R122-S14 控制 RPC 严格 schema；损坏/归属不符文档 fail-closed 
     assert.match(pub.error, /损坏|归属不符/);
     assert.equal(f.paseo.calls.setMetadata.length, writes);
     assert.deepEqual(f.paseo.agents.get("a1")!.metadata[QA_KEY], corrupt);
-    await assert.rejects(() => f.callRpc({ agentId: "a1", action: "mark_all_read" }), /损坏|归属不符/);
-    await assert.rejects(() => f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" }), /损坏|归属不符/);
+    const corruptAll = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
+    assert.equal(corruptAll.ok, false);
+    assert.match(corruptAll.error, /损坏|归属不符/);
+    const corruptRead = await f.callRpc({ agentId: "a1", action: "mark_read", answerId: "qa-1" });
+    assert.equal(corruptRead.ok, false);
+    assert.match(corruptRead.error, /损坏|归属不符/);
     assert.equal(f.paseo.calls.setMetadata.length, writes);
 
     const wrongOwner = storedDoc("someone-else", [storedItem(1)]);
@@ -495,7 +502,9 @@ test("R122-S14 控制 RPC 严格 schema；损坏/归属不符文档 fail-closed 
     assert.match(wrong.error, /损坏|归属不符/);
     assert.equal(f.paseo.calls.setMetadata.length, writes);
     assert.deepEqual(f.paseo.agents.get("a1")!.metadata[QA_KEY], wrongOwner);
-    await assert.rejects(() => f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-1" }), /损坏|归属不符/);
+    const wrongRemove = await f.callRpc({ agentId: "a1", action: "remove", answerId: "qa-1" });
+    assert.equal(wrongRemove.ok, false);
+    assert.match(wrongRemove.error, /损坏|归属不符/);
     assert.equal(f.paseo.calls.setMetadata.length, writes);
   } finally { await f.dispose(); }
 });

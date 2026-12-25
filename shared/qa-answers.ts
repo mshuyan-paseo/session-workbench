@@ -27,8 +27,17 @@ export const MAX_QA_SUMMARY_LENGTH = 300;
 export const MAX_QA_ANSWER_LENGTH = 6000;
 export const MAX_QA_DETAIL_LENGTH = 4000;
 export const QA_ANSWERS_PROMPT_HEADING = "【问答面板工具规范】";
+export const MAX_QA_AGENT_ID_LENGTH = 256;
 
-const answerIdSchema = z.string().regex(/^qa-[1-9]\d{0,8}$/);
+/** R122-M-02：发布入参、控制 RPC、持久化条目/键/order 共用同一严格 answerId 规则，杜绝原型链键。 */
+export const qaAnswerIdSchema = z.string().regex(/^qa-[1-9]\d{0,8}$/, "answerId 必须为 qa-1、qa-2…（qa-[1-9] 后至多 9 位数字）");
+const answerIdSchema = qaAnswerIdSchema;
+/** R122-M-01：agentId 必须有界、无首尾/内部空白/控制字符/路径分隔符；不自动 trim 改写原值。 */
+export const qaAgentIdSchema = z.string()
+  .min(1)
+  .max(MAX_QA_AGENT_ID_LENGTH)
+  .refine(value => value === value.trim(), "agentId 不能含首尾空白")
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/, "agentId 仅允许字母/数字开头，且只含字母、数字、._:-");
 const optionalBoundedText = (max: number) => z.string().trim().max(max).optional();
 
 /**
@@ -37,7 +46,7 @@ const optionalBoundedText = (max: number) => z.string().trim().max(max).optional
  * answerId 可选：不传自动分配 qa-N；传入既有 ID 原位更新；传入不存在 ID 由服务明确报错。
  */
 export const qaAnswerInputSchema = z.object({
-  answerId: z.string().trim().min(1).max(64).optional(),
+  answerId: answerIdSchema.optional(),
   question: z.string().trim().min(1).max(MAX_QA_QUESTION_LENGTH),
   summary: optionalBoundedText(MAX_QA_SUMMARY_LENGTH),
   answer: z.string().trim().min(1).max(MAX_QA_ANSWER_LENGTH),
@@ -69,11 +78,42 @@ export type QaAnswerItem = z.output<typeof qaAnswerItemSchema>;
 
 export const qaAnswersDocSchema = z.object({
   version: z.literal(1),
-  agentId: z.string().min(1).max(256),
+  agentId: qaAgentIdSchema,
   seq: z.number().int().nonnegative(),
   order: z.array(answerIdSchema).max(500),
   items: z.record(z.string(), qaAnswerItemSchema),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  // R122-S-02：自有键必须是合法 answerId 且与条目 answerId 严格一致（拒绝 "__proto__"/"constructor" 等）。
+  const itemKeys = Object.keys(value.items);
+  for (const key of itemKeys) {
+    if (!answerIdSchema.safeParse(key).success) {
+      ctx.addIssue({ code: "custom", path: ["items", key], message: "items 含非法 answerId 键" });
+    }
+    const entry = value.items[key];
+    if (entry && entry.answerId !== key) {
+      ctx.addIssue({ code: "custom", path: ["items", key, "answerId"], message: "items 键与条目 answerId 不一致" });
+    }
+  }
+  // R122-S-02：order 无重复、每项都是 items 自有键、与 items 键集合一一对应（长度相等且无遗漏）。
+  const seen = new Set<string>();
+  for (let index = 0; index < value.order.length; index += 1) {
+    const id = value.order[index]!;
+    if (seen.has(id)) {
+      ctx.addIssue({ code: "custom", path: ["order", index], message: "order 含重复 answerId" });
+      continue;
+    }
+    seen.add(id);
+    if (!Object.hasOwn(value.items, id)) {
+      ctx.addIssue({ code: "custom", path: ["order", index], message: "order 含不存在的 answerId" });
+    }
+  }
+  for (const key of itemKeys) {
+    if (!seen.has(key)) ctx.addIssue({ code: "custom", path: ["order"], message: `order 缺少 items 中的 ${key}` });
+  }
+  if (value.order.length !== itemKeys.length) {
+    ctx.addIssue({ code: "custom", path: ["order"], message: "order 长度必须等于 items 自有键数量" });
+  }
+});
 export type QaAnswersDoc = z.output<typeof qaAnswersDocSchema>;
 
 export function newQaAnswersDoc(agentId: string): QaAnswersDoc {
@@ -86,7 +126,11 @@ function numericSuffix(answerId: string): number {
 
 /** 展示排序唯一口径：按最新更新倒序；同时间戳按 qa-N 数字序号倒序，保证新回答稳定在前。 */
 export function orderQaAnswers<T extends Record<string, QaAnswerItem>>(items: T): QaAnswerItem[] {
-  return Object.values(items).sort((a, b) =>
+  const safe: QaAnswerItem[] = [];
+  for (const key of Object.keys(items)) {
+    if (Object.hasOwn(items, key) && items[key]) safe.push(items[key]!);
+  }
+  return safe.sort((a, b) =>
     b.updatedAt - a.updatedAt
     || numericSuffix(b.answerId) - numericSuffix(a.answerId)
     || (a.answerId < b.answerId ? -1 : a.answerId > b.answerId ? 1 : 0));
@@ -117,7 +161,10 @@ function parseQaDoc(raw: unknown, expectedAgentId?: string): QaAnswersDoc | null
 export function summarizeQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswersSummary {
   const doc = parseQaDoc(raw, expectedAgentId);
   if (!doc) return { ...QA_ZERO_SUMMARY };
-  const items = Object.values(doc.items);
+  const items: QaAnswerItem[] = [];
+  for (const key of Object.keys(doc.items)) {
+    if (Object.hasOwn(doc.items, key) && doc.items[key]) items.push(doc.items[key]!);
+  }
   let unreadCount = 0;
   for (const item of items) if (!item.read) unreadCount += 1;
   return { totalAnswers: items.length, unreadCount };
@@ -132,19 +179,24 @@ export function listQaAnswers(raw: unknown, expectedAgentId?: string): QaAnswerI
 
 /** 仅控制 RPC（标已读/标未读/全部已读/移除）；无 get/refresh 动作，客户端经 useAgent 实时读取 metadata。 */
 export const qaControlInputSchema = z.discriminatedUnion("action", [
-  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("mark_read"), answerId: z.string().trim().min(1).max(64) }).strict(),
-  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("mark_unread"), answerId: z.string().trim().min(1).max(64) }).strict(),
-  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("mark_all_read") }).strict(),
-  z.object({ agentId: z.string().trim().min(1).max(256), action: z.literal("remove"), answerId: z.string().trim().min(1).max(64) }).strict(),
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("mark_read"), answerId: answerIdSchema }).strict(),
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("mark_unread"), answerId: answerIdSchema }).strict(),
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("mark_all_read") }).strict(),
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("remove"), answerId: answerIdSchema }).strict(),
 ]);
 export type QaControlInput = z.output<typeof qaControlInputSchema>;
 
-export const qaControlOutputSchema = z.object({
+export const qaControlSuccessSchema = z.object({
   ok: z.literal(true),
   unreadCount: z.number().int().nonnegative(),
   totalCount: z.number().int().nonnegative(),
   item: qaAnswerItemSchema.nullable().optional(),
 }).strict();
+export const qaControlFailureSchema = z.object({
+  ok: z.literal(false),
+  error: z.string().min(1).max(200),
+}).strict();
+export const qaControlOutputSchema = z.discriminatedUnion("ok", [qaControlSuccessSchema, qaControlFailureSchema]);
 export type QaControlOutput = z.output<typeof qaControlOutputSchema>;
 
 export const qaAnswersRpc = defineRpc({
