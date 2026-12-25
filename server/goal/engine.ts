@@ -40,13 +40,25 @@ import { METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from 
 import { detectGoalMarker, latestInboundMessage, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
 import { effectiveBlockedBy, formatOpenRequirementsIndex, isOpenRequirement } from "../../shared/requirements.ts";
 import {
+  buildRequirementWakeProjection,
+  hasRequirementWakeEmptySegment,
   judgeRequirementWake,
   isRequirementWakeMessageId,
+  parseRequirementWakeProjection,
+  readRequirementWakeLease,
   REQUIREMENT_WAKE_ACTION,
+  REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS,
+  REQUIREMENT_WAKE_LEASE_METADATA_KEY,
   REQUIREMENT_WAKE_MAX_REMINDERS,
   REQUIREMENT_WAKE_MESSAGE_PREFIX,
+  REQUIREMENT_WAKE_PROJECTION_METADATA_KEY,
+  REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS,
+  REQUIREMENT_WAKE_PROJECTION_TTL_MS,
+  stripRequirementWakeEmptySegment,
   type RequirementWakeDecision,
   type RequirementWakeFacts,
+  type RequirementWakeLease,
+  type RequirementWakeProjection,
 } from "../../shared/requirement-wake.ts";
 import {
   ASK_WITHOUT_CARD_GUARD_STATE_KEY,
@@ -297,6 +309,12 @@ export interface AgentRuntime {
   requirementBaseline: { reliable: boolean; revisions: Map<string, number> } | null;
   /** R88：主控正常完成一轮的 handled 事实，绑定该 turnId 覆盖整个回合内的多次 reconcile，仅新回合 onTurnBefore/evict 才重置。 */
   guardOpportunity: { turnId: string | null; handledIds: string[]; reliable: boolean } | null;
+  /** R126：有效租约抑制空着提醒时的 leaseUntil（唯一调度器据此在 leaseUntil+余量唤醒复查）；否则 null。 */
+  requirementWakeLeaseUntil: number | null;
+  /** R126：投影接近 validUntil 的续写时刻（仅在空闲且仍有可推进原始事实时排程）；否则 null。 */
+  requirementProjectionRefreshAt: number | null;
+  /** R126：sendGoal 最后一道租约闸门拦截专用提醒时登记 messageId，投递记账据此不把让位误记为失败/放弃。 */
+  leaseBlockedGuardMessageId: string | null;
   /** R89：公开 agent_stream 影子事实，turnId → turn_canceled.nextTurnPending；仅内存、有界，缺失走快照/后继回退。 */
   cancelMarkers: Map<string, boolean>;
   timelineUnsub: ((() => void) & { ready?: Promise<unknown> }) | null;
@@ -435,6 +453,10 @@ export class GoalEngine {
   private childStatuses = new Map<string, string>();
   private guardTargets = new Set<string>();
   private guardUnobserve: (() => void) | null = null;
+  /** R126：本插件引擎实例身份（投影 instanceId；重启/重载即换新，供 CHO 识别不同发布者）。 */
+  private readonly requirementWakeInstanceId = randomUUID();
+  /** R126：同一引擎实例内每个会话投影 seq 单调递增（即使运行态被淘汰重来也不回卷）。 */
+  private requirementProjectionSeq = new Map<string, number>();
   /** R89：per-agent 生命周期短临界区串行 lane；post（withdraw/reconcile）在 lane 外执行。 */
   private lifecycleLanes = new Map<string, Promise<void>>();
 
@@ -492,6 +514,7 @@ export class GoalEngine {
         localClearSince: null, closedSince: null, remoteProbe: null, openSince: null,
         deferUntil: null, errorStreak: 0, lastDoc: null, lastLive: null, lastGuardBusy: false,
         preAuth: null, evictAfterSend: false, requirementBaseline: null, guardOpportunity: null,
+        requirementWakeLeaseUntil: null, requirementProjectionRefreshAt: null, leaseBlockedGuardMessageId: null,
         cancelMarkers: new Map(), timelineUnsub: null, openTurnId: null, finishedTurnIds: new Set(),
         turnSeqCounter: 0, seenTurnSeq: new Map(), latestOpenedTurnSeq: 0, latestCommittedTurnSeq: 0,
         askOffer: null, askRetryTimer: null, askPendingTracked: false,
@@ -522,6 +545,9 @@ export class GoalEngine {
     rt.openSince = null;
     rt.deferUntil = null;
     rt.errorStreak = 0;
+    rt.requirementWakeLeaseUntil = null;
+    rt.requirementProjectionRefreshAt = null;
+    rt.leaseBlockedGuardMessageId = null;
   }
 
   // ---- R89：公开 live 影子标记 + 生命周期短临界区 ----
@@ -760,6 +786,8 @@ export class GoalEngine {
       openDelayMs: this.delayMs,
       deferUntil: rt.deferUntil,
       guardBusy: rt.lastGuardBusy,
+      requirementWakeLeaseUntil: rt.requirementWakeLeaseUntil,
+      requirementProjectionRefreshAt: rt.requirementProjectionRefreshAt,
       windowMs: this.windowMs,
       cadence: this.cadence,
     }, now);
@@ -862,6 +890,23 @@ export class GoalEngine {
     const latestGoal = parseGoalDoc(latestSnap.metadata, agentId);
     if (latestGoal && latestGoal.archivedAt !== null) return false;
     const messageId = explicitMessageId ?? `${GOAL_MESSAGE_PREFIX}${action}:${agentId}:${ref}:${this.nonce()}`;
+    // R126：发送前最后一道租约复查（只用刚 refresh 的当前快照 metadata，零额外 RPC）。
+    // 只影响租约让位：专用 reminder/续跑附加段里仍含空着段时不发；纯 waiting 段与无附加段普通续跑不受影响。
+    if (guardWake || managed) {
+      if (hasRequirementWakeEmptySegment(text)) {
+        const lease = readRequirementWakeLease(latestSnap.metadata, agentId, this.clock.now());
+        if (lease.active) {
+          const curRt = this.runtimes.get(agentId);
+          if (curRt) {
+            curRt.requirementWakeLeaseUntil = lease.lease.leaseUntil;
+            if (guardWake) curRt.leaseBlockedGuardMessageId = messageId;
+          }
+          // managed 续跑在下一轮 deliverPending/sendContinuation 会按租约剥离空着附加段后照常发送；
+          // 这里直接拒发整条只会发生在租约恰在两次快照之间出现的极窄竞态，普通续跑不会静默丢失。
+          return false;
+        }
+      }
+    }
     if (managed) {
       const current = latestGoal?.continuationIntent;
       if (!latestGoal || !goalVisible(latestGoal) || latestGoal.paused === true || !current || current.sentAt !== undefined
@@ -1086,6 +1131,7 @@ export class GoalEngine {
     this.syncDoc(agentId, doc);
     this.reschedule(agentId);
     await this.withdrawQueuedPluginMessages(agentId);
+    try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
     const snapshot = await this.api().agents.ref(agentId).refresh();
     if (snapshot?.agent?.status === "running") {
       await this.sendNoticeOrThrow(agentId, buildGoalPauseMessage(), "goal-pause", doc.revision, "目标已暂停，但暂停通知发送失败");
@@ -1107,6 +1153,7 @@ export class GoalEngine {
     });
     this.evictRuntime(agentId);
     await this.withdrawQueuedPluginMessages(agentId);
+    try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
     if (closed && !goalVisible(closed)) this.syncGuardTarget(agentId, null, null);
     return closed;
   }
@@ -1325,6 +1372,7 @@ export class GoalEngine {
       });
       if (!closed) return { ok: false, reason: "本会话当前没有生效目标，无需关闭" };
       this.evictRuntime(agentId);
+      try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
       this.syncGuardTarget(agentId, null, null);
       return { ok: true, goal: closed, ...(openRequirementsOverride ? { openRequirementsOverride } : {}) };
     } finally {
@@ -1890,6 +1938,7 @@ export class GoalEngine {
       this.evictRuntime(agentId);
       this.syncGuardTarget(agentId, null, null);
       await this.withdrawQueuedPluginMessages(agentId);
+      try { await this.clearRequirementWakeProjection(agentId); } catch (error) { this.fail("需求唤醒投影清理", error); }
     } finally {
       this.endOperation(agentId);
     }
@@ -2396,11 +2445,7 @@ export class GoalEngine {
     opportunity: { turnId: string | null; handledIds: string[]; reliable: boolean } | null,
   ): Promise<RequirementWakeDecision | null> {
     if (this.disposed) return null;
-    if (!goalVisible(goal) || goal.paused === true) return null;
-    if (goal.obstruction && STOPPED_REASONS.has(goal.obstruction.reason)) return null;
-    if (goal.lastTurn?.outcome !== "completed") return null;
-    if (goal.continuationIntent !== undefined || rt.sending !== null) return null;
-    if (!(snap.status === "idle" || snap.status === "closed") || snap.nextTurnPending === true) return null;
+    if (!goalVisible(goal)) return null;
     if (!this.options.getOpenRequirements) return null;
     let items: readonly RequirementItem[];
     try {
@@ -2419,15 +2464,8 @@ export class GoalEngine {
       }
     }
     const openItems = allItems.filter(isOpenRequirement);
-    if (openItems.length === 0) {
-      // O-02：所有开放需求已关闭/清空且无待发时，旧已提醒/放弃指纹属状态残留，一并清净。
-      if (!goal.requirementWake?.pending) {
-        try { await this.clearRequirementWakeRemembered(agentId); } catch (error) { this.fail("需求守卫旧指纹清理", error); }
-      }
-      return null;
-    }
     // S-01：本轮基线或回合后核对任一读取失败 → 主控本轮处理事实未知，降级不判定（宁可不发也不误报）。
-    if (opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) && opportunity.reliable !== true) return null;
+    if (openItems.length > 0 && opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) && opportunity.reliable !== true) return null;
     const byId = new Map(allItems.map(item => [item.id, item]));
     // r2-6：把需求全集（含 done/cancelled/已并入）的 assignees 交给守卫；verdict 仍只把未关闭项视作可空着。
     const requirements = allItems.map(item => ({
@@ -2444,19 +2482,33 @@ export class GoalEngine {
     }));
     const probe = await probeRequirementChildren(this.api(), agentId);
     if (this.disposed) return null;
-    const justMessaged = await this.hasUnprocessedUserMessage(agentId, goal.lastTurn?.turnId);
+    const now = this.clock.now();
+    const goalPaused = goal.paused === true;
+    const goalStopped = Boolean(goal.obstruction && STOPPED_REASONS.has(goal.obstruction.reason));
+    const turnCompleted = goal.lastTurn?.outcome === "completed";
+    // R126：原 early-return 闸门不改语义，只作为 judge facts（inactive/turn_not_normal/main_not_settled）传入；
+    // 这样即使暂停/运行中/用户回合/去重，judge 仍能给出原始 hasDispatchableWork 与 emptyWakeEligible 并发布投影。
+    const settledGate = (snap.status === "idle" || snap.status === "closed") && snap.nextTurnPending !== true
+      && goal.continuationIntent === undefined && rt.sending === null;
+    const wakeGateEligible = !goalPaused && !goalStopped && turnCompleted && settledGate;
+    const justMessaged = wakeGateEligible ? await this.hasUnprocessedUserMessage(agentId, goal.lastTurn?.turnId) : false;
+    if (this.disposed) return null;
+    // R126：租约只读当前 reconcile 快照 metadata，零额外 RPC；严格校验失败一律按无接管。
+    const leaseRead = readRequirementWakeLease(snap.metadata, agentId, now);
+    const activeLease: RequirementWakeLease | null = leaseRead.active ? leaseRead.lease : null;
     const state = goal.requirementWake;
     const handledIds = opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) ? opportunity.handledIds : [];
     const facts: RequirementWakeFacts = {
-      goal: { visible: true, paused: false, stopped: false, lastTurnOutcome: goal.lastTurn.outcome },
-      main: { settled: true },
-      turn: { endedNormally: true, handledRequirementIds: handledIds, turnId: goal.lastTurn?.turnId ?? null },
+      goal: { visible: true, paused: goalPaused, stopped: goalStopped, lastTurnOutcome: goal.lastTurn?.outcome ?? null },
+      main: { settled: settledGate },
+      turn: { endedNormally: turnCompleted, handledRequirementIds: handledIds, turnId: goal.lastTurn?.turnId ?? null },
       user: { justMessaged },
       requirements,
       // R112/R117 S-01：与 snap 同一份 refresh 快照解析活跃待确认卡并校验 ChoicesDoc.agentId 归属，零额外 RPC；状态机唯一权威口径。
       activeChoiceCardIds: listActiveChoiceCardIds(snap.metadata, this.clock.now(), agentId),
       children: probe.children,
       observation: probe.observation,
+      suppressEmptyRequirements: activeLease !== null,
       previous: {
         remindedFingerprint: state?.remindedFingerprint ?? null,
         pendingFingerprint: state?.pending && isRequirementWakeMessageId(state.pending.messageId) ? state.pending.fingerprint : null,
@@ -2467,7 +2519,150 @@ export class GoalEngine {
           : state?.remindedTurnId,
       },
     };
-    return judgeRequirementWake(facts);
+    const decision = judgeRequirementWake(facts);
+    // R126：只有本次真的让位了空着段才把租约到期纳入唯一调度器；续租时下次 reconcile 会改写成新 leaseUntil。
+    rt.requirementWakeLeaseUntil = activeLease !== null && decision.emptyRequirementsSuppressed === true ? activeLease.leaseUntil : null;
+    // O-02：所有开放需求已关闭/清空且无待发时，旧已提醒/放弃指纹属状态残留，一并清净（保持旧 early-return 的清理时机与条件）。
+    if (openItems.length === 0 && wakeGateEligible && !goal.requirementWake?.pending) {
+      try { await this.clearRequirementWakeRemembered(agentId); } catch (error) { this.fail("需求守卫旧指纹清理", error); }
+    }
+    return decision;
+  }
+
+  // ---- R126：投影发布与租约让位（独立成组，便于后续与 R125 engine 改动变基） ----
+
+  /**
+   * R126：发布纯投影到自己的 metadata 顶层键（只补丁 REQUIREMENT_WAKE_PROJECTION_METADATA_KEY，不写目标文档 updatedAt）。
+   * 去重：语义内容相同且未接近 validUntil（且有效期仍覆盖当前租约复查窗口）时零写入；内容变化或接近 validUntil 才写并 seq+1。
+   * 在 reconcile 处理完提醒动作后调用：若本次 remind 已真实落为 pending/reminded/abandoned，则 emptyWakeEligible 回写 false
+   *（忽略租约现在也不会立刻再发）；被租约让位时状态未消耗，emptyWakeEligible 保持 true 供 CHO 调度。
+   */
+  private async publishRequirementWakeProjection(agentId: string, decision: RequirementWakeDecision | null): Promise<void> {
+    if (this.disposed || !decision) return;
+    let refreshAt: number | null = null;
+    let shouldScheduleRefresh = false;
+    await this.options.tx.run(agentId, async tx => {
+      if (this.disposed) return;
+      const snap = (await tx.refresh())?.agent;
+      if (!snap) return;
+      const freshGoal = parseGoalDoc(snap.metadata, agentId);
+      if (!goalVisible(freshGoal)) return;
+      const now = this.clock.now();
+      const postGoal = this.runtimes.get(agentId)?.lastDoc ?? freshGoal;
+      let eligible = decision.emptyWakeEligible;
+      if (eligible && decision.action === "remind" && decision.fingerprint) {
+        const wake = postGoal?.requirementWake;
+        const consumed = wake?.pending?.fingerprint === decision.fingerprint
+          || (wake?.remindedFingerprint === decision.fingerprint && wake?.remindedTurnId === (postGoal?.lastTurn?.turnId ?? null))
+          || wake?.abandonedFingerprint === decision.fingerprint;
+        if (consumed) eligible = false;
+      }
+      const candidate = buildRequirementWakeProjection({
+        instanceId: this.requirementWakeInstanceId,
+        seq: 1,
+        now,
+        hasDispatchableWork: decision.hasDispatchableWork,
+        emptyIds: decision.emptyIds,
+        emptyWakeEligible: eligible,
+        fingerprint: decision.fingerprint,
+      });
+      const existing = parseRequirementWakeProjection(snap.metadata?.[REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]);
+      const sameContent = existing !== null
+        && existing.schema === candidate.schema
+        && existing.instanceId === candidate.instanceId
+        && existing.hasDispatchableWork === candidate.hasDispatchableWork
+        && existing.emptyWakeEligible === candidate.emptyWakeEligible
+        && existing.fingerprint === candidate.fingerprint
+        && existing.emptyIds.length === candidate.emptyIds.length
+        && existing.emptyIds.every((id, index) => id === candidate.emptyIds[index])
+        && existing.capabilities.length === candidate.capabilities.length
+        && existing.capabilities.every((cap, index) => cap === candidate.capabilities[index]);
+      // 自己发布的旧值若出现异常未来时间/超过 TTL 的 validUntil，同样视为需要重写，不被坏值钉死。
+      const existingTimeSane = existing !== null
+        && existing.publishedAt <= now + 5_000
+        && existing.validUntil <= existing.publishedAt + REQUIREMENT_WAKE_PROJECTION_TTL_MS;
+      const nearExpiry = existing === null || !existingTimeSane || now >= existing.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
+      const leaseUntil = this.runtimes.get(agentId)?.requirementWakeLeaseUntil ?? null;
+      // 有效租约被让位时，投影有效期至少要覆盖到下一次“新租约到期+余量”复查，避免 CHO 在续租窗口读到过期投影而误判 SW 不在线。
+      const needsLeaseCoverage = existing !== null && leaseUntil !== null
+        && existing.validUntil < leaseUntil + REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS + REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
+      let projection: RequirementWakeProjection;
+      if (existing !== null && sameContent && existingTimeSane && !nearExpiry && !needsLeaseCoverage) {
+        projection = existing;
+      } else {
+        const seq = Math.max(existing !== null && existing.instanceId === this.requirementWakeInstanceId ? existing.seq : 0, this.requirementProjectionSeq.get(agentId) ?? 0) + 1;
+        projection = buildRequirementWakeProjection({
+          instanceId: this.requirementWakeInstanceId,
+          seq,
+          now,
+          hasDispatchableWork: decision.hasDispatchableWork,
+          emptyIds: decision.emptyIds,
+          emptyWakeEligible: eligible,
+          fingerprint: decision.fingerprint,
+        });
+        await tx.write({ [REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]: projection });
+        this.requirementProjectionSeq.set(agentId, seq);
+      }
+      refreshAt = projection.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
+      const goalActive = freshGoal !== null && goalVisible(freshGoal) && freshGoal.paused !== true
+        && !(freshGoal.obstruction && STOPPED_REASONS.has(freshGoal.obstruction.reason));
+      const settled = (snap.status === "idle" || snap.status === "closed") && (snap as { nextTurnPending?: boolean }).nextTurnPending !== true;
+      shouldScheduleRefresh = decision.hasDispatchableWork === true && goalActive && settled;
+    });
+    const rt = this.runtimes.get(agentId);
+    if (rt) rt.requirementProjectionRefreshAt = shouldScheduleRefresh && refreshAt !== null ? refreshAt : null;
+  }
+
+  /** R126：目标关闭/暂停/归档时移除本插件投影，避免 CHO 读到旧的可推进工作；只删自己的顶层键，不动其他插件键。 */
+  private async clearRequirementWakeProjection(agentId: string): Promise<void> {
+    const rt = this.runtimes.get(agentId);
+    if (rt) rt.requirementProjectionRefreshAt = null;
+    await this.options.tx.run(agentId, async tx => {
+      if (this.disposed) return;
+      const snap = (await tx.refresh())?.agent;
+      if (!snap?.metadata || !Object.prototype.hasOwnProperty.call(snap.metadata, REQUIREMENT_WAKE_PROJECTION_METADATA_KEY)) return;
+      await tx.write({ [REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]: null });
+    });
+  }
+
+  /**
+   * R126：专用 pending 发送前复查租约（只用刚 refresh 的快照）。
+   * - 无租约/已过期/损坏/本会话不匹配 → 原样返回 pending，照常发送；
+   * - 有效租约且 pending 是纯 waiting（无空着段）→ 原样发送，绝不影响 R112 waiting；
+   * - 有效租约且 pending 含空着段：纯空着 → 清 pending（不标 delivered/reminded、不计失败/abandoned）；
+   *   空着+waiting 混合 → 仅原位把 pending.text 改为 waiting 段后照常发送（沿用原 messageId/指纹/退避/计数）。
+   */
+  private async applyRequirementLeaseToDedicatedPending(
+    agentId: string,
+    rt: AgentRuntime,
+    pending: GoalRequirementWakePending,
+  ): Promise<GoalRequirementWakePending | null> {
+    if (this.disposed) return pending;
+    let snap: GoalAgentSnapshot | null | undefined;
+    try { snap = (await this.api().agents.ref(agentId).refresh())?.agent; } catch { return pending; }
+    if (!snap) return pending;
+    const leaseRead = readRequirementWakeLease(snap.metadata, agentId, this.clock.now());
+    if (!leaseRead.active) return pending;
+    const freshGoal = parseGoalDoc(snap.metadata, agentId);
+    const current = freshGoal?.requirementWake?.pending;
+    if (!current || current.messageId !== pending.messageId) return null;
+    if (!hasRequirementWakeEmptySegment(current.text)) return current;
+    rt.requirementWakeLeaseUntil = leaseRead.lease.leaseUntil;
+    const stripped = stripRequirementWakeEmptySegment(current.text);
+    if (!stripped) {
+      await this.clearRequirementWakePending(agentId, pending.messageId);
+      return null;
+    }
+    let updated: GoalRequirementWakePending | null = null;
+    await this.patchGoal(agentId, (fresh, at) => {
+      const cur = fresh.requirementWake?.pending;
+      if (!cur || cur.messageId !== pending.messageId || cur.text === stripped) return null;
+      updated = { ...cur, text: stripped };
+      return stripUndefinedDeep({ ...fresh, updatedAt: at, requirementWake: { ...(fresh.requirementWake ?? {}), pending: updated } });
+    });
+    return updated ?? (this.runtimes.get(agentId)?.lastDoc?.requirementWake?.pending?.messageId === pending.messageId
+      ? this.runtimes.get(agentId)!.lastDoc!.requirementWake!.pending!
+      : null);
   }
 
   /**
@@ -2637,11 +2832,27 @@ export class GoalEngine {
         return false;
       }
     }
+    // R126：真正发送前复查当前快照租约；只让位空着段（纯空着清 pending，混合仅保留 waiting 段原文重发）。
+    let effectivePending = pending;
     try {
-      const accepted = await this.sendGoal(agentId, pending.text, REQUIREMENT_WAKE_ACTION, `rw-${pending.fingerprint}`, pending.messageId);
+      const adjusted = await this.applyRequirementLeaseToDedicatedPending(agentId, rt, pending);
+      if (!adjusted) return false;
+      effectivePending = adjusted;
+    } catch (error) {
+      this.fail("需求守卫租约复查", error);
+      return false;
+    }
+    try {
+      const accepted = await this.sendGoal(agentId, effectivePending.text, REQUIREMENT_WAKE_ACTION, `rw-${effectivePending.fingerprint}`, effectivePending.messageId);
       if (accepted) {
-        await this.markRequirementWakeDelivered(agentId, pending.messageId);
+        await this.markRequirementWakeDelivered(agentId, effectivePending.messageId);
         return true;
+      }
+      // R126：sendGoal 最后一道租约闸门在 refresh 与 send 之间发现有效租约并拦下含空着段的提醒：
+      // 不清 pending、不记失败/放弃（让位不是投递失败）；下一轮 reconcile 会在租约下剥离/释放 pending。
+      if (rt.leaseBlockedGuardMessageId === effectivePending.messageId) {
+        rt.leaseBlockedGuardMessageId = null;
+        return false;
       }
       const stillPending = this.runtimes.get(agentId)?.lastDoc?.requirementWake?.pending?.messageId === pending.messageId;
       if (stillPending) await this.recordRequirementWakeFailure(agentId, pending.messageId);
@@ -2713,12 +2924,20 @@ export class GoalEngine {
    * 重启/恢复：目标文档遗留专用 pending 时按原 messageId 核对/续传；仅主控空闲可用时投递，
    * 用户刚发消息则让位撤回并清 pending；主控运行中保留待后续通知，绝不重复换号。
    */
-  private async resumeDedicatedRequirementWake(agentId: string, rt: AgentRuntime, goal: GoalDoc): Promise<boolean> {
+  private async resumeDedicatedRequirementWake(agentId: string, rt: AgentRuntime, goal: GoalDoc, currentSnap?: GoalAgentSnapshot): Promise<boolean> {
     const pending = goal.requirementWake?.pending;
     if (!pending || !isRequirementWakeMessageId(pending.messageId)) return false;
     const now = this.clock.now();
     const deadline = this.requirementWakeDeadlineOf(pending);
     if ((pending.attempts ?? 0) >= GOAL_REQUIREMENT_WAKE_MAX_ATTEMPTS || now >= deadline) {
+      // R126：纯空着 pending 在有效租约下属于让位而非投递失败——即使已到重试上限/截止，也只清 pending 不落 abandoned，
+      // 否则租约过期后会因同指纹 abandoned 永久静默（故障方向必须恢复提醒）。
+      const leaseHere = currentSnap ? readRequirementWakeLease(currentSnap.metadata, agentId, now) : null;
+      if (leaseHere?.active && stripRequirementWakeEmptySegment(pending.text) === "") {
+        rt.requirementWakeLeaseUntil = leaseHere.lease.leaseUntil;
+        await this.clearRequirementWakePending(agentId, pending.messageId);
+        return false;
+      }
       await this.abandonRequirementWakePending(agentId, pending);
       return false;
     }
@@ -3120,7 +3339,7 @@ export class GoalEngine {
     // 但绝不独占或短路整条 reconcile 链：无论确认送达、放弃释放、退避中还是主控 running，都继续正常状态机与唤醒排期。
     if (isRequirementWakeMessageId(goal.requirementWake?.pending?.messageId)) {
       try {
-        await this.resumeDedicatedRequirementWake(agentId, rt, goal);
+        await this.resumeDedicatedRequirementWake(agentId, rt, goal, snap);
       } catch (error) {
         this.fail("需求守卫待发核对", error);
       }
@@ -3327,6 +3546,7 @@ export class GoalEngine {
         this.fail("需求守卫旧指纹清理", error);
       }
     }
+    try {
     if (waitingNow) {
       rt.closedSince = null;
       if (snap.status === "running" || snap.status === "initializing" || snap.nextTurnPending === true) {
@@ -3395,6 +3615,10 @@ export class GoalEngine {
       rt.openSince = null;
     }
     await this.sendContinuation(agentId, goal, isOpenRelay, guardDecision);
+    } finally {
+      // R126：提醒动作处理完后发布/续写纯投影（只补丁自己的顶层键）；失败只记脱敏日志，绝不影响目标续跑/提醒。
+      try { await this.publishRequirementWakeProjection(agentId, guardDecision); } catch (error) { this.fail("需求唤醒投影发布", error); }
+    }
   }
 
   // ---- 授权、唯一待发协议与统一受理确认 ----
@@ -3415,15 +3639,13 @@ export class GoalEngine {
       : isPlanGrant && goal.retryPlan
         ? `plan:${goal.retryPlan.id}:${turnKeyOf(lastTurn)}`
         : turnKeyOf(lastTurn);
-    let text = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
+    const baseText = isRelay ? buildGoalRelayMessage(goal) : buildGoalContinuationMessage(goal, goal.continuationCount + 1, openRequirements);
     // R88：普通续跑本就要发时，守卫提醒只作为同一正文附加段，不另发消息；等待期专用分支见 createDedicatedRequirementWake。
-    const guardFingerprint = !isRelay && guardDecision?.action === "remind" && guardDecision.text && guardDecision.fingerprint ? guardDecision.fingerprint : undefined;
-    const guardText = guardFingerprint ? guardDecision!.text! : undefined;
-    if (guardFingerprint && guardText) text = `${text}\n\n${guardText}`;
+    let guardFingerprint = !isRelay && guardDecision?.action === "remind" && guardDecision.text && guardDecision.fingerprint ? guardDecision.fingerprint : undefined;
+    let guardText = guardFingerprint ? guardDecision!.text! : undefined;
     // R125 r2：GoalEngine 单一协调——若本回合 ask 粗筛命中，则作为附加段并入这条唯一续跑消息，不另发独立消息。
     const rtForOffer = this.runtimes.get(agentId);
     const askOffer = rtForOffer?.askOffer ?? null;
-    if (askOffer) text = `${text}\n\n${askOffer.text}`;
     const action: "goal-relay" | "goal-continue" = isRelay ? "goal-relay" : "goal-continue";
     const continuationRef = `r${goal.revision}-c${goal.continuationCount + 1}`;
     const ref = isRelay
@@ -3438,6 +3660,24 @@ export class GoalEngine {
     if (hasWaitingWork(freshDoc, freshLive)) return;
     const pre = decide({ doc: freshDoc, live: freshLive }, this.clock.now(), this.windowMs, this.cadence);
     if (pre.state !== "resuming" || pre.action !== "continue") return;
+    // R126：普通续跑本身完全不接租约；只有附着在它上面的守卫提醒段在真正写入/发送前复查当前快照租约，
+    // 有效租约时剥离空着段（纯空着则整段不附；空着+waiting 混合仅保留 waiting 段），续跑正文照常发送。
+    if (guardFingerprint && guardText) {
+      const leaseNow = readRequirementWakeLease(freshSnap.metadata, agentId, this.clock.now());
+      if (leaseNow.active && hasRequirementWakeEmptySegment(guardText)) {
+        const rtNow = this.runtimes.get(agentId);
+        if (rtNow) rtNow.requirementWakeLeaseUntil = leaseNow.lease.leaseUntil;
+        const stripped = stripRequirementWakeEmptySegment(guardText);
+        if (!stripped) {
+          guardFingerprint = undefined;
+          guardText = undefined;
+        } else {
+          guardText = stripped;
+        }
+      }
+    }
+    const guardAttached = guardFingerprint && guardText ? `${baseText}\n\n${guardText}` : baseText;
+    const text = askOffer ? `${guardAttached}\n\n${askOffer.text}` : guardAttached;
 
     let authorized = false;
     let outboundMessageId: string | undefined;
@@ -3603,12 +3843,50 @@ export class GoalEngine {
 
     const attemptBox: { doc?: GoalDoc } = {};
     await this.options.tx.run(agentId, async tx => {
-      const fresh = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
+      const rawAgent = (await tx.refresh())?.agent;
+      const fresh = parseGoalDoc(rawAgent?.metadata, agentId);
       const current = fresh?.continuationIntent;
       if (!fresh || !current || current.sentAt !== undefined || current.messageId !== identity || typeof current.text !== "string") return;
     if (!(await hostReadyForDelivery(this.api(), agentId, fresh, s => this.liveOf(s, agentId), s => this.isArchivedSnapshot(s))).ok) return;
       const at = this.clock.now();
-      const next: GoalDoc = stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
+      // R126：普通续跑待发记录若附带守卫提醒段，发送前按当前快照租约复查：只剥空着段，续跑正文照常发送；
+      // 纯空着附加则移除 pending（送达时不冒领 remindedCount），waiting 段保留并沿用原指纹/编号/计数。
+      let nextText = current.text;
+      let nextWake = fresh.requirementWake;
+      let wakeChanged = false;
+      const attached = fresh.requirementWake?.pending?.messageId === identity ? fresh.requirementWake.pending : undefined;
+      if (attached && hasRequirementWakeEmptySegment(attached.text)) {
+        const leaseNow = readRequirementWakeLease(rawAgent?.metadata, agentId, at);
+        if (leaseNow.active) {
+          const stripped = stripRequirementWakeEmptySegment(attached.text);
+          if (stripped !== attached.text) {
+            const rtNow = this.runtimes.get(agentId);
+            if (rtNow) rtNow.requirementWakeLeaseUntil = leaseNow.lease.leaseUntil;
+            const suffix = `\n\n${attached.text}`;
+            if (nextText.endsWith(suffix)) {
+              const base = nextText.slice(0, -suffix.length);
+              nextText = stripped ? `${base}\n\n${stripped}` : base;
+            } else if (nextText === attached.text) {
+              nextText = stripped;
+            } else if (nextText.includes(attached.text)) {
+              nextText = nextText.split(attached.text).join(stripped).trimEnd();
+            }
+            wakeChanged = true;
+            if (stripped) {
+              nextWake = { ...(fresh.requirementWake ?? {}), pending: { ...attached, text: stripped } };
+            } else {
+              const { pending: _pending, ...rest } = fresh.requirementWake ?? {};
+              nextWake = Object.keys(rest).length > 0 ? rest as GoalRequirementWake : undefined;
+            }
+          }
+        }
+      }
+      const next: GoalDoc = stripUndefinedDeep({
+        ...fresh,
+        updatedAt: at,
+        continuationIntent: { ...current, text: nextText, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at },
+        ...(wakeChanged ? { requirementWake: nextWake } : {}),
+      });
       await tx.write({ [GOAL_METADATA_KEY]: next });
       this.syncDoc(agentId, next);
       attemptBox.doc = next;

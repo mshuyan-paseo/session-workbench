@@ -31,6 +31,36 @@ export const ACTIVE_CHILD_STATUSES: ReadonlySet<string> = new Set(["running", "i
 /** R92.3：同一组空着事实累计最多提醒次数（送达后计数；第 4 次起静默到事实变化）。 */
 export const REQUIREMENT_WAKE_MAX_REMINDERS = 3;
 
+// ---------------------------------------------------------------------------
+// R126：SW 可推进需求投影（供 CHO 跨主机调度读取）+ CHO 租约接管（只让位 empty_requirements）
+// ---------------------------------------------------------------------------
+
+/** SW 发布投影的 agent.metadata 顶层键（值整体替换本键，宿主按顶层键合并，不触碰其他插件键）。 */
+export const REQUIREMENT_WAKE_PROJECTION_METADATA_KEY = "session-workbench-requirement-wake";
+/** CHO 将来写入的租约 agent.metadata 顶层键（SW 只读当前快照，不新增 RPC）。 */
+export const REQUIREMENT_WAKE_LEASE_METADATA_KEY = "cross-host-orchestrator-requirement-wake-lease";
+/** 投影 schema（版本随协议演进只升不降；CHO 严格匹配才消费）。 */
+export const REQUIREMENT_WAKE_PROJECTION_SCHEMA = "session-workbench-requirement-wake/v1";
+/** 租约 schema（CHO R124 写侧必须逐字匹配）。 */
+export const REQUIREMENT_WAKE_LEASE_SCHEMA = "cross-host-orchestrator-requirement-wake-lease/v1";
+/** 双方互认的接管能力令牌：投影声明 SW 支持让位；租约必须包含才可抑制 SW 的空着提醒。 */
+export const REQUIREMENT_WAKE_SUPPRESS_CAPABILITY = "suppress_empty_requirements";
+/** SW 投影声明的能力集合（允许 CHO 在写入租约前确认对端支持接管）。 */
+export const REQUIREMENT_WAKE_PROJECTION_CAPABILITIES: readonly string[] = Object.freeze([
+  "requirement_wake_projection",
+  REQUIREMENT_WAKE_SUPPRESS_CAPABILITY,
+]);
+/** 投影有效期（自 publishedAt 起）；仅用于 CHO 判断 SW 发布事实的新鲜度。 */
+export const REQUIREMENT_WAKE_PROJECTION_TTL_MS = 15 * 60_000;
+/** 距 validUntil 不足该余量即视为“接近 validUntil”，下一次既有评估时续写；不额外常驻轮询。 */
+export const REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS = 60_000;
+/** 租约 ttlMs 的集中上限：超过即视为损坏（fail-closed 回到 SW 现有空着提醒）。 */
+export const REQUIREMENT_WAKE_LEASE_MAX_TTL_MS = 5 * 60_000;
+/** 租约到期后的复查余量：唯一调度器在 leaseUntil + 该余量唤醒重读 metadata。 */
+export const REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS = 1_000;
+/** 允许的时钟偏差上限：heartbeatAt 超过 now + 该值视为异常未来时间，按无接管处理。 */
+export const REQUIREMENT_WAKE_LEASE_MAX_FUTURE_SKEW_MS = 5_000;
+
 export type RequirementWakeStatus = "pending" | "in_progress" | "waiting" | "done" | "cancelled";
 
 /** 一条需求的归一化事实（适配层由 RequirementItem + effectiveBlockedBy 构造）。 */
@@ -127,6 +157,12 @@ export interface RequirementWakeFacts {
   activeChoiceCardIds?: readonly string[];
   children: readonly RequirementWakeChildFact[];
   observation: RequirementWakeObservation;
+  /**
+   * R126：CHO 有效租约接管时由适配层传 true——只让位 empty_requirements（空着段），
+   * waiting_without_card 段、用户优先/去重/观测不完整等既有护栏全部不变。
+   * 缺省 false：无租约行为与历史完全一致。
+   */
+  suppressEmptyRequirements?: boolean;
   previous: {
     /** 上次已确认送达的提醒所对应的空着事实指纹；重启后由目标持久文档恢复。 */
     remindedFingerprint: string | null;
@@ -183,6 +219,7 @@ export type RequirementWakeAction = "remind" | "silent" | "yield_user" | "inacti
 export type RequirementWakeReason =
   | "empty_requirements"
   | "waiting_without_card"
+  | "empty_requirements_yielded_to_cho"
   | "dedup_same_facts"
   | "abandoned_same_facts"
   | "already_pending"
@@ -208,6 +245,22 @@ export interface RequirementWakeDecision {
   unassignedRunningChildren: RequirementWakeUnassignedChild[];
   /** 仅有空着需求时非空的规范事实指纹（sha256 前 16 位）。 */
   fingerprint: string | null;
+  /**
+   * R126 原始需求事实（绝不从“是否会提醒”反推）：严格等于 coverageComplete && emptyIds.length > 0。
+   * 观测不完整时为 null（未知），不得冒充 false。即使进入 inactive/yield_user/去重/待发/放弃/租约让位，
+   * 该字段仍是本次完整判定得到的原始空着事实，供 CHO 在 SW 让位后继续看到工作。
+   */
+  hasDispatchableWork: boolean | null;
+  /**
+   * R126：忽略 CHO 抑制时，本次完整判定是否本会发空着提醒（即原判定 action==="remind" 且 emptyIds 非空）。
+   * 供 CHO 尊重主控回合、真实用户消息、去重/放弃/待发门槛与暂停/停止状态。
+   */
+  emptyWakeEligible: boolean;
+  /**
+   * R126：本次判定确实因有效租约让位了空着段（纯空着 → silent/empty_requirements_yielded_to_cho；
+   * 空着+waiting 同组 → remind/waiting_without_card 且正文仅 waiting 段）。适配层据此把 leaseUntil 纳入唯一调度器。
+   */
+  emptyRequirementsSuppressed?: boolean;
   /**
    * r3-2/r4 + R117 S02：持久化的旧字段（remindedFingerprint / pending.fingerprint / abandonedFingerprint）中至少一项
    * 命中当前同一组事实的旧指纹且不同于当前指纹（纯空着 v0.5.9 v1→v2，或 v0.6.3 含失联旧 v3→当前 v4）；
@@ -778,16 +831,29 @@ function basisText(verdict: RequirementWakeVerdict): string {
   return verdict.state;
 }
 
-/** 渲染提醒正文（纯函数；仅 action==="remind" 时有内容）。 */
-export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDecision, "action" | "verdicts" | "unassignedRunningChildren">): string | undefined {
+/** R126：提醒正文分段标题（渲染与 pending/附加段租约复查剥离共用同一字面量）。 */
+export const REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER = "【需求守卫 · 空着的需求请立即开工】";
+export const REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER = "【需求守卫 · 待确认失联（waiting_without_card）请立即处理】";
+export const REQUIREMENT_WAKE_UNASSIGNED_SEGMENT_MARKER = "另有运行中但未归属的子会话";
+
+/**
+ * 渲染提醒正文（纯函数；仅 action==="remind" 时有内容）。
+ * R126：emptyRequirementsSuppressed=true 时空着段整体省略（只保留 waiting_without_card 段与未归属提示），
+ * 默认 false 时输出与历史逐字节一致。
+ */
+export function renderRequirementWakeReminder(
+  decision: Pick<RequirementWakeDecision, "action" | "verdicts" | "unassignedRunningChildren"> & { emptyRequirementsSuppressed?: boolean },
+): string | undefined {
   if (decision.action !== "remind") return undefined;
-  const empties = decision.verdicts.filter(verdict => verdict.state === "empty").sort((a, b) => compareIds(a.id, b.id));
+  const empties = decision.emptyRequirementsSuppressed === true
+    ? []
+    : decision.verdicts.filter(verdict => verdict.state === "empty").sort((a, b) => compareIds(a.id, b.id));
   const stranded = decision.verdicts.filter(verdict => verdict.state === "waiting_without_card").sort((a, b) => compareIds(a.id, b.id));
   if (empties.length === 0 && stranded.length === 0) return undefined;
   const lines: string[] = [];
   if (empties.length > 0) {
     lines.push(
-      "【需求守卫 · 空着的需求请立即开工】",
+      REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER,
       "会话目标仍生效，但下列需求目前空着（未关闭、非 waiting、无生效中的 blockedBy、没有运行中的在办子会话，主控本轮也未处理）。在办口径：运行中子会话只要在任意需求的 assignees 登记过（含已关闭/已并入）就绝不回退旧标签，只覆盖仍未关闭且登记它的需求；登记所在需求均已关闭/并入则按未归属点名；从未登记才看指向未关闭需求的 requirement 标签：",
     );
     for (const verdict of empties) {
@@ -798,7 +864,7 @@ export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDeci
   if (stranded.length > 0) {
     if (empties.length > 0) lines.push("");
     lines.push(
-      "【需求守卫 · 待确认失联（waiting_without_card）请立即处理】",
+      REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER,
       "会话目标仍生效，但下列需求标为 waiting（待确认）却已失去活跃待确认卡片：顶部「待确认 · N」胶囊不再提醒用户，用户不看长聊天记录就会漏掉。强制口径：凡需用户执行操作、线下配合、恢复外部环境、真机核验、拍板、选择或补充信息，一律调用卡片工具，严禁只聊天文字提醒；标 waiting 前必须先发卡。",
     );
     for (const verdict of stranded) {
@@ -813,7 +879,7 @@ export function renderRequirementWakeReminder(decision: Pick<RequirementWakeDeci
   }
   if (decision.unassignedRunningChildren.length > 0) {
     const shown = decision.unassignedRunningChildren.slice(0, 12);
-    lines.push("另有运行中但未归属的子会话（既没有用 assignees 登记到未关闭需求，标签也没有指向任何未关闭需求——含标签写错或指向已关闭需求）：");
+    lines.push(`${REQUIREMENT_WAKE_UNASSIGNED_SEGMENT_MARKER}（既没有用 assignees 登记到未关闭需求，标签也没有指向任何未关闭需求——含标签写错或指向已关闭需求）：`);
     for (const child of shown) {
       const title = typeof child.title === "string" && child.title.trim() ? oneLine(child.title) : "（无标题）";
       const hostLabel = typeof child.hostLabel === "string" ? child.hostLabel.trim() : "";
@@ -921,17 +987,19 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     ...(legacyPendingMatched ? { legacyPendingFingerprintMatched: true } : {}),
     ...(legacyAbandonedMatched ? { legacyAbandonedFingerprintMatched: true } : {}),
   };
-  const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RequirementWakeDecision => ({
+  type RawRequirementWakeDecision = Omit<RequirementWakeDecision, "hasDispatchableWork" | "emptyWakeEligible">;
+  const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RawRequirementWakeDecision => ({
     ...base, action: "silent", reason, nextRememberedFingerprint, nextRemindedCount,
   });
-  const remind = (nextRemindedCount: number): RequirementWakeDecision => {
-    const decision: RequirementWakeDecision = {
+  const remind = (nextRemindedCount: number): RawRequirementWakeDecision => {
+    const decision: RawRequirementWakeDecision = {
       ...base, action: "remind", reason: emptyIds.length > 0 ? "empty_requirements" : "waiting_without_card", nextRememberedFingerprint: fingerprint, nextRemindedCount,
     };
     decision.text = renderRequirementWakeReminder(decision);
     return decision;
   };
 
+  const decideWithoutChoSuppression = (): RawRequirementWakeDecision => {
   // 1) 目标不生效 / 被暂停或手动停止 / 非正常完成 / 主控仍忙 → 一律不提醒。
   if (facts.goal?.visible !== true || facts.goal.paused === true || facts.goal.stopped === true) {
     return { ...base, action: "inactive", reason: "goal_inactive", nextRememberedFingerprint: previousReminded, nextRemindedCount: previousCount };
@@ -976,9 +1044,237 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   }
   // 7) 新的事实组：从第 1 次重新计数。
   return remind(1);
+  };
+
+  const rawDecision = decideWithoutChoSuppression();
+  // R126：原始需求事实只看覆盖完整与空着集合，不看最终动作（让位/去重/用户/暂停/不完整都不改写原始事实）。
+  const hasDispatchableWork = coverageComplete ? emptyIds.length > 0 : null;
+  // R126：忽略 CHO 抑制时是否本会发空着提醒（原始判定为准，供 CHO 尊重回合/用户/去重门槛）。
+  const emptyWakeEligible = rawDecision.action === "remind" && rawDecision.reason === "empty_requirements";
+  // R126：有效租约只让位空着段；无租约或本来不归空着提醒负责时逐字节保持原决定。
+  if (facts.suppressEmptyRequirements !== true || !emptyWakeEligible || rawDecision.action !== "remind") {
+    return { ...rawDecision, hasDispatchableWork, emptyWakeEligible };
+  }
+  if (waitingWithoutCardIds.length > 0) {
+    // 空着 + waiting_without_card 同组：沿用原合并指纹/去重/计数，正文只渲染 waiting 段（空着段让位）。
+    const mixedDecision: RawRequirementWakeDecision = {
+      ...rawDecision,
+      reason: "waiting_without_card",
+      emptyRequirementsSuppressed: true,
+    };
+    mixedDecision.text = renderRequirementWakeReminder(mixedDecision);
+    return { ...mixedDecision, hasDispatchableWork, emptyWakeEligible, emptyRequirementsSuppressed: true };
+  }
+  // 只有空着项：静默让位，不写 pending、不增加计数、不冒充送达；保持已持久化指纹/计数不变。
+  return {
+    ...base,
+    action: "silent",
+    reason: "empty_requirements_yielded_to_cho",
+    nextRememberedFingerprint: previousReminded,
+    nextRemindedCount: previousCount,
+    hasDispatchableWork,
+    emptyWakeEligible,
+    emptyRequirementsSuppressed: true,
+  };
 }
 
 /** 适配层参考：从 requirement_upsert 的入参文本无法预知，只读取已有的 RequirementItem.latestNote。 */
 export function hasDeferReasonMarker(latestNote: string | null | undefined): boolean {
   return parseDeferReason(latestNote) !== null;
+}
+
+// ---------------------------------------------------------------------------
+// R126：投影构造/解析、租约严格校验、正文空着段剥离（全部纯函数、零时钟依赖）
+// ---------------------------------------------------------------------------
+
+/** SW 在 agent.metadata[REQUIREMENT_WAKE_PROJECTION_METADATA_KEY] 发布的投影。 */
+export interface RequirementWakeProjection {
+  schema: string;
+  instanceId: string;
+  seq: number;
+  publishedAt: number;
+  validUntil: number;
+  capabilities: string[];
+  hasDispatchableWork: boolean | null;
+  emptyIds: string[];
+  emptyWakeEligible: boolean;
+  fingerprint: string | null;
+}
+
+export interface BuildRequirementWakeProjectionInput {
+  instanceId: string;
+  seq: number;
+  now: number;
+  hasDispatchableWork: boolean | null;
+  emptyIds: readonly string[];
+  emptyWakeEligible: boolean;
+  fingerprint: string | null;
+}
+
+/** 纯函数：按集中 TTL 构造投影；hasDispatchableWork 原样来自判定（null 表示观测不完整，绝不降级为 false）。 */
+export function buildRequirementWakeProjection(input: BuildRequirementWakeProjectionInput): RequirementWakeProjection {
+  return {
+    schema: REQUIREMENT_WAKE_PROJECTION_SCHEMA,
+    instanceId: input.instanceId,
+    seq: input.seq,
+    publishedAt: input.now,
+    validUntil: input.now + REQUIREMENT_WAKE_PROJECTION_TTL_MS,
+    capabilities: [...REQUIREMENT_WAKE_PROJECTION_CAPABILITIES],
+    hasDispatchableWork: input.hasDispatchableWork,
+    emptyIds: [...input.emptyIds],
+    emptyWakeEligible: input.emptyWakeEligible,
+    fingerprint: input.fingerprint,
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 严格解析本插件自己发布的投影（供去重比较；任何畸形/版本不符返回 null，调用方重写）。 */
+export function parseRequirementWakeProjection(raw: unknown): RequirementWakeProjection | null {
+  if (!isPlainRecord(raw)) return null;
+  if (raw.schema !== REQUIREMENT_WAKE_PROJECTION_SCHEMA) return null;
+  if (typeof raw.instanceId !== "string" || raw.instanceId.trim().length === 0) return null;
+  if (typeof raw.seq !== "number" || !Number.isSafeInteger(raw.seq) || raw.seq < 1) return null;
+  if (typeof raw.publishedAt !== "number" || !Number.isFinite(raw.publishedAt) || raw.publishedAt < 0) return null;
+  if (typeof raw.validUntil !== "number" || !Number.isFinite(raw.validUntil) || raw.validUntil <= raw.publishedAt) return null;
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0 || !raw.capabilities.every(item => typeof item === "string")) return null;
+  if (!raw.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) return null;
+  if (raw.hasDispatchableWork !== null && typeof raw.hasDispatchableWork !== "boolean") return null;
+  if (!Array.isArray(raw.emptyIds) || !raw.emptyIds.every(item => typeof item === "string")) return null;
+  if (typeof raw.emptyWakeEligible !== "boolean") return null;
+  if (raw.fingerprint !== null && typeof raw.fingerprint !== "string") return null;
+  return {
+    schema: raw.schema,
+    instanceId: raw.instanceId,
+    seq: raw.seq,
+    publishedAt: raw.publishedAt,
+    validUntil: raw.validUntil,
+    capabilities: [...raw.capabilities] as string[],
+    hasDispatchableWork: raw.hasDispatchableWork,
+    emptyIds: [...raw.emptyIds] as string[],
+    emptyWakeEligible: raw.emptyWakeEligible,
+    fingerprint: raw.fingerprint,
+  };
+}
+
+/** CHO 将来写入 agent.metadata[REQUIREMENT_WAKE_LEASE_METADATA_KEY] 的租约（仅 SW 侧读取契约）。 */
+export interface RequirementWakeLease {
+  schema: string;
+  producer: string;
+  instanceId: string;
+  agentId: string;
+  capabilities: string[];
+  heartbeatAt: number;
+  ttlMs: number;
+  leaseUntil: number;
+  seq: number;
+}
+
+export type RequirementWakeLeaseRejection =
+  | "missing"
+  | "malformed"
+  | "invalid_now"
+  | "schema"
+  | "producer"
+  | "instance_id"
+  | "agent_id"
+  | "capabilities"
+  | "heartbeat_at"
+  | "ttl_ms"
+  | "lease_until"
+  | "seq"
+  | "future"
+  | "expired";
+
+export type RequirementWakeLeaseRead =
+  | { active: true; lease: RequirementWakeLease }
+  | { active: false; reason: RequirementWakeLeaseRejection; lease?: undefined };
+
+function nonEmptyLeaseString(value: unknown, maxLength: number): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
+}
+
+/**
+ * 唯一租约读取/校验入口（纯函数，只用当前快照 metadata，绝不发 RPC）：
+ * 缺失/损坏/版本不符/能力不含 suppress_empty_requirements/agentId 非本会话/时间非有限或异常未来/
+ * ttlMs 超集中上限/leaseUntil 越界/已过期 → 一律 {active:false}（视为无接管，回退现有空着提醒）。
+ * 只有全部严格通过且 now < leaseUntil 才 active:true。
+ */
+export function readRequirementWakeLease(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  expectedAgentId: string,
+  now: number,
+): RequirementWakeLeaseRead {
+  if (typeof now !== "number" || !Number.isFinite(now)) return { active: false, reason: "invalid_now" };
+  if (!isPlainRecord(metadata)) return { active: false, reason: "missing" };
+  const raw = metadata[REQUIREMENT_WAKE_LEASE_METADATA_KEY];
+  if (raw === undefined || raw === null) return { active: false, reason: "missing" };
+  if (!isPlainRecord(raw)) return { active: false, reason: "malformed" };
+  if (raw.schema !== REQUIREMENT_WAKE_LEASE_SCHEMA) return { active: false, reason: "schema" };
+  if (!nonEmptyLeaseString(raw.producer, 200)) return { active: false, reason: "producer" };
+  if (!nonEmptyLeaseString(raw.instanceId, 240)) return { active: false, reason: "instance_id" };
+  if (!nonEmptyLeaseString(expectedAgentId, 256) || typeof raw.agentId !== "string" || raw.agentId !== expectedAgentId) {
+    return { active: false, reason: "agent_id" };
+  }
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length > 64
+    || !raw.capabilities.every(item => typeof item === "string" && item.length <= 160)
+    || !raw.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) {
+    return { active: false, reason: "capabilities" };
+  }
+  if (typeof raw.heartbeatAt !== "number" || !Number.isFinite(raw.heartbeatAt) || raw.heartbeatAt < 0) {
+    return { active: false, reason: "heartbeat_at" };
+  }
+  if (typeof raw.ttlMs !== "number" || !Number.isInteger(raw.ttlMs) || raw.ttlMs <= 0 || raw.ttlMs > REQUIREMENT_WAKE_LEASE_MAX_TTL_MS) {
+    return { active: false, reason: "ttl_ms" };
+  }
+  if (typeof raw.leaseUntil !== "number" || !Number.isFinite(raw.leaseUntil) || raw.leaseUntil <= 0) {
+    return { active: false, reason: "lease_until" };
+  }
+  if (typeof raw.seq !== "number" || !Number.isSafeInteger(raw.seq) || raw.seq < 0) {
+    return { active: false, reason: "seq" };
+  }
+  if (raw.leaseUntil <= raw.heartbeatAt) return { active: false, reason: "lease_until" };
+  // leaseUntil 只能落在 heartbeatAt 起算的 ttlMs 窗内（防伪造超长未来租约）。
+  if (raw.leaseUntil > raw.heartbeatAt + raw.ttlMs) return { active: false, reason: "lease_until" };
+  // 心跳异常未来（超出集中允许偏差）→ 视为无效，恢复提醒而不是长期静默。
+  if (raw.heartbeatAt > now + REQUIREMENT_WAKE_LEASE_MAX_FUTURE_SKEW_MS) return { active: false, reason: "future" };
+  // 到期（now >= leaseUntil）即失效，到期余量由唯一调度器在 leaseUntil + margin 唤醒复查。
+  if (now >= raw.leaseUntil) return { active: false, reason: "expired" };
+  return {
+    active: true,
+    lease: {
+      schema: raw.schema,
+      producer: raw.producer,
+      instanceId: raw.instanceId,
+      agentId: raw.agentId,
+      capabilities: [...raw.capabilities] as string[],
+      heartbeatAt: raw.heartbeatAt,
+      ttlMs: raw.ttlMs,
+      leaseUntil: raw.leaseUntil,
+      seq: raw.seq,
+    },
+  };
+}
+
+/** 正文/已持久化 pending 文本是否含空着提醒段（租约有效时发送前复查）。 */
+export function hasRequirementWakeEmptySegment(text: unknown): boolean {
+  return typeof text === "string" && text.includes(REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER);
+}
+
+/**
+ * R126：租约有效但发送前复查发现待发/pending 文本是租约生效前渲染的混合正文时，
+ * 只剥离空着段并保留 waiting_without_card 段（逐字节保留该段与收尾）；纯空着返回空串（整条不发送）；
+ * 不含空着段（纯 waiting 或旧普通正文）原样返回（幂等）。
+ */
+export function stripRequirementWakeEmptySegment(text: string): string {
+  if (typeof text !== "string") return "";
+  const emptyIndex = text.indexOf(REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER);
+  if (emptyIndex < 0) return text;
+  const waitingIndex = text.indexOf(REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER, emptyIndex + REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER.length);
+  if (waitingIndex < 0) return "";
+  const unassignedIndex = text.indexOf(REQUIREMENT_WAKE_UNASSIGNED_SEGMENT_MARKER, waitingIndex + REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER.length);
+  const waiting = unassignedIndex >= 0 ? text.slice(waitingIndex, unassignedIndex) : text.slice(waitingIndex);
+  return waiting.trimEnd();
 }
