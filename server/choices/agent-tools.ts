@@ -61,9 +61,9 @@ const MODE_LABEL: Record<string, string> = { multi: "多选卡片", single: "互
 export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceService>): AgentToolDefinition[] {
   const tool = defineAgentTool({
     name: CHOICES_TOOL,
-    title: "向用户展示确认卡片（多选/单选/纯文字问答）",
+    title: "向用户展示确认卡片（多选/单选/纯文字问答/行动确认）",
     description:
-      "需要用户拍板、选择或回答时统一调用本工具弹出确认卡片：mode 默认 multi 多选（items/actions 兼容旧调用），single 为互斥单选（最多一个 defaultChecked:true），text 为纯文字问答（items 可省略或传 0–8 个快捷推荐答案，actions 省略默认主按钮「提交回答」）。三种模式均可用 allowNote/notePlaceholder 提供可选补充说明（text 默认强制输入框，noteRequired 默认 true）。卡片必须自包含且分层填写：title/hint/item.label/item.description 言简意赅、突出结论与核心取舍（默认一眼能选）；前因后果、背景前提与复杂利弊放进默认折叠的 detail（卡片 ≤2000 字、选项 ≤600 字），有推荐方案时设 recommended:true 并置顶，确保用户点开胶囊不翻聊天记录就能看懂并拍板。调用立即返回，发卡后可继续执行不依赖用户的其他任务或派生子会话，无需干等；用户提交后以 <session-workbench-choices submitted> 消息（含非空 note）送达。子会话禁用本工具。",
+      "需要用户执行操作、线下配合（如切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息时，必须调用 request_user_choices 弹出确认卡片，严禁只聊天文字提醒；标 waiting 前必须先发卡。mode 默认 multi 多选（items/actions 兼容旧调用），single 为互斥单选（允许仅 1 项，最多一个 defaultChecked:true），text 为纯文字问答（items 可省略或传 0–8 个快捷推荐答案，actions 省略默认主按钮「提交回答」）。行动确认用 single 仅 1 项：[{ id:\"done\", label:\"我已完成，请继续\", recommended:true, defaultChecked:true }] + 主动作 confirm「确认并继续」与可选次动作 defer「暂不处理」（kind:secondary 默认不提交），allowNote:true；已默认勾选，用户点一次确认即提交并唤醒主控，不要凑假选项。三种模式均可用 allowNote/notePlaceholder 提供可选补充说明（text 默认强制输入框，noteRequired 默认 true）。卡片必须自包含且分层填写：title/hint/item.label/item.description 言简意赅、突出结论与核心取舍（默认一眼能选）；前因后果、背景前提与复杂利弊放进默认折叠的 detail（卡片 ≤2000 字、选项 ≤600 字），有推荐方案时设 recommended:true 并置顶，确保用户点开胶囊不翻聊天记录就能看懂并拍板。调用立即返回，发卡后可继续执行不依赖用户的其他任务或派生子会话，无需干等；用户提交后以 <session-workbench-choices submitted> 消息（含非空 note）送达。子会话禁用本工具。",
     input: choiceCardInputSchema,
     async execute(input, context) {
       try {

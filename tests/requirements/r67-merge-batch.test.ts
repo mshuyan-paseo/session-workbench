@@ -18,7 +18,7 @@ import {
   summarizeRequirements,
   toRequirementBriefItem,
 } from "../../shared/requirements";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * 派单 169 追加一（2026-12-23，合并与编批）先红后绿回归：
@@ -192,6 +192,7 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
   it("最多返回 5 条且只含同 area 未完成项（不含自身/已关闭/已并入），按剩余工作量排序", async () => {
     const f = await fixture("r67-same-area-limit-");
     try {
+      seedActiveChoiceCard(f.paseo, "agent-a");
       await f.callUpsert("agent-a", [
         { title: "同区小待办", area: "Core", size: "small", remaining: "小" },
         { title: "同区大待办", area: "core", size: "large", remaining: "大" },
@@ -221,6 +222,7 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
 describe("R67 合并：保留原文与历史、目标同批写全、可拆回", () => {
   async function cardFixture(prefix: string) {
     const f = await fixture(prefix);
+    seedActiveChoiceCard(f.paseo, "agent-a");
     const created = await f.callUpsert("agent-a", [
       {
         title: "多选卡片：多选与提交", status: "in_progress", size: "medium", remaining: "只差合并验收", detail: "目标原文A：多选卡片提交所选内容",

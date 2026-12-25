@@ -42,6 +42,7 @@ function facts(over: Partial<RequirementWakeFacts> = {}): RequirementWakeFacts {
     turn: { endedNormally: true, handledRequirementIds: [] },
     user: { justMessaged: false },
     requirements: [],
+    activeChoiceCardIds: ["c-test"],
     children: [],
     observation: { directoryOk: true, localComplete: true, remotes: [] },
     previous: { remindedFingerprint: null },

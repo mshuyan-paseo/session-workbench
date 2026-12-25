@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * set_status（面板手动关单）集成测试：真实 SDK 入口 + 官方 agent.metadata（假 PaseoApi 替身）。
@@ -57,6 +57,7 @@ describe("set_status 手动关单事务", () => {
   it("waiting 条目可手动关单；done/cancelled 之外的目标状态在契约层即被拒绝", async () => {
     const f = await fixture("req-setstatus-waiting-");
     try {
+      seedActiveChoiceCard(f.paseo, "agent-a");
       await f.callUpsert("agent-a", [{ title: "待确认需求", status: "waiting", changeNote: "等用户拍板" }]);
       const view = await f.setStatus("agent-a", "R1", "done");
       expect(view.items[0]).toMatchObject({ status: "done", latestNote: "用户手动标记完成", revision: 2 });
@@ -115,6 +116,7 @@ describe("set_status 手动关单事务", () => {
   it("并发串行：两个 set_status 与一个 upsert 交错排队，全部生效不丢更新", async () => {
     const f = await fixture("req-setstatus-race-");
     try {
+      seedActiveChoiceCard(f.paseo, "agent-a");
       await f.callUpsert("agent-a", [{ title: "甲" }, { title: "乙" }, { title: "丙" }]);
       await Promise.all([
         f.setStatus("agent-a", "R1", "done"),

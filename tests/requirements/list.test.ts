@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * requirement_list 筛选与统计（官方 agent.metadata 架构）：
@@ -86,6 +86,7 @@ describe("requirement_list 筛选与统计", () => {
     try {
       await f.seed("agent-a");
       // 把一条待办改标待确认（阶段性交付后等用户拍板）。
+      seedActiveChoiceCard(f.paseo, "agent-a");
       await f.callUpsert("agent-a", [{ id: "R2", status: "waiting", changeNote: "等用户确认导出格式" }]);
       const all = await f.callList("agent-a");
       expect(all.structuredContent.summary).toEqual({

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupFixtureRoots, fixture } from "./helpers";
+import { cleanupFixtureRoots, fixture, seedActiveChoiceCard } from "./helpers";
 
 /**
  * requirement_upsert 事务语义（官方 agent.metadata 架构）：
@@ -198,6 +198,7 @@ describe("requirement_upsert 事务语义", () => {
     const f = await fixture("req-upsert-waiting-");
     try {
       await f.callUpsert("agent-a", [{ title: "报表导出", status: "in_progress" }]);
+      seedActiveChoiceCard(f.paseo, "agent-a");
       const waiting = await f.callUpsert("agent-a", [{ id: "R1", status: "waiting", changeNote: "阶段性交付完成，等用户确认导出格式" }]);
       expect(waiting.isError).toBeUndefined();
       expect(waiting.structuredContent.items[0]).toMatchObject({ status: "waiting", latestNote: "阶段性交付完成，等用户确认导出格式", revision: 2 });

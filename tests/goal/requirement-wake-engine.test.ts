@@ -4,6 +4,7 @@ import { GoalEngine } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import type { RequirementItem } from "../../shared/contracts.ts";
+import { CHOICES_METADATA_KEY } from "../../shared/choices.ts";
 import { R57FakeHost, iso, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
@@ -376,7 +377,7 @@ test("②-b 等待远端子会话：recordRemoteHosts 写入的 remoteWait 不�
 // ③ 所有剩余需求都有真实依赖或 waiting → 零提醒
 // ---------------------------------------------------------------------------
 
-test("③ 所有剩余需求都有真实依赖或在等用户 → 零守卫提醒，普通续跑照常且不写去重字段", async () => {
+test("③ 所有剩余需求都有真实依赖或在有效等用户（活跃卡）→ 零守卫提醒，目标停在等待你确认不空转、不写去重字段", async () => {
   const h = setup({
     autoDispatchQueue: false,
     goal: baseGoal(),
@@ -386,13 +387,26 @@ test("③ 所有剩余需求都有真实依赖或在等用户 → 零守卫提�
       req("R84", { title: "等用户确认", status: "waiting" }),
     ],
   });
+  // R112：合法 waiting 必须存在活跃待确认卡片（守卫从同一 metadata 快照判定），否则会正确报待确认失联。
+  h.host.agents.get(MAIN)!.metadata[CHOICES_METADATA_KEY] = {
+    version: 1, agentId: MAIN, nextSeq: 2, archivedAt: null, updatedAt: BASE,
+    cards: {
+      "c-1": {
+        cardId: "c-1", inputKey: "k-valid-waiting", title: "等用户确认", mode: "single", allowNote: false, groups: [],
+        items: [{ id: "done", label: "我已完成，请继续", defaultChecked: true }],
+        actions: [{ id: "confirm", label: "确认并继续", kind: "primary", submitsSelections: true }],
+        createdAt: BASE, expiresAt: BASE + 600_000, submission: null, resolved: null,
+      },
+    },
+  };
   await runNormalMainTurn(h, "t-deps");
   assert.equal(h.guardSends().length, 0);
   assert.ok(!h.sends().some(call => call.text.includes(GUARD_HEAD)));
   assert.equal(h.goal().requirementWake, undefined);
+  // R112：有效 waiting 现在必须有活跃待确认卡；此时由既有 R50 waiting_user 逻辑接管，不自动续跑空转。
   const normal = h.sends().filter(call => call.text.includes("【目标模式续跑"));
-  assert.equal(normal.length, 1, "守卫沉默不影响现有续跑机制");
-  assert.ok(normal[0]!.text.includes("<session-requirements-open>"));
+  assert.equal(normal.length, 0, "有效 waiting + 活跃卡时目标停在等待你确认，守卫不发送、普通续跑也不空转");
+  assert.equal(h.host.clock.pendingAt()[0], BASE + 600_000, "仅保留待确认卡最早到期唤醒");
 });
 
 // ---------------------------------------------------------------------------

@@ -45,6 +45,18 @@ export const CHOICE_MODES = ["multi", "single", "text"] as const;
 export const choiceModeSchema = z.enum(CHOICE_MODES);
 export type ChoiceMode = z.output<typeof choiceModeSchema>;
 
+/**
+ * 极简行动确认卡契约（R112，与 multi/single/text 同一存储、同一状态机、同一顶栏待确认计数）：
+ * 需要用户执行操作/线下配合/恢复外部环境/真机核验时，用 single + 仅 1 个 defaultChecked:true 条目 +
+ * 主确认动作 confirm（submitsSelections 默认 true）+ 可选次动作 defer（kind:secondary 默认不提交），
+ * 例如：
+ *   { mode:"single", allowNote:true,
+ *     items:[{ id:"done", label:"我已完成，请继续", recommended:true, defaultChecked:true }],
+ *     actions:[{ id:"confirm", label:"确认并继续", kind:"primary" }, { id:"defer", label:"暂不处理", kind:"secondary" }] }
+ * single 允许 1 项且至多 1 个 defaultChecked:true；客户端默认草稿已勾选该项，用户点一次主按钮即提交并唤醒主控，
+ * 不需要 AI 凑假选项。choiceCardInputSchema 已原生支持，无需额外模式或存储字段。
+ */
+
 const idSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
 const actionIdSchema = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/);
 /** R74 可选长文 detail：trim、限长、保留换行分段；空串/纯空白由落盘与展示层按未提供处理。 */
@@ -311,16 +323,17 @@ export function choiceSubmitMessageId(agentId: string, cardId: string): string {
 }
 
 /**
- * 主动使用提示词（派单 135-B §2.1）：仅工具实际附着时注入，≤6 行，沿用现有提示词风格。
+ * 主动使用提示词（派单 135-B §2.1 / R112）：仅工具实际附着时注入，≤6 行，沿用现有提示词风格。
  * 用户原话「在会话让我确认的时候」就用卡片——通用要求，不只日报。
+ * R112 起把「需要用户执行操作/线下配合」与「标 waiting 前必须先发卡」升级为硬规则，并给出极简行动确认卡契约。
  */
 export function buildChoicePrompt(toolNames: readonly string[]): string | undefined {
   if (!toolNames.includes(CHOICES_TOOL)) return undefined;
   const hasResolve = toolNames.includes(RESOLVE_CHOICES_TOOL);
   return [
     "【确认卡片工具规范】",
-    `1. 需要用户拍板、选择或回答时统一调用 \`${CHOICES_TOOL}\`（mode: multi 多选 / single 互斥单选 / text 纯文字问答；可选 allowNote 补充说明），不要输出长段文字让用户逐条回复编号。卡片必须自包含且分层填写：title/hint/item.label/item.description 言简意赅、突出结论与核心取舍（默认一眼能选）；前因后果、背景前提与复杂利弊放进默认折叠的卡片 detail（≤2000 字）与选项 detail（≤600 字），有推荐方案时设 recommended:true 并置顶，确保用户点开胶囊不翻聊天记录就能看懂并拍板。`,
-    "2. 发卡后只用一句话告知用户去卡片处理；随后可继续执行不依赖用户的其他任务或派生子会话，无需干等，也不要反复催促。",
+    `1. 凡需用户执行操作、线下配合（如切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天文字提醒；标 waiting 前必须先发卡。模式：multi 多选 / single 互斥单选 / text 纯文字问答，可选 allowNote/notePlaceholder（text 默认强制输入框，noteRequired 默认 true）。行动确认用 single 仅 1 项：item {id:"done",label:"我已完成，请继续",recommended:true,defaultChecked:true} + actions confirm「确认并继续」(primary) 与可选 defer「暂不处理」(secondary)，allowNote:true；已默认勾选，点一次确认即提交并唤醒主控，不要凑假选项。卡片自包含且分层：title/hint/item.label/item.description 言简意赅；前因后果/利弊放默认折叠的 detail（≤2000 字、选项 ≤600 字），推荐方案设 recommended:true 并置顶，用户点开胶囊不翻聊天记录即可拍板。`,
+    "2. 发卡后只用一句话告知用户去卡片处理；随后可继续执行不依赖用户的其他任务或派生子会话，无需干等，不要反复催促。",
     hasResolve
       ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`
       : "3. 用户已在聊天中直接答复或问题已解决时可直接继续；过期卡片自动退场。",
@@ -378,20 +391,38 @@ export interface PendingChoicesSummary {
 
 const EMPTY_PENDING_SUMMARY: PendingChoicesSummary = Object.freeze({ count: 0, cardIds: [], earliestExpiresAt: null });
 
+/** 内部唯一权威：从 CHOICES_METADATA_KEY 的原始值解析活跃待确认卡（状态机派生，fail-closed）。 */
+function activeChoiceCards(rawMetadataValue: unknown, now: number): StoredChoiceCard[] {
+  if (rawMetadataValue === undefined || rawMetadataValue === null) return [];
+  const parsed = choicesDocSchema.safeParse(rawMetadataValue);
+  if (!parsed.success) return [];
+  const doc = parsed.data;
+  if (doc.archivedAt !== null) return [];
+  return Object.values(doc.cards)
+    .filter(card => deriveChoiceCardView(card, now, false).state === "awaiting")
+    .sort((a, b) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0));
+}
+
+/**
+ * R112 唯一权威活跃待确认卡集合：输入为顶层 agent.metadata 快照（同一 CHOICES_METADATA_KEY），
+ * 仅保留 doc.archivedAt === null 且 deriveChoiceCardView(card, now, false).state === "awaiting" 的卡片
+ * （canonical 状态机值为 "awaiting"；工具即时回执里的 "awaiting_user" 是旧兼容口语）。
+ * 已提交、发送失败待重试（send_failed）、已撤回/标已解决（resolved）、已过期（now >= expiresAt）、
+ * 已归档、损坏或缺失一律不算；fail-closed 返回空数组。排序与 summarizePendingChoices 完全一致。
+ * 需求 upsert 硬约束、需求守卫等待失联判定、顶部胶囊计数全部共用本函数，零额外 RPC。
+ */
+export function listActiveChoiceCardIds(metadata: Readonly<Record<string, unknown>> | null | undefined, now: number): string[] {
+  return activeChoiceCards(metadata?.[CHOICES_METADATA_KEY], now).map(card => card.cardId);
+}
+
 /**
  * R50 唯一权威待确认汇总（服务端目标防空转、客户端胶囊/弹层、跨仓灵动岛/侧边栏共用）：
  * 仅统计 doc.archivedAt === null 且 card.submission === null && card.resolved == null && card.expiresAt > now。
  * 损坏/归属异常/缺失值 fail-closed 返回零计数，绝不猜测字段。
+ * R112 起活跃判定复用 listActiveChoiceCardIds 同一状态机口径，杜绝两套判定漂移。
  */
 export function summarizePendingChoices(rawMetadataValue: unknown, now: number): PendingChoicesSummary {
-  if (rawMetadataValue === undefined || rawMetadataValue === null) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
-  const parsed = choicesDocSchema.safeParse(rawMetadataValue);
-  if (!parsed.success) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
-  const doc = parsed.data;
-  if (doc.archivedAt !== null) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
-  const pending = Object.values(doc.cards)
-    .filter(card => card.submission === null && card.resolved == null && card.expiresAt > now)
-    .sort((a, b) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0));
+  const pending = activeChoiceCards(rawMetadataValue, now);
   if (pending.length === 0) return { ...EMPTY_PENDING_SUMMARY, cardIds: [] };
   let earliest = pending[0]!.expiresAt;
   for (const card of pending) if (card.expiresAt < earliest) earliest = card.expiresAt;
