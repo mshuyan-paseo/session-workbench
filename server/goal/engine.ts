@@ -49,6 +49,10 @@ import {
   type RequirementWakeFacts,
 } from "../../shared/requirement-wake.ts";
 import {
+  ASK_WITHOUT_CARD_WAKE_ACTION,
+  isAskWithoutCardWakeMessageId,
+} from "../../shared/ask-without-card.ts";
+import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
   buildGoalModePrompt,
@@ -813,7 +817,11 @@ export class GoalEngine {
     const rt = this.runtimeOf(agentId);
     const gen = rt.gen;
     const managed = action === "goal-continue" || action === "goal-relay";
-    const guardWake = action === REQUIREMENT_WAKE_ACTION;
+    // R125：提问未发卡守卫复用同一 sendGoal 唯一出口（queue + messageId 归属核对），
+    // 但与 R112 的 goal-requirement-wake 区分身份，绝不清理/改写目标的 requirementWake 状态。
+    const requirementGuardWake = action === REQUIREMENT_WAKE_ACTION;
+    const askGuardWake = action === ASK_WITHOUT_CARD_WAKE_ACTION;
+    const guardWake = requirementGuardWake || askGuardWake;
     const latest = await this.api().agents.ref(agentId).refresh();
     const latestSnap = latest?.agent;
     if (!latestSnap || this.isArchivedSnapshot(latestSnap)) return false;
@@ -853,7 +861,7 @@ export class GoalEngine {
     }
     if (guardWake) {
       if (settlement === "accepted") return true;
-      if (settlement === "withdrawn") {
+      if (requirementGuardWake && settlement === "withdrawn") {
         // 排队提醒在投递前被竞争回合/操作挤掉：清掉同编号 pending，绝不改写已提醒指纹。
         await this.clearRequirementWakePending(agentId, messageId);
       }
@@ -909,7 +917,7 @@ export class GoalEngine {
     if (!queue || typeof queue.list !== "function" || typeof queue.withdraw !== "function") return;
     // 唯一身份函数：撤目标引擎托管的 goal-continue/goal-relay 与 R88 专用守卫提醒 goal-requirement-wake；
     // 绝不误撤 choices 回传或其他插件通知。
-    const isManaged = (v: unknown): v is string => typeof v === "string" && (isGoalManagedMessageId(v) || isRequirementWakeMessageId(v));
+    const isManaged = (v: unknown): v is string => typeof v === "string" && (isGoalManagedMessageId(v) || isRequirementWakeMessageId(v) || isAskWithoutCardWakeMessageId(v));
     try {
       const state = await withIoTimeout(Promise.resolve(queue.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
       const items = (state?.items ?? []) as ReadonlyArray<{ id?: unknown; messageId?: unknown; clientMessageId?: unknown }>;
@@ -3253,6 +3261,16 @@ export class GoalEngine {
     });
     if (typeof recoveredPost === "function") await recoveredPost();
     return (await this.readGoal(agentId)) ?? goal;
+  }
+
+  /**
+   * R125：提问未发卡守卫的一次性提醒。完全复用唯一 sendGoal 通道（activeTurnBehavior:"queue"，
+   * 同一 messageId 回执/队列归属核对），不读写目标文档、不改 R112 的 pending/reminded 指纹；
+   * 返回是否已确认受理（queued/direct accepted）。去重由守卫自己在调用前持久化。
+   */
+  async sendAskWithoutCardReminder(agentId: string, text: string, messageId: string): Promise<boolean> {
+    if (this.disposed) return false;
+    return await this.sendGoal(agentId, text, ASK_WITHOUT_CARD_WAKE_ACTION, messageId, messageId);
   }
 
   async dispose(): Promise<void> {

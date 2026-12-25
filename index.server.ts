@@ -6,9 +6,11 @@ import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { sanitizeText } from "./shared/sanitize.ts";
+import { sessionWorkbenchSettings } from "./shared/settings.ts";
 import { MetadataTransactionManager } from "./server/metadata-tx.ts";
 import { GoalEngine } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
+import { createAskWithoutCardGuard } from "./server/ask-without-card-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
@@ -82,6 +84,10 @@ export default function contribute(server: PluginServerContext, options: Session
   // R122：问答回答独立 metadata 键 + 同一串行事务管理器，与 choices/R112 守卫严格隔离。
   const qaAnswers = createQaHandlers({ tx });
   const annotations = createAnnotationsHandlers();
+  // R125：提问未发卡守卫——官方宿主设置开关（默认开）+ 顶层交互式回合结束检查；
+  // 提醒复用 GoalEngine 唯一 sendGoal/需求守卫队列通道，不注册新钩子、不新增 RPC/定时器。
+  const settings = server.registerSettings(sessionWorkbenchSettings);
+  const askGuard = createAskWithoutCardGuard({ tx, goal, settings, log });
   let bound = false;
   let disposed = false;
   let wakeAbort: AbortController | null = null;
@@ -138,6 +144,8 @@ export default function contribute(server: PluginServerContext, options: Session
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
+      // R125：尽早记录回合起始时钟（纯内存），供回合结束判断卡片 createdAt 是否落在本回合。
+      askGuard.onTurnBefore(event);
       await requirements.turnBefore(event, context);
       await goal.onTurnBefore(event);
     }),
@@ -147,6 +155,9 @@ export default function contribute(server: PluginServerContext, options: Session
       // 目标续跑附带的未闭索引因此反映本回合累计后的最新停滞轮数。
       await requirements.turnAfter(event, context);
       await goal.onTurnAfter(event);
+      // R125：在其他模块完成本回合事实落盘/目标 reconcile 后，独立检查提问未发卡；
+      // 内部全量捕获异常并只记脱敏非致命日志，绝不改变 R112/目标/需求/卡片行为。
+      await askGuard.onTurnAfter(event, context);
     }),
     server.addHook("agent.archive.after", async (event, context) => {
       bind(context.paseo);
@@ -220,6 +231,7 @@ export default function contribute(server: PluginServerContext, options: Session
     startupLoop = null;
     await Promise.allSettled(pendingLoops.map(loop => loop.stop()));
     for (const unhook of unhooks) unhook();
+    await askGuard.dispose();
     await requirements.dispose();
     await choices.dispose();
     await qaAnswers.dispose();

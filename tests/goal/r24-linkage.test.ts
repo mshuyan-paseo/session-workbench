@@ -338,6 +338,9 @@ test("R24 统一入口：turn.after 停滞累计与目标续跑协同（同一 t
     const server = {
       addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); },
       handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); },
+      registerSettings(definition: any) {
+        return { read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }), subscribe: () => () => {} };
+      },
     };
     const cleanup = contribute(server as any, { autoWake: false });
     try {
@@ -393,6 +396,9 @@ test("R24 统一入口：完成守卫经真实接线生效——有未关需求�
     const server = {
       addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); },
       handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); },
+      registerSettings(definition: any) {
+        return { read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }), subscribe: () => () => {} };
+      },
     };
     const cleanup = contribute(server as any, { autoWake: false });
     try {

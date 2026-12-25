@@ -13,7 +13,7 @@ function fakeClock() {
 function fakeServer() {
   const hooks = new Map<string, (...args: any[]) => any>();
   const handlers = new Map<string, (...args: any[]) => any>();
-  return { hooks, handlers, server: { addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); }, handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); return () => handlers.delete(contract.name); } } };
+  return { hooks, handlers, server: { addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); }, handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); return () => handlers.delete(contract.name); }, registerSettings(definition: any) { return { read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }), subscribe: () => () => {} }; } } };
 }
 function fakePaseo() {
   const calls = { list: 0, goalList: 0, send: 0, setMetadata: 0 };
