@@ -11,15 +11,22 @@ import {
   QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview,
 } from "../../shared/qa-contract.ts";
 import { deriveUnifiedQaInbox } from "../../client/qa/qa-model.ts";
+import { QaArchive } from "../../server/qa/archive.ts";
 
 const MARK_TOOL = "mark_qa_topic";
 
-function markToolEntry(turnId: string, seq: number, input: Record<string, unknown>, callId = `call-mark-${turnId}`) {
+function markToolEntry(
+  turnId: string,
+  seq: number,
+  input: Record<string, unknown>,
+  callId = `call-mark-${turnId}`,
+  opts: { status?: string; error?: unknown } = {},
+) {
   return rawEntry(turnId, seq, {
     type: "tool_call",
     callId,
-    status: "completed",
-    error: null,
+    status: opts.status ?? "completed",
+    error: opts.error === undefined ? null : opts.error,
     name: `mcp__paseo__${MARK_TOOL}`,
     detail: { type: "unknown", input, output: null },
   });
@@ -558,5 +565,185 @@ test("R162-08B timeline-only 恢复兜底：staged 标记缺失但 journal 待�
   } finally {
     await h.dispose();
     rmSync(archiveRoot, { recursive: true, force: true });
+  }
+});
+
+test("R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立即清理 staged marks/未配对 drafts、标 ignored 并清 journal，恢复可读后 recoverAll 不得补亮假条目", async () => {
+  for (const outcomeKind of ["failed", "canceled"] as const) {
+    const archiveRoot = mkdtempSync(join(tmpdir(), `sw-r162-r2-m1-${outcomeKind}-`));
+    const now = 2_770_000_000_000;
+    const h = await createQaHarness({ archiveRoot, now: () => now, retryDelaysMs: [3_600_000] });
+    try {
+      const turnId = `t-m1-${outcomeKind}`;
+      const markInput = { title: "终态不可补亮" };
+      const cardInput = validCardInput({ title: "终态前暂存卡" });
+      h.startTurn("a1", turnId);
+      await h.turnBefore("a1", turnId);
+      const journalBefore = await new QaArchive(archiveRoot).loadJournal("a1");
+      assert.equal(journalBefore?.pendingTurns.includes(turnId), true, "前提：turn.before 已写入 pending journal");
+      const stagedCard = await h.requestChoices("a1", cardInput);
+      assert.equal(stagedCard.ok, true, JSON.stringify(stagedCard));
+      const stagedMark = await h.requestMark("a1", markInput);
+      assert.equal(stagedMark.ok, true, JSON.stringify(stagedMark));
+      let stagedBefore = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+      assert.equal(stagedBefore!.drafts.length, 1);
+      assert.equal(stagedBefore!.marks.length, 1);
+      h.endTurn("a1");
+      // 终态已落定，但 timeline 首次 refetch 抛错；随后恢复可读，内含“completed”工具行与部分正文。
+      h.paseo.setTimeline("a1", [
+        userEntry(turnId, 1, "失败前用户原始问题"),
+        toolEntry(turnId, 2, cardInput, { callId: `call-m1-card-${outcomeKind}` }),
+        markToolEntry(turnId, 3, markInput, `call-m1-mark-${outcomeKind}`),
+        assistantEntry(turnId, 4, "失败/取消前已经输出的部分正文（绝不应当作完成回合补提交）"),
+      ]);
+      h.paseo.setTimelineFailure(new Error("timeline temporarily unavailable"));
+      await h.turnAfter("a1", turnId, { kind: outcomeKind });
+      await sleep(20);
+
+      let meta = h.paseo.metadataOf("a1");
+      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: timeline 暂不可读也必须立即终态收口，零 QA 主题`);
+      const stagedAfter = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+      assert.equal(stagedAfter?.marks.length ?? 0, 0, `${outcomeKind}: 必须立即清理本回合 staged marks`);
+      assert.equal(stagedAfter?.drafts.length ?? 0, 0, `${outcomeKind}: 必须立即清理无成功配对的 staged drafts`);
+      const archive = new QaArchive(archiveRoot);
+      let accounted = await archive.isTurnAccounted("a1", turnId);
+      assert.equal(accounted.ignored, true, `${outcomeKind}: 必须立即 archive.markIgnored`);
+      assert.equal(accounted.committed, false, `${outcomeKind}: 绝不能标 committed`);
+      const journalAfter = await archive.loadJournal("a1");
+      assert.equal(journalAfter?.pendingTurns.includes(turnId) ?? false, false, `${outcomeKind}: 必须清理 pending turn journal`);
+
+      // 稍后 timeline 恢复可读并触发恢复扫描：旧实现会把 failed/canceled 阶段暂存的 completed mark 行误当完成回合补亮。
+      h.paseo.setTimelineFailure(null);
+      await h.qa.recoverAll();
+      await sleep(20);
+      meta = h.paseo.metadataOf("a1");
+      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: recoverAll 后仍零 QA`);
+      assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", now), null, `${outcomeKind}: 零未读/零待选`);
+      assertPillHidden(meta, "a1", now);
+      assert.equal(parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")?.marks.length ?? 0, 0, `${outcomeKind}: 恢复后 staged marks 仍为 0`);
+      accounted = await archive.isTurnAccounted("a1", turnId);
+      assert.equal(accounted.ignored, true, `${outcomeKind}: 恢复后仍为 ignored`);
+      assert.equal(accounted.committed, false);
+    } finally {
+      await h.dispose();
+      rmSync(archiveRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test("R162-r2-M2 连续 8 个 completed 无正文且 mark tool failed 回合：逐个立即清理 staged marks 并 ignored，第 9 个正常回合 mark_qa_topic 成功且无容量泄漏", async () => {
+  const now = 2_780_000_000_000;
+  const h = await createQaHarness({ now: () => now, retryDelaysMs: [3_600_000] });
+  try {
+    let firstLeakRound = 0;
+    let allIgnored = true;
+    for (let i = 1; i <= 8; i += 1) {
+      const turnId = `t-m2-dead-${i}`;
+      const markInput = { title: `失败工具标记 ${i}` };
+      h.startTurn("a1", turnId);
+      const staged = await h.requestMark("a1", markInput);
+      assert.equal(staged.ok, true, `第 ${i} 轮暂存应成功: ${JSON.stringify(staged)}`);
+      h.endTurn("a1");
+      appendTimeline(h, "a1", [
+        userEntry(turnId, i * 10, `第 ${i} 轮：工具失败且没有助手正文的问题`),
+        markToolEntry(turnId, i * 10 + 1, markInput, `call-m2-failed-${i}`, { status: "failed", error: { message: "mark tool failed" } }),
+      ]);
+      await h.turnAfter("a1", turnId, { kind: "completed" });
+      const stagedAfter = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+      if ((stagedAfter?.marks.length ?? 0) > 0 && firstLeakRound === 0) firstLeakRound = i;
+      const accounted = await new QaArchive(h.archiveRoot).isTurnAccounted("a1", turnId);
+      if (!accounted.ignored || accounted.committed) allIgnored = false;
+    }
+
+    const validInput = { title: "第9个正常问答" };
+    h.startTurn("a1", "t-m2-valid-9");
+    const ninth = await h.requestMark("a1", validInput);
+    assert.equal(ninth.ok, true, `前 8 个终态失败回合清理后，第 9 个正常 mark_qa_topic 不得 CAPACITY: ${JSON.stringify(ninth)}`);
+    assert.equal(firstLeakRound, 0, `staged marks 不得在任一失败回合滞留（首个泄漏轮次=${firstLeakRound}）`);
+    assert.equal(allIgnored, true, "8 个无正文且 mark failed 的 completed 回合均须立即 archive.markIgnored");
+    let meta = h.paseo.metadataOf("a1");
+    let staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+    assert.equal(staged!.marks.length, 1, "第 9 个正常标记恰好占 1 枚暂存");
+    assert.equal(staged!.marks[0]!.title, "第9个正常问答");
+    h.endTurn("a1");
+    appendTimeline(h, "a1", [
+      userEntry("t-m2-valid-9", 200, "第 9 个真正需要阅读解答的问题是什么？"),
+      markToolEntry("t-m2-valid-9", 201, validInput, "call-m2-valid-9"),
+      assistantEntry("t-m2-valid-9", 202, "第 9 个正常回合的完整回答原文，应正常入栏。"),
+    ]);
+    await h.turnAfter("a1", "t-m2-valid-9", { kind: "completed" });
+    meta = h.paseo.metadataOf("a1");
+    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "第 9 个正常回合必须正常入栏");
+    assert.deepEqual(Object.keys(qa!.topics), ["qa-1"]);
+    assert.equal(qa!.topics["qa-1"]!.title, "第9个正常问答");
+    assert.equal(qa!.review.unreadCount, 1);
+    staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+    assert.equal(staged!.marks.length, 0, "正常回合提交后 staged marks 归零无泄漏");
+    assert.equal(staged!.drafts.length, 0);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("R162-r2-S1 turn.after(turnId=null) 且仅暂存 null marks：必须与 null drafts 对齐进入恢复流程，不得早退", async () => {
+  const now = 2_790_000_000_000;
+  const h = await createQaHarness({ now: () => now, retryDelaysMs: [3_600_000] });
+  try {
+    h.paseo.ensure("a1").activeTurn = null;
+    const markInput = { title: "空回合号也能恢复" };
+    const marked = await h.requestMark("a1", markInput);
+    assert.equal(marked.ok, true, JSON.stringify(marked));
+    let staged = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+    assert.equal(staged!.marks.length, 1);
+    assert.equal(staged!.marks[0]!.turnId, null, "前提：仅存在 turnId=null 的 mark，且没有 null draft");
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      userEntry("t-null-mark", 1, "只有 null mark 暂存时如何恢复？"),
+      markToolEntry("t-null-mark", 2, markInput, "call-null-mark"),
+      assistantEntry("t-null-mark", 3, "turn.after 必须检查 null marks 并进入 recoverNullDrafts 补提交。"),
+    ]);
+    await h.turnAfter("a1", null, { kind: "completed" });
+    const meta = h.paseo.metadataOf("a1");
+    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "仅 null marks 时 turn.after(null) 应触发恢复并提交真实问答");
+    assert.equal(qa!.topics["qa-1"]!.title, "空回合号也能恢复");
+    assert.equal(qa!.review.unreadCount, 1);
+    staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+    assert.equal(staged!.marks.length, 0);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("R162-r2-S2 条件2 只接受 qa-focus 合法签发的 follow 格式：畸形/空后缀/非法字符 session-workbench:qa: 前缀不得入栏", async () => {
+  const malformedIds = [
+    "session-workbench:qa:",
+    "session-workbench:qa:follow:",
+    "session-workbench:qa:follow:qa-1:",
+    "session-workbench:qa:follow:qa-0:abc",
+    "session-workbench:qa:evil:qa-1:abc",
+    "session-workbench:qa:follow:qa-1:bad suffix!",
+    "session-workbench:qa:follow:qa-1:" + "x".repeat(97),
+  ];
+  for (const badId of malformedIds) {
+    const h = await createQaHarness({ now: () => 2_800_000_000_000 });
+    try {
+      const tid = "t-malformed-qa-prefix";
+      h.startTurn("a1", tid);
+      h.endTurn("a1");
+      h.paseo.setTimeline("a1", [
+        userEntry(tid, 1, "这条消息只伪造了 qa 前缀，不是专注页合法签发的追问。", { messageId: badId, clientMessageId: badId }),
+        assistantEntry(tid, 2, "普通回复原文，不应被当作合法专注页追问入栏。"),
+      ]);
+      const writesBefore = h.paseo.calls.setMetadata.length;
+      await h.turnAfter("a1", tid, { kind: "completed" });
+      const meta = h.paseo.metadataOf("a1");
+      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `畸形前缀 ${JSON.stringify(badId)} 不得入栏`);
+      assert.equal(h.paseo.calls.setMetadata.length, writesBefore, `畸形前缀 ${JSON.stringify(badId)} 必须零 metadata 写入`);
+      assertPillHidden(meta, "a1", 2_800_000_000_000);
+    } finally {
+      await h.dispose();
+    }
   }
 });

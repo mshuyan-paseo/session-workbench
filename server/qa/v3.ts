@@ -124,7 +124,7 @@ function metaOf(topic: QaTopic): QaTopicMeta {
 function outcomeKindOf(outcome: unknown): "completed" | "failed" | "canceled" {
   const raw = typeof outcome === "string" ? outcome : (outcome && typeof outcome === "object" ? (outcome as { kind?: unknown }).kind : undefined);
   if (raw === "failed") return "failed";
-  if (raw === "canceled" || raw === "cancelled") return "canceled";
+  if (raw === "canceled" || raw === "cancelled" || raw === "aborted") return "canceled";
   return "completed";
 }
 
@@ -136,7 +136,8 @@ interface QaMarkHint {
 
 /** R162 条件 2：只认专注页追问命名空间；纯卡片提交回执 session-workbench:choices: 明确排除。 */
 function isQaFocusFollowupTurn(turn: ExtractedTurn): boolean {
-  return turn.user.some(part => [part.messageId, part.clientMessageId].some(id => typeof id === "string" && id.startsWith("session-workbench:qa:")));
+  // R162-r2 S2：严格复用 qa-focus 真实签发格式 `session-workbench:qa:follow:qa-N:<1..96 合法字符>`，拒绝任意畸形/空后缀前缀。
+  return turn.user.some(part => [part.messageId, part.clientMessageId].some(id => parseQaFollowupMessageId(id) !== null));
 }
 
 function markHintsOf(marks: readonly Pick<QaStagedMark, "title" | "topicIdHint">[]): QaMarkHint[] {
@@ -843,7 +844,22 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (opts.entriesOverride) entries = opts.entriesOverride;
     else {
       const read = await readTurnEntries(agentId, turnId);
-      if (read.status !== "found") return { status: read.status === "not_found" ? "not_ready" : "unknown" };
+      if (read.status !== "found") {
+        if (outcomeKind !== "completed") {
+          // R162-r2 M1：failed/canceled/aborted 已落定且 timeline 暂时不可读/未找到时，无法确认任何成功卡证据；
+          // 必须立即终态收口本回合/null 的 staged marks 与未配对 drafts、标 ignored 并清 pending journal，
+          // 绝不提前 return 留给后续 recoverAll 把残留 completed 工具行误当完成回合补亮假条目。
+          const draftIds = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null).map(d => d.cardId);
+          const markIds = marksForTurn.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId);
+          if (draftIds.length > 0 || markIds.length > 0) {
+            await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
+          }
+          try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+          await clearPendingTurnJournal(agentId, turnId);
+          return { status: "ignored", turnId };
+        }
+        return { status: read.status === "not_found" ? "not_ready" : "unknown" };
+      }
       entries = read.entries;
     }
     const turn = extractTurnContext(entries, turnId);
@@ -872,6 +888,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     const preMarkPairing = resolveMarkPairing(marksForTurn);
     const completedMarkHints = outcomeKind === "completed" ? preMarkPairing.hints : [];
     const hasStagedToClean = pairingPool.length > 0 || marksForTurn.some(m => m.turnId === turnId || m.turnId === null);
+    const pendingCardDrafts = pairingPool.length > 0;
+    const terminalFailedQaMark = turn.terminalFailedQaMark;
 
     if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
       if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
@@ -879,15 +897,24 @@ export function createQaV3Handlers(options: QaV3Options) {
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "discarded", turnId };
     }
+    // R162-r2 M2：completed 无助手正文且无新卡晋升时，只有「存在待配对卡片草稿且无 mark 明确失败终态」才可能是延迟落盘；
+    // 若 timeline 已有 failed/canceled/error 等非成功终态 mark，或已 completed 无正文且无待配对卡片，则立即清理本回合
+    // staged marks/drafts 并 markIgnored，绝不滞留占满 8 枚容量。
+    const bodylessCompleted = outcomeKind === "completed" && !assistantTextPresent && promotedDrafts.length === 0;
+    if (bodylessCompleted && hasStagedToClean && (terminalFailedQaMark || !pendingCardDrafts)) {
+      const markIds = marksForTurn.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId);
+      const draftIds = pairingPool.map(d => d.cardId);
+      await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
+      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "ignored", turnId };
+    }
     // R162 单一权威准入：仅成功待确认卡（条件1）、专注页追问（条件2）、配对成功的 mark_qa_topic（条件3）入栏。
     // 其余主聊（传达信息/追加需求/指令/确认回执/普通反馈/纯内部噪音）一律 ignored：零 QA metadata 写/零归档/零未读。
     const admitted = promotedDrafts.length > 0 || focusFollowup || completedMarkHints.length > 0;
     if (!admitted) {
-      // R162：timeline 尚未落盘完整（只有 user/尚无 assistant 与完成调用）且本回合有暂存卡/标记待配对时，
-      // 保持 staged 等待回退重试，绝不把延迟落盘误判为 ignored；正文已出现仍无任何准入证据则立即 ignored。
-      if (outcomeKind === "completed" && !assistantTextPresent && hasStagedToClean) {
-        return { status: "not_ready", turnId };
-      }
+      // R162：仅剩待配对卡片草稿的 completed 无正文回合可能是延迟落盘，保持 staged 等待回退重试。
+      if (bodylessCompleted && hasStagedToClean) return { status: "not_ready", turnId };
       if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
       try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
       await clearPendingTurnJournal(agentId, turnId);
@@ -1427,7 +1454,9 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (!snap) return;
       let docs: Docs;
       try { docs = readDocs(snap.metadata, agentId); } catch { return; }
-      const hasNull = (docs.staged?.drafts ?? []).some(d => d.turnId === null);
+      // R162-r2 S1：turnId=null 时与 null drafts 对齐检查 null marks，只有 null marks 也必须进入 recoverNullDrafts。
+      const hasNull = (docs.staged?.drafts ?? []).some(d => d.turnId === null)
+        || (docs.staged?.marks ?? []).some(m => m.turnId === null);
       if (!hasNull) return;
       await recoverNullDrafts(agentId);
       return;

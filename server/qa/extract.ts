@@ -59,6 +59,8 @@ export interface ExtractedTurn {
   hasRealUser: boolean;
   completedChoiceCalls: CompletedChoiceCall[];
   completedQaMarks: CompletedQaMarkCall[];
+  /** R162-r2 M2：timeline 中存在明确非成功终态（failed/canceled/error/aborted 或带 error）的 mark_qa_topic 调用。 */
+  terminalFailedQaMark: boolean;
 }
 
 export interface NoiseStripResult {
@@ -275,19 +277,33 @@ function entryTurnId(entry: any): string | null {
   return typeof entry?.turnId === "string" ? entry.turnId : null;
 }
 
+function isQaMarkToolRecord(record: Record<string, unknown>): boolean {
+  const mcp = record.mcp as { server?: unknown; tool?: unknown } | undefined;
+  if (mcp?.server === "paseo" && mcp?.tool === QA_MARK_TOOL) return true;
+  if (typeof record.name !== "string") return false;
+  return [`mcp__paseo__${QA_MARK_TOOL}`, `mcp_paseo_${QA_MARK_TOOL}`, `paseo.${QA_MARK_TOOL}`].includes(record.name);
+}
+
+/**
+ * R162-r2 M2：只认明确终态失败，不把 running/尚无状态的延迟落盘误判为失败。
+ * failed/canceled/cancelled/error/aborted，或任何带非空 error 的 mark 调用都视为不会晋升的终态失败。
+ */
+export function isTerminalFailedQaMarkCall(item: unknown): boolean {
+  if (typeof item !== "object" || item === null) return false;
+  const record = item as Record<string, unknown>;
+  if (record.type !== "tool_call" || !isQaMarkToolRecord(record)) return false;
+  if (record.error !== null && record.error !== undefined) return true;
+  const status = typeof record.status === "string" ? record.status : "";
+  return ["failed", "canceled", "cancelled", "error", "aborted"].includes(status);
+}
+
 /** 匹配器双形态（Antigravity mcp / DSH name）：只认 completed 且 error==null 的 mark_qa_topic，并入参可严格解析。 */
 export function matchQaMarkToolCall(item: unknown): { input: QaMarkTopicInput; inputKey: string } | undefined {
   if (typeof item !== "object" || item === null) return undefined;
   const record = item as Record<string, unknown>;
   if (record.type !== "tool_call" || record.status !== "completed") return undefined;
   if (record.error !== null && record.error !== undefined) return undefined;
-  const mcp = record.mcp as { server?: unknown; tool?: unknown } | undefined;
-  let hit = mcp?.server === "paseo" && mcp?.tool === QA_MARK_TOOL;
-  if (!hit && typeof record.name === "string") {
-    const name = record.name;
-    hit = [`mcp__paseo__${QA_MARK_TOOL}`, `mcp_paseo_${QA_MARK_TOOL}`, `paseo.${QA_MARK_TOOL}`].includes(name);
-  }
-  if (!hit) return undefined;
+  if (!isQaMarkToolRecord(record)) return undefined;
   const detail = record.detail as { input?: unknown } | undefined;
   const parsed = qaMarkTopicInputSchema.safeParse(detail?.input);
   if (!parsed.success) return undefined;
@@ -318,6 +334,7 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
   const assistant: ExtractedAssistantPart[] = [];
   const completedChoiceCalls: CompletedChoiceCall[] = [];
   const completedQaMarks: CompletedQaMarkCall[] = [];
+  let terminalFailedQaMark = false;
 
   for (const { item } of list) {
     const type = item.type;
@@ -361,6 +378,10 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
       continue;
     }
     if (type === "tool_call") {
+      if (isTerminalFailedQaMarkCall(item)) {
+        terminalFailedQaMark = true;
+        continue;
+      }
       const mark = matchQaMarkToolCall(item);
       if (mark) {
         const callId = typeof item.callId === "string" ? item.callId : "";
@@ -376,7 +397,7 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
     }
   }
   const hasRealUser = user.some(part => part.userAction !== undefined || (part.images?.length ?? 0) > 0 || (typeof part.text === "string" && part.text.trim().length > 0));
-  return { turnId, user, assistant, hasRealUser, completedChoiceCalls, completedQaMarks };
+  return { turnId, user, assistant, hasRealUser, completedChoiceCalls, completedQaMarks, terminalFailedQaMark };
 }
 
 /** 按 inputKey + 完成顺序一一配对成功调用与草稿；每 call 唯一绑定一张卡，多余/不匹配草稿为孤儿。 */
