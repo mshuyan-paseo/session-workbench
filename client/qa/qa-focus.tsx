@@ -352,7 +352,19 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   }, [qaDoc, metadata, resolvedAgentId]);
   const topicRevisionsRef = useRef(topicRevisions);
   topicRevisionsRef.current = topicRevisions;
-  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds, topicRevisions));
+  const docRevision = qaDoc?.revision;
+  const docRevisionRef = useRef(docRevision);
+  docRevisionRef.current = docRevision;
+  const settledTopicIds = useMemo<ReadonlySet<string>>(() => {
+    const set = new Set<string>();
+    if (qaDoc) {
+      for (const [id, entry] of Object.entries(qaDoc.topics)) {
+        if (entry && entry.settledAt !== null) set.add(id);
+      }
+    }
+    return set;
+  }, [qaDoc]);
+  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds, topicRevisions, docRevision));
   const flowRef = useRef(flowState);
   flowRef.current = flowState;
   const currentTopicId = flowState.currentId;
@@ -509,7 +521,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   useEffect(() => {
     // 宿主以全新 params 复用同一 screen 时按新打开目标重建；内部原地顺切不改 params，不会触发这里。
     if (flowRef.current.terminated || flowRef.current.currentId === initialKey) return;
-    const next = createQaFocusFlow(initialKey, activeIdsRef.current, topicRevisionsRef.current);
+    const next = createQaFocusFlow(initialKey, activeIdsRef.current, topicRevisionsRef.current, docRevisionRef.current);
     flowRef.current = next;
     setFlowState(next);
   }, [initialKey]);
@@ -653,15 +665,15 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     return step;
   }, [applyFlowState, hostId, resolvedAgentId]);
 
-  // 权威 metadata 刷新（含动作落盘推送先于回执 / 外部服务端刷新）：当前条目离队时自动顺切或全零返回；按 revision 过滤/自动清理墓碑。
+  // 权威 metadata 刷新（含动作落盘推送先于回执 / 外部服务端刷新）：主防线按 docRevision 丢弃整帧旧快照，次防线按 revision 抬升/settledTopicIds 立墓碑并自动顺切或全零返回。
   useEffect(() => {
-    const step = qaFocusViewChanged(flowRef.current, activeIds, topicRevisions);
+    const step = qaFocusViewChanged(flowRef.current, activeIds, topicRevisions, { docRevision, settledTopicIds });
     applyFlowState(step.state);
     if (step.effect === "leave") {
       clearQaReturnNotice(hostId, resolvedAgentId);
       leaveRef.current();
     }
-  }, [activeIds, topicRevisions, applyFlowState, hostId, resolvedAgentId]);
+  }, [activeIds, topicRevisions, docRevision, settledTopicIds, applyFlowState, hostId, resolvedAgentId]);
 
   // 暂不处理（仅本地）/ Esc：立即返回主会话，绝不顺切，不改变任何待处理状态（右上角宿主关闭只关路由，不进入动作回执）。
   const manualLeave = useCallback(() => {

@@ -390,6 +390,97 @@ await check('mobile-dark: R3 F-01b 外部刷新移出 qa-2 后重放旧快照 4 
   assert.deepEqual(pageErrors, [], `F-01b 外部移出+旧快照重放零错误: ${pageErrors.join('\n')}`);
 });
 
+await check('mobile-dark: R4 F-01c 三话题 [qa-1, qa-2, qa-3] 重放早于 qa-3 诞生前旧快照 3 次再恢复三话题，连刷 qa-1→qa-2 必顺切 qa-3 不提前退回', async () => {
+  const view = VIEWPORTS[0]; // 390×844 mobile-dark
+  const pageErrors = [];
+  const { context, page } = await openClient(view, pageErrors);
+  try {
+    const now = Date.now();
+    const expiresAt = now + 600_000;
+    const spec = {
+      revision: 3,
+      topics: [
+        topicOf(1, { title: '第一条：确认发布时段', updatedAt: now - 100, awaiting: { cardIds: ['c-101'], expiresAt } }),
+        topicOf(2, { title: '第二条：确认灰度策略', updatedAt: now - 200, awaiting: { cardIds: ['c-201'], expiresAt } }),
+        topicOf(3, { title: '第三条：晚到诞生话题 qa-3', updatedAt: now - 300, awaiting: { cardIds: ['c-301'], expiresAt } }),
+      ],
+      choices: {
+        version: 1, agentId: 'a1', nextSeq: 400, archivedAt: null, updatedAt: now,
+        cards: {
+          'c-101': cardOf('c-101', '确认发布时段'),
+          'c-201': cardOf('c-201', '确认灰度策略'),
+          'c-301': cardOf('c-301', '晚到诞生话题 qa-3'),
+        },
+      },
+      rounds: roundsOf([[1, '第一条：确认发布时段'], [2, '第二条：确认灰度策略'], [3, '第三条：晚到诞生话题 qa-3']]),
+    };
+    await seed(page, view, spec);
+    const fresh3Snap = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
+    // 构造早于 qa-3 诞生前的合法旧快照（只含 qa-1、qa-2，彻底不含 qa-3）：
+    //  - preBirthLowDocRev：低文档世代 doc.revision = 2（验证主防线 docRevision 整帧丢弃）；
+    //  - preBirthSameDocRev：同文档世代 doc.revision = 3（验证次防线绝不给缺席未结算的 qa-3 立误墓碑）。
+    const makePreBirth = docRev => {
+      const snap = structuredClone(fresh3Snap);
+      const doc = snap['session-workbench-qa'];
+      delete doc.topics['qa-3'];
+      doc.revision = docRev;
+      doc.nextSeq = 2;
+      doc.review.pendingCount = 2;
+      doc.review.actionableCount = 2;
+      doc.review.items = doc.review.items.filter(item => item.topicId !== 'qa-3');
+      delete snap['session-workbench-choices'].cards['c-301'];
+      return snap;
+    };
+    const preBirthLowDocRev = makePreBirth(2);
+    const preBirthSameDocRev = makePreBirth(3);
+
+    await pill(page).waitFor({ state: 'visible' });
+    await pill(page).click();
+    await panel(page).locator('[data-testid="qa-inbox-row-qa-1"]').click();
+    await focus(page).waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-round-t-qa1"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-focus-card-c-101"]').waitFor({ state: 'visible' });
+
+    // 重放早于 qa-3 诞生前的旧快照共 3 次（2 次低 docRevision + 1 次同 docRevision 缺员），绝不可给 qa-3 误立墓碑。
+    for (const snap of [preBirthLowDocRev, preBirthLowDocRev, preBirthSameDocRev]) {
+      await page.evaluate(s => { window.fixture.setAgentMetadata('a1', s); }, snap);
+      await page.waitForTimeout(40);
+      assert.equal(await page.locator('[data-testid="qa-round-t-qa1"]').isVisible(), true, '重放早于 qa-3 的旧快照期间应稳停 qa-1');
+    }
+
+    // 送回最新权威三话题快照（qa-3 仍为 rev=1）。
+    await page.evaluate(s => { window.fixture.setAgentMetadata('a1', s); }, fresh3Snap);
+    await page.waitForTimeout(40);
+
+    // 提交 qa-1 → 顺切 qa-2。
+    await page.locator('[data-testid="qa-focus-primary"]').click();
+    await page.locator('[data-testid="qa-round-t-qa2"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-focus-card-c-201"]').waitFor({ state: 'visible' });
+
+    // 提交 qa-2 → 必须顺切到 qa-3，绝不可提前退回主会话把未处理的 qa-3 跳过！
+    await page.locator('[data-testid="qa-focus-primary"]').click();
+    await page.locator('[data-testid="qa-round-t-qa3"]').waitFor({ state: 'visible', timeout: 4000 });
+    await page.locator('[data-testid="qa-focus-card-c-301"]').waitFor({ state: 'visible', timeout: 4000 });
+    assert.equal(await focus(page).isVisible(), true, '提交 qa-2 后必须留在专注页展示 qa-3');
+    const mid = await readState(page);
+    assert.deepEqual(mid.open, [], 'qa-3 尚未处理前绝不可提前退回主会话');
+
+    // 提交 qa-3 → 全部清零才返回主会话且胶囊消失。
+    await page.locator('[data-testid="qa-focus-primary"]').click();
+    await main(page).waitFor({ state: 'visible', timeout: 4000 });
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="qa-v3-pills"] button').length === 0);
+    const after = await readState(page);
+    assert.equal(after.open.length, 1);
+    assert.deepEqual(after.subs.map(s => s.topicId), ['qa-1', 'qa-2', 'qa-3'], '三话题完整提交，未跳过 qa-3');
+    await assertNoHorizontalOverflow(page, 'mobile-dark F-01c');
+    await context.close();
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+  assert.deepEqual(pageErrors, [], `F-01c 早于诞生前旧快照不误立墓碑零错误: ${pageErrors.join('\n')}`);
+});
+
 await browser.close();
 await new Promise(resolve => server.close(resolve));
 

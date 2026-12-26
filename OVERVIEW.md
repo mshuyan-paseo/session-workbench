@@ -6,6 +6,10 @@
 
 ### Unreleased
 
+- **R161 + R163 r4 / 跨机终审唯一修复引入 `F-01c` 单调水位架构根治（在同一分支 `feat/r161-qa-auto-advance-next-topic` 上于 `4ce2989c` 之后追加单笔普通提交，不 amend/rebase/force；版本保持 `0.8.1`，详见 `REQUIREMENTS.md` REQ-73 与仓外 `artifacts/work-242-sw-r161/report-242-SW-r161-r1.md`）**：
+  - **主防线 `docRevision` 整帧丢弃 + 次防线仅对确认外部结算立墓碑（`client/qa/qa-focus-flow.ts` + `client/qa/qa-focus.tsx`）**：`QaFocusFlowState` 新增 `highestDocRevision: number`（`leave`/`manualLeave` 归零），`qa-focus.tsx` 传入权威 `qaDoc?.revision` 与 `settledTopicIds`（`settledAt !== null`）。入站有限正整数 `docRevision < state.highestDocRevision` 时整帧零副作用丢弃；无/同 `docRevision` 场景下仅对入站非活跃且满足 `incomingRev > (prevKnownRev ?? 0)` 或 `settledTopicIds.has(id)` 的话题写墓碑，彻底杜绝早于话题诞生前的合法旧快照误给 `qa-3` 写永久墓碑导致提前退回漏题。
+  - **先红后绿与验证**：未改 `4ce2989c` 红基线落盘 `logs/r4-red-baseline.log`（Node 9/12、真实 Edge 390×844 6/7）；修复后定向全绿（Node 12/12、Edge 7/7），并经官方调度器 `--label sw-r161-r163-r4 --max-wait 600`（`CA_BROWSER_CHANNEL=msedge`）跑通全套 7 项门禁。
+
 - **R161 + R163 r3 / 跨机终审唯一阻断 `F-01b` + `W-01` 极简统一根治（在同一分支 `feat/r161-qa-auto-advance-next-topic` 上于 `2351040f` 之后追加单笔普通提交，不 amend/rebase/force；版本保持 `0.8.1`，详见 `REQUIREMENTS.md` REQ-73 与仓外 `artifacts/work-242-sw-r161/report-242-SW-r161-r1.md`）**：
   - **外部权威刷新离队墓碑 + 单调水位（`client/qa/qa-focus-flow.ts` + `client/qa/qa-focus.tsx`）**：`qa-focus.tsx` 将 `qaDoc.topics` 中全部已知话题（含 `settledAt !== null` 已结算话题）的最新 revision 传入 `createQaFocusFlow`/`viewChanged`；`qa-focus-flow.ts` 维护单调 `knownRevisions` 并在 `viewChanged`（`state.seenActive` 为真）对 `state.order` 中所有离开过滤后活跃集的话题（含当前与排队中其他话题）一律按 `max(incomingAllRevisions, knownPrevRevision, existingTombstone)` 写入 `completedTopics` 墓碑后再顺切/离开；旧 revision 快照反复重放不写回 `order`、不抖动、不回绕幽灵旧话题；真正新活跃回合（`rev > completedRevision` 且回到活跃集）照常清墓碑复活；异常宿主回执无 `topicRevision` 或倒退值（W-01）下墓碑水位绝不倒退；所有 `leave`/`manualLeave` 清空墓碑与水位。
   - **先红后绿与验证**：未改 `2351040f` 红基线落盘 `logs/r3-red-baseline.log`（Node 5/9、真实 Edge 390×844 5/6）；修复后定向全绿（Node 9/9、Edge 6/6），并经官方调度器 `--label sw-r161-r163-r3 --max-wait 600`（`CA_BROWSER_CHANNEL=msedge`）跑通全套 7 项门禁。

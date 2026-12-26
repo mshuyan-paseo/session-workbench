@@ -225,12 +225,12 @@ test("R3 F-01b 外部权威刷新移出排队中话题 qa-1 同样立墓碑（�
   let flow = createQaFocusFlow("qa-2", initialActive);
   flow = viewChanged(flow, initialActive, staleRevs).state;
 
-  // 场景 A：外部刷新移出排队中的 qa-1，并且 incoming revisions 甚至缺失已删/已结算的 qa-1 → 保底使用离队前已知 revision=3。
-  let step = viewChanged(flow, ["qa-2", "qa-3"], revisions({ "qa-2": 1, "qa-3": 1 }));
+  // 场景 A：外部刷新明确确认排队中的 qa-1 已结算（settledTopicIds 含 qa-1），即使 incoming revisions 缺失 qa-1 也保底使用离队前已知 revision=3。
+  let step = viewChanged(flow, ["qa-2", "qa-3"], revisions({ "qa-2": 1, "qa-3": 1 }), { settledTopicIds: new Set(["qa-1"]) });
   assert.equal(step.effect, "none");
   assert.equal(step.state.currentId, "qa-2");
   assert.deepEqual(step.state.order, ["qa-2", "qa-3"]);
-  expectCompleted(step.state, { "qa-1": 3 }, "排队话题 qa-1 外部离队保底记已知 revision=3 墓碑");
+  expectCompleted(step.state, { "qa-1": 3 }, "排队话题 qa-1 外部已结算时保底记已知 revision=3 墓碑");
   flow = step.state;
 
   // 重放旧快照（qa-1 rev=3 <= 3）：不得回到 order。
@@ -246,6 +246,12 @@ test("R3 F-01b 外部权威刷新移出排队中话题 qa-1 同样立墓碑（�
   assert.equal(step.effect, "leave", "qa-1 已被外部移出并立墓碑，完成 qa-2/qa-3 后必须 leave");
   assert.equal(step.remainingActive, 0);
   expectCompleted(step.state, {}, "leave 清空墓碑");
+
+  // 场景 B：不传 settledTopicIds，但 incoming revisions 明确显示 qa-1 已非活跃且版本抬升（3→4）同样立墓碑。
+  let flowB = viewChanged(createQaFocusFlow("qa-2", initialActive), initialActive, staleRevs).state;
+  const stepB = viewChanged(flowB, ["qa-2", "qa-3"], revisions({ "qa-1": 4, "qa-2": 1, "qa-3": 1 }));
+  expectCompleted(stepB.state, { "qa-1": 4 }, "版本抬升且非活跃的排队话题 qa-1 立墓碑 rev=4");
+  assert.deepEqual(viewChanged(stepB.state, initialActive, staleRevs).state.order, ["qa-2", "qa-3"]);
 });
 
 test("R3 F-01b 外部移出后真正新回合 rev > completedRevision 自动清除墓碑复活可见；非活跃态 rev 抬升不误清墓碑", () => {
@@ -301,4 +307,107 @@ test("R3 W-01 异常宿主回执无 topicRevision 或返回倒退 revision 时�
   const flow2 = viewChanged(createQaFocusFlow("qa-1", active), active, revsV5).state;
   const regressed = actionSucceeded(flow2, { topicId: "qa-1", activeIds: active, stillActive: false, completedRevision: 1, revisions: revsV5 });
   expectCompleted(regressed.state, { "qa-1": 5 }, "倒退 completedRevision=1 不得压低已知水位 5");
+});
+
+test("R4 F-01c 未传 docRevision 时早于 qa-3 诞生前的旧快照 [qa-1, qa-2] 绝不误给 qa-3 立墓碑，权威三话题返回后顺切 qa-1→qa-2→qa-3 才 leave", () => {
+  const threeActive = ["qa-1", "qa-2", "qa-3"];
+  const threeRevs = revisions({ "qa-1": 1, "qa-2": 1, "qa-3": 1 });
+  const preBirthActive = ["qa-1", "qa-2"];
+  const preBirthRevs = revisions({ "qa-1": 1, "qa-2": 1 });
+
+  let flow = createQaFocusFlow("qa-1", threeActive, threeRevs);
+  // 连续 3 次到达早于 qa-3 诞生前的旧快照（无 qa-3、无 settledTopicIds、未传 docRevision）：绝不可给 qa-3 立墓碑。
+  for (let i = 0; i < 3; i += 1) {
+    const step = viewChanged(flow, preBirthActive, preBirthRevs);
+    assert.equal(step.effect, "none");
+    assert.equal(step.state.currentId, "qa-1");
+    expectCompleted(step.state, {}, `第 ${i + 1} 次早于诞生前旧快照绝不可给 qa-3 误立墓碑`);
+    flow = step.state;
+  }
+
+  // 最新权威三话题快照（qa-3 仍为 rev=1）返回：立即自愈恢复 qa-3。
+  const healed = viewChanged(flow, threeActive, threeRevs);
+  assert.equal(healed.effect, "none");
+  assert.deepEqual(healed.state.order, threeActive, "权威三话题返回后 qa-3 必须立即恢复在队列中");
+  expectCompleted(healed.state, {}, "恢复后仍无误立墓碑");
+  flow = healed.state;
+
+  // 提交 qa-1 → 顺切 qa-2；提交 qa-2 → 必须顺切到 qa-3（绝不提前 leave 跳过 qa-3）；提交 qa-3 → 才 leave。
+  let step = actionSucceeded(flow, { topicId: "qa-1", activeIds: ["qa-2", "qa-3"], stillActive: false, completedRevision: 2, revisions: revisions({ "qa-1": 2, "qa-2": 1, "qa-3": 1 }) });
+  assert.equal(step.effect, "advance");
+  assert.equal(step.nextId, "qa-2");
+  step = actionSucceeded(step.state, { topicId: "qa-2", activeIds: ["qa-3"], stillActive: false, completedRevision: 2, revisions: revisions({ "qa-1": 2, "qa-2": 2, "qa-3": 1 }) });
+  assert.equal(step.effect, "advance", "完成 qa-2 后必须顺切未处理的 qa-3，绝不可提前退出");
+  assert.equal(step.nextId, "qa-3");
+  step = actionSucceeded(step.state, { topicId: "qa-3", activeIds: [], stillActive: false, completedRevision: 2, revisions: revisions({ "qa-1": 2, "qa-2": 2, "qa-3": 2 }) });
+  assert.equal(step.effect, "leave");
+  assert.equal(step.remainingActive, 0);
+  expectCompleted(step.state, {}, "全部完成后清空墓碑");
+});
+
+test("R4 F-01c 当前话题 qa-3 被早于诞生前的无 docRevision 旧帧省略时不误立永久墓碑，权威三话题返回后 qa-3 恢复可顺切", () => {
+  const threeActive = ["qa-1", "qa-2", "qa-3"];
+  const threeRevs = revisions({ "qa-1": 1, "qa-2": 1, "qa-3": 1 });
+  const preBirthActive = ["qa-1", "qa-2"];
+  const preBirthRevs = revisions({ "qa-1": 1, "qa-2": 1 });
+
+  let flow = createQaFocusFlow("qa-3", threeActive, threeRevs);
+  // 到达无 docRevision 且不含 qa-3 的旧帧：行为兼容 r2 切向 qa-1，但绝不给 qa-3 写永久墓碑。
+  const narrowed = viewChanged(flow, preBirthActive, preBirthRevs);
+  assert.equal(narrowed.effect, "advance");
+  assert.equal(narrowed.nextId, "qa-1");
+  expectCompleted(narrowed.state, {}, "无确认结算的缺席当前话题不得立永久墓碑");
+
+  // 权威三话题（qa-3 仍 rev=1）返回：qa-3 立即恢复进 order，连续提交 qa-1→qa-2 后顺切到 qa-3，不永久丢失。
+  const healed = viewChanged(narrowed.state, threeActive, threeRevs);
+  assert.deepEqual(healed.state.order, threeActive);
+  let step = actionSucceeded(healed.state, { topicId: "qa-1", activeIds: ["qa-2", "qa-3"], stillActive: false, completedRevision: 2, revisions: revisions({ "qa-1": 2, "qa-2": 1, "qa-3": 1 }) });
+  assert.equal(step.nextId, "qa-2");
+  step = actionSucceeded(step.state, { topicId: "qa-2", activeIds: ["qa-3"], stillActive: false, completedRevision: 2, revisions: revisions({ "qa-1": 2, "qa-2": 2, "qa-3": 1 }) });
+  assert.equal(step.effect, "advance");
+  assert.equal(step.nextId, "qa-3", "未立误墓碑的 qa-3 在权威快照恢复后必须正常顺切到达");
+});
+
+test("R4 F-01c 主防线 docRevision 单调世代号直接丢弃整帧旧快照（含省略当前话题或空快照），零副作用且 leave 重置为 0", () => {
+  const threeActive = ["qa-1", "qa-2", "qa-3"];
+  const threeRevs = revisions({ "qa-1": 1, "qa-2": 1, "qa-3": 1 });
+  const preBirthRevs = revisions({ "qa-1": 1, "qa-2": 1 });
+
+  let flow = createQaFocusFlow("qa-3", threeActive, threeRevs, 5);
+  assert.equal(flow.highestDocRevision, 5);
+
+  // 旧文档世代 docRevision=3 < 5（早于 qa-3 诞生，甚至缺少当前 qa-3）：直接整帧丢弃，原样返回 state 零副作用。
+  const droppedPreBirth = viewChanged(flow, ["qa-1", "qa-2"], preBirthRevs, { docRevision: 3 });
+  assert.equal(droppedPreBirth.effect, "none");
+  assert.equal(droppedPreBirth.state, flow, "docRevision < highestDocRevision 必须零副作用原样返回 state");
+  assert.equal(droppedPreBirth.state.currentId, "qa-3");
+  assert.deepEqual(droppedPreBirth.state.order, threeActive);
+  expectCompleted(droppedPreBirth.state, {}, "丢弃旧帧不立任何墓碑");
+
+  // 更旧空快照 docRevision=1 < 5：同样直接丢弃，绝不提前 leave。
+  const droppedEmpty = viewChanged(flow, [], revisions({}), { docRevision: 1 });
+  assert.equal(droppedEmpty.effect, "none");
+  assert.equal(droppedEmpty.state, flow);
+
+  // 新文档世代 docRevision=6 外部结算 qa-2：正常推进最高世代号并立 qa-2 墓碑。
+  const settledStep = viewChanged(flow, ["qa-1", "qa-3"], revisions({ "qa-1": 1, "qa-2": 2, "qa-3": 1 }), {
+    docRevision: 6,
+    settledTopicIds: new Set(["qa-2"]),
+  });
+  assert.equal(settledStep.effect, "none");
+  assert.equal(settledStep.state.highestDocRevision, 6);
+  assert.deepEqual(settledStep.state.order, ["qa-1", "qa-3"]);
+  expectCompleted(settledStep.state, { "qa-2": 2 }, "新世代外部结算 qa-2 立墓碑");
+  flow = settledStep.state;
+
+  // 旧文档世代 docRevision=5 < 6 重放旧三话题：直接整帧丢弃。
+  const droppedReplay = viewChanged(flow, threeActive, threeRevs, { docRevision: 5 });
+  assert.equal(droppedReplay.effect, "none");
+  assert.equal(droppedReplay.state, flow);
+
+  // 手动 leave 与自动 leave 均重置 highestDocRevision=0 并清空墓碑。
+  const manual = manualLeave(flow);
+  assert.equal(manual.effect, "leave");
+  assert.equal(manual.state.highestDocRevision, 0);
+  expectCompleted(manual.state, {}, "manualLeave 清空墓碑");
 });

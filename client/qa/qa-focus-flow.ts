@@ -22,6 +22,15 @@ export interface QaFocusFlowState {
   readonly completedTopics: ReadonlyMap<string, number>;
   /** R3 F-01b / W-01：本次专注会话内观测到的各话题最高已知 revision 水位（单调不倒退）。 */
   readonly knownRevisions: ReadonlyMap<string, number>;
+  /** R4 F-01c：文档级单调世代号（qaDoc.revision），用于主防线直接整帧丢弃陈旧乱序快照；离开时归零。 */
+  readonly highestDocRevision: number;
+}
+
+export interface QaFocusViewChangedOptions {
+  /** 权威 qaDoc.revision；若为有限正整数且小于 highestDocRevision，则直接零副作用丢弃整帧旧快照。 */
+  readonly docRevision?: number;
+  /** 本帧快照中已明确结算（settledAt !== null）的话题 ID 集合，供次防线识别确已外部离队的话题。 */
+  readonly settledTopicIds?: ReadonlySet<string>;
 }
 
 export interface QaFocusFlowStep {
@@ -61,6 +70,10 @@ function sameOrder(a: readonly string[], b: readonly string[]): boolean {
 
 function finiteNonNegative(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function finitePositiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
 }
 
 function mergeKnownRevisions(
@@ -152,6 +165,7 @@ export function createQaFocusFlow(
   initialId: string,
   activeIds: readonly string[],
   revisions?: ReadonlyMap<string, number>,
+  docRevision?: number,
 ): QaFocusFlowState {
   const order = [...activeIds];
   const { nextKnown } = mergeKnownRevisions(new Map(), revisions);
@@ -162,6 +176,7 @@ export function createQaFocusFlow(
     terminated: false,
     completedTopics: new Map(),
     knownRevisions: nextKnown,
+    highestDocRevision: finitePositiveInt(docRevision) ?? 0,
   };
 }
 
@@ -172,10 +187,16 @@ function advanceOrLeave(
   priorOrder: readonly string[],
   completedTopics: ReadonlyMap<string, number>,
   knownRevisions: ReadonlyMap<string, number>,
+  highestDocRevision: number,
 ): QaFocusFlowStep {
   const next = pickNextActiveId(visibleActive, completedId, priorOrder);
   if (next === null) {
-    return step({ ...state, terminated: true, completedTopics: new Map(), knownRevisions: new Map() }, "leave", null, 0);
+    return step(
+      { ...state, terminated: true, completedTopics: new Map(), knownRevisions: new Map(), highestDocRevision: 0 },
+      "leave",
+      null,
+      0,
+    );
   }
   const remainingOrder = visibleActive.filter(id => id !== completedId);
   return step(
@@ -187,6 +208,7 @@ function advanceOrLeave(
       terminated: false,
       completedTopics,
       knownRevisions,
+      highestDocRevision,
     },
     "advance",
     next,
@@ -196,18 +218,39 @@ function advanceOrLeave(
 
 /**
  * 权威快照（metadata 推送/本地派生）变化：
- *  - R3 F-01b：当 seenActive 为真，对 state.order 中所有已离开本次过滤后活跃集的话题（含 currentId 与排队中其他话题），
- *    统一按 max(incomingAllRevisions, knownPrevRevision, existingTombstone) 写入 completedTopics 墓碑后再决策顺切或离开，
- *    彻底杜绝外部刷新移出后重放旧快照把幽灵旧话题写回 order 或回绕。
+ *  - R4 F-01c 主防线：若入站 docRevision 为有限正整数且 < state.highestDocRevision，整帧判定为陈旧乱序快照，
+ *    零副作用原样返回 state（不改 order/currentId、不立墓碑、不提前 leave）。
+ *  - R3 F-01b / R4 F-01c 次防线（兼容无 docRevision 场景）：当 seenActive 为真，对 state.order 中不在本次活跃集的话题，
+ *    仅当入站快照明确证实其已离队（入站非活跃且 revision > 离队前已知 revision，或明确包含于 settledTopicIds）时，
+ *    才以 max(incomingRev, prevKnownRev, existingTombstone) 写入 completedTopics 墓碑；
+ *    绝不对早于诞生前旧快照中根本不存在的未知缺席话题误立永久墓碑。
  *  - 真正新回合（revision > completedRevision 且回到活跃集）照常清除墓碑复活可见；历史回看不误跳。
  */
 export function viewChanged(
   state: QaFocusFlowState,
   activeIds: readonly string[],
   revisions?: ReadonlyMap<string, number>,
+  docRevisionOrOptions?: number | QaFocusViewChangedOptions,
+  settledTopicIdsArg?: ReadonlySet<string>,
 ): QaFocusFlowStep {
   if (state.terminated) return step(state);
-  const { nextKnown, knownChanged } = mergeKnownRevisions(state.knownRevisions, revisions);
+  const docRevision = typeof docRevisionOrOptions === "number"
+    ? docRevisionOrOptions
+    : docRevisionOrOptions?.docRevision;
+  const settledTopicIds = typeof docRevisionOrOptions === "object" && docRevisionOrOptions !== null
+    ? (docRevisionOrOptions.settledTopicIds ?? settledTopicIdsArg)
+    : settledTopicIdsArg;
+  const incomingDocRev = finitePositiveInt(docRevision);
+  if (incomingDocRev !== null && incomingDocRev < state.highestDocRevision) {
+    return step(state);
+  }
+  const nextDocRevision = incomingDocRev !== null
+    ? Math.max(state.highestDocRevision, incomingDocRev)
+    : state.highestDocRevision;
+  const docRevisionChanged = nextDocRevision !== state.highestDocRevision;
+
+  const prevKnown = state.knownRevisions;
+  const { nextKnown, knownChanged } = mergeKnownRevisions(prevKnown, revisions);
   const {
     visibleActive,
     completedTopics: prunedCompleted,
@@ -216,13 +259,19 @@ export function viewChanged(
   let completedTopics = prunedCompleted;
   let completedChanged = prunedChanged;
   if (state.seenActive && state.order.length > 0) {
+    const incomingActiveSet = new Set(activeIds);
     const visibleSet = new Set(visibleActive);
     let mutatedCompleted: Map<string, number> | null = null;
     for (const id of state.order) {
-      if (visibleSet.has(id)) continue;
+      if (visibleSet.has(id) || incomingActiveSet.has(id)) continue;
+      const incomingRev = finiteNonNegative(revisions?.get(id));
+      const prevKnownRev = prevKnown.get(id);
+      const confirmedByRevisionBump = incomingRev !== null && incomingRev > (prevKnownRev ?? 0);
+      const confirmedBySettled = settledTopicIds?.has(id) === true;
+      if (!confirmedByRevisionBump && !confirmedBySettled) continue;
       const departedRev = Math.max(
-        finiteNonNegative(revisions?.get(id)) ?? 0,
-        nextKnown.get(id) ?? 0,
+        incomingRev ?? 0,
+        prevKnownRev ?? 0,
         (mutatedCompleted ?? completedTopics).get(id) ?? 0,
       );
       const prevTombstone = (mutatedCompleted ?? completedTopics).get(id);
@@ -235,14 +284,29 @@ export function viewChanged(
     if (mutatedCompleted) completedTopics = mutatedCompleted;
   }
   if (visibleActive.includes(state.currentId)) {
-    if (state.seenActive && !completedChanged && !knownChanged && sameOrder(state.order, visibleActive)) return step(state);
-    return step({ ...state, seenActive: true, order: visibleActive, completedTopics, knownRevisions: nextKnown });
+    if (state.seenActive && !completedChanged && !knownChanged && !docRevisionChanged && sameOrder(state.order, visibleActive)) {
+      return step(state);
+    }
+    return step({
+      ...state,
+      seenActive: true,
+      order: visibleActive,
+      completedTopics,
+      knownRevisions: nextKnown,
+      highestDocRevision: nextDocRevision,
+    });
   }
   if (!state.seenActive) {
-    if (!completedChanged && !knownChanged && sameOrder(state.order, visibleActive)) return step(state);
-    return step({ ...state, order: visibleActive, completedTopics, knownRevisions: nextKnown });
+    if (!completedChanged && !knownChanged && !docRevisionChanged && sameOrder(state.order, visibleActive)) return step(state);
+    return step({
+      ...state,
+      order: visibleActive,
+      completedTopics,
+      knownRevisions: nextKnown,
+      highestDocRevision: nextDocRevision,
+    });
   }
-  return advanceOrLeave(state, visibleActive, state.currentId, state.order, completedTopics, nextKnown);
+  return advanceOrLeave(state, visibleActive, state.currentId, state.order, completedTopics, nextKnown, nextDocRevision);
 }
 
 /** 动作成功回执到达：处理部分提交停留、离队写入单调不倒退墓碑并顺切、全零或历史回看清空墓碑返回；迟到回执幂等忽略。 */
@@ -257,7 +321,12 @@ export function actionSucceeded(state: QaFocusFlowState, input: QaFocusActionSuc
   }
   if (!state.seenActive) {
     const remaining = visibleActive.filter(id => id !== topicId).length;
-    return step({ ...state, terminated: true, completedTopics: new Map(), knownRevisions: new Map() }, "leave", null, remaining);
+    return step(
+      { ...state, terminated: true, completedTopics: new Map(), knownRevisions: new Map(), highestDocRevision: 0 },
+      "leave",
+      null,
+      remaining,
+    );
   }
   // W-01：异常宿主回执省略或返回倒退 revision 时，墓碑水位不低于快照/历史已知 revision 与既有墓碑。
   const recordedRev = Math.max(
@@ -271,11 +340,16 @@ export function actionSucceeded(state: QaFocusFlowState, input: QaFocusActionSuc
   const finalKnown = (nextKnown.get(topicId) ?? -1) < recordedRev
     ? new Map(nextKnown).set(topicId, recordedRev)
     : nextKnown;
-  return advanceOrLeave(state, visibleActive, topicId, state.order, nextCompleted, finalKnown);
+  return advanceOrLeave(state, visibleActive, topicId, state.order, nextCompleted, finalKnown, state.highestDocRevision);
 }
 
 /** 暂不处理 / Esc / 宿主关闭：立即终止流转、清空本次专注会话墓碑并返回主会话，绝不顺切，也不改变活跃队列。 */
 export function manualLeave(state: QaFocusFlowState): QaFocusFlowStep {
   if (state.terminated) return step(state);
-  return step({ ...state, terminated: true, completedTopics: new Map(), knownRevisions: new Map() }, "leave", null, 0);
+  return step(
+    { ...state, terminated: true, completedTopics: new Map(), knownRevisions: new Map(), highestDocRevision: 0 },
+    "leave",
+    null,
+    0,
+  );
 }
