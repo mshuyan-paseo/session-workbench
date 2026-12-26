@@ -280,7 +280,8 @@ test("R174-r2 C5 底层投递失败：卡片保留填写内容为 send_failed �
     assert.equal(failedDoc.review.pendingCount, 2);
     assert.equal(failedDoc.review.unreadCount, 1);
     const firstAttempt = h.paseo.calls.send[0]!;
-    // Retry with the same filled form: reuses identical messageId + original payload, one more send only.
+    // Retry with the same filled form: reuses identical messageId; R174 r3 rebuilds the latest payload with a fresh
+    // submittedAt (same real action/selection/note/text), one more send only.
     now += 100;
     const retry = await h.callControl({
       agentId: "a1", action: "submit_batch",
@@ -292,7 +293,8 @@ test("R174-r2 C5 底层投递失败：卡片保留填写内容为 send_failed �
     assert.equal(h.paseo.calls.send.length, 2, "retry delivers exactly once more");
     const retrySend = h.paseo.calls.send[1]!;
     assert.equal(retrySend.messageId, firstAttempt.messageId, "retry reuses deterministic messageId");
-    assert.equal(retrySend.text, firstAttempt.text, "retry resends the preserved merged payload");
+    const stablePayload = (s: string) => s.replace(/"submittedAt":"[^"]+"/g, '"submittedAt":"<retry-at>"');
+    assert.equal(stablePayload(retrySend.text), stablePayload(firstAttempt.text), "retry resends the same real merged payload shape with the latest submittedAt");
     const okAt = metaOf(h);
     assert.equal(okAt.choices.cards["c-1"]!.submission!.delivery, "sent");
     assert.equal(okAt.choices.cards["c-3"]!.submission!.delivery, "sent");
@@ -340,7 +342,7 @@ test("R174-r2 C6 纯文字+批注 submit_batch（cards=0）只发一条原文并
     assert.equal(res2.ok, true, JSON.stringify(res2));
     await sleep(10);
     after = metaOf(h);
-    assert.equal(after.qa.readUpToSeq, 99);
+    assert.equal(after.qa.readUpToSeq, 1, "R174 r3 TCP ACK: a cursor over pending non-pure topics never advances the contiguous pure read prefix");
     assert.deepEqual(after.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"]);
     assert.deepEqual(after.qa.topics["qa-3"]!.awaiting!.cardIds, ["c-3"]);
     assert.equal(after.qa.topics["qa-2"]!.unreadAssistant, true, "unsubmitted pending topic itself is not silently marked read");
@@ -353,6 +355,6 @@ test("R174-r2 C6 纯文字+批注 submit_batch（cards=0）只发一条原文并
     assert.equal(res3.ok, true, JSON.stringify(res3));
     await sleep(10);
     after = metaOf(h);
-    assert.equal(after.qa.readUpToSeq, 99, "readUpToSeq is a monotonic max register");
+    assert.equal(after.qa.readUpToSeq, 1, "readUpToSeq stays at the contiguous already-read pure prefix; partial qa-2 still has pending c-2");
   } finally { await h.dispose(); }
 });

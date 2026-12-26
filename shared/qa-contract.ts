@@ -770,7 +770,7 @@ export type QaControlInput = z.output<typeof qaControlInputSchema>;
 
 export const qaErrorCodeSchema = z.enum([
   "INVALID_INPUT", "INVALID_ARGUMENT", "NOT_FOUND", "ARCHIVED", "STALE_REVISION", "PENDING_CHOICE",
-  "CAPACITY", "SEND_FAILED", "SEND_UNKNOWN", "IDEMPOTENCY_CONFLICT", "UNAVAILABLE", "CONTEXT_UNAVAILABLE", "LEGACY", "INTERNAL", "CORRUPT",
+  "CAPACITY", "SEND_FAILED", "SEND_UNKNOWN", "IDEMPOTENCY_CONFLICT", "UNAVAILABLE", "CONTEXT_UNAVAILABLE", "LEGACY", "INTERNAL", "CORRUPT", "BUSY",
 ]);
 export type QaErrorCode = z.output<typeof qaErrorCodeSchema>;
 

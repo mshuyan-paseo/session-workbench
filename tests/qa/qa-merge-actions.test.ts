@@ -61,9 +61,9 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
     assert.equal(qa.review.alertRevision, 1, "追问清橙不改 alertRevision");
     assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", now)!.actionableCount, 0);
 
-    // R174 严格准入：专注页追问的纯执行回合不再自动入栏，也不点亮未读；即使带确定性 messageId 路由亦然。
+    // R174 r3 regression #1: signed focus follow-up replies are auto-admitted again exactly like v0.8.5;
+    // they extend qa-1, re-light unread and enter the readable archive without any explicit mark_qa_topic.
     now += 5000;
-    const metaAfterFollow = structuredClone(h.paseo.metadataOf("a1"));
     h.startTurn("a1", "t-2");
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
@@ -72,21 +72,23 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
       assistantEntry("t-2", 41, "第二轮完整执行回复原文"),
     ]);
     await h.turnAfter("a1", "t-2");
-    assert.deepEqual(h.paseo.metadataOf("a1"), metaAfterFollow, "R174：纯执行追问零 QA metadata 写入（不入栏、不推进 revision/未读）");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "纯执行追问不新建主题");
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "专注页追问确定性续写同一主题，不新建");
     assert.equal(qa.nextSeq, 1);
-    const afterPure = qa.topics["qa-1"]!;
-    assert.equal(afterPure.turnCount, 1, "纯执行追问不追加已收录回合");
-    assert.deepEqual(afterPure.turnIds, ["t-1"]);
-    assert.equal(afterPure.lastAssistantTurnId, "t-1");
-    assert.equal(afterPure.unreadAssistant, false, "纯执行追问不标记未读");
-    assert.equal(qa.review.alertRevision, 1, "纯执行追问不推进 alertRevision");
-    assert.equal(qa.review.unreadCount, 0);
+    const afterAuto = qa.topics["qa-1"]!;
+    assert.equal(afterAuto.turnCount, 2, "自动入栏追加已收录回合");
+    assert.deepEqual(afterAuto.turnIds, ["t-1", "t-2"]);
+    assert.equal(afterAuto.lastAssistantTurnId, "t-2");
+    assert.equal(afterAuto.unreadAssistant, true, "新回复重新点亮未读");
+    assert.equal(afterAuto.settledAt, null);
+    assert.equal(qa.review.alertRevision, 2, "新 AI 原文 alertRevision +1");
+    assert.equal(qa.review.unreadCount, 1);
     assert.equal(qa.review.pendingCount, 0);
-    const gotPure = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
-    assert.equal(gotPure.rounds.length, 1, "纯执行追问不进入可读归档轮次");
-    assert.equal(gotPure.rounds.some((r: any) => r.turnId === "t-2"), false);
+    const gotAuto = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(gotAuto.rounds.length, 2, "专注页追问回复进入可读归档轮次");
+    assert.equal(gotAuto.rounds[1].turnId, "t-2");
+    const autoUserBlock = gotAuto.rounds[1].blocks.find((b: any) => b.role === "user" && b.kind === "text");
+    assert.equal(autoUserBlock.text, rawText, "原文逐字符保留");
 
     // 后续专注页追问回合由 AI 显式 mark_qa_topic(topicId=qa-1) → 准入并确定性追加同一 topic 不新建
     now += 1000;
@@ -96,7 +98,7 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
     assert.notEqual(markedReceipt.messageId, receipt.messageId, "新的追问回合使用新的确定性 messageId");
     assert.equal(h.paseo.calls.send.length, 2);
     h.startTurn("a1", "t-2m");
-    // R174：追问不再自动准入；本轮 AI 显式 mark_qa_topic 绑定 topicId=qa-1，同时用户文本保留确定性 messageId 路由。
+    // 后续回合同样自动准入；本轮 AI 还显式 mark_qa_topic(topicId=qa-1)，不得重复计入或新建主题。
     const followMark = await h.requestMark("a1", { topicId: "qa-1" });
     assert.equal(followMark.ok, true, JSON.stringify(followMark));
     h.endTurn("a1");
@@ -111,17 +113,18 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
     assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "同一件事不新建主题");
     assert.equal(qa.nextSeq, 1);
     const t2 = qa.topics["qa-1"]!;
-    assert.equal(t2.turnCount, 2);
-    assert.deepEqual(t2.turnIds, ["t-1", "t-2m"]);
+    assert.equal(t2.turnCount, 3);
+    assert.deepEqual(t2.turnIds, ["t-1", "t-2", "t-2m"]);
     assert.equal(t2.lastAssistantTurnId, "t-2m");
     assert.equal(t2.unreadAssistant, true);
-    assert.equal(qa.review.alertRevision, 2, "新 AI 原文 alertRevision +1");
+    assert.equal(qa.review.alertRevision, 3, "新 AI 原文 alertRevision +1");
     assert.equal(qa.review.unreadCount, 1);
     assert.equal(qa.review.pendingCount, 0);
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
-    assert.equal(got.rounds.length, 2);
-    assert.equal(got.rounds[1].turnId, "t-2m");
-    const blocks = got.rounds[1].blocks;
+    assert.equal(got.rounds.length, 3);
+    assert.equal(got.rounds[1].turnId, "t-2");
+    assert.equal(got.rounds[2].turnId, "t-2m");
+    const blocks = got.rounds[2].blocks;
     const userBlock = blocks.find((b: any) => b.role === "user" && b.kind === "text");
     assert.equal(userBlock.text, rawText, "原文逐字符保留");
     // 再追加第三轮：用户通过（旧内联/专注页）卡片提交回传 → 展示为自然 userAction 而非机器围栏正文
@@ -143,9 +146,9 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
     ]);
     await h.turnAfter("a1", "t-3");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.equal(qa.topics["qa-1"]!.turnCount, 3, "选择回传路由归并同主题");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 4, "选择回传路由归并同主题");
     const got3 = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
-    const blocks3 = got3.rounds[2].blocks;
+    const blocks3 = got3.rounds[3].blocks;
     const actionBlock = blocks3.find((b: any) => b.role === "user" && b.kind === "user_action");
     assert.ok(actionBlock, "旧选择回传作为 userAction 展示");
     assert.equal(actionBlock.actionLabel, "发送所选");

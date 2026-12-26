@@ -42,6 +42,31 @@ export function qaReadUpToSeq(doc: Pick<QaDoc, "readUpToSeq"> | null | undefined
   return typeof doc?.readUpToSeq === "number" && Number.isFinite(doc.readUpToSeq) ? Math.max(0, Math.floor(doc.readUpToSeq)) : 0;
 }
 
+/**
+ * R174 r3 audit #9: the ONLY authoritative unfinished predicate for pure Q&A is the per-entry unread bit.
+ * Pending cards are tracked separately via hasPendingCard. The scalar readUpToSeq is just a cumulative ACK.
+ */
+export function isQaPureUnread(topic: Pick<QaTopic, "unreadAssistant">): boolean {
+  return topic.unreadAssistant === true;
+}
+
+/**
+ * R174 r3 audit #9: TCP-style cumulative ACK for readUpToSeq.
+ * Advance only through the contiguous prefix of pure (non-pending) entries whose own unreadAssistant is false.
+ * An earlier genuinely unread entry ALWAYS stops the prefix even when a later entry was explicitly marked read.
+ * The register is monotonic: it never moves below its previous value.
+ */
+export function nextQaReadUpToSeqPrefix(doc: Pick<QaDoc, "topics" | "readUpToSeq">): number {
+  let cursor = qaReadUpToSeq(doc);
+  for (const entry of projectQaCuratedStream({ topics: doc.topics })) {
+    if (entry.topic.awaiting !== null) continue;
+    if (entry.entrySeq <= cursor) continue;
+    if (entry.topic.unreadAssistant) break;
+    cursor = entry.entrySeq;
+  }
+  return cursor;
+}
+
 /** CRDT max semantics: concurrent lower/older writers can never move the cursor backwards. */
 export function advanceQaReadUpToSeq(current: number | undefined, candidate: number): number {
   const a = typeof current === "number" && Number.isFinite(current) ? Math.max(0, Math.floor(current)) : 0;
@@ -79,7 +104,7 @@ export function firstQaActionableEntry(
       ? entry.topic.awaiting.cardIds.length > 0
       : (pendingCardIdsByTopic[entry.topicId]?.length ?? 0) > 0;
     if (pending) return { topicId: entry.topicId, entrySeq: entry.entrySeq, kind: "pending" };
-    if (entry.topic.unreadAssistant && entry.entrySeq > qaReadUpToSeq(doc)) {
+    if (isQaPureUnread(entry.topic)) {
       return { topicId: entry.topicId, entrySeq: entry.entrySeq, kind: "unread" };
     }
   }

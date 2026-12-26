@@ -5,19 +5,21 @@ import { useRpc, useAgent, type PluginScreenProps } from "@getpaseo/plugin/clien
 import type { PluginTheme } from "@getpaseo/plugin";
 import { formatSubmission, type Anchor, type Annotation, type Scope } from "../../shared/model.ts";
 import {
-  CHOICES_METADATA_KEY, actionSubmitsSelections, choicesDocSchema, deriveChoiceCardView, isLocalDeferPlaceholder,
+  CHOICES_METADATA_KEY, actionSubmitsSelections, choicesDocSchema, choicesRpc, deriveChoiceCardView, isLocalDeferPlaceholder,
   type ChoiceCardView, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
   QA_TOPICS_METADATA_KEY, parseQaDocStrict, qaControlRpc,
   type QaDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
 } from "../../shared/qa-contract.ts";
-import { projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
+import { isQaPureUnread, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice-card.tsx";
 import { choiceDraftKey, clearChoiceDraft } from "../choices/draft-store.ts";
 import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
 import { QaImageLightbox } from "./qa-image-lightbox.tsx";
+import { useMultilineInputAutosize } from "./use-multiline-input-autosize.ts";
+import { deriveLegacyQaEntries, type LegacyChoiceInboxEntry } from "./qa-model.ts";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   useKeyboardInset, fontOf, QA_ANNOTATION_OWNER, qaFocusAnnotationMessageId, QaAnnotatedText,
@@ -66,8 +68,9 @@ export function qaEntryIncomplete(topic: QaTopic, doc: Pick<QaDoc, "readUpToSeq"
   const hasPending = awaiting !== null && awaiting.expiresAt > at && awaiting.cardIds.length > 0
     && (choices === null || pendingCardsOfTopic(topic, choices, at).length > 0);
   if (hasPending) return true;
-  // Completed/read history (including legacy settled topics when readUpToSeq is still absent) never resurrects.
-  return topic.unreadAssistant === true && qaEntrySeqOf(topic) > qaReadUpToSeq(doc ?? undefined);
+  // R174 r3 audit #9: per-entry unread bit is the single source of truth shared with server review/capsule.
+  // The scalar readUpToSeq is only a cumulative ACK and must never hide a still-unread earlier entry.
+  return isQaPureUnread(topic);
 }
 
 /** Pure opening snapshot helper (chronological curated order). */
@@ -102,6 +105,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const rpc = useRpc(qaControlRpc);
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
+  // R174 r3 regression #2: uncovered legacy pending choice cards share the unified curated stream + bottom send.
+  const legacyChoicesRpc = useRpc(choicesRpc);
+  const legacyChoicesRpcRef = useRef(legacyChoicesRpc);
+  legacyChoicesRpcRef.current = legacyChoicesRpc;
 
   const metadata = useAgent(resolvedAgentId, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
   const annotationWorkspaceId = useAgent(resolvedAgentId, (agent: any) => agent?.workspaceId) as string | undefined;
@@ -150,6 +157,32 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     return () => clearTimeout(timer);
   }, [qaDoc?.review.earliestExpiresAt, qaDoc?.updatedAt]);
 
+  const legacyActive = useMemo(() => {
+    if (!qaDoc || qaDoc.archivedAt !== null) return [] as LegacyChoiceInboxEntry[];
+    return deriveLegacyQaEntries(metadata, resolvedAgentId, qaDoc, tickNow).filter((entry): entry is LegacyChoiceInboxEntry => entry.kind === "legacy_choice");
+  }, [metadata, resolvedAgentId, qaDoc, tickNow]);
+  const legacySnapshotRef = useRef<Map<string, StoredChoiceCard>>(new Map());
+  const [legacyRetainedIds, setLegacyRetainedIds] = useState<string[]>(() => {
+    const ids: string[] = [];
+    for (const entry of legacyActive) {
+      if (!legacySnapshotRef.current.has(entry.cardId)) { legacySnapshotRef.current.set(entry.cardId, entry.card); ids.push(entry.cardId); }
+    }
+    return ids;
+  });
+  useEffect(() => {
+    if (!qaDoc || qaDoc.archivedAt !== null) return;
+    let added = false;
+    for (const entry of legacyActive) {
+      if (legacySnapshotRef.current.has(entry.cardId)) continue;
+      legacySnapshotRef.current.set(entry.cardId, entry.card);
+      added = true;
+    }
+    if (added) setLegacyRetainedIds([...legacySnapshotRef.current.keys()]);
+  }, [legacyActive, qaDoc]);
+  const legacyVisibleCards = legacyRetainedIds
+    .map(id => choicesDoc?.cards[id] ?? legacySnapshotRef.current.get(id))
+    .filter((card): card is StoredChoiceCard => Boolean(card));
+
   const stream = useMemo(() => projectQaCuratedStream(qaDoc), [qaDoc]);
   const initialSnapshotRef = useRef<{ knownRevisions: Map<string, number> } | null>(null);
   const retainedSetRef = useRef<Set<string>>(new Set());
@@ -186,7 +219,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [qaDoc, choicesDoc, tickNow]);
 
   const visibleEntries = useMemo(() => stream.filter(entry => retainedSetRef.current.has(entry.topicId)), [stream, retainedIds]);
-  const hasFocusContent = visibleEntries.length > 0;
+  const hasFocusContent = visibleEntries.length > 0 || legacyVisibleCards.length > 0;
 
   useEffect(() => {
     if (!hasFocusContent || !runtime || !annotationSession || !annotationScope) return undefined;
@@ -375,7 +408,12 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     });
   }, []);
 
-  const allVisiblePending = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
+  const legacyPendingCards = legacyVisibleCards.filter(card => {
+    if (optimisticCards[card.cardId]) return false;
+    const state = effectiveCardView(card).state;
+    return state === "awaiting" || state === "send_failed";
+  });
+  const allVisiblePending = [...visibleEntries.flatMap(entry => pendingCardsFor(entry.topic)), ...legacyPendingCards];
   const pendingCount = allVisiblePending.length;
   const hasPending = pendingCount > 0;
   const filledPending = allVisiblePending.filter(card => cardDrafts[card.cardId]?.filled === true);
@@ -470,6 +508,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   /* ----------------------------- explicit bottom send / read ----------------------------- */
   const [followText, setFollowText] = useState("");
   const followInputRef = useRef<any>(null);
+  const followAutosize = useMultilineInputAutosize({
+    value: followText, platform: Platform?.OS, compact, lineHeight: lineH,
+    minHeight: compact ? 44 : 40, paddingVertical: compact ? 9 : 7, maxHeightPx: 120,
+    alwaysScrollableFallback: true, alwaysScrollEnabled: true, externalRef: followInputRef,
+  });
   const [busy, setBusy] = useState<"send" | "read" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
@@ -506,12 +549,17 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     if (busy !== null) return;
     const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
     const filledNow = pendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
+    const legacyFilledNow = legacyVisibleCards.filter(card => {
+      if (optimisticCards[card.cardId]) return false;
+      const state = effectiveCardView(card).state;
+      return (state === "awaiting" || state === "send_failed") && cardDrafts[card.cardId]?.filled === true;
+    });
     const raw = followText;
     const notesToSend = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
     const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
     const hasRaw = raw.trim().length > 0;
-    if (filledNow.length === 0 && !withAnnotations && !hasRaw) return;
+    if (filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw) return;
     const cardsPayload: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }> = [];
     for (const card of filledNow) {
       const draft = cardDrafts[card.cardId];
@@ -519,7 +567,16 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const payload = buildCardPayload(card, draft);
       if (payload) cardsPayload.push(payload);
     }
-    if (cardsPayload.length === 0 && !withAnnotations && !hasRaw) return;
+    // Legacy (not-yet-v3-adopted) cards keep their historical per-card choices RPC, but are filled/cleared from
+    // the SAME bottom composer and the SAME local draft store, so v3+legacy submit as one explicit user action.
+    const legacyPayloads: typeof cardsPayload = [];
+    for (const card of legacyFilledNow) {
+      const draft = cardDrafts[card.cardId];
+      if (!draft) continue;
+      const payload = buildCardPayload(card, draft);
+      if (payload) legacyPayloads.push(payload);
+    }
+    if (cardsPayload.length === 0 && legacyPayloads.length === 0 && !withAnnotations && !hasRaw) return;
     const sentDraftSnapshots = withAnnotations ? notesToSend.map(note => ({ id: note.id, revision: note.revision, question: note.question })) : [];
     let payloadText: string | undefined;
     if (withAnnotations) {
@@ -542,45 +599,67 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     setBusy("send");
     setError(null);
     try {
-      const res: any = await rpcRef.current({
-        agentId: resolvedAgentId, action: "submit_batch", cards: cardsPayload,
-        ...(payloadText !== undefined ? { text: payloadText } : {}),
-        ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
-      });
-      if (!res || res.ok !== true) {
-        setError(formatDisplayError(res?.error ?? "发送失败"));
-        return;
-      }
-      // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
-      if (withAnnotations && annotationSession && annotationScope) {
-        const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
-        annotationCleanupSkipsRef.current = cleanup.skipped;
-      }
-      setFollowText("");
-      for (const card of cardsPayload) clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, card.cardId));
-      setOptimisticCards(prev => {
-        const next = { ...prev };
-        for (const card of cardsPayload) {
-          next[card.cardId] = { action: card.actionId, selectedIds: [...card.selectedIds], ...(card.note !== undefined ? { note: card.note } : {}), submittedAt: submitAt };
+      const hasV3Work = cardsPayload.length > 0 || withAnnotations || hasRaw;
+      if (hasV3Work) {
+        const res: any = await rpcRef.current({
+          agentId: resolvedAgentId, action: "submit_batch", cards: cardsPayload,
+          ...(payloadText !== undefined ? { text: payloadText } : {}),
+          ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
+        });
+        if (!res || res.ok !== true) {
+          setError(formatDisplayError(res?.error ?? "发送失败"));
+          return;
         }
-        return next;
-      });
-      setOptimisticRead(prev => {
-        const next = { ...prev };
-        for (const entry of visibleEntries) {
-          const pendingIds = pendingCardsFor(entry.topic).map(card => card.cardId);
-          const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id));
-          const pureConsumed = pendingIds.length === 0 && consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= consumeUnreadUpToSeq;
-          if (fullyByCards || pureConsumed) next[entry.topicId] = true;
+        // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
+        if (withAnnotations && annotationSession && annotationScope) {
+          const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
+          annotationCleanupSkipsRef.current = cleanup.skipped;
         }
-        return next;
-      });
+        setFollowText("");
+        for (const card of cardsPayload) clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, card.cardId));
+        setOptimisticCards(prev => {
+          const next = { ...prev };
+          for (const card of cardsPayload) {
+            next[card.cardId] = { action: card.actionId, selectedIds: [...card.selectedIds], ...(card.note !== undefined ? { note: card.note } : {}), submittedAt: submitAt };
+          }
+          return next;
+        });
+        setOptimisticRead(prev => {
+          const next = { ...prev };
+          for (const entry of visibleEntries) {
+            const pendingIds = pendingCardsFor(entry.topic).map(card => card.cardId);
+            const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id));
+            const pureConsumed = pendingIds.length === 0 && consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= consumeUnreadUpToSeq;
+            if (fullyByCards || pureConsumed) next[entry.topicId] = true;
+          }
+          return next;
+        });
+      }
+      for (const payload of legacyPayloads) {
+        try {
+          const legacyRes: any = await legacyChoicesRpcRef.current({
+            agentId: resolvedAgentId, action: "submit", cardId: payload.cardId, actionId: payload.actionId,
+            selectedIds: payload.selectedIds, ...(payload.note !== undefined ? { note: payload.note } : {}),
+          } as any);
+          if (!legacyRes || legacyRes.ok === false || legacyRes.card?.state === "send_failed" || legacyRes.card?.submission?.sendFailed === true) {
+            throw new Error(typeof legacyRes?.error === "string" ? legacyRes.error : "提交失败");
+          }
+          clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, payload.cardId));
+          setOptimisticCards(prev => ({
+            ...prev,
+            [payload.cardId]: { action: payload.actionId, selectedIds: [...payload.selectedIds], ...(payload.note !== undefined ? { note: payload.note } : {}), submittedAt: submitAt },
+          }));
+        } catch (legacyError) {
+          setError(formatDisplayError(legacyError));
+          break;
+        }
+      }
     } catch (e) {
       setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [busy, visibleEntries, pendingCardsFor, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition]);
+  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, effectiveCardView, optimisticCards, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition]);
 
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
@@ -642,7 +721,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     );
   }
 
-  if (visibleEntries.length === 0) {
+  if (visibleEntries.length === 0 && legacyVisibleCards.length === 0) {
     return (
       <View
         ref={webPaneRef}
@@ -715,20 +794,6 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       onLayout={keyboardInset.onLayout}
       style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
     >
-      {hasPending ? (
-        <Pressable
-          testID="qa-pending-locator"
-          accessibilityRole="button"
-          accessibilityLabel={`待处理 ${pendingCount} 项，定位到下一项`}
-          onPress={() => scrollToNextPending(true)}
-          style={({ pressed }: any) => ({
-            flexShrink: 0, minHeight: 36, paddingHorizontal: paddingX, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: c.border,
-            backgroundColor: pressed ? c.surface1 : c.surface0, flexDirection: "row", alignItems: "center", justifyContent: "center",
-          })}
-        >
-          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{`待处理 ${pendingCount} 项 · 下一项 ↓`}</Text>
-        </Pressable>
-      ) : null}
       <ScrollView
         ref={scrollRef}
         testID="qa-focus-scroll"
@@ -754,7 +819,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             if (keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
           }
         }}
-        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: 28, gap: compact ? 18 : 24 }}
+        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 56 : 60, paddingBottom: 28, gap: compact ? 18 : 24 }}
         scrollEventThrottle={100}
         onScroll={(event: any) => {
           const native = event?.nativeEvent;
@@ -853,7 +918,91 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             </View>
           );
         })}
+        {/*
+          R174 r3 regression #2: legacy pending choice cards not covered by any v3 topic/cardBinding stay visible
+          in this same stream with the same ChoiceCardSurface draft form. They use the same draft store and the
+          same bottom 发送; completion is persisted via the legacy choices RPC and becomes an in-place 已提交 card.
+        */}
+        {legacyVisibleCards.map(card => {
+          const view = effectiveCardView(card);
+          const measured = cardLayoutsRef.current[card.cardId];
+          const submitted = view.state === "submitted" || view.state === "sending";
+          const legacyTopicKey = `legacy:${card.cardId}`;
+          return (
+            <View
+              key={`legacy-${card.cardId}`}
+              testID={`qa-entry-${legacyTopicKey}`}
+              onLayout={(event: any) => {
+                const layoutValue = event?.nativeEvent?.layout;
+                const y = Number(layoutValue?.y);
+                const height = Number(layoutValue?.height);
+                if (Number.isFinite(y) && Number.isFinite(height)) {
+                  entryOffsetsRef.current[legacyTopicKey] = { y, height };
+                  maybeAutoPosition(false);
+                }
+              }}
+              style={{ width: "100%", gap: compact ? 10 : 12 }}
+            >
+              <View style={{ minHeight: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flex: 1, minWidth: 0 }}>{card.title ?? "旧版待确认"}</Text>
+                {submitted ? (
+                  <Text testID={`qa-entry-status-${legacyTopicKey}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>已提交</Text>
+                ) : null}
+              </View>
+              <View
+                testID={`qa-focus-choices-${card.cardId}`}
+                onLayout={(event: any) => {
+                  const layoutValue = event?.nativeEvent?.layout;
+                  const y = Number(layoutValue?.y);
+                  const height = Number(layoutValue?.height);
+                  if (Number.isFinite(y) && Number.isFinite(height) && height > 0) {
+                    cardLayoutsRef.current[card.cardId] = { y, height, topicId: legacyTopicKey };
+                    if (card.cardId === allVisiblePending[0]?.cardId) maybeAutoPosition(false);
+                  }
+                }}
+                style={{ width: "100%", gap: 8, ...(submitted && measured && measured.height > 0 ? { minHeight: measured.height } : {}) }}
+              >
+                <ChoiceCardSurface
+                  agentId={resolvedAgentId}
+                  hostId={hostId}
+                  view={view}
+                  interactive={view.state === "awaiting" || view.state === "send_failed"}
+                  testID={`qa-focus-card-${card.cardId}`}
+                  theme={theme}
+                  layout={layout}
+                  hideActionBar
+                  plainChrome
+                  onDraftChange={handleDraftChange}
+                  onInputFocus={handleCardInputFocus}
+                  onInputBlur={handleCardInputBlur}
+                />
+              </View>
+            </View>
+          );
+        })}
       </ScrollView>
+
+      {/*
+        R174 r3 audit #3: the pending locator is a floating accessibility capsule (absolute, out of document flow).
+        Showing/unmounting it when the LAST pending card is submitted never changes the ScrollView's bounding box
+        or shifts already-answered cards by even 1px; the constant content paddingTop reserves its visual lane.
+      */}
+      {hasPending ? (
+        <Pressable
+          testID="qa-pending-locator"
+          accessibilityRole="button"
+          accessibilityLabel={`待处理 ${pendingCount} 项，定位到下一项`}
+          onPress={() => scrollToNextPending(true)}
+          style={({ pressed }: any) => ({
+            position: "absolute", top: compact ? 8 : 10, alignSelf: "center", zIndex: 20, elevation: 3,
+            minHeight: 36, paddingHorizontal: 16, paddingVertical: 5, borderRadius: 18, borderWidth: 1, borderColor: c.border,
+            backgroundColor: pressed ? c.surface2 : c.surface1, flexDirection: "row", alignItems: "center", justifyContent: "center",
+            shadowColor: "#000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 2 },
+          })}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{`待处理 ${pendingCount} 项 · 下一项 ↓`}</Text>
+        </Pressable>
+      ) : null}
 
       <View testID="qa-focus-toolbar" style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}>
         <View style={{ width: "100%", maxWidth, alignSelf: "center", gap: 6 }}>
@@ -907,19 +1056,19 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               </Pressable>
             ) : null}
             <TextInput
-              ref={followInputRef}
+              ref={followAutosize.setRef}
               testID="qa-followup-input"
               accessibilityLabel="继续追问"
               multiline
-              scrollEnabled
-              onContentSizeChange={() => { if (focusedInputRef.current === "followup") followInputRef.current?.scrollToEnd?.({ animated: false }); }}
+              scrollEnabled={followAutosize.scrollEnabled}
+              onContentSizeChange={followAutosize.onContentSizeChange}
               onFocus={handleFollowupInputFocus}
               onBlur={handleFollowupInputBlur}
               value={followText}
               onChangeText={(value: string) => {
                 const next = String(value ?? "");
                 setFollowText(next);
-                const scrollComposer = () => followInputRef.current?.scrollToEnd?.({ animated: false });
+                const scrollComposer = () => followAutosize.scrollToEnd();
                 if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
                 else setTimeout(scrollComposer, 0);
               }}
@@ -929,6 +1078,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               maxLength={8000}
               style={{
                 flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
+                ...followAutosize.style,
                 color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
                 borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
               }}

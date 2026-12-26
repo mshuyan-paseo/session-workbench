@@ -204,7 +204,7 @@ for (const view of VIEWPORTS) {
     await focus(page).waitFor({ state: 'detached' });
     await main(page).waitFor({ state: 'visible' });
     assert.deepEqual(pageErrors, [], 'zero console/page errors');
-    console.log(`PASS ${++count}: ${view.tag} R174 one-step pill → focus directly; no popup/processed list; unified unfinished stream + pending locator + bounded bottom composer + Esc return`);
+    await check(`${view.tag} R174 one-step pill → focus directly; no popup/processed list; unified unfinished stream + pending locator + bounded bottom composer + Esc return`, async () => {});
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     r174Failures.push({ view: view.tag, message });
@@ -213,7 +213,7 @@ for (const view of VIEWPORTS) {
     await opened?.context.close().catch(() => {});
   }
 }
-console.log(`[r174-curated-question-browser] ${count} checks passed, ${r174Failures.length} failure(s), evidence: ${evidenceDir}`);
+console.log(`[r174-curated-qa-browser] ${count} checks passed, ${r174Failures.length} failure(s), evidence: ${evidenceDir}`);
 await browser.close();
 await new Promise(resolve => server.close(resolve));
 if (r174Failures.length) process.exitCode = 1;

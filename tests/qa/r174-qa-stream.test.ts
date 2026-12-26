@@ -48,7 +48,12 @@ test("R172 首次定位目标：待处理卡与未读中更早者优先；全读
   assert.equal(qaNewMessageDividerSeq(pendingOnly, NOW), 1);
   const unreadFirst = doc([topic(1), topic(2, { awaiting: { cardIds: ["c-2"], expiresAt: NOW + 5000 }, updatedAt: NOW })], { updatedAt: NOW });
   assert.deepEqual(firstQaActionableEntry(unreadFirst, NOW), { topicId: "qa-1", entrySeq: 1, kind: "unread" });
-  const cursored = { ...unreadFirst, readUpToSeq: 1 };
+  // R174 r3: per-entry unread is authoritative; once qa-1 is explicitly read, the next actionable is pending qa-2.
+  const cursored = {
+    ...unreadFirst,
+    readUpToSeq: 1,
+    topics: { ...unreadFirst.topics, "qa-1": { ...unreadFirst.topics["qa-1"]!, unreadAssistant: false, settledAt: NOW } },
+  };
   assert.deepEqual(firstQaActionableEntry(cursored, NOW), { topicId: "qa-2", entrySeq: 2, kind: "pending" });
   const settled = doc([topic(1, { unreadAssistant: false, lastAssistantTurnId: null, settledAt: NOW })], { readUpToSeq: 1 });
   assert.equal(firstQaActionableEntry(settled, NOW), null);

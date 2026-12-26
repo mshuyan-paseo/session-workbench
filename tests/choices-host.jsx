@@ -180,22 +180,47 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
     </div>
   );
 });
-export const TextInput = ({ accessibilityLabel, value, defaultValue, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, onFocus, onBlur }) => (
-  <textarea
-    data-testid={testID}
-    aria-label={accessibilityLabel}
-    placeholder={placeholder}
-    disabled={editable === false}
-    maxLength={maxLength}
-    rows={numberOfLines}
-    style={{ boxSizing: 'border-box', font: 'inherit', resize: multiline ? 'vertical' : 'none', ...rnStyle(style) }}
-    {...(value !== undefined ? { value } : {})}
-    {...(value === undefined && defaultValue !== undefined ? { defaultValue } : {})}
-    onChange={event => onChangeText?.(event.target.value)}
-    onFocus={event => onFocus?.(event)}
-    onBlur={event => onBlur?.(event)}
-  />
-);
+// R174 r3: faithful DOM textarea double. Forwards the DOM node ref (so production can measure real
+// scrollHeight like RN-web TextInput does), honours scrollEnabled->overflowY, and reports content size.
+export const TextInput = forwardRef(function TextInput({ accessibilityLabel, value, defaultValue, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, onFocus, onBlur, onKeyDown, scrollEnabled, onContentSizeChange, onLayout }, ref) {
+  const innerRef = useRef(null);
+  const assignRef = node => {
+    innerRef.current = node;
+    if (typeof ref === 'function') ref(node);
+    else if (ref) ref.current = node;
+  };
+  useLayoutEffect(() => {
+    const el = innerRef.current;
+    if (!el) return;
+    if (multiline && scrollEnabled !== undefined) el.style.overflowY = scrollEnabled ? 'auto' : 'hidden';
+    onContentSizeChange?.(el.offsetWidth, el.scrollHeight);
+    onLayout?.({ nativeEvent: { layout: { x: el.offsetLeft, y: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight } } });
+  }, [value, multiline, scrollEnabled, style]);
+  const isTextarea = multiline !== false;
+  const common = {
+    ref: assignRef,
+    'data-testid': testID,
+    'aria-label': accessibilityLabel,
+    placeholder,
+    disabled: editable === false,
+    maxLength,
+    rows: numberOfLines,
+    style: (() => {
+      const css = { boxSizing: 'border-box', font: 'inherit', resize: isTextarea ? 'vertical' : 'none', ...rnStyle(style) };
+      // RN lineHeight is absolute px; CSS unitless line-height is a multiplier. Match RN-web/rnTextStyle.
+      if (typeof css.lineHeight === 'number') css.lineHeight = `${css.lineHeight}px`;
+      if (isTextarea && scrollEnabled !== undefined) css.overflowY = scrollEnabled ? 'auto' : 'hidden';
+      return css;
+    })(),
+    ...(value !== undefined ? { value } : {}),
+    ...(value === undefined && defaultValue !== undefined ? { defaultValue } : {}),
+    onChange: event => onChangeText?.(event.target.value),
+    onFocus: event => onFocus?.(event),
+    onBlur: event => onBlur?.(event),
+    onKeyDown: event => onKeyDown?.(event),
+  };
+  return isTextarea ? <textarea {...common} /> : <input {...common} type="text" />;
+});
 // R145：真实 RN Image 的浏览器替身（blob:/data: URI，objectFit 对齐 resizeMode）。
 export const Image = ({ source, style, resizeMode, accessibilityLabel, testID }) => (
   <img

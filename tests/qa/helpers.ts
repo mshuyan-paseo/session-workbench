@@ -288,6 +288,8 @@ export interface QaHarnessOptions {
   log?: (line: string) => void;
   /** 兼容旧 choices 包装使用；默认走 R145 staged 流程。 */
   legacyImmediate?: boolean;
+  /** R174 r3: tests inject a short ChoiceService send timeout for deterministic late-success coverage. */
+  choiceSendTimeoutMs?: number;
 }
 
 export async function createQaHarness(options: QaHarnessOptions = {}) {
@@ -318,6 +320,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   });
   choices = createChoiceHandlers({
     tx,
+    ...(options.choiceSendTimeoutMs !== undefined ? { sendTimeoutMs: options.choiceSendTimeoutMs } : {}),
     ...(options.legacyImmediate ? {} : {
       stageChoice: (_paseo: any, agentId: string, input: any) => qa.stageChoice(agentId, input),
       resolveStaged: (paseo: any, agentId: string, input: any) => qa.resolveStaged(paseo, agentId, input),

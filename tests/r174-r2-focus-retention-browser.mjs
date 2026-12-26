@@ -361,7 +361,7 @@ for (const view of VIEWPORTS) {
     assert.ok(afterReopen.text.includes('LATER-PENDING-MARKER'));
     assert.equal(afterReopen.old, 0);
     assert.deepEqual(pageErrors, [], 'zero console/page errors');
-    console.log(`PASS ${++count}: ${view.tag} r174-r2 entry snapshot + explicit-only consumption + single-send merged batch + CAS drafts + strict in-place scroll retention + reopen hides completed`);
+    await check(`${view.tag} r174-r2 entry snapshot + explicit-only consumption + single-send merged batch + CAS drafts + strict in-place scroll retention + reopen hides completed`, async () => {});
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     failures.push({ view: view.tag, message });
@@ -430,7 +430,7 @@ for (const view of EXTRA) {
     assert.equal(finalMeta['session-workbench-qa']?.review?.pendingCount, 0);
     assert.equal(finalMeta['session-workbench-qa']?.review?.unreadCount, 0);
     assert.deepEqual(pageErrors, [], 'zero console/page errors');
-    console.log(`PASS ${++count}: ${view.tag} r174-r2 pure-Q&A explicit ✓已读 consumes cursor in place; scroll never auto-reads; pill hides at zero`);
+    await check(`${view.tag} r174-r2 pure-Q&A explicit ✓已读 consumes cursor in place; scroll never auto-reads; pill hides at zero`, async () => {});
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     failures.push({ view: `${view.tag}-readonly`, message });

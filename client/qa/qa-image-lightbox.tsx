@@ -181,6 +181,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   // 新图片从 1x/居中开始，清空上张图的缩放、平移、拖拽与双击计时。
   const lastTapAtRef = useRef<number | null>(null);
   const dragRef = useRef<{ x: number; y: number; baseX: number; baseY: number } | null>(null);
+  const draggedSinceLastPressRef = useRef(false);
   useEffect(() => {
     zoomRef.current = QA_IMAGE_MIN_ZOOM;
     setZoomState(QA_IMAGE_MIN_ZOOM);
@@ -189,6 +190,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     dragRef.current = null;
     pointerStartRef.current = null;
     lastTapAtRef.current = null;
+    draggedSinceLastPressRef.current = false;
   }, [uri]);
 
   // ---- Web 键盘：Esc 关闭（全局 keydown + 根 onKeyDown，同一 DOM 事件只处理一次）。 ----
@@ -241,8 +243,58 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     };
   }, [nativeMode, handleWheel]);
 
-  // ---- 双击：两次点击间隔 ≤300ms 切换 1x ↔ 2.5x；单击只记录时间。 ----
-  const handleSurfacePress = useCallback(() => {
+  // R174 r3 audit #1: the full-stage Pressable also receives clicks in the letterboxed backdrop (object-fit:
+  // contain). Distinguish a click on the real rendered bitmap from the surrounding mask using the DOM image's
+  // natural aspect + transformed bounding rect. Backdrop click closes; bitmap clicks keep double-tap zoom.
+  const pointInsideRenderedImage = useCallback((event: any): boolean | null => {
+    const raw = event?.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event;
+    const sources = [raw?.originalEvent, raw, event, event?.nativeEvent?.originalEvent].filter(Boolean);
+    let pt: { x: number; y: number } | null = null;
+    for (const source of sources) {
+      const cx = source?.clientX, cy = source?.clientY;
+      if (typeof cx === "number" && Number.isFinite(cx) && typeof cy === "number" && Number.isFinite(cy)) { pt = { x: cx, y: cy }; break; }
+      const px = source?.pageX, py = source?.pageY;
+      if (typeof px === "number" && Number.isFinite(px) && typeof py === "number" && Number.isFinite(py)) { pt = { x: px, y: py }; break; }
+    }
+    if (!pt) return null;
+    const target: any = raw?.target ?? event?.target ?? null;
+    const doc: any = target?.ownerDocument ?? (globalThis as any).document;
+    if (!doc || typeof doc.querySelector !== "function") return null;
+    const surfaceEl: any = (target && typeof target.closest === "function" ? target.closest('[data-testid="qa-image-lightbox-surface"]') : null)
+      ?? doc.querySelector('[data-testid="qa-image-lightbox-surface"]');
+    if (!surfaceEl || typeof surfaceEl.getBoundingClientRect !== "function") return null;
+    const img: any = surfaceEl.querySelector?.("img") ?? null;
+    const box = img && typeof img.getBoundingClientRect === "function" ? img.getBoundingClientRect() : surfaceEl.getBoundingClientRect();
+    if (!box || !(box.width > 0) || !(box.height > 0)) return null;
+    const nw = Number(img?.naturalWidth ?? 0);
+    const nh = Number(img?.naturalHeight ?? 0);
+    let draw = { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+    if (nw > 0 && nh > 0) {
+      const imageAspect = nw / nh;
+      const boxAspect = box.width / box.height;
+      let drawW: number, drawH: number;
+      if (imageAspect > boxAspect) { drawW = box.width; drawH = box.width / imageAspect; }
+      else { drawH = box.height; drawW = box.height * imageAspect; }
+      const left = box.left + (box.width - drawW) / 2;
+      const top = box.top + (box.height - drawH) / 2;
+      draw = { left, top, right: left + drawW, bottom: top + drawH };
+    }
+    const tolerance = 1;
+    return pt.x >= draw.left - tolerance && pt.x <= draw.right + tolerance && pt.y >= draw.top - tolerance && pt.y <= draw.bottom + tolerance;
+  }, []);
+
+  // ---- 双击：两次点击间隔 ≤300ms 切换 1x ↔ 2.5x；单击只记录时间；点击图片外遮罩关闭。 ----
+  const handleSurfacePress = useCallback((event?: any) => {
+    if (draggedSinceLastPressRef.current) {
+      draggedSinceLastPressRef.current = false;
+      lastTapAtRef.current = null;
+      return;
+    }
+    if (pointInsideRenderedImage(event) === false) {
+      lastTapAtRef.current = null;
+      handleClose();
+      return;
+    }
     const now = Date.now();
     const last = lastTapAtRef.current;
     if (last !== null && now - last >= 0 && now - last <= QA_IMAGE_DOUBLE_TAP_WINDOW_MS) {
@@ -251,7 +303,18 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
       return;
     }
     lastTapAtRef.current = now;
-  }, [applyZoom]);
+  }, [applyZoom, handleClose, pointInsideRenderedImage]);
+
+  const handleBackdropPress = useCallback((event: any) => {
+    const raw = event?.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event;
+    const target: any = raw?.target ?? event?.target ?? null;
+    if (target && typeof target.closest === "function") {
+      if (target.closest('[data-testid="qa-image-lightbox-surface"]')) return;
+      if (target.closest('[data-testid="qa-image-lightbox-controls"]')) return;
+      if (target.closest('[data-testid="qa-image-lightbox-close"]')) return;
+    }
+    handleClose();
+  }, [handleClose]);
 
   // ---- 拖拽平移：仅 zoom > 1 时接管 responder；1x 时完全不改变 transform。 ----
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -285,6 +348,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const handleResponderMove = useCallback((event: any) => {
     const drag = dragRef.current;
     if (!drag || zoomRef.current <= QA_IMAGE_MIN_ZOOM) return;
+    draggedSinceLastPressRef.current = true;
     const p = pointOf(event);
     setPan({ x: drag.baseX + (p.x - drag.x), y: drag.baseY + (p.y - drag.y) });
   }, [setPan]);
@@ -292,6 +356,10 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const handleResponderEnd = useCallback(() => {
     dragRef.current = null;
     pointerStartRef.current = null;
+    // Suppress only the synthetic click that belongs to this drag gesture (same task); later taps work normally.
+    if (draggedSinceLastPressRef.current) {
+      Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
+    }
   }, []);
 
   const zoomOut = useCallback(() => {
@@ -326,9 +394,10 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   };
 
   return (
-    <View
+    <Pressable
       testID="qa-image-lightbox"
       accessibilityLabel="大图预览"
+      onPress={handleBackdropPress}
       style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: c.surface0 }}
       {...rootWebProps}
     >
@@ -432,6 +501,6 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
           <Text style={{ color: c.foreground, fontSize: 22, lineHeight: 26 }}>×</Text>
         </Pressable>
       </View>
-    </View>
+    </Pressable>
   );
 }

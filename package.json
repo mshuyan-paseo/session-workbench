@@ -30,11 +30,10 @@
     "test:choices-r80-browser": "node tests/choices-r80-browser.mjs",
     "test:choices-r81-browser": "node tests/choices-r81-browser.mjs",
     "test:choices-r122-browser": "node tests/choices-r122-qa-browser.mjs",
-    "test:choices-r145-browser": "node tests/choices-r145-qa-browser.mjs",
-    "test:choices-r161-browser": "node tests/choices-r161-qa-browser.mjs",
-    "test:choices-r163-browser": "node tests/choices-r163-qa-keyboard-browser.mjs",
-    "test:choices-r2-browser": "node tests/choices-r2-qa-regressions-browser.mjs",
-    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:choices-r145-browser && npm run test:choices-r161-browser && npm run test:choices-r163-browser && npm run test:choices-r2-browser"
+    "test:r174-curated-qa-browser": "node tests/r174-curated-qa-browser.mjs",
+    "test:r174-r2-focus-retention-browser": "node tests/r174-r2-focus-retention-browser.mjs",
+    "test:r174-r3-audit-browser": "node tests/r174-r3-audit-browser.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",

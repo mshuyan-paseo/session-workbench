@@ -428,17 +428,54 @@ function choiceBatchHash(input: string): string {
   return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
 }
 
+export interface ChoiceBatchKeyEntry {
+  cardId: string;
+  actionId: string;
+  selectedIds: readonly string[];
+  note?: string;
+}
+
 /**
- * R174 r2: deterministic messageId for a batched QA submission.
- *  - one card and no supplementary text keeps the historical per-card id (100% compatible);
- *  - multiple cards / text+cards / text-only use an order-independent stable batch id so retries are idempotent.
+ * R174 r3 audit #5: the batch idempotency key is bound to the COMPLETE real payload.
+ *  - cards keep their EXACT original order (never sorted away);
+ *  - every card contributes cardId + action + selectedIds (order preserved) + actual note;
+ *  - the full outgoing text (annotations + composer body verbatim) is part of the digest.
+ * Only the historical single-card/no-text case keeps the legacy per-card messageId byte-for-byte.
+ * followTopicId signs focus follow-up text with `session-workbench:qa:follow:<topicId>:batch-<digest>` so the
+ * main-session reply turn is auto-admitted by the existing follow-up intake route (R174 r3 regression #1).
  */
-export function choiceBatchSubmitMessageId(agentId: string, cardIds: readonly string[], text?: string): string {
+export function choiceBatchSubmitMessageId(
+  agentId: string,
+  cards: readonly (string | ChoiceBatchKeyEntry)[],
+  text?: string,
+  followTopicId?: string,
+  options?: { forcePayloadKey?: boolean },
+): string {
   const hasText = typeof text === "string" && text.trim().length > 0;
-  if (cardIds.length === 1 && !hasText) return choiceSubmitMessageId(agentId, cardIds[0]!);
-  const ids = [...cardIds].sort().join("+");
-  const textPart = cardIds.length === 0 ? (typeof text === "string" ? text : "") : "";
-  return `session-workbench:choices:batch:${choiceBatchHash(`${agentId}\u0000${ids}\u0000${textPart}`)}`;
+  if (cards.length === 1 && !hasText && options?.forcePayloadKey !== true) {
+    const only = cards[0]!;
+    return choiceSubmitMessageId(agentId, typeof only === "string" ? only : only.cardId);
+  }
+  const canonicalCards = cards.map(entry => {
+    if (typeof entry === "string") return { cardId: entry, action: "", selectedIds: [] as string[], note: "" };
+    return {
+      cardId: entry.cardId,
+      action: entry.actionId,
+      selectedIds: [...entry.selectedIds],
+      note: typeof entry.note === "string" ? entry.note : "",
+    };
+  });
+  const canonical = JSON.stringify({
+    v: 2,
+    agentId,
+    cards: canonicalCards,
+    text: hasText ? text : null,
+  });
+  const digest = choiceBatchHash(canonical);
+  if (hasText && typeof followTopicId === "string" && /^qa-[1-9]\d{0,8}$/.test(followTopicId)) {
+    return `session-workbench:qa:follow:${followTopicId}:batch-${digest}`;
+  }
+  return `session-workbench:choices:batch:${digest}`;
 }
 
 function choiceSubmitBlockLines(card: Pick<StoredChoiceCard, "cardId">, submission: Pick<ChoiceSubmission, "action" | "selectedIds" | "note" | "submittedAt" | "messageId">): string[] {

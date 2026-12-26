@@ -29,7 +29,7 @@ import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type Compl
 import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
 import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceSubmitStageHooks } from "../choices/service.ts";
-import { advanceQaReadUpToSeq, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
+import { nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -880,10 +880,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     const pairingPool = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null);
     const pairs = pairDraftsWithCalls(pairingPool, turn.completedChoiceCalls);
     const promotedDrafts = pairs.map(p => p.draft);
-    // R174 strict curated-stream admission gate: a follow-up is never admitted merely because it
-    // originated in the focus page. Only a completed request_user_choices card or an explicit
-    // mark_qa_topic call may enter the stream; a pure execution reply stays completely out.
-    const focusFollowup = false;
+    // R162×R174 r3 regression #1: signed focus follow-up turns (follow_up or submit_batch with
+    // supplementary/annotation text carrying session-workbench:qa:follow:<topicId>:...) are auto-admitted
+    // again exactly like v0.8.5; ordinary main-chat chatter still requires card/mark_qa_topic.
+    const focusFollowup = isQaFocusFollowupTurn(turn);
 
     /**
      * R162：staged 标记与 timeline completed mark_qa_topic 按 inputKey 精确配对。
@@ -1822,8 +1822,10 @@ export function createQaV3Handlers(options: QaV3Options) {
       const updated = Math.max(at, work.updatedAt + 1, target.updatedAt + 1);
       target.updatedAt = updated;
       const topics = { ...work.topics, [topicId]: target };
-      const readUpToSeq = Math.max(typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0, typeof target.entrySeq === "number" ? target.entrySeq : target.seq);
-      let next: QaDoc = { ...work, topics, readUpToSeq, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+      // R174 r3 audit #9: per-entry unread is authoritative for consumption; the scalar cursor only advances
+      // through the contiguous already-read prefix (TCP cumulative ACK) and never skips an earlier unread entry.
+      let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+      next.readUpToSeq = nextQaReadUpToSeqPrefix(next);
       next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
       next = evictProcessed(next, at);
       next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
@@ -1916,7 +1918,8 @@ export function createQaV3Handlers(options: QaV3Options) {
           updatedAt: updated,
         };
         const topics = { ...work.topics, [input.topicId]: topic };
-        let next: QaDoc = { ...work, topics, readUpToSeq: Math.max(typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0, typeof topic.entrySeq === "number" ? topic.entrySeq : topic.seq), revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        next.readUpToSeq = nextQaReadUpToSeqPrefix(next);
         next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
         next = evictProcessed(next, at);
         next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
@@ -1974,9 +1977,10 @@ export function createQaV3Handlers(options: QaV3Options) {
    * R174 r2: apply one atomic batch to QA state.
    *  - submitted card ids are removed ONLY from topics whose effective awaiting contains them; sibling pending cards,
    *    including cards in the same topic, stay pending; a topic settles only when no pending card remains;
-   *  - consumeUnreadUpToSeq is a CRDT max-register that consumes pure-Q&A topics (no awaiting) up to the cursor;
-   *    it NEVER clears or alters a topic that still has pending cards;
-   *  - topics of delivered cards advance the cursor to their own entrySeq (same as historical submit_choice).
+   *  - consumeUnreadUpToSeq is only an upper bound: every visible pure-Q&A entry (awaiting === null) up to it
+   *    flips its OWN unreadAssistant bit to false; it NEVER clears or alters a topic that still has pending cards;
+   *  - readUpToSeq is recomputed by TCP cumulative ACK over the contiguous already-read pure prefix, so submitting
+   *    or consuming a later entry can never skip or hide an earlier genuinely unread pure-Q&A entry.
    */
   const applyBatchQaState = (
     stored: QaDoc,
@@ -1996,7 +2000,6 @@ export function createQaV3Handlers(options: QaV3Options) {
     const topics: Record<string, QaTopic> = { ...work.topics };
     let anyTopicChanged = false;
     let maxUpdated = work.updatedAt;
-    let maxSubmittedEntrySeq = 0;
     for (const [topicId, original] of Object.entries(work.topics)) {
       let topic = original;
       let topicChanged = false;
@@ -2021,7 +2024,6 @@ export function createQaV3Handlers(options: QaV3Options) {
           revision: topic.revision + 1,
           updatedAt: updated,
         };
-        maxSubmittedEntrySeq = Math.max(maxSubmittedEntrySeq, qaEntrySeqOf(original));
         topicChanged = true;
       } else if (cursor !== undefined && qaEntrySeqOf(topic) <= cursor && topic.awaiting === null && topic.unreadAssistant) {
         const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
@@ -2035,7 +2037,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       }
     }
     const previousCursor = qaReadUpToSeq(work);
-    const nextCursor = Math.max(previousCursor, submittedIds.size > 0 ? Math.max(cursor ?? 0, maxSubmittedEntrySeq) : (cursor ?? 0));
+    const nextCursor = nextQaReadUpToSeqPrefix({ topics, readUpToSeq: previousCursor });
     const cursorChanged = nextCursor !== previousCursor;
     if (!anyTopicChanged && !cursorChanged) {
       return { doc: normalized.changed ? work : stored, changed: normalized.changed, topicRevision: Math.max(1, ...Object.values(work.topics).map(t => t.revision)) };
@@ -2044,7 +2046,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     let next: QaDoc = {
       ...work,
       topics,
-      readUpToSeq: advanceQaReadUpToSeq(previousCursor, nextCursor),
+      readUpToSeq: nextCursor,
       revision: work.revision + 1,
       updatedAt,
       review: work.review,
@@ -2057,9 +2059,50 @@ export function createQaV3Handlers(options: QaV3Options) {
     return { doc: validated, changed: true, topicRevision: Math.max(1, ...Object.values(validated.topics).map(t => t.revision)) };
   };
 
-  const submitBatch = async (agentId: string, input: Extract<QaControlInput, { action: "submit_batch" }>): Promise<QaControlOutput> => {
+  /**
+   * R174 r3 regression #1: choose the deterministic follow-up routing topic for a submit_batch that carries
+   * bottom/supplement text (including annotations). Prefer an unread pure entry; otherwise a topic fully
+   * completed by this batch; if none exists use a fresh non-existing qa-N so a new topic is opened without
+   * touching any still-pending sibling cards.
+   */
+  const resolveFocusFollowTopicId = async (agentId: string, submittedCardIds: readonly string[], at: number): Promise<string | undefined> => {
+    try {
+      const snap = await refreshAgent(agentId);
+      if (!snap) return undefined;
+      const { qa } = readDocs(snap.metadata, agentId);
+      if (!qa || qa.archivedAt !== null) return undefined;
+      const work = normalizeForNow(qa, at).doc;
+      const submitted = new Set(submittedCardIds);
+      const entries = projectQaCuratedStream(work);
+      for (const entry of entries) {
+        if (!entry.topic.unreadAssistant) continue;
+        if (entry.topic.awaiting === null || entry.topic.awaiting.cardIds.every(id => submitted.has(id))) return entry.topic.topicId;
+      }
+      if (submitted.size > 0) {
+        for (const entry of entries) {
+          if (entry.topic.awaiting !== null && entry.topic.awaiting.cardIds.length > 0 && entry.topic.awaiting.cardIds.every(id => submitted.has(id))) {
+            return entry.topic.topicId;
+          }
+        }
+      }
+      const nextSeq = Math.min(999_999_999, Math.max(0, work.nextSeq) + 1);
+      return `qa-${Math.max(1, nextSeq)}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const batchSingleFlight = new Map<string, { key: string; promise: Promise<QaControlOutput> }>();
+  const batchFlightKey = (input: Extract<QaControlInput, { action: "submit_batch" }>): string => JSON.stringify({
+    cards: input.cards.map(card => ({ cardId: card.cardId, actionId: card.actionId, selectedIds: [...card.selectedIds], note: card.note ?? null })),
+    text: input.text ?? null,
+    consumeUnreadUpToSeq: input.consumeUnreadUpToSeq ?? null,
+  });
+
+  const submitBatchInner = async (agentId: string, input: Extract<QaControlInput, { action: "submit_batch" }>): Promise<QaControlOutput> => {
     const cursor = input.consumeUnreadUpToSeq;
     const inputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
+    const followTopicId = inputText !== undefined ? await resolveFocusFollowTopicId(agentId, input.cards.map(c => c.cardId), now()) : undefined;
     if (input.cards.length === 0) {
       // Pure Q&A reply / annotations: one plain text message, then (only after send acceptance) advance cursor.
       if (inputText === undefined) return { ok: false, code: "INVALID_INPUT", error: "批量提交至少需要一张已填卡片或非空补充正文" };
@@ -2072,7 +2115,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       try { preDocs = readDocs(pre.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
       if (!preDocs.qa) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
       if (preDocs.qa.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话问答已归档" };
-      const messageId = choiceBatchSubmitMessageId(agentId, [], inputText);
+      const messageId = choiceBatchSubmitMessageId(agentId, [], inputText, followTopicId);
       let sendError: unknown = undefined;
       try {
         await paseo.agents.ref(agentId).send(inputText, { messageId, activeTurnBehavior: "queue" });
@@ -2128,6 +2171,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     let capturedDoc: QaDoc | null = null;
     let capturedRevision = 1;
     const hooks: ChoiceBatchStageHooks = {
+      ...(followTopicId !== undefined ? { followTopicId } : {}),
       augmentStageOne: async (recordedDoc, recordedCards, _submissions, _serviceAt) => {
         const at = now();
         const fresh = await refreshAgent(agentId);
@@ -2186,6 +2230,26 @@ export function createQaV3Handlers(options: QaV3Options) {
       remainingActionable: effective.actionableCount, topicRevision,
       ...(nextTopicId !== null ? { nextTopicId } : {}),
     };
+  };
+
+  /**
+   * R174 r3 audit #8: unified per-agent single-flight at the submit_batch entry (before the cards.length===0
+   * branch). Identical concurrent double-click shares one promise/sendPrompt; a different in-flight payload is
+   * clearly rejected with BUSY instead of racing or double-sending.
+   */
+  const submitBatch = (agentId: string, input: Extract<QaControlInput, { action: "submit_batch" }>): Promise<QaControlOutput> => {
+    const key = batchFlightKey(input);
+    const active = batchSingleFlight.get(agentId);
+    if (active) {
+      if (active.key === key) return active.promise;
+      return Promise.resolve({ ok: false, code: "BUSY", error: "上一批问答提交仍在处理中，请稍候再试" });
+    }
+    const promise = submitBatchInner(agentId, input).finally(() => {
+      const current = batchSingleFlight.get(agentId);
+      if (current && current.promise === promise) batchSingleFlight.delete(agentId);
+    });
+    batchSingleFlight.set(agentId, { key, promise });
+    return promise;
   };
 
   const followUpSingle = async (agentId: string, input: Extract<QaControlInput, { action: "follow_up" }>): Promise<QaControlOutput> => {
@@ -2265,7 +2329,8 @@ export function createQaV3Handlers(options: QaV3Options) {
               revision: prevTopic.revision + 1, updatedAt: updated,
             };
         const topics = { ...work.topics, [input.topicId]: nextTopic };
-        let nextQa: QaDoc = { ...work, topics, readUpToSeq: Math.max(typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0, typeof nextTopic.entrySeq === "number" ? nextTopic.entrySeq : nextTopic.seq), revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        let nextQa: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        nextQa.readUpToSeq = nextQaReadUpToSeqPrefix(nextQa);
         nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
         nextQa = evictProcessed(nextQa, at);
         nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);

@@ -71,6 +71,12 @@ export interface ChoiceBatchCardInput {
  * A failed/uncertain send never calls augmentSent: QA pending cards and readUpToSeq stay untouched.
  */
 export interface ChoiceBatchStageHooks {
+  /**
+   * R174 r3 regression #1: when the batch carries supplementary/follow-up text, sign its deterministic
+   * messageId as a focus follow-up (`session-workbench:qa:follow:<topicId>:batch-<digest>`) so the main
+   * controller reply turn is auto-admitted by QA v3. Card-only/no-text submissions stay plain choice batches.
+   */
+  followTopicId?: string;
   augmentStageOne?: (
     recordedDoc: ChoicesDoc,
     recordedCards: StoredChoiceCard[],
@@ -93,6 +99,26 @@ export interface ChoiceBatchOutcome {
   views: ChoiceCardView[];
   error?: string;
   idempotent?: boolean;
+}
+
+type BatchRuntimePhase = "sending" | "failed" | "confirmed_pending_persist" | "done";
+
+/**
+ * R174 r3 audit #4-#7: in-memory truth for one concrete batch attempt.
+ * `inFlight` card attempts are only live while the transport send is actually awaited; after sendPrompt
+ * success + persist failure the attempts are cleaned but this state remains `confirmed_pending_persist`
+ * so an identical retry persists the already-delivered result without ever sending a duplicate message.
+ */
+interface BatchRuntimeState {
+  agentId: string;
+  attemptId: string;
+  messageId: string;
+  requestKey: string;
+  text: string;
+  cards: StoredChoiceCard[];
+  submissions: ChoiceSubmission[];
+  hooks?: ChoiceBatchStageHooks;
+  phase: BatchRuntimePhase;
 }
 
 export interface ChoiceResolveOutcome {
@@ -151,6 +177,9 @@ export class ChoiceService {
   private inFlight = new Map<string, DeliveryAttempt>();
   /** R174 r2: original merged payload of pending/failed batches, keyed by deterministic messageId for exact retry. */
   private batchPayloads = new Map<string, string>();
+  /** R174 r3: per-agent latest concrete batch attempt (sending / failed / confirmed-pending-persist). */
+  private batchRuntimeByAgent = new Map<string, BatchRuntimeState>();
+  private batchAttemptSeq = 0;
   private scanInFlight: Promise<void> | null = null;
 
   constructor(store: ChoiceStore, options: ChoiceServiceOptions) {
@@ -631,6 +660,65 @@ export class ChoiceService {
    *     send_failed/sendFailed:true keeping action/selectedIds/note for retry and never calling augmentSent.
    * A single card without text keeps the legacy buildChoiceSubmitMessage text + choiceSubmitMessageId.
    */
+  private batchRequestKey(items: readonly ChoiceBatchCardInput[], inputText: string | undefined): string {
+    return JSON.stringify({
+      v: 2,
+      items: items.map(item => ({
+        cardId: item.cardId,
+        actionId: item.actionId,
+        selectedIds: [...item.selectedIds],
+        note: typeof item.note === "string" ? item.note : null,
+      })),
+      text: inputText ?? null,
+    });
+  }
+
+  /**
+   * R174 r3 audit #7: transport already confirmed success but the promotion transaction failed to persist.
+   * Retry ONLY the durable promotion (never re-send). If it still fails the in-memory confirmed state stays.
+   */
+  private async retryConfirmedBatch(agentId: string, state: BatchRuntimeState, hooks?: ChoiceBatchStageHooks): Promise<ChoiceBatchOutcome> {
+    if (this.disposed) {
+      return {
+        ok: false, delivery: "failed", messageId: state.messageId, text: state.text,
+        views: state.cards.map((card, index) => this.submissionView(card, state.submissions[index]!, "pending")),
+        error: "多选卡片回传等待已取消",
+      };
+    }
+    const promoted = await this.promoteBatchSent(agentId, state.messageId, state.cards, state.submissions, hooks ?? state.hooks);
+    if (promoted.delivery === "sent") {
+      state.phase = "done";
+      if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+      this.batchPayloads.delete(state.messageId);
+      return { ok: true, delivery: "sent", messageId: state.messageId, text: state.text, views: promoted.views };
+    }
+    state.phase = "confirmed_pending_persist";
+    this.batchRuntimeByAgent.set(agentId, state);
+    return {
+      ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views: promoted.views,
+      error: promoted.error ?? "送达状态落盘重试失败",
+    };
+  }
+
+  /** R174 r3 audit #6: bounded wait timed out, but the underlying host send resolved late. Converge if still ours. */
+  private async reconcileBatchLateSuccess(agentId: string, state: BatchRuntimeState): Promise<void> {
+    if (this.disposed) return;
+    if (state.phase !== "sending" && state.phase !== "failed") return;
+    state.phase = "confirmed_pending_persist";
+    this.batchRuntimeByAgent.set(agentId, state);
+    await this.retryConfirmedBatch(agentId, state, state.hooks);
+  }
+
+  /**
+   * R174 r3 unified batch transaction state machine (audit #4/#5/#6/#7):
+   *  1) single agent-serialized transaction validates EVERY card against fresh input, computes a payload-bound
+   *     deterministic messageId (order + cardId/action/selectedIds/note + full text), overwrites any previous
+   *     send_failed/delivered-pending record with the latest submission and registers in-memory runtime + attempts;
+   *  2) outside the lock exactly one send(mergedText, messageId, queue) with onLateSuccess convergence;
+   *  3) success -> promote all cards sent + QA augment atomically; if that write fails the memory state remains
+   *     confirmed_pending_persist and a same-payload retry persists only (zero duplicate send);
+   *  4) certain failure -> cards send_failed with latest payload retained; late transport success still converges.
+   */
   async submitBatch(
     agentId: string,
     items: readonly ChoiceBatchCardInput[],
@@ -640,8 +728,17 @@ export class ChoiceService {
     if (!Array.isArray(items) || items.length === 0) throw new Error("批量提交至少需要一张已填卡片");
     if (new Set(items.map(i => i.cardId)).size !== items.length) throw new Error("批量提交存在重复卡片");
     const inputText = typeof text === "string" ? text : undefined;
+    const requestKey = this.batchRequestKey(items, inputText);
+    const confirmed = this.batchRuntimeByAgent.get(agentId);
+    if (confirmed?.phase === "confirmed_pending_persist") {
+      if (confirmed.requestKey === requestKey) return this.retryConfirmedBatch(agentId, confirmed, hooks ?? confirmed.hooks);
+      // A previous transport-confirmed batch still needs durable promotion; flush it before accepting newer edits.
+      const flushed = await this.retryConfirmedBatch(agentId, confirmed, confirmed.hooks);
+      if (flushed.delivery !== "sent") return flushed;
+    }
+    type DraftEntry = { original: StoredChoiceCard; actionId: string; effectiveSelected: string[]; cleanNote: string };
     type PendingBatch = {
-      kind: "pending"; messageId: string; text: string; cards: StoredChoiceCard[]; submissions: ChoiceSubmission[];
+      kind: "pending"; state: BatchRuntimeState;
       attempts: Array<{ key: string; attempt: DeliveryAttempt }>;
     };
     type PreparedBatch = { kind: "sent"; messageId: string; text: string; views: ChoiceCardView[] } | PendingBatch;
@@ -650,44 +747,27 @@ export class ChoiceService {
       if (!doc) throw new Error(`会话 ${agentId} 没有多选卡片`);
       if (doc.archivedAt !== null) throw new Error(`会话 ${agentId} 已归档，卡片不可提交`);
       const now = Date.now();
-      let existingFailedMessageId: string | undefined;
+      const activeRuntime = this.batchRuntimeByAgent.get(agentId);
+      if (activeRuntime?.phase === "sending") throw new Error("批量提交正在发送中，请稍候");
       let sentCount = 0;
       for (const item of items) {
         const existing = doc.cards[item.cardId];
-        if (existing?.submission) {
-          const delivery = choiceDeliveryOf(existing.submission);
-          if (delivery === "sent") sentCount += 1;
-          else if (delivery === "failed" && existingFailedMessageId === undefined) existingFailedMessageId = existing.submission.messageId;
-        }
+        if (existing?.submission && choiceDeliveryOf(existing.submission) === "sent") sentCount += 1;
       }
       if (sentCount > 0 && sentCount < items.length) throw new Error("批量中部分卡片已提交，无法合并重复发送");
       if (sentCount === items.length) {
-        // Whole batch already delivered: idempotent zero-write zero-send.
+        // Whole batch already durably delivered: idempotent zero-write zero-send.
         const views = items.map(item => deriveChoiceCardView(doc.cards[item.cardId]!, now, false));
         const messageId = doc.cards[items[0]!.cardId]!.submission!.messageId;
         const stored = this.batchPayloads.get(messageId);
         const textOut = stored ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
         return { kind: "sent", messageId, text: textOut, views };
       }
-      const messageId = existingFailedMessageId ?? choiceBatchSubmitMessageId(agentId, items.map(i => i.cardId), inputText);
-      const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
-      const recordedCards: StoredChoiceCard[] = [];
-      const submissions: ChoiceSubmission[] = [];
+      const drafts: DraftEntry[] = [];
       for (const item of items) {
         const original = doc.cards[item.cardId];
         if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
-        if (original.submission) {
-          const delivery = choiceDeliveryOf(original.submission);
-          if (delivery === "sent") throw new Error(`卡片 ${item.cardId} 已完成提交`);
-          if (delivery === "pending") throw new Error(`卡片 ${item.cardId} 正在发送中，请稍候`);
-          // Failed retry: preserve the user's original recorded answer, re-arm delivery pending with the same messageId.
-          const retrySubmission: ChoiceSubmission = { ...original.submission, delivery: "pending", sendFailed: false };
-          const retryCard: StoredChoiceCard = { ...original, submission: retrySubmission };
-          cards[item.cardId] = retryCard;
-          recordedCards.push(retryCard);
-          submissions.push(retrySubmission);
-          continue;
-        }
+        if (original.submission && choiceDeliveryOf(original.submission) === "sent") throw new Error(`卡片 ${item.cardId} 已完成提交`);
         if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
         if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
         const action = original.actions.find(a => a.id === item.actionId);
@@ -708,17 +788,43 @@ export class ChoiceService {
           throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
         }
         const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
+        drafts.push({ original, actionId: item.actionId, effectiveSelected, cleanNote });
+      }
+      const normalizedEntries = drafts.map(draft => ({
+        cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected, ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
+      }));
+      const hasText = typeof inputText === "string" && inputText.trim().length > 0;
+      let messageId: string;
+      const priorOnly = items.length === 1 ? doc.cards[items[0]!.cardId]?.submission : undefined;
+      if (items.length === 1 && !hasText && priorOnly && choiceDeliveryOf(priorOnly) !== "sent") {
+        const draft = drafts[0]!;
+        const priorNote = typeof priorOnly.note === "string" ? priorOnly.note.trim() : "";
+        const sameAsPrior = priorOnly.action === draft.actionId
+          && priorOnly.selectedIds.length === draft.effectiveSelected.length
+          && priorOnly.selectedIds.every((id, index) => id === draft.effectiveSelected[index])
+          && priorNote === draft.cleanNote;
+        messageId = sameAsPrior
+          ? priorOnly.messageId
+          : choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, { forcePayloadKey: true });
+      } else {
+        messageId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
+      }
+      const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
+      const recordedCards: StoredChoiceCard[] = [];
+      const submissions: ChoiceSubmission[] = [];
+      for (const draft of drafts) {
         const submission: ChoiceSubmission = {
-          action: item.actionId,
-          selectedIds: effectiveSelected,
-          ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
+          action: draft.actionId,
+          selectedIds: [...draft.effectiveSelected],
+          ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
           messageId,
           submittedAt: now,
           delivery: "pending",
           sendFailed: false,
         };
-        const recordedCard: StoredChoiceCard = { ...original, submission };
-        cards[item.cardId] = recordedCard;
+        // Latest edit always overwrites any previous send_failed or orphan delivery:pending record.
+        const recordedCard: StoredChoiceCard = { ...draft.original, submission };
+        cards[recordedCard.cardId] = recordedCard;
         recordedCards.push(recordedCard);
         submissions.push(submission);
       }
@@ -731,8 +837,6 @@ export class ChoiceService {
       this.batchPayloads.set(messageId, mergedText);
       const extra = await hooks?.augmentStageOne?.(recordedDoc, recordedCards, submissions, now);
       await this.store.writeDocLocked(agentId, recordedDoc, extra);
-      // Register one in-flight attempt per recorded card so concurrent startup/on-demand recovery joins this
-      // batch attempt instead of re-sending an individual card message while the merged send is in flight.
       const attempts: Array<{ key: string; attempt: DeliveryAttempt }> = [];
       for (const recordedCard of recordedCards) {
         const key = this.attemptKey(agentId, recordedCard.cardId);
@@ -741,52 +845,73 @@ export class ChoiceService {
         this.inFlight.set(key, attempt);
         attempts.push({ key, attempt });
       }
-      return { kind: "pending", messageId, text: mergedText, cards: recordedCards, submissions, attempts };
+      const state: BatchRuntimeState = {
+        agentId, attemptId: `batch-${++this.batchAttemptSeq}-${now}`, messageId, requestKey, text: mergedText,
+        cards: recordedCards, submissions, hooks, phase: "sending",
+      };
+      this.batchRuntimeByAgent.set(agentId, state);
+      return { kind: "pending", state, attempts };
     });
     if (prepared.kind === "sent") {
       return { ok: true, delivery: "sent", messageId: prepared.messageId, text: prepared.text, views: prepared.views, idempotent: true };
     }
-    // R174 r2: do NOT broadcast a pending "sending" choice state before the single merged send settles.
-    // QA reconcile intentionally treats a persisted pending submission as user consumption; broadcasting here
-    // would advance QA/readUpToSeq before delivery is known. Final sent/failed transitions below notify once.
-    let finalViews: ChoiceCardView[] = prepared.cards.map((card, index) => this.submissionView(card, prepared.submissions[index]!, "pending"));
+    const { state, attempts } = prepared;
+    let finalViews: ChoiceCardView[] = state.cards.map((card, index) => this.submissionView(card, state.submissions[index]!, "pending"));
+    const onLateSuccess = () => {
+      void this.reconcileBatchLateSuccess(agentId, state).catch(() => {});
+    };
     try {
       let sendError: unknown = undefined;
       try {
-        await this.sendOutsideLock(agentId, prepared.text, prepared.messageId);
+        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess);
       } catch (error) {
         sendError = error;
       }
       if (sendError !== undefined) {
         let treatAsDelivered = false;
         if (isUncertainHostSendError(sendError)) {
-          const probe = await this.probeHostDelivery(agentId, prepared.messageId).catch(() => ({ status: "unknown" as const, reason: "probe_failed" as const, error: sendError }));
+          const probe = await this.probeHostDelivery(agentId, state.messageId).catch(() => ({ status: "unknown" as const, reason: "probe_failed" as const, error: sendError }));
           if (probe.status === "delivered" || probe.status === "queued") treatAsDelivered = true;
         }
         if (!treatAsDelivered) {
           if (!this.disposed) this.warnSendFailure(agentId, items[0]!.cardId, sendError);
-          const failed = await this.markBatchFailed(agentId, prepared.messageId, prepared.cards, prepared.submissions);
+          const failed = await this.markBatchFailed(agentId, state.messageId, state.cards, state.submissions);
           finalViews = failed.views;
+          if (state.phase === "sending") {
+            state.phase = "failed";
+            if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+          }
           return {
-            ok: false, delivery: "failed", messageId: prepared.messageId, text: prepared.text, views: failed.views,
+            ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views: failed.views,
             error: sendError instanceof Error ? sendError.message : String(sendError),
           };
         }
       }
       if (this.disposed) {
-        const views = prepared.cards.map((card, index) => this.submissionView(card, prepared.submissions[index]!, "pending"));
+        const views = state.cards.map((card, index) => this.submissionView(card, state.submissions[index]!, "pending"));
         finalViews = views;
-        return { ok: false, delivery: "failed", messageId: prepared.messageId, text: prepared.text, views, error: "多选卡片回传等待已取消" };
+        if (state.phase === "sending") {
+          state.phase = "failed";
+          if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+        }
+        return { ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views, error: "多选卡片回传等待已取消" };
       }
-      const promoted = await this.promoteBatchSent(agentId, prepared.messageId, prepared.cards, prepared.submissions, hooks);
+      // Transport already confirmed success: from this point failures are persist-only, never resend candidates.
+      state.phase = "confirmed_pending_persist";
+      if (!this.batchRuntimeByAgent.has(agentId) || this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.set(agentId, state);
+      const promoted = await this.promoteBatchSent(agentId, state.messageId, state.cards, state.submissions, hooks ?? state.hooks);
       finalViews = promoted.views;
       if (promoted.delivery === "sent") {
-        this.batchPayloads.delete(prepared.messageId);
-        return { ok: true, delivery: "sent", messageId: prepared.messageId, text: prepared.text, views: promoted.views };
+        state.phase = "done";
+        if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+        this.batchPayloads.delete(state.messageId);
+        return { ok: true, delivery: "sent", messageId: state.messageId, text: state.text, views: promoted.views };
       }
-      return { ok: false, delivery: "failed", messageId: prepared.messageId, text: prepared.text, views: promoted.views, error: promoted.error };
+      state.phase = "confirmed_pending_persist";
+      this.batchRuntimeByAgent.set(agentId, state);
+      return { ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views: promoted.views, error: promoted.error ?? "送达状态落盘失败，已保留待重试保存" };
     } finally {
-      for (const { key, attempt } of prepared.attempts) {
+      for (const { key, attempt } of attempts) {
         const cardId = key.slice(key.indexOf("\u0000") + 1);
         const view = finalViews.find(v => v.cardId === cardId);
         if (view) this.finishAttempt(key, attempt, view);
@@ -1020,6 +1145,19 @@ export class ChoiceService {
     if (existing) return existing.promise;
     const pendingView = this.submissionView(card, submission, "pending");
     if (this.disposed) return Promise.resolve(pendingView);
+    // R174 r3 audit #7: transport already confirmed this batch; recovery may ONLY retry durable promotion, never resend.
+    const confirmed = this.batchRuntimeByAgent.get(agentId);
+    if (confirmed?.phase === "confirmed_pending_persist" && confirmed.messageId === expectedMessageId) {
+      const attempt = this.createAttempt();
+      this.inFlight.set(key, attempt);
+      void this.retryConfirmedBatch(agentId, confirmed, confirmed.hooks)
+        .then(outcome => {
+          const view = outcome.views.find(v => v.cardId === cardId) ?? pendingView;
+          this.finishAttempt(key, attempt, view);
+        })
+        .catch(() => { this.finishAttempt(key, attempt, pendingView); });
+      return attempt.promise;
+    }
     const attempt = this.createAttempt();
     this.inFlight.set(key, attempt);
     void this.runRecoveryAttempt(key, attempt, agentId, cardId, expectedMessageId, card, submission).catch(() => {});
@@ -1041,6 +1179,12 @@ export class ChoiceService {
       return;
     }
     if (!doc || doc.archivedAt !== null) return;
+    // R174 r3 audit #7: transport-confirmed but persistence-failed batch: recover by persisting only, never resending.
+    const confirmed = this.batchRuntimeByAgent.get(agentId);
+    if (confirmed?.phase === "confirmed_pending_persist") {
+      await this.retryConfirmedBatch(agentId, confirmed, confirmed.hooks);
+      return;
+    }
     for (const card of Object.values(doc.cards)) {
       if (this.disposed) break;
       if (!card.submission || choiceDeliveryOf(card.submission) !== "pending") continue;
@@ -1147,6 +1291,7 @@ export class ChoiceService {
     await Promise.allSettled(attempts.map(attempt => attempt.promise));
     this.inFlight.clear();
     this.batchPayloads.clear();
+    this.batchRuntimeByAgent.clear();
     this.sendFailureWarned.clear();
     this.recoveryWarned.clear();
     this.scanInFlight = null;
