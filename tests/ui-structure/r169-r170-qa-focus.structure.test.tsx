@@ -160,6 +160,9 @@ test("R169 pending topic: bottom toolbar keeps regular follow-up input+send, inl
   // Card error is rendered inline inside the card area, never in the bottom toolbar.
   const primaryNow = () => byTestID(r.root, "qa-focus-primary").find((n: any) => typeof n.props.onPress === "function")!;
   await act(async () => { await primaryNow().props.onPress(); await flush(); });
+  // R169 r3 S-03：preservePending 成功回执 topicRevision=4 而 metadata 仍停在 revision=3，
+  // 紧接提交必须以回执最新 revision 作为 expectedRevision，不得用迟到旧快照触发 STALE_REVISION。
+  expect(submitCalls[0].expectedRevision).toBe(4);
   const errorNode = byTestID(r.root, "qa-focus-card-error")[0]!;
   expect(errorNode).toBeTruthy();
   expect(textOf(errorNode)).toMatch(/提交失败/);
@@ -297,6 +300,7 @@ test("R170 annotations: message button creates a shared draft through one Editor
     expect(send.props.disabled).not.toBe(true);
     await act(async () => { await send.props.onPress(); await flush(16); });
   };
+  const callsBeforeSend = ctx.calls.length;
   await sendWithDrafts();
   expect(ctx.followCalls).toHaveLength(1);
   expect(ctx.followCalls[0]).toMatchObject({ agentId: "a1", action: "follow_up", topicId: "qa-2", text: formatSubmission("", draftsBefore as any, batchBefore) });
@@ -305,7 +309,10 @@ test("R170 annotations: message button creates a shared draft through one Editor
   expect(session.store.drafts(ctx.scope)).toHaveLength(0);
   expect(byTestID(r.root, "qa-focus-annotation-bar")).toHaveLength(0);
   expect(r.root.findAll((n: any) => n.type === "ComposerPill")).toHaveLength(0);
-  expect(ctx.calls.some((c) => c.op === "clear")).toBe(true);
+  // r3 F-242-R2-01: success cleanup is per-sent-note conditional remove; the scope-wide clear path is gone.
+  expect(ctx.calls.some((c) => c.op === "clear")).toBe(false);
+  const removals = ctx.calls.slice(callsBeforeSend).filter((c) => c.op === "remove");
+  expect(removals.map((c: any) => [c.id, c.revision])).toEqual(draftsBefore.map(n => [n.id, n.revision]));
   // Text + annotations together: body requirement and annotation block travel in one formatted payload.
   await act(async () => { await session.add({ ...anchor, quote: "消息三" }, "第三问"); await flush(12); });
   const draftsSecond = session.store.drafts(ctx.scope);
@@ -453,5 +460,28 @@ test("R170-r2 SWV085-R170-02 预打开主入口草稿后再挂载 QA：全程唯
   expect(modalCount(r)).toBe(1);
   expect(ctx.editor.getEditing()).toMatchObject({ token: expect.any(Number), anchor: annotationAnchor, note: expect.objectContaining({ id: note.id }) });
   expect(r.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题")[0]!.props.defaultValue).toBe("主入口预打开的批注问题");
+  await unmountStructure(r);
+});
+
+test("R169-r3 S-01：话题不存在 early return 时不抢占 EditorModal 宿主，底层主入口预打开仍恰 1 份 Modal", async () => {
+  const ctx = r170Setup();
+  const r = await renderStructure(pillElement(ctx));
+  await act(async () => { await flush(12); });
+  await act(async () => { ctx.editor.openEditor(ctx.scope, annotationAnchor, undefined); await flush(); });
+  expect(ctx.editor.getActiveHost()).toBe("default");
+  expect(modalCount(r)).toBe(1);
+  const missingQa = h(QaFocusScreen, {
+    agentId: "a1", topicId: "qa-404", params: { agentId: "a1", topicId: "qa-404" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(), runtime: ctx.runtime,
+  } as any);
+  await act(async () => { r.update(h(Fragment, null, pillElement(ctx), missingQa)); await flush(16); });
+  // 缺失话题只渲染不可用提示，不挂载 QA EditorModal，因此也不得激活 "qa-focus" 宿主。
+  expect(ctx.editor.getActiveHost()).toBe("default");
+  expect(modalCount(r)).toBe(1);
+  expect(textOf(r.toJSON())).toContain("该问答事项不存在或暂不可用");
+  expect(r.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题").length).toBeGreaterThanOrEqual(1);
+  await act(async () => { r.update(pillElement(ctx)); await flush(12); });
+  expect(ctx.editor.getActiveHost()).toBe("default");
+  expect(modalCount(r)).toBe(1);
   await unmountStructure(r);
 });

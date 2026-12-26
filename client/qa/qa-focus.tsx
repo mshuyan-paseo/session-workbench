@@ -40,6 +40,7 @@ import type { PluginRuntime } from "../annotations/runtime.ts";
 import type { AnnotationSession } from "../annotations/sessions.ts";
 import { EditorModal } from "../annotations/editor-modal.tsx";
 import { attachSelectionMenu, type SelectionMenuHandle } from "../annotations/native-selection-menu.ts";
+import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
 
 let RNImage: any;
 try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
@@ -458,6 +459,9 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     annotationSession ? () => annotationSession.revision : NO_ANNOTATION_SNAPSHOT,
     annotationSession ? () => annotationSession.revision : NO_ANNOTATION_SNAPSHOT,
   );
+  // r3 S-02: per-item stale/concurrent cleanup outcomes are retained for diagnostics; they never
+  // turn an accepted follow-up into a failed send.
+  const annotationCleanupSkipsRef = useRef<SkippedAnnotationCleanup[]>([]);
   const webPaneRef = useRef<any>(null);
   useEffect(() => {
     if (!annotationSession) return undefined;
@@ -465,15 +469,6 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     void annotationSession.load().catch(() => { /* surfaced through session.error */ });
     return release;
   }, [annotationSession]);
-  // R170: claim the single visible modal host while the full-screen route is mounted.
-  useEffect(() => {
-    if (!runtime || !annotationSession) return undefined;
-    const releaseHost = runtime.editor.activateHost(QA_ANNOTATION_OWNER);
-    return () => {
-      releaseHost();
-      if (runtime.editor.getEditing()?.owner === QA_ANNOTATION_OWNER) runtime.editor.closeEditor();
-    };
-  }, [runtime, annotationSession]);
   const openAnnotationEditor = useCallback((anchor: Anchor, note?: Annotation) => {
     if (!runtime || !annotationScope) return;
     runtime.editor.openEditor(annotationScope, anchor, note, QA_ANNOTATION_OWNER);
@@ -565,6 +560,18 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     }
     return [];
   }, [legacyCard, legacyAnswer]);
+  const hasFocusContent = Boolean(topic) || (legacyChoiceId !== null && legacyCard !== null) || (legacyAnswerId !== null && legacyAnswer !== null);
+  // R170 + r3 S-01: claim the single visible modal host ONLY when this screen really renders focus
+  // content (and therefore its EditorModal). The missing/unavailable-topic early return below must
+  // leave the default host active so an underlying main-entry/pre-opened annotation modal stays visible.
+  useEffect(() => {
+    if (!hasFocusContent || !runtime || !annotationSession || !annotationScope) return undefined;
+    const releaseHost = runtime.editor.activateHost(QA_ANNOTATION_OWNER);
+    return () => {
+      releaseHost();
+      if (runtime.editor.getEditing()?.owner === QA_ANNOTATION_OWNER) runtime.editor.closeEditor();
+    };
+  }, [hasFocusContent, runtime, annotationSession, annotationScope]);
 
   useEffect(() => {
     setTickNow(Date.now());
@@ -675,6 +682,9 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
   const followDraftRef = useRef<{ topicId: string; text: string; annotationSignature: string; id: string } | null>(null);
   const [busy, setBusy] = useState<"read" | "follow" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // r3 S-03: accepted RPC receipts may be ahead of delayed metadata. Keyed monotonic revisions bridge
+  // that gap so an immediate submit uses the latest topic.revision instead of a stale snapshot.
+  const [localTopicRevisions, setLocalTopicRevisions] = useState<Record<string, number>>({});
   const [preview, setPreview] = useState<PreviewImage | null>(null);
   const focusControllerRef = useRef<QaFocusCardController | null>(null);
   const [cardUi, setCardUi] = useState<QaFocusCardState>(INITIAL_CARD_UI);
@@ -801,6 +811,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     setError(null);
     setPreview(null);
     setCardUi(INITIAL_CARD_UI);
+    setLocalTopicRevisions({});
   }, [followTopicKey, cancelPendingInputScroll]);
 
   const leave = useCallback(() => {
@@ -859,7 +870,12 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     return Math.max(receiptRev, Number.isFinite(fallbackRev) && fallbackRev >= 0 ? fallbackRev : 0, snapshotRev);
   }, []);
 
-  const topicRevision = topic?.revision ?? 0;
+  const rememberTopicRevision = useCallback((actionTopicId: string, revision: unknown) => {
+    if (typeof revision !== "number" || !Number.isFinite(revision) || revision < 0) return;
+    setLocalTopicRevisions(previous => (previous[actionTopicId] ?? 0) >= revision ? previous : { ...previous, [actionTopicId]: revision });
+  }, []);
+
+  const topicRevision = topic ? Math.max(topic.revision, localTopicRevisions[topic.topicId] ?? 0) : 0;
   const markRead = useCallback(async () => {
     const actionTopicId = currentTopicId;
     if (legacyAnswerId !== null) {
@@ -887,13 +903,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
         return;
       }
+      rememberTopicRevision(actionTopicId, res.topicRevision);
       applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), resolveCompletedRevision(res, topicRevision, actionTopicId));
     } catch (e) {
       if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [currentTopicId, legacyAnswerId, legacyAnswer, busy, resolvedAgentId, topic, topicRevision, applyActionSuccess, resolveCompletedRevision]);
+  }, [currentTopicId, legacyAnswerId, legacyAnswer, busy, resolvedAgentId, topic, topicRevision, applyActionSuccess, resolveCompletedRevision, rememberTopicRevision]);
 
   const followUp = useCallback(async () => {
     if (!topic || busy === "follow") return;
@@ -938,24 +955,13 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "追问失败"));
         return;
       }
-      // R170 + r2: the host accepted the formatted payload. Clear only drafts whose full sent snapshot
-      // (id + revision + question) is still unchanged. If every remaining draft matches, one atomic clear is safe;
-      // if any concurrent new draft or in-flight edit exists, remove only individually exact-matching sent notes.
+      // R170 + r3 F-242-R2-01/S-02: the host accepted the formatted payload. NEVER scope-clear from the
+      // possibly stale local mirror. Each frozen sent snapshot is conditionally removed by the host
+      // (expectedRevision = sent.revision); a stale/rejected note is recorded and skipped while the
+      // remaining unchanged sent drafts are still cleaned up.
       if (withAnnotations && annotationSession && annotationScope) {
-        try {
-          const matchesSentSnapshot = (note: Annotation) => sentDraftSnapshots.some(sent => sent.id === note.id && sent.revision === note.revision && sent.question === note.question);
-          const remaining = annotationSession.store.drafts(annotationScope);
-          if (remaining.length > 0 && remaining.every(matchesSentSnapshot)) {
-            await annotationSession.clear();
-          } else if (remaining.length > 0) {
-            for (const sent of sentDraftSnapshots) {
-              const current = annotationSession.store.drafts(annotationScope).find(note => note.id === sent.id && note.revision === sent.revision && note.question === sent.question);
-              if (current) await annotationSession.remove(current.id, current.revision);
-            }
-          }
-        } catch (cleanupError) {
-          if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(cleanupError));
-        }
+        const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
+        annotationCleanupSkipsRef.current = cleanup.skipped;
       }
       // 推送先到并已顺切时，旧话题的迟到回执不得清掉新话题正在编辑的草稿。
       if (flowRef.current.currentId === actionTopicId) {
@@ -963,13 +969,15 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
         setFollowText("");
       }
       // 正常回执的 nextTopicId 不再指向当前（已清 awaiting/unread）→ 活跃条目离队顺切；若服务端确认当前仍活跃（极晚到达的幂等回放遇新回复）则停留；历史回看只正常返回。
+      // r3 S-03: receipt topicRevision is authoritative for an immediate follow-up submit even if metadata lags.
+      rememberTopicRevision(actionTopicId, res.topicRevision);
       applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), resolveCompletedRevision(res, topicRevision, actionTopicId));
     } catch (e) {
       if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, annotationSession, annotationScope, annotationRevision, hasPending]);
+  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, rememberTopicRevision, annotationSession, annotationScope, annotationRevision, hasPending]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;
@@ -993,8 +1001,9 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     });
     if (!res || res.ok !== true) throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
     // 仅当回执 nextTopicId 仍指向当前话题（同话题还有待确认卡片）时停留；否则当前条目已离队，顺切或全零返回。
+    rememberTopicRevision(actionTopicId, res.topicRevision);
     applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), resolveCompletedRevision(res, topicRevision, actionTopicId));
-  }, [currentTopicId, legacyChoiceId, resolvedAgentId, topicRevision, applyActionSuccess, resolveCompletedRevision]);
+  }, [currentTopicId, legacyChoiceId, resolvedAgentId, topicRevision, applyActionSuccess, resolveCompletedRevision, rememberTopicRevision]);
 
   const deferOrSecondary = useCallback(() => {
     if (cardUi.busy) return;

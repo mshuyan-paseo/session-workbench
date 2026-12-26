@@ -77,7 +77,13 @@ export interface QaWebViewportMetrics {
 }
 
 function roundPx(value: number): number {
-  return Math.round(value * 1000) / 1000;
+  if (!Number.isFinite(value)) return 0;
+  const scaled = value * 1000;
+  // W-01: huge finite values such as 1e306 / Number.MAX_VALUE overflow the scaled product.
+  // They are already integral to far beyond sub-pixel precision, so keep the finite value as-is.
+  if (!Number.isFinite(scaled)) return value;
+  const rounded = Math.round(scaled) / 1000;
+  return Number.isFinite(rounded) ? rounded : value;
 }
 
 function zero(source: QaKeyboardSource): QaKeyboardResolution {
@@ -90,6 +96,20 @@ export function normalizeKeyboardHeight(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
   return roundPx(n);
+}
+
+/**
+ * r3 F-242-R2-02: the single authoritative native height bound. Every native return path,
+ * including malformed-frame previousHeight fallback and height-only frames, must pass through here.
+ * Finite positive screenHeight gives [0, screenHeight]; non-finite/zero/negative screenHeight has
+ * upper bound 0. All outputs are finite and never exceed the screen.
+ */
+export function clampKeyboardHeightToScreen(height: unknown, screenHeight: unknown): number {
+  const upper = typeof screenHeight === "number" && Number.isFinite(screenHeight) ? Math.max(0, screenHeight) : 0;
+  if (upper <= 0) return 0;
+  const normalized = normalizeKeyboardHeight(height);
+  if (normalized <= 0) return 0;
+  return roundPx(Math.min(normalized, upper));
 }
 
 /**
@@ -111,7 +131,10 @@ export function resolveWebKeyboardInset(input: QaWebKeyboardInput): QaKeyboardRe
   const innerHeight = Number.isFinite(input.windowInnerHeight) ? Math.max(0, input.windowInnerHeight) : 0;
   const viewportHeight = input.viewportHeight;
   if (typeof viewportHeight !== "number" || !Number.isFinite(viewportHeight)) return zero("none");
-  const offsetTop = typeof input.viewportOffsetTop === "number" && Number.isFinite(input.viewportOffsetTop) ? input.viewportOffsetTop : 0;
+  // W-02: a non-finite offsetTop poisons the whole visualViewport frame — never treat it as 0
+  // and keep calculating a large positive padding from height alone.
+  if (input.viewportOffsetTop !== undefined && (typeof input.viewportOffsetTop !== "number" || !Number.isFinite(input.viewportOffsetTop))) return zero("none");
+  const offsetTop = input.viewportOffsetTop ?? 0;
   const raw = computeVisualViewportObscured(innerHeight, viewportHeight, offsetTop);
   if (!(raw > QA_KEYBOARD_WEB_THRESHOLD_PX)) return zero("visualViewport");
   const containerHeight = typeof input.containerHeight === "number" && Number.isFinite(input.containerHeight) && input.containerHeight > 0 ? input.containerHeight : 0;
@@ -362,22 +385,20 @@ export function nextNativeKeyboardHeight(
   windowHeight?: number | null,
 ): number {
   void platform;
+  const clampHeight = (value: unknown) => clampKeyboardHeightToScreen(value, windowHeight);
+  const previousFallback = () => clampHeight(previousHeight);
   if (eventName === "keyboardWillHide" || eventName === "keyboardDidHide") return 0;
   const coordinates = (event as { endCoordinates?: { height?: unknown; screenY?: unknown } } | null | undefined)?.endCoordinates;
-  const hasFiniteScreenHeight = typeof windowHeight === "number" && Number.isFinite(windowHeight);
-  const winH = hasFiniteScreenHeight && windowHeight > 0 ? windowHeight : 0;
-  // An explicit finite screenHeight (even a degenerate 0/negative one) caps every returned height;
-  // omitting it keeps the legacy height-only fallback for old callers/tests.
-  const maxCoveredHeight = hasFiniteScreenHeight ? Math.max(0, windowHeight) : Number.POSITIVE_INFINITY;
+  const winH = typeof windowHeight === "number" && Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 0;
   const rawScreenY = coordinates?.screenY;
   const screenYAbsent = rawScreenY === undefined || rawScreenY === null || (typeof rawScreenY === "string" && rawScreenY.trim().length === 0);
   let screenY = Number.NaN;
   if (!screenYAbsent) {
-    if (typeof rawScreenY !== "number" && typeof rawScreenY !== "string") return normalizeKeyboardHeight(previousHeight);
+    if (typeof rawScreenY !== "number" && typeof rawScreenY !== "string") return previousFallback();
     screenY = Number(rawScreenY);
     // R169-r2 SWV085-R169-02: negative/non-finite screenY is a malformed frame. Reject the whole frame,
     // retaining only the previous valid height (or 0 when none/non-finite) — never derive a >screen cover.
-    if (!Number.isFinite(screenY) || screenY < 0) return normalizeKeyboardHeight(previousHeight);
+    if (!Number.isFinite(screenY) || screenY < 0) return previousFallback();
   }
   const raw = coordinates?.height;
   const hasRawHeight = raw !== undefined && raw !== null && (typeof raw === "number" || (typeof raw === "string" && raw.trim().length > 0));
@@ -385,7 +406,7 @@ export function nextNativeKeyboardHeight(
   let height = 0;
   if (hasRawHeight) {
     const n = Number(raw);
-    if (!Number.isFinite(n) || n < 0) return normalizeKeyboardHeight(previousHeight);
+    if (!Number.isFinite(n) || n < 0) return previousFallback();
     heightValid = true;
     height = normalizeKeyboardHeight(n);
     if (height <= 0) return 0;
@@ -393,14 +414,18 @@ export function nextNativeKeyboardHeight(
   if (winH > 0 && Number.isFinite(screenY)) {
     if (screenY >= winH - QA_KEYBOARD_SHRINK_TOLERANCE_PX) return 0;
     const covered = roundPx(Math.min(winH, Math.max(0, winH - screenY)));
-    if (!heightValid) return covered;
-    return roundPx(Math.max(0, Math.min(height, covered)));
+    if (!heightValid) return clampHeight(covered);
+    return clampHeight(Math.min(height, covered));
   }
-  if (heightValid) return roundPx(Math.min(height, maxCoveredHeight));
-  return normalizeKeyboardHeight(previousHeight);
+  if (heightValid) return clampHeight(height);
+  return previousFallback();
 }
 
-/** 安全读取 window.visualViewport；缺失/非数值畸形 fail-closed 为未弹键盘，负值/超界值统一钳制到 [0, innerHeight]。 */
+/**
+ * 安全读取 window.visualViewport；缺失/非数值畸形 fail-closed 为未弹键盘。
+ * r3 W-02: non-finite offsetTop (NaN/±Infinity) fails the WHOLE frame closed.
+ * Finite values (including negative/over-inner values) are clamped to [0, innerHeight].
+ */
 export function readWebViewport(win: unknown): QaWebViewportMetrics {
   const w = win as { innerHeight?: unknown; visualViewport?: { height?: unknown; offsetTop?: unknown } | null } | null | undefined;
   const vv = w?.visualViewport;
@@ -410,7 +435,10 @@ export function readWebViewport(win: unknown): QaWebViewportMetrics {
   const inner = typeof w.innerHeight === "number" && Number.isFinite(w.innerHeight) ? Math.max(0, w.innerHeight) : 0;
   const clampViewport = (value: number) => Math.min(inner, Math.max(0, value));
   const height = clampViewport(vv.height);
-  const rawOffset = typeof vv.offsetTop === "number" && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
-  const offset = clampViewport(rawOffset);
+  const rawOffset = vv.offsetTop;
+  if (rawOffset !== undefined && (typeof rawOffset !== "number" || !Number.isFinite(rawOffset))) {
+    return { present: false, innerHeight: 0, height: 0, offsetTop: 0 };
+  }
+  const offset = clampViewport(rawOffset ?? 0);
   return { present: true, innerHeight: inner, height, offsetTop: offset };
 }

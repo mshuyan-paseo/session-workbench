@@ -68,7 +68,7 @@ test("R169-r2 原生 covered 严格钳制到 [0, screenHeight]：超大 height-o
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { screenY: 0 } }, 0, 844), 844, "screenY at top covers at most full screen");
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, -844), 0, "degenerate negative screenHeight caps covered height at max(0, screenHeight)=0");
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, 0), 0, "degenerate zero screenHeight caps covered height at 0");
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, undefined), 400, "omitted screen height keeps legacy height-only behavior");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, undefined), 0, "r3: omitted/non-finite screenHeight has authoritative upper bound 0");
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 120 } }, 0, 844), 120, "normal smaller height remains unchanged");
 });
 

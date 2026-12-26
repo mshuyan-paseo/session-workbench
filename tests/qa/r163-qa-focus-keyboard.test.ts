@@ -124,15 +124,16 @@ test("R163/R169 平台分发与原生事件契约: iOS/Android 均订阅 show/ch
   assert.deepEqual([...qaKeyboardEventNames("web")], []);
   assert.deepEqual([...qaKeyboardEventNames(null)], []);
 
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 300 } }, 0), 300);
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 336 } }, 300), 336);
+  // r3: positive height results require a finite positive screenHeight authority (844 here).
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 300 } }, 0, 844), 300);
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 336 } }, 300, 844), 336);
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillHide", {}, 336), 0);
-  assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: 280 } }, 0), 280);
+  assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: 280 } }, 0, 844), 280);
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidHide", { endCoordinates: {} }, 280), 0);
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 0 } }, 300), 0, "change-frame 高度 0 视为收起");
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: -1 } }, 120), 120, "非法高度保持上一次有效值");
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", null, 120), 120);
-  assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: "320" } }, 0), 320, "数字字符串容错归一");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 0 } }, 300, 844), 0, "change-frame 高度 0 视为收起");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: -1 } }, 120, 844), 120, "非法高度保持上一次有效值（仍受屏幕上限约束）");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", null, 120, 844), 120);
+  assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: "320" } }, 0, 844), 320, "数字字符串容错归一");
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { screenY: 544 } }, 0, 844), 300, "R169：仅有 screenY 时按屏幕高度得出有效遮挡");
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidChangeFrame", { endCoordinates: { screenY: 850 } }, 300, 844), 0, "R169：离屏 frame 即使无 height 也归零");
 
@@ -165,5 +166,6 @@ test("R163 Web visualViewport 读取容错: 缺失/畸形不崩溃并 fail-close
   assert.deepEqual(readWebViewport({ innerHeight: 844 }), { present: false, innerHeight: 0, height: 0, offsetTop: 0 });
   assert.deepEqual(readWebViewport({ innerHeight: 844, visualViewport: { height: "x" } }), { present: false, innerHeight: 0, height: 0, offsetTop: 0 });
   assert.deepEqual(readWebViewport({ innerHeight: 844, visualViewport: { height: 544, offsetTop: 7 } }), { present: true, innerHeight: 844, height: 544, offsetTop: 7 });
-  assert.deepEqual(readWebViewport({ innerHeight: 844, visualViewport: { height: 544, offsetTop: Number.NaN } }), { present: true, innerHeight: 844, height: 544, offsetTop: 0 });
+  // r3 W-02: a non-finite offsetTop poisons the whole frame -> fail-closed to the absent zero value.
+  assert.deepEqual(readWebViewport({ innerHeight: 844, visualViewport: { height: 544, offsetTop: Number.NaN } }), { present: false, innerHeight: 0, height: 0, offsetTop: 0 });
 });
