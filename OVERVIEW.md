@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.7.5（2026-12-26）
 
 - **R134 / 派单 242-SW-r134：242 轮深审五项一轮根治（`feat/r134-242-audit-fixes`，基线 `origin/main = origin/dev = v0.7.4 = 27d48698e9b05620055e3c29ec0444533b982926`，版本保持 `0.7.4`；仅推功能分支，不发版/不安装/不重载线上插件/不重启 Paseo；受保护文件零 diff）**：
   - **SW-S1 超时不得提前释放并发槽位（`server/ask-without-card-guard.ts`）**：`evaluate()` 的调用方仍由 `race(work, timeoutMs)` 短超时快速返回 null，但全局槽位归属真实不可取消的 `collect()`：`active += 1` 后把释放绑定到 `work.then(release, release)`，仅底层最终落定时减 1；超时/取消/dispose 只结束等待外壳不归还槽位，迟到 resolve/reject 被同一回收链吸收，真实在途请求严格不超过 `maxConcurrent`（默认 4）。旧 evaluator dispose 断言按新不变量更新为底层挂起期间占槽、迟到落定归零。
