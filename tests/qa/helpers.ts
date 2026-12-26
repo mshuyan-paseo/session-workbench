@@ -76,6 +76,24 @@ export function toolEntry(
   return { turnId, seqStart: seq, seqEnd: seq, provider: "test", timestamp: new Date().toISOString(), item };
 }
 
+/** R162：timeline 中成功完成的 mark_qa_topic 工具调用（DSH name 形态）。 */
+export function markToolEntry(
+  turnId: string,
+  seq: number,
+  input: Record<string, unknown>,
+  opts: { callId?: string; status?: string; error?: unknown } = {},
+): TimelineEntryLike {
+  const callId = opts.callId ?? `call-mark-${turnId}-${seq}`;
+  return rawEntry(turnId, seq, {
+    type: "tool_call",
+    callId,
+    status: opts.status ?? "completed",
+    error: opts.error === undefined ? null : opts.error,
+    name: "mcp__paseo__mark_qa_topic",
+    detail: { type: "unknown", input, output: null },
+  });
+}
+
 export function rawEntry(turnId: string, seq: number, item: Record<string, unknown>): TimelineEntryLike {
   return { turnId, seqStart: seq, seqEnd: seq, provider: "test", timestamp: new Date().toISOString(), item };
 }
@@ -309,7 +327,10 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     background: false, purpose: "interactive", labels: {}, agentId: "a1", workspaceId: "w1", provider: "test", cwd: process.cwd(), title: null, reason: "create", metadata: {}, appendSystemPrompt: [], tools: [], mcpServers: {}, env: {},
     capabilities: { tools: true, appendSystemPrompt: true, mcpServers: true, disabledTools: [] },
   };
-  const opened = await choices.openBefore({ request } as any) as { tools: Array<{ name: string; execute: HookFn }>; appendSystemPrompt?: string[] } | undefined;
+  const openedChoices = await choices.openBefore({ request } as any) as { tools: Array<{ name: string; execute: HookFn }>; appendSystemPrompt?: string[] } | undefined;
+  // R162：与生产统一入口一致，在确认卡片链之后追加问答标记工具/规范（仅交互式顶层根会话）。
+  const openedQa = await qa.openBefore({ request: (openedChoices ?? request) as any }) as { tools: Array<{ name: string; execute: HookFn }>; appendSystemPrompt?: string[] } | undefined;
+  const opened = openedQa ?? openedChoices;
   const tools = opened?.tools ?? [];
   const toolContext = (agentId: string) => ({ agent: { id: agentId }, paseo: paseo.api, notifications: {}, signal: new AbortController().signal }) as any;
   const callTool = async (name: string, agentId: string, input: unknown) => {
@@ -320,6 +341,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   };
   const requestChoices = (agentId: string, input: unknown) => callTool(CHOICES_TOOL, agentId, input);
   const resolveChoices = (agentId: string, input: unknown) => callTool(RESOLVE_CHOICES_TOOL, agentId, input);
+  const requestMark = (agentId: string, input: unknown) => callTool("mark_qa_topic", agentId, input);
   const callControl = (input: unknown) => qa.control(input as any, { paseo: paseo.api } as any) as Promise<any>;
   const callImage = (input: unknown) => qa.imageRead(input as any, { paseo: paseo.api } as any) as Promise<any>;
   const turnBefore = async (agentId: string, turnId: string | null) => {
@@ -337,7 +359,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   };
   return {
     paseo, tx, qa, choices, handlers, hooks, archiveRoot, opened, tools, request,
-    callTool, requestChoices, resolveChoices, callControl, callImage, turnBefore, turnAfter, archiveAfter,
+    callTool, requestChoices, resolveChoices, requestMark, callControl, callImage, turnBefore, turnAfter, archiveAfter,
     startTurn(agentId: string, turnId: string, status = "running") {
       const r = paseo.ensure(agentId);
       r.activeTurn = { turnId, startedAt: new Date().toISOString() };

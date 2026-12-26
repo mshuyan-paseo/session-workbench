@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, sleep } from "./helpers.ts";
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, sleep } from "./helpers.ts";
 import {
   CHOICES_METADATA_KEY,
 } from "../../shared/choices.ts";
@@ -17,10 +17,16 @@ import { renderArchivedTopic } from "../../server/qa/render.ts";
 
 async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string) {
   h.startTurn("a1", turnId);
+  // R162：普通主聊需显式 mark_qa_topic 才入栏（空标题标记走用户首句派生标题）。
+  const marked = await h.requestMark("a1", {});
+  assert.equal(marked.ok, true, JSON.stringify(marked));
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", [...prev, userEntry(turnId, base, userText), assistantEntry(turnId, base + 1, assistantText)]);
+  h.paseo.setTimeline("a1", [
+    ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
+    assistantEntry(turnId, base + 2, assistantText),
+  ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -30,8 +36,13 @@ test("R145-r2 D1 原子提交真相先于归档：setMetadata 失败不落 archi
   try {
     const archive = new QaArchive(h.archiveRoot);
     h.startTurn("a1", "t-old");
+    const oldMark = await h.requestMark("a1", {});
+    assert.equal(oldMark.ok, true, JSON.stringify(oldMark));
     h.endTurn("a1");
-    h.paseo.setTimeline("a1", [userEntry("t-old", 1, "失败回合的旧问题"), assistantEntry("t-old", 2, "失败回合的旧回答")]);
+    h.paseo.setTimeline("a1", [
+      userEntry("t-old", 1, "失败回合的旧问题"), markToolEntry("t-old", 2, {}, { callId: "call-mark-t-old" }),
+      assistantEntry("t-old", 3, "失败回合的旧回答"),
+    ]);
     h.paseo.failNextWrite("metadata write rejected for D1");
     await h.turnAfter("a1", "t-old");
     assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, "失败回合 metadata 未提交");

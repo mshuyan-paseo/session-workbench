@@ -1,11 +1,12 @@
 import { matchChoiceToolCall, type ChoiceCardInput } from "../../shared/choices.ts";
+import { QA_MARK_TOOL, qaMarkInputKey, qaMarkTopicInputSchema, type QaMarkTopicInput } from "../../shared/qa-contract.ts";
 
 /**
  * R145 原文抽取/降噪（纯函数，零宿主/文件副作用）。
  *
  * 白名单：只保留 user_message（经降噪后仍有真实内容/附件/真实选择回传）与 assistant_message 原文；
  * reasoning/todo/error/notification/compaction/provider_switch/plugin/tool_call 全部剔除出原文。
- * tool_call 仅在服务端用 completed && error==null 的 request_user_choices 叫调用做卡绑定。
+ * tool_call 仅在服务端用 completed && error==null 的 request_user_choices / mark_qa_topic 调用做卡绑定与问答入栏证据。
  */
 
 export interface UploadedImageLike {
@@ -44,12 +45,20 @@ export interface CompletedChoiceCall {
   order: number;
 }
 
+export interface CompletedQaMarkCall {
+  callId: string;
+  input: QaMarkTopicInput;
+  inputKey: string;
+  order: number;
+}
+
 export interface ExtractedTurn {
   turnId: string;
   user: ExtractedUserPart[];
   assistant: ExtractedAssistantPart[];
   hasRealUser: boolean;
   completedChoiceCalls: CompletedChoiceCall[];
+  completedQaMarks: CompletedQaMarkCall[];
 }
 
 export interface NoiseStripResult {
@@ -266,7 +275,26 @@ function entryTurnId(entry: any): string | null {
   return typeof entry?.turnId === "string" ? entry.turnId : null;
 }
 
-/** 从时间线 wire entries 抽取单个回合的真实原文与成功选择题调用（严格按 turnId/seq 去重排序）。 */
+/** 匹配器双形态（Antigravity mcp / DSH name）：只认 completed 且 error==null 的 mark_qa_topic，并入参可严格解析。 */
+export function matchQaMarkToolCall(item: unknown): { input: QaMarkTopicInput; inputKey: string } | undefined {
+  if (typeof item !== "object" || item === null) return undefined;
+  const record = item as Record<string, unknown>;
+  if (record.type !== "tool_call" || record.status !== "completed") return undefined;
+  if (record.error !== null && record.error !== undefined) return undefined;
+  const mcp = record.mcp as { server?: unknown; tool?: unknown } | undefined;
+  let hit = mcp?.server === "paseo" && mcp?.tool === QA_MARK_TOOL;
+  if (!hit && typeof record.name === "string") {
+    const name = record.name;
+    hit = [`mcp__paseo__${QA_MARK_TOOL}`, `mcp_paseo_${QA_MARK_TOOL}`, `paseo.${QA_MARK_TOOL}`].includes(name);
+  }
+  if (!hit) return undefined;
+  const detail = record.detail as { input?: unknown } | undefined;
+  const parsed = qaMarkTopicInputSchema.safeParse(detail?.input);
+  if (!parsed.success) return undefined;
+  return { input: parsed.data, inputKey: qaMarkInputKey(parsed.data) };
+}
+
+/** 从时间线 wire entries 抽取单个回合的真实原文与成功选择题/mark_qa_topic 调用（严格按 turnId/seq 去重排序）。 */
 export function extractTurnContext(entries: readonly unknown[], turnId: string): ExtractedTurn {
   const list: Array<{ seq: number; seqEnd: number; item: Record<string, unknown>; index: number }> = [];
   const seen = new Set<string>();
@@ -289,6 +317,7 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
   const user: ExtractedUserPart[] = [];
   const assistant: ExtractedAssistantPart[] = [];
   const completedChoiceCalls: CompletedChoiceCall[] = [];
+  const completedQaMarks: CompletedQaMarkCall[] = [];
 
   for (const { item } of list) {
     const type = item.type;
@@ -332,6 +361,13 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
       continue;
     }
     if (type === "tool_call") {
+      const mark = matchQaMarkToolCall(item);
+      if (mark) {
+        const callId = typeof item.callId === "string" ? item.callId : "";
+        if (callId.length === 0 || callId.length > 256 || /[\u0000-\u001f\u007f]/.test(callId)) continue;
+        completedQaMarks.push({ callId, input: mark.input, inputKey: mark.inputKey, order: completedQaMarks.length });
+        continue;
+      }
       const matched = matchChoiceToolCall(item);
       if (!matched) continue;
       const callId = typeof item.callId === "string" ? item.callId : "";
@@ -340,7 +376,7 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
     }
   }
   const hasRealUser = user.some(part => part.userAction !== undefined || (part.images?.length ?? 0) > 0 || (typeof part.text === "string" && part.text.trim().length > 0));
-  return { turnId, user, assistant, hasRealUser, completedChoiceCalls };
+  return { turnId, user, assistant, hasRealUser, completedChoiceCalls, completedQaMarks };
 }
 
 /** 按 inputKey + 完成顺序一一配对成功调用与草稿；每 call 唯一绑定一张卡，多余/不匹配草稿为孤儿。 */
@@ -358,6 +394,25 @@ export function pairDraftsWithCalls<T extends { cardId: string; inputKey: string
     usedDrafts.add(draft.cardId);
     usedCalls.add(call.callId);
     pairs.push({ draft, callId: call.callId });
+  }
+  return pairs;
+}
+
+/** R162：staged 标记与 timeline completed mark_qa_topic 按 inputKey + 完成顺序一一配对；多余/不匹配不算成功配对。 */
+export function pairMarksWithCalls<T extends { markId: string; inputKey: string }>(
+  marks: readonly T[],
+  calls: readonly { callId: string; inputKey: string }[],
+): Array<{ mark: T; callId: string }> {
+  const usedMarks = new Set<string>();
+  const usedCalls = new Set<string>();
+  const pairs: Array<{ mark: T; callId: string }> = [];
+  for (const call of calls) {
+    if (usedCalls.has(call.callId)) continue;
+    const mark = marks.find(m => !usedMarks.has(m.markId) && m.inputKey === call.inputKey);
+    if (!mark) continue;
+    usedMarks.add(mark.markId);
+    usedCalls.add(call.callId);
+    pairs.push({ mark, callId: call.callId });
   }
   return pairs;
 }

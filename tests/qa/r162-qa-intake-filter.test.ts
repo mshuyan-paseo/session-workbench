@@ -1,0 +1,457 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, rawEntry, sleep,
+} from "./helpers.ts";
+import { buildChoiceSubmitMessage } from "../../shared/choices.ts";
+import {
+  QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview,
+} from "../../shared/qa-contract.ts";
+import { deriveUnifiedQaInbox } from "../../client/qa/qa-model.ts";
+
+const MARK_TOOL = "mark_qa_topic";
+
+function markToolEntry(turnId: string, seq: number, input: Record<string, unknown>, callId = `call-mark-${turnId}`) {
+  return rawEntry(turnId, seq, {
+    type: "tool_call",
+    callId,
+    status: "completed",
+    error: null,
+    name: `mcp__paseo__${MARK_TOOL}`,
+    detail: { type: "unknown", input, output: null },
+  });
+}
+
+function appendTimeline(h: Awaited<ReturnType<typeof createQaHarness>>, agentId: string, entries: any[]) {
+  const prev = h.paseo.timelineEntries.get(agentId) ?? [];
+  const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0);
+  const shifted = entries.map((e, i) => ({ ...e, seqStart: base + i + 1, seqEnd: base + i + 1 }));
+  h.paseo.setTimeline(agentId, [...prev, ...shifted]);
+}
+
+function assertPillHidden(meta: Record<string, unknown>, agentId: string, now: number) {
+  const inbox = deriveUnifiedQaInbox(meta, agentId, parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], agentId), now);
+  assert.equal(inbox.active.length, 0, "问答胶囊必须隐藏（无橙待选、无蓝未读）");
+}
+
+test("R162-01 主聊传达信息/追加需求/操作指令：无卡无标记 → ignored，零 metadata 写入/零主题/胶囊隐藏", async () => {
+  const cases: Array<[string, string, string]> = [
+    ["纯传达信息", "我刚把发布窗口改到周四晚上，先同步给你这个信息，不需要你回答。", "收到，已记录。"],
+    ["追加需求", "追加一个需求：导出按钮旁边再加一个筛选入口，稍后一起排期。", "明白，已追加到需求池。"],
+    ["下达操作指令", "把 README 里的旧截图换成新版，然后跑一遍断链检查。", "收到，我现在去处理。"],
+  ];
+  for (const [name, userText, assistantText] of cases) {
+    const h = await createQaHarness({ retryDelaysMs: [5, 10] });
+    try {
+      const writesBefore = h.paseo.calls.setMetadata.length;
+      h.startTurn("a1", "t-ordinary");
+      h.endTurn("a1");
+      h.paseo.setTimeline("a1", [
+        userEntry("t-ordinary", 1, userText),
+        assistantEntry("t-ordinary", 2, assistantText),
+      ]);
+      await h.turnAfter("a1", "t-ordinary");
+      await sleep(20);
+      const meta = h.paseo.metadataOf("a1");
+      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${name}: 普通回合不得建 QA 主题`);
+      assert.equal(h.paseo.calls.setMetadata.length, writesBefore, `${name}: 普通主聊零 metadata 写入`);
+      assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", Date.now()), null);
+      assert.equal(meta[QA_STAGED_METADATA_KEY], undefined, `${name}: 不制造 staged 残留`);
+      assertPillHidden(meta, "a1", Date.now());
+      // 重复 hook 仍幂等零写：ignored 是终态判定，不会在稍后补提交成未读。
+      await h.turnAfter("a1", "t-ordinary");
+      await sleep(10);
+      assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, `${name}: 重复 hook 仍 Ignored`);
+      assert.equal(h.paseo.calls.setMetadata.length, writesBefore, `${name}: 重复 hook 零写`);
+    } finally {
+      await h.dispose();
+    }
+  }
+});
+
+test("R162-02 确认卡片提交后的纯回执：主控仅简短回复且无新卡无标记 → ignored，不重亮已清零未读", async () => {
+  let now = 2_700_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    h.startTurn("a1", "t-card");
+    const input = validCardInput({ title: "确认发布" });
+    const staged = await h.requestChoices("a1", input);
+    assert.equal(staged.ok, true, JSON.stringify(staged));
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      userEntry("t-card", 1, "今晚的发布可以开始吗？"),
+      toolEntry("t-card", 2, input, { callId: "call-card" }),
+      assistantEntry("t-card", 3, "请确认后我继续。"),
+    ]);
+    await h.turnAfter("a1", "t-card");
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa);
+    assert.equal(qa!.review.pendingCount, 1);
+    assert.equal(qa!.review.alertRevision, 1);
+    const submitted = await h.callControl({
+      agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1",
+      actionId: "send_selected", selectedIds: ["opt-a"],
+    });
+    assert.equal(submitted.ok, true, JSON.stringify(submitted));
+    await sleep(15);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.actionableCount, 0, "提交后待确认计数已清零");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    assert.equal(qa.topics["qa-1"]!.awaiting, null);
+    const beforeTurn = JSON.stringify(h.paseo.metadataOf("a1"));
+    const writesBefore = h.paseo.calls.setMetadata.length;
+
+    now += 1000;
+    const card = (h.paseo.metadataOf("a1")["session-workbench-choices"] as any).cards["c-1"];
+    const submitMsg = buildChoiceSubmitMessage(card, {
+      action: "send_selected", selectedIds: ["opt-a"], messageId: "session-workbench:choices:a1:c-1",
+      submittedAt: now, sendFailed: false, delivery: "sent",
+    });
+    h.startTurn("a1", "t-receipt");
+    h.endTurn("a1");
+    appendTimeline(h, "a1", [
+      userEntry("t-receipt", 50, submitMsg, {
+        messageId: "session-workbench:choices:a1:c-1", clientMessageId: "session-workbench:choices:a1:c-1",
+      }),
+      assistantEntry("t-receipt", 51, "已收到，继续推进。"),
+    ]);
+    await h.turnAfter("a1", "t-receipt");
+    await sleep(15);
+    const meta = h.paseo.metadataOf("a1");
+    assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "纯回执不得写 metadata");
+    assert.equal(JSON.stringify(meta), beforeTurn, "已读状态、主题代数、turnCount 全部保持原样");
+    qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 0, "不得把刚清橙的话题重新点亮为蓝未读");
+    assert.equal(qa.review.actionableCount, 0);
+    assert.equal(qa.review.alertRevision, 1, "未读代际不递增");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    assert.equal(qa.topics["qa-1"]!.turnCount, 1, "纯回执不追加轮次");
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-card"]);
+    assertPillHidden(meta, "a1", now);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("R162-03 主聊明确提问 + mark_qa_topic：零正文抄写，自定义短标题/归并 topicId 原子入栏且完整原文保留", async () => {
+  let now = 2_710_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    const userQuestion = "为什么发布流水线在 Node 24 下会卡住？\n请把原理、排查步骤和两个方案的取舍都讲清楚。";
+    const assistantAnswer = "## 原理\n\n第一段完整原文，保留 `code` 与 emoji 🚀。\n\n## 方案对比\n\n- 方案 A：先升级依赖\n- 方案 B：固定运行时\n\n末尾空白保留   ";
+    const markInput = { title: "  Node 24 发布卡顿排查  " };
+    const markTool = h.tools.find((tool: any) => tool.name === MARK_TOOL);
+    assert.ok(markTool, "交互式顶层根会话应附着 mark_qa_topic");
+    const toolDescription = String((markTool as any).description ?? "");
+    for (const token of ["明确提问", "解答", "原理", "信息", "方案对比", "未发确认卡", "传达信息", "追加需求", "下指令", "确认回执", "普通反馈", "不要调用", "绝不抄写回答正文", "子会话禁用"]) {
+      assert.ok(toolDescription.includes(token), `mark_qa_topic 工具描述缺「${token}」`);
+    }
+    const markPrompt = ((h.opened?.appendSystemPrompt ?? []) as string[]).join("\n");
+    assert.ok(markPrompt.includes("【问答入栏标记规范】"), "应注入精简问答入栏标记规范");
+    for (const token of ["mark_qa_topic({ title })", "明确提问", "解答/原理/信息/方案对比", "未发确认卡", "传达信息、追加需求、下指令、确认回执或普通反馈时不要调用", "不要抄写回答正文"]) {
+      assert.ok(markPrompt.includes(token), `问答入栏标记规范缺「${token}」`);
+    }
+    h.startTurn("a1", "t-question");
+    const marked = await h.callTool(MARK_TOOL, "a1", markInput);
+    assert.equal(marked.isError, false, JSON.stringify(marked));
+    assert.equal(marked.ok, true, JSON.stringify(marked));
+    assert.equal(marked.state, "staged", "工具只暂存标记，不提前点亮胶囊");
+    const stagedMetaDump = JSON.stringify(h.paseo.metadataOf("a1"));
+    assert.equal(stagedMetaDump.includes("第一段完整原文"), false, "暂存期绝不抄写 AI 回答正文");
+    assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, "回合未结束不写 QA 正式文档");
+    const staged = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+    assert.ok(staged, "标记必须落在既有 qa-staged 文档");
+    assert.equal(staged!.marks.length, 1);
+    assert.equal(staged!.drafts.length, 0);
+    assert.equal(staged!.marks[0]!.turnId, "t-question");
+    assert.equal("answer" in (staged!.marks[0] as any), false, "暂存结构零回答正文字段");
+
+    // 输入边界：schema 极简且严格；超 80 字/带回答正文字段/非法 topicId 一律 isError 零副作用。
+    const writesBeforeInvalid = h.paseo.calls.setMetadata.length;
+    for (const bad of [{ title: "字".repeat(81) }, { title: "x", answer: "不应接受的正文" }, { topicId: "qa-99" }]) {
+      const rejected = await h.callTool(MARK_TOOL, "a1", bad);
+      assert.equal(rejected.isError, true, `非法入参必须拒绝: ${JSON.stringify(bad)}`);
+      assert.equal(rejected.ok, false);
+    }
+    assert.equal(h.paseo.calls.setMetadata.length, writesBeforeInvalid, "非法入参零写盘");
+
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      userEntry("t-question", 1, userQuestion),
+      markToolEntry("t-question", 2, markInput),
+      assistantEntry("t-question", 3, assistantAnswer),
+    ]);
+    const writesBeforeCommit = h.paseo.calls.setMetadata.length;
+    await h.turnAfter("a1", "t-question");
+    const commitWrites = h.paseo.calls.setMetadata.slice(writesBeforeCommit);
+    assert.equal(commitWrites.length, 1, "mark_qa_topic 完稿必须一次原子 patch 提交");
+    assert.deepEqual(Object.keys(commitWrites[0]!.patch).sort(), [QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY].sort(), "仅原子写 QA 主题并清理 staged 标记，不触碰 choices");
+    let meta = h.paseo.metadataOf("a1");
+    let qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "成功完成且配对的 mark_qa_topic 必须原子入栏");
+    assert.equal(qa!.topics["qa-1"]!.title, "Node 24 发布卡顿排查", "自定义短标题归一空白后作为主题标题");
+    assert.equal(qa!.topics["qa-1"]!.unreadAssistant, true);
+    assert.equal(qa!.review.unreadCount, 1);
+    assert.deepEqual(qa!.topics["qa-1"]!.turnIds, ["t-question"]);
+    const archivedStaged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!;
+    assert.equal(archivedStaged.marks.length, 0, "提交后清理已配对暂存标记");
+    assert.equal(archivedStaged.drafts.length, 0);
+    let got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(got.ok, true, JSON.stringify(got));
+    assert.equal(got.rounds.length, 1);
+    const blocks = got.rounds[0].blocks;
+    assert.equal(blocks.find((b: any) => b.role === "user" && b.kind === "text")?.text, userQuestion, "用户原文逐字符完整入档");
+    assert.equal(blocks.find((b: any) => b.role === "assistant" && b.kind === "text")?.text, assistantAnswer, "AI 回答原文逐字符完整入档（非工具正文）");
+    assert.equal(JSON.stringify(got).includes(MARK_TOOL), false, "工具调用本身不混入呈现原文");
+
+    // 第二轮：显式 topicId 归并既有 qa-1，不新建主题、不改已有标题，原文完整追加。
+    now += 5000;
+    const secondQuestion = "那固定运行时之后，长期维护成本怎么估？";
+    const secondAnswer = "第二轮完整回答：按季度升级窗口和维护人日估算。";
+    const mergeInput = { topicId: "qa-1" };
+    h.startTurn("a1", "t-follow");
+    const mergedMark = await h.callTool(MARK_TOOL, "a1", mergeInput);
+    assert.equal(mergedMark.ok, true, JSON.stringify(mergedMark));
+    h.endTurn("a1");
+    appendTimeline(h, "a1", [
+      userEntry("t-follow", 20, secondQuestion),
+      markToolEntry("t-follow", 21, mergeInput, "call-mark-follow"),
+      assistantEntry("t-follow", 22, secondAnswer),
+    ]);
+    await h.turnAfter("a1", "t-follow");
+    meta = h.paseo.metadataOf("a1");
+    qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "topicId 精确归并，不新建 qa-2");
+    assert.equal(qa.nextSeq, 1);
+    assert.equal(qa.topics["qa-1"]!.title, "Node 24 发布卡顿排查", "归并不覆盖既有标题");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 2);
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-question", "t-follow"]);
+    got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(got.rounds.length, 2);
+    assert.equal(got.rounds[1].blocks.find((b: any) => b.role === "assistant" && b.kind === "text")?.text, secondAnswer);
+    assert.equal(parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!.marks.length, 0);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("R162-04 专注页 session-workbench:qa: 追问：无需 mark_qa_topic，程序确定性自动续写原话题", async () => {
+  for (const variant of ["messageId", "clientMessageId"] as const) {
+    const h = await createQaHarness({ now: () => 2_720_000_000_000 });
+    try {
+      h.startTurn("a1", "t-seed");
+      const input = validCardInput({ title: "选择起点" });
+      const staged = await h.requestChoices("a1", input);
+      assert.equal(staged.ok, true, JSON.stringify(staged));
+      h.endTurn("a1");
+      h.paseo.setTimeline("a1", [
+        userEntry("t-seed", 1, "先选一个起点"),
+        toolEntry("t-seed", 2, input, { callId: "call-seed" }),
+        assistantEntry("t-seed", 3, "第一轮回答原文"),
+      ]);
+      await h.turnAfter("a1", "t-seed");
+      const receipt = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "请继续解释这个方案的风险。" });
+      assert.equal(receipt.ok, true, JSON.stringify(receipt));
+      assert.match(receipt.messageId, /^session-workbench:qa:follow:qa-1:/);
+      const followText = "请继续解释这个方案的风险。";
+      const extra = variant === "messageId"
+        ? { messageId: receipt.messageId }
+        : { messageId: "host-message-opaque", clientMessageId: receipt.messageId };
+      h.startTurn("a1", "t-focus-followup");
+      h.endTurn("a1");
+      appendTimeline(h, "a1", [
+        userEntry("t-focus-followup", 20, followText, extra),
+        assistantEntry("t-focus-followup", 21, "第二轮完整回答：专注页追问无需标记也会自动续写原话题。"),
+      ]);
+      await h.turnAfter("a1", "t-focus-followup");
+      const meta = h.paseo.metadataOf("a1");
+      const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+      assert.ok(qa, `${variant}: 专注页追问必须入栏`);
+      assert.deepEqual(Object.keys(qa!.topics), ["qa-1"], `${variant}: 不新建主题`);
+      assert.equal(qa!.topics["qa-1"]!.turnCount, 2);
+      assert.deepEqual(qa!.topics["qa-1"]!.turnIds, ["t-seed", "t-focus-followup"]);
+      assert.equal(qa!.topics["qa-1"]!.unreadAssistant, true);
+      assert.equal(meta[QA_STAGED_METADATA_KEY] === undefined || (parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!.marks ?? []).length === 0, true, "无需任何 mark 暂存");
+    } finally {
+      await h.dispose();
+    }
+  }
+});
+
+test("R162-05 成功发出 request_user_choices：无需 mark_qa_topic，程序确定性自动入栏为待确认", async () => {
+  const h = await createQaHarness({ now: () => 2_730_000_000_000 });
+  try {
+    const input = validCardInput({ title: "确认执行方案" });
+    h.startTurn("a1", "t-card-only");
+    const staged = await h.requestChoices("a1", input);
+    assert.equal(staged.ok, true, JSON.stringify(staged));
+    assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, "暂存期不提前亮");
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      userEntry("t-card-only", 1, "请帮我确认执行哪个方案"),
+      toolEntry("t-card-only", 2, input, { callId: "call-card-only" }),
+      assistantEntry("t-card-only", 3, "请确认后继续执行。"),
+    ]);
+    await h.turnAfter("a1", "t-card-only");
+    const meta = h.paseo.metadataOf("a1");
+    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "成功发卡无需 mark 自动入栏");
+    const topic = qa!.topics["qa-1"]!;
+    assert.equal(topic.title, "请帮我确认执行哪个方案");
+    assert.deepEqual(topic.awaiting?.cardIds, ["c-1"]);
+    assert.equal(topic.cardBindings[0]!.callId, "call-card-only");
+    assert.equal(topic.unreadAssistant, true);
+    assert.equal(qa!.review.pendingCount, 1);
+    assert.equal(qa!.review.unreadCount, 0);
+    assert.equal((parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!.marks ?? []).length, 0, "未调用 mark 也无标记残留");
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("R162-06 mark_qa_topic 子会话硬拦截：实时核验父会话/worker 信号，isError 零写盘零副作用", async () => {
+  for (const variant of ["parent-label", "parent-agent-id", "worker-role"] as const) {
+    const h = await createQaHarness();
+    try {
+      const child = h.paseo.ensure("child-r162");
+      if (variant === "parent-label") child.labels = { "paseo.parent-agent-id": "a1" };
+      if (variant === "parent-agent-id") child.parentAgentId = "a1";
+      if (variant === "worker-role") child.labels = { "dsh-orchestrator.role": "worker" };
+      const writesBefore = h.paseo.calls.setMetadata.length;
+      const result = await h.callTool(MARK_TOOL, "child-r162", { title: "子会话不应入栏" });
+      assert.equal(result.isError, true, `${variant}: 子会话调用必须 isError`);
+      assert.equal(result.ok, false);
+      assert.match(String(result.error), /子会话/, `${variant}: 明确提示子会话禁用`);
+      assert.equal(h.paseo.calls.setMetadata.length, writesBefore, `${variant}: 零 metadata 写盘`);
+      assert.equal(h.paseo.metadataOf("child-r162")[QA_TOPICS_METADATA_KEY], undefined);
+      assert.equal(h.paseo.metadataOf("child-r162")[QA_STAGED_METADATA_KEY], undefined, `${variant}: 子会话零暂存标记`);
+    } finally {
+      await h.dispose();
+    }
+  }
+});
+
+test("R162-07 mark_qa_topic 回合失败/中止/无正文：自动清理不亮假条目，不留假未读", async () => {
+  const variants: Array<{ name: string; outcome: any; withBody: boolean }> = [
+    { name: "failed", outcome: { kind: "failed", error: { message: "provider crashed" } }, withBody: true },
+    { name: "canceled", outcome: { kind: "canceled", reason: "user" }, withBody: true },
+    { name: "completed-no-body", outcome: { kind: "completed" }, withBody: false },
+  ];
+  for (const variant of variants) {
+    const h = await createQaHarness({ retryDelaysMs: [10, 20], now: () => 2_740_000_000_000 });
+    try {
+      const markInput = { title: "不应亮起的幽灵主题" };
+      h.startTurn("a1", `t-${variant.name}`);
+      const marked = await h.callTool(MARK_TOOL, "a1", markInput);
+      assert.equal(marked.ok, true, `${variant.name}: ${JSON.stringify(marked)}`);
+      assert.equal(parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1")!.marks.length, 1);
+      h.endTurn("a1");
+      const entries: any[] = [
+        userEntry(`t-${variant.name}`, 1, "请解释这个失败场景"),
+        markToolEntry(`t-${variant.name}`, 2, markInput),
+      ];
+      if (variant.withBody) entries.push(assistantEntry(`t-${variant.name}`, 3, "只输出了一部分就被中断的回答原文"));
+      h.paseo.setTimeline("a1", entries);
+      await h.turnAfter("a1", `t-${variant.name}`, variant.outcome);
+      await sleep(45);
+      const meta = h.paseo.metadataOf("a1");
+      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${variant.name}: 不得创建/点亮 QA 主题`);
+      assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", Date.now()), null);
+      const stagedAfter = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+      assert.equal(stagedAfter?.marks.length ?? 0, 0, `${variant.name}: 失败/中止/无正文的暂存标记必须清理`);
+      assertPillHidden(meta, "a1", Date.now());
+      // 给潜在退避定时器足够时间，确认不会在后台“补亮”假条目。
+      await sleep(60);
+      assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, `${variant.name}: 退避后仍零假条目`);
+    } finally {
+      await h.dispose();
+    }
+  }
+});
+
+test("R162-08 掉钩子恢复：turn.after 未执行/进程重建后，凭 staged 标记与 timeline completed tool_call 精确补提交一次", async () => {
+  const archiveRoot = mkdtempSync(join(tmpdir(), "sw-r162-recover-"));
+  const now = 2_750_000_000_000;
+  let first: Awaited<ReturnType<typeof createQaHarness>> | undefined;
+  let second: Awaited<ReturnType<typeof createQaHarness>> | undefined;
+  try {
+    first = await createQaHarness({ archiveRoot, now: () => now });
+    first.startTurn("a1", "t-dropped");
+    const markInput = { title: "掉钩子恢复主题" };
+    const marked = await first.callTool(MARK_TOOL, "a1", markInput);
+    assert.equal(marked.ok, true, JSON.stringify(marked));
+    first.endTurn("a1");
+    const originalQuestion = "为什么掉钩子以后这条问答还能恢复出来？";
+    const originalAnswer = "因为 turn.after 掉钩子时 staged 标记与 timeline completed 调用都还在，恢复扫描可据其精确补提交。";
+    first.paseo.setTimeline("a1", [
+      userEntry("t-dropped", 1, originalQuestion),
+      markToolEntry("t-dropped", 2, markInput, "call-recover"),
+      assistantEntry("t-dropped", 3, originalAnswer),
+    ]);
+    // 模拟进程死亡/掉钩子：不调用 turn.after，直接 dispose 旧实例。
+    const metaSnapshot = structuredClone(first.paseo.metadataOf("a1"));
+    const timeline = structuredClone(first.paseo.timelineEntries.get("a1"));
+    assert.equal(metaSnapshot[QA_TOPICS_METADATA_KEY], undefined, "掉钩子时尚未入栏");
+    assert.equal(parseQaStagedDocStrict(metaSnapshot[QA_STAGED_METADATA_KEY], "a1")!.marks.length, 1, "staged 标记待恢复");
+    await first.dispose();
+    first = undefined;
+
+    second = await createQaHarness({ archiveRoot, now: () => now });
+    second.paseo.ensure("a1").metadata = metaSnapshot;
+    second.paseo.setTimeline("a1", timeline!);
+    const writesBefore = second.paseo.calls.setMetadata.length;
+    await second.qa.recoverAll();
+    const meta = second.paseo.metadataOf("a1");
+    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "恢复扫描必须根据 staged 标记 + timeline completed 调用补提交");
+    assert.equal(qa!.topics["qa-1"]!.title, "掉钩子恢复主题");
+    assert.equal(qa!.review.unreadCount, 1);
+    assert.equal(qa!.review.alertRevision, 1, "只补提交一次");
+    assert.deepEqual(qa!.topics["qa-1"]!.turnIds, ["t-dropped"]);
+    assert.equal(parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!.marks.length, 0, "恢复后清理暂存标记");
+    assert.equal(second.paseo.calls.setMetadata.length, writesBefore + 1, "恢复一次原子 patch");
+    await second.qa.recoverAll();
+    assert.equal(second.paseo.calls.setMetadata.length, writesBefore + 1, "再次恢复幂等零额外写入");
+    const got = await second.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(got.ok, true, JSON.stringify(got));
+    assert.equal(got.rounds.length, 1);
+    assert.equal(got.rounds[0].blocks.find((b: any) => b.role === "user" && b.kind === "text")?.text, originalQuestion);
+    assert.equal(got.rounds[0].blocks.find((b: any) => b.role === "assistant" && b.kind === "text")?.text, originalAnswer);
+  } finally {
+    await first?.dispose().catch(() => {});
+    await second?.dispose().catch(() => {});
+    rmSync(archiveRoot, { recursive: true, force: true });
+  }
+});
+
+test("R162-08B timeline-only 恢复兜底：staged 标记缺失但 journal 待恢复且 timeline 有 completed mark_qa_topic → 从工具调用精确重建并原子提交", async () => {
+  const archiveRoot = mkdtempSync(join(tmpdir(), "sw-r162-timeline-only-"));
+  const now = 2_760_000_000_000;
+  const h = await createQaHarness({ archiveRoot, now: () => now });
+  try {
+    h.startTurn("a1", "t-journal");
+    await h.turnBefore("a1", "t-journal");
+    h.endTurn("a1");
+    const markInput = { title: "仅凭时间线恢复" };
+    h.paseo.setTimeline("a1", [
+      userEntry("t-journal", 1, "仅时间线留有 completed 工具调用时能否恢复？"),
+      markToolEntry("t-journal", 2, markInput, "call-timeline-only"),
+      assistantEntry("t-journal", 3, "可以：completed tool_call 的 input 就是权威语义标记。"),
+    ]);
+    assert.equal(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], undefined, "前提：staged 标记缺失");
+    await h.qa.recoverAll();
+    const meta = h.paseo.metadataOf("a1");
+    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "journal 待恢复 + timeline completed 调用必须能恢复");
+    assert.equal(qa!.topics["qa-1"]!.title, "仅凭时间线恢复");
+    assert.equal(qa!.review.unreadCount, 1);
+    assert.deepEqual(qa!.topics["qa-1"]!.turnIds, ["t-journal"]);
+  } finally {
+    await h.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+  }
+});

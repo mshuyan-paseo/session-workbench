@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createQaHarness, validCardInput, rawEntry, userEntry, assistantEntry } from "./helpers.ts";
+import { createQaHarness, validCardInput, rawEntry, userEntry, assistantEntry, toolEntry } from "./helpers.ts";
 import {
   CHOICES_METADATA_KEY, summarizePendingChoices, listActiveChoiceCardIds, choiceInputKey, choiceCardInputSchema,
 } from "../../shared/choices.ts";
@@ -170,11 +170,13 @@ test("SW-C1 零原文: 暂存期整份 agent.metadata 不含用户/AI 正文与�
     h.startTurn("a1", "t-sentinel");
     const sentinelUser = "SENTINEL-USER-原文字符串-9f8a7b";
     const sentinelAi = "SENTINEL-ASSIST-原文字符串-c3d2e1";
+    const sentinelCard = validCardInput({ title: "请选择方案" });
     h.paseo.setTimeline("a1", [
       userEntry("t-sentinel", 1, `发布清单怎么核对\n${sentinelUser}`),
-      assistantEntry("t-sentinel", 2, sentinelAi + " data:image/png;base64,AAAASENTINELBYTES"),
+      toolEntry("t-sentinel", 2, sentinelCard, { callId: "call-sentinel" }),
+      assistantEntry("t-sentinel", 3, sentinelAi + " data:image/png;base64,AAAASENTINELBYTES"),
     ]);
-    await h.requestChoices("a1", validCardInput({ title: "请选择方案" }));
+    await h.requestChoices("a1", sentinelCard);
     await h.turnAfter("a1", "t-sentinel");
     const dump = JSON.stringify(h.paseo.metadataOf("a1"));
     assert.equal(dump.includes(sentinelUser), false, "metadata 零用户原文");

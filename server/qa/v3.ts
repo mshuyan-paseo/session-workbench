@@ -2,19 +2,20 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PluginHandlerContext, PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, choiceDeliveryOf, choiceInputKey, choicesDocSchema,
   deriveChoiceCardView, isChildSessionSignals, newChoicesDoc, toChoiceCardPayload, choiceCardInputSchema,
-  type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
+  shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
   QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, QA_CONTINUATION_WINDOW_MS,
   assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
   normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
-  qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaStagedDocSchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema,
+  qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
+  qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
   type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
-  type QaStagedDoc, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode,
+  type QaMarkTopicInput, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode,
 } from "../../shared/qa-contract.ts";
 import { qaImageReadRpc, qaControlRpc } from "../../shared/qa-contract.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
@@ -24,10 +25,11 @@ import { isUncertainHostSendError } from "../host-delivery.ts";
 import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
 import { guardQaControlTarget } from "./guards.ts";
 import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
-import { extractTurnContext, pairDraftsWithCalls, type ExtractedTurn } from "./extract.ts";
+import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
 import type { ChoiceSubmitStageHooks } from "../choices/service.ts";
+import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -124,6 +126,31 @@ function outcomeKindOf(outcome: unknown): "completed" | "failed" | "canceled" {
   if (raw === "failed") return "failed";
   if (raw === "canceled" || raw === "cancelled") return "canceled";
   return "completed";
+}
+
+interface QaMarkHint {
+  markId?: string;
+  title?: string;
+  topicIdHint?: string;
+}
+
+/** R162 条件 2：只认专注页追问命名空间；纯卡片提交回执 session-workbench:choices: 明确排除。 */
+function isQaFocusFollowupTurn(turn: ExtractedTurn): boolean {
+  return turn.user.some(part => [part.messageId, part.clientMessageId].some(id => typeof id === "string" && id.startsWith("session-workbench:qa:")));
+}
+
+function markHintsOf(marks: readonly Pick<QaStagedMark, "title" | "topicIdHint">[]): QaMarkHint[] {
+  return marks.map(mark => ({
+    ...(mark.title !== undefined ? { title: mark.title } : {}),
+    ...(mark.topicIdHint !== undefined ? { topicIdHint: mark.topicIdHint } : {}),
+  }));
+}
+
+function hintsFromCompletedMarks(calls: readonly CompletedQaMarkCall[]): QaMarkHint[] {
+  return calls.map(call => ({
+    ...(call.input.title !== undefined ? { title: call.input.title } : {}),
+    ...(call.input.topicId !== undefined ? { topicIdHint: call.input.topicId } : {}),
+  }));
 }
 
 function nextSeqOf(topicId: string): number {
@@ -491,6 +518,67 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
   };
 
+  /**
+   * R162：暂存 mark_qa_topic 语义标记（仅 title/topicId 轻提示，零正文）。
+   * 不写 QA 权威文档、不写 choices、不点亮胶囊；仅写 qa-staged（与卡片草稿共享 nextStageSeq 单调水位）。
+   */
+  const stageMark = async (agentId: string, input: QaMarkTopicInput): Promise<QaMarkStageResult> => {
+    if (disposed) return { ok: false, error: "问答面板插件已停止" };
+    try {
+      const parsed = qaMarkTopicInputSchema.safeParse(input);
+      if (!parsed.success) {
+        return { ok: false, error: sanitizeText(parsed.error.issues.map(i => `${i.path.join(".") || "input"}: ${i.message}`).join("；")) };
+      }
+      const data = parsed.data;
+      const result = await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap || snap.agent.id !== agentId) throw new QaCodeError("NOT_FOUND", `会话 ${agentId} 不存在或快照无效`);
+        if (!sessionIsRoot(snap.agent)) throw new QaCodeError("UNAVAILABLE", "仅交互式顶层根会话可标记问答入栏");
+        const { qa: existingQa, staged: existingStaged } = readDocs(snap.metadata, agentId);
+        if (existingQa && existingQa.archivedAt !== null) throw new QaCodeError("ARCHIVED", `会话 ${agentId} 已归档，不能标记问答`);
+        if (data.topicId !== undefined) {
+          if (!existingQa || existingQa.archivedAt !== null || !Object.hasOwn(existingQa.topics, data.topicId)) {
+            throw new QaCodeError("INVALID_ARGUMENT", `topicId ${data.topicId} 不存在于当前会话的未归档问答主题`);
+          }
+        }
+        const staged = existingStaged ?? newStagedDoc(agentId);
+        if (staged.marks.length >= QA_LIMITS.maxStagedMarks) {
+          throw new QaCodeError("CAPACITY", "本轮暂存标记已达上限（最多 8 份），请等待本轮结束");
+        }
+        let turnId: string | null = null;
+        const activeTurnId = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+        if (typeof activeTurnId === "string" && qaTurnIdSchema.safeParse(activeTurnId).success) turnId = activeTurnId;
+        else {
+          const memory = turnBeforeMemory.get(agentId);
+          if (typeof memory === "string" && qaTurnIdSchema.safeParse(memory).success) turnId = memory;
+        }
+        const at = now();
+        const nextStageSeq = staged.nextStageSeq + 1;
+        const markId = `qm-${nextStageSeq}`;
+        const inputKey = qaMarkInputKey(data);
+        const mark: QaStagedMark = {
+          markId, turnId, inputKey, createdAt: at,
+          ...(data.title !== undefined ? { title: data.title } : {}),
+          ...(data.topicId !== undefined ? { topicIdHint: data.topicId } : {}),
+        };
+        const nextStaged: QaStagedDoc = {
+          ...staged, nextStageSeq, updatedAt: Math.max(at, staged.updatedAt),
+          drafts: staged.drafts, marks: [...staged.marks, mark],
+        };
+        assertStagedDocSize(nextStaged);
+        qaStagedDocSchema.parse(nextStaged);
+        await t.write({ [QA_STAGED_METADATA_KEY]: nextStaged });
+        return {
+          ...(data.title !== undefined ? { title: data.title } : {}),
+          ...(data.topicId !== undefined ? { topicIdHint: data.topicId } : {}),
+        };
+      });
+      return { ok: true, state: "staged", ...result };
+    } catch (error) {
+      return { ok: false, error: sanitizeText(error) };
+    }
+  };
+
   const resolveStaged = async (_paseo: unknown, agentId: string, input: ChoiceResolveInput): Promise<{ matched: boolean; alreadyResolved?: boolean; state?: string; resolved?: unknown }> => {
     if (disposed) return { matched: false };
     try {
@@ -599,7 +687,14 @@ export function createQaV3Handlers(options: QaV3Options) {
 
   /* ------------------------------- turn.after finalize ------------------------------- */
 
-  const resolveTopicForCommit = (work: QaDoc, turn: ExtractedTurn, promotedDrafts: QaStagedDoc["drafts"], at: number, agentId: string): { topicId: string; isNew: boolean; title: string } => {
+  const resolveTopicForCommit = (
+    work: QaDoc,
+    turn: ExtractedTurn,
+    promotedDrafts: QaStagedDoc["drafts"],
+    marks: readonly QaMarkHint[],
+    at: number,
+    agentId: string,
+  ): { topicId: string; isNew: boolean; title: string } => {
     // 1) 确定性路由：专注页追问 messageId / 旧选择回传 messageId
     for (const part of turn.user) {
       for (const msgId of [part.messageId, part.clientMessageId]) {
@@ -628,9 +723,21 @@ export function createQaV3Handlers(options: QaV3Options) {
       const matches = Object.values(work.topics).filter(t => t.title.toLowerCase() === lowered || normalizeQaTitle(t.title).toLowerCase() === lowered);
       if (matches.length === 1) return { topicId: matches[0]!.topicId, isNew: false, title: matches[0]!.title };
     }
+    // R162：mark_qa_topic 的 topicId 精确归并 / title 唯一匹配既有标题（否则按指定短标题新建）。
+    const markTopicId = marks.find(m => m.topicIdHint !== undefined)?.topicIdHint;
+    if (markTopicId && Object.hasOwn(work.topics, markTopicId)) {
+      return { topicId: markTopicId, isNew: false, title: work.topics[markTopicId]!.title };
+    }
+    const markTitle = marks.find(m => m.title !== undefined)?.title;
+    if (markTitle !== undefined) {
+      const lowered = markTitle.toLowerCase();
+      const matches = Object.values(work.topics).filter(t => t.title.toLowerCase() === lowered || normalizeQaTitle(t.title).toLowerCase() === lowered);
+      if (matches.length === 1) return { topicId: matches[0]!.topicId, isNew: false, title: matches[0]!.title };
+    }
     // 3) 程序确定性兜底（仅主聊真实用户回合，未命中 1/2）
     let chosen: QaTopic | undefined;
-    const hasExplicitHint = promotedDrafts.some(d => d.topicIdHint !== undefined || d.shortTitle !== undefined);
+    const hasExplicitHint = promotedDrafts.some(d => d.topicIdHint !== undefined || d.shortTitle !== undefined)
+      || marks.some(m => m.topicIdHint !== undefined || m.title !== undefined);
     if (turn.hasRealUser && !hasExplicitHint) {
       const bindable: Array<{ topic: QaTopic; pending: boolean; recent: boolean }> = [];
       for (const topic of Object.values(work.topics)) {
@@ -645,8 +752,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       else if (bindable.length === 1) chosen = bindable[0]!.topic;
     }
     if (chosen) return { topicId: chosen.topicId, isNew: false, title: chosen.title };
-    // 新建主题：标题优先级 shortTitle → 首条真实用户文本 → 首张已提交卡标题
-    let title = shortTitle;
+    // 新建主题：标题优先级 choice shortTitle → mark title → 首条真实用户文本 → 首张已提交卡标题
+    let title = shortTitle ?? markTitle;
     if (title === undefined) {
       const firstRealText = turn.user.find(part => typeof part.text === "string" && part.text.trim().length > 0)?.text;
       if (firstRealText) {
@@ -667,21 +774,34 @@ export function createQaV3Handlers(options: QaV3Options) {
     return { topicId: "", isNew: true, title: normalizedTitle };
   };
 
-  const discardDraftsForTurn = async (agentId: string, turnId: string | null, cardIds: string[], nullCandidates: boolean): Promise<void> => {
+  const discardDraftsForTurn = async (
+    agentId: string,
+    turnId: string | null,
+    cardIds: string[],
+    nullCandidates: boolean,
+    markIds: string[] = [],
+  ): Promise<void> => {
     try {
       await tx.run(agentId, async t => {
         const snap = await refreshAgent(agentId);
         if (!snap) return;
         const { staged } = readDocs(snap.metadata, agentId);
-        if (!staged || staged.drafts.length === 0) return;
+        if (!staged || (staged.drafts.length === 0 && staged.marks.length === 0)) return;
         const remaining = staged.drafts.filter(d => {
           if (cardIds.includes(d.cardId)) return false;
           if (turnId !== null && d.turnId === turnId) return false;
           if (nullCandidates && d.turnId === null && cardIds.includes(d.cardId)) return false;
           return true;
         });
-        if (remaining.length === staged.drafts.length) return;
-        const next: QaStagedDoc = { ...staged, updatedAt: Math.max(now(), staged.updatedAt), drafts: remaining };
+        const remainingMarks = staged.marks.filter(mark => {
+          if (markIds.includes(mark.markId)) return false;
+          if (turnId !== null && mark.turnId === turnId) return false;
+          return true;
+        });
+        if (remaining.length === staged.drafts.length && remainingMarks.length === staged.marks.length) return;
+        const next: QaStagedDoc = {
+          ...staged, updatedAt: Math.max(now(), staged.updatedAt), drafts: remaining, marks: remainingMarks,
+        };
         qaStagedDocSchema.parse(next);
         await t.write({ [QA_STAGED_METADATA_KEY]: next });
       });
@@ -710,12 +830,14 @@ export function createQaV3Handlers(options: QaV3Options) {
     try { accounted = await archive.isTurnAccounted(agentId, turnId); } catch { accounted = { committed: false, ignored: false }; }
     if (accounted.committed || accounted.ignored) {
       // 仅当该 turn 有残留在热尾之外的关联草稿时才清理
-      if (existingStaged?.drafts.some(d => d.turnId === turnId)) await discardDraftsForTurn(agentId, turnId, [], false);
+      if (existingStaged?.drafts.some(d => d.turnId === turnId) || existingStaged?.marks.some(m => m.turnId === turnId)) {
+        await discardDraftsForTurn(agentId, turnId, [], false);
+      }
       await clearPendingTurnJournal(agentId, turnId);
       return { status: accounted.committed ? "done" : "ignored", turnId };
     }
     const draftsForTurn = existingStaged?.drafts ?? [];
-    const hasDraftForTurn = draftsForTurn.some(d => d.turnId === turnId || d.turnId === null);
+    const marksForTurn = existingStaged?.marks ?? [];
 
     let entries: unknown[];
     if (opts.entriesOverride) entries = opts.entriesOverride;
@@ -729,23 +851,58 @@ export function createQaV3Handlers(options: QaV3Options) {
     const pairingPool = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null);
     const pairs = pairDraftsWithCalls(pairingPool, turn.completedChoiceCalls);
     const promotedDrafts = pairs.map(p => p.draft);
+    const focusFollowup = isQaFocusFollowupTurn(turn);
+
+    /**
+     * R162：staged 标记与 timeline completed mark_qa_topic 按 inputKey 精确配对。
+     * 掉钩子/重启恢复时若 staged 已缺失，可由 journal 待恢复回合 + timeline completed 调用重建轻提示；
+     * 常规 turn.after 不启用该兜底，未成功配对不算语义标记。
+     */
+    const resolveMarkPairing = (stagedMarks: readonly QaStagedMark[]): { hints: QaMarkHint[]; pairedMarkIds: string[] } => {
+      const pool = stagedMarks.filter(m => m.turnId === turnId || m.turnId === null);
+      const livePairs = pairMarksWithCalls(pool, turn.completedQaMarks);
+      if (livePairs.length > 0) {
+        return { hints: markHintsOf(livePairs.map(p => p.mark)), pairedMarkIds: livePairs.map(p => p.mark.markId) };
+      }
+      if (opts.recovery && turn.completedQaMarks.length > 0) {
+        return { hints: hintsFromCompletedMarks(turn.completedQaMarks), pairedMarkIds: [] };
+      }
+      return { hints: [], pairedMarkIds: [] };
+    };
+    const preMarkPairing = resolveMarkPairing(marksForTurn);
+    const completedMarkHints = outcomeKind === "completed" ? preMarkPairing.hints : [];
+    const hasStagedToClean = pairingPool.length > 0 || marksForTurn.some(m => m.turnId === turnId || m.turnId === null);
 
     if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
-      await discardDraftsForTurn(agentId, turnId, [], false);
+      if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
       try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "discarded", turnId };
     }
-    if (!assistantTextPresent && promotedDrafts.length === 0) {
-      // 仅 user 行/尚无正文：保持 staged 待重试
-      return { status: "not_ready", turnId };
-    }
-    if (!turn.hasRealUser && promotedDrafts.length === 0) {
-      // 纯内部噪音回合：不入栏；清理可能残留的同 turn 草稿（无成功配对）
-      await discardDraftsForTurn(agentId, turnId, [], false);
+    // R162 单一权威准入：仅成功待确认卡（条件1）、专注页追问（条件2）、配对成功的 mark_qa_topic（条件3）入栏。
+    // 其余主聊（传达信息/追加需求/指令/确认回执/普通反馈/纯内部噪音）一律 ignored：零 QA metadata 写/零归档/零未读。
+    const admitted = promotedDrafts.length > 0 || focusFollowup || completedMarkHints.length > 0;
+    if (!admitted) {
+      // R162：timeline 尚未落盘完整（只有 user/尚无 assistant 与完成调用）且本回合有暂存卡/标记待配对时，
+      // 保持 staged 等待回退重试，绝不把延迟落盘误判为 ignored；正文已出现仍无任何准入证据则立即 ignored。
+      if (outcomeKind === "completed" && !assistantTextPresent && hasStagedToClean) {
+        return { status: "not_ready", turnId };
+      }
+      if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
       try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "ignored", turnId };
+    }
+    if (!assistantTextPresent && promotedDrafts.length === 0) {
+      if (completedMarkHints.length > 0) {
+        // R162：mark_qa_topic 已完成但本回合没有真实 AI 正文 → 立即清理标记并标 ignored，不亮假条目、不退避重试。
+        await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
+        try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+        await clearPendingTurnJournal(agentId, turnId);
+        return { status: "discarded", turnId };
+      }
+      // 专注页追问/发卡但仅 user 行尚无正文：保持 staged 待重试。
+      return { status: "not_ready", turnId };
     }
 
     // rounds 原文用于归档（仅真实 user/assistant；内部噪音 user 已被过滤）；权威提交时间在事务内取得。
@@ -769,7 +926,11 @@ export function createQaV3Handlers(options: QaV3Options) {
       const liveDrafts = prevStaged.drafts.filter(d => d.turnId === turnId || d.turnId === null);
       const livePairs = pairDraftsWithCalls(liveDrafts, turn.completedChoiceCalls);
       const livePromoted = livePairs.map(p => p.draft);
-      const resolvedRoute = resolveTopicForCommit(work, turn, livePromoted, at, agentId);
+      const liveMarkPairing = resolveMarkPairing(prevStaged.marks);
+      const liveMarkHints = outcomeKind === "completed" ? liveMarkPairing.hints : [];
+      const finalAdmitted = livePromoted.length > 0 || focusFollowup || liveMarkHints.length > 0;
+      if (!finalAdmitted) return { ignored: true as const };
+      const resolvedRoute = resolveTopicForCommit(work, turn, livePromoted, liveMarkHints, at, agentId);
       const isNew = resolvedRoute.isNew;
       if (isNew && activeCount >= QA_LIMITS.maxActiveTopics) {
         throw new QaCodeError("CAPACITY", "活跃问答主题已达上限（30 条），拒绝新开主题；请先处理已有事项");
@@ -850,8 +1011,16 @@ export function createQaV3Handlers(options: QaV3Options) {
         if (d.turnId === turnId) return false;
         return true;
       });
-      const nextStaged: QaStagedDoc = { ...prevStaged, updatedAt: Math.max(at, prevStaged.updatedAt), drafts: nextDrafts };
-      const stagedChanged = nextDrafts.length !== prevStaged.drafts.length;
+      const pairedMarkIds = new Set(liveMarkPairing.pairedMarkIds);
+      const nextMarks = prevStaged.marks.filter(mark => {
+        if (pairedMarkIds.has(mark.markId)) return false;
+        if (mark.turnId === turnId) return false;
+        return true;
+      });
+      const nextStaged: QaStagedDoc = {
+        ...prevStaged, updatedAt: Math.max(at, prevStaged.updatedAt), drafts: nextDrafts, marks: nextMarks,
+      };
+      const stagedChanged = nextDrafts.length !== prevStaged.drafts.length || nextMarks.length !== prevStaged.marks.length;
       qaStagedDocSchema.parse(nextStaged);
       // const new release bytes check: staged size
       assertStagedDocSize(nextStaged);
@@ -889,13 +1058,19 @@ export function createQaV3Handlers(options: QaV3Options) {
         const validatedChoices = choicesDocSchema.parse(nextChoices);
         patch[CHOICES_METADATA_KEY] = validatedChoices;
       }
-      if (stagedChanged && (freshDocs.staged !== null || nextStaged.drafts.length > 0)) {
+      if (stagedChanged && (freshDocs.staged !== null || nextStaged.drafts.length > 0 || nextStaged.marks.length > 0)) {
         patch[QA_STAGED_METADATA_KEY] = nextStaged;
       }
       await t.write(patch);
       return { already: false as const, qa: nextQa, choicesChanged: choicesChanged || resolvedOld.length > 0, promoted: promotedCards.length, commitAt: at };
     });
 
+    if ("ignored" in committed) {
+      await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
+      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "ignored", turnId };
+    }
     if (committed.already) {
       const alreadyTopic = Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId) || t.lastAssistantTurnId === turnId);
       if (alreadyTopic) {
@@ -1003,7 +1178,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!snap) return false;
     let docs: Docs;
     try { docs = readDocs(snap.metadata, agentId); } catch { return false; }
-    return (docs.staged?.drafts ?? []).some(d => d.turnId === turnId || d.turnId === null);
+    return (docs.staged?.drafts ?? []).some(d => d.turnId === turnId || d.turnId === null)
+      || (docs.staged?.marks ?? []).some(m => m.turnId === turnId || m.turnId === null);
   };
 
   /* ------------------------------- recovery ------------------------------- */
@@ -1015,21 +1191,25 @@ export function createQaV3Handlers(options: QaV3Options) {
     let docs: Docs;
     try { docs = readDocs(snap.metadata, agentId); } catch { return; }
     const nullDrafts = (docs.staged?.drafts ?? []).filter(d => d.turnId === null);
-    if (nullDrafts.length === 0) return;
+    const nullMarks = (docs.staged?.marks ?? []).filter(m => m.turnId === null);
+    if (nullDrafts.length === 0 && nullMarks.length === 0) return;
     const at = now();
-    const expired = nullDrafts.filter(d => at - d.createdAt >= stagingTtlMs);
+    const expiredDrafts = nullDrafts.filter(d => at - d.createdAt >= stagingTtlMs);
+    const expiredMarks = nullMarks.filter(m => at - m.createdAt >= stagingTtlMs);
+    const cleanupExpired = async (): Promise<void> => {
+      if (expiredDrafts.length === 0 && expiredMarks.length === 0) return;
+      await discardDraftsForTurn(agentId, null, expiredDrafts.map(d => d.cardId), true, expiredMarks.map(m => m.markId));
+      warn("已清理过期的无回合归属暂存草稿");
+    };
     const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
     if (typeof activeTurn === "string" && activeTurn.length > 0) {
       // 新回合仍在跑：null 草稿可能属于它，保持等待；到 TTL 仍无归属才清理
-      if (expired.length > 0) {
-        await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
-        warn("已清理过期的无回合归属暂存草稿");
-      }
+      await cleanupExpired();
       return;
     }
     const entries = await listRecentEntries(agentId);
     if (!entries) {
-      if (expired.length > 0) { await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true); warn("已清理过期的无回合归属暂存草稿"); }
+      await cleanupExpired();
       return;
     }
     const byTurn = new Map<string, unknown[]>();
@@ -1044,32 +1224,23 @@ export function createQaV3Handlers(options: QaV3Options) {
     const candidates = new Map<string, unknown[]>();
     for (const [tid, list] of byTurn) {
       const turn = extractTurnContext(list, tid);
-      if (turn.completedChoiceCalls.length === 0) continue;
-      const pairs = pairDraftsWithCalls(nullDrafts, turn.completedChoiceCalls);
-      if (pairs.length > 0) candidates.set(tid, list);
+      const draftPairs = pairDraftsWithCalls(nullDrafts, turn.completedChoiceCalls);
+      const markPairs = pairMarksWithCalls(nullMarks, turn.completedQaMarks);
+      if (draftPairs.length > 0 || markPairs.length > 0) candidates.set(tid, list);
     }
     if (candidates.size === 1) {
       const [tid, list] = [...candidates.entries()][0]!;
       const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list });
       if (outcome.status === "done" || outcome.status === "discarded" || outcome.status === "ignored") return;
-      if (expired.length > 0) {
-        await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
-        warn("已清理过期的无回合归属暂存草稿");
-      }
+      await cleanupExpired();
       return;
     }
     if (candidates.size > 1) {
       // 歧义不猜；只按 TTL 清理过期孤儿
-      if (expired.length > 0) {
-        await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
-        warn("已清理过期的无回合归属暂存草稿");
-      }
+      await cleanupExpired();
       return;
     }
-    if (expired.length > 0) {
-      await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
-      warn("已清理过期的无回合归属暂存草稿");
-    }
+    await cleanupExpired();
   };
 
   const recoverAgent = async (agentId: string): Promise<void> => {
@@ -1079,17 +1250,27 @@ export function createQaV3Handlers(options: QaV3Options) {
     let docs: Docs;
     try { docs = readDocs(snap.metadata, agentId); } catch (error) { warn("问答恢复扫描发现损坏 metadata（保持原状）", error); return; }
     const drafts = docs.staged?.drafts ?? [];
+    const marks = docs.staged?.marks ?? [];
     const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
     const at = now();
-    const byTurn = new Map<string, typeof drafts>();
+    const byTurn = new Map<string, { drafts: typeof drafts; marks: typeof marks }>();
     const nullDrafts: typeof drafts = [];
+    const nullMarks: typeof marks = [];
     for (const d of drafts) {
       if (d.turnId === null) { nullDrafts.push(d); continue; }
-      const arr = byTurn.get(d.turnId) ?? [];
-      arr.push(d);
-      byTurn.set(d.turnId, arr);
+      const group = byTurn.get(d.turnId) ?? { drafts: [], marks: [] };
+      group.drafts.push(d);
+      byTurn.set(d.turnId, group);
     }
-    for (const [turnId, turnDrafts] of byTurn) {
+    for (const mark of marks) {
+      if (mark.turnId === null) { nullMarks.push(mark); continue; }
+      const group = byTurn.get(mark.turnId) ?? { drafts: [], marks: [] };
+      group.marks.push(mark);
+      byTurn.set(mark.turnId, group);
+    }
+    for (const [turnId, group] of byTurn) {
+      const turnDrafts = group.drafts;
+      const turnMarks = group.marks;
       if (disposed) return;
       // 仍在运行中的同一回合：等待（不抢跑，也不盲删成功卡）
       if (typeof activeTurn === "string" && activeTurn === turnId) continue;
@@ -1097,13 +1278,13 @@ export function createQaV3Handlers(options: QaV3Options) {
       const hotCommitted = docs.qa && Object.values(docs.qa.topics).some(t2 => t2.turnIds.includes(turnId));
       let accounted = { committed: false, ignored: false };
       try { accounted = await archive.isTurnAccounted(agentId, turnId); } catch { /* ignore */ }
-      if (hotCommitted || accounted.committed) {
+      if (hotCommitted || accounted.committed || accounted.ignored) {
         await discardDraftsForTurn(agentId, turnId, [], false);
         continue;
       }
       // activeTurn 已消失/变新回合/进程重启后 idle：回读 timeline 核对成功 completed 行
       const read = await readTurnEntries(agentId, turnId);
-      const expired = turnDrafts.every(d => at - d.createdAt >= stagingTtlMs);
+      const expired = [...turnDrafts, ...turnMarks].every(item => at - item.createdAt >= stagingTtlMs);
       if (read.status !== "found") {
         if (expired) {
           await discardDraftsForTurn(agentId, turnId, [], false);
@@ -1113,8 +1294,10 @@ export function createQaV3Handlers(options: QaV3Options) {
         continue;
       }
       const turn = extractTurnContext(read.entries, turnId);
-      const pairs = pairDraftsWithCalls(turnDrafts, turn.completedChoiceCalls);
-      if (pairs.length === 0) {
+      const draftPairs = pairDraftsWithCalls(turnDrafts, turn.completedChoiceCalls);
+      const markPairs = pairMarksWithCalls(turnMarks, turn.completedQaMarks);
+      const hasTimelineMarkCall = turn.completedQaMarks.length > 0;
+      if (draftPairs.length === 0 && markPairs.length === 0 && !hasTimelineMarkCall) {
         // 调用行 failed/canceled/running 或无任何成功行 → 丢弃占号不亮卡（不盲目晋升）
         await discardDraftsForTurn(agentId, turnId, [], false);
         try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
@@ -1126,7 +1309,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         warn("已清理超时未完成的暂存草稿");
       }
     }
-    if (nullDrafts.length > 0 && !disposed) await recoverNullDrafts(agentId);
+    if ((nullDrafts.length > 0 || nullMarks.length > 0) && !disposed) await recoverNullDrafts(agentId);
   };
 
   const listAgents = async (): Promise<Array<{ id: string; metadata: Record<string, unknown> | null }>> => {
@@ -1277,8 +1460,10 @@ export function createQaV3Handlers(options: QaV3Options) {
           nextQa.review = deriveReview(nextQa, nextQa.updatedAt, base.review.alertRevision);
           patch[QA_TOPICS_METADATA_KEY] = qaDocSchema.parse(nextQa);
         }
-        if (docs.staged && docs.staged.drafts.length > 0) {
-          const nextStaged: QaStagedDoc = { ...docs.staged, updatedAt: Math.max(at, docs.staged.updatedAt), drafts: [] };
+        if (docs.staged && (docs.staged.drafts.length > 0 || docs.staged.marks.length > 0)) {
+          const nextStaged: QaStagedDoc = {
+            ...docs.staged, updatedAt: Math.max(at, docs.staged.updatedAt), drafts: [], marks: [],
+          };
           patch[QA_STAGED_METADATA_KEY] = qaStagedDocSchema.parse(nextStaged);
         }
         if (Object.keys(patch).length > 0) await t.write(patch);
@@ -1857,6 +2042,24 @@ export function createQaV3Handlers(options: QaV3Options) {
 
   /* ------------------------------- wiring / dispose ------------------------------- */
 
+  /** R162：仅交互式顶层根会话附着 mark_qa_topic 与精简规范；与 request_user_choices 同口径，执行前另有实时硬拦截。 */
+  const openBefore = async ({ request }: { request: PluginSessionOpenRequest }): Promise<Record<string, unknown> | undefined> => {
+    if (disposed || !shouldInjectChoiceTools(request)) return;
+    const disabled = new Set(request.capabilities?.disabledTools ?? []);
+    const tools = request.capabilities?.tools === false
+      ? []
+      : createQaMarkTools((_paseo, agentId, input) => stageMark(agentId, input)).filter(tool => !disabled.has(tool.name));
+    const prompt = request.capabilities?.appendSystemPrompt === false
+      ? undefined
+      : buildQaMarkPrompt(tools.map(tool => tool.name));
+    if (!tools.length && !prompt) return;
+    return {
+      ...request,
+      tools: [...request.tools, ...tools],
+      ...(prompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] } : {}),
+    };
+  };
+
   const bind = async (paseo: PaseoApi): Promise<void> => {
     paseoRef = paseo;
     try { tx.bind(paseo.agents as any); } catch { /* 已绑定幂等 */ }
@@ -1884,12 +2087,15 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (ephemeralArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
   };
 
-  return { bind, stageChoice, resolveStaged, reconcileChoices, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries } };
+  return { bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries } };
 }
 
 export function createQaV3Server(server: PluginServerContext, options: QaV3Options) {
   const handlers = createQaV3Handlers(options);
-  const unhooks = [server.addHook("agent.turn.before", handlers.onTurnBefore as any)];
+  const unhooks = [
+    server.addHook("agent.open.before", handlers.openBefore as any),
+    server.addHook("agent.turn.before", handlers.onTurnBefore as any),
+  ];
   const offAfter = server.addHook("agent.turn.after", handlers.onTurnAfter as any);
   const offArchive = server.addHook("agent.archive.after", handlers.archiveAfter as any);
   server.handle(qaControlRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.control(input as any, context); });

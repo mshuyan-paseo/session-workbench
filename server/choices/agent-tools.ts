@@ -50,25 +50,36 @@ function unwrapAgent(value: unknown): LiveAgentSnapshot | null {
  * list/ref/create/subscribe（没有 get），ref(agentId).refresh() 是唯一权威新鲜快照入口。
  * 无法核验/读取失败一律拒绝，命中任一子会话信号即直接返回 isError，零写盘、零元数据、零发送。
  */
-async function guardMainSession(paseo: any, agentId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+export interface MainSessionGuardOptions {
+  /** 缺省沿用既有确认卡片文案；R162 mark_qa_topic 传入问答标记操作名，保持同一实时核验逻辑。 */
+  operation?: string;
+  childError?: string;
+}
+
+export async function guardMainSession(
+  paseo: any,
+  agentId: string,
+  options: MainSessionGuardOptions = {},
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const operation = options.operation ?? "确认卡片操作";
   try {
     const agents = paseo?.agents;
     const ref = typeof agents?.ref === "function" ? agents.ref(agentId) : null;
     if (typeof ref?.refresh !== "function") {
-      return { ok: false, error: "宿主未提供会话实时核验接口，已拒绝确认卡片操作" };
+      return { ok: false, error: `宿主未提供会话实时核验接口，已拒绝${operation}` };
     }
     const raw: unknown = await ref.refresh();
     const agent = unwrapAgent(raw);
-    if (!agent) return { ok: false, error: `会话 ${agentId} 不存在或无法实时核验身份，已拒绝确认卡片操作` };
+    if (!agent) return { ok: false, error: `会话 ${agentId} 不存在或无法实时核验身份，已拒绝${operation}` };
     if (isChildSessionSignals({ labels: agent.labels, parentAgentId: agent.parentAgentId, parentAgent: agent.parentAgent })) {
       return {
         ok: false,
-        error: "子会话不能向用户发起或处理确认卡片；请将需要用户确认、撤回或已解决的事项回报给父会话/主控，由主控直接代答或在主会话中发起/撤回卡片。",
+        error: options.childError ?? "子会话不能向用户发起或处理确认卡片；请将需要用户确认、撤回或已解决的事项回报给父会话/主控，由主控直接代答或在主会话中发起/撤回卡片。",
       };
     }
     return { ok: true };
   } catch (error) {
-    return { ok: false, error: `会话身份实时核验失败，已拒绝确认卡片操作：${sanitizeText(error)}` };
+    return { ok: false, error: `会话身份实时核验失败，已拒绝${operation}：${sanitizeText(error)}` };
   }
 }
 

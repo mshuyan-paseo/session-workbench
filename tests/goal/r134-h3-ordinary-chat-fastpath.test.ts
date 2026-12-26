@@ -130,16 +130,16 @@ test("R134-H3-01 普通纯聊天 completed 回合快路径：整回合只读 RPC
     const allMethods: Record<string, number> = {};
     for (const call of h.host.calls) allMethods[call.method] = (allMethods[call.method] ?? 0) + 1;
     console.log(`[R134-H3] ordinary-chat calls=${h.host.calls.length} readonly=${reads.length} ${JSON.stringify(allMethods)}`);
-    // R145：普通无选择题回合也必须把真实 user/AI 原文轻量入栏（staged 不存在 → 读一次时间线 → 写 QA 索引），
-    // 因此只读 RPC 在 R134 引擎快路径（1 refresh + 1 timeline.refetch）之上增加 QA 权威读（2 refresh + 1 timeline.refetch），
-    // 实测合计 5 只读 RPC：refresh=3 + timeline.refetch=2；仅多出一次 QA 索引写入，不再有旧基线的 6 refresh + 3 timeline。
-    assert.ok(reads.length <= 5, `普通纯聊天一回合只读 RPC 应 ≤5（引擎快路径 2 + R145 问答入栏 3，实际 ${reads.length}: ${JSON.stringify(breakdown)}）`);
-    assert.ok(breakdown.refresh! <= 3, `refresh 应 ≤3（实际 ${JSON.stringify(breakdown)}）`);
+    // R162：普通进度同步既无确认卡也无 mark_qa_topic，不满足问答入栏三条件，QA 只做准入判定后直接 ignored。
+    // 只读 RPC 在 R134 引擎快路径（1 refresh + 1 timeline.refetch）之上仅增加 QA 准入复核（1 refresh + 1 timeline.refetch），
+    // 实测合计 4 只读 RPC：refresh=2 + timeline.refetch=2；零 metadata 写入、零 QA 主题、零未读。
+    assert.ok(reads.length <= 4, `普通纯聊天一回合只读 RPC 应 ≤4（引擎快路径 2 + R162 问答准入判定 2，实际 ${reads.length}: ${JSON.stringify(breakdown)}）`);
+    assert.ok(breakdown.refresh! <= 2, `refresh 应 ≤2（实际 ${JSON.stringify(breakdown)}）`);
     assert.ok(breakdown["timeline.refetch"]! <= 2, `timeline.refetch 应 ≤2（实际 ${JSON.stringify(breakdown)}）`);
     const writes = h.host.calls.filter(call => call.method === "setMetadata");
-    assert.equal(writes.length, 1, "R145 普通纯聊天只写入权威 QA 索引一次");
+    assert.equal(writes.length, 0, "R162 普通主聊不写 metadata（不再无条件写 QA 索引）");
     const qaDoc: any = h.host.metadata(MAIN)["session-workbench-qa"];
-    assert.ok(qaDoc && qaDoc.review.unreadCount === 1 && qaDoc.review.pendingCount === 0, "普通问答原文以蓝未读轻量入栏");
+    assert.equal(qaDoc, undefined, "普通进度同步不进入问答面板（0 主题/0 未读）");
     assert.equal(h.host.metadata(MAIN)["session-workbench-choices"], undefined, "不误写 choices 文档");
     assert.equal(h.host.calls.filter(call => call.method === "agents.list").length, 0, "快路径不触发基线/子会话/观测查询");
     assert.equal(h.host.goal(MAIN), undefined, "纯聊天不伪造目标文档");

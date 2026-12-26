@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, rawEntry, payloadOf, sleep } from "./helpers.ts";
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, rawEntry, payloadOf, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, choiceInputKey, choiceCardInputSchema, deriveChoiceCardView } from "../../shared/choices.ts";
 import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview } from "../../shared/qa-contract.ts";
 
@@ -244,12 +244,17 @@ test("SW-C3 孤儿草稿/失败调用: completed 回合里 failed/canceled/runni
   const h = await createQaHarness();
   try {
     await stageOne(h, "a1", "t-orphan");
+    // R162：普通主聊不再自动入栏；本回合确实以文字回答，显式 mark_qa_topic 才以蓝未读收录。
+    const markInput = { title: "工具失败后的文字解答" };
+    const marked = await h.requestMark("a1", markInput);
+    assert.equal(marked.ok, true, JSON.stringify(marked));
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
       userEntry("t-orphan", 1, "请帮我做个选择"),
       toolEntry("t-orphan", 2, validCardInput(), { callId: "call-failed", status: "failed", error: { message: "bad" } }),
       toolEntry("t-orphan", 3, validCardInput(), { callId: "call-running", status: "running", error: null }),
-      assistantEntry("t-orphan", 4, "工具失败了，我先文字回答。"),
+      markToolEntry("t-orphan", 4, markInput, { callId: "call-mark-orphan" }),
+      assistantEntry("t-orphan", 5, "工具失败了，我先文字回答。"),
     ]);
     await h.turnAfter("a1", "t-orphan");
     const meta = h.paseo.metadataOf("a1");

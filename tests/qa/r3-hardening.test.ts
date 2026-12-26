@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createQaHarness, userEntry, assistantEntry } from "./helpers.ts";
+import { createQaHarness, userEntry, assistantEntry, markToolEntry } from "./helpers.ts";
 import {
   QA_TOPICS_METADATA_KEY, parseQaDocStrict, projectQaReview, qaDocSchema,
 } from "../../shared/qa-contract.ts";
@@ -13,10 +13,16 @@ const NOW = 2_500_000_000_000;
 
 async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string) {
   h.startTurn("a1", turnId);
+  // R162：主聊真实问答显式 mark_qa_topic 才入栏；空提示保留确定性续问归并语义。
+  const marked = await h.requestMark("a1", {});
+  assert.equal(marked.ok, true, JSON.stringify(marked));
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", [...prev, userEntry(turnId, base, userText), assistantEntry(turnId, base + 1, assistantText)]);
+  h.paseo.setTimeline("a1", [
+    ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
+    assistantEntry(turnId, base + 2, assistantText),
+  ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -130,8 +136,13 @@ test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重
     const archive = new QaArchive(h.archiveRoot);
     // 1) 失败首回合绝不写 archive
     h.startTurn("a1", "t-fail");
+    const failMark = await h.requestMark("a1", {});
+    assert.equal(failMark.ok, true, JSON.stringify(failMark));
     h.endTurn("a1");
-    h.paseo.setTimeline("a1", [userEntry("t-fail", 1, "失败回合问题"), assistantEntry("t-fail", 2, "失败回合回答")]);
+    h.paseo.setTimeline("a1", [
+      userEntry("t-fail", 1, "失败回合问题"), markToolEntry("t-fail", 2, {}, { callId: "call-mark-t-fail" }),
+      assistantEntry("t-fail", 3, "失败回合回答"),
+    ]);
     h.paseo.failNextWrite("reject metadata r3 D1");
     await h.turnAfter("a1", "t-fail");
     assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined);

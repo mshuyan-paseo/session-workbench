@@ -203,7 +203,9 @@ export default function contribute(server: PluginServerContext, options: Session
       const withChoices = await choices.openBefore({ request: afterRequirements });
       const afterChoices = { ...afterRequirements, ...(withChoices ?? {}) } as typeof request;
       const withGoal = goal.onOpenBefore(afterChoices);
-      return withGoal ?? withChoices ?? withRequirements;
+      // R162：问答面板 v3 仅向交互式顶层根会话补充 mark_qa_topic 极简语义标记与精简规范。
+      const withQaMark = await qaV3!.openBefore({ request: (withGoal ?? afterChoices) as any });
+      return (withQaMark as any) ?? withGoal ?? withChoices ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createQaHarness, userEntry, assistantEntry, sleep } from "./helpers.ts";
+import { createQaHarness, userEntry, assistantEntry, markToolEntry, sleep } from "./helpers.ts";
 import { QA_TOPICS_METADATA_KEY, parseQaDocStrict } from "../../shared/qa-contract.ts";
 import { QaArchive } from "../../server/qa/archive.ts";
 import { renderArchivedTopic } from "../../server/qa/render.ts";
@@ -9,10 +9,16 @@ const T0 = 2_600_000_000_000;
 
 async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string) {
   h.startTurn("a1", turnId);
+  // R162：主聊真实问答显式 mark_qa_topic 才入栏；空提示保留确定性续问归并语义。
+  const marked = await h.requestMark("a1", {});
+  assert.equal(marked.ok, true, JSON.stringify(marked));
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", [...prev, userEntry(turnId, base, userText), assistantEntry(turnId, base + 1, assistantText)]);
+  h.paseo.setTimeline("a1", [
+    ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
+    assistantEntry(turnId, base + 2, assistantText),
+  ]);
   await h.turnAfter("a1", turnId);
 }
 

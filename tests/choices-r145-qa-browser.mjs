@@ -189,6 +189,18 @@ function sixteenImagesScenario() {
   };
 }
 
+/** R162：主聊经 mark_qa_topic 收录后的真实问答结果（短标题 + 用户/AI 完整原文）。 */
+function r162MarkedScenario() {
+  const now = Date.now();
+  const question = '为什么发布流水线在 Node 24 下会卡住？\n请把原理、排查步骤和两个方案的取舍都讲清楚。R162_USER_ORIGINAL_TAIL';
+  const answer = '### 原理\n\n发布流水线在 Node 24 下卡住，通常是运行时升级后依赖重编译与缓存失效叠加。\n\n- 先核对原生依赖\n- 再固定运行时\n\n末尾原文保留：R162_MARKED_ANSWER_FULL_TAIL';
+  return {
+    topics: [topicOf(40, { title: 'Node 24 发布卡顿排查', updatedAt: now - 100 })],
+    clearChoices: true,
+    rounds: { 'qa-40': [{ turnId: 't-r162', blocks: [{ kind: 'text', role: 'user', text: question }, { kind: 'text', role: 'assistant', text: answer }] }] },
+  };
+}
+
 function legacyChoicesInput() {
   return {
     title: '旧版待确认：请选择发布方式', mode: 'single', allowNote: true,
@@ -792,6 +804,46 @@ for (const view of VIEWPORTS) {
       assert.deepEqual(pageErrors, [], `${tag} D10 零 console/page error: ${pageErrors.join('\n')}`);
     });
   }
+
+  await check(`${tag}: R162 普通主聊零入栏后问答胶囊完全隐藏；mark_qa_topic 收录的真实问答按短标题出现并可读完整原文`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, mainScenario());
+      await pill(page).waitFor({ state: 'visible' });
+      // 服务端对普通传达/指令/纯回执直接 ignored：QA/choices/legacy 键均不存在（或全空），胶囊必须彻底隐藏。
+      await page.evaluate(() => {
+        window.fixture.setAgentMetadata('a1', {
+          'session-workbench-qa': undefined,
+          'session-workbench-choices': undefined,
+          'session-workbench-qa-answers': undefined,
+        });
+      });
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="qa-v3-pills"] button').length === 0);
+      assert.equal(await pill(page).count(), 0, '普通主聊零收口后不得残留问答胶囊');
+      // 主聊真实提问经 mark_qa_topic 原子入栏后的结果：胶囊示未读，面板只列短标题，专注页完整原文。
+      await seed(page, view, r162MarkedScenario());
+      await pill(page).waitFor({ state: 'visible' });
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 1', '标记收录后仅此真实问答亮一条未读');
+      await pill(page).click();
+      const row = page.locator('[data-testid="qa-inbox-row-qa-40"]');
+      await row.waitFor({ state: 'visible' });
+      assert.ok((await row.innerText()).includes('Node 24 发布卡顿排查'), '面板显示精炼短标题');
+      await assertNoHorizontalOverflow(page, `${tag} r162 panel`);
+      await row.click();
+      await focus(page).waitFor({ state: 'visible' });
+      const screenText = await focus(page).innerText();
+      assert.ok(screenText.includes('R162_USER_ORIGINAL_TAIL'), '专注页完整展示用户提问原文');
+      assert.ok(screenText.includes('R162_MARKED_ANSWER_FULL_TAIL'), '专注页完整展示 AI 回答原文（非工具抄写正文）');
+      await assertNoHorizontalOverflow(page, `${tag} r162 focus`);
+      await page.screenshot({ path: join(evidenceDir, `r162-${tag}-marked-focus.png`) });
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} R162 零 console/page error: ${pageErrors.join('\n')}`);
+  });
 }
 
 await browser.close();

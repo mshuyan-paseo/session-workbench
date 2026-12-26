@@ -20,6 +20,9 @@ export const QA_IMAGE_READ_RPC_NAME = "session-workbench.qa.image.read";
 export const QA_FOCUS_SCREEN_ID = "session-workbench-qa-focus";
 export const QA_FOLLOWUP_MESSAGE_PREFIX = "session-workbench:qa:follow:";
 export const QA_CONTINUATION_WINDOW_MS = 15 * 60_000;
+/** R162：主聊真实提问的极简语义标记工具（只传短标题/归并目标，绝不抄写回答正文）。 */
+export const QA_MARK_TOOL = "mark_qa_topic";
+export const QA_MARK_TOOL_TITLE_MAX_CODE_POINTS = 80;
 
 export const QA_LIMITS = {
   maxTopics: 40,
@@ -32,6 +35,7 @@ export const QA_LIMITS = {
   maxAwaitingCardsPerTopic: MAX_AWAITING_CARDS_PER_TOPIC,
   maxCardBindingsPerTopic: 64,
   maxStagedDrafts: MAX_CHOICE_CARDS_PER_TURN,
+  maxStagedMarks: 8,
   maxMetadataBytes: 64 * 1024,
   maxStagingBytes: 64 * 1024,
   maxTopicSeq: 999_999_999,
@@ -56,6 +60,31 @@ export const qaAgentIdSchema = z.string()
 export const qaTitleSchema = z.string().min(1)
   .refine(s => Array.from(s).length <= QA_LIMITS.maxTitleCodePoints, "标题超过 48 个字符")
   .refine(s => s.trim() === s && !/[\r\n\t\u0000-\u001f\u007f]/.test(s), "标题必须单行无控制符");
+
+/**
+ * R162：mark_qa_topic 入参仅允许 title/topicId 两个轻量字段，strict 拒绝任何回答正文/未知字段。
+ * title 入参按“字”上限 80 code points 校验，落盘主题仍沿用既有 qaTitleSchema（≤48 code points）统一裁剪。
+ */
+const qaMarkTitleInputSchema = z.string().superRefine((raw, ctx) => {
+  const collapsed = raw.replace(/[\s\u0000-\u001f\u007f]+/gu, " ").trim();
+  const points = Array.from(collapsed);
+  if (points.length === 0) {
+    ctx.addIssue({ code: "custom", message: "title 不能为空" });
+  } else if (points.length > QA_MARK_TOOL_TITLE_MAX_CODE_POINTS) {
+    ctx.addIssue({ code: "custom", message: `title 最多 ${QA_MARK_TOOL_TITLE_MAX_CODE_POINTS} 个字符` });
+  }
+}).transform(raw => normalizeQaTitle(raw, QA_LIMITS.maxTitleCodePoints));
+
+export const qaMarkTopicInputSchema = z.object({
+  title: qaMarkTitleInputSchema.optional(),
+  topicId: qaTopicIdSchema.optional(),
+}).strict();
+export type QaMarkTopicInput = z.output<typeof qaMarkTopicInputSchema>;
+
+/** 标记配对指纹：与字段书写顺序无关，服务端暂存与 timeline completed tool_call 共用同一归一结果。 */
+export function qaMarkInputKey(input: Pick<QaMarkTopicInput, "title" | "topicId">): string {
+  return JSON.stringify([input.title ?? null, input.topicId ?? null]);
+}
 
 export const qaCardBindingSchema = z.object({
   cardId: qaCardIdSchema,
@@ -278,23 +307,57 @@ export const qaStagedDraftSchema = z.object({
 });
 export type QaStagedDraft = z.output<typeof qaStagedDraftSchema>;
 
+/** R162：回合内暂存的轻量入栏标记；只含短标题/归并目标，零正文。 */
+export const qaStagedMarkSchema = z.object({
+  markId: z.string().regex(/^qm-[1-9]\d{0,8}$/),
+  turnId: qaTurnIdSchema.nullable(),
+  inputKey: z.string().min(1).max(512),
+  title: qaTitleSchema.optional(),
+  topicIdHint: qaTopicIdSchema.optional(),
+  createdAt: safeNonNegInt,
+}).strict().superRefine((mark, ctx) => {
+  if (mark.inputKey !== qaMarkInputKey({ title: mark.title, topicId: mark.topicIdHint })) {
+    ctx.addIssue({ code: "custom", path: ["inputKey"], message: "标记 inputKey 不一致" });
+  }
+});
+export type QaStagedMark = z.output<typeof qaStagedMarkSchema>;
+
 export const qaStagedDocSchema = z.object({
   version: z.literal(1),
   agentId: qaAgentIdSchema,
   nextStageSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
   updatedAt: safeNonNegInt,
   drafts: z.array(qaStagedDraftSchema).max(QA_LIMITS.maxStagedDrafts),
+  // 旧暂存文档缺省 marks 时按空数组滚动兼容；新写入始终显式携带。
+  marks: z.array(qaStagedMarkSchema).max(QA_LIMITS.maxStagedMarks).default([]),
 }).strict().superRefine((d, ctx) => {
   if (new Set(d.drafts.map(x => x.stageId)).size !== d.drafts.length) ctx.addIssue({ code: "custom", path: ["drafts"], message: "stageId 重复" });
   if (new Set(d.drafts.map(x => x.cardId)).size !== d.drafts.length) ctx.addIssue({ code: "custom", path: ["drafts"], message: "cardId 重复" });
+  if (new Set(d.marks.map(x => x.markId)).size !== d.marks.length) ctx.addIssue({ code: "custom", path: ["marks"], message: "markId 重复" });
   for (const draft of d.drafts) {
     if (draft.createdAt > d.updatedAt) ctx.addIssue({ code: "custom", path: ["updatedAt"], message: "updatedAt 早于草稿创建时间" });
+  }
+  for (const mark of d.marks) {
+    if (mark.createdAt > d.updatedAt) ctx.addIssue({ code: "custom", path: ["updatedAt"], message: "updatedAt 早于标记创建时间" });
   }
 });
 export type QaStagedDoc = z.output<typeof qaStagedDocSchema>;
 
 export function newStagedDoc(agentId: string): QaStagedDoc {
-  return { version: 1, agentId, nextStageSeq: 0, updatedAt: 0, drafts: [] };
+  return { version: 1, agentId, nextStageSeq: 0, updatedAt: 0, drafts: [], marks: [] };
+}
+
+/**
+ * R162：主聊问答入栏标记规范（仅在 mark_qa_topic 实际附着时注入，精简到 3 行）。
+ * 只有“用户明确提问、希望从 AI 获取解答/原理/信息/方案对比”才标记；传道信息/加需求/下指令/回执/反馈不调用。
+ */
+export function buildQaMarkPrompt(toolNames: readonly string[]): string | undefined {
+  if (!toolNames.includes(QA_MARK_TOOL)) return undefined;
+  return [
+    "【问答入栏标记规范】",
+    `1. 仅当用户在主聊天区明确提问、希望从你这里获取解答/原理/信息/方案对比，且本轮未发确认卡时，顺手调用 \`${QA_MARK_TOOL}({ title })\` 标记入「问答」面板；title 只填精炼问题短标题（≤80字）。`,
+    "2. 用户只是传达信息、追加需求、下指令、确认回执或普通反馈时不要调用；已发确认卡或专注页追问由程序自动入栏，无需重复标记；不要抄写回答正文，正常回复照常输出。",
+  ].join("\n");
 }
 
 type PlainFail = { ok: false };

@@ -1,19 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, sleep } from "./helpers.ts";
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, buildChoiceSubmitMessage, deriveChoiceCardView } from "../../shared/choices.ts";
 import { QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview } from "../../shared/qa-contract.ts";
 
 async function commitAnswer(h: Awaited<ReturnType<typeof createQaHarness>>, agentId: string, turnId: string, userText: string, aiText: string, card?: Record<string, unknown>) {
   h.startTurn(agentId, turnId);
   let staged: any;
+  const markInput = card ? null : {};
   if (card) {
     staged = await h.requestChoices(agentId, card);
     assert.equal(staged.ok, true, JSON.stringify(staged));
+  } else {
+    // R162：主聊真实问答必须显式 mark_qa_topic 才入栏；空提示标记保留既有确定性续问归并测试语义。
+    const marked = await h.requestMark(agentId, markInput);
+    assert.equal(marked.ok, true, JSON.stringify(marked));
   }
   h.endTurn(agentId);
   const entries = [userEntry(turnId, 1, userText)];
   if (card && staged) entries.push(toolEntry(turnId, 2, card, { callId: `call-${turnId}` }));
+  else if (markInput) entries.push(markToolEntry(turnId, 2, markInput, { callId: `call-mark-${turnId}` }));
   entries.push(assistantEntry(turnId, 3, aiText));
   // append preserving timeline order
   const existing = h.paseo.timelineEntries.get(agentId) ?? [];
@@ -90,11 +96,15 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
       action: "send_selected", selectedIds: ["opt-a"], note: "请优先处理", messageId: "session-workbench:choices:a1:c-1", submittedAt: now, sendFailed: false, delivery: "sent",
     });
     h.startTurn("a1", "t-3");
+    // R162：纯卡片回执默认不入栏；本用例要验证「已收录回合」的选择回传路由归并，故显式标记为本轮真实问答。
+    const receiptMark = await h.requestMark("a1", {});
+    assert.equal(receiptMark.ok, true, JSON.stringify(receiptMark));
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
       ...(h.paseo.timelineEntries.get("a1") ?? []),
       userEntry("t-3", 60, submitMsg, { messageId: "session-workbench:choices:a1:c-1", clientMessageId: "session-workbench:choices:a1:c-1" }),
-      assistantEntry("t-3", 61, "已按你的选择继续。"),
+      markToolEntry("t-3", 61, {}, { callId: "call-mark-t-3" }),
+      assistantEntry("t-3", 62, "已按你的选择继续。"),
     ]);
     await h.turnAfter("a1", "t-3");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
@@ -324,10 +334,12 @@ test("SW-T1 mark_read: 仅蓝可已读、expectedRevision CAS 防旧已读吞新
     // 新 AI 回合重开同主题为蓝；旧 revision 已读不得吞新回复
     now += 1000;
     h.startTurn("a1", "t-2");
+    const againMark = await h.requestMark("a1", {});
+    assert.equal(againMark.ok, true, JSON.stringify(againMark));
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
       ...(h.paseo.timelineEntries.get("a1") ?? []),
-      userEntry("t-2", 50, "再问一次"), assistantEntry("t-2", 51, "新回复未读"),
+      userEntry("t-2", 50, "再问一次"), markToolEntry("t-2", 51, {}, { callId: "call-mark-t-2" }), assistantEntry("t-2", 52, "新回复未读"),
     ]);
     await h.turnAfter("a1", "t-2");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
@@ -502,11 +514,15 @@ test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revisio
   try {
     for (let i = 1; i <= 11; i += 1) {
       h.startTurn("a1", `t-${i}`);
+      // R162：每轮主聊续问显式 mark_qa_topic（空提示走唯一可行动主题确定性归并）。
+      const marked = await h.requestMark("a1", {});
+      assert.equal(marked.ok, true, JSON.stringify(marked));
       h.endTurn("a1");
       h.paseo.setTimeline("a1", [
         ...(h.paseo.timelineEntries.get("a1") ?? []),
         userEntry(`t-${i}`, i * 10, i === 1 ? "最早的问题" : `连续追问 ${i}`),
-        assistantEntry(`t-${i}`, i * 10 + 1, `回答 ${i}`),
+        markToolEntry(`t-${i}`, i * 10 + 1, {}, { callId: `call-mark-t-${i}` }),
+        assistantEntry(`t-${i}`, i * 10 + 2, `回答 ${i}`),
       ]);
       await h.turnAfter("a1", `t-${i}`);
       now += 1000;
