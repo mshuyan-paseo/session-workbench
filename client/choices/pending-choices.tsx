@@ -31,6 +31,11 @@ type QaActionRequest =
   | { action: "mark_read"; answerId: string }
   | { action: "mark_all_read" };
 
+/** R134 SW-S2：回答版本签名（用于本地已读 tombstone 识别“服务端重新出现不同版本”）。 */
+function qaItemVersion(item: Pick<QaAnswerItem, "createdAt" | "updatedAt" | "read">): string {
+  return `${item.createdAt}:${item.updatedAt}:${item.read ? 1 : 0}`;
+}
+
 export interface PendingChoiceState {
   doc: ChoicesDoc | null;
   summary: PendingChoicesSummary;
@@ -286,15 +291,40 @@ function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onTogg
  */
 export function PendingChoicesPanel({ agentId, theme, layout, close, host }: PluginComposerPillPopoverProps) {
   const hostId = host?.id ?? "web";
-  const { summary, pendingViews, qaSummary, qaItems } = usePendingChoiceState(agentId, hostId);
+  const { summary, pendingViews, qaItems } = usePendingChoiceState(agentId, hostId);
   const qaRpc = useRpc(qaAnswersRpc);
   const compact = Boolean(layout?.compact);
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const pendingCount = summary.count;
-  const totalAnswers = qaSummary.totalAnswers;
-  const unreadCount = qaSummary.unreadCount;
+  // R134 SW-S2：mark_read / mark_all_read RPC 成功后立即写本地已读 tombstone（乐观隐藏），
+  // 直到宿主 metadata 广播追上（该条从 props 真正消失）；切会话或同 id 出现不同版本时自动清理。
+  // 注意：这里必须在任何提前 return 之前调用全部 hooks，保证渲染顺序稳定。
+  const [, bumpTombstones] = useReducer((count: number) => count + 1, 0);
+  const tombstonesRef = useRef<Map<string, string>>(new Map());
+  const tombstoneAgentRef = useRef(agentId);
+  if (tombstoneAgentRef.current !== agentId) {
+    tombstoneAgentRef.current = agentId;
+    tombstonesRef.current.clear();
+  }
+  const tombstoneMap = tombstonesRef.current;
+  const presentIds = new Set(qaItems.map(item => item.answerId));
+  for (const id of [...tombstoneMap.keys()]) {
+    if (!presentIds.has(id)) tombstoneMap.delete(id); // 已从 props 真正消失 → 清理 tombstone
+  }
+  const visibleQaItems: QaAnswerItem[] = [];
+  for (const item of qaItems) {
+    const stamped = tombstoneMap.get(item.answerId);
+    if (stamped !== undefined) {
+      if (stamped === qaItemVersion(item)) continue; // 同一版本仍在 props 中（广播未到）：乐观隐藏/不可再点
+      tombstoneMap.delete(item.answerId); // 服务端重新出现不同版本：自动清理并恢复展示
+    }
+    visibleQaItems.push(item);
+  }
+  // 展示/计数/自动关闭/自动展开均以乐观可见集合为准（其他未读回答不受影响）。
+  const totalAnswers = visibleQaItems.length;
+  const unreadCount = visibleQaItems.filter(item => !item.read).length;
   const both = pendingCount > 0 && totalAnswers > 0;
   const pendingKey = summary.cardIds.join("|");
   const listMaxHeight = compact ? MOBILE_LIST_MAX_HEIGHT : DESKTOP_LIST_MAX_HEIGHT;
@@ -302,13 +332,13 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
   const [expandedId, setExpandedId] = useState<string | null>(() => summary.cardIds[0] ?? null);
   const [activeTab, setActiveTab] = useState<"pending" | "answers">(() => (pendingCount > 0 ? "pending" : "answers"));
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
-    const first = qaItems.find(item => !item.read) ?? qaItems[0];
+    const first = visibleQaItems.find(item => !item.read) ?? visibleQaItems[0];
     return new Set(first ? [first.answerId] : []);
   });
   // O-01：逐条记录已观察到的修订状态（updatedAt/read）与用户主动折叠的修订签名。
   // 新到未读、已有回答原位更新重标未读（updatedAt 变更）、已读→未读均自动展开；仅对用户主动折叠的本次修订保持折叠。
   const seenStatesRef = useRef<Map<string, { updatedAt: number; read: boolean }>>(
-    new Map(qaItems.map(item => [item.answerId, { updatedAt: item.updatedAt, read: item.read }])),
+    new Map(visibleQaItems.map(item => [item.answerId, { updatedAt: item.updatedAt, read: item.read }])),
   );
   const dismissedRevisionRef = useRef<Map<string, string>>(new Map());
   const [detailOpen, setDetailOpen] = useState<Record<string, boolean>>({});
@@ -347,14 +377,14 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
   // R127：若先前展开的项（唯一或全部）被移除，必须回退展开下一条最新回答（未读优先/否则最新一条），
   // 即使用户此前手动折叠过该下一条也要重新展开，保证标已读移除当前条后自然接续阅读下一条；
   // 用户主动折叠全部时 prev.size===0 且非首次加载仍不触发回退，保持 O-01 同版折叠不被强行展开。
-  const qaStateKey = qaItems.map(item => `${item.answerId}:${item.updatedAt}:${item.read ? 1 : 0}`).join("|");
+  const qaStateKey = visibleQaItems.map(item => `${item.answerId}:${item.updatedAt}:${item.read ? 1 : 0}`).join("|");
   useEffect(() => {
-    const ids = new Set(qaItems.map(item => item.answerId));
+    const ids = new Set(visibleQaItems.map(item => item.answerId));
     const previousStates = seenStatesRef.current;
     const hadItems = previousStates.size > 0;
     const nextStates = new Map<string, { updatedAt: number; read: boolean }>();
     const freshUnread: string[] = [];
-    for (const item of qaItems) {
+    for (const item of visibleQaItems) {
       const previous = previousStates.get(item.answerId);
       nextStates.set(item.answerId, { updatedAt: item.updatedAt, read: item.read });
       const revised = !previous || previous.updatedAt !== item.updatedAt;
@@ -375,8 +405,8 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       for (const id of freshUnread) {
         if (ids.has(id) && !dismissedRevisionRef.current.has(id)) next.add(id);
       }
-      if (next.size === 0 && qaItems.length > 0 && (prev.size > 0 || !hadItems)) {
-        const first = qaItems.find(item => !item.read) ?? qaItems[0];
+      if (next.size === 0 && visibleQaItems.length > 0 && (prev.size > 0 || !hadItems)) {
+        const first = visibleQaItems.find(item => !item.read) ?? visibleQaItems[0];
         if (first) next.add(first.answerId);
       }
       if (next.size === prev.size && [...next].every(id => prev.has(id))) return prev;
@@ -412,12 +442,39 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
 
   async function runQaAction(key: string, input: QaActionRequest) {
     if (operatingRef.current) return;
+    // R134 SW-S2：同一回答已由本地 tombstone 标记为已读成功但广播未到 → 直接忽略第二次点击，绝不重发 RPC。
+    const blockedByTombstone = (answerId: string): boolean => {
+      const stamped = tombstonesRef.current.get(answerId);
+      if (stamped === undefined) return false;
+      const current = qaItems.find(item => item.answerId === answerId);
+      return current !== undefined && stamped === qaItemVersion(current);
+    };
+    if (input.action === "mark_read" && blockedByTombstone(input.answerId)) return;
+    if (input.action === "mark_all_read" && !qaItems.some(item => !blockedByTombstone(item.answerId))) return;
     operatingRef.current = true;
     setBusyKey(key);
     setError(null);
     try {
       const result = await qaRpc({ agentId, ...input } as QaControlInput);
-      if (result && result.ok === false) setError(formatDisplayError(result.error));
+      if (result && result.ok === false) {
+        setError(formatDisplayError(result.error));
+      } else if (tombstoneAgentRef.current === agentId) {
+        // 仅在 RPC 明确成功（非 {ok:false} 且未抛错）后写 tombstone；失败保持可重试、不隐藏。
+        const targets = input.action === "mark_all_read"
+          ? qaItems.map(item => item.answerId)
+          : [input.answerId];
+        let changed = false;
+        for (const answerId of targets) {
+          const item = qaItems.find(entry => entry.answerId === answerId);
+          if (!item) continue;
+          const version = qaItemVersion(item);
+          if (tombstonesRef.current.get(answerId) !== version) {
+            tombstonesRef.current.set(answerId, version);
+            changed = true;
+          }
+        }
+        if (changed) bumpTombstones();
+      }
     } catch (err) {
       setError(formatDisplayError(err));
     } finally {
@@ -427,7 +484,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
   }
 
   function toggleExpanded(answerId: string) {
-    const item = qaItems.find(entry => entry.answerId === answerId);
+    const item = visibleQaItems.find(entry => entry.answerId === answerId);
     setExpandedIds(prev => {
       const next = new Set(prev);
       if (next.has(answerId)) {
@@ -637,9 +694,9 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
           contentContainerStyle={{ gap: 8, paddingBottom: 4 }}
           keyboardShouldPersistTaps="handled"
         >
-          {qaItems.length === 0 ? (
+          {visibleQaItems.length === 0 ? (
             <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>暂无 AI 回答</Text>
-          ) : qaItems.map(item => (
+          ) : visibleQaItems.map(item => (
             <QaAnswerCard
               key={item.answerId}
               item={item}

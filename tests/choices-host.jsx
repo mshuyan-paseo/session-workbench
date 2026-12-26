@@ -242,16 +242,40 @@ controls.clearChoices = (agentId) => {
 const QA_METADATA_KEY = 'session-workbench-qa-answers';
 const QA_RPC_NAME = 'session-workbench.qa-answers.control';
 controls.clearQaAnswers = (agentId) => {
+  qaPendingWrites.delete(agentId);
   const meta = readMeta(agentId);
   delete meta[QA_METADATA_KEY];
   localStorage.setItem(metaKey(agentId), JSON.stringify(meta));
   emit();
 };
-controls.qaDoc = agentId => readMeta(agentId)[QA_METADATA_KEY] ?? null;
+const qaPendingWrites = new Map();
+function effectiveQaMeta(agentId) { return qaPendingWrites.get(agentId) ?? readMeta(agentId); }
+controls.qaDoc = agentId => effectiveQaMeta(agentId)[QA_METADATA_KEY] ?? null;
 let qaFailure = null;
 let qaDelayMs = 0;
+// R134-S2：仅测试用——模拟 RPC 成功落盘但宿主 metadata 广播延迟到达客户端（tombstone 回归专用）。
+let qaBroadcastDelayMs = 0;
 controls.failNextQaRpc = msg => { qaFailure = msg; };
 controls.delayNextQaRpc = ms => { qaDelayMs = ms; };
+controls.delayNextQaBroadcast = ms => { qaBroadcastDelayMs = Math.max(0, Number(ms) || 0); };
+function commitQaMetadata(agentId, patch) {
+  const delay = qaBroadcastDelayMs;
+  qaBroadcastDelayMs = 0;
+  const next = { ...effectiveQaMeta(agentId), ...patch };
+  if (delay <= 0) {
+    qaPendingWrites.delete(agentId);
+    controls.setAgentMetadata(agentId, patch);
+    return;
+  }
+  // 服务端账本已更新（qaPendingWrites 让后续 RPC 看到最新版本），但本页 useAgent 的 localStorage 广播晚 delay ms 才到。
+  qaPendingWrites.set(agentId, next);
+  setTimeout(() => {
+    if (qaPendingWrites.get(agentId) !== next) return;
+    qaPendingWrites.delete(agentId);
+    localStorage.setItem(metaKey(agentId), JSON.stringify(next));
+    emit();
+  }, delay);
+}
 function sortQaIds(items) {
   return Object.keys(items).sort((a, b) => {
     const delta = (items[b].updatedAt ?? 0) - (items[a].updatedAt ?? 0);
@@ -428,7 +452,7 @@ function doQaRpc(input) {
   if (input.action === 'mark_all_read') {
     if (Object.keys(doc.items ?? {}).length === 0) return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
     // 清空 items/order 但保留 doc.seq；旧版 read:true 残留也一并清空。
-    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items: {}, order: [] } });
+    commitQaMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items: {}, order: [] } });
     return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
   }
   const answerId = input.answerId;
@@ -438,13 +462,13 @@ function doQaRpc(input) {
     const items = { ...doc.items };
     delete items[answerId];
     const order = (doc.order ?? Object.keys(doc.items)).filter(id => id !== answerId);
-    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items, order } });
+    commitQaMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items, order } });
     return Promise.resolve({ ok: true, ...countOf(items), item: current });
   }
   if (input.action === 'mark_unread') {
     if (current.read !== true) return Promise.resolve({ ok: true, ...countOf(doc.items) });
     const items = { ...doc.items, [answerId]: { ...current, read: false, readAt: null } };
-    controls.setAgentMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
+    commitQaMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items } });
     return Promise.resolve({ ok: true, ...countOf(items), item: items[answerId] });
   }
   return Promise.reject(new Error('unexpected qa action ' + input.action));

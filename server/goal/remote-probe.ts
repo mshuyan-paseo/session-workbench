@@ -18,6 +18,15 @@ export interface RequirementChildrenProbe {
   observation: RequirementWakeObservation;
 }
 
+export interface RequirementChildrenProbeOptions {
+  /**
+   * R134 SW-H1：调用方已确认当前没有任何可推进（可能空着/在办）或待确认失联的需求时，
+   * 子会话事实不影响判定 → 直接跳过本机与远端主机 BFS（零 hosts.list / hosts.client / agents.list），
+   * 返回完整空观测（无子会话、目录/本机覆盖完整、无远端缺口）。
+   */
+  skip?: boolean;
+}
+
 interface ProbedRemoteChild {
   agentId: string;
   status: string;
@@ -384,7 +393,14 @@ interface RemoteBfsSlot {
  * - 每台在线远端全程只取一个 routed client 并在 finally 统一 dispose 恰一次；离线/失败/本机任一查询失败或目录畸形
  *   → 覆盖不完整（纯函数把空着记未知；顺序硬约束只用已观测到的 expired 证据）；无 hosts API 替身按仅本机覆盖。
  */
-export async function probeRequirementChildren(api: GoalPaseoApi, parentId: string): Promise<RequirementChildrenProbe> {
+export async function probeRequirementChildren(
+  api: GoalPaseoApi,
+  parentId: string,
+  options: RequirementChildrenProbeOptions = {},
+): Promise<RequirementChildrenProbe> {
+  if (options.skip === true) {
+    return { children: [], observation: { directoryOk: true, localComplete: true, remotes: [] } };
+  }
   const directory = await (async (): Promise<{ ok: boolean; selfId?: string; hosts: ReadonlyArray<GoalHostRow> }> => {
     const hostsApi = api.hosts;
     if (!hostsApi?.list) return { ok: true, hosts: [] };

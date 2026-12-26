@@ -37,7 +37,7 @@ export interface AskGuardOffer {
 
 export interface AskGuardEvaluator {
   onTurnBefore(event: { agent: { id: string }; turnId: string | null }): void;
-  evaluate(event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext): Promise<AskGuardOffer | null>;
+  evaluate(event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext, facts?: AskGuardTurnFacts): Promise<AskGuardOffer | null>;
   /** 最近一次读取到的持久 pending 状态（供 GoalEngine 决定是否需要走恢复/重试 refresh，避免每个纯进度回合多一次 refresh）。 */
   hasObservedPending?(agentId: string): boolean;
   dispose(): Promise<void>;
@@ -53,7 +53,7 @@ export interface AskWithoutCardGuardOptions {
   maxConcurrent?: number;
 }
 
-interface AskGuardAgentSnapshot {
+export interface AskGuardAgentSnapshot {
   id?: string;
   status?: string;
   nextTurnPending?: boolean;
@@ -66,7 +66,7 @@ interface AskGuardAgentSnapshot {
   metadata?: Readonly<Record<string, unknown>> | null;
 }
 
-interface AskGuardTimelineEntry {
+export interface AskGuardTimelineEntry {
   turnId?: string | null;
   timestamp?: string;
   seqStart?: number;
@@ -76,6 +76,20 @@ interface AskGuardTimelineEntry {
     messageId?: unknown;
     clientMessageId?: unknown;
   } | null;
+}
+
+/**
+ * R134 SW-H2：调用方（GoalEngine）在 turn.after 已经取得的只读事实。
+ * 完整提供时 evaluate 直接复用（零重复 refresh / timeline.refetch）；缺失或畸形时自动回退自取。
+ */
+export interface AskGuardTurnFacts {
+  /** 引擎已 refresh 的权威会话快照（至少含 status 与 metadata，可含 labels/parentAgentId/archived 等）。 */
+  snapshot: AskGuardAgentSnapshot & { status?: string };
+  /** 引擎已 refetch 的整回合（或尾页）时间线条目；与 R125 守卫自取的 raw entries 同形。 */
+  entries?: readonly AskGuardTimelineEntry[];
+  /** 引擎已提取的 assistant 文本；entries 已含 assistant_message 时同样可用作缺省兜底。 */
+  assistantText?: string;
+  turnId?: string | null;
 }
 
 type RaceResult<T> =
@@ -176,15 +190,25 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
   }
 
   /** 只读评估：满足全部高精度条件时返回候选供 GoalEngine 统一协调；任何失败/超时/关闭都返回 null。 */
-  async evaluate(event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext): Promise<AskGuardOffer | null> {
+  async evaluate(event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext, facts?: AskGuardTurnFacts): Promise<AskGuardOffer | null> {
     if (this.disposed) return null;
     if (this.active >= this.maxConcurrent) {
       this.note(`并发已达上限（${this.maxConcurrent}），本回合跳过检查（非致命）`);
       return null;
     }
     this.active += 1;
+    // R134 SW-S1：调用方仍由下面的 race 短超时快速返回，但全局槽位属于“真实在途的 collect()”。
+    // collect() 不可取消；只有它最终落定（resolve 或 reject）才归还槽位，迟到拒绝由同一回收链吸收为已处理。
+    const work = this.collect(event, context, facts);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      this.active = Math.max(0, this.active - 1);
+    };
+    void work.then(release, release);
     try {
-      const result = await this.race(this.collect(event, context), this.timeoutMs);
+      const result = await this.race(work, this.timeoutMs);
       if (result.kind === "value") return result.value;
       if (result.kind === "timeout") {
         this.note(`评估超时（${this.timeoutMs}ms），本回合放弃检查（非致命）`);
@@ -194,11 +218,13 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
       this.fail("评估", result.error);
       return null;
     } finally {
-      this.active = Math.max(0, this.active - 1);
+      // 注意：这里有意不归还槽位——超时/取消只结束等待外壳，底层 collect() 仍在途时必须继续占槽。
+      // 正常完成时 release 已由 work.then 按注册顺序先执行；超时/取消时由它迟到落定后执行。
+      void released;
     }
   }
 
-  private async collect(event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext): Promise<AskGuardOffer | null> {
+  private async collect(event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext, providedFacts?: AskGuardTurnFacts): Promise<AskGuardOffer | null> {
     if (this.disposed) return null;
     const agentId = typeof event?.agent?.id === "string" ? event.agent.id : "";
     if (!agentId) return null;
@@ -219,21 +245,27 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
     }
     if (this.disposed) return null;
 
-    const paseo = context?.paseo as any;
+    // R134 SW-H2：优先复用引擎已取得的只读事实；仅当未提供/不完整时才走原来的自取链路。
+    const supplied = this.isCompleteFacts(providedFacts, agentId) ? providedFacts! : null;
     let ref: any;
-    try {
-      ref = paseo?.agents?.ref?.(agentId);
-      if (!ref || typeof ref.refresh !== "function") return null;
-    } catch (error) {
-      this.fail("宿主句柄获取", error);
-      return null;
-    }
     let snapshot: AskGuardAgentSnapshot | null | undefined;
-    try {
-      snapshot = ((await ref.refresh()) as { agent?: AskGuardAgentSnapshot | null } | null)?.agent;
-    } catch (error) {
-      this.fail("会话快照读取", error);
-      return null;
+    if (supplied) {
+      snapshot = supplied.snapshot;
+    } else {
+      const paseo = context?.paseo as any;
+      try {
+        ref = paseo?.agents?.ref?.(agentId);
+        if (!ref || typeof ref.refresh !== "function") return null;
+      } catch (error) {
+        this.fail("宿主句柄获取", error);
+        return null;
+      }
+      try {
+        snapshot = ((await ref.refresh()) as { agent?: AskGuardAgentSnapshot | null } | null)?.agent;
+      } catch (error) {
+        this.fail("会话快照读取", error);
+        return null;
+      }
     }
     if (this.disposed || !snapshot) return null;
     if (isArchivedSnapshot(snapshot)) return null;
@@ -241,17 +273,24 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
     if (!(snapshot.status === "idle" || snapshot.status === "closed")) return null;
     if (snapshot.nextTurnPending === true) return null;
 
-    if (!ref.timeline || typeof ref.timeline.refetch !== "function") return null;
-    let page: { entries?: readonly AskGuardTimelineEntry[] | null } | null | undefined;
-    try {
-      page = await ref.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
-    } catch (error) {
-      this.fail("回合时间线读取", error);
-      return null;
+    let rawEntries: readonly AskGuardTimelineEntry[];
+    if (supplied) {
+      rawEntries = Array.isArray(supplied.entries) ? supplied.entries : [];
+    } else {
+      if (!ref.timeline || typeof ref.timeline.refetch !== "function") return null;
+      let page: { entries?: readonly AskGuardTimelineEntry[] | null } | null | undefined;
+      try {
+        page = await ref.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      } catch (error) {
+        this.fail("回合时间线读取", error);
+        return null;
+      }
+      if (this.disposed) return null;
+      if (!page || !Array.isArray(page.entries)) return null;
+      rawEntries = page.entries;
     }
     if (this.disposed) return null;
-    if (!page || !Array.isArray(page.entries)) return null;
-    const entries = page.entries.filter(entry => entry && entry.turnId === rawTurnId);
+    const entries = rawEntries.filter(entry => entry && entry.turnId === rawTurnId);
     if (entries.length === 0) return null;
 
     let lastAssistant: NonNullable<AskGuardTimelineEntry["item"]> | null = null;
@@ -261,6 +300,9 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
         lastAssistant = item;
         break;
       }
+    }
+    if (!lastAssistant && supplied && typeof supplied.assistantText === "string" && supplied.assistantText.length > 0) {
+      lastAssistant = { type: "assistant_message", text: supplied.assistantText };
     }
     if (!lastAssistant) return null;
 
@@ -329,6 +371,18 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
     this.pending.clear();
     this.baselines.clear();
     this.observedPending.clear();
+  }
+
+  /** R134 SW-H2：判断调用方提供的事实是否足以直接复用；任一关键字段缺失/畸形均回退自取。 */
+  private isCompleteFacts(facts: AskGuardTurnFacts | undefined, agentId: string): facts is AskGuardTurnFacts {
+    if (!facts || typeof facts !== "object") return false;
+    const snapshot = facts.snapshot;
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
+    if (typeof snapshot.status !== "string") return false;
+    if (typeof snapshot.id === "string" && snapshot.id.length > 0 && snapshot.id !== agentId) return false;
+    if (facts.entries !== undefined && !Array.isArray(facts.entries)) return false;
+    if (facts.entries === undefined && typeof facts.assistantText !== "string") return false;
+    return true;
   }
 }
 

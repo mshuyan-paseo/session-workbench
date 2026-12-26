@@ -126,6 +126,13 @@ export interface RequirementListResult {
   nudges: string[];
 }
 
+/** R134 SW-H1：同一份 metadata 快照同时派生的 open/all 需求读面（一次读取，两个口径）。 */
+export interface RequirementItemsSnapshot {
+  openItems: RequirementItem[];
+  allItems: RequirementItem[];
+  metadata: Readonly<Record<string, unknown>> | null;
+}
+
 export interface RequirementUpsertResult extends RequirementListResult {
   createdIds: string[];
   /** 本次事务实际被写入的既有条目：显式更新 + 因被等需求关闭而自动解除依赖的等待者。 */
@@ -1553,16 +1560,31 @@ export class RequirementService {
    * 无文档或已归档返回空数组；读取异常向上抛出由接线方安全降级。
    */
   async openItems(agentId: string): Promise<RequirementItem[]> {
-    const doc = await this.store.readSession(agentId);
-    if (!doc || doc.archivedAt !== null) return [];
-    return doc.items.filter(isOpenRequirement);
+    return (await this.itemsSnapshot(agentId)).openItems;
   }
 
   /** r2-6：需求全集（含 done/cancelled/已并入；归档会话按空处理）——仅供守卫识别曾登记过的子会话，防旧标签回退。 */
   async allItems(agentId: string): Promise<RequirementItem[]> {
-    const doc = await this.store.readSession(agentId);
-    if (!doc || doc.archivedAt !== null) return [];
-    return doc.items;
+    return (await this.itemsSnapshot(agentId)).allItems;
+  }
+
+  /**
+   * R134 SW-H1：合并读取 open/all 需求与 metadata 快照。
+   * - 提供 caller 已有的 metadata（GoalEngine 的权威 refresh 快照）→ 纯解析零 RPC；
+   * - 未提供 → 在共享串行事务内仅 refresh 一次，同一快照同时派生 openItems/allItems 与原 metadata。
+   * 无文档或归档文档与 openItems/allItems 既有口径一致返回空集合；损坏/归属不符照旧抛出。
+   */
+  async itemsSnapshot(agentId: string, metadata?: Readonly<Record<string, unknown>> | null): Promise<RequirementItemsSnapshot> {
+    const snapshot = metadata === undefined
+      ? await this.store.transaction(agentId, () => this.store.readSessionSnapshotLocked(agentId))
+      : this.store.parseSessionSnapshot(agentId, metadata);
+    const doc = snapshot.doc;
+    const items = doc && doc.archivedAt === null ? doc.items : [];
+    return {
+      openItems: items.filter(isOpenRequirement),
+      allItems: items,
+      metadata: snapshot.metadata,
+    };
   }
 
   /** agent.turn.before：会话有需求且曾被归档时，清除归档标记（宿主广播后客户端恢复展示）。 */

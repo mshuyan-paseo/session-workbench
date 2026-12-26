@@ -36,7 +36,7 @@ import {
   type GoalCadenceOverrides,
   type GoalFailureClassification,
 } from "../../shared/goal/cadence.ts";
-import { METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
+import { LEGACY_METADATA_KEY as REQUIREMENTS_LEGACY_METADATA_KEY, METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
 import { detectGoalMarker, latestInboundMessage, parseGoalCommand, type GoalCommand } from "../../shared/goal/parse.ts";
 import { effectiveBlockedBy, formatOpenRequirementsIndex, isOpenRequirement } from "../../shared/requirements.ts";
 import {
@@ -77,7 +77,7 @@ import {
   type AskGuardPending,
   type AskGuardState,
 } from "../../shared/ask-without-card.ts";
-import type { AskGuardEvaluator, AskGuardOffer } from "../ask-without-card-guard.ts";
+import type { AskGuardEvaluator, AskGuardOffer, AskGuardTurnFacts } from "../ask-without-card-guard.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
@@ -105,7 +105,7 @@ import {
   type GoalLiveSnapshot,
 } from "../../shared/goal/runtime.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
-import { CHOICES_METADATA_KEY, listActiveChoiceCardIds, summarizePendingChoices } from "../../shared/choices.ts";
+import { CHOICES_METADATA_KEY, isChildSessionSignals, listActiveChoiceCardIds, summarizePendingChoices } from "../../shared/choices.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
@@ -257,6 +257,28 @@ const realClock: GoalClock = {
   clearTimer: handle => clearTimeout(handle),
 };
 
+/** R134 SW-H1：同一份 metadata 快照派生的 open/all 需求读面（生产由 RequirementService.itemsSnapshot 提供）。 */
+export interface GoalRequirementSnapshot {
+  openItems: readonly RequirementItem[];
+  allItems: readonly RequirementItem[];
+  metadata?: Readonly<Record<string, unknown>> | null;
+}
+
+/** R134 SW-H3：宿主 agent.turn.* payload（PluginHookAgent 形状；metadata 由真实宿主提供）。 */
+export interface GoalTurnHookAgent {
+  id: string;
+  provider: string;
+  metadata?: Readonly<Record<string, unknown>> | null;
+  background?: unknown;
+  parentAgentId?: unknown;
+  parentAgent?: unknown;
+  labels?: Readonly<Record<string, unknown>> | null;
+  status?: string;
+  nextTurnPending?: boolean;
+  archived?: unknown;
+  archivedAt?: unknown;
+}
+
 export interface GoalEngineOptions {
   tx: MetadataTransactionManager;
   paseo?: GoalPaseoApi;
@@ -269,6 +291,8 @@ export interface GoalEngineOptions {
   maxRetries?: number;
   reconcileDebounceMs?: number;
   offlineLookbackUsers?: number;
+  /** R134 SW-H1：合并读取 open/all 需求与 metadata 快照；传入引擎已取得的 metadata 时零额外 RPC。 */
+  getRequirementSnapshot?: (agentId: string, metadata?: Readonly<Record<string, unknown>> | null) => Promise<GoalRequirementSnapshot>;
   getOpenRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
   /** r2-6：需求全集（含已关闭/已并入），守卫用其 assignees 锁定曾登记过的子会话、严禁回退旧标签。 */
   getAllRequirements?: (agentId: string) => Promise<readonly RequirementItem[]>;
@@ -335,6 +359,9 @@ export interface AgentRuntime {
   askRetryTimer: number | null;
   /** R125：是否存在已知持久 ask pending（避免纯进度回合在 reconcile 后再做无意义的恢复 refresh）。 */
   askPendingTracked: boolean;
+  /** R134 SW-H3：本回合是否已在 turn.before 确认走普通纯聊天快路径；只对同一 turnId 的 turn.after 生效。 */
+  ordinaryChatPending: boolean;
+  ordinaryChatTurnId: string | null;
 }
 
 const STOPPED_REASONS = new Set<GoalStopReason>(["user_stopped", "no_progress", "unrecoverable", "too_frequent", "retry_exhausted"]);
@@ -434,6 +461,11 @@ interface RequirementWakeEvaluation {
   decision: RequirementWakeDecision | null;
   projection: RequirementWakeProjectionDraft;
 }
+
+/** R134 SW-H1：投影发布计划（纯计算，供无写快速判定与事务内复核共用同一口径）。 */
+type RequirementWakeProjectionPlan =
+  | { kind: "keep" | "write"; admitted: true; projection: RequirementWakeProjection; refreshAt: number; shouldScheduleRefresh: boolean }
+  | { kind: "clear" | "noop"; admitted: false; refreshAt: null; shouldScheduleRefresh: false };
 
 /** R126 r2：专用 pending 经结构化租约 resolver 后的实际出站载荷。 */
 interface RequirementWakeDedicatedPayload {
@@ -557,6 +589,7 @@ export class GoalEngine {
         cancelMarkers: new Map(), timelineUnsub: null, openTurnId: null, finishedTurnIds: new Set(),
         turnSeqCounter: 0, seenTurnSeq: new Map(), latestOpenedTurnSeq: 0, latestCommittedTurnSeq: 0,
         askOffer: null, askRetryTimer: null, askPendingTracked: false,
+        ordinaryChatPending: false, ordinaryChatTurnId: null,
       };
       this.runtimes.set(agentId, rt);
     }
@@ -770,6 +803,8 @@ export class GoalEngine {
     this.clearAskRetryTimer(rt);
     rt.askOffer = null;
     rt.askPendingTracked = false;
+    rt.ordinaryChatPending = false;
+    rt.ordinaryChatTurnId = null;
     this.resetRuntimeFacts(rt);
     rt.rerun = false;
     rt.lastDoc = null;
@@ -1392,9 +1427,9 @@ export class GoalEngine {
     const rootReason = await this.rootRejection(agentId, caller);
     if (rootReason) return { ok: false, reason: rootReason };
     let openRequirementsOverride: { openIds: string[]; reason: string } | undefined;
-    if (status === "completed" && this.options.getOpenRequirements) {
+    if (status === "completed" && (this.options.getOpenRequirements || this.options.getRequirementSnapshot)) {
       let openItems: readonly RequirementItem[] = [];
-      try { openItems = await this.options.getOpenRequirements(agentId); } catch (error) { this.fail("未闭需求读取", error); }
+      try { openItems = await this.readOpenRequirements(agentId); } catch (error) { this.fail("未闭需求读取", error); }
       if (openItems.length > 0) {
         if (override.allowOpenRequirements !== true) {
           const list = openItems.map(item =>
@@ -1540,16 +1575,140 @@ export class GoalEngine {
     await this.reconcile(agentId, { kind: "hook" });
   }
 
-  async onTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<void> {
+  // ---- R134 SW-H3：普通无目标/无需求账本/无待确认卡/非 /goal 的顶层聊天快路径 ----
+
+  private eventMetadataOf(agent: GoalTurnHookAgent | null | undefined): Readonly<Record<string, unknown>> | undefined {
+    const metadata = (agent as { metadata?: unknown } | null | undefined)?.metadata;
+    return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+      ? metadata as Readonly<Record<string, unknown>>
+      : undefined;
+  }
+
+  /**
+   * 仅当宿主 payload 明确携带 metadata 快照（真实 PluginHookAgent 恒有；旧单测省略时保持原完整链路），
+   * 且可确定性确认：顶层、非后台/子会话、无目标文档、无需求账本（新旧键皆无）、无待确认卡、无 ask pending、无残留投影。
+   * /goal 指令由调用方在 turn.before / turn.after 读取时间线后排除。
+   */
+  private ordinaryChatEligible(agent: GoalTurnHookAgent | null | undefined): boolean {
+    try {
+      if (!agent || typeof agent !== "object") return false;
+      const metadata = this.eventMetadataOf(agent);
+      if (!metadata) return false;
+      if (agent.background === true) return false;
+      if (isChildSessionSignals({ labels: agent.labels, parentAgentId: agent.parentAgentId, parentAgent: agent.parentAgent })) return false;
+      if (metadata[GOAL_METADATA_KEY] !== undefined && metadata[GOAL_METADATA_KEY] !== null) return false;
+      const legacyKey = REQUIREMENTS_LEGACY_METADATA_KEY as string;
+      if (metadata[REQUIREMENTS_METADATA_KEY] !== undefined && metadata[REQUIREMENTS_METADATA_KEY] !== null) return false;
+      if (metadata[legacyKey] !== undefined && metadata[legacyKey] !== null) return false;
+      if (summarizePendingChoices(metadata[CHOICES_METADATA_KEY], this.clock.now(), agent.id).count > 0) return false;
+      if (readAskGuardState(metadata).pending) return false;
+      const residualProjection = metadata[REQUIREMENT_WAKE_PROJECTION_METADATA_KEY];
+      if (residualProjection !== undefined && residualProjection !== null) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private markFastTurnFinished(rt0: AgentRuntime, turnId: string | null): void {
+    if (turnId === null) return;
+    this.rememberFinishedTurn(rt0, turnId);
+    rt0.cancelMarkers.delete(turnId);
+    const seq = rt0.seenTurnSeq.get(turnId) ?? this.allocateTurnSeq(rt0, turnId, false);
+    rt0.latestCommittedTurnSeq = Math.max(rt0.latestCommittedTurnSeq, seq);
+    rt0.openTurnId = null;
+  }
+
+  /**
+   * R134 SW-H3 + H2：普通纯聊天 completed 回合只做最小必需读取：
+   * - 1 次权威 timeline.refetch（取整回合 entries / 排除 /goal 指令 / 提取 assistant 文本）；
+   * - 若启用 R125 守卫：1 次权威 refresh 得完整快照（含 status/labels），连同 entries/assistantText 交给 evaluate 复用（H2）。
+   * 无目标/需求事务、无基线 refresh、无 reconcile、无 projection 读取/写入。
+   * 返回 {handled:false} 表示读取后发现 /goal 指令或会话已不满足快路径条件 → 回落完整原链路（不丢任何行为）。
+   */
+  private async processOrdinaryChatAfter(
+    event: { agent: GoalTurnHookAgent; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean },
+    rt0: AgentRuntime,
+  ): Promise<{ handled: false } | { handled: true; post?: () => Promise<void> | void }> {
+    const agentId = event.agent.id;
+    const outcomeKind = event.outcome?.kind ?? "unknown";
+    if (outcomeKind !== "completed") {
+      rt0.askOffer = null;
+      this.markFastTurnFinished(rt0, event.turnId);
+      return { handled: true };
+    }
+    let rawEntries: readonly GoalTimelineEntry[];
+    try {
+      const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      rawEntries = Array.isArray(page?.entries) ? page!.entries! : [];
+    } catch (error) {
+      this.fail("普通聊天回合观察", error);
+      rt0.askOffer = null;
+      this.markFastTurnFinished(rt0, event.turnId);
+      return { handled: true };
+    }
+    if (this.disposed) return { handled: true };
+    const entries = event.turnId === null ? rawEntries : rawEntries.filter(entry => entry.turnId === event.turnId);
+    const text = lastUserMessageText(entries);
+    const command = text === null ? null : parseGoalCommand(text);
+    if (command) return { handled: false }; // /goal 指令交给完整原链路处理（applyCommand/启动/幂等/续跑）
+    const assistantText = entries
+      .filter(entry => entry.item?.type === "assistant_message" && typeof entry.item.text === "string")
+      .map(entry => entry.item!.text as string).join("\n");
+    let askOffer: AskGuardOffer | null = null;
+    if (this.askGuard && event.turnId !== null) {
+      let snapshot: GoalAgentSnapshot | null | undefined;
+      try {
+        snapshot = ((await this.api().agents.ref(agentId).refresh()) as { agent?: GoalAgentSnapshot | null } | null)?.agent;
+      } catch (error) {
+        this.fail("普通聊天回合后处理", error);
+      }
+      if (snapshot) {
+        // 权威快照复核：回合进行中若新建了待确认卡/ask pending/目标/需求，或该会话实为子会话/后台 → 回落完整链路。
+        const stillOrdinary = this.ordinaryChatEligible({
+          id: agentId,
+          provider: snapshot.provider ?? event.agent.provider,
+          metadata: snapshot.metadata,
+          labels: snapshot.labels,
+          background: (snapshot as { background?: unknown }).background ?? event.agent.background,
+          parentAgentId: (snapshot as { parentAgentId?: unknown }).parentAgentId ?? event.agent.parentAgentId,
+          parentAgent: (snapshot as { parentAgent?: unknown }).parentAgent ?? event.agent.parentAgent,
+          status: snapshot.status,
+          nextTurnPending: snapshot.nextTurnPending,
+        });
+        if (!stillOrdinary) return { handled: false };
+        if (!this.disposed) {
+          try {
+            const facts: AskGuardTurnFacts = { snapshot: snapshot as AskGuardTurnFacts["snapshot"], entries: rawEntries, assistantText, turnId: event.turnId };
+            askOffer = await this.askGuard.evaluate(event as any, { paseo: this.api() as any, signal: new AbortController().signal }, facts);
+          } catch (error) {
+            this.fail("提问未发卡守卫评估", error);
+          }
+        }
+        const rtNow = this.runtimes.get(agentId) ?? rt0;
+        rtNow.askOffer = askOffer;
+        if (this.askGuard.hasObservedPending?.(agentId) === true) rtNow.askPendingTracked = true;
+      }
+    }
+    this.markFastTurnFinished(rt0, event.turnId);
+    const post = this.askGuard ? async (): Promise<void> => {
+      if (!this.disposed) await this.settleAskAfterTurn(agentId);
+    } : undefined;
+    return { handled: true, ...(post ? { post } : {}) };
+  }
+
+  async onTurnBefore(event: { agent: GoalTurnHookAgent; turnId: string | null }): Promise<void> {
     if (this.disposed) return;
     await this.enqueueLifecycle(event.agent.id, () => this.processTurnBefore(event));
   }
 
-  private async processTurnBefore(event: { agent: { id: string; provider: string }; turnId: string | null }): Promise<(() => Promise<void> | void) | void> {
+  private async processTurnBefore(event: { agent: GoalTurnHookAgent; turnId: string | null }): Promise<(() => Promise<void> | void) | void> {
     if (this.disposed) return;
     const agentId = event.agent.id;
     const rtBefore = this.runtimeOf(agentId);
     rtBefore.openTurnId = event.turnId;
+    rtBefore.ordinaryChatPending = false;
+    rtBefore.ordinaryChatTurnId = null;
     if (event.turnId !== null) this.allocateTurnSeq(rtBefore, event.turnId, true);
     let shouldReconcile = false;
     let deferredControl: "resume" | "pause" | "cancel" | null = null;
@@ -1557,7 +1716,22 @@ export class GoalEngine {
     try {
       const rt = this.runtimes.get(agentId);
       if (rt) rt.guardOpportunity = null;
-      await this.captureRequirementBaseline(agentId);
+      const eventMetadata = this.eventMetadataOf(event.agent);
+      if (this.ordinaryChatEligible(event.agent)) {
+        // 宿主 payload 的 metadata 快照已确定性确认：顶层、无目标/需求账本/待确认卡/ask pending/残留投影。
+        // 跳过需求基线读取、回合前事务与 hook 后 reconcile（零 RPC）；/goal 指令统一在 turn.after 的
+        // 最小时间线读取中识别并回落完整链路启动，绝不吞指令。
+        const rtNow = this.runtimes.get(agentId);
+        if (rtNow) {
+          rtNow.ordinaryChatPending = true;
+          rtNow.ordinaryChatTurnId = event.turnId;
+          rtNow.requirementBaseline = null;
+          rtNow.guardOpportunity = null;
+          rtNow.askOffer = null;
+          return;
+        }
+      }
+      await this.captureRequirementBaseline(agentId, eventMetadata);
       await this.settleRemoteCaptures(agentId);
       const entries = await this.turnEntries(agentId, event.turnId);
       const text = lastUserMessageText(entries);
@@ -1638,12 +1812,12 @@ export class GoalEngine {
     };
   }
 
-  async onTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
+  async onTurnAfter(event: { agent: GoalTurnHookAgent; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<void> {
     if (this.disposed) return;
     await this.enqueueLifecycle(event.agent.id, () => this.processTurnAfter(event));
   }
 
-  private async processTurnAfter(event: { agent: { id: string; provider: string }; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<(() => Promise<void> | void) | void> {
+  private async processTurnAfter(event: { agent: GoalTurnHookAgent; turnId: string | null; outcome: { kind: string; error?: { message?: string; code?: string }; reason?: string }; recovered?: boolean }): Promise<(() => Promise<void> | void) | void> {
     if (this.disposed) return;
     const agentId = event.agent.id;
     const rt0 = this.runtimeOf(agentId);
@@ -1661,6 +1835,17 @@ export class GoalEngine {
         return;
       }
     }
+    // R134 SW-H3：仅对 turn.before 已确认且权威 payload 仍满足普通纯聊天条件的同一 turnId 走快路径；
+    // 若回合中新建卡片/目标/需求或读到 /goal 指令，processOrdinaryChatAfter 返回 handled:false 并回落完整业务。
+    const fastArmed = rt0.ordinaryChatPending && rt0.ordinaryChatTurnId === event.turnId && this.ordinaryChatEligible(event.agent);
+    if (rt0.ordinaryChatPending) {
+      rt0.ordinaryChatPending = false;
+      rt0.ordinaryChatTurnId = null;
+    }
+    if (fastArmed) {
+      const fast = await this.processOrdinaryChatAfter(event, rt0);
+      if (fast.handled) return fast.post;
+    }
     const wasOpenTurn = event.turnId !== null && rt0.openTurnId === event.turnId;
     let committed = false;
     let idempotentTerminal = false;
@@ -1669,10 +1854,15 @@ export class GoalEngine {
     let handledForTurn: string[] = [];
     let handledReliable = true;
     let outcomeKind = "unknown";
+    // R134 SW-H2：保存引擎在 turn.after 已取得的权威快照/整回合 entries/assistant 文本，供 R125 守卫评估复用。
+    let authoritativeSnap: GoalAgentSnapshot | undefined;
+    let guardObservedEntries: readonly GoalTimelineEntry[] | null = null;
+    let guardAssistantText: string | null = null;
     this.beginOperation(agentId);
     try {
       await this.settleRemoteCaptures(agentId);
       const observed = await this.turnObservation(agentId, event.turnId);
+      guardObservedEntries = observed.rawEntries;
       // R89-R3：seenSeq 已知且未在入口淘汰的回合由内存序证明不旧（含 C 已 before 但 tail 暂未追上的在线新回合），
       // 直接免于冷启动歧义核查；未见过的回合若 observed.latest===event，则宿主权威证实它就是最新整轮（双丢 hook 的新 B）。
       const observedIsLatest = event.turnId !== null && observed.latestTurnId === event.turnId;
@@ -1712,6 +1902,7 @@ export class GoalEngine {
       const assistantText = entries
         .filter(e => e.item?.type === "assistant_message" && typeof e.item.text === "string")
         .map(e => e.item!.text as string).join("\n");
+      guardAssistantText = assistantText;
       const marker = detectGoalMarker(assistantText);
       if (marker === "complete") { await this.closeGoal(agentId, "completed"); return; }
       if (marker === "cancelled") { await this.closeGoal(agentId, "cancelled"); return; }
@@ -1721,7 +1912,7 @@ export class GoalEngine {
       const guardStatus = this.guardStatusOf(event.agent.provider, agentId);
       outcomeKind = event.outcome?.kind ?? "unknown";
       if (outcomeKind === "completed") {
-        const computed = await this.computeHandledRequirementIds(agentId);
+        const computed = await this.computeHandledRequirementIds(agentId, this.eventMetadataOf(event.agent));
         handledForTurn = computed.handledIds;
         handledReliable = computed.reliable;
       }
@@ -1737,6 +1928,7 @@ export class GoalEngine {
         if (this.disposed) return;
         const snap = (await tx.refresh())?.agent;
         if (this.disposed) return;
+        if (snap) authoritativeSnap = snap as unknown as GoalAgentSnapshot;
         const fresh = parseGoalDoc(snap?.metadata, agentId);
         if (!fresh || !goalVisible(fresh)) return;
         // R89-R3（R2-F1）：冷启动未见过的 turnId 在事务内用新鲜持久 lastTurn 做锚点，先看已取回的整轮 raw；
@@ -1895,12 +2087,23 @@ export class GoalEngine {
     let askOffer: AskGuardOffer | null = null;
     if (!this.disposed && this.askGuard && outcomeKind === "completed" && event.turnId !== null && !staleTerminal) {
       try {
-        askOffer = await this.askGuard.evaluate(event as any, { paseo: this.api() as any, signal: new AbortController().signal });
+        // R134 SW-H2：把引擎本轮已 refresh 的权威快照 + 已 refetch 的整回合 entries + assistant 文本直接交给守卫复用。
+        const facts: AskGuardTurnFacts | undefined = authoritativeSnap && guardObservedEntries !== null
+          ? {
+            snapshot: authoritativeSnap as AskGuardTurnFacts["snapshot"],
+            entries: guardObservedEntries,
+            ...(guardAssistantText !== null ? { assistantText: guardAssistantText } : {}),
+            turnId: event.turnId,
+          }
+          : undefined;
+        askOffer = await this.askGuard.evaluate(event as any, { paseo: this.api() as any, signal: new AbortController().signal }, facts);
       } catch (error) {
         this.fail("提问未发卡守卫评估", error);
       }
     }
-    const rtForAsk = this.runtimes.get(agentId);
+    // R134：before hook 的 post reconcile 可能与本回合并发并淘汰无目标 runtime；若守卫仍需协调，
+    // 重建轻量 runtime 以保存本回合候选/已观察 pending，避免 settleAskAfterTurn 静默丢失 pending 收敛。
+    const rtForAsk = this.runtimes.get(agentId) ?? (this.askGuard ? this.runtimeOf(agentId) : undefined);
     if (rtForAsk) {
       rtForAsk.askOffer = askOffer;
       if (this.askGuard?.hasObservedPending?.(agentId) === true) rtForAsk.askPendingTracked = true;
@@ -2449,12 +2652,23 @@ export class GoalEngine {
 
   // ---- R88 需求守卫：事实基线、只读探查、普通续跑捎带与等待期专用提醒 ----
 
-  private async captureRequirementBaseline(agentId: string): Promise<void> {
+  /** R134 SW-H1：只读开放需求（优先合并快照；有已知 metadata 时零额外 RPC）。 */
+  private async readOpenRequirements(agentId: string, metadata?: Readonly<Record<string, unknown>> | null): Promise<readonly RequirementItem[]> {
+    if (this.options.getRequirementSnapshot) {
+      const snapshot = await this.options.getRequirementSnapshot(agentId, metadata);
+      if (Array.isArray(snapshot.openItems)) return snapshot.openItems;
+      return (snapshot.allItems ?? []).filter(isOpenRequirement);
+    }
+    if (this.options.getOpenRequirements) return await this.options.getOpenRequirements(agentId);
+    return [];
+  }
+
+  private async captureRequirementBaseline(agentId: string, metadata?: Readonly<Record<string, unknown>> | null): Promise<void> {
     const rt = this.runtimes.get(agentId);
     if (!rt) return;
-    if (!this.options.getOpenRequirements) { rt.requirementBaseline = null; return; }
+    if (!this.options.getOpenRequirements && !this.options.getRequirementSnapshot) { rt.requirementBaseline = null; return; }
     try {
-      const items = await this.options.getOpenRequirements(agentId);
+      const items = await this.readOpenRequirements(agentId, metadata);
       rt.requirementBaseline = { reliable: true, revisions: new Map(items.map(item => [item.id, item.revision])) };
     } catch (error) {
       // S-01：读取失败 ≠ 确定没有开放需求。保留不可靠基线，本轮 handled 判定降级未知不误报。
@@ -2463,12 +2677,12 @@ export class GoalEngine {
     }
   }
 
-  private async computeHandledRequirementIds(agentId: string): Promise<{ reliable: boolean; handledIds: string[] }> {
+  private async computeHandledRequirementIds(agentId: string, metadata?: Readonly<Record<string, unknown>> | null): Promise<{ reliable: boolean; handledIds: string[] }> {
     const rt = this.runtimes.get(agentId);
     const baseline = rt?.requirementBaseline ?? null;
-    if (!baseline || !baseline.reliable || !this.options.getOpenRequirements) return { reliable: false, handledIds: [] };
+    if (!baseline || !baseline.reliable || (!this.options.getOpenRequirements && !this.options.getRequirementSnapshot)) return { reliable: false, handledIds: [] };
     try {
-      const items = await this.options.getOpenRequirements(agentId);
+      const items = await this.readOpenRequirements(agentId, metadata);
       return {
         reliable: true,
         handledIds: items.filter(item => !baseline.revisions.has(item.id) || baseline.revisions.get(item.id) !== item.revision).map(item => item.id),
@@ -2515,7 +2729,7 @@ export class GoalEngine {
   ): Promise<RequirementWakeEvaluation | null> {
     if (this.disposed) return null;
     if (!goalVisible(goal)) return null;
-    if (!this.options.getOpenRequirements) return null;
+    if (!this.options.getRequirementSnapshot && !this.options.getAllRequirements && !this.options.getOpenRequirements) return null;
     const now = this.clock.now();
     const goalPaused = goal.paused === true;
     const goalStopped = Boolean(goal.obstruction && STOPPED_REASONS.has(goal.obstruction.reason));
@@ -2530,27 +2744,41 @@ export class GoalEngine {
       rt.requirementWakeLeaseUntil = activeLease !== null && goalServingLease && previousLeaseDeferred ? activeLease.leaseUntil : null;
       return { decision: null, projection: { ...REQUIREMENT_WAKE_FAIL_CLOSED_PROJECTION } };
     };
-    let items: readonly RequirementItem[];
+    // R134 SW-H1：open/all 从同一份快照/权威全集一次取得，消除重复 refresh。
+    let allItems: readonly RequirementItem[];
     try {
-      items = await this.options.getOpenRequirements(agentId);
+      if (this.options.getRequirementSnapshot) {
+        const snapshot = await this.options.getRequirementSnapshot(agentId, snap.metadata ?? null);
+        allItems = Array.isArray(snapshot.allItems) ? snapshot.allItems : (snapshot.openItems ?? []);
+      } else if (this.options.getAllRequirements) {
+        // getAllRequirements 已含全部状态，open 直接由其派生，不再额外调用 getOpenRequirements。
+        allItems = await this.options.getAllRequirements(agentId);
+      } else {
+        allItems = (await this.options.getOpenRequirements!(agentId)) ?? [];
+      }
     } catch (error) {
       this.fail("需求守卫清单读取", error);
       return failClosedEvaluation();
-    }
-    let allItems: readonly RequirementItem[] = items;
-    if (this.options.getAllRequirements) {
-      try {
-        allItems = await this.options.getAllRequirements(agentId);
-      } catch (error) {
-        this.fail("需求守卫全集读取", error);
-        return failClosedEvaluation();
-      }
     }
     const openItems = allItems.filter(isOpenRequirement);
     // S-01：本轮基线或回合后核对任一读取失败 → 主控本轮处理事实未知，降级不判定（宁可不发也不误报）。
     if (openItems.length > 0 && opportunity && opportunity.turnId === (goal.lastTurn?.turnId ?? null) && opportunity.reliable !== true) return failClosedEvaluation();
     const byId = new Map(allItems.map(item => [item.id, item]));
     // r2-6：把需求全集（含 done/cancelled/已并入）的 assignees 交给守卫；verdict 仍只把未关闭项视作可空着。
+    const activeChoiceCardIds = listActiveChoiceCardIds(snap.metadata, this.clock.now(), agentId);
+    // R134 SW-H1：仅当存在“可能空着/在办”的可推进需求，或待确认失联需求（其正文/指纹含未归属子会话）时，
+    // 子会话事实才可能影响判定/提醒；否则直接跳过本机+远端主机 BFS 探测（零 hosts.list/client/agents.list）。
+    const needsChildrenProbe = openItems.some(item => {
+      const waitingCardId = item.status === "waiting" && typeof item.waitingCardId === "string" && item.waitingCardId.trim().length > 0
+        ? item.waitingCardId.trim()
+        : undefined;
+      if (item.status === "waiting") {
+        const hasActiveCard = waitingCardId !== undefined ? activeChoiceCardIds.includes(waitingCardId) : activeChoiceCardIds.length > 0;
+        return !hasActiveCard;
+      }
+      if (item.status !== "pending" && item.status !== "in_progress") return false;
+      return effectiveBlockedBy(item, byId).length === 0;
+    });
     const requirements = allItems.map(item => ({
       id: item.id,
       title: item.title,
@@ -2563,7 +2791,7 @@ export class GoalEngine {
       assignees: item.assignees,
       waitingCardId: item.waitingCardId,
     }));
-    const probe = await probeRequirementChildren(this.api(), agentId);
+    const probe = await probeRequirementChildren(this.api(), agentId, { skip: !needsChildrenProbe });
     if (this.disposed) return null;
     const turnCompleted = goal.lastTurn?.outcome === "completed";
     // R126：原 early-return 闸门不改语义，只作为 judge facts（inactive/turn_not_normal/main_not_settled）传入；
@@ -2582,7 +2810,7 @@ export class GoalEngine {
       user: { justMessaged },
       requirements,
       // R112/R117 S-01：与 snap 同一份 refresh 快照解析活跃待确认卡并校验 ChoicesDoc.agentId 归属，零额外 RPC；状态机唯一权威口径。
-      activeChoiceCardIds: listActiveChoiceCardIds(snap.metadata, this.clock.now(), agentId),
+      activeChoiceCardIds,
       children: probe.children,
       observation: probe.observation,
       suppressEmptyRequirements: activeLease !== null,
@@ -2624,102 +2852,150 @@ export class GoalEngine {
    * 在 reconcile 处理完提醒动作后调用：若本次 remind 已真实落为 pending/reminded/abandoned，则 emptyWakeEligible 回写 false
    *（忽略租约现在也不会立刻再发）；被租约让位时状态未消耗，emptyWakeEligible 保持 true 供 CHO 调度。
    */
-  private async publishRequirementWakeProjection(agentId: string, evaluation: RequirementWakeEvaluation | null): Promise<void> {
+  /**
+   * R134 SW-H1：投影计划纯计算。
+   * - 语义比对只比较持久化投影的语义字段（schema/hasDispatchableWork/emptyIds/emptyWakeEligible/fingerprint/capabilities），
+   *   忽略 instanceId/publishedAt/seq 等瞬态元字段；跨重载语义未变且原投影未过期（且覆盖租约复查窗口）→ keep（零写）。
+   * - 语义确有变化或接近/已过期 → write：seq 基于持久化已有 seq 与本地水位的较大值单调 +1（绝不因新实例归 1 倒退）。
+   */
+  private planRequirementWakeProjection(
+    agentId: string,
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    status: string,
+    nextTurnPending: boolean,
+    evaluation: RequirementWakeEvaluation,
+    now: number,
+  ): RequirementWakeProjectionPlan {
+    const rt = this.runtimes.get(agentId);
+    const freshGoal = parseGoalDoc(metadata, agentId);
+    // R126 r2 必修-2：唯一发布准入——仅活跃生效目标（active/active status/未 paused/未归档）可发布。
+    // 非活跃（含 paused/completed/cancelled/deleted/closed/archived）绝不写回；检测到残留自有键则清理。
+    if (!this.requirementWakeProjectionAdmitted(freshGoal)) {
+      let hasResidual = false;
+      try {
+        hasResidual = metadata !== null && metadata !== undefined && typeof metadata === "object"
+          && Object.getOwnPropertyDescriptor(metadata, REQUIREMENT_WAKE_PROJECTION_METADATA_KEY) !== undefined;
+      } catch {
+        hasResidual = false;
+      }
+      return { kind: hasResidual ? "clear" : "noop", admitted: false, refreshAt: null, shouldScheduleRefresh: false };
+    }
+    const existingRaw = readSafeOwnDataProperty(metadata, REQUIREMENT_WAKE_PROJECTION_METADATA_KEY);
+    const postGoal = rt?.lastDoc ?? freshGoal;
+    const decision = evaluation.decision;
+    const draft = evaluation.projection;
+    let eligible = draft.emptyWakeEligible;
+    if (eligible && decision?.action === "remind" && decision.fingerprint) {
+      const wake = postGoal?.requirementWake;
+      const consumed = wake?.pending?.fingerprint === decision.fingerprint
+        || (wake?.remindedFingerprint === decision.fingerprint && wake?.remindedTurnId === (postGoal?.lastTurn?.turnId ?? null))
+        || wake?.abandonedFingerprint === decision.fingerprint;
+      if (consumed) eligible = false;
+    }
+    const candidate = buildRequirementWakeProjection({
+      instanceId: this.requirementWakeInstanceId,
+      seq: 1,
+      now,
+      hasDispatchableWork: draft.hasDispatchableWork,
+      emptyIds: draft.emptyIds,
+      emptyWakeEligible: eligible,
+      fingerprint: draft.fingerprint,
+    });
+    const existing = parseRequirementWakeProjection(existingRaw);
+    // 语义字段逐项比较；刻意不比较 instanceId/publishedAt/seq/validUntil（瞬态元字段）。
+    const sameSemantic = existing !== null
+      && existing.schema === candidate.schema
+      && existing.hasDispatchableWork === candidate.hasDispatchableWork
+      && existing.emptyWakeEligible === candidate.emptyWakeEligible
+      && existing.fingerprint === candidate.fingerprint
+      && existing.emptyIds.length === candidate.emptyIds.length
+      && existing.emptyIds.every((id, index) => id === candidate.emptyIds[index])
+      && existing.capabilities.length === candidate.capabilities.length
+      && existing.capabilities.every((cap, index) => cap === candidate.capabilities[index]);
+    // 自己/前任发布的旧值若出现异常未来时间/超过 TTL 的 validUntil，同样视为需要重写，不被坏值钉死。
+    const existingTimeSane = existing !== null
+      && existing.publishedAt <= now + 5_000
+      && existing.validUntil <= existing.publishedAt + REQUIREMENT_WAKE_PROJECTION_TTL_MS;
+    const nearExpiry = existing === null || !existingTimeSane || now >= existing.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
+    const leaseUntil = rt?.requirementWakeLeaseUntil ?? null;
+    // 有效租约被让位时，投影有效期至少要覆盖到下一次“新租约到期+余量”复查，避免 CHO 在续租窗口读到过期投影而误判 SW 不在线。
+    const needsLeaseCoverage = existing !== null && leaseUntil !== null
+      && existing.validUntil < leaseUntil + REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS + REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
+    if (existing !== null && sameSemantic && existingTimeSane && !nearExpiry && !needsLeaseCoverage) {
+      return {
+        kind: "keep", admitted: true, projection: existing,
+        refreshAt: existing.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS,
+        shouldScheduleRefresh: draft.hasDispatchableWork === true && (status === "idle" || status === "closed") && nextTurnPending !== true,
+      };
+    }
+    // 跨重载/跨实例沿用持久化 seq 单调递增；本地水位兜底同实例被清理后重发的连续性。
+    const seq = Math.max(existing !== null ? existing.seq : 0, this.requirementProjectionSeq.get(agentId) ?? 0) + 1;
+    const projection = buildRequirementWakeProjection({
+      instanceId: this.requirementWakeInstanceId,
+      seq,
+      now,
+      hasDispatchableWork: draft.hasDispatchableWork,
+      emptyIds: draft.emptyIds,
+      emptyWakeEligible: eligible,
+      fingerprint: draft.fingerprint,
+    });
+    return {
+      kind: "write", admitted: true, projection,
+      refreshAt: projection.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS,
+      shouldScheduleRefresh: draft.hasDispatchableWork === true && (status === "idle" || status === "closed") && nextTurnPending !== true,
+    };
+  }
+
+  /**
+   * R126：发布纯投影到自己的 metadata 顶层键（只补丁 REQUIREMENT_WAKE_PROJECTION_METADATA_KEY，不写目标文档 updatedAt）。
+   * R134 SW-H1：可在 reconcile 已取得权威快照时零事务预判 keep/noop → 零 tx.refresh / 零 setMetadata；
+   * 仅当语义变化/过期/需清理残留时才进入串行事务，事务内再以新鲜快照复核并写入。
+   */
+  private async publishRequirementWakeProjection(
+    agentId: string,
+    evaluation: RequirementWakeEvaluation | null,
+    knownMetadata?: Readonly<Record<string, unknown>> | null,
+    knownStatus?: string,
+    knownNextTurnPending?: boolean,
+  ): Promise<void> {
     if (this.disposed) return;
     const rt = this.runtimes.get(agentId);
     if (!evaluation) {
       if (rt) rt.requirementProjectionRefreshAt = null;
       return;
     }
-    let refreshAt: number | null = null;
-    let shouldScheduleRefresh = false;
+    const applyPlan = (plan: RequirementWakeProjectionPlan | null): void => {
+      if (!rt) return;
+      if (!plan) { rt.requirementProjectionRefreshAt = null; return; }
+      if (!plan.admitted) {
+        rt.requirementProjectionRefreshAt = null;
+        rt.requirementWakeLeaseUntil = null;
+        return;
+      }
+      rt.requirementProjectionRefreshAt = plan.shouldScheduleRefresh && plan.refreshAt !== null ? plan.refreshAt : null;
+    };
+    if (knownMetadata !== undefined && knownStatus !== undefined) {
+      const planned = this.planRequirementWakeProjection(agentId, knownMetadata, knownStatus, knownNextTurnPending === true, evaluation, this.clock.now());
+      if (planned.kind === "keep" || planned.kind === "noop") {
+        applyPlan(planned);
+        return;
+      }
+    }
+    let plan: RequirementWakeProjectionPlan | null = null;
     await this.options.tx.run(agentId, async tx => {
       if (this.disposed) return;
       const snap = (await tx.refresh())?.agent;
       if (!snap) return;
-      const freshGoal = parseGoalDoc(snap.metadata, agentId);
-      const existingRaw = readSafeOwnDataProperty(snap.metadata, REQUIREMENT_WAKE_PROJECTION_METADATA_KEY);
-      // R126 r2 必修-2：唯一发布准入——仅活跃生效目标（active/active status/未 paused/未归档）可发布。
-      // 非活跃（含 paused/completed/cancelled/deleted/closed/archived）绝不写回；检测到残留自有键则清理。
-      if (!this.requirementWakeProjectionAdmitted(freshGoal)) {
-        if (rt) {
-          rt.requirementProjectionRefreshAt = null;
-          rt.requirementWakeLeaseUntil = null;
-        }
-        let hasResidual = false;
-        try {
-          hasResidual = snap.metadata !== null && typeof snap.metadata === "object"
-            && Object.getOwnPropertyDescriptor(snap.metadata, REQUIREMENT_WAKE_PROJECTION_METADATA_KEY) !== undefined;
-        } catch {
-          hasResidual = false;
-        }
-        if (hasResidual) await tx.write({ [REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]: null });
-        return;
+      const freshPlan = this.planRequirementWakeProjection(agentId, snap.metadata, snap.status ?? "", (snap as { nextTurnPending?: boolean }).nextTurnPending === true, evaluation, this.clock.now());
+      plan = freshPlan;
+      if (freshPlan.kind === "write") {
+        await tx.write({ [REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]: freshPlan.projection });
+        this.requirementProjectionSeq.set(agentId, freshPlan.projection.seq);
+      } else if (freshPlan.kind === "clear") {
+        await tx.write({ [REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]: null });
       }
-      const now = this.clock.now();
-      const postGoal = this.runtimes.get(agentId)?.lastDoc ?? freshGoal;
-      const decision = evaluation.decision;
-      const draft = evaluation.projection;
-      let eligible = draft.emptyWakeEligible;
-      if (eligible && decision?.action === "remind" && decision.fingerprint) {
-        const wake = postGoal?.requirementWake;
-        const consumed = wake?.pending?.fingerprint === decision.fingerprint
-          || (wake?.remindedFingerprint === decision.fingerprint && wake?.remindedTurnId === (postGoal?.lastTurn?.turnId ?? null))
-          || wake?.abandonedFingerprint === decision.fingerprint;
-        if (consumed) eligible = false;
-      }
-      const candidate = buildRequirementWakeProjection({
-        instanceId: this.requirementWakeInstanceId,
-        seq: 1,
-        now,
-        hasDispatchableWork: draft.hasDispatchableWork,
-        emptyIds: draft.emptyIds,
-        emptyWakeEligible: eligible,
-        fingerprint: draft.fingerprint,
-      });
-      const existing = parseRequirementWakeProjection(existingRaw);
-      const sameContent = existing !== null
-        && existing.schema === candidate.schema
-        && existing.instanceId === candidate.instanceId
-        && existing.hasDispatchableWork === candidate.hasDispatchableWork
-        && existing.emptyWakeEligible === candidate.emptyWakeEligible
-        && existing.fingerprint === candidate.fingerprint
-        && existing.emptyIds.length === candidate.emptyIds.length
-        && existing.emptyIds.every((id, index) => id === candidate.emptyIds[index])
-        && existing.capabilities.length === candidate.capabilities.length
-        && existing.capabilities.every((cap, index) => cap === candidate.capabilities[index]);
-      // 自己发布的旧值若出现异常未来时间/超过 TTL 的 validUntil，同样视为需要重写，不被坏值钉死。
-      const existingTimeSane = existing !== null
-        && existing.publishedAt <= now + 5_000
-        && existing.validUntil <= existing.publishedAt + REQUIREMENT_WAKE_PROJECTION_TTL_MS;
-      const nearExpiry = existing === null || !existingTimeSane || now >= existing.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
-      const leaseUntil = this.runtimes.get(agentId)?.requirementWakeLeaseUntil ?? null;
-      // 有效租约被让位时，投影有效期至少要覆盖到下一次“新租约到期+余量”复查，避免 CHO 在续租窗口读到过期投影而误判 SW 不在线。
-      const needsLeaseCoverage = existing !== null && leaseUntil !== null
-        && existing.validUntil < leaseUntil + REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS + REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
-      let projection: RequirementWakeProjection;
-      if (existing !== null && sameContent && existingTimeSane && !nearExpiry && !needsLeaseCoverage) {
-        projection = existing;
-      } else {
-        const seq = Math.max(existing !== null && existing.instanceId === this.requirementWakeInstanceId ? existing.seq : 0, this.requirementProjectionSeq.get(agentId) ?? 0) + 1;
-        projection = buildRequirementWakeProjection({
-          instanceId: this.requirementWakeInstanceId,
-          seq,
-          now,
-          hasDispatchableWork: draft.hasDispatchableWork,
-          emptyIds: draft.emptyIds,
-          emptyWakeEligible: eligible,
-          fingerprint: draft.fingerprint,
-        });
-        await tx.write({ [REQUIREMENT_WAKE_PROJECTION_METADATA_KEY]: projection });
-        this.requirementProjectionSeq.set(agentId, seq);
-      }
-      refreshAt = projection.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
-      const goalActive = this.requirementWakeProjectionAdmitted(freshGoal);
-      const settled = (snap.status === "idle" || snap.status === "closed") && (snap as { nextTurnPending?: boolean }).nextTurnPending !== true;
-      shouldScheduleRefresh = draft.hasDispatchableWork === true && goalActive && settled;
     });
-    if (rt) rt.requirementProjectionRefreshAt = shouldScheduleRefresh && refreshAt !== null ? refreshAt : null;
+    applyPlan(plan);
   }
 
   /** R126 r2：唯一发布准入判定（活跃生效目标才允许发布投影）。 */
@@ -3715,7 +3991,7 @@ export class GoalEngine {
    */
   private async settleAskAfterTurn(agentId: string): Promise<void> {
     if (this.disposed || !this.askGuard) return;
-    const rt = this.runtimes.get(agentId);
+    const rt = this.runtimes.get(agentId) ?? this.runtimeOf(agentId);
     if (!rt) return;
     // 常规纯进度回合：既无本回合候选也无已知 pending → 零额外 refresh（评估器已完成每回合唯一一次读取）。
     if (!rt.askOffer && !rt.askPendingTracked) return;
@@ -4104,7 +4380,8 @@ export class GoalEngine {
     } finally {
       // R126 r2：提醒动作处理完后按唯一准入发布/续写/fail-closed 覆盖/清理投影；失败清掉过期刷新时刻并只记脱敏日志。
       try {
-        await this.publishRequirementWakeProjection(agentId, guardEvaluation);
+        // R134 SW-H1：传入本次 reconcile 已取得的权威快照 metadata/status，语义未变时零事务零写。
+        await this.publishRequirementWakeProjection(agentId, guardEvaluation, snap.metadata ?? null, snap.status, snap.nextTurnPending === true);
       } catch (error) {
         const rtNow = this.runtimes.get(agentId);
         if (rtNow) rtNow.requirementProjectionRefreshAt = null;
@@ -4119,8 +4396,8 @@ export class GoalEngine {
     const isSwitchGrant = goal.switchRelay !== undefined;
     const isRelay = isSwitchGrant || isOpenRelay;
     let openRequirements: string | undefined;
-    if (!isRelay && this.options.getOpenRequirements) {
-      try { openRequirements = formatOpenRequirementsIndex(await this.options.getOpenRequirements(agentId)); } catch (error) { this.fail("未闭需求索引读取", error); }
+    if (!isRelay && (this.options.getOpenRequirements || this.options.getRequirementSnapshot)) {
+      try { openRequirements = formatOpenRequirementsIndex(await this.readOpenRequirements(agentId)); } catch (error) { this.fail("未闭需求索引读取", error); }
     }
     const lastTurn = goal.lastTurn;
     const turnId = lastTurn?.turnId ?? null;
@@ -4396,8 +4673,8 @@ export class GoalEngine {
         if (leaseNow.active) {
           // 有效租约：基于当前最新 goal 文档重新构造干净的结构化续跑载荷（纯 baseText，有 waiting 才拼独立 waitingOnlyText）。
           let openRequirements: string | undefined;
-          if (current.action === "goal-continue" && this.options.getOpenRequirements) {
-            try { openRequirements = formatOpenRequirementsIndex(await this.options.getOpenRequirements(agentId)); } catch (error) { this.fail("未闭需求索引读取", error); }
+          if (current.action === "goal-continue" && (this.options.getOpenRequirements || this.options.getRequirementSnapshot)) {
+            try { openRequirements = formatOpenRequirementsIndex(await this.readOpenRequirements(agentId)); } catch (error) { this.fail("未闭需求索引读取", error); }
           }
           const baseText = current.action === "goal-relay" ? buildGoalRelayMessage(fresh) : buildGoalContinuationMessage(fresh, fresh.continuationCount + 1, openRequirements);
           let evaluation: RequirementWakeEvaluation | null = null;

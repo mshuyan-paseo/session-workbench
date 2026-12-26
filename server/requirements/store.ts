@@ -140,7 +140,15 @@ export class RequirementStore {
   async readSessionSnapshotLocked(agentId: string): Promise<RequirementSessionSnapshot> {
     const snapshot = await this.access.ref(agentId).refresh();
     if (!snapshot?.agent) return { doc: null, metadata: null };
-    const metadata = snapshot.agent.metadata ?? null;
+    return this.parseSessionSnapshot(agentId, snapshot.agent.metadata ?? null);
+  }
+
+  /**
+   * R134 SW-H1：从调用方已经取得的同一份 agent.metadata 快照解析需求文档（纯函数、零 I/O），
+   * 供 GoalEngine 把 open/all 需求读取合并到其权威 refresh 快照上，避免重复 RPC。
+   * 解析/归属校验与 readSessionSnapshotLocked 完全同源同严格。
+   */
+  parseSessionSnapshot(agentId: string, metadata: Readonly<Record<string, unknown>> | null): RequirementSessionSnapshot {
     const raw = metadata?.[METADATA_KEY] ?? metadata?.[LEGACY_METADATA_KEY];
     if (raw === undefined || raw === null) return { doc: null, metadata };
     const parsed = requirementSessionSchema.safeParse(raw);

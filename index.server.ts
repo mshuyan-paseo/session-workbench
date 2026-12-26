@@ -81,6 +81,11 @@ export default function contribute(server: PluginServerContext, options: Session
       switchGuard: createSwitchGuard({ log }),
       ...(options.cadence ?? parseGoalCadenceOverrides(process.env.SESSION_WORKBENCH_TEST_CADENCE) ? { cadence: options.cadence ?? parseGoalCadenceOverrides(process.env.SESSION_WORKBENCH_TEST_CADENCE) } : {}),
       ...(options.random ? { random: options.random } : {}),
+    // R134 SW-H1：open/all 需求与 metadata 快照合并读取；优先复用 GoalEngine 已取得的权威 metadata（零额外 RPC）。
+    getRequirementSnapshot: async (agentId, metadata) => {
+      if (!currentPaseo) throw new Error("宿主上下文尚未绑定，无法读取需求清单");
+      return await requirements.itemsSnapshot(agentId, currentPaseo, metadata);
+    },
     getOpenRequirements: async agentId => {
       // S-01：读取失败 ≠ 没有开放需求。把异常如实交给目标引擎各读取方：
       // 续跑索引沿用既有 catch 降级为空索引；需求守卫把本轮基线/handled 判为不可靠并降级未知不误报。

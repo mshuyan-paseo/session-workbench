@@ -152,6 +152,9 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     /** r2-6：需求全集（含已关闭/已并入）供目标引擎守卫锁定曾登记过的运行中子会话。 */
     allItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
       (await ensure(paseo)).allItems(agentId),
+    /** R134 SW-H1：合并读取 open/all 需求与 metadata 快照（GoalEngine 已取得 metadata 时纯解析零 RPC）。 */
+    itemsSnapshot: async (agentId: string, paseo: PaseoApi, metadata?: Readonly<Record<string, unknown>> | null) =>
+      (await ensure(paseo)).itemsSnapshot(agentId, metadata),
     dispose: async () => {
       disposed = true;
       await starting?.catch(() => {});

@@ -1214,6 +1214,101 @@ try {
     } finally { await context.close(); }
   }
 
+  // =========================================================================
+  // R134-S2：标已读/全部已读成功后宿主广播延迟窗口内快速双击 → 本地 tombstone 防重入
+  // =========================================================================
+  {
+    const { context, page } = await openClient({ viewport: { width: 1280, height: 900 }, compact: false, mode: 'light' });
+    try {
+      await check('R134-S2 广播延迟窗口内快速双击标已读：乐观隐藏 + 本地 tombstone 仅 1 次 mark_read RPC、0 个 qa-panel-error，其他未读卡仍可操作', async () => {
+        const now = Date.now();
+        await seed(page, {
+          qa: [
+            { answerId: 'qa-1', question: '较早未读一', answer: '### 回答一\n\n较早回答正文', read: false, createdAt: now - 3000, updatedAt: now - 3000 },
+            { answerId: 'qa-2', question: '较新未读二', answer: '### 回答二\n\n较新回答正文', read: false, createdAt: now - 2000, updatedAt: now - 2000 },
+          ],
+        });
+        await openPanelViaPill(page, '问答 · 2新答');
+        try {
+          await qa(page, 'qa-2').locator('[data-testid="qa-answer-mark-read-qa-2"]').waitFor({ state: 'visible' });
+          await page.evaluate(() => {
+            window.fixture.qaCalls.length = 0;
+            window.fixture.delayNextQaBroadcast(500);
+          });
+          // 第一次点击：RPC 成功落盘，但本页 useAgent metadata 广播 500ms 后才到。
+          await panel(page).locator('[data-testid="qa-answer-mark-read-qa-2"]').click();
+          await page.waitForTimeout(90);
+          assert.equal(await qa(page, 'qa-2').count(), 0, 'mark_read 成功响应后即便广播未到，也必须立即乐观隐藏该条（旧实现仍显示可点卡）');
+          assert.equal(await panel(page).locator('[data-testid="qa-answer-mark-read-qa-2"]').count(), 0, '广播延迟窗口内该条「标已读」不可再次点击');
+          // 防双击：若旧实现仍渲染了可点按钮，模拟窗口内第二次点击复现假错；新实现此处无按钮可点。
+          const staleButton = panel(page).locator('[data-testid="qa-answer-mark-read-qa-2"]');
+          if (await staleButton.count()) {
+            if (!(await staleButton.isDisabled())) await staleButton.click();
+            await page.waitForTimeout(60);
+          }
+          assert.equal(await panel(page).locator('[data-testid="qa-panel-error"]').count(), 0, '广播延迟窗口内不得弹出 qa-panel-error（旧实现第二次 RPC 报“不存在”）');
+          assert.equal(await page.evaluate(() => window.fixture.qaCalls.filter(call => call.action === 'mark_read' && call.answerId === 'qa-2').length), 1, '同一 answerId 只允许 1 次 mark_read RPC');
+          // tombstone 仅针对该条：另一条未读回答仍可见、可展开、可标已读，不被全局锁死。
+          assert.ok(await qa(page, 'qa-1').isVisible(), '另一条未读回答仍正常展示');
+          if (!(await panel(page).locator('[data-testid="qa-answer-mark-read-qa-1"]').count())) {
+            await panel(page).locator('[data-testid="qa-answer-toggle-qa-1"]').click();
+          }
+          await panel(page).locator('[data-testid="qa-answer-mark-read-qa-1"]').waitFor({ state: 'visible' });
+          await panel(page).locator('[data-testid="qa-answer-mark-read-qa-1"]').click();
+          await qa(page, 'qa-1').waitFor({ state: 'detached' });
+          await page.waitForFunction(() => Object.keys(window.fixture.qaDoc('a1')?.items ?? {}).length === 0);
+          await page.waitForTimeout(560);
+          assert.equal(await panel(page).count(), 0, '两条均已标已读后自动关闭');
+          assert.equal(await page.locator('[data-testid="qa-panel-error"]').count(), 0, '全程 0 个 qa-panel-error');
+          const calls = await page.evaluate(() => window.fixture.qaCalls.map(call => [call.action, call.answerId ?? null]));
+          assert.deepEqual(calls, [['mark_read', 'qa-2'], ['mark_read', 'qa-1']], '两条回答各只发 1 次 mark_read，第二次点同一回答被 tombstone 拦截');
+          const doc = await qaDoc(page);
+          assert.deepEqual(doc.items, {}, '服务端最终已清空两条回答');
+          await waitNoPill(page);
+        } finally {
+          if (await panel(page).count()) await closePanel(page).catch(() => {});
+        }
+      });
+
+      await check('R134-S2 广播延迟窗口内快速双击全部已读：本地 tombstone 仅 1 次 mark_all_read RPC、0 个 qa-panel-error', async () => {
+        const now = Date.now();
+        await seed(page, {
+          qa: [
+            { answerId: 'qa-1', question: '未读一', answer: '回答一', read: false, createdAt: now - 3000, updatedAt: now - 3000 },
+            { answerId: 'qa-2', question: '已读二', answer: '回答二', read: true, readAt: now - 1500, createdAt: now - 2000, updatedAt: now - 2000 },
+          ],
+        });
+        await openPanelViaPill(page, '问答 · 1新答');
+        try {
+          await panel(page).locator('[data-testid="qa-mark-all-read"]').waitFor({ state: 'visible' });
+          await page.evaluate(() => {
+            window.fixture.qaCalls.length = 0;
+            window.fixture.delayNextQaBroadcast(500);
+          });
+          await panel(page).locator('[data-testid="qa-mark-all-read"]').click();
+          await page.waitForTimeout(90);
+          assert.equal(await panel(page).locator('[data-testid^="qa-answer-card-"]').count(), 0, 'mark_all_read 成功后乐观隐藏全部回答（含旧版已读残留）');
+          assert.equal(await panel(page).locator('[data-testid="qa-mark-all-read"]').count(), 0, '全部回答已乐观隐藏后不再提供可重复点击的「全部已读」');
+          const staleAll = panel(page).locator('[data-testid="qa-mark-all-read"]');
+          if (await staleAll.count()) {
+            if (!(await staleAll.isDisabled())) await staleAll.click();
+            await page.waitForTimeout(60);
+          }
+          await page.waitForTimeout(560);
+          assert.equal(await page.locator('[data-testid="qa-panel-error"]').count(), 0, '全部已读双击窗口内 0 个 qa-panel-error');
+          const calls = await page.evaluate(() => window.fixture.qaCalls.map(call => [call.action, call.answerId ?? null]));
+          assert.deepEqual(calls, [['mark_all_read', null]], '同一轮全部已读只发 1 次 mark_all_read RPC');
+          assert.equal(await panel(page).count(), 0, '全部回答清空后自动关闭面板');
+          const doc = await qaDoc(page);
+          assert.deepEqual(doc.items, {}, '服务端最终已清空全部回答');
+          await waitNoPill(page);
+        } finally {
+          if (await panel(page).count()) await closePanel(page).catch(() => {});
+        }
+      });
+    } finally { await context.close(); }
+  }
+
   if (errors.length) {
     console.error('PAGE ERRORS:\n' + errors.join('\n'));
     failures.push({ name: 'pageerror', message: sanitizeError(errors.join('\n')) });

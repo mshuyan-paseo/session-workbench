@@ -380,13 +380,14 @@ test("R125 异常安全：时间线读取失败不抛出、不发送、不写状
     let calls = 0;
     realRef.timeline.refetch = async (options: any) => {
       calls += 1;
-      // 本补丁在 turn.before 之后安装：调用 1=目标引擎回合后观察；调用 2=提问未发卡守卫读取最后助手消息。
-      if (calls >= 2) throw new Error("timeline temporarily unavailable");
+      // 本补丁在 turn.before 之后安装：R134 SW-H2/SW-H3 起纯聊天回合只由引擎做一次权威时间线读取并复用给守卫；
+      // 唯一读取失败即放弃本回合守卫（绝不重复读取、不发送、不写去重状态）。
+      if (calls >= 1) throw new Error("timeline temporarily unavailable");
       return await realRefetch(options);
     };
     h.host.api.agents.ref = (agentId: string) => agentId === MAIN ? realRef : originalRef(agentId);
     await finishTurn(h, "t-timeline-fail", ASK_TEXT);
-    assert.ok(calls >= 2, "守卫确实尝试读取时间线并遇到异常");
+    assert.equal(calls, 1, "引擎唯一一次时间线读取遇到异常；守卫复用失败事实不再重复 refetch（旧实现会再读第二次）");
     assert.equal(askSends(h).length, 0, "时间线失败时宁可不发");
     assert.equal(guardState(h), undefined, "读取失败不得写入去重状态");
   } finally {

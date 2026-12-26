@@ -129,7 +129,13 @@ test("R125 r2 评估器：dispose 取消在途评估（不等待底层挂起 pro
   ]);
   assert.equal(outcome, null, "dispose 必须立刻取消等待，不能等满 5s");
   assert.ok(Date.now() - started < 800);
-  assert.equal(guard.activeCount, 0, "并发计数归还");
+  // R134 SW-S1 新不变量：dispose 只取消等待外壳，底层不可取消的 collect() 仍挂起时必须继续占槽；
+  // 等底层真实 Promise 迟到落定后才归还，杜绝超时/取消窗口突破全局并发上限。
+  assert.equal(guard.activeCount, 1, "底层挂起期间仍占槽（旧断言立即归零已按新正确不变量更新）");
+  never.resolve(ready(false));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(guard.activeCount, 0, "底层迟到 resolve 落定后并发计数归还");
   // dispose 后新调用直接拒绝进入。
   assert.equal(await guard.evaluate(event(), f.context as any), null);
 });
