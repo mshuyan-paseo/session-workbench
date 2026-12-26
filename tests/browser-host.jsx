@@ -172,6 +172,26 @@ controls.seedChoices = (agentId, defs) => {
   return Object.values(cards);
 };
 controls.clearChoices = agentId => controls.removeAgentMetadataKeys(agentId, [CHOICES_METADATA_KEY]);
+// R145：问答 v3 权威索引（session-workbench-qa）种子。顶栏唯一胶囊现在读该索引；待选橙主题仅用于 R80/R81 槽位/主题回归。
+const QA_V3_METADATA_KEY = 'session-workbench-qa';
+controls.seedQaV3Pending = (agentId, title = '问答待选主题') => {
+  const now = Date.now();
+  const expiresAt = now + 3600_000;
+  const topic = {
+    topicId: 'qa-1', seq: 1, title, createdAt: now - 1000, updatedAt: now, settledAt: null, revision: 1,
+    unreadAssistant: true, awaiting: { cardIds: ['c-1'], expiresAt }, turnCount: 1, turnIds: ['t-1'], lastAssistantTurnId: 't-1', cardBindings: [],
+  };
+  const doc = {
+    version: 1, agentId, revision: 1, nextSeq: 1, archivedAt: null, updatedAt: now + 5,
+    topics: { 'qa-1': topic },
+    review: {
+      alertRevision: 1, pendingCount: 1, unreadCount: 0, actionableCount: 1, earliestExpiresAt: expiresAt,
+      items: [{ topicId: 'qa-1', unreadAssistant: true, awaitingExpiresAt: expiresAt }],
+    },
+  };
+  controls.setAgentMetadata(agentId, { [QA_V3_METADATA_KEY]: doc });
+};
+controls.clearQaV3Pending = agentId => controls.removeAgentMetadataKeys(agentId, [QA_V3_METADATA_KEY]);
 /** R57 pending：真实 GoalRuntime 还读取投影的等待/权限字段；仅测试替身提供可控实时事实。 */
 controls.setAgentLive = (agentId, patch) => {
   Object.assign(agentSnapshot(agentId), patch);
@@ -676,6 +696,18 @@ function PillItemFrameHost({ item, agentId, hostId }) {
   }, []);
   const close = useCallback(() => setPopover(null), []);
   const open = popover !== null;
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = event => { if (event.key === 'Escape') setPopover(null); };
+    const onPointerDown = event => {
+      const target = event.target;
+      if (target && typeof target.closest === 'function' && (target.closest('[data-ca-popover="true"]') || target.closest('[data-host-composer-pill="true"]'))) return;
+      setPopover(null);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => { document.removeEventListener('keydown', onKeyDown); document.removeEventListener('pointerdown', onPointerDown); };
+  }, [open]);
   const hostProps = { host: { id: hostId, label: `Test host ${hostId}` }, workspaceId: 'w1', agentId, theme, layout, openScreen() {}, openPopover: showPopover };
   const frame = {
     title: item.title,

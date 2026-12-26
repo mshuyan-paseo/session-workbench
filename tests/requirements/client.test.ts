@@ -191,9 +191,12 @@ describe("胶囊注册与清理", () => {
     // 派单 223（R81）：宿主按注册顺序渲染胶囊——待确认 → 批注 → 目标（停下位）→ 需求 → 目标（末位）。
     // 正常态目标只在末位渲染；目标不会自己继续时只在停下位渲染（同一工厂、两个注册位置，任一时刻至多一枚）。
     expect(calls).toEqual([
+
       "addAttachmentSource",
-      // R81（派单 223）：待确认 + 批注 + 目标停下位 + 需求 + 目标末位，共五个胶囊注册。
-      "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
+      // R145：问答 v3 注册官方胶囊 choices-pending + 全屏专注页 addScreen + 主会话底部轻提示 addChatFooterItem。
+      "addComposerPillItem", "addScreen", "addChatFooterItem",
+      // R81（派单 223）：批注 + 目标停下位 + 需求 + 目标末位，共五个胶囊注册（含上面的问答胶囊）。
+      "addComposerPillItem", "addComposerPillItem", "addComposerPillItem", "addComposerPillItem",
       "addScreen", "addCommandCenterItem",
       "addSlashCommand",
       "addTimelineRenderer", "addTimelineTransformer",

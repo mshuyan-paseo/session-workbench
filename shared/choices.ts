@@ -106,8 +106,20 @@ export function defaultTextActions(): ChoiceAction[] {
   return [{ id: "submit", label: "提交回答", kind: "primary", submitsSelections: true }];
 }
 
-/** 工具入参 schema（整批校验，超限/非法整批拒绝；旧调用方无 mode 默认 multi）。 */
-const rawChoiceCardInputSchema = z.object({
+const CHOICE_SHORT_TITLE_MAX = 48;
+function normalizeChoiceShortTitle(raw: string): string {
+  const collapsed = raw.replace(/[\s\u0000-\u001f\u007f]+/gu, " ").trim();
+  const points = Array.from(collapsed);
+  if (points.length <= CHOICE_SHORT_TITLE_MAX) return collapsed;
+  return points.slice(0, CHOICE_SHORT_TITLE_MAX - 1).join("") + "…";
+}
+const choiceHintTopicIdSchema = z.string().regex(/^qa-[1-9]\d{0,8}$/);
+const choiceShortTitleSchema = z.string().transform(normalizeChoiceShortTitle).pipe(
+  z.string().min(1).refine(s => s.trim() === s && !/[\r\n\t\u0000-\u001f\u007f]/.test(s), "shortTitle 必须单行无控制符"),
+);
+
+/** 工具入参基础字段（R145：可选 topicId/shortTitle 轻提示；未知字段仍拒绝）。 */
+const rawChoiceCardFields = {
   title: z.string().trim().min(1).max(120),
   hint: z.string().trim().max(300).optional(),
   /** R74：前因后果、背景前提与复杂利弊（默认折叠，按需展开；≤2000 字，支持多行分段）。 */
@@ -120,7 +132,8 @@ const rawChoiceCardInputSchema = z.object({
   items: z.array(choiceItemSchema).max(50).optional(),
   actions: z.array(choiceActionSchema).max(4).optional(),
   ttlHours: z.number().int().min(1).max(168).optional(),
-}).strict().superRefine((value, ctx) => {
+} as const;
+function validateChoiceCardValue(value: any, ctx: z.RefinementCtx) {
   const mode = value.mode;
   const items = value.items ?? [];
   const actions = value.actions ?? [];
@@ -131,7 +144,7 @@ const rawChoiceCardInputSchema = z.object({
   } else {
     if (items.length < 1) ctx.addIssue({ code: "custom", path: ["items"], message: "items 至少 1 项" });
     if (actions.length < 1) ctx.addIssue({ code: "custom", path: ["actions"], message: "至少需要一个动作按钮" });
-    if (mode === "single" && items.filter(item => item.defaultChecked === true).length > 1) {
+    if (mode === "single" && items.filter((item: any) => item.defaultChecked === true).length > 1) {
       ctx.addIssue({ code: "custom", path: ["items"], message: "单选模式（mode: single）最多只能有一个 defaultChecked: true 的条目" });
     }
   }
@@ -145,7 +158,7 @@ const rawChoiceCardInputSchema = z.object({
     if (actionIds.has(action.id)) ctx.addIssue({ code: "custom", message: `动作 id 重复：${action.id}` });
     actionIds.add(action.id);
   }
-  const groupIds = new Set((value.groups ?? []).map(g => g.id));
+  const groupIds = new Set((value.groups ?? []).map((g: any) => g.id));
   for (const item of items) {
     if (item.groupId !== undefined && !groupIds.has(item.groupId)) {
       ctx.addIssue({ code: "custom", message: `条目 ${item.id} 的 groupId 不存在：${item.groupId}` });
@@ -155,29 +168,64 @@ const rawChoiceCardInputSchema = z.object({
   if (actions.length > 0 && !actions.some(actionSubmitsSelections)) {
     ctx.addIssue({ code: "custom", message: "至少需要一个提交类动作（主要动作默认提交；次要动作需显式 submitsSelections:true）" });
   }
-});
-export const choiceCardInputSchema = rawChoiceCardInputSchema.transform(value => {
+}
+export interface ChoiceCardPayload {
+  title: string;
+  hint?: string;
+  detail?: string;
+  mode: ChoiceMode;
+  allowNote?: boolean;
+  notePlaceholder?: string;
+  noteRequired?: boolean;
+  groups?: ChoiceGroup[];
+  items: ChoiceItem[];
+  actions: ChoiceAction[];
+  ttlHours?: number;
+}
+function normalizeChoiceCardValue(value: any): ChoiceCardPayload {
   const mode = value.mode;
   const rawActions = value.actions && value.actions.length > 0
     ? value.actions
     : (mode === "text" ? defaultTextActions() : []);
   // 归一为显式布尔（旧调用方省略字段时按唯一权威语义补齐），后续持久化/消费不再依赖 undefined 猜测。
-  const actions: ChoiceAction[] = rawActions.map(action => ({ ...action, submitsSelections: actionSubmitsSelections(action) }));
+  const actions: ChoiceAction[] = rawActions.map((action: any) => ({ ...action, submitsSelections: actionSubmitsSelections(action) }));
   return {
     ...value,
     mode,
     items: value.items ?? [],
     actions,
-  };
-});
+  } as ChoiceCardPayload;
+}
+
+/** 归一化后的干净卡片载荷（不含 hints）：暂存草稿/正式落盘共用。 */
+export const choiceCardPayloadSchema = z.object(rawChoiceCardFields).strict().superRefine(validateChoiceCardValue).transform(value => normalizeChoiceCardValue(value));
+
+/** 工具入参 schema（整批校验，超限/非法整批拒绝；旧调用方无 mode 默认 multi）。 */
+export const choiceCardInputSchema = z.object({
+  ...rawChoiceCardFields,
+  topicId: choiceHintTopicIdSchema.optional(),
+  shortTitle: choiceShortTitleSchema.optional(),
+}).strict().superRefine(validateChoiceCardValue).transform(value => ({
+  ...normalizeChoiceCardValue(value),
+  ...(value.topicId !== undefined ? { topicId: value.topicId } : {}),
+  ...(value.shortTitle !== undefined ? { shortTitle: value.shortTitle } : {}),
+}));
 export type ChoiceCardInput = z.output<typeof choiceCardInputSchema>;
+
+/** 剥离 AI 轻提示，只保留纯卡片载荷（暂存 input 绝不写 hints）。 */
+export function toChoiceCardPayload(input: ChoiceCardInput | ChoiceCardPayload): ChoiceCardPayload {
+  const record = { ...(input as Record<string, unknown>) };
+  delete record.topicId;
+  delete record.shortTitle;
+  return record as unknown as ChoiceCardPayload;
+}
 
 /**
  * 卡片指纹：服务端落盘与客户端匹配同算（确定性、与字段顺序无关）。
  * 取标题 + 条目 id 序列 + 动作 id 序列；同指纹多卡时客户端取最新 createdAt。
  * 旧 multi 卡片保持 v0.4.1 原指纹格式（零破坏旧文档匹配）；single/text 带模式前缀区分。
  */
-export function choiceInputKey(input: ChoiceCardInput): string {
+export function choiceInputKey(input: Pick<ChoiceCardPayload, "title" | "items" | "actions"> & { mode?: ChoiceMode }): string {
   const base = [input.title, ...input.items.map(i => i.id), ...input.actions.map(a => a.id)].join("\u0001");
   const mode = input.mode ?? "multi";
   return mode === "multi" ? base : `${mode}\u0001${base}`;
@@ -358,8 +406,8 @@ export function buildChoicePrompt(toolNames: readonly string[]): string | undefi
   const hasResolve = toolNames.includes(RESOLVE_CHOICES_TOOL);
   return [
     "【确认卡片工具规范】",
-    `1. 用户需执行操作、线下配合（切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天文字提醒（入「问答」胶囊）；标 waiting 前必须先发卡；纯外部自动等待无需用户操作保持in_progress并在remaining写明进度、勿标waiting。模式：multi多选/single单选/text文字问答；allowNote/notePlaceholder（text必填、noteRequired默认true）。行动确认用single仅1 项：item {id:"done",label:"我已完成，请继续",recommended:true,defaultChecked:true} + actions confirm「确认并继续」(primary) 与可选 defer「暂不处理」(secondary)，allowNote:true；已默认勾选，点一次即提交并唤醒主控，不要凑假选项。卡片自包含分层：title/hint/item.label/item.description 言简意赅；背景/利弊放默认折叠detail（≤2000/选项≤600字）；推荐方案recommended:true置顶，胶囊内不翻聊天记录可拍板。`,
-    "2. 发卡后只用一句话告知用户去卡片处理；随后可继续执行不依赖用户的其他任务或派生子会话，无需干等，不要反复催促。",
+    `1. 用户需执行操作、线下配合（切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天（入「问答」胶囊）；标 waiting 前必须先发卡；纯外部自动等待无需用户操作保持in_progress并在remaining写明进度、勿标waiting。模式：multi多选/single单选/text文字问答；allowNote/notePlaceholder（text必填、noteRequired默认true）。行动确认用single仅1 项：item {id:"done",label:"我已完成，请继续",defaultChecked:true} + actions confirm「确认并继续」(primary) 与 defer「暂不处理」(secondary)，allowNote:true；已默认勾选，点一次即提交唤醒主控，不要凑假选项。自包含分层：title/hint/item.label/item.description 言简意赅；背景/利弊放默认折叠detail（≤2000/选项≤600字）；推荐方案recommended:true置顶，胶囊内不翻聊天记录可拍板。`,
+    "2. 发卡先暂存，正文结束后自动入「问答」胶囊附原文下；可继续执行/派生子会话无需干等与催促；可选 topicId/shortTitle 归并，正文无需抄写或摘要。",
     hasResolve
       ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`
       : "3. 用户已在聊天中直接答复或问题已解决时可直接继续；过期卡片自动退场。",
@@ -505,6 +553,10 @@ export function matchChoiceToolCall(item: unknown): { input: ChoiceCardInput; in
   if (typeof item !== "object" || item === null) return undefined;
   const record = item as Record<string, unknown>;
   if (record.type !== "tool_call") return undefined;
+  // R145：只有真正执行完成且无错误的工具调用才是可绑定/可渲染的成功证据；
+  // running/failed/canceled 绝不配卡、绝不显示，杜绝抢跑卡与重复卡。
+  if (record.status !== "completed") return undefined;
+  if (record.error !== null && record.error !== undefined) return undefined;
   const mcp = record.mcp as { server?: unknown; tool?: unknown } | undefined;
   let hit = mcp?.server === "paseo" && mcp?.tool === CHOICES_TOOL;
   if (!hit && typeof record.name === "string") {

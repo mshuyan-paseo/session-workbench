@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, type MutableRefObject } from "react";
 import { Platform, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
@@ -167,6 +167,30 @@ export interface ChoiceCardSurfaceProps {
   maxHeight?: number;
   /** 提交成功（RPC 已落盘 submission，含 sendFailed）后通知弹层移出该卡/切下一张/全部关闭。 */
   onSubmitted?: (cardId: string) => void;
+  /** R145 专注页：提交改走 session-workbench.qa.control submit_choice（阶段一原子清 QA 状态）。 */
+  submitChoice?: (input: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => Promise<void>;
+  /** R145 专注页：隐藏卡片内部动作栏，由专注页底部两按钮统一承载。 */
+  hideActionBar?: boolean;
+  /** R145 专注页：透明无边框无外层大卡片，仅保留精简交互内核。 */
+  plainChrome?: boolean;
+  /** R145 专注页：暴露主/次提交控制器给底部固定工具栏。 */
+  focusControllerRef?: MutableRefObject<QaFocusCardController | null>;
+  onFocusStateChange?: (state: QaFocusCardState) => void;
+}
+
+export interface QaFocusCardState {
+  busy: boolean;
+  canSubmit: boolean;
+  hasExplicitSecondary: boolean;
+  primaryLabel: string;
+  secondaryLabel: string;
+  error: string | null;
+}
+
+export interface QaFocusCardController {
+  submitPrimary(): Promise<void>;
+  submitSecondary(): Promise<void>;
+  getState(): QaFocusCardState;
 }
 
 /**
@@ -177,7 +201,7 @@ export interface ChoiceCardSurfaceProps {
  * - 三模式支持 allowNote/notePlaceholder（text 默认强制输入框；noteRequired 默认 true）；
  * - 未提交草稿存客户端运行时内存 Map（按 hostId:agentId:cardId），提交成功/撤回/过期/归档才清理。
  */
-export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted }: ChoiceCardSurfaceProps) {
+export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange }: ChoiceCardSurfaceProps) {
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -233,6 +257,13 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const textValue = draft.text;
   const textTrimmed = textValue.trim();
   const noteValue = draft.note;
+  const focusPrimary = view.actions.find(a => a.kind === "primary") ?? view.actions.find(a => actionSubmitsSelections(a)) ?? view.actions[0];
+  const focusSecondary = view.actions.find(a => a.kind === "secondary");
+  const focusPrimarySubmits = focusPrimary ? actionSubmitsSelections(focusPrimary) : false;
+  const focusZeroDisabled = !focusPrimary ? true : !focusPrimarySubmits ? false
+    : mode === "text" ? ((view.noteRequired ?? true) && textTrimmed.length === 0)
+      : mode === "single" ? selected.size !== 1 : selected.size === 0;
+  const focusCanSubmit = interactiveNow && !busy && !focusZeroDisabled;
   const hasBackgroundDetail = typeof view.detail === "string" && view.detail.trim().length > 0;
   const isItemDetailOpen = (id: string) => expandedItemDetails[id] === true;
   const toggleItemDetail = (id: string) => setExpandedItemDetails(prev => ({ ...prev, [id]: !prev[id] }));
@@ -545,7 +576,16 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
       } else if (noteValue.trim().length > 0) {
         payload.note = noteValue.trim();
       }
-      await call(payload as Parameters<typeof call>[0]);
+      if (submitChoice) {
+        await submitChoice({
+          cardId: view.cardId,
+          actionId,
+          selectedIds: mode === "text" ? [] : (Array.isArray(payload.selectedIds) ? payload.selectedIds as string[] : []),
+          ...(typeof payload.note === "string" ? { note: payload.note } : {}),
+        });
+      } else {
+        await call(payload as Parameters<typeof call>[0]);
+      }
       // RPC 返回即服务端已落盘 submission（含 sendFailed）：清理草稿并通知弹层移出/切下一张/关闭。
       clearChoiceDraft(draftKey);
       onSubmitted?.(view.cardId);
@@ -968,17 +1008,43 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
     </View>
   ) : null;
 
+  // R145 专注页：把主/次提交能力暴露给底部固定两按钮；卡片内部仍复用同一草稿/校验/两阶段提交内核。
+  const focusState: QaFocusCardState = {
+    busy,
+    canSubmit: focusCanSubmit,
+    hasExplicitSecondary: Boolean(focusSecondary),
+    primaryLabel: "提交",
+    secondaryLabel: focusSecondary?.label ?? "暂不处理",
+    error,
+  };
+  if (focusControllerRef) {
+    focusControllerRef.current = {
+      async submitPrimary() {
+        if (!focusCanSubmit || !focusPrimary) return;
+        await doSubmit(focusPrimary.id, actionSubmitsSelections(focusPrimary), undefined, "__qa_focus_primary__");
+      },
+      async submitSecondary() {
+        if (!interactiveNow || busy || !focusSecondary) return;
+        await doSubmit(focusSecondary.id, actionSubmitsSelections(focusSecondary), undefined, "__qa_focus_secondary__");
+      },
+      getState() { return focusState; },
+    };
+  }
+  useEffect(() => {
+    onFocusStateChange?.(focusState);
+  }, [busy, focusCanSubmit, focusSecondary?.id, error, interactiveNow, view.cardId]);
+
   return (
     <View
       ref={cardRootRef}
       testID={testID}
       style={{
         gap: 8,
-        padding: 12,
-        borderRadius: 12,
-        borderWidth: 1,
+        padding: plainChrome ? 0 : 12,
+        borderRadius: plainChrome ? 0 : 12,
+        borderWidth: plainChrome ? 0 : 1,
         borderColor: c.border,
-        backgroundColor: c.surface1,
+        backgroundColor: plainChrome ? "transparent" : c.surface1,
         ...(maxHeight !== undefined ? { maxHeight, minHeight: 0 } : {}),
       }}
     >
@@ -1137,6 +1203,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             {view.actions.map(a => {
+              if (hideActionBar) return null;
               const submits = actionSubmitsSelections(a);
               const zeroDisabled = submits && (view.noteRequired ?? true) && textTrimmed.length === 0;
               const disabled = !interactiveNow || busy || zeroDisabled;
@@ -1247,6 +1314,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           ) : null}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             {view.actions.map(a => {
+              if (hideActionBar) return null;
               const submits = actionSubmitsSelections(a);
               const zeroDisabled = submits && (isSingle ? selected.size !== 1 : selected.size === 0);
               const disabled = !interactiveNow || busy || zeroDisabled;

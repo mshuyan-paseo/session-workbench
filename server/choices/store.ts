@@ -46,8 +46,12 @@ export class ChoiceStore {
     return parsed.data;
   }
 
-  async writeDocLocked(agentId: string, doc: ChoicesDoc): Promise<void> {
-    await this.access.ref(agentId).setMetadata({ [CHOICES_METADATA_KEY]: doc });
+  /**
+   * R145：可附带同一原子 patch 的其它顶层键（QA v3 提交时 choices + QA + staged 一次 setMetadata）。
+   * 不传 extraPatch 时行为与旧版完全一致。
+   */
+  async writeDocLocked(agentId: string, doc: ChoicesDoc, extraPatch?: Record<string, unknown>): Promise<void> {
+    await this.access.ref(agentId).setMetadata({ ...(extraPatch ?? {}), [CHOICES_METADATA_KEY]: doc });
   }
 
   readDoc(agentId: string): Promise<ChoicesDoc | null> {

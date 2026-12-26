@@ -399,7 +399,9 @@ test("R128r2-B07 服务端源码架构锁定：server/qa/index.ts 与 index.serv
     assert.equal(indexServerSource.includes(forbidden), false, `index.server.ts 必须恢复 origin/main 零 QA 风险注入「${forbidden}」`);
   }
   assert.ok(indexServerSource.includes("createQaHandlers({ tx })"), "index.server.ts 只保留既有 createQaHandlers({ tx })");
-  assert.ok(indexServerSource.includes("qaAnswers.openBefore({ request: afterChoices })"), "index.server.ts 只保留既有单参 openBefore 调用");
+  // R145：生产统一入口彻底退役 publish_qa_answer 工具与提示词注入，旧 qaAnswers 只保留控制 RPC 兼容。
+  assert.equal(indexServerSource.includes("qaAnswers.openBefore"), false, "R145：index.server.ts 生产链路不再调用旧 QA openBefore 注入 publish 工具/提示词");
+  assert.ok(indexServerSource.includes("createQaV3Handlers"), "R145：生产统一入口接入问答 v3 权威状态机（staged → turn.after 原子提交）");
   assert.ok(qaIndexSource.includes("buildQaAnswerPrompt(tools.map(tool => tool.name))"), "server/qa/index.ts 只传工具名，不传任何快照风险态");
 });
 
@@ -591,11 +593,13 @@ test("R128r2-C01 统一入口纯普通根会话：工具仍挂载，规范为无
   const f = await openThroughContribute({ metadata: {}, waitingOn: 0, localWaitingOn: 0, backgroundWork: { count: 0 } });
   try {
     const elapsed = Date.now() - started;
-    assert.ok(toolNamesOf(f.out).includes(QA_TOOL), "统一入口纯普通根会话仍必须挂载工具（不能因判断无风险卸载）");
+    // R145：publish_qa_answer 工具与系统提示词注入彻底退役；纯问答原文由 turn.after 直接入栏。
+    assert.equal(toolNamesOf(f.out).includes(QA_TOOL), false, "R145：生产统一入口不再挂载 publish_qa_answer");
     const prompt = promptOf(f.out);
-    assertUniversalR2Prompt(prompt, "统一入口纯普通根会话");
-    assert.ok(prompt.includes("若答完即停、无刷屏风险"), "必须向模型说明纯问答答完即停场景");
-    assert.ok(prompt.includes("不要调用 `publish_qa_answer`"), "纯问答答完即停必须明确不要调用");
+    assert.equal(prompt.includes("publish_qa_answer"), false, "R145：不再向系统提示词注入任何 publish_qa_answer 规范/提及");
+    assert.equal(prompt.includes("【问答面板工具规范】"), false);
+    const allPrompts = ((f.out?.appendSystemPrompt ?? []) as string[]).join("\n");
+    assert.ok(allPrompts.includes("【确认卡片工具规范】") && allPrompts.includes("request_user_choices"), "R50 确认卡片规范与工具仍在位");
     assert.equal(f.fake.calls.refresh.length, 0, "统一入口 open.before 不得调用任何 agents.ref().refresh()");
     assert.equal(f.fake.calls.setMetadata.length, 0, "实时只读零写盘");
     assert.equal(f.fake.calls.send.length, 0, "零发送");
@@ -611,11 +615,10 @@ test("R128r2-C02 统一入口活跃目标/等待自动重试目标根会话：�
   for (const [name, metadata] of cases) {
     const f = await openThroughContribute({ metadata });
     try {
-      assert.ok(toolNamesOf(f.out).includes(QA_TOOL), `${name}: 工具仍挂载`);
+      assert.equal(toolNamesOf(f.out).includes(QA_TOOL), false, `${name}: R145 publish 工具已退役`);
       const prompt = promptOf(f.out);
-      assert.equal(prompt, UNIVERSAL_R2_PROMPT, `${name}: 规范不因服务端快照而改变，应恒为通用实时自检契约`);
-      assertUniversalR2Prompt(prompt, name);
-      assert.ok(prompt.includes("目标模式（含运行中或等待自动重试）"), `${name}: 必须覆盖目标模式含等待自动重试`);
+      assert.equal(prompt.includes("publish_qa_answer"), false, `${name}: 不再注入 publish 规范`);
+      assert.ok(toolNamesOf(f.out).includes("request_user_choices"), `${name}: 确认卡片工具仍在位`);
       assert.equal(f.fake.calls.refresh.length, 0, `${name}: 不得读取快照刷新`);
       assert.equal(f.fake.calls.setMetadata.length, 0, `${name}: 零写盘`);
       assert.equal(f.fake.calls.send.length, 0, `${name}: 零发送`);
@@ -634,17 +637,10 @@ test("R128r2-C03 统一入口开放需求/在跑等待子会话/本地等待/后
   for (const [name, seed] of cases) {
     const f = await openThroughContribute(seed);
     try {
-      assert.ok(toolNamesOf(f.out).includes(QA_TOOL), `${name}: 工具仍挂载`);
+      assert.equal(toolNamesOf(f.out).includes(QA_TOOL), false, `${name}: R145 publish 工具已退役`);
       const prompt = promptOf(f.out);
-      assert.equal(prompt, UNIVERSAL_R2_PROMPT, `${name}: 规范不依赖服务端快照，恒为通用自检契约`);
-      assertUniversalR2Prompt(prompt, name);
-      for (const token of [
-        "有在跑子会话/原生子代理/后台任务或即将有回调推送",
-        "有未关闭开放需求",
-        "无在跑/等待子会话/原生子代理/后台任务",
-      ]) {
-        assert.ok(prompt.includes(token), `${name}: 缺少风险自检项「${token}」`);
-      }
+      assert.equal(prompt.includes("publish_qa_answer"), false, `${name}: 不再注入 publish 规范`);
+      assert.equal(prompt.includes("【问答面板工具规范】"), false, `${name}: 旧 QA 规范彻底移除`);
       assert.equal(f.fake.calls.refresh.length, 0, `${name}: 零 refresh`);
       assert.equal(f.fake.calls.setMetadata.length, 0, `${name}: 零写盘`);
       assert.equal(f.fake.calls.send.length, 0, `${name}: 零发送`);
@@ -669,10 +665,9 @@ test("R128r2-C04 统一入口纯问答答完即停不调用 + 多次打开状态
   }, { paseo: fake.api }) as any;
   try {
     const ordinary = await open();
-    assert.ok(toolNamesOf(ordinary).includes(QA_TOOL));
-    assert.equal(promptOf(ordinary), UNIVERSAL_R2_PROMPT);
-    assert.ok(promptOf(ordinary).includes("只在聊天正文直接回答，不要调用 `publish_qa_answer`"));
-    assert.ok(promptOf(ordinary).includes("除正常回复外必须调用 `publish_qa_answer`"));
+    assert.equal(toolNamesOf(ordinary).includes(QA_TOOL), false, "R145：publish 工具退役");
+    assert.equal(promptOf(ordinary).includes("publish_qa_answer"), false, "R145：旧自检/发布规范彻底移除");
+    assert.equal(promptOf(ordinary).includes("【问答面板工具规范】"), false);
 
     // 同一会话中途开启目标模式 / 派生子会话 / 开放需求：不重新打开也已挂载工具；重新打开仍只得到同一通用自检契约。
     const record = fake.records.get("a1")!;
@@ -681,11 +676,9 @@ test("R128r2-C04 统一入口纯问答答完即停不调用 + 多次打开状态
     record.waitingOn = 1;
     record.backgroundWork = { count: 2 };
     const changed = await open();
-    assert.ok(toolNamesOf(changed).includes(QA_TOOL), "状态变化后工具仍挂载，绝不出现调不到工具");
-    assert.equal(promptOf(changed), UNIVERSAL_R2_PROMPT, "规范不因状态变化产生不同冻结快照，始终要求每回合真实自检");
-    assertNoFrozenState(promptOf(changed), "状态变化后统一入口");
-    assertUniversalR2Prompt(promptOf(changed), "状态变化后统一入口");
-    assert.equal(promptOf(changed).includes("请勿调用"), false, "绝不出现冻结请勿调用毒药");
+    assert.equal(toolNamesOf(changed).includes(QA_TOOL), false, "状态变化后仍不挂载已退役 publish 工具");
+    assert.equal(promptOf(changed).includes("publish_qa_answer"), false, "状态变化后仍不出现 publish 规范");
+    assert.equal(promptOf(changed).includes("请勿调用"), false);
     assert.equal(fake.calls.refresh.length, 0, "重复/状态变化打开均零 refresh");
     assert.equal(fake.calls.setMetadata.length, 0, "零写盘");
     assert.equal(fake.calls.send.length, 0, "零发送");

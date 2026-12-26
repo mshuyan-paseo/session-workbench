@@ -130,10 +130,17 @@ test("R134-H3-01 普通纯聊天 completed 回合快路径：整回合只读 RPC
     const allMethods: Record<string, number> = {};
     for (const call of h.host.calls) allMethods[call.method] = (allMethods[call.method] ?? 0) + 1;
     console.log(`[R134-H3] ordinary-chat calls=${h.host.calls.length} readonly=${reads.length} ${JSON.stringify(allMethods)}`);
-    assert.ok(reads.length <= 2, `普通纯聊天一回合只读 RPC 必须 ≤2（实际 ${reads.length}: ${JSON.stringify(breakdown)}；旧基线约 6 refresh + 3 timeline）`);
-    assert.equal(breakdown.refresh, 1, "权威 metadata refresh 仅 1 次（引擎与 R125 守卫共用）");
-    assert.equal(breakdown["timeline.refetch"], 1, "整回合 timeline.refetch 仅 1 次（引擎与 R125 守卫共用）");
-    assert.equal(h.host.calls.filter(call => call.method === "setMetadata").length, 0, "纯聊天无任何 metadata 写入");
+    // R145：普通无选择题回合也必须把真实 user/AI 原文轻量入栏（staged 不存在 → 读一次时间线 → 写 QA 索引），
+    // 因此只读 RPC 在 R134 引擎快路径（1 refresh + 1 timeline.refetch）之上增加 QA 权威读（2 refresh + 1 timeline.refetch），
+    // 实测合计 5 只读 RPC：refresh=3 + timeline.refetch=2；仅多出一次 QA 索引写入，不再有旧基线的 6 refresh + 3 timeline。
+    assert.ok(reads.length <= 5, `普通纯聊天一回合只读 RPC 应 ≤5（引擎快路径 2 + R145 问答入栏 3，实际 ${reads.length}: ${JSON.stringify(breakdown)}）`);
+    assert.ok(breakdown.refresh! <= 3, `refresh 应 ≤3（实际 ${JSON.stringify(breakdown)}）`);
+    assert.ok(breakdown["timeline.refetch"]! <= 2, `timeline.refetch 应 ≤2（实际 ${JSON.stringify(breakdown)}）`);
+    const writes = h.host.calls.filter(call => call.method === "setMetadata");
+    assert.equal(writes.length, 1, "R145 普通纯聊天只写入权威 QA 索引一次");
+    const qaDoc: any = h.host.metadata(MAIN)["session-workbench-qa"];
+    assert.ok(qaDoc && qaDoc.review.unreadCount === 1 && qaDoc.review.pendingCount === 0, "普通问答原文以蓝未读轻量入栏");
+    assert.equal(h.host.metadata(MAIN)["session-workbench-choices"], undefined, "不误写 choices 文档");
     assert.equal(h.host.calls.filter(call => call.method === "agents.list").length, 0, "快路径不触发基线/子会话/观测查询");
     assert.equal(h.host.goal(MAIN), undefined, "纯聊天不伪造目标文档");
     assert.equal(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], undefined, "未命中守卫不写去重状态");

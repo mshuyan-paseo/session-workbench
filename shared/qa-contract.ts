@@ -1,0 +1,575 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
+
+/**
+ * R145 问答面板 v3 共享权威契约（零 Node/RN 副作用，服务端/客户端/跨仓向量共用）。
+ *
+ * 三个 metadata 键的分工：
+ *  - session-workbench-qa        新增 v1 权威轻索引（零原文；整份硬上限 64 KiB UTF-8）；
+ *  - session-workbench-qa-staged 新增 v1 回合内暂存草稿（仅结构化卡片，不点亮任何状态；64 KiB）；
+ *  - session-workbench-choices   R50 旧 v1 原样保留，仅 turn.after 原子提交时晋升正式卡。
+ * 旧 session-workbench-qa-answers 冻结为只读 legacy，永不作为新状态真相或降级写入目标。
+ */
+
+export const QA_TOPICS_METADATA_KEY = "session-workbench-qa";
+export const QA_STAGED_METADATA_KEY = "session-workbench-qa-staged";
+export const QA_SCHEMA_VERSION = 1 as const;
+export const QA_CONTROL_RPC_NAME = "session-workbench.qa.control";
+export const QA_IMAGE_READ_RPC_NAME = "session-workbench.qa.image.read";
+export const QA_FOCUS_SCREEN_ID = "session-workbench-qa-focus";
+export const QA_FOLLOWUP_MESSAGE_PREFIX = "session-workbench:qa:follow:";
+export const QA_CONTINUATION_WINDOW_MS = 15 * 60_000;
+
+export const QA_LIMITS = {
+  maxTopics: 40,
+  maxActiveTopics: 30,
+  maxProcessedTopics: 10,
+  maxTitleCodePoints: 48,
+  maxTurnIdLength: 128,
+  maxMetaTurnRefsPerTopic: 8,
+  maxReviewItems: 40,
+  maxAwaitingCardsPerTopic: 4,
+  maxCardBindingsPerTopic: 64,
+  maxStagedDrafts: 8,
+  maxMetadataBytes: 64 * 1024,
+  maxStagingBytes: 64 * 1024,
+  maxTopicSeq: 999_999_999,
+} as const;
+
+const safeNonNegInt = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const safePosInt = z.number().int().positive().max(QA_LIMITS.maxTopicSeq);
+export const qaTopicIdSchema = z.string().regex(/^qa-[1-9]\d{0,8}$/);
+export const qaStageIdSchema = z.string().regex(/^qs-[1-9]\d{0,8}$/);
+export const qaCardIdSchema = z.string().regex(/^c-[1-9]\d{0,8}$/);
+export const qaTurnIdSchema = z.string().min(1).max(QA_LIMITS.maxTurnIdLength)
+  .refine(s => s.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(s), "turnId 非法");
+export const qaCallIdSchema = z.string().min(1).max(256)
+  .refine(s => !/[\u0000-\u001f\u007f]/.test(s), "callId 非法");
+export const qaAgentIdSchema = z.string()
+  .min(1)
+  .max(256)
+  .refine(value => value === value.trim(), "agentId 不能含首尾空白")
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/, "agentId 仅允许字母/数字开头，且只含字母、数字、._:-");
+
+/** 标题：不可变、单行、纯文本；长度按 Unicode code points（emoji 计 1）。 */
+export const qaTitleSchema = z.string().min(1)
+  .refine(s => Array.from(s).length <= QA_LIMITS.maxTitleCodePoints, "标题超过 48 个字符")
+  .refine(s => s.trim() === s && !/[\r\n\t\u0000-\u001f\u007f]/.test(s), "标题必须单行无控制符");
+
+export const qaCardBindingSchema = z.object({
+  cardId: qaCardIdSchema,
+  callId: qaCallIdSchema,
+  turnId: qaTurnIdSchema,
+  attachedAt: safeNonNegInt,
+}).strict();
+
+export const qaAwaitingSchema = z.object({
+  cardIds: z.array(qaCardIdSchema).min(1).max(QA_LIMITS.maxAwaitingCardsPerTopic),
+  expiresAt: safeNonNegInt,
+}).strict();
+
+export const qaTopicSchema = z.object({
+  topicId: qaTopicIdSchema,
+  seq: safePosInt,
+  title: qaTitleSchema,
+  createdAt: safeNonNegInt,
+  updatedAt: safeNonNegInt,
+  settledAt: safeNonNegInt.nullable(),
+  revision: safePosInt,
+  unreadAssistant: z.boolean(),
+  awaiting: qaAwaitingSchema.nullable(),
+  turnCount: safePosInt,
+  turnIds: z.array(qaTurnIdSchema).max(QA_LIMITS.maxMetaTurnRefsPerTopic),
+  lastAssistantTurnId: qaTurnIdSchema.nullable(),
+  cardBindings: z.array(qaCardBindingSchema).max(QA_LIMITS.maxCardBindingsPerTopic),
+}).strict().superRefine((t, ctx) => {
+  if (!t.topicId.endsWith(`-${t.seq}`)) ctx.addIssue({ code: "custom", path: ["seq"], message: "seq 与 topicId 不一致" });
+  if (new Set(t.awaiting?.cardIds ?? []).size !== (t.awaiting?.cardIds.length ?? 0)) {
+    ctx.addIssue({ code: "custom", path: ["awaiting", "cardIds"], message: "待选卡号重复" });
+  }
+  if (t.awaiting && t.awaiting.expiresAt < t.updatedAt) {
+    ctx.addIssue({ code: "custom", path: ["awaiting", "expiresAt"], message: "待选到期时间早于更新时间" });
+  }
+  if (new Set(t.turnIds).size !== t.turnIds.length) {
+    ctx.addIssue({ code: "custom", path: ["turnIds"], message: "turnIds 重复" });
+  }
+  if (t.unreadAssistant && t.lastAssistantTurnId === null) {
+    ctx.addIssue({ code: "custom", path: ["lastAssistantTurnId"], message: "有未读 AI 原文必须有最后助手回合指针" });
+  }
+  if (new Set(t.cardBindings.map(b => b.cardId)).size !== t.cardBindings.length) {
+    ctx.addIssue({ code: "custom", path: ["cardBindings"], message: "cardBindings cardId 重复" });
+  }
+  if (new Set(t.cardBindings.map(b => b.callId)).size !== t.cardBindings.length) {
+    ctx.addIssue({ code: "custom", path: ["cardBindings"], message: "cardBindings callId 重复" });
+  }
+});
+export type QaTopic = z.output<typeof qaTopicSchema>;
+
+export const qaReviewItemSchema = z.object({
+  topicId: qaTopicIdSchema,
+  unreadAssistant: z.boolean(),
+  awaitingExpiresAt: safeNonNegInt.nullable(),
+}).strict().superRefine((v, ctx) => {
+  if (!v.unreadAssistant && v.awaitingExpiresAt === null) {
+    ctx.addIssue({ code: "custom", message: "非可处理主题不得进入 review.items" });
+  }
+});
+export type QaReviewItem = z.output<typeof qaReviewItemSchema>;
+
+export const qaReviewSchema = z.object({
+  alertRevision: safeNonNegInt,
+  pendingCount: safeNonNegInt.max(QA_LIMITS.maxReviewItems),
+  unreadCount: safeNonNegInt.max(QA_LIMITS.maxReviewItems),
+  actionableCount: safeNonNegInt.max(QA_LIMITS.maxReviewItems),
+  earliestExpiresAt: safeNonNegInt.nullable(),
+  items: z.array(qaReviewItemSchema).max(QA_LIMITS.maxReviewItems),
+}).strict().superRefine((r, ctx) => {
+  const ids = new Set<string>();
+  for (const it of r.items) {
+    if (ids.has(it.topicId)) ctx.addIssue({ code: "custom", path: ["items"], message: "review.items topicId 重复" });
+    ids.add(it.topicId);
+  }
+  if (r.actionableCount !== r.pendingCount + r.unreadCount) {
+    ctx.addIssue({ code: "custom", path: ["actionableCount"], message: "actionableCount 必须等于 pendingCount + unreadCount" });
+  }
+  if (r.actionableCount !== r.items.length) {
+    ctx.addIssue({ code: "custom", path: ["items"], message: "items 长度必须等于 actionableCount" });
+  }
+  if (r.pendingCount === 0 && r.earliestExpiresAt !== null) {
+    ctx.addIssue({ code: "custom", path: ["earliestExpiresAt"], message: "无待决策时最早到期必须为 null" });
+  }
+});
+export type QaReview = z.output<typeof qaReviewSchema>;
+
+/** 跨仓只读投影（R146/R147 与 R145 共用同一判定）。 */
+export interface EffectiveReview {
+  actionable: boolean;
+  pendingCount: number;
+  unreadCount: number;
+  actionableCount: number;
+  earliestExpiresAt: number | null;
+  alertRevision: number;
+}
+
+function sortedTopics(doc: QaDoc): QaTopic[] {
+  return Object.values(doc.topics).sort((a, b) => a.seq - b.seq);
+}
+
+/** 纯函数：按 now 从 topics 派生规范化 review（不含 alertRevision 自增逻辑，沿用传入代际）。 */
+export function deriveReview(doc: Pick<QaDoc, "topics">, now: number, alertRevision: number): QaReview {
+  let pendingCount = 0;
+  let unreadCount = 0;
+  let earliestExpiresAt: number | null = null;
+  const items: QaReviewItem[] = [];
+  for (const topic of sortedTopics(doc as QaDoc)) {
+    const pending = topic.awaiting !== null && topic.awaiting.expiresAt > now;
+    if (pending) {
+      pendingCount += 1;
+      const expiresAt = topic.awaiting!.expiresAt;
+      if (earliestExpiresAt === null || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
+      items.push({ topicId: topic.topicId, unreadAssistant: topic.unreadAssistant, awaitingExpiresAt: expiresAt });
+    } else if (topic.unreadAssistant) {
+      unreadCount += 1;
+      items.push({ topicId: topic.topicId, unreadAssistant: true, awaitingExpiresAt: null });
+    }
+  }
+  return {
+    alertRevision,
+    pendingCount,
+    unreadCount,
+    actionableCount: pendingCount + unreadCount,
+    earliestExpiresAt,
+    items,
+  };
+}
+
+/** 按 now 对已知合法文档求有效判定（供 R145/R146/R147 对拍）。 */
+export function effectiveReviewOfDoc(doc: Pick<QaDoc, "topics" | "review">, now: number): EffectiveReview {
+  let pendingCount = 0;
+  let unreadCount = 0;
+  let earliestExpiresAt: number | null = null;
+  for (const topic of Object.values(doc.topics)) {
+    const pending = topic.awaiting !== null && topic.awaiting.expiresAt > now;
+    if (pending) {
+      pendingCount += 1;
+      if (earliestExpiresAt === null || topic.awaiting!.expiresAt < earliestExpiresAt) earliestExpiresAt = topic.awaiting!.expiresAt;
+    } else if (topic.unreadAssistant) {
+      unreadCount += 1;
+    }
+  }
+  return {
+    actionable: pendingCount + unreadCount > 0,
+    pendingCount,
+    unreadCount,
+    actionableCount: pendingCount + unreadCount,
+    earliestExpiresAt,
+    alertRevision: doc.review.alertRevision,
+  };
+}
+
+export const qaDocSchema = z.object({
+  version: z.literal(1),
+  agentId: qaAgentIdSchema,
+  revision: safeNonNegInt,
+  nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
+  archivedAt: safeNonNegInt.nullable(),
+  updatedAt: safeNonNegInt,
+  review: qaReviewSchema,
+  topics: z.record(qaTopicIdSchema, qaTopicSchema),
+}).strict().superRefine((doc, ctx) => {
+  const keys = Object.keys(doc.topics);
+  if (keys.length > QA_LIMITS.maxTopics) ctx.addIssue({ code: "custom", path: ["topics"], message: "问答主题超上限" });
+  let active = 0;
+  let processed = 0;
+  for (const key of keys) {
+    const t = doc.topics[key]!;
+    if (t.topicId !== key) ctx.addIssue({ code: "custom", path: ["topics", key], message: "键与 topicId 不一致" });
+    if (t.seq > doc.nextSeq) ctx.addIssue({ code: "custom", path: ["topics", key, "seq"], message: "seq 超过 nextSeq" });
+    if (t.updatedAt > doc.updatedAt) ctx.addIssue({ code: "custom", path: ["topics", key, "updatedAt"], message: "主题更新时间超过文档更新时间" });
+    const pending = t.awaiting !== null && t.awaiting.expiresAt > doc.updatedAt;
+    if (pending || t.unreadAssistant) {
+      if (t.settledAt !== null) ctx.addIssue({ code: "custom", path: ["topics", key, "settledAt"], message: "仍可行动主题 settledAt 必须为 null" });
+    } else if (t.settledAt === null) {
+      ctx.addIssue({ code: "custom", path: ["topics", key, "settledAt"], message: "已处理主题必须有 settledAt" });
+    }
+    if (t.awaiting !== null && t.awaiting.expiresAt <= doc.updatedAt) {
+      ctx.addIssue({ code: "custom", path: ["topics", key, "awaiting"], message: "review 未清理已到期 awaiting" });
+    }
+    if (t.settledAt === null) active += 1; else processed += 1;
+  }
+  if (active > QA_LIMITS.maxActiveTopics) ctx.addIssue({ code: "custom", path: ["topics"], message: "活跃问答主题超上限" });
+  if (processed > QA_LIMITS.maxProcessedTopics) ctx.addIssue({ code: "custom", path: ["topics"], message: "已处理问答主题超上限" });
+  const expected = deriveReview(doc, doc.updatedAt, doc.review.alertRevision);
+  const r = doc.review;
+  if (r.pendingCount !== expected.pendingCount || r.unreadCount !== expected.unreadCount
+    || r.actionableCount !== expected.actionableCount || r.earliestExpiresAt !== expected.earliestExpiresAt) {
+    ctx.addIssue({ code: "custom", path: ["review"], message: "review 计数必须与 topics 在 updatedAt 当刻派生一致" });
+  } else if (r.items.length !== expected.items.length || r.items.some((it, i) => {
+    const e = expected.items[i]!;
+    return it.topicId !== e.topicId || it.unreadAssistant !== e.unreadAssistant || it.awaitingExpiresAt !== e.awaitingExpiresAt;
+  })) {
+    ctx.addIssue({ code: "custom", path: ["review", "items"], message: "review.items 必须与 topics 派生完全一致" });
+  }
+});
+export type QaDoc = z.output<typeof qaDocSchema>;
+
+export function newQaDoc(agentId: string): QaDoc {
+  return {
+    version: 1, agentId, revision: 0, nextSeq: 0, archivedAt: null, updatedAt: 0,
+    review: { alertRevision: 0, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
+    topics: {},
+  };
+}
+
+export const qaStagedDraftSchema = z.object({
+  stageId: qaStageIdSchema,
+  cardId: qaCardIdSchema,
+  turnId: qaTurnIdSchema.nullable(),
+  inputKey: z.string().min(1).max(8000),
+  topicIdHint: qaTopicIdSchema.optional(),
+  shortTitle: qaTitleSchema.optional(),
+  createdAt: safeNonNegInt,
+  input: choiceCardPayloadSchema,
+}).strict().superRefine((d, ctx) => {
+  if (d.inputKey !== choiceInputKey(d.input)) {
+    ctx.addIssue({ code: "custom", path: ["inputKey"], message: "inputKey 不一致" });
+  }
+});
+export type QaStagedDraft = z.output<typeof qaStagedDraftSchema>;
+
+export const qaStagedDocSchema = z.object({
+  version: z.literal(1),
+  agentId: qaAgentIdSchema,
+  nextStageSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
+  updatedAt: safeNonNegInt,
+  drafts: z.array(qaStagedDraftSchema).max(QA_LIMITS.maxStagedDrafts),
+}).strict().superRefine((d, ctx) => {
+  if (new Set(d.drafts.map(x => x.stageId)).size !== d.drafts.length) ctx.addIssue({ code: "custom", path: ["drafts"], message: "stageId 重复" });
+  if (new Set(d.drafts.map(x => x.cardId)).size !== d.drafts.length) ctx.addIssue({ code: "custom", path: ["drafts"], message: "cardId 重复" });
+  for (const draft of d.drafts) {
+    if (draft.createdAt > d.updatedAt) ctx.addIssue({ code: "custom", path: ["updatedAt"], message: "updatedAt 早于草稿创建时间" });
+  }
+});
+export type QaStagedDoc = z.output<typeof qaStagedDocSchema>;
+
+export function newStagedDoc(agentId: string): QaStagedDoc {
+  return { version: 1, agentId, nextStageSeq: 0, updatedAt: 0, drafts: [] };
+}
+
+/** 纯 JSON 归一化（触发所有 getter/toJSON/Proxy 并拦截循环/BigInt/不可序列化）。 */
+export function normalizeQaRawJson(raw: unknown): { ok: true; value: unknown } | { ok: false } {
+  try {
+    const serialized = JSON.stringify(raw);
+    if (typeof serialized !== "string") return { ok: false };
+    return { ok: true, value: JSON.parse(serialized) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function rawObjectTopicKeysAreValid(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return true;
+  let topics: unknown;
+  try { topics = (raw as Record<string, unknown>).topics; } catch { return false; }
+  if (topics === undefined || topics === null || typeof topics !== "object") return true;
+  if (Array.isArray(topics)) return false;
+  try {
+    for (const key of Reflect.ownKeys(topics)) {
+      if (typeof key !== "string" || !qaTopicIdSchema.safeParse(key).success) return false;
+      const entry = (topics as Record<string, unknown>)[key];
+      if (entry && typeof entry === "object" && (entry as Record<string, unknown>).topicId !== key) return false;
+    }
+  } catch { return false; }
+  return true;
+}
+
+/** 严格完整 QA 文档解析：先纯 JSON 归一 + 原始自有键扫描 + Zod + 归属核验；任何异常返回 null。 */
+export function parseQaDocStrict(raw: unknown, expectedAgentId?: string): QaDoc | null {
+  if (raw === undefined || raw === null) return null;
+  const normalized = normalizeQaRawJson(raw);
+  if (!normalized.ok) return null;
+  if (!rawObjectTopicKeysAreValid(normalized.value)) return null;
+  let parsed: ReturnType<typeof qaDocSchema.safeParse>;
+  try { parsed = qaDocSchema.safeParse(normalized.value); } catch { return null; }
+  if (!parsed.success) return null;
+  if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
+  return parsed.data;
+}
+
+export function parseQaStagedDocStrict(raw: unknown, expectedAgentId?: string): QaStagedDoc | null {
+  if (raw === undefined || raw === null) return null;
+  const normalized = normalizeQaRawJson(raw);
+  if (!normalized.ok) return null;
+  let parsed: ReturnType<typeof qaStagedDocSchema.safeParse>;
+  try { parsed = qaStagedDocSchema.safeParse(normalized.value); } catch { return null; }
+  if (!parsed.success) return null;
+  if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
+  return parsed.data;
+}
+
+/**
+ * 跨仓唯一判定函数：严格只读 review；任何损坏/错属/归档/Proxy/抛错一律 null（fail-closed）。
+ * 上层区分「键不存在/合法无事项」用 null 语义结合原始键存在性自行处理，绝不回落 legacy。
+ */
+export function projectQaReview(raw: unknown, expectedAgentId: string, now: number): EffectiveReview | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof expectedAgentId !== "string" || expectedAgentId.length === 0) return null;
+  if (typeof now !== "number" || !Number.isFinite(now)) return null;
+  const normalized = normalizeQaRawJson(raw);
+  if (!normalized.ok) return null;
+  const value = normalized.value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  // envelope + review 严格校验（完整 topics 由 R145 writer 保证；此处不因 topics 体量影响消费者）
+  const envelope = qaReviewEnvelopeSchema.safeParse(record);
+  if (!envelope.success) return null;
+  const doc = envelope.data as unknown as QaDoc;
+  if (doc.version !== 1 || doc.agentId !== expectedAgentId || doc.archivedAt !== null) return null;
+  if (doc.review.items.some(it => !(it.unreadAssistant || it.awaitingExpiresAt !== null))) return null;
+  return effectiveReviewOfDoc(doc, now);
+}
+
+const qaReviewEnvelopeSchema = z.object({
+  version: z.literal(1),
+  agentId: qaAgentIdSchema,
+  revision: safeNonNegInt,
+  nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
+  archivedAt: safeNonNegInt.nullable(),
+  updatedAt: safeNonNegInt,
+  review: qaReviewSchema,
+  topics: z.unknown(),
+}).strict();
+
+export function qaDocBytes(doc: unknown): number {
+  const json = JSON.stringify(doc);
+  if (typeof json !== "string") return Number.POSITIVE_INFINITY;
+  const g = globalThis as { Buffer?: { byteLength(s: string, enc: string): number }; TextEncoder?: new () => { encode(s: string): { length: number } } };
+  if (g.Buffer) return g.Buffer.byteLength(json, "utf8");
+  if (g.TextEncoder) return new g.TextEncoder().encode(json).length;
+  let bytes = 0;
+  for (const ch of json) {
+    const cp = ch.codePointAt(0)!;
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+export function assertQaDocSize(doc: unknown): void {
+  if (qaDocBytes(doc) > QA_LIMITS.maxMetadataBytes) {
+    throw new Error("问答文档超过 64 KiB 上限，已拒绝写入");
+  }
+}
+
+export function assertStagedDocSize(doc: unknown): void {
+  if (qaDocBytes(doc) > QA_LIMITS.maxStagingBytes) {
+    throw new Error("问答暂存文档超过 64 KiB 上限，已拒绝写入");
+  }
+}
+
+/** 纯函数标题归一：折叠所有空白（含换行）为单空格、去首尾；按 code points 截断到 max，超出以 … 计入。 */
+export function normalizeQaTitle(raw: unknown, maxCodePoints: number = QA_LIMITS.maxTitleCodePoints): string {
+  if (typeof raw !== "string") return "";
+  const collapsed = raw.replace(/[\s\u0000-\u001f\u007f]+/gu, " ").trim();
+  const points = Array.from(collapsed);
+  if (points.length <= maxCodePoints) return collapsed;
+  if (maxCodePoints <= 1) return "…".slice(0, Math.max(0, maxCodePoints));
+  return points.slice(0, maxCodePoints - 1).join("") + "…";
+}
+
+/** 从首条真实用户文本派生标题：取首个非空行、去 markdown 图片与链接目标/标记、折叠空白、≤48 code points。 */
+export function deriveQaTitle(text: string): string {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+  const first = lines[0] ?? "";
+  const collapseLinks = (input: string, imageReplacement: string): string => input
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, imageReplacement)
+    .replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_whole, label: string, dest: string) => {
+      // 指向本机栅格图片的链接只是图片引用，不作为标题文字；普通链接保留 label。
+      const rawDest = dest.trim().replace(/^<|>$/g, "");
+      if (/^(?:file:\/\/\/|[A-Za-z]:[\\/]|\/)/i.test(rawDest) && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#].*)?$/i.test(rawDest)) return imageReplacement;
+      return label;
+    });
+  let cleaned = collapseLinks(first, "")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)/, "");
+  cleaned = normalizeQaTitle(cleaned);
+  if (!cleaned) {
+    // 首行仅图片/链接无文字时回退整段清洗后的首段
+    cleaned = normalizeQaTitle(collapseLinks(text, " "));
+  }
+  return cleaned;
+}
+
+export function qaFollowupMessageId(topicId: string, uuid: string): string {
+  return `${QA_FOLLOWUP_MESSAGE_PREFIX}${topicId}:${uuid}`;
+}
+
+export function parseQaFollowupMessageId(messageId: unknown): string | null {
+  if (typeof messageId !== "string") return null;
+  const m = /^session-workbench:qa:follow:(qa-[1-9]\d{0,8}):[A-Za-z0-9_-]{1,96}$/.exec(messageId);
+  return m ? m[1]! : null;
+}
+
+/* ------------------------------ RPC contracts ------------------------------ */
+
+const cursorSchema = z.string().regex(/^\d{1,9}$/);
+export const qaControlInputSchema = z.discriminatedUnion("action", [
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("get_topic"), topicId: qaTopicIdSchema, cursor: cursorSchema.optional() }).strict(),
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("refresh_topic"), topicId: qaTopicIdSchema }).strict(),
+  z.object({ agentId: qaAgentIdSchema, action: z.literal("mark_read"), topicId: qaTopicIdSchema, expectedRevision: safePosInt }).strict(),
+  z.object({
+    agentId: qaAgentIdSchema, action: z.literal("submit_choice"), topicId: qaTopicIdSchema, cardId: qaCardIdSchema,
+    actionId: z.string().min(1).max(32), selectedIds: z.array(z.string().min(1).max(32)).max(50),
+    note: z.string().max(4000).optional(), expectedRevision: safePosInt.optional(), clientRequestId: z.string().min(1).max(128).optional(),
+  }).strict(),
+  z.object({
+    agentId: qaAgentIdSchema, action: z.literal("follow_up"), topicId: qaTopicIdSchema,
+    text: z.string().min(1).max(8000).refine(s => s.trim().length > 0, "追问内容不能为空"),
+    clientRequestId: z.string().min(1).max(128).optional(),
+  }).strict(),
+]);
+export type QaControlInput = z.output<typeof qaControlInputSchema>;
+
+export const qaErrorCodeSchema = z.enum([
+  "INVALID_INPUT", "INVALID_ARGUMENT", "NOT_FOUND", "ARCHIVED", "STALE_REVISION", "PENDING_CHOICE",
+  "CAPACITY", "SEND_FAILED", "SEND_UNKNOWN", "UNAVAILABLE", "CONTEXT_UNAVAILABLE", "LEGACY", "INTERNAL", "CORRUPT",
+]);
+export type QaErrorCode = z.output<typeof qaErrorCodeSchema>;
+
+export const qaTopicMetaSchema = z.object({
+  topicId: qaTopicIdSchema,
+  title: qaTitleSchema,
+  revision: safePosInt,
+  unreadAssistant: z.boolean(),
+  awaiting: qaAwaitingSchema.nullable(),
+  createdAt: safeNonNegInt,
+  updatedAt: safeNonNegInt,
+  settledAt: safeNonNegInt.nullable(),
+}).strict();
+export type QaTopicMeta = z.output<typeof qaTopicMetaSchema>;
+
+export const qaRenderedBlockSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), role: z.enum(["user", "assistant"]), text: z.string() }).strict(),
+  z.object({
+    kind: z.literal("user_action"), role: z.literal("user"), cardId: z.string().optional(),
+    action: z.string(), actionLabel: z.string(), selectedIds: z.array(z.string()).max(50),
+    selectedLabels: z.array(z.string()).max(50), note: z.string().max(4000).optional(), textMode: z.boolean().optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("image"), role: z.enum(["user", "assistant"]), imgRef: z.string().min(1).max(128),
+    alt: z.string().max(300), fileName: z.string().max(255).optional(), mimeType: z.string().max(64).optional(),
+    size: safeNonNegInt.optional(),
+  }).strict(),
+]);
+export type QaRenderedBlock = z.output<typeof qaRenderedBlockSchema>;
+
+export const qaRenderedRoundSchema = z.object({
+  turnId: z.string().min(1).max(256),
+  producedAt: safeNonNegInt.optional(),
+  blocks: z.array(qaRenderedBlockSchema).max(2000),
+}).strict();
+export type QaRenderedRound = z.output<typeof qaRenderedRoundSchema>;
+
+export const qaControlFailureSchema = z.object({
+  ok: z.literal(false), code: qaErrorCodeSchema, error: z.string().max(500),
+  currentMeta: qaTopicMetaSchema.optional(),
+}).strict();
+
+export const qaGetTopicSuccessSchema = z.object({
+  ok: z.literal(true), action: z.literal("get_topic"), topicMeta: qaTopicMetaSchema,
+  rounds: z.array(qaRenderedRoundSchema), nextCursor: cursorSchema.nullable(),
+  source: z.enum(["archive", "timeline", "mixed"]), contextComplete: z.boolean(),
+}).strict();
+
+export const qaRefreshTopicSuccessSchema = z.object({
+  ok: z.literal(true), action: z.literal("refresh_topic"), refreshed: safeNonNegInt, contextComplete: z.boolean(),
+}).strict();
+
+export const qaReceiptSuccessSchema = z.object({
+  ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up"]),
+  topicRevision: safePosInt, remainingActionable: safeNonNegInt, nextTopicId: qaTopicIdSchema.nullable().optional(),
+  delivery: z.enum(["pending", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
+}).strict();
+
+export const qaControlOutputSchema = z.union([
+  qaGetTopicSuccessSchema, qaRefreshTopicSuccessSchema, qaReceiptSuccessSchema, qaControlFailureSchema,
+]);
+export type QaControlOutput = z.output<typeof qaControlOutputSchema>;
+
+export const qaControlRpc = defineRpc({
+  name: QA_CONTROL_RPC_NAME,
+  input: qaControlInputSchema,
+  output: qaControlOutputSchema,
+});
+
+export const QA_IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"] as const;
+export const qaImageMimeSchema = z.enum(QA_IMAGE_MIMES);
+export type QaImageMime = z.output<typeof qaImageMimeSchema>;
+export const QA_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+export const QA_IMAGE_ERROR_CODES = ["NOT_FOUND", "NOT_ALLOWED", "TOO_LARGE", "UNSUPPORTED"] as const;
+export const qaImageErrorCodeSchema = z.enum(QA_IMAGE_ERROR_CODES);
+export type QaImageErrorCode = z.output<typeof qaImageErrorCodeSchema>;
+
+export const qaImageReadInputSchema = z.object({
+  agentId: qaAgentIdSchema,
+  topicId: qaTopicIdSchema,
+  turnId: z.string().min(1).max(256),
+  block: z.number().int().nonnegative().max(5000),
+  occurrence: z.number().int().nonnegative().max(64).optional(),
+  variant: z.enum(["full", "thumb"]).optional(),
+}).strict();
+export type QaImageReadInput = z.output<typeof qaImageReadInputSchema>;
+
+export const qaImageReadOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true), mime: qaImageMimeSchema, byteLength: safePosInt.max(QA_IMAGE_MAX_BYTES), base64: z.string().min(1).max(7_000_000),
+  }).strict(),
+  z.object({ ok: z.literal(false), code: qaImageErrorCodeSchema }).strict(),
+]);
+export type QaImageReadOutput = z.output<typeof qaImageReadOutputSchema>;
+
+export const qaImageReadRpc = defineRpc({
+  name: QA_IMAGE_READ_RPC_NAME,
+  input: qaImageReadInputSchema,
+  output: qaImageReadOutputSchema,
+});

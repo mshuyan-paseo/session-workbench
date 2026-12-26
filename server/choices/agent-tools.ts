@@ -1,10 +1,30 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import {
   CHOICES_TOOL, RESOLVE_CHOICES_TOOL, choiceCardInputSchema, choiceResolveInputSchema,
-  isChildSessionSignals,
+  isChildSessionSignals, type ChoiceCardInput, type ChoiceResolveInput,
 } from "../../shared/choices.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { ChoiceService } from "./service.ts";
+
+/** R145：生产统一入口注入 QA v3 暂存/草稿撤回委托；独立旧嵌入方不注入时保持旧直写卡语义。 */
+export interface ChoiceStageDelegateResult {
+  ok: boolean;
+  cardId?: string;
+  stageId?: string;
+  state?: string;
+  topicIdHint?: string;
+  error?: string;
+}
+export interface ChoiceStagedResolveResult {
+  matched: boolean;
+  alreadyResolved?: boolean;
+  state?: string;
+  resolved?: unknown;
+}
+export interface ChoiceToolDelegates {
+  stageChoice?: (paseo: any, agentId: string, input: ChoiceCardInput) => Promise<ChoiceStageDelegateResult>;
+  resolveStaged?: (paseo: any, agentId: string, input: ChoiceResolveInput) => Promise<ChoiceStagedResolveResult>;
+}
 
 /** 实时核验用会话快照结构（兼容 ref().refresh() 的 {agent} 包装与直接返回代理对象的结构化替身）。 */
 interface LiveAgentSnapshot {
@@ -58,7 +78,7 @@ const MODE_LABEL: Record<string, string> = { multi: "多选卡片", single: "互
  * R50 确认卡片工具：立即返回不阻塞执行器；execute 内先做实时子会话核验，再 schema 校验 + 落盘，
  * 毫秒级完成。失败返回结构化脱敏错误。同时提供 resolve_user_choices 按卡撤回/标已解决。
  */
-export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceService>): AgentToolDefinition[] {
+export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceService>, delegates: ChoiceToolDelegates = {}): AgentToolDefinition[] {
   const tool = defineAgentTool({
     name: CHOICES_TOOL,
     title: "向用户展示确认卡片（多选/单选/纯文字问答/行动确认）",
@@ -78,6 +98,25 @@ export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceS
           return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
         }
         const service = await ensureService(context.paseo);
+        if (delegates.stageChoice) {
+          const staged = await delegates.stageChoice(context.paseo, context.agent.id, parsed.data);
+          if (!staged.ok) {
+            const payload = { ok: false, error: staged.error ?? "确认卡片暂存失败" };
+            return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
+          }
+          const mode = parsed.data.mode;
+          const modeLabel = MODE_LABEL[mode] ?? "确认卡片";
+          const payload = {
+            ok: true,
+            cardId: staged.cardId,
+            stageId: staged.stageId,
+            mode,
+            state: "staged",
+            ...(staged.topicIdHint !== undefined ? { topicIdHint: staged.topicIdHint } : {}),
+            text: `${modeLabel}已暂存：将在本轮正文结束后自动进入「问答」并附在原文下方；请用一句话告知用户稍候查看，随后可继续执行不依赖用户的其他任务或派生子会话。用户提交后将以 <session-workbench-choices submitted> 消息送达。`,
+          };
+          return { text: JSON.stringify(payload), structuredContent: payload };
+        }
         const { cardId } = await service.createCard(context.agent.id, parsed.data);
         const mode = parsed.data.mode;
         const modeLabel = MODE_LABEL[mode] ?? "确认卡片";
@@ -115,6 +154,20 @@ export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceS
           return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
         }
         const service = await ensureService(context.paseo);
+        if (delegates.resolveStaged) {
+          const stagedResult = await delegates.resolveStaged(context.paseo, context.agent.id, parsed.data);
+          if (stagedResult.matched) {
+            const payload = {
+              ok: true,
+              cardId: parsed.data.cardId,
+              state: stagedResult.state ?? "resolved",
+              resolved: stagedResult.resolved,
+              ...(stagedResult.alreadyResolved ? { alreadyResolved: true } : {}),
+              text: stagedResult.alreadyResolved ? "该暂存卡片此前已撤回（幂等）" : "已撤回本轮暂存草稿（未写入正式卡片）。",
+            };
+            return { text: JSON.stringify(payload), structuredContent: payload };
+          }
+        }
         const result = await service.resolve(context.agent.id, parsed.data);
         const payload = {
           ok: true,

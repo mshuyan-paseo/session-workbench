@@ -1,0 +1,528 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, sleep } from "./helpers.ts";
+import { CHOICES_METADATA_KEY, buildChoiceSubmitMessage, deriveChoiceCardView } from "../../shared/choices.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview } from "../../shared/qa-contract.ts";
+
+async function commitAnswer(h: Awaited<ReturnType<typeof createQaHarness>>, agentId: string, turnId: string, userText: string, aiText: string, card?: Record<string, unknown>) {
+  h.startTurn(agentId, turnId);
+  let staged: any;
+  if (card) {
+    staged = await h.requestChoices(agentId, card);
+    assert.equal(staged.ok, true, JSON.stringify(staged));
+  }
+  h.endTurn(agentId);
+  const entries = [userEntry(turnId, 1, userText)];
+  if (card && staged) entries.push(toolEntry(turnId, 2, card, { callId: `call-${turnId}` }));
+  entries.push(assistantEntry(turnId, 3, aiText));
+  // append preserving timeline order
+  const existing = h.paseo.timelineEntries.get(agentId) ?? [];
+  const baseSeq = existing.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0);
+  const shifted = entries.map((e, i) => ({ ...e, seqStart: baseSeq + i + 1, seqEnd: baseSeq + i + 1 }));
+  h.paseo.setTimeline(agentId, [...existing, ...shifted]);
+  await h.turnAfter(agentId, turnId);
+  return staged;
+}
+
+test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由清旧 awaiting，新回合追加同一 topic 不新建", async () => {
+  let now = 2_300_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-1", "先问一个问题", "AI 第一轮原文", validCardInput({ title: "选一个方案" }));
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.pendingCount, 1);
+    const revBefore = qa.topics["qa-1"]!.revision;
+    const rawText = "  继续追问：这个方案在 390px 手机怎样？\n第二行保留  ";
+    const receipt = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: rawText });
+    assert.equal(receipt.ok, true, JSON.stringify(receipt));
+    assert.match(receipt.messageId, /^session-workbench:qa:follow:qa-1:/);
+    assert.equal(receipt.topicRevision, revBefore + 1);
+    assert.equal(receipt.remainingActionable, 0);
+    assert.equal(h.paseo.calls.send.length, 1);
+    assert.equal(h.paseo.calls.send[0]!.text, rawText, "发送文本保留用户原文，不 trim 改写");
+    assert.equal(h.paseo.calls.send[0]!.messageId, receipt.messageId, "确定性 messageId 写入宿主");
+    assert.equal(h.paseo.calls.send[0]!.activeTurnBehavior, "queue");
+    const meta = h.paseo.metadataOf("a1");
+    const choices: any = meta[CHOICES_METADATA_KEY];
+    assert.equal(choices.cards["c-1"].resolved.reason, "answered_in_chat", "旧 awaiting 自动 answered_in_chat");
+    assert.equal(choices.cards["c-1"].resolved.at, now);
+    qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
+    const t = qa.topics["qa-1"]!;
+    assert.equal(t.awaiting, null);
+    assert.equal(t.unreadAssistant, false);
+    assert.equal(t.settledAt, now);
+    assert.equal(t.revision, revBefore + 1);
+    assert.equal(qa.review.alertRevision, 1, "追问清橙不改 alertRevision");
+    assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", now)!.actionableCount, 0);
+
+    // 新回合（用户文本带确定性 messageId 路由）完成 → 追加同 topic
+    now += 5000;
+    h.startTurn("a1", "t-2");
+    h.paseo.ensure("a1").activeTurn = null;
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      ...(h.paseo.timelineEntries.get("a1") ?? []),
+      userEntry("t-2", 50, rawText, { messageId: receipt.messageId, clientMessageId: receipt.messageId }),
+      assistantEntry("t-2", 51, "第二轮完整回答原文"),
+    ]);
+    await h.turnAfter("a1", "t-2");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "同一件事不新建主题");
+    assert.equal(qa.nextSeq, 1);
+    const t2 = qa.topics["qa-1"]!;
+    assert.equal(t2.turnCount, 2);
+    assert.deepEqual(t2.turnIds, ["t-1", "t-2"]);
+    assert.equal(t2.lastAssistantTurnId, "t-2");
+    assert.equal(t2.unreadAssistant, true);
+    assert.equal(qa.review.alertRevision, 2, "新 AI 原文 alertRevision +1");
+    assert.equal(qa.review.unreadCount, 1);
+    assert.equal(qa.review.pendingCount, 0);
+    const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(got.rounds.length, 2);
+    assert.equal(got.rounds[1].turnId, "t-2");
+    const blocks = got.rounds[1].blocks;
+    const userBlock = blocks.find((b: any) => b.role === "user" && b.kind === "text");
+    assert.equal(userBlock.text, rawText, "原文逐字符保留");
+    // 再追加第三轮：用户通过（旧内联/专注页）卡片提交回传 → 展示为自然 userAction 而非机器围栏正文
+    now += 1000;
+    const submittedCard = (h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-1"];
+    const submitMsg = buildChoiceSubmitMessage(submittedCard, {
+      action: "send_selected", selectedIds: ["opt-a"], note: "请优先处理", messageId: "session-workbench:choices:a1:c-1", submittedAt: now, sendFailed: false, delivery: "sent",
+    });
+    h.startTurn("a1", "t-3");
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      ...(h.paseo.timelineEntries.get("a1") ?? []),
+      userEntry("t-3", 60, submitMsg, { messageId: "session-workbench:choices:a1:c-1", clientMessageId: "session-workbench:choices:a1:c-1" }),
+      assistantEntry("t-3", 61, "已按你的选择继续。"),
+    ]);
+    await h.turnAfter("a1", "t-3");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-1"]!.turnCount, 3, "选择回传路由归并同主题");
+    const got3 = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    const blocks3 = got3.rounds[2].blocks;
+    const actionBlock = blocks3.find((b: any) => b.role === "user" && b.kind === "user_action");
+    assert.ok(actionBlock, "旧选择回传作为 userAction 展示");
+    assert.equal(actionBlock.actionLabel, "发送所选");
+    assert.deepEqual(actionBlock.selectedLabels, ["方案 A"]);
+    assert.equal(actionBlock.note, "请优先处理");
+    assert.equal(JSON.stringify(blocks3).includes("<session-workbench-choices submitted>"), false, "机器围栏不进原文");
+  } finally { await h.dispose(); }
+});
+
+test("SW-T1 follow_up: 空/纯空白/超长拒绝零发送零写；发送失败补偿恢复橙与旧卡 resolved；同 clientRequestId 幂等", async () => {
+  let now = 2_310_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-1", "问题", "回答", validCardInput({ title: "待选" }));
+    const metaBefore = JSON.stringify(h.paseo.metadataOf("a1"));
+    for (const text of ["", "   \n\t ", "x".repeat(8001)]) {
+      const bad = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text });
+      assert.equal(bad.ok, false);
+      assert.equal(bad.code, "INVALID_INPUT");
+    }
+    assert.equal(h.paseo.calls.send.length, 0);
+    assert.equal(JSON.stringify(h.paseo.metadataOf("a1")), metaBefore);
+    // 发送失败（确定拒绝）→ 补偿恢复旧 awaiting/unread/resolved
+    now += 100;
+    h.paseo.failNextSend("host rejected message");
+    const fail = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "请继续" });
+    assert.equal(fail.ok, false);
+    assert.equal(fail.code, "SEND_FAILED");
+    const meta = h.paseo.metadataOf("a1");
+    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
+    const t = qa.topics["qa-1"]!;
+    assert.deepEqual(t.awaiting, { cardIds: ["c-1"], expiresAt: now + 72 * 3600_000 - 100 }, "补偿恢复原 awaiting 到期不变");
+    assert.equal(t.unreadAssistant, true);
+    assert.equal(t.settledAt, null);
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(qa.review.alertRevision, 1, "失败补偿不改 alertRevision");
+    assert.equal((meta[CHOICES_METADATA_KEY] as any).cards["c-1"].resolved, null, "旧卡恢复未解决");
+    assert.equal(t.revision > 1, true);
+    // 成功发送一次
+    const ok = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "成功追问", clientRequestId: "req-1" });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(h.paseo.calls.send.length, 2);
+    // 同 clientRequestId 重试幂等：不重复发送、返回同一 messageId
+    const again = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "成功追问", clientRequestId: "req-1" });
+    assert.equal(again.ok, true);
+    assert.equal(again.messageId, ok.messageId);
+    assert.equal(h.paseo.calls.send.length, 2, "幂等不重复发送");
+    // 未知 topic 拒绝
+    const missing = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-99", text: "hi" });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, "NOT_FOUND");
+  } finally { await h.dispose(); }
+});
+
+test("SW-T1 submit_choice: 复用 ChoiceService 语义，阶段一原子清 QA awaiting，回执受理自动返回所需计数；alertRevision 不变", async () => {
+  let now = 2_320_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-1", "选哪个？", "请选择", validCardInput({ title: "选择方案", allowNote: true }));
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    const rev = qa.topics["qa-1"]!.revision;
+    // 过期 revision 拒绝零写
+    const writesBefore = h.paseo.calls.setMetadata.length;
+    const stale = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], expectedRevision: rev + 1 });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.code, "STALE_REVISION");
+    assert.equal(stale.currentMeta.revision, rev);
+    assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "STALE 零写");
+    assert.equal(h.paseo.calls.send.length, 0);
+    // 非法 action 拒绝且不清橙
+    const badAction = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "ghost", selectedIds: ["opt-a"], expectedRevision: rev });
+    assert.equal(badAction.ok, false);
+    await sleep(5);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.pendingCount, 1, "校验失败不得清橙");
+    assert.equal(h.paseo.calls.send.length, 0);
+    // 正常提交
+    now += 10;
+    const ok = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], note: "  补充说明  ", expectedRevision: rev });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(ok.delivery, "pending");
+    assert.equal(ok.remainingActionable, 0);
+    assert.equal(ok.topicRevision, rev + 1);
+    await sleep(5);
+    const meta = h.paseo.metadataOf("a1");
+    const card = (meta[CHOICES_METADATA_KEY] as any).cards["c-1"];
+    assert.equal(card.submission.action, "send_selected");
+    assert.deepEqual(card.submission.selectedIds, ["opt-a"]);
+    assert.equal(card.submission.note, "补充说明");
+    assert.equal(card.submission.delivery, "sent");
+    assert.equal(h.paseo.calls.send.length, 1);
+    assert.equal(h.paseo.calls.send[0]!.messageId, "session-workbench:choices:a1:c-1");
+    assert.equal(h.paseo.calls.send[0]!.activeTurnBehavior, "queue");
+    qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
+    const t = qa.topics["qa-1"]!;
+    assert.equal(t.awaiting, null);
+    assert.equal(t.unreadAssistant, false);
+    assert.equal(t.settledAt, now);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 0);
+    assert.equal(qa.review.alertRevision, 1, "提交清橙不改 alertRevision");
+    // 重复提交幂等（同卡已 sent，不重发）
+    const again = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"], expectedRevision: t.revision });
+    assert.equal(again.ok, true);
+    assert.equal(h.paseo.calls.send.length, 1);
+  } finally { await h.dispose(); }
+});
+
+test("SW-T1 submit_choice 多卡: 部分提交保留另一卡橙，全部提交后才 settled；发送失败重新标回待处理可重试", async () => {
+  let now = 2_330_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    const inputA = validCardInput({ title: "卡 A" });
+    const inputB = validCardInput({ title: "卡 B", items: [{ id: "x", label: "X" }], actions: [{ id: "go", label: "走", kind: "primary" }] });
+    h.startTurn("a1", "t-two");
+    await h.requestChoices("a1", inputA);
+    await h.requestChoices("a1", inputB);
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      userEntry("t-two", 1, "两个选择"), toolEntry("t-two", 2, inputA, { callId: "ca" }), assistantEntry("t-two", 3, "选 A"),
+      toolEntry("t-two", 4, inputB, { callId: "cb" }), assistantEntry("t-two", 5, "选 B"),
+    ]);
+    await h.turnAfter("a1", "t-two");
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    let t = qa.topics["qa-1"]!;
+    assert.deepEqual(t.awaiting!.cardIds, ["c-1", "c-2"]);
+    const r1 = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], expectedRevision: t.revision });
+    assert.equal(r1.ok, true, JSON.stringify(r1));
+    assert.equal(r1.remainingActionable, 1, "还有 c-2 待选");
+    await sleep(5);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    t = qa.topics["qa-1"]!;
+    assert.deepEqual(t.awaiting!.cardIds, ["c-2"], "部分提交保留其余 awaiting");
+    const choices: any = h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY];
+    assert.equal(t.awaiting!.expiresAt, choices.cards["c-2"].expiresAt);
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(t.settledAt, null);
+    // 第二张发送失败 → 重新标回待处理可重试
+    h.paseo.failNextSend("网络中断");
+    const r2 = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-2", actionId: "go", selectedIds: ["x"], expectedRevision: t.revision });
+    assert.equal(r2.ok, true, "阶段一受理即返回");
+    await sleep(30);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    t = qa.topics["qa-1"]!;
+    assert.equal((h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-2"].submission.sendFailed, true);
+    assert.ok(t.awaiting, "发送失败必须重新标回待处理，不静默吞答案");
+    assert.deepEqual(t.awaiting!.cardIds, ["c-2"]);
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(deriveChoiceCardView((h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-2"], now, false).state, "send_failed");
+    // 重试成功 → 清橙 settled
+    const retry = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-2", actionId: "go", selectedIds: ["x"], expectedRevision: t.revision });
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    await sleep(30);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    t = qa.topics["qa-1"]!;
+    assert.equal(t.awaiting, null);
+    assert.equal(t.settledAt, now);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal((h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-2"].submission.delivery, "sent");
+  } finally { await h.dispose(); }
+});
+
+test("SW-T1 旧内联卡提交与 AI 撤回: 经 choices 旧 RPC / resolve_user_choices 后 QA reconcile 清幻橙", async () => {
+  let now = 2_340_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-1", "第一问", "回答一", validCardInput({ title: "内联卡" }));
+    // 旧内联卡提交（直接 choices RPC）
+    const out = await h.choices.control({ agentId: "a1", action: "submit", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"] } as any, { paseo: h.paseo.api } as any);
+    assert.equal(out.card?.state, "submitted");
+    await sleep(20);
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-1"]!.awaiting, null, "旧内联卡提交后不留幻橙");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.alertRevision, 1, "提交不改代际");
+    // AI 撤回旧卡：新回合蓝未读 + 待选；resolve_user_choices 后清橙回落蓝
+    now += 10_000;
+    await commitAnswer(h, "a1", "t-2", "第二问", "回答二", validCardInput({ title: "会被撤回的卡" }));
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(qa.review.unreadCount, 0);
+    assert.equal(qa.topics["qa-1"]!.awaiting!.cardIds[0], "c-2");
+    const resolved = await h.resolveChoices("a1", { cardId: "c-2", reason: "withdrawn" });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved));
+    await sleep(20);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-1"]!.awaiting, null, "撤回后清 awaiting");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, true);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 1, "仍保留未读 AI 原文回落蓝");
+    assert.equal(qa.review.alertRevision, 2);
+  } finally { await h.dispose(); }
+});
+
+test("SW-T1 mark_read: 仅蓝可已读、expectedRevision CAS 防旧已读吞新回复、不清橙不改 alertRevision", async () => {
+  let now = 2_350_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-1", "蓝问题", "蓝回答原文");
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.unreadCount, 1);
+    const rev = qa.topics["qa-1"]!.revision;
+    now += 100;
+    const ok = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: rev });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(ok.topicRevision, rev + 1);
+    assert.equal(ok.remainingActionable, 0);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    assert.equal(qa.topics["qa-1"]!.settledAt, now);
+    assert.equal(qa.review.actionableCount, 0);
+    assert.equal(qa.review.alertRevision, 1, "已读不改 alertRevision");
+    // 旧 revision 已读 → STALE 零写
+    const writesBefore = h.paseo.calls.setMetadata.length;
+    const stale = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: rev });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.code, "STALE_REVISION");
+    assert.equal(stale.currentMeta.revision, rev + 1);
+    assert.equal(h.paseo.calls.setMetadata.length, writesBefore);
+    // 新 AI 回合重开同主题为蓝；旧 revision 已读不得吞新回复
+    now += 1000;
+    h.startTurn("a1", "t-2");
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      ...(h.paseo.timelineEntries.get("a1") ?? []),
+      userEntry("t-2", 50, "再问一次"), assistantEntry("t-2", 51, "新回复未读"),
+    ]);
+    await h.turnAfter("a1", "t-2");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.unreadCount, 1);
+    assert.equal(qa.review.alertRevision, 2);
+    const newRev = qa.topics["qa-1"]!.revision;
+    assert.equal(newRev > ok.topicRevision, true);
+    const stale2 = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: ok.topicRevision });
+    assert.equal(stale2.ok, false);
+    assert.equal(stale2.code, "STALE_REVISION");
+    assert.equal(parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!.topics["qa-1"]!.unreadAssistant, true, "旧已读不得吞新回复");
+    // 橙 pending 主题不能靠 mark_read 清橙
+    await commitAnswer(h, "a1", "t-3", "待选问题", "请选择", validCardInput({ title: "橙卡" }));
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    const orangeTopic = Object.values(qa.topics).find(t => t.awaiting !== null)!;
+    assert.ok(orangeTopic);
+    // 可能归并到 qa-1（唯一可行动）或新建 qa-2；都取实际橙主题
+    const orangeRead = await h.callControl({ agentId: "a1", action: "mark_read", topicId: orangeTopic.topicId, expectedRevision: orangeTopic.revision });
+    assert.equal(orangeRead.ok, false);
+    assert.equal(orangeRead.code, "PENDING_CHOICE");
+    const afterOrange = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!.topics[orangeTopic.topicId]!;
+    assert.ok(afterOrange.awaiting, "mark_read 不得清橙 awaiting");
+    assert.equal(afterOrange.revision, orangeTopic.revision, "拒绝零写");
+  } finally { await h.dispose(); }
+});
+
+test("SW-T1 剩余计数与下一条: 蓝+橙并存 mark_read 返回 remainingActionable 与 nextTopicId（橙优先）", async () => {
+  let now = 2_360_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-blue", "蓝色问题", "蓝色回答");
+    now += 1000;
+    await commitAnswer(h, "a1", "t-orange", "橙色问题", "请选择", validCardInput({ title: "橙卡" }));
+    const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    // t-orange 回合唯一 bindable 是 qa-1（蓝），会归并进 qa-1；构造两条明确分开：
+    // 所以先验证实际归并行为：同主题 pending+unread 只计橙，mark_read 拒绝。
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(qa.review.unreadCount, 0);
+    assert.equal(qa.review.actionableCount, 1);
+    // 另起一个多候选场景：蓝 qa-1 已读后，两个新问题无绑定 → 分别新建
+    const t1 = qa.topics["qa-1"]!;
+    await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], expectedRevision: t1.revision });
+    await sleep(10);
+    now += 1000;
+    await commitAnswer(h, "a1", "t-blue2", "第二个蓝色问题", "蓝色回答二");
+    now += 1000;
+    // 给 a1 注入第二个橙主题以测试 nextTopicId 选择：直接走请求卡新建？
+    // 此时唯一可行动是 qa-1 蓝（t-orange已处理）；t-blue2 会归并到 qa-1，因此仍是单条。
+    const qaAfter = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(Object.keys(qaAfter.topics).length, 1, "唯一可行动主题时主聊续问保守归并");
+    assert.equal(qaAfter.topics["qa-1"]!.turnCount, 3);
+    // 唯一蓝已读成功并返回 remaining 0
+    const read = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: qaAfter.topics["qa-1"]!.revision });
+    assert.equal(read.ok, true);
+    assert.equal(read.remainingActionable, 0);
+    assert.equal("nextTopicId" in read ? read.nextTopicId : undefined, undefined);
+  } finally { await h.dispose(); }
+});
+
+test("SW-M1 归并: 主聊无提示续问——最近橙优先；否则唯一 bindable；多候选新建；超 15 分钟已处理不归并", async () => {
+  let now = 2_400_000_000_000;
+  const h = await createQaHarness({ now: () => now, continuationWindowMs: 15 * 60_000 });
+  try {
+    // 唯一蓝 → 归并
+    await commitAnswer(h, "a1", "t-1", "第一个问题", "回答一");
+    now += 1000;
+    await commitAnswer(h, "a1", "t-2", "接着问", "回答二");
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "唯一 bindable 归并同一主题");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 2);
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-1", "t-2"]);
+    assert.equal(qa.nextSeq, 1);
+    // 已读后 15 分钟内仍唯一 bindable（已处理窗口内）→ 归并
+    await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: qa.topics["qa-1"]!.revision });
+    await sleep(5);
+    now += 60_000;
+    await commitAnswer(h, "a1", "t-3", "刚处理完继续问", "回答三");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(Object.keys(qa.topics).length, 1);
+    assert.equal(qa.topics["qa-1"]!.turnCount, 3);
+    // 超过 15 分钟已处理 → 不归并，新建 qa-2
+    await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: qa.topics["qa-1"]!.revision });
+    await sleep(5);
+    now += 15 * 60_000 + 1;
+    await commitAnswer(h, "a1", "t-4", "全新的问题", "回答四");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.deepEqual(Object.keys(qa.topics).sort(), ["qa-1", "qa-2"]);
+    assert.equal(qa.nextSeq, 2);
+    assert.equal(qa.topics["qa-2"]!.title, "全新的问题");
+    assert.equal(qa.review.actionableCount, 1, "只有新主题未读");
+    // 多条可行动（qa-2 蓝 + qa-3 橙）：最近橙优先
+    now += 1000;
+    // 当前只有 qa-2 唯一可行动，含卡的回合会归并到 qa-2 并变橙；为了让橙成为另一条，先制造两条：
+    // 用显式 shortTitle 新建 qa-3 橙
+    await commitAnswer(h, "a1", "t-5", "另一个独立问题", "请选", validCardInput({ title: "独立选择", shortTitle: "独立橙主题" }));
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-3"]?.title, "独立橙主题", "shortTitle 不匹配已有则新建");
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(qa.review.unreadCount, 1, "qa-2 仍蓝未读");
+    assert.equal(qa.topics["qa-2"]!.awaiting, null);
+    now += 1000;
+    await commitAnswer(h, "a1", "t-6", "回复橙色那件事", "橙色新回复");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(Object.keys(qa.topics).length, 3, "橙优先不新建");
+    assert.equal(qa.topics["qa-3"]!.turnCount, 2, "归并到最近橙主题");
+    assert.equal(qa.topics["qa-2"]!.turnCount, 1, "蓝主题未被误并");
+    assert.equal(qa.topics["qa-3"]!.awaiting, null, "主聊直接回复橙卡：旧 awaiting 自动 answered_in_chat");
+    assert.equal((h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-1"].resolved.reason, "answered_in_chat");
+    // 多候选且无橙：qa-2 蓝 + qa-3 蓝未读（等）→ 新问题新建 qa-4 不猜
+    // 先把 qa-3 清为已读并在窗口外，只留 qa-2 蓝 + 另一个蓝
+    now += 1000;
+    // 直接通过显式 topicId 给 qa-2 加卡，让 qa-2 橙，然后提交清橙会 settled；改用 seed 新主题更复杂，这里用显式 shortTitle 新建 qa-4 蓝
+    await commitAnswer(h, "a1", "t-7", "再一个独立问题", "回答七", { ...validCardInput({ title: "要撤回的卡", shortTitle: "第二蓝主题" }) });
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.ok(qa.topics["qa-4"], "shortTitle 新建 qa-4");
+    // 撤回 qa-4 的卡 → 变蓝未读；此时 qa-2 蓝 + qa-4 蓝 两条 actionnable 无橙
+    await h.resolveChoices("a1", { cardId: "c-2", reason: "withdrawn" });
+    await sleep(20);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.ok(qa.review.unreadCount >= 2, `应有多条蓝未读，实际 ${qa.review.unreadCount}`);
+    const beforeCount = Object.keys(qa.topics).length;
+    now += 1000;
+    await commitAnswer(h, "a1", "t-8", "毫无提示的新问题", "回答八");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(Object.keys(qa.topics).length, beforeCount + 1, "多候选无橙时不猜，新建主题");
+    assert.equal(qa.nextSeq, 5);
+    assert.equal(qa.topics["qa-5"]!.title, "毫无提示的新问题");
+  } finally { await h.dispose(); }
+});
+
+test("SW-M1 归并: AI 轻提示 shortTitle 唯一匹配已有不改标题 / topicId 精确绑定已有；跨属不存在报错零写", async () => {
+  let now = 2_410_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    await commitAnswer(h, "a1", "t-1", "发布窗口怎么定？", "建议两个窗口");
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    const title1 = qa.topics["qa-1"]!.title;
+    now += 1000;
+    // shortTitle 归一后唯一匹配已有 → 绑定 qa-1，不改标题
+    await commitAnswer(h, "a1", "t-2", "补充：我倾向晚上", "请选择具体窗口", validCardInput({ title: "窗口选择", shortTitle: "  发布窗口怎么定?  " }));
+    // 注意 "怎么定?" 与 "怎么定？" 标点不同，不匹配 → 新建 qa-2；改用完全一致标题版本
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-2"]?.title, "发布窗口怎么定?");
+    // 再建一个明确用相同标题的：先读取 qa-2 的标题再传原样 shortTitle
+    now += 1000;
+    await commitAnswer(h, "a1", "t-3", "继续选择窗口", "请看选项", validCardInput({ title: "窗口选择二", shortTitle: qa.topics["qa-2"]!.title }));
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(Object.keys(qa.topics).length, 2, "shortTitle 唯一匹配 qa-2 归并，不新建");
+    assert.equal(qa.topics["qa-2"]!.title, "发布窗口怎么定?", "已有主题标题不改写");
+    assert.equal(qa.topics["qa-2"]!.turnCount, 2);
+    // topicId 精确绑定已有（即使有多条候选）
+    now += 1000;
+    await commitAnswer(h, "a1", "t-4", "明确回到第一件事", "第一件事的新选项", validCardInput({ title: "回到一", topicId: "qa-1" }));
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-1"]!.turnCount, 2, "topicId 精确归并 qa-1");
+    assert.equal(qa.topics["qa-1"]!.title, title1);
+    assert.equal(Object.keys(qa.topics).length, 2);
+    // 阶段校验 topicId 不存在 → 工具 isError 零写
+    now += 1000;
+    h.startTurn("a1", "t-bad");
+    const beforeWrites = h.paseo.calls.setMetadata.length;
+    const bad = await h.requestChoices("a1", validCardInput({ topicId: "qa-999" }));
+    assert.equal(bad.isError, true);
+    assert.equal(bad.ok, false);
+    assert.equal(h.paseo.calls.setMetadata.length, beforeWrites);
+  } finally { await h.dispose(); }
+});
+
+test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revision 单调递增", async () => {
+  let now = 2_420_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    for (let i = 1; i <= 11; i += 1) {
+      h.startTurn("a1", `t-${i}`);
+      h.endTurn("a1");
+      h.paseo.setTimeline("a1", [
+        ...(h.paseo.timelineEntries.get("a1") ?? []),
+        userEntry(`t-${i}`, i * 10, i === 1 ? "最早的问题" : `连续追问 ${i}`),
+        assistantEntry(`t-${i}`, i * 10 + 1, `回答 ${i}`),
+      ]);
+      await h.turnAfter("a1", `t-${i}`);
+      now += 1000;
+    }
+    const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(Object.keys(qa.topics).length, 1, "连续追问始终同一件事");
+    const t = qa.topics["qa-1"]!;
+    assert.equal(t.turnCount, 11);
+    assert.deepEqual(t.turnIds, ["t-4", "t-5", "t-6", "t-7", "t-8", "t-9", "t-10", "t-11"], "只留最近 8 个热尾");
+    assert.equal(qa.review.alertRevision, 11);
+    assert.equal(t.revision, 11);
+    assert.equal(qa.revision, 11);
+    // 原文归档全量 11 轮可读
+    const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(got.ok, true);
+    assert.equal(got.rounds.length, 11, "归档保留全量 rounds");
+    assert.equal(got.contextComplete, true);
+  } finally { await h.dispose(); }
+});

@@ -19,7 +19,7 @@
     "check-requirements": "node scripts/check-requirements.mjs",
     "check-log-sanitize": "node scripts/check-log-sanitize.mjs",
     "test": "npm run test:unit && npm run test:vitest && npm run test:ui-structure && npm run verify:ui",
-    "test:unit": "node --experimental-strip-types --test tests/annotations/*.test.ts tests/goal/*.test.ts tests/shared/*.test.ts tests/choices/*.test.ts",
+    "test:unit": "node --experimental-strip-types --test tests/annotations/*.test.ts tests/goal/*.test.ts tests/shared/*.test.ts tests/choices/*.test.ts tests/qa/*.test.ts",
     "test:vitest": "vitest run",
     "test:ui-structure": "vitest run --config vitest.ui-structure.config.ts",
     "test:browser": "node tests/browser.mjs",
@@ -32,7 +32,8 @@
     "test:choices-r81-browser": "node tests/choices-r81-browser.mjs",
     "test:choices-r120-browser": "node tests/choices-r120-browser.mjs",
     "test:choices-r122-browser": "node tests/choices-r122-qa-browser.mjs",
-    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r74-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r120-browser && npm run test:choices-r122-browser"
+    "test:choices-r145-browser": "node tests/choices-r145-qa-browser.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r74-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r120-browser && npm run test:choices-r122-browser && npm run test:choices-r145-browser"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",

@@ -126,7 +126,7 @@ async function prepareBase(page, { mode, compact }) {
       { title: 'R81 待确认→批注→需求→目标', status: 'in_progress' },
       { title: 'R81 目标停下时排在批注之后需求之前', status: 'pending' },
     ]);
-    fixture.seedChoices('a1', [{ input }]);
+    fixture.seedQaV3Pending('a1', input.title);
   }, { mode, compact, input: multiInput('R81 四胶囊重排：请选择要写入日报的内容'), goalText: GOAL_TEXT });
   for (const id of [PENDING_ID, REQUIREMENT_ID, GOAL_ID]) {
     await page.locator(`[data-testid="${id}"]`).waitFor({ state: 'visible', timeout: 5000 });
@@ -489,7 +489,7 @@ try {
 
           await check(`R81 ${tag}: 平时顺序 待确认→批注→需求→目标（运行中在末位），四胶囊从左到右排列且命中宿主规格`, async () => {
             assertVisibleOrder(`${tag} 平时`, normalDraft, [PENDING_ID, ANNOTATION_ID, REQUIREMENT_ID, GOAL_ID]);
-            assert.equal(normalDraft.pills[0].text, '问答 · 1待答', `${tag}: 首枚问答（有待答时高亮计数）`);
+            assert.equal(normalDraft.pills[0].text, '问答 · 1', `${tag}: 首枚问答（R145 有待选时仅计数）`);
             assert.equal(normalDraft.pills[1].text, '批注 · 1', `${tag}: 第二枚批注（有真实草稿）`);
             assert.equal(normalDraft.pills[2].text, '需求 · 0/2', `${tag}: 第三枚需求`);
             assert.equal(normalDraft.pills[3].text, '运行中', `${tag}: 末位目标运行中`);
@@ -534,7 +534,7 @@ try {
 
           await check(`R81 ${tag}: 目标已暂停时顺序切换为 待确认→批注→目标→需求，目标位于批注之后需求之前且尺寸不变`, async () => {
             assertVisibleOrder(`${tag} 目标停下`, attentionDraft, [PENDING_ID, ANNOTATION_ID, GOAL_ATTENTION_ID, REQUIREMENT_ID]);
-            assert.equal(attentionDraft.pills[0].text, '问答 · 1待答', `${tag}: 首枚问答（有待答时高亮计数）`);
+            assert.equal(attentionDraft.pills[0].text, '问答 · 1', `${tag}: 首枚问答（R145 有待选时仅计数）`);
             assert.equal(attentionDraft.pills[1].text, '批注 · 1', `${tag}: 第二枚批注`);
             assert.equal(attentionDraft.pills[2].text, '已暂停', `${tag}: 第三枚为不会自己继续的目标`);
             assert.equal(attentionDraft.pills[2].ariaLabel, '会话目标 · 已暂停', `${tag}: 目标停在停下位仍用同一短标题`);
@@ -605,7 +605,7 @@ try {
             });
 
             // 待确认也不显示（清除全部待确认卡）→ 空批注根 View 成为首个 DOM 子项，但首枚可见胶囊必须紧贴轨道起点，无多余前置空隙。
-            await page.evaluate(() => window.fixture.clearChoices('a1'));
+            await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
             await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
             await page.mouse.move(1, 1);
             const normalNoPending = await collectLayout(page);
@@ -682,8 +682,14 @@ try {
             fixture.setAgentStatus('a1', row.status);
             fixture.setAgentLive('a1', { status: row.status, waitingOn: 0, localWaitingOn: 0, nextTurnPending: false, pendingPermissions: [], backgroundWork: { count: 0 } });
             fixture.seedGoal('a1', goalText, row.patch);
-            if (row.choices) fixture.seedChoices('a1', [{ input: { title: 'R81 状态矩阵待确认', items: [{ id: 'a', label: 'A' }], actions: [{ id: 'ok', label: '好', kind: 'primary', submitsSelections: true }] } }]);
-            else fixture.clearChoices('a1');
+            if (row.choices) {
+              // waiting_user 决策仍由真实 choices 活跃卡集合驱动；R145 顶栏胶囊读 QA v3 权威索引，两者同时种子。
+              fixture.seedChoices('a1', [{ input: { title: 'R81 状态矩阵待确认', items: [{ id: 'a', label: 'A' }], actions: [{ id: 'ok', label: '好', kind: 'primary', submitsSelections: true }] } }]);
+              fixture.seedQaV3Pending('a1', 'R81 状态矩阵待选');
+            } else {
+              fixture.clearChoices('a1');
+              fixture.clearQaV3Pending('a1');
+            }
           }, { goalText: GOAL_TEXT, row });
           const expectedId = row.slot === 'attention' ? GOAL_ATTENTION_ID : GOAL_ID;
           await page.waitForFunction(id => document.querySelectorAll(`[data-testid="${id}"]`).length === 1, expectedId, { timeout: 5000 });
@@ -929,7 +935,7 @@ try {
       await check('R82 桌面外部推送: 运行中→已停（rest→attention，user_stopped）同样自动关闭旧末位弹层', async () => {
         // 先清掉 prepareBase 的待确认卡：有未答卡时非 running 的实时状态按唯一 decide() 优先判为 waiting_user（等待你确认）；
         // 本用例专测 user_stopped → stopped（已停）这一 rest→attention 后台推送路径。
-        await page.evaluate(() => window.fixture.clearChoices('a1'));
+        await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
         await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
         await page.mouse.move(1, 1);
         await page.locator(`[data-testid="${GOAL_ID}"]`).click();

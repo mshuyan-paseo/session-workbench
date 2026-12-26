@@ -1,0 +1,1843 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginHandlerContext, PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, choiceDeliveryOf, choiceInputKey, choicesDocSchema,
+  deriveChoiceCardView, isChildSessionSignals, newChoicesDoc, toChoiceCardPayload, choiceCardInputSchema,
+  type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
+} from "../../shared/choices.ts";
+import {
+  QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, QA_CONTINUATION_WINDOW_MS,
+  assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
+  normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
+  qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaStagedDocSchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema,
+  type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
+  type QaStagedDoc, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode,
+} from "../../shared/qa-contract.ts";
+import { qaImageReadRpc, qaControlRpc } from "../../shared/qa-contract.ts";
+import { sanitizeText } from "../../shared/sanitize.ts";
+import type { MetadataTransactionManager } from "../metadata-tx.ts";
+import { resolvePaseoHome } from "../paseo-home.ts";
+import { isUncertainHostSendError } from "../host-delivery.ts";
+import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
+import { guardQaControlTarget } from "./guards.ts";
+import { QaArchive, sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
+import { extractTurnContext, pairDraftsWithCalls, type ExtractedTurn } from "./extract.ts";
+import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
+import { renderArchivedTopic } from "./render.ts";
+import type { ChoiceSubmitStageHooks } from "../choices/service.ts";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+export interface QaSubmitChoiceFn {
+  (agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note: string | undefined, hooks: ChoiceSubmitStageHooks): Promise<ChoiceCardView>;
+}
+
+export interface QaV3Options {
+  tx: MetadataTransactionManager;
+  now?: () => number;
+  archiveRoot?: string;
+  retryDelaysMs?: number[];
+  stagingTtlMs?: number;
+  continuationWindowMs?: number;
+  recoverySweepMs?: number;
+  maxRetryWindowMs?: number;
+  pageBudgetBytes?: number;
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  log?: (line: string) => void;
+  onCommitted?: (agentId: string) => void;
+  submitChoiceCard?: QaSubmitChoiceFn;
+  random?: () => number;
+}
+
+interface LiveAgent {
+  id?: unknown;
+  cwd?: unknown;
+  status?: unknown;
+  activeTurn?: { turnId?: unknown } | null;
+  metadata?: unknown;
+  labels?: unknown;
+  parentAgentId?: unknown;
+  parentAgent?: unknown;
+  background?: unknown;
+  archivedAt?: unknown;
+}
+
+class QaCodeError extends Error {
+  code: QaErrorCode;
+  currentMeta?: QaTopicMeta;
+  constructor(code: QaErrorCode, message: string, currentMeta?: QaTopicMeta) {
+    super(message);
+    this.code = code;
+    this.currentMeta = currentMeta;
+  }
+}
+
+interface Docs {
+  choices: ChoicesDoc | null;
+  qa: QaDoc | null;
+  staged: QaStagedDoc | null;
+}
+
+type TimelineRead =
+  | { status: "found"; entries: unknown[] }
+  | { status: "not_found" }
+  | { status: "unknown"; reason: string };
+
+interface RetryState {
+  attempt: number;
+  startedAt: number;
+  outcome: string;
+}
+
+interface CommitOutcome {
+  status: "done" | "not_ready" | "discarded" | "ignored" | "capacity" | "unknown" | "corrupt";
+  turnId?: string;
+  qa?: QaDoc;
+}
+
+interface Compensation {
+  previousAwaiting: QaTopic["awaiting"];
+  previousUnread: boolean;
+  previousSettledAt: number | null;
+  resolvedAt: number;
+  resolvedCardIds: string[];
+  topicRevision: number;
+  hadAwaiting: boolean;
+}
+
+const MAX_TIMER_MS = 2_147_483_000;
+
+function metaOf(topic: QaTopic): QaTopicMeta {
+  return {
+    topicId: topic.topicId, title: topic.title, revision: topic.revision, unreadAssistant: topic.unreadAssistant,
+    awaiting: topic.awaiting ? { cardIds: [...topic.awaiting.cardIds], expiresAt: topic.awaiting.expiresAt } : null,
+    createdAt: topic.createdAt, updatedAt: topic.updatedAt, settledAt: topic.settledAt,
+  };
+}
+
+function outcomeKindOf(outcome: unknown): "completed" | "failed" | "canceled" {
+  const raw = typeof outcome === "string" ? outcome : (outcome && typeof outcome === "object" ? (outcome as { kind?: unknown }).kind : undefined);
+  if (raw === "failed") return "failed";
+  if (raw === "canceled" || raw === "cancelled") return "canceled";
+  return "completed";
+}
+
+function nextSeqOf(topicId: string): number {
+  return Number(topicId.slice(3));
+}
+
+/** 把秒级/不规则随机 uuid 规范成 messageId 安全后缀。 */
+function safeUuidSuffix(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 96);
+  return cleaned.length > 0 ? cleaned : randomUUID();
+}
+
+export function createQaV3Handlers(options: QaV3Options) {
+  const tx = options.tx;
+  const clock = options.now ?? Date.now;
+  const log = options.log ?? ((line: string) => console.warn(`[session-workbench] ${sanitizeText(line)}`));
+  // 生产：<paseo-home>/plugin-data/session-workbench/qa；测试运行器内若未显式注入归档根则用一次性临时目录，避免跨用例污染。
+  const ephemeralArchive = options.archiveRoot === undefined && (process.env.NODE_TEST_CONTEXT !== undefined || process.env.VITEST !== undefined);
+  const archiveRoot = options.archiveRoot ?? (ephemeralArchive
+    ? mkdtempSync(join(tmpdir(), "sw-qa-v3-ephemeral-"))
+    : join(resolvePaseoHome(), "plugin-data", "session-workbench", "qa"));
+  const archive = new QaArchive(archiveRoot);
+  const setTimer = options.setTimer ?? ((callback: () => void, ms: number) => {
+    const handle = setTimeout(callback, ms) as unknown as { unref?: () => void };
+    handle.unref?.();
+    return handle;
+  });
+  const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const retryDelays = options.retryDelaysMs && options.retryDelaysMs.length > 0 ? options.retryDelaysMs : [150, 400, 1000, 2500, 5000];
+  const stagingTtlMs = options.stagingTtlMs ?? 10 * 60_000;
+  const continuationWindowMs = options.continuationWindowMs ?? QA_CONTINUATION_WINDOW_MS;
+  const maxRetryWindowMs = options.maxRetryWindowMs ?? 10 * 60_000;
+  const pageBudgetBytes = options.pageBudgetBytes ?? 512 * 1024;
+
+  let paseoRef: PaseoApi | null = null;
+  let disposed = false;
+  const turnBeforeMemory = new Map<string, string | null>();
+  const retryTimers = new Map<string, unknown>();
+  const retryStates = new Map<string, RetryState>();
+  const expiryTimers = new Map<string, unknown>();
+  const jobs = new Map<string, Promise<void>>();
+  let recoveryTimer: unknown = null;
+  let recoveryInFlight: Promise<void> | null = null;
+
+  const now = (): number => {
+    const raw = clock();
+    return Number.isFinite(raw) ? Math.max(0, Math.trunc(raw)) : Math.max(0, Math.trunc(Date.now()));
+  };
+
+  const warn = (message: string, error?: unknown): void => {
+    try { log(error === undefined ? message : `${message}：${sanitizeText(error)}`); } catch { /* ignore */ }
+  };
+
+  const refreshAgent = async (agentId: string): Promise<{ agent: LiveAgent; metadata: Record<string, unknown> } | null> => {
+    const paseo = paseoRef;
+    if (!paseo) return null;
+    try {
+      const raw: unknown = await paseo.agents.ref(agentId).refresh();
+      if (!raw || typeof raw !== "object") return null;
+      const record = raw as Record<string, unknown>;
+      const agentRaw = Object.hasOwn(record, "agent") ? record.agent : record;
+      if (!agentRaw || typeof agentRaw !== "object" || Array.isArray(agentRaw)) return null;
+      const agent = agentRaw as LiveAgent;
+      const metaRaw = agent.metadata;
+      const metadata = metaRaw && typeof metaRaw === "object" && !Array.isArray(metaRaw) ? metaRaw as Record<string, unknown> : {};
+      return { agent, metadata };
+    } catch (error) {
+      warn("问答服务刷新会话快照失败（非致命）", error);
+      return null;
+    }
+  };
+
+  const readDocs = (metadata: Record<string, unknown>, agentId: string): Docs => {
+    const rawChoices = metadata[CHOICES_METADATA_KEY];
+    let choices: ChoicesDoc | null = null;
+      if (rawChoices !== undefined && rawChoices !== null) {
+      const parsed = choicesDocSchema.safeParse(rawChoices);
+      if (!parsed.success || parsed.data.agentId !== agentId) {
+        throw new QaCodeError("CORRUPT", "多选卡片 metadata 损坏或归属不符，已保留原数据");
+      }
+      choices = parsed.data;
+    }
+    const rawQa = metadata[QA_TOPICS_METADATA_KEY];
+    let qa: QaDoc | null = null;
+    if (rawQa !== undefined && rawQa !== null) {
+      qa = parseQaDocStrict(rawQa, agentId);
+      if (!qa) throw new QaCodeError("CORRUPT", "问答 metadata 损坏或归属不符，已保留原数据");
+    }
+    const rawStaged = metadata[QA_STAGED_METADATA_KEY];
+    let staged: QaStagedDoc | null = null;
+    if (rawStaged !== undefined && rawStaged !== null) {
+      staged = parseQaStagedDocStrict(rawStaged, agentId);
+      if (!staged) throw new QaCodeError("CORRUPT", "问答暂存 metadata 损坏或归属不符，已保留原数据");
+    }
+    return { choices, qa, staged };
+  };
+
+  const sessionIsRoot = (agent: LiveAgent): boolean => {
+    if (agent.background === true) return false;
+    if (agent.archivedAt !== null && agent.archivedAt !== undefined && agent.archivedAt !== false && agent.archivedAt !== "") return false;
+    return !isChildSessionSignals({ labels: agent.labels as Record<string, unknown> | null | undefined, parentAgentId: agent.parentAgentId, parentAgent: agent.parentAgent });
+  };
+
+  const pickNextActionable = (doc: QaDoc, at: number): string | null => {
+    const items: Array<{ topic: QaTopic; pending: boolean; actionable: boolean }> = [];
+    for (const topic of Object.values(doc.topics)) {
+      const pending = topic.awaiting !== null && topic.awaiting.expiresAt > at;
+      const actionable = pending || topic.unreadAssistant;
+      if (actionable) items.push({ topic, pending, actionable });
+    }
+    items.sort((a, b) => Number(b.pending) - Number(a.pending) || b.topic.updatedAt - a.topic.updatedAt || b.topic.seq - a.topic.seq);
+    return items[0]?.topic.topicId ?? null;
+  };
+
+  /** 规范化到期状态：清理 awaiting，settledAt/revision/updatedAt/review 同步；alertRevision 不变。 */
+  const normalizeForNow = (doc: QaDoc, at: number): { doc: QaDoc; changed: boolean } => {
+    let changed = false;
+    const topics: Record<string, QaTopic> = {};
+    let maxTopicUpdated = doc.updatedAt;
+    for (const [key, original] of Object.entries(doc.topics)) {
+      let topic: QaTopic = { ...original, awaiting: original.awaiting ? { cardIds: [...original.awaiting.cardIds], expiresAt: original.awaiting.expiresAt } : null, turnIds: [...original.turnIds], cardBindings: [...original.cardBindings] };
+      let topicChanged = false;
+      if (topic.awaiting && topic.awaiting.expiresAt <= at) { topic.awaiting = null; topicChanged = true; }
+      const pending = topic.awaiting !== null && topic.awaiting.expiresAt > at;
+      const actionable = pending || topic.unreadAssistant;
+      if (actionable) {
+        if (topic.settledAt !== null) { topic.settledAt = null; topicChanged = true; }
+      } else if (topic.settledAt === null) {
+        topic.settledAt = at; topicChanged = true;
+      }
+      if (topicChanged) {
+        topic.revision = original.revision + 1;
+        topic.updatedAt = Math.max(original.updatedAt, at);
+        changed = true;
+      }
+      maxTopicUpdated = Math.max(maxTopicUpdated, topic.updatedAt);
+      topics[key] = topic;
+    }
+    if (!changed) return { doc, changed: false };
+    let next: QaDoc = {
+      ...doc, topics, revision: doc.revision + 1,
+      updatedAt: Math.max(at, doc.updatedAt + 1, maxTopicUpdated),
+      review: doc.review,
+    };
+    next = evictProcessed(next, at);
+    next.review = deriveReview(next, next.updatedAt, doc.review.alertRevision);
+    assertQaDocSize(next);
+    return { doc: qaDocSchema.parse(next), changed: true };
+  };
+
+  const evictProcessed = (doc: QaDoc, at: number): QaDoc => {
+    const topics = { ...doc.topics };
+    let processed = Object.values(topics).filter(t => t.settledAt !== null);
+    if (processed.length <= QA_LIMITS.maxProcessedTopics) return { ...doc, topics };
+    processed = processed.sort((a, b) => (a.settledAt ?? 0) - (b.settledAt ?? 0) || a.seq - b.seq);
+    for (const victim of processed.slice(0, processed.length - QA_LIMITS.maxProcessedTopics)) delete topics[victim.topicId];
+    return { ...doc, topics };
+  };
+
+  /** 超过 64KiB 的固定瘦身顺序：已处理只留最近 10 → turnIds 热尾 8 → 移出最旧已处理主题调用绑定 → 仍超拒绝。 */
+  const enforceQaSize = (doc: QaDoc): QaDoc => {
+    let current = evictProcessed(doc, doc.updatedAt);
+    current.review = deriveReview(current, current.updatedAt, current.review.alertRevision);
+    if (assertBytesOk(current)) return qaDocSchema.parse(current);
+    // 热尾已由构造保证 ≤8；继续移除最旧已处理主题的 cardBindings
+    const processed = Object.values(current.topics).filter(t => t.settledAt !== null).sort((a, b) => (a.settledAt ?? 0) - (b.settledAt ?? 0) || a.seq - b.seq);
+    for (const topic of processed) {
+      if (topic.cardBindings.length === 0) continue;
+      const topics = { ...current.topics, [topic.topicId]: { ...topic, cardBindings: [] } };
+      current = { ...current, topics };
+      current.review = deriveReview(current, current.updatedAt, current.review.alertRevision);
+      if (assertBytesOk(current)) return qaDocSchema.parse(current);
+    }
+    assertQaDocSize(current);
+    return qaDocSchema.parse(current);
+  };
+
+  const assertBytesOk = (doc: QaDoc): boolean => {
+    try { assertQaDocSize(doc); return true; } catch { return false; }
+  };
+
+  const scheduleExpiry = (agentId: string, doc: QaDoc | null | undefined): void => {
+    const existing = expiryTimers.get(agentId);
+    if (existing !== undefined) { try { clearTimer(existing); } catch { /* ignore */ } expiryTimers.delete(agentId); }
+    if (!doc || disposed) return;
+    const earliest = doc.review.earliestExpiresAt;
+    if (earliest === null) return;
+    const delay = earliest - now();
+    const handle = setTimer(() => {
+      expiryTimers.delete(agentId);
+      void runExpiry(agentId).catch(error => warn("问答到期重算失败（非致命）", error));
+    }, Math.min(Math.max(delay + 10, 10), MAX_TIMER_MS));
+    expiryTimers.set(agentId, handle);
+  };
+
+  const runExpiry = async (agentId: string): Promise<void> => {
+    if (disposed) return;
+    const result = await tx.run(agentId, async t => {
+      const snap = await refreshAgent(agentId);
+      if (!snap) return undefined;
+      const { qa } = readDocs(snap.metadata, agentId);
+      if (!qa || qa.archivedAt !== null) return qa;
+      const at = now();
+      const normalized = normalizeForNow(qa, at);
+      if (!normalized.changed) return qa;
+      await t.write({ [QA_TOPICS_METADATA_KEY]: normalized.doc });
+      return normalized.doc;
+    });
+    if (!disposed) scheduleExpiry(agentId, result);
+  };
+
+  /* --------------------------- archive / journal helpers --------------------------- */
+
+  const readJournal = async (agentId: string) => {
+    try { return await archive.loadJournal(agentId); } catch { return null; }
+  };
+
+  const saveJournal = async (agentId: string, activeTurnId: string | null, optionsJournal: { addPendingTurn?: string | null } = {}): Promise<void> => {
+    if (disposed) return;
+    try {
+      const existing = await archive.loadJournal(agentId);
+      const pending = new Set(existing?.pendingTurns ?? []);
+      if (optionsJournal.addPendingTurn) pending.add(optionsJournal.addPendingTurn);
+      const journal = {
+        version: 1 as const, agentId, baselineEstablished: true,
+        activeTurnId,
+        pendingTurns: [...pending].slice(-32),
+        updatedAt: now(),
+      };
+      await archive.saveJournal(agentId, journal);
+    } catch (error) { warn("问答回合 journal 写入失败（非致命）", error); }
+  };
+
+  const clearPendingTurnJournal = async (agentId: string, turnId: string): Promise<void> => {
+    try {
+      const existing = await archive.loadJournal(agentId);
+      if (!existing) return;
+      if (!existing.pendingTurns.includes(turnId)) return;
+      existing.pendingTurns = existing.pendingTurns.filter(id => id !== turnId);
+      if (existing.activeTurnId === turnId) existing.activeTurnId = null;
+      existing.updatedAt = now();
+      await archive.saveJournal(agentId, existing);
+    } catch { /* non fatal */ }
+  };
+
+  const readTurnEntries = async (agentId: string, turnId: string): Promise<TimelineRead> => {
+    const paseo = paseoRef;
+    if (!paseo) return { status: "unknown", reason: "unbound" };
+    let timeline: any;
+    try { timeline = paseo.agents.ref(agentId).timeline; } catch { timeline = undefined; }
+    if (!timeline || typeof timeline.refetch !== "function") return { status: "unknown", reason: "unavailable" };
+    const parsePage = (response: any): { ok: true; payload: any; entries: unknown[] } | { ok: false; reason: string } => {
+      if (!response || typeof response !== "object") return { ok: false, reason: "malformed" };
+      const payload = response.payload && typeof response.payload === "object" ? response.payload : response;
+      if (payload.error !== undefined && payload.error !== null) return { ok: false, reason: "error" };
+      if (!Array.isArray(payload.entries)) return { ok: false, reason: "malformed" };
+      return { ok: true, payload, entries: payload.entries };
+    };
+    const matching = (entries: unknown[]): unknown[] => entries.filter(e => e && typeof e === "object" && !Array.isArray(e) && (e as any).turnId === turnId);
+    try {
+      const tailRaw = await timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      const tail = parsePage(tailRaw);
+      if (!tail.ok) return { status: "unknown", reason: tail.reason };
+      const tailMatches = matching(tail.entries);
+      if (tailMatches.length > 0) return { status: "found", entries: tailMatches };
+      // 目标不在 tail：可能是延迟落盘或新回合抢先 → 用 startCursor 向更早方向有界翻页
+      let cursor = tail.payload.startCursor;
+      let pages = 0;
+      const seen = new Set<string>();
+      while (pages < 20) {
+        if (!cursor || typeof cursor !== "object") return { status: "not_found" };
+        if (tail.payload.hasOlder !== true) return { status: "not_found" };
+        const key = `${String((cursor as any).epoch)}:${String((cursor as any).seq)}`;
+        if (seen.has(key)) return { status: "unknown", reason: "cursor_stuck" };
+        seen.add(key);
+        pages += 1;
+        let response: any;
+        try { response = await timeline.refetch({ direction: "before", cursor, limit: 1, wholeTurns: true }); } catch { return { status: "unknown", reason: "throw" }; }
+        const page = parsePage(response);
+        if (!page.ok) return { status: "unknown", reason: page.reason };
+        const found = matching(page.entries);
+        if (found.length > 0) return { status: "found", entries: found };
+        if (page.payload.hasOlder !== true) return { status: "not_found" };
+        const next = page.payload.startCursor;
+        if (!next || typeof next !== "object") return { status: "unknown", reason: "cursor_missing" };
+        const nextKey = `${String((next as any).epoch)}:${String((next as any).seq)}`;
+        if (nextKey === key) return { status: "unknown", reason: "cursor_stuck" };
+        cursor = next;
+      }
+      return { status: "unknown", reason: "page_limit" };
+    } catch {
+      return { status: "unknown", reason: "throw" };
+    }
+  };
+
+  const listRecentEntries = async (agentId: string, limit = 200): Promise<unknown[] | null> => {
+    const paseo = paseoRef;
+    if (!paseo) return null;
+    let timeline: any;
+    try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
+    if (!timeline || typeof timeline.refetch !== "function") return null;
+    try {
+      const response: any = await timeline.refetch({ direction: "tail", limit });
+      const payload = response?.payload && typeof response.payload === "object" ? response.payload : response;
+      if (!payload || (payload.error !== undefined && payload.error !== null) || !Array.isArray(payload.entries)) return null;
+      return payload.entries;
+    } catch { return null; }
+  };
+
+  /* ------------------------------- stage / resolve ------------------------------- */
+
+  const stageChoice = async (agentId: string, input: ChoiceCardInput): Promise<{ ok: boolean; cardId?: string; stageId?: string; state?: string; topicIdHint?: string; error?: string }> => {
+    if (disposed) return { ok: false, error: "问答面板插件已停止" };
+    try {
+      const parsed = choiceCardInputSchema.safeParse(input);
+      if (!parsed.success) return { ok: false, error: sanitizeText(parsed.error.issues.map(i => `${i.path.join(".") || "input"}: ${i.message}`).join("；")) };
+      const data = parsed.data;
+      const result = await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap || snap.agent.id !== agentId) throw new QaCodeError("NOT_FOUND", `会话 ${agentId} 不存在或快照无效`);
+        if (!sessionIsRoot(snap.agent)) throw new QaCodeError("UNAVAILABLE", "仅交互式顶层根会话可使用确认卡片");
+        const { choices: existingChoices, qa: existingQa, staged: existingStaged } = readDocs(snap.metadata, agentId);
+        const choices = existingChoices ?? newChoicesDoc(agentId);
+        const staged = existingStaged ?? newStagedDoc(agentId);
+        const qa = existingQa ?? newQaDoc(agentId);
+        if (choices.archivedAt !== null) throw new QaCodeError("ARCHIVED", `会话 ${agentId} 已归档，不能发卡`);
+        if (data.topicId !== undefined) {
+          if (qa.archivedAt !== null || !Object.hasOwn(qa.topics, data.topicId)) {
+            throw new QaCodeError("INVALID_ARGUMENT", `topicId ${data.topicId} 不存在于当前会话的未归档问答主题`);
+          }
+        }
+        if (staged.drafts.length >= QA_LIMITS.maxStagedDrafts) {
+          throw new QaCodeError("CAPACITY", "本轮暂存草稿已达上限（最多 8 份），请等待本轮结束或减少卡片");
+        }
+        let turnId: string | null = null;
+        const activeTurnId = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+        if (typeof activeTurnId === "string" && qaTurnIdSchema.safeParse(activeTurnId).success) turnId = activeTurnId;
+        else {
+          const memory = turnBeforeMemory.get(agentId);
+          if (typeof memory === "string" && qaTurnIdSchema.safeParse(memory).success) turnId = memory;
+        }
+        const at = now();
+        const nextStageSeq = staged.nextStageSeq + 1;
+        const stageId = `qs-${nextStageSeq}`;
+        const cardId = `c-${choices.nextSeq}`;
+        const clean = toChoiceCardPayload(data);
+        const draft = {
+          stageId, cardId, turnId, inputKey: choiceInputKey(clean), createdAt: at, input: clean,
+          ...(data.topicId !== undefined ? { topicIdHint: data.topicId } : {}),
+          ...(data.shortTitle !== undefined ? { shortTitle: data.shortTitle } : {}),
+        };
+        const nextStaged: QaStagedDoc = { ...staged, nextStageSeq, updatedAt: Math.max(at, staged.updatedAt), drafts: [...staged.drafts, draft] };
+        assertStagedDocSize(nextStaged);
+        qaStagedDocSchema.parse(nextStaged);
+        const nextChoices: ChoicesDoc = { ...choices, nextSeq: choices.nextSeq + 1, updatedAt: Math.max(at, choices.updatedAt) };
+        choicesDocSchema.parse(nextChoices);
+        await t.write({ [QA_STAGED_METADATA_KEY]: nextStaged, [CHOICES_METADATA_KEY]: nextChoices });
+        return { cardId, stageId, ...(data.topicId !== undefined ? { topicIdHint: data.topicId } : {}) };
+      });
+      return { ok: true, ...result, state: "staged" };
+    } catch (error) {
+      return { ok: false, error: sanitizeText(error) };
+    }
+  };
+
+  const resolveStaged = async (_paseo: unknown, agentId: string, input: ChoiceResolveInput): Promise<{ matched: boolean; alreadyResolved?: boolean; state?: string; resolved?: unknown }> => {
+    if (disposed) return { matched: false };
+    try {
+      return await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap) return { matched: false };
+        const { staged } = readDocs(snap.metadata, agentId);
+        if (!staged) return { matched: false };
+        const draft = staged.drafts.find(d => d.cardId === input.cardId);
+        if (!draft) return { matched: false };
+        const at = now();
+        const resolved = { at, reason: input.reason ?? "withdrawn", ...(input.note ? { note: input.note } : {}) };
+        const nextStaged: QaStagedDoc = { ...staged, updatedAt: Math.max(at, staged.updatedAt), drafts: staged.drafts.filter(d => d.cardId !== input.cardId) };
+        qaStagedDocSchema.parse(nextStaged);
+        await t.write({ [QA_STAGED_METADATA_KEY]: nextStaged });
+        return { matched: true, state: "resolved", resolved };
+      });
+    } catch (error) {
+      warn("撤回暂存草稿失败（非致命）", error);
+      return { matched: false };
+    }
+  };
+
+  /* ------------------------------- reconcile choices ------------------------------- */
+
+  const reconcileChoices = async (agentId: string): Promise<void> => {
+    if (disposed) return;
+    try {
+      const result = await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap) return null;
+        let docs: Docs;
+        try { docs = readDocs(snap.metadata, agentId); } catch { return null; }
+        const { qa, choices } = docs;
+        if (!qa || qa.archivedAt !== null) return null;
+        const at = now();
+        const normalized = normalizeForNow(qa, at);
+        const work = normalized.doc;
+        const cards = choices?.cards ?? {};
+        let changed = normalized.changed;
+        const topics: Record<string, QaTopic> = {};
+        for (const [key, topic] of Object.entries(work.topics)) {
+          let next: QaTopic = { ...topic, awaiting: topic.awaiting ? { cardIds: [...topic.awaiting.cardIds], expiresAt: topic.awaiting.expiresAt } : null };
+          const candidates = new Set<string>([...(next.awaiting?.cardIds ?? []), ...next.cardBindings.map(b => b.cardId)]);
+          const desired: string[] = [];
+          let maxExpires = 0;
+          for (const cardId of candidates) {
+            const card = cards[cardId];
+            if (!card) continue;
+            const state = deriveChoiceCardView(card, at, false).state;
+            if (state !== "awaiting" && state !== "send_failed") continue;
+            if (!(card.expiresAt > at)) continue;
+            desired.push(cardId);
+            if (card.expiresAt > maxExpires) maxExpires = card.expiresAt;
+          }
+          const currentIds = next.awaiting?.cardIds ?? [];
+          const same = desired.length === currentIds.length && desired.every((id, i) => id === currentIds[i]);
+          if (!same) {
+            if (desired.length > 0) {
+              next.awaiting = { cardIds: desired, expiresAt: Math.max(maxExpires, at + 1) };
+              next.settledAt = null;
+            } else {
+              next.awaiting = null;
+              const submittedByUser = currentIds.some(id => {
+                const c = cards[id];
+                if (!c) return false;
+                const state = deriveChoiceCardView(c, at, false).state;
+                return state === "submitted" || state === "sending";
+              });
+              if (submittedByUser) {
+                next.unreadAssistant = false;
+                next.settledAt = at;
+              } else {
+                next.settledAt = next.unreadAssistant ? null : (next.settledAt ?? at);
+              }
+            }
+            // 若 reconciler 因发送失败回加等待（desired>0）保持未读状态不变；清空时若无未读则 settled。
+            if (desired.length > 0 && next.settledAt === null && !next.unreadAssistant) {
+              // pending 本身就是可行动：settledAt=null 正确
+            }
+            changed = true;
+            const updated = Math.max(at, work.updatedAt + 1, next.updatedAt + 1);
+            next.revision = topic.revision + 1;
+            next.updatedAt = updated;
+            next = { ...next };
+          }
+          topics[key] = next;
+        }
+        if (!changed) return null;
+        let nextDoc: QaDoc = { ...work, topics, revision: work.revision + 1 };
+        const maxTopicUpdated = Math.max(nextDoc.updatedAt, ...Object.values(topics).map(t => t.updatedAt));
+        nextDoc.updatedAt = Math.max(at, work.updatedAt + 1, maxTopicUpdated);
+        // 所有被改主题 updatedAt 不得晚于 doc.updatedAt（上面已取 max）
+        nextDoc = evictProcessed(nextDoc, at);
+        nextDoc.review = deriveReview(nextDoc, nextDoc.updatedAt, work.review.alertRevision);
+        assertQaDocSize(nextDoc);
+        const validated = qaDocSchema.parse(nextDoc);
+        await t.write({ [QA_TOPICS_METADATA_KEY]: validated });
+        return validated;
+      });
+      if (result && !disposed) scheduleExpiry(agentId, result);
+    } catch (error) {
+      warn("问答与确认卡片对账失败（非致命）", error);
+    }
+  };
+
+  /* ------------------------------- turn.after finalize ------------------------------- */
+
+  const resolveTopicForCommit = (work: QaDoc, turn: ExtractedTurn, promotedDrafts: QaStagedDoc["drafts"], at: number, agentId: string): { topicId: string; isNew: boolean; title: string } => {
+    // 1) 确定性路由：专注页追问 messageId / 旧选择回传 messageId
+    for (const part of turn.user) {
+      for (const msgId of [part.messageId, part.clientMessageId]) {
+        if (typeof msgId !== "string") continue;
+        const followTopic = parseQaFollowupMessageId(msgId);
+        if (followTopic && Object.hasOwn(work.topics, followTopic)) return { topicId: followTopic, isNew: false, title: work.topics[followTopic]!.title };
+        const choicePrefix = `session-workbench:choices:${agentId}:`;
+        if (msgId.startsWith(choicePrefix)) {
+          const cardId = msgId.slice(choicePrefix.length);
+          for (const topic of Object.values(work.topics)) {
+            if (topic.awaiting?.cardIds.includes(cardId) || topic.cardBindings.some(b => b.cardId === cardId)) {
+              return { topicId: topic.topicId, isNew: false, title: topic.title };
+            }
+          }
+        }
+      }
+    }
+    // 2) AI 轻提示：topicId 精确绑定；否则 shortTitle 唯一匹配
+    const hintTopic = promotedDrafts.find(d => d.topicIdHint !== undefined)?.topicIdHint;
+    if (hintTopic && Object.hasOwn(work.topics, hintTopic)) {
+      return { topicId: hintTopic, isNew: false, title: work.topics[hintTopic]!.title };
+    }
+    const shortTitle = promotedDrafts.find(d => d.shortTitle !== undefined)?.shortTitle;
+    if (shortTitle !== undefined) {
+      const lowered = shortTitle.toLowerCase();
+      const matches = Object.values(work.topics).filter(t => t.title.toLowerCase() === lowered || normalizeQaTitle(t.title).toLowerCase() === lowered);
+      if (matches.length === 1) return { topicId: matches[0]!.topicId, isNew: false, title: matches[0]!.title };
+    }
+    // 3) 程序确定性兜底（仅主聊真实用户回合，未命中 1/2）
+    let chosen: QaTopic | undefined;
+    const hasExplicitHint = promotedDrafts.some(d => d.topicIdHint !== undefined || d.shortTitle !== undefined);
+    if (turn.hasRealUser && !hasExplicitHint) {
+      const bindable: Array<{ topic: QaTopic; pending: boolean; recent: boolean }> = [];
+      for (const topic of Object.values(work.topics)) {
+        const pending = topic.awaiting !== null && topic.awaiting.expiresAt > at;
+        const actionable = pending || topic.unreadAssistant;
+        const lastActivity = Math.max(topic.settledAt ?? topic.updatedAt, topic.updatedAt);
+        const recent = topic.settledAt !== null && at - lastActivity < continuationWindowMs;
+        if (actionable || recent) bindable.push({ topic, pending, recent });
+      }
+      const pendings = bindable.filter(b => b.pending).map(b => b.topic).sort((a, b) => b.updatedAt - a.updatedAt || b.seq - a.seq);
+      if (pendings.length > 0) chosen = pendings[0];
+      else if (bindable.length === 1) chosen = bindable[0]!.topic;
+    }
+    if (chosen) return { topicId: chosen.topicId, isNew: false, title: chosen.title };
+    // 新建主题：标题优先级 shortTitle → 首条真实用户文本 → 首张已提交卡标题
+    let title = shortTitle;
+    if (title === undefined) {
+      const firstRealText = turn.user.find(part => typeof part.text === "string" && part.text.trim().length > 0)?.text;
+      if (firstRealText) {
+        const derived = deriveQaTitle(firstRealText);
+        if (derived.length > 0) title = derived;
+      }
+    }
+    if (title === undefined) {
+      for (const draft of promotedDrafts) {
+        const derived = deriveQaTitle(draft.input.title);
+        if (derived.length > 0) { title = derived; break; }
+      }
+    }
+    if (title === undefined || title.length === 0) title = "问答";
+    let normalizedTitle = normalizeQaTitle(title);
+    if (normalizedTitle.length === 0) normalizedTitle = "问答";
+    if (!qaTitleSchema.safeParse(normalizedTitle).success) normalizedTitle = normalizeQaTitle(normalizedTitle) || "问答";
+    return { topicId: "", isNew: true, title: normalizedTitle };
+  };
+
+  const discardDraftsForTurn = async (agentId: string, turnId: string | null, cardIds: string[], nullCandidates: boolean): Promise<void> => {
+    try {
+      await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap) return;
+        const { staged } = readDocs(snap.metadata, agentId);
+        if (!staged || staged.drafts.length === 0) return;
+        const remaining = staged.drafts.filter(d => {
+          if (cardIds.includes(d.cardId)) return false;
+          if (turnId !== null && d.turnId === turnId) return false;
+          if (nullCandidates && d.turnId === null && cardIds.includes(d.cardId)) return false;
+          return true;
+        });
+        if (remaining.length === staged.drafts.length) return;
+        const next: QaStagedDoc = { ...staged, updatedAt: Math.max(now(), staged.updatedAt), drafts: remaining };
+        qaStagedDocSchema.parse(next);
+        await t.write({ [QA_STAGED_METADATA_KEY]: next });
+      });
+    } catch (error) { warn("清理孤儿暂存草稿失败（非致命）", error); }
+  };
+
+  const attemptFinalize = async (
+    agentId: string,
+    turnId: string,
+    outcomeKind: "completed" | "failed" | "canceled",
+    opts: { recovery?: boolean; entriesOverride?: unknown[] } = {},
+  ): Promise<CommitOutcome> => {
+    if (disposed) return { status: "not_ready" };
+    const snapshot = await refreshAgent(agentId);
+    if (!snapshot) return { status: "unknown" };
+    let docs: Docs;
+    try { docs = readDocs(snapshot.metadata, agentId); } catch (error) { warn("问答提交前读取 metadata 损坏（保持原状）", error); return { status: "corrupt" }; }
+    const { qa: existingQa, staged: existingStaged } = docs;
+    // 幂等：QA 热尾/归档索引已有该 turnId
+    if (existingQa && Object.values(existingQa.topics).some(t => t.turnIds.includes(turnId))) {
+      await discardDraftsForTurn(agentId, turnId, [], false);
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "done", turnId, qa: existingQa };
+    }
+    let accounted: { committed: boolean; ignored: boolean };
+    try { accounted = await archive.isTurnAccounted(agentId, turnId); } catch { accounted = { committed: false, ignored: false }; }
+    if (accounted.committed || accounted.ignored) {
+      // 仅当该 turn 有残留在热尾之外的关联草稿时才清理
+      if (existingStaged?.drafts.some(d => d.turnId === turnId)) await discardDraftsForTurn(agentId, turnId, [], false);
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: accounted.committed ? "done" : "ignored", turnId };
+    }
+    const draftsForTurn = existingStaged?.drafts ?? [];
+    const hasDraftForTurn = draftsForTurn.some(d => d.turnId === turnId || d.turnId === null);
+
+    let entries: unknown[];
+    if (opts.entriesOverride) entries = opts.entriesOverride;
+    else {
+      const read = await readTurnEntries(agentId, turnId);
+      if (read.status !== "found") return { status: read.status === "not_found" ? "not_ready" : "unknown" };
+      entries = read.entries;
+    }
+    const turn = extractTurnContext(entries, turnId);
+    const assistantTextPresent = turn.assistant.some(a => a.text.trim().length > 0);
+    const pairingPool = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null);
+    const pairs = pairDraftsWithCalls(pairingPool, turn.completedChoiceCalls);
+    const promotedDrafts = pairs.map(p => p.draft);
+
+    if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
+      await discardDraftsForTurn(agentId, turnId, [], false);
+      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "discarded", turnId };
+    }
+    if (!assistantTextPresent && promotedDrafts.length === 0) {
+      // 仅 user 行/尚无正文：保持 staged 待重试
+      return { status: "not_ready", turnId };
+    }
+    if (!turn.hasRealUser && promotedDrafts.length === 0) {
+      // 纯内部噪音回合：不入栏；清理可能残留的同 turn 草稿（无成功配对）
+      await discardDraftsForTurn(agentId, turnId, [], false);
+      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "ignored", turnId };
+    }
+
+    // rounds 原文用于归档（仅真实 user/assistant；内部噪音 user 已被过滤）
+    const archivedRound: ArchivedRound = {
+      turnId, producedAt: now(), user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser,
+    };
+
+    const committed = await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) throw new QaCodeError("UNAVAILABLE", "会话快照不可用");
+      const freshDocs = readDocs(fresh.metadata, agentId);
+      const prevQa = freshDocs.qa ?? newQaDoc(agentId);
+      if (prevQa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+      if (Object.values(prevQa.topics).some(t2 => t2.turnIds.includes(turnId))) return { already: true as const, qa: prevQa };
+      const prevStaged = freshDocs.staged ?? newStagedDoc(agentId);
+      const prevChoices = freshDocs.choices;
+      const at = now();
+      const normalized = normalizeForNow(prevQa, at);
+      const work: QaDoc = normalized.doc;
+      const existingTopicList = Object.values(work.topics);
+      const activeCount = existingTopicList.filter(t2 => t2.settledAt === null).length;
+      // 重新配对：以最新 staged 为准（可能并发被撤回）
+      const liveDrafts = prevStaged.drafts.filter(d => d.turnId === turnId || d.turnId === null);
+      const livePairs = pairDraftsWithCalls(liveDrafts, turn.completedChoiceCalls);
+      const livePromoted = livePairs.map(p => p.draft);
+      const resolvedRoute = resolveTopicForCommit(work, turn, livePromoted, at, agentId);
+      const isNew = resolvedRoute.isNew;
+      if (isNew && activeCount >= QA_LIMITS.maxActiveTopics) {
+        throw new QaCodeError("CAPACITY", "活跃问答主题已达上限（30 条），拒绝新开主题；请先处理已有事项");
+      }
+      const newTopicSeq = work.nextSeq + 1;
+      const topicId = isNew ? `qa-${newTopicSeq}` : resolvedRoute.topicId;
+      const oldTopic = isNew ? undefined : work.topics[topicId]!;
+      if (!isNew) {
+        const revivedActive = oldTopic!.settledAt !== null;
+        if (revivedActive && activeCount >= QA_LIMITS.maxActiveTopics) {
+          throw new QaCodeError("CAPACITY", "活跃问答主题已达上限（30 条），无法重开已处理主题");
+        }
+      }
+      // choices 更新
+      let nextChoices: ChoicesDoc = prevChoices
+        ? { ...prevChoices, cards: { ...prevChoices.cards }, updatedAt: Math.max(at, prevChoices.updatedAt) }
+        : { ...newChoicesDoc(agentId), updatedAt: at };
+      let choicesChanged = false;
+      const resolvedOld: string[] = [];
+      const oldAwaiting = oldTopic?.awaiting?.cardIds ?? [];
+      for (const oldCardId of oldAwaiting) {
+        const card = nextChoices.cards[oldCardId];
+        if (card && !card.submission && card.resolved == null) {
+          nextChoices.cards[oldCardId] = { ...card, resolved: { at, reason: "answered_in_chat" } };
+          resolvedOld.push(oldCardId);
+          choicesChanged = true;
+        }
+      }
+      const promotedCards: StoredChoiceCard[] = [];
+      const newBindings: Array<{ cardId: string; callId: string; turnId: string; attachedAt: number }> = [];
+      for (const pair of livePairs) {
+        const draft = pair.draft;
+        if (!qaCardIdSchema.safeParse(draft.cardId).success) continue;
+        if (Object.hasOwn(nextChoices.cards, draft.cardId)) continue;
+        const input = draft.input;
+        const mode = input.mode ?? "multi";
+        const ttlHours = input.ttlHours ?? DEFAULT_TTL_HOURS;
+        const card: StoredChoiceCard = {
+          cardId: draft.cardId,
+          inputKey: choiceInputKey(input),
+          title: input.title,
+          ...(input.hint !== undefined ? { hint: input.hint } : {}),
+          ...(input.detail !== undefined && input.detail.length > 0 ? { detail: input.detail } : {}),
+          mode,
+          allowNote: input.allowNote === true || mode === "text",
+          ...(input.notePlaceholder !== undefined ? { notePlaceholder: input.notePlaceholder } : {}),
+          ...(input.noteRequired !== undefined ? { noteRequired: input.noteRequired } : {}),
+          groups: input.groups ?? [],
+          items: input.items,
+          actions: input.actions,
+          createdAt: at,
+          expiresAt: at + ttlHours * 3600_000,
+          submission: null,
+          resolved: null,
+        };
+        nextChoices.cards[draft.cardId] = card;
+        promotedCards.push(card);
+        newBindings.push({ cardId: draft.cardId, callId: pair.callId, turnId, attachedAt: at });
+        choicesChanged = true;
+      }
+      if (promotedCards.length > 0) {
+        // choices 容量淘汰：活跃待确认/pending 永不淘汰；本次新卡最后写入保留
+        let entriesCards = Object.entries(nextChoices.cards);
+        while (entriesCards.length > MAX_CARDS) {
+          const evictable = entriesCards
+            .filter(([, c]) => (c.submission !== null && choiceDeliveryOf(c.submission) !== "pending") || c.resolved != null || (c.submission === null && !(c.expiresAt > at)))
+            .filter(([id]) => !promotedCards.some(pc => pc.cardId === id) || !(nextChoices.cards[id]!.expiresAt > at))
+            .sort(([, a], [, b]) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0))[0];
+          if (!evictable) break;
+          delete nextChoices.cards[evictable[0]];
+          entriesCards = Object.entries(nextChoices.cards);
+        }
+      }
+      // staged 清理：删除已提交配对草稿、同 turn 孤儿草稿；null 草稿仅移除被配对者
+      const promotedIds = new Set(promotedCards.map(c => c.cardId));
+      const nextDrafts = prevStaged.drafts.filter(d => {
+        if (promotedIds.has(d.cardId)) return false;
+        if (d.turnId === turnId) return false;
+        return true;
+      });
+      const nextStaged: QaStagedDoc = { ...prevStaged, updatedAt: Math.max(at, prevStaged.updatedAt), drafts: nextDrafts };
+      const stagedChanged = nextDrafts.length !== prevStaged.drafts.length;
+      qaStagedDocSchema.parse(nextStaged);
+      // const new release bytes check: staged size
+      assertStagedDocSize(nextStaged);
+      // QA topic 更新
+      const topicUpdatedAt = Math.max(at, (oldTopic?.updatedAt ?? 0) + 1, prevQa.updatedAt + 1);
+      const docUpdatedAt = Math.max(at, prevQa.updatedAt + 1, topicUpdatedAt);
+      const bindings = [...(oldTopic?.cardBindings ?? []).map(b => ({ ...b })), ...newBindings]
+        .filter((b, idx, arr) => arr.findIndex(x => x.cardId === b.cardId || x.callId === b.callId) === idx)
+        .slice(-QA_LIMITS.maxCardBindingsPerTopic);
+      const awaitingCards = promotedCards.slice(0, QA_LIMITS.maxAwaitingCardsPerTopic);
+      const awaiting = awaitingCards.length > 0
+        ? { cardIds: awaitingCards.map(c => c.cardId), expiresAt: awaitingCards.reduce((m, c) => Math.max(m, c.expiresAt), 0) }
+        : null;
+      const unreadAssistant = assistantTextPresent ? true : (oldTopic?.unreadAssistant ?? false);
+      const lastAssistantTurnId = assistantTextPresent ? turnId : (oldTopic?.lastAssistantTurnId ?? null);
+      const turnIds = [...(oldTopic?.turnIds ?? []), turnId].filter((id, idx, arr) => arr.indexOf(id) === idx).slice(-QA_LIMITS.maxMetaTurnRefsPerTopic);
+      const newTopic: QaTopic = {
+        topicId, seq: isNew ? newTopicSeq : oldTopic!.seq, title: isNew ? resolvedRoute.title : oldTopic!.title,
+        createdAt: isNew ? at : oldTopic!.createdAt, updatedAt: topicUpdatedAt,
+        settledAt: null, revision: (oldTopic?.revision ?? 0) + 1,
+        unreadAssistant, awaiting: awaiting ? { cardIds: awaiting.cardIds, expiresAt: Math.max(awaiting.expiresAt, topicUpdatedAt) } : null,
+        turnCount: (oldTopic?.turnCount ?? 0) + 1, turnIds, lastAssistantTurnId, cardBindings: bindings,
+      };
+      const topics = { ...work.topics, [topicId]: newTopic };
+      const alertRevision = work.review.alertRevision + 1;
+      let nextQa: QaDoc = {
+        version: 1, agentId, revision: prevQa.revision + 1, nextSeq: isNew ? newTopicSeq : prevQa.nextSeq,
+        archivedAt: null, updatedAt: docUpdatedAt, topics, review: work.review,
+      };
+      nextQa = enforceQaSize({ ...nextQa, review: deriveReview(nextQa, docUpdatedAt, alertRevision) });
+      void existingTopicList;
+      // 先写归档（失败只告警不阻塞提交）
+      try { await archive.appendRound(agentId, topicId, archivedRound, docUpdatedAt); } catch (error) { warn("问答原文归档写入失败（将回源 timeline）", error); }
+      const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: nextQa };
+      if (choicesChanged) {
+        const validatedChoices = choicesDocSchema.parse(nextChoices);
+        patch[CHOICES_METADATA_KEY] = validatedChoices;
+      }
+      if (stagedChanged && (freshDocs.staged !== null || nextStaged.drafts.length > 0)) {
+        patch[QA_STAGED_METADATA_KEY] = nextStaged;
+      }
+      await t.write(patch);
+      return { already: false as const, qa: nextQa, choicesChanged: choicesChanged || resolvedOld.length > 0, promoted: promotedCards.length };
+    });
+
+    if (committed.already) {
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "done", turnId, qa: committed.qa };
+    }
+    try { await archive.markCommitted(agentId, turnId, Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId))?.topicId ?? "qa-1"); } catch { /* non fatal */ }
+    await clearPendingTurnJournal(agentId, turnId);
+    scheduleExpiry(agentId, committed.qa);
+    if (committed.choicesChanged && !disposed) {
+      try { options.onCommitted?.(agentId); } catch { /* non fatal */ }
+    }
+    return { status: "done", turnId, qa: committed.qa };
+  };
+
+  /* ------------------------------- scheduling / hooks ------------------------------- */
+
+  const clearRetry = (key: string): void => {
+    const timer = retryTimers.get(key);
+    if (timer !== undefined) { try { clearTimer(timer); } catch { /* ignore */ } retryTimers.delete(key); }
+    retryTimers.delete(key);
+    retryStates.delete(key);
+  };
+
+  const scheduleRetry = (agentId: string, turnId: string | null, outcomeKind: string, recovery: boolean): void => {
+    if (disposed) return;
+    const key = `${agentId}\u0000${turnId ?? "null"}`;
+    if (retryTimers.has(key)) return;
+    const state = retryStates.get(key) ?? { attempt: 0, startedAt: Date.now(), outcome: outcomeKind };
+    if (Date.now() - state.startedAt > maxRetryWindowMs) { retryStates.delete(key); return; }
+    const delay = state.attempt < retryDelays.length ? retryDelays[state.attempt]! : 15000;
+    state.attempt += 1;
+    retryStates.set(key, state);
+    const handle = setTimer(() => {
+      retryTimers.delete(key);
+      if (disposed) return;
+      if (turnId === null) { void recoverNullDrafts(agentId).catch(() => {}); return; }
+      void runTurnJob(agentId, turnId, outcomeKind, recovery).catch(() => {});
+    }, delay);
+    retryTimers.set(key, handle);
+  };
+
+  const runTurnJob = async (agentId: string, turnId: string, outcomeKind: string, recovery: boolean): Promise<void> => {
+    if (disposed) return;
+    const key = `${agentId}\u0000${turnId}`;
+    const existing = jobs.get(key);
+    if (existing) { await existing; return; }
+    const job = (async () => {
+      try {
+        const outcome = outcomeKindOf(outcomeKind);
+        const result = await attemptFinalize(agentId, turnId, outcome, { recovery });
+        if (result.status === "done" || result.status === "discarded" || result.status === "ignored" || result.status === "corrupt") {
+          clearRetry(key);
+        } else if (result.status === "capacity") {
+          // 容量错误：不静默丢弃待处理草稿，留待用户处理后恢复；不刷屏重试
+          clearRetry(key);
+          warn("问答主题达到容量上限，暂存草稿保留未提交");
+          // 保留 staged 但清掉 retry 定时器，由恢复扫描/后续手动处理
+        } else {
+          // not_ready / unknown
+          const prior = retryStates.get(key);
+          const stillDraft = (await stagedHasDraft(agentId, turnId).catch(() => true));
+          if (!stillDraft) { clearRetry(key); return; }
+          if (typeof prior === "object" && prior.outcome !== outcomeKind) prior.outcome = outcomeKind;
+          scheduleRetry(agentId, turnId, outcomeKind, recovery);
+        }
+      } catch (error) {
+        if (error instanceof QaCodeError && error.code === "CORRUPT") {
+          warn("问答提交因 metadata 损坏中止（保留原状）", error);
+          return;
+        }
+        if (error instanceof QaCodeError && error.code === "CAPACITY") {
+          clearRetry(key);
+          warn("问答主题达到容量上限，暂存草稿保留未提交");
+          return;
+        }
+        warn("问答回合完稿提交失败（将退避重试）", error);
+        scheduleRetry(agentId, turnId, outcomeKind, recovery);
+      }
+    })();
+    jobs.set(key, job);
+    try { await job; } finally { if (jobs.get(key) === job) jobs.delete(key); }
+  };
+
+  const stagedHasDraft = async (agentId: string, turnId: string): Promise<boolean> => {
+    const snap = await refreshAgent(agentId);
+    if (!snap) return false;
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch { return false; }
+    return (docs.staged?.drafts ?? []).some(d => d.turnId === turnId || d.turnId === null);
+  };
+
+  /* ------------------------------- recovery ------------------------------- */
+
+  const recoverNullDrafts = async (agentId: string): Promise<void> => {
+    if (disposed) return;
+    const snap = await refreshAgent(agentId);
+    if (!snap) return;
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch { return; }
+    const nullDrafts = (docs.staged?.drafts ?? []).filter(d => d.turnId === null);
+    if (nullDrafts.length === 0) return;
+    const at = now();
+    const expired = nullDrafts.filter(d => at - d.createdAt >= stagingTtlMs);
+    const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+    if (typeof activeTurn === "string" && activeTurn.length > 0) {
+      // 新回合仍在跑：null 草稿可能属于它，保持等待；到 TTL 仍无归属才清理
+      if (expired.length > 0) {
+        await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
+        warn("已清理过期的无回合归属暂存草稿");
+      }
+      return;
+    }
+    const entries = await listRecentEntries(agentId);
+    if (!entries) {
+      if (expired.length > 0) { await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true); warn("已清理过期的无回合归属暂存草稿"); }
+      return;
+    }
+    const byTurn = new Map<string, unknown[]>();
+    for (const e of entries) {
+      if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+      const tid = (e as any).turnId;
+      if (typeof tid !== "string" || tid.length === 0) continue;
+      const arr = byTurn.get(tid) ?? [];
+      arr.push(e);
+      byTurn.set(tid, arr);
+    }
+    const candidates = new Map<string, unknown[]>();
+    for (const [tid, list] of byTurn) {
+      const turn = extractTurnContext(list, tid);
+      if (turn.completedChoiceCalls.length === 0) continue;
+      const pairs = pairDraftsWithCalls(nullDrafts, turn.completedChoiceCalls);
+      if (pairs.length > 0) candidates.set(tid, list);
+    }
+    if (candidates.size === 1) {
+      const [tid, list] = [...candidates.entries()][0]!;
+      const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list });
+      if (outcome.status === "done" || outcome.status === "discarded" || outcome.status === "ignored") return;
+      if (expired.length > 0) {
+        await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
+        warn("已清理过期的无回合归属暂存草稿");
+      }
+      return;
+    }
+    if (candidates.size > 1) {
+      // 歧义不猜；只按 TTL 清理过期孤儿
+      if (expired.length > 0) {
+        await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
+        warn("已清理过期的无回合归属暂存草稿");
+      }
+      return;
+    }
+    if (expired.length > 0) {
+      await discardDraftsForTurn(agentId, null, expired.map(d => d.cardId), true);
+      warn("已清理过期的无回合归属暂存草稿");
+    }
+  };
+
+  const recoverAgent = async (agentId: string): Promise<void> => {
+    if (disposed) return;
+    const snap = await refreshAgent(agentId);
+    if (!snap) return;
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch (error) { warn("问答恢复扫描发现损坏 metadata（保持原状）", error); return; }
+    const drafts = docs.staged?.drafts ?? [];
+    const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+    const at = now();
+    const byTurn = new Map<string, typeof drafts>();
+    const nullDrafts: typeof drafts = [];
+    for (const d of drafts) {
+      if (d.turnId === null) { nullDrafts.push(d); continue; }
+      const arr = byTurn.get(d.turnId) ?? [];
+      arr.push(d);
+      byTurn.set(d.turnId, arr);
+    }
+    for (const [turnId, turnDrafts] of byTurn) {
+      if (disposed) return;
+      // 仍在运行中的同一回合：等待（不抢跑，也不盲删成功卡）
+      if (typeof activeTurn === "string" && activeTurn === turnId) continue;
+      // 已有 hot tail/归档已提交：幂等清理残留
+      const hotCommitted = docs.qa && Object.values(docs.qa.topics).some(t2 => t2.turnIds.includes(turnId));
+      let accounted = { committed: false, ignored: false };
+      try { accounted = await archive.isTurnAccounted(agentId, turnId); } catch { /* ignore */ }
+      if (hotCommitted || accounted.committed) {
+        await discardDraftsForTurn(agentId, turnId, [], false);
+        continue;
+      }
+      // activeTurn 已消失/变新回合/进程重启后 idle：回读 timeline 核对成功 completed 行
+      const read = await readTurnEntries(agentId, turnId);
+      const expired = turnDrafts.every(d => at - d.createdAt >= stagingTtlMs);
+      if (read.status !== "found") {
+        if (expired) {
+          await discardDraftsForTurn(agentId, turnId, [], false);
+          try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
+          warn("已清理无法归属/时间线缺失的过期暂存草稿");
+        }
+        continue;
+      }
+      const turn = extractTurnContext(read.entries, turnId);
+      const pairs = pairDraftsWithCalls(turnDrafts, turn.completedChoiceCalls);
+      if (pairs.length === 0) {
+        // 调用行 failed/canceled/running 或无任何成功行 → 丢弃占号不亮卡（不盲目晋升）
+        await discardDraftsForTurn(agentId, turnId, [], false);
+        try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
+        continue;
+      }
+      const outcome = await attemptFinalize(agentId, turnId, "completed", { recovery: true, entriesOverride: read.entries });
+      if ((outcome.status === "not_ready" || outcome.status === "unknown") && expired) {
+        await discardDraftsForTurn(agentId, turnId, [], false);
+        warn("已清理超时未完成的暂存草稿");
+      }
+    }
+    if (nullDrafts.length > 0 && !disposed) await recoverNullDrafts(agentId);
+  };
+
+  const listAgents = async (): Promise<Array<{ id: string; metadata: Record<string, unknown> | null }>> => {
+    const paseo = paseoRef;
+    const agents = paseo?.agents as any;
+    if (!agents || typeof agents.list !== "function") return [];
+    const out: Array<{ id: string; metadata: Record<string, unknown> | null }> = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const listed: any = await agents.list({ filter: { includeArchived: false, includeBackground: true }, page: { limit: 200, ...(cursor !== undefined ? { cursor } : {}) } });
+      for (const entry of listed?.entries ?? []) {
+        const agent = entry?.agent ?? entry;
+        if (typeof agent?.id !== "string" || agent.id.length === 0) continue;
+        out.push({ id: agent.id, metadata: agent.metadata && typeof agent.metadata === "object" ? agent.metadata : null });
+      }
+      if (listed?.pageInfo?.hasMore !== true) break;
+      const next = typeof listed.pageInfo.nextCursor === "string" && listed.pageInfo.nextCursor.length > 0 ? listed.pageInfo.nextCursor : null;
+      if (next === null || seen.has(next)) break;
+      seen.add(next);
+      cursor = next;
+    }
+    return out;
+  };
+
+  const recoverAll = async (): Promise<void> => {
+    if (disposed) return;
+    if (recoveryInFlight) return recoveryInFlight;
+    const run = (async () => {
+      try {
+        const agents = await listAgents();
+        for (const agent of agents) {
+          if (disposed) break;
+          const meta = agent.metadata ?? {};
+          const hasStaged = Object.hasOwn(meta, QA_STAGED_METADATA_KEY) && meta[QA_STAGED_METADATA_KEY] !== null && meta[QA_STAGED_METADATA_KEY] !== undefined;
+          let hasJournal = false;
+          try { hasJournal = (await archive.loadJournal(agent.id)) !== null; } catch { /* ignore */ }
+          if (!hasStaged && !hasJournal) continue;
+          if (hasStaged) await recoverAgent(agent.id).catch(error => warn("问答恢复扫描失败（非致命）", error));
+          if (disposed) break;
+          if (hasJournal) await recoverJournalTurns(agent.id).catch(error => warn("问答 journal 恢复失败（非致命）", error));
+        }
+      } catch (error) {
+        warn("问答恢复扫描枚举会话失败（非致命）", error);
+      }
+      if (!disposed && recoveryTimer === null && (options.recoverySweepMs ?? 15000) > 0) {
+        const sweep = options.recoverySweepMs ?? 15000;
+        recoveryTimer = setTimer(() => {
+          recoveryTimer = null;
+          if (!disposed) void recoverAll().catch(() => {});
+        }, Math.min(Math.max(sweep, 1000), MAX_TIMER_MS));
+      }
+    })();
+    recoveryInFlight = run;
+    try { await run; } finally { if (recoveryInFlight === run) recoveryInFlight = null; }
+  };
+
+  const recoverJournalTurns = async (agentId: string): Promise<void> => {
+    const journal = await readJournal(agentId);
+    if (!journal || journal.pendingTurns.length === 0) return;
+    const snap = await refreshAgent(agentId);
+    if (!snap) return;
+    const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+    for (const turnId of [...journal.pendingTurns]) {
+      if (disposed) return;
+      if (activeTurn === turnId) continue;
+      const existing = jobs.get(`${agentId}\u0000${turnId}`);
+      if (existing) continue;
+      // 普通回合（可能无卡）：按 timeline 现有正文提交；失败/未知留待重试
+      const result = await attemptFinalize(agentId, turnId, "completed", { recovery: true });
+      if (result.status === "not_ready" || result.status === "unknown") {
+        // 超时仍无正文 → 清 pending 不产生空胶囊
+        try {
+          const j = await archive.loadJournal(agentId);
+          if (j && Date.now() - j.updatedAt > maxRetryWindowMs) {
+            j.pendingTurns = j.pendingTurns.filter(id => id !== turnId);
+            if (j.activeTurnId === turnId) j.activeTurnId = null;
+            await archive.saveJournal(agentId, j);
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  };
+
+  /* ------------------------------- hooks ------------------------------- */
+
+  const onTurnBefore = async (event: PluginHookPayload<"agent.turn.before">): Promise<void> => {
+    if (disposed) return;
+    const agentId = event?.agent?.id;
+    if (typeof agentId !== "string" || agentId.length === 0) return;
+    if (event.agent.background === true || isChildSessionSignals(event.agent as any)) return;
+    const turnId = typeof event.turnId === "string" && qaTurnIdSchema.safeParse(event.turnId).success ? event.turnId : null;
+    turnBeforeMemory.set(agentId, turnId);
+    // 新回合开始：旧回合的 pending retry 定时器不再无意义等待；保留 staged 供恢复扫描核对
+    for (const [key, timer] of [...retryTimers.entries()]) {
+      if (!key.startsWith(`${agentId}\u0000`)) continue;
+      const oldTurn = key.slice(agentId.length + 1);
+      if (oldTurn === "null" || oldTurn === turnId) continue;
+      try { clearTimer(timer); } catch { /* ignore */ }
+      retryTimers.delete(key);
+      retryStates.delete(key);
+    }
+    await saveJournal(agentId, turnId, { addPendingTurn: turnId });
+  };
+
+  const onTurnAfter = async (event: PluginHookPayload<"agent.turn.after">): Promise<void> => {
+    if (disposed) return;
+    const agentId = event?.agent?.id;
+    if (typeof agentId !== "string" || agentId.length === 0) return;
+    if (event.agent.background === true || isChildSessionSignals(event.agent as any)) return;
+    const outcomeKind = outcomeKindOf(event.outcome);
+    const turnId = typeof event.turnId === "string" && qaTurnIdSchema.safeParse(event.turnId).success ? event.turnId : null;
+    if (turnId === null) {
+      const snap = await refreshAgent(agentId);
+      if (!snap) return;
+      let docs: Docs;
+      try { docs = readDocs(snap.metadata, agentId); } catch { return; }
+      const hasNull = (docs.staged?.drafts ?? []).some(d => d.turnId === null);
+      if (!hasNull) return;
+      await recoverNullDrafts(agentId);
+      return;
+    }
+    // 钩子内只做一次即时尝试（快速完成/快速失败后由后台定时器退避）
+    await runTurnJob(agentId, turnId, outcomeKind, false);
+  };
+
+  const archiveAfter = async (event: PluginHookPayload<"agent.archive.after">): Promise<void> => {
+    if (disposed) return;
+    const agentId = event?.agent?.id;
+    if (typeof agentId !== "string" || agentId.length === 0) return;
+    try {
+      clearRetryForAgent(agentId);
+      scheduleExpiry(agentId, undefined);
+      turnBeforeMemory.delete(agentId);
+      await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap) return;
+        let docs: Docs;
+        try { docs = readDocs(snap.metadata, agentId); } catch (error) { warn("问答归档时 metadata 损坏（保持原状）", error); return; }
+        const patch: Record<string, unknown> = {};
+        const at = now();
+        if (docs.qa && docs.qa.archivedAt === null) {
+          const nextQa: QaDoc = { ...docs.qa, archivedAt: at, revision: docs.qa.revision + 1, updatedAt: Math.max(at, docs.qa.updatedAt + 1) };
+          nextQa.review = deriveReview(nextQa, nextQa.updatedAt, nextQa.review.alertRevision);
+          patch[QA_TOPICS_METADATA_KEY] = qaDocSchema.parse(nextQa);
+        }
+        if (docs.staged && docs.staged.drafts.length > 0) {
+          const nextStaged: QaStagedDoc = { ...docs.staged, updatedAt: Math.max(at, docs.staged.updatedAt), drafts: [] };
+          patch[QA_STAGED_METADATA_KEY] = qaStagedDocSchema.parse(nextStaged);
+        }
+        if (Object.keys(patch).length > 0) await t.write(patch);
+      });
+    } catch (error) { warn("问答归档处置失败（非致命）", error); }
+  };
+
+  const clearRetryForAgent = (agentId: string): void => {
+    for (const [key, timer] of [...retryTimers.entries()]) {
+      if (!key.startsWith(`${agentId}\u0000`)) continue;
+      try { clearTimer(timer); } catch { /* ignore */ }
+      retryTimers.delete(key);
+      retryStates.delete(key);
+    }
+  };
+
+  /* ------------------------------- RPC: control ------------------------------- */
+
+  const getTopic = async (agentId: string, topicId: string, cursorRaw: string | undefined, context: PluginHandlerContext): Promise<QaControlOutput> => {
+    const snap = await refreshAgent(agentId);
+    if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在或无法核验" };
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+    const qa = docs.qa;
+    if (!qa || !Object.hasOwn(qa.topics, topicId)) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+    const topic = qa.topics[topicId]!;
+    let archivedTopic: ArchivedTopic | null = null;
+    try { archivedTopic = await archive.loadTopic(agentId, topicId); } catch { archivedTopic = null; }
+    const initialRoundCount = archivedTopic?.rounds.length ?? 0;
+    const orderedTurnIds: string[] = [];
+    for (const id of [...(archivedTopic?.allTurnIds ?? []), ...topic.turnIds]) {
+      if (!orderedTurnIds.includes(id)) orderedTurnIds.push(id);
+    }
+    let backfilled = 0;
+    let unavailable = 0;
+    const effectiveRounds: ArchivedRound[] = [...(archivedTopic?.rounds ?? [])];
+    for (const turnId of orderedTurnIds) {
+      if (effectiveRounds.some(r => r.turnId === turnId)) continue;
+      const read = await readTurnEntries(agentId, turnId);
+      if (read.status !== "found") { unavailable += 1; continue; }
+      const turn = extractTurnContext(read.entries, turnId);
+      const round: ArchivedRound = { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser };
+      const idx = effectiveRounds.findIndex(r => r.turnId === turnId);
+      if (idx >= 0) effectiveRounds[idx] = round; else effectiveRounds.push(round);
+      backfilled += 1;
+      // 归档写穿失败不阻塞本次响应：内存里的刚回源原文仍可用于展示/取图。
+      try { await archive.appendRound(agentId, topicId, round, topic.updatedAt); } catch (error) { warn("问答原文回源归档失败（非致命）", error); }
+    }
+    if (effectiveRounds.length === 0) {
+      return {
+        ok: true, action: "get_topic", topicMeta: metaOf(topic), rounds: [], nextCursor: null,
+        source: "timeline", contextComplete: false,
+      };
+    }
+    const effectiveTopic: ArchivedTopic = {
+      version: 1, agentId, topicId, allTurnIds: orderedTurnIds, rounds: effectiveRounds, updatedAt: topic.updatedAt,
+    };
+    const cards = docs.choices?.cards;
+    const rendered = renderArchivedTopic(effectiveTopic, cards);
+    const start = cursorRaw !== undefined ? Number(cursorRaw) : 0;
+    if (!Number.isInteger(start) || start < 0 || start > rendered.rounds.length) {
+      return { ok: false, code: "INVALID_ARGUMENT", error: "分页游标无效" };
+    }
+    const page: QaRenderedRound[] = [];
+    let bytes = 0;
+    let index = start;
+    while (index < rendered.rounds.length) {
+      const round = rendered.rounds[index]!;
+      const size = JSON.stringify(round).length;
+      if (page.length > 0 && bytes + size > pageBudgetBytes) break;
+      page.push(round);
+      bytes += size;
+      index += 1;
+    }
+    const nextCursor = index < rendered.rounds.length ? String(index) : null;
+    const contextComplete = unavailable === 0 && rendered.rounds.length >= orderedTurnIds.length;
+    const source = backfilled > 0 ? (initialRoundCount > 0 ? "mixed" as const : "timeline" as const) : "archive" as const;
+    void context;
+    return { ok: true, action: "get_topic", topicMeta: metaOf(topic), rounds: page, nextCursor, source, contextComplete };
+  };
+
+  const refreshTopic = async (agentId: string, topicId: string): Promise<QaControlOutput> => {
+    const snap = await refreshAgent(agentId);
+    if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+    const topic = docs.qa?.topics[topicId];
+    if (!topic) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+    let archivedTopic: ArchivedTopic | null = null;
+    try { archivedTopic = await archive.loadTopic(agentId, topicId); } catch { /* ignore */ }
+    const ids = new Set<string>([...(archivedTopic?.allTurnIds ?? []), ...topic.turnIds]);
+    let refreshed = 0;
+    let missing = 0;
+    for (const turnId of ids) {
+      const read = await readTurnEntries(agentId, turnId);
+      if (read.status !== "found") { missing += 1; continue; }
+      const turn = extractTurnContext(read.entries, turnId);
+      try {
+        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt);
+        refreshed += 1;
+      } catch { missing += 1; }
+    }
+    return { ok: true, action: "refresh_topic", refreshed, contextComplete: missing === 0 };
+  };
+
+  const markRead = async (agentId: string, topicId: string, expectedRevision: number): Promise<QaControlOutput> => {
+    const result = await tx.run(agentId, async t => {
+      const snap = await refreshAgent(agentId);
+      if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
+      const { qa: stored } = readDocs(snap.metadata, agentId);
+      if (!stored || !Object.hasOwn(stored.topics, topicId)) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+      if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+      const storedTopic = stored.topics[topicId]!;
+      if (expectedRevision !== storedTopic.revision) {
+        return { kind: "stale" as const, currentMeta: metaOf(storedTopic) };
+      }
+      const at = now();
+      const normalized = normalizeForNow(stored, at);
+      const work = normalized.doc;
+      let target = work.topics[topicId]!;
+      if (target.awaiting !== null && target.awaiting.expiresAt > at) {
+        throw new QaCodeError("PENDING_CHOICE", "该事项仍待选择，请先提交选择或暂不处理", metaOf(target));
+      }
+      if (!target.unreadAssistant) {
+        if (normalized.changed) {
+          await t.write({ [QA_TOPICS_METADATA_KEY]: work });
+          return { kind: "ok" as const, doc: work, topicRevision: target.revision };
+        }
+        return { kind: "ok" as const, doc: work, topicRevision: target.revision };
+      }
+      target = { ...target, unreadAssistant: false, settledAt: at, revision: target.revision + 1 };
+      const updated = Math.max(at, work.updatedAt + 1, target.updatedAt + 1);
+      target.updatedAt = updated;
+      const topics = { ...work.topics, [topicId]: target };
+      let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+      next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+      next = evictProcessed(next, at);
+      next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+      assertQaDocSize(next);
+      const validated = qaDocSchema.parse(next);
+      await t.write({ [QA_TOPICS_METADATA_KEY]: validated });
+      return { kind: "ok" as const, doc: validated, topicRevision: validated.topics[topicId]!.revision };
+    });
+    if (result.kind === "stale") return { ok: false, code: "STALE_REVISION", error: "事项已被更新，请刷新后重试", currentMeta: result.currentMeta };
+    scheduleExpiry(agentId, result.doc);
+    const at = now();
+    const effective = effectiveReviewOfDoc(result.doc, at);
+    const nextTopicId = pickNextActionable(result.doc, at);
+    return {
+      ok: true, action: "mark_read", topicRevision: result.topicRevision, remainingActionable: effective.actionableCount,
+      ...(nextTopicId !== null ? { nextTopicId } : {}),
+    };
+  };
+
+  const submitChoice = async (agentId: string, input: Extract<QaControlInput, { action: "submit_choice" }>): Promise<QaControlOutput> => {
+    const submitFn = options.submitChoiceCard;
+    if (!submitFn) return { ok: false, code: "UNAVAILABLE", error: "确认卡片服务尚未就绪" };
+    // 预检（早失败友好错误；真正 CAS 在阶段一原子钩子内再次校验）
+    const pre = await refreshAgent(agentId);
+    if (!pre) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
+    let preDocs: Docs;
+    try { preDocs = readDocs(pre.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+    const preTopic = preDocs.qa?.topics[input.topicId];
+    if (!preDocs.qa || !preTopic) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+    if (preDocs.qa.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话问答已归档" };
+    if (input.expectedRevision !== undefined && input.expectedRevision !== preTopic.revision) {
+      return { ok: false, code: "STALE_REVISION", error: "事项已被更新，请刷新后重试", currentMeta: metaOf(preTopic) };
+    }
+    if (!(preTopic.awaiting?.cardIds.includes(input.cardId) ?? false)) {
+      // 可能刚发送失败被 reconcile 回加前到达：尝试一次 reconcile 后重读
+      await reconcileChoices(agentId);
+      const again = await refreshAgent(agentId);
+      let againDocs: Docs | null = null;
+      try { againDocs = again ? readDocs(again.metadata, agentId) : null; } catch { againDocs = null; }
+      const againTopic = againDocs?.qa?.topics[input.topicId];
+      if (!againTopic || !(againTopic.awaiting?.cardIds.includes(input.cardId) ?? false)) {
+        // 已提交过的同卡重复提交：交由 ChoiceService 首写获胜幂等返回已送达视图，不重复发送
+        const existingCard = againDocs?.choices?.cards[input.cardId];
+        const boundToTopic = (againTopic ?? preTopic).cardBindings.some(b => b.cardId === input.cardId);
+        if (!(existingCard && existingCard.submission !== null && boundToTopic)) {
+          return { ok: false, code: "NOT_FOUND", error: "待选卡片不存在或不属于该事项" };
+        }
+      }
+    }
+    const expectedRevision = input.expectedRevision;
+    let committedTopicRevision: number | undefined;
+    let resolveStage!: (value: ChoiceCardView) => void;
+    const stageSignal = new Promise<ChoiceCardView>(resolve => { resolveStage = resolve; });
+    let stageSignalled = false;
+    const hooks: ChoiceSubmitStageHooks = {
+      augmentStageOne: async (recordedDoc, card, submission, _choiceNow) => {
+        const at = now();
+        const fresh = await refreshAgent(agentId);
+        if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
+        const { qa } = readDocs(fresh.metadata, agentId);
+        if (!qa || !Object.hasOwn(qa.topics, input.topicId)) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+        if (qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+        const storedTopic = qa.topics[input.topicId]!;
+        if (expectedRevision !== undefined && expectedRevision !== storedTopic.revision) {
+          throw new QaCodeError("STALE_REVISION", "事项已被更新，请刷新后重试", metaOf(storedTopic));
+        }
+        const normalized = normalizeForNow(qa, at);
+        const work = normalized.doc;
+        let topic = work.topics[input.topicId]!;
+        const bound = (topic.awaiting?.cardIds.includes(input.cardId) ?? false) || topic.cardBindings.some(b => b.cardId === input.cardId);
+        if (!bound) throw new QaCodeError("NOT_FOUND", "待选卡片不属于该事项");
+        const remaining = (topic.awaiting?.cardIds ?? []).filter(id => id !== input.cardId).filter(id => {
+          const c = recordedDoc.cards[id];
+          if (!c) return false;
+          const state = deriveChoiceCardView(c, at, recordedDoc.archivedAt !== null).state;
+          return (state === "awaiting" || state === "send_failed") && c.expiresAt > at;
+        });
+        let expiresAt = 0;
+        for (const id of remaining) {
+          const c = recordedDoc.cards[id];
+          if (c && c.expiresAt > expiresAt) expiresAt = c.expiresAt;
+        }
+        const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
+        topic = {
+          ...topic,
+          awaiting: remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null,
+          unreadAssistant: false,
+          settledAt: remaining.length > 0 ? null : at,
+          revision: topic.revision + 1,
+          updatedAt: updated,
+        };
+        const topics = { ...work.topics, [input.topicId]: topic };
+        let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+        next = evictProcessed(next, at);
+        next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+        assertQaDocSize(next);
+        const validated = qaDocSchema.parse(next);
+        committedTopicRevision = validated.topics[input.topicId]!.revision;
+        return { [QA_TOPICS_METADATA_KEY]: validated };
+      },
+      onStageOne: (pendingView) => {
+        if (!stageSignalled) { stageSignalled = true; resolveStage(pendingView); }
+      },
+    };
+    let submitPromise: Promise<ChoiceCardView>;
+    try {
+      submitPromise = submitFn(agentId, input.cardId, input.actionId, input.selectedIds, input.note, hooks);
+    } catch (error) {
+      return mapSubmitError(error, agentId, input.topicId);
+    }
+    void submitPromise.catch(() => {});
+    const winner = await Promise.race([
+      submitPromise.then(view => ({ kind: "done" as const, view }), error => ({ kind: "error" as const, error })),
+      stageSignal.then(view => ({ kind: "accepted" as const, view })),
+    ]);
+    if (winner.kind === "error") {
+      return mapSubmitError(winner.error, agentId, input.topicId);
+    }
+    const fresh = await refreshAgent(agentId);
+    let doc: QaDoc | null = null;
+    if (fresh) { try { doc = readDocs(fresh.metadata, agentId).qa; } catch { doc = null; } }
+    const at = now();
+    const topicRevision = committedTopicRevision ?? doc?.topics[input.topicId]?.revision ?? preTopic.revision + 1;
+    if (doc) scheduleExpiry(agentId, doc);
+    const effective = doc ? effectiveReviewOfDoc(doc, at) : { actionableCount: 0 } as EffectiveReview;
+    const nextTopicId = doc ? pickNextActionable(doc, at) : null;
+    return {
+      ok: true, action: "submit_choice", topicRevision, remainingActionable: effective.actionableCount,
+      ...(nextTopicId !== null ? { nextTopicId } : {}), delivery: "pending",
+    };
+  };
+
+  const mapSubmitError = (error: unknown, agentId: string, topicId: string): QaControlOutput => {
+    if (error instanceof QaCodeError) {
+      return { ok: false, code: error.code, error: sanitizeText(error.message), ...(error.currentMeta ? { currentMeta: error.currentMeta } : {}) };
+    }
+    const rec = error && typeof error === "object" ? error as Record<string, unknown> : null;
+    const code = rec?.code;
+    if (code === "STALE_REVISION" || String((error as Error)?.message ?? "").includes("STALE_REVISION")) {
+      return { ok: false, code: "STALE_REVISION", error: "事项已被更新，请刷新后重试" };
+    }
+    void agentId; void topicId;
+    return { ok: false, code: "INVALID_ARGUMENT", error: sanitizeText(error) };
+  };
+
+  const followUp = async (agentId: string, input: Extract<QaControlInput, { action: "follow_up" }>): Promise<QaControlOutput> => {
+    const rawText = input.text;
+    if (typeof rawText !== "string" || rawText.trim().length === 0) return { ok: false, code: "INVALID_INPUT", error: "追问内容不能为空" };
+    if (Array.from(rawText).length > 8000) return { ok: false, code: "INVALID_INPUT", error: "追问内容过长（最多 8000 字）" };
+    const paseo = paseoRef;
+    if (!paseo || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+    // 幂等：同 clientRequestId 已成功受理则直接返回同一 messageId，不重复发送
+    let messageId = qaFollowupMessageId(input.topicId, safeUuidSuffix(input.clientRequestId ?? randomUUID()));
+    if (input.clientRequestId) {
+      try {
+        const existing = await archive.findOutboundByClientRequestId(agentId, input.topicId, input.clientRequestId);
+        if (existing) {
+          messageId = existing.messageId;
+          if (existing.status === "sent") {
+            const snap = await refreshAgent(agentId);
+            let doc: QaDoc | null = null;
+            if (snap) { try { doc = readDocs(snap.metadata, agentId).qa; } catch { doc = null; } }
+            const at = now();
+            const topic = doc?.topics[input.topicId];
+            return {
+              ok: true, action: "follow_up", messageId: existing.messageId, topicRevision: topic?.revision ?? (at > 0 ? 1 : 1),
+              remainingActionable: doc ? effectiveReviewOfDoc(doc, at).actionableCount : 0,
+              ...(doc && pickNextActionable(doc, at) ? { nextTopicId: pickNextActionable(doc, at)! } : {}),
+            };
+          }
+          if (existing.status === "unknown" || existing.status === "pending") {
+            return { ok: false, code: "SEND_UNKNOWN", error: "上一条追问送达状态尚未确认，不会重复发送" };
+          }
+          // failed：允许同 messageId 幂等重试
+        }
+      } catch { /* journal unavailable → proceed */ }
+    }
+    let compensation: Compensation | undefined;
+    let followReceipt: { topicRevision: number; doc: QaDoc } | undefined;
+    try {
+      followReceipt = await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
+        const docs = readDocs(snap.metadata, agentId);
+        const stored = docs.qa;
+        if (!stored || !Object.hasOwn(stored.topics, input.topicId)) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+        if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+        const at = now();
+        const normalized = normalizeForNow(stored, at);
+        const work = normalized.doc;
+        const prevTopic = work.topics[input.topicId]!;
+        const prevStoredTopic = stored.topics[input.topicId]!;
+        let nextChoices: ChoicesDoc | null = docs.choices ? { ...docs.choices, cards: { ...docs.choices.cards }, updatedAt: Math.max(at, docs.choices.updatedAt) } : null;
+        let choicesChanged = false;
+        const resolvedCardIds: string[] = [];
+        if (prevStoredTopic.awaiting) {
+          for (const cardId of prevStoredTopic.awaiting.cardIds) {
+            const c = nextChoices?.cards[cardId];
+            if (c && !c.submission && c.resolved == null) {
+              nextChoices!.cards[cardId] = { ...c, resolved: { at, reason: "answered_in_chat" } };
+              resolvedCardIds.push(cardId);
+              choicesChanged = true;
+            }
+          }
+        }
+        const updated = Math.max(at, work.updatedAt + 1, prevTopic.updatedAt + 1);
+        const nextTopic: QaTopic = {
+          ...prevTopic, awaiting: null, unreadAssistant: false, settledAt: at,
+          revision: prevTopic.revision + 1, updatedAt: updated,
+        };
+        const topics = { ...work.topics, [input.topicId]: nextTopic };
+        let nextQa: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
+        nextQa = evictProcessed(nextQa, at);
+        nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
+        assertQaDocSize(nextQa);
+        const validated = qaDocSchema.parse(nextQa);
+        const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: validated };
+        if (choicesChanged && nextChoices) patch[CHOICES_METADATA_KEY] = choicesDocSchema.parse(nextChoices);
+        await t.write(patch);
+        compensation = {
+          previousAwaiting: prevStoredTopic.awaiting ? { cardIds: [...prevStoredTopic.awaiting.cardIds], expiresAt: prevStoredTopic.awaiting.expiresAt } : null,
+          previousUnread: prevStoredTopic.unreadAssistant,
+          previousSettledAt: prevStoredTopic.settledAt,
+          resolvedAt: at,
+          resolvedCardIds,
+          topicRevision: validated.topics[input.topicId]!.revision,
+          hadAwaiting: prevStoredTopic.awaiting !== null,
+        };
+        return { topicRevision: validated.topics[input.topicId]!.revision, doc: validated };
+      });
+    } catch (error) {
+      if (error instanceof QaCodeError) return { ok: false, code: error.code, error: sanitizeText(error.message), ...(error.currentMeta ? { currentMeta: error.currentMeta } : {}) };
+      return { ok: false, code: "INTERNAL", error: sanitizeText(error) };
+    }
+    try {
+      await archive.recordOutbound(agentId, {
+        messageId, topicId: input.topicId, ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+        textHash: sha256Hex(rawText), status: "pending", createdAt: now(),
+      });
+    } catch (error) { warn("追问路由 journal 写入失败（非致命）", error); }
+    let sendError: unknown = undefined;
+    try {
+      await paseo.agents.ref(agentId).send(rawText, { messageId, activeTurnBehavior: "queue" });
+    } catch (error) {
+      sendError = error;
+    }
+    if (sendError !== undefined) {
+      let treatAsDelivered = false;
+      let unknown = false;
+      if (isUncertainHostSendError(sendError)) {
+        const probe = await probeChoiceTimelineDelivery(paseo, agentId, messageId).catch(() => ({ status: "unknown" as const, error: sendError }));
+        if (probe.status === "delivered" || probe.status === "queued") treatAsDelivered = true;
+        else if (probe.status === "unknown") unknown = true;
+      }
+      if (!treatAsDelivered) {
+        if (unknown) {
+          try { await archive.updateOutbound(agentId, messageId, { status: "unknown" }); } catch { /* ignore */ }
+          return { ok: false, code: "SEND_UNKNOWN", error: "追问送达状态未确认，请稍后核对，不会重复发送" };
+        }
+        // 确定未受理：补偿恢复“已处理”前状态（尽量保留原 awaiting/unread）
+        try {
+          await compensateFollowUp(agentId, input.topicId, messageId, rawText, compensation!);
+          await archive.updateOutbound(agentId, messageId, { status: "failed" });
+        } catch (compError) {
+          warn("追问失败补偿写回异常（非致命）", compError);
+        }
+        warn("追问发送失败（已补偿恢复待处理状态）", sendError);
+        return { ok: false, code: "SEND_FAILED", error: sanitizeText(sendError) };
+      }
+    }
+    try { await archive.updateOutbound(agentId, messageId, { status: "sent" }); } catch { /* ignore */ }
+    const at = now();
+    const effective = effectiveReviewOfDoc(followReceipt!.doc, at);
+    const nextTopicId = pickNextActionable(followReceipt!.doc, at);
+    if (!disposed) scheduleExpiry(agentId, followReceipt!.doc);
+    return {
+      ok: true, action: "follow_up", messageId, topicRevision: followReceipt!.topicRevision,
+      remainingActionable: effective.actionableCount, ...(nextTopicId !== null ? { nextTopicId } : {}),
+    };
+  };
+
+  const compensateFollowUp = async (agentId: string, topicId: string, messageId: string, rawText: string, comp: Compensation): Promise<void> => {
+    await tx.run(agentId, async t => {
+      const snap = await refreshAgent(agentId);
+      if (!snap) return;
+      const docs = readDocs(snap.metadata, agentId);
+      if (!docs.qa || !Object.hasOwn(docs.qa.topics, topicId) || docs.qa.archivedAt !== null) return;
+      const at = now();
+      const work = docs.qa;
+      const current = work.topics[topicId]!;
+      // 若期间已有新回合提交/推进，则不再用旧快照覆盖新状态
+      if (current.revision !== comp.topicRevision) return;
+      let nextChoices: ChoicesDoc | null = docs.choices ? { ...docs.choices, cards: { ...docs.choices.cards }, updatedAt: Math.max(at, docs.choices.updatedAt) } : null;
+      let choicesChanged = false;
+      const restoredCards: string[] = [];
+      if (comp.previousAwaiting) {
+        for (const cardId of comp.previousAwaiting.cardIds) {
+          const c = nextChoices?.cards[cardId];
+          if (!c) continue;
+          if (c.submission || c.resolved == null) continue;
+          if (c.resolved.reason === "answered_in_chat" && c.resolved.at === comp.resolvedAt) {
+            nextChoices!.cards[cardId] = { ...c, resolved: null };
+            restoredCards.push(cardId);
+            choicesChanged = true;
+          } else {
+            restoredCards.push(cardId);
+          }
+        }
+      }
+      const expiresAt = comp.previousAwaiting?.expiresAt ?? 0;
+      const awaiting = comp.previousAwaiting && restoredCards.length > 0 && expiresAt > at
+        ? { cardIds: restoredCards, expiresAt }
+        : null;
+      const unreadAssistant = comp.previousUnread;
+      const settledAt = awaiting !== null || unreadAssistant ? null : (comp.previousSettledAt ?? at);
+      const updated = Math.max(at, work.updatedAt + 1, current.updatedAt + 1);
+      const nextTopic: QaTopic = { ...current, awaiting, unreadAssistant, settledAt, revision: current.revision + 1, updatedAt: updated };
+      const topics = { ...work.topics, [topicId]: nextTopic };
+      let nextQa: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+      nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
+      assertQaDocSize(nextQa);
+      const validated = qaDocSchema.parse(nextQa);
+      const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: validated };
+      if (choicesChanged && nextChoices) patch[CHOICES_METADATA_KEY] = choicesDocSchema.parse(nextChoices);
+      await t.write(patch);
+      scheduleExpiry(agentId, validated);
+      void messageId; void rawText;
+    });
+  };
+
+  const control = async (rawInput: QaControlInput, context: PluginHandlerContext): Promise<QaControlOutput> => {
+    if (disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件已停止" };
+    const parsed = qaControlInputSchema.safeParse(rawInput);
+    if (!parsed.success) return { ok: false, code: "INVALID_INPUT", error: sanitizeText(parsed.error.issues.map(i => `${i.path.join(".") || "input"}: ${i.message}`).join("；")) };
+    const input = parsed.data;
+    if (input.action === "follow_up" && (input.text.trim().length === 0 || Array.from(input.text).length > 8000)) {
+      return { ok: false, code: "INVALID_INPUT", error: "追问内容为空或超过 8000 字" };
+    }
+    const target = await guardQaControlTarget(context.paseo, input.agentId);
+    if (!target.ok) {
+      const code: QaErrorCode = /归档/.test(target.error) ? "ARCHIVED" : "NOT_FOUND";
+      return { ok: false, code, error: target.error };
+    }
+    try {
+      if (input.action === "get_topic") return await getTopic(input.agentId, input.topicId, input.cursor, context);
+      if (input.action === "refresh_topic") return await refreshTopic(input.agentId, input.topicId);
+      if (input.action === "mark_read") return await markRead(input.agentId, input.topicId, input.expectedRevision);
+      if (input.action === "submit_choice") return await submitChoice(input.agentId, input);
+      return await followUp(input.agentId, input);
+    } catch (error) {
+      if (error instanceof QaCodeError) {
+        return { ok: false, code: error.code, error: sanitizeText(error.message), ...(error.currentMeta ? { currentMeta: error.currentMeta } : {}) };
+      }
+      return { ok: false, code: "INTERNAL", error: sanitizeText(error) };
+    }
+  };
+
+  /* ------------------------------- RPC: image read ------------------------------- */
+
+  const imageRead = async (rawInput: QaImageReadInput, context: PluginHandlerContext): Promise<QaImageReadOutput> => {
+    if (disposed) return { ok: false, code: "NOT_FOUND" };
+    const parsed = qaImageReadInputSchema.safeParse(rawInput);
+    if (!parsed.success) return { ok: false, code: "NOT_FOUND" };
+    const input = parsed.data;
+    const target = await guardQaControlTarget(context.paseo, input.agentId);
+    if (!target.ok) return { ok: false, code: "NOT_FOUND" };
+    const snap = await refreshAgent(input.agentId);
+    if (!snap) return { ok: false, code: "NOT_FOUND" };
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, input.agentId); } catch { return { ok: false, code: "NOT_FOUND" }; }
+    if (!docs.qa || !Object.hasOwn(docs.qa.topics, input.topicId)) return { ok: false, code: "NOT_FOUND" };
+    let archivedTopic: ArchivedTopic | null = null;
+    try { archivedTopic = await archive.loadTopic(input.agentId, input.topicId); } catch { archivedTopic = null; }
+    if (!archivedTopic && docs.qa.topics[input.topicId]) {
+      // 归档缺失时只读回源该主题的 turnIds（不写盘亦可）
+      const topic = docs.qa.topics[input.topicId]!;
+      const rounds: ArchivedRound[] = [];
+      for (const turnId of topic.turnIds) {
+        const read = await readTurnEntries(input.agentId, turnId);
+        if (read.status !== "found") continue;
+        const turn = extractTurnContext(read.entries, turnId);
+        rounds.push({ turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser });
+      }
+      archivedTopic = { version: 1, agentId: input.agentId, topicId: input.topicId, allTurnIds: [...topic.turnIds], rounds, updatedAt: topic.updatedAt };
+    }
+    if (!archivedTopic) return { ok: false, code: "NOT_FOUND" };
+    const rendered = renderArchivedTopic(archivedTopic, docs.choices?.cards);
+    const source = rendered.imageSources.find(s => s.turnId === input.turnId && s.blockIndex === input.block && s.turnId === input.turnId);
+    if (!source) return { ok: false, code: "NOT_FOUND" };
+    // 校验 block 确实是 image 块（防伪造位置指向文本）
+    const round = rendered.rounds.find(r => r.turnId === input.turnId);
+    const block = round?.blocks[input.block];
+    if (!round || !block || block.kind !== "image") return { ok: false, code: "NOT_FOUND" };
+    if (source.source.kind === "attachment") {
+      return await readSafeRasterImage({ path: source.source.path, trustedAttachment: true });
+    }
+    const decoded = decodeLocalImageDestination(source.source.dest);
+    if (!decoded.ok) return { ok: false, code: "NOT_ALLOWED" };
+    const cwd = typeof snap.agent.cwd === "string" && snap.agent.cwd.length > 0 ? snap.agent.cwd : undefined;
+    if (!cwd) return { ok: false, code: "NOT_ALLOWED" };
+    return await readSafeRasterImage({ path: decoded.path, root: cwd });
+  };
+
+  /* ------------------------------- wiring / dispose ------------------------------- */
+
+  const bind = async (paseo: PaseoApi): Promise<void> => {
+    paseoRef = paseo;
+    try { tx.bind(paseo.agents as any); } catch { /* 已绑定幂等 */ }
+  };
+
+  const startRecovery = (paseo: PaseoApi): void => {
+    if (disposed) return;
+    paseoRef = paseo;
+    void recoverAll().catch(error => warn("问答启动恢复扫描失败（非致命）", error));
+  };
+
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    for (const timer of retryTimers.values()) { try { clearTimer(timer); } catch { /* ignore */ } }
+    retryTimers.clear();
+    retryStates.clear();
+    for (const timer of expiryTimers.values()) { try { clearTimer(timer); } catch { /* ignore */ } }
+    expiryTimers.clear();
+    if (recoveryTimer !== null) { try { clearTimer(recoveryTimer); } catch { /* ignore */ } recoveryTimer = null; }
+    const inflight = [...jobs.values()];
+    await Promise.allSettled(inflight);
+    jobs.clear();
+    turnBeforeMemory.clear();
+    if (ephemeralArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
+  };
+
+  return { bind, stageChoice, resolveStaged, reconcileChoices, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries } };
+}
+
+export function createQaV3Server(server: PluginServerContext, options: QaV3Options) {
+  const handlers = createQaV3Handlers(options);
+  const unhooks = [server.addHook("agent.turn.before", handlers.onTurnBefore as any)];
+  const offAfter = server.addHook("agent.turn.after", handlers.onTurnAfter as any);
+  const offArchive = server.addHook("agent.archive.after", handlers.archiveAfter as any);
+  server.handle(qaControlRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.control(input as any, context); });
+  server.handle(qaImageReadRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.imageRead(input as any, context); });
+  return async () => {
+    for (const unhook of unhooks) unhook();
+    offAfter(); offArchive();
+    await handlers.dispose();
+  };
+}

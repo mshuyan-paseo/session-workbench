@@ -737,7 +737,10 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
   try {
     assert.ok(handlerNames.includes(QA_RPC), `统一入口必须注册 ${QA_RPC}: ${handlerNames.join(",")}`);
     assert.ok(handlerNames.includes(CHOICES_RPC_NAME));
-    assert.equal(handlerNames.length, 10, `新增 QA 控制 RPC 后共 10 个 RPC/订阅: ${handlerNames.join(",")}`);
+    // R145：新增 session-workbench.qa.control + session-workbench.qa.image.read；旧 qa-answers 控制 RPC 保留兼容。
+    assert.ok(handlerNames.includes("session-workbench.qa.control"), `统一入口必须注册问答 v3 控制 RPC: ${handlerNames.join(",")}`);
+    assert.ok(handlerNames.includes("session-workbench.qa.image.read"), `统一入口必须注册安全图片读取 RPC: ${handlerNames.join(",")}`);
+    assert.equal(handlerNames.length, 12, `R145 新增 2 个 v3 RPC 后共 12 个 RPC/订阅: ${handlerNames.join(",")}`);
     assert.equal(settings.length, 1, "R125：经官方 registerSettings 注册一个宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
     assert.deepEqual(settings[0].schema.parse({}), { askWithoutCardGuard: true }, "提问未发卡守卫默认开启");
@@ -750,15 +753,15 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     }, { paseo });
     const tools = (out?.tools ?? []) as Array<{ name: string }>;
     const names = tools.map(t => t.name);
-    assert.ok(names.includes(QA_TOOL), `root open 必须附着 ${QA_TOOL}: ${names.join(",")}`);
+    assert.equal(names.includes(QA_TOOL), false, `R145：${QA_TOOL} 工具彻底退役，绝不附着: ${names.join(",")}`);
     assert.ok(names.includes(CHOICES_TOOL), "原 request_user_choices 仍附着");
     assert.ok(names.includes(RESOLVE_CHOICES_TOOL), "原 resolve_user_choices 仍附着");
     assert.ok(names.includes("requirement_upsert"));
     const prompts = (out?.appendSystemPrompt ?? []) as string[];
     assert.equal(prompts.filter(p => p.includes("【确认卡片工具规范】")).length, 1, "原确认卡片规范仍恰好一次");
     assert.ok(prompts.some(p => p.includes("【确认卡片工具规范】") && p.includes("问答")), "原规范注明统一进入问答胶囊");
-    assert.equal(prompts.filter(p => p.includes("【问答面板工具规范】")).length, 1, "QA 规范恰好一次");
-    assert.ok(prompts.some(p => p.includes("【问答面板工具规范】") && p.includes(QA_TOOL)));
+    assert.equal(prompts.filter(p => p.includes("【问答面板工具规范】")).length, 0, "R145：旧 QA 发布规范与提示词注入彻底退役");
+    assert.equal(prompts.some(p => p.includes(QA_TOOL)), false, "系统提示词不再提及 publish_qa_answer");
   } finally {
     await cleanup();
   }

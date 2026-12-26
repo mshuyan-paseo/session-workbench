@@ -1,0 +1,2171 @@
+{
+  "schemaVersion": 1,
+  "canonicalSource": "session-workbench/shared/qa-contract.ts",
+  "qaMetadataKey": "session-workbench-qa",
+  "effectiveReviewOrder": [
+    "actionable",
+    "pendingCount",
+    "unreadCount",
+    "actionableCount",
+    "earliestExpiresAt",
+    "alertRevision"
+  ],
+  "limits": {
+    "maxTopics": 40,
+    "maxActiveTopics": 30,
+    "maxProcessedTopics": 10,
+    "maxTitleCodePoints": 48,
+    "maxTurnIdLength": 128,
+    "maxMetaTurnRefsPerTopic": 8,
+    "maxReviewItems": 40,
+    "maxAwaitingCardsPerTopic": 4,
+    "maxCardBindingsPerTopic": 64,
+    "maxStagedDrafts": 8,
+    "maxMetadataBytes": 65536,
+    "maxStagingBytes": 65536,
+    "maxTopicSeq": 999999999
+  },
+  "vectors": [
+    {
+      "id": "empty-doc",
+      "description": "合法权威文档但 review.items=[]：actionable=false，全零；消费者必须忽略旧 choices/answers 残留",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 0,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {},
+        "review": {
+          "alertRevision": 3,
+          "pendingCount": 0,
+          "unreadCount": 0,
+          "actionableCount": 0,
+          "earliestExpiresAt": null,
+          "items": []
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": false,
+            "pendingCount": 0,
+            "unreadCount": 0,
+            "actionableCount": 0,
+            "earliestExpiresAt": null,
+            "alertRevision": 3
+          }
+        }
+      ]
+    },
+    {
+      "id": "orange-1",
+      "description": "单条橙待选（pending+unread）：now<expiresAt 只计 pending，unread 不重复计",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        },
+        {
+          "now": 1800000059999,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        },
+        {
+          "now": 1800000060000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 1
+          }
+        },
+        {
+          "now": 1800000060001,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "blue-1",
+      "description": "单条蓝未读、无 awaiting：actionable=true，pending=0 unread=1，无到期定时器",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 2,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-2": {
+            "topicId": "qa-2",
+            "seq": 2,
+            "title": "问答主题 2",
+            "createdAt": 1799999980002,
+            "updatedAt": 1799999999002,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": null,
+            "turnCount": 1,
+            "turnIds": [
+              "turn-2"
+            ],
+            "lastAssistantTurnId": "turn-2",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 7,
+          "pendingCount": 0,
+          "unreadCount": 1,
+          "actionableCount": 1,
+          "earliestExpiresAt": null,
+          "items": [
+            {
+              "topicId": "qa-2",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": null
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 7
+          }
+        },
+        {
+          "now": 1800999999999,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 7
+          }
+        }
+      ]
+    },
+    {
+      "id": "mixed-orange-blue",
+      "description": "橙+蓝多主题：pending 两条取最早到期，蓝一条；已处理历史不参与",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 4,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000300000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          },
+          "qa-2": {
+            "topicId": "qa-2",
+            "seq": 2,
+            "title": "问答主题 2",
+            "createdAt": 1799999980002,
+            "updatedAt": 1799999999002,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": false,
+            "awaiting": {
+              "cardIds": [
+                "c-2"
+              ],
+              "expiresAt": 1800000120000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-2"
+            ],
+            "lastAssistantTurnId": "turn-2",
+            "cardBindings": []
+          },
+          "qa-3": {
+            "topicId": "qa-3",
+            "seq": 3,
+            "title": "问答主题 3",
+            "createdAt": 1799999980003,
+            "updatedAt": 1799999999003,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": null,
+            "turnCount": 1,
+            "turnIds": [
+              "turn-3"
+            ],
+            "lastAssistantTurnId": "turn-3",
+            "cardBindings": []
+          },
+          "qa-4": {
+            "topicId": "qa-4",
+            "seq": 4,
+            "title": "问答主题 4",
+            "createdAt": 1799999980004,
+            "updatedAt": 1799999999004,
+            "settledAt": 1799999999500,
+            "revision": 1,
+            "unreadAssistant": false,
+            "awaiting": null,
+            "turnCount": 1,
+            "turnIds": [
+              "turn-4"
+            ],
+            "lastAssistantTurnId": "turn-4",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 4,
+          "pendingCount": 2,
+          "unreadCount": 1,
+          "actionableCount": 3,
+          "earliestExpiresAt": 1800000120000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000300000
+            },
+            {
+              "topicId": "qa-2",
+              "unreadAssistant": false,
+              "awaitingExpiresAt": 1800000120000
+            },
+            {
+              "topicId": "qa-3",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": null
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 2,
+            "unreadCount": 1,
+            "actionableCount": 3,
+            "earliestExpiresAt": 1800000120000,
+            "alertRevision": 4
+          }
+        },
+        {
+          "now": 1800000119999,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 2,
+            "unreadCount": 1,
+            "actionableCount": 3,
+            "earliestExpiresAt": 1800000120000,
+            "alertRevision": 4
+          }
+        },
+        {
+          "now": 1800000120000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 1,
+            "actionableCount": 2,
+            "earliestExpiresAt": 1800000300000,
+            "alertRevision": 4
+          }
+        },
+        {
+          "now": 1800000300000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 2,
+            "actionableCount": 2,
+            "earliestExpiresAt": null,
+            "alertRevision": 4
+          }
+        },
+        {
+          "now": 1800000300001,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 2,
+            "actionableCount": 2,
+            "earliestExpiresAt": null,
+            "alertRevision": 4
+          }
+        }
+      ]
+    },
+    {
+      "id": "same-topic-pending-and-unread",
+      "description": "同主题 pending+unread：到期前只算橙一条；now===expiresAt 起回落为蓝未读一条（橙不重复计）",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 9,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 9
+          }
+        },
+        {
+          "now": 1800000059999,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 9
+          }
+        },
+        {
+          "now": 1800000060000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 9
+          }
+        },
+        {
+          "now": 1800000060001,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 9
+          }
+        },
+        {
+          "now": 1800001000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 0,
+            "unreadCount": 1,
+            "actionableCount": 1,
+            "earliestExpiresAt": null,
+            "alertRevision": 9
+          }
+        }
+      ]
+    },
+    {
+      "id": "orange-only-expiry-boundary",
+      "description": "纯橙 pending 无 unread：now<expiry actionable；now===expiry 与之后 actionable=false",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": false,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": false,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        },
+        {
+          "now": 1800000059999,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        },
+        {
+          "now": 1800000060000,
+          "expected": {
+            "actionable": false,
+            "pendingCount": 0,
+            "unreadCount": 0,
+            "actionableCount": 0,
+            "earliestExpiresAt": null,
+            "alertRevision": 1
+          }
+        },
+        {
+          "now": 1800000060001,
+          "expected": {
+            "actionable": false,
+            "pendingCount": 0,
+            "unreadCount": 0,
+            "actionableCount": 0,
+            "earliestExpiresAt": null,
+            "alertRevision": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "read-history-only",
+      "description": "仅已读/已处理历史：actionable=false，计数零",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 4,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-4": {
+            "topicId": "qa-4",
+            "seq": 4,
+            "title": "问答主题 4",
+            "createdAt": 1799999980004,
+            "updatedAt": 1799999999004,
+            "settledAt": 1799999999500,
+            "revision": 1,
+            "unreadAssistant": false,
+            "awaiting": null,
+            "turnCount": 1,
+            "turnIds": [
+              "turn-4"
+            ],
+            "lastAssistantTurnId": "turn-4",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 2,
+          "pendingCount": 0,
+          "unreadCount": 0,
+          "actionableCount": 0,
+          "earliestExpiresAt": null,
+          "items": []
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": false,
+            "pendingCount": 0,
+            "unreadCount": 0,
+            "actionableCount": 0,
+            "earliestExpiresAt": null,
+            "alertRevision": 2
+          }
+        },
+        {
+          "now": 1800000050000,
+          "expected": {
+            "actionable": false,
+            "pendingCount": 0,
+            "unreadCount": 0,
+            "actionableCount": 0,
+            "earliestExpiresAt": null,
+            "alertRevision": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "archived",
+      "description": "archivedAt!==null：projectQaReview fail-closed 返回 null（即使仍有旧 awaiting/unread，也不提升）",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": 1800000000005,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        },
+        {
+          "now": 1800000059999,
+          "expected": null
+        }
+      ]
+    },
+    {
+      "id": "wrong-owner",
+      "description": "agentId 错属：fail-closed null；由消费者按会话归属拒绝",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-other",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        }
+      ]
+    },
+    {
+      "id": "unknown-top-level-key",
+      "description": "未知顶层键：真实 SW Zod 允许并投影已知 review 字段；消费者 oracle 必须与真实 SW Zod 同值",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 2,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-2": {
+            "topicId": "qa-2",
+            "seq": 2,
+            "title": "问答主题 2",
+            "createdAt": 1799999980002,
+            "updatedAt": 1799999999002,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": null,
+            "turnCount": 1,
+            "turnIds": [
+              "turn-2"
+            ],
+            "lastAssistantTurnId": "turn-2",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 0,
+          "unreadCount": 1,
+          "actionableCount": 1,
+          "earliestExpiresAt": null,
+          "items": [
+            {
+              "topicId": "qa-2",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": null
+            }
+          ]
+        },
+        "futureField": {
+          "note": "ignored-by-writer-not-yet-known"
+        }
+      },
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        }
+      ]
+    },
+    {
+      "id": "malformed-review-counts",
+      "description": "review 计数被篡改（不等于 items/pending+unread）：envelope fail-closed null",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 2,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        }
+      ]
+    },
+    {
+      "id": "malformed-archived-type",
+      "description": "archivedAt 类型错误：fail-closed null",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 0,
+        "archivedAt": "not-a-number",
+        "updatedAt": 1800000000000,
+        "topics": {},
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 0,
+          "unreadCount": 0,
+          "actionableCount": 0,
+          "earliestExpiresAt": null,
+          "items": []
+        }
+      },
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        }
+      ]
+    },
+    {
+      "id": "emoji-title-48-codepoints",
+      "description": "标题恰为 48 个 emoji code points（96 UTF-16 code units）：合法边界",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": true,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "emoji-title-49-over-limit",
+      "description": "标题 49 个 emoji code points：超过 48 上限，projectQaReview fail-closed null",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 1,
+            "unreadCount": 0,
+            "actionableCount": 1,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "too-many-active-topics",
+      "description": "活跃主题 31 > maxActiveTopics 30：真实 SW 全量 schema 拒绝；轻量 envelope 只校验 review，因此 oracle 以 projectQaReview 实测为准",
+      "note": "projectQaReview only validates envelope+review (by design for consumers); full parseQaDocStrict rejects this raw.",
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 31,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          },
+          "qa-2": {
+            "topicId": "qa-2",
+            "seq": 2,
+            "title": "问答主题 2",
+            "createdAt": 1799999980002,
+            "updatedAt": 1799999999002,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000061000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-2"
+            ],
+            "lastAssistantTurnId": "turn-2",
+            "cardBindings": []
+          },
+          "qa-3": {
+            "topicId": "qa-3",
+            "seq": 3,
+            "title": "问答主题 3",
+            "createdAt": 1799999980003,
+            "updatedAt": 1799999999003,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000062000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-3"
+            ],
+            "lastAssistantTurnId": "turn-3",
+            "cardBindings": []
+          },
+          "qa-4": {
+            "topicId": "qa-4",
+            "seq": 4,
+            "title": "问答主题 4",
+            "createdAt": 1799999980004,
+            "updatedAt": 1799999999004,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000063000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-4"
+            ],
+            "lastAssistantTurnId": "turn-4",
+            "cardBindings": []
+          },
+          "qa-5": {
+            "topicId": "qa-5",
+            "seq": 5,
+            "title": "问答主题 5",
+            "createdAt": 1799999980005,
+            "updatedAt": 1799999999005,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000064000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-5"
+            ],
+            "lastAssistantTurnId": "turn-5",
+            "cardBindings": []
+          },
+          "qa-6": {
+            "topicId": "qa-6",
+            "seq": 6,
+            "title": "问答主题 6",
+            "createdAt": 1799999980006,
+            "updatedAt": 1799999999006,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000065000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-6"
+            ],
+            "lastAssistantTurnId": "turn-6",
+            "cardBindings": []
+          },
+          "qa-7": {
+            "topicId": "qa-7",
+            "seq": 7,
+            "title": "问答主题 7",
+            "createdAt": 1799999980007,
+            "updatedAt": 1799999999007,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000066000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-7"
+            ],
+            "lastAssistantTurnId": "turn-7",
+            "cardBindings": []
+          },
+          "qa-8": {
+            "topicId": "qa-8",
+            "seq": 8,
+            "title": "问答主题 8",
+            "createdAt": 1799999980008,
+            "updatedAt": 1799999999008,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000067000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-8"
+            ],
+            "lastAssistantTurnId": "turn-8",
+            "cardBindings": []
+          },
+          "qa-9": {
+            "topicId": "qa-9",
+            "seq": 9,
+            "title": "问答主题 9",
+            "createdAt": 1799999980009,
+            "updatedAt": 1799999999009,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000068000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-9"
+            ],
+            "lastAssistantTurnId": "turn-9",
+            "cardBindings": []
+          },
+          "qa-10": {
+            "topicId": "qa-10",
+            "seq": 10,
+            "title": "问答主题 10",
+            "createdAt": 1799999980010,
+            "updatedAt": 1799999999010,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000069000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-10"
+            ],
+            "lastAssistantTurnId": "turn-10",
+            "cardBindings": []
+          },
+          "qa-11": {
+            "topicId": "qa-11",
+            "seq": 11,
+            "title": "问答主题 11",
+            "createdAt": 1799999980011,
+            "updatedAt": 1799999999011,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000070000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-11"
+            ],
+            "lastAssistantTurnId": "turn-11",
+            "cardBindings": []
+          },
+          "qa-12": {
+            "topicId": "qa-12",
+            "seq": 12,
+            "title": "问答主题 12",
+            "createdAt": 1799999980012,
+            "updatedAt": 1799999999012,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000071000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-12"
+            ],
+            "lastAssistantTurnId": "turn-12",
+            "cardBindings": []
+          },
+          "qa-13": {
+            "topicId": "qa-13",
+            "seq": 13,
+            "title": "问答主题 13",
+            "createdAt": 1799999980013,
+            "updatedAt": 1799999999013,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000072000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-13"
+            ],
+            "lastAssistantTurnId": "turn-13",
+            "cardBindings": []
+          },
+          "qa-14": {
+            "topicId": "qa-14",
+            "seq": 14,
+            "title": "问答主题 14",
+            "createdAt": 1799999980014,
+            "updatedAt": 1799999999014,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000073000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-14"
+            ],
+            "lastAssistantTurnId": "turn-14",
+            "cardBindings": []
+          },
+          "qa-15": {
+            "topicId": "qa-15",
+            "seq": 15,
+            "title": "问答主题 15",
+            "createdAt": 1799999980015,
+            "updatedAt": 1799999999015,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000074000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-15"
+            ],
+            "lastAssistantTurnId": "turn-15",
+            "cardBindings": []
+          },
+          "qa-16": {
+            "topicId": "qa-16",
+            "seq": 16,
+            "title": "问答主题 16",
+            "createdAt": 1799999980016,
+            "updatedAt": 1799999999016,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000075000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-16"
+            ],
+            "lastAssistantTurnId": "turn-16",
+            "cardBindings": []
+          },
+          "qa-17": {
+            "topicId": "qa-17",
+            "seq": 17,
+            "title": "问答主题 17",
+            "createdAt": 1799999980017,
+            "updatedAt": 1799999999017,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000076000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-17"
+            ],
+            "lastAssistantTurnId": "turn-17",
+            "cardBindings": []
+          },
+          "qa-18": {
+            "topicId": "qa-18",
+            "seq": 18,
+            "title": "问答主题 18",
+            "createdAt": 1799999980018,
+            "updatedAt": 1799999999018,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000077000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-18"
+            ],
+            "lastAssistantTurnId": "turn-18",
+            "cardBindings": []
+          },
+          "qa-19": {
+            "topicId": "qa-19",
+            "seq": 19,
+            "title": "问答主题 19",
+            "createdAt": 1799999980019,
+            "updatedAt": 1799999999019,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000078000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-19"
+            ],
+            "lastAssistantTurnId": "turn-19",
+            "cardBindings": []
+          },
+          "qa-20": {
+            "topicId": "qa-20",
+            "seq": 20,
+            "title": "问答主题 20",
+            "createdAt": 1799999980020,
+            "updatedAt": 1799999999020,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000079000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-20"
+            ],
+            "lastAssistantTurnId": "turn-20",
+            "cardBindings": []
+          },
+          "qa-21": {
+            "topicId": "qa-21",
+            "seq": 21,
+            "title": "问答主题 21",
+            "createdAt": 1799999980021,
+            "updatedAt": 1799999999021,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000080000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-21"
+            ],
+            "lastAssistantTurnId": "turn-21",
+            "cardBindings": []
+          },
+          "qa-22": {
+            "topicId": "qa-22",
+            "seq": 22,
+            "title": "问答主题 22",
+            "createdAt": 1799999980022,
+            "updatedAt": 1799999999022,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000081000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-22"
+            ],
+            "lastAssistantTurnId": "turn-22",
+            "cardBindings": []
+          },
+          "qa-23": {
+            "topicId": "qa-23",
+            "seq": 23,
+            "title": "问答主题 23",
+            "createdAt": 1799999980023,
+            "updatedAt": 1799999999023,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000082000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-23"
+            ],
+            "lastAssistantTurnId": "turn-23",
+            "cardBindings": []
+          },
+          "qa-24": {
+            "topicId": "qa-24",
+            "seq": 24,
+            "title": "问答主题 24",
+            "createdAt": 1799999980024,
+            "updatedAt": 1799999999024,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000083000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-24"
+            ],
+            "lastAssistantTurnId": "turn-24",
+            "cardBindings": []
+          },
+          "qa-25": {
+            "topicId": "qa-25",
+            "seq": 25,
+            "title": "问答主题 25",
+            "createdAt": 1799999980025,
+            "updatedAt": 1799999999025,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000084000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-25"
+            ],
+            "lastAssistantTurnId": "turn-25",
+            "cardBindings": []
+          },
+          "qa-26": {
+            "topicId": "qa-26",
+            "seq": 26,
+            "title": "问答主题 26",
+            "createdAt": 1799999980026,
+            "updatedAt": 1799999999026,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000085000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-26"
+            ],
+            "lastAssistantTurnId": "turn-26",
+            "cardBindings": []
+          },
+          "qa-27": {
+            "topicId": "qa-27",
+            "seq": 27,
+            "title": "问答主题 27",
+            "createdAt": 1799999980027,
+            "updatedAt": 1799999999027,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000086000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-27"
+            ],
+            "lastAssistantTurnId": "turn-27",
+            "cardBindings": []
+          },
+          "qa-28": {
+            "topicId": "qa-28",
+            "seq": 28,
+            "title": "问答主题 28",
+            "createdAt": 1799999980028,
+            "updatedAt": 1799999999028,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000087000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-28"
+            ],
+            "lastAssistantTurnId": "turn-28",
+            "cardBindings": []
+          },
+          "qa-29": {
+            "topicId": "qa-29",
+            "seq": 29,
+            "title": "问答主题 29",
+            "createdAt": 1799999980029,
+            "updatedAt": 1799999999029,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000088000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-29"
+            ],
+            "lastAssistantTurnId": "turn-29",
+            "cardBindings": []
+          },
+          "qa-30": {
+            "topicId": "qa-30",
+            "seq": 30,
+            "title": "问答主题 30",
+            "createdAt": 1799999980030,
+            "updatedAt": 1799999999030,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000089000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-30"
+            ],
+            "lastAssistantTurnId": "turn-30",
+            "cardBindings": []
+          },
+          "qa-31": {
+            "topicId": "qa-31",
+            "seq": 31,
+            "title": "问答主题 31",
+            "createdAt": 1799999980031,
+            "updatedAt": 1799999999031,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000090000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-31"
+            ],
+            "lastAssistantTurnId": "turn-31",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 31,
+          "unreadCount": 0,
+          "actionableCount": 31,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            },
+            {
+              "topicId": "qa-2",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000061000
+            },
+            {
+              "topicId": "qa-3",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000062000
+            },
+            {
+              "topicId": "qa-4",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000063000
+            },
+            {
+              "topicId": "qa-5",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000064000
+            },
+            {
+              "topicId": "qa-6",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000065000
+            },
+            {
+              "topicId": "qa-7",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000066000
+            },
+            {
+              "topicId": "qa-8",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000067000
+            },
+            {
+              "topicId": "qa-9",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000068000
+            },
+            {
+              "topicId": "qa-10",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000069000
+            },
+            {
+              "topicId": "qa-11",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000070000
+            },
+            {
+              "topicId": "qa-12",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000071000
+            },
+            {
+              "topicId": "qa-13",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000072000
+            },
+            {
+              "topicId": "qa-14",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000073000
+            },
+            {
+              "topicId": "qa-15",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000074000
+            },
+            {
+              "topicId": "qa-16",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000075000
+            },
+            {
+              "topicId": "qa-17",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000076000
+            },
+            {
+              "topicId": "qa-18",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000077000
+            },
+            {
+              "topicId": "qa-19",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000078000
+            },
+            {
+              "topicId": "qa-20",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000079000
+            },
+            {
+              "topicId": "qa-21",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000080000
+            },
+            {
+              "topicId": "qa-22",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000081000
+            },
+            {
+              "topicId": "qa-23",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000082000
+            },
+            {
+              "topicId": "qa-24",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000083000
+            },
+            {
+              "topicId": "qa-25",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000084000
+            },
+            {
+              "topicId": "qa-26",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000085000
+            },
+            {
+              "topicId": "qa-27",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000086000
+            },
+            {
+              "topicId": "qa-28",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000087000
+            },
+            {
+              "topicId": "qa-29",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000088000
+            },
+            {
+              "topicId": "qa-30",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000089000
+            },
+            {
+              "topicId": "qa-31",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000090000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": {
+            "actionable": true,
+            "pendingCount": 31,
+            "unreadCount": 0,
+            "actionableCount": 31,
+            "earliestExpiresAt": 1800000060000,
+            "alertRevision": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "proxy-throwing-getter",
+      "description": "Proxy/抛 getter：不得抛出，fail-closed null（oracle 用 Proxy 包装 raw 后调用）",
+      "proxy": true,
+      "raw": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "revision": 2,
+        "nextSeq": 1,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "topics": {
+          "qa-1": {
+            "topicId": "qa-1",
+            "seq": 1,
+            "title": "问答主题 1",
+            "createdAt": 1799999980001,
+            "updatedAt": 1799999999001,
+            "settledAt": null,
+            "revision": 1,
+            "unreadAssistant": true,
+            "awaiting": {
+              "cardIds": [
+                "c-1"
+              ],
+              "expiresAt": 1800000060000
+            },
+            "turnCount": 1,
+            "turnIds": [
+              "turn-1"
+            ],
+            "lastAssistantTurnId": "turn-1",
+            "cardBindings": []
+          }
+        },
+        "review": {
+          "alertRevision": 1,
+          "pendingCount": 1,
+          "unreadCount": 0,
+          "actionableCount": 1,
+          "earliestExpiresAt": 1800000060000,
+          "items": [
+            {
+              "topicId": "qa-1",
+              "unreadAssistant": true,
+              "awaitingExpiresAt": 1800000060000
+            }
+          ]
+        }
+      },
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        }
+      ]
+    },
+    {
+      "id": "missing-key",
+      "description": "新键完全不存在（undefined）：返回 null；消费者此时才只读兼容旧 choices / 旧 qa-answers",
+      "raw": null,
+      "fullSchemaValid": false,
+      "cases": [
+        {
+          "now": 1800000000000,
+          "expected": null
+        }
+      ]
+    }
+  ],
+  "legacySamples": [
+    {
+      "id": "legacy-none",
+      "choicesDoc": null,
+      "qaAnswersDoc": null,
+      "now": 1800000000000,
+      "expected": {
+        "choicesWaiting": false,
+        "qaAnswersUnread": false
+      }
+    },
+    {
+      "id": "legacy-choices-awaiting",
+      "choicesDoc": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "nextSeq": 2,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "cards": {
+          "c-1": {
+            "cardId": "c-1",
+            "inputKey": "legacy-input-1",
+            "title": "旧待确认卡",
+            "mode": "single",
+            "allowNote": true,
+            "groups": [],
+            "items": [
+              {
+                "id": "done",
+                "label": "已完成",
+                "defaultChecked": true
+              }
+            ],
+            "actions": [
+              {
+                "id": "confirm",
+                "label": "确认并继续",
+                "kind": "primary",
+                "submitsSelections": true
+              },
+              {
+                "id": "defer",
+                "label": "稍后",
+                "kind": "secondary",
+                "submitsSelections": false
+              }
+            ],
+            "createdAt": 1799999995000,
+            "expiresAt": 1800000600000,
+            "submission": null,
+            "resolved": null
+          }
+        }
+      },
+      "qaAnswersDoc": null,
+      "now": 1800000000000,
+      "expected": {
+        "choicesWaiting": true,
+        "qaAnswersUnread": false
+      }
+    },
+    {
+      "id": "legacy-qa-answers-unread",
+      "choicesDoc": null,
+      "qaAnswersDoc": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "seq": 1,
+        "order": [
+          "qa-1"
+        ],
+        "items": {
+          "qa-1": {
+            "answerId": "qa-1",
+            "question": "旧问题",
+            "summary": "旧摘要",
+            "answer": "旧回答正文",
+            "detail": "旧依据",
+            "read": false,
+            "readAt": null,
+            "createdAt": 1799999997000,
+            "updatedAt": 1799999998000
+          }
+        }
+      },
+      "now": 1800000000000,
+      "expected": {
+        "choicesWaiting": false,
+        "qaAnswersUnread": true
+      }
+    },
+    {
+      "id": "legacy-both",
+      "choicesDoc": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "nextSeq": 2,
+        "archivedAt": null,
+        "updatedAt": 1800000000000,
+        "cards": {
+          "c-1": {
+            "cardId": "c-1",
+            "inputKey": "legacy-input-1",
+            "title": "旧待确认卡",
+            "mode": "single",
+            "allowNote": true,
+            "groups": [],
+            "items": [
+              {
+                "id": "done",
+                "label": "已完成",
+                "defaultChecked": true
+              }
+            ],
+            "actions": [
+              {
+                "id": "confirm",
+                "label": "确认并继续",
+                "kind": "primary",
+                "submitsSelections": true
+              },
+              {
+                "id": "defer",
+                "label": "稍后",
+                "kind": "secondary",
+                "submitsSelections": false
+              }
+            ],
+            "createdAt": 1799999995000,
+            "expiresAt": 1800000600000,
+            "submission": null,
+            "resolved": null
+          }
+        }
+      },
+      "qaAnswersDoc": {
+        "version": 1,
+        "agentId": "agent-canonical",
+        "seq": 1,
+        "order": [
+          "qa-1"
+        ],
+        "items": {
+          "qa-1": {
+            "answerId": "qa-1",
+            "question": "旧问题",
+            "summary": "旧摘要",
+            "answer": "旧回答正文",
+            "detail": "旧依据",
+            "read": false,
+            "readAt": null,
+            "createdAt": 1799999997000,
+            "updatedAt": 1799999998000
+          }
+        }
+      },
+      "now": 1800000000000,
+      "expected": {
+        "choicesWaiting": true,
+        "qaAnswersUnread": true
+      }
+    }
+  ],
+  "digest": "sha256:7e3ffe3e0b464ee437bfbd3f23806bc8a948a5c09b6d0ab6677ba869aa71e1c6"
+}

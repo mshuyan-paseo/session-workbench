@@ -44,7 +44,7 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 10, "需求/目标(含内部 goal.wake)/批注/R48 多选卡片/R122 问答面板共 10 个 RPC 与订阅");
+  assert.equal(f.handlers.length, 12, "需求/目标(含内部 goal.wake)/批注/R48 多选卡片/R122 问答面板共 10 个 RPC 与订阅");
   assert.equal(f.settings.length, 1, "R125：经官方 registerSettings 注册一个宿主设置定义");
   assert.equal(f.settings[0].id, "session-workbench");
   assert.deepEqual(f.settings[0].schema.parse({}), { askWithoutCardGuard: true }, "提问未发卡守卫默认开启");

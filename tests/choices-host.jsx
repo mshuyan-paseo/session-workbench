@@ -7,6 +7,7 @@ import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
 import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
+import { QA_TOPICS_METADATA_KEY, deriveReview } from './shared/qa-contract.ts';
 export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
@@ -50,7 +51,7 @@ export const Text = forwardRef(function Text({ children, style, accessibilityRol
   useImperativeHandle(forwardedRef, () => ref.current);
   useLayoutCallback(ref, onLayout);
   const clampStyle = typeof numberOfLines === 'number' && numberOfLines > 0
-    ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden' }
+    ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: numberOfLines, overflow: 'hidden', textOverflow: 'ellipsis' }
     : {};
   return <span ref={ref} data-testid={testID} style={{ whiteSpace: 'pre-wrap', ...rnTextStyle(style), ...clampStyle }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
 });
@@ -157,8 +158,9 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
     </div>
   );
 });
-export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style }) => (
+export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID }) => (
   <textarea
+    data-testid={testID}
     aria-label={accessibilityLabel}
     placeholder={placeholder}
     disabled={editable === false}
@@ -167,6 +169,16 @@ export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder
     style={{ boxSizing: 'border-box', font: 'inherit', resize: multiline ? 'vertical' : 'none', ...rnStyle(style) }}
     {...(value !== undefined ? { value } : {})}
     onChange={event => onChangeText?.(event.target.value)}
+  />
+);
+// R145：真实 RN Image 的浏览器替身（blob:/data: URI，objectFit 对齐 resizeMode）。
+export const Image = ({ source, style, resizeMode, accessibilityLabel, testID }) => (
+  <img
+    data-testid={testID}
+    data-qa-rn-image="true"
+    src={typeof source === 'string' ? source : source?.uri}
+    alt={accessibilityLabel ?? ''}
+    style={{ boxSizing: 'border-box', display: 'block', objectFit: resizeMode === 'contain' ? 'contain' : 'cover', ...rnStyle(style) }}
   />
 );
 export const theme = {
@@ -183,6 +195,8 @@ export const controls = window.fixture = {
   revision: 0, listeners: new Set(),
   submitCalls: [], sendCalls: [], qaCalls: [],
   transformer: null, renderer: null, pillItem: null,
+  // R145 QA v3 宿主替身观测面
+  qaV3Calls: [], qaV3Rounds: new Map(), qaV3PageSize: 999, qaV3Failures: new Map(), qaV3Submissions: [], qaImageCalls: [], qaV3ImageError: null,
 };
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
 // 派单 135-B R1 / 158：浅/深主题切换（同步文档背景色，emit 触发组件重渲染）。
@@ -426,6 +440,8 @@ export function useRpc(contract) {
   return async input => {
     if (contract.name === 'session-workbench.choices.control') return hostChoicesRpc(input);
     if (contract.name === QA_RPC_NAME) return hostQaRpc(input);
+    if (contract.name === 'session-workbench.qa.control') return hostQaV3Rpc(input);
+    if (contract.name === 'session-workbench.qa.image.read') return hostQaV3ImageRpc(input);
     throw new Error('unexpected rpc ' + contract.name);
   };
 }
@@ -485,6 +501,123 @@ function hostQaRpc(input) {
   const run = rpcQueue.catch(() => {}).then(async () => {
     if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
     return doQaRpc(input);
+  });
+  rpcQueue = run.catch(() => {});
+  return run;
+}
+
+// ---- R145 问答 v3 忠实宿主替身（权威 QA 索引 + 两阶段提交；DOM 黑盒测试用真实客户端 RPC） ----
+const QA_V3_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAIAAADbtmxLAAAAN0lEQVR4nO3OMQ0AMAgAMIQhEQ0zuJsfE4SrSQU0+uWKrL8ihISEhISEhISEhISEhISEhIQuQwP3oYaXFsPfGwAAAABJRU5ErkJggg==';
+const activeQaTopics = (doc, now) => Object.values(doc?.topics ?? {})
+  .filter(t => (t.awaiting && t.awaiting.expiresAt > now) || t.unreadAssistant)
+  .sort((a, b) => Number(Boolean(b.awaiting && b.awaiting.expiresAt > now)) - Number(Boolean(a.awaiting && a.awaiting.expiresAt > now)) || b.updatedAt - a.updatedAt || b.seq - a.seq);
+controls.resetQaV3 = () => {
+  controls.qaV3Calls.length = 0;
+  controls.qaV3Rounds.clear();
+  controls.qaV3Failures.clear();
+  controls.qaV3Submissions.length = 0;
+  controls.qaImageCalls.length = 0;
+  controls.qaV3ImageError = null;
+  controls.qaV3PageSize = 999;
+};
+controls.failNextQaV3 = (action, message) => { controls.qaV3Failures.set(action, message); };
+controls.seedQaV3 = (agentId, spec = {}) => {
+  const now = spec.now ?? Date.now();
+  const topics = {};
+  for (const topic of spec.topics ?? []) topics[topic.topicId] = structuredClone(topic);
+  const maxSeq = Math.max(0, ...Object.values(topics).map(t => t.seq ?? 0));
+  const doc = {
+    version: 1, agentId, revision: spec.revision ?? 1, nextSeq: spec.nextSeq ?? maxSeq, archivedAt: spec.archivedAt ?? null,
+    updatedAt: spec.updatedAt ?? now + 10, topics,
+    review: { alertRevision: spec.alertRevision ?? 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
+  };
+  doc.review = deriveReview(doc, doc.updatedAt, doc.review.alertRevision);
+  const patch = { [QA_TOPICS_METADATA_KEY]: doc };
+  if (spec.choices) patch[CHOICES_METADATA_KEY] = structuredClone(spec.choices);
+  if (spec.clearChoices) delete readMeta(agentId)[CHOICES_METADATA_KEY];
+  controls.setAgentMetadata(agentId, patch);
+  for (const [topicId, rounds] of Object.entries(spec.rounds ?? {})) controls.qaV3Rounds.set(`${agentId}:${topicId}`, structuredClone(rounds));
+  return doc;
+};
+controls.qaV3Doc = agentId => readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
+function doQaV3Rpc(input) {
+  const action = input.action;
+  const fail = controls.qaV3Failures.get(action);
+  if (fail) { controls.qaV3Failures.delete(action); return Promise.reject(new Error(fail)); }
+  const agentId = input.agentId;
+  const now = Date.now();
+  const rawDoc = readMeta(agentId)[QA_TOPICS_METADATA_KEY];
+  const qaDoc = rawDoc ? structuredClone(rawDoc) : null;
+  if (action === 'get_topic') {
+    if (!qaDoc || !qaDoc.topics?.[input.topicId]) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
+    const all = controls.qaV3Rounds.get(`${agentId}:${input.topicId}`) ?? [];
+    const start = input.cursor !== undefined ? Number(input.cursor) || 0 : 0;
+    const size = Math.max(1, controls.qaV3PageSize ?? 999);
+    const rounds = all.slice(start, start + size);
+    const end = start + rounds.length;
+    return Promise.resolve({ ok: true, action, topicMeta: qaDoc.topics[input.topicId], rounds, nextCursor: end < all.length ? String(end) : null, source: 'archive', contextComplete: true });
+  }
+  if (!qaDoc) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
+  const topic = qaDoc.topics?.[input.topicId];
+  if (!topic) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
+  if (input.expectedRevision !== undefined && input.expectedRevision !== topic.revision) return Promise.resolve({ ok: false, error: 'STALE_REVISION' });
+  if (action === 'mark_read') {
+    if (topic.awaiting && topic.awaiting.expiresAt > now) return Promise.resolve({ ok: false, error: 'PENDING_CHOICE' });
+    topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
+    qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
+    controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
+    const next = activeQaTopics(qaDoc, now)[0] ?? null;
+    return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
+  }
+  if (action === 'follow_up') {
+    const text = typeof input.text === 'string' ? input.text : '';
+    if (!text.trim()) return Promise.resolve({ ok: false, error: 'EMPTY_FOLLOWUP' });
+    topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
+    qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
+    controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
+    const next = activeQaTopics(qaDoc, now)[0] ?? null;
+    return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
+  }
+  if (action === 'submit_choice') {
+    const choices = structuredClone(readMeta(agentId)[CHOICES_METADATA_KEY]);
+    if (!choices || !choices.cards?.[input.cardId]) return Promise.resolve({ ok: false, error: 'CARD_NOT_FOUND' });
+    if (topic.awaiting && topic.awaiting.expiresAt > now && !topic.awaiting.cardIds.includes(input.cardId)) return Promise.resolve({ ok: false, error: 'CARD_NOT_AWAITING' });
+    const card = choices.cards[input.cardId];
+    const choiceAction = (card.actions ?? []).find(a => a.id === input.actionId);
+    if (!choiceAction) return Promise.resolve({ ok: false, error: 'ACTION_NOT_FOUND' });
+    const submits = actionSubmitsSelections(choiceAction);
+    const selectedIds = card.mode === 'text' || !submits ? [] : (input.selectedIds ?? []);
+    const note = typeof input.note === 'string' ? input.note.trim() : '';
+    if (card.mode === 'text') {
+      if (submits && (card.noteRequired ?? true) && !note) return Promise.resolve({ ok: false, error: 'EMPTY_ANSWER' });
+    } else if (submits && selectedIds.length === 0) return Promise.resolve({ ok: false, error: 'EMPTY_SELECTION' });
+    if (card.mode === 'single' && selectedIds.length > 1) return Promise.resolve({ ok: false, error: 'SINGLE_TOO_MANY' });
+    const submission = { action: input.actionId, selectedIds, ...(note ? { note } : {}), messageId: `qa-submit-${input.cardId}`, submittedAt: now, sendFailed: false };
+    choices.cards[input.cardId] = { ...card, submission };
+    const remainingCards = (topic.awaiting?.cardIds ?? []).filter(id => id !== input.cardId);
+    if (remainingCards.length > 0) topic.awaiting = { ...topic.awaiting, cardIds: remainingCards };
+    else { topic.awaiting = null; topic.unreadAssistant = false; topic.settledAt = now; }
+    topic.updatedAt = now + 1; topic.revision += 1;
+    qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
+    controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, [CHOICES_METADATA_KEY]: choices });
+    controls.qaV3Submissions.push({ agentId, topicId: input.topicId, cardId: input.cardId, actionId: input.actionId, selectedIds, note, at: now });
+    const next = activeQaTopics(qaDoc, now)[0] ?? null;
+    return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null, delivery: 'pending' });
+  }
+  if (action === 'refresh_topic') return Promise.resolve({ ok: true, action, topicMeta: topic, remainingActionable: qaDoc.review?.actionableCount ?? 0 });
+  return Promise.resolve({ ok: false, error: 'UNSUPPORTED_ACTION' });
+}
+function hostQaV3Rpc(input) {
+  controls.qaV3Calls.push({ contract: 'session-workbench.qa.control', input: structuredClone(input) });
+  const run = rpcQueue.catch(() => {}).then(() => doQaV3Rpc(input));
+  rpcQueue = run.catch(() => {});
+  return run;
+}
+function hostQaV3ImageRpc(input) {
+  controls.qaImageCalls.push(structuredClone(input));
+  const run = rpcQueue.catch(() => {}).then(() => {
+    if (controls.qaV3ImageError) return { ok: false, code: controls.qaV3ImageError };
+    return { ok: true, mime: 'image/png', base64: QA_V3_PNG_BASE64, byteLength: Math.floor(QA_V3_PNG_BASE64.length * 3 / 4) };
   });
   rpcQueue = run.catch(() => {});
   return run;

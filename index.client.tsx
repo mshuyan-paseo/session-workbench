@@ -18,7 +18,7 @@ import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
 import { goalPillLabel, goalPillSlot, goalPillTitle, useGoalRuntime, useGoalView, type GoalPillSlot } from './client/goal/goal-view';
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
-import { registerChoicePill } from './client/choices/pending-choices.tsx';
+import { registerQaV3 } from './client/qa/index.ts';
 
 /** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
 function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) {
@@ -107,7 +107,8 @@ export default function contribute(client: PluginClientContext) {
     // 目标平时（自己会继续）只出现在末位；blocked/stopped/conversing/paused/waiting_user 时只出现在批注之后、需求之前。
     // 批注排在第二位：无草稿时其根 View 用 position:'absolute' 脱离排版（仍承载 paneRef/编辑器容器并供 tagComposerPane 打标），
     // 不额外占间距；有草稿时恢复常规流式布局。两处目标注册由同一 createGoalPillItem 工厂生成。
-    registerChoicePill(client),
+    // R145 问答面板 v3：官方胶囊（choices-pending，「问答 · N」）+ 全屏专注页（addScreen）+ 回主会话轻提示（addChatFooterItem）。
+    registerQaV3(client),
     client.addComposerPillItem({ id: 'annotations', title: '聊天批注', Component: createAnnotationPillItem(runtime) }),
     client.addComposerPillItem({ id: 'session-goal-attention', title: '会话目标', Component: createGoalPillItem(goalStore, 'attention') }),
     client.addComposerPillItem({ id: 'requirement-checklist', title: '需求清单', Component: RequirementPill }),

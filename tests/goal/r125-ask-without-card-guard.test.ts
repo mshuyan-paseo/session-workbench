@@ -238,14 +238,25 @@ test("R125 已发卡：本回合经真实 request_user_choices 新建且仍活�
     const tool = tools.find(t => t.name === "request_user_choices");
     assert.ok(tool, "真实统一入口应向顶层交互式会话提供 request_user_choices");
     await beginTurn(h, "t-card-active");
-    const result = await tool.execute({
+    const cardInput = {
       title: "请确认是否继续", mode: "single", allowNote: true,
       items: [{ id: "done", label: "我已完成，请继续", recommended: true, defaultChecked: true }],
       actions: [{ id: "confirm", label: "确认并继续", kind: "primary" }, { id: "defer", label: "暂不处理", kind: "secondary" }],
-    }, { agent: { id: MAIN }, paseo: h.host.api, notifications: {}, signal: new AbortController().signal });
+    };
+    const result = await tool.execute(cardInput, { agent: { id: MAIN }, paseo: h.host.api, notifications: {}, signal: new AbortController().signal });
     assert.equal(result.isError ?? false, false, "真实发卡成功");
-    assert.equal(listActiveChoiceCardIds(h.host.metadata(MAIN), Date.now(), MAIN).length, 1, "卡片处于活跃待确认态");
+    // R145：execute 成功只暂存（不写 choices.cards、不点亮任何胶囊）；真实宿主 completed tool_call 行在时间线为成功证据。
+    assert.equal(listActiveChoiceCardIds(h.host.metadata(MAIN), Date.now(), MAIN).length, 0, "R145 暂存期不进入 choices 活跃卡集合");
+    assert.equal((h.host.metadata(MAIN)["session-workbench-choices"] as any).cards?.[result.structuredContent.cardId], undefined, "暂存不改 choices.cards");
+    h.host.pushEntries(MAIN, [{
+      turnId: "t-card-active", seqStart: seqFor(h.host, MAIN, "t-card-active"), timestamp: new Date().toISOString(),
+      item: { type: "tool_call", callId: "call-card-active", name: "mcp__paseo__request_user_choices", status: "completed", error: null, detail: { type: "unknown", input: cardInput, output: null } },
+    }]);
     await finishTurn(h, "t-card-active", "已发卡，需要你确认：请查看卡片后点确认。");
+    const committed = listActiveChoiceCardIds(h.host.metadata(MAIN), Date.now(), MAIN);
+    assert.equal(committed.length, 1, "R145 turn.after 完稿后卡片正式晋升为活跃待确认卡");
+    assert.equal(committed[0], result.structuredContent.cardId, "晋升沿用预留确定性 cardId");
+    assert.equal((h.host.metadata(MAIN)["session-workbench-qa"] as any).review.pendingCount, 1, "问答 v3 权威索引同步为橙待选");
     assert.equal(askSends(h).length, 0, "本回合已发卡且当前有活跃卡，不得提醒改发卡");
     assert.equal(guardState(h), undefined);
   } finally {
@@ -271,17 +282,21 @@ test("R125 已发卡：本回合新建卡片后又撤回（当前无活跃卡）
     assert.ok(cardId, "真实发卡返回 cardId");
     const resolved = await resolveTool.execute({ cardId, reason: "withdrawn" }, { agent: { id: MAIN }, paseo: h.host.api, notifications: {}, signal: new AbortController().signal });
     assert.equal(resolved.isError ?? false, false);
-    assert.equal(listActiveChoiceCardIds(h.host.metadata(MAIN), Date.now(), MAIN).length, 0, "撤回后当前无活跃卡");
+    assert.equal(listActiveChoiceCardIds(h.host.metadata(MAIN), Date.now(), MAIN).length, 0, "撤回暂存草稿后当前无活跃卡");
+    const stagedDoc: any = h.host.metadata(MAIN)["session-workbench-qa-staged"];
+    assert.equal(stagedDoc?.drafts?.length, 0, "R145：resolve_user_choices 命中暂存草稿后从 staged 移除，不写 choices");
     await finishTurn(h, "t-card-withdrawn", ASK_TEXT);
-    assert.equal(askSends(h).length, 0, "本回合曾新建卡片（即使已不在活跃集合）不得再提醒发卡");
-    assert.equal(guardState(h), undefined);
+    // R145 语义：先完稿再入栏——回合内被撤回的草稿从未对用户可见，本回合实际没有发出任何卡，
+    // 因此 R125 提问未发卡守卫照常提醒一次（旧「已发卡后又撤回」只在卡已正式提交后再撤回时成立）。
+    assert.equal(askSends(h).length, 1, "R145：仅暂存且已撤回的草稿从未展示给用户，不算已发卡，应提醒一次");
+    assert.ok(guardState(h), "守卫已写入待投递状态");
+    const sendsAfterFirst = askSends(h).length;
 
     seedChoices(h.host, MAIN, { "c-old": makeCard("c-old") });
     assert.equal(listActiveChoiceCardIds(h.host.metadata(MAIN), Date.now(), MAIN).length, 1);
     await beginTurn(h, "t-old-active");
     await finishTurn(h, "t-old-active", ASK_TEXT);
-    assert.equal(askSends(h).length, 0, "上一回合遗留的活跃卡仍能承接用户处理，不得提醒");
-    assert.equal(guardState(h), undefined);
+    assert.equal(askSends(h).length, sendsAfterFirst, "上一回合遗留的活跃卡仍能承接用户处理，不得再新增提醒");
   } finally {
     await h.cleanup();
   }

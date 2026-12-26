@@ -3,6 +3,7 @@ import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
 import { requirementRpc } from "./shared/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import { qaAnswersRpc } from "./shared/qa-answers.ts";
+import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { sanitizeText } from "./shared/sanitize.ts";
@@ -15,6 +16,7 @@ import { createAnnotationsHandlers } from "./server/annotations/index.ts";
 import { createRequirementHandlers } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
 import { createQaHandlers } from "./server/qa/index.ts";
+import { createQaV3Handlers } from "./server/qa/v3.ts";
 import {
   createLocalGoalWake,
   createRetryScheduler,
@@ -41,6 +43,14 @@ export interface SessionWorkbenchOptions {
     askGuardTimeoutMs?: number;
     askGuardMaxConcurrent?: number;
     askGuardNow?: () => number;
+    /** R145 测试注入：问答 v3 时钟/归档根/退避间隔/暂存 TTL/续问窗口/扫描间隔。 */
+    qaNow?: () => number;
+    qaArchiveRoot?: string;
+    qaRetryDelaysMs?: number[];
+    qaStagingTtlMs?: number;
+    qaContinuationWindowMs?: number;
+    qaRecoverySweepMs?: number;
+    qaLog?: (line: string) => void;
 }
 
 /**
@@ -98,14 +108,44 @@ export default function contribute(server: PluginServerContext, options: Session
       return await requirements.allItems(agentId, currentPaseo);
     },
   });
+  // R145：问答面板 v3 唯一状态真相（staged → turn.after 原子提交）。choices 工具经注入委托暂存；
+  // 提交/发送终态回调触发 QA reconcile（发送失败重新标回待处理可重试）。
+  let qaV3: ReturnType<typeof createQaV3Handlers> | undefined;
   // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。
   const choices = createChoiceHandlers({
     tx,
     onChoicesChanged: agentId => {
       void goal.onChoicesChanged(agentId).catch(error => log(`确认卡片变更后目标重评估失败（非致命）：${sanitizeText(error)}`));
+      void qaV3?.reconcileChoices(agentId).catch(error => log(`问答状态对账失败（非致命）：${sanitizeText(error)}`));
+    },
+    onDeliveryStateChanged: agentId => {
+      void qaV3?.reconcileChoices(agentId).catch(error => log(`问答投递状态对账失败（非致命）：${sanitizeText(error)}`));
+    },
+    stageChoice: (_paseo, agentId, input) => qaV3
+      ? qaV3.stageChoice(agentId, input)
+      : Promise.resolve({ ok: false, error: "问答服务尚未就绪" }),
+    resolveStaged: (paseo, agentId, input) => qaV3
+      ? qaV3.resolveStaged(paseo, agentId, input)
+      : Promise.resolve({ matched: false }),
+  });
+  const qaNow = options.qaNow ?? (options.clock ? () => options.clock!.now() : undefined);
+  qaV3 = createQaV3Handlers({
+    tx,
+    ...(qaNow ? { now: qaNow } : {}),
+    ...(options.qaArchiveRoot !== undefined ? { archiveRoot: options.qaArchiveRoot } : {}),
+    ...(options.qaRetryDelaysMs !== undefined ? { retryDelaysMs: options.qaRetryDelaysMs } : {}),
+    ...(options.qaStagingTtlMs !== undefined ? { stagingTtlMs: options.qaStagingTtlMs } : {}),
+    ...(options.qaContinuationWindowMs !== undefined ? { continuationWindowMs: options.qaContinuationWindowMs } : {}),
+    ...(options.qaRecoverySweepMs !== undefined ? { recoverySweepMs: options.qaRecoverySweepMs } : {}),
+    log: options.qaLog ?? log,
+    onCommitted: agentId => { try { choices.notifyChanged(agentId); } catch { /* non fatal */ } },
+    submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => {
+      if (!currentPaseo) return Promise.reject(new Error("宿主上下文尚未绑定"));
+      return choices.submitForQa(currentPaseo, agentId, cardId, actionId, selectedIds, note, hooks);
     },
   });
-  // R122：问答回答独立 metadata 键 + 同一串行事务管理器，与 choices/R112 守卫严格隔离。
+  // R122 旧 qa-answers：仅保留旧控制 RPC 与只读/清空兼容；publish_qa_answer 工具与系统提示词注入彻底退役，
+  // 生产 open.before 绝不调用旧 QA 注入入口，也绝不把旧摘要写回任何新键。
   const qaAnswers = createQaHandlers({ tx });
   const annotations = createAnnotationsHandlers();
   let bound = false;
@@ -146,6 +186,8 @@ export default function contribute(server: PluginServerContext, options: Session
     // R110：确认卡片待发（delivery:"pending"）启动恢复扫描——核对时间线补记/同号幂等重投/不明转可重试；
     // 与首次工具/控制访问的 on-demand 核对共用进程内在途表，重复触发幂等合并，失败不影响目标/需求启动。
     void choices.recoverPending(paseo).catch(error => log(`多选卡片启动恢复失败（非致命）：${sanitizeText(error)}`));
+    // R145：启动恢复扫描 staged/journal 遗留草稿；先持久成功证据核对再补提交或清理孤儿，不抢跑。
+    void qaV3!.bind(paseo).then(() => { qaV3!.startRecovery(paseo); }).catch(error => log(`问答启动恢复失败（非致命）：${sanitizeText(error)}`));
     return true;
   };
 
@@ -157,16 +199,15 @@ export default function contribute(server: PluginServerContext, options: Session
       const afterRequirements = { ...request, ...(withRequirements ?? {}) } as typeof request;
       const withChoices = await choices.openBefore({ request: afterRequirements });
       const afterChoices = { ...afterRequirements, ...(withChoices ?? {}) } as typeof request;
-      const withQaAnswers = await qaAnswers.openBefore({ request: afterChoices });
-      const base = { ...afterChoices, ...(withQaAnswers ?? {}) } as typeof request;
-      const withGoal = goal.onOpenBefore(base);
-      return withGoal ?? withQaAnswers ?? withChoices ?? withRequirements;
+      const withGoal = goal.onOpenBefore(afterChoices);
+      return withGoal ?? withChoices ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
       // R125：尽早记录回合起始时钟（纯内存），供回合结束判断卡片 createdAt 是否落在本回合。
       askGuard.onTurnBefore(event);
       await requirements.turnBefore(event, context);
+      await qaV3!.onTurnBefore(event as any);
       await goal.onTurnBefore(event);
     }),
     server.addHook("agent.turn.after", async (event, context) => {
@@ -174,6 +215,8 @@ export default function contribute(server: PluginServerContext, options: Session
       // 派单 77（R24）：需求停滞累计先行（与目标共用同一按 agentId 串行事务队列），
       // 目标续跑附带的未闭索引因此反映本回合累计后的最新停滞轮数。
       await requirements.turnAfter(event, context);
+      // R145：问答完稿提交必须先于 goal reconcile（提交后新卡正式可见，R125 ask guard 不误判漏发卡）。
+      await qaV3!.onTurnAfter(event as any);
       await goal.onTurnAfter(event);
       // R125 r2：提问未发卡粗筛与目标续跑/R112 的合并、独立发送、pending 重试全部由
       // goal.onTurnAfter 内的 GoalEngine reconcile 单一协调，此处不再另发第二条提醒。
@@ -182,6 +225,7 @@ export default function contribute(server: PluginServerContext, options: Session
       bind(context.paseo);
       await requirements.archiveAfter(event, context);
       await choices.archiveAfter(event, context);
+      await qaV3!.archiveAfter(event as any);
       await annotations.archiveAfter(event);
       try {
         await goal.archive(event.agent.id);
@@ -205,6 +249,14 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(qaAnswersRpc, async (input, context) => {
     bind(context.paseo);
     return qaAnswers.control(input, context);
+  });
+  server.handle(qaControlRpc, async (input, context) => {
+    bind(context.paseo);
+    return qaV3!.control(input as any, context);
+  });
+  server.handle(qaImageReadRpc, async (input, context) => {
+    bind(context.paseo);
+    return qaV3!.imageRead(input as any, context);
   });
   server.handle(goalControlRpc, async (input, context) => {
     bind(context.paseo);
@@ -251,6 +303,7 @@ export default function contribute(server: PluginServerContext, options: Session
     await Promise.allSettled(pendingLoops.map(loop => loop.stop()));
     for (const unhook of unhooks) unhook();
     await askGuard.dispose();
+    await qaV3?.dispose();
     await requirements.dispose();
     await choices.dispose();
     await qaAnswers.dispose();

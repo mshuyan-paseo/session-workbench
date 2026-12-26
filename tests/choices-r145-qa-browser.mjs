@@ -1,0 +1,515 @@
+import { build } from 'esbuild';
+import { createServer } from 'node:http';
+import { mkdir, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+import { launchHeadlessChromium } from './launch-chromium.mjs';
+import { sanitizeError } from '../shared/sanitize.ts';
+import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
+
+/**
+ * R145 真实无头 Edge/Chromium E2E（真实生产 client/qa/* + ChoiceCardSurface 焦点模式 + 官方 SDK 贡献）：
+ *  - 胶囊：橙 statusWarning「问答 · N」→ 蓝 accent「问答 · N」→ 仅历史安静 foregroundMuted「问答」→ 空/归档隐藏；
+ *  - 极简单列：橙先蓝后 updatedAt 倒序、单行状态点+标题、无 ID/角标/分区、已处理默认收起可展开、点行 openScreen；
+ *  - 全屏专注页：完整未改写 user/AI 原文（真实官方 Markdown 替身）、本地图片懒加载缩略图/blob URL/点击大图预览/Esc 关闭；
+ *  - 单行 [✓ 已读][继续追问… ↑]；追问失败 inline 脱敏不跳转；Ctrl+Enter 成功自动 openAgent + 底部轻提示；
+ *  - 待选卡片自然衔接 AI 原文下、透明无外层卡片；[暂不处理][提交] 本地暂缓不写不发；主提交真实携带默认勾选+备注；
+ *  - 回主会话轻提示「还有 N 条待查看 · 看下一条」橙优先跳过已处理；已读清零自动消失；
+ *  - 390 手机 + 1280 桌面 + 1440 宽屏 × 浅/深主题：零 console/page error、零横向溢出、可读性扫描零违规。
+ */
+const bundle = await build({
+  entryPoints: ['tests/qa-v3-fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
+  plugins: [{
+    name: 'r145-qa-v3-host',
+    setup(builder) {
+      builder.onResolve({ filter: /^(choices-test-host|react-native|@getpaseo\/plugin(?:\/client(?:\/ui)?)?)$/ }, () => ({ path: 'host', namespace: 'r145-test' }));
+      builder.onLoad({ filter: /.*/, namespace: 'r145-test' }, async () => ({ contents: await readFile('tests/choices-host.jsx', 'utf8'), loader: 'jsx', resolveDir: process.cwd() }));
+    },
+  }],
+});
+const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;max-width:100%;}body{font:16px system-ui;background:#f5f5f6;color:#252529;} *{box-sizing:border-box;} button{font:inherit;}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
+const server = createServer((_req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const url = `http://127.0.0.1:${server.address().port}`;
+const evidenceDir = process.env.R145_EVIDENCE_DIR?.trim() || join(tmpdir(), 'session-workbench-r145-evidence');
+await mkdir(evidenceDir, { recursive: true });
+
+const browser = await launchHeadlessChromium();
+let count = 0;
+const failures = [];
+const runtimeErrors = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    console.log(`PASS ${++count}: ${name}`);
+  } catch (error) {
+    const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
+    failures.push({ name, message });
+    console.error(`FAIL: ${name}\n  ${process.env.R145_RAW_ERROR ? String(error?.message ?? error).slice(0, 5000) : message}`);
+  }
+}
+
+const VIEWPORTS = [
+  { tag: 'mobile-light', viewport: { width: 390, height: 844 }, mode: 'light', compact: true, isMobile: true, hasTouch: true },
+  { tag: 'mobile-dark', viewport: { width: 390, height: 844 }, mode: 'dark', compact: true, isMobile: true, hasTouch: true },
+  { tag: 'desktop-light', viewport: { width: 1280, height: 900 }, mode: 'light', compact: false },
+  { tag: 'desktop-dark-wide', viewport: { width: 1440, height: 900 }, mode: 'dark', compact: false },
+];
+const rgb = hex => { const [r, g, b] = hexToRgb(hex); return `rgb(${r}, ${g}, ${b})`; };
+
+const RICH_PARAS = Array.from({ length: 12 }, (_, i) =>
+  `第 ${i + 1} 段核对：这是一段有意拉长的 AI 原文，用于验证专注页完整保留、纵向滚动与阅读舒适度；包含 **关键结论 ${i + 1}** 与行内代码 \`SESSION_WORKBENCH_QA_V3_ORIGINAL_TEXT_${i + 1}\`，绝不会被截断或改写成摘要。`).join('\n\n');
+const RICH_AI = [
+  '### 发布前核对结论',
+  '',
+  '可以上线，但建议 **先灰度再全量**，并保留可回滚依据：',
+  '',
+  '- 配置 `session-workbench-qa-v3` 与旧键完全隔离',
+  '- 长标识符 `veryLongInlineIdentifierForNarrowViewportWrappingTest145` 在 390px 也必须自动换行',
+  '- 所有原文逐字保留，不做摘要或标题改写',
+  '',
+  '```ts',
+  'const release = { window: "22:00", rollback: true, qa: "v3-original-text" };',
+  '```',
+  '',
+  RICH_PARAS,
+  '',
+  '最后一段核对结论：END_OF_LONG_ORIGINAL_ANSWER_R145。',
+].join('\n');
+const LONG_USER = [
+  '请帮我核对这份发布配置是否可以直接上线：',
+  '第一段：主站灰度 5%，观察十五分钟错误率和延迟。',
+  '第二段：如果错误率高于基线就立即回滚，回滚脚本已经由值班同学确认。',
+  '第三段：正文中的 `inline_code_should_wrap_in_narrow_mobile_viewport_without_horizontal_overflow` 与 **加粗重点** 都是用户原文的一部分。',
+  '用户原文最后一句：USER_ORIGINAL_TAIL_R145。',
+].join('\n\n');
+
+function topicOf(n, opts = {}) {
+  const now = Date.now();
+  return {
+    topicId: `qa-${n}`, seq: n, title: opts.title, createdAt: now - 20_000 + n, updatedAt: opts.updatedAt ?? now - 1000 + n,
+    settledAt: opts.settledAt ?? null, revision: 1, unreadAssistant: opts.unreadAssistant ?? true,
+    awaiting: opts.awaiting ?? null, turnCount: 1, turnIds: [`t-${n}`], lastAssistantTurnId: `t-${n}`, cardBindings: [],
+  };
+}
+function cardOf(cardId, title, actions, extra = {}) {
+  const now = Date.now();
+  return {
+    cardId, inputKey: `qa-input-${cardId}`, title, hint: extra.hint ?? '选择后提交即可继续，原文与选择会一并保留。', mode: extra.mode ?? 'multi',
+    allowNote: extra.allowNote ?? true, groups: [],
+    items: extra.items ?? [
+      { id: 'opt-a', label: '今晚 22:00 小流量灰度', description: '先观察错误率与延迟 15 分钟' },
+      { id: 'opt-b', label: '明天 10:00 直接全量', defaultChecked: true, recommended: true, description: '默认推荐窗口，值班同学全程在场' },
+      { id: 'opt-c', label: '周末低峰期再发布' },
+    ],
+    actions, createdAt: now - 3000, expiresAt: now + 600_000, submission: null, resolved: null,
+  };
+}
+function mainScenario() {
+  const now = Date.now();
+  const expiresAt = now + 600_000;
+  const topics = [
+    topicOf(1, { title: '回滚步骤还有哪些？', updatedAt: now - 1000 }),
+    topicOf(2, { title: '这份配置能否直接上线？', updatedAt: now - 500 }),
+    topicOf(3, { title: '请选择发布窗口', updatedAt: now - 200, awaiting: { cardIds: ['c-2'], expiresAt } }),
+    topicOf(4, { title: '旧问题：端口应该怎么选？', updatedAt: now - 3000, unreadAssistant: false, settledAt: now - 2900 }),
+    topicOf(5, { title: '旧问题：运行日志在哪里看？', updatedAt: now - 3500, unreadAssistant: false, settledAt: now - 3400 }),
+  ];
+  return {
+    topics,
+    choices: {
+      version: 1, agentId: 'a1', nextSeq: 3, archivedAt: null, updatedAt: now,
+      cards: { 'c-2': cardOf('c-2', '请选择发布窗口', [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }]) },
+    },
+    rounds: {
+      'qa-2': [{ turnId: 't-long', blocks: [{ kind: 'text', role: 'user', text: LONG_USER }, { kind: 'text', role: 'assistant', text: RICH_AI }, { kind: 'image', role: 'assistant', alt: '发布流程示意图', fileName: 'release-flow.png' }] }],
+      'qa-1': [{ turnId: 't-short', blocks: [{ kind: 'text', role: 'user', text: '回滚步骤还有哪些？' }, { kind: 'text', role: 'assistant', text: '回滚分三步：**先停写流量**，再切回上一版本，最后核对监控指标恢复。' }] }],
+      'qa-3': [{ turnId: 't-orange', blocks: [{ kind: 'text', role: 'user', text: '请帮我确定发布窗口。' }, { kind: 'text', role: 'assistant', text: '请选择发布窗口，我会按你的选择生成发布单和回滚检查表。' }] }],
+    },
+  };
+}
+function deferScenario() {
+  const now = Date.now();
+  const expiresAt = now + 600_000;
+  return {
+    topics: [topicOf(9, { title: '这份变更要不要暂缓处理？', updatedAt: now - 100, awaiting: { cardIds: ['c-9'], expiresAt } })],
+    choices: {
+      version: 1, agentId: 'a1', nextSeq: 10, archivedAt: null, updatedAt: now,
+      cards: { 'c-9': cardOf('c-9', '这份变更要不要暂缓处理？', [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }], { items: [{ id: 'opt-a', label: '保持灰度', defaultChecked: true }] }) },
+    },
+    rounds: { 'qa-9': [{ turnId: 't-defer', blocks: [{ kind: 'text', role: 'user', text: '这份变更要不要暂缓处理？' }, { kind: 'text', role: 'assistant', text: '请你确认是保持灰度还是直接继续。' }] }] },
+  };
+}
+function secondaryScenario() {
+  const now = Date.now();
+  const expiresAt = now + 600_000;
+  return {
+    topics: [topicOf(8, { title: '今天要不要同步给团队？', updatedAt: now - 100, awaiting: { cardIds: ['c-8'], expiresAt } })],
+    choices: {
+      version: 1, agentId: 'a1', nextSeq: 9, archivedAt: null, updatedAt: now,
+      cards: { 'c-8': cardOf('c-8', '今天要不要同步给团队？', [{ id: 'confirm', label: '发送所选', kind: 'primary', submitsSelections: true }, { id: 'skip_today', label: '今天不发', kind: 'secondary', submitsSelections: false }], { items: [{ id: 'opt-a', label: '同步给值班群', defaultChecked: true }] }) },
+    },
+    rounds: { 'qa-8': [{ turnId: 't-secondary', blocks: [{ kind: 'text', role: 'user', text: '今天要不要同步给团队？' }, { kind: 'text', role: 'assistant', text: '请选择同步范围，或选择今天不发。' }] }] },
+  };
+}
+
+async function openClient(view, pageErrors) {
+  const context = await browser.newContext({
+    viewport: view.viewport,
+    ...(view.isMobile ? { isMobile: true, hasTouch: true } : {}),
+    ...(view.hasTouch && !view.isMobile ? { hasTouch: true } : {}),
+  });
+  const page = await context.newPage();
+  page.on('pageerror', error => pageErrors.push(`${view.tag} pageerror: ${error.stack ?? error.message}`));
+  page.on('console', msg => { if (msg.type() === 'error') pageErrors.push(`${view.tag} console.error: ${msg.text()}`); });
+  page.setDefaultTimeout(8000);
+  await page.goto(url);
+  return { context, page };
+}
+
+const pill = page => page.locator('[data-testid="qa-v3-pills"] button');
+const panel = page => page.locator('[data-testid="qa-inbox-root"]');
+const focus = page => page.locator('[data-testid="qa-v3-screen-host"][data-screen="session-workbench-qa-focus"]');
+const toolbar = page => page.locator('[data-testid="qa-focus-toolbar"]');
+async function seed(page, view, spec) {
+  await page.evaluate(({ view, spec }) => {
+    const fixture = window.fixture;
+    fixture.resetUiHost?.();
+    fixture.resetQaV3?.();
+    fixture.setTheme(view.mode);
+    fixture.setLayout({ compact: view.compact, platform: view.compact ? 'ios' : 'web' });
+    fixture.seedQaV3('a1', spec);
+  }, { view: { mode: view.mode, compact: view.compact }, spec });
+}
+async function iconColor(page) {
+  return pill(page).evaluate(el => {
+    const glyph = el.querySelector('[data-icon]');
+    return glyph ? getComputedStyle(glyph).color : null;
+  });
+}
+async function assertNoHorizontalOverflow(page, label) {
+  const m = await page.evaluate(() => ({ innerWidth, docW: document.documentElement.scrollWidth, bodyW: document.body.scrollWidth, docH: document.documentElement.scrollHeight }));
+  assert.ok(m.docW <= m.innerWidth + 1, `${label}: documentElement 不得横向溢出 ${JSON.stringify(m)}`);
+  assert.ok(m.bodyW <= m.innerWidth + 1, `${label}: body 不得横向溢出 ${JSON.stringify(m)}`);
+}
+async function assertFocusToolbarInViewport(page, label) {
+  const box = await toolbar(page).boundingBox();
+  const vp = page.viewportSize();
+  assert.ok(box && box.height >= 40, `${label}: 底部工具栏真实可见 ${JSON.stringify(box)}`);
+  assert.ok(box.y >= -0.5 && box.y + box.height <= vp.height + 0.5, `${label}: 底部工具栏保持在视口底部可见 ${JSON.stringify({ box, vp })}`);
+}
+
+for (const view of VIEWPORTS) {
+  const { tag, mode, viewport } = view;
+  const tokens = mode === 'dark' ? darkTheme : lightTheme;
+  const mutedRgb = hexToRgb(tokens.colors.foregroundMuted);
+  await check(`${tag}: 主会话官方「问答」胶囊橙状态 + 单一极简列表（橙先蓝后倒序/单行/已处理收起展开/无内部 ID）+ 可读性零违规、零横向溢出`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, mainScenario());
+      await pill(page).waitFor({ state: 'visible' });
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 3');
+      assert.equal(await pill(page).getAttribute('aria-label'), '问答 · 3');
+      assert.equal(await iconColor(page), rgb(tokens.colors.statusWarning), '有待选时胶囊图标取 statusWarning 橙');
+      await assertNoHorizontalOverflow(page, `${tag} main`);
+      let scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-main"]'] });
+      assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} main 可读性: ${JSON.stringify(scan)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-main-pill.png`) });
+
+      await pill(page).click();
+      await panel(page).waitFor({ state: 'visible' });
+      const rows = panel(page).locator('[data-testid^="qa-inbox-row-"][role="button"]');
+      assert.equal(await rows.count(), 3, '仅 3 条待处理可见，已处理默认收起');
+      const order = await rows.evaluateAll(els => els.map(el => ({ id: el.getAttribute('data-testid'), text: el.innerText.trim(), dot: el.querySelector('[data-testid$="-dot"]') ? getComputedStyle(el.querySelector('[data-testid$="-dot"]')).backgroundColor : null })));
+      assert.deepEqual(order.map(r => r.id), ['qa-inbox-row-qa-3', 'qa-inbox-row-qa-2', 'qa-inbox-row-qa-1'], '橙待选优先，其后蓝未读按 updatedAt 新→旧');
+      assert.deepEqual(order.map(r => r.text), ['请选择发布窗口', '这份配置能否直接上线？', '回滚步骤还有哪些？'], '每行仅一个简短标题');
+      assert.equal(order[0].dot, rgb(tokens.colors.statusWarning), '橙点 statusWarning');
+      assert.equal(order[1].dot, rgb(tokens.colors.accent), '蓝点 accent');
+      assert.equal(order[2].dot, rgb(tokens.colors.accent));
+      const panelText = await panel(page).innerText();
+      assert.ok(!panelText.includes('qa-3') && !panelText.includes('c-2'), '不显示内部 ID/角标');
+      assert.ok(!panelText.includes('待我处理') && !panelText.includes('AI 回答') && !panelText.includes('待答'), '不显示旧双分区/状态角标');
+      const rowTypography = await rows.first().evaluate(el => { const t = el.querySelector('span'); const cs = getComputedStyle(t); return { whiteSpace: cs.whiteSpace, lineClamp: cs.webkitLineClamp || cs.lineClamp || '', overflow: cs.overflowX, textOverflow: cs.textOverflow, height: t.getBoundingClientRect().height, lineHeight: cs.lineHeight }; });
+      assert.ok(rowTypography.whiteSpace === 'nowrap' || rowTypography.lineClamp === '1' || rowTypography.lineClamp === '1px', `标题单行（nowrap 或 line-clamp:1）: ${JSON.stringify(rowTypography)}`);
+      assert.equal(rowTypography.textOverflow, 'ellipsis', '超长标题省略号');
+      assert.equal(rowTypography.overflow, 'hidden');
+      const toggle = panel(page).locator('[data-testid="qa-inbox-processed-toggle"]');
+      assert.equal((await toggle.innerText()).trim(), '已处理（最近 10 条）', '已处理入口文案');
+      assert.equal(await panel(page).locator('[data-testid="qa-inbox-row-qa-4"]').count(), 0, '已处理默认收起');
+      await toggle.click();
+      assert.equal((await panel(page).locator('[data-testid="qa-inbox-row-qa-4"]').innerText()).trim(), '旧问题：端口应该怎么选？');
+      assert.equal(await panel(page).locator('[data-testid="qa-inbox-row-qa-4"] [data-testid$="-dot"]').count(), 0, '已处理行无状态点');
+      assert.equal(await panel(page).locator('[data-testid="qa-inbox-row-qa-4"]').getAttribute('role'), 'button');
+      const shell = await page.locator('[data-testid="qa-v3-popover-shell"]').boundingBox();
+      assert.ok(shell && shell.x >= -0.5 && shell.x + shell.width <= viewport.width + 0.5, `${tag}: 弹层不横向溢出视口 ${JSON.stringify(shell)}`);
+      await assertNoHorizontalOverflow(page, `${tag} panel`);
+      scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-main"]', '[data-testid="qa-v3-popover-shell"]'] });
+      assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} panel 可读性: ${JSON.stringify(scan)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-inbox-panel.png`) });
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} 首屏/列表零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  await check(`${tag}: 专注页完整原文/真实 Markdown/图片缩略图+blob大图预览/Esc/追问失败 inline 脱敏/Ctrl+Enter 成功自动返回+底部轻提示橙优先`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, mainScenario());
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
+      const firstCalls = await page.evaluate(() => window.fixture.qaV3Calls.map(c => c.input));
+      assert.ok(firstCalls.some(c => c.action === 'get_topic' && c.agentId === 'a1' && c.topicId === 'qa-2'), '点行经官方 openScreen 打开对应主题并 get_topic');
+      const contentText = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
+      assert.ok(contentText.includes('请帮我核对这份发布配置是否可以直接上线：') && contentText.includes('USER_ORIGINAL_TAIL_R145'), '用户原文完整未改写（首尾均在）');
+      const aiMarkers = { heading: contentText.includes('发布前核对结论'), first: contentText.includes('第 1 段核对：'), last: contentText.includes('END_OF_LONG_ORIGINAL_ANSWER_R145') };
+      assert.ok(aiMarkers.heading && aiMarkers.first && aiMarkers.last, `AI 原文全文完整渲染（真实 Markdown 块级输出首尾均在）: ${JSON.stringify(aiMarkers)} len=${contentText.length} head=${contentText.slice(0, 180)} tail=${contentText.slice(-420)}`);
+      assert.ok(contentText.includes('关键结论 12') && contentText.includes('SESSION_WORKBENCH_QA_V3_ORIGINAL_TEXT_12'), '长文最后段落完整无截断');
+      assert.equal(await page.locator('[data-testid="qa-focus-card-c-2"]').count(), 0, '无待选时不渲染卡片');
+      assert.equal(await page.locator('[data-testid="qa-focus-primary"]').count(), 0, '无待选时不出现提交主按钮');
+      const toolbarText = (await toolbar(page).innerText()).replace(/\s+/g, ' ').trim();
+      assert.ok(toolbarText.includes('已读') && toolbarText.includes('↑'), `底部单行 [✓已读][继续追问…↑]: ${toolbarText}`);
+      await page.locator('[data-testid="qa-mark-read"]').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('[data-testid="qa-followup-input"]').isVisible(), true);
+      assert.equal(await page.locator('[data-testid="qa-followup-send"]').isVisible(), true);
+      assert.equal(await page.locator('[data-testid="qa-focus-screen"]').evaluate(el => getComputedStyle(el).backgroundColor), rgb(tokens.colors.surface0), '专注页根背景取 theme surface0');
+      await assertFocusToolbarInViewport(page, tag);
+      const scrollMetrics = await page.evaluate(() => { const sv = document.querySelector('[data-testid="qa-focus-scroll"]'); const content = sv.firstElementChild; return { clientW: sv.clientWidth, scrollW: sv.scrollWidth, contentClientW: content.clientWidth, contentScrollW: content.scrollWidth, clientH: sv.clientHeight, scrollH: sv.scrollHeight }; });
+      assert.ok(scrollMetrics.contentScrollW <= scrollMetrics.contentClientW + 1, `${tag}: 长原文内部不得横向溢出 ${JSON.stringify(scrollMetrics)}`);
+      assert.ok(scrollMetrics.scrollH > scrollMetrics.clientH, `${tag}: 长原文纵向滚动而非截断 ${JSON.stringify(scrollMetrics)}`);
+      await assertNoHorizontalOverflow(page, `${tag} focus long`);
+      const scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-screen-host"]'] });
+      assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} focus 长文可读性: ${JSON.stringify(scan)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-focus-long.png`) });
+
+      // 本地图片懒加载缩略图：blob URL，真实解码
+      const thumb = page.locator('[data-testid="qa-image-t-long-2"]');
+      await thumb.waitFor({ state: 'visible' });
+      const thumbInfo = await thumb.evaluate(el => { const img = el.querySelector('img'); return img ? { src: img.src, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight } : null; });
+      assert.ok(thumbInfo && thumbInfo.src.startsWith('blob:'), `${tag}: 缩略图走 Blob URL ${JSON.stringify(thumbInfo)}`);
+      assert.ok(thumbInfo.naturalWidth > 0 && thumbInfo.naturalHeight > 0, `${tag}: 缩略图真实解码 ${JSON.stringify(thumbInfo)}`);
+      const imageCalls = await page.evaluate(() => window.fixture.qaImageCalls);
+      assert.ok(imageCalls.some(c => c.turnId === 't-long' && c.block === 2 && c.variant === 'thumb' && c.agentId === 'a1' && c.topicId === 'qa-2'), '图片按位置 token 读取，不传路径');
+      await thumb.scrollIntoViewIfNeeded();
+      await thumb.click();
+      const preview = page.locator('[data-testid="qa-image-preview"]');
+      await preview.waitFor({ state: 'visible' });
+      const previewInfo = await preview.locator('img').evaluate(img => ({ src: img.src, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, fit: getComputedStyle(img).objectFit }));
+      assert.ok(previewInfo.src.startsWith('blob:') && previewInfo.naturalWidth > 0, `${tag}: 大图预览真实解码 ${JSON.stringify(previewInfo)}`);
+      assert.equal(previewInfo.fit, 'contain', '大图 contain 完整展示');
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-image-preview.png`) });
+      await page.keyboard.press('Escape');
+      await preview.waitFor({ state: 'detached' });
+      assert.equal(await focus(page).isVisible(), true, 'Esc 先关闭大图，仍留在专注页');
+
+      // 追问失败：inline 脱敏错误，不跳转、不产生 openAgent
+      const rawError = '追问发送失败：token=sk-live-secret-abcdef123456 C:\\Users\\Alice\\AppData\\secret.json alice@example.com';
+      await page.evaluate(msg => window.fixture.failNextQaV3('follow_up', msg), rawError);
+      const input = page.locator('[data-testid="qa-followup-input"]');
+      await input.fill('请再补充回滚验证');
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      const errBox = page.locator('[data-testid="qa-focus-error"]');
+      await errBox.waitFor({ state: 'visible' });
+      const errText = await errBox.innerText();
+      assert.match(errText, /操作失败|发送失败/, `inline 错误可见: ${errText}`);
+      for (const forbidden of ['sk-live-secret', 'abcdef123456', 'Alice', 'secret.json', 'alice@example.com']) assert.equal(errText.includes(forbidden), false, `错误脱敏不得包含 ${forbidden}: ${errText}`);
+      assert.deepEqual(await page.evaluate(() => window.fixture.openAgentCalls), [], '追问失败不得自动返回主会话');
+      assert.equal(await focus(page).isVisible(), true, '错误留在本页 inline');
+      await assertNoHorizontalOverflow(page, `${tag} focus error`);
+
+      // Ctrl+Enter 成功：follow_up 落盘 → 自动 navigation.openAgent 返回主会话；剩余 2 条写轻提示（橙 qa-3 优先于蓝 qa-1）
+      await input.fill('请把回滚步骤按顺序列给我');
+      await input.press('Control+Enter');
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const afterFollow = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+      const followCall = afterFollow.calls.filter(c => c.action === 'follow_up').at(-1);
+      assert.ok(followCall && followCall.topicId === 'qa-2' && followCall.text === '请把回滚步骤按顺序列给我', 'Ctrl+Enter 发出真实 follow_up RPC');
+      assert.deepEqual(afterFollow.open.at(-1), { agentId: 'a1', serverId: 's1' }, '成功后自动 navigation.openAgent 返回主会话');
+      assert.equal(afterFollow.meta['session-workbench-qa'].topics['qa-2'].unreadAssistant, false, '追问成功清除该主题未读');
+      const noticeBtn = page.locator('[data-testid="qa-return-notice-next"]');
+      await noticeBtn.waitFor({ state: 'visible' });
+      assert.equal((await noticeBtn.innerText()).trim(), '还有 2 条待查看 · 看下一条', '回主会话底部轻提示剩余数');
+      const scanFooter = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-main"]'] });
+      assert.ok(scanFooter.scanned > 0 && scanFooter.violations.length === 0, `${tag} 轻提示可读性: ${JSON.stringify(scanFooter)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-return-notice.png`) });
+
+      // 点「看下一条」：跳过已读/已处理与刚读过的 qa-2，橙 qa-3 优先于蓝 qa-1
+      await noticeBtn.click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-orange"]').waitFor({ state: 'visible' });
+      const openCalls = await page.evaluate(() => window.fixture.qaV3Calls.map(c => c.input));
+      assert.equal(openCalls.filter(c => c.action === 'get_topic').at(-1).topicId, 'qa-3', '轻提示下一条橙优先且跳过已处理');
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} 专注页蓝主题链路零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  await check(`${tag}: 待选自然衔接原文下且透明无外层卡片；[暂不处理][提交]；默认勾选+备注真实 submit_choice；轻提示剩余递减至清零；蓝/历史胶囊色与可读性`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, mainScenario());
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
+      const input = page.locator('[data-testid="qa-followup-input"]');
+      await input.fill('请把回滚步骤按顺序列给我');
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-return-notice-next"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-return-notice-next"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-2"]').waitFor({ state: 'visible' });
+      // 原文在卡片上方（文档顺序与几何 y 均如此）
+      const roundBox = await page.locator('[data-testid="qa-round-t-orange"]').boundingBox();
+      const cardBox = await page.locator('[data-testid="qa-focus-card-c-2"]').boundingBox();
+      assert.ok(roundBox && cardBox && roundBox.y + roundBox.height <= cardBox.y + 0.5, `卡片自然衔接在 AI 原文正下方: ${JSON.stringify({ roundBox, cardBox })}`);
+      const cardStyle = await page.locator('[data-testid="qa-focus-card-c-2"]').evaluate(el => { const cs = getComputedStyle(el); return { bg: cs.backgroundColor, borderTop: cs.borderTopWidth }; });
+      assert.ok(cardStyle.bg === 'rgba(0, 0, 0, 0)' || cardStyle.bg === 'transparent', `焦点卡片透明无外层底色: ${JSON.stringify(cardStyle)}`);
+      assert.equal(cardStyle.borderTop, '0px', '焦点卡片无边框');
+      assert.equal(await page.locator('[data-testid="qa-mark-read"]').count(), 0, '有待选时无已读按钮');
+      assert.equal(await page.locator('[data-testid="qa-focus-followup-input"]').count(), 0, '有待选时无追问输入');
+      const defer = page.locator('[data-testid="qa-focus-defer"]');
+      const primary = page.locator('[data-testid="qa-focus-primary"]');
+      assert.equal((await defer.innerText()).trim(), '暂不处理', '无显式 secondary 时次按钮文案');
+      assert.equal((await primary.innerText()).trim(), '提交', '主按钮文案');
+      await assertFocusToolbarInViewport(page, tag);
+      // 默认勾选 opt-b 已选中；填写可选备注，提交携带默认选中+备注
+      const boxState = await page.locator('[data-testid="choice-box-opt-b"]').evaluate(el => el.parentElement?.getAttribute('aria-checked'));
+      assert.equal(boxState, 'true', '默认勾选 opt-b 在真实 DOM 为选中态');
+      await page.locator('textarea[aria-label="补充说明"]').fill('希望周二上午发布');
+      await assertNoHorizontalOverflow(page, `${tag} focus pending`);
+      let scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-screen-host"]'] });
+      assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} 焦点待选页可读性: ${JSON.stringify(scan)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-focus-pending.png`) });
+      await primary.click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const afterSubmit = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions, calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+      const sub = afterSubmit.subs.at(-1);
+      assert.ok(sub, '真实 submit_choice 已提交');
+      assert.equal(sub.topicId, 'qa-3'); assert.equal(sub.cardId, 'c-2'); assert.equal(sub.actionId, 'confirm');
+      assert.deepEqual(sub.selectedIds, ['opt-b'], '提交携带默认勾选 opt-b');
+      assert.equal(sub.note, '希望周二上午发布', '可选备注一并提交');
+      const submitCall = afterSubmit.calls.filter(c => c.action === 'submit_choice').at(-1);
+      assert.ok(submitCall && submitCall.expectedRevision === 1 && submitCall.topicId === 'qa-3');
+      assert.deepEqual(afterSubmit.open.at(-1), { agentId: 'a1', serverId: 's1' });
+      const qaAfter = afterSubmit.meta['session-workbench-qa'];
+      assert.equal(qaAfter.topics['qa-3'].awaiting, null, '阶段一原子清 QA awaiting');
+      assert.ok(qaAfter.topics['qa-3'].settledAt > 0, '已提交主题 settled');
+      assert.equal(qaAfter.review.pendingCount, 0); assert.equal(qaAfter.review.actionableCount, 1, '剩余仅 qa-1 未读');
+      assert.deepEqual(afterSubmit.meta['session-workbench-choices'].cards['c-2'].submission.selectedIds, ['opt-b'], 'choices 卡记录真实提交');
+      // 橙已处理 → 仅剩蓝未读：胶囊 accent「问答 · 1」
+      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button')?.textContent.trim() === '问答 · 1');
+      assert.equal(await iconColor(page), rgb(tokens.colors.accent), '仅蓝未读时胶囊图标 accent');
+      assert.equal((await page.locator('[data-testid="qa-return-notice-next"]').innerText()).trim(), '还有 1 条待查看 · 看下一条', '剩余 1 条轻提示');
+      // 下一条：qa-1 短对话；✓ 已读成功 → remaining 0 清轻提示
+      await page.locator('[data-testid="qa-return-notice-next"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-short"]').waitFor({ state: 'visible' });
+      const shortText = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
+      assert.ok(shortText.includes('回滚步骤还有哪些？') && shortText.includes('回滚分三步') && shortText.includes('先停写流量'), '短原文与 Markdown 加粗文本完整显示');
+      await page.locator('[data-testid="qa-mark-read"]').click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const afterRead = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+      const readCall = afterRead.calls.filter(c => c.action === 'mark_read').at(-1);
+      assert.ok(readCall && readCall.topicId === 'qa-1' && readCall.expectedRevision === 1, '已读携带 topicId + expectedRevision');
+      assert.equal(afterRead.meta['session-workbench-qa'].review.actionableCount, 0, 'remaining 清零');
+      assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '无待处理时轻提示自动消失');
+      // 仅历史已处理：胶囊文案安静「问答」，图标 foregroundMuted
+      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button')?.textContent.trim() === '问答');
+      assert.equal(await iconColor(page), rgb(tokens.colors.foregroundMuted), '仅历史时胶囊图标 foregroundMuted');
+      await assertNoHorizontalOverflow(page, `${tag} main final`);
+      scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-main"]'] });
+      assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} 结束主会话可读性: ${JSON.stringify(scan)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-main-history-only.png`) });
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} 待选提交/已读闭环零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  await check(`${tag}: 默认「暂不处理」= 本地暂缓返回（不 submit_choice、不写 metadata、不发消息、不产生轻提示）`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, deferScenario());
+      await pill(page).waitFor({ state: 'visible' });
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 1');
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-9"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-9"]').waitFor({ state: 'visible' });
+      const defer = page.locator('[data-testid="qa-focus-defer"]');
+      assert.equal((await defer.innerText()).trim(), '暂不处理');
+      const before = await page.evaluate(() => ({ meta: localStorage.getItem('choices.test.meta.a1'), calls: window.fixture.qaV3Calls.length, open: window.fixture.openAgentCalls.length }));
+      await defer.click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const after = await page.evaluate(() => ({ meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'), calls: window.fixture.qaV3Calls.slice(), open: window.fixture.openAgentCalls.slice() }));
+      assert.equal(after.calls.filter(c => c.input.action === 'submit_choice').length, 0, '暂不处理绝不调用 submit_choice');
+      assert.equal(after.calls.length, before.calls, '暂不处理不产生任何新 RPC');
+      assert.deepEqual(after.meta['session-workbench-qa'].topics['qa-9'].awaiting, JSON.parse(before.meta)['session-workbench-qa'].topics['qa-9'].awaiting, '橙待选保持原样');
+      assert.equal(after.meta['session-workbench-choices'].cards['c-9'].submission, null, 'choices 卡保持未提交');
+      assert.equal(after.open.length, before.open + 1, '仅本地 navigation.openAgent 返回');
+      assert.deepEqual(after.open.at(-1), { agentId: 'a1', serverId: 's1' });
+      assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '本地暂缓不产生轻提示');
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 1', '橙待选仍在胶囊计数中');
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} 暂不处理零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  if (tag === 'desktop-light' || tag === 'mobile-dark') {
+    await check(`${tag}: 旧 R50 行动卡显式 secondary 保留语义——「今天不发」沿用标签并提交 skip_today（非提交动作不要求勾选）`, async () => {
+      const pageErrors = [];
+      const { context, page } = await openClient(view, pageErrors);
+      try {
+        await seed(page, view, secondaryScenario());
+        await pill(page).waitFor({ state: 'visible' });
+        await pill(page).click();
+        await panel(page).locator('[data-testid="qa-inbox-row-qa-8"]').click();
+        await focus(page).waitFor({ state: 'visible' });
+        await page.locator('[data-testid="qa-focus-card-c-8"]').waitFor({ state: 'visible' });
+        const defer = page.locator('[data-testid="qa-focus-defer"]');
+        assert.equal((await defer.innerText()).trim(), '今天不发', '显式 secondary 动作沿用其 label');
+        await defer.click();
+        await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+        const after = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions, calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls }));
+        const sub = after.subs.at(-1);
+        assert.ok(sub && sub.topicId === 'qa-8' && sub.cardId === 'c-8' && sub.actionId === 'skip_today', '显式 secondary 经 submit_choice 提交原动作 skip_today');
+        assert.deepEqual(sub.selectedIds, [], '非提交动作不携带选项');
+        assert.deepEqual(after.open.at(-1), { agentId: 'a1', serverId: 's1' });
+        assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '无剩余待处理无轻提示');
+        await context.close();
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+      assert.deepEqual(pageErrors, [], `${tag} 显式 secondary 零 console/page error: ${pageErrors.join('\n')}`);
+    });
+  }
+}
+
+await browser.close();
+await new Promise(resolve => server.close(resolve));
+
+console.log(`\n[choices-r145-qa-browser] ${failures.length === 0 ? 'PASS' : 'FAIL'} ${count} checks passed, ${failures.length} failure(s), evidence: ${evidenceDir}`);
+if (failures.length > 0) {
+  console.error(JSON.stringify(failures.map(f => ({ name: f.name, message: f.message.slice(0, 600) })), null, 2));
+  process.exit(1);
+}

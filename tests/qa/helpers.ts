@@ -1,0 +1,362 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
+import { createChoiceHandlers } from "../../server/choices/index.ts";
+import { createQaV3Handlers } from "../../server/qa/v3.ts";
+import { CHOICES_TOOL, RESOLVE_CHOICES_TOOL } from "../../shared/choices.ts";
+
+/**
+ * R145 QA v3 集成测试夹具：真实 MetadataTransactionManager + 真实 choices/QA 服务，
+ * 仅替换宿主 PaseoApi（agent.metadata 新鲜读写、timeline.refetch、send、list）。
+ */
+export type HookFn = (...args: any[]) => any;
+
+export interface FakeQaAgent {
+  id: string;
+  cwd: string;
+  status: string;
+  activeTurn: { turnId: string; startedAt: string | null } | null;
+  metadata: Record<string, unknown>;
+  labels: Record<string, string>;
+  parentAgentId?: string | null;
+  parentAgent?: unknown;
+  background?: boolean;
+  archivedAt?: string | null;
+  deleted?: boolean;
+}
+
+export interface TimelineEntryLike {
+  turnId?: string | null;
+  seqStart: number;
+  seqEnd?: number;
+  provider?: string;
+  timestamp?: string;
+  item: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export function userEntry(turnId: string, seq: number, text: string, extra: Record<string, unknown> = {}): TimelineEntryLike {
+  return {
+    turnId, seqStart: seq, seqEnd: seq, provider: "test", timestamp: new Date().toISOString(),
+    item: { type: "user_message", text, messageId: `m-${turnId}-${seq}`, ...extra },
+  };
+}
+
+export function assistantEntry(turnId: string, seq: number, text: string, extra: Record<string, unknown> = {}): TimelineEntryLike {
+  return {
+    turnId, seqStart: seq, seqEnd: seq, provider: "test", timestamp: new Date().toISOString(),
+    item: { type: "assistant_message", text, messageId: `a-${turnId}-${seq}`, ...extra },
+  };
+}
+
+export function toolEntry(
+  turnId: string,
+  seq: number,
+  input: unknown,
+  opts: { callId?: string; status?: string; error?: unknown; form?: "antigravity" | "dsh" } = {},
+): TimelineEntryLike {
+  const callId = opts.callId ?? `call-${turnId}-${seq}`;
+  const status = opts.status ?? "completed";
+  const error = opts.error === undefined ? null : opts.error;
+  const item: Record<string, any> = {
+    type: "tool_call",
+    callId,
+    status,
+    error,
+    detail: { type: "unknown", input, output: null },
+  };
+  if ((opts.form ?? "dsh") === "antigravity") {
+    item.name = `paseo.${CHOICES_TOOL}`;
+    item.mcp = { server: "paseo", tool: CHOICES_TOOL };
+  } else {
+    item.name = `mcp__paseo__${CHOICES_TOOL}`;
+  }
+  return { turnId, seqStart: seq, seqEnd: seq, provider: "test", timestamp: new Date().toISOString(), item };
+}
+
+export function rawEntry(turnId: string, seq: number, item: Record<string, unknown>): TimelineEntryLike {
+  return { turnId, seqStart: seq, seqEnd: seq, provider: "test", timestamp: new Date().toISOString(), item };
+}
+
+export function payloadOf(entries: unknown[], extra: Record<string, unknown> = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  const first = list[0] as any;
+  const last = list[list.length - 1] as any;
+  const payload = {
+    type: "fetch_agent_timeline_response",
+    agentId: "test", direction: "tail", projection: "projected",
+    entries: list,
+    hasOlder: false, hasNewer: false,
+    startCursor: first ? { epoch: "e1", seq: first.seqStart } : null,
+    endCursor: last ? { epoch: "e1", seq: last.seqEnd ?? last.seqStart } : null,
+    error: null,
+    ...extra,
+  };
+  // 真实 refetch 返回扁平 payload（entries/hasOlder/startCursor/error 在顶层）；
+  // 同时保留 payload 包裹兼容旧读取方（读取器优先解包 .payload）。
+  return { ...payload, payload };
+}
+
+export function validCardInput(overrides: Record<string, unknown> = {}) {
+  return {
+    title: "选择发布方案",
+    items: [
+      { id: "opt-a", label: "方案 A" },
+      { id: "opt-b", label: "方案 B", defaultChecked: true },
+    ],
+    actions: [
+      { id: "send_selected", label: "发送所选", kind: "primary", submitsSelections: true },
+      { id: "skip_today", label: "今天不发", kind: "secondary", submitsSelections: false },
+    ],
+    ...overrides,
+  };
+}
+
+export function createFakeQaPaseo() {
+  const agents = new Map<string, FakeQaAgent>();
+  const calls = {
+    refresh: [] as string[],
+    setMetadata: [] as Array<{ agentId: string; patch: Record<string, unknown> }>,
+    send: [] as Array<{ agentId: string; text: string; messageId?: string; activeTurnBehavior?: string }>,
+    timelineRefetch: [] as Array<{ agentId: string; options: any }>,
+  };
+  let sendFailure: Error | null = null;
+  let sendImpl: ((agentId: string, text: string, options?: any) => Promise<void> | void) | null = null;
+  let writeFailure: Error | null = null;
+  let refreshFailure: Error | null = null;
+  const timelineQueues = new Map<string, any[]>();
+  const timelineEntries = new Map<string, TimelineEntryLike[]>();
+  let timelineFailure: Error | null = null;
+
+  const ensure = (agentId: string): FakeQaAgent => {
+    let record = agents.get(agentId);
+    if (!record) {
+      record = { id: agentId, cwd: process.cwd(), status: "idle", activeTurn: null, metadata: {}, labels: {} };
+      agents.set(agentId, record);
+    }
+    return record;
+  };
+
+  const snapshotOf = (agentId: string) => {
+    const r = agents.get(agentId);
+    if (!r || r.deleted) return null;
+    return {
+      id: r.id,
+      cwd: r.cwd,
+      status: r.status,
+      activeTurn: r.activeTurn,
+      metadata: structuredClone(r.metadata),
+      labels: { ...r.labels },
+      parentAgentId: r.parentAgentId ?? null,
+      ...(r.parentAgent !== undefined ? { parentAgent: r.parentAgent } : {}),
+      background: r.background ?? false,
+      archivedAt: r.archivedAt ?? null,
+    };
+  };
+
+  const api = {
+    agents: {
+      async list(_opts?: any) {
+        const entries: Array<{ agent: any }> = [];
+        for (const id of agents.keys()) {
+          const snap = snapshotOf(id);
+          if (snap) entries.push({ agent: snap });
+        }
+        return { entries, pageInfo: { hasMore: false }, requestId: "test" };
+      },
+      ref(agentId: string) {
+        return {
+          id: agentId,
+          async refresh() {
+            calls.refresh.push(agentId);
+            if (refreshFailure) throw refreshFailure;
+            const snap = snapshotOf(agentId);
+            if (!snap) return null;
+            return { agent: snap, project: null };
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            calls.setMetadata.push({ agentId, patch: structuredClone(patch) });
+            if (writeFailure) { const failure = writeFailure; writeFailure = null; throw failure; }
+            const record = ensure(agentId);
+            if (record.deleted) throw new Error(`agent ${agentId} missing`);
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete record.metadata[k];
+              else record.metadata[k] = structuredClone(v);
+            }
+          },
+          async send(text: string, options?: any) {
+            calls.send.push({ agentId, text, messageId: options?.messageId, activeTurnBehavior: options?.activeTurnBehavior });
+            if (sendFailure) { const e = sendFailure; sendFailure = null; throw e; }
+            if (sendImpl) { await sendImpl(agentId, text, options); return; }
+          },
+          queue: { async list() { return { items: [] }; } },
+          timeline: {
+            async refetch(options?: any) {
+              calls.timelineRefetch.push({ agentId, options: options ?? {} });
+              if (timelineFailure) throw timelineFailure;
+              const queue = timelineQueues.get(agentId);
+              if (queue && queue.length > 0) {
+                const next = queue.shift();
+                if (next instanceof Error) throw next;
+                return next;
+              }
+              const all = timelineEntries.get(agentId) ?? [];
+              const direction = options?.direction ?? "tail";
+              if (direction === "tail") {
+                if (all.length === 0) return payloadOf([]);
+                const limit = typeof options?.limit === "number" ? options.limit : 20;
+                if (options?.wholeTurns === true && limit === 1) {
+                  const lastTurn = all[all.length - 1]!.turnId;
+                  const turnEntries = all.filter(e => e.turnId === lastTurn);
+                  return payloadOf(turnEntries, { hasOlder: all.some(e => e.turnId !== lastTurn) });
+                }
+                return payloadOf(all.slice(-limit));
+              }
+              const cursorSeq = options?.cursor?.seq;
+              if (typeof cursorSeq === "number") {
+                const older = all.filter(e => (e.seqEnd ?? e.seqStart) < cursorSeq);
+                const limit = typeof options?.limit === "number" ? options.limit : 20;
+                if (options?.wholeTurns === true && limit === 1 && older.length > 0) {
+                  const prevTurn = older[older.length - 1]!.turnId;
+                  const turnEntries = all.filter(e => e.turnId === prevTurn);
+                  return payloadOf(turnEntries, { hasOlder: all.some(e => e.turnId !== prevTurn) });
+                }
+                return payloadOf(older.slice(-limit));
+              }
+              return payloadOf(all);
+            },
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    api, agents, calls, ensure, snapshotOf, timelineEntries, timelineQueues,
+    failNextSend(message: string) { sendFailure = new Error(message); },
+    setSendImpl(impl: typeof sendImpl) { sendImpl = impl; },
+    failNextWrite(message: string) { writeFailure = new Error(message); },
+    failNextRefresh(message: string) { refreshFailure = new Error(message); },
+    setTimelineFailure(error: Error | null) { timelineFailure = error; },
+    setTimeline(agentId: string, entries: TimelineEntryLike[]) { timelineEntries.set(agentId, entries); },
+    enqueueTimeline(agentId: string, response: any) {
+      const q = timelineQueues.get(agentId) ?? [];
+      q.push(response);
+      timelineQueues.set(agentId, q);
+    },
+    metadataOf(agentId: string) { return ensure(agentId).metadata; },
+    hookAgent(agentId: string) {
+      const r = ensure(agentId);
+      return {
+        id: agentId, metadata: structuredClone(r.metadata), workspaceId: null, parentAgentId: r.parentAgentId ?? null,
+        provider: "test", cwd: r.cwd, title: null, background: r.background ?? false,
+      };
+    },
+  };
+}
+
+export type FakeQaPaseo = ReturnType<typeof createFakeQaPaseo>;
+
+export interface QaHarnessOptions {
+  now?: () => number;
+  archiveRoot?: string;
+  retryDelaysMs?: number[];
+  stagingTtlMs?: number;
+  continuationWindowMs?: number;
+  recoverySweepMs?: number;
+  log?: (line: string) => void;
+  /** 兼容旧 choices 包装使用；默认走 R145 staged 流程。 */
+  legacyImmediate?: boolean;
+}
+
+export async function createQaHarness(options: QaHarnessOptions = {}) {
+  const paseo = createFakeQaPaseo();
+  const ownArchive = options.archiveRoot === undefined;
+  const archiveRoot = options.archiveRoot ?? mkdtempSync(join(tmpdir(), "sw-qa-v3-"));
+  const tx = new MetadataTransactionManager(paseo.api.agents as any);
+  let choices: ReturnType<typeof createChoiceHandlers>;
+  const hooks = new Map<string, HookFn>();
+  const handlers = new Map<string, HookFn>();
+  const server = {
+    addHook(name: string, fn: HookFn) { hooks.set(name, fn); return () => hooks.delete(name); },
+    handle(contract: { name: string }, fn: HookFn) { handlers.set(contract.name, fn); },
+  } as unknown as PluginServerContext;
+  const qa = createQaV3Handlers({
+    tx,
+    ...(options.now ? { now: options.now } : {}),
+    archiveRoot,
+    ...(options.retryDelaysMs ? { retryDelaysMs: options.retryDelaysMs } : {}),
+    ...(options.stagingTtlMs !== undefined ? { stagingTtlMs: options.stagingTtlMs } : {}),
+    ...(options.continuationWindowMs !== undefined ? { continuationWindowMs: options.continuationWindowMs } : {}),
+    ...(options.recoverySweepMs !== undefined ? { recoverySweepMs: options.recoverySweepMs } : {}),
+    log: options.log ?? (() => {}),
+    onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
+    submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),
+  });
+  choices = createChoiceHandlers({
+    tx,
+    ...(options.legacyImmediate ? {} : {
+      stageChoice: (_paseo: any, agentId: string, input: any) => qa.stageChoice(agentId, input),
+      resolveStaged: (paseo: any, agentId: string, input: any) => qa.resolveStaged(paseo, agentId, input),
+    }),
+    onChoicesChanged: (agentId: string) => { void qa.reconcileChoices(agentId).catch(() => {}); },
+    onDeliveryStateChanged: (agentId: string) => { void qa.reconcileChoices(agentId).catch(() => {}); },
+  });
+  await qa.bind(paseo.api as any);
+  const request = {
+    background: false, purpose: "interactive", labels: {}, agentId: "a1", workspaceId: "w1", provider: "test", cwd: process.cwd(), title: null, reason: "create", metadata: {}, appendSystemPrompt: [], tools: [], mcpServers: {}, env: {},
+    capabilities: { tools: true, appendSystemPrompt: true, mcpServers: true, disabledTools: [] },
+  };
+  const opened = await choices.openBefore({ request } as any) as { tools: Array<{ name: string; execute: HookFn }>; appendSystemPrompt?: string[] } | undefined;
+  const tools = opened?.tools ?? [];
+  const toolContext = (agentId: string) => ({ agent: { id: agentId }, paseo: paseo.api, notifications: {}, signal: new AbortController().signal }) as any;
+  const callTool = async (name: string, agentId: string, input: unknown) => {
+    const tool = tools.find(t => t.name === name);
+    if (!tool) throw new Error(`tool ${name} not attached (got ${tools.map(t => t.name).join(",")})`);
+    const result = await tool.execute(input, toolContext(agentId)) as { structuredContent?: any; text?: string; isError?: boolean };
+    return { ...(result.structuredContent ?? { text: result.text }), isError: result.isError ?? false };
+  };
+  const requestChoices = (agentId: string, input: unknown) => callTool(CHOICES_TOOL, agentId, input);
+  const resolveChoices = (agentId: string, input: unknown) => callTool(RESOLVE_CHOICES_TOOL, agentId, input);
+  const callControl = (input: unknown) => qa.control(input as any, { paseo: paseo.api } as any) as Promise<any>;
+  const callImage = (input: unknown) => qa.imageRead(input as any, { paseo: paseo.api } as any) as Promise<any>;
+  const turnBefore = async (agentId: string, turnId: string | null) => {
+    paseo.ensure(agentId);
+    await qa.onTurnBefore({ agent: paseo.hookAgent(agentId) as any, turnId });
+  };
+  const turnAfter = async (agentId: string, turnId: string | null, outcome: any = { kind: "completed" }) => {
+    paseo.ensure(agentId);
+    await qa.onTurnAfter({ agent: paseo.hookAgent(agentId) as any, turnId, outcome } as any);
+  };
+  const archiveAfter = async (agentId: string) => {
+    const agent = paseo.hookAgent(agentId);
+    paseo.ensure(agentId).archivedAt = new Date().toISOString();
+    await qa.archiveAfter({ agent: agent as any, archivedAt: new Date().toISOString() } as any);
+  };
+  return {
+    paseo, tx, qa, choices, handlers, hooks, archiveRoot, opened, tools, request,
+    callTool, requestChoices, resolveChoices, callControl, callImage, turnBefore, turnAfter, archiveAfter,
+    startTurn(agentId: string, turnId: string, status = "running") {
+      const r = paseo.ensure(agentId);
+      r.activeTurn = { turnId, startedAt: new Date().toISOString() };
+      r.status = status;
+    },
+    endTurn(agentId: string, status = "idle") {
+      const r = paseo.ensure(agentId);
+      r.activeTurn = null;
+      r.status = status;
+    },
+    async dispose() {
+      await choices.dispose();
+      await qa.dispose();
+      await tx.dispose();
+      if (ownArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
+    },
+  };
+}
+
+export type QaHarness = Awaited<ReturnType<typeof createQaHarness>>;
+
+export const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));

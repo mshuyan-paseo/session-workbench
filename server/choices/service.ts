@@ -35,12 +35,25 @@ export interface ChoiceServiceOptions {
   send: ChoiceSend;
   /** R50：每次创建/提交/撤回/落盘后主动通知目标引擎立即重评估并刷新定时器。 */
   onChoicesChanged?: (agentId: string) => void;
+  /** R145：两阶段发送真实结果（sent/failed）通知 QA reconcile（发送失败需把主题重新标回待处理可重试）。 */
+  onDeliveryStateChanged?: (agentId: string, cardId: string, delivery: "pending" | "sent" | "failed") => void;
   /** 发送有界超时（毫秒）；测试注入短超时，生产默认 CHOICE_SEND_TIMEOUT_MS。 */
   sendTimeoutMs?: number;
   /** R110：只读宿主时间线核对确定性 messageId 是否已送达（createChoiceHandlers 注入真实 refetch）。 */
   probeDelivery?: ChoiceDeliveryProbe;
   /** R110：启动扫描枚举代理（真实实现经 paseo.agents.list 分页读取，只处理带 choices metadata 的代理）。 */
   listAgents?: () => Promise<readonly ChoiceRecoveryAgent[]>;
+}
+
+/** R145 阶段一原子协同钩子：与 choices 提交同一事务/同一次 setMetadata 写入 QA 键。 */
+export interface ChoiceSubmitStageHooks {
+  augmentStageOne?: (
+    recordedDoc: ChoicesDoc,
+    card: StoredChoiceCard,
+    submission: ChoiceSubmission,
+    now: number,
+  ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
+  onStageOne?: (pendingView: ChoiceCardView, completion: Promise<ChoiceCardView>) => void;
 }
 
 export interface ChoiceResolveOutcome {
@@ -87,6 +100,7 @@ export class ChoiceService {
   private store: ChoiceStore;
   private send: ChoiceSend;
   private onChoicesChanged: ((agentId: string) => void) | undefined;
+  private onDeliveryStateChanged: ((agentId: string, cardId: string, delivery: "pending" | "sent" | "failed") => void) | undefined;
   private sendTimeoutMs: number;
   private probeDelivery: ChoiceDeliveryProbe | undefined;
   private listAgents: (() => Promise<readonly ChoiceRecoveryAgent[]>) | undefined;
@@ -102,6 +116,7 @@ export class ChoiceService {
     this.store = store;
     this.send = options.send;
     this.onChoicesChanged = options.onChoicesChanged;
+    this.onDeliveryStateChanged = options.onDeliveryStateChanged;
     this.probeDelivery = options.probeDelivery;
     this.listAgents = options.listAgents;
     const rawTimeout = options.sendTimeoutMs;
@@ -141,6 +156,10 @@ export class ChoiceService {
 
   private notifyChanged(agentId: string): void {
     try { this.onChoicesChanged?.(agentId); } catch { /* 目标重评估通知失败绝不影响卡片落盘结果 */ }
+  }
+
+  private notifyDelivery(agentId: string, cardId: string, delivery: "pending" | "sent" | "failed"): void {
+    try { this.onDeliveryStateChanged?.(agentId, cardId, delivery); } catch { /* 投递结果通知失败绝不影响卡片落盘结果 */ }
   }
 
   private viewsOf(doc: ChoicesDoc | null, now: number): ChoiceCardView[] {
@@ -284,6 +303,7 @@ export class ChoiceService {
         };
         const next: ChoicesDoc = { ...fresh, cards: { ...fresh.cards, [cardId]: sentCard }, updatedAt: now };
         await this.store.writeDocLocked(agentId, next);
+        this.notifyDelivery(agentId, cardId, "sent");
         return { view: deriveChoiceCardView(sentCard, now, next.archivedAt !== null), persisted: true, changed: true };
       });
       if (outcome.changed && options.suppressNotify !== true) this.notifyChanged(agentId);
@@ -325,6 +345,7 @@ export class ChoiceService {
         };
         const next: ChoicesDoc = { ...fresh, cards: { ...fresh.cards, [cardId]: failedCard }, updatedAt: now };
         await this.store.writeDocLocked(agentId, next);
+        this.notifyDelivery(agentId, cardId, "failed");
         return { view: deriveChoiceCardView(failedCard, now, next.archivedAt !== null), persisted: true, changed: true };
       });
       return outcome;
@@ -446,7 +467,7 @@ export class ChoiceService {
   }
 
   /** 提交：首写获胜、幂等、send 失败可重试（messageId 不变）；两阶段落盘/外发，RPC 返回即状态已落盘。 */
-  async submit(agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note?: string): Promise<ChoiceCardView> {
+  async submit(agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note?: string, stageHooks?: ChoiceSubmitStageHooks): Promise<ChoiceCardView> {
     // ---------- 阶段 1：短事务（只做校验 + 只落盘 pending；登记/合并进程内在途 attempt），不 await send ----------
     const prepared = await this.store.transaction(agentId, async (): Promise<PreparedSubmit> => {
       const doc = await this.store.readDocLocked(agentId);
@@ -476,7 +497,8 @@ export class ChoiceService {
         const retrySubmission: ChoiceSubmission = { ...card.submission, delivery: "pending", sendFailed: false };
         const retryCard: StoredChoiceCard = { ...card, submission: retrySubmission };
         const retryDoc: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: retryCard }, updatedAt: now };
-        await this.store.writeDocLocked(agentId, retryDoc);
+        const retryExtra = await stageHooks?.augmentStageOne?.(retryDoc, retryCard, retrySubmission, now);
+        await this.store.writeDocLocked(agentId, retryDoc, retryExtra);
         const attempt = this.createAttempt();
         // R117 M-01/O-01：阶段一落盘 pending 即通知；锁外先经统一核对，再决定补记 sent 或同号重发。
         attempt.stageOneNotified = true;
@@ -527,7 +549,8 @@ export class ChoiceService {
       // 先落盘「选择已记录、回传在途」，事务提交即释放锁；发送在锁外进行。
       const recordedCard: StoredChoiceCard = { ...card, submission };
       const recorded: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: recordedCard }, updatedAt: now };
-      await this.store.writeDocLocked(agentId, recorded);
+      const recordedExtra = await stageHooks?.augmentStageOne?.(recorded, recordedCard, submission, now);
+      await this.store.writeDocLocked(agentId, recorded, recordedExtra);
       const attempt = this.createAttempt();
       attempt.stageOneNotified = true;
       this.inFlight.set(key, attempt);
@@ -538,6 +561,11 @@ export class ChoiceService {
     if (prepared.kind === "join") return prepared.attempt.promise;
     // R117 O-01：阶段一事务提交后立即同步通知目标引擎重评估（不等 promoteSent/markFailed/20s 超时窗）。
     if (prepared.attempt.stageOneNotified) this.notifyChanged(agentId);
+    if (stageHooks?.onStageOne) {
+      try {
+        stageHooks.onStageOne(this.submissionView(prepared.card, prepared.submission, "pending"), prepared.attempt.promise);
+      } catch { /* 通知失败不影响两阶段发送 */ }
+    }
     if (this.disposed) {
       // dispose 发生在阶段一落盘/登记竞态窗口：立即收敛为 sending 投影，不启动发送，不泄漏 attempt。
       const pendingView = this.submissionView(prepared.card, prepared.submission, "pending");

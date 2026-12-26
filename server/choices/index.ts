@@ -2,7 +2,7 @@ import type { PluginHandlerContext, PluginHookContext, PluginHookPayload, Plugin
 import { buildChoicePrompt, CHOICES_METADATA_KEY, choicesRpc, shouldInjectChoiceTools, type ChoiceControlInput, type ChoiceControlOutput } from "../../shared/choices.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
-import { createChoiceTools } from "./agent-tools.ts";
+import { createChoiceTools, type ChoiceToolDelegates } from "./agent-tools.ts";
 import { ChoiceService, type ChoiceRecoveryAgent } from "./service.ts";
 import { ChoiceStore } from "./store.ts";
 import { probeChoiceTimelineDelivery } from "./delivery-probe.ts";
@@ -13,6 +13,11 @@ export interface ChoiceServerOptions {
   tx?: MetadataTransactionManager;
   /** R50：卡片创建/提交/撤回后通知目标引擎立即重评估并刷新定时器。 */
   onChoicesChanged?: (agentId: string) => void;
+  /** R145：发送终态通知（sent/failed）供 QA reconcile；旧测试不注入时零影响。 */
+  onDeliveryStateChanged?: (agentId: string, cardId: string, delivery: "pending" | "sent" | "failed") => void;
+  /** R145：生产统一入口注入的 QA v3 暂存/草稿撤回委托。 */
+  stageChoice?: ChoiceToolDelegates["stageChoice"];
+  resolveStaged?: ChoiceToolDelegates["resolveStaged"];
   /** R110：测试/嵌入方可注入更短发送超时；生产缺省 CHOICE_SEND_TIMEOUT_MS。 */
   sendTimeoutMs?: number;
 }
@@ -75,6 +80,7 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       service = new ChoiceService(store, {
         send,
         onChoicesChanged: options.onChoicesChanged,
+        ...(options.onDeliveryStateChanged ? { onDeliveryStateChanged: options.onDeliveryStateChanged } : {}),
         ...(options.sendTimeoutMs !== undefined ? { sendTimeoutMs: options.sendTimeoutMs } : {}),
         probeDelivery: (agentId, messageId) => probeChoiceTimelineDelivery(paseo, agentId, messageId),
         listAgents: () => listChoiceRecoveryAgents(paseo),
@@ -94,7 +100,10 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       const disabled = new Set(request.capabilities?.disabledTools ?? []);
       const tools = request.capabilities?.tools === false
         ? []
-        : createChoiceTools(ensure).filter(tool => !disabled.has(tool.name));
+        : createChoiceTools(ensure, {
+          ...(options.stageChoice ? { stageChoice: options.stageChoice } : {}),
+          ...(options.resolveStaged ? { resolveStaged: options.resolveStaged } : {}),
+        }).filter(tool => !disabled.has(tool.name));
       const prompt = request.capabilities?.appendSystemPrompt === false
         ? undefined
         : buildChoicePrompt(tools.map(tool => tool.name));
@@ -117,6 +126,20 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
     },
     control: async (input: ChoiceControlInput, context: PluginHandlerContext): Promise<ChoiceControlOutput> =>
       (await ensure(context.paseo)).control(input),
+    /** R145：QA 提交新卡后经同一回调通知目标重评估（不重复创建服务）。 */
+    notifyChanged: (agentId: string): void => {
+      try { options.onChoicesChanged?.(agentId); } catch { /* 通知失败不影响原子提交 */ }
+    },
+    /** R145：QA 专注页 submit_choice 复用完整 ChoiceService 两阶段发送/校验，并在阶段一原子附加 QA patch。 */
+    submitForQa: async (
+      paseo: PaseoApi,
+      agentId: string,
+      cardId: string,
+      actionId: string,
+      selectedIds: readonly string[],
+      note: string | undefined,
+      hooks: import("./service.ts").ChoiceSubmitStageHooks,
+    ) => (await ensure(paseo)).submit(agentId, cardId, actionId, selectedIds, note, hooks),
     /** R110：index.server 绑定宿主后 await 此入口，完成启动扫描后才继续（测试可确定性等待）。 */
     recoverPending: async (paseo: PaseoApi): Promise<void> => {
       if (disposed) return;
