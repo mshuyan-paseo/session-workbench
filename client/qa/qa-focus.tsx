@@ -906,6 +906,12 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     const annotationSignature = withAnnotations
       ? `${annotationBatchId}:${notesToSend.map(note => `${note.id}@${note.revision}:${note.question}`).join("|")}`
       : "";
+    // R170-r2 SWV085-R170-01: freeze exactly what this request sends before awaiting the RPC.
+    // Cleanup later requires id + revision + question to still match; an in-flight edit is a new revision
+    // that was NOT part of this payload and must survive server success untouched.
+    const sentDraftSnapshots = withAnnotations
+      ? notesToSend.map(note => ({ id: note.id, revision: note.revision, question: note.question }))
+      : [];
     let payloadText = raw;
     if (withAnnotations) {
       try {
@@ -923,24 +929,28 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     const clientRequestId = followDraftRef.current.id;
     setBusy("follow"); setError(null);
     try {
-      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "follow_up", topicId: actionTopicId, text: payloadText, clientRequestId });
+      const res: any = await rpcRef.current({
+        agentId: resolvedAgentId, action: "follow_up", topicId: actionTopicId, text: payloadText, clientRequestId,
+        // R169-r2 SWV085-R169-01: pending-card follow-ups explicitly opt out of answered_in_chat settlement.
+        ...(hasPending ? { preservePending: true } : {}),
+      });
       if (!res || res.ok !== true) {
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "追问失败"));
         return;
       }
-      // R170: the host accepted the formatted payload. Clear exactly the drafts that were sent (and only those):
-      // if every remaining draft belongs to this batch one atomic clear is enough; if a concurrent draft arrived
-      // during the RPC, remove only the sent notes so the new draft is never lost or double-sent.
+      // R170 + r2: the host accepted the formatted payload. Clear only drafts whose full sent snapshot
+      // (id + revision + question) is still unchanged. If every remaining draft matches, one atomic clear is safe;
+      // if any concurrent new draft or in-flight edit exists, remove only individually exact-matching sent notes.
       if (withAnnotations && annotationSession && annotationScope) {
         try {
-          const sentIds = new Set(notesToSend.map(note => note.id));
+          const matchesSentSnapshot = (note: Annotation) => sentDraftSnapshots.some(sent => sent.id === note.id && sent.revision === note.revision && sent.question === note.question);
           const remaining = annotationSession.store.drafts(annotationScope);
-          if (remaining.length > 0 && remaining.every(note => sentIds.has(note.id))) {
+          if (remaining.length > 0 && remaining.every(matchesSentSnapshot)) {
             await annotationSession.clear();
           } else if (remaining.length > 0) {
-            for (const sent of notesToSend) {
-              const latest = annotationSession.store.drafts(annotationScope).find(note => note.id === sent.id);
-              if (latest) await annotationSession.remove(latest.id, latest.revision);
+            for (const sent of sentDraftSnapshots) {
+              const current = annotationSession.store.drafts(annotationScope).find(note => note.id === sent.id && note.revision === sent.revision && note.question === sent.question);
+              if (current) await annotationSession.remove(current.id, current.revision);
             }
           }
         } catch (cleanupError) {
@@ -959,7 +969,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     } finally {
       setBusy(null);
     }
-  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, annotationSession, annotationScope, annotationRevision]);
+  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, annotationSession, annotationScope, annotationRevision, hasPending]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;

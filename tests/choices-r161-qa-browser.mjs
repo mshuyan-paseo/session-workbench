@@ -613,12 +613,21 @@ for (const view of r169Views) {
     const { context, page } = await openClient(view, pageErrors);
     try {
       const spec = threeTopicScenario();
+      // R169 r2：真实草稿交互——先主动把单选草稿从默认「直接全量」切换到「先灰度 5%」，随后追问必须保留它。
+      spec.choices.cards['c-101'].items = [
+        { id: 'draft-a', label: '先灰度 5%' },
+        { id: 'draft-b', label: '直接全量', defaultChecked: true },
+      ];
       await seed(page, view, spec);
       await pill(page).click();
       await panel(page).locator('[data-testid="qa-inbox-row-qa-1"]').click();
       await focus(page).waitFor({ state: 'visible' });
       await page.locator('[data-testid="qa-focus-card-c-101"]').waitFor({ state: 'visible' });
       await page.locator('[data-testid="qa-focus-toolbar"] [data-testid="qa-followup-input"]').waitFor({ state: 'visible' });
+      const draftRadio = page.locator('[role="radio"][aria-label="先灰度 5%"]');
+      await draftRadio.click();
+      assert.equal(await draftRadio.getAttribute('aria-checked'), 'true', '发送追问前用户已真实勾选单选草稿 draft-a');
+      assert.equal(await page.locator('[data-testid="choice-radio-dot-draft-a"]').count(), 1, '草稿选中态视觉圆点存在');
       const layout = await page.evaluate(() => {
         const rect = sel => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
         const toolbar = document.querySelector('[data-testid="qa-focus-toolbar"]');
@@ -668,7 +677,31 @@ for (const view of r169Views) {
       assert.equal(sent.agentId, 'a1');
       assert.equal(sent.topicId, 'qa-1');
       assert.equal(sent.text, 'R169 待确认时先补充一句追问', '无批注草稿时追问正文原样发送，不夹带批注块');
-      assert.equal(await page.evaluate(() => window.fixture.qaV3Submissions.length), 0, '追问发送不会提交/消耗待选卡片');
+      // R169 r2 / SWV085-R169-01：客户端必须显式 preservePending:true，真实服务端契约/忠实替身保留 awaiting/卡片。
+      const followCall = await page.evaluate(() => window.fixture.qaV3Calls.map(c => c.input).filter(c => c.action === 'follow_up').at(-1));
+      assert.equal(followCall.preservePending, true, '待确认态底栏 follow_up 显式携带 preservePending:true');
+      const afterFollow = await readState(page);
+      const pendingTopic = afterFollow.meta['session-workbench-qa'].topics['qa-1'];
+      assert.ok(pendingTopic.awaiting && pendingTopic.awaiting.cardIds.includes('c-101'), '追问成功后 topic.awaiting 与 c-101 仍保留');
+      assert.equal(pendingTopic.settledAt, null, '待确认话题未被误结清');
+      const pendingCard = afterFollow.meta['session-workbench-choices'].cards['c-101'];
+      assert.equal(pendingCard.resolved, null, '待确认卡片未被写成 answered_in_chat');
+      assert.equal(pendingCard.submission, null, '卡片仍处于未提交 pending 状态');
+      assert.equal(afterFollow.subs.length, 0, '追问本身不提交卡片');
+      assert.equal(await page.locator('[data-testid="qa-focus-card-c-101"]').isVisible(), true, '追问返回后待确认卡片仍显示在专注页');
+      assert.equal(await draftRadio.getAttribute('aria-checked'), 'true', '追问成功后原已选草稿 draft-a 仍保持勾选');
+      // 随后真实点击「提交」：走 submit_choice 并携带原草稿 selectedIds=['draft-a'] 成功。
+      await page.locator('[data-testid="qa-focus-primary"]').click();
+      await page.waitForFunction(() => window.fixture.qaV3Submissions.length > 0, null, { timeout: 5000 });
+      const afterSubmit = await readState(page);
+      const submission = afterSubmit.subs.at(-1);
+      assert.equal(submission.topicId, 'qa-1');
+      assert.equal(submission.cardId, 'c-101');
+      assert.equal(submission.actionId, 'confirm');
+      assert.deepEqual(submission.selectedIds, ['draft-a'], '追问后提交仍携带原草稿 selectedIds');
+      const submittedCard = afterSubmit.meta['session-workbench-choices'].cards['c-101'];
+      assert.deepEqual(submittedCard.submission.selectedIds, ['draft-a'], '真实提交已落盘 submission.selectedIds=draft-a');
+      assert.equal(afterSubmit.meta['session-workbench-qa'].topics['qa-1'].awaiting, null, '真正提交后 awaiting 才清空');
       await assertNoHorizontalOverflow(page, `${tag} R169`);
       await context.close();
     } catch (error) {

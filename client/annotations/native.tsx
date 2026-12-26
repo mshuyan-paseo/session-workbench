@@ -16,6 +16,8 @@ type MessageData = z.infer<typeof messageSchema>;
 const INVALID_SELECTION_HINT = '无法定位所选文字，请改用消息下方的“批注”按钮。';
 /** Editor owner tag for the manual screen, so only its own modal renders an edit it started. */
 const MANUAL_EDITOR_OWNER = 'manual';
+/** Top-level host token for the manual-entry route; its modal renders only while this host is active. */
+const MANUAL_EDITOR_HOST = 'manual';
 
 function messageAnchor(data: MessageData): Anchor {
   const quote = data.text.trim();
@@ -97,9 +99,17 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     useEffect(() => {
       if (pickedSession) void pickedSession.load().catch(() => { /* surfaced through session.error */ });
     }, [pickedSession]);
-    // Leaving the screen must not strand a manual editor: it would stay open
-    // with no surface rendering it.
-    useEffect(() => () => { if (editor.getEditing()?.owner === MANUAL_EDITOR_OWNER) editor.closeEditor(); }, [editor]);
+    // R170 r2: only while a manual edit is actually open does the manual entry become the active
+    // modal host (the manual route may stay mounted behind a normal chat pill). Closing/leaving
+    // releases it, closes a manual-owned edit, and hands any other open edit back to the default host.
+    useEffect(() => {
+      if (!manualEditing || typeof editor.activateHost !== 'function') return undefined;
+      const releaseHost = editor.activateHost(MANUAL_EDITOR_HOST);
+      return () => {
+        releaseHost();
+        if (editor.getEditing()?.owner === MANUAL_EDITOR_OWNER) editor.closeEditor();
+      };
+    }, [editor, manualEditing]);
     // Only live agents of this host are pickable; background helper sessions are
     // not conversations a manual quote can belong to, and another host's agents
     // would silently write the draft into a different daemon. `orderBy` accepts
@@ -131,7 +141,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
       }} style={{ alignSelf: 'flex-end', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, backgroundColor: theme.colors.accent, opacity: quote.trim() && picked ? 1 : 0.5 }}>
         <Text style={{ color: theme.colors.accentForeground, fontSize: fontSizeOf(theme, 'base', 13) }}>添加批注</Text>
       </Pressable>
-      {manualEditing && pickedSession && <EditorModal runtime={runtime} session={pickedSession} theme={theme} owner={MANUAL_EDITOR_OWNER}
+      {manualEditing && pickedSession && <EditorModal runtime={runtime} session={pickedSession} theme={theme} owner={MANUAL_EDITOR_OWNER} hostToken={MANUAL_EDITOR_HOST}
         onSaved={() => { setQuote(''); setManualEditing(false); }}
         onDismissed={() => setManualEditing(false)} />}
     </View>;

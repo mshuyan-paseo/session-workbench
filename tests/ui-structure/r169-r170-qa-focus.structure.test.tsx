@@ -108,8 +108,12 @@ test("R169 pending topic: bottom toolbar keeps regular follow-up input+send, inl
     }
     if (input.action === "follow_up") {
       followCalls.push(input);
-      // Server keeps the pending topic active while its awaiting card is unresolved.
-      return { ok: true, topicRevision: 4, remainingActionable: 1, nextTopicId: "qa-1", delivery: "pending" };
+      // R169 r2 / SWV085-R169-01: faithfully mirror real server/qa/v3 followUpSingle.
+      // Only explicit preservePending:true keeps awaiting/cards active; legacy/omitted resolves them.
+      if (input.preservePending === true) {
+        return { ok: true, topicRevision: 4, remainingActionable: 1, nextTopicId: "qa-1", delivery: "pending" };
+      }
+      return { ok: true, topicRevision: 4, remainingActionable: 0, delivery: "pending" };
     }
     if (input.action === "submit_choice") {
       submitCalls.push(input);
@@ -148,6 +152,7 @@ test("R169 pending topic: bottom toolbar keeps regular follow-up input+send, inl
   await act(async () => { await send.props.onPress(); await flush(); });
   expect(followCalls).toHaveLength(1);
   expect(followCalls[0]).toMatchObject({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "临时补充一句追问" });
+  expect(followCalls[0].preservePending).toBe(true);
   expect(typeof followCalls[0].clientRequestId).toBe("string");
   expect(submitCalls).toHaveLength(0);
   expect(byTestID(r.root, "qa-focus-card-c-1").length).toBeGreaterThan(0);
@@ -318,4 +323,135 @@ test("R170 annotations: message button creates a shared draft through one Editor
   expect(r.root.findAll((n: any) => n.type === "ComposerPill")).toHaveLength(0);
   await unmountStructure(r);
   expect(ctx.editor.getActiveHost()).toBe("default");
+});
+
+type R170Context = ReturnType<typeof r170Setup>;
+const modalCount = (renderer: any) => renderer.root.findAll((n: any) => n.type === "Modal").length;
+const pillElement = (ctx: R170Context) => {
+  const Pill = createAnnotationPillItem(ctx.runtime);
+  return h(Pill as any, { host: { id: "host-x", label: "Host X" }, agentId: "a1", workspaceId: "w1", theme, layout: wide, openPopover: vi.fn(), close: vi.fn(), popoverOpen: false } as any);
+};
+const qaElement = (ctx: R170Context) => h(QaFocusScreen, {
+  agentId: "a1", topicId: "qa-2", params: { agentId: "a1", topicId: "qa-2" }, theme, layout: wide, host,
+  navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(), runtime: ctx.runtime,
+} as any);
+const annotationAnchor = { messageId: "qa-focus:t-r170:1", rowId: "", start: 0, end: 10, quote: "AI 原文：先灰", prefix: "", suffix: "" };
+
+function setupDeferredFollowUp() {
+  const ctx = r170Setup();
+  const base = harness.rpcImpls[QA_CONTROL_RPC_NAME];
+  let release: (() => void) | undefined;
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "follow_up") {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { ok: true, topicRevision: 2, remainingActionable: 0, nextTopicId: "qa-2", delivery: "pending" };
+    }
+    return base(input);
+  };
+  return { ctx, release: () => { if (!release) throw new Error("follow_up RPC did not start"); release(); } };
+}
+
+async function startFollowUpInFlight(ctx: R170Context, r: any) {
+  const send = r.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  expect(send.props.disabled).not.toBe(true);
+  await act(async () => { void send.props.onPress(); await flush(10); });
+}
+
+test("R170-r2 SWV085-R170-01 clear 分支：仅同 ID 草稿在 follow_up 在途被编辑成新 revision 时保留新修订，不因 all-sent-id 整批 clear", async () => {
+  const { ctx, release } = setupDeferredFollowUp();
+  const r = await renderStructure(ctx.tree);
+  await act(async () => { await flush(12); });
+  const session = ctx.registry.get(ctx.scope);
+  let originalId = "";
+  await act(async () => { await session.add(annotationAnchor, "发送时的旧问题"); originalId = session.store.drafts(ctx.scope)[0]!.id; await flush(12); });
+  expect(session.store.drafts(ctx.scope)).toHaveLength(1);
+  expect(byTestID(r.root, "qa-focus-annotation-count")).toHaveLength(1);
+  await startFollowUpInFlight(ctx, r);
+  const sent = session.store.drafts(ctx.scope)[0]!;
+  expect(sent).toMatchObject({ id: originalId, revision: 1, question: "发送时的旧问题" });
+  // 在途编辑同一个 ID：revision 1→2，问题内容变更；这是尚未发送的新修订。
+  await act(async () => { await session.update(originalId, 1, "在途编辑后的新问题"); await flush(12); });
+  expect(session.store.drafts(ctx.scope)[0]).toMatchObject({ id: originalId, revision: 2, question: "在途编辑后的新问题" });
+  await act(async () => { release(); await flush(24); });
+  const remaining = session.store.drafts(ctx.scope);
+  expect(remaining).toHaveLength(1);
+  expect(remaining[0]).toMatchObject({ id: originalId, revision: 2, question: "在途编辑后的新问题" });
+  expect(textOf(byTestID(r.root, "qa-focus-annotation-count"))).toContain("批注 · 1");
+  expect(byTestID(r.root, "qa-focus-annotation-bar")).toHaveLength(1);
+  expect(r.root.findAll((n: any) => n.type === "ComposerPill").map((n: any) => n.props.label)).toContain("批注 · 1");
+  // 旧快照(rev1)已于发送前打包；在途 rev2 未进入旧 payload，且服务端成功后 store 绝不能被清理成 0。
+  expect(ctx.calls.filter((c) => c.op === "clear" || c.op === "remove")).toHaveLength(0);
+  await unmountStructure(r);
+});
+
+test("R170-r2 SWV085-R170-01 remove 分支：在途编辑同 ID 又新增另一条草稿时，新修订与新增草稿均保留，仅精确清理未变化的已发快照", async () => {
+  const { ctx, release } = setupDeferredFollowUp();
+  const r = await renderStructure(ctx.tree);
+  await act(async () => { await flush(12); });
+  const session = ctx.registry.get(ctx.scope);
+  let originalId = "";
+  await act(async () => { await session.add(annotationAnchor, "第一条旧问题"); originalId = session.store.drafts(ctx.scope)[0]!.id; await flush(12); });
+  await startFollowUpInFlight(ctx, r);
+  // 混合分支：同一 ID 被编辑为新 revision，同时并发新增 B。旧实现会走 remove(latest.id, latest.revision) 删除新修订。
+  let addedId = "";
+  await act(async () => {
+    await session.update(originalId, 1, "第一条在途编辑新问题");
+    await session.add({ ...annotationAnchor, quote: "并发新增的消息" }, "在途新增的第二问");
+    addedId = session.store.drafts(ctx.scope).find((n) => n.question === "在途新增的第二问")!.id;
+    await flush(16);
+  });
+  expect(session.store.drafts(ctx.scope).map((n) => `${n.id}@r${n.revision}`).sort()).toEqual([`${originalId}@r2`, `${addedId}@r1`].sort());
+  await act(async () => { release(); await flush(24); });
+  const remaining = session.store.drafts(ctx.scope);
+  expect(remaining).toHaveLength(2);
+  const edited = remaining.find((n) => n.id === originalId);
+  const added = remaining.find((n) => n.id === addedId);
+  expect(edited).toMatchObject({ revision: 2, question: "第一条在途编辑新问题" });
+  expect(added).toMatchObject({ revision: 1, question: "在途新增的第二问" });
+  expect(textOf(byTestID(r.root, "qa-focus-annotation-count"))).toContain("批注 · 2");
+  expect(r.root.findAll((n: any) => n.type === "ComposerPill").map((n: any) => n.props.label)).toContain("批注 · 2");
+  // 没有旧快照可清理：既不能 clear 整批，也不能 remove 被保护的新修订/新增 B。
+  expect(ctx.calls.filter((c) => c.op === "clear" || c.op === "remove")).toHaveLength(0);
+  await unmountStructure(r);
+});
+
+test("R170-r2 SWV085-R170-02 活跃 QA 下主入口(owner=undefined)调用 openEditor：由当前活跃宿主渲染唯一 1 份 Modal，不再互相压制为 0", async () => {
+  const ctx = r170Setup();
+  const r = await renderStructure(ctx.tree);
+  await act(async () => { await flush(12); });
+  expect(ctx.editor.getActiveHost()).toBe("qa-focus");
+  assertCleanStructure(r.toJSON());
+  await act(async () => { ctx.editor.openEditor(ctx.scope, annotationAnchor, undefined); await flush(); });
+  expect(ctx.editor.getEditing()).toMatchObject({ anchor: annotationAnchor });
+  expect(ctx.editor.getEditing()?.owner).toBeUndefined();
+  expect(modalCount(r)).toBe(1);
+  expect(r.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题" && typeof n.props.onChangeText === "function").length).toBeGreaterThanOrEqual(1);
+  await unmountStructure(r);
+  expect(ctx.editor.getActiveHost()).toBe("default");
+});
+
+test("R170-r2 SWV085-R170-02 预打开主入口草稿后再挂载 QA：全程唯一 1 份 Modal；卸载 QA 无缝切回默认宿主且主入口草稿仍可见", async () => {
+  const ctx = r170Setup();
+  const r = await renderStructure(pillElement(ctx));
+  await act(async () => { await flush(12); });
+  const session = ctx.registry.get(ctx.scope);
+  await act(async () => { await session.add(annotationAnchor, "主入口预打开的批注问题"); await flush(12); });
+  const note = session.store.drafts(ctx.scope)[0]!;
+  await act(async () => { ctx.editor.openEditor(ctx.scope, note.anchor, note); await flush(); });
+  expect(ctx.editor.getActiveHost()).toBe("default");
+  expect(modalCount(r)).toBe(1);
+  expect(r.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题")[0]!.props.defaultValue).toBe("主入口预打开的批注问题");
+  // 草稿从主入口预打开后，再挂载全屏 QA（真实宿主同一时刻只保留当前活跃 route）。
+  await act(async () => { r.update(h(Fragment, null, pillElement(ctx), qaElement(ctx))); await flush(16); });
+  expect(ctx.editor.getActiveHost()).toBe("qa-focus");
+  expect(ctx.editor.getEditing()).toMatchObject({ token: expect.any(Number), anchor: annotationAnchor, note: expect.objectContaining({ id: note.id }) });
+  expect(modalCount(r)).toBe(1);
+  expect(r.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题")[0]!.props.defaultValue).toBe("主入口预打开的批注问题");
+  // 卸载 QA：只释放宿主 token；非 QA owner 的主入口编辑保持打开，默认宿主无缝接管同一份 Modal。
+  await act(async () => { r.update(pillElement(ctx)); await flush(16); });
+  expect(ctx.editor.getActiveHost()).toBe("default");
+  expect(modalCount(r)).toBe(1);
+  expect(ctx.editor.getEditing()).toMatchObject({ token: expect.any(Number), anchor: annotationAnchor, note: expect.objectContaining({ id: note.id }) });
+  expect(r.root.findAll((n: any) => n.props?.accessibilityLabel === "批注问题")[0]!.props.defaultValue).toBe("主入口预打开的批注问题");
+  await unmountStructure(r);
 });

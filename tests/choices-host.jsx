@@ -695,7 +695,9 @@ function doQaV3Rpc(input) {
   if (fail) { controls.qaV3Failures.delete(action); return Promise.reject(new Error(fail)); }
   const agentId = input.agentId;
   const now = Date.now();
-  const rawDoc = readServerMeta(agentId)[QA_TOPICS_METADATA_KEY];
+  const serverMeta = readServerMeta(agentId);
+  const rawDoc = serverMeta[QA_TOPICS_METADATA_KEY];
+  const storedQaChoices = serverMeta[CHOICES_METADATA_KEY];
   const qaDoc = rawDoc ? structuredClone(rawDoc) : null;
   if (action === 'get_topic') {
     if (!qaDoc || !qaDoc.topics?.[input.topicId]) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
@@ -736,9 +738,31 @@ function doQaV3Rpc(input) {
     }
     controls.qaV3Outbound.set(outboundKey, { status: 'sent', messageId, text, clientRequestId: input.clientRequestId, at: now });
     controls.qaV3FollowSends.push({ agentId, topicId: input.topicId, text, clientRequestId: input.clientRequestId, messageId });
-    topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
+    // R169 r2：忠实镜像真实 server/qa/v3 followUpSingle 的显式 preservePending 契约。
+    // 仅 preservePending===true 且当前 awaiting 仍有效时保留 awaiting/卡片 pending；省略/false 维持历史 answered_in_chat 清卡路径。
+    const activeAwaiting = topic.awaiting && topic.awaiting.expiresAt > now ? topic.awaiting : null;
+    const preservePending = input.preservePending === true && activeAwaiting !== null;
+    let choicesChanged = false;
+    let choices = null;
+    if (!preservePending) {
+      choices = storedQaChoices ? structuredClone(storedQaChoices) : null;
+      if (choices && topic.awaiting) {
+        for (const cardId of topic.awaiting.cardIds ?? []) {
+          const card = choices.cards?.[cardId];
+          if (card && !card.submission && card.resolved == null) {
+            choices.cards[cardId] = { ...card, resolved: { at: now, reason: 'answered_in_chat' } };
+            choicesChanged = true;
+          }
+        }
+      }
+      if (choices && choicesChanged) choices.updatedAt = Math.max(now, choices.updatedAt ?? now);
+      topic.awaiting = null;
+      topic.unreadAssistant = false;
+      topic.settledAt = now;
+    }
+    topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
+    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, ...(choicesChanged && choices ? { [CHOICES_METADATA_KEY]: choices } : {}) });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
   }

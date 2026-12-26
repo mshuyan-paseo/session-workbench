@@ -18,15 +18,17 @@ import { DEFAULT_EDITOR_HOST } from './editor-state.ts';
  * `onSaved` / `onDismissed` let the manual screen keep its quote until the
  * draft is actually saved; a cancel never discards the typed text.
  *
- * R170: `hostToken` binds this modal to one top-level surface. A route-level
- * screen activates its token through the editor controller, so underlying
- * default-host modals unmount while the full-screen surface owns the dialog.
+ * R170 r2 (SWV085-R170-02): visibility is decided ONLY by top-level host
+ * ownership, never by who called openEditor. `hostToken` binds this instance
+ * to the one active host token; the active host renders the single dialog
+ * regardless of editing.owner (including unowned main-entry/pre-opened edits),
+ * while every other mounted host stays hidden. Releasing a route host hands
+ * the same open edit back to the default host with no 0-modal gap.
  */
 export function EditorModal({
   runtime,
   session,
   theme,
-  owner,
   hostToken = DEFAULT_EDITOR_HOST,
   onSaved,
   onDismissed,
@@ -34,9 +36,9 @@ export function EditorModal({
   runtime: PluginRuntime;
   session: AnnotationSession;
   theme: PluginHostProps['theme'];
-  /** Only render when the editor was opened by this surface (the manual screen). */
+  /** Legacy caller attribution retained for diagnostics/cleanup; never used to suppress an active host's dialog. */
   owner?: string;
-  /** Which top-level modal host this instance belongs to (default: regular composer pill). */
+  /** Which top-level modal host this instance belongs to (default: regular composer pill). Only the active token renders. */
   hostToken?: string;
   onSaved?: () => void;
   onDismissed?: () => void;
@@ -44,7 +46,8 @@ export function EditorModal({
   const { editor } = runtime;
   const editing = useSyncExternalStore(editor.subscribeEditor, editor.getEditing);
   const activeHost = useSyncExternalStore(editor.subscribeEditor, () => (typeof editor.getActiveHost === 'function' ? editor.getActiveHost() : DEFAULT_EDITOR_HOST));
-  const current = editing?.key === scopeKey(session.scope) && editing?.owner === owner && activeHost === hostToken ? editing : undefined;
+  const effectiveHost = activeHost ?? DEFAULT_EDITOR_HOST;
+  const current = editing?.key === scopeKey(session.scope) && effectiveHost === hostToken ? editing : undefined;
   const draft = useRef('');
   const [nonempty, setNonempty] = useState(false);
   const [saving, setSaving] = useState(false);

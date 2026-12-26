@@ -113,6 +113,8 @@ interface Compensation {
   resolvedCardIds: string[];
   topicRevision: number;
   hadAwaiting: boolean;
+  /** R169-r2: transaction kept awaiting/cards pending; failure compensation must keep them pending too. */
+  preservedAwaiting?: boolean;
 }
 
 const MAX_TIMER_MS = 2_147_483_000;
@@ -2006,10 +2008,14 @@ export function createQaV3Handlers(options: QaV3Options) {
         const work = normalized.doc;
         const prevTopic = work.topics[input.topicId]!;
         const prevStoredTopic = stored.topics[input.topicId]!;
+        // R169-r2 SWV085-R169-01: explicit opt-in for a regular follow-up sent while a choice card is
+        // still awaiting. Keep the unresolved card and topic.awaiting intact so the user's draft can
+        // still be submitted; omitted/false keeps the historical answered_in_chat contract.
+        const preservePending = input.preservePending === true && prevTopic.awaiting !== null;
         let nextChoices: ChoicesDoc | null = docs.choices ? { ...docs.choices, cards: { ...docs.choices.cards }, updatedAt: Math.max(at, docs.choices.updatedAt) } : null;
         let choicesChanged = false;
         const resolvedCardIds: string[] = [];
-        if (prevStoredTopic.awaiting) {
+        if (!preservePending && prevStoredTopic.awaiting) {
           for (const cardId of prevStoredTopic.awaiting.cardIds) {
             const c = nextChoices?.cards[cardId];
             if (c && !c.submission && c.resolved == null) {
@@ -2020,10 +2026,12 @@ export function createQaV3Handlers(options: QaV3Options) {
           }
         }
         const updated = Math.max(at, work.updatedAt + 1, prevTopic.updatedAt + 1);
-        const nextTopic: QaTopic = {
-          ...prevTopic, awaiting: null, unreadAssistant: false, settledAt: at,
-          revision: prevTopic.revision + 1, updatedAt: updated,
-        };
+        const nextTopic: QaTopic = preservePending
+          ? { ...prevTopic, awaiting: prevTopic.awaiting, revision: prevTopic.revision + 1, updatedAt: updated }
+          : {
+              ...prevTopic, awaiting: null, unreadAssistant: false, settledAt: at,
+              revision: prevTopic.revision + 1, updatedAt: updated,
+            };
         const topics = { ...work.topics, [input.topicId]: nextTopic };
         let nextQa: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
         nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
@@ -2042,6 +2050,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           resolvedCardIds,
           topicRevision: validated.topics[input.topicId]!.revision,
           hadAwaiting: prevStoredTopic.awaiting !== null,
+          ...(preservePending ? { preservedAwaiting: true } : {}),
         };
         return { topicRevision: validated.topics[input.topicId]!.revision, doc: validated };
       });
@@ -2125,6 +2134,11 @@ export function createQaV3Handlers(options: QaV3Options) {
         for (const cardId of comp.previousAwaiting.cardIds) {
           const c = nextChoices?.cards[cardId];
           if (!c) continue;
+          if (comp.preservedAwaiting) {
+            // The original transaction never touched this card: it is already pending again exactly once.
+            if (!c.submission && c.resolved == null) restoredCards.push(cardId);
+            continue;
+          }
           if (c.submission || c.resolved == null) continue;
           if (c.resolved.reason === "answered_in_chat" && c.resolved.at === comp.resolvedAt) {
             nextChoices!.cards[cardId] = { ...c, resolved: null };

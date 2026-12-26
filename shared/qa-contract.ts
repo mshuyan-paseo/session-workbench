@@ -727,6 +727,8 @@ export const qaControlInputSchema = z.discriminatedUnion("action", [
     agentId: qaAgentIdSchema, action: z.literal("follow_up"), topicId: qaTopicIdSchema,
     text: z.string().min(1).max(8000).refine(s => s.trim().length > 0, "追问内容不能为空"),
     clientRequestId: z.string().min(1).max(128).optional(),
+    /** R169-r2: keep an active awaiting choice card pending while the follow-up is delivered. Omitted/false preserves the historical answered_in_chat behavior. */
+    preservePending: z.boolean().optional(),
   }).strict(),
 ]);
 export type QaControlInput = z.output<typeof qaControlInputSchema>;
