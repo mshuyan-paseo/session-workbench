@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.5（2026-12-27）
 
 - **R169 + R170 r3 / 派单 242-SW-v085-r3 家-pc `733d8ee9` 独立终审两项真实阻断 + 三项建议 + 两项边界一轮根治（在 `a2ff43ee9e3952c6131ee65d5db6f4d94d8b5645` 之上追加单笔普通提交，分支 `feat/r169-r170-qa-composer-inline-actions-annotations`，版本保持 `0.8.4`；不发版/不安装/不重载/不重启 Paseo，详见 `REQUIREMENTS.md` REQ-78 与仓外 `artifacts/work-242-sw-v085/report-242-SW-v085-r3.md`）**：
   - **F-242-R2-01 + S-02 批注发送后条件逐条清理，彻底移除 scope clear**：`qa-focus.tsx` 发送成功后不再依据可能过期的本地镜像调用 `annotationSession.clear()`；改由 `client/qa/annotation-cleanup.ts::cleanupSentAnnotationSnapshots` 对本次发送前冻结的每条 `{id,revision,question}` 逐条调用既有服务端条件移除 `HostSession.remove(id, sent.revision)`（`AnnotationStore.remove` 的 revision 即 expectedRevision，外部已升 r2 安全拒绝不删新修订）。每条独立 `try/catch`，单条 stale 记入 `skipped` 诊断并继续清理其余已发且未变更草稿，绝不中断流程或把已接受追问判失败。真实 `MobileStorage` 磁盘 + 真实 `SessionRegistry`/`HostSession` + 真实 `AnnotationStore` 集成回归 C（同会话在途编辑响应/推送延迟）、D（另一窗口并发新增未推送）、E（另一窗口并发编辑同 ID 至 r2 未推送）、S-02（A/B/C 中 B 并发修订，A/C 仍精确移除、B 保留）；原有 R2 结构清理断言同步为无 clear/逐条 remove。
