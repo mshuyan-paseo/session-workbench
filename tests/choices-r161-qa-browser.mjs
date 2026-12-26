@@ -600,6 +600,224 @@ for (const view of EXTRA_VIEWPORTS) {
   });
 }
 
+// ==== R169 + R170 real Edge QA focus contracts (appended to the existing R161 gate script) ====
+const r169Views = VIEWPORTS.filter(v => v.tag === 'mobile-light' || v.tag === 'desktop-light');
+const r170Views = VIEWPORTS.filter(v => v.tag === 'mobile-light' || v.tag === 'desktop-light');
+const swScreenshotDir = process.env.SW_V085_SCREENSHOT_DIR?.trim() || evidenceDir;
+await mkdir(swScreenshotDir, { recursive: true });
+
+for (const view of r169Views) {
+  const { tag } = view;
+  await check(`${tag}: R169 待确认时底栏仍常驻常规追问输入+发送；暂不处理/主提交/卡片错误全部内联到 ScrollView 首卡下方；待确认态可真实追问发送且不提交卡片`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      const spec = threeTopicScenario();
+      await seed(page, view, spec);
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-1"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-101"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-toolbar"] [data-testid="qa-followup-input"]').waitFor({ state: 'visible' });
+      const layout = await page.evaluate(() => {
+        const rect = sel => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
+        const toolbar = document.querySelector('[data-testid="qa-focus-toolbar"]');
+        const scroll = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const choices = document.querySelector('[data-testid="qa-focus-choices-c-101"]');
+        const primary = choices?.querySelector('[data-testid="qa-focus-primary"]');
+        const defer = choices?.querySelector('[data-testid="qa-focus-defer"]');
+        return {
+          toolbarInput: toolbar?.querySelector('[data-testid="qa-followup-input"]') ? true : false,
+          toolbarSend: toolbar?.querySelector('[data-testid="qa-followup-send"]') ? true : false,
+          toolbarMarkRead: toolbar?.querySelector('[data-testid="qa-mark-read"]') ? true : false,
+          toolbarPrimary: !!toolbar?.querySelector('[data-testid="qa-focus-primary"]'),
+          toolbarDefer: !!toolbar?.querySelector('[data-testid="qa-focus-defer"]'),
+          scrollHasPrimary: !!scroll?.querySelector('[data-testid="qa-focus-primary"]'),
+          scrollHasDefer: !!scroll?.querySelector('[data-testid="qa-focus-defer"]'),
+          choicesHasPrimary: !!primary, choicesHasDefer: !!defer,
+          choicesRect: choices ? (() => { const r = choices.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; })() : null,
+          cardRect: rect('[data-testid="qa-focus-card-c-101"]'),
+          primaryRect: rect('[data-testid="qa-focus-primary"]'),
+          deferRect: rect('[data-testid="qa-focus-defer"]'),
+          inputRect: rect('[data-testid="qa-followup-input"]'),
+          sendRect: rect('[data-testid="qa-followup-send"]'),
+          toolbarRect: rect('[data-testid="qa-focus-toolbar"]'),
+        };
+      });
+      assert.equal(layout.toolbarInput, true, '待确认时底栏仍渲染常规追问输入框');
+      assert.equal(layout.toolbarSend, true, '待确认时底栏仍渲染发送按钮');
+      assert.equal(layout.toolbarMarkRead, false, '待确认时底栏不显示已读按钮');
+      assert.equal(layout.toolbarPrimary || layout.toolbarDefer, false, '底栏不再渲染暂不处理/主提交按钮');
+      assert.equal(layout.scrollHasPrimary && layout.scrollHasDefer && layout.choicesHasPrimary && layout.choicesHasDefer, true, '两个处理按钮都内联在 ScrollView 的首卡容器紧下方');
+      assert.ok(layout.cardRect && layout.primaryRect && layout.deferRect && layout.choicesRect, '卡片与按钮均有几何');
+      assert.ok(layout.primaryRect.top >= layout.cardRect.bottom - 1 && layout.deferRect.top >= layout.cardRect.bottom - 1, `按钮行位于选项卡片下方 card.bottom=${layout.cardRect.bottom} primary.top=${layout.primaryRect.top} defer.top=${layout.deferRect.top}`);
+      assert.ok(layout.primaryRect.top <= layout.cardRect.bottom + 28 && layout.deferRect.top <= layout.cardRect.bottom + 28, '按钮行紧贴卡片下方而非远离');
+      assert.ok(layout.primaryRect.height >= 40 && layout.deferRect.height >= 40, `按钮保持可点高度: ${JSON.stringify({ primary: layout.primaryRect, defer: layout.deferRect })}`);
+      if (view.compact) assert.ok(layout.primaryRect.height >= 44 && layout.deferRect.height >= 44, `手机触控按钮高度 ≥44px: primary=${layout.primaryRect.height} defer=${layout.deferRect.height}`);
+      assert.ok(layout.inputRect.bottom <= layout.toolbarRect.bottom + 1 && layout.inputRect.top >= layout.toolbarRect.top - 1, '追问输入完整处于底栏');
+      await page.locator('[data-testid="qa-focus-scroll"]').evaluate(el => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll')); });
+      await page.waitForTimeout(160);
+      if (tag === 'mobile-light') await page.screenshot({ path: join(swScreenshotDir, 'sw-v085-r169-qa-focus-inline-mobile-390.png') });
+      if (tag === 'desktop-light') await page.screenshot({ path: join(swScreenshotDir, 'sw-v085-r169-qa-focus-inline-desktop-1280.png') });
+      // Real pending-state follow_up send from the persistent toolbar input.
+      const before = await page.evaluate(() => window.fixture.qaV3FollowSends.length);
+      await page.locator('[data-testid="qa-followup-input"]').fill('R169 待确认时先补充一句追问');
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.waitForFunction(n => window.fixture.qaV3FollowSends.length > n, before, { timeout: 5000 });
+      const sent = await page.evaluate(() => window.fixture.qaV3FollowSends.at(-1));
+      assert.equal(sent.agentId, 'a1');
+      assert.equal(sent.topicId, 'qa-1');
+      assert.equal(sent.text, 'R169 待确认时先补充一句追问', '无批注草稿时追问正文原样发送，不夹带批注块');
+      assert.equal(await page.evaluate(() => window.fixture.qaV3Submissions.length), 0, '追问发送不会提交/消耗待选卡片');
+      await assertNoHorizontalOverflow(page, `${tag} R169`);
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} R169 零 console/page error: ${pageErrors.join('\n')}`);
+  });
+}
+
+function r170Scenario() {
+  const now = Date.now();
+  const title = '解释灰度发布方案的关键指标';
+  return {
+    topics: [topicOf(2, { title, updatedAt: now - 100, unreadAssistant: true })],
+    rounds: {
+      'qa-2': [{
+        turnId: 't-r170',
+        blocks: [
+          { kind: 'text', role: 'user', text: '请解释灰度发布方案，并说明哪些指标决定是否继续放量。' },
+          { kind: 'text', role: 'assistant', text: '灰度发布先按 5% 流量观察 15 分钟，重点看错误率、P95 延迟与回滚成功率，三项都稳定后再逐步放量。' },
+        ],
+      }],
+    },
+  };
+}
+
+for (const view of r170Views) {
+  const { tag } = view;
+  await check(`${tag}: R170 问答专注页消息级批注+Web划词批注共用单一注册表/唯一EditorModal；批注 · N 可编辑；仅批注与正文+批注随 follow_up 发送后清空且主会话无残留`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, r170Scenario());
+      await page.evaluate(() => { window.fixture.resetQaAnnotations(); window.fixture.qaV3MountUnderlyingPill = true; });
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-r170"]').waitFor({ state: 'visible' });
+      const annotateButtons = page.locator('[data-testid="qa-focus-scroll"] [aria-label="批注这条消息"]');
+      await annotateButtons.first().waitFor({ state: 'visible' });
+      assert.ok(await annotateButtons.count() >= 2, '每条含正文的用户/AI消息下方都有轻量批注入口');
+      // 1) Message-level lightweight 批注 button opens the one and only EditorModal (underlying pill EditorModal suppressed).
+      await annotateButtons.last().click();
+      const modal = page.locator('[data-testid="plugin-modal"]');
+      await modal.waitFor({ state: 'visible' });
+      assert.equal(await page.locator('[data-testid="plugin-modal"]').count(), 1, '底层批注胶囊同时挂载时全屏仍只有一份 EditorModal');
+      await modal.locator('textarea[aria-label="批注问题"]').fill('请解释灰度观察指标与放量阈值');
+      await modal.locator('[aria-label="保存批注"]').click();
+      await page.locator('[data-testid="qa-focus-annotation-bar"]').waitFor({ state: 'visible' });
+      await page.waitForFunction(() => window.fixture.qaAnnotationDrafts().length === 1);
+      assert.equal(await page.locator('[data-testid="plugin-modal"]').count(), 0, '保存后模态关闭');
+      const draft1 = await page.evaluate(() => window.fixture.qaAnnotationDrafts()[0]);
+      assert.equal(draft1.question, '请解释灰度观察指标与放量阈值');
+      assert.equal(draft1.agentId, 'a1');
+      assert.equal(draft1.serverId, 's1');
+      assert.ok(draft1.anchor.messageId.includes('t-r170'), `批注锚定到该条消息: ${draft1.anchor.messageId}`);
+      assert.ok(draft1.anchor.quote.includes('灰度发布先按 5% 流量'), '消息级锚点引用整条 AI 正文');
+      assert.equal((await page.locator('[data-testid="qa-v3-underlying-pill"]').innerText()).includes('批注 · 1'), true, '底层主会话批注胶囊读取同一 SessionRegistry 草稿为 批注 · 1');
+      assert.ok((await page.locator('[data-testid="qa-focus-annotation-bar"]').innerText()).includes('批注 · 1'), '专注页底栏显示 批注 · 1 入口');
+      // Re-click underlying annotate button -> existing draft chip under message visible; QA bar chip click edits existing draft.
+      await page.locator('[data-testid="qa-focus-annotation-bar"] [data-testid^="qa-focus-annotation-chip-"]').first().click();
+      await modal.waitFor({ state: 'visible' });
+      assert.equal(await page.locator('[data-testid="plugin-modal"]').count(), 1);
+      assert.equal(await modal.locator('textarea[aria-label="批注问题"]').inputValue(), '请解释灰度观察指标与放量阈值');
+      await modal.locator('textarea[aria-label="批注问题"]').fill('请解释灰度观察指标、放量阈值与回滚条件');
+      await modal.locator('[aria-label="保存批注"]').click();
+      await page.waitForFunction(() => window.fixture.qaAnnotationDrafts()[0]?.question === '请解释灰度观察指标、放量阈值与回滚条件');
+      assert.equal((await page.locator('[data-testid="qa-v3-underlying-pill"]').innerText()).includes('批注 · 1'), true, '编辑后草稿仍唯一且主会话一致');
+      // 2) Real web selection inside the QA assistant message is owned by the same annotation runtime.
+      await page.evaluate(() => {
+        const el = Array.from(document.querySelectorAll('[data-testid="qa-focus-scroll"] [data-message-id]')).at(-1);
+        if (!el) throw new Error('QA 消息缺少 data-message-id 归属标记');
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let textNode = null;
+        while (walker.nextNode()) { if ((walker.currentNode.data ?? '').trim().length > 0) { textNode = walker.currentNode; break; } }
+        if (!textNode) throw new Error('QA 消息缺少可选中的文本节点');
+        const range = document.createRange();
+        range.setStart(textNode, 0);
+        range.setEnd(textNode, Math.min(18, textNode.data.length));
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 140, clientY: 280 }));
+      });
+      const menu = page.locator('.ca-popup.ca-menu');
+      await menu.waitFor({ state: 'visible' });
+      await menu.getByRole('menuitem', { name: '批注', exact: true }).click();
+      const webEditor = page.locator('.ca-popup[role="dialog"]:not(.ca-menu)');
+      await webEditor.waitFor({ state: 'visible' });
+      await webEditor.locator('textarea[aria-label="批注问题"]').fill('划词追问：回滚成功率如何计算？');
+      await webEditor.getByRole('button', { name: '保存批注', exact: true }).click();
+      await page.waitForFunction(() => window.fixture.qaAnnotationDrafts().length === 2);
+      const drafts2 = await page.evaluate(() => window.fixture.qaAnnotationDrafts());
+      const selectedDraft = drafts2.find(d => d.question === '划词追问：回滚成功率如何计算？');
+      assert.ok(selectedDraft, 'PC 专注页内划词触发「批注」写入同一批注系统');
+      assert.ok(selectedDraft.anchor.quote.length > 0 && selectedDraft.anchor.quote.length < drafts2.find(d => d.question.includes('放量阈值')).anchor.quote.length, '划词锚点只引用选区而非整条消息');
+      assert.ok((await page.locator('[data-testid="qa-focus-annotation-bar"]').innerText()).includes('批注 · 2'), '批注 · N 随新增草稿实时更新为 批注 · 2');
+      if (tag === 'mobile-light') await page.screenshot({ path: join(swScreenshotDir, 'sw-v085-r170-qa-annotations-mobile-390.png') });
+      // 3) Annotation-only send: empty composer still sends through follow_up with authoritative formatSubmission block and clears drafts.
+      const snapshot2 = await page.evaluate(() => window.fixture.qaAnnotationSnapshot());
+      assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), '');
+      const sendBefore = await page.evaluate(() => window.fixture.qaV3FollowSends.length);
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.waitForFunction(n => window.fixture.qaV3FollowSends.length > n, sendBefore, { timeout: 5000 });
+      const sentOne = await page.evaluate(() => window.fixture.qaV3FollowSends.at(-1));
+      assert.equal(sentOne.topicId, 'qa-2');
+      assert.ok(sentOne.text.includes('<chat-annotations>') && sentOne.text.includes(`batch: ${snapshot2.batchId}`), `仅批注发送复用权威 formatSubmission 格式（同 batchId）: ${sentOne.text.slice(0, 210)}`);
+      assert.ok(sentOne.text.includes('请解释灰度观察指标、放量阈值与回滚条件') && sentOne.text.includes('划词追问：回滚成功率如何计算？'), '两条批注内容随 follow_up 一并发送');
+      await page.waitForFunction(() => window.fixture.qaAnnotationDrafts().length === 0);
+      await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-annotation-bar"]'));
+      const pillTextAfterOne = await page.locator('[data-testid="qa-v3-underlying-pill"]').innerText().catch(() => '');
+      assert.equal(pillTextAfterOne.includes('批注 ·'), false, '发送成功后主会话批注胶囊无残留（不会双发）');
+      // 4) Body + annotations on a fresh active topic: one more draft via real message button, type regular text, send together.
+      await seed(page, view, r170Scenario());
+      await page.evaluate(() => { window.fixture.qaV3MountUnderlyingPill = true; });
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-r170"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-scroll"] [aria-label="批注这条消息"]').last().click();
+      await modal.waitFor({ state: 'visible' });
+      await modal.locator('textarea[aria-label="批注问题"]').fill('第二问：回滚步骤请分条列出');
+      await modal.locator('[aria-label="保存批注"]').click();
+      await page.locator('[data-testid="qa-focus-annotation-bar"]').waitFor({ state: 'visible' });
+      await page.waitForFunction(() => window.fixture.qaAnnotationDrafts().length === 1);
+      const snapshot1 = await page.evaluate(() => window.fixture.qaAnnotationSnapshot());
+      const bodyText = '请把上面的说明整理成上线检查清单';
+      await page.locator('[data-testid="qa-followup-input"]').fill(bodyText);
+      const sendBeforeTwo = await page.evaluate(() => window.fixture.qaV3FollowSends.length);
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.waitForFunction(n => window.fixture.qaV3FollowSends.length > n, sendBeforeTwo, { timeout: 5000 });
+      const sentTwo = await page.evaluate(() => window.fixture.qaV3FollowSends.at(-1));
+      assert.ok(sentTwo.text.includes(bodyText), '正文与批注同包发送，正文未丢失');
+      assert.ok(sentTwo.text.includes('第二问：回滚步骤请分条列出') && sentTwo.text.includes(`batch: ${snapshot1.batchId}`), '正文+批注同样复用统一格式与 batchId');
+      await page.waitForFunction(() => window.fixture.qaAnnotationDrafts().length === 0);
+      await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-annotation-bar"]'));
+      assert.equal(await page.locator('[data-testid="plugin-modal"]').count(), 0, '发送后无残留批注编辑器');
+      assert.equal((await page.locator('[data-testid="qa-v3-underlying-pill"]').innerText().catch(() => '')).includes('批注 ·'), false, '正文+批注发送后主会话草稿清零');
+      await assertNoHorizontalOverflow(page, `${tag} R170`);
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} R170 零 console/page error: ${pageErrors.join('\n')}`);
+  });
+}
+
 await browser.close();
 await new Promise(resolve => server.close(resolve));
 

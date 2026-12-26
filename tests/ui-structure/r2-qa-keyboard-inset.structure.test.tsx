@@ -94,7 +94,7 @@ test("R2 hook F-03 Android adjustResize 先 onLayout844→544 后 keyboardDidSho
   const r = await renderStructure(h(HookProbe, {
     runtime: { platform: "android", keyboard, windowObject: null, windowHeight: 844, onWindowResize: win.subscribe },
   }));
-  expect(keyboard.names()).toEqual(["keyboardDidHide", "keyboardDidShow"]);
+  expect(keyboard.names()).toEqual(["keyboardDidChangeFrame", "keyboardDidHide", "keyboardDidShow", "keyboardWillChangeFrame", "keyboardWillHide", "keyboardWillShow"]);
   await callLayout(844);
   expect(latestHook).toMatchObject({ containerHeight: 844, baselineHeight: 844, pendingShrink: false, paddingBottom: 0 });
   // adjustResize 的 onLayout 先到，窗口高度844未变、键盘事件尚未到达。

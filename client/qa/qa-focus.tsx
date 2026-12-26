@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import * as ReactNative from "react-native";
-import { Pressable, ScrollView, Text, View } from "react-native";
-import { Markdown, TextInput } from "@getpaseo/plugin/client/ui";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { Icon, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useAgent, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { formatSubmission, type Anchor, type Annotation, type Scope } from "../../shared/model.ts";
+import { mobileDiagnosticRpc } from "../../shared/mobile-rpc.ts";
 import {
   CHOICES_METADATA_KEY, choicesDocSchema, choicesRpc, deriveChoiceCardView,
   type ChoicesDoc, type StoredChoiceCard,
@@ -34,6 +36,10 @@ import {
 } from "./qa-keyboard-inset.ts";
 import { clearQaReturnNotice, setQaReturnNotice } from "./qa-return-notice.ts";
 import { subscribeQaKeydown } from "./web.ts";
+import type { PluginRuntime } from "../annotations/runtime.ts";
+import type { AnnotationSession } from "../annotations/sessions.ts";
+import { EditorModal } from "../annotations/editor-modal.tsx";
+import { attachSelectionMenu, type SelectionMenuHandle } from "../annotations/native-selection-menu.ts";
 
 let RNImage: any;
 try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
@@ -66,6 +72,8 @@ export interface QaKeyboardInsetRuntime {
   windowObject?: any;
   /** R2 F-02 仅测试注入；默认读取 Dimensions.get("window").height。 */
   windowHeight?: number | null;
+  /** R169 仅测试注入；endCoordinates.screenY 的屏幕坐标系高度，默认读取 Dimensions.get("screen").height 并回退 window 高度。 */
+  screenHeight?: number | null;
   /** R2 F-02 仅测试注入；默认订阅 Dimensions.addEventListener("change", ...)。 */
   onWindowResize?: ((listener: (height: number) => void) => (() => void) | QaKeyboardSubscription | undefined | void) | null;
   /** R2 F-03 仅测试注入；无键盘态可疑预收缩保留基准的最长窗口（默认 600ms）。 */
@@ -87,16 +95,18 @@ const EMPTY_WEB_VIEWPORT: QaWebViewportMetrics = { present: false, innerHeight: 
 function sameWebViewport(a: QaWebViewportMetrics, b: QaWebViewportMetrics): boolean {
   return a.present === b.present && a.innerHeight === b.innerHeight && a.height === b.height && a.offsetTop === b.offsetTop;
 }
-function readNativeDimensionsHeight(): number {
+function readNativeDimensionsHeight(kind: "window" | "screen" = "window"): number {
   try {
-    return extractWindowHeight((ReactNative as any)?.Dimensions?.get?.("window"));
+    return extractWindowHeight((ReactNative as any)?.Dimensions?.get?.(kind));
   } catch {
     return 0;
   }
 }
 /**
  * R163 + R2 轻量软键盘避让 hook（qa-focus.tsx 专用，可在非 RN 单测中通过 runtime 注入驱动）：
- *  - iOS 监听 keyboardWillShow/WillHide/WillChangeFrame；Android 监听 keyboardDidShow/DidHide；
+ *  - R169：iOS/Android 均监听 keyboardWillShow/DidShow/WillChangeFrame/DidChangeFrame/WillHide/DidHide 全部六事件；
+ *    endCoordinates 的 screenY 以 Dimensions.get("screen") 的完整屏幕高度换算遮挡（缺失时回退 window 高度），
+ *    只有 screenY 没有 height 的事件也能得到有效键盘高度；
  *    安全读取 Keyboard 与 Dimensions，缺失时静默降级不崩溃；
  *    R2 F-02 实时订阅窗口尺寸变化按固定顶栏 chromeHeight 重算 baselineHeight；
  *    R2 F-03 处理 Android adjustResize 先 onLayout 后 keyboardDidShow 竞态（短窗口留存旧基准防双倍顶起，超时收敛）；
@@ -114,6 +124,7 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
   const safeAreaBottom = runtime?.safeAreaBottom ?? 0;
   const isNative = platform === "ios" || platform === "android";
   const hasCustomWindowHeight = hasRuntimeKey("windowHeight");
+  const hasCustomScreenHeight = hasRuntimeKey("screenHeight");
   const hasCustomWindowResize = hasRuntimeKey("onWindowResize");
   const customWindowResize = hasCustomWindowResize ? runtime!.onWindowResize : undefined;
   const initialWindowHeight = isNative
@@ -194,7 +205,13 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
         const sub = addListener(eventName, (event: any) => {
           const previous = nativeHeightRef.current;
           const currentWindowHeight = geometryRef.current.windowHeight > 0 ? geometryRef.current.windowHeight : undefined;
-          const next = nextNativeKeyboardHeight(platform, eventName, event, previous, currentWindowHeight);
+          const screenHeight = hasCustomScreenHeight
+            ? extractWindowHeight(runtime!.screenHeight)
+            : hasCustomWindowHeight
+              ? extractWindowHeight(runtime!.windowHeight)
+              : readNativeDimensionsHeight("screen");
+          const coordinateHeight = screenHeight > 0 ? screenHeight : currentWindowHeight;
+          const next = nextNativeKeyboardHeight(platform, eventName, event, previous, coordinateHeight);
           if (next > 0) {
             updateGeometry(prev => acknowledgeNativeKeyboardShown(prev));
           }
@@ -210,7 +227,7 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
         try { sub.remove?.(); } catch { /* ignore */ }
       }
     };
-  }, [isNative, platform, keyboard, updateGeometry]);
+  }, [isNative, platform, keyboard, updateGeometry, hasCustomScreenHeight, hasCustomWindowHeight, runtime?.screenHeight, runtime?.windowHeight]);
 
   useEffect(() => {
     if (!isNative || geometry.pendingShrinkAt === null) return undefined;
@@ -294,6 +311,114 @@ function fontOf(theme: PluginTheme) {
   return { c, base, sm, lg, lineH: base + 7, smLineH: sm + 5 };
 }
 
+/** R170: editor owner/host token claimed by the full-screen QA focus page. */
+export const QA_ANNOTATION_OWNER = "qa-focus";
+const QA_ANNOTATION_INVALID_SELECTION_HINT = "无法定位所选文字，请改用消息下方的“批注”按钮。";
+
+/** Stable synthetic message ids for QA archive rounds (annotations live in the same per-agent scope). */
+export function qaFocusAnnotationMessageId(turnId: string, blockIndex: number): string {
+  return `qa-focus:${turnId}:${blockIndex}`;
+}
+
+const NO_ANNOTATION_SUBSCRIBE = () => () => {};
+const NO_ANNOTATION_SNAPSHOT = () => 0;
+
+/**
+ * R170: one lightweight annotation affordance bound to an already retained QA annotation session.
+ *  - Visible 批注 button opens the editor with a full-message anchor (same pattern as native.tsx).
+ *  - Existing drafts anchored to this message render as clickable chips (edit/delete via EditorModal).
+ *  - Web: the message body carries data-message-id and the QA root carries data-ca-scope/data-ca-owner,
+ *    so annotations/web.ts selection + highlights work unchanged inside the full-screen page.
+ *  - Native: reuses attachSelectionMenu so selectable Markdown text can open a selection-anchored draft.
+ */
+function QaAnnotatedText({
+  runtime, scope, notes, messageId, text, theme, onOpenEditor,
+}: {
+  runtime: PluginRuntime;
+  scope: Scope;
+  notes: Annotation[];
+  messageId: string;
+  text: string;
+  theme: PluginTheme;
+  onOpenEditor: (anchor: Anchor, note?: Annotation) => void;
+}) {
+  const { c, sm } = fontOf(theme);
+  const viewRef = useRef<any>(null);
+  const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
+  const toast = useToast();
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});
+  selectRef.current = selection => onOpenEditor({
+    messageId, rowId: "", start: selection.start, end: selection.end, quote: selection.quote, prefix: "", suffix: "",
+  });
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    try {
+      const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
+      if (!menuRef.current) {
+        menuRef.current = attachSelectionMenu(viewRef.current, onSelect, {
+          onInvalidSelection: () => toastRef.current?.show?.(QA_ANNOTATION_INVALID_SELECTION_HINT, { variant: "warning" }),
+          onDegraded: report => { try { void Promise.resolve(runtime.client.rpc(mobileDiagnosticRpc, report)).catch(() => {}); } catch { /* best-effort */ } },
+        });
+      } else {
+        menuRef.current.resync(onSelect);
+      }
+    } catch { /* selection-menu degradation must never break reading/annotation buttons */ }
+  });
+  useEffect(() => () => { try { menuRef.current?.cleanup(); } catch { /* already unmounted */ } menuRef.current = undefined; }, []);
+  const quote = text.trim();
+  const start = Math.max(0, text.indexOf(quote));
+  const annotate = () => onOpenEditor({
+    messageId, rowId: "", start, end: Math.max(start + quote.length, start + 1), quote, prefix: "", suffix: "",
+  });
+  const webMessageAttrs = Platform.OS === "web" ? { dataSet: { messageId } } : {};
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const el = viewRef.current as any;
+    try {
+      if (el?.dataset) el.dataset.messageId = messageId;
+      else if (typeof el?.setAttribute === "function") el.setAttribute("data-message-id", messageId);
+    } catch { /* test doubles without DOM keep declarative markers only */ }
+  }, [messageId]);
+  return (
+    <>
+      <View ref={viewRef} {...(webMessageAttrs as any)} style={{ width: "100%", minWidth: 0, maxWidth: "100%" }}>
+        <Markdown>{text}</Markdown>
+      </View>
+      <View testID={`qa-focus-message-annotations-${messageId}`} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+        {notes.map(note => (
+          <Pressable
+            key={note.id}
+            testID={`qa-focus-message-chip-${messageId}-${note.id}`}
+            accessibilityRole="button"
+            accessibilityLabel={`打开批注：${note.question}`}
+            onPress={() => onOpenEditor(note.anchor, note)}
+            style={{ padding: 5, borderRadius: 7, backgroundColor: c.surface1 }}
+          >
+            <Icon name="MessageSquareText" size={16} color={c.accent} />
+          </Pressable>
+        ))}
+        <Pressable
+          testID={`qa-focus-annotate-${messageId}`}
+          accessibilityRole="button"
+          accessibilityLabel="批注这条消息"
+          onPress={annotate}
+          style={({ pressed }: any) => ({
+            flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 3, paddingHorizontal: 8, borderRadius: 7,
+            backgroundColor: pressed ? c.surface2 : c.surface1,
+          })}
+        >
+          <Icon name="MessageSquarePlus" size={14} color={c.foregroundMuted} />
+          <Text style={{ color: c.foregroundMuted, fontSize: sm }}>批注</Text>
+        </Pressable>
+      </View>
+    </>
+  );
+}
+
+type QaFocusScreenProps = PluginScreenProps & { runtime?: PluginRuntime };
+
 /**
  * R145 全屏问答专注页（官方 client.addScreen；screenId = session-workbench-qa-focus）：
  * 浅色/跟随宿主 theme.colors 的极简阅读面；R166 起用户文本与卡片回执统一为右对齐收窄、明暗专属底色 + 1px 边框 + 「我」标签的清晰聊天气泡，
@@ -303,7 +428,7 @@ function fontOf(theme: PluginTheme) {
  * 全零才 navigation.openAgent 返回主会话并隐藏胶囊；同话题仍有多卡、暂不处理/手动关闭、历史回看不误跳。
  * Esc 关闭大图/返回；⌘/Ctrl+Enter 提交。
  */
-export function QaFocusScreen({ params, theme, layout, host, navigation }: PluginScreenProps) {
+export function QaFocusScreen({ params, theme, layout, host, navigation, runtime }: QaFocusScreenProps) {
   const initialTopicId = ((params as any)?.topicId as string | undefined) ?? "";
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
@@ -321,6 +446,49 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   legacyAnswersRpcRef.current = legacyAnswersRpc;
 
   const metadata = useAgent(resolvedAgentId, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
+  const annotationWorkspaceId = useAgent(resolvedAgentId, (agent: any) => agent?.workspaceId) as string | undefined;
+  const annotationScope = useMemo<Scope | null>(() => (
+    runtime && resolvedAgentId && annotationWorkspaceId
+      ? { serverId: hostId, agentId: resolvedAgentId, workspaceId: annotationWorkspaceId }
+      : null
+  ), [runtime, resolvedAgentId, annotationWorkspaceId, hostId]);
+  const annotationSession: AnnotationSession | null = runtime && annotationScope ? runtime.registry.get(annotationScope) : null;
+  const annotationRevision = useSyncExternalStore(
+    annotationSession ? annotationSession.subscribe : NO_ANNOTATION_SUBSCRIBE,
+    annotationSession ? () => annotationSession.revision : NO_ANNOTATION_SNAPSHOT,
+    annotationSession ? () => annotationSession.revision : NO_ANNOTATION_SNAPSHOT,
+  );
+  const webPaneRef = useRef<any>(null);
+  useEffect(() => {
+    if (!annotationSession) return undefined;
+    const release = annotationSession.retain();
+    void annotationSession.load().catch(() => { /* surfaced through session.error */ });
+    return release;
+  }, [annotationSession]);
+  // R170: claim the single visible modal host while the full-screen route is mounted.
+  useEffect(() => {
+    if (!runtime || !annotationSession) return undefined;
+    const releaseHost = runtime.editor.activateHost(QA_ANNOTATION_OWNER);
+    return () => {
+      releaseHost();
+      if (runtime.editor.getEditing()?.owner === QA_ANNOTATION_OWNER) runtime.editor.closeEditor();
+    };
+  }, [runtime, annotationSession]);
+  const openAnnotationEditor = useCallback((anchor: Anchor, note?: Annotation) => {
+    if (!runtime || !annotationScope) return;
+    runtime.editor.openEditor(annotationScope, anchor, note, QA_ANNOTATION_OWNER);
+  }, [runtime, annotationScope]);
+  // Web ownership marks are also written directly on the DOM nodes (dataSet is the declarative fallback),
+  // so existing selection/annotation scripts recognize QA messages without a second annotation runtime.
+  useEffect(() => {
+    if (Platform.OS !== "web" || !runtime || !annotationScope) return;
+    const el = webPaneRef.current as any;
+    try {
+      const serialized = JSON.stringify(annotationScope);
+      if (el?.dataset) { el.dataset.caScope = serialized; el.dataset.caOwner = runtime.instanceId; }
+      else if (typeof el?.setAttribute === "function") { el.setAttribute("data-ca-scope", serialized); el.setAttribute("data-ca-owner", runtime.instanceId); }
+    } catch { /* non-DOM test doubles keep declarative markers only */ }
+  }, [runtime, annotationScope]);
   const rawQa = metadata?.[QA_TOPICS_METADATA_KEY];
   const qaDoc = useMemo<QaDoc | null>(() => (rawQa === undefined || rawQa === null ? null : parseQaDocStrict(rawQa, resolvedAgentId)), [rawQa, resolvedAgentId]);
   const choicesDoc = useMemo<ChoicesDoc | null>(() => {
@@ -503,8 +671,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   }, [nextCursor, resolvedAgentId, currentTopicId]);
 
   const [followText, setFollowText] = useState("");
-  // R145-r3 D5：clientRequestId 绑定发送前正文；同正文重试复用，任何非空正文编辑立即换新 ID，成功/清空/切题重置。
-  const followDraftRef = useRef<{ topicId: string; text: string; id: string } | null>(null);
+  // R145-r3 D5 + R170：clientRequestId 绑定发送前正文与批注快照；相同载荷重试复用，正文/批注变化即换新 ID，成功/清空/切题重置。
+  const followDraftRef = useRef<{ topicId: string; text: string; annotationSignature: string; id: string } | null>(null);
   const [busy, setBusy] = useState<"read" | "follow" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
@@ -731,18 +899,53 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     if (!topic || busy === "follow") return;
     const actionTopicId = topic.topicId;
     const raw = followText;
-    if (raw.trim().length === 0) return;
+    const notesToSend = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
+    const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
+    const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
+    if (raw.trim().length === 0 && !withAnnotations) return;
+    const annotationSignature = withAnnotations
+      ? `${annotationBatchId}:${notesToSend.map(note => `${note.id}@${note.revision}:${note.question}`).join("|")}`
+      : "";
+    let payloadText = raw;
+    if (withAnnotations) {
+      try {
+        // Single authoritative serialization contract shared with AttachmentSync / the host composer attachment.
+        payloadText = formatSubmission(raw, notesToSend, annotationBatchId!);
+      } catch (formatError) {
+        setError(formatDisplayError(formatError));
+        return;
+      }
+    }
     const draftKey = topic.topicId;
-    if (!followDraftRef.current || followDraftRef.current.topicId !== draftKey || followDraftRef.current.text !== raw) {
-      followDraftRef.current = { topicId: draftKey, text: raw, id: newFollowRequestId() };
+    if (!followDraftRef.current || followDraftRef.current.topicId !== draftKey || followDraftRef.current.text !== raw || followDraftRef.current.annotationSignature !== annotationSignature) {
+      followDraftRef.current = { topicId: draftKey, text: raw, annotationSignature, id: newFollowRequestId() };
     }
     const clientRequestId = followDraftRef.current.id;
     setBusy("follow"); setError(null);
     try {
-      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "follow_up", topicId: actionTopicId, text: raw, clientRequestId });
+      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "follow_up", topicId: actionTopicId, text: payloadText, clientRequestId });
       if (!res || res.ok !== true) {
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "追问失败"));
         return;
+      }
+      // R170: the host accepted the formatted payload. Clear exactly the drafts that were sent (and only those):
+      // if every remaining draft belongs to this batch one atomic clear is enough; if a concurrent draft arrived
+      // during the RPC, remove only the sent notes so the new draft is never lost or double-sent.
+      if (withAnnotations && annotationSession && annotationScope) {
+        try {
+          const sentIds = new Set(notesToSend.map(note => note.id));
+          const remaining = annotationSession.store.drafts(annotationScope);
+          if (remaining.length > 0 && remaining.every(note => sentIds.has(note.id))) {
+            await annotationSession.clear();
+          } else if (remaining.length > 0) {
+            for (const sent of notesToSend) {
+              const latest = annotationSession.store.drafts(annotationScope).find(note => note.id === sent.id);
+              if (latest) await annotationSession.remove(latest.id, latest.revision);
+            }
+          }
+        } catch (cleanupError) {
+          if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(cleanupError));
+        }
       }
       // 推送先到并已顺切时，旧话题的迟到回执不得清掉新话题正在编辑的草稿。
       if (flowRef.current.currentId === actionTopicId) {
@@ -756,7 +959,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     } finally {
       setBusy(null);
     }
-  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision]);
+  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, annotationSession, annotationScope, annotationRevision]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;
@@ -825,26 +1028,33 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   const paddingX = compact ? 16 : 32;
   const maxWidth = 860;
   const displayRounds = isLegacyRoute ? legacyRounds : rounds;
+  const annotationDrafts: Annotation[] = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
+  const annotationError = annotationSession?.error ?? "";
   const readDisabled = legacyAnswerId !== null
     ? busy === "read" || !legacyAnswer
     : busy === "read" || !topic || (!topic.unreadAssistant && topic.awaiting === null);
-  const sendDisabled = busy === "follow" || followText.trim().length === 0;
+  const sendDisabled = busy === "follow" || (followText.trim().length === 0 && annotationDrafts.length === 0);
   const secondaryLabel = cardUi.hasExplicitSecondary ? cardUi.secondaryLabel : "暂不处理";
   const primaryDisabled = !cardUi.canSubmit || cardUi.busy;
 
   const renderBlock = (round: QaRenderedRound, block: QaRenderedBlock, index: number) => {
     if (block.kind === "text") {
+      const messageId = qaFocusAnnotationMessageId(round.turnId, index);
+      const messageNotes = annotationDrafts.filter(note => note.anchor.messageId === messageId);
+      const annotatedBody = runtime && annotationScope && annotationSession && block.text.trim().length > 0
+        ? <QaAnnotatedText runtime={runtime} scope={annotationScope} notes={messageNotes} messageId={messageId} text={block.text} theme={theme} onOpenEditor={openAnnotationEditor} />
+        : <Markdown>{block.text}</Markdown>;
       if (block.role === "user") {
         return (
           <View key={`${round.turnId}-${index}`} testID="qa-user-message" style={resolveUserBubbleStyle(theme, compact)}>
             <Text testID="qa-user-label" style={resolveUserBubbleLabelStyle(theme)}>我</Text>
-            <Markdown>{block.text}</Markdown>
+            {annotatedBody}
           </View>
         );
       }
       return (
         <View key={`${round.turnId}-${index}`} style={{ width: "100%", minWidth: 0 }}>
-          <Markdown>{block.text}</Markdown>
+          {annotatedBody}
         </View>
       );
     }
@@ -881,10 +1091,15 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       {round.blocks.map((block, index) => renderBlock(round, block, index))}
     </View>
   );
+  const webPaneAttrs = Platform.OS === "web" && runtime && annotationScope
+    ? { dataSet: { caScope: JSON.stringify(annotationScope), caOwner: runtime.instanceId } }
+    : {};
 
   return (
     <View
+      ref={webPaneRef}
       testID="qa-focus-screen"
+      {...(webPaneAttrs as any)}
       onLayout={keyboardInset.onLayout}
       style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
     >
@@ -982,43 +1197,85 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
               onInputFocus={index === 0 ? handleCardInputFocus : undefined}
               onInputBlur={index === 0 ? handleCardInputBlur : undefined}
             />
+            {index === 0 ? (
+              <View testID={`qa-focus-card-actions-${card.cardId}`} style={{ width: "100%", flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <Pressable
+                  testID="qa-focus-defer"
+                  accessibilityRole="button"
+                  accessibilityLabel={secondaryLabel}
+                  disabled={cardUi.busy}
+                  onPress={deferOrSecondary}
+                  style={({ pressed }) => ({
+                    minHeight: compact ? 46 : 40, paddingHorizontal: 16, borderRadius: 10, borderWidth: 1, borderColor: c.border,
+                    backgroundColor: pressed ? c.surface1 : "transparent", justifyContent: "center", alignItems: "center", opacity: cardUi.busy ? 0.55 : 1,
+                  })}
+                >
+                  <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{secondaryLabel}</Text>
+                </Pressable>
+                <Pressable
+                  testID="qa-focus-primary"
+                  accessibilityRole="button"
+                  accessibilityLabel="提交"
+                  disabled={primaryDisabled}
+                  onPress={() => focusControllerRef.current?.submitPrimary()}
+                  style={({ pressed }) => ({
+                    flex: 1, minHeight: compact ? 46 : 40, paddingHorizontal: 18, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
+                    backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: primaryDisabled ? 0.45 : 1,
+                  })}
+                >
+                  <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>提交</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {index === 0 && cardUi.error ? (
+              <Text testID="qa-focus-card-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{cardUi.error}</Text>
+            ) : null}
           </View>
         )) : null}
       </ScrollView>
 
       <View testID="qa-focus-toolbar" style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}>
         <View style={{ width: "100%", maxWidth, alignSelf: "center", gap: 6 }}>
-          {hasPending ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          {annotationDrafts.length > 0 && annotationSession && annotationScope ? (
+            <View testID="qa-focus-annotation-bar" style={{ width: "100%", flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Pressable
-                testID="qa-focus-defer"
+                testID="qa-focus-annotation-summary"
                 accessibilityRole="button"
-                accessibilityLabel={secondaryLabel}
-                disabled={cardUi.busy}
-                onPress={deferOrSecondary}
-                style={({ pressed }) => ({
-                  minHeight: compact ? 46 : 40, paddingHorizontal: 16, borderRadius: 10, borderWidth: 1, borderColor: c.border,
-                  backgroundColor: pressed ? c.surface1 : "transparent", justifyContent: "center", alignItems: "center", opacity: cardUi.busy ? 0.55 : 1,
-                })}
+                accessibilityLabel={`批注草稿 ${annotationDrafts.length} 条，点击查看第一条`}
+                onPress={() => { const first = annotationDrafts[0]; if (first) openAnnotationEditor(first.anchor, first); }}
+                style={{ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 36, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, flexShrink: 0 }}
               >
-                <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{secondaryLabel}</Text>
+                <Icon name="MessageSquareText" size={15} color={c.accent} />
+                <Text testID="qa-focus-annotation-count" style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, fontWeight: "600" }}>{`批注 · ${annotationDrafts.length}`}</Text>
               </Pressable>
-              <Pressable
-                testID="qa-focus-primary"
-                accessibilityRole="button"
-                accessibilityLabel="提交"
-                disabled={primaryDisabled}
-                onPress={() => focusControllerRef.current?.submitPrimary()}
-                style={({ pressed }) => ({
-                  flex: 1, minHeight: compact ? 46 : 40, paddingHorizontal: 18, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
-                  backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: primaryDisabled ? 0.45 : 1,
-                })}
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ flex: 1, minWidth: 0 }}
+                contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}
               >
-                <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>提交</Text>
-              </Pressable>
+                {annotationDrafts.map(note => (
+                  <Pressable
+                    key={note.id}
+                    testID={`qa-focus-annotation-chip-${note.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`调整批注：${note.question}`}
+                    onPress={() => openAnnotationEditor(note.anchor, note)}
+                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 36, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0, maxWidth: compact ? 190 : 260 }}
+                  >
+                    <Icon name="MessageSquarePlus" size={14} color={c.accent} />
+                    <Text numberOfLines={1} style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, maxWidth: compact ? 150 : 220 }}>{note.question}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
             </View>
-          ) : (
-            <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          ) : null}
+          {annotationError ? (
+            <Text testID="qa-focus-annotation-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{annotationError}</Text>
+          ) : null}
+          <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {!hasPending ? (
               <Pressable
                 testID="qa-mark-read"
                 accessibilityRole="button"
@@ -1032,59 +1289,56 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
               >
                 <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{"✓ 已读"}</Text>
               </Pressable>
-              {legacyAnswerId === null ? (
-                <>
-                  <TextInput
-                    testID="qa-followup-input"
-                    accessibilityLabel="继续追问"
-                    multiline
-                    onFocus={handleFollowupInputFocus}
-                    onBlur={handleFollowupInputBlur}
-                    value={followText}
-                    onChangeText={(value: string) => {
-                      const next = String(value ?? "");
-                      setFollowText(next);
-                      if (next.length === 0) {
-                        followDraftRef.current = null;
-                        return;
-                      }
-                      const bound = followDraftRef.current;
-                      if (bound && bound.topicId === followTopicKey && bound.text !== next) {
-                        followDraftRef.current = { topicId: followTopicKey, text: next, id: newFollowRequestId() };
-                      }
-                    }}
-                    editable={busy !== "follow"}
-                    placeholder="继续追问…"
-                    placeholderTextColor={c.foregroundMuted}
-                    maxLength={8000}
-                    style={{
-                      flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
-                      color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
-                      borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
-                    }}
-                  />
-                  <Pressable
-                    testID="qa-followup-send"
-                    accessibilityRole="button"
-                    accessibilityLabel="发送追问"
-                    disabled={sendDisabled}
-                    onPress={followUp}
-                    style={({ pressed }) => ({
-                      minWidth: compact ? 44 : 40, minHeight: compact ? 44 : 40, borderRadius: 10, borderWidth: 1, borderColor: c.border,
-                      backgroundColor: pressed ? c.surface2 : c.surface1, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1,
-                    })}
-                  >
-                    <Text style={{ color: c.foreground, fontSize: lg, lineHeight: lg + 4 }}>↑</Text>
-                  </Pressable>
-                </>
-              ) : null}
-            </View>
-          )}
+            ) : null}
+            {legacyAnswerId === null ? (
+              <>
+                <TextInput
+                  testID="qa-followup-input"
+                  accessibilityLabel="继续追问"
+                  multiline
+                  onFocus={handleFollowupInputFocus}
+                  onBlur={handleFollowupInputBlur}
+                  value={followText}
+                  onChangeText={(value: string) => {
+                    const next = String(value ?? "");
+                    setFollowText(next);
+                    if (next.length === 0) {
+                      followDraftRef.current = null;
+                      return;
+                    }
+                    const bound = followDraftRef.current;
+                    if (bound && bound.topicId === followTopicKey && bound.text !== next) {
+                      followDraftRef.current = { topicId: followTopicKey, text: next, annotationSignature: "", id: newFollowRequestId() };
+                    }
+                  }}
+                  editable={busy !== "follow"}
+                  placeholder="继续追问…"
+                  placeholderTextColor={c.foregroundMuted}
+                  maxLength={8000}
+                  style={{
+                    flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
+                    color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
+                    borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
+                  }}
+                />
+                <Pressable
+                  testID="qa-followup-send"
+                  accessibilityRole="button"
+                  accessibilityLabel="发送追问"
+                  disabled={sendDisabled}
+                  onPress={followUp}
+                  style={({ pressed }) => ({
+                    minWidth: compact ? 44 : 40, minHeight: compact ? 44 : 40, borderRadius: 10, borderWidth: 1, borderColor: c.border,
+                    backgroundColor: pressed ? c.surface2 : c.surface1, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1,
+                  })}
+                >
+                  <Text style={{ color: c.foreground, fontSize: lg, lineHeight: lg + 4 }}>↑</Text>
+                </Pressable>
+              </>
+            ) : null}
+          </View>
           {error ? (
             <Text testID="qa-focus-error" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{error}</Text>
-          ) : null}
-          {hasPending && cardUi.error ? (
-            <Text testID="qa-focus-card-error" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{cardUi.error}</Text>
           ) : null}
         </View>
       </View>
@@ -1109,6 +1363,15 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
             </Text>
           ) : null}
         </View>
+      ) : null}
+      {runtime && annotationSession && annotationScope ? (
+        <EditorModal
+          runtime={runtime}
+          session={annotationSession}
+          theme={theme}
+          owner={QA_ANNOTATION_OWNER}
+          hostToken={QA_ANNOTATION_OWNER}
+        />
       ) : null}
     </View>
   );

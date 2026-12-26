@@ -10,7 +10,7 @@ import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../
 
 /**
  * R163 结构/真实 Hook 回归（Vitest ui-structure，React 真实渲染 + rn/ui doubles）：
- *  - 直接执行生产 useKeyboardInset：iOS will 三事件、Android did 两事件、隐藏立即归零、
+ *  - 直接执行生产 useKeyboardInset：R169 起 iOS/Android 均订阅 show/change-frame/hide 的 will+did 六事件、隐藏立即归零、
  *    overlay 补 padding / 原生已收缩不重复叠加、Web visualViewport resize+scroll 与根已等于 vv.height 不叠加。
  *  - QaFocusScreen 实际渲染：qa-focus-scroll 已声明 keyboardShouldPersistTaps="handled" 与 keyboardDismissMode="interactive"，
  *    外层 qa-focus-screen 接线 onLayout 与 paddingBottom。
@@ -90,13 +90,15 @@ const callLayout = async (height: number) => {
   await act(async () => { latestHook.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } }); });
 };
 
-test("R163 hook iOS: 监听 willShow/willChangeFrame/willHide；无收缩 overlay 补键盘高，原生收缩后不重复叠加，隐藏归零并释放订阅", async () => {
+const ALL_NATIVE_EVENTS = ["keyboardDidChangeFrame", "keyboardDidHide", "keyboardDidShow", "keyboardWillChangeFrame", "keyboardWillHide", "keyboardWillShow"];
+
+test("R163/R169 hook iOS: 监听全部 show/change-frame/hide will+did 六事件；无收缩 overlay 补键盘高，原生收缩后不重复叠加，隐藏归零并释放订阅", async () => {
   const keyboard = fakeKeyboard();
   const r = await renderStructure(h(HookProbe, { runtime: { platform: "ios", keyboard, windowObject: null } }));
   expect(latestHook.paddingBottom).toBe(0);
   expect(latestHook.keyboardHeight).toBe(0);
   expect(latestHook.active).toBe(false);
-  expect(keyboard.names()).toEqual(["keyboardWillChangeFrame", "keyboardWillHide", "keyboardWillShow"]);
+  expect(keyboard.names()).toEqual(ALL_NATIVE_EVENTS);
   await callLayout(844);
   expect(latestHook.paddingBottom).toBe(0);
   await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 300 } }); });
@@ -117,10 +119,10 @@ test("R163 hook iOS: 监听 willShow/willChangeFrame/willHide；无收缩 overla
   expect(keyboard.count()).toBe(0);
 });
 
-test("R163 hook Android: 只监听 DidShow/DidHide；adjustResize 已收缩不重复顶起，DidHide 立即归零并移除订阅", async () => {
+test("R163/R169 hook Android: 同样监听全部六个 show/change-frame/hide 事件；adjustResize 已收缩不重复顶起，DidHide 立即归零并移除订阅", async () => {
   const keyboard = fakeKeyboard();
   const r = await renderStructure(h(HookProbe, { runtime: { platform: "android", keyboard, windowObject: null } }));
-  expect(keyboard.names()).toEqual(["keyboardDidHide", "keyboardDidShow"]);
+  expect(keyboard.names()).toEqual(ALL_NATIVE_EVENTS);
   await callLayout(844);
   await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 300 } }); });
   expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true, source: "native" });

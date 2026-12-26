@@ -3,6 +3,16 @@ import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import { registerQaV3 } from '../client/qa/index.ts';
 import { controls, theme, layout, HostContext, useFixtureRevision, ComposerPill } from 'choices-test-host';
+import { SessionRegistry } from '../client/annotations/sessions.ts';
+import { AnnotationStore } from '../shared/store.ts';
+import { scopeKey } from '../shared/model.ts';
+import { mobileStateRpc } from '../shared/mobile-rpc.ts';
+import { createInstanceId } from '../client/annotations/runtime.ts';
+import { createEditorController } from '../client/annotations/editor-state.ts';
+import { AttachmentSync } from '../shared/attachment.ts';
+import { createToastBridge } from '../client/annotations/toast-bridge.ts';
+import { startWebAnnotations } from '../client/annotations/web.ts';
+import { createAnnotationPillItem } from '../client/annotations/annotations.tsx';
 
 /**
  * R145 真实无头 Edge/Chromium 夹具：同一页面挂载真实 registerQaV3 贡献（官方 ComposerPill 胶囊 + addScreen 全屏专注页 + addChatFooterItem 回主会话轻提示）。
@@ -14,6 +24,54 @@ controls.closeScreenCalls = [];
 controls.qaV3Pill = null;
 controls.qaV3Screens = new Map();
 controls.qaV3Footers = [];
+controls.qaV3MountUnderlyingPill = false;
+// R170：测试宿主在浏览器内提供真实批注持久化 RPC 的内存替身，与生产同一 SessionRegistry/store/sync。
+const annotationRaw = new Map();
+const annotationSeq = new Map();
+const annotationEpoch = 'qa-v3-fixture-epoch';
+const EMPTY_ANNOTATION_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
+controls.qaAnnotationCalls = [];
+const annotationCall = async (request) => {
+  const key = scopeKey(request.scope);
+  const store = new AnnotationStore({ read: () => annotationRaw.get(key) ?? null, write: value => { annotationRaw.set(key, value); } });
+  if (request.op === 'add') store.add(request.scope, request.anchor, request.question);
+  else if (request.op === 'update') store.update(request.scope, request.id, request.revision, request.question);
+  else if (request.op === 'remove') store.remove(request.scope, request.id, request.revision);
+  else if (request.op === 'clear') store.clear(request.scope);
+  let seq = annotationSeq.get(key) ?? 0;
+  if (request.op !== 'read') { seq += 1; annotationSeq.set(key, seq); }
+  controls.qaAnnotationCalls.push(JSON.parse(JSON.stringify(request)));
+  return { raw: annotationRaw.get(key) ?? EMPTY_ANNOTATION_RAW, epoch: annotationEpoch, seq };
+};
+const annotationRegistry = new SessionRegistry(request => annotationCall(request), () => () => {});
+const annotationEditor = createEditorController();
+const annotationRuntime = {
+  instanceId: createInstanceId(),
+  client: null,
+  registry: annotationRegistry,
+  sync: new AttachmentSync(),
+  editor: annotationEditor,
+  toast: createToastBridge(),
+};
+const stopWebAnnotations = startWebAnnotations(annotationRuntime);
+controls.qaAnnotationRuntime = annotationRuntime;
+controls.resetQaAnnotations = () => {
+  annotationRaw.clear();
+  annotationSeq.clear();
+  controls.qaAnnotationCalls.length = 0;
+  annotationRuntime.registry.dispose();
+  annotationEditor.closeEditor();
+  annotationRuntime.sync = new AttachmentSync();
+};
+controls.qaAnnotationDrafts = (scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' }) => {
+  const raw = annotationRaw.get(scopeKey(scope));
+  if (!raw) return [];
+  try { return new AnnotationStore({ read: () => raw, write: () => {} }).drafts(scope); } catch { return []; }
+};
+controls.qaAnnotationSnapshot = (scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' }) => {
+  const store = new AnnotationStore({ read: () => annotationRaw.get(scopeKey(scope)) ?? null, write: () => {} });
+  return { drafts: store.drafts(scope), batchId: store.batchId(scope) ?? null };
+};
 controls.resetUiHost = () => {
   controls.openAgentCalls.length = 0;
   controls.openScreenCalls.length = 0;
@@ -23,10 +81,14 @@ const client = {
   addComposerPillItem(item) { controls.qaV3Pill = item; return () => { if (controls.qaV3Pill === item) controls.qaV3Pill = null; }; },
   addScreen(screen) { controls.qaV3Screens.set(screen.id, screen); return () => { if (controls.qaV3Screens.get(screen.id) === screen) controls.qaV3Screens.delete(screen.id); }; },
   addChatFooterItem(item) { controls.qaV3Footers.push(item); return () => { controls.qaV3Footers = controls.qaV3Footers.filter(f => f !== item); }; },
-  rpc() { return Promise.resolve({ ok: true }); },
+  rpc(contract, input) { return contract?.name === mobileStateRpc.name ? annotationCall(input) : Promise.resolve({ ok: true }); },
   subscribe() { return () => {}; },
+  composers() { return []; },
 };
-window.cleanupQaV3 = registerQaV3(client);
+annotationRuntime.client = client;
+const AnnotationPill = createAnnotationPillItem(annotationRuntime);
+const unregisterQaV3 = registerQaV3(client, annotationRuntime);
+window.cleanupQaV3 = () => { try { stopWebAnnotations(); } catch { /* ignore */ } try { annotationRegistry.dispose(); } catch { /* ignore */ } unregisterQaV3(); };
 
 function App() {
   useFixtureRevision();
@@ -60,6 +122,11 @@ function App() {
       >
         <HostContext.Provider value="s1">
           {Component ? <Component params={screen.params} theme={liveTheme} layout={liveLayout} host={host} navigation={navigation} openScreen={openScreen} /> : null}
+          {controls.qaV3MountUnderlyingPill ? (
+            <div data-testid="qa-v3-underlying-pill" style={{ position: 'absolute', left: -9999, top: 0, width: 1, height: 1, overflow: 'hidden' }}>
+              {React.createElement(AnnotationPill, { agentId: 'a1', workspaceId: 'w1', host, theme: liveTheme, layout: liveLayout, openScreen, openPopover: () => {}, close: () => {}, popoverOpen: false })}
+            </div>
+          ) : null}
         </HostContext.Provider>
         {/* 忠实宿主外壳：真实 Paseo 0.22.4 桌面右上角关闭 / 紧凑返回按钮由宿主渲染，只负责关闭路由，不参与插件动作。 */}
         <button

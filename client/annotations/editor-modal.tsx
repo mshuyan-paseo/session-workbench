@@ -7,6 +7,7 @@ import type { AnnotationSession } from './sessions.ts';
 import type { PluginRuntime } from './runtime.ts';
 import { fontSizeOf } from './theme.ts';
 import { formatDisplayError } from '../../shared/sanitize.ts';
+import { DEFAULT_EDITOR_HOST } from './editor-state.ts';
 
 /**
  * The single annotation editor modal, shared by the composer pill and the
@@ -16,12 +17,17 @@ import { formatDisplayError } from '../../shared/sanitize.ts';
  *
  * `onSaved` / `onDismissed` let the manual screen keep its quote until the
  * draft is actually saved; a cancel never discards the typed text.
+ *
+ * R170: `hostToken` binds this modal to one top-level surface. A route-level
+ * screen activates its token through the editor controller, so underlying
+ * default-host modals unmount while the full-screen surface owns the dialog.
  */
 export function EditorModal({
   runtime,
   session,
   theme,
   owner,
+  hostToken = DEFAULT_EDITOR_HOST,
   onSaved,
   onDismissed,
 }: {
@@ -30,12 +36,15 @@ export function EditorModal({
   theme: PluginHostProps['theme'];
   /** Only render when the editor was opened by this surface (the manual screen). */
   owner?: string;
+  /** Which top-level modal host this instance belongs to (default: regular composer pill). */
+  hostToken?: string;
   onSaved?: () => void;
   onDismissed?: () => void;
 }) {
   const { editor } = runtime;
   const editing = useSyncExternalStore(editor.subscribeEditor, editor.getEditing);
-  const current = editing?.key === scopeKey(session.scope) && editing?.owner === owner ? editing : undefined;
+  const activeHost = useSyncExternalStore(editor.subscribeEditor, () => (typeof editor.getActiveHost === 'function' ? editor.getActiveHost() : DEFAULT_EDITOR_HOST));
+  const current = editing?.key === scopeKey(session.scope) && editing?.owner === owner && activeHost === hostToken ? editing : undefined;
   const draft = useRef('');
   const [nonempty, setNonempty] = useState(false);
   const [saving, setSaving] = useState(false);

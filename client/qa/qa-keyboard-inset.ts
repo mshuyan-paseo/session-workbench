@@ -317,19 +317,33 @@ export function resolveKeyboardInset(input: QaKeyboardInsetInput = {}): QaKeyboa
   return zero("none");
 }
 
-/** 各平台原生 Keyboard 事件名（iOS 用 will* 抢先于动画上移；Android 用 did*）。 */
+/**
+ * R169：iOS/Android 都订阅全部 show/change-frame/hide 的 will+did 变体。
+ *  - iOS 的 willShow/willChangeFrame 抢先于动画，didChangeFrame 覆盖分屏/妙控键盘等仅 did 的版本；
+ *  - Android 各厂商/RN 版本有的只发 will*、有的只发 did*，统一监听后由相同坐标归一幂等去重。
+ */
+const QA_NATIVE_KEYBOARD_EVENTS: readonly string[] = Object.freeze([
+  "keyboardWillShow",
+  "keyboardDidShow",
+  "keyboardWillChangeFrame",
+  "keyboardDidChangeFrame",
+  "keyboardWillHide",
+  "keyboardDidHide",
+]);
+
 export function qaKeyboardEventNames(platform: string | null | undefined): readonly string[] {
-  if (platform === "ios") return ["keyboardWillShow", "keyboardWillHide", "keyboardWillChangeFrame"];
-  if (platform === "android") return ["keyboardDidShow", "keyboardDidHide"];
+  if (platform === "ios" || platform === "android") return QA_NATIVE_KEYBOARD_EVENTS;
   return [];
 }
 
 /**
- * R2 S-02：从 Keyboard 事件安全提取有效键盘覆盖高度：
+ * R2 S-02 + R169：从 Keyboard 事件安全提取有效键盘覆盖高度：
  *  - 隐藏事件显式归零；畸形 height 保留上次有效值；
- *  - 同时检查 endCoordinates.screenY 与当前 windowHeight：
- *    若 screenY >= windowHeight - 2（离屏收起态），强制返回 0 杜绝 willHide 后尾随离屏 willChangeFrame 误重激活；
- *    否则返回 max(0, min(endCoordinates.height, windowHeight - screenY))；缺 screenY 或 windowHeight 时退回 endCoordinates.height。
+ *  - 第五参数是 endCoordinates 所在的屏幕坐标系高度（完整屏幕高度，不是可能扣除了状态栏/顶栏的 window 高度）：
+ *    若 screenY >= screenHeight - 2（离屏收起态），强制返回 0 杜绝 willHide 后尾随离屏 willChangeFrame 误重激活；
+ *    否则屏幕底部被遮挡高度为 screenHeight - screenY；同时有 height 时取 min(height, screenHeight - screenY) 防键盘附属栏虚高；
+ *  - R169：部分 RN 版本只给 screenY 不含 height（或 height 为 null/undefined）时，仍由 screenHeight - screenY 得出有效遮挡，
+ *    不再因缺字段回退上次高度而漏算；两字段都缺失时保留上次有效值。
  */
 export function nextNativeKeyboardHeight(
   platform: string | null | undefined,
@@ -342,20 +356,28 @@ export function nextNativeKeyboardHeight(
   if (eventName === "keyboardWillHide" || eventName === "keyboardDidHide") return 0;
   const coordinates = (event as { endCoordinates?: { height?: unknown; screenY?: unknown } } | null | undefined)?.endCoordinates;
   const raw = coordinates?.height;
-  if (raw === undefined || raw === null || (typeof raw !== "number" && typeof raw !== "string")) return normalizeKeyboardHeight(previousHeight);
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) return normalizeKeyboardHeight(previousHeight);
-  const height = normalizeKeyboardHeight(n);
-  if (height <= 0) return 0;
+  const hasRawHeight = raw !== undefined && raw !== null && (typeof raw === "number" || (typeof raw === "string" && raw.trim().length > 0));
+  let heightValid = false;
+  let height = 0;
+  if (hasRawHeight) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return normalizeKeyboardHeight(previousHeight);
+    heightValid = true;
+    height = normalizeKeyboardHeight(n);
+    if (height <= 0) return 0;
+  }
   const winH = typeof windowHeight === "number" && Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 0;
   const rawScreenY = coordinates?.screenY;
   const hasScreenY = (typeof rawScreenY === "number" || (typeof rawScreenY === "string" && rawScreenY.trim().length > 0));
   const screenY = hasScreenY ? Number(rawScreenY) : Number.NaN;
   if (winH > 0 && Number.isFinite(screenY)) {
     if (screenY >= winH - QA_KEYBOARD_SHRINK_TOLERANCE_PX) return 0;
-    return roundPx(Math.max(0, Math.min(height, winH - screenY)));
+    const covered = roundPx(Math.max(0, winH - screenY));
+    if (!heightValid) return covered;
+    return roundPx(Math.max(0, Math.min(height, covered)));
   }
-  return height;
+  if (heightValid) return height;
+  return normalizeKeyboardHeight(previousHeight);
 }
 
 /** 安全读取 window.visualViewport；缺失/畸形不抛异常并 fail-closed 为未弹键盘。 */

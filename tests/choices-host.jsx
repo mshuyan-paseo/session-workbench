@@ -1,4 +1,6 @@
 import React, { createContext, forwardRef, useContext, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
+import { z } from 'zod';
 import { actionSubmitsSelections, choiceInputKey, CHOICES_METADATA_KEY, CHOICES_TOOL, choiceSubmitMessageId, buildChoiceSubmitMessage } from './shared/choices.ts';
 import { clearChoiceDraftsForAgent } from './client/choices/draft-store.ts';
 // 派单 135-B R1：真实 Paseo 浅/深主题令牌（出处见 host-theme.mjs PROVENANCE），删除旧 #444 统一映射。
@@ -40,11 +42,20 @@ function useLayoutCallback(ref, onLayout) {
   }, [ref]);
 }
 
-export const View = forwardRef(function View({ children, style, onLayout, ...rest }, ref) {
+function dataSetAttrs(dataSet) {
+  if (!dataSet || typeof dataSet !== 'object') return {};
+  const out = {};
+  for (const [key, value] of Object.entries(dataSet)) {
+    if (value === undefined || value === null) continue;
+    out[`data-${key.replace(/[A-Z]/g, ch => `-${ch.toLowerCase()}`)}`] = String(value);
+  }
+  return out;
+}
+export const View = forwardRef(function View({ children, style, onLayout, dataSet, ...rest }, ref) {
   const innerRef = useRef(null);
   useImperativeHandle(ref, () => innerRef.current);
   useLayoutCallback(innerRef, onLayout);
-  return <div ref={innerRef} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
+  return <div ref={innerRef} data-testid={rest.testID} {...dataSetAttrs(dataSet)} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
 export const Text = forwardRef(function Text({ children, style, accessibilityRole, accessibilityLabel, numberOfLines, testID, onLayout }, forwardedRef) {
   const ref = useRef(null);
@@ -101,7 +112,7 @@ export const Pressable = forwardRef(function Pressable({
     >{children}</div>
   );
 });
-export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll, keyboardShouldPersistTaps, keyboardDismissMode }, ref) {
+export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll, keyboardShouldPersistTaps, keyboardDismissMode, horizontal, showsHorizontalScrollIndicator, showsVerticalScrollIndicator }, ref) {
   const outerRef = useRef(null);
   const contentRef = useRef(null);
   const onContentRef = useRef(onContentSizeChange);
@@ -149,6 +160,7 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
       ref={outerRef}
       data-scrollview="true"
       data-testid={testID}
+      data-horizontal={horizontal ? 'true' : undefined}
       data-keyboard-should-persist-taps={keyboardShouldPersistTaps}
       data-keyboard-dismiss-mode={keyboardDismissMode}
       onScroll={(e) => {
@@ -162,13 +174,13 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
           },
         });
       }}
-      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 0, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: horizontal ? 'row' : 'column', flexGrow: 0, flexShrink: 1, overflowY: horizontal ? 'hidden' : 'auto', overflowX: horizontal ? 'auto' : 'visible', ...rnStyle(style) }}
     >
       <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', position: 'relative', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
     </div>
   );
 });
-export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, onFocus, onBlur }) => (
+export const TextInput = ({ accessibilityLabel, value, defaultValue, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, onFocus, onBlur }) => (
   <textarea
     data-testid={testID}
     aria-label={accessibilityLabel}
@@ -178,6 +190,7 @@ export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder
     rows={numberOfLines}
     style={{ boxSizing: 'border-box', font: 'inherit', resize: multiline ? 'vertical' : 'none', ...rnStyle(style) }}
     {...(value !== undefined ? { value } : {})}
+    {...(value === undefined && defaultValue !== undefined ? { defaultValue } : {})}
     onChange={event => onChangeText?.(event.target.value)}
     onFocus={event => onFocus?.(event)}
     onBlur={event => onBlur?.(event)}
@@ -201,6 +214,10 @@ export const layout = { compact: false, platform: 'web' };
 // 派单 221（R80）：宿主 ComposerPill 忠实替身（真实 Pill 规格，见 tests/shared/host-composer-pill.jsx）。
 export const ComposerPill = props => <HostComposerPill {...props} theme={theme} />;
 export function defineRpc(c) { return c; }
+export function defineSubscription(c) { return c; }
+export const PluginAttachmentItemSchema = z.any();
+export const PluginAttachmentSearchPayloadSchema = z.any();
+export async function copyText() {}
 
 // R163：移动端 Web 软键盘模拟——忠实 visualViewport 夹具。默认 height=window.innerHeight（未弹键盘，零遮挡）；
 // 测试控制 setSimulatedKeyboardHeight(300) 将可视视口高度收缩 300px 并在真实监听目标上派发 resize。
@@ -266,6 +283,24 @@ export const Markdown = ({ children }) => {
   useFixtureRevision();
   return <div data-markdown="true" style={{ color: theme.colors.foreground, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word', lineHeight: 1.55 }}>{renderMarkdownBlocks(children)}</div>;
 };
+
+// R170：官方 Modal / useToast / useComposers 的最小忠实替身（批注 EditorModal 与底层批注胶囊共用）。
+export function Modal({ open, title, children, onOpenChange }) {
+  if (!open) return null;
+  const content = (
+    <div data-testid="plugin-modal" data-modal="true" role="dialog" aria-label={title} style={{ position: 'fixed', inset: 0, zIndex: 500, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.35)' }}>
+      <div style={{ width: 'min(420px, calc(100vw - 32px))', maxHeight: '82vh', overflowY: 'auto', boxSizing: 'border-box', padding: 16, display: 'flex', flexDirection: 'column', gap: 12, borderRadius: 16, background: theme.colors.surface0, color: theme.colors.foreground, border: `1px solid ${theme.colors.border}` }}>
+        {title ? <strong>{title}</strong> : null}
+        {children}
+      </div>
+    </div>
+  );
+  return typeof document === 'undefined' || !document.body ? content : createPortal(content, document.body);
+}
+Modal.Content = ({ children }) => <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>{children}</div>;
+const noopToast = Object.freeze({ show() {}, error() {} });
+export function useToast() { return noopToast; }
+export function useComposers() { return []; }
 const agentSnapshots = new Map();
 // localStorage 持久化 metadata：同一 browser context 的两页共享同一「daemon」状态，
 // storage 事件跨页广播（忠实宿主写入广播全端）。RPC 调用时新鲜读盘，模拟事务新鲜读。

@@ -86,7 +86,9 @@ test("R145 UI 注册: index.client 注册官方 addScreen 全屏专注页、choi
   expect(pill!.Component).toBe(QaInboxPill);
   const screen = registered.find(r => r.kind === "screen" && r.id === QA_FOCUS_SCREEN_ID);
   expect(screen, "必须用官方 client.addScreen 注册 session-workbench-qa-focus").toBeTruthy();
-  expect(screen!.Component).toBe(QaFocusScreen);
+  // R170：addScreen 收到的是绑定同一 contribute 实例 PluginRuntime 的 QaFocusScreen 包装组件（专注页批注与主会话共用单例注册表）。
+  expect(typeof screen!.Component).toBe("function");
+  expect(screen!.Component.name).toBe("QaFocusScreenWithRuntime");
   const footer = registered.find(r => r.kind === "footer" && r.id === "qa-return-notice");
   expect(footer, "必须用 addChatFooterItem 注册回主会话轻提示").toBeTruthy();
   expect(footer!.Component).toBe(QaReturnNoticeFooter);

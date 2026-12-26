@@ -117,9 +117,10 @@ test("R163 原生防双重顶起: 宿主/Android adjustResize 已收缩容器高
   assert.equal(resolveNativeKeyboardInset({ nativeKeyboardHeight: 300, containerHeight: 544, baselineHeight: null }).paddingBottom, 300);
 });
 
-test("R163 平台分发与原生事件契约: iOS 三个 will 事件 / Android 两个 did 事件；高度提取容错；隐藏立即归零", () => {
-  assert.deepEqual([...qaKeyboardEventNames("ios")], ["keyboardWillShow", "keyboardWillHide", "keyboardWillChangeFrame"]);
-  assert.deepEqual([...qaKeyboardEventNames("android")], ["keyboardDidShow", "keyboardDidHide"]);
+test("R163/R169 平台分发与原生事件契约: iOS/Android 均订阅 show/change-frame/hide 的 will+did 六事件；高度与 screenY 提取容错；隐藏立即归零", () => {
+  const allNativeEvents = ["keyboardWillShow", "keyboardDidShow", "keyboardWillChangeFrame", "keyboardDidChangeFrame", "keyboardWillHide", "keyboardDidHide"];
+  assert.deepEqual([...qaKeyboardEventNames("ios")], allNativeEvents);
+  assert.deepEqual([...qaKeyboardEventNames("android")], allNativeEvents);
   assert.deepEqual([...qaKeyboardEventNames("web")], []);
   assert.deepEqual([...qaKeyboardEventNames(null)], []);
 
@@ -132,6 +133,8 @@ test("R163 平台分发与原生事件契约: iOS 三个 will 事件 / Android �
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: -1 } }, 120), 120, "非法高度保持上一次有效值");
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", null, 120), 120);
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: "320" } }, 0), 320, "数字字符串容错归一");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { screenY: 544 } }, 0, 844), 300, "R169：仅有 screenY 时按屏幕高度得出有效遮挡");
+  assert.equal(nextNativeKeyboardHeight("android", "keyboardDidChangeFrame", { endCoordinates: { screenY: 850 } }, 300, 844), 0, "R169：离屏 frame 即使无 height 也归零");
 
   const ios = resolveKeyboardInset({
     platform: "ios", nativeKeyboardHeight: 300, containerHeight: 844, baselineHeight: 844,
