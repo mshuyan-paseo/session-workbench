@@ -873,7 +873,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     const pairingPool = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null);
     const pairs = pairDraftsWithCalls(pairingPool, turn.completedChoiceCalls);
     const promotedDrafts = pairs.map(p => p.draft);
-    const focusFollowup = isQaFocusFollowupTurn(turn);
+    // R174 strict curated-stream admission gate: a follow-up is never admitted merely because it
+    // originated in the focus page. Only a completed request_user_choices card or an explicit
+    // mark_qa_topic call may enter the stream; a pure execution reply stays completely out.
+    const focusFollowup = false;
 
     /**
      * R162：staged 标记与 timeline completed mark_qa_topic 按 inputKey 精确配对。
@@ -917,7 +920,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "ignored", turnId };
     }
-    // R162 单一权威准入：仅成功待确认卡（条件1）、专注页追问（条件2）、配对成功的 mark_qa_topic（条件3）入栏。
+    // R174 单一权威准入：仅成功待确认卡（条件1）或配对成功的显式 mark_qa_topic（条件2）入栏。
     // 其余主聊（传达信息/追加需求/指令/确认回执/普通反馈/纯内部噪音）一律 ignored：零 QA metadata 写/零归档/零未读。
     const admitted = promotedDrafts.length > 0 || focusFollowup || completedMarkHints.length > 0;
     if (!admitted) {
@@ -1067,8 +1070,11 @@ export function createQaV3Handlers(options: QaV3Options) {
       const unreadAssistant = assistantTextPresent ? true : (oldTopic?.unreadAssistant ?? false);
       const lastAssistantTurnId = assistantTextPresent ? turnId : (oldTopic?.lastAssistantTurnId ?? null);
       const turnIds = [...(oldTopic?.turnIds ?? []), turnId].filter((id, idx, arr) => arr.indexOf(id) === idx).slice(-QA_LIMITS.maxMetaTurnRefsPerTopic);
+      const topEntrySeq = Object.values(work.topics).reduce((max, t2) => Math.max(max, typeof t2.entrySeq === "number" ? t2.entrySeq : t2.seq), typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0);
+      const entrySeq = isNew ? topEntrySeq + 1 : (typeof oldTopic!.entrySeq === "number" ? oldTopic!.entrySeq : oldTopic!.seq);
       const newTopic: QaTopic = {
         topicId, seq: isNew ? newTopicSeq : oldTopic!.seq, title: isNew ? resolvedRoute.title : oldTopic!.title,
+        entrySeq,
         createdAt: isNew ? at : oldTopic!.createdAt, updatedAt: topicUpdatedAt,
         settledAt: null, revision: (oldTopic?.revision ?? 0) + 1,
         unreadAssistant, awaiting: awaiting ? { cardIds: awaiting.cardIds, expiresAt: Math.max(awaiting.expiresAt, topicUpdatedAt) } : null,
@@ -1078,7 +1084,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const alertRevision = work.review.alertRevision + 1;
       let nextQa: QaDoc = {
         version: 1, agentId, revision: prevQa.revision + 1, nextSeq: isNew ? newTopicSeq : prevQa.nextSeq,
-        archivedAt: null, updatedAt: docUpdatedAt, topics, review: work.review,
+        archivedAt: null, updatedAt: docUpdatedAt, topics, review: work.review, readUpToSeq: typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0,
       };
       nextQa = enforceQaSize({ ...nextQa, review: deriveReview(nextQa, docUpdatedAt, alertRevision) });
       void existingTopicList;
@@ -1809,7 +1815,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       const updated = Math.max(at, work.updatedAt + 1, target.updatedAt + 1);
       target.updatedAt = updated;
       const topics = { ...work.topics, [topicId]: target };
-      let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+      const readUpToSeq = Math.max(typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0, typeof target.entrySeq === "number" ? target.entrySeq : target.seq);
+      let next: QaDoc = { ...work, topics, readUpToSeq, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
       next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
       next = evictProcessed(next, at);
       next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
@@ -1902,7 +1909,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           updatedAt: updated,
         };
         const topics = { ...work.topics, [input.topicId]: topic };
-        let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        let next: QaDoc = { ...work, topics, readUpToSeq: Math.max(typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0, typeof topic.entrySeq === "number" ? topic.entrySeq : topic.seq), revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
         next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
         next = evictProcessed(next, at);
         next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
@@ -2033,7 +2040,7 @@ export function createQaV3Handlers(options: QaV3Options) {
               revision: prevTopic.revision + 1, updatedAt: updated,
             };
         const topics = { ...work.topics, [input.topicId]: nextTopic };
-        let nextQa: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+        let nextQa: QaDoc = { ...work, topics, readUpToSeq: Math.max(typeof work.readUpToSeq === "number" ? work.readUpToSeq : 0, typeof nextTopic.entrySeq === "number" ? nextTopic.entrySeq : nextTopic.seq), revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
         nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
         nextQa = evictProcessed(nextQa, at);
         nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);

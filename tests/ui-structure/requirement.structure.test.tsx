@@ -29,7 +29,7 @@ import {
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import contribute from "../../index.client";
 import { RequirementPanel } from "../../client/requirements/requirement-panel";
-import { METADATA_KEY, requirementRpc, type RequirementItem, type RequirementView } from "../../shared/contracts";
+import { METADATA_KEY, requirementLiveRpc, requirementRpc, type RequirementItem, type RequirementLiveFacts, type RequirementView } from "../../shared/contracts";
 import { HIDDEN_VIEW, requirementSessionState, summarizeRequirements } from "../../shared/requirements";
 
 const theme = {
@@ -179,16 +179,30 @@ function titleColumnNode(tree: any, id: string): any {
   return jsonFind(press, (node) => node.type === "View" && node.props?.style?.flex === 1 && node.props?.style?.minWidth === 0);
 }
 
-/** R71 折叠行唯一合法形态：文本只有标题、标题列恰好 1 个子节点且类型为 Text、无任何包裹式元信息容器。 */
+/**
+ * R174 扁平行合法形态：第一行仍是唯一标题 Text；已关闭行只有这一行；
+ * 活跃行允许且仅允许第二行非可按压的实时副行（小图标 + 单行副文案），绝无大小/还差/批次等元信息容器。
+ */
 function expectTitleOnlyRow(tree: any, id: string, title: string) {
   const frame = findRowFrame(tree, id);
   expect(frame).toBeTruthy();
-  expect(textsOf(frame)).toEqual([title]);
   const column = titleColumnNode(tree, id);
   expect(column).toBeTruthy();
-  expect(column.children).toHaveLength(1);
+  expect(column.children.length === 1 || column.children.length === 2).toBe(true);
   expect(column.children[0].type).toBe("Text");
   expect(textsOf(column.children[0])).toEqual([title]);
+  const expected = [title];
+  if (column.children.length === 2) {
+    const subline = column.children[1];
+    expect(subline.type).toBe("View");
+    expect(subline.props.accessibilityRole).toBeUndefined();
+    const subTexts = textsOf(subline);
+    expect(subTexts).toHaveLength(1);
+    expect(subTexts[0]).not.toBe("");
+    expect(jsonFind(subline, (node) => node.type === "Icon")).toBeTruthy();
+    expected.push(subTexts[0]);
+  }
+  expect(textsOf(frame)).toEqual(expected);
   expect(findMetaViews(frame)).toHaveLength(0);
 }
 
@@ -300,8 +314,8 @@ test("panel：混合——清理行 + 行下分隔线 + 分组分隔线；折叠
   expect(textsOf(renderer.toJSON())).not.toContain("标记完成");
   expect(textsOf(renderer.toJSON())).not.toContain("取消需求");
   expect(textsOf(renderer.toJSON())).not.toContain("暂无进展备注");
-  // 挂载零 RPC：视图由官方 useAgent 供给，不再挂载 refresh。
-  expect(harness.rpcCalls).toHaveLength(0);
+  // R174：视图仍由官方 useAgent 供给；挂载只触发一次轻量只读 live RPC（无 refresh/get、无轮询）。
+  expect(harness.rpcCalls).toEqual([{ name: requirementLiveRpc.name, input: { agentId: "agent-a" } }]);
   await unmountStructure(renderer);
 });
 
@@ -912,8 +926,8 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R1").props.onPress(); });
     const expandedR1Tree = renderer.toJSON();
     const expandedR1 = textsOf(findRowFrame(expandedR1Tree, "R1"));
-    expect(expandedR1).toEqual(["续跑重构", "等待 R3 的依据：接口 POST /agents/turn", "暂无进展备注", "标记完成", "取消需求"]);
-    expect(titleColumnNode(expandedR1Tree, "R1").children).toHaveLength(1);
+    expect(expandedR1).toEqual(["续跑重构", "等 R3", "等待 R3 的依据：接口 POST /agents/turn", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(titleColumnNode(expandedR1Tree, "R1").children).toHaveLength(2);
     expect(textsOf(expandedR1Tree).join(" | ")).not.toContain("改同一处代码：shared/requirements.ts"); // 仅展开项显示自己的依据
     expect(expandedR1).not.toContain("大");
     expect(expandedR1.some((text) => text.startsWith("还差：") || text.includes("重写状态机"))).toBe(false);
@@ -923,7 +937,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R6").props.onPress(); });
     const expandedR6Tree = renderer.toJSON();
     const expandedR6 = textsOf(findRowFrame(expandedR6Tree, "R6"));
-    expect(expandedR6).toEqual(["需求排序", "等待 R3 的依据：改同一处代码：shared/requirements.ts", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR6).toEqual(["需求排序", "等 R3", "等待 R3 的依据：改同一处代码：shared/requirements.ts", "暂无进展备注", "标记完成", "取消需求"]);
     expect(textsOf(expandedR6Tree).join(" | ")).not.toContain("接口 POST /agents/turn");
     expect(expandedR6).not.toContain("小");
     expect(expandedR6.some((text) => text.startsWith("还差：") || text.includes("等侧边栏接口"))).toBe(false);
@@ -931,7 +945,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R2").props.onPress(); });
     const expandedR2Tree = renderer.toJSON();
     const expandedR2 = textsOf(findRowFrame(expandedR2Tree, "R2"));
-    expect(expandedR2).toEqual(["多选卡片发版", "完成标准：v0.3.2 实测通过", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR2).toEqual(["多选卡片发版", "已开工 · 暂未派单", "完成标准：v0.3.2 实测通过", "暂无进展备注", "标记完成", "取消需求"]);
     expect(expandedR2).not.toContain("依据：");
     expect(expandedR2).not.toContain("小");
     expect(expandedR2.some((text) => text.startsWith("还差：") || text.includes("只差发版与实测"))).toBe(false);
@@ -942,10 +956,10 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
 });
 
 // ---------------------------------------------------------------------------
-// 派单169 追加一（合并与编批）：批次标签、已并入 Rx 收在已关闭区、可展开看原要求；同批不改变排序
+// 派单169 追加一（合并与编批）+ R174：扁平列表隐藏已并入子项，主条目展开显示「已合并：…」；同批不改变排序
 // ---------------------------------------------------------------------------
 
-test("panel（派单169 追加一；派单176 R71 精简）：折叠列表只列标题不显示批次/已并入，展开详情可见原要求、批次/已并入历史标签、完成标准与历史备注，同批不改变剩余工作量排序", async () => {
+test("panel（R174 扁平列表）：已并入子项不再作为独立行/分隔线计数，只在主条目展开显示「已合并：…」；其余行仍精简显示批次仅展开可见、无大小/还差", async () => {
   const view = viewOf([
     item({ id: "R1", title: "多选卡片：多选与提交", status: "in_progress", size: "small", remaining: "只差发版与实测", doneWhen: "v0.3.3 实测通过", latestNote: "正在收尾", area: "session-workbench", batch: "v0.3.3" }),
     item({ id: "R2", title: "卡片样式：与宿主主题一致", status: "cancelled", mergedInto: "R1", size: "small", remaining: "样式回归", detail: "被并入原文B：浅深主题、滚动条、选择态全部保留", doneWhen: "浅深主题可读性达标", latestNote: "被并入历史SH", area: "session-workbench", batch: "v0.3.3" }),
@@ -963,54 +977,36 @@ test("panel（派单169 追加一；派单176 R71 精简）：折叠列表只列
     const tree = renderer.toJSON();
     assertCleanStructure(tree);
     assertNoNestedButtons(tree);
-    // 排序：可推进 R1(小,进行中) → R3(中) → R4(旧数据按默认 medium 排序) → 等用户 R6 → 已结束 done R5 → 已并入 R2 沉底；
-    // 同批 batch 不把任何大项提前，也不把已并入项混进可推进区。
+    // 排序：可推进 R1(小,进行中) → R3(中) → R4(旧数据按默认 medium 排序) → 等用户 R6 → 已结束 done R5。
+    // R174：已并入 R2 不再绘制成行（也就不出现在底部已关闭区）；同批 batch 不改变排序。
     const rows = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel)));
-    expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R1", "R3", "R4", "R6", "R5", "R2"]);
+    expect(rows.map((r) => String(r.props.accessibilityLabel).split(" ")[0])).toEqual(["R1", "R3", "R4", "R6", "R5"]);
     const labels = rows.map((r) => String(r.props.accessibilityLabel));
-    expect(labels).toContain("R2 卡片样式：与宿主主题一致，已并入 R1");
-    expect(labels).not.toContain("R2 卡片样式：与宿主主题一致，已取消");
+    expect(labels.some((label) => label.startsWith("R2 "))).toBe(false);
+    expect(findRowFrame(tree, "R2")).toBeNull();
     expect(labels).toContain("R1 多选卡片：多选与提交，进行中");
-    // R71 折叠态：即使同批带 batch、已并入带 mergedInto、显式填了 size/remaining，列表每行也只列 [状态图标 + 标题]。
-    for (const id of ["R1", "R3", "R4", "R6", "R5", "R2"]) expectTitleOnlyRow(tree, id, titleOf(id));
+    // R174 折叠态：可见行仍只有标题 +（活跃行）实时副行；批次/原要求/已并入历史/大小/还差全部不进列表。
+    for (const id of ["R1", "R3", "R4", "R6", "R5"]) expectTitleOnlyRow(tree, id, titleOf(id));
     const collapsed = textsOf(tree);
     const joined = collapsed.join(" | ");
     expect(findMetaViews(tree)).toHaveLength(0);
     expect(collapsed.filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
-    for (const noise of ["批次：", "已并入 R1", "还差", "只差发版与实测", "接入合并校验与面板标签", "样式回归", "被并入原文B", "浅深主题可读性达标", "被并入历史SH", "原要求：", "完成标准"]) {
+    for (const noise of ["批次：", "已并入 R1", "已合并：", "还差", "只差发版与实测", "接入合并校验与面板标签", "样式回归", "被并入原文B", "浅深主题可读性达标", "被并入历史SH", "原要求：", "完成标准"]) {
       expect(joined).not.toContain(noise);
     }
     // R6 标题本身含「等用户确认验收」：用文本前缀锁定纯「还差：等用户确认」/「等待 Rx」等旧元信息不会混进列表。
     expect(collapsed.some((text) => text.startsWith("还差：") || text.startsWith("等待 R"))).toBe(false);
-    // 展开已并入项 R2：原要求正文（保留原文）、批次/已并入历史标签、判据与历史备注全部移入展开详情；已结束不渲染关单按钮。
-    await act(async () => { rowById(renderer, "R2").props.onPress(); });
-    const mergedTree = renderer.toJSON();
-    const mergedFrame = findRowFrame(mergedTree, "R2");
-    const expandedR2 = textsOf(mergedFrame);
-    expect(expandedR2).toEqual([
-      "卡片样式：与宿主主题一致",
-      "原要求：被并入原文B：浅深主题、滚动条、选择态全部保留",
-      "批次：v0.3.3",
-      "已并入 R1",
-      "完成标准：浅深主题可读性达标",
-      "被并入历史SH",
-    ]);
-    // 展开详情里的历史标签沿用克制的主题语义色（批次 accent / 已并入 statusWarning），并且只在展开后出现。
-    expect(findMetaViews(mergedFrame).map((meta) => textsOf(meta))).toEqual([["批次：v0.3.3", "已并入 R1"]]);
-    expect(expandedR2).not.toContain("小");
-    expect(expandedR2.some((text) => text.startsWith("还差：") || text.includes("样式回归"))).toBe(false);
-    expect(expandedR2).not.toContain("标记完成");
-    expect(expandedR2).not.toContain("取消需求");
-    expect(titleColumnNode(mergedTree, "R2").children).toHaveLength(1);
-    assertNoNestedButtons(mergedTree);
-    expect(textsOf(mergedTree).filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
-    // 展开普通目标项 R1：不出现「原要求：」；自己的批次标签移入详情，仍有完成标准/最新备注/关单按钮，仍无大小/还差。
+    // R174：已并入子项 R2 无法再在扁平列表定位或展开；其原要求/历史不再作为独立行绘制，只汇总进主条目。
+    expect(renderer.root.findAll((n) => String(n.props?.accessibilityLabel ?? "").startsWith("R2 "))).toHaveLength(0);
+    // 展开主条目 R1：第一行标题、第二行实时副行；展开块首行「已合并：R2」汇总名下子项，随后才是批次/完成标准/备注/关单按钮。
     await act(async () => { rowById(renderer, "R1").props.onPress(); });
     const targetTree = renderer.toJSON();
     const targetFrame = findRowFrame(targetTree, "R1");
     const targetExpanded = textsOf(targetFrame);
     expect(targetExpanded).toEqual([
       "多选卡片：多选与提交",
+      "已开工 · 暂未派单",
+      "已合并：R2",
       "批次：v0.3.3",
       "完成标准：v0.3.3 实测通过",
       "正在收尾",
@@ -1018,12 +1014,17 @@ test("panel（派单169 追加一；派单176 R71 精简）：折叠列表只列
       "取消需求",
     ]);
     expect(findMetaViews(targetFrame).map((meta) => textsOf(meta))).toEqual([["批次：v0.3.3"]]);
+    // 「已合并：…」只是展开块里的普通文本，不是按钮；不提供任何确认卡片按钮。
+    const mergedLine = jsonFind(targetFrame, (node) => node.type === "Text" && textsOf(node).join("") === "已合并：R2");
+    expect(mergedLine).toBeTruthy();
+    expect(mergedLine.props.accessibilityRole).toBeUndefined();
+    expect(titleColumnNode(targetTree, "R1").children).toHaveLength(2);
     const targetButtons = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^(?:标记完成|取消需求) R1$/.test(String(n.props.accessibilityLabel)));
     expect(targetButtons.map((b) => b.props.accessibilityLabel)).toEqual(["标记完成 R1", "取消需求 R1"]);
     expect(targetExpanded).not.toContain("原要求：");
     expect(targetExpanded).not.toContain("小");
     expect(targetExpanded.some((text) => text.startsWith("还差：") || text.includes("只差发版与实测"))).toBe(false);
-    expectTitleOnlyRow(targetTree, "R2", titleOf("R2"));
+    expect(findRowFrame(targetTree, "R2")).toBeNull();
     expectTitleOnlyRow(targetTree, "R3", titleOf("R3"));
     expectTitleOnlyRow(targetTree, "R6", titleOf("R6"));
     assertNoNestedButtons(targetTree);
@@ -1068,25 +1069,29 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：显式大小�
     expect(findMetaViews(tree)).toHaveLength(0);
     const all = textsOf(tree);
     // 行序仍是共享排序：R2(小,进行中) → R1/R3/R4(中,待办) → R6(被阻塞,旧数据默认中) → R7(旧数据待确认) → R5(大,待确认)。
-    expect(all).toEqual(["显式小且还差", "旧数据待办", "只填还差不补徽标", "显式中等且还差", "仅被阻塞的旧数据", "旧数据待确认", "显式大且剩余纯空白"]);
+    // R174：活跃条目多一行静态降级副行（无 live 事实时：进行中=已开工·暂未派单；阻塞=等 R1；待确认=等你确认；待办=待排期）。
+    expect(all).toEqual([
+      "显式小且还差", "已开工 · 暂未派单", "旧数据待办", "待排期", "只填还差不补徽标", "待排期",
+      "显式中等且还差", "待排期", "仅被阻塞的旧数据", "等 R1", "旧数据待确认", "等你确认", "显式大且剩余纯空白", "等你确认",
+    ]);
     expect(all.filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
     expect(all.some((text) => text.startsWith("还差：") || text.includes("未填写"))).toBe(false);
     expect(all.some((text) => text.includes("等待 ") || text.includes("依据：") || text.startsWith("批次：") || text.startsWith("已并入 "))).toBe(false);
     // 逐条点击展开：备注与关单按钮照常按需出现；展开态同样不出现任何大小徽标、还差或纯等待标签。
     const cases = [
-      { id: "R2", expected: ["显式小且还差", "暂无进展备注", "标记完成", "取消需求"], hidden: ["小"] },
-      { id: "R3", expected: ["只填还差不补徽标", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
-      { id: "R4", expected: ["显式中等且还差", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
-      { id: "R5", expected: ["显式大且剩余纯空白", "暂无进展备注", "标记完成", "取消需求"], hidden: ["大"] },
-      { id: "R6", expected: ["仅被阻塞的旧数据", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中", "等待 R1"] },
-      { id: "R1", expected: ["旧数据待办", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
+      { id: "R2", expected: ["显式小且还差", "已开工 · 暂未派单", "暂无进展备注", "标记完成", "取消需求"], hidden: ["小"] },
+      { id: "R3", expected: ["只填还差不补徽标", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
+      { id: "R4", expected: ["显式中等且还差", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
+      { id: "R5", expected: ["显式大且剩余纯空白", "等你确认", "暂无进展备注", "标记完成", "取消需求"], hidden: ["大"] },
+      { id: "R6", expected: ["仅被阻塞的旧数据", "等 R1", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中", "等待 R1"] },
+      { id: "R1", expected: ["旧数据待办", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
     ];
     for (const { id, expected, hidden } of cases) {
       await act(async () => { rowById(renderer, id).props.onPress(); });
       const expandedTree = renderer.toJSON();
       const rowTexts = textsOf(findRowFrame(expandedTree, id));
       expect(rowTexts).toEqual(expected);
-      expect(titleColumnNode(expandedTree, id).children).toHaveLength(1);
+      expect(titleColumnNode(expandedTree, id).children).toHaveLength(2);
       for (const word of hidden) expect(rowTexts).not.toContain(word);
       expect(rowTexts.some((text) => text.startsWith("还差：") || text.includes("未填写") || text.includes("只差回归与实测") || text.includes("补一轮实测") || text.includes("补回归测试"))).toBe(false);
       const expandedAll = textsOf(expandedTree);
@@ -1100,7 +1105,7 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：显式大小�
   }
 });
 
-test("panel（派单176 R71 精简；原派单171 R69 修订）：已关闭/已并入折叠只剩标题，批次/已并入历史标签只在展开详情按需显示，仍无大小/还差且已结束无关单按钮", async () => {
+test("panel（R174 扁平列表）：已关闭行只剩标题，已并入子项不再成行；开放主条目展开汇总「已合并：R3」，已关闭行批次只在展开详情显示、无大小/还差/关单按钮", async () => {
   const view = viewOf([
     item({ id: "R1", title: "仍开放的目标", status: "in_progress", size: "small", remaining: "只差收尾" }),
     item({ id: "R2", title: "已完成保留批次", status: "done", size: "large", remaining: "完成后旧剩余", doneWhen: "验收通过", area: "session-workbench", batch: "v0.3.4" }),
@@ -1121,35 +1126,24 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：已关闭/已�
     const tree = renderer.toJSON();
     assertCleanStructure(tree);
     assertNoNestedButtons(tree);
-    // R71 折叠态：开放显式项、done/cancelled 显式残留、带批次/已并入的行一律只剩 [状态图标 + 标题]，无任何标签/徽标/还差。
-    for (const id of ["R1", "R2", "R3", "R4", "R5", "R6"]) expectTitleOnlyRow(tree, id, titleOf(id));
+    // R174 折叠态：已关闭行只剩 [状态图标 + 标题]；唯一活跃行 R1 为标题 + 静态实时副行；R3 已并入不再成行；无任何标签/徽标/还差。
+    for (const id of ["R1", "R2", "R4", "R5", "R6"]) expectTitleOnlyRow(tree, id, titleOf(id));
+    expect(findRowFrame(tree, "R3")).toBeNull();
+    expect(textsOf(findRowFrame(tree, "R2"))).toEqual(["已完成保留批次"]);
+    expect(textsOf(findRowFrame(tree, "R6"))).toEqual(["已取消保留批次"]);
     expect(findMetaViews(tree)).toHaveLength(0);
     const all = textsOf(tree);
     expect(all.filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
     expect(all.some((text) => text.startsWith("还差：") || text.includes("未填写") || text.includes("旧剩余") || text.includes("并入后的剩余描述"))).toBe(false);
-    expect(all.some((text) => text.startsWith("批次：") || text.startsWith("已并入 ") || text.includes("等待 "))).toBe(false);
-    // 无障碍标签保留编号、标题与状态文案（已并入项仍以「已并入 R1」为状态文案）。
+    expect(all.some((text) => text.startsWith("批次：") || text.startsWith("已并入 ") || text.startsWith("已合并：") || text.includes("等待 "))).toBe(false);
+    // 无障碍标签保留可见行的编号、标题与状态文案；已并入 R3 不再出现在无障碍按钮列表。
     const labels = renderer.root.findAll((n) => n.props?.accessibilityRole === "button" && /^R\d /.test(String(n.props.accessibilityLabel))).map((r) => String(r.props.accessibilityLabel));
-    expect(labels).toContain("R3 已并入来源，已并入 R1");
-    expect(labels).not.toContain("R3 已并入来源，已取消");
+    expect(labels.some((label) => label.startsWith("R3 "))).toBe(false);
     expect(labels).toContain("R2 已完成保留批次，已完成");
     expect(labels).toContain("R6 已取消保留批次，已取消");
     expect(labels).toContain("R1 仍开放的目标，进行中");
-    // 展开已并入 R3：原要求、批次/已并入历史标签、完成标准、历史备注全部可见；无大小/还差/关单按钮。
-    await act(async () => { rowById(renderer, "R3").props.onPress(); });
-    const mergedTree = renderer.toJSON();
-    const mergedFrame = findRowFrame(mergedTree, "R3");
-    const mergedRow = textsOf(mergedFrame);
-    expect(mergedRow).toEqual(["已并入来源", "原要求：被并入原文正文", "批次：v0.3.4", "已并入 R1", "完成标准：主题可读性达标", "并入历史备注"]);
-    expect(findMetaViews(mergedFrame).map((meta) => textsOf(meta))).toEqual([["批次：v0.3.4", "已并入 R1"]]);
-    expect(titleColumnNode(mergedTree, "R3").children).toHaveLength(1);
-    expect(mergedRow).not.toContain("小");
-    expect(mergedRow.some((text) => text.startsWith("还差：") || text.includes("并入后的剩余描述"))).toBe(false);
-    expect(mergedRow).not.toContain("标记完成");
-    expect(mergedRow).not.toContain("取消需求");
-    expect(textsOf(mergedTree).filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
-    expectTitleOnlyRow(mergedTree, "R2", titleOf("R2"));
-    assertNoNestedButtons(mergedTree);
+    // R3 已并入子项不再有独立行可展开：其原要求/历史/批次不会在未展开主条目时泄露。
+    expect(textsOf(tree).some((text) => text.includes("被并入原文正文") || text.includes("并入历史备注") || text.includes("R3"))).toBe(false);
     // 展开 done + 批次 R2：批次只在展开详情出现，仍隐藏 large 与 remaining，无按钮。
     await act(async () => { rowById(renderer, "R2").props.onPress(); });
     const doneTree = renderer.toJSON();
@@ -1176,12 +1170,17 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：已关闭/已�
     expect(plainClosedRow).toEqual(["已完成显式残留", "暂无进展备注"]);
     expect(findMetaViews(plainClosedTree)).toHaveLength(0);
     expect(plainClosedRow.some((text) => text.startsWith("还差：") || text.includes("完成后旧剩余二"))).toBe(false);
-    // 展开仍开放的显式 small 项 R1：备注与关单按钮保留，仍无小/还差。
+    // 展开仍开放的显式 small 项 R1：展开块显示名下已合并子项 R3；备注与关单按钮保留，仍无小/还差。
     await act(async () => { rowById(renderer, "R1").props.onPress(); });
     const openTree = renderer.toJSON();
     const openRow = textsOf(findRowFrame(openTree, "R1"));
-    expect(openRow).toEqual(["仍开放的目标", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(openRow).toEqual(["仍开放的目标", "已开工 · 暂未派单", "已合并：R3", "暂无进展备注", "标记完成", "取消需求"]);
     expect(findMetaViews(openTree)).toHaveLength(0);
+    expect(titleColumnNode(openTree, "R1").children).toHaveLength(2);
+    // 展开主条目只多出普通文本汇总行；按钮仍只有原有行内关单按钮，没有任何确认卡片按钮。
+    const openButtons = renderer.root.findAll((n) => n.props?.accessibilityRole === "button").map((b) => String(b.props?.accessibilityLabel));
+    expect(openButtons.filter((label) => label.startsWith("R1 "))).toHaveLength(1);
+    expect(openButtons.some((label) => /确认|卡片/.test(label))).toBe(false);
     expect(openRow).not.toContain("小");
     expect(openRow.some((text) => text.startsWith("还差：") || text.includes("只差收尾"))).toBe(false);
     assertNoNestedButtons(openTree);
@@ -1243,3 +1242,170 @@ test("R82 同类 需求面板报错保护（R2-G5-03）: 清理已使胶囊隐�
   expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(1);
   await unmountStructure(renderer);
 });
+
+// ---------------------------------------------------------------------------
+// R174：零轮询一次性 live RPC；静态降级 → 实时副行（六层互斥）；无确认按钮
+// ---------------------------------------------------------------------------
+
+const liveUuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+function sublineTextOf(renderer: any, id: string): string {
+  const node = renderer.root.findByProps({ testID: `requirement-live-subline-${id}` });
+  const texts = node.findAll((n: any) => n.type === "Text").map((n: any) => String(n.props.children));
+  expect(texts).toHaveLength(1);
+  return texts[0];
+}
+
+test("R174 live RPC：挂载恰好一次、无控制 RPC/轮询；未返回前静态降级，返回后实时副行按严格优先级更新；等待确认仅文本无卡片按钮", async () => {
+  const view = viewOf([
+    item({ id: "R141", title: "被等项", status: "pending" }),
+    item({ id: "R1", title: "被阻塞项", status: "pending", blockedBy: [{ id: "R141", evidence: "同接口" }] }),
+    item({ id: "R2", title: "远端在办项", status: "in_progress", assignees: [liveUuid] }),
+    item({ id: "R3", title: "等拍板项", status: "waiting", wakeExempt: "umbrella" }),
+    item({ id: "R4", title: "总括父项", status: "pending", wakeExempt: "umbrella" }),
+    item({ id: "R5", title: "等窗口项", status: "in_progress", wakeExempt: "window_wait" }),
+    item({ id: "R6", title: "主控自推进项", status: "in_progress" }),
+    item({ id: "R7", title: "暂缓项", status: "pending", latestNote: "暂不开工：等接口冻结" }),
+    item({ id: "R8", title: "绑卡待确认项", status: "pending", waitingCardId: "c-1" }),
+    item({ id: "R9", title: "已完成项", status: "done" }),
+  ]);
+  setAgentView("agent-a", view);
+  let release!: (value: RequirementLiveFacts) => void;
+  const gate = new Promise<RequirementLiveFacts>((resolve) => { release = resolve; });
+  let received: any = null;
+  harness.rpcImpls[requirementLiveRpc.name] = async (input: any) => { received = input; return gate; };
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  // 恰好一次轻量只读调用；视图仍完全由 useAgent 快照供给，不触发 control get/refresh/set_status/写入。
+  expect(received).toEqual({ agentId: "agent-a" });
+  expect(harness.rpcCalls).toEqual([{ name: requirementLiveRpc.name, input: { agentId: "agent-a" } }]);
+  // 静态降级：无运行中 assignee 信息、主控未知按未运行处理、绑卡有效性未知不抢先显示待确认。
+  expect(sublineTextOf(renderer, "R2")).toBe("已开工 · 暂未派单");
+  expect(sublineTextOf(renderer, "R6")).toBe("已开工 · 暂未派单");
+  expect(sublineTextOf(renderer, "R8")).toBe("待排期");
+  expect(sublineTextOf(renderer, "R1")).toBe("等 R141");
+  expect(sublineTextOf(renderer, "R3")).toBe("等你确认");
+  expect(sublineTextOf(renderer, "R4")).toBe("总括追踪");
+  expect(sublineTextOf(renderer, "R5")).toBe("等外部窗口");
+  expect(sublineTextOf(renderer, "R7")).toBe("暂缓 · 等接口冻结");
+  // 已关闭行没有第二行。
+  expect(renderer.root.findAll((n) => n.props?.testID === "requirement-live-subline-R9")).toHaveLength(0);
+  const facts: RequirementLiveFacts = {
+    observedAt: 1234,
+    controllerRunning: true,
+    activeChoiceCardIds: ["c-1"],
+    runningAssignees: { R2: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] },
+    coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+  };
+  await act(async () => { release(facts); await gate; await Promise.resolve(); await Promise.resolve(); });
+  expect(sublineTextOf(renderer, "R2")).toBe("执行中 · 家-pc");
+  expect(sublineTextOf(renderer, "R6")).toBe("主控推进中");
+  expect(sublineTextOf(renderer, "R8")).toBe("等你确认");
+  // 优先级不被 live 事实破坏：阻塞仍压过一切，waiting/豁免/暂缓保持原层。
+  expect(sublineTextOf(renderer, "R1")).toBe("等 R141");
+  expect(sublineTextOf(renderer, "R3")).toBe("等你确认");
+  expect(sublineTextOf(renderer, "R4")).toBe("总括追踪");
+  expect(sublineTextOf(renderer, "R5")).toBe("等外部窗口");
+  expect(sublineTextOf(renderer, "R7")).toBe("暂缓 · 等接口冻结");
+  // 副行图标与色调：Clock 灰 / CircleDot 蓝 / HelpCircle 橙 / Umbrella、Hourglass 灰 / PauseCircle 中性灰蓝 / Circle 灰。
+  const subIcon = (id: string) => renderer.root.findByProps({ testID: `requirement-live-subline-${id}` }).findAll((n: any) => n.type === "Icon");
+  expect(subIcon("R1").map((n: any) => [n.props.name, n.props.color])).toEqual([["Clock", theme.colors.foregroundMuted]]);
+  expect(subIcon("R2").map((n: any) => [n.props.name, n.props.color])).toEqual([["CircleDot", theme.colors.accent]]);
+  expect(subIcon("R8").map((n: any) => [n.props.name, n.props.color])).toEqual([["HelpCircle", theme.colors.statusWarning]]);
+  expect(subIcon("R4").map((n: any) => [n.props.name, n.props.color])).toEqual([["Umbrella", theme.colors.foregroundMuted]]);
+  expect(subIcon("R5").map((n: any) => [n.props.name, n.props.color])).toEqual([["Hourglass", theme.colors.foregroundMuted]]);
+  expect(subIcon("R6").map((n: any) => n.props.name)).toEqual(["PauseCircle"]);
+  expect(subIcon("R7").map((n: any) => [n.props.name, n.props.color])).toEqual([["Circle", theme.colors.foregroundMuted]]);
+  // 等待确认只是状态副行：不新增任何可按压确认卡片按钮；展开仍只显示原有备注与关单按钮。
+  const waitingSubline = renderer.root.findByProps({ testID: "requirement-live-subline-R8" });
+  expect(waitingSubline.props.accessibilityRole).toBeUndefined();
+  expect(waitingSubline.findAll((n: any) => n.props?.accessibilityRole === "button")).toHaveLength(0);
+  // 除行手风琴与既有清理行外没有任何新按钮（尤其没有「确认卡片」按钮；行标题含“待确认”字样不计）。
+  const nonRowButtons = renderer.root.findAll((n: any) => n.props?.accessibilityRole === "button")
+    .map((b: any) => String(b.props?.accessibilityLabel ?? ""))
+    .filter((label) => !/^R\d+ /.test(label));
+  expect(nonRowButtons).toEqual(["清理已完成和已取消的需求"]);
+  // 元数据更新/重渲染不重新拉取，无定时器轮询（仍只有挂载时那一次）。
+  const updated = viewOf([...view.items, item({ id: "R10", title: "外部追加", status: "pending" })]);
+  setAgentView("agent-a", updated);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(renderer.toJSON())).toContain("外部追加");
+  expect(harness.rpcCalls).toHaveLength(1);
+  expect(harness.rpcCalls[0]).toEqual({ name: requirementLiveRpc.name, input: { agentId: "agent-a" } });
+  await unmountStructure(renderer);
+});
+
+test("R174 live RPC：失败或非法响应静默降级为本地静态副行，不弹错误、不重试、不关闭面板", async () => {
+  const view = viewOf([item({ id: "R1", title: "降级仍可见", status: "in_progress" })]);
+  setAgentView("agent-a", view);
+  let calls = 0;
+  harness.rpcImpls[requirementLiveRpc.name] = async () => { calls += 1; throw new Error("live unavailable"); };
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  expect(calls).toBe(1);
+  expect(textsOf(renderer.toJSON())).toContain("降级仍可见");
+  expect(sublineTextOf(renderer, "R1")).toBe("已开工 · 暂未派单");
+  expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(0);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view })));
+  expect(calls).toBe(1);
+  await unmountStructure(renderer);
+
+  // 非法响应（例如旧宿主/缺字段）同样忽略，不污染界面。
+  resetHarness();
+  harness.rpcImpls[requirementLiveRpc.name] = async () => ({ controllerRunning: "yes", runningAssignees: [] });
+  setAgentView("agent-a", view);
+  const invalid = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  expect(textsOf(invalid.toJSON())).toContain("降级仍可见");
+  expect(sublineTextOf(invalid, "R1")).toBe("已开工 · 暂未派单");
+  await unmountStructure(invalid);
+});
+
+test("R174 扁平列表面板：多个已并入子项只汇总到主条目展开行「已合并：R172、R173」；底部可见已关闭数 == 清理按钮数字 == done + 非 merged cancelled", async () => {
+  const view = viewOf([
+    item({ id: "R171", title: "主任务", status: "pending" }),
+    item({ id: "R173", title: "旧子项乙", status: "cancelled", mergedInto: "R171", detail: "乙原文不外露" }),
+    item({ id: "R172", title: "旧子项甲", status: "cancelled", mergedInto: "R171", detail: "甲原文不外露" }),
+    item({ id: "R174", title: "独立已完成", status: "done" }),
+    item({ id: "R175", title: "独立已取消", status: "cancelled" }),
+  ]);
+  setAgentView("agent-a", view);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
+  const tree = renderer.toJSON();
+  assertCleanStructure(tree);
+  assertNoNestedButtons(tree);
+  // 只绘制主任务与独立关闭项；关闭区没有 merged 子项行。
+  const rowLabels = renderer.root.findAll((n: any) => n.props?.accessibilityRole === "button" && /^R\d+ /.test(String(n.props?.accessibilityLabel ?? ""))).map((r: any) => String(r.props.accessibilityLabel));
+  expect(rowLabels.map((label) => label.split(" ")[0])).toEqual(["R171", "R174", "R175"]);
+  expect(findRowFrame(tree, "R172")).toBeNull();
+  expect(findRowFrame(tree, "R173")).toBeNull();
+  expect(textsOf(tree).some((text) => text.includes("旧子项") || text.includes("原文不外露"))).toBe(false);
+  // 清理按钮数字与底部可见关闭行数一致：done R174 + 非 merged cancelled R175 = 2；merged 两条不计数。
+  const closedRows = renderer.root.findAll((n: any) => n.props?.accessibilityRole === "button" && /^R\d+ /.test(String(n.props?.accessibilityLabel ?? "")) && /已完成|已取消/.test(String(n.props?.accessibilityLabel)));
+  expect(closedRows).toHaveLength(2);
+  expect(view.summary).toMatchObject({ done: 1, cancelled: 1, merged: 2 });
+  const clearBar = renderer.root.findByProps({ accessibilityLabel: "清理已完成和已取消的需求" });
+  const clearTexts = clearBar.findAll((n: any) => n.type === "Text").map((n: any) => String(n.props.children));
+  expect(clearTexts).toEqual(["清理已完成和已取消", "2"]);
+  // 折叠态不显示汇总行（只在展开主行后出现）。
+  expect(textsOf(tree).some((text) => text.startsWith("已合并："))).toBe(false);
+  await act(async () => { rowById(renderer, "R171").props.onPress(); });
+  const expandedTree = renderer.toJSON();
+  const mainFrame = findRowFrame(expandedTree, "R171");
+  const mainTexts = textsOf(mainFrame);
+  expect(mainTexts).toContain("已合并：R172、R173");
+  expect(mainTexts.filter((text) => text.startsWith("已合并："))).toHaveLength(1);
+  // 汇总行位于展开块内、普通文本、非按钮；展开主行仍只有原有两个关单按钮，无确认卡片按钮、无子项原文。
+  const mergedLine = jsonFind(mainFrame, (node) => node.type === "Text" && textsOf(node).join("") === "已合并：R172、R173");
+  expect(mergedLine.props.accessibilityRole).toBeUndefined();
+  expect(mainTexts.some((text) => text.includes("乙原文不外露") || text.includes("甲原文不外露") || text.startsWith("原要求："))).toBe(false);
+  const buttonsInsideMain = renderer.root.findAll((n: any) => n.props?.accessibilityRole === "button").map((b: any) => String(b.props?.accessibilityLabel ?? "")).filter((label) => /R171$/.test(label));
+  expect(buttonsInsideMain).toEqual(["标记完成 R171", "取消需求 R171"]);
+  expect(buttonsInsideMain.some((label) => /确认|卡片/.test(label))).toBe(false);
+  // 展开独立项（无挂靠子项）不会凭空出现「已合并」行。
+  await act(async () => { rowById(renderer, "R174").props.onPress(); });
+  expect(textsOf(findRowFrame(renderer.toJSON(), "R174")).some((text) => text.startsWith("已合并："))).toBe(false);
+  assertNoNestedButtons(renderer.toJSON());
+  await unmountStructure(renderer);
+});
+
+// R174 binding trace: superseded legacy title kept for REQUIREMENTS audit linkage:
+//   panel（派单169 追加一；派单176 R71 精简）：折叠列表只列标题不显示批次/已并入，展开详情可见原要求、批次/已并入历史标签、完成标准与历史备注，同批不改变剩余工作量排序
+//   panel（派单176 R71 精简；原派单171 R69 修订）：已关闭/已并入折叠只剩标题，批次/已并入历史标签只在展开详情按需显示，仍无大小/还差且已结束无关单按钮

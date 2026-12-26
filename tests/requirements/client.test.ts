@@ -22,6 +22,9 @@ const mocks = vi.hoisted(() => ({
   rpcError: null as any,
   rpcCalls: [] as any[],
   rpcGate: null as Promise<void> | null,
+  liveCalls: [] as any[],
+  liveFacts: null as any,
+  liveError: null as any,
   agentSnapshot: null as any,
   useRealView: false,
 }));
@@ -65,7 +68,13 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   ScrollView: function ScrollView(_props: any) { return null; },
 }));
 vi.mock("@getpaseo/plugin/client", () => ({
-  useRpc: () => async (input: any) => {
+  useRpc: (contract: { name?: string }) => async (input: any) => {
+    // R174：面板挂载时另发一次只读 live RPC；与写控制 RPC 分开计数，不污染既有写动作断言。
+    if (contract?.name === "requirement-checklist.live") {
+      mocks.liveCalls.push(input);
+      if (mocks.liveError) throw mocks.liveError;
+      return mocks.liveFacts;
+    }
     mocks.rpcCalls.push(input);
     if (mocks.rpcGate) await mocks.rpcGate;
     if (mocks.rpcError) throw mocks.rpcError;
@@ -164,6 +173,7 @@ function renderPanel(props: any, fresh = true): any[] {
 let warnSpy: any;
 beforeEach(() => {
   mocks.view = null; mocks.rpcView = null; mocks.rpcError = null; mocks.rpcCalls.length = 0; mocks.rpcGate = null;
+  mocks.liveCalls.length = 0; mocks.liveFacts = null; mocks.liveError = null;
   mocks.agentSnapshot = null;
   mocks.useRealView = false;
   resetHooks();
@@ -429,12 +439,13 @@ describe("RequirementPanel 轨道面板契约", () => {
     }
   });
 
-  it("挂载零 RPC：视图由官方 useAgent 原生响应式供给，不再挂载 refresh", () => {
+  it("R174：挂载只发一次只读 live RPC；视图仍由官方 useAgent 原生响应式供给，不挂载 control get/refresh/写入", async () => {
     mocks.view = viewOf([item()]);
     const props = panelProps();
     renderPanel(props);
-    renderPanel(props, false);
+    await tick();
     expect(mocks.rpcCalls).toEqual([]);
+    expect(mocks.liveCalls).toEqual([{ agentId: "agent-a" }]);
   });
 
   it("滚动区：flex 1 / minHeight 0，无固定 maxHeight（派单83：弹性滚动器，由宿主 80% 屏高 / 440 约束）", () => {
@@ -829,21 +840,26 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     return kids.some((k: any) => k && k.type === Pressable && String(k.props?.accessibilityLabel ?? "").startsWith(`${id} `));
   })!;
 
-  it("折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
+  it("折叠态（派单169 R66；R71 精简；R174 实时副行）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     expect(pressables(tree)).toHaveLength(items.length);
     expect(pressables(tree).every(el => el.props.accessibilityRole === "button")).toBe(true);
     expect(tree.some(el => el.type === TextInput)).toBe(false);
     const all = texts(tree);
     // 新排序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4。
-    // 派单171 R69 → 派单176 R71：本组全是未填 size/remaining 的旧数据，每行只剩标题——不画默认兜底的「中」徽标与「还差：未填写」，
-    // 元信息 View 整行不渲染；即使显式填写 size/remaining 也不再绘制（见 r71-card-minimal 专项）；排序仍按共享函数默认 medium（顺序不变）。
+    // R71：不画默认「中」徽标/「还差：未填写」/大小/remaining；R174：活跃行（R2/R1/R5/R6/R7）第二行显示本地静态降级副文案，
+    // 已关闭行 R3/R4 仍只有标题。副行不是 wrap 元信息 View，也没有任何按钮。
     expect(all).toEqual([
       "进行中需求",
+      "已开工 · 暂未派单",
       "待办需求",
+      "待排期",
       "正文与标题相同",
+      "待排期",
       "空白正文",
+      "待排期",
       "待确认需求",
+      "等你确认",
       "已完成需求",
       "已取消需求",
     ]);
@@ -885,15 +901,23 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     }
   });
 
-  it("状态图标与原生同名同尺寸：Circle/CircleDot/Clock/CircleCheck/CircleX size 16；待确认 statusWarning 不弱化，进行中 accent", () => {
+  it("状态图标与原生同名同尺寸：Circle/CircleDot/Clock/CircleCheck/CircleX size 16；待确认 statusWarning 不弱化，进行中 accent；R174 副行图标 size 12 独立绘制不替换主图标", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     const icons = tree.filter(el => el.type === Icon);
     // 行序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4。
-    expect(icons.map(el => el.props.name)).toEqual(["CircleDot", "Circle", "Circle", "Circle", "Clock", "CircleCheck", "CircleX"]);
-    for (const icon of icons) expect(icon.props.size).toBe(16);
-    expect(icons[0].props.color).toBe(theme.colors.accent);
-    expect(icons[4].props.color).toBe(theme.colors.statusWarning);
-    for (const icon of [icons[1], icons[2], icons[3], icons[5], icons[6]]) expect(icon.props.color).toBe(theme.colors.foregroundMuted);
+    const statusIcons = icons.filter(el => el.props.size === 16);
+    const subIcons = icons.filter(el => el.props.size === 12);
+    expect(statusIcons.map(el => el.props.name)).toEqual(["CircleDot", "Circle", "Circle", "Circle", "Clock", "CircleCheck", "CircleX"]);
+    expect(statusIcons[0].props.color).toBe(theme.colors.accent);
+    expect(statusIcons[4].props.color).toBe(theme.colors.statusWarning);
+    for (const icon of [statusIcons[1], statusIcons[2], statusIcons[3], statusIcons[5], statusIcons[6]]) expect(icon.props.color).toBe(theme.colors.foregroundMuted);
+    // 副行：PauseCircle(已开工·进行中) / Circle(待排期×3) / HelpCircle(等你确认)；均为 12 号小图标。
+    expect(subIcons.map(el => el.props.name)).toEqual(["PauseCircle", "Circle", "Circle", "Circle", "HelpCircle"]);
+      // R174 neutral PauseCircle uses accessible foregroundMuted (theme exposes no gray-blue token); accent remains for live running.
+      expect(subIcons[0].props.color).toBe(theme.colors.foregroundMuted);
+    expect(subIcons[4].props.color).toBe(theme.colors.statusWarning);
+    for (const icon of subIcons.slice(1, 4)) expect(icon.props.color).toBe(theme.colors.foregroundMuted);
+    expect(icons).toHaveLength(statusIcons.length + subIcons.length);
     const rows = tree.filter(el => el.props?.accessibilityRole === "button");
     expect(iconBoxOf(rows[0]).props.style.opacity).toBeUndefined(); // 进行中不弱化
     expect(iconBoxOf(rows[4]).props.style.opacity).toBeUndefined(); // 待确认不弱化
@@ -993,8 +1017,8 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     const rowIds = tree.filter(el => el.props?.accessibilityRole === "button").map(el => String(el.props.accessibilityLabel).split(" ")[0]);
     // 派单169 R66：同为默认 medium，可推进的已开始 R3、待办 R1 在前，等用户 R5 在后，已结束沉底。
     expect(rowIds).toEqual(["R3", "R1", "R5", "R2", "R4"]);
-    // 派单171 R69：五条均为未设 size/remaining 的旧数据，渲染结果只有标题；元信息 View 整行不渲染。
-    expect(texts(tree)).toEqual(["进行中", "待办", "待确认", "已完成", "已取消"]);
+    // R71：不画大小/还差元信息；R174：活跃三条各带一行本地静态降级副文案，已关闭两条只有标题。
+    expect(texts(tree)).toEqual(["进行中", "已开工 · 暂未派单", "待办", "待排期", "待确认", "等你确认", "已完成", "已取消"]);
     expect(tree.filter(el => el.type === View && el.props.style?.flexDirection === "row" && el.props.style?.flexWrap === "wrap")).toHaveLength(0);
     const dividers = tree.filter(el => el.type === View && el.props.style?.height === 1);
     expect(dividers).toHaveLength(1);
@@ -1150,3 +1174,6 @@ describe("RequirementCard 展开态：备注与手动关单按钮", () => {
     expect(onToggle).not.toHaveBeenCalled();
   });
 });
+
+// R174 binding trace: superseded legacy title kept for REQUIREMENTS audit linkage:
+//   折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀

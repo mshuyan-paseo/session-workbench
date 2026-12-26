@@ -4,6 +4,16 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
+### Unreleased
+
+- **v0.8.6 / R174 五公理极简架构与 5 项体验改造（开发期版本保持 `0.8.5`；隔离分支 `feat/r174-sw-v086-minimal-arch`，基线 `v0.8.5 = 902d630c5e84dfba38c6095be4ed994d13ab22ea`）**：
+  - **需求面板单一真相与极简 6 级实况行**：`client/requirements/card.tsx` 折叠列表过滤 `isMergedRequirement`，已并入子项不再出现在底部分割线以下；清理数字、底部可见关闭行与 `done + 非合并 cancelled` 恒等；展开主需求按需展示克制的 `已合并：R172、R173`；`clear_closed` 清理已关闭主需求时级联移除指向它的附属 `mergedInto` 记录、未关闭目标的附属保留。`shared/requirements.ts` 单源 `deriveRequirementLiveSubline` 按严格互斥六级输出灰 Clock 等依赖、蓝 CircleDot 实时执行中及主机数、橙 HelpCircle 等你确认、灰 wakeExempt 总括追踪/等外部窗口、灰蓝 PauseCircle 主控推进中或已开工暂未派单、灰 Circle 暂缓原因或待排期。`RequirementPanel` 打开先用 seed/本地缓存 0ms 展示静态事实，并只发 1 次 `requirement-checklist.live` 按需只读 RPC；零轮询、零额外 metadata 写，远端离线降级不卡面板。
+  - **问答一步直达单一无噪音精选流**：`QaInboxPill` 点击只经官方 `openScreen({screenId: QA_FOCUS_SCREEN_ID,params:{agentId}})` 直达专注页，未指定旧 topicId 时默认定位首个可行动精选条目；`QaInboxPanel` 二级弹层与「已处理（最近 10 条）」彻底删除，无 Command Center 历史入口，R158 待确认/未读清零仍自动隐藏。`server/qa/v3.ts` 严格入栏闸门：移除 `isQaFocusFollowupTurn` 自动入栏，仅成功 `request_user_choices` 或显式 `mark_qa_topic` 入栏，专注页纯执行后续回合不再入栏/点亮胶囊。`shared/qa-stream.ts` 将旧多话题 QaDoc 按 `entrySeq`（旧数据回退 `seq`）无损投影为单条时间正序精选流；metadata `review{pendingCount,unreadCount,earliestExpiresAt,...}` 权威形状完整保留。专注页仅在有 pendingCards 时显示顶部 `待处理 N 项 · 下一项 ↓` 定位条，点击及提交当前卡后仍有下一张时平滑定位。
+  - **R172 直达未读起始位置**：服务端新入栏条目分配严格递增 `entrySeq`，`readUpToSeq` 为 CRDT 取大已读游标；标记已读/提交卡/底栏回复推进，进入页面绝不盲目全标已读，仅用户滚动到底/操作推进。`firstQaActionableEntry` 选首条待处理卡与首条未读中更早者，上方轻分割线 `— 以下为新消息 —`；全部已读落到底部。`onScrollBeginDrag`/wheel/touch 立即永久让出自动定位权，不再抢回。
+  - **R173 长文多行输入光标到底**：`deriveMultilineInputScroll` 对卡片备注/回答多行输入 ≤12 视觉行设 `scrollEnabled=false` 随内容自然撑高，>12 行才启用内部有界滚动；固定底栏追问输入独立有界滚动，输入/追加换行自动 `scrollToEnd` 贴底，配合 v0.8.5 键盘避让。
+  - **R177 大图预览缩放**：新增零外部依赖 `client/qa/qa-image-lightbox.tsx::QaImageLightbox`；移动紧凑原生 ScrollView 捏合 1x–4x、双击 1x↔2.5x、放大后拖拽平移与关闭；Web/桌面滚轮/±与 100% 重置/放大拖拽/Esc；组件自身严格挂载 pinQaImageUri、关闭卸载立即 unpin，零泄漏。
+  - **验证**：新增 `tests/qa/r174-qa-stream.test.ts`、`tests/ui-structure/r177-qa-image-lightbox.structure.test.tsx` 与需求实况测试；先红后绿与最终官方七项门禁实测见 `REQUIREMENTS.md` REQ-79 与仓外 `artifacts/work-242-sw-v086/report-242-SW-v086-r1.md`。
+
 ### v0.8.5（2026-12-27）
 
 - **R169 + R170 r3 / 派单 242-SW-v085-r3 家-pc `733d8ee9` 独立终审两项真实阻断 + 三项建议 + 两项边界一轮根治（在 `a2ff43ee9e3952c6131ee65d5db6f4d94d8b5645` 之上追加单笔普通提交，分支 `feat/r169-r170-qa-composer-inline-actions-annotations`，版本保持 `0.8.4`；不发版/不安装/不重载/不重启 Paseo，详见 `REQUIREMENTS.md` REQ-78 与仓外 `artifacts/work-242-sw-v085/report-242-SW-v085-r3.md`）**：

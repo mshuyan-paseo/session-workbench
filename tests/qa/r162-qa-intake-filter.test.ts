@@ -388,7 +388,7 @@ test("R162-03 主聊明确提问 + mark_qa_topic：零正文抄写，自定义�
   }
 });
 
-test("R162-04 专注页 session-workbench:qa: 追问：无需 mark_qa_topic，程序确定性自动续写原话题", async () => {
+test("R162-04 专注页 session-workbench:qa: 追问（R174 严格准入）：纯执行回合不自动入栏不点亮未读，显式 mark_qa_topic(topicId=qa-1) 才准入并确定性续写原话题", async () => {
   for (const variant of ["messageId", "clientMessageId"] as const) {
     const h = await createQaHarness({ now: () => 2_720_000_000_000 });
     try {
@@ -403,6 +403,11 @@ test("R162-04 专注页 session-workbench:qa: 追问：无需 mark_qa_topic，�
         assistantEntry("t-seed", 3, "第一轮回答原文"),
       ]);
       await h.turnAfter("a1", "t-seed");
+      const seeded = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+      assert.ok(seeded.topics["qa-1"], `${variant}: 种子卡片回合入栏`);
+      const alertRevisionAfterSeed = seeded.review.alertRevision;
+
+      // 阶段一（R174）：纯执行追问无卡、无显式 mark_qa_topic，即使带合法 follow messageId/clientMessageId 也不得自动入栏。
       const receipt = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "请继续解释这个方案的风险。" });
       assert.equal(receipt.ok, true, JSON.stringify(receipt));
       assert.match(receipt.messageId, /^session-workbench:qa:follow:qa-1:/);
@@ -410,21 +415,61 @@ test("R162-04 专注页 session-workbench:qa: 追问：无需 mark_qa_topic，�
       const extra = variant === "messageId"
         ? { messageId: receipt.messageId }
         : { messageId: "host-message-opaque", clientMessageId: receipt.messageId };
+      const metaAfterFollow = structuredClone(h.paseo.metadataOf("a1"));
       h.startTurn("a1", "t-focus-followup");
       h.endTurn("a1");
       appendTimeline(h, "a1", [
         userEntry("t-focus-followup", 20, followText, extra),
-        assistantEntry("t-focus-followup", 21, "第二轮完整回答：专注页追问无需标记也会自动续写原话题。"),
+        assistantEntry("t-focus-followup", 21, "纯执行回复：已按要求检查，本轮无需新增问答条目。"),
       ]);
       await h.turnAfter("a1", "t-focus-followup");
+      const metaPure = h.paseo.metadataOf("a1");
+      assert.deepEqual(metaPure, metaAfterFollow, `${variant}: 纯执行追问必须 ignored，零 QA metadata 写入`);
+      const qaPure = parseQaDocStrict(metaPure[QA_TOPICS_METADATA_KEY], "a1");
+      assert.ok(qaPure, `${variant}: 原主题仍存在`);
+      assert.deepEqual(Object.keys(qaPure!.topics), ["qa-1"], `${variant}: 纯执行追问不新建主题`);
+      const pureTopic = qaPure!.topics["qa-1"]!;
+      assert.equal(pureTopic.turnCount, 1, `${variant}: 纯执行追问不追加已收录回合`);
+      assert.deepEqual(pureTopic.turnIds, ["t-seed"]);
+      assert.equal(pureTopic.lastAssistantTurnId, "t-seed");
+      assert.equal(pureTopic.unreadAssistant, false, `${variant}: 纯执行回复不标记未读`);
+      assert.equal(qaPure!.review.unreadCount, 0, `${variant}: 未读计数不增加`);
+      assert.equal(qaPure!.review.pendingCount, 0);
+      assert.equal(qaPure!.review.alertRevision, alertRevisionAfterSeed, `${variant}: alertRevision 不变`);
+      assert.equal(qaPure!.topics["qa-1"]!.revision, seeded.topics["qa-1"]!.revision + 1, `${variant}: 仅 follow_up 自身清旧待确认时推进一次 revision`);
+      const gotPure = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+      assert.deepEqual(gotPure.rounds.map((r: any) => r.turnId), ["t-seed"], `${variant}: 纯执行追问不进入可读归档轮次`);
+      assert.equal(JSON.stringify(gotPure).includes("纯执行回复"), false, `${variant}: 纯执行回复原文不泄漏进归档话题`);
+      assert.equal(metaPure[QA_STAGED_METADATA_KEY] === undefined || (parseQaStagedDocStrict(metaPure[QA_STAGED_METADATA_KEY], "a1")!.marks ?? []).length === 0, true, `${variant}: 纯执行回合零暂存标记`);
+
+      // 阶段二（R174）：后续专注页追问回合由 AI 显式 mark_qa_topic(topicId=qa-1) 准入，仍按确定性 messageId 路由追加原话题。
+      const markedReceipt = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: followText, clientRequestId: `r162-04-${variant}-marked-follow` });
+      assert.equal(markedReceipt.ok, true, JSON.stringify(markedReceipt));
+      assert.match(markedReceipt.messageId, /^session-workbench:qa:follow:qa-1:/);
+      const markedExtra = variant === "messageId"
+        ? { messageId: markedReceipt.messageId }
+        : { messageId: "host-message-opaque-2", clientMessageId: markedReceipt.messageId };
+      h.startTurn("a1", "t-focus-followup-marked");
+      const marked = await h.requestMark("a1", { topicId: "qa-1" });
+      assert.equal(marked.ok, true, `${variant}: ${JSON.stringify(marked)}`);
+      h.endTurn("a1");
+      appendTimeline(h, "a1", [
+        userEntry("t-focus-followup-marked", 30, followText, markedExtra),
+        markToolEntry("t-focus-followup-marked", 31, { topicId: "qa-1" }, "call-mark-focus-followup"),
+        assistantEntry("t-focus-followup-marked", 32, "第二轮完整回答：显式标记后的专注页追问续写原话题。"),
+      ]);
+      await h.turnAfter("a1", "t-focus-followup-marked");
       const meta = h.paseo.metadataOf("a1");
       const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
-      assert.ok(qa, `${variant}: 专注页追问必须入栏`);
+      assert.ok(qa, `${variant}: 显式标记的专注页追问必须入栏`);
       assert.deepEqual(Object.keys(qa!.topics), ["qa-1"], `${variant}: 不新建主题`);
       assert.equal(qa!.topics["qa-1"]!.turnCount, 2);
-      assert.deepEqual(qa!.topics["qa-1"]!.turnIds, ["t-seed", "t-focus-followup"]);
+      assert.deepEqual(qa!.topics["qa-1"]!.turnIds, ["t-seed", "t-focus-followup-marked"]);
       assert.equal(qa!.topics["qa-1"]!.unreadAssistant, true);
-      assert.equal(meta[QA_STAGED_METADATA_KEY] === undefined || (parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!.marks ?? []).length === 0, true, "无需任何 mark 暂存");
+      assert.equal(qa!.review.alertRevision, alertRevisionAfterSeed + 1, `${variant}: 仅准入的新 AI 回复推进 alertRevision`);
+      assert.equal(meta[QA_STAGED_METADATA_KEY] === undefined || (parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")!.marks ?? []).length === 0, true, "配对完成的 mark 暂存已清零");
+      const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+      assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-seed", "t-focus-followup-marked"], `${variant}: 仅准入回合进入归档`);
     } finally {
       await h.dispose();
     }
@@ -1457,3 +1502,6 @@ test("R162-r2-S2 条件2 只接受 qa-focus 合法签发的 follow 格式：畸�
     }
   }
 });
+
+// R174 binding trace: superseded legacy title kept for REQUIREMENTS audit linkage:
+//   R162-04 专注页 session-workbench:qa: 追问：无需 mark_qa_topic，程序确定性自动续写原话题

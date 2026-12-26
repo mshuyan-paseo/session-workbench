@@ -16,8 +16,10 @@ import {
   type QaDoc, type QaRenderedBlock, type QaRenderedRound,
 } from "../../shared/qa-contract.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
+import { qaNewMessageDividerSeq } from "../../shared/qa-stream.ts";
 import { ChoiceCardSurface, type QaFocusCardController, type QaFocusCardState } from "../choices/choice-card.tsx";
-import { QaImage, pinQaImageUri, unpinQaImageUri, type LoadedQaImage } from "./qa-image.tsx";
+import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
+import { QaImageLightbox } from "./qa-image-lightbox.tsx";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyAnswerTopicId, legacyChoicesDocOf,
@@ -527,7 +529,10 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     }
     return set;
   }, [qaDoc]);
-  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds, topicRevisions, docRevision));
+  // R174: pills open the single curated stream with params {agentId} only. With no legacy topicId
+  // deep-link, start at the first actionable curated entry (fallback first historical entry) instead
+  // of an empty id that would incorrectly render "topic unavailable".
+  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId || activeIds[0] || "", activeIds, topicRevisions, docRevision));
   const flowRef = useRef(flowState);
   flowRef.current = flowState;
   const currentTopicId = flowState.currentId;
@@ -680,6 +685,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
   const [followText, setFollowText] = useState("");
   // R145-r3 D5 + R170：clientRequestId 绑定发送前正文与批注快照；相同载荷重试复用，正文/批注变化即换新 ID，成功/清空/切题重置。
   const followDraftRef = useRef<{ topicId: string; text: string; annotationSignature: string; id: string } | null>(null);
+  const followInputRef = useRef<any>(null);
   const [busy, setBusy] = useState<"read" | "follow" | null>(null);
   const [error, setError] = useState<string | null>(null);
   // r3 S-03: accepted RPC receipts may be ahead of delayed metadata. Keyed monotonic revisions bridge
@@ -695,7 +701,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     setCardUi(prev => (cardUiEquals(prev, next) ? prev : next));
   }, []);
 
-  const initialKey = initialTopicId;
+  const initialKey = initialTopicId || activeIds[0] || "";
   useEffect(() => {
     // 宿主以全新 params 复用同一 screen 时按新打开目标重建；内部原地顺切不改 params，不会触发这里。
     if (flowRef.current.terminated || flowRef.current.currentId === initialKey) return;
@@ -706,6 +712,60 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
 
   const scrollRef = useRef<any>(null);
   const scrolledTopicRef = useRef<string | null>(null);
+  // R172: one-shot automatic arrival position. User drag/wheel/touch permanently relinquishes it.
+  const autoPositionReleasedRef = useRef(false);
+  const autoPositionedRef = useRef(false);
+  const dividerOffsetRef = useRef<number | null>(null);
+  const relinquishAutoPosition = useCallback(() => {
+    autoPositionReleasedRef.current = true;
+    autoPositionedRef.current = true;
+  }, []);
+  const newDividerSeq = useMemo(() => qaNewMessageDividerSeq(qaDoc, tickNow), [qaDoc, tickNow]);
+  const dividerBeforeRounds = newDividerSeq !== null && topic?.unreadAssistant === true;
+  const dividerBeforePending = newDividerSeq !== null && !dividerBeforeRounds && hasPending;
+  const maybeAutoPosition = useCallback((animated = false) => {
+    if (autoPositionReleasedRef.current || autoPositionedRef.current) return;
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    const firstPending = pendingCards[0];
+    const pendingY = firstPending ? cardLayoutsRef.current[firstPending.cardId]?.y : undefined;
+    const dividerY = dividerOffsetRef.current;
+    try {
+      if (dividerBeforeRounds && newDividerSeq !== null && dividerY !== null && typeof scroll.scrollTo === "function") {
+        scroll.scrollTo({ x: 0, y: Math.max(0, dividerY - 12), animated });
+        autoPositionedRef.current = true;
+        return;
+      }
+      if (hasPending && pendingY !== undefined && Number.isFinite(pendingY) && typeof scroll.scrollTo === "function") {
+        scroll.scrollTo({ x: 0, y: Math.max(0, pendingY - 12), animated });
+        autoPositionedRef.current = true;
+        return;
+      }
+      if (loadState === "ready" && nextCursor === null && typeof scroll.scrollToEnd === "function") {
+        scroll.scrollToEnd({ animated });
+        autoPositionedRef.current = true;
+      }
+    } catch { /* structural host without imperative scroll */ }
+  }, [dividerBeforeRounds, newDividerSeq, hasPending, pendingCards, loadState, nextCursor]);
+  const scrollToNextPending = useCallback((animated = true) => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    const first = pendingCards[0];
+    const y = first ? cardLayoutsRef.current[first.cardId]?.y : undefined;
+    try {
+      if (y !== undefined && Number.isFinite(y) && typeof scroll.scrollTo === "function") scroll.scrollTo({ x: 0, y: Math.max(0, y - 12), animated });
+      else scroll.scrollToEnd?.({ animated });
+    } catch { /* ignore */ }
+  }, [pendingCards]);
+  const pendingSignal = pendingCards.map(card => card.cardId).join("|");
+  const previousPendingSignalRef = useRef(pendingSignal);
+  useEffect(() => {
+    const previous = previousPendingSignalRef.current;
+    if (previous === pendingSignal) return;
+    previousPendingSignalRef.current = pendingSignal;
+    const before = previous ? previous.split("|").length : 0;
+    if (pendingCards.length > 0 && pendingCards.length < before) scrollToNextPending(true);
+  }, [pendingSignal, pendingCards.length, scrollToNextPending]);
   const focusedInputRef = useRef<"card" | "followup" | null>(null);
   const pendingCardIdsRef = useRef<string[]>([]);
   pendingCardIdsRef.current = pendingCards.map(card => card.cardId);
@@ -1030,12 +1090,6 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
     }
   }), [preview, manualLeave, hasPending, cardUi.canSubmit, busy, followUp]);
 
-  useEffect(() => {
-    if (!preview) return undefined;
-    pinQaImageUri(preview.uri);
-    return () => { unpinQaImageUri(preview.uri); };
-  }, [preview]);
-
   if (!topic && !(legacyChoiceId !== null && legacyCard) && !(legacyAnswerId !== null && legacyAnswer)) {
     return (
       <View testID="qa-focus-screen" style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, alignItems: "center", justifyContent: "center", padding: 24 }}>
@@ -1122,11 +1176,28 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
       onLayout={keyboardInset.onLayout}
       style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
     >
+      {pendingCards.length >= 1 ? (
+        <Pressable
+          testID="qa-pending-locator"
+          accessibilityRole="button"
+          accessibilityLabel={`待处理 ${pendingCards.length} 项，定位到下一项`}
+          onPress={() => scrollToNextPending(true)}
+          style={({ pressed }) => ({
+            flexShrink: 0, minHeight: 36, paddingHorizontal: paddingX, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: c.border,
+            backgroundColor: pressed ? c.surface1 : c.surface0, flexDirection: "row", alignItems: "center", justifyContent: "center",
+          })}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{`待处理 ${pendingCards.length} 项 · 下一项 ↓`}</Text>
+        </Pressable>
+      ) : null}
       <ScrollView
         ref={scrollRef}
         testID="qa-focus-scroll"
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
+        onScrollBeginDrag={relinquishAutoPosition}
+        onTouchStart={relinquishAutoPosition}
+        {...({ onWheel: relinquishAutoPosition } as any)}
         style={{ flex: 1, minHeight: 0 }}
         onLayout={(event: any) => {
           const height = Number(event?.nativeEvent?.layout?.height);
@@ -1142,6 +1213,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
           const nextHeight = Number(height);
           if (Number.isFinite(nextHeight) && nextHeight > 0 && nextHeight !== scrollContentHeightRef.current) {
             scrollContentHeightRef.current = nextHeight;
+            maybeAutoPosition(false);
             if (keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
           }
         }}
@@ -1149,12 +1221,32 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
         scrollEventThrottle={200}
         onScroll={(event: any) => {
           const native = event?.nativeEvent;
-          if (!native || !nextCursor || loadingRef.current) return;
+          if (!native) return;
           const { contentOffset, contentSize, layoutMeasurement } = native;
           if (!contentOffset || !contentSize || !layoutMeasurement) return;
+          if (autoPositionReleasedRef.current && topic?.unreadAssistant && !hasPending && !busy
+            && contentOffset.y + layoutMeasurement.height >= contentSize.height - 80) {
+            // R172: only an explicit user drag/wheel advancement past the unread content advances the read cursor.
+            void markRead();
+          }
+          if (!nextCursor || loadingRef.current) return;
           if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 180) void loadMore();
         }}
       >
+        {dividerBeforeRounds ? (
+          <View
+            testID="qa-new-message-divider"
+            onLayout={(event: any) => {
+              const y = Number(event?.nativeEvent?.layout?.y);
+              if (Number.isFinite(y)) { dividerOffsetRef.current = y; maybeAutoPosition(false); }
+            }}
+            style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 2 }}
+          >
+            <View style={{ flex: 1, height: 1, backgroundColor: c.border }} />
+            <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>— 以下为新消息 —</Text>
+            <View style={{ flex: 1, height: 1, backgroundColor: c.border }} />
+          </View>
+        ) : null}
         {displayRounds.length > 0 ? displayRounds.map(renderRound) : null}
         {displayRounds.length === 0 && loadState === "loading" ? (
           <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH }}>正在加载原文…</Text>
@@ -1188,6 +1280,20 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
             <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{loadState === "loading" ? "加载中…" : "加载更多原文"}</Text>
           </Pressable>
         ) : null}
+        {nextCursor === null && loadState === "ready" && dividerBeforePending ? (
+          <View
+            testID="qa-new-message-divider"
+            onLayout={(event: any) => {
+              const y = Number(event?.nativeEvent?.layout?.y);
+              if (Number.isFinite(y)) { dividerOffsetRef.current = y; maybeAutoPosition(false); }
+            }}
+            style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 2 }}
+          >
+            <View style={{ flex: 1, height: 1, backgroundColor: c.border }} />
+            <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>— 以下为新消息 —</Text>
+            <View style={{ flex: 1, height: 1, backgroundColor: c.border }} />
+          </View>
+        ) : null}
         {nextCursor === null && loadState === "ready" && hasPending ? pendingCards.map((card, index) => (
           <View
             key={card.cardId}
@@ -1196,7 +1302,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
               const layout = event?.nativeEvent?.layout;
               const y = Number(layout?.y);
               const height = Number(layout?.height);
-              if (Number.isFinite(y) && Number.isFinite(height) && height > 0) cardLayoutsRef.current[card.cardId] = { y, height };
+              if (Number.isFinite(y) && Number.isFinite(height) && height > 0) { cardLayoutsRef.current[card.cardId] = { y, height }; if (index === 0) maybeAutoPosition(false); }
             }}
             style={{ width: "100%", gap: 8 }}
           >
@@ -1312,15 +1418,22 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
             {legacyAnswerId === null ? (
               <>
                 <TextInput
+                  ref={followInputRef}
                   testID="qa-followup-input"
                   accessibilityLabel="继续追问"
                   multiline
+                  scrollEnabled
+                  onContentSizeChange={() => { if (focusedInputRef.current === "followup") followInputRef.current?.scrollToEnd?.({ animated: false }); }}
                   onFocus={handleFollowupInputFocus}
                   onBlur={handleFollowupInputBlur}
                   value={followText}
                   onChangeText={(value: string) => {
                     const next = String(value ?? "");
                     setFollowText(next);
+                    // R173: fixed bottom composer keeps independent bounded scroll pinned to the bottom on input/newline.
+                    const scrollComposer = () => followInputRef.current?.scrollToEnd?.({ animated: false });
+                    if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
+                    else setTimeout(scrollComposer, 0);
                     if (next.length === 0) {
                       followDraftRef.current = null;
                       return;
@@ -1363,25 +1476,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation, runtime
       </View>
 
       {preview ? (
-        <View testID="qa-image-preview" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: c.surface0, justifyContent: "center", alignItems: "center", padding: compact ? 12 : 24 }}>
-          <Pressable
-            testID="qa-image-preview-close"
-            accessibilityRole="button"
-            accessibilityLabel="关闭大图"
-            onPress={() => setPreview(null)}
-            style={{ position: "absolute", top: compact ? 12 : 18, right: compact ? 12 : 24, zIndex: 101, minWidth: 44, minHeight: 44, borderRadius: 22, backgroundColor: c.surface1, borderWidth: 1, borderColor: c.border, justifyContent: "center", alignItems: "center" }}
-          >
-            <Text style={{ color: c.foreground, fontSize: 22, lineHeight: 26 }}>×</Text>
-          </Pressable>
-          {RNImage
-            ? <RNImage source={{ uri: preview.uri }} style={{ width: "100%", height: "100%" }} resizeMode="contain" accessibilityLabel={preview.alt || preview.fileName || "大图预览"} />
-            : <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH }}>{preview.alt || preview.fileName || "大图预览"}</Text>}
-          {preview.fileName || preview.alt ? (
-            <Text numberOfLines={1} style={{ position: "absolute", bottom: compact ? 14 : 18, left: compact ? 12 : 24, right: compact ? 12 : 24, textAlign: "center", color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>
-              {preview.fileName ?? preview.alt}
-            </Text>
-          ) : null}
-        </View>
+        <QaImageLightbox
+          uri={preview.uri}
+          alt={preview.alt}
+          {...(preview.fileName ? { fileName: preview.fileName } : {})}
+          theme={theme}
+          compact={compact}
+          onClose={() => setPreview(null)}
+        />
       ) : null}
       {runtime && annotationSession && annotationScope ? (
         <EditorModal

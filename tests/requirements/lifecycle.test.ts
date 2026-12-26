@@ -27,7 +27,8 @@ describe("hook 注册面与冷态判定", () => {
     try {
       // 派单 77（R24）：新增 agent.turn.after（静默累计 in_progress 停滞轮数），注册面同步扩展。
       expect([...f.hooks.keys()].sort()).toEqual(["agent.archive.after", "agent.open.before", "agent.turn.after", "agent.turn.before"]);
-      expect([...f.handlers.keys()]).toEqual(["requirement-checklist.control"]);
+      // R174：需求面板实时副行走独立只读 RPC，与写控制 RPC 分开注册。
+      expect([...f.handlers.keys()]).toEqual(["requirement-checklist.control", "requirement-checklist.live"]);
     } finally { await f.dispose(); }
   });
 

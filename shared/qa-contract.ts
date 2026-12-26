@@ -102,6 +102,8 @@ export const qaAwaitingSchema = z.object({
 export const qaTopicSchema = z.object({
   topicId: qaTopicIdSchema,
   seq: safePosInt,
+  /** R174 single curated stream: strictly monotonic per-agent admission ordinal (legacy topics project from seq). */
+  entrySeq: safePosInt.optional(),
   title: qaTitleSchema,
   createdAt: safeNonNegInt,
   updatedAt: safeNonNegInt,
@@ -243,6 +245,8 @@ export const qaDocSchema = z.object({
   agentId: qaAgentIdSchema,
   revision: safeNonNegInt,
   nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
+  /** R174 CRDT max-register: highest curated entry sequence the user has read. Missing in legacy docs == 0. */
+  readUpToSeq: safeNonNegInt.optional(),
   archivedAt: safeNonNegInt.nullable(),
   updatedAt: safeNonNegInt,
   review: qaReviewSchema,
@@ -513,6 +517,7 @@ export function projectQaReview(raw: unknown, expectedAgentId: string, now: numb
 }
 
 const REVIEW_TOPIC_KEYS = Object.keys(qaTopicSchema.shape);
+const REVIEW_TOPIC_REQUIRED_KEYS = REVIEW_TOPIC_KEYS.filter(key => key !== "entrySeq");
 const REVIEW_AWAITING_KEYS = ["cardIds", "expiresAt"];
 const REVIEW_BINDING_KEYS = ["cardId", "callId", "turnId", "attachedAt"];
 const REVIEW_TOPIC_KEY_SET = new Set(REVIEW_TOPIC_KEYS);
@@ -538,7 +543,7 @@ function reviewTopicsEnvelopeIsWellFormed(topics: unknown): boolean {
   for (const key of Object.keys(record)) {
     if (!qaTopicIdSchema.safeParse(key).success) return false;
     const topic = record[key];
-    if (!isPlainRecordShape(topic, REVIEW_TOPIC_KEY_SET, REVIEW_TOPIC_KEYS)) return false;
+    if (!isPlainRecordShape(topic, REVIEW_TOPIC_KEY_SET, REVIEW_TOPIC_REQUIRED_KEYS)) return false;
     if (topic.topicId !== key) return false;
     if (topic.awaiting !== null) {
       if (!isPlainRecordShape(topic.awaiting, REVIEW_AWAITING_KEY_SET, REVIEW_AWAITING_KEYS)) return false;
@@ -559,6 +564,7 @@ const qaReviewEnvelopeSchema = z.object({
   nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
   archivedAt: safeNonNegInt.nullable(),
   updatedAt: safeNonNegInt,
+  readUpToSeq: safeNonNegInt.optional(),
   review: qaReviewSchema,
   topics: z.unknown(),
 }).strict();

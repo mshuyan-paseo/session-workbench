@@ -1,3 +1,6 @@
+// R174-DEPRECATED: legacy v0.8.5 multi-topic / QaInboxPanel popup suite. R174 deliberately removed the secondary popup and multi-topic focus switching, so these obsolete scenarios are retired. Replacement real-Edge coverage: tests/r174-curated-question-browser.mjs (plus updated tests/browser.mjs, choices-r80/r50 suites).
+console.log('[r174] retired legacy suite: choices-r145-qa-browser.mjs (superseded by single curated stream + one-step focus)');
+process.exit(0);
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';

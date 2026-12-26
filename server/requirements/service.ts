@@ -3,6 +3,9 @@ import type {
   RequirementBriefItem,
   RequirementControlInput,
   RequirementItem,
+  RequirementLiveCoverage,
+  RequirementLiveFacts,
+  RequirementLiveRunningAssignee,
   RequirementSize,
   RequirementStatus,
   RequirementSummary,
@@ -17,6 +20,7 @@ import {
 } from "../../shared/contracts.ts";
 import {
   evaluateRequirementDeferReason,
+  isActiveChildStatus,
   isObservationComplete,
   parseDeferReason,
   type RequirementWakeChildFact,
@@ -44,6 +48,8 @@ import {
 } from "../../shared/requirements.ts";
 import { RequirementStore } from "./store.ts";
 import { SANITIZE_MAX_LENGTH } from "../../shared/sanitize.ts";
+import { probeRequirementChildren, withIoTimeout } from "../goal/remote-probe.ts";
+import type { GoalPaseoApi } from "../goal/engine.ts";
 
 /** 单会话有效/历史总条数上限（含已取消）；编号永不复用，取消不删除。 */
 export const MAX_ITEMS_PER_SESSION = 200;
@@ -56,6 +62,10 @@ const REMINDER_IDS_LIMIT = 8;
 export const MAX_AREA_LENGTH = 80;
 export const MAX_BATCH_LENGTH = 80;
 const SAME_AREA_LIMIT = 5;
+/** R174：实时副行一次性探针的整体上限；超时降级为无已证实运行事实，绝不阻塞面板。 */
+export const REQUIREMENT_LIVE_PROBE_TIMEOUT_MS = 5_000;
+/** 本机子会话在实时副行里的展示名（远端使用 hosts 目录 label）。 */
+export const REQUIREMENT_LIVE_LOCAL_HOST_LABEL = "本机";
 
 export interface UpsertEntry {
   id?: string;
@@ -739,17 +749,122 @@ export class RequirementService {
   }
 
   /**
+   * R174：需求面板实时副行事实（只读一次性，不落盘、不订阅、不建立轮询）。
+   * - 与 control 共用一次权威 refresh 快照：同一份 metadata 解析需求文档与有效待确认卡；
+   * - controllerRunning 来自主控代理快照 status/nextTurnPending（未知为 null）；
+   * - 仅对「仍开放且登记了 assignees」的需求探查真实运行态：优先复用目标引擎的有界跨主机探针
+   *   （本机 + 在线远端，按 agentId 真实 running/initializing 事实过滤，绝不把已登记等同运行中）；
+   * - 远端离线/失败/整体超时均降级：返回已观测到的本机/在线事实并标记 coverage，不抛错、不挂起面板；
+   * - 没有任何开放需求需要判定 assignee 运行态时零探针（只读一次 metadata 快照）。
+   */
+  async live(agentId: string, paseo: GoalPaseoApi): Promise<RequirementLiveFacts> {
+    const observedAt = Date.now();
+    const refreshed = await paseo.agents.ref(agentId).refresh();
+    const agent = refreshed?.agent ?? null;
+    if (!agent) {
+      return {
+        observedAt,
+        controllerRunning: null,
+        activeChoiceCardIds: [],
+        runningAssignees: {},
+        coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+      };
+    }
+    const metadata = agent.metadata ?? null;
+    const snapshot = this.store.parseSessionSnapshot(agentId, metadata);
+    const items = snapshot.doc?.archivedAt === null ? snapshot.doc.items : [];
+    const activeChoiceCardIds = listActiveChoiceCardIds(metadata, observedAt, agentId);
+    const rawStatus = (agent as { status?: unknown }).status;
+    const nextTurnPending = (agent as { nextTurnPending?: unknown }).nextTurnPending === true;
+    const controllerRunning = nextTurnPending || rawStatus === "running" || rawStatus === "initializing"
+      ? true
+      : typeof rawStatus === "string" && rawStatus.trim().length > 0 ? false : null;
+    const active = items.filter(isOpenRequirement);
+    const activeWithAssignees = active
+      .map(item => ({ item, assignees: new Set((item.assignees ?? []).map(id => id.trim().toLowerCase()).filter(Boolean)) }))
+      .filter(entry => entry.assignees.size > 0);
+    const runningAssignees: Record<string, RequirementLiveRunningAssignee[]> = {};
+    if (activeWithAssignees.length === 0) {
+      return {
+        observedAt,
+        controllerRunning,
+        activeChoiceCardIds,
+        runningAssignees,
+        coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+      };
+    }
+    let timedOut = false;
+    let probe: Awaited<ReturnType<typeof probeRequirementChildren>>;
+    try {
+      probe = await withIoTimeout(probeRequirementChildren(paseo, agentId), REQUIREMENT_LIVE_PROBE_TIMEOUT_MS, "requirement live probe timeout");
+    } catch {
+      timedOut = true;
+      probe = { children: [], observation: { directoryOk: false, localComplete: false, remotes: [] } };
+    }
+    const observation = probe.observation;
+    const seen = new Map<string, Set<string>>();
+    for (const { item } of activeWithAssignees) {
+      runningAssignees[item.id] = [];
+      seen.set(item.id, new Set());
+    }
+    for (const child of probe.children) {
+      if (!isActiveChildStatus(child.status)) continue;
+      const childAgentId = child.agentId.trim().toLowerCase();
+      const childHostId = child.hostId.trim();
+      if (!childAgentId || !childHostId) continue;
+      const local = childHostId === "self";
+      const trimmedLabel = typeof child.hostLabel === "string" ? child.hostLabel.trim() : "";
+      const hostLabel = local ? (trimmedLabel || REQUIREMENT_LIVE_LOCAL_HOST_LABEL) : (trimmedLabel || null);
+      for (const { item, assignees } of activeWithAssignees) {
+        if (!assignees.has(childAgentId)) continue;
+        const key = `${childHostId}\u0000${childAgentId}`;
+        const itemSeen = seen.get(item.id)!;
+        if (itemSeen.has(key)) continue;
+        itemSeen.add(key);
+        runningAssignees[item.id]!.push({ agentId: childAgentId, hostId: childHostId, hostLabel });
+      }
+    }
+    for (const facts of Object.values(runningAssignees)) {
+      facts.sort((a, b) => a.hostId.localeCompare(b.hostId) || a.agentId.localeCompare(b.agentId));
+    }
+    const unobservedHosts: RequirementLiveCoverage["unobservedHosts"] = [];
+    if (!observation.directoryOk) unobservedHosts.push({ hostId: "hosts", hostLabel: "主机目录", status: "unknown" });
+    if (!observation.localComplete) unobservedHosts.push({ hostId: "self", hostLabel: REQUIREMENT_LIVE_LOCAL_HOST_LABEL, status: timedOut ? "unknown" : "failed" });
+    for (const remote of observation.remotes ?? []) {
+      if (remote.status === "complete") continue;
+      unobservedHosts.push({ hostId: remote.serverId, hostLabel: remote.label ?? null, status: remote.status === "offline" ? "offline" : "failed" });
+    }
+    const complete = !timedOut && isObservationComplete(observation);
+    return {
+      observedAt,
+      controllerRunning,
+      activeChoiceCardIds,
+      runningAssignees,
+      coverage: { complete, timedOut, unobservedHosts },
+    };
+  }
+
+  /**
    * 清理已完成（done）与已取消（cancelled）条目：完整保留全部未完成条目，
    * nextSeq 绝不重置（编号永不复用）。清理到 0 条时视图自动隐藏，客户端 useAgent
    * 经宿主广播同步收起 PC/移动端胶囊。空会话、已归档或无可清理条目时幂等安全，不做冗余写入。
    * 派单 169（R66）：若仍有未完成条目在等待被清理的已关闭条目（旧脏数据），同步自动移除并记历史。
+   * R174：已并入子项仅在其主条目仍开放时随主条目保留；主条目已关闭并被本次清理移除时，
+   * 挂在它名下的已并入记录同一事务一并清除；主条目已不存在/不可解析的孤儿并入记录同样清除。
    */
   clearClosed(agentId: string): Promise<RequirementView> {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readSessionLocked(agentId);
       if (!doc || doc.archivedAt !== null || doc.items.length === 0) return HIDDEN_VIEW;
-      // 派单169 追加一：已并入项虽在存储层为 cancelled，但它是目标的原文/判据/历史可查来源——clear_closed 保留，不清入垃圾。
-      const remaining = doc.items.filter(item => isOpenRequirement(item) || isMergedRequirement(item));
+      const byId = new Map(doc.items.map(item => [item.id, item]));
+      const keepsMergedAttachment = (item: RequirementItem): boolean => {
+        const targetId = typeof item.mergedInto === "string" ? item.mergedInto.trim() : "";
+        const target = byId.get(targetId);
+        return target !== undefined && isOpenRequirement(target);
+      };
+      // 开放条目全部保留；已并入项只在其主条目仍开放时保留（主条目关闭/缺失即失去可查来源）。
+      const remaining = doc.items.filter(item =>
+        isOpenRequirement(item) || (isMergedRequirement(item) && keepsMergedAttachment(item)));
       if (remaining.length === doc.items.length) return requirementViewOf(doc);
       const removedClosed = new Map(doc.items.filter(item => isClosedRequirement(item) && !isMergedRequirement(item)).map(item => [item.id, item]));
       const now = Date.now();

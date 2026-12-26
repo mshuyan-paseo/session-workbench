@@ -1,8 +1,15 @@
 import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { RequirementItem } from "../../shared/contracts";
-import { effectiveBlockedBy, isMergedRequirement, partitionRequirements } from "../../shared/requirements";
+import type { RequirementItem, RequirementLiveFacts } from "../../shared/contracts";
+import {
+  deriveRequirementLiveSubline,
+  effectiveBlockedBy,
+  isMergedRequirement,
+  mergedRequirementIdsOf,
+  partitionRequirements,
+  type RequirementLiveSublineTone,
+} from "../../shared/requirements";
 import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from "./theme";
 
 /**
@@ -36,7 +43,7 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  * 原生 MenuSeparator 式分隔线（height 1、marginVertical 4、border 色、无左右缩进）。
  * item.id 与状态文案（含已并入 Rx）保留在 accessibilityLabel 中供无障碍与定位使用。
  */
-export function RequirementCard({ items, theme, compact = false, expandedId = null, onToggle, busy = false, onSetStatus }: {
+export function RequirementCard({ items, theme, compact = false, expandedId = null, onToggle, busy = false, onSetStatus, live = null }: {
   items: readonly RequirementItem[];
   theme: PluginTheme;
   compact?: boolean;
@@ -44,11 +51,13 @@ export function RequirementCard({ items, theme, compact = false, expandedId = nu
   onToggle?: (itemId: string) => void;
   busy?: boolean;
   onSetStatus?: (itemId: string, status: "done" | "cancelled") => void;
+  /** R174：面板一次性拉取的实时事实；缺省/未到达时各行使用本地静态降级。 */
+  live?: RequirementLiveFacts | null;
 }) {
   const colors = theme.colors;
   const { open, closed } = partitionRequirements(items);
   const byId = new Map(items.map(entry => [entry.id, entry]));
-  const rowProps = { theme, compact, expandedId, onToggle, busy, onSetStatus, byId };
+  const rowProps = { theme, compact, expandedId, onToggle, busy, onSetStatus, byId, live };
   return (
     <View>
       {open.map(item => <RequirementRow key={item.id} item={item} {...rowProps} />)}
@@ -85,7 +94,7 @@ const WAKE_EXEMPT_LABEL: Record<NonNullable<RequirementItem["wakeExempt"]>, stri
  * 等待依据（仅开放阻塞）、完成标准、最新备注与（未完成条目的）手动关单按钮；不改变标题行本身，
  * 也绝不在任何状态展示大小徽标或「还差：…」。
  */
-function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSetStatus, byId }: {
+function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSetStatus, byId, live }: {
   item: RequirementItem;
   theme: PluginTheme;
   compact: boolean;
@@ -94,6 +103,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   busy?: boolean;
   onSetStatus?: (itemId: string, status: "done" | "cancelled") => void;
   byId: ReadonlyMap<string, RequirementItem>;
+  live: RequirementLiveFacts | null;
 }) {
   const colors = theme.colors;
   const m = trackMetrics(compact);
@@ -109,6 +119,10 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
   const wakeExemptLabel = item.wakeExempt !== undefined ? WAKE_EXEMPT_LABEL[item.wakeExempt] : null;
   const expanded = expandedId === item.id;
+  // R174：折叠态第二行——仅未关闭且未并入的条目由唯一纯函数派生；已关闭/已并入为 null（无第二行）。
+  const subline = deriveRequirementLiveSubline({ item, byId, live });
+  // R174：主条目展开时按需汇总挂在其名下的已并入子项（扁平列表不再绘制子项行）。
+  const mergedIds = merged && expanded ? [] : mergedRequirementIdsOf([...byId.values()], item.id);
   const note = item.latestNote && item.latestNote.trim() ? item.latestNote : "暂无进展备注";
   // 派单 176（R71）：size / remaining 仍完整保留在 item 与 shared 排序算法中供 AI 内部调度，
   // 但面板任何状态都不读取、不渲染它们；blockedBy 只用于展开详情里的依据（开放阻塞项）。
@@ -161,6 +175,29 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
             >
               {item.title}
             </Text>
+            {/* R174：实时副行（仅 active 条目，六层互斥优先级由 deriveRequirementLiveSubline 唯一决定）。
+                非 Pressable、无按钮：等待确认只是状态提示，绝不新增确认卡片按钮。 */}
+            {subline !== null ? (
+              <View
+                testID={`requirement-live-subline-${item.id}`}
+                style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 1 }}
+              >
+              <View>
+                  <Icon name={subline.icon} size={12} color={sublineColor(subline.tone, theme)} />
+                </View>
+                <Text
+                  style={{
+                    flexShrink: 1,
+                    fontSize: sm,
+                    lineHeight: textLineHeight(sm),
+                    fontWeight: "400",
+                    color: subline.tone === "muted" ? colors.foregroundMuted : sublineColor(subline.tone, theme),
+                  }}
+                >
+                  {subline.text}
+                </Text>
+              </View>
+            ) : null}
           </View>
         </View>
       </Pressable>
@@ -168,6 +205,12 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
           RN Web 点击不冒泡触发收起，读屏不会吞掉内部按钮。 */}
       {expanded && (
         <View style={{ marginLeft: m.statusIcon + m.gap, marginTop: 4 }}>
+          {/* R174：主条目展开时汇总其名下已并入子项；无子项不渲染该行，也不提供任何确认卡片按钮。 */}
+          {mergedIds.length > 0 ? (
+            <Text style={{ fontSize: sm, lineHeight: historyLineHeight, fontWeight: "400", color: colors.foregroundMuted, marginBottom: 2 }}>
+              {`已合并：${mergedIds.join("、")}`}
+            </Text>
+          ) : null}
           {/* 派单169 追加一：已并入项可展开查看原要求正文（原文原样保留，不拼接进目标正文）。 */}
           {merged && item.detail.trim() ? (
             <Text style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{`原要求：${item.detail}`}</Text>
@@ -225,6 +268,18 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
       )}
     </View>
   );
+}
+
+/**
+ * 副行语义色调 → 官方主题色。蓝/橙/灰直接取 accent/statusWarning/foregroundMuted；
+ * PluginTheme 未暴露中性灰蓝令牌，用可读性达标的 foregroundMuted 作为中性灰蓝降级，绝不降低透明度牺牲暗色对比度。
+ */
+function sublineColor(tone: RequirementLiveSublineTone, theme: PluginTheme): string {
+  const colors = theme.colors;
+  if (tone === "accent") return colors.accent;
+  if (tone === "warning") return colors.statusWarning;
+  if (tone === "neutral") return colors.foregroundMuted;
+  return colors.foregroundMuted;
 }
 
 /** 展开态的行内关单按钮：克制描边样式，compact（移动端底抽屉）触控高度 ≥ 36。 */

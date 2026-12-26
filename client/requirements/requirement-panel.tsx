@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
-import { requirementRpc, type RequirementView } from "../../shared/contracts";
+import { requirementLiveFactsSchema, requirementLiveRpc, requirementRpc, type RequirementLiveFacts, type RequirementView } from "../../shared/contracts";
 import { clearableRequirementCount } from "../../shared/requirements";
 import { RequirementCard } from "./card";
 import { requirementPill, useRequirementView } from "./requirement-view";
@@ -35,7 +35,11 @@ import { formatDisplayError } from "../../shared/sanitize";
  */
 export function RequirementPanel({ agentId, theme, layout, close, seed }: PluginComposerPillPopoverProps & { seed?: RequirementView | null }) {
   const call = useRpc(requirementRpc);
+  const callLive = useRpc(requirementLiveRpc);
   const view = useRequirementView(agentId, seed);
+  // R174：实时副行事实只读一次（面板挂载或切换会话时）；失败/非法响应静默降级为本地静态副行。
+  // 无定时器、无订阅、无 metadata 写入：快照或 live 均不触发再次拉取。
+  const [liveState, setLiveState] = useState<{ agentId: string; facts: RequirementLiveFacts } | null>(null);
   const [busy, setBusy] = useState<null | "clear" | "status">(null);
   const [error, setError] = useState<{ kind: "clear" | "status"; message: string } | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -58,6 +62,25 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const summary = view?.summary;
   const clearableCount = clearableRequirementCount(view);
   const hasRows = Boolean(view && view.items.length > 0);
+  const liveFacts = liveState?.agentId === agentId ? liveState.facts : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    setLiveState(current => current?.agentId === agentId ? current : null);
+    void Promise.resolve()
+      .then(() => callLive({ agentId }))
+      .then(raw => {
+        if (cancelled) return;
+        const parsed = requirementLiveFactsSchema.safeParse(raw);
+        setLiveState(parsed.success ? { agentId, facts: parsed.data } : null);
+      })
+      .catch(() => {
+        // 实时事实是增强项：RPC 失败时保留本地静态副行，不弹错、不关闭面板、不重试轮询。
+        if (!cancelled) setLiveState(null);
+      });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentId]);
 
   /**
    * R82（派单 226）同类横扫：宿主 0.22.4 模块 3680 的弹层由每个注册帧持有，需求胶囊返回 null 只让按钮消失、
@@ -168,6 +191,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
               onToggle={toggleRow}
               busy={busy !== null}
               onSetStatus={(itemId, status) => void markItem(itemId, status)}
+              live={liveFacts}
             />
           : <Text style={{ fontSize: sm, color: c.foregroundMuted, paddingHorizontal: 12, paddingVertical: 12 }}>{!view ? "正在读取需求…" : "暂无需求"}</Text>}
       </ScrollView>

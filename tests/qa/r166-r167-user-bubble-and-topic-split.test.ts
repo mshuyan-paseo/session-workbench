@@ -148,11 +148,12 @@ async function commitTurn(
   return staged;
 }
 
-async function commitWithExplicitMessageId(h: QaHarness, turnId: string, userText: string, aiText: string, messageId: string, withMark = false): Promise<void> {
+async function commitWithExplicitMessageId(h: QaHarness, turnId: string, userText: string, aiText: string, messageId: string, markInput: Record<string, unknown> | null = null): Promise<void> {
   h.startTurn("a1", turnId);
-  if (withMark) {
-    // R162：纯卡片回执默认不入栏；验证「已收录问答回执仍归原话题」时需显式 mark_qa_topic 才构成可入栏回合。
-    const marked = await h.requestMark("a1", {});
+  if (markInput !== null) {
+    // R162×R174：纯卡片回执与专注页追问默认都不入栏；验证「已收录回合仍按确定性 messageId 归原话题」时
+    // 必须由 AI 显式 mark_qa_topic（回执用空提示 {}，追问用 topicId=qa-1）才构成可准入回合。
+    const marked = await h.requestMark("a1", markInput);
     assert.equal(marked.ok, true, JSON.stringify(marked));
   }
   h.endTurn("a1");
@@ -160,7 +161,7 @@ async function commitWithExplicitMessageId(h: QaHarness, turnId: string, userTex
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0);
   let seq = base;
   const entries = [userEntry(turnId, ++seq, userText, { messageId, clientMessageId: messageId })];
-  if (withMark) entries.push(markToolEntry(turnId, ++seq, {}, { callId: `call-mark-${turnId}` }));
+  if (markInput !== null) entries.push(markToolEntry(turnId, ++seq, markInput, { callId: `call-mark-${turnId}` }));
   entries.push(assistantEntry(turnId, ++seq, aiText));
   h.paseo.setTimeline("a1", [...prev, ...entries]);
   await h.turnAfter("a1", turnId);
@@ -336,7 +337,7 @@ test("R167 确定性归并: 多条无关主题并存时专注页追问(1a)/卡�
     }
     assert.ok(receiptSend, "submit_choice 必须发出确定性卡片回执");
     now += 1000;
-    await commitWithExplicitMessageId(h, "t-cpu-receipt", receiptSend.text, "已记录：统一按**会话进程实际占用**口径。", "session-workbench:choices:a1:c-1", true);
+    await commitWithExplicitMessageId(h, "t-cpu-receipt", receiptSend.text, "已记录：统一按**会话进程实际占用**口径。", "session-workbench:choices:a1:c-1", {});
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-cpu", "t-cpu-receipt"], "卡片回执 100% 归入 c-1 所属 qa-1");
     assert.equal(qa.topics["qa-1"]!.turnCount, 2);
@@ -350,13 +351,14 @@ test("R167 确定性归并: 多条无关主题并存时专注页追问(1a)/卡�
     assert.equal(actionBlock.note, "以后都按这个口径");
     assert.equal(JSON.stringify(gotReceipt.rounds[1]).includes("<session-workbench-choices submitted>"), false, "机器围栏不进原文");
 
-    // 路径 1a：专注页追问带确定性 messageId session-workbench:qa:follow:qa-1:... → 100% 归入 qa-1。
+    // 路径 1a：R174 后纯执行追问不再自动准入；带确定性 messageId session-workbench:qa:follow:qa-1:... 且 AI 显式
+    // mark_qa_topic(topicId=qa-1) 的专注页追问回合 → 100% 归入 qa-1。
     now += 1000;
     const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "CPU 内存追问：能再详细说明吗？", clientRequestId: "r167-deterministic-follow" });
     assert.equal(follow.ok, true, JSON.stringify(follow));
     assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
     now += 1000;
-    await commitWithExplicitMessageId(h, "t-cpu-follow", "CPU 内存追问：能再详细说明吗？", "可以，按会话进程明细逐项核对即可。", follow.messageId);
+    await commitWithExplicitMessageId(h, "t-cpu-follow", "CPU 内存追问：能再详细说明吗？", "可以，按会话进程明细逐项核对即可。", follow.messageId, { topicId: "qa-1" });
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-cpu", "t-cpu-receipt", "t-cpu-follow"], "专注页追问 100% 追加 qa-1");
     assert.equal(qa.topics["qa-1"]!.turnCount, 3);

@@ -7,23 +7,22 @@ import { renderArchivedTopic } from "../../server/qa/render.ts";
 
 const T0 = 2_600_000_000_000;
 
-async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string, extra: Record<string, unknown> = {}) {
+async function simpleTurn(
+  h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string,
+  extra: Record<string, unknown> = {}, markInput: Record<string, unknown> = {},
+) {
   h.startTurn("a1", turnId);
-  // R162×R167：主聊真实问答仍必须显式 mark_qa_topic 才入栏；空提示标记不再盲合并，后续同主题轮由专注页追问确定性路由显式续题。
-  const focusFollowup = typeof extra.messageId === "string" && extra.messageId.startsWith("session-workbench:qa:follow:");
-  if (!focusFollowup) {
-    const marked = await h.requestMark("a1", {});
-    assert.equal(marked.ok, true, JSON.stringify(marked));
-  }
+  // R162×R167×R174：主聊真实问答与后续专注页追问都必须由 AI 显式 mark_qa_topic 才入栏；
+  // 空提示标记不再盲合并，后续同主题追问回合传 topicId=qa-1，同时用户消息保留确定性 follow messageId 路由。
+  const marked = await h.requestMark("a1", markInput);
+  assert.equal(marked.ok, true, JSON.stringify(marked));
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", focusFollowup
-    ? [...prev, userEntry(turnId, base, userText, extra), assistantEntry(turnId, base + 1, assistantText)]
-    : [
-      ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
-      assistantEntry(turnId, base + 2, assistantText),
-    ]);
+  h.paseo.setTimeline("a1", [
+    ...prev, userEntry(turnId, base, userText, extra), markToolEntry(turnId, base + 1, markInput, { callId: `call-mark-${turnId}` }),
+    assistantEntry(turnId, base + 2, assistantText),
+  ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -43,12 +42,13 @@ test("R145-r4 D1 探针1：真实 Date.now + 5ms 异步 refresh 延迟连跑 11 
       if (i === 1) {
         await simpleTurn(h, "t-1", "最早的问题必须永远保留", "真实时钟连续回答 1");
       } else {
-        // R167：主聊无显式锚点不再盲合并；同主题连续追问经专注页追问确定性 messageId 显式续 qa-1。
+        // R167×R174：主聊无显式锚点不再盲合并；同主题连续追问经 AI 显式 mark_qa_topic(topicId=qa-1) 准入，
+        // 同时保留专注页追问的确定性 messageId 路由续 qa-1。
         const text = `真实时钟连续追问 ${i}`;
         const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text, clientRequestId: `r4-d1-probe1-${i}` });
         assert.equal(follow.ok, true, JSON.stringify(follow));
         assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
-        await simpleTurn(h, `t-${i}`, text, `真实时钟连续回答 ${i}`, { messageId: follow.messageId, clientMessageId: follow.messageId });
+        await simpleTurn(h, `t-${i}`, text, `真实时钟连续回答 ${i}`, { messageId: follow.messageId, clientMessageId: follow.messageId }, { topicId: "qa-1" });
       }
       if (i === 2 || i === 11) {
         const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
@@ -91,14 +91,15 @@ test("R145-r4 D1 探针2：createdAt=T0 已有主题注入无 committed 标记�
       user: [{ text: "幽灵失败问题不得泄漏" }], assistant: [{ text: "幽灵失败回答不得泄漏" }], hasRealUser: true,
     }, T0 + 1500);
     now = T0 + 1000;
-    // R167：同主题后续轮经专注页追问确定性 messageId 显式路由到 qa-1，验证归档代际与幽灵隔离。
+    // R167×R174：同主题后续轮为专注页追问，由 AI 显式 mark_qa_topic(topicId=qa-1) 准入并经确定性 messageId 路由到 qa-1，
+    // 验证归档代际与幽灵隔离。
     const follow2 = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "第二轮合法问题", clientRequestId: "r4-d1-probe2-t2" });
     assert.equal(follow2.ok, true, JSON.stringify(follow2));
-    await simpleTurn(h, "t-2", "第二轮合法问题", "第二轮合法回答", { messageId: follow2.messageId, clientMessageId: follow2.messageId });
+    await simpleTurn(h, "t-2", "第二轮合法问题", "第二轮合法回答", { messageId: follow2.messageId, clientMessageId: follow2.messageId }, { topicId: "qa-1" });
     now = T0 + 2000;
     const follow3 = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "第三轮合法问题", clientRequestId: "r4-d1-probe2-t3" });
     assert.equal(follow3.ok, true, JSON.stringify(follow3));
-    await simpleTurn(h, "t-3", "第三轮合法问题", "第三轮合法回答", { messageId: follow3.messageId, clientMessageId: follow3.messageId });
+    await simpleTurn(h, "t-3", "第三轮合法问题", "第三轮合法回答", { messageId: follow3.messageId, clientMessageId: follow3.messageId }, { topicId: "qa-1" });
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
     assert.equal(got.ok, true);
     assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-1", "t-2", "t-3"], "严格白名单只返回当前代际显式提交轮次，晚时间戳幽灵也不得泄漏");

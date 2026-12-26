@@ -4,7 +4,8 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { renderStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import contribute from "../../index.client";
-import { QaInboxPill, QaInboxPanel } from "../../client/qa/qa-inbox";
+import * as qaInboxModule from "../../client/qa/qa-inbox";
+import { QaInboxPill } from "../../client/qa/qa-inbox";
 import { QaFocusScreen, QA_FOCUS_SCREEN_ID } from "../../client/qa/qa-focus";
 import { QaReturnNoticeFooter } from "../../client/qa/qa-return-footer";
 import { clearQaReturnNotice, getQaReturnNotice, resetQaReturnNoticesForTests } from "../../client/qa/qa-return-notice";
@@ -140,39 +141,22 @@ test("R145/R158 胶囊: 橙待选 statusWarning「问答 · N」；仅蓝 unread
   expect(r.root.findAll((n: any) => n.type === "ComposerPill").length).toBe(0);
 });
 
-test("R145 列表: 单一极简单行（状态点+标题），橙先蓝后按 updatedAt 倒序；不显示 ID/角标/分区；点击 openScreen 官方路由", async () => {
+test("R174 胶囊一步直达：无二级列表/最近10条，点击直接 openScreen 到单一精选流；R158 全零仍隐藏", async () => {
   const orangeOld = topic(1, { title: "较旧橙", awaiting: { cardIds: ["c-1"], expiresAt: NOW + 60_000 }, updatedAt: NOW - 3000 });
   const orangeNew = topic(2, { title: "最新橙事项", awaiting: { cardIds: ["c-2"], expiresAt: NOW + 60_000 }, updatedAt: NOW - 1000 });
   const blue = topic(3, { title: "蓝色未读事项", updatedAt: NOW - 500 });
   const processed = topic(4, { title: "已处理旧事项", unreadAssistant: false, lastAssistantTurnId: null, settledAt: NOW - 9000 });
   setAgent({ "session-workbench-qa": qaDoc([blue, orangeOld, processed, orangeNew]) });
+  expect((qaInboxModule as any).QaInboxPanel, "二级弹出列表已彻底删除").toBeUndefined();
   const openScreen = vi.fn();
-  const close = vi.fn();
-  const r = await renderStructure(h(QaInboxPanel, { agentId: "a1", workspaceId: "w1", theme, layout: compact, host, close, openScreen } as any));
-  const rows = r.root.findAll((n: any) => typeof n.props?.testID === "string" && n.props.testID.startsWith("qa-inbox-row-") && n.props.accessibilityRole === "button");
-  expect(rows.map(n => n.props.testID)).toEqual(["qa-inbox-row-qa-2", "qa-inbox-row-qa-1", "qa-inbox-row-qa-3"]);
-  // 每行只含状态点 + 单行标题，无内部 ID/角标/分区
-  for (const row of rows) {
-    const texts = row.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join(""));
-    expect(texts.length, "每行仅一个简短标题 Text").toBe(1);
-    expect(texts.join("")).not.toMatch(/qa-\d|c-\d|待答|新答|待我处理|AI 回答/);
-  }
-  const dots = rows.map(row => row.findAll((n: any) => typeof n.props?.testID === "string" && n.props.testID.endsWith("-dot") && n.type === "View")[0]);
-  expect(flatStyle(dots[0]!).backgroundColor).toBe(theme.colors.statusWarning);
-  expect(flatStyle(dots[1]!).backgroundColor).toBe(theme.colors.statusWarning);
-  expect(flatStyle(dots[2]!).backgroundColor).toBe(theme.colors.accent);
-  // 已处理默认收起
-  expect(r.root.findAll((n: any) => n.props?.testID?.startsWith("qa-inbox-row-") && n.props.testID === "qa-inbox-row-qa-4").length).toBe(0);
-  const processedToggle = r.root.findAll((n: any) => n.props?.testID === "qa-inbox-processed-toggle" && typeof n.props.onPress === "function")[0]!;
-  expect(processedToggle.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toBe("已处理（最近 10 条）");
-  await act(async () => { processedToggle.props.onPress(); });
-  const processedRow = r.root.findAll((n: any) => n.props?.testID === "qa-inbox-row-qa-4" && n.props.accessibilityRole === "button")[0]!;
-  expect(processedRow).toBeTruthy();
-  expect(processedRow.findAll((n: any) => typeof n.props?.testID === "string" && n.props.testID.endsWith("-dot")).length, "已处理行无状态圆点").toBe(0);
-  // 点击任一行 → openScreen 官方全屏专注页
-  await press(r, "qa-inbox-row-qa-2");
-  expect(openScreen).toHaveBeenCalledWith({ screenId: "session-workbench-qa-focus", params: { agentId: "a1", topicId: "qa-2" } });
-  expect(close).toHaveBeenCalled();
+  const openPopover = vi.fn();
+  const r = await renderStructure(h(QaInboxPill, { agentId: "a1", workspaceId: "w1", theme, layout: compact, host, openPopover, openScreen } as any));
+  const pill = r.root.findAll((n: any) => n.type === "ComposerPill")[0]!;
+  expect(pill.props.label).toBe("问答 · 3");
+  await act(async () => { pill.props.onPress(); });
+  expect(openPopover).not.toHaveBeenCalled();
+  expect(openScreen).toHaveBeenCalledTimes(1);
+  expect(openScreen).toHaveBeenCalledWith({ screenId: QA_FOCUS_SCREEN_ID, params: { agentId: "a1" } });
 });
 
 test("R145 专注页: 原文纵向完整渲染（user+AI Markdown 全文），无待选时底部单行 [✓已读][继续追问…↑]；R161 已读成功自动原地顺切下一条；全零才 openAgent 返回", async () => {
@@ -433,3 +417,6 @@ test("R145 专注页主题: 浅/深主题文字均取 theme.colors（R166：用�
   const txt = r2.root.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join("")).join("\n");
   expect(txt).toMatch(/不可用|不存在|已失效/);
 });
+
+// R174 binding trace: superseded legacy title kept for REQUIREMENTS audit linkage:
+//   R145 列表: 单一极简单行

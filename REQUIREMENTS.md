@@ -2895,6 +2895,36 @@
   - `tests/choices-r161-qa-browser.mjs` :: `R170 问答专注页消息级批注+Web划词批注共用单一注册表/唯一EditorModal；批注 · N 可编辑；仅批注与正文+批注随 follow_up 发送后清空且主会话无残留`
   - `tests/choices-r161-qa-browser.mjs` :: `R169 待确认时底栏仍常驻常规追问输入+发送；暂不处理/主提交/卡片错误全部内联到 ScrollView 首卡下方；待确认态可真实追问发送且不提交卡片`
 
+### REQ-79：R174 `session-workbench v0.8.6` 5 公理极简架构与五项体验改造（需求面板单一真相与六级实况行、问答一步直达单一精选流、未读游标与直达、多行输入单滚动权威、大图缩放灯箱；隔离仓 `artifacts/work-242-sw-v086/repo`，基线 `v0.8.5 = 902d630c5e84dfba38c6095be4ed994d13ab22ea`，开发期版本保持 `0.8.5`）
+
+- 状态：`active`
+- 来源：主控正式启动 R174（`session-workbench v0.8.6`）；严格按用户批注收敛，多一条不做、少一条不行。
+- 原始需求：在独立隔离分支 `feat/r174-sw-v086-minimal-arch` 完成 5 个模块；严禁触碰正式仓/scripts/线上插件，不改版本及受保护清单/锁文件/插件清单/脱敏母版向量，不新增外部依赖，不提交 artifacts；官方调度器 `--label sw-v086-dev --max-wait 600` 全套七项门禁后单笔普通提交推送。
+- 验收场景与真实宿主契约：
+  1. **模块1 需求面板单一真相与极简 6 级实况行**：`partitionRequirements` 过滤 `isMergedRequirement`，底部分割线下不再画被合并子项；恒等式 底部可见关闭条数 === 清理按钮数字 === done + 非合并 cancelled；清理行仍固定列表最上方滚动区外，无总览分组。主需求展开仅当存在指向它的已并入项时展示克制一行 `已合并：R172、R173、…`；无确认卡按钮。`clearClosed` 清理已关闭主需求时级联删除其附属 mergedInto 记录，未关闭主需求的附属保留供追溯。`shared/requirements.ts::deriveRequirementLiveSubline` 单源严格互斥六级：①开放 blockedBy 灰 Clock `等 R141`/`等 R141 等 N 项`（即使 in_progress 不亮蓝）；②实时 running assignee 蓝 CircleDot `执行中 · <主机标签>`/多机 `执行中 · N 机`/无标签 `执行中`；③waiting 或绑定有效确认卡橙 HelpCircle `等你确认`；④wakeExempt 灰图标 umbrella `总括追踪`/window_wait `等外部窗口`；⑤in_progress 无 running 中性灰蓝 PauseCircle 主控运行 `主控推进中`/空闲 `已开工 · 暂未派单`；⑥pending 灰 Circle `暂缓 · <简因>`/`待排期`。折叠态第1行保持状态图标+标题无大小批次彩标，第2行仅活跃需求唯一实况。`RequirementPanel` 先 seed/本地缓存 0ms 静态事实渲染，组件仅发 1 次轻量只读 `requirement-checklist.live` RPC（严格输入输出 schema），无轮询/定时器/额外 metadata 写；服务端复用跨主机子会话观测实时查 running assignee 与主机标签，远端离线优雅降级不抛错，并附主控是否运行及有效待确认卡事实；RPC 后平滑刷新无布局跳动。
+  2. **模块2 一步直达单一无噪音精选流（R174+R175）**：`QaInboxPill` 点击直接 `openScreen({screenId:"session-workbench-qa-focus",params:{agentId}})`，不调用 openPopover；`QaInboxPanel` 二级弹层与「已处理（最近 10 条）」从源码/导出彻底删除；不新增 Command Center 历史入口；R158 待确认和未读全零胶囊自动隐藏。`server/qa/v3.ts` 删除专注页追问自动入栏：仅 completed `request_user_choices` 成功卡或显式 `mark_qa_topic` 入栏；专注页发出的后续纯执行回复不再入栏/不再点亮胶囊。`shared/qa-stream.ts::projectQaCuratedStream` 将旧多话题 QaDoc 按 entrySeq（缺省回退 seq）时间正序无损投影，不修改不丢失历史；`agent.metadata[QA_TOPICS_METADATA_KEY].review{pendingCount,unreadCount,earliestExpiresAt,...}` 权威汇总结构保持。专注页仅 pendingCards≥1 时顶部显示极简 `待处理 N 项 · 下一项 ↓` 定位条，点击及提交当前卡后仍有下一张时平滑定位下一张。
+  3. **模块3 R172 直达未读起始位置**：新入栏条目服务端 `entrySeq` 严格递增正整数，`readUpToSeq` CRDT 取大语义多端只增不减；不在进入页面时盲目全标已读，只滚动到底/操作卡片/底栏回复/点击已读推进。首开有 pending 或未读时定位首条待处理卡与首条未读中更早者，上方渲染 `— 以下为新消息 —`；全读打开定位最新底部；`onScrollBeginDrag`/wheel/touch 即永久让出自动定位权。
+  4. **模块4 R173 长文多行输入**：`shared/qa-stream.ts::deriveMultilineInputScroll` 单源判定 ≤12 视觉行（含显式换行及自动折行）内部 scrollEnabled=false、无 maxHeight 自然撑高由外层 ScrollView 滚到底；>12 行才启用有界内部滚动（约240px 上限）。ChoiceCardSurface 备注与回答多行输入应用该策略；固定底栏追问输入保持独立有界滚动，输入/追加换行自动 scrollToEnd 贴底并继续兼容 v0.8.5 键盘避让。
+  5. **模块5 R177 大图预览缩放**：新增零依赖 `client/qa/qa-image-lightbox.tsx::QaImageLightbox`；移动紧凑原生 `ScrollView minimumZoomScale=1 maximumZoomScale=4` 捏合、双击 1x↔2.5x、放大拖拽平移、≥44px关闭按钮；Web/桌面滚轮缩放、−/百分比复位/+、放大鼠标拖拽、Esc关闭，缩放恒钳制1..4。组件自身 pinQaImageUri 挂载、关闭/卸载立即 unpin 且幂等，切图释放旧钉新零泄漏；qa-focus 不再重复 pin/unpin。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/r174-live-subline.test.ts` :: `1 阻塞最高：即使同时运行中/等待确认/豁免/主控在跑，也只显示 Clock 灰「等 R141」；多个开放阻塞折叠为「等 Rx 等 N 项」；已关闭依赖不算`
+  - `tests/requirements/r174-live-subline.test.ts` :: `2 运行中 assignee 次优先：单机 hostLabel / 多机 N 机 / 无标签 执行中，并压过 waiting、豁免与主控在跑`
+  - `tests/requirements/r174-live-subline.test.ts` :: `partitionRequirements 过滤 merged：底部可见已关闭数 == 清理按钮数 == done + 非 merged cancelled；merged 只汇总到主条目`
+  - `tests/requirements/r174-live-subline.test.ts` :: `clearClosed：关闭主条目被清理时同一事务删除挂在其名下的 merged；开放主条目的 attachments、以及原拒绝项自动解阻语义保留`
+  - `tests/requirements/r174-live-subline.test.ts` :: `live RPC：真实运行态只认探针观测到的 running/initializing，本机/远端带 hostLabel，离线远端降级不抛错，有效待确认卡与主控 running 同快照只读`
+  - `tests/ui-structure/r145-qa-v3.structure.test.tsx` :: `R174 胶囊一步直达：无二级列表/最近10条，点击直接 openScreen 到单一精选流；R158 全零仍隐藏`
+  - `tests/qa/r174-qa-stream.test.ts` :: `R174 单流兼容：旧多主题 QaDoc 按 entrySeq（缺省 seq）时间正序无损投影；新入栏 entrySeq 严格单调，历史不丢`
+  - `tests/qa/r174-qa-stream.test.ts` :: `R172 已读游标 CRDT max：多端并发较小/较旧候选绝不回退；新 QaDoc 缺省为0且保持 review 汇总权威形状`
+  - `tests/qa/r174-qa-stream.test.ts` :: `R172 首次定位目标：待处理卡与未读中更早者优先；全读返回 null 由页面落到底部；游标推进后分隔线消失`
+  - `tests/qa/r174-qa-stream.test.ts` :: `R173 多行输入滚动策略：≤12行关闭内部滚动自然撑高，>12行才启用有界内部滚动`
+  - `tests/ui-structure/r177-qa-image-lightbox.structure.test.tsx` :: `R174 移动紧凑原生：ScrollView 捏合 1x–4x，双击 1x ↔ 2.5x，仅放大后拖拽改变平移 transform`
+  - `tests/ui-structure/r177-qa-image-lightbox.structure.test.tsx` :: `R174 Web/桌面：初始 100%，−/百分比重置/＋ 步进并钳制 1..4，滚轮缩放钳制，放大后鼠标拖拽平移，重置归零`
+  - `tests/ui-structure/r177-qa-image-lightbox.structure.test.tsx` :: `R174 pinQaImageUri 生命周期：挂载钉住，关闭/卸载立即释放且不重复，切换 uri 释放旧图并钉新图`
+  - `tests/choices-r161-qa-browser.mjs` :: `R170 问答专注页消息级批注+Web划词批注共用单一注册表/唯一EditorModal；批注 · N 可编辑；仅批注与正文+批注随 follow_up 发送后清空且主会话无残留`
+  - `tests/r174-curated-question-browser.mjs` :: `R174 one-step pill → focus directly; no popup/processed list; pending locator + new divider + bounded bottom composer + Esc return`
+- 说明：开发期版本保持 `0.8.5`；最终红绿实测、门禁计数与提交 SHA 见仓外 `artifacts/work-242-sw-v086/report-242-SW-v086-r1.md`。
+
 ## 非目标与显式取舍
 
 - R48 v0.3.2 独立发版时不做自由文本输入且不向子会话/background/非交互会话开放、不含 R50 目标等待；R50 已随 v0.5.0 以 text 纯文字问答、子会话程序级双层硬拦截与目标模式 `waiting_user` 防空转补齐，R196（REQ-32，待随 v0.5.1 发版）进一步补齐客户端目标胶囊待确认投影与单选无障碍 selected；只读会话无 workspace.write 权限时模型退回文字编号列表。

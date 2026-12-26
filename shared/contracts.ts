@@ -218,3 +218,56 @@ export const requirementRpc = defineRpc({
   input: requirementControlInputSchema,
   output: requirementViewSchema,
 });
+
+/**
+ * R174：需求面板实时副行事实（只读、零写入、一次性拉取，不订阅也不轮询）。
+ *
+ * 与 requirementRpc 分开是因为它的输出不是需求视图，而是「此刻真实观测到的运行态」：
+ * - controllerRunning：主控代理当前是否真的在跑（running/initializing 或有待执行下一轮）；
+ *   宿主快照缺失/状态不可判定时为 null，客户端按未知降级；
+ * - activeChoiceCardIds：同一份 metadata 快照里仍处于 awaiting 的有效待确认卡编号；
+ * - runningAssignees：仅包含当前未关闭且未并入的需求条目，按需求编号列出「真实处于
+ *   running/initializing 的已登记 assignees」，带其所在主机 id 与展示名；
+ * - coverage：观测覆盖度。远端离线/失败/超时不会让整个 RPC 失败，只在 unobservedHosts
+ *   记录缺口并把 complete 置 false，客户端仍可使用已证实的本机/在线主机事实。
+ */
+export const requirementLiveInputSchema = z.object({
+  agentId: z.string().min(1).max(256),
+}).strict();
+export type RequirementLiveInput = z.output<typeof requirementLiveInputSchema>;
+
+export const requirementLiveRunningAssigneeSchema = z.object({
+  agentId: z.string().min(1).max(256),
+  hostId: z.string().min(1).max(256),
+  hostLabel: z.string().max(256).nullable(),
+}).strict();
+export type RequirementLiveRunningAssignee = z.output<typeof requirementLiveRunningAssigneeSchema>;
+
+export const requirementLiveUnobservedHostSchema = z.object({
+  hostId: z.string().min(1).max(256),
+  hostLabel: z.string().max(256).nullable(),
+  status: z.enum(["offline", "failed", "unknown"]),
+}).strict();
+export type RequirementLiveUnobservedHost = z.output<typeof requirementLiveUnobservedHostSchema>;
+
+export const requirementLiveCoverageSchema = z.object({
+  complete: z.boolean(),
+  timedOut: z.boolean(),
+  unobservedHosts: z.array(requirementLiveUnobservedHostSchema),
+}).strict();
+export type RequirementLiveCoverage = z.output<typeof requirementLiveCoverageSchema>;
+
+export const requirementLiveFactsSchema = z.object({
+  observedAt: z.number().int().nonnegative(),
+  controllerRunning: z.boolean().nullable(),
+  activeChoiceCardIds: z.array(z.string().min(1).max(64)),
+  runningAssignees: z.record(z.string(), z.array(requirementLiveRunningAssigneeSchema)),
+  coverage: requirementLiveCoverageSchema,
+}).strict();
+export type RequirementLiveFacts = z.output<typeof requirementLiveFactsSchema>;
+
+export const requirementLiveRpc = defineRpc({
+  name: "requirement-checklist.live",
+  input: requirementLiveInputSchema,
+  output: requirementLiveFactsSchema,
+});

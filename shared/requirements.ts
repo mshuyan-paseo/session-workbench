@@ -1,4 +1,14 @@
-import type { RequirementBlockedBy, RequirementBriefItem, RequirementItem, RequirementSize, RequirementSummary, RequirementView } from "./contracts.ts";
+import type {
+  RequirementBlockedBy,
+  RequirementBriefItem,
+  RequirementItem,
+  RequirementLiveFacts,
+  RequirementLiveRunningAssignee,
+  RequirementSize,
+  RequirementSummary,
+  RequirementView,
+} from "./contracts.ts";
+import { parseDeferReason } from "./requirement-wake.ts";
 
 /**
  * 需求清单的纯统计、排序、提醒与视图构造（零 Node/RN 副作用，服务端与客户端共用）。
@@ -144,7 +154,10 @@ export function nextRequirement(items: readonly RequirementItem[]): RequirementN
   return advanceable ? pick(advanceable) : null;
 }
 
-/** 可清理的已结束需求条数（done + cancelled）；视图不可见时为 0。 */
+/**
+ * 可清理的已结束需求条数（done + cancelled，均为未并入条目）；
+ * 与 partitionRequirements(...).closed.length、摘要 done + cancelled 恒等；视图不可见时为 0。
+ */
 export function clearableRequirementCount(view: RequirementView | null | undefined): number {
   if (!view?.visible) return 0;
   return view.summary.done + view.summary.cancelled;
@@ -152,14 +165,159 @@ export function clearableRequirementCount(view: RequirementView | null | undefin
 
 /**
  * 只读分组：未完成置顶、已结束沉底，组内顺序完全取自 sortRequirements（唯一实现）。
+ * R174：已并入项（isMergedRequirement）不再作为独立行出现在扁平列表，也不参与分隔线计数；
+ * 它们只在主条目的展开详情里以「已合并：R172、R173」汇总展示。
  */
 export function partitionRequirements(items: readonly RequirementItem[]): { open: RequirementItem[]; closed: RequirementItem[] } {
   const open: RequirementItem[] = [], closed: RequirementItem[] = [];
   for (const item of sortRequirements(items)) {
+    if (isMergedRequirement(item)) continue;
     if (isOpenRequirement(item)) open.push(item);
     else closed.push(item);
   }
   return { open, closed };
+}
+
+/**
+ * R174：某主条目名下仍登记为已并入的子项编号（mergedInto.trim() === mainId），按 R 编号数值升序。
+ * 仅用于展开主行时的「已合并：…」汇总；扁平列表不再绘制这些子项。
+ */
+export function mergedRequirementIdsOf(items: readonly RequirementItem[], mainId: string): string[] {
+  const ids = items.filter(item => isMergedRequirement(item) && item.mergedInto!.trim() === mainId).map(item => item.id);
+  return ids.sort(compareRequirementIds);
+}
+
+// ---------------------------------------------------------------------------
+// R174：折叠态实时副行（六层互斥优先级，唯一纯函数实现）
+// ---------------------------------------------------------------------------
+
+/** 副行图标名（与宿主 Lucide Icon 同名）。 */
+export type RequirementLiveSublineIcon = "Clock" | "CircleDot" | "HelpCircle" | "Umbrella" | "Hourglass" | "PauseCircle" | "Circle";
+/** 语义色调：muted=灰；accent=蓝；warning=橙；neutral=中性灰蓝。由组件映射到官方主题色。 */
+export type RequirementLiveSublineTone = "muted" | "accent" | "warning" | "neutral";
+export type RequirementLiveSublineKind =
+  | "blocked"
+  | "running"
+  | "confirm"
+  | "exempt_umbrella"
+  | "exempt_window"
+  | "controller_running"
+  | "awaiting_dispatch"
+  | "deferred"
+  | "queued";
+
+/** deriveRequirementLiveSubline 的返回值；已关闭/已并入条目返回 null（不产生第二行）。 */
+export interface RequirementLiveSubline {
+  kind: RequirementLiveSublineKind;
+  icon: RequirementLiveSublineIcon;
+  tone: RequirementLiveSublineTone;
+  /** 面向用户的短文案（严格单行，已折叠空白）。 */
+  text: string;
+}
+
+/**
+ * deriveRequirementLiveSubline 的稳定入参：
+ * - item：当前条目；只有未关闭且未并入的条目才会产生副行。
+ * - byId / items：用于解析生效中的 blockedBy（指向仍开放需求的依赖）。byId 优先；两者都缺省视为无依赖。
+ * - live：requirementLiveRpc 返回的事实；缺省/null 时使用本地静态降级（无运行中 assignee、
+ *   主控状态未知按未运行处理、无有效待确认卡信息）。
+ * - controllerRunning：显式覆盖主控运行状态（优先于 live.controllerRunning；null/undefined 时回退 live）。
+ * - now：保留给调用方做确定性时钟注入；本函数不读系统时钟、不产生副作用。
+ */
+export interface RequirementLiveSublineInput {
+  item: RequirementItem;
+  byId?: ReadonlyMap<string, RequirementItem>;
+  items?: readonly RequirementItem[];
+  live?: RequirementLiveFacts | null;
+  controllerRunning?: boolean | null;
+  now?: number;
+}
+
+/** 暂缓短因最大字符数（含省略号）。 */
+export const REQUIREMENT_LIVE_DEFER_REASON_MAX_CHARS = 20;
+
+function oneLineLive(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** 把「暂不开工：」后的原因压成简短单行：UUID 取前 8 位，压缩空白并按预算截断。 */
+export function compactRequirementDeferReason(reason: string): string {
+  const compact = oneLineLive(reason.replace(
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
+    match => match.slice(0, 8),
+  )).replace(/^[\s：:，,；;。.\-]+|[\s，,；;。.]+$/g, "");
+  if (!compact) return "原因未注明";
+  return compact.length > REQUIREMENT_LIVE_DEFER_REASON_MAX_CHARS
+    ? `${compact.slice(0, REQUIREMENT_LIVE_DEFER_REASON_MAX_CHARS - 1)}…`
+    : compact;
+}
+
+/**
+ * 折叠态副行唯一派生函数（R174，六层互斥，严格按优先级取第一条）：
+ *   1. 有生效中的开放 blockedBy → Clock 灰：一项 `等 R141`；多项 `等 R141 等 N 项`；
+ *   2. 当前条目任一已登记 assignee 被实时观测为 running/initializing →
+ *      CircleDot 蓝：`执行中 · <hostLabel>`（单机有标签）/ `执行中 · N 机`（多主机）/ `执行中`（无标签）；
+ *   3. status=waiting，或条目绑定的 waitingCardId 在有效待确认卡集合中 → HelpCircle 橙：`等你确认`；
+ *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等外部窗口`；
+ *   5. status=in_progress → PauseCircle 灰蓝：主控运行中 `主控推进中`，否则 `已开工 · 暂未派单`；
+ *   6. status=pending → Circle 灰：latestNote 含可解析「暂不开工：」原因 → `暂缓 · <简因>`，否则 `待排期`。
+ * 已关闭（done/cancelled/已并入）返回 null。不修改入参、不读时钟、无 I/O。
+ */
+export function deriveRequirementLiveSubline(input: RequirementLiveSublineInput): RequirementLiveSubline | null {
+  const { item, live } = input;
+  if (!isOpenRequirement(item)) return null;
+  const byId = input.byId ?? new Map((input.items ?? []).map(entry => [entry.id, entry]));
+  // 1. 开放阻塞最高优先：即使有运行中 assignee / 豁免 / 进行中也先报等待。
+  const blockers = effectiveBlockedBy(item, byId);
+  if (blockers.length > 0) {
+    const ids = blockers.map(entry => entry.id);
+    const text = ids.length === 1 ? `等 ${ids[0]}` : `等 ${ids[0]} 等 ${ids.length} 项`;
+    return { kind: "blocked", icon: "Clock", tone: "muted", text };
+  }
+  // 2. 实时运行中的已登记 assignee（只认当前 item.assignees，防止一次性 live 事实相对最新条目过期）。
+  const assignees = new Set((item.assignees ?? []).map(id => id.trim().toLowerCase()).filter(Boolean));
+  const reported = live?.runningAssignees?.[item.id] ?? [];
+  const running = reported.filter((fact: RequirementLiveRunningAssignee) =>
+    typeof fact?.agentId === "string" && typeof fact?.hostId === "string" && fact.hostId.trim().length > 0 && assignees.has(fact.agentId.trim().toLowerCase()));
+  if (running.length > 0) {
+    const hosts = new Map<string, { hostId: string; hostLabel: string | null }>();
+    for (const fact of running) {
+      const hostId = fact.hostId.trim();
+      if (!hosts.has(hostId)) hosts.set(hostId, { hostId, hostLabel: typeof fact.hostLabel === "string" && fact.hostLabel.trim() ? fact.hostLabel.trim() : null });
+    }
+    let text = "执行中";
+    if (hosts.size === 1) {
+      const label = [...hosts.values()][0]!.hostLabel;
+      if (label) text = `执行中 · ${label}`;
+    } else if (hosts.size > 1) {
+      text = `执行中 · ${hosts.size} 机`;
+    }
+    return { kind: "running", icon: "CircleDot", tone: "accent", text };
+  }
+  // 3. 等用户确认：waiting 本身，或仍有效绑定的待确认卡。
+  const activeCardIds = new Set((live?.activeChoiceCardIds ?? []).map(id => id.trim()).filter(Boolean));
+  const boundCardId = typeof item.waitingCardId === "string" ? item.waitingCardId.trim() : "";
+  if (item.status === "waiting" || (boundCardId.length > 0 && activeCardIds.has(boundCardId))) {
+    return { kind: "confirm", icon: "HelpCircle", tone: "warning", text: "等你确认" };
+  }
+  // 4. 显式免催派豁免：总括父需求 / 等外部窗口。
+  if (item.wakeExempt === "umbrella") return { kind: "exempt_umbrella", icon: "Umbrella", tone: "muted", text: "总括追踪" };
+  if (item.wakeExempt === "window_wait") return { kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等外部窗口" };
+  // 5. 已开工：主控在跑 = 主控推进中；否则尚未观测到派单。
+  if (item.status === "in_progress") {
+    const controllerRunning = typeof input.controllerRunning === "boolean"
+      ? input.controllerRunning
+      : live?.controllerRunning === true;
+    return controllerRunning
+      ? { kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" }
+      : { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
+  }
+  // 6. 待排期：可解析的暂不开工原因压成短因；否则待排期。
+  const parsed = parseDeferReason(item.latestNote);
+  if (parsed) {
+    return { kind: "deferred", icon: "Circle", tone: "muted", text: `暂缓 · ${compactRequirementDeferReason(parsed.reason)}` };
+  }
+  return { kind: "queued", icon: "Circle", tone: "muted", text: "待排期" };
 }
 
 export const EMPTY_SUMMARY: RequirementSummary = Object.freeze({

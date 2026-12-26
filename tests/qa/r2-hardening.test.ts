@@ -15,24 +15,22 @@ import { stripInjectedNoise } from "../../server/qa/extract.ts";
 import { QaArchive } from "../../server/qa/archive.ts";
 import { renderArchivedTopic } from "../../server/qa/render.ts";
 
-async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string, extra: Record<string, unknown> = {}) {
+async function simpleTurn(
+  h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string,
+  extra: Record<string, unknown> = {}, markInput: Record<string, unknown> = {},
+) {
   h.startTurn("a1", turnId);
-  // R162×R167：普通主聊仍必须显式 mark_qa_topic 才入栏；空提示标记不再按时间窗盲合并，主聊新问答独立成条。
-  // 明确延续既有话题的专注页追问回合由 R162 条件 2 直接入栏，无需也无法伪造 mark_qa_topic。
-  const focusFollowup = typeof extra.messageId === "string" && extra.messageId.startsWith("session-workbench:qa:follow:");
-  if (!focusFollowup) {
-    const marked = await h.requestMark("a1", {});
-    assert.equal(marked.ok, true, JSON.stringify(marked));
-  }
+  // R162×R167×R174：普通主聊与专注页追问都必须由 AI 显式 mark_qa_topic 才入栏（空提示不再按时间窗盲合并；
+  // 追问回合不再自动准入，需传 topicId=qa-1 等显式提示，且用户消息仍保留确定性 follow messageId 路由）。
+  const marked = await h.requestMark("a1", markInput);
+  assert.equal(marked.ok, true, JSON.stringify(marked));
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", focusFollowup
-    ? [...prev, userEntry(turnId, base, userText, extra), assistantEntry(turnId, base + 1, assistantText)]
-    : [
-      ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
-      assistantEntry(turnId, base + 2, assistantText),
-    ]);
+  h.paseo.setTimeline("a1", [
+    ...prev, userEntry(turnId, base, userText, extra), markToolEntry(turnId, base + 1, markInput, { callId: `call-mark-${turnId}` }),
+    assistantEntry(turnId, base + 2, assistantText),
+  ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -232,10 +230,11 @@ test("R145-r2 D7/S2 QaArchive 按 agentId 串行互斥：并发 appendRound 零�
     await simpleTurn(h, "t-old", "旧回合无图", "旧回答");
     now += 1000;
     const absUrl = "file:///" + join(cwd, "new.png").replace(/\\/g, "/");
-    // R167：主聊无显式锚点不再盲合并；本用例验证同主题归档缺失新回合的回源读图，经专注页追问确定性 messageId 显式续 qa-1。
+    // R167×R174：主聊无显式锚点不再盲合并；本用例验证同主题归档缺失新回合的回源读图：
+    // 专注页追问回合由 AI 显式 mark_qa_topic(topicId=qa-1) 准入，并经确定性 messageId 续 qa-1。
     const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "新回合要图", clientRequestId: "r2-d7-image-followup" });
     assert.equal(follow.ok, true, JSON.stringify(follow));
-    await simpleTurn(h, "t-new", "新回合要图", `新回合原文\n\n![新图](${absUrl})`, { messageId: follow.messageId, clientMessageId: follow.messageId });
+    await simpleTurn(h, "t-new", "新回合要图", `新回合原文\n\n![新图](${absUrl})`, { messageId: follow.messageId, clientMessageId: follow.messageId }, { topicId: "qa-1" });
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-old", "t-new"]);
     // 模拟归档写穿只留下旧回合（新回合写穿失败/丢失）

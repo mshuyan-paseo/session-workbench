@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { LEGACY_METADATA_KEY, METADATA_KEY, requirementRpc, requirementSessionSchema, type RequirementControlInput, type RequirementItem, type RequirementView } from "../../shared/contracts.ts";
+import { LEGACY_METADATA_KEY, METADATA_KEY, requirementLiveRpc, requirementRpc, requirementSessionSchema, type RequirementControlInput, type RequirementItem, type RequirementLiveFacts, type RequirementLiveInput, type RequirementView } from "../../shared/contracts.ts";
 import { formatOpenRequirementsIndex } from "../../shared/requirements.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
@@ -146,6 +146,9 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     },
     control: async (input: RequirementControlInput, context: PluginHandlerContext): Promise<RequirementView> =>
       (await ensure(context.paseo)).control(input),
+    /** R174：面板挂载时一次性读取实时副行事实（只读；无轮询、无 metadata 写入）。 */
+    live: async (input: RequirementLiveInput, context: PluginHandlerContext): Promise<RequirementLiveFacts> =>
+      (await ensure(context.paseo)).live(input.agentId, context.paseo),
     /** 目标模式联动只读面（派单 77 R24）：index.server.ts 接入 GoalEngine.getOpenRequirements。 */
     openItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
       (await ensure(paseo)).openItems(agentId),
@@ -175,6 +178,8 @@ export function createRequirementChecklistServer(server: PluginServerContext, op
   // 面板写操作（标完成/取消/清理）仍经 RPC：串行事务新鲜读后直接落 agent.metadata，
   // 宿主原生广播全端，客户端 useAgent 响应式更新；get/refresh 为权威新鲜读。
   server.handle(requirementRpc, handlers.control);
+  // R174：实时副行独立只读 RPC（输出不是需求视图，故不与 control 合并）。
+  server.handle(requirementLiveRpc, handlers.live);
   return async () => {
     for (const unhook of unhooks) unhook();
     await handlers.dispose();

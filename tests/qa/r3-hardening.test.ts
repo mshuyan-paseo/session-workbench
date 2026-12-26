@@ -16,21 +16,17 @@ async function simpleTurn(
   extra: Record<string, unknown> = {}, markInput: Record<string, unknown> = {},
 ) {
   h.startTurn("a1", turnId);
-  // R162×R167：主聊真实问答仍必须显式 mark_qa_topic 才入栏；空提示标记不再盲合并，后续同主题轮由专注页追问确定性路由显式续题。
-  const focusFollowup = typeof extra.messageId === "string" && extra.messageId.startsWith("session-workbench:qa:follow:");
-  if (!focusFollowup) {
-    const marked = await h.requestMark("a1", markInput);
-    assert.equal(marked.ok, true, JSON.stringify(marked));
-  }
+  // R162×R167×R174：主聊真实问答与后续专注页追问都必须由 AI 显式 mark_qa_topic 才入栏；
+  // 空提示标记不再盲合并，后续同主题追问回合传 topicId=qa-1，同时用户消息保留确定性 follow messageId 路由。
+  const marked = await h.requestMark("a1", markInput);
+  assert.equal(marked.ok, true, JSON.stringify(marked));
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", focusFollowup
-    ? [...prev, userEntry(turnId, base, userText, extra), assistantEntry(turnId, base + 1, assistantText)]
-    : [
-      ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, markInput, { callId: `call-mark-${turnId}` }),
-      assistantEntry(turnId, base + 2, assistantText),
-    ]);
+  h.paseo.setTimeline("a1", [
+    ...prev, userEntry(turnId, base, userText, extra), markToolEntry(turnId, base + 1, markInput, { callId: `call-mark-${turnId}` }),
+    assistantEntry(turnId, base + 2, assistantText),
+  ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -168,12 +164,13 @@ test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重
     // 3) 连续追问 11 轮（外加被补提交的写失败旧回合）：metadata 热尾只留 8，但归档/get_topic 全量保留 12 轮
     for (let i = 2; i <= 11; i += 1) {
       now += 1000;
-      // R167：主聊无显式锚点一律独立开条；本用例验证同主题全量归档，后续轮用专注页追问确定性 messageId 显式续 qa-1。
+      // R167×R174：主聊无显式锚点一律独立开条；本用例验证同主题全量归档，后续轮为带确定性 messageId 的专注页追问，
+      // 须由 AI 显式 mark_qa_topic(topicId=qa-1) 准入后续写 qa-1。
       const text = `连续追问 ${i}`;
       const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text, clientRequestId: `r3-d1-archive-${i}` });
       assert.equal(follow.ok, true, JSON.stringify(follow));
       assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
-      await simpleTurn(h, `t-${i}`, text, `连续回答 ${i}`, { messageId: follow.messageId, clientMessageId: follow.messageId });
+      await simpleTurn(h, `t-${i}`, text, `连续回答 ${i}`, { messageId: follow.messageId, clientMessageId: follow.messageId }, { topicId: "qa-1" });
     }
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     const t = qa.topics["qa-1"]!;

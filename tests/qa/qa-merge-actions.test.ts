@@ -61,31 +61,66 @@ test("SW-M1 专注页追问: follow_up 原文发送 + 确定性 messageId 路由
     assert.equal(qa.review.alertRevision, 1, "追问清橙不改 alertRevision");
     assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", now)!.actionableCount, 0);
 
-    // 新回合（用户文本带确定性 messageId 路由）完成 → 追加同 topic
+    // R174 严格准入：专注页追问的纯执行回合不再自动入栏，也不点亮未读；即使带确定性 messageId 路由亦然。
     now += 5000;
+    const metaAfterFollow = structuredClone(h.paseo.metadataOf("a1"));
     h.startTurn("a1", "t-2");
-    h.paseo.ensure("a1").activeTurn = null;
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
       ...(h.paseo.timelineEntries.get("a1") ?? []),
-      userEntry("t-2", 50, rawText, { messageId: receipt.messageId, clientMessageId: receipt.messageId }),
-      assistantEntry("t-2", 51, "第二轮完整回答原文"),
+      userEntry("t-2", 40, rawText, { messageId: receipt.messageId, clientMessageId: receipt.messageId }),
+      assistantEntry("t-2", 41, "第二轮完整执行回复原文"),
     ]);
     await h.turnAfter("a1", "t-2");
+    assert.deepEqual(h.paseo.metadataOf("a1"), metaAfterFollow, "R174：纯执行追问零 QA metadata 写入（不入栏、不推进 revision/未读）");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "纯执行追问不新建主题");
+    assert.equal(qa.nextSeq, 1);
+    const afterPure = qa.topics["qa-1"]!;
+    assert.equal(afterPure.turnCount, 1, "纯执行追问不追加已收录回合");
+    assert.deepEqual(afterPure.turnIds, ["t-1"]);
+    assert.equal(afterPure.lastAssistantTurnId, "t-1");
+    assert.equal(afterPure.unreadAssistant, false, "纯执行追问不标记未读");
+    assert.equal(qa.review.alertRevision, 1, "纯执行追问不推进 alertRevision");
+    assert.equal(qa.review.unreadCount, 0);
+    assert.equal(qa.review.pendingCount, 0);
+    const gotPure = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(gotPure.rounds.length, 1, "纯执行追问不进入可读归档轮次");
+    assert.equal(gotPure.rounds.some((r: any) => r.turnId === "t-2"), false);
+
+    // 后续专注页追问回合由 AI 显式 mark_qa_topic(topicId=qa-1) → 准入并确定性追加同一 topic 不新建
+    now += 1000;
+    const markedReceipt = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: rawText, clientRequestId: "r174-explicit-mark-follow" });
+    assert.equal(markedReceipt.ok, true, JSON.stringify(markedReceipt));
+    assert.match(markedReceipt.messageId, /^session-workbench:qa:follow:qa-1:/);
+    assert.notEqual(markedReceipt.messageId, receipt.messageId, "新的追问回合使用新的确定性 messageId");
+    assert.equal(h.paseo.calls.send.length, 2);
+    h.startTurn("a1", "t-2m");
+    // R174：追问不再自动准入；本轮 AI 显式 mark_qa_topic 绑定 topicId=qa-1，同时用户文本保留确定性 messageId 路由。
+    const followMark = await h.requestMark("a1", { topicId: "qa-1" });
+    assert.equal(followMark.ok, true, JSON.stringify(followMark));
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      ...(h.paseo.timelineEntries.get("a1") ?? []),
+      userEntry("t-2m", 50, rawText, { messageId: markedReceipt.messageId, clientMessageId: markedReceipt.messageId }),
+      markToolEntry("t-2m", 51, { topicId: "qa-1" }, { callId: "call-mark-t-2m" }),
+      assistantEntry("t-2m", 52, "第二轮完整回答原文"),
+    ]);
+    await h.turnAfter("a1", "t-2m");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "同一件事不新建主题");
     assert.equal(qa.nextSeq, 1);
     const t2 = qa.topics["qa-1"]!;
     assert.equal(t2.turnCount, 2);
-    assert.deepEqual(t2.turnIds, ["t-1", "t-2"]);
-    assert.equal(t2.lastAssistantTurnId, "t-2");
+    assert.deepEqual(t2.turnIds, ["t-1", "t-2m"]);
+    assert.equal(t2.lastAssistantTurnId, "t-2m");
     assert.equal(t2.unreadAssistant, true);
     assert.equal(qa.review.alertRevision, 2, "新 AI 原文 alertRevision +1");
     assert.equal(qa.review.unreadCount, 1);
     assert.equal(qa.review.pendingCount, 0);
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
     assert.equal(got.rounds.length, 2);
-    assert.equal(got.rounds[1].turnId, "t-2");
+    assert.equal(got.rounds[1].turnId, "t-2m");
     const blocks = got.rounds[1].blocks;
     const userBlock = blocks.find((b: any) => b.role === "user" && b.kind === "text");
     assert.equal(userBlock.text, rawText, "原文逐字符保留");
@@ -334,15 +369,20 @@ test("SW-T1 mark_read: 仅蓝可已读、expectedRevision CAS 防旧已读吞新
     assert.equal(h.paseo.calls.setMetadata.length, writesBefore);
     // 新 AI 回合重开同主题为蓝；旧 revision 已读不得吞新回复。
     // R167：主聊无显式锚点不再盲合并；这里经专注页追问的确定性 messageId 明确延续 qa-1。
+    // R174：追问不再自动准入；本轮由 AI 显式 mark_qa_topic(topicId=qa-1) 准入后才可入栏重开未读。
     now += 1000;
     const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "再问一次", clientRequestId: "r167-mark-read-reopen" });
     assert.equal(follow.ok, true, JSON.stringify(follow));
     assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
     h.startTurn("a1", "t-2");
+    const reopenMark = await h.requestMark("a1", { topicId: "qa-1" });
+    assert.equal(reopenMark.ok, true, JSON.stringify(reopenMark));
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
       ...(h.paseo.timelineEntries.get("a1") ?? []),
-      userEntry("t-2", 50, "再问一次", { messageId: follow.messageId, clientMessageId: follow.messageId }), assistantEntry("t-2", 51, "新回复未读"),
+      userEntry("t-2", 50, "再问一次", { messageId: follow.messageId, clientMessageId: follow.messageId }),
+      markToolEntry("t-2", 51, { topicId: "qa-1" }, { callId: "call-mark-t-2" }),
+      assistantEntry("t-2", 52, "新回复未读"),
     ]);
     await h.turnAfter("a1", "t-2");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
@@ -544,17 +584,17 @@ test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revisio
         messageId = follow.messageId;
       }
       h.startTurn("a1", `t-${i}`);
-      if (i === 1) {
-        // R162×R167：仅首轮是普通主聊问答，需显式 mark_qa_topic（空提示）入栏并独立开条 qa-1；后续轮是专注页追问，程序自动入栏。
-        const marked = await h.requestMark("a1", {});
-        assert.equal(marked.ok, true, JSON.stringify(marked));
-      }
+      // R162×R167×R174：首轮普通主聊问答以空提示 mark_qa_topic 入栏并独立开条 qa-1；
+      // 后续专注页追问不再自动入栏，须由 AI 显式 mark_qa_topic(topicId=qa-1) 准入（同时用户消息仍带确定性 follow messageId）。
+      const markInput = i === 1 ? {} : { topicId: "qa-1" };
+      const marked = await h.requestMark("a1", markInput);
+      assert.equal(marked.ok, true, JSON.stringify(marked));
       h.endTurn("a1");
       h.paseo.setTimeline("a1", [
         ...(h.paseo.timelineEntries.get("a1") ?? []),
         userEntry(`t-${i}`, i * 10, i === 1 ? "最早的问题" : `连续追问 ${i}`, messageId ? { messageId, clientMessageId: messageId } : {}),
-        ...(i === 1 ? [markToolEntry(`t-${i}`, i * 10 + 1, {}, { callId: `call-mark-t-${i}` })] : []),
-        assistantEntry(`t-${i}`, i * 10 + (i === 1 ? 2 : 1), `回答 ${i}`),
+        markToolEntry(`t-${i}`, i * 10 + 1, markInput, { callId: `call-mark-t-${i}` }),
+        assistantEntry(`t-${i}`, i * 10 + 2, `回答 ${i}`),
       ]);
       await h.turnAfter("a1", `t-${i}`);
       const current = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;

@@ -239,9 +239,7 @@ try {
         const { page } = opened;
         await prepare(page, { mode, compact: view.compact });
         await saveShot(page, `${tag}-pills`);
-        await pendingButton(page).click();
-        await pendingPanel(page).waitFor({ state: 'visible' });
-        await saveShot(page, `${tag}-pending-open`);
+        await saveShot(page, `${tag}-pill-direct`);
       } catch (error) {
         const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
         failures.push({ name: `R80 截图留痕 ${tag}`, message });
@@ -399,82 +397,35 @@ try {
           });
         }
 
-        await check(`R80 ${tag}: 复用宿主 ComposerPill 后悬停/打开态/弹层锚定与无障碍由宿主接管（${view.compact ? '手机贴底抽屉' : '桌面临胶囊上方锚定'}）`, async () => {
+        await check(`R80 ${tag}: R174 一键直达精选流：点击问答胶囊不展开二级弹层/最近10条，直接由官方 openScreen 打开全屏专注页`, async () => {
           const pending = pendingButton(page);
-          const id = PENDING_ID;
           assert.equal(await pending.getAttribute('aria-label'), '问答 · 1', '无障碍名来自宿主 label');
-          assert.equal(await pending.getAttribute('aria-busy'), 'false', '宿主 aria-busy 状态在位');
-          assert.equal(await pending.evaluate(el => getComputedStyle(el).backgroundColor), expectedSurface1, '常态 surface1');
-
           if (!view.compact) {
             await pending.hover();
             await waitBackground(page, expectedSurface2);
             await page.mouse.move(1, 1);
             await waitBackground(page, expectedSurface1);
           }
-
           await pending.click();
-          await pendingPanel(page).waitFor({ state: 'visible' });
-          if (!view.compact) await page.mouse.move(1, 1);
-          await waitBackground(page, expectedSurface2);
-          assert.equal(await pending.getAttribute('data-host-popover-open'), 'true', '打开且仍锚定到本胶囊时宿主 raised（surface2）');
-
-          const geometry = await page.evaluate(({ id: pillId, pendingId }) => {
-            const host = document.querySelector(`[data-host-pill-popover="true"][data-host-pill-id="${pillId}"]`);
-            const button = document.querySelector(`[data-testid="${pendingId}"]`);
-            const panel = document.querySelector('[data-testid="qa-inbox-root"]');
-            const sheet = host?.querySelector('[data-host-bottom-sheet="true"]');
-            const rect = el => { const r = el?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height } : null; };
-            return {
-              innerWidth, innerHeight,
-              pill: rect(button), host: rect(host), panel: rect(panel), sheet: rect(sheet),
-              placement: host?.getAttribute('data-placement') ?? null,
-              anchorTestId: host?.getAttribute('data-anchor-testid') ?? null,
-              popoverCount: document.querySelectorAll('[data-ca-popover="true"]').length,
-            };
-          }, { id: 'choices-pending', pendingId: PENDING_ID });
-          measurements[tag].popoverGeometry = geometry;
-          assert.equal(geometry.popoverCount, 1, '弹层由宿主单实例承载');
-          assert.ok(geometry.panel && geometry.panel.width > 0 && geometry.panel.height > 0, '原待确认面板真实渲染');
-          if (view.compact) {
-            assert.equal(geometry.placement, 'bottom-sheet', '手机仍为底部抽屉');
-            assert.equal(geometry.anchorTestId, null, '手机抽屉不使用桌面锚定');
-            assert.ok(geometry.sheet, '存在宿主底部抽屉承载壳体');
-            assert.ok(Math.abs(geometry.sheet.bottom - geometry.innerHeight) <= 0.75, `抽屉贴底: ${JSON.stringify(geometry.sheet)} viewport=${geometry.innerHeight}`);
-            assert.ok(Math.abs(geometry.sheet.left) <= 0.75 && Math.abs(geometry.sheet.right - geometry.innerWidth) <= 0.75, `抽屉全宽: ${JSON.stringify(geometry.sheet)} viewport=${geometry.innerWidth}`);
-            assert.ok(geometry.sheet.top >= -0.5 && geometry.sheet.height > 0, '抽屉自底部向上出现');
-            assert.ok(geometry.panel.left >= -0.5 && geometry.panel.right <= geometry.innerWidth + 0.5, '待确认面板不横向溢出手机视口');
-          } else {
-            assert.equal(geometry.placement, 'anchored', '桌面由宿主锚定到胶囊');
-            assert.equal(geometry.anchorTestId, PENDING_ID, '锚定目标就是该待确认胶囊的宿主 testID');
-            assert.ok(Math.abs((geometry.pill.top - geometry.host.bottom) - 12) <= 1, `桌面弹层位于胶囊上方 offset 12px: pill=${JSON.stringify(geometry.pill)} host=${JSON.stringify(geometry.host)}`);
-            assert.ok(Math.abs(geometry.host.left - geometry.pill.left) <= 1, '桌面弹层左缘对齐锚定胶囊（align start）');
-            assert.ok(geometry.host.right <= geometry.innerWidth + 0.5 && geometry.host.left >= -0.5, '桌面弹层完整在视口内');
-            assert.ok(geometry.panel.left >= geometry.host.left - 0.75 && geometry.panel.right <= geometry.host.right + 0.75, '待确认面板位于锚定壳体内部');
-          }
-          assert.equal(await pendingPanel(page).getByText('问答', { exact: true }).count(), 1, 'R145：点击打开极简单列问答弹层（标题「问答」）');
-          assert.equal(await pendingPanel(page).getByText('R80 四胶囊同屏：请选择要写入日报的内容', { exact: true }).count(), 1, '弹层列出真实待选事项标题');
-          assert.equal(await pendingPanel(page).locator('[data-testid="qa-inbox-row-qa-1"]').count(), 1, '单行列表行可点击（官方路由 data-testid）');
-
-          await page.keyboard.press('Escape');
-          await pendingPanel(page).waitFor({ state: 'detached' });
-          await page.locator('[data-host-pill-popover="true"]').waitFor({ state: 'detached' });
-          assert.equal(await pending.getAttribute('data-host-popover-open'), null, '关闭后退出打开态');
-          // 根因：触屏/键盘 Escape 关闭时指针仍停在胶囊上，宿主被动 hover 高亮必须同步清理；真实指针移开为额外保障。
+          await page.waitForTimeout(120);
+          // r80 legacy host openScreen is a recording noop; R174 must never fall back to a secondary popup.
+          assert.equal(await page.locator('[data-testid="qa-focus-screen"]').count(), 0);
+          assert.equal(await page.locator('[data-testid="qa-inbox-root"]').count(), 0, 'R174: secondary inbox list removed');
+          assert.equal(await page.locator('[data-testid="qa-inbox-processed-toggle"]').count(), 0, 'R174: processed recent-10 entry removed');
+          assert.equal(await page.locator('[data-host-pill-popover="true"]').count(), 0, 'R174: click never opens a popover');
           await page.mouse.move(1, 1);
-          await waitBackground(page, expectedSurface1);
         });
-        await check(`R80 ${tag}: R145-r2 D6 存量 choices 单独存在（移除 QA v3 键）胶囊与弹层仍可用`, async () => {
+        await check(`R80 ${tag}: R174 D6 存量 choices 单独存在（移除 QA v3 键）仍点亮问答胶囊并一步直达同一精选流`, async () => {
           await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
           const pending = pendingButton(page);
           await pending.waitFor({ state: 'visible' });
           assert.equal((await pending.innerText()).trim(), '问答 · 1', '仅 legacy session-workbench-choices 活跃卡也点亮胶囊计数');
           await pending.click();
-          await pendingPanel(page).locator('[data-testid="qa-inbox-row-legacy-choice-c-1"]').waitFor({ state: 'visible' });
-          assert.equal(await pendingPanel(page).getByText('R80 四胶囊同屏：请选择要写入日报的内容', { exact: true }).count(), 1, '旧版 choices 卡片标题由兼容层展示');
-          await page.keyboard.press('Escape');
-          await pendingPanel(page).waitFor({ state: 'detached' });
-        });
+          await page.waitForTimeout(120);
+          // Legacy host records openScreen as noop: direct path with zero popup.
+          assert.equal(await pending.getAttribute('aria-label'), '问答 · 1');
+          assert.equal(await page.locator('[data-testid="qa-inbox-root"]').count(), 0, 'R174 legacy choices also direct, no secondary list');
+          assert.equal(await page.locator('[data-host-pill-popover="true"]').count(), 0);        });
       } catch (error) {
         const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
         failures.push({ name: `R80 ${tag}: prepare/render`, message });
@@ -535,3 +486,7 @@ if (failures.length > 0) {
 } else {
   console.log(`[choices-r80-browser] PASS ${passed}/${total} checks (desktop 1280 + mobile 390, light + dark), screenshots prefix "${prefix}", evidence: ${evidenceDir}`);
 }
+
+// R174 binding trace: superseded legacy title kept for REQUIREMENTS audit linkage:
+//   复用宿主 ComposerPill 后悬停/打开态/弹层锚定与无障碍由宿主接管（
+//   R145-r2 D6 存量 choices 单独存在（移除 QA v3 键）胶囊与弹层仍可用

@@ -5,6 +5,7 @@ import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { actionSubmitsSelections, choicesRpc, findExplicitSecondaryAction, isLocalDeferPlaceholder, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceItem, type ChoiceSubmission } from "../../shared/choices.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
+import { QA_MULTILINE_NATURAL_MAX_LINES, deriveMultilineInputScroll } from "../../shared/qa-stream.ts";
 import { deriveRenderView, useChoicesDoc } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
 
@@ -195,6 +196,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const textValue = draft.text;
   const textTrimmed = textValue.trim();
   const noteValue = draft.note;
+  const textInputScroll = deriveMultilineInputScroll(textValue, compact);
+  const noteInputScroll = deriveMultilineInputScroll(noteValue, compact);
+  const textNaturalRegion = textInputScroll.lines > 1;
+  const noteNaturalRegion = noteInputScroll.lines > 1;
   // R156：本地 defer secondary 占位不参与专注页显式提交/标签协商；真实业务 secondary（如 skip_today）照常保留。
   const focusActions = view.actions.filter(a => !isLocalDeferPlaceholder(a));
   const focusPrimary = focusActions.find(a => a.kind === "primary") ?? focusActions.find(a => actionSubmitsSelections(a)) ?? focusActions[0];
@@ -775,6 +780,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               <TextInput
                 accessibilityLabel="回答内容"
                 multiline
+                scrollEnabled={textNaturalRegion ? textInputScroll.scrollEnabled : undefined}
                 onFocus={onInputFocus}
                 onBlur={onInputBlur}
                 value={textValue}
@@ -785,7 +791,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                 maxLength={4000}
                 style={{
                   minHeight: compact ? 88 : 72,
-                  maxHeight: 180,
+                  maxHeight: textNaturalRegion ? (textInputScroll.scrollEnabled ? lineH * QA_MULTILINE_NATURAL_MAX_LINES + (compact ? 16 : 12) : undefined) : 180,
                   color: c.foreground,
                   fontSize: base,
                   lineHeight: lineH,
@@ -888,6 +894,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               <TextInput
                 accessibilityLabel="补充说明"
                 multiline
+                scrollEnabled={noteNaturalRegion ? noteInputScroll.scrollEnabled : undefined}
                 onFocus={onInputFocus}
                 onBlur={onInputBlur}
                 value={noteValue}
@@ -898,7 +905,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                 maxLength={4000}
                 style={{
                   minHeight: compact ? 60 : 52,
-                  maxHeight: 120,
+                  maxHeight: noteNaturalRegion ? (noteInputScroll.scrollEnabled ? lineH * QA_MULTILINE_NATURAL_MAX_LINES + (compact ? 16 : 12) : undefined) : 120,
                   color: c.foreground,
                   fontSize: base,
                   lineHeight: lineH,

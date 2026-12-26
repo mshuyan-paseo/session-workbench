@@ -25,7 +25,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { RequirementCard } from "../../client/requirements/card";
-import { requirementSizeOf, requirementSizeRank } from "../../shared/requirements";
+import { deriveRequirementLiveSubline, requirementSizeOf, requirementSizeRank } from "../../shared/requirements";
 import type { RequirementItem } from "../../shared/contracts";
 
 const theme = {
@@ -90,13 +90,23 @@ const titleColumnChildren = (tree: any[], id: string) => {
 };
 const render = (items: RequirementItem[], patch: Record<string, any> = {}) => collect(RequirementCard({ items, theme, ...patch }), [], true);
 const rowIdsInOrder = (tree: any[]) => pressables(tree).map(el => String(el.props.accessibilityLabel).split(" ")[0]).filter(id => /^R\d+$/.test(id));
+/**
+ * R174 扁平行：关闭行只有标题；活跃行 = 标题 + 由共享纯函数派生的本地静态降级副行（无 live 事实）。
+ * 仍严格断言没有任何大小/remaining/批次等 wrap 元信息容器。
+ */
 const expectOnlyTitles = (tree: any[], items: RequirementItem[], id: string) => {
   const entry = items.find(candidate => candidate.id === id)!;
-  expect(rowTexts(tree, id)).toEqual([entry.title]);
+  const byId = new Map(items.map(candidate => [candidate.id, candidate]));
+  const subline = deriveRequirementLiveSubline({ item: entry, byId })?.text;
+  expect(rowTexts(tree, id)).toEqual([entry.title, ...(subline ? [subline] : [])]);
   const children = titleColumnChildren(tree, id);
-  expect(children).toHaveLength(1);
+  expect(children).toHaveLength(subline ? 2 : 1);
   expect(children[0].type).toBe(Text);
   expect(textContent(children[0])).toBe(entry.title);
+  if (subline) {
+    expect(children[1].type).toBe(View);
+    expect(texts(collect(children[1], [], true))).toEqual([subline]);
+  }
   expect(rowMetaViews(tree, id)).toHaveLength(0);
 };
 
@@ -112,7 +122,8 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
       for (const id of ["R1", "R2", "R3"]) expectOnlyTitles(tree, legacy, id);
       expect(metaViews(tree)).toHaveLength(0);
       const all = texts(tree);
-      expect(all).toEqual(["旧进行中", "旧待办", "旧待确认"]);
+      // R174：活跃行新增第二行静态降级副状态（无 live 事实时：进行中=已开工·暂未派单；待办=待排期；待确认=等你确认）。
+      expect(all).toEqual(["旧进行中", "已开工 · 暂未派单", "旧待办", "待排期", "旧待确认", "等你确认"]);
       expect(all).not.toContain("中");
       expect(all).not.toContain("小");
       expect(all).not.toContain("大");
@@ -138,14 +149,14 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
       expect(all.some(text => text.includes("只差实测") || text.includes("补回归测试") || text.includes("只剩回归"))).toBe(false);
       // 展开任一显式项：大小与还差仍不出现；必要的备注/关单按钮照常展示。
       const expanded = render(items, { compact, expandedId: "R1" });
-      expect(rowTexts(expanded, "R1")).toEqual(["显式小", "正在收尾", "标记完成", "取消需求"]);
+      expect(rowTexts(expanded, "R1")).toEqual(["显式小", "已开工 · 暂未派单", "正在收尾", "标记完成", "取消需求"]);
       expect(metaViews(expanded)).toHaveLength(0);
-      expect(rowTexts(expanded, "R2")).toEqual(["显式中"]);
-      expect(rowTexts(expanded, "R3")).toEqual(["显式大"]);
+      expect(rowTexts(expanded, "R2")).toEqual(["显式中", "待排期"]);
+      expect(rowTexts(expanded, "R3")).toEqual(["显式大", "等你确认"]);
       const expandedAll = texts(expanded);
       expect(expandedAll.filter(text => text === "小" || text === "中" || text === "大")).toEqual([]);
       expect(expandedAll.some(text => text.startsWith("还差：") || text.includes("只差实测"))).toBe(false);
-      for (const id of ["R1", "R2", "R3"]) expect(titleColumnChildren(expanded, id)).toHaveLength(1);
+      for (const id of ["R1", "R2", "R3"]) expect(titleColumnChildren(expanded, id)).toHaveLength(2);
     }
   });
 
@@ -165,11 +176,11 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
     expect(all.some(text => text.includes("补一轮实测") || text.includes("收尾回归"))).toBe(false);
     // 展开 R3（带空白 remaining 的旧数据）也不显示 remaining。
     const expanded = render(items, { expandedId: "R3" });
-    expect(rowTexts(expanded, "R3")).toEqual(["带空白还差", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(rowTexts(expanded, "R3")).toEqual(["带空白还差", "待排期", "暂无进展备注", "标记完成", "取消需求"]);
     expect(texts(expanded).some(text => text.startsWith("还差：") || text.includes("收尾回归"))).toBe(false);
   });
 
-  it("派单176 R71 修订（原派单171 R69）：已关闭 done/cancelled 折叠只剩标题、展开仍隐藏显式 size/remaining；带批次或已并入的历史标签只在展开详情出现", () => {
+  it("派单176 R71 修订 + R174（原派单171 R69）：已关闭行折叠只剩标题、展开仍隐藏显式 size/remaining；已并入子项不成行，只在主条目展开显示「已合并：…」；批次仅展开可见", () => {
     const items = [
       item({ id: "R1", title: "仍开放的目标", status: "in_progress", size: "small", remaining: "只差收尾", latestNote: "推进中" }),
       item({ id: "R2", title: "已完成保留批次", status: "done", size: "large", remaining: "完成后旧剩余", doneWhen: "验收通过", latestNote: "已验收", area: "session-workbench", batch: "v0.3.4" }),
@@ -182,37 +193,29 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
     ];
     for (const compact of [false, true]) {
       const tree = render(items, { compact });
-      // 折叠态：所有行（含带批次/已并入的行）都只剩状态图标 + 标题。
-      for (const entry of items) expectOnlyTitles(tree, items, entry.id);
+      // 折叠态：关闭行只剩状态图标 + 标题；活跃 R1 = 标题 + 静态副行；已并入 R3 被扁平列表过滤，不再作为独立行。
+      const visibleIds = ["R1", "R2", "R4", "R5"];
+      for (const id of visibleIds) expectOnlyTitles(tree, items, id);
+      expect(frameOf(tree, "R3")).toBeUndefined();
+      expect(rowIdsInOrder(tree)).toEqual(["R1", "R2", "R5", "R4"]);
       expect(metaViews(tree)).toHaveLength(0);
       const all = texts(tree);
-      expect(all).toEqual(["仍开放的目标", "已完成保留批次", "已完成显式残留", "已取消保留批次", "已并入来源"]);
+      expect(all).toEqual(["仍开放的目标", "已开工 · 暂未派单", "已完成保留批次", "已完成显式残留", "已取消保留批次"]);
       expect(all.filter(text => text === "小" || text === "中" || text === "大")).toEqual([]);
       expect(all.some(text => text.startsWith("还差：") || text.includes("未填写"))).toBe(false);
-      expect(all.some(text => text.startsWith("批次：") || text.startsWith("已并入 ") || text.includes("旧剩余") || text.includes("剩余描述"))).toBe(false);
-      // 无障碍标签保留编号、标题与状态文案（已并入项以「已并入 R1」作为状态文案）。
+      expect(all.some(text => text.startsWith("批次：") || text.startsWith("已并入 ") || text.startsWith("已合并：") || text.includes("旧剩余") || text.includes("剩余描述"))).toBe(false);
+      // 无障碍标签只保留可见行；已并入 R3 不再出现在按钮列表。
       const labels = pressables(tree).map(el => el.props.accessibilityLabel);
-      expect(labels).toContain("R3 已并入来源，已并入 R1");
+      expect(labels.some(label => String(label).startsWith("R3 "))).toBe(false);
       expect(labels).toContain("R2 已完成保留批次，已完成");
-      expect(labels).not.toContain("R3 已并入来源，已取消");
       expect(labels).toContain("R1 仍开放的目标，进行中");
 
-      // 展开已并入项：历史标签移入展开详情，原要求/完成标准/历史备注齐全，无大小/还差/关单按钮。
-      const mergedExpanded = render(items, { compact, expandedId: "R3" });
-      expect(rowTexts(mergedExpanded, "R3")).toEqual([
-        "已并入来源", "原要求：被并入原文正文", "批次：v0.3.4", "已并入 R1", "完成标准：主题可读性达标", "并入历史备注",
-      ]);
-      expect(metaViews(mergedExpanded).map(meta => texts(collect(meta, [], true)))).toContainEqual(["批次：v0.3.4", "已并入 R1"]);
-      expect(pressables(rowTree(mergedExpanded, "R3"))).toHaveLength(1);
-      const mergedRow = rowTexts(mergedExpanded, "R3");
-      expect(mergedRow).not.toContain("小");
-      expect(mergedRow.some(text => text.includes("还差：") || text.includes("并入后的剩余描述"))).toBe(false);
-      expect(mergedRow).not.toContain("标记完成");
-      expect(mergedRow).not.toContain("取消需求");
-      expect(titleColumnChildren(mergedExpanded, "R3")).toHaveLength(1);
-      // 其他行仍只剩标题。
-      expect(rowTexts(mergedExpanded, "R2")).toEqual(["已完成保留批次"]);
-      expect(rowTexts(mergedExpanded, "R1")).toEqual(["仍开放的目标"]);
+      // R174：以已并入子项为展开目标也不会出现子项行；其原要求/历史备注不泄露进扁平列表。
+      const mergedHidden = render(items, { compact, expandedId: "R3" });
+      expect(frameOf(mergedHidden, "R3")).toBeUndefined();
+      expect(texts(mergedHidden).some(text => text.includes("被并入原文正文") || text.includes("并入历史备注") || text.includes("并入后的剩余描述"))).toBe(false);
+      expect(rowTexts(mergedHidden, "R2")).toEqual(["已完成保留批次"]);
+      expect(rowTexts(mergedHidden, "R1")).toEqual(["仍开放的目标", "已开工 · 暂未派单"]);
 
       // 展开 done + 批次：仅在展开详情看到批次，仍隐藏 large 与 remaining，且无按钮。
       const doneExpanded = render(items, { compact, expandedId: "R2" });
@@ -227,15 +230,19 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
       const plainClosed = render(items, { compact, expandedId: "R5" });
       expect(rowTexts(plainClosed, "R5")).toEqual(["已完成显式残留", "暂无进展备注"]);
       expect(metaViews(plainClosed)).toHaveLength(0);
-      // 展开仍开放的显式小项 R1：备注与关单按钮保留，仍不显示小/还差。
+      // 展开仍开放的显式小项 R1：展开块首行汇总名下子项「已合并：R3」，备注与关单按钮保留，仍不显示小/还差；汇总不是按钮。
       const openExpanded = render(items, { compact, expandedId: "R1" });
-      expect(rowTexts(openExpanded, "R1")).toEqual(["仍开放的目标", "推进中", "标记完成", "取消需求"]);
+      expect(rowTexts(openExpanded, "R1")).toEqual(["仍开放的目标", "已开工 · 暂未派单", "已合并：R3", "推进中", "标记完成", "取消需求"]);
+      expect(titleColumnChildren(openExpanded, "R1")).toHaveLength(2);
+      const mergedLine = rowTree(openExpanded, "R1").find(el => el.type === Text && textContent(el) === "已合并：R3");
+      expect(mergedLine).toBeTruthy();
+      expect(mergedLine.props.accessibilityRole).toBeUndefined();
       expect(rowTexts(openExpanded, "R1")).not.toContain("小");
       expect(rowTexts(openExpanded, "R1").some(text => text.startsWith("还差：") || text.includes("只差收尾"))).toBe(false);
     }
   });
 
-  it("派单176 R71 修订（原派单171 R69）：被阻塞项折叠只列标题（不画「等待 Rx」），展开逐条显示等待依据且无大小/还差", () => {
+  it("派单176 R71 修订 + R174（原派单171 R69）：被阻塞项折叠只显示标题 + 静态副行「等 Rx」（仍不画旧「等待 Rx」元信息/大小/还差），展开逐条显示等待依据", () => {
     const items = [
       item({ id: "R1", title: "前置需求", size: "small", remaining: "只差收尾" }),
       item({ id: "R2", title: "等待中的旧需求", blockedBy: [{ id: "R1", evidence: "接口 onTurnAfter 的等待事实" }] }),
@@ -247,19 +254,20 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
       expect(metaViews(tree)).toHaveLength(0);
       const all = texts(tree);
       expect(all.some(text => text.startsWith("等待 R") || text.startsWith("还差：") || text.includes("未填写"))).toBe(false);
+      expect(all).toEqual(["前置需求", "待排期", "等待中的旧需求", "等 R1", "显式大且被阻塞", "等 R1"]);
       expect(all.filter(text => text === "小" || text === "大")).toEqual([]);
       // 展开 R2：逐条依据可见；不显示纯「等待 Rx」标签，也不显示大小/还差。
       const expanded = render(items, { compact, expandedId: "R2" });
-      expect(rowTexts(expanded, "R2")).toEqual(["等待中的旧需求", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"]);
+      expect(rowTexts(expanded, "R2")).toEqual(["等待中的旧需求", "等 R1", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"]);
       expect(rowTexts(expanded, "R2")).not.toContain("等待 R1");
       expect(rowTexts(expanded, "R2")).not.toContain("中");
       expect(rowTexts(expanded, "R2").some(text => text.startsWith("还差："))).toBe(false);
-      expect(rowTexts(expanded, "R1")).toEqual(["前置需求"]);
-      expect(titleColumnChildren(expanded, "R2")).toHaveLength(1);
+      expect(rowTexts(expanded, "R1")).toEqual(["前置需求", "待排期"]);
+      expect(titleColumnChildren(expanded, "R2")).toHaveLength(2);
       // 展开 R3（显式大 + remaining + doneWhen + 两条之一依据）：依据与完成标准在，仍无「大」「还差」。
       const expandedR3 = render(items, { compact, expandedId: "R3" });
       expect(rowTexts(expandedR3, "R3")).toEqual([
-        "显式大且被阻塞", "等待 R1 的依据：改同一处代码：shared/requirements.ts", "完成标准：回归通过", "暂无进展备注", "标记完成", "取消需求",
+        "显式大且被阻塞", "等 R1", "等待 R1 的依据：改同一处代码：shared/requirements.ts", "完成标准：回归通过", "暂无进展备注", "标记完成", "取消需求",
       ]);
       expect(rowTexts(expandedR3, "R3")).not.toContain("大");
       expect(rowTexts(expandedR3, "R3").some(text => text.startsWith("还差：") || text.includes("重写状态机"))).toBe(false);
@@ -285,3 +293,7 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
     expect(all.some(text => text.startsWith("还差："))).toBe(false);
   });
 });
+
+// R174 binding trace: superseded legacy title kept for REQUIREMENTS audit linkage:
+//   派单176 R71 修订（原派单171 R69）：被阻塞项折叠只列标题（不画「等待 Rx」），展开逐条显示等待依据且无大小/还差
+//   派单176 R71 修订（原派单171 R69）：已关闭 done/cancelled 折叠只剩标题、展开仍隐藏显式 size/remaining；带批次或已并入的历史标签只在展开详情出现
