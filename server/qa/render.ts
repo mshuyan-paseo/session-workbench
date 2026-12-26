@@ -85,7 +85,10 @@ function findCodeRanges(text: string): CodeRange[] {
     const nextPos = bounds.next;
     const line = text.slice(pos, lineEnd);
     const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
+    // R145-r5 D11（CommonMark §4.5）：反引号围栏的 info string 严禁包含任何反引号；含 ` 的开行不是围栏。
+    // 波浪线围栏 info 允许反引号；合法 ``` / ```` 围栏照常开启。
+    const validFence = fence !== null && (fence[1]![0] !== "`" || !line.slice(fence[0].length).includes("`"));
+    if (fence && validFence) {
       const marker = fence[1]!;
       const closeRe = new RegExp(`^[ \\t]{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}[ \\t]*$`);
       let scan = nextPos;
@@ -103,6 +106,8 @@ function findCodeRanges(text: string): CodeRange[] {
     let j = pos;
     while (j < lineEnd) {
       if (text[j] !== "`") { j += 1; continue; }
+      // R145-r5 D11：奇数个反斜杠转义的反引号不开启 inline code；偶数反斜杠仍正常开启并保真代码内原文。
+      if (isEscapedAt(text, j)) { j += 1; continue; }
       let openLen = 0;
       while (j + openLen < lineEnd && text[j + openLen] === "`") openLen += 1;
       let k = j + openLen;
@@ -245,6 +250,22 @@ function scanMarkdownImages(text: string, codeRanges: readonly CodeRange[]): Tex
         if (text[k] === quote) { k += 1; break; }
         k += 1;
       }
+      while (k < text.length && /\s/.test(text[k]!)) k += 1;
+    } else if (text[k] === "(") {
+      // R145-r5 D11（CommonMark §6.3）：第三种合法链接 title 形态 (...)，支持可选嵌套/平衡括号与反斜杠转义。
+      k += 1;
+      let titleDepth = 1;
+      while (k < text.length) {
+        const ch = text[k]!;
+        if (ch === "\\" && k + 1 < text.length) { k += 2; continue; }
+        if (ch === "(") titleDepth += 1;
+        else if (ch === ")") {
+          titleDepth -= 1;
+          if (titleDepth === 0) { k += 1; break; }
+        }
+        k += 1;
+      }
+      if (titleDepth !== 0) { i += 2; continue; }
       while (k < text.length && /\s/.test(text[k]!)) k += 1;
     }
     if (text[k] !== ")") { i += 2; continue; }
