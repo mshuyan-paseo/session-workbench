@@ -44,14 +44,22 @@ function assertPillHidden(meta: Record<string, unknown>, agentId: string, now: n
   assert.equal(inbox.active.length, 0, "问答胶囊必须隐藏（无橙待选、无蓝未读）");
 }
 
-async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<boolean> {
+/**
+ * R162-r4 有界条件等待：同时支持同步 metadata 谓词与异步 archive 落盘谓词（isTurnAccounted/loadJournal）。
+ * 仅用于等待正向完整终态（metadata 可见 + archive 写穿 + journal 清理），默认 8s 上限，适配 2105 单测高并发负载；
+ * 固定短 sleep 不得再作为正向异步落盘的完成判据。
+ */
+async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 8000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return true;
+  while (true) {
+    if (await predicate()) return true;
+    if (Date.now() >= deadline) return false;
     await sleep(10);
   }
-  return predicate();
 }
+
+/** 负向“绝不写入/绝不补亮/字节原样”断言的宽裕观察窗：只用于观察没有迟到的异步副作用，不用于等待正向完成。 */
+const NEGATIVE_OBSERVATION_MS = 100;
 
 test("R162-01 主聊传达信息/追加需求/操作指令：无卡无标记 → ignored，零 metadata 写入/零主题/胶囊隐藏", async () => {
   const cases: Array<[string, string, string]> = [
@@ -70,7 +78,7 @@ test("R162-01 主聊传达信息/追加需求/操作指令：无卡无标记 →
         assistantEntry("t-ordinary", 2, assistantText),
       ]);
       await h.turnAfter("a1", "t-ordinary");
-      await sleep(20);
+      await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：普通主聊绝不产生迟到写入
       const meta = h.paseo.metadataOf("a1");
       assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${name}: 普通回合不得建 QA 主题`);
       assert.equal(h.paseo.calls.setMetadata.length, writesBefore, `${name}: 普通主聊零 metadata 写入`);
@@ -79,7 +87,7 @@ test("R162-01 主聊传达信息/追加需求/操作指令：无卡无标记 →
       assertPillHidden(meta, "a1", Date.now());
       // 重复 hook 仍幂等零写：ignored 是终态判定，不会在稍后补提交成未读。
       await h.turnAfter("a1", "t-ordinary");
-      await sleep(10);
+      await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：重复 hook 后仍零写入
       assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, `${name}: 重复 hook 仍 Ignored`);
       assert.equal(h.paseo.calls.setMetadata.length, writesBefore, `${name}: 重复 hook 零写`);
     } finally {
@@ -112,7 +120,17 @@ test("R162-02 确认卡片提交后的纯回执：主控仅简短回复且无新
       actionId: "send_selected", selectedIds: ["opt-a"],
     });
     assert.equal(submitted.ok, true, JSON.stringify(submitted));
-    await sleep(15);
+    const submittedSettled = await waitUntil(() => {
+      const snapshot = h.paseo.metadataOf("a1");
+      const doc = parseQaDocStrict(snapshot[QA_TOPICS_METADATA_KEY], "a1");
+      const topic = doc?.topics["qa-1"];
+      // 必须等 choices 服务把卡片提交回执状态由 pending 写穿为 sent（这会追加一笔 choices metadata 写入），
+      // 不能只等 QA 视角清零：否则后续“纯回执零 metadata 写入”断言会把这笔迟到写穿误计入回执回合。
+      const cardNow: any = (snapshot["session-workbench-choices"] as any)?.cards?.["c-1"];
+      return doc?.review.pendingCount === 0 && topic?.awaiting === null && topic?.unreadAssistant === false
+        && cardNow?.submission?.delivery === "sent";
+    });
+    assert.equal(submittedSettled, true, "提交后必须等 QA 对账清零且卡片回执状态异步写穿为 sent 的完整终态");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.equal(qa.review.actionableCount, 0, "提交后待确认计数已清零");
     assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
@@ -135,7 +153,7 @@ test("R162-02 确认卡片提交后的纯回执：主控仅简短回复且无新
       assistantEntry("t-receipt", 51, "已收到，继续推进。"),
     ]);
     await h.turnAfter("a1", "t-receipt");
-    await sleep(15);
+    await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：纯回执不得迟到写入或重亮未读
     const meta = h.paseo.metadataOf("a1");
     assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "纯回执不得写 metadata");
     assert.equal(JSON.stringify(meta), beforeTurn, "已读状态、主题代数、turnCount 全部保持原样");
@@ -185,7 +203,17 @@ test("R162-02B 卡片备注礼貌请求「能不能…」但主控直接接受�
       actionId: "confirm", selectedIds: ["opt-b", "opt-d"], note: politeRequest,
     });
     assert.equal(submitted.ok, true, JSON.stringify(submitted));
-    await sleep(20);
+    const submittedSettled = await waitUntil(() => {
+      const sent = h.paseo.calls.send.at(-1);
+      if (!sent || !sent.text.includes(politeRequest)) return false;
+      const snapshot = h.paseo.metadataOf("a1");
+      const doc = parseQaDocStrict(snapshot[QA_TOPICS_METADATA_KEY], "a1");
+      const topic = doc?.topics["qa-1"];
+      const cardNow: any = (snapshot["session-workbench-choices"] as any)?.cards?.["c-1"];
+      return doc?.review.pendingCount === 0 && topic?.awaiting === null && topic?.unreadAssistant === false
+        && cardNow?.submission?.delivery === "sent";
+    });
+    assert.equal(submittedSettled, true, "submit_choice 必须在有界时间内完成真实回执发送、待处理状态清零且卡片回执状态异步写穿为 sent");
     const sent = h.paseo.calls.send.at(-1);
     assert.ok(sent, "submit_choice 必须发出真实卡片提交回执");
     assert.equal(sent!.messageId, "session-workbench:choices:a1:c-1", "回执 messageId 必须命中 choices 命名空间");
@@ -209,7 +237,7 @@ test("R162-02B 卡片备注礼貌请求「能不能…」但主控直接接受�
       assistantEntry("t-exec-notice", 51, "收到，完全可以！已合并进 R160 实施：方案 B 和 D 都会做，并在设置里提供风格切换；已开始处理，完成后同步结果。"),
     ]);
     await h.turnAfter("a1", "t-exec-notice");
-    await sleep(20);
+    await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：执行通知纯回复不得迟到写入或重亮未读
     const meta = h.paseo.metadataOf("a1");
     assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "执行通知回合必须 100% markIgnored：零 metadata 写入");
     assert.equal(JSON.stringify(meta), beforeTurn, "原话题已读/已处理状态、代数、轮次与字节保持原样");
@@ -224,7 +252,7 @@ test("R162-02B 卡片备注礼貌请求「能不能…」但主控直接接受�
     assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-polite-card"]);
     assertPillHidden(meta, "a1", now);
     await h.turnAfter("a1", "t-exec-notice");
-    await sleep(10);
+    await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：重复 hook 仍幂等零写
     assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "重复 hook 仍幂等零写");
   } finally {
     await h.dispose();
@@ -480,10 +508,20 @@ test("R162-07 mark_qa_topic 回合失败/中止/无正文：自动清理不亮�
       await h.turnAfter("a1", `t-${variant.name}`, variant.outcome);
       if (variant.name === "completed-no-body") {
         // R162-r3：completed 无正文的非终次尝试只等待有界退避（不再 0ms 清理）；退避耗尽 finalAttempt 终次回收后标记才归零。
-        const released = await waitUntil(() => (parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1")?.marks.length ?? 0) === 0);
-        assert.equal(released, true, "completed-no-body: 有界退避耗尽后终次回收必须将暂存标记清零");
+        // R162-r4：正向等待完整终态——staged marks 归零且 archive.markIgnored/未 committed 真正写穿（异步写穿不得靠固定 sleep 抢跑）。
+        const archive = new QaArchive(h.archiveRoot);
+        const turnId = `t-${variant.name}`;
+        const released = await waitUntil(async () => {
+          const stagedNow = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+          if ((stagedNow?.marks.length ?? 0) !== 0) return false;
+          const accountedNow = await archive.isTurnAccounted("a1", turnId);
+          if (accountedNow.ignored !== true || accountedNow.committed !== false) return false;
+          const journalNow = await archive.loadJournal("a1");
+          return !(journalNow?.pendingTurns.includes(turnId) ?? false);
+        });
+        assert.equal(released, true, "completed-no-body: 有界退避耗尽后终次回收必须将暂存标记清零并完成 archive ignored/journal 完整落定");
       }
-      await sleep(45);
+      await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：failed/canceled/completed-no-body 均不得补亮假条目
       const meta = h.paseo.metadataOf("a1");
       assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${variant.name}: 不得创建/点亮 QA 主题`);
       assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", Date.now()), null);
@@ -491,7 +529,7 @@ test("R162-07 mark_qa_topic 回合失败/中止/无正文：自动清理不亮�
       assert.equal(stagedAfter?.marks.length ?? 0, 0, `${variant.name}: 失败/中止/无正文的暂存标记必须清理`);
       assertPillHidden(meta, "a1", Date.now());
       // 给潜在退避定时器足够时间，确认不会在后台“补亮”假条目。
-      await sleep(60);
+      await sleep(NEGATIVE_OBSERVATION_MS);
       assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, `${variant.name}: 退避后仍零假条目`);
     } finally {
       await h.dispose();
@@ -612,14 +650,22 @@ test("R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立�
       ]);
       h.paseo.setTimelineFailure(new Error("timeline temporarily unavailable"));
       await h.turnAfter("a1", turnId, { kind: outcomeKind });
-      await sleep(20);
+      const archive = new QaArchive(archiveRoot);
+      const terminalReached = await waitUntil(async () => {
+        const stagedNow = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+        if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
+        const accountedNow = await archive.isTurnAccounted("a1", turnId);
+        if (accountedNow.ignored !== true || accountedNow.committed !== false) return false;
+        const journalNow = await archive.loadJournal("a1");
+        return !(journalNow?.pendingTurns.includes(turnId) ?? false);
+      });
+      assert.equal(terminalReached, true, `${outcomeKind}: 终态清理必须在有界时间内完成 staged + archive ignored + journal 完整落定`);
 
       let meta = h.paseo.metadataOf("a1");
       assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: timeline 暂不可读也必须立即终态收口，零 QA 主题`);
       const stagedAfter = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
       assert.equal(stagedAfter?.marks.length ?? 0, 0, `${outcomeKind}: 必须立即清理本回合 staged marks`);
       assert.equal(stagedAfter?.drafts.length ?? 0, 0, `${outcomeKind}: 必须立即清理无成功配对的 staged drafts`);
-      const archive = new QaArchive(archiveRoot);
       let accounted = await archive.isTurnAccounted("a1", turnId);
       assert.equal(accounted.ignored, true, `${outcomeKind}: 必须立即 archive.markIgnored`);
       assert.equal(accounted.committed, false, `${outcomeKind}: 绝不能标 committed`);
@@ -629,7 +675,7 @@ test("R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立�
       // 稍后 timeline 恢复可读并触发恢复扫描：旧实现会把 failed/canceled 阶段暂存的 completed mark 行误当完成回合补亮。
       h.paseo.setTimelineFailure(null);
       await h.qa.recoverAll();
-      await sleep(20);
+      await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：恢复可读并 recoverAll 后仍不得补亮假条目
       meta = h.paseo.metadataOf("a1");
       assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: recoverAll 后仍零 QA`);
       assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", now), null, `${outcomeKind}: 零未读/零待选`);
@@ -713,7 +759,7 @@ test("R162-r3-M2 连续 10 个 completed 无正文且 mark tool failed 回合（
     const validAccounted = await archive.isTurnAccounted("a1", "t-m2-valid-11");
     assert.equal(validAccounted.committed, true);
     assert.equal(validAccounted.ignored, false);
-    await sleep(30);
+    await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：已收割旧回合的后台定时器不得再补亮假条目
     const settled = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.deepEqual(Object.keys(settled.topics), ["qa-1"], "已收割旧回合的后台定时器不得再补亮假条目");
     assert.equal(settled.review.unreadCount, 1);
@@ -744,12 +790,24 @@ test("R162-r3-REG-1A completed 首读仅 user（无正文无完成 mark）：15m
     assert.equal(accounted.ignored, false, "首读仅 user 时绝不写永久 archive.markIgnored");
     assert.equal(accounted.committed, false);
 
+    // 场景延迟：15ms 后才补齐正文与 completed mark（模拟 timeline 投影延迟，不是结果轮询）。
     await sleep(15);
     appendTimeline(h, "a1", [
       markToolEntry(turnId, 2, markInput, "call-reg-1a"),
       assistantEntry(turnId, 3, answerText),
     ]);
-    await sleep(180);
+    const archive = new QaArchive(h.archiveRoot);
+    const committed = await waitUntil(async () => {
+      const snapshot = h.paseo.metadataOf("a1");
+      const doc = parseQaDocStrict(snapshot[QA_TOPICS_METADATA_KEY], "a1");
+      const topic = doc?.topics["qa-1"];
+      if (!doc || !topic || !topic.turnIds.includes(turnId)) return false;
+      const stagedNow = parseQaStagedDocStrict(snapshot[QA_STAGED_METADATA_KEY], "a1");
+      if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
+      const accountedNow = await archive.isTurnAccounted("a1", turnId);
+      return accountedNow.committed === true && accountedNow.ignored === false;
+    });
+    assert.equal(committed, true, "退避重试必须在有界时间内完成 QA 可见 + staged 清零 + archive committed 写穿");
     meta = h.paseo.metadataOf("a1");
     const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa, "15ms 后正文与 completed mark 补齐，退避重试必须正常入栏");
@@ -759,7 +817,7 @@ test("R162-r3-REG-1A completed 首读仅 user（无正文无完成 mark）：15m
     assert.deepEqual(qa!.topics["qa-1"]!.turnIds, [turnId]);
     staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
     assert.equal(staged?.marks.length ?? 0, 0, "提交后清理已配对标记");
-    accounted = await new QaArchive(h.archiveRoot).isTurnAccounted("a1", turnId);
+    accounted = await archive.isTurnAccounted("a1", turnId);
     assert.equal(accounted.committed, true);
     assert.equal(accounted.ignored, false);
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
@@ -794,12 +852,24 @@ test("R162-r3-REG-1B completed 首读 user_message + running mark：15ms 后 run
     assert.equal(accounted.ignored, false, "running 不是终态失败，绝不写永久 archive.markIgnored");
     assert.equal(accounted.committed, false);
 
+    // 场景延迟：15ms 后 running 才转 completed 并补齐正文（模拟 timeline 投影延迟，不是结果轮询）。
     await sleep(15);
     appendTimeline(h, "a1", [
       markToolEntry(turnId, 3, markInput, "call-reg-1b-completed", { status: "completed", error: null }),
       assistantEntry(turnId, 4, answerText),
     ]);
-    await sleep(180);
+    const archive = new QaArchive(h.archiveRoot);
+    const committed = await waitUntil(async () => {
+      const snapshot = h.paseo.metadataOf("a1");
+      const doc = parseQaDocStrict(snapshot[QA_TOPICS_METADATA_KEY], "a1");
+      const topic = doc?.topics["qa-1"];
+      if (!doc || !topic || !topic.turnIds.includes(turnId)) return false;
+      const stagedNow = parseQaStagedDocStrict(snapshot[QA_STAGED_METADATA_KEY], "a1");
+      if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
+      const accountedNow = await archive.isTurnAccounted("a1", turnId);
+      return accountedNow.committed === true && accountedNow.ignored === false;
+    });
+    assert.equal(committed, true, "退避重试必须在有界时间内完成 running→completed 入栏 + staged 清零 + archive committed 写穿");
     meta = h.paseo.metadataOf("a1");
     const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa, "running 转 completed 且正文补齐后，退避重试必须正常入栏");
@@ -808,7 +878,7 @@ test("R162-r3-REG-1B completed 首读 user_message + running mark：15ms 后 run
     assert.deepEqual(qa!.topics["qa-1"]!.turnIds, [turnId]);
     staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
     assert.equal(staged?.marks.length ?? 0, 0, "提交后清理已配对标记");
-    accounted = await new QaArchive(h.archiveRoot).isTurnAccounted("a1", turnId);
+    accounted = await archive.isTurnAccounted("a1", turnId);
     assert.equal(accounted.committed, true);
     assert.equal(accounted.ignored, false);
   } finally {
@@ -847,12 +917,26 @@ test("R162-r3-REG-2 同回合先误调 mark_qa_topic 失败后改发合法确认
     assert.equal(accounted.committed, false);
     assert.equal((meta["session-workbench-choices"] as any)?.cards?.[cardStaged.cardId], undefined, "首读尚未晋升卡片");
 
+    // 场景延迟：15ms 后确认卡 completed 调用与正文才补齐（模拟 timeline 投影延迟，不是结果轮询）。
     await sleep(15);
     appendTimeline(h, "a1", [
       toolEntry(turnId, 3, cardInput, { callId: "call-reg-2-card" }),
       assistantEntry(turnId, 4, "请确认后我继续执行。"),
     ]);
-    await sleep(180);
+    const archive = new QaArchive(h.archiveRoot);
+    const committed = await waitUntil(async () => {
+      const snapshot = h.paseo.metadataOf("a1");
+      const doc = parseQaDocStrict(snapshot[QA_TOPICS_METADATA_KEY], "a1");
+      const topic = doc?.topics["qa-1"];
+      if (!doc || !topic || !(topic.awaiting?.cardIds ?? []).includes(cardStaged.cardId)) return false;
+      const choicesNow: any = snapshot["session-workbench-choices"];
+      if (choicesNow?.cards?.[cardStaged.cardId]?.cardId !== cardStaged.cardId) return false;
+      const stagedNow = parseQaStagedDocStrict(snapshot[QA_STAGED_METADATA_KEY], "a1");
+      if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
+      const accountedNow = await archive.isTurnAccounted("a1", turnId);
+      return accountedNow.committed === true && accountedNow.ignored === false;
+    });
+    assert.equal(committed, true, "退避重试必须在有界时间内完成确认卡晋升 + staged 清零 + archive committed 写穿");
     meta = h.paseo.metadataOf("a1");
     const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa, "确认卡与正文补齐后必须正常入栏为待确认");
@@ -866,7 +950,7 @@ test("R162-r3-REG-2 同回合先误调 mark_qa_topic 失败后改发合法确认
     staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
     assert.equal(staged?.drafts.length ?? 0, 0, "已晋升草稿清理");
     assert.equal(staged?.marks.length ?? 0, 0, "同回合失败 mark 随提交清理");
-    accounted = await new QaArchive(h.archiveRoot).isTurnAccounted("a1", turnId);
+    accounted = await archive.isTurnAccounted("a1", turnId);
     assert.equal(accounted.committed, true);
     assert.equal(accounted.ignored, false);
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
@@ -906,12 +990,24 @@ test("R162-r3-REG-3 同回合第 1 次 mark_qa_topic 失败、第 2 次成功并
     assert.equal(accounted.ignored, false, "不得因第 1 次失败提前写永久 archive.markIgnored");
     assert.equal(accounted.committed, false);
 
+    // 场景延迟：15ms 后 completed mark #2 与正文才补齐（模拟 timeline 投影延迟，不是结果轮询）。
     await sleep(15);
     appendTimeline(h, "a1", [
       markToolEntry(turnId, 3, goodMarkInput, "call-reg-3-good", { status: "completed", error: null }),
       assistantEntry(turnId, 4, answerText),
     ]);
-    await sleep(180);
+    const archive = new QaArchive(h.archiveRoot);
+    const committed = await waitUntil(async () => {
+      const snapshot = h.paseo.metadataOf("a1");
+      const doc = parseQaDocStrict(snapshot[QA_TOPICS_METADATA_KEY], "a1");
+      const topic = doc?.topics["qa-1"];
+      if (!doc || !topic || !topic.turnIds.includes(turnId)) return false;
+      const stagedNow = parseQaStagedDocStrict(snapshot[QA_STAGED_METADATA_KEY], "a1");
+      if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
+      const accountedNow = await archive.isTurnAccounted("a1", turnId);
+      return accountedNow.committed === true && accountedNow.ignored === false;
+    });
+    assert.equal(committed, true, "退避重试必须在有界时间内完成第二次标记入栏 + staged 清零 + archive committed 写穿");
     meta = h.paseo.metadataOf("a1");
     const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa, "completed mark #2 与正文补齐后必须正常入栏");
@@ -921,7 +1017,7 @@ test("R162-r3-REG-3 同回合第 1 次 mark_qa_topic 失败、第 2 次成功并
     assert.deepEqual(qa!.topics["qa-1"]!.turnIds, [turnId]);
     staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
     assert.equal(staged?.marks.length ?? 0, 0, "成功提交后本回合全部标记清理");
-    accounted = await new QaArchive(h.archiveRoot).isTurnAccounted("a1", turnId);
+    accounted = await archive.isTurnAccounted("a1", turnId);
     assert.equal(accounted.committed, true);
     assert.equal(accounted.ignored, false);
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
@@ -1019,6 +1115,7 @@ test("R162-r3-REAP-ONBEFORE onTurnBefore 主动收割旧回合：旧回合正文
     assert.equal(accounted.ignored, false);
     assert.equal(accounted.committed, false);
 
+    // 场景延迟：15ms 后旧回合正文与 completed mark 才补齐（模拟延迟落盘，不是结果轮询；随后 turnBefore 前台等待收割完整落定）。
     await sleep(15);
     appendTimeline(h, "a1", [
       markToolEntry(turnId, 2, markInput, "call-old-late-body"),
@@ -1076,19 +1173,32 @@ test("R162-r3-FINAL 退避耗尽触发 finalAttempt 终次回收：completed 无
     assert.equal(accounted.ignored, false, "退避窗口内不得提前 markIgnored");
     assert.equal(accounted.committed, false);
 
-    await sleep(160);
+    // R162-r4：等待退避耗尽终次回收的完整终态——staged marks/drafts 清零 + archive ignored 写穿 + pending journal 清理，
+    // 不得在 archive.markIgnored 落盘前用固定 sleep 抢跑断言。
+    const archive = new QaArchive(archiveRoot);
+    const finalSettled = await waitUntil(async () => {
+      const snapshot = h.paseo.metadataOf("a1");
+      if (snapshot[QA_TOPICS_METADATA_KEY] !== undefined) return false;
+      const stagedNow = parseQaStagedDocStrict(snapshot[QA_STAGED_METADATA_KEY], "a1");
+      if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
+      const accountedNow = await archive.isTurnAccounted("a1", turnId);
+      if (accountedNow.ignored !== true || accountedNow.committed !== false) return false;
+      const journalNow = await archive.loadJournal("a1");
+      return !(journalNow?.pendingTurns.includes(turnId) ?? false);
+    });
+    assert.equal(finalSettled, true, "退避耗尽终次回收必须在有界时间内完成 staged/archive ignored/journal 完整终态落定");
     meta = h.paseo.metadataOf("a1");
     assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, "终次回收后仍零 QA 主题、零假条目");
     staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
     assert.equal(staged?.marks.length ?? 0, 0, "终次回收必须清理该 turnId 孤儿 staged marks");
     assert.equal(staged?.drafts.length ?? 0, 0, "终次回收必须清理该 turnId 孤儿 staged drafts");
-    accounted = await new QaArchive(archiveRoot).isTurnAccounted("a1", turnId);
+    accounted = await archive.isTurnAccounted("a1", turnId);
     assert.equal(accounted.ignored, true, "退避耗尽必须以 archive.markIgnored 落定");
     assert.equal(accounted.committed, false);
-    const journal = await new QaArchive(archiveRoot).loadJournal("a1");
+    const journal = await archive.loadJournal("a1");
     assert.equal(journal?.pendingTurns.includes(turnId) ?? false, false, "终次回收必须清 pending journal");
     assertPillHidden(meta, "a1", now);
-    await sleep(80);
+    await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：终次回收后不得再无限重试/回亮假条目
     assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], undefined, "终次回收后不得再无限重试/回亮假条目");
     assert.equal(parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1")?.marks.length ?? 0, 0);
   } finally {
@@ -1252,7 +1362,7 @@ test("R162-r3-E1-NULL-NON-COMPLETED turn.after(null, failed/canceled/cancelled/a
       ]);
       const outcome = variant.outcome;
       await h.turnAfter("a1", null, outcome);
-      await sleep(25);
+      await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：null 非完成终态绝不迟到补提交幽灵条目/归档
       const meta = h.paseo.metadataOf("a1");
       assert.equal(JSON.stringify(meta[QA_TOPICS_METADATA_KEY]), beforeQaDump, `${variant.name}: 既有 QA 主题字节必须原样（零 committed 归档/零新主题）`);
       const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
