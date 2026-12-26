@@ -77,7 +77,7 @@ import {
   type AskGuardPending,
   type AskGuardState,
 } from "../../shared/ask-without-card.ts";
-import type { AskGuardEvaluator, AskGuardOffer, AskGuardTurnFacts } from "../ask-without-card-guard.ts";
+import { isCompleteAskGuardSnapshot, type AskGuardEvaluator, type AskGuardOffer, type AskGuardTurnFacts } from "../ask-without-card-guard.ts";
 import {
   buildGoalContinuationMessage,
   buildGoalExitMessage,
@@ -186,12 +186,13 @@ function isCompleteFastTimelineEntry(entry: unknown): entry is GoalTimelineEntry
   const hasClientMessageId = typeof item.clientMessageId === "string" && item.clientMessageId.trim().length > 0;
   return hasMessageId || hasClientMessageId;
 }
-/** R134 r3 / D5：completed 快路径只接受权威 refresh 返回的有效非空同 agent id 与预期终态（idle/closed）。 */
+/**
+ * R134 r3 / D5 + r4 / Z2：completed 快路径权威 refresh 快照与 AskGuard isCompleteFacts 同源（共享 isCompleteAskGuardSnapshot），
+ * 严格校验 id/status/显式 metadata/显式 labels（metadata/labels 必须非数组普通对象），并额外要求终态为 idle/closed。
+ */
 function isValidFastCompletedSnapshot(snapshot: unknown, agentId: string): snapshot is GoalAgentSnapshot {
-  if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
-  const candidate = snapshot as { id?: unknown; status?: unknown };
-  if (typeof candidate.id !== "string" || candidate.id.trim().length === 0 || candidate.id !== agentId) return false;
-  return candidate.status === "idle" || candidate.status === "closed";
+  if (!isCompleteAskGuardSnapshot(snapshot, agentId)) return false;
+  return snapshot.status === "idle" || snapshot.status === "closed";
 }
 
 export interface GoalTimelineEntry {
@@ -1677,6 +1678,11 @@ export class GoalEngine {
     if (this.disposed) return { handled: false };
     const entries = event.turnId === null ? rawEntries : rawEntries.filter(entry => entry.turnId === event.turnId);
     if (entries.length === 0) return { handled: false };
+    // r4/Z1：集合级完整度——当前完成回合至少含 1 条可用的 assistant_message（非空文本）才可复用快路径；
+    // 仅合法 user_message 的残缺集合无法支撑 R125 检测，必须 fail-closed 回落完整主路径重新拉取。
+    const hasUsableAssistantMessage = entries.some(entry =>
+      entry.item?.type === "assistant_message" && typeof entry.item.text === "string" && entry.item.text.trim().length > 0);
+    if (!hasUsableAssistantMessage) return { handled: false };
     const text = lastUserMessageText(entries);
     const command = text === null ? null : parseGoalCommand(text);
     if (command) return { handled: false }; // /goal 指令交给完整原链路处理（applyCommand/启动/幂等/续跑）

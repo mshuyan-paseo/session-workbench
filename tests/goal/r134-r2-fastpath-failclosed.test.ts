@@ -119,7 +119,7 @@ function installOneShotReadFault(h: Harness) {
   const originalRef = h.host.api.agents.ref.bind(h.host.api.agents);
   const fault = {
     refreshThrow: false, refreshNull: false, refreshResultOnce: undefined as any,
-    timelineThrow: false, timelineMalformedOnce: null as null | "null-entry" | "partial-entry", timelineAlwaysNull: false,
+    timelineThrow: false, timelineMalformedOnce: null as null | "null-entry" | "partial-entry" | "user-only", timelineAlwaysNull: false,
     refreshCalls: 0, timelineCalls: 0,
   };
   h.host.api.agents.ref = (agentId: string) => {
@@ -146,6 +146,14 @@ function installOneShotReadFault(h: Harness) {
           if (fault.timelineMalformedOnce !== null) {
             const kind = fault.timelineMalformedOnce;
             fault.timelineMalformedOnce = null;
+            if (kind === "user-only") {
+              return {
+                entries: [{
+                  turnId: "t-user-only", seqStart: 1, timestamp: new Date(BASE).toISOString(),
+                  item: { type: "user_message", text: "请继续推进设备管理这件事，完成后把显示名称和默认视图告诉我。", messageId: "user-only", clientMessageId: "user-only", source: "user" },
+                }],
+              };
+            }
             return { entries: kind === "null-entry" ? [null] : [{ turnId: "t-partial-entry" }] };
           }
           if (fault.timelineAlwaysNull) return { entries: [null] };
@@ -331,5 +339,57 @@ test("R134-r3-D5-02 快路径 refresh 快照 status=running（非 completed 预�
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+test("R134-r4-Z2 快路径权威快照矩阵：labels 缺省 / [] / 原始值 / null 与 metadata 缺失 / null / [] / 原始值 共 8 例全部 fail-closed 回落完整主路径处理并发新建目标", async () => {
+  const cases: Array<{ label: string; snapshot: Record<string, unknown> }> = [
+    { label: "labels-missing", snapshot: { id: MAIN, status: "idle", metadata: {} } },
+    { label: "labels-array", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: [] } },
+    { label: "labels-primitive", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: "x" } },
+    { label: "labels-null", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: null } },
+    { label: "metadata-missing", snapshot: { id: MAIN, status: "idle", labels: {} } },
+    { label: "metadata-null", snapshot: { id: MAIN, status: "idle", metadata: null, labels: {} } },
+    { label: "metadata-array", snapshot: { id: MAIN, status: "idle", metadata: [], labels: {} } },
+    { label: "metadata-primitive", snapshot: { id: MAIN, status: "idle", metadata: "x", labels: {} } },
+  ];
+  const failures: string[] = [];
+  for (const entry of cases) {
+    const h = await setup();
+    try {
+      const fault = installOneShotReadFault(h);
+      const turnId = `t-r4-${entry.label}`;
+      await beginTurn(h, turnId, `普通聊天进行中并发新建目标，首次 refresh ${entry.label}`);
+      const stalePayload = h.describe(MAIN);
+      h.host.metadata(MAIN)[GOAL_METADATA_KEY] = structuredClone(concurrentGoal());
+      fault.refreshResultOnce = { agent: entry.snapshot };
+      await finishTurnWithOutcome(h, turnId, { kind: "completed" }, "进度正常完成。", stalePayload);
+      const goal = h.host.goal(MAIN);
+      if (goal?.lastTurn?.turnId !== turnId || goal?.lastTurn?.outcome !== "completed") {
+        failures.push(`${entry.label}: goalLastTurn=${JSON.stringify(goal?.lastTurn ?? null)} refreshCalls=${fault.refreshCalls}`);
+      }
+      if (fault.refreshCalls < 2) failures.push(`${entry.label}: refreshCalls=${fault.refreshCalls} (<2)`);
+    } finally {
+      await h.cleanup();
+    }
+  }
+  assert.deepEqual(failures, [], `8 类 metadata/labels 缺失或畸形快照必须全部 fail-closed 回落完整主路径处理并发目标；旧实现吞目标明细：${failures.join(" | ")}`);
+});
+
+test("R134-r4-Z1 快路径时间线集合级完备性：合法但仅含 user_message、无任何可用 assistant_message 的残缺回合集必须 fail-closed 回落完整主路径，真实 R125 提醒不得漏发", async () => {
+  const h = await setup();
+  try {
+    const fault = installOneShotReadFault(h);
+    await beginTurn(h, "t-user-only", "请继续推进设备管理这件事，完成后把显示名称和默认视图告诉我。");
+    const stalePayload = h.describe(MAIN);
+    fault.timelineMalformedOnce = "user-only";
+    await finishTurnWithOutcome(h, "t-user-only", { kind: "completed" }, ASK_TEXT, stalePayload);
+    assert.equal(fault.timelineMalformedOnce, null, "一次性仅 user_message 的残缺回合集已被快路径读到");
+    assert.ok(fault.timelineCalls >= 2, `仅 user_message 无可用 assistant_message 的合法残缺回合集不得走快路径（实际 timelineCalls=${fault.timelineCalls}）`);
+    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX));
+    assert.equal(sends.length, 1, "回落完整主路径重读含 assistant_message 的真实回合后，真实 R125 纯聊天提醒必须命中一次，不得漏发");
+    assert.ok(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], "提醒命中后写入去重状态");
+  } finally {
+    await h.cleanup();
   }
 });

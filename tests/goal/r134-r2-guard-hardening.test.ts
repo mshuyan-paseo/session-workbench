@@ -128,6 +128,18 @@ test("R134-r2-Y1-06 正向对照：完整权威 agent（有效 id + 显式 metad
   } finally { await guard.dispose(); }
 });
 
+test("R134-r4-Z2-FACTS-01 isCompleteFacts 同源收紧：metadata:null 不再算完整事实，必须回退权威自取并识别 worker-role 静默", async () => {
+  await runIncompleteFactsCase((snapshot, entries) => ({
+    snapshot: { ...snapshot, metadata: null }, entries, assistantText: ASK_TEXT, turnId: "t1",
+  }), { worker: true, expectOffer: false, expectRefetch: 0 });
+});
+
+test("R134-r4-Z2-FACTS-02 isCompleteFacts 同源收紧：labels:null 不再算完整事实，必须回退权威自取并识别 worker-role 静默", async () => {
+  await runIncompleteFactsCase((snapshot, entries) => ({
+    snapshot: { ...snapshot, labels: null }, entries, assistantText: ASK_TEXT, turnId: "t1",
+  }), { worker: true, expectOffer: false, expectRefetch: 0 });
+});
+
 test("R134-r2-Y3-01 槽位有界硬租期：底层 Promise 永不落定时默认 30s 上限可注入，短租期到期强制回收并打脱敏诊断日志，后续新评估恢复可用", async () => {
   const gates: Array<ReturnType<typeof deferred<any>>> = [];
   const settings = {

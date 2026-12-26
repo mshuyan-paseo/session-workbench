@@ -97,6 +97,38 @@ export interface AskGuardTurnFacts {
   turnId?: string | null;
 }
 
+export type CompleteAskGuardSnapshot = AskGuardAgentSnapshot & {
+  id: string;
+  status: string;
+  metadata: Readonly<Record<string, unknown>>;
+  labels: Readonly<Record<string, unknown>>;
+};
+
+function isExplicitPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * R134 r4 / Z2：完整 facts 与 GoalEngine 快路径权威快照校验的唯一同源合同。
+ * 必须是纯对象且含：非空有效同 agentId 的 id、非空 string status、显式自有 metadata 与 labels，
+ * 且 metadata/labels 均为非数组普通对象（null/数组/原始值/缺省/继承属性全部 fail-closed）。
+ */
+export function isCompleteAskGuardSnapshot(snapshot: unknown, agentId: string): snapshot is CompleteAskGuardSnapshot {
+  if (!isExplicitPlainRecord(snapshot)) return false;
+  if (typeof agentId !== "string" || agentId.length === 0) return false;
+  if (typeof snapshot.id !== "string" || snapshot.id.length === 0 || snapshot.id !== agentId) return false;
+  if (typeof snapshot.status !== "string" || snapshot.status.length === 0) return false;
+  if (!Object.prototype.hasOwnProperty.call(snapshot, "metadata") || !isExplicitPlainRecord(snapshot.metadata)) return false;
+  if (!Object.prototype.hasOwnProperty.call(snapshot, "labels") || !isExplicitPlainRecord(snapshot.labels)) return false;
+  return true;
+}
+
 type RaceResult<T> =
   | { kind: "value"; value: T }
   | { kind: "error"; error: unknown }
@@ -407,17 +439,8 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
   /** R134 SW-H2：判断调用方提供的事实是否足以直接复用；任一关键字段缺失/畸形均回退自取。 */
   private isCompleteFacts(facts: AskGuardTurnFacts | undefined, agentId: string): facts is AskGuardTurnFacts {
     if (!facts || typeof facts !== "object") return false;
-    const snapshot = facts.snapshot;
-    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
-    if (typeof snapshot.status !== "string") return false;
-    // R134 r2 / Y1：仅完整权威 agent 字段（有效 id + 显式 metadata + 显式 labels）才允许复用；
-    // 缺任一项（含旧闭包只带 status/部分字段）一律 fail-closed 回退权威自取，避免 worker-role 漏判误报。
-    if (typeof snapshot.id !== "string" || snapshot.id.length === 0 || snapshot.id !== agentId) return false;
-    const record = snapshot as Record<string, unknown>;
-    if (!Object.prototype.hasOwnProperty.call(record, "metadata") || record.metadata === undefined) return false;
-    if (record.metadata !== null && (typeof record.metadata !== "object" || Array.isArray(record.metadata))) return false;
-    if (!Object.prototype.hasOwnProperty.call(record, "labels") || record.labels === undefined) return false;
-    if (record.labels !== null && (typeof record.labels !== "object" || Array.isArray(record.labels))) return false;
+    // R134 r2 / Y1 + r4 / Z2：与快路径权威快照共用同一严格合同；labels/metadata 的 null/数组/原始值/缺省一律不完整。
+    if (!isCompleteAskGuardSnapshot(facts.snapshot, agentId)) return false;
     // 完整可用时间线/本回合条目事实必须是“非空 entries”；空数组、缺 entries、仅 assistantText 都不算完整，必须回退自取。
     if (!Array.isArray(facts.entries) || facts.entries.length === 0) return false;
     return true;
