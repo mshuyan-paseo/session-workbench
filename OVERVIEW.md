@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.4（2026-12-27）
 
 - **R161 + R163 r4 / 跨机终审唯一修复引入 `F-01c` 单调水位架构根治（在同一分支 `feat/r161-qa-auto-advance-next-topic` 上于 `4ce2989c` 之后追加单笔普通提交，不 amend/rebase/force；版本保持 `0.8.1`，详见 `REQUIREMENTS.md` REQ-73 与仓外 `artifacts/work-242-sw-r161/report-242-SW-r161-r1.md`）**：
   - **主防线 `docRevision` 整帧丢弃 + 次防线仅对确认外部结算立墓碑（`client/qa/qa-focus-flow.ts` + `client/qa/qa-focus.tsx`）**：`QaFocusFlowState` 新增 `highestDocRevision: number`（`leave`/`manualLeave` 归零），`qa-focus.tsx` 传入权威 `qaDoc?.revision` 与 `settledTopicIds`（`settledAt !== null`）。入站有限正整数 `docRevision < state.highestDocRevision` 时整帧零副作用丢弃；无/同 `docRevision` 场景下仅对入站非活跃且满足 `incomingRev > (prevKnownRev ?? 0)` 或 `settledTopicIds.has(id)` 的话题写墓碑，彻底杜绝早于话题诞生前的合法旧快照误给 `qa-3` 写永久墓碑导致提前退回漏题。
