@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
+import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
 
 /**
  * R145 问答面板 v3 共享权威契约（零 Node/RN 副作用，服务端/客户端/跨仓向量共用）。
@@ -29,9 +29,9 @@ export const QA_LIMITS = {
   maxTurnIdLength: 128,
   maxMetaTurnRefsPerTopic: 8,
   maxReviewItems: 40,
-  maxAwaitingCardsPerTopic: 4,
+  maxAwaitingCardsPerTopic: MAX_AWAITING_CARDS_PER_TOPIC,
   maxCardBindingsPerTopic: 64,
-  maxStagedDrafts: 8,
+  maxStagedDrafts: MAX_CHOICE_CARDS_PER_TURN,
   maxMetadataBytes: 64 * 1024,
   maxStagingBytes: 64 * 1024,
   maxTopicSeq: 999_999_999,
@@ -297,15 +297,87 @@ export function newStagedDoc(agentId: string): QaStagedDoc {
   return { version: 1, agentId, nextStageSeq: 0, updatedAt: 0, drafts: [] };
 }
 
-/** 纯 JSON 归一化（触发所有 getter/toJSON/Proxy 并拦截循环/BigInt/不可序列化）。 */
-export function normalizeQaRawJson(raw: unknown): { ok: true; value: unknown } | { ok: false } {
+type PlainFail = { ok: false };
+type PlainOk = { ok: true; value: unknown };
+
+/**
+ * R145-r2 D3：零副作用严格普通数据克隆。
+ * 只读取自有属性描述符（描述符本身不触发 getter）；任何访问器、Symbol 键、自定义/类原型、
+ * 继承可枚举键、不可序列化值、循环引用、稀疏/带额外属性的数组一律 fail-closed，绝不调用 getter/toJSON。
+ */
+function cloneStrictPlainData(value: unknown, stack: Set<object>, depth: number): PlainOk | PlainFail {
+  if (depth > 64) return { ok: false };
+  if (value === null) return { ok: true, value: null };
+  const type = typeof value;
+  if (type === "string" || type === "boolean") return { ok: true, value };
+  if (type === "number") return Number.isFinite(value) ? { ok: true, value } : { ok: false };
+  if (type !== "object") return { ok: false };
+  const obj = value as object;
+  if (stack.has(obj)) return { ok: false };
+  let proto: object | null;
+  let keys: PropertyKey[];
   try {
-    const serialized = JSON.stringify(raw);
-    if (typeof serialized !== "string") return { ok: false };
-    return { ok: true, value: JSON.parse(serialized) as unknown };
+    proto = Object.getPrototypeOf(obj);
+    keys = Reflect.ownKeys(obj);
+  } catch { return { ok: false }; }
+  stack.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      if (proto !== Array.prototype) return { ok: false };
+      const lengthDesc = Object.getOwnPropertyDescriptor(obj, "length");
+      if (!lengthDesc || typeof lengthDesc.value !== "number" || !Number.isInteger(lengthDesc.value) || lengthDesc.value < 0 || lengthDesc.value > 1_000_000) return { ok: false };
+      const length = lengthDesc.value;
+      if (keys.length !== length + 1) return { ok: false };
+      const out: unknown[] = [];
+      for (let i = 0; i < length; i += 1) {
+        const key = String(i);
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || desc.get !== undefined || desc.set !== undefined || !desc.enumerable || !("value" in desc)) return { ok: false };
+        const child = cloneStrictPlainData(desc.value, stack, depth + 1);
+        if (!child.ok) return { ok: false };
+        out.push(child.value);
+      }
+      for (const key of keys) {
+        if (key === "length") continue;
+        if (typeof key !== "string" || !/^(?:0|[1-9]\d*)$/.test(key) || Number(key) >= length) return { ok: false };
+      }
+      return { ok: true, value: out };
+    }
+    if (proto !== Object.prototype && proto !== null) return { ok: false };
+    // 继承可枚举键（含被污染到 Object.prototype 或自定义原型上的键）一律拒绝
+    if (proto !== null) {
+      try {
+        if (Object.keys(proto).length > 0) return { ok: false };
+        if (Object.getOwnPropertySymbols(proto).some(sym => Object.getOwnPropertyDescriptor(proto, sym)?.enumerable)) return { ok: false };
+      } catch { return { ok: false }; }
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      if (typeof key !== "string") return { ok: false };
+      let desc: PropertyDescriptor | undefined;
+      try { desc = Object.getOwnPropertyDescriptor(obj, key); } catch { return { ok: false }; }
+      if (!desc || desc.get !== undefined || desc.set !== undefined || !desc.enumerable || !("value" in desc)) return { ok: false };
+      const child = cloneStrictPlainData(desc.value, stack, depth + 1);
+      if (!child.ok) return { ok: false };
+      Object.defineProperty(out, key, { value: child.value, enumerable: true, writable: true, configurable: true });
+    }
+    return { ok: true, value: out };
   } catch {
     return { ok: false };
+  } finally {
+    stack.delete(obj);
   }
+}
+
+/** 纯数据归一化（零 getter 副作用；严格普通对象/数组 + 整档 UTF-8 字节守卫）。 */
+export function normalizeQaRawJson(raw: unknown, maxBytes: number = QA_LIMITS.maxMetadataBytes): { ok: true; value: unknown } | { ok: false } {
+  let cloned: PlainOk | PlainFail;
+  try { cloned = cloneStrictPlainData(raw, new Set<object>(), 0); } catch { return { ok: false }; }
+  if (!cloned.ok) return { ok: false };
+  let bytes = Number.POSITIVE_INFINITY;
+  try { bytes = qaDocBytes(cloned.value); } catch { return { ok: false }; }
+  if (!Number.isFinite(bytes) || bytes > maxBytes) return { ok: false };
+  return { ok: true, value: cloned.value };
 }
 
 function rawObjectTopicKeysAreValid(raw: unknown): boolean {
@@ -339,7 +411,7 @@ export function parseQaDocStrict(raw: unknown, expectedAgentId?: string): QaDoc 
 
 export function parseQaStagedDocStrict(raw: unknown, expectedAgentId?: string): QaStagedDoc | null {
   if (raw === undefined || raw === null) return null;
-  const normalized = normalizeQaRawJson(raw);
+  const normalized = normalizeQaRawJson(raw, QA_LIMITS.maxStagingBytes);
   if (!normalized.ok) return null;
   let parsed: ReturnType<typeof qaStagedDocSchema.safeParse>;
   try { parsed = qaStagedDocSchema.safeParse(normalized.value); } catch { return null; }
@@ -356,7 +428,7 @@ export function projectQaReview(raw: unknown, expectedAgentId: string, now: numb
   if (raw === undefined || raw === null) return null;
   if (typeof expectedAgentId !== "string" || expectedAgentId.length === 0) return null;
   if (typeof now !== "number" || !Number.isFinite(now)) return null;
-  const normalized = normalizeQaRawJson(raw);
+  const normalized = normalizeQaRawJson(raw, QA_LIMITS.maxMetadataBytes);
   if (!normalized.ok) return null;
   const value = normalized.value;
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -364,10 +436,51 @@ export function projectQaReview(raw: unknown, expectedAgentId: string, now: numb
   // envelope + review 严格校验（完整 topics 由 R145 writer 保证；此处不因 topics 体量影响消费者）
   const envelope = qaReviewEnvelopeSchema.safeParse(record);
   if (!envelope.success) return null;
+  if (!reviewTopicsEnvelopeIsWellFormed(record.topics)) return null;
   const doc = envelope.data as unknown as QaDoc;
   if (doc.version !== 1 || doc.agentId !== expectedAgentId || doc.archivedAt !== null) return null;
   if (doc.review.items.some(it => !(it.unreadAssistant || it.awaitingExpiresAt !== null))) return null;
   return effectiveReviewOfDoc(doc, now);
+}
+
+const REVIEW_TOPIC_KEYS = Object.keys(qaTopicSchema.shape);
+const REVIEW_AWAITING_KEYS = ["cardIds", "expiresAt"];
+const REVIEW_BINDING_KEYS = ["cardId", "callId", "turnId", "attachedAt"];
+const REVIEW_TOPIC_KEY_SET = new Set(REVIEW_TOPIC_KEYS);
+const REVIEW_AWAITING_KEY_SET = new Set(REVIEW_AWAITING_KEYS);
+const REVIEW_BINDING_KEY_SET = new Set(REVIEW_BINDING_KEYS);
+
+function isPlainRecordShape(value: unknown, allowedKeys: Set<string>, requiredKeys: readonly string[]): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value as Record<string, unknown>);
+  for (const key of keys) if (!allowedKeys.has(key)) return false;
+  for (const key of requiredKeys) if (!keys.includes(key)) return false;
+  return true;
+}
+
+/**
+ * R145-r2 D3：轻量 envelope 也必须验证 topics 是严格普通对象映射、每个主题对象只含契约已知键且结构键齐全，
+ * 避免 topics:null/"abc"/[] 或嵌套未知键被静默当成「无待办」。仍不对标题长度/数量做完整重校验，
+ * 以保持 R146/R147 轻量读取不被超长正文拖累，并保留既有 canonical 向量语义。
+ */
+function reviewTopicsEnvelopeIsWellFormed(topics: unknown): boolean {
+  if (!topics || typeof topics !== "object" || Array.isArray(topics)) return false;
+  const record = topics as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!qaTopicIdSchema.safeParse(key).success) return false;
+    const topic = record[key];
+    if (!isPlainRecordShape(topic, REVIEW_TOPIC_KEY_SET, REVIEW_TOPIC_KEYS)) return false;
+    if (topic.topicId !== key) return false;
+    if (topic.awaiting !== null) {
+      if (!isPlainRecordShape(topic.awaiting, REVIEW_AWAITING_KEY_SET, REVIEW_AWAITING_KEYS)) return false;
+      if (!Array.isArray(topic.awaiting.cardIds)) return false;
+    }
+    if (!Array.isArray(topic.cardBindings)) return false;
+    for (const binding of topic.cardBindings) {
+      if (!isPlainRecordShape(binding, REVIEW_BINDING_KEY_SET, REVIEW_BINDING_KEYS)) return false;
+    }
+  }
+  return true;
 }
 
 const qaReviewEnvelopeSchema = z.object({

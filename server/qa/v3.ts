@@ -165,6 +165,8 @@ export function createQaV3Handlers(options: QaV3Options) {
   const retryStates = new Map<string, RetryState>();
   const expiryTimers = new Map<string, unknown>();
   const jobs = new Map<string, Promise<void>>();
+  // R145-r2 D5：同 agent+topic+clientRequestId 的并发追问复用同一在途 Promise，杜绝双发。
+  const followUpInflight = new Map<string, Promise<QaControlOutput>>();
   let recoveryTimer: unknown = null;
   let recoveryInFlight: Promise<void> | null = null;
 
@@ -883,8 +885,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       };
       nextQa = enforceQaSize({ ...nextQa, review: deriveReview(nextQa, docUpdatedAt, alertRevision) });
       void existingTopicList;
-      // 先写归档（失败只告警不阻塞提交）
-      try { await archive.appendRound(agentId, topicId, archivedRound, docUpdatedAt); } catch (error) { warn("问答原文归档写入失败（将回源 timeline）", error); }
+      // R145-r2 D1：归档只是可回源缓存，必须在 metadata 原子提交成功后写穿；此处绝不先落盘 archive。
       const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: nextQa };
       if (choicesChanged) {
         const validatedChoices = choicesDocSchema.parse(nextChoices);
@@ -901,7 +902,13 @@ export function createQaV3Handlers(options: QaV3Options) {
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "done", turnId, qa: committed.qa };
     }
-    try { await archive.markCommitted(agentId, turnId, Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId))?.topicId ?? "qa-1"); } catch { /* non fatal */ }
+    const committedTopic = Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId));
+    const committedTopicId = committedTopic?.topicId ?? "qa-1";
+    // R145-r2 D1：setMetadata 成功是唯一权威真相；随后幂等写穿归档并按当前 topic.turnIds 清理陈旧残片。
+    try {
+      await archive.appendRound(agentId, committedTopicId, archivedRound, committed.qa.updatedAt, committedTopic?.turnIds ?? [turnId]);
+    } catch (error) { warn("问答原文归档写入失败（将回源 timeline）", error); }
+    try { await archive.markCommitted(agentId, turnId, committedTopicId); } catch { /* non fatal */ }
     await clearPendingTurnJournal(agentId, turnId);
     scheduleExpiry(agentId, committed.qa);
     if (committed.choicesChanged && !disposed) {
@@ -1250,8 +1257,12 @@ export function createQaV3Handlers(options: QaV3Options) {
         const patch: Record<string, unknown> = {};
         const at = now();
         if (docs.qa && docs.qa.archivedAt === null) {
-          const nextQa: QaDoc = { ...docs.qa, archivedAt: at, revision: docs.qa.revision + 1, updatedAt: Math.max(at, docs.qa.updatedAt + 1) };
-          nextQa.review = deriveReview(nextQa, nextQa.updatedAt, nextQa.review.alertRevision);
+          // R145-r2 D2：归档前统一按归档后新 updatedAt 归一化（清理其间到期的 awaiting、重算 review/settled/revision）。
+          const targetUpdatedAt = Math.max(at, docs.qa.updatedAt + 1);
+          const normalized = normalizeForNow(docs.qa, targetUpdatedAt);
+          const base = normalized.doc;
+          const nextQa: QaDoc = { ...base, archivedAt: at, revision: base.revision + 1, updatedAt: Math.max(targetUpdatedAt, base.updatedAt) };
+          nextQa.review = deriveReview(nextQa, nextQa.updatedAt, base.review.alertRevision);
           patch[QA_TOPICS_METADATA_KEY] = qaDocSchema.parse(nextQa);
         }
         if (docs.staged && docs.staged.drafts.length > 0) {
@@ -1274,25 +1285,26 @@ export function createQaV3Handlers(options: QaV3Options) {
 
   /* ------------------------------- RPC: control ------------------------------- */
 
-  const getTopic = async (agentId: string, topicId: string, cursorRaw: string | undefined, context: PluginHandlerContext): Promise<QaControlOutput> => {
-    const snap = await refreshAgent(agentId);
-    if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在或无法核验" };
-    let docs: Docs;
-    try { docs = readDocs(snap.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
-    const qa = docs.qa;
-    if (!qa || !Object.hasOwn(qa.topics, topicId)) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
-    const topic = qa.topics[topicId]!;
+  /**
+   * R145-r2 D1/D7：按 topic.turnIds 解析权威可见归档轮次（严格裁剪陈旧/失败回合残片）。
+   * 缺失轮次回源时间线并幂等写穿；get_topic/get/imageRead 共用同一路径，保证展示的图片始终可读。
+   */
+  const resolveEffectiveTopic = async (
+    agentId: string,
+    topic: QaTopic,
+    opts: { writeThrough?: boolean } = {},
+  ): Promise<{ effectiveTopic: ArchivedTopic | null; allowedCount: number; initialAllowedCount: number; backfilled: number; unavailable: number }> => {
+    const writeThrough = opts.writeThrough !== false;
+    const allowedTurnIds = [...topic.turnIds];
+    const allowed = new Set(allowedTurnIds);
     let archivedTopic: ArchivedTopic | null = null;
-    try { archivedTopic = await archive.loadTopic(agentId, topicId); } catch { archivedTopic = null; }
-    const initialRoundCount = archivedTopic?.rounds.length ?? 0;
-    const orderedTurnIds: string[] = [];
-    for (const id of [...(archivedTopic?.allTurnIds ?? []), ...topic.turnIds]) {
-      if (!orderedTurnIds.includes(id)) orderedTurnIds.push(id);
-    }
+    try { archivedTopic = await archive.loadTopic(agentId, topic.topicId); } catch { archivedTopic = null; }
+    const archivedAllowed = (archivedTopic?.rounds ?? []).filter(r => allowed.has(r.turnId));
+    const initialAllowedCount = archivedAllowed.length;
+    const effectiveRounds: ArchivedRound[] = archivedAllowed.map(r => ({ ...r }));
     let backfilled = 0;
     let unavailable = 0;
-    const effectiveRounds: ArchivedRound[] = [...(archivedTopic?.rounds ?? [])];
-    for (const turnId of orderedTurnIds) {
+    for (const turnId of allowedTurnIds) {
       if (effectiveRounds.some(r => r.turnId === turnId)) continue;
       const read = await readTurnEntries(agentId, turnId);
       if (read.status !== "found") { unavailable += 1; continue; }
@@ -1301,18 +1313,36 @@ export function createQaV3Handlers(options: QaV3Options) {
       const idx = effectiveRounds.findIndex(r => r.turnId === turnId);
       if (idx >= 0) effectiveRounds[idx] = round; else effectiveRounds.push(round);
       backfilled += 1;
-      // 归档写穿失败不阻塞本次响应：内存里的刚回源原文仍可用于展示/取图。
-      try { await archive.appendRound(agentId, topicId, round, topic.updatedAt); } catch (error) { warn("问答原文回源归档失败（非致命）", error); }
+      if (writeThrough) {
+        try { await archive.appendRound(agentId, topic.topicId, round, topic.updatedAt, allowedTurnIds); } catch (error) { warn("问答原文回源归档失败（非致命）", error); }
+      }
     }
-    if (effectiveRounds.length === 0) {
+    if (writeThrough && archivedTopic && archivedTopic.rounds.some(r => !allowed.has(r.turnId))) {
+      try { await archive.pruneRounds(agentId, topic.topicId, allowedTurnIds, topic.updatedAt); } catch (error) { warn("问答原文陈旧残片清理失败（非致命）", error); }
+    }
+    if (effectiveRounds.length === 0) return { effectiveTopic: null, allowedCount: allowedTurnIds.length, initialAllowedCount, backfilled, unavailable };
+    const effectiveTopic: ArchivedTopic = {
+      version: 1, agentId, topicId: topic.topicId, allTurnIds: allowedTurnIds.filter(id => effectiveRounds.some(r => r.turnId === id)), rounds: effectiveRounds, updatedAt: topic.updatedAt,
+    };
+    return { effectiveTopic, allowedCount: allowedTurnIds.length, initialAllowedCount, backfilled, unavailable };
+  };
+
+  const getTopic = async (agentId: string, topicId: string, cursorRaw: string | undefined, context: PluginHandlerContext): Promise<QaControlOutput> => {
+    const snap = await refreshAgent(agentId);
+    if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在或无法核验" };
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+    const qa = docs.qa;
+    if (!qa || !Object.hasOwn(qa.topics, topicId)) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+    const topic = qa.topics[topicId]!;
+    const resolved = await resolveEffectiveTopic(agentId, topic, { writeThrough: true });
+    const { effectiveTopic, backfilled, unavailable, initialAllowedCount } = resolved;
+    if (!effectiveTopic) {
       return {
         ok: true, action: "get_topic", topicMeta: metaOf(topic), rounds: [], nextCursor: null,
         source: "timeline", contextComplete: false,
       };
     }
-    const effectiveTopic: ArchivedTopic = {
-      version: 1, agentId, topicId, allTurnIds: orderedTurnIds, rounds: effectiveRounds, updatedAt: topic.updatedAt,
-    };
     const cards = docs.choices?.cards;
     const rendered = renderArchivedTopic(effectiveTopic, cards);
     const start = cursorRaw !== undefined ? Number(cursorRaw) : 0;
@@ -1331,8 +1361,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       index += 1;
     }
     const nextCursor = index < rendered.rounds.length ? String(index) : null;
-    const contextComplete = unavailable === 0 && rendered.rounds.length >= orderedTurnIds.length;
-    const source = backfilled > 0 ? (initialRoundCount > 0 ? "mixed" as const : "timeline" as const) : "archive" as const;
+    const contextComplete = unavailable === 0 && rendered.rounds.length >= resolved.allowedCount;
+    const source = backfilled > 0 ? (initialAllowedCount > 0 ? "mixed" as const : "timeline" as const) : "archive" as const;
     void context;
     return { ok: true, action: "get_topic", topicMeta: metaOf(topic), rounds: page, nextCursor, source, contextComplete };
   };
@@ -1346,7 +1376,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!topic) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
     let archivedTopic: ArchivedTopic | null = null;
     try { archivedTopic = await archive.loadTopic(agentId, topicId); } catch { /* ignore */ }
-    const ids = new Set<string>([...(archivedTopic?.allTurnIds ?? []), ...topic.turnIds]);
+    const allowedTurnIds = [...topic.turnIds];
+    const ids = new Set<string>(allowedTurnIds);
     let refreshed = 0;
     let missing = 0;
     for (const turnId of ids) {
@@ -1354,9 +1385,12 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (read.status !== "found") { missing += 1; continue; }
       const turn = extractTurnContext(read.entries, turnId);
       try {
-        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt);
+        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt, allowedTurnIds);
         refreshed += 1;
       } catch { missing += 1; }
+    }
+    if (archivedTopic && archivedTopic.rounds.some(r => !ids.has(r.turnId))) {
+      try { await archive.pruneRounds(agentId, topicId, allowedTurnIds, topic.updatedAt); } catch { missing += 1; }
     }
     return { ok: true, action: "refresh_topic", refreshed, contextComplete: missing === 0 };
   };
@@ -1537,7 +1571,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     return { ok: false, code: "INVALID_ARGUMENT", error: sanitizeText(error) };
   };
 
-  const followUp = async (agentId: string, input: Extract<QaControlInput, { action: "follow_up" }>): Promise<QaControlOutput> => {
+  const followUpSingle = async (agentId: string, input: Extract<QaControlInput, { action: "follow_up" }>): Promise<QaControlOutput> => {
     const rawText = input.text;
     if (typeof rawText !== "string" || rawText.trim().length === 0) return { ok: false, code: "INVALID_INPUT", error: "追问内容不能为空" };
     if (Array.from(rawText).length > 8000) return { ok: false, code: "INVALID_INPUT", error: "追问内容过长（最多 8000 字）" };
@@ -1674,6 +1708,16 @@ export function createQaV3Handlers(options: QaV3Options) {
     };
   };
 
+  const followUp = async (agentId: string, input: Extract<QaControlInput, { action: "follow_up" }>): Promise<QaControlOutput> => {
+    if (!input.clientRequestId) return followUpSingle(agentId, input);
+    const key = `${agentId}\u0000${input.topicId}\u0000${input.clientRequestId}`;
+    const existing = followUpInflight.get(key);
+    if (existing) return existing;
+    const task = followUpSingle(agentId, input);
+    followUpInflight.set(key, task);
+    try { return await task; } finally { if (followUpInflight.get(key) === task) followUpInflight.delete(key); }
+  };
+
   const compensateFollowUp = async (agentId: string, topicId: string, messageId: string, rawText: string, comp: Compensation): Promise<void> => {
     await tx.run(agentId, async t => {
       const snap = await refreshAgent(agentId);
@@ -1681,7 +1725,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       const docs = readDocs(snap.metadata, agentId);
       if (!docs.qa || !Object.hasOwn(docs.qa.topics, topicId) || docs.qa.archivedAt !== null) return;
       const at = now();
-      const work = docs.qa;
+      // R145-r2 D2：补偿写回前同样先归一化已到期 awaiting，再做 schema/提交。
+      const work = normalizeForNow(docs.qa, at).doc;
       const current = work.topics[topicId]!;
       // 若期间已有新回合提交/推进，则不再用旧快照覆盖新状态
       if (current.revision !== comp.topicRevision) return;
@@ -1764,20 +1809,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     let docs: Docs;
     try { docs = readDocs(snap.metadata, input.agentId); } catch { return { ok: false, code: "NOT_FOUND" }; }
     if (!docs.qa || !Object.hasOwn(docs.qa.topics, input.topicId)) return { ok: false, code: "NOT_FOUND" };
-    let archivedTopic: ArchivedTopic | null = null;
-    try { archivedTopic = await archive.loadTopic(input.agentId, input.topicId); } catch { archivedTopic = null; }
-    if (!archivedTopic && docs.qa.topics[input.topicId]) {
-      // 归档缺失时只读回源该主题的 turnIds（不写盘亦可）
-      const topic = docs.qa.topics[input.topicId]!;
-      const rounds: ArchivedRound[] = [];
-      for (const turnId of topic.turnIds) {
-        const read = await readTurnEntries(input.agentId, turnId);
-        if (read.status !== "found") continue;
-        const turn = extractTurnContext(read.entries, turnId);
-        rounds.push({ turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser });
-      }
-      archivedTopic = { version: 1, agentId: input.agentId, topicId: input.topicId, allTurnIds: [...topic.turnIds], rounds, updatedAt: topic.updatedAt };
-    }
+    const topicForRead = docs.qa.topics[input.topicId]!;
+    // R145-r2 D7：与 get_topic 共用同一解析路径——归档存在旧轮次但新轮次写穿缺失时也回源时间线（只读），
+    // 严格按 topic.turnIds 裁剪，绝不因旧归档文件存在而让已展示的新图 NOT_FOUND。
+    const { effectiveTopic: archivedTopic } = await resolveEffectiveTopic(input.agentId, topicForRead, { writeThrough: false });
     if (!archivedTopic) return { ok: false, code: "NOT_FOUND" };
     const rendered = renderArchivedTopic(archivedTopic, docs.choices?.cards);
     const source = rendered.imageSources.find(s => s.turnId === input.turnId && s.blockIndex === input.block && s.turnId === input.turnId);

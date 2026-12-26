@@ -73,21 +73,25 @@ function isProgrammaticMessageId(messageId: string | undefined): boolean {
   return NOISE_MESSAGE_ID_PREFIXES.some(prefix => messageId.startsWith(prefix));
 }
 
-const TEMPLATE_TITLES = [
-  /^【会话目标】/,
-  /^【会话目标续跑/,
-  /^【会话需求】/,
-  /^【需求看守】/,
-  /^【需求提醒】/,
-  /^【跨会话目标接力】/,
-  /^【提问未发卡\s*·\s*自检】/,
-];
-
-/** 整条文本是否为已知程序生成模板（不是只要行首出现关键词就删真实用户引用）。 */
+/**
+ * 整条文本是否为已知程序生成模板：标题前缀只是必要条件，必须同时命中真实模板正文特征；
+ * 用户正常提问「【会话目标】为什么不更新？」「【提问未发卡 · 自检】是什么」绝不整条丢弃。
+ */
 export function isKnownInjectedTemplate(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length === 0) return false;
-  if (TEMPLATE_TITLES.some(re => re.test(trimmed))) return true;
+  if (/^【会话目标】/.test(trimmed)) {
+    return /接力继续|你有一个进行中的目标|自动续跑|继续执行(?:会话)?目标|<\/?session-goal>|目标模式/.test(trimmed);
+  }
+  if (/^【会话目标续跑/.test(trimmed)) {
+    return /继续执行|自动继续|<\/?session-goal>|目标模式|无需重复|执行以下|续跑正文/.test(trimmed);
+  }
+  if (/^【(?:会话需求|需求看守|需求提醒|跨会话目标接力)】/.test(trimmed)) {
+    return /继续推进|已停滞|未关闭|请继续|执行需求|需求模式|跨会话接力|自动提醒正文|无需重复/.test(trimmed);
+  }
+  if (/^【提问未发卡\s*·\s*自检】/.test(trimmed)) {
+    return /漏发卡|request_user_choices|需要发卡|自检提醒|自检正文/.test(trimmed);
+  }
   if (trimmed.startsWith("[跨主机实时负载]") || trimmed.startsWith("[跨主机弹性调度]")) {
     const hasTemplateBody = /仅会话数观测|共\s*\d+\s*台|可承接主机提醒|若无待派任务可忽略本提醒|【可承接主机提醒】|可达在线主机/.test(trimmed);
     if (hasTemplateBody) return true;
@@ -95,7 +99,7 @@ export function isKnownInjectedTemplate(text: string): boolean {
   return false;
 }
 
-/** 剥离 XML 成对噪音块（支持同名嵌套/跨行/属性/多块），保留块外真实文字。 */
+/** 剥离整段边界上的真实 XML 注入噪音块（独立成行/整段）；问句正文里引用的标签片段保留。 */
 function stripTagBlocks(input: string, tag: string): { text: string; changed: boolean } {
   const openRe = new RegExp(`<${tag}\\b[^>]*>`, "gi");
   const closeRe = new RegExp(`</${tag}\\s*>`, "gi");
@@ -111,6 +115,16 @@ function stripTagBlocks(input: string, tag: string): { text: string; changed: bo
     tokens.push({ kind: "close", start, end: start + m[0].length });
   }
   tokens.sort((a, b) => a.start - b.start);
+  const isBoundaryStart = (start: number): boolean => {
+    let i = start - 1;
+    while (i >= 0 && (input[i] === " " || input[i] === "\t" || input[i] === "\r")) i -= 1;
+    return i < 0 || input[i] === "\n";
+  };
+  const isBoundaryEnd = (end: number): boolean => {
+    let i = end;
+    while (i < input.length && (input[i] === " " || input[i] === "\t" || input[i] === "\r")) i += 1;
+    return i >= input.length || input[i] === "\n";
+  };
   const ranges: Array<{ start: number; end: number }> = [];
   const stack: Array<{ start: number }> = [];
   for (const token of tokens) {
@@ -121,10 +135,10 @@ function stripTagBlocks(input: string, tag: string): { text: string; changed: bo
     }
     const opened = stack.pop();
     if (!opened) continue;
-    if (stack.length === 0) ranges.push({ start: opened.start, end: token.end });
+    if (stack.length === 0 && isBoundaryStart(opened.start) && isBoundaryEnd(token.end)) ranges.push({ start: opened.start, end: token.end });
   }
-  // 未闭合的开标签保守移除到文本末尾（系统注入不得泄漏为原文）。
-  for (const leftover of stack) ranges.push({ start: leftover.start, end: input.length });
+  // 仅独立成行的未闭合系统注入标签保守移除到文本末尾；用户问句中的片段保持原文。
+  for (const leftover of stack) if (isBoundaryStart(leftover.start)) ranges.push({ start: leftover.start, end: input.length });
   if (ranges.length === 0) return { text: input, changed: false };
   ranges.sort((a, b) => a.start - b.start);
   let out = "";
@@ -178,23 +192,35 @@ export function stripInjectedNoise(rawText: string, options: { messageId?: strin
   const input = typeof rawText === "string" ? rawText : "";
   if (input.length === 0) return { text: "", changed: false, hasRealContent: false };
   if (isProgrammaticMessageId(options.messageId)) return { text: "", changed: true, hasRealContent: false };
-  let changed = false;
   let text = input;
+  // 1) 先解析宿主机尾部真实信封（只匹配文本最末尾的自闭合标记，不会命中反引号/围栏代码）。
   const env = parseTrailingEnvelopes(text);
   if (env.changed) {
-    changed = true;
     text = env.rest + env.kept.join("");
   }
+  // 2) 围栏代码块与行内反引号整体占位保护：标签/模板规则永不触碰代码引用。
+  const protectedSpans: string[] = [];
+  const masked = text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`/g, span => {
+    const idx = protectedSpans.length;
+    protectedSpans.push(span);
+    return `\uE000SWQA_CODE_${idx}\uE001`;
+  });
+  const restore = (value: string): string => value.replace(/\uE000SWQA_CODE_(\d+)\uE001/g, (_whole, idx: string) => protectedSpans[Number(idx)] ?? "");
+  let work = masked;
+  let structuralChanged = env.changed;
   for (const tag of ["agent-notification", "paseo-message", "paseo-system"]) {
     for (let round = 0; round < 8; round += 1) {
-      const stripped = stripTagBlocks(text, tag);
+      const stripped = stripTagBlocks(work, tag);
       if (!stripped.changed) break;
-      text = stripped.text;
-      changed = true;
+      work = stripped.text;
+      structuralChanged = true;
     }
   }
-  const residualSelfClosing = text.replace(/<paseo-message\b[^>]*\/>/gi, "");
-  if (residualSelfClosing !== text) { text = residualSelfClosing; changed = true; }
+  // 残留 Paseo 自闭合信封标记（带真实 kind/message-id/length 属性）；代码块已占位保护。
+  const residualSelfClosing = work.replace(/<paseo-message\b[^>]*(?:kind|message-id|length)\s*=\s*["'][^"']*["'][^>]*\/>/gi, "");
+  if (residualSelfClosing !== work) { work = residualSelfClosing; structuralChanged = true; }
+  text = restore(work);
+  const changed = structuralChanged || text !== input;
   if (isKnownInjectedTemplate(text)) return { text: "", changed: true, hasRealContent: false };
   if (text.trim().length === 0) return { text: "", changed, hasRealContent: false };
   return { text, changed, hasRealContent: true };

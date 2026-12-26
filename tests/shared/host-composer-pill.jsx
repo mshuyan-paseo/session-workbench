@@ -51,6 +51,15 @@ export function HostComposerPill({ icon, label, title, disabled = false, onPress
     offerAnchor(element);
     return () => { if (typeof releaseAnchor === 'function') releaseAnchor(element); };
   }, [offerAnchor, releaseAnchor]);
+  // R145-r2 D12：键盘 Escape 关闭弹层后同步解除宿主被动的悬停/按压 high-light，
+  // 避免触屏/残留指针使胶囊在弹层关闭后永久停在 raised(surface2) 背景。
+  useEffect(() => {
+    const onKeyDown = event => {
+      if (event?.key === 'Escape') { setHovered(false); setPressed(false); }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const resolvedTitle = typeof title === 'string' && title.trim() ? title.trim() : undefined;
   const fallback = typeof label === 'string' && label.trim() ? label.trim() : frame?.title;
   const accessibilityLabel = resolvedTitle ?? fallback ?? undefined;

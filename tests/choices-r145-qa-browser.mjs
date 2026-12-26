@@ -154,6 +154,41 @@ function secondaryScenario() {
   };
 }
 
+function fiveCardsScenario() {
+  const now = Date.now();
+  const expiresAt = now + 600_000;
+  const cardIds = ['c-21', 'c-22', 'c-23', 'c-24', 'c-25'];
+  const cards = {};
+  for (const cardId of cardIds) {
+    cards[cardId] = cardOf(cardId, `同回合待选 ${cardId}`, [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }], {
+      items: [{ id: `opt-${cardId}`, label: `方案 ${cardId}`, defaultChecked: true }],
+    });
+  }
+  return {
+    topics: [topicOf(30, { title: '同回合五张待选卡', updatedAt: now - 100, awaiting: { cardIds, expiresAt } })],
+    choices: { version: 1, agentId: 'a1', nextSeq: 26, archivedAt: null, updatedAt: now, cards },
+    rounds: { 'qa-30': [{ turnId: 't-five', blocks: [{ kind: 'text', role: 'user', text: '请一次给出五个待确认项。' }, { kind: 'text', role: 'assistant', text: '请依次查看以下五张待选卡并确认。' }] }] },
+  };
+}
+
+function sixteenImagesScenario() {
+  const now = Date.now();
+  const blocks = [{ kind: 'text', role: 'user', text: '请一次展示十六张流程图。' }, { kind: 'text', role: 'assistant', text: '以下是十六张本地图片原文，均可点击查看大图。' }];
+  for (let i = 1; i <= 16; i += 1) blocks.push({ kind: 'image', role: 'assistant', alt: `流程图 ${i}`, fileName: `diagram-${i}.png` });
+  return {
+    topics: [topicOf(20, { title: '十六张本地图', updatedAt: now - 100 })],
+    rounds: { 'qa-20': [{ turnId: 't-imgs', blocks }] },
+  };
+}
+
+function legacyChoicesInput() {
+  return {
+    title: '旧版待确认：请选择发布方式', mode: 'single', allowNote: true,
+    items: [{ id: 'fast', label: '快速发布', defaultChecked: true }, { id: 'safe', label: '稳妥发布' }],
+    actions: [{ id: 'ok', label: '确认', kind: 'primary', submitsSelections: true }],
+  };
+}
+
 async function openClient(view, pageErrors) {
   const context = await browser.newContext({
     viewport: view.viewport,
@@ -501,6 +536,198 @@ for (const view of VIEWPORTS) {
         throw error;
       }
       assert.deepEqual(pageErrors, [], `${tag} 显式 secondary 零 console/page error: ${pageErrors.join('\n')}`);
+    });
+  }
+
+  await check(`${tag}: D5 追问草稿持有稳定 clientRequestId，响应丢失后重试幂等不重复发送`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      await seed(page, view, mainScenario());
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
+      const input = page.locator('[data-testid="qa-followup-input"]');
+      await input.fill('请确认幂等重试不会重复发送');
+      await page.evaluate(() => window.fixture.dropNextQaV3Response('follow_up'));
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.locator('[data-testid="qa-focus-error"]').waitFor({ state: 'visible' });
+      const first = await page.evaluate(() => ({ sends: window.fixture.qaV3FollowSends.slice(), calls: window.fixture.qaV3Calls.map(c => c.input).filter(c => c.action === 'follow_up'), open: window.fixture.openAgentCalls.length }));
+      assert.equal(first.sends.length, 1, '丢失响应前服务端已真实发送一次');
+      assert.equal(first.calls.length, 1);
+      assert.equal(typeof first.calls[0].clientRequestId, 'string');
+      assert.ok(first.calls[0].clientRequestId.length >= 8, '追问 RPC 必须携带稳定 clientRequestId');
+      assert.equal(await input.inputValue(), '请确认幂等重试不会重复发送', '失败后草稿保留');
+      assert.equal(await focus(page).isVisible(), true, '响应丢失留在专注页可重试');
+      // 同一草稿直接重试：必须复用同一 clientRequestId，服务端幂等回放成功且不新增真实发送
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const after = await page.evaluate(() => ({ sends: window.fixture.qaV3FollowSends.slice(), calls: window.fixture.qaV3Calls.map(c => c.input).filter(c => c.action === 'follow_up'), open: window.fixture.openAgentCalls }));
+      assert.equal(after.calls.length, 2, '重试确实再次调用 RPC');
+      assert.equal(after.calls[1].clientRequestId, first.calls[0].clientRequestId, '同草稿重试 clientRequestId 稳定不变');
+      assert.equal(after.sends.length, 1, '幂等重试不得产生第二次真实发送');
+      assert.equal(after.sends[0].messageId, `session-workbench:qa:follow:qa-2:${first.calls[0].clientRequestId}`);
+      assert.deepEqual(after.open.at(-1), { agentId: 'a1', serverId: 's1' });
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} D5 零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  await check(`${tag}: D6 存量 choices / qa-answers 单独存在（无 QA v3 键）仍点亮胶囊并可在专注页完成暂缓/提交/标已读`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      // ---- 存量 session-workbench-choices 单独存在 ----
+      await page.evaluate(({ input, mode }) => {
+        const fixture = window.fixture;
+        fixture.resetUiHost?.();
+        fixture.resetQaV3?.();
+        fixture.setTheme(mode);
+        localStorage.removeItem('choices.test.meta.a1');
+        fixture.seedCards('a1', [{ input, opts: { cardId: 'c-legacy' } }]);
+      }, { input: legacyChoicesInput(), mode: view.mode });
+      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button'));
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 1', '仅存量 choices 待选也点亮「问答 · 1」');
+      const legacyMeta = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
+      assert.equal(legacyMeta['session-workbench-qa'], undefined, '回归场景不得预置 QA v3 键');
+      assert.ok(legacyMeta['session-workbench-choices'], '仅 choices 文档存在');
+      await pill(page).click();
+      const legacyRow = panel(page).locator('[data-testid="qa-inbox-row-legacy-choice-c-legacy"]');
+      await legacyRow.waitFor({ state: 'visible' });
+      assert.equal((await legacyRow.innerText()).trim(), '旧版待确认：请选择发布方式');
+      await legacyRow.click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-legacy"]').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('[data-testid="qa-focus-primary"]').isVisible(), true);
+      const defer = page.locator('[data-testid="qa-focus-defer"]');
+      assert.equal((await defer.innerText()).trim(), '暂不处理');
+      await defer.click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const afterDefer = await page.evaluate(() => ({ meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'), submitCalls: window.fixture.submitCalls.slice(), open: window.fixture.openAgentCalls.slice() }));
+      assert.equal(afterDefer.submitCalls.filter(c => c.action === 'submit').length, 0, '存量卡暂不处理不提交');
+      assert.equal(afterDefer.meta['session-workbench-choices'].cards['c-legacy'].submission, null);
+      assert.equal(afterDefer.open.length, 1);
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-legacy-choice-c-legacy"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-legacy"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-primary"]').click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const afterSubmit = await page.evaluate(() => ({ meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'), submitCalls: window.fixture.submitCalls.slice(), open: window.fixture.openAgentCalls.slice() }));
+      const legacySubmit = afterSubmit.submitCalls.filter(c => c.action === 'submit').at(-1);
+      assert.ok(legacySubmit && legacySubmit.cardId === 'c-legacy' && legacySubmit.actionId === 'ok', '存量卡经旧 choices 控制 RPC 真实提交');
+      assert.deepEqual(legacySubmit.selectedIds, ['fast'], '携带默认勾选 fast');
+      assert.ok(afterSubmit.meta['session-workbench-choices'].cards['c-legacy'].submission, '存量 choices 卡写入 submission');
+      assert.equal(afterSubmit.meta['session-workbench-qa'], undefined, '存量兼容不伪造 QA v3 文档');
+      assert.equal(afterSubmit.open.length, 2);
+      assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '清零无轻提示');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="qa-v3-pills"] button'));
+
+      // ---- 存量 session-workbench-qa-answers 未读单独存在 ----
+      await page.evaluate(() => {
+        const fixture = window.fixture;
+        localStorage.removeItem('choices.test.meta.a1');
+        fixture.seedQaAnswers('a1', [{ answerId: 'qa-1', question: '旧版问题：发布前要检查什么？', answer: '旧版回答原文：**先核对配置**，再灰度发布。', detail: '旧版依据详情', read: false }]);
+      });
+      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button'));
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 1', '仅存量 qa-answers 未读也点亮「问答 · 1」');
+      const legacyMeta2 = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
+      assert.equal(legacyMeta2['session-workbench-qa'], undefined);
+      await pill(page).click();
+      const legacyAnswerRow = panel(page).locator('[data-testid="qa-inbox-row-legacy-answer-qa-1"]');
+      await legacyAnswerRow.waitFor({ state: 'visible' });
+      assert.equal((await legacyAnswerRow.innerText()).trim(), '旧版问题：发布前要检查什么？');
+      await legacyAnswerRow.click();
+      await focus(page).waitFor({ state: 'visible' });
+      const legacyText = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
+      assert.ok(legacyText.includes('旧版问题：发布前要检查什么？') && legacyText.includes('先核对配置') && legacyText.includes('旧版依据详情'), '旧版问答原文/依据完整展示');
+      await page.locator('[data-testid="qa-mark-read"]').click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const afterRead = await page.evaluate(() => ({ meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'), qaCalls: window.fixture.qaCalls.slice(), open: window.fixture.openAgentCalls.slice() }));
+      assert.ok(afterRead.qaCalls.some(c => c.action === 'mark_read' && c.answerId === 'qa-1'), '旧版问答已读走旧控制 RPC');
+      assert.equal(Object.keys(afterRead.meta['session-workbench-qa-answers'].items ?? {}).length, 0, '旧版未读条目已标已读移除');
+      assert.equal(afterRead.meta['session-workbench-qa'], undefined);
+      assert.equal(afterRead.open.length, 3);
+      await page.waitForFunction(() => !document.querySelector('[data-testid="qa-v3-pills"] button'));
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} D6 存量兼容零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  if (tag === 'desktop-light' || tag === 'mobile-dark') {
+    await check(`${tag}: D9 同回合 5 张成功卡全部可见于专注页（不截断到 4）`, async () => {
+      const pageErrors = [];
+      const { context, page } = await openClient(view, pageErrors);
+      try {
+        await seed(page, view, fiveCardsScenario());
+        await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button'));
+        assert.equal((await pill(page).innerText()).trim(), '问答 · 1');
+        await pill(page).click();
+        await panel(page).locator('[data-testid="qa-inbox-row-qa-30"]').click();
+        await focus(page).waitFor({ state: 'visible' });
+        await page.locator('[data-testid="qa-focus-card-c-25"]').waitFor({ state: 'visible' });
+        const cards = page.locator('[data-testid^="qa-focus-card-c-"]');
+        assert.equal(await cards.count(), 5, '五张待选卡全部渲染');
+        for (const id of ['c-21', 'c-22', 'c-23', 'c-24', 'c-25']) assert.equal(await page.locator(`[data-testid="qa-focus-card-${id}"]`).isVisible(), true, `${id} 可见`);
+        await page.locator('[data-testid="qa-focus-primary"]').click();
+        await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+        const after = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions.slice(), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+        assert.equal(after.subs.at(-1).cardId, 'c-21');
+        const qaDoc = after.meta['session-workbench-qa'];
+        assert.deepEqual(qaDoc.topics['qa-30'].awaiting.cardIds, ['c-22', 'c-23', 'c-24', 'c-25'], '提交首张后保留其余四张');
+        assert.equal((await page.locator('[data-testid="qa-return-notice-next"]').innerText()).trim(), '还有 1 条待查看 · 看下一条', '同一主题仍有剩余 4 张卡，按待处理主题计数仍为 1');
+        await context.close();
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+      assert.deepEqual(pageErrors, [], `${tag} D9 零 console/page error: ${pageErrors.join('\n')}`);
+    });
+
+    await check(`${tag}: D10 十六张图全量加载后点开第 1/8/9/16 张大图预览均正常（活跃 Blob URL 严禁被淘汰撤销）`, async () => {
+      const pageErrors = [];
+      const { context, page } = await openClient(view, pageErrors);
+      try {
+        await seed(page, view, sixteenImagesScenario());
+        await pill(page).click();
+        await panel(page).locator('[data-testid="qa-inbox-row-qa-20"]').click();
+        await focus(page).waitFor({ state: 'visible' });
+        // 同一回合前两块是 user/assistant 文本，图片位于 block 索引 2..17。
+        const last = page.locator('[data-testid="qa-image-t-imgs-17"]');
+        await last.waitFor({ state: 'visible' });
+        const ids = [2, 9, 10, 17];
+        const thumbInfos = [];
+        for (const idx of ids) {
+          const loc = page.locator(`[data-testid="qa-image-t-imgs-${idx}"]`);
+          await loc.waitFor({ state: 'visible' });
+          const info = await loc.evaluate(el => { const img = el.querySelector('img'); return img ? { src: img.src, w: img.naturalWidth, complete: img.complete } : null; });
+          assert.ok(info && info.src.startsWith('blob:') && info.w > 0, `block ${idx} 缩略图 Blob URL 仍存活并已解码: ${JSON.stringify(info)}`);
+          thumbInfos.push(info);
+          await loc.scrollIntoViewIfNeeded();
+          await loc.click();
+          const preview = page.locator('[data-testid="qa-image-preview"]');
+          await preview.waitFor({ state: 'visible' });
+          await page.waitForFunction(() => { const img = document.querySelector('[data-testid="qa-image-preview"] img'); return !!img && img.complete && img.naturalWidth > 0; }, null, { timeout: 4000 }).catch(() => {});
+          const pinfo = await preview.locator('img').evaluate(img => ({ src: img.src, w: img.naturalWidth, h: img.naturalHeight, complete: img.complete }));
+          assert.ok(pinfo.src.startsWith('blob:') && pinfo.w > 0 && pinfo.h > 0, `block ${idx} 大图预览必须正常解码（URL 不得已被撤销）: ${JSON.stringify(pinfo)}`);
+          await page.keyboard.press('Escape');
+          await preview.waitFor({ state: 'detached' });
+        }
+        assert.equal(new Set(thumbInfos.map(i => i.src)).size, 4, '不同图片各自独立 Blob URL');
+        assert.equal((await page.evaluate(() => window.fixture.qaImageCalls.length)), 16, '十六张图逐一按位置 token 懒加载');
+        await context.close();
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+      assert.deepEqual(pageErrors, [], `${tag} D10 零 console/page error: ${pageErrors.join('\n')}`);
     });
   }
 }

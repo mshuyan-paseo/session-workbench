@@ -6,13 +6,14 @@ import {
 } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { QA_FOCUS_SCREEN_ID, QA_TOPICS_METADATA_KEY, parseQaDocStrict, type QaDoc } from "../../shared/qa-contract.ts";
-import { deriveQaInboxView } from "./qa-model.ts";
+import { deriveUnifiedQaInbox } from "./qa-model.ts";
 
-function useQaDoc(agentId: string): { doc: QaDoc | null; rawPresent: boolean } {
-  const raw = useAgent(agentId, (agent: any) => agent?.metadata?.[QA_TOPICS_METADATA_KEY]) as unknown;
+function useQaDoc(agentId: string): { doc: QaDoc | null; rawPresent: boolean; metadata: Record<string, unknown> | undefined } {
+  const metadata = useAgent(agentId, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
+  const raw = metadata?.[QA_TOPICS_METADATA_KEY];
   const rawPresent = raw !== undefined && raw !== null;
   const doc = useMemo(() => (raw === undefined || raw === null ? null : parseQaDocStrict(raw, agentId)), [raw, agentId]);
-  return { doc, rawPresent };
+  return { doc, rawPresent, metadata };
 }
 
 function useQaNow(doc: QaDoc | null): number {
@@ -44,9 +45,9 @@ function fontOf(theme: PluginTheme) {
  * 仅历史已处理 → 安静 foregroundMuted「问答」；无数据/损坏 fail-closed 隐藏。
  */
 export function QaInboxPill({ agentId, openPopover, theme }: PluginComposerPillItemProps) {
-  const { doc } = useQaDoc(agentId);
+  const { doc, metadata } = useQaDoc(agentId);
   const now = useQaNow(doc);
-  const view = useMemo(() => deriveQaInboxView(doc, now), [doc, now]);
+  const view = useMemo(() => deriveUnifiedQaInbox(metadata, agentId, doc, now), [metadata, agentId, doc, now]);
   const hasPending = view.active.some(entry => entry.pending);
   const activeCount = view.active.length;
   const color = hasPending ? theme.colors.statusWarning : activeCount > 0 ? theme.colors.accent : theme.colors.foregroundMuted;
@@ -56,7 +57,7 @@ export function QaInboxPill({ agentId, openPopover, theme }: PluginComposerPillI
     }
     return QaInboxIcon;
   }, [color]);
-  if (!doc || doc.archivedAt !== null) return null;
+  if ((!doc && !metadata) || (doc && doc.archivedAt !== null)) return null;
   if (activeCount === 0 && view.processed.length === 0) return null;
   const label = activeCount > 0 ? `问答 · ${activeCount}` : "问答";
   return (
@@ -75,9 +76,9 @@ export function QaInboxPill({ agentId, openPopover, theme }: PluginComposerPillI
  * 右上角「已处理（最近 10 条）」默认收起，可展开回看。
  */
 export function QaInboxPanel({ agentId, theme, layout, close, openScreen }: PluginComposerPillPopoverProps) {
-  const { doc } = useQaDoc(agentId);
+  const { doc, metadata } = useQaDoc(agentId);
   const now = useQaNow(doc);
-  const view = useMemo(() => deriveQaInboxView(doc, now), [doc, now]);
+  const view = useMemo(() => deriveUnifiedQaInbox(metadata, agentId, doc, now), [metadata, agentId, doc, now]);
   const [processedOpen, setProcessedOpen] = useState(false);
   const c = theme.colors;
   const { base, sm, lineH } = fontOf(theme);
@@ -86,7 +87,7 @@ export function QaInboxPanel({ agentId, theme, layout, close, openScreen }: Plug
     try { close?.(); } catch { /* ignore */ }
     openScreen({ screenId: QA_FOCUS_SCREEN_ID, params: { agentId, topicId } });
   };
-  if (!doc) {
+  if (!doc && !metadata) {
     return (
       <View testID="qa-inbox-root" style={{ width: "100%", padding: compact ? 16 : 12 }}>
         <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH }}>问答暂不可用</Text>
@@ -111,21 +112,21 @@ export function QaInboxPanel({ agentId, theme, layout, close, openScreen }: Plug
       <ScrollView style={{ maxHeight: compact ? 420 : 380 }} contentContainerStyle={{ gap: 2 }}>
         {view.active.length === 0 ? (
           <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, paddingHorizontal: 8, paddingVertical: 10 }}>暂无待处理</Text>
-        ) : view.active.map(({ topic, pending }) => (
+        ) : view.active.map(item => (
           <Pressable
-            key={topic.topicId}
-            testID={`qa-inbox-row-${topic.topicId}`}
+            key={item.id}
+            testID={`qa-inbox-row-${item.id}`}
             accessibilityRole="button"
-            accessibilityLabel={topic.title}
-            onPress={() => open(topic.topicId)}
+            accessibilityLabel={item.title}
+            onPress={() => open(item.id)}
             style={({ pressed }) => ({
               minHeight: compact ? 44 : 38, flexDirection: "row", alignItems: "center", gap: 10,
               paddingHorizontal: 8, paddingVertical: compact ? 10 : 8, borderRadius: 8,
               backgroundColor: pressed ? c.surface1 : "transparent",
             })}
           >
-            <View testID={`qa-inbox-row-${topic.topicId}-dot`} style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: pending ? c.statusWarning : c.accent, flexShrink: 0 }} />
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: base, lineHeight: lineH }}>{topic.title}</Text>
+            <View testID={`qa-inbox-row-${item.id}-dot`} style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: item.pending ? c.statusWarning : c.accent, flexShrink: 0 }} />
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: base, lineHeight: lineH }}>{item.title}</Text>
           </Pressable>
         ))}
         {processedOpen && view.processed.length > 0 ? (

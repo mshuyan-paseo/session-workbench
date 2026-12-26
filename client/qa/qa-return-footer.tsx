@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useAgent, type PluginChatFooterItemProps } from "@getpaseo/plugin/client";
 import { QA_FOCUS_SCREEN_ID, QA_TOPICS_METADATA_KEY, parseQaDocStrict, type QaDoc } from "../../shared/qa-contract.ts";
-import { deriveQaInboxView } from "./qa-model.ts";
+import { deriveUnifiedQaInbox } from "./qa-model.ts";
 import { clearQaReturnNotice, useQaReturnNotice } from "./qa-return-notice.ts";
 
 /**
@@ -13,14 +13,15 @@ import { clearQaReturnNotice, useQaReturnNotice } from "./qa-return-notice.ts";
 export function QaReturnNoticeFooter({ agentId, host, theme, layout, openScreen }: PluginChatFooterItemProps) {
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const notice = useQaReturnNotice(hostId, agentId);
-  const raw = useAgent(agentId, (agent: any) => agent?.metadata?.[QA_TOPICS_METADATA_KEY]) as unknown;
+  const metadata = useAgent(agentId, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
+  const raw = metadata?.[QA_TOPICS_METADATA_KEY];
   const doc = useMemo<QaDoc | null>(() => (raw === undefined || raw === null ? null : parseQaDocStrict(raw, agentId)), [raw, agentId]);
   const now = Date.now();
-  const view = useMemo(() => deriveQaInboxView(doc, now + 1), [doc, now]);
-  if (!notice || !doc || doc.archivedAt !== null) return null;
-  const actionable = view.active.filter(entry => entry.pending || entry.topic.unreadAssistant);
+  const view = useMemo(() => deriveUnifiedQaInbox(metadata, agentId, doc, now + 1), [metadata, agentId, doc, now]);
+  if (!notice) return null;
+  const actionable = view.active;
   if (actionable.length === 0) return null;
-  const next = actionable[0]!.topic;
+  const nextId = actionable[0]!.id;
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
@@ -37,7 +38,7 @@ export function QaReturnNoticeFooter({ agentId, host, theme, layout, openScreen 
         testID="qa-return-notice-next"
         accessibilityRole="button"
         accessibilityLabel={`还有 ${actionable.length} 条待查看 · 看下一条`}
-        onPress={() => openScreen({ screenId: QA_FOCUS_SCREEN_ID, params: { agentId, topicId: next.topicId } })}
+        onPress={() => openScreen({ screenId: QA_FOCUS_SCREEN_ID, params: { agentId, topicId: nextId } })}
         style={({ pressed }) => ({
           minHeight: compact ? 40 : 32, paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8,
           backgroundColor: pressed ? c.surface1 : "transparent", justifyContent: "center", alignItems: "center",

@@ -58,7 +58,7 @@ test("R145 contract: 新键/版本/限额与 newQaDoc/newStagedDoc 基线", () =
   assert.equal(QA_LIMITS.maxActiveTopics, 30);
   assert.equal(QA_LIMITS.maxProcessedTopics, 10);
   assert.equal(QA_LIMITS.maxMetaTurnRefsPerTopic, 8);
-  assert.equal(QA_LIMITS.maxAwaitingCardsPerTopic, 4);
+  assert.equal(QA_LIMITS.maxAwaitingCardsPerTopic, 8, "R145-r2 D9：与单回合 choices 暂存/成功上限统一为 8");
   const doc = newQaDoc("a1");
   assert.equal(qaDocSchema.safeParse(doc).success, true);
   assert.deepEqual(doc.review, { alertRevision: 0, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] });

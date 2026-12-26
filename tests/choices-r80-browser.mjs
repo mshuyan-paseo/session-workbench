@@ -126,6 +126,8 @@ async function prepare(page, { mode, compact }) {
       { title: 'R80 待确认胶囊直接复用宿主 ComposerPill', status: 'in_progress' },
       { title: 'R80 重要胶囊排在前面', status: 'pending' },
     ]);
+    // R145-r2 D6：真实回归存量 choices 单独存在，同时保留新 QA v3；c-1 由 v3 awaiting 接管不重复计数。
+    window.fixture.seedChoices('a1', [{ input, opts: { cardId: 'c-1' } }]);
     window.fixture.seedQaV3Pending('a1', input.title);
   }, { mode, compact, input: multiInput('R80 四胶囊同屏：请选择要写入日报的内容') });
   await page.evaluate(() => window.fixture.seedAnnotationDraft('a1', 'R80 批注草稿：验证第四枚胶囊'));
@@ -458,7 +460,20 @@ try {
           await pendingPanel(page).waitFor({ state: 'detached' });
           await page.locator('[data-host-pill-popover="true"]').waitFor({ state: 'detached' });
           assert.equal(await pending.getAttribute('data-host-popover-open'), null, '关闭后退出打开态');
+          // 根因：触屏/键盘 Escape 关闭时指针仍停在胶囊上，宿主被动 hover 高亮必须同步清理；真实指针移开为额外保障。
+          await page.mouse.move(1, 1);
           await waitBackground(page, expectedSurface1);
+        });
+        await check(`R80 ${tag}: R145-r2 D6 存量 choices 单独存在（移除 QA v3 键）胶囊与弹层仍可用`, async () => {
+          await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
+          const pending = pendingButton(page);
+          await pending.waitFor({ state: 'visible' });
+          assert.equal((await pending.innerText()).trim(), '问答 · 1', '仅 legacy session-workbench-choices 活跃卡也点亮胶囊计数');
+          await pending.click();
+          await pendingPanel(page).locator('[data-testid="qa-inbox-row-legacy-choice-c-1"]').waitFor({ state: 'visible' });
+          assert.equal(await pendingPanel(page).getByText('R80 四胶囊同屏：请选择要写入日报的内容', { exact: true }).count(), 1, '旧版 choices 卡片标题由兼容层展示');
+          await page.keyboard.press('Escape');
+          await pendingPanel(page).waitFor({ state: 'detached' });
         });
       } catch (error) {
         const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));

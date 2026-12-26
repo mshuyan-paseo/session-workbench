@@ -24,6 +24,9 @@ export const RESOLVE_CHOICES_TOOL = "resolve_user_choices";
 export const CHOICES_RPC_NAME = "session-workbench.choices.control";
 /** 每会话保留最近卡片数（未提交且未过期的活跃待确认卡不淘汰；已提交/已撤回/已过期未提交卡超限时可淘汰）。 */
 export const MAX_CARDS = 20;
+/** R145-r2 D9：单回合可暂存/同主题可待选的成功卡上限唯一权威（choices 暂存、QA awaiting、reconcile 共用）。 */
+export const MAX_CHOICE_CARDS_PER_TURN = 8;
+export const MAX_AWAITING_CARDS_PER_TOPIC = MAX_CHOICE_CARDS_PER_TURN;
 /** 默认 TTL（小时），ttlHours 1–168 可调。 */
 export const DEFAULT_TTL_HOURS = 72;
 /** 条目较多时提供「全选/全不选」的阈值。 */

@@ -74,9 +74,28 @@ function boundedRecord<T>(record: Record<string, T>, max: number): Record<string
 
 export class QaArchive {
   readonly root: string;
+  /** R145-r2 S2：按 agentId 串行互斥队列，避免 index/topic/journal 并发读改写丢失更新或 Windows rename 竞争。 */
+  private readonly agentQueues = new Map<string, Promise<void>>();
 
   constructor(root: string) {
     this.root = root;
+  }
+
+  private runExclusive<T>(agentId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.agentQueues.get(agentId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.then(() => gate);
+    this.agentQueues.set(agentId, tail);
+    return (async () => {
+      await previous.catch(() => {});
+      try {
+        return await task();
+      } finally {
+        release();
+        if (this.agentQueues.get(agentId) === tail) this.agentQueues.delete(agentId);
+      }
+    })();
   }
 
   private agentDir(agentId: string): string {
@@ -133,25 +152,31 @@ export class QaArchive {
   }
 
   async markCommitted(agentId: string, turnId: string, topicId: string): Promise<void> {
-    const index = await this.loadIndex(agentId);
-    index.committedTurns[turnId] = topicId;
-    index.ignoredTurnIds = index.ignoredTurnIds.filter(id => id !== turnId);
-    await this.saveIndex(agentId, index);
+    await this.runExclusive(agentId, async () => {
+      const index = await this.loadIndex(agentId);
+      index.committedTurns[turnId] = topicId;
+      index.ignoredTurnIds = index.ignoredTurnIds.filter(id => id !== turnId);
+      await this.saveIndex(agentId, index);
+    });
   }
 
   async markIgnored(agentId: string, turnId: string): Promise<void> {
-    const index = await this.loadIndex(agentId);
-    if (!Object.hasOwn(index.committedTurns, turnId) && !index.ignoredTurnIds.includes(turnId)) {
-      index.ignoredTurnIds.push(turnId);
-      await this.saveIndex(agentId, index);
-    }
+    await this.runExclusive(agentId, async () => {
+      const index = await this.loadIndex(agentId);
+      if (!Object.hasOwn(index.committedTurns, turnId) && !index.ignoredTurnIds.includes(turnId)) {
+        index.ignoredTurnIds.push(turnId);
+        await this.saveIndex(agentId, index);
+      }
+    });
   }
 
   async setBaselineEstablished(agentId: string): Promise<void> {
-    const index = await this.loadIndex(agentId);
-    if (index.baselineEstablished === true) return;
-    index.baselineEstablished = true;
-    await this.saveIndex(agentId, index);
+    await this.runExclusive(agentId, async () => {
+      const index = await this.loadIndex(agentId);
+      if (index.baselineEstablished === true) return;
+      index.baselineEstablished = true;
+      await this.saveIndex(agentId, index);
+    });
   }
 
   async isBaselineEstablished(agentId: string): Promise<boolean> {
@@ -170,18 +195,46 @@ export class QaArchive {
   }
 
   async saveTopic(agentId: string, topic: ArchivedTopic): Promise<void> {
-    await this.writeJsonAtomic(this.topicFile(agentId, topic.topicId), topic);
+    await this.runExclusive(agentId, async () => {
+      await this.writeJsonAtomic(this.topicFile(agentId, topic.topicId), topic);
+    });
   }
 
-  async appendRound(agentId: string, topicId: string, round: ArchivedRound, updatedAt: number): Promise<void> {
-    const existing = await this.loadTopic(agentId, topicId);
-    const topic: ArchivedTopic = existing ?? { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
-    const idx = topic.rounds.findIndex(r => r.turnId === round.turnId);
-    if (idx >= 0) topic.rounds[idx] = round;
-    else topic.rounds.push(round);
-    if (!topic.allTurnIds.includes(round.turnId)) topic.allTurnIds.push(round.turnId);
-    topic.updatedAt = updatedAt;
-    await this.saveTopic(agentId, topic);
+  /**
+   * 幂等写穿单个归档回合（成功后按时间线写穿，失败仅告警）。
+   * R145-r2 D1：allowedTurnIds 提供时严格裁剪为当前 topic.turnIds 的子集，清理陈旧/失败回合残片。
+   */
+  async appendRound(agentId: string, topicId: string, round: ArchivedRound, updatedAt: number, allowedTurnIds?: readonly string[]): Promise<void> {
+    await this.runExclusive(agentId, async () => {
+      const existing = await this.loadTopic(agentId, topicId);
+      const topic: ArchivedTopic = existing ?? { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
+      if (allowedTurnIds !== undefined) {
+        const allowed = new Set(allowedTurnIds);
+        topic.rounds = topic.rounds.filter(r => allowed.has(r.turnId));
+        topic.allTurnIds = topic.allTurnIds.filter(id => allowed.has(id));
+      }
+      const idx = topic.rounds.findIndex(r => r.turnId === round.turnId);
+      if (idx >= 0) topic.rounds[idx] = round;
+      else topic.rounds.push(round);
+      if (!topic.allTurnIds.includes(round.turnId)) topic.allTurnIds.push(round.turnId);
+      // allTurnIds 只描述实际存在的归档轮次（按 rounds 顺序），防止陈旧残片影响排序。
+      topic.allTurnIds = topic.rounds.map(r => r.turnId);
+      topic.updatedAt = updatedAt;
+      await this.writeJsonAtomic(this.topicFile(agentId, topic.topicId), topic);
+    });
+  }
+
+  /** R145-r2 D1：只保留当前 topic.turnIds 允许的归档轮次，清理陈旧/失败回合残片。 */
+  async pruneRounds(agentId: string, topicId: string, allowedTurnIds: readonly string[], updatedAt: number): Promise<void> {
+    await this.runExclusive(agentId, async () => {
+      const existing = await this.loadTopic(agentId, topicId);
+      if (!existing) return;
+      const allowed = new Set(allowedTurnIds);
+      const rounds = existing.rounds.filter(r => allowed.has(r.turnId));
+      const allTurnIds = rounds.map(r => r.turnId);
+      if (rounds.length === existing.rounds.length && allTurnIds.length === existing.allTurnIds.length && allTurnIds.every((id, i) => id === existing.allTurnIds[i])) return;
+      await this.writeJsonAtomic(this.topicFile(agentId, topicId), { ...existing, rounds, allTurnIds, updatedAt });
+    });
   }
 
   async loadJournal(agentId: string): Promise<QaJournal | null> {
@@ -191,22 +244,28 @@ export class QaArchive {
   }
 
   async saveJournal(agentId: string, journal: QaJournal): Promise<void> {
-    journal.pendingTurns = journal.pendingTurns.slice(-32);
-    await this.writeJsonAtomic(join(this.agentDir(agentId), "journal.json"), journal);
+    await this.runExclusive(agentId, async () => {
+      journal.pendingTurns = journal.pendingTurns.slice(-32);
+      await this.writeJsonAtomic(join(this.agentDir(agentId), "journal.json"), journal);
+    });
   }
 
   async recordOutbound(agentId: string, record: OutboundRecord): Promise<void> {
-    const index = await this.loadIndex(agentId);
-    index.outbound[record.messageId] = record;
-    await this.saveIndex(agentId, index);
+    await this.runExclusive(agentId, async () => {
+      const index = await this.loadIndex(agentId);
+      index.outbound[record.messageId] = record;
+      await this.saveIndex(agentId, index);
+    });
   }
 
   async updateOutbound(agentId: string, messageId: string, patch: Partial<OutboundRecord>): Promise<void> {
-    const index = await this.loadIndex(agentId);
-    const current = index.outbound[messageId];
-    if (!current) return;
-    index.outbound[messageId] = { ...current, ...patch };
-    await this.saveIndex(agentId, index);
+    await this.runExclusive(agentId, async () => {
+      const index = await this.loadIndex(agentId);
+      const current = index.outbound[messageId];
+      if (!current) return;
+      index.outbound[messageId] = { ...current, ...patch };
+      await this.saveIndex(agentId, index);
+    });
   }
 
   async findOutboundByClientRequestId(agentId: string, topicId: string, clientRequestId: string): Promise<OutboundRecord | null> {

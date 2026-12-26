@@ -126,6 +126,8 @@ async function prepareBase(page, { mode, compact }) {
       { title: 'R81 待确认→批注→需求→目标', status: 'in_progress' },
       { title: 'R81 目标停下时排在批注之后需求之前', status: 'pending' },
     ]);
+    // R145-r2 D6：恢复存量 session-workbench-choices 单独存在的真实回归，同时保留新 QA v3 用例。
+    fixture.seedChoices('a1', [{ input, opts: { cardId: 'c-1' } }]);
     fixture.seedQaV3Pending('a1', input.title);
   }, { mode, compact, input: multiInput('R81 四胶囊重排：请选择要写入日报的内容'), goalText: GOAL_TEXT });
   for (const id of [PENDING_ID, REQUIREMENT_ID, GOAL_ID]) {
@@ -511,6 +513,17 @@ try {
             }
           });
 
+          await check(`R81 ${tag}: R145-r2 D6 移除 QA v3 键后存量 choices 单独存在仍点亮问答胶囊且不破坏槽位顺序`, async () => {
+            await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
+            await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'visible', timeout: 5000 });
+            assert.equal((await page.locator(`[data-testid="${PENDING_ID}"]`).innerText()).trim(), '问答 · 1', `${tag}: 存量 choices 活跃卡独立点亮计数`);
+            const legacyOnly = await collectLayout(page);
+            assertVisibleOrder(`${tag} 存量 choices 单独存在`, legacyOnly, [PENDING_ID, ANNOTATION_ID, REQUIREMENT_ID, GOAL_ID]);
+            // 恢复新 QA v3 种子（仍与 legacy c-1 共存，由 v3 awaiting 接管去重）
+            await page.evaluate(() => window.fixture.seedQaV3Pending('a1', 'R81 问答待选'));
+            await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'visible', timeout: 5000 });
+          });
+
           // 在面板外用真实广播把运行中目标切为已暂停：目标不再自己继续 → 应唯一地出现在批注之后、需求之前。
           await page.evaluate(({ goalText }) => { window.fixture.seedGoal('a1', goalText, { paused: true }); }, { goalText: GOAL_TEXT });
           await page.locator(`[data-testid="${GOAL_ATTENTION_ID}"]`).waitFor({ state: 'visible', timeout: 5000 });
@@ -605,7 +618,7 @@ try {
             });
 
             // 待确认也不显示（清除全部待确认卡）→ 空批注根 View 成为首个 DOM 子项，但首枚可见胶囊必须紧贴轨道起点，无多余前置空隙。
-            await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
+            await page.evaluate(() => { window.fixture.clearQaV3Pending('a1'); window.fixture.clearChoices('a1'); });
             await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
             await page.mouse.move(1, 1);
             const normalNoPending = await collectLayout(page);
@@ -935,7 +948,7 @@ try {
       await check('R82 桌面外部推送: 运行中→已停（rest→attention，user_stopped）同样自动关闭旧末位弹层', async () => {
         // 先清掉 prepareBase 的待确认卡：有未答卡时非 running 的实时状态按唯一 decide() 优先判为 waiting_user（等待你确认）；
         // 本用例专测 user_stopped → stopped（已停）这一 rest→attention 后台推送路径。
-        await page.evaluate(() => window.fixture.clearQaV3Pending('a1'));
+        await page.evaluate(() => { window.fixture.clearQaV3Pending('a1'); window.fixture.clearChoices('a1'); });
         await page.locator(`[data-testid="${PENDING_ID}"]`).waitFor({ state: 'detached', timeout: 5000 });
         await page.mouse.move(1, 1);
         await page.locator(`[data-testid="${GOAL_ID}"]`).click();

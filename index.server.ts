@@ -212,11 +212,12 @@ export default function contribute(server: PluginServerContext, options: Session
     }),
     server.addHook("agent.turn.after", async (event, context) => {
       bind(context.paseo);
-      // 派单 77（R24）：需求停滞累计先行（与目标共用同一按 agentId 串行事务队列），
-      // 目标续跑附带的未闭索引因此反映本回合累计后的最新停滞轮数。
-      await requirements.turnAfter(event, context);
-      // R145：问答完稿提交必须先于 goal reconcile（提交后新卡正式可见，R125 ask guard 不误判漏发卡）。
+      // R145-r2 D8：问答完稿原子提交（QA+choices+清 staged）必须是 turn.after 第一个写入方，
+      // 先让本回合新卡/新回复成为权威可见状态，再做需求停滞累计与目标 reconcile。
       await qaV3!.onTurnAfter(event as any);
+      // 派单 77（R24）：需求停滞累计（与目标共用同一按 agentId 串行事务队列），
+      // 排在 QA 原子提交之后，目标续跑附带的未闭索引反映本回合累计后的最新停滞轮数。
+      await requirements.turnAfter(event, context);
       await goal.onTurnAfter(event);
       // R125 r2：提问未发卡粗筛与目标续跑/R112 的合并、独立发送、pending 重试全部由
       // goal.onTurnAfter 内的 GoalEngine reconcile 单一协调，此处不再另发第二条提醒。

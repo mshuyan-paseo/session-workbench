@@ -100,11 +100,17 @@ test("R145 抽取: 纯内部噪音回合 hasRealUser=false；混合消息只删�
   assert.equal(turn.assistant.length, 1);
 
   const mixed = extractTurnContext([
-    userEntry("t-mix", 1, "真实问题在这<agent-notification>内部噪音</agent-notification>"),
+    userEntry("t-mix", 1, "真实问题\n<agent-notification>内部噪音</agent-notification>"),
     assistantEntry("t-mix", 2, "回答"),
   ] as any, "t-mix");
   assert.equal(mixed.hasRealUser, true);
-  assert.equal(mixed.user[0]!.text, "真实问题在这");
+  assert.equal(mixed.user[0]?.text?.trim(), "真实问题", "整行边界注入块被剥离，真实正文保留");
+  const inlineQuoted = "为什么 <agent-notification>任务完成</agent-notification> 没有显示？";
+  const quoted = extractTurnContext([
+    userEntry("t-quote", 1, inlineQuoted),
+    assistantEntry("t-quote", 2, "回答"),
+  ] as any, "t-quote");
+  assert.equal(quoted.user[0]?.text, inlineQuoted, "用户提问里引用的标签片段不得当注入噪音剥离");
 });
 
 test("R145 抽取: 用户点击选择回传解析为 userAction，不把机器围栏当正文；附件图片保留", () => {

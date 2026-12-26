@@ -10,6 +10,7 @@ import { summarizeQaAnswers } from "../../shared/qa-answers.ts";
 interface CanonicalVectorCase { now: number; expected: unknown }
 interface CanonicalVector {
   id: string; description: string; raw: any; fullSchemaValid: boolean; proxy?: boolean;
+  getter?: boolean; customPrototype?: boolean; symbolKey?: boolean;
   cases: CanonicalVectorCase[];
 }
 interface CanonicalFixture {
@@ -23,24 +24,28 @@ const fixture = JSON.parse(readFileSync(resolve(process.cwd(), "tests/fixtures/q
 const EXPECTED_AGENT = "agent-canonical";
 const T0 = 1_800_000_000_000;
 
-test("R145 跨仓 canonical vectors：真实 SW Zod/projectQaReview 对拍固定 17 组 × 全时间边界，digest 与完整 schema 接受面锁定", () => {
+test("R145 跨仓 canonical vectors：真实 SW Zod/projectQaReview 对拍固定 25 组 × 全时间边界，digest 与完整 schema 接受面锁定", () => {
   const { digest, ...payload } = fixture;
   const recomputed = "sha256:" + createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
   assert.equal(recomputed, digest, "向量文件 digest 必须等于规范化 payload SHA-256（R146/R147 镜像锁定同一 hash）");
   assert.equal(fixture.schemaVersion, 1);
   assert.equal(fixture.qaMetadataKey, "session-workbench-qa");
-  assert.equal(fixture.vectors.length, 17);
+  assert.equal(fixture.vectors.length, 25);
   const byId = new Map(fixture.vectors.map(v => [v.id, v]));
   for (const required of [
     "empty-doc", "orange-1", "blue-1", "mixed-orange-blue", "same-topic-pending-and-unread",
     "orange-only-expiry-boundary", "read-history-only", "archived", "wrong-owner", "unknown-top-level-key",
     "malformed-review-counts", "emoji-title-48-codepoints", "emoji-title-49-over-limit", "too-many-active-topics",
     "proxy-throwing-getter", "missing-key",
+    "topics-null", "topics-string", "topics-array", "topics-unknown-nested-key", "accessor-getter",
+    "custom-prototype-class-instance", "symbol-own-key", "oversized-doc-over-64k",
   ]) assert.ok(byId.has(required), `缺少 canonical vector: ${required}`);
   for (const vector of fixture.vectors) {
     assert.ok(vector.cases.length >= 1, `${vector.id}: 至少一个时间点`);
+    let raw: unknown = vector.raw;
     for (const item of vector.cases) {
-      let raw: unknown = vector.raw;
+      raw = vector.raw;
+      let getterHits = 0;
       if (vector.proxy) {
         const target = vector.raw;
         raw = new Proxy(target, {
@@ -48,13 +53,26 @@ test("R145 跨仓 canonical vectors：真实 SW Zod/projectQaReview 对拍固定
           ownKeys() { throw new Error("proxy ownKeys trap"); },
         });
       }
+      if (vector.getter) {
+        const target = vector.raw;
+        raw = { ...target, get review() { getterHits += 1; return target.review; } };
+      }
+      if (vector.customPrototype) {
+        raw = Object.assign(Object.create({ inherited: true }), vector.raw);
+      }
+      if (vector.symbolKey) {
+        const withSymbol: any = { ...vector.raw };
+        withSymbol[Symbol("hidden")] = 1;
+        raw = withSymbol;
+      }
       let actual: unknown;
       assert.doesNotThrow(() => { actual = projectQaReview(raw, EXPECTED_AGENT, item.now); }, `${vector.id}@${item.now}: Proxy/损坏输入绝不抛出`);
       assert.deepEqual(actual, item.expected, `${vector.id}@${item.now}: projectQaReview 与 canonical expected 不一致`);
+      if (vector.getter) assert.equal(getterHits, 0, `${vector.id}@${item.now}: 读取校验不得触发 getter 副作用`);
     }
     if (vector.raw !== null && !vector.proxy) {
       const owner = typeof vector.raw?.agentId === "string" ? vector.raw.agentId : EXPECTED_AGENT;
-      const accepted = parseQaDocStrict(vector.raw, owner) !== null;
+      const accepted = parseQaDocStrict(raw, owner) !== null;
       assert.equal(accepted, vector.fullSchemaValid, `${vector.id}: 完整严格 schema 接受面与向量标注一致`);
     }
   }

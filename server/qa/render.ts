@@ -41,6 +41,7 @@ interface TextEvent {
   alt: string;
   dest: string;
   eligible: boolean;
+  kind: "markdown" | "html_img";
 }
 
 function cleanDest(raw: string): string {
@@ -82,7 +83,7 @@ function findImageEvents(text: string): TextEvent[] {
     const dest = cleanDest(m[2]!);
     const decoded = decodeLocalImageDestination(dest);
     const eligible = decoded.ok && isRasterPath(decoded.path);
-    events.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, alt: m[1] ?? "", dest, eligible });
+    events.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, alt: m[1] ?? "", dest, eligible, kind: "markdown" });
   }
   const linkRe = /\[([^\]]+)\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+["'][^"']*["'])?\s*\)/g;
   for (const m of text.matchAll(linkRe)) {
@@ -92,7 +93,17 @@ function findImageEvents(text: string): TextEvent[] {
     const dest = cleanDest(m[2]!);
     const decoded = decodeLocalImageDestination(dest);
     if (!decoded.ok || !isRasterPath(decoded.path)) continue;
-    events.push({ start, end: start + m[0].length, alt: m[1] ?? "", dest, eligible: true });
+    events.push({ start, end: start + m[0].length, alt: m[1] ?? "", dest, eligible: true, kind: "markdown" });
+  }
+  // R145-r2 D11：原始 HTML <img> 永不交给 Markdown 渲染器（含远程 src / onerror 等），统一替换为安全纯文本占位。
+  const htmlImgRe = /<img\b[^>]*>/gi;
+  for (const m of text.matchAll(htmlImgRe)) {
+    const start = m.index ?? 0;
+    if (events.some(e => start >= e.start && start < e.end)) continue;
+    const tag = m[0];
+    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const alt = altMatch?.[1] ?? altMatch?.[2] ?? altMatch?.[3] ?? "";
+    events.push({ start, end: start + tag.length, alt, dest: "", eligible: false, kind: "html_img" });
   }
   events.sort((a, b) => a.start - b.start);
   return events;
@@ -124,41 +135,26 @@ function appendImageBlock(ctx: RenderContext, role: "user" | "assistant", alt: s
 function appendMarkdownText(ctx: RenderContext, role: "user" | "assistant", raw: string): void {
   const text = expandReferenceImages(raw);
   if (text.trim().length === 0) {
-    if (text.length > 0 && ctx.blocks.length === 0) {
-      // 纯空白不生成可见块
-    }
-    return;
-  }
-  if (ctx.imageBudget.remaining <= 0) {
-    // 超出每主题 16 图引用：保留原文文本（仅文本链接，不再创建 image 块）
-    ctx.blocks.push({ kind: "text", role, text });
+    // 纯空白不生成可见块
     return;
   }
   const events = findImageEvents(text);
   let cursor = 0;
-  let emittedImage = false;
+  const pushPlaceholder = (altRaw: string): void => {
+    const cleanAlt = altRaw.replace(/[\[\]<>`\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+    ctx.blocks.push({ kind: "text", role, text: `[图片：${cleanAlt.length > 0 ? cleanAlt : "未提供说明"}]` });
+  };
   for (const ev of events) {
     if (ev.start < cursor) continue;
     const before = text.slice(cursor, ev.start);
     if (before.length > 0) ctx.blocks.push({ kind: "text", role, text: before });
     cursor = ev.end;
-    if (ev.eligible && ctx.imageBudget.remaining > 0) {
+    if (ev.kind === "markdown" && ev.eligible && ctx.imageBudget.remaining > 0) {
       appendImageBlock(ctx, role, ev.alt.trim().length > 0 ? ev.alt.trim() : "图片", { kind: "path", dest: ev.dest });
-      emittedImage = true;
-    } else if (ev.eligible && ctx.imageBudget.remaining <= 0) {
-      // 预算耗尽：保留原始语法文本
-      ctx.blocks.push({ kind: "text", role, text: text.slice(ev.start, ev.end) });
     } else {
-      // 非本机栅格图片语法：降级为 alt 文本，绝不让 Markdown 自行联网/加载 file://
-      const alt = ev.alt.trim();
-      if (alt.length > 0) ctx.blocks.push({ kind: "text", role, text: alt });
-    }
-    if (!emittedImage && ctx.imageBudget.remaining <= 0) {
-      // 后续剩余文字按纯文本整段保留
-      const rest = text.slice(cursor);
-      if (rest.length > 0) ctx.blocks.push({ kind: "text", role, text: rest });
-      cursor = text.length;
-      break;
+      // 远程/非本机栅格 Markdown 图、原始 HTML <img>、以及 16 图展示预算耗尽后的本地图：
+      // 一律替换为纯文本安全占位，绝不让原始危险语法泄漏给 Markdown 渲染器。
+      pushPlaceholder(ev.alt);
     }
   }
   if (cursor < text.length) {

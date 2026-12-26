@@ -9,14 +9,15 @@ import { createQaImageUri, revokeQaImageUri } from "./web.ts";
 /**
  * R145 本地图片懒加载缩略图（服务端安全白名单 realpath + 魔数 + ≤4 MiB 栅格图）。
  * 客户端只持位置 token，永不传路径；Web 用 Blob URL，原生退回 data URI。
- * 缓存 LRU：8 张 / 24 MiB，淘汰/切换时撤销 Blob URL。
+ * 缓存 LRU：32 张 / 80 MiB（≥ 单主题 16 张上限）；当前页面/大图预览正在引用的 Blob URL 以引用计数钉住，
+ * 严禁被 LRU 淘汰撤销，仅在无引用且超限时回收。
  */
 
 // 通过命名空间按需取 RN Image：宿主/测试替身未提供 Image 时降级为 alt 文本占位，绝不因缺导出崩溃。
 let RNImage: any;
 try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
-const MAX_CACHE_ENTRIES = 8;
-const MAX_CACHE_BYTES = 24 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 32;
+const MAX_CACHE_BYTES = 80 * 1024 * 1024;
 
 export interface LoadedQaImage {
   uri: string;
@@ -33,36 +34,77 @@ interface CacheEntry extends LoadedQaImage {
 
 const imageCache = new Map<string, CacheEntry>();
 let cachedBytes = 0;
+const pinnedKeys = new Map<string, number>();
+const pinnedUris = new Map<string, number>();
+
+function isPinned(entry: CacheEntry): boolean {
+  return pinnedKeys.has(entry.key) || pinnedUris.has(entry.uri);
+}
 
 function cacheKeyOf(input: QaImageReadInput): string {
   return `${input.agentId}\u0000${input.topicId}\u0000${input.turnId}\u0000${input.block}\u0000${input.occurrence ?? 0}`;
 }
 
-function dropEntry(key: string): void {
+function dropEntry(key: string, force = false): void {
   const entry = imageCache.get(key);
   if (!entry) return;
+  if (!force && isPinned(entry)) return;
   imageCache.delete(key);
   cachedBytes -= entry.byteLength;
   revokeQaImageUri(entry.uri);
 }
 
+function evictIfNeeded(): void {
+  while (imageCache.size > MAX_CACHE_ENTRIES || (cachedBytes > MAX_CACHE_BYTES && imageCache.size > 1)) {
+    // Map 迭代顺序即 LRU 顺序；只淘汰确认无引用的最旧项。
+    let victim: string | undefined;
+    for (const [key, entry] of imageCache) {
+      if (!isPinned(entry)) { victim = key; break; }
+    }
+    if (victim === undefined) break;
+    dropEntry(victim, true);
+  }
+}
+
 function rememberImage(key: string, value: Omit<CacheEntry, "key">): CacheEntry {
   const existing = imageCache.get(key);
-  if (existing) imageCache.delete(key);
+  if (existing) {
+    imageCache.delete(key);
+    cachedBytes -= existing.byteLength;
+    if (existing.uri !== value.uri) revokeQaImageUri(existing.uri);
+  }
   const entry: CacheEntry = { key, ...value };
   imageCache.set(key, entry);
   cachedBytes += entry.byteLength;
-  while (imageCache.size > MAX_CACHE_ENTRIES || (cachedBytes > MAX_CACHE_BYTES && imageCache.size > 1)) {
-    const oldest = imageCache.keys().next().value as string | undefined;
-    if (oldest === undefined) break;
-    dropEntry(oldest);
-  }
+  evictIfNeeded();
   return entry;
 }
 
 export function resetQaImageCacheForTests(): void {
-  for (const key of [...imageCache.keys()]) dropEntry(key);
+  pinnedKeys.clear();
+  pinnedUris.clear();
+  for (const key of [...imageCache.keys()]) dropEntry(key, true);
   cachedBytes = 0;
+}
+
+export function pinQaImageKey(key: string): void {
+  pinnedKeys.set(key, (pinnedKeys.get(key) ?? 0) + 1);
+}
+
+export function unpinQaImageKey(key: string): void {
+  const next = (pinnedKeys.get(key) ?? 0) - 1;
+  if (next > 0) pinnedKeys.set(key, next); else pinnedKeys.delete(key);
+  evictIfNeeded();
+}
+
+export function pinQaImageUri(uri: string): void {
+  pinnedUris.set(uri, (pinnedUris.get(uri) ?? 0) + 1);
+}
+
+export function unpinQaImageUri(uri: string): void {
+  const next = (pinnedUris.get(uri) ?? 0) - 1;
+  if (next > 0) pinnedUris.set(uri, next); else pinnedUris.delete(uri);
+  evictIfNeeded();
 }
 
 export function getCachedQaImage(input: QaImageReadInput): LoadedQaImage | null {
@@ -93,15 +135,21 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
   rpcRef.current = rpc;
   const inputRef = useRef<QaImageReadInput>({ agentId, topicId, turnId, block: blockIndex, occurrence: 0, variant: "thumb" });
   inputRef.current = { agentId, topicId, turnId, block: blockIndex, occurrence: 0, variant: "thumb" };
+  const key = cacheKeyOf(inputRef.current);
   const cached = getCachedQaImage(inputRef.current);
   const [state, setState] = useState<{ status: "loading" | "ready" | "error"; image?: LoadedQaImage; code?: string }>(cached ? { status: "ready", image: cached } : { status: "loading" });
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
 
+  // 当前已挂载缩略图持有的 Blob URL 全程钉住；切换主题/卸载后才允许按 LRU 回收。
+  useEffect(() => {
+    pinQaImageKey(key);
+    return () => { unpinQaImageKey(key); };
+  }, [key]);
+
   useEffect(() => {
     let cancelled = false;
-    const key = cacheKeyOf(inputRef.current);
     const hit = imageCache.get(key);
     if (hit) {
       setState({ status: "ready", image: { uri: hit.uri, mime: hit.mime, byteLength: hit.byteLength, alt, ...(hit.fileName ? { fileName: hit.fileName } : {}) } });
@@ -124,7 +172,7 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
       }
     })();
     return () => { cancelled = true; };
-  }, [agentId, topicId, turnId, blockIndex, alt, fileName]);
+  }, [agentId, topicId, turnId, blockIndex, alt, fileName, key]);
 
   const label = alt?.trim().length ? alt.trim() : "图片";
   const maxW = compact ? 220 : 280;
