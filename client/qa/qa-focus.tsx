@@ -352,7 +352,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   }, [qaDoc, metadata, resolvedAgentId]);
   const topicRevisionsRef = useRef(topicRevisions);
   topicRevisionsRef.current = topicRevisions;
-  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds));
+  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds, topicRevisions));
   const flowRef = useRef(flowState);
   flowRef.current = flowState;
   const currentTopicId = flowState.currentId;
@@ -509,7 +509,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   useEffect(() => {
     // 宿主以全新 params 复用同一 screen 时按新打开目标重建；内部原地顺切不改 params，不会触发这里。
     if (flowRef.current.terminated || flowRef.current.currentId === initialKey) return;
-    const next = createQaFocusFlow(initialKey, activeIdsRef.current);
+    const next = createQaFocusFlow(initialKey, activeIdsRef.current, topicRevisionsRef.current);
     flowRef.current = next;
     setFlowState(next);
   }, [initialKey]);
@@ -671,6 +671,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     leave();
   }, [applyFlowState, leave]);
 
+  const resolveCompletedRevision = useCallback((receipt: any, fallbackRev: number, actionTopicId: string): number => {
+    const receiptRev = typeof receipt?.topicRevision === "number" && Number.isFinite(receipt.topicRevision) && receipt.topicRevision >= 0
+      ? receipt.topicRevision
+      : 0;
+    const snapshotRev = topicRevisionsRef.current.get(actionTopicId) ?? 0;
+    return Math.max(receiptRev, Number.isFinite(fallbackRev) && fallbackRev >= 0 ? fallbackRev : 0, snapshotRev);
+  }, []);
+
   const topicRevision = topic?.revision ?? 0;
   const markRead = useCallback(async () => {
     const actionTopicId = currentTopicId;
@@ -683,7 +691,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
           if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
           return;
         }
-        applyActionSuccess(actionTopicId, false, legacyAnswer.updatedAt);
+        applyActionSuccess(actionTopicId, false, resolveCompletedRevision(res, legacyAnswer.updatedAt, actionTopicId));
       } catch (e) {
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
       } finally {
@@ -699,14 +707,13 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
         return;
       }
-      const completedRevision = typeof res?.topicRevision === "number" && Number.isFinite(res.topicRevision) ? res.topicRevision : topicRevision;
-      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), completedRevision);
+      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), resolveCompletedRevision(res, topicRevision, actionTopicId));
     } catch (e) {
       if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [currentTopicId, legacyAnswerId, legacyAnswer, busy, resolvedAgentId, topic, topicRevision, applyActionSuccess]);
+  }, [currentTopicId, legacyAnswerId, legacyAnswer, busy, resolvedAgentId, topic, topicRevision, applyActionSuccess, resolveCompletedRevision]);
 
   const followUp = useCallback(async () => {
     if (!topic || busy === "follow") return;
@@ -731,14 +738,13 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
         setFollowText("");
       }
       // 正常回执的 nextTopicId 不再指向当前（已清 awaiting/unread）→ 活跃条目离队顺切；若服务端确认当前仍活跃（极晚到达的幂等回放遇新回复）则停留；历史回看只正常返回。
-      const completedRevision = typeof res?.topicRevision === "number" && Number.isFinite(res.topicRevision) ? res.topicRevision : topicRevision;
-      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), completedRevision);
+      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), resolveCompletedRevision(res, topicRevision, actionTopicId));
     } catch (e) {
       if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess]);
+  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;
@@ -751,7 +757,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       if (!res || res.ok === false || res.card?.state === "send_failed" || res.card?.submission?.sendFailed === true) {
         throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
       }
-      applyActionSuccess(actionTopicId, false, 0);
+      applyActionSuccess(actionTopicId, false, resolveCompletedRevision(res, 0, actionTopicId));
       return;
     }
     if (!actionTopicId) throw new Error("问答事项不存在");
@@ -762,9 +768,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     });
     if (!res || res.ok !== true) throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
     // 仅当回执 nextTopicId 仍指向当前话题（同话题还有待确认卡片）时停留；否则当前条目已离队，顺切或全零返回。
-    const completedRevision = typeof res?.topicRevision === "number" && Number.isFinite(res.topicRevision) ? res.topicRevision : topicRevision;
-    applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), completedRevision);
-  }, [currentTopicId, legacyChoiceId, resolvedAgentId, topicRevision, applyActionSuccess]);
+    applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), resolveCompletedRevision(res, topicRevision, actionTopicId));
+  }, [currentTopicId, legacyChoiceId, resolvedAgentId, topicRevision, applyActionSuccess, resolveCompletedRevision]);
 
   const deferOrSecondary = useCallback(() => {
     if (cardUi.busy) return;

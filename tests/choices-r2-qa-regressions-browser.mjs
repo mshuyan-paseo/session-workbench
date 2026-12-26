@@ -312,6 +312,84 @@ await check('desktop-light: R2 F-01 服务端推送新回合 revision > complete
   assert.deepEqual(pageErrors, [], `F-01 新回合清墓碑零错误: ${pageErrors.join('\n')}`);
 });
 
+await check('mobile-dark: R3 F-01b 外部刷新移出 qa-2 后重放旧快照 4 次再提交 qa-3 与 qa-1，必回主会话且绝不渲染幽灵 qa-2', async () => {
+  const view = VIEWPORTS[0]; // 390×844 mobile-dark
+  const pageErrors = [];
+  const { context, page } = await openClient(view, pageErrors);
+  try {
+    const now = Date.now();
+    const expiresAt = now + 600_000;
+    const spec = {
+      topics: [
+        topicOf(1, { title: '第一条：确认灰度名单', updatedAt: now - 100, awaiting: { cardIds: ['c-101'], expiresAt } }),
+        topicOf(2, { title: '第二条：外部已完成幽灵话题', updatedAt: now - 200, awaiting: { cardIds: ['c-201'], expiresAt } }),
+        topicOf(3, { title: '第三条：确认监控告警', updatedAt: now - 300, awaiting: { cardIds: ['c-301'], expiresAt } }),
+      ],
+      choices: {
+        version: 1, agentId: 'a1', nextSeq: 400, archivedAt: null, updatedAt: now,
+        cards: {
+          'c-101': cardOf('c-101', '确认灰度名单'),
+          'c-201': cardOf('c-201', '外部已完成幽灵话题'),
+          'c-301': cardOf('c-301', '确认监控告警'),
+        },
+      },
+      rounds: roundsOf([[1, '第一条：确认灰度名单'], [2, '第二条：外部已完成幽灵话题'], [3, '第三条：确认监控告警']]),
+    };
+    await seed(page, view, spec);
+    // 抓取初始陈旧快照（含 qa-2 rev=1 待确认），供外部完成 qa-2 后反复重放。
+    const staleSnapshot = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
+
+    await pill(page).waitFor({ state: 'visible' });
+    await pill(page).click();
+    await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+    await focus(page).waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-round-t-qa2"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-focus-card-c-201"]').waitFor({ state: 'visible' });
+
+    // 外部权威刷新完成 qa-2（revision 1→2）→ UI 自动顺切 qa-3。
+    await page.evaluate(() => window.fixture.refreshQaV3Externally('a1', 'qa-2', { awaiting: null, unreadAssistant: false }));
+    await page.locator('[data-testid="qa-round-t-qa3"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-focus-card-c-301"]').waitFor({ state: 'visible' });
+
+    // 反复重放仍称 qa-2 活跃（rev=1）的陈旧快照 4 次，验证页面稳停 qa-3 不抖动。
+    for (let i = 0; i < 4; i += 1) {
+      await page.evaluate(snap => { window.fixture.setAgentMetadata('a1', snap); }, staleSnapshot);
+      await page.waitForTimeout(40);
+      assert.equal(await page.locator('[data-testid="qa-round-t-qa3"]').isVisible(), true, `第 ${i + 1} 次重放旧快照仍应稳停 qa-3`);
+      assert.equal(await page.locator('[data-testid="qa-focus-card-c-201"]').count(), 0, `第 ${i + 1} 次重放旧快照不得渲染幽灵 qa-2`);
+    }
+
+    // 真实提交 qa-3 → 顺切 qa-1。
+    await page.locator('[data-testid="qa-focus-primary"]').click();
+    await page.locator('[data-testid="qa-round-t-qa1"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="qa-focus-card-c-101"]').waitFor({ state: 'visible' });
+
+    // 真实提交 qa-1 → 必须 leave 返回主会话，绝不回绕渲染已外部完成的幽灵 qa-2 / c-201。
+    await page.locator('[data-testid="qa-focus-primary"]').click();
+    await main(page).waitFor({ state: 'visible', timeout: 4000 });
+    assert.equal(await focus(page).count(), 0, '完成 qa-3 与 qa-1 后必须返回主会话，绝不回绕幽灵 qa-2');
+    assert.equal(await page.locator('[data-testid="qa-focus-card-c-201"]').count(), 0, '严禁再次渲染已外部完成的幽灵卡片 c-201');
+    const after = await readState(page);
+    assert.equal(after.open.length, 1, '全部完成后调用一次 openAgent 返回主会话');
+    assert.deepEqual(after.subs.map(s => s.topicId), ['qa-3', 'qa-1'], '仅提交 qa-3 与 qa-1，绝不提交幽灵 qa-2');
+    const visitedTopics = after.calls
+      .filter(c => c.action === 'get_topic')
+      .map(c => c.topicId)
+      .reduce((acc, id) => (acc.at(-1) === id ? acc : [...acc, id]), []);
+    assert.deepEqual(
+      visitedTopics,
+      ['qa-2', 'qa-3', 'qa-1'],
+      '外部移出 qa-2 后经 4 次旧快照重放，单程推进 qa-2→qa-3→qa-1，绝不再次回绕拉取幽灵 qa-2',
+    );
+    await assertNoHorizontalOverflow(page, 'mobile-dark F-01b');
+    await context.close();
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+  assert.deepEqual(pageErrors, [], `F-01b 外部移出+旧快照重放零错误: ${pageErrors.join('\n')}`);
+});
+
 await browser.close();
 await new Promise(resolve => server.close(resolve));
 
