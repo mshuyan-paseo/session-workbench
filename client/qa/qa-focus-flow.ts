@@ -18,6 +18,8 @@ export interface QaFocusFlowState {
   readonly order: readonly string[];
   /** 已决定返回主会话或手动离开：此后一切事件幂等忽略，防止迟到的推送/回执再次跳转或二次离开。 */
   readonly terminated: boolean;
+  /** R2 F-01：本地已完成墓碑映射（topicId → 完成时的 topic.revision），防止陈旧快照将已完成旧话题回绕复活。 */
+  readonly completedTopics: ReadonlyMap<string, number>;
 }
 
 export interface QaFocusFlowStep {
@@ -33,6 +35,10 @@ export interface QaFocusActionSuccessInput {
   readonly activeIds: readonly string[];
   /** 服务端回执确认当前条目仍在活跃队列（例如同话题多卡只提交了部分，nextTopicId === 当前 topicId）。 */
   readonly stillActive?: boolean;
+  /** R2 F-01：本次完成时话题的权威 revision（用于写入本地已完成墓碑）。 */
+  readonly completedRevision?: number;
+  /** R2 F-01：当前快照中各话题的 revision 映射（用于判定墓碑是否被新回合 revision > completedRevision 覆盖）。 */
+  readonly revisions?: ReadonlyMap<string, number>;
 }
 
 function step(
@@ -49,6 +55,33 @@ function sameOrder(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
   return true;
+}
+
+function pruneAndFilterActive(
+  activeIds: readonly string[],
+  completedTopics: ReadonlyMap<string, number>,
+  revisions?: ReadonlyMap<string, number>,
+): { visibleActive: string[]; completedTopics: ReadonlyMap<string, number>; completedChanged: boolean } {
+  if (completedTopics.size === 0) {
+    return { visibleActive: [...activeIds], completedTopics, completedChanged: false };
+  }
+  let nextCompleted: Map<string, number> | null = null;
+  if (revisions && revisions.size > 0) {
+    for (const [id, completedRev] of completedTopics) {
+      const snapshotRev = revisions.get(id);
+      if (typeof snapshotRev === "number" && Number.isFinite(snapshotRev) && snapshotRev > completedRev) {
+        if (!nextCompleted) nextCompleted = new Map(completedTopics);
+        nextCompleted.delete(id);
+      }
+    }
+  }
+  const effectiveCompleted = nextCompleted ?? completedTopics;
+  const visibleActive: string[] = [];
+  for (const id of activeIds) {
+    if (effectiveCompleted.has(id)) continue;
+    visibleActive.push(id);
+  }
+  return { visibleActive, completedTopics: effectiveCompleted, completedChanged: nextCompleted !== null };
 }
 
 /** R161 回执语义：仅当成功回执的 nextTopicId 恰为当前 topicId 时，服务端确认当前话题仍然活跃（多卡部分提交）。 */
@@ -83,54 +116,75 @@ export function pickNextActiveId(activeIds: readonly string[], completedId: stri
   return remaining[0]!;
 }
 
-/** 打开专注页时创建：活跃条目 seenActive=true；已处理历史回看 seenActive=false。 */
+/** 打开专注页时创建：活跃条目 seenActive=true；已处理历史回看 seenActive=false；初始无已完成墓碑。 */
 export function createQaFocusFlow(initialId: string, activeIds: readonly string[]): QaFocusFlowState {
   const order = [...activeIds];
-  return { currentId: initialId, seenActive: order.includes(initialId), order, terminated: false };
+  return { currentId: initialId, seenActive: order.includes(initialId), order, terminated: false, completedTopics: new Map() };
 }
 
-function advanceOrLeave(state: QaFocusFlowState, activeIds: readonly string[], completedId: string, priorOrder: readonly string[]): QaFocusFlowStep {
-  const next = pickNextActiveId(activeIds, completedId, priorOrder);
+function advanceOrLeave(
+  state: QaFocusFlowState,
+  visibleActive: readonly string[],
+  completedId: string,
+  priorOrder: readonly string[],
+  completedTopics: ReadonlyMap<string, number>,
+): QaFocusFlowStep {
+  const next = pickNextActiveId(visibleActive, completedId, priorOrder);
   if (next === null) {
-    return step({ ...state, terminated: true }, "leave", null, 0);
+    return step({ ...state, terminated: true, completedTopics: new Map() }, "leave", null, 0);
   }
-  const remainingOrder = activeIds.filter(id => id !== completedId);
-  return step({ ...state, currentId: next, seenActive: remainingOrder.includes(next), order: remainingOrder, terminated: false }, "advance", next, remainingOrder.length);
+  const remainingOrder = visibleActive.filter(id => id !== completedId);
+  return step(
+    { ...state, currentId: next, seenActive: remainingOrder.includes(next), order: remainingOrder, terminated: false, completedTopics },
+    "advance",
+    next,
+    remainingOrder.length,
+  );
 }
 
 /** 权威快照（metadata 推送/本地派生）变化：当前仍活跃则停留；曾活跃的当前离队则自动顺切或返回；历史回看不误跳。 */
-export function viewChanged(state: QaFocusFlowState, activeIds: readonly string[]): QaFocusFlowStep {
+export function viewChanged(
+  state: QaFocusFlowState,
+  activeIds: readonly string[],
+  revisions?: ReadonlyMap<string, number>,
+): QaFocusFlowStep {
   if (state.terminated) return step(state);
-  const active = [...activeIds];
-  if (active.includes(state.currentId)) {
-    if (state.seenActive && sameOrder(state.order, active)) return step(state);
-    return step({ ...state, seenActive: true, order: active });
+  const { visibleActive, completedTopics, completedChanged } = pruneAndFilterActive(activeIds, state.completedTopics, revisions);
+  if (visibleActive.includes(state.currentId)) {
+    if (state.seenActive && !completedChanged && sameOrder(state.order, visibleActive)) return step(state);
+    return step({ ...state, seenActive: true, order: visibleActive, completedTopics });
   }
   if (!state.seenActive) {
-    if (sameOrder(state.order, active)) return step(state);
-    return step({ ...state, order: active });
+    if (!completedChanged && sameOrder(state.order, visibleActive)) return step(state);
+    return step({ ...state, order: visibleActive, completedTopics });
   }
-  return advanceOrLeave(state, active, state.currentId, state.order);
+  return advanceOrLeave(state, visibleActive, state.currentId, state.order, completedTopics);
 }
 
-/** 动作成功回执到达：处理部分提交停留、离队顺切、全零或历史回看正常返回；对已切换后的迟到回执幂等忽略。 */
+/** 动作成功回执到达：处理部分提交停留、离队写入墓碑并顺切、全零或历史回看清空墓碑返回；迟到回执幂等忽略。 */
 export function actionSucceeded(state: QaFocusFlowState, input: QaFocusActionSuccessInput): QaFocusFlowStep {
-  const { topicId, activeIds, stillActive = false } = input;
+  const { topicId, activeIds, stillActive = false, completedRevision, revisions } = input;
   if (state.terminated || state.currentId !== topicId) return step(state);
-  const active = [...activeIds];
+  const { visibleActive, completedTopics } = pruneAndFilterActive(activeIds, state.completedTopics, revisions);
   if (stillActive) {
-    const hasCurrent = active.includes(topicId);
-    return step({ ...state, seenActive: true, order: hasCurrent ? active : state.order });
+    const hasCurrent = visibleActive.includes(topicId);
+    return step({ ...state, seenActive: true, order: hasCurrent ? visibleActive : state.order, completedTopics });
   }
   if (!state.seenActive) {
-    const remaining = active.filter(id => id !== topicId).length;
-    return step({ ...state, terminated: true }, "leave", null, remaining);
+    const remaining = visibleActive.filter(id => id !== topicId).length;
+    return step({ ...state, terminated: true, completedTopics: new Map() }, "leave", null, remaining);
   }
-  return advanceOrLeave(state, active, topicId, state.order);
+  const recordedRev = typeof completedRevision === "number" && Number.isFinite(completedRevision)
+    ? completedRevision
+    : (revisions?.get(topicId) ?? 0);
+  const nextCompleted = new Map(completedTopics);
+  const prevRev = nextCompleted.get(topicId);
+  nextCompleted.set(topicId, prevRev === undefined ? recordedRev : Math.max(prevRev, recordedRev));
+  return advanceOrLeave(state, visibleActive, topicId, state.order, nextCompleted);
 }
 
-/** 暂不处理 / Esc / 宿主关闭：立即终止流转并返回主会话，绝不顺切，也不改变活跃队列。 */
+/** 暂不处理 / Esc / 宿主关闭：立即终止流转、清空本次专注会话墓碑并返回主会话，绝不顺切，也不改变活跃队列。 */
 export function manualLeave(state: QaFocusFlowState): QaFocusFlowStep {
   if (state.terminated) return step(state);
-  return step({ ...state, terminated: true }, "leave", null, 0);
+  return step({ ...state, terminated: true, completedTopics: new Map() }, "leave", null, 0);
 }

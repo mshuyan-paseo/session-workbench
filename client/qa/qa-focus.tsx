@@ -18,7 +18,7 @@ import { ChoiceCardSurface, type QaFocusCardController, type QaFocusCardState } 
 import { QaImage, pinQaImageUri, unpinQaImageUri, type LoadedQaImage } from "./qa-image.tsx";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
-  deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyChoicesDocOf,
+  deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyAnswerTopicId, legacyChoicesDocOf,
   parseLegacyAnswerId, parseLegacyChoiceId,
 } from "./qa-model.ts";
 import {
@@ -27,8 +27,10 @@ import {
   type QaFocusFlowState, type QaFocusFlowStep,
 } from "./qa-focus-flow.ts";
 import {
+  QA_KEYBOARD_PRE_SHRINK_WINDOW_MS, acknowledgeNativeKeyboardShown, applyNativeLayoutHeight,
+  applyWindowHeightChange, createNativeLayoutGeometry, expireNativeKeyboardShrink, extractWindowHeight,
   nextNativeKeyboardHeight, qaKeyboardEventNames, readWebViewport, resolveKeyboardInset,
-  type QaKeyboardResolution, type QaWebViewportMetrics,
+  type QaKeyboardResolution, type QaNativeLayoutGeometry, type QaWebViewportMetrics,
 } from "./qa-keyboard-inset.ts";
 import { clearQaReturnNotice, setQaReturnNotice } from "./qa-return-notice.ts";
 import { subscribeQaKeydown } from "./web.ts";
@@ -62,22 +64,43 @@ export interface QaKeyboardInsetRuntime {
   keyboard?: { addListener?: (eventName: string, handler: (event: any) => void) => QaKeyboardSubscription | undefined | void } | null;
   /** 仅测试注入；默认 globalThis.window（浏览器/移动 Web）。 */
   windowObject?: any;
+  /** R2 F-02 仅测试注入；默认读取 Dimensions.get("window").height。 */
+  windowHeight?: number | null;
+  /** R2 F-02 仅测试注入；默认订阅 Dimensions.addEventListener("change", ...)。 */
+  onWindowResize?: ((listener: (height: number) => void) => (() => void) | QaKeyboardSubscription | undefined | void) | null;
+  /** R2 F-03 仅测试注入；无键盘态可疑预收缩保留基准的最长窗口（默认 600ms）。 */
+  preShrinkWindowMs?: number;
   /** 调用方已由底部安全区扣除的高度（无则 0）。 */
   safeAreaBottom?: number;
 }
 export interface QaKeyboardInsetResult extends QaKeyboardResolution {
   /** 与 paddingBottom 同值别名，便于调用处语义化。 */
   inset: number;
+  windowHeight: number;
+  containerHeight: number;
+  baselineHeight: number | null;
+  chromeHeight: number;
+  pendingShrink: boolean;
   onLayout: (event: any) => void;
 }
 const EMPTY_WEB_VIEWPORT: QaWebViewportMetrics = { present: false, innerHeight: 0, height: 0, offsetTop: 0 };
 function sameWebViewport(a: QaWebViewportMetrics, b: QaWebViewportMetrics): boolean {
   return a.present === b.present && a.innerHeight === b.innerHeight && a.height === b.height && a.offsetTop === b.offsetTop;
 }
+function readNativeDimensionsHeight(): number {
+  try {
+    return extractWindowHeight((ReactNative as any)?.Dimensions?.get?.("window"));
+  } catch {
+    return 0;
+  }
+}
 /**
- * R163 轻量软键盘避让 hook（qa-focus.tsx 专用，可在非 RN 单测中通过 runtime 注入驱动）：
+ * R163 + R2 轻量软键盘避让 hook（qa-focus.tsx 专用，可在非 RN 单测中通过 runtime 注入驱动）：
  *  - iOS 监听 keyboardWillShow/WillHide/WillChangeFrame；Android 监听 keyboardDidShow/DidHide；
- *    安全读取 Keyboard，缺失时静默降级不崩溃；onLayout 记录无键盘基准高度，容器若已自动收缩则不重复叠加。
+ *    安全读取 Keyboard 与 Dimensions，缺失时静默降级不崩溃；
+ *    R2 F-02 实时订阅窗口尺寸变化按固定顶栏 chromeHeight 重算 baselineHeight；
+ *    R2 F-03 处理 Android adjustResize 先 onLayout 后 keyboardDidShow 竞态（短窗口留存旧基准防双倍顶起，超时收敛）；
+ *    R2 S-02 结合 windowHeight 与 endCoordinates.screenY 判定离屏收起态与覆盖裁剪。
  *  - Web 监听 visualViewport resize/scroll（及 window resize），按 innerHeight-(vv.height+vv.offsetTop) 计算遮挡；
  *    >40px 生效，根高度已等于 vv.height 时不重复叠加；键盘隐藏/遮挡消失立即归零。
  */
@@ -90,11 +113,69 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
   const win = hasRuntimeKey("windowObject") ? runtime!.windowObject : (typeof globalObject.window !== "undefined" ? globalObject.window : null);
   const safeAreaBottom = runtime?.safeAreaBottom ?? 0;
   const isNative = platform === "ios" || platform === "android";
+  const hasCustomWindowHeight = hasRuntimeKey("windowHeight");
+  const hasCustomWindowResize = hasRuntimeKey("onWindowResize");
+  const customWindowResize = hasCustomWindowResize ? runtime!.onWindowResize : undefined;
+  const initialWindowHeight = isNative
+    ? (hasCustomWindowHeight ? extractWindowHeight(runtime!.windowHeight) : readNativeDimensionsHeight())
+    : 0;
+  const preShrinkWindowMs = typeof runtime?.preShrinkWindowMs === "number" && Number.isFinite(runtime.preShrinkWindowMs) && runtime.preShrinkWindowMs > 0
+    ? runtime.preShrinkWindowMs
+    : QA_KEYBOARD_PRE_SHRINK_WINDOW_MS;
 
   const [nativeHeight, setNativeHeight] = useState(0);
   const nativeHeightRef = useRef(0);
   const [viewport, setViewport] = useState<QaWebViewportMetrics>(() => readWebViewport(win));
-  const [layoutMetrics, setLayoutMetrics] = useState<{ height: number; baselineHeight: number | null }>({ height: 0, baselineHeight: null });
+  const [geometry, setGeometry] = useState<QaNativeLayoutGeometry>(() => createNativeLayoutGeometry(initialWindowHeight));
+  const geometryRef = useRef(geometry);
+  geometryRef.current = geometry;
+
+  const updateGeometry = useCallback((updater: (prev: QaNativeLayoutGeometry) => QaNativeLayoutGeometry) => {
+    setGeometry(prev => {
+      const next = updater(prev);
+      geometryRef.current = next;
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isNative) return undefined;
+    if (initialWindowHeight > 0 && geometryRef.current.windowHeight !== initialWindowHeight) {
+      updateGeometry(prev => applyWindowHeightChange(prev, initialWindowHeight));
+    }
+    const handleResize = (nextHeight: unknown) => {
+      const parsed = extractWindowHeight(nextHeight);
+      if (parsed <= 0) return;
+      updateGeometry(prev => applyWindowHeightChange(prev, parsed));
+    };
+    if (hasCustomWindowResize) {
+      if (typeof customWindowResize !== "function") return undefined;
+      try {
+        const sub = customWindowResize(handleResize);
+        return () => {
+          try {
+            if (typeof sub === "function") sub();
+            else if (sub && typeof sub === "object") sub.remove?.();
+          } catch { /* ignore */ }
+        };
+      } catch {
+        return undefined;
+      }
+    }
+    try {
+      const dims = (ReactNative as any)?.Dimensions;
+      if (!dims || typeof dims.addEventListener !== "function") return undefined;
+      const sub = dims.addEventListener("change", (event: any) => handleResize(event));
+      return () => {
+        try {
+          if (typeof sub === "function") sub();
+          else if (sub && typeof sub === "object") sub.remove?.();
+        } catch { /* ignore */ }
+      };
+    } catch {
+      return undefined;
+    }
+  }, [isNative, initialWindowHeight, hasCustomWindowResize, customWindowResize, updateGeometry]);
 
   useEffect(() => {
     if (!isNative) {
@@ -112,7 +193,11 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
       try {
         const sub = addListener(eventName, (event: any) => {
           const previous = nativeHeightRef.current;
-          const next = nextNativeKeyboardHeight(platform, eventName, event, previous);
+          const currentWindowHeight = geometryRef.current.windowHeight > 0 ? geometryRef.current.windowHeight : undefined;
+          const next = nextNativeKeyboardHeight(platform, eventName, event, previous, currentWindowHeight);
+          if (next > 0) {
+            updateGeometry(prev => acknowledgeNativeKeyboardShown(prev));
+          }
           if (next === previous) return;
           nativeHeightRef.current = next;
           setNativeHeight(next);
@@ -125,7 +210,15 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
         try { sub.remove?.(); } catch { /* ignore */ }
       }
     };
-  }, [isNative, platform, keyboard]);
+  }, [isNative, platform, keyboard, updateGeometry]);
+
+  useEffect(() => {
+    if (!isNative || geometry.pendingShrinkAt === null) return undefined;
+    const timer = setTimeout(() => {
+      updateGeometry(prev => expireNativeKeyboardShrink(prev, preShrinkWindowMs, preShrinkWindowMs));
+    }, preShrinkWindowMs);
+    return () => { clearTimeout(timer); };
+  }, [isNative, geometry.pendingShrinkAt, preShrinkWindowMs, updateGeometry]);
 
   useEffect(() => {
     if (platform !== "web") {
@@ -161,28 +254,36 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
   const onLayout = useCallback((event: any) => {
     const height = Number(event?.nativeEvent?.layout?.height);
     if (!Number.isFinite(height) || height <= 0) return;
-    setLayoutMetrics(prev => {
-      if (isNative && nativeHeightRef.current <= 0) {
-        if (prev.height === height && prev.baselineHeight === height) return prev;
-        return { height, baselineHeight: height };
+    updateGeometry(prev => {
+      if (isNative) {
+        return applyNativeLayoutHeight(prev, height, Date.now(), nativeHeightRef.current > 0);
       }
-      if (prev.height === height) return prev;
-      return { ...prev, height };
+      if (prev.containerHeight === height) return prev;
+      return { ...prev, containerHeight: height };
     });
-  }, [isNative]);
+  }, [isNative, updateGeometry]);
 
   const resolution = useMemo(() => resolveKeyboardInset({
     platform,
     nativeKeyboardHeight: nativeHeight,
-    containerHeight: layoutMetrics.height,
-    baselineHeight: layoutMetrics.baselineHeight,
+    containerHeight: geometry.containerHeight,
+    baselineHeight: geometry.baselineHeight,
     safeAreaBottom,
     windowInnerHeight: viewport.innerHeight,
     viewportHeight: viewport.present ? viewport.height : null,
     viewportOffsetTop: viewport.offsetTop,
     viewportPresent: viewport.present,
-  }), [platform, nativeHeight, layoutMetrics.height, layoutMetrics.baselineHeight, safeAreaBottom, viewport]);
-  return { ...resolution, inset: resolution.paddingBottom, onLayout };
+  }), [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, safeAreaBottom, viewport]);
+  return {
+    ...resolution,
+    inset: resolution.paddingBottom,
+    windowHeight: geometry.windowHeight,
+    containerHeight: geometry.containerHeight,
+    baselineHeight: geometry.baselineHeight,
+    chromeHeight: geometry.chromeHeight,
+    pendingShrink: geometry.pendingShrinkAt !== null,
+    onLayout,
+  };
 }
 
 function fontOf(theme: PluginTheme) {
@@ -233,6 +334,24 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   const activeIds = useMemo(() => unifiedView.active.map(item => item.id), [unifiedView]);
   const activeIdsRef = useRef(activeIds);
   activeIdsRef.current = activeIds;
+  const topicRevisions = useMemo<ReadonlyMap<string, number>>(() => {
+    const map = new Map<string, number>();
+    if (qaDoc) {
+      for (const [id, entry] of Object.entries(qaDoc.topics)) {
+        if (entry && typeof entry.revision === "number" && Number.isFinite(entry.revision)) {
+          map.set(id, entry.revision);
+        }
+      }
+    }
+    for (const answer of legacyAnswerItemsOf(metadata, resolvedAgentId)) {
+      if (typeof answer.updatedAt === "number" && Number.isFinite(answer.updatedAt)) {
+        map.set(legacyAnswerTopicId(answer.answerId), answer.updatedAt);
+      }
+    }
+    return map;
+  }, [qaDoc, metadata, resolvedAgentId]);
+  const topicRevisionsRef = useRef(topicRevisions);
+  topicRevisionsRef.current = topicRevisions;
   const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds));
   const flowRef = useRef(flowState);
   flowRef.current = flowState;
@@ -516,9 +635,15 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     setFlowState(next);
   }, []);
 
-  // 动作成功：部分提交停留在当前话题；离队顺切下一条；全零或历史回看正常返回（轻提示仅用于仍留主会话的历史回看）。
-  const applyActionSuccess = useCallback((actionTopicId: string, stillActive: boolean): QaFocusFlowStep => {
-    const step = qaFocusActionSucceeded(flowRef.current, { topicId: actionTopicId, activeIds: activeIdsRef.current, stillActive });
+  // 动作成功：部分提交停留在当前话题；离队写入 revision 墓碑并顺切下一条；全零或历史回看清空墓碑返回（轻提示仅用于仍留主会话的历史回看）。
+  const applyActionSuccess = useCallback((actionTopicId: string, stillActive: boolean, completedRevision?: number): QaFocusFlowStep => {
+    const step = qaFocusActionSucceeded(flowRef.current, {
+      topicId: actionTopicId,
+      activeIds: activeIdsRef.current,
+      stillActive,
+      completedRevision,
+      revisions: topicRevisionsRef.current,
+    });
     applyFlowState(step.state);
     if (step.effect === "leave") {
       if (step.remainingActive > 0) setQaReturnNotice(hostId, resolvedAgentId, { remaining: step.remainingActive });
@@ -528,15 +653,15 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     return step;
   }, [applyFlowState, hostId, resolvedAgentId]);
 
-  // 权威 metadata 刷新（含动作落盘推送先于回执 / 外部服务端刷新）：当前条目离队时自动顺切或全零返回。
+  // 权威 metadata 刷新（含动作落盘推送先于回执 / 外部服务端刷新）：当前条目离队时自动顺切或全零返回；按 revision 过滤/自动清理墓碑。
   useEffect(() => {
-    const step = qaFocusViewChanged(flowRef.current, activeIds);
+    const step = qaFocusViewChanged(flowRef.current, activeIds, topicRevisions);
     applyFlowState(step.state);
     if (step.effect === "leave") {
       clearQaReturnNotice(hostId, resolvedAgentId);
       leaveRef.current();
     }
-  }, [activeIds, applyFlowState, hostId, resolvedAgentId]);
+  }, [activeIds, topicRevisions, applyFlowState, hostId, resolvedAgentId]);
 
   // 暂不处理（仅本地）/ Esc：立即返回主会话，绝不顺切，不改变任何待处理状态（右上角宿主关闭只关路由，不进入动作回执）。
   const manualLeave = useCallback(() => {
@@ -558,7 +683,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
           if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
           return;
         }
-        applyActionSuccess(actionTopicId, false);
+        applyActionSuccess(actionTopicId, false, legacyAnswer.updatedAt);
       } catch (e) {
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
       } finally {
@@ -574,7 +699,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
         if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
         return;
       }
-      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId));
+      const completedRevision = typeof res?.topicRevision === "number" && Number.isFinite(res.topicRevision) ? res.topicRevision : topicRevision;
+      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), completedRevision);
     } catch (e) {
       if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
@@ -605,13 +731,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
         setFollowText("");
       }
       // 正常回执的 nextTopicId 不再指向当前（已清 awaiting/unread）→ 活跃条目离队顺切；若服务端确认当前仍活跃（极晚到达的幂等回放遇新回复）则停留；历史回看只正常返回。
-      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId));
+      const completedRevision = typeof res?.topicRevision === "number" && Number.isFinite(res.topicRevision) ? res.topicRevision : topicRevision;
+      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), completedRevision);
     } catch (e) {
       if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [topic, busy, followText, resolvedAgentId, applyActionSuccess]);
+  }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;
@@ -624,7 +751,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       if (!res || res.ok === false || res.card?.state === "send_failed" || res.card?.submission?.sendFailed === true) {
         throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
       }
-      applyActionSuccess(actionTopicId, false);
+      applyActionSuccess(actionTopicId, false, 0);
       return;
     }
     if (!actionTopicId) throw new Error("问答事项不存在");
@@ -635,7 +762,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     });
     if (!res || res.ok !== true) throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
     // 仅当回执 nextTopicId 仍指向当前话题（同话题还有待确认卡片）时停留；否则当前条目已离队，顺切或全零返回。
-    applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId));
+    const completedRevision = typeof res?.topicRevision === "number" && Number.isFinite(res.topicRevision) ? res.topicRevision : topicRevision;
+    applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId), completedRevision);
   }, [currentTopicId, legacyChoiceId, resolvedAgentId, topicRevision, applyActionSuccess]);
 
   const deferOrSecondary = useCallback(() => {

@@ -12,7 +12,24 @@
 
 export const QA_KEYBOARD_WEB_THRESHOLD_PX = 40;
 export const QA_KEYBOARD_SHRINK_TOLERANCE_PX = 2;
+/** R2 F-03：无键盘态 onLayout 突缩（窗口未缩小）的预收缩最小幅度（px），用于识别 Android adjustResize 先于 keyboardDidShow 到达。 */
+export const QA_KEYBOARD_PRE_SHRINK_MIN_DELTA_PX = 80;
+/** R2 F-03：等待随后 keyboardDidShow 到达的最长保留窗口（ms）；超时无键盘事件则按纯非键盘布局缩小收敛基准。 */
+export const QA_KEYBOARD_PRE_SHRINK_WINDOW_MS = 600;
+/** R2 F-03：容器收缩量与键盘通知高度的容差（px）与比例下限，满足任一即认定系统 adjustResize 已完成收缩。 */
+export const QA_KEYBOARD_ADJUST_RESIZE_TOLERANCE_PX = 48;
+export const QA_KEYBOARD_ADJUST_RESIZE_RATIO = 0.75;
 export type QaKeyboardSource = "none" | "native" | "visualViewport";
+
+export interface QaNativeLayoutGeometry {
+  readonly windowHeight: number;
+  readonly containerHeight: number;
+  readonly baselineHeight: number | null;
+  readonly chromeHeight: number;
+  readonly pendingShrinkBaselineHeight: number | null;
+  readonly pendingShrinkLayoutHeight: number | null;
+  readonly pendingShrinkAt: number | null;
+}
 
 export interface QaKeyboardResolution {
   /** 应设置到 qa-focus-screen 外层容器的 paddingBottom（px）。 */
@@ -100,9 +117,154 @@ export function resolveWebKeyboardInset(input: QaWebKeyboardInput): QaKeyboardRe
   };
 }
 
+/** 从 Dimensions.get("window") / Dimensions change 事件 / 数值中安全提取正窗口高度。 */
+export function extractWindowHeight(input: unknown): number {
+  if (typeof input === "number" || typeof input === "string") return normalizeKeyboardHeight(input);
+  if (!input || typeof input !== "object") return 0;
+  const obj = input as { window?: { height?: unknown } | null; height?: unknown };
+  const nested = obj.window && typeof obj.window === "object" ? obj.window.height : undefined;
+  return normalizeKeyboardHeight(nested !== undefined ? nested : obj.height);
+}
+
+/** R2 F-02/F-03：创建原生布局几何状态（未测布局前 chromeHeight 默认 0）。 */
+export function createNativeLayoutGeometry(windowHeight?: unknown): QaNativeLayoutGeometry {
+  return {
+    windowHeight: extractWindowHeight(windowHeight),
+    containerHeight: 0,
+    baselineHeight: null,
+    chromeHeight: 0,
+    pendingShrinkBaselineHeight: null,
+    pendingShrinkLayoutHeight: null,
+    pendingShrinkAt: null,
+  };
+}
+
+/**
+ * R2 F-03：处理原生 onLayout 高度。
+ *  - 键盘已可见时只更新 containerHeight，不污染 baselineHeight。
+ *  - 无键盘态下若容器突缩 >= 80px（且窗口并未缩小），暂留收缩前 baselineHeight 等待短窗口内 keyboardDidShow 确认；
+ *    其余正常布局变化立即更新 baselineHeight 与固定顶栏占用 chromeHeight。
+ */
+export function applyNativeLayoutHeight(
+  geom: QaNativeLayoutGeometry,
+  layoutHeight: number,
+  nowMs = Date.now(),
+  keyboardVisible = false,
+): QaNativeLayoutGeometry {
+  if (typeof layoutHeight !== "number" || !Number.isFinite(layoutHeight) || layoutHeight <= 0) return geom;
+  const h = roundPx(layoutHeight);
+  if (keyboardVisible) {
+    if (geom.containerHeight === h) return geom;
+    return { ...geom, containerHeight: h };
+  }
+  if (geom.baselineHeight !== null && geom.baselineHeight - h >= QA_KEYBOARD_PRE_SHRINK_MIN_DELTA_PX) {
+    const pendingBaseline = geom.pendingShrinkBaselineHeight ?? geom.baselineHeight;
+    const pendingAt = geom.pendingShrinkAt ?? (Number.isFinite(nowMs) ? nowMs : Date.now());
+    if (
+      geom.containerHeight === h
+      && geom.pendingShrinkBaselineHeight === pendingBaseline
+      && geom.pendingShrinkLayoutHeight === h
+      && geom.pendingShrinkAt === pendingAt
+    ) return geom;
+    return {
+      ...geom,
+      containerHeight: h,
+      pendingShrinkBaselineHeight: pendingBaseline,
+      pendingShrinkLayoutHeight: h,
+      pendingShrinkAt: pendingAt,
+    };
+  }
+  const chromeHeight = geom.windowHeight > 0 ? roundPx(Math.max(0, geom.windowHeight - h)) : geom.chromeHeight;
+  if (
+    geom.containerHeight === h
+    && geom.baselineHeight === h
+    && geom.chromeHeight === chromeHeight
+    && geom.pendingShrinkAt === null
+    && geom.pendingShrinkBaselineHeight === null
+    && geom.pendingShrinkLayoutHeight === null
+  ) return geom;
+  return {
+    ...geom,
+    containerHeight: h,
+    baselineHeight: h,
+    chromeHeight,
+    pendingShrinkBaselineHeight: null,
+    pendingShrinkLayoutHeight: null,
+    pendingShrinkAt: null,
+  };
+}
+
+/**
+ * R2 F-02：窗口高度变化（横竖屏旋转 / 改窗尺寸）实时同步。
+ * 以既测固定顶栏 chromeHeight = max(0, prevWindow - prevBaseline)（未测前为 0）立即重算新基准
+ * baselineHeight = max(0, newWindow - chromeHeight)，并重置旧窗口容器高度避免跨尺寸错算收缩量。
+ */
+export function applyWindowHeightChange(geom: QaNativeLayoutGeometry, nextWindowHeight: unknown): QaNativeLayoutGeometry {
+  const nextWin = extractWindowHeight(nextWindowHeight);
+  if (nextWin <= 0) return geom;
+  const chromeHeight = geom.baselineHeight !== null && geom.windowHeight > 0
+    ? roundPx(Math.max(0, geom.windowHeight - geom.baselineHeight))
+    : geom.chromeHeight;
+  const nextBaseline = roundPx(Math.max(0, nextWin - chromeHeight));
+  if (
+    geom.windowHeight === nextWin
+    && geom.baselineHeight === nextBaseline
+    && geom.chromeHeight === chromeHeight
+    && geom.pendingShrinkAt === null
+    && geom.pendingShrinkBaselineHeight === null
+    && geom.pendingShrinkLayoutHeight === null
+  ) return geom;
+  return {
+    windowHeight: nextWin,
+    containerHeight: 0,
+    baselineHeight: nextBaseline,
+    chromeHeight,
+    pendingShrinkBaselineHeight: null,
+    pendingShrinkLayoutHeight: null,
+    pendingShrinkAt: null,
+  };
+}
+
+/** R2 F-03：键盘弹起事件到达后确认保留收缩前基准并清除 pending 计时状态。 */
+export function acknowledgeNativeKeyboardShown(geom: QaNativeLayoutGeometry): QaNativeLayoutGeometry {
+  if (geom.pendingShrinkAt === null && geom.pendingShrinkBaselineHeight === null && geom.pendingShrinkLayoutHeight === null) {
+    return geom;
+  }
+  return {
+    ...geom,
+    baselineHeight: geom.pendingShrinkBaselineHeight ?? geom.baselineHeight,
+    containerHeight: geom.pendingShrinkLayoutHeight ?? geom.containerHeight,
+    pendingShrinkBaselineHeight: null,
+    pendingShrinkLayoutHeight: null,
+    pendingShrinkAt: null,
+  };
+}
+
+/** R2 F-03：超过短窗口仍无键盘事件到达时，将纯非键盘布局缩小平滑收敛为新基准并同步 chromeHeight。 */
+export function expireNativeKeyboardShrink(
+  geom: QaNativeLayoutGeometry,
+  elapsedMs: number,
+  windowMs = QA_KEYBOARD_PRE_SHRINK_WINDOW_MS,
+): QaNativeLayoutGeometry {
+  if (geom.pendingShrinkAt === null || geom.pendingShrinkLayoutHeight === null) return geom;
+  if (!Number.isFinite(elapsedMs) || elapsedMs < windowMs) return geom;
+  const nextBaseline = geom.pendingShrinkLayoutHeight;
+  const nextChrome = geom.windowHeight > 0 ? roundPx(Math.max(0, geom.windowHeight - nextBaseline)) : geom.chromeHeight;
+  return {
+    ...geom,
+    containerHeight: nextBaseline,
+    baselineHeight: nextBaseline,
+    chromeHeight: nextChrome,
+    pendingShrinkBaselineHeight: null,
+    pendingShrinkLayoutHeight: null,
+    pendingShrinkAt: null,
+  };
+}
+
 /**
  * 原生 iOS/Android：键盘高度先扣除调用方已在底部处理的安全区；若布局已 shrunk（基线高度 - 当前高度），
- * 只补剩余差额；已完全覆盖则 paddingBottom=0，绝不双重叠加。键盘隐藏（raw=0）立即归零。
+ * 命中系统 adjustResize 容差（|shrunk - raw| <= 48 且 shrunk >= raw*0.5）或比例（shrunk >= raw*0.75）
+ * 或残余差额 <= 2px 时均认定已调整，paddingBottom=0，绝不双重叠加；否则只补剩余差额。键盘隐藏（raw=0）立即归零。
  */
 export function resolveNativeKeyboardInset(input: QaNativeKeyboardInput): QaKeyboardResolution {
   const raw = normalizeKeyboardHeight(input.nativeKeyboardHeight);
@@ -113,7 +275,11 @@ export function resolveNativeKeyboardInset(input: QaNativeKeyboardInput): QaKeyb
   const container = typeof input.containerHeight === "number" && Number.isFinite(input.containerHeight) && input.containerHeight > 0 ? input.containerHeight : 0;
   const shrunk = baseline > 0 && container > 0 ? Math.max(0, baseline - container) : 0;
   const residual = roundPx(Math.max(0, effective - shrunk));
-  if (residual <= QA_KEYBOARD_SHRINK_TOLERANCE_PX) {
+  const systemResized = shrunk > 0 && (
+    (shrunk >= raw * 0.5 && Math.abs(shrunk - raw) <= QA_KEYBOARD_ADJUST_RESIZE_TOLERANCE_PX)
+    || shrunk >= raw * QA_KEYBOARD_ADJUST_RESIZE_RATIO
+  );
+  if (systemResized || residual <= QA_KEYBOARD_SHRINK_TOLERANCE_PX) {
     return { paddingBottom: 0, keyboardHeight: raw, active: true, alreadyAdjusted: true, source: "native" };
   }
   return { paddingBottom: residual, keyboardHeight: raw, active: true, alreadyAdjusted: false, source: "native" };
@@ -158,16 +324,38 @@ export function qaKeyboardEventNames(platform: string | null | undefined): reado
   return [];
 }
 
-/** 从 Keyboard 事件安全的提取 endCoordinates.height；隐藏事件显式归零，畸形事件保留上次有效高度。 */
-export function nextNativeKeyboardHeight(platform: string | null | undefined, eventName: string, event: unknown, previousHeight = 0): number {
+/**
+ * R2 S-02：从 Keyboard 事件安全提取有效键盘覆盖高度：
+ *  - 隐藏事件显式归零；畸形 height 保留上次有效值；
+ *  - 同时检查 endCoordinates.screenY 与当前 windowHeight：
+ *    若 screenY >= windowHeight - 2（离屏收起态），强制返回 0 杜绝 willHide 后尾随离屏 willChangeFrame 误重激活；
+ *    否则返回 max(0, min(endCoordinates.height, windowHeight - screenY))；缺 screenY 或 windowHeight 时退回 endCoordinates.height。
+ */
+export function nextNativeKeyboardHeight(
+  platform: string | null | undefined,
+  eventName: string,
+  event: unknown,
+  previousHeight = 0,
+  windowHeight?: number | null,
+): number {
   void platform;
   if (eventName === "keyboardWillHide" || eventName === "keyboardDidHide") return 0;
-  const coordinates = (event as { endCoordinates?: { height?: unknown } } | null | undefined)?.endCoordinates;
+  const coordinates = (event as { endCoordinates?: { height?: unknown; screenY?: unknown } } | null | undefined)?.endCoordinates;
   const raw = coordinates?.height;
   if (raw === undefined || raw === null || (typeof raw !== "number" && typeof raw !== "string")) return normalizeKeyboardHeight(previousHeight);
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) return normalizeKeyboardHeight(previousHeight);
-  return normalizeKeyboardHeight(n);
+  const height = normalizeKeyboardHeight(n);
+  if (height <= 0) return 0;
+  const winH = typeof windowHeight === "number" && Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 0;
+  const rawScreenY = coordinates?.screenY;
+  const hasScreenY = (typeof rawScreenY === "number" || (typeof rawScreenY === "string" && rawScreenY.trim().length > 0));
+  const screenY = hasScreenY ? Number(rawScreenY) : Number.NaN;
+  if (winH > 0 && Number.isFinite(screenY)) {
+    if (screenY >= winH - QA_KEYBOARD_SHRINK_TOLERANCE_PX) return 0;
+    return roundPx(Math.max(0, Math.min(height, winH - screenY)));
+  }
+  return height;
 }
 
 /** 安全读取 window.visualViewport；缺失/畸形不抛异常并 fail-closed 为未弹键盘。 */

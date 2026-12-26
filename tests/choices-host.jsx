@@ -570,7 +570,8 @@ controls.resetQaV3 = () => {
 controls.failNextQaV3 = (action, message) => { controls.qaV3Failures.set(action, message); };
 controls.dropNextQaV3Response = action => { controls.qaV3DropResponses.set(action, (controls.qaV3DropResponses.get(action) ?? 0) + 1); };
 // R161 竞态/到达顺序控制：服务端先落盘但 metadata 广播延后，或广播先到但 RPC 回执延后。
-controls.holdNextQaV3Metadata = () => { controls.qaV3HeldMetadata = { queued: [] }; };
+// R2：hold 期间服务端权威账本继续前进（authoritative），只把推送给客户端的 metadata 广播排队延迟到 release。
+controls.holdNextQaV3Metadata = () => { controls.qaV3HeldMetadata = { queued: [], authoritative: new Map() }; };
 controls.releaseHeldQaV3Metadata = () => {
   const held = controls.qaV3HeldMetadata;
   controls.qaV3HeldMetadata = null;
@@ -637,9 +638,20 @@ controls.refreshQaV3Externally = (agentId, topicId, patch = {}) => {
   controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: doc, ...(choicesChanged ? { [CHOICES_METADATA_KEY]: choices } : {}) });
   return true;
 };
+function readServerMeta(agentId) {
+  const held = controls.qaV3HeldMetadata;
+  if (held && held.authoritative?.has(agentId)) return structuredClone(held.authoritative.get(agentId));
+  return readMeta(agentId);
+}
 function commitQaV3Metadata(agentId, patch) {
   const held = controls.qaV3HeldMetadata;
-  if (held) { held.queued.push({ agentId, patch: structuredClone(patch) }); return; }
+  if (held) {
+    const current = readServerMeta(agentId);
+    const next = { ...structuredClone(current), ...structuredClone(patch) };
+    held.authoritative.set(agentId, next);
+    held.queued.push({ agentId, patch: structuredClone(patch) });
+    return;
+  }
   controls.setAgentMetadata(agentId, patch);
 }
 function doQaV3Rpc(input) {
@@ -648,7 +660,7 @@ function doQaV3Rpc(input) {
   if (fail) { controls.qaV3Failures.delete(action); return Promise.reject(new Error(fail)); }
   const agentId = input.agentId;
   const now = Date.now();
-  const rawDoc = readMeta(agentId)[QA_TOPICS_METADATA_KEY];
+  const rawDoc = readServerMeta(agentId)[QA_TOPICS_METADATA_KEY];
   const qaDoc = rawDoc ? structuredClone(rawDoc) : null;
   if (action === 'get_topic') {
     if (!qaDoc || !qaDoc.topics?.[input.topicId]) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
@@ -696,7 +708,7 @@ function doQaV3Rpc(input) {
     return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
   }
   if (action === 'submit_choice') {
-    const choices = structuredClone(readMeta(agentId)[CHOICES_METADATA_KEY]);
+    const choices = structuredClone(readServerMeta(agentId)[CHOICES_METADATA_KEY]);
     if (!choices || !choices.cards?.[input.cardId]) return Promise.resolve({ ok: false, error: 'CARD_NOT_FOUND' });
     if (topic.awaiting && topic.awaiting.expiresAt > now && !topic.awaiting.cardIds.includes(input.cardId)) return Promise.resolve({ ok: false, error: 'CARD_NOT_AWAITING' });
     const card = choices.cards[input.cardId];
