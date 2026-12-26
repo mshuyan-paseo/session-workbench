@@ -8,7 +8,7 @@ import { RequirementStore } from "../../server/requirements/store.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
 import { isOpenRequirement } from "../../shared/requirements.ts";
-import { R57FakeHost, iso } from "./helpers/r57-round4-fake-host.ts";
+import { R57FakeHost, iso, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
  * R134 / SW-H1：重载 startupScan 去重与跨重载投影保序防重写。
@@ -275,5 +275,42 @@ test("R134-H1-04 RequirementService 合并快照：同一次 metadata 同时给�
     assert.deepEqual(none.allItems, []);
   } finally {
     await service.dispose();
+  }
+});
+
+test("R134-r2-D3 keep 旧投影同步本地单调高水位：跨重载保留 seq=7 后暂停清理投影再恢复，后续发布严格 seq>=高水位+1（7→8），清理绝不重置高水位", async () => {
+  const f = setupEngine(["main-root"], { items: [] });
+  try {
+    await f.engine.startupScan();
+    await settle(30);
+    const kept = f.host.metadata("main-root")[PROJECTION_KEY];
+    assert.equal(kept.seq, 7, "跨重载语义未变 keep 旧投影 seq=7 零写");
+    assert.equal(kept.instanceId, "old-engine-instance");
+    assert.equal(f.host.calls.filter(call => call.method === "setMetadata").length, 0, "keep 零写");
+
+    // 暂停：清理投影键（仅内存中的单调高水位绝不可被清掉）。
+    await f.engine.control({ agentId: "main-root", action: "pause" });
+    await settle(80);
+    assert.equal(f.host.metadata("main-root")[PROJECTION_KEY], undefined, "pause 清理投影自有键");
+
+    // 恢复：新发布必须从持久化 keep 到的旧代际 seq=7 继续 +1，绝不归 1 倒退。
+    await f.engine.control({ agentId: "main-root", action: "resume" });
+    await settle(100);
+    const resumed = f.host.metadata("main-root")[PROJECTION_KEY];
+    assert.ok(resumed, "resume 后重新发布投影");
+    assert.ok(resumed.seq >= 8, `keep seq=7 后暂停恢复必须单调 ≥8（旧实现因 keep 未记高水位而退回 seq=1，实际 ${resumed.seq}）`);
+    assert.equal(resumed.seq, 8, "首次恢复发布严格 highWater(7)+1=8");
+
+    // 再一轮暂停/恢复：清理仍不重置水位，严格 8→9。
+    await f.engine.control({ agentId: "main-root", action: "pause" });
+    await settle(80);
+    assert.equal(f.host.metadata("main-root")[PROJECTION_KEY], undefined);
+    await f.engine.control({ agentId: "main-root", action: "resume" });
+    await settle(100);
+    const resumedAgain = f.host.metadata("main-root")[PROJECTION_KEY];
+    assert.ok(resumedAgain);
+    assert.equal(resumedAgain.seq, 9, "暂停清理多次也绝不重置高水位，后续发布严格 +1");
+  } finally {
+    await f.engine.dispose();
   }
 });

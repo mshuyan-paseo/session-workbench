@@ -13,7 +13,7 @@ import {
   type ChoiceCardView, type ChoicesDoc, type PendingChoicesSummary,
 } from "../../shared/choices.ts";
 import {
-  QA_ANSWERS_METADATA_KEY, listQaAnswers, qaAnswersRpc, summarizeQaAnswers,
+  QA_ANSWERS_METADATA_KEY, listQaAnswers, qaAnswersRpc,
   type QaAnswerItem, type QaAnswersSummary, type QaControlInput,
 } from "../../shared/qa-answers.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
@@ -31,9 +31,171 @@ type QaActionRequest =
   | { action: "mark_read"; answerId: string }
   | { action: "mark_all_read" };
 
-/** R134 SW-S2：回答版本签名（用于本地已读 tombstone 识别“服务端重新出现不同版本”）。 */
-function qaItemVersion(item: Pick<QaAnswerItem, "createdAt" | "updatedAt" | "read">): string {
-  return `${item.createdAt}:${item.updatedAt}:${item.read ? 1 : 0}`;
+export interface QaReadVersion {
+  createdAt: number;
+  updatedAt: number;
+  read: boolean;
+}
+export interface QaReadVersionRecord extends QaReadVersion {
+  answerId: string;
+}
+type QaVersionCarrier = Pick<QaAnswerItem, "createdAt" | "updatedAt" | "read">;
+
+function qaVersionOf(item: QaVersionCarrier): QaReadVersion {
+  return { createdAt: item.createdAt, updatedAt: item.updatedAt, read: item.read === true };
+}
+/** 条目是否已被 tombstone 水位覆盖：同版本或更旧版本隐藏；仅真正更晚（updatedAt/createdAt 更新，或同时间戳读态变化）放行。 */
+function isQaVersionCoveredBy(item: QaVersionCarrier, tombstone: QaReadVersion): boolean {
+  if (item.updatedAt < tombstone.updatedAt) return true;
+  if (item.updatedAt > tombstone.updatedAt) return false;
+  if (item.createdAt < tombstone.createdAt) return true;
+  if (item.createdAt > tombstone.createdAt) return false;
+  return (item.read === true) === tombstone.read;
+}
+function shouldAdvanceQaTombstone(existing: QaReadVersion, incoming: QaReadVersion): boolean {
+  if (incoming.updatedAt !== existing.updatedAt) return incoming.updatedAt > existing.updatedAt;
+  if (incoming.createdAt !== existing.createdAt) return incoming.createdAt > existing.createdAt;
+  return incoming.read !== existing.read;
+}
+
+/**
+ * R134 r2 / D1：QA 已读 tombstone 提升到面板外部的模块级按 agentId 持久 store。
+ * 外层胶囊（PendingChoicesPill）与弹层（PendingChoicesPanel）经 usePendingChoiceState 共享同一份过滤结果：
+ * - 关闭并重开面板后仍保持已读隐藏（不依赖面板局部 ref）；
+ * - 胶囊计数同步扣除 tombstone，直到权威广播收敛（条目从 props 消失）或该 answerId 收到更新版本才清理；
+ * - 仅模块级状态，不写盘/不发 RPC。
+ */
+const qaReadTombstones = new Map<string, Map<string, QaReadVersion>>();
+const qaReadTombstoneRevisions = new Map<string, number>();
+const qaReadTombstoneListeners = new Map<string, Set<() => void>>();
+
+function qaTombstoneMapOf(agentId: string): Map<string, QaReadVersion> {
+  let map = qaReadTombstones.get(agentId);
+  if (!map) {
+    map = new Map();
+    qaReadTombstones.set(agentId, map);
+  }
+  return map;
+}
+function qaTombstoneRevisionOf(agentId: string): number {
+  return qaReadTombstoneRevisions.get(agentId) ?? 0;
+}
+function emitQaReadTombstones(agentId: string): void {
+  qaReadTombstoneRevisions.set(agentId, qaTombstoneRevisionOf(agentId) + 1);
+  for (const listener of [...(qaReadTombstoneListeners.get(agentId) ?? [])]) {
+    try { listener(); } catch { /* 订阅方渲染失败不影响其他订阅者 */ }
+  }
+}
+function subscribeQaReadTombstones(agentId: string, listener: () => void): () => void {
+  let set = qaReadTombstoneListeners.get(agentId);
+  if (!set) {
+    set = new Set();
+    qaReadTombstoneListeners.set(agentId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = qaReadTombstoneListeners.get(agentId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) qaReadTombstoneListeners.delete(agentId);
+  };
+}
+/** 是否已被本地已读 tombstone 覆盖（供 runQaAction 防重入与乐观过滤共用）。 */
+export function isQaAnswerCoveredByTombstone(agentId: string, item: QaVersionCarrier & { answerId: string }): boolean {
+  const tombstone = qaReadTombstones.get(agentId)?.get(item.answerId);
+  if (!tombstone) return false;
+  return isQaVersionCoveredBy(item, tombstone);
+}
+/** RPC 明确成功后按权威版本水位写入（只前进不回退），并通知胶囊/弹层同步重渲染。 */
+export function recordQaReadTombstones(agentId: string, records: readonly QaReadVersionRecord[]): void {
+  if (!agentId || records.length === 0) return;
+  const map = qaTombstoneMapOf(agentId);
+  let changed = false;
+  for (const record of records) {
+    if (!record.answerId) continue;
+    const incoming: QaReadVersion = { createdAt: record.createdAt, updatedAt: record.updatedAt, read: record.read === true };
+    const existing = map.get(record.answerId);
+    if (existing && !shouldAdvanceQaTombstone(existing, incoming)) continue;
+    map.set(record.answerId, incoming);
+    changed = true;
+  }
+  if (changed) emitQaReadTombstones(agentId);
+}
+/** 权威广播收敛（条目从 props 消失）或真正更晚版本到达后自动清理 tombstone。 */
+function pruneQaReadTombstones(agentId: string, rawItems: readonly QaAnswerItem[]): void {
+  const map = qaReadTombstones.get(agentId);
+  if (!map || map.size === 0) return;
+  const byId = new Map(rawItems.map(item => [item.answerId, item]));
+  let changed = false;
+  for (const [answerId, tombstone] of [...map]) {
+    const item = byId.get(answerId);
+    if (!item) { map.delete(answerId); changed = true; continue; }
+    if (!isQaVersionCoveredBy(item, tombstone)) { map.delete(answerId); changed = true; }
+  }
+  if (changed) emitQaReadTombstones(agentId);
+}
+/** 仅测试隔离用：清空模块级 tombstone store（生产正常关闭/重开面板绝不清空）。 */
+export function resetQaReadTombstonesForTests(agentId?: string): void {
+  const ids = new Set<string>([...qaReadTombstones.keys(), ...qaReadTombstoneListeners.keys(), ...(agentId !== undefined ? [agentId] : [])]);
+  for (const id of ids) {
+    qaReadTombstones.delete(id);
+    qaReadTombstoneRevisions.set(id, qaTombstoneRevisionOf(id) + 1);
+    for (const listener of [...(qaReadTombstoneListeners.get(id) ?? [])]) {
+      try { listener(); } catch { /* 测试重置尽力通知 */ }
+    }
+  }
+}
+function validMarkedVersion(value: unknown): value is QaReadVersion {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.createdAt === "number" && Number.isFinite(record.createdAt) && record.createdAt >= 0
+    && typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) && record.updatedAt >= 0
+    && typeof record.read === "boolean";
+}
+/**
+ * R134 r2 / D2：成功回执 → tombstone 记录。
+ * 优先服务端权威 markedVersions / item / markedUpdatedAt（本次事务实际删掉的版本，哪怕客户端闭包仍是 v1）；
+ * 旧宿主缺这些字段时退回“最新 ref 水位”（latestRaw，兼取在途期间已广播的 v2），绝不退回发起时旧闭包。
+ */
+function qaTombstoneRecordsFromSuccess(
+  result: any, input: QaActionRequest, latestRaw: readonly QaAnswerItem[], closureItems: readonly QaAnswerItem[],
+): QaReadVersionRecord[] {
+  const records = new Map<string, QaReadVersionRecord>();
+  const receipt = result && typeof result === "object" && result.ok !== false ? result : undefined;
+  const markedVersions = receipt?.markedVersions;
+  if (markedVersions && typeof markedVersions === "object" && !Array.isArray(markedVersions)) {
+    for (const [answerId, value] of Object.entries(markedVersions)) {
+      if (!answerId || !validMarkedVersion(value)) continue;
+      records.set(answerId, { answerId, createdAt: value.createdAt, updatedAt: value.updatedAt, read: value.read });
+    }
+  }
+  if (input.action === "mark_read") {
+    const answerId = input.answerId;
+    if (!records.has(answerId)) {
+      const item = receipt?.item;
+      if (item && item.answerId === answerId && validMarkedVersion(item)) {
+        records.set(answerId, { answerId, ...qaVersionOf(item as QaAnswerItem) });
+      } else {
+        const latest = latestRaw.find(entry => entry.answerId === answerId) ?? closureItems.find(entry => entry.answerId === answerId);
+        if (latest) {
+          const markedUpdatedAt = receipt?.markedUpdatedAt;
+          const version = qaVersionOf(latest);
+          if (typeof markedUpdatedAt === "number" && Number.isFinite(markedUpdatedAt) && markedUpdatedAt >= 0) version.updatedAt = markedUpdatedAt;
+          records.set(answerId, { answerId, ...version });
+        }
+      }
+    }
+    return [...records.values()];
+  }
+  // mark_all_read：仅当回执完全没有 markedVersions 字段（旧宿主）才用最新 ref 水位兜底；
+  // 新宿主明确返回空表表示本次事务未删任何条目，不伪造 tombstone。
+  if (!receipt || markedVersions === undefined) {
+    const source = latestRaw.length > 0 ? latestRaw : closureItems;
+    for (const item of source) {
+      if (!records.has(item.answerId)) records.set(item.answerId, { answerId: item.answerId, ...qaVersionOf(item) });
+    }
+  }
+  return [...records.values()];
 }
 
 export interface PendingChoiceState {
@@ -43,6 +205,8 @@ export interface PendingChoiceState {
   /** R122：独立 QA 键的响应式汇总/列表；绝不混入上面的 choices 文档/待确认计数。 */
   qaSummary: QaAnswersSummary;
   qaItems: QaAnswerItem[];
+  /** 权威 props 原始回答列表（未扣 tombstone）；供写 tombstone 时取最新 ref 水位。 */
+  allQaItems: QaAnswerItem[];
 }
 
 /**
@@ -63,9 +227,28 @@ export function usePendingChoiceState(agentId: string, hostId: string): PendingC
   const pendingViews = doc
     ? summary.cardIds.map(id => doc.cards[id]).filter((card): card is NonNullable<typeof card> => Boolean(card)).map(card => deriveChoiceCardView(card, now, false))
     : [];
-  const qaSummary = summarizeQaAnswers(qaRaw, agentId);
   // metadata 引用变化时重新解析/排序；避免每次渲染产生新数组导致展开态 effect 抖动。
-  const qaItems = useMemo(() => listQaAnswers(qaRaw, agentId), [metadata, agentId]);
+  const rawQaItems = useMemo(() => listQaAnswers(qaRaw, agentId), [metadata, agentId]);
+  // R134 r2 / D1：胶囊与弹层订阅同一个模块级按 agentId 持久 tombstone store，共享同源过滤与计数扣除。
+  const [, bumpQaTombstones] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => subscribeQaReadTombstones(agentId, bumpQaTombstones), [agentId]);
+  const tombstoneRevision = qaTombstoneRevisionOf(agentId);
+  const qaItems = useMemo(() => {
+    const tombstones = qaReadTombstones.get(agentId);
+    if (!tombstones || tombstones.size === 0) return rawQaItems;
+    return rawQaItems.filter(item => {
+      const tombstone = tombstones.get(item.answerId);
+      return !tombstone || !isQaVersionCoveredBy(item, tombstone);
+    });
+  }, [rawQaItems, agentId, tombstoneRevision]);
+  useEffect(() => {
+    pruneQaReadTombstones(agentId, rawQaItems);
+  }, [rawQaItems, agentId, tombstoneRevision]);
+  // 胶囊/面板可见计数以乐观过滤后的集合为准，直到权威广播收敛或新版本放行。
+  const qaSummary = useMemo<QaAnswersSummary>(() => ({
+    totalAnswers: qaItems.length,
+    unreadCount: qaItems.filter(item => item.read !== true).length,
+  }), [qaItems]);
 
   useEffect(() => {
     if (!doc) return;
@@ -80,7 +263,7 @@ export function usePendingChoiceState(agentId: string, hostId: string): PendingC
     return () => clearTimeout(timer);
   }, [summary.earliestExpiresAt]);
 
-  return { doc, summary, pendingViews, qaSummary, qaItems };
+  return { doc, summary, pendingViews, qaSummary, qaItems, allQaItems: rawQaItems };
 }
 
 /**
@@ -291,37 +474,18 @@ function QaAnswerCard({ item, expanded, detailOpen, busy, theme, compact, onTogg
  */
 export function PendingChoicesPanel({ agentId, theme, layout, close, host }: PluginComposerPillPopoverProps) {
   const hostId = host?.id ?? "web";
-  const { summary, pendingViews, qaItems } = usePendingChoiceState(agentId, hostId);
+  const { summary, pendingViews, qaItems, allQaItems } = usePendingChoiceState(agentId, hostId);
   const qaRpc = useRpc(qaAnswersRpc);
   const compact = Boolean(layout?.compact);
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const pendingCount = summary.count;
-  // R134 SW-S2：mark_read / mark_all_read RPC 成功后立即写本地已读 tombstone（乐观隐藏），
-  // 直到宿主 metadata 广播追上（该条从 props 真正消失）；切会话或同 id 出现不同版本时自动清理。
-  // 注意：这里必须在任何提前 return 之前调用全部 hooks，保证渲染顺序稳定。
-  const [, bumpTombstones] = useReducer((count: number) => count + 1, 0);
-  const tombstonesRef = useRef<Map<string, string>>(new Map());
-  const tombstoneAgentRef = useRef(agentId);
-  if (tombstoneAgentRef.current !== agentId) {
-    tombstoneAgentRef.current = agentId;
-    tombstonesRef.current.clear();
-  }
-  const tombstoneMap = tombstonesRef.current;
-  const presentIds = new Set(qaItems.map(item => item.answerId));
-  for (const id of [...tombstoneMap.keys()]) {
-    if (!presentIds.has(id)) tombstoneMap.delete(id); // 已从 props 真正消失 → 清理 tombstone
-  }
-  const visibleQaItems: QaAnswerItem[] = [];
-  for (const item of qaItems) {
-    const stamped = tombstoneMap.get(item.answerId);
-    if (stamped !== undefined) {
-      if (stamped === qaItemVersion(item)) continue; // 同一版本仍在 props 中（广播未到）：乐观隐藏/不可再点
-      tombstoneMap.delete(item.answerId); // 服务端重新出现不同版本：自动清理并恢复展示
-    }
-    visibleQaItems.push(item);
-  }
+  // R134 r2 / D1：tombstone 已提升到面板外模块级 store，usePendingChoiceState 返回的 qaItems 即同源乐观可见集合；
+  // 这里保留最新权威 props 原始回答 ref，供 D2 在服务端回执缺水位时取最新 ref 水位（绝不取发起时旧闭包）。
+  const latestRawQaItemsRef = useRef(allQaItems);
+  latestRawQaItemsRef.current = allQaItems;
+  const visibleQaItems: QaAnswerItem[] = qaItems;
   // 展示/计数/自动关闭/自动展开均以乐观可见集合为准（其他未读回答不受影响）。
   const totalAnswers = visibleQaItems.length;
   const unreadCount = visibleQaItems.filter(item => !item.read).length;
@@ -442,15 +606,19 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
 
   async function runQaAction(key: string, input: QaActionRequest) {
     if (operatingRef.current) return;
-    // R134 SW-S2：同一回答已由本地 tombstone 标记为已读成功但广播未到 → 直接忽略第二次点击，绝不重发 RPC。
-    const blockedByTombstone = (answerId: string): boolean => {
-      const stamped = tombstonesRef.current.get(answerId);
-      if (stamped === undefined) return false;
-      const current = qaItems.find(item => item.answerId === answerId);
-      return current !== undefined && stamped === qaItemVersion(current);
-    };
-    if (input.action === "mark_read" && blockedByTombstone(input.answerId)) return;
-    if (input.action === "mark_all_read" && !qaItems.some(item => !blockedByTombstone(item.answerId))) return;
+    // R134 SW-S2 + r2/D1：防重入守卫读取模块级持久 tombstone（与面板生命周期无关）；
+    // 即使陈旧组件闭包在面板关闭/重开后再次触发，也不得重发已成功删除的 RPC（去掉本守卫此回归必发第 2 次 RPC 必红）。
+    const latestRaw = latestRawQaItemsRef.current;
+    if (input.action === "mark_read") {
+      const latest = latestRaw.find(item => item.answerId === input.answerId);
+      if (latest) {
+        if (isQaAnswerCoveredByTombstone(agentId, latest)) return;
+      } else {
+        const stale = visibleQaItems.find(item => item.answerId === input.answerId);
+        if (!stale || isQaAnswerCoveredByTombstone(agentId, stale)) return;
+      }
+    }
+    if (input.action === "mark_all_read" && !latestRaw.some(item => !isQaAnswerCoveredByTombstone(agentId, item))) return;
     operatingRef.current = true;
     setBusyKey(key);
     setError(null);
@@ -458,22 +626,11 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       const result = await qaRpc({ agentId, ...input } as QaControlInput);
       if (result && result.ok === false) {
         setError(formatDisplayError(result.error));
-      } else if (tombstoneAgentRef.current === agentId) {
-        // 仅在 RPC 明确成功（非 {ok:false} 且未抛错）后写 tombstone；失败保持可重试、不隐藏。
-        const targets = input.action === "mark_all_read"
-          ? qaItems.map(item => item.answerId)
-          : [input.answerId];
-        let changed = false;
-        for (const answerId of targets) {
-          const item = qaItems.find(entry => entry.answerId === answerId);
-          if (!item) continue;
-          const version = qaItemVersion(item);
-          if (tombstonesRef.current.get(answerId) !== version) {
-            tombstonesRef.current.set(answerId, version);
-            changed = true;
-          }
-        }
-        if (changed) bumpTombstones();
+      } else {
+        // 仅在 RPC 明确成功（非 {ok:false} 且未抛错）后写模块级 tombstone；失败保持可重试、不隐藏。
+        // r2/D2：以服务端权威 markedVersions/item/markedUpdatedAt 为准，缺水位时用最新 ref；绝不使用发起时旧闭包 qaItems 的版本。
+        const records = qaTombstoneRecordsFromSuccess(result, input, latestRawQaItemsRef.current, visibleQaItems);
+        if (records.length > 0) recordQaReadTombstones(agentId, records);
       }
     } catch (err) {
       setError(formatDisplayError(err));

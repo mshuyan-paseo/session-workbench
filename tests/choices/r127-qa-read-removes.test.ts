@@ -252,8 +252,10 @@ test("R127-S04 remove RPC 兼容保留且与 markRead 同逻辑：结果/计数/
       assert.equal(res.unreadCount, 2);
       assert.equal(res.totalCount, 2);
       assert.deepEqual(res.item, storedItem(2, { updatedAt: 200, read: true, readAt: 150 }), `${action} 返回原 item`);
+      assert.equal(res.markedUpdatedAt, 200, `${action} 显式回执权威 updatedAt 水位`);
+      assert.deepEqual(res.markedVersions, { "qa-2": { createdAt: 2, updatedAt: 200, read: true } }, `${action} 显式回执权威版本表`);
       assert.equal(f.paseo.calls.setMetadata.length, 1);
-      assert.deepEqual(Object.keys(res).sort(), ["item", "ok", "totalCount", "unreadCount"], `${action} 回执字段一致`);
+      assert.deepEqual(Object.keys(res).sort(), ["item", "markedUpdatedAt", "markedVersions", "ok", "totalCount", "unreadCount"], `${action} 回执字段一致`);
       assert.deepEqual(storedQa(f).order, ["qa-3", "qa-1"]);
       assert.equal(storedQa(f).seq, 7, "seq 保留");
       assert.equal(Object.hasOwn(storedQa(f).items, "qa-2"), false);
@@ -296,7 +298,14 @@ test("R127-S05 markAllRead 清空全部回答含旧版 read:true 残留：items/
     ], 5);
     seed(f, structuredClone(mixed));
     const res = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(res, { ok: true, unreadCount: 0, totalCount: 0 }, "markAllRead 清空后计数归零");
+    assert.deepEqual(res, {
+      ok: true, unreadCount: 0, totalCount: 0,
+      markedVersions: {
+        "qa-2": { createdAt: 2, updatedAt: 200, read: false },
+        "qa-4": { createdAt: 4, updatedAt: 400, read: true },
+        "qa-5": { createdAt: 5, updatedAt: 500, read: true },
+      },
+    }, "markAllRead 清空后计数归零，并回执本次实际清空条目的权威版本表");
     assert.equal(f.paseo.calls.setMetadata.length, 1, "有残留必须写盘一次");
     const doc = storedQa(f);
     assert.deepEqual(doc, { version: 1, agentId: "a1", seq: 5, order: [], items: {} }, "items/order 清空、seq 原样保留");
@@ -308,7 +317,7 @@ test("R127-S05 markAllRead 清空全部回答含旧版 read:true 残留：items/
 
     // 再次 mark_all_read：已是空 items，零写返回精确零。
     const again = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(again, { ok: true, unreadCount: 0, totalCount: 0 });
+    assert.deepEqual(again, { ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} });
     assert.equal(f.paseo.calls.setMetadata.length, 1, "已清空后重复调用零冗余写入");
 
     // 后续新回答必须从 seq+1 开始，绝不复用 qa-1..qa-5 中任何已删 ID。
@@ -331,7 +340,7 @@ test("R127-S06 markAllRead 无文档/空 items 幂等零写并返回精确零计
   const noDoc = await qaFixture();
   try {
     const res = await noDoc.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(res, { ok: true, unreadCount: 0, totalCount: 0 });
+    assert.deepEqual(res, { ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} });
     assert.equal(noDoc.paseo.calls.setMetadata.length, 0);
     assert.equal(noDoc.paseo.ensureRecord("a1").metadata[QA_KEY], undefined);
   } finally { await noDoc.dispose(); }
@@ -343,7 +352,7 @@ test("R127-S06 markAllRead 无文档/空 items 幂等零写并返回精确零计
     seed(empty, emptyDoc);
     const before = rawBytes(empty);
     const res = await empty.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(res, { ok: true, unreadCount: 0, totalCount: 0 });
+    assert.deepEqual(res, { ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} });
     assert.equal(empty.paseo.calls.setMetadata.length, 0, "items 为空时零写入");
     assert.equal(rawBytes(empty), before);
     assert.equal(storedQa(empty).seq, 7, "空文档 seq 高水位保持");
@@ -358,11 +367,17 @@ test("R127-S06 markAllRead 无文档/空 items 幂等零写并返回精确零计
     ], 3);
     seed(legacy, legacyDoc);
     const first = await legacy.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(first, { ok: true, unreadCount: 0, totalCount: 0 }, "旧已读残留清空后必须返回零计数");
+    assert.deepEqual(first, {
+      ok: true, unreadCount: 0, totalCount: 0,
+      markedVersions: {
+        "qa-1": { createdAt: 1, updatedAt: 100, read: true },
+        "qa-3": { createdAt: 3, updatedAt: 300, read: true },
+      },
+    }, "旧已读残留清空后必须返回零计数并回执全部实际删除条目的权威版本");
     assert.equal(legacy.paseo.calls.setMetadata.length, 1, "仅旧已读残留也必须真实写盘清空一次");
     assert.deepEqual(storedQa(legacy), { version: 1, agentId: "a1", seq: 3, order: [], items: {} });
     const second = await legacy.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(second, { ok: true, unreadCount: 0, totalCount: 0 });
+    assert.deepEqual(second, { ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} });
     assert.equal(legacy.paseo.calls.setMetadata.length, 1, "清空后再次调用零写");
     const p = await legacy.callTool("a1", answerInput({ question: "旧库清空后新问题", answer: "新回答正文", summary: undefined, detail: undefined }));
     assert.equal(p.answerId, "qa-4", "旧库 seq=3 清空后新回答取 qa-4");
@@ -466,7 +481,13 @@ test("R127-S08 滚动升级兼容契约：read/readAt 旧文档与 tool/control 
       storedItem(3, { updatedAt: 300, read: true, readAt: 250 }),
     ], 3));
     const cleared = await f.callRpc({ agentId: "a1", action: "mark_all_read" });
-    assert.deepEqual(cleared, { ok: true, unreadCount: 0, totalCount: 0 });
+    assert.deepEqual(cleared, {
+      ok: true, unreadCount: 0, totalCount: 0,
+      markedVersions: {
+        "qa-2": { createdAt: 2, updatedAt: 200, read: false },
+        "qa-3": { createdAt: 3, updatedAt: 300, read: true },
+      },
+    });
     assert.deepEqual(storedQa(f), { version: 1, agentId: "a1", seq: 3, order: [], items: {} });
   } finally { await f.dispose(); }
 });

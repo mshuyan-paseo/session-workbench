@@ -4,6 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { renderStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { PendingChoicesPanel } from "../../client/choices/pending-choices";
+import * as pendingChoicesModule from "../../client/choices/pending-choices";
 
 /**
  * R134 / SW-S2：AI 回答「标已读」/「全部已读」RPC 成功后的客户端本地 tombstone。
@@ -25,7 +26,7 @@ const lightTheme = {
 } as any;
 const wide = { compact: false, platform: "web" } as any;
 
-beforeEach(() => { resetHarness(); });
+beforeEach(() => { resetHarness(); (pendingChoicesModule as any).resetQaReadTombstonesForTests?.(); });
 
 interface QaDef {
   answerId?: string;

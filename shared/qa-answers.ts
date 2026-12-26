@@ -269,11 +269,26 @@ export const qaControlInputSchema = z.discriminatedUnion("action", [
 ]);
 export type QaControlInput = z.output<typeof qaControlInputSchema>;
 
+/**
+ * R134 r2 / D2：mark_read / mark_all_read 实际删除条目的权威版本水位（服务端事务内读到的真实版本）。
+ * 客户端据此写本地已读 tombstone，避免用发起 RPC 时的旧前端闭包版本漏藏并发原位更新的 v2。
+ */
+export const qaMarkedVersionSchema = z.object({
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  read: z.boolean(),
+}).strict();
+export type QaMarkedVersion = z.output<typeof qaMarkedVersionSchema>;
+
 export const qaControlSuccessSchema = z.object({
   ok: z.literal(true),
   unreadCount: z.number().int().nonnegative(),
   totalCount: z.number().int().nonnegative(),
   item: qaAnswerItemSchema.nullable().optional(),
+  /** mark_read/remove：本次实际删除原条目的权威 updatedAt（可选，兼容旧服务端回执）。 */
+  markedUpdatedAt: z.number().int().nonnegative().optional(),
+  /** mark_read/remove：{ [answerId]: 权威版本 }；mark_all_read：本次实际清空的全部条目权威版本表（空操作={}）。 */
+  markedVersions: z.record(z.string(), qaMarkedVersionSchema).optional(),
 }).strict();
 export const qaControlFailureSchema = z.object({
   ok: z.literal(false),

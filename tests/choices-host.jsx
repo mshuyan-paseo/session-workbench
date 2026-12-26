@@ -445,15 +445,17 @@ function doQaRpc(input) {
     totalCount: Object.keys(items).length,
   });
   if (!doc) {
-    if (input.action === 'mark_all_read') return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
+    if (input.action === 'mark_all_read') return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} });
     return Promise.reject(new Error(`回答 ${input.answerId ?? ''} 不存在`));
   }
   const now = Date.now();
   if (input.action === 'mark_all_read') {
-    if (Object.keys(doc.items ?? {}).length === 0) return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
+    if (Object.keys(doc.items ?? {}).length === 0) return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} });
+    // R134 r2 / D2：回执带本次实际清空条目的权威版本表（含旧版 read:true 残留）。
+    const markedVersions = Object.fromEntries(Object.entries(doc.items ?? {}).map(([id, item]) => [id, { createdAt: item.createdAt, updatedAt: item.updatedAt, read: item.read === true }]));
     // 清空 items/order 但保留 doc.seq；旧版 read:true 残留也一并清空。
     commitQaMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items: {}, order: [] } });
-    return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0 });
+    return Promise.resolve({ ok: true, unreadCount: 0, totalCount: 0, markedVersions });
   }
   const answerId = input.answerId;
   const current = doc.items[answerId];
@@ -463,7 +465,11 @@ function doQaRpc(input) {
     delete items[answerId];
     const order = (doc.order ?? Object.keys(doc.items)).filter(id => id !== answerId);
     commitQaMetadata(agentId, { [QA_METADATA_KEY]: { ...doc, items, order } });
-    return Promise.resolve({ ok: true, ...countOf(items), item: current });
+    return Promise.resolve({
+      ok: true, ...countOf(items), item: current,
+      markedUpdatedAt: current.updatedAt,
+      markedVersions: { [answerId]: { createdAt: current.createdAt, updatedAt: current.updatedAt, read: current.read === true } },
+    });
   }
   if (input.action === 'mark_unread') {
     if (current.read !== true) return Promise.resolve({ ok: true, ...countOf(doc.items) });

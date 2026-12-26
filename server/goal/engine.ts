@@ -1632,23 +1632,22 @@ export class GoalEngine {
   ): Promise<{ handled: false } | { handled: true; post?: () => Promise<void> | void }> {
     const agentId = event.agent.id;
     const outcomeKind = event.outcome?.kind ?? "unknown";
-    if (outcomeKind !== "completed") {
-      rt0.askOffer = null;
-      this.markFastTurnFinished(rt0, event.turnId);
-      return { handled: true };
-    }
+    // R134 r2 / Y2：仅严格 outcome.kind==="completed" 才可能走快路径；failed/canceled/其它非 completed
+    // 一律 fail-closed 交回完整主路径（绝不提前标回合完成、吞掉回合进行中并发写入/恢复的目标）。
+    if (outcomeKind !== "completed") return { handled: false };
     let rawEntries: readonly GoalTimelineEntry[];
     try {
       const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
-      rawEntries = Array.isArray(page?.entries) ? page!.entries! : [];
+      // Y2：读取抛错、返回畸形/空条目、或没有覆盖本回合条目 → 事实不确定，必须回落完整主路径。
+      if (!page || !Array.isArray(page.entries) || page.entries.length === 0) return { handled: false };
+      rawEntries = page.entries;
     } catch (error) {
       this.fail("普通聊天回合观察", error);
-      rt0.askOffer = null;
-      this.markFastTurnFinished(rt0, event.turnId);
-      return { handled: true };
+      return { handled: false };
     }
-    if (this.disposed) return { handled: true };
+    if (this.disposed) return { handled: false };
     const entries = event.turnId === null ? rawEntries : rawEntries.filter(entry => entry.turnId === event.turnId);
+    if (entries.length === 0) return { handled: false };
     const text = lastUserMessageText(entries);
     const command = text === null ? null : parseGoalCommand(text);
     if (command) return { handled: false }; // /goal 指令交给完整原链路处理（applyCommand/启动/幂等/续跑）
@@ -1656,40 +1655,42 @@ export class GoalEngine {
       .filter(entry => entry.item?.type === "assistant_message" && typeof entry.item.text === "string")
       .map(entry => entry.item!.text as string).join("\n");
     let askOffer: AskGuardOffer | null = null;
+    // Y2：无论是否启用 askGuard，快路径都必须以权威 refresh 复核（不能用陈旧 after payload 代替）。
+    // 读取抛错或返回 null/undefined 都是状态不确定 → 不标完成、不写候选，回落完整主路径重读处理并发目标。
+    let snapshot: GoalAgentSnapshot | null | undefined;
+    try {
+      snapshot = ((await this.api().agents.ref(agentId).refresh()) as { agent?: GoalAgentSnapshot | null } | null)?.agent;
+    } catch (error) {
+      this.fail("普通聊天回合后处理", error);
+      return { handled: false };
+    }
+    if (!snapshot || this.disposed) return { handled: false };
+    // 权威快照复核：回合进行中若新建了待确认卡/ask pending/目标/需求，或该会话实为子会话/后台 → 回落完整链路。
+    const stillOrdinary = this.ordinaryChatEligible({
+      id: agentId,
+      provider: snapshot.provider ?? event.agent.provider,
+      metadata: snapshot.metadata,
+      labels: snapshot.labels,
+      background: (snapshot as { background?: unknown }).background ?? event.agent.background,
+      parentAgentId: (snapshot as { parentAgentId?: unknown }).parentAgentId ?? event.agent.parentAgentId,
+      parentAgent: (snapshot as { parentAgent?: unknown }).parentAgent ?? event.agent.parentAgent,
+      status: snapshot.status,
+      nextTurnPending: snapshot.nextTurnPending,
+    });
+    if (!stillOrdinary) return { handled: false };
     if (this.askGuard && event.turnId !== null) {
-      let snapshot: GoalAgentSnapshot | null | undefined;
       try {
-        snapshot = ((await this.api().agents.ref(agentId).refresh()) as { agent?: GoalAgentSnapshot | null } | null)?.agent;
+        const facts: AskGuardTurnFacts = { snapshot: snapshot as AskGuardTurnFacts["snapshot"], entries: rawEntries, assistantText, turnId: event.turnId };
+        askOffer = await this.askGuard.evaluate(event as any, { paseo: this.api() as any, signal: new AbortController().signal }, facts);
       } catch (error) {
-        this.fail("普通聊天回合后处理", error);
-      }
-      if (snapshot) {
-        // 权威快照复核：回合进行中若新建了待确认卡/ask pending/目标/需求，或该会话实为子会话/后台 → 回落完整链路。
-        const stillOrdinary = this.ordinaryChatEligible({
-          id: agentId,
-          provider: snapshot.provider ?? event.agent.provider,
-          metadata: snapshot.metadata,
-          labels: snapshot.labels,
-          background: (snapshot as { background?: unknown }).background ?? event.agent.background,
-          parentAgentId: (snapshot as { parentAgentId?: unknown }).parentAgentId ?? event.agent.parentAgentId,
-          parentAgent: (snapshot as { parentAgent?: unknown }).parentAgent ?? event.agent.parentAgent,
-          status: snapshot.status,
-          nextTurnPending: snapshot.nextTurnPending,
-        });
-        if (!stillOrdinary) return { handled: false };
-        if (!this.disposed) {
-          try {
-            const facts: AskGuardTurnFacts = { snapshot: snapshot as AskGuardTurnFacts["snapshot"], entries: rawEntries, assistantText, turnId: event.turnId };
-            askOffer = await this.askGuard.evaluate(event as any, { paseo: this.api() as any, signal: new AbortController().signal }, facts);
-          } catch (error) {
-            this.fail("提问未发卡守卫评估", error);
-          }
-        }
-        const rtNow = this.runtimes.get(agentId) ?? rt0;
-        rtNow.askOffer = askOffer;
-        if (this.askGuard.hasObservedPending?.(agentId) === true) rtNow.askPendingTracked = true;
+        this.fail("提问未发卡守卫评估", error);
+        return { handled: false };
       }
     }
+    if (this.disposed) return { handled: false };
+    const rtNow = this.runtimes.get(agentId) ?? rt0;
+    rtNow.askOffer = askOffer;
+    if (this.askGuard?.hasObservedPending?.(agentId) === true) rtNow.askPendingTracked = true;
     this.markFastTurnFinished(rt0, event.turnId);
     const post = this.askGuard ? async (): Promise<void> => {
       if (!this.disposed) await this.settleAskAfterTurn(agentId);
@@ -2922,6 +2923,9 @@ export class GoalEngine {
     const needsLeaseCoverage = existing !== null && leaseUntil !== null
       && existing.validUntil < leaseUntil + REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS + REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS;
     if (existing !== null && sameSemantic && existingTimeSane && !nearExpiry && !needsLeaseCoverage) {
+      // R134 r2 / D3：keep 旧投影（含跨重载保留的前任实例投影）也必须把其 seq 记入本地单调高水位；
+      // 之后暂停/关闭清理投影键绝不重置该水位，恢复再发布严格 >= highWater + 1，绝不从 7 倒退回 1。
+      this.requirementProjectionSeq.set(agentId, Math.max(this.requirementProjectionSeq.get(agentId) ?? 0, existing.seq));
       return {
         kind: "keep", admitted: true, projection: existing,
         refreshAt: existing.validUntil - REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS,

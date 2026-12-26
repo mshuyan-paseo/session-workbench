@@ -4,6 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { renderStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { PendingChoicesPill, PendingChoicesPanel, registerChoicePill } from "../../client/choices/pending-choices";
+import * as pendingChoicesModule from "../../client/choices/pending-choices";
 import { ChoiceCardSurface } from "../../client/choices/choice-card";
 import { CHOICES_METADATA_KEY } from "../../shared/choices";
 
@@ -30,7 +31,7 @@ const darkTheme = {
 const wide = { compact: false, platform: "web" } as any;
 const compact = { compact: true, platform: "ios" } as any;
 
-beforeEach(() => { resetHarness(); });
+beforeEach(() => { resetHarness(); (pendingChoicesModule as any).resetQaReadTombstonesForTests?.(); });
 
 function pendingCard(cardId: string, patch: Record<string, unknown> = {}) {
   const now = Date.now();

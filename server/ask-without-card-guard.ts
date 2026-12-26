@@ -51,6 +51,11 @@ export interface AskWithoutCardGuardOptions {
   timeoutMs?: number;
   /** 全局并发评估上限（默认 4；超限跳过本回合）。 */
   maxConcurrent?: number;
+  /**
+   * R134 r2 / Y3：每个在途槽位的硬租期上限（默认 30s，远大于评估短超时，可注入测试）。
+   * 底层 Promise 永不 settle 时到期强制回收槽位并记脱敏诊断日志，防 4 槽永久死锁。
+   */
+  slotLeaseTimeoutMs?: number;
 }
 
 export interface AskGuardAgentSnapshot {
@@ -100,6 +105,7 @@ type RaceResult<T> =
 
 export const DEFAULT_ASK_GUARD_TIMEOUT_MS = 5_000;
 export const DEFAULT_ASK_GUARD_MAX_CONCURRENT = 4;
+export const DEFAULT_ASK_GUARD_SLOT_LEASE_MS = 30_000;
 
 function isArchivedSnapshot(snapshot: AskGuardAgentSnapshot | null | undefined): boolean {
   if (!snapshot) return false;
@@ -117,8 +123,11 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
   private readonly now: () => number;
   private readonly timeoutMs: number;
   private readonly maxConcurrent: number;
+  private readonly slotLeaseTimeoutMs: number;
   private disposed = false;
   private active = 0;
+  /** 每个已占槽位一个唯一释放令牌；租期驱逐/dispose/迟到 settle 共用 released 标志，幂等只减一次。 */
+  private readonly activeSlots = new Set<{ release: () => void }>();
   /** 每个在途评估的取消回调（不持有底层网络 promise，取消只让 race 立刻结束并忽略迟到结果）。 */
   private readonly pending = new Map<symbol, (result: RaceResult<never>) => void>();
   /** 每会话只保留最近一次 turn.before 的起始时钟（纯内存；缺失时回退条目 timestamp）。 */
@@ -133,6 +142,8 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
     this.timeoutMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.max(1, Math.floor(rawTimeout)) : DEFAULT_ASK_GUARD_TIMEOUT_MS;
     const rawConcurrent = options.maxConcurrent;
     this.maxConcurrent = typeof rawConcurrent === "number" && Number.isFinite(rawConcurrent) && rawConcurrent > 0 ? Math.max(1, Math.floor(rawConcurrent)) : DEFAULT_ASK_GUARD_MAX_CONCURRENT;
+    const rawLease = options.slotLeaseTimeoutMs;
+    this.slotLeaseTimeoutMs = typeof rawLease === "number" && Number.isFinite(rawLease) && rawLease > 0 ? Math.max(1, Math.floor(rawLease)) : DEFAULT_ASK_GUARD_SLOT_LEASE_MS;
   }
 
   /** 当前已占用全局并发槽位数（诊断/测试）。 */
@@ -197,16 +208,33 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
       return null;
     }
     this.active += 1;
-    // R134 SW-S1：调用方仍由下面的 race 短超时快速返回，但全局槽位属于“真实在途的 collect()”。
-    // collect() 不可取消；只有它最终落定（resolve 或 reject）才归还槽位，迟到拒绝由同一回收链吸收为已处理。
+    // R134 SW-S1 + r2/Y3：调用方由下面的 race 短超时快速返回；槽位属于“真实在途的 collect()”，
+    // 正常只在其最终落定（resolve/reject）时归还，迟到拒绝由同一回收链吸收。
+    // 同时每个槽位有唯一释放令牌与有界硬租期（默认 30s，可注入）：底层永不 settle 时到期强制回收并记诊断；
+    // dispose() 立即回收全部在途槽位。无论租期/dispose/迟到落定何者先发生，released 保证只减一次、绝不负计数。
     const work = this.collect(event, context, facts);
     let released = false;
+    let leaseTimer: ReturnType<typeof setTimeout> | null = null;
+    const slotToken = { release: () => {} };
     const release = (): void => {
       if (released) return;
       released = true;
+      if (leaseTimer !== null) {
+        clearTimeout(leaseTimer);
+        leaseTimer = null;
+      }
+      this.activeSlots.delete(slotToken);
       this.active = Math.max(0, this.active - 1);
     };
-    void work.then(release, release);
+    slotToken.release = release;
+    this.activeSlots.add(slotToken);
+    leaseTimer = setTimeout(() => {
+      if (released) return;
+      this.note(`在途槽位硬租期到期（${this.slotLeaseTimeoutMs}ms），强制回收（非致命）`);
+      release();
+    }, this.slotLeaseTimeoutMs);
+    (leaseTimer as unknown as { unref?: () => void }).unref?.();
+    void work.then(() => release(), () => release());
     try {
       const result = await this.race(work, this.timeoutMs);
       if (result.kind === "value") return result.value;
@@ -218,8 +246,8 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
       this.fail("评估", result.error);
       return null;
     } finally {
-      // 注意：这里有意不归还槽位——超时/取消只结束等待外壳，底层 collect() 仍在途时必须继续占槽。
-      // 正常完成时 release 已由 work.then 按注册顺序先执行；超时/取消时由它迟到落定后执行。
+      // 注意：这里有意不归还槽位——超时/取消只结束等待外壳，底层 collect() 仍在途时继续占槽；
+      // 归还只由 work 最终落定 / 硬租期驱逐 / dispose 经唯一令牌 release 完成。
       void released;
     }
   }
@@ -369,6 +397,9 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
     this.disposed = true;
     for (const cancel of [...this.pending.values()]) cancel({ kind: "aborted" });
     this.pending.clear();
+    // R134 r2 / Y3：dispose 立即清理全部在途槽位与硬租期计时器；迟到 settle 仍由同一 released 令牌幂等忽略。
+    for (const slot of [...this.activeSlots]) slot.release();
+    this.activeSlots.clear();
     this.baselines.clear();
     this.observedPending.clear();
   }
@@ -379,9 +410,16 @@ export class AskWithoutCardGuard implements AskGuardEvaluator {
     const snapshot = facts.snapshot;
     if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
     if (typeof snapshot.status !== "string") return false;
-    if (typeof snapshot.id === "string" && snapshot.id.length > 0 && snapshot.id !== agentId) return false;
-    if (facts.entries !== undefined && !Array.isArray(facts.entries)) return false;
-    if (facts.entries === undefined && typeof facts.assistantText !== "string") return false;
+    // R134 r2 / Y1：仅完整权威 agent 字段（有效 id + 显式 metadata + 显式 labels）才允许复用；
+    // 缺任一项（含旧闭包只带 status/部分字段）一律 fail-closed 回退权威自取，避免 worker-role 漏判误报。
+    if (typeof snapshot.id !== "string" || snapshot.id.length === 0 || snapshot.id !== agentId) return false;
+    const record = snapshot as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, "metadata") || record.metadata === undefined) return false;
+    if (record.metadata !== null && (typeof record.metadata !== "object" || Array.isArray(record.metadata))) return false;
+    if (!Object.prototype.hasOwnProperty.call(record, "labels") || record.labels === undefined) return false;
+    if (record.labels !== null && (typeof record.labels !== "object" || Array.isArray(record.labels))) return false;
+    // 完整可用时间线/本回合条目事实必须是“非空 entries”；空数组、缺 entries、仅 assistantText 都不算完整，必须回退自取。
+    if (!Array.isArray(facts.entries) || facts.entries.length === 0) return false;
     return true;
   }
 }

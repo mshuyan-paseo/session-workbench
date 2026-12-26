@@ -215,11 +215,16 @@ export class QaAnswerService {
   async markAllRead(agentId: string): Promise<QaControlOutput> {
     return this.store.transaction(agentId, async () => {
       const doc = await this.store.readDocLocked(agentId);
-      if (!doc) return { ok: true, unreadCount: 0, totalCount: 0 };
-      if (countsOf(doc.items).totalCount === 0) return { ok: true, unreadCount: 0, totalCount: 0 };
+      if (!doc) return { ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} };
+      if (countsOf(doc.items).totalCount === 0) return { ok: true, unreadCount: 0, totalCount: 0, markedVersions: {} };
+      // R134 r2 / D2：在事务内对本次实际清空的每个条目做权威版本快照（含旧版 read:true 残留），随回执返回。
+      const markedVersions = Object.fromEntries(Object.entries(doc.items).map(([id, entry]) => [
+        id,
+        { createdAt: entry.createdAt, updatedAt: entry.updatedAt, read: entry.read === true },
+      ]));
       // 清空全部回答但保留 seq（历史最高已分配序号），后续新回答仍取 seq+1，绝不复用任何已删 ID。
       await this.writeValidated(agentId, { ...doc, items: {}, order: [] });
-      return { ok: true, unreadCount: 0, totalCount: 0 };
+      return { ok: true, unreadCount: 0, totalCount: 0, markedVersions };
     });
   }
 
@@ -242,7 +247,12 @@ export class QaAnswerService {
       const missing = orderedQaAnswerIds(items).filter(id => !order.includes(id));
       const nextDoc: QaAnswersDoc = { ...doc, items, order: [...order, ...missing] };
       await this.writeValidated(agentId, nextDoc);
-      return { ok: true, ...countsOf(items), item: existing };
+      // R134 r2 / D2：item 是被删除时刻的权威原条目；额外显式回执 markedUpdatedAt/markedVersions 供客户端写 tombstone。
+      return {
+        ok: true, ...countsOf(items), item: existing,
+        markedUpdatedAt: existing.updatedAt,
+        markedVersions: { [answerId]: { createdAt: existing.createdAt, updatedAt: existing.updatedAt, read: existing.read === true } },
+      };
     });
   }
 

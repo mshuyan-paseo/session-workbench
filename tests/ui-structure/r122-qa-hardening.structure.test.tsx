@@ -4,6 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { renderStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { PendingChoicesPanel } from "../../client/choices/pending-choices";
+import * as pendingChoicesModule from "../../client/choices/pending-choices";
 
 /**
  * R122 独立审查 O-01 先红后绿 UI 结构负例：
@@ -21,7 +22,7 @@ const lightTheme = {
   fontSize: { sm: 12, base: 14 },
 } as any;
 const wide = { compact: false, platform: "web" } as any;
-beforeEach(() => { resetHarness(); });
+beforeEach(() => { resetHarness(); (pendingChoicesModule as any).resetQaReadTombstonesForTests?.(); });
 
 function qaDoc(defs: Array<Record<string, any>>) {
   const items: Record<string, any> = {};

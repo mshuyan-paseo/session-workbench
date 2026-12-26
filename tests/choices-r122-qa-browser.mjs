@@ -1309,6 +1309,111 @@ try {
     } finally { await context.close(); }
   }
 
+  // =========================================================================
+  // R134 r2 / D1：tombstone 提升到面板外模块级 store —— 关闭并重开面板仍隐藏已删回答，
+  // 胶囊计数同步扣除；旧实现关开面板后局部 ref 丢失，已删回答重现可点并触发第 2 次 RPC 假错。
+  // =========================================================================
+  {
+    const { context, page } = await openClient({ viewport: { width: 1280, height: 900 }, compact: false, mode: 'light' });
+    try {
+      await check('R134-r2-D1 标已读成功自动关闭后重开面板（广播延迟窗内）：已删回答不再重现/不可再点，胶囊计数同步扣除，仅 1 次 mark_read、0 个 qa-panel-error', async () => {
+        const now = Date.now();
+        await seed(page, {
+          choices: [{ input: pendingInput('D1 重开面板保留胶囊') }],
+          qa: [{ answerId: 'qa-1', question: '唯一未读回答', answer: '这是唯一一条 AI 回答正文', read: false, createdAt: now - 3000, updatedAt: now - 3000 }],
+        });
+        await openPanelViaPill(page, '问答 · 1待答 · 1新答');
+        try {
+          const answersTab = panel(page).locator('[data-testid="qa-tab-answers"]');
+          await answersTab.click();
+          await qa(page, 'qa-1').waitFor({ state: 'visible' });
+          await page.evaluate(() => {
+            window.fixture.qaCalls.length = 0;
+            window.fixture.delayNextQaBroadcast(1500);
+          });
+          await panel(page).locator('[data-testid="qa-answer-mark-read-qa-1"]').click();
+          await page.waitForTimeout(110);
+          // 广播尚未到：已删回答必须乐观隐藏；胶囊计数同步扣除 tombstone（未读 1→0、总数 1→0，但待处理卡仍在）。
+          assert.equal(await qa(page, 'qa-1').count(), 0, 'mark_read 成功后即便广播延迟，已删回答必须立即隐藏');
+          const labelAfter = (await page.locator('[data-host-composer-pill="true"]').innerText()).trim();
+          assert.equal(labelAfter, '问答 · 1待答', '胶囊未读/总回答计数必须同步扣除 tombstone，只剩余待处理卡文案');
+          assert.equal(await panel(page).locator('[data-testid="qa-answer-card-qa-1"]').count(), 0);
+          // 真实关闭面板再重开（外层胶囊仍在，与弹层共享同一模块级 store）。
+          await closePanel(page);
+          await pill(page, '问答 · 1待答').click();
+          await panel(page).waitFor({ state: 'visible' });
+          // 广播延迟窗内重开：新实现无回答卡/无 AI 回答页签；旧实现会重现 qa-1 并可按压。
+          const reopenedAnswersTab = panel(page).locator('[data-testid="qa-tab-answers"]');
+          if (await reopenedAnswersTab.count()) await reopenedAnswersTab.click();
+          const staleButton = panel(page).locator('[data-testid="qa-answer-mark-read-qa-1"]');
+          if (await staleButton.count()) {
+            if (!(await staleButton.isDisabled())) await staleButton.click();
+            await page.waitForTimeout(90);
+          }
+          assert.equal(await panel(page).locator('[data-testid="qa-answer-card-qa-1"]').count(), 0, '关闭并重开面板后，广播延迟窗内已删回答不得重新出现');
+          assert.equal(await staleButton.count(), 0, '重开面板后已删回答的标已读按钮不得重现可点');
+          assert.equal(await page.locator('[data-testid="qa-panel-error"]').count(), 0, '广播延迟窗内重开/试点击不得弹出 qa-panel-error 假错');
+          const calls = await page.evaluate(() => window.fixture.qaCalls.map(call => [call.action, call.answerId ?? null]));
+          assert.deepEqual(calls, [['mark_read', 'qa-1']], '整段关开重开流程只允许 1 次 mark_read RPC（旧实现第 2 次报不存在）');
+          // 等权威广播收敛：服务端已删、客户端仍保持一致，胶囊只剩待处理。
+          await page.waitForTimeout(1550);
+          assert.deepEqual(Object.keys((await qaDoc(page)).items), [], '权威广播收敛后服务端回答已清空');
+          assert.equal(await panel(page).locator('[data-testid^="qa-answer-card-"]').count(), 0);
+          assert.equal(await page.locator('[data-testid="qa-panel-error"]').count(), 0);
+          await waitPillLabel(page, '问答 · 1待答');
+        } finally {
+          if (await panel(page).count()) await closePanel(page).catch(() => {});
+        }
+      });
+
+      await check('R134-r2-D1 全部已读成功关闭/重开面板同样保持全部隐藏、胶囊计数扣除，仅 1 次 mark_all_read、0 个 qa-panel-error', async () => {
+        const now = Date.now();
+        await seed(page, {
+          choices: [{ input: pendingInput('D1 全部已读保留胶囊') }],
+          qa: [
+            { answerId: 'qa-1', question: '未读一', answer: '回答一', read: false, createdAt: now - 3000, updatedAt: now - 3000 },
+            { answerId: 'qa-2', question: '旧已读二', answer: '回答二', read: true, readAt: now - 2500, createdAt: now - 4000, updatedAt: now - 4000 },
+          ],
+        });
+        await openPanelViaPill(page, '问答 · 1待答 · 1新答');
+        try {
+          await panel(page).locator('[data-testid="qa-tab-answers"]').click();
+          await panel(page).locator('[data-testid="qa-mark-all-read"]').waitFor({ state: 'visible' });
+          await page.evaluate(() => {
+            window.fixture.qaCalls.length = 0;
+            window.fixture.delayNextQaBroadcast(1500);
+          });
+          await panel(page).locator('[data-testid="qa-mark-all-read"]').click();
+          await page.waitForTimeout(110);
+          assert.equal(await panel(page).locator('[data-testid^="qa-answer-card-"]').count(), 0, 'mark_all_read 成功后广播延迟窗内全部回答已乐观隐藏');
+          assert.equal((await page.locator('[data-host-composer-pill="true"]').innerText()).trim(), '问答 · 1待答', '胶囊回答计数同步扣除，仅剩余待处理');
+          await closePanel(page);
+          await pill(page, '问答 · 1待答').click();
+          await panel(page).waitFor({ state: 'visible' });
+          const reopenedAnswersTab = panel(page).locator('[data-testid="qa-tab-answers"]');
+          if (await reopenedAnswersTab.count()) await reopenedAnswersTab.click();
+          const staleAll = panel(page).locator('[data-testid="qa-mark-all-read"]');
+          if (await staleAll.count()) {
+            if (!(await staleAll.isDisabled())) await staleAll.click();
+            await page.waitForTimeout(90);
+          }
+          assert.equal(await panel(page).locator('[data-testid^="qa-answer-card-"]').count(), 0, '重开面板后全部已删回答不得重现');
+          assert.equal(await staleAll.count(), 0, '重开后全部已读按钮不得重现');
+          assert.equal(await page.locator('[data-testid="qa-panel-error"]').count(), 0, '重开试点击不得弹假错');
+          const calls = await page.evaluate(() => window.fixture.qaCalls.map(call => [call.action, call.answerId ?? null]));
+          assert.deepEqual(calls, [['mark_all_read', null]], '整段关开重开流程只允许 1 次 mark_all_read RPC');
+          await page.waitForTimeout(1550);
+          assert.deepEqual(Object.keys((await qaDoc(page)).items), []);
+          assert.equal(await panel(page).locator('[data-testid^="qa-answer-card-"]').count(), 0);
+          assert.equal(await page.locator('[data-testid="qa-panel-error"]').count(), 0);
+          await waitPillLabel(page, '问答 · 1待答');
+        } finally {
+          if (await panel(page).count()) await closePanel(page).catch(() => {});
+        }
+      });
+    } finally { await context.close(); }
+  }
+
   if (errors.length) {
     console.error('PAGE ERRORS:\n' + errors.join('\n'));
     failures.push({ name: 'pageerror', message: sanitizeError(errors.join('\n')) });
