@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.1（2026-12-26）
 
 - **R152 / 派单 242-SW-r152：清理已退役 R126 跨插件投影/租约让位耦合，落地 `wakeExempt` 显式免催派豁免与极低频防遗忘兜底（`feat/r152-retire-r126-and-quiet-guard`，基线 `origin/main = origin/dev = tag v0.8.0 = ac2b19f32142983adcddf40ed028097dec32fa44`，版本保持 `0.8.0`；仅推功能分支，不发版/不安装/不重载/不重启 Paseo；受保护文件零 diff；详见 `REQUIREMENTS.md` REQ-66 与仓外 `artifacts/work-242-sw-r152/report-242-SW-r152.md`）**：
   - **R126 物理退役（`shared/requirement-wake.ts`、`shared/goal/{contracts,runtime}.ts`、`server/goal/engine.ts`）**：删除投影/租约全部常量、schema、能力、TTL/refreshMargin、严格解析归一化、投影发布/续写/fail-closed 覆盖/清理、租约读取/归一化/到期重查、结构化段元数据与 resolver、`sendGoal` 租约闸门、旧 pending 重判迁移与 merged ask 让位/交棒分支；`GoalWakeFacts` 以 `requirementQuietWakeAt` 取代租约定时源；pending 仅保留通用字段。历史 metadata 中残留的 `session-workbench-requirement-wake` 与 `cross-host-orchestrator-requirement-wake-lease` 键静默忽略、原样保留、不报错、旧租约不再抑制提醒；R112 waiting 卡片失联守卫、R125 提问未发卡自检、R145 QA v3 契约与终态清理零回归。
