@@ -10,12 +10,14 @@ import { controls, theme, layout, HostContext, useFixtureRevision, ComposerPill 
  */
 controls.openAgentCalls = [];
 controls.openScreenCalls = [];
+controls.closeScreenCalls = [];
 controls.qaV3Pill = null;
 controls.qaV3Screens = new Map();
 controls.qaV3Footers = [];
 controls.resetUiHost = () => {
   controls.openAgentCalls.length = 0;
   controls.openScreenCalls.length = 0;
+  controls.closeScreenCalls.length = 0;
 };
 const client = {
   addComposerPillItem(item) { controls.qaV3Pill = item; return () => { if (controls.qaV3Pill === item) controls.qaV3Pill = null; }; },
@@ -51,7 +53,7 @@ function App() {
         data-testid="qa-v3-screen-host"
         data-screen={screen.screenId}
         style={{
-          width: '100%', height: '100vh', maxWidth: '100%', overflow: 'hidden', boxSizing: 'border-box', display: 'flex', flexDirection: 'column',
+          position: 'relative', width: '100%', height: '100vh', maxWidth: '100%', overflow: 'hidden', boxSizing: 'border-box', display: 'flex', flexDirection: 'column',
           background: liveTheme.colors.surface0, color: liveTheme.colors.foreground,
           fontFamily: 'system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
         }}
@@ -59,6 +61,20 @@ function App() {
         <HostContext.Provider value="s1">
           {Component ? <Component params={screen.params} theme={liveTheme} layout={liveLayout} host={host} navigation={navigation} openScreen={openScreen} /> : null}
         </HostContext.Provider>
+        {/* 忠实宿主外壳：真实 Paseo 0.22.4 桌面右上角关闭 / 紧凑返回按钮由宿主渲染，只负责关闭路由，不参与插件动作。 */}
+        <button
+          type="button"
+          data-testid="plugin-surface-close"
+          aria-label="Close plugin"
+          onClick={() => { controls.closeScreenCalls.push({ screenId: screen.screenId, params: { ...screen.params } }); setScreen(null); }}
+          style={{
+            position: 'absolute', top: compact ? 10 : 14, right: compact ? 12 : 18, zIndex: 20,
+            width: compact ? 40 : 34, height: compact ? 40 : 34, borderRadius: 17, padding: 0,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
+            border: `1px solid ${liveTheme.colors.border}`, backgroundColor: liveTheme.colors.surface1, color: liveTheme.colors.foreground,
+            fontSize: 20, lineHeight: '24px',
+          }}
+        >×</button>
       </div>
     );
   }

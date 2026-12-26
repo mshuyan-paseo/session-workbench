@@ -21,6 +21,11 @@ import {
   deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyChoicesDocOf,
   parseLegacyAnswerId, parseLegacyChoiceId,
 } from "./qa-model.ts";
+import {
+  actionSucceeded as qaFocusActionSucceeded, createQaFocusFlow, manualLeave as qaFocusManualLeave,
+  receiptKeepsCurrentActive, viewChanged as qaFocusViewChanged,
+  type QaFocusFlowState, type QaFocusFlowStep,
+} from "./qa-focus-flow.ts";
 import { clearQaReturnNotice, setQaReturnNotice } from "./qa-return-notice.ts";
 import { subscribeQaKeydown } from "./web.ts";
 
@@ -58,10 +63,12 @@ function fontOf(theme: PluginTheme) {
  * 浅色/跟随宿主 theme.colors 的极简阅读面；R166 起用户文本与卡片回执统一为右对齐收窄、明暗专属底色 + 1px 边框 + 「我」标签的清晰聊天气泡，
  * AI 原文保持全宽无框干净 Markdown，形成一眼可辨的“我 / AI”对比；
  * 有待选卡片时自然衔接在原文最下方（透明无外层卡片）；无待选时底部单行 [✓ 已读][继续追问… ↑]。
- * 操作成功立即 navigation.openAgent 返回主会话；仍有剩余写轻提示；Esc 关闭大图/返回；⌘/Ctrl+Enter 提交。
+ * R161 状态机（qa-focus-flow.ts）：当前活跃条目离队时按问答列表权威顺序原地顺切下一条活跃条目（滚动复位顶部），
+ * 全零才 navigation.openAgent 返回主会话并隐藏胶囊；同话题仍有多卡、暂不处理/手动关闭、历史回看不误跳。
+ * Esc 关闭大图/返回；⌘/Ctrl+Enter 提交。
  */
 export function QaFocusScreen({ params, theme, layout, host, navigation }: PluginScreenProps) {
-  const topicId = (params as any)?.topicId as string | undefined;
+  const initialTopicId = ((params as any)?.topicId as string | undefined) ?? "";
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
@@ -85,9 +92,18 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     const parsed = choicesDocSchema.safeParse(raw);
     return parsed.success && parsed.data.agentId === resolvedAgentId ? parsed.data : null;
   }, [metadata, resolvedAgentId]);
-  const topic = qaDoc && topicId && Object.hasOwn(qaDoc.topics, topicId) ? qaDoc.topics[topicId]! : null;
-  const legacyChoiceId = parseLegacyChoiceId(topicId);
-  const legacyAnswerId = parseLegacyAnswerId(topicId);
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  const unifiedView = useMemo(() => deriveUnifiedQaInbox(metadata, resolvedAgentId, qaDoc, tickNow), [metadata, resolvedAgentId, qaDoc, tickNow]);
+  const activeIds = useMemo(() => unifiedView.active.map(item => item.id), [unifiedView]);
+  const activeIdsRef = useRef(activeIds);
+  activeIdsRef.current = activeIds;
+  const [flowState, setFlowState] = useState<QaFocusFlowState>(() => createQaFocusFlow(initialTopicId, activeIds));
+  const flowRef = useRef(flowState);
+  flowRef.current = flowState;
+  const currentTopicId = flowState.currentId;
+  const topic = qaDoc && currentTopicId && Object.hasOwn(qaDoc.topics, currentTopicId) ? qaDoc.topics[currentTopicId]! : null;
+  const legacyChoiceId = parseLegacyChoiceId(currentTopicId);
+  const legacyAnswerId = parseLegacyAnswerId(currentTopicId);
   const isLegacyRoute = legacyChoiceId !== null || legacyAnswerId !== null;
   const legacyChoices = useMemo<ChoicesDoc | null>(() => legacyChoicesDocOf(metadata, resolvedAgentId), [metadata, resolvedAgentId]);
   const legacyCard = legacyChoiceId !== null && legacyChoices ? legacyChoices.cards[legacyChoiceId] ?? null : null;
@@ -115,7 +131,6 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     return [];
   }, [legacyCard, legacyAnswer]);
 
-  const [tickNow, setTickNow] = useState(() => Date.now());
   useEffect(() => {
     setTickNow(Date.now());
     const expiresAt = topic?.awaiting?.expiresAt ?? legacyCard?.expiresAt;
@@ -125,13 +140,6 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     const timer = setTimeout(() => setTickNow(Date.now()), Math.min(delay + 10, 2_147_483_000));
     return () => clearTimeout(timer);
   }, [topic?.awaiting?.expiresAt, legacyCard?.expiresAt, qaDoc?.updatedAt]);
-
-  const unifiedView = useMemo(() => deriveUnifiedQaInbox(metadata, resolvedAgentId, qaDoc, tickNow), [metadata, resolvedAgentId, qaDoc, tickNow]);
-  const legacyActiveCount = useMemo(() => unifiedView.active.filter(item => item.kind !== "v3").length, [unifiedView]);
-  const activeCountRef = useRef(unifiedView.active.length);
-  activeCountRef.current = unifiedView.active.length;
-  const legacyCountRef = useRef(legacyActiveCount);
-  legacyCountRef.current = legacyActiveCount;
 
   const pendingCards = useMemo<StoredChoiceCard[]>(() => {
     if (legacyChoiceId !== null) {
@@ -161,7 +169,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   const [contextComplete, setContextComplete] = useState(true);
   const loadingRef = useRef(false);
   const querySeqRef = useRef(0);
-  const reloadKey = topic && !isLegacyRoute ? `${resolvedAgentId}:${topicId}:${topic.revision}` : "";
+  const reloadKey = topic && !isLegacyRoute ? `${resolvedAgentId}:${currentTopicId}:${topic.revision}` : "";
 
   useEffect(() => {
     if (isLegacyRoute) {
@@ -169,14 +177,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       setRounds([]); setNextCursor(null); setLoadState("ready"); setLoadError(null); setContextComplete(true);
       return undefined;
     }
-    if (!topicId || !topic) { setRounds([]); setNextCursor(null); setLoadState("idle"); return undefined; }
+    if (!currentTopicId || !topic) { setRounds([]); setNextCursor(null); setLoadState("idle"); return undefined; }
     let cancelled = false;
     const seq = ++querySeqRef.current;
     loadingRef.current = true;
     setRounds([]); setNextCursor(null); setLoadState("loading"); setLoadError(null);
     (async () => {
       try {
-        const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId });
+        const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId: currentTopicId });
         if (cancelled || seq !== querySeqRef.current) return;
         if (!res || res.ok !== true) {
           setLoadError(typeof res?.error === "string" ? res.error : "原文加载失败");
@@ -196,16 +204,16 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       }
     })();
     return () => { cancelled = true; if (seq === querySeqRef.current) loadingRef.current = false; };
-  }, [reloadKey, resolvedAgentId, topicId, isLegacyRoute]);
+  }, [reloadKey, resolvedAgentId, currentTopicId, isLegacyRoute]);
 
   const loadMore = useCallback(async () => {
-    if (!nextCursor || loadingRef.current || !topicId || isLegacyRoute) return;
+    if (!nextCursor || loadingRef.current || !currentTopicId || isLegacyRoute) return;
     const seq = querySeqRef.current;
     loadingRef.current = true;
     setLoadState("loading");
     setLoadError(null);
     try {
-      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId, cursor: nextCursor });
+      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId: currentTopicId, cursor: nextCursor });
       if (seq !== querySeqRef.current) return;
       if (!res || res.ok !== true) {
         setLoadError(typeof res?.error === "string" ? res.error : "原文加载失败");
@@ -225,7 +233,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     } finally {
       if (seq === querySeqRef.current) loadingRef.current = false;
     }
-  }, [nextCursor, resolvedAgentId, topicId]);
+  }, [nextCursor, resolvedAgentId, currentTopicId]);
 
   const [followText, setFollowText] = useState("");
   // R145-r3 D5：clientRequestId 绑定发送前正文；同正文重试复用，任何非空正文编辑立即换新 ID，成功/清空/切题重置。
@@ -242,44 +250,91 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     setCardUi(prev => (cardUiEquals(prev, next) ? prev : next));
   }, []);
 
-  const followTopicKey = isLegacyRoute ? "" : (topic?.topicId ?? "");
+  const initialKey = initialTopicId;
+  useEffect(() => {
+    // 宿主以全新 params 复用同一 screen 时按新打开目标重建；内部原地顺切不改 params，不会触发这里。
+    if (flowRef.current.terminated || flowRef.current.currentId === initialKey) return;
+    const next = createQaFocusFlow(initialKey, activeIdsRef.current);
+    flowRef.current = next;
+    setFlowState(next);
+  }, [initialKey]);
+
+  const scrollRef = useRef<any>(null);
+  const scrolledTopicRef = useRef<string | null>(null);
+  useEffect(() => {
+    const id = flowState.currentId;
+    if (scrolledTopicRef.current === null) { scrolledTopicRef.current = id; return; }
+    if (scrolledTopicRef.current === id) return;
+    scrolledTopicRef.current = id;
+    try { scrollRef.current?.scrollTo?.({ x: 0, y: 0, animated: false }); } catch { /* 旧宿主无命令式滚动时由新内容自然置顶 */ }
+  }, [flowState.currentId]);
+
+  const followTopicKey = currentTopicId;
   useEffect(() => {
     followDraftRef.current = null;
     setFollowText("");
     setError(null);
+    setPreview(null);
+    setCardUi(INITIAL_CARD_UI);
   }, [followTopicKey]);
 
   const leave = useCallback(() => {
     try { navigation?.openAgent({ agentId: resolvedAgentId, serverId: hostId }); } catch { /* 旧宿主无导航时忽略 */ }
   }, [navigation, resolvedAgentId, hostId]);
+  const leaveRef = useRef(leave);
+  leaveRef.current = leave;
 
-  const handleReceipt = useCallback((receipt: any) => {
-    const v3Remaining = typeof receipt?.remainingActionable === "number" ? receipt.remainingActionable : 0;
-    const remaining = v3Remaining + legacyCountRef.current;
-    if (remaining > 0) setQaReturnNotice(hostId, resolvedAgentId, { remaining });
-    else clearQaReturnNotice(hostId, resolvedAgentId);
-    leave();
-  }, [hostId, resolvedAgentId, leave]);
+  const applyFlowState = useCallback((next: QaFocusFlowState) => {
+    if (flowRef.current === next) return;
+    flowRef.current = next;
+    setFlowState(next);
+  }, []);
 
-  const finishLegacyAction = useCallback((beforeCount: number) => {
-    const remaining = Math.max(0, beforeCount - 1);
-    if (remaining > 0) setQaReturnNotice(hostId, resolvedAgentId, { remaining });
-    else clearQaReturnNotice(hostId, resolvedAgentId);
+  // 动作成功：部分提交停留在当前话题；离队顺切下一条；全零或历史回看正常返回（轻提示仅用于仍留主会话的历史回看）。
+  const applyActionSuccess = useCallback((actionTopicId: string, stillActive: boolean): QaFocusFlowStep => {
+    const step = qaFocusActionSucceeded(flowRef.current, { topicId: actionTopicId, activeIds: activeIdsRef.current, stillActive });
+    applyFlowState(step.state);
+    if (step.effect === "leave") {
+      if (step.remainingActive > 0) setQaReturnNotice(hostId, resolvedAgentId, { remaining: step.remainingActive });
+      else clearQaReturnNotice(hostId, resolvedAgentId);
+      leaveRef.current();
+    }
+    return step;
+  }, [applyFlowState, hostId, resolvedAgentId]);
+
+  // 权威 metadata 刷新（含动作落盘推送先于回执 / 外部服务端刷新）：当前条目离队时自动顺切或全零返回。
+  useEffect(() => {
+    const step = qaFocusViewChanged(flowRef.current, activeIds);
+    applyFlowState(step.state);
+    if (step.effect === "leave") {
+      clearQaReturnNotice(hostId, resolvedAgentId);
+      leaveRef.current();
+    }
+  }, [activeIds, applyFlowState, hostId, resolvedAgentId]);
+
+  // 暂不处理（仅本地）/ Esc：立即返回主会话，绝不顺切，不改变任何待处理状态（右上角宿主关闭只关路由，不进入动作回执）。
+  const manualLeave = useCallback(() => {
+    if (flowRef.current.terminated) return;
+    const step = qaFocusManualLeave(flowRef.current);
+    applyFlowState(step.state);
     leave();
-  }, [hostId, resolvedAgentId, leave]);
+  }, [applyFlowState, leave]);
 
   const topicRevision = topic?.revision ?? 0;
   const markRead = useCallback(async () => {
+    const actionTopicId = currentTopicId;
     if (legacyAnswerId !== null) {
       if (!legacyAnswer || busy) return;
-      const beforeCount = activeCountRef.current;
       setBusy("read"); setError(null);
       try {
         const res: any = await legacyAnswersRpcRef.current({ agentId: resolvedAgentId, action: "mark_read", answerId: legacyAnswer.answerId });
-        if (!res || res.ok !== true) { setError(formatDisplayError(res?.error ?? "标已读失败")); return; }
-        finishLegacyAction(beforeCount);
+        if (!res || res.ok !== true) {
+          if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
+          return;
+        }
+        applyActionSuccess(actionTopicId, false);
       } catch (e) {
-        setError(formatDisplayError(e));
+        if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
       } finally {
         setBusy(null);
       }
@@ -289,17 +344,21 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     setBusy("read"); setError(null);
     try {
       const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "mark_read", topicId: topic.topicId, expectedRevision: topicRevision });
-      if (!res || res.ok !== true) { setError(formatDisplayError(res?.error ?? "标已读失败")); return; }
-      handleReceipt(res);
+      if (!res || res.ok !== true) {
+        if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "标已读失败"));
+        return;
+      }
+      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId));
     } catch (e) {
-      setError(formatDisplayError(e));
+      if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [legacyAnswerId, legacyAnswer, busy, resolvedAgentId, finishLegacyAction, topic, topicRevision, handleReceipt]);
+  }, [currentTopicId, legacyAnswerId, legacyAnswer, busy, resolvedAgentId, topic, topicRevision, applyActionSuccess]);
 
   const followUp = useCallback(async () => {
     if (!topic || busy === "follow") return;
+    const actionTopicId = topic.topicId;
     const raw = followText;
     if (raw.trim().length === 0) return;
     const draftKey = topic.topicId;
@@ -309,21 +368,28 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     const clientRequestId = followDraftRef.current.id;
     setBusy("follow"); setError(null);
     try {
-      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "follow_up", topicId: topic.topicId, text: raw, clientRequestId });
-      if (!res || res.ok !== true) { setError(formatDisplayError(res?.error ?? "追问失败")); return; }
-      followDraftRef.current = null;
-      setFollowText("");
-      handleReceipt(res);
+      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "follow_up", topicId: actionTopicId, text: raw, clientRequestId });
+      if (!res || res.ok !== true) {
+        if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(res?.error ?? "追问失败"));
+        return;
+      }
+      // 推送先到并已顺切时，旧话题的迟到回执不得清掉新话题正在编辑的草稿。
+      if (flowRef.current.currentId === actionTopicId) {
+        followDraftRef.current = null;
+        setFollowText("");
+      }
+      // 正常回执的 nextTopicId 不再指向当前（已清 awaiting/unread）→ 活跃条目离队顺切；若服务端确认当前仍活跃（极晚到达的幂等回放遇新回复）则停留；历史回看只正常返回。
+      applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId));
     } catch (e) {
-      setError(formatDisplayError(e));
+      if (flowRef.current.currentId === actionTopicId) setError(formatDisplayError(e));
     } finally {
       setBusy(null);
     }
-  }, [topic, busy, followText, resolvedAgentId, handleReceipt]);
+  }, [topic, busy, followText, resolvedAgentId, applyActionSuccess]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
+    const actionTopicId = currentTopicId;
     if (legacyChoiceId !== null) {
-      const beforeCount = activeCountRef.current;
       setError(null);
       const res: any = await legacyChoicesRpcRef.current({
         agentId: resolvedAgentId, action: "submit", cardId: payload.cardId, actionId: payload.actionId,
@@ -332,32 +398,33 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       if (!res || res.ok === false || res.card?.state === "send_failed" || res.card?.submission?.sendFailed === true) {
         throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
       }
-      finishLegacyAction(beforeCount);
+      applyActionSuccess(actionTopicId, false);
       return;
     }
-    if (!topicId) throw new Error("问答事项不存在");
+    if (!actionTopicId) throw new Error("问答事项不存在");
     setError(null);
     const res: any = await rpcRef.current({
-      agentId: resolvedAgentId, action: "submit_choice", topicId, cardId: payload.cardId, actionId: payload.actionId,
+      agentId: resolvedAgentId, action: "submit_choice", topicId: actionTopicId, cardId: payload.cardId, actionId: payload.actionId,
       selectedIds: payload.selectedIds, expectedRevision: topicRevision, ...(payload.note !== undefined ? { note: payload.note } : {}),
     });
     if (!res || res.ok !== true) throw new Error(typeof res?.error === "string" ? res.error : "提交失败");
-    handleReceipt(res);
-  }, [legacyChoiceId, resolvedAgentId, topicId, topicRevision, handleReceipt, finishLegacyAction]);
+    // 仅当回执 nextTopicId 仍指向当前话题（同话题还有待确认卡片）时停留；否则当前条目已离队，顺切或全零返回。
+    applyActionSuccess(actionTopicId, receiptKeepsCurrentActive(res, actionTopicId));
+  }, [currentTopicId, legacyChoiceId, resolvedAgentId, topicRevision, applyActionSuccess]);
 
   const deferOrSecondary = useCallback(() => {
     if (cardUi.busy) return;
     if (cardUi.hasExplicitSecondary) {
       return focusControllerRef.current?.submitSecondary();
     }
-    leave();
+    manualLeave();
     return undefined;
-  }, [cardUi.busy, cardUi.hasExplicitSecondary, leave]);
+  }, [cardUi.busy, cardUi.hasExplicitSecondary, manualLeave]);
 
   useEffect(() => subscribeQaKeydown((event: any) => {
     if (event?.key === "Escape") {
       if (preview) { setPreview(null); event.preventDefault?.(); }
-      else { leave(); }
+      else { manualLeave(); }
       return;
     }
     if ((event?.metaKey || event?.ctrlKey) && event?.key === "Enter") {
@@ -368,7 +435,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
         void followUp();
       }
     }
-  }), [preview, leave, hasPending, cardUi.canSubmit, busy, followUp]);
+  }), [preview, manualLeave, hasPending, cardUi.canSubmit, busy, followUp]);
 
   useEffect(() => {
     if (!preview) return undefined;
@@ -430,7 +497,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     return (
       <View key={`${round.turnId}-${index}`} style={{ alignSelf, maxWidth: "100%" }}>
         <QaImage
-          agentId={resolvedAgentId} topicId={topicId ?? ""} turnId={round.turnId} blockIndex={index}
+          agentId={resolvedAgentId} topicId={currentTopicId} turnId={round.turnId} blockIndex={index}
           alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
           onOpen={(image: LoadedQaImage) => setPreview({ uri: image.uri, alt: image.alt, ...(image.fileName ? { fileName: image.fileName } : {}) })}
         />
@@ -447,6 +514,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   return (
     <View testID="qa-focus-screen" style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative" }}>
       <ScrollView
+        ref={scrollRef}
         testID="qa-focus-scroll"
         style={{ flex: 1, minHeight: 0 }}
         contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: 28, gap: compact ? 18 : 24 }}
@@ -469,7 +537,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
         {displayRounds.length === 0 && loadState === "error" ? (
           <View style={{ gap: 10, alignItems: "flex-start" }}>
             <Text style={{ color: c.statusDanger, fontSize: base, lineHeight: lineH }}>{loadError ?? "原文加载失败"}</Text>
-            <Pressable testID="qa-load-retry" accessibilityRole="button" accessibilityLabel="重试加载原文" onPress={() => { setLoadState("idle"); setLoadError(null); setRounds([]); setNextCursor(null); const seq = ++querySeqRef.current; loadingRef.current = true; setLoadState("loading"); (async () => { try { const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId: topicId ?? "" }); if (seq !== querySeqRef.current) return; if (!res || res.ok !== true) { setLoadError(res?.error ?? "原文加载失败"); setLoadState("error"); return; } setRounds(Array.isArray(res.rounds) ? res.rounds : []); setNextCursor(typeof res.nextCursor === "string" ? res.nextCursor : null); setContextComplete(res.contextComplete !== false); setLoadState("ready"); } catch (e) { if (seq === querySeqRef.current) { setLoadError(formatDisplayError(e)); setLoadState("error"); } } finally { if (seq === querySeqRef.current) loadingRef.current = false; } })(); }} style={{ minHeight: 40, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, justifyContent: "center" }}>
+            <Pressable testID="qa-load-retry" accessibilityRole="button" accessibilityLabel="重试加载原文" onPress={() => { setLoadState("idle"); setLoadError(null); setRounds([]); setNextCursor(null); const seq = ++querySeqRef.current; loadingRef.current = true; setLoadState("loading"); (async () => { try { const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId: currentTopicId }); if (seq !== querySeqRef.current) return; if (!res || res.ok !== true) { setLoadError(res?.error ?? "原文加载失败"); setLoadState("error"); return; } setRounds(Array.isArray(res.rounds) ? res.rounds : []); setNextCursor(typeof res.nextCursor === "string" ? res.nextCursor : null); setContextComplete(res.contextComplete !== false); setLoadState("ready"); } catch (e) { if (seq === querySeqRef.current) { setLoadError(formatDisplayError(e)); setLoadState("error"); } } finally { if (seq === querySeqRef.current) loadingRef.current = false; } })(); }} style={{ minHeight: 40, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, justifyContent: "center" }}>
               <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>重试</Text>
             </Pressable>
           </View>

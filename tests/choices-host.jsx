@@ -197,6 +197,7 @@ export const controls = window.fixture = {
   transformer: null, renderer: null, pillItem: null,
   // R145 QA v3 宿主替身观测面
   qaV3Calls: [], qaV3Rounds: new Map(), qaV3PageSize: 999, qaV3Failures: new Map(), qaV3Submissions: [], qaImageCalls: [], qaV3ImageError: null,
+  qaV3HeldMetadata: null, qaV3ReplyDelays: new Map(), qaV3DelayedDeliveries: [],
   // R145-r2：追问出站 journal/发送观测（clientRequestId 强校验与丢失响应后的幂等重试）
   qaV3FollowSends: [], qaV3Outbound: new Map(), qaV3DropResponses: new Map(),
 };
@@ -524,9 +525,21 @@ controls.resetQaV3 = () => {
   controls.qaV3FollowSends.length = 0;
   controls.qaV3Outbound.clear();
   controls.qaV3DropResponses.clear();
+  controls.qaV3HeldMetadata = null;
+  controls.qaV3ReplyDelays.clear();
+  controls.qaV3DelayedDeliveries.length = 0;
 };
 controls.failNextQaV3 = (action, message) => { controls.qaV3Failures.set(action, message); };
 controls.dropNextQaV3Response = action => { controls.qaV3DropResponses.set(action, (controls.qaV3DropResponses.get(action) ?? 0) + 1); };
+// R161 竞态/到达顺序控制：服务端先落盘但 metadata 广播延后，或广播先到但 RPC 回执延后。
+controls.holdNextQaV3Metadata = () => { controls.qaV3HeldMetadata = { queued: [] }; };
+controls.releaseHeldQaV3Metadata = () => {
+  const held = controls.qaV3HeldMetadata;
+  controls.qaV3HeldMetadata = null;
+  if (!held) return;
+  for (const { agentId, patch } of held.queued) controls.setAgentMetadata(agentId, patch);
+};
+controls.delayNextQaV3Reply = (action, ms) => { controls.qaV3ReplyDelays.set(action, Math.max(0, Number(ms) || 0)); };
 controls.seedQaV3 = (agentId, spec = {}) => {
   const now = spec.now ?? Date.now();
   const topics = {};
@@ -556,6 +569,41 @@ controls.seedQaV3Raw = (agentId, metadata, rounds = {}) => {
   return readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
 };
 controls.qaV3Doc = agentId => readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
+// R161：模拟服务端状态刷新（另一客户端完成/到期归一化等）——权威账本就地更新后广播新鲜快照。
+controls.refreshQaV3Externally = (agentId, topicId, patch = {}) => {
+  const now = Date.now();
+  const stored = readMeta(agentId);
+  const doc = structuredClone(stored[QA_TOPICS_METADATA_KEY]);
+  if (!doc?.topics?.[topicId]) return false;
+  const prev = doc.topics[topicId];
+  const next = { ...prev, ...patch, updatedAt: Math.max(now + 1, doc.updatedAt + 1, prev.updatedAt + 1), revision: prev.revision + 1 };
+  if (!next.awaiting && !next.unreadAssistant && next.settledAt == null) next.settledAt = now;
+  doc.topics[topicId] = next;
+  doc.revision += 1;
+  doc.updatedAt = Math.max(now + 2, doc.updatedAt + 1);
+  doc.review = deriveReview(doc, now, doc.review?.alertRevision ?? 1);
+  // 服务端 follow_up/归一化清空 awaiting 时同事务把未被提交的待选卡标为 answered_in_chat（resolved），
+  // 避免陈旧 choices 卡被客户端误当成尚未接管的 legacy 活跃条目。
+  let choices = stored[CHOICES_METADATA_KEY] ? structuredClone(stored[CHOICES_METADATA_KEY]) : null;
+  let choicesChanged = false;
+  if (choices && prev.awaiting && !next.awaiting) {
+    for (const cardId of prev.awaiting.cardIds) {
+      const card = choices.cards?.[cardId];
+      if (card && !card.submission && card.resolved == null) {
+        choices.cards[cardId] = { ...card, resolved: { at: now, reason: 'answered_in_chat' } };
+        choicesChanged = true;
+      }
+    }
+    if (choicesChanged) choices.updatedAt = Math.max(now, choices.updatedAt ?? now);
+  }
+  controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: doc, ...(choicesChanged ? { [CHOICES_METADATA_KEY]: choices } : {}) });
+  return true;
+};
+function commitQaV3Metadata(agentId, patch) {
+  const held = controls.qaV3HeldMetadata;
+  if (held) { held.queued.push({ agentId, patch: structuredClone(patch) }); return; }
+  controls.setAgentMetadata(agentId, patch);
+}
 function doQaV3Rpc(input) {
   const action = input.action;
   const fail = controls.qaV3Failures.get(action);
@@ -581,7 +629,7 @@ function doQaV3Rpc(input) {
     if (topic.awaiting && topic.awaiting.expiresAt > now) return Promise.resolve({ ok: false, error: 'PENDING_CHOICE' });
     topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
+    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
   }
@@ -598,13 +646,14 @@ function doQaV3Rpc(input) {
       if (existing.text !== text) {
         return Promise.resolve({ ok: false, code: 'IDEMPOTENCY_CONFLICT', error: '同一请求号已用于不同追问内容' });
       }
-      return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review?.actionableCount ?? 0, idempotentReplay: true });
+      const replayNext = activeQaTopics(qaDoc, now)[0] ?? null;
+      return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review?.actionableCount ?? 0, nextTopicId: replayNext?.topicId ?? null, idempotentReplay: true });
     }
     controls.qaV3Outbound.set(outboundKey, { status: 'sent', messageId, text, clientRequestId: input.clientRequestId, at: now });
     controls.qaV3FollowSends.push({ agentId, topicId: input.topicId, text, clientRequestId: input.clientRequestId, messageId });
     topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
+    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
   }
@@ -629,7 +678,7 @@ function doQaV3Rpc(input) {
     else { topic.awaiting = null; topic.unreadAssistant = false; topic.settledAt = now; }
     topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, [CHOICES_METADATA_KEY]: choices });
+    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, [CHOICES_METADATA_KEY]: choices });
     controls.qaV3Submissions.push({ agentId, topicId: input.topicId, cardId: input.cardId, actionId: input.actionId, selectedIds, note, at: now });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null, delivery: 'pending' });
@@ -649,6 +698,14 @@ function hostQaV3Rpc(input) {
     return result;
   });
   rpcQueue = run.catch(() => {});
+  const delayMs = controls.qaV3ReplyDelays.get(input.action) ?? 0;
+  if (delayMs > 0) {
+    controls.qaV3ReplyDelays.delete(input.action);
+    return run.then(result => new Promise(resolve => setTimeout(() => {
+      controls.qaV3DelayedDeliveries.push(input.action);
+      resolve(result);
+    }, delayMs)));
+  }
   return run;
 }
 function hostQaV3ImageRpc(input) {

@@ -268,6 +268,7 @@ function mainScenario() {
       'qa-2': [{ turnId: 't-long', blocks: [{ kind: 'text', role: 'user', text: LONG_USER }, { kind: 'text', role: 'assistant', text: RICH_AI }, { kind: 'image', role: 'assistant', alt: '发布流程示意图', fileName: 'release-flow.png' }] }],
       'qa-1': [{ turnId: 't-short', blocks: [{ kind: 'text', role: 'user', text: '回滚步骤还有哪些？' }, { kind: 'text', role: 'assistant', text: '回滚分三步：**先停写流量**，再切回上一版本，最后核对监控指标恢复。' }] }],
       'qa-3': [{ turnId: 't-orange', blocks: [{ kind: 'text', role: 'user', text: '请帮我确定发布窗口。' }, { kind: 'text', role: 'assistant', text: '请选择发布窗口，我会按你的选择生成发布单和回滚检查表。' }] }],
+      'qa-4': [{ turnId: 't-history', blocks: [{ kind: 'text', role: 'user', text: '旧问题：端口应该怎么选？' }, { kind: 'text', role: 'assistant', text: '历史已处理原文：**端口优先选 8080**，以下是保留回看的长原文上下文。' }] }],
     },
   };
 }
@@ -445,7 +446,7 @@ for (const view of VIEWPORTS) {
     assert.deepEqual(pageErrors, [], `${tag} 首屏/列表零 console/page error: ${pageErrors.join('\n')}`);
   });
 
-  await check(`${tag}: 专注页完整原文/真实 Markdown/图片缩略图+blob大图预览/Esc/追问失败 inline 脱敏/Ctrl+Enter 成功自动返回+底部轻提示橙优先`, async () => {
+  await check(`${tag}: 专注页完整原文/真实 Markdown/图片缩略图+blob大图预览/Esc/追问失败 inline 脱敏/R161 Ctrl+Enter 追问成功原地顺切下一条不返回主会话`, async () => {
     const pageErrors = [];
     const { context, page } = await openClient(view, pageErrors);
     try {
@@ -513,28 +514,21 @@ for (const view of VIEWPORTS) {
       assert.equal(await focus(page).isVisible(), true, '错误留在本页 inline');
       await assertNoHorizontalOverflow(page, `${tag} focus error`);
 
-      // Ctrl+Enter 成功：follow_up 落盘 → 自动 navigation.openAgent 返回主会话；剩余 2 条写轻提示（橙 qa-3 优先于蓝 qa-1）
+      // R161：Ctrl+Enter 成功 follow_up 清 qa-2 未读并离开活跃队列 → 专注页原地顺延到列表当前之后的 qa-1，不返回主会话、不写返回轻提示
       await input.fill('请把回滚步骤按顺序列给我');
       await input.press('Control+Enter');
-      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-short"]').waitFor({ state: 'visible' });
       const afterFollow = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
       const followCall = afterFollow.calls.filter(c => c.action === 'follow_up').at(-1);
       assert.ok(followCall && followCall.topicId === 'qa-2' && followCall.text === '请把回滚步骤按顺序列给我', 'Ctrl+Enter 发出真实 follow_up RPC');
-      assert.deepEqual(afterFollow.open.at(-1), { agentId: 'a1', serverId: 's1' }, '成功后自动 navigation.openAgent 返回主会话');
       assert.equal(afterFollow.meta['session-workbench-qa'].topics['qa-2'].unreadAssistant, false, '追问成功清除该主题未读');
-      const noticeBtn = page.locator('[data-testid="qa-return-notice-next"]');
-      await noticeBtn.waitFor({ state: 'visible' });
-      assert.equal((await noticeBtn.innerText()).trim(), '还有 2 条待查看 · 看下一条', '回主会话底部轻提示剩余数');
-      const scanFooter = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-main"]'] });
-      assert.ok(scanFooter.scanned > 0 && scanFooter.violations.length === 0, `${tag} 轻提示可读性: ${JSON.stringify(scanFooter)}`);
-      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-return-notice.png`) });
-
-      // 点「看下一条」：跳过已读/已处理与刚读过的 qa-2，橙 qa-3 优先于蓝 qa-1
-      await noticeBtn.click();
-      await focus(page).waitFor({ state: 'visible' });
-      await page.locator('[data-testid="qa-round-t-orange"]').waitFor({ state: 'visible' });
-      const openCalls = await page.evaluate(() => window.fixture.qaV3Calls.map(c => c.input));
-      assert.equal(openCalls.filter(c => c.action === 'get_topic').at(-1).topicId, 'qa-3', '轻提示下一条橙优先且跳过已处理');
+      assert.equal(await focus(page).isVisible(), true, '仍有活跃条目时专注页保持打开');
+      assert.equal(await page.locator('[data-testid="qa-v3-main"]').count(), 0, '自动顺切期间绝不闪现主会话');
+      assert.deepEqual(afterFollow.open, [], '自动顺切不调用 navigation.openAgent');
+      assert.equal(afterFollow.calls.filter(c => c.action === 'get_topic').at(-1).topicId, 'qa-1', '按列表顺序顺延到当前 qa-2 之后的 qa-1，并跳过刚完成条目与已处理历史');
+      const scanFooter = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-screen-host"]'] });
+      assert.ok(scanFooter.scanned > 0 && scanFooter.violations.length === 0, `${tag} 顺切后专注页可读性: ${JSON.stringify(scanFooter)}`);
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-r161-auto-advance.png`) });
       await context.close();
     } catch (error) {
       await context.close();
@@ -543,22 +537,15 @@ for (const view of VIEWPORTS) {
     assert.deepEqual(pageErrors, [], `${tag} 专注页蓝主题链路零 console/page error: ${pageErrors.join('\n')}`);
   });
 
-  await check(`${tag}: 待选自然衔接原文下且透明无外层卡片（R157 无背景/选项详情/展开按钮，说明自然多行零横溢）；[暂不处理][提交]；默认勾选+备注真实 submit_choice；轻提示剩余递减至清零；蓝/清零隐藏胶囊与可读性`, async () => {
+  await check(`${tag}: 待选自然衔接原文下且透明无外层卡片（R157 无背景/选项详情/展开按钮，说明自然多行零横溢）；[暂不处理][提交]；默认勾选+备注真实 submit_choice；R161 提交后原地顺切下一条蓝未读并逐条标已读后自动返回主会话，清零隐藏胶囊与可读性`, async () => {
     const pageErrors = [];
     const { context, page } = await openClient(view, pageErrors);
     try {
       await seed(page, view, mainScenario());
       await pill(page).click();
-      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-3"]').click();
       await focus(page).waitFor({ state: 'visible' });
-      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
-      const input = page.locator('[data-testid="qa-followup-input"]');
-      await input.fill('请把回滚步骤按顺序列给我');
-      await page.locator('[data-testid="qa-followup-send"]').click();
-      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
-      await page.locator('[data-testid="qa-return-notice-next"]').waitFor({ state: 'visible' });
-      await page.locator('[data-testid="qa-return-notice-next"]').click();
-      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-orange"]').waitFor({ state: 'visible' });
       await page.locator('[data-testid="qa-focus-card-c-2"]').waitFor({ state: 'visible' });
       // 原文在卡片上方（文档顺序与几何 y 均如此）
       const roundBox = await page.locator('[data-testid="qa-round-t-orange"]').boundingBox();
@@ -601,7 +588,8 @@ for (const view of VIEWPORTS) {
       if (tag === 'mobile-light') await pendingCardLocator.screenshot({ path: join(evidenceDir, 'r157-focus-card-390x844-mobile.png') });
       if (tag === 'desktop-light') await pendingCardLocator.screenshot({ path: join(evidenceDir, 'r157-focus-card-1280x900-desktop.png') });
       await primary.click();
-      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      // R161：qa-3 最后一张卡提交完成、当前条目离队 → 专注页不关闭，原地顺切到下一条 qa-2（蓝未读）。
+      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
       const afterSubmit = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions, calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
       const sub = afterSubmit.subs.at(-1);
       assert.ok(sub, '真实 submit_choice 已提交');
@@ -610,27 +598,37 @@ for (const view of VIEWPORTS) {
       assert.equal(sub.note, '希望周二上午发布', '可选备注一并提交');
       const submitCall = afterSubmit.calls.filter(c => c.action === 'submit_choice').at(-1);
       assert.ok(submitCall && submitCall.expectedRevision === 1 && submitCall.topicId === 'qa-3');
-      assert.deepEqual(afterSubmit.open.at(-1), { agentId: 'a1', serverId: 's1' });
+      assert.equal(await focus(page).isVisible(), true, '提交后专注页保持打开');
+      assert.equal(await page.locator('[data-testid="qa-v3-main"]').count(), 0, '顺切期间不闪现主会话');
+      assert.deepEqual(afterSubmit.open, [], '仍有活跃条目时绝不调用 navigation.openAgent');
+      assert.equal(afterSubmit.calls.filter(c => c.action === 'get_topic').at(-1).topicId, 'qa-2', '直接切换到下一条 qa-2 并加载其原文');
       const qaAfter = afterSubmit.meta['session-workbench-qa'];
       assert.equal(qaAfter.topics['qa-3'].awaiting, null, '阶段一原子清 QA awaiting');
       assert.ok(qaAfter.topics['qa-3'].settledAt > 0, '已提交主题 settled');
-      assert.equal(qaAfter.review.pendingCount, 0); assert.equal(qaAfter.review.actionableCount, 1, '剩余仅 qa-1 未读');
+      assert.equal(qaAfter.review.pendingCount, 0); assert.equal(qaAfter.review.actionableCount, 2, '剩余 qa-2 与 qa-1 两条蓝未读');
       assert.deepEqual(afterSubmit.meta['session-workbench-choices'].cards['c-2'].submission.selectedIds, ['opt-b'], 'choices 卡记录真实提交');
-      // 橙已处理 → 仅剩蓝未读：胶囊 accent「问答 · 1」
-      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button')?.textContent.trim() === '问答 · 1');
-      assert.equal(await iconColor(page), rgb(tokens.colors.accent), '仅蓝未读时胶囊图标 accent');
-      assert.equal((await page.locator('[data-testid="qa-return-notice-next"]').innerText()).trim(), '还有 1 条待查看 · 看下一条', '剩余 1 条轻提示');
-      // 下一条：qa-1 短对话；✓ 已读成功 → remaining 0 清轻提示
-      await page.locator('[data-testid="qa-return-notice-next"]').click();
-      await focus(page).waitFor({ state: 'visible' });
+      // 下一条 qa-2：已有未读长对话；✓ 已读成功 → 原地继续顺切到列表后续 qa-1。
+      const longTextAfterSwitch = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
+      assert.ok(longTextAfterSwitch.includes('USER_ORIGINAL_TAIL_R145') && longTextAfterSwitch.includes('END_OF_LONG_ORIGINAL_ANSWER_R145'), '顺切后直接展示 qa-2 完整原文');
+      await page.locator('[data-testid="qa-mark-read"]').click();
+      await page.locator('[data-testid="qa-round-t-short"]').waitFor({ state: 'visible' });
+      const afterReadQa2 = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+      const readQa2Call = afterReadQa2.calls.filter(c => c.action === 'mark_read').at(-1);
+      assert.ok(readQa2Call && readQa2Call.topicId === 'qa-2' && readQa2Call.expectedRevision === 1, 'qa-2 已读携带 topicId + expectedRevision');
+      assert.equal(afterReadQa2.meta['session-workbench-qa'].topics['qa-2'].unreadAssistant, false, 'qa-2 已读落盘');
+      assert.equal(await focus(page).isVisible(), true, '标已读后仍有 qa-1 活跃 → 专注页保持打开');
+      assert.deepEqual(afterReadQa2.open, [], '顺切到 qa-1 之前绝不调用 openAgent');
+      assert.equal(afterReadQa2.calls.filter(c => c.action === 'get_topic').at(-1).topicId, 'qa-1', '原地切换到 qa-1 并加载短对话');
       await page.locator('[data-testid="qa-round-t-short"]').waitFor({ state: 'visible' });
       const shortText = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
       assert.ok(shortText.includes('回滚步骤还有哪些？') && shortText.includes('回滚分三步') && shortText.includes('先停写流量'), '短原文与 Markdown 加粗文本完整显示');
+      // 最后一个活跃条目 qa-1 标已读 → activeCount===0 自动关闭专注页返回主会话。
       await page.locator('[data-testid="qa-mark-read"]').click();
       await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
-      const afterRead = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+      const afterRead = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
       const readCall = afterRead.calls.filter(c => c.action === 'mark_read').at(-1);
       assert.ok(readCall && readCall.topicId === 'qa-1' && readCall.expectedRevision === 1, '已读携带 topicId + expectedRevision');
+      assert.deepEqual(afterRead.open, [{ agentId: 'a1', serverId: 's1' }], '全部清零才调用一次 navigation.openAgent 返回主会话');
       assert.equal(afterRead.meta['session-workbench-qa'].review.actionableCount, 0, 'remaining 清零');
       assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '无待处理时轻提示自动消失');
       // R158：待确认与未读全部清零、仅剩已处理历史时，问答胶囊必须自动消失（不在 DOM 中），不再常驻灰色「问答」
@@ -716,15 +714,16 @@ for (const view of VIEWPORTS) {
     });
   }
 
-  await check(`${tag}: D5 追问草稿持有稳定 clientRequestId，响应丢失后重试幂等不重复发送`, async () => {
+  await check(`${tag}: D5 追问草稿持有稳定 clientRequestId，响应丢失后重试幂等不重复发送（R161：在已处理历史回看条目上验证，失败留页重试成功只正常返回主会话不误顺切）`, async () => {
     const pageErrors = [];
     const { context, page } = await openClient(view, pageErrors);
     try {
       await seed(page, view, mainScenario());
       await pill(page).click();
-      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await panel(page).locator('[data-testid="qa-inbox-processed-toggle"]').click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-4"]').click();
       await focus(page).waitFor({ state: 'visible' });
-      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-history"]').waitFor({ state: 'visible' });
       const input = page.locator('[data-testid="qa-followup-input"]');
       await input.fill('请确认幂等重试不会重复发送');
       await page.evaluate(() => window.fixture.dropNextQaV3Response('follow_up'));
@@ -737,6 +736,7 @@ for (const view of VIEWPORTS) {
       assert.ok(first.calls[0].clientRequestId.length >= 8, '追问 RPC 必须携带稳定 clientRequestId');
       assert.equal(await input.inputValue(), '请确认幂等重试不会重复发送', '失败后草稿保留');
       assert.equal(await focus(page).isVisible(), true, '响应丢失留在专注页可重试');
+      assert.equal(first.open, 0, '历史条目追问失败不返回也不顺切');
       // 同一草稿直接重试：必须复用同一 clientRequestId，服务端幂等回放成功且不新增真实发送
       await page.locator('[data-testid="qa-followup-send"]').click();
       await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
@@ -744,16 +744,18 @@ for (const view of VIEWPORTS) {
       assert.equal(after.calls.length, 2, '重试确实再次调用 RPC');
       assert.equal(after.calls[1].clientRequestId, first.calls[0].clientRequestId, '同草稿重试 clientRequestId 稳定不变');
       assert.equal(after.sends.length, 1, '幂等重试不得产生第二次真实发送');
-      assert.equal(after.sends[0].messageId, `session-workbench:qa:follow:qa-2:${first.calls[0].clientRequestId}`);
-      assert.deepEqual(after.open.at(-1), { agentId: 'a1', serverId: 's1' });
+      assert.equal(after.sends[0].messageId, `session-workbench:qa:follow:qa-4:${first.calls[0].clientRequestId}`);
+      assert.deepEqual(after.open, [{ agentId: 'a1', serverId: 's1' }], '历史条目追问成功只正常返回主会话一次，不额外跳向活跃条目');
+      assert.equal((await page.locator('[data-testid="qa-return-notice-next"]').innerText()).trim(), '还有 3 条待查看 · 看下一条', '回看历史返回主会话时轻提示仍如实显示剩余 3 条活跃');
 
       // R145-r3 D5 修复引入双保险：响应丢失后把草稿编辑为非空新正文 B，必须生成全新 clientRequestId，真实送达 B 且 messageId 与 A 不同。
       await seed(page, view, mainScenario());
       await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button'));
       await pill(page).click();
-      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await panel(page).locator('[data-testid="qa-inbox-processed-toggle"]').click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-4"]').click();
       await focus(page).waitFor({ state: 'visible' });
-      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-history"]').waitFor({ state: 'visible' });
       const editInput = page.locator('[data-testid="qa-followup-input"]');
       await editInput.fill('追问正文 A：原始问题');
       await page.evaluate(() => window.fixture.dropNextQaV3Response('follow_up'));
@@ -775,8 +777,8 @@ for (const view of VIEWPORTS) {
       assert.equal(sentB.sends[1].text, '追问正文 B：编辑后的非空新追问', 'B 原文不得被静默吞掉');
       assert.equal(sentB.sends[1].clientRequestId, sentB.calls[1].clientRequestId);
       assert.notEqual(sentB.sends[1].messageId, msgA, 'B 的确定性 messageId 必须与 A 不同');
-      assert.equal(sentB.sends[1].messageId, `session-workbench:qa:follow:qa-2:${sentB.calls[1].clientRequestId}`);
-      assert.deepEqual(sentB.open.at(-1), { agentId: 'a1', serverId: 's1' });
+      assert.equal(sentB.sends[1].messageId, `session-workbench:qa:follow:qa-4:${sentB.calls[1].clientRequestId}`);
+      assert.deepEqual(sentB.open, [{ agentId: 'a1', serverId: 's1' }]);
       await context.close();
     } catch (error) {
       await context.close();
@@ -884,13 +886,41 @@ for (const view of VIEWPORTS) {
         const cards = page.locator('[data-testid^="qa-focus-card-c-"]');
         assert.equal(await cards.count(), 5, '五张待选卡全部渲染');
         for (const id of ['c-21', 'c-22', 'c-23', 'c-24', 'c-25']) assert.equal(await page.locator(`[data-testid="qa-focus-card-${id}"]`).isVisible(), true, `${id} 可见`);
+        // R161：提交首张后同一话题仍有 4 张待处理卡 → 绝不踢回主会话，原地展示下一张可交互卡 c-22。
         await page.locator('[data-testid="qa-focus-primary"]').click();
-        await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
-        const after = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions.slice(), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
-        assert.equal(after.subs.at(-1).cardId, 'c-21');
-        const qaDoc = after.meta['session-workbench-qa'];
-        assert.deepEqual(qaDoc.topics['qa-30'].awaiting.cardIds, ['c-22', 'c-23', 'c-24', 'c-25'], '提交首张后保留其余四张');
-        assert.equal((await page.locator('[data-testid="qa-return-notice-next"]').innerText()).trim(), '还有 1 条待查看 · 看下一条', '同一主题仍有剩余 4 张卡，按待处理主题计数仍为 1');
+        await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-card-c-21"]') && !!document.querySelector('[data-testid="qa-focus-card-c-22"]'));
+        const afterFirst = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions.slice(), open: window.fixture.openAgentCalls.slice(), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+        assert.equal(afterFirst.subs.at(-1).cardId, 'c-21');
+        const qaAfterFirst = afterFirst.meta['session-workbench-qa'];
+        assert.deepEqual(qaAfterFirst.topics['qa-30'].awaiting.cardIds, ['c-22', 'c-23', 'c-24', 'c-25'], '提交首张后保留其余四张');
+        assert.equal(await focus(page).isVisible(), true, '单话题仍有多张待处理卡片时专注页保持打开');
+        assert.equal(await page.locator('[data-testid="qa-v3-main"]').count(), 0, '单话题部分提交绝不回主会话');
+        assert.deepEqual(afterFirst.open, [], '单话题部分提交不调用 navigation.openAgent');
+        assert.equal(await page.locator('[data-testid="qa-focus-card-c-22"]').isVisible(), true, '下一张待处理卡 c-22 直接可交互展示');
+        assert.equal(await page.locator('[data-testid="qa-round-t-five"]').isVisible(), true, '仍停留在原话题原文上下文');
+        // 继续依次提交剩余四张：每次停留当前话题，只有最后一张完成 activeCount===0 才自动返回主会话并隐藏胶囊。
+        for (const cardId of ['c-22', 'c-23', 'c-24', 'c-25']) {
+          await page.locator('[data-testid="qa-focus-primary"]').click();
+          const n = Number(cardId.split('-')[1]);
+          if (n < 25) {
+            const nextId = `c-${n + 1}`;
+            await page.waitForFunction(([prevId, id]) => !document.querySelector(`[data-testid="qa-focus-card-${prevId}"]`) && !!document.querySelector(`[data-testid="qa-focus-card-${id}"]`), [cardId, nextId]);
+            const mid = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions.slice(), open: window.fixture.openAgentCalls.slice() }));
+            assert.equal(mid.subs.at(-1).cardId, cardId, `${cardId} 已提交`);
+            assert.deepEqual(mid.open, [], `${cardId} 提交后仍有待处理卡，不回主会话`);
+            assert.equal(await focus(page).isVisible(), true, `${cardId} 提交后专注页保持打开`);
+            assert.equal(await page.locator(`[data-testid="qa-focus-card-${nextId}"]`).isVisible(), true, `${nextId} 直接展示`);
+          } else {
+            await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+            const done = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions.slice(), open: window.fixture.openAgentCalls.slice(), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+            assert.deepEqual(done.subs.map(s => s.cardId), ['c-21', 'c-22', 'c-23', 'c-24', 'c-25'], '五张卡依次真实提交无遗漏');
+            assert.deepEqual(done.open, [{ agentId: 'a1', serverId: 's1' }], '全部提交清零才返回主会话一次');
+            assert.equal(done.meta['session-workbench-qa'].topics['qa-30'].awaiting, null, '五张全部提交后 awaiting 清空');
+            assert.equal(done.meta['session-workbench-qa'].review.actionableCount, 0, '活跃清零');
+            await page.waitForFunction(() => document.querySelectorAll('[data-testid="qa-v3-pills"] button').length === 0);
+            assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '清零无轻提示');
+          }
+        }
         await context.close();
       } catch (error) {
         await context.close();
