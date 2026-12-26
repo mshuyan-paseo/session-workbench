@@ -16,9 +16,10 @@ export interface QaMarkStageResult {
 export type QaMarkStageDelegate = (paseo: unknown, agentId: string, input: QaMarkTopicInput) => Promise<QaMarkStageResult>;
 
 const TOOL_DESCRIPTION = [
-  "仅在用户于主聊天区明确提问、希望从你这里获取解答/原理/信息/方案对比，且本轮未发确认卡时，顺手调用 mark_qa_topic 标记该问答进入「问答」面板。",
+  "仅当用户在主聊天区明确提问求知识/原理/排查结论/方案利弊对比，且需要专门阅读或回看你的实质解答、且本轮未发确认卡时，才可调用 mark_qa_topic 标记该问答进入「问答」面板。",
+  "严禁在以下场景调用：用户只是传达信息、追加需求、下指令、确认回执或普通反馈；或用户虽用「能不能 / 可不可以 / 帮我看看能不能…」等礼貌请求句式，但你已直接接受并开始执行，回复只是「通知一声已安排/已开始做」，用户无需阅读该回复来做决策或进一步回答。",
   "可选 title 只填精炼问题短标题（≤80字），可选 topicId 归并到既有 qa-N 话题；绝不抄写回答正文或摘要，正常回复照常输出，完整原文由程序从时间线提取归档。",
-  "用户只是传达信息、追加需求、下指令、确认回执或普通反馈时不要调用；已调用 request_user_choices 或来自专注页追问的回合由程序自动入栏，无需再标记。子会话禁用本工具。",
+  "已调用 request_user_choices 或来自专注页追问的回合由程序自动入栏，无需再标记。子会话禁用本工具。",
 ].join("");
 
 /**

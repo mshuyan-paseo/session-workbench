@@ -137,6 +137,84 @@ test("R162-02 确认卡片提交后的纯回执：主控仅简短回复且无新
   }
 });
 
+test("R162-02B 卡片备注礼貌请求「能不能…」但主控直接接受开始执行只发执行通知：无新卡无标记 → 100% ignored、不重亮原话题未读", async () => {
+  let now = 2_701_000_000_000;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    const input = validCardInput({
+      title: "确认实施范围",
+      allowNote: true,
+      items: [{ id: "opt-b", label: "方案 B", defaultChecked: true }, { id: "opt-d", label: "方案 D", defaultChecked: true }],
+      actions: [{ id: "confirm", label: "确认并继续", kind: "primary", submitsSelections: true }],
+    });
+    h.startTurn("a1", "t-polite-card");
+    const staged = await h.requestChoices("a1", input);
+    assert.equal(staged.ok, true, JSON.stringify(staged));
+    h.endTurn("a1");
+    h.paseo.setTimeline("a1", [
+      userEntry("t-polite-card", 1, "先确认这两种实施方案。"),
+      toolEntry("t-polite-card", 2, input, { callId: "call-polite-card" }),
+      assistantEntry("t-polite-card", 3, "请确认方案范围，有补充可以直接写在备注里。"),
+    ]);
+    await h.turnAfter("a1", "t-polite-card");
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(qa, "成功发卡建立原始待确认主题");
+    assert.equal(qa!.review.pendingCount, 1);
+    assert.equal(qa!.review.alertRevision, 1);
+
+    // 用户真机场景：在确认卡备注里用「能不能…」礼貌请求，主控接受后直接开始实施并只回执行通知。
+    const politeRequest = "能不能把方案 B 和 D 都做，并在设置里切换风格？";
+    const submitted = await h.callControl({
+      agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1",
+      actionId: "confirm", selectedIds: ["opt-b", "opt-d"], note: politeRequest,
+    });
+    assert.equal(submitted.ok, true, JSON.stringify(submitted));
+    await sleep(20);
+    const sent = h.paseo.calls.send.at(-1);
+    assert.ok(sent, "submit_choice 必须发出真实卡片提交回执");
+    assert.equal(sent!.messageId, "session-workbench:choices:a1:c-1", "回执 messageId 必须命中 choices 命名空间");
+    assert.ok(sent!.text.includes(politeRequest), "真实回执正文携带卡片备注里的礼貌请求");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 0);
+    assert.equal(qa.topics["qa-1"]!.awaiting, null);
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    const beforeTurn = JSON.stringify(h.paseo.metadataOf("a1"));
+    const writesBefore = h.paseo.calls.setMetadata.length;
+
+    now += 1000;
+    h.startTurn("a1", "t-exec-notice");
+    h.endTurn("a1");
+    appendTimeline(h, "a1", [
+      userEntry("t-exec-notice", 50, sent!.text, {
+        messageId: sent!.messageId, clientMessageId: sent!.messageId,
+      }),
+      // 主控直接接受并开始实施：无 request_user_choices、无 mark_qa_topic，仅执行通知。
+      assistantEntry("t-exec-notice", 51, "收到，完全可以！已合并进 R160 实施：方案 B 和 D 都会做，并在设置里提供风格切换；已开始处理，完成后同步结果。"),
+    ]);
+    await h.turnAfter("a1", "t-exec-notice");
+    await sleep(20);
+    const meta = h.paseo.metadataOf("a1");
+    assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "执行通知回合必须 100% markIgnored：零 metadata 写入");
+    assert.equal(JSON.stringify(meta), beforeTurn, "原话题已读/已处理状态、代数、轮次与字节保持原样");
+    qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 0, "绝不能因备注里的「能不能…」重新点亮原话题蓝未读");
+    assert.equal(qa.review.actionableCount, 0);
+    assert.equal(qa.review.alertRevision, 1, "未读代际不递增");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    assert.equal(qa.topics["qa-1"]!.settledAt, now - 1000, "已处理完成时间保持不变");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 1, "执行通知不追加为问答轮次");
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-polite-card"]);
+    assertPillHidden(meta, "a1", now);
+    await h.turnAfter("a1", "t-exec-notice");
+    await sleep(10);
+    assert.equal(h.paseo.calls.setMetadata.length, writesBefore, "重复 hook 仍幂等零写");
+  } finally {
+    await h.dispose();
+  }
+});
+
 test("R162-03 主聊明确提问 + mark_qa_topic：零正文抄写，自定义短标题/归并 topicId 原子入栏且完整原文保留", async () => {
   let now = 2_710_000_000_000;
   const h = await createQaHarness({ now: () => now });
@@ -147,12 +225,39 @@ test("R162-03 主聊明确提问 + mark_qa_topic：零正文抄写，自定义�
     const markTool = h.tools.find((tool: any) => tool.name === MARK_TOOL);
     assert.ok(markTool, "交互式顶层根会话应附着 mark_qa_topic");
     const toolDescription = String((markTool as any).description ?? "");
-    for (const token of ["明确提问", "解答", "原理", "信息", "方案对比", "未发确认卡", "传达信息", "追加需求", "下指令", "确认回执", "普通反馈", "不要调用", "绝不抄写回答正文", "子会话禁用"]) {
+    for (const token of [
+      "仅当用户在主聊天区明确提问求知识/原理/排查结论/方案利弊对比",
+      "需要专门阅读或回看你的实质解答",
+      "且本轮未发确认卡",
+      "严禁在以下场景调用",
+      "传达信息、追加需求、下指令、确认回执或普通反馈",
+      "能不能 / 可不可以 / 帮我看看能不能…",
+      "礼貌请求句式",
+      "直接接受并开始执行",
+      "通知一声已安排/已开始做",
+      "用户无需阅读该回复来做决策或进一步回答",
+      "绝不抄写回答正文",
+      "子会话禁用",
+    ]) {
       assert.ok(toolDescription.includes(token), `mark_qa_topic 工具描述缺「${token}」`);
     }
     const markPrompt = ((h.opened?.appendSystemPrompt ?? []) as string[]).join("\n");
     assert.ok(markPrompt.includes("【问答入栏标记规范】"), "应注入精简问答入栏标记规范");
-    for (const token of ["mark_qa_topic({ title })", "明确提问", "解答/原理/信息/方案对比", "未发确认卡", "传达信息、追加需求、下指令、确认回执或普通反馈时不要调用", "不要抄写回答正文"]) {
+    for (const token of [
+      "mark_qa_topic({ title })",
+      "仅当用户在主聊天区明确提问求知识/原理/排查结论/方案利弊对比",
+      "需要专门阅读或回看你的实质解答",
+      "且本轮未发确认卡",
+      "严禁在以下场景调用",
+      "传达信息、追加需求、下指令、确认回执或普通反馈",
+      "能不能 / 可不可以 / 帮我看看能不能…",
+      "礼貌请求句式",
+      "直接接受并开始执行",
+      "通知一声已安排/已开始做",
+      "用户无需阅读该回复来做决策或进一步回答",
+      "已发确认卡或专注页追问由程序自动入栏",
+      "不要抄写回答正文",
+    ]) {
       assert.ok(markPrompt.includes(token), `问答入栏标记规范缺「${token}」`);
     }
     h.startTurn("a1", "t-question");
