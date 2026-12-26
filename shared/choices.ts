@@ -35,9 +35,9 @@ export const SELECT_ALL_THRESHOLD = 5;
 export const MAX_NOTE_LENGTH = 4000;
 /** 纯文字问答快捷推荐上限。 */
 export const MAX_TEXT_QUICK_ITEMS = 8;
-/** 确认卡片背景/依据 detail 最大长度（R74：默认折叠，按需展开）。 */
+/** 兼容字段：卡片背景/依据 detail 最大长度（R74 旧字段；R157 起仍接受解析但前端不再渲染）。 */
 export const MAX_CARD_DETAIL_LENGTH = 2000;
-/** 选项/快捷推荐条目详情 detail 最大长度（R74：默认折叠，按需展开）。 */
+/** 兼容字段：选项/快捷推荐条目详情 detail 最大长度（R74 旧字段；R157 起仍接受解析但前端不再渲染）。 */
 export const MAX_ITEM_DETAIL_LENGTH = 600;
 /** 撤回/标记已解决原因。 */
 export const CHOICE_RESOLVE_REASONS = ["answered_in_chat", "withdrawn", "superseded"] as const;
@@ -49,13 +49,13 @@ export const choiceModeSchema = z.enum(CHOICE_MODES);
 export type ChoiceMode = z.output<typeof choiceModeSchema>;
 
 /**
- * 极简行动确认卡契约（R112，与 multi/single/text 同一存储、同一状态机、同一顶栏待确认计数）：
+ * 极简行动确认卡契约（R112，与 multi/single/text 同一存储、同一状态机、同一顶栏待确认计数；R156 更新）：
  * 需要用户执行操作/线下配合/恢复外部环境/真机核验时，用 single + 仅 1 个 defaultChecked:true 条目 +
- * 主确认动作 confirm（submitsSelections 默认 true）+ 可选次动作 defer（kind:secondary 默认不提交），
- * 例如：
+ * 主动作 confirm（submitsSelections 默认 true）；不要额外传 defer 次动作，v3 专注页底栏自带本地「暂不处理」
+ * （仅退回主会话、保留待处理状态，不提交）。仅真实业务否定/跳过结果才使用非 defer 的 secondary 动作，例如：
  *   { mode:"single", allowNote:true,
  *     items:[{ id:"done", label:"我已完成，请继续", recommended:true, defaultChecked:true }],
- *     actions:[{ id:"confirm", label:"确认并继续", kind:"primary" }, { id:"defer", label:"暂不处理", kind:"secondary" }] }
+ *     actions:[{ id:"confirm", label:"确认并继续", kind:"primary" }] }
  * single 允许 1 项且至多 1 个 defaultChecked:true；客户端默认草稿已勾选该项，用户点一次主按钮即提交并唤醒主控，
  * 不需要 AI 凑假选项。choiceCardInputSchema 已原生支持，无需额外模式或存储字段。
  */
@@ -75,9 +75,9 @@ export const choiceItemSchema = z.object({
   id: idSchema,
   label: z.string().trim().min(1).max(160),
   description: z.string().trim().max(300).optional(),
-  /** R74：推荐方案标记（UI 仅渲染柔和强调色「推荐」小标签）。 */
+  /** 推荐方案标记（UI 仅渲染柔和强调色「推荐」小标签）。 */
   recommended: z.boolean().optional(),
-  /** R74：该选项的具体做法、利弊、风险与后果（默认折叠，按需展开；≤600 字，支持多行分段）。 */
+  /** 兼容保留：R74 旧选项详情（≤600 字）。R157 起前端不再渲染详情/展开，背景与利弊请直接写在正常聊天回复正文。 */
   detail: optionalDetailSchema(MAX_ITEM_DETAIL_LENGTH),
   groupId: idSchema.optional(),
   defaultChecked: z.boolean().optional(),
@@ -104,6 +104,21 @@ export function actionSubmitsSelections(action: { submitsSelections?: boolean; k
   return action.kind !== "secondary";
 }
 
+/**
+ * R156：v3 专注页的本地暂缓占位判定。
+ * `{ id:"defer", kind:"secondary" }` 在过去提示词中作为「暂不处理」占位传给工具；v3 专注页底栏已原生提供本地暂缓，
+ * 因此未显式声明 submitsSelections:true 的同名占位绝不视为可提交的显式业务次动作。
+ * 其他 id 的显式 secondary（如 skip_today「今天不发」）或明确 submitsSelections:true 的动作仍是真实业务动作，必须照常提交。
+ */
+export function isLocalDeferPlaceholder(action: { id: string; kind?: ChoiceAction["kind"]; submitsSelections?: boolean }): boolean {
+  return action.id === "defer" && action.kind === "secondary" && action.submitsSelections !== true;
+}
+
+/** R156：找出真正需要提交给主控的显式 secondary 业务动作（跳过本地 defer 占位）。 */
+export function findExplicitSecondaryAction<T extends { id: string; kind?: ChoiceAction["kind"]; submitsSelections?: boolean }>(actions: readonly T[]): T | undefined {
+  return actions.find(action => action.kind === "secondary" && !isLocalDeferPlaceholder(action));
+}
+
 /** 纯文字问答省略 actions 时的默认主按钮。 */
 export function defaultTextActions(): ChoiceAction[] {
   return [{ id: "submit", label: "提交回答", kind: "primary", submitsSelections: true }];
@@ -125,7 +140,7 @@ const choiceShortTitleSchema = z.string().transform(normalizeChoiceShortTitle).p
 const rawChoiceCardFields = {
   title: z.string().trim().min(1).max(120),
   hint: z.string().trim().max(300).optional(),
-  /** R74：前因后果、背景前提与复杂利弊（默认折叠，按需展开；≤2000 字，支持多行分段）。 */
+  /** 兼容保留：R74 旧卡片背景/依据（≤2000 字）。R157 起前端不再渲染背景/折叠；请直接写在正常聊天回复正文（专注页完整展示在卡片上方）。 */
   detail: optionalDetailSchema(MAX_CARD_DETAIL_LENGTH),
   mode: choiceModeSchema.default("multi"),
   allowNote: z.boolean().optional(),
@@ -409,7 +424,7 @@ export function buildChoicePrompt(toolNames: readonly string[]): string | undefi
   const hasResolve = toolNames.includes(RESOLVE_CHOICES_TOOL);
   return [
     "【确认卡片工具规范】",
-    `1. 用户需执行操作、线下配合（切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天（入「问答」胶囊）；标 waiting 前必须先发卡；纯外部自动等待无需用户操作保持in_progress并在remaining写明进度、勿标waiting。模式：multi多选/single单选/text文字问答；allowNote/notePlaceholder（text必填、noteRequired默认true）。行动确认用single仅1 项：item {id:"done",label:"我已完成，请继续",defaultChecked:true} + actions confirm「确认并继续」(primary) 与 defer「暂不处理」(secondary)，allowNote:true；已默认勾选，点一次即提交唤醒主控，不要凑假选项。自包含分层：title/hint/item.label/item.description 言简意赅；背景/利弊放默认折叠detail（≤2000/选项≤600字）；推荐方案recommended:true置顶，胶囊内不翻聊天记录可拍板。`,
+    `1. 用户需执行操作、线下配合（切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天（入「问答」胶囊）；标 waiting 前必须先发卡；纯外部自动等待无需用户操作保持in_progress并在remaining写明进度、勿标waiting。模式：multi多选/single单选/text文字问答；allowNote/notePlaceholder（text必填、noteRequired默认true）。行动确认用single仅1 项：item {id:"done",label:"我已完成，请继续",defaultChecked:true} + 主动作confirm「确认并继续」(primary)，allowNote:true；已默认勾选，点一次即提交唤醒主控，不要凑假选项，不要额外传defer次动作（v3专注页底栏自带本地「暂不处理」：仅退回主会话并保留待处理状态）；仅当确实需要向主控回传明确业务否定/跳过结果（如「今天不发」「取消」）时，才传对应业务secondary动作。前因后果、背景与利弊直接写在正常聊天回复正文里（问答专注页会自动完整展示在卡片上方）；request_user_choices只填精炼的title/hint/item.label/item.description简短说明，推荐方案recommended:true置顶。`,
     "2. 发卡先暂存，正文结束后自动入「问答」胶囊附原文下；可继续执行/派生子会话无需干等与催促；可选 topicId/shortTitle 归并，正文无需抄写或摘要。",
     hasResolve
       ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`

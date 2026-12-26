@@ -96,7 +96,7 @@ test("R145 UI 注册: index.client 注册官方 addScreen 全屏专注页、choi
   expect(released).toContain("pill:choices-pending");
 });
 
-test("R145 胶囊: 橙待选 statusWarning「问答 · N」；仅蓝 unread accent；仅历史安静「问答」；全空隐藏", async () => {
+test("R145/R158 胶囊: 橙待选 statusWarning「问答 · N」；仅蓝 unread accent；待确认与未读清零仅剩已处理历史立即隐藏；空/归档隐藏", async () => {
   // 橙 + 蓝
   const orange = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 60_000 }, updatedAt: NOW + 2 });
   const blue = topic(2, { updatedAt: NOW + 1 });
@@ -113,13 +113,18 @@ test("R145 胶囊: 橙待选 statusWarning「问答 · N」；仅蓝 unread acce
   pills = r.root.findAll((n: any) => n.type === "ComposerPill");
   expect(pills[0]!.props.label).toBe("问答 · 1");
   expect(pills[0]!.props.icon({ size: 14 }).props.color).toBe(theme.colors.accent);
-  // 仅历史（已处理）
+  // R158：仅历史（已处理）而 activeCount===0：胶囊立即消失，不再常驻灰色「问答」
   setAgent({ "session-workbench-qa": qaDoc([topic(3, { unreadAssistant: false, lastAssistantTurnId: null, settledAt: NOW })]) });
   r = await renderStructure(h(QaInboxPill, { agentId: "a1", workspaceId: "w1", theme, layout: wide, host, openPopover: () => {}, openScreen: () => {} } as any));
   pills = r.root.findAll((n: any) => n.type === "ComposerPill");
+  expect(pills.length).toBe(0);
+  // 再次出现橙待选或蓝未读记录时自动重新显示「问答 · N」
+  setAgent({ "session-workbench-qa": qaDoc([topic(3, { unreadAssistant: false, lastAssistantTurnId: null, settledAt: NOW }), topic(4, { updatedAt: NOW + 5 })]) });
+  r = await renderStructure(h(QaInboxPill, { agentId: "a1", workspaceId: "w1", theme, layout: wide, host, openPopover: () => {}, openScreen: () => {} } as any));
+  pills = r.root.findAll((n: any) => n.type === "ComposerPill");
   expect(pills.length).toBe(1);
-  expect(pills[0]!.props.label).toBe("问答");
-  expect(pills[0]!.props.icon({ size: 14 }).props.color).toBe(theme.colors.foregroundMuted);
+  expect(pills[0]!.props.label).toBe("问答 · 1");
+  expect(pills[0]!.props.icon({ size: 14 }).props.color).toBe(theme.colors.accent);
   // 空 doc / 无 QA 键：隐藏
   setAgent({ "session-workbench-qa": qaDoc([]) });
   r = await renderStructure(h(QaInboxPill, { agentId: "a1", workspaceId: "w1", theme, layout: wide, host, openPopover: () => {}, openScreen: () => {} } as any));
@@ -316,7 +321,7 @@ test("R145 专注页待选: 卡片自然衔接在 AI 原文正下方、透明无
         "c-9": {
           cardId: "c-9", inputKey: "k9", title: "只有主动作的卡", mode: "multi", allowNote: false, groups: [],
           items: [{ id: "opt-a", label: "方案 A", defaultChecked: true }],
-          actions: [{ id: "send_selected", label: "发送所选", kind: "primary", submitsSelections: true }],
+          actions: [{ id: "send_selected", label: "发送所选", kind: "primary", submitsSelections: true }, { id: "defer", label: "暂不处理", kind: "secondary" }],
           createdAt: NOW, expiresAt: NOW + 60_000, submission: null, resolved: null,
         },
       },

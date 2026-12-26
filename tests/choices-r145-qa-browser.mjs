@@ -10,11 +10,11 @@ import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.m
 
 /**
  * R145 真实无头 Edge/Chromium E2E（真实生产 client/qa/* + ChoiceCardSurface 焦点模式 + 官方 SDK 贡献）：
- *  - 胶囊：橙 statusWarning「问答 · N」→ 蓝 accent「问答 · N」→ 仅历史安静 foregroundMuted「问答」→ 空/归档隐藏；
+ *  - 胶囊：橙 statusWarning「问答 · N」→ 蓝 accent「问答 · N」→ 待确认与未读全部清零（仅剩已处理历史）立即隐藏/归档隐藏；
  *  - 极简单列：橙先蓝后 updatedAt 倒序、单行状态点+标题、无 ID/角标/分区、已处理默认收起可展开、点行 openScreen；
  *  - 全屏专注页：完整未改写 user/AI 原文（真实官方 Markdown 替身）、本地图片懒加载缩略图/blob URL/点击大图预览/Esc 关闭；
  *  - 单行 [✓ 已读][继续追问… ↑]；追问失败 inline 脱敏不跳转；Ctrl+Enter 成功自动 openAgent + 底部轻提示；
- *  - 待选卡片自然衔接 AI 原文下、透明无外层卡片；[暂不处理][提交] 本地暂缓不写不发；主提交真实携带默认勾选+备注；
+ *  - 待选卡片自然衔接 AI 原文下、透明无外层卡片、对齐 Paseo 默认简洁层次（无背景/选项详情/展开按钮，说明自然多行零横溢）；[暂不处理][提交] 本地暂缓不写不发，显式 defer secondary 占位同样本地暂缓，真实业务 skip_today 仍提交；主提交真实携带默认勾选+备注；
  *  - 回主会话轻提示「还有 N 条待查看 · 看下一条」橙优先跳过已处理；已读清零自动消失；
  *  - 390 手机 + 1280 桌面 + 1440 宽屏 × 浅/深主题：零 console/page error、零横向溢出、可读性扫描零违规。
  */
@@ -109,6 +109,14 @@ function cardOf(cardId, title, actions, extra = {}) {
 function mainScenario() {
   const now = Date.now();
   const expiresAt = now + 600_000;
+  const pendingCard = cardOf('c-2', '请选择发布窗口', [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }], {
+    items: [
+      { id: 'opt-a', label: '今晚 22:00 小流量灰度', description: '先观察错误率与延迟 15 分钟，再决定是否扩大灰度；发布前请核对监控、告警与回滚脚本均已就绪，长标识符 release_rollback_checkpoint_for_mobile_narrow_viewport_r157_should_wrap_without_overflow。', detail: 'LEGACY_ITEM_DETAIL_SHOULD_NOT_RENDER_R157' },
+      { id: 'opt-b', label: '明天 10:00 直接全量', defaultChecked: true, recommended: true, description: '默认推荐窗口，值班同学全程在场；发布前请核对灰度、监控与回滚窗口，确认所有值班同学均已就位后再执行全量发布，避免在无人值守时段扩大影响面。', detail: 'LEGACY_ITEM_DETAIL_SHOULD_NOT_RENDER_R157' },
+      { id: 'opt-c', label: '周末低峰期再发布' },
+    ],
+  });
+  pendingCard.detail = 'LEGACY_CARD_DETAIL_SHOULD_NOT_RENDER_R157';
   const topics = [
     topicOf(1, { title: '回滚步骤还有哪些？', updatedAt: now - 1000 }),
     topicOf(2, { title: '这份配置能否直接上线？', updatedAt: now - 500 }),
@@ -120,7 +128,7 @@ function mainScenario() {
     topics,
     choices: {
       version: 1, agentId: 'a1', nextSeq: 3, archivedAt: null, updatedAt: now,
-      cards: { 'c-2': cardOf('c-2', '请选择发布窗口', [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }]) },
+      cards: { 'c-2': pendingCard },
     },
     rounds: {
       'qa-2': [{ turnId: 't-long', blocks: [{ kind: 'text', role: 'user', text: LONG_USER }, { kind: 'text', role: 'assistant', text: RICH_AI }, { kind: 'image', role: 'assistant', alt: '发布流程示意图', fileName: 'release-flow.png' }] }],
@@ -136,7 +144,7 @@ function deferScenario() {
     topics: [topicOf(9, { title: '这份变更要不要暂缓处理？', updatedAt: now - 100, awaiting: { cardIds: ['c-9'], expiresAt } })],
     choices: {
       version: 1, agentId: 'a1', nextSeq: 10, archivedAt: null, updatedAt: now,
-      cards: { 'c-9': cardOf('c-9', '这份变更要不要暂缓处理？', [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }], { items: [{ id: 'opt-a', label: '保持灰度', defaultChecked: true }] }) },
+      cards: { 'c-9': cardOf('c-9', '这份变更要不要暂缓处理？', [{ id: 'confirm', label: '确认并提交', kind: 'primary', submitsSelections: true }, { id: 'defer', label: '暂不处理', kind: 'secondary' }], { items: [{ id: 'opt-a', label: '保持灰度', defaultChecked: true }] }) },
     },
     rounds: { 'qa-9': [{ turnId: 't-defer', blocks: [{ kind: 'text', role: 'user', text: '这份变更要不要暂缓处理？' }, { kind: 'text', role: 'assistant', text: '请你确认是保持灰度还是直接继续。' }] }] },
   };
@@ -389,7 +397,7 @@ for (const view of VIEWPORTS) {
     assert.deepEqual(pageErrors, [], `${tag} 专注页蓝主题链路零 console/page error: ${pageErrors.join('\n')}`);
   });
 
-  await check(`${tag}: 待选自然衔接原文下且透明无外层卡片；[暂不处理][提交]；默认勾选+备注真实 submit_choice；轻提示剩余递减至清零；蓝/历史胶囊色与可读性`, async () => {
+  await check(`${tag}: 待选自然衔接原文下且透明无外层卡片（R157 无背景/选项详情/展开按钮，说明自然多行零横溢）；[暂不处理][提交]；默认勾选+备注真实 submit_choice；轻提示剩余递减至清零；蓝/清零隐藏胶囊与可读性`, async () => {
     const pageErrors = [];
     const { context, page } = await openClient(view, pageErrors);
     try {
@@ -413,6 +421,22 @@ for (const view of VIEWPORTS) {
       const cardStyle = await page.locator('[data-testid="qa-focus-card-c-2"]').evaluate(el => { const cs = getComputedStyle(el); return { bg: cs.backgroundColor, borderTop: cs.borderTopWidth }; });
       assert.ok(cardStyle.bg === 'rgba(0, 0, 0, 0)' || cardStyle.bg === 'transparent', `焦点卡片透明无外层底色: ${JSON.stringify(cardStyle)}`);
       assert.equal(cardStyle.borderTop, '0px', '焦点卡片无边框');
+      // R157：彻底移除 R74/R120 背景/选项详情/展开按钮与历史回看；旧 detail 字段仍可解析但不再渲染。
+      const pendingCardLocator = page.locator('[data-testid="qa-focus-card-c-2"]');
+      assert.equal(await pendingCardLocator.locator('[data-testid="choice-background-detail"], [data-testid^="choice-detail-toggle-"], [data-testid^="choice-description-toggle-"], [data-testid="choice-history-option-review"]').count(), 0, 'R157 不再渲染任何背景/选项详情/说明展开/历史回看节点');
+      const pendingText = await pendingCardLocator.innerText();
+      for (const banned of ['▸ 查看背景与依据', '收起背景', '详情 ▸', '展开 ▸', '收起 ▾', '选项详情回看', 'LEGACY_CARD_DETAIL_SHOULD_NOT_RENDER_R157', 'LEGACY_ITEM_DETAIL_SHOULD_NOT_RENDER_R157']) {
+        assert.ok(!pendingText.includes(banned), `R157 卡片不得出现旧详情/展开入口或旧 detail 文本: ${banned}`);
+      }
+      const descVisual = await pendingCardLocator.locator('[data-testid="choice-description-opt-a"]').evaluate(el => {
+        const cs = getComputedStyle(el);
+        return { whiteSpace: cs.whiteSpace, lineClamp: cs.webkitLineClamp, overflowWrap: cs.overflowWrap, wordBreak: cs.wordBreak, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, lineHeight: parseFloat(cs.lineHeight) || 0, text: el.innerText };
+      });
+      assert.ok(descVisual.text.includes('release_rollback_checkpoint_for_mobile_narrow_viewport_r157_should_wrap_without_overflow'), 'R157 选项 description 完整保留长说明与长标识符');
+      assert.notEqual(descVisual.whiteSpace, 'nowrap', `R157 说明不再单行截断: ${JSON.stringify(descVisual)}`);
+      assert.ok(descVisual.lineClamp === 'none' || descVisual.lineClamp === '' || descVisual.lineClamp === undefined, `R157 说明不得使用 line-clamp 截断: ${JSON.stringify(descVisual)}`);
+      assert.ok(descVisual.scrollHeight > descVisual.lineHeight * 1.8 && descVisual.clientHeight >= descVisual.scrollHeight - 1, `R157 长说明自然多行且全文完整可见: ${JSON.stringify(descVisual)}`);
+      assert.ok(descVisual.overflowWrap === 'anywhere' || descVisual.wordBreak === 'break-word', `R157 长标识符保留强制断词保护: ${JSON.stringify(descVisual)}`);
       assert.equal(await page.locator('[data-testid="qa-mark-read"]').count(), 0, '有待选时无已读按钮');
       assert.equal(await page.locator('[data-testid="qa-focus-followup-input"]').count(), 0, '有待选时无追问输入');
       const defer = page.locator('[data-testid="qa-focus-defer"]');
@@ -428,6 +452,8 @@ for (const view of VIEWPORTS) {
       let scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-screen-host"]'] });
       assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} 焦点待选页可读性: ${JSON.stringify(scan)}`);
       await page.screenshot({ path: join(evidenceDir, `r145-${tag}-focus-pending.png`) });
+      if (tag === 'mobile-light') await pendingCardLocator.screenshot({ path: join(evidenceDir, 'r157-focus-card-390x844-mobile.png') });
+      if (tag === 'desktop-light') await pendingCardLocator.screenshot({ path: join(evidenceDir, 'r157-focus-card-1280x900-desktop.png') });
       await primary.click();
       await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
       const afterSubmit = await page.evaluate(() => ({ subs: window.fixture.qaV3Submissions, calls: window.fixture.qaV3Calls.map(c => c.input), open: window.fixture.openAgentCalls, meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
@@ -461,13 +487,14 @@ for (const view of VIEWPORTS) {
       assert.ok(readCall && readCall.topicId === 'qa-1' && readCall.expectedRevision === 1, '已读携带 topicId + expectedRevision');
       assert.equal(afterRead.meta['session-workbench-qa'].review.actionableCount, 0, 'remaining 清零');
       assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '无待处理时轻提示自动消失');
-      // 仅历史已处理：胶囊文案安静「问答」，图标 foregroundMuted
-      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button')?.textContent.trim() === '问答');
-      assert.equal(await iconColor(page), rgb(tokens.colors.foregroundMuted), '仅历史时胶囊图标 foregroundMuted');
+      // R158：待确认与未读全部清零、仅剩已处理历史时，问答胶囊必须自动消失（不在 DOM 中），不再常驻灰色「问答」
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="qa-v3-pills"] button').length === 0);
+      assert.equal(await page.locator('[data-testid="qa-v3-pills"] button').count(), 0, '仅剩历史已处理时问答胶囊彻底消失');
+      assert.equal(await page.locator('[data-testid="qa-v3-pills"] [aria-label="问答"], [data-testid="qa-v3-pills"] [aria-label^="问答 ·"]').count(), 0, 'DOM 中不得残留灰色/任何问答胶囊');
       await assertNoHorizontalOverflow(page, `${tag} main final`);
       scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-main"]'] });
       assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} 结束主会话可读性: ${JSON.stringify(scan)}`);
-      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-main-history-only.png`) });
+      await page.screenshot({ path: join(evidenceDir, `r145-${tag}-main-history-hidden.png`) });
       await context.close();
     } catch (error) {
       await context.close();
@@ -476,7 +503,7 @@ for (const view of VIEWPORTS) {
     assert.deepEqual(pageErrors, [], `${tag} 待选提交/已读闭环零 console/page error: ${pageErrors.join('\n')}`);
   });
 
-  await check(`${tag}: 默认「暂不处理」= 本地暂缓返回（不 submit_choice、不写 metadata、不发消息、不产生轻提示）`, async () => {
+  await check(`${tag}: R156 显式携带 defer secondary 占位仍为本地「暂不处理」= 本地暂缓返回（0 次 submit_choice、不消耗卡片、不写 metadata、不发消息、不产生轻提示、胶囊仍橙色）`, async () => {
     const pageErrors = [];
     const { context, page } = await openClient(view, pageErrors);
     try {
@@ -501,6 +528,10 @@ for (const view of VIEWPORTS) {
       assert.deepEqual(after.open.at(-1), { agentId: 'a1', serverId: 's1' });
       assert.equal(await page.locator('[data-testid="qa-return-notice-next"]').count(), 0, '本地暂缓不产生轻提示');
       assert.equal((await pill(page).innerText()).trim(), '问答 · 1', '橙待选仍在胶囊计数中');
+      assert.equal(await iconColor(page), rgb(tokens.colors.statusWarning), '暂缓返回后橙待选胶囊图标仍为 statusWarning 橙');
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-9"]').waitFor({ state: 'visible' });
+      assert.equal((await panel(page).locator('[data-testid="qa-inbox-row-qa-9"]').innerText()).trim(), '这份变更要不要暂缓处理？', '未消耗卡片，待处理列表仍保留该事项');
       await context.close();
     } catch (error) {
       await context.close();

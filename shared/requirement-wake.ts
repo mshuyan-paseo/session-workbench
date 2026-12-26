@@ -887,7 +887,7 @@ export function renderRequirementWakeReminder(
     }
     const hasBound = stranded.some(verdict => verdict.waitingCardId !== undefined);
     lines.push(
-      "请立即逐条处理：①若仍需用户处理、操作、线下配合或拍板，立即调用 request_user_choices 补发待确认卡片（严禁只聊天文字提醒；行动确认可用 single 仅 1 项 + recommended:true + defaultChecked:true + 主动作 confirm + 可选次动作 defer + allowNote:true）"
+      "请立即逐条处理：①若仍需用户处理、操作、线下配合或拍板，立即调用 request_user_choices 补发待确认卡片（严禁只聊天文字提醒；行动确认可用 single 仅 1 项 + recommended:true + defaultChecked:true + 主动作 confirm + allowNote:true，不要额外传 defer 次动作：v3 专注页底栏自带本地「暂不处理」，仅真实业务否定/跳过才传对应业务 secondary；背景与利弊写在回复正文，卡片只填精炼标题、选项标签与简短说明）"
       + (hasBound ? "，并用 requirement_upsert 把对应需求的 waitingCardId 更新为新卡的 cardId" : "")
       + "；②若用户已处理完毕或不再需要等待，立即用 requirement_upsert 将需求改为 in_progress / done / cancelled，严禁继续挂着 waiting 空等。",
     );

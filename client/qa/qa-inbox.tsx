@@ -42,7 +42,8 @@ function fontOf(theme: PluginTheme) {
 /**
  * 顶栏问答胶囊（保留宿主注册槽位 choices-pending；仅复用官方 ComposerPill，零自绘外壳）。
  * 橙待选（任一 awaiting 有效）→ statusWarning「问答 · N」；仅蓝未读 → accent「问答 · N」；
- * 仅历史已处理 → 安静 foregroundMuted「问答」；无数据/损坏 fail-closed 隐藏。
+ * R158：只要 activeCount === 0（无任何橙待选、无任何蓝未读）立即隐藏，即使仍有历史「已处理」也不常驻；
+ * 无数据/归档/损坏 fail-closed 隐藏。历史「已处理（最近 10 条）」仍保留在面板右上角折叠回看。
  */
 export function QaInboxPill({ agentId, openPopover, theme }: PluginComposerPillItemProps) {
   const { doc, metadata } = useQaDoc(agentId);
@@ -50,7 +51,7 @@ export function QaInboxPill({ agentId, openPopover, theme }: PluginComposerPillI
   const view = useMemo(() => deriveUnifiedQaInbox(metadata, agentId, doc, now), [metadata, agentId, doc, now]);
   const hasPending = view.active.some(entry => entry.pending);
   const activeCount = view.active.length;
-  const color = hasPending ? theme.colors.statusWarning : activeCount > 0 ? theme.colors.accent : theme.colors.foregroundMuted;
+  const color = hasPending ? theme.colors.statusWarning : theme.colors.accent;
   const icon = useMemo(() => {
     function QaInboxIcon({ size }: PluginIconProps) {
       return <Icon name="MessageSquareText" size={size} color={color} />;
@@ -58,8 +59,9 @@ export function QaInboxPill({ agentId, openPopover, theme }: PluginComposerPillI
     return QaInboxIcon;
   }, [color]);
   if ((!doc && !metadata) || (doc && doc.archivedAt !== null)) return null;
-  if (activeCount === 0 && view.processed.length === 0) return null;
-  const label = activeCount > 0 ? `问答 · ${activeCount}` : "问答";
+  // R158：待确认与未读全部清零即自动消失；不再因仅剩已处理历史而常驻灰色「问答」胶囊。
+  if (activeCount === 0) return null;
+  const label = `问答 · ${activeCount}`;
   return (
     <ComposerPill
       icon={icon}

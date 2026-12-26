@@ -449,8 +449,8 @@ describe("R112 r2 / F4+F5：四处口径一致（纯外部自动等待勿标 wai
       expect(text, `${name} 不得再把外部恢复列为需发卡场景`).not.toContain("外部恢复");
     }
     // checklist 是零增长，不是全量零膨胀：卡片提示词/工具描述允许受控增补但必须精简。
-    expect(choicePrompt.length, `buildChoicePrompt 受控上限 900，实际 ${choicePrompt.length}`).toBeLessThanOrEqual(900);
-    expect(String(choiceTool.description ?? "").length, `request_user_choices.description 应精简至≤800，实际 ${String(choiceTool.description ?? "").length}`).toBeLessThanOrEqual(800);
+    expect(choicePrompt.length, `buildChoicePrompt R156/R157 更新后受控上限 987，实际 ${choicePrompt.length}`).toBeLessThanOrEqual(987);
+    expect(String(choiceTool.description ?? "").length, `request_user_choices.description R156/R157 更新后受控上限≤875，实际 ${String(choiceTool.description ?? "").length}`).toBeLessThanOrEqual(875);
     expect(String(upsertTool.description ?? "").length, `requirement_upsert.description 应精简至≤1380，实际 ${String(upsertTool.description ?? "").length}`).toBeLessThanOrEqual(1380);
 
     // F3 默认自动绑定说明同步到工具描述与字段描述（status/waitingCardId），多卡建议显式传入。
