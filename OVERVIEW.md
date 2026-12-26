@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.0（2026-12-26）
 
 - **R145 r5 / 派单 242-SW-r145 终核最后 1 项阻断 D11 CommonMark 三处规范边界根治（`feat/r145-qa-v3-panel`，在 `cfb8e76a3f1d1f5eb75ea69e504ab5f9d4d413c8` 上严格追加单笔提交，版本保持 `0.7.5`）**：
   - **括号式链接 title（CommonMark §6.3）**：`server/qa/render.ts` 的 `scanMarkdownImages` 在既有双引号/单引号 title 外补齐 `(...)` 形态，按平衡括号深度扫描并支持可选嵌套括号与反斜杠转义；`![x](https://evil.example/paren.png (a title))`、`(a (nested) title)`、`(outer (mid (deep)) end)` 全部识别为远程图片并降级为 `[图片：x]` 纯文本占位；引号 title、尖括号 URL、折行、多层嵌套 alt 与本地安全图 image 块语义保持。
