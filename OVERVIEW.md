@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.3（2026-12-27）
 
 - **R166 / R167 同批（已变基至 `v0.8.2` 并与 R162 精准收录联调；问答专注页用户发言清晰气泡 + 问答主题严格按讨论拆条，派单 242-SW-r166-r167，分支 `feat/r166-r167-qa-user-bubble-and-topic-split`，基线 `origin/main = origin/dev = tag v0.8.2 = 53284c6d67120a4c09e73b83d57a98eb751fadda`，版本保持 `0.8.2`；仅推功能分支，不发版/不安装/不重载/不重启 Paseo；`package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/共享脱敏母版与向量相对 `53284c6d` 零 diff；详见 `REQUIREMENTS.md` REQ-71/REQ-72 与仓外 `artifacts/work-242-sw-r166-r167/report-242-SW-r166-r167.md`）**：
   - **R166 用户发言清晰样式区分（`client/qa/qa-user-bubble.ts` 新增、`client/qa/qa-focus.tsx`）**：新增纯样式 `resolveUserBubbleStyle(theme, compact)` / `resolveUserBubbleLabelStyle(theme)` / `resolveQaUserBubblePalette` / `isDarkQaTheme`（按宿主 surface0 相对亮度判明暗，真实浅/深主题与测试主题均正确）。用户文本块（新增稳定 `testID="qa-user-message"`）与卡片操作回执（保留 `testID="qa-user-action"`）统一为右对齐收窄聊天气泡：紧凑 `maxWidth:"88%"`、桌面 `"82%"`，`alignSelf:"flex-end"`，圆角 `14` + 右下小圆角 `4`，内边距 `12×10`，明确 `borderWidth:1`；浅色 `#EFF6FF` 柔和浅蓝底 + `#BFDBFE` 清晰蓝边框 + 低饱和同色系「我」标签 `#456B9E`；深色 `#1E293B` 沉稳深灰蓝底 + `#3B5A82` 清晰蓝灰边框 + 高对比浅蓝灰「我」标签 `#93B6E8`（两种标签对各自气泡底对比度均 ≥4.5:1）。每个用户气泡顶部渲染 `11px` / `fontWeight:"600"` 的低调小标签「我」（稳定 `testID="qa-user-label"`）；AI 回复块保持全宽、透明无框、官方 `<Markdown>` 原文完整排版，形成一眼可辨的“我 / AI”对比。
