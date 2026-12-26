@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.2（2026-12-27）
 
 - **R162 / 派单 242-SW-r162：问答面板精准收录——普通传达信息/追加需求/下指令/纯确认回执不再污染问答面板，仅确认卡、专注页追问与真实主聊问答的 `mark_qa_topic` 语义标记入栏（`feat/r162-qa-only-real-questions`，基线 `v0.8.1 = eb10cae2a3ecb045f4c0a070fdd8abc394ddd65a`，版本保持 `0.8.1`；仅推功能分支，不发版/不安装/不重载/不重启 Paseo；受保护文件零 diff；详见 `REQUIREMENTS.md` REQ-70 与仓外 `artifacts/work-242-sw-r162/report-242-SW-r162-r1.md`）**：
   - **极简语义标记工具 `mark_qa_topic`（零正文抄写，`shared/qa-contract.ts`、`server/qa/mark-tools.ts`、`index.server.ts`、`server/qa/v3.ts`）**：仅向交互式顶层根会话（含定时任务顶层会话，与 `request_user_choices` 同 `shouldInjectChoiceTools` 口径）附着 `mark_qa_topic` 与 3 行精简规范；入参严格仅 `{ title?: string（≤80 code points，归一/落盘沿用既有 ≤48 主题标题上限）, topicId?: qa-N }`，`title` 只填精炼问题短标题，严禁/拒绝抄写回答正文；子会话执行前复用同一实时 `guardMainSession` 刷新会话快照硬拦截（父标签/`parentAgentId`/worker-role 等全覆盖），返回 `isError` 且零写盘；`background`/归档由暂存阶段 `sessionIsRoot` 二次拒绝；提示词明确仅主聊明确提问、希望获取解答/原理/信息/方案对比且本轮未发确认卡时调用，传达信息、追加需求、下指令、确认回执、普通反馈不调用。
