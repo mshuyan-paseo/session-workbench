@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as ReactNative from "react-native";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { Markdown } from "@getpaseo/plugin/client/ui";
+import { Pressable, ScrollView, Text, View } from "react-native";
+import { Markdown, TextInput } from "@getpaseo/plugin/client/ui";
 import { useAgent, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -26,6 +26,10 @@ import {
   receiptKeepsCurrentActive, viewChanged as qaFocusViewChanged,
   type QaFocusFlowState, type QaFocusFlowStep,
 } from "./qa-focus-flow.ts";
+import {
+  nextNativeKeyboardHeight, qaKeyboardEventNames, readWebViewport, resolveKeyboardInset,
+  type QaKeyboardResolution, type QaWebViewportMetrics,
+} from "./qa-keyboard-inset.ts";
 import { clearQaReturnNotice, setQaReturnNotice } from "./qa-return-notice.ts";
 import { subscribeQaKeydown } from "./web.ts";
 
@@ -50,6 +54,137 @@ function newFollowRequestId(): string {
   return `qa-follow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+type QaKeyboardSubscription = { remove?: () => void };
+export interface QaKeyboardInsetRuntime {
+  /** 仅测试注入；默认读取 ReactNative.Platform.OS。 */
+  platform?: string | null;
+  /** 仅测试注入；默认安全读取 (ReactNative as any)?.Keyboard。 */
+  keyboard?: { addListener?: (eventName: string, handler: (event: any) => void) => QaKeyboardSubscription | undefined | void } | null;
+  /** 仅测试注入；默认 globalThis.window（浏览器/移动 Web）。 */
+  windowObject?: any;
+  /** 调用方已由底部安全区扣除的高度（无则 0）。 */
+  safeAreaBottom?: number;
+}
+export interface QaKeyboardInsetResult extends QaKeyboardResolution {
+  /** 与 paddingBottom 同值别名，便于调用处语义化。 */
+  inset: number;
+  onLayout: (event: any) => void;
+}
+const EMPTY_WEB_VIEWPORT: QaWebViewportMetrics = { present: false, innerHeight: 0, height: 0, offsetTop: 0 };
+function sameWebViewport(a: QaWebViewportMetrics, b: QaWebViewportMetrics): boolean {
+  return a.present === b.present && a.innerHeight === b.innerHeight && a.height === b.height && a.offsetTop === b.offsetTop;
+}
+/**
+ * R163 轻量软键盘避让 hook（qa-focus.tsx 专用，可在非 RN 单测中通过 runtime 注入驱动）：
+ *  - iOS 监听 keyboardWillShow/WillHide/WillChangeFrame；Android 监听 keyboardDidShow/DidHide；
+ *    安全读取 Keyboard，缺失时静默降级不崩溃；onLayout 记录无键盘基准高度，容器若已自动收缩则不重复叠加。
+ *  - Web 监听 visualViewport resize/scroll（及 window resize），按 innerHeight-(vv.height+vv.offsetTop) 计算遮挡；
+ *    >40px 生效，根高度已等于 vv.height 时不重复叠加；键盘隐藏/遮挡消失立即归零。
+ */
+export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardInsetResult {
+  const hasRuntimeKey = (key: keyof QaKeyboardInsetRuntime) => runtime !== undefined && runtime !== null && Object.prototype.hasOwnProperty.call(runtime, key);
+  const platformRaw = hasRuntimeKey("platform") ? runtime!.platform : ((ReactNative as any)?.Platform?.OS as string | undefined);
+  const platform = typeof platformRaw === "string" ? platformRaw.toLowerCase() : null;
+  const keyboard = hasRuntimeKey("keyboard") ? runtime!.keyboard : ((ReactNative as any)?.Keyboard as QaKeyboardInsetRuntime["keyboard"]);
+  const globalObject = globalThis as any;
+  const win = hasRuntimeKey("windowObject") ? runtime!.windowObject : (typeof globalObject.window !== "undefined" ? globalObject.window : null);
+  const safeAreaBottom = runtime?.safeAreaBottom ?? 0;
+  const isNative = platform === "ios" || platform === "android";
+
+  const [nativeHeight, setNativeHeight] = useState(0);
+  const nativeHeightRef = useRef(0);
+  const [viewport, setViewport] = useState<QaWebViewportMetrics>(() => readWebViewport(win));
+  const [layoutMetrics, setLayoutMetrics] = useState<{ height: number; baselineHeight: number | null }>({ height: 0, baselineHeight: null });
+
+  useEffect(() => {
+    if (!isNative) {
+      if (nativeHeightRef.current !== 0) {
+        nativeHeightRef.current = 0;
+        setNativeHeight(0);
+      }
+      return undefined;
+    }
+    const keyboardObject = keyboard;
+    const addListener = keyboardObject && typeof keyboardObject.addListener === "function" ? keyboardObject.addListener.bind(keyboardObject) : null;
+    if (!addListener) return undefined;
+    const subs: QaKeyboardSubscription[] = [];
+    for (const eventName of qaKeyboardEventNames(platform)) {
+      try {
+        const sub = addListener(eventName, (event: any) => {
+          const previous = nativeHeightRef.current;
+          const next = nextNativeKeyboardHeight(platform, eventName, event, previous);
+          if (next === previous) return;
+          nativeHeightRef.current = next;
+          setNativeHeight(next);
+        });
+        if (sub && typeof sub === "object") subs.push(sub);
+      } catch { /* 单事件不可用不拖垮其它监听 */ }
+    }
+    return () => {
+      for (const sub of subs) {
+        try { sub.remove?.(); } catch { /* ignore */ }
+      }
+    };
+  }, [isNative, platform, keyboard]);
+
+  useEffect(() => {
+    if (platform !== "web") {
+      setViewport(prev => (prev.present ? EMPTY_WEB_VIEWPORT : prev));
+      return undefined;
+    }
+    const visualViewport = win?.visualViewport;
+    if (!win || !visualViewport || typeof visualViewport.addEventListener !== "function") {
+      setViewport(prev => (prev.present ? EMPTY_WEB_VIEWPORT : prev));
+      return undefined;
+    }
+    const update = () => {
+      const next = readWebViewport(win);
+      setViewport(prev => (sameWebViewport(prev, next) ? prev : next));
+    };
+    const onResize = () => update();
+    const onScroll = () => update();
+    try {
+      visualViewport.addEventListener("resize", onResize);
+      visualViewport.addEventListener("scroll", onScroll);
+      if (typeof win.addEventListener === "function") win.addEventListener("resize", onResize);
+    } catch { /* 读取失败保持 fail-closed 零遮挡 */ }
+    update();
+    return () => {
+      try {
+        visualViewport.removeEventListener?.("resize", onResize);
+        visualViewport.removeEventListener?.("scroll", onScroll);
+        if (typeof win.removeEventListener === "function") win.removeEventListener("resize", onResize);
+      } catch { /* ignore */ }
+    };
+  }, [platform, win]);
+
+  const onLayout = useCallback((event: any) => {
+    const height = Number(event?.nativeEvent?.layout?.height);
+    if (!Number.isFinite(height) || height <= 0) return;
+    setLayoutMetrics(prev => {
+      if (isNative && nativeHeightRef.current <= 0) {
+        if (prev.height === height && prev.baselineHeight === height) return prev;
+        return { height, baselineHeight: height };
+      }
+      if (prev.height === height) return prev;
+      return { ...prev, height };
+    });
+  }, [isNative]);
+
+  const resolution = useMemo(() => resolveKeyboardInset({
+    platform,
+    nativeKeyboardHeight: nativeHeight,
+    containerHeight: layoutMetrics.height,
+    baselineHeight: layoutMetrics.baselineHeight,
+    safeAreaBottom,
+    windowInnerHeight: viewport.innerHeight,
+    viewportHeight: viewport.present ? viewport.height : null,
+    viewportOffsetTop: viewport.offsetTop,
+    viewportPresent: viewport.present,
+  }), [platform, nativeHeight, layoutMetrics.height, layoutMetrics.baselineHeight, safeAreaBottom, viewport]);
+  return { ...resolution, inset: resolution.paddingBottom, onLayout };
+}
+
 function fontOf(theme: PluginTheme) {
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
@@ -72,6 +207,7 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
+  const keyboardInset = useKeyboardInset();
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
   const rpc = useRpc(qaControlRpc);
   const rpcRef = useRef(rpc);
@@ -261,6 +397,94 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
 
   const scrollRef = useRef<any>(null);
   const scrolledTopicRef = useRef<string | null>(null);
+  const focusedInputRef = useRef<"card" | "followup" | null>(null);
+  const pendingCardIdsRef = useRef<string[]>([]);
+  pendingCardIdsRef.current = pendingCards.map(card => card.cardId);
+  const activeCardIdRef = useRef<string | null>(null);
+  activeCardIdRef.current = pendingCards[0]?.cardId ?? null;
+  const cardLayoutsRef = useRef<Record<string, { y: number; height: number }>>({});
+  const scrollViewportHeightRef = useRef(0);
+  const scrollContentHeightRef = useRef(0);
+  const scrollContentGap = compact ? 18 : 24;
+  const scrollContentBottomPadding = 28;
+  const inputScrollHandleRef = useRef<{ kind: "raf" | "timeout"; id: any } | null>(null);
+  const cancelPendingInputScroll = useCallback(() => {
+    const pending = inputScrollHandleRef.current;
+    if (!pending) return;
+    const g = globalThis as any;
+    try {
+      if (pending.kind === "raf" && typeof g.cancelAnimationFrame === "function") g.cancelAnimationFrame(pending.id);
+      else clearTimeout(pending.id);
+    } catch { /* ignore */ }
+    inputScrollHandleRef.current = null;
+  }, []);
+  // R163：延迟一帧让键盘/底栏布局生效后，把当前聚焦输入框所在的底部区域滚入 ScrollView 可视区。
+  const scrollFocusedInputIntoView = useCallback((animated = true) => {
+    cancelPendingInputScroll();
+    const g = globalThis as any;
+    const run = () => {
+      inputScrollHandleRef.current = null;
+      const scroll = scrollRef.current;
+      if (!scroll) return;
+      try {
+        // 同话题多卡时第一张可交互卡并不在内容最底部：按该卡 onLayout 位置滚动到「卡片底部（备注/回答输入框所在）贴视口底部」，
+        // 避免盲目 scrollToEnd 把正在输入的卡片顶出上方；单卡或底部追问输入框仍直接滚到内容底部。
+        const focusedKind = focusedInputRef.current;
+        const cardIds = pendingCardIdsRef.current;
+        const activeCardId = activeCardIdRef.current;
+        const activeIndex = activeCardId ? cardIds.indexOf(activeCardId) : -1;
+        const viewportHeight = scrollViewportHeightRef.current;
+        const contentHeight = scrollContentHeightRef.current;
+        if (focusedKind === "card" && cardIds.length > 1 && activeIndex >= 0 && contentHeight > 0 && viewportHeight > 0 && typeof scroll.scrollTo === "function") {
+          // 以内容总高减去当前卡之后各卡高度/间距与内容底部内边距，反推当前可交互卡底边（不依赖易滞后的 y）。
+          let trailing = 0;
+          let complete = true;
+          for (let i = activeIndex + 1; i < cardIds.length; i += 1) {
+            const height = cardLayoutsRef.current[cardIds[i]!]?.height ?? 0;
+            if (!(height > 0)) { complete = false; break; }
+            trailing += height + scrollContentGap;
+          }
+          if (complete) {
+            const activeBottom = contentHeight - scrollContentBottomPadding - trailing;
+            const targetY = Math.max(0, activeBottom - viewportHeight + 8);
+            scroll.scrollTo({ x: 0, y: targetY, animated });
+            return;
+          }
+        }
+        scroll.scrollToEnd?.({ animated });
+      } catch { /* 旧宿主/结构替身无命令式滚动时保持可输入 */ }
+    };
+    if (typeof g.requestAnimationFrame === "function") {
+      const id = g.requestAnimationFrame(run);
+      inputScrollHandleRef.current = { kind: "raf", id };
+    } else {
+      const id = setTimeout(run, 0);
+      inputScrollHandleRef.current = { kind: "timeout", id };
+    }
+  }, [cancelPendingInputScroll, scrollContentGap]);
+  useEffect(() => () => { cancelPendingInputScroll(); }, [cancelPendingInputScroll]);
+  const handleCardInputFocus = useCallback(() => {
+    focusedInputRef.current = "card";
+    scrollFocusedInputIntoView(true);
+  }, [scrollFocusedInputIntoView]);
+  const handleCardInputBlur = useCallback(() => {
+    if (focusedInputRef.current === "card") focusedInputRef.current = null;
+  }, []);
+  const handleFollowupInputFocus = useCallback(() => {
+    focusedInputRef.current = "followup";
+    scrollFocusedInputIntoView(true);
+  }, [scrollFocusedInputIntoView]);
+  const handleFollowupInputBlur = useCallback(() => {
+    if (focusedInputRef.current === "followup") focusedInputRef.current = null;
+  }, []);
+  const previousKeyboardHeightRef = useRef(0);
+  useEffect(() => {
+    const previous = previousKeyboardHeightRef.current;
+    previousKeyboardHeightRef.current = keyboardInset.keyboardHeight;
+    if (previous <= 0 && keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) {
+      scrollFocusedInputIntoView(true);
+    }
+  }, [keyboardInset.keyboardHeight, scrollFocusedInputIntoView]);
   useEffect(() => {
     const id = flowState.currentId;
     if (scrolledTopicRef.current === null) { scrolledTopicRef.current = id; return; }
@@ -271,12 +495,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
 
   const followTopicKey = currentTopicId;
   useEffect(() => {
+    focusedInputRef.current = null;
+    cancelPendingInputScroll();
     followDraftRef.current = null;
     setFollowText("");
     setError(null);
     setPreview(null);
     setCardUi(INITIAL_CARD_UI);
-  }, [followTopicKey]);
+  }, [followTopicKey, cancelPendingInputScroll]);
 
   const leave = useCallback(() => {
     try { navigation?.openAgent({ agentId: resolvedAgentId, serverId: hostId }); } catch { /* 旧宿主无导航时忽略 */ }
@@ -512,12 +738,35 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   );
 
   return (
-    <View testID="qa-focus-screen" style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative" }}>
+    <View
+      testID="qa-focus-screen"
+      onLayout={keyboardInset.onLayout}
+      style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
+    >
       <ScrollView
         ref={scrollRef}
         testID="qa-focus-scroll"
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
         style={{ flex: 1, minHeight: 0 }}
-        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: 28, gap: compact ? 18 : 24 }}
+        onLayout={(event: any) => {
+          const height = Number(event?.nativeEvent?.layout?.height);
+          if (Number.isFinite(height) && height > 0 && height !== scrollViewportHeightRef.current) {
+            const hadMeasured = scrollViewportHeightRef.current > 0;
+            scrollViewportHeightRef.current = height;
+            // 键盘弹起/收起使 ScrollView 视口高度变化（原生 adjustResize 或外层 paddingBottom 生效）时，
+            // 若输入框仍获焦，按最新视口高度再校正一次，避免首帧拿旧视口高度滚动导致多卡场景偏差。
+            if (hadMeasured && keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
+          }
+        }}
+        onContentSizeChange={(_width: number, height: number) => {
+          const nextHeight = Number(height);
+          if (Number.isFinite(nextHeight) && nextHeight > 0 && nextHeight !== scrollContentHeightRef.current) {
+            scrollContentHeightRef.current = nextHeight;
+            if (keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
+          }
+        }}
+        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: scrollContentBottomPadding, gap: scrollContentGap }}
         scrollEventThrottle={200}
         onScroll={(event: any) => {
           const native = event?.nativeEvent;
@@ -561,7 +810,17 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
           </Pressable>
         ) : null}
         {nextCursor === null && loadState === "ready" && hasPending ? pendingCards.map((card, index) => (
-          <View key={card.cardId} testID={`qa-focus-choices-${card.cardId}`} style={{ width: "100%", gap: 8 }}>
+          <View
+            key={card.cardId}
+            testID={`qa-focus-choices-${card.cardId}`}
+            onLayout={(event: any) => {
+              const layout = event?.nativeEvent?.layout;
+              const y = Number(layout?.y);
+              const height = Number(layout?.height);
+              if (Number.isFinite(y) && Number.isFinite(height) && height > 0) cardLayoutsRef.current[card.cardId] = { y, height };
+            }}
+            style={{ width: "100%", gap: 8 }}
+          >
             <ChoiceCardSurface
               agentId={resolvedAgentId}
               hostId={hostId}
@@ -575,6 +834,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
               submitChoice={index === 0 ? submitChoice : undefined}
               focusControllerRef={index === 0 ? focusControllerRef : undefined}
               onFocusStateChange={index === 0 ? onFocusStateChange : undefined}
+              onInputFocus={index === 0 ? handleCardInputFocus : undefined}
+              onInputBlur={index === 0 ? handleCardInputBlur : undefined}
             />
           </View>
         )) : null}
@@ -632,6 +893,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
                     testID="qa-followup-input"
                     accessibilityLabel="继续追问"
                     multiline
+                    onFocus={handleFollowupInputFocus}
+                    onBlur={handleFollowupInputBlur}
                     value={followText}
                     onChangeText={(value: string) => {
                       const next = String(value ?? "");

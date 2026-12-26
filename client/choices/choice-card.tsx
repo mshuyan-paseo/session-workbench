@@ -123,6 +123,10 @@ export interface ChoiceCardSurfaceProps {
   /** R145 专注页：暴露主/次提交控制器给底部固定工具栏。 */
   focusControllerRef?: MutableRefObject<QaFocusCardController | null>;
   onFocusStateChange?: (state: QaFocusCardState) => void;
+  /** R163：卡片内备注/纯文字回答输入框获焦通知（问答专注页据此延迟一帧滚动到输入框可见）。 */
+  onInputFocus?: () => void;
+  /** R163：卡片内输入框失焦通知（可选，配合 onInputFocus 维护当前聚焦态）。 */
+  onInputBlur?: () => void;
 }
 
 export interface QaFocusCardState {
@@ -148,7 +152,7 @@ export interface QaFocusCardController {
  * - 三模式支持 allowNote/notePlaceholder（text 默认强制输入框；noteRequired 默认 true）；
  * - 未提交草稿存客户端运行时内存 Map（按 hostId:agentId:cardId），提交成功/撤回/过期/归档才清理。
  */
-export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange }: ChoiceCardSurfaceProps) {
+export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange, onInputFocus, onInputBlur }: ChoiceCardSurfaceProps) {
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -771,6 +775,8 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               <TextInput
                 accessibilityLabel="回答内容"
                 multiline
+                onFocus={onInputFocus}
+                onBlur={onInputBlur}
                 value={textValue}
                 onChangeText={value => patchDraft(current => ({ ...current, text: String(value ?? "") }))}
                 editable={interactiveNow && !busy}
@@ -882,6 +888,8 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               <TextInput
                 accessibilityLabel="补充说明"
                 multiline
+                onFocus={onInputFocus}
+                onBlur={onInputBlur}
                 value={noteValue}
                 onChangeText={value => patchDraft(current => ({ ...current, note: String(value ?? "") }))}
                 editable={interactiveNow && !busy}

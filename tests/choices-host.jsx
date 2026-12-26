@@ -101,7 +101,7 @@ export const Pressable = forwardRef(function Pressable({
     >{children}</div>
   );
 });
-export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll }, ref) {
+export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, onContentSizeChange, onScroll, keyboardShouldPersistTaps, keyboardDismissMode }, ref) {
   const outerRef = useRef(null);
   const contentRef = useRef(null);
   const onContentRef = useRef(onContentSizeChange);
@@ -135,12 +135,22 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
       el.scrollTop = y;
       el.dispatchEvent(new Event('scroll'));
     },
+    // R163：真实 RN ScrollView.scrollToEnd 忠实替身（滚到内容底部并触发 onScroll 同步）。
+    scrollToEnd({ animated = true } = {}) {
+      void animated;
+      const el = outerRef.current;
+      if (!el) return;
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.dispatchEvent(new Event('scroll'));
+    },
   }));
   return (
     <div
       ref={outerRef}
       data-scrollview="true"
       data-testid={testID}
+      data-keyboard-should-persist-taps={keyboardShouldPersistTaps}
+      data-keyboard-dismiss-mode={keyboardDismissMode}
       onScroll={(e) => {
         if (typeof onScroll !== 'function') return;
         const el = e.currentTarget;
@@ -154,11 +164,11 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
       }}
       style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 0, flexShrink: 1, overflowY: 'auto', ...rnStyle(style) }}
     >
-      <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
+      <div ref={contentRef} data-scroll-content="true" style={{ boxSizing: 'border-box', position: 'relative', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>{children}</div>
     </div>
   );
 });
-export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID }) => (
+export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, onFocus, onBlur }) => (
   <textarea
     data-testid={testID}
     aria-label={accessibilityLabel}
@@ -169,6 +179,8 @@ export const TextInput = ({ accessibilityLabel, value, onChangeText, placeholder
     style={{ boxSizing: 'border-box', font: 'inherit', resize: multiline ? 'vertical' : 'none', ...rnStyle(style) }}
     {...(value !== undefined ? { value } : {})}
     onChange={event => onChangeText?.(event.target.value)}
+    onFocus={event => onFocus?.(event)}
+    onBlur={event => onBlur?.(event)}
   />
 );
 // R145：真实 RN Image 的浏览器替身（blob:/data: URI，objectFit 对齐 resizeMode）。
@@ -190,6 +202,27 @@ export const layout = { compact: false, platform: 'web' };
 export const ComposerPill = props => <HostComposerPill {...props} theme={theme} />;
 export function defineRpc(c) { return c; }
 
+// R163：移动端 Web 软键盘模拟——忠实 visualViewport 夹具。默认 height=window.innerHeight（未弹键盘，零遮挡）；
+// 测试控制 setSimulatedKeyboardHeight(300) 将可视视口高度收缩 300px 并在真实监听目标上派发 resize。
+const swKeyboardViewportTarget = typeof EventTarget !== 'undefined' ? new EventTarget() : null;
+let swSimulatedKeyboardHeight = 0;
+if (typeof window !== 'undefined' && swKeyboardViewportTarget) {
+  try {
+    const simulatedVisualViewport = {
+      get height() { return Math.max(0, (Number(window.innerHeight) || 0) - swSimulatedKeyboardHeight); },
+      get offsetTop() { return 0; },
+      get width() { return Number(window.innerWidth) || 0; },
+      get scale() { return 1; },
+      get pageTop() { return 0; },
+      get pageLeft() { return 0; },
+      addEventListener(type, listener, options) { swKeyboardViewportTarget.addEventListener(type, listener, options); },
+      removeEventListener(type, listener, options) { swKeyboardViewportTarget.removeEventListener(type, listener, options); },
+      dispatchEvent(event) { return swKeyboardViewportTarget.dispatchEvent(event); },
+    };
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: simulatedVisualViewport });
+  } catch { /* 非浏览器或属性不可覆写保持原生 visualViewport */ }
+}
+
 // ---- 宿主代理快照缓存替身（useAgent 官方投影 + 写入广播）----
 export const controls = window.fixture = {
   revision: 0, listeners: new Set(),
@@ -201,6 +234,11 @@ export const controls = window.fixture = {
   // R145-r2：追问出站 journal/发送观测（clientRequestId 强校验与丢失响应后的幂等重试）
   qaV3FollowSends: [], qaV3Outbound: new Map(), qaV3DropResponses: new Map(),
 };
+controls.setSimulatedKeyboardHeight = height => {
+  swSimulatedKeyboardHeight = Math.max(0, Number(height) || 0);
+  try { swKeyboardViewportTarget?.dispatchEvent(new Event('resize')); } catch { /* ignore */ }
+};
+controls.simulatedKeyboardHeight = () => swSimulatedKeyboardHeight;
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
 // 派单 135-B R1 / 158：浅/深主题切换（同步文档背景色，emit 触发组件重渲染）。
 controls.setTheme = (mode) => {

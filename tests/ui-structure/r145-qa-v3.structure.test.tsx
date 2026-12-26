@@ -217,7 +217,8 @@ test("R145 专注页: 原文纵向完整渲染（user+AI Markdown 全文），�
   // 底部单行工具栏（无待选）：已读 + 追问输入 + ↑
   const readBtn = r.root.findAll((n: any) => n.props?.testID === "qa-mark-read" && typeof n.props.onPress === "function")[0]!;
   expect(readBtn.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toContain("已读");
-  expect(r.root.findAll((n: any) => n.props?.testID === "qa-followup-input").length).toBe(1);
+  // R163：底部追问改用 @getpaseo/plugin/client/ui 宿主集成 TextInput（forwardRef 替身会同时保留包装组件与宿主 "TextInput" 节点），按宿主节点计数仍为唯一 1 个。
+  expect(r.root.findAll((n: any) => n.type === "TextInput" && n.props?.testID === "qa-followup-input").length).toBe(1);
   expect(r.root.findAll((n: any) => n.props?.testID === "qa-followup-send").length).toBe(1);
   // 无待选时不得出现提交选项按钮
   expect(r.root.findAll((n: any) => n.props?.testID === "qa-focus-primary").length).toBe(0);
