@@ -18,6 +18,14 @@ export interface ArchivedRound {
   user: ExtractedUserPart[];
   assistant: ExtractedAssistantPart[];
   hasRealUser: boolean;
+  /** R145-r4：显式权威提交契约（仅 setMetadata 成功后写穿；旧 r1 残片无此标记一律不认可）。 */
+  committed?: boolean;
+  /** 严格绑定当前主题代数；同一 topicId 被新主题重建后代际变化，旧代际轮次自动隔离。 */
+  topicCreatedAt?: number;
+}
+
+export function isCommittedArchiveRound(round: ArchivedRound, topicCreatedAt: number): boolean {
+  return round.committed === true && round.topicCreatedAt === topicCreatedAt;
 }
 
 export interface ArchivedTopic {
@@ -202,26 +210,30 @@ export class QaArchive {
 
   /**
    * 幂等写穿单个已成功提交的归档回合（仅 setMetadata 成功后调用，失败仅告警）。
-   * R145-r3 D1：topic.turnIds 只是 metadata 热尾指针，绝不用来裁剪已成功提交的全量历史。
-   * 仅当新主题首次提交（resetIfNewTopic）或归档轮次明显早于当前 topic.createdAt 的旧历史/失败残留时重置归档；正常后续回合全部追加保留。
+   * R145-r4：废除一切 producedAt/createdAt 时间戳启发式，采用显式提交契约。
+   * 传入 { committed:true, topicCreatedAt } 时：先按严格白名单仅保留 committed===true 且 topicCreatedAt 完全相同的
+   * 当前主题代际轮次（自动隔离旧代际与 r1 无标记幽灵残片，无论其 producedAt 多晚），再写入带显式标记的本轮；
+   * 无该上下文的原始追加（测试/旧工具注入）原样保存传入 round，不伪造标记，get_topic 会按严格白名单过滤。
+   * topic.turnIds 仅作 metadata 热尾指针，绝不用于裁剪已成功提交的全量历史。
    */
-  async appendRound(agentId: string, topicId: string, round: ArchivedRound, updatedAt: number, options: { resetIfNewTopic?: boolean; topicCreatedAt?: number } = {}): Promise<void> {
+  async appendRound(agentId: string, topicId: string, round: ArchivedRound, updatedAt: number, options: { committed?: boolean; topicCreatedAt?: number } = {}): Promise<void> {
     await this.runExclusive(agentId, async () => {
       const existing = await this.loadTopic(agentId, topicId);
-      let topic: ArchivedTopic = existing ?? { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
-      if (existing) {
-        const hasForeignRound = existing.rounds.some(r => r.turnId !== round.turnId && (
-          options.resetIfNewTopic === true
-          || (typeof options.topicCreatedAt === "number" && r.producedAt < options.topicCreatedAt)
-        ));
-        if (hasForeignRound) topic = { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
-      }
-      const idx = topic.rounds.findIndex(r => r.turnId === round.turnId);
-      if (idx >= 0) topic.rounds[idx] = round;
-      else topic.rounds.push(round);
+      const explicitCommit = options.committed === true && typeof options.topicCreatedAt === "number";
+      let baseRounds = existing?.rounds ?? [];
+      if (explicitCommit) baseRounds = baseRounds.filter(r => isCommittedArchiveRound(r, options.topicCreatedAt as number));
+      const topic: ArchivedTopic = {
+        version: 1, agentId, topicId,
+        allTurnIds: [], rounds: baseRounds.map(r => ({ ...r })), updatedAt,
+      };
+      const storedRound: ArchivedRound = explicitCommit
+        ? { ...round, committed: true, topicCreatedAt: options.topicCreatedAt as number }
+        : { ...round };
+      const idx = topic.rounds.findIndex(r => r.turnId === storedRound.turnId);
+      if (idx >= 0) topic.rounds[idx] = storedRound;
+      else topic.rounds.push(storedRound);
       // allTurnIds 始终完整描述当前归档全部已提交轮次（按 rounds 顺序），不包含热尾裁剪语义。
       topic.allTurnIds = topic.rounds.map(r => r.turnId);
-      topic.updatedAt = updatedAt;
       await this.writeJsonAtomic(this.topicFile(agentId, topic.topicId), topic);
     });
   }

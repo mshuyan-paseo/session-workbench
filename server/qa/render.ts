@@ -53,6 +53,26 @@ function cleanDest(raw: string): string {
 interface CodeRange { start: number; end: number }
 
 /**
+ * R145-r4：行扫描统一兼容 \r\n / \n / \r，返回不含行终止符的 [start,end) 与下一行起点。
+ * 不改变原文索引，确保代码区间内外替换偏移精确。
+ */
+function lineBoundsAt(text: string, start: number): { end: number; next: number } {
+  let end = start;
+  while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end += 1;
+  let next = end;
+  if (next < text.length && text[next] === "\r" && text[next + 1] === "\n") next += 2;
+  else if (next < text.length) next += 1;
+  return { end, next };
+}
+
+/** R145-r4 公共纯函数：向前数连续反斜杠，奇数才转义，偶数不转义（\? / \\! / \\\\! 均正确）。 */
+export function isEscapedAt(text: string, index: number): boolean {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+
+/**
  * R145-r3 D11：识别围栏代码块与行内反引号区间；这些区间内的 Markdown/HTML 原文必须逐字保留，
  * 不参与任何图片/富 HTML 净化替换。
  */
@@ -60,21 +80,20 @@ function findCodeRanges(text: string): CodeRange[] {
   const ranges: CodeRange[] = [];
   let pos = 0;
   while (pos < text.length) {
-    const nl = text.indexOf("\n", pos);
-    const lineEnd = nl < 0 ? text.length : nl;
+    const bounds = lineBoundsAt(text, pos);
+    const lineEnd = bounds.end;
+    const nextPos = bounds.next;
     const line = text.slice(pos, lineEnd);
     const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
     if (fence) {
       const marker = fence[1]!;
       const closeRe = new RegExp(`^[ \\t]{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}[ \\t]*$`);
-      let scan = lineEnd + 1;
+      let scan = nextPos;
       let end = text.length;
-      while (scan <= text.length) {
-        const le = text.indexOf("\n", scan);
-        const lend = le < 0 ? text.length : le;
-        if (closeRe.test(text.slice(scan, lend))) { end = le < 0 ? lend : lend + 1; break; }
-        if (le < 0) { end = text.length; break; }
-        scan = le + 1;
+      while (scan < text.length) {
+        const scanBounds = lineBoundsAt(text, scan);
+        if (closeRe.test(text.slice(scan, scanBounds.end))) { end = scanBounds.next; break; }
+        scan = scanBounds.next;
       }
       ranges.push({ start: pos, end });
       pos = end;
@@ -98,7 +117,7 @@ function findCodeRanges(text: string): CodeRange[] {
       if (closeAt > 0) { ranges.push({ start: j, end: closeAt }); j = closeAt; }
       else j += openLen;
     }
-    pos = lineEnd + 1;
+    pos = nextPos;
   }
   return ranges;
 }
@@ -162,13 +181,30 @@ function scanMarkdownImages(text: string, codeRanges: readonly CodeRange[]): Tex
   while (i < text.length - 1) {
     if (isProtectedIndex(codeRanges, i)) { i += 1; continue; }
     if (text[i] !== "!" || text[i + 1] !== "[") { i += 1; continue; }
-    if (i > 0 && text[i - 1] === "\\") { i += 2; continue; }
+    if (isEscapedAt(text, i)) { i += 1; continue; }
     let j = i + 2;
     let depth = 1;
     let labelEnd = -1;
     while (j < text.length) {
       const ch = text[j]!;
       if (ch === "\\") { j += 2; continue; }
+      if (ch === "`") {
+        // R145-r4：alt 文本内的 CommonMark 行内 code span：匹配等长反引号闭合序列，其内 [ ] 不计深度。
+        let runLen = 0;
+        while (j + runLen < text.length && text[j + runLen] === "`") runLen += 1;
+        let k = j + runLen;
+        let closeAt = -1;
+        while (k < text.length) {
+          if (text[k] !== "`") { k += 1; continue; }
+          let closeRun = 0;
+          while (k + closeRun < text.length && text[k + closeRun] === "`") closeRun += 1;
+          if (closeRun === runLen) { closeAt = k + closeRun; break; }
+          k += closeRun;
+        }
+        if (closeAt > 0) { j = closeAt; continue; }
+        j += runLen;
+        continue;
+      }
       if (ch === "[") depth += 1;
       else if (ch === "]") { depth -= 1; if (depth === 0) { labelEnd = j; break; } }
       j += 1;

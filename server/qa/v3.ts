@@ -23,7 +23,7 @@ import { resolvePaseoHome } from "../paseo-home.ts";
 import { isUncertainHostSendError } from "../host-delivery.ts";
 import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
 import { guardQaControlTarget } from "./guards.ts";
-import { QaArchive, sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
+import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
@@ -748,10 +748,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       return { status: "ignored", turnId };
     }
 
-    // rounds 原文用于归档（仅真实 user/assistant；内部噪音 user 已被过滤）
-    const archivedRound: ArchivedRound = {
-      turnId, producedAt: now(), user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser,
-    };
+    // rounds 原文用于归档（仅真实 user/assistant；内部噪音 user 已被过滤）；权威提交时间在事务内取得。
+    const archivedContent = { turnId, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser };
 
     const committed = await tx.run(agentId, async t => {
       const fresh = await refreshAgent(agentId);
@@ -895,15 +893,16 @@ export function createQaV3Handlers(options: QaV3Options) {
         patch[QA_STAGED_METADATA_KEY] = nextStaged;
       }
       await t.write(patch);
-      return { already: false as const, qa: nextQa, choicesChanged: choicesChanged || resolvedOld.length > 0, promoted: promotedCards.length };
+      return { already: false as const, qa: nextQa, choicesChanged: choicesChanged || resolvedOld.length > 0, promoted: promotedCards.length, commitAt: at };
     });
 
     if (committed.already) {
       const alreadyTopic = Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId) || t.lastAssistantTurnId === turnId);
       if (alreadyTopic) {
         try {
-          await archive.appendRound(agentId, alreadyTopic.topicId, archivedRound, committed.qa.updatedAt, {
-            resetIfNewTopic: alreadyTopic.turnCount === 1, topicCreatedAt: alreadyTopic.createdAt,
+          const alreadyRound: ArchivedRound = { ...archivedContent, producedAt: committed.qa.updatedAt };
+          await archive.appendRound(agentId, alreadyTopic.topicId, alreadyRound, committed.qa.updatedAt, {
+            committed: true, topicCreatedAt: alreadyTopic.createdAt,
           });
         } catch (error) { warn("问答原文幂等补写归档失败（将回源 timeline）", error); }
       }
@@ -912,13 +911,15 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
     const committedTopic = Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId));
     const committedTopicId = committedTopic?.topicId ?? "qa-1";
-    // R145-r3 D1：setMetadata 成功是唯一权威真相；随后追加全量归档，绝不按 metadata 热尾 topic.turnIds 裁剪历史。
-    try {
-      await archive.appendRound(agentId, committedTopicId, archivedRound, committed.qa.updatedAt, {
-        resetIfNewTopic: committedTopic?.turnCount === 1,
-        ...(committedTopic ? { topicCreatedAt: committedTopic.createdAt } : {}),
-      });
-    } catch (error) { warn("问答原文归档写入失败（将回源 timeline）", error); }
+    // R145-r4：setMetadata 成功是唯一权威真相；事务内权威时间 producedAt + 显式 committed/topicCreatedAt 标记写穿全量归档。
+    if (committedTopic) {
+      try {
+        const committedRound: ArchivedRound = { ...archivedContent, producedAt: committed.commitAt };
+        await archive.appendRound(agentId, committedTopic.topicId, committedRound, committed.qa.updatedAt, {
+          committed: true, topicCreatedAt: committedTopic.createdAt,
+        });
+      } catch (error) { warn("问答原文归档写入失败（将回源 timeline）", error); }
+    }
     try { await archive.markCommitted(agentId, turnId, committedTopicId); } catch { /* non fatal */ }
     await clearPendingTurnJournal(agentId, turnId);
     scheduleExpiry(agentId, committed.qa);
@@ -1309,7 +1310,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     const tailTurnIds = [...topic.turnIds];
     let archivedTopic: ArchivedTopic | null = null;
     try { archivedTopic = await archive.loadTopic(agentId, topic.topicId); } catch { archivedTopic = null; }
-    const archivedRounds = archivedTopic?.rounds ?? [];
+    const archivedRawRounds = archivedTopic?.rounds ?? [];
+    // R145-r4：严格白名单——仅认可显式 committed===true 且绑定当前主题代数 topicCreatedAt===topic.createdAt 的归档轮次；
+    // 旧 r1 无标记幽灵残片（无论 producedAt 多晚）与同号旧主题代际遗留 100% 隔离，绝不使用时间戳比较。
+    const archivedRounds = archivedRawRounds.filter(r => isCommittedArchiveRound(r, topic.createdAt));
     const initialAllowedCount = archivedRounds.length;
     const effectiveRounds: ArchivedRound[] = archivedRounds.map(r => ({ ...r }));
     const seen = new Set(effectiveRounds.map(r => r.turnId));
@@ -1326,8 +1330,12 @@ export function createQaV3Handlers(options: QaV3Options) {
       seen.add(turnId);
       backfilled += 1;
       if (writeThrough) {
-        try { await archive.appendRound(agentId, topic.topicId, round, topic.updatedAt, { topicCreatedAt: topic.createdAt }); } catch (error) { warn("问答原文回源归档失败（非致命）", error); }
+        try { await archive.appendRound(agentId, topic.topicId, round, topic.updatedAt, { committed: true, topicCreatedAt: topic.createdAt }); } catch (error) { warn("问答原文回源归档失败（非致命）", error); }
       }
+    }
+    if (writeThrough && archivedTopic && archivedRawRounds.some(r => !isCommittedArchiveRound(r, topic.createdAt)) && effectiveRounds.length > 0) {
+      // 读时顺带净化存储中的旧代际/无标记残片（保留全部当前代际已提交轮次）。
+      try { await archive.appendRound(agentId, topic.topicId, { ...effectiveRounds[0]! }, topic.updatedAt, { committed: true, topicCreatedAt: topic.createdAt }); } catch (error) { warn("问答归档旧代际残片隔离失败（非致命）", error); }
     }
     if (effectiveRounds.length === 0) return { effectiveTopic: null, allowedCount: tailTurnIds.length, initialAllowedCount, backfilled, unavailable };
     const orderedTurnIds = [...new Set(effectiveRounds.map(r => r.turnId))];
@@ -1386,10 +1394,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!topic) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
     let archivedTopic: ArchivedTopic | null = null;
     try { archivedTopic = await archive.loadTopic(agentId, topicId); } catch { /* ignore */ }
-    // R145-r3 D1：刷新归档全部历史轮次（已归档 + 元数据最近热尾），绝不裁剪旧历史。
+    // R145-r4：刷新仅处理当前主题代际已提交归档轮次 + 元数据热尾；旧代际/无标记残片被严格白名单隔离。
+    const validArchivedRounds = (archivedTopic?.rounds ?? []).filter(r => isCommittedArchiveRound(r, topic.createdAt));
     const ids = new Set<string>([
-      ...(archivedTopic?.allTurnIds ?? []),
-      ...(archivedTopic?.rounds.map(r => r.turnId) ?? []),
+      ...validArchivedRounds.map(r => r.turnId),
       ...topic.turnIds,
     ]);
     let refreshed = 0;
@@ -1399,7 +1407,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (read.status !== "found") { missing += 1; continue; }
       const turn = extractTurnContext(read.entries, turnId);
       try {
-        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt, { topicCreatedAt: topic.createdAt });
+        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt, { committed: true, topicCreatedAt: topic.createdAt });
         refreshed += 1;
       } catch { missing += 1; }
     }
