@@ -519,11 +519,10 @@ test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revisio
     assert.equal(qa.review.alertRevision, 11);
     assert.equal(t.revision, 11);
     assert.equal(qa.revision, 11);
-    // R145-r2 D1：归档只保留当前 topic.turnIds（热尾 8 轮），超窗陈旧轮次写穿时清理；get_topic 严格按 turnIds 过滤。
+    // 原文归档全量 11 轮可读
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
     assert.equal(got.ok, true);
-    assert.equal(got.rounds.length, 8, "归档与 get_topic 只保留当前 topic.turnIds 热尾 8 轮，清理陈旧残片");
-    assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-4", "t-5", "t-6", "t-7", "t-8", "t-9", "t-10", "t-11"]);
+    assert.equal(got.rounds.length, 11, "归档保留全量 rounds");
     assert.equal(got.contextComplete, true);
   } finally { await h.dispose(); }
 });

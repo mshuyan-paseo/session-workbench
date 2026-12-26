@@ -201,39 +201,28 @@ export class QaArchive {
   }
 
   /**
-   * 幂等写穿单个归档回合（成功后按时间线写穿，失败仅告警）。
-   * R145-r2 D1：allowedTurnIds 提供时严格裁剪为当前 topic.turnIds 的子集，清理陈旧/失败回合残片。
+   * 幂等写穿单个已成功提交的归档回合（仅 setMetadata 成功后调用，失败仅告警）。
+   * R145-r3 D1：topic.turnIds 只是 metadata 热尾指针，绝不用来裁剪已成功提交的全量历史。
+   * 仅当新主题首次提交（resetIfNewTopic）或归档轮次明显早于当前 topic.createdAt 的旧历史/失败残留时重置归档；正常后续回合全部追加保留。
    */
-  async appendRound(agentId: string, topicId: string, round: ArchivedRound, updatedAt: number, allowedTurnIds?: readonly string[]): Promise<void> {
+  async appendRound(agentId: string, topicId: string, round: ArchivedRound, updatedAt: number, options: { resetIfNewTopic?: boolean; topicCreatedAt?: number } = {}): Promise<void> {
     await this.runExclusive(agentId, async () => {
       const existing = await this.loadTopic(agentId, topicId);
-      const topic: ArchivedTopic = existing ?? { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
-      if (allowedTurnIds !== undefined) {
-        const allowed = new Set(allowedTurnIds);
-        topic.rounds = topic.rounds.filter(r => allowed.has(r.turnId));
-        topic.allTurnIds = topic.allTurnIds.filter(id => allowed.has(id));
+      let topic: ArchivedTopic = existing ?? { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
+      if (existing) {
+        const hasForeignRound = existing.rounds.some(r => r.turnId !== round.turnId && (
+          options.resetIfNewTopic === true
+          || (typeof options.topicCreatedAt === "number" && r.producedAt < options.topicCreatedAt)
+        ));
+        if (hasForeignRound) topic = { version: 1, agentId, topicId, allTurnIds: [], rounds: [], updatedAt };
       }
       const idx = topic.rounds.findIndex(r => r.turnId === round.turnId);
       if (idx >= 0) topic.rounds[idx] = round;
       else topic.rounds.push(round);
-      if (!topic.allTurnIds.includes(round.turnId)) topic.allTurnIds.push(round.turnId);
-      // allTurnIds 只描述实际存在的归档轮次（按 rounds 顺序），防止陈旧残片影响排序。
+      // allTurnIds 始终完整描述当前归档全部已提交轮次（按 rounds 顺序），不包含热尾裁剪语义。
       topic.allTurnIds = topic.rounds.map(r => r.turnId);
       topic.updatedAt = updatedAt;
       await this.writeJsonAtomic(this.topicFile(agentId, topic.topicId), topic);
-    });
-  }
-
-  /** R145-r2 D1：只保留当前 topic.turnIds 允许的归档轮次，清理陈旧/失败回合残片。 */
-  async pruneRounds(agentId: string, topicId: string, allowedTurnIds: readonly string[], updatedAt: number): Promise<void> {
-    await this.runExclusive(agentId, async () => {
-      const existing = await this.loadTopic(agentId, topicId);
-      if (!existing) return;
-      const allowed = new Set(allowedTurnIds);
-      const rounds = existing.rounds.filter(r => allowed.has(r.turnId));
-      const allTurnIds = rounds.map(r => r.turnId);
-      if (rounds.length === existing.rounds.length && allTurnIds.length === existing.allTurnIds.length && allTurnIds.every((id, i) => id === existing.allTurnIds[i])) return;
-      await this.writeJsonAtomic(this.topicFile(agentId, topicId), { ...existing, rounds, allTurnIds, updatedAt });
     });
   }
 

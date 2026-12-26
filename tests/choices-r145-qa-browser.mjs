@@ -569,6 +569,37 @@ for (const view of VIEWPORTS) {
       assert.equal(after.sends.length, 1, '幂等重试不得产生第二次真实发送');
       assert.equal(after.sends[0].messageId, `session-workbench:qa:follow:qa-2:${first.calls[0].clientRequestId}`);
       assert.deepEqual(after.open.at(-1), { agentId: 'a1', serverId: 's1' });
+
+      // R145-r3 D5 修复引入双保险：响应丢失后把草稿编辑为非空新正文 B，必须生成全新 clientRequestId，真实送达 B 且 messageId 与 A 不同。
+      await seed(page, view, mainScenario());
+      await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-pills"] button'));
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-long"]').waitFor({ state: 'visible' });
+      const editInput = page.locator('[data-testid="qa-followup-input"]');
+      await editInput.fill('追问正文 A：原始问题');
+      await page.evaluate(() => window.fixture.dropNextQaV3Response('follow_up'));
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.locator('[data-testid="qa-focus-error"]').waitFor({ state: 'visible' });
+      const lostA = await page.evaluate(() => ({ sends: window.fixture.qaV3FollowSends.slice(), calls: window.fixture.qaV3Calls.map(c => c.input).filter(c => c.action === 'follow_up') }));
+      assert.equal(lostA.sends.length, 1, 'A 在响应丢失前已真实送达一次');
+      assert.equal(lostA.sends[0].text, '追问正文 A：原始问题');
+      const idA = lostA.calls[0].clientRequestId;
+      const msgA = lostA.sends[0].messageId;
+      // 用户把失败草稿编辑为非空新正文 B
+      await editInput.fill('追问正文 B：编辑后的非空新追问');
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
+      const sentB = await page.evaluate(() => ({ sends: window.fixture.qaV3FollowSends.slice(), calls: window.fixture.qaV3Calls.map(c => c.input).filter(c => c.action === 'follow_up'), open: window.fixture.openAgentCalls }));
+      assert.equal(sentB.calls.length, 2, '编辑 B 后再次发起 RPC');
+      assert.notEqual(sentB.calls[1].clientRequestId, idA, '草稿正文变化必须立即换新 clientRequestId');
+      assert.equal(sentB.sends.length, 2, 'A 与 B 各自真实送达一次');
+      assert.equal(sentB.sends[1].text, '追问正文 B：编辑后的非空新追问', 'B 原文不得被静默吞掉');
+      assert.equal(sentB.sends[1].clientRequestId, sentB.calls[1].clientRequestId);
+      assert.notEqual(sentB.sends[1].messageId, msgA, 'B 的确定性 messageId 必须与 A 不同');
+      assert.equal(sentB.sends[1].messageId, `session-workbench:qa:follow:qa-2:${sentB.calls[1].clientRequestId}`);
+      assert.deepEqual(sentB.open.at(-1), { agentId: 'a1', serverId: 's1' });
       await context.close();
     } catch (error) {
       await context.close();

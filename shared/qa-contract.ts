@@ -374,9 +374,13 @@ export function normalizeQaRawJson(raw: unknown, maxBytes: number = QA_LIMITS.ma
   let cloned: PlainOk | PlainFail;
   try { cloned = cloneStrictPlainData(raw, new Set<object>(), 0); } catch { return { ok: false }; }
   if (!cloned.ok) return { ok: false };
-  let bytes = Number.POSITIVE_INFINITY;
-  try { bytes = qaDocBytes(cloned.value); } catch { return { ok: false }; }
-  if (!Number.isFinite(bytes) || bytes > maxBytes) return { ok: false };
+  // R145-r3 D3/S1：只沿已克隆的自有可枚举数据描述符按 RFC 8259 精确累加 UTF-8 字节，
+  // 绝不触碰 Object/Array/String/Number/Boolean.prototype.toJSON，也不调用原生 JSON.stringify。
+  try {
+    if (!Number.isFinite(maxBytes) || maxBytes < 0) return { ok: false };
+    const measured = measureQaJsonUtf8Bytes(cloned.value, maxBytes);
+    if (measured > maxBytes) return { ok: false };
+  } catch { return { ok: false }; }
   return { ok: true, value: cloned.value };
 }
 
@@ -403,7 +407,8 @@ export function parseQaDocStrict(raw: unknown, expectedAgentId?: string): QaDoc 
   if (!normalized.ok) return null;
   if (!rawObjectTopicKeysAreValid(normalized.value)) return null;
   let parsed: ReturnType<typeof qaDocSchema.safeParse>;
-  try { parsed = qaDocSchema.safeParse(normalized.value); } catch { return null; }
+  // jitless：Zod v4 的 JIT fastpass 生成器内部会调用原生 JSON.stringify（util.esc），读入口完全禁用该路径。
+  try { parsed = qaDocSchema.safeParse(normalized.value, { jitless: true }); } catch { return null; }
   if (!parsed.success) return null;
   if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
   return parsed.data;
@@ -414,7 +419,7 @@ export function parseQaStagedDocStrict(raw: unknown, expectedAgentId?: string): 
   const normalized = normalizeQaRawJson(raw, QA_LIMITS.maxStagingBytes);
   if (!normalized.ok) return null;
   let parsed: ReturnType<typeof qaStagedDocSchema.safeParse>;
-  try { parsed = qaStagedDocSchema.safeParse(normalized.value); } catch { return null; }
+  try { parsed = qaStagedDocSchema.safeParse(normalized.value, { jitless: true }); } catch { return null; }
   if (!parsed.success) return null;
   if (expectedAgentId !== undefined && (expectedAgentId.length === 0 || parsed.data.agentId !== expectedAgentId)) return null;
   return parsed.data;
@@ -434,7 +439,7 @@ export function projectQaReview(raw: unknown, expectedAgentId: string, now: numb
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   // envelope + review 严格校验（完整 topics 由 R145 writer 保证；此处不因 topics 体量影响消费者）
-  const envelope = qaReviewEnvelopeSchema.safeParse(record);
+  const envelope = qaReviewEnvelopeSchema.safeParse(record, { jitless: true });
   if (!envelope.success) return null;
   if (!reviewTopicsEnvelopeIsWellFormed(record.topics)) return null;
   const doc = envelope.data as unknown as QaDoc;
@@ -494,18 +499,97 @@ const qaReviewEnvelopeSchema = z.object({
   topics: z.unknown(),
 }).strict();
 
+/**
+ * R145-r3 D3/S1：RFC 8259 严格 JSON UTF-8 字节累加器（无原生 JSON.stringify、无原型方法取用、超限立即早停）。
+ * 仅接受纯 JSON 数据（null/boolean/finite number/string/数组/普通对象）；任何访问器/函数/Symbol/非有限数/循环保守返回 Infinity。
+ * 字符串转义与 ECMAScript JSON.stringify 一致：`\" \\ \b \f \n \r \t` 两字节、其余 U+0000..001F 为 `\u00xx` 六字节、
+ * 孤立代理项转义为 `\udxxx` 六字节、合法 UTF-8 按 1/2/3/4 字节累加；数组/对象分隔符各一字节，空容器两字节。
+ */
+function measureQaJsonUtf8Bytes(root: unknown, limit: number): number {
+  const INF = Number.POSITIVE_INFINITY;
+  let total = 0;
+  const add = (n: number): boolean => { total += n; return total <= limit; };
+  const addChar = (n: number): boolean => { total += n; return total <= limit; };
+  const encodeString = (s: string): boolean => {
+    if (!add(2)) return false; // opening + closing quotes accounted together
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      let n: number;
+      if (code === 0x22 || code === 0x5c) n = 2;
+      else if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) n = 2;
+      else if (code < 0x20) n = 6; // \u00xx
+      else if (code < 0x80) n = 1;
+      else if (code < 0x800) n = 2;
+      else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) { n = 4; i += 1; }
+        else n = 6; // lone high surrogate -> \udxxx
+      } else if (code >= 0xdc00 && code <= 0xdfff) n = 6; // lone low surrogate -> \udxxx
+      else n = 3;
+      if (!addChar(n)) return false;
+    }
+    return true;
+  };
+  const stack = new Set<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 128) return false;
+    if (value === null) { return add(4); }
+    const type = typeof value;
+    if (type === "string") return encodeString(value as string);
+    if (type === "boolean") return add(value ? 4 : 5);
+    if (type === "number") {
+      if (!Number.isFinite(value as number)) return false;
+      const rendered = String(value);
+      for (let i = 0; i < rendered.length; i += 1) if (!addChar(1)) return false;
+      return true;
+    }
+    if (type !== "object") return false;
+    const obj = value as object;
+    if (stack.has(obj)) return false;
+    stack.add(obj);
+    try {
+      let keys: PropertyKey[];
+      try { keys = Reflect.ownKeys(obj); } catch { return false; }
+      if (Array.isArray(obj)) {
+        const lengthDesc = Object.getOwnPropertyDescriptor(obj, "length");
+        if (!lengthDesc || typeof lengthDesc.value !== "number" || !Number.isInteger(lengthDesc.value) || lengthDesc.value < 0) return false;
+        const length = lengthDesc.value;
+        if (!add(1)) return false; // '['
+        for (let i = 0; i < length; i += 1) {
+          if (i > 0 && !addChar(1)) return false; // ','
+          let desc: PropertyDescriptor | undefined;
+          try { desc = Object.getOwnPropertyDescriptor(obj, String(i)); } catch { return false; }
+          if (!desc) return false; // holes are not pure JSON data (cloned arrays never have holes)
+          if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) return false;
+          if (!walk(desc.value, depth + 1)) return false;
+        }
+        return add(1); // ']'
+      }
+      if (!add(1)) return false; // '{'
+      let first = true;
+      for (const key of keys) {
+        if (typeof key !== "string") continue; // JSON ignores own Symbol keys
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || desc.get !== undefined || desc.set !== undefined || !("value" in desc)) return false;
+        if (!desc.enumerable) continue;
+        const child = desc.value;
+        if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;
+        if (!first && !addChar(1)) return false; // ','
+        first = false;
+        if (!encodeString(key)) return false;
+        if (!addChar(1)) return false; // ':'
+        if (!walk(child, depth + 1)) return false;
+      }
+      return add(1); // '}'
+    } finally {
+      stack.delete(obj);
+    }
+  };
+  return walk(root, 0) ? total : INF;
+}
+
 export function qaDocBytes(doc: unknown): number {
-  const json = JSON.stringify(doc);
-  if (typeof json !== "string") return Number.POSITIVE_INFINITY;
-  const g = globalThis as { Buffer?: { byteLength(s: string, enc: string): number }; TextEncoder?: new () => { encode(s: string): { length: number } } };
-  if (g.Buffer) return g.Buffer.byteLength(json, "utf8");
-  if (g.TextEncoder) return new g.TextEncoder().encode(json).length;
-  let bytes = 0;
-  for (const ch of json) {
-    const cp = ch.codePointAt(0)!;
-    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-  }
-  return bytes;
+  try { return measureQaJsonUtf8Bytes(doc, Number.MAX_SAFE_INTEGER); } catch { return Number.POSITIVE_INFINITY; }
 }
 
 export function assertQaDocSize(doc: unknown): void {
@@ -585,7 +669,7 @@ export type QaControlInput = z.output<typeof qaControlInputSchema>;
 
 export const qaErrorCodeSchema = z.enum([
   "INVALID_INPUT", "INVALID_ARGUMENT", "NOT_FOUND", "ARCHIVED", "STALE_REVISION", "PENDING_CHOICE",
-  "CAPACITY", "SEND_FAILED", "SEND_UNKNOWN", "UNAVAILABLE", "CONTEXT_UNAVAILABLE", "LEGACY", "INTERNAL", "CORRUPT",
+  "CAPACITY", "SEND_FAILED", "SEND_UNKNOWN", "IDEMPOTENCY_CONFLICT", "UNAVAILABLE", "CONTEXT_UNAVAILABLE", "LEGACY", "INTERNAL", "CORRUPT",
 ]);
 export type QaErrorCode = z.output<typeof qaErrorCodeSchema>;
 

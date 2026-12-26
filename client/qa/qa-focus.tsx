@@ -226,8 +226,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
   }, [nextCursor, resolvedAgentId, topicId]);
 
   const [followText, setFollowText] = useState("");
-  // R145-r2 D5：每次追问草稿持有稳定 clientRequestId；仅发送成功、清空草稿或切换主题后重置。
-  const followDraftRef = useRef<{ topicId: string; id: string } | null>(null);
+  // R145-r3 D5：clientRequestId 绑定发送前正文；同正文重试复用，任何非空正文编辑立即换新 ID，成功/清空/切题重置。
+  const followDraftRef = useRef<{ topicId: string; text: string; id: string } | null>(null);
   const [busy, setBusy] = useState<"read" | "follow" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
@@ -301,8 +301,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     const raw = followText;
     if (raw.trim().length === 0) return;
     const draftKey = topic.topicId;
-    if (!followDraftRef.current || followDraftRef.current.topicId !== draftKey) {
-      followDraftRef.current = { topicId: draftKey, id: newFollowRequestId() };
+    if (!followDraftRef.current || followDraftRef.current.topicId !== draftKey || followDraftRef.current.text !== raw) {
+      followDraftRef.current = { topicId: draftKey, text: raw, id: newFollowRequestId() };
     }
     const clientRequestId = followDraftRef.current.id;
     setBusy("follow"); setError(null);
@@ -564,7 +564,14 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
                     onChangeText={(value: string) => {
                       const next = String(value ?? "");
                       setFollowText(next);
-                      if (next.length === 0) followDraftRef.current = null;
+                      if (next.length === 0) {
+                        followDraftRef.current = null;
+                        return;
+                      }
+                      const bound = followDraftRef.current;
+                      if (bound && bound.topicId === followTopicKey && bound.text !== next) {
+                        followDraftRef.current = { topicId: followTopicKey, text: next, id: newFollowRequestId() };
+                      }
                     }}
                     editable={busy !== "follow"}
                     placeholder="继续追问…"

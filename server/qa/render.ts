@@ -41,7 +41,7 @@ interface TextEvent {
   alt: string;
   dest: string;
   eligible: boolean;
-  kind: "markdown" | "html_img";
+  kind: "markdown" | "html";
 }
 
 function cleanDest(raw: string): string {
@@ -50,8 +50,69 @@ function cleanDest(raw: string): string {
   return d;
 }
 
+interface CodeRange { start: number; end: number }
+
+/**
+ * R145-r3 D11：识别围栏代码块与行内反引号区间；这些区间内的 Markdown/HTML 原文必须逐字保留，
+ * 不参与任何图片/富 HTML 净化替换。
+ */
+function findCodeRanges(text: string): CodeRange[] {
+  const ranges: CodeRange[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? text.length : nl;
+    const line = text.slice(pos, lineEnd);
+    const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const marker = fence[1]!;
+      const closeRe = new RegExp(`^[ \\t]{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}[ \\t]*$`);
+      let scan = lineEnd + 1;
+      let end = text.length;
+      while (scan <= text.length) {
+        const le = text.indexOf("\n", scan);
+        const lend = le < 0 ? text.length : le;
+        if (closeRe.test(text.slice(scan, lend))) { end = le < 0 ? lend : lend + 1; break; }
+        if (le < 0) { end = text.length; break; }
+        scan = le + 1;
+      }
+      ranges.push({ start: pos, end });
+      pos = end;
+      continue;
+    }
+    // 行内反引号：按相同长度 run 配对保护（支持 ``含 ` 的代码``），未闭合 run 按普通文字处理。
+    let j = pos;
+    while (j < lineEnd) {
+      if (text[j] !== "`") { j += 1; continue; }
+      let openLen = 0;
+      while (j + openLen < lineEnd && text[j + openLen] === "`") openLen += 1;
+      let k = j + openLen;
+      let closeAt = -1;
+      while (k < lineEnd) {
+        if (text[k] !== "`") { k += 1; continue; }
+        let run = 0;
+        while (k + run < lineEnd && text[k + run] === "`") run += 1;
+        if (run === openLen) { closeAt = k + run; break; }
+        k += run;
+      }
+      if (closeAt > 0) { ranges.push({ start: j, end: closeAt }); j = closeAt; }
+      else j += openLen;
+    }
+    pos = lineEnd + 1;
+  }
+  return ranges;
+}
+
+function isProtectedIndex(ranges: readonly CodeRange[], index: number): boolean {
+  return ranges.some(r => index >= r.start && index < r.end);
+}
+
+function overlapsProtected(ranges: readonly CodeRange[], start: number, end: number): boolean {
+  return ranges.some(r => start < r.end && end > r.start);
+}
+
 /** 把引用式图片 `![alt][id]` 归一为内联形态（定义行不再展示），保持其余文字原样。 */
-function expandReferenceImages(text: string): string {
+function expandReferenceImagesProse(text: string): string {
   const defs = new Map<string, string>();
   const lines = text.split("\n");
   const kept: string[] = [];
@@ -76,18 +137,193 @@ function expandReferenceImages(text: string): string {
   return out;
 }
 
-function findImageEvents(text: string): TextEvent[] {
-  const events: TextEvent[] = [];
-  const inlineImageRe = /!\[([^\]]*)\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+["'][^"']*["'])?\s*\)/g;
-  for (const m of text.matchAll(inlineImageRe)) {
-    const dest = cleanDest(m[2]!);
-    const decoded = decodeLocalImageDestination(dest);
-    const eligible = decoded.ok && isRasterPath(decoded.path);
-    events.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, alt: m[1] ?? "", dest, eligible, kind: "markdown" });
+function expandReferenceImages(text: string): string {
+  const ranges = findCodeRanges(text);
+  if (ranges.length === 0) return expandReferenceImagesProse(text);
+  // 仅对代码区间之外的普通 Markdown 段落归一引用式图片，代码块/行内代码逐字保留。
+  let out = "";
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start > cursor) out += expandReferenceImagesProse(text.slice(cursor, r.start));
+    out += text.slice(r.start, r.end);
+    cursor = r.end;
   }
+  if (cursor < text.length) out += expandReferenceImagesProse(text.slice(cursor));
+  return out;
+}
+
+/**
+ * R145-r3 D11：方括号深度平衡扫描 Markdown 内联图片（支持任意嵌套 `[...]` alt、折行空白与尖括号 URL）。
+ * 代码区间内不扫描；其余位置一律产出事件，远程/非本机白名单图片最终降级为安全占位。
+ */
+function scanMarkdownImages(text: string, codeRanges: readonly CodeRange[]): TextEvent[] {
+  const events: TextEvent[] = [];
+  let i = 0;
+  while (i < text.length - 1) {
+    if (isProtectedIndex(codeRanges, i)) { i += 1; continue; }
+    if (text[i] !== "!" || text[i + 1] !== "[") { i += 1; continue; }
+    if (i > 0 && text[i - 1] === "\\") { i += 2; continue; }
+    let j = i + 2;
+    let depth = 1;
+    let labelEnd = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === "\\") { j += 2; continue; }
+      if (ch === "[") depth += 1;
+      else if (ch === "]") { depth -= 1; if (depth === 0) { labelEnd = j; break; } }
+      j += 1;
+    }
+    if (labelEnd < 0) { i += 2; continue; }
+    let k = labelEnd + 1;
+    while (k < text.length && /\s/.test(text[k]!)) k += 1;
+    if (text[k] !== "(") { i += 2; continue; }
+    k += 1;
+    while (k < text.length && /\s/.test(text[k]!)) k += 1;
+    let dest = "";
+    if (text[k] === "<") {
+      k += 1;
+      const dStart = k;
+      while (k < text.length && text[k] !== ">") k += 1;
+      if (text[k] !== ">") { i += 2; continue; }
+      dest = text.slice(dStart, k).trim();
+      k += 1;
+    } else {
+      const dStart = k;
+      let parenDepth = 0;
+      while (k < text.length) {
+        const ch = text[k]!;
+        if (ch === "\\" && k + 1 < text.length) { k += 2; continue; }
+        if (ch === "(") { parenDepth += 1; k += 1; continue; }
+        if (ch === ")") { if (parenDepth === 0) break; parenDepth -= 1; k += 1; continue; }
+        if (/\s/.test(ch)) break;
+        k += 1;
+      }
+      dest = text.slice(dStart, k).trim();
+    }
+    while (k < text.length && /\s/.test(text[k]!)) k += 1;
+    if (text[k] === "\"" || text[k] === "'") {
+      const quote = text[k]!;
+      k += 1;
+      while (k < text.length) {
+        if (text[k] === "\\") { k += 2; continue; }
+        if (text[k] === quote) { k += 1; break; }
+        k += 1;
+      }
+      while (k < text.length && /\s/.test(text[k]!)) k += 1;
+    }
+    if (text[k] !== ")") { i += 2; continue; }
+    const end = k + 1;
+    const alt = text.slice(i + 2, labelEnd);
+    const cleanedDest = cleanDest(dest);
+    const decoded = decodeLocalImageDestination(cleanedDest);
+    const eligible = decoded.ok && isRasterPath(decoded.path);
+    events.push({ start: i, end, alt, dest: cleanedDest, eligible, kind: "markdown" });
+    i = end;
+  }
+  return events;
+}
+
+const DANGEROUS_HTML_TAGS = new Set([
+  "img", "picture", "source", "svg", "image", "iframe", "video", "audio", "object", "embed",
+  "script", "link", "style", "meta", "base", "form", "input", "button", "textarea", "select",
+  "option", "canvas", "applet", "frame", "frameset", "portal", "noscript", "template", "marquee",
+  "track", "param", "math", "bgsound",
+]);
+const VOID_HTML_TAGS = new Set(["img", "source", "embed", "link", "image", "base", "meta", "input", "track", "param", "frame", "area", "bgsound"]);
+
+interface HtmlToken { start: number; end: number; closing: boolean; name: string; selfClosing: boolean; raw: string }
+
+/** 词法扫描代码区间之外的原始 HTML 标签（支持大小写/空白/换行/属性引号内 >）。 */
+function tokenizeHtmlTags(text: string, codeRanges: readonly CodeRange[]): HtmlToken[] {
+  const tokens: HtmlToken[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (isProtectedIndex(codeRanges, i)) { i += 1; continue; }
+    if (text[i] !== "<") { i += 1; continue; }
+    let j = i + 1;
+    while (j < text.length && /\s/.test(text[j]!)) j += 1;
+    let closing = false;
+    if (text[j] === "/") { closing = true; j += 1; }
+    if (text[j] === "!" || text[j] === "?") {
+      const gt = text.indexOf(">", j);
+      i = gt < 0 ? text.length : gt + 1;
+      continue;
+    }
+    const nameStart = j;
+    while (j < text.length && /[A-Za-z0-9:-]/.test(text[j]!)) j += 1;
+    if (j === nameStart) { i += 1; continue; }
+    const name = text.slice(nameStart, j).toLowerCase();
+    const attrsStart = j;
+    let quote: string | null = null;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (quote) { if (ch === quote) quote = null; }
+      else if (ch === "\"" || ch === "'") quote = ch;
+      else if (ch === ">") break;
+      j += 1;
+    }
+    if (text[j] !== ">") { i += 1; continue; }
+    const end = j + 1;
+    const raw = text.slice(i, end);
+    const selfClosing = /\/\s*>$/.test(raw);
+    if (closing) {
+      tokens.push({ start: i, end, closing: true, name, selfClosing, raw });
+    } else {
+      let attrs = "";
+      try { attrs = text.slice(attrsStart, j); } catch { attrs = ""; }
+      const hasEventOrActiveAttr = /\bon[a-z]+\s*=|\bsrcdoc\s*=|\bsrcset\s*=|\b(?:href|src|xlink:href|data|action|formaction)\s*=\s*(?:["']\s*)?(?:javascript:|data:|https?:|ftp:|\/\/)/i.test(attrs);
+      const isDangerous = DANGEROUS_HTML_TAGS.has(name) || hasEventOrActiveAttr;
+      if (isDangerous) tokens.push({ start: i, end, closing: false, name, selfClosing, raw });
+      // 即使非危险标签也跳过其完整范围，避免属性引号里的 '<' 被误认为新标签。
+    }
+    i = end;
+  }
+  return tokens;
+}
+
+/**
+ * R145-r3 D11：富 HTML 安全事件：img/picture/source/svg/image/iframe/video/audio/object/embed/script/style/link…
+ * 单标签、自闭合与成对嵌套块均整体降级为纯文本占位；代码区间内原文不触碰。
+ */
+function scanRichHtmlEvents(text: string, codeRanges: readonly CodeRange[]): TextEvent[] {
+  const tokens = tokenizeHtmlTags(text, codeRanges);
+  const events: TextEvent[] = [];
+  const coveredUntil: number[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.closing) continue;
+    if (coveredUntil.some(end => token.start < end)) continue;
+    let end = token.end;
+    if (!VOID_HTML_TAGS.has(token.name) && !token.selfClosing) {
+      let depth = 1;
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        const t = tokens[j]!;
+        if (t.name !== token.name) continue;
+        if (t.closing) {
+          depth -= 1;
+          if (depth === 0) { end = t.end; break; }
+        } else if (!t.selfClosing && !VOID_HTML_TAGS.has(t.name)) depth += 1;
+      }
+    }
+    const rawBlock = text.slice(token.start, end);
+    let alt = "";
+    if (token.name === "img" || token.name === "image") {
+      const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(rawBlock);
+      alt = altMatch?.[1] ?? altMatch?.[2] ?? altMatch?.[3] ?? "";
+    }
+    events.push({ start: token.start, end, alt, dest: "", eligible: false, kind: "html" });
+    coveredUntil.push(end);
+  }
+  return events;
+}
+
+function findImageEvents(text: string): TextEvent[] {
+  const codeRanges = findCodeRanges(text);
+  const events: TextEvent[] = scanMarkdownImages(text, codeRanges);
   const linkRe = /\[([^\]]+)\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+["'][^"']*["'])?\s*\)/g;
   for (const m of text.matchAll(linkRe)) {
     const start = m.index ?? 0;
+    if (overlapsProtected(codeRanges, start, start + m[0].length)) continue;
     if (start > 0 && text[start - 1] === "!") continue; // 已由图片规则处理
     if (events.some(e => start >= e.start && start < e.end)) continue;
     const dest = cleanDest(m[2]!);
@@ -95,18 +331,19 @@ function findImageEvents(text: string): TextEvent[] {
     if (!decoded.ok || !isRasterPath(decoded.path)) continue;
     events.push({ start, end: start + m[0].length, alt: m[1] ?? "", dest, eligible: true, kind: "markdown" });
   }
-  // R145-r2 D11：原始 HTML <img> 永不交给 Markdown 渲染器（含远程 src / onerror 等），统一替换为安全纯文本占位。
-  const htmlImgRe = /<img\b[^>]*>/gi;
-  for (const m of text.matchAll(htmlImgRe)) {
-    const start = m.index ?? 0;
-    if (events.some(e => start >= e.start && start < e.end)) continue;
-    const tag = m[0];
-    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
-    const alt = altMatch?.[1] ?? altMatch?.[2] ?? altMatch?.[3] ?? "";
-    events.push({ start, end: start + tag.length, alt, dest: "", eligible: false, kind: "html_img" });
+  for (const ev of scanRichHtmlEvents(text, codeRanges)) {
+    if (events.some(e => ev.start >= e.start && ev.start < e.end)) continue;
+    events.push(ev);
   }
   events.sort((a, b) => a.start - b.start);
-  return events;
+  // 去掉被前一个更宽事件覆盖的重叠片段
+  const nonOverlap: TextEvent[] = [];
+  for (const ev of events) {
+    const last = nonOverlap[nonOverlap.length - 1];
+    if (last && ev.start < last.end) continue;
+    nonOverlap.push(ev);
+  }
+  return nonOverlap;
 }
 
 interface RenderContext {

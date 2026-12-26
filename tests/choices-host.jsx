@@ -585,6 +585,9 @@ function doQaV3Rpc(input) {
     const outboundKey = `${agentId}:${input.topicId}:${input.clientRequestId}`;
     const existing = controls.qaV3Outbound.get(outboundKey);
     if (existing && existing.status === 'sent') {
+      if (existing.text !== text) {
+        return Promise.resolve({ ok: false, code: 'IDEMPOTENCY_CONFLICT', error: '同一请求号已用于不同追问内容' });
+      }
       return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review?.actionableCount ?? 0, idempotentReplay: true });
     }
     controls.qaV3Outbound.set(outboundKey, { status: 'sent', messageId, text, clientRequestId: input.clientRequestId, at: now });
