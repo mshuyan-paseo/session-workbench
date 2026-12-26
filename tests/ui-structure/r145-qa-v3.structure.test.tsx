@@ -159,23 +159,21 @@ test("R174 胶囊一步直达：无二级列表/最近10条，点击直接 openS
   expect(openScreen).toHaveBeenCalledWith({ screenId: QA_FOCUS_SCREEN_ID, params: { agentId: "a1" } });
 });
 
-test("R145 专注页: 原文纵向完整渲染（user+AI Markdown 全文），无待选时底部单行 [✓已读][继续追问…↑]；R161 已读成功自动原地顺切下一条；全零才 openAgent 返回", async () => {
+test("R145/R174-r2 专注页: 原文纵向完整渲染（user+AI Markdown 全文），底部 [✓已读][追问输入][发送]；显式已读原位保留并逐条推进游标、绝不自动返回；新发送失败 inline 脱敏", async () => {
   const blue = topic(1, { title: "蓝色未读", revision: 4, updatedAt: NOW });
-  const orange = topic(2, { title: "橙色待选", awaiting: { cardIds: ["c-2"], expiresAt: NOW + 60_000 }, updatedAt: NOW + 1 });
-  const meta = qaDoc([blue, orange], { revision: 9 });
+  const blue2 = topic(2, { title: "第二条未读", revision: 2, updatedAt: NOW + 1 });
+  const meta = qaDoc([blue, blue2], { revision: 9 });
   setAgent({ "session-workbench-qa": meta });
   const longUser = "用户原文：请逐字显示这段很长的话。" + "内容".repeat(40);
   const longAi = "## AI 原文标题\n\n第一段完整原文。" + "不摘要".repeat(120) + "\n\n第二段。";
+  const markReads: any[] = [];
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
     if (input.action === "get_topic") {
       if (input.topicId === "qa-2") {
-        return {
-          ok: true, topicMeta: { ...orange, awaiting: null, settledAt: null }, nextCursor: null, source: "archive", contextComplete: true,
-          rounds: [{ turnId: "t-2", blocks: [{ kind: "text", role: "assistant", text: "第二事项原文：橙卡待选" }] }],
-        };
+        return { ok: true, topicMeta: blue2, nextCursor: null, source: "archive", contextComplete: true, rounds: [{ turnId: "t-2", blocks: [{ kind: "text", role: "assistant", text: "第二事项原文：待读" }] }] };
       }
       return {
-        ok: true, topicMeta: { ...blue, awaiting: null, settledAt: null }, nextCursor: null, source: "archive", contextComplete: true,
+        ok: true, topicMeta: blue, nextCursor: null, source: "archive", contextComplete: true,
         rounds: [{ turnId: "t-1", blocks: [
           { kind: "text", role: "user", text: longUser },
           { kind: "text", role: "assistant", text: longAi },
@@ -183,73 +181,72 @@ test("R145 专注页: 原文纵向完整渲染（user+AI Markdown 全文），�
       };
     }
     if (input.action === "mark_read") {
-      return { ok: true, topicRevision: 5, remainingActionable: 1, nextTopicId: "qa-2" };
+      markReads.push(input);
+      return { ok: true, action: "mark_read", topicRevision: (input.expectedRevision ?? 1) + 1, remainingActionable: 1 };
     }
     throw new Error("unexpected " + input.action);
   };
   const openAgent = vi.fn();
   const openScreen = vi.fn();
   const r = await renderStructure(h(QaFocusScreen, {
-    agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent, openWorkspace: () => {} }, openScreen,
   } as any));
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  // get_topic RPC 带正确位置
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  // get_topic RPC 对打开的未完成条目逐条拉取原文
   expect(rpcCalls(QA_CONTROL_RPC_NAME).some(c => c.input.action === "get_topic" && c.input.agentId === "a1" && c.input.topicId === "qa-1")).toBe(true);
+  expect(rpcCalls(QA_CONTROL_RPC_NAME).some(c => c.input.action === "get_topic" && c.input.topicId === "qa-2")).toBe(true);
   // 用户原文与 AI 原文均完整渲染（Markdown 替身接收完整长文）
   const md = r.root.findAll((n: any) => n.type === "Markdown").map((n: any) => [].concat(n.props.children).join(""));
   expect(md).toContain(longUser);
   expect(md).toContain(longAi);
-  // 底部单行工具栏（无待选）：已读 + 追问输入 + ↑
+  expect(md).toContain("第二事项原文：待读");
+  // 底部单行工具栏：已读 + 追问输入 + 唯一发送出口「发送」
   const readBtn = r.root.findAll((n: any) => n.props?.testID === "qa-mark-read" && typeof n.props.onPress === "function")[0]!;
   expect(readBtn.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toContain("已读");
-  // R163：底部追问改用 @getpaseo/plugin/client/ui 宿主集成 TextInput（forwardRef 替身会同时保留包装组件与宿主 "TextInput" 节点），按宿主节点计数仍为唯一 1 个。
   expect(r.root.findAll((n: any) => n.type === "TextInput" && n.props?.testID === "qa-followup-input").length).toBe(1);
-  expect(r.root.findAll((n: any) => n.props?.testID === "qa-followup-send").length).toBe(1);
-  // 无待选时不得出现提交选项按钮
+  const send = r.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  expect(send.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toBe("发送");
   expect(r.root.findAll((n: any) => n.props?.testID === "qa-focus-primary").length).toBe(0);
-  // R161：点已读 → mark_read{expectedRevision:4} → 当前 qa-1 离队且仍有 qa-2 → 专注页原地切到 qa-2，不 openAgent、不写返回轻提示
+  // 仅滚动到底不消费：绝不隐式 mark_read。
+  const scroll = r.root.findAll((n: any) => n.props?.testID === "qa-focus-scroll")[0]!;
+  await act(async () => {
+    scroll.props.onScrollBeginDrag?.({});
+    scroll.props.onScroll?.({ nativeEvent: { contentOffset: { y: 900 }, contentSize: { height: 1200 }, layoutMeasurement: { height: 300 } } });
+    await Promise.resolve();
+  });
+  expect(markReads).toHaveLength(0);
+  // R174-r2：显式点已读 → 当前屏所有纯问答未读逐条 mark_read；原位显示已读、不自动 openAgent、不写返回轻提示。
   await press(r, "qa-mark-read");
   await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  const readCall = rpcCalls(QA_CONTROL_RPC_NAME).find(c => c.input.action === "mark_read");
-  expect(readCall?.input).toMatchObject({ agentId: "a1", topicId: "qa-1", expectedRevision: 4 });
-  expect(openAgent, "仍有下一条活跃条目不返回主会话").not.toHaveBeenCalled();
+  expect(markReads.map(c => [c.topicId, c.expectedRevision])).toEqual([["qa-1", 4], ["qa-2", 2]]);
+  expect(openAgent, "R2 显式已读后仍留在原屏显示已读态，不自动返回主会话").not.toHaveBeenCalled();
   expect(getQaReturnNotice("host-x", "a1")).toBeNull();
-  expect(r.root.findAll((n: any) => n.type === "Markdown").map((n: any) => [].concat(n.props.children).join("")).join("\n")).toContain("第二事项原文：橙卡待选");
-  expect(rpcCalls(QA_CONTROL_RPC_NAME).some(c => c.input.action === "get_topic" && c.input.topicId === "qa-2")).toBe(true);
+  const textAfterRead = r.root.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join("")).join("\n");
+  expect(textAfterRead).toContain("已读");
+  expect(r.root.findAll((n: any) => n.props?.testID === "qa-entry-status-qa-1").length).toBe(1);
+  expect(r.root.findAll((n: any) => n.type === "Markdown").map((n: any) => [].concat(n.props.children).join("")).join("\n")).toContain("第二事项原文：待读");
   expect(openScreen).not.toHaveBeenCalled();
-  // 单活跃条目清零场景：另起一个只含 qa-1 的文档，标已读成功后自动 openAgent + 无剩余清轻提示。
-  setAgent({ "session-workbench-qa": qaDoc([blue], { revision: 10 }) });
-  const openAgentZero = vi.fn();
-  const rZero = await renderStructure(h(QaFocusScreen, {
-    agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
-    navigation: { openAgent: openAgentZero, openWorkspace: () => {} }, openScreen,
-  } as any));
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  await press(rZero, "qa-mark-read");
-  expect(openAgentZero).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
-  expect(getQaReturnNotice("host-x", "a1")).toBeNull();
-  // 失败留本页 inline 脱敏，不跳转
+  // 发送失败留本页 inline 脱敏，不跳转、不清空输入。
   resetQaReturnNoticesForTests();
-  setAgent({ "session-workbench-qa": meta });
+  setAgent({ "session-workbench-qa": qaDoc([blue], { revision: 10 }) });
   const openAgent2 = vi.fn();
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
     if (input.action === "get_topic") return { ok: true, topicMeta: { ...blue, awaiting: null }, nextCursor: null, source: "archive", contextComplete: true, rounds: [] };
-    if (input.action === "follow_up") throw new Error("token=abcdefghijklmnop C:\\Users\\Alice\\Private\\secret.json 发送失败 alice@example.com");
+    if (input.action === "submit_batch") throw new Error("token=abcdefghijklmnop C:\\Users\\Alice\\Private\\secret.json 发送失败 alice@example.com");
     return { ok: true };
   };
   const r2 = await renderStructure(h(QaFocusScreen, {
-    agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent: openAgent2, openWorkspace: () => {} }, openScreen,
   } as any));
   await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  const input = r2.root.findAll((n: any) => n.props?.testID === "qa-followup-input")[0]!;
+  const input = r2.root.findAll((n: any) => n.props?.testID === "qa-followup-input" && typeof n.props.onChangeText === "function")[0]!;
   await act(async () => { input.props.onChangeText("请继续追问"); });
-  // 空/纯空白时发送禁用；有文本可用
-  const send = r2.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
-  await act(async () => { await send.props.onPress(); });
-  const followCall = rpcCalls(QA_CONTROL_RPC_NAME).find(c => c.input.action === "follow_up");
-  expect(followCall?.input).toMatchObject({ agentId: "a1", topicId: "qa-1", text: "请继续追问" });
+  const send2 = r2.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  await act(async () => { await send2.props.onPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  const batchCall = rpcCalls(QA_CONTROL_RPC_NAME).find(c => c.input.action === "submit_batch");
+  expect(batchCall?.input).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [], text: "请继续追问", consumeUnreadUpToSeq: 1 });
   expect(openAgent2).not.toHaveBeenCalled();
   const bodyText = r2.root.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join("")).join("\n");
   expect(bodyText).toMatch(/操作失败|发送失败/);
@@ -259,10 +256,10 @@ test("R145 专注页: 原文纵向完整渲染（user+AI Markdown 全文），�
   expect(bodyText).not.toContain("secret.json");
 });
 
-test("R145 专注页待选: 卡片自然衔接在 AI 原文正下方、透明无外层卡片；底部安静次按钮「暂不处理」+ 主提交「提交」；暂不处理不写不发橙保持，提交走 submit_choice 成功自动返回", async () => {
+test("R145/R174-r2 专注页待选: 卡片自然衔接原文下且透明无外层卡片；卡内无独立提交/暂不处理，默认勾选计入已填，唯一底栏发送走 submit_batch；次动作/占位只作本地草稿", async () => {
   const orange = topic(1, { title: "请选择方案", awaiting: { cardIds: ["c-1"], expiresAt: NOW + 60_000 }, revision: 3 });
   const meta = qaDoc([orange], { revision: 5 });
-  setAgent({
+  const withCards = () => setAgent({
     "session-workbench-qa": meta,
     [CHOICES_METADATA_KEY]: {
       version: 1, agentId: "a1", nextSeq: 2, archivedAt: null, updatedAt: NOW,
@@ -276,56 +273,70 @@ test("R145 专注页待选: 卡片自然衔接在 AI 原文正下方、透明无
       },
     },
   });
+  withCards();
+  const batchCalls: any[] = [];
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
     if (input.action === "get_topic") {
       return { ok: true, topicMeta: orange, nextCursor: null, source: "archive", contextComplete: true,
         rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "user", text: "帮我选" }, { kind: "text", role: "assistant", text: "AI 原文在上方" }] }] };
     }
-    if (input.action === "submit_choice") {
-      return { ok: true, topicRevision: 4, remainingActionable: 0, delivery: "pending" };
+    if (input.action === "submit_batch") {
+      batchCalls.push(structuredClone(input));
+      return { ok: true, action: "submit_batch", delivery: "sent", messageId: "batch-1", remainingActionable: 0, topicRevision: 4 };
     }
     throw new Error("unexpected " + input.action);
   };
   const openAgent = vi.fn();
   const openScreen = vi.fn();
   const r = await renderStructure(h(QaFocusScreen, {
-    agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent, openWorkspace: () => {} }, openScreen,
   } as any));
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
   // AI 原文在前；ChoiceCardSurface 在其后（树的文档顺序）
   const markdownNodes = r.root.findAll((n: any) => n.type === "Markdown");
   expect(markdownNodes.some((n: any) => [].concat(n.props.children).join("").includes("AI 原文在上方"))).toBe(true);
-  // 焦点模式下的卡片无外层大卡片（透明、无边框），仅保留交互内核
   const surface = r.root.findAll((n: any) => typeof n.props?.testID === "string" && n.props.testID === "qa-focus-card-c-1" && n.type === "View")[0]!;
   expect(surface).toBeTruthy();
   const sStyle = flatStyle(surface);
   expect(sStyle.backgroundColor ?? "transparent").toBe("transparent");
   expect(sStyle.borderWidth ?? 0).toBe(0);
-  // 底部不是单行已读追问工具栏，而是 暂不处理 + 提交
+  // R174-r2：卡内无独立提交/暂不处理按钮；底栏常驻输入+唯一发送出口；有 pending 时无已读按钮。
   expect(r.root.findAll((n: any) => n.props?.testID === "qa-mark-read").length).toBe(0);
-  const defer = r.root.findAll((n: any) => n.props?.testID === "qa-focus-defer" && typeof n.props.onPress === "function")[0]!;
-  const primary = r.root.findAll((n: any) => n.props?.testID === "qa-focus-primary" && typeof n.props.onPress === "function")[0]!;
-  expect(defer.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toBe("今天不发");
-  expect(primary.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toBe("提交");
-  // 主提交：走 submit_choice（topicId/cardId/actionId/selectedIds），默认勾选 opt-b 携带；单活跃条目清零成功自动 openAgent
-  await press(r, "qa-focus-primary");
-  const sub = rpcCalls(QA_CONTROL_RPC_NAME).find(c => c.input.action === "submit_choice");
-  expect(sub?.input).toMatchObject({ agentId: "a1", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"], expectedRevision: 3 });
-  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
-  expect(getQaReturnNotice("host-x", "a1")).toBeNull();
-  // 显式声明非提交 secondary 动作的旧 R50 行动卡：按钮沿用原标签「今天不发」，点击保留既有动作语义（提交 skip_today）
-  openAgent.mockClear();
+  expect(r.root.findAll((n: any) => n.props?.testID === "qa-focus-primary").length).toBe(0);
+  expect(r.root.findAll((n: any) => n.props?.testID === "qa-focus-defer").length).toBe(0);
+  const send = () => r.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  const bodyText = () => r.root.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join("")).join("\n");
+  expect(send().props.disabled).not.toBe(true);
+  expect(bodyText()).toContain("将一并发送");
+  // 默认勾选 opt-b 已计入已填：点唯一发送 → submit_batch 携带默认勾选与主动作；成功留在原位显示已提交，不自动返回。
+  await act(async () => { await send().props.onPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  expect(batchCalls).toHaveLength(1);
+  expect(batchCalls[0]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"] }] });
+  expect(batchCalls[0].topicId).toBeUndefined();
+  expect(openAgent).not.toHaveBeenCalled();
+  expect(bodyText()).toContain("已提交");
+  // 显式声明的业务次动作仅作卡内轻切换草稿：点击不发任何 RPC，再点底栏发送才携带该次动作与备注，且不传勾选选项。
+  withCards();
   const rSecondary = await renderStructure(h(QaFocusScreen, {
-    agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent, openWorkspace: () => {} }, openScreen,
   } as any));
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  await press(rSecondary, "qa-focus-defer");
-  const secondaryCall = rpcCalls(QA_CONTROL_RPC_NAME).filter(c => c.input.action === "submit_choice").at(-1);
-  expect(secondaryCall?.input).toMatchObject({ agentId: "a1", topicId: "qa-1", cardId: "c-1", actionId: "skip_today", selectedIds: [] });
-  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
-  // 默认新流程无显式 secondary：次按钮为「暂不处理」= 本地暂缓返回，不提交、不写 metadata、不发消息、橙保持
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  const beforeToggle = batchCalls.length;
+  const secondaryToggle = rSecondary.root.findAll((n: any) => n.props?.accessibilityLabel === "今天不发" && typeof n.props?.onPress === "function")[0]!;
+  expect(secondaryToggle).toBeTruthy();
+  expect(rSecondary.root.findAll((n: any) => n.props?.testID === "qa-focus-defer").length).toBe(0);
+  await act(async () => { secondaryToggle.props.onPress(); await Promise.resolve(); await Promise.resolve(); });
+  expect(batchCalls.length).toBe(beforeToggle);
+  const noteInput = rSecondary.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onChangeText === "function")[0]!;
+  await act(async () => { noteInput.props.onChangeText("今天先不发，按备注整理"); await Promise.resolve(); });
+  const sendSecondary = rSecondary.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  await act(async () => { await sendSecondary.props.onPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  expect(batchCalls.length).toBe(beforeToggle + 1);
+  expect(batchCalls.at(-1)).toMatchObject({ action: "submit_batch", cards: [{ cardId: "c-1", actionId: "skip_today", selectedIds: [], note: "今天先不发，按备注整理" }] });
+  expect(openAgent).not.toHaveBeenCalled();
+  // 本地 defer 占位（无显式 submitsSelections:true）不是业务次动作，不渲染切换按钮；默认主发送仍只携带主动作。
   const localOrange = topic(1, { title: "只有主动作的卡", awaiting: { cardIds: ["c-9"], expiresAt: NOW + 60_000 }, revision: 3 });
   setAgent({
     "session-workbench-qa": qaDoc([localOrange], { revision: 5 }),
@@ -341,20 +352,18 @@ test("R145 专注页待选: 卡片自然衔接在 AI 原文正下方、透明无
       },
     },
   });
-  openAgent.mockClear();
   const rLocal = await renderStructure(h(QaFocusScreen, {
-    params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
+    params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent, openWorkspace: () => {} }, openScreen,
   } as any));
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  const localDefer = rLocal.root.findAll((n: any) => n.props?.testID === "qa-focus-defer" && typeof n.props.onPress === "function")[0]!;
-  expect(localDefer.findAll((n: any) => n.type === "Text").map((n: any) => n.props.children).join("")).toBe("暂不处理");
-  const submitCallsBefore = rpcCalls(QA_CONTROL_RPC_NAME).filter(c => c.input.action === "submit_choice").length;
-  const beforeMeta = JSON.stringify(harness.clientState.agents[0].metadata);
-  await press(rLocal, "qa-focus-defer");
-  expect(rpcCalls(QA_CONTROL_RPC_NAME).filter(c => c.input.action === "submit_choice").length).toBe(submitCallsBefore);
-  expect(JSON.stringify(harness.clientState.agents[0].metadata)).toBe(beforeMeta);
-  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  expect(rLocal.root.findAll((n: any) => n.props?.testID === "qa-focus-defer").length).toBe(0);
+  expect(rLocal.root.findAll((n: any) => n.props?.accessibilityLabel === "暂不处理" && typeof n.props?.onPress === "function").length).toBe(0);
+  const beforeLocal = batchCalls.length;
+  const localSend = rLocal.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  await act(async () => { await localSend.props.onPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+  expect(batchCalls.length).toBe(beforeLocal + 1);
+  expect(batchCalls.at(-1)).toMatchObject({ action: "submit_batch", cards: [{ cardId: "c-9", actionId: "send_selected", selectedIds: ["opt-a"] }] });
 });
 
 test("R145 回主会话轻提示: 还有 N 条待查看 · 看下一条；点击打开下一条有效事项（跳过已处理），清零自动消失", async () => {

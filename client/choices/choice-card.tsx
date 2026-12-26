@@ -128,6 +128,23 @@ export interface ChoiceCardSurfaceProps {
   onInputFocus?: () => void;
   /** R163：卡片内输入框失焦通知（可选，配合 onInputFocus 维护当前聚焦态）。 */
   onInputBlur?: () => void;
+  /**
+   * R174 r2: focus page draft form callback. The card only reports local draft state (selection / note / text /
+   * toggled business secondary action); it never sends from inside when used on the unified focus stream.
+   */
+  onDraftChange?: (state: QaFocusCardDraftState) => void;
+}
+
+export interface QaFocusCardDraftState {
+  cardId: string;
+  mode: "multi" | "single" | "text";
+  filled: boolean;
+  selectedIds: string[];
+  text: string;
+  note: string;
+  selectedSecondaryActionId: string | null;
+  error: string | null;
+  busy: boolean;
 }
 
 export interface QaFocusCardState {
@@ -153,7 +170,7 @@ export interface QaFocusCardController {
  * - 三模式支持 allowNote/notePlaceholder（text 默认强制输入框；noteRequired 默认 true）；
  * - 未提交草稿存客户端运行时内存 Map（按 hostId:agentId:cardId），提交成功/撤回/过期/归档才清理。
  */
-export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange, onInputFocus, onInputBlur }: ChoiceCardSurfaceProps) {
+export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange, onInputFocus, onInputBlur, onDraftChange }: ChoiceCardSurfaceProps) {
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -189,7 +206,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const btnLineH = base + 4;
   const busy = busyActionId !== null;
   const selected = new Set(draft.selectedIds);
-  const interactiveNow = interactive && view.state === "awaiting";
+  const focusMode = Boolean(hideActionBar || plainChrome);
+  // R174 r2: a failed batch leaves cards send_failed with the user's input intact; in focus mode the card stays
+  // an editable draft form so the unique bottom 发送 button retries the batch (never an internal per-card retry RPC).
+  const interactiveNow = interactive && (view.state === "awaiting" || (focusMode && view.state === "send_failed"));
   const allSelected = view.items.length > 0 && view.items.every(i => selected.has(i.id));
   const labelOf = (id: string) => view.items.find(i => i.id === id)?.label ?? id;
   const actionLabelOf = (id: string) => view.actions.find(a => a.id === id)?.label ?? id;
@@ -204,6 +224,11 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const focusActions = view.actions.filter(a => !isLocalDeferPlaceholder(a));
   const focusPrimary = focusActions.find(a => a.kind === "primary") ?? focusActions.find(a => actionSubmitsSelections(a)) ?? focusActions[0];
   const focusSecondary = findExplicitSecondaryAction(view.actions);
+  const focusSecondaryActions = view.actions.filter(a => a.kind === "secondary" && !isLocalDeferPlaceholder(a));
+  const selectedSecondaryActionId = focusSecondaryActions.some(a => a.id === draft.selectedSecondaryActionId) ? draft.selectedSecondaryActionId : null;
+  const draftFilled = draft.selectedIds.length > 0
+    || (mode === "text" ? textTrimmed.length > 0 : noteValue.trim().length > 0)
+    || selectedSecondaryActionId !== null;
   const focusPrimarySubmits = focusPrimary ? actionSubmitsSelections(focusPrimary) : false;
   const focusZeroDisabled = !focusPrimary ? true : !focusPrimarySubmits ? false
     : mode === "text" ? ((view.noteRequired ?? true) && textTrimmed.length === 0)
@@ -286,8 +311,11 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
 
   function toggle(id: string) {
     if (mode === "single") {
-      // 互斥单选：点选任一项仅保留该项（最多 1 个选中）。
-      patchDraft(current => ({ ...current, selectedIds: [id] }));
+      // R174 r2: 互斥单选可再次点击当前已选项取消勾选（让 defaultChecked:true 的卡也能轻点取消，本次不提交）。
+      patchDraft(current => {
+        const alreadySelected = current.selectedIds.length === 1 && current.selectedIds[0] === id;
+        return { ...current, selectedIds: alreadySelected ? [] : [id] };
+      });
       return;
     }
     patchDraft(current => {
@@ -300,6 +328,14 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
 
   function setAll(all: boolean) {
     patchDraft(current => ({ ...current, selectedIds: all ? view.items.map(i => i.id) : [] }));
+  }
+
+  function toggleSecondary(actionId: string) {
+    // R174 r2: business secondary is a local draft toggle only — never an immediate RPC/message.
+    patchDraft(current => ({
+      ...current,
+      selectedSecondaryActionId: current.selectedSecondaryActionId === actionId ? null : actionId,
+    }));
   }
 
   function rememberWidth(key: string, width: number) {
@@ -591,6 +627,8 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         ) : null}
       </View>
     )
+  ) : focusMode && view.state === "send_failed" ? (
+    <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH, fontWeight: "600", flexShrink: 0 }}>发送失败，可重新发送</Text>
   ) : null;
 
   // 多选/单选与纯文字问答共用的「下方还有内容」滚动提示位（位于中间滚动区底部、操作栏之外）。
@@ -658,6 +696,19 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   useEffect(() => {
     onFocusStateChange?.(focusState);
   }, [busy, focusCanSubmit, focusSecondary?.id, error, interactiveNow, view.cardId]);
+  useEffect(() => {
+    onDraftChange?.({
+      cardId: view.cardId,
+      mode,
+      filled: draftFilled,
+      selectedIds: [...draft.selectedIds],
+      text: textValue,
+      note: mode === "text" ? "" : noteValue,
+      selectedSecondaryActionId,
+      error,
+      busy,
+    });
+  }, [onDraftChange, view.cardId, mode, draftFilled, draft.selectedIds.join("\u0001"), textValue, noteValue, selectedSecondaryActionId, error, busy]);
 
   return (
     <View
@@ -717,7 +768,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
             <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{`说明：${view.resolved.note}`}</Text>
           ) : null}
         </View>
-      ) : view.state === "send_failed" ? (
+      ) : view.state === "send_failed" && !focusMode ? (
         <>
           {view.submission ? renderSelectedSummary(view.submission, false) : null}
           <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>发送失败</Text>
@@ -970,7 +1021,46 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           </View>
         </>
       )}
-      {error ? <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>{error}</Text> : null}
+      {focusMode && interactiveNow && focusSecondaryActions.length > 0 ? (
+        <View testID={`qa-focus-card-secondary-row-${view.cardId}`} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          {focusSecondaryActions.map(action => {
+            const active = selectedSecondaryActionId === action.id;
+            return (
+              <Pressable
+                key={action.id}
+                testID={`qa-focus-secondary-${view.cardId}-${action.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={action.label}
+                accessibilityState={{ selected: active }}
+                disabled={busy}
+                onPress={() => toggleSecondary(action.id)}
+                style={({ pressed }: any) => ({
+                  minHeight: compact ? 40 : 32,
+                  paddingHorizontal: 10,
+                  paddingVertical: compact ? 8 : 5,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: active ? c.accent : c.border,
+                  backgroundColor: active ? c.surface2 : (pressed ? c.surface1 : "transparent"),
+                  justifyContent: "center",
+                  alignItems: "center",
+                  opacity: busy ? 0.55 : 1,
+                })}
+              >
+                <Text style={{ color: active ? c.accent : c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: active ? "600" : "400" }}>
+                  {action.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+      {focusMode && interactiveNow && draftFilled ? (
+        <Text testID={`qa-focus-card-filled-${view.cardId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>
+          将一并发送
+        </Text>
+      ) : null}
+      {error && !focusMode ? <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>{error}</Text> : null}
     </View>
   );
 }

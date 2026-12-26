@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
+import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGTH, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
 
 /**
  * R145 问答面板 v3 共享权威契约（零 Node/RN 副作用，服务端/客户端/跨仓向量共用）。
@@ -720,6 +720,34 @@ export function parseQaFollowupMessageId(messageId: unknown): string | null {
 /* ------------------------------ RPC contracts ------------------------------ */
 
 const cursorSchema = z.string().regex(/^\d{1,9}$/);
+/** R174 r2: one filled pending card inside an atomic submit_batch. */
+export const qaSubmitBatchCardSchema = z.object({
+  cardId: qaCardIdSchema,
+  actionId: z.string().min(1).max(32),
+  selectedIds: z.array(z.string().min(1).max(32)).max(50),
+  note: z.string().max(MAX_NOTE_LENGTH).optional(),
+}).strict();
+export type QaSubmitBatchCard = z.output<typeof qaSubmitBatchCardSchema>;
+
+/** R174 r2: 0..20 filled cards + optional annotations/composer text + optional pure-Q&A read cursor. */
+export const qaSubmitBatchInputSchema = z.object({
+  agentId: qaAgentIdSchema,
+  action: z.literal("submit_batch"),
+  cards: z.array(qaSubmitBatchCardSchema).max(20),
+  text: z.string().max(32000).optional(),
+  consumeUnreadUpToSeq: safeNonNegInt.optional(),
+}).strict().superRefine((value, ctx) => {
+  const seen = new Set<string>();
+  for (let i = 0; i < value.cards.length; i += 1) {
+    const id = value.cards[i]!.cardId;
+    if (seen.has(id)) ctx.addIssue({ code: "custom", path: ["cards", i, "cardId"], message: `cardId 重复：${id}` });
+    seen.add(id);
+  }
+  const hasText = typeof value.text === "string" && value.text.trim().length > 0;
+  if (value.cards.length === 0 && !hasText) {
+    ctx.addIssue({ code: "custom", path: ["cards"], message: "submit_batch 至少需要一张已填卡片或非空补充正文" });
+  }
+});
 export const qaControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: qaAgentIdSchema, action: z.literal("get_topic"), topicId: qaTopicIdSchema, cursor: cursorSchema.optional() }).strict(),
   z.object({ agentId: qaAgentIdSchema, action: z.literal("refresh_topic"), topicId: qaTopicIdSchema }).strict(),
@@ -736,6 +764,7 @@ export const qaControlInputSchema = z.discriminatedUnion("action", [
     /** R169-r2: keep an active awaiting choice card pending while the follow-up is delivered. Omitted/false preserves the historical answered_in_chat behavior. */
     preservePending: z.boolean().optional(),
   }).strict(),
+  qaSubmitBatchInputSchema,
 ]);
 export type QaControlInput = z.output<typeof qaControlInputSchema>;
 
@@ -795,7 +824,7 @@ export const qaRefreshTopicSuccessSchema = z.object({
 }).strict();
 
 export const qaReceiptSuccessSchema = z.object({
-  ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up"]),
+  ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up", "submit_batch"]),
   topicRevision: safePosInt, remainingActionable: safeNonNegInt, nextTopicId: qaTopicIdSchema.nullable().optional(),
   delivery: z.enum(["pending", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
 }).strict();

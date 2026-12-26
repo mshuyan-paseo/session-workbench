@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
-  CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, choiceDeliveryOf, choiceInputKey, choicesDocSchema,
+  CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, choiceBatchSubmitMessageId, choiceDeliveryOf, choiceInputKey, choicesDocSchema,
   deriveChoiceCardView, isChildSessionSignals, newChoicesDoc, toChoiceCardPayload, choiceCardInputSchema,
   shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
@@ -28,13 +28,18 @@ import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
-import type { ChoiceSubmitStageHooks } from "../choices/service.ts";
+import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceSubmitStageHooks } from "../choices/service.ts";
+import { advanceQaReadUpToSeq, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
 export interface QaSubmitChoiceFn {
   (agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note: string | undefined, hooks: ChoiceSubmitStageHooks): Promise<ChoiceCardView>;
+}
+
+export interface QaSubmitBatchFn {
+  (agentId: string, cards: readonly ChoiceBatchCardInput[], text: string | undefined, hooks: ChoiceBatchStageHooks): Promise<ChoiceBatchOutcome>;
 }
 
 export interface QaV3Options {
@@ -56,6 +61,8 @@ export interface QaV3Options {
   log?: (line: string) => void;
   onCommitted?: (agentId: string) => void;
   submitChoiceCard?: QaSubmitChoiceFn;
+  /** R174 r2: atomic multi-card submit_batch through ChoiceService (single merged host message). */
+  submitBatchCards?: QaSubmitBatchFn;
   random?: () => number;
 }
 
@@ -1963,6 +1970,224 @@ export function createQaV3Handlers(options: QaV3Options) {
     return { ok: false, code: "INVALID_ARGUMENT", error: sanitizeText(error) };
   };
 
+  /**
+   * R174 r2: apply one atomic batch to QA state.
+   *  - submitted card ids are removed ONLY from topics whose effective awaiting contains them; sibling pending cards,
+   *    including cards in the same topic, stay pending; a topic settles only when no pending card remains;
+   *  - consumeUnreadUpToSeq is a CRDT max-register that consumes pure-Q&A topics (no awaiting) up to the cursor;
+   *    it NEVER clears or alters a topic that still has pending cards;
+   *  - topics of delivered cards advance the cursor to their own entrySeq (same as historical submit_choice).
+   */
+  const applyBatchQaState = (
+    stored: QaDoc,
+    submittedIds: ReadonlySet<string>,
+    choicesDoc: ChoicesDoc | null,
+    cursor: number | undefined,
+    at: number,
+  ): { doc: QaDoc; changed: boolean; topicRevision: number } => {
+    const normalized = normalizeForNow(stored, at);
+    const work = normalized.doc;
+    const submittedTopicIds = new Set<string>();
+    if (submittedIds.size > 0) {
+      for (const topic of Object.values(work.topics)) {
+        if (topic.awaiting && topic.awaiting.cardIds.some(id => submittedIds.has(id))) submittedTopicIds.add(topic.topicId);
+      }
+    }
+    const topics: Record<string, QaTopic> = { ...work.topics };
+    let anyTopicChanged = false;
+    let maxUpdated = work.updatedAt;
+    let maxSubmittedEntrySeq = 0;
+    for (const [topicId, original] of Object.entries(work.topics)) {
+      let topic = original;
+      let topicChanged = false;
+      if (submittedTopicIds.has(topicId)) {
+        const remaining = (topic.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id)).filter(id => {
+          const card = choicesDoc?.cards[id];
+          if (!card) return false;
+          const state = deriveChoiceCardView(card, at, choicesDoc?.archivedAt !== null).state;
+          return (state === "awaiting" || state === "send_failed") && card.expiresAt > at;
+        });
+        let expiresAt = 0;
+        for (const id of remaining) {
+          const card = choicesDoc?.cards[id];
+          if (card && card.expiresAt > expiresAt) expiresAt = card.expiresAt;
+        }
+        const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
+        topic = {
+          ...topic,
+          awaiting: remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null,
+          unreadAssistant: false,
+          settledAt: remaining.length > 0 ? null : at,
+          revision: topic.revision + 1,
+          updatedAt: updated,
+        };
+        maxSubmittedEntrySeq = Math.max(maxSubmittedEntrySeq, qaEntrySeqOf(original));
+        topicChanged = true;
+      } else if (cursor !== undefined && qaEntrySeqOf(topic) <= cursor && topic.awaiting === null && topic.unreadAssistant) {
+        const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
+        topic = { ...topic, unreadAssistant: false, settledAt: topic.settledAt ?? at, revision: topic.revision + 1, updatedAt: updated };
+        topicChanged = true;
+      }
+      if (topicChanged) {
+        topics[topicId] = topic;
+        anyTopicChanged = true;
+        maxUpdated = Math.max(maxUpdated, topic.updatedAt);
+      }
+    }
+    const previousCursor = qaReadUpToSeq(work);
+    const nextCursor = Math.max(previousCursor, submittedIds.size > 0 ? Math.max(cursor ?? 0, maxSubmittedEntrySeq) : (cursor ?? 0));
+    const cursorChanged = nextCursor !== previousCursor;
+    if (!anyTopicChanged && !cursorChanged) {
+      return { doc: normalized.changed ? work : stored, changed: normalized.changed, topicRevision: Math.max(1, ...Object.values(work.topics).map(t => t.revision)) };
+    }
+    const updatedAt = Math.max(maxUpdated, work.updatedAt + 1);
+    let next: QaDoc = {
+      ...work,
+      topics,
+      readUpToSeq: advanceQaReadUpToSeq(previousCursor, nextCursor),
+      revision: work.revision + 1,
+      updatedAt,
+      review: work.review,
+    };
+    next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+    next = evictProcessed(next, at);
+    next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+    assertQaDocSize(next);
+    const validated = qaDocSchema.parse(next);
+    return { doc: validated, changed: true, topicRevision: Math.max(1, ...Object.values(validated.topics).map(t => t.revision)) };
+  };
+
+  const submitBatch = async (agentId: string, input: Extract<QaControlInput, { action: "submit_batch" }>): Promise<QaControlOutput> => {
+    const cursor = input.consumeUnreadUpToSeq;
+    const inputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
+    if (input.cards.length === 0) {
+      // Pure Q&A reply / annotations: one plain text message, then (only after send acceptance) advance cursor.
+      if (inputText === undefined) return { ok: false, code: "INVALID_INPUT", error: "批量提交至少需要一张已填卡片或非空补充正文" };
+      const paseo = paseoRef;
+      if (!paseo || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+      let pre: { agent: LiveAgent; metadata: Record<string, unknown> } | null;
+      try { pre = await refreshAgent(agentId); } catch { pre = null; }
+      if (!pre) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
+      let preDocs: Docs;
+      try { preDocs = readDocs(pre.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+      if (!preDocs.qa) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+      if (preDocs.qa.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话问答已归档" };
+      const messageId = choiceBatchSubmitMessageId(agentId, [], inputText);
+      let sendError: unknown = undefined;
+      try {
+        await paseo.agents.ref(agentId).send(inputText, { messageId, activeTurnBehavior: "queue" });
+      } catch (error) {
+        sendError = error;
+      }
+      if (sendError !== undefined) {
+        let delivered = false;
+        let unknown = false;
+        if (isUncertainHostSendError(sendError)) {
+          const probe = await probeChoiceTimelineDelivery(paseo, agentId, messageId).catch(() => ({ status: "unknown" as const, error: sendError }));
+          if (probe.status === "delivered" || probe.status === "queued") delivered = true;
+          else if (probe.status === "unknown") unknown = true;
+        }
+        if (!delivered) {
+          if (unknown) {
+            try { await archive.updateOutbound(agentId, messageId, { status: "unknown" }); } catch { /* ignore */ }
+            return { ok: false, code: "SEND_UNKNOWN", error: "消息送达状态未确认，未推进已读游标，请稍后核对" };
+          }
+          try { await archive.updateOutbound(agentId, messageId, { status: "failed" }); } catch { /* ignore */ }
+          warn("批量补充正文发送失败（已读游标未推进）", sendError);
+          return { ok: false, code: "SEND_FAILED", error: sanitizeText(sendError) };
+        }
+      }
+      try {
+        const result = await tx.run(agentId, async t => {
+          const snap = await refreshAgent(agentId);
+          if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
+          const { qa: stored } = readDocs(snap.metadata, agentId);
+          if (!stored) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+          if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+          const applied = applyBatchQaState(stored, new Set<string>(), null, cursor, now());
+          if (applied.changed) await t.write({ [QA_TOPICS_METADATA_KEY]: applied.doc });
+          return applied;
+        });
+        if (!disposed) scheduleExpiry(agentId, result.doc);
+        const at = now();
+        const effective = effectiveReviewOfDoc(result.doc, at);
+        const nextTopicId = pickNextActionable(result.doc, at);
+        return {
+          ok: true, action: "submit_batch", messageId, delivery: "sent",
+          remainingActionable: effective.actionableCount, topicRevision: result.topicRevision,
+          ...(nextTopicId !== null ? { nextTopicId } : {}),
+        };
+      } catch (error) {
+        if (error instanceof QaCodeError) return { ok: false, code: error.code, error: sanitizeText(error.message) };
+        return { ok: false, code: "INTERNAL", error: sanitizeText(error) };
+      }
+    }
+    const submitBatchFn = options.submitBatchCards;
+    if (!submitBatchFn) return { ok: false, code: "UNAVAILABLE", error: "确认卡片批量提交服务尚未就绪" };
+    if (disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件已停止" };
+    let capturedDoc: QaDoc | null = null;
+    let capturedRevision = 1;
+    const hooks: ChoiceBatchStageHooks = {
+      augmentStageOne: async (recordedDoc, recordedCards, _submissions, _serviceAt) => {
+        const at = now();
+        const fresh = await refreshAgent(agentId);
+        if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
+        const { qa } = readDocs(fresh.metadata, agentId);
+        if (!qa) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+        if (qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+        const work = normalizeForNow(qa, at).doc;
+        for (const card of recordedCards) {
+          if (!recordedDoc.cards[card.cardId]) throw new QaCodeError("NOT_FOUND", `待确认卡片 ${card.cardId} 不存在`);
+          let bound = false;
+          for (const topic of Object.values(work.topics)) {
+            if (topic.awaiting !== null && topic.awaiting.expiresAt > at && topic.awaiting.cardIds.includes(card.cardId)) { bound = true; break; }
+          }
+          if (!bound) throw new QaCodeError("NOT_FOUND", `待确认卡片 ${card.cardId} 不存在或不属于待处理事项`);
+        }
+        return undefined;
+      },
+      augmentSent: async (sentDoc, sentCards, _submissions, _serviceAt) => {
+        const at = now();
+        const fresh = await refreshAgent(agentId);
+        if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
+        const { qa: stored } = readDocs(fresh.metadata, agentId);
+        if (!stored) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+        if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+        const applied = applyBatchQaState(stored, new Set(sentCards.map(card => card.cardId)), sentDoc, cursor, at);
+        capturedDoc = applied.doc;
+        capturedRevision = applied.topicRevision;
+        return { [QA_TOPICS_METADATA_KEY]: applied.doc };
+      },
+    };
+    let outcome: ChoiceBatchOutcome;
+    try {
+      outcome = await submitBatchFn(agentId, input.cards.map(card => ({
+        cardId: card.cardId, actionId: card.actionId, selectedIds: card.selectedIds,
+        ...(card.note !== undefined ? { note: card.note } : {}),
+      })), inputText, hooks);
+    } catch (error) {
+      return mapSubmitError(error, agentId, "");
+    }
+    if (!outcome || outcome.ok !== true || outcome.delivery !== "sent") {
+      return { ok: false, code: "SEND_FAILED", error: sanitizeText(outcome?.error ?? "发送失败，已保留填写内容可重试") };
+    }
+    let doc: QaDoc | null = capturedDoc;
+    if (!doc) {
+      const fresh = await refreshAgent(agentId);
+      if (fresh) { try { doc = readDocs(fresh.metadata, agentId).qa; } catch { doc = null; } }
+    }
+    const at = now();
+    if (doc) scheduleExpiry(agentId, doc);
+    const effective = doc ? effectiveReviewOfDoc(doc, at) : ({ actionableCount: 0 } as EffectiveReview);
+    const nextTopicId = doc ? pickNextActionable(doc, at) : null;
+    const topicRevision = capturedDoc ? capturedRevision : Math.max(1, ...Object.values(doc?.topics ?? {}).map(t => t.revision));
+    return {
+      ok: true, action: "submit_batch", messageId: outcome.messageId, delivery: "sent",
+      remainingActionable: effective.actionableCount, topicRevision,
+      ...(nextTopicId !== null ? { nextTopicId } : {}),
+    };
+  };
+
   const followUpSingle = async (agentId: string, input: Extract<QaControlInput, { action: "follow_up" }>): Promise<QaControlOutput> => {
     const rawText = input.text;
     if (typeof rawText !== "string" || rawText.trim().length === 0) return { ok: false, code: "INVALID_INPUT", error: "追问内容不能为空" };
@@ -2195,6 +2420,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (input.action === "refresh_topic") return await refreshTopic(input.agentId, input.topicId);
       if (input.action === "mark_read") return await markRead(input.agentId, input.topicId, input.expectedRevision);
       if (input.action === "submit_choice") return await submitChoice(input.agentId, input);
+      if (input.action === "submit_batch") return await submitBatch(input.agentId, input);
       return await followUp(input.agentId, input);
     } catch (error) {
       if (error instanceof QaCodeError) {

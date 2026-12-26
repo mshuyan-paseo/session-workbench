@@ -1,5 +1,5 @@
 import {
-  actionSubmitsSelections, buildChoiceSubmitMessage, choiceDeliveryOf, choiceInputKey, choiceSubmitMessageId, deriveChoiceCardView,
+  actionSubmitsSelections, buildChoiceBatchSubmitMessage, buildChoiceSubmitMessage, choiceBatchSubmitMessageId, choiceDeliveryOf, choiceInputKey, choiceSubmitMessageId, deriveChoiceCardView,
   newChoicesDoc, CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, MAX_NOTE_LENGTH,
   type ChoiceCardInput, type ChoiceCardView, type ChoiceControlInput, type ChoiceControlOutput,
   type ChoiceResolved, type ChoiceResolveInput, type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard,
@@ -56,6 +56,45 @@ export interface ChoiceSubmitStageHooks {
   onStageOne?: (pendingView: ChoiceCardView, completion: Promise<ChoiceCardView>) => void;
 }
 
+/** R174 r2: one filled card in an atomic multi-card QA submit_batch. */
+export interface ChoiceBatchCardInput {
+  cardId: string;
+  actionId: string;
+  selectedIds: readonly string[];
+  note?: string;
+}
+
+/**
+ * R174 r2: ChoiceService.submitBatch hooks. Stage one can veto the whole transaction (zero write);
+ * augmentSent runs inside the promotion transaction after the single merged host send succeeded, so
+ * QA state (cards consumed + pure-Q&A cursor) becomes durable atomically with choices delivery:"sent".
+ * A failed/uncertain send never calls augmentSent: QA pending cards and readUpToSeq stay untouched.
+ */
+export interface ChoiceBatchStageHooks {
+  augmentStageOne?: (
+    recordedDoc: ChoicesDoc,
+    recordedCards: StoredChoiceCard[],
+    submissions: ChoiceSubmission[],
+    now: number,
+  ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
+  augmentSent?: (
+    sentDoc: ChoicesDoc,
+    sentCards: StoredChoiceCard[],
+    submissions: ChoiceSubmission[],
+    now: number,
+  ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
+}
+
+export interface ChoiceBatchOutcome {
+  ok: boolean;
+  delivery: "sent" | "failed";
+  messageId: string;
+  text: string;
+  views: ChoiceCardView[];
+  error?: string;
+  idempotent?: boolean;
+}
+
 export interface ChoiceResolveOutcome {
   card: ChoiceCardView;
   alreadyResolved: boolean;
@@ -110,6 +149,8 @@ export class ChoiceService {
   private recoveryWarned = new Set<string>();
   /** 进程内在途发送/恢复 attempt：键 `${agentId}\0${cardId}`。 */
   private inFlight = new Map<string, DeliveryAttempt>();
+  /** R174 r2: original merged payload of pending/failed batches, keyed by deterministic messageId for exact retry. */
+  private batchPayloads = new Map<string, string>();
   private scanInFlight: Promise<void> | null = null;
 
   constructor(store: ChoiceStore, options: ChoiceServiceOptions) {
@@ -580,6 +621,311 @@ export class ChoiceService {
     return prepared.attempt.promise;
   }
 
+  /**
+   * R174 r2: atomic multi-card submission with ONE merged host message.
+   *  1) single metadata transaction validates EVERY card against the existing choices constraints and records all
+   *     submissions delivery:"pending" (or re-arms failed retries in place); any failure aborts the whole batch zero-write;
+   *  2) outside the lock exactly one agents.ref.send(mergedText, deterministic messageId, queue);
+   *  3) on success one short transaction promotes every card to delivery:"sent" and runs augmentSent (QA consume +
+   *     cursor) in that same setMetadata patch; on certain failure one short transaction marks every card
+   *     send_failed/sendFailed:true keeping action/selectedIds/note for retry and never calling augmentSent.
+   * A single card without text keeps the legacy buildChoiceSubmitMessage text + choiceSubmitMessageId.
+   */
+  async submitBatch(
+    agentId: string,
+    items: readonly ChoiceBatchCardInput[],
+    text?: string,
+    hooks?: ChoiceBatchStageHooks,
+  ): Promise<ChoiceBatchOutcome> {
+    if (!Array.isArray(items) || items.length === 0) throw new Error("批量提交至少需要一张已填卡片");
+    if (new Set(items.map(i => i.cardId)).size !== items.length) throw new Error("批量提交存在重复卡片");
+    const inputText = typeof text === "string" ? text : undefined;
+    type PendingBatch = {
+      kind: "pending"; messageId: string; text: string; cards: StoredChoiceCard[]; submissions: ChoiceSubmission[];
+      attempts: Array<{ key: string; attempt: DeliveryAttempt }>;
+    };
+    type PreparedBatch = { kind: "sent"; messageId: string; text: string; views: ChoiceCardView[] } | PendingBatch;
+    const prepared = await this.store.transaction(agentId, async (): Promise<PreparedBatch> => {
+      const doc = await this.store.readDocLocked(agentId);
+      if (!doc) throw new Error(`会话 ${agentId} 没有多选卡片`);
+      if (doc.archivedAt !== null) throw new Error(`会话 ${agentId} 已归档，卡片不可提交`);
+      const now = Date.now();
+      let existingFailedMessageId: string | undefined;
+      let sentCount = 0;
+      for (const item of items) {
+        const existing = doc.cards[item.cardId];
+        if (existing?.submission) {
+          const delivery = choiceDeliveryOf(existing.submission);
+          if (delivery === "sent") sentCount += 1;
+          else if (delivery === "failed" && existingFailedMessageId === undefined) existingFailedMessageId = existing.submission.messageId;
+        }
+      }
+      if (sentCount > 0 && sentCount < items.length) throw new Error("批量中部分卡片已提交，无法合并重复发送");
+      if (sentCount === items.length) {
+        // Whole batch already delivered: idempotent zero-write zero-send.
+        const views = items.map(item => deriveChoiceCardView(doc.cards[item.cardId]!, now, false));
+        const messageId = doc.cards[items[0]!.cardId]!.submission!.messageId;
+        const stored = this.batchPayloads.get(messageId);
+        const textOut = stored ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
+        return { kind: "sent", messageId, text: textOut, views };
+      }
+      const messageId = existingFailedMessageId ?? choiceBatchSubmitMessageId(agentId, items.map(i => i.cardId), inputText);
+      const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
+      const recordedCards: StoredChoiceCard[] = [];
+      const submissions: ChoiceSubmission[] = [];
+      for (const item of items) {
+        const original = doc.cards[item.cardId];
+        if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
+        if (original.submission) {
+          const delivery = choiceDeliveryOf(original.submission);
+          if (delivery === "sent") throw new Error(`卡片 ${item.cardId} 已完成提交`);
+          if (delivery === "pending") throw new Error(`卡片 ${item.cardId} 正在发送中，请稍候`);
+          // Failed retry: preserve the user's original recorded answer, re-arm delivery pending with the same messageId.
+          const retrySubmission: ChoiceSubmission = { ...original.submission, delivery: "pending", sendFailed: false };
+          const retryCard: StoredChoiceCard = { ...original, submission: retrySubmission };
+          cards[item.cardId] = retryCard;
+          recordedCards.push(retryCard);
+          submissions.push(retrySubmission);
+          continue;
+        }
+        if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
+        if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
+        const action = original.actions.find(a => a.id === item.actionId);
+        if (!action) throw new Error(`动作 ${item.actionId} 不存在于卡片 ${item.cardId}`);
+        const itemIds = new Set(original.items.map(i => i.id));
+        for (const id of item.selectedIds) {
+          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${item.cardId}`);
+        }
+        const mode = original.mode ?? "multi";
+        const cleanNote = typeof item.note === "string" ? item.note.trim().slice(0, MAX_NOTE_LENGTH) : "";
+        const submits = actionSubmitsSelections(action);
+        if (mode === "single" && item.selectedIds.length > 1) throw new Error(`单选卡片 ${item.cardId} 最多只能选择 1 项`);
+        if (mode === "text") {
+          if (submits && (original.noteRequired ?? true) && cleanNote.length === 0) {
+            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
+          }
+        } else if (submits && item.selectedIds.length === 0) {
+          throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
+        }
+        const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
+        const submission: ChoiceSubmission = {
+          action: item.actionId,
+          selectedIds: effectiveSelected,
+          ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
+          messageId,
+          submittedAt: now,
+          delivery: "pending",
+          sendFailed: false,
+        };
+        const recordedCard: StoredChoiceCard = { ...original, submission };
+        cards[item.cardId] = recordedCard;
+        recordedCards.push(recordedCard);
+        submissions.push(submission);
+      }
+      const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: now };
+      const mergedText = buildChoiceBatchSubmitMessage(recordedCards.map((card, index) => ({ card, submission: submissions[index]! })), inputText);
+      if (this.batchPayloads.size >= 64 && !this.batchPayloads.has(messageId)) {
+        const oldest = this.batchPayloads.keys().next().value as string | undefined;
+        if (oldest !== undefined) this.batchPayloads.delete(oldest);
+      }
+      this.batchPayloads.set(messageId, mergedText);
+      const extra = await hooks?.augmentStageOne?.(recordedDoc, recordedCards, submissions, now);
+      await this.store.writeDocLocked(agentId, recordedDoc, extra);
+      // Register one in-flight attempt per recorded card so concurrent startup/on-demand recovery joins this
+      // batch attempt instead of re-sending an individual card message while the merged send is in flight.
+      const attempts: Array<{ key: string; attempt: DeliveryAttempt }> = [];
+      for (const recordedCard of recordedCards) {
+        const key = this.attemptKey(agentId, recordedCard.cardId);
+        if (this.inFlight.has(key)) continue;
+        const attempt = this.createAttempt();
+        this.inFlight.set(key, attempt);
+        attempts.push({ key, attempt });
+      }
+      return { kind: "pending", messageId, text: mergedText, cards: recordedCards, submissions, attempts };
+    });
+    if (prepared.kind === "sent") {
+      return { ok: true, delivery: "sent", messageId: prepared.messageId, text: prepared.text, views: prepared.views, idempotent: true };
+    }
+    // R174 r2: do NOT broadcast a pending "sending" choice state before the single merged send settles.
+    // QA reconcile intentionally treats a persisted pending submission as user consumption; broadcasting here
+    // would advance QA/readUpToSeq before delivery is known. Final sent/failed transitions below notify once.
+    let finalViews: ChoiceCardView[] = prepared.cards.map((card, index) => this.submissionView(card, prepared.submissions[index]!, "pending"));
+    try {
+      let sendError: unknown = undefined;
+      try {
+        await this.sendOutsideLock(agentId, prepared.text, prepared.messageId);
+      } catch (error) {
+        sendError = error;
+      }
+      if (sendError !== undefined) {
+        let treatAsDelivered = false;
+        if (isUncertainHostSendError(sendError)) {
+          const probe = await this.probeHostDelivery(agentId, prepared.messageId).catch(() => ({ status: "unknown" as const, reason: "probe_failed" as const, error: sendError }));
+          if (probe.status === "delivered" || probe.status === "queued") treatAsDelivered = true;
+        }
+        if (!treatAsDelivered) {
+          if (!this.disposed) this.warnSendFailure(agentId, items[0]!.cardId, sendError);
+          const failed = await this.markBatchFailed(agentId, prepared.messageId, prepared.cards, prepared.submissions);
+          finalViews = failed.views;
+          return {
+            ok: false, delivery: "failed", messageId: prepared.messageId, text: prepared.text, views: failed.views,
+            error: sendError instanceof Error ? sendError.message : String(sendError),
+          };
+        }
+      }
+      if (this.disposed) {
+        const views = prepared.cards.map((card, index) => this.submissionView(card, prepared.submissions[index]!, "pending"));
+        finalViews = views;
+        return { ok: false, delivery: "failed", messageId: prepared.messageId, text: prepared.text, views, error: "多选卡片回传等待已取消" };
+      }
+      const promoted = await this.promoteBatchSent(agentId, prepared.messageId, prepared.cards, prepared.submissions, hooks);
+      finalViews = promoted.views;
+      if (promoted.delivery === "sent") {
+        this.batchPayloads.delete(prepared.messageId);
+        return { ok: true, delivery: "sent", messageId: prepared.messageId, text: prepared.text, views: promoted.views };
+      }
+      return { ok: false, delivery: "failed", messageId: prepared.messageId, text: prepared.text, views: promoted.views, error: promoted.error };
+    } finally {
+      for (const { key, attempt } of prepared.attempts) {
+        const cardId = key.slice(key.indexOf("\u0000") + 1);
+        const view = finalViews.find(v => v.cardId === cardId);
+        if (view) this.finishAttempt(key, attempt, view);
+      }
+    }
+  }
+
+  private async promoteBatchSent(
+    agentId: string,
+    messageId: string,
+    fallbackCards: StoredChoiceCard[],
+    fallbackSubmissions: ChoiceSubmission[],
+    hooks?: ChoiceBatchStageHooks,
+  ): Promise<{ delivery: "sent" | "failed"; views: ChoiceCardView[]; error?: string }> {
+    try {
+      const outcome = await this.store.transaction(agentId, async () => {
+        const fresh = await this.store.readDocLocked(agentId);
+        const now = Date.now();
+        if (!fresh) {
+          return {
+            delivery: "sent" as const, changed: false,
+            views: fallbackCards.map((card, index) => this.submissionView(card, fallbackSubmissions[index]!, "sent", now)),
+          };
+        }
+        const nextCards: Record<string, StoredChoiceCard> = { ...fresh.cards };
+        const sentCards: StoredChoiceCard[] = [];
+        const sentSubs: ChoiceSubmission[] = [];
+        let changed = false;
+        for (let i = 0; i < fallbackCards.length; i += 1) {
+          const cardId = fallbackCards[i]!.cardId;
+          const freshCard = fresh.cards[cardId];
+          if (!freshCard) {
+            sentCards.push(fallbackCards[i]!);
+            sentSubs.push(fallbackSubmissions[i]!);
+            continue;
+          }
+          const current = freshCard.submission;
+          if (!current || current.messageId !== messageId) {
+            sentCards.push(freshCard);
+            sentSubs.push(current ?? fallbackSubmissions[i]!);
+            continue;
+          }
+          if (choiceDeliveryOf(current) === "sent") {
+            sentCards.push(freshCard);
+            sentSubs.push(current);
+            continue;
+          }
+          const sentCard: StoredChoiceCard = { ...freshCard, submission: { ...current, delivery: "sent", sendFailed: false } };
+          nextCards[cardId] = sentCard;
+          sentCards.push(sentCard);
+          sentSubs.push(sentCard.submission!);
+          changed = true;
+        }
+        const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
+        const extra = await hooks?.augmentSent?.(next, sentCards, sentSubs, now);
+        if (changed || extra !== undefined) await this.store.writeDocLocked(agentId, next, extra);
+        for (let i = 0; i < sentCards.length; i += 1) {
+          if (nextCards[sentCards[i]!.cardId] && changed) this.notifyDelivery(agentId, sentCards[i]!.cardId, "sent");
+        }
+        return {
+          delivery: "sent" as const, changed,
+          views: sentCards.map(card => deriveChoiceCardView(card, now, next.archivedAt !== null)),
+        };
+      });
+      if (outcome.changed) this.notifyChanged(agentId);
+      return { delivery: "sent", views: outcome.views };
+    } catch (error) {
+      if (!this.disposed) this.warnStateWriteFailure(agentId, fallbackCards[0]?.cardId ?? "batch", error);
+      return {
+        delivery: "failed",
+        views: fallbackCards.map((card, index) => this.submissionView(card, fallbackSubmissions[index]!, "pending")),
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private async markBatchFailed(
+    agentId: string,
+    messageId: string,
+    fallbackCards: StoredChoiceCard[],
+    fallbackSubmissions: ChoiceSubmission[],
+  ): Promise<{ delivery: "failed"; views: ChoiceCardView[] }> {
+    try {
+      const outcome = await this.store.transaction(agentId, async () => {
+        const fresh = await this.store.readDocLocked(agentId);
+        const now = Date.now();
+        if (!fresh) {
+          return {
+            changed: false,
+            views: fallbackCards.map((card, index) => this.submissionView(card, fallbackSubmissions[index]!, "failed", now)),
+          };
+        }
+        const nextCards: Record<string, StoredChoiceCard> = { ...fresh.cards };
+        const failedCards: StoredChoiceCard[] = [];
+        let changed = false;
+        for (let i = 0; i < fallbackCards.length; i += 1) {
+          const cardId = fallbackCards[i]!.cardId;
+          const freshCard = fresh.cards[cardId];
+          if (!freshCard) {
+            failedCards.push({ ...fallbackCards[i]!, submission: { ...fallbackSubmissions[i]!, delivery: "failed", sendFailed: true } });
+            continue;
+          }
+          const current = freshCard.submission;
+          if (!current || current.messageId !== messageId) {
+            failedCards.push(freshCard);
+            continue;
+          }
+          const delivery = choiceDeliveryOf(current);
+          if (delivery === "sent" || delivery === "failed") {
+            failedCards.push(freshCard);
+            continue;
+          }
+          const failedCard: StoredChoiceCard = { ...freshCard, submission: { ...current, delivery: "failed", sendFailed: true } };
+          nextCards[cardId] = failedCard;
+          failedCards.push(failedCard);
+          changed = true;
+        }
+        const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
+        if (changed) await this.store.writeDocLocked(agentId, next);
+        if (changed) {
+          for (const card of failedCards) {
+            if (nextCards[card.cardId]?.submission?.messageId === messageId) this.notifyDelivery(agentId, card.cardId, "failed");
+          }
+        }
+        const at = Date.now();
+        return { changed, views: failedCards.map(card => deriveChoiceCardView(card, at, next.archivedAt !== null)) };
+      });
+      if (outcome.changed) this.notifyChanged(agentId);
+      return { delivery: "failed", views: outcome.views };
+    } catch (error) {
+      if (!this.disposed) this.warnStateWriteFailure(agentId, fallbackCards[0]?.cardId ?? "batch", error);
+      const now = Date.now();
+      return {
+        delivery: "failed",
+        views: fallbackCards.map((card, index) => this.submissionView(card, fallbackSubmissions[index]!, "failed", now)),
+      };
+    }
+  }
+
   private async runSendAttempt(key: string, attempt: DeliveryAttempt, card: StoredChoiceCard, submission: ChoiceSubmission): Promise<void> {
     const agentId = key.split("\u0000")[0]!;
     const cardId = key.split("\u0000")[1]!;
@@ -800,6 +1146,7 @@ export class ChoiceService {
     }
     await Promise.allSettled(attempts.map(attempt => attempt.promise));
     this.inFlight.clear();
+    this.batchPayloads.clear();
     this.sendFailureWarned.clear();
     this.recoveryWarned.clear();
     this.scanInFlight = null;

@@ -314,6 +314,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     log: options.log ?? (() => {}),
     onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
     submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),
+    submitBatchCards: (agentId, cards, text, hooks) => choices.submitBatchForQa(paseo.api as any, agentId, cards, text, hooks),
   });
   choices = createChoiceHandlers({
     tx,

@@ -11,6 +11,11 @@ export interface ChoiceDraft {
   text: string;
   /** multi/single 模式可选补充说明输入框内容。 */
   note: string;
+  /**
+   * R174 r2: locally toggled non-primary business secondary action (e.g. revise_only). Null means the card's
+   * default primary confirm action is the pending draft choice. This is draft state only — never an RPC.
+   */
+  selectedSecondaryActionId: string | null;
   /** 草稿所属卡片内容签名（同 cardId 被重建/换模式时自动作废旧草稿）。 */
   signature: string;
 }
@@ -34,7 +39,7 @@ export function defaultChoiceDraft(mode: string | undefined, items: ReadonlyArra
   } else if (!mode || mode === "multi") {
     selectedIds = items.filter(item => item.defaultChecked === true).map(item => item.id);
   }
-  return { selectedIds, text: "", note: "", signature };
+  return { selectedIds, text: "", note: "", selectedSecondaryActionId: null, signature };
 }
 
 export function subscribeChoiceDrafts(listener: () => void): () => void {
@@ -50,13 +55,13 @@ function sameDraft(a: ChoiceDraft, b: ChoiceDraft): boolean {
   if (a === b) return true;
   if (a.selectedIds.length !== b.selectedIds.length) return false;
   for (let i = 0; i < a.selectedIds.length; i += 1) if (a.selectedIds[i] !== b.selectedIds[i]) return false;
-  return a.text === b.text && a.note === b.note && a.signature === b.signature;
+  return a.text === b.text && a.note === b.note && (a.selectedSecondaryActionId ?? null) === (b.selectedSecondaryActionId ?? null) && a.signature === b.signature;
 }
 
 export function setChoiceDraft(key: string, draft: ChoiceDraft): void {
   const previous = drafts.get(key);
   if (previous && sameDraft(previous, draft)) return;
-  drafts.set(key, { selectedIds: [...draft.selectedIds], text: draft.text, note: draft.note, signature: draft.signature });
+  drafts.set(key, { selectedIds: [...draft.selectedIds], text: draft.text, note: draft.note, selectedSecondaryActionId: draft.selectedSecondaryActionId ?? null, signature: draft.signature });
   emit();
 }
 

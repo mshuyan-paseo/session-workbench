@@ -3,7 +3,7 @@ import { buildChoicePrompt, CHOICES_METADATA_KEY, choicesRpc, shouldInjectChoice
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { createChoiceTools, type ChoiceToolDelegates } from "./agent-tools.ts";
-import { ChoiceService, type ChoiceRecoveryAgent } from "./service.ts";
+import { ChoiceService, type ChoiceBatchCardInput, type ChoiceBatchOutcome, type ChoiceBatchStageHooks, type ChoiceRecoveryAgent } from "./service.ts";
 import { ChoiceStore } from "./store.ts";
 import { probeChoiceTimelineDelivery } from "./delivery-probe.ts";
 
@@ -140,6 +140,14 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       note: string | undefined,
       hooks: import("./service.ts").ChoiceSubmitStageHooks,
     ) => (await ensure(paseo)).submit(agentId, cardId, actionId, selectedIds, note, hooks),
+    /** R174 r2: QA 专注页 submit_batch 复用同一 ChoiceService 的单事务多卡校验 + 唯一合并消息两阶段投递。 */
+    submitBatchForQa: async (
+      paseo: PaseoApi,
+      agentId: string,
+      items: readonly ChoiceBatchCardInput[],
+      text: string | undefined,
+      hooks: ChoiceBatchStageHooks,
+    ): Promise<ChoiceBatchOutcome> => (await ensure(paseo)).submitBatch(agentId, items, text, hooks),
     /** R110：index.server 绑定宿主后 await 此入口，完成启动扫描后才继续（测试可确定性等待）。 */
     recoverPending: async (paseo: PaseoApi): Promise<void> => {
       if (disposed) return;

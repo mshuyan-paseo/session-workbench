@@ -1,0 +1,962 @@
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
+import { useRpc, useAgent, type PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { formatSubmission, type Anchor, type Annotation, type Scope } from "../../shared/model.ts";
+import {
+  CHOICES_METADATA_KEY, actionSubmitsSelections, choicesDocSchema, deriveChoiceCardView, isLocalDeferPlaceholder,
+  type ChoiceCardView, type ChoicesDoc, type StoredChoiceCard,
+} from "../../shared/choices.ts";
+import {
+  QA_TOPICS_METADATA_KEY, parseQaDocStrict, qaControlRpc,
+  type QaDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
+} from "../../shared/qa-contract.ts";
+import { projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
+import { formatDisplayError } from "../../shared/sanitize.ts";
+import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice-card.tsx";
+import { choiceDraftKey, clearChoiceDraft } from "../choices/draft-store.ts";
+import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
+import { QaImageLightbox } from "./qa-image-lightbox.tsx";
+import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
+import {
+  useKeyboardInset, fontOf, QA_ANNOTATION_OWNER, qaFocusAnnotationMessageId, QaAnnotatedText,
+} from "./qa-focus-shared.tsx";
+import { subscribeQaKeydown } from "./web.ts";
+import type { PluginRuntime } from "../annotations/runtime.ts";
+import type { AnnotationSession } from "../annotations/sessions.ts";
+import { EditorModal } from "../annotations/editor-modal.tsx";
+import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
+
+export type QaFocusScreenProps = PluginScreenProps & { runtime?: PluginRuntime };
+
+interface PreviewImage { uri: string; alt: string; fileName?: string; }
+
+const NO_ANNOTATION_SUBSCRIBE = () => () => {};
+const NO_ANNOTATION_SNAPSHOT = () => 0;
+const MAX_TIMER_MS = 2_147_483_000;
+
+type RoundsState = {
+  rounds: QaRenderedRound[];
+  nextCursor: string | null;
+  loadState: "loading" | "ready" | "error";
+  error: string | null;
+  contextComplete: boolean;
+  revision: number;
+};
+
+function pendingCardsOfTopic(topic: QaTopic, choices: ChoicesDoc | null, at: number): StoredChoiceCard[] {
+  if (!topic.awaiting) return [];
+  const cards = choices?.cards;
+  if (!cards) return [];
+  const out: StoredChoiceCard[] = [];
+  for (const id of topic.awaiting.cardIds) {
+    const card = cards[id];
+    if (!card) continue;
+    if (!(card.expiresAt > at)) continue;
+    const state = deriveChoiceCardView(card, at, false).state;
+    if (state === "awaiting" || state === "send_failed") out.push(card);
+  }
+  return out;
+}
+
+/** R174 r2 opening snapshot predicate: unfinished cursor entry OR still has a pending card. */
+export function qaEntryIncomplete(topic: QaTopic, doc: Pick<QaDoc, "readUpToSeq"> | null, choices: ChoicesDoc | null, at: number): boolean {
+  const awaiting = topic.awaiting;
+  const hasPending = awaiting !== null && awaiting.expiresAt > at && awaiting.cardIds.length > 0
+    && (choices === null || pendingCardsOfTopic(topic, choices, at).length > 0);
+  if (hasPending) return true;
+  // Completed/read history (including legacy settled topics when readUpToSeq is still absent) never resurrects.
+  return topic.unreadAssistant === true && qaEntrySeqOf(topic) > qaReadUpToSeq(doc ?? undefined);
+}
+
+/** Pure opening snapshot helper (chronological curated order). */
+export function computeQaFocusEntrySnapshot(doc: QaDoc | null, choices: ChoicesDoc | null, at: number): string[] {
+  if (!doc) return [];
+  return projectQaCuratedStream(doc)
+    .filter(entry => qaEntryIncomplete(entry.topic, doc, choices, at))
+    .map(entry => entry.topicId);
+}
+
+function sameDraftState(a: QaFocusCardDraftState, b: QaFocusCardDraftState): boolean {
+  return a.cardId === b.cardId && a.mode === b.mode && a.filled === b.filled && a.text === b.text && a.note === b.note
+    && (a.selectedSecondaryActionId ?? null) === (b.selectedSecondaryActionId ?? null)
+    && a.error === b.error && a.busy === b.busy && a.selectedIds.length === b.selectedIds.length
+    && a.selectedIds.every((id, i) => id === b.selectedIds[i]);
+}
+
+/**
+ * R174 r2 unified focus page over the single curated Q&A stream.
+ *  - entry snapshot at open: only entrySeq > readUpToSeq || hasPendingCard; completed history never rendered;
+ *  - in-session retention: initial snapshot ∪ new arrivals stay on this screen after explicit completion (已提交/已读);
+ *  - every card is a local draft form; the bottom 发送 is the only send outlet -> qa.control submit_batch;
+ *  - no implicit markRead (scroll/leave/select are inert); explicit 发送 / ✓已读 are the only consumption buttons;
+ *  - success never remounts/resets the ScrollView or auto-scrolls; the top locator jumps only when tapped.
+ */
+export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, runtime }: QaFocusScreenProps) {
+  const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
+  const hostId = (host as { id?: string } | undefined)?.id ?? "web";
+  const compact = Boolean((layout as any)?.compact);
+  const keyboardInset = useKeyboardInset();
+  const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
+  const rpc = useRpc(qaControlRpc);
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+
+  const metadata = useAgent(resolvedAgentId, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
+  const annotationWorkspaceId = useAgent(resolvedAgentId, (agent: any) => agent?.workspaceId) as string | undefined;
+  const annotationScope = useMemo<Scope | null>(() => (
+    runtime && resolvedAgentId && annotationWorkspaceId
+      ? { serverId: hostId, agentId: resolvedAgentId, workspaceId: annotationWorkspaceId }
+      : null
+  ), [runtime, resolvedAgentId, annotationWorkspaceId, hostId]);
+  const annotationSession: AnnotationSession | null = runtime && annotationScope ? runtime.registry.get(annotationScope) : null;
+  const annotationRevision = useSyncExternalStore(
+    annotationSession ? annotationSession.subscribe : NO_ANNOTATION_SUBSCRIBE,
+    annotationSession ? () => annotationSession.revision : NO_ANNOTATION_SNAPSHOT,
+    annotationSession ? () => annotationSession.revision : NO_ANNOTATION_SNAPSHOT,
+  );
+  void annotationRevision;
+  const annotationCleanupSkipsRef = useRef<SkippedAnnotationCleanup[]>([]);
+  const webPaneRef = useRef<any>(null);
+  useEffect(() => {
+    if (!annotationSession) return undefined;
+    const release = annotationSession.retain();
+    void annotationSession.load().catch(() => { /* surfaced through session.error */ });
+    return release;
+  }, [annotationSession]);
+  const openAnnotationEditor = useCallback((anchor: Anchor, note?: Annotation) => {
+    if (!runtime || !annotationScope) return;
+    runtime.editor.openEditor(annotationScope, anchor, note, QA_ANNOTATION_OWNER);
+  }, [runtime, annotationScope]);
+
+  const rawQa = metadata?.[QA_TOPICS_METADATA_KEY];
+  const qaDoc = useMemo<QaDoc | null>(() => (rawQa === undefined || rawQa === null ? null : parseQaDocStrict(rawQa, resolvedAgentId)), [rawQa, resolvedAgentId]);
+  const choicesDoc = useMemo<ChoicesDoc | null>(() => {
+    const raw = metadata?.[CHOICES_METADATA_KEY];
+    if (raw === undefined || raw === null) return null;
+    const parsed = choicesDocSchema.safeParse(raw);
+    return parsed.success && parsed.data.agentId === resolvedAgentId ? parsed.data : null;
+  }, [metadata, resolvedAgentId]);
+
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    setTickNow(Date.now());
+    const earliest = qaDoc?.review.earliestExpiresAt ?? null;
+    if (earliest === null) return undefined;
+    const delay = earliest - Date.now();
+    if (delay <= 0) return undefined;
+    const timer = setTimeout(() => setTickNow(Date.now()), Math.min(delay + 10, MAX_TIMER_MS));
+    return () => clearTimeout(timer);
+  }, [qaDoc?.review.earliestExpiresAt, qaDoc?.updatedAt]);
+
+  const stream = useMemo(() => projectQaCuratedStream(qaDoc), [qaDoc]);
+  const initialSnapshotRef = useRef<{ knownRevisions: Map<string, number> } | null>(null);
+  const retainedSetRef = useRef<Set<string>>(new Set());
+  const [retainedIds, setRetainedIds] = useState<string[]>(() => {
+    if (!qaDoc) return [];
+    const ids = computeQaFocusEntrySnapshot(qaDoc, choicesDoc, Date.now());
+    initialSnapshotRef.current = { knownRevisions: new Map(projectQaCuratedStream(qaDoc).map(e => [e.topicId, e.topic.revision])) };
+    retainedSetRef.current = new Set(ids);
+    return ids;
+  });
+
+  // Lock the open snapshot once metadata is available, then append only genuinely new/updated arrivals for this visit.
+  useEffect(() => {
+    if (!qaDoc) return;
+    if (initialSnapshotRef.current === null) {
+      const ids = computeQaFocusEntrySnapshot(qaDoc, choicesDoc, tickNow);
+      initialSnapshotRef.current = { knownRevisions: new Map(projectQaCuratedStream(qaDoc).map(e => [e.topicId, e.topic.revision])) };
+      retainedSetRef.current = new Set(ids);
+      setRetainedIds(ids);
+      return;
+    }
+    const known = initialSnapshotRef.current.knownRevisions;
+    const additions: string[] = [];
+    for (const entry of projectQaCuratedStream(qaDoc)) {
+      if (retainedSetRef.current.has(entry.topicId)) continue;
+      if (!qaEntryIncomplete(entry.topic, qaDoc, choicesDoc, tickNow)) continue;
+      const openRevision = known.get(entry.topicId);
+      if (openRevision === undefined || entry.topic.revision !== openRevision) additions.push(entry.topicId);
+    }
+    if (additions.length > 0) {
+      for (const id of additions) retainedSetRef.current.add(id);
+      setRetainedIds([...retainedSetRef.current]);
+    }
+  }, [qaDoc, choicesDoc, tickNow]);
+
+  const visibleEntries = useMemo(() => stream.filter(entry => retainedSetRef.current.has(entry.topicId)), [stream, retainedIds]);
+  const hasFocusContent = visibleEntries.length > 0;
+
+  useEffect(() => {
+    if (!hasFocusContent || !runtime || !annotationSession || !annotationScope) return undefined;
+    const releaseHost = runtime.editor.activateHost(QA_ANNOTATION_OWNER);
+    return () => {
+      releaseHost();
+      if (runtime.editor.getEditing()?.owner === QA_ANNOTATION_OWNER) runtime.editor.closeEditor();
+    };
+  }, [hasFocusContent, runtime, annotationSession, annotationScope]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !runtime || !annotationScope) return;
+    const el = webPaneRef.current as any;
+    try {
+      const serialized = JSON.stringify(annotationScope);
+      if (el?.dataset) { el.dataset.caScope = serialized; el.dataset.caOwner = runtime.instanceId; }
+      else if (typeof el?.setAttribute === "function") { el.setAttribute("data-ca-scope", serialized); el.setAttribute("data-ca-owner", runtime.instanceId); }
+    } catch { /* non-DOM test doubles keep declarative markers only */ }
+  }, [runtime, annotationScope]);
+
+  /* ----------------------------- optimistic in-session completion ----------------------------- */
+  const [optimisticCards, setOptimisticCards] = useState<Record<string, { action: string; selectedIds: string[]; note?: string; submittedAt: number }>>({});
+  const [optimisticRead, setOptimisticRead] = useState<Record<string, true>>({});
+  const effectiveCardView = useCallback((card: StoredChoiceCard): ChoiceCardView => {
+    const optimistic = optimisticCards[card.cardId];
+    if (optimistic && (!card.submission || card.submission.sendFailed === true)) {
+      const projection: StoredChoiceCard = {
+        ...card,
+        submission: {
+          action: optimistic.action, selectedIds: [...optimistic.selectedIds],
+          ...(optimistic.note ? { note: optimistic.note } : {}),
+          messageId: "optimistic-batch", submittedAt: optimistic.submittedAt, delivery: "sent", sendFailed: false,
+        },
+      };
+      return deriveChoiceCardView(projection, tickNow, false);
+    }
+    return deriveChoiceCardView(card, tickNow, false);
+  }, [optimisticCards, tickNow]);
+
+  const pendingCardsFor = useCallback((topic: QaTopic): StoredChoiceCard[] => {
+    if (!topic.awaiting || !choicesDoc) return [];
+    const out: StoredChoiceCard[] = [];
+    for (const id of topic.awaiting.cardIds) {
+      const card = choicesDoc.cards[id];
+      if (!card) continue;
+      if (optimisticCards[id]) continue;
+      if (!(card.expiresAt > tickNow)) continue;
+      const state = deriveChoiceCardView(card, tickNow, false).state;
+      if (state === "awaiting" || state === "send_failed") out.push(card);
+    }
+    return out;
+  }, [choicesDoc, optimisticCards, tickNow]);
+
+  // Cards ever seen pending on a retained entry stay rendered in place after server completion (已提交 summary).
+  const entryCardsRef = useRef<Map<string, string[]>>(new Map());
+  const cardsForEntry = (entry: QaCuratedEntry): StoredChoiceCard[] => {
+    const cards = choicesDoc?.cards;
+    if (!cards) return [];
+    let list = entryCardsRef.current.get(entry.topicId);
+    if (!list) { list = []; entryCardsRef.current.set(entry.topicId, list); }
+    for (const id of entry.topic.awaiting?.cardIds ?? []) {
+      if (cards[id] && !list.includes(id)) list.push(id);
+    }
+    return list.map(id => cards[id]).filter(Boolean) as StoredChoiceCard[];
+  };
+
+  /* ----------------------------- per-entry rounds loading ----------------------------- */
+  const [roundsByTopic, setRoundsByTopic] = useState<Record<string, RoundsState>>({});
+  const roundsRef = useRef(roundsByTopic);
+  roundsRef.current = roundsByTopic;
+  const roundSeqRef = useRef<Record<string, number>>({});
+  const fetchTopicRounds = useCallback((topic: QaTopic, preserve: boolean) => {
+    const topicId = topic.topicId;
+    const seq = (roundSeqRef.current[topicId] ?? 0) + 1;
+    roundSeqRef.current[topicId] = seq;
+    setRoundsByTopic(prev => {
+      const cur = prev[topicId];
+      if (cur && preserve) return { ...prev, [topicId]: { ...cur, revision: topic.revision, error: null, loadState: "ready" } };
+      return { ...prev, [topicId]: { rounds: [], nextCursor: null, loadState: "loading", error: null, contextComplete: cur?.contextComplete ?? true, revision: topic.revision } };
+    });
+    (async () => {
+      try {
+        const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId });
+        if (seq !== roundSeqRef.current[topicId]) return;
+        if (!res || res.ok !== true) {
+          setRoundsByTopic(prev => {
+            const cur = prev[topicId];
+            if (!cur) return prev;
+            return { ...prev, [topicId]: { ...cur, loadState: "error", error: typeof res?.error === "string" ? res.error : "原文加载失败" } };
+          });
+          return;
+        }
+        setRoundsByTopic(prev => {
+          const cur = prev[topicId];
+          if (!cur || cur.revision !== topic.revision) return prev;
+          return {
+            ...prev,
+            [topicId]: {
+              rounds: Array.isArray(res.rounds) ? res.rounds : [],
+              nextCursor: typeof res.nextCursor === "string" ? res.nextCursor : null,
+              loadState: "ready", error: null, contextComplete: res.contextComplete !== false, revision: topic.revision,
+            },
+          };
+        });
+      } catch (error) {
+        if (seq !== roundSeqRef.current[topicId]) return;
+        setRoundsByTopic(prev => {
+          const cur = prev[topicId];
+          if (!cur) return prev;
+          return { ...prev, [topicId]: { ...cur, loadState: "error", error: formatDisplayError(error) } };
+        });
+      }
+    })();
+  }, [resolvedAgentId]);
+
+  useEffect(() => {
+    if (!hasFocusContent) return;
+    for (const entry of visibleEntries) {
+      const topic = entry.topic;
+      const cur = roundsRef.current[topic.topicId];
+      if (cur && cur.revision === topic.revision) continue;
+      fetchTopicRounds(topic, Boolean(cur));
+    }
+  }, [visibleEntries, hasFocusContent, fetchTopicRounds]);
+
+  const loadMoreTopic = useCallback(async (topic: QaTopic) => {
+    const topicId = topic.topicId;
+    const cur = roundsRef.current[topicId];
+    if (!cur || !cur.nextCursor || cur.loadState === "loading") return;
+    const seq = roundSeqRef.current[topicId] ?? 0;
+    setRoundsByTopic(prev => {
+      const current = prev[topicId];
+      if (!current) return prev;
+      return { ...prev, [topicId]: { ...current, loadState: "loading", error: null } };
+    });
+    try {
+      const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "get_topic", topicId, cursor: cur.nextCursor });
+      if (seq !== (roundSeqRef.current[topicId] ?? 0)) return;
+      if (!res || res.ok !== true) {
+        setRoundsByTopic(prev => ({ ...prev, [topicId]: { ...prev[topicId]!, loadState: "error", error: typeof res?.error === "string" ? res.error : "原文加载失败" } }));
+        return;
+      }
+      setRoundsByTopic(prev => {
+        const current = prev[topicId];
+        if (!current) return prev;
+        const seen = new Set(current.rounds.map(r => r.turnId));
+        const appended = (Array.isArray(res.rounds) ? res.rounds as QaRenderedRound[] : []).filter(r => !seen.has(r.turnId));
+        return {
+          ...prev,
+          [topicId]: {
+            ...current, rounds: [...current.rounds, ...appended],
+            nextCursor: typeof res.nextCursor === "string" ? res.nextCursor : null,
+            contextComplete: res.contextComplete !== false, loadState: "ready", error: null,
+          },
+        };
+      });
+    } catch (error) {
+      if (seq !== (roundSeqRef.current[topicId] ?? 0)) return;
+      setRoundsByTopic(prev => ({ ...prev, [topicId]: { ...prev[topicId]!, loadState: "error", error: formatDisplayError(error) } }));
+    }
+  }, [resolvedAgentId]);
+
+  /* ----------------------------- scroll + draft aggregation ----------------------------- */
+  const scrollRef = useRef<any>(null);
+  const scrollOffsetRef = useRef(0);
+  const scrollViewportHeightRef = useRef(0);
+  const scrollContentHeightRef = useRef(0);
+  const cardLayoutsRef = useRef<Record<string, { y: number; height: number; topicId: string }>>({});
+  const entryOffsetsRef = useRef<Record<string, { y: number; height: number }>>({});
+  const autoPositionReleasedRef = useRef(false);
+  const autoPositionedRef = useRef(false);
+  const submitStartedRef = useRef(false);
+  const focusedInputRef = useRef<null | "card" | "followup">(null);
+  const inputScrollHandleRef = useRef<{ kind: "raf" | "timeout"; id: any } | null>(null);
+  const relaxAutoPosition = useCallback(() => {
+    autoPositionReleasedRef.current = true;
+    autoPositionedRef.current = true;
+  }, []);
+
+  const [cardDrafts, setCardDrafts] = useState<Record<string, QaFocusCardDraftState>>({});
+  const handleDraftChange = useCallback((next: QaFocusCardDraftState) => {
+    setCardDrafts(prev => {
+      const cur = prev[next.cardId];
+      if (cur && sameDraftState(cur, next)) return prev;
+      return { ...prev, [next.cardId]: next };
+    });
+  }, []);
+
+  const allVisiblePending = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
+  const pendingCount = allVisiblePending.length;
+  const hasPending = pendingCount > 0;
+  const filledPending = allVisiblePending.filter(card => cardDrafts[card.cardId]?.filled === true);
+  const unreadPureTopics = visibleEntries
+    .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !optimisticRead[entry.topicId])
+    .map(entry => entry.topic);
+  const annotationDrafts: Annotation[] = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
+  const annotationError = annotationSession?.error ?? "";
+
+  const maybeAutoPosition = useCallback((animated = false) => {
+    if (autoPositionReleasedRef.current || autoPositionedRef.current || submitStartedRef.current) return;
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    try {
+      const firstPending = allVisiblePending[0];
+      const firstLayout = firstPending ? cardLayoutsRef.current[firstPending.cardId] : undefined;
+      const y = firstLayout ? firstLayout.y + (entryOffsetsRef.current[firstLayout.topicId]?.y ?? 0) : undefined;
+      if (firstPending && y !== undefined && Number.isFinite(y) && typeof scroll.scrollTo === "function") {
+        scroll.scrollTo({ x: 0, y: Math.max(0, y - 12), animated });
+        autoPositionedRef.current = true;
+        return;
+      }
+      if (!firstPending && visibleEntries.length > 0 && visibleEntries.every(entry => {
+        const st = roundsRef.current[entry.topicId];
+        return st && st.loadState === "ready" && st.nextCursor === null;
+      }) && typeof scroll.scrollToEnd === "function") {
+        scroll.scrollToEnd({ animated });
+        autoPositionedRef.current = true;
+      }
+    } catch { /* structural host without imperative scroll */ }
+  }, [allVisiblePending, visibleEntries]);
+
+  const scrollToNextPending = useCallback((animated = true) => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    const candidates = allVisiblePending
+      .map(card => {
+        const layout = cardLayoutsRef.current[card.cardId];
+        if (!layout) return null;
+        const absoluteY = layout.y + (entryOffsetsRef.current[layout.topicId]?.y ?? 0);
+        return Number.isFinite(absoluteY) ? { y: absoluteY, height: layout.height } : null;
+      })
+      .filter((layout): layout is { y: number; height: number } => layout !== null);
+    try {
+      if (candidates.length > 0) {
+        const current = scrollOffsetRef.current;
+        const next = candidates.find(layout => layout.y > current + 8) ?? candidates[0]!;
+        if (typeof scroll.scrollTo === "function") {
+          autoPositionReleasedRef.current = true;
+          autoPositionedRef.current = true;
+          scroll.scrollTo({ x: 0, y: Math.max(0, next.y - 12), animated });
+          return;
+        }
+      }
+      scroll.scrollToEnd?.({ animated });
+    } catch { /* ignore */ }
+  }, [allVisiblePending]);
+
+  const cancelPendingInputScroll = useCallback(() => {
+    const pending = inputScrollHandleRef.current;
+    if (!pending) return;
+    const g = globalThis as any;
+    try {
+      if (pending.kind === "raf" && typeof g.cancelAnimationFrame === "function") g.cancelAnimationFrame(pending.id);
+      else clearTimeout(pending.id);
+    } catch { /* ignore */ }
+    inputScrollHandleRef.current = null;
+  }, []);
+  const scrollFocusedInputIntoView = useCallback((animated = true) => {
+    cancelPendingInputScroll();
+    const g = globalThis as any;
+    const run = () => {
+      inputScrollHandleRef.current = null;
+      const scroll = scrollRef.current;
+      if (!scroll) return;
+      try { scroll.scrollToEnd?.({ animated }); } catch { /* ignore */ }
+    };
+    if (typeof g.requestAnimationFrame === "function") {
+      const id = g.requestAnimationFrame(run);
+      inputScrollHandleRef.current = { kind: "raf", id };
+    } else {
+      const id = setTimeout(run, 0);
+      inputScrollHandleRef.current = { kind: "timeout", id };
+    }
+  }, [cancelPendingInputScroll]);
+  useEffect(() => () => { cancelPendingInputScroll(); }, [cancelPendingInputScroll]);
+  const handleCardInputFocus = useCallback(() => { focusedInputRef.current = "card"; scrollFocusedInputIntoView(true); }, [scrollFocusedInputIntoView]);
+  const handleCardInputBlur = useCallback(() => { if (focusedInputRef.current === "card") focusedInputRef.current = null; }, []);
+  const handleFollowupInputFocus = useCallback(() => { focusedInputRef.current = "followup"; scrollFocusedInputIntoView(true); }, [scrollFocusedInputIntoView]);
+  const handleFollowupInputBlur = useCallback(() => { if (focusedInputRef.current === "followup") focusedInputRef.current = null; }, []);
+
+  /* ----------------------------- explicit bottom send / read ----------------------------- */
+  const [followText, setFollowText] = useState("");
+  const followInputRef = useRef<any>(null);
+  const [busy, setBusy] = useState<"send" | "read" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewImage | null>(null);
+  const sendDisabled = busy !== null || (filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0);
+  const readDisabled = busy !== null || unreadPureTopics.length === 0;
+
+  const leave = useCallback(() => {
+    try { navigation?.openAgent({ agentId: resolvedAgentId, serverId: hostId }); } catch { /* old host without navigation */ }
+  }, [navigation, resolvedAgentId, hostId]);
+
+  const buildCardPayload = (card: StoredChoiceCard, draft: QaFocusCardDraftState) => {
+    const actions = card.actions.filter(a => !isLocalDeferPlaceholder(a));
+    const primary = actions.find(a => a.kind === "primary") ?? actions.find(a => actionSubmitsSelections(a)) ?? actions[0];
+    const secondaryId = draft.selectedSecondaryActionId;
+    const secondary = secondaryId
+      ? card.actions.find(a => a.id === secondaryId && a.kind === "secondary" && !isLocalDeferPlaceholder(a))
+      : undefined;
+    const action = secondary ?? primary;
+    if (!action) return null;
+    const mode = card.mode ?? "multi";
+    const submits = actionSubmitsSelections(action);
+    const cleanNote = mode === "text" ? draft.text.trim().slice(0, 4000) : draft.note.trim().slice(0, 4000);
+    const validIds = new Set(card.items.map(item => item.id));
+    const selectedIds = mode === "text" || !submits ? [] : draft.selectedIds.filter(id => validIds.has(id));
+    return {
+      cardId: card.cardId,
+      actionId: action.id,
+      selectedIds,
+      ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
+    };
+  };
+
+  const sendBatch = useCallback(async () => {
+    if (busy !== null) return;
+    const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
+    const filledNow = pendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
+    const raw = followText;
+    const notesToSend = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
+    const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
+    const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
+    const hasRaw = raw.trim().length > 0;
+    if (filledNow.length === 0 && !withAnnotations && !hasRaw) return;
+    const cardsPayload: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }> = [];
+    for (const card of filledNow) {
+      const draft = cardDrafts[card.cardId];
+      if (!draft) continue;
+      const payload = buildCardPayload(card, draft);
+      if (payload) cardsPayload.push(payload);
+    }
+    if (cardsPayload.length === 0 && !withAnnotations && !hasRaw) return;
+    const sentDraftSnapshots = withAnnotations ? notesToSend.map(note => ({ id: note.id, revision: note.revision, question: note.question })) : [];
+    let payloadText: string | undefined;
+    if (withAnnotations) {
+      try {
+        payloadText = formatSubmission(raw, notesToSend, annotationBatchId!);
+      } catch (formatError) {
+        setError(formatDisplayError(formatError));
+        return;
+      }
+    } else if (hasRaw) {
+      payloadText = raw;
+    }
+    // Current-screen pure Q&A maximum entrySeq (entries with no pending card). Cards with pending cards are never consumed by cursor.
+    const pureSeqs = visibleEntries.filter(entry => pendingCardsFor(entry.topic).length === 0).map(entry => qaEntrySeqOf(entry.topic));
+    const consumeUnreadUpToSeq = pureSeqs.length > 0 ? Math.max(...pureSeqs) : undefined;
+    const submittedIds = new Set(cardsPayload.map(card => card.cardId));
+    const submitAt = Date.now();
+    submitStartedRef.current = true;
+    relaxAutoPosition();
+    setBusy("send");
+    setError(null);
+    try {
+      const res: any = await rpcRef.current({
+        agentId: resolvedAgentId, action: "submit_batch", cards: cardsPayload,
+        ...(payloadText !== undefined ? { text: payloadText } : {}),
+        ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
+      });
+      if (!res || res.ok !== true) {
+        setError(formatDisplayError(res?.error ?? "发送失败"));
+        return;
+      }
+      // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
+      if (withAnnotations && annotationSession && annotationScope) {
+        const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
+        annotationCleanupSkipsRef.current = cleanup.skipped;
+      }
+      setFollowText("");
+      for (const card of cardsPayload) clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, card.cardId));
+      setOptimisticCards(prev => {
+        const next = { ...prev };
+        for (const card of cardsPayload) {
+          next[card.cardId] = { action: card.actionId, selectedIds: [...card.selectedIds], ...(card.note !== undefined ? { note: card.note } : {}), submittedAt: submitAt };
+        }
+        return next;
+      });
+      setOptimisticRead(prev => {
+        const next = { ...prev };
+        for (const entry of visibleEntries) {
+          const pendingIds = pendingCardsFor(entry.topic).map(card => card.cardId);
+          const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id));
+          const pureConsumed = pendingIds.length === 0 && consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= consumeUnreadUpToSeq;
+          if (fullyByCards || pureConsumed) next[entry.topicId] = true;
+        }
+        return next;
+      });
+    } catch (e) {
+      setError(formatDisplayError(e));
+    } finally {
+      setBusy(null);
+    }
+  }, [busy, visibleEntries, pendingCardsFor, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition]);
+
+  const markVisibleRead = useCallback(async () => {
+    if (busy !== null) return;
+    const targets = visibleEntries
+      .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !optimisticRead[entry.topicId])
+      .map(entry => entry.topic);
+    if (targets.length === 0) return;
+    relaxAutoPosition();
+    setBusy("read");
+    setError(null);
+    try {
+      const consumed: string[] = [];
+      for (const target of targets) {
+        try {
+          const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "mark_read", topicId: target.topicId, expectedRevision: target.revision });
+          if (!res || res.ok !== true) {
+            setError(formatDisplayError(res?.error ?? "标已读失败"));
+            break;
+          }
+          consumed.push(target.topicId);
+        } catch (e) {
+          setError(formatDisplayError(e));
+          break;
+        }
+      }
+      if (consumed.length > 0) {
+        setOptimisticRead(prev => {
+          const next = { ...prev };
+          for (const id of consumed) next[id] = true;
+          return next;
+        });
+      }
+    } finally {
+      setBusy(null);
+    }
+  }, [busy, visibleEntries, pendingCardsFor, optimisticRead, resolvedAgentId, relaxAutoPosition]);
+
+  const sendBatchRef = useRef<() => Promise<void>>(async () => {});
+  sendBatchRef.current = sendBatch;
+  const canSendRef = useRef(false);
+  canSendRef.current = !sendDisabled;
+  useEffect(() => subscribeQaKeydown((event: any) => {
+    if (event?.key === "Escape") {
+      if (preview) { setPreview(null); event.preventDefault?.(); }
+      else { leave(); event.preventDefault?.(); }
+      return;
+    }
+    if ((event?.metaKey || event?.ctrlKey) && event?.key === "Enter") {
+      if (canSendRef.current) { event.preventDefault?.(); void sendBatchRef.current(); }
+    }
+  }), [preview, leave]);
+
+  /* ----------------------------- render ----------------------------- */
+  if (!qaDoc || qaDoc.archivedAt !== null) {
+    return (
+      <View testID="qa-focus-screen" style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, alignItems: "center", justifyContent: "center", padding: 24 }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH, textAlign: "center" }}>该问答事项不存在或暂不可用</Text>
+      </View>
+    );
+  }
+
+  if (visibleEntries.length === 0) {
+    return (
+      <View
+        ref={webPaneRef}
+        testID="qa-focus-screen"
+        onLayout={keyboardInset.onLayout}
+        style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, alignItems: "center", justifyContent: "center", padding: 24, paddingBottom: keyboardInset.paddingBottom }}
+      >
+        <Text testID="qa-focus-empty" style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH, textAlign: "center" }}>暂无未处理问答</Text>
+      </View>
+    );
+  }
+
+  const paddingX = compact ? 16 : 32;
+  const maxWidth = 860;
+  const annotationDraftsNow = annotationDrafts;
+  const webPaneAttrs = Platform.OS === "web" && runtime && annotationScope
+    ? { dataSet: { caScope: JSON.stringify(annotationScope), caOwner: runtime.instanceId } }
+    : {};
+
+  const renderBlock = (round: QaRenderedRound, block: QaRenderedBlock, index: number, topicId: string) => {
+    if (block.kind === "text") {
+      const messageId = qaFocusAnnotationMessageId(round.turnId, index);
+      const messageNotes = annotationDraftsNow.filter(note => note.anchor.messageId === messageId);
+      const annotatedBody = runtime && annotationScope && annotationSession && block.text.trim().length > 0
+        ? <QaAnnotatedText runtime={runtime} scope={annotationScope} notes={messageNotes} messageId={messageId} text={block.text} theme={theme} onOpenEditor={openAnnotationEditor} />
+        : <Markdown>{block.text}</Markdown>;
+      if (block.role === "user") {
+        return (
+          <View key={`${round.turnId}-${index}`} testID="qa-user-message" style={resolveUserBubbleStyle(theme, compact)}>
+            <Text testID="qa-user-label" style={resolveUserBubbleLabelStyle(theme)}>我</Text>
+            {annotatedBody}
+          </View>
+        );
+      }
+      return <View key={`${round.turnId}-${index}`} style={{ width: "100%", minWidth: 0 }}>{annotatedBody}</View>;
+    }
+    if (block.kind === "user_action") {
+      const lines: string[] = [];
+      if (block.selectedLabels.length > 0) lines.push(`你选择了：${block.selectedLabels.join("、")}`);
+      else if (block.textMode) lines.push(block.note ? `回答：${block.note}` : "已提交回答");
+      else if (block.actionLabel) lines.push(`你点了：${block.actionLabel}`);
+      if (block.note && !block.textMode) lines.push(`补充：${block.note}`);
+      return (
+        <View key={`${round.turnId}-${index}`} testID="qa-user-action" style={resolveUserBubbleStyle(theme, compact)}>
+          <Text testID="qa-user-label" style={resolveUserBubbleLabelStyle(theme)}>我</Text>
+          {lines.map((line, i) => <Text key={i} selectable style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{line}</Text>)}
+        </View>
+      );
+    }
+    const alignSelf = block.role === "user" ? "flex-end" : "flex-start";
+    return (
+      <View key={`${round.turnId}-${index}`} style={{ alignSelf, maxWidth: "100%" }}>
+        <QaImage agentId={resolvedAgentId} topicId={topicId} turnId={round.turnId} blockIndex={index} alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
+          onOpen={(image: LoadedQaImage) => setPreview({ uri: image.uri, alt: image.alt, ...(image.fileName ? { fileName: image.fileName } : {}) })} />
+      </View>
+    );
+  };
+
+  const renderRound = (round: QaRenderedRound, roundIndex: number, topicId: string) => (
+    <View key={`${round.turnId}-${roundIndex}`} testID={`qa-round-${round.turnId}`} style={{ width: "100%", gap: compact ? 10 : 12 }}>
+      {round.blocks.map((block, index) => renderBlock(round, block, index, topicId))}
+    </View>
+  );
+
+  return (
+    <View
+      ref={webPaneRef}
+      testID="qa-focus-screen"
+      {...(webPaneAttrs as any)}
+      onLayout={keyboardInset.onLayout}
+      style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
+    >
+      {hasPending ? (
+        <Pressable
+          testID="qa-pending-locator"
+          accessibilityRole="button"
+          accessibilityLabel={`待处理 ${pendingCount} 项，定位到下一项`}
+          onPress={() => scrollToNextPending(true)}
+          style={({ pressed }: any) => ({
+            flexShrink: 0, minHeight: 36, paddingHorizontal: paddingX, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: c.border,
+            backgroundColor: pressed ? c.surface1 : c.surface0, flexDirection: "row", alignItems: "center", justifyContent: "center",
+          })}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{`待处理 ${pendingCount} 项 · 下一项 ↓`}</Text>
+        </Pressable>
+      ) : null}
+      <ScrollView
+        ref={scrollRef}
+        testID="qa-focus-scroll"
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+        onScrollBeginDrag={relaxAutoPosition}
+        onTouchStart={relaxAutoPosition}
+        {...({ onWheel: relaxAutoPosition } as any)}
+        style={{ flex: 1, minHeight: 0 }}
+        onLayout={(event: any) => {
+          const height = Number(event?.nativeEvent?.layout?.height);
+          if (Number.isFinite(height) && height > 0 && height !== scrollViewportHeightRef.current) {
+            const hadMeasured = scrollViewportHeightRef.current > 0;
+            scrollViewportHeightRef.current = height;
+            if (hadMeasured && keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
+          }
+        }}
+        onContentSizeChange={(_width: number, height: number) => {
+          const nextHeight = Number(height);
+          if (Number.isFinite(nextHeight) && nextHeight > 0 && nextHeight !== scrollContentHeightRef.current) {
+            scrollContentHeightRef.current = nextHeight;
+            maybeAutoPosition(false);
+            if (keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
+          }
+        }}
+        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: 28, gap: compact ? 18 : 24 }}
+        scrollEventThrottle={100}
+        onScroll={(event: any) => {
+          const native = event?.nativeEvent;
+          if (!native) return;
+          const { contentOffset } = native;
+          if (contentOffset && typeof contentOffset.y === "number") scrollOffsetRef.current = contentOffset.y;
+          // R174 r2 explicit-only consumption: scrolling is reading only. NEVER markRead/advance cursor here.
+        }}
+      >
+        {visibleEntries.map(entry => {
+          const topic = entry.topic;
+          const roundsState = roundsByTopic[entry.topicId];
+          const entriesCards = cardsForEntry(entry);
+          const remainingPending = pendingCardsFor(topic);
+          const consumed = optimisticRead[entry.topicId] === true || (!topic.unreadAssistant && remainingPending.length === 0);
+          return (
+            <View
+              key={entry.topicId}
+              testID={`qa-entry-${entry.topicId}`}
+              onLayout={(event: any) => {
+                const layoutValue = event?.nativeEvent?.layout;
+                const y = Number(layoutValue?.y);
+                const height = Number(layoutValue?.height);
+                if (Number.isFinite(y) && Number.isFinite(height)) {
+                  entryOffsetsRef.current[entry.topicId] = { y, height };
+                  maybeAutoPosition(false);
+                }
+              }}
+              style={{ width: "100%", gap: compact ? 10 : 12 }}
+            >
+              <View style={{ minHeight: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flex: 1, minWidth: 0 }}>{topic.title}</Text>
+                {consumed ? (
+                  <Text testID={`qa-entry-status-${entry.topicId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>已读</Text>
+                ) : null}
+              </View>
+              {roundsState && roundsState.rounds.length > 0 ? roundsState.rounds.map((round, idx) => renderRound(round, idx, entry.topicId)) : null}
+              {(!roundsState || roundsState.rounds.length === 0) && (!roundsState || roundsState.loadState === "loading") ? (
+                <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH }}>正在加载原文…</Text>
+              ) : null}
+              {roundsState && roundsState.loadState === "error" && roundsState.rounds.length === 0 ? (
+                <View style={{ gap: 10, alignItems: "flex-start" }}>
+                  <Text style={{ color: c.statusDanger, fontSize: base, lineHeight: lineH }}>{roundsState.error ?? "原文加载失败"}</Text>
+                  <Pressable testID={`qa-load-retry-${entry.topicId}`} accessibilityRole="button" accessibilityLabel="重试加载原文" onPress={() => { const cur = roundsRef.current[entry.topicId]; fetchTopicRounds(topic, Boolean(cur && cur.rounds.length > 0)); }} style={{ minHeight: 40, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, justifyContent: "center" }}>
+                    <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>重试</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+              {roundsState && roundsState.rounds.length > 0 && roundsState.loadState === "error" ? (
+                <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{roundsState.error ?? "原文加载失败"}</Text>
+              ) : null}
+              {roundsState && roundsState.loadState === "ready" && !roundsState.contextComplete && roundsState.rounds.length > 0 ? (
+                <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>部分原文暂不可用。</Text>
+              ) : null}
+              {roundsState && roundsState.nextCursor !== null ? (
+                <Pressable testID={`qa-load-more-${entry.topicId}`} accessibilityRole="button" accessibilityLabel="加载更多原文" disabled={roundsState.loadState === "loading"} onPress={() => { void loadMoreTopic(topic); }} style={{ alignSelf: "center", minHeight: 40, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: c.border, justifyContent: "center", alignItems: "center", opacity: roundsState.loadState === "loading" ? 0.55 : 1 }}>
+                  <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{roundsState.loadState === "loading" ? "加载中…" : "加载更多原文"}</Text>
+                </Pressable>
+              ) : null}
+              {entriesCards.map(card => {
+                const view = effectiveCardView(card);
+                const measured = cardLayoutsRef.current[card.cardId];
+                const submitted = view.state === "submitted" || view.state === "sending";
+                return (
+                  <View
+                    key={card.cardId}
+                    testID={`qa-focus-choices-${card.cardId}`}
+                    onLayout={(event: any) => {
+                      const layoutValue = event?.nativeEvent?.layout;
+                      const y = Number(layoutValue?.y);
+                      const height = Number(layoutValue?.height);
+                      if (Number.isFinite(y) && Number.isFinite(height) && height > 0) {
+                        cardLayoutsRef.current[card.cardId] = { y, height, topicId: entry.topicId };
+                        if (card.cardId === allVisiblePending[0]?.cardId) maybeAutoPosition(false);
+                      }
+                    }}
+                    style={{ width: "100%", gap: 8, ...(submitted && measured && measured.height > 0 ? { minHeight: measured.height } : {}) }}
+                  >
+                    <ChoiceCardSurface
+                      agentId={resolvedAgentId}
+                      hostId={hostId}
+                      view={view}
+                      interactive={view.state === "awaiting" || view.state === "send_failed"}
+                      testID={`qa-focus-card-${card.cardId}`}
+                      theme={theme}
+                      layout={layout}
+                      hideActionBar
+                      plainChrome
+                      onDraftChange={handleDraftChange}
+                      onInputFocus={handleCardInputFocus}
+                      onInputBlur={handleCardInputBlur}
+                    />
+                  </View>
+                );
+              })}
+            </View>
+          );
+        })}
+      </ScrollView>
+
+      <View testID="qa-focus-toolbar" style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}>
+        <View style={{ width: "100%", maxWidth, alignSelf: "center", gap: 6 }}>
+          {annotationDraftsNow.length > 0 && annotationSession && annotationScope ? (
+            <View testID="qa-focus-annotation-bar" style={{ width: "100%", flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Pressable
+                testID="qa-focus-annotation-summary"
+                accessibilityRole="button"
+                accessibilityLabel={`批注草稿 ${annotationDraftsNow.length} 条，点击查看第一条`}
+                onPress={() => { const first = annotationDraftsNow[0]; if (first) openAnnotationEditor(first.anchor, first); }}
+                style={{ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 36, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, flexShrink: 0 }}
+              >
+                <Icon name="MessageSquareText" size={15} color={c.accent} />
+                <Text testID="qa-focus-annotation-count" style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, fontWeight: "600" }}>{`批注 · ${annotationDraftsNow.length}`}</Text>
+              </Pressable>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                {annotationDraftsNow.map(note => (
+                  <Pressable
+                    key={note.id}
+                    testID={`qa-focus-annotation-chip-${note.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`调整批注：${note.question}`}
+                    onPress={() => openAnnotationEditor(note.anchor, note)}
+                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 36, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0, maxWidth: compact ? 190 : 260 }}
+                  >
+                    <Icon name="MessageSquarePlus" size={14} color={c.accent} />
+                    <Text numberOfLines={1} style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, maxWidth: compact ? 150 : 220 }}>{note.question}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            </View>
+          ) : null}
+          {annotationError ? (
+            <Text testID="qa-focus-annotation-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{annotationError}</Text>
+          ) : null}
+          <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {!hasPending ? (
+              <Pressable
+                testID="qa-mark-read"
+                accessibilityRole="button"
+                accessibilityLabel="已读"
+                disabled={readDisabled}
+                onPress={markVisibleRead}
+                style={({ pressed }: any) => ({
+                  minHeight: compact ? 44 : 40, paddingHorizontal: 12, borderRadius: 10, borderWidth: 1, borderColor: c.border,
+                  backgroundColor: pressed ? c.surface1 : "transparent", justifyContent: "center", alignItems: "center", opacity: readDisabled ? 0.5 : 1,
+                })}
+              >
+                <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{"✓ 已读"}</Text>
+              </Pressable>
+            ) : null}
+            <TextInput
+              ref={followInputRef}
+              testID="qa-followup-input"
+              accessibilityLabel="继续追问"
+              multiline
+              scrollEnabled
+              onContentSizeChange={() => { if (focusedInputRef.current === "followup") followInputRef.current?.scrollToEnd?.({ animated: false }); }}
+              onFocus={handleFollowupInputFocus}
+              onBlur={handleFollowupInputBlur}
+              value={followText}
+              onChangeText={(value: string) => {
+                const next = String(value ?? "");
+                setFollowText(next);
+                const scrollComposer = () => followInputRef.current?.scrollToEnd?.({ animated: false });
+                if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
+                else setTimeout(scrollComposer, 0);
+              }}
+              editable={busy !== "send"}
+              placeholder="继续追问…"
+              placeholderTextColor={c.foregroundMuted}
+              maxLength={8000}
+              style={{
+                flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
+                color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
+                borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
+              }}
+            />
+            <Pressable
+              testID="qa-followup-send"
+              accessibilityRole="button"
+              accessibilityLabel="发送"
+              disabled={sendDisabled}
+              onPress={() => { void sendBatch(); }}
+              style={({ pressed }: any) => ({
+                minWidth: compact ? 60 : 64, minHeight: compact ? 44 : 40, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
+                backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1,
+              })}
+            >
+              <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>发送</Text>
+            </Pressable>
+          </View>
+          {error ? <Text testID="qa-focus-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{error}</Text> : null}
+        </View>
+      </View>
+
+      {preview ? (
+        <QaImageLightbox uri={preview.uri} alt={preview.alt} {...(preview.fileName ? { fileName: preview.fileName } : {})} theme={theme} compact={compact} onClose={() => setPreview(null)} />
+      ) : null}
+      {runtime && annotationSession && annotationScope ? (
+        <EditorModal runtime={runtime} session={annotationSession} theme={theme} owner={QA_ANNOTATION_OWNER} hostToken={QA_ANNOTATION_OWNER} />
+      ) : null}
+    </View>
+  );
+}

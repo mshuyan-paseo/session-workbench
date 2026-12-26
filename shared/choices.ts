@@ -414,6 +414,65 @@ export function choiceSubmitMessageId(agentId: string, cardId: string): string {
   return `session-workbench:choices:${agentId}:${cardId}`;
 }
 
+function choiceBatchHash(input: string): string {
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h1 ^= input.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+  }
+  let h2 = 0x9e3779b9;
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    h2 ^= input.charCodeAt(i);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+/**
+ * R174 r2: deterministic messageId for a batched QA submission.
+ *  - one card and no supplementary text keeps the historical per-card id (100% compatible);
+ *  - multiple cards / text+cards / text-only use an order-independent stable batch id so retries are idempotent.
+ */
+export function choiceBatchSubmitMessageId(agentId: string, cardIds: readonly string[], text?: string): string {
+  const hasText = typeof text === "string" && text.trim().length > 0;
+  if (cardIds.length === 1 && !hasText) return choiceSubmitMessageId(agentId, cardIds[0]!);
+  const ids = [...cardIds].sort().join("+");
+  const textPart = cardIds.length === 0 ? (typeof text === "string" ? text : "") : "";
+  return `session-workbench:choices:batch:${choiceBatchHash(`${agentId}\u0000${ids}\u0000${textPart}`)}`;
+}
+
+function choiceSubmitBlockLines(card: Pick<StoredChoiceCard, "cardId">, submission: Pick<ChoiceSubmission, "action" | "selectedIds" | "note" | "submittedAt" | "messageId">): string[] {
+  const note = typeof submission.note === "string" ? submission.note.trim() : "";
+  const payload = {
+    cardId: card.cardId,
+    action: submission.action,
+    selectedIds: submission.selectedIds,
+    ...(note.length > 0 ? { note } : {}),
+    submittedAt: new Date(submission.submittedAt).toISOString(),
+    messageId: submission.messageId,
+  };
+  return [
+    "<session-workbench-choices submitted>",
+    JSON.stringify(payload),
+    "</session-workbench-choices>",
+  ];
+}
+
+/**
+ * R174 r2: one merged user message for an atomic multi-card submit_batch.
+ *  - single card + no supplementary text: byte-for-byte legacy buildChoiceSubmitMessage;
+ *  - otherwise every card contributes one ordered fenced block, then the optional text (annotations + composer body) verbatim.
+ */
+export function buildChoiceBatchSubmitMessage(
+  entries: ReadonlyArray<{ card: Pick<StoredChoiceCard, "cardId">; submission: Pick<ChoiceSubmission, "action" | "selectedIds" | "note" | "submittedAt" | "messageId"> }>,
+  text?: string,
+): string {
+  const hasText = typeof text === "string" && text.trim().length > 0;
+  if (entries.length === 1 && !hasText) return buildChoiceSubmitMessage(entries[0]!.card as StoredChoiceCard, entries[0]!.submission as ChoiceSubmission);
+  const blocks = entries.map(({ card, submission }) => choiceSubmitBlockLines(card, submission).join("\n"));
+  return blocks.join("\n") + (hasText ? `\n${text}` : "");
+}
+
 /**
  * R167 问答话题精确路由指引：系统提示词（buildChoicePrompt）与 request_user_choices 工具描述共用同一句，
  * 明确仅“明确延续既有问答话题”才传该话题 topicId 或相同 shortTitle；开启新讨论话题时传精炼 shortTitle，

@@ -92,13 +92,15 @@ function pendingChoices() {
   };
 }
 
-test("R169 pending topic: bottom toolbar keeps regular follow-up input+send, inline defer/primary/card-error live under the first card inside ScrollView, and follow-up/choice flows stay intact", async () => {
+test("R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内无独立提交/暂不处理；未填卡时文字仅走 submit_batch(text) 且卡草稿/pending 完整保留，填选后随即随唯一发送提交", async () => {
   const orange = topic(1, { title: "请选择方案", awaiting: { cardIds: ["c-1"], expiresAt: NOW + 60_000 }, revision: 3 });
   const meta = qaDoc([orange], { revision: 5 });
-  setAgent({ "session-workbench-qa": meta, [CHOICES_METADATA_KEY]: pendingChoices() });
-  const followCalls: any[] = [];
-  const submitCalls: any[] = [];
-  let failSubmit = true;
+  const choices = pendingChoices();
+  // No defaultChecked: the card is unfilled until the user explicitly selects something (or a note/secondary).
+  choices.cards["c-1"].items = [{ id: "opt-a", label: "方案 A" }, { id: "opt-b", label: "方案 B" }];
+  setAgent({ "session-workbench-qa": meta, [CHOICES_METADATA_KEY]: choices });
+  const batchCalls: any[] = [];
+  let fail = false;
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
     if (input.action === "get_topic") {
       return {
@@ -106,76 +108,82 @@ test("R169 pending topic: bottom toolbar keeps regular follow-up input+send, inl
         rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "user", text: "帮我选" }, { kind: "text", role: "assistant", text: "AI 原文在上方" }] }],
       };
     }
-    if (input.action === "follow_up") {
-      followCalls.push(input);
-      // R169 r2 / SWV085-R169-01: faithfully mirror real server/qa/v3 followUpSingle.
-      // Only explicit preservePending:true keeps awaiting/cards active; legacy/omitted resolves them.
-      if (input.preservePending === true) {
-        return { ok: true, topicRevision: 4, remainingActionable: 1, nextTopicId: "qa-1", delivery: "pending" };
-      }
-      return { ok: true, topicRevision: 4, remainingActionable: 0, delivery: "pending" };
+    if (input.action === "submit_batch") {
+      if (fail) throw new Error("提交失败：token=abcdefghijklmnop 模拟错误");
+      batchCalls.push(structuredClone(input));
+      return { ok: true, action: "submit_batch", delivery: "sent", messageId: `batch-${batchCalls.length}`, topicRevision: 4, remainingActionable: 1, nextTopicId: "qa-1" };
     }
-    if (input.action === "submit_choice") {
-      submitCalls.push(input);
-      if (failSubmit) throw new Error("提交失败：token=abcdefghijklmnop 模拟错误");
-      return { ok: true, topicRevision: 4, remainingActionable: 0, delivery: "pending" };
-    }
-    return { ok: true };
+    throw new Error("unexpected " + input.action);
   };
   const openAgent = vi.fn();
   const r = await renderStructure(h(QaFocusScreen, {
-    agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout: compact, host,
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent, openWorkspace: () => {} }, openScreen: vi.fn(),
   } as any));
   await act(async () => { await flush(); });
   const toolbar = () => byTestID(r.root, "qa-focus-toolbar")[0]!;
-  // Pending card still keeps the regular composer; no 已读 and no legacy toolbar action buttons.
   expect(toolbar().findAll((n: any) => n.props?.testID === "qa-followup-input" && typeof n.props.onChangeText === "function").length).toBeGreaterThanOrEqual(1);
   expect(toolbar().findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function").length).toBeGreaterThanOrEqual(1);
   expect(toolbar().findAll((n: any) => n.props?.testID === "qa-mark-read" && typeof n.props.onPress === "function")).toHaveLength(0);
-  expect(toolbar().findAll((n: any) => n.props?.testID === "qa-focus-primary" && typeof n.props.onPress === "function")).toHaveLength(0);
-  expect(toolbar().findAll((n: any) => n.props?.testID === "qa-focus-defer" && typeof n.props.onPress === "function")).toHaveLength(0);
-  // Inline action row sits inside the ScrollView, directly under the interactive first card.
+  expect(byTestID(r.root, "qa-focus-primary")).toHaveLength(0);
+  expect(byTestID(r.root, "qa-focus-defer")).toHaveLength(0);
   const scroll = byTestID(r.root, "qa-focus-scroll")[0]!;
-  const choices = byTestID(scroll, "qa-focus-choices-c-1")[0]!;
-  const defer = choices.findAll((n: any) => n.props?.testID === "qa-focus-defer" && typeof n.props.onPress === "function")[0]!;
-  const primary = choices.findAll((n: any) => n.props?.testID === "qa-focus-primary" && typeof n.props.onPress === "function")[0]!;
-  expect(defer).toBeTruthy();
-  expect(primary).toBeTruthy();
-  expect(flatStyle(defer).minHeight).toBeGreaterThanOrEqual(44);
-  expect(flatStyle(primary).minHeight).toBeGreaterThanOrEqual(44);
-  expect(toolbar().findAll((n: any) => n.props?.testID === "qa-focus-primary" && typeof n.props.onPress === "function")).toHaveLength(0);
-  // Typing + sending a regular follow-up while the card waits goes through follow_up only.
+  expect(byTestID(scroll, "qa-focus-choices-c-1").length).toBeGreaterThan(0);
+  // Unfilled card: send disabled even though the secondary toggle exists; toggling it is local draft only (no RPC).
+  const send = () => toolbar().findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
+  expect(send().props.disabled).toBe(true);
+  const secondary = byTestID(scroll, "qa-focus-secondary-c-1-skip_today").find((n: any) => typeof n.props.onPress === "function")!;
+  expect(secondary).toBeTruthy();
+  expect(textOf(secondary)).toBe("今天不发");
+  await act(async () => { secondary.props.onPress(); await flush(); });
+  expect(batchCalls).toHaveLength(0);
+  expect(textOf(byTestID(r.root, "qa-focus-card-filled-c-1"))).toContain("将一并发送");
+  expect(send().props.disabled).not.toBe(true);
+  // Un-toggle the secondary again -> still unfilled; then typing plain follow-up text is allowed and sends a text-only batch.
+  await act(async () => { secondary.props.onPress(); await flush(); });
+  expect(send().props.disabled).toBe(true);
   const input = toolbar().findAll((n: any) => n.props?.testID === "qa-followup-input" && typeof n.props.onChangeText === "function")[0]!;
-  await act(async () => { input.props.onChangeText("临时补充一句追问"); });
-  const send = toolbar().findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
-  await act(async () => { await send.props.onPress(); await flush(); });
-  expect(followCalls).toHaveLength(1);
-  expect(followCalls[0]).toMatchObject({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "临时补充一句追问" });
-  expect(followCalls[0].preservePending).toBe(true);
-  expect(typeof followCalls[0].clientRequestId).toBe("string");
-  expect(submitCalls).toHaveLength(0);
-  expect(byTestID(r.root, "qa-focus-card-c-1").length).toBeGreaterThan(0);
+  await act(async () => { input.props.onChangeText("临时补充一句追问"); await flush(); });
+  expect(send().props.disabled).not.toBe(true);
+  await act(async () => { await send().props.onPress(); await flush(24); });
+  expect(batchCalls).toHaveLength(1);
+  expect(batchCalls[0]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [], text: "临时补充一句追问" });
+  expect(batchCalls[0].consumeUnreadUpToSeq).toBeUndefined();
+  expect(batchCalls[0].topicId).toBeUndefined();
+  expect(batchCalls[0].preservePending).toBeUndefined();
   expect(openAgent).not.toHaveBeenCalled();
-  // Card error is rendered inline inside the card area, never in the bottom toolbar.
-  const primaryNow = () => byTestID(r.root, "qa-focus-primary").find((n: any) => typeof n.props.onPress === "function")!;
-  await act(async () => { await primaryNow().props.onPress(); await flush(); });
-  // R169 r3 S-03：preservePending 成功回执 topicRevision=4 而 metadata 仍停在 revision=3，
-  // 紧接提交必须以回执最新 revision 作为 expectedRevision，不得用迟到旧快照触发 STALE_REVISION。
-  expect(submitCalls[0].expectedRevision).toBe(4);
-  const errorNode = byTestID(r.root, "qa-focus-card-error")[0]!;
+  expect(toolbar().findAll((n: any) => n.props?.testID === "qa-followup-input" && typeof n.props.onChangeText === "function")[0]!.props.value).toBe("");
+  // Card draft & pending remain intact after the follow-up text; filling it then uses the same unique bottom send.
+  expect(byTestID(r.root, "qa-focus-choices-c-1").length).toBeGreaterThan(0);
+  expect(send().props.disabled).toBe(true);
+  const optB = scroll.findAll((n: any) => n.props?.accessibilityLabel === "方案 B" && typeof n.props?.onPress === "function")[0]!;
+  expect(optB).toBeTruthy();
+  await act(async () => { optB.props.onPress(); await flush(); });
+  await act(async () => { await send().props.onPress(); await flush(24); });
+  expect(batchCalls).toHaveLength(2);
+  expect(batchCalls[1]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"] }] });
+  expect(batchCalls[1].text).toBeUndefined();
+  // Retryable failure keeps inline sanitized error at page level; content is not cleared.
+  setAgent({ "session-workbench-qa": meta, [CHOICES_METADATA_KEY]: choices });
+  const rFail = await renderStructure(h(QaFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
+    navigation: { openAgent, openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  const inputF = byTestID(rFail.root, "qa-followup-input").find((n: any) => typeof n.props.onChangeText === "function")!;
+  await act(async () => { inputF.props.onChangeText("这次会失败"); await flush(); });
+  fail = true;
+  const sendF = byTestID(rFail.root, "qa-followup-send").find((n: any) => typeof n.props.onPress === "function")!;
+  await act(async () => { await sendF.props.onPress(); await flush(24); });
+  const errorNode = byTestID(rFail.root, "qa-focus-error")[0]!;
   expect(errorNode).toBeTruthy();
   expect(textOf(errorNode)).toMatch(/提交失败/);
   expect(textOf(errorNode)).not.toContain("abcdefghijklmnop");
-  expect(byTestID(r.root, "qa-focus-choices-c-1")[0]!.findAll((n: any) => n.props?.testID === "qa-focus-card-error")).toHaveLength(1);
-  expect(toolbar().findAll((n: any) => n.props?.testID === "qa-focus-card-error")).toHaveLength(0);
-  // Card draft selection was not destroyed by the follow-up: primary submit still includes defaultChecked opt-b.
-  failSubmit = false;
-  await act(async () => { await primaryNow().props.onPress(); await flush(); });
-  expect(submitCalls).toHaveLength(2);
-  expect(submitCalls[1]).toMatchObject({ cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"] });
+  expect(byTestID(rFail.root, "qa-focus-toolbar")[0]!.findAll((n: any) => n.props?.testID === "qa-focus-card-error")).toHaveLength(0);
+  expect(byTestID(rFail.root, "qa-followup-input").find((n: any) => typeof n.props.onChangeText === "function")!.props.value).toBe("这次会失败");
   assertCleanStructure(r.toJSON());
   await unmountStructure(r);
+  await unmountStructure(rFail);
 });
 
 function createAnnotationBackend() {
@@ -222,9 +230,9 @@ function r170Setup() {
         ] }],
       };
     }
-    if (input.action === "follow_up") {
+    if (input.action === "submit_batch") {
       followCalls.push(input);
-      return { ok: true, topicRevision: 2, remainingActionable: 0, delivery: "pending" };
+      return { ok: true, action: "submit_batch", messageId: "r170-batch", topicRevision: 2, remainingActionable: 0, delivery: "sent" };
     }
     return { ok: true };
   };
@@ -303,7 +311,7 @@ test("R170 annotations: message button creates a shared draft through one Editor
   const callsBeforeSend = ctx.calls.length;
   await sendWithDrafts();
   expect(ctx.followCalls).toHaveLength(1);
-  expect(ctx.followCalls[0]).toMatchObject({ agentId: "a1", action: "follow_up", topicId: "qa-2", text: formatSubmission("", draftsBefore as any, batchBefore) });
+  expect(ctx.followCalls[0]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [], text: formatSubmission("", draftsBefore as any, batchBefore), consumeUnreadUpToSeq: 2 });
   expect(ctx.followCalls[0].text).toContain("<chat-annotations>");
   expect(ctx.followCalls[0].text).toContain("### 批注 2");
   expect(session.store.drafts(ctx.scope)).toHaveLength(0);
@@ -321,7 +329,7 @@ test("R170 annotations: message button creates a shared draft through one Editor
   await act(async () => { input().props.onChangeText("请重点关注性能与回滚"); });
   await sendWithDrafts();
   expect(ctx.followCalls).toHaveLength(2);
-  expect(ctx.followCalls[1]).toMatchObject({ agentId: "a1", action: "follow_up", topicId: "qa-2", text: formatSubmission("请重点关注性能与回滚", draftsSecond as any, batchSecond) });
+  expect(ctx.followCalls[1]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [], text: formatSubmission("请重点关注性能与回滚", draftsSecond as any, batchSecond), consumeUnreadUpToSeq: 2 });
   expect(ctx.followCalls[1].text).toContain("请重点关注性能与回滚");
   expect(ctx.followCalls[1].text).toContain("第三问");
   expect(session.store.drafts(ctx.scope)).toHaveLength(0);
@@ -349,9 +357,9 @@ function setupDeferredFollowUp() {
   const base = harness.rpcImpls[QA_CONTROL_RPC_NAME];
   let release: (() => void) | undefined;
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
-    if (input.action === "follow_up") {
+    if (input.action === "submit_batch") {
       await new Promise<void>((resolve) => { release = resolve; });
-      return { ok: true, topicRevision: 2, remainingActionable: 0, nextTopicId: "qa-2", delivery: "pending" };
+      return { ok: true, action: "submit_batch", messageId: "r170-deferred", topicRevision: 2, remainingActionable: 0, nextTopicId: "qa-2", delivery: "sent" };
     }
     return base(input);
   };
@@ -470,6 +478,8 @@ test("R169-r3 S-01：话题不存在 early return 时不抢占 EditorModal 宿�
   await act(async () => { ctx.editor.openEditor(ctx.scope, annotationAnchor, undefined); await flush(); });
   expect(ctx.editor.getActiveHost()).toBe("default");
   expect(modalCount(r)).toBe(1);
+  // R174-r2: an unreadable/corrupt QA doc renders the unavailable early return (no content, no focus host claim).
+  setAgent({ "session-workbench-qa": { version: 1, agentId: "a1", topics: "broken" } });
   const missingQa = h(QaFocusScreen, {
     agentId: "a1", topicId: "qa-404", params: { agentId: "a1", topicId: "qa-404" }, theme, layout: wide, host,
     navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(), runtime: ctx.runtime,

@@ -73,7 +73,7 @@ function installFocusRpc(followUp: () => Promise<any>, inputs: any[] = []) {
         rounds: [{ turnId: "t-r3", blocks: [{ kind: "text", role: "user", text: "R3 问题" }, { kind: "text", role: "assistant", text: "R3 回答" }] }],
       };
     }
-    if (input.action === "follow_up") return followUp();
+    if (input.action === "submit_batch") return followUp();
     return { ok: true };
   };
 }
@@ -146,9 +146,9 @@ async function serverDrafts(qa: RealHarness): Promise<Annotation[]> {
 async function startDeferredFollowUp(r: any, qa: RealHarness) {
   let releaseFollow!: (value: any) => void;
   const response = new Promise<any>(resolve => { releaseFollow = resolve; });
-  // Replace only the follow_up branch while keeping the existing get_topic handler.
+  // R174-r2: replace only the submit_batch branch while keeping the existing get_topic handler.
   const base = harness.rpcImpls[QA_CONTROL_RPC_NAME];
-  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => input.action === "follow_up" ? response : base(input);
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => input.action === "submit_batch" ? response : base(input);
   let sendPromise: Promise<any> = Promise.resolve();
   await act(async () => {
     const send = r.root.findAll((n: any) => n.props?.testID === "qa-followup-send" && typeof n.props.onPress === "function")[0]!;
@@ -158,7 +158,7 @@ async function startDeferredFollowUp(r: any, qa: RealHarness) {
     await flush(12);
   });
   return {
-    async resolve() { await act(async () => { releaseFollow({ ok: true, topicRevision: 2, remainingActionable: 1, nextTopicId: "qa-2", delivery: "pending" }); await flush(16); }); },
+    async resolve() { await act(async () => { releaseFollow({ ok: true, action: "submit_batch", messageId: "r3-batch", topicRevision: 2, remainingActionable: 1, nextTopicId: "qa-2", delivery: "sent" }); await flush(16); }); },
     sendPromise: () => sendPromise,
   };
 }
@@ -273,6 +273,11 @@ test("R3-S-02 逐条容错：发送 A/B/C 其中 B 被并发修订为 r2，A/C �
     expect(session.store.drafts(scope).map(n => n.question), "QA mirror still r1 for all three").toEqual(["S02 A", "S02 B", "S02 C"]);
     await follow.resolve();
     await act(async () => { await follow.sendPromise(); await flush(36); });
+    // Real MobileStorage sequential CAS removes are disk-async: briefly yield until cleanup settles.
+    for (let i = 0; i < 80; i += 1) {
+      if ((await serverDrafts(qa)).length <= 1) break;
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); await flush(12); });
+    }
     qa.releasePushes();
     await act(async () => { await flush(24); });
     const server = await serverDrafts(qa);

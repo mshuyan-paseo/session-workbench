@@ -246,7 +246,7 @@ export const controls = window.fixture = {
   submitCalls: [], sendCalls: [], qaCalls: [],
   transformer: null, renderer: null, pillItem: null,
   // R145 QA v3 宿主替身观测面
-  qaV3Calls: [], qaV3Rounds: new Map(), qaV3PageSize: 999, qaV3Failures: new Map(), qaV3Submissions: [], qaImageCalls: [], qaV3ImageError: null,
+  qaV3Calls: [], qaV3Rounds: new Map(), qaV3PageSize: 999, qaV3Failures: new Map(), qaV3Submissions: [], qaV3BatchSends: [], qaImageCalls: [], qaV3ImageError: null,
   qaV3HeldMetadata: null, qaV3ReplyDelays: new Map(), qaV3DelayedDeliveries: [],
   // R145-r2：追问出站 journal/发送观测（clientRequestId 强校验与丢失响应后的幂等重试）
   qaV3FollowSends: [], qaV3Outbound: new Map(), qaV3DropResponses: new Map(),
@@ -592,6 +592,7 @@ controls.resetQaV3 = () => {
   controls.qaV3Rounds.clear();
   controls.qaV3Failures.clear();
   controls.qaV3Submissions.length = 0;
+  controls.qaV3BatchSends.length = 0;
   controls.qaImageCalls.length = 0;
   controls.qaV3ImageError = null;
   controls.qaV3PageSize = 999;
@@ -621,6 +622,7 @@ controls.seedQaV3 = (agentId, spec = {}) => {
   const maxSeq = Math.max(0, ...Object.values(topics).map(t => t.seq ?? 0));
   const doc = {
     version: 1, agentId, revision: spec.revision ?? 1, nextSeq: spec.nextSeq ?? maxSeq, archivedAt: spec.archivedAt ?? null,
+    ...(spec.readUpToSeq !== undefined ? { readUpToSeq: spec.readUpToSeq } : {}),
     updatedAt: spec.updatedAt ?? now + 10, topics,
     review: { alertRevision: spec.alertRevision ?? 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
   };
@@ -689,6 +691,34 @@ function commitQaV3Metadata(agentId, patch) {
   }
   controls.setAgentMetadata(agentId, patch);
 }
+// R174 r2 fixture mirror of the atomic submit_batch contract (real production code lives in shared/choices.ts +
+// server/choices/service.ts + server/qa/v3.ts). Kept local so this host double never depends on server modules.
+function batchHash(input) {
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) { h1 ^= input.charCodeAt(i); h1 = Math.imul(h1, 0x01000193) >>> 0; }
+  let h2 = 0x9e3779b9;
+  for (let i = input.length - 1; i >= 0; i -= 1) { h2 ^= input.charCodeAt(i); h2 = Math.imul(h2, 0x85ebca6b) >>> 0; }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+function qaBatchMessageId(agentId, cards, text) {
+  if (cards.length === 1 && !(typeof text === 'string' && text.trim().length > 0)) return choiceSubmitMessageId(agentId, cards[0].cardId);
+  const ids = cards.map(c => c.cardId).sort().join('+');
+  return `session-workbench:choices:batch:${batchHash(`${agentId}\u0000${ids}\u0000${cards.length === 0 ? text : ''}`)}`;
+}
+function choiceBlockLines(card, sub) {
+  const note = typeof sub.note === 'string' ? sub.note.trim() : '';
+  const payload = {
+    cardId: card.cardId, action: sub.action, selectedIds: sub.selectedIds,
+    ...(note.length > 0 ? { note } : {}), submittedAt: new Date(sub.submittedAt).toISOString(), messageId: sub.messageId,
+  };
+  return ['<session-workbench-choices submitted>', JSON.stringify(payload), '</session-workbench-choices>'];
+}
+function qaBatchText(agentId, pairs, text) {
+  const hasText = typeof text === 'string' && text.trim().length > 0;
+  if (pairs.length === 1 && !hasText) return buildChoiceSubmitMessage(pairs[0].card, pairs[0].sub);
+  const blocks = pairs.map(({ card, sub }) => choiceBlockLines(card, sub).join('\n'));
+  return blocks.join('\n') + (hasText ? '\n' + text : '');
+}
 function doQaV3Rpc(input) {
   const action = input.action;
   const fail = controls.qaV3Failures.get(action);
@@ -709,13 +739,101 @@ function doQaV3Rpc(input) {
     return Promise.resolve({ ok: true, action, topicMeta: qaDoc.topics[input.topicId], rounds, nextCursor: end < all.length ? String(end) : null, source: 'archive', contextComplete: true });
   }
   if (!qaDoc) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
+  if (action === 'submit_batch') {
+    const items = Array.isArray(input.cards) ? input.cards : [];
+    const hasText = typeof input.text === 'string' && input.text.trim().length > 0;
+    if (items.length === 0 && !hasText) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'empty batch' });
+    if (items.length > 20) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'too many cards' });
+    if (new Set(items.map(c => c.cardId)).size !== items.length) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'duplicate cardId' });
+    if (qaDoc.archivedAt !== null) return Promise.resolve({ ok: false, code: 'ARCHIVED', error: 'archived' });
+    const choices = storedQaChoices ? structuredClone(storedQaChoices) : null;
+    const pairs = [];
+    for (const item of items) {
+      const card = choices?.cards?.[item.cardId];
+      if (!card) return Promise.resolve({ ok: false, code: 'NOT_FOUND', error: 'CARD_NOT_FOUND' });
+      if (card.submission) {
+        if (card.submission.delivery !== 'failed' && !(card.submission.delivery === undefined && card.submission.sendFailed)) {
+          return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'CARD_ALREADY_SUBMITTED' });
+        }
+        pairs.push({ card, sub: { ...card.submission, delivery: 'pending', sendFailed: false } });
+        continue;
+      }
+      if (card.resolved) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'CARD_RESOLVED' });
+      if (!(card.expiresAt > now)) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'CARD_EXPIRED' });
+      const owner = Object.values(qaDoc.topics ?? {}).find(t => t.awaiting && t.awaiting.expiresAt > now && (t.awaiting.cardIds ?? []).includes(item.cardId));
+      if (!owner) return Promise.resolve({ ok: false, code: 'NOT_FOUND', error: 'CARD_NOT_PENDING' });
+      const choiceAction = (card.actions ?? []).find(a => a.id === item.actionId);
+      if (!choiceAction) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'ACTION_NOT_FOUND' });
+      const submits = actionSubmitsSelections(choiceAction);
+      const mode = card.mode ?? 'multi';
+      const note = typeof item.note === 'string' ? item.note.trim() : '';
+      const rawSelected = Array.isArray(item.selectedIds) ? item.selectedIds : [];
+      const ids = new Set((card.items ?? []).map(i => i.id));
+      if (rawSelected.some(id => !ids.has(id))) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'ITEM_NOT_FOUND' });
+      if (mode === 'single' && rawSelected.length > 1) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'SINGLE_TOO_MANY' });
+      if (mode === 'text') {
+        if (submits && (card.noteRequired ?? true) && !note) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'EMPTY_ANSWER' });
+      } else if (submits && rawSelected.length === 0) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'EMPTY_SELECTION' });
+      const selectedIds = mode === 'text' || !submits ? [] : [...rawSelected];
+      pairs.push({ card, pendingSub: { action: item.actionId, selectedIds, ...(note ? { note } : {}) } });
+    }
+    const messageId = qaBatchMessageId(agentId, items, input.text);
+    const finalized = pairs.map(({ card, sub, pendingSub }) => {
+      const value = sub ?? { ...pendingSub, messageId, submittedAt: now, delivery: 'sent', sendFailed: false };
+      return { card, sub: value };
+    });
+    const text = qaBatchText(agentId, finalized, input.text);
+    controls.qaV3BatchSends.push({ agentId, messageId, text, cards: items.map(i => i.cardId), consumeUnreadUpToSeq: input.consumeUnreadUpToSeq ?? null });
+    if (choices) {
+      for (const { card, sub } of finalized) choices.cards[card.cardId] = { ...card, submission: { ...sub, messageId, delivery: 'sent', sendFailed: false } };
+      choices.updatedAt = Math.max(now, choices.updatedAt ?? now);
+    }
+    const submittedIds = new Set(items.map(i => i.cardId));
+    const cursor = typeof input.consumeUnreadUpToSeq === 'number' && Number.isFinite(input.consumeUnreadUpToSeq) ? Math.max(0, Math.floor(input.consumeUnreadUpToSeq)) : undefined;
+    const submittedTopics = new Set();
+    for (const t of Object.values(qaDoc.topics ?? {})) {
+      if (t.awaiting && (t.awaiting.cardIds ?? []).some(id => submittedIds.has(id))) submittedTopics.add(t.topicId);
+    }
+    let maxAffectedRevision = qaDoc.revision ?? 0;
+    for (const t of Object.values(qaDoc.topics ?? {})) {
+      const wasSubmitted = submittedTopics.has(t.topicId);
+      const remaining = wasSubmitted ? (t.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id)) : [];
+      const entrySeq = typeof t.entrySeq === 'number' ? t.entrySeq : t.seq;
+      const pureConsumed = cursor !== undefined && entrySeq <= cursor && t.awaiting === null && t.unreadAssistant === true;
+      if (!wasSubmitted && !pureConsumed) continue;
+      if (wasSubmitted) {
+        let expiresAt = 0;
+        for (const id of remaining) { const c = choices?.cards?.[id]; if (c && c.expiresAt > expiresAt) expiresAt = c.expiresAt; }
+        const updated = Math.max(now + 1, qaDoc.updatedAt + 1, t.updatedAt + 1);
+        t.awaiting = remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null;
+        t.unreadAssistant = false;
+        t.settledAt = remaining.length > 0 ? null : now;
+        t.revision += 1; t.updatedAt = updated;
+        maxAffectedRevision = Math.max(maxAffectedRevision, t.revision);
+      } else {
+        const updated = Math.max(now + 1, qaDoc.updatedAt + 1, t.updatedAt + 1);
+        t.unreadAssistant = false;
+        if (t.settledAt === null) t.settledAt = now;
+        t.revision += 1; t.updatedAt = updated;
+        maxAffectedRevision = Math.max(maxAffectedRevision, t.revision);
+      }
+    }
+    const maxSubmittedEntry = Math.max(0, ...Object.values(qaDoc.topics ?? {}).filter(t => submittedTopics.has(t.topicId)).map(t => typeof t.entrySeq === 'number' ? t.entrySeq : t.seq));
+    qaDoc.readUpToSeq = Math.max(qaDoc.readUpToSeq ?? 0, cursor ?? 0, maxSubmittedEntry);
+    qaDoc.revision += 1; qaDoc.updatedAt = Math.max(now + 2, qaDoc.updatedAt + 1);
+    qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
+    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, ...(choices ? { [CHOICES_METADATA_KEY]: choices } : {}) });
+    const next = activeQaTopics(qaDoc, now)[0] ?? null;
+    return Promise.resolve({ ok: true, action, delivery: 'sent', messageId, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null, topicRevision: Math.max(1, maxAffectedRevision) });
+  }
   const topic = qaDoc.topics?.[input.topicId];
   if (!topic) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
   if (input.expectedRevision !== undefined && input.expectedRevision !== topic.revision) return Promise.resolve({ ok: false, error: 'STALE_REVISION' });
   if (action === 'mark_read') {
     if (topic.awaiting && topic.awaiting.expiresAt > now) return Promise.resolve({ ok: false, error: 'PENDING_CHOICE' });
     topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
-    qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
+    qaDoc.readUpToSeq = Math.max(qaDoc.readUpToSeq ?? 0, typeof topic.entrySeq === 'number' ? topic.entrySeq : topic.seq);
+    qaDoc.revision += 1; qaDoc.updatedAt = Math.max(now + 2, qaDoc.updatedAt + 1, topic.updatedAt + 1); qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
     commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });

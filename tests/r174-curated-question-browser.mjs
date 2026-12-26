@@ -188,8 +188,11 @@ for (const view of VIEWPORTS) {
     assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 1, 'pending locator only when pending cards exist');
     const locatorText = await page.locator('[data-testid="qa-pending-locator"]').innerText();
     assert.match(locatorText, /待处理 \d+ 项 · 下一项 ↓/, 'pending locator uses concise next-item copy');
-    assert.equal(await page.locator('[data-testid="qa-new-message-divider"]').count(), 1, 'new-message divider rendered for unread/pending arrival');
-    assert.match(await page.locator('[data-testid="qa-new-message-divider"]').innerText(), /以下为新消息/, 'divider copy');
+    // R174 r2: the obsolete history/new-message divider is removed; opening renders the unfinished entries stream.
+    assert.equal(await page.locator('[data-testid="qa-new-message-divider"]').count(), 0, 'obsolete drawer divider removed');
+    const focusText = await page.locator('[data-testid="qa-focus-screen"]').innerText();
+    assert.ok(focusText.includes('第一条：确认发布窗口') && focusText.includes('第二条：确认回滚策略') && focusText.includes('第三条：确认通知范围'), 'all unfinished curated entries render in one stream');
+    assert.match(locatorText, /^待处理 4 项 · 下一项 ↓/, 'locator counts every pending card across the visible stream');
     await page.locator('[data-testid="qa-pending-locator"]').click();
     const follow = page.locator('[data-testid="qa-followup-input"]');
     await follow.waitFor({ state: 'visible' });
@@ -201,7 +204,7 @@ for (const view of VIEWPORTS) {
     await focus(page).waitFor({ state: 'detached' });
     await main(page).waitFor({ state: 'visible' });
     assert.deepEqual(pageErrors, [], 'zero console/page errors');
-    console.log(`PASS ${++count}: ${view.tag} R174 one-step pill → focus directly; no popup/processed list; pending locator + new divider + bounded bottom composer + Esc return`);
+    console.log(`PASS ${++count}: ${view.tag} R174 one-step pill → focus directly; no popup/processed list; unified unfinished stream + pending locator + bounded bottom composer + Esc return`);
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     r174Failures.push({ view: view.tag, message });
