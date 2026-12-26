@@ -424,8 +424,8 @@ describe("R112 r2 / F4+F5：四处口径一致（纯外部自动等待勿标 wai
     const checklistList = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL])!;
     const choicePrompt = buildChoicePrompt([CHOICES_TOOL, RESOLVE_CHOICES_TOOL])!;
 
-    expect(checklistBoth.length).toBeLessThanOrEqual(1046);
-    expect(checklistOnly.length).toBeLessThanOrEqual(869);
+    expect(checklistBoth.length).toBeLessThanOrEqual(1068);
+    expect(checklistOnly.length).toBeLessThanOrEqual(930);
     expect(checklistList.length).toBeLessThanOrEqual(273);
 
     const norm = (text: string) => text.replace(/\s+/g, "");

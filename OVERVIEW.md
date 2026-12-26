@@ -4,6 +4,13 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
+### Unreleased
+
+- **R152 / 派单 242-SW-r152：清理已退役 R126 跨插件投影/租约让位耦合，落地 `wakeExempt` 显式免催派豁免与极低频防遗忘兜底（`feat/r152-retire-r126-and-quiet-guard`，基线 `origin/main = origin/dev = tag v0.8.0 = ac2b19f32142983adcddf40ed028097dec32fa44`，版本保持 `0.8.0`；仅推功能分支，不发版/不安装/不重载/不重启 Paseo；受保护文件零 diff；详见 `REQUIREMENTS.md` REQ-66 与仓外 `artifacts/work-242-sw-r152/report-242-SW-r152.md`）**：
+  - **R126 物理退役（`shared/requirement-wake.ts`、`shared/goal/{contracts,runtime}.ts`、`server/goal/engine.ts`）**：删除投影/租约全部常量、schema、能力、TTL/refreshMargin、严格解析归一化、投影发布/续写/fail-closed 覆盖/清理、租约读取/归一化/到期重查、结构化段元数据与 resolver、`sendGoal` 租约闸门、旧 pending 重判迁移与 merged ask 让位/交棒分支；`GoalWakeFacts` 以 `requirementQuietWakeAt` 取代租约定时源；pending 仅保留通用字段。历史 metadata 中残留的 `session-workbench-requirement-wake` 与 `cross-host-orchestrator-requirement-wake-lease` 键静默忽略、原样保留、不报错、旧租约不再抑制提醒；R112 waiting 卡片失联守卫、R125 提问未发卡自检、R145 QA v3 契约与终态清理零回归。
+  - **极低频防遗忘兜底（`shared/requirement-wake.ts` `evaluateRequirementQuietGuard`、`server/goal/engine.ts`）**：默认阈值 `REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS = 300_000`（可经 `GoalEngineOptions.requirementWakeQuietIdleMs` 注入）；仅目标活跃、主控 settled、正常完成回合、无未处理用户消息、观测完整、本机+全部启用远端 running/initializing 子会话总数为 0、存在可推进且未豁免需求并连续静置满 5 分钟时触发一次；有子会话在跑一律静默并重置；主控新回合/需求更新/子会话启动均重置起点；仍受稳定语义指纹去重与 `REQUIREMENT_WAKE_MAX_REMINDERS=3` 上限；R112/R125 不受 0 在跑+5 分钟限制，混合场景 running 期间只发 waiting 段不搭车空着段。
+  - **`wakeExempt` 显式豁免（`shared/contracts.ts`、`server/requirements/{agent-tools,service}.ts`、`shared/requirements.ts`、`client/requirements/card.tsx`）**：新增可选 `wakeExempt?: "umbrella" | "window_wait"`（工具接受 `null` 清除，旧数据缺省未豁免，非法值整批拒绝零落盘，merged 锁定字段保护）；豁免条目不进空着催派列表，全部剩余开放需求均豁免/阻塞则彻底静默；nudges 跳过豁免候选，普通未豁免小项照旧；`requirement_list` 精简回显与需求卡片展开详情/无障碍名自然透出；工具描述与精简提示词仅补一句用法（checklist both=1068/onlyUpsert=930/onlyList=233）。
+  - **先红后绿与验证**：未改基线 `ac2b19f` 上新测试真实失败——`logs/r1-red-baseline.log` Node **0/10 通过（10 failed）**、Vitest **2/14 通过（12 failed）**；实现后定向 Node **10/10**、Vitest **14/14**，过期 R126 两套测试删除、R134 投影用例改写为残留键静默零写，全套 `npm test`、typecheck、build:check、`check-host-compile --managed-install`、check-requirements、check-docs、check-log-sanitize 全绿（证据见仓外 `artifacts/work-242-sw-r152/`，不入 Git）。
 ### v0.8.0（2026-12-26）
 
 - **R145 r5 / 派单 242-SW-r145 终核最后 1 项阻断 D11 CommonMark 三处规范边界根治（`feat/r145-qa-v3-panel`，在 `cfb8e76a3f1d1f5eb75ea69e504ab5f9d4d413c8` 上严格追加单笔提交，版本保持 `0.7.5`）**：

@@ -36,6 +36,7 @@ function facts(over: Partial<RequirementWakeFacts> = {}): RequirementWakeFacts {
     children: [child(S1, "idle", { requirement: "R84" })],
     observation: COMPLETE,
     previous: { remindedFingerprint: null },
+    quietGuard: { since: 0, now: 300_000, idleThresholdMs: 300_000 },
     ...over,
   };
 }

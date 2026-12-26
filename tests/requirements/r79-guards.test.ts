@@ -610,8 +610,8 @@ describe("R79 规则文案：需求工具规范与工具描述同步「分批提
       expect(prompt).toContain("同插件并行开发、逐个发版");
       expect(prompt).toContain("下一版");
     }
-    expect(both.length).toBeLessThanOrEqual(1046);
-    expect(onlyUpsert.length).toBeLessThanOrEqual(869);
+    expect(both.length).toBeLessThanOrEqual(1068);
+    expect(onlyUpsert.length).toBeLessThanOrEqual(930);
     expect(onlyList).toContain("分批提醒");
     expect(onlyList).toContain("清空/拆出");
     expect(onlyList).toContain("先完成先发");

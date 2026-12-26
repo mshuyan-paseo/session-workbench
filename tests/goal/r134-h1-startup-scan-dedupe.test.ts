@@ -208,23 +208,23 @@ test("R134-H1-01 5 活跃目标重载去重：需求 open/all 合并读取、无
   assert.equal(counted.agentsList, 6, "仅保留 startupScan 枚举与既有 hasLocalChildren 等待事实核对，需求守卫零额外本机探测");
 });
 
-test("R134-H1-02 跨重载语义确有变化：基于持久化已有 seq 单调 +1（7→8 不归 1），新 instanceId 与有效期刷新", async () => {
+test("R152-R134-H1-02 需求语义变化也绝不发布 R126 投影：历史残留键原样保留、零投影写入且重复事件不刷写", async () => {
   const f = setupEngine(["main-root"], { items: [req("R85", { title: "新增空着的 R85" })] });
-  await f.engine.startupScan();
-  const p = f.host.metadata("main-root")[PROJECTION_KEY];
-  assert.ok(p, "语义变化必须写投影");
-  assert.equal(p.seq, 8, "跨重载新实例发布必须沿用持久化 seq=7 单调 +1，绝不归 1");
-  assert.notEqual(p.instanceId, "old-engine-instance", "语义变化由新引擎实例发布，instanceId 为新实例身份");
-  assert.equal(p.publishedAt, BASE, "publishedAt 刷新为本次发布时刻");
-  assert.equal(p.validUntil, BASE + PROJECTION_TTL_MS);
-  assert.equal(p.hasDispatchableWork, true);
-  assert.deepEqual(p.emptyIds, ["R85"]);
-  assert.equal(f.host.calls.filter(call => call.method === "setMetadata" && call.agentId === "main-root").length, 1, "语义变化仅写 1 次投影");
-  // 同一新实例再次重载同一语义：已写投影未过期 → 零写。
-  const writesBefore = f.host.calls.filter(call => call.method === "setMetadata").length;
-  await f.engine.onChoicesChanged("main-root");
-  assert.equal(f.host.calls.filter(call => call.method === "setMetadata").length, writesBefore, "同一实例语义未变且未过期零写");
-  assert.equal(f.host.metadata("main-root")[PROJECTION_KEY].seq, 8, "零写不递增 seq");
+  try {
+    await f.engine.startupScan();
+    await settle(30);
+    const oldProjection = persistedProjection();
+    assert.deepEqual(f.host.metadata("main-root")[PROJECTION_KEY], oldProjection, "R152 不再发布/续写/清理历史投影键，旧值逐字段原样保留");
+    assert.equal(f.host.calls.filter(call => call.method === "setMetadata" && call.agentId === "main-root").length, 0, "R152 退役投影后即使需求语义变化也零 setMetadata");
+    // 需求与需求守卫事件反复触发：仍零写、旧键不变。
+    await f.engine.onChoicesChanged("main-root");
+    await settle(30);
+    assert.equal(f.host.calls.filter(call => call.method === "setMetadata" && call.agentId === "main-root").length, 0, "重复评估仍零投影写入");
+    assert.deepEqual(f.host.metadata("main-root")[PROJECTION_KEY], oldProjection, "历史键静默忽略且绝不被改写");
+    assert.equal(PROJECTION_TTL_MS, 15 * 60_000);
+  } finally {
+    await f.engine.dispose();
+  }
 });
 
 test("R134-H1-03 probeRequirementChildren skip：无可推进/等待远端的需求时直接返回完整空观测，零远端目录/客户端/本机查询", async () => {
@@ -278,38 +278,30 @@ test("R134-H1-04 RequirementService 合并快照：同一次 metadata 同时给�
   }
 });
 
-test("R134-r2-D3 keep 旧投影同步本地单调高水位：跨重载保留 seq=7 后暂停清理投影再恢复，后续发布严格 seq>=高水位+1（7→8），清理绝不重置高水位", async () => {
+test("R152-R134-r2-D3 退役投影生命周期：pause/resume 静默忽略历史投影键（不清理不重写不报错），恢复后目标正常运行", async () => {
   const f = setupEngine(["main-root"], { items: [] });
   try {
     await f.engine.startupScan();
     await settle(30);
-    const kept = f.host.metadata("main-root")[PROJECTION_KEY];
-    assert.equal(kept.seq, 7, "跨重载语义未变 keep 旧投影 seq=7 零写");
-    assert.equal(kept.instanceId, "old-engine-instance");
+    const oldProjection = persistedProjection();
+    assert.deepEqual(f.host.metadata("main-root")[PROJECTION_KEY], oldProjection);
     assert.equal(f.host.calls.filter(call => call.method === "setMetadata").length, 0, "keep 零写");
-
-    // 暂停：清理投影键（仅内存中的单调高水位绝不可被清掉）。
+    // 暂停：不再清理历史投影键（静默忽略，只保留其他插件/历史数据原样）。
     await f.engine.control({ agentId: "main-root", action: "pause" });
     await settle(80);
-    assert.equal(f.host.metadata("main-root")[PROJECTION_KEY], undefined, "pause 清理投影自有键");
-
-    // 恢复：新发布必须从持久化 keep 到的旧代际 seq=7 继续 +1，绝不归 1 倒退。
+    assert.deepEqual(f.host.metadata("main-root")[PROJECTION_KEY], oldProjection, "pause 不清理也不重写历史投影键");
+    assert.equal(f.host.goal("main-root").paused, true, "目标暂停正常落盘");
+    // 恢复：不再发布新投影，旧键仍原样保留；恢复后的目标运行态正常。
     await f.engine.control({ agentId: "main-root", action: "resume" });
     await settle(100);
-    const resumed = f.host.metadata("main-root")[PROJECTION_KEY];
-    assert.ok(resumed, "resume 后重新发布投影");
-    assert.ok(resumed.seq >= 8, `keep seq=7 后暂停恢复必须单调 ≥8（旧实现因 keep 未记高水位而退回 seq=1，实际 ${resumed.seq}）`);
-    assert.equal(resumed.seq, 8, "首次恢复发布严格 highWater(7)+1=8");
-
-    // 再一轮暂停/恢复：清理仍不重置水位，严格 8→9。
+    assert.deepEqual(f.host.metadata("main-root")[PROJECTION_KEY], oldProjection, "resume 不重写历史投影键");
+    assert.notEqual(f.host.goal("main-root").paused, true, "目标恢复正常");
+    assert.equal(f.host.metadata("main-root")[PROJECTION_KEY].seq, 7, "历史键 seq 绝不递增");
     await f.engine.control({ agentId: "main-root", action: "pause" });
     await settle(80);
-    assert.equal(f.host.metadata("main-root")[PROJECTION_KEY], undefined);
     await f.engine.control({ agentId: "main-root", action: "resume" });
     await settle(100);
-    const resumedAgain = f.host.metadata("main-root")[PROJECTION_KEY];
-    assert.ok(resumedAgain);
-    assert.equal(resumedAgain.seq, 9, "暂停清理多次也绝不重置高水位，后续发布严格 +1");
+    assert.deepEqual(f.host.metadata("main-root")[PROJECTION_KEY], oldProjection, "多轮 pause/resume 历史投影键始终原样保留");
   } finally {
     await f.engine.dispose();
   }

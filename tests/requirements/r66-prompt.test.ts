@@ -6,10 +6,12 @@ import { buildRequirementChecklistPrompt, REQUIREMENT_LIST_TOOL, REQUIREMENT_UPS
  * 新增排序/依赖/拆分/并行/汇报规则，删除被取代的旧句，规范总字数不增加（相对派单前实测基线）。
  */
 
-/** 派单前（v0.3.1 / origin/dev 0bf1914）实测：buildRequirementChecklistPrompt 两种工具齐备时字符数。 */
-const LEGACY_BOTH_CHARS = 1046;
-/** 派单前实测：仅 upsert / 仅 list 时字符数。 */
-const LEGACY_ONLY_UPSERT_CHARS = 869;
+/**
+ * R152：提示词新增 1 句 wakeExempt 用法（总括父需求/等外部窗口显式免催派），
+ * 以新增后的实测字符数为新上限继续锁死不膨胀；仅 list 路径未新增内容保持旧上限。
+ */
+const LEGACY_BOTH_CHARS = 1068;
+const LEGACY_ONLY_UPSERT_CHARS = 930;
 const LEGACY_ONLY_LIST_CHARS = 273;
 
 describe("R66 需求清单工具规范提示词", () => {

@@ -1,6 +1,5 @@
 import { goalVisible, type GoalContinuationIntent, type GoalDoc, type GoalLastTurn, type GoalObstruction, type GoalStopReason } from "./contracts.ts";
 import { DEFAULT_GOAL_CADENCE, formatLocalRetryTime, isTooFrequent, type GoalCadenceConfig } from "./cadence.ts";
-import { REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS } from "../requirement-wake.ts";
 
 /**
  * 派单 143-B（目标模式状态机，主控定稿 2026-12-23）：唯一状态判定。
@@ -117,14 +116,10 @@ export interface GoalWakeFacts {
   /** 外部切号守卫忙（switching/quota_wait）时由守卫观察唤醒，不另排本会话定时器。 */
   guardBusy?: boolean;
   /**
-   * R126：有效 CHO 租约正在抑制空着提醒时，记住其 leaseUntil；
-   * 唯一调度器在 leaseUntil + 小余量唤醒重读 metadata（续租则继续让位并重排，过期则自动恢复提醒）。
+   * R152：0 在跑且存在可推进未豁免需求的静置防遗忘到点时刻（引擎唯一调度器承担，不新增常驻轮询）；
+   * 未开始静置、已到期消费或不合格时为 null。
    */
-  requirementWakeLeaseUntil?: number | null;
-  /**
-   * R126：SW 投影已发布且仍有可推进原始事实时，接近 validUntil 的续写时刻（由唯一调度器承担，不新增常驻轮询）。
-   */
-  requirementProjectionRefreshAt?: number | null;
+  requirementQuietWakeAt?: number | null;
   windowMs?: number;
   cadence?: GoalCadenceConfig;
 }
@@ -436,9 +431,8 @@ export function nextWakeAt(
   if (f.guardBusy === true) return null;
   consider(f.deferUntil);
   if (!doc || doc.paused === true) return earliest;
-  // R126：投影续写与 CHO 租约到期复查都只复用这一条唯一调度器。
-  if (finite(f.requirementProjectionRefreshAt)) consider(f.requirementProjectionRefreshAt);
-  if (finite(f.requirementWakeLeaseUntil)) consider(f.requirementWakeLeaseUntil + REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS);
+  // R152：静置防遗忘兜底到点复查只复用这一条唯一调度器。
+  if (finite(f.requirementQuietWakeAt)) consider(f.requirementQuietWakeAt);
   if (finite(f.openSince)) consider(clamp(f.openSince) + Math.max(0, f.openDelayMs ?? 1500));
   if (!live) return earliest;
 

@@ -42,6 +42,7 @@ function facts(patch: Partial<RequirementWakeFacts> = {}): RequirementWakeFacts 
     children: [],
     observation: { directoryOk: true, localComplete: true, remotes: [] },
     previous: { remindedFingerprint: null },
+    quietGuard: { since: 0, now: 300_000, idleThresholdMs: 300_000 },
     ...patch,
   };
 }

@@ -21,6 +21,7 @@ const MAIN = "main-root";
 const C1 = "11111111-1111-4111-8111-111111111111";
 const C2 = "22222222-2222-4222-8222-222222222222";
 const GUARD_HEAD = "【需求守卫 · 空着的需求请立即开工】";
+const WAIT_HEAD = "【需求守卫 · 待确认失联（waiting_without_card）请立即处理】";
 const WAKE_PREFIX = "session-workbench:goal-requirement-wake:";
 /** v0.6.3 真实旧 v3 指纹：失联 R2/rev3/bound c-old，旧公式含 revision，与状态机/绑定卡号无关。 */
 const LEGACY_V3_R2_REV3 = createHash("sha256")
@@ -137,6 +138,9 @@ function setup(options: {
     nonce: () => `rw${++nonceSeq}`,
     log: message => logs.push(message),
     continuationDelayMs: 1500,
+    // R152：本文件聚焦守卫正文/去重/投递/重启迁移语义；静置 5 分钟门槛与有子会话在跑静默由 r152-quiet-guard.test.ts 专项覆盖。
+    // 这里显式注入 0ms 阈值等价于“已满足 0 在跑且静置到期”，保留既有用例原意。
+    requirementWakeQuietIdleMs: 0,
     getOpenRequirements: options.getOpenRequirements ?? (async () => state.items),
     ...(options.getAllRequirements ? { getAllRequirements: options.getAllRequirements } : {}),
   });
@@ -148,7 +152,7 @@ function setup(options: {
   return {
     host, engine, state, logs,
     sends: () => host.sendCalls.filter(call => call.agentId === MAIN),
-    guardSends: () => host.sendCalls.filter(call => call.agentId === MAIN && (call.text.includes(GUARD_HEAD) || String(call.messageId).startsWith(WAKE_PREFIX))),
+    guardSends: () => host.sendCalls.filter(call => call.agentId === MAIN && (call.text.includes(GUARD_HEAD) || call.text.includes(WAIT_HEAD) || String(call.messageId).startsWith(WAKE_PREFIX))),
     goal: () => host.goal(MAIN),
   };
 }
@@ -309,7 +313,7 @@ test("①-c 空着提醒后主控派了带标签子会话（即使没改需求�
   c83.status = "idle";
   await h.engine.onAgentUpdate({ kind: "upsert", agent: structuredClone(c83) });
   await flush();
-  await h.host.clock.advance(1500);
+  await h.host.clock.advance(3000);
   await flush();
   const guards = h.guardSends();
   assert.equal(guards.length, 2, "会话结束后重新提醒一次");
@@ -321,7 +325,7 @@ test("①-c 空着提醒后主控派了带标签子会话（即使没改需求�
 // ② 等待其他子会话 hasWaitingWork：专用 goal-requirement-wake 只提醒空着需求且不污染目标状态
 // ---------------------------------------------------------------------------
 
-test("② 等待其他子会话：普通续跑仍被抑制，专用 goal-requirement-wake 只提醒空着需求，不动计数/等待事实", async () => {
+test("② 等待其他子会话（R152）：普通续跑仍被抑制；running 子会话存在期间静默不催派空着需求，不动计数/等待事实", async () => {
   const h = setup({
     autoDispatchQueue: false,
     goal: baseGoal(),
@@ -337,11 +341,7 @@ test("② 等待其他子会话：普通续跑仍被抑制，专用 goal-require
 
   await runNormalMainTurn(h, "t-wait");
   const guard = h.guardSends();
-  assert.equal(guard.length, 1, "等待期间只发一条专用提醒");
-  assert.ok(String(guard[0]!.messageId).startsWith(WAKE_PREFIX));
-  assert.equal(guard[0]!.activeTurnBehavior, "queue");
-  assert.ok(guard[0]!.text.includes("- R84") && guard[0]!.text.includes("- R85"));
-  assert.ok(!guard[0]!.text.includes("- R83"), "有人在做且仍在排队的 R83 不得被列为空着");
+  assert.equal(guard.length, 0, "R152：有子会话在跑（即使另有空着 R84/R85）一律静默不发空着催派");
   assert.ok(!h.sends().some(call => call.text.includes("【目标模式续跑")), "等待子会话时普通续跑规则不得被破坏");
   const goal = h.goal();
   assert.equal(goal.waitingLocal, true, "等待本机子会话的事实保留");
@@ -350,16 +350,15 @@ test("② 等待其他子会话：普通续跑仍被抑制，专用 goal-require
   assert.equal(goal.continuationIntent, undefined);
   assert.equal(goal.autoTurn, undefined);
   assert.equal(goal.noProgressCount ?? 0, 0);
-  assert.equal(typeof goal.requirementWake?.remindedFingerprint, "string");
-  assert.equal(goal.requirementWake?.pending, undefined);
-  // 排队中的提醒尚未被主控消费，队列里仍是这一条；同一组事实再次唤醒不追加第二条。
+  assert.equal(goal.requirementWake, undefined, "静默期间不写 pending/reminded 冒充已提醒");
+  // 新增另一个运行中子会话仍保持静默，不追加任何守卫消息。
   await h.engine.onAgentUpdate({ kind: "upsert", agent: { id: C2, status: "running", labels: { requirement: "R99", "paseo.parent-agent-id": MAIN } } });
   await flush();
-  assert.equal(h.guardSends().length, 1);
-  assert.equal(h.host.pendingQueueFor(MAIN).length, 1);
+  assert.equal(h.guardSends().length, 0);
+  assert.equal(h.host.pendingQueueFor(MAIN).filter(item => item.messageId.startsWith(WAKE_PREFIX)).length, 0);
 });
 
-test("②-b 等待远端子会话：recordRemoteHosts 写入的 remoteWait 不被专用提醒清空或改写", async () => {
+test("②-b 等待远端子会话（R152）：远端有 running 子会话时同样静默；recordRemoteHosts 写入的 remoteWait 保持不变", async () => {
   const h = setup({
     autoDispatchQueue: false,
     goal: baseGoal(),
@@ -372,8 +371,8 @@ test("②-b 等待远端子会话：recordRemoteHosts 写入的 remoteWait 不�
   });
   await runNormalMainTurn(h, "t-remote-wait");
   const guard = h.guardSends();
-  assert.equal(guard.length, 1);
-  assert.ok(guard[0]!.text.includes("- R84") && !guard[0]!.text.includes("- R83"));
+  assert.equal(guard.length, 0, "远端启用主机仍有 running 子会话 → 不是 0 在跑，绝不催派空着需求");
+  assert.ok(!h.sends().some(call => call.text.includes(GUARD_HEAD)));
   const goal = h.goal();
   assert.deepEqual((goal.remoteWait?.hosts ?? []).map((row: any) => row.serverId), ["srv_remote"], "远端等待事实保留");
   assert.equal(goal.continuationCount, 0);
@@ -459,6 +458,9 @@ async function waitingHarnessWithQueuedGuard(): Promise<Harness> {
     items: [
       req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
       req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+      // R152：有子会话在跑时不再催派空着需求；等待期专用提醒改由 R112 waiting_without_card 失联守卫独立触发，
+      // 继续覆盖专用 pending 的暂停/停止/用户插话撤回、重启续传、有界放弃与 R125 合并等投递机制。
+      req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
     ],
   });
   h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
@@ -521,6 +523,7 @@ test("⑤-重启 remindedFingerprint：重启后同一事实不重复提醒，�
   let nonce = 0;
   const restarted = new GoalEngine({
     tx, paseo: h.host.api, clock: h.host.clock, nonce: () => `restart${++nonce}`,
+    requirementWakeQuietIdleMs: 0,
     getOpenRequirements: async () => h.state.items,
   });
   await restarted.startupScan();
@@ -580,7 +583,7 @@ test("⑤-重启 pending：已落盘待发提醒（含已送达但未回写）�
   // 再次重启：remindedFingerprint 生效，同一事实零新增提醒。
   hostUnsent.hookSink = null;
   const tx = new MetadataTransactionManager(hostUnsent.api.agents);
-  const again = new GoalEngine({ tx, paseo: hostUnsent.api, clock: hostUnsent.clock, nonce: () => "again1", getOpenRequirements: async () => items });
+  const again = new GoalEngine({ tx, paseo: hostUnsent.api, clock: hostUnsent.clock, nonce: () => "again1", requirementWakeQuietIdleMs: 0, getOpenRequirements: async () => items });
   await again.startupScan();
   await flush();
   assert.equal(hB.guardSends().length, 1, "重启后 remindedFingerprint 去重，不再提醒");
@@ -599,6 +602,7 @@ test("F-01a 专用提醒确认失败一次后送达完成：不独占 reconcile�
     items: [
       req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
       req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+      req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
     ],
   });
   const c83 = h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
@@ -631,8 +635,8 @@ test("F-01a 专用提醒确认失败一次后送达完成：不独占 reconcile�
   assert.ok(guardTurn);
   await flush();
   assert.equal(h.goal().requirementWake?.pending, undefined, "确认已送达后自动清 pending");
-  // 释放本机等待稳定窗后，普通 goal-continue 必须按期发送，不被守卫恢复分支吞掉。
-  await h.host.clock.advance(1500, 250);
+  // 释放本机等待稳定窗与既有等待观察调度后，普通 goal-continue 必须按期发送，不被守卫恢复分支吞掉。
+  await h.host.clock.advance(3000, 250);
   await flush();
   const continuations = h.sends().filter(call => call.text.includes("【目标模式续跑"));
   assert.equal(continuations.length, 1, "正常 goal-continue 仍按期发送");
@@ -647,6 +651,7 @@ test("F-01b 专用提醒确认持续 unknown：有界上限后落盘释放为 ab
     items: [
       req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
       req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+      req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
     ],
   });
   const c83 = h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
@@ -672,10 +677,11 @@ test("F-01b 专用提醒确认持续 unknown：有界上限后落盘释放为 ab
   assert.equal(h.guardSends().length, 1, "abandoned 同事实不自动重试");
   assert.ok(h.goal().requirementWake?.pending === undefined);
   // 子会话结束、等待稳定窗释放后，正常 goal-continue 照常发送（不被守卫 pending 堵死）。
-  // 同时 R83 已被主控完成关闭（仅剩与 abandoned 完全相同的 R84 空着事实）。
+  // 同时 R83 已被主控完成关闭、R84 也已开工关闭：仅剩与 abandoned 完全相同的 R86 waiting 失联事实。
   h.state.items = [
     req("R83", { title: "在跑的 R83", status: "done", revision: 3 }),
-    req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+    req("R84", { title: "已开工完成", status: "done", revision: 2 }),
+    req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
   ];
   c83.status = "idle";
   await h.engine.onAgentUpdate({ kind: "upsert", agent: structuredClone(c83) });
@@ -695,10 +701,8 @@ test("F-02 同一回合重复 reconcile 仍保留 main_handled：onChoicesChange
     items: [
       req("R83", { title: "需求 R83", status: "in_progress", revision: 2 }),
       req("R84", { title: "需求 R84", status: "pending", revision: 1 }),
-      req("R85", { title: "需求 R85", status: "in_progress", revision: 1 }),
     ],
   });
-  h.host.addAgent(C1, { status: "running", labels: { requirement: "R85", "paseo.parent-agent-id": MAIN } });
   await flush();
   const main = h.host.agents.get(MAIN)!;
   const turnId = "t-same-turn";
@@ -708,11 +712,10 @@ test("F-02 同一回合重复 reconcile 仍保留 main_handled：onChoicesChange
   ]);
   main.status = "running";
   await h.engine.onTurnBefore({ agent: { id: MAIN, provider: "claude" }, turnId });
-  // 主控本轮真实更新 R83（revision 2→3），R84 仍空，R85 仍有人在做。
+  // 主控本轮真实更新 R83（revision 2→3），R84 仍空；R83 属本轮 main_handled，不得误列为空着。
   h.state.items = [
     req("R83", { title: "需求 R83", status: "in_progress", revision: 3, latestNote: "本轮已更新进度" }),
     req("R84", { title: "需求 R84", status: "pending", revision: 1 }),
-    req("R85", { title: "需求 R85", status: "in_progress", revision: 1 }),
   ];
   main.status = "idle";
   main.attentionReason = "finished";
@@ -721,7 +724,8 @@ test("F-02 同一回合重复 reconcile 仍保留 main_handled：onChoicesChange
   const guards = h.guardSends();
   assert.equal(guards.length, 1);
   assert.ok(guards[0]!.text.includes("- R84"));
-  assert.ok(!guards[0]!.text.includes("- R83"), "主控本轮更新的 R83 不算空着");
+  const reminderText = guards[0]!.text.slice(guards[0]!.text.indexOf(GUARD_HEAD));
+  assert.ok(!reminderText.includes("- R83") && !reminderText.includes("R83「"), "主控本轮更新的 R83 不算空着（普通续跑索引可列未闭项，但空着提醒段绝不点名）");
   const fp = h.goal().requirementWake?.remindedFingerprint;
   assert.equal(typeof fp, "string");
 
@@ -729,7 +733,10 @@ test("F-02 同一回合重复 reconcile 仍保留 main_handled：onChoicesChange
   await h.engine.onChoicesChanged(MAIN);
   await flush();
   assert.equal(h.guardSends().length, 1, "同回合二次评估不得发第二条提醒");
-  assert.ok(!h.guardSends().some(call => call.text.includes("- R83")), "绝不把 R83 说成主控本轮未处理");
+  assert.ok(h.guardSends().every(call => {
+    const reminder = call.text.slice(call.text.indexOf(GUARD_HEAD));
+    return !reminder.includes("- R83") && !reminder.includes("R83「");
+  }), "空着提醒段绝不把 R83 说成主控本轮未处理");
   assert.equal(h.goal().requirementWake?.remindedFingerprint, fp, "去重基线不被污染");
   // 第三次由子会话状态更新唤醒也不重提醒。
   await h.engine.onAgentUpdate({ kind: "upsert", agent: { id: C2, status: "idle", labels: { "paseo.parent-agent-id": MAIN } } });
@@ -816,6 +823,7 @@ test("②-c S-03 专用提醒被宿主真实消费进入 guard 回合后 waiting
     items: [
       req("R83", { title: "在跑的 R83", status: "in_progress", revision: 2 }),
       req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+      req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
     ],
   });
   h.host.addAgent(C1, { status: "running", labels: { requirement: "R83", "paseo.parent-agent-id": MAIN } });
@@ -893,13 +901,14 @@ test("O-02 所有开放需求已关闭而清空清单时，旧 remindedFingerpri
 // 派单 240-B：R91 归属登记接线 / R92.3 守卫按轮再次提醒（持久计数封顶 3）
 // ---------------------------------------------------------------------------
 
-test("R91 引擎接线：运行中子会话登记在 R83 assignees 上，旧标签指向 R84 也以登记为准，只提醒真正空着的 R84", async () => {
+test("R91 引擎接线（R152）：运行中子会话登记在 R83 assignees 上不算未归属；有子会话在跑时不催派空着 R84，R112 waiting 失联独立提醒且不搭车空着段", async () => {
   const h = setup({
     autoDispatchQueue: false,
     goal: baseGoal(),
     items: [
       req("R83", { title: "已登记在办", status: "in_progress", assignees: [C1], revision: 2 }),
       req("R84", { title: "被旧标签误指的待办", status: "pending", revision: 1 }),
+      req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
     ],
   });
   h.host.addAgent(C1, { status: "running", labels: { requirement: "R84", "paseo.parent-agent-id": MAIN } });
@@ -907,16 +916,21 @@ test("R91 引擎接线：运行中子会话登记在 R83 assignees 上，旧标�
   await runNormalMainTurn(h, "t-assignee");
   const guards = h.guardSends();
   assert.equal(guards.length, 1);
-  assert.ok(guards[0]!.text.includes("- R84"), "R84 没有登记也没有标签指向它 → 真正空着");
-  assert.ok(!guards[0]!.text.includes("- R83"), "R83 以 assignees 登记为准，旧标签忽略");
+  assert.ok(guards[0]!.text.includes(WAIT_HEAD) && guards[0]!.text.includes("- R86"), "R112 waiting_without_card 独立及时");
+  assert.ok(!guards[0]!.text.includes(GUARD_HEAD), "有子会话在跑绝不搭车催派空着需求");
+  assert.ok(!guards[0]!.text.includes("- R84"), "R84 虽空着但有子会话在跑 → 静默不进本次提醒");
+  assert.ok(!guards[0]!.text.includes("- R83"), "R83 有人在做不列入空着");
   assert.ok(!guards[0]!.text.includes(C1), "已登记会话不算未归属");
 });
 
-test("R91 引擎接线：远端运行中子会话未归属时列出完整 agentId、主机、标题与 requirement_upsert/assignees 写法", async () => {
+test("R91 引擎接线（R152）：远端运行中子会话未归属诊断保留完整 agentId/主机/标题/写法，并随 R112 waiting 失联提醒展示；空着需求不搭车", async () => {
   const h = setup({
     autoDispatchQueue: false,
     goal: baseGoal(),
-    items: [req("R84", { title: "空着的 R84", status: "pending", revision: 1 })],
+    items: [
+      req("R84", { title: "空着的 R84", status: "pending", revision: 1 }),
+      req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
+    ],
     remotes: [{
       serverId: "srv_remote",
       label: "家-pc",
@@ -928,12 +942,14 @@ test("R91 引擎接线：远端运行中子会话未归属时列出完整 agentI
   const guards = h.guardSends();
   assert.equal(guards.length, 1);
   const text: string = guards[0]!.text;
-  assert.ok(text.includes("- R84"));
-  assert.ok(text.includes(C1), "完整 agentId");
-  assert.ok(text.includes("srv_remote"), "主机");
-  assert.ok(text.includes("远端同名会话"), "远端标题");
-  assert.ok(text.includes("requirement_upsert") && text.includes("assignees"));
-  assert.ok(text.includes(`"id":"R84"`) && text.includes(`"${C1}"`));
+  const reminder = text.slice(text.indexOf(WAIT_HEAD));
+  assert.ok(text.includes(WAIT_HEAD) && reminder.includes("- R86"));
+  assert.ok(!reminder.includes(GUARD_HEAD) && !reminder.includes("- R84"), "运行中子会话存在时空着 R84 不搭车催派");
+  assert.ok(reminder.includes(C1), "完整 agentId");
+  assert.ok(reminder.includes("srv_remote"), "主机");
+  assert.ok(reminder.includes("远端同名会话"), "远端标题");
+  assert.ok(reminder.includes("requirement_upsert") && reminder.includes("assignees"));
+  assert.ok(reminder.includes(`"id":"R86"`) && reminder.includes(`"${C1}"`));
 });
 
 test("R92.3 第 1/2/3 次提醒逐轮递增并持久计数，同回合重复评估不重发，第 4 次起静默到事实变化", async () => {
@@ -1044,6 +1060,7 @@ test("R92.3 重启恢复：持久计数在插件重启后不清零、启动扫�
   let nonce = 0;
   const restarted = new GoalEngine({
     tx, paseo: h.host.api, clock: h.host.clock, nonce: () => `restart${++nonce}`,
+    requirementWakeQuietIdleMs: 0,
     getOpenRequirements: async () => h.state.items,
   });
   await restarted.startupScan();
@@ -1094,7 +1111,7 @@ test("R92.3 提醒期间真实用户发消息：用户优先、撤队列并清�
   await flush();
   const guards = h.guardSends();
   assert.equal(guards.length, 2, "用户回合正常结束后可再次提醒");
-  assert.ok(guards[1]!.text.includes(GUARD_HEAD));
+  assert.ok(guards[1]!.text.includes(WAIT_HEAD), "R152：有子会话在跑时由 R112 waiting_without_card 独立及时提醒");
   assert.equal(h.goal().requirementWake?.remindedCount, 1, "用户消息已作废旧周期，新周期从 1 开始");
   assert.equal(h.goal().requirementWake?.remindedTurnId, userIdleTurn);
 });
@@ -1107,6 +1124,7 @@ test("r2-6 引擎接线：已关闭 R83 上的 assignees 仍锁定 C1，不得�
   const allItems: RequirementItem[] = [
     req("R83", { title: "已关闭但登记仍在", status: "done", assignees: [C1], revision: 2, doneWhen: "已验收" }),
     req("R84", { title: "真正空着", status: "pending", revision: 1 }),
+    req("R86", { title: "等待确认卡失联的 R86", status: "waiting", revision: 1 }),
   ];
   const h = setup({
     autoDispatchQueue: false,
@@ -1120,9 +1138,10 @@ test("r2-6 引擎接线：已关闭 R83 上的 assignees 仍锁定 C1，不得�
   await flush();
   await runNormalMainTurn(h, "t-r2-closed-assignee");
   const guards = h.guardSends();
-  assert.equal(guards.length, 1, "R84 必须被判空着并提醒");
+  assert.equal(guards.length, 1, "R112 waiting_without_card 独立及时提醒");
   const text: string = guards[0]!.text;
-  assert.ok(text.includes("- R84"), "空着提醒点名 R84");
+  assert.ok(text.includes(WAIT_HEAD) && text.includes("- R86"), "waiting 失联提醒点名 R86");
+  assert.ok(!text.includes(GUARD_HEAD) && !text.includes("- R84"), "R152：有子会话在跑时不催派空着 R84，也不把已关闭 R83 列为空着");
   assert.ok(!text.includes("- R83"), "R83 已关闭不出现在空着列表");
   assert.ok(text.includes(C1), "未归属提醒列出完整 agentId");
   assert.ok(text.includes("旧标签会话"), "未归属提醒列出标题");

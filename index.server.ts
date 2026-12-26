@@ -43,6 +43,8 @@ export interface SessionWorkbenchOptions {
     askGuardTimeoutMs?: number;
     askGuardMaxConcurrent?: number;
     askGuardNow?: () => number;
+    /** R152 测试/配置注入：空着需求静置防遗忘兜底阈值（毫秒，默认 300_000）。 */
+    requirementWakeQuietIdleMs?: number;
     /** R145 测试注入：问答 v3 时钟/归档根/退避间隔/暂存 TTL/续问窗口/扫描间隔。 */
     qaNow?: () => number;
     qaArchiveRoot?: string;
@@ -86,6 +88,7 @@ export default function contribute(server: PluginServerContext, options: Session
     log,
     askGuard,
     ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.requirementWakeQuietIdleMs !== undefined ? { requirementWakeQuietIdleMs: options.requirementWakeQuietIdleMs } : {}),
     // 派单 107-C（R37）：切号守卫——真实切号期间暂缓合成续跑/接力/重试，落定后按需续跑；
     // 读取 fail-open（缺失/损坏/PID 死亡/心跳陈旧一律放行），绝不锁死目标模式。
       switchGuard: createSwitchGuard({ log }),

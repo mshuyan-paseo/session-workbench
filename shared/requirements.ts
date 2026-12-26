@@ -31,6 +31,11 @@ export function isMergedRequirement(item: Pick<RequirementItem, "mergedInto">): 
   return typeof item.mergedInto === "string" && item.mergedInto.trim().length > 0;
 }
 
+/** R152：显式免催派豁免（umbrella / window_wait）；旧数据缺省视为未豁免。 */
+export function isWakeExemptRequirement(item: Pick<RequirementItem, "wakeExempt">): boolean {
+  return item.wakeExempt === "umbrella" || item.wakeExempt === "window_wait";
+}
+
 /** 条目是否未关闭（pending / in_progress / waiting，且未被并入）。 */
 export function isOpenRequirement(item: RequirementItem): boolean {
   if (isMergedRequirement(item)) return false;
@@ -215,6 +220,8 @@ export function toRequirementBriefItem(item: RequirementItem): RequirementBriefI
   if (item.assignees !== undefined && item.assignees.length > 0) brief.assignees = [...item.assignees];
   // R112：waiting 条目可选精准绑定卡编号随精简回显，便于主控核对与改绑；未绑定不输出。
   if (item.waitingCardId !== undefined) brief.waitingCardId = item.waitingCardId;
+  // R152：显式免催派豁免随精简回显自然透出；未豁免（旧数据）不输出该键。
+  if (item.wakeExempt !== undefined) brief.wakeExempt = item.wakeExempt;
   return brief;
 }
 
@@ -279,9 +286,12 @@ export function computeRequirementNudges(
   for (const target of open) {
     if (target.status !== "in_progress") continue;
     const title = truncate(oneLine(target.title), 60);
+    // R152：带 wakeExempt 的更小 pending（总括父需求/等外部窗口）绝不触发顺序误催；
+    // 普通未豁免小项仍按既有规则提醒（即使 in_progress 目标是豁免的总括父需求）。
     const smaller = () => open.filter(candidate =>
       candidate.status === "pending"
       && isAdvanceableRequirement(candidate, byId)
+      && !isWakeExemptRequirement(candidate)
       && requirementSizeRank(candidate) < requirementSizeRank(target));
     if (fullOrderView || options.markedInProgressIds?.has(target.id) === true) {
       const pendingSmaller = smaller();

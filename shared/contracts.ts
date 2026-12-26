@@ -35,6 +35,15 @@ export const requirementSizeSchema = z.enum(["small", "medium", "large"]);
 export type RequirementSize = z.output<typeof requirementSizeSchema>;
 
 /**
+ * R152：空着需求催派显式豁免（确定性字段，绝不猜中文标题）。
+ * - umbrella：总括父需求（由子项/阶段推进，本身不该被当成空着需求催开工）；
+ * - window_wait：等外部窗口/外部条件恢复（非 waiting 卡片语义，纯外部等待由需求自带进度说明）。
+ * 旧存储数据缺省视为未豁免；传 null 清除豁免。
+ */
+export const requirementWakeExemptSchema = z.enum(["umbrella", "window_wait"]);
+export type RequirementWakeExempt = z.output<typeof requirementWakeExemptSchema>;
+
+/**
  * 阻塞依赖（派单 169 R66 新增）：在等的需求编号与依据。evidence 必填（程序校验非空且 ≤200 字），
  * 须写具体代码位置、接口或“改同一处代码：<文件>”。.passthrough() 保留未来版本写入的未知字段。
  */
@@ -107,6 +116,8 @@ export const requirementItemSchema = z.object({
    * 供拆回时在同快照仍活跃的前提下精确恢复；不作为工具入参、精简回显或面板展示。
    */
   mergedFromWaitingCardId: z.string().min(1).max(64).optional(),
+  /** R152：显式免催派豁免；缺省（旧数据）视为未豁免。 */
+  wakeExempt: requirementWakeExemptSchema.optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 }).passthrough();
@@ -136,6 +147,8 @@ export const requirementBriefItemSchema = z.object({
   assignees: z.array(requirementAssigneeSchema).max(REQUIREMENT_ASSIGNEE_LIMIT).optional(),
   /** R112：waiting 条目可选绑定卡编号，随精简回显返回；非 waiting/未绑定不输出。 */
   waitingCardId: z.string().min(1).max(64).optional(),
+  /** R152：显式免催派豁免随精简回显自然透出；未豁免（旧数据）不输出该键。 */
+  wakeExempt: requirementWakeExemptSchema.optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;

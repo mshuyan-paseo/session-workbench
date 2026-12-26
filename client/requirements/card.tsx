@@ -68,6 +68,12 @@ const STATUS_LABEL: Record<RequirementItem["status"], string> = {
   cancelled: "已取消",
 };
 
+/** R152：显式免催派豁免的克制短文案（仅展开详情展示，折叠标题行保持 R71 极简几何）。 */
+const WAKE_EXEMPT_LABEL: Record<NonNullable<RequirementItem["wakeExempt"]>, string> = {
+  umbrella: "免催派：总括父需求",
+  window_wait: "免催派：等外部窗口",
+};
+
 /**
  * 一条轨道行。外层普通 View 承载轨道几何并用 justifyContent:"center"（纵向主轴）让单行内容在
  * minHeight 内垂直居中；仅标题行是 Pressable（accessible/button/expanded），其内层
@@ -101,6 +107,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const mergedLabel = mergedTarget ? `已并入 ${mergedTarget}` : null;
   const statusText = mergedLabel ?? STATUS_LABEL[item.status];
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
+  const wakeExemptLabel = item.wakeExempt !== undefined ? WAKE_EXEMPT_LABEL[item.wakeExempt] : null;
   const expanded = expandedId === item.id;
   const note = item.latestNote && item.latestNote.trim() ? item.latestNote : "暂无进展备注";
   // 派单 176（R71）：size / remaining 仍完整保留在 item 与 shared 排序算法中供 AI 内部调度，
@@ -123,7 +130,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
         accessible
         accessibilityRole="button"
         accessibilityState={{ expanded }}
-        accessibilityLabel={`${item.id} ${item.title}，${statusText}`}
+        accessibilityLabel={`${item.id} ${item.title}，${statusText}${wakeExemptLabel !== null ? `，${wakeExemptLabel}` : ""}`}
         onPress={() => onToggle?.(item.id)}
       >
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: m.gap }}>
@@ -176,6 +183,9 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
                 <Text style={{ fontSize: sm, lineHeight: historyLineHeight, fontWeight: "400", color: colors.statusWarning, flexShrink: 0 }}>{mergedLabel}</Text>
               ) : null}
             </View>
+          ) : null}
+          {wakeExemptLabel !== null ? (
+            <Text style={{ fontSize: sm, lineHeight: historyLineHeight, fontWeight: "400", color: colors.foregroundMuted, marginBottom: 2 }}>{wakeExemptLabel}</Text>
           ) : null}
           {/* 派单169 R66：被阻塞条目展开后逐条展示等待依据（具体代码位置/接口/同一处代码文件）；
               旧条目或未阻塞条目不渲染任何依据行；R71 起折叠态也不再画「等待 Rx」标签。 */}

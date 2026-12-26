@@ -7,6 +7,7 @@ import type {
   RequirementStatus,
   RequirementSummary,
   RequirementView,
+  RequirementWakeExempt,
 } from "../../shared/contracts.ts";
 import {
   newRequirementSessionDoc,
@@ -49,6 +50,7 @@ export const MAX_ITEMS_PER_SESSION = 200;
 
 const VALID_SIZES: ReadonlySet<string> = new Set(["small", "medium", "large"]);
 const VALID_STATUSES: ReadonlySet<string> = new Set(["pending", "in_progress", "waiting", "done", "cancelled"]);
+const VALID_WAKE_EXEMPT: ReadonlySet<string> = new Set(["umbrella", "window_wait"]);
 const REMINDER_IDS_LIMIT = 8;
 /** 派单169 追加一：area/batch 短文本上限。 */
 export const MAX_AREA_LENGTH = 80;
@@ -96,6 +98,11 @@ export interface UpsertEntry {
    * 未传时保留既有绑定（若原本不在 waiting 则为未绑定）；离开 waiting 时程序自动清除。
    */
   waitingCardId?: string;
+  /**
+   * R152：显式免催派豁免。传 "umbrella"|"window_wait" 设置；传 null 清除；
+   * 未传保留原值（新增缺省未豁免）。旧存储数据缺省视为未豁免。
+   */
+  wakeExempt?: RequirementWakeExempt | null;
 }
 
 /** 同 area 提示条目（派单169 追加一）：编号、标题、大小、还差什么、batch（无则 null）；最多 5 条。 */
@@ -217,7 +224,7 @@ export function requirementAreaKey(value: string | undefined | null): string {
 /** 被并入项除 id/mergedInto 外一律不可在 upsert 中携带的字段（保留原文与历史）。 */
 const MERGED_LOCKED_FIELDS = [
   "title", "detail", "status", "changeNote", "doneWhen", "size", "remaining", "blockedBy",
-  "userPriority", "userPriorityReason", "area", "batch", "assignees", "waitingCardId",
+  "userPriority", "userPriorityReason", "area", "batch", "assignees", "waitingCardId", "wakeExempt",
 ] as const;
 
 function hasOtherFieldsBesidesMerge(entry: UpsertEntry, allowUnmergeOverrides = false): boolean {
@@ -996,6 +1003,11 @@ export class RequirementService {
           if (typeof entry.mergedInto !== "string") errors.push(`${label}：mergedInto 必须是目标需求编号文本`);
           else if (entry.mergedInto.trim().length > 32) errors.push(`${label}：mergedInto 不能超过 32 字`);
         }
+        if (entry.wakeExempt !== undefined && entry.wakeExempt !== null) {
+          if (typeof entry.wakeExempt !== "string" || !VALID_WAKE_EXEMPT.has(entry.wakeExempt)) {
+            errors.push(`${label}：wakeExempt 只能是 "umbrella"、"window_wait" 或 null（清除豁免）`);
+          }
+        }
         const mergeClear = entry.mergedInto === null || (typeof entry.mergedInto === "string" && entry.mergedInto.trim() === "");
         const mergeSet = typeof entry.mergedInto === "string" && entry.mergedInto.trim().length > 0;
         if (entry.id === undefined) {
@@ -1067,6 +1079,7 @@ export class RequirementService {
             ...(batch ? { batch } : {}),
             ...(assignees.length ? { assignees } : {}),
             ...(waitingCardId ? { waitingCardId } : {}),
+            ...(entry.wakeExempt === "umbrella" || entry.wakeExempt === "window_wait" ? { wakeExempt: entry.wakeExempt } : {}),
             createdAt: now,
             updatedAt: now,
           };
@@ -1201,6 +1214,10 @@ export class RequirementService {
             const assignees = normalizeAssigneesInput(entry.assignees);
             if (assignees.length > 0) target.assignees = assignees;
             else delete target.assignees;
+          }
+          if (entry.wakeExempt !== undefined) {
+            if (entry.wakeExempt === null) delete target.wakeExempt;
+            else target.wakeExempt = entry.wakeExempt;
           }
           // 派单 77（R24）：被触碰的条目停滞轮数归零——仅当原值非 0/未定义时清零，
           // 避免给旧条目冗余添加 staleTurns:0 字段（新增条目天然不带该字段）。

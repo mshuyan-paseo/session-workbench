@@ -537,10 +537,11 @@ describe("r2-6 登记过（含已关闭/已并入）的运行中会话不回退�
     expect(d.verdicts.find(entry => entry.id === "R84")?.state).toBe("empty");
     expect(d.verdicts.find(entry => entry.id === "R84")?.activeChildIds).toEqual([]);
     expect(d.unassignedRunningChildren.map(entry => entry.agentId)).toEqual([U1]);
-    expect(d.action).toBe("remind");
+    // R152：有运行中子会话 → 空着催派静默；空着事实与未归属诊断仍保留。
+    expect(d.action).toBe("silent");
+    expect(d.reason).toBe("empty_children_running");
+    expect(d.text).toBeUndefined();
     expect(d.emptyIds).toEqual(["R84"]);
-    expect(d.text).toContain(U1);
-    expect(d.text).toContain("旧标签会话");
   });
 
   it("同一运行中会话登记在一条已关闭需求与一条未关闭需求：只覆盖未关闭那条，忽略旧标签但不算未归属", () => {
@@ -557,7 +558,7 @@ describe("r2-6 登记过（含已关闭/已并入）的运行中会话不回退�
     expect(d.unassignedRunningChildren).toEqual([]);
   });
 
-  it("关闭 R83 后 C1 的登记仍在 R83（done）上：旧标签 R84 不得遮蔽 R84 空着，提醒点名 R84 与未归属 C1", () => {
+  it("关闭 R83 后 C1 的登记仍在 R83（done）上：旧标签 R84 不得遮蔽 R84 空着诊断与未归属 C1；R152 有人在做时静默不催派", () => {
     const d = judgeRequirementWake(wakeFacts({
       requirements: [
         wakeItem("R83", { status: "done", assignees: [U1] }),
@@ -566,8 +567,10 @@ describe("r2-6 登记过（含已关闭/已并入）的运行中会话不回退�
       children: [wakeChild(U1, "running", { requirement: "R84" }, { hostId: "self", title: "旧标签会话" })],
     }));
     expect(d.emptyIds).toEqual(["R84"]);
-    expect(d.action).toBe("remind");
-    expect(d.text).toContain(U1);
+    expect(d.action).toBe("silent");
+    expect(d.reason).toBe("empty_children_running");
+    expect(d.text).toBeUndefined();
+    expect(d.unassignedRunningChildren.map(entry => entry.agentId)).toEqual([U1]);
   });
 });
 
@@ -619,6 +622,7 @@ function wakeFacts(over: Partial<RequirementWakeFacts> = {}): RequirementWakeFac
     children: [],
     observation: COMPLETE,
     previous: { remindedFingerprint: null },
+    quietGuard: { since: 0, now: 300_000, idleThresholdMs: 300_000 },
     ...over,
   };
 }
@@ -710,47 +714,56 @@ describe("r2-10 稳定语义指纹不含 revision：同值重写不刷新 3 次�
     expect(expiredA).not.toBe(expiredB);
   });
 
-  it("未归属会话仅稳定身份 hostId+agentId 参与指纹：满 3 次后改标题/hostLabel/running↔initializing 均静默不重置；仅新增未归属会话 ID 或实质需求变化才重置", () => {
-    const children = () => [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "running", {}, { hostId: "srv_r", title: "未归属旧会话" })];
-    const d1 = judgeRequirementWake(turnAt("T1", { requirements: [wakeItem("R84", { revision: 2 })], children: children() }));
-    expect(d1.action).toBe("remind");
-    const fp = d1.fingerprint!;
+  it("R152：运行中的未归属子会话存在时静默不催派空着（emptyIds 仍可诊断）；回到 0 在跑后稳定语义指纹去重/满 3 次封顶仍生效，实质变化才重置", () => {
+    const running = () => [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "running", {}, { hostId: "srv_r", title: "未归属旧会话" })];
+    const d1 = judgeRequirementWake(turnAt("T1", { requirements: [wakeItem("R84", { revision: 2 })], children: running() }));
+    expect(d1.action).toBe("silent");
+    expect(d1.reason).toBe("empty_children_running");
+    expect(d1.fingerprint).toBeNull();
+    expect(d1.emptyIds).toEqual(["R84"]);
+    expect(d1.unassignedRunningChildren.map(entry => entry.agentId)).toEqual([U2]);
+    // 改标题/hostLabel 或 running↔initializing：仍在跑 → 继续静默不催派，诊断标题随事实更新。
+    const retitledRunning = judgeRequirementWake(turnAt("T4", {
+      requirements: [wakeItem("R84", { revision: 2 })],
+      children: [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "initializing", {}, { hostId: "srv_r", title: "新标题", hostLabel: "改名后的主机" })],
+    }));
+    expect(retitledRunning.action).toBe("silent");
+    expect(retitledRunning.reason).toBe("empty_children_running");
+    expect(retitledRunning.unassignedRunningChildren[0]?.title).toBe("新标题");
+
+    // 全部子会话结束回到 0 在跑：恢复防遗忘提醒并按既有稳定语义指纹/次数约束。
+    const zeroRunning = () => [wakeChild(U1, "idle", { requirement: "R84", title: "改名一" }), wakeChild(U2, "idle", {}, { hostId: "srv_r", title: "改名二" })];
+    const reminded = judgeRequirementWake(turnAt("T1", { requirements: [wakeItem("R84", { revision: 2 })], children: zeroRunning() }));
+    expect(reminded.action).toBe("remind");
+    const fp = reminded.fingerprint!;
     const atCap: RequirementWakeFacts["previous"] = { remindedFingerprint: fp, remindedCount: 3, remindedTurnId: "T3" };
-    const sameOtherRev = judgeRequirementWake(turnAt("T4", { requirements: [wakeItem("R84", { revision: 2 })], children: children(), previous: atCap }));
+    const sameOtherRev = judgeRequirementWake(turnAt("T4", { requirements: [wakeItem("R84", { revision: 9 })], children: zeroRunning(), previous: atCap }));
     expect(sameOtherRev.action).toBe("silent");
+    expect(sameOtherRev.reason).toBe("dedup_same_facts");
     expect(sameOtherRev.fingerprint).toBe(fp);
-    const newUnassigned = judgeRequirementWake(turnAt("T4", {
+    expect(sameOtherRev.nextRemindedCount).toBe(3);
+    const retitledIdle = judgeRequirementWake(turnAt("T4", {
       requirements: [wakeItem("R84", { revision: 2 })],
-      children: [...children(), wakeChild(U3, "running", {}, { hostId: "self", title: "新增未归属" })],
+      children: [wakeChild(U1, "idle", { requirement: "R84", title: "新标题一" }), wakeChild(U2, "closed", {}, { hostId: "srv_r", title: "新标题二", hostLabel: "另一主机" })],
       previous: atCap,
     }));
-    expect(newUnassigned.action).toBe("remind");
-    expect(newUnassigned.fingerprint).not.toBe(fp);
-    expect(newUnassigned.nextRemindedCount).toBe(1);
-    const retitled = judgeRequirementWake(turnAt("T4", {
-      requirements: [wakeItem("R84", { revision: 2 })],
-      children: [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "running", {}, { hostId: "srv_r", title: "未归属新标题", hostLabel: "改名后的主机" })],
-      previous: atCap,
-    }));
-    expect(retitled.action).toBe("silent");
-    expect(retitled.reason).toBe("dedup_same_facts");
-    expect(retitled.fingerprint).toBe(fp);
-    expect(retitled.nextRemindedCount).toBe(3);
-    const statusFlap = judgeRequirementWake(turnAt("T4", {
-      requirements: [wakeItem("R84", { revision: 2 })],
-      children: [wakeChild(U1, "idle", { requirement: "R84" }), wakeChild(U2, "initializing", {}, { hostId: "srv_r", title: "自动生成的另一标题", hostLabel: "另一展示名" })],
-      previous: atCap,
-    }));
-    expect(statusFlap.action).toBe("silent");
-    expect(statusFlap.fingerprint).toBe(fp);
-    expect(statusFlap.nextRemindedCount).toBe(3);
+    expect(retitledIdle.action).toBe("silent");
+    expect(retitledIdle.reason).toBe("dedup_same_facts");
+    expect(retitledIdle.fingerprint).toBe(fp);
+    expect(retitledIdle.unassignedRunningChildren).toEqual([]);
     const substantive = judgeRequirementWake(turnAt("T4", {
       requirements: [wakeItem("R84", { revision: 2, size: "large" })],
-      children: children(),
+      children: running(),
+    }));
+    // 有运行中子会话仍静默；0 在跑时实质变化才产生新指纹并提醒。
+    expect(substantive.action).toBe("silent");
+    const substantiveZero = judgeRequirementWake(turnAt("T4", {
+      requirements: [wakeItem("R84", { revision: 2, size: "large" })],
+      children: zeroRunning(),
       previous: atCap,
     }));
-    expect(substantive.action).toBe("remind");
-    expect(substantive.fingerprint).not.toBe(fp);
-    expect(substantive.nextRemindedCount).toBe(1);
+    expect(substantiveZero.action).toBe("remind");
+    expect(substantiveZero.fingerprint).not.toBe(fp);
+    expect(substantiveZero.nextRemindedCount).toBe(1);
   });
 });

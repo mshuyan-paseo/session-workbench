@@ -46,6 +46,8 @@ function facts(over: Partial<RequirementWakeFacts> = {}): RequirementWakeFacts {
     children: [],
     observation: { directoryOk: true, localComplete: true, remotes: [] },
     previous: { remindedFingerprint: null },
+    // R152：旧用例聚焦提醒正文/指纹/去重语义时默认静置已满 5 分钟且 0 在跑；静置门槛由 r152 专项覆盖。
+    quietGuard: { since: 0, now: 300_000, idleThresholdMs: 300_000 },
     ...over,
   };
 }
@@ -107,16 +109,21 @@ test("必测反例·子会话在排队：仍是 running/initializing → 该需�
     assert.deepEqual(verdict(d, "R83").activeChildIds, [S1]);
     assert.equal(d.text, undefined);
   }
-  // 同一批需求若还有另一条空着，只提醒空着的那条，绝不能把排队中的 R83 也列为空着。
+  // R152：只要还有子会话在跑，即使另有空着需求也静默不催派（空着事实仍可诊断）；子会话结束后才恢复提醒。
   const mixed = facts({
     requirements: [item("R83", { status: "in_progress", revision: 2 }), item("R84", { title: "另一条", status: "pending" })],
     children: [child(S1, "running", { requirement: "R83" })],
   });
   const d = judgeRequirementWake(mixed);
-  assert.equal(d.action, "remind");
+  assert.equal(d.action, "silent");
+  assert.equal(d.reason, "empty_children_running");
+  assert.equal(d.text, undefined);
   assert.deepEqual(d.emptyIds, ["R84"]);
-  assert.ok(d.text?.includes("R84"));
-  assert.ok(!d.text?.includes("R83"));
+  assert.equal(verdict(d, "R84").state, "empty");
+  const afterChildEnds = judgeRequirementWake({ ...mixed, children: [child(S1, "idle", { requirement: "R83" })] });
+  assert.equal(afterChildEnds.action, "remind");
+  // 子会话结束（idle）后 R83 也不再有人在做，与 R84 一并重新算空着并列出。
+  assert.ok(afterChildEnds.text?.includes("- R83") && afterChildEnds.text?.includes("- R84"));
 });
 
 test("必测反例·所有剩余需求都有真实依赖或在等用户 → 不提醒", () => {
@@ -205,12 +212,13 @@ test("多需求共用一个会话：运行中同时覆盖多条；结束后一�
   ];
   const sharedRunning = facts({ requirements: reqs, children: [child(S1, "running", { requirement: "R84, R83" })] });
   const during = judgeRequirementWake(sharedRunning);
-  assert.equal(during.action, "remind");
+  assert.equal(during.action, "silent");
+  assert.equal(during.reason, "empty_children_running");
+  assert.equal(during.text, undefined);
   assert.deepEqual(during.emptyIds, ["R85"]);
   assert.equal(verdict(during, "R83").state, "busy");
   assert.equal(verdict(during, "R84").state, "busy");
   assert.deepEqual(verdict(during, "R83").activeChildIds, [S1]);
-  assert.ok(!during.text?.includes("R83") && !during.text?.includes("R84"));
 
   // 共用的会话结束：R83、R84 同时变空，与新空着的 R85 一起只提醒一次。
   const sharedEnded = facts({ requirements: reqs, children: [child(S1, "idle", { requirement: "R84, R83" })] });
@@ -350,7 +358,8 @@ test("用户刚发消息时让位：有真实用户消息待处理时零提醒�
   assert.equal(yielding.reason, "user_just_messaged");
   assert.equal(yielding.text, undefined);
   assert.equal(yielding.nextRememberedFingerprint, null);
-  assert.ok(yielding.fingerprint, "fingerprint still diagnostic but must not be remembered");
+  assert.equal(yielding.fingerprint, null, "让位用户时不形成空着提醒组指纹；原始 emptyIds 仍可诊断");
+  assert.deepEqual(yielding.emptyIds, ["R83"]);
 
   // 若上一组事实已提醒过，用户插话时让位但保留原指纹，不误清空也不重复记。
   const prev = judgeRequirementWake(f);
@@ -372,25 +381,38 @@ test("用户刚发消息时让位：有真实用户消息待处理时零提醒�
 // 设计稿乙节其余条目：未带标签、原因过期、主控本轮处理、状态表与指纹
 // ---------------------------------------------------------------------------
 
-test("未归属的运行中子会话（R91：未登记且标签未指向未关闭需求）单独列出完整 agentId、主机与标题并给出 requirement_upsert/assignees 写法；不影响旧会话也不阻塞任何需求", () => {
+test("未归属的运行中子会话（R91/R152）：有子会话在跑时不催派空着需求（诊断仍列出未归属）；R112 waiting 失联提醒仍可附带完整 agentId/主机/标题与 requirement_upsert 写法", () => {
   const untagged = child(S2, "running", { "paseo.parent-agent-id": "main" }, { title: "旧派单" });
-  // 只有空着需求 R84 时：仍只提醒 R84，并附带未归属提示。
+  // 只有空着需求 R84 但有子会话在跑：R152 静默不发空着催派，未归属诊断仍保留。
   const d = judgeRequirementWake(facts({
     requirements: [item("R84", { status: "pending" })],
     children: [untagged],
   }));
-  assert.equal(d.action, "remind");
+  assert.equal(d.action, "silent");
+  assert.equal(d.reason, "empty_children_running");
+  assert.equal(d.text, undefined);
   assert.deepEqual(d.emptyIds, ["R84"]);
   assert.equal(d.unassignedRunningChildren.length, 1);
   assert.equal(d.unassignedRunningChildren[0]!.agentId, S2);
-  assert.ok(d.text?.includes(S2), "完整 agentId");
-  assert.ok(d.text?.includes(`主机 ${SELF}`) && d.text?.includes("旧派单"), "主机与标题");
-  assert.ok(d.text?.includes("未归属"));
-  assert.ok(d.text?.includes("requirement_upsert") && d.text?.includes("assignees"));
-  assert.ok(d.text?.includes(`"id":"R84"`) && d.text?.includes(`"${S2}"`), "给出可直接照做的登记写法");
-  assert.ok(d.text?.includes("不影响这些旧会话"));
   // 未带标签的旧会话绝不会让其他需求被算作 busy。
   assert.equal(verdict(d, "R84").state, "empty");
+
+  // R112 waiting 失联提醒独立及时发出，未归属提示与空着段无关，仍随该条提醒完整展示。
+  const withWaiting = judgeRequirementWake(facts({
+    requirements: [item("R84", { status: "pending" }), item("R86", { title: "等待卡已丢", status: "waiting" })],
+    children: [untagged],
+    activeChoiceCardIds: [],
+  }));
+  assert.equal(withWaiting.action, "remind");
+  assert.equal(withWaiting.reason, "waiting_without_card");
+  assert.ok(withWaiting.text?.includes("待确认失联") && withWaiting.text?.includes("- R86"));
+  assert.ok(!withWaiting.text?.includes("【需求守卫 · 空着的需求请立即开工】"));
+  assert.ok(withWaiting.text?.includes(S2), "完整 agentId");
+  assert.ok(withWaiting.text?.includes(`主机 ${SELF}`) && withWaiting.text?.includes("旧派单"), "主机与标题");
+  assert.ok(withWaiting.text?.includes("未归属"));
+  assert.ok(withWaiting.text?.includes("requirement_upsert") && withWaiting.text?.includes("assignees"));
+  assert.ok(withWaiting.text?.includes(`"id":"R86"`) && withWaiting.text?.includes(`"${S2}"`), "给出可直接照做的登记写法");
+  assert.ok(withWaiting.text?.includes("不影响这些旧会话"));
 
   // 所有需求都忙、只剩未归属旧会话：不因提示补标签而单独打扰主控。
   const busyOnly = judgeRequirementWake(facts({
@@ -440,23 +462,25 @@ test("原因过期边界：引用多个会话时任一结束即失效；引用�
   const bothRunning = judgeRequirementWake(facts({ requirements: reqs, children: [child(S1, "running"), child(S2, "initializing")] }));
   assert.equal(verdict(bothRunning, "R83").state, "deferred");
   assert.equal(bothRunning.text, undefined);
-  // 任一结束 → 原因失效。
+  // 任一结束 → 原因失效；但 R152：仍有子会话在跑（S1 running）→ 空着催派静默，失效诊断保留。
   const oneEnded = judgeRequirementWake(facts({ requirements: reqs, children: [child(S1, "running", { requirement: "R90" }), child(S2, "idle", { requirement: "R90" })] }));
-  assert.equal(oneEnded.action, "remind");
+  assert.equal(oneEnded.action, "silent");
+  assert.equal(oneEnded.reason, "empty_children_running");
+  assert.equal(oneEnded.text, undefined);
   assert.equal(verdict(oneEnded, "R83").reasonExpired, true);
   assert.deepEqual(verdict(oneEnded, "R83").referencedSessionIds, [S1, S2]);
   assert.deepEqual(verdict(oneEnded, "R83").expiredSessionIds, [S2]);
-  // 空着需求的依据行只点名真正失效的 S2，绝不把仍在运行的 S1 说成已结束。
-  // （S1 带的是不存在的 R90 标签，按 R91 它会单独出现在未归属会话区，不属于已失效名单。）
-  const expiredLine = oneEnded.text!.split("\n").find(line => line.startsWith("- R83「"))!;
-  assert.ok(expiredLine.includes(S2.slice(0, 8)));
-  assert.ok(!expiredLine.includes(S1.slice(0, 8)), "仍在运行的引用会话不应出现在已失效名单");
-  assert.ok(expiredLine.includes("已结束，原因已失效"));
   assert.deepEqual(oneEnded.unassignedRunningChildren.map(entry => entry.agentId), [S1]);
   // 两个会话都已归档/不在快照里（完整覆盖下找不到）→ 视为结束，原因失效。
   const bothGone = judgeRequirementWake(facts({ requirements: reqs, children: [] }));
   assert.equal(bothGone.action, "remind");
   assert.equal(verdict(bothGone, "R83").reasonExpired, true);
+  // oneEnded 的 expiredSessionIds 已验证只含真正失效的 S2，不含仍在运行的 S1（见上方断言）。
+  // 两个都不在快照里时，二者都已失效，依据行完整点名。
+  const expiredLine = bothGone.text!.split("\n").find(line => line.startsWith("- R83「"))!;
+  assert.ok(expiredLine.includes(S2.slice(0, 8)));
+  assert.ok(expiredLine.includes(S1.slice(0, 8)));
+  assert.ok(expiredLine.includes("已结束，原因已失效"));
   // 覆盖不完整且引用会话缺失：不能确认它已结束 → 未知，不提醒。
   const partialMissing = judgeRequirementWake(facts({
     requirements: [item("R83", { status: "in_progress", revision: 2, latestNote: `${REQUIREMENT_WAKE_DEFER_PREFIX}等 ${S3}` })],
@@ -610,7 +634,7 @@ test("提醒正文：列编号与依据、要求立即开工/设真实依赖/写
       item("R83", { title: "  很长的\n标题带换行  ", status: "in_progress", revision: 2 }),
       item("R84", { title: "待办项", status: "pending", revision: 1 }),
     ],
-    children: [child(S1, "idle", { requirement: "R83" }), child(S2, "running", { "paseo.parent-agent-id": "main" })],
+    children: [child(S1, "idle", { requirement: "R83" })],
   }));
   assert.equal(d.action, "remind");
   const text = d.text!;
@@ -621,8 +645,6 @@ test("提醒正文：列编号与依据、要求立即开工/设真实依赖/写
   assert.ok(text.includes("暂不开工："));
   assert.ok(text.includes("blockedBy"));
   assert.ok(text.includes("waiting"));
-  assert.ok(text.includes("未归属") && text.includes(S2) && text.includes("（无标题）"));
-  assert.ok(text.includes("requirement_upsert") && text.includes("assignees"));
   assert.ok(!/\/goal\b/.test(text), "插件文案不得含裸 /goal");
   assert.equal(REQUIREMENT_WAKE_MESSAGE_PREFIX.startsWith("session-workbench:"), true);
   assert.equal(REQUIREMENT_WAKE_MESSAGE_PREFIX.includes("goal-continue"), false);
@@ -637,7 +659,8 @@ test("不修改入参：判定前后深拷贝一致", () => {
   });
   const snapshot = JSON.stringify(f);
   const d = judgeRequirementWake(f);
-  assert.equal(d.action, "remind");
+  assert.equal(d.action, "silent");
+  assert.equal(d.reason, "empty_children_running");
   assert.equal(JSON.stringify(f), snapshot);
   assert.deepEqual(d.verdicts.map(v => v.id), ["R83", "R84"]);
 });

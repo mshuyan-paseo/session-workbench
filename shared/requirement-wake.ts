@@ -32,34 +32,24 @@ export const ACTIVE_CHILD_STATUSES: ReadonlySet<string> = new Set(["running", "i
 export const REQUIREMENT_WAKE_MAX_REMINDERS = 3;
 
 // ---------------------------------------------------------------------------
-// R126：SW 可推进需求投影（供 CHO 跨主机调度读取）+ CHO 租约接管（只让位 empty_requirements）
+// R152：空着需求催派收敛为极低频防遗忘兜底（0 在跑 + 连续静置 300_000 ms）。
+// 调度何时派新任务由 CHO 唯一负责；SW 仅在长期无人认领时兜底提醒一次，仍受既有指纹/次数上限约束。
 // ---------------------------------------------------------------------------
 
-/** SW 发布投影的 agent.metadata 顶层键（值整体替换本键，宿主按顶层键合并，不触碰其他插件键）。 */
-export const REQUIREMENT_WAKE_PROJECTION_METADATA_KEY = "session-workbench-requirement-wake";
-/** CHO 将来写入的租约 agent.metadata 顶层键（SW 只读当前快照，不新增 RPC）。 */
-export const REQUIREMENT_WAKE_LEASE_METADATA_KEY = "cross-host-orchestrator-requirement-wake-lease";
-/** 投影 schema（版本随协议演进只升不降；CHO 严格匹配才消费）。 */
-export const REQUIREMENT_WAKE_PROJECTION_SCHEMA = "session-workbench-requirement-wake/v1";
-/** 租约 schema（CHO R124 写侧必须逐字匹配）。 */
-export const REQUIREMENT_WAKE_LEASE_SCHEMA = "cross-host-orchestrator-requirement-wake-lease/v1";
-/** 双方互认的接管能力令牌：投影声明 SW 支持让位；租约必须包含才可抑制 SW 的空着提醒。 */
-export const REQUIREMENT_WAKE_SUPPRESS_CAPABILITY = "suppress_empty_requirements";
-/** SW 投影声明的能力集合（允许 CHO 在写入租约前确认对端支持接管）。 */
-export const REQUIREMENT_WAKE_PROJECTION_CAPABILITIES: readonly string[] = Object.freeze([
-  "requirement_wake_projection",
-  REQUIREMENT_WAKE_SUPPRESS_CAPABILITY,
-]);
-/** 投影有效期（自 publishedAt 起）；仅用于 CHO 判断 SW 发布事实的新鲜度。 */
-export const REQUIREMENT_WAKE_PROJECTION_TTL_MS = 15 * 60_000;
-/** 距 validUntil 不足该余量即视为“接近 validUntil”，下一次既有评估时续写；不额外常驻轮询。 */
-export const REQUIREMENT_WAKE_PROJECTION_REFRESH_MARGIN_MS = 60_000;
-/** 租约 ttlMs 的集中上限：超过即视为损坏（fail-closed 回到 SW 现有空着提醒）。 */
-export const REQUIREMENT_WAKE_LEASE_MAX_TTL_MS = 5 * 60_000;
-/** 租约到期后的复查余量：唯一调度器在 leaseUntil + 该余量唤醒重读 metadata。 */
-export const REQUIREMENT_WAKE_LEASE_EXPIRY_MARGIN_MS = 1_000;
-/** 允许的时钟偏差上限：heartbeatAt 超过 now + 该值视为异常未来时间，按无接管处理。 */
-export const REQUIREMENT_WAKE_LEASE_MAX_FUTURE_SKEW_MS = 5_000;
+/** 极低频防遗忘兜底：0 在跑且存在可推进未豁免需求需连续静置的默认时长（5 分钟）。 */
+export const REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS = 5 * 60_000;
+/** 兼容别名（语义相同：静置阈值 300_000 ms）。 */
+export const REQUIREMENT_WAKE_QUIET_IDLE_MS = REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS;
+
+/** 显式免催派豁免原因：总括父需求 / 等外部窗口；确定性字段，不猜中文标题。 */
+export type RequirementWakeExempt = "umbrella" | "window_wait";
+
+/** 归一化可配置的静置阈值：仅接受有限非负数，否则回退默认 300_000 ms。 */
+export function normalizeRequirementWakeQuietIdleMs(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS;
+}
 
 export type RequirementWakeStatus = "pending" | "in_progress" | "waiting" | "done" | "cancelled";
 
@@ -68,6 +58,8 @@ export interface RequirementWakeItemFact {
   id: string;
   title: string;
   status: RequirementWakeStatus;
+  /** R152：显式免催派豁免；旧数据缺省视为未豁免。 */
+  wakeExempt?: RequirementWakeExempt | null;
   /** 已并入其他需求时非空（存储层 status=cancelled + mergedInto）。 */
   mergedInto?: string;
   /** 生效中的阻塞依赖编号（= effectiveBlockedBy(item, byId).map(e => e.id)）；无则为空数组。 */
@@ -133,6 +125,38 @@ export interface RequirementWakeGoalFact {
   lastTurnOutcome?: "completed" | "failed" | "canceled" | "unknown" | null;
 }
 
+/** R152 纯函数入参：引擎持有静置起点/已消费标记，判定核心只做确定性状态转移。 */
+export interface RequirementWakeQuietGuardInput {
+  /** 当前静置起点（引擎单调时钟毫秒戳）；null 表示尚未开始或已重置。 */
+  since?: number | null;
+  /** 本次评估时刻（注入时钟；纯函数绝不读系统时间）。 */
+  now?: number;
+  /** 阈值（默认 REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS=300_000）。 */
+  idleThresholdMs?: number;
+  /** 本活动纪元已完成一次到期评估（提醒/去重/待发/放弃），静默到主控消息/需求更新/子会话启动再重置。 */
+  consumed?: boolean;
+}
+
+/** R152 纯函数输出：静置状态转移 + 本次是否到期。 */
+export interface RequirementWakeQuietGuardResult {
+  /** 安全门控/观测完整/0 在跑/存在可推进未豁免需求 全部成立。 */
+  eligible: boolean;
+  /** 下一次评估应持久到引擎运行态的静置起点；到期消费或不合格时为 null。 */
+  since: number | null;
+  /** 唯一调度器应排程的静置到点时刻；无需排程为 null。 */
+  dueAt: number | null;
+  /** 已连续静置毫秒数（不合格为 0）。 */
+  elapsedMs: number;
+  /** 本次评估是否恰逢静置到期（仅此时允许空着需求进入提醒组）。 */
+  due: boolean;
+  /** 引擎应记住的“本活动纪元已消费”标记。 */
+  consumed: boolean;
+  /** 当前运行中子会话总数（本机 + 全部启用远端；running/initializing）。 */
+  runningChildCount: number;
+  /** 可推进且未豁免的开放需求编号（已排序；豁免/阻塞/等用户/暂不开工/主控已处理/未知均不计入）。 */
+  advanceableIds: string[];
+}
+
 export interface RequirementWakeFacts {
   goal: RequirementWakeGoalFact;
   /** 主控会话当前可被投递：宿主快照 status 为 idle/closed 且没有新一轮在跑（running/initializing/nextTurnPending 均 false）。 */
@@ -158,11 +182,10 @@ export interface RequirementWakeFacts {
   children: readonly RequirementWakeChildFact[];
   observation: RequirementWakeObservation;
   /**
-   * R126：CHO 有效租约接管时由适配层传 true——只让位 empty_requirements（空着段），
-   * waiting_without_card 段、用户优先/去重/观测不完整等既有护栏全部不变。
-   * 缺省 false：无租约行为与历史完全一致。
+   * R152：静置防遗忘计时输入（引擎运行态 → 纯函数）。缺省视为 since=null, now=0（仅开始计时，不到期）。
+   * R112 waiting_without_card 段与 R125 ask 自检不受此字段限制。
    */
-  suppressEmptyRequirements?: boolean;
+  quietGuard?: RequirementWakeQuietGuardInput;
   previous: {
     /** 上次已确认送达的提醒所对应的空着事实指纹；重启后由目标持久文档恢复。 */
     remindedFingerprint: string | null;
@@ -184,6 +207,7 @@ export type RequirementWakeItemState =
   | "blocked"
   | "busy"
   | "main_handled"
+  | "wake_exempt"
   | "deferred"
   | "unknown"
   | "empty";
@@ -219,7 +243,8 @@ export type RequirementWakeAction = "remind" | "silent" | "yield_user" | "inacti
 export type RequirementWakeReason =
   | "empty_requirements"
   | "waiting_without_card"
-  | "empty_requirements_yielded_to_cho"
+  | "empty_quiet_guard_waiting"
+  | "empty_children_running"
   | "dedup_same_facts"
   | "abandoned_same_facts"
   | "already_pending"
@@ -245,22 +270,8 @@ export interface RequirementWakeDecision {
   unassignedRunningChildren: RequirementWakeUnassignedChild[];
   /** 仅有空着需求时非空的规范事实指纹（sha256 前 16 位）。 */
   fingerprint: string | null;
-  /**
-   * R126 原始需求事实（绝不从“是否会提醒”反推）：严格等于 coverageComplete && emptyIds.length > 0。
-   * 观测不完整时为 null（未知），不得冒充 false。即使进入 inactive/yield_user/去重/待发/放弃/租约让位，
-   * 该字段仍是本次完整判定得到的原始空着事实，供 CHO 在 SW 让位后继续看到工作。
-   */
-  hasDispatchableWork: boolean | null;
-  /**
-   * R126：忽略 CHO 抑制时，本次完整判定是否本会发空着提醒（即原判定 action==="remind" 且 emptyIds 非空）。
-   * 供 CHO 尊重主控回合、真实用户消息、去重/放弃/待发门槛与暂停/停止状态。
-   */
-  emptyWakeEligible: boolean;
-  /**
-   * R126：本次判定确实因有效租约让位了空着段（纯空着 → silent/empty_requirements_yielded_to_cho；
-   * 空着+waiting 同组 → remind/waiting_without_card 且正文仅 waiting 段）。适配层据此把 leaseUntil 纳入唯一调度器。
-   */
-  emptyRequirementsSuppressed?: boolean;
+  /** R152：静置防遗忘状态转移结果（引擎据此写入运行态并按 dueAt 排程唯一调度器）。 */
+  quietGuard: RequirementWakeQuietGuardResult;
   /**
    * r3-2/r4 + R117 S02：持久化的旧字段（remindedFingerprint / pending.fingerprint / abandonedFingerprint）中至少一项
    * 命中当前同一组事实的旧指纹且不同于当前指纹（纯空着 v0.5.9 v1→v2，或 v0.6.3 含失联旧 v3→当前 v4）；
@@ -280,18 +291,6 @@ export interface RequirementWakeDecision {
   nextRemindedCount: number;
   /** 仅 action==="remind" 时存在的提醒正文。 */
   text?: string;
-  /**
-   * R126 r2：`text` 的结构化段组成（由判定/渲染过程显式产生，绝不从自然语言正文做子串猜测）。
-   * 仅 action==="remind" 的载荷可能有段；空着段与 waiting 段可同时为 true。
-   */
-  textHasEmptySegment: boolean;
-  textHasWaitingSegment: boolean;
-  /**
-   * R126 r2：同一组事实独立渲染的 waiting-only 提醒正文（不依赖 `text`，禁止从拼好的正文反拆）。
-   * 只要实时事实 waitingWithoutCardIds 非空即存在（即使 raw 判定因 already_pending/inactive 未产出正文，渲染器也独立同源生成）；
-   * 即使需求标题含空着抬头/未归属字面量也逐字节保留。r3 旧格式 pending 重判迁移直接使用，绝不从旧正文反拆。
-   */
-  waitingOnlyText?: string;
 }
 
 const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -802,6 +801,9 @@ function verdictFor(
     state = "busy";
   } else if (handled.has(item.id)) {
     state = "main_handled";
+  } else if (item.wakeExempt === "umbrella" || item.wakeExempt === "window_wait") {
+    // R152：总括父需求/等外部窗口需求显式豁免空着需求催派（waiting 失联守卫仍按上方 R112 分支独立生效）。
+    state = "wake_exempt";
   } else {
     const evaluation = evaluateRequirementDeferReason(item.latestNote, facts.children, coverageComplete);
     referenced = evaluation.parsed?.sessionIds ?? [];
@@ -843,23 +845,24 @@ function basisText(verdict: RequirementWakeVerdict): string {
   return verdict.state;
 }
 
-/** R126：提醒正文分段标题（渲染与 pending/附加段租约复查剥离共用同一字面量）。 */
+/** 提醒正文分段标题（空着需求段 / R112 waiting 失联段 / 未归属子会话提示）。 */
 export const REQUIREMENT_WAKE_EMPTY_SEGMENT_HEADER = "【需求守卫 · 空着的需求请立即开工】";
 export const REQUIREMENT_WAKE_WAITING_SEGMENT_HEADER = "【需求守卫 · 待确认失联（waiting_without_card）请立即处理】";
 export const REQUIREMENT_WAKE_UNASSIGNED_SEGMENT_MARKER = "另有运行中但未归属的子会话";
 
 /**
  * 渲染提醒正文（纯函数；仅 action==="remind" 时有内容）。
- * R126：emptyRequirementsSuppressed=true 时空着段整体省略（只保留 waiting_without_card 段与未归属提示），
- * 默认 false 时输出与历史逐字节一致。
+ * R152：emptyWakeIds 由判定显式给出本次到期可催派的空着编号（缺省=全部 empty verdict）；
+ * 静置未到期/有子会话在跑时传空数组，只渲染 R112 waiting_without_card 段，空着需求绝不搭车。
  */
 export function renderRequirementWakeReminder(
-  decision: Pick<RequirementWakeDecision, "action" | "verdicts" | "unassignedRunningChildren"> & { emptyRequirementsSuppressed?: boolean },
+  decision: Pick<RequirementWakeDecision, "action" | "verdicts" | "unassignedRunningChildren"> & { emptyWakeIds?: readonly string[] },
 ): string | undefined {
   if (decision.action !== "remind") return undefined;
-  const empties = decision.emptyRequirementsSuppressed === true
-    ? []
-    : decision.verdicts.filter(verdict => verdict.state === "empty").sort((a, b) => compareIds(a.id, b.id));
+  const allowedEmpty = decision.emptyWakeIds === undefined ? null : new Set(decision.emptyWakeIds);
+  const empties = decision.verdicts
+    .filter(verdict => verdict.state === "empty" && (allowedEmpty === null || allowedEmpty.has(verdict.id)))
+    .sort((a, b) => compareIds(a.id, b.id));
   const stranded = decision.verdicts.filter(verdict => verdict.state === "waiting_without_card").sort((a, b) => compareIds(a.id, b.id));
   if (empties.length === 0 && stranded.length === 0) return undefined;
   const lines: string[] = [];
@@ -908,6 +911,61 @@ export function renderRequirementWakeReminder(
   return lines.join("\n");
 }
 
+/** R152：运行中子会话总数（本机 + 全部启用远端；按 hostId+agentId 去重，仅 running/initializing 计入）。 */
+export function countRunningRequirementChildren(children: readonly RequirementWakeChildFact[]): number {
+  const identities = new Set<string>();
+  for (const child of children) {
+    if (!isActiveChildStatus(child.status)) continue;
+    identities.add(`${String(child.hostId ?? "")}\u0000${String(child.agentId ?? "")}`);
+  }
+  return identities.size;
+}
+
+export interface RequirementWakeQuietGuardEvaluationInput extends RequirementWakeQuietGuardInput {
+  /** 可推进且未豁免的开放需求编号（已排序）。 */
+  advanceableIds: readonly string[];
+  runningChildCount: number;
+  observationComplete: boolean;
+  /** 既有安全门控全部成立：目标活跃、主控 settled、正常回合、无未处理真实用户消息。 */
+  gatesOpen: boolean;
+}
+
+/**
+ * R152 唯一静置防遗忘纯状态机（零 I/O、零系统时钟）：
+ * - 仅当安全门控成立、观测完整、运行中子会话总数为 0、且存在至少 1 条可推进未豁免开放需求时才计时；
+ * - 不合格（主控运行/有子会话在跑/观测不完整/需求全部豁免或阻塞等）→ since=null（静置起点重置）；
+ * - 首次合格且 since=null → 以 now 为起点开始计时，dueAt=since+阈值；
+ * - 连续静置 elapsed>=阈值 → 本次 due=true 且消费本纪元（since=null, consumed=true），
+ *   直到主控发消息/更新需求/子会话启动由引擎显式清 consumed 才重新计时；绝不在同一纪元反复到期。
+ * - consumed=true（本活动纪元已完成到期评估）→ 静默不排程，不重复催派。
+ */
+export function evaluateRequirementQuietGuard(input: RequirementWakeQuietGuardEvaluationInput): RequirementWakeQuietGuardResult {
+  const advanceableIds = [...input.advanceableIds];
+  const runningChildCount = Number.isFinite(input.runningChildCount) ? Math.max(0, Math.trunc(input.runningChildCount)) : 0;
+  const consumed = input.consumed === true;
+  const base = { runningChildCount, advanceableIds };
+  const eligible = input.gatesOpen === true
+    && input.observationComplete === true
+    && runningChildCount === 0
+    && advanceableIds.length > 0;
+  if (!eligible) {
+    return { ...base, eligible: false, since: null, dueAt: null, elapsedMs: 0, due: false, consumed };
+  }
+  if (consumed) {
+    return { ...base, eligible: true, since: null, dueAt: null, elapsedMs: 0, due: false, consumed: true };
+  }
+  const thresholdMs = normalizeRequirementWakeQuietIdleMs(input.idleThresholdMs);
+  const nowRaw = input.now;
+  const now = typeof nowRaw === "number" && Number.isFinite(nowRaw) ? nowRaw : 0;
+  const rawSince = input.since;
+  const since = typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince <= now ? rawSince : now;
+  const elapsedMs = Math.max(0, now - since);
+  if (elapsedMs >= thresholdMs) {
+    return { ...base, eligible: true, since: null, dueAt: null, elapsedMs, due: true, consumed: true };
+  }
+  return { ...base, eligible: true, since, dueAt: since + thresholdMs, elapsedMs, due: false, consumed: false };
+}
+
 /**
  * 唯一判定入口：纯函数。判定顺序与状态表见 integration-design-231b.md。
  * 不修改入参（不排序/改写调用方数组）。
@@ -920,6 +978,8 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     .sort((a, b) => compareIds(a.id, b.id))
     .map(item => verdictFor(item, facts, handled, coverageComplete, coverage));
   const verdictById = new Map(verdicts.map(verdict => [verdict.id, verdict]));
+  // R152：verdict.state==="empty" 已排除 wakeExempt（umbrella/window_wait 单列为 wake_exempt）、
+  // blocked、waiting、busy、main_handled、deferred；emptyItems 即「可推进且未豁免的开放需求」。
   const emptyItems = [...facts.requirements].filter(item => verdictById.get(item.id)?.state === "empty");
   const strandedItems = [...facts.requirements].filter(item => verdictById.get(item.id)?.state === "waiting_without_card");
   const emptyIds = verdicts.filter(v => v.state === "empty").map(v => v.id);
@@ -937,7 +997,6 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     unassignedRunningChildren.push({ hostId: child.hostId, hostLabel: child.hostLabel ?? null, agentId: child.agentId, status: child.status, title: child.title ?? null });
   }
   unassignedRunningChildren.sort((a, b) => (a.hostId < b.hostId ? -1 : a.hostId > b.hostId ? 1 : 0) || (a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0));
-  // r2-10：稳定语义指纹（不含 revision）；空着条目的原因状态/失效引用与未归属会话集合都纳入同一事实组。
   const unassignedFingerprintFacts = unassignedRunningChildren.map(child => ({
     hostId: child.hostId,
     hostLabel: child.hostLabel ?? null,
@@ -945,23 +1004,52 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     status: child.status,
     title: child.title ?? null,
   }));
+
+  // R152：既有安全门控（目标活跃未暂停未停止、正常完成回合、主控 settled、无未处理真实用户消息）。
+  const gatesOpen = facts.goal?.visible === true && facts.goal.paused !== true && facts.goal.stopped !== true
+    && facts.turn?.endedNormally === true && facts.goal.lastTurnOutcome === "completed"
+    && facts.main?.settled === true
+    && facts.user?.justMessaged !== true;
+  const runningChildCount = countRunningRequirementChildren(facts.children);
+  const quietInput = facts.quietGuard ?? {};
+  const quietGuard = evaluateRequirementQuietGuard({
+    since: quietInput.since ?? null,
+    now: quietInput.now ?? 0,
+    ...(quietInput.idleThresholdMs !== undefined ? { idleThresholdMs: quietInput.idleThresholdMs } : {}),
+    consumed: quietInput.consumed === true,
+    advanceableIds: emptyIds,
+    runningChildCount,
+    observationComplete: coverageComplete,
+    gatesOpen,
+  });
+  // 只有静置到期的「本次评估」才允许空着需求进入提醒组；其余情形空着需求静默，
+  // 但 R112 waiting_without_card 段独立按原策略进入提醒（不搭车空着段）。
+  const includeEmpty = coverageComplete && gatesOpen && quietGuard.due === true && emptyItems.length > 0;
+  const effectiveEmptyItems = includeEmpty ? emptyItems : [];
+  const effectiveStrandedItems = strandedItems;
+  const emptyFingerprintFacts = (items: readonly RequirementWakeItemFact[]): RequirementWakeFingerprintFact[] => items.map(item => {
+    const verdict = verdictById.get(item.id);
+    const expired = verdict?.reasonExpired === true;
+    return {
+      id: item.id,
+      status: item.status,
+      size: item.size,
+      effectiveBlockedBy: item.effectiveBlockedBy,
+      assignees: item.assignees,
+      reasonState: expired ? "expired" : "none",
+      expiredSessionIds: expired ? verdict?.expiredSessionIds ?? [] : [],
+    };
+  });
+  // r2-10：稳定语义指纹（不含 revision）；空着条目的原因状态/失效引用与未归属会话集合都纳入同一事实组。
   const fingerprint = buildRequirementWakeFingerprint(
-    emptyItems.map(item => {
-      const verdict = verdictById.get(item.id);
-      const expired = verdict?.reasonExpired === true;
-      return {
-        id: item.id,
-        status: item.status,
-        size: item.size,
-        effectiveBlockedBy: item.effectiveBlockedBy,
-        assignees: item.assignees,
-        reasonState: expired ? "expired" : "none",
-        expiredSessionIds: expired ? verdict?.expiredSessionIds ?? [] : [],
-      };
-    }),
+    emptyFingerprintFacts(effectiveEmptyItems),
     unassignedFingerprintFacts,
-    strandedItems,
+    effectiveStrandedItems,
   );
+  // 若此前同回合已发过「空着+waiting」合并提醒，则本轮 waiting-only 视图视为同一事实组已覆盖，绝不立刻重复发 waiting。
+  const rawMixedFingerprint = !includeEmpty && emptyItems.length > 0 && strandedItems.length > 0
+    ? buildRequirementWakeFingerprint(emptyFingerprintFacts(emptyItems), unassignedFingerprintFacts, strandedItems)
+    : null;
   const previousReminded = facts.previous?.remindedFingerprint ?? null;
   const pendingFingerprint = facts.previous?.pendingFingerprint ?? null;
   const abandonedFingerprint = facts.previous?.abandonedFingerprint ?? null;
@@ -974,12 +1062,12 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const remindedTurnId = facts.previous?.remindedTurnId === undefined ? undefined : (facts.previous.remindedTurnId ?? null);
   // r3-2/r4：v0.5.9 落盘的是 v1 哈希（仅空着事实，升级迁移到当前 v2）；旧 v1 指纹只编码过空着需求，
   // 混有待确认失联时不得以空着子集冒领旧迁移命中，须作为新事实组提醒。
-  const legacyEmptyV1 = strandedItems.length === 0 ? fingerprintEmptyFactsV1(emptyItems) : null;
+  const legacyEmptyV1 = effectiveStrandedItems.length === 0 ? fingerprintEmptyFactsV1(effectiveEmptyItems) : null;
   // R117 复审 S02：v0.6.3 四机可能已落盘含 revision 的旧 v3 失联指纹（协议 v:3）。按当前完整事实复算旧公式，
   // reminded / pending / abandoned 三字段分别匹配后与原机制共用迁移指示，由引擎静默原位迁移为当前 v4。
   // 纯空着/未归属不含失联条目，旧版从未写 v3（当时仍是 v2），legacyStrandedV3 为 null 不干扰旧 v1/v2 路径。
-  const legacyStrandedV3 = strandedItems.length > 0
-    ? fingerprintRequirementWakeFactsLegacyV3(emptyItems, unassignedFingerprintFacts, strandedItems)
+  const legacyStrandedV3 = effectiveStrandedItems.length > 0
+    ? fingerprintRequirementWakeFactsLegacyV3(effectiveEmptyItems, unassignedFingerprintFacts, effectiveStrandedItems)
     : null;
   const legacyRemindedMatchedV1 = matchesLegacyWakeFingerprintV1(previousReminded, fingerprint, legacyEmptyV1);
   const legacyPendingMatchedV1 = matchesLegacyWakeFingerprintV1(pendingFingerprint, fingerprint, legacyEmptyV1);
@@ -993,25 +1081,24 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
   const legacyFingerprintMatched = legacyRemindedMatched || legacyPendingMatched || legacyAbandonedMatched;
 
   const base = {
-    verdicts, emptyIds, waitingWithoutCardIds, unknownIds, unassignedRunningChildren, fingerprint,
+    verdicts, emptyIds, waitingWithoutCardIds, unknownIds, unassignedRunningChildren, fingerprint, quietGuard,
     ...(legacyFingerprintMatched ? { legacyFingerprintMatched: true } : {}),
     ...(legacyRemindedMatched ? { legacyRemindedFingerprintMatched: true } : {}),
     ...(legacyPendingMatched ? { legacyPendingFingerprintMatched: true } : {}),
     ...(legacyAbandonedMatched ? { legacyAbandonedFingerprintMatched: true } : {}),
   };
-  type RawRequirementWakeDecision = Omit<RequirementWakeDecision, "hasDispatchableWork" | "emptyWakeEligible" | "textHasEmptySegment" | "textHasWaitingSegment" | "waitingOnlyText">;
+  type RawRequirementWakeDecision = RequirementWakeDecision;
   const silent = (reason: RequirementWakeReason, nextRememberedFingerprint: string | null, nextRemindedCount = previousCount): RawRequirementWakeDecision => ({
     ...base, action: "silent", reason, nextRememberedFingerprint, nextRemindedCount,
   });
-  const remind = (nextRemindedCount: number): RawRequirementWakeDecision => {
+  const remind = (nextRemindedCount: number, wakeEmptyIds: readonly string[]): RawRequirementWakeDecision => {
     const decision: RawRequirementWakeDecision = {
-      ...base, action: "remind", reason: emptyIds.length > 0 ? "empty_requirements" : "waiting_without_card", nextRememberedFingerprint: fingerprint, nextRemindedCount,
+      ...base, action: "remind", reason: wakeEmptyIds.length > 0 ? "empty_requirements" : "waiting_without_card", nextRememberedFingerprint: fingerprint, nextRemindedCount,
     };
-    decision.text = renderRequirementWakeReminder(decision);
+    decision.text = renderRequirementWakeReminder({ ...decision, emptyWakeIds: wakeEmptyIds });
     return decision;
   };
 
-  const decideWithoutChoSuppression = (): RawRequirementWakeDecision => {
   // 1) 目标不生效 / 被暂停或手动停止 / 非正常完成 / 主控仍忙 → 一律不提醒。
   if (facts.goal?.visible !== true || facts.goal.paused === true || facts.goal.stopped === true) {
     return { ...base, action: "inactive", reason: "goal_inactive", nextRememberedFingerprint: previousReminded, nextRemindedCount: previousCount };
@@ -1031,15 +1118,22 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     return silent("observation_incomplete", previousReminded);
   }
   // 4) 覆盖完整：已知既无空着需求也无待确认失联 → 事实已离开需提醒状态，清空已提醒指纹，下次再出现可重新提醒。
-  if ((emptyIds.length === 0 && waitingWithoutCardIds.length === 0) || fingerprint === null) {
+  if ((emptyItems.length === 0 && strandedItems.length === 0) || (emptyItems.length === 0 && effectiveStrandedItems.length === 0)) {
     return silent("no_empty", null, 0);
   }
+  // 4.5) R152：只有空着需求可提醒、但静置未到点（含仍有子会话在跑）→ 静默且保留既有指纹/计数，不消耗提醒预算。
+  //      R112 waiting_without_card 独立存在时继续走下方原策略（只渲染 waiting 段）。
+  if (effectiveStrandedItems.length === 0 && !includeEmpty) {
+    return silent(runningChildCount > 0 ? "empty_children_running" : "empty_quiet_guard_waiting", previousReminded);
+  }
   // 5) 已落盘待确认的同一事实：不另起新提醒，由投递层续传原编号。
-  if (pendingFingerprint !== null && (pendingFingerprint === fingerprint || legacyPendingMatched)) {
+  if (pendingFingerprint !== null && (pendingFingerprint === fingerprint || legacyPendingMatched
+    || (rawMixedFingerprint !== null && pendingFingerprint === rawMixedFingerprint))) {
     return silent("already_pending", previousReminded);
   }
   // 5.5) 同一组事实已因有界重试耗尽/过期被放弃（落盘可诊断事实）：不自动重建提醒，事实变化或离开空着态后才重置。
-  if (abandonedFingerprint !== null && (abandonedFingerprint === fingerprint || legacyAbandonedMatched)) {
+  if (abandonedFingerprint !== null && (abandonedFingerprint === fingerprint || legacyAbandonedMatched
+    || (rawMixedFingerprint !== null && abandonedFingerprint === rawMixedFingerprint))) {
     return silent("abandoned_same_facts", previousReminded);
   }
   // 6) R92.3：同一组事实已提醒过（含重启后从持久文档恢复）。
@@ -1052,426 +1146,19 @@ export function judgeRequirementWake(facts: RequirementWakeFacts): RequirementWa
     if (previousCount >= REQUIREMENT_WAKE_MAX_REMINDERS) return silent("dedup_same_facts", rememberedFingerprint);
     const explicitNewTurn = remindedTurnId !== undefined && currentTurnId !== null && remindedTurnId !== currentTurnId;
     if (!explicitNewTurn) return silent("dedup_same_facts", rememberedFingerprint);
-    return remind(previousCount + 1);
+    return remind(previousCount + 1, includeEmpty ? emptyIds : []);
+  }
+  // R152：同回合此前的合并提醒已覆盖 waiting 事实（本轮到点时静置已消费）→ 不重复发 waiting-only。
+  if (rawMixedFingerprint !== null && previousReminded === rawMixedFingerprint) {
+    const explicitNewTurn = remindedTurnId !== undefined && currentTurnId !== null && remindedTurnId !== currentTurnId;
+    if (!explicitNewTurn) return silent("dedup_same_facts", previousReminded);
   }
   // 7) 新的事实组：从第 1 次重新计数。
-  return remind(1);
-  };
-
-  const rawDecision = decideWithoutChoSuppression();
-  // R126：原始需求事实只看覆盖完整与空着集合，不看最终动作（让位/去重/用户/暂停/不完整都不改写原始事实）。
-  const hasDispatchableWork = coverageComplete ? emptyIds.length > 0 : null;
-  // R126：忽略 CHO 抑制时是否本会发空着提醒（原始判定为准，供 CHO 尊重回合/用户/去重门槛）。
-  const emptyWakeEligible = rawDecision.action === "remind" && rawDecision.reason === "empty_requirements";
-  // R126 r3：只要当前实时事实确有 waiting_without_card，就由渲染器独立生成 waiting-only 明文（与 raw action 无关），
-  // 供旧格式 pending 在租约升级窗口重判（可能命中 already_pending 等 silent 分支）时原位迁移；仍绝不从旧正文猜词。
-  const rawWaitingOnlyText = waitingWithoutCardIds.length > 0
-    ? renderRequirementWakeReminder({ ...rawDecision, action: "remind", emptyRequirementsSuppressed: true })
-    : undefined;
-  // R126：有效租约只让位空着段；无租约或本来不归空着提醒负责时逐字节保持原决定。
-  if (facts.suppressEmptyRequirements !== true || !emptyWakeEligible || rawDecision.action !== "remind") {
-    const rawRemind = rawDecision.action === "remind";
-    return {
-      ...rawDecision,
-      hasDispatchableWork,
-      emptyWakeEligible,
-      textHasEmptySegment: rawRemind && emptyIds.length > 0,
-      textHasWaitingSegment: rawRemind && waitingWithoutCardIds.length > 0,
-      ...(rawWaitingOnlyText !== undefined ? { waitingOnlyText: rawWaitingOnlyText } : {}),
-    };
-  }
-  if (waitingWithoutCardIds.length > 0) {
-    // 空着 + waiting_without_card 同组：沿用原合并指纹/去重/计数，正文只渲染 waiting 段（空着段让位）。
-    const mixedDecision: RawRequirementWakeDecision = {
-      ...rawDecision,
-      reason: "waiting_without_card",
-      emptyRequirementsSuppressed: true,
-    };
-    mixedDecision.text = renderRequirementWakeReminder(mixedDecision);
-    return {
-      ...mixedDecision,
-      hasDispatchableWork,
-      emptyWakeEligible,
-      emptyRequirementsSuppressed: true,
-      textHasEmptySegment: false,
-      textHasWaitingSegment: true,
-      ...(rawWaitingOnlyText !== undefined ? { waitingOnlyText: rawWaitingOnlyText } : {}),
-    };
-  }
-  // 只有空着项：静默让位，不写 pending、不增加计数、不冒充送达；保持已持久化指纹/计数不变。
-  return {
-    ...base,
-    action: "silent",
-    reason: "empty_requirements_yielded_to_cho",
-    nextRememberedFingerprint: previousReminded,
-    nextRemindedCount: previousCount,
-    hasDispatchableWork,
-    emptyWakeEligible,
-    emptyRequirementsSuppressed: true,
-    textHasEmptySegment: false,
-    textHasWaitingSegment: false,
-  };
+  return remind(1, includeEmpty ? emptyIds : []);
 }
+
 
 /** 适配层参考：从 requirement_upsert 的入参文本无法预知，只读取已有的 RequirementItem.latestNote。 */
 export function hasDeferReasonMarker(latestNote: string | null | undefined): boolean {
   return parseDeferReason(latestNote) !== null;
-}
-
-// ---------------------------------------------------------------------------
-// R126：投影构造/解析、租约严格校验、正文空着段剥离（全部纯函数、零时钟依赖）
-// ---------------------------------------------------------------------------
-
-/** SW 在 agent.metadata[REQUIREMENT_WAKE_PROJECTION_METADATA_KEY] 发布的投影。 */
-export interface RequirementWakeProjection {
-  schema: string;
-  instanceId: string;
-  seq: number;
-  publishedAt: number;
-  validUntil: number;
-  capabilities: string[];
-  hasDispatchableWork: boolean | null;
-  emptyIds: string[];
-  emptyWakeEligible: boolean;
-  fingerprint: string | null;
-}
-
-export interface BuildRequirementWakeProjectionInput {
-  instanceId: string;
-  seq: number;
-  now: number;
-  hasDispatchableWork: boolean | null;
-  emptyIds: readonly string[];
-  emptyWakeEligible: boolean;
-  fingerprint: string | null;
-}
-
-/** 纯函数：按集中 TTL 构造投影；hasDispatchableWork 原样来自判定（null 表示观测不完整，绝不降级为 false）。 */
-export function buildRequirementWakeProjection(input: BuildRequirementWakeProjectionInput): RequirementWakeProjection {
-  return {
-    schema: REQUIREMENT_WAKE_PROJECTION_SCHEMA,
-    instanceId: input.instanceId,
-    seq: input.seq,
-    publishedAt: input.now,
-    validUntil: input.now + REQUIREMENT_WAKE_PROJECTION_TTL_MS,
-    capabilities: [...REQUIREMENT_WAKE_PROJECTION_CAPABILITIES],
-    hasDispatchableWork: input.hasDispatchableWork,
-    emptyIds: [...input.emptyIds],
-    emptyWakeEligible: input.emptyWakeEligible,
-    fingerprint: input.fingerprint,
-  };
-}
-
-class StrictJsonShapeRejection extends Error {}
-
-function rejectStrictJson(): never {
-  throw new StrictJsonShapeRejection("strict JSON shape rejected");
-}
-
-/**
- * R126 r2：唯一严格纯对象入口的图校验（在 JSON.stringify 之前执行）：
- * - 只允许 null/boolean/string/有限 number/纯数组/原型为 Object.prototype 或 null 的纯对象；
- * - 拒绝 Date/Map/Set/RegExp/类实例/自定义原型、任意自有 getter/accessor（含非枚举）、Symbol 键、
- *   非枚举自有属性、稀疏/带额外属性数组、函数/undefined/BigInt/非有限数；
- * - 所有反射/原型/描述符读取均在调用方 try/catch 内，抛错 Proxy 一律拒绝；
- * - 用 stack 检出循环引用（共享引用不算循环，允许 JSON 复制）。
- */
-function assertStrictJsonGraph(value: unknown, stack: Set<object>): void {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) rejectStrictJson();
-    return;
-  }
-  if (typeof value !== "object") rejectStrictJson(); // undefined / bigint / function / symbol
-  const obj = value as object;
-  if (stack.has(obj)) rejectStrictJson();
-  const proto = Object.getPrototypeOf(obj);
-  if (Array.isArray(obj)) {
-    if (proto !== Array.prototype) rejectStrictJson();
-    stack.add(obj);
-    const keys = Reflect.ownKeys(obj);
-    let length = -1;
-    for (const key of keys) {
-      if (typeof key !== "string") rejectStrictJson();
-      const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (!desc || !("value" in desc)) rejectStrictJson();
-      if (key === "length") {
-        if (typeof desc.value !== "number" || !Number.isSafeInteger(desc.value) || desc.value < 0) rejectStrictJson();
-        length = desc.value;
-        continue;
-      }
-      if (!/^(0|[1-9]\d*)$/.test(key)) rejectStrictJson();
-      const index = Number(key);
-      if (!Number.isSafeInteger(index) || index < 0 || desc.enumerable !== true) rejectStrictJson();
-      assertStrictJsonGraph(desc.value, stack);
-    }
-    if (length < 0) rejectStrictJson();
-    for (let index = 0; index < length; index += 1) {
-      const desc = Object.getOwnPropertyDescriptor(obj, String(index));
-      if (!desc || !("value" in desc)) rejectStrictJson(); // 稀疏空洞/缺失索引
-    }
-    stack.delete(obj);
-    return;
-  }
-  if (proto !== Object.prototype && proto !== null) rejectStrictJson();
-  stack.add(obj);
-  for (const key of Reflect.ownKeys(obj)) {
-    if (typeof key !== "string") rejectStrictJson();
-    const desc = Object.getOwnPropertyDescriptor(obj, key);
-    if (!desc || !("value" in desc)) rejectStrictJson(); // 任意自有 getter/setter/accessor
-    if (desc.enumerable !== true) rejectStrictJson(); // 非 JSON 语义隐藏属性
-    assertStrictJsonGraph(desc.value, stack);
-  }
-  stack.delete(obj);
-}
-
-/**
- * R126 r2：唯一严格纯对象校验 + JSON 归一化入口（零 I/O、零时钟、绝不抛错）。
- * 先做原型/accessor/键/值图校验，再 JSON.stringify + JSON.parse 得到脱离恶意原型/getter/Proxy 的纯 JSON 对象。
- * 任一异常或非法形状返回 null。
- */
-export function normalizeStrictPlainJsonObject(raw: unknown): Record<string, unknown> | null {
-  try {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-    assertStrictJsonGraph(raw, new Set<object>());
-    const serialized = JSON.stringify(raw);
-    if (typeof serialized !== "string") return null;
-    const normalized: unknown = JSON.parse(serialized);
-    if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) return null;
-    if (Object.getPrototypeOf(normalized) !== Object.prototype) return null;
-    return normalized as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
-/** 严格白名单：归一化后的对象必须恰为 allowed 字段（不缺不 extra），杜绝自有 __proto__/隐藏字段夹带。 */
-function hasExactlyAllowedKeys(record: Record<string, unknown>, allowed: readonly string[]): boolean {
-  try {
-    const keys = Reflect.ownKeys(record);
-    if (keys.length !== allowed.length) return false;
-    const allowedSet = new Set<string>(allowed);
-    for (const key of keys) {
-      if (typeof key !== "string" || !allowedSet.has(key)) return false;
-    }
-    return allowed.every(key => Object.prototype.hasOwnProperty.call(record, key));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * R126 r2：安全读取容器自有数据属性（Engine 读取 metadata 顶层键的唯一入口）。
- * getter/accessor 视为缺失；Proxy/任何异常吞掉返回 undefined；绝不因恶意 metadata 抛出。
- */
-export function readSafeOwnDataProperty(container: unknown, key: string): unknown {
-  try {
-    if (container === null || typeof container !== "object") return undefined;
-    // 容器本身也只接受纯对象（Object.prototype 或 null 原型）；Date/Map/类实例/数组等恶意 metadata 一律按缺失处理。
-    const proto = Object.getPrototypeOf(container);
-    if (proto !== Object.prototype && proto !== null) return undefined;
-    const desc = Object.getOwnPropertyDescriptor(container, key);
-    if (!desc || !("value" in desc)) return undefined;
-    return desc.value;
-  } catch {
-    return undefined;
-  }
-}
-
-const PROJECTION_FIELDS = [
-  "schema", "instanceId", "seq", "publishedAt", "validUntil", "capabilities",
-  "hasDispatchableWork", "emptyIds", "emptyWakeEligible", "fingerprint",
-] as const;
-const LEASE_FIELDS = [
-  "schema", "producer", "instanceId", "agentId", "capabilities",
-  "heartbeatAt", "ttlMs", "leaseUntil", "seq",
-] as const;
-
-/** 严格解析本插件自己发布的投影（供去重比较；任何畸形/版本不符/非法形状返回 null，调用方重写）。 */
-export function parseRequirementWakeProjection(raw: unknown): RequirementWakeProjection | null {
-  const normalized = normalizeStrictPlainJsonObject(raw);
-  if (!normalized || !hasExactlyAllowedKeys(normalized, PROJECTION_FIELDS)) return null;
-  const value = normalized;
-  if (value.schema !== REQUIREMENT_WAKE_PROJECTION_SCHEMA) return null;
-  if (typeof value.instanceId !== "string" || value.instanceId.trim().length === 0) return null;
-  if (typeof value.seq !== "number" || !Number.isSafeInteger(value.seq) || value.seq < 1) return null;
-  if (typeof value.publishedAt !== "number" || !Number.isFinite(value.publishedAt) || value.publishedAt < 0) return null;
-  if (typeof value.validUntil !== "number" || !Number.isFinite(value.validUntil) || value.validUntil <= value.publishedAt) return null;
-  if (!Array.isArray(value.capabilities) || value.capabilities.length === 0 || !value.capabilities.every(item => typeof item === "string")) return null;
-  if (!value.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) return null;
-  if (value.hasDispatchableWork !== null && typeof value.hasDispatchableWork !== "boolean") return null;
-  if (!Array.isArray(value.emptyIds) || !value.emptyIds.every(item => typeof item === "string")) return null;
-  if (typeof value.emptyWakeEligible !== "boolean") return null;
-  if (value.fingerprint !== null && typeof value.fingerprint !== "string") return null;
-  return {
-    schema: value.schema as string,
-    instanceId: value.instanceId,
-    seq: value.seq,
-    publishedAt: value.publishedAt,
-    validUntil: value.validUntil,
-    capabilities: [...value.capabilities] as string[],
-    hasDispatchableWork: value.hasDispatchableWork as boolean | null,
-    emptyIds: [...value.emptyIds] as string[],
-    emptyWakeEligible: value.emptyWakeEligible,
-    fingerprint: value.fingerprint as string | null,
-  };
-}
-
-/** CHO 将来写入 agent.metadata[REQUIREMENT_WAKE_LEASE_METADATA_KEY] 的租约（仅 SW 侧读取契约）。 */
-export interface RequirementWakeLease {
-  schema: string;
-  producer: string;
-  instanceId: string;
-  agentId: string;
-  capabilities: string[];
-  heartbeatAt: number;
-  ttlMs: number;
-  leaseUntil: number;
-  seq: number;
-}
-
-export type RequirementWakeLeaseRejection =
-  | "missing"
-  | "malformed"
-  | "invalid_now"
-  | "schema"
-  | "producer"
-  | "instance_id"
-  | "agent_id"
-  | "capabilities"
-  | "heartbeat_at"
-  | "ttl_ms"
-  | "lease_until"
-  | "seq"
-  | "future"
-  | "expired";
-
-export type RequirementWakeLeaseRead =
-  | { active: true; lease: RequirementWakeLease }
-  | { active: false; reason: RequirementWakeLeaseRejection; lease?: undefined };
-
-function nonEmptyLeaseString(value: unknown, maxLength: number): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
-}
-
-/**
- * 唯一租约读取/校验入口（纯函数，只用当前快照 metadata，绝不发 RPC）：
- * 缺失/损坏/版本不符/能力不含 suppress_empty_requirements/agentId 非本会话/时间非有限或异常未来/
- * ttlMs 超集中上限/leaseUntil 越界/已过期 → 一律 {active:false}（视为无接管，回退现有空着提醒）。
- * 只有全部严格通过且 now < leaseUntil 才 active:true。
- */
-export function readRequirementWakeLease(
-  metadata: Readonly<Record<string, unknown>> | null | undefined,
-  expectedAgentId: string,
-  now: number,
-): RequirementWakeLeaseRead {
-  if (typeof now !== "number" || !Number.isFinite(now)) return { active: false, reason: "invalid_now" };
-  // R126 r2：只经安全自有数据属性描述符读取；恶意 getter/Proxy 绝不抛错，严格归一化后才做白名单校验。
-  const raw = readSafeOwnDataProperty(metadata, REQUIREMENT_WAKE_LEASE_METADATA_KEY);
-  if (raw === undefined || raw === null) return { active: false, reason: "missing" };
-  const normalized = normalizeStrictPlainJsonObject(raw);
-  if (!normalized || !hasExactlyAllowedKeys(normalized, LEASE_FIELDS)) return { active: false, reason: "malformed" };
-  const value = normalized;
-  if (value.schema !== REQUIREMENT_WAKE_LEASE_SCHEMA) return { active: false, reason: "schema" };
-  if (!nonEmptyLeaseString(value.producer, 200)) return { active: false, reason: "producer" };
-  if (!nonEmptyLeaseString(value.instanceId, 240)) return { active: false, reason: "instance_id" };
-  if (!nonEmptyLeaseString(expectedAgentId, 256) || typeof value.agentId !== "string" || value.agentId !== expectedAgentId) {
-    return { active: false, reason: "agent_id" };
-  }
-  if (!Array.isArray(value.capabilities) || value.capabilities.length > 64
-    || !value.capabilities.every(item => typeof item === "string" && item.length <= 160)
-    || !value.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) {
-    return { active: false, reason: "capabilities" };
-  }
-  if (typeof value.heartbeatAt !== "number" || !Number.isFinite(value.heartbeatAt) || value.heartbeatAt < 0) {
-    return { active: false, reason: "heartbeat_at" };
-  }
-  if (typeof value.ttlMs !== "number" || !Number.isInteger(value.ttlMs) || value.ttlMs <= 0 || value.ttlMs > REQUIREMENT_WAKE_LEASE_MAX_TTL_MS) {
-    return { active: false, reason: "ttl_ms" };
-  }
-  if (typeof value.leaseUntil !== "number" || !Number.isFinite(value.leaseUntil) || value.leaseUntil <= 0) {
-    return { active: false, reason: "lease_until" };
-  }
-  if (typeof value.seq !== "number" || !Number.isSafeInteger(value.seq) || value.seq < 0) {
-    return { active: false, reason: "seq" };
-  }
-  const heartbeatAt = value.heartbeatAt;
-  const ttlMs = value.ttlMs;
-  const leaseUntil = value.leaseUntil;
-  if (leaseUntil <= heartbeatAt) return { active: false, reason: "lease_until" };
-  // leaseUntil 只能落在 heartbeatAt 起算的 ttlMs 窗内（防伪造超长未来租约）。
-  if (leaseUntil > heartbeatAt + ttlMs) return { active: false, reason: "lease_until" };
-  // 心跳异常未来（超出集中允许偏差）→ 视为无效，恢复提醒而不是长期静默。
-  if (heartbeatAt > now + REQUIREMENT_WAKE_LEASE_MAX_FUTURE_SKEW_MS) return { active: false, reason: "future" };
-  // 到期（now >= leaseUntil）即失效，到期余量由唯一调度器在 leaseUntil + margin 唤醒复查。
-  if (now >= leaseUntil) return { active: false, reason: "expired" };
-  return {
-    active: true,
-    lease: {
-      schema: value.schema as string,
-      producer: value.producer,
-      instanceId: value.instanceId,
-      agentId: value.agentId,
-      capabilities: [...(value.capabilities as string[])],
-      heartbeatAt,
-      ttlMs,
-      leaseUntil,
-      seq: value.seq,
-    },
-  };
-}
-
-/**
- * R126 r2：结构化待发送/持久化 pending 载荷（绝不从自然语言正文猜段）。
- * - hasEmptySegment===true 表示载荷含空着提醒段；hasWaitingSegment===true 表示含 R112 waiting 段；
- * - baseText 存在表示这是附着在普通续跑上的守卫提醒段（text 仅为守卫段原文，baseText 为续跑本体）；
- * - waitingOnlyText 为独立渲染的 waiting-only 文本（混合载荷在租约让位时直接切换使用）。
- * 旧版 pending 缺结构化字段（undefined）→ 视为不透明旧载荷，永不因租约被猜测剥离或延迟。
- */
-export interface RequirementWakeLeasePayloadLike {
-  text: string;
-  hasEmptySegment?: boolean;
-  hasWaitingSegment?: boolean;
-  waitingOnlyText?: string;
-  baseText?: string;
-}
-
-export type RequirementWakeLeasePayloadSelection =
-  | { action: "send"; text: string; suppressedEmpty: boolean; detachPending: boolean }
-  | { action: "suppress"; reason: "empty_only_dedicated" };
-
-/**
- * R126 r2 唯一结构化载荷 resolver（纯函数、零正文子串匹配）：
- * - 只有 hasEmptySegment===true 的结构化载荷才可能受租约让位；waiting-only（即使标题含空着抬头/未归属字面量）与旧载荷永不剥、永不延迟；
- * - 专用纯空着 + 有效租约 → suppress（投递层清 pending，不落 abandoned、不记已提醒，并登记 leaseUntil 重查）；
- * - 专用混合 + 有效租约 → 直接发送独立 waitingOnlyText（沿用原 messageId/合并指纹/计数）；
- * - 普通续跑附加段 + 有效租约 → 纯空着只发结构化 baseText（detachPending=true）；混合发 baseText+"\n\n"+waitingOnlyText；普通续跑本体永不饿死。
- */
-export function resolveRequirementWakeLeasePayload(
-  payload: RequirementWakeLeasePayloadLike,
-  leaseActive: boolean,
-): RequirementWakeLeasePayloadSelection {
-  const hasEmpty = payload.hasEmptySegment === true;
-  const hasWaiting = payload.hasWaitingSegment === true;
-  const waitingOnly = hasWaiting && typeof payload.waitingOnlyText === "string" && payload.waitingOnlyText.length > 0
-    ? payload.waitingOnlyText
-    : undefined;
-  if (typeof payload.baseText === "string" && payload.baseText.length > 0) {
-    if (leaseActive && hasEmpty) {
-      return {
-        action: "send",
-        text: waitingOnly !== undefined ? `${payload.baseText}\n\n${waitingOnly}` : payload.baseText,
-        suppressedEmpty: true,
-        detachPending: waitingOnly === undefined,
-      };
-    }
-    return { action: "send", text: `${payload.baseText}\n\n${payload.text}`, suppressedEmpty: false, detachPending: false };
-  }
-  if (leaseActive && hasEmpty) {
-    if (waitingOnly !== undefined) {
-      return { action: "send", text: waitingOnly, suppressedEmpty: true, detachPending: false };
-    }
-    return { action: "suppress", reason: "empty_only_dedicated" };
-  }
-  return { action: "send", text: payload.text, suppressedEmpty: false, detachPending: false };
 }

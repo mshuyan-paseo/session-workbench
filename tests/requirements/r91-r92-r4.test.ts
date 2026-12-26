@@ -25,6 +25,7 @@ function facts(over: Record<string, unknown> = {}): any {
     children: [{ hostId: "self", agentId: CHILD_ID, status: "idle", labels: { requirement: "R83" } }],
     observation: { directoryOk: true, localComplete: true, remotes: [] },
     previous: { remindedFingerprint: null },
+    quietGuard: { since: 0, now: 300_000, idleThresholdMs: 300_000 },
     ...over,
   };
 }

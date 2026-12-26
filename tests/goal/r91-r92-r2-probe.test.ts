@@ -113,6 +113,7 @@ function facts(over: Partial<RequirementWakeFacts> = {}): RequirementWakeFacts {
     children: [],
     observation: { directoryOk: true, localComplete: true, remotes: [] },
     previous: { remindedFingerprint: null },
+    quietGuard: { since: 0, now: 300_000, idleThresholdMs: 300_000 },
     ...over,
   };
 }
@@ -155,10 +156,23 @@ test("r2-7 未登记的孙会话进入未归属点名（完整 agentId、主机�
     children: probe.children,
     observation: probe.observation,
   }));
-  assert.equal(d.action, "remind");
+  // R152：有子会话在跑 → 空着催派静默，但未归属诊断仍完整保留（含未登记孙会话的完整 agentId/主机/标题）。
+  assert.equal(d.action, "silent");
+  assert.equal(d.reason, "empty_children_running");
+  assert.equal(d.text, undefined);
+  assert.deepEqual(d.emptyIds, ["R84"]);
   assert.deepEqual(d.unassignedRunningChildren.map(child => child.agentId).sort(), ["C1", "G1"]);
-  assert.ok(d.text?.includes("G1") && d.text?.includes("孙会话待改派"));
-  assert.ok(d.text?.includes("C1") && d.text?.includes("直接子会话"));
+  // R112 waiting_without_card 失联提醒独立及时，未归属提示随该提醒完整展示。
+  const waiting = judgeRequirementWake(facts({
+    requirements: [item("R84", { status: "pending" }), item("R85", { title: "等待确认", status: "waiting" })],
+    children: probe.children,
+    observation: probe.observation,
+  }));
+  assert.equal(waiting.action, "remind");
+  assert.equal(waiting.reason, "waiting_without_card");
+  assert.ok(waiting.text?.includes("G1") && waiting.text?.includes("孙会话待改派"));
+  assert.ok(waiting.text?.includes("C1") && waiting.text?.includes("直接子会话"));
+  assert.ok(waiting.text?.includes("待确认失联") && !waiting.text?.includes("【需求守卫 · 空着的需求请立即开工】"));
 });
 
 test("r2-7 跨主机孙会话：BFS 在 self 与全部在线远端间逐层查询；每台远端只取一个 routed client 并在 finally 各 dispose 恰一次", async () => {
