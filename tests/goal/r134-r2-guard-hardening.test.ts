@@ -215,3 +215,41 @@ test("R134-r2-Y3-02 每槽唯一释放令牌幂等 + dispose 立即清理：租�
     await guardB.dispose();
   }
 });
+
+test("R134-r3-Z1 released 幂等守卫变异击杀：超时驱逐释放后旧请求迟到 settle，同时另一活跃请求仍在途，active 必须保持 1 而非被二次减为 0；删掉 released 守卫本测试必红", async () => {
+  const gates: Array<ReturnType<typeof deferred<any>>> = [];
+  const settings = { read() { const gate = deferred<any>(); gates.push(gate); return gate.promise; } };
+  const logs: string[] = [];
+  const guard = createAskWithoutCardGuard({ settings, log: line => logs.push(line), now: () => BASE, timeoutMs: 20, maxConcurrent: 4, slotLeaseTimeoutMs: 100 });
+  try {
+    // 旧请求 A：底层设置读取挂起，短评估超时快速返回 null 后仍占槽。
+    const oldRun = guard.evaluate({ agent: { id: "old", provider: "claude" }, turnId: "old", outcome: { kind: "completed" } } as any, { paseo: {} } as any);
+    await new Promise<void>(resolve => setTimeout(resolve, 35));
+    assert.equal(await oldRun, null, "旧请求短超时返回 null");
+    assert.equal(gates.length, 1);
+    assert.equal(guard.activeCount, 1, "短超时后底层挂起仍先占槽");
+    // 等旧请求硬租期（100ms）到期：唯一令牌已驱逐释放，active 归零。
+    await new Promise<void>(resolve => setTimeout(resolve, 90));
+    assert.equal(guard.activeCount, 0, "旧请求硬租期到期驱逐释放");
+    assert.ok(logs.some(line => line.includes("硬租期") && line.includes("强制回收")));
+    // 新请求 B 进入并在途占用唯一槽位（active=1，底层 gate1 仍挂起）。
+    const newRun = guard.evaluate({ agent: { id: "new", provider: "claude" }, turnId: "new", outcome: { kind: "completed" } } as any, { paseo: {} } as any);
+    await tick();
+    assert.equal(gates.length, 2, "新请求 B 进入底层");
+    assert.equal(guard.activeCount, 1, "B 在途占 1 槽");
+    // 旧请求 A 的底层读取现在迟到 resolve：其 work.then release 会再次执行。
+    // 若删除 released 幂等守卫，这里会把 B 的活跃计数从 1 二次减为 0（下方断言必红）。
+    gates[0]!.resolve(ready(false));
+    await tick(); await tick(); await tick();
+    assert.equal(guard.activeCount, 1, "旧请求 A 迟到 settle 必须被自身 released 令牌幂等忽略；另一活跃请求 B 在途时 active 仍为 1（删掉 released 守卫会错减为 0）");
+    assert.equal(await oldRun, null);
+    // B 正常落定后才归零，证明没有负计数/泄漏。
+    gates[1]!.resolve(ready(false));
+    assert.equal(await newRun, null);
+    await tick(); await tick(); await tick();
+    assert.equal(guard.activeCount, 0, "B 自己落定后正常归零");
+  } finally {
+    for (const gate of gates) gate.resolve(ready(false));
+    await guard.dispose();
+  }
+});

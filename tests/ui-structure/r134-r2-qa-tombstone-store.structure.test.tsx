@@ -382,3 +382,53 @@ test("R134-r2-D2-03 旧宿主回执缺 markedVersions/item 时兼取最新 ref �
     await unmountStructure(renderer);
   }
 });
+
+test("R134-r3-Y4 旧宿主缺 markedVersions 的 mark_all_read 降级只覆盖点击时已知 targetIds：在途新广播的存活 qa-2 绝不被误隐藏，目标 qa-1 并发 v2 仍按最新水位隐藏", async () => {
+  const initial = qaDoc([{ answerId: "qa-1", question: "点击时已有", answer: "qa-1 v1", read: false, createdAt: 1000, updatedAt: 1000 }]);
+  // 在途期间：qa-1 原位更新为 v2 且新回答 qa-2 提交；广播先于旧宿主 mark_all_read 回执到达。
+  const inFlight = qaDoc([
+    { answerId: "qa-1", question: "点击时已有", answer: "qa-1 并发原位 v2", read: false, createdAt: 1000, updatedAt: 5000 },
+    { answerId: "qa-2", question: "点击后新提交", answer: "qa-2 存活新回答", read: false, createdAt: 3000, updatedAt: 3000 },
+  ]);
+  seedRaw(null, initial);
+  const gate = deferred<any>();
+  let call = 0;
+  harness.rpcImpls[QA_RPC] = async (input: any) => {
+    call += 1;
+    if (call === 1) {
+      await gate.promise;
+      // 旧宿主只回最简计数，无 markedVersions/item/markedUpdatedAt（旧实现落到源码 latestRaw 全量兜底分支）。
+      return { ok: true, unreadCount: 0, totalCount: 0 };
+    }
+    if (input.action === "mark_read" && input.answerId === "qa-2") {
+      // 旧宿主 mark_read 仅回 item（无 markedVersions），也必须只隐藏本次明确目标 qa-2。
+      return { ok: true, unreadCount: 1, totalCount: 1, item: structuredClone(inFlight.items["qa-2"]) };
+    }
+    throw new Error(`unexpected qa rpc ${JSON.stringify(input)}`);
+  };
+  const props = panelProps();
+  const renderer = await renderStructure(h(PendingChoicesPanel, props));
+  try {
+    await click(renderer, "qa-mark-all-read");
+    expect(call).toBe(1);
+    // 点击时客户端只认识 qa-1；RPC 在途期间 qa-1→v2、qa-2 新提交并先广播。
+    await broadcast(renderer, props, inFlight);
+    expect(hasTestId(renderer, "qa-answer-card-qa-1")).toBe(true);
+    expect(hasTestId(renderer, "qa-answer-card-qa-2")).toBe(true);
+    // 旧宿主回执后到：没有权威表，降级只能对点击时已知的 qa-1 写 tombstone（用最新水位 v2 覆盖），绝不触碰未知新 ID qa-2。
+    gate.resolve(undefined);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(hasTestId(renderer, "qa-answer-card-qa-1")).toBe(false); // qa-1 并发 v2 是本次点击已知目标，按最新水位隐藏
+    expect(hasTestId(renderer, "qa-answer-card-qa-2")).toBe(true); // 点击后新广播的存活新回答绝不被误隐藏
+    expect(pressable(renderer, "qa-answer-mark-read-qa-2")).toBeTruthy();
+    expect(hasTestId(renderer, "qa-panel-error")).toBe(false);
+    // qa-2 仍真实可见可操作；再标已读才隐藏它。
+    await click(renderer, "qa-answer-mark-read-qa-2");
+    expect(call).toBe(2);
+    expect(hasTestId(renderer, "qa-answer-card-qa-2")).toBe(false);
+    expect(hasTestId(renderer, "qa-panel-error")).toBe(false);
+  } finally {
+    gate.resolve(undefined);
+    await unmountStructure(renderer);
+  }
+});

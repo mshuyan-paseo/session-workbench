@@ -167,6 +167,33 @@ export interface GoalAgentSnapshot {
   error?: { message?: string; code?: string } | string | null;
 }
 
+/** R134 r3 / D4：快路径时间线元素必须是纯数据普通对象且含完整有效 item，任何畸形/残缺一律 fail-closed 交回完整主路径。 */
+function isPlainTimelineRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function isCompleteFastTimelineEntry(entry: unknown): entry is GoalTimelineEntry {
+  if (!isPlainTimelineRecord(entry)) return false;
+  if (typeof entry.turnId !== "string" || entry.turnId.trim().length === 0) return false;
+  if (!isPlainTimelineRecord(entry.item)) return false;
+  const item = entry.item;
+  if (typeof item.type !== "string") return false;
+  // 快路径只接受普通纯聊天必经的完整消息条目；其他/未知事件类型保守回落完整主路径。
+  if (item.type !== "user_message" && item.type !== "assistant_message") return false;
+  if (typeof item.text !== "string") return false;
+  const hasMessageId = typeof item.messageId === "string" && item.messageId.trim().length > 0;
+  const hasClientMessageId = typeof item.clientMessageId === "string" && item.clientMessageId.trim().length > 0;
+  return hasMessageId || hasClientMessageId;
+}
+/** R134 r3 / D5：completed 快路径只接受权威 refresh 返回的有效非空同 agent id 与预期终态（idle/closed）。 */
+function isValidFastCompletedSnapshot(snapshot: unknown, agentId: string): snapshot is GoalAgentSnapshot {
+  if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
+  const candidate = snapshot as { id?: unknown; status?: unknown };
+  if (typeof candidate.id !== "string" || candidate.id.trim().length === 0 || candidate.id !== agentId) return false;
+  return candidate.status === "idle" || candidate.status === "closed";
+}
+
 export interface GoalTimelineEntry {
   turnId?: string | null;
   seqStart?: number;
@@ -1548,7 +1575,7 @@ export class GoalEngine {
       const id = raw[index]?.turnId;
       if (typeof id === "string" && id.length > 0) { latestTurnId = id; break; }
     }
-    return { entries: turnId === null ? raw : raw.filter(entry => entry.turnId === turnId), rawEntries: raw, latestTurnId };
+    return { entries: turnId === null ? raw : raw.filter(entry => entry?.turnId === turnId), rawEntries: raw, latestTurnId };
   }
 
   private requirementDigest(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
@@ -1640,6 +1667,8 @@ export class GoalEngine {
       const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
       // Y2：读取抛错、返回畸形/空条目、或没有覆盖本回合条目 → 事实不确定，必须回落完整主路径。
       if (!page || !Array.isArray(page.entries) || page.entries.length === 0) return { handled: false };
+      // r3/D4：逐元素严格校验非 null 普通对象 + 完整有效 item；[null]/残缺对象等绝不进入 filter/assistantText 造成异常或误判完整。
+      if (!page.entries.every(entry => isCompleteFastTimelineEntry(entry))) return { handled: false };
       rawEntries = page.entries;
     } catch (error) {
       this.fail("普通聊天回合观察", error);
@@ -1665,6 +1694,8 @@ export class GoalEngine {
       return { handled: false };
     }
     if (!snapshot || this.disposed) return { handled: false };
+    // r3/D5：仅 truthy 不够；缺有效非空同 agent id 或 status 非预期终态（idle/closed）一律 fail-closed 回落完整主路径。
+    if (!isValidFastCompletedSnapshot(snapshot, agentId)) return { handled: false };
     // 权威快照复核：回合进行中若新建了待确认卡/ask pending/目标/需求，或该会话实为子会话/后台 → 回落完整链路。
     const stillOrdinary = this.ordinaryChatEligible({
       id: agentId,

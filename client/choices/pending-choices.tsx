@@ -155,10 +155,11 @@ function validMarkedVersion(value: unknown): value is QaReadVersion {
 /**
  * R134 r2 / D2：成功回执 → tombstone 记录。
  * 优先服务端权威 markedVersions / item / markedUpdatedAt（本次事务实际删掉的版本，哪怕客户端闭包仍是 v1）；
- * 旧宿主缺这些字段时退回“最新 ref 水位”（latestRaw，兼取在途期间已广播的 v2），绝不退回发起时旧闭包。
+ * 旧宿主缺这些字段时：mark_read 退回“最新 ref 水位”（兼取在途已广播的 v2）；mark_all_read 只对点击时冻结的 targetIds
+ * 按最新 ref/点击时版本写 tombstone（r3/Y4），绝不触碰点击后新广播的未知新 ID，也绝不退回对 latestRaw 全量兜底。
  */
 function qaTombstoneRecordsFromSuccess(
-  result: any, input: QaActionRequest, latestRaw: readonly QaAnswerItem[], closureItems: readonly QaAnswerItem[],
+  result: any, input: QaActionRequest, latestRaw: readonly QaAnswerItem[], closureItems: readonly QaAnswerItem[], clickTargetIds: readonly string[],
 ): QaReadVersionRecord[] {
   const records = new Map<string, QaReadVersionRecord>();
   const receipt = result && typeof result === "object" && result.ok !== false ? result : undefined;
@@ -187,12 +188,16 @@ function qaTombstoneRecordsFromSuccess(
     }
     return [...records.values()];
   }
-  // mark_all_read：仅当回执完全没有 markedVersions 字段（旧宿主）才用最新 ref 水位兜底；
-  // 新宿主明确返回空表表示本次事务未删任何条目，不伪造 tombstone。
+  // mark_all_read：仅当回执完全没有 markedVersions 字段（旧宿主）才降级；
+  // r3/Y4：严格只覆盖“发起本次点击时已知的 targetIds 快照”，绝不触碰点击后新广播进来的未知新 ID（如 qa-2）。
+  // 对每个已知目标按最新 ref 水位（若仍在）或点击时闭包版本写 tombstone；新宿主明确返回空表表示本次事务未删任何条目，不伪造。
   if (!receipt || markedVersions === undefined) {
-    const source = latestRaw.length > 0 ? latestRaw : closureItems;
-    for (const item of source) {
-      if (!records.has(item.answerId)) records.set(item.answerId, { answerId: item.answerId, ...qaVersionOf(item) });
+    const knownIds = clickTargetIds.length > 0 ? clickTargetIds : closureItems.map(item => item.answerId);
+    for (const answerId of knownIds) {
+      if (records.has(answerId)) continue;
+      const latest = latestRaw.find(entry => entry.answerId === answerId);
+      const item = latest ?? closureItems.find(entry => entry.answerId === answerId);
+      if (item) records.set(answerId, { answerId, ...qaVersionOf(item) });
     }
   }
   return [...records.values()];
@@ -619,6 +624,10 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       }
     }
     if (input.action === "mark_all_read" && !latestRaw.some(item => !isQaAnswerCoveredByTombstone(agentId, item))) return;
+    // r3/Y4：在任何 await 之前冻结本次点击已知的目标 ID 快照（mark_all_read 仅这些 ID 可由旧宿主降级路径写 tombstone）。
+    const clickTargetIds = input.action === "mark_all_read"
+      ? latestRaw.filter(item => !isQaAnswerCoveredByTombstone(agentId, item)).map(item => item.answerId)
+      : [input.answerId];
     operatingRef.current = true;
     setBusyKey(key);
     setError(null);
@@ -629,7 +638,7 @@ export function PendingChoicesPanel({ agentId, theme, layout, close, host }: Plu
       } else {
         // 仅在 RPC 明确成功（非 {ok:false} 且未抛错）后写模块级 tombstone；失败保持可重试、不隐藏。
         // r2/D2：以服务端权威 markedVersions/item/markedUpdatedAt 为准，缺水位时用最新 ref；绝不使用发起时旧闭包 qaItems 的版本。
-        const records = qaTombstoneRecordsFromSuccess(result, input, latestRawQaItemsRef.current, visibleQaItems);
+        const records = qaTombstoneRecordsFromSuccess(result, input, latestRawQaItemsRef.current, visibleQaItems, clickTargetIds);
         if (records.length > 0) recordQaReadTombstones(agentId, records);
       }
     } catch (err) {

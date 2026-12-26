@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import contribute from "../../index.server.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { ASK_WITHOUT_CARD_GUARD_STATE_KEY, ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX } from "../../shared/ask-without-card.ts";
 import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
@@ -13,6 +14,7 @@ import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
 const BASE = Date.parse("2026-02-04T00:00:00.000Z");
 const MAIN = "main-root";
+const ASK_TEXT = "需要你帮忙确认的两件事：设备管理的显示名称和默认视图。方便时请找蒋澈问一下，其余我继续处理。";
 
 interface Harness {
   host: R57FakeHost;
@@ -115,7 +117,11 @@ async function finishTurnWithOutcome(h: Harness, turnId: string, outcome: any, a
 /** 在宿主 ref 上注入一次性 refresh/timeline 故障（仅影响 MAIN）。 */
 function installOneShotReadFault(h: Harness) {
   const originalRef = h.host.api.agents.ref.bind(h.host.api.agents);
-  const fault = { refreshThrow: false, refreshNull: false, timelineThrow: false, refreshCalls: 0, timelineCalls: 0 };
+  const fault = {
+    refreshThrow: false, refreshNull: false, refreshResultOnce: undefined as any,
+    timelineThrow: false, timelineMalformedOnce: null as null | "null-entry" | "partial-entry", timelineAlwaysNull: false,
+    refreshCalls: 0, timelineCalls: 0,
+  };
   h.host.api.agents.ref = (agentId: string) => {
     const real = originalRef(agentId);
     if (agentId !== MAIN) return real;
@@ -125,6 +131,11 @@ function installOneShotReadFault(h: Harness) {
         fault.refreshCalls += 1;
         if (fault.refreshThrow) { fault.refreshThrow = false; throw new Error("authoritative refresh temporarily unavailable"); }
         if (fault.refreshNull) { fault.refreshNull = false; return null; }
+        if (fault.refreshResultOnce !== undefined) {
+          const result = fault.refreshResultOnce;
+          fault.refreshResultOnce = undefined;
+          return structuredClone(result);
+        }
         return real.refresh();
       },
       timeline: {
@@ -132,6 +143,12 @@ function installOneShotReadFault(h: Harness) {
         refetch: async (options: any) => {
           fault.timelineCalls += 1;
           if (fault.timelineThrow) { fault.timelineThrow = false; throw new Error("timeline temporarily unavailable"); }
+          if (fault.timelineMalformedOnce !== null) {
+            const kind = fault.timelineMalformedOnce;
+            fault.timelineMalformedOnce = null;
+            return { entries: kind === "null-entry" ? [null] : [{ turnId: "t-partial-entry" }] };
+          }
+          if (fault.timelineAlwaysNull) return { entries: [null] };
           return real.timeline.refetch(options);
         },
       },
@@ -218,5 +235,101 @@ test("R134-r2-Y2 权威 timeline 抛错 → 必须 fail-closed 回落完整主�
     assert.equal(goal?.lastTurn?.outcome, "completed");
   } finally {
     await h.cleanup();
+  }
+});
+
+test("R134-r3-D4-01 快路径 timeline entries:[null] → 严格校验元素 fail-closed，绝不抛 TypeError 中断 hook；回落完整主路径仍处理并发新建目标", async () => {
+  const h = await setup();
+  try {
+    const fault = installOneShotReadFault(h);
+    await beginTurn(h, "t-d4-null-entry", "普通聊天进行中并发新建目标，快路径读到 null 条目");
+    const stalePayload = h.describe(MAIN);
+    h.host.metadata(MAIN)[GOAL_METADATA_KEY] = structuredClone(concurrentGoal());
+    fault.timelineMalformedOnce = "null-entry";
+    await finishTurnWithOutcome(h, "t-d4-null-entry", { kind: "completed" }, "进度正常完成。", stalePayload);
+    assert.equal(fault.timelineMalformedOnce, null, "一次性残缺 entries 已被快路径读到");
+    assert.ok(fault.timelineCalls >= 2, "快路径拒绝 [null] 后完整主路径必须再次权威读取 timeline");
+    const goal = h.host.goal(MAIN);
+    assert.equal(goal?.lastTurn?.turnId, "t-d4-null-entry", "不得抛 TypeError 中断 hook；完整主路径必须处理并发新建目标");
+    assert.equal(goal?.lastTurn?.outcome, "completed");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("R134-r3-D4-02 快路径 entries 为残缺对象 [{turnId}]（无有效 item）→ 必须 fail-closed 回落完整主路径，真实 R125 纯聊天提醒不得漏发", async () => {
+  const h = await setup();
+  try {
+    const fault = installOneShotReadFault(h);
+    await beginTurn(h, "t-partial-entry", "请继续推进设备管理这件事，完成后把显示名称和默认视图告诉我。");
+    const stalePayload = h.describe(MAIN);
+    fault.timelineMalformedOnce = "partial-entry";
+    await finishTurnWithOutcome(h, "t-partial-entry", { kind: "completed" }, ASK_TEXT, stalePayload);
+    assert.equal(fault.timelineMalformedOnce, null);
+    assert.ok(fault.timelineCalls >= 2, "快路径拒绝无 item 的残缺条目后完整主路径重新读取真实时间线");
+    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX));
+    assert.equal(sends.length, 1, "残缺条目不得被当作完整事实导致真实 R125 漏提醒；回落完整主路径后必须命中并以 askGuardWake 提醒一次");
+    assert.ok(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], "提醒命中后写入去重状态");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("R134-r3-D4-03 快路径与回落主路径持续读到 entries:[null] → 全程零 TypeError/零发送/零去重状态，其他钩子正常完成本回合", async () => {
+  const h = await setup();
+  try {
+    const fault = installOneShotReadFault(h);
+    await beginTurn(h, "t-d4-always-null", "普通聊天持续读到畸形空条目，不应抛异常。");
+    const stalePayload = h.describe(MAIN);
+    fault.timelineAlwaysNull = true;
+    await finishTurnWithOutcome(h, "t-d4-always-null", { kind: "completed" }, ASK_TEXT, stalePayload);
+    assert.ok(fault.timelineCalls >= 2, "快路径拒绝后完整主路径也读取到持续畸形的 [null]");
+    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX));
+    assert.equal(sends.length, 0, "持续畸形时间线宁可不发提醒，不抛异常");
+    assert.equal(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], undefined, "畸形读取不得写入去重状态");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("R134-r3-D5-01 快路径 refresh 返回缺 id/status 的畸形 agent 快照 → 必须 fail-closed 回落完整主路径，不误判 ordinary 吞掉并发新建目标", async () => {
+  const h = await setup();
+  try {
+    const fault = installOneShotReadFault(h);
+    await beginTurn(h, "t-d5-missing", "普通聊天进行中并发新建目标，首次 refresh 缺 id/status");
+    const stalePayload = h.describe(MAIN);
+    h.host.metadata(MAIN)[GOAL_METADATA_KEY] = structuredClone(concurrentGoal());
+    fault.refreshResultOnce = { agent: { metadata: {}, labels: {} } };
+    await finishTurnWithOutcome(h, "t-d5-missing", { kind: "completed" }, "进度正常完成。", stalePayload);
+    assert.ok(fault.refreshCalls >= 2, "快路径发现 refresh 快照缺 id/status 后完整主路径必须再次权威 refresh");
+    const goal = h.host.goal(MAIN);
+    assert.equal(goal?.lastTurn?.turnId, "t-d5-missing", "畸形 refresh 快照不得被判 ordinary 吞掉并发新建目标");
+    assert.equal(goal?.lastTurn?.outcome, "completed");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("R134-r3-D5-02 快路径 refresh 快照 status=running（非 completed 预期终态）或 id 不匹配均 fail-closed 回落完整主路径处理并发目标", async () => {
+  const cases = [
+    { label: "status-running", turnId: "t-d5-running", snapshot: { id: MAIN, status: "running", metadata: {}, labels: {} } },
+    { label: "id-mismatch", turnId: "t-d5-id", snapshot: { id: "other-agent", status: "idle", metadata: {}, labels: {} } },
+  ];
+  for (const entry of cases) {
+    const h = await setup();
+    try {
+      const fault = installOneShotReadFault(h);
+      await beginTurn(h, entry.turnId, `普通聊天进行中并发新建目标，首次 refresh ${entry.label}`);
+      const stalePayload = h.describe(MAIN);
+      h.host.metadata(MAIN)[GOAL_METADATA_KEY] = structuredClone(concurrentGoal());
+      fault.refreshResultOnce = { agent: entry.snapshot };
+      await finishTurnWithOutcome(h, entry.turnId, { kind: "completed" }, "进度正常完成。", stalePayload);
+      assert.ok(fault.refreshCalls >= 2, `${entry.label}: 快路径拒绝非预期终态/错 id 快照后完整主路径必须再次权威 refresh`);
+      const goal = h.host.goal(MAIN);
+      assert.equal(goal?.lastTurn?.turnId, entry.turnId, `${entry.label}: 必须回落完整主路径处理并发新建目标`);
+      assert.equal(goal?.lastTurn?.outcome, "completed");
+    } finally {
+      await h.cleanup();
+    }
   }
 });
