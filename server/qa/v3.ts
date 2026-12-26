@@ -207,6 +207,15 @@ export function createQaV3Handlers(options: QaV3Options) {
     try { log(error === undefined ? message : `${message}：${sanitizeText(error)}`); } catch { /* ignore */ }
   };
 
+  /** 解析当前活跃回合：优先快照 activeTurn，其次 turn.before 记忆；无效/缺失为 null。 */
+  const resolveLiveTurnId = (snap: { agent: LiveAgent } | null, agentId: string): string | null => {
+    const activeTurnId = snap?.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+    if (typeof activeTurnId === "string" && qaTurnIdSchema.safeParse(activeTurnId).success) return activeTurnId;
+    const memory = turnBeforeMemory.get(agentId);
+    if (typeof memory === "string" && qaTurnIdSchema.safeParse(memory).success) return memory;
+    return null;
+  };
+
   const refreshAgent = async (agentId: string): Promise<{ agent: LiveAgent; metadata: Record<string, unknown> } | null> => {
     const paseo = paseoRef;
     if (!paseo) return null;
@@ -531,6 +540,10 @@ export function createQaV3Handlers(options: QaV3Options) {
         return { ok: false, error: sanitizeText(parsed.error.issues.map(i => `${i.path.join(".") || "input"}: ${i.message}`).join("；")) };
       }
       const data = parsed.data;
+      // R162-r3：在 8 枚上限校验之前先跨回合收割严格更早的无正文暂存旧回合（与 onTurnBefore 统一复用同一 helper）；
+      // 收割在事务外经 jobs 串行执行，避免在 tx.run 内重入事务队列。
+      const preSnap = await refreshAgent(agentId);
+      await reapSupersededBodylessTurns(agentId, resolveLiveTurnId(preSnap, agentId), preSnap);
       const result = await tx.run(agentId, async t => {
         const snap = await refreshAgent(agentId);
         if (!snap || snap.agent.id !== agentId) throw new QaCodeError("NOT_FOUND", `会话 ${agentId} 不存在或快照无效`);
@@ -813,7 +826,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     agentId: string,
     turnId: string,
     outcomeKind: "completed" | "failed" | "canceled",
-    opts: { recovery?: boolean; entriesOverride?: unknown[] } = {},
+    opts: { recovery?: boolean; entriesOverride?: unknown[]; finalAttempt?: boolean } = {},
   ): Promise<CommitOutcome> => {
     if (disposed) return { status: "not_ready" };
     const snapshot = await refreshAgent(agentId);
@@ -888,8 +901,6 @@ export function createQaV3Handlers(options: QaV3Options) {
     const preMarkPairing = resolveMarkPairing(marksForTurn);
     const completedMarkHints = outcomeKind === "completed" ? preMarkPairing.hints : [];
     const hasStagedToClean = pairingPool.length > 0 || marksForTurn.some(m => m.turnId === turnId || m.turnId === null);
-    const pendingCardDrafts = pairingPool.length > 0;
-    const terminalFailedQaMark = turn.terminalFailedQaMark;
 
     if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
       if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
@@ -897,14 +908,18 @@ export function createQaV3Handlers(options: QaV3Options) {
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "discarded", turnId };
     }
-    // R162-r2 M2：completed 无助手正文且无新卡晋升时，只有「存在待配对卡片草稿且无 mark 明确失败终态」才可能是延迟落盘；
-    // 若 timeline 已有 failed/canceled/error 等非成功终态 mark，或已 completed 无正文且无待配对卡片，则立即清理本回合
-    // staged marks/drafts 并 markIgnored，绝不滞留占满 8 枚容量。
+    // R162-r3 REG-1A/1B/2/3：completed 无助手正文且无新卡晋升 = bodylessCompleted。
+    // 非终次尝试（正常首读与中途退避）绝不删除 staged.marks/drafts、绝不写 archive.markIgnored，统一返回 not_ready
+    // 进入既有有界退避，等待 timeline 延迟落盘；即使首读仅 user、仅 running mark、failed mark #1 或卡片草稿仍在配对，
+    // 都不得在证据未齐时提前连坐清理或吞单。
     const bodylessCompleted = outcomeKind === "completed" && !assistantTextPresent && promotedDrafts.length === 0;
-    if (bodylessCompleted && hasStagedToClean && (terminalFailedQaMark || !pendingCardDrafts)) {
-      const markIds = marksForTurn.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId);
-      const draftIds = pairingPool.map(d => d.cardId);
-      await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
+    if (bodylessCompleted && opts.finalAttempt !== true) {
+      return { status: "not_ready", turnId };
+    }
+    if (bodylessCompleted && opts.finalAttempt === true) {
+      // R162-r3 终次回收：本次调用已重读 timeline 确认仍无正文/无新卡晋升；仅清理本 turnId 的孤儿 staged marks 与
+      // 孤儿 turnId drafts，绝不动其他回合或已晋升卡片；写永久 ignored 并清 pending journal，保证 M2 零容量泄漏。
+      if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, []);
       try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "ignored", turnId };
@@ -913,23 +928,18 @@ export function createQaV3Handlers(options: QaV3Options) {
     // 其余主聊（传达信息/追加需求/指令/确认回执/普通反馈/纯内部噪音）一律 ignored：零 QA metadata 写/零归档/零未读。
     const admitted = promotedDrafts.length > 0 || focusFollowup || completedMarkHints.length > 0;
     if (!admitted) {
-      // R162：仅剩待配对卡片草稿的 completed 无正文回合可能是延迟落盘，保持 staged 等待回退重试。
-      if (bodylessCompleted && hasStagedToClean) return { status: "not_ready", turnId };
       if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
       try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "ignored", turnId };
     }
     if (!assistantTextPresent && promotedDrafts.length === 0) {
-      if (completedMarkHints.length > 0) {
-        // R162：mark_qa_topic 已完成但本回合没有真实 AI 正文 → 立即清理标记并标 ignored，不亮假条目、不退避重试。
-        await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
-        try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-        await clearPendingTurnJournal(agentId, turnId);
-        return { status: "discarded", turnId };
-      }
-      // 专注页追问/发卡但仅 user 行尚无正文：保持 staged 待重试。
-      return { status: "not_ready", turnId };
+      // completed 无正文已在 bodylessCompleted 分支分流（非终次 not_ready / 终次回收）；
+      // 此处仅保留防御性收口：无真实正文的配对标记绝不铸成假条目。
+      await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
+      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+      await clearPendingTurnJournal(agentId, turnId);
+      return { status: "discarded", turnId };
     }
 
     // rounds 原文用于归档（仅真实 user/assistant；内部噪音 user 已被过滤）；权威提交时间在事务内取得。
@@ -1140,33 +1150,87 @@ export function createQaV3Handlers(options: QaV3Options) {
     retryStates.delete(key);
   };
 
+  /**
+   * R162-r3 REG-3：turn.after(turnId=null) 非完成终态（failed/canceled/cancelled/aborted）专用清理事务。
+   * 仅移除 staged.marks 中 turnId===null 的条目与 staged.drafts 中 turnId===null 的未配对草稿并清除 null 重试定时器；
+   * 绝不创建/更新 QA 主题、绝不写 committed/ignored 归档、绝不递增 unreadCount 或 alertRevision。
+   */
+  const clearNullStagedForTerminal = async (agentId: string): Promise<void> => {
+    clearRetry(`${agentId}\u0000null`);
+    if (disposed) return;
+    try {
+      await tx.run(agentId, async t => {
+        const snap = await refreshAgent(agentId);
+        if (!snap) return;
+        const { staged } = readDocs(snap.metadata, agentId);
+        if (!staged) return;
+        const drafts = staged.drafts.filter(d => d.turnId !== null);
+        const marks = staged.marks.filter(m => m.turnId !== null);
+        if (drafts.length === staged.drafts.length && marks.length === staged.marks.length) return;
+        const next: QaStagedDoc = { ...staged, updatedAt: Math.max(now(), staged.updatedAt), drafts, marks };
+        qaStagedDocSchema.parse(next);
+        await t.write({ [QA_STAGED_METADATA_KEY]: next });
+      });
+    } catch (error) { warn("清理 null 终态暂存条目失败（非致命）", error); }
+  };
+
   const scheduleRetry = (agentId: string, turnId: string | null, outcomeKind: string, recovery: boolean): void => {
     if (disposed) return;
     const key = `${agentId}\u0000${turnId ?? "null"}`;
     if (retryTimers.has(key)) return;
     const state = retryStates.get(key) ?? { attempt: 0, startedAt: Date.now(), outcome: outcomeKind };
-    if (Date.now() - state.startedAt > maxRetryWindowMs) { retryStates.delete(key); return; }
-    const delay = state.attempt < retryDelays.length ? retryDelays[state.attempt]! : 15000;
+    // R162-r3：有界退避达到 maxRetryWindowMs 或 retryDelays 窗口耗尽时，不再静默丢弃状态任由 staged 滞留；
+    // 触发一次 finalAttempt 终次回收（重读 timeline：已补齐正文/卡片则正常提交；确认仍无正文则清理孤儿并 markIgnored）。
+    const elapsed = Date.now() - state.startedAt;
+    if (elapsed >= maxRetryWindowMs || state.attempt >= retryDelays.length) {
+      retryStates.delete(key);
+      if (turnId === null) {
+        void recoverNullDrafts(agentId).catch(() => {});
+      } else {
+        void runTurnJob(agentId, turnId, outcomeKind, recovery, { finalAttempt: true }).catch(() => {});
+      }
+      return;
+    }
+    const delay = retryDelays[state.attempt]!;
+    // 下一次退避会越过 maxRetryWindowMs 时，把定时器截断到窗口截止点并直接以终次回收收口，保证有界。
+    const remainingWindow = Math.max(0, maxRetryWindowMs - elapsed);
+    const windowDeadline = delay > remainingWindow;
+    const waitMs = windowDeadline ? remainingWindow : delay;
     state.attempt += 1;
     retryStates.set(key, state);
     const handle = setTimer(() => {
       retryTimers.delete(key);
       if (disposed) return;
       if (turnId === null) { void recoverNullDrafts(agentId).catch(() => {}); return; }
+      if (windowDeadline) {
+        void runTurnJob(agentId, turnId, outcomeKind, recovery, { finalAttempt: true }).catch(() => {});
+        return;
+      }
       void runTurnJob(agentId, turnId, outcomeKind, recovery).catch(() => {});
-    }, delay);
+    }, waitMs);
     retryTimers.set(key, handle);
   };
 
-  const runTurnJob = async (agentId: string, turnId: string, outcomeKind: string, recovery: boolean): Promise<void> => {
+  const runTurnJob = async (
+    agentId: string,
+    turnId: string,
+    outcomeKind: string,
+    recovery: boolean,
+    opts: { finalAttempt?: boolean } = {},
+  ): Promise<void> => {
     if (disposed) return;
     const key = `${agentId}\u0000${turnId}`;
     const existing = jobs.get(key);
-    if (existing) { await existing; return; }
+    if (existing) {
+      // 与同 turnId 在跑 job 串行：普通调用沿用合并等待；终次回收必须等前一轮落定后再执行自己的确定性回收。
+      await existing;
+      if (opts.finalAttempt !== true || disposed) return;
+    }
+    const finalAttempt = opts.finalAttempt === true;
     const job = (async () => {
       try {
         const outcome = outcomeKindOf(outcomeKind);
-        const result = await attemptFinalize(agentId, turnId, outcome, { recovery });
+        const result = await attemptFinalize(agentId, turnId, outcome, { recovery, ...(finalAttempt ? { finalAttempt: true } : {}) });
         if (result.status === "done" || result.status === "discarded" || result.status === "ignored" || result.status === "corrupt") {
           clearRetry(key);
         } else if (result.status === "capacity") {
@@ -1174,6 +1238,10 @@ export function createQaV3Handlers(options: QaV3Options) {
           clearRetry(key);
           warn("问答主题达到容量上限，暂存草稿保留未提交");
           // 保留 staged 但清掉 retry 定时器，由恢复扫描/后续手动处理
+        } else if (finalAttempt) {
+          // 终次回收仍未确认（如时间线/快照暂不可读）：停止无限退避但保留现场，交由恢复扫描与 TTL 最终收口。
+          clearRetry(key);
+          warn("问答回合终次回收未确认（保留现场待恢复扫描）");
         } else {
           // not_ready / unknown
           const prior = retryStates.get(key);
@@ -1192,6 +1260,11 @@ export function createQaV3Handlers(options: QaV3Options) {
           warn("问答主题达到容量上限，暂存草稿保留未提交");
           return;
         }
+        if (finalAttempt) {
+          clearRetry(key);
+          warn("问答回合终次回收失败（保留现场待恢复扫描）", error);
+          return;
+        }
         warn("问答回合完稿提交失败（将退避重试）", error);
         scheduleRetry(agentId, turnId, outcomeKind, recovery);
       }
@@ -1207,6 +1280,44 @@ export function createQaV3Handlers(options: QaV3Options) {
     try { docs = readDocs(snap.metadata, agentId); } catch { return false; }
     return (docs.staged?.drafts ?? []).some(d => d.turnId === turnId || d.turnId === null)
       || (docs.staged?.marks ?? []).some(m => m.turnId === turnId || m.turnId === null);
+  };
+
+  /**
+   * R162-r3 跨回合主动收割：扫描 staged.marks 中属于严格更早非空回合的旧暂存项
+   * （oldTurnId !== null && oldTurnId !== currentTurnId && oldTurnId !== activeTurnId），
+   * 逐个经既有 jobs 串行通道以 finalAttempt:true 收口：旧回合正文已落盘则正常补提交不丢单；仍无正文/失败则立即清零并 markIgnored。
+   * 当前回合自身、activeTurn 运行中回合与 null 回合绝不误伤；与同 turnId 在跑 job 串行不冲突。
+   */
+  const reapSupersededBodylessTurns = async (
+    agentId: string,
+    currentTurnId: string | null,
+    prefetched?: { agent: LiveAgent; metadata: Record<string, unknown> } | null,
+  ): Promise<void> => {
+    if (disposed) return;
+    const snap = prefetched !== undefined ? prefetched : await refreshAgent(agentId);
+    if (!snap) return;
+    let docs: Docs;
+    try { docs = readDocs(snap.metadata, agentId); } catch { return; }
+    const stagedMarks = docs.staged?.marks ?? [];
+    if (stagedMarks.length === 0) return;
+    const activeRaw = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
+    const activeTurnId = typeof activeRaw === "string" && activeRaw.length > 0 ? activeRaw : null;
+    const oldTurnIds: string[] = [];
+    for (const mark of stagedMarks) {
+      const oldTurnId = mark.turnId;
+      if (oldTurnId === null) continue;
+      if (oldTurnId === currentTurnId) continue;
+      if (oldTurnId === activeTurnId) continue;
+      if (!oldTurnIds.includes(oldTurnId)) oldTurnIds.push(oldTurnId);
+    }
+    for (const oldTurnId of oldTurnIds) {
+      if (disposed) return;
+      try {
+        await runTurnJob(agentId, oldTurnId, "completed", true, { finalAttempt: true });
+      } catch (error) {
+        warn("问答旧回合主动收割失败（非致命）", error);
+      }
+    }
   };
 
   /* ------------------------------- recovery ------------------------------- */
@@ -1307,6 +1418,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       try { accounted = await archive.isTurnAccounted(agentId, turnId); } catch { /* ignore */ }
       if (hotCommitted || accounted.committed || accounted.ignored) {
         await discardDraftsForTurn(agentId, turnId, [], false);
+        await clearPendingTurnJournal(agentId, turnId);
         continue;
       }
       // activeTurn 已消失/变新回合/进程重启后 idle：回读 timeline 核对成功 completed 行
@@ -1316,6 +1428,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         if (expired) {
           await discardDraftsForTurn(agentId, turnId, [], false);
           try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
+          await clearPendingTurnJournal(agentId, turnId);
           warn("已清理无法归属/时间线缺失的过期暂存草稿");
         }
         continue;
@@ -1328,11 +1441,16 @@ export function createQaV3Handlers(options: QaV3Options) {
         // 调用行 failed/canceled/running 或无任何成功行 → 丢弃占号不亮卡（不盲目晋升）
         await discardDraftsForTurn(agentId, turnId, [], false);
         try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
+        await clearPendingTurnJournal(agentId, turnId);
         continue;
       }
-      const outcome = await attemptFinalize(agentId, turnId, "completed", { recovery: true, entriesOverride: read.entries });
+      // R162-r3：已超时/已结算的无正文 pending turn 以 finalAttempt:true 终次回收（本次重读的 entries 为准：
+      // 正文/卡片已补齐则正常提交；确认仍无正文则清理本 turnId 孤儿 staged marks/drafts、markIgnored 并清 pending journal）。
+      const outcome = await attemptFinalize(agentId, turnId, "completed", { recovery: true, entriesOverride: read.entries, finalAttempt: expired });
       if ((outcome.status === "not_ready" || outcome.status === "unknown") && expired) {
         await discardDraftsForTurn(agentId, turnId, [], false);
+        try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
+        await clearPendingTurnJournal(agentId, turnId);
         warn("已清理超时未完成的暂存草稿");
       }
     }
@@ -1405,16 +1523,37 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (activeTurn === turnId) continue;
       const existing = jobs.get(`${agentId}\u0000${turnId}`);
       if (existing) continue;
-      // 普通回合（可能无卡）：按 timeline 现有正文提交；失败/未知留待重试
-      const result = await attemptFinalize(agentId, turnId, "completed", { recovery: true });
+      // R162-r3：pending turn 已超时（真实时钟或注入时钟越过 maxRetryWindowMs）→ 直接经 finalAttempt:true 终次回收：
+      // 正文/卡片已补齐则正常提交；确认仍无正文则清理孤儿 staged marks/drafts、markIgnored 并清 pending journal。
+      const journalAge = Math.max(Date.now() - journal.updatedAt, now() - journal.updatedAt);
+      const timedOut = Number.isFinite(journalAge) && journalAge > maxRetryWindowMs;
+      // 普通回合（可能无卡）：按 timeline 现有正文提交；失败/未知留待有界重试
+      let result = await attemptFinalize(agentId, turnId, "completed", { recovery: true, ...(timedOut ? { finalAttempt: true } : {}) });
       if (result.status === "not_ready" || result.status === "unknown") {
-        // 超时仍无正文 → 清 pending 不产生空胶囊
+        // 超时仍无正文 → 终次回收清孤儿暂存并清 pending，不产生空胶囊、不留容量泄漏
         try {
           const j = await archive.loadJournal(agentId);
-          if (j && Date.now() - j.updatedAt > maxRetryWindowMs) {
-            j.pendingTurns = j.pendingTurns.filter(id => id !== turnId);
-            if (j.activeTurnId === turnId) j.activeTurnId = null;
-            await archive.saveJournal(agentId, j);
+          if (j && j.pendingTurns.includes(turnId)) {
+            const ageNow = Math.max(Date.now() - j.updatedAt, now() - j.updatedAt);
+            if (timedOut || (Number.isFinite(ageNow) && ageNow > maxRetryWindowMs)) {
+              if (!timedOut) {
+                result = await attemptFinalize(agentId, turnId, "completed", { recovery: true, finalAttempt: true });
+              }
+              if (result.status === "not_ready" || result.status === "unknown") {
+                // 终次重读仍不可用（快照/时间线暂时不可读）：超时后确定性清理本回合孤儿暂存并落定，防 8 枚容量泄漏。
+                await discardDraftsForTurn(agentId, turnId, [], false);
+                try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+                await clearPendingTurnJournal(agentId, turnId);
+                warn("已终次回收超时且时间线不可读的 pending 回合孤儿暂存");
+              }
+              const latest = await archive.loadJournal(agentId);
+              if (latest && latest.pendingTurns.includes(turnId)) {
+                latest.pendingTurns = latest.pendingTurns.filter(id => id !== turnId);
+                if (latest.activeTurnId === turnId) latest.activeTurnId = null;
+                latest.updatedAt = now();
+                await archive.saveJournal(agentId, latest);
+              }
+            }
           }
         } catch { /* ignore */ }
       }
@@ -1439,6 +1578,19 @@ export function createQaV3Handlers(options: QaV3Options) {
       retryTimers.delete(key);
       retryStates.delete(key);
     }
+    // R162-r3：新回合开始即主动收割严格更早的无正文暂存旧回合：旧回合正文已落盘则正常补提交不丢单，
+    // 仍无正文/失败则立即清零并 markIgnored，杜绝连续无正文失败回合占满 8 枚导致下一回合 CAPACITY。
+    // 普通纯聊天回合零暂存标记时直接跳过，不增加额外只读 RPC（守住 R134 快路径只读预算）。
+    const hookMetaRaw = (event.agent as { metadata?: unknown }).metadata;
+    let mayHaveSupersededMarks = true;
+    if (hookMetaRaw && typeof hookMetaRaw === "object" && !Array.isArray(hookMetaRaw)) {
+      const stagedRaw = (hookMetaRaw as Record<string, unknown>)[QA_STAGED_METADATA_KEY];
+      if (stagedRaw === undefined || stagedRaw === null) mayHaveSupersededMarks = false;
+      else if (typeof stagedRaw === "object" && !Array.isArray(stagedRaw) && Array.isArray((stagedRaw as { marks?: unknown }).marks)) {
+        mayHaveSupersededMarks = ((stagedRaw as { marks: unknown[] }).marks.length > 0);
+      }
+    }
+    if (mayHaveSupersededMarks) await reapSupersededBodylessTurns(agentId, turnId);
     await saveJournal(agentId, turnId, { addPendingTurn: turnId });
   };
 
@@ -1450,11 +1602,18 @@ export function createQaV3Handlers(options: QaV3Options) {
     const outcomeKind = outcomeKindOf(event.outcome);
     const turnId = typeof event.turnId === "string" && qaTurnIdSchema.safeParse(event.turnId).success ? event.turnId : null;
     if (turnId === null) {
+      if (outcomeKind !== "completed") {
+        // R162-r3 REG-3 / E1-NULL-NON-COMPLETED：failed/canceled/cancelled/aborted 的 null 终态严禁调用 recoverNullDrafts，
+        // 只做 null 暂存清理事务：零 QA 主题、零 committed 归档、零 unread/alertRevision 递增。
+        await clearNullStagedForTerminal(agentId);
+        return;
+      }
       const snap = await refreshAgent(agentId);
       if (!snap) return;
       let docs: Docs;
       try { docs = readDocs(snap.metadata, agentId); } catch { return; }
       // R162-r2 S1：turnId=null 时与 null drafts 对齐检查 null marks，只有 null marks 也必须进入 recoverNullDrafts。
+      // R162-r3：仅 completed 且确实存在 null drafts/marks 才进入恢复；recoverNullDrafts 只配对 completed 工具行，孤儿 null 不会假提交。
       const hasNull = (docs.staged?.drafts ?? []).some(d => d.turnId === null)
         || (docs.staged?.marks ?? []).some(m => m.turnId === null);
       if (!hasNull) return;

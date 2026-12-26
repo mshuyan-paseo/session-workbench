@@ -55,14 +55,19 @@ test("R145-r2 D1 原子提交真相先于归档：setMetadata 失败不落 archi
     await simpleTurn(h, "t-new", "新回合的问题", "新回合的回答");
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa);
-    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-new"]);
+    // R162-r3：写失败回合的 staged mark 在新回合暂存前被跨回合主动收割；旧回合正文已落盘 → 正常补提交不丢单，
+    // 随后的新回合确定性归并同一主题（不再把旧回合孤儿标记永久滞留 staged）。
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-old", "t-new"], "写失败旧回合补提交后与新回合同归 qa-1，不丢单");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 2);
+    assert.equal(qa.topics["qa-1"]!.title, "失败回合的旧问题", "标题沿用首次成功提交（补提交的旧回合）");
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
     assert.equal(got.ok, true);
-    assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-new"], "新主题首次提交后旧残留不展示");
-    assert.equal(JSON.stringify(got).includes("t-old"), false);
-    assert.equal(JSON.stringify(got).includes("t-ghost"), false);
+    assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-old", "t-new"], "补提交旧回合 + 新回合按序完整可读");
+    assert.equal(JSON.stringify(got).includes("t-ghost"), false, "越界旧归档残片绝不展示");
+    assert.equal(JSON.stringify(got).includes("越界旧回合"), false, "旧残片正文绝不泄漏");
     const stored = await archive.loadTopic("a1", "qa-1");
-    assert.deepEqual(stored?.rounds.map(r => r.turnId), ["t-new"], "新主题首次提交重置旧失败/历史残留");
+    assert.deepEqual(stored?.rounds.map(r => r.turnId), ["t-old", "t-new"], "首次成功提交（旧回合补提交）已重置无 committed 标记的历史残留");
+    assert.equal(stored?.rounds.every(r => r.committed === true && r.topicCreatedAt === qa.topics["qa-1"]!.createdAt), true, "补提交与新回合均写穿显式 committed/topicCreatedAt");
   } finally { await h.dispose(); }
 });
 

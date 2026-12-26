@@ -284,6 +284,7 @@ export interface QaHarnessOptions {
   stagingTtlMs?: number;
   continuationWindowMs?: number;
   recoverySweepMs?: number;
+  maxRetryWindowMs?: number;
   log?: (line: string) => void;
   /** 兼容旧 choices 包装使用；默认走 R145 staged 流程。 */
   legacyImmediate?: boolean;
@@ -309,6 +310,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     ...(options.stagingTtlMs !== undefined ? { stagingTtlMs: options.stagingTtlMs } : {}),
     ...(options.continuationWindowMs !== undefined ? { continuationWindowMs: options.continuationWindowMs } : {}),
     ...(options.recoverySweepMs !== undefined ? { recoverySweepMs: options.recoverySweepMs } : {}),
+    ...(options.maxRetryWindowMs !== undefined ? { maxRetryWindowMs: options.maxRetryWindowMs } : {}),
     log: options.log ?? (() => {}),
     onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
     submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),

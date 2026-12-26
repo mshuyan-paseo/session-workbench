@@ -152,25 +152,30 @@ test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重
     await archive.appendRound("a1", "qa-1", { turnId: "t-old-residue", producedAt: now - 5000, user: [{ text: "旧失败残留" }], assistant: [{ text: "不得再出现" }], hasRealUser: true }, now - 5000);
     await simpleTurn(h, "t-1", "第一轮真实问题", "第一轮真实回答");
     let archived = await archive.loadTopic("a1", "qa-1");
-    assert.deepEqual(archived?.rounds.map(r => r.turnId), ["t-1"], "新主题首次成功提交仅保留本轮，旧残留被重置");
-    // 3) 连续追问 11 轮：metadata 热尾只留 8，但归档/get_topic 全量保留 11 轮
+    // R162-r3：t-fail 的 staged mark 在新回合暂存前被跨回合主动收割；正文已落盘 → 正常补提交不丢单，
+    // 这次补提交即 qa-1 的首次成功提交，无 committed 标记的 t-old-residue 残片按白名单重置；t-1 随后归并同一主题。
+    assert.deepEqual(archived?.rounds.map(r => r.turnId), ["t-fail", "t-1"], "写失败回合补提交不丢单且旧无标记残留被重置");
+    archived = await archive.loadTopic("a1", "qa-1");
+    // 3) 连续追问 11 轮（外加被补提交的写失败旧回合）：metadata 热尾只留 8，但归档/get_topic 全量保留 12 轮
     for (let i = 2; i <= 11; i += 1) {
       now += 1000;
       await simpleTurn(h, `t-${i}`, `连续追问 ${i}`, `连续回答 ${i}`);
     }
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     const t = qa.topics["qa-1"]!;
-    assert.equal(t.turnCount, 11);
-    assert.deepEqual(t.turnIds, ["t-4", "t-5", "t-6", "t-7", "t-8", "t-9", "t-10", "t-11"], "metadata 仅热尾 8 指针");
+    assert.equal(t.turnCount, 12, "写失败旧回合补提交 1 轮 + 后续连续 11 轮");
+    assert.deepEqual(t.turnIds, ["t-4", "t-5", "t-6", "t-7", "t-8", "t-9", "t-10", "t-11"], "metadata 仅热尾 8 指针（含补提交的 t-fail 后仍取最近 8 轮）");
     archived = await archive.loadTopic("a1", "qa-1");
-    assert.equal(archived?.rounds.length, 11, "QaArchive 必须保留全部 11 个已成功提交轮次，不得按热尾裁剪");
-    assert.deepEqual(archived?.rounds.map(r => r.turnId), Array.from({ length: 11 }, (_, i) => `t-${i + 1}`));
+    assert.equal(archived?.rounds.length, 12, "QaArchive 必须保留补提交旧回合与全部 11 个后续已成功提交轮次，不得按热尾裁剪");
+    assert.deepEqual(archived?.rounds.map(r => r.turnId), ["t-fail", ...Array.from({ length: 11 }, (_, i) => `t-${i + 1}`)]);
+    assert.equal(archived?.rounds.every(r => r.committed === true && r.topicCreatedAt === t.createdAt), true, "全部轮次显式 committed 且绑定当前主题代际");
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
     assert.equal(got.ok, true);
-    assert.equal(got.rounds.length, 11, "get_topic 全量 11 轮可读（含第9轮后最早历史）");
-    assert.deepEqual(got.rounds.map((r: any) => r.turnId), Array.from({ length: 11 }, (_, i) => `t-${i + 1}`));
-    assert.equal(got.rounds[0].blocks.find((b: any) => b.role === "user" && b.kind === "text")?.text, "第一轮真实问题", "最早第1轮原文完整可读");
-    assert.equal(got.rounds[10].blocks.find((b: any) => b.role === "assistant" && b.kind === "text")?.text, "连续回答 11");
+    assert.equal(got.rounds.length, 12, "get_topic 全量 12 轮可读（补提交旧回合 + 后续 11 轮）");
+    assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-fail", ...Array.from({ length: 11 }, (_, i) => `t-${i + 1}`)]);
+    assert.equal(got.rounds[0].blocks.find((b: any) => b.role === "assistant" && b.kind === "text")?.text, "失败回合回答", "被补提交的写失败旧回合原文完整可读");
+    assert.equal(got.rounds[1].blocks.find((b: any) => b.role === "user" && b.kind === "text")?.text, "第一轮真实问题", "后续第1轮原文完整可读");
+    assert.equal(got.rounds[11].blocks.find((b: any) => b.role === "assistant" && b.kind === "text")?.text, "连续回答 11");
     assert.equal(JSON.stringify(got).includes("t-old-residue"), false);
     assert.equal(got.contextComplete, true);
   } finally { await h.dispose(); }
