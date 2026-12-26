@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { sanitizeError } from '../shared/sanitize.ts';
 import { scanReadability, hexToRgb, lightTheme, darkTheme } from './host-theme.mjs';
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, sleep } from './qa/helpers.ts';
 
 /**
  * R145 真实无头 Edge/Chromium E2E（真实生产 client/qa/* + ChoiceCardSurface 焦点模式 + 官方 SDK 贡献）：
@@ -34,6 +35,134 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const url = `http://127.0.0.1:${server.address().port}`;
 const evidenceDir = process.env.R145_EVIDENCE_DIR?.trim() || join(tmpdir(), 'session-workbench-r145-evidence');
 await mkdir(evidenceDir, { recursive: true });
+// R166/R167 截图与日志落盘目录（仓外 artifacts，绝不写入仓库）；未指定时沿用 R145 evidence 目录。
+const r166EvidenceDir = process.env.R166_R167_EVIDENCE_DIR?.trim() || evidenceDir;
+await mkdir(r166EvidenceDir, { recursive: true });
+
+/**
+ * R166/R167（含 R162 精准收录）真实 Edge 回归数据源：用真实生产 server/qa/v3 引擎 + 真实 choices 暂存/提交状态机，
+ * 以固定时钟在 3 分钟内于主聊天区先后讨论「CPU 内存」与「会话状态」，两个主聊提问均显式 mark_qa_topic（空提示，标题各自取首条真实用户文本），
+ * 同时在同一 CPU 话题内完成卡片提交回执（R162 条件 3 显式标记后入栏）+ 专注页追问两轮真实回合，
+ * 再把真实落盘的 metadata / get_topic rounds 快照交给浏览器夹具。
+ * 这样 R167 胶囊计数 2 与两条标题来自真实服务端拆分结果（旧代码会在构建时真实合并为 1 条），
+ * R166 专注页多轮气泡/卡片回执/Markdown 也来自真实归档渲染结果。
+ */
+async function buildRealR166R167Scenario() {
+  // 以 5 分钟前的真实时刻为起点，整个 3 分钟脚本结束后所有 updatedAt 仍不晚于浏览器真实当前时间。
+  const base = Date.now() - 5 * 60_000;
+  let now = base;
+  const h = await createQaHarness({ now: () => now, continuationWindowMs: 15 * 60_000 });
+  const appendTimeline = (entries) => {
+    const prev = h.paseo.timelineEntries.get('a1') ?? [];
+    const baseSeq = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0);
+    h.paseo.setTimeline('a1', [...prev, ...entries.map((entry, i) => ({ ...entry, seqStart: baseSeq + i + 1, seqEnd: baseSeq + i + 1 }))]);
+  };
+  try {
+    // ---- 主聊第 1 个话题：CPU 内存显示（真实暂存 → 原子完稿 → 橙待确认 qa-1）----
+    const cpuCard = validCardInput({
+      title: 'CPU 内存显示口径确认', hint: '选择口径后我会继续更新卡片。', mode: 'single', allowNote: true,
+      items: [
+        { id: 'status', label: '按会话进程实际占用', defaultChecked: true, recommended: true },
+        { id: 'shared', label: '按共享内存合计' },
+      ],
+      actions: [{ id: 'confirm', label: '确认口径', kind: 'primary', submitsSelections: true }],
+    });
+    const askCpuUser = 'CPU 内存显示为什么和任务管理器不一致？';
+    const askCpuAi = [
+      '### CPU 内存口径核对',
+      '任务管理器会把共享内存重复计入，建议以**会话进程实际占用**为准：',
+      '- 汇总卡片显示 `RSS 合计`',
+      '- 悬停可展开各会话明细',
+      '请确认采用哪个口径，我再继续调整。',
+    ].join('\n');
+    h.startTurn('a1', 't-cpu-ask');
+    const stagedCpu = await h.requestChoices('a1', cpuCard);
+    assert.equal(stagedCpu.ok, true, `真实引擎暂存 CPU 卡片失败: ${JSON.stringify(stagedCpu)}`);
+    const markedCpu = await h.requestMark('a1', {});
+    assert.equal(markedCpu.ok, true, `真实引擎暂存 CPU mark_qa_topic 失败: ${JSON.stringify(markedCpu)}`);
+    h.endTurn('a1');
+    appendTimeline([
+      userEntry('t-cpu-ask', 0, askCpuUser),
+      toolEntry('t-cpu-ask', 0, cpuCard, { callId: 'call-cpu-ask' }),
+      markToolEntry('t-cpu-ask', 0, {}, { callId: 'call-mark-t-cpu-ask' }),
+      assistantEntry('t-cpu-ask', 0, askCpuAi),
+    ]);
+    await h.turnAfter('a1', 't-cpu-ask');
+    const afterAsk = structuredClone(h.paseo.metadataOf('a1')['session-workbench-qa']);
+    const askTopic = afterAsk.topics['qa-1'];
+    assert.ok(askTopic && askTopic.awaiting?.cardIds?.[0] === 'c-1', '真实引擎应把 CPU 卡片发布到 qa-1');
+
+    // ---- 同一 CPU 话题：用户真实 submit_choice → 卡片操作回执回合（确定性 choices messageId）----
+    const submitted = await h.callControl({ agentId: 'a1', action: 'submit_choice', topicId: 'qa-1', cardId: 'c-1', actionId: 'confirm', selectedIds: ['status'], note: '以后都按这个口径', expectedRevision: askTopic.revision });
+    assert.equal(submitted.ok, true, `真实 submit_choice 失败: ${JSON.stringify(submitted)}`);
+    let receipt = null;
+    for (let i = 0; i < 100 && !receipt; i += 1) {
+      receipt = h.paseo.calls.send.find(call => call.messageId === 'session-workbench:choices:a1:c-1') ?? null;
+      if (!receipt) await sleep(10);
+    }
+    assert.ok(receipt && receipt.text.includes('<session-workbench-choices submitted>'), '真实 ChoiceService 应发出卡片提交回执');
+    now += 8000;
+    h.startTurn('a1', 't-cpu-receipt');
+    const markedReceipt = await h.requestMark('a1', {});
+    assert.equal(markedReceipt.ok, true, `真实引擎暂存回执 mark_qa_topic 失败: ${JSON.stringify(markedReceipt)}`);
+    h.endTurn('a1');
+    appendTimeline([
+      userEntry('t-cpu-receipt', 0, receipt.text, { messageId: receipt.messageId, clientMessageId: receipt.messageId }),
+      markToolEntry('t-cpu-receipt', 0, {}, { callId: 'call-mark-t-cpu-receipt' }),
+      assistantEntry('t-cpu-receipt', 0, '已记录：统一按 **会话进程实际占用** 口径，并同步给值班同学。'),
+    ]);
+    await h.turnAfter('a1', 't-cpu-receipt');
+
+    // ---- 同一 CPU 话题：专注页追问（确定性 follow messageId）→ 多段用户发言气泡 + AI Markdown ----
+    now += 6000;
+    const followUser = '如果同时开着两个会话，这个口径会分开算吗？\n\n另外请把排查步骤按优先级列给我。';
+    const follow = await h.callControl({ agentId: 'a1', action: 'follow_up', topicId: 'qa-1', text: followUser, clientRequestId: 'r166-r167-demo-follow' });
+    assert.equal(follow.ok, true, `真实 follow_up 失败: ${JSON.stringify(follow)}`);
+    assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
+    now += 3000;
+    const followAi = [
+      '### 排查建议',
+      '1. 先看 **RSS 合计** 是否超过阈值',
+      '2. 两个会话会**分开统计**，互不覆盖',
+    ].join('\n');
+    h.startTurn('a1', 't-cpu-follow');
+    h.endTurn('a1');
+    appendTimeline([
+      userEntry('t-cpu-follow', 0, followUser, { messageId: follow.messageId, clientMessageId: follow.messageId }),
+      assistantEntry('t-cpu-follow', 0, followAi),
+    ]);
+    await h.turnAfter('a1', 't-cpu-follow');
+
+    // ---- 3 分钟后（远小于旧 15 分钟窗口），主聊天区开启全新无关话题：会话状态反馈（显式 mark_qa_topic 空提示，无 topicId/title 锚点）----
+    now = base + 3 * 60_000;
+    const statusUser = '会话状态反馈在哪里查看？';
+    const statusAi = '### 会话状态反馈\n在会话顶部状态条可以查看**运行中 / 等待输入 / 已完成**三种状态；点开右侧的反馈入口即可查看最近一次回报。';
+    h.startTurn('a1', 't-status-ask');
+    const markedStatus = await h.requestMark('a1', {});
+    assert.equal(markedStatus.ok, true, `真实引擎暂存会话状态 mark_qa_topic 失败: ${JSON.stringify(markedStatus)}`);
+    h.endTurn('a1');
+    appendTimeline([
+      userEntry('t-status-ask', 0, statusUser),
+      markToolEntry('t-status-ask', 0, {}, { callId: 'call-mark-t-status-ask' }),
+      assistantEntry('t-status-ask', 0, statusAi),
+    ]);
+    await h.turnAfter('a1', 't-status-ask');
+
+    // 读取真实落盘 metadata 与每个已存在主题的真实归档渲染 rounds（旧代码此时只有 qa-1 一条；新代码应有 qa-1/qa-2 两条）。
+    const metadata = structuredClone(h.paseo.metadataOf('a1'));
+    const qaDoc = metadata['session-workbench-qa'];
+    const rounds = {};
+    for (const topicId of Object.keys(qaDoc.topics)) {
+      const got = await h.callControl({ agentId: 'a1', action: 'get_topic', topicId });
+      assert.equal(got.ok, true, `真实 get_topic ${topicId} 失败: ${JSON.stringify(got)}`);
+      rounds[topicId] = structuredClone(got.rounds);
+    }
+    return { metadata, rounds, base, askCpuUser, statusUser };
+  } finally {
+    await h.dispose();
+  }
+}
+const r167RealScenario = await buildRealR166R167Scenario();
 
 const browser = await launchHeadlessChromium();
 let count = 0;
@@ -57,6 +186,11 @@ const VIEWPORTS = [
   { tag: 'desktop-dark-wide', viewport: { width: 1440, height: 900 }, mode: 'dark', compact: false },
 ];
 const rgb = hex => { const [r, g, b] = hexToRgb(hex); return `rgb(${r}, ${g}, ${b})`; };
+// R166 用户气泡明暗双主题专属配色（与 client/qa/qa-user-bubble.ts 的 resolveUserBubbleStyle 对拍）。
+const R166_USER_BUBBLE = {
+  light: { bg: '#EFF6FF', border: '#BFDBFE', label: '#456B9E' },
+  dark: { bg: '#1E293B', border: '#3B5A82', label: '#93B6E8' },
+};
 
 const RICH_PARAS = Array.from({ length: 12 }, (_, i) =>
   `第 ${i + 1} 段核对：这是一段有意拉长的 AI 原文，用于验证专注页完整保留、纵向滚动与阅读舒适度；包含 **关键结论 ${i + 1}** 与行内代码 \`SESSION_WORKBENCH_QA_V3_ORIGINAL_TEXT_${i + 1}\`，绝不会被截断或改写成摘要。`).join('\n\n');
@@ -805,6 +939,7 @@ for (const view of VIEWPORTS) {
     });
   }
 
+
   await check(`${tag}: R162 普通主聊零入栏后问答胶囊完全隐藏；mark_qa_topic 收录的真实问答按短标题出现并可读完整原文`, async () => {
     const pageErrors = [];
     const { context, page } = await openClient(view, pageErrors);
@@ -843,6 +978,175 @@ for (const view of VIEWPORTS) {
       throw error;
     }
     assert.deepEqual(pageErrors, [], `${tag} R162 零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  await check(`${tag}: R166 用户气泡：真实多轮原文+卡片回执统一右对齐收窄气泡（88%/82%）、明暗专属底色+1px 边框+「我」标签；AI Markdown 保持全宽无框，零横溢零可读性违规`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      const palette = mode === 'dark' ? R166_USER_BUBBLE.dark : R166_USER_BUBBLE.light;
+      const ratio = view.compact ? 0.88 : 0.82;
+      const ratioLabel = view.compact ? '88%' : '82%';
+      await page.evaluate(({ view, scenario }) => {
+        const fixture = window.fixture;
+        fixture.resetUiHost?.();
+        fixture.resetQaV3?.();
+        fixture.setTheme(view.mode);
+        fixture.setLayout({ compact: view.compact, platform: view.compact ? 'ios' : 'web' });
+        fixture.seedQaV3Raw('a1', scenario.metadata, scenario.rounds);
+      }, { view: { mode, compact: view.compact }, scenario: r167RealScenario });
+      await pill(page).waitFor({ state: 'visible' });
+      await pill(page).click();
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-1"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-cpu-follow"]').waitFor({ state: 'visible' });
+      const messages = page.locator('[data-testid="qa-user-message"]');
+      const actions = page.locator('[data-testid="qa-user-action"]');
+      assert.equal(await messages.count(), 2, 'CPU 话题应有两段用户文本气泡（首发 + 多段追问）');
+      assert.equal(await actions.count(), 1, '卡片操作回执保留 qa-user-action 气泡');
+      const bubbles = page.locator('[data-testid="qa-user-message"], [data-testid="qa-user-action"]');
+      assert.equal(await bubbles.count(), 3, '两段用户文本 + 一条卡片操作回执共 3 个用户气泡');
+      const styles = await bubbles.evaluateAll(els => els.map(el => {
+        const cs = getComputedStyle(el);
+        const label = el.querySelector('[data-testid="qa-user-label"]');
+        const lcs = label ? getComputedStyle(label) : null;
+        const lr = label ? label.getBoundingClientRect() : null;
+        const pr = el.parentElement.getBoundingClientRect();
+        const r = el.getBoundingClientRect();
+        return {
+          testid: el.getAttribute('data-testid'),
+          bg: cs.backgroundColor, borderTopWidth: cs.borderTopWidth, borderRightWidth: cs.borderRightWidth, borderBottomWidth: cs.borderBottomWidth, borderLeftWidth: cs.borderLeftWidth,
+          borderTopColor: cs.borderTopColor, borderRightColor: cs.borderRightColor, borderBottomColor: cs.borderBottomColor, borderLeftColor: cs.borderLeftColor,
+          borderTopLeftRadius: cs.borderTopLeftRadius, borderBottomRightRadius: cs.borderBottomRightRadius,
+          paddingTop: cs.paddingTop, paddingBottom: cs.paddingBottom, paddingLeft: cs.paddingLeft, paddingRight: cs.paddingRight,
+          maxWidth: cs.maxWidth, alignSelf: cs.alignSelf, width: r.width, parentWidth: pr.width, rightGap: pr.right - r.right,
+          labelText: label ? label.textContent.trim() : null, labelFontSize: lcs ? lcs.fontSize : null, labelFontWeight: lcs ? lcs.fontWeight : null, labelColor: lcs ? lcs.color : null, labelHeight: lr ? lr.height : 0,
+          text: el.innerText,
+        };
+      }));
+      for (const s of styles) {
+        const who = `${tag} ${s.testid}`;
+        assert.equal(s.bg, rgb(palette.bg), `${who}: 用户气泡专属${mode === 'dark' ? '深灰蓝' : '浅蓝'}底色`);
+        assert.equal(s.borderTopWidth, '1px', `${who}: 上边框 1px`);
+        assert.equal(s.borderRightWidth, '1px', `${who}: 右边框 1px`);
+        assert.equal(s.borderBottomWidth, '1px', `${who}: 下边框 1px`);
+        assert.equal(s.borderLeftWidth, '1px', `${who}: 左边框 1px`);
+        for (const side of ['Top', 'Right', 'Bottom', 'Left']) assert.equal(s[`border${side}Color`], rgb(palette.border), `${who}: ${side} 边框清晰主题色`);
+        assert.equal(s.borderTopLeftRadius, '14px', `${who}: 气泡圆角 14px`);
+        assert.equal(s.borderBottomRightRadius, '4px', `${who}: 右下小圆角 4px`);
+        assert.equal(s.paddingTop, '10px', `${who}: 上下内边距 10px`);
+        assert.equal(s.paddingBottom, '10px', `${who}: 上下内边距 10px`);
+        assert.equal(s.paddingLeft, '12px', `${who}: 左右内边距 12px`);
+        assert.equal(s.paddingRight, '12px', `${who}: 左右内边距 12px`);
+        assert.equal(s.maxWidth, ratioLabel, `${who}: 紧凑/桌面最大宽度 ${ratioLabel}`);
+        // Chromium 对新版 CSS Box Alignment 计算值可能把 flex-end 规范化为 flow-end；两者语义一致，并以真实 rightGap 断言右对齐。
+        assert.ok(s.alignSelf === 'flex-end' || s.alignSelf === 'flow-end', `${who}: 用户气泡右对齐 alignSelf=${s.alignSelf}`);
+        assert.ok(s.width <= s.parentWidth * ratio + 1.5, `${who}: 实际宽度受 ${ratioLabel} 收窄约束 width=${s.width} parent=${s.parentWidth}`);
+        assert.ok(s.width < s.parentWidth - 4, `${who}: 不再是旧版全宽/近全宽淡块 width=${s.width} parent=${s.parentWidth}`);
+        assert.ok(Math.abs(s.rightGap) <= 1.5, `${who}: 靠右对齐 gap=${s.rightGap}`);
+        assert.equal(s.labelText, '我', `${who}: 顶部低调角色标签「我」`);
+        assert.equal(s.labelFontSize, '11px', `${who}: 「我」标签 11px`);
+        assert.equal(s.labelFontWeight, '600', `${who}: 「我」标签字重 600`);
+        assert.equal(s.labelColor, rgb(palette.label), `${who}: 「我」标签与边框同色系低饱和文字`);
+        assert.ok(s.labelHeight > 0, `${who}: 「我」标签真实可见`);
+      }
+      const actionText = await actions.first().innerText();
+      assert.ok(actionText.includes('我') && actionText.includes('按会话进程实际占用') && actionText.includes('补充：以后都按这个口径'), `卡片操作回执以用户气泡展示真实选择与备注: ${actionText}`);
+      const contentText = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
+      assert.ok(contentText.includes(r167RealScenario.askCpuUser), '首发用户原文完整');
+      assert.ok(contentText.includes('如果同时开着两个会话，这个口径会分开算吗？') && contentText.includes('另外请把排查步骤按优先级列给我。'), '多段追问用户原文完整');
+      assert.ok(contentText.includes('CPU 内存口径核对') && contentText.includes('排查建议') && contentText.includes('分开统计'), 'AI 回复 Markdown 完整渲染');
+      assert.equal(contentText.includes('会话状态反馈在哪里查看'), false, 'R167：CPU 话题专注页不混入主聊「会话状态反馈」原文');
+      // AI 回复块：全宽、透明无框、官方 Markdown 渲染，与收窄有框的用户气泡形成清晰对比。
+      const aiBlocks = await page.locator('[data-testid^="qa-round-"]').evaluateAll(rounds => rounds.flatMap(round =>
+        Array.from(round.children).filter(el => {
+          const id = el.getAttribute('data-testid');
+          return id !== 'qa-user-message' && id !== 'qa-user-action';
+        }).map(el => {
+          const cs = getComputedStyle(el); const r = el.getBoundingClientRect(); const pr = el.parentElement.getBoundingClientRect();
+          return { bg: cs.backgroundColor, borderTopWidth: cs.borderTopWidth, borderLeftWidth: cs.borderLeftWidth, width: r.width, parentWidth: pr.width, markdown: Boolean(el.querySelector('[data-markdown="true"]')), text: el.innerText };
+        }),
+      ));
+      assert.equal(aiBlocks.length, 3, '三条 AI 回复块（首发核对、回执确认、追问排查建议）');
+      for (const ai of aiBlocks) {
+        assert.ok(ai.bg === 'rgba(0, 0, 0, 0)' || ai.bg === 'transparent', `AI 回复无底色: ${JSON.stringify(ai)}`);
+        assert.equal(ai.borderTopWidth, '0px', 'AI 回复无边框');
+        assert.equal(ai.borderLeftWidth, '0px', 'AI 回复无边框');
+        assert.ok(ai.markdown && ai.text.trim().length > 0, `AI 回复走 Markdown: ${JSON.stringify(ai)}`);
+        assert.ok(Math.abs(ai.width - ai.parentWidth) <= 1.5, `AI 回复保持全宽: ${JSON.stringify(ai)}`);
+      }
+      await assertFocusToolbarInViewport(page, `${tag} R166`);
+      await assertNoHorizontalOverflow(page, `${tag} R166 focus`);
+      const scrollMetrics = await page.evaluate(() => { const sv = document.querySelector('[data-testid="qa-focus-scroll"]'); const content = sv.firstElementChild; return { clientW: sv.clientWidth, scrollW: sv.scrollWidth, contentClientW: content.clientWidth, contentScrollW: content.scrollWidth }; });
+      assert.ok(scrollMetrics.scrollW <= scrollMetrics.clientW + 1, `${tag} R166 滚动容器不得横向溢出: ${JSON.stringify(scrollMetrics)}`);
+      assert.ok(scrollMetrics.contentScrollW <= scrollMetrics.contentClientW + 1, `${tag} R166 内容不得横向溢出: ${JSON.stringify(scrollMetrics)}`);
+      const scan = await page.evaluate(scanReadability, { mutedRgb, roots: ['[data-testid="qa-v3-screen-host"]'] });
+      assert.ok(scan.scanned > 0 && scan.violations.length === 0, `${tag} R166 用户气泡/「我」标签/AI Markdown 可读性零违规: ${JSON.stringify(scan)}`);
+      await page.screenshot({ path: join(evidenceDir, `r166-r167-${tag}-focus-bubbles.png`) });
+      if (tag === 'mobile-light') await page.screenshot({ path: join(r166EvidenceDir, 'r166-qa-focus-light-390.png') });
+      if (tag === 'mobile-dark') await page.screenshot({ path: join(r166EvidenceDir, 'r166-qa-focus-dark-390.png') });
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} R166 用户气泡零 console/page error: ${pageErrors.join('\n')}`);
+  });
+
+  await check(`${tag}: R167 主聊严格按话题拆条真实引擎回放：3 分钟内「CPU 内存」与「会话状态反馈」独立 2 条、标题清晰、胶囊计数 2；卡片回执与专注页追问归并同条且新条目零混入`, async () => {
+    const pageErrors = [];
+    const { context, page } = await openClient(view, pageErrors);
+    try {
+      const seeded = await page.evaluate(({ view, scenario }) => {
+        const fixture = window.fixture;
+        fixture.resetUiHost?.();
+        fixture.resetQaV3?.();
+        fixture.setTheme(view.mode);
+        fixture.setLayout({ compact: view.compact, platform: view.compact ? 'ios' : 'web' });
+        fixture.seedQaV3Raw('a1', scenario.metadata, scenario.rounds);
+        return JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
+      }, { view: { mode, compact: view.compact }, scenario: r167RealScenario });
+      await pill(page).waitFor({ state: 'visible' });
+      assert.equal((await pill(page).innerText()).trim(), '问答 · 2', `${tag}: R167 两条独立问答条目的胶囊计数必须为 2`);
+      assert.equal(await pill(page).getAttribute('aria-label'), '问答 · 2');
+      assert.equal(await iconColor(page), rgb(tokens.colors.accent), '两条均为蓝未读时胶囊图标取 accent');
+      await pill(page).click();
+      await panel(page).waitFor({ state: 'visible' });
+      const rows = panel(page).locator('[data-testid^="qa-inbox-row-"][role="button"]');
+      assert.equal(await rows.count(), 2, '面板严格两条独立条目，不把会话状态塞进 CPU 内存');
+      const rowInfo = await rows.evaluateAll(els => els.map(el => ({ id: el.getAttribute('data-testid'), text: el.innerText.trim() })));
+      assert.deepEqual(rowInfo.map(r => r.id), ['qa-inbox-row-qa-2', 'qa-inbox-row-qa-1'], '两条蓝未读按 updatedAt 新→旧');
+      assert.deepEqual(rowInfo.map(r => r.text), [r167RealScenario.statusUser, r167RealScenario.askCpuUser], '两条标题各自清晰：新话题「会话状态反馈在哪里查看？」独立成条，旧条保持 CPU 内存标题');
+      const meta = seeded['session-workbench-qa'];
+      assert.deepEqual(Object.keys(meta.topics).sort(), ['qa-1', 'qa-2'], '真实引擎 metadata 必须只有两条独立主题');
+      assert.equal(meta.topics['qa-1'].title, r167RealScenario.askCpuUser);
+      assert.equal(meta.topics['qa-2'].title, r167RealScenario.statusUser);
+      assert.deepEqual(meta.topics['qa-1'].turnIds, ['t-cpu-ask', 't-cpu-receipt', 't-cpu-follow'], '同话题卡片回执 + 专注页追问两轮精准归并 qa-1');
+      assert.deepEqual(meta.topics['qa-2'].turnIds, ['t-status-ask'], '新话题 qa-2 只含自己的会话状态反馈回合');
+      assert.equal(meta.topics['qa-1'].turnCount, 3);
+      assert.equal(meta.topics['qa-2'].turnCount, 1, '无关新话题绝不塞进旧条目累计 turnCount');
+      assert.equal(meta.review.pendingCount, 0);
+      assert.equal(meta.review.unreadCount, 2, '两条各自未读计数为 2');
+      assert.equal(meta.review.actionableCount, 2);
+      const roundsQa1 = r167RealScenario.rounds['qa-1'] ?? [];
+      assert.equal(roundsQa1.length, 3, '真实归档渲染 qa-1 三轮（首发、卡片回执、专注页追问）');
+      assert.ok(roundsQa1.some(r => r.blocks?.some(b => b.kind === 'user_action')), '同话题卡片回执作为 user_action 保留在 qa-1');
+      assert.equal(JSON.stringify(roundsQa1).includes(r167RealScenario.statusUser), false, 'qa-1 原文不得混入新话题');
+      await assertNoHorizontalOverflow(page, `${tag} R167 panel`);
+      await page.screenshot({ path: join(evidenceDir, `r167-${tag}-inbox-two-topics.png`) });
+      await panel(page).locator('[data-testid="qa-inbox-row-qa-2"]').click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-round-t-status-ask"]').waitFor({ state: 'visible' });
+      const statusText = await page.locator('[data-testid="qa-focus-scroll"]').innerText();
+      assert.ok(statusText.includes(r167RealScenario.statusUser) && statusText.includes('会话状态反馈') && statusText.includes('等待输入'), '新条目专注页展示会话状态反馈原文与 AI Markdown');
+      assert.equal(statusText.includes('CPU 内存'), false, '新条目专注页绝不混入 CPU 内存旧原文');
+      await assertNoHorizontalOverflow(page, `${tag} R167 new focus`);
+      await context.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    assert.deepEqual(pageErrors, [], `${tag} R167 拆条零 console/page error: ${pageErrors.join('\n')}`);
   });
 }
 

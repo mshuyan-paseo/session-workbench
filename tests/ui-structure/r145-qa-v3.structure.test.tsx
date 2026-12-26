@@ -369,7 +369,7 @@ test("R145 回主会话轻提示: 还有 N 条待查看 · 看下一条；点击
   clearQaReturnNotice("host-x", "a1");
 });
 
-test("R145 专注页主题: 浅/深主题文字均取 theme.colors，无硬编码 hex；损坏 metadata fail-closed 显示不可用不崩溃", async () => {
+test("R145 专注页主题: 浅/深主题文字均取 theme.colors（R166：用户气泡专用明暗配色与低饱和「我」标签），损坏 metadata fail-closed 显示不可用不崩溃", async () => {
   const blue = topic(1, { title: "主题事项", updatedAt: NOW });
   const darkTheme = { ...theme, colors: { ...theme.colors, surface0: "#0b0b0c", surface1: "#17181b", foreground: "#f4f4f5", foregroundMuted: "#a1a1aa", accent: "#60a5fa", accentForeground: "#0b0b0c", border: "#27272a" } };
   setAgent({ "session-workbench-qa": qaDoc([blue]) });
@@ -385,10 +385,14 @@ test("R145 专注页主题: 浅/深主题文字均取 theme.colors，无硬编�
   expect(flatStyle(root).backgroundColor).toBe(darkTheme.colors.surface0);
   const texts = r.root.findAll((n: any) => n.type === "Text");
   expect(texts.length).toBeGreaterThan(0);
+  // R166：用户气泡是独立聊天气泡语义——专属深灰蓝底/边框与高对比浅蓝灰「我」标签；其余正文/控件仍严格取主题令牌。
+  const ownLabel = texts.find((t: any) => [].concat(t.props.children).join("") === "我" && flatStyle(t).fontWeight === "600");
+  expect(ownLabel, "深色用户气泡必须显示「我」角色标签").toBeTruthy();
+  expect(flatStyle(ownLabel!).color).toBe("#93B6E8");
   for (const t of texts) {
     const color = flatStyle(t).color;
     expect(color, "每个文本必须显式取主题色").toBeTruthy();
-    expect([darkTheme.colors.foreground, darkTheme.colors.foregroundMuted, darkTheme.colors.accent, darkTheme.colors.accentForeground, darkTheme.colors.statusDanger, darkTheme.colors.statusWarning]).toContain(color);
+    expect([darkTheme.colors.foreground, darkTheme.colors.foregroundMuted, darkTheme.colors.accent, darkTheme.colors.accentForeground, darkTheme.colors.statusDanger, darkTheme.colors.statusWarning, "#93B6E8"]).toContain(color);
   }
   // 损坏 QA metadata：不存在/损坏 → 明确不可用文案，不崩溃不伪造摘要
   setAgent({ "session-workbench-qa": { version: 1, agentId: "a1", broken: true } });

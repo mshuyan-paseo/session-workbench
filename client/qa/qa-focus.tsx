@@ -16,6 +16,7 @@ import {
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface, type QaFocusCardController, type QaFocusCardState } from "../choices/choice-card.tsx";
 import { QaImage, pinQaImageUri, unpinQaImageUri, type LoadedQaImage } from "./qa-image.tsx";
+import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyChoicesDocOf,
   parseLegacyAnswerId, parseLegacyChoiceId,
@@ -54,7 +55,8 @@ function fontOf(theme: PluginTheme) {
 
 /**
  * R145 全屏问答专注页（官方 client.addScreen；screenId = session-workbench-qa-focus）：
- * 浅色/跟随宿主 theme.colors 的极简阅读面：用户原文/附件（右对齐淡底 surface1）+ AI 原文完整 Markdown；
+ * 浅色/跟随宿主 theme.colors 的极简阅读面；R166 起用户文本与卡片回执统一为右对齐收窄、明暗专属底色 + 1px 边框 + 「我」标签的清晰聊天气泡，
+ * AI 原文保持全宽无框干净 Markdown，形成一眼可辨的“我 / AI”对比；
  * 有待选卡片时自然衔接在原文最下方（透明无外层卡片）；无待选时底部单行 [✓ 已读][继续追问… ↑]。
  * 操作成功立即 navigation.openAgent 返回主会话；仍有剩余写轻提示；Esc 关闭大图/返回；⌘/Ctrl+Enter 提交。
  */
@@ -396,7 +398,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
     if (block.kind === "text") {
       if (block.role === "user") {
         return (
-          <View key={`${round.turnId}-${index}`} style={{ alignSelf: "flex-end", maxWidth: compact ? "100%" : "86%", backgroundColor: c.surface1, borderRadius: 12, paddingHorizontal: compact ? 12 : 14, paddingVertical: compact ? 9 : 10 }}>
+          <View key={`${round.turnId}-${index}`} testID="qa-user-message" style={resolveUserBubbleStyle(theme, compact)}>
+            <Text testID="qa-user-label" style={resolveUserBubbleLabelStyle(theme)}>我</Text>
             <Markdown>{block.text}</Markdown>
           </View>
         );
@@ -414,7 +417,8 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
       else if (block.actionLabel) lines.push(`你点了：${block.actionLabel}`);
       if (block.note && !block.textMode) lines.push(`补充：${block.note}`);
       return (
-        <View key={`${round.turnId}-${index}`} testID="qa-user-action" style={{ alignSelf: "flex-end", maxWidth: compact ? "100%" : "86%", backgroundColor: c.surface1, borderRadius: 12, paddingHorizontal: compact ? 12 : 14, paddingVertical: compact ? 9 : 10, gap: 4 }}>
+        <View key={`${round.turnId}-${index}`} testID="qa-user-action" style={resolveUserBubbleStyle(theme, compact)}>
+          <Text testID="qa-user-label" style={resolveUserBubbleLabelStyle(theme)}>我</Text>
           {lines.map((line, i) => (
             <Text key={i} selectable style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{line}</Text>
           ))}
@@ -635,3 +639,4 @@ export function QaFocusScreen({ params, theme, layout, host, navigation }: Plugi
 }
 
 export { QA_FOCUS_SCREEN_ID };
+export { resolveUserBubbleStyle, resolveUserBubbleLabelStyle };

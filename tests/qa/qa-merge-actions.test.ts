@@ -288,8 +288,9 @@ test("SW-T1 旧内联卡提交与 AI 撤回: 经 choices 旧 RPC / resolve_user_
     assert.equal(qa.review.pendingCount, 0);
     assert.equal(qa.review.alertRevision, 1, "提交不改代际");
     // AI 撤回旧卡：新回合蓝未读 + 待选；resolve_user_choices 后清橙回落蓝
+    // R167：主聊无显式锚点不再盲合并；本用例专测旧卡撤回，用显式 topicId 轻提示延续 qa-1。
     now += 10_000;
-    await commitAnswer(h, "a1", "t-2", "第二问", "回答二", validCardInput({ title: "会被撤回的卡" }));
+    await commitAnswer(h, "a1", "t-2", "第二问", "回答二", validCardInput({ title: "会被撤回的卡", topicId: "qa-1" }));
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.equal(qa.review.pendingCount, 1);
     assert.equal(qa.review.unreadCount, 0);
@@ -331,15 +332,17 @@ test("SW-T1 mark_read: 仅蓝可已读、expectedRevision CAS 防旧已读吞新
     assert.equal(stale.code, "STALE_REVISION");
     assert.equal(stale.currentMeta.revision, rev + 1);
     assert.equal(h.paseo.calls.setMetadata.length, writesBefore);
-    // 新 AI 回合重开同主题为蓝；旧 revision 已读不得吞新回复
+    // 新 AI 回合重开同主题为蓝；旧 revision 已读不得吞新回复。
+    // R167：主聊无显式锚点不再盲合并；这里经专注页追问的确定性 messageId 明确延续 qa-1。
     now += 1000;
+    const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "再问一次", clientRequestId: "r167-mark-read-reopen" });
+    assert.equal(follow.ok, true, JSON.stringify(follow));
+    assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
     h.startTurn("a1", "t-2");
-    const againMark = await h.requestMark("a1", {});
-    assert.equal(againMark.ok, true, JSON.stringify(againMark));
     h.endTurn("a1");
     h.paseo.setTimeline("a1", [
       ...(h.paseo.timelineEntries.get("a1") ?? []),
-      userEntry("t-2", 50, "再问一次"), markToolEntry("t-2", 51, {}, { callId: "call-mark-t-2" }), assistantEntry("t-2", 52, "新回复未读"),
+      userEntry("t-2", 50, "再问一次", { messageId: follow.messageId, clientMessageId: follow.messageId }), assistantEntry("t-2", 51, "新回复未读"),
     ]);
     await h.turnAfter("a1", "t-2");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
@@ -351,12 +354,13 @@ test("SW-T1 mark_read: 仅蓝可已读、expectedRevision CAS 防旧已读吞新
     assert.equal(stale2.ok, false);
     assert.equal(stale2.code, "STALE_REVISION");
     assert.equal(parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!.topics["qa-1"]!.unreadAssistant, true, "旧已读不得吞新回复");
-    // 橙 pending 主题不能靠 mark_read 清橙
+    // 橙 pending 主题不能靠 mark_read 清橙（R167：主聊无锚点新卡独立开条 qa-2，橙主题动态定位）
     await commitAnswer(h, "a1", "t-3", "待选问题", "请选择", validCardInput({ title: "橙卡" }));
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2"], "R167：主聊新待选话题独立开条，不盲并进旧主题");
     const orangeTopic = Object.values(qa.topics).find(t => t.awaiting !== null)!;
     assert.ok(orangeTopic);
-    // 可能归并到 qa-1（唯一可行动）或新建 qa-2；都取实际橙主题
+    assert.equal(orangeTopic.topicId, "qa-2");
     const orangeRead = await h.callControl({ agentId: "a1", action: "mark_read", topicId: orangeTopic.topicId, expectedRevision: orangeTopic.revision });
     assert.equal(orangeRead.ok, false);
     assert.equal(orangeRead.code, "PENDING_CHOICE");
@@ -366,107 +370,124 @@ test("SW-T1 mark_read: 仅蓝可已读、expectedRevision CAS 防旧已读吞新
   } finally { await h.dispose(); }
 });
 
-test("SW-T1 剩余计数与下一条: 蓝+橙并存 mark_read 返回 remainingActionable 与 nextTopicId（橙优先）", async () => {
+test("SW-T1 剩余计数与下一条: 蓝+橙并存（R167 主聊无锚点独立开条）mark_read 返回 remainingActionable 与 nextTopicId（橙优先）", async () => {
   let now = 2_360_000_000_000;
   const h = await createQaHarness({ now: () => now });
   try {
     await commitAnswer(h, "a1", "t-blue", "蓝色问题", "蓝色回答");
     now += 1000;
     await commitAnswer(h, "a1", "t-orange", "橙色问题", "请选择", validCardInput({ title: "橙卡" }));
-    const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    // t-orange 回合唯一 bindable 是 qa-1（蓝），会归并进 qa-1；构造两条明确分开：
-    // 所以先验证实际归并行为：同主题 pending+unread 只计橙，mark_read 拒绝。
+    let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    // R167：t-orange 是主聊无显式锚点的新话题，必须独立开条 qa-2，不再因 qa-1 是唯一可行动而被盲合并。
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2"], "蓝未读 qa-1 与橙待选 qa-2 为两条独立主题");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, true);
+    assert.equal(qa.topics["qa-1"]!.awaiting, null);
+    assert.equal(qa.topics["qa-2"]!.awaiting?.cardIds[0], "c-1");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 1);
+    assert.equal(qa.topics["qa-2"]!.turnCount, 1);
     assert.equal(qa.review.pendingCount, 1);
-    assert.equal(qa.review.unreadCount, 0);
-    assert.equal(qa.review.actionableCount, 1);
-    // 另起一个多候选场景：蓝 qa-1 已读后，两个新问题无绑定 → 分别新建
-    const t1 = qa.topics["qa-1"]!;
-    await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-1", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], expectedRevision: t1.revision });
-    await sleep(10);
-    now += 1000;
-    await commitAnswer(h, "a1", "t-blue2", "第二个蓝色问题", "蓝色回答二");
-    now += 1000;
-    // 给 a1 注入第二个橙主题以测试 nextTopicId 选择：直接走请求卡新建？
-    // 此时唯一可行动是 qa-1 蓝（t-orange已处理）；t-blue2 会归并到 qa-1，因此仍是单条。
-    const qaAfter = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.equal(Object.keys(qaAfter.topics).length, 1, "唯一可行动主题时主聊续问保守归并");
-    assert.equal(qaAfter.topics["qa-1"]!.turnCount, 3);
-    // 唯一蓝已读成功并返回 remaining 0
-    const read = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: qaAfter.topics["qa-1"]!.revision });
+    assert.equal(qa.review.unreadCount, 1);
+    assert.equal(qa.review.actionableCount, 2);
+    // 已读蓝 qa-1：remainingActionable=1，nextTopicId 必须橙优先指向 qa-2
+    const blueRev = qa.topics["qa-1"]!.revision;
+    const read = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: blueRev });
     assert.equal(read.ok, true);
-    assert.equal(read.remainingActionable, 0);
-    assert.equal("nextTopicId" in read ? read.nextTopicId : undefined, undefined);
+    assert.equal(read.topicRevision, blueRev + 1);
+    assert.equal(read.remainingActionable, 1, "还剩橙待选 qa-2 一条");
+    assert.equal(read.nextTopicId, "qa-2", "下一条优先橙待选");
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false, "蓝 qa-1 已读");
+    assert.equal(qa.topics["qa-2"]!.awaiting?.cardIds[0], "c-1", "橙 qa-2 保持待选");
+    // 橙主题不能靠 mark_read 清橙
+    const pendingRead = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-2", expectedRevision: qa.topics["qa-2"]!.revision });
+    assert.equal(pendingRead.ok, false);
+    assert.equal(pendingRead.code, "PENDING_CHOICE");
+    // 提交橙卡 c-1 归属 qa-2 → 全部清零、无 nextTopicId
+    const t2 = qa.topics["qa-2"]!;
+    const submit = await h.callControl({ agentId: "a1", action: "submit_choice", topicId: "qa-2", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], expectedRevision: t2.revision });
+    assert.equal(submit.ok, true, JSON.stringify(submit));
+    assert.equal(submit.remainingActionable, 0, "两条均处理完 remainingActionable 清零");
+    assert.equal("nextTopicId" in submit ? submit.nextTopicId : undefined, undefined, "无剩余不返回 nextTopicId");
+    await sleep(10);
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.review.actionableCount, 0);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 0);
   } finally { await h.dispose(); }
 });
 
-test("SW-M1 归并: 主聊无提示续问——最近橙优先；否则唯一 bindable；多候选新建；超 15 分钟已处理不归并", async () => {
+test("SW-M1 归并: R167 主聊无提示一律独立开条——旧唯一蓝/最近已处理窗口/橙待确认均不再盲合并，各条标题清晰计数准确；显式新 shortTitle 独立成条", async () => {
   let now = 2_400_000_000_000;
   const h = await createQaHarness({ now: () => now, continuationWindowMs: 15 * 60_000 });
   try {
-    // 唯一蓝 → 归并
+    // 1) 旧实现：唯一蓝 → 归并；新契约：连续两条主聊无提示各自独立开条。
     await commitAnswer(h, "a1", "t-1", "第一个问题", "回答一");
     now += 1000;
     await commitAnswer(h, "a1", "t-2", "接着问", "回答二");
     let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.deepEqual(Object.keys(qa.topics), ["qa-1"], "唯一 bindable 归并同一主题");
-    assert.equal(qa.topics["qa-1"]!.turnCount, 2);
-    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-1", "t-2"]);
-    assert.equal(qa.nextSeq, 1);
-    // 已读后 15 分钟内仍唯一 bindable（已处理窗口内）→ 归并
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2"], "主聊无提示不再因唯一蓝未读而合并");
+    assert.equal(qa.topics["qa-1"]!.title, "第一个问题");
+    assert.equal(qa.topics["qa-2"]!.title, "接着问");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 1);
+    assert.equal(qa.topics["qa-2"]!.turnCount, 1);
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-1"]);
+    assert.deepEqual(qa.topics["qa-2"]!.turnIds, ["t-2"]);
+    assert.equal(qa.nextSeq, 2);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 2);
+    assert.equal(qa.review.actionableCount, 2, "两条蓝未读各自计数");
+    // 2) 已读旧蓝后 15 分钟内主聊新消息：旧实现在“刚结束的唯一话题窗口”会吞并；新契约仍独立成条 qa-3。
     await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: qa.topics["qa-1"]!.revision });
     await sleep(5);
     now += 60_000;
     await commitAnswer(h, "a1", "t-3", "刚处理完继续问", "回答三");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.equal(Object.keys(qa.topics).length, 1);
-    assert.equal(qa.topics["qa-1"]!.turnCount, 3);
-    // 超过 15 分钟已处理 → 不归并，新建 qa-2
-    await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: qa.topics["qa-1"]!.revision });
-    await sleep(5);
-    now += 15 * 60_000 + 1;
-    await commitAnswer(h, "a1", "t-4", "全新的问题", "回答四");
-    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.deepEqual(Object.keys(qa.topics).sort(), ["qa-1", "qa-2"]);
-    assert.equal(qa.nextSeq, 2);
-    assert.equal(qa.topics["qa-2"]!.title, "全新的问题");
-    assert.equal(qa.review.actionableCount, 1, "只有新主题未读");
-    // 多条可行动（qa-2 蓝 + qa-3 橙）：最近橙优先
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2", "qa-3"], "已处理刚结束的旧话题不被 15 分钟时间窗盲合并");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 1, "已读 qa-1 保持已处理不被重开");
+    assert.equal(qa.topics["qa-1"]!.unreadAssistant, false);
+    assert.equal(qa.topics["qa-3"]!.title, "刚处理完继续问");
+    assert.equal(qa.topics["qa-3"]!.turnCount, 1);
+    assert.equal(qa.topics["qa-2"]!.turnCount, 1, "qa-2 未被误并");
+    assert.equal(qa.nextSeq, 3);
+    assert.equal(qa.review.pendingCount, 0);
+    assert.equal(qa.review.unreadCount, 2, "蓝未读 qa-2 与 qa-3");
+    assert.equal(qa.review.actionableCount, 2);
+    // 3) 主聊新消息自带新卡且无提示：即使已存在橙待确认 qa-4，也新开独立条目 qa-4（旧实现会橙优先并入旧橙）。
     now += 1000;
-    // 当前只有 qa-2 唯一可行动，含卡的回合会归并到 qa-2 并变橙；为了让橙成为另一条，先制造两条：
-    // 用显式 shortTitle 新建 qa-3 橙
-    await commitAnswer(h, "a1", "t-5", "另一个独立问题", "请选", validCardInput({ title: "独立选择", shortTitle: "独立橙主题" }));
+    await commitAnswer(h, "a1", "t-4", "另一个独立问题", "请选", validCardInput({ title: "独立选择" }));
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.equal(qa.topics["qa-3"]?.title, "独立橙主题", "shortTitle 不匹配已有则新建");
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2", "qa-3", "qa-4"]);
+    assert.equal(qa.topics["qa-4"]!.title, "另一个独立问题", "新条目标题从首条真实用户文本提炼");
+    assert.equal(qa.topics["qa-4"]!.turnCount, 1);
+    assert.deepEqual(qa.topics["qa-4"]!.awaiting?.cardIds, ["c-1"]);
     assert.equal(qa.review.pendingCount, 1);
-    assert.equal(qa.review.unreadCount, 1, "qa-2 仍蓝未读");
-    assert.equal(qa.topics["qa-2"]!.awaiting, null);
+    assert.equal(qa.review.unreadCount, 2, "qa-2/qa-3 蓝未读；qa-4 仅计橙");
+    assert.equal(qa.review.actionableCount, 3);
+    // 4) 紧接着主聊无提示“回复橙色那件事”：旧实现橙优先并入 qa-4 并 resolve 旧卡；新契约仍独立成条 qa-5，旧橙原样保留。
     now += 1000;
-    await commitAnswer(h, "a1", "t-6", "回复橙色那件事", "橙色新回复");
+    await commitAnswer(h, "a1", "t-5", "回复橙色那件事", "橙色新回复");
     qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.equal(Object.keys(qa.topics).length, 3, "橙优先不新建");
-    assert.equal(qa.topics["qa-3"]!.turnCount, 2, "归并到最近橙主题");
-    assert.equal(qa.topics["qa-2"]!.turnCount, 1, "蓝主题未被误并");
-    assert.equal(qa.topics["qa-3"]!.awaiting, null, "主聊直接回复橙卡：旧 awaiting 自动 answered_in_chat");
-    assert.equal((h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-1"].resolved.reason, "answered_in_chat");
-    // 多候选且无橙：qa-2 蓝 + qa-3 蓝未读（等）→ 新问题新建 qa-4 不猜
-    // 先把 qa-3 清为已读并在窗口外，只留 qa-2 蓝 + 另一个蓝
-    now += 1000;
-    // 直接通过显式 topicId 给 qa-2 加卡，让 qa-2 橙，然后提交清橙会 settled；改用 seed 新主题更复杂，这里用显式 shortTitle 新建 qa-4 蓝
-    await commitAnswer(h, "a1", "t-7", "再一个独立问题", "回答七", { ...validCardInput({ title: "要撤回的卡", shortTitle: "第二蓝主题" }) });
-    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.ok(qa.topics["qa-4"], "shortTitle 新建 qa-4");
-    // 撤回 qa-4 的卡 → 变蓝未读；此时 qa-2 蓝 + qa-4 蓝 两条 actionnable 无橙
-    await h.resolveChoices("a1", { cardId: "c-2", reason: "withdrawn" });
-    await sleep(20);
-    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.ok(qa.review.unreadCount >= 2, `应有多条蓝未读，实际 ${qa.review.unreadCount}`);
-    const beforeCount = Object.keys(qa.topics).length;
-    now += 1000;
-    await commitAnswer(h, "a1", "t-8", "毫无提示的新问题", "回答八");
-    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
-    assert.equal(Object.keys(qa.topics).length, beforeCount + 1, "多候选无橙时不猜，新建主题");
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2", "qa-3", "qa-4", "qa-5"], "主聊无提示不因存在橙待确认而合并");
+    assert.equal(qa.topics["qa-4"]!.turnCount, 1, "旧橙 qa-4 不得被塞入无关回合");
+    assert.deepEqual(qa.topics["qa-4"]!.awaiting?.cardIds, ["c-1"], "旧橙待确认卡保持原样不被 answered_in_chat");
+    assert.equal((h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY] as any).cards["c-1"].resolved, null, "旧卡不得被误标已解决");
+    assert.equal(qa.topics["qa-5"]!.title, "回复橙色那件事");
+    assert.equal(qa.topics["qa-5"]!.turnCount, 1);
+    assert.equal(qa.topics["qa-5"]!.awaiting, null);
     assert.equal(qa.nextSeq, 5);
-    assert.equal(qa.topics["qa-5"]!.title, "毫无提示的新问题");
+    assert.equal(qa.review.pendingCount, 1);
+    assert.equal(qa.review.unreadCount, 3, "qa-2/qa-3/qa-5 蓝未读");
+    assert.equal(qa.review.actionableCount, 4);
+    // 5) 显式 shortTitle 不匹配任何既有标题 → 按 shortTitle 新建独立 qa-6，标题清晰。
+    now += 1000;
+    await commitAnswer(h, "a1", "t-6", "再一个显式新主题", "请确认", validCardInput({ title: "独立橙主题卡", shortTitle: "独立橙主题" }));
+    qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+    assert.equal(qa.topics["qa-6"]?.title, "独立橙主题", "shortTitle 不匹配已有则按它新建并作为清晰标题");
+    assert.equal(qa.nextSeq, 6);
+    assert.deepEqual(qa.topics["qa-6"]!.awaiting?.cardIds, ["c-2"]);
+    assert.equal(qa.topics["qa-6"]!.turnCount, 1);
+    assert.equal(qa.review.pendingCount, 2, "qa-4 与 qa-6 两张不同话题的橙卡各自独立计数");
+    assert.equal(qa.review.actionableCount, 5);
   } finally { await h.dispose(); }
 });
 
@@ -508,23 +529,40 @@ test("SW-M1 归并: AI 轻提示 shortTitle 唯一匹配已有不改标题 / top
   } finally { await h.dispose(); }
 });
 
-test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revision 单调递增", async () => {
+test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revision 单调递增（R167：经专注页追问确定性路由续同题）", async () => {
   let now = 2_420_000_000_000;
   const h = await createQaHarness({ now: () => now });
   try {
+    let prevTopicRev = 0;
+    let prevDocRev = 0;
     for (let i = 1; i <= 11; i += 1) {
+      let messageId: string | undefined;
+      if (i > 1) {
+        // R167：主聊无显式锚点不再盲合并；连续追问同题改由专注页追问的确定性 messageId 明确路由到 qa-1。
+        const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: `连续追问 ${i}`, clientRequestId: `r167-hot-tail-${i}` });
+        assert.equal(follow.ok, true, JSON.stringify(follow));
+        messageId = follow.messageId;
+      }
       h.startTurn("a1", `t-${i}`);
-      // R162：每轮主聊续问显式 mark_qa_topic（空提示走唯一可行动主题确定性归并）。
-      const marked = await h.requestMark("a1", {});
-      assert.equal(marked.ok, true, JSON.stringify(marked));
+      if (i === 1) {
+        // R162×R167：仅首轮是普通主聊问答，需显式 mark_qa_topic（空提示）入栏并独立开条 qa-1；后续轮是专注页追问，程序自动入栏。
+        const marked = await h.requestMark("a1", {});
+        assert.equal(marked.ok, true, JSON.stringify(marked));
+      }
       h.endTurn("a1");
       h.paseo.setTimeline("a1", [
         ...(h.paseo.timelineEntries.get("a1") ?? []),
-        userEntry(`t-${i}`, i * 10, i === 1 ? "最早的问题" : `连续追问 ${i}`),
-        markToolEntry(`t-${i}`, i * 10 + 1, {}, { callId: `call-mark-t-${i}` }),
-        assistantEntry(`t-${i}`, i * 10 + 2, `回答 ${i}`),
+        userEntry(`t-${i}`, i * 10, i === 1 ? "最早的问题" : `连续追问 ${i}`, messageId ? { messageId, clientMessageId: messageId } : {}),
+        ...(i === 1 ? [markToolEntry(`t-${i}`, i * 10 + 1, {}, { callId: `call-mark-t-${i}` })] : []),
+        assistantEntry(`t-${i}`, i * 10 + (i === 1 ? 2 : 1), `回答 ${i}`),
       ]);
       await h.turnAfter("a1", `t-${i}`);
+      const current = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
+      assert.ok(current.topics["qa-1"]!.revision > prevTopicRev, `第 ${i} 轮 topic revision 必须单调递增`);
+      assert.ok(current.revision > prevDocRev, `第 ${i} 轮 doc revision 必须单调递增`);
+      assert.equal(Object.keys(current.topics).length, 1, `第 ${i} 轮仍只有同一主题 qa-1`);
+      prevTopicRev = current.topics["qa-1"]!.revision;
+      prevDocRev = current.revision;
       now += 1000;
     }
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
@@ -533,8 +571,9 @@ test("SW-M1 turnIds 热尾最多 8 个，turnCount 仍累计；doc/topic revisio
     assert.equal(t.turnCount, 11);
     assert.deepEqual(t.turnIds, ["t-4", "t-5", "t-6", "t-7", "t-8", "t-9", "t-10", "t-11"], "只留最近 8 个热尾");
     assert.equal(qa.review.alertRevision, 11);
-    assert.equal(t.revision, 11);
-    assert.equal(qa.revision, 11);
+    // 每轮 follow_up 自身使 topic/doc revision 各 +1，随后完稿提交再各 +1：1 + 2×10 = 21。
+    assert.equal(t.revision, 21);
+    assert.equal(qa.revision, 21);
     // 原文归档全量 11 轮可读
     const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
     assert.equal(got.ok, true);

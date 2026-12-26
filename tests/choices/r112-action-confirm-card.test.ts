@@ -201,7 +201,7 @@ test("R112 提示词: buildChoicePrompt 硬规则——需用户执行操作/线
   const prompt = choices.buildChoicePrompt([choices.CHOICES_TOOL, choices.RESOLVE_CHOICES_TOOL]);
   assert.ok(prompt);
   assert.equal(prompt!.split("\n").length, 6, "保持 ≤6 行");
-  assert.ok(prompt!.length <= 1050, `不应大幅膨胀提示词（当前 ${prompt!.length} 字）`);
+  assert.ok(prompt!.length <= 1062, `不应大幅膨胀提示词（R167 话题路由指引后受控上限 1062，当前 ${prompt!.length} 字）`);
   for (const token of [
     "执行操作", "线下配合", "切换代理节点", "登录账号", "本机配置", "真机核验", "拍板", "选择", "补充信息",
     "必须调用", "request_user_choices", "严禁只聊天", "标 waiting 前必须先发卡",

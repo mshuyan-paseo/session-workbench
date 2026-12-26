@@ -11,18 +11,26 @@ import { renderArchivedTopic } from "../../server/qa/render.ts";
 
 const NOW = 2_500_000_000_000;
 
-async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string) {
+async function simpleTurn(
+  h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string,
+  extra: Record<string, unknown> = {}, markInput: Record<string, unknown> = {},
+) {
   h.startTurn("a1", turnId);
-  // R162：主聊真实问答显式 mark_qa_topic 才入栏；空提示保留确定性续问归并语义。
-  const marked = await h.requestMark("a1", {});
-  assert.equal(marked.ok, true, JSON.stringify(marked));
+  // R162×R167：主聊真实问答仍必须显式 mark_qa_topic 才入栏；空提示标记不再盲合并，后续同主题轮由专注页追问确定性路由显式续题。
+  const focusFollowup = typeof extra.messageId === "string" && extra.messageId.startsWith("session-workbench:qa:follow:");
+  if (!focusFollowup) {
+    const marked = await h.requestMark("a1", markInput);
+    assert.equal(marked.ok, true, JSON.stringify(marked));
+  }
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", [
-    ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
-    assistantEntry(turnId, base + 2, assistantText),
-  ]);
+  h.paseo.setTimeline("a1", focusFollowup
+    ? [...prev, userEntry(turnId, base, userText, extra), assistantEntry(turnId, base + 1, assistantText)]
+    : [
+      ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, markInput, { callId: `call-mark-${turnId}` }),
+      assistantEntry(turnId, base + 2, assistantText),
+    ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -129,7 +137,7 @@ test("R145-r3 D11 嵌套方括号/折行尖括号远程 Markdown 图与 svg/pict
   assert.ok((prose.match(/\[图片：/g) ?? []).length >= 4, "远程图与富媒体均降级为纯文本图片占位");
 });
 
-test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重置旧残留，setMetadata 失败绝不泄漏归档", async () => {
+test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重置旧残留，setMetadata 失败绝不泄漏归档（R167：后续轮经专注页追问确定性路由续同题 qa-1）", async () => {
   let now = NOW;
   const h = await createQaHarness({ now: () => now, retryDelaysMs: [3_600_000] });
   try {
@@ -150,16 +158,22 @@ test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重
     // 2) 模拟旧版本残留的同号 qa-1 脏轮次；新主题首次成功提交必须重置归档
     now += 1000;
     await archive.appendRound("a1", "qa-1", { turnId: "t-old-residue", producedAt: now - 5000, user: [{ text: "旧失败残留" }], assistant: [{ text: "不得再出现" }], hasRealUser: true }, now - 5000);
-    await simpleTurn(h, "t-1", "第一轮真实问题", "第一轮真实回答");
+    // R167：主聊空提示标记不再盲合并；t-1 以 mark_qa_topic 显式 title 唯一匹配既有 qa-1「失败回合问题」归并同题，检验显式路由。
+    await simpleTurn(h, "t-1", "第一轮真实问题", "第一轮真实回答", {}, { title: "失败回合问题" });
     let archived = await archive.loadTopic("a1", "qa-1");
     // R162-r3：t-fail 的 staged mark 在新回合暂存前被跨回合主动收割；正文已落盘 → 正常补提交不丢单，
-    // 这次补提交即 qa-1 的首次成功提交，无 committed 标记的 t-old-residue 残片按白名单重置；t-1 随后归并同一主题。
+    // 这次补提交即 qa-1 的首次成功提交，无 committed 标记的 t-old-residue 残片按白名单重置；t-1 随后凭显式 title 唯一匹配归并同一主题。
     assert.deepEqual(archived?.rounds.map(r => r.turnId), ["t-fail", "t-1"], "写失败回合补提交不丢单且旧无标记残留被重置");
     archived = await archive.loadTopic("a1", "qa-1");
     // 3) 连续追问 11 轮（外加被补提交的写失败旧回合）：metadata 热尾只留 8，但归档/get_topic 全量保留 12 轮
     for (let i = 2; i <= 11; i += 1) {
       now += 1000;
-      await simpleTurn(h, `t-${i}`, `连续追问 ${i}`, `连续回答 ${i}`);
+      // R167：主聊无显式锚点一律独立开条；本用例验证同主题全量归档，后续轮用专注页追问确定性 messageId 显式续 qa-1。
+      const text = `连续追问 ${i}`;
+      const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text, clientRequestId: `r3-d1-archive-${i}` });
+      assert.equal(follow.ok, true, JSON.stringify(follow));
+      assert.match(follow.messageId, /^session-workbench:qa:follow:qa-1:/);
+      await simpleTurn(h, `t-${i}`, text, `连续回答 ${i}`, { messageId: follow.messageId, clientMessageId: follow.messageId });
     }
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     const t = qa.topics["qa-1"]!;

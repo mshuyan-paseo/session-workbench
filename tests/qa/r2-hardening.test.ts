@@ -15,18 +15,24 @@ import { stripInjectedNoise } from "../../server/qa/extract.ts";
 import { QaArchive } from "../../server/qa/archive.ts";
 import { renderArchivedTopic } from "../../server/qa/render.ts";
 
-async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string) {
+async function simpleTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string, extra: Record<string, unknown> = {}) {
   h.startTurn("a1", turnId);
-  // R162：普通主聊需显式 mark_qa_topic 才入栏（空标题标记走用户首句派生标题）。
-  const marked = await h.requestMark("a1", {});
-  assert.equal(marked.ok, true, JSON.stringify(marked));
+  // R162×R167：普通主聊仍必须显式 mark_qa_topic 才入栏；空提示标记不再按时间窗盲合并，主聊新问答独立成条。
+  // 明确延续既有话题的专注页追问回合由 R162 条件 2 直接入栏，无需也无法伪造 mark_qa_topic。
+  const focusFollowup = typeof extra.messageId === "string" && extra.messageId.startsWith("session-workbench:qa:follow:");
+  if (!focusFollowup) {
+    const marked = await h.requestMark("a1", {});
+    assert.equal(marked.ok, true, JSON.stringify(marked));
+  }
   h.endTurn("a1");
   const prev = h.paseo.timelineEntries.get("a1") ?? [];
   const base = prev.reduce((m, e) => Math.max(m, e.seqEnd ?? e.seqStart), 0) + 1;
-  h.paseo.setTimeline("a1", [
-    ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
-    assistantEntry(turnId, base + 2, assistantText),
-  ]);
+  h.paseo.setTimeline("a1", focusFollowup
+    ? [...prev, userEntry(turnId, base, userText, extra), assistantEntry(turnId, base + 1, assistantText)]
+    : [
+      ...prev, userEntry(turnId, base, userText), markToolEntry(turnId, base + 1, {}, { callId: `call-mark-${turnId}` }),
+      assistantEntry(turnId, base + 2, assistantText),
+    ]);
   await h.turnAfter("a1", turnId);
 }
 
@@ -55,19 +61,30 @@ test("R145-r2 D1 原子提交真相先于归档：setMetadata 失败不落 archi
     await simpleTurn(h, "t-new", "新回合的问题", "新回合的回答");
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa);
-    // R162-r3：写失败回合的 staged mark 在新回合暂存前被跨回合主动收割；旧回合正文已落盘 → 正常补提交不丢单，
-    // 随后的新回合确定性归并同一主题（不再把旧回合孤儿标记永久滞留 staged）。
-    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-old", "t-new"], "写失败旧回合补提交后与新回合同归 qa-1，不丢单");
-    assert.equal(qa.topics["qa-1"]!.turnCount, 2);
+    // R162-r3：写失败回合的 staged mark 在新回合暂存前被跨回合主动收割；旧回合正文已落盘 → 正常补提交不丢单。
+    // R167：随后的新主聊问答使用空提示 mark_qa_topic {}，不得再按时间窗/唯一主题盲合并进旧 qa-1，必须独立开条 qa-2。
+    assert.deepEqual(Object.keys(qa.topics), ["qa-1", "qa-2"], "写失败旧回合补提交为 qa-1，新主聊问答独立为 qa-2");
+    assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-old"], "写失败旧回合被正常补提交且不丢单");
+    assert.equal(qa.topics["qa-1"]!.turnCount, 1);
     assert.equal(qa.topics["qa-1"]!.title, "失败回合的旧问题", "标题沿用首次成功提交（补提交的旧回合）");
-    const got = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
-    assert.equal(got.ok, true);
-    assert.deepEqual(got.rounds.map((r: any) => r.turnId), ["t-old", "t-new"], "补提交旧回合 + 新回合按序完整可读");
-    assert.equal(JSON.stringify(got).includes("t-ghost"), false, "越界旧归档残片绝不展示");
-    assert.equal(JSON.stringify(got).includes("越界旧回合"), false, "旧残片正文绝不泄漏");
-    const stored = await archive.loadTopic("a1", "qa-1");
-    assert.deepEqual(stored?.rounds.map(r => r.turnId), ["t-old", "t-new"], "首次成功提交（旧回合补提交）已重置无 committed 标记的历史残留");
-    assert.equal(stored?.rounds.every(r => r.committed === true && r.topicCreatedAt === qa.topics["qa-1"]!.createdAt), true, "补提交与新回合均写穿显式 committed/topicCreatedAt");
+    assert.deepEqual(qa.topics["qa-2"]!.turnIds, ["t-new"], "R167：新回合独立 qa-2 不污染旧条");
+    assert.equal(qa.topics["qa-2"]!.turnCount, 1);
+    assert.equal(qa.topics["qa-2"]!.title, "新回合的问题", "新条目按首条真实用户文本提炼清晰标题");
+    const gotOld = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
+    assert.equal(gotOld.ok, true);
+    assert.deepEqual(gotOld.rounds.map((r: any) => r.turnId), ["t-old"], "补提交旧回合完整可读");
+    assert.equal(JSON.stringify(gotOld).includes("t-ghost"), false, "越界旧归档残片绝不展示");
+    assert.equal(JSON.stringify(gotOld).includes("越界旧回合"), false, "旧残片正文绝不泄漏");
+    const gotNew = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-2" });
+    assert.equal(gotNew.ok, true);
+    assert.deepEqual(gotNew.rounds.map((r: any) => r.turnId), ["t-new"], "新条目只含自己的新回合原文");
+    assert.equal(JSON.stringify(gotNew).includes("失败回合的旧问题"), false, "新条目不得混入旧回合原文");
+    const storedOld = await archive.loadTopic("a1", "qa-1");
+    assert.deepEqual(storedOld?.rounds.map(r => r.turnId), ["t-old"], "首次成功提交（旧回合补提交）已重置无 committed 标记的历史残留");
+    assert.equal(storedOld?.rounds.every(r => r.committed === true && r.topicCreatedAt === qa.topics["qa-1"]!.createdAt), true, "补提交写穿显式 committed/topicCreatedAt");
+    const storedNew = await archive.loadTopic("a1", "qa-2");
+    assert.deepEqual(storedNew?.rounds.map(r => r.turnId), ["t-new"], "新主题归档独立且写穿显式代际");
+    assert.equal(storedNew?.rounds.every(r => r.committed === true && r.topicCreatedAt === qa.topics["qa-2"]!.createdAt), true);
   } finally { await h.dispose(); }
 });
 
@@ -215,7 +232,10 @@ test("R145-r2 D7/S2 QaArchive 按 agentId 串行互斥：并发 appendRound 零�
     await simpleTurn(h, "t-old", "旧回合无图", "旧回答");
     now += 1000;
     const absUrl = "file:///" + join(cwd, "new.png").replace(/\\/g, "/");
-    await simpleTurn(h, "t-new", "新回合要图", `新回合原文\n\n![新图](${absUrl})`);
+    // R167：主聊无显式锚点不再盲合并；本用例验证同主题归档缺失新回合的回源读图，经专注页追问确定性 messageId 显式续 qa-1。
+    const follow = await h.callControl({ agentId: "a1", action: "follow_up", topicId: "qa-1", text: "新回合要图", clientRequestId: "r2-d7-image-followup" });
+    assert.equal(follow.ok, true, JSON.stringify(follow));
+    await simpleTurn(h, "t-new", "新回合要图", `新回合原文\n\n![新图](${absUrl})`, { messageId: follow.messageId, clientMessageId: follow.messageId });
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;
     assert.deepEqual(qa.topics["qa-1"]!.turnIds, ["t-old", "t-new"]);
     // 模拟归档写穿只留下旧回合（新回合写穿失败/丢失）

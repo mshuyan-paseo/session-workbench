@@ -9,7 +9,7 @@ import {
   shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
-  QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, QA_CONTINUATION_WINDOW_MS,
+  QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY,
   assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
   normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
   qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
@@ -43,6 +43,10 @@ export interface QaV3Options {
   archiveRoot?: string;
   retryDelaysMs?: number[];
   stagingTtlMs?: number;
+  /**
+   * R167：保留字段仅为向后兼容（index.server.ts / 旧测试仍可透传，不破坏类型签名）。
+   * 已停用：主聊天区无显式锚点的新消息不再按时间窗与旧话题盲合并，该值不参与任何话题归属判定。
+   */
   continuationWindowMs?: number;
   recoverySweepMs?: number;
   maxRetryWindowMs?: number;
@@ -182,7 +186,6 @@ export function createQaV3Handlers(options: QaV3Options) {
   const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const retryDelays = options.retryDelaysMs && options.retryDelaysMs.length > 0 ? options.retryDelaysMs : [150, 400, 1000, 2500, 5000];
   const stagingTtlMs = options.stagingTtlMs ?? 10 * 60_000;
-  const continuationWindowMs = options.continuationWindowMs ?? QA_CONTINUATION_WINDOW_MS;
   const maxRetryWindowMs = options.maxRetryWindowMs ?? 10 * 60_000;
   const pageBudgetBytes = options.pageBudgetBytes ?? 512 * 1024;
 
@@ -706,7 +709,6 @@ export function createQaV3Handlers(options: QaV3Options) {
     turn: ExtractedTurn,
     promotedDrafts: QaStagedDoc["drafts"],
     marks: readonly QaMarkHint[],
-    at: number,
     agentId: string,
   ): { topicId: string; isNew: boolean; title: string } => {
     // 1) 确定性路由：专注页追问 messageId / 旧选择回传 messageId
@@ -748,24 +750,13 @@ export function createQaV3Handlers(options: QaV3Options) {
       const matches = Object.values(work.topics).filter(t => t.title.toLowerCase() === lowered || normalizeQaTitle(t.title).toLowerCase() === lowered);
       if (matches.length === 1) return { topicId: matches[0]!.topicId, isNew: false, title: matches[0]!.title };
     }
-    // 3) 程序确定性兜底（仅主聊真实用户回合，未命中 1/2）
-    let chosen: QaTopic | undefined;
-    const hasExplicitHint = promotedDrafts.some(d => d.topicIdHint !== undefined || d.shortTitle !== undefined)
-      || marks.some(m => m.topicIdHint !== undefined || m.title !== undefined);
-    if (turn.hasRealUser && !hasExplicitHint) {
-      const bindable: Array<{ topic: QaTopic; pending: boolean; recent: boolean }> = [];
-      for (const topic of Object.values(work.topics)) {
-        const pending = topic.awaiting !== null && topic.awaiting.expiresAt > at;
-        const actionable = pending || topic.unreadAssistant;
-        const lastActivity = Math.max(topic.settledAt ?? topic.updatedAt, topic.updatedAt);
-        const recent = topic.settledAt !== null && at - lastActivity < continuationWindowMs;
-        if (actionable || recent) bindable.push({ topic, pending, recent });
-      }
-      const pendings = bindable.filter(b => b.pending).map(b => b.topic).sort((a, b) => b.updatedAt - a.updatedAt || b.seq - a.seq);
-      if (pendings.length > 0) chosen = pendings[0];
-      else if (bindable.length === 1) chosen = bindable[0]!.topic;
-    }
-    if (chosen) return { topicId: chosen.topicId, isNew: false, title: chosen.title };
+    // 3) R167：彻底移除旧“程序确定性兜底”（主聊无显式锚点按最近 pending / 15 分钟已处理窗口 / 唯一 bindable 自动合并）。
+    //    主聊天区的新消息（确认卡、mark_qa_topic、普通主聊真实提问）只有命中上面对应提示的确定性路由才归并既有话题：
+    //      · R162 条件 1/2：卡片 topicId 精确绑定 / shortTitle 唯一匹配；专注页追问 messageId；卡片提交回执 messageId；
+    //      · R162 条件 3：mark_qa_topic 的 topicId 精确绑定 / title 唯一匹配既有标题（title 未命中则作为新话题短标题）。
+    //    未命中则一律按新话题独立开条，绝不因 10/15 分钟内有旧话题或仍有旧待确认而把不同话题粘在一起；
+    //    mark_qa_topic 空提示 {} 同样独立开条，绝不按时间窗/唯一可行动主题盲合并。
+    //    QaV3Options.continuationWindowMs 仅为向后兼容保留，已停用，不再读取。
     // 新建主题：标题优先级 choice shortTitle → mark title → 首条真实用户文本 → 首张已提交卡标题
     let title = shortTitle ?? markTitle;
     if (title === undefined) {
@@ -967,7 +958,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const liveMarkHints = outcomeKind === "completed" ? liveMarkPairing.hints : [];
       const finalAdmitted = livePromoted.length > 0 || focusFollowup || liveMarkHints.length > 0;
       if (!finalAdmitted) return { ignored: true as const };
-      const resolvedRoute = resolveTopicForCommit(work, turn, livePromoted, liveMarkHints, at, agentId);
+      const resolvedRoute = resolveTopicForCommit(work, turn, livePromoted, liveMarkHints, agentId);
       const isNew = resolvedRoute.isNew;
       if (isNew && activeCount >= QA_LIMITS.maxActiveTopics) {
         throw new QaCodeError("CAPACITY", "活跃问答主题已达上限（30 条），拒绝新开主题；请先处理已有事项");

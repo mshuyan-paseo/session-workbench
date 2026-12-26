@@ -625,7 +625,7 @@ test("R122-P01/P02/P03/P04 提示词与工具描述：choices 原规范保留并
     assert.ok(choicePrompt!.includes(token), `原确认卡片规范不得丢失「${token}」`);
   }
   assert.ok(choicePrompt!.split("\n").length <= 6, "choices 原规范仍 ≤6 行");
-  assert.ok(choicePrompt!.length <= 1050, `choices 原规范不得大幅膨胀（≤1050 字），实际 ${choicePrompt!.length}`);
+  assert.ok(choicePrompt!.length <= 1062, `choices 原规范不得大幅膨胀（R167 话题路由指引后受控上限 ≤1062 字），实际 ${choicePrompt!.length}`);
 });
 
 test("R122-S08 根会话附着 publish_qa_answer 与规范；子会话信号/background/history/工具禁用不附着", async () => {

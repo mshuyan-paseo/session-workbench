@@ -545,6 +545,16 @@ controls.seedQaV3 = (agentId, spec = {}) => {
   for (const [topicId, rounds] of Object.entries(spec.rounds ?? {})) controls.qaV3Rounds.set(`${agentId}:${topicId}`, structuredClone(rounds));
   return doc;
 };
+/**
+ * R166/R167 真实 Edge 回归：写入由真实生产 server/qa/v3 引擎生成的完整 metadata 与归档 rounds 快照，
+ * 客户端仍然只走真实生产胶囊/列表/专注页组件与 get_topic/mark_read/follow_up RPC 替身。
+ */
+controls.seedQaV3Raw = (agentId, metadata, rounds = {}) => {
+  localStorage.removeItem(metaKey(agentId));
+  controls.setAgentMetadata(agentId, structuredClone(metadata));
+  for (const [topicId, list] of Object.entries(rounds)) controls.qaV3Rounds.set(`${agentId}:${topicId}`, structuredClone(list));
+  return readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
+};
 controls.qaV3Doc = agentId => readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
 function doQaV3Rpc(input) {
   const action = input.action;

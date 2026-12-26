@@ -415,9 +415,17 @@ export function choiceSubmitMessageId(agentId: string, cardId: string): string {
 }
 
 /**
+ * R167 问答话题精确路由指引：系统提示词（buildChoicePrompt）与 request_user_choices 工具描述共用同一句，
+ * 明确仅“明确延续既有问答话题”才传该话题 topicId 或相同 shortTitle；开启新讨论话题时传精炼 shortTitle，
+ * 绝不把不同讨论混进同一条。
+ */
+export const CHOICE_TOPIC_ROUTING_GUIDANCE = "仅当明确延续既有问答话题时才传该话题 topicId（或相同 shortTitle）；开启新讨论话题时传精炼的 shortTitle（如「顶部资源条样式」「会话状态规划」），不要把不同话题混进同一条。";
+
+/**
  * 主动使用提示词（派单 135-B §2.1 / R112）：仅工具实际附着时注入，≤6 行，沿用现有提示词风格。
  * 用户原话「在会话让我确认的时候」就用卡片——通用要求，不只日报。
  * R112 起把「需要用户执行操作/线下配合」与「标 waiting 前必须先发卡」升级为硬规则，并给出极简行动确认卡契约。
+ * R167 起补全话题精确路由指引（仅延续既有话题才传 topicId/相同 shortTitle；新话题传精炼 shortTitle）。
  */
 export function buildChoicePrompt(toolNames: readonly string[]): string | undefined {
   if (!toolNames.includes(CHOICES_TOOL)) return undefined;
@@ -425,7 +433,7 @@ export function buildChoicePrompt(toolNames: readonly string[]): string | undefi
   return [
     "【确认卡片工具规范】",
     `1. 用户需执行操作、线下配合（切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补充信息，必须调用 \`${CHOICES_TOOL}\` 发卡，严禁只聊天（入「问答」胶囊）；标 waiting 前必须先发卡；纯外部自动等待无需用户操作保持in_progress并在remaining写明进度、勿标waiting。模式：multi多选/single单选/text文字问答；allowNote/notePlaceholder（text必填、noteRequired默认true）。行动确认用single仅1 项：item {id:"done",label:"我已完成，请继续",defaultChecked:true} + 主动作confirm「确认并继续」(primary)，allowNote:true；已默认勾选，点一次即提交唤醒主控，不要凑假选项，不要额外传defer次动作（v3专注页底栏自带本地「暂不处理」：仅退回主会话并保留待处理状态）；仅当确实需要向主控回传明确业务否定/跳过结果（如「今天不发」「取消」）时，才传对应业务secondary动作。前因后果、背景与利弊直接写在正常聊天回复正文里（问答专注页会自动完整展示在卡片上方）；request_user_choices只填精炼的title/hint/item.label/item.description简短说明，推荐方案recommended:true置顶。`,
-    "2. 发卡先暂存，正文结束后自动入「问答」胶囊附原文下；可继续执行/派生子会话无需干等与催促；可选 topicId/shortTitle 归并，正文无需抄写或摘要。",
+    `2. 发卡先暂存，正文结束后自动入「问答」胶囊附原文下；可继续执行/派生子会话无需干等与催促，正文无需抄写或摘要。${CHOICE_TOPIC_ROUTING_GUIDANCE}`,
     hasResolve
       ? `3. 用户已在聊天中直接答复或标已解决、不再需要确认时，按 cardId 调用 \`${RESOLVE_CHOICES_TOOL}\`（answered_in_chat / withdrawn / superseded）撤回；过期卡片自动退场。`
       : "3. 用户已在聊天中直接答复或问题已解决时可直接继续；过期卡片自动退场。",

@@ -19,6 +19,7 @@ export const QA_CONTROL_RPC_NAME = "session-workbench.qa.control";
 export const QA_IMAGE_READ_RPC_NAME = "session-workbench.qa.image.read";
 export const QA_FOCUS_SCREEN_ID = "session-workbench-qa-focus";
 export const QA_FOLLOWUP_MESSAGE_PREFIX = "session-workbench:qa:follow:";
+/** R167：仅保留导出以兼容旧调用方/类型；主聊无显式锚点已停用时间窗盲合并，此常量不再参与话题归属。 */
 export const QA_CONTINUATION_WINDOW_MS = 15 * 60_000;
 /** R162：主聊真实提问的极简语义标记工具（只传短标题/归并目标，绝不抄写回答正文）。 */
 export const QA_MARK_TOOL = "mark_qa_topic";
