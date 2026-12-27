@@ -21,11 +21,9 @@ import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { launchHeadlessChromium } from "./launch-chromium.mjs";
 import { sanitizeError } from "../shared/sanitize.ts";
-import { createQaHarness, validCardInput } from "./qa/helpers.ts";
-import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview } from "../shared/qa-contract.ts";
-import { CHOICES_METADATA_KEY } from "../shared/choices.ts";
-import { qaControlRpc } from "../shared/qa-contract.ts";
-import { choicesRpc } from "../shared/choices.ts";
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry } from "./qa/helpers.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, qaControlRpc, qaImageReadRpc } from "../shared/qa-contract.ts";
+import { CHOICES_METADATA_KEY, choicesRpc } from "../shared/choices.ts";
 import { QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES } from "../shared/qa-images.ts";
 
 const OUTBOX_KEY = "session-workbench-qa-outbox";
@@ -205,6 +203,7 @@ const server = createServer(async (req, res) => {
       if (!harness) throw new Error("harness not ready");
       let result;
       if (name === qaControlRpc.name) result = await harness.callControl(input);
+      else if (name === qaImageReadRpc.name) result = await harness.callImage(input);
       else if (name === choicesRpc.name) result = await harness.choices.control(input, { paseo: harness.paseo.api });
       else result = { ok: false, code: "UNAVAILABLE", error: "unsupported RPC in R185 focus host: " + String(name) };
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -970,6 +969,189 @@ await check("R185-r2-E2E-12 纯图超时结果待确认而非失败：原图/正
     assert.equal(hostCalls(h).length, 2);
     assertMetaClean(h, [fixtures["first.png"].base64, fixtures["second.png"].base64], "pending then edited new submission");
   }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY, harnessOptions: { imageSendTimeoutMs: 180 } });
+});
+
+await check("R191-R185-R192-COMBO-E2E-13 四项组合（同步+灯箱放大+键盘避让+底栏传图）：同回合暂存→完稿提交→点原文图放大至125%关闭→弹起键盘聚焦卡片备注并选图→统一发送一次送达且契约纯净", async () => {
+  await withScenario((h) => {
+    const agent = h.paseo.ensure("a1");
+    agent.cwd = fixtureDir;
+    // 先放一条既有未读话题保证专注页打开即挂载，随后真实服务端同回合走 staged → committed
+    seed(h, [topic(1, { unreadAssistant: true, title: "四项组合前置事项" })], []);
+  }, async (page, h) => {
+    const imgFile = fixturePath("pure.png");
+    const cardInput = validCardInput({
+      title: "四项组合确认卡",
+      allowNote: true,
+      items: [
+        { id: "opt-a", label: "按方案 A 发布" },
+        { id: "opt-b", label: "暂缓发布" },
+      ],
+      actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+    });
+
+    // 1) R191 同步：同回合先 stage，公开 QA awaiting 此时不得提前出现该卡
+    h.startTurn("a1", "t-combo-4");
+    const staged = await h.requestChoices("a1", cardInput);
+    assert.equal(staged.ok, true);
+    assert.equal(staged.state, "staged");
+    const stagedMeta = h.paseo.metadataOf("a1");
+    const stagedAwaiting = Object.values(stagedMeta[QA_TOPICS_METADATA_KEY]?.topics ?? {}).flatMap(t => t.awaiting?.cardIds ?? []);
+    assert.equal(stagedAwaiting.includes(staged.cardId), false, "staged 期公开 QA 不得提前包含待提交卡");
+
+    // 完稿提交：含一张真实本地 PNG 图片与正式卡片
+    h.paseo.setTimeline("a1", [
+      userEntry("t-combo-4", 1, "请看现场截图并确认发布"),
+      assistantEntry("t-combo-4", 2, `这是现场架构图：\n\n![现场截图](${imgFile})\n\n请确认是否继续。`),
+      toolEntry("t-combo-4", 3, cardInput, { callId: "call-combo-4" }),
+    ]);
+    await h.turnAfter("a1", "t-combo-4", { kind: "completed" });
+
+    // 等新卡片和原文图片同步到达真实 Edge 页面
+    await page.waitForSelector(`[data-testid="qa-focus-card-${staged.cardId}"]`, { timeout: 6000 });
+    const thumb = page.locator('[data-testid^="qa-image-t-combo-4-"]').first();
+    await thumb.waitFor({ state: "visible", timeout: 6000 });
+
+    // 2) R191 灯箱放大：点击原文缩略图打开灯箱 → 点击 + 放大至 125% → 点击 × 关闭
+    await thumb.click();
+    await page.locator('[data-testid="qa-image-lightbox"]').waitFor({ state: "visible", timeout: 4000 });
+    await page.locator('[data-testid="qa-image-lightbox-zoom-in"]').click();
+    await page.waitForFunction(() => {
+      const pct = document.querySelector('[data-testid="qa-image-lightbox-zoom-percent"]');
+      return Boolean(pct) && pct.textContent?.trim() === "125%";
+    }, null, { timeout: 3000 });
+    await page.locator('[data-testid="qa-image-preview-close"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-image-lightbox"]'), null, { timeout: 3000 });
+
+    // 3) R192 键盘避让 + 4) R185 传图：在手机 390×844 下弹起键盘、勾选卡片填备注并附图片
+    await page.locator(`[data-testid="qa-focus-card-${staged.cardId}"] [role="checkbox"][aria-label="按方案 A 发布"]`).click();
+    await chooseFiles(page, ["card.png"]);
+    await waitRemoveCount(page, 1);
+    const noteInput = page.locator(`[data-testid="qa-focus-card-${staged.cardId}"] textarea[aria-label="补充说明"]`);
+    await noteInput.focus();
+    await noteInput.fill("四项组合备注：已看大图并附补充截图");
+    await comboSetKeyboard(page, COMBO_KEYBOARD);
+    await page.waitForFunction((cardId) => {
+      const input = document.querySelector(`[data-testid="qa-focus-card-${cardId}"] textarea[aria-label="补充说明"]`);
+      const tb = document.querySelector('[data-testid="qa-focus-toolbar"]');
+      if (!input || !tb) return false;
+      const ir = input.getBoundingClientRect();
+      const tr = tb.getBoundingClientRect();
+      return ir.bottom <= tr.top + 2;
+    }, staged.cardId, { timeout: 3000 });
+    const m = await comboLayout(page);
+    assertComboToolbarAboveKeyboard(m, COMBO_KEYBOARD, "four-way combo keyboard + image bar");
+    const noteRect = await noteInput.boundingBox();
+    assert.ok(noteRect && noteRect.y + noteRect.height <= m.toolbar.top + 2, `聚焦卡片备注位于底栏与键盘上方: ${JSON.stringify(noteRect)} toolbar.top=${m.toolbar.top}`);
+
+    // 统一发送一次送达：同时携带卡片选择、备注、底栏图片
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 6000, "four-way combo unified send");
+    const sent = hostCalls(h)[0];
+    assert.ok(sent.text.includes("session-workbench-choices"), "合并消息含卡片回执");
+    assert.ok(sent.text.includes("四项组合备注：已看大图并附补充截图"), "合并消息含卡片备注");
+    assert.deepEqual(sent.images, [{ data: fixtures["card.png"].base64, mimeType: "image/png" }], "合并消息携带真实图片");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 6000 });
+    assertMetaClean(h, [fixtures["card.png"].base64], "four-way combo send");
+  }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY, harnessOptions: { trustedImageHome: fixtureDir } });
+});
+
+await check("R156-REQ67-E2E-14 显式 defer 本地暂缓占位不渲染提交次动作；真实业务 secondary（skip_today）本地切换草稿并随唯一底栏发送提交", async () => {
+  await withScenario((h) => seed(h, [
+    topic(1, {
+      title: "R156 本地 defer 与业务次动作验证", unreadAssistant: true,
+      awaiting: { cardIds: ["c-156"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-156", callId: "call-r156", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-156", {
+    title: "确认今日是否发布",
+    actions: [
+      { id: "confirm", label: "确认发布", kind: "primary", submitsSelections: true },
+      { id: "defer", label: "暂不处理", kind: "secondary", submitsSelections: false },
+      { id: "skip_today", label: "今天不发", kind: "secondary", submitsSelections: false },
+    ],
+  })]), async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-156"]');
+    // defer 占位绝不能渲染成可提交次动作按钮
+    assert.equal(await page.locator('[data-testid="qa-focus-secondary-c-156-defer"]').count(), 0, "local defer placeholder must not render as a secondary action");
+    // 真实业务 secondary（今天不发）必须可见，点击只切本地草稿，不直接发 RPC
+    const skipBtn = page.locator('[data-testid="qa-focus-secondary-c-156-skip_today"]');
+    await skipBtn.waitFor({ state: "visible" });
+    await skipBtn.click();
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-156"]');
+    assert.equal(hostCalls(h).length, 0, "toggling business secondary stays local draft with zero host send");
+    // 统一底栏发送才提交 skip_today 动作
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 6000, "business secondary sent via unified bottom send");
+    const meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[CHOICES_METADATA_KEY].cards["c-156"].submission.action, "skip_today");
+    assert.deepEqual(meta[CHOICES_METADATA_KEY].cards["c-156"].submission.selectedIds, []);
+  });
+});
+
+await check("R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-description 且卡片真实高度稳定不跳动；已读话题收到新回合实时复位未读", async () => {
+  // Part 1: 默认多选取消到 0 项 -> 卡片高度差 ≤1px 且发送按钮带 aria-description
+  await withScenario((h) => seed(h, [
+    topic(1, {
+      title: "R195 seq70 高度与无障碍原因", unreadAssistant: true,
+      awaiting: { cardIds: ["c-195"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-195", callId: "call-r195", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-195", {
+    title: "默认多选防抖验证",
+    allowNote: false,
+    items: [
+      { id: "a", label: "确认发布", defaultChecked: true },
+      { id: "b", label: "暂不发布" },
+    ],
+    actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+  })]), async (page) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-195"]');
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-195"]');
+    const heightChecked = await page.locator('[data-testid="qa-focus-card-c-195"]').evaluate(el => Math.round(el.getBoundingClientRect().height));
+    await page.locator('[data-testid="qa-focus-card-c-195"] [role="checkbox"][aria-label="确认发布"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-card-filled-c-195"]'), null, { timeout: 3000 });
+    const heightUnchecked = await page.locator('[data-testid="qa-focus-card-c-195"]').evaluate(el => Math.round(el.getBoundingClientRect().height));
+    assert.ok(Math.abs(heightChecked - heightUnchecked) <= 1, `取消勾选到 0 项卡片真实高度必须稳定不跳动: checked=${heightChecked} unchecked=${heightUnchecked}`);
+    const sendBtn = page.locator('[data-testid="qa-followup-send"]');
+    assert.equal(await sendDisabled(page), true, "0 勾选时发送按钮禁用");
+    const desc = await sendBtn.getAttribute("aria-description");
+    assert.equal(desc, "请至少勾选一项后再提交", `禁用发送按钮必须带 aria-description: got=${desc}`);
+  });
+
+  // Part 2: 页面未关时，已标已读的话题收到新助手回合立即复位未读、✓已读按钮重新可点
+  await withScenario((h) => seed(h, [
+    topic(1, { title: "R195 seq56 持续话题", unreadAssistant: true, revision: 2, turnCount: 1, lastAssistantTurnId: "t-qa-1" }),
+  ], []), async (page, h) => {
+    const readBtn = page.locator('[data-testid="qa-mark-read"]');
+    await readBtn.waitFor({ state: "visible" });
+    await readBtn.click();
+    await page.waitForSelector('[data-testid="qa-entry-status-qa-1"]', { timeout: 4000 });
+    assert.equal(await readBtn.getAttribute("aria-disabled"), "true", "标已读后按钮暂不可点");
+
+    // 模拟同话题收到新助手回合（revision/turnCount/lastAssistantTurnId 前进且 unreadAssistant=true）
+    const meta = h.paseo.metadataOf("a1");
+    const doc = meta[QA_TOPICS_METADATA_KEY];
+    const nextNow = Math.max(Date.now(), doc.updatedAt + 50);
+    doc.topics["qa-1"] = {
+      ...doc.topics["qa-1"],
+      revision: doc.topics["qa-1"].revision + 1,
+      turnCount: doc.topics["qa-1"].turnCount + 1,
+      turnIds: [...doc.topics["qa-1"].turnIds, "t-qa-1-next"],
+      lastAssistantTurnId: "t-qa-1-next",
+      unreadAssistant: true,
+      settledAt: null,
+      updatedAt: nextNow,
+    };
+    doc.revision += 1;
+    doc.updatedAt = nextNow;
+    doc.review = deriveReview(doc, nextNow, doc.review.alertRevision + 1);
+
+    await page.waitForFunction(() => {
+      const status = document.querySelector('[data-testid="qa-entry-status-qa-1"]');
+      const btn = document.querySelector('[data-testid="qa-mark-read"]');
+      return !status && Boolean(btn) && btn.getAttribute("aria-disabled") !== "true" && !btn.disabled;
+    }, null, { timeout: 5000 });
+  });
 });
 
 /* ------------------------------ evidence + teardown ------------------------------ */

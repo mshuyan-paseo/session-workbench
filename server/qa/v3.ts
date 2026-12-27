@@ -2943,7 +2943,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     doc: QaDoc | null,
     messageId: string,
     topicRevisionHint?: number,
-    delivery: "sent" | "unknown" = "sent",
+    delivery: "sent" | "queued" | "unknown" = "sent",
     submissionId?: string,
   ): QaControlOutput => {
     const at = now();
@@ -2967,8 +2967,9 @@ export function createQaV3Handlers(options: QaV3Options) {
    * new submission. Changed content under the same identifier is rejected, never silently sent under a new key.
    */
   type ReserveImageResult =
-    | { ok: true; record: QaImageSubmissionRecord; existingSent: boolean }
-    | { ok: false; code: "IDEMPOTENCY_CONFLICT" | "SEND_UNKNOWN" | "NOT_FOUND" | "ARCHIVED" | "INTERNAL"; error: string };
+    | { ok: true; kind: "reserved"; record: QaImageSubmissionRecord; existingSent: boolean }
+    | { ok: true; kind: "already_submitted"; delivery: "sent" | "queued"; messageId: string; submissionId?: string }
+    | { ok: false; code: "IDEMPOTENCY_CONFLICT" | "SEND_UNKNOWN" | "NOT_FOUND" | "ARCHIVED" | "STALE_REVISION" | "INTERNAL"; error: string };
   const reserveImageSubmission = async (
     agentId: string,
     options: { explicitSubmissionId?: string; kind: "image" | "cards"; contentHash: string; cardIds?: readonly string[]; baseMessageId: string },
@@ -2992,7 +2993,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           if (existing && (existing.contentHash !== options.contentHash || existing.kind !== options.kind)) {
             return { ok: false, code: "IDEMPOTENCY_CONFLICT", error: "同一提交标识已绑定不同的冻结内容，请勿修改待确认内容后重发" };
           }
-          if (existing?.status === "sent") return { ok: true, record: existing, existingSent: true };
+          if (existing?.status === "sent") return { ok: true, kind: "reserved", record: existing, existingSent: true };
         } else {
           // Backward compatibility for callers that do not send submissionId: an unchanged pending/failed
           // submission resumes; after confirmed success the same content is a deliberate fresh intent.
@@ -3001,6 +3002,42 @@ export function createQaV3Handlers(options: QaV3Options) {
             if (candidate.contentHash === options.contentHash && candidate.kind === options.kind) { existing = candidate; break; }
           }
           if (existing?.status === "sent") existing = undefined;
+        }
+        // R195 seq57：带卡片提交在预占账本前先核验最新落盘 choices 状态，与 R185 幂等键统一为同一权威防重：
+        // 已完成(sent)/已入队(queued)直接幂等收敛零发送零脏账本；已撤回/已过期/部分提交/不存在直接拒绝零写账本。
+        if (options.kind === "cards" && options.cardIds && options.cardIds.length > 0 && existing?.status !== "pending") {
+          const choices = docs.choices;
+          if (!choices) return { ok: false, code: "NOT_FOUND", error: `会话 ${agentId} 没有多选卡片` };
+          if (choices.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话已归档，卡片不可提交" };
+          let acceptedCount = 0;
+          let anyQueued = false;
+          for (const cardId of options.cardIds) {
+            const card = choices.cards[cardId];
+            if (!card) return { ok: false, code: "NOT_FOUND", error: `卡片 ${cardId} 不存在` };
+            if (card.submission) {
+              const delivery = choiceDeliveryOf(card.submission);
+              if (delivery === "sent" || delivery === "queued") {
+                acceptedCount += 1;
+                if (delivery === "queued") anyQueued = true;
+                continue;
+              }
+            }
+            if (card.resolved != null) return { ok: false, code: "STALE_REVISION", error: `卡片 ${cardId} 已撤回，不可提交` };
+            if (!(card.expiresAt > at)) return { ok: false, code: "STALE_REVISION", error: `卡片 ${cardId} 已过期，不可提交` };
+          }
+          if (acceptedCount > 0 && acceptedCount < options.cardIds.length) {
+            return { ok: false, code: "STALE_REVISION", error: "批量中部分卡片已提交，无法合并重复发送" };
+          }
+          if (acceptedCount === options.cardIds.length) {
+            const firstSub = choices.cards[options.cardIds[0]!]!.submission!;
+            return {
+              ok: true,
+              kind: "already_submitted",
+              delivery: anyQueued ? "queued" : "sent",
+              messageId: firstSub.messageId,
+              ...(explicit !== undefined ? { submissionId: explicit } : {}),
+            };
+          }
         }
         const pendingOther = ledger.submissions.find(record => record.status === "pending" && record.submissionId !== existing?.submissionId);
         if (pendingOther && existing?.status !== "pending") {
@@ -3025,7 +3062,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           };
         }
         await t.write({ [QA_IMAGE_SUBMISSIONS_METADATA_KEY]: putQaImageSubmission(ledger, record, at) });
-        return { ok: true, record, existingSent: false };
+        return { ok: true, kind: "reserved", record, existingSent: false };
       });
     } catch (error) {
       return { ok: false, code: "INTERNAL", error: sanitizeText(error instanceof Error ? error.message : error) };
@@ -3260,6 +3297,9 @@ export function createQaV3Handlers(options: QaV3Options) {
         ...(kind === "cards" ? { cardIds: input.cards.map(card => card.cardId) } : {}),
       });
       if (!reservation.ok) return { ok: false, code: reservation.code, error: reservation.error };
+      if (reservation.kind === "already_submitted") {
+        return imageBatchReceipt(agentId, await readFreshQaDoc(agentId), reservation.messageId, undefined, reservation.delivery, reservation.submissionId);
+      }
       const { record, existingSent } = reservation;
       if (existingSent) {
         return imageBatchReceipt(agentId, await readFreshQaDoc(agentId), record.messageId, undefined, "sent", record.submissionId);

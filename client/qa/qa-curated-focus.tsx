@@ -31,6 +31,11 @@ import type { PluginRuntime } from "../annotations/runtime.ts";
 import type { AnnotationSession } from "../annotations/sessions.ts";
 import { EditorModal } from "../annotations/editor-modal.tsx";
 import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
+import {
+  applyMonotonicQaSnapshot, createMonotonicQaSnapshotState, deriveQaSendDisabledReason,
+  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, shouldFollowContentGrowth,
+  type MonotonicQaSnapshotState, type OptimisticReadMarker,
+} from "./qa-focus-guards.ts";
 import { useQaImages, QaImageBar, toHostImages } from "./image-attach/index.ts";
 import { QA_IMAGE_SUBMISSION_ID_REGEX, type QaHostImage, type QaImageItem } from "../../shared/qa-images.ts";
 
@@ -163,7 +168,14 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
-  const keyboardInset = useKeyboardInset(keyboardInsetRuntime);
+  const webPaneRef = useRef<any>(null);
+  const keyboardInset = useKeyboardInset(useMemo<QaKeyboardInsetRuntime>(() => ({
+    layout,
+    containerRef: webPaneRef,
+    ...(keyboardInsetRuntime ?? {}),
+  }), [layout, keyboardInsetRuntime]));
+  const keyboardHeightRef = useRef(0);
+  keyboardHeightRef.current = keyboardInset.keyboardHeight;
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
   const rpc = useRpc(qaControlRpc);
   // R185 phase 2: memory-only bottom-bar image picker (web paste/drop listeners unmount with this screen).
@@ -194,7 +206,6 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   );
   void annotationRevision;
   const annotationCleanupSkipsRef = useRef<SkippedAnnotationCleanup[]>([]);
-  const webPaneRef = useRef<any>(null);
   useEffect(() => {
     if (!annotationSession) return undefined;
     const release = annotationSession.retain();
@@ -216,9 +227,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   ), [rawQa, rawQaState, rawLegacyQaOutbox, resolvedAgentId]);
   // Public doc + private state hydrate the plugin's working view; old dirty public docs are tolerated read-only
   // until the server self-heal write removes their extras.
-  const qaDoc = qaProjection?.qa ?? null;
+  const rawQaDoc = qaProjection?.qa ?? null;
   const qaOutbox = qaProjection?.state.outbox ?? null;
-  const choicesDoc = useMemo<ChoicesDoc | null>(() => {
+  const rawChoicesDoc = useMemo<ChoicesDoc | null>(() => {
     const raw = metadata?.[CHOICES_METADATA_KEY];
     if (raw === undefined || raw === null) return null;
     const parsed = choicesDocSchema.safeParse(raw);
@@ -226,6 +237,16 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [metadata, resolvedAgentId]);
 
   const [tickNow, setTickNow] = useState(() => Date.now());
+  // R195 seq57：复用 v0.8.5 qa-focus-flow 的 docRevision 只进不退保护 + 本窗口单卡终态锁，
+  // 任何已完成/已撤回卡片收到更旧快照重放时绝不变回待确认、绝不允许再次提交。
+  const snapshotGuardRef = useRef<MonotonicQaSnapshotState | null>(null);
+  if (snapshotGuardRef.current === null) {
+    snapshotGuardRef.current = createMonotonicQaSnapshotState(resolvedAgentId);
+  }
+  const { qaDoc, choicesDoc } = useMemo(
+    () => applyMonotonicQaSnapshot(snapshotGuardRef.current!, resolvedAgentId, rawQaDoc, rawChoicesDoc, tickNow),
+    [resolvedAgentId, rawQaDoc, rawChoicesDoc, tickNow],
+  );
   useEffect(() => {
     setTickNow(Date.now());
     const earliest = qaDoc?.review.earliestExpiresAt ?? null;
@@ -343,7 +364,27 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     /** R184: only the legacy synchronous success path may mask a stale broadcast failure. Queued failures must show real send_failed. */
     allowOverrideFailed?: boolean;
   }>>({});
-  const [optimisticRead, setOptimisticRead] = useState<Record<string, true>>({});
+  const [optimisticRead, setOptimisticRead] = useState<Record<string, OptimisticReadMarker>>({});
+  // R195 seq56：页面未关时同话题收到新助手回合（revision/turnCount/lastAssistantTurnId 前进且 unread=true）
+  // 立即清理过期乐观已读，无需退出重开。
+  useEffect(() => {
+    if (!qaDoc) return;
+    setOptimisticRead(prev => {
+      let changed = false;
+      let next: Record<string, OptimisticReadMarker> | null = null;
+      for (const [id, marker] of Object.entries(prev)) {
+        if (marker.kind === "v3") {
+          const currentTopic = qaDoc.topics[id];
+          if (currentTopic && !isTopicOptimisticallyRead(currentTopic, marker)) {
+            if (!next) next = { ...prev };
+            delete next[id];
+            changed = true;
+          }
+        }
+      }
+      return changed && next ? next : prev;
+    });
+  }, [qaDoc]);
   const optimisticAppliesTo = useCallback((card: StoredChoiceCard): boolean => {
     const optimistic = optimisticCards[card.cardId];
     if (!optimistic) return false;
@@ -517,11 +558,25 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const focusedInputRef = useRef<QaFocusedInputTarget | null>(null);
   const [focusedInputState, setFocusedInputState] = useState<QaFocusedInputTarget | null>(null);
   const followInputContentHeightRef = useRef(0);
+  const userDraggingScrollRef = useRef(false);
+  const userBrowsingScrollRef = useRef(false);
   const inputScrollHandleRef = useRef<{ kind: "raf" | "timeout"; id: any } | null>(null);
   const relaxAutoPosition = useCallback(() => {
     autoPositionReleasedRef.current = true;
     autoPositionedRef.current = true;
   }, []);
+  const markUserManualDragStart = useCallback(() => {
+    relaxAutoPosition();
+    userDraggingScrollRef.current = true;
+    userBrowsingScrollRef.current = true;
+  }, [relaxAutoPosition]);
+  const markUserManualDragEnd = useCallback(() => {
+    userDraggingScrollRef.current = false;
+  }, []);
+  const markUserManualWheel = useCallback(() => {
+    relaxAutoPosition();
+    userBrowsingScrollRef.current = true;
+  }, [relaxAutoPosition]);
 
   const [cardDrafts, setCardDrafts] = useState<Record<string, QaFocusCardDraftState>>({});
   const handleDraftChange = useCallback((next: QaFocusCardDraftState) => {
@@ -549,14 +604,14 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const entry = legacyAnswerSnapshotRef.current.get(answerId);
       if (!entry) return null;
       const current = legacyAnswersNow.find(item => item.answerId === answerId);
-      const optimistic = optimisticRead[legacyAnswerTopicId(answerId)] === true;
+      const optimistic = isLegacyAnswerOptimisticallyRead(current, optimisticRead[legacyAnswerTopicId(answerId)]);
       const consumed = optimistic || !current || current.read === true;
       return { key: legacyAnswerTopicId(answerId), entry, answer: current ?? entry.answer, consumed };
     })
     .filter((item): item is { key: string; entry: LegacyAnswerInboxEntry; answer: LegacyAnswerInboxEntry["answer"]; consumed: boolean } => item !== null);
   const unreadLegacyAnswers = legacyVisibleAnswerEntries.filter(item => !item.consumed).map(item => item.answer);
   const unreadPureTopics = visibleEntries
-    .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !optimisticRead[entry.topicId])
+    .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !isTopicOptimisticallyRead(entry.topic, optimisticRead[entry.topicId]))
     .map(entry => entry.topic);
   const annotationDrafts: Annotation[] = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
   const annotationError = annotationSession?.error ?? "";
@@ -654,6 +709,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [cancelPendingInputScroll]);
   useEffect(() => () => { cancelPendingInputScroll(); }, [cancelPendingInputScroll]);
   const handleCardInputFocus = useCallback((cardId: string, topicId: string) => {
+    userBrowsingScrollRef.current = false;
     const target: QaFocusedInputTarget = { kind: "card", cardId, topicId };
     focusedInputRef.current = target;
     setFocusedInputState(target);
@@ -668,6 +724,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     }
   }, [cancelPendingInputScroll]);
   const handleFollowupInputFocus = useCallback(() => {
+    userBrowsingScrollRef.current = false;
     focusedInputRef.current = "followup";
     setFocusedInputState("followup");
     scrollFocusedInputIntoView(true);
@@ -687,6 +744,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const current = keyboardInset.keyboardHeight;
     previousKeyboardHeightRef.current = current;
     if (current > 0 && focusedInputRef.current !== null && (previous <= 0 || current > previous + 0.5)) {
+      userBrowsingScrollRef.current = false;
       scrollFocusedInputIntoView(true);
     }
   }, [keyboardInset.keyboardHeight, scrollFocusedInputIntoView]);
@@ -732,6 +790,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
   const sendDisabled = busy !== null || (pendingNotice === null && filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0 && qaImages.items.length === 0);
+  const sendDisabledReason = deriveQaSendDisabledReason({
+    sendDisabled,
+    busy,
+    pendingCards: allVisiblePending,
+    filledPendingCount: filledPending.length,
+    hasText: followText.trim().length > 0,
+    hasImages: qaImages.items.length > 0,
+    hasAnnotations: annotationDrafts.length > 0,
+  });
   const readDisabled = busy !== null || (unreadPureTopics.length === 0 && unreadLegacyAnswers.length === 0);
 
   /* --------------------- R184 terminal background failure input recovery --------------------- */
@@ -981,7 +1048,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const attemptCards = frozen.cardsPayload;
     const attemptSubmitAt = frozen.submittedAt;
     const submittedIds = new Set(attemptCards.map(card => card.cardId));
-    const legacyAnswersToConsume = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId }));
+    const legacyAnswersToConsume = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId, updatedAt: answer.updatedAt }));
     let anyDelivered = false;
     const legacySubmittedIds = new Set<string>();
     let legacyAnswersConsumed = 0;
@@ -1076,7 +1143,14 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             const pendingIds = pendingCardsFor(entry.topic).map(card => card.cardId);
             const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id));
             const pureConsumed = pendingIds.length === 0 && frozen.consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= frozen.consumeUnreadUpToSeq;
-            if (fullyByCards || pureConsumed) next[entry.topicId] = true;
+            if (fullyByCards || pureConsumed) {
+              next[entry.topicId] = {
+                kind: "v3",
+                confirmedRevision: entry.topic.revision + 1,
+                turnCount: entry.topic.turnCount,
+                lastAssistantTurnId: entry.topic.lastAssistantTurnId ?? null,
+              };
+            }
           }
           return next;
         });
@@ -1111,7 +1185,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             const answerRes: any = await legacyAnswersRpcRef.current({ agentId: resolvedAgentId, action: "mark_read", answerId: answer.answerId } as any);
             if (!answerRes || answerRes.ok !== true) throw new Error(typeof answerRes?.error === "string" ? answerRes.error : "标已读失败");
             const key = legacyAnswerTopicId(answer.answerId);
-            setOptimisticRead(prev => (prev[key] ? prev : { ...prev, [key]: true }));
+            setOptimisticRead(prev => ({ ...prev, [key]: { kind: "legacy_answer", updatedAt: answer.updatedAt } }));
             legacyAnswersConsumed += 1;
           } catch (answerError) {
             setError(formatDisplayError(answerError));
@@ -1130,7 +1204,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       ];
       const remainingPureUnreadAfterSend = visibleEntries.filter(entry => {
         if (pendingCardsFor(entry.topic).length > 0) return false;
-        if (!entry.topic.unreadAssistant || optimisticRead[entry.topicId] === true) return false;
+        if (!entry.topic.unreadAssistant || isTopicOptimisticallyRead(entry.topic, optimisticRead[entry.topicId])) return false;
         return !(v3Accepted && frozen.consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= frozen.consumeUnreadUpToSeq);
       });
       const remainingLegacyAnswers = legacyAnswersToConsume.length - legacyAnswersConsumed;
@@ -1154,15 +1228,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
     const targets = visibleEntries
-      .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !optimisticRead[entry.topicId])
+      .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !isTopicOptimisticallyRead(entry.topic, optimisticRead[entry.topicId]))
       .map(entry => entry.topic);
-    const legacyTargets = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId }));
+    const legacyTargets = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId, updatedAt: answer.updatedAt }));
     if (targets.length === 0 && legacyTargets.length === 0) return;
     relaxAutoPosition();
     setBusy("read");
     setError(null);
     try {
-      const consumed: string[] = [];
+      const consumed: Array<{ id: string; marker: OptimisticReadMarker }> = [];
       for (const target of targets) {
         try {
           const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "mark_read", topicId: target.topicId, expectedRevision: target.revision });
@@ -1170,7 +1244,18 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             setError(formatDisplayError(res?.error ?? "标已读失败"));
             break;
           }
-          consumed.push(target.topicId);
+          const receiptRev = typeof res.topicRevision === "number" && Number.isFinite(res.topicRevision)
+            ? res.topicRevision
+            : target.revision + 1;
+          consumed.push({
+            id: target.topicId,
+            marker: {
+              kind: "v3",
+              confirmedRevision: Math.max(target.revision, receiptRev),
+              turnCount: target.turnCount,
+              lastAssistantTurnId: target.lastAssistantTurnId ?? null,
+            },
+          });
         } catch (e) {
           setError(formatDisplayError(e));
           break;
@@ -1185,7 +1270,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             setError(formatDisplayError(res?.error ?? "标已读失败"));
             break;
           }
-          consumed.push(legacyAnswerTopicId(target.answerId));
+          consumed.push({
+            id: legacyAnswerTopicId(target.answerId),
+            marker: { kind: "legacy_answer", updatedAt: target.updatedAt },
+          });
         } catch (e) {
           setError(formatDisplayError(e));
           break;
@@ -1194,7 +1282,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (consumed.length > 0) {
         setOptimisticRead(prev => {
           const next = { ...prev };
-          for (const id of consumed) next[id] = true;
+          for (const item of consumed) next[item.id] = item.marker;
           return next;
         });
       }
@@ -1305,25 +1393,36 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         testID="qa-focus-scroll"
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
-        onScrollBeginDrag={relaxAutoPosition}
+        onScrollBeginDrag={markUserManualDragStart}
+        onScrollEndDrag={markUserManualDragEnd}
+        onMomentumScrollEnd={markUserManualDragEnd}
         onTouchStart={relaxAutoPosition}
-        {...({ onWheel: relaxAutoPosition } as any)}
+        {...({ onWheel: markUserManualWheel } as any)}
         style={{ flex: 1, minHeight: 0 }}
         onLayout={(event: any) => {
           const height = Number(event?.nativeEvent?.layout?.height);
           if (Number.isFinite(height) && height > 0 && height !== scrollViewportHeightRef.current) {
             const hadMeasured = scrollViewportHeightRef.current > 0;
             scrollViewportHeightRef.current = height;
-            if (hadMeasured && keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
+            if (hadMeasured && keyboardHeightRef.current > 0 && focusedInputRef.current !== null && !userDraggingScrollRef.current && !userBrowsingScrollRef.current) scrollFocusedInputIntoView(true);
           }
         }}
         onContentSizeChange={(_width: number, height: number) => {
           const nextHeight = Number(height);
           if (Number.isFinite(nextHeight) && nextHeight > 0 && nextHeight !== scrollContentHeightRef.current) {
+            const prevHeight = scrollContentHeightRef.current;
             scrollContentHeightRef.current = nextHeight;
             maybeAutoPosition(false);
-            // R192：不再因任意内容尺寸变化抢滚动（可能来自加载原文/用户浏览历史）；只有聚焦输入框自身增高
-            // （卡片 onLayout 高度增长或底栏 onContentSizeChange）才触发跟随，避免打断用户主动浏览。
+            // R192 必修 1：原文异步到达或上方内容增高把已聚焦输入框推到键盘下方时重新滚回可见；
+            // 用户正在手动拖拽或滚轮浏览历史时绝不抢滚动。
+            if (prevHeight > 0 && Math.abs(nextHeight - prevHeight) > 0.5 && shouldFollowContentGrowth({
+              hasFocusedInput: focusedInputRef.current !== null,
+              keyboardHeight: keyboardHeightRef.current,
+              userDragging: userDraggingScrollRef.current,
+              userBrowsing: userBrowsingScrollRef.current,
+            })) {
+              scrollFocusedInputIntoView(true);
+            }
           }
         }}
         contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: contentBottomPadding, gap: compact ? 18 : 24 }}
@@ -1341,7 +1440,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           const roundsState = roundsByTopic[entry.topicId];
           const entriesCards = cardsForEntry(entry);
           const remainingPending = pendingCardsFor(topic);
-          const consumed = optimisticRead[entry.topicId] === true || (!topic.unreadAssistant && remainingPending.length === 0);
+          const consumed = isTopicOptimisticallyRead(topic, optimisticRead[entry.topicId]) || (!topic.unreadAssistant && remainingPending.length === 0);
           return (
             <View
               key={entry.topicId}
@@ -1351,8 +1450,18 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 const y = Number(layoutValue?.y);
                 const height = Number(layoutValue?.height);
                 if (Number.isFinite(y) && Number.isFinite(height)) {
+                  const prevEntry = entryOffsetsRef.current[entry.topicId];
                   entryOffsetsRef.current[entry.topicId] = { y, height };
                   maybeAutoPosition(false);
+                  const target = focusedInputRef.current;
+                  if (prevEntry && Math.abs(y - prevEntry.y) > 0.5 && target !== null && target !== "followup" && target.topicId === entry.topicId && shouldFollowContentGrowth({
+                    hasFocusedInput: true,
+                    keyboardHeight: keyboardHeightRef.current,
+                    userDragging: userDraggingScrollRef.current,
+                    userBrowsing: userBrowsingScrollRef.current,
+                  })) {
+                    scrollFocusedInputIntoView(true);
+                  }
                 }
               }}
               style={{ width: "100%", gap: compact ? 10 : 12, position: "relative" }}
@@ -1405,6 +1514,17 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                         if (previous && height > previous.height + 0.5) {
                           const target = focusedInputRef.current;
                           if (target !== null && target !== "followup" && target.kind === "card" && target.cardId === card.cardId) {
+                            userBrowsingScrollRef.current = false;
+                            scrollFocusedInputIntoView(true);
+                          }
+                        } else if (previous && Math.abs(y - previous.y) > 0.5) {
+                          const target = focusedInputRef.current;
+                          if (target !== null && target !== "followup" && target.kind === "card" && target.cardId === card.cardId && shouldFollowContentGrowth({
+                            hasFocusedInput: true,
+                            keyboardHeight: keyboardHeightRef.current,
+                            userDragging: userDraggingScrollRef.current,
+                            userBrowsing: userBrowsingScrollRef.current,
+                          })) {
                             scrollFocusedInputIntoView(true);
                           }
                         }
@@ -1451,8 +1571,18 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 const y = Number(layoutValue?.y);
                 const height = Number(layoutValue?.height);
                 if (Number.isFinite(y) && Number.isFinite(height)) {
+                  const prevEntry = entryOffsetsRef.current[legacyTopicKey];
                   entryOffsetsRef.current[legacyTopicKey] = { y, height };
                   maybeAutoPosition(false);
+                  const target = focusedInputRef.current;
+                  if (prevEntry && Math.abs(y - prevEntry.y) > 0.5 && target !== null && target !== "followup" && target.topicId === legacyTopicKey && shouldFollowContentGrowth({
+                    hasFocusedInput: true,
+                    keyboardHeight: keyboardHeightRef.current,
+                    userDragging: userDraggingScrollRef.current,
+                    userBrowsing: userBrowsingScrollRef.current,
+                  })) {
+                    scrollFocusedInputIntoView(true);
+                  }
                 }
               }}
               style={{ width: "100%", gap: compact ? 10 : 12, position: "relative" }}
@@ -1476,6 +1606,17 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                     if (previous && height > previous.height + 0.5) {
                       const target = focusedInputRef.current;
                       if (target !== null && target !== "followup" && target.kind === "card" && target.cardId === card.cardId) {
+                        userBrowsingScrollRef.current = false;
+                        scrollFocusedInputIntoView(true);
+                      }
+                    } else if (previous && Math.abs(y - previous.y) > 0.5) {
+                      const target = focusedInputRef.current;
+                      if (target !== null && target !== "followup" && target.kind === "card" && target.cardId === card.cardId && shouldFollowContentGrowth({
+                        hasFocusedInput: true,
+                        keyboardHeight: keyboardHeightRef.current,
+                        userDragging: userDraggingScrollRef.current,
+                        userBrowsing: userBrowsingScrollRef.current,
+                      })) {
                         scrollFocusedInputIntoView(true);
                       }
                     }
@@ -1616,6 +1757,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               testID="qa-followup-send"
               accessibilityRole="button"
               accessibilityLabel="发送"
+              accessibilityHint={sendDisabledReason}
+              {...(Platform.OS === "web" && sendDisabledReason ? { "aria-description": sendDisabledReason } as any : {})}
               disabled={sendDisabled}
               onPress={() => { void sendBatch(); }}
               style={({ pressed }: any) => ({

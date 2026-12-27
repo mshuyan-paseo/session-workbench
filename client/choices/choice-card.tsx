@@ -1083,10 +1083,17 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           })}
         </View>
       ) : null}
-      {focusMode && interactiveNow && draftFilled ? (
-        <Text testID={`qa-focus-card-filled-${view.cardId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>
-          将一并发送
-        </Text>
+      {focusMode && interactiveNow ? (
+        <View
+          testID={`qa-focus-card-status-slot-${view.cardId}`}
+          style={{ minHeight: smLineH, justifyContent: "center", flexShrink: 0 }}
+        >
+          {draftFilled ? (
+            <Text testID={`qa-focus-card-filled-${view.cardId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>
+              将一并发送
+            </Text>
+          ) : null}
+        </View>
       ) : null}
       {error && !focusMode ? <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>{error}</Text> : null}
     </View>

@@ -19,7 +19,55 @@ export const QA_KEYBOARD_PRE_SHRINK_WINDOW_MS = 600;
 /** R2 F-03：容器收缩量与键盘通知高度的容差（px）与比例下限，满足任一即认定系统 adjustResize 已完成收缩。 */
 export const QA_KEYBOARD_ADJUST_RESIZE_TOLERANCE_PX = 48;
 export const QA_KEYBOARD_ADJUST_RESIZE_RATIO = 0.75;
+/** R192 必修 2：iOS 全面屏底部安全区合理上限（典型 20~34px），用于从实测容器底边距辨别安全区而不误伤非全屏弹窗。 */
+export const QA_IOS_SAFE_AREA_BOTTOM_MAX_PX = 64;
 export type QaKeyboardSource = "none" | "native" | "visualViewport";
+
+export interface QaIosSafeAreaBottomInput {
+  readonly platform?: string | null;
+  /** 显式传入的底部安全区（含 0）；只要为有限非负数即作为最高优先级权威值。 */
+  readonly explicitSafeAreaBottom?: number;
+  /** 宿主 layout.safeAreaInsets.bottom / layout.insets.bottom。 */
+  readonly layoutInsetsBottom?: number | null;
+  /** iOS 容器经 measureInWindow 实测的底边坐标 y + height。 */
+  readonly containerBottomInWindow?: number | null;
+  /** 当前窗口高度。 */
+  readonly windowHeight?: number | null;
+}
+
+/** 安全提取宿主 layout 对象中的底部安全区（支持 safeAreaInsets.bottom 与 insets.bottom）。 */
+export function extractLayoutSafeAreaBottom(layout: unknown): number | null {
+  if (!layout || typeof layout !== "object") return null;
+  const obj = layout as { safeAreaInsets?: { bottom?: unknown } | null; insets?: { bottom?: unknown } | null };
+  const raw = obj.safeAreaInsets?.bottom ?? obj.insets?.bottom;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return roundPx(raw);
+}
+
+/**
+ * R192 必修 2：统一推导 iOS 键盘避让应扣除的底部安全区（键盘高度与安全区只计一次）。
+ *  1) 显式 runtime.safeAreaBottom（含 0）最高优先，不覆盖显式调用方契约；
+ *  2) 宿主 layout.safeAreaInsets.bottom / layout.insets.bottom 其次；
+ *  3) iOS 原生上用容器 measureInWindow 实测的底边与窗口底边差值（[1, 64]px）精确扣除外层 SafeAreaView 留白，
+ *     外层撤回安全区使底边贴屏底时自动归 0，非全面屏/Android/Web 零误扣。
+ */
+export function inferIosSafeAreaBottom(input: QaIosSafeAreaBottomInput): number {
+  if (typeof input.explicitSafeAreaBottom === "number" && Number.isFinite(input.explicitSafeAreaBottom) && input.explicitSafeAreaBottom >= 0) {
+    return roundPx(input.explicitSafeAreaBottom);
+  }
+  const platform = typeof input.platform === "string" ? input.platform.toLowerCase() : "";
+  if (platform !== "ios") return 0;
+  if (typeof input.layoutInsetsBottom === "number" && Number.isFinite(input.layoutInsetsBottom) && input.layoutInsetsBottom > 0) {
+    return roundPx(Math.min(input.layoutInsetsBottom, QA_IOS_SAFE_AREA_BOTTOM_MAX_PX));
+  }
+  const winH = typeof input.windowHeight === "number" && Number.isFinite(input.windowHeight) && input.windowHeight > 0 ? input.windowHeight : 0;
+  const bottom = typeof input.containerBottomInWindow === "number" && Number.isFinite(input.containerBottomInWindow) && input.containerBottomInWindow > 0 ? input.containerBottomInWindow : 0;
+  if (winH > 0 && bottom > 0) {
+    const gap = roundPx(winH - bottom);
+    if (gap >= 1 && gap <= QA_IOS_SAFE_AREA_BOTTOM_MAX_PX) return gap;
+  }
+  return 0;
+}
 
 export interface QaNativeLayoutGeometry {
   readonly windowHeight: number;

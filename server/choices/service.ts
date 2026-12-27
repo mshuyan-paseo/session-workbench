@@ -981,7 +981,7 @@ export class ChoiceService {
       kind: "pending"; state: BatchRuntimeState;
       attempts: Array<{ key: string; attempt: DeliveryAttempt }>;
     };
-    type PreparedBatch = { kind: "sent"; messageId: string; text: string; views: ChoiceCardView[] } | PendingBatch;
+    type PreparedBatch = { kind: "sent"; delivery: "sent" | "queued"; messageId: string; text: string; views: ChoiceCardView[] } | PendingBatch;
     const prepared = await this.store.transaction(agentId, async (): Promise<PreparedBatch> => {
       const doc = await this.store.readDocLocked(agentId);
       if (!doc) throw new Error(`会话 ${agentId} 没有多选卡片`);
@@ -989,19 +989,26 @@ export class ChoiceService {
       const now = Date.now();
       const activeRuntime = this.batchRuntimeByAgent.get(agentId);
       if (activeRuntime?.phase === "sending") throw new Error("批量提交正在发送中，请稍候");
-      let sentCount = 0;
+      let acceptedCount = 0;
+      let anyQueued = false;
       for (const item of items) {
         const existing = doc.cards[item.cardId];
-        if (existing?.submission && choiceDeliveryOf(existing.submission) === "sent") sentCount += 1;
+        if (!existing?.submission) continue;
+        const delivery = choiceDeliveryOf(existing.submission);
+        if (delivery === "sent" || delivery === "queued") {
+          acceptedCount += 1;
+          if (delivery === "queued") anyQueued = true;
+        }
       }
-      if (sentCount > 0 && sentCount < items.length) throw new Error("批量中部分卡片已提交，无法合并重复发送");
-      if (sentCount === items.length) {
-        // Whole batch already durably delivered: idempotent zero-write zero-send.
+      if (acceptedCount > 0 && acceptedCount < items.length) throw new Error("批量中部分卡片已提交，无法合并重复发送");
+      if (acceptedCount === items.length) {
+        // Whole batch already durably accepted (sent or queued): idempotent zero-write zero-send.
         const views = items.map(item => deriveChoiceCardView(doc.cards[item.cardId]!, now, false));
-        const messageId = doc.cards[items[0]!.cardId]!.submission!.messageId;
-        const stored = this.batchPayloads.get(messageId);
+        const firstSub = doc.cards[items[0]!.cardId]!.submission!;
+        const messageId = firstSub.messageId;
+        const stored = this.batchPayloads.get(messageId) ?? firstSub.queuedPayloadText;
         const textOut = stored ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
-        return { kind: "sent", messageId, text: textOut, views };
+        return { kind: "sent", delivery: anyQueued ? "queued" : "sent", messageId, text: textOut, views };
       }
       const drafts: DraftEntry[] = [];
       for (const item of items) {

@@ -350,14 +350,26 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
     setCardUi(prev => (cardUiEquals(prev, next) ? prev : next));
   }, []);
 
-  const initialKey = initialTopicId || activeIds[0] || "";
+  const paramsRouteKey = `${resolvedAgentId}\u0000${initialTopicId}`;
+  const lastParamsRouteKeyRef = useRef(paramsRouteKey);
   useEffect(() => {
-    // 宿主以全新 params 复用同一 screen 时按新打开目标重建；内部原地顺切不改 params，不会触发这里。
-    if (flowRef.current.terminated || flowRef.current.currentId === initialKey) return;
-    const next = createQaFocusFlow(initialKey, activeIdsRef.current, topicRevisionsRef.current, docRevisionRef.current);
-    flowRef.current = next;
-    setFlowState(next);
-  }, [initialKey]);
+    // R195 seq34：仅当宿主传入全新 params（agentId 或显式 topicId 变化）时重建流转状态；
+    // 或初始无条目（currentId===""）首次等到异步 activeIds[0] 到达时初始化一次。
+    // 绝不在已有活跃条目提交/标已读后因 activeIds[0] 变空而重置 flowState（否则会抹掉 seenActive 阻止自动回主并卡死）。
+    if (lastParamsRouteKeyRef.current !== paramsRouteKey) {
+      lastParamsRouteKeyRef.current = paramsRouteKey;
+      const nextId = initialTopicId || activeIdsRef.current[0] || "";
+      const next = createQaFocusFlow(nextId, activeIdsRef.current, topicRevisionsRef.current, docRevisionRef.current);
+      flowRef.current = next;
+      setFlowState(next);
+      return;
+    }
+    if (!flowRef.current.terminated && flowRef.current.currentId === "" && activeIds.length > 0) {
+      const next = createQaFocusFlow(activeIds[0]!, activeIds, topicRevisionsRef.current, docRevisionRef.current);
+      flowRef.current = next;
+      setFlowState(next);
+    }
+  }, [paramsRouteKey, initialTopicId, activeIds]);
 
   const scrollRef = useRef<any>(null);
   const scrolledTopicRef = useRef<string | null>(null);
@@ -722,6 +734,15 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
   }), [preview, manualLeave, hasPending, cardUi.canSubmit, busy, followUp]);
 
   if (!topic && !(legacyChoiceId !== null && legacyCard) && !(legacyAnswerId !== null && legacyAnswer)) {
+    // R195 seq34：已成功消费并触发自动回主（terminated=true）时，旧条目已从 metadata 移除属正常完成态，
+    // 绝不渲染「该问答事项不存在或暂不可用」错误页误导用户。
+    if (flowState.terminated) {
+      return (
+        <View testID="qa-focus-screen" style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, alignItems: "center", justifyContent: "center", padding: 24 }}>
+          <Text testID="qa-focus-returning" style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH, textAlign: "center" }}>正在返回主会话…</Text>
+        </View>
+      );
+    }
     return (
       <View testID="qa-focus-screen" style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, alignItems: "center", justifyContent: "center", padding: 24 }}>
         <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: lineH, textAlign: "center" }}>该问答事项不存在或暂不可用</Text>
@@ -1124,10 +1145,21 @@ export function QaFocusScreen(props: QaFocusScreenProps) {
   const agentIdForRoute = (p.agentId as string | undefined) ?? "";
   const metadata = useAgent(agentIdForRoute, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
   const rawQa = metadata ? metadata[QA_TOPICS_METADATA_KEY] : undefined;
-  const legacyOnly = (rawQa === undefined || rawQa === null)
+  const hasV3QaKey = rawQa !== undefined && rawQa !== null;
+  const legacyOnlyNow = !hasV3QaKey
     && metadata !== undefined && metadata !== null
     && (metadata[CHOICES_METADATA_KEY] !== undefined || metadata[QA_ANSWERS_METADATA_KEY] !== undefined);
-  if (initialTopicId.startsWith("legacy-choice-") || initialTopicId.startsWith("legacy-answer-") || legacyOnly) {
+  // R195 seq34：打开时一旦进入纯旧版兼容链（无 v3 键），在同一 agentId 未出现 v3 键前保持挂载 QaLegacyFocusScreen，
+  // 防止最后一条旧数据提交/标已读清空键时中途卸载并切到 QaCuratedFocusScreen 误显「该问答事项不存在或暂不可用」。
+  const stickyLegacyRef = useRef<{ agentId: string; active: boolean }>({ agentId: agentIdForRoute, active: legacyOnlyNow });
+  if (stickyLegacyRef.current.agentId !== agentIdForRoute) {
+    stickyLegacyRef.current = { agentId: agentIdForRoute, active: legacyOnlyNow };
+  } else if (hasV3QaKey) {
+    stickyLegacyRef.current.active = false;
+  } else if (legacyOnlyNow) {
+    stickyLegacyRef.current.active = true;
+  }
+  if (initialTopicId.startsWith("legacy-choice-") || initialTopicId.startsWith("legacy-answer-") || legacyOnlyNow || stickyLegacyRef.current.active) {
     return <QaLegacyFocusScreen {...props} />;
   }
   return <QaCuratedFocusScreen {...props} />;

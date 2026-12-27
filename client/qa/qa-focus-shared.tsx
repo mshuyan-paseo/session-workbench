@@ -10,8 +10,8 @@ import type { PluginRuntime } from "../annotations/runtime.ts";
 import { attachSelectionMenu, type SelectionMenuHandle } from "../annotations/native-selection-menu.ts";
 import {
   QA_KEYBOARD_PRE_SHRINK_WINDOW_MS, acknowledgeNativeKeyboardShown, applyNativeLayoutHeight,
-  applyWindowHeightChange, createNativeLayoutGeometry, expireNativeKeyboardShrink, extractWindowHeight,
-  nextNativeKeyboardHeight, qaKeyboardEventNames, readWebViewport, resolveKeyboardInset,
+  applyWindowHeightChange, createNativeLayoutGeometry, expireNativeKeyboardShrink, extractLayoutSafeAreaBottom, extractWindowHeight,
+  inferIosSafeAreaBottom, nextNativeKeyboardHeight, qaKeyboardEventNames, readWebViewport, resolveKeyboardInset,
   type QaKeyboardResolution, type QaNativeLayoutGeometry, type QaWebViewportMetrics,
 } from "./qa-keyboard-inset.ts";
 
@@ -31,8 +31,12 @@ export interface QaKeyboardInsetRuntime {
   onWindowResize?: ((listener: (height: number) => void) => (() => void) | QaKeyboardSubscription | undefined | void) | null;
   /** R2 F-03 仅测试注入；无键盘态可疑预收缩保留基准的最长窗口（默认 600ms）。 */
   preShrinkWindowMs?: number;
-  /** 调用方已由底部安全区扣除的高度（无则 0）。 */
+  /** 调用方已由底部安全区扣除的高度（无则自动按 layout/iOS 容器实测底边距推导，绝不重复计入）。 */
   safeAreaBottom?: number;
+  /** R192 必修 2：宿主 layout（若含 safeAreaInsets.bottom / insets.bottom 则直接采用）。 */
+  layout?: unknown;
+  /** R192 必修 2：根容器 ref（iOS 原生经 measureInWindow 实测容器底边离屏底距离，安全区只计一次）。 */
+  containerRef?: { current: any };
 }
 export interface QaKeyboardInsetResult extends QaKeyboardResolution {
   /** 与 paddingBottom 同值别名，便于调用处语义化。 */
@@ -74,7 +78,10 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
   const keyboard = hasRuntimeKey("keyboard") ? runtime!.keyboard : ((ReactNative as any)?.Keyboard as QaKeyboardInsetRuntime["keyboard"]);
   const globalObject = globalThis as any;
   const win = hasRuntimeKey("windowObject") ? runtime!.windowObject : (typeof globalObject.window !== "undefined" ? globalObject.window : null);
-  const safeAreaBottom = runtime?.safeAreaBottom ?? 0;
+  const hasExplicitSafeAreaBottom = hasRuntimeKey("safeAreaBottom") && typeof runtime!.safeAreaBottom === "number";
+  const explicitSafeAreaBottom = hasExplicitSafeAreaBottom ? runtime!.safeAreaBottom : undefined;
+  const layoutInsetsBottom = extractLayoutSafeAreaBottom(runtime?.layout);
+  const containerRef = runtime?.containerRef;
   const isNative = platform === "ios" || platform === "android";
   const hasCustomWindowHeight = hasRuntimeKey("windowHeight");
   const hasCustomScreenHeight = hasRuntimeKey("screenHeight");
@@ -93,6 +100,20 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
   const [geometry, setGeometry] = useState<QaNativeLayoutGeometry>(() => createNativeLayoutGeometry(initialWindowHeight));
   const geometryRef = useRef(geometry);
   geometryRef.current = geometry;
+  const [measuredBottomInWindow, setMeasuredBottomInWindow] = useState<number | null>(null);
+  const measureIosContainerBottom = useCallback(() => {
+    if (platform !== "ios" || hasExplicitSafeAreaBottom) return;
+    const node = containerRef?.current;
+    if (!node || typeof node.measureInWindow !== "function") return;
+    try {
+      node.measureInWindow((_x: number, y: number, _w: number, h: number) => {
+        if (typeof y === "number" && Number.isFinite(y) && y >= 0 && typeof h === "number" && Number.isFinite(h) && h > 0) {
+          const nextBottom = y + h;
+          setMeasuredBottomInWindow(prev => (prev === nextBottom ? prev : nextBottom));
+        }
+      });
+    } catch { /* 老宿主/非原生替身无 measureInWindow 时保持静默降级 */ }
+  }, [platform, hasExplicitSafeAreaBottom, containerRef]);
 
   const updateGeometry = useCallback((updater: (prev: QaNativeLayoutGeometry) => QaNativeLayoutGeometry) => {
     setGeometry(prev => {
@@ -168,6 +189,7 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
           if (next > 0) {
             updateGeometry(prev => acknowledgeNativeKeyboardShown(prev));
           }
+          measureIosContainerBottom();
           if (next === previous) return;
           nativeHeightRef.current = next;
           setNativeHeight(next);
@@ -231,19 +253,28 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
       if (prev.containerHeight === height) return prev;
       return { ...prev, containerHeight: height };
     });
-  }, [isNative, updateGeometry]);
+    measureIosContainerBottom();
+  }, [isNative, updateGeometry, measureIosContainerBottom]);
+
+  const effectiveSafeAreaBottom = inferIosSafeAreaBottom({
+    platform,
+    explicitSafeAreaBottom,
+    layoutInsetsBottom,
+    containerBottomInWindow: measuredBottomInWindow,
+    windowHeight: geometry.windowHeight,
+  });
 
   const resolution = useMemo(() => resolveKeyboardInset({
     platform,
     nativeKeyboardHeight: nativeHeight,
     containerHeight: geometry.containerHeight,
     baselineHeight: geometry.baselineHeight,
-    safeAreaBottom,
+    safeAreaBottom: effectiveSafeAreaBottom,
     windowInnerHeight: viewport.innerHeight,
     viewportHeight: viewport.present ? viewport.height : null,
     viewportOffsetTop: viewport.offsetTop,
     viewportPresent: viewport.present,
-  }), [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, safeAreaBottom, viewport]);
+  }), [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, effectiveSafeAreaBottom, viewport]);
   return {
     ...resolution,
     inset: resolution.paddingBottom,
