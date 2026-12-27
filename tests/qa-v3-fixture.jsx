@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import { registerQaV3 } from '../client/qa/index.ts';
 import { registerChoiceTimeline } from '../client/choices/timeline.tsx';
+import { PendingChoicesPill } from '../client/choices/pending-choices.tsx';
+import { listChoiceDraftKeys } from '../client/choices/draft-store.ts';
 import { controls, theme, layout, HostContext, useFixtureRevision, ComposerPill } from 'choices-test-host';
 import { SessionRegistry } from '../client/annotations/sessions.ts';
 import { AnnotationStore } from '../shared/store.ts';
@@ -26,6 +28,10 @@ controls.qaV3Pill = null;
 controls.qaV3Screens = new Map();
 controls.qaV3Footers = [];
 controls.qaV3MountUnderlyingPill = false;
+// R183 r2：F-03 五类保护迁移到仍在使用完整表单的待处理面板（生产 PendingChoicesPill/PendingChoicesPanel + ChoiceCardSurface）；
+// 仅当 R183 r2 用例显式开启时额外渲染遗留待处理胶囊，既有 R145/R161/R174 测试保持默认关闭零影响。
+controls.qaV3LegacyPillEnabled = false;
+controls.draftKeys = () => listChoiceDraftKeys();
 // R170：测试宿主在浏览器内提供真实批注持久化 RPC 的内存替身，与生产同一 SessionRegistry/store/sync。
 const annotationRaw = new Map();
 const annotationSeq = new Map();
@@ -176,6 +182,7 @@ function App() {
   }
   const Pill = controls.qaV3Pill?.Component;
   const Footer = controls.qaV3Footers[0]?.Component;
+  const LegacyPill = controls.qaV3LegacyPillEnabled ? PendingChoicesPill : null;
   const commonProps = { agentId: 'a1', workspaceId: 'w1', host, theme: liveTheme, layout: liveLayout, openScreen };
   const PopoverContent = popover;
   return (
@@ -201,6 +208,7 @@ function App() {
         >
           <div data-testid="qa-v3-pills" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             {Pill ? <Pill {...commonProps} openPopover={Content => setPopover(() => Content)} /> : null}
+            {LegacyPill ? <LegacyPill {...commonProps} openPopover={Content => setPopover(() => Content)} /> : null}
           </div>
         </section>
         <section style={{ flex: '1 1 auto', display: 'flex', flexDirection: 'column', gap: 10, padding: compact ? '4px 2px' : '8px 4px', minHeight: 0 }}>

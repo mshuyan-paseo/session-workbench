@@ -333,6 +333,8 @@ test("R183 结构 发送中在途: 仍为紧凑摘要并显示「发送中…」
   expect(joined).not.toContain("发送所选 · 1 项");
   expect(joined).not.toContain("在途备注");
   expectNoLegacyTimelineChrome(r);
+  const sendingSubtitle = byTestID(r, `choice-timeline-subtitle-${CALL_ID}`)[0];
+  expect(flatStyle(sendingSubtitle).color, "发送中副信息不得使用 accent 前景色，改用中性 foregroundMuted 令牌").toBe(theme.colors.foregroundMuted);
   expect(pressableByLabel(r, "重试")).toBeUndefined();
   expect(pressableByLabel(r, "发送所选")).toBeUndefined();
   await press(pressableByLabel(r, "去问答处理 →"));

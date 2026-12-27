@@ -106,7 +106,7 @@ test("R183 摘要: sending 仍在途——只显示发送中…，绝不冒充�
   }));
   assert.equal(sending.kind, "pending");
   assert.equal(sending.kind === "pending" ? sending.subtitle : "", "发送中…");
-  assert.equal(sending.kind === "pending" ? sending.tone : "", "accent");
+  assert.equal(sending.kind === "pending" ? sending.tone : "", "muted", "发送中…必须使用中性高对比副信息色调，禁止 accent 前景色");
   assert.equal(sending.kind === "pending" ? sending.actionLabel : "", TIMELINE_OPEN_QA_LABEL);
   assert.equal(sending.kind === "pending" ? sending.action : "", "open");
 });

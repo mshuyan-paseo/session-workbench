@@ -16,10 +16,14 @@ import { makeDailyReportInput, makePlainChoicesInput } from './choices-sample.mj
  *  - awaiting/send_failed 待处理态：标题 + 一行浅灰/浅红副信息 + 圆润药丸「去问答处理 →」/「去重试 →」；
  *    药丸 borderRadius 999 / accent 底 / accentForeground 字 / opacity 1，桌面高 30、手机高 36；
  *  - 点击药丸经真实 registerChoiceTimeline 闭包 client.openScreen 路由到真实 QaFocusScreen：页内完整
- *    ChoiceCardSurface（选项、备注输入、操作）零回归；send_failed 亦可直达专注页重试；
+ *    ChoiceCardSurface 选项/备注/操作保持可用；send_failed 亦可直达专注页重试；
  *  - 终态 submitted/resolved/expired/archived 收为单行浅灰回执条（surface1 轻框，桌面 36 / 手机 40px）；
- *  - sending 在途仍只显示「发送中…」，绝不冒充已提交/发送失败；
- *  - 浅/深主题可读性扫描达标、零 pageerror/console.error/横向溢出，证据截图存仓外。
+ *  - sending 在途仍只显示「发送中…」，绝不冒充已提交/发送失败；R183 r2 起副信息使用中性 foregroundMuted，
+ *    浅/深主题正文/副信息/药丸/回执均做明确数值对比度 ≥4.5:1 断言（修复 r1 仅用 accent、深色仅 2.83:1 的漏测）；
+ *  - 桌面/手机 × 浅/深可读性矩阵均含 sending；三套矩阵分别为本文件桌面矩阵、本文件手机矩阵、choices-native 矩阵；
+ *  - 浅/深主题可读性扫描对已覆盖状态无违规、零 pageerror/console.error/横向溢出，证据截图存仓外；
+ *  - R183 r2 追加 fullFormSuite（6 checks）：在途防重+按钮定宽、send_failed 同载荷重试 messageId、RPC 报错脱敏、
+ *    并发首写获胜一条消息、跨页第二页实时已提交，全部迁移至待处理面板/问答专注页仍使用完整 ChoiceCardSurface 的入口。
  * 宿主替身 tests/qa-v3-fixture.jsx 同时挂载真实生产 registerChoiceTimeline 与 registerQaV3。
  */
 const bundle = await build({
@@ -57,6 +61,22 @@ async function check(name, fn) {
 const QA_SCREEN = 'session-workbench-qa-focus';
 const CHOICES_KEY = 'session-workbench-choices';
 const rgb = hex => { const [r, g, b] = hexToRgb(hex); return `rgb(${r}, ${g}, ${b})`; };
+function parseCssRgb(value) {
+  const m = /^rgba?\(([^)]+)\)$/i.exec(String(value ?? '').trim());
+  if (!m) throw new Error(`无法解析计算颜色: ${value}`);
+  const parts = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
+  assert.equal(parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite), true, `无法解析计算颜色: ${value}`);
+  return parts.slice(0, 3);
+}
+function luminanceOf(rgbTriplet) {
+  const channel = value => { const s = Math.max(0, Math.min(255, value)) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+  return 0.2126 * channel(rgbTriplet[0]) + 0.7152 * channel(rgbTriplet[1]) + 0.0722 * channel(rgbTriplet[2]);
+}
+function contrastRatio(fgCss, bgCss) {
+  const a = luminanceOf(parseCssRgb(fgCss));
+  const b = luminanceOf(parseCssRgb(bgCss));
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
 const card = page => page.locator('[data-testid^="choice-card-"]').first();
 const cards = page => page.locator('[data-testid^="choice-card-"]');
 const focusHost = page => page.locator(`[data-testid="qa-v3-screen-host"][data-screen="${QA_SCREEN}"]`);
@@ -254,10 +274,14 @@ async function assertPendingVisual(page, { title, subtitle, action = '去问答�
   assert.ok(m.title, '应有精简标题节点');
   assert.equal(m.title.fontWeight, '600');
   assert.equal(m.title.color, rgb(tokens.colors.foreground));
+  const titleContrast = contrastRatio(m.title.color, m.style.backgroundColor);
+  assert.ok(titleContrast >= 4.5, `标题文字对比度须≥4.5:1: ${titleContrast.toFixed(2)}`);
   assert.ok(Math.abs(m.title.height - (parseFloat(m.title.lineHeight) * Math.round(m.title.height / parseFloat(m.title.lineHeight)))) < 1.5, '标题行整洁');
   assert.ok(m.title.height <= parseFloat(m.title.lineHeight) * 2 + 1, `标题最多两行: ${m.title.height}/${m.title.lineHeight}`);
   assert.ok(m.subtitle, '应有一行极轻副信息');
   assert.equal(m.subtitle.fontWeight, danger ? '600' : '400');
+  const subtitleContrast = contrastRatio(m.subtitle.color, m.style.backgroundColor);
+  assert.ok(subtitleContrast >= 4.5, `副信息文字对比度须≥4.5:1（${subtitle} / ${mode}）: ${m.subtitle.color} on ${m.style.backgroundColor} = ${subtitleContrast.toFixed(2)}`);
   assert.equal(m.subtitle.color, danger ? rgb(tokens.colors.statusDanger) : rgb(tokens.colors.foregroundMuted));
   assert.ok(m.subtitle.height <= parseFloat(m.subtitle.lineHeight) + 1.5, '副信息单行');
   assert.ok(m.button, '应有圆润药丸按钮');
@@ -269,6 +293,8 @@ async function assertPendingVisual(page, { title, subtitle, action = '去问答�
   assert.ok(Math.abs(m.button.height - (compact ? 36 : 30)) <= 0.6, `药丸高度应 ${compact ? 36 : 30}px: ${m.button.height}`);
   assert.equal(m.buttonText.color, rgb(tokens.colors.accentForeground));
   assert.equal(m.buttonText.fontWeight, '600');
+  const buttonContrast = contrastRatio(m.buttonText.color, m.button.backgroundColor);
+  assert.ok(buttonContrast >= 4.5, `药丸文字对比度须≥4.5:1: ${buttonContrast.toFixed(2)}`);
   return m;
 }
 
@@ -288,6 +314,8 @@ async function assertReceipt(page, expected, { mode = 'light', compact = false }
   assert.ok(m.rect.height <= 44.5, `终态回执必须≤44.5px 仅约 36~44px: ${m.rect.height}`);
   assert.ok(m.receipt, '应有回执文本节点');
   assert.equal(m.receipt.color, rgb(tokens.colors.foregroundMuted));
+  const receiptContrast = contrastRatio(m.receipt.color, m.style.backgroundColor);
+  assert.ok(receiptContrast >= 4.5, `回执文字对比度须≥4.5:1: ${receiptContrast.toFixed(2)}`);
   assert.ok(m.receipt.height <= parseFloat(m.receipt.lineHeight) + 1.5, `回执必须单行: ${m.receipt.height}/${m.receipt.lineHeight}`);
   assert.equal(m.receipt.whiteSpace.includes('nowrap') || m.receipt.overflow === 'hidden' || m.receipt.webkitLineClamp === '1', true, '单行省略保护');
   return m;
@@ -449,7 +477,8 @@ async function desktopSuite() {
     assert.equal(m.counts.buttons, 1);
     assert.equal(m.button.backgroundColor, rgb(lightTheme.colors.accent));
     assert.equal(m.button.opacity, '1');
-    assert.equal(m.subtitle.color, rgb(lightTheme.colors.accent));
+    assert.equal(m.subtitle.color, rgb(lightTheme.colors.foregroundMuted), '发送中…不得再用 accent 作前景色，改用中性高对比宿主令牌');
+    assert.ok(contrastRatio(m.subtitle.color, m.style.backgroundColor) >= 4.5, '发送中副信息对比度须≥4.5:1');
     assert.ok(m.rect.height <= 84);
     assert.equal(await actionButton(card(page), '重试').count(), 0);
     assert.equal(await actionButton(card(page), '发送所选').count(), 0);
@@ -477,13 +506,14 @@ async function desktopSuite() {
     await assertReceipt(card(page), '✓ 已提交：完成订单导出接口性能优化');
   });
 
-  // 浅/深主题可读性：覆盖待处理多选/单选/文字、发送失败、已提交、已撤回、已过期、已归档。
+  // 浅/深主题可读性：覆盖待处理多选/单选/文字、发送失败、发送中在途、已提交、已撤回、已过期、已归档。
   for (const mode of ['light', 'dark']) {
     for (const [state, setup] of [
       ['pending-multi', async () => { await seedTimeline(page, [{ input: multiInput({ title: '可读性：待处理多选' }) }]); }],
       ['pending-single', async () => { await seedTimeline(page, [{ input: singleInput('可读性：待处理单选') }]); }],
       ['pending-text', async () => { await seedTimeline(page, [{ input: textInput('可读性：待回答文字') }]); }],
       ['send-failed', async () => { await seedTimeline(page, [{ input: multiInput({ title: '可读性：发送失败' }), opts: { submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-read-fail', submittedAt: Date.now() - 100, sendFailed: true, delivery: 'failed' } } }]); }],
+      ['sending', async () => { await seedTimeline(page, [{ input: multiInput({ title: '可读性：发送中' }), opts: { cardId: 'c-read-sending', submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-read-sending', submittedAt: Date.now() - 200, sendFailed: false, delivery: 'pending' } } }]); }],
       ['submitted', async () => { await seedTimeline(page, [{ input: multiInput({ title: '可读性：已提交' }), opts: { submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-read-sent', submittedAt: Date.now() - 100, sendFailed: false, delivery: 'sent' } } }]); }],
       ['resolved', async () => { await seedTimeline(page, [{ input: multiInput({ title: '可读性：已撤回' }), opts: { resolved: { at: Date.now() - 100, reason: 'withdrawn' } } }]); }],
       ['expired', async () => { await seedTimeline(page, [{ input: multiInput({ title: '可读性：已过期' }), opts: { expiresAt: Date.now() - 1000 } }]); }],
@@ -496,6 +526,7 @@ async function desktopSuite() {
         if (state === 'pending-single') await assertPendingVisual(page, { title: '可读性：待处理单选', subtitle: '待确认 · 单选 3 项', mode });
         if (state === 'pending-text') await assertPendingVisual(page, { title: '可读性：待回答文字', subtitle: '待回答 · 文字问答', mode });
         if (state === 'send-failed') await assertPendingVisual(page, { title: '可读性：发送失败', subtitle: '发送失败 · 点右侧重试', action: '去重试 →', mode, danger: true });
+        if (state === 'sending') await assertPendingVisual(page, { title: '可读性：发送中', subtitle: '发送中…', mode });
         if (state === 'submitted') await assertReceipt(page, '✓ 已提交：完成订单导出接口性能优化', { mode });
         if (state === 'resolved') await assertReceipt(page, '已撤回', { mode });
         if (state === 'expired') await assertReceipt(page, '已过期', { mode });
@@ -630,12 +661,15 @@ async function mobileSuite() {
     assert.equal(m.counts.buttons, 1);
     assert.equal(m.button.height, 36);
     assert.equal(m.button.backgroundColor, rgb(lightTheme.colors.accent));
+    assert.equal(m.subtitle.color, rgb(lightTheme.colors.foregroundMuted));
+    assert.ok(contrastRatio(m.subtitle.color, m.style.backgroundColor) >= 4.5);
   });
 
   for (const mode of ['light', 'dark']) {
     for (const [state, setup] of [
       ['pending-multi', async () => { await seedTimeline(page, [{ input: multiInput({ title: '手机可读性待处理' }) }]); }],
       ['send-failed', async () => { await seedTimeline(page, [{ input: multiInput({ title: '手机可读性发送失败' }), opts: { submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-mobile-read-fail', submittedAt: Date.now() - 100, sendFailed: true, delivery: 'failed' } } }]); }],
+      ['sending', async () => { await seedTimeline(page, [{ input: multiInput({ title: '手机可读性发送中' }), opts: { cardId: 'm-read-sending', submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-mobile-read-sending', submittedAt: Date.now() - 200, sendFailed: false, delivery: 'pending' } } }]); }],
       ['submitted', async () => { await seedTimeline(page, [{ input: multiInput({ title: '手机可读性已提交' }), opts: { submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-mobile-read-sent', submittedAt: Date.now() - 100, sendFailed: false, delivery: 'sent' } } }]); }],
       ['expired', async () => { await seedTimeline(page, [{ input: textInput('手机可读性已过期'), opts: { expiresAt: Date.now() - 1000 } }]); }],
     ]) {
@@ -644,6 +678,7 @@ async function mobileSuite() {
         await setup();
         if (state === 'pending-multi') await assertPendingVisual(page, { title: '手机可读性待处理', subtitle: '待确认 · 多选 8 项', mode, compact: true });
         if (state === 'send-failed') await assertPendingVisual(page, { title: '手机可读性发送失败', subtitle: '发送失败 · 点右侧重试', action: '去重试 →', mode, compact: true, danger: true });
+        if (state === 'sending') await assertPendingVisual(page, { title: '手机可读性发送中', subtitle: '发送中…', mode, compact: true });
         if (state === 'submitted') await assertReceipt(page, '✓ 已提交：完成订单导出接口性能优化', { mode, compact: true });
         if (state === 'expired') await assertReceipt(page, '已过期', { mode, compact: true });
         await assertReadable(page, state, mode, true);
@@ -657,9 +692,213 @@ async function mobileSuite() {
   await context.close();
 }
 
+/**
+ * R183 r2 / F-242-R183-03：choices-browser 改写时删除的 5 类保护迁移到仍在使用完整 ChoiceCardSurface 的入口。
+ *  - 在途防重复点击 + 按钮定宽、提交 RPC 报错脱敏零路径泄漏、并发首写获胜仅一条消息、跨页第二页实时见已提交：
+ *    走真实生产 PendingChoicesPill → PendingChoicesPanel → ChoiceCardSurface（legacy 待处理面板完整表单）。
+ *  - send_failed 重试 messageId：按现行契约走真实生产 QaFocusScreen 完整表单同载荷重试（复用原 messageId）。
+ * 全部真实 Edge + 真实生产组件 + tests/qa-v3-fixture.jsx 忠实宿主替身，不使用「找不到就跳过」的可选断言。
+ */
+async function fullFormSuite() {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(`full-form pageerror: ${error.stack ?? error.message}`));
+  page.on('console', msg => { if (msg.type() === 'error') errors.push(`full-form console.error: ${msg.text()}`); });
+  page.setDefaultTimeout(10000);
+  const legacyPill = target => target.getByRole('button', { name: /^问答 · \d+待答$/ });
+  const legacyPanel = target => target.locator('[data-testid="choices-pending-panel"]');
+  const legacyCard = (target, id = 'c-1') => legacyPanel(target).locator(`[data-testid="choice-pending-card-${id}"]`);
+  async function resetLegacyPage(mode = 'light') {
+    await page.goto(url);
+    await page.evaluate(({ mode }) => {
+      const f = window.fixture;
+      f.qaV3LegacyPillEnabled = true;
+      f.setTheme(mode);
+      f.setLayout({ compact: false, platform: 'web' });
+      f.setArchived('a1', false);
+    }, { mode });
+  }
+  async function seedLegacyCards(defs) {
+    await page.evaluate(({ defs }) => {
+      const f = window.fixture;
+      f.setArchived('a1', false);
+      f.seedCards('a1', defs);
+    }, { defs });
+  }
+  async function openLegacyPanel() {
+    await legacyPill(page).waitFor({ state: 'visible' });
+    await legacyPill(page).click();
+    await legacyPanel(page).waitFor({ state: 'visible' });
+    await legacyCard(page).waitFor({ state: 'visible' });
+  }
+
+  await check('R183 r2 完整表单-待处理面板: 提交在途显示「发送中…」、按钮定宽不跳变且禁用防重复点击，仅一条消息', async () => {
+    await resetLegacyPage();
+    await page.evaluate(() => {
+      const f = window.fixture;
+      f.submitCalls = [];
+      f.sendCalls = [];
+      f.delayNextSubmitRpc(240);
+    });
+    await seedLegacyCards([{ input: multiInput({ title: 'R183 r2 完整表单在途防重' }) }]);
+    await openLegacyPanel();
+    const cardView = legacyCard(page);
+    const sendBtn = actionButton(cardView, '发送所选');
+    assert.ok(await sendBtn.isVisible(), '完整表单主按钮「发送所选」可见');
+    const widthBefore = (await sendBtn.boundingBox()).width;
+    await sendBtn.click();
+    const busyBtn = cardView.getByRole('button', { name: '发送中…', exact: true });
+    await busyBtn.waitFor({ state: 'visible' });
+    const widthDuring = (await busyBtn.boundingBox()).width;
+    assert.ok(Math.abs(widthDuring - widthBefore) <= 1.5, `提交中按钮宽度不应跳变: ${widthBefore} -> ${widthDuring}`);
+    assert.equal(await busyBtn.getAttribute('aria-disabled'), 'true', '提交中按钮禁用防重复点击');
+    await busyBtn.click({ force: true });
+    await page.waitForFunction(() => window.fixture.sendCalls.length === 1);
+    await legacyPill(page).waitFor({ state: 'detached' });
+    await page.waitForTimeout(280);
+    const state = await page.evaluate(() => ({
+      sends: window.fixture.sendCalls.slice(),
+      submits: window.fixture.submitCalls.filter(call => call.action === 'submit').slice(),
+      pendingPanel: Boolean(document.querySelector('[data-testid="choices-pending-panel"]')),
+    }));
+    assert.equal(state.sends.length, 1, '在途重复点击不得产生第二条消息');
+    assert.equal(state.submits.length, 1, '整次提交只发出一次 choices.submit RPC');
+    assert.equal(state.sends[0].activeTurnBehavior, 'queue');
+    assert.equal(state.sends[0].messageId, 'session-workbench:choices:a1:c-1');
+    assert.equal(state.pendingPanel, false, '成功提交后待处理面板自动关闭');
+  });
+
+  await check('R183 r2 完整表单-问答专注页: send_failed 同载荷重试沿用原 messageId（现行契约）、仅发一次并收敛为回执', async () => {
+    await page.goto(url);
+    await page.evaluate(() => { window.fixture.qaV3LegacyPillEnabled = false; });
+    const input = multiInput({ title: 'R183 r2 专注页失败重试' });
+    const failedMessageId = 'session-workbench:choices:a1:c-1';
+    const failed = {
+      action: 'send_selected', selectedIds: ['r1', 'r2'], note: '失败前已选两项',
+      messageId: failedMessageId, submittedAt: Date.now() - 500, sendFailed: true, delivery: 'failed',
+    };
+    await seedWithFocus(page, input, { mode: 'light', compact: false, cardOpts: { submission: failed } });
+    await actionButton(card(page), '去重试 →').click();
+    await focusHost(page).waitFor({ state: 'visible' });
+    await focusScreen(page).waitFor({ state: 'visible' });
+    const focusCard = page.locator('[data-testid="qa-focus-card-c-1"]');
+    await focusCard.waitFor({ state: 'visible' });
+    assert.equal(await focusCard.getByRole('textbox', { name: '补充说明', exact: true }).isVisible(), true, '专注页失败卡保持完整可编辑表单');
+    const send = page.locator('[data-testid="qa-followup-send"]');
+    await send.waitFor({ state: 'visible' });
+    assert.equal(await send.isDisabled(), false, '失败卡保留的已选草稿使底栏发送可用');
+    await send.click();
+    await page.waitForFunction(() => window.fixture.qaV3BatchSends.length === 1);
+    await page.waitForFunction(() => document.querySelector('[data-testid="qa-focus-screen"]')?.innerText.includes('已提交'));
+    const state = await page.evaluate(() => ({
+      sends: window.fixture.qaV3BatchSends.slice(),
+      actions: window.fixture.qaV3Calls.map(call => call.input.action),
+      meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+      focusText: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
+    }));
+    assert.equal(state.sends.length, 1, '失败重试只真实发送一次 submit_batch');
+    assert.equal(state.actions.filter(action => action === 'submit_batch').length, 1);
+    assert.equal(state.sends[0].messageId, failedMessageId, '同载荷 send_failed 重试沿用原失败 messageId（现行契约）');
+    assert.ok(state.sends[0].text.includes(failedMessageId), '重试回传正文内的 messageId 同样保持原值');
+    assert.equal(state.meta['session-workbench-choices'].cards['c-1'].submission.delivery, 'sent');
+    assert.equal(state.meta['session-workbench-choices'].cards['c-1'].submission.sendFailed, false);
+    assert.ok(state.focusText.includes('已提交'), '同载荷重试成功后专注页卡片切换为已提交回执态');
+    assert.ok(state.focusText.includes('失败前已选两项'), '回执保留原失败草稿说明，证明同载荷原样重试');
+    await shot(page, 'desktop-r183-r2-fullform-retry-receipt.png');
+  });
+
+  await check('R183 r2 完整表单-待处理面板: 提交 RPC 报错经 formatDisplayError 脱敏展示且零路径/用户名/文件名泄漏', async () => {
+    await resetLegacyPage();
+    await page.evaluate(() => {
+      window.fixture.failNextSubmitRpc("EACCES: permission denied, open 'C:\\Users\\Alice\\Private Dir\\secret.json'");
+    });
+    await seedLegacyCards([{ input: multiInput({ title: 'R183 r2 完整表单报错脱敏' }) }]);
+    await openLegacyPanel();
+    const cardView = legacyCard(page);
+    await actionButton(cardView, '发送所选').click();
+    await cardView.getByText(/权限不足，无法读取此文件/).waitFor({ state: 'visible' });
+    const cardText = await cardView.innerText();
+    for (const leaked of ['C:\\Users', 'Alice', 'Private Dir', 'secret.json', 'EACCES']) {
+      assert.ok(!cardText.includes(leaked), `错误展示不得泄漏 ${leaked}: ${cardText}`);
+    }
+    const sends = await page.evaluate(() => window.fixture.sendCalls.length);
+    assert.equal(sends, 0, 'RPC 拒绝先于发送，零消息泄漏或误发');
+    await shot(page, 'desktop-r183-r2-fullform-error-sanitized.png');
+  });
+
+  await check('R183 r2 完整表单-待处理面板: 并发提交首写获胜且只有一条消息，面板按权威 metadata 收敛关闭', async () => {
+    await resetLegacyPage();
+    await seedLegacyCards([{ input: makePlainChoicesInput(6) }]);
+    await openLegacyPanel();
+    const res = await page.evaluate(async () => {
+      const f = window.fixture;
+      f.sendCalls = [];
+      const [r1, r2] = await Promise.all([
+        f.callChoicesRpc({ agentId: 'a1', action: 'submit', cardId: 'c-1', actionId: 'send_selected', selectedIds: ['opt-1'] }),
+        f.callChoicesRpc({ agentId: 'a1', action: 'submit', cardId: 'c-1', actionId: 'send_selected', selectedIds: ['opt-2'] }),
+      ]);
+      return {
+        s1: r1.card.submission.selectedIds,
+        s2: r2.card.submission.selectedIds,
+        sends: f.sendCalls.length,
+        submits: f.submitCalls.filter(call => call.action === 'submit').length,
+        persisted: f.cardDoc('a1').cards['c-1'].submission.selectedIds,
+      };
+    });
+    assert.deepEqual(res.s1, ['opt-1']);
+    assert.deepEqual(res.s2, ['opt-1'], '第二笔并发提交读到首写获胜结果，不覆盖');
+    assert.deepEqual(res.persisted, ['opt-1']);
+    assert.equal(res.sends, 1, '并发提交只产生一条外发消息');
+    assert.equal(res.submits, 2, '两次并发 RPC 均进入同一按卡串行事务');
+    await legacyPill(page).waitFor({ state: 'detached' });
+    assert.equal(await legacyPanel(page).count(), 0, '首写落盘广播后待处理面板自动关闭');
+  });
+
+  await check('R183 r2 完整表单-待处理面板跨页同步: 第一页完整表单真实提交，第二页实时看到已提交回执', async () => {
+    await resetLegacyPage();
+    const input = multiInput({ title: 'R183 r2 跨页同步' });
+    await seedLegacyCards([{ input }]);
+    await openLegacyPanel();
+    const page2 = await context.newPage();
+    page2.on('pageerror', error => errors.push(`full-form page2 pageerror: ${error.stack ?? error.message}`));
+    page2.on('console', msg => { if (msg.type() === 'error') errors.push(`full-form page2 console.error: ${msg.text()}`); });
+    page2.setDefaultTimeout(10000);
+    await page2.goto(url);
+    await page2.evaluate(({ input }) => {
+      const f = window.fixture;
+      f.setTheme('light');
+      f.setLayout({ compact: false, platform: 'web' });
+      f.mountTimeline([f.toolCallItem('antigravity', input)]);
+    }, { input });
+    const page2Card = card(page2);
+    await page2Card.waitFor({ state: 'visible' });
+    assert.ok((await page2Card.innerText()).includes('待确认 · 多选 8 项'), '第二页初始为待确认紧凑摘要');
+    assert.equal(await page2Card.getByRole('button', { name: '去问答处理 →', exact: true }).count(), 1);
+    await actionButton(legacyCard(page), '发送所选').click();
+    await page2.waitForFunction(() => document.querySelector('[data-testid^="choice-card-"]')?.innerText.includes('✓ 已提交：'));
+    const page2Text = await page2Card.innerText();
+    assert.ok(page2Text.includes('✓ 已提交：完成订单导出接口性能优化、修复移动端列表底部裁切问题、梳理支付回调幂等校验逻辑并补充异常重试与超时边界的集成测试用例，确认压测零重复入账、排查测试环境缓存命中率波动'), `第二页应实时收到已提交回执: ${page2Text}`);
+    assert.equal(await page2Card.getByRole('button').count(), 0);
+    const height = await page2Card.evaluate(el => el.getBoundingClientRect().height);
+    assert.ok(height >= 35.5 && height <= 44.5, `第二页已提交回执应约 36px: ${height}`);
+    await page2.screenshot({ path: join(evidenceDir, 'desktop-r183-r2-cross-page-submitted.png'), fullPage: true });
+    const page1State = await page.evaluate(() => ({ sends: window.fixture.sendCalls.length, pendingPanel: Boolean(document.querySelector('[data-testid="choices-pending-panel"]')) }));
+    assert.equal(page1State.sends, 1);
+    assert.equal(page1State.pendingPanel, false);
+    await page2.close();
+  });
+
+  await check('R183 r2 完整表单迁移: 全程零 pageerror / console.error', async () => {
+    assert.deepEqual(errors, []);
+  });
+  await context.close();
+}
+
 try {
   await desktopSuite();
   await mobileSuite();
+  await fullFormSuite();
 } catch (error) {
   const raw = String(error instanceof Error ? error.stack ?? error.message : error);
   failures.push({ name: 'suite', raw });

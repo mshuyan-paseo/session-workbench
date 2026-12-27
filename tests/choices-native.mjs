@@ -46,6 +46,22 @@ async function check(name, fn) {
 }
 const QA_SCREEN = 'session-workbench-qa-focus';
 const rgb = hex => { const [r, g, b] = hexToRgb(hex); return `rgb(${r}, ${g}, ${b})`; };
+function parseCssRgb(value) {
+  const m = /^rgba?\(([^)]+)\)$/i.exec(String(value ?? '').trim());
+  if (!m) throw new Error(`无法解析计算颜色: ${value}`);
+  const parts = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
+  assert.equal(parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite), true, `无法解析计算颜色: ${value}`);
+  return parts.slice(0, 3);
+}
+function luminanceOf(rgbTriplet) {
+  const channel = value => { const s = Math.max(0, Math.min(255, value)) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+  return 0.2126 * channel(rgbTriplet[0]) + 0.7152 * channel(rgbTriplet[1]) + 0.0722 * channel(rgbTriplet[2]);
+}
+function contrastRatio(fgCss, bgCss) {
+  const a = luminanceOf(parseCssRgb(fgCss));
+  const b = luminanceOf(parseCssRgb(bgCss));
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
 const card = page => page.locator('[data-testid^="choice-card-"]').first();
 const cards = page => page.locator('[data-testid^="choice-card-"]');
 const buttonIn = (scope, label) => scope.getByRole('button', { name: label, exact: true });
@@ -172,6 +188,10 @@ async function expectPending(page, { title, subtitle, action = '去问答处理 
   assert.equal(m.receipts, 0);
   assert.equal(m.title.fontWeight, '600');
   assert.equal(m.subtitle.fontWeight, danger ? '600' : '400');
+  const titleContrast = contrastRatio(m.title.color, m.bg);
+  assert.ok(titleContrast >= 4.5, `标题文字对比度须≥4.5:1: ${titleContrast.toFixed(2)}`);
+  const subtitleContrast = contrastRatio(m.subtitle.color, m.bg);
+  assert.ok(subtitleContrast >= 4.5, `副信息文字对比度须≥4.5:1（${subtitle} / ${mode}）: ${m.subtitle.color} on ${m.bg} = ${subtitleContrast.toFixed(2)}`);
   assert.equal(m.subtitle.color, danger ? rgb(tokens.colors.statusDanger) : rgb(tokens.colors.foregroundMuted));
   assert.equal(m.button.backgroundColor, rgb(tokens.colors.accent));
   assert.equal(m.button.borderRadius, '999px');
@@ -180,6 +200,8 @@ async function expectPending(page, { title, subtitle, action = '去问答处理 
   assert.ok(m.button.width >= 44, `药丸应留有舒适水平内边距: ${m.button.width}`);
   assert.equal(m.buttonText.color, rgb(tokens.colors.accentForeground));
   assert.equal(m.buttonText.text, action);
+  const buttonContrast = contrastRatio(m.buttonText.color, m.button.backgroundColor);
+  assert.ok(buttonContrast >= 4.5, `药丸文字对比度须≥4.5:1: ${buttonContrast.toFixed(2)}`);
   return m;
 }
 async function expectReceipt(page, expected, mode = 'light') {
@@ -196,6 +218,8 @@ async function expectReceipt(page, expected, mode = 'light') {
   assert.equal(m.choices, 0);
   assert.equal(m.receipts, 1);
   assert.equal(m.receipt.color, rgb(tokens.colors.foregroundMuted));
+  const receiptContrast = contrastRatio(m.receipt.color, m.bg);
+  assert.ok(receiptContrast >= 4.5, `回执文字对比度须≥4.5:1: ${receiptContrast.toFixed(2)}`);
   assert.ok(m.receipt.height <= m.receipt.lineHeight + 1.5, `回执必须单行: ${m.receipt.height}/${m.receipt.lineHeight}`);
   assert.ok(m.receipt.whiteSpace.includes('nowrap') || m.receipt.overflow === 'hidden' || m.receipt.textOverflow === 'ellipsis');
   return m;
@@ -240,7 +264,7 @@ try {
     assert.equal(await buttonIn(card(page), '重试').count(), 0);
     await page.screenshot({ path: join(evidenceDir, 'native-r183-send-failed.png'), fullPage: true });
   });
-  await check('原生: 真实点按「去问答处理 →」经官方 openScreen 直达问答专注页，页内完整选项/备注/提交表单与手机热区零回归', async () => {
+  await check('原生: 真实点按「去问答处理 →」直达问答专注页并真实发送一次——所选/备注/批注全在载荷内、草稿清空、出现已提交回执', async () => {
     await seedFocus(page, multiInput({ title: '原生请确认发布清单' }), 'light');
     await expectPending(page, { title: '原生请确认发布清单', subtitle: '待确认 · 多选 8 项', mode: 'light' });
     await buttonIn(card(page), '去问答处理 →').tap();
@@ -253,18 +277,99 @@ try {
     assert.equal(await focusCard.getByRole('checkbox').count(), 8);
     const note = focusCard.getByRole('textbox', { name: '补充说明', exact: true });
     assert.ok(await note.isVisible(), '专注页备注输入框完整保留');
-    await note.fill('原生专注页草稿');
-    assert.equal(await note.inputValue(), '原生专注页草稿');
-    const first = focusCard.getByRole('checkbox', { name: '更新新成员本地开发环境配置文档', exact: true });
-    await first.tap();
-    assert.equal(await first.getAttribute('aria-checked'), 'true');
-    const submit = page.locator('[data-testid="qa-focus-send"]');
-    if (await submit.count()) {
-      const box = await submit.boundingBox();
-      assert.ok(box.height >= 36, `专注页底栏发送触控高度保留: ${box.height}`);
-    }
+    await note.fill('原生专注页备注需随卡片提交');
+    assert.equal(await note.inputValue(), '原生专注页备注需随卡片提交');
+    const picked = focusCard.getByRole('checkbox', { name: '更新新成员本地开发环境配置文档', exact: true });
+    await picked.tap();
+    assert.equal(await picked.getAttribute('aria-checked'), 'true');
+    // 通过真实 AnnotationSession 持久化一条批注草稿到当前 QA 专注页 scope，并等待真实批注条出现。
+    const seededAnnotations = await page.evaluate(async () => {
+      const f = window.fixture;
+      const runtime = f.qaAnnotationRuntime;
+      const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
+      const session = runtime.registry.get(scope);
+      await session.load();
+      await session.add({ messageId: 'm-r183-native-annotation', rowId: 'r1', start: 0, end: 6, quote: '请帮我确认', prefix: '', suffix: '' }, '原生批注：请连同所选和备注一起发送');
+      return f.qaAnnotationDrafts(scope).map(item => ({ id: item.id, revision: item.revision, question: item.question }));
+    });
+    assert.equal(seededAnnotations.length, 1, '真实批注草稿已写入 QA 专注页共享 runtime');
+    assert.equal(seededAnnotations[0].question, '原生批注：请连同所选和备注一起发送');
+    await page.locator('[data-testid="qa-focus-annotation-bar"]').waitFor({ state: 'visible' });
+    assert.ok((await page.locator('[data-testid="qa-focus-annotation-summary"]').innerText()).includes('批注 · 1'), '专注页显示真实批注条');
+    const follow = page.locator('[data-testid="qa-followup-input"]');
+    await follow.fill('本批一起处理');
+    const beforeSend = await page.evaluate(() => ({
+      draftKeys: window.fixture.draftKeys(),
+      annotations: window.fixture.qaAnnotationDrafts().length,
+      noteValue: document.querySelector('[data-testid="qa-focus-card-c-1"] textarea, [data-testid="qa-focus-card-c-1"] input')?.value ?? null,
+      followValue: document.querySelector('[data-testid="qa-followup-input"]')?.value ?? null,
+    }));
+    assert.ok(beforeSend.draftKeys.includes('s1:a1:c-1'), `提交前真实卡片草稿在内存 Map: ${JSON.stringify(beforeSend.draftKeys)}`);
+    assert.equal(beforeSend.annotations, 1, '提交前批注草稿仍在');
+    assert.equal(beforeSend.followValue, '本批一起处理');
+    // 真实节点是底栏唯一发送出口 qa-followup-send（qa-followup-input 旁的「发送」），绝不再查不存在的 qa-focus-send 或条件包裹跳过。
+    const send = page.locator('[data-testid="qa-followup-send"]');
+    assert.equal(await send.count(), 1, '真实底栏发送节点 qa-followup-send 必须存在且唯一');
+    assert.equal(await send.innerText(), '发送');
+    const box = await send.boundingBox();
+    assert.ok(box && box.height >= 43.5, `专注页底栏发送触控高度保留≥44pt: ${box?.height}`);
+    assert.equal(await page.locator('[data-testid="qa-focus-send"]').count(), 0, 'qa-focus-send 是不存在的旧误写节点');
+    assert.equal(await send.getAttribute('aria-disabled'), null, '已选/备注/批注/正文齐备时发送可用');
+    await send.tap();
+    await page.waitForFunction(() => window.fixture.qaV3BatchSends.length === 1);
+    await page.waitForFunction(() => document.querySelector('[data-testid="qa-focus-screen"]')?.innerText.includes('已提交'));
+    await page.waitForTimeout(180);
+    const after = await page.evaluate(() => {
+      const f = window.fixture;
+      const meta = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
+      return {
+        batchSends: f.qaV3BatchSends.slice(),
+        calls: f.qaV3Calls.slice(),
+        annotationDrafts: f.qaAnnotationDrafts(),
+        annotationSnapshot: f.qaAnnotationSnapshot(),
+        draftKeys: f.draftKeys(),
+        meta,
+        focusVisible: Boolean(document.querySelector('[data-testid="qa-focus-screen"]')),
+        focusText: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
+      };
+    });
+    assert.equal(after.batchSends.length, 1, '真实点击发送只提交一次 send_batch 外发');
+    const submitCalls = after.calls.filter(call => call.input.action === 'submit_batch');
+    assert.equal(submitCalls.length, 1, '只发出一次 submit_batch RPC');
+    assert.equal(after.calls.filter(call => ['submit_choice', 'follow_up', 'mark_read'].includes(call.input.action)).length, 0, '没有拆分提交或隐式消费');
+    const payload = submitCalls[0].input;
+    assert.deepEqual(payload.cards.map(cardItem => cardItem.cardId), ['c-1']);
+    assert.equal(payload.cards[0].actionId, 'send_selected');
+    assert.equal(payload.cards[0].selectedIds.length, 5, '默认 4 项 + 真实点选第 5 项全部进入载荷');
+    assert.deepEqual([...payload.cards[0].selectedIds].sort(), ['r1', 'r2', 'r3', 'r4', 'r6']);
+    assert.ok(payload.cards[0].selectedIds.includes('r4'), '真实点选的 r4 在载荷内');
+    assert.equal(payload.cards[0].note, '原生专注页备注需随卡片提交', '卡片备注在载荷内');
+    assert.ok(payload.text.includes('本批一起处理'), '底栏正文随统一消息发送');
+    assert.ok(payload.text.includes('<chat-annotations>') && payload.text.includes('</chat-annotations>'), '批注以统一 chat-annotations 块进入载荷');
+    assert.ok(payload.text.includes('原生批注：请连同所选和备注一起发送'), '批注问题原文在载荷内');
+    assert.ok(payload.text.includes('引用原文：') && payload.text.includes('请帮我确认'), '批注引用随载荷发出');
+    assert.ok(after.batchSends[0].text.includes('<chat-annotations>') && after.batchSends[0].text.includes('原生批注：请连同所选和备注一起发送'), '实际外发合并消息携带批注');
+    assert.ok(after.batchSends[0].text.includes('本批一起处理'));
+    assert.equal(after.annotationDrafts.length, 0, '成功回执后批注草稿已从共享 runtime 清理');
+    assert.equal(after.annotationSnapshot.drafts.length, 0, 'annotationRaw 中批注草稿已清空');
+    assert.equal(after.annotationSnapshot.batchId, null, '批注批次随草稿清空');
+    assert.deepEqual(after.draftKeys, [], '成功回执后卡片草稿运行时 Map 已清空');
+    const persisted = after.meta['session-workbench-choices'].cards['c-1'].submission;
+    assert.equal(persisted.delivery, 'sent');
+    assert.equal(persisted.action, 'send_selected');
+    assert.deepEqual(persisted.selectedIds, payload.cards[0].selectedIds, '权威 metadata 持久化所选与载荷一致');
+    assert.equal(persisted.note, '原生专注页备注需随卡片提交');
+    assert.equal(persisted.messageId, after.batchSends[0].messageId);
+    assert.equal(after.focusVisible, true, '提交成功后专注页原位展示回执');
+    assert.ok(after.focusText.includes('已提交'), `发送成功后出现已提交回执: ${after.focusText.slice(0, 500)}`);
+    assert.ok(after.focusText.includes('发送所选 · 5 项'), '回执保留完整所选数量');
+    assert.ok(after.focusText.includes('完成订单导出接口性能优化'), '回执摘要展示所选条目');
+    const focusReceiptCard = page.locator('[data-testid="qa-focus-card-c-1"]');
+    assert.ok(await focusReceiptCard.isVisible(), '已提交回执卡仍在专注页原位可见');
+    assert.equal(await focusReceiptCard.getByRole('checkbox').count(), 0, '已提交回执不再显示可编辑勾选框');
     const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth }));
-    assert.ok(overflow.sw <= overflow.iw + 1, `专注页不得横向溢出: ${JSON.stringify(overflow)}`);
+    assert.ok(overflow.sw <= overflow.iw + 1, `专注页/主会话不得横向溢出: ${JSON.stringify(overflow)}`);
+    await page.screenshot({ path: join(evidenceDir, 'native-r183-send-receipt.png'), fullPage: true });
   });
   await check('原生: 终态 submitted/resolved/expired 均收为 40±4px 单行浅灰回执条（零按钮/零输入/零滚动），长选中项单行省略不撑半屏', async () => {
     await page.evaluate(() => window.fixture.resetUiHost?.());
@@ -321,6 +426,8 @@ try {
     assert.equal(m.receipts, 0);
     assert.equal(m.buttons, 1);
     assert.equal(m.button.height, 36);
+    assert.equal(m.subtitle.color, rgb(lightTheme.colors.foregroundMuted), '发送中…不得用 accent 当前景色，使用中性高对比令牌');
+    assert.ok(contrastRatio(m.subtitle.color, m.bg) >= 4.5, '发送中副信息对比度须≥4.5:1');
   });
   await check('原生: 长标题最多两行且不溢出 390 窄屏，副信息保持单行，卡片整体高度≤84', async () => {
     const longTitle = '请确认是否把这条特别特别长的发布说明同时同步给所有业务负责人并抄送值班同学与测试同学后再执行今晚的灰度发布计划';
@@ -337,6 +444,7 @@ try {
   const nativeStates = [
     ['awaiting', async () => { await seed(page, [{ input: multiInput({ title: '原生可读性待确认' }) }]); }],
     ['send-failed', async () => { await seed(page, [{ input: multiInput({ title: '原生可读性发送失败' }), opts: { submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-native-read-fail', submittedAt: Date.now() - 100, sendFailed: true, delivery: 'failed' } } }]); }],
+    ['sending', async () => { await seed(page, [{ input: multiInput({ title: '原生可读性发送中' }), opts: { cardId: 'n-read-sending', submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-native-read-sending', submittedAt: Date.now() - 200, sendFailed: false, delivery: 'pending' } } }]); }],
     ['submitted', async () => { await seed(page, [{ input: multiInput({ title: '原生可读性已提交' }), opts: { submission: { action: 'send_selected', selectedIds: ['r1'], messageId: 'm-native-read-sent', submittedAt: Date.now() - 100, sendFailed: false, delivery: 'sent' } } }]); }],
     ['expired', async () => { await seed(page, [{ input: textInput('原生可读性已过期'), opts: { expiresAt: Date.now() - 1000 } }]); }],
   ];
@@ -347,6 +455,7 @@ try {
         await setup();
         if (state === 'awaiting') await expectPending(page, { title: '原生可读性待确认', subtitle: '待确认 · 多选 8 项', mode });
         if (state === 'send-failed') await expectPending(page, { title: '原生可读性发送失败', subtitle: '发送失败 · 点右侧重试', action: '去重试 →', mode, danger: true });
+        if (state === 'sending') await expectPending(page, { title: '原生可读性发送中', subtitle: '发送中…', mode });
         if (state === 'submitted') await expectReceipt(page, '✓ 已提交：完成订单导出接口性能优化', mode);
         if (state === 'expired') await expectReceipt(page, '已过期', mode);
         const mutedRgb = hexToRgb((mode === 'dark' ? darkTheme : lightTheme).colors.foregroundMuted);

@@ -1086,9 +1086,10 @@ export interface ChoiceTimelineCardProps extends PluginTimelineItemProps<ChoiceT
  *
  * 主聊天区彻底不再承载完整表单：没有选项清单、内部限高 ScrollView、补充说明/回答 TextInput 与旧式
  * 主/次提交方框按钮。待处理（awaiting / send_failed）只显示精简标题、一行浅灰/浅红副信息与一个圆润
- * accent 药丸，点击经 openQaFocus(agentId) 一步直达本次问答专注页；sending 仅显示「发送中…」紧凑摘要；
- * submitted / resolved / expired / archived 收敛为单行浅灰回执条。完整交互仍由问答专注页与待确认面板内
- * 的 ChoiceCardSurface 原样提供，本组件绝不改动其实现。
+ * accent 背景药丸（药丸文字用 accentForeground，绝不以 accent 作小字号前景色），点击经 openQaFocus(agentId)
+ * 一步直达本次问答专注页；sending 仅显示「发送中…」中性高对比副信息紧凑摘要；
+ * submitted / resolved / expired / archived 收敛为单行浅灰回执条。完整表单交互与提交流程仍由问答专注页与
+ * 待确认面板内的 ChoiceCardSurface 承载；R183 仅对 focusMode 的输入框/轻切换按钮做浅色主题协调，不改布局与行为。
  * 状态仍经 useAgent 响应式读取 metadata 权威文档并实时同步；桌面/手机由宿主 `layout.compact` 驱动。
  */
 export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: ChoiceTimelineCardProps) {
@@ -1154,9 +1155,7 @@ export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: 
   const pending: TimelineChoicePendingSummary = summary;
   const subtitleColor = pending.tone === "danger"
     ? c.statusDanger
-    : pending.tone === "accent"
-      ? c.accent
-      : c.foregroundMuted;
+    : c.foregroundMuted;
 
   // 待处理 / 在途：surface1 苹果风紧凑摘要卡（14px 圆角 + 1px 轻 border + 11×13 内边距），
   // 左侧最多两行标题 + 一行极轻副信息，右侧唯一圆润 accent 药丸，绝不出现 opacity:0.45 泥灰方框。

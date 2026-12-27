@@ -5,16 +5,18 @@ import type { ChoiceCardView } from "../../shared/choices.ts";
  *
  * 主聊天区只承担「一眼知道在等什么 + 一键去问答面板处理/重试」：
  *  - awaiting / send_failed：精简标题 + 一行浅灰（或失败警示）副信息 + 圆润药丸；
- *  - sending：仍在途，只显示「发送中…」紧凑摘要，绝不冒充已提交/发送失败；
+ *  - sending：仍在途，只显示「发送中…」中性高对比副信息紧凑摘要，绝不冒充已提交/发送失败；
  *  - submitted / resolved / expired / archived：收敛为单行浅灰回执条。
- * 完整选项清单、备注/回答输入框与提交流程全部保留在问答专注页的 ChoiceCardSurface。
+ * 完整选项清单、备注/回答输入框与提交流程仍由问答专注页与待确认面板内的 ChoiceCardSurface 承载；
+ * R183 仅对该组件 focusMode 的输入框/轻切换按钮做浅色主题协调，不改其布局与交互行为。
  */
 
 export const TIMELINE_OPEN_QA_LABEL = "去问答处理 →";
 export const TIMELINE_RETRY_LABEL = "去重试 →";
 export const TIMELINE_SEND_FAILED_SUBTITLE = "发送失败 · 点右侧重试";
 
-export type TimelineChoiceTone = "muted" | "danger" | "accent";
+/** 副信息色调：只允许中性高对比或警示色；禁止 accent 作为浅/深主题下的小字号前景色。 */
+export type TimelineChoiceTone = "muted" | "danger";
 
 export interface TimelineChoicePendingSummary {
   kind: "pending";
@@ -89,7 +91,8 @@ export function deriveTimelineChoiceSummary(
         kind: "pending",
         title: view.title,
         subtitle: "发送中…",
-        tone: "accent",
+        // R183 r2：accent 在深色 surface1 上仅 2.83:1；在途状态改用与其它副信息一致的中性高对比令牌。
+        tone: "muted",
         actionLabel: TIMELINE_OPEN_QA_LABEL,
         action: "open",
       };
