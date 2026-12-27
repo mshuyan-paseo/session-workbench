@@ -82,7 +82,7 @@ const STATUS_LABEL: Record<RequirementItem["status"], string> = {
 /** R152：显式免催派豁免的克制短文案（仅展开详情展示，折叠标题行保持 R71 极简几何）。 */
 const WAKE_EXEMPT_LABEL: Record<NonNullable<RequirementItem["wakeExempt"]>, string> = {
   umbrella: "免催派：总括父需求",
-  window_wait: "免催派：等外部窗口",
+  window_wait: "免催派：等合适时机",
 };
 
 /**
@@ -120,7 +120,11 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const mergedLabel = mergedTarget ? `已并入 ${mergedTarget}` : null;
   const statusText = mergedLabel ?? STATUS_LABEL[item.status];
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
-  const wakeExemptLabel = item.wakeExempt !== undefined ? WAKE_EXEMPT_LABEL[item.wakeExempt] : null;
+  // R189：等合适时机有可选短原因（最多 8 个用户可见字符）时，展开详情与无障碍名一并带上。
+  const wakeExemptReason = item.wakeExempt === "window_wait" && typeof item.windowWaitReason === "string" ? item.windowWaitReason.trim() : "";
+  const wakeExemptLabel = item.wakeExempt !== undefined
+    ? (wakeExemptReason.length > 0 ? `${WAKE_EXEMPT_LABEL[item.wakeExempt]} · ${wakeExemptReason}` : WAKE_EXEMPT_LABEL[item.wakeExempt])
+    : null;
   const expanded = expandedId === item.id;
   // R174：折叠态第二行——仅未关闭且未并入的条目由唯一纯函数派生；已关闭/已并入为 null（无第二行）。
   const subline = deriveRequirementLiveSubline({ item, byId, live, liveStale });

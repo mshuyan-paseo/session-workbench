@@ -13,6 +13,7 @@ import type {
   RequirementWakeExempt,
 } from "../../shared/contracts.ts";
 import {
+  inspectRequirementWindowWaitReason,
   newRequirementSessionDoc,
   REQUIREMENT_ASSIGNEE_LIMIT,
   REQUIREMENT_ASSIGNEE_PATTERN,
@@ -113,6 +114,12 @@ export interface UpsertEntry {
    * 未传保留原值（新增缺省未豁免）。旧存储数据缺省视为未豁免。
    */
   wakeExempt?: RequirementWakeExempt | null;
+  /**
+   * R189：wakeExempt=window_wait 时的可选短原因。去首尾空白后最多 8 个用户可见字符、禁止换行；
+   * 超长/换行整批拒绝零落盘。仅在最终 wakeExempt 为 window_wait 且原因非空时有效；
+   * 传空串/纯空白/null 清除原因；清除或改写豁免时自动连带清除原因；未传保留原值。
+   */
+  windowWaitReason?: string | null;
 }
 
 /** 同 area 提示条目（派单169 追加一）：编号、标题、大小、还差什么、batch（无则 null）；最多 5 条。 */
@@ -235,6 +242,7 @@ export function requirementAreaKey(value: string | undefined | null): string {
 const MERGED_LOCKED_FIELDS = [
   "title", "detail", "status", "changeNote", "doneWhen", "size", "remaining", "blockedBy",
   "userPriority", "userPriorityReason", "area", "batch", "assignees", "waitingCardId", "wakeExempt",
+  "windowWaitReason",
 ] as const;
 
 function hasOtherFieldsBesidesMerge(entry: UpsertEntry, allowUnmergeOverrides = false): boolean {
@@ -1086,6 +1094,22 @@ export class RequirementService {
         } else if (entry.userPriorityReason !== undefined) {
           errors.push(`${label}：userPriorityReason 只能与 userPriority:true 一起使用（未要求优先时请勿填写）`);
         }
+        // R189：windowWaitReason 只在最终 wakeExempt=window_wait 时有效；超长/换行整批拒绝零落盘，绝不截断。
+        if (entry.windowWaitReason !== undefined && entry.windowWaitReason !== null) {
+          if (typeof entry.windowWaitReason !== "string") {
+            errors.push(`${label}：windowWaitReason 必须是短原因文本或 null`);
+          } else {
+            const inspectedReason = inspectRequirementWindowWaitReason(entry.windowWaitReason);
+            if (inspectedReason.kind === "error") {
+              errors.push(`${label}：${inspectedReason.message}`);
+            } else if (inspectedReason.kind === "set") {
+              const finalWakeExempt = entry.wakeExempt !== undefined ? entry.wakeExempt : existing?.wakeExempt;
+              if (finalWakeExempt !== "window_wait") {
+                errors.push(`${label}：windowWaitReason 仅在 wakeExempt 为 "window_wait"（等合适时机）时有效；未设置 window_wait 不能填写原因`);
+              }
+            }
+          }
+        }
         // 派单 240-B（R91）：assignees 必须是完整 UUID 的会话 agentId 数组，去重后上限 10。
         if (entry.assignees !== undefined) {
           if (!Array.isArray(entry.assignees)) {
@@ -1177,6 +1201,9 @@ export class RequirementService {
           const assignees = entry.assignees === undefined ? [] : normalizeAssigneesInput(entry.assignees);
           const status: RequirementStatus = entry.status ?? "pending";
           const waitingCardId = status === "waiting" && entry.waitingCardId !== undefined ? entry.waitingCardId.trim() : undefined;
+          const createdWakeExempt = entry.wakeExempt === "umbrella" || entry.wakeExempt === "window_wait" ? entry.wakeExempt : undefined;
+          const createdReason = typeof entry.windowWaitReason === "string" ? inspectRequirementWindowWaitReason(entry.windowWaitReason) : undefined;
+          const windowWaitReason = createdWakeExempt === "window_wait" && createdReason?.kind === "set" ? createdReason.value : undefined;
           const created: RequirementItem = {
             id,
             title: entry.title!.trim(),
@@ -1194,7 +1221,8 @@ export class RequirementService {
             ...(batch ? { batch } : {}),
             ...(assignees.length ? { assignees } : {}),
             ...(waitingCardId ? { waitingCardId } : {}),
-            ...(entry.wakeExempt === "umbrella" || entry.wakeExempt === "window_wait" ? { wakeExempt: entry.wakeExempt } : {}),
+            ...(createdWakeExempt ? { wakeExempt: createdWakeExempt } : {}),
+            ...(windowWaitReason ? { windowWaitReason } : {}),
             createdAt: now,
             updatedAt: now,
           };
@@ -1333,6 +1361,20 @@ export class RequirementService {
           if (entry.wakeExempt !== undefined) {
             if (entry.wakeExempt === null) delete target.wakeExempt;
             else target.wakeExempt = entry.wakeExempt;
+          }
+          // R189：原因生命周期跟随最终豁免：仅 window_wait 可保留；清豁免/改 umbrella 自动连带清除；
+          // 空串/纯空白/null 清除；未传且仍为 window_wait 时保留原值；从非 window_wait 重新设为 window_wait
+          // 且未填原因时清掉历史脏值，绝不复活。
+          const finalWakeExempt = entry.wakeExempt !== undefined ? (entry.wakeExempt ?? undefined) : original.wakeExempt;
+          const reasonInspection = typeof entry.windowWaitReason === "string" ? inspectRequirementWindowWaitReason(entry.windowWaitReason) : undefined;
+          if (finalWakeExempt !== "window_wait") {
+            delete target.windowWaitReason;
+          } else if (entry.windowWaitReason !== undefined) {
+            // 显式传了原因：合法短文本覆写；空串/纯空白/null 清除。
+            if (reasonInspection?.kind === "set") target.windowWaitReason = reasonInspection.value;
+            else delete target.windowWaitReason;
+          } else if (original.wakeExempt !== "window_wait") {
+            delete target.windowWaitReason;
           }
           // 派单 77（R24）：被触碰的条目停滞轮数归零——仅当原值非 0/未定义时清零，
           // 避免给旧条目冗余添加 staleTurns:0 字段（新增条目天然不带该字段）。

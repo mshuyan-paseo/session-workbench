@@ -1309,7 +1309,7 @@ try {
   // 已关闭 done→cancelled→merged 沉底。R71 只改展示，不改变顺序。
   const R69_ORDER = ['R1', 'R2', 'R3', 'R10', 'R8', 'R4', 'R5', 'R9', 'R6', 'R7'];
   const R69_FORBIDDEN_REST = ['只差回归与实测', '补一轮桌面实测', '补回归测试', '完成后旧剩余不应显示', '取消前剩余不应显示', '并入后剩余不应显示', '完成后无批次旧剩余'];
-  const r66Overflow = async () => page.evaluate(() => {
+  const r66Overflow = async (target = page) => target.evaluate(() => {
     const panel = document.querySelector('[data-testid="requirement-checklist-panel"]');
     if (!panel) return { ok: false, reason: 'panel missing' };
     const scroll = panel.querySelector('[data-scrollview="true"]');
@@ -1854,6 +1854,145 @@ try {
   });
   await check('R187 r2 真实 Edge 移动 390：视图变化重读期间保留旧成功肯定事实——执行中不闪回状态未取到、主控推进中不闪回暂未派单，新结果落定一次替换', async () => {
     await verifyStaleLiveRefreshInEdge({ tag: 'mobile390', width: 390, height: 844 });
+  });
+  // ---- R189：「等合适时机」副行 + 可选 8 字短原因；桌面/390 × 浅/深真实排版测量 ----
+  const verifyWindowWaitReasonInEdge = async ({ tag, width, height }) => {
+    // R189 使用独立的全新真实 Edge 页：不继承更早批注/选区用例留在原页面上的悬浮层，截图只含需求面板本身。
+    const page = await browser.newPage({ viewport: { width, height } });
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.stack ?? error.message));
+    page.on('console', msg => { if (msg.type() === 'error') pageErrors.push(msg.text()); });
+    try {
+    await page.goto(url);
+    await page.waitForSelector('[data-ca-scope]');
+    const measureSubline = (id, expected) => page.evaluate(({ id, expected }) => {
+      const outer = document.querySelector(`[data-testid="requirement-live-subline-${id}"]`);
+      if (!outer) return { ok: false, reason: 'outer missing' };
+      const outerText = (outer.textContent ?? '').trim();
+      // RN Web 的 Text 渲染为叶子元素（内部只有文本节点）；取文本完全等于期望值的最内层元素测宽。
+      const leaves = [...outer.querySelectorAll('*')].filter(el => (el.textContent ?? '').trim() === expected && el.children.length === 0);
+      const leaf = leaves.length > 0 ? leaves[leaves.length - 1] : null;
+      if (!leaf) return { ok: false, reason: 'leaf missing', outerText, html: outer.outerHTML.slice(0, 600) };
+      const range = document.createRange();
+      range.selectNodeContents(leaf);
+      const lineRects = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
+      const tops = [...new Set(lineRects.map(rect => Math.round(rect.top * 10) / 10))];
+      const leafRect = leaf.getBoundingClientRect();
+      const outerRect = outer.getBoundingClientRect();
+      const panel = document.querySelector('[data-testid="requirement-checklist-panel"]');
+      const panelRect = panel.getBoundingClientRect();
+      const shell = document.querySelector('[data-testid="requirement-shell"]');
+      const style = getComputedStyle(leaf);
+      return {
+        ok: true,
+        outerText,
+        leafText: leaf.textContent,
+        scrollWidth: leaf.scrollWidth,
+        clientWidth: leaf.clientWidth,
+        outerScrollWidth: outer.scrollWidth,
+        outerClientWidth: outer.clientWidth,
+        lineRectCount: lineRects.length,
+        distinctLineTops: tops.length,
+        leafRect: { left: leafRect.left, right: leafRect.right, top: leafRect.top, bottom: leafRect.bottom, width: leafRect.width, height: leafRect.height },
+        outerRect: { left: outerRect.left, right: outerRect.right, top: outerRect.top, bottom: outerRect.bottom, width: outerRect.width, height: outerRect.height },
+        panelRect: { left: panelRect.left, right: panelRect.right, top: panelRect.top, bottom: panelRect.bottom, width: panelRect.width, height: panelRect.height },
+        fontSize: style.fontSize,
+        lineHeight: style.lineHeight,
+        fontWeight: style.fontWeight,
+        color: style.color,
+        whiteSpace: style.whiteSpace,
+        textOverflow: style.textOverflow,
+        overflow: style.overflow,
+        shellBackground: shell ? getComputedStyle(shell).backgroundColor : null,
+        viewport: { width: innerWidth, height: innerHeight },
+      };
+    }, { id, expected });
+    const expected = {
+      R1: '等合适时机',
+      R2: '等合适时机 · 等你下班',
+      R3: '等合适时机 · 任务收尾等你下班',
+      R4: '总括追踪',
+    };
+    await page.setViewportSize({ width, height });
+    const themeEvidence = [];
+    for (const mode of ['light', 'dark']) {
+      await page.evaluate(({ mode }) => {
+        const f = window.fixture;
+        f.unmountWorkbench();
+        f.removeGoal('a1');
+        f.removeRequirements('a1');
+        f.resetRequirementLive();
+        f.setTheme(mode);
+      }, { mode });
+      await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+      // 清掉更早真实批注用例可能遗留的页面选区/悬浮菜单，保证主题截图干净且不遮挡文本测量。
+      await page.evaluate(() => { window.getSelection()?.removeAllRanges(); });
+      await page.mouse.move(4, 4);
+      await page.evaluate(() => {
+        const f = window.fixture;
+        f.seedRequirements('a1', [
+          // 旧数据：只有长文本，绝不能被猜成原因。
+          { title: '旧数据不猜原因', status: 'pending', wakeExempt: 'window_wait', latestNote: '暂不开工：等你下班', remaining: '任务收尾等你下班' },
+          { title: '短原因等待', status: 'pending', wakeExempt: 'window_wait', windowWaitReason: '等你下班' },
+          // 最长 8 个汉字原因：390 手机与桌面、浅色与深色都必须单行完整显示。
+          { title: '最长八字符原因', status: 'pending', wakeExempt: 'window_wait', windowWaitReason: '任务收尾等你下班' },
+          { title: '总括父需求', status: 'pending', wakeExempt: 'umbrella' },
+        ]);
+        f.mountWorkbench();
+      });
+      await page.locator('[data-testid="requirement-checklist-panel"]').waitFor({ state: 'visible' });
+      for (const [id, text] of Object.entries(expected)) {
+        await page.waitForFunction(({ id, text }) => (document.querySelector(`[data-testid="requirement-live-subline-${id}"]`)?.textContent ?? '').trim() === text, { id, text });
+      }
+      await page.waitForTimeout(160);
+      const measurements = {};
+      for (const [id, text] of Object.entries(expected)) {
+        const m = await measureSubline(id, text);
+        assert.ok(m.ok, `${tag}/${mode} R${id} 可测量: ${JSON.stringify(m)}`);
+        measurements[id] = m;
+        assert.equal(m.outerText, text, `${tag}/${mode} R${id} 副行整行文本完整无省略号`);
+        assert.equal((m.leafText ?? '').trim(), text, `${tag}/${mode} R${id} 文本叶子完整`);
+        assert.ok(m.scrollWidth <= m.clientWidth, `${tag}/${mode} R${id} scrollWidth ${m.scrollWidth} 不得大于 clientWidth ${m.clientWidth}`);
+        assert.ok(m.outerScrollWidth <= m.outerClientWidth, `${tag}/${mode} R${id} 副行容器 scrollWidth ${m.outerScrollWidth} 不得大于 clientWidth ${m.outerClientWidth}`);
+        assert.equal(m.distinctLineTops, 1, `${tag}/${mode} R${id} 必须单行显示，实际行顶 ${m.distinctLineTops}`);
+        const lineHeight = Number.parseFloat(m.lineHeight);
+        assert.ok(Number.isFinite(lineHeight) && m.leafRect.height <= lineHeight + 2, `${tag}/${mode} R${id} 文本高度 ${m.leafRect.height} 不得超过单行行高 ${m.lineHeight}`);
+        assert.ok(m.leafRect.left >= m.panelRect.left - 1 && m.leafRect.right <= m.panelRect.right + 1, `${tag}/${mode} R${id} 文本矩形 ${JSON.stringify(m.leafRect)} 必须在面板 ${JSON.stringify(m.panelRect)} 内`);
+        assert.ok(m.leafRect.right <= m.viewport.width + 1 && m.leafRect.bottom <= m.viewport.height + 1, `${tag}/${mode} R${id} 必须在视口内可见`);
+        assert.ok(!m.outerText.includes('…') && !m.outerText.includes('...'), `${tag}/${mode} R${id} 不得出现省略号`);
+      }
+      const panelText = await page.locator('[data-testid="requirement-checklist-panel"]').innerText();
+      assert.ok(!panelText.includes('等外部窗口'), `${tag}/${mode} 面板不得再出现旧文案`);
+      const overflow = await r66Overflow(page);
+      assert.ok(overflow.ok, `${tag}/${mode} 面板零横向溢出: ${JSON.stringify(overflow)}`);
+      // 主题确实切换：记录颜色/背景供报告核对（浅深不得同值）。
+      themeEvidence.push({ mode, shellBackground: measurements.R3.shellBackground, textColor: measurements.R3.color });
+      console.log(`R189_EDGE_EVIDENCE ${JSON.stringify({ tag, mode, width, height, measurements })}`);
+      await mkdir(evidenceDir, { recursive: true });
+      await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, `r189-${tag}-${mode}.png`) });
+    }
+    assert.notEqual(themeEvidence[0].shellBackground, themeEvidence[1].shellBackground, `${tag} 浅色/深色主题背景必须实际切换`);
+    assert.notEqual(themeEvidence[0].textColor, themeEvidence[1].textColor, `${tag} 浅色/深色副行文字色必须实际切换`);
+    await page.evaluate(() => {
+      const f = window.fixture;
+      f.setTheme('light');
+      f.unmountWorkbench();
+      f.removeRequirements('a1');
+      f.removeGoal('a1');
+      f.resetRequirementLive();
+    });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.setViewportSize({ width: 1200, height: 900 });
+    assert.deepEqual(pageErrors, [], `${tag} 独立 R189 真实 Edge 页零 pageerror/console.error`);
+    } finally {
+      await page.close();
+    }
+  };
+  await check('R189 真实 Edge 桌面 1280 浅色/深色：无原因与有原因副行显示「等合适时机 · 原因」，最长 8 字原因单行完整无省略号、scrollWidth≤clientWidth、零横溢并截图', async () => {
+    await verifyWindowWaitReasonInEdge({ tag: 'desktop1280', width: 1280, height: 900 });
+  });
+  await check('R189 真实 Edge 手机 390×844 浅色/深色：无原因与有原因副行显示「等合适时机 · 原因」，最长 8 字原因单行完整无省略号、scrollWidth≤clientWidth、零横溢并截图', async () => {
+    await verifyWindowWaitReasonInEdge({ tag: 'mobile390', width: 390, height: 844 });
   });
   // ---- 派单 106-A：桌面端边界与异常用例（全屏编辑屏空白禁用/面板只读反向锁定/保存失败保留草稿/暂停继续切换与失败/加载与清除失败错误态）----
   await check('派单106-A G9: 全屏编辑屏空白/纯空白输入禁用「保存目标」，有效输入恢复可用', async () => {

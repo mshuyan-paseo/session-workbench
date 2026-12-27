@@ -89,16 +89,16 @@ describe("R174 deriveRequirementLiveSubline：六层互斥优先级", () => {
     const active = facts({ activeChoiceCardIds: ["c-8", "c-9"] });
     expect(deriveRequirementLiveSubline({ item: bound, byId: new Map(), live: active })).toMatchObject({ kind: "confirm", text: "等你确认" });
     // 绑定卡不再有效 → 落到下一层豁免。
-    expect(deriveRequirementLiveSubline({ item: bound, byId: new Map(), live: facts({ activeChoiceCardIds: ["c-8"] }) })).toEqual({ kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等外部窗口" });
+    expect(deriveRequirementLiveSubline({ item: bound, byId: new Map(), live: facts({ activeChoiceCardIds: ["c-8"] }) })).toEqual({ kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等合适时机" });
     // waiting 即使没有活跃卡也仍显示等你确认（状态文案），但仍可被更高优先级阻塞/运行中覆盖（上面已测）。
     expect(deriveRequirementLiveSubline({ item: waiting, byId: new Map(), live: facts({ activeChoiceCardIds: [] }) })).toMatchObject({ kind: "confirm" });
   });
 
-  it("4 显式免催派豁免：umbrella=总括追踪、window_wait=等外部窗口，均为灰图标", () => {
+  it("4 显式免催派豁免：umbrella=总括追踪、window_wait=等合适时机，均为灰图标", () => {
     const umbrella = item({ status: "pending", wakeExempt: "umbrella", assignees: [A] });
     expect(deriveRequirementLiveSubline({ item: umbrella, byId: new Map(), live: facts({ runningAssignees: {} }) })).toEqual({ kind: "exempt_umbrella", icon: "Umbrella", tone: "muted", text: "总括追踪" });
     const windowWait = item({ status: "in_progress", wakeExempt: "window_wait" });
-    expect(deriveRequirementLiveSubline({ item: windowWait, byId: new Map(), live: facts({ controllerRunning: true }) })).toEqual({ kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等外部窗口" });
+    expect(deriveRequirementLiveSubline({ item: windowWait, byId: new Map(), live: facts({ controllerRunning: true }) })).toEqual({ kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等合适时机" });
   });
 
   it("5 已开工 in_progress：PauseCircle 中性灰蓝；主控真实在跑=「主控推进中」，否则=「已开工 · 暂未派单」；显式 controllerRunning 优先", () => {

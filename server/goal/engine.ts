@@ -2735,7 +2735,7 @@ export class GoalEngine {
         return !hasActiveCard;
       }
       if (item.status !== "pending" && item.status !== "in_progress") return false;
-      // R152：显式豁免（总括父需求/等外部窗口）不进空着催派，无需为其探查子会话事实。
+      // R152：显式豁免（总括父需求/等合适时机）不进空着催派，无需为其探查子会话事实。
       if (item.wakeExempt === "umbrella" || item.wakeExempt === "window_wait") return false;
       return effectiveBlockedBy(item, byId).length === 0;
     });

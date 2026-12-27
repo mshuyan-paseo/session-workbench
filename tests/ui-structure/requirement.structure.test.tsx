@@ -1286,7 +1286,7 @@ test("R174 live RPC：挂载恰好一次、无控制 RPC/轮询；首次读取�
   expect(sublineTextOf(renderer, "R1")).toBe("等 R141");
   expect(sublineTextOf(renderer, "R3")).toBe("等你确认");
   expect(sublineTextOf(renderer, "R4")).toBe("总括追踪");
-  expect(sublineTextOf(renderer, "R5")).toBe("等外部窗口");
+  expect(sublineTextOf(renderer, "R5")).toBe("等合适时机");
   expect(sublineTextOf(renderer, "R7")).toBe("暂缓 · 等接口冻结");
   // 已关闭行没有第二行。
   expect(renderer.root.findAll((n) => n.props?.testID === "requirement-live-subline-R9")).toHaveLength(0);
@@ -1305,7 +1305,7 @@ test("R174 live RPC：挂载恰好一次、无控制 RPC/轮询；首次读取�
   expect(sublineTextOf(renderer, "R1")).toBe("等 R141");
   expect(sublineTextOf(renderer, "R3")).toBe("等你确认");
   expect(sublineTextOf(renderer, "R4")).toBe("总括追踪");
-  expect(sublineTextOf(renderer, "R5")).toBe("等外部窗口");
+  expect(sublineTextOf(renderer, "R5")).toBe("等合适时机");
   expect(sublineTextOf(renderer, "R7")).toBe("暂缓 · 等接口冻结");
   // 副行图标与色调：Clock 灰 / CircleDot 蓝 / HelpCircle 橙 / Umbrella、Hourglass 灰 / PauseCircle 中性灰蓝 / Circle 灰。
   const subIcon = (id: string) => renderer.root.findByProps({ testID: `requirement-live-subline-${id}` }).findAll((n: any) => n.type === "Icon");

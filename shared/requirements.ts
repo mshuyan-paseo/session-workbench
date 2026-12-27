@@ -266,7 +266,8 @@ export function compactRequirementDeferReason(reason: string): string {
  *   2. 当前条目任一已登记 assignee 被实时观测为 running/initializing →
  *      CircleDot 蓝：`执行中 · <hostLabel>`（单机有标签）/ `执行中 · N 机`（多主机）/ `执行中`（无标签）；
  *   3. status=waiting，或条目绑定的 waitingCardId 在有效待确认卡集合中 → HelpCircle 橙：`等你确认`；
- *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等外部窗口`；
+ *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等合适时机`；
+ *      有 windowWaitReason 短原因时显示 `等合适时机 · <原因>`（R189；原因最多 8 个可见字符，单行完整显示）；
  *   5. status=in_progress → PauseCircle 灰蓝：主控运行中 `主控推进中`，否则 `已开工 · 暂未派单`；
  *      其中已登记 assignees 但未观测到运行的需求，仅当 live 覆盖完整（complete=true、
  *      timedOut=false、无未观测主机，确无运行会话）时才可显示 `已开工 · 暂未派单`；
@@ -315,9 +316,12 @@ export function deriveRequirementLiveSubline(input: RequirementLiveSublineInput)
   if (item.status === "waiting" || (boundCardId.length > 0 && activeCardIds.has(boundCardId))) {
     return { kind: "confirm", icon: "HelpCircle", tone: "warning", text: "等你确认" };
   }
-  // 4. 显式免催派豁免：总括父需求 / 等外部窗口。
+  // 4. 显式免催派豁免：总括父需求 / 等合适时机（R189：可选短原因仅来自独立字段，绝不猜长文本）。
   if (item.wakeExempt === "umbrella") return { kind: "exempt_umbrella", icon: "Umbrella", tone: "muted", text: "总括追踪" };
-  if (item.wakeExempt === "window_wait") return { kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等外部窗口" };
+  if (item.wakeExempt === "window_wait") {
+    const reason = typeof item.windowWaitReason === "string" ? item.windowWaitReason.trim() : "";
+    return { kind: "exempt_window", icon: "Hourglass", tone: "muted", text: reason.length > 0 ? `等合适时机 · ${reason}` : "等合适时机" };
+  }
   // 5. 已开工：主控在跑 = 主控推进中；否则尚未观测到派单。
   if (item.status === "in_progress") {
     const controllerRunning = typeof input.controllerRunning === "boolean"
@@ -407,6 +411,8 @@ export function toRequirementBriefItem(item: RequirementItem): RequirementBriefI
   if (item.waitingCardId !== undefined) brief.waitingCardId = item.waitingCardId;
   // R152：显式免催派豁免随精简回显自然透出；未豁免（旧数据）不输出该键。
   if (item.wakeExempt !== undefined) brief.wakeExempt = item.wakeExempt;
+  // R189：window_wait 的可选短原因随精简回显透出；仅在豁免仍为 window_wait 且值存在时输出，缺省不伪造该键。
+  if (item.wakeExempt === "window_wait" && item.windowWaitReason !== undefined) brief.windowWaitReason = item.windowWaitReason;
   return brief;
 }
 
@@ -471,7 +477,7 @@ export function computeRequirementNudges(
   for (const target of open) {
     if (target.status !== "in_progress") continue;
     const title = truncate(oneLine(target.title), 60);
-    // R152：带 wakeExempt 的更小 pending（总括父需求/等外部窗口）绝不触发顺序误催；
+    // R152：带 wakeExempt 的更小 pending（总括父需求/等合适时机）绝不触发顺序误催；
     // 普通未豁免小项仍按既有规则提醒（即使 in_progress 目标是豁免的总括父需求）。
     const smaller = () => open.filter(candidate =>
       candidate.status === "pending"

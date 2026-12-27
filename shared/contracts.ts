@@ -37,11 +37,79 @@ export type RequirementSize = z.output<typeof requirementSizeSchema>;
 /**
  * R152：空着需求催派显式豁免（确定性字段，绝不猜中文标题）。
  * - umbrella：总括父需求（由子项/阶段推进，本身不该被当成空着需求催开工）；
- * - window_wait：等外部窗口/外部条件恢复（非 waiting 卡片语义，纯外部等待由需求自带进度说明）。
+ * - window_wait：等合适时机（外部条件恢复，如窗口发布；非 waiting 卡片语义，纯外部等待由需求自带进度说明）。
  * 旧存储数据缺省视为未豁免；传 null 清除豁免。
  */
 export const requirementWakeExemptSchema = z.enum(["umbrella", "window_wait"]);
 export type RequirementWakeExempt = z.output<typeof requirementWakeExemptSchema>;
+
+/**
+ * R189：window_wait（等合适时机）的可选短原因。
+ * 去首尾空白后按用户可见字符（字素簇）计数，中英文、表情、组合字符均按用户感知的 1 个字符计；
+ * 上限 8 个字符，禁止换行。超长整批拒绝、绝不静默截断；只在 wakeExempt=window_wait 时有效。
+ */
+export const REQUIREMENT_WINDOW_WAIT_REASON_MAX_CHARS = 8;
+/** 禁止的换行类字符：LF/CR、NEL、Unicode 行/段分隔符、垂直制表与换页。 */
+const REQUIREMENT_WINDOW_WAIT_REASON_LINE_BREAK_RE = /[\r\n\u0085\u2028\u2029\v\f]/;
+
+/** 按用户可见字符（字素簇）计数；优先 Intl.Segmenter，运行环境缺失时退化为 Unicode 码点计数。 */
+export function countRequirementWindowWaitReasonChars(text: string): number {
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    try {
+      const segmenter = new Intl.Segmenter("zh-CN", { granularity: "grapheme" });
+      let count = 0;
+      for (const _segment of segmenter.segment(text)) count += 1;
+      return count;
+    } catch {
+      // 退化到码点计数。
+    }
+  }
+  return Array.from(text).length;
+}
+
+export type RequirementWindowWaitReasonInspection =
+  | { kind: "clear" }
+  | { kind: "set"; value: string; length: number }
+  | { kind: "error"; reason: "line_break" | "too_long"; length?: number; message: string };
+
+/**
+ * 校验并归一化一条 windowWaitReason 输入：
+ * - 原始文本含任何换行类字符 → 立即报错（即使删掉换行后只剩空白也算换行）；
+ * - trim 后为空 → clear（空串/纯空白清除原因）；
+ * - trim 后按可见字符计数 > 8 → 报错，消息写清上限与实际长度，绝不截断；
+ * - 否则返回 trim 后的可落盘短原因。
+ */
+export function inspectRequirementWindowWaitReason(raw: string): RequirementWindowWaitReasonInspection {
+  if (REQUIREMENT_WINDOW_WAIT_REASON_LINE_BREAK_RE.test(raw)) {
+    return {
+      kind: "error",
+      reason: "line_break",
+      message: "windowWaitReason 禁止换行，原因须为单行短文本",
+    };
+  }
+  const value = raw.trim();
+  if (value.length === 0) return { kind: "clear" };
+  const length = countRequirementWindowWaitReasonChars(value);
+  if (length > REQUIREMENT_WINDOW_WAIT_REASON_MAX_CHARS) {
+    return {
+      kind: "error",
+      reason: "too_long",
+      length,
+      message: `windowWaitReason 上限 ${REQUIREMENT_WINDOW_WAIT_REASON_MAX_CHARS} 个字符（去首尾空白后实际 ${length} 个字符），绝不截断`,
+    };
+  }
+  return { kind: "set", value, length };
+}
+
+/** 持久化条目上的短原因：必须是非空、单行、trim 后 1–8 个用户可见字符的规范文本。 */
+export const requirementWindowWaitReasonSchema = z.string().superRefine((value, ctx) => {
+  const inspected = inspectRequirementWindowWaitReason(value);
+  if (inspected.kind === "error") {
+    ctx.addIssue({ code: "custom", message: inspected.message });
+  } else if (inspected.kind === "clear") {
+    ctx.addIssue({ code: "custom", message: "windowWaitReason 不能为空；无原因时不应存储该字段" });
+  }
+});
 
 /**
  * 阻塞依赖（派单 169 R66 新增）：在等的需求编号与依据。evidence 必填（程序校验非空且 ≤200 字），
@@ -118,6 +186,11 @@ export const requirementItemSchema = z.object({
   mergedFromWaitingCardId: z.string().min(1).max(64).optional(),
   /** R152：显式免催派豁免；缺省（旧数据）视为未豁免。 */
   wakeExempt: requirementWakeExemptSchema.optional(),
+  /**
+   * R189：wakeExempt=window_wait 时的可选短原因（trim 后 1–8 个用户可见字符、禁止换行，如 任务收尾、等你下班）。
+   * 旧数据缺省：副行只显示「等合适时机」，绝不从 latestNote/remaining 等长文本猜原因。
+   */
+  windowWaitReason: requirementWindowWaitReasonSchema.optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 }).passthrough();
@@ -149,6 +222,8 @@ export const requirementBriefItemSchema = z.object({
   waitingCardId: z.string().min(1).max(64).optional(),
   /** R152：显式免催派豁免随精简回显自然透出；未豁免（旧数据）不输出该键。 */
   wakeExempt: requirementWakeExemptSchema.optional(),
+  /** R189：window_wait 的可选短原因随精简回显自然透出；无原因（旧数据）不输出该键，绝不携带长文本。 */
+  windowWaitReason: requirementWindowWaitReasonSchema.optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;

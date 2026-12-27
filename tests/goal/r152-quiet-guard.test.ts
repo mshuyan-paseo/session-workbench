@@ -242,7 +242,7 @@ test("R152 主控发消息 / 更新需求重置静置起点：此前累计的静
   await flush();
   assert.equal(h.guardSends().length, 1, "从新回合结束起重新静置满 5 分钟才触发");
   assert.ok(h.guardSends()[0]!.text.includes("- R87"));
-  assert.ok(!h.guardSends()[0]!.text.includes("- R86"), "等外部窗口的豁免项不进防遗忘列表");
+  assert.ok(!h.guardSends()[0]!.text.includes("- R86"), "等合适时机的豁免项不进防遗忘列表");
 });
 
 test("R152 更新需求重置静置起点：静置中途 upsert 修改需求后需重新计满 5 分钟", async () => {
@@ -373,7 +373,7 @@ test("R152 wakeExempt 引擎：仅有 umbrella/window_wait 豁免项时满 5 分
   const h = setup({
     items: [
       req("R91", { title: "阶段总括父需求", status: "in_progress", wakeExempt: "umbrella" }),
-      req("R92", { title: "等外部窗口发布", status: "pending", wakeExempt: "window_wait" }),
+      req("R92", { title: "等合适时机发布", status: "pending", wakeExempt: "window_wait" }),
     ],
   });
   installActiveCard(h);
@@ -387,7 +387,7 @@ test("R152 wakeExempt 引擎：仅有 umbrella/window_wait 豁免项时满 5 分
   // 清除 R92 的 window_wait 豁免（requirement_upsert wakeExempt:null）：从更新时刻重新计满 5 分钟才兜底。
   h.state.items = [
     req("R91", { title: "阶段总括父需求", status: "in_progress", wakeExempt: "umbrella", revision: 2 }),
-    req("R92", { title: "等外部窗口发布", status: "pending", revision: 2 }),
+    req("R92", { title: "等合适时机发布", status: "pending", revision: 2 }),
   ];
   h.host.metadata(MAIN)[REQUIREMENTS_METADATA_KEY] = {
     version: 1, agentId: MAIN, nextSeq: 100, archivedAt: null, updatedAt: h.host.clock.now(),

@@ -477,6 +477,9 @@ controls.seedRequirements = (agentId, items) => {
       ...(item.mergedFromStatus !== undefined ? { mergedFromStatus: item.mergedFromStatus } : {}),
       ...(item.staleTurns !== undefined ? { staleTurns: item.staleTurns } : {}),
       ...(Array.isArray(item.assignees) && item.assignees.length > 0 ? { assignees: [...item.assignees] } : {}),
+      ...(item.waitingCardId !== undefined ? { waitingCardId: item.waitingCardId } : {}),
+      ...(item.wakeExempt !== undefined ? { wakeExempt: item.wakeExempt } : {}),
+      ...(item.windowWaitReason !== undefined ? { windowWaitReason: item.windowWaitReason } : {}),
       createdAt: now, updatedAt: now,
     })),
   };
