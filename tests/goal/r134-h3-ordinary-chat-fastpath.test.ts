@@ -2,18 +2,20 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import contribute from "../../index.server.ts";
 import { GOAL_METADATA_KEY } from "../../shared/goal/contracts.ts";
-import { ASK_WITHOUT_CARD_GUARD_STATE_KEY, ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX, readAskGuardState } from "../../shared/ask-without-card.ts";
 import { R57FakeHost, iso, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
  * R134 / SW-H3：普通无目标、无需求账本、无待确认卡、非 /goal 的顶层聊天回合快路径。
- * 使用真实 contribute 统一钩子 + 真实 RequirementService/askGuard/GoalEngine + 忠实 R57FakeHost 全 payload，
- * 实测每回合只读 RPC，同时验证 R125 守卫与 /goal 启动零回归。
+ * 使用真实 contribute 统一钩子 + 真实 RequirementService/GoalEngine + 忠实 R57FakeHost 全 payload，
+ * 实测每回合只读 RPC，同时验证 /goal 启动零回归；R186 起 R125 自检彻底退役，快路径/完整路径对任何正文零自检。
  */
 
 const BASE = Date.parse("2026-02-03T00:00:00.000Z");
 const MAIN = "main-root";
-const WAKE_PREFIX = ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX;
+const WAKE_PREFIX = "session-workbench:ask-without-card-wake:";
+const LEGACY_GUARD_STATE_KEY = "session-workbench-ask-guard";
+const LEGACY_REMINDER_TITLE = "【提问未发卡 · 自检】";
+const LEGACY_GUIDANCE = "如果你刚才向用户提出了需要其处理、确认或线下配合的事项，请改用问答卡发出；若没有，忽略本提醒即可。";
 const ASK_TEXT = "需要你帮忙确认的两件事：设备管理的显示名称和默认视图。方便时请找蒋澈问一下，其余我继续处理。";
 const READ_ONLY_METHODS = new Set(["refresh", "timeline.refetch", "agents.list", "queue.list", "hosts.list"]);
 
@@ -143,27 +145,24 @@ test("R134-H3-01 普通纯聊天 completed 回合快路径：整回合只读 RPC
     assert.equal(h.host.metadata(MAIN)["session-workbench-choices"], undefined, "不误写 choices 文档");
     assert.equal(h.host.calls.filter(call => call.method === "agents.list").length, 0, "快路径不触发基线/子会话/观测查询");
     assert.equal(h.host.goal(MAIN), undefined, "纯聊天不伪造目标文档");
-    assert.equal(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], undefined, "未命中守卫不写去重状态");
-    assert.equal(askSends(h).length, 0, "普通进度回复不触发提问未发卡提醒");
+    assert.equal(h.host.metadata(MAIN)[LEGACY_GUARD_STATE_KEY], undefined, "不写已退役守卫元数据键");
+    assert.equal(askSends(h).length, 0, "普通进度回复零自检提醒");
   } finally {
     await h.cleanup();
   }
 });
 
-test("R134-H3-02 快路径保持 R125 守卫：完整真实 payload 的纯聊天命中仍经独立 askGuardWake 入队一次提醒并写去重；后台/子会话静默", async () => {
+test("R186 快路径与完整路径对任何正文零自检：纯聊天命中旧规则文本零提醒零元数据；后台/子会话照常静默", async () => {
   const h = await setup();
   try {
     await beginTurn(h, "chat-hit", "请继续推进设备管理这件事。");
     await finishTurn(h, "chat-hit", ASK_TEXT);
     const sends = askSends(h);
-    assert.equal(sends.length, 1, "纯聊天命中提问未发卡规则仍必须提醒一次（快路径不得绕过 R125）");
-    assert.equal(sends[0]!.activeTurnBehavior, "queue");
-    assert.equal(sends[0]!.outcome, "queued");
-    assert.ok(String(sends[0]!.text).includes("request_user_choices"));
-    assert.equal(h.host.goal(MAIN), undefined, "提醒不依赖目标模式");
-    const state = readAskGuardState(h.host.metadata(MAIN));
-    assert.deepEqual(state.reminded.map(entry => entry.key), ["turn:chat-hit"], "提醒前已写回合去重键");
-    assert.equal(state.pending, undefined, "已送达后 pending 清除");
+    assert.equal(sends.length, 0, "纯聊天命中旧自检规则文本绝不再提醒（快路径/慢路径一致退役）");
+    assert.equal(h.host.sendCalls.filter(call => call.agentId === MAIN && (String(call.text).includes(LEGACY_REMINDER_TITLE) || String(call.text).includes(LEGACY_GUIDANCE))).length, 0, "零任何自检段投递");
+    assert.equal(h.host.goal(MAIN), undefined, "纯聊天不写目标文档");
+    assert.equal(h.host.metadata(MAIN)[LEGACY_GUARD_STATE_KEY], undefined, "不写历史守卫元数据键");
+    assert.equal(h.host.metadata(MAIN)["session-workbench-qa"], undefined, "纯聊天不误写问答索引");
   } finally {
     await h.cleanup();
   }
@@ -179,7 +178,8 @@ test("R134-H3-02 快路径保持 R125 守卫：完整真实 payload 的纯聊天
       await beginTurn(c, `chat-${variant.name}`, "继续推进");
       await finishTurn(c, `chat-${variant.name}`, ASK_TEXT);
       assert.equal(askSends(c).length, 0, `${variant.name}: 不得提醒发卡`);
-      assert.equal(c.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], undefined, `${variant.name}: 不写守卫状态`);
+      assert.equal(c.host.sendCalls.filter(call => call.agentId === MAIN).length, 0, `${variant.name}: 零发送`);
+      assert.equal(c.host.metadata(MAIN)[LEGACY_GUARD_STATE_KEY], undefined, `${variant.name}: 不写历史守卫状态`);
     } finally {
       await c.cleanup();
     }

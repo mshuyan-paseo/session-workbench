@@ -741,9 +741,11 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     assert.ok(handlerNames.includes("session-workbench.qa.control"), `统一入口必须注册问答 v3 控制 RPC: ${handlerNames.join(",")}`);
     assert.ok(handlerNames.includes("session-workbench.qa.image.read"), `统一入口必须注册安全图片读取 RPC: ${handlerNames.join(",")}`);
     assert.equal(handlerNames.length, 13, `242-SW 热修补齐正式入口需求 live 后共 13 个 RPC/订阅: ${handlerNames.join(",")}`);
-    assert.equal(settings.length, 1, "R125：经官方 registerSettings 注册一个宿主设置定义");
+    assert.equal(settings.length, 1, "R186：仍经官方 registerSettings 保留同一宿主设置定义（schema 为空对象）");
     assert.equal(settings[0].id, "session-workbench");
-    assert.deepEqual(settings[0].schema.parse({}), { askWithoutCardGuard: true }, "提问未发卡守卫默认开启");
+    assert.deepEqual(settings[0].schema.parse({}), {}, "R186：旧唯一开关已退役，默认设置不再产出任何字段");
+    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: false }), {}, "旧设置关闭值被安全忽略");
+    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: true }), {}, "旧设置开启值被安全忽略");
     const out = await hooks.get("agent.open.before")!({
       request: {
         agentId: "agent-a", provider: "antigravity", purpose: "interactive", background: false, reason: "create",
