@@ -44,6 +44,8 @@ export interface ChoiceServiceOptions {
   /** R185 r2：可注入时钟定时器，测试用统一虚拟时间推进 19/21/29/31s 迟到成功。 */
   setTimer?: (callback: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  /** R191 r3：可注入统一时钟源，使卡片直发 startedAt 与 QA 协调器看门狗同源同钟。 */
+  now?: () => number;
   /** R110：只读宿主时间线核对确定性 messageId 是否已送达（createChoiceHandlers 注入真实 refetch）。 */
   probeDelivery?: ChoiceDeliveryProbe;
   /** R110：启动扫描枚举代理（真实实现经 paseo.agents.list 分页读取，只处理带 choices metadata 的代理）。 */
@@ -154,6 +156,8 @@ interface BatchRuntimeState {
   submissions: ChoiceSubmission[];
   hooks?: ChoiceBatchStageHooks;
   phase: BatchRuntimePhase;
+  /** R191 r3 F-REV-R191-R3-02：本次卡片底层传输启动时刻，供协调器看门狗与纯图 livePure.startedAt 对称计算。 */
+  startedAt: number;
   /** R191 r2 唯一在途真相：仅在底层 send attempt Promise 真实 settle 后才变为 true，超时绝不置位。 */
   transportSettled: boolean;
   /** I-8 活性看门狗：底层挂死超 T_max 后被标记为孤儿，释放单飞闸门，迟到成功按 I-3 > I-2 诚实落 sent。 */
@@ -247,6 +251,7 @@ export class ChoiceService {
   private sendTimeoutMs: number;
   private setTimer: (callback: () => void, ms: number) => unknown;
   private clearTimer: (handle: unknown) => void;
+  private nowFn: () => number;
   private probeDelivery: ChoiceDeliveryProbe | undefined;
   private listAgents: (() => Promise<readonly ChoiceRecoveryAgent[]>) | undefined;
   /** 发送失败 warning 节流：键 `${agentId}:${cardId}`，Set 插入顺序即 FIFO/LRU，容量有界。 */
@@ -291,6 +296,7 @@ export class ChoiceService {
     this.listAgents = options.listAgents;
     this.setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.nowFn = options.now ?? (() => Date.now());
     const rawTimeout = options.sendTimeoutMs;
     this.sendTimeoutMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
       ? Math.max(1, Math.floor(rawTimeout))
@@ -904,6 +910,15 @@ export class ChoiceService {
     return state.phase === "sending" || state.phase === "awaiting_confirmation";
   }
 
+  /** R191 r3 F-REV-R191-R3-02：返回当前在飞卡片批次传输启动时刻，供看门狗与纯图对称判断。 */
+  getBatchTransportStartedAt(agentId: string, messageId: string): number | undefined {
+    const state = this.batchRuntimeByAgent.get(agentId);
+    if (!state || state.messageId !== messageId) return undefined;
+    if (state.orphaned || state.transportSettled) return undefined;
+    if (state.phase !== "sending" && state.phase !== "awaiting_confirmation") return undefined;
+    return state.startedAt;
+  }
+
   /** R191 r2：宿主已确认但落盘未完成态查询，避免协调器对已送达消息发起重复发送或放弃。 */
   isBatchConfirmedPersistPending(agentId: string, messageId: string): boolean {
     const state = this.batchRuntimeByAgent.get(agentId);
@@ -1163,7 +1178,7 @@ export class ChoiceService {
         recordedCards.push(recordedCard);
         submissions.push(submission);
       }
-      const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: now };
+      const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: Math.max(now, doc.updatedAt + 1) };
       const mergedText = buildChoiceBatchSubmitMessage(recordedCards.map((card, index) => ({ card, submission: submissions[index]! })), inputText);
       if (this.batchPayloads.size >= 64 && !this.batchPayloads.has(messageId)) {
         const oldest = this.batchPayloads.keys().next().value as string | undefined;
@@ -1180,9 +1195,12 @@ export class ChoiceService {
         this.inFlight.set(key, attempt);
         attempts.push({ key, attempt });
       }
+      // S-REV-R191-R3-01：提取局部 images 传给单次 sendOutsideLock，不把最高 12 MiB base64 留在 BatchRuntimeState.hooks 闭包上。
+      const sanitizedHooks: ChoiceBatchStageHooks | undefined = hooks ? { ...hooks, images: undefined } : undefined;
       const state: BatchRuntimeState = {
         agentId, attemptId: `batch-${++this.batchAttemptSeq}-${now}`, messageId, requestKey, text: mergedText,
-        cards: recordedCards, submissions, hooks, phase: "sending",
+        cards: recordedCards, submissions, hooks: sanitizedHooks, phase: "sending",
+        startedAt: this.nowFn(),
         transportSettled: false, orphaned: false,
       };
       this.batchRuntimeByAgent.set(agentId, state);
@@ -1434,7 +1452,7 @@ export class ChoiceService {
         cards[recordedCard.cardId] = recordedCard;
         recordedCards.push(recordedCard);
       }
-      const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: now };
+      const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: Math.max(now, doc.updatedAt + 1) };
       const extra = await hooks?.augmentStageOne?.(recordedDoc, recordedCards, submissions, now);
       // Recorded cards share submission object references, so hook-filled snapshots are validated and persisted atomically.
       choicesDocSchema.parse(recordedDoc);
@@ -1501,7 +1519,7 @@ export class ChoiceService {
           matchedCards.push(sentCard);
           changed = true;
         }
-        const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
+        const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? Math.max(now, fresh.updatedAt + 1) : fresh.updatedAt };
         // R174 r4 #1 defense-in-depth: QA hooks belong ONLY to a batch whose every card still matches this
         // exact messageId. I-3 > I-2 orphan exception: an orphaned transport resolving late may still honestly
         // mark its own ledger record sent (+ lateSettledAfterAbandon) while touching ONLY still-matching cards.
@@ -1571,7 +1589,7 @@ export class ChoiceService {
           failedCards.push(failedCard);
           changed = true;
         }
-        const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
+        const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? Math.max(now, fresh.updatedAt + 1) : fresh.updatedAt };
         const extra = changed ? await hooks?.augmentFailed?.(next, failedCards, fallbackSubmissions, now) : undefined;
         if (changed || extra !== undefined) await this.store.writeDocLocked(agentId, next, extra);
         if (changed) {

@@ -76,6 +76,7 @@ export interface QaV3Options {
   submitBatchCardsDirect?: QaSubmitBatchDirectFn;
   /** R191 r2: 卡片直发底层唯一在途真相（由 ChoiceService 底层 attempt.finally 驱动）。 */
   isChoiceBatchInflight?: (agentId: string, messageId: string) => boolean;
+  getChoiceBatchStartedAt?: (agentId: string, messageId: string) => number | undefined;
   isChoiceBatchConfirmedPersistPending?: (agentId: string, messageId: string) => boolean;
   markChoiceBatchOrphaned?: (agentId: string, messageId: string) => boolean;
   flushChoiceBatchConfirmed?: (agentId: string, messageId: string) => Promise<boolean>;
@@ -2914,6 +2915,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     resolveFocusFollowTopicId,
     ...(options.submitBatchCardsDirect ? { submitBatchCardsDirect: options.submitBatchCardsDirect } : {}),
     ...(options.isChoiceBatchInflight ? { isChoiceBatchInflight: options.isChoiceBatchInflight } : {}),
+    ...(options.getChoiceBatchStartedAt ? { getChoiceBatchStartedAt: options.getChoiceBatchStartedAt } : {}),
     ...(options.isChoiceBatchConfirmedPersistPending ? { isChoiceBatchConfirmedPersistPending: options.isChoiceBatchConfirmedPersistPending } : {}),
     ...(options.markChoiceBatchOrphaned ? { markChoiceBatchOrphaned: options.markChoiceBatchOrphaned } : {}),
     ...(options.flushChoiceBatchConfirmed ? { flushChoiceBatchConfirmed: options.flushChoiceBatchConfirmed } : {}),

@@ -10,6 +10,7 @@ import { QA_CONTROL_RPC_NAME, QA_TOPICS_METADATA_KEY, deriveReview, type QaDoc, 
 import { CHOICES_METADATA_KEY, CHOICES_RPC_NAME, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices";
 import { QA_ANSWERS_METADATA_KEY, QA_ANSWERS_RPC_NAME, type QaAnswersDoc } from "../../shared/qa-answers";
 import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
+import { applyMonotonicQaSnapshot, createMonotonicQaSnapshotState } from "../../client/qa/qa-focus-guards";
 
 /**
  * R195 真实退化回归锁（逐项先红后绿，各断言用户可见结果）：
@@ -798,4 +799,71 @@ test("I-8 孤儿迟到成功前端可见提示：账本出现 lateSettledAfterAb
   expect(byTestID(r.root, "qa-late-sent-notice").length, "孤儿放弃后迟到送达必须展示可见提示").toBeGreaterThan(0);
   expect(allText(r)).toContain("此前放弃的带图提交实际已送达");
   await unmountStructure(r);
+});
+
+test("F-REV-R191-R3-03 同 messageId 原样一键重试（failed→queued 与 failed→pending）在帧版本或 updatedAt 严格前进时必须放行，不得强行覆写回 failed", () => {
+  const baseCard = choiceCard("c-r3-03", {
+    title: "同 messageId 原样一键重试",
+    items: [{ id: "a", label: "选项 A", defaultChecked: true }, { id: "b", label: "选项 B" }],
+  });
+  const t1 = topic(1, {
+    title: "同 messageId 原样一键重试",
+    unreadAssistant: false,
+    revision: 1,
+    awaiting: { cardIds: ["c-r3-03"], expiresAt: NOW + 3_600_000 },
+    cardBindings: [{ cardId: "c-r3-03", callId: "call-1", turnId: "t-1", attachedAt: NOW - 1_000, roundSeq: 1 }],
+  });
+  const qaRev1 = qaDoc([t1], { revision: 1 });
+
+  // 场景 A：R185 带图卡片原样一键重试（同 messageId，failed → pending，同 qaDoc.revision=1 但 choicesDoc.updatedAt 严格递增）
+  const guardPending = createMonotonicQaSnapshotState("a1");
+  const failedCard: StoredChoiceCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["a"], messageId: "msg-same-1", submittedAt: NOW - 2_000, delivery: "failed", sendFailed: true },
+  };
+  const retryPendingCard: StoredChoiceCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["a"], messageId: "msg-same-1", submittedAt: NOW - 2_000, delivery: "pending", sendFailed: false },
+  };
+  const step1 = applyMonotonicQaSnapshot(guardPending, "a1", qaRev1, {
+    version: 1, agentId: "a1", nextSeq: 2, updatedAt: NOW + 100, archivedAt: null, cards: { "c-r3-03": failedCard },
+  }, NOW + 100);
+  expect(step1.choicesDoc?.cards["c-r3-03"]?.submission?.delivery).toBe("failed");
+
+  // 乱序旧 pending（updatedAt 未严格前进）仍必须挡住
+  const staleFrame = applyMonotonicQaSnapshot(guardPending, "a1", qaRev1, {
+    version: 1, agentId: "a1", nextSeq: 2, updatedAt: NOW + 100, archivedAt: null, cards: { "c-r3-03": retryPendingCard },
+  }, NOW + 105);
+  expect(staleFrame.choicesDoc?.cards["c-r3-03"]?.submission?.delivery).toBe("failed");
+
+  // 合法原样重试（updatedAt 严格前进到 NOW + 200）：必须放行 pending！
+  const retryPendingFrame = applyMonotonicQaSnapshot(guardPending, "a1", qaRev1, {
+    version: 1, agentId: "a1", nextSeq: 2, updatedAt: NOW + 200, archivedAt: null, cards: { "c-r3-03": retryPendingCard },
+  }, NOW + 200);
+  expect(retryPendingFrame.choicesDoc?.cards["c-r3-03"]?.submission?.delivery).toBe("pending");
+  expect(retryPendingFrame.choicesDoc?.cards["c-r3-03"]?.submission?.sendFailed).toBe(false);
+
+  // 场景 B：R184 无图卡片原样一键重试（同 messageId，failed → queued，qaDoc.revision 从 1 前进到 2 且 updatedAt 前进）
+  const guardQueued = createMonotonicQaSnapshotState("a1");
+  const t1Queued = topic(1, {
+    title: "同 messageId 原样一键重试",
+    unreadAssistant: false,
+    revision: 2,
+    awaiting: null,
+    settledAt: NOW + 300,
+    cardBindings: [{ cardId: "c-r3-03", callId: "call-1", turnId: "t-1", attachedAt: NOW - 1_000, roundSeq: 1 }],
+  });
+  const qaRev2 = qaDoc([t1Queued], { revision: 2 });
+  const retryQueuedCard: StoredChoiceCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["a"], messageId: "msg-same-1", submittedAt: NOW - 2_000, delivery: "queued", sendFailed: false },
+  };
+  applyMonotonicQaSnapshot(guardQueued, "a1", qaRev1, {
+    version: 1, agentId: "a1", nextSeq: 2, updatedAt: NOW + 100, archivedAt: null, cards: { "c-r3-03": failedCard },
+  }, NOW + 100);
+  const retryQueuedFrame = applyMonotonicQaSnapshot(guardQueued, "a1", qaRev2, {
+    version: 1, agentId: "a1", nextSeq: 2, updatedAt: NOW + 300, archivedAt: null, cards: { "c-r3-03": retryQueuedCard },
+  }, NOW + 300);
+  expect(retryQueuedFrame.choicesDoc?.cards["c-r3-03"]?.submission?.delivery).toBe("queued");
+  expect(retryQueuedFrame.choicesDoc?.cards["c-r3-03"]?.submission?.sendFailed).toBe(false);
 });

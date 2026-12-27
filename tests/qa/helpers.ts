@@ -345,12 +345,14 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     submitBatchCards: (agentId, cards, text, hooks) => choices.enqueueBatchForQa(paseo.api as any, agentId, cards, text, hooks),
     submitBatchCardsDirect: (agentId, cards, text, hooks) => choices.submitBatchForQa(paseo.api as any, agentId, cards, text, hooks),
     isChoiceBatchInflight: (agentId, messageId) => choices?.isBatchMessageInflight(agentId, messageId) ?? false,
+    getChoiceBatchStartedAt: (agentId, messageId) => choices?.getBatchTransportStartedAt(agentId, messageId),
     isChoiceBatchConfirmedPersistPending: (agentId, messageId) => choices?.isBatchConfirmedPersistPending(agentId, messageId) ?? false,
     markChoiceBatchOrphaned: (agentId, messageId) => choices?.markBatchTransportOrphaned(agentId, messageId) ?? false,
     flushChoiceBatchConfirmed: (agentId, messageId) => choices ? choices.flushConfirmedBatch(agentId, messageId) : Promise.resolve(false),
   });
   choices = createChoiceHandlers({
     tx,
+    ...(options.now ? { now: options.now } : {}),
     ...(options.choiceSendTimeoutMs !== undefined ? { sendTimeoutMs: options.choiceSendTimeoutMs } : {}),
     ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
     ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),

@@ -16,7 +16,7 @@ import {
   applyMonotonicQaSnapshot,
   createMonotonicQaSnapshotState,
 } from "../../client/qa/qa-focus-guards.ts";
-import { createQaHarness, assistantEntry, markToolEntry, toolEntry, userEntry, validCardInput } from "./helpers.ts";
+import { createQaHarness, createFakeQaPaseo, assistantEntry, markToolEntry, toolEntry, userEntry, validCardInput } from "./helpers.ts";
 
 /**
  * R191 二审独立参考状态机与随机模型测试（≥10,000 随机事件序列）：
@@ -550,25 +550,30 @@ test("R191-R2 模型测试 2：前端单调快照守卫 2,000 条乱序帧序列
 
   for (let seq = 0; seq < 2_000; seq += 1) {
     const guard = createMonotonicQaSnapshotState("a1");
-    // 构造一次合法历史帧池（同 qaDoc.revision=1 下 choicesDoc.updatedAt 递增：awaiting -> pending -> failed -> 新 pending -> sent）
+    // 构造一次合法历史帧池（含 F-REV-R191-R3-03 同 messageId 失败后原样一键重试：failed(30) -> 同 msg-1 pending(35)/queued(36) -> 新 msg-2 pending(40) -> sent(50)）
     const frames: Array<{ qa: QaDoc; choices: ChoicesDoc }> = [
       { qa: makeQa(1, true), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 10, archivedAt: null, cards: { "c-1": makeCard("awaiting", "", 0) } } },
       { qa: makeQa(1, true), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 20, archivedAt: null, cards: { "c-1": makeCard("pending", "msg-1", now + 20) } } },
       { qa: makeQa(1, true), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 30, archivedAt: null, cards: { "c-1": makeCard("failed", "msg-1", now + 20) } } },
+      // 同 messageId 原样重试（updatedAt 严格递增至 35）
+      { qa: makeQa(1, true), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 35, archivedAt: null, cards: { "c-1": makeCard("pending", "msg-1", now + 20) } } },
+      // 同 messageId R184 无图原样重试（qaDoc.revision 前进或 updatedAt 递增至 36）
+      { qa: makeQa(1, true), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 36, archivedAt: null, cards: { "c-1": makeCard("queued", "msg-1", now + 20) } } },
       { qa: makeQa(1, true), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 40, archivedAt: null, cards: { "c-1": makeCard("pending", "msg-2", now + 40) } } },
       { qa: makeQa(2, false), choices: { version: 1, agentId: "a1", nextSeq: 2, updatedAt: now + 50, archivedAt: null, cards: { "c-1": makeCard("sent", "msg-2", now + 40) } } },
     ];
 
     let observedSent = false;
-    let observedMsg1Failed = false;
     let observedNonAwaiting = false;
+    let maxUpdatedAt = 0;
 
-    for (let step = 0; step < 12; step += 1) {
+    for (let step = 0; step < 14; step += 1) {
       const f = rng.pick(frames);
       const out = applyMonotonicQaSnapshot(guard, "a1", f.qa, f.choices, now + 60);
       const card = out.choicesDoc?.cards["c-1"];
       assert.ok(card);
       const r = rankOf(card);
+      const outUpdatedAt = out.choicesDoc?.updatedAt ?? 0;
 
       if (observedSent) {
         assert.equal(r, 3, `seq=${seq} step=${step} 观测到 sent 后绝不可回退`);
@@ -577,9 +582,7 @@ test("R191-R2 模型测试 2：前端单调快照守卫 2,000 条乱序帧序列
       if (observedNonAwaiting) {
         assert.ok(r >= 1, `seq=${seq} step=${step} 绝不可倒退回裸 awaiting`);
       }
-      if (observedMsg1Failed && card.submission?.messageId === "msg-1") {
-        assert.ok(r >= 2, `seq=${seq} step=${step} 同 messageId 的 failed 绝不可被旧 pending 盖回`);
-      }
+      assert.ok(outUpdatedAt >= maxUpdatedAt, `seq=${seq} step=${step} choicesDoc.updatedAt 绝不倒退`);
       // F-REV-R191-R2-02 核心不变量：只要 c-1 当前为 pending，topic.awaiting 绝不可剔除 c-1
       if (card.submission?.delivery === "pending" && !card.submission.sendFailed) {
         assert.deepEqual(out.qaDoc?.topics["qa-1"]?.awaiting?.cardIds, ["c-1"], `seq=${seq} step=${step} pending 卡被误从 awaiting 剔除`);
@@ -587,170 +590,345 @@ test("R191-R2 模型测试 2：前端单调快照守卫 2,000 条乱序帧序列
 
       if (r === 3) observedSent = true;
       if (r >= 1) observedNonAwaiting = true;
-      if (card.submission?.messageId === "msg-1" && r === 2) observedMsg1Failed = true;
+      if (outUpdatedAt > maxUpdatedAt) maxUpdatedAt = outUpdatedAt;
     }
+
+    // 显式验证 F-REV-R191-R3-03：fresh 守卫下同 messageId failed(30) → 乱序旧 pending(20) 必拦；合法重试 pending(35) 必放行
+    const gRetry = createMonotonicQaSnapshotState("a1");
+    applyMonotonicQaSnapshot(gRetry, "a1", frames[2]!.qa, frames[2]!.choices, now + 60);
+    const staleBack = applyMonotonicQaSnapshot(gRetry, "a1", frames[1]!.qa, frames[1]!.choices, now + 60);
+    assert.equal(staleBack.choicesDoc?.cards["c-1"]?.submission?.delivery, "failed");
+    const validRetry = applyMonotonicQaSnapshot(gRetry, "a1", frames[3]!.qa, frames[3]!.choices, now + 60);
+    assert.equal(validRetry.choicesDoc?.cards["c-1"]?.submission?.delivery, "pending");
   }
 });
 
-test("R191-R2 模型测试 3：真实 createQaHarness 端到端随机序列（纯图/卡片+图、超时、迟到、冷重启、放弃、看门狗 I-8），0 重复发送与 0 不一致", async () => {
-  const rng = createRng(0x55aa1912);
-  let nowMs = Date.now();
+class VirtualClock {
+  now: number;
+  private nextId = 1;
+  private timers = new Map<number, { at: number; cb: () => void }>();
+  constructor(initial: number) { this.now = initial; }
+  setTimer = (cb: () => void, ms: number): number => {
+    const id = this.nextId++;
+    this.timers.set(id, { at: this.now + Math.max(0, ms), cb });
+    return id;
+  };
+  clearTimer = (handle: unknown): void => {
+    if (typeof handle === "number") this.timers.delete(handle);
+  };
+  async advance(ms: number): Promise<void> {
+    const target = this.now + ms;
+    while (true) {
+      let nextId: number | null = null;
+      let nextAt = Infinity;
+      for (const [id, t] of this.timers) {
+        if (t.at <= target && t.at < nextAt) { nextAt = t.at; nextId = id; }
+      }
+      if (nextId === null) break;
+      const entry = this.timers.get(nextId)!;
+      this.timers.delete(nextId);
+      this.now = entry.at;
+      entry.cb();
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    }
+    this.now = target;
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  }
+}
 
-  for (let round = 0; round < 24; round += 1) {
-    const kind: PendingSubmissionKind = round % 2 === 0 ? "cards" : "image";
-    const scenario = round % 4; // 0=超时+迟到成功, 1=超时+迟到拒绝+同id重试, 2=冷重启+放弃+新发, 3=永不结算+看门狗孤儿+放弃+迟到成功
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+test("R191-R2/R3 模型测试 3（S-REV-R191-R3-02）：200 条带种子随机事件序列直接驱动真实 createImageSubmissionCoordinator + 虚拟时钟，与独立参考模型 0 不一致", async () => {
+  const rng = createRng(0x55aa1913);
+  const SEND_TIMEOUT = 30_000;
+  const WATCHDOG = QA_IMAGE_TRANSPORT_WATCHDOG_MS;
+  let totalCoordinatorSteps = 0;
+  let submitSameDuringInflightHits = 0;
+  let coldRestartSubmitNewHits = 0;
+  let watchdogOrphanHits = 0;
+
+  for (let seq = 0; seq < 240; seq += 1) {
+    const kind: PendingSubmissionKind = seq % 2 === 0 ? "cards" : "image";
+    const clock = new VirtualClock(Date.now() + seq * 1_000_000);
+    const paseo = createFakeQaPaseo();
+    const a = "a1";
     let h = await createQaHarness({
-      now: () => nowMs,
-      choiceSendTimeoutMs: 40,
-      imageSendTimeoutMs: 40,
-      imagePendingTtlMs: 80,
+      paseo,
+      now: () => clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      choiceSendTimeoutMs: SEND_TIMEOUT,
+      imageSendTimeoutMs: SEND_TIMEOUT,
+      imagePendingTtlMs: WATCHDOG,
       recoverySweepMs: 0,
     });
+    const sharedArchive = h.archiveRoot;
     try {
-      const a = "a1";
       await h.turnBefore(a, "t-1");
       let cardId: string | undefined;
       if (kind === "cards") {
-        const cardInput = validCardInput({ title: `随机卡片-${round}` });
+        const cardInput = validCardInput({ title: `随机协调器卡-${seq}` });
         await h.requestChoices(a, cardInput);
-        h.paseo.setTimeline(a, [
+        paseo.setTimeline(a, [
           userEntry("t-1", 1, "请确认"),
           assistantEntry("t-1", 2, "请确认方案"),
           toolEntry("t-1", 3, cardInput),
         ]);
       } else {
-        const markInput = { title: `纯问答轮次-${round}` };
+        const markInput = { title: `随机协调器纯问答-${seq}` };
         await h.requestMark(a, markInput);
-        h.paseo.setTimeline(a, [
+        paseo.setTimeline(a, [
           userEntry("t-1", 1, "看一下进展"),
-          assistantEntry("t-1", 2, `这是第 ${round} 轮回答`),
+          assistantEntry("t-1", 2, `回答-${seq}`),
           markToolEntry("t-1", 3, markInput),
         ]);
       }
       await h.turnAfter(a, "t-1");
       if (kind === "cards") {
-        const choicesDoc = h.paseo.metadataOf(a)[CHOICES_METADATA_KEY] as ChoicesDoc | undefined;
+        const choicesDoc = paseo.metadataOf(a)[CHOICES_METADATA_KEY] as ChoicesDoc | undefined;
         cardId = Object.keys(choicesDoc?.cards ?? {})[0];
-        assert.ok(cardId, `round=${round} 应已落盘确认卡片`);
+        assert.ok(cardId);
       }
 
-      let releaseHost!: () => void;
-      let rejectHost!: (err: Error) => void;
-      h.paseo.setSendImpl(() => new Promise<void>((resolve, reject) => {
-        releaseHost = resolve;
-        rejectHost = reject;
-      }));
+      // 跟踪当前活跃提交（参考模型 + 挂起中的宿主 send 回调）
+      let ref = initRef();
+      let subSeq = 1;
+      let curSubId = `qis_rand_${seq}_${subSeq}`;
+      let curText = `正文-${seq}-${subSeq}`;
+      let curCards = kind === "cards" && cardId ? [{ cardId, actionId: "send_selected", selectedIds: ["opt-b"] }] : [];
+      let curHash = `h-${seq}-${subSeq}`;
+      type ActiveHostSend = {
+        messageId: string;
+        resolve: () => void;
+        reject: (err: Error) => void;
+        settled: boolean;
+        orphaned: boolean;
+      };
+      const hostSendRef: { current: ActiveHostSend | null } = { current: null };
+      let hostDeliveredIds = new Set<string>();
+      let expectedHostSends = 0;
 
-      const sub1 = `qis_e2e_r${round}_1`;
-      const cardsPayload = kind === "cards" && cardId
-        ? [{ cardId, actionId: "send_selected", selectedIds: ["opt-b"] }]
-        : [];
-      const first = await h.callControl({
-        agentId: a,
-        action: "submit_batch",
-        submissionId: sub1,
-        cards: cardsPayload,
-        text: `测试轮次-${round}`,
-        ...(kind === "image" ? { consumeUnreadUpToSeq: 1 } : {}),
-        images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
-      });
-      assert.equal(first.ok, true, `round=${round} kind=${kind} first=${JSON.stringify(first)}`);
-      assert.equal(first.delivery, "unknown");
-      assert.equal(h.paseo.calls.send.length, 1);
+      const installHungSend = () => {
+        paseo.setSendImpl((_agentId, _text, opts) => new Promise<void>((resolve, reject) => {
+          hostSendRef.current = {
+            messageId: String(opts?.messageId ?? ""),
+            resolve,
+            reject,
+            settled: false,
+            orphaned: false,
+          };
+        }));
+      };
 
-      // 底层仍在飞时（未超 T_max）：放弃必返 BUSY，新提交必返 SEND_UNKNOWN，宿主零重复发送
-      const busyAbandon = await h.callControl({ agentId: a, action: "reconcile_pending_image", submissionId: sub1, mode: "abandon" });
-      assert.equal(busyAbandon.ok, false);
-      assert.equal(busyAbandon.code, "BUSY");
-      const blockedNew = await h.callControl({
-        agentId: a,
-        action: "submit_batch",
-        submissionId: `qis_e2e_r${round}_blocked`,
-        cards: [],
-        text: "试图击穿单飞",
-        images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
-      });
-      assert.equal(blockedNew.ok, false);
-      assert.equal(blockedNew.code, "SEND_UNKNOWN");
-      assert.equal(h.paseo.calls.send.length, 1);
-
-      if (scenario === 0) {
-        // 超时后宿主迟到成功
-        releaseHost();
-        await new Promise(resolve => setTimeout(resolve, 40));
-        const ledger = readQaImageSubmissions(h.paseo.metadataOf(a), a);
-        assert.equal(ledger.submissions.find(r => r.submissionId === sub1)?.status, "sent");
-        assert.equal(h.paseo.calls.send.length, 1);
-      } else if (scenario === 1) {
-        // 超时后宿主迟到确定性拒绝 -> 同 submissionId 原样重试成功
-        rejectHost(new Error("payload rejected by upstream"));
-        await new Promise(resolve => setTimeout(resolve, 40));
-        const ledgerAfterReject = readQaImageSubmissions(h.paseo.metadataOf(a), a);
-        assert.equal(ledgerAfterReject.submissions.find(r => r.submissionId === sub1)?.status, "failed");
-        h.paseo.setSendImpl(null);
-        const retry = await h.callControl({
+      const startSubmissionAndTimeout = async () => {
+        hostSendRef.current = null;
+        installHungSend();
+        const pendingCall = h.callControl({
           agentId: a,
           action: "submit_batch",
-          submissionId: sub1,
-          cards: cardsPayload,
-          text: `测试轮次-${round}`,
-          consumeUnreadUpToSeq: kind === "image" ? 1 : undefined,
+          submissionId: curSubId,
+          cards: curCards,
+          text: curText,
+          ...(kind === "image" ? { consumeUnreadUpToSeq: 1 } : {}),
           images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
         });
-        assert.equal(retry.ok, true);
-        assert.equal(retry.delivery, "sent");
-        assert.equal(h.paseo.calls.send.length, 2);
-        assert.equal(h.paseo.calls.send[0]!.messageId, h.paseo.calls.send[1]!.messageId);
-      } else if (scenario === 2) {
-        // 冷重启 + 显式放弃 + 新提交成功
-        const sharedPaseo = h.paseo;
-        const sharedArchive = h.archiveRoot;
-        await h.dispose();
-        sharedPaseo.setSendImpl(null);
-        h = await createQaHarness({
-          paseo: sharedPaseo,
-          archiveRoot: sharedArchive,
-          now: () => nowMs,
-          choiceSendTimeoutMs: 40,
-          imageSendTimeoutMs: 40,
-          imagePendingTtlMs: 80,
-          recoverySweepMs: 0,
-        });
-        const abandoned = await h.callControl({ agentId: a, action: "reconcile_pending_image", submissionId: sub1, mode: "abandon" });
-        assert.equal(abandoned.ok, true);
-        assert.equal(abandoned.delivery, "failed");
-        const freshSend = await h.callControl({
-          agentId: a,
-          action: "submit_batch",
-          submissionId: `qis_e2e_r${round}_fresh`,
-          cards: cardsPayload,
-          text: `新提交-${round}`,
-          images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
-        });
-        assert.equal(freshSend.ok, true);
-        assert.equal(freshSend.delivery, "sent");
-      } else {
-        // I-8 底层永不结算 -> 推进超 T_max -> 放弃释放 -> 迟到成功按 I-3 > I-2 诚实收敛并打标
-        nowMs += 100;
-        const orphanAbandon = await h.callControl({ agentId: a, action: "reconcile_pending_image", submissionId: sub1, mode: "abandon" });
-        assert.equal(orphanAbandon.ok, true);
-        assert.equal(orphanAbandon.delivery, "failed");
-        releaseHost();
-        await new Promise(resolve => setTimeout(resolve, 40));
-        const ledger = readQaImageSubmissions(h.paseo.metadataOf(a), a);
-        const rec = ledger.submissions.find(r => r.submissionId === sub1);
-        assert.equal(rec?.status, "sent");
-        assert.equal(rec?.lateSettledAfterAbandon, true);
-        // 核验 I-3 诚实收敛后宿主发送次数始终为 1（绝无重复发送）
-        assert.equal(h.paseo.calls.send.length, 1);
+        for (let i = 0; i < 20 && !hostSendRef.current; i += 1) await flushMicrotasks(4);
+        assert.ok(hostSendRef.current, `seq=${seq} 宿主 send 应已启动`);
+        expectedHostSends += 1;
+        assert.equal(paseo.calls.send.length, expectedHostSends);
+
+        const r1 = stepReferenceModel(ref, { type: "submit_same", submissionId: curSubId, kind, contentHash: curHash, at: clock.now });
+        assert.equal(r1.ok, true);
+        ref = r1.next;
+
+        await clock.advance(SEND_TIMEOUT);
+        const receipt = await pendingCall;
+        assert.equal(receipt.ok, true, `seq=${seq} receipt=${JSON.stringify(receipt)}`);
+        assert.equal(receipt.delivery, "unknown");
+        const r2 = stepReferenceModel(ref, { type: "timeout_30s", at: clock.now });
+        ref = r2.next;
+      };
+
+      // 起手：挂起超时进入 UNKNOWN_INFLIGHT
+      await startSubmissionAndTimeout();
+      const firstUpdatedAt = readQaImageSubmissions(paseo.metadataOf(a), a).submissions.find(r => r.submissionId === curSubId)?.updatedAt;
+      assert.ok(typeof firstUpdatedAt === "number");
+
+      const steps = 4 + rng.int(5);
+      for (let step = 0; step < steps; step += 1) {
+        totalCoordinatorSteps += 1;
+        const action = rng.pick([
+          "submit_same",
+          "submit_new",
+          "advance_mid",
+          "advance_watchdog",
+          "check",
+          "abandon",
+          "cold_restart",
+          "late_resolve",
+          "late_reject",
+        ] as const);
+
+        if (action === "advance_mid") {
+          await clock.advance(90_000);
+          continue;
+        }
+        if (action === "advance_watchdog") {
+          await clock.advance(WATCHDOG + 1_000);
+          continue;
+        }
+
+        if (action === "submit_same") {
+          if (ref.state === "UNKNOWN_INFLIGHT") {
+            submitSameDuringInflightHits += 1;
+            const beforeUpd = readQaImageSubmissions(paseo.metadataOf(a), a).submissions.find(r => r.submissionId === curSubId)?.updatedAt;
+            const res = await h.callControl({
+              agentId: a,
+              action: "submit_batch",
+              submissionId: curSubId,
+              cards: curCards,
+              text: curText,
+              ...(kind === "image" ? { consumeUnreadUpToSeq: 1 } : {}),
+              images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
+            });
+            const afterUpd = readQaImageSubmissions(paseo.metadataOf(a), a).submissions.find(r => r.submissionId === curSubId)?.updatedAt;
+            assert.equal(res.ok, true);
+            assert.equal(res.delivery, "unknown");
+            assert.equal(afterUpd, beforeUpd, `seq=${seq} F-REV-R191-R3-02: UNKNOWN_INFLIGHT 期间 submit_same 绝不可覆写账本 updatedAt`);
+            assert.equal(paseo.calls.send.length, expectedHostSends, "UNKNOWN_INFLIGHT 期间 submit_same 绝不重发");
+          } else if (ref.state === "FAILED_REJECTED") {
+            await startSubmissionAndTimeout();
+          } else if (ref.state === "FAILED_ABANDONED") {
+            const res = await h.callControl({
+              agentId: a,
+              action: "submit_batch",
+              submissionId: curSubId,
+              cards: curCards,
+              text: curText,
+              ...(kind === "image" ? { consumeUnreadUpToSeq: 1 } : {}),
+              images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
+            });
+            assert.equal(res.ok, false);
+            assert.equal(res.code, "IDEMPOTENCY_CONFLICT");
+          }
+        } else if (action === "submit_new") {
+          const newId = `qis_rand_${seq}_new_${step}`;
+          const newText = `新提交-${seq}-${step}`;
+          const curSend = hostSendRef.current;
+          const probe: ProbeOutcome = curSend && hostDeliveredIds.has(curSend.messageId) ? "delivered" : "absent";
+          const expected = stepReferenceModel(ref, {
+            type: "submit_new",
+            submissionId: newId,
+            kind: "image",
+            contentHash: `h-new-${step}`,
+            at: clock.now,
+            probe,
+            watchdogMs: WATCHDOG,
+          });
+          if (!expected.ok) {
+            if (ref.state === "UNKNOWN_SETTLED") coldRestartSubmitNewHits += 1;
+            const res = await h.callControl({
+              agentId: a,
+              action: "submit_batch",
+              submissionId: newId,
+              cards: [],
+              text: newText,
+              images: [{ data: TINY_PNG_B64, mimeType: "image/png" }],
+            });
+            assert.equal(res.ok, false, `seq=${seq} step=${step} refState=${ref.state} res=${JSON.stringify(res)}`);
+            assert.equal(res.code, expected.code);
+            assert.equal(paseo.calls.send.length, expectedHostSends, "被拒绝的 submit_new 绝不可调用宿主 send");
+            ref = expected.next;
+          }
+        } else if (action === "check" || action === "abandon") {
+          const curSend = hostSendRef.current;
+          const probe: ProbeOutcome = curSend && hostDeliveredIds.has(curSend.messageId) ? "delivered" : "absent";
+          const expected = stepReferenceModel(ref, {
+            type: action === "abandon" ? "user_abandon" : "user_check",
+            at: clock.now,
+            probe,
+            watchdogMs: WATCHDOG,
+          });
+          const res = await h.callControl({
+            agentId: a,
+            action: "reconcile_pending_image",
+            submissionId: curSubId,
+            mode: action,
+          });
+          assert.equal(res.ok, expected.ok, `seq=${seq} step=${step} action=${action} ref=${ref.state} res=${JSON.stringify(res)}`);
+          if (!expected.ok) {
+            assert.equal(res.code, expected.code);
+          } else {
+            assert.equal(res.delivery, expected.delivery);
+          }
+          if (expected.next.orphaned && !ref.orphaned) {
+            watchdogOrphanHits += 1;
+            if (hostSendRef.current) hostSendRef.current.orphaned = true;
+          }
+          ref = expected.next;
+        } else if (action === "cold_restart") {
+          if (ref.state === "UNKNOWN_INFLIGHT" || ref.state === "SENDING") {
+            await h.dispose();
+            hostSendRef.current = null;
+            h = await createQaHarness({
+              paseo,
+              archiveRoot: sharedArchive,
+              now: () => clock.now,
+              setTimer: clock.setTimer,
+              clearTimer: clock.clearTimer,
+              choiceSendTimeoutMs: SEND_TIMEOUT,
+              imageSendTimeoutMs: SEND_TIMEOUT,
+              imagePendingTtlMs: WATCHDOG,
+              recoverySweepMs: 0,
+            });
+            ref = stepReferenceModel(ref, { type: "cold_restart", at: clock.now }).next;
+          }
+        } else if (action === "late_resolve") {
+          const curSend = hostSendRef.current;
+          if (curSend && !curSend.settled) {
+            curSend.settled = true;
+            hostDeliveredIds.add(curSend.messageId);
+            paseo.setTimeline(a, [userEntry("t-1", 99, curText, { messageId: curSend.messageId })]);
+            const fromOrphan = curSend.orphaned;
+            curSend.resolve();
+            await flushMicrotasks(20);
+            ref = stepReferenceModel(ref, { type: "host_late_resolve", at: clock.now, persistOk: true, fromOrphan }).next;
+          }
+        } else if (action === "late_reject") {
+          const curSend = hostSendRef.current;
+          if (curSend && !curSend.settled && !curSend.orphaned && ref.state === "UNKNOWN_INFLIGHT") {
+            curSend.settled = true;
+            curSend.reject(new Error("deterministic reject"));
+            await flushMicrotasks(20);
+            ref = stepReferenceModel(ref, { type: "host_late_reject", at: clock.now, uncertain: false }).next;
+          }
+        }
+
+        // 每步与真实持久化账本比对状态 0 不一致
+        const persistedRec = readQaImageSubmissions(paseo.metadataOf(a), a).submissions.find(r => r.submissionId === curSubId);
+        assert.ok(persistedRec, `seq=${seq} step=${step} 持久化账本应包含当前记录`);
+        if (ref.state === "SENT") {
+          assert.equal(persistedRec.status, "sent", `seq=${seq} step=${step} ref=SENT 但账本=${persistedRec.status}`);
+          if (ref.lateSettledAfterAbandon) assert.equal(persistedRec.lateSettledAfterAbandon, true);
+        } else if (ref.state === "FAILED_REJECTED" || ref.state === "FAILED_ABANDONED") {
+          assert.equal(persistedRec.status, "failed", `seq=${seq} step=${step} ref=${ref.state} 但账本=${persistedRec.status}`);
+        } else if (ref.state === "UNKNOWN_INFLIGHT" || ref.state === "UNKNOWN_SETTLED") {
+          assert.equal(persistedRec.status, "pending", `seq=${seq} step=${step} ref=${ref.state} 但账本=${persistedRec.status}`);
+        }
       }
 
-      // 任何场景下 metadata 账本永不落盘图片 base64
-      const rawLedger = JSON.stringify(h.paseo.metadataOf(a)[QA_IMAGE_SUBMISSIONS_METADATA_KEY] ?? {});
+      // 任何序列下 metadata 永不泄漏图片 base64
+      const rawLedger = JSON.stringify(paseo.metadataOf(a)[QA_IMAGE_SUBMISSIONS_METADATA_KEY] ?? {});
       assert.ok(!rawLedger.includes(TINY_PNG_B64));
-      void rng.next();
     } finally {
       await h.dispose();
     }
   }
+
+  assert.ok(totalCoordinatorSteps >= 1_000, `总真实协调器步数应 ≥1000（实际 ${totalCoordinatorSteps}）`);
+  assert.ok(submitSameDuringInflightHits > 20, `应充分命中 UNKNOWN_INFLIGHT 穿插 submit_same（实际 ${submitSameDuringInflightHits}）`);
+  assert.ok(coldRestartSubmitNewHits >= 10, `应充分命中冷重启后 submit_new 拦阻（实际 ${coldRestartSubmitNewHits}）`);
+  assert.ok(watchdogOrphanHits > 10, `应充分命中真实看门狗孤儿化（实际 ${watchdogOrphanHits}）`);
 });

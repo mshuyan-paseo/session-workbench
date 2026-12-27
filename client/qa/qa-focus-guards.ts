@@ -218,6 +218,8 @@ export function applyMonotonicQaSnapshot(
       const incomingMsgId = incomingCard.submission?.messageId ?? null;
       const prev = state.cardProgress.get(cardId);
       let effectiveCard = incomingCard;
+      const frameAdvanced = qaRevisionAdvanced
+        || (frameUpdatedAt > 0 && prev !== undefined && prev.updatedAt > 0 && frameUpdatedAt > prev.updatedAt);
       if (prev) {
         if (prev.rank === 3 && incomingRank < 3) {
           // 不可逆终态永不回退
@@ -225,8 +227,9 @@ export function applyMonotonicQaSnapshot(
         } else if (incomingRank === 0 && prev.rank >= 1) {
           // 已在途/已失败/已终态绝不倒退回裸 awaiting
           effectiveCard = prev.card;
-        } else if (prev.messageId !== null && incomingMsgId === prev.messageId && incomingRank < prev.rank) {
-          // 同一次提交（同 messageId）绝不降秩：例如 failed(2) 不得被旧 pending(1) 覆盖
+        } else if (prev.messageId !== null && incomingMsgId === prev.messageId && incomingRank < prev.rank && !frameAdvanced) {
+          // F-REV-R191-R3-03：仅在帧未严格前进时挡住同 messageId 乱序旧帧降秩；
+          // qaDoc.revision 或 choicesDoc.updatedAt 严格前进时，放行合法的同 messageId 原样一键重试（failed→queued/pending）。
           effectiveCard = prev.card;
         } else if (incomingMsgId !== prev.messageId && frameUpdatedAt > 0 && prev.updatedAt > 0 && frameUpdatedAt < prev.updatedAt) {
           // 较旧时间戳的其他 messageId 不得覆盖更新的记录

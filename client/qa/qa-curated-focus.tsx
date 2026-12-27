@@ -166,6 +166,28 @@ function readPersistedPendingImageSummary(
   return null;
 }
 
+/** F-REV-R191-R3-04：按 submissionId 读取持久化账本中的权威记录（供元数据订阅感知迟到 sent/failed 终态）。 */
+function readImageSubmissionRecordById(
+  metadata: Record<string, unknown> | undefined,
+  agentId: string,
+  submissionId: string,
+): { status: "pending" | "sent" | "failed"; failureReason?: string } | null {
+  const raw = metadata?.[QA_IMAGE_SUBMISSIONS_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const doc = raw as Record<string, unknown>;
+  if (doc.version !== 1 || doc.agentId !== agentId || !Array.isArray(doc.submissions)) return null;
+  for (let i = doc.submissions.length - 1; i >= 0; i -= 1) {
+    const item = doc.submissions[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.submissionId !== submissionId) continue;
+    if (rec.status !== "pending" && rec.status !== "sent" && rec.status !== "failed") continue;
+    const failureReason = typeof rec.failureReason === "string" && rec.failureReason.length > 0 ? rec.failureReason : undefined;
+    return { status: rec.status, ...(failureReason !== undefined ? { failureReason } : {}) };
+  }
+  return null;
+}
+
 /** I-8 孤儿迟到成功提示：读取最新一条已放弃但之后迟到实际送达的记录（非错误中性提醒）。 */
 function readLateSettledAfterAbandonSummary(
   metadata: Record<string, unknown> | undefined,
@@ -831,6 +853,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   /** 结果待确认的内联提示（非错误色）；非空时发送按钮始终可用于按原快照查询/重试同一 submissionId。 */
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
   const activeImageSubmissionRef = useRef<ActiveImageSubmission | null>(null);
+  const cleanedSubmissionIdsRef = useRef<Set<string>>(new Set());
   const persistedPendingImage = useMemo(
     () => readPersistedPendingImageSummary(metadata, resolvedAgentId),
     [metadata, resolvedAgentId],
@@ -1194,8 +1217,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             return;
           }
           if (frozen.hasImages && res?.code === "SEND_UNKNOWN") {
-            activeImageSubmissionRef.current = { status: "unknown", frozen };
-            setPendingNotice("结果待确认：上一条带图消息尚未收到确定回执；再次点击「发送」只会查询/重试原提交，不会以新标识重发修改后的内容。");
+            if (retryingUnknown && active) {
+              // 本次本来就复用已落盘的 activeImageSubmissionRef，维持原待确认态
+              activeImageSubmissionRef.current = { status: "unknown", frozen: active.frozen };
+              setPendingNotice("结果待确认：上一条带图消息尚未收到确定回执；再次点击「发送」只会查询/重试原提交，不会以新标识重发修改后的内容。");
+            } else {
+              // F-REV-R191-R3-01：本次新提交未被服务端落盘就被已有 pending 拦住，严禁把未落盘的新 frozen 写入 activeImageSubmissionRef！
+              // 保持 pendingSubmissionIdForActions 继续指向持久化账本中的旧 pending ID，并引导用户先查询或放弃，不篡改当前新草稿。
+              setError(formatDisplayError(res.error ?? "上一条带图消息结果待确认，请先点击「查询状态」或「放弃待确认」后再发送新消息"));
+            }
             return;
           }
           setError(formatDisplayError(res?.error ?? "发送失败"));
@@ -1211,6 +1241,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         // R184: server first phase already persisted review=0 and returned delivery:"queued" (or idempotent "sent").
         v3Accepted = true;
         if (frozen.hasImages) {
+          cleanedSubmissionIdsRef.current.add(frozen.submissionId);
           activeImageSubmissionRef.current = null;
           setPendingNotice(null);
         }
@@ -1327,7 +1358,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       }
       if (res.delivery === "sent") {
         const active = activeImageSubmissionRef.current;
-        if (active && active.frozen.submissionId === targetId) {
+        if (active && active.frozen.submissionId === targetId && !cleanedSubmissionIdsRef.current.has(targetId)) {
+          cleanedSubmissionIdsRef.current.add(targetId);
           const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
           // F-REV-R191-R2-03 / I-5：复用与 sendBatch 完全一致的唯一送达清理函数，连同批注快照与卡片草稿一次清干净。
           await applyConfirmedSubmissionCleanup({
@@ -1349,6 +1381,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             setOptimisticRead,
             onCleanupSkips: skipped => { annotationCleanupSkipsRef.current = skipped; },
           });
+          activeImageSubmissionRef.current = null;
+        } else if (active && active.frozen.submissionId === targetId) {
           activeImageSubmissionRef.current = null;
         }
         setPendingNotice(null);
@@ -1466,6 +1500,61 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (shouldAutoLeave) leave();
     }
   }, [busy, visibleEntries, activeUnfinishedCardsFor, legacyVisibleCards, optimisticAppliesTo, effectiveCardView, unreadLegacyAnswers, optimisticRead, annotationSession, annotationScope, qaImages, resolvedAgentId, relaxAutoPosition, leave]);
+
+  // F-REV-R191-R3-04：元数据订阅实时感知活跃待确认（unknown）带图提交的迟到终态变迁：
+  //  - 迟到确定性拒绝（host_rejected）→ 解锁为 failed，原样重试沿用原 ID、改选/编辑内容则按新签名发新选择，绝不静默提交旧冻结选项；
+  //  - 迟到放弃/超时结算（user_abandoned/reconcile_timeout）→ 清空 active 锁定与待确认横幅；
+  //  - 迟到送达（sent）→ 立即调用唯一清理函数 applyConfirmedSubmissionCleanup CAS 清净原图、批注快照、未改动正文与卡片草稿。
+  const lateConvergeContextRef = useRef({
+    qaImages, annotationSession, annotationScope, followText, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, cardDrafts,
+  });
+  lateConvergeContextRef.current = {
+    qaImages, annotationSession, annotationScope, followText, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, cardDrafts,
+  };
+  useEffect(() => {
+    if (busy === "send") return;
+    const active = activeImageSubmissionRef.current;
+    if (!active || active.status !== "unknown") return;
+    const targetId = active.frozen.submissionId;
+    const rec = readImageSubmissionRecordById(metadata, resolvedAgentId, targetId);
+    if (!rec || rec.status === "pending") return;
+    if (rec.status === "failed") {
+      if (rec.failureReason === "user_abandoned" || rec.failureReason === "reconcile_timeout") {
+        activeImageSubmissionRef.current = null;
+      } else {
+        activeImageSubmissionRef.current = { status: "failed", frozen: active.frozen };
+      }
+      setPendingNotice(null);
+      return;
+    }
+    if (rec.status === "sent") {
+      activeImageSubmissionRef.current = null;
+      setPendingNotice(null);
+      if (cleanedSubmissionIdsRef.current.has(targetId)) return;
+      cleanedSubmissionIdsRef.current.add(targetId);
+      const ctx = lateConvergeContextRef.current;
+      const pendingNow = ctx.visibleEntries.flatMap(entry => ctx.pendingCardsFor(entry.topic));
+      void applyConfirmedSubmissionCleanup({
+        frozen: active.frozen,
+        hostId,
+        agentId: resolvedAgentId,
+        qaImages: ctx.qaImages,
+        annotationSession: ctx.annotationSession,
+        annotationScope: ctx.annotationScope,
+        followTextRef,
+        followText: ctx.followText,
+        setFollowText,
+        pendingNow,
+        cardDrafts: ctx.cardDrafts,
+        buildCardPayload,
+        visibleEntries: ctx.visibleEntries,
+        pendingCardsFor: ctx.activeUnfinishedCardsFor,
+        setOptimisticCards,
+        setOptimisticRead,
+        onCleanupSkips: skipped => { annotationCleanupSkipsRef.current = skipped; },
+      });
+    }
+  }, [metadata, resolvedAgentId, hostId, busy]);
 
   const sendBatchRef = useRef<() => Promise<void>>(async () => {});
   sendBatchRef.current = sendBatch;

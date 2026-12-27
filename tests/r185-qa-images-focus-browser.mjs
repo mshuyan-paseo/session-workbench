@@ -937,6 +937,8 @@ await check("R185-r2-E2E-12 纯图超时结果待确认而非失败：原图/正
     assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0);
 
     // The original in-flight host call finally accepts: durable ledger becomes sent, no duplicate host call.
+    // F-REV-R191-R3-04: metadata subscription automatically converges the confirmed original (CAS-cleaning only
+    // first.png while preserving editedText and second.png, without unmounting and with zero extra host calls).
     assert.ok(releaseFirst, "host first call hook installed");
     releaseFirst();
     await waitFor(() => {
@@ -944,12 +946,8 @@ await check("R185-r2-E2E-12 纯图超时结果待确认而非失败：原图/正
       const ledger = meta["session-workbench-qa-image-submissions"];
       return ledger?.submissions?.[0]?.status === "sent" && meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant === false;
     }, 5000, "late original host acceptance persisted sent");
-    assert.equal(hostCalls(h).length, 1, "late acceptance was still only the original call");
-
-    // Next click queries/retries that SAME identifier. Server ledger says sent -> idempotent receipt, zero host call.
-    await page.locator('[data-testid="qa-followup-send"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
-    assert.equal(hostCalls(h).length, 1, "query/retry of confirmed original did not reach host again");
+    assert.equal(hostCalls(h).length, 1, "late acceptance converged automatically with zero duplicate host call");
     await waitRemoveCount(page, 1);
     const remainingLabel = await page.locator('[data-testid^="qa-image-remove-"]').first().getAttribute("aria-label");
     assert.equal(remainingLabel, "移除图片：second.png", "only original frozen image CAS-cleaned; appended image survives");
@@ -1273,7 +1271,7 @@ await check("F-REV-R191-R2-02-E2E-17 冷重开专注页 pending 卡始终可见�
   });
 });
 
-await check("F-REV-R191-R2-03-E2E-18 批注+图+正文超时→迟到成功→点「查询状态」收敛清批注，下次发追问绝不重复发出旧批注", async () => {
+await check("F-REV-R191-R2-03-E2E-18 批注+图+正文断线未定→宿主实际收到→点「查询状态」收敛清批注，下次发追问绝不重复发出旧批注", async () => {
   await withScenario((h) => seed(h, [
     topic(1, { unreadAssistant: true, title: "查询状态清理批注" }),
     topic(2, {
@@ -1282,16 +1280,18 @@ await check("F-REV-R191-R2-03-E2E-18 批注+图+正文超时→迟到成功→�
       cardBindings: [{ cardId: "c-18", callId: "call-e2e18", turnId: "t-qa-2", attachedAt: NOW, roundSeq: 1 }],
     }),
   ], [card("c-18", { title: "停留对照卡" })]), async (page, h) => {
-    let releaseFirstSend;
+    let firstMessageId = "";
     let sendCount = 0;
-    h.paseo.setSendImpl(async () => {
+    h.paseo.setSendImpl(async (_agentId, _text, opts) => {
       sendCount += 1;
       if (sendCount === 1) {
-        await new Promise((resolve) => { releaseFirstSend = resolve; });
+        firstMessageId = opts.messageId;
+        // 模拟瞬时断线（uncertain）：传输已结束（UNKNOWN_SETTLED），账本保持 pending，需点「查询状态」对账宿主时间线收敛
+        throw new Error("socket hang up: outcome_unknown");
       }
     });
 
-    // 1) 添 1 条批注 + 选 1 张图 + 填追问文字，点发送并在短超时后进入 unknown
+    // 1) 添 1 条批注 + 选 1 张图 + 填追问文字，点发送并在断线后进入 unknown
     const scope = { serverId: "s1", agentId: "a1", workspaceId: "w1" };
     await page.evaluate(async (seedScope) => {
       const runtime = window.__r185E2E.annotations;
@@ -1306,13 +1306,10 @@ await check("F-REV-R191-R2-03-E2E-18 批注+图+正文超时→迟到成功→�
     await page.locator('[data-testid="qa-followup-send"]').click();
     await page.waitForSelector('[data-testid="qa-pending-check"]', { timeout: 6000 });
     assert.equal(hostCalls(h).length, 1);
+    assert.ok(firstMessageId.length > 0);
 
-    // 2) 宿主迟到成功 -> 点击「查询状态」确认 sent
-    releaseFirstSend();
-    await waitFor(() => {
-      const ledger = h.paseo.metadataOf("a1")["session-workbench-qa-image-submissions"];
-      return ledger?.submissions?.[0]?.status === "sent";
-    }, 5000, "late send persisted sent");
+    // 2) 宿主时间线实际已收到该消息（账本仍 pending）-> 点击「查询状态」真实触发 reconcilePendingImage("check") 收敛 sent
+    h.paseo.setTimeline("a1", [userEntry("t-qa-1", 10, "第一条带图带批注追问", { messageId: firstMessageId })]);
     await page.locator('[data-testid="qa-pending-check"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
 
@@ -1331,6 +1328,144 @@ await check("F-REV-R191-R2-03-E2E-18 批注+图+正文超时→迟到成功→�
     assert.equal(hostCalls(h)[1].text.includes("<chat-annotations"), false, "第二次发送绝不可重复带出旧批注");
     assert.equal(hostCalls(h)[1].text.includes("一次性批注"), false);
   }, { harnessOptions: { imageSendTimeoutMs: 450 } });
+});
+
+await check("F-REV-R191-R3-01-E2E-19 冷重开后直接发新图遇 SEND_UNKNOWN，恢复按钮仍精准指向旧账本 ID，点「放弃待确认」解锁后续新发送", async () => {
+  await withScenario((h) => {
+    seed(h, [topic(1, { unreadAssistant: true, title: "冷重开后直接发新图不劫持恢复按钮" })], []);
+    h.paseo.ensure("a1").metadata["session-workbench-qa-image-submissions"] = {
+      version: 1,
+      agentId: "a1",
+      updatedAt: NOW + 10,
+      submissions: [{
+        submissionId: "qis_e2e19_old_pending_id",
+        messageId: "session-workbench:choices:batch:e2e19-old-pending",
+        contentHash: "e".repeat(64),
+        kind: "image",
+        status: "pending",
+        createdAt: NOW,
+        updatedAt: NOW + 10,
+        submittedAt: NOW,
+      }],
+    };
+  }, async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-pending-abandon"]', { timeout: 5000 });
+    // 用户不先点放弃，直接选新图点「发送」→ 服务端按单飞拒绝 SEND_UNKNOWN（不落盘新 ID）
+    await chooseFiles(page, ["second.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-input"]').fill("冷重开后的新图追问");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForTimeout(300);
+    assert.equal(hostCalls(h).length, 0, "旧 pending 未决前新图绝不发往宿主");
+
+    // 紧接着点「放弃待确认」：必须精准放弃旧账本 ID（绝不因被未落盘新 ID 劫持而报 NOT_FOUND！）
+    await page.locator('[data-testid="qa-pending-abandon"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
+    assert.equal(await page.locator('[data-testid="qa-focus-error"]').count(), 0, "放弃旧账本 ID 不得出现 NOT_FOUND 报错");
+    const ledgerAfterAbandon = h.paseo.metadataOf("a1")["session-workbench-qa-image-submissions"];
+    assert.equal(ledgerAfterAbandon?.submissions?.find((r) => r.submissionId === "qis_e2e19_old_pending_id")?.status, "failed");
+
+    // 随后点击「发送」：原新草稿完好保留，顺利发出到宿主
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), "冷重开后的新图追问");
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 5000, "new image sent after abandoning old pending");
+    assert.equal(hostCalls(h)[0].text, "冷重开后的新图追问");
+    assert.deepEqual(hostCalls(h)[0].images, [{ data: fixtures["second.png"].base64, mimeType: "image/png" }]);
+  });
+});
+
+await check("F-REV-R191-R3-04-E2E-20 迟到拒绝后改选方案 B 发送绝不静默提交旧方案 A；迟到 sent 经元数据订阅自动清理批注与原图", async () => {
+  // 子场景 A：带图卡片超时 → 宿主迟到确定性拒绝 → 用户改选安全方案 B 点发送 → 宿主收到 opt-b 而非 opt-a
+  await withScenario((h) => seed(h, [
+    topic(1, {
+      title: "迟到拒绝后改选 B 不发旧 A", unreadAssistant: true,
+      awaiting: { cardIds: ["c-20"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-20", callId: "call-e2e20", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-20", {
+    title: "危险/安全方案选择",
+    items: [{ id: "opt-a", label: "危险方案 A" }, { id: "opt-b", label: "安全方案 B" }],
+    actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+  })]), async (page, h) => {
+    let rejectFirstSend;
+    let sendCount = 0;
+    h.paseo.setSendImpl(async () => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        await new Promise((_resolve, reject) => { rejectFirstSend = reject; });
+      }
+    });
+
+    await page.waitForSelector('[data-testid="qa-focus-card-c-20"]', { timeout: 5000 });
+    await page.locator('[data-testid="qa-focus-card-c-20"] [role="checkbox"][aria-label="危险方案 A"]').click();
+    await chooseFiles(page, ["card.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForSelector('[data-testid="qa-pending-notice"]', { timeout: 5000 });
+    assert.equal(hostCalls(h).length, 1);
+    assert.ok(hostCalls(h)[0].text.includes("opt-a") || hostCalls(h)[0].text.includes("危险方案 A"));
+
+    // 宿主迟到确定性拒绝 -> 账本变 failed(host_rejected) 且卡片变 send_failed -> 客户端订阅自动解除 unknown 锁定
+    rejectFirstSend(new Error("deterministic upstream rejection"));
+    await waitFor(() => {
+      const meta = h.paseo.metadataOf("a1");
+      const ledger = meta["session-workbench-qa-image-submissions"];
+      return ledger?.submissions?.[0]?.status === "failed" && meta[CHOICES_METADATA_KEY]?.cards?.["c-20"]?.submission?.delivery === "failed";
+    }, 5000, "late reject persisted failed");
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
+
+    // 用户取消危险方案 A、改选安全方案 B 后点「发送」
+    await page.locator('[data-testid="qa-focus-card-c-20"] [role="checkbox"][aria-label="危险方案 A"]').click();
+    await page.locator('[data-testid="qa-focus-card-c-20"] [role="checkbox"][aria-label="安全方案 B"]').click();
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 2, 5000, "edited choice B sent");
+    assert.ok(hostCalls(h)[1].text.includes("opt-b") || hostCalls(h)[1].text.includes("安全方案 B"), `改选后必须提交安全方案 B，实际=${hostCalls(h)[1].text}`);
+    assert.equal(hostCalls(h)[1].text.includes("opt-a"), false, "绝不可静默发送已改掉的旧危险方案 A");
+    assert.deepEqual(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY]?.cards?.["c-20"]?.submission?.selectedIds, ["opt-b"]);
+  }, { harnessOptions: { choiceSendTimeoutMs: 300, imageSendTimeoutMs: 300 } });
+
+  // 子场景 B：批注 + 图 + 正文超时 → 宿主迟到 sent → 用户不点任何按钮，元数据订阅自动清净原图与批注草稿
+  await withScenario((h) => seed(h, [
+    topic(1, { unreadAssistant: true, title: "迟到 sent 自动清批注" }),
+    topic(2, {
+      unreadAssistant: true, title: "停留对照卡",
+      awaiting: { cardIds: ["c-21"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-21", callId: "call-e2e21", turnId: "t-qa-2", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-21", { title: "停留对照卡" })]), async (page, h) => {
+    let releaseFirstSend;
+    let sendCount = 0;
+    h.paseo.setSendImpl(async () => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        await new Promise((resolve) => { releaseFirstSend = resolve; });
+      }
+    });
+    const scope = { serverId: "s1", agentId: "a1", workspaceId: "w1" };
+    await page.evaluate(async (seedScope) => {
+      const runtime = window.__r185E2E.annotations;
+      const session = runtime.registry.get(seedScope);
+      await session.load().catch(() => {});
+      await session.add({ messageId: "qa-focus:t-qa-1:0", rowId: "", start: 0, end: 4, quote: "自动清理批注原文", prefix: "", suffix: "" }, "迟到成功应自动清掉的批注");
+    }, scope);
+    await page.waitForSelector('[data-testid="qa-focus-annotation-count"]', { timeout: 3000 });
+    await chooseFiles(page, ["first.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-input"]').fill("迟到成功自动清理正文");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForSelector('[data-testid="qa-pending-notice"]', { timeout: 5000 });
+    assert.equal(hostCalls(h).length, 1);
+
+    // 宿主迟到 resolve -> 用户不点任何按钮 -> 订阅自动清除 pendingNotice、原图、正文与批注快照
+    releaseFirstSend();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-annotation-bar"]'), null, { timeout: 5000 });
+    await waitRemoveCount(page, 0);
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), "");
+    const remainingDrafts = await page.evaluate((checkScope) => window.__r185E2E.annotationDrafts(checkScope), scope);
+    assert.deepEqual(remainingDrafts, [], "迟到 sent 必须经元数据订阅自动 CAS 清空批注草稿");
+  }, { harnessOptions: { imageSendTimeoutMs: 300 } });
 });
 
 /* ------------------------------ evidence + teardown ------------------------------ */

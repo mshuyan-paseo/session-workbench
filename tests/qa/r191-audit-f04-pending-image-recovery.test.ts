@@ -434,3 +434,79 @@ test("I-8 活性看门狗：底层 send 永不结算超过 T_max 后自动孤儿
     await h.dispose();
   }
 });
+
+test("F-REV-R191-R3-02 卡片+图挂死期间在 3m30s 触发 submit_same 不得覆写账本 updatedAt 或重置 5 分钟看门狗，超 5m+1s 准时放行放弃与新发", async () => {
+  const paseo = createFakeQaPaseo();
+  const clock = new VirtualClock();
+  clock.now = NOW0 + 900_000;
+  let callIdx = 0;
+  const h = await createQaHarness({ paseo, now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  try {
+    const c1: StoredChoiceCard = {
+      cardId: "c-1", inputKey: "k-r3-02", title: "卡片+图看门狗不得被 submit_same 重置", mode: "multi", allowNote: true,
+      groups: [], items: [{ id: "a", label: "方案 A", defaultChecked: true }, { id: "b", label: "方案 B" }],
+      actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+      createdAt: clock.now, expiresAt: clock.now + TTL, submission: null, resolved: null,
+    } as StoredChoiceCard;
+    seed(h, [topic(1, {
+      title: "F-REV-R191-R3-02 看门狗防重置", unreadAssistant: true,
+      awaiting: { cardIds: ["c-1"], expiresAt: clock.now + TTL },
+      cardBindings: [{ cardId: "c-1", callId: "call-r3-02", turnId: "t-1", attachedAt: clock.now, roundSeq: 1 }],
+    })], [c1]);
+    paseo.setSendImpl(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        await new Promise<void>(() => {});
+      }
+    });
+
+    // t=0：卡片+图首次发送并挂死
+    const firstCall = h.callControl({
+      agentId: "a1", action: "submit_batch",
+      cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"] }],
+      images: [image(95)], submissionId: "qis_rev_r3_02_watchdog_card",
+    });
+    await until(() => paseo.calls.send.length === 1, "card+image send started");
+    const initialUpdatedAt = readRecords(h)[0]?.updatedAt;
+    assert.ok(typeof initialUpdatedAt === "number" && initialUpdatedAt > 0);
+
+    // t=30s：超时返回 unknown
+    await clock.advance(QA_IMAGE_SEND_TIMEOUT_MS);
+    const pendingReceipt: any = await firstCall;
+    assert.equal(pendingReceipt.ok, true);
+    assert.equal(pendingReceipt.delivery, "unknown");
+
+    // t=3m30s：用户按提示再次点发送（submit_same）——绝不可覆写账本 updatedAt 或重置 5 分钟看门狗
+    await clock.advance(3 * 60_000);
+    const retrySame: any = await h.callControl({
+      agentId: "a1", action: "submit_batch",
+      cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"] }],
+      images: [image(95)], submissionId: "qis_rev_r3_02_watchdog_card",
+    });
+    assert.equal(retrySame.ok, true, JSON.stringify(retrySame));
+    assert.equal(retrySame.delivery, "unknown");
+    assert.equal(readRecords(h)[0]?.updatedAt, initialUpdatedAt, "pending 态 submit_same 严禁覆写账本 updatedAt");
+    assert.equal(paseo.calls.send.length, 1, "单飞期间绝不重复发送");
+
+    // t=5m+1s（自首次发送起已超 5 分钟，但距 3m30s 的 submit_same 仅 1m31s）：看门狗必须准确触发并放行放弃！
+    await clock.advance(91_000);
+    const abandoned: any = await h.callControl({
+      agentId: "a1", action: "reconcile_pending_image",
+      submissionId: "qis_rev_r3_02_watchdog_card", mode: "abandon",
+    });
+    assert.equal(abandoned.ok, true, `t=5m+1s 看门狗必须准时放行放弃而非被 submit_same 推迟为 BUSY: ${JSON.stringify(abandoned)}`);
+    assert.equal(abandoned.delivery, "failed");
+
+    // 解锁后可正常发起新发送
+    const freshSend: any = await h.callControl({
+      agentId: "a1", action: "submit_batch",
+      cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["b"] }],
+      images: [image(96)], submissionId: "qis_rev_r3_02_fresh_after_abandon",
+    });
+    assert.equal(freshSend.ok, true, JSON.stringify(freshSend));
+    assert.equal(freshSend.delivery, "sent");
+    assert.equal(paseo.calls.send.length, 2);
+  } finally {
+    await h.dispose();
+  }
+});

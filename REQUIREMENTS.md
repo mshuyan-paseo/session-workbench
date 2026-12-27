@@ -3370,14 +3370,17 @@
   - `tests/qa/r191-audit-f04-pending-image-recovery.test.ts` :: `F-REV-R191-R2-01 卡片+图片 30s 超时后底层仍在飞`
   - `tests/qa/r191-audit-f04-pending-image-recovery.test.ts` :: `S-REV-R191-R2-01 冷重启对账收敛纯图 sent 时，必须同步消费原提交附带的 consumeUnreadUpToSeq 未读游标`
   - `tests/qa/r191-audit-f04-pending-image-recovery.test.ts` :: `I-8 活性看门狗：底层 send 永不结算超过 T_max 后自动孤儿化解锁放弃与新发`
+  - `tests/qa/r191-audit-f04-pending-image-recovery.test.ts` :: `F-REV-R191-R3-02 卡片+图挂死期间在 3m30s 触发 submit_same 不得覆写账本 updatedAt 或重置 5 分钟看门狗`
   - `tests/qa/r191-r2-pending-state-machine.model.test.ts` :: `R191-R2 模型测试 1：12,000 条随机事件序列`
   - `tests/qa/r191-r2-pending-state-machine.model.test.ts` :: `R191-R2 模型测试 2：前端单调快照守卫 2,000 条乱序帧序列`
-  - `tests/qa/r191-r2-pending-state-machine.model.test.ts` :: `R191-R2 模型测试 3：真实 createQaHarness 端到端随机序列`
+  - `tests/qa/r191-r2-pending-state-machine.model.test.ts` :: `R191-R2/R3 模型测试 3（S-REV-R191-R3-02）：200 条带种子随机事件序列直接驱动真实 createImageSubmissionCoordinator`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `R191 F-04 客户端冷重启恢复`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `F-REV-R191-R2-02 N1a/N1b/N1c`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `I-8 孤儿迟到成功前端可见提示`
   - `tests/r185-qa-images-focus-browser.mjs` :: `F-REV-R191-R2-02-E2E-17 冷重开专注页 pending 卡始终可见且带恢复按钮、绝不误露「✓ 已读」`
-  - `tests/r185-qa-images-focus-browser.mjs` :: `F-REV-R191-R2-03-E2E-18 批注+图+正文超时→迟到成功→点「查询状态」收敛清批注，下次发追问绝不重复发出旧批注`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `F-REV-R191-R2-03-E2E-18 批注+图+正文断线未定→宿主实际收到→点「查询状态」收敛清批注，下次发追问绝不重复发出旧批注`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `F-REV-R191-R3-01-E2E-19 冷重开后直接发新图遇 SEND_UNKNOWN，恢复按钮仍精准指向旧账本 ID，点「放弃待确认」解锁后续新发送`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `F-REV-R191-R3-04-E2E-20 迟到拒绝后改选方案 B 发送绝不静默提交旧方案 A；迟到 sent 经元数据订阅自动清理批注与原图`
 
 ### REQ-92：R195 问答面板真实退化恢复（seq34/56/57/70）、B 类高风险漏测补齐（seq8/35/46/71/105）、seq48/50 核查与文档清理（合并分支 `feat/qa-panel`，版本保持 `0.8.10`）
 
@@ -3392,7 +3395,7 @@
   5. **「✓ 已读」清零自动回主（真机追加根治）**：`markVisibleRead` 与 `sendBatch` 共用 `shouldAutoLeaveAfterQaAction` 统一清零判定——所有待标已读目标（含 v3 未读项与 legacy 未读回答）均成功消费、无失败、本页剩余待确认卡为 0、无剩余未读项且无未发草稿时，在 `finally` 立即调用 `leave()` 关闭专注页并返回主聊天；页面仍有未处理待确认卡或标已读失败时留在原位不退出，且同时存在纯未读问答与待确认卡时底栏展示「✓ 已读」按钮供用户先消费纯未读。
   6. **F-02（只发底栏追问/批注/图片绝不带走未触碰默认勾选卡）**：`draft-store.ts` 记录显式 `touched` 标记，用户未碰卡片只在底栏输入追问文字/批注/图片点发送时 `cards:[]`，卡片保持 `awaiting`；用户点过/改过卡片后再发照常携带；底栏无任何追问文字/批注/图片时点发送保留一键确认默认卡。
   7. **seq48/50 拍板结论（S-04）与 B 类补测/文档清理**：2026-12-27 用户拍板 R195 seq48/50 **选项 A 保持现状**——遵守 `REQ-57` 标已读即移除、`REQ-69` 无记录胶囊自动消失，回看/追问走主聊天记录，不新增恢复「已处理（最近 10 条）」的入口或验收；补齐 seq8/35/46/71/105 回归测试并清理 `REQ-67` 失真绑定与 `REQ-40/61/62` 退役旧反向描述。
-  8. **终审 r2 统一状态机重构（F-REV-R191-R2-01/02/03、S-REV-R191-R2-01/02/03、I-8 活性看门狗与缺口 2）**：拆分独立模块 `server/qa/pending-submission-fsm.ts`（8 态 × 11 服务端事件零空格纯状态机）、`server/qa/image-submission-coordinator.ts`（彻底删除 `cardImageInflight`，以 `ChoiceService` 底层 `attempt` 真实 settle 为唯一在途真相，含 5 分钟 `T_max` 看门狗活性与孤儿迟到成功 `I-3 > I-2` 诚实落 `sent` + `lateSettledAfterAbandon` 可见提示；持久化 `consumeUnreadUpToSeq` 供冷重启对账同步消费纯问答未读；重发载荷一律来自客户端请求体并按持久化 `contentHash` 校验，冷重启丢图后 UI 仅提供「查询状态 / 放弃待确认」）与 `client/qa/qa-submission-cleanup.ts`（双路径 `sendBatch` 与 `reconcilePendingImage("check")` 唯一送达 CAS 清理函数，一次清净图片、批注快照、正文、卡片草稿与乐观态）；前端 `qa-focus-guards.ts` 保留 `delivery:"pending"` 卡在 `topic.awaiting`（空态仍渲染恢复栏且 pending 期间隐藏「✓ 已读」），增 `highestChoicesUpdatedAt` 与单卡 `(messageId, deliveryRank)` 单调秩守卫挡住同 revision 乱序旧帧；`ChoiceCardSurface` 新增 `willSubmitWithComposer` 精准区分「将一并发送」与「仅发追问，暂不提交此卡」（底栏为空保持原「将一并发送」不变）。独立参考状态机 12,000 随机事件序列 + 2,000 前端乱序帧序列 + 24 轮真实 harness 随机序列 0 不一致。
+  8. **终审 r2 统一状态机重构与 r3 精修收口（F-REV-R191-R2-01/02/03、S-REV-R191-R2-01/02/03、F-REV-R191-R3-01~04、S-REV-R191-R3-01/02、I-8 活性看门狗与缺口 2）**：拆分独立模块 `server/qa/pending-submission-fsm.ts`（8 态 × 11 服务端事件零空格纯状态机）、`server/qa/image-submission-coordinator.ts`（彻底删除 `cardImageInflight`，以 `ChoiceService` 底层 `attempt` 真实 settle 为唯一在途真相，且暴露 `getBatchTransportStartedAt` 与纯图对称、pending `submit_same` 严禁覆写账本 `updatedAt`；含 5 分钟 `T_max` 看门狗活性与孤儿迟到成功 `I-3 > I-2` 诚实落 `sent` + `lateSettledAfterAbandon` 可见提示；`ChoiceService.submitBatch` 即时清除 `state.hooks.images` 防挂死孤儿常驻内存；持久化 `consumeUnreadUpToSeq` 供冷重启对账同步消费纯问答未读；重发载荷一律来自客户端请求体并按持久化 `contentHash` 校验，冷重启丢图后 UI 仅提供「查询状态 / 放弃待确认」）与 `client/qa/qa-submission-cleanup.ts`（`sendBatch`、`reconcilePendingImage("check")` 与元数据订阅迟到 `sent` 监听三路径共享唯一送达 CAS 清理函数，一次清净图片、批注快照、正文、卡片草稿与乐观态）；客户端收到 `SEND_UNKNOWN` 时绝不把未落盘新 ID 写入 `activeImageSubmissionRef`（保留旧账本 ID 供「查询状态 / 放弃待确认」解锁），并通过 `metadata` 订阅实时感知迟到 `failed(host_rejected)` 解锁改选方案与迟到 `sent` 自动清理；前端 `qa-focus-guards.ts` 保留 `delivery:"pending"` 卡在 `topic.awaiting`（空态仍渲染恢复栏且 pending 期间隐藏「✓ 已读」），增 `highestChoicesUpdatedAt` 与单卡 `(messageId, deliveryRank, updatedAt)` 单调秩守卫（同 revision 且未前进时挡住乱序旧帧，帧版本或 `updatedAt` 严格前进时放行同 `messageId` 原样一键重试 `failed → queued/pending`）；`ChoiceCardSurface` 新增 `willSubmitWithComposer` 精准区分「将一并发送」与「仅发追问，暂不提交此卡」（底栏为空保持原「将一并发送」不变）。独立参考状态机 12,000 随机事件序列 + 2,000 前端乱序帧序列（含同 `messageId` 原样重试）+ 200 条直接驱动真实 `createImageSubmissionCoordinator` + 虚拟时钟随机序列 0 不一致。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `R195 seq34-a：仅存旧版 choices 数据（无 v3 键）提交成功且广播先到清空胶囊后，必须正常自动回主，不得卡在「该问答事项不存在或暂不可用」`
@@ -3417,6 +3420,7 @@
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `R191 F-03 seq57 终态锁区分在途与权威终态`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `S-REV-R191-R2-02 前端快照单调秩`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `S-REV-R191-R2-03 UI 文案对齐 F-02`
+  - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `F-REV-R191-R3-03 同 messageId 原样一键重试`
 - 说明：第一阶段独立模块证据保留于仓外历史报告；第二阶段在合并后未接线提交 `f059935` 上先红：`logs/01-red-node-r185-wiring.log` 新 Node 8 条 **1 pass / 7 fail**（W8 为既有 R184 无图正向回归控制通过；W1/W2/W3/W4 因旧 schema 不识别 `images` 拒绝，W5/W6 因未到达宿主，W7 因旧代码立即拒绝图片任务不进入 FIFO 等待），`logs/02-red-edge-r185-e2e.log` 真实 Edge 159.0.4402.78 + Node v24.24.0 新 E2E **0 pass / 6 fail**（彼时批注场景尚未加入；失败均因未接线底栏无添加图片按钮/文件选择器不可用），`logs/03-red-unit-r185-quota.log` 旧配额 **10 pass / 2 fail**（数量/总量上限断言失败）。实现后 `logs/04-green-node-r185-wiring.log` **8/8**、`logs/05-green-unit-r185-quota.log` **12/12**、`logs/07-green-edge-r185-e2e.log` 真实 Edge + 真实 Node 服务栈 **7/7 PASS、0 FAIL**（含批注 + 图片）；完整官方调度器门禁、最终提交 SHA 与 `git ls-remote` 回读见仓外 `artifacts/work-242-sw-r185-p2/report-242-SW-r185-p2.md` 与 `logs/` 证据（均不入 Git）。真实 iOS/Android 真机专属项（Paseo 真实 `HtmlFrame`/react-native-webview 能否由 label+input 弹出系统相册/文件选择器、iOS 取消是否派发 `cancel`、HEIC/云相册转码后 MIME、低端真机大图 canvas 内存/耗时、44px 热区手感、真实手机中继网络时延/内存峰值、真实宿主深浅主题令牌外观）未在电脑端验证，不写成已通过，列入报告待真机确认。
 
 ## 非目标与显式取舍

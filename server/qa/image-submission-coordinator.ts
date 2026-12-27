@@ -80,6 +80,7 @@ export interface ImageSubmissionCoordinatorDeps {
   ) => Promise<ChoiceBatchOutcome>;
   /** 卡片直发唯一在途真相（由 ChoiceService 底层 attempt.finally 驱动，彻底替代旧 cardImageInflight）。 */
   isChoiceBatchInflight?: (agentId: string, messageId: string) => boolean;
+  getChoiceBatchStartedAt?: (agentId: string, messageId: string) => number | undefined;
   isChoiceBatchConfirmedPersistPending?: (agentId: string, messageId: string) => boolean;
   markChoiceBatchOrphaned?: (agentId: string, messageId: string) => boolean;
   flushChoiceBatchConfirmed?: (agentId: string, messageId: string) => Promise<boolean>;
@@ -438,7 +439,9 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         confirmedPersistPending,
       });
       const at = deps.now();
-      const startedAt = livePure?.startedAt ?? record.updatedAt;
+      const startedAt = record.kind === "image"
+        ? (livePure?.startedAt ?? record.updatedAt)
+        : (deps.getChoiceBatchStartedAt?.(agentId, record.messageId) ?? record.updatedAt);
 
       // CONFIRMED_PERSIST_PENDING：仅补落盘，绝不重发、绝不放弃
       if (currentState === "CONFIRMED_PERSIST_PENDING") {
@@ -533,7 +536,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
   };
 
   type ReserveImageResult =
-    | { ok: true; kind: "reserved"; record: QaImageSubmissionRecord; existingSent: boolean }
+    | { ok: true; kind: "reserved"; record: QaImageSubmissionRecord; existingSent: boolean; alreadyPending: boolean }
     | { ok: true; kind: "already_submitted"; delivery: "sent" | "queued"; messageId: string; submissionId?: string }
     | { ok: false; code: "IDEMPOTENCY_CONFLICT" | "SEND_UNKNOWN" | "NOT_FOUND" | "ARCHIVED" | "STALE_REVISION" | "INTERNAL"; error: string };
 
@@ -567,7 +570,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
           if (existing && (existing.contentHash !== options.contentHash || existing.kind !== options.kind)) {
             return { ok: false, code: "IDEMPOTENCY_CONFLICT", error: "同一提交标识已绑定不同的冻结内容，请勿修改待确认内容后重发" };
           }
-          if (existing?.status === "sent") return { ok: true, kind: "reserved", record: existing, existingSent: true };
+          if (existing?.status === "sent") return { ok: true, kind: "reserved", record: existing, existingSent: true, alreadyPending: false };
           if (existing?.status === "failed" && (existing.failureReason === "user_abandoned" || existing.failureReason === "reconcile_timeout")) {
             return { ok: false, code: "IDEMPOTENCY_CONFLICT", error: "该提交标识已放弃，请使用新的提交重新发送" };
           }
@@ -617,13 +620,19 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         const pendingOther = ledger.submissions.find(record => record.status === "pending" && record.submissionId !== existing?.submissionId);
         if (pendingOther && existing?.status !== "pending") {
           const otherInflight = isSubmissionTransportInflight(agentId, pendingOther);
-          const otherLivePure = pendingOther.kind === "image" ? pureTransports.get(`${agentId}\u0000${pendingOther.submissionId}`) : undefined;
-          const otherStartedAt = otherLivePure?.startedAt ?? pendingOther.updatedAt;
+          const otherStartedAt = pendingOther.kind === "image"
+            ? (pureTransports.get(`${agentId}\u0000${pendingOther.submissionId}`)?.startedAt ?? pendingOther.updatedAt)
+            : (deps.getChoiceBatchStartedAt?.(agentId, pendingOther.messageId) ?? pendingOther.updatedAt);
           const otherWatchdogExpired = at - otherStartedAt >= watchdogMs;
           if (!otherInflight || otherWatchdogExpired) {
             return { ok: false, code: "NEEDS_RECONCILE" };
           }
           return { ok: false, code: "SEND_UNKNOWN", error: "上一条带图消息结果待确认；请先按原内容重试或查询确认，不会以新标识重复发送" };
+        }
+        // F-REV-R191-R3-02：existing 已处于 pending 态时严禁覆写 updatedAt 或落盘写入，
+        // 严格对齐纯 FSM submit_same 的 effect:"none"，防止反复点击发送无限推迟 5 分钟看门狗。
+        if (existing?.status === "pending") {
+          return { ok: true, kind: "reserved", record: existing, existingSent: false, alreadyPending: true };
         }
         const submissionId = existing?.submissionId ?? explicit ?? `qis_auto_${randomUUID()}`;
         let record: QaImageSubmissionRecord;
@@ -650,7 +659,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
           };
         }
         await t.write({ [QA_IMAGE_SUBMISSIONS_METADATA_KEY]: putQaImageSubmission(ledger, record, at) });
-        return { ok: true, kind: "reserved", record, existingSent: false };
+        return { ok: true, kind: "reserved", record, existingSent: false, alreadyPending: false };
       });
     } catch (error) {
       return { ok: false, code: "INTERNAL", error: sanitizeText(error instanceof Error ? error.message : error) };
@@ -848,6 +857,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
     cursor: number | undefined,
     images: readonly QaHostImage[],
     record: QaImageSubmissionRecord,
+    alreadyPending: boolean,
   ): Promise<QaControlOutput> => {
     const key = `${agentId}\u0000${record.submissionId}`;
     const existing = pureTransports.get(key);
@@ -874,8 +884,9 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       }
       return await awaitPureImageRuntime(existing);
     }
-    // 冷重启恢复后同 submissionId 再次重试：先对账宿主避免重复发送（I-3）
-    if (record.status === "pending" && record.createdAt < record.updatedAt) {
+    // F-REV-R191-R3-02：冷重启恢复后同 submissionId 再次重试（!pureTransports.has(key) && alreadyPending）：
+    // 不再依赖 createdAt < updatedAt 写盘副作用，先对账宿主避免重复发送（I-3）。
+    if (alreadyPending) {
       const probed = await probeHost(agentId, record.messageId);
       if (probed === "delivered" || probed === "queued") {
         const res = await commitImageSubmissionSentInTx(agentId, record, { cursorOverride: cursor });
@@ -956,12 +967,12 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       if (reservation.kind === "already_submitted") {
         return imageBatchReceipt(agentId, await readFreshQaDoc(agentId), reservation.messageId, undefined, reservation.delivery, reservation.submissionId);
       }
-      const { record, existingSent } = reservation;
+      const { record, existingSent, alreadyPending } = reservation;
       if (existingSent) {
         return imageBatchReceipt(agentId, await readFreshQaDoc(agentId), record.messageId, undefined, "sent", record.submissionId);
       }
       if (kind === "image") {
-        return await runPureImageSubmission(agentId, rawInputText ?? QA_IMAGE_DEFAULT_TEXT, cursor, outboundImages, record);
+        return await runPureImageSubmission(agentId, rawInputText ?? QA_IMAGE_DEFAULT_TEXT, cursor, outboundImages, record, alreadyPending);
       }
 
       const directFn = deps.submitBatchCardsDirect;

@@ -35,6 +35,8 @@ export interface ChoiceServerOptions {
   /** R185 r2：可注入统一时钟定时器（与 QA v3 同一虚拟时钟），生产缺省 setTimeout/clearTimeout。 */
   setTimer?: (callback: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  /** R191 r3：可注入统一时钟源，供卡片直发看门狗 startedAt 与 QA 协调器同源同钟。 */
+  now?: () => number;
 }
 
 /**
@@ -102,6 +104,7 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
   ...(options.sendTimeoutMs !== undefined ? { sendTimeoutMs: options.sendTimeoutMs } : {}),
   ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
   ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),
+  ...(options.now !== undefined ? { now: options.now } : {}),
         probeDelivery: (agentId, messageId) => probeChoiceTimelineDelivery(paseo, agentId, messageId),
         listAgents: () => listChoiceRecoveryAgents(paseo),
       });
@@ -179,6 +182,8 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
     /** R191 r2：暴露底层批次传输真实在途/落盘待完成/看门狗孤儿化入口，供 QA 协调器单一真相查询。 */
     isBatchMessageInflight: (agentId: string, messageId: string): boolean =>
       service?.isBatchMessageInflight(agentId, messageId) ?? false,
+    getBatchTransportStartedAt: (agentId: string, messageId: string): number | undefined =>
+      service?.getBatchTransportStartedAt(agentId, messageId),
     isBatchConfirmedPersistPending: (agentId: string, messageId: string): boolean =>
       service?.isBatchConfirmedPersistPending(agentId, messageId) ?? false,
     markBatchTransportOrphaned: (agentId: string, messageId: string): boolean =>

@@ -102,9 +102,11 @@ export default function contribute(server: PluginServerContext, options: Session
   // R145：问答面板 v3 唯一状态真相（staged → turn.after 原子提交）。choices 工具经注入委托暂存；
   // 提交/发送终态回调触发 QA reconcile（发送失败重新标回待处理可重试）。
   let qaV3: ReturnType<typeof createQaV3Handlers> | undefined;
+  const qaNow = options.qaNow ?? (options.clock ? () => options.clock!.now() : undefined);
   // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。
   const choices = createChoiceHandlers({
     tx,
+    ...(qaNow ? { now: qaNow } : {}),
     onChoicesChanged: agentId => {
       void goal.onChoicesChanged(agentId).catch(error => log(`确认卡片变更后目标重评估失败（非致命）：${sanitizeText(error)}`));
       void qaV3?.reconcileChoices(agentId).catch(error => log(`问答状态对账失败（非致命）：${sanitizeText(error)}`));
@@ -125,7 +127,6 @@ export default function contribute(server: PluginServerContext, options: Session
       return augmented?.patch;
     },
   });
-  const qaNow = options.qaNow ?? (options.clock ? () => options.clock!.now() : undefined);
   qaV3 = createQaV3Handlers({
     tx,
     ...(qaNow ? { now: qaNow } : {}),
@@ -153,6 +154,7 @@ export default function contribute(server: PluginServerContext, options: Session
       return choices.submitBatchForQa(currentPaseo, agentId, cards, text, hooks);
     },
     isChoiceBatchInflight: (agentId, messageId) => choices.isBatchMessageInflight(agentId, messageId),
+    getChoiceBatchStartedAt: (agentId, messageId) => choices.getBatchTransportStartedAt(agentId, messageId),
     isChoiceBatchConfirmedPersistPending: (agentId, messageId) => choices.isBatchConfirmedPersistPending(agentId, messageId),
     markChoiceBatchOrphaned: (agentId, messageId) => choices.markBatchTransportOrphaned(agentId, messageId),
     flushChoiceBatchConfirmed: (agentId, messageId) => choices.flushConfirmedBatch(agentId, messageId),
