@@ -43,7 +43,7 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  * 原生 MenuSeparator 式分隔线（height 1、marginVertical 4、border 色、无左右缩进）。
  * item.id 与状态文案（含已并入 Rx）保留在 accessibilityLabel 中供无障碍与定位使用。
  */
-export function RequirementCard({ items, theme, compact = false, expandedId = null, onToggle, busy = false, onSetStatus, live = null }: {
+export function RequirementCard({ items, theme, compact = false, expandedId = null, onToggle, busy = false, onSetStatus, live = null, liveStale = false }: {
   items: readonly RequirementItem[];
   theme: PluginTheme;
   compact?: boolean;
@@ -53,11 +53,13 @@ export function RequirementCard({ items, theme, compact = false, expandedId = nu
   onSetStatus?: (itemId: string, status: "done" | "cancelled") => void;
   /** R174 + 242-SW 热修：面板按需拉取的实时事实；缺省/未到达/视图已变更/失败时传 null，由共享派生函数诚实降级。 */
   live?: RequirementLiveFacts | null;
+  /** R187 r2：live 是同一会话上一次成功、当前视图重读仍在途的旧事实；只允许肯定结论，规则由共享派生函数唯一决定。 */
+  liveStale?: boolean;
 }) {
   const colors = theme.colors;
   const { open, closed } = partitionRequirements(items);
   const byId = new Map(items.map(entry => [entry.id, entry]));
-  const rowProps = { theme, compact, expandedId, onToggle, busy, onSetStatus, byId, live };
+  const rowProps = { theme, compact, expandedId, onToggle, busy, onSetStatus, byId, live, liveStale };
   return (
     <View>
       {open.map(item => <RequirementRow key={item.id} item={item} {...rowProps} />)}
@@ -94,7 +96,7 @@ const WAKE_EXEMPT_LABEL: Record<NonNullable<RequirementItem["wakeExempt"]>, stri
  * 等待依据（仅开放阻塞）、完成标准、最新备注与（未完成条目的）手动关单按钮；不改变标题行本身，
  * 也绝不在任何状态展示大小徽标或「还差：…」。
  */
-function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSetStatus, byId, live }: {
+function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSetStatus, byId, live, liveStale }: {
   item: RequirementItem;
   theme: PluginTheme;
   compact: boolean;
@@ -104,6 +106,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   onSetStatus?: (itemId: string, status: "done" | "cancelled") => void;
   byId: ReadonlyMap<string, RequirementItem>;
   live: RequirementLiveFacts | null;
+  liveStale: boolean;
 }) {
   const colors = theme.colors;
   const m = trackMetrics(compact);
@@ -120,7 +123,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const wakeExemptLabel = item.wakeExempt !== undefined ? WAKE_EXEMPT_LABEL[item.wakeExempt] : null;
   const expanded = expandedId === item.id;
   // R174：折叠态第二行——仅未关闭且未并入的条目由唯一纯函数派生；已关闭/已并入为 null（无第二行）。
-  const subline = deriveRequirementLiveSubline({ item, byId, live });
+  const subline = deriveRequirementLiveSubline({ item, byId, live, liveStale });
   // R174：主条目展开时按需汇总挂在其名下的已并入子项（扁平列表不再绘制子项行）。
   const mergedIds = merged && expanded ? [] : mergedRequirementIdsOf([...byId.values()], item.id);
   const note = item.latestNote && item.latestNote.trim() ? item.latestNote : "暂无进展备注";

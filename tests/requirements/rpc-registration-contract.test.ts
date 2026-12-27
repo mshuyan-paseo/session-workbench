@@ -14,8 +14,6 @@ import contribute from "../../index.server.ts";
  */
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const SHARED_DIR = join(ROOT, "shared");
-const CLIENT_DIR = join(ROOT, "client");
 
 type ContractKind = "rpc" | "subscription";
 interface ContractDefinition {
@@ -35,9 +33,18 @@ function listSourceFiles(dir: string): string[] {
   return out.sort();
 }
 
-function parseSource(file: string): ts.SourceFile {
+function parseSourceText(file: string, text: string): ts.SourceFile {
   const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  return ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, kind);
+  return ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+}
+
+function parseSource(file: string): ts.SourceFile {
+  return parseSourceText(file, readFileSync(file, "utf8"));
+}
+
+/** R187 r2：无法静态识别的 RPC 引用写法直接失败，提示改成可识别写法，绝不静默漏报。 */
+function unrecognizedRpcReference(file: string, detail: string): Error {
+  return new Error(`RPC 引用无法静态识别：${file} ${detail}；请改用可静态识别的命名 import（或直接 ns.契约名 属性访问），不要使用 re-export、命名空间解构/下标/别名、默认导入或动态 import/require`);
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
@@ -65,9 +72,11 @@ function contractFactoryAliases(source: ts.SourceFile): Map<string, ContractKind
 }
 
 /** 程序枚举 shared 下所有导出的 defineRpc / defineSubscription 契约（实际名称从契约对象读取，兼容常量/模板字面量）。 */
-async function collectSharedContracts(): Promise<Map<string, Map<string, ContractDefinition>>> {
+async function collectSharedContracts(root = ROOT): Promise<Map<string, Map<string, ContractDefinition>>> {
+  const sharedDir = join(root, "shared");
   const byFile = new Map<string, Map<string, ContractDefinition>>();
-  for (const file of listSourceFiles(SHARED_DIR)) {
+  const sharedFiles = listSourceFiles(sharedDir);
+  for (const file of sharedFiles) {
     const source = parseSource(file);
     const factories = contractFactoryAliases(source);
     if (factories.size === 0) continue;
@@ -88,13 +97,13 @@ async function collectSharedContracts(): Promise<Map<string, Map<string, Contrac
         if (!ts.isIdentifier(callee) || !factories.has(callee.text)) continue;
         const definition = declaration.initializer.arguments[0];
         if (!definition || !ts.isObjectLiteralExpression(definition)) {
-          throw new Error(`无法枚举契约 ${relative(ROOT, file)}::${declaration.name.text}：define 调用参数不是对象字面量`);
+          throw new Error(`无法枚举契约 ${relative(root, file)}::${declaration.name.text}：define 调用参数不是对象字面量`);
         }
         pending.push({ exportName: declaration.name.text, kind: factories.get(callee.text)! });
       }
     }
     if (pending.length !== factoryCalls) {
-      throw new Error(`契约枚举不完整：${relative(ROOT, file)} 有 ${factoryCalls} 处 defineRpc/defineSubscription 调用，仅枚举到 ${pending.length} 个顶层导出契约`);
+      throw new Error(`契约枚举不完整：${relative(root, file)} 有 ${factoryCalls} 处 defineRpc/defineSubscription 调用，仅枚举到 ${pending.length} 个顶层导出契约`);
     }
     if (pending.length === 0) continue;
     const loaded = await import(pathToFileURL(file).href) as Record<string, unknown>;
@@ -102,12 +111,20 @@ async function collectSharedContracts(): Promise<Map<string, Map<string, Contrac
     for (const entry of pending) {
       const value = loaded[entry.exportName] as { name?: unknown; output?: unknown; event?: unknown } | undefined;
       const rpcName = typeof value?.name === "string" ? value.name.trim() : "";
-      if (!rpcName) throw new Error(`无法读取契约 ${relative(ROOT, file)}::${entry.exportName} 的运行时 name`);
-      if (entry.kind === "rpc" && !("output" in (value ?? {}))) throw new Error(`契约 ${relative(ROOT, file)}::${entry.exportName} 缺少 output`);
-      if (entry.kind === "subscription" && !("event" in (value ?? {}))) throw new Error(`契约 ${relative(ROOT, file)}::${entry.exportName} 缺少 event`);
+      if (!rpcName) throw new Error(`无法读取契约 ${relative(root, file)}::${entry.exportName} 的运行时 name`);
+      if (entry.kind === "rpc" && !("output" in (value ?? {}))) throw new Error(`契约 ${relative(root, file)}::${entry.exportName} 缺少 output`);
+      if (entry.kind === "subscription" && !("event" in (value ?? {}))) throw new Error(`契约 ${relative(root, file)}::${entry.exportName} 缺少 event`);
       definitions.set(entry.exportName, { exportName: entry.exportName, kind: entry.kind, rpcName });
     }
     byFile.set(file, definitions);
+  }
+  // R187 r2：shared 侧对契约模块的转发 re-export 同样无法由本守卫静态追踪，直接失败。
+  for (const file of sharedFiles) {
+    for (const statement of parseSource(file).statements) {
+      if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const target = resolveLocalModule(file, statement.moduleSpecifier.text);
+      if (target && byFile.has(target)) throw unrecognizedRpcReference(relative(root, file).replaceAll("\\", "/"), `转发 re-export 自契约模块 ${relative(root, target).replaceAll("\\", "/")}`);
+    }
   }
   return byFile;
 }
@@ -122,60 +139,103 @@ function resolveLocalModule(fromFile: string, specifier: string): string | null 
   return null;
 }
 
-/** 读客户端全部源码（正式客户端入口 + client/ 递归），返回 契约名 → 引用它的客户端文件相对路径。 */
-async function enumerateClientRpcReferences(): Promise<Map<string, Set<string>>> {
-  const shared = await collectSharedContracts();
-  const clientFiles = [
-    ...["index.client.ts", "index.client.tsx"].map((name) => join(ROOT, name)).filter((file) => existsSync(file)),
-    ...listSourceFiles(CLIENT_DIR),
-  ];
-  const references = new Map<string, Set<string>>();
-  const record = (rpcName: string, file: string) => {
-    const rel = relative(ROOT, file).replaceAll("\\", "/");
-    let files = references.get(rpcName);
-    if (!files) { files = new Set(); references.set(rpcName, files); }
-    files.add(rel);
+/**
+ * 分析单个客户端源文件的 RPC/订阅引用（R187 r2：仅识别命名 import（含别名）与命名空间直接属性 ns.契约名）。
+ * 无法静态识别的写法（re-export、默认导入、命名空间解构/下标/别名、动态 import/require）直接抛错，不静默漏报。
+ */
+function analyzeClientRpcSource(root: string, file: string, source: ts.SourceFile, shared: Map<string, Map<string, ContractDefinition>>): string[] {
+  const rel = relative(root, file).replaceAll("\\", "/");
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const record = (rpcName: string) => {
+    if (seen.has(rpcName)) return;
+    seen.add(rpcName);
+    found.push(rpcName);
   };
-  for (const file of clientFiles) {
-    const source = parseSource(file);
-    const namedBindings = new Map<string, string>(); // local -> rpcName
-    const namespaceBindings = new Map<string, Map<string, ContractDefinition>>(); // local ns -> shared definitions
-    for (const statement of source.statements) {
-      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-      const target = resolveLocalModule(file, statement.moduleSpecifier.text);
-      if (!target) continue;
-      const definitions = shared.get(target);
-      if (!definitions) continue;
-      if (statement.importClause?.isTypeOnly) continue;
-      const bindings = statement.importClause?.namedBindings;
-      if (!bindings) continue;
-      if (ts.isNamespaceImport(bindings)) {
-        namespaceBindings.set(bindings.name.text, definitions);
-        continue;
+  const namedBindings = new Map<string, string>(); // local -> rpcName
+  const namespaceBindings = new Map<string, Map<string, ContractDefinition>>(); // local ns -> shared definitions
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const target = resolveLocalModule(file, statement.moduleSpecifier.text);
+    if (!target) continue;
+    const definitions = shared.get(target);
+    if (!definitions) continue;
+    const clause = statement.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    if (clause.name) throw unrecognizedRpcReference(rel, `默认导入契约模块 ${statement.moduleSpecifier.text}`);
+    const bindings = clause.namedBindings;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings)) {
+      namespaceBindings.set(bindings.name.text, definitions);
+      continue;
+    }
+    if (!ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      if (element.isTypeOnly) continue;
+      const imported = (element.propertyName ?? element.name).text;
+      const definition = definitions.get(imported);
+      if (definition) namedBindings.set(element.name.text, definition.rpcName);
+    }
+  }
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) return;
+    if (ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        const target = resolveLocalModule(file, node.moduleSpecifier.text);
+        if (target && shared.has(target)) throw unrecognizedRpcReference(rel, `re-export 自契约模块 ${node.moduleSpecifier.text}`);
       }
-      if (!ts.isNamedImports(bindings)) continue;
-      for (const element of bindings.elements) {
-        if (element.isTypeOnly) continue;
-        const imported = (element.propertyName ?? element.name).text;
-        const definition = definitions.get(imported);
-        if (definition) namedBindings.set(element.name.text, definition.rpcName);
+      if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const element of node.exportClause.elements) {
+          const local = (element.propertyName ?? element.name).text;
+          if (namedBindings.has(local) || namespaceBindings.has(local)) throw unrecognizedRpcReference(rel, `本地 re-export 契约 ${local}`);
+        }
+      }
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require";
+      if (dynamicImport || requireCall) throw unrecognizedRpcReference(rel, `动态 ${dynamicImport ? "import()" : "require()"} 无法静态确认 RPC 引用`);
+    }
+    if (ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) && namespaceBindings.has(node.expression.text)) {
+      throw unrecognizedRpcReference(rel, `命名空间下标访问 ${node.expression.text}[...]`);
+    }
+    if (ts.isIdentifier(node)) {
+      const rpcName = namedBindings.get(node.text);
+      if (rpcName) record(rpcName);
+      const definitions = namespaceBindings.get(node.text);
+      if (definitions) {
+        const parent = node.parent;
+        const directProperty = parent && ts.isPropertyAccessExpression(parent) && parent.expression === node;
+        if (!directProperty) throw unrecognizedRpcReference(rel, `命名空间解构/别名/非直接属性访问 ${node.text}`);
       }
     }
-    if (namedBindings.size === 0 && namespaceBindings.size === 0) continue;
-    const visit = (node: ts.Node): void => {
-      if (ts.isImportDeclaration(node)) return;
-      if (ts.isIdentifier(node)) {
-        const rpcName = namedBindings.get(node.text);
-        if (rpcName) record(rpcName, file);
-      }
-      if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
-        const definitions = namespaceBindings.get(node.expression.text);
-        const definition = definitions?.get(node.name.text);
-        if (definition) record(definition.rpcName, file);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+      const definitions = namespaceBindings.get(node.expression.text);
+      const definition = definitions?.get(node.name.text);
+      if (definition) record(definition.rpcName);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/** 读客户端全部源码（正式客户端入口 + client/ 递归），返回 契约名 → 引用它的客户端文件相对路径。 */
+async function enumerateClientRpcReferences(root = ROOT): Promise<Map<string, Set<string>>> {
+  const shared = await collectSharedContracts(root);
+  const clientFiles = [
+    ...["index.client.ts", "index.client.tsx"].map((name) => join(root, name)).filter((file) => existsSync(file)),
+    ...listSourceFiles(join(root, "client")),
+  ];
+  const references = new Map<string, Set<string>>();
+  for (const file of clientFiles) {
+    const rel = relative(root, file).replaceAll("\\", "/");
+    for (const rpcName of analyzeClientRpcSource(root, file, parseSource(file), shared)) {
+      let files = references.get(rpcName);
+      if (!files) { files = new Set(); references.set(rpcName, files); }
+      files.add(rel);
+    }
   }
   return references;
 }
@@ -226,6 +286,44 @@ describe("RPC registration contract：正式入口对客户端引用的 RPC/订�
       expect(missing, "正式入口 index.server.ts 必须注册客户端引用的每个 RPC/订阅").toEqual([]);
     } finally {
       await cleanup();
+    }
+  });
+});
+
+describe("R187 r2 契约守卫静态边界：无法静态识别的引用写法直接失败，不静默漏掉", () => {
+  const fixtureFile = join(ROOT, "client", "requirements", "__r187_static_guard_fixture__.ts");
+  const analyze = async (text: string): Promise<string[]> => {
+    const shared = await collectSharedContracts(ROOT);
+    return analyzeClientRpcSource(ROOT, fixtureFile, parseSourceText(fixtureFile, text), shared);
+  };
+  const rejection = /RPC 引用无法静态识别/;
+
+  it("可静态识别的写法继续正常枚举：命名导入（含别名）与命名空间直接属性访问 ns.契约名", async () => {
+    expect(await analyze([
+      'import { requirementRpc as control, requirementLiveRpc } from "../../shared/contracts";',
+      "export const used = [control, requirementLiveRpc];",
+    ].join("\n"))).toEqual(["requirement-checklist.control", "requirement-checklist.live"]);
+    expect(await analyze([
+      'import * as contracts from "../../shared/contracts";',
+      "export const used = contracts.requirementLiveRpc;",
+    ].join("\n"))).toEqual(["requirement-checklist.live"]);
+  });
+
+  it("re-export（具名/星号/本地再导出）、命名空间解构或下标、动态 import/require、默认导入均直接抛错并提示改用可识别写法", async () => {
+    const unsupported: Array<[string, string]> = [
+      ["具名转发 re-export", 'export { requirementRpc } from "../../shared/contracts";'],
+      ["星号转发 re-export", 'export * from "../../shared/contracts";'],
+      ["已导入契约本地再导出", 'import { requirementRpc } from "../../shared/contracts";\nexport { requirementRpc };'],
+      ["命名空间解构", 'import * as contracts from "../../shared/contracts";\nconst { requirementRpc } = contracts;\nexport const used = requirementRpc;'],
+      ["命名空间下标", 'import * as contracts from "../../shared/contracts";\nexport const used = contracts["requirementRpc"];'],
+      ["命名空间别名", 'import * as contracts from "../../shared/contracts";\nconst alias = contracts;\nexport const used = alias;'],
+      ["动态 import 字面量", 'export async function load() { return await import("../../shared/contracts.ts"); }'],
+      ["动态 import 非字面量", "export async function load(name: string) { return await import(name); }"],
+      ["require 调用", 'export const contracts = require("../../shared/contracts.ts");'],
+      ["默认导入契约模块", 'import contracts from "../../shared/contracts";\nexport const used = contracts;'],
+    ];
+    for (const [label, source] of unsupported) {
+      await expect(analyze(source), `${label} 必须显式失败`).rejects.toThrow(rejection);
     }
   });
 });

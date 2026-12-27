@@ -190,6 +190,48 @@ describe("R174 deriveRequirementLiveSubline：六层互斥优先级", () => {
     expect(deriveRequirementLiveSubline({ item: item({ status: "in_progress", assignees: ["   "] }), byId: new Map() })).toEqual(awaiting);
   });
 
+  it("5c R187 r2 刷新中的旧事实：只保留肯定结论（仍登记的运行 assignee / 主控推进中），不得据此新断言暂未派单或套用旧卡事实；完整覆盖的新事实才可暂未派单", () => {
+    const assigned = item({ status: "in_progress", assignees: [A] });
+    const unassigned = item({ status: "in_progress" });
+    const awaiting = { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
+    const unknown = { kind: "dispatch_unknown", icon: "PauseCircle", tone: "neutral", text: "已派单 · 状态未取到" };
+    const oldRunning = facts({
+      controllerRunning: false,
+      runningAssignees: { R1: [{ agentId: A, hostId: "srv_home", hostLabel: "家-pc" }] },
+      coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+    });
+    // 旧事实里仍在跑、且仍登记在当前 assignees：刷新期间继续亮蓝显示执行中主机名。
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: oldRunning, liveStale: true }))
+      .toEqual({ kind: "running", icon: "CircleDot", tone: "accent", text: "执行中 · 家-pc" });
+    // 旧事实里的运行 assignee 已不在当前登记：不再是肯定结论；旧事实也不得否定成暂未派单 → 未知。
+    expect(deriveRequirementLiveSubline({ item: item({ status: "in_progress", assignees: [B] }), byId: new Map(), live: oldRunning, liveStale: true }))
+      .toEqual(unknown);
+    expect(deriveRequirementLiveSubline({ item: unassigned, byId: new Map(), live: oldRunning, liveStale: true })).toEqual(awaiting);
+    // 旧事实是完整覆盖且无运行会话（新鲜时可显示暂未派单）：刷新期间属于否定结论，禁止沿用 → 已登记项未知。
+    const oldCompleteIdle = facts({ controllerRunning: false, runningAssignees: { R1: [] } });
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: oldCompleteIdle, liveStale: true })).toEqual(unknown);
+    // 旧事实主控在跑：刷新期间继续主控推进中（已登记/未登记进行中项均然）。
+    const oldControllerRunning = facts({ controllerRunning: true, runningAssignees: { R1: [] } });
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: oldControllerRunning, liveStale: true }))
+      .toEqual({ kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" });
+    expect(deriveRequirementLiveSubline({ item: unassigned, byId: new Map(), live: oldControllerRunning, liveStale: true }))
+      .toEqual({ kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" });
+    // 运行中 assignee 仍压过旧主控在跑。
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: facts({ controllerRunning: true, runningAssignees: { R1: [{ agentId: A, hostId: "srv_home", hostLabel: "家-pc" }] } }), liveStale: true }))
+      .toMatchObject({ kind: "running", text: "执行中 · 家-pc" });
+    // 旧 activeChoiceCardIds 不属于允许沿用的两类肯定结论：刷新期间不得据旧卡把绑定卡 pending 项显示等你确认。
+    const bound = item({ id: "R8", status: "pending", waitingCardId: "c-old" });
+    const oldActiveCard = facts({ activeChoiceCardIds: ["c-old"] });
+    expect(deriveRequirementLiveSubline({ item: bound, byId: new Map(), live: oldActiveCard })).toMatchObject({ kind: "confirm", text: "等你确认" });
+    expect(deriveRequirementLiveSubline({ item: bound, byId: new Map(), live: oldActiveCard, liveStale: true })).toMatchObject({ kind: "queued", text: "待排期" });
+    expect(deriveRequirementLiveSubline({ item: item({ status: "waiting", waitingCardId: "c-old" }), byId: new Map(), live: oldActiveCard, liveStale: true })).toMatchObject({ kind: "confirm", text: "等你确认" });
+    // 刷新期间无旧事实（首次读取在途/已丢弃旧事实）：已登记项未知，未登记项原样；主控旧事实显式覆盖仍有效。
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: null, liveStale: true })).toEqual(unknown);
+    expect(deriveRequirementLiveSubline({ item: unassigned, byId: new Map(), live: null, liveStale: true })).toEqual(awaiting);
+    // 新事实（liveStale 缺省/false）完整覆盖且无运行仍按原口径暂未派单。
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: oldCompleteIdle })).toEqual(awaiting);
+  });
+
   it("6 待排期 pending：可解析暂不开工原因→「暂缓 · 简因」，否则 Circle 灰「待排期」；已关闭/已并入返回 null", () => {
     const deferred = item({ status: "pending", latestNote: "暂不开工：等 R141 修复完成后一起做完整回归验证与发版确认" });
     const result = deriveRequirementLiveSubline({ item: deferred, byId: new Map() });

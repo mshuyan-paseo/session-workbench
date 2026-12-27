@@ -16,8 +16,8 @@
  * 视觉红线：折叠态严格保持 v0.2.2 已验收的几何/字号/图标令牌；v0.3.0 新增
  * waiting（Clock/statusWarning 不弱化）与展开态备注/关单按钮，门禁同步收紧不放水。
  */
-import { act } from "react-test-renderer";
-import { createElement as h } from "react";
+import { act, create } from "react-test-renderer";
+import { Profiler, createElement as h } from "react";
 import { beforeEach, expect, test } from "vitest";
 
 import {
@@ -1421,10 +1421,11 @@ test("R174 live 诚实降级：coverage.complete=false 或超时 → 已登记 a
   await unmountStructure(complete);
 });
 
-function deferredLive(): { promise: Promise<RequirementLiveFacts>; resolve: (facts: RequirementLiveFacts) => void } {
+function deferredLive(): { promise: Promise<RequirementLiveFacts>; resolve: (facts: RequirementLiveFacts) => void; reject: (error: unknown) => void } {
   let resolve!: (facts: RequirementLiveFacts) => void;
-  const promise = new Promise<RequirementLiveFacts>((res) => { resolve = res; });
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<RequirementLiveFacts>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
 }
 
 const liveFactsOf = (patch: Partial<RequirementLiveFacts> = {}): RequirementLiveFacts => ({
@@ -1440,7 +1441,40 @@ async function flushPanel(): Promise<void> {
   await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
 }
 
-test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各重读一次 live；同快照重渲染/在途不重复；新读取未返回前旧事实失效；无定时轮询", async () => {
+/** R187 r2：记录每一次 React commit 的副行文案，用于验证刷新期间不闪烁。 */
+function renderedLiveTexts(renderer: any, ids: readonly string[]): string[] {
+  return ids.map((id) => {
+    const nodes = renderer.root.findAll((n: any) => n.props?.testID === `requirement-live-subline-${id}`);
+    if (nodes.length === 0) return "∅";
+    const texts = nodes[0].findAll((n: any) => n.type === "Text").map((n: any) => String(n.props.children));
+    expect(texts).toHaveLength(1);
+    return texts[0];
+  });
+}
+
+async function mountLiveTrace(element: any, ids: readonly string[]): Promise<{ renderer: any; renders: string[][]; update: (next: any) => Promise<void> }> {
+  let renderer: any;
+  const renders: string[][] = [];
+  const onRender = () => { if (renderer) renders.push(renderedLiveTexts(renderer, ids)); };
+  const wrap = (child: any) => h(Profiler as any, { id: "r187-live-render-trace", onRender }, child);
+  await act(async () => { renderer = create(wrap(element)); });
+  await act(async () => { await Promise.resolve(); });
+  const initial = renderedLiveTexts(renderer, ids);
+  if (renders.length === 0) renders.unshift(initial);
+  const update = async (next: any) => { await act(async () => { renderer.update(wrap(next)); }); };
+  return { renderer, renders, update };
+}
+
+async function settleLive(request: ReturnType<typeof deferredLive>, facts: RequirementLiveFacts): Promise<void> {
+  await act(async () => {
+    request.resolve(facts);
+    await request.promise;
+    await Promise.resolve();
+  });
+  await flushPanel();
+}
+
+test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各重读一次 live；同快照重渲染/在途不重复；旧事实肯定结论保留、否定结论不沿用；无定时轮询", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
   const view1 = viewOf([R1], 100);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
@@ -1489,7 +1523,7 @@ test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各
   await flushPanel();
   expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 家-pc");
 
-  // 顶层 updatedAt 不变，仅条目 revision/updatedAt 变动：同样重读一次。
+  // 顶层 updatedAt 不变，仅条目 revision/updatedAt 变动：同样重读一次；旧成功事实是运行中 → 刷新期间继续显示执行中。
   const revised = { ...R1, revision: 2, updatedAt: 12 };
   const view3 = viewOf([revised], 101);
   setAgentView("agent-a", view3);
@@ -1497,7 +1531,7 @@ test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各
   await flushPanel();
   expect(pending).toHaveLength(3);
   expect(harness.rpcCalls).toHaveLength(3);
-  expect(sublineTextOf(renderer, "R1")).toBe("已派单 · 状态未取到");
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 家-pc");
   await act(async () => {
     pending[2]!.resolve(liveFactsOf({ runningAssignees: { R1: [] } }));
     await pending[2]!.promise;
@@ -1603,6 +1637,295 @@ test("R174 live 刷新在途去重：同一 agent+视图指纹已有在途请求
   await flushPanel();
   expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 回切主机");
   await unmountStructure(renderer);
+});
+
+test("R187 r2 可见不闪烁：同一会话视图变化重读期间保留旧成功事实的肯定结论——执行中不闪回状态未取到、主控推进中不闪回暂未派单（记录每一次渲染文案序列）", async () => {
+  const R2 = item({ id: "R2", title: "远端在办项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const R6 = item({ id: "R6", title: "主控自推进项", status: "in_progress", revision: 1, updatedAt: 10 });
+  const view1 = viewOf([R2, R6], 500);
+  const pending: Array<ReturnType<typeof deferredLive>> = [];
+  harness.rpcImpls[requirementLiveRpc.name] = () => {
+    const request = deferredLive();
+    pending.push(request);
+    return request.promise;
+  };
+  setAgentView("agent-a", view1);
+  const { renderer, renders, update } = await mountLiveTrace(h(RequirementPanel, panelProps({ seed: view1 })), ["R2", "R6"]);
+  expect(pending).toHaveLength(1);
+  expect(renderedLiveTexts(renderer, ["R2", "R6"])).toEqual(["已派单 · 状态未取到", "已开工 · 暂未派单"]);
+
+  await settleLive(pending[0]!, liveFactsOf({
+    controllerRunning: true,
+    runningAssignees: { R2: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] },
+  }));
+  expect(renderedLiveTexts(renderer, ["R2", "R6"])).toEqual(["执行中 · 家-pc", "主控推进中"]);
+
+  // 视图变化 → 延迟返回的第二次 live 仍在途：两条旧成功肯定结论都必须保留，不能先掉到状态未取到/暂未派单。
+  const view2 = viewOf([{ ...R2, revision: 2, updatedAt: 12 }, { ...R6, revision: 2, updatedAt: 12 }], 501);
+  setAgentView("agent-a", view2);
+  await update(h(RequirementPanel, panelProps({ seed: view2 })));
+  await flushPanel();
+  expect(pending).toHaveLength(2);
+  expect(renderedLiveTexts(renderer, ["R2", "R6"])).toEqual(["执行中 · 家-pc", "主控推进中"]);
+  expect(renders[renders.length - 1]).toEqual(["执行中 · 家-pc", "主控推进中"]);
+
+  await settleLive(pending[1]!, liveFactsOf({
+    controllerRunning: true,
+    runningAssignees: { R2: [{ agentId: liveUuid, hostId: "srv_company", hostLabel: "公司-pc" }] },
+  }));
+  expect(renderedLiveTexts(renderer, ["R2", "R6"])).toEqual(["执行中 · 公司-pc", "主控推进中"]);
+
+  // 逐次 React commit 文案序列（每行相邻同值去重）：R2 只允许 未知 → 执行中·家-pc → 执行中·公司-pc；R6 只允许 暂未派单 → 主控推进中。
+  const stream = (column: number) => renders.map(row => row[column]!).filter((text, index, all) => index === 0 || text !== all[index - 1]);
+  expect(stream(0)).toEqual(["已派单 · 状态未取到", "执行中 · 家-pc", "执行中 · 公司-pc"]);
+  expect(stream(1)).toEqual(["已开工 · 暂未派单", "主控推进中"]);
+  // 原始全量 commit 记录：自首次观测到执行中/主控推进中之后，每一次渲染都保持肯定文案，绝不闪回否定/未知。
+  const firstPositive = renders.findIndex(row => row[0] === "执行中 · 家-pc");
+  expect(firstPositive).toBeGreaterThanOrEqual(0);
+  const afterPositive = renders.slice(firstPositive);
+  expect(afterPositive.length).toBeGreaterThanOrEqual(3); // 首次成功、刷新在途、新结果落定均真实 re-render
+  expect(afterPositive.every(row => row[0].startsWith("执行中 · "))).toBe(true);
+  expect(afterPositive.every(row => row[1] === "主控推进中")).toBe(true);
+  await unmountStructure(renderer);
+});
+
+test("R187 r2 旧事实不得用于否定：刷新期间新登记执行会话但旧事实没有它 → 已派单 · 状态未取到，新事实落定才执行中", async () => {
+  const base = item({ id: "R1", title: "新登记执行项", status: "in_progress", revision: 1, updatedAt: 10 });
+  const view1 = viewOf([base], 510);
+  const pending: Array<ReturnType<typeof deferredLive>> = [];
+  harness.rpcImpls[requirementLiveRpc.name] = () => {
+    const request = deferredLive();
+    pending.push(request);
+    return request.promise;
+  };
+  setAgentView("agent-a", view1);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view1 })));
+  expect(pending).toHaveLength(1);
+  expect(sublineTextOf(renderer, "R1")).toBe("已开工 · 暂未派单"); // 未登记项挂载原样
+  await settleLive(pending[0]!, liveFactsOf({ controllerRunning: false, runningAssignees: {} }));
+  expect(sublineTextOf(renderer, "R1")).toBe("已开工 · 暂未派单"); // 完整覆盖且无运行
+
+  // 新登记执行会话：旧事实来自无 assignees 的视图，旧事实里没有这个新会话。
+  const view2 = viewOf([{ ...base, assignees: [liveUuid], revision: 2, updatedAt: 12 }], 511);
+  setAgentView("agent-a", view2);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
+  await flushPanel();
+  expect(pending).toHaveLength(2);
+  expect(sublineTextOf(renderer, "R1")).toBe("已派单 · 状态未取到");
+  assertCleanStructure(renderer.toJSON());
+  await settleLive(pending[1]!, liveFactsOf({
+    controllerRunning: false,
+    runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_new", hostLabel: "新登记主机" }] },
+  }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 新登记主机");
+  await unmountStructure(renderer);
+});
+
+test("R187 r2 重读失败/超时/非法响应：丢弃旧成功事实并诚实降级，后续刷新不得复活旧事实；无错误弹层", async () => {
+  const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const oldRunning = liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
+  for (const mode of ["失败", "超时", "非法"] as const) {
+    resetHarness();
+    const pending: Array<ReturnType<typeof deferredLive>> = [];
+    harness.rpcImpls[requirementLiveRpc.name] = () => {
+      const request = deferredLive();
+      pending.push(request);
+      return request.promise;
+    };
+    const view1 = viewOf([R1], 600);
+    setAgentView("agent-a", view1);
+    const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view1 })));
+    expect(pending, mode).toHaveLength(1);
+    await settleLive(pending[0]!, oldRunning);
+    expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 家-pc");
+
+    const view2 = viewOf([{ ...R1, revision: 2, updatedAt: 12 }], 601);
+    setAgentView("agent-a", view2);
+    await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
+    await flushPanel();
+    expect(pending, mode).toHaveLength(2);
+    expect(sublineTextOf(renderer, "R1"), `${mode}: 刷新在途仍保留旧肯定事实`).toBe("执行中 · 家-pc");
+    if (mode === "失败") {
+      await act(async () => {
+        pending[1]!.reject(new Error("live unavailable token=secret"));
+        try { await pending[1]!.promise; } catch { /* expected rejection */ }
+        await Promise.resolve();
+      });
+      await flushPanel();
+    } else if (mode === "超时") {
+      await settleLive(pending[1]!, liveFactsOf({
+        controllerRunning: false,
+        runningAssignees: { R1: [] },
+        coverage: { complete: false, timedOut: true, unobservedHosts: [{ hostId: "self", hostLabel: "本机", status: "unknown" }] },
+      }));
+    } else {
+      await settleLive(pending[1]!, { controllerRunning: "yes", runningAssignees: [] } as any);
+    }
+    expect(sublineTextOf(renderer, "R1"), mode).toBe("已派单 · 状态未取到");
+    expect(renderer.root.findAll((n: any) => n.props?.accessibilityRole === "alert"), `${mode}: 不弹错`).toHaveLength(0);
+
+    // 旧事实已丢弃：后续刷新在途不得复活旧执行中，也不能在无新事实时断言暂未派单。
+    const view3 = viewOf([{ ...R1, revision: 3, updatedAt: 14 }], 602);
+    setAgentView("agent-a", view3);
+    await refresh(renderer, h(RequirementPanel, panelProps({ seed: view3 })));
+    await flushPanel();
+    expect(pending, mode).toHaveLength(3);
+    expect(sublineTextOf(renderer, "R1"), `${mode}: 旧事实不复活`).toBe("已派单 · 状态未取到");
+    await settleLive(pending[2]!, liveFactsOf({
+      runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_recovered", hostLabel: "恢复主机" }] },
+    }));
+    expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 恢复主机");
+    await unmountStructure(renderer);
+  }
+});
+
+test("R187 r2 切换会话立即清空旧成功事实：绝不串用上一会话主机，切回原会话也须重新读取", async () => {
+  const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const viewA = viewOf([R1], 700);
+  const viewB = viewOf([R1], 701);
+  const pending: Array<ReturnType<typeof deferredLive>> = [];
+  harness.rpcImpls[requirementLiveRpc.name] = () => {
+    const request = deferredLive();
+    pending.push(request);
+    return request.promise;
+  };
+  setAgentView("agent-a", viewA);
+  setAgentView("agent-b", viewB);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ agentId: "agent-a", seed: viewA })));
+  expect(pending).toHaveLength(1);
+  await settleLive(pending[0]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_a", hostLabel: "A主机" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · A主机");
+
+  // 切到 agent-b：立即清空，不沿用 A主机。
+  await refresh(renderer, h(RequirementPanel, panelProps({ agentId: "agent-b", seed: viewB })));
+  await flushPanel();
+  expect(pending).toHaveLength(2);
+  expect(sublineTextOf(renderer, "R1")).toBe("已派单 · 状态未取到");
+  await settleLive(pending[1]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_b", hostLabel: "B主机" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · B主机");
+
+  // 切回 agent-a：旧成功事实已在离开时清空，不得直接复活 A主机；必须重新发 live。
+  await refresh(renderer, h(RequirementPanel, panelProps({ agentId: "agent-a", seed: viewA })));
+  await flushPanel();
+  expect(pending).toHaveLength(3);
+  expect(harness.rpcCalls).toEqual([
+    { name: requirementLiveRpc.name, input: { agentId: "agent-a" } },
+    { name: requirementLiveRpc.name, input: { agentId: "agent-b" } },
+    { name: requirementLiveRpc.name, input: { agentId: "agent-a" } },
+  ]);
+  expect(sublineTextOf(renderer, "R1")).toBe("已派单 · 状态未取到");
+  await settleLive(pending[2]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_a2", hostLabel: "A回切主机" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · A回切主机");
+  await unmountStructure(renderer);
+});
+
+test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次成功事实；过期先返/迟到旧响应与旧成功均不覆盖最新结果", async () => {
+  const base = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const pending: Array<ReturnType<typeof deferredLive>> = [];
+  harness.rpcImpls[requirementLiveRpc.name] = () => {
+    const request = deferredLive();
+    pending.push(request);
+    return request.promise;
+  };
+  const view1 = viewOf([base], 800);
+  setAgentView("agent-a", view1);
+  const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view1 })));
+  expect(pending).toHaveLength(1);
+  await settleLive(pending[0]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_1", hostLabel: "主机一" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
+
+  const view2 = viewOf([{ ...base, revision: 2, updatedAt: 12 }], 801);
+  setAgentView("agent-a", view2);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
+  await flushPanel();
+  expect(pending).toHaveLength(2);
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
+
+  // P2 尚未返回时再次变化到 view3 → 新请求 P3；仍只保留最近一次成功（主机一）。
+  const view3 = viewOf([{ ...base, revision: 3, updatedAt: 14 }], 802);
+  setAgentView("agent-a", view3);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view3 })));
+  await flushPanel();
+  expect(pending).toHaveLength(3);
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
+
+  // 过期 P2 先返回主机二：忽略，不得覆盖旧成功主机一。
+  await settleLive(pending[1]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_2", hostLabel: "主机二" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
+
+  // P3 仍未返回时变化到 view4 → P4；最近一次成功仍是主机一（P2 过期不算成功）。
+  const view4 = viewOf([{ ...base, revision: 4, updatedAt: 16 }], 803);
+  setAgentView("agent-a", view4);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view4 })));
+  await flushPanel();
+  expect(pending).toHaveLength(4);
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
+
+  // 最新 P4 返回主机四 → 一次性替换为最新成功事实。
+  await settleLive(pending[3]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_4", hostLabel: "主机四" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机四");
+
+  // 迟到 P3 返回主机三：忽略，不得把主机四回退成主机三。
+  await settleLive(pending[2]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_3", hostLabel: "主机三" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机四");
+
+  // 之后的新一轮刷新在途保留最近一次成功（主机四），直到新结果落定。
+  const view5 = viewOf([{ ...base, revision: 5, updatedAt: 18 }], 804);
+  setAgentView("agent-a", view5);
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: view5 })));
+  await flushPanel();
+  expect(pending).toHaveLength(5);
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机四");
+  await settleLive(pending[4]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_5", hostLabel: "主机五" }] } }));
+  expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机五");
+  expect(harness.rpcCalls.filter(call => call.name === requirementLiveRpc.name)).toHaveLength(5);
+  await unmountStructure(renderer);
+});
+
+test("R187 r2 视图为空或隐藏时不发 live 请求；首次读取占位/空清单/隐藏视图零调用，恢复可见后才读取一次", async () => {
+  const R1 = item({ id: "R1", title: "恢复可见执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  // 1) 快照未到达且无 seed：正在读取需求占位，不请求 live。
+  harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
+  const loading = await renderStructure(h(RequirementPanel, panelProps({ seed: null })));
+  await flushPanel();
+  expect(textsOf(loading.toJSON())).toContain("正在读取需求…");
+  expect(harness.rpcCalls).toEqual([]);
+  await unmountStructure(loading);
+
+  // 2) 可见但空清单（HIDDEN_VIEW/visible:false）：暂无需求，不请求 live。
+  resetHarness();
+  harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
+  setAgentView("agent-a", HIDDEN_VIEW);
+  const empty = await renderStructure(h(RequirementPanel, panelProps({ seed: HIDDEN_VIEW })));
+  await flushPanel();
+  expect(textsOf(empty.toJSON())).toContain("暂无需求");
+  expect(harness.rpcCalls).toEqual([]);
+  await unmountStructure(empty);
+
+  // 3) 明确隐藏视图（visible:false 但带条目/非空内容，防御直接用 HIDDEN_VIEW 以外形状）：同样不请求。
+  resetHarness();
+  harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
+  const hiddenView = { ...viewOf([R1], 900), visible: false };
+  setAgentView("agent-a", hiddenView);
+  const hidden = await renderStructure(h(RequirementPanel, panelProps({ seed: hiddenView })));
+  await flushPanel();
+  expect(harness.rpcCalls).toEqual([]);
+  await unmountStructure(hidden);
+
+  // 4) 从隐藏恢复为可见：才首次发一次 live，并展示运行中。
+  resetHarness();
+  harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
+  setAgentView("agent-a", HIDDEN_VIEW);
+  const revived = await renderStructure(h(RequirementPanel, panelProps({ seed: HIDDEN_VIEW })));
+  await flushPanel();
+  expect(harness.rpcCalls).toEqual([]);
+  const visible = viewOf([R1], 901);
+  setAgentView("agent-a", visible);
+  await refresh(revived, h(RequirementPanel, panelProps({ seed: visible })));
+  await flushPanel();
+  expect(harness.rpcCalls).toEqual([{ name: requirementLiveRpc.name, input: { agentId: "agent-a" } }]);
+  expect(sublineTextOf(revived, "R1")).toBe("执行中 · 家-pc");
+  await unmountStructure(revived);
 });
 
 test("R174 扁平列表面板：多个已并入子项只汇总到主条目展开行「已合并：R172、R173」；底部可见已关闭数 == 清理按钮数字 == done + 非 merged cancelled", async () => {

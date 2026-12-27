@@ -38,10 +38,13 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const callLive = useRpc(requirementLiveRpc);
   const view = useRequirementView(agentId, seed);
   const viewKey = requirementLiveViewKey(view);
-  // R174 + 242-SW 热修：实时副行事实只读——面板挂载读取一次；打开期间需求视图变化
+  // R174 + 242-SW 热修 + R187 r2：实时副行事实只读——可见且非空时挂载读取一次；打开期间需求视图变化
   // （updatedAt / 条目 revision/updatedAt 等视图指纹变动）时重读一次。同一 agent+视图指纹的在途请求去重
   // （切走再切回可复用同一 promise）；旧请求清理失效，迟到/乱序响应按序号丢弃。
-  // 无定时器、无轮询、无订阅、无 metadata 写入。新读取未完成前旧事实失效；失败/非法响应静默降级。
+  // 同一会话重读期间保留最近一次成功事实并标记 liveStale，由共享派生函数只取肯定结论，避免可见闪烁；
+  // 切换会话立即清空；重读失败/超时/非法响应丢弃旧事实；视图为空或隐藏不发请求。
+  // 无定时器、无轮询、无订阅、无 metadata 写入。
+  const shouldReadLive = view !== null && view.visible && view.items.length > 0;
   const [liveRead, setLiveRead] = useState<{ agentId: string; viewKey: string; facts: RequirementLiveFacts } | null>(null);
   const liveRequestSeq = useRef(0);
   const liveInFlight = useRef(new Map<string, Promise<unknown>>());
@@ -67,15 +70,23 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const summary = view?.summary;
   const clearableCount = clearableRequirementCount(view);
   const hasRows = Boolean(view && view.items.length > 0);
-  const liveFacts = liveRead && liveRead.agentId === agentId && liveRead.viewKey === viewKey ? liveRead.facts : null;
+  // 只沿用同一会话的最近一次成功事实；视图指纹不同即表示当前重读仍在途（liveStale）。
+  const sameSessionRead = liveRead && liveRead.agentId === agentId ? liveRead : null;
+  const liveFacts = shouldReadLive && sameSessionRead ? sameSessionRead.facts : null;
+  const liveStale = liveFacts !== null && sameSessionRead !== null && sameSessionRead.viewKey !== viewKey;
 
   useEffect(() => {
     const targetAgent = agentId;
     const targetKey = viewKey;
-    const requestKey = `${targetAgent}\u0000${targetKey}`;
     const seq = ++liveRequestSeq.current;
-    // 视图指纹/会话变化即作废旧事实；新读取落定前由共享派生函数诚实显示状态未取到（未登记 assignees 保持原样）。
-    setLiveRead(current => current && current.agentId === targetAgent && current.viewKey === targetKey ? current : null);
+    if (!shouldReadLive) {
+      // R187 r2 选做：视图为空或隐藏时不发 live，并清掉旧会话/旧视图成功事实。
+      setLiveRead(null);
+      return () => { if (seq === liveRequestSeq.current) liveRequestSeq.current += 1; };
+    }
+    // 切换会话立即清空，绝不串用；同一会话视图变化保留最近一次成功事实作为刷新中的旧事实。
+    setLiveRead(current => current && current.agentId === targetAgent ? current : null);
+    const requestKey = `${targetAgent}\u0000${targetKey}`;
     let pending = liveInFlight.current.get(requestKey);
     if (!pending) {
       let tracked: Promise<unknown>;
@@ -103,7 +114,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
       if (seq === liveRequestSeq.current) liveRequestSeq.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId, viewKey]);
+  }, [agentId, viewKey, shouldReadLive]);
 
   /**
    * R82（派单 226）同类横扫：宿主 0.22.4 模块 3680 的弹层由每个注册帧持有，需求胶囊返回 null 只让按钮消失、
@@ -215,6 +226,7 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
               busy={busy !== null}
               onSetStatus={(itemId, status) => void markItem(itemId, status)}
               live={liveFacts}
+              liveStale={liveStale}
             />
           : <Text style={{ fontSize: sm, color: c.foregroundMuted, paddingHorizontal: 12, paddingVertical: 12 }}>{!view ? "正在读取需求…" : "暂无需求"}</Text>}
       </ScrollView>
