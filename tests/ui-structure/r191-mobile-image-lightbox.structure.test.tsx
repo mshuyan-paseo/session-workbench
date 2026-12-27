@@ -84,7 +84,13 @@ const press = async (node: any) => {
 const tapNativeSurface = async (node: any) => {
   await act(async () => {
     node.props.onTouchEnd({
-      nativeEvent: { touches: [], changedTouches: [{ pageX: 195, pageY: 422 }] },
+      // 同时携带原生触摸事件常见的顶层坐标字段：若实现删掉 pointInsideRenderedImage 的 nativeMode 早退，
+      // 它就会继续走 Web DOM 分支读取 document.querySelector，被 poisoned document 探针立刻抓到（S-01 变异必红锁）。
+      nativeEvent: {
+        touches: [],
+        changedTouches: [{ pageX: 195, pageY: 422 }],
+        pageX: 195, pageY: 422, clientX: 195, clientY: 422,
+      },
     });
   });
 };

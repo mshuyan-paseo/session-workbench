@@ -1,11 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isTimelineChoiceStagedAwaitingCommit } from "../../client/choices/qa-staged-sync.ts";
+import {
+  isPublicQaAwaitingCard,
+  isTimelineChoiceQaActionable,
+} from "../../client/choices/qa-staged-sync.ts";
 import { CHOICES_METADATA_KEY, choiceCardPayloadSchema, choiceInputKey } from "../../shared/choices.ts";
 import {
   QA_STAGED_METADATA_KEY,
+  QA_STATE_METADATA_KEY,
   QA_TOPICS_METADATA_KEY,
   deriveReview,
+  parseQaDocStrict,
 } from "../../shared/qa-contract.ts";
 
 const NOW = 1_800_000_000_000;
@@ -22,6 +27,7 @@ const INPUT = {
   actions: [{ id: "confirm", label: "确认并提交", kind: "primary", submitsSelections: true }],
 } as const;
 const INPUT_KEY = choiceInputKey(INPUT as any);
+const CHOICES_KEY = CHOICES_METADATA_KEY;
 
 function stagedDraft(cardId = "c-1", over: Record<string, unknown> = {}) {
   const clean = choiceCardPayloadSchema.parse(INPUT);
@@ -37,70 +43,87 @@ function stagedDoc(drafts: any[], over: Record<string, unknown> = {}) {
   };
 }
 
-function publicDoc(params: { awaitingCardId?: string; bindingOnlyCardId?: string } = {}) {
+function publicDoc(params: {
+  awaitingCardId?: string;
+  bindingOnlyCardId?: string;
+  callId?: string;
+  archived?: boolean;
+  expiresDelta?: number;
+} = {}) {
   const T = NOW + 10;
   const pending = params.awaitingCardId !== undefined;
+  const bindingCardId = params.awaitingCardId ?? params.bindingOnlyCardId;
   const topic: any = {
     topicId: "qa-1", seq: 1, title: "发布窗口", createdAt: NOW - 1000, updatedAt: T,
     settledAt: pending ? null : T, revision: 1, unreadAssistant: false,
-    awaiting: pending ? { cardIds: [params.awaitingCardId!], expiresAt: T + 600_000 } : null,
+    awaiting: pending ? { cardIds: [params.awaitingCardId!], expiresAt: T + (params.expiresDelta ?? 600_000) } : null,
     turnCount: 1, turnIds: ["turn-1"], lastAssistantTurnId: null,
-    cardBindings: params.awaitingCardId || params.bindingOnlyCardId
-      ? [{ cardId: params.awaitingCardId ?? params.bindingOnlyCardId!, callId: "call-1", turnId: "turn-1", attachedAt: T }]
+    cardBindings: bindingCardId
+      ? [{ cardId: bindingCardId, callId: params.callId ?? "call-1", turnId: "turn-1", attachedAt: T }]
       : [],
   };
   const doc: any = {
-    version: 1, agentId: "a1", revision: 1, nextSeq: 1, archivedAt: null, updatedAt: T,
+    version: 1, agentId: "a1", revision: 1, nextSeq: 1, archivedAt: params.archived ? T : null, updatedAt: T,
     review: { alertRevision: 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
     topics: { "qa-1": topic },
   };
   doc.review = deriveReview(doc, T, 1);
+  if (params.archived) doc.review = deriveReview(doc, T, 1);
   return doc;
 }
 
-test("R191 同步判定: 真实 staged 预览/占号中间态返回等待，公开 QA 收录 awaiting 或 cardBindings 立即放行", () => {
-  const base = { metadata: null as Record<string, unknown> | null, agentId: "a1", inputKey: INPUT_KEY, state: "awaiting" as const };
-  // 真实 stageChoice 写盘：choices 只有 nextSeq 占号，无正式卡；公开 QA 尚未出现 → 按 inputKey 命中 staged 草稿。
-  const previewMeta = {
-    [CHOICES_METADATA_KEY]: { version: 1, agentId: "a1", nextSeq: 2, archivedAt: null, updatedAt: NOW, cards: {} },
+test("R191 r2 正向证据: v3 只有公开 QA 活跃 awaiting 明确包含本卡 cardId 才可点击；staged/binding-only/过期/归档均不可点击", () => {
+  const base = { metadata: null as Record<string, unknown> | null, agentId: "a1", inputKey: INPUT_KEY, state: "awaiting" as const, now: NOW + 20 };
+  const choices = { version: 1, agentId: "a1", nextSeq: 2, archivedAt: null, updatedAt: NOW, cards: {} };
+  const previewStaged = {
+    [CHOICES_KEY]: choices,
     [QA_STAGED_METADATA_KEY]: stagedDoc([stagedDraft()]),
   };
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: previewMeta, resolved: false }), true);
+  // staged 草稿存在只是“尚未公开”，缺失/为空也只是“不在公开等待态”；两者都不是可点击证据。
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: previewStaged, resolved: false }), false);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: stagedDoc([]) }, resolved: false }), false);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { ...previewStaged, [QA_STAGED_METADATA_KEY]: stagedDoc([stagedDraft("c-2")]) }, resolved: true, cardId: "c-1" }), false);
 
-  // 即使 choices 卡已提前以 awaiting 出现，只要公开 QA 未收录该 cardId 仍是等待态。
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: previewMeta, resolved: true, cardId: "c-1" }), true);
+  // 唯一正向放行：公开 QA awaiting.cardIds 命中。正式卡按 cardId；纯预览可按 binding callId 或合法 staged 草稿映射候选 cardId。
+  const committed = { ...previewStaged, [QA_TOPICS_METADATA_KEY]: publicDoc({ awaitingCardId: "c-1", callId: "call-1" }) };
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: committed, resolved: true, cardId: "c-1" }), true);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: committed, resolved: false, callId: "call-1" }), true);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: committed, resolved: false }), true, "仅预览时可凭合法 staged 草稿 inputKey 映射到公开 awaiting cardId");
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { ...committed, [QA_STAGED_METADATA_KEY]: undefined }, resolved: false, callId: "call-1" }), true, "无 staged 时公开 cardBinding callId 仍能正向定位");
 
-  // 原子提交后公开 QA awaiting 收录 → 立即放行；即便旧 staged 草稿清理延迟也不误藏。
-  const committedAwaiting = {
-    ...previewMeta,
-    [QA_TOPICS_METADATA_KEY]: publicDoc({ awaitingCardId: "c-1" }),
-  };
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: committedAwaiting, resolved: true, cardId: "c-1" }), false);
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: committedAwaiting, resolved: false }), false);
+  // cardBindings 只用于定位，不在公开 awaiting 中绝不放行；other callId/cardId 不匹配也不放行。
+  const bindingOnly = { ...previewStaged, [QA_TOPICS_METADATA_KEY]: publicDoc({ bindingOnlyCardId: "c-1", callId: "call-1" }) };
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: bindingOnly, resolved: true, cardId: "c-1" }), false);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: bindingOnly, resolved: false, callId: "call-1" }), false);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: committed, resolved: true, cardId: "c-9" }), false);
 
-  // 已提交/已答后仅在 cardBindings 中收录，同样算已入栏公开 QA，不再显示等待占位。
-  const committedBindingOnly = {
-    ...previewMeta,
-    [QA_TOPICS_METADATA_KEY]: publicDoc({ bindingOnlyCardId: "c-1" }),
-  };
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: committedBindingOnly, resolved: true, cardId: "c-1" }), false);
+  // 过期、归档：公开 awaiting 不再代表可行动等待态。
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: committed, resolved: true, cardId: "c-1", now: NOW + 10 + 600_000 }), false);
+  const archivedDoc = publicDoc({ awaitingCardId: "c-1", callId: "call-1", archived: true });
+  assert.ok(parseQaDocStrict(archivedDoc, "a1"), "前提：归档公开文档本身仍是合法严格 QA 文档");
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { ...previewStaged, [QA_TOPICS_METADATA_KEY]: archivedDoc }, resolved: true, cardId: "c-1" }), false);
+  assert.equal(isPublicQaAwaitingCard(parseQaDocStrict(archivedDoc, "a1"), "c-1", NOW + 20), false);
 });
 
-test("R191 同步判定: legacy/终态/错属/损坏/不匹配卡号绝不误隐藏", () => {
-  const base = { metadata: null as Record<string, unknown> | null, agentId: "a1", inputKey: INPUT_KEY, state: "awaiting" as const };
-  const staged = stagedDoc([stagedDraft()]);
-  // Legacy：完全没有 qa-staged。
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: {}, resolved: true, cardId: "c-1" }), false);
-  // 损坏或归属不符的 staged fail-closed 为不隐藏。
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: { ...staged, drafts: [{ broken: true }] } }, resolved: false }), false);
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: stagedDoc([stagedDraft()], { agentId: "other" }) }, resolved: false }), false);
-  // 正式卡已存在但卡号对不上当前草稿，或 inputKey 对不上预览。
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: staged }, resolved: true, cardId: "c-9" }), false);
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: staged }, resolved: false, inputKey: "other-input-key" }), false);
-  // 仅 awaiting 才可能是等待入栏；终态与发送中绝不吞掉。
-  for (const state of ["sending", "submitted", "send_failed", "resolved", "expired", "archived"] as const) {
-    assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: staged }, state, resolved: true, cardId: "c-1" }), false);
+test("R191 r2 兼容与 fail-closed: 无 v3 文档的存量 legacy 卡照常可点击；v3 元数据损坏/错属/仅私有 state/无公开等待态一律不可点击", () => {
+  const base = { metadata: null as Record<string, unknown> | null, agentId: "a1", inputKey: INPUT_KEY, state: "awaiting" as const, now: NOW + 20 };
+  // 存量旧版 choices 卡：没有任何 v3 QA 文档键 → 保持可点击处理。
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: {}, resolved: true, cardId: "c-1" }), true);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { [CHOICES_KEY]: { version: 1, agentId: "a1", nextSeq: 2, archivedAt: null, updatedAt: NOW, cards: {} } }, resolved: true, cardId: "c-1" }), true);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { "session-workbench-qa-answers": { version: 1, agentId: "a1", seq: 1, answers: {}, tombstones: {} } }, resolved: false }), true);
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: null, resolved: false }), true);
+
+  // 出现任意 v3 键即进入正向证据模式；无合法公开 awaiting 命中时全部 fail-closed 不可点击。
+  for (const metadata of [
+    { [QA_STAGED_METADATA_KEY]: stagedDoc([stagedDraft()]) },
+    { [QA_STAGED_METADATA_KEY]: { ...stagedDoc([stagedDraft()]), drafts: [{ broken: true }] } },
+    { [QA_STAGED_METADATA_KEY]: stagedDoc([stagedDraft()], { agentId: "other" }) },
+    { [QA_STATE_METADATA_KEY]: { version: 1, agentId: "a1" } },
+    { [QA_TOPICS_METADATA_KEY]: { broken: true } },
+  ] as Array<Record<string, unknown>>) {
+    assert.equal(isTimelineChoiceQaActionable({ ...base, metadata, resolved: true, cardId: "c-1" }), false);
   }
-  // 草稿全部清理完（正常 turn.after）不隐藏。
-  assert.equal(isTimelineChoiceStagedAwaitingCommit({ ...base, metadata: { [QA_STAGED_METADATA_KEY]: stagedDoc([]) }, resolved: false }), false);
+  // 错属公开文档即使内容看似命中也不放行。
+  const wrongAgentPublic = { ...publicDoc({ awaitingCardId: "c-1", callId: "call-1" }), agentId: "other" };
+  assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { [QA_TOPICS_METADATA_KEY]: wrongAgentPublic }, resolved: true, cardId: "c-1" }), false);
 });

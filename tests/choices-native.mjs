@@ -98,6 +98,17 @@ async function seed(page, defs, { archived = false } = {}) {
   await page.waitForFunction(() => document.querySelectorAll('[data-testid^="choice-card-"]').length === 0).catch(() => {});
   await page.evaluate(({ defs, archived }) => {
     const f = window.fixture;
+    // R191 r2：seed 的 R183 摘要/可读性用例是“无 v3 QA 文档的存量 legacy choices 会话”；
+    // 先清掉同 context 之前 seedFocus 留下的 v3 文档键，保持用例前提隔离（不改任何既有断言）。
+    try {
+      const storageKey = 'choices.test.meta.a1';
+      const meta = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+      delete meta['session-workbench-qa'];
+      delete meta['session-workbench-qa-staged'];
+      delete meta['session-workbench-qa-state'];
+      delete meta['session-workbench-qa-outbox'];
+      localStorage.setItem(storageKey, JSON.stringify(meta));
+    } catch { /* ignore */ }
     f.setArchived('a1', false);
     f.clearCards?.();
     f.seedCards('a1', defs);

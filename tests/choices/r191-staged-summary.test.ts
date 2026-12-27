@@ -33,8 +33,8 @@ function awaitingView(over: Partial<ChoiceCardView> = {}): ChoiceCardView {
   };
 }
 
-test("R191 摘要: QA v3 staged awaiting 卡片只输出不可点击等待占位，绝不提前给出去问答处理药丸", () => {
-  const staged = deriveTimelineChoiceSummary(awaitingView(), { qaStaged: true });
+test("R191 摘要: QA v3 缺少公开等待态正向证据的 awaiting 卡片只输出不可点击等待占位，绝不提前给出去问答处理药丸", () => {
+  const staged = deriveTimelineChoiceSummary(awaitingView(), { qaBlocked: true });
   assert.equal(staged.kind, "staged");
   assert.equal(staged.kind === "staged" ? staged.title : "", "请确认今晚发布窗口");
   assert.equal(staged.kind === "staged" ? staged.hint : "", "待本轮回复完成后进入问答");
@@ -47,13 +47,22 @@ test("R191 摘要: QA v3 staged awaiting 卡片只输出不可点击等待占位
   assert.equal(legacyOrCommitted.kind === "pending" ? legacyOrCommitted.subtitle : "", "待确认 · 多选 4 项");
 });
 
-test("R191 摘要: qaStaged 只影响 awaiting，不吞掉终态回执或发送中摘要", () => {
+test("R191 摘要: qaBlocked 统一拦截 awaiting/send_failed/sending 三类可点击 pending，终态回执与 legacy 缺省零回归", () => {
+  const failed = deriveTimelineChoiceSummary(awaitingView({
+    state: "send_failed",
+    submission: {
+      action: "confirm", selectedIds: ["opt-a"], submittedAt: NOW,
+    },
+  }), { qaBlocked: true });
+  assert.equal(failed.kind, "staged");
+  assert.equal(failed.kind === "staged" ? failed.hint : "", "待本轮回复完成后进入问答");
+
   const submitted = deriveTimelineChoiceSummary(awaitingView({
     state: "submitted",
     submission: {
       action: "confirm", selectedIds: ["opt-a"], submittedAt: NOW,
     },
-  }), { qaStaged: true });
+  }), { qaBlocked: true });
   assert.deepEqual(submitted, { kind: "receipt", text: "✓ 已提交：今晚 22:00 灰度" });
 
   const sending = deriveTimelineChoiceSummary(awaitingView({
@@ -61,7 +70,23 @@ test("R191 摘要: qaStaged 只影响 awaiting，不吞掉终态回执或发送�
     submission: {
       action: "confirm", selectedIds: ["opt-a"], submittedAt: NOW,
     },
-  }), { qaStaged: true });
-  assert.equal(sending.kind, "pending");
-  assert.equal(sending.kind === "pending" ? sending.subtitle : "", "发送中…");
+  }), { qaBlocked: true });
+  assert.equal(sending.kind, "staged");
+  assert.equal(sending.kind === "staged" ? sending.hint : "", "待本轮回复完成后进入问答");
+
+  // 缺省（legacy / 已获正向公开等待态证据）保持 R183 原有可点击摘要。
+  const legacySending = deriveTimelineChoiceSummary(awaitingView({
+    state: "sending",
+    submission: {
+      action: "confirm", selectedIds: ["opt-a"], submittedAt: NOW,
+    },
+  }));
+  assert.equal(legacySending.kind, "pending");
+  assert.equal(legacySending.kind === "pending" ? legacySending.subtitle : "", "发送中…");
+  const legacyFailed = deriveTimelineChoiceSummary(awaitingView({
+    state: "send_failed",
+    submission: { action: "confirm", selectedIds: ["opt-a"], submittedAt: NOW },
+  }));
+  assert.equal(legacyFailed.kind, "pending");
+  assert.equal(legacyFailed.kind === "pending" ? legacyFailed.actionLabel : "", "去重试 →");
 });

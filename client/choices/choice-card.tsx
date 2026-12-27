@@ -8,7 +8,7 @@ import { formatDisplayError } from "../../shared/sanitize.ts";
 import { useMultilineInputAutosize } from "../qa/use-multiline-input-autosize.ts";
 import { deriveRenderView, useChoicesSnapshot } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
-import { isTimelineChoiceStagedAwaitingCommit } from "./qa-staged-sync.ts";
+import { isTimelineChoiceQaActionable } from "./qa-staged-sync.ts";
 import { deriveTimelineChoiceSummary, type TimelineChoicePendingSummary } from "./timeline-summary.ts";
 
 /** transformer 产出的插件条目数据（提交态由 useAgent 响应式读取，不烘焙于此）。 */
@@ -1121,17 +1121,19 @@ export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: 
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
-  // R191：公开 QA 尚未原子收录该卡时（qa-staged 草稿仍在），主聊天不给可点击药丸；
-  // 一旦 turn.after 把 cardId 写进公开 session-workbench-qa，与底部胶囊同帧放行。
-  const qaStaged = isTimelineChoiceStagedAwaitingCommit({
+  // R191 r2：只认正向证据——公开 session-workbench-qa 的活跃 awaiting.cardIds 确实包含本卡才可点击；
+  // 尚未提交/撤回/被取代/回合中断未提交/归档重开统一保持不可点击极轻占位，与底部胶囊同一真相。
+  const qaActionable = isTimelineChoiceQaActionable({
     metadata,
     agentId,
     inputKey: data.inputKey,
+    callId: data.callId,
     state: view.state,
     cardId: view.cardId,
     resolved,
+    now,
   });
-  const summary = deriveTimelineChoiceSummary(view, { qaStaged });
+  const summary = deriveTimelineChoiceSummary(view, { qaBlocked: !qaActionable });
   const rootTestID = `choice-card-${data.callId}`;
 
   if (summary.kind === "staged") {

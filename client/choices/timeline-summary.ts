@@ -33,7 +33,7 @@ export interface TimelineChoiceReceiptSummary {
   text: string;
 }
 
-/** R191：QA v3 staged 尚未随 turn.after 原子入栏时的不可点击等待占位（零药丸零动作）。 */
+/** R191：QA v3 未被权威公开等待态正向确认时的不可点击等待占位（零药丸零动作）。 */
 export interface TimelineChoiceStagedSummary {
   kind: "staged";
   title: string;
@@ -67,11 +67,12 @@ function submittedReceipt(view: Pick<ChoiceCardView, "submission" | "items" | "a
 
 export function deriveTimelineChoiceSummary(
   view: Pick<ChoiceCardView, "title" | "mode" | "items" | "actions" | "state" | "submission" | "resolved">,
-  options?: { qaStaged?: boolean },
+  options?: { qaBlocked?: boolean },
 ): TimelineChoiceSummary {
-  // R191：只有 awaiting 且调用方确认该卡仍在 qa-staged 等待本轮完稿时才降级为等待占位；
-  // 缺省/false 时保持 R183 全部既有语义（legacy 与已提交卡片零回归）。
-  if (view.state === "awaiting" && options?.qaStaged === true) {
+  // R191 r2：v3 会话缺少公开等待态正向证据时，所有会渲染可点击入口的 pending 摘要
+  // （awaiting / send_failed / sending）统一降级为不可点击等待占位；终态回执与缺省 legacy 不变。
+  const actionablePending = view.state === "awaiting" || view.state === "send_failed" || view.state === "sending";
+  if (actionablePending && options?.qaBlocked === true) {
     return { kind: "staged", title: view.title, hint: TIMELINE_STAGED_WAIT_HINT };
   }
   switch (view.state) {

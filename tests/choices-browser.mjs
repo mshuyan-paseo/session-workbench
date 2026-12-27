@@ -142,6 +142,18 @@ async function seedTimeline(page, defs, { archived = false } = {}) {
   await page.waitForFunction(() => document.querySelectorAll('[data-testid^="choice-card-"]').length === 0).catch(() => {});
   await page.evaluate(({ defs, archived }) => {
     const f = window.fixture;
+    // R191 r2：下方 seedCards 模拟的是“没有 v3 QA 文档的存量 legacy choices 会话”。
+    // 同一浏览器 context 前面 seedWithFocus 留下过 v3 公开文档，必须先清掉这些键，
+    // 否则会把历史 v3 文档带进 legacy 用例（只修正夹具隔离，不改任何既有断言）。
+    try {
+      const storageKey = 'choices.test.meta.a1';
+      const meta = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+      delete meta['session-workbench-qa'];
+      delete meta['session-workbench-qa-staged'];
+      delete meta['session-workbench-qa-state'];
+      delete meta['session-workbench-qa-outbox'];
+      localStorage.setItem(storageKey, JSON.stringify(meta));
+    } catch { /* ignore */ }
     f.setArchived('a1', false);
     f.clearCards?.();
     const created = f.seedCards('a1', defs);
@@ -724,6 +736,16 @@ async function fullFormSuite() {
   async function seedLegacyCards(defs) {
     await page.evaluate(({ defs }) => {
       const f = window.fixture;
+      // R191 r2：完整表单 legacy 用例同样要求干净的“无 v3 QA 文档”会话；清掉前一页面遗留的 v3 文档键。
+      try {
+        const storageKey = 'choices.test.meta.a1';
+        const meta = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+        delete meta['session-workbench-qa'];
+        delete meta['session-workbench-qa-staged'];
+        delete meta['session-workbench-qa-state'];
+        delete meta['session-workbench-qa-outbox'];
+        localStorage.setItem(storageKey, JSON.stringify(meta));
+      } catch { /* ignore */ }
       f.setArchived('a1', false);
       f.seedCards('a1', defs);
     }, { defs });
