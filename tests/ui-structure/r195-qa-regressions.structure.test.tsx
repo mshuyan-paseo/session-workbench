@@ -387,3 +387,187 @@ test("R195 seq70：默认多选取消到 0 项时，底栏「发送」须带清�
   assertCleanStructure(r.toJSON());
   await unmountStructure(r);
 });
+
+test("R191 F-03 seq57 终态锁区分在途与权威终态：queued/pending 允许被权威 failed 与 sent 覆盖、绝不吞掉失败且支持同屏重试", async () => {
+  const { applyMonotonicQaSnapshot, createMonotonicQaSnapshotState } = await import("../../client/qa/qa-focus-guards");
+  const baseCard = choiceCard("c-59", {
+    mode: "single",
+    items: [{ id: "opt-a", label: "选项 A", defaultChecked: true }, { id: "opt-b", label: "选项 B" }],
+  });
+  const baseTopic = topic(1, {
+    title: "在途失败回翻测试",
+    revision: 2,
+    awaiting: { cardIds: ["c-59"], expiresAt: NOW + 600_000 },
+    cardBindings: [{ cardId: "c-59", callId: "call-59", turnId: "t-1", attachedAt: NOW }],
+  });
+
+  // 1) queued -> failed：不得吞掉权威 failed
+  const st1 = createMonotonicQaSnapshotState("a1");
+  const queuedCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-a"], messageId: "msg-59", submittedAt: NOW + 10, delivery: "queued" as const, sendFailed: false },
+  };
+  const failedCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-a"], messageId: "msg-59", submittedAt: NOW + 10, delivery: "failed" as const, sendFailed: true },
+  };
+  const queuedTopic = topic(1, { ...baseTopic, revision: 3, unreadAssistant: false, awaiting: null, settledAt: NOW + 10 });
+  const failedTopic = topic(1, { ...baseTopic, revision: 4, unreadAssistant: true, awaiting: { cardIds: ["c-59"], expiresAt: NOW + 600_000 }, settledAt: null });
+
+  applyMonotonicQaSnapshot(st1, "a1", qaDoc([queuedTopic], { revision: 3 }), choicesDoc([queuedCard], NOW + 10), NOW + 20);
+  // 更旧快照（docRevision=2 退回 awaiting）仍须被拦住不复活
+  const staleDuringQueue = applyMonotonicQaSnapshot(st1, "a1", qaDoc([baseTopic], { revision: 2 }), choicesDoc([baseCard], NOW), NOW + 25);
+  expect(staleDuringQueue.choicesDoc?.cards["c-59"]?.submission?.delivery).toBe("queued");
+
+  // 权威失败到达（docRevision=4）：必须真实放行 failed 与 awaiting，绝不能被 queued 吞掉
+  const afterFail = applyMonotonicQaSnapshot(st1, "a1", qaDoc([failedTopic], { revision: 4 }), choicesDoc([failedCard], NOW + 30), NOW + 35);
+  expect(afterFail.choicesDoc?.cards["c-59"]?.submission?.delivery, "queued -> failed 必须放行权威失败").toBe("failed");
+  expect(afterFail.choicesDoc?.cards["c-59"]?.submission?.sendFailed).toBe(true);
+  expect(afterFail.qaDoc?.topics["qa-1"]?.awaiting?.cardIds).toEqual(["c-59"]);
+
+  // 2) pending -> failed：同样不得吞掉权威 failed
+  const st2 = createMonotonicQaSnapshotState("a1");
+  const pendingCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-a"], messageId: "msg-59p", submittedAt: NOW + 10, delivery: "pending" as const, sendFailed: false },
+  };
+  applyMonotonicQaSnapshot(st2, "a1", qaDoc([queuedTopic], { revision: 3 }), choicesDoc([pendingCard], NOW + 10), NOW + 20);
+  const afterPendingFail = applyMonotonicQaSnapshot(st2, "a1", qaDoc([failedTopic], { revision: 4 }), choicesDoc([failedCard], NOW + 30), NOW + 35);
+  expect(afterPendingFail.choicesDoc?.cards["c-59"]?.submission?.delivery, "pending -> failed 必须放行权威失败").toBe("failed");
+  expect(afterPendingFail.choicesDoc?.cards["c-59"]?.submission?.sendFailed).toBe(true);
+
+  // 3) queued -> sent，之后收到更旧 failed/awaiting 快照不得再退回
+  const st3 = createMonotonicQaSnapshotState("a1");
+  const sentCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-a"], messageId: "msg-59s", submittedAt: NOW + 10, delivery: "sent" as const, sendFailed: false },
+  };
+  const sentTopic = topic(1, { ...baseTopic, revision: 4, unreadAssistant: false, awaiting: null, settledAt: NOW + 30 });
+  applyMonotonicQaSnapshot(st3, "a1", qaDoc([queuedTopic], { revision: 3 }), choicesDoc([queuedCard], NOW + 10), NOW + 20);
+  const afterSent = applyMonotonicQaSnapshot(st3, "a1", qaDoc([sentTopic], { revision: 4 }), choicesDoc([sentCard], NOW + 30), NOW + 35);
+  expect(afterSent.choicesDoc?.cards["c-59"]?.submission?.delivery, "queued -> sent 正常收敛终态").toBe("sent");
+  const replayStaleAfterSent = applyMonotonicQaSnapshot(st3, "a1", qaDoc([baseTopic], { revision: 4 }), choicesDoc([baseCard], NOW + 35), NOW + 40);
+  expect(replayStaleAfterSent.choicesDoc?.cards["c-59"]?.submission?.delivery, "权威 sent 锁定后同 revision 退回 awaiting 必须被挡住").toBe("sent");
+
+  // 4) 真实 QaCuratedFocusScreen 端到端：先展示 awaiting → 入站 queued → 入站权威 failed → 界面清晰显示失败且同屏可点发送重试
+  const retryCalls: any[] = [];
+  setAgent({ [QA_TOPICS_METADATA_KEY]: qaDoc([baseTopic], { revision: 2 }), [CHOICES_METADATA_KEY]: choicesDoc([baseCard], NOW) });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") {
+      return { ok: true, topicMeta: baseTopic, nextCursor: null, source: "archive", contextComplete: true, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "请确认" }] }] };
+    }
+    if (input.action === "submit_batch") {
+      retryCalls.push(structuredClone(input));
+      return { ok: true, action: "submit_batch", delivery: "queued", messageId: "msg-retry-1", remainingActionable: 0, topicRevision: 5 };
+    }
+    return { ok: true };
+  };
+  const r = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+
+  // 入站 queued
+  setAgent({ [QA_TOPICS_METADATA_KEY]: qaDoc([queuedTopic], { revision: 3 }), [CHOICES_METADATA_KEY]: choicesDoc([queuedCard], NOW + 10) });
+  await act(async () => {
+    r.update(h(QaCuratedFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+    } as any));
+    await flush();
+  });
+
+  // 入站权威 failed：不得继续伪装「已提交」，必须显示失败提示并允许同屏点击发送重试
+  setAgent({ [QA_TOPICS_METADATA_KEY]: qaDoc([failedTopic], { revision: 4 }), [CHOICES_METADATA_KEY]: choicesDoc([failedCard], NOW + 30) });
+  await act(async () => {
+    r.update(h(QaCuratedFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+    } as any));
+    await flush();
+  });
+
+  expect(allText(r), "权威 failed 回翻必须展示可重试失败提示，绝不能被 queued 终态锁吞掉").toContain("发送失败，可重新发送");
+  const sendBtn = byTestID(r.root, "qa-followup-send").find((n: any) => typeof n.props.onPress === "function")!;
+  expect(sendBtn.props.disabled, "失败回翻后底栏发送必须恢复可点以同屏重试").not.toBe(true);
+  await act(async () => { await sendBtn.props.onPress(); await flush(16); });
+  expect(retryCalls).toHaveLength(1);
+  expect(retryCalls[0].cards).toEqual([{ cardId: "c-59", actionId: "confirm", selectedIds: ["opt-a"] }]);
+  await unmountStructure(r);
+});
+
+test("R191 F-04 客户端冷重启恢复：重开专注页从服务端持久化账本识别未决 pending 带图提交，提供查询状态与放弃待确认出口", async () => {
+  const t1 = topic(1, { title: "冷重启待确认恢复", unreadAssistant: true, revision: 2 });
+  const pendingSubmissionId = "qis_cold_restart_pending_01";
+  const pendingLedger = {
+    version: 1,
+    agentId: "a1",
+    updatedAt: NOW + 20,
+    submissions: [{
+      submissionId: pendingSubmissionId,
+      messageId: "session-workbench:qa:follow:qa-1:batch-cold-s-1234",
+      contentHash: "a".repeat(64),
+      kind: "image",
+      status: "pending",
+      createdAt: NOW + 10,
+      updatedAt: NOW + 20,
+      submittedAt: NOW + 10,
+    }],
+  };
+  setAgent({
+    [QA_TOPICS_METADATA_KEY]: qaDoc([t1], { revision: 2 }),
+    "session-workbench-qa-image-submissions": pendingLedger,
+  });
+  const reconcileCalls: any[] = [];
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") {
+      return { ok: true, topicMeta: t1, nextCursor: null, source: "archive", contextComplete: true, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "请看图" }] }] };
+    }
+    if (input.action === "reconcile_pending_image") {
+      reconcileCalls.push(structuredClone(input));
+      if (input.mode === "abandon") {
+        setAgent({
+          [QA_TOPICS_METADATA_KEY]: qaDoc([t1], { revision: 2 }),
+          "session-workbench-qa-image-submissions": {
+            ...pendingLedger,
+            updatedAt: NOW + 40,
+            submissions: [{ ...pendingLedger.submissions[0], status: "failed", failureReason: "user_abandoned", updatedAt: NOW + 40 }],
+          },
+        });
+        return { ok: true, action: "reconcile_pending_image", delivery: "failed", submissionId: pendingSubmissionId, topicRevision: 2, remainingActionable: 1 };
+      }
+      return { ok: true, action: "reconcile_pending_image", delivery: "unknown", submissionId: pendingSubmissionId, topicRevision: 2, remainingActionable: 1 };
+    }
+    return { ok: true };
+  };
+
+  const r = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+
+  expect(byTestID(r.root, "qa-pending-notice").length, "冷重启重开后必须从服务端持久账本恢复待确认提示").toBeGreaterThan(0);
+  const checkBtn = byTestID(r.root, "qa-pending-check").find((n: any) => typeof n.props.onPress === "function");
+  const abandonBtn = byTestID(r.root, "qa-pending-abandon").find((n: any) => typeof n.props.onPress === "function");
+  expect(checkBtn, "必须提供查询状态按钮").toBeTruthy();
+  expect(abandonBtn, "必须提供受控放弃待确认按钮").toBeTruthy();
+
+  await act(async () => { await checkBtn!.props.onPress(); await flush(12); });
+  expect(reconcileCalls).toHaveLength(1);
+  expect(reconcileCalls[0]).toMatchObject({ agentId: "a1", action: "reconcile_pending_image", submissionId: pendingSubmissionId, mode: "check" });
+
+  await act(async () => { await abandonBtn!.props.onPress(); await flush(12); });
+  expect(reconcileCalls).toHaveLength(2);
+  expect(reconcileCalls[1]).toMatchObject({ agentId: "a1", action: "reconcile_pending_image", submissionId: pendingSubmissionId, mode: "abandon" });
+  await act(async () => {
+    r.update(h(QaCuratedFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+    } as any));
+    await flush();
+  });
+  expect(byTestID(r.root, "qa-pending-abandon")).toHaveLength(0);
+  await unmountStructure(r);
+});

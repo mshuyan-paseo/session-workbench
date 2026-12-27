@@ -226,3 +226,77 @@ test("R191 向下兼容：无 qa-staged 草稿的 legacy choices awaiting 卡片
   expect(pressableByLabel(r, "去问答处理 →")).toBeTruthy();
   await unmountStructure(r);
 });
+
+test("R191 F-01 v3+legacy 混合态：公开 QA 有纯问答未读 + 存量 legacy awaiting 卡时，胶囊计 2 且时间线 ChoiceCard 照常可点", async () => {
+  const { Component, cleanup, openScreen } = captureTimeline();
+  const legacySingleInput = {
+    title: "旧版待确认单选卡",
+    hint: "旧数据兼容",
+    mode: "single" as const,
+    allowNote: false,
+    groups: [],
+    items: [
+      { id: "fast", label: "快速发布", defaultChecked: true },
+      { id: "safe", label: "稳妥发布" },
+    ],
+    actions: [{ id: "confirm", label: "确认", kind: "primary" as const, submitsSelections: true }],
+  };
+  const legacyCardId = "c-9";
+  const legacyCallId = "call-legacy-c9";
+  const legacyInputKey = choiceInputKey(legacySingleInput as any);
+  const legacyCard = {
+    cardId: legacyCardId,
+    inputKey: legacyInputKey,
+    ...legacySingleInput,
+    createdAt: NOW - 5000,
+    expiresAt: NOW + 600_000,
+    submission: null,
+    resolved: null,
+  };
+  const T = NOW + 10;
+  const v3UnreadDoc: any = {
+    version: 1, agentId: "a1", revision: 2, nextSeq: 1, archivedAt: null, updatedAt: T,
+    review: { alertRevision: 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
+    topics: {
+      "qa-1": {
+        topicId: "qa-1", seq: 1, title: "v3 纯问答未读", createdAt: NOW - 1000, updatedAt: T,
+        settledAt: null, revision: 1, unreadAssistant: true, awaiting: null,
+        turnCount: 1, turnIds: ["turn-1"], lastAssistantTurnId: "turn-1", cardBindings: [],
+      },
+    },
+  };
+  v3UnreadDoc.review = deriveReview(v3UnreadDoc, T, 1);
+
+  setAgent({
+    [QA_TOPICS_METADATA_KEY]: v3UnreadDoc,
+    [CHOICES_METADATA_KEY]: choicesDoc({ [legacyCardId]: legacyCard }),
+  });
+
+  const MixedPair = () => h(
+    Fragment,
+    null,
+    h(QaInboxPill, { agentId: "a1", workspaceId: "w1", theme, layout: wide, host, openScreen, openPopover: vi.fn() } as any),
+    h(Component, {
+      agentId: "a1",
+      item: { id: "tl-legacy-9", data: { callId: legacyCallId, inputKey: legacyInputKey, input: legacySingleInput } },
+      timestamp: new Date(NOW),
+      host, theme, layout: wide,
+    } as any),
+  );
+
+  const r = await renderStructure(h(MixedPair));
+  cleanup();
+
+  const pill = r.root.findAll((n: any) => n.type === "ComposerPill")[0];
+  expect(pill, "混合会话胶囊必须显示 2（qa-1 未读 + legacy c-9 待确认）").toBeTruthy();
+  expect(pill.props.label).toBe("问答 · 2");
+  const joined = texts(r).join("\n");
+  expect(joined, "未接管的 legacy awaiting 卡绝不可被永久降级为待本轮回复完成占位").not.toContain("待本轮回复完成后进入问答");
+  expect(joined).toContain("旧版待确认单选卡");
+  expect(joined).toContain("去问答处理 →");
+  const action = pressableByLabel(r, "去问答处理 →");
+  expect(action, "时间线 legacy 卡片必须可点击").toBeTruthy();
+  await press(action);
+  expect(openScreen).toHaveBeenCalledWith({ screenId: "session-workbench-qa-focus", params: { agentId: "a1" } });
+  await unmountStructure(r);
+});

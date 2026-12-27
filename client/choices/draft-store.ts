@@ -18,6 +18,12 @@ export interface ChoiceDraft {
   selectedSecondaryActionId: string | null;
   /** 草稿所属卡片内容签名（同 cardId 被重建/换模式时自动作废旧草稿）。 */
   signature: string;
+  /**
+   * R191 F-02：用户是否显式交互过此卡（点选/取消选项、输入备注/回答、点快捷推荐、切换业务次动作）。
+   * 仅由 defaultChecked 预选但未触碰的默认草稿为 false：只发底栏追问/批注/图片时不得顺手带走该卡；
+   * 底栏无追问内容直接点发送时仍保留一键确认默认卡。
+   */
+  touched?: boolean;
 }
 
 const drafts = new Map<string, ChoiceDraft>();
@@ -39,7 +45,7 @@ export function defaultChoiceDraft(mode: string | undefined, items: ReadonlyArra
   } else if (!mode || mode === "multi") {
     selectedIds = items.filter(item => item.defaultChecked === true).map(item => item.id);
   }
-  return { selectedIds, text: "", note: "", selectedSecondaryActionId: null, signature };
+  return { selectedIds, text: "", note: "", selectedSecondaryActionId: null, signature, touched: false };
 }
 
 export function subscribeChoiceDrafts(listener: () => void): () => void {
@@ -55,13 +61,20 @@ function sameDraft(a: ChoiceDraft, b: ChoiceDraft): boolean {
   if (a === b) return true;
   if (a.selectedIds.length !== b.selectedIds.length) return false;
   for (let i = 0; i < a.selectedIds.length; i += 1) if (a.selectedIds[i] !== b.selectedIds[i]) return false;
-  return a.text === b.text && a.note === b.note && (a.selectedSecondaryActionId ?? null) === (b.selectedSecondaryActionId ?? null) && a.signature === b.signature;
+  return a.text === b.text && a.note === b.note && (a.selectedSecondaryActionId ?? null) === (b.selectedSecondaryActionId ?? null) && a.signature === b.signature && Boolean(a.touched) === Boolean(b.touched);
 }
 
 export function setChoiceDraft(key: string, draft: ChoiceDraft): void {
   const previous = drafts.get(key);
   if (previous && sameDraft(previous, draft)) return;
-  drafts.set(key, { selectedIds: [...draft.selectedIds], text: draft.text, note: draft.note, selectedSecondaryActionId: draft.selectedSecondaryActionId ?? null, signature: draft.signature });
+  drafts.set(key, {
+    selectedIds: [...draft.selectedIds],
+    text: draft.text,
+    note: draft.note,
+    selectedSecondaryActionId: draft.selectedSecondaryActionId ?? null,
+    signature: draft.signature,
+    touched: Boolean(draft.touched),
+  });
   emit();
 }
 

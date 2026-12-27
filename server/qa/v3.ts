@@ -36,6 +36,7 @@ import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 import { createQaOutboxWorker } from "./outbox.ts";
 import { QA_IMAGE_DEFAULT_TEXT, QA_IMAGE_SEND_TIMEOUT_MS, type QaHostImage } from "../../shared/qa-images.ts";
 import {
+  QA_IMAGE_PENDING_RECONCILE_TTL_MS,
   QA_IMAGE_SUBMISSIONS_METADATA_KEY,
   findQaImageSubmission,
   putQaImageSubmission,
@@ -87,6 +88,8 @@ export interface QaV3Options {
   queueSendTimeoutMs?: number;
   /** R185 r2: 纯图/图文统一等待预算（仅测试注入更短虚拟时长；生产固定 QA_IMAGE_SEND_TIMEOUT_MS=30s）。 */
   imageSendTimeoutMs?: number;
+  /** R191 F-04: 非 in-flight pending 带图提交经对账确认未送达后的自动超时结算时限（默认 5 分钟）。 */
+  imagePendingTtlMs?: number;
   queuePersistRetryMs?: number;
   /** R184 tests may inject a temporary home directory for trusted image-root resolution; production defaults to os.homedir(). */
   trustedImageHome?: string;
@@ -1631,8 +1634,12 @@ export function createQaV3Handlers(options: QaV3Options) {
           } catch { /* corrupt metadata is left untouched; explicit control reads remain fail-closed */ }
           const meta = agent.metadata ?? {};
           const hasStaged = Object.hasOwn(meta, QA_STAGED_METADATA_KEY) && meta[QA_STAGED_METADATA_KEY] !== null && meta[QA_STAGED_METADATA_KEY] !== undefined;
+          const hasPendingImages = hasPendingImageSubmissionMetadata(meta, agent.id);
           let hasJournal = false;
           try { hasJournal = (await archive.loadJournal(agent.id)) !== null; } catch { /* ignore */ }
+          if (hasPendingImages) {
+            await reconcilePendingImageSubmissions(agent.id).catch(error => warn("带图待确认提交恢复对账失败（非致命）", error));
+          }
           if (!hasStaged && !hasJournal) continue;
           if (hasStaged) await recoverAgent(agent.id).catch(error => warn("问答恢复扫描失败（非致命）", error));
           if (disposed) break;
@@ -2917,8 +2924,183 @@ export function createQaV3Handlers(options: QaV3Options) {
     waiters: Set<() => void>;
   };
   const pureImageLive = new Map<string, PureImageRuntime>();
+  const cardImageInflight = new Set<string>();
   const imageSendTimeoutMs = typeof options.imageSendTimeoutMs === "number" && Number.isFinite(options.imageSendTimeoutMs) && options.imageSendTimeoutMs > 0
     ? Math.max(1, Math.floor(options.imageSendTimeoutMs)) : QA_IMAGE_SEND_TIMEOUT_MS;
+  const imagePendingTtlMs = typeof options.imagePendingTtlMs === "number" && Number.isFinite(options.imagePendingTtlMs) && options.imagePendingTtlMs > 0
+    ? Math.max(imageSendTimeoutMs, Math.floor(options.imagePendingTtlMs)) : Math.max(imageSendTimeoutMs, QA_IMAGE_PENDING_RECONCILE_TTL_MS);
+
+  const isImageSubmissionLiveInflight = (agentId: string, submissionId: string): boolean => {
+    const key = `${agentId}\u0000${submissionId}`;
+    return pureImageLive.get(key)?.inflight === true || cardImageInflight.has(key);
+  };
+  const releasePureRuntimeMemory = (runtime: PureImageRuntime): void => {
+    runtime.images = [];
+    runtime.text = "";
+  };
+  const hasPendingImageSubmissionMetadata = (metadata: Record<string, unknown>, agentId: string): boolean => {
+    try {
+      const ledger = readQaImageSubmissions(metadata, agentId);
+      return ledger.submissions.some(record => record.status === "pending");
+    } catch {
+      return false;
+    }
+  };
+  const settlePendingImageRecord = async (
+    agentId: string,
+    record: QaImageSubmissionRecord,
+    outcome: { status: "sent" } | { status: "failed"; failureReason: "reconcile_timeout" | "user_abandoned" },
+  ): Promise<{ settled: boolean; doc: QaDoc | null }> => {
+    let settledDoc: QaDoc | null = null;
+    let settled = false;
+    await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) return;
+      const docs = readDocs(fresh.metadata, agentId);
+      let ledger: QaImageSubmissionsDoc;
+      try { ledger = readQaImageSubmissions(fresh.metadata, agentId); } catch { return; }
+      const existing = findQaImageSubmission(ledger, record.submissionId);
+      if (!existing || existing.messageId !== record.messageId || existing.status !== "pending") {
+        settledDoc = docs.qa;
+        return;
+      }
+      const at = now();
+      const nextRecord: QaImageSubmissionRecord = outcome.status === "sent"
+        ? { ...existing, status: "sent", updatedAt: at }
+        : { ...existing, status: "failed", updatedAt: at, failureReason: outcome.failureReason };
+      if (outcome.status === "sent") delete nextRecord.failureReason;
+      const patch: Record<string, unknown> = {
+        [QA_IMAGE_SUBMISSIONS_METADATA_KEY]: putQaImageSubmission(ledger, nextRecord, at),
+      };
+      if (existing.kind === "cards" && existing.cardIds && existing.cardIds.length > 0 && docs.choices && docs.choices.archivedAt === null) {
+        const nextCards = { ...docs.choices.cards };
+        let choicesChanged = false;
+        const settledCardIds = new Set<string>();
+        for (const cardId of existing.cardIds) {
+          const card = nextCards[cardId];
+          if (!card || !card.submission || card.submission.messageId !== existing.messageId) continue;
+          if (card.submission.delivery !== "pending") continue;
+          if (outcome.status === "sent") {
+            nextCards[cardId] = {
+              ...card,
+              submission: { ...card.submission, delivery: "sent", sendFailed: false },
+            };
+            settledCardIds.add(cardId);
+            choicesChanged = true;
+          } else {
+            nextCards[cardId] = {
+              ...card,
+              submission: { ...card.submission, delivery: "failed", sendFailed: true },
+            };
+            choicesChanged = true;
+          }
+        }
+        if (choicesChanged) {
+          const nextChoices: ChoicesDoc = choicesDocSchema.parse({
+            ...docs.choices,
+            updatedAt: Math.max(at, docs.choices.updatedAt + 1),
+            cards: nextCards,
+          });
+          patch[CHOICES_METADATA_KEY] = nextChoices;
+          if (outcome.status === "sent" && docs.qa && docs.qa.archivedAt === null && settledCardIds.size > 0) {
+            const applied = applyBatchQaState(docs.qa, settledCardIds, nextChoices, undefined, at);
+            Object.assign(patch, qaPersistencePatch(agentId, applied.doc, docs.outbox, docs.legacyOutboxKey));
+            settledDoc = applied.doc;
+          }
+        }
+      }
+      if (!settledDoc) settledDoc = docs.qa;
+      await t.write(patch);
+      settled = true;
+    });
+    if (settled) {
+      const key = `${agentId}\u0000${record.submissionId}`;
+      const live = pureImageLive.get(key);
+      if (live && !live.inflight) {
+        releasePureRuntimeMemory(live);
+        clearPureRuntimeTimer(live);
+        pureImageLive.delete(key);
+      }
+    }
+    return { settled, doc: settledDoc };
+  };
+
+  /**
+   * R191 F-04：对非 in-flight 的持久化 pending 带图提交执行宿主时间线/队列对账：
+   *  - 宿主确认 delivered/queued → 事务收敛为 sent（零重复发送），同时收敛关联卡片/QA；
+   *  - 宿主确认 absent 且超过有界时限（或用户显式 abandon）→ 事务结算为 failed（reconcile_timeout / user_abandoned），
+   *    同步回翻关联 pending 卡，彻底解除冷重启后的永久 SEND_UNKNOWN 死锁；
+   *  - 仍在真实 in-flight 中的记录受单飞保护，绝不提前放弃或并发双发。
+   */
+  const reconcilePendingImageSubmissions = async (
+    agentId: string,
+    opts?: { targetSubmissionId?: string; abandon?: boolean },
+  ): Promise<{ changed: boolean; targetStatus?: "sent" | "failed" | "pending" | "missing" | "busy"; targetRecord?: QaImageSubmissionRecord; doc: QaDoc | null }> => {
+    const paseo = paseoRef;
+    const snap = await refreshAgent(agentId);
+    if (!snap) return { changed: false, doc: null };
+    let ledger: QaImageSubmissionsDoc;
+    try { ledger = readQaImageSubmissions(snap.metadata, agentId); } catch { return { changed: false, doc: null }; }
+    const candidates = opts?.targetSubmissionId !== undefined
+      ? ledger.submissions.filter(item => item.submissionId === opts.targetSubmissionId)
+      : ledger.submissions.filter(item => item.status === "pending");
+    if (opts?.targetSubmissionId !== undefined && candidates.length === 0) {
+      return { changed: false, targetStatus: "missing", doc: await readFreshQaDoc(agentId) };
+    }
+    let changed = false;
+    let targetStatus: "sent" | "failed" | "pending" | "busy" | undefined;
+    let targetRecord: QaImageSubmissionRecord | undefined;
+    let latestDoc: QaDoc | null = null;
+    for (const record of candidates) {
+      if (disposed) break;
+      if (record.status !== "pending") {
+        if (opts?.targetSubmissionId === record.submissionId) {
+          targetStatus = record.status;
+          targetRecord = record;
+        }
+        continue;
+      }
+      if (isImageSubmissionLiveInflight(agentId, record.submissionId)) {
+        if (opts?.targetSubmissionId === record.submissionId) {
+          targetStatus = opts.abandon ? "busy" : "pending";
+          targetRecord = record;
+        }
+        continue;
+      }
+      let probe: Awaited<ReturnType<typeof probeChoiceTimelineDelivery>> = { status: "unknown", error: undefined };
+      if (paseo) {
+        try { probe = await probeChoiceTimelineDelivery(paseo, agentId, record.messageId); } catch (error) { probe = { status: "unknown", error }; }
+      }
+      if (probe.status === "delivered" || probe.status === "queued") {
+        const res = await settlePendingImageRecord(agentId, record, { status: "sent" });
+        if (res.settled) changed = true;
+        if (res.doc) latestDoc = res.doc;
+        if (opts?.targetSubmissionId === record.submissionId) {
+          targetStatus = "sent";
+          targetRecord = { ...record, status: "sent" };
+        }
+        continue;
+      }
+      const expired = now() - record.updatedAt >= imagePendingTtlMs;
+      const shouldFail = opts?.abandon === true || (probe.status === "absent" && expired);
+      if (shouldFail) {
+        const reason = opts?.abandon === true ? "user_abandoned" : "reconcile_timeout";
+        const res = await settlePendingImageRecord(agentId, record, { status: "failed", failureReason: reason });
+        if (res.settled) changed = true;
+        if (res.doc) latestDoc = res.doc;
+        if (opts?.targetSubmissionId === record.submissionId) {
+          targetStatus = "failed";
+          targetRecord = { ...record, status: "failed", failureReason: reason };
+        }
+        continue;
+      }
+      if (opts?.targetSubmissionId === record.submissionId) {
+        targetStatus = "pending";
+        targetRecord = record;
+      }
+    }
+    return { changed, ...(targetStatus !== undefined ? { targetStatus } : {}), ...(targetRecord !== undefined ? { targetRecord } : {}), doc: latestDoc ?? await readFreshQaDoc(agentId) };
+  };
 
   const clearPureRuntimeTimer = (runtime: PureImageRuntime): void => {
     if (runtime.timer === undefined) return;
@@ -2970,10 +3152,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     | { ok: true; kind: "reserved"; record: QaImageSubmissionRecord; existingSent: boolean }
     | { ok: true; kind: "already_submitted"; delivery: "sent" | "queued"; messageId: string; submissionId?: string }
     | { ok: false; code: "IDEMPOTENCY_CONFLICT" | "SEND_UNKNOWN" | "NOT_FOUND" | "ARCHIVED" | "STALE_REVISION" | "INTERNAL"; error: string };
-  const reserveImageSubmission = async (
+  const reserveImageSubmissionOnce = async (
     agentId: string,
     options: { explicitSubmissionId?: string; kind: "image" | "cards"; contentHash: string; cardIds?: readonly string[]; baseMessageId: string },
-  ): Promise<ReserveImageResult> => {
+  ): Promise<ReserveImageResult | { ok: false; code: "NEEDS_RECONCILE" }> => {
     try {
       return await tx.run(agentId, async t => {
         const fresh = await refreshAgent(agentId);
@@ -3041,6 +3223,9 @@ export function createQaV3Handlers(options: QaV3Options) {
         }
         const pendingOther = ledger.submissions.find(record => record.status === "pending" && record.submissionId !== existing?.submissionId);
         if (pendingOther && existing?.status !== "pending") {
+          if (!isImageSubmissionLiveInflight(agentId, pendingOther.submissionId)) {
+            return { ok: false, code: "NEEDS_RECONCILE" };
+          }
           return { ok: false, code: "SEND_UNKNOWN", error: "上一条带图消息结果待确认；请先按原内容重试或查询确认，不会以新标识重复发送" };
         }
         const submissionId = existing?.submissionId ?? explicit ?? `qis_auto_${randomUUID()}`;
@@ -3067,6 +3252,25 @@ export function createQaV3Handlers(options: QaV3Options) {
     } catch (error) {
       return { ok: false, code: "INTERNAL", error: sanitizeText(error instanceof Error ? error.message : error) };
     }
+  };
+
+  const reserveImageSubmission = async (
+    agentId: string,
+    options: { explicitSubmissionId?: string; kind: "image" | "cards"; contentHash: string; cardIds?: readonly string[]; baseMessageId: string },
+  ): Promise<ReserveImageResult> => {
+    const first = await reserveImageSubmissionOnce(agentId, options);
+    if (first.ok || first.code !== "NEEDS_RECONCILE") return first;
+    // F-04：在事务锁外对非 in-flight 的历史 pending 执行宿主对账（已送达→sent；未送达且超有界时限→failed），
+    // 解除冷重启/断线遗留的永久 SEND_UNKNOWN 阻塞；若仍在有界时限内且宿主未确认则继续按 SEND_UNKNOWN 保护。
+    const reconciled = await reconcilePendingImageSubmissions(agentId);
+    if (!reconciled.changed) {
+      return { ok: false, code: "SEND_UNKNOWN", error: "上一条带图消息结果待确认；请先按原内容重试或查询确认，不会以新标识重复发送" };
+    }
+    const second = await reserveImageSubmissionOnce(agentId, options);
+    if (!second.ok && second.code === "NEEDS_RECONCILE") {
+      return { ok: false, code: "SEND_UNKNOWN", error: "上一条带图消息结果待确认；请先按原内容重试或查询确认，不会以新标识重复发送" };
+    }
+    return second;
   };
 
   const markImageSubmissionFailed = async (agentId: string, submissionId: string, messageId: string): Promise<void> => {
@@ -3124,6 +3328,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   const commitPureImageSuccess = async (runtime: PureImageRuntime): Promise<void> => {
     runtime.inflight = false;
     clearPureRuntimeTimer(runtime);
+    releasePureRuntimeMemory(runtime);
     try {
       const at = now();
       const doc = await commitImageQaConsumption(runtime.agentId, runtime.cursor, at, { submissionId: runtime.submissionId, messageId: runtime.messageId });
@@ -3158,6 +3363,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   const handlePureImageReject = async (runtime: PureImageRuntime, error: unknown): Promise<void> => {
     runtime.inflight = false;
     clearPureRuntimeTimer(runtime);
+    releasePureRuntimeMemory(runtime);
     const uncertain = isUncertainHostSendError(error) || isTransientNetworkSendError(error);
     if (uncertain) {
       // Disconnect / outcome_unknown is still “结果待确认”; keep the ledger pending so retry reuses the same
@@ -3180,11 +3386,16 @@ export function createQaV3Handlers(options: QaV3Options) {
     runtime.status = "sending";
     delete runtime.commitPending;
     delete runtime.final;
+    // S-02：把图片 base64 与正文移交给本次单次宿主传输，不在 runtime 对象上长期常驻（进入 unknown 后彻底释放）。
+    const outgoingText = runtime.text;
+    const outgoingImages = runtime.images;
+    releasePureRuntimeMemory(runtime);
     const paseo = paseoRef;
     runtime.timer = setTimer(() => {
       if (!runtime.inflight || disposed) return;
       runtime.timer = undefined;
       runtime.status = "unknown";
+      releasePureRuntimeMemory(runtime);
       void unknownImageReceipt(runtime.agentId, runtime.messageId, runtime.submissionId).then(receipt => {
         if (runtime.status === "unknown" && runtime.final === undefined) {
           runtime.final = receipt;
@@ -3199,8 +3410,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     let sendPromise: Promise<void>;
     try {
       sendPromise = outboxWorker.runExclusive(runtime.agentId, async () => {
-        await paseo.agents.ref(runtime.agentId).send(runtime.text, {
-          messageId: runtime.messageId, activeTurnBehavior: "queue", images: runtime.images,
+        await paseo.agents.ref(runtime.agentId).send(outgoingText, {
+          messageId: runtime.messageId, activeTurnBehavior: "queue", images: outgoingImages,
         });
       });
     } catch (error) {
@@ -3361,11 +3572,15 @@ export function createQaV3Handlers(options: QaV3Options) {
         },
       };
       let outcome: ChoiceBatchOutcome;
+      const inflightKey = `${agentId}\u0000${record.submissionId}`;
+      cardImageInflight.add(inflightKey);
       try {
         outcome = await outboxWorker.runExclusive(agentId, () => directFn(agentId, normalizedCards, rawInputText, hooks));
       } catch (error) {
         await markImageSubmissionFailed(agentId, record.submissionId, record.messageId);
         return { ok: false, code: "SEND_FAILED", error: sanitizeText(error instanceof Error ? error.message : error) };
+      } finally {
+        cardImageInflight.delete(inflightKey);
       }
       if (outcome?.ok === true && outcome.delivery === "sent") {
         let doc: QaDoc | null = capturedDoc;
@@ -3811,6 +4026,43 @@ export function createQaV3Handlers(options: QaV3Options) {
     });
   };
 
+  const reconcilePendingImageAction = async (
+    agentId: string,
+    input: Extract<QaControlInput, { action: "reconcile_pending_image" }>,
+  ): Promise<QaControlOutput> => {
+    const snap = await refreshAgent(agentId);
+    if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
+    const docs = readDocs(snap.metadata, agentId);
+    if (!docs.qa) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+    if (docs.qa.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话问答已归档" };
+    const res = await reconcilePendingImageSubmissions(agentId, {
+      targetSubmissionId: input.submissionId,
+      abandon: input.mode === "abandon",
+    });
+    if (res.targetStatus === "missing") {
+      return { ok: false, code: "NOT_FOUND", error: "未找到对应的待确认带图提交记录" };
+    }
+    if (res.targetStatus === "busy") {
+      return { ok: false, code: "BUSY", error: "该条带图提交仍在发送中，请等待结果或超时后再操作" };
+    }
+    const doc = res.doc ?? docs.qa;
+    const at = now();
+    const effective = effectiveReviewOfDoc(doc, at);
+    const nextTopicId = pickNextActionable(doc, at);
+    const topicRevision = Math.max(1, ...Object.values(doc.topics).map(topic => topic.revision));
+    const delivery = res.targetStatus === "sent" ? "sent" : res.targetStatus === "failed" ? "failed" : "unknown";
+    return {
+      ok: true,
+      action: "reconcile_pending_image",
+      delivery,
+      submissionId: input.submissionId,
+      ...(res.targetRecord?.messageId ? { messageId: res.targetRecord.messageId } : {}),
+      topicRevision,
+      remainingActionable: effective.actionableCount,
+      ...(nextTopicId !== null ? { nextTopicId } : {}),
+    };
+  };
+
   const control = async (rawInput: QaControlInput, context: PluginHandlerContext): Promise<QaControlOutput> => {
     if (disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件已停止" };
     const parsed = qaControlInputSchema.safeParse(rawInput);
@@ -3830,6 +4082,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (input.action === "mark_read") return await markRead(input.agentId, input.topicId, input.expectedRevision);
       if (input.action === "submit_choice") return await submitChoice(input.agentId, input);
       if (input.action === "submit_batch") return await submitBatch(input.agentId, input);
+      if (input.action === "reconcile_pending_image") return await reconcilePendingImageAction(input.agentId, input);
       return await followUp(input.agentId, input);
     } catch (error) {
       if (error instanceof QaCodeError) {
@@ -3920,12 +4173,25 @@ export function createQaV3Handlers(options: QaV3Options) {
     await Promise.allSettled(inflight);
     jobs.clear();
     turnBeforeMemory.clear();
-    for (const runtime of pureImageLive.values()) clearPureRuntimeTimer(runtime);
+    for (const runtime of pureImageLive.values()) {
+      clearPureRuntimeTimer(runtime);
+      releasePureRuntimeMemory(runtime);
+    }
     pureImageLive.clear();
+    cardImageInflight.clear();
     if (ephemeralArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
   };
 
-  return { bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries } };
+  const pureImageLiveBufferedBytes = (): number => {
+    let total = 0;
+    for (const runtime of pureImageLive.values()) {
+      total += runtime.text.length;
+      for (const image of runtime.images) total += image.data.length + image.mimeType.length;
+    }
+    return total;
+  };
+
+  return { bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries, pureImageLiveBufferedBytes, reconcilePendingImageSubmissions } };
 }
 
 export function createQaV3Server(server: PluginServerContext, options: QaV3Options) {

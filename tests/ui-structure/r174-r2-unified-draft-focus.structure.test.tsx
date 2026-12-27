@@ -233,7 +233,13 @@ test("R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 
   const session = backend.registry.get(scope);
   await act(async () => { await flush(16); });
   expect(session.ready).toBe(true);
-  // c-2: select option X and type a note. c-1 defaultChecked already fills it.
+  // R191 F-02：随批注与底栏文字一起多卡合并提交时，显式触碰 c-1（先切备选再点回 B 默认）并填写 c-2 选项 X 与备注。
+  const optA1 = byLabel(r.root, "A 备选");
+  const optB1 = byLabel(r.root, "B 默认");
+  expect(optA1.length).toBeGreaterThan(0);
+  expect(optB1.length).toBeGreaterThan(0);
+  await act(async () => { await optA1[0]!.props.onPress(); await flush(); });
+  await act(async () => { await optB1[0]!.props.onPress(); await flush(); });
   const optX = byLabel(r.root, "选项 X");
   expect(optX.length).toBeGreaterThan(0);
   await act(async () => { await optX[0]!.props.onPress(); await flush(); });

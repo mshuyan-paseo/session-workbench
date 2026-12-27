@@ -33,7 +33,8 @@ import { EditorModal } from "../annotations/editor-modal.tsx";
 import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
 import {
   applyMonotonicQaSnapshot, createMonotonicQaSnapshotState, deriveQaSendDisabledReason,
-  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, shouldAutoLeaveAfterQaAction, shouldFollowContentGrowth,
+  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, selectCardsForBatchSubmit,
+  shouldAutoLeaveAfterQaAction, shouldFollowContentGrowth,
   type MonotonicQaSnapshotState, type OptimisticReadMarker,
 } from "./qa-focus-guards.ts";
 import { useQaImages, QaImageBar, toHostImages } from "./image-attach/index.ts";
@@ -148,8 +149,37 @@ export function computeQaFocusEntrySnapshot(doc: QaDoc | null, choices: ChoicesD
     .map(entry => entry.topicId);
 }
 
+const QA_IMAGE_SUBMISSIONS_METADATA_KEY = "session-workbench-qa-image-submissions";
+interface PersistedPendingImageSummary {
+  readonly submissionId: string;
+  readonly messageId: string;
+  readonly kind: "image" | "cards";
+  readonly updatedAt: number;
+}
+function readPersistedPendingImageSummary(
+  metadata: Record<string, unknown> | undefined,
+  agentId: string,
+): PersistedPendingImageSummary | null {
+  const raw = metadata?.[QA_IMAGE_SUBMISSIONS_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const doc = raw as Record<string, unknown>;
+  if (doc.version !== 1 || doc.agentId !== agentId || !Array.isArray(doc.submissions)) return null;
+  for (let i = doc.submissions.length - 1; i >= 0; i -= 1) {
+    const item = doc.submissions[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.status !== "pending") continue;
+    if (typeof rec.submissionId !== "string" || !QA_IMAGE_SUBMISSION_ID_REGEX.test(rec.submissionId)) continue;
+    if (typeof rec.messageId !== "string" || rec.messageId.length === 0) continue;
+    if (rec.kind !== "image" && rec.kind !== "cards") continue;
+    const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+    return { submissionId: rec.submissionId, messageId: rec.messageId, kind: rec.kind, updatedAt };
+  }
+  return null;
+}
+
 function sameDraftState(a: QaFocusCardDraftState, b: QaFocusCardDraftState): boolean {
-  return a.cardId === b.cardId && a.mode === b.mode && a.filled === b.filled && a.text === b.text && a.note === b.note
+  return a.cardId === b.cardId && a.mode === b.mode && a.filled === b.filled && Boolean(a.touched) === Boolean(b.touched) && a.text === b.text && a.note === b.note
     && (a.selectedSecondaryActionId ?? null) === (b.selectedSecondaryActionId ?? null)
     && a.error === b.error && a.busy === b.busy && a.selectedIds.length === b.selectedIds.length
     && a.selectedIds.every((id, i) => id === b.selectedIds[i]);
@@ -659,6 +689,12 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const scroll = scrollRef.current;
       if (!scroll) return;
       try {
+        // S-01：优先读取滚动容器实时测量的 clientHeight/scrollHeight（避免 rAF 早于 ResizeObserver/onLayout
+        // 触发时沿用键盘弹起前旧高度而少滚一个键盘高度），无 DOM 测量值时回退 onLayout 缓存。
+        const liveClientH = Number((scroll as any)?.clientHeight);
+        const liveScrollH = Number((scroll as any)?.scrollHeight);
+        if (Number.isFinite(liveClientH) && liveClientH > 0) scrollViewportHeightRef.current = liveClientH;
+        if (Number.isFinite(liveScrollH) && liveScrollH > 0) scrollContentHeightRef.current = liveScrollH;
         const viewportHeight = scrollViewportHeightRef.current;
         const contentHeight = scrollContentHeightRef.current;
         if (target === "followup") {
@@ -759,9 +795,26 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const [followText, setFollowText] = useState("");
   const followTextRef = useRef("");
   followTextRef.current = followText;
+  const [busy, setBusy] = useState<"send" | "read" | null>(null);
   /** 结果待确认的内联提示（非错误色）；非空时发送按钮始终可用于按原快照查询/重试同一 submissionId。 */
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
   const activeImageSubmissionRef = useRef<ActiveImageSubmission | null>(null);
+  const persistedPendingImage = useMemo(
+    () => readPersistedPendingImageSummary(metadata, resolvedAgentId),
+    [metadata, resolvedAgentId],
+  );
+  // F-04：若客户端冷重启/重开丢失本地冻结快照但服务端持久账本存在 pending 记录，自动恢复展示中性待确认提示与受控查询/放弃出口；
+  // 正常发送进行中（busy === "send"）不把正在发出的当次提交提前误报为恢复态待确认。
+  const recoveredPendingImage = busy === "send" ? null : persistedPendingImage;
+  const effectivePendingNotice = pendingNotice ?? (
+    recoveredPendingImage
+      ? "结果待确认：上一条带图提交尚未确认是否送达。可点击「查询状态」核实结果，或点击「放弃待确认」后继续发送新消息。"
+      : null
+  );
+  const pendingSubmissionIdForActions = activeImageSubmissionRef.current?.status === "unknown"
+    ? activeImageSubmissionRef.current.frozen.submissionId
+    : (recoveredPendingImage?.submissionId ?? null);
+  const [reconcilingPending, setReconcilingPending] = useState<"check" | "abandon" | null>(null);
   const followInputRef = useRef<any>(null);
   const followAutosize = useMultilineInputAutosize({
     value: followText, platform: Platform?.OS, compact, lineHeight: lineH,
@@ -786,10 +839,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       }
     }
   }, [followAutosize, scrollFocusedInputIntoView]);
-  const [busy, setBusy] = useState<"send" | "read" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
-  const sendDisabled = busy !== null || (pendingNotice === null && filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0 && qaImages.items.length === 0);
+  const sendDisabled = busy !== null || reconcilingPending !== null || (pendingNotice === null && filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0 && qaImages.items.length === 0);
   const sendDisabledReason = deriveQaSendDisabledReason({
     sendDisabled,
     busy,
@@ -951,18 +1003,23 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const hostImages = toHostImages(outgoingImages);
     const hasImages = hostImages.length > 0;
     const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
-    const filledNow = pendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
     const legacyPendingNow = legacyVisibleCards.filter(card => {
       if (optimisticAppliesTo(card)) return false;
       const state = effectiveCardView(card).state;
       return state === "awaiting" || state === "send_failed";
     });
-    const legacyFilledNow = legacyPendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
     const raw = followText;
     const notesToSend = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
     const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
     const hasRaw = raw.trim().length > 0;
+    // R191 F-02：仅当底栏无追问文字/批注/图片且无其他已触碰卡时一键确认默认卡；
+    // 用户只输入追问文字/批注/图片且卡片未触碰时，cards 为空，绝不把未触碰的默认勾选卡悄悄提交。
+    const hasComposerPayload = withAnnotations || hasRaw || hasImages;
+    const selectedBatchCards = selectCardsForBatchSubmit([...pendingNow, ...legacyPendingNow], cardDrafts, hasComposerPayload);
+    const selectedBatchIds = new Set(selectedBatchCards.map(card => card.cardId));
+    const filledNow = pendingNow.filter(card => selectedBatchIds.has(card.cardId));
+    const legacyFilledNow = legacyPendingNow.filter(card => selectedBatchIds.has(card.cardId));
     const active = activeImageSubmissionRef.current;
     const retryingUnknown = active?.status === "unknown";
     if (!retryingUnknown && filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
@@ -1228,6 +1285,49 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (shouldAutoLeave) leave();
     }
   }, [busy, qaImages, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
+  const reconcilePendingImage = useCallback(async (mode: "check" | "abandon") => {
+    if (busy !== null || reconcilingPending !== null) return;
+    const targetId = pendingSubmissionIdForActions;
+    if (!targetId) return;
+    setReconcilingPending(mode);
+    setError(null);
+    try {
+      const res: any = await rpcRef.current({
+        agentId: resolvedAgentId,
+        action: "reconcile_pending_image",
+        submissionId: targetId,
+        mode,
+      });
+      if (!res || res.ok !== true) {
+        setError(formatDisplayError(res?.error ?? (mode === "abandon" ? "放弃待确认提交失败" : "查询待确认状态失败")));
+        return;
+      }
+      if (res.delivery === "sent") {
+        const active = activeImageSubmissionRef.current;
+        if (active && active.frozen.submissionId === targetId) {
+          for (const sentImage of active.frozen.outgoingImages) qaImages.remove(sentImage.id);
+          if (followTextRef.current === active.frozen.rawText) {
+            followTextRef.current = "";
+            setFollowText("");
+          }
+          activeImageSubmissionRef.current = null;
+        }
+        setPendingNotice(null);
+        return;
+      }
+      if (res.delivery === "failed") {
+        activeImageSubmissionRef.current = null;
+        setPendingNotice(null);
+        return;
+      }
+      setPendingNotice("结果待确认：宿主尚未确认收到上一条带图提交。可稍后再次查询状态，或点击「放弃待确认」后继续发送新消息。");
+    } catch (e) {
+      setError(formatDisplayError(e));
+    } finally {
+      setReconcilingPending(null);
+    }
+  }, [busy, reconcilingPending, pendingSubmissionIdForActions, resolvedAgentId, qaImages]);
+
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
     const targets = visibleEntries
@@ -1806,15 +1906,44 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>发送</Text>
             </Pressable>
           </View>
-          {pendingNotice ? (
-            <Text
-              testID="qa-pending-notice"
-              accessibilityRole="alert"
-              accessibilityLiveRegion="polite"
-              style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, backgroundColor: c.surface1, borderWidth: 1, borderColor: c.border, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 7 }}
+          {effectivePendingNotice ? (
+            <View
+              testID="qa-pending-notice-box"
+              style={{ gap: 6, backgroundColor: c.surface1, borderWidth: 1, borderColor: c.border, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 7 }}
             >
-              {pendingNotice}
-            </Text>
+              <Text
+                testID="qa-pending-notice"
+                accessibilityRole="alert"
+                accessibilityLiveRegion="polite"
+                style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}
+              >
+                {effectivePendingNotice}
+              </Text>
+              {pendingSubmissionIdForActions ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Pressable
+                    testID="qa-pending-check"
+                    accessibilityRole="button"
+                    accessibilityLabel="查询状态"
+                    disabled={busy !== null || reconcilingPending !== null}
+                    onPress={() => { void reconcilePendingImage("check"); }}
+                    style={{ minHeight: compact ? 36 : 30, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1, borderColor: c.border, justifyContent: "center", opacity: busy !== null || reconcilingPending !== null ? 0.5 : 1 }}
+                  >
+                    <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{reconcilingPending === "check" ? "查询中…" : "查询状态"}</Text>
+                  </Pressable>
+                  <Pressable
+                    testID="qa-pending-abandon"
+                    accessibilityRole="button"
+                    accessibilityLabel="放弃待确认"
+                    disabled={busy !== null || reconcilingPending !== null}
+                    onPress={() => { void reconcilePendingImage("abandon"); }}
+                    style={{ minHeight: compact ? 36 : 30, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1, borderColor: c.border, justifyContent: "center", opacity: busy !== null || reconcilingPending !== null ? 0.5 : 1 }}
+                  >
+                    <Text style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH }}>{reconcilingPending === "abandon" ? "处理中…" : "放弃待确认"}</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
           ) : null}
           {error ? <Text testID="qa-focus-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{error}</Text> : null}
         </View>

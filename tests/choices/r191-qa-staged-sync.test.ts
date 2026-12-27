@@ -127,3 +127,90 @@ test("R191 r2 兼容与 fail-closed: 无 v3 文档的存量 legacy 卡照常可�
   const wrongAgentPublic = { ...publicDoc({ awaitingCardId: "c-1", callId: "call-1" }), agentId: "other" };
   assert.equal(isTimelineChoiceQaActionable({ ...base, metadata: { [QA_TOPICS_METADATA_KEY]: wrongAgentPublic }, resolved: true, cardId: "c-1" }), false);
 });
+
+test("R191 F-01 v3+legacy 混合会话：未被 v3 接管且非 staged 的正式 legacy awaiting 卡照常可点，与胶囊 deriveLegacyQaEntries 严格同源", () => {
+  const legacyCard = {
+    cardId: "c-9",
+    inputKey: INPUT_KEY,
+    title: "旧版待确认单选卡",
+    hint: "旧数据兼容",
+    mode: "single",
+    allowNote: false,
+    groups: [],
+    items: [{ id: "fast", label: "快速发布", defaultChecked: true }, { id: "safe", label: "稳妥发布" }],
+    actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+    createdAt: NOW - 5000,
+    expiresAt: NOW + 600_000,
+    submission: null,
+    resolved: null,
+  };
+  const v3UnreadDoc: any = {
+    version: 1, agentId: "a1", revision: 2, nextSeq: 1, archivedAt: null, updatedAt: NOW + 10,
+    review: { alertRevision: 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
+    topics: {
+      "qa-1": {
+        topicId: "qa-1", seq: 1, title: "v3 纯问答未读", createdAt: NOW - 1000, updatedAt: NOW + 10,
+        settledAt: null, revision: 1, unreadAssistant: true, awaiting: null,
+        turnCount: 1, turnIds: ["turn-1"], lastAssistantTurnId: "turn-1", cardBindings: [],
+      },
+    },
+  };
+  v3UnreadDoc.review = deriveReview(v3UnreadDoc, NOW + 10, 1);
+
+  const mixedMetadata = {
+    [QA_TOPICS_METADATA_KEY]: v3UnreadDoc,
+    [CHOICES_KEY]: { version: 1, agentId: "a1", nextSeq: 10, archivedAt: null, updatedAt: NOW, cards: { "c-9": legacyCard } },
+  };
+  assert.equal(
+    isTimelineChoiceQaActionable({
+      metadata: mixedMetadata,
+      agentId: "a1",
+      inputKey: INPUT_KEY,
+      callId: "legacy-call-9",
+      state: "awaiting",
+      cardId: "c-9",
+      resolved: true,
+      now: NOW + 20,
+    }),
+    true,
+    "v3+legacy 混合会话里正式落盘且未被 v3 接管的 legacy awaiting 卡必须可点击",
+  );
+
+  // 若同一 cardId 已被 v3 cardBindings 接管（且不在 awaiting）或仍在 qa-staged 中，绝不能误当 legacy 放行
+  const coveredByBinding = {
+    ...mixedMetadata,
+    [QA_TOPICS_METADATA_KEY]: publicDoc({ bindingOnlyCardId: "c-9", callId: "call-9" }),
+  };
+  assert.equal(
+    isTimelineChoiceQaActionable({
+      metadata: coveredByBinding,
+      agentId: "a1",
+      inputKey: INPUT_KEY,
+      callId: "call-9",
+      state: "awaiting",
+      cardId: "c-9",
+      resolved: true,
+      now: NOW + 20,
+    }),
+    false,
+    "已被 v3 cardBindings 覆盖的卡仍受 v3 正向等待闸门约束",
+  );
+  const stillStaged = {
+    ...mixedMetadata,
+    [QA_STAGED_METADATA_KEY]: stagedDoc([stagedDraft("c-9")]),
+  };
+  assert.equal(
+    isTimelineChoiceQaActionable({
+      metadata: stillStaged,
+      agentId: "a1",
+      inputKey: INPUT_KEY,
+      callId: "call-9",
+      state: "awaiting",
+      cardId: "c-9",
+      resolved: true,
+      now: NOW + 20,
+    }),
+    false,
+    "仍在合法 qa-staged 草稿中的卡绝不提前放行",
+  );
+});

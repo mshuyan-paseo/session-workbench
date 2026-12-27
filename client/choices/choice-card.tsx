@@ -141,6 +141,8 @@ export interface QaFocusCardDraftState {
   cardId: string;
   mode: "multi" | "single" | "text";
   filled: boolean;
+  /** R191 F-02：用户是否显式交互过该卡（区分未触碰的 defaultChecked 默认草稿）。 */
+  touched: boolean;
   selectedIds: string[];
   text: string;
   note: string;
@@ -259,7 +261,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
       : mode === "single" ? selected.size !== 1 : selected.size === 0;
   const focusCanSubmit = interactiveNow && !busy && !focusZeroDisabled;
 
-  const patchDraft = (updater: (current: ChoiceDraft) => ChoiceDraft) => setChoiceDraft(draftKey, updater(draft));
+  const patchDraft = (updater: (current: ChoiceDraft) => ChoiceDraft) => setChoiceDraft(draftKey, { ...updater(draft), touched: true });
 
   const recommendedBadge = (itemId: string) => (
     <View
@@ -725,6 +727,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
       cardId: view.cardId,
       mode,
       filled: draftFilled,
+      touched: Boolean(draft.touched),
       selectedIds: [...draft.selectedIds],
       text: textValue,
       note: mode === "text" ? "" : noteValue,
@@ -732,7 +735,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
       error,
       busy,
     });
-  }, [onDraftChange, view.cardId, mode, draftFilled, draft.selectedIds.join("\u0001"), textValue, noteValue, selectedSecondaryActionId, error, busy]);
+  }, [onDraftChange, view.cardId, mode, draftFilled, Boolean(draft.touched), draft.selectedIds.join("\u0001"), textValue, noteValue, selectedSecondaryActionId, error, busy]);
 
   return (
     <View

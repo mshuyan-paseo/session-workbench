@@ -67,14 +67,35 @@ export function isLegacyAnswerOptimisticallyRead(
   return !(answer.updatedAt > marker.updatedAt);
 }
 
-/** 判断某张卡是否已进入本窗口不可逆已完成终态（send_failed 不是终态，允许重试）。 */
+/** 判断某张卡是否处于服务端已持久受理的在途提交态（pending/queued，并非不可逆终态，允许后续 sent/failed 覆盖）。 */
+export function isInFlightChoiceCard(card: StoredChoiceCard): boolean {
+  if (!card.submission || card.submission.sendFailed === true) return false;
+  return card.submission.delivery === "pending" || card.submission.delivery === "queued";
+}
+
+/** 判断某张卡是否为权威发送失败态（允许用户同屏重试，绝不可被之前的在途 pending/queued 覆盖吞掉）。 */
+export function isFailedChoiceCard(card: StoredChoiceCard): boolean {
+  if (!card.submission) return false;
+  return card.submission.sendFailed === true || card.submission.delivery === "failed";
+}
+
+/**
+ * 判断某张卡是否已进入本窗口真正不可逆的权威终态：
+ *  - resolved != null（已撤回/已取代/已在聊天回答）
+ *  - submission 已确认送达（delivery === "sent" 或旧数据缺省 delivery 且 sendFailed !== true）
+ *  - 已过期 / 会话已归档
+ * F-03：pending / queued 在途态绝不是终态，必须允许后续服务端权威 sent 或 failed 覆盖。
+ */
 export function isTerminalChoiceCard(card: StoredChoiceCard, now: number): boolean {
   if (card.resolved !== null && card.resolved !== undefined) return true;
   if (card.submission !== null && card.submission !== undefined) {
-    if (card.submission.sendFailed !== true && card.submission.delivery !== "failed") return true;
+    if (card.submission.sendFailed !== true) {
+      const delivery = card.submission.delivery;
+      if (delivery === "sent" || delivery === undefined) return true;
+    }
   }
   const state = deriveChoiceCardView(card, now, false).state;
-  return state === "submitted" || state === "resolved" || state === "expired" || state === "archived";
+  return state === "resolved" || state === "expired" || state === "archived";
 }
 
 export interface MonotonicQaSnapshotState {
@@ -83,6 +104,8 @@ export interface MonotonicQaSnapshotState {
   lastQa: QaDoc | null;
   lastChoices: ChoicesDoc | null;
   terminalCards: Map<string, StoredChoiceCard>;
+  /** F-03：记录在途 pending/queued 卡，仅拦截倒退回裸 awaiting 的旧快照，绝不阻断权威 sent/failed。 */
+  inFlightCards: Map<string, StoredChoiceCard>;
 }
 
 export function createMonotonicQaSnapshotState(agentId: string): MonotonicQaSnapshotState {
@@ -92,14 +115,16 @@ export function createMonotonicQaSnapshotState(agentId: string): MonotonicQaSnap
     lastQa: null,
     lastChoices: null,
     terminalCards: new Map(),
+    inFlightCards: new Map(),
   };
 }
 
 /**
- * R195 seq57：复用 v0.8.5 qa-focus-flow 的 docRevision 只进不退保护思路 + 本窗口单卡终态锁。
+ * R195 seq57 + 终审 F-03：复用 v0.8.5 qa-focus-flow 的 docRevision 只进不退保护 + 分层卡片单调锁。
  *  1) 主防线：若入站 qaDoc.revision < highestDocRevision，整帧判定为旧快照乱序重放，保留高水位快照；
- *  2) 次防线：任何在本窗口已观测到完成（已提交/已撤回/已过期/已归档）的卡片都会锁入 terminalCards，
- *     后续即使收到同 revision 或缺失 revision 的旧 choices 快照，该卡也绝不退回 awaiting/send_failed。
+ *  2) 不可逆终态锁（terminalCards）：一旦观测到 sent/resolved/expired/archived，绝不回退；
+ *  3) 在途单调锁（inFlightCards）：观测到 pending/queued 时，仅拦截倒退回裸 awaiting 的旧快照；
+ *     一旦服务端权威 sent 或 failed 到达，立即放行并解除在途锁，绝不吞掉真实失败回翻。
  */
 export function applyMonotonicQaSnapshot(
   state: MonotonicQaSnapshotState,
@@ -114,6 +139,7 @@ export function applyMonotonicQaSnapshot(
     state.lastQa = null;
     state.lastChoices = null;
     state.terminalCards.clear();
+    state.inFlightCards.clear();
   }
 
   let qaDoc = incomingQa;
@@ -138,11 +164,21 @@ export function applyMonotonicQaSnapshot(
     for (const [cardId, card] of Object.entries(choicesDoc.cards)) {
       if (isTerminalChoiceCard(card, now)) {
         state.terminalCards.set(cardId, card);
+        state.inFlightCards.delete(cardId);
+      } else if (isFailedChoiceCard(card)) {
+        // 权威失败回翻：若卡尚未进入不可逆终态，解除在途锁并如实放行失败态供用户重试
+        if (!state.terminalCards.has(cardId)) {
+          state.inFlightCards.delete(cardId);
+        }
+      } else if (isInFlightChoiceCard(card)) {
+        if (!state.terminalCards.has(cardId)) {
+          state.inFlightCards.set(cardId, card);
+        }
       }
     }
   }
 
-  // 次防线：对任何已锁定的终态卡，绝不允许更旧快照把它退回 awaiting/send_failed
+  // 次防线 A：对已锁定的权威终态卡，绝不允许更旧快照把它退回 awaiting/send_failed/in-flight
   if (choicesDoc && state.terminalCards.size > 0) {
     let patchedCards: Record<string, StoredChoiceCard> | null = null;
     for (const [cardId, locked] of state.terminalCards) {
@@ -157,12 +193,31 @@ export function applyMonotonicQaSnapshot(
     }
   }
 
-  if (qaDoc && state.terminalCards.size > 0) {
+  // 次防线 B：对在途 pending/queued 卡，仅拦截倒退回裸 awaiting（无 submission 且无 resolved）的旧快照；
+  // 权威 sent/failed 已在上方放行并清锁。
+  if (choicesDoc && state.inFlightCards.size > 0) {
+    let patchedCards: Record<string, StoredChoiceCard> | null = null;
+    for (const [cardId, inFlight] of state.inFlightCards) {
+      const current = choicesDoc.cards[cardId];
+      const regressedToAwaiting = !current
+        || (current.submission === null && (current.resolved === null || current.resolved === undefined) && !isTerminalChoiceCard(current, now));
+      if (regressedToAwaiting) {
+        if (!patchedCards) patchedCards = { ...choicesDoc.cards };
+        patchedCards[cardId] = inFlight;
+      }
+    }
+    if (patchedCards) {
+      choicesDoc = { ...choicesDoc, cards: patchedCards };
+    }
+  }
+
+  const blockedFromAwaiting = new Set<string>([...state.terminalCards.keys(), ...state.inFlightCards.keys()]);
+  if (qaDoc && blockedFromAwaiting.size > 0) {
     let patchedTopics: Record<string, QaTopic> | null = null;
     for (const [topicId, topic] of Object.entries(qaDoc.topics)) {
       const awaiting = topic.awaiting;
       if (!awaiting || awaiting.cardIds.length === 0) continue;
-      const remaining = awaiting.cardIds.filter(id => !state.terminalCards.has(id));
+      const remaining = awaiting.cardIds.filter(id => !blockedFromAwaiting.has(id));
       if (remaining.length !== awaiting.cardIds.length) {
         if (!patchedTopics) patchedTopics = { ...qaDoc.topics };
         patchedTopics[topicId] = {
@@ -177,6 +232,25 @@ export function applyMonotonicQaSnapshot(
   }
 
   return { qaDoc, choicesDoc };
+}
+
+/**
+ * R191 F-02：区分“用户显式纳入本次提交的卡”与“仅因 defaultChecked 非空的未触碰默认卡”。
+ *  - 若底栏无任何追问文字/批注/图片，且没有任何卡被显式触碰 → 保留一键确认，提交全部已填充默认卡；
+ *  - 只要用户输入了追问文字/批注/图片，或显式触碰过某些卡 → 仅提交被用户显式触碰且已填充的卡，
+ *    绝不把未触碰的默认勾选卡随追问一起悄悄提交。
+ */
+export function selectCardsForBatchSubmit<T extends { cardId: string }>(
+  pendingCards: readonly T[],
+  cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
+  hasComposerPayload: boolean,
+): T[] {
+  const filled = pendingCards.filter(card => cardDrafts[card.cardId]?.filled === true);
+  const touchedFilled = filled.filter(card => cardDrafts[card.cardId]?.touched === true);
+  if (!hasComposerPayload && touchedFilled.length === 0) {
+    return filled;
+  }
+  return touchedFilled;
 }
 
 export interface QaSendDisabledReasonInput {

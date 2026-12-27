@@ -1271,6 +1271,13 @@ export const qaControlInputSchema = z.discriminatedUnion("action", [
     preservePending: z.boolean().optional(),
   }).strict(),
   qaSubmitBatchInputSchema,
+  /** R191 F-04：对持久化 pending 带图提交执行宿主对账查询（check）或受控放弃（abandon），打破冷重启后永久 SEND_UNKNOWN 死锁。 */
+  z.object({
+    agentId: qaAgentIdSchema,
+    action: z.literal("reconcile_pending_image"),
+    submissionId: z.string().regex(QA_IMAGE_SUBMISSION_ID_REGEX),
+    mode: z.enum(["check", "abandon"]),
+  }).strict(),
 ]);
 export type QaControlInput = z.output<typeof qaControlInputSchema>;
 
@@ -1332,7 +1339,7 @@ export const qaRefreshTopicSuccessSchema = z.object({
 }).strict();
 
 export const qaReceiptSuccessSchema = z.object({
-  ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up", "submit_batch"]),
+  ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up", "submit_batch", "reconcile_pending_image"]),
   topicRevision: safePosInt, remainingActionable: safeNonNegInt, nextTopicId: qaTopicIdSchema.nullable().optional(),
   /** R185 r2: "unknown" = 已持久记录、结果待确认（非失败）；客户端保留冻结内容并按同一 submissionId 查询/重试。 */
   delivery: z.enum(["pending", "queued", "sent", "failed", "unknown"]).optional(), messageId: z.string().min(1).max(300).optional(),

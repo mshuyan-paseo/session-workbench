@@ -1160,6 +1160,72 @@ await check("R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-d
   });
 });
 
+await check("R191-F02-E2E-16 未触碰默认勾选卡时只发底栏图片/批注/文字绝不带走卡片；显式触碰卡片后再发才携带", async () => {
+  await withScenario((h) => seed(h, [
+    topic(1, {
+      title: "F02 真实服务端追问与默认卡分离",
+      unreadAssistant: true,
+      awaiting: { cardIds: ["c-31"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-31", callId: "call-f02-31", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-31", {
+    title: "默认勾选确认卡",
+    mode: "single",
+    allowNote: true,
+    items: [
+      { id: "recommended-a", label: "推荐项 A", defaultChecked: true },
+      { id: "alt-b", label: "备选项 B" },
+    ],
+    actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+  })]), async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-31"]');
+
+    // 1) 不碰卡片，只发底栏图片 -> 宿主收到纯图默认正文，绝不带卡片回执，c-31 仍 awaiting
+    await chooseFiles(page, ["card.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 5000, "image-only send delivered");
+    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices"), false, "只发图片绝不带走未触碰默认卡");
+    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission, null);
+    assert.deepEqual(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-31"]);
+
+    // 2) 不碰卡片，只发批注 -> 宿主收到批注，绝不带卡片回执，c-31 仍 awaiting
+    const scope = { serverId: "s1", agentId: "a1", workspaceId: "w1" };
+    await page.evaluate(async (seedScope) => {
+      const runtime = window.__r185E2E.annotations;
+      const session = runtime.registry.get(seedScope);
+      await session.load().catch(() => {});
+      await session.add({ messageId: "qa-focus:t-qa-1:0", rowId: "", start: 0, end: 4, quote: "核对说明", prefix: "", suffix: "" }, "先核对这段说明");
+    }, scope);
+    await page.waitForSelector('[data-testid="qa-focus-annotation-count"]', { timeout: 3000 });
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 2, 5000, "annotation-only send delivered");
+    assert.equal(hostCalls(h)[1].text.includes("<chat-annotations"), true);
+    assert.equal(hostCalls(h)[1].text.includes("<session-workbench-choices"), false, "只发批注绝不带走未触碰默认卡");
+    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission, null);
+    assert.deepEqual(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-31"]);
+
+    // 3) 不碰卡片，只发底栏追问文字 -> 宿主收到纯文字，绝不带卡片回执，c-31 仍 awaiting
+    await page.locator('[data-testid="qa-followup-input"]').fill("再补充一个问题");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 3, 5000, "text-only followup delivered");
+    assert.equal(hostCalls(h)[2].text, "再补充一个问题");
+    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission, null);
+    assert.deepEqual(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-31"]);
+
+    // 4) 用户显式触碰卡片（切换选项到备选项 B）+ 底栏文字一起发送 -> 卡片随同提交
+    await page.locator('[data-testid="qa-focus-card-c-31"] [role="radio"][aria-label="备选项 B"]').click();
+    await page.locator('[data-testid="qa-followup-input"]').fill("现在确认选 B");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 4, 5000, "touched card + text delivered");
+    assert.equal(hostCalls(h)[3].text.includes("<session-workbench-choices"), true, "显式触碰卡片后随底栏文字一起提交");
+    assert.equal(hostCalls(h)[3].text.includes("现在确认选 B"), true);
+    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission?.delivery, "sent");
+    assert.deepEqual(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission?.selectedIds, ["alt-b"]);
+    assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null);
+  });
+});
+
 /* ------------------------------ evidence + teardown ------------------------------ */
 const summary = {
   generatedAt: new Date().toISOString(), channel: process.env.CA_BROWSER_CHANNEL?.trim() || null, browserVersion: browser.version(),

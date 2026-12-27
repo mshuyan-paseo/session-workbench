@@ -1,6 +1,7 @@
-import { CHOICES_METADATA_KEY, choicesDocSchema, deriveChoiceCardView, type StoredChoiceCard } from "../../shared/choices.ts";
+import { CHOICES_METADATA_KEY, choicesDocSchema, type StoredChoiceCard } from "../../shared/choices.ts";
 import { QA_ANSWERS_METADATA_KEY, listQaAnswers, type QaAnswerItem } from "../../shared/qa-answers.ts";
-import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, normalizeQaTitle, parseQaStagedDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, normalizeQaTitle, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { collectQaStagedCardIds, collectQaV3CoveredCardIds, isUncoveredLegacyChoiceCard } from "../choices/qa-staged-sync.ts";
 
 /**
  * R145-r2 D6：胶囊/列表的统一只读派生。
@@ -93,23 +94,13 @@ export function deriveLegacyQaEntries(
   now: number,
 ): Array<LegacyChoiceInboxEntry | LegacyAnswerInboxEntry> {
   const entries: Array<LegacyChoiceInboxEntry | LegacyAnswerInboxEntry> = [];
-  const covered = new Set<string>();
-  if (doc) {
-    for (const topic of Object.values(doc.topics)) {
-      for (const id of topic.awaiting?.cardIds ?? []) covered.add(id);
-      for (const binding of topic.cardBindings) covered.add(binding.cardId);
-    }
-  }
+  const covered = collectQaV3CoveredCardIds(doc);
   const choices = legacyChoicesDocOf(metadata, agentId);
   if (choices) {
-    // R191：若同一 cardId 仍在当前回合的 qa-staged 草稿中（公开 QA 尚未收录），它还不是可行动的历史卡片；
-    // 与 ChoiceCard 同一同步判定，避免任何中间态提前亮起「问答」胶囊。正式提交由公开 QA 接管并自动放行。
-    const staged = parseQaStagedDocStrict(metadata?.[QA_STAGED_METADATA_KEY], agentId);
-    const stagedCardIds = new Set((staged?.drafts ?? []).map(draft => draft.cardId));
+    // R191 / F-01：与时间线 ChoiceCard 共用同一判定——排除已被 v3 覆盖或仍在合法 qa-staged 草稿中的卡。
+    const stagedCardIds = collectQaStagedCardIds(metadata, agentId);
     for (const card of Object.values(choices.cards)) {
-      if (covered.has(card.cardId)) continue;
-      if (stagedCardIds.has(card.cardId)) continue;
-      if (deriveChoiceCardView(card, now, false).state !== "awaiting") continue;
+      if (!isUncoveredLegacyChoiceCard(card, covered, stagedCardIds, now)) continue;
       const title = card.title.trim().length > 0 ? card.title : "旧版待确认";
       entries.push({ kind: "legacy_choice", id: legacyChoiceTopicId(card.cardId), title, pending: true, updatedAt: card.createdAt, cardId: card.cardId, card });
     }

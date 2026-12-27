@@ -263,7 +263,10 @@ for (const view of VIEWPORTS) {
     let geoBefore = await focusGeometry(page);
     assert.ok(geoBefore.scrollTop > 400, `expected a real non-zero scroll position mid/lower stream, got ${geoBefore.scrollTop}`);
     assert.ok(geoBefore.cards[0].top > 0 && geoBefore.cards[0].top < view.viewport.height, 'pending card is inside the viewport before answering');
-    // c-1 already has its defaultChecked single item (counts as filled); for c-2 pick 方案 X (click again? no, single click toggles on).
+    // R191 F-02：随底栏文字一并提交多卡时，用户显式确认 c-1（单选点备选再点回默认同意项标记已触碰），并对 c-2 选择「方案 X」。
+    const c1 = page.locator('[data-testid="qa-focus-choices-c-1"]');
+    await c1.getByText('备选项', { exact: true }).click();
+    await c1.getByText('默认同意项', { exact: true }).click();
     const c2 = page.locator('[data-testid="qa-focus-choices-c-2"]');
     await c2.getByText('方案 X', { exact: true }).click();
     await c2.locator('[data-testid="choice-box-x"]').waitFor({ state: 'visible' });

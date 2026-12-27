@@ -525,7 +525,11 @@ for (const view of R192_VIEWPORTS) {
       // 正常 overlay：键盘弹起 300 → 根 paddingBottom=300，底栏真实上移贴键盘上沿，ScrollView 被压缩 300。
       await r192SetKeyboard(page, R192_KEYBOARD_HEIGHT);
       await r192WaitPadding(page, R192_KEYBOARD_HEIGHT);
-      await page.waitForTimeout(160);
+      // S-01：等待 ScrollView 实际 clientHeight 收缩到位，替代固定 sleep 避免竞态
+      await page.waitForFunction((beforeH) => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return !!sc && sc.clientHeight < beforeH - 250;
+      }, scrollHeightBefore, { timeout: 4000 });
       m = await r192Metrics(page);
       const keyboardTop = 844 - R192_KEYBOARD_HEIGHT;
       assert.equal(m.vvHeight, 544, 'visualViewport.height=844-300=544');
@@ -547,7 +551,8 @@ for (const view of R192_VIEWPORTS) {
       await page.waitForFunction(() => {
         const input = document.querySelector('textarea[aria-label="继续追问"]');
         const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
-        return !!input && document.activeElement === input && sc.scrollTop > 0;
+        return !!input && document.activeElement === input && !!sc
+          && Math.abs(sc.scrollTop - Math.max(0, sc.scrollHeight - sc.clientHeight)) <= 3;
       }, null, { timeout: 4000 }).catch(async () => { throw new Error(`底栏追问聚焦未自动滚到底部: ${JSON.stringify(await r192Metrics(page))}`); });
       m = await r192Metrics(page);
       assert.equal(m.activeLabel, '继续追问', '底栏追问真实获焦');
@@ -560,7 +565,10 @@ for (const view of R192_VIEWPORTS) {
       // 键盘收起：paddingBottom 归零，底栏回屏底；输入框保持焦点。
       await r192SetKeyboard(page, 0);
       await r192WaitPadding(page, 0);
-      await page.waitForTimeout(160);
+      await page.waitForFunction((beforeH) => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return !!sc && Math.abs(sc.clientHeight - beforeH) <= 4;
+      }, scrollHeightBefore, { timeout: 4000 });
       m = await r192Metrics(page);
       assert.equal(m.rootPaddingBottom, '0px', '键盘收起 paddingBottom 归零');
       assert.ok(m.toolbar.bottom >= 840, `键盘收起底栏回到底部: ${m.toolbar.bottom}`);
@@ -569,11 +577,11 @@ for (const view of R192_VIEWPORTS) {
       // 宿主/浏览器已把根收缩到 visualViewport.height=544：paddingBottom 必须为 0（不双倍顶起），
       // 但保持焦点时键盘 0→300 仍必须由真实 QaCuratedFocusScreen 入口联动自动滚到底部（旧入口漏迁 effect 时此处 scrollTop 仍为 0）。
       await page.evaluate(() => { document.querySelector('[data-testid="qa-v3-screen-host"]').style.height = '544px'; });
-      await page.waitForFunction(() => {
+      await page.waitForFunction((beforeH) => {
         const root = document.querySelector('[data-testid="qa-focus-screen"]');
-        return !!root && Math.abs(root.getBoundingClientRect().height - 544) <= 1;
-      }, null, { timeout: 4000 }).catch(async () => { throw new Error(`宿主收缩到 544px 后根未跟随: ${JSON.stringify(await r192Metrics(page))}`); });
-      await page.waitForTimeout(120);
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return !!root && Math.abs(root.getBoundingClientRect().height - 544) <= 1 && !!sc && sc.clientHeight < beforeH - 250;
+      }, scrollHeightBefore, { timeout: 4000 }).catch(async () => { throw new Error(`宿主收缩到 544px 后根/ScrollView 未跟随: ${JSON.stringify(await r192Metrics(page))}`); });
       await page.evaluate(() => {
         const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
         sc.scrollTop = 0; sc.dispatchEvent(new Event('scroll'));
@@ -588,8 +596,8 @@ for (const view of R192_VIEWPORTS) {
       }, null, { timeout: 4000 }).catch(async () => { throw new Error(`宿主已收缩到 544 时仍错误叠加 paddingBottom: ${JSON.stringify(await r192Metrics(page))}`); });
       await page.waitForFunction(() => {
         const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
-        return !!sc && sc.scrollTop > 0;
-      }, null, { timeout: 2000 }).catch(async () => { throw new Error(`宿主已收缩不补 padding 时，保持聚焦的底栏追问在键盘 0→300 未触发自动滚到底部: ${JSON.stringify(await r192Metrics(page))}`); });
+        return !!sc && Math.abs(sc.scrollTop - Math.max(0, sc.scrollHeight - sc.clientHeight)) <= 3;
+      }, null, { timeout: 4000 }).catch(async () => { throw new Error(`宿主已收缩不补 padding 时，保持聚焦的底栏追问在键盘 0→300 未触发自动滚到底部: ${JSON.stringify(await r192Metrics(page))}`); });
       m = await r192Metrics(page);
       assert.equal(m.rootPaddingBottom, '0px', '根高度已等于 vv.height=544 不重复叠加 paddingBottom');
       assert.ok(m.root.height <= 545, `根高度保持 544 未被 padding 顶起: ${m.root.height}`);
@@ -872,6 +880,137 @@ for (const view of VIEWPORTS) {
       assert.equal(state.openAgentCalls.length, 1, '旧版 qa-answers 标已读清零后自动回主');
       assert.equal(Object.keys(state.meta['session-workbench-qa-answers']?.items ?? {}).length, 0, '旧版 qa-answers 已清空');
       assert.equal(state.meta['session-workbench-qa'], undefined, '未伪造 v3 键');
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+
+  await check(`${tag} F02-FOLLOWUP-ONLY 只发底栏追问文字绝不带走未触碰的默认勾选卡；底栏为空直接点发送仍保留一键确认`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      const expiresAt = T0 + 30 * 60_000;
+      const c31 = cardOf('c-31', '默认推荐确认卡（未触碰不应被追问带走）', {
+        mode: 'single',
+        allowNote: true,
+        items: [
+          { id: 'recommended-a', label: '推荐方案 A', defaultChecked: true, recommended: true },
+          { id: 'alt-b', label: '备选方案 B' },
+        ],
+        actions: [{ id: 'confirm', label: '确认', kind: 'primary', submitsSelections: true }],
+      });
+      await seed(page, view, {
+        readUpToSeq: 0,
+        topics: [topicOf(31, {
+          title: 'F02 追问不误提交默认卡',
+          unreadAssistant: true,
+          entrySeq: 1,
+          revision: 2,
+          awaiting: { cardIds: ['c-31'], expiresAt },
+          cardBindings: [{ cardId: 'c-31', callId: 'call-c-31', turnId: 't-qa31', attachedAt: T0, roundSeq: 1 }],
+        })],
+        choices: { version: 1, agentId: 'a1', nextSeq: 32, archivedAt: null, updatedAt: T0, cards: { 'c-31': c31 } },
+        rounds: { 'qa-31': [roundsText(31, 'F02 追问不误提交默认卡', 2, 'F02-UNTOUCHED-DEFAULT-CARD')] },
+      });
+      await openFocus(page);
+      await page.locator('[data-testid="qa-focus-card-c-31"]').waitFor({ state: 'visible' });
+      // 不碰卡片，只在底栏输入追问文字并点击发送
+      const followup = page.locator('[data-testid="qa-followup-input"]');
+      await followup.fill('先问一个细节问题，暂时不确认上面这张卡');
+      const send = page.locator('[data-testid="qa-followup-send"]');
+      assert.equal(await send.isDisabled(), false);
+      await send.click();
+      await page.waitForFunction(() => (window.fixture.qaV3Calls ?? []).filter(c => c.input?.action === 'submit_batch').length === 1, null, { timeout: 3000 });
+      await page.waitForTimeout(200);
+      const afterFollowup = await page.evaluate(() => ({
+        batchInputs: (window.fixture.qaV3Calls ?? []).filter(c => c.input?.action === 'submit_batch').map(c => c.input),
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+        focusCount: document.querySelectorAll('[data-testid="qa-v3-screen-host"][data-screen="session-workbench-qa-focus"]').length,
+        cardCount: document.querySelectorAll('[data-testid="qa-focus-card-c-31"]').length,
+      }));
+      assert.equal(afterFollowup.batchInputs.length, 1);
+      assert.deepEqual(afterFollowup.batchInputs[0].cards, [], '只输入底栏追问文字且卡片未触碰时，submit_batch.cards 必须为空数组');
+      assert.equal(afterFollowup.batchInputs[0].text, '先问一个细节问题，暂时不确认上面这张卡');
+      assert.equal(afterFollowup.meta['session-workbench-choices']?.cards?.['c-31']?.submission ?? null, null, '未触碰的默认勾选卡绝不能被提交');
+      assert.deepEqual(afterFollowup.meta['session-workbench-qa']?.topics?.['qa-31']?.awaiting?.cardIds, ['c-31'], '卡片必须保持 awaiting');
+      assert.equal(afterFollowup.focusCount, 1, '仍有未处理待确认卡，留在专注页');
+      assert.equal(afterFollowup.cardCount, 1, '未触碰卡片仍可见可操作');
+
+      // 随后底栏无任何追问文字/批注/图片时直接点发送 → 保留一键确认提交默认卡
+      assert.equal(await followup.inputValue(), '', '追问文字已清空');
+      assert.equal(await send.isDisabled(), false, '存在默认勾选卡时底栏发送仍可一键确认');
+      await send.click();
+      await main(page).waitFor({ state: 'visible', timeout: 2500 });
+      const afterConfirm = await page.evaluate(() => ({
+        batchInputs: (window.fixture.qaV3Calls ?? []).filter(c => c.input?.action === 'submit_batch').map(c => c.input),
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+      }));
+      assert.equal(afterConfirm.batchInputs.length, 2);
+      assert.deepEqual(afterConfirm.batchInputs[1].cards, [{ cardId: 'c-31', actionId: 'confirm', selectedIds: ['recommended-a'] }], '底栏无追问内容时点发送保留一键确认默认卡');
+      assert.equal(afterConfirm.meta['session-workbench-qa']?.topics?.['qa-31']?.awaiting, null);
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+}
+
+for (const view of R192_VIEWPORTS) {
+  const { tag } = view;
+  await check(`${tag} F05 历史回放精确序列：聚焦底栏追问→键盘300→收起0且宿主缩至544→手动复位scrollTop=0(不重点击)→重弹300仍滚底且paddingBottom=0`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      await r192Seed(page, view, r192FollowScenario());
+      await pill(page).click();
+      await focus(page).waitFor({ state: 'visible' });
+      await screen(page).waitFor({ state: 'visible' });
+      await page.waitForFunction(() => {
+        const marker = document.querySelector('[data-testid="qa-focus-screen"]')?.textContent ?? '';
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return marker.includes('R192-FOLLOW-LONG-MARKER') && !!sc && sc.scrollHeight > sc.clientHeight + 120;
+      }, null, { timeout: 8000 });
+      const box = (await r192Metrics(page)).followup;
+      // 1) 点击底栏追问框获焦
+      await page.mouse.click(box.left + box.width / 2, box.top + box.height / 2);
+      await page.waitForFunction(() => document.activeElement?.getAttribute?.('aria-label') === '继续追问', null, { timeout: 3000 });
+      // 2) setSimulatedKeyboardHeight(300)
+      await r192SetKeyboard(page, R192_KEYBOARD_HEIGHT);
+      await r192WaitPadding(page, R192_KEYBOARD_HEIGHT);
+      await page.waitForFunction(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return !!sc && Math.abs(sc.scrollTop - Math.max(0, sc.scrollHeight - sc.clientHeight)) <= 2;
+      }, null, { timeout: 4000 });
+      // 3) 收起到 0 且宿主收缩到 544
+      await r192SetKeyboard(page, 0);
+      await r192WaitPadding(page, 0);
+      await page.evaluate(() => { document.querySelector('[data-testid="qa-v3-screen-host"]').style.height = '544px'; });
+      await page.waitForFunction(() => {
+        const root = document.querySelector('[data-testid="qa-focus-screen"]');
+        return !!root && Math.abs(root.getBoundingClientRect().height - 544) <= 1;
+      }, null, { timeout: 4000 });
+      // 4) 手动把外层 scrollTop 复位为 0（焦点保留、不再点击）
+      await page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        sc.scrollTop = 0;
+        sc.dispatchEvent(new Event('scroll'));
+      });
+      let m = await r192Metrics(page);
+      assert.equal(m.activeLabel, '继续追问', '焦点保持在底栏追问输入框，未重新点击');
+      assert.equal(m.scrollTop, 0, '手动复位到 scrollTop=0');
+      // 5) 键盘重弹到 300
+      await r192SetKeyboard(page, R192_KEYBOARD_HEIGHT);
+      await page.waitForFunction(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const root = document.querySelector('[data-testid="qa-focus-screen"]');
+        return !!sc && !!root && window.visualViewport?.height === 544
+          && getComputedStyle(root).paddingBottom === '0px'
+          && Math.abs(sc.scrollTop - Math.max(0, sc.scrollHeight - sc.clientHeight)) <= 2;
+      }, null, { timeout: 4000 }).catch(async () => {
+        throw new Error(`F05 键盘重弹未滚到底部: ${JSON.stringify(await r192Metrics(page))}`);
+      });
+      m = await r192Metrics(page);
+      assert.equal(m.rootPaddingBottom, '0px', '根 paddingBottom 为 0px 不双倍顶起');
+      assert.ok(Math.abs(m.scrollTop - m.maxScroll) <= 1.5, `键盘重弹必须滚到底: scrollTop=${m.scrollTop} maxScroll=${m.maxScroll}`);
       assert.deepEqual(errors, [], 'zero console/page errors');
     } finally { await opened.context.close().catch(() => {}); }
   });

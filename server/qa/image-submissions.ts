@@ -14,6 +14,11 @@ import { QA_IMAGE_SUBMISSION_ID_REGEX } from "../../shared/qa-images.ts";
 export const QA_IMAGE_SUBMISSIONS_METADATA_KEY = "session-workbench-qa-image-submissions";
 export const QA_IMAGE_SUBMISSIONS_VERSION = 1 as const;
 export const QA_IMAGE_SUBMISSIONS_MAX_RECORDS = 128;
+/**
+ * R191 F-04：非 in-flight 的 pending 带图提交经宿主对账确认未送达后的有界自动结算时限（默认 5 分钟）。
+ * 超越该时限且宿主确认未送达时自动结算为 failed(reconcile_timeout)，杜绝冷重启后永久 SEND_UNKNOWN 死锁。
+ */
+export const QA_IMAGE_PENDING_RECONCILE_TTL_MS = 5 * 60_000;
 
 export const qaImageSubmissionRecordSchema = z.object({
   submissionId: z.string().regex(QA_IMAGE_SUBMISSION_ID_REGEX),
