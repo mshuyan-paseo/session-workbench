@@ -111,7 +111,7 @@ function singleCardTopicScenario(note?: string) {
     topics: [topic(1, {
       title: "R184 待确认", unreadAssistant: true,
       awaiting: { cardIds: ["c-1"], expiresAt },
-      cardBindings: [{ cardId: "c-1", callId: "call-c-1", turnId: "t-1", attachedAt: NOW0 } as any],
+      cardBindings: [{ cardId: "c-1", callId: "call-c-1", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 } as any],
     })],
     cards: [card("c-1", { title: "R184 卡片", ...(note ? { hint: note } : {}) })],
   };
@@ -256,8 +256,8 @@ test("R184-d 后台重试耗尽：原子回翻 send_failed、重新挂回 awaiti
       title: "R184 批量回翻", unreadAssistant: true,
       awaiting: { cardIds: ["c-1", "c-2"], expiresAt },
       cardBindings: [
-        { cardId: "c-1", callId: "call-c-1", turnId: "t-1", attachedAt: NOW0 } as any,
-        { cardId: "c-2", callId: "call-c-2", turnId: "t-1", attachedAt: NOW0 } as any,
+        { cardId: "c-1", callId: "call-c-1", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 } as any,
+        { cardId: "c-2", callId: "call-c-2", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 } as any,
       ],
     })];
     const cards = [card("c-1", { title: "保留卡片一" }), card("c-2", { title: "保留卡片二" })];

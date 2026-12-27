@@ -118,6 +118,12 @@ export default function contribute(server: PluginServerContext, options: Session
     resolveStaged: (paseo, agentId, input) => qaV3
       ? qaV3.resolveStaged(paseo, agentId, input)
       : Promise.resolve({ matched: false }),
+    // R184 r2 M2: direct timeline ChoiceCard / legacy choices.submit shares QA v3's atomic stage-one augmentation.
+    augmentSingleSubmit: async (agentId, recordedDoc, card, submission, at) => {
+      if (!qaV3) return undefined;
+      const augmented = await qaV3.augmentSingleChoiceSubmitStageOne(agentId, recordedDoc, card, submission, at);
+      return augmented?.patch;
+    },
   });
   const qaNow = options.qaNow ?? (options.clock ? () => options.clock!.now() : undefined);
   qaV3 = createQaV3Handlers({

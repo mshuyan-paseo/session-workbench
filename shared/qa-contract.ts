@@ -336,6 +336,8 @@ export const qaOutboxTopicEffectSchema = z.object({
   previousSettledAt: safeNonNegInt.nullable(),
   previousAwaitingCardIds: z.array(qaCardIdSchema).max(QA_LIMITS.maxAwaitingCardsPerTopic),
   submittedCardIds: z.array(qaCardIdSchema).max(20),
+  /** R184 r2 M3: topic.turnCount at the moment this job consumed it; newer rounds protect failure rollback. */
+  turnCountAfter: safePosInt.optional(),
 }).strict().superRefine((e, ctx) => {
   if (e.appliedWatermark < e.previousWatermark) {
     ctx.addIssue({ code: "custom", path: ["appliedWatermark"], message: "消费水位快照不可倒退" });
@@ -387,6 +389,11 @@ export const qaOutboxJobSchema = z.object({
   appliedReadUpToSeq: safeNonNegInt.optional(),
   followTopicId: qaTopicIdSchema.optional(),
   payloadHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /**
+   * R184 r2 M1: post-admission QA progress fingerprint for pure-text replay deduplication. Captured for every text job
+   * (even when topicEffects=[]), so any newer assistant round or document/topic progress invalidates queued/sent replay.
+   */
+  replayProgressFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   topicEffects: z.array(qaOutboxTopicEffectSchema).max(QA_LIMITS.maxTopics),
   recovery: qaOutboxRecoverySchema.optional(),
   failureReason: z.string().max(500).optional(),

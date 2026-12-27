@@ -130,7 +130,9 @@ async function seedFocus(page, input, mode = 'light') {
         createdAt: now - 20_000, updatedAt: now - 1000,
         settledAt: null, revision: 1, unreadAssistant: true,
         awaiting: { cardIds: ['c-1'], expiresAt: now + 600_000 },
-        turnCount: 1, turnIds: ['t-qa1'], lastAssistantTurnId: 't-qa1', cardBindings: [],
+        turnCount: 1, turnIds: ['t-qa1'], lastAssistantTurnId: 't-qa1',
+        // R184 r2 M2: active round-1 card binding with explicit private ordinal (matches real v3 turn.after persistence).
+        cardBindings: [{ cardId: 'c-1', callId: 'call-qa1', turnId: 't-qa1', attachedAt: now - 20_000, roundSeq: 1 }],
       }],
       rounds: { 'qa-1': [{ turnId: 't-qa1', blocks: [
         { kind: 'text', role: 'user', text: `请帮我确认：${input.title}` },
@@ -317,7 +319,10 @@ try {
     assert.equal(await send.getAttribute('aria-disabled'), null, '已选/备注/批注/正文齐备时发送可用');
     await send.tap();
     await page.waitForFunction(() => window.fixture.qaV3BatchSends.length === 1);
-    await page.waitForFunction(() => document.querySelector('[data-testid="qa-focus-screen"]')?.innerText.includes('已提交'));
+    // R184 (merged v0.8.9): the single remaining unfinished item was completed, so the focus page auto-returns to
+    // main chat immediately. The same compact submitted receipt is rendered on the timeline; focus is intentionally gone.
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}')['session-workbench-choices']?.cards?.['c-1']?.submission?.delivery === 'sent');
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-screen"]')).catch(() => {});
     await page.waitForTimeout(180);
     const after = await page.evaluate(() => {
       const f = window.fixture;
@@ -331,6 +336,8 @@ try {
         meta,
         focusVisible: Boolean(document.querySelector('[data-testid="qa-focus-screen"]')),
         focusText: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
+        mainVisible: Boolean(document.querySelector('[data-testid="qa-v3-main"]')),
+        mainText: document.querySelector('[data-testid="qa-v3-main"]')?.innerText ?? '',
       };
     });
     assert.equal(after.batchSends.length, 1, '真实点击发送只提交一次 send_batch 外发');
@@ -360,13 +367,13 @@ try {
     assert.deepEqual(persisted.selectedIds, payload.cards[0].selectedIds, '权威 metadata 持久化所选与载荷一致');
     assert.equal(persisted.note, '原生专注页备注需随卡片提交');
     assert.equal(persisted.messageId, after.batchSends[0].messageId);
-    assert.equal(after.focusVisible, true, '提交成功后专注页原位展示回执');
-    assert.ok(after.focusText.includes('已提交'), `发送成功后出现已提交回执: ${after.focusText.slice(0, 500)}`);
-    assert.ok(after.focusText.includes('发送所选 · 5 项'), '回执保留完整所选数量');
-    assert.ok(after.focusText.includes('完成订单导出接口性能优化'), '回执摘要展示所选条目');
-    const focusReceiptCard = page.locator('[data-testid="qa-focus-card-c-1"]');
-    assert.ok(await focusReceiptCard.isVisible(), '已提交回执卡仍在专注页原位可见');
-    assert.equal(await focusReceiptCard.getByRole('checkbox').count(), 0, '已提交回执不再显示可编辑勾选框');
+    assert.equal(after.focusVisible, false, '唯一未完成项发送成功后专注页按 R184 契约自动返回主聊天');
+    assert.equal(after.mainVisible, true, '主聊天保持可见');
+    assert.ok(after.mainText.includes('已提交'), `主聊天时间线收敛为已提交回执: ${after.mainText.slice(0, 500)}`);
+    assert.ok(after.mainText.includes('完成订单导出接口性能优化'), '回执摘要展示真实所选条目');
+    const timelineReceiptCard = card(page);
+    assert.ok(await timelineReceiptCard.isVisible(), '已提交回执在主聊天时间线可见');
+    assert.equal(await timelineReceiptCard.getByRole('checkbox').count(), 0, '已提交回执不再显示可编辑勾选框');
     const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth }));
     assert.ok(overflow.sw <= overflow.iw + 1, `专注页/主会话不得横向溢出: ${JSON.stringify(overflow)}`);
     await page.screenshot({ path: join(evidenceDir, 'native-r183-send-receipt.png'), fullPage: true });

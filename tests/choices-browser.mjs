@@ -180,7 +180,9 @@ async function seedWithFocus(page, input, { cardOpts = {}, mode = 'light', compa
         createdAt: now - 20_000, updatedAt: now - 1000,
         settledAt: null, revision: 1, unreadAssistant: true,
         awaiting: { cardIds: ['c-1'], expiresAt: now + 600_000 },
-        turnCount: 1, turnIds: ['t-qa1'], lastAssistantTurnId: 't-qa1', cardBindings: [],
+        turnCount: 1, turnIds: ['t-qa1'], lastAssistantTurnId: 't-qa1',
+        // R184 r2 M2: active round-1 card binding with explicit private round ordinal (real v3 turn.after always persists this).
+        cardBindings: [{ cardId: 'c-1', callId: 'call-qa1', turnId: 't-qa1', attachedAt: now - 20_000, roundSeq: 1 }],
       }],
       rounds: {
         'qa-1': [{ turnId: 't-qa1', blocks: [
@@ -790,12 +792,18 @@ async function fullFormSuite() {
     assert.equal(await send.isDisabled(), false, '失败卡保留的已选草稿使底栏发送可用');
     await send.click();
     await page.waitForFunction(() => window.fixture.qaV3BatchSends.length === 1);
-    await page.waitForFunction(() => document.querySelector('[data-testid="qa-focus-screen"]')?.innerText.includes('已提交'));
+    // R184 (merged v0.8.9): successful retry consumes the only remaining unfinished item, so the curated focus page
+    // immediately returns to main chat (R184 all-answered auto-return) while the same-id receipt converges in metadata.
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}')['session-workbench-choices']?.cards?.['c-1']?.submission?.delivery === 'sent');
+    await page.waitForFunction(() => document.querySelector('[data-testid="qa-v3-screen-host"]')?.getAttribute('data-screen') !== 'session-workbench-qa-focus').catch(() => {});
     const state = await page.evaluate(() => ({
       sends: window.fixture.qaV3BatchSends.slice(),
       actions: window.fixture.qaV3Calls.map(call => call.input.action),
       meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
       focusText: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
+      mainText: document.querySelector('[data-testid="qa-v3-main"]')?.innerText ?? '',
+      mainVisible: Boolean(document.querySelector('[data-testid="qa-v3-main"]')),
+      activeScreen: document.querySelector('[data-testid="qa-v3-screen-host"]')?.getAttribute('data-screen') ?? null,
     }));
     assert.equal(state.sends.length, 1, '失败重试只真实发送一次 submit_batch');
     assert.equal(state.actions.filter(action => action === 'submit_batch').length, 1);
@@ -803,8 +811,10 @@ async function fullFormSuite() {
     assert.ok(state.sends[0].text.includes(failedMessageId), '重试回传正文内的 messageId 同样保持原值');
     assert.equal(state.meta['session-workbench-choices'].cards['c-1'].submission.delivery, 'sent');
     assert.equal(state.meta['session-workbench-choices'].cards['c-1'].submission.sendFailed, false);
-    assert.ok(state.focusText.includes('已提交'), '同载荷重试成功后专注页卡片切换为已提交回执态');
-    assert.ok(state.focusText.includes('失败前已选两项'), '回执保留原失败草稿说明，证明同载荷原样重试');
+    assert.equal(state.meta['session-workbench-choices'].cards['c-1'].submission.note, '失败前已选两项', '原失败草稿备注随同载荷重试保留');
+    assert.notEqual(state.activeScreen, 'session-workbench-qa-focus', '唯一未完成项重试成功后 R184 自动返回主聊天');
+    assert.equal(state.mainVisible, true, '主聊天保持可见');
+    assert.ok(state.mainText.includes('已提交'), `主聊天时间线收敛为已提交回执（实际: ${state.mainText.slice(0, 240)}）`);
     await shot(page, 'desktop-r183-r2-fullform-retry-receipt.png');
   });
 

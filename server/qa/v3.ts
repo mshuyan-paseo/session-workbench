@@ -6,7 +6,7 @@ import type { PluginHandlerContext, PluginHookPayload, PluginServerContext, Plug
 import {
   CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, choiceBatchSubmitMessageId, choiceDeliveryOf, choiceInputKey, choicesDocSchema,
   deriveChoiceCardView, isChildSessionSignals, newChoicesDoc, toChoiceCardPayload, choiceCardInputSchema,
-  shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
+  shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoiceSubmission, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
   QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, QA_STATE_METADATA_KEY,
@@ -31,7 +31,7 @@ import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type Compl
 import { decodeLocalImageDestination, readSafeRasterImage, trustedQaImageRoots } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
 import type { ChoiceBatchCardInput, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
-import { nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
+import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 import { createQaOutboxWorker } from "./outbox.ts";
 
@@ -374,38 +374,6 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
     items.sort((a, b) => Number(b.pending) - Number(a.pending) || b.topic.updatedAt - a.topic.updatedAt || b.topic.seq - a.topic.seq);
     return items[0]?.topic.topicId ?? null;
-  };
-
-  /**
-   * R184: compute the monotonic round boundary after explicitly submitting cards.
-   * Never advances past an unsubmitted awaiting card's round; legacy bindings without roundSeq fail closed
-   * (keep the previous watermark) whenever a pending sibling would otherwise be crossed.
-   */
-  const nextConsumedWatermarkForCards = (
-    topic: QaTopic,
-    submittedIds: readonly string[],
-    remainingIds: readonly string[],
-  ): number => {
-    const previous = topic.consumedUpToRoundSeq ?? 0;
-    const bindingRound = new Map<string, number>();
-    for (const binding of topic.cardBindings) {
-      if (typeof binding.roundSeq === "number" && Number.isInteger(binding.roundSeq) && binding.roundSeq >= 1) {
-        bindingRound.set(binding.cardId, Math.min(topic.turnCount, binding.roundSeq));
-      }
-    }
-    let submittedMax = 0;
-    for (const id of submittedIds) {
-      const round = bindingRound.get(id);
-      if (round !== undefined) submittedMax = Math.max(submittedMax, round);
-    }
-    const candidate = submittedMax > 0 ? submittedMax : topic.turnCount;
-    let cap = topic.turnCount;
-    for (const id of remainingIds) {
-      const round = bindingRound.get(id);
-      if (round === undefined) return previous;
-      cap = Math.min(cap, Math.max(0, round - 1));
-    }
-    return Math.max(previous, Math.min(topic.turnCount, candidate, cap));
   };
 
   /** 规范化到期状态：清理 awaiting，settledAt/revision/updatedAt/review 同步；alertRevision 不变。 */
@@ -789,6 +757,21 @@ export function createQaV3Handlers(options: QaV3Options) {
             if (desired.length > 0) {
               next.awaiting = { cardIds: desired, expiresAt: Math.max(maxExpires, at + 1) };
               next.settledAt = null;
+              // R184 r2 M2: a direct choices.submit advanced the watermark in its stage-one transaction; if that send
+              // later fails and reconcile re-attaches the failed card(s), cap the watermark below every restored pending
+              // card's known round so its retry context stays visible. Unknown legacy rounds fail closed (no retreat).
+              let pendingCap = next.turnCount;
+              let allPendingRoundsKnown = true;
+              for (const id of desired) {
+                const binding = next.cardBindings.find(candidate => candidate.cardId === id);
+                if (typeof binding?.roundSeq !== "number") { allPendingRoundsKnown = false; break; }
+                pendingCap = Math.min(pendingCap, Math.max(0, binding.roundSeq - 1));
+              }
+              const currentConsumed = next.consumedUpToRoundSeq ?? 0;
+              if (allPendingRoundsKnown && pendingCap < currentConsumed) {
+                if (pendingCap > 0) next.consumedUpToRoundSeq = pendingCap;
+                else delete next.consumedUpToRoundSeq;
+              }
             } else {
               next.awaiting = null;
               const submittedByUser = currentIds.some(id => {
@@ -2023,6 +2006,97 @@ export function createQaV3Handlers(options: QaV3Options) {
     };
   };
 
+  /**
+   * R184 r2 M2: the single atomic QA stage-one augmentation for every explicit single-card submission — both the QA
+   * control `submit_choice` and direct timeline ChoiceCard / legacy `choices.submit`. It clears/retains awaiting from
+   * the actual recorded ChoicesDoc and advances the private round watermark via the one shared pure helper
+   * `advanceQaConsumedWatermarkForExplicitCards` (same-round pending siblings cap; unknown legacy bindings fail closed).
+   * Returns the frozen-public + private-state persistence patch for ChoiceService to write atomically with ChoicesDoc.
+   */
+  const augmentSingleChoiceSubmitStageOne = async (
+    agentId: string,
+    recordedDoc: ChoicesDoc,
+    _card: StoredChoiceCard,
+    _submission: ChoiceSubmission,
+    at: number,
+    opts: { topicId?: string; expectedRevision?: number; strictQaBound?: boolean } = {},
+  ): Promise<{ patch: Record<string, unknown>; topicRevision: number; topicId: string } | undefined> => {
+    const fresh = await refreshAgent(agentId);
+    if (!fresh) {
+      if (opts.strictQaBound) throw new QaCodeError("NOT_FOUND", "会话不存在");
+      return undefined;
+    }
+    const freshDocs = readDocs(fresh.metadata, agentId);
+    const qa = freshDocs.qa;
+    if (!qa) {
+      if (opts.strictQaBound) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+      return undefined;
+    }
+    if (qa.archivedAt !== null) {
+      if (opts.strictQaBound) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+      return undefined;
+    }
+    let topicId = opts.topicId;
+    if (topicId === undefined) {
+      const boundTopic = Object.values(qa.topics).find(topic => topic.awaiting?.cardIds.includes(_card.cardId)
+        || topic.cardBindings.some(binding => binding.cardId === _card.cardId));
+      if (!boundTopic) return undefined;
+      topicId = boundTopic.topicId;
+    }
+    const storedTopic = qa.topics[topicId];
+    if (!storedTopic) {
+      if (opts.strictQaBound) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+      return undefined;
+    }
+    if (opts.expectedRevision !== undefined && opts.expectedRevision !== storedTopic.revision) {
+      throw new QaCodeError("STALE_REVISION", "事项已被更新，请刷新后重试", metaOf(storedTopic));
+    }
+    const normalized = normalizeForNow(qa, at);
+    const work = normalized.doc;
+    let topic = work.topics[topicId]!;
+    const bound = (topic.awaiting?.cardIds.includes(_card.cardId) ?? false)
+      || topic.cardBindings.some(binding => binding.cardId === _card.cardId);
+    if (!bound) {
+      if (opts.strictQaBound) throw new QaCodeError("NOT_FOUND", "待选卡片不属于该事项");
+      return undefined;
+    }
+    const remaining = (topic.awaiting?.cardIds ?? []).filter(id => id !== _card.cardId).filter(id => {
+      const candidate = recordedDoc.cards[id];
+      if (!candidate) return false;
+      const state = deriveChoiceCardView(candidate, at, recordedDoc.archivedAt !== null).state;
+      return (state === "awaiting" || state === "send_failed") && candidate.expiresAt > at;
+    });
+    let expiresAt = 0;
+    for (const id of remaining) {
+      const candidate = recordedDoc.cards[id];
+      if (candidate && candidate.expiresAt > expiresAt) expiresAt = candidate.expiresAt;
+    }
+    const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
+    const watermark = advanceQaConsumedWatermarkForExplicitCards(topic, [_card.cardId], remaining);
+    topic = {
+      ...topic,
+      awaiting: remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null,
+      unreadAssistant: false,
+      settledAt: remaining.length > 0 ? null : at,
+      revision: topic.revision + 1,
+      updatedAt: updated,
+      ...(watermark > 0 ? { consumedUpToRoundSeq: watermark } : {}),
+    };
+    const topics = { ...work.topics, [topicId]: topic };
+    let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
+    next.readUpToSeq = nextQaReadUpToSeqPrefix(next);
+    next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+    next = evictProcessed(next, at);
+    next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
+    assertQaDocSize(next);
+    const validated = validateWorkingQaDoc(next);
+    return {
+      patch: qaPersistencePatch(agentId, validated, freshDocs.outbox, freshDocs.legacyOutboxKey),
+      topicRevision: validated.topics[topicId]!.revision,
+      topicId,
+    };
+  };
+
   const submitChoice = async (agentId: string, input: Extract<QaControlInput, { action: "submit_choice" }>): Promise<QaControlOutput> => {
     const submitFn = options.submitChoiceCard;
     if (!submitFn) return { ok: false, code: "UNAVAILABLE", error: "确认卡片服务尚未就绪" };
@@ -2061,51 +2135,12 @@ export function createQaV3Handlers(options: QaV3Options) {
     const hooks: ChoiceSubmitStageHooks = {
       augmentStageOne: async (recordedDoc, card, submission, _choiceNow) => {
         const at = now();
-        const fresh = await refreshAgent(agentId);
-        if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
-        const freshDocs = readDocs(fresh.metadata, agentId);
-        const { qa } = freshDocs;
-        if (!qa || !Object.hasOwn(qa.topics, input.topicId)) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
-        if (qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
-        const storedTopic = qa.topics[input.topicId]!;
-        if (expectedRevision !== undefined && expectedRevision !== storedTopic.revision) {
-          throw new QaCodeError("STALE_REVISION", "事项已被更新，请刷新后重试", metaOf(storedTopic));
-        }
-        const normalized = normalizeForNow(qa, at);
-        const work = normalized.doc;
-        let topic = work.topics[input.topicId]!;
-        const bound = (topic.awaiting?.cardIds.includes(input.cardId) ?? false) || topic.cardBindings.some(b => b.cardId === input.cardId);
-        if (!bound) throw new QaCodeError("NOT_FOUND", "待选卡片不属于该事项");
-        const remaining = (topic.awaiting?.cardIds ?? []).filter(id => id !== input.cardId).filter(id => {
-          const c = recordedDoc.cards[id];
-          if (!c) return false;
-          const state = deriveChoiceCardView(c, at, recordedDoc.archivedAt !== null).state;
-          return (state === "awaiting" || state === "send_failed") && c.expiresAt > at;
+        const augmented = await augmentSingleChoiceSubmitStageOne(agentId, recordedDoc, card, submission, at, {
+          topicId: input.topicId, ...(expectedRevision !== undefined ? { expectedRevision } : {}), strictQaBound: true,
         });
-        let expiresAt = 0;
-        for (const id of remaining) {
-          const c = recordedDoc.cards[id];
-          if (c && c.expiresAt > expiresAt) expiresAt = c.expiresAt;
-        }
-        const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
-        topic = {
-          ...topic,
-          awaiting: remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null,
-          unreadAssistant: false,
-          settledAt: remaining.length > 0 ? null : at,
-          revision: topic.revision + 1,
-          updatedAt: updated,
-        };
-        const topics = { ...work.topics, [input.topicId]: topic };
-        let next: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
-        next.readUpToSeq = nextQaReadUpToSeqPrefix(next);
-        next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
-        next = evictProcessed(next, at);
-        next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
-        assertQaDocSize(next);
-        const validated = validateWorkingQaDoc(next);
-        committedTopicRevision = validated.topics[input.topicId]!.revision;
-        return qaPersistencePatch(agentId, validated, freshDocs.outbox, freshDocs.legacyOutboxKey);
+        if (!augmented) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+        committedTopicRevision = augmented.topicRevision;
+        return augmented.patch;
       },
       onStageOne: (pendingView) => {
         if (!stageSignalled) { stageSignalled = true; resolveStage(pendingView); }
@@ -2204,7 +2239,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           if (card && card.expiresAt > expiresAt) expiresAt = card.expiresAt;
         }
         const updated = Math.max(at, work.updatedAt + 1, original.updatedAt + 1);
-        appliedWatermark = nextConsumedWatermarkForCards(original, submittedHere, remaining);
+        appliedWatermark = advanceQaConsumedWatermarkForExplicitCards(original, submittedHere, remaining);
         topic = {
           ...original,
           awaiting: remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null,
@@ -2230,7 +2265,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         maxUpdated = Math.max(maxUpdated, topic.updatedAt);
         effects.push({
           topicId, previousWatermark, appliedWatermark, previousUnreadAssistant, previousSettledAt,
-          previousAwaitingCardIds, submittedCardIds: submittedHere,
+          previousAwaitingCardIds, submittedCardIds: submittedHere, turnCountAfter: topic.turnCount,
         });
       }
     }
@@ -2314,6 +2349,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       appliedReadUpToSeq?: number;
       followTopicId?: string;
       payloadHash?: string;
+      replayProgressFingerprint?: string;
       topicEffects: QaOutboxTopicEffect[];
       recovery?: QaOutboxRecovery;
     },
@@ -2346,6 +2382,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       ...(draft.appliedReadUpToSeq !== undefined ? { appliedReadUpToSeq: draft.appliedReadUpToSeq } : {}),
       ...(draft.followTopicId !== undefined ? { followTopicId: draft.followTopicId } : {}),
       ...(draft.payloadHash !== undefined ? { payloadHash: draft.payloadHash } : {}),
+      ...(draft.replayProgressFingerprint !== undefined ? { replayProgressFingerprint: draft.replayProgressFingerprint } : {}),
       ...(draft.recovery !== undefined ? { recovery: qaOutboxRecoverySchema.parse(draft.recovery) } : {}),
       topicEffects: draft.topicEffects.map(effect => ({
         ...effect,
@@ -2373,6 +2410,27 @@ export function createQaV3Handlers(options: QaV3Options) {
    */
   const recentSentTextReplays = new Map<string, number>();
   const RECENT_SENT_TEXT_REPLAY_MS = 2000;
+  /**
+   * R184 r2 M1: lightweight full-progress fingerprint captured AFTER first-phase admission. topicEffects is not a
+   * sufficient progress witness (a pure-text send can record zero effects), so both queued and sent replay merging
+   * require this fingerprint to still equal the current document. Any newer assistant round, unread/settled/revision
+   * movement or awaiting change in any topic makes identical text a new intent.
+   */
+  const pureTextProgressFingerprint = (doc: QaDoc): string => sha256Hex(JSON.stringify({
+    archivedAt: doc.archivedAt,
+    readUpToSeq: qaReadUpToSeq(doc),
+    topics: Object.values(doc.topics)
+      .slice()
+      .sort((a, b) => a.topicId.localeCompare(b.topicId))
+      .map(topic => ({
+        topicId: topic.topicId,
+        turnCount: topic.turnCount,
+        lastAssistantTurnId: topic.lastAssistantTurnId,
+        unreadAssistant: topic.unreadAssistant,
+        awaiting: topic.awaiting === null ? null : { cardIds: [...topic.awaiting.cardIds].sort(), expiresAt: topic.awaiting.expiresAt },
+        consumedUpToRoundSeq: topic.consumedUpToRoundSeq ?? 0,
+      })),
+  }));
   const recentTextReplayKey = (agentId: string, job: Pick<QaOutboxJob, "messageId" | "payloadHash">): string =>
     `${agentId}\u0000${job.messageId}\u0000${job.payloadHash ?? ""}`;
   const rememberRecentTextReplay = (agentId: string, job: QaOutboxJob): void => {
@@ -2391,6 +2449,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     return at !== undefined && Date.now() - at >= 0 && Date.now() - at <= RECENT_SENT_TEXT_REPLAY_MS;
   };
   const pureTextConsumptionStillMatches = (job: QaOutboxJob, doc: QaDoc): boolean => {
+    if (job.kind !== "text" || typeof job.replayProgressFingerprint !== "string") return false;
+    if (pureTextProgressFingerprint(doc) !== job.replayProgressFingerprint) return false;
     for (const effect of job.topicEffects) {
       const topic = doc.topics[effect.topicId];
       if (!topic) return false;
@@ -2520,6 +2580,9 @@ export function createQaV3Handlers(options: QaV3Options) {
         const normalized = normalizeForNow(docs.qa, at).doc;
         const topics: Record<string, QaTopic> = { ...normalized.topics };
         let anyTopicChanged = false;
+        // M3: if a failed pure-text job's topic has moved on (newer assistant round or further advanced watermark),
+        // never rewind that progress. The cumulative read cursor is also protected from rolling back in that case.
+        let pureProgressProtected = false;
         let maxUpdated = normalized.updatedAt;
         for (const effect of current.topicEffects) {
           const original = topics[effect.topicId];
@@ -2576,13 +2639,21 @@ export function createQaV3Handlers(options: QaV3Options) {
               changed = true;
             }
           } else {
-            // Pure text / annotation consumption: re-light unread for the topics whose cursor was rolled back.
-            if (currentWatermark === effect.appliedWatermark && effect.previousUnreadAssistant && !next.unreadAssistant) {
+            // Pure text / annotation consumption. Older jobs predate turnCountAfter; appliedWatermark is the consumed
+            // turnCount for them, so this fallback remains conservative. Only roll the watermark back while the topic
+            // still sits exactly at this job's post-consumption state; never move below newer legitimate progress.
+            const turnBaseline = effect.turnCountAfter ?? effect.appliedWatermark;
+            const newerRoundArrived = original.turnCount > turnBaseline;
+            const watermarkProgressed = currentWatermark > effect.appliedWatermark;
+            const newerProgress = newerRoundArrived || watermarkProgressed;
+            if (newerProgress) pureProgressProtected = true;
+            // Terminal failure must still surface a capsule/recovery affordance even when progress is preserved.
+            if (!next.unreadAssistant) {
               next.unreadAssistant = true;
               next.settledAt = null;
               changed = true;
             }
-            if (currentWatermark === effect.appliedWatermark && effect.previousWatermark !== effect.appliedWatermark) {
+            if (!newerProgress && currentWatermark === effect.appliedWatermark && effect.previousWatermark !== effect.appliedWatermark) {
               if (effect.previousWatermark > 0) next.consumedUpToRoundSeq = effect.previousWatermark;
               else delete next.consumedUpToRoundSeq;
               changed = true;
@@ -2603,7 +2674,7 @@ export function createQaV3Handlers(options: QaV3Options) {
             updatedAt: Math.max(maxUpdated, normalized.updatedAt + 1, at),
           };
           if (current.previousReadUpToSeq !== undefined && current.appliedReadUpToSeq !== undefined
-            && qaReadUpToSeq(normalized) === current.appliedReadUpToSeq) {
+            && !pureProgressProtected && qaReadUpToSeq(normalized) === current.appliedReadUpToSeq) {
             nextQa.readUpToSeq = current.previousReadUpToSeq;
           }
           nextQa.review = deriveReview(nextQa, nextQa.updatedAt, normalized.review.alertRevision);
@@ -2674,10 +2745,72 @@ export function createQaV3Handlers(options: QaV3Options) {
       let reconciledQa: QaDoc = docs.qa;
       if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
       if (docs.qa && docs.qa.archivedAt === null) {
-        const applied = applyBatchQaState(
-          docs.qa, new Set(current.cardIds), nextChoices, current.consumeUnreadUpToSeq, at,
-        );
-        if (applied.changed) reconciledQa = applied.doc;
+        if (current.kind === "text" && current.topicEffects.every(effect => effect.submittedCardIds.length === 0)) {
+          // R184 r2 M3 late-success guard: converge the task to sent, but never let its stale cursor consume a newer
+          // assistant round or overwrite further legitimate watermark progress that terminal-failure rollback protected.
+          // Re-apply only topics still at this task's admission turn baseline and not advanced beyond its applied watermark.
+          const normalizedResult = normalizeForNow(docs.qa, at);
+          const normalized = normalizedResult.doc;
+          const topics: Record<string, QaTopic> = { ...normalized.topics };
+          let anyTopicChanged = false;
+          let anyEligibleBaseline = false;
+          let anyProtectedProgress = false;
+          let maxUpdated = normalized.updatedAt;
+          for (const effect of current.topicEffects) {
+            const original = topics[effect.topicId];
+            if (!original) continue;
+            const turnBaseline = effect.turnCountAfter ?? effect.appliedWatermark;
+            const currentWatermark = original.consumedUpToRoundSeq ?? 0;
+            if (original.turnCount > turnBaseline || currentWatermark > effect.appliedWatermark) {
+              anyProtectedProgress = true;
+              continue;
+            }
+            if (original.turnCount !== turnBaseline) continue;
+            anyEligibleBaseline = true;
+            let next: QaTopic = { ...original };
+            let changed = false;
+            if (effect.appliedWatermark > 0 && currentWatermark !== effect.appliedWatermark) {
+              next.consumedUpToRoundSeq = effect.appliedWatermark;
+              changed = true;
+            }
+            if (next.unreadAssistant) {
+              next.unreadAssistant = false;
+              changed = true;
+            }
+            if (!changed) continue;
+            const updated = Math.max(at, normalized.updatedAt + 1, original.updatedAt + 1);
+            next = {
+              ...next,
+              settledAt: original.settledAt ?? at,
+              revision: original.revision + 1,
+              updatedAt: updated,
+            };
+            topics[effect.topicId] = next;
+            anyTopicChanged = true;
+            maxUpdated = Math.max(maxUpdated, updated);
+          }
+          if (anyTopicChanged || normalizedResult.changed) {
+            let nextQa: QaDoc = anyTopicChanged ? {
+              ...normalized, topics,
+              revision: normalized.revision + 1,
+              updatedAt: Math.max(maxUpdated, normalized.updatedAt + 1, at),
+            } : normalized;
+            // Restore the original task's cumulative cursor only when no affected topic moved on. Any protected newer
+            // progress keeps the current cursor exactly as M3 left it; explicit later user actions own consumption.
+            if (anyEligibleBaseline && !anyProtectedProgress && current.appliedReadUpToSeq !== undefined) {
+              const desiredCursor = Math.max(qaReadUpToSeq(nextQa), current.appliedReadUpToSeq);
+              if (desiredCursor !== qaReadUpToSeq(nextQa)) nextQa.readUpToSeq = desiredCursor;
+            }
+            nextQa.review = deriveReview(nextQa, nextQa.updatedAt, normalized.review.alertRevision);
+            assertQaDocSize(nextQa);
+            reconciledQa = validateWorkingQaDoc(nextQa);
+          }
+        } else {
+          const applied = applyBatchQaState(
+            docs.qa, new Set(current.cardIds), nextChoices, current.consumeUnreadUpToSeq, at,
+          );
+          if (applied.changed) reconciledQa = applied.doc;
+        }
       }
       const sentAt = at;
       const reconciledJobs: QaOutboxJob[] = [];
@@ -2812,17 +2945,20 @@ export function createQaV3Handlers(options: QaV3Options) {
           const at = now();
           const previousReadUpToSeq = qaReadUpToSeq(stored);
           const applied = applyBatchQaState(stored, new Set<string>(), null, cursor, at);
+          const nextDoc = applied.changed ? applied.doc : stored;
           const appended = appendOutboxJob(outbox, agentId, {
             kind: "text", messageId, queuedPayloadText, createdAt: at, submittedAt,
             cardIds: [], ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
             previousReadUpToSeq, appliedReadUpToSeq: qaReadUpToSeq(applied.doc),
             ...(effectiveFollowTopicId !== undefined ? { followTopicId: effectiveFollowTopicId } : {}), payloadHash: wirePayloadHash, topicEffects: applied.effects,
+            // M1: capture even when applied.effects is empty so queued/sent merges can detect later assistant progress.
+            replayProgressFingerprint: pureTextProgressFingerprint(nextDoc),
             ...(input.recovery !== undefined ? { recovery: input.recovery } : {}),
           });
-          const patch = qaPersistencePatch(agentId, applied.changed ? applied.doc : stored, appended.doc, docs.legacyOutboxKey, qaOutboxAdmissionReserve(appended.doc));
+          const patch = qaPersistencePatch(agentId, nextDoc, appended.doc, docs.legacyOutboxKey, qaOutboxAdmissionReserve(appended.doc));
           await t.write(patch);
           return {
-            kind: "new" as const, job: appended.job, doc: applied.changed ? applied.doc : stored,
+            kind: "new" as const, job: appended.job, doc: nextDoc,
             changed: applied.changed, revision: applied.topicRevision, effective: effectiveReviewOfDoc(applied.doc, at),
           };
         });
@@ -3272,7 +3408,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (ephemeralArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
   };
 
-  return { bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries } };
+  return { bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose, _internal: { normalizeForNow, evictProcessed, readTurnEntries } };
 }
 
 export function createQaV3Server(server: PluginServerContext, options: QaV3Options) {

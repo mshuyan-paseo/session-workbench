@@ -339,6 +339,10 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     }),
     onChoicesChanged: (agentId: string) => { void qa.reconcileChoices(agentId).catch(() => {}); },
     onDeliveryStateChanged: (agentId: string) => { void qa.reconcileChoices(agentId).catch(() => {}); },
+    augmentSingleSubmit: async (agentId, recordedDoc, card, submission, at) => {
+      const augmented = await qa.augmentSingleChoiceSubmitStageOne(agentId, recordedDoc, card, submission, at);
+      return augmented?.patch;
+    },
   });
   await qa.bind(paseo.api as any);
   const request = {

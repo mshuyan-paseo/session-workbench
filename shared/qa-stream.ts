@@ -74,6 +74,42 @@ export function advanceQaReadUpToSeq(current: number | undefined, candidate: num
   return Math.max(a, b);
 }
 
+/**
+ * R184 r2 M2: the single shared explicit-consumption watermark rule used by BOTH submit_batch/QA submit_choice and
+ * the timeline ChoiceCard / legacy choices.submit path. The watermark is a monotonic max register:
+ *  - only cards with a persisted positive round binding can prove their round;
+ *  - every still-unsubmitted awaiting sibling caps advancement at (its round - 1);
+ *  - legacy/unknown bindings without roundSeq fail closed and never advance the watermark.
+ */
+export function advanceQaConsumedWatermarkForExplicitCards(
+  topic: Pick<QaTopic, "turnCount" | "cardBindings" | "consumedUpToRoundSeq">,
+  submittedIds: readonly string[],
+  remainingIds: readonly string[],
+): number {
+  const previous = typeof topic.consumedUpToRoundSeq === "number" && Number.isFinite(topic.consumedUpToRoundSeq)
+    ? Math.max(0, Math.floor(topic.consumedUpToRoundSeq)) : 0;
+  if (submittedIds.length === 0) return previous;
+  const bindingRound = new Map<string, number>();
+  for (const binding of topic.cardBindings) {
+    if (typeof binding.roundSeq === "number" && Number.isInteger(binding.roundSeq) && binding.roundSeq >= 1) {
+      bindingRound.set(binding.cardId, Math.min(topic.turnCount, binding.roundSeq));
+    }
+  }
+  let submittedMax = 0;
+  for (const id of submittedIds) {
+    const round = bindingRound.get(id);
+    if (round === undefined) return previous;
+    submittedMax = Math.max(submittedMax, round);
+  }
+  let cap = topic.turnCount;
+  for (const id of remainingIds) {
+    const round = bindingRound.get(id);
+    if (round === undefined) return previous;
+    cap = Math.min(cap, Math.max(0, round - 1));
+  }
+  return Math.max(previous, Math.min(topic.turnCount, submittedMax, cap));
+}
+
 export function withQaReadUpToSeq<T extends Pick<QaDoc, "readUpToSeq">>(doc: T, upTo: number): T {
   const next = advanceQaReadUpToSeq(doc.readUpToSeq, upTo);
   return { ...doc, readUpToSeq: next };

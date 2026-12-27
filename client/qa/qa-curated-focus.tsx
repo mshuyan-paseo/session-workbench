@@ -107,8 +107,8 @@ function sameDraftState(a: QaFocusCardDraftState, b: QaFocusCardDraftState): boo
  *  - in-session retention: initial snapshot ∪ new arrivals stay on this screen after explicit completion (已提交/已读);
  *  - every card is a local draft form; the bottom 发送 is the only send outlet -> qa.control submit_batch;
  *  - no implicit markRead (scroll/leave/select are inert); explicit 发送 / ✓已读 are the only consumption buttons;
- *  - success never remounts/resets the ScrollView or auto-scrolls; R184 amendment removed the floating
- *    "待处理 N 项 · 下一项 ↓" locator entirely and restored the original unobstructed top padding.
+ *  - success never remounts/resets the ScrollView or auto-scrolls; R184 amendment removed the legacy floating
+ *    pending-locator entirely and restored the original unobstructed top padding.
  */
 export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, runtime }: QaFocusScreenProps) {
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
