@@ -7,11 +7,13 @@ import {
   QA_TOPICS_METADATA_KEY,
   deriveReview,
   parseQaStoredProjection,
+  qaOutboxJobSchema,
+  qaOutboxTopicEffectSchema,
   qaSubmitBatchInputSchema,
   type QaDoc,
   type QaTopic,
 } from "../../shared/qa-contract.ts";
-import { QA_IMAGE_SUBMISSIONS_METADATA_KEY, readQaImageSubmissions } from "../../server/qa/image-submissions.ts";
+import { QA_IMAGE_SUBMISSIONS_METADATA_KEY, qaImageSubmissionRecordSchema, readQaImageSubmissions } from "../../server/qa/image-submissions.ts";
 
 /**
  * R191 → v0.8.12 Rule A (red baseline before production implementation):
@@ -271,7 +273,7 @@ test("V0812-RA-S3 分支3：从未触碰的默认卡+未填必填卡 + 纯文字
   } finally { await h.dispose(); }
 });
 
-test("V0812-RA-S4 分支3 纯图片+未触碰默认卡：图片真实送达、卡原子 superseded、ledger 记录 supersedeCardIds、actionable=0", async () => {
+test("V0812-RA-S4 分支3 纯图片+未触碰默认卡：图片真实送达、卡原子 superseded、ledger 区分 requested 与 resolved 实际收口、actionable=0", async () => {
   let now = NOW0;
   const h = await createQaHarness({ now: () => now });
   try {
@@ -299,7 +301,9 @@ test("V0812-RA-S4 分支3 纯图片+未触碰默认卡：图片真实送达、�
     assert.equal(after.choices.cards["c-1"]!.resolved?.reason, "superseded");
     const record = after.ledger.submissions.find(item => item.submissionId === "qisv0812scenario40001");
     assert.ok(record && record.status === "sent");
-    assert.deepEqual(record.supersedeCardIds, ["c-1"], "账本持久化 supersedeCardIds 供冷重启/迟到成功同事务收口");
+    assert.deepEqual((record as any).requestedSupersedeCardIds, ["c-1"], "账本 requested 审计候选");
+    assert.deepEqual((record as any).resolvedSupersededCardIds, ["c-1"], "账本 resolved 记录实际收口事实供冷重启/迟到成功使用");
+    assert.equal((record as any).supersedeCardIds, undefined, "不再写含义含糊的请求全集字段");
     assert.equal(after.qa.topics["qa-1"]!.awaiting, null);
     assert.equal(after.qa.topics["qa-1"]!.unreadAssistant, false);
     assert.ok(after.qa.topics["qa-1"]!.settledAt !== null);
@@ -348,4 +352,254 @@ test("V0812-RA-S5 旧版未接管 legacy 卡片：随追问原子收口为 answe
     assert.equal(again.card?.state, "resolved");
     assert.equal(h.paseo.calls.send.length, 1, "resolve 幂等零重发");
   } finally { await h.dispose(); }
+});
+
+const outboxOf = (h: Awaited<ReturnType<typeof createQaHarness>>) => {
+  const meta = h.paseo.metadataOf("a1") as Record<string, any>;
+  return meta[QA_STATE_METADATA_KEY]?.outbox ?? meta[OUTBOX_KEY] ?? null;
+};
+
+async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(4);
+  }
+  throw new Error(`waitUntil timeout: ${label}`);
+}
+
+test("V0812-RA-S6 F-01 迟到成功不得抹掉之后明确提交又失败的卡：旧失败任务迟到仅收敛本次真正可收口的兄弟卡，较新失败尝试保持 send_failed 且主题仍 actionable", async () => {
+  let now = NOW0;
+  const h = await createQaHarness({ now: () => now, queueSendTimeoutMs: 40, queueRetryDelaysMs: [] });
+  try {
+    seed(h, [topic(1, {
+      unreadAssistant: true, title: "旧失败迟到 × 新明确提交失败",
+      awaiting: { cardIds: ["c-1", "c-2"], expiresAt: NOW0 + TTL },
+      cardBindings: [
+        { cardId: "c-1", callId: "call-1", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+        { cardId: "c-2", callId: "call-2", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+      ],
+    })], [card("c-1"), card("c-2")]);
+    now += 100;
+    let releaseOld: (() => void) | undefined;
+    let call = 0;
+    h.paseo.setSendImpl(() => {
+      call += 1;
+      if (call === 1) return new Promise<void>((resolve) => { releaseOld = resolve; });
+      return Promise.reject(new Error("host rejected newer explicit card submit"));
+    });
+    const old = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [], text: "旧追问，传输悬挂迟到成功", supersedeCardIds: ["c-1", "c-2"] });
+    assert.equal(old.ok, true, JSON.stringify(old));
+    assert.equal(old.delivery, "queued");
+    await waitUntil(() => outboxOf(h)?.jobs?.find((j: any) => j.jobId === "qj-1")?.status === "failed", "qj-1 terminal failed rollback");
+    let probe = stateOf(h);
+    assert.deepEqual(probe.qa.topics["qa-1"]!.awaiting?.cardIds, ["c-1", "c-2"], "旧任务失败先回翻两卡");
+    assert.equal(probe.choices.cards["c-1"]!.resolved ?? null, null);
+    assert.equal(probe.choices.cards["c-2"]!.resolved ?? null, null);
+
+    now += 100;
+    const newer = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["opt-a"] }] });
+    assert.equal(newer.ok, true, JSON.stringify(newer));
+    assert.equal(newer.delivery, "queued");
+    await waitUntil(() => outboxOf(h)?.jobs?.find((j: any) => j.jobId === "qj-2")?.status === "failed"
+      && stateOf(h).choices.cards["c-1"]!.submission?.delivery === "failed", "newer explicit c-1 submit deterministically failed");
+    probe = stateOf(h);
+    assert.equal(probe.choices.cards["c-1"]!.submission?.sendFailed, true);
+    assert.deepEqual(probe.choices.cards["c-1"]!.submission?.selectedIds, ["opt-a"]);
+    assert.deepEqual(probe.qa.topics["qa-1"]!.awaiting?.cardIds, ["c-1", "c-2"], "新提交失败后 c-1 失败态与 c-2 待确认均保留");
+    const failedMessageId = probe.choices.cards["c-1"]!.submission!.messageId;
+    const failedActionable = probe.qa.review.actionableCount;
+    assert.equal(failedActionable, 1, "失败后主题仍 actionable");
+
+    now += 100;
+    releaseOld?.();
+    await waitUntil(() => outboxOf(h)?.jobs?.find((j: any) => j.jobId === "qj-1")?.status === "sent", "old transport late success converges qj-1 sent");
+    const after = stateOf(h);
+    const c1 = after.choices.cards["c-1"]!;
+    assert.equal(c1.submission?.delivery, "failed", "旧迟到成功绝不覆盖 c-1 之后较新的明确提交");
+    assert.equal(c1.submission?.sendFailed, true);
+    assert.equal(c1.submission?.messageId, failedMessageId);
+    assert.deepEqual(c1.submission?.selectedIds, ["opt-a"]);
+    assert.equal(c1.resolved ?? null, null, "带失败 submission 的 c-1 不会被旧任务伪造成 superseded");
+    assert.equal(after.choices.cards["c-2"]!.resolved?.reason, "superseded", "同旧任务且仍无 submission 的 c-2 可诚实收敛");
+    assert.deepEqual(after.qa.topics["qa-1"]!.awaiting?.cardIds, ["c-1"], "QA 主题必须保留较新的失败卡 c-1");
+    assert.equal(after.qa.review.pendingCount, 1, "胶囊/侧栏待确认不得被旧迟到成功清零");
+    assert.equal(after.qa.review.actionableCount, 1);
+    assert.equal(h.paseo.calls.send.length, 2, "旧迟到成功绝不重发或改写新尝试");
+    await h.dispose();
+  } catch (error) {
+    await h.dispose().catch(() => {});
+    throw error;
+  }
+});
+
+test("V0812-RA-S7 F-02 纯图片追问不得用请求全集吞掉 send_failed 显式回答：仅实际 resolvedIds 收口，失败卡保持 awaiting/失败态，账本区分 requested/resolved", async () => {
+  let now = NOW0;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    const img = pngImage(7);
+    seed(h, [topic(1, {
+      unreadAssistant: true, title: "失败卡 + 未触碰默认卡",
+      awaiting: { cardIds: ["c-1", "c-2"], expiresAt: NOW0 + TTL },
+      cardBindings: [
+        { cardId: "c-1", callId: "call-1", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+        { cardId: "c-2", callId: "call-2", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+      ],
+    })], [card("c-1"), card("c-2")]);
+    now += 100;
+    h.paseo.failNextSend("c-1 explicit submit rejected");
+    const first: any = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["opt-a"] }] });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    await waitUntil(() => stateOf(h).choices.cards["c-1"]!.submission?.delivery === "failed" && stateOf(h).choices.cards["c-1"]!.submission?.sendFailed === true, "c-1 send_failed rollback");
+    now += 100;
+    const res: any = await h.callControl({
+      agentId: "a1", action: "submit_batch", cards: [], text: "只看图追问，不替你重试失败的回答",
+      images: [img], submissionId: "qisv0812scenario70001", supersedeCardIds: ["c-1", "c-2"],
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.delivery, "sent");
+    assert.equal(res.remainingActionable, 1, "仍有失败卡 c-1 待用户处理");
+    assert.deepEqual(res.resolvedSupersededCardIds, ["c-2"], "回执只报告本次实际收口的卡");
+    await waitForSendCount(h, 2);
+    const sent: any = h.paseo.calls.send[h.paseo.calls.send.length - 1];
+    assert.equal(sent.text, "只看图追问，不替你重试失败的回答");
+    assert.equal(sent.images?.length, 1);
+    const after = stateOf(h);
+    const c1 = after.choices.cards["c-1"]!;
+    assert.equal(c1.submission?.delivery, "failed", "显式回答的失败提交完整保留");
+    assert.equal(c1.submission?.sendFailed, true);
+    assert.deepEqual(c1.submission?.selectedIds, ["opt-a"]);
+    assert.equal(c1.resolved ?? null, null, "禁止写入 superseded 终态");
+    assert.equal(after.choices.cards["c-2"]!.submission, null);
+    assert.equal(after.choices.cards["c-2"]!.resolved?.reason, "superseded", "未触碰且无 submission 的 c-2 才可收口");
+    assert.deepEqual(after.qa.topics["qa-1"]!.awaiting?.cardIds, ["c-1"], "QA 主题 awaiting 仅剩失败卡");
+    assert.equal(after.qa.review.pendingCount, 1);
+    assert.equal(after.qa.review.actionableCount, 1);
+    const record: any = after.ledger.submissions.find(item => item.submissionId === "qisv0812scenario70001");
+    assert.ok(record && record.status === "sent");
+    assert.deepEqual(record.requestedSupersedeCardIds, ["c-1", "c-2"], "账本保留 requested 仅作审计");
+    assert.deepEqual(record.resolvedSupersededCardIds, ["c-2"], "账本 resolved 只记录真正收口事实");
+    assert.equal(record.supersedeCardIds, undefined, "不再用含糊的 supersedeCardIds 把请求全集冒充已收口");
+    await h.dispose();
+  } catch (error) {
+    await h.dispose().catch(() => {});
+    throw error;
+  }
+});
+
+test("V0812-RA-S8 F-02 卡片+图片成功同样只用实际 resolvedIds：提交 c-2 与图片，同时请求 supersede 失败卡 c-1 和未触碰 c-3，只收口 c-3", async () => {
+  let now = NOW0;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    const img = pngImage(8);
+    seed(h, [topic(1, {
+      unreadAssistant: true, title: "卡+图 + 失败卡 + 未触碰卡",
+      awaiting: { cardIds: ["c-1", "c-2", "c-3"], expiresAt: NOW0 + TTL },
+      cardBindings: [
+        { cardId: "c-1", callId: "call-1", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+        { cardId: "c-2", callId: "call-2", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+        { cardId: "c-3", callId: "call-3", turnId: "t-1", attachedAt: NOW0, roundSeq: 1 },
+      ],
+    })], [card("c-1"), card("c-2"), card("c-3")]);
+    now += 100;
+    h.paseo.failNextSend("c-1 rejected");
+    const first: any = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["opt-a"] }] });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    await waitUntil(() => stateOf(h).choices.cards["c-1"]!.submission?.delivery === "failed", "c-1 failed");
+    now += 100;
+    const res: any = await h.callControl({
+      agentId: "a1", action: "submit_batch",
+      cards: [{ cardId: "c-2", actionId: "confirm", selectedIds: ["opt-a"], note: "用户改选 A" }],
+      text: "附带截图说明", images: [img], submissionId: "qisv0812scenario80001", supersedeCardIds: ["c-1", "c-3"],
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.delivery, "sent");
+    assert.equal(res.remainingActionable, 1);
+    assert.deepEqual(res.resolvedSupersededCardIds, ["c-3"]);
+    await waitForSendCount(h, 2);
+    const sent: any = h.paseo.calls.send[h.paseo.calls.send.length - 1];
+    assert.equal((sent.text.match(/<session-workbench-choices submitted>/g) ?? []).length, 1);
+    assert.ok(sent.text.includes('"cardId":"c-2"'));
+    assert.ok(sent.text.includes('"selectedIds":["opt-a"]'));
+    assert.equal(sent.text.includes('"cardId":"c-1"'), false);
+    assert.equal(sent.text.includes('"cardId":"c-3"'), false);
+    assert.equal(sent.images?.length, 1);
+    const after = stateOf(h);
+    assert.equal(after.choices.cards["c-2"]!.submission?.delivery, "sent");
+    assert.deepEqual(after.choices.cards["c-2"]!.submission?.selectedIds, ["opt-a"]);
+    assert.equal(after.choices.cards["c-1"]!.submission?.delivery, "failed", "失败卡 c-1 不得被卡+图成功吞掉");
+    assert.equal(after.choices.cards["c-1"]!.submission?.sendFailed, true);
+    assert.equal(after.choices.cards["c-1"]!.resolved ?? null, null);
+    assert.equal(after.choices.cards["c-3"]!.submission, null);
+    assert.equal(after.choices.cards["c-3"]!.resolved?.reason, "superseded");
+    assert.deepEqual(after.qa.topics["qa-1"]!.awaiting?.cardIds, ["c-1"]);
+    assert.equal(after.qa.review.pendingCount, 1);
+    assert.equal(after.qa.review.actionableCount, 1);
+    const record: any = after.ledger.submissions.find(item => item.submissionId === "qisv0812scenario80001");
+    assert.ok(record && record.status === "sent");
+    assert.deepEqual(record.requestedSupersedeCardIds, ["c-1", "c-3"]);
+    assert.deepEqual(record.resolvedSupersededCardIds, ["c-3"]);
+    await h.dispose();
+  } catch (error) {
+    await h.dispose().catch(() => {});
+    throw error;
+  }
+});
+
+test("V0812-RA-S9 F-05 容量与界面真实可持有卡数同源：supersede 输入/任务/主题效果/账本均取同一常量且覆盖上限，24 张合法默认卡纯追问不再 INVALID_INPUT", async () => {
+  const contract: any = await import("../../shared/qa-contract.ts");
+  const maxCards = contract.QA_MAX_CARDS_PER_BATCH;
+  assert.equal(maxCards, contract.QA_LIMITS.maxActiveTopics * contract.QA_LIMITS.maxAwaitingCardsPerTopic, "统一常量必须等于界面最大活跃主题×每主题可持有待确认卡数");
+  assert.ok(maxCards >= 24, `真实界面可持有至少 24 张，当前统一上限=${maxCards}`);
+  const ids = Array.from({ length: maxCards }, (_, i) => `c-${i + 1}`);
+  const base = { agentId: "a1", action: "submit_batch", cards: [], text: "满屏默认卡只追问", supersedeCardIds: ids };
+  assert.equal(qaSubmitBatchInputSchema.safeParse(base).success, true, `输入 schema 必须接受界面可持有的 ${maxCards} 张`);
+  assert.equal(qaSubmitBatchInputSchema.safeParse({ ...base, supersedeCardIds: [...ids, `c-${maxCards + 1}`] }).success, false, "超过统一上限才拒绝");
+  const effect = { topicId: "qa-1", previousWatermark: 0, appliedWatermark: 0, previousUnreadAssistant: false, previousSettledAt: null, previousAwaitingCardIds: [], submittedCardIds: [], supersededCardIds: ids };
+  assert.equal(qaOutboxTopicEffectSchema.safeParse(effect).success, true, "主题效果 schema 同源上限");
+  const job = { jobId: "qj-1", order: 1, kind: "text", messageId: "m1", queuedPayloadText: "满屏默认卡只追问", createdAt: NOW0, submittedAt: NOW0, status: "queued", attempts: 0, cardIds: [], supersededCardIds: ids, topicEffects: [] };
+  assert.equal(qaOutboxJobSchema.safeParse(job).success, true, "持久 outbox job schema 同源上限");
+  const record = { submissionId: "qisv0812scenario90001", messageId: "m1", contentHash: "a".repeat(64), kind: "image", status: "pending", createdAt: NOW0, updatedAt: NOW0, submittedAt: NOW0, requestedSupersedeCardIds: ids, resolvedSupersededCardIds: ids };
+  assert.equal(qaImageSubmissionRecordSchema.safeParse(record).success, true, "带图账本 schema 同源上限");
+
+  let now = NOW0;
+  const h = await createQaHarness({ now: () => now });
+  try {
+    const topics: QaTopic[] = [];
+    const cards: StoredChoiceCard[] = [];
+    for (let t = 1; t <= 3; t += 1) {
+      const topicIds = Array.from({ length: 8 }, (_, i) => `c-${(t - 1) * 8 + i + 1}`);
+      const topicCards = topicIds.map(id => card(id, { title: `默认卡 ${id}` }));
+      cards.push(...topicCards);
+      topics.push(topic(t, {
+        unreadAssistant: true, awaiting: { cardIds: topicIds, expiresAt: NOW0 + TTL }, cardBindings: topicIds.map(id => ({ cardId: id, callId: `call-${id}`, turnId: `t-${t}`, attachedAt: NOW0 })),
+      }));
+      void topicCards;
+    }
+    const seeded = seed(h, topics, cards);
+    const publicFixture = structuredClone(seeded.doc) as any;
+    for (const t of Object.values(publicFixture.topics) as any[]) delete t.entrySeq;
+    const parsedQa = (await import("../../shared/qa-contract.ts")).qaDocSchema.safeParse(publicFixture);
+    assert.equal(parsedQa.success, true, `3×8=24 张都是合法会话: ${parsedQa.success ? "" : JSON.stringify(parsedQa.error.issues.slice(0, 6))}`);
+    assert.equal(seeded.doc.review.pendingCount, 3);
+    now += 100;
+    const allIds = cards.map(c => c.cardId);
+    const res: any = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [], text: "整屏只追问一句，24 张默认卡不伪造提交", supersedeCardIds: allIds });
+    assert.equal(res.ok, true, `24 张合法默认卡的追问必须被受理而不是 INVALID_INPUT: ${JSON.stringify(res)}`);
+    assert.equal(res.delivery, "queued");
+    assert.equal(res.remainingActionable, 0);
+    assert.deepEqual(res.resolvedSupersededCardIds, allIds, "回执列出全部 24 张实际收口卡");
+    await waitForSendCount(h, 1);
+    assert.equal((h.paseo.calls.send[0] as any).text, "整屏只追问一句，24 张默认卡不伪造提交");
+    const after = stateOf(h);
+    for (const id of allIds) {
+      assert.equal(after.choices.cards[id]!.submission, null, `${id} 不伪造 submission`);
+      assert.equal(after.choices.cards[id]!.resolved?.reason, "superseded", `${id} 原子 superseded`);
+    }
+    assertReviewZero(after.qa, "24-card capacity");
+    await h.dispose();
+  } catch (error) {
+    await h.dispose().catch(() => {});
+    throw error;
+  }
 });

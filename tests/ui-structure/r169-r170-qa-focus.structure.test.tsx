@@ -111,7 +111,7 @@ test("R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填
     if (input.action === "submit_batch") {
       if (fail) throw new Error("提交失败：token=abcdefghijklmnop 模拟错误");
       batchCalls.push(structuredClone(input));
-      return { ok: true, action: "submit_batch", delivery: "sent", messageId: `batch-${batchCalls.length}`, topicRevision: 4, remainingActionable: 1, nextTopicId: "qa-1" };
+      return { ok: true, action: "submit_batch", delivery: "sent", messageId: `batch-${batchCalls.length}`, topicRevision: 4, remainingActionable: 1, nextTopicId: "qa-1", resolvedSupersededCardIds: [...(input.supersedeCardIds ?? [])] };
     }
     throw new Error("unexpected " + input.action);
   };
@@ -159,7 +159,8 @@ test("R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填
   expect(scroll.findAll((n: any) => n.props?.accessibilityLabel === "方案 B" && typeof n.props?.onPress === "function")).toHaveLength(0);
   await unmountStructure(r);
 
-  // 重新进入（模拟下一次用户访问）：未触碰卡已不在待处理列表；换成用户主动填选路径时仍走同一唯一发送正常提交选中项。
+  // S-03：此结构夹具的 RPC 替身不落盘，重挂仍使用未变更的原始 meta/choices；它只验证“用户主动触碰填选”仍走同一唯一发送并正常提交，
+  // 不冒充服务端 supersede 收口后的重开快照（真实收口后重开为空由真实 Edge V0812-EDGE-RA3/RA5 与真实 Node RA-S3/RA6 覆盖）。
   openAgent.mockClear();
   const r2 = await renderStructure(h(QaFocusScreen, {
     agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
@@ -177,6 +178,7 @@ test("R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填
   expect(batchCalls[1]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"] }] });
   expect(batchCalls[1].text).toBeUndefined();
   expect(batchCalls[1].supersedeCardIds).toBeUndefined();
+  assertCleanStructure(r2.toJSON());
   await unmountStructure(r2);
   // Retryable failure keeps inline sanitized error at page level; content is not cleared.
   setAgent({ "session-workbench-qa": meta, [CHOICES_METADATA_KEY]: choices });

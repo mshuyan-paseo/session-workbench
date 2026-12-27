@@ -63,6 +63,12 @@ export const QA_LIMITS = {
   maxTopicSeq: 999_999_999,
 } as const;
 
+/**
+ * F-05：一次规则 A 批次可携带的卡片 ID 上限 = 界面合法可持有的最大待确认卡数（全部活跃主题 × 每主题 awaiting 上限）。
+ * 输入 cards/supersedeCardIds、outbox job/effect 与带图账本全部引用这一个常量，禁止再散落数字上限。
+ */
+export const QA_MAX_CARDS_PER_BATCH = QA_LIMITS.maxActiveTopics * QA_LIMITS.maxAwaitingCardsPerTopic;
+
 const safeNonNegInt = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const safePosInt = z.number().int().positive().max(QA_LIMITS.maxTopicSeq);
 export const qaTopicIdSchema = z.string().regex(/^qa-[1-9]\d{0,8}$/);
@@ -340,12 +346,12 @@ export const qaOutboxTopicEffectSchema = z.object({
   previousUnreadAssistant: z.boolean(),
   previousSettledAt: safeNonNegInt.nullable(),
   previousAwaitingCardIds: z.array(qaCardIdSchema).max(QA_LIMITS.maxAwaitingCardsPerTopic),
-  submittedCardIds: z.array(qaCardIdSchema).max(20),
+  submittedCardIds: z.array(qaCardIdSchema).max(QA_MAX_CARDS_PER_BATCH),
   /**
    * v0.8.12 规则 A：本任务在同事务中收口为 superseded（未触碰/未填且未被用户提交）的卡片 ID；
-   * 提交回执或宿主终态失败时可精确回翻这些卡片为待确认，迟到成功时可重新原子收口。
+   * 仅记录本次真正 resolved 的卡片；提交回执或宿主终态失败时可精确回翻这些卡片为待确认，迟到成功时可重新原子收口。
    */
-  supersededCardIds: z.array(qaCardIdSchema).max(20).optional(),
+  supersededCardIds: z.array(qaCardIdSchema).max(QA_MAX_CARDS_PER_BATCH).optional(),
   /** R184 r2 M3: topic.turnCount at the moment this job consumed it; newer rounds protect failure rollback. */
   turnCountAfter: safePosInt.optional(),
 }).strict().superRefine((e, ctx) => {
@@ -392,9 +398,9 @@ export const qaOutboxJobSchema = z.object({
   /** Number of automatic retries already consumed (0 on first attempt). */
   attempts: safeNonNegInt.max(100),
   nextAttemptAt: safeNonNegInt.optional(),
-  cardIds: z.array(qaCardIdSchema).max(20),
+  cardIds: z.array(qaCardIdSchema).max(QA_MAX_CARDS_PER_BATCH),
   /** v0.8.12 规则 A：随本任务原子收口的未触碰卡片 ID（可为纯文字/纯图片任务；cardIds 仍只表示真正提交的卡）。 */
-  supersededCardIds: z.array(qaCardIdSchema).max(20).optional(),
+  supersededCardIds: z.array(qaCardIdSchema).max(QA_MAX_CARDS_PER_BATCH).optional(),
   consumeUnreadUpToSeq: safeNonNegInt.optional(),
   /** Exact cumulative-read cursor before/after first-phase consumption; terminal failure restores it when unchanged. */
   previousReadUpToSeq: safeNonNegInt.optional(),
@@ -1221,11 +1227,11 @@ export const qaSubmitBatchImageSchema = z.object({
 });
 export type QaSubmitBatchImage = z.output<typeof qaSubmitBatchImageSchema>;
 
-/** R174 r2: 0..20 filled cards + optional annotations/composer text + optional pure-Q&A read cursor. */
+/** R174 r2 → F-05: 0..QA_MAX_CARDS_PER_BATCH filled cards + optional annotations/composer text + optional pure-Q&A read cursor. */
 export const qaSubmitBatchInputSchema = z.object({
   agentId: qaAgentIdSchema,
   action: z.literal("submit_batch"),
-  cards: z.array(qaSubmitBatchCardSchema).max(20),
+  cards: z.array(qaSubmitBatchCardSchema).max(QA_MAX_CARDS_PER_BATCH),
   text: z.string().max(32000).optional(),
   consumeUnreadUpToSeq: safeNonNegInt.optional(),
   /** R184 optional client retry snapshot; never alters the wire payload (text remains the exact queuedPayloadText source). */
@@ -1236,7 +1242,7 @@ export const qaSubmitBatchInputSchema = z.object({
    * v0.8.12 规则 A：用户从未触碰/未填写的待处理卡片 ID，随本次追问文字/批注/图片在同一原子事务里收口为终态，
    * 绝不伪造用户点击（不产生 <session-workbench-choices submitted> 选择记录）。旧客户端缺省保持原行为。
    */
-  supersedeCardIds: z.array(qaCardIdSchema).max(20).optional(),
+  supersedeCardIds: z.array(qaCardIdSchema).max(QA_MAX_CARDS_PER_BATCH).optional(),
   /**
    * R185 r2：客户端为“本次用户发送意图”生成的稳定提交标识。同一次提交的所有重试必须复用同一标识；
    * 成功后再次发送相同内容或确定性失败后改内容才换新标识。旧调用方缺省时服务端按兼容规则分配。
@@ -1364,6 +1370,11 @@ export const qaReceiptSuccessSchema = z.object({
   /** R185 r2: "unknown" = 已持久记录、结果待确认（非失败）；客户端保留冻结内容并按同一 submissionId 查询/重试。 */
   delivery: z.enum(["pending", "queued", "sent", "failed", "unknown"]).optional(), messageId: z.string().min(1).max(300).optional(),
   submissionId: z.string().regex(QA_IMAGE_SUBMISSION_ID_REGEX).optional(),
+  /**
+   * F-02/F-03：submit_batch / reconcile_pending_image 回执只携带服务端本次真正从待确认收口为终态的卡片 ID
+   * （resolvedSupersededCardIds / resolvedSupersededCardIds）。客户端只能用此权威集合清理与判定自动回主。
+   */
+  resolvedSupersededCardIds: z.array(qaCardIdSchema).max(QA_MAX_CARDS_PER_BATCH).optional(),
 }).strict();
 
 export const qaControlOutputSchema = z.union([

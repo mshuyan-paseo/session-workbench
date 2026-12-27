@@ -163,6 +163,10 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
     return (cardId: string) => (bound.has(cardId) ? "superseded" : "answered_in_chat");
   };
 
+  /** F-02：只读请求侧候选（兼容早期草稿账本的旧字段别名），绝不把请求集合当实际收口结果。 */
+  const requestedSupersedeIdsOf = (record: Pick<QaImageSubmissionRecord, "requestedSupersedeCardIds" | "supersedeCardIds">): string[] =>
+    [...new Set(record.requestedSupersedeCardIds ?? record.supersedeCardIds ?? [])];
+
   const imageBatchReceipt = (
     agentId: string,
     doc: QaDoc | null,
@@ -170,6 +174,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
     topicRevisionHint?: number,
     delivery: "sent" | "queued" | "unknown" = "sent",
     submissionId?: string,
+    resolvedSupersededCardIds?: readonly string[],
   ): QaControlOutput => {
     const at = deps.now();
     if (doc) deps.scheduleExpiry(agentId, doc);
@@ -185,6 +190,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       topicRevision,
       ...(nextTopicId !== null ? { nextTopicId } : {}),
       ...(submissionId !== undefined ? { submissionId } : {}),
+      ...(resolvedSupersededCardIds !== undefined ? { resolvedSupersededCardIds: [...resolvedSupersededCardIds] } : {}),
     };
   };
 
@@ -238,10 +244,11 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
     agentId: string,
     record: Pick<QaImageSubmissionRecord, "submissionId" | "messageId" | "kind" | "cardIds" | "consumeUnreadUpToSeq">,
     opts: { cursorOverride?: number; fromOrphan?: boolean } = {},
-  ): Promise<{ settled: boolean; doc: QaDoc | null; topicRevision: number }> => {
+  ): Promise<{ settled: boolean; doc: QaDoc | null; topicRevision: number; resolvedSupersededCardIds: string[] }> => {
     let settledDoc: QaDoc | null = null;
     let settled = false;
     let topicRevision = 1;
+    let resolvedSupersedeIds: string[] = [];
     await deps.tx.run(agentId, async t => {
       const fresh = await deps.refreshAgent(agentId);
       if (!fresh) return;
@@ -278,9 +285,12 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         ...(wasAbandoned && opts.fromOrphan === true ? { lateSettledAfterAbandon: true } : {}),
       };
       delete sentRecord.failureReason;
-      const patch: Record<string, unknown> = {
-        [QA_IMAGE_SUBMISSIONS_METADATA_KEY]: putQaImageSubmission(ledger, sentRecord, at),
-      };
+      delete sentRecord.supersedeCardIds;
+      const requestedSupersedeIds = requestedSupersedeIdsOf(existing);
+      if (requestedSupersedeIds.length > 0) {
+        sentRecord.requestedSupersedeCardIds = requestedSupersedeIds;
+        sentRecord.resolvedSupersededCardIds = [];
+      }
       let nextChoices: ChoicesDoc | null = docs.choices;
       const settledCardIds = new Set<string>();
       if (existing.kind === "cards" && existing.cardIds && existing.cardIds.length > 0 && docs.choices && docs.choices.archivedAt === null) {
@@ -307,15 +317,20 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         }
       }
       // v0.8.12 规则 A：未触碰卡片与带图提交的 sent 落盘在同一事务里收口为终态（绝不写伪造 submission/selectedIds）。
-      if ((existing.supersedeCardIds?.length ?? 0) > 0 && nextChoices && nextChoices.archivedAt === null) {
-        const resolved = resolveSupersededChoiceCards(nextChoices, existing.supersedeCardIds!, at, {
+      if (requestedSupersedeIds.length > 0 && nextChoices && nextChoices.archivedAt === null) {
+        const resolved = resolveSupersededChoiceCards(nextChoices, requestedSupersedeIds, at, {
           reasonForCardId: supersedeReasonForQa(docs.qa),
         });
         if (resolved.changed) nextChoices = resolved.doc;
+        resolvedSupersedeIds = resolved.resolvedIds;
+        sentRecord.resolvedSupersededCardIds = [...resolvedSupersedeIds];
       }
+      const patch: Record<string, unknown> = {
+        [QA_IMAGE_SUBMISSIONS_METADATA_KEY]: putQaImageSubmission(ledger, sentRecord, at),
+      };
       if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
       const effectiveCursor = opts.cursorOverride ?? existing.consumeUnreadUpToSeq ?? record.consumeUnreadUpToSeq;
-      const applied = deps.applyBatchQaState(docs.qa, settledCardIds, nextChoices, effectiveCursor, at, new Set(existing.supersedeCardIds ?? []));
+      const applied = deps.applyBatchQaState(docs.qa, settledCardIds, nextChoices, effectiveCursor, at, new Set(resolvedSupersedeIds));
       topicRevision = applied.topicRevision;
       settledDoc = applied.doc;
       if (applied.changed || settledCardIds.size > 0) {
@@ -333,7 +348,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         pureTransports.delete(key);
       }
     }
-    return { settled, doc: settledDoc, topicRevision };
+    return { settled, doc: settledDoc, topicRevision, resolvedSupersededCardIds: resolvedSupersedeIds };
   };
 
   /** 服务端统一失败/放弃落盘事务：同步更新账本与仍匹配原 messageId 的 pending 卡为 send_failed。 */
@@ -667,8 +682,11 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             ...(options.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: options.consumeUnreadUpToSeq } : {}),
           };
           delete record.failureReason;
-          if (effectiveSupersede !== undefined) record.supersedeCardIds = effectiveSupersede;
-          else delete record.supersedeCardIds;
+          // F-02：新尝试只重写 requested 候选并清除旧 resolved 事实；绝不写入含糊的旧别名。
+          delete record.supersedeCardIds;
+          delete record.resolvedSupersededCardIds;
+          if (effectiveSupersede !== undefined) record.requestedSupersedeCardIds = effectiveSupersede;
+          else delete record.requestedSupersedeCardIds;
         } else {
           record = {
             submissionId,
@@ -680,7 +698,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             updatedAt: at,
             submittedAt: at,
             ...(options.kind === "cards" && options.cardIds && options.cardIds.length > 0 ? { cardIds: [...options.cardIds] } : {}),
-            ...(effectiveSupersede !== undefined ? { supersedeCardIds: effectiveSupersede } : {}),
+            ...(effectiveSupersede !== undefined ? { requestedSupersedeCardIds: effectiveSupersede } : {}),
             ...(options.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: options.consumeUnreadUpToSeq } : {}),
           };
         }
@@ -734,7 +752,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       );
       runtime.status = "sent";
       delete runtime.commitPending;
-      runtime.final = imageBatchReceipt(runtime.agentId, res.doc, runtime.messageId, res.topicRevision, "sent", runtime.submissionId);
+      runtime.final = imageBatchReceipt(runtime.agentId, res.doc, runtime.messageId, res.topicRevision, "sent", runtime.submissionId, res.resolvedSupersededCardIds);
       settlePureWaiters(runtime);
       if (pureTransports.get(runtime.key) === runtime) pureTransports.delete(runtime.key);
     } catch (error) {
@@ -761,7 +779,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       );
       runtime.status = "sent";
       delete runtime.commitPending;
-      runtime.final = imageBatchReceipt(runtime.agentId, res.doc, runtime.messageId, res.topicRevision, "sent", runtime.submissionId);
+      runtime.final = imageBatchReceipt(runtime.agentId, res.doc, runtime.messageId, res.topicRevision, "sent", runtime.submissionId, res.resolvedSupersededCardIds);
       if (pureTransports.get(runtime.key) === runtime) pureTransports.delete(runtime.key);
     } catch {
       runtime.final = await unknownImageReceipt(runtime.agentId, runtime.messageId, runtime.submissionId);
@@ -900,7 +918,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
           const res = await commitImageSubmissionSentInTx(agentId, record, { cursorOverride: cursor });
           if (res.settled) {
             pureTransports.delete(key);
-            return imageBatchReceipt(agentId, res.doc, record.messageId, res.topicRevision, "sent", record.submissionId);
+            return imageBatchReceipt(agentId, res.doc, record.messageId, res.topicRevision, "sent", record.submissionId, res.resolvedSupersededCardIds);
           }
         }
         existing.text = text;
@@ -918,7 +936,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       if (probed === "delivered" || probed === "queued") {
         const res = await commitImageSubmissionSentInTx(agentId, record, { cursorOverride: cursor });
         if (res.settled) {
-          return imageBatchReceipt(agentId, res.doc, record.messageId, res.topicRevision, "sent", record.submissionId);
+          return imageBatchReceipt(agentId, res.doc, record.messageId, res.topicRevision, "sent", record.submissionId, res.resolvedSupersededCardIds);
         }
       }
     }
@@ -1000,7 +1018,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       }
       const { record, existingSent, alreadyPending } = reservation;
       if (existingSent) {
-        return imageBatchReceipt(agentId, await readFreshQaDoc(agentId), record.messageId, undefined, "sent", record.submissionId);
+        return imageBatchReceipt(agentId, await readFreshQaDoc(agentId), record.messageId, undefined, "sent", record.submissionId, record.resolvedSupersededCardIds ?? []);
       }
       if (kind === "image") {
         return await runPureImageSubmission(agentId, rawInputText ?? QA_IMAGE_DEFAULT_TEXT, cursor, outboundImages, record, alreadyPending);
@@ -1013,6 +1031,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       }
       let capturedDoc: QaDoc | null = null;
       let capturedRevision = 1;
+      let capturedResolvedSupersededIds: string[] = [];
       const hooks: ChoiceBatchStageHooks = {
         ...(followTopicId !== undefined ? { followTopicId } : {}),
         images: outboundImages,
@@ -1032,19 +1051,23 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             deps.warn(`拒绝非孤儿路径把已放弃卡片提交 ${record.submissionId} 覆写为 sent`);
             return undefined;
           }
-          // v0.8.12 规则 A：卡片+图片直发成功时，在同一 ChoicesDoc 写入里把未触碰卡收口为终态（不写伪造提交）。
-          const effectiveSupersede = existing?.supersedeCardIds ?? supersedeCardIds;
-          if (effectiveSupersede.length > 0) {
-            const resolved = resolveSupersededChoiceCards(sentDoc, effectiveSupersede, at, {
+          // v0.8.12 规则 A + F-02：卡片+图片直发成功时，仅以 resolveSupersededChoiceCards 实际返回的 resolvedIds
+          // 作为本次收口事实；请求候选里的 send_failed/已有 submission 卡被跳过，绝不吞掉其显式失败回答。
+          const requestedSupersede = existing ? requestedSupersedeIdsOf(existing) : supersedeCardIds;
+          let resolvedSupersedeIds: string[] = [];
+          if (requestedSupersede.length > 0) {
+            const resolved = resolveSupersededChoiceCards(sentDoc, requestedSupersede, at, {
               reasonForCardId: supersedeReasonForQa(docs.qa),
             });
             if (resolved.changed) {
               Object.assign(sentDoc, { cards: resolved.doc.cards, updatedAt: resolved.doc.updatedAt });
             }
+            resolvedSupersedeIds = resolved.resolvedIds;
           }
+          capturedResolvedSupersededIds = [...resolvedSupersedeIds];
           const applied = deps.applyBatchQaState(
             docs.qa, new Set(sentCards.map(card => card.cardId)), sentDoc,
-            cursor ?? existing?.consumeUnreadUpToSeq, at, new Set(effectiveSupersede),
+            cursor ?? existing?.consumeUnreadUpToSeq, at, new Set(resolvedSupersedeIds),
           );
           capturedDoc = applied.doc;
           capturedRevision = applied.topicRevision;
@@ -1057,6 +1080,14 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
               ...(wasAbandoned && meta?.fromOrphan === true ? { lateSettledAfterAbandon: true } : {}),
             };
             delete sentRecord.failureReason;
+            delete sentRecord.supersedeCardIds;
+            if (requestedSupersede.length > 0) {
+              sentRecord.requestedSupersedeCardIds = [...requestedSupersede];
+              sentRecord.resolvedSupersededCardIds = [...resolvedSupersedeIds];
+            } else {
+              delete sentRecord.requestedSupersedeCardIds;
+              delete sentRecord.resolvedSupersededCardIds;
+            }
             patch[QA_IMAGE_SUBMISSIONS_METADATA_KEY] = putQaImageSubmission(ledger, sentRecord, at);
           }
           return patch;
@@ -1086,7 +1117,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       if (outcome?.ok === true && outcome.delivery === "sent") {
         let doc: QaDoc | null = capturedDoc;
         if (!doc) doc = await readFreshQaDoc(agentId);
-        return imageBatchReceipt(agentId, doc, outcome.messageId, capturedDoc ? capturedRevision : undefined, "sent", record.submissionId);
+        return imageBatchReceipt(agentId, doc, outcome.messageId, capturedDoc ? capturedRevision : undefined, "sent", record.submissionId, capturedResolvedSupersededIds);
       }
       if (outcome?.delivery === "unknown") {
         return await unknownImageReceipt(agentId, outcome.messageId ?? record.messageId, record.submissionId);
@@ -1132,6 +1163,9 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       topicRevision,
       remainingActionable: effective.actionableCount,
       ...(nextTopicId !== null ? { nextTopicId } : {}),
+      ...(res.targetStatus === "sent"
+        ? { resolvedSupersededCardIds: [...(res.targetRecord?.resolvedSupersededCardIds ?? [])] }
+        : {}),
     };
   };
 

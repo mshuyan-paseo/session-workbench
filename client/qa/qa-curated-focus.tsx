@@ -172,7 +172,7 @@ function readImageSubmissionRecordById(
   metadata: Record<string, unknown> | undefined,
   agentId: string,
   submissionId: string,
-): { status: "pending" | "sent" | "failed"; failureReason?: string } | null {
+): { status: "pending" | "sent" | "failed"; failureReason?: string; resolvedSupersededCardIds?: string[] } | null {
   const raw = metadata?.[QA_IMAGE_SUBMISSIONS_METADATA_KEY];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const doc = raw as Record<string, unknown>;
@@ -184,7 +184,9 @@ function readImageSubmissionRecordById(
     if (rec.submissionId !== submissionId) continue;
     if (rec.status !== "pending" && rec.status !== "sent" && rec.status !== "failed") continue;
     const failureReason = typeof rec.failureReason === "string" && rec.failureReason.length > 0 ? rec.failureReason : undefined;
-    return { status: rec.status, ...(failureReason !== undefined ? { failureReason } : {}) };
+    const resolvedSupersededCardIds = Array.isArray(rec.resolvedSupersededCardIds)
+      ? rec.resolvedSupersededCardIds.filter((id): id is string => typeof id === "string") : undefined;
+    return { status: rec.status, ...(failureReason !== undefined ? { failureReason } : {}), ...(resolvedSupersededCardIds !== undefined ? { resolvedSupersededCardIds } : {}) };
   }
   return null;
 }
@@ -431,6 +433,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     action: string; selectedIds: string[]; note?: string; submittedAt: number;
     /** v0.8.12 规则 A：未触碰卡随本次 send 被服务端收口为 superseded/answered_in_chat 的本地乐观终态（绝无提交）。 */
     superseded?: boolean;
+    /** F-04：写入乐观 superseded 时的权威 ChoicesDoc.updatedAt 基线；后续权威回翻撤销该乐观覆盖。 */
+    supersededBaselineUpdatedAt?: number;
     /** R184: only the legacy synchronous success path may mask a stale broadcast failure. Queued failures must show real send_failed. */
     allowOverrideFailed?: boolean;
   }>>({});
@@ -455,14 +459,44 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       return changed && next ? next : prev;
     });
   }, [qaDoc]);
+  // F-04：乐观 superseded 只是短暂等待权威帧的投影，绝不能覆盖服务端真实状态。
+  //  - 权威 ChoicesDoc 已显示该卡为规则 A 终态：删除本地覆盖，直接由权威文档呈现；
+  //  - 权威文档已更新（updatedAt 前进）但该卡不再是终态（典型：后台确定性失败回翻为 awaiting/send_failed）：
+  //    立即删除乐观覆盖，让恢复的原始卡重新可见、可交互、可重试。
+  useEffect(() => {
+    if (!choicesDoc) return;
+    setOptimisticCards(prev => {
+      let changed = false;
+      let next: typeof prev | null = null;
+      for (const [cardId, optimistic] of Object.entries(prev)) {
+        if (!optimistic.superseded) continue;
+        const card = choicesDoc.cards[cardId];
+        const authoritativeTerminal = Boolean(card && !card.submission
+          && (card.resolved?.reason === "superseded" || card.resolved?.reason === "answered_in_chat"));
+        const baseline = optimistic.supersededBaselineUpdatedAt ?? Number.POSITIVE_INFINITY;
+        const rolledBackOrSupersededByAuthority = choicesDoc.updatedAt > baseline && !authoritativeTerminal;
+        if (!authoritativeTerminal && !rolledBackOrSupersededByAuthority) continue;
+        if (!next) next = { ...prev };
+        delete next[cardId];
+        changed = true;
+      }
+      return changed && next ? next : prev;
+    });
+  }, [choicesDoc]);
   const optimisticAppliesTo = useCallback((card: StoredChoiceCard): boolean => {
     const optimistic = optimisticCards[card.cardId];
     if (!optimistic) return false;
-    if (optimistic.superseded) return card.submission === null || card.submission === undefined;
+    if (optimistic.superseded) {
+      if (card.submission !== null && card.submission !== undefined) return false;
+      if (card.resolved !== null && card.resolved !== undefined) return false;
+      // 权威 choices 已前进但仍非终态 → 这是失败回翻/其他权威结果，乐观覆盖立即失效（不等待 effect 清理）。
+      if (choicesDoc && choicesDoc.updatedAt > (optimistic.supersededBaselineUpdatedAt ?? Number.POSITIVE_INFINITY)) return false;
+      return true;
+    }
     if (!card.submission) return true;
     // A background-delivery rollback (send_failed) is authoritative: never mask it with an earlier optimistic tick.
     return card.submission.sendFailed === true && optimistic.allowOverrideFailed === true;
-  }, [optimisticCards]);
+  }, [optimisticCards, choicesDoc]);
   const effectiveCardView = useCallback((card: StoredChoiceCard): ChoiceCardView => {
     const optimistic = optimisticCards[card.cardId];
     if (optimistic?.superseded && optimisticAppliesTo(card)) {
@@ -1197,6 +1231,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const legacyAnswersToConsume = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId, updatedAt: answer.updatedAt }));
     let anyDelivered = false;
     const legacySubmittedIds = new Set<string>();
+    // F-03/F-04：只有服务端回执明确列出的实际收口卡才可被乐观投影、清理或排除出待处理计数。
+    const confirmedSupersedeIds = new Set<string>();
     let legacyAnswersConsumed = 0;
     let v3Accepted = false;
     let anyDeliveryFailure = false;
@@ -1259,6 +1295,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         anyDelivered = true;
         // R184: server first phase already persisted review=0 and returned delivery:"queued" (or idempotent "sent").
         v3Accepted = true;
+        if (Array.isArray(res.resolvedSupersededCardIds)) {
+          for (const cardId of res.resolvedSupersededCardIds) {
+            if (typeof cardId === "string") confirmedSupersedeIds.add(cardId);
+          }
+        }
         if (frozen.hasImages) {
           cleanedSubmissionIdsRef.current.add(frozen.submissionId);
           activeImageSubmissionRef.current = null;
@@ -1267,6 +1308,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         // F-REV-R191-R2-03 / I-5：所有收敛到 sent/queued 的路径统一调用唯一送达清理函数（CAS 清图片/批注/正文/卡片草稿/乐观态）。
         await applyConfirmedSubmissionCleanup({
           frozen,
+          resolvedSupersedeCardIds: [...confirmedSupersedeIds],
+          choicesBaselineUpdatedAt: choicesDoc?.updatedAt ?? 0,
           hostId,
           agentId: resolvedAgentId,
           qaImages,
@@ -1328,11 +1371,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       // 原子设为 answered_in_chat（再次 resolve 幂等零写）；仅 legacy 提交的单在此显式调用 ChoiceService.resolve。
       if (anyDelivered && frozen.legacySupersedeCardIds && frozen.legacySupersedeCardIds.length > 0) {
         for (const cardId of frozen.legacySupersedeCardIds) {
+          if (confirmedSupersedeIds.has(cardId)) continue;
           try {
             const resolveRes: any = await legacyChoicesRpcRef.current({
               agentId: resolvedAgentId, action: "resolve", cardId, reason: "answered_in_chat",
             } as any);
             if (!resolveRes || !resolveRes.card) throw new Error(typeof resolveRes?.error === "string" ? resolveRes.error : "旧版卡片收口失败");
+            confirmedSupersedeIds.add(cardId);
           } catch (resolveError) {
             setError(formatDisplayError(resolveError));
             anyDeliveryFailure = true;
@@ -1344,7 +1389,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       // return to main chat immediately. R185 r2: any still-unsent image, composer text or annotation draft
       // (for example appended while the send was in flight, or edited while a prior submission was pending)
       // forbids auto-leaving; otherwise unmounting would silently discard those unsent bytes.
-      const supersededCardIdSet = new Set(frozen.supersedeCardIds);
+      // F-03：回主判定只认服务端权威实际收口结果；请求候选里被拒绝收口的 send_failed 卡仍在 remaining 中。
+      const supersededCardIdSet = confirmedSupersedeIds;
       const remainingPendingAfterSend = [
         ...visibleEntries.flatMap(entry => activeUnfinishedCardsFor(entry.topic)).filter(card => !submittedIds.has(card.cardId) && !supersededCardIdSet.has(card.cardId)),
         ...legacyActiveUnfinishedCards.filter(card => !legacySubmittedIds.has(card.cardId) && !supersededCardIdSet.has(card.cardId)),
@@ -1374,7 +1420,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       setBusy(null);
       if (shouldAutoLeave) leave();
     }
-  }, [busy, qaImages, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, legacyVisibleCards, legacyActiveUnfinishedCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
+  }, [busy, qaImages, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, legacyVisibleCards, legacyActiveUnfinishedCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, choicesDoc, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
   const reconcilePendingImage = useCallback(async (mode: "check" | "abandon") => {
     if (busy !== null || reconcilingPending !== null) return;
     const targetId = pendingSubmissionIdForActions;
@@ -1400,6 +1446,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           // F-REV-R191-R2-03 / I-5：复用与 sendBatch 完全一致的唯一送达清理函数，连同批注快照与卡片草稿一次清干净。
           await applyConfirmedSubmissionCleanup({
             frozen: active.frozen,
+            resolvedSupersedeCardIds: Array.isArray(res.resolvedSupersededCardIds) ? res.resolvedSupersededCardIds : [],
+            choicesBaselineUpdatedAt: choicesDoc?.updatedAt ?? 0,
             hostId,
             agentId: resolvedAgentId,
             qaImages,
@@ -1435,7 +1483,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     } finally {
       setReconcilingPending(null);
     }
-  }, [busy, reconcilingPending, pendingSubmissionIdForActions, resolvedAgentId, hostId, qaImages, annotationSession, annotationScope, followText, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, cardDrafts]);
+  }, [busy, reconcilingPending, pendingSubmissionIdForActions, resolvedAgentId, hostId, qaImages, annotationSession, annotationScope, followText, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, cardDrafts, choicesDoc]);
 
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
@@ -1572,6 +1620,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const pendingNow = ctx.visibleEntries.flatMap(entry => ctx.pendingCardsFor(entry.topic));
       void applyConfirmedSubmissionCleanup({
         frozen: active.frozen,
+        resolvedSupersedeCardIds: Array.isArray(rec.resolvedSupersededCardIds) ? rec.resolvedSupersededCardIds : [],
+        choicesBaselineUpdatedAt: choicesDoc?.updatedAt ?? 0,
         hostId,
         agentId: resolvedAgentId,
         qaImages: ctx.qaImages,
@@ -1590,7 +1640,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         onCleanupSkips: skipped => { annotationCleanupSkipsRef.current = skipped; },
       });
     }
-  }, [metadata, resolvedAgentId, hostId, busy]);
+  }, [metadata, resolvedAgentId, hostId, busy, choicesDoc]);
 
   const sendBatchRef = useRef<() => Promise<void>>(async () => {});
   sendBatchRef.current = sendBatch;
@@ -2142,6 +2192,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                   ...followAutosize.style,
                   color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: "transparent",
                   borderWidth: 0, paddingHorizontal: compact ? 4 : 6, paddingVertical: compact ? 9 : 7,
+                  // S-01：Web 聚焦不绘制浏览器默认方形黑框；外轮廓只由同一圆角 composer 边框盒承担。
+                  ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0, outlineColor: "transparent", boxShadow: "none" } as any) : null),
                 }}
               />
             </View>

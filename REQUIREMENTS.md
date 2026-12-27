@@ -3392,8 +3392,8 @@
   2. **seq56（新回合实时复位未读）**：`optimisticRead` 记录权威 `confirmedRevision`/`turnCount`/`lastAssistantTurnId` 水位；页面未关时同话题收到新助手回合（revision/turn 增加且 `unreadAssistant=true`）立即复位为未读、✓已读按钮重新可点，无需退出重开。
   3. **seq57 + F-03（客户端单调快照 + 区分在途与权威终态 + 服务端权威去重）**：客户端复用 `docRevision` 只进不退保护与分层锁——仅将真正不可逆的权威终态（`resolved!=null`、`delivery==="sent"`、过期/归档）锁入 `terminalCards`，而 `pending`/`queued` 在途态只防退回裸 `awaiting`、必须允许后续权威 `sent`/`failed` 覆盖（绝不吞掉真实失败回翻、支持同屏重试）；服务端 `reserveImageSubmission` 与 `ChoiceService.submitBatch` 先按最新落盘状态核验 `sent`/`queued`/`resolved`/`expired` 并与 R185 幂等账本统一，保证重复提交零宿主发送、零悬空 pending 账本。
   4. **seq70（禁用无障碍原因与高度稳定）**：默认多选/单选取消到 0 项时，底栏「发送」按钮输出 `accessibilityHint` / `aria-description`（如「请至少勾选一项后再提交」/「请选择一个选项后再提交」），卡片状态槽位 `qa-focus-card-status-slot-*` 固定占位，真实 Edge 下勾选与取消之间卡片高度差 ≤1px 不跳动。
-  5. **「✓ 已读」清零自动回主（真机追加根治；v0.8.12 口径更新见 REQ-93）**：`markVisibleRead` 与 `sendBatch` 共用 `shouldAutoLeaveAfterQaAction` 统一清零判定——所有待标已读目标（含 v3 未读项与 legacy 未读回答）均成功消费、无失败、本页剩余待确认卡为 0、无剩余未读项且无未发草稿时，在 `finally` 立即调用 `leave()` 关闭专注页并返回主聊天；页面仍有未处理待确认卡或标已读失败时留在原位不退出。~~且同时存在纯未读问答与待确认卡时底栏展示「✓ 已读」按钮供用户先消费纯未读~~（**v0.8.12 已被 REQ-93 替代：有待处理卡片时一律隐藏「✓ 已读」，发送时由规则 A 一并清零**）。
-  6. **F-02（旧口径：只发底栏追问/批注/图片绝不带走未触碰默认勾选卡——留卡 awaiting 的口径已于 v0.8.12 被 REQ-93 规则 A 替代）**：`draft-store.ts` 记录显式 `touched` 标记，用户未碰卡片只在底栏输入追问文字/批注/图片点发送时 `cards:[]`，~~卡片保持 `awaiting`~~（**v0.8.12 变更：绝不留卡导致不回主/胶囊不消失；改为服务端同一 `submit_batch` 原子事务收口为 `superseded`/legacy `answered_in_chat`，绝不伪造 `selectedIds` 或选择块，见 REQ-93**）；用户点过/改过卡片后再发照常携带；底栏无任何追问文字/批注/图片时点发送保留一键确认默认卡。
+  5. **「✓ 已读」清零自动回主（真机追加根治；v0.8.12 现状差异见 REQ-93 暂缓项，不写成用户逐字授权）**：`markVisibleRead` 与 `sendBatch` 共用 `shouldAutoLeaveAfterQaAction` 统一清零判定——所有待标已读目标（含 v3 未读项与 legacy 未读回答）均成功消费、无失败、本页剩余待确认卡为 0、无剩余未读项且无未发草稿时，在 `finally` 立即调用 `leave()` 关闭专注页并返回主聊天；页面仍有未处理待确认卡或标已读失败时留在原位不退出。旧口径“同时存在纯未读问答与待确认卡时底栏展示「✓ 已读」供用户先消费纯未读”在 v0.8.12 当前实现中为待处理卡时隐藏；该差异属**暂缓待用户决定**，本轮保持现状、不删不扩大。
+  6. **F-02（历史口径：只发底栏追问/批注/图片绝不带走未触碰默认勾选卡；v0.8.12 现行实现与暂缓范围见 REQ-93）**：`draft-store.ts` 记录显式 `touched` 标记，用户未碰卡片只在底栏输入追问文字/批注/图片点发送时 `cards:[]`；用户点过/改过卡片后再发照常携带；底栏无任何追问文字/批注/图片时点发送保留一键确认默认卡。v0.8.12 现行实现仅按派单已核实范围把**未触碰默认卡在发追问时原子收口**为 `superseded`/legacy `answered_in_chat`（同一 `submit_batch` 事务，绝不伪造 `selectedIds` 或选择块）；`send_failed` 卡已纠正为永不属于自动收口范围。底栏为空时未填写普通卡、触碰后又清空卡当前也进入收口的现状属暂缓待用户决定，不作为已获批原话或永久承诺扩大。
   7. **seq48/50 拍板结论（S-04）与 B 类补测/文档清理**：2026-12-27 用户拍板 R195 seq48/50 **选项 A 保持现状**——遵守 `REQ-57` 标已读即移除、`REQ-69` 无记录胶囊自动消失，回看/追问走主聊天记录，不新增恢复「已处理（最近 10 条）」的入口或验收；补齐 seq8/35/46/71/105 回归测试并清理 `REQ-67` 失真绑定与 `REQ-40/61/62` 退役旧反向描述。
   8. **终审 r2 统一状态机重构与 r3 精修收口（F-REV-R191-R2-01/02/03、S-REV-R191-R2-01/02/03、F-REV-R191-R3-01~04、S-REV-R191-R3-01/02、I-8 活性看门狗与缺口 2）**：拆分独立模块 `server/qa/pending-submission-fsm.ts`（8 态 × 11 服务端事件零空格纯状态机）、`server/qa/image-submission-coordinator.ts`（彻底删除 `cardImageInflight`，以 `ChoiceService` 底层 `attempt` 真实 settle 为唯一在途真相，且暴露 `getBatchTransportStartedAt` 与纯图对称、pending `submit_same` 严禁覆写账本 `updatedAt`；含 5 分钟 `T_max` 看门狗活性与孤儿迟到成功 `I-3 > I-2` 诚实落 `sent` + `lateSettledAfterAbandon` 可见提示；`ChoiceService.submitBatch` 即时清除 `state.hooks.images` 防挂死孤儿常驻内存；持久化 `consumeUnreadUpToSeq` 供冷重启对账同步消费纯问答未读；重发载荷一律来自客户端请求体并按持久化 `contentHash` 校验，冷重启丢图后 UI 仅提供「查询状态 / 放弃待确认」）与 `client/qa/qa-submission-cleanup.ts`（`sendBatch`、`reconcilePendingImage("check")` 与元数据订阅迟到 `sent` 监听三路径共享唯一送达 CAS 清理函数，一次清净图片、批注快照、正文、卡片草稿与乐观态）；客户端收到 `SEND_UNKNOWN` 时绝不把未落盘新 ID 写入 `activeImageSubmissionRef`（保留旧账本 ID 供「查询状态 / 放弃待确认」解锁），并通过 `metadata` 订阅实时感知迟到 `failed(host_rejected)` 解锁改选方案与迟到 `sent` 自动清理；前端 `qa-focus-guards.ts` 保留 `delivery:"pending"` 卡在 `topic.awaiting`（空态仍渲染恢复栏且 pending 期间隐藏「✓ 已读」），增 `highestChoicesUpdatedAt` 与单卡 `(messageId, deliveryRank, updatedAt)` 单调秩守卫（同 revision 且未前进时挡住乱序旧帧，帧版本或 `updatedAt` 严格前进时放行同 `messageId` 原样一键重试 `failed → queued/pending`）；`ChoiceCardSurface` 新增 `willSubmitWithComposer` 精准区分「将一并发送」与未触碰卡随追问收口提示（**v0.8.12 文案更新为「仅发追问，此卡将关闭」**，底栏为空保持原「将一并发送」不变）。独立参考状态机 12,000 随机事件序列 + 2,000 前端乱序帧序列（含同 `messageId` 原样重试）+ 200 条直接驱动真实 `createImageSubmissionCoordinator` + 虚拟时钟随机序列 0 不一致。**v0.8.12 保留以上状态机/幂等/迟到收敛底层能力，仅把发送成功的体验口径升级为 REQ-93 规则 A。**
 - 验证级别：`auto`
@@ -3423,36 +3423,41 @@
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `F-REV-R191-R3-03 同 messageId 原样一键重试`
 - 说明：第一阶段独立模块证据保留于仓外历史报告；第二阶段在合并后未接线提交 `f059935` 上先红：`logs/01-red-node-r185-wiring.log` 新 Node 8 条 **1 pass / 7 fail**（W8 为既有 R184 无图正向回归控制通过；W1/W2/W3/W4 因旧 schema 不识别 `images` 拒绝，W5/W6 因未到达宿主，W7 因旧代码立即拒绝图片任务不进入 FIFO 等待），`logs/02-red-edge-r185-e2e.log` 真实 Edge 159.0.4402.78 + Node v24.24.0 新 E2E **0 pass / 6 fail**（彼时批注场景尚未加入；失败均因未接线底栏无添加图片按钮/文件选择器不可用），`logs/03-red-unit-r185-quota.log` 旧配额 **10 pass / 2 fail**（数量/总量上限断言失败）。实现后 `logs/04-green-node-r185-wiring.log` **8/8**、`logs/05-green-unit-r185-quota.log` **12/12**、`logs/07-green-edge-r185-e2e.log` 真实 Edge + 真实 Node 服务栈 **7/7 PASS、0 FAIL**（含批注 + 图片）；完整官方调度器门禁、最终提交 SHA 与 `git ls-remote` 回读见仓外 `artifacts/work-242-sw-r185-p2/report-242-SW-r185-p2.md` 与 `logs/` 证据（均不入 Git）。真实 iOS/Android 真机专属项（Paseo 真实 `HtmlFrame`/react-native-webview 能否由 label+input 弹出系统相册/文件选择器、iOS 取消是否派发 `cancel`、HEIC/云相册转码后 MIME、低端真机大图 canvas 内存/耗时、44px 热区手感、真实手机中继网络时延/内存峰值、真实宿主深浅主题令牌外观）未在电脑端验证，不写成已通过，列入报告待真机确认。
 
-### REQ-93：R191 接替（DeepSeek）—— v0.8.12 问答面板整体方案 A 底栏重构 + 规则 A「发完即走、胶囊归零」原子收口 + iOS 软键盘避让根治（分支 `feat/qa-panel-v0812`，基线 `origin/main v0.8.11 = c14bf771`，严格基于 `v0.8.10 = 59ba2403` 干净体验演进，版本保持 `0.8.11`）
+### REQ-93：R191 接替（DeepSeek）—— v0.8.12 问答面板方案 A 底栏 + 规则 A 原子收口与返工收敛 + iOS 软键盘避让（分支 `feat/qa-panel-v0812`，基线 `origin/main v0.8.11 = c14bf771`，严格基于 `v0.8.10 = 59ba2403` 干净体验演进，版本保持 `0.8.11`）
 
 - 状态：`active`
-- 来源：iPhone 真机实测 `v0.8.11` 暴露三项严重体验退化（底栏选图深色大块独占一行、取消选图废话提示、未触碰默认卡留在面板导致发送后不回主/胶囊不消失、底栏被 iOS 软键盘盖在屏幕最底端）；卡片 `c-99` 用户正式拍板 `rollback_plan_a_atomic`（方案 A 底栏 + 规则 A 原子收口）。原 Gemini 会话 `ad6fb335` 只读分析阶段归档且未改写代码，本会话为 R191 唯一执行会话。
-- 原始需求：用户最新原话与正式变更（替代 REQ-92 第 5/6/8 项旧 F-02「留卡不回主」口径）如下。
-  - 「**严格基于上一版 `v0.8.10`（`59ba24034e6ed01591699ee55ec81a15408a681c`）的干净体验基准演进，绝不推翻重做 `v0.8.10` 已经实现好的能力**」——只保留/迁移四轮实测通过且真机成功的底层能力：图片放大灯箱、相册选图压缩桥接、带图单飞状态机防重发；绝不把 `v0.8.11` 改坏的体验带进来。
-  - 「**底栏布局采用方案 A（用户已看设计图确认）**」：选图入口内嵌输入框左侧（透明底浅灰细线图标，消灭大黑块与独占行）；纯问答未读时左侧自适应紧凑「✓ 已读」；**有待处理卡片时隐藏「✓ 已读」**；**仅当 `qaImages.items.length > 0` 才在主输入行正上方渲染紧凑 48px 横向缩略图条，`items.length === 0` 时上方缩略图区高度严格为 0（不渲染任何占位 View）**；**取消选图零废话提示**（静默无「已取消选择图片」，只保留超大小/不支持格式等真实错误）。
-  - 「**发送语义与胶囊清零采用规则 A（用户已拍板：一点发送即清空问答页、立刻回主、胶囊消失，且绝不伪造点击确认通过）**」——核心不变量「**发完即走、胶囊归零**」：全会话只有一个统一问答面板；只要用户点击「发送」且服务端确认入队/送达，当前这一屏的问答全部视为已处理完毕，`actionableCount` 归 0、面板立刻自动返回主聊天界面、问答胶囊立刻消失，直到 AI 产生新一轮待查看问答或新卡片才重新亮起。唯一留在问答页不离开的例外：发送失败（展示错误并保留全部文字/批注/图片）或带图超 30s 结果待确认（保留「查询状态 / 放弃待确认」防重发状态机）。
-  - 「**iOS 软键盘避让彻底根治（解决真机底栏被键盘盖在屏幕最底端）**」：优先在 iOS 用原生 `KeyboardAvoidingView behavior="padding"` 作为第一防线并与 `useKeyboardInset` 互斥防双倍；同时根治 `clampKeyboardHeightToScreen` 在 `screenHeight<=0/不可用` 时把真实 `endCoordinates.height`（如 336px）归零的致命 Bug，以及 `inferIosSafeAreaBottom` / `systemResized` 误判 `alreadyAdjusted=true` 清空 `paddingBottom` 的缺陷；具名导入替代命名空间动态取属性。
-- 验收场景与真实宿主契约：
-  1. **方案 A 底栏（`client/qa/qa-curated-focus.tsx`、`client/qa/image-attach/*`）**：
-     - 选图入口统一为 `QaImagePickerButton`：Web 为输入框左侧轻量 `Pressable`（`width/height=40`、热区 ≥40×40、`backgroundColor=theme.colors.surface0`、浅灰 `foregroundMuted` 细线 `ImagePlus`，绝不使用深色 `accent` 大方块独占上方一行）；手机端 `MobileQaImagePicker`（`HtmlFrame`）背景由 `accent` 改为 `theme.colors.surface0`、线条前景改为 `theme.colors.foregroundMuted`、容器/HtmlFrame 收紧为 40×40（帧内 `.qa-pick` 40×40、SVG 24×24、仍全部使用宿主主题令牌），且 html 生成不随已选图数量重建（避免重载 iframe 打断多图回传）。
-     - 选图图标与 `TextInput` 包进同一个圆角边框容器 `qa-followup-composer-box`：`flexDirection:"row"`、`alignItems:"flex-end"`、`borderRadius:12`、`borderWidth:1`、`borderColor:c.border`、`backgroundColor:c.surface0`；输入框去掉自身外边框（`borderWidth:0`、透明底、`flex:1,minWidth:0`、`numberOfLines=1` 并按真实 DOM `scrollHeight` 多行自增高且保持贴底）。
-     - 纯问答未读底栏主行 = `[✓ 已读] [同一边框盒(选图+输入)] [发送]`：「✓ 已读」宽度固定 `64px`、`flexShrink:0`、`numberOfLines=1`，390px 窄屏从容单行不折行不截断不右溢；**一旦 `hasPending`（存在任何待处理卡片，含同屏另有纯未读）立即隐藏「✓ 已读」**，主行仅 `[composer box] [发送]`。`✓ 已读` 清零自动回主仍由 `shouldAutoLeaveAfterQaAction` 统一判定。
-     - `QaImageBar` 在专注页以 `showPicker={false}` 渲染：`items.length===0 && notice===null` 时返回 `null`（DOM 中无任何缩略图占位节点）；`items.length>0` 时才渲染 48px 高的横向 `ScrollView` 缩略图条（每张 48×48、右上角 `×` 移除热区 44×44、带中文无障碍标签），位置在主输入行正上方；`items` 清空后缩略图条整体卸载回零占位。独立 `QaImageBar` 默认 `showPicker=true` 保持自包含测试宿主兼容。
-     - `use-qa-images.ts` 彻底删除 `type==="cancel"`、Web 文件选择器 `onCancel` 与空文件列表取消路径的 `setNotice({tone:"muted"/"info", text:"已取消选择图片"})`；取消选图静默无提示、不打扰用户，真实错误（`too_large`/`unsupported_type`/`decode_failed`/`frameError` 等）仍以 `role=alert` 展示。
-  2. **规则 A 三角色发送分支与前后端唯一权威契约（`shared/qa-contract.ts`、`shared/choices.ts`、`server/qa/v3.ts`、`server/qa/image-submission-coordinator.ts`、`client/qa/qa-focus-guards.ts`、`client/qa/qa-submission-cleanup.ts`、`client/qa/qa-curated-focus.tsx`）**：
-     - `planQaBatchSubmit` 统一生成 `{submitCards, supersedeCardIds}`：
-       - **分支 1（底栏为空：无文字/批注/图片）**：按 `v0.8.10` 原样快捷提交全部 `filled===true` 的卡片（含默认勾选卡、已触碰卡），正常写入 `<session-workbench-choices submitted>` 选中项；
-       - **分支 2（用户主动点过/改过 `touched===true` 且已填 + 底栏文字/批注/图片）**：仅把用户显式触碰并已填的卡片放进 `cards`，连同追问文字、批注、图片在同一请求/同一宿主消息一次打包提交；
-       - **分支 3（从未触碰 `touched!==true` 的默认勾选卡或未填必填卡 + 底栏有文字/批注/图片）**：这些卡 ID 全部放进 `submit_batch.supersedeCardIds`，`cards` 为空、绝不伪造 `selectedIds` 或 `<session-workbench-choices submitted>` 选择块；服务端在同一原子事务把用户追问文字/批注/图片真实送达 AI，同时将这些未触碰卡原子收口为终态（v3 绑定卡 `resolved.reason="superseded"`；未接管 legacy 旧卡 `resolved.reason="answered_in_chat"`），清除 `awaiting`/未读并释放 pending 计数，使 `pendingCount=unreadCount=actionableCount=0`；客户端收到权威成功回执后按冻结快照 CAS 清理草稿/图片/批注并立刻 `leave()` 回主，胶囊立即消失，重开面板为空。
-     - `qaSubmitBatchInputSchema` 新增可选 `supersedeCardIds?: string[]`（严格校验：合法 `c-<正整数>` ID、≤20、不重复、不得与 `cards` 重叠、旧客户端缺省完全向后兼容；纯收口 `supersedeCardIds` 无文字/卡片/图片也合法）。`submit_batch` 的纯文字 queued 路径、卡片 queued 路径（`augmentStageOne` 同一 ChoicesDoc 写入）、卡片+图片直发路径（`augmentSent` 同事务）与纯图片带账本路径（`QaImageSubmissionRecord.supersedeCardIds` 持久化，仅在 `sent` 落盘同事务收口，`unknown/failed` 不收口）全部实现同一语义；`QaOutboxJob`/`QaOutboxTopicEffect` 持久化 `supersededCardIds`，宿主终态失败时原子回翻未触碰卡为待确认并保留原内容可重试，迟到成功时重新原子收口。
-     - `choicesRpc` 新增 `{action:"resolve", cardId, reason?, note?}` 复用同一 `ChoiceService.resolve`（旧版未接管 legacy 卡随追问收口为 `answered_in_chat`，幂等零重发）；服务端对 legacy 卡的 inline 收口与客户端显式 `resolve` 行为完全一致。
-     - 场景 4 不退化：带图提交 30s 超时 `unknown` 仍保留 `qa-pending-notice` + `查询状态 / 放弃待确认` 恢复状态机、原文/图片/卡片保留、绝不自动回主、不伪造卡片已处理；`R191` 的 8 态 pending FSM、账本幂等、迟到成功/失败回翻与既有状态机模型测试全部保持绿色。
-  3. **iOS 键盘避让根治（`client/qa/qa-keyboard-inset.ts`、`client/qa/qa-focus-shared.tsx`、`client/qa/qa-curated-focus.tsx`）**：
-     - **Paseo 宿主编译实测**：从本机 `D:\software\Paseo\resources\app.asar` 的 `@getpaseo/server/dist/server/server/plugins/compiler-build.js` 核实客户端 bundle 以 CommonJS + `platform:"neutral"` 编译并把 `react-native` 等列为 external；`react-native@0.81.5` 的 `index.js` 导出 `KeyboardAvoidingView`/`Keyboard`/`Dimensions`。具名导入 `KeyboardAvoidingView, Keyboard, Dimensions, Platform...` 经 `check-host-compile --managed-install` 真实宿主编译器通过 → 可用，无需停在替代方案。
-     - iOS（`Platform.OS==="ios"`）真实主界面由原生 `<KeyboardAvoidingView testID="qa-focus-keyboard-avoider" behavior="padding" keyboardVerticalOffset={0} style={{flex:1,minHeight:0,width:"100%"}}>` 包裹 `qa-focus-screen` 作为第一防线；同时向 `useKeyboardInset` 传 `keyboardAvoidingViewActive:true`，hook 仍提供真实 `keyboardHeight` 给自动滚动/卡片聚焦跟随，但 `paddingBottom` 让位为 0（`alreadyAdjusted:true`），与原生 KBV 互斥绝不双倍顶起。
-     - **Bug 1 修复**：新增 `QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX = 1200`；`clampKeyboardHeightToScreen(height, screenHeight)` 在 `screenHeight<=0/NaN/Infinity/缺失` 时不再返回 0，而是对有限正数 `height` 使用 `Math.min(height, 1200)` 安全上限；`height<=0` 或非有限仍为 0；可用 `screenHeight>0` 时保持 `[0, screenHeight]` 旋转/横竖屏钳制。iOS `Dimensions.get("screen")` 返回 0 时 `endCoordinates.height=336` 仍得到 336（不再被归零），畸形帧回退的上一有效高度同样不再因 screenHeight 不可用而归零。
-     - **Bug 2 修复与实测保护**：`resolveNativeKeyboardInset`/`resolveKeyboardInset` 新增 `ignoreContainerShrink`；hook 在 iOS 上以 `measureInWindow` 实测容器底边：若底边仍被当前键盘覆盖（`measuredBottom > windowHeight - nativeHeight + tolerance`），即使 `onLayout` 回读到自身 padding 反作用造成的表观收缩（如 844→508），也绝不误判 `systemResized/alreadyAdjusted` 把 `paddingBottom` 清 0；只有实测底边真的上移到键盘顶部以上（真实系统收缩）才让位归零。`inferIosSafeAreaBottom` 仍按显式 `safeAreaBottom` > 宿主 `layout.safeAreaInsets/insets.bottom` > iOS 实测底边距（1..64px）单次扣除安全区，绝不与完整键盘高度重复叠加。真实 hook 回归覆盖 `screenHeight=0` 下 336px 键盘生效（底栏真实上移）与上述误判场景；聚焦底栏与聚焦卡片「补充说明」的键盘避让在真实 Edge `R192-A/B`、`F05`、`E2E-13` 回归保持通过。
-     - **具名导入**：`qa-focus-shared.tsx` 改为 `import { Dimensions, Keyboard, Platform, ... } from "react-native"`（直接属性读取，避免 Hermes 下命名空间 `__toESM` getter 循环风险）；`qa-image-bar.tsx` 的 `Image` 仍保留命名空间可选降级以兼容 RN 结构替身。
+- 来源：iPhone 真机实测 `v0.8.11` 暴露底栏/取消提示/发送后无法归零/键盘遮挡等体验退化，v0.8.12 首轮实现推送后经跨机独立终审 `REVIEW-r191-v0812.md`（F-01～F-07、S-01～S-04），本轮在同一分支追加返工提交收敛。原 Gemini 会话 `ad6fb335` 只读分析阶段归档未改代码；本会话为 R191 唯一执行会话，未派生子会话。
+- 原始需求：F-06 纠正记录方式——**只有逐字可核验的聊天原文才放进“用户原话”**；本轮工作区未保留 v0.8.12 最初派单聊天的逐字稿，且设计稿 `artifacts/work-242-sw-r191/qa-composer-layout-design.html` 在本机返工现场缺失（无法诚实标到具体小节号），因此不把任何技术细目冒充原话；设计细节只作为“实现约定”，来源指向派单已核实事实、既有 REQUIREMENTS 原话记录/需求条目与本轮用户逐字指令。
+  - **用户逐字原话（仅本轮返工指令，2026-12-28）**：
+    > “要求服务端为唯一权威，客户端乐观态必须随失败或服务端结果回翻；上限与界面真实可持有数量保持一致（从同一个常量取值，不要再写一个数字）。”
+    > “F-07……恢复为精确相等断言；如果新行为确实改变了 readUpToSeq 的期望值，就用新的精确值，并在提交说明里写清依据，不许用 >= 放宽。”
+    > “R195 seq56（页面未关时同话题新回合被旧已读盖住）必须保留一条真实 Edge 测试，断言用户可见结果；测试名与内容要一致。”
+    > “REQ-93 里只有用户真实说过的话才能标为‘用户原话’……工程细目改写为‘实现约定’，并标明来源。”
+    > “暂缓、等主控转告用户决定后再改的三点（本轮保持现有行为，不要删也不要扩大）：底栏为空时是否关闭未填写的卡；触碰卡片后又清空是否收口；有待处理卡时是否隐藏「✓ 已读」。”
+  - **主控/终审已核实的授权范围（派单/终审转述，非聊天逐字原话）**：`REVIEW-r191-v0812.md` §二 F-06 引述派单仅核实到背景“方案 A 底栏 + 规则 A 发完即走/胶囊归零（未触碰的默认卡在用户发追问时原子关闭为 superseded，绝不伪造选择）”；另既有 REQUIREMENTS 顶部 R191 需求记录与 `REQ-91`/`REQ-92` 记载的真机缺陷和 F-02 旧口径属于历史需求依据，不写成用户引语。REQ-92 第 5/6/8 项不再整段划掉：仅“未触碰默认卡随追问原子收口”和 v0.8.12 视觉/键盘修复为已落地工程变更，其余口径保留待用户决定。
+  - **暂缓项（本轮保持现有行为，不删不扩大，等待主控转告用户决定后再改）**：① 底栏为空快捷确认时未填写普通卡的收口行为；② 用户触碰卡片后又清空选择的收口行为；③ 有待处理卡时隐藏「✓ 已读」的现行行为。F-03 仅纠正其中已证明会丢失失败显式回答的 `send_failed` 卡：任何已有未送达 submission 的卡永不进入 supersede 候选。
+- 验收场景与真实宿主契约：以下为工程实现约定（非聊天逐字原话），每项标明来源。
+  1. **方案 A 底栏（来源：派单已核实“方案 A 底栏” + 设计稿方案 A 的工程落地；设计稿具体节号因文件缺失不虚构；沿用 `REQ-89` 选图、`REQ-90` 键盘避让、`REQ-92 seq70` 高度/无障碍要求）**：
+     - 选图入口 `QaImagePickerButton` 内嵌输入框左侧同一圆角边框盒 `qa-followup-composer-box`：Web 40×40、`surface0` 同底色、`foregroundMuted` 细线 `ImagePlus`，不使用深色 `accent` 独占行；手机 `MobileQaImagePicker`/`HtmlFrame` 40×40、帧内 SVG 24×24、底色 `surface0`、前景恒为 `foregroundMuted` 且 html 不随已选数量重建（防 iframe 重载中断多图回传）；全部主题令牌取宿主主题。
+     - 输入框去自身边框、透明底、`flex:1,minWidth:0`、单行起按真实 DOM 高度多行增高并保持贴底；Web 聚焦态由 S-01 明确 `outlineStyle:"none"`、`outlineWidth:0`、无默认黑框，外轮廓仅由同一圆角 composer 盒承担。
+     - 纯未读问答显示紧凑「✓ 已读」（宽 64、`flexShrink:0`、单行不折行）；有待处理卡时隐藏属暂缓保持现状；390px 主行不折行不右溢。
+     - `QaImageBar(showPicker=false)` 仅 `items.length>0` 才在主输入行上方渲染 48px 横向缩略图条（48×48、× 移除热区 44）；0 图且无提示返回 `null` 无占位。独立 `QaImageBar` 默认 `showPicker=true` 保留自身选图入口。取消选图静默无「已取消选择图片」，真实错误仍展示。
+  2. **规则 A 正常路径（来源：派单已核实“未触碰默认卡随追问原子收口、绝不伪造选择” + `REQ-92 F-02/seq57` 原有诚实与幂等不变量）**：
+     - 底栏为空：保留 `REQ-92 F-02` 原一键确认全部 `filled` 卡；未填普通卡收口暂缓现行为。底栏有载荷：显式触碰且已填卡进入 `submit_batch.cards`；普通未触碰/未填卡进入 `supersedeCardIds` 候选；**`send_failed` 或任何已有未送达 submission 的卡永不进入候选**，已填且触碰时留在提交集合真实重试，清空后仅留在面板保持失败态可重试，绝不自动回主假清零。
+     - 服务端为唯一权威：`resolveSupersededChoiceCards` 只处理无 submission、无 resolved、未过期、未归档卡，`resolvedIds` 才是实际收口集合。纯文字 queued、卡片 queued、卡片+图片直发、纯图片落盘均只用实际 `resolvedIds` 丢给 `applyBatchQaState`；该函数再以已落盘 `ChoicesDoc` 的 `resolved.reason ∈ {superseded,answered_in_chat}` 且无 submission 作最终过滤。未触碰 v3 卡终态 `superseded`，未接管 legacy 卡 `answered_in_chat`，均不写伪造 `selectedIds`/选择块。
+     - 回执新增可选 `resolvedSupersededCardIds`，客户端仅用它执行冻结快照 CAS 清理、乐观 superseded 投影、乐观已读与 `remainingPendingAfterSend`/自动回主判定。请求候选 `frozen.supersedeCardIds` 仅用于重试签名与发送，不用于宣称成功。发送失败保留全部内容；带图 `unknown` 保留「查询状态 / 放弃待确认」，绝不伪造已处理或自动回主。
+     - F-01：后台任务终态失败后旧传输迟到成功，只对本次 `resolveSupersededChoiceCards` 真正返回的 `resolvedIds` 重收口；较新 `messageId` 的 failed/pending 提交保持原样且主题 awaiting 仍含该卡，旧迟到绝不抹掉后续明确提交又失败的卡。失败回翻对实际收口的未触碰卡清除 resolved 并恢复 awaiting/unread，任务/主题效果持久化 `supersededCardIds`。
+     - F-02：带图账本区分 `requestedSupersedeCardIds`（请求候选审计）与 `resolvedSupersededCardIds`（仅 sent 落盘时写入实际收口事实）；不再写含义含糊的旧别名 `supersedeCardIds`（schema 仅兼容读取早期草稿）。纯图成功、卡片+图成功、迟到/对账 sent 全部只用实际 resolvedIds，失败卡显式回答与 awaiting/actionable 完整保留。
+     - F-04：客户端 `optimisticCards.superseded` 绑定写入时 `ChoicesDoc.updatedAt` 基线；权威文档更新且该卡不再规则 A 终态（典型后台失败回翻）时，`optimisticAppliesTo` 立即失效并由 effect 清除覆盖。单调快照锁区分规则 A 暂定 resolved 与 `withdrawn` 等不可逆终态：仅当 choices `updatedAt` 严格前进且服务端把卡恢复为裸 awaiting 时允许回翻；旧快照重放仍被拦截。恢复后的原始卡重新可见可交互。
+     - F-05：统一导出 `QA_MAX_CARDS_PER_BATCH = QA_LIMITS.maxActiveTopics * QA_LIMITS.maxAwaitingCardsPerTopic`（界面真实可持有上限 30×8=240）；`qaSubmitBatchInputSchema.cards/supersedeCardIds`、`qaOutboxTopicEffectSchema.submittedCardIds/supersededCardIds`、`qaOutboxJobSchema.cardIds/supersededCardIds`、`qaImageSubmissionRecordSchema.cardIds/requestedSupersedeCardIds/resolvedSupersededCardIds` 与回执字段全部引用同一常量，不再散落数字 20。24 张合法默认卡纯追问真实受理并全部原子收口。
+  3. **iOS 软键盘避让（来源：`REQ-90`/R192 键盘避让需求 + v0.8.12 用户真机反馈“键盘盖住底栏”的既有 R191 记录 + 本轮 F-01/F-04 工程约定；实现细目非聊天逐字原话）**：
+     - iOS `Platform.OS==="ios"` 主界面由原生 `<KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={0}>` 包裹为第一防线，并向 `useKeyboardInset` 传 `keyboardAvoidingViewActive:true`，hook 保留真实 `keyboardHeight` 供滚动但 `paddingBottom` 让位为 0，二者互斥不叠加。`Dimensions/Keyboard/KeyboardAvoidingView` 具名导入；经本机 Paseo 0.22.4 安装包编译产物核实的 external 机制与 `react-native@0.81.5` 导出检查、真实宿主编译器 managed-install 通过。
+     - `QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX=1200`：`screenHeight` 不可用/非正/非有限时正有限键盘高度取 `min(height,1200)` 不归零；`height<=0` 或非有限仍 0；可用 screenHeight 保持旋转钳制。iOS 用 `measureInWindow` 实测底边，若仍被当前键盘覆盖则容器自致表观收缩绝不清零 padding；真实系统收缩才让位。聚焦底栏与卡片「补充说明」随键盘上移由真实 Edge R192-A/B、F05 与 hook 结构回归保护。
+  4. **测试与文档卫生约定（来源：本轮用户逐字 F-07/S-03/F-06 指令 + 终审 S-01～S-04）**：
+     - F-07：`r174-r2-focus-retention-browser.mjs` 私有 CRDT 游标恢复精确相等 `===4`（纯未读 qa-2 消费 cursor=2；显式提交 qa-3 entrySeq3；同包原子 superseded qa-4 entrySeq4；连续已处理前缀精确推进到 4，不越界不降为下界）。
+     - S-02：`tests/choices-host.jsx` 假 RPC 镜像复用真实共享纯函数 `advanceQaConsumedWatermarkForExplicitCards`/`nextQaReadUpToSeqPrefix`，先冻结原始 awaiting 再写 effects；纯 supersede 不误推进水位、`supersededCardIds` 真正写入 effect；后台失败分支对 `job.cardIds=[]` 的纯文字/纯图也回翻实际 resolved 卡，choices.updatedAt 严格前进。
+     - S-03：R195 seq56 真实 Edge 回归恢复在 `r185-qa-images-focus-browser.mjs` E2E-15 Part2：纯未读问答页面未关（有未发送草稿保持打开）点 ✓已读显示已读；同话题新助手回合到达后用户可见已读态消失且 ✓已读重新可点、草稿保留，与测试名一致。结构测试 r169 重开注释声明其非服务端收口快照并补成功结构校验。
+     - S-04：r185 attach 真实 Edge 选满第 10 张（产品上限）强制溢出，断言单行 48×48、真实 Edge 横向滚轮 `deltaX` 后 `scrollLeft>0`，逐张移除至空后 ScrollView/缩略图/移除按钮全部卸载（独立模式保留自身选图入口，专注页 0 图 null 由 G2 覆盖）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/qa/r191-v0812-keyboard-inset.test.ts` :: `V0812-KB-1 screenHeight=0/负/NaN/Infinity/undefined 时合法键盘高度不被归零，改用安全上限 1200`
@@ -3461,12 +3466,17 @@
   - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-1 空底栏：默认勾选未触碰卡按 v0.8.10 一键确认；有 filled 时即使另有一张被触碰，也提交全部 filled`
   - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-2 有底栏追问载荷：未触碰默认卡绝不进 submitCards，而是进入 supersedeCardIds`
   - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-3 有载荷：显式触碰且已填的卡提交；未触碰默认卡、未填必填卡、触碰后清空的卡全部随本单收口`
+  - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-5 F-03 权威不可收口：已有 send_failed/未送达 submission 的卡绝不当 superseded；清空选择后只发追问必须留卡待重试，已填且触碰的失败卡进入真实重试`
   - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S0 schema: supersedeCardIds 可选且严格校验（旧客户端缺省不变；重复/与 cards 重叠/非法 id 拒绝）`
   - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S1 分支1：空底栏提交默认勾选卡 → 正常选中项送达、pending/actionable=0`
   - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S2 分支2：触碰卡 A + 追问文字 + 图片 → 同一消息提交 A 与图文；未触碰卡 B 原子 superseded，绝不发送伪造 B 选择块`
   - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S3 分支3：从未触碰的默认卡+未填必填卡 + 纯文字追问 → 文字真实送达、零伪造 selectedIds、两卡原子 superseded、actionable=0；失败可回翻重试`
-  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S4 分支3 纯图片+未触碰默认卡：图片真实送达、卡原子 superseded、ledger 记录 supersedeCardIds、actionable=0`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S4 分支3 纯图片+未触碰默认卡：图片真实送达、卡原子 superseded、ledger 区分 requested 与 resolved 实际收口、actionable=0`
   - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S5 旧版未接管 legacy 卡片：随追问原子收口为 answered_in_chat；choices resolve RPC 同样可用且幂等`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S6 F-01 迟到成功不得抹掉之后明确提交又失败的卡：旧失败任务迟到仅收敛本次真正可收口的兄弟卡，较新失败尝试保持 send_failed 且主题仍 actionable`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S7 F-02 纯图片追问不得用请求全集吞掉 send_failed 显式回答：仅实际 resolvedIds 收口，失败卡保持 awaiting/失败态，账本区分 requested/resolved`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S8 F-02 卡片+图片成功同样只用实际 resolvedIds：提交 c-2 与图片，同时请求 supersede 失败卡 c-1 和未触碰 c-3，只收口 c-3`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S9 F-05 容量与界面真实可持有卡数同源：supersede 输入/任务/主题效果/账本均取同一常量且覆盖上限，24 张合法默认卡纯追问不再 INVALID_INPUT`
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-1 纯问答未读 390 手机宽主行：[✓ 已读(64)] [同边框盒 picker+输入] [发送]，缩略图区不存在`
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-2 有待处理卡片时隐藏 ✓已读（即使同屏另有纯未读）；主行仅 composer box + 发送`
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-3 QaImageBar(showPicker=false)：0 图与无提示时不渲染任何占位 View；有图时仅渲染紧凑 48px 横向缩略图条`
@@ -3474,7 +3484,7 @@
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-5 iOS 真实 hook 回归：screenHeight=0 时 336px 键盘仍生效；容器自致表观收缩但实测底边仍被键盘覆盖绝不误判 alreadyAdjusted 清 0；真实收缩才让位`
   - `tests/ui-structure/r191-v0812-cancel-silent.structure.test.tsx` :: `V0812-CANCEL-1 Web 文件选择器取消：notice 保持 null（不再产生「已取消选择图片」）；帧内 cancel 消息同样静默`
   - `tests/ui-structure/r191-v0812-cancel-silent.structure.test.tsx` :: `V0812-CANCEL-2 真实错误仍保留提示（不支持格式/帧 error），不因取消静默而吞掉错误`
-  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读64 + 同边框盒(选图40浅色surface0 + 输入无边框) + 发送 单行零折行零右溢；0图无缩略图区`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读64 + 同边框盒(选图40浅色surface0 + 输入无边框，S-01 聚焦无默认黑框 outlineStyle=none/width=0) + 发送 单行零折行零右溢；0图无缩略图区`
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G2 390px 选 1 张图后主输入行正上方展开 48px 缩略图条（带 × 可移除），移除后回到零占位`
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G3 有待处理卡片时隐藏 ✓已读：主行为 [同边框盒 picker+输入] [发送]，390px 零右溢`
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA1 场景1：默认勾选卡+空底栏点发送 → 正常提交默认选中 → actionableCount=0 → 立刻回主`
@@ -3482,9 +3492,15 @@
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA3 场景3：从未触碰默认卡 + 底栏文字+图片点发送 → 图文真实送达、零伪造 selectedIds/选择块、卡片原子superseded、actionableCount=0、立刻回主重开为空`
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA3T 场景3纯文字：从未触碰默认卡 + 仅文字点发送 → 文字真实送达、卡片原子superseded、零伪造选择、立刻回主`
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA4 场景4：带图提交超时结果待确认 → 仍留在问答页保留查询状态/放弃待确认恢复状态机，不自动回主、绝不伪造卡片已处理`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA5 F-04 乐观 superseded 必须随后台失败回翻：发送中追加未发新图保持面板开启，首阶段受理后卡曾被乐观/权威标记终态，后台确定性失败后恢复为可见可操作的原始待确认卡且不误回主`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA6 F-03 客户端不得把 send_failed 卡当 superseded：失败卡清空选择后只发追问 → 文字真实送达、失败卡仍可见带发送失败态、面板不假回主、服务端 actionable=1`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-description 且卡片真实高度稳定不跳动；已读话题收到新回合实时复位未读`
+  - `tests/r185-qa-image-attach-browser.mjs` :: `S-04 满 10 张紧凑 48px 缩略图在窄容器强制溢出并真实横向滚动；逐张移除至最后一张后缩略图条彻底卸载/scrollLeft 归零`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 i + S-02 假 RPC 镜像与真实服务端对齐：纯文字追问 + 未触碰默认卡首阶段原子 supersede（不推进水位），后台确定性失败后 choices/主题 awaiting/unread/胶囊计数全部精确回翻，重开可见原始默认卡与恢复原文`
+  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 + v0.8.12 规则 A: single merged batch carries touched cards + text + pure cursor, untouched c-3 atomically superseded (no fake choice), auto-returns to main, pill zero, reopen empty`
   - `tests/qa/r185-qa-images-wiring.test.ts` :: `R185-W1 submit_batch images 契约严格校验`
   - `tests/ui-structure/r192-r2-keyboard-fixes.structure.test.tsx` :: `R192 必修 2：iOS 键盘弹起时底部安全区（~34px）只计一次，绝不与键盘高度重复叠加；外层撤回安全区时动态归回完整键盘高`
-- 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（未改生产代码时：新建 Node 单元文件在 Windows 短 TEMP 下受 libuv 断言影响只记录到 `tests 8 / fail 7`，之后改用长 TEMP 补全运行至新增 Node 用例 13/13；新建 ui-structure 文件记录 `6 tests / 5 failed / 1 passed`，实现后补齐 V0812-PLANA-5 真实 hook 回归共 7/7；新建真实 Edge 套件 `pass=2 / fail=6`，实现后 8/8。既有 R191 状态机/幂等基线保持绿），实现后同一批量测试转绿；真实 Edge 证据与全套 8 项门禁日志见同目录 `v0812-final-*`。真实 iPhone 真机最终手感/系统键盘动画仍属设备专属项，本会话以宿主同版本编译器产物、真实 `react-native@0.81.5` 导出、hook/结构实测与真实 Edge 回归为证据，不虚构真机已验。
+- 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（首轮实现前）与 `v0812-r2-red-node.log` / `v0812-r2-red-edge.log`（返工前新增 F-01/F-02/F-03/F-04/F-05/S-01 回归分别红）；修复后目标用例转绿，末次门禁日志为同目录 `v0812-r2-final-*`。真实 iPhone 真机键盘动画/相册原生链与真实桌面宿主外观仍属设备/宿主专属未验项（见返工报告），不虚构真机已验。
 
 ## 非目标与显式取舍
 

@@ -51,3 +51,34 @@ test("V0812-PLAN-4 无任何 filled 且空底栏：send 禁用（计划为空）
   // 客户端 sendDisabled 由 filledPending===0 && !hasComposerPayload 把门，此计划不会触发发送。
   assert.equal(selectCardsForBatchSubmit(cards.slice(0, 2), drafts, false).length, 0);
 });
+
+test("V0812-PLAN-5 F-03 权威不可收口：已有 send_failed/未送达 submission 的卡绝不当 superseded；清空选择后只发追问必须留卡待重试，已填且触碰的失败卡进入真实重试", () => {
+  const failed = { delivery: "failed", sendFailed: true, messageId: "old-failed", submittedAt: 1, action: "confirm", selectedIds: ["opt-a"] };
+  const live = [
+    { cardId: "c-1", submission: null },
+    { cardId: "c-2", submission: failed },
+    { cardId: "c-3", submission: null },
+  ];
+  const clearedThenFollowup = {
+    "c-1": draft({ filled: true, touched: false }),
+    "c-2": draft({ filled: false, touched: true }),
+    "c-3": draft({ filled: true, touched: true }),
+  };
+  const plan = planQaBatchSubmit(live, clearedThenFollowup, true);
+  assert.deepEqual(plan.submitCards.map(c => c.cardId), ["c-3"], "仅显式触碰且已填的正常卡真实提交");
+  assert.deepEqual(plan.supersedeCardIds, ["c-1"], "失败卡 c-2 已有未送达 submission，绝不能被当作未触碰默认卡收口");
+  assert.equal(plan.supersedeCardIds.includes("c-2"), false);
+
+  const retryPlan = planQaBatchSubmit(live, { ...clearedThenFollowup, "c-2": draft({ filled: true, touched: true }) }, true);
+  assert.deepEqual(retryPlan.submitCards.map(c => c.cardId), ["c-2", "c-3"], "已填且显式触碰的失败卡必须留在提交集合重试");
+  assert.equal(retryPlan.supersedeCardIds.includes("c-2"), false);
+
+  const emptyBottom = planQaBatchSubmit(live, {
+    "c-1": draft({ filled: false, touched: false }),
+    "c-2": draft({ filled: false, touched: true }),
+    "c-3": draft({ filled: false, touched: true }),
+  }, false);
+  assert.deepEqual(emptyBottom.submitCards, [], "空底栏不自动重试未填的失败卡");
+  assert.deepEqual(emptyBottom.supersedeCardIds, ["c-1", "c-3"], "未填普通卡行为暂缓保持现状；但失败卡 c-2 绝不得进入任何 supersede 路径");
+  assert.equal(emptyBottom.supersedeCardIds.includes("c-2"), false);
+});

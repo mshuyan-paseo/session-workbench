@@ -1124,45 +1124,57 @@ await check("R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-d
     assert.equal(desc, "请至少勾选一项后再提交", `禁用发送按钮必须带 aria-description: got=${desc}`);
   });
 
-  // Part 2（v0.8.12 Plan A / Rule A）：同页有未读纯问答 + 待确认卡时隐藏「✓ 已读」（绝无 mark_read 调用）；
-  // 用户点底栏空发送一键确认默认卡：卡片真实提交 + 纯问答游标一并消费 → 全部归零、立刻回主、胶囊消失。
-  // （同页乐观已读收到新助手回合复位不变量由 r195 结构/单测覆盖，不再依赖有待确认卡时露出 ✓已读 的旧交互。）
+  // Part 2：R195 seq56 真实 Edge 回归——页面未关时同话题新回合绝不被旧「已读」乐观态盖住。
+  // 有待处理卡时隐藏「✓ 已读」是暂缓口径保持现状；本用例只有纯未读问答，用户输入一段暂不发送的草稿
+  // （未发文字按既有 shouldAutoLeave 规则保留面板），再点 ✓已读。随后同话题收到新助手回合，用户必须看到
+  // 「已读」状态立即消失且「✓ 已读」重新可见可点，而不是仍显示旧已读/按钮禁用。
   await withScenario((h) => seed(h, [
     topic(1, { title: "R195 seq56 持续话题", unreadAssistant: true, revision: 2, turnCount: 1, lastAssistantTurnId: "t-qa-1" }),
-    topic(2, {
-      title: "同页待确认卡（隐藏 ✓已读）", unreadAssistant: true, revision: 2,
-      awaiting: { cardIds: ["c-196"], expiresAt: NOW + TTL },
-      cardBindings: [{ cardId: "c-196", callId: "call-r196", turnId: "t-qa-2", attachedAt: NOW, roundSeq: 1 }],
-    }),
-  ], [card("c-196", {
-    title: "保持同屏的默认确认卡",
-    mode: "single",
-    allowNote: false,
-    items: [{ id: "ok", label: "确认完成", defaultChecked: true }, { id: "no", label: "仍需修改" }],
-    actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
-  })]), async (page, h) => {
-    await page.waitForSelector('[data-testid="qa-focus-card-c-196"]');
-    assert.equal(await page.locator('[data-testid="qa-mark-read"]').count(), 0, "有待处理卡片时隐藏 ✓已读（即使同屏另有纯未读）");
-    assert.equal(await page.locator('[data-testid="qa-entry-status-qa-1"]').count(), 0, "纯未读尚未被消费，不会出现已读态");
+  ], []), async (page, h) => {
+    const input = page.locator('[data-testid="qa-followup-input"]');
+    await input.waitFor({ state: "visible" });
+    await input.fill("暂不发送的草稿，仅用于保持面板开启");
+    const readBtn = page.locator('[data-testid="qa-mark-read"]');
+    await readBtn.waitFor({ state: "visible" });
+    assert.equal(await readBtn.getAttribute("aria-disabled"), null, "初始纯未读时 ✓已读可点");
+    await readBtn.click();
+    await page.waitForSelector('[data-testid="qa-entry-status-qa-1"]', { timeout: 5000 });
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "有未发送草稿时标已读后页面保持打开");
+    assert.equal(await input.inputValue(), "暂不发送的草稿，仅用于保持面板开启", "标已读不清除未发送草稿");
     let meta = h.paseo.metadataOf("a1");
-    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, true, "隐藏 ✓已读 期间纯未读保持未读");
-    assert.equal(await sendDisabled(page), false, "默认勾选卡使底栏发送可直接一键确认");
-    await page.locator('[data-testid="qa-followup-send"]').click();
-    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
-    await waitFor(() => hostCalls(h).length === 1, 5000, "confirmed default card delivered");
-    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices submitted>"), true, "默认卡按正常一键确认提交");
-    assert.equal(hostCalls(h)[0].text.includes("\"selectedIds\":[\"ok\"]"), true);
-    meta = h.paseo.metadataOf("a1");
-    await waitFor(() => h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-196"].submission?.delivery === "sent", 5000, "c-196 sent");
-    meta = h.paseo.metadataOf("a1");
-    assert.deepEqual(meta[CHOICES_METADATA_KEY].cards["c-196"].submission.selectedIds, ["ok"]);
-    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false, "纯未读随本次发送游标一并消费");
-    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-2"].awaiting, null, "待确认卡提交收口");
-    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-2"].unreadAssistant, false);
-    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 0);
-    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.pendingCount, 0);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false, "标已读已落盘消费");
     assert.equal(meta[QA_TOPICS_METADATA_KEY].review.unreadCount, 0);
-    assert.equal(activePillCount(h), 0, "问答胶囊归零消失");
+    const statusBefore = await page.locator('[data-testid="qa-entry-status-qa-1"]').innerText();
+    assert.ok(statusBefore.includes("已读"), `旧已读态可见: ${statusBefore}`);
+
+    // 模拟同话题收到新助手回合（revision/turnCount/lastAssistantTurnId 前进且 unreadAssistant=true）。
+    const doc = meta[QA_TOPICS_METADATA_KEY];
+    const nextNow = Math.max(Date.now(), doc.updatedAt + 50);
+    doc.topics["qa-1"] = {
+      ...doc.topics["qa-1"],
+      revision: doc.topics["qa-1"].revision + 1,
+      turnCount: doc.topics["qa-1"].turnCount + 1,
+      turnIds: [...doc.topics["qa-1"].turnIds, "t-qa-1-next"],
+      lastAssistantTurnId: "t-qa-1-next",
+      unreadAssistant: true,
+      settledAt: null,
+      updatedAt: nextNow,
+    };
+    doc.revision += 1;
+    doc.updatedAt = nextNow;
+    doc.review = deriveReview(doc, nextNow, doc.review.alertRevision + 1);
+    h.paseo.notify?.("a1");
+    await page.waitForFunction(() => {
+      const status = document.querySelector('[data-testid="qa-entry-status-qa-1"]');
+      const btn = document.querySelector('[data-testid="qa-mark-read"]');
+      return !status && Boolean(btn) && btn.getAttribute("aria-disabled") !== "true" && !btn.disabled;
+    }, null, { timeout: 8000 });
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "新回合到达后仍留在当前面板供用户查看");
+    assert.equal(await input.inputValue(), "暂不发送的草稿，仅用于保持面板开启", "新回合复位未读不影响未发送草稿");
+    assert.equal(await page.locator('[data-testid="qa-entry-status-qa-1"]').count(), 0, "旧乐观已读标记已清除，不再显示已读");
+    assert.equal(await readBtn.getAttribute("aria-disabled"), null, "✓已读 重新可点");
+    const statusAfter = await page.locator('[data-testid="qa-focus-card-c-196"]').count();
+    assert.equal(statusAfter, 0, "本用例无待确认卡，纯未读复位不依赖旧混合待处理交互");
   });
 });
 

@@ -222,7 +222,7 @@ test("R174-r2 B/C/D + v0.8.12 规则 A：多卡+批注+底栏文字一次 submit
     }
     if (input.action === "submit_batch") {
       batchCalls.push(structuredClone(input));
-      return { ok: true, action: "submit_batch", delivery: "sent", messageId: "batch-msg-1", remainingActionable: 1, nextTopicId: "qa-4", topicRevision: 2 };
+      return { ok: true, action: "submit_batch", delivery: "sent", messageId: "batch-msg-1", remainingActionable: 1, nextTopicId: "qa-4", topicRevision: 2, resolvedSupersededCardIds: [...(input.supersedeCardIds ?? [])] };
     }
     otherCalls.push(structuredClone(input));
     return { ok: true };

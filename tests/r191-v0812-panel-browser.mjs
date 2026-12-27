@@ -168,6 +168,8 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 
 /* ------------------------------ real Node service stack ------------------------------ */
 let harness = null;
+/** Test-only response gate: lets a real Edge client still be awaiting its RPC when the user appends new unsent content. */
+let rpcResponseGate = null;
 const rpcLog = [];
 
 function stateOf(agentId) {
@@ -207,6 +209,7 @@ const server = createServer(async (req, res) => {
       else if (name === qaImageReadRpc.name) result = await harness.callImage(input);
       else if (name === choicesRpc.name) result = await harness.choices.control(input, { paseo: harness.paseo.api });
       else result = { ok: false, code: "UNAVAILABLE", error: "unsupported RPC in R185 focus host: " + String(name) };
+      if (rpcResponseGate) await rpcResponseGate;
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ result, state: stateOf(input?.agentId || "a1") })); return;
     }
@@ -342,6 +345,7 @@ async function withScenario(seedFn, fn, options = {}) {
     try { htmlSnippet = await page.evaluate(() => (document.querySelector('[data-testid="qa-focus-toolbar"]')?.outerHTML ?? document.body.innerHTML).slice(-1800)); } catch { /* ignore */ }
     throw new Error(`${error instanceof Error ? error.message : String(error)}\nPAGE ERRORS:\n${errors.join("\n")}\nBODY:\n${body}\nHTML:\n${htmlSnippet}\nSTATE:\n${JSON.stringify(stateOf("a1"))?.slice(0, 600)}`);
   } finally {
+    rpcResponseGate = null;
     await context.close().catch(() => {});
     await harness.dispose().catch(() => {});
     harness = null;
@@ -461,7 +465,7 @@ const rgbOf = (hex) => {
 };
 const sleepEdge = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-await check("V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读64 + 同边框盒(选图40浅色surface0 + 输入无边框) + 发送 单行零折行零右溢；0图无缩略图区", async () => {
+await check("V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读64 + 同边框盒(选图40浅色surface0 + 输入无边框，S-01 聚焦无默认黑框 outlineStyle=none/width=0) + 发送 单行零折行零右溢；0图无缩略图区", async () => {
   await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, title: "纯问答未读 390 几何" })], []), async (page) => {
     await page.waitForSelector('[data-testid="qa-mark-read"]');
     const m = await boxMetrics(page);
@@ -486,6 +490,16 @@ await check("V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读6
     // Chromium 新版本 computed style 会把 flex-end 规范化为 flow-end（二者等价）；源代码字面量由 ui-structure 断言。
     assert.ok(["flex-end", "flow-end", "end"].includes(m.composer.alignItems), `composer alignItems=${m.composer.alignItems}`);
     assert.equal(m.input.borderWidth, 0, "input own border removed");
+    // S-01：真实聚焦后不得出现浏览器默认黑色方形 outline；输入仍由同一圆角 composer 边框盒承载。
+    await page.locator('[data-testid="qa-followup-input"]').focus();
+    const focusedOutline = await page.locator('[data-testid="qa-followup-input"]').evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { active: document.activeElement === el, outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth, outlineColor: cs.outlineColor, borderTopWidth: cs.borderTopWidth };
+    });
+    assert.equal(focusedOutline.active, true, "真实聚焦到追问输入框");
+    assert.equal(focusedOutline.outlineStyle, "none", `S-01 聚焦后 outlineStyle 应为 none（不能是 auto 黑框）: ${JSON.stringify(focusedOutline)}`);
+    assert.equal(parseFloat(focusedOutline.outlineWidth), 0, `S-01 聚焦后 outlineWidth 应为 0: ${JSON.stringify(focusedOutline)}`);
+    assert.equal(focusedOutline.borderTopWidth, "0px", "聚焦态不恢复输入自身边框");
     // 4) pure unread layout [已读][composer][发送], compact mark-read, single row no wrap/no right overflow
     assert.ok(m.markRead.width >= 60 && m.markRead.width <= 72, `mark-read compact ~64px got ${m.markRead.width}`);
     assert.equal(m.markRead.innerText.replace(/\s+/g, " "), "✓ 已读");
@@ -724,6 +738,93 @@ await check("V0812-EDGE-RA4 场景4：带图提交超时结果待确认 → 仍�
     // 查询状态 / 放弃待确认 恢复入口均保留（真实网络/传输看门狗结算由 R191 状态机套件覆盖）。
     if (release) release();
   }, { ...mobileOpts("v0812-edge-ra4-unknown-state-machine.png"), harnessOptions: { imageSendTimeoutMs: 250 } });
+});
+
+await check("V0812-EDGE-RA5 F-04 乐观 superseded 必须随后台失败回翻：发送中追加未发新图保持面板开启，首阶段受理后卡曾被乐观/权威标记终态，后台确定性失败后恢复为可见可操作的原始待确认卡且不误回主", async () => {
+  const c1 = { ...card("c-1", { title: "后台失败后必须回来的默认卡", mode: "single" }), items: [{ id: "opt-a", label: "仍有问题" }, { id: "opt-b", label: "已修复 verified", defaultChecked: true }], actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }] };
+  await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL }, cardBindings: [{ cardId: "c-1", callId: "call-ra5", turnId: "t-1", attachedAt: NOW, roundSeq: 1 }] })], [c1]), async (page, h) => {
+    let rejectBackground;
+    h.paseo.setSendImpl(() => new Promise((_, reject) => { rejectBackground = () => reject(new Error("后台投递确定性拒绝，保留全部")); }));
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-1"]');
+    await page.locator('[data-testid="qa-followup-input"]').fill("先发这句追问，默认卡不应被当成已提交");
+    let releaseRpc;
+    rpcResponseGate = new Promise((resolve) => { releaseRpc = resolve; });
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => Boolean(rejectBackground), 5000, "background text send started and is held");
+    // 用户在上一条仍等待回执时新增第二张待发图（首次纯文字冻结快照不含图，后加图必须保留并阻止卸载）。
+    const pasted = await pasteFile(page, "second.png");
+    assert.equal(pasted.defaultPrevented, true, "追加新图被真实粘贴输入接管");
+    await waitRemoveCount(page, 1);
+    releaseRpc();
+    rpcResponseGate = null;
+    await waitFor(() => h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-1"].resolved?.reason === "superseded", 5000, "first-phase accepted atomically superseded c-1");
+    await page.waitForFunction(() => Boolean(window.__focusHost) && window.__focusHost.unmounted === false, null, { timeout: 3000 });
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "仍有新追加未发图片，受理成功也不得卸载面板");
+    await waitRemoveCount(page, 1);
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').first().getAttribute("aria-label"), "移除图片：second.png", "冻结的旧文字已清，新追加未发图完整保留");
+    // 此时乐观 superseded 已写入（或由首阶段权威 resolved 呈现）；后台任务随后确定性失败回翻。
+    rejectBackground();
+    await waitFor(() => {
+      const meta = h.paseo.metadataOf("a1");
+      return meta[CHOICES_METADATA_KEY].cards["c-1"].resolved == null
+        && meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds?.includes("c-1")
+        && meta[QA_TOPICS_METADATA_KEY].review.actionableCount === 1;
+    }, 5000, "server rolled back c-1 to authoritative awaiting");
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="qa-focus-card-c-1"]');
+      return Boolean(el) && (el.innerText ?? "").includes("已修复 verified") && !(el.innerText ?? "").includes("已被新卡片取代");
+    }, null, { timeout: 8000 });
+    const visibleText = await page.locator('[data-testid="qa-focus-card-c-1"]').innerText();
+    assert.ok(visibleText.includes("已修复 verified"), `原始默认选项必须重新可见: ${visibleText}`);
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "后台失败回翻后面板仍打开，用户可看到并操作恢复的卡");
+    assert.equal(await page.locator('[data-testid="qa-focus-card-c-1"] [role="radio"]').count(), 2, "恢复后的原始卡选项重新可交互（尚有未发新图，未触碰默认卡诚实显示为若再发将关闭而非将提交）");
+    assert.ok((await page.locator('[data-testid="qa-focus-card-c-1"]').innerText()).includes("此卡将关闭"), "恢复后的未触碰卡在存在未发新图时诚实提示将关闭，而不是已被取代");
+    const meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[CHOICES_METADATA_KEY].cards["c-1"].submission, null, "服务端回翻为纯粹 awaiting，不伪造失败提交");
+    assert.equal(meta[CHOICES_METADATA_KEY].cards["c-1"].resolved, null, "服务端 resolved 已清空");
+    assert.deepEqual(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting.cardIds, ["c-1"]);
+    assert.equal(activePillCount(h), 1, "权威派生 actionable=1");
+    assert.equal(hostCalls(h).length, 1, "只尝试过后台一次宿主发送");
+  });
+});
+
+await check("V0812-EDGE-RA6 F-03 客户端不得把 send_failed 卡当 superseded：失败卡清空选择后只发追问 → 文字真实送达、失败卡仍可见带发送失败态、面板不假回主、服务端 actionable=1", async () => {
+  const c1 = card("c-1", { title: "显式提交失败的回答卡", mode: "multi", items: [{ id: "a", label: "确认发布" }, { id: "b", label: "暂不发布" }], actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }] });
+  await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL }, cardBindings: [{ cardId: "c-1", callId: "call-ra6", turnId: "t-1", attachedAt: NOW, roundSeq: 1 }] })], [c1]), async (page, h) => {
+    h.paseo.failNextSend("首次显式提交被宿主确定性拒绝");
+    const explicit = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"] }] });
+    assert.equal(explicit.ok, true, JSON.stringify(explicit));
+    await waitFor(() => h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-1"].submission?.delivery === "failed"
+      && h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-1"].submission?.sendFailed === true, 5000, "explicit answer became send_failed");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="qa-focus-card-c-1"]');
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-1"]', { timeout: 5000 });
+    assert.ok((await page.locator('[data-testid="qa-focus-card-c-1"]').innerText()).includes("发送失败"), "失败卡明确显示发送失败");
+    // 用户放弃原选择（取消勾选已回灌的 a）→ 卡未填但 touched=true；随后仅发底栏追问，不重试该卡。
+    await page.locator('[data-testid="qa-focus-card-c-1"] [role="checkbox"][aria-label="确认发布"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-card-filled-c-1"]'), null, { timeout: 3000 });
+    const followup = "先问一个澄清问题，刚才失败的卡我稍后再处理";
+    await page.locator('[data-testid="qa-followup-input"]').fill(followup);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 2, 5000, "host received the follow-up text");
+    assert.equal(hostCalls(h)[1].text, followup, "只发送真实追问文字，不伪造选择块/不重试失败卡");
+    await sleep(450);
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "失败卡仍未处理，绝不能假回主把胶囊留下");
+    assert.equal(await page.evaluate(() => window.__focusHost.unmounted), false, "真实宿主导航未触发");
+    const failedCard = page.locator('[data-testid="qa-focus-card-c-1"]');
+    await failedCard.waitFor({ state: "visible", timeout: 5000 });
+    assert.ok((await failedCard.innerText()).includes("发送失败"), "失败卡保持可见，未被乐观 superseded 遮住");
+    const meta = h.paseo.metadataOf("a1");
+    const cardAfter = meta[CHOICES_METADATA_KEY].cards["c-1"];
+    assert.equal(cardAfter.submission?.delivery, "failed", "服务端权威失败提交不被覆盖");
+    assert.equal(cardAfter.submission?.sendFailed, true);
+    assert.deepEqual(cardAfter.submission?.selectedIds, ["a"], "原显式回答保留可重试");
+    assert.equal(cardAfter.resolved ?? null, null, "服务端未将其标 superseded");
+    assert.deepEqual(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-1"], "主题 awaiting 保留失败卡");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.pendingCount, 1);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 1);
+    assert.equal(activePillCount(h), 1, "客户端与服务端派生计数一致，胶囊不会假清零");
+  });
 });
 
 /* ------------------------------ evidence + teardown ------------------------------ */

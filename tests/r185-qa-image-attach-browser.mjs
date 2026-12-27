@@ -123,7 +123,8 @@ async function generateFixtures() {
   await paint("extra1.webp", "image/webp", 160, 120, 0.9, gradient("#11998e", "#38ef7d", "rgba(0,50,20,.4)"));
   await paint("extra2.png", "image/png", 140, 100, undefined, gradient("#f7971e", "#ffd200", "rgba(80,50,0,.35)"));
   await paint("extra3.jpg", "image/jpeg", 160, 120, 0.9, gradient("#00b4db", "#0083b0", "rgba(0,40,60,.45)"));
-  await paint("extra4.webp", "image/webp", 150, 110, 0.9, gradient("#ee9ca7", "#ffdde1", "rgba(90,20,40,.3)"));
+await paint("extra4.webp", "image/webp", 150, 110, 0.9, gradient("#ee9ca7", "#ffdde1", "rgba(90,20,40,.3)"));
+await paint("extra5.png", "image/png", 155, 115, undefined, gradient("#43cea2", "#185a9d", "rgba(10,50,70,.35)"));
   await paint("mobile2.png", "image/png", 200, 140, undefined, gradient("#f6d365", "#fda085", "rgba(100,50,0,.35)"));
   await paint("mobile3.webp", "image/webp", 180, 120, 0.9, gradient("#a18cd1", "#fbc2eb", "rgba(60,20,90,.4)"));
   fixtures["tiny.gif"] = { size: 0, mime: "image/gif", buffer: Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64") };
@@ -561,6 +562,62 @@ async function runWebScenario(options) {
       const info = assertContrast(await barContrast(page), theme, mode, tag);
       await page.screenshot({ path: join(shotsDir, `${tag}.png`), fullPage: true });
       return `items=9 last=tiny.gif minContrast=${Math.min(...info.texts.map((t) => t.ratio))} screenshot=${tag}.png`;
+    });
+
+    await check(`${tag}: S-04 满 10 张紧凑 48px 缩略图在窄容器强制溢出并真实横向滚动；逐张移除至最后一张后缩略图条彻底卸载/scrollLeft 归零`, async () => {
+      // 48px 紧凑条后 9 张在部分宽容器可完整放下是合理行为；此用例真实选满产品上限第 10 张，专门覆盖“溢出才可滚”的路径。
+      await chooseFiles(page, ["extra5.png"]);
+      await waitItems(page, 10);
+      const full = await page.evaluate(() => {
+        const scroll = document.querySelector('[data-testid="qa-image-thumb-scroll"]');
+        if (!scroll) return null;
+        const thumbs = Array.from(scroll.querySelectorAll('[data-testid^="qa-image-thumb-"]')).filter((el) => el !== scroll);
+        const rects = thumbs.map((el) => { const r = el.getBoundingClientRect(); return { top: Math.round(r.top * 100) / 100, width: r.width, height: r.height }; });
+        const before = scroll.scrollLeft;
+        scroll.scrollLeft = 37;
+        const afterAssign = scroll.scrollLeft;
+        scroll.scrollLeft = 0;
+        return { count: thumbs.length, clientWidth: scroll.clientWidth, scrollWidth: scroll.scrollWidth, clientHeight: scroll.clientHeight, rects, before, afterAssign, mayScrollX: getComputedStyle(scroll).overflowX };
+      });
+      assert.ok(full, "满 10 张时缩略图 ScrollView 存在");
+      assert.equal(full.count, 10, "产品上限 10 张全部进入缩略图条");
+      assert.ok(full.scrollWidth > full.clientWidth + 1, `10×48px 必须真实横向溢出 scrollWidth=${full.scrollWidth} clientWidth=${full.clientWidth}`);
+      assert.ok(full.rects.every((r) => Math.abs(r.top - full.rects[0].top) <= 1), "10 张全部同一单行");
+      assert.ok(full.rects.every((r) => Math.abs(r.width - 48) <= 1 && Math.abs(r.height - 48) <= 1), "紧凑缩略图精确 48×48");
+      assert.equal(full.before, 0, "初始 scrollLeft=0");
+      assert.ok(full.afterAssign > 0, `满 10 张时可真实横向滚动 scrollLeft=${full.afterAssign}`);
+      // 真实用户手势：真实 Edge 鼠标横向滚轮（CDP wheel deltaX）驱动滚动位置前进，而不是只验证可编程 scrollLeft。
+      const stripLoc = page.locator('[data-testid="qa-image-thumb-scroll"]');
+      await stripLoc.hover();
+      await page.mouse.wheel(90, 0);
+      await sleep(180);
+      const wheelScrolled = await stripLoc.evaluate((el) => el.scrollLeft);
+      assert.ok(wheelScrolled > 0, `真实鼠标横向滚轮后 scrollLeft 必须 >0，got ${wheelScrolled}`);
+      assert.equal(full.clientHeight, 48, "缩略图条高 48px");
+      assert.notEqual(full.mayScrollX, "visible", "overflowX 必须可滚动");
+      await page.screenshot({ path: join(shotsDir, `${tag}-s04-10-thumbs.png`), fullPage: true });
+      // 从最后一张开始逐张移除，直到全部清空；最后一张移除后整个缩略图区域卸载为零占位，不留空条/占位高度。
+      for (let remaining = 9; remaining >= 0; remaining -= 1) {
+        await page.locator('[data-testid^="qa-image-remove-"]').last().click();
+        await waitItems(page, remaining);
+        if (remaining > 0) {
+          const partial = await horizontalInfo(page);
+          assert.equal(partial.count, remaining, `剩 ${remaining} 张时仍单行`);
+          if (partial.scrollWidth <= partial.clientWidth + 1) assert.equal(partial.scrollLeftBefore, 0, "不再溢出时浏览器自动把 scrollLeft 归零");
+        }
+      }
+      const cleared = await page.evaluate(() => ({
+        scroll: document.querySelector('[data-testid="qa-image-thumb-scroll"]'),
+        thumbs: document.querySelectorAll('[data-testid^="qa-image-thumb-"]').length,
+        removes: document.querySelectorAll('[data-testid^="qa-image-remove-"]').length,
+        addButton: Boolean(document.querySelector('[data-testid="qa-image-add-button"]')),
+      }));
+      assert.equal(cleared.scroll, null, "移除最后一张后横向 ScrollView 完全卸载");
+      assert.equal(cleared.thumbs, 0, "移除最后一张后无任何缩略图节点");
+      assert.equal(cleared.removes, 0, "无残留移除按钮/占位热区");
+      assert.equal(cleared.addButton, true, "独立桌面 QaImageBar 仍保留自身选图入口（专注页 showPicker=false 的零占位由 G2 覆盖）");
+      await page.screenshot({ path: join(shotsDir, `${tag}-s04-cleared.png`), fullPage: true });
+      return `10 thumbs 48x48 overflow ${full.scrollWidth}>${full.clientWidth} wheelScrolled=${wheelScrolled}; cleared=true`;
     });
   } finally {
     await check(`${tag}: 桌面/Web 场景无 pageerror/console.error`, async () => {

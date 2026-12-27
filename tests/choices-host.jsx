@@ -10,6 +10,7 @@ import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.js
 import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
 import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaStoredProjection, projectQaStateDoc, serializeQaPublicDoc } from './shared/qa-contract.ts';
+import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix } from './shared/qa-stream.ts';
 export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
@@ -846,24 +847,27 @@ function failQaV3QueuedBatch(agentId, messageId, failedAt) {
   job.failureReason = '后台投递确定性拒绝，已回翻待重试';
   const patch = {};
   const choices = meta[CHOICES_METADATA_KEY] ? structuredClone(meta[CHOICES_METADATA_KEY]) : null;
-  if (choices && job.cardIds.length > 0) {
+  if (choices) {
     let choicesChanged = false;
-    for (const cardId of job.cardIds) {
-      const card = choices.cards?.[cardId];
-      if (card?.submission && card.submission.messageId === messageId && card.submission.delivery === 'queued') {
-        choices.cards[cardId] = { ...card, submission: { ...card.submission, delivery: 'failed', sendFailed: true } };
-        choicesChanged = true;
+    if (job.cardIds.length > 0) {
+      for (const cardId of job.cardIds) {
+        const card = choices.cards?.[cardId];
+        if (card?.submission && card.submission.messageId === messageId && card.submission.delivery === 'queued') {
+          choices.cards[cardId] = { ...card, submission: { ...card.submission, delivery: 'failed', sendFailed: true } };
+          choicesChanged = true;
+        }
       }
     }
+    // S-02：真实服务端对纯文字/纯图（job.cardIds 为空）同样回翻其实际收口的 superseded 卡；不得包在 cardIds>0 分支内。
     for (const cardId of job.supersededCardIds ?? []) {
       const card = choices.cards?.[cardId];
-      if (card && !card.submission && card.resolved) {
+      if (card && !card.submission && card.resolved && (card.resolved.reason === 'superseded' || card.resolved.reason === 'answered_in_chat')) {
         choices.cards[cardId] = { ...card, resolved: null };
         choicesChanged = true;
       }
     }
     if (choicesChanged) {
-      choices.updatedAt = Math.max(failedAt, choices.updatedAt ?? failedAt);
+      choices.updatedAt = Math.max(failedAt, (choices.updatedAt ?? failedAt) + 1);
       patch[CHOICES_METADATA_KEY] = choices;
     }
   }
@@ -1045,14 +1049,16 @@ function doQaV3Rpc(input) {
     let maxAffectedRevision = qaDoc.revision ?? 0;
     for (const t of Object.values(qaDoc.topics ?? {})) {
       const wasSubmitted = submittedTopics.has(t.topicId);
-      const remaining = wasSubmitted ? (t.awaiting?.cardIds ?? []).filter(id => !handledIds.has(id)) : [];
+      // S-02：先冻结原始 awaiting 快照，再计算 remaining/effects；绝不在已清空的 t.awaiting 上回头找 superseded。
+      const previousAwaitingCardIds = [...(t.awaiting?.cardIds ?? [])];
+      const originalTopic = structuredClone(t);
+      const remaining = wasSubmitted ? previousAwaitingCardIds.filter(id => !handledIds.has(id)) : [];
       const entrySeq = typeof t.entrySeq === 'number' ? t.entrySeq : t.seq;
       const pureConsumed = cursor !== undefined && entrySeq <= cursor && t.awaiting === null && t.unreadAssistant === true;
       if (!wasSubmitted && !pureConsumed) continue;
       const previousWatermark = typeof t.consumedUpToRoundSeq === 'number' ? t.consumedUpToRoundSeq : 0;
       const previousUnreadAssistant = t.unreadAssistant === true;
       const previousSettledAt = typeof t.settledAt === 'number' ? t.settledAt : null;
-      const previousAwaitingCardIds = [...(t.awaiting?.cardIds ?? [])];
       const roundCount = Math.max(1, typeof t.turnCount === 'number' ? t.turnCount : 1);
       let appliedWatermark = previousWatermark;
       if (wasSubmitted) {
@@ -1064,10 +1070,9 @@ function doQaV3Rpc(input) {
         t.settledAt = remaining.length > 0 ? null : now;
         t.revision += 1; t.updatedAt = updated;
         maxAffectedRevision = Math.max(maxAffectedRevision, t.revision);
-        // v0.8.12: superseded-only closure never advances the consumed round watermark (no fake answer happened).
-        const onlySuperseded = (submittedByTopic.get(t.topicId) ?? []).length === 0 && (t.awaiting?.cardIds ?? []).some(id => supersedeSet.has(id));
-        const candidate = remaining.length > 0 ? Math.max(0, roundCount - 1) : roundCount;
-        appliedWatermark = onlySuperseded ? previousWatermark : Math.max(previousWatermark, candidate);
+        // S-02：直接复用真实服务端同一纯函数。submittedCardIds 只含真正提交的卡；纯 supersede 时为空 → 原样返回 previous，
+        // 同回合仍有 pending 兄弟卡时按真实绑定 roundSeq 正确封顶，绝不因前面改写了 t.awaiting 而误推进水位。
+        appliedWatermark = advanceQaConsumedWatermarkForExplicitCards(originalTopic, submittedByTopic.get(t.topicId) ?? [], remaining);
       } else {
         const updated = Math.max(now + 1, qaDoc.updatedAt + 1, t.updatedAt + 1);
         t.unreadAssistant = false;
@@ -1080,7 +1085,9 @@ function doQaV3Rpc(input) {
       effects.push({
         topicId: t.topicId, previousWatermark, appliedWatermark, previousUnreadAssistant, previousSettledAt,
         previousAwaitingCardIds, submittedCardIds: submittedByTopic.get(t.topicId) ?? [],
-        ...((t.awaiting?.cardIds ?? []).some(id => supersedeSet.has(id)) ? { supersededCardIds: (t.awaiting?.cardIds ?? []).filter(id => supersedeSet.has(id)) } : {}),
+        ...(previousAwaitingCardIds.some(id => !submittedIds.has(id) && supersedeSet.has(id))
+          ? { supersededCardIds: previousAwaitingCardIds.filter(id => !submittedIds.has(id) && supersedeSet.has(id)) }
+          : {}),
       });
     }
     const watermarkSnapshot = effects.map(e => ({ topicId: e.topicId, previous: e.previousWatermark, applied: e.appliedWatermark }));
@@ -1111,8 +1118,8 @@ function doQaV3Rpc(input) {
       version: 1, agentId, nextSeq: nextOutboxSeq, updatedAt: Math.max(now, previousOutbox?.updatedAt ?? now),
       jobs: [...(previousOutbox?.jobs ?? []), job],
     };
-    const maxSubmittedEntry = Math.max(0, ...Object.values(qaDoc.topics ?? {}).filter(t => submittedTopics.has(t.topicId)).map(t => typeof t.entrySeq === 'number' ? t.entrySeq : t.seq));
-    qaDoc.readUpToSeq = Math.max(qaDoc.readUpToSeq ?? 0, cursor ?? 0, maxSubmittedEntry);
+    // S-02：与真实 applyBatchQaState 一致，用共享 nextQaReadUpToSeqPrefix 计算连续已处理前缀的精确游标。
+    qaDoc.readUpToSeq = nextQaReadUpToSeqPrefix({ topics: qaDoc.topics, readUpToSeq: typeof qaDoc.readUpToSeq === 'number' ? qaDoc.readUpToSeq : 0 });
     job.appliedReadUpToSeq = qaDoc.readUpToSeq;
     qaDoc.revision += 1; qaDoc.updatedAt = Math.max(now + 2, qaDoc.updatedAt + 1);
     qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
@@ -1136,7 +1143,7 @@ function doQaV3Rpc(input) {
     }, Math.max(0, delayMs));
     qaV3DeliveryTimers.add(timer);
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
-    return Promise.resolve({ ok: true, action, delivery: 'queued', messageId, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null, topicRevision: Math.max(1, maxAffectedRevision) });
+    return Promise.resolve({ ok: true, action, delivery: 'queued', messageId, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null, topicRevision: Math.max(1, maxAffectedRevision), resolvedSupersededCardIds: [...resolvedSupersedeIds] });
   }
   const topic = qaDoc.topics?.[input.topicId];
   if (!topic) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });

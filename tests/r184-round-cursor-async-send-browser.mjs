@@ -677,6 +677,70 @@ for (const view of viewports) {
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
       await page.screenshot({ path: join(evidenceDir, `${view.tag}-no-pending-locator.png`), fullPage: false });
     });
+
+    await check(`${view.tag} R184 i + S-02 假 RPC 镜像与真实服务端对齐：纯文字追问 + 未触碰默认卡首阶段原子 supersede（不推进水位），后台确定性失败后 choices/主题 awaiting/unread/胶囊计数全部精确回翻，重开可见原始默认卡与恢复原文`, async () => {
+      pageErrors.length = 0;
+      const expiresAt = T0 + 30 * 60_000;
+      await seed(page, view, {
+        readUpToSeq: 0,
+        topics: [topicOf(1, {
+          title: 'S-02 镜像失败回翻', unreadAssistant: true, entrySeq: 1, revision: 2,
+          awaiting: { cardIds: ['c-1'], expiresAt },
+          cardBindings: [{ cardId: 'c-1', callId: 'call-s02', turnId: 't-qa1', attachedAt: T0, roundSeq: 1 }],
+        })],
+        choices: {
+          version: 1, agentId: 'a1', nextSeq: 2, archivedAt: null, updatedAt: T0,
+          cards: { 'c-1': cardOf('c-1', 'S02 默认卡', { mode: 'single', items: [{ id: 'ok', label: '默认推荐', defaultChecked: true }, { id: 'no', label: '仍要修改' }] }) },
+        },
+        rounds: { 'qa-1': [roundOf('t-qa1', 'R184-S02-MIRROR-ROLLBACK', 3)] },
+      });
+      await page.evaluate(() => window.fixture.setQaV3SendDelay(220));
+      await page.evaluate(() => window.fixture.setQaV3FailDeliveries(1));
+      await pill(page).first().click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-1"]').waitFor({ state: 'visible' });
+      const rawText = 'S02 只追问：未触碰默认卡不要伪造提交，后台失败后原始卡应回来';
+      await page.locator('[data-testid="qa-followup-input"]').fill(rawText);
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await main(page).waitFor({ state: 'visible', timeout: 1400 });
+      await focus(page).waitFor({ state: 'detached' });
+      assert.equal(await pill(page).count(), 0, '首阶段原子受理：actionable 归零、胶囊隐藏');
+      // 首阶段受理后、后台未失败前（220ms 窗口内）核对镜像已实际 supersede 且没有错误推进水位。
+      const accepted = await page.evaluate(() => ({
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+        queued: window.fixture.qaV3QueuedBatches.slice(),
+      }));
+      if (accepted.queued.length === 1) {
+        assert.deepEqual(accepted.queued[0].cards, [], '纯追问不提交默认卡');
+        assert.deepEqual(accepted.queued[0].supersedeCardIds, ['c-1'], '镜像只报告实际收口的 c-1');
+        assert.equal(accepted.meta['session-workbench-qa']?.topics?.['qa-1']?.awaiting, null, '首阶段 awaiting 原子清空');
+        assert.equal(accepted.meta['session-workbench-qa-state']?.topics?.['qa-1']?.consumedUpToRoundSeq ?? 0, 0, '纯 supersede 不伪造显式回答水位');
+      }
+      await pill(page).first().waitFor({ state: 'visible', timeout: 5000 });
+      const failed = await page.evaluate(() => ({ meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
+      const cAfter = failed.meta['session-workbench-choices']?.cards?.['c-1'];
+      const job = failed.meta['session-workbench-qa-state']?.outbox?.jobs?.find(j => j.status === 'failed');
+      assert.ok(job, '后台任务终态 failed');
+      assert.deepEqual(job.supersededCardIds, ['c-1'], '镜像任务持久化实际收口集合供回翻');
+      assert.deepEqual(job.topicEffects?.[0]?.supersededCardIds, ['c-1'], '镜像主题效果必须真实记录 supersededCardIds（旧镜像在已清空 awaiting 上重算恒为空）');
+      assert.equal(job.topicEffects?.[0]?.appliedWatermark ?? 0, 0, '纯 supersede 的 appliedWatermark 保持 previous=0');
+      assert.equal(cAfter?.submission ?? null, null, '未触碰默认卡从未伪造 submission');
+      assert.equal(cAfter?.resolved ?? null, null, '失败后 resolved 精确回翻为 null');
+      assert.deepEqual(failed.meta['session-workbench-qa']?.topics?.['qa-1']?.awaiting?.cardIds, ['c-1'], '失败后主题 awaiting 恢复 c-1（旧镜像因缺 effect 不恢复）');
+      assert.equal(failed.meta['session-workbench-qa']?.topics?.['qa-1']?.unreadAssistant, true, '失败后主题未读恢复');
+      assert.equal(failed.meta['session-workbench-qa']?.review?.actionableCount, 1, '胶囊/侧栏权威 actionable 恢复 1');
+      assert.equal(failed.meta['session-workbench-qa']?.review?.pendingCount, 1);
+      await pill(page).first().click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-1"]').waitFor({ state: 'visible' });
+      // 重开时恢复的原文已回填底栏；存在追问载荷时未触碰默认卡诚实提示“此卡将关闭”，绝不再显示已被取代。
+      assert.equal(await page.locator('[data-testid="qa-focus-card-filled-c-1"]').count(), 0, '恢复原文在底栏时未触碰卡不宣称将提交');
+      assert.ok((await page.locator('[data-testid="qa-focus-card-c-1"]').innerText()).includes('此卡将关闭'), '恢复后的原始默认卡可交互且如实提示再发将关闭');
+      await page.waitForFunction(expected => document.querySelector('[data-testid="qa-followup-input"]')?.value === expected, rawText, { timeout: 4000 });
+      assert.ok((await page.locator('[data-testid="qa-focus-card-c-1"]').innerText()).includes('默认推荐'), '原始默认选项可见');
+      assert.equal(await page.locator('[data-testid="qa-pending-notice"]').count(), 0, '终态失败不残留待确认提示');
+      assert.deepEqual(pageErrors, [], 'zero console/page errors');
+    });
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     failures.push({ view: view.tag, message });

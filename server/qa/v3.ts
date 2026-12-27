@@ -2230,10 +2230,21 @@ export function createQaV3Handlers(options: QaV3Options) {
   ): { doc: QaDoc; changed: boolean; topicRevision: number; effects: QaOutboxTopicEffect[] } => {
     const normalized = normalizeForNow(stored, at);
     const work = normalized.doc;
+    // F-01/F-02：服务端唯一权威。调用方只能传本次实际收口的候选，这里再以已落盘 ChoicesDoc 为最终事实源：
+    // 仅无 submission 且 resolved.reason 为规则 A 终态的卡才可从 awaiting 移除并计入收口集合；失败/在途/未收口卡绝不吞。
+    const authoritativeSupersededIds = new Set<string>();
+    if (choicesDoc && choicesDoc.archivedAt === null) {
+      for (const id of supersededIds) {
+        const card = choicesDoc.cards[id];
+        if (!card || card.submission) continue;
+        const reason = card.resolved?.reason;
+        if (reason === "superseded" || reason === "answered_in_chat") authoritativeSupersededIds.add(id);
+      }
+    }
     const submittedTopicIds = new Set<string>();
-    if (submittedIds.size > 0 || supersededIds.size > 0) {
+    if (submittedIds.size > 0 || authoritativeSupersededIds.size > 0) {
       for (const topic of Object.values(work.topics)) {
-        if (topic.awaiting && topic.awaiting.cardIds.some(id => submittedIds.has(id) || supersededIds.has(id))) submittedTopicIds.add(topic.topicId);
+        if (topic.awaiting && topic.awaiting.cardIds.some(id => submittedIds.has(id) || authoritativeSupersededIds.has(id))) submittedTopicIds.add(topic.topicId);
       }
     }
     const topics: Record<string, QaTopic> = { ...work.topics };
@@ -2252,12 +2263,19 @@ export function createQaV3Handlers(options: QaV3Options) {
       let topicChanged = false;
       if (submittedTopicIds.has(topicId)) {
         submittedHere = (original.awaiting?.cardIds ?? []).filter(id => submittedIds.has(id));
-        supersededHere = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id) && supersededIds.has(id));
-        const remaining = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id) && !supersededIds.has(id)).filter(id => {
+        supersededHere = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id) && authoritativeSupersededIds.has(id));
+        const remaining = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id) && !authoritativeSupersededIds.has(id)).filter(id => {
           const card = choicesDoc?.cards[id];
           if (!card) return false;
+          // 较新且仍未送达的显式提交（failed/pending/queued/在途）绝不被旧任务或旁路 supersede 静默吞掉；
+          // 保持 awaiting 直到它自己的权威生命周期收敛，review/胶囊继续如实反映。
+          if (card.submission) {
+            const delivery = choiceDeliveryOf(card.submission);
+            return delivery === "failed" || delivery === "pending";
+          }
+          if (card.resolved) return false;
           const state = deriveChoiceCardView(card, at, choicesDoc?.archivedAt !== null).state;
-          return (state === "awaiting" || state === "send_failed") && card.expiresAt > at;
+          return state === "awaiting" && card.expiresAt > at;
         });
         let expiresAt = 0;
         for (const id of remaining) {
@@ -2776,6 +2794,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return;
       const at = now();
       let nextChoices: ChoicesDoc | null = docs.choices;
+      // F-01：仅记录迟到任务本次真正从待确认收口为终态的 ID；被较新 failed/in-flight submission 占用的卡绝不覆盖。
+      let reconciledSupersededIds: string[] = [];
       if (docs.choices) {
         let choicesChanged = false;
         let baseDoc: ChoicesDoc = docs.choices;
@@ -2804,6 +2824,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           const resolved = resolveSupersededChoiceCards(baseDoc, current.supersededCardIds!, at, {
             reasonForCardId: supersedeReasonResolverForQa(docs.qa),
           });
+          reconciledSupersededIds = resolved.resolvedIds;
           if (resolved.changed) {
             nextChoices = resolved.doc;
             choicesChanged = false;
@@ -2880,7 +2901,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         } else {
           const applied = applyBatchQaState(
             docs.qa, new Set(current.cardIds), nextChoices, current.consumeUnreadUpToSeq, at,
-            new Set(current.supersededCardIds ?? []),
+            new Set(reconciledSupersededIds),
           );
           if (applied.changed) reconciledQa = applied.doc;
         }
@@ -3008,6 +3029,7 @@ export function createQaV3Handlers(options: QaV3Options) {
             return {
               doc: nextDoc, changed: applied.changed || (nextChoices !== null && nextChoices !== docs.choices),
               revision: applied.topicRevision, effective: effectiveReviewOfDoc(nextDoc, at),
+              resolvedSupersededIds: [...resolvedIds],
             };
           });
           if (result.changed && !disposed) scheduleExpiry(agentId, result.doc);
@@ -3016,6 +3038,7 @@ export function createQaV3Handlers(options: QaV3Options) {
             ok: true, action: "submit_batch", delivery: "sent",
             remainingActionable: result.effective.actionableCount, topicRevision: result.revision,
             ...(nextTopicId !== null ? { nextTopicId } : {}),
+            ...(result.resolvedSupersededIds.length > 0 ? { resolvedSupersededCardIds: result.resolvedSupersededIds } : {}),
           };
         } catch (error) {
           if (error instanceof QaCodeError) return { ok: false, code: error.code, error: sanitizeText(error.message) };
@@ -3053,6 +3076,7 @@ export function createQaV3Handlers(options: QaV3Options) {
               kind: "existing" as const, job: existingActive, doc: stored,
               revision: Math.max(1, ...Object.values(stored.topics).map(topic => topic.revision)),
               effective: effectiveReviewOfDoc(stored, atExisting), changed: false,
+              resolvedSupersededIds: [...(existingActive.supersededCardIds ?? [])],
             };
           }
           // Manual identical retry after terminal failure REUSES the failed job's messageId + submittedAt + payload,
@@ -3115,6 +3139,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           return {
             kind: "new" as const, job: appended.job, doc: nextDoc,
             changed: applied.changed, revision: applied.topicRevision, effective: effectiveReviewOfDoc(applied.doc, at),
+            resolvedSupersededIds: [...resolvedSupersedeIds],
           };
         });
         if (result.kind === "new" && result.changed && !disposed) scheduleExpiry(agentId, result.doc);
@@ -3127,6 +3152,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           delivery: result.job.status === "sent" ? "sent" : "queued",
           remainingActionable: effective.actionableCount, topicRevision: result.revision,
           ...(nextTopicId !== null ? { nextTopicId } : {}),
+          ...(result.resolvedSupersededIds.length > 0 ? { resolvedSupersededCardIds: result.resolvedSupersededIds } : {}),
         };
       } catch (error) {
         if (error instanceof QaCodeError) return { ok: false, code: error.code, error: sanitizeText(error.message) };
@@ -3138,6 +3164,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件已停止" };
     let capturedDoc: QaDoc | null = null;
     let capturedRevision = 1;
+    let capturedResolvedSupersededIds: string[] = [];
     const hooks: ChoiceBatchStageHooks = {
       ...(followTopicId !== undefined ? { followTopicId } : {}),
       augmentStageOne: async (recordedDoc, recordedCards, submissions, _serviceAt) => {
@@ -3172,6 +3199,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         const applied = applyBatchQaState(
           qa, new Set(recordedCards.map(card => card.cardId)), recordedDoc, cursor, at, new Set(resolvedSupersedeIds),
         );
+        capturedResolvedSupersededIds = [...resolvedSupersedeIds];
         const payloadText = submissions[0]?.queuedPayloadText;
         const messageId = submissions[0]?.messageId;
         if (!payloadText || !messageId || submissions.some(submission => submission.messageId !== messageId || !submission.queuedPayloadText)) {
@@ -3227,6 +3255,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       ok: true, action: "submit_batch", messageId: outcome.messageId, delivery: outcome.delivery,
       remainingActionable: effective.actionableCount, topicRevision,
       ...(nextTopicId !== null ? { nextTopicId } : {}),
+      ...(capturedResolvedSupersededIds.length > 0 ? { resolvedSupersededCardIds: capturedResolvedSupersededIds } : {}),
     };
   };
 

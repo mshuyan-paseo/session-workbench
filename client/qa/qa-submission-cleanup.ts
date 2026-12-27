@@ -42,6 +42,13 @@ export interface FrozenSubmissionSnapshot {
 
 export interface ConfirmedSubmissionCleanupParams {
   frozen: FrozenSubmissionSnapshot;
+  /**
+   * F-03：服务端权威回执中本次真正 resolved 的收口 ID（send_failed/已有 submission 卡不在内）。
+   * 绝不使用 frozen.supersedeCardIds 请求候选做清理、乐观投影或自动回主判定。
+   */
+  resolvedSupersedeCardIds: readonly string[];
+  /** F-04：写入乐观 superseded 时当前权威 ChoicesDoc.updatedAt；任何更新且未显示终态的回翻都立即撤销乐观覆盖。 */
+  choicesBaselineUpdatedAt: number;
   hostId: string;
   agentId: string;
   qaImages: { remove: (id: string) => void };
@@ -62,7 +69,7 @@ export interface ConfirmedSubmissionCleanupParams {
 
 export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissionCleanupParams): Promise<void> {
   const {
-    frozen, hostId, agentId, qaImages, annotationSession, annotationScope,
+    frozen, resolvedSupersedeCardIds, choicesBaselineUpdatedAt, hostId, agentId, qaImages, annotationSession, annotationScope,
     followTextRef, followText, setFollowText, pendingNow, cardDrafts, buildCardPayload,
     visibleEntries, pendingCardsFor, setOptimisticCards, setOptimisticRead, onCleanupSkips,
   } = params;
@@ -96,12 +103,12 @@ export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissio
       clearChoiceDraft(choiceDraftKey(hostId, agentId, card.cardId));
     }
   }
-  // v0.8.12 规则 A：未触碰卡已由服务端收口为终态，本地草稿直接清理（不与任何伪造选中项混淆）。
-  for (const cardId of frozen.supersedeCardIds) clearChoiceDraft(choiceDraftKey(hostId, agentId, cardId));
+  // v0.8.12 规则 A + F-03：仅服务端权威确认已收口的卡才清理本地草稿；失败卡/未收口卡保留可重试状态。
+  for (const cardId of resolvedSupersedeCardIds) clearChoiceDraft(choiceDraftKey(hostId, agentId, cardId));
 
   // 5) 乐观已提交与乐观已读投影
   const submittedIds = new Set(attemptCards.map(card => card.cardId));
-  const supersededIds = new Set(frozen.supersedeCardIds);
+  const supersededIds = new Set(resolvedSupersedeCardIds);
   if (attemptCards.length > 0 || supersededIds.size > 0) {
     setOptimisticCards(prev => {
       const next = { ...prev };
@@ -114,7 +121,10 @@ export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissio
         };
       }
       for (const cardId of supersededIds) {
-        next[cardId] = { action: "", selectedIds: [], superseded: true, submittedAt: frozen.submittedAt };
+        next[cardId] = {
+          action: "", selectedIds: [], superseded: true, submittedAt: frozen.submittedAt,
+          supersededBaselineUpdatedAt: choicesBaselineUpdatedAt,
+        };
       }
       return next;
     });

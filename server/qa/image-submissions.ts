@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { QA_LIMITS } from "../../shared/qa-contract.ts";
+import { QA_LIMITS, QA_MAX_CARDS_PER_BATCH } from "../../shared/qa-contract.ts";
 import { QA_IMAGE_SUBMISSION_ID_REGEX } from "../../shared/qa-images.ts";
 
 /**
@@ -34,12 +34,16 @@ export const qaImageSubmissionRecordSchema = z.object({
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   submittedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   /** Present only for a card-bearing submission; ids are opaque card identifiers, never image data. */
-  cardIds: z.array(z.string().min(1).max(64)).max(20).optional(),
+  cardIds: z.array(z.string().min(1).max(64)).max(QA_MAX_CARDS_PER_BATCH).optional(),
   /**
-   * v0.8.12 规则 A：随该带图提交在 sent 落盘同一事务里收口为 superseded/answered_in_chat 的未触碰卡片 ID。
+   * F-02：请求侧（reservation）携带的待收口候选仅以 requested 名称审计保存，绝不冒充已收口事实。
    * 纯图/图文提交均可携带；仅存 ID，绝不存图片字节/正文。
    */
-  supersedeCardIds: z.array(z.string().min(1).max(64)).max(20).optional(),
+  requestedSupersedeCardIds: z.array(z.string().min(1).max(64)).max(QA_MAX_CARDS_PER_BATCH).optional(),
+  /** F-02：仅在 sent 落盘成功时写入，且只包含 resolveSupersededChoiceCards 实际返回的 resolvedIds。 */
+  resolvedSupersededCardIds: z.array(z.string().min(1).max(64)).max(QA_MAX_CARDS_PER_BATCH).optional(),
+  /** 兼容本分支早期草稿账本的待收口请求别名；生产代码不再写入，读取时并入 requested。 */
+  supersedeCardIds: z.array(z.string().min(1).max(64)).max(QA_MAX_CARDS_PER_BATCH).optional(),
   /** S-REV-R191-R2-01：可选纯整数未读消费游标，用于冷重启对账收敛 sent 时同步消费原附带纯问答未读。 */
   consumeUnreadUpToSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq).optional(),
   /** Sanitized short failure category only (never payload/image bytes). */

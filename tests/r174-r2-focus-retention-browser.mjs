@@ -311,7 +311,10 @@ for (const view of VIEWPORTS) {
     assert.equal(choicesAfter.cards['c-3'].resolved?.reason, 'superseded', 'c-3 atomically closed as superseded');
     const qaAfter = batchState.meta['session-workbench-qa'];
     const qaStateAfter = batchState.meta['session-workbench-qa-state'];
-    assert.ok(qaStateAfter.readUpToSeq >= 3, `private CRDT cursor advances to at least submitted entrySeq 3 (got ${qaStateAfter.readUpToSeq})`);
+    // F-07：精确约束最终私有 CRDT 游标。纯未读 qa-2 随发送消费（cursor=2）；明确提交的 qa-3（entrySeq=3）与
+    // 同包被原子 superseded 的 qa-4（entrySeq=4）均已收口为无待确认；连续前缀 qa-2→qa-3→qa-4 全部已处理，
+    // 故 max(pure cursor2, explicit submitted/settled prefix) 精确推进到 4，绝不能越过后续未读或停在下界。
+    assert.equal(qaStateAfter.readUpToSeq, 4, "private CRDT cursor must advance exactly to max(pure 2, submitted qa-3, atomically superseded qa-4)=4");
     assert.equal(Object.hasOwn(qaAfter, 'readUpToSeq'), false, 'private cursor never enters frozen public doc');
     assert.equal(qaAfter.topics['qa-2'].unreadAssistant, false);
     assert.equal(qaAfter.topics['qa-3'].awaiting, null);

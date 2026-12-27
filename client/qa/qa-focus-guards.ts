@@ -91,6 +91,17 @@ export function isFailedChoiceCard(card: StoredChoiceCard): boolean {
 }
 
 /**
+ * F-04：规则 A 在后台任务首阶段受理时写入的 superseded / legacy answered_in_chat 是可与后台任务一同回翻的
+ * 暂定终态：宿主终态失败时服务端会把 resolved 置回 null 并恢复 awaiting/unread，choicesDoc.updatedAt 严格前进。
+ * 它不是 withdrawn 那种用户不可逆终态；单调快照允许“更新的权威回翻帧”覆盖它，同时仍拒绝更旧快照重放。
+ */
+export function isRuleAProvisionalResolved(card: StoredChoiceCard): boolean {
+  if (card.submission !== null && card.submission !== undefined) return false;
+  const reason = card.resolved?.reason;
+  return reason === "superseded" || reason === "answered_in_chat";
+}
+
+/**
  * 判断某张卡是否已进入本窗口真正不可逆的权威终态：
  *  - resolved != null（已撤回/已取代/已在聊天回答）
  *  - submission 已确认送达（delivery === "sent" 或旧数据缺省 delivery 且 sendFailed !== true）
@@ -222,8 +233,13 @@ export function applyMonotonicQaSnapshot(
         || (frameUpdatedAt > 0 && prev !== undefined && prev.updatedAt > 0 && frameUpdatedAt > prev.updatedAt);
       if (prev) {
         if (prev.rank === 3 && incomingRank < 3) {
-          // 不可逆终态永不回退
-          effectiveCard = prev.card;
+          // F-04：仅规则 A 暂定终态且收到严格更新的权威回翻帧（resolved/submission 均已清回裸 awaiting）时放行；
+          // withdrawn 等不可逆终态、旧 updatedAt 快照重放一律仍锁回 prev。
+          const authoritativeRollback = isRuleAProvisionalResolved(prev.card)
+            && frameUpdatedAt > prev.updatedAt
+            && incomingCard.resolved == null
+            && incomingCard.submission == null;
+          if (!authoritativeRollback) effectiveCard = prev.card;
         } else if (incomingRank === 0 && prev.rank >= 1) {
           // 已在途/已失败/已终态绝不倒退回裸 awaiting
           effectiveCard = prev.card;
@@ -250,8 +266,12 @@ export function applyMonotonicQaSnapshot(
         card: effectiveCard,
       });
 
-      if (effectiveRank === 3) {
+      if (effectiveRank === 3 && !isRuleAProvisionalResolved(effectiveCard)) {
         state.terminalCards.set(cardId, effectiveCard);
+        state.inFlightCards.delete(cardId);
+      } else if (effectiveRank === 3) {
+        // 规则 A 暂定终态不进入不可逆 terminalCards；后续权威回翻必须能恢复原始 awaiting 卡。
+        state.terminalCards.delete(cardId);
         state.inFlightCards.delete(cardId);
       } else if (effectiveRank === 2) {
         if (!state.terminalCards.has(cardId)) state.inFlightCards.delete(cardId);
@@ -341,10 +361,12 @@ export interface QaBatchSubmitPlan<T> {
 /**
  * v0.8.12 规则 A（替代 v0.8.11 F-02 留卡不回主口径）纯选择计划：
  *  1) 底栏为空（无文字/批注/图片）：按 v0.8.10 原样快捷提交全部 filled===true 的卡（含默认勾选卡与已触碰卡）；
- *  2) 底栏有追问载荷：仅提交用户显式触碰且已填的卡；其余所有待处理卡（未触碰默认卡、未填必填卡、触碰后清空卡）
- *     全部进入 supersedeCardIds，由服务端同事务收口，保证“发完即走、胶囊归零”。
+ *  2) 底栏有追问载荷：仅提交用户显式触碰且已填的卡；其余普通待处理卡（未触碰默认卡、未填必填卡、触碰后清空卡）
+ *     进入 supersedeCardIds 候选，由服务端同事务按实际预条件收口。
+ * F-03：任何已有未送达 submission 的卡（尤其 send_failed）是用户此前明确提交的失败回答，服务端绝不会将其
+ * supersede；客户端也不得把它列入候选或假装已收口。已填且触碰时仍进入 submitCards 重试，清空后仅留卡待处理。
  */
-export function planQaBatchSubmit<T extends { cardId: string }>(
+export function planQaBatchSubmit<T extends { cardId: string; submission?: { delivery?: string; sendFailed?: boolean } | null }>(
   pendingCards: readonly T[],
   cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
   hasComposerPayload: boolean,
@@ -353,12 +375,14 @@ export function planQaBatchSubmit<T extends { cardId: string }>(
   const touchedFilled = filled.filter(card => cardDrafts[card.cardId]?.touched === true);
   const submitCards = !hasComposerPayload ? filled : touchedFilled;
   const submitted = new Set(submitCards.map(card => card.cardId));
-  const supersedeCardIds = pendingCards.filter(card => !submitted.has(card.cardId)).map(card => card.cardId);
+  const supersedeCardIds = pendingCards
+    .filter(card => !submitted.has(card.cardId) && (card.submission === null || card.submission === undefined))
+    .map(card => card.cardId);
   return { submitCards, supersedeCardIds };
 }
 
 /** 返回本次 send 将真正提交选中项的卡（见 planQaBatchSubmit）。 */
-export function selectCardsForBatchSubmit<T extends { cardId: string }>(
+export function selectCardsForBatchSubmit<T extends { cardId: string; submission?: { delivery?: string; sendFailed?: boolean } | null }>(
   pendingCards: readonly T[],
   cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
   hasComposerPayload: boolean,
@@ -367,7 +391,7 @@ export function selectCardsForBatchSubmit<T extends { cardId: string }>(
 }
 
 /** 返回本次 send 将由服务端原子收口为终态（superseded / legacy answered_in_chat）的未提交卡 ID。 */
-export function selectSupersedeCardIdsForBatchSubmit<T extends { cardId: string }>(
+export function selectSupersedeCardIdsForBatchSubmit<T extends { cardId: string; submission?: { delivery?: string; sendFailed?: boolean } | null }>(
   pendingCards: readonly T[],
   cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
   hasComposerPayload: boolean,
