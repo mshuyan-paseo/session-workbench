@@ -105,6 +105,7 @@ export interface ChoiceBatchStageHooks {
     sentCards: StoredChoiceCard[],
     submissions: ChoiceSubmission[],
     now: number,
+    meta?: { fromOrphan?: boolean },
   ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   /** R185 r2: deterministic failure is persisted together with the durable submission ledger (never for uncertain). */
   augmentFailed?: (
@@ -153,6 +154,10 @@ interface BatchRuntimeState {
   submissions: ChoiceSubmission[];
   hooks?: ChoiceBatchStageHooks;
   phase: BatchRuntimePhase;
+  /** R191 r2 唯一在途真相：仅在底层 send attempt Promise 真实 settle 后才变为 true，超时绝不置位。 */
+  transportSettled: boolean;
+  /** I-8 活性看门狗：底层挂死超 T_max 后被标记为孤儿，释放单飞闸门，迟到成功按 I-3 > I-2 诚实落 sent。 */
+  orphaned: boolean;
 }
 
 export interface ChoiceResolveOutcome {
@@ -272,6 +277,8 @@ export class ChoiceService {
   private attemptNonceSeq = 0;
   /** R174 r3: per-agent latest concrete batch attempt (sending / failed / confirmed-pending-persist). */
   private batchRuntimeByAgent = new Map<string, BatchRuntimeState>();
+  /** I-8: 超 T_max 被孤儿化的在途批次，解绑 agent 槽位后若迟到成功仍诚实收敛账本。 */
+  private orphanedBatches = new Set<BatchRuntimeState>();
   private batchAttemptSeq = 0;
   private scanInFlight: Promise<void> | null = null;
 
@@ -374,21 +381,24 @@ export class ChoiceService {
     onLateSuccess?: () => void,
     images?: QaHostImage[],
     onLateFailure?: (error: unknown) => void,
+    onTransportSettled?: () => void,
   ): Promise<void> {
     if (signal?.aborted) throw new Error("多选卡片回传等待已取消");
     const timeoutMs = this.sendTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     let timedOut = false;
-      const attempt = Promise.resolve().then(() => this.send(agentId, text, {
-        messageId, activeTurnBehavior: "queue", ...(images && images.length > 0 ? { images } : {}),
-      }));
+    const attempt = Promise.resolve().then(() => this.send(agentId, text, {
+      messageId, activeTurnBehavior: "queue", ...(images && images.length > 0 ? { images } : {}),
+    }));
     // 无论竞态胜者是谁，底层 attempt 的迟到 rejection 都必须有处理器。
     void attempt.catch(() => {});
     void attempt.then(() => {
+      try { onTransportSettled?.(); } catch { /* ignore */ }
       if (!timedOut) return;
       try { onLateSuccess?.(); } catch { /* 迟到成功收敛失败绝不产生未处理拒绝 */ }
     }, lateError => {
+      try { onTransportSettled?.(); } catch { /* ignore */ }
       if (!timedOut) return;
       try { onLateFailure?.(lateError); } catch { /* 迟到确定性拒绝收敛失败不产生未处理拒绝 */ }
     });
@@ -886,9 +896,50 @@ export class ChoiceService {
     };
   }
 
+  /** R191 r2 唯一在途真相查询：仅当底层 send Promise 尚未 settle 且未被看门狗孤儿化时返回 true。 */
+  isBatchMessageInflight(agentId: string, messageId: string): boolean {
+    const state = this.batchRuntimeByAgent.get(agentId);
+    if (!state || state.messageId !== messageId) return false;
+    if (state.orphaned || state.transportSettled) return false;
+    return state.phase === "sending" || state.phase === "awaiting_confirmation";
+  }
+
+  /** R191 r2：宿主已确认但落盘未完成态查询，避免协调器对已送达消息发起重复发送或放弃。 */
+  isBatchConfirmedPersistPending(agentId: string, messageId: string): boolean {
+    const state = this.batchRuntimeByAgent.get(agentId);
+    return Boolean(state && state.messageId === messageId && state.phase === "confirmed_pending_persist");
+  }
+
+  /** I-8 活性看门狗：底层挂死超 T_max 时把传输标为孤儿并解绑槽位，解锁用户放弃与新发送。 */
+  markBatchTransportOrphaned(agentId: string, messageId: string): boolean {
+    const state = this.batchRuntimeByAgent.get(agentId);
+    if (!state || state.messageId !== messageId) return false;
+    if (state.transportSettled) return false;
+    state.orphaned = true;
+    this.orphanedBatches.add(state);
+    if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+    return true;
+  }
+
+  /** R191 r2：立即重试已确认但未落盘批次的持久化推进（零重发）。 */
+  async flushConfirmedBatch(agentId: string, messageId: string): Promise<boolean> {
+    const state = this.batchRuntimeByAgent.get(agentId);
+    if (!state || state.messageId !== messageId || state.phase !== "confirmed_pending_persist") return false;
+    const outcome = await this.retryConfirmedBatch(agentId, state, state.hooks);
+    return outcome.delivery === "sent";
+  }
+
   /** R174 r3 audit #6: bounded wait timed out, but the underlying host send resolved late. Converge if still ours. */
   private async reconcileBatchLateSuccess(agentId: string, state: BatchRuntimeState): Promise<void> {
+    this.orphanedBatches.delete(state);
     if (this.disposed) return;
+    if (state.orphaned) {
+      // I-3 > I-2：孤儿传输迟到 resolve，诚实收敛旧账本（标记 lateSettledAfterAbandon）及仍匹配该 messageId 的卡片，
+      // 绝不触碰已被后续新提交占用的 batchRuntimeByAgent 或新 messageId。
+      await this.promoteBatchSent(agentId, state.messageId, state.cards, state.submissions, state.hooks, { fromOrphan: true });
+      this.batchPayloads.delete(state.messageId);
+      return;
+    }
     if (state.phase !== "sending" && state.phase !== "awaiting_confirmation" && state.phase !== "failed") return;
     // R174 r4 #1: strict ownership double-check BEFORE any mutation/map write/hook invocation.
     //  a) runtime must still point to this exact timed-out attempt (a newer edited attempt supersedes it);
@@ -916,7 +967,9 @@ export class ChoiceService {
 
   /** R185 r2: a timed-out image attempt later rejected deterministically; settle honestly as failed (same id can be retried). */
   private async reconcileBatchLateFailure(agentId: string, state: BatchRuntimeState, error: unknown): Promise<void> {
+    this.orphanedBatches.delete(state);
     if (this.disposed) return;
+    if (state.orphaned) return;
     if (state.phase !== "awaiting_confirmation") return;
     if (this.batchRuntimeByAgent.get(agentId) !== state || this.batchRuntimeByAgent.get(agentId)?.attemptId !== state.attemptId) return;
     if (isUncertainHostSendError(error) || isTransientNetworkSendError(error)) {
@@ -954,7 +1007,7 @@ export class ChoiceService {
     const fixedMessageId = typeof hooks?.fixedMessageId === "string" && hooks.fixedMessageId.length > 0 ? hooks.fixedMessageId : undefined;
     const requestKey = `${this.batchRequestKey(items, inputText)}${imagesDigest !== undefined ? `\u0000${imagesDigest}` : ""}${fixedMessageId !== undefined ? `\u0000${fixedMessageId}` : ""}`;
     const activeNow = this.batchRuntimeByAgent.get(agentId);
-    if (activeNow && (activeNow.phase === "sending" || activeNow.phase === "awaiting_confirmation")) {
+    if (activeNow && !activeNow.orphaned && !activeNow.transportSettled && (activeNow.phase === "sending" || activeNow.phase === "awaiting_confirmation")) {
       const views = activeNow.cards.map((card, index) => this.submissionView(card, activeNow.submissions[index]!, "pending"));
       if (activeNow.requestKey === requestKey) {
         return {
@@ -1130,6 +1183,7 @@ export class ChoiceService {
       const state: BatchRuntimeState = {
         agentId, attemptId: `batch-${++this.batchAttemptSeq}-${now}`, messageId, requestKey, text: mergedText,
         cards: recordedCards, submissions, hooks, phase: "sending",
+        transportSettled: false, orphaned: false,
       };
       this.batchRuntimeByAgent.set(agentId, state);
       return { kind: "pending", state, attempts };
@@ -1139,16 +1193,21 @@ export class ChoiceService {
     }
     const { state, attempts } = prepared;
     let finalViews: ChoiceCardView[] = state.cards.map((card, index) => this.submissionView(card, state.submissions[index]!, "pending"));
+    const onTransportSettled = () => {
+      state.transportSettled = true;
+    };
     const onLateSuccess = () => {
+      state.transportSettled = true;
       void this.reconcileBatchLateSuccess(agentId, state).catch(() => {});
     };
     const onLateFailure = (lateError: unknown) => {
+      state.transportSettled = true;
       void this.reconcileBatchLateFailure(agentId, state, lateError).catch(() => {});
     };
     try {
       let sendError: unknown = undefined;
       try {
-        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess, images, onLateFailure);
+        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess, images, onLateFailure, onTransportSettled);
       } catch (error) {
         sendError = error;
       }
@@ -1396,6 +1455,7 @@ export class ChoiceService {
     fallbackCards: StoredChoiceCard[],
     fallbackSubmissions: ChoiceSubmission[],
     hooks?: ChoiceBatchStageHooks,
+    meta?: { fromOrphan?: boolean },
   ): Promise<{ delivery: "sent" | "failed"; views: ChoiceCardView[]; error?: string }> {
     try {
       const outcome = await this.store.transaction(agentId, async () => {
@@ -1410,6 +1470,7 @@ export class ChoiceService {
         const nextCards: Record<string, StoredChoiceCard> = { ...fresh.cards };
         const sentCards: StoredChoiceCard[] = [];
         const sentSubs: ChoiceSubmission[] = [];
+        const matchedCards: StoredChoiceCard[] = [];
         let changed = false;
         let matched = 0;
         for (let i = 0; i < fallbackCards.length; i += 1) {
@@ -1430,18 +1491,23 @@ export class ChoiceService {
           if (choiceDeliveryOf(current) === "sent") {
             sentCards.push(freshCard);
             sentSubs.push(current);
+            matchedCards.push(freshCard);
             continue;
           }
           const sentCard: StoredChoiceCard = { ...freshCard, submission: { ...current, delivery: "sent", sendFailed: false } };
           nextCards[cardId] = sentCard;
           sentCards.push(sentCard);
           sentSubs.push(sentCard.submission!);
+          matchedCards.push(sentCard);
           changed = true;
         }
         const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
         // R174 r4 #1 defense-in-depth: QA hooks belong ONLY to a batch whose every card still matches this
-        // exact messageId. A stale callback must never consume QA for newer pending/edited cards.
-        const extra = matched === fallbackCards.length ? await hooks?.augmentSent?.(next, sentCards, sentSubs, now) : undefined;
+        // exact messageId. I-3 > I-2 orphan exception: an orphaned transport resolving late may still honestly
+        // mark its own ledger record sent (+ lateSettledAfterAbandon) while touching ONLY still-matching cards.
+        const extra = (matched === fallbackCards.length || meta?.fromOrphan === true)
+          ? await hooks?.augmentSent?.(next, meta?.fromOrphan === true ? matchedCards : sentCards, sentSubs, now, meta)
+          : undefined;
         if (changed || extra !== undefined) await this.store.writeDocLocked(agentId, next, extra);
         for (let i = 0; i < sentCards.length; i += 1) {
           if (nextCards[sentCards[i]!.cardId] && changed) this.notifyDelivery(agentId, sentCards[i]!.cardId, "sent");
@@ -1771,6 +1837,7 @@ export class ChoiceService {
     this.attemptSubmittedAtHistory.clear();
     this.attemptMessageIdAlias.clear();
     this.batchRuntimeByAgent.clear();
+    this.orphanedBatches.clear();
     this.sendFailureWarned.clear();
     this.recoveryWarned.clear();
     this.scanInFlight = null;

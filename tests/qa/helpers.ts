@@ -301,6 +301,8 @@ export interface QaHarnessOptions {
   queuePersistRetryMs?: number;
   /** R185 r2: shorter pure-image wait budget for deterministic unknown-UI browser tests. */
   imageSendTimeoutMs?: number;
+  /** R191 r2 I-8: injectable pending TTL / transport watchdog upper bound for deterministic liveness tests. */
+  imagePendingTtlMs?: number;
   /** R184 amendment: isolated temporary home for trusted artifact image roots. */
   trustedImageHome?: string;
   /** R185 r2: injectable virtual clock timers shared by ChoiceService and QA v3 transport wait. */
@@ -333,6 +335,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     ...(options.queueSendTimeoutMs !== undefined ? { queueSendTimeoutMs: options.queueSendTimeoutMs } : {}),
     ...(options.queuePersistRetryMs !== undefined ? { queuePersistRetryMs: options.queuePersistRetryMs } : {}),
     ...(options.imageSendTimeoutMs !== undefined ? { imageSendTimeoutMs: options.imageSendTimeoutMs } : {}),
+    ...(options.imagePendingTtlMs !== undefined ? { imagePendingTtlMs: options.imagePendingTtlMs } : {}),
     ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
     ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),
     ...(options.trustedImageHome !== undefined ? { trustedImageHome: options.trustedImageHome } : {}),
@@ -341,6 +344,10 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),
     submitBatchCards: (agentId, cards, text, hooks) => choices.enqueueBatchForQa(paseo.api as any, agentId, cards, text, hooks),
     submitBatchCardsDirect: (agentId, cards, text, hooks) => choices.submitBatchForQa(paseo.api as any, agentId, cards, text, hooks),
+    isChoiceBatchInflight: (agentId, messageId) => choices?.isBatchMessageInflight(agentId, messageId) ?? false,
+    isChoiceBatchConfirmedPersistPending: (agentId, messageId) => choices?.isBatchConfirmedPersistPending(agentId, messageId) ?? false,
+    markChoiceBatchOrphaned: (agentId, messageId) => choices?.markBatchTransportOrphaned(agentId, messageId) ?? false,
+    flushChoiceBatchConfirmed: (agentId, messageId) => choices ? choices.flushConfirmedBatch(agentId, messageId) : Promise.resolve(false),
   });
   choices = createChoiceHandlers({
     tx,

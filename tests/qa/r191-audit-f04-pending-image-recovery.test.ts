@@ -266,3 +266,171 @@ test("R191 F-04-3 受控放弃终态出口与单飞保护：in-flight 拒绝放�
     await h2.dispose();
   }
 });
+
+test("F-REV-R191-R2-01 卡片+图片 30s 超时后底层仍在飞：禁止放弃（必返 BUSY）、禁止新发（单飞不被击穿）、旧请求迟到成功正常收敛 sent", async () => {
+  const paseo = createFakeQaPaseo();
+  const clock = new VirtualClock();
+  clock.now = NOW0 + 400_000;
+  let resolveSlowSend!: () => void;
+  const h = await createQaHarness({ paseo, now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  try {
+    const c1: StoredChoiceCard = {
+      cardId: "c-1", inputKey: "f-rev-r2-01-c1", title: "在飞保护测试卡", hint: "请确认", mode: "multi", allowNote: true,
+      groups: [], items: [{ id: "a", label: "选项 A" }, { id: "b", label: "选项 B" }],
+      actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+      createdAt: clock.now, expiresAt: clock.now + TTL, submission: null, resolved: null,
+    } as StoredChoiceCard;
+    seed(h, [topic(1, {
+      title: "卡片+图超时单飞保护", unreadAssistant: true,
+      awaiting: { cardIds: ["c-1"], expiresAt: clock.now + TTL },
+      cardBindings: [{ cardId: "c-1", callId: "call-c1", turnId: "t-1", attachedAt: clock.now, roundSeq: 1 }],
+    })], [c1]);
+    paseo.setSendImpl(async () => { await new Promise<void>(resolve => { resolveSlowSend = resolve; }); });
+
+    const call = h.callControl({
+      agentId: "a1", action: "submit_batch",
+      cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"] }],
+      images: [image(71)], submissionId: "qis_rev_r2_01_card_inflight",
+    });
+    await until(() => paseo.calls.send.length === 1, "card+image host send started");
+    await clock.advance(QA_IMAGE_SEND_TIMEOUT_MS);
+    const pending: any = await call;
+    assert.equal(pending.ok, true, JSON.stringify(pending));
+    assert.equal(pending.delivery, "unknown");
+
+    // 底层仍在飞（ChoiceService awaiting_confirmation）：点「放弃待确认」必须返回 BUSY！
+    const abandonWhileFlying: any = await h.callControl({
+      agentId: "a1", action: "reconcile_pending_image", submissionId: "qis_rev_r2_01_card_inflight", mode: "abandon",
+    });
+    assert.equal(abandonWhileFlying.ok, false, `底层仍在飞时点放弃必须拒绝 BUSY，实际=${JSON.stringify(abandonWhileFlying)}`);
+    assert.equal(abandonWhileFlying.code, "BUSY");
+    assert.equal(readRecords(h)[0]?.status, "pending", "账本保持 pending，绝不能落成 user_abandoned");
+
+    // 单飞不被击穿：尝试发新图也必须返回 SEND_UNKNOWN，宿主调用数保持 1
+    const secondSend: any = await h.callControl({
+      agentId: "a1", action: "submit_batch", cards: [], text: "试图绕过单飞发新图",
+      images: [image(72)], submissionId: "qis_rev_r2_01_new_blocked",
+    });
+    assert.equal(secondSend.ok, false);
+    assert.equal(secondSend.code, "SEND_UNKNOWN");
+    assert.equal(paseo.calls.send.length, 1, "单飞必须守住，宿主仅收到 1 次调用");
+
+    // 底层旧请求迟到成功：正常收敛 sent（卡片+QA+账本原子一致）
+    resolveSlowSend();
+    await until(() => readRecords(h)[0]?.status === "sent", "late card+image success converges sent");
+    const meta = h.paseo.metadataOf("a1");
+    assert.equal((meta[CHOICES_METADATA_KEY] as ChoicesDoc).cards["c-1"]?.submission?.delivery, "sent");
+    assert.equal((meta[QA_TOPICS_METADATA_KEY] as QaDoc).topics["qa-1"]?.awaiting, null);
+    assert.equal(paseo.calls.send.length, 1);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("S-REV-R191-R2-01 冷重启对账收敛纯图 sent 时，必须同步消费原提交附带的 consumeUnreadUpToSeq 未读游标", async () => {
+  const paseo = createFakeQaPaseo();
+  const clock1 = new VirtualClock();
+  clock1.now = NOW0 + 500_000;
+  let firstMessageId = "";
+
+  const h1 = await createQaHarness({ paseo, now: () => clock1.now, setTimer: clock1.setTimer, clearTimer: clock1.clearTimer });
+  try {
+    seed(h1, [topic(1, { title: "冷重启纯图应消费未读", unreadAssistant: true })]);
+    paseo.setSendImpl(async () => { await new Promise<void>(() => {}); });
+    const call = h1.callControl({
+      agentId: "a1", action: "submit_batch", cards: [], text: "带图回应纯问答",
+      images: [image(81)], consumeUnreadUpToSeq: 1, submissionId: "qis_s_rev_r2_01_unread",
+    });
+    await until(() => paseo.calls.send.length === 1, "pure image send started");
+    await clock1.advance(QA_IMAGE_SEND_TIMEOUT_MS);
+    const pending: any = await call;
+    assert.equal(pending.delivery, "unknown");
+    firstMessageId = pending.messageId;
+    assert.equal((h1.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY] as QaDoc).topics["qa-1"]?.unreadAssistant, true);
+  } finally {
+    await h1.dispose();
+  }
+
+  // 宿主实际已收到该消息
+  paseo.setTimeline("a1", [userEntry("t-1", 1, "带图回应纯问答", { messageId: firstMessageId })]);
+  paseo.setSendImpl(null);
+
+  const clock2 = new VirtualClock();
+  clock2.now = NOW0 + 560_000;
+  const h2 = await createQaHarness({ paseo, now: () => clock2.now, setTimer: clock2.setTimer, clearTimer: clock2.clearTimer });
+  try {
+    const checked: any = await h2.callControl({
+      agentId: "a1", action: "reconcile_pending_image", submissionId: "qis_s_rev_r2_01_unread", mode: "check",
+    });
+    assert.equal(checked.ok, true, JSON.stringify(checked));
+    assert.equal(checked.delivery, "sent");
+    const qaDoc = h2.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY] as QaDoc;
+    assert.equal(qaDoc.topics["qa-1"]?.unreadAssistant, false, "冷重启对账收敛 sent 后原纯问答未读必须同步消费");
+    assert.equal(qaDoc.review.actionableCount, 0, "胶囊待办数应归零");
+  } finally {
+    await h2.dispose();
+  }
+});
+
+test("I-8 活性看门狗：底层 send 永不结算超过 T_max 后自动孤儿化解锁放弃与新发；孤儿若之后迟到成功按 I-3 诚实收敛 sent 且标记 lateSettledAfterAbandon", async () => {
+  const paseo = createFakeQaPaseo();
+  const clock = new VirtualClock();
+  clock.now = NOW0 + 700_000;
+  let resolveOrphan!: () => void;
+  const h = await createQaHarness({ paseo, now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  try {
+    seed(h, [topic(1, { title: "底层永不结算活性验证", unreadAssistant: true })]);
+    let callIdx = 0;
+    paseo.setSendImpl(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        await new Promise<void>(resolve => { resolveOrphan = resolve; });
+      }
+    });
+
+    const call = h.callControl({
+      agentId: "a1", action: "submit_batch", cards: [], text: "挂死的第一张图",
+      images: [image(91)], submissionId: "qis_i8_hung_forever",
+    });
+    await until(() => paseo.calls.send.length === 1, "hung send started");
+    await clock.advance(QA_IMAGE_SEND_TIMEOUT_MS);
+    const pending: any = await call;
+    assert.equal(pending.delivery, "unknown");
+
+    // 30s~5min 内仍受单飞保护，放弃必返 BUSY
+    await clock.advance(60_000);
+    const stillBusy: any = await h.callControl({
+      agentId: "a1", action: "reconcile_pending_image", submissionId: "qis_i8_hung_forever", mode: "abandon",
+    });
+    assert.equal(stillBusy.ok, false);
+    assert.equal(stillBusy.code, "BUSY");
+
+    // 超过 5 分钟 T_max 看门狗阈值：底层仍未结算，标记为孤儿解锁放弃
+    await clock.advance(5 * 60_000);
+    const abandoned: any = await h.callControl({
+      agentId: "a1", action: "reconcile_pending_image", submissionId: "qis_i8_hung_forever", mode: "abandon",
+    });
+    assert.equal(abandoned.ok, true, `超过 T_max 后挂死底层必须可放弃解除死锁: ${JSON.stringify(abandoned)}`);
+    assert.equal(abandoned.delivery, "failed");
+
+    // 放弃后可以正常发起新带图发送（恢复活性）
+    const nextSend: any = await h.callControl({
+      agentId: "a1", action: "submit_batch", cards: [], text: "解锁后的新图",
+      images: [image(92)], submissionId: "qis_i8_new_after_orphan",
+    });
+    assert.equal(nextSend.ok, true, JSON.stringify(nextSend));
+    assert.equal(nextSend.delivery, "sent");
+    assert.equal(paseo.calls.send.length, 2);
+
+    // 极端情形：被标记为孤儿且已放弃的旧传输随后居然迟到 resolve → 按 I-3 诚实收敛为 sent 并置 lateSettledAfterAbandon=true
+    resolveOrphan();
+    await until(() => readRecords(h).find((r: any) => r.submissionId === "qis_i8_hung_forever")?.status === "sent", "orphan late resolve honestly settles to sent");
+    const orphanRec = readRecords(h).find((r: any) => r.submissionId === "qis_i8_hung_forever");
+    assert.equal(orphanRec?.status, "sent");
+    assert.equal(orphanRec?.lateSettledAfterAbandon, true, "孤儿迟到成功必须写入可见提示标记 lateSettledAfterAbandon");
+    const secondRec = readRecords(h).find((r: any) => r.submissionId === "qis_i8_new_after_orphan");
+    assert.equal(secondRec?.status, "sent", "绝不影响后续新提交状态");
+  } finally {
+    await h.dispose();
+  }
+});

@@ -571,3 +571,231 @@ test("R191 F-04 客户端冷重启恢复：重开专注页从服务端持久化�
   expect(byTestID(r.root, "qa-pending-abandon")).toHaveLength(0);
   await unmountStructure(r);
 });
+
+test("F-REV-R191-R2-02 N1a/N1b/N1c：pending 卡绝不被 blockedFromAwaiting 误剔；冷重开纯卡/带正文/纯图空态均可见恢复栏，且 pending 期间绝不露出「✓ 已读」", async () => {
+  const pendingSubmissionId = "qis_n1_pending_card_01";
+  const pendingCard = {
+    ...choiceCard("c-91", {
+      mode: "multi",
+      items: [{ id: "opt-a", label: "选项 A", defaultChecked: true }, { id: "opt-b", label: "选项 B" }],
+    }),
+    submission: {
+      action: "confirm",
+      selectedIds: ["opt-a"],
+      messageId: "msg-n1-pending",
+      submittedAt: NOW,
+      delivery: "pending" as const,
+      sendFailed: false,
+    },
+  };
+  const pendingLedger = {
+    version: 1,
+    agentId: "a1",
+    updatedAt: NOW + 10,
+    submissions: [{
+      submissionId: pendingSubmissionId,
+      messageId: "msg-n1-pending",
+      contentHash: "b".repeat(64),
+      kind: "cards",
+      status: "pending",
+      createdAt: NOW,
+      updatedAt: NOW + 10,
+      submittedAt: NOW,
+      cardIds: ["c-91"],
+    }],
+  };
+
+  // N1a：纯卡话题（unreadAssistant: false）c-91 为 pending + 账本 pending 冷重开
+  const pureCardTopic = topic(1, {
+    title: "纯卡待确认超时话题",
+    unreadAssistant: false,
+    awaiting: { cardIds: ["c-91"], expiresAt: NOW + 600_000 },
+    cardBindings: [{ cardId: "c-91", callId: "call-91", turnId: "t-1", attachedAt: NOW }],
+  });
+  setAgent({
+    [QA_TOPICS_METADATA_KEY]: qaDoc([pureCardTopic], { revision: 3 }),
+    [CHOICES_METADATA_KEY]: choicesDoc([pendingCard], NOW + 10),
+    "session-workbench-qa-image-submissions": pendingLedger,
+  });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") {
+      return { ok: true, topicMeta: pureCardTopic, nextCursor: null, source: "archive", contextComplete: true, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "请选择方案" }] }] };
+    }
+    return { ok: true };
+  };
+  const rN1a = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  expect(byTestID(rN1a.root, "qa-focus-empty"), "N1a 纯卡 pending 重开绝不可吞成空态").toHaveLength(0);
+  expect(byTestID(rN1a.root, "qa-focus-choices-c-91").length, "N1a 必须渲染 pending 卡").toBeGreaterThan(0);
+  expect(byTestID(rN1a.root, "qa-pending-check").length, "N1a 必须显示查询状态按钮").toBeGreaterThan(0);
+  expect(byTestID(rN1a.root, "qa-pending-abandon").length, "N1a 必须显示放弃待确认按钮").toBeGreaterThan(0);
+  expect(byTestID(rN1a.root, "qa-mark-read"), "N1a 纯卡 pending 不得露出 ✓ 已读").toHaveLength(0);
+  await unmountStructure(rN1a);
+
+  // N1b：带未读正文 + pending 卡话题冷重开 -> 渲染卡片与恢复栏，绝不误露可点「✓ 已读」
+  const mixedCardTopic = topic(1, {
+    title: "带正文 pending 卡话题",
+    unreadAssistant: true,
+    awaiting: { cardIds: ["c-91"], expiresAt: NOW + 600_000 },
+    cardBindings: [{ cardId: "c-91", callId: "call-91", turnId: "t-1", attachedAt: NOW }],
+  });
+  setAgent({
+    [QA_TOPICS_METADATA_KEY]: qaDoc([mixedCardTopic], { revision: 3 }),
+    [CHOICES_METADATA_KEY]: choicesDoc([pendingCard], NOW + 10),
+    "session-workbench-qa-image-submissions": pendingLedger,
+  });
+  const rN1b = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  expect(byTestID(rN1b.root, "qa-focus-choices-c-91").length, "N1b 必须渲染 pending 卡").toBeGreaterThan(0);
+  expect(byTestID(rN1b.root, "qa-mark-read"), "N1b 有 pending 卡的话题绝不可误露 ✓ 已读（避免点中报 PENDING_CHOICE）").toHaveLength(0);
+  expect(byTestID(rN1b.root, "qa-pending-check").length).toBeGreaterThan(0);
+  await unmountStructure(rN1b);
+
+  // N1c：纯图 pending 但所有话题均已 settled（空流）时重开，仍必须展示恢复栏
+  const settledTopic = topic(1, { title: "已读完但账本有纯图 pending", unreadAssistant: false, settledAt: NOW - 100 });
+  setAgent({
+    [QA_TOPICS_METADATA_KEY]: qaDoc([settledTopic], { revision: 4 }),
+    "session-workbench-qa-image-submissions": {
+      ...pendingLedger,
+      submissions: [{ ...pendingLedger.submissions[0], kind: "image", cardIds: undefined }],
+    },
+  });
+  const rN1c = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  expect(byTestID(rN1c.root, "qa-pending-check").length, "N1c 空态下有 pending 账本也必须展示查询状态按钮").toBeGreaterThan(0);
+  expect(byTestID(rN1c.root, "qa-pending-abandon").length, "N1c 空态下有 pending 账本也必须展示放弃待确认按钮").toBeGreaterThan(0);
+  await unmountStructure(rN1c);
+});
+
+test("S-REV-R191-R2-02 前端快照单调秩：同 qaDoc.revision 下乱序旧 pending 帧绝不可把权威 failed 盖回 pending", async () => {
+  const { applyMonotonicQaSnapshot, createMonotonicQaSnapshotState } = await import("../../client/qa/qa-focus-guards");
+  const baseCard = choiceCard("c-92", {
+    mode: "single",
+    items: [{ id: "opt-a", label: "选项 A", defaultChecked: true }, { id: "opt-b", label: "选项 B" }],
+  });
+  const t1 = topic(1, {
+    title: "同 revision 单调秩守卫",
+    revision: 3,
+    awaiting: { cardIds: ["c-92"], expiresAt: NOW + 600_000 },
+    cardBindings: [{ cardId: "c-92", callId: "call-92", turnId: "t-1", attachedAt: NOW }],
+  });
+  const sameRevQa = qaDoc([t1], { revision: 3 });
+  const oldPendingCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-a"], messageId: "msg-92", submittedAt: NOW + 10, delivery: "pending" as const, sendFailed: false },
+  };
+  const newerFailedCard = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-a"], messageId: "msg-92", submittedAt: NOW + 10, delivery: "failed" as const, sendFailed: true },
+  };
+
+  const guard = createMonotonicQaSnapshotState("a1");
+  applyMonotonicQaSnapshot(guard, "a1", sameRevQa, choicesDoc([newerFailedCard], NOW + 30), NOW + 35);
+  // 乱序重放同 qaDoc.revision=3 的旧 pending 帧（更小 choicesDoc.updatedAt）
+  const afterStalePending = applyMonotonicQaSnapshot(guard, "a1", sameRevQa, choicesDoc([oldPendingCard], NOW + 10), NOW + 40);
+  expect(afterStalePending.choicesDoc?.cards["c-92"]?.submission?.delivery, "旧 pending 帧绝不可把 failed 盖回 pending").toBe("failed");
+  expect(afterStalePending.choicesDoc?.cards["c-92"]?.submission?.sendFailed).toBe(true);
+
+  // 即使旧 pending 帧带相同 updatedAt，同 messageId 秩 failed(2) > pending(1) 也必须拦截
+  const afterSameTsPending = applyMonotonicQaSnapshot(guard, "a1", sameRevQa, choicesDoc([oldPendingCard], NOW + 30), NOW + 42);
+  expect(afterSameTsPending.choicesDoc?.cards["c-92"]?.submission?.delivery, "同 messageId 下低秩 pending 不得覆盖高秩 failed").toBe("failed");
+
+  // 用户改选或重发产生新 messageId 且 updatedAt 前进 → 正常放行
+  const freshRetryPending = {
+    ...baseCard,
+    submission: { action: "confirm", selectedIds: ["opt-b"], messageId: "msg-92-retry-2", submittedAt: NOW + 50, delivery: "pending" as const, sendFailed: false },
+  };
+  const afterFreshRetry = applyMonotonicQaSnapshot(guard, "a1", sameRevQa, choicesDoc([freshRetryPending], NOW + 50), NOW + 55);
+  expect(afterFreshRetry.choicesDoc?.cards["c-92"]?.submission?.delivery).toBe("pending");
+  expect(afterFreshRetry.choicesDoc?.cards["c-92"]?.submission?.messageId).toBe("msg-92-retry-2");
+});
+
+test("S-REV-R191-R2-03 UI 文案对齐 F-02：底栏为空显示「将一并发送」；底栏有追问且默认卡未触碰时不显示「将一并发送」而显示暂不提交提示，触碰后恢复", async () => {
+  const defaultCard = choiceCard("c-93", {
+    mode: "single",
+    items: [{ id: "opt-a", label: "推荐方案 A", defaultChecked: true }, { id: "opt-b", label: "备选方案 B" }],
+  });
+  const t1 = topic(1, {
+    title: "UI 文案一致性验证",
+    awaiting: { cardIds: ["c-93"], expiresAt: NOW + 600_000 },
+    cardBindings: [{ cardId: "c-93", callId: "call-93", turnId: "t-1", attachedAt: NOW }],
+  });
+  setAgent({ [QA_TOPICS_METADATA_KEY]: qaDoc([t1]), [CHOICES_METADATA_KEY]: choicesDoc([defaultCard]) });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") {
+      return { ok: true, topicMeta: t1, nextCursor: null, source: "archive", contextComplete: true, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "请选择" }] }] };
+    }
+    return { ok: true };
+  };
+
+  const r = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+
+  // 1) 底栏为空 -> 保持显示「将一并发送」
+  expect(byTestID(r.root, "qa-focus-card-filled-c-93").length).toBeGreaterThan(0);
+  expect(allText(r)).toContain("将一并发送");
+
+  // 2) 底栏输入追问文字，卡片未触碰 -> 不显示「将一并发送」，显示「仅发追问，暂不提交此卡」
+  const input = byTestID(r.root, "qa-followup-input").find((n: any) => typeof n.props.onChangeText === "function")!;
+  await act(async () => { input.props.onChangeText("先追问一个问题"); await flush(); });
+  expect(byTestID(r.root, "qa-focus-card-filled-c-93"), "底栏有追问且默认卡未触碰时不得显示将一并发送").toHaveLength(0);
+  expect(allText(r)).not.toContain("将一并发送");
+  expect(byTestID(r.root, "qa-focus-card-deferred-c-93").length).toBeGreaterThan(0);
+  expect(allText(r)).toContain("仅发追问，暂不提交此卡");
+
+  // 3) 显式触碰卡片（点选 B） -> 恢复「将一并发送」
+  const optB = byLabel(r.root, "备选方案 B")[0]!;
+  await act(async () => { await optB.props.onPress(); await flush(); });
+  expect(byTestID(r.root, "qa-focus-card-filled-c-93").length).toBeGreaterThan(0);
+  expect(allText(r)).toContain("将一并发送");
+  await unmountStructure(r);
+});
+
+test("I-8 孤儿迟到成功前端可见提示：账本出现 lateSettledAfterAbandon:true 时渲染可见提示条 qa-late-sent-notice", async () => {
+  const t1 = topic(1, { title: "孤儿迟到可见提示", unreadAssistant: true, revision: 2 });
+  setAgent({
+    [QA_TOPICS_METADATA_KEY]: qaDoc([t1], { revision: 2 }),
+    "session-workbench-qa-image-submissions": {
+      version: 1,
+      agentId: "a1",
+      updatedAt: NOW + 50,
+      submissions: [{
+        submissionId: "qis_orphan_late_notice_01",
+        messageId: "msg-orphan-late-01",
+        contentHash: "c".repeat(64),
+        kind: "image",
+        status: "sent",
+        lateSettledAfterAbandon: true,
+        createdAt: NOW,
+        updatedAt: NOW + 50,
+        submittedAt: NOW,
+      }],
+    },
+  });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") {
+      return { ok: true, topicMeta: t1, nextCursor: null, source: "archive", contextComplete: true, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "正文" }] }] };
+    }
+    return { ok: true };
+  };
+  const r = await renderStructure(h(QaCuratedFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  expect(byTestID(r.root, "qa-late-sent-notice").length, "孤儿放弃后迟到送达必须展示可见提示").toBeGreaterThan(0);
+  expect(allText(r)).toContain("此前放弃的带图提交实际已送达");
+  await unmountStructure(r);
+});

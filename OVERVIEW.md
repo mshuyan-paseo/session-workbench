@@ -6,6 +6,10 @@
 
 ### Unreleased
 
+- **feat/qa-panel 终审 r2 统一状态机重构（2026-12-27，基于 `b24c0f3` 普通追加，版本保持 `0.8.10`，仅推 `feat/qa-panel`；详见 `REQUIREMENTS.md` REQ-89 / REQ-92）**：
+  - **按职责拆出三个独立模块**：① `server/qa/pending-submission-fsm.ts`：纯图与卡片+图共用的 8 态 × 11 服务端事件零空格纯有限状态机；② `server/qa/image-submission-coordinator.ts`：从 `server/qa/v3.ts` 净迁出全部带图提交生命周期（`v3.ts` 净减 707 行），彻底删除 `cardImageInflight`，以 `ChoiceService` 底层 `attempt` 真实 settle 为唯一在途真相（`F-REV-R191-R2-01`）；新增 5 分钟 `T_max` 活性看门狗（`I-8`），底层挂死超阈值后自动释放 `outboxWorker` 队列锁并孤儿化解锁放弃/新发，孤儿若迟到 resolve 按 `I-3 > I-2` 诚实收敛 `sent` 并落 `lateSettledAfterAbandon: true` 触发前端可见提示 `qa-late-sent-notice`；账本新增可选 `consumeUnreadUpToSeq` 让冷重启对账同步消费原纯问答未读（`S-REV-R191-R2-01`）；③ `client/qa/qa-submission-cleanup.ts`：客户端唯一送达后 CAS 清理函数，`sendBatch` 与 `reconcilePendingImage("check")` 共用，一次清净图片、批注快照、正文、卡片草稿与乐观态（`F-REV-R191-R2-03`）。
+  - **前端单调秩守卫、pending 卡保活与 F-02 文案对齐**：`client/qa/qa-focus-guards.ts` 禁止把 `delivery:"pending"` 卡从 `topic.awaiting` 剔除，专注页空态仍渲染恢复栏且 pending 期间隐藏「✓ 已读」（`F-REV-R191-R2-02`）；新增 `highestChoicesUpdatedAt` 与单卡 `(messageId, deliveryRank)` 单调秩守卫挡住同 revision 乱序旧 pending 帧（`S-REV-R191-R2-02`）；`ChoiceCardSurface` 新增 `willSubmitWithComposer` 精准区分「将一并发送」与「仅发追问，暂不提交此卡」（底栏为空保持原「将一并发送」不变，`S-REV-R191-R2-03`）；冷重启丢失本地原图时 UI 仅展示「查询状态 / 放弃待确认」并明确说明原图未留存。
+  - **验证**：独立参考状态机 12,000 随机事件序列 + 2,000 前端乱序帧序列 + 24 轮真实 harness 随机序列 0 不一致（`tests/qa/r191-r2-pending-state-machine.model.test.ts`），叠加全部 3 必修 + 3 建议 + I-8 专项先红后绿与真实 Edge 18/18 回归。
 - **feat/qa-panel 续做收口：R192 两项必修 + R195 真实退化恢复（seq34/56/57/70）+ B 类高风险补测（seq8/35/46/71/105）+ 四项组合真实 Edge + 文档清理（2026-12-27，基于 `2a619eb` 普通追加，版本保持 `0.8.10`，仅推 `feat/qa-panel`；详见 `REQUIREMENTS.md` REQ-89/90/91/92）**：
   - **独立守卫模块（`client/qa/qa-focus-guards.ts`）**：按职责拆分聚焦跟随守卫、版本化乐观已读判定、文档级单调 `docRevision` + 单卡终态锁、以及底栏发送禁用无障碍原因推导，避免继续无序撑大主视图文件。
   - **R192 两项必修**：① 原文异步到达或上方内容增高推动已聚焦卡片进入键盘下方时自动重滚回可见，同时监听拖拽/滚轮手动浏览态绝不抢滚动；② iOS 键盘避让优先按 `layout.safeAreaInsets.bottom` 或 `measureInWindow` 容器实测底边距推算外层底部安全区（~34px），保证键盘高度与安全区只计一次，外层撤回安全区时动态恢复完整键盘高度（真机手感仍标待用户确认）。

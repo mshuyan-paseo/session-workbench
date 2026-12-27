@@ -1226,6 +1226,113 @@ await check("R191-F02-E2E-16 未触碰默认勾选卡时只发底栏图片/批�
   });
 });
 
+await check("F-REV-R191-R2-02-E2E-17 冷重开专注页 pending 卡始终可见且带恢复按钮、绝不误露「✓ 已读」", async () => {
+  await withScenario((h) => {
+    const pendingCard = card("c-17", {
+      title: "冷重开仍须可见的待确认卡",
+      items: [{ id: "a", label: "确认发布", defaultChecked: true }, { id: "b", label: "暂缓" }],
+    });
+    pendingCard.submission = {
+      action: "confirm",
+      selectedIds: ["a"],
+      messageId: "session-workbench:choices:batch:e2e17-pending",
+      submittedAt: NOW,
+      delivery: "pending",
+      sendFailed: false,
+    };
+    seed(h, [
+      topic(1, {
+        title: "纯卡超时冷重开话题",
+        unreadAssistant: false,
+        awaiting: { cardIds: ["c-17"], expiresAt: NOW + TTL },
+        cardBindings: [{ cardId: "c-17", callId: "call-e2e17", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+      }),
+    ], [pendingCard]);
+    h.paseo.ensure("a1").metadata["session-workbench-qa-image-submissions"] = {
+      version: 1,
+      agentId: "a1",
+      updatedAt: NOW + 10,
+      submissions: [{
+        submissionId: "qis_e2e17_cold_reopen_pending",
+        messageId: "session-workbench:choices:batch:e2e17-pending",
+        contentHash: "d".repeat(64),
+        kind: "cards",
+        status: "pending",
+        createdAt: NOW,
+        updatedAt: NOW + 10,
+        submittedAt: NOW,
+        cardIds: ["c-17"],
+      }],
+    };
+  }, async (page) => {
+    await page.waitForSelector('[data-testid="qa-focus-choices-c-17"]', { timeout: 5000 });
+    assert.equal(await page.locator('[data-testid="qa-focus-empty"]').count(), 0, "冷重开 pending 卡不得进入空态");
+    assert.equal(await page.locator('[data-testid="qa-pending-check"]').count(), 1, "冷重开必须可见「查询状态」按钮");
+    assert.equal(await page.locator('[data-testid="qa-pending-abandon"]').count(), 1, "冷重开必须可见「放弃待确认」按钮");
+    assert.equal(await page.locator('[data-testid="qa-mark-read"]').count(), 0, "pending 卡期间绝不露出「✓ 已读」");
+  });
+});
+
+await check("F-REV-R191-R2-03-E2E-18 批注+图+正文超时→迟到成功→点「查询状态」收敛清批注，下次发追问绝不重复发出旧批注", async () => {
+  await withScenario((h) => seed(h, [
+    topic(1, { unreadAssistant: true, title: "查询状态清理批注" }),
+    topic(2, {
+      unreadAssistant: true, title: "保留停留的待确认卡",
+      awaiting: { cardIds: ["c-18"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-18", callId: "call-e2e18", turnId: "t-qa-2", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-18", { title: "停留对照卡" })]), async (page, h) => {
+    let releaseFirstSend;
+    let sendCount = 0;
+    h.paseo.setSendImpl(async () => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        await new Promise((resolve) => { releaseFirstSend = resolve; });
+      }
+    });
+
+    // 1) 添 1 条批注 + 选 1 张图 + 填追问文字，点发送并在短超时后进入 unknown
+    const scope = { serverId: "s1", agentId: "a1", workspaceId: "w1" };
+    await page.evaluate(async (seedScope) => {
+      const runtime = window.__r185E2E.annotations;
+      const session = runtime.registry.get(seedScope);
+      await session.load().catch(() => {});
+      await session.add({ messageId: "qa-focus:t-qa-1:0", rowId: "", start: 0, end: 4, quote: "旧批注原文", prefix: "", suffix: "" }, "一次性批注：绝不可重复发送");
+    }, scope);
+    await page.waitForSelector('[data-testid="qa-focus-annotation-count"]', { timeout: 3000 });
+    await chooseFiles(page, ["card.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-input"]').fill("第一条带图带批注追问");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForSelector('[data-testid="qa-pending-check"]', { timeout: 6000 });
+    assert.equal(hostCalls(h).length, 1);
+
+    // 2) 宿主迟到成功 -> 点击「查询状态」确认 sent
+    releaseFirstSend();
+    await waitFor(() => {
+      const ledger = h.paseo.metadataOf("a1")["session-workbench-qa-image-submissions"];
+      return ledger?.submissions?.[0]?.status === "sent";
+    }, 5000, "late send persisted sent");
+    await page.locator('[data-testid="qa-pending-check"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
+
+    // 3) 断言图片、正文、批注草稿已全部清干净
+    assert.equal(await page.locator('[data-testid="qa-focus-annotation-bar"]').count(), 0, "查询状态确认 sent 后批注条必须清空");
+    const draftsAfterCheck = await page.evaluate((checkScope) => window.__r185E2E.annotationDrafts(checkScope), scope);
+    assert.deepEqual(draftsAfterCheck, [], "查询状态确认 sent 后 annotationSession 批注草稿必须 CAS 清空");
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), "");
+    await waitRemoveCount(page, 0);
+
+    // 4) 再发一条新追问 -> 宿主第 2 条消息绝不能再携带旧 <chat-annotations>
+    await page.locator('[data-testid="qa-followup-input"]').fill("第二条全新纯文字追问");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 2, 5000, "second plain followup delivered");
+    assert.equal(hostCalls(h)[1].text, "第二条全新纯文字追问");
+    assert.equal(hostCalls(h)[1].text.includes("<chat-annotations"), false, "第二次发送绝不可重复带出旧批注");
+    assert.equal(hostCalls(h)[1].text.includes("一次性批注"), false);
+  }, { harnessOptions: { imageSendTimeoutMs: 450 } });
+});
+
 /* ------------------------------ evidence + teardown ------------------------------ */
 const summary = {
   generatedAt: new Date().toISOString(), channel: process.env.CA_BROWSER_CHANNEL?.trim() || null, browserVersion: browser.version(),

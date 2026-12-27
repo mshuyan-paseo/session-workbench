@@ -135,6 +135,11 @@ export interface ChoiceCardSurfaceProps {
    * toggled business secondary action); it never sends from inside when used on the unified focus stream.
    */
   onDraftChange?: (state: QaFocusCardDraftState) => void;
+  /**
+   * S-REV-R191-R2-03：由专注页根据 selectCardsForBatchSubmit 计算并传入，告知此卡是否会在点击底栏「发送」时随本次提交一并发送。
+   * 缺省（例如独立卡片单测或底栏无追问载荷时）保持历史行为：draftFilled 为真即显示「将一并发送」。
+   */
+  willSubmitWithComposer?: boolean;
 }
 
 export interface QaFocusCardDraftState {
@@ -174,7 +179,7 @@ export interface QaFocusCardController {
  * - 三模式支持 allowNote/notePlaceholder（text 默认强制输入框；noteRequired 默认 true）；
  * - 未提交草稿存客户端运行时内存 Map（按 hostId:agentId:cardId），提交成功/撤回/过期/归档才清理。
  */
-export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange, onInputFocus, onInputBlur, onDraftChange }: ChoiceCardSurfaceProps) {
+export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange, onInputFocus, onInputBlur, onDraftChange, willSubmitWithComposer }: ChoiceCardSurfaceProps) {
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -1091,9 +1096,13 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           testID={`qa-focus-card-status-slot-${view.cardId}`}
           style={{ minHeight: smLineH, justifyContent: "center", flexShrink: 0 }}
         >
-          {draftFilled ? (
+          {draftFilled && (willSubmitWithComposer === undefined || willSubmitWithComposer) ? (
             <Text testID={`qa-focus-card-filled-${view.cardId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>
               将一并发送
+            </Text>
+          ) : draftFilled ? (
+            <Text testID={`qa-focus-card-deferred-${view.cardId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>
+              仅发追问，暂不提交此卡
             </Text>
           ) : null}
         </View>

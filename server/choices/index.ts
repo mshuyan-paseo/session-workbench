@@ -176,6 +176,15 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       text: string | undefined,
       hooks: ChoiceBatchStageHooks,
     ): Promise<ChoiceBatchOutcome> => (await ensure(paseo)).submitBatch(agentId, items, text, hooks),
+    /** R191 r2：暴露底层批次传输真实在途/落盘待完成/看门狗孤儿化入口，供 QA 协调器单一真相查询。 */
+    isBatchMessageInflight: (agentId: string, messageId: string): boolean =>
+      service?.isBatchMessageInflight(agentId, messageId) ?? false,
+    isBatchConfirmedPersistPending: (agentId: string, messageId: string): boolean =>
+      service?.isBatchConfirmedPersistPending(agentId, messageId) ?? false,
+    markBatchTransportOrphaned: (agentId: string, messageId: string): boolean =>
+      service?.markBatchTransportOrphaned(agentId, messageId) ?? false,
+    flushConfirmedBatch: async (agentId: string, messageId: string): Promise<boolean> =>
+      service ? service.flushConfirmedBatch(agentId, messageId) : false,
     /**
      * R184 production queued batch: durable first-phase acceptance only. QA v3 owns the per-agent background
      * FIFO worker and calls this to persist choices + QA + outbox in one transaction.

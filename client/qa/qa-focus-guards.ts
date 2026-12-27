@@ -67,10 +67,21 @@ export function isLegacyAnswerOptimisticallyRead(
   return !(answer.updatedAt > marker.updatedAt);
 }
 
+/** 判断某张卡是否处于 R184 后台队列已受理态（delivery:"queued"，用户视作已提交）。 */
+export function isQueuedChoiceCard(card: StoredChoiceCard): boolean {
+  if (!card.submission || card.submission.sendFailed === true) return false;
+  return card.submission.delivery === "queued";
+}
+
+/** 判断某张卡是否处于带图直发待确认在途态（delivery:"pending"，必须留在 awaiting 供专注页恢复）。 */
+export function isPendingDeliveryChoiceCard(card: StoredChoiceCard): boolean {
+  if (!card.submission || card.submission.sendFailed === true) return false;
+  return card.submission.delivery === "pending";
+}
+
 /** 判断某张卡是否处于服务端已持久受理的在途提交态（pending/queued，并非不可逆终态，允许后续 sent/failed 覆盖）。 */
 export function isInFlightChoiceCard(card: StoredChoiceCard): boolean {
-  if (!card.submission || card.submission.sendFailed === true) return false;
-  return card.submission.delivery === "pending" || card.submission.delivery === "queued";
+  return isPendingDeliveryChoiceCard(card) || isQueuedChoiceCard(card);
 }
 
 /** 判断某张卡是否为权威发送失败态（允许用户同屏重试，绝不可被之前的在途 pending/queued 覆盖吞掉）。 */
@@ -98,33 +109,56 @@ export function isTerminalChoiceCard(card: StoredChoiceCard, now: number): boole
   return state === "resolved" || state === "expired" || state === "archived";
 }
 
+/** S-REV-R191-R2-02：同一次提交（同 messageId）的单调进度秩：awaiting(0) < pending/queued(1) < failed(2) < terminal(3)。 */
+export function choiceCardDeliveryRank(card: StoredChoiceCard, now: number): number {
+  if (isTerminalChoiceCard(card, now)) return 3;
+  if (isFailedChoiceCard(card)) return 2;
+  if (isInFlightChoiceCard(card)) return 1;
+  return 0;
+}
+
+export interface MonotonicCardProgress {
+  readonly messageId: string | null;
+  readonly rank: number;
+  readonly updatedAt: number;
+  readonly card: StoredChoiceCard;
+}
+
 export interface MonotonicQaSnapshotState {
   agentId: string;
   highestDocRevision: number;
+  highestChoicesUpdatedAt: number;
   lastQa: QaDoc | null;
   lastChoices: ChoicesDoc | null;
   terminalCards: Map<string, StoredChoiceCard>;
-  /** F-03：记录在途 pending/queued 卡，仅拦截倒退回裸 awaiting 的旧快照，绝不阻断权威 sent/failed。 */
+  /** F-03 + F-REV-R191-R2-02：记录在途 pending/queued 卡，仅拦截倒退回裸 awaiting 的旧快照；绝不把 pending 卡从 awaiting 剔除。 */
   inFlightCards: Map<string, StoredChoiceCard>;
+  /** S-REV-R191-R2-02：单卡按 (messageId, deliveryRank, choicesDoc.updatedAt) 单调推进，挡住同 qaDoc.revision 乱序旧 pending 帧。 */
+  cardProgress: Map<string, MonotonicCardProgress>;
 }
 
 export function createMonotonicQaSnapshotState(agentId: string): MonotonicQaSnapshotState {
   return {
     agentId,
     highestDocRevision: 0,
+    highestChoicesUpdatedAt: 0,
     lastQa: null,
     lastChoices: null,
     terminalCards: new Map(),
     inFlightCards: new Map(),
+    cardProgress: new Map(),
   };
 }
 
 /**
- * R195 seq57 + 终审 F-03：复用 v0.8.5 qa-focus-flow 的 docRevision 只进不退保护 + 分层卡片单调锁。
+ * R195 seq57 + 终审 F-03 + 二审 F-REV-R191-R2-02 / S-REV-R191-R2-02：
  *  1) 主防线：若入站 qaDoc.revision < highestDocRevision，整帧判定为旧快照乱序重放，保留高水位快照；
- *  2) 不可逆终态锁（terminalCards）：一旦观测到 sent/resolved/expired/archived，绝不回退；
- *  3) 在途单调锁（inFlightCards）：观测到 pending/queued 时，仅拦截倒退回裸 awaiting 的旧快照；
- *     一旦服务端权威 sent 或 failed 到达，立即放行并解除在途锁，绝不吞掉真实失败回翻。
+ *  2) choicesDoc.updatedAt 水位（S-REV-R191-R2-02）：当 qaDoc.revision 未递增且 incomingChoices.updatedAt < highestChoicesUpdatedAt 时，
+ *     判定 choicesDoc 为乱序旧帧，保留高水位 choicesDoc（挡住同 revision 下旧 pending 覆盖 failed）；
+ *  3) 单卡单调进度（cardProgress）：同 messageId 绝不降秩（failed(2) 不得回退 pending(1)）；全新 messageId 且 updatedAt 不倒退时允许新一轮重试；
+ *  4) 不可逆终态锁（terminalCards）：一旦观测到 sent/resolved/expired/archived，绝不回退；
+ *  5) awaiting 裁剪（F-REV-R191-R2-02）：仅从 topic.awaiting.cardIds 剔除终态卡与 R184 queued 卡；
+ *     带图直发 delivery:"pending" 卡必须保留在 topic.awaiting 中，确保专注页重开后卡片与恢复栏始终可见且不误露「✓ 已读」。
  */
 export function applyMonotonicQaSnapshot(
   state: MonotonicQaSnapshotState,
@@ -136,14 +170,17 @@ export function applyMonotonicQaSnapshot(
   if (state.agentId !== agentId) {
     state.agentId = agentId;
     state.highestDocRevision = 0;
+    state.highestChoicesUpdatedAt = 0;
     state.lastQa = null;
     state.lastChoices = null;
     state.terminalCards.clear();
     state.inFlightCards.clear();
+    state.cardProgress.clear();
   }
 
   let qaDoc = incomingQa;
   let choicesDoc = incomingChoices;
+  let qaRevisionAdvanced = false;
 
   if (incomingQa !== null) {
     const rev = Number.isInteger(incomingQa.revision) && incomingQa.revision > 0 ? incomingQa.revision : 0;
@@ -152,33 +189,79 @@ export function applyMonotonicQaSnapshot(
       qaDoc = state.lastQa;
       choicesDoc = state.lastChoices;
     } else {
-      if (rev > state.highestDocRevision) state.highestDocRevision = rev;
+      if (rev > state.highestDocRevision) {
+        state.highestDocRevision = rev;
+        qaRevisionAdvanced = true;
+      }
       state.lastQa = incomingQa;
-      state.lastChoices = incomingChoices;
+    }
+  }
+
+  // choicesDoc.updatedAt 单调水位（独立于 qaDoc.revision，挡住同 revision 乱序旧 choices 帧）
+  if (choicesDoc !== null) {
+    const choicesUpdatedAt = typeof choicesDoc.updatedAt === "number" && Number.isFinite(choicesDoc.updatedAt) ? choicesDoc.updatedAt : 0;
+    if (!qaRevisionAdvanced && state.highestChoicesUpdatedAt > 0 && choicesUpdatedAt > 0 && choicesUpdatedAt < state.highestChoicesUpdatedAt && state.lastChoices !== null) {
+      choicesDoc = state.lastChoices;
+    } else {
+      if (choicesUpdatedAt > state.highestChoicesUpdatedAt) state.highestChoicesUpdatedAt = choicesUpdatedAt;
     }
   } else if (state.lastQa === null) {
-    state.lastChoices = incomingChoices;
+    state.lastChoices = null;
   }
 
+  // 逐卡单调秩融合 + 终态锁 / 在途锁更新
   if (choicesDoc) {
-    for (const [cardId, card] of Object.entries(choicesDoc.cards)) {
-      if (isTerminalChoiceCard(card, now)) {
-        state.terminalCards.set(cardId, card);
-        state.inFlightCards.delete(cardId);
-      } else if (isFailedChoiceCard(card)) {
-        // 权威失败回翻：若卡尚未进入不可逆终态，解除在途锁并如实放行失败态供用户重试
-        if (!state.terminalCards.has(cardId)) {
-          state.inFlightCards.delete(cardId);
-        }
-      } else if (isInFlightChoiceCard(card)) {
-        if (!state.terminalCards.has(cardId)) {
-          state.inFlightCards.set(cardId, card);
+    const frameUpdatedAt = typeof choicesDoc.updatedAt === "number" && Number.isFinite(choicesDoc.updatedAt) ? choicesDoc.updatedAt : 0;
+    let patchedCards: Record<string, StoredChoiceCard> | null = null;
+    for (const [cardId, incomingCard] of Object.entries(choicesDoc.cards)) {
+      const incomingRank = choiceCardDeliveryRank(incomingCard, now);
+      const incomingMsgId = incomingCard.submission?.messageId ?? null;
+      const prev = state.cardProgress.get(cardId);
+      let effectiveCard = incomingCard;
+      if (prev) {
+        if (prev.rank === 3 && incomingRank < 3) {
+          // 不可逆终态永不回退
+          effectiveCard = prev.card;
+        } else if (incomingRank === 0 && prev.rank >= 1) {
+          // 已在途/已失败/已终态绝不倒退回裸 awaiting
+          effectiveCard = prev.card;
+        } else if (prev.messageId !== null && incomingMsgId === prev.messageId && incomingRank < prev.rank) {
+          // 同一次提交（同 messageId）绝不降秩：例如 failed(2) 不得被旧 pending(1) 覆盖
+          effectiveCard = prev.card;
+        } else if (incomingMsgId !== prev.messageId && frameUpdatedAt > 0 && prev.updatedAt > 0 && frameUpdatedAt < prev.updatedAt) {
+          // 较旧时间戳的其他 messageId 不得覆盖更新的记录
+          effectiveCard = prev.card;
         }
       }
+      if (effectiveCard !== incomingCard) {
+        if (!patchedCards) patchedCards = { ...choicesDoc.cards };
+        patchedCards[cardId] = effectiveCard;
+      }
+      const effectiveRank = choiceCardDeliveryRank(effectiveCard, now);
+      const effectiveMsgId = effectiveCard.submission?.messageId ?? null;
+      const nextUpdatedAt = Math.max(frameUpdatedAt, prev?.updatedAt ?? 0);
+      state.cardProgress.set(cardId, {
+        messageId: effectiveMsgId,
+        rank: effectiveRank,
+        updatedAt: effectiveCard === incomingCard ? frameUpdatedAt : nextUpdatedAt,
+        card: effectiveCard,
+      });
+
+      if (effectiveRank === 3) {
+        state.terminalCards.set(cardId, effectiveCard);
+        state.inFlightCards.delete(cardId);
+      } else if (effectiveRank === 2) {
+        if (!state.terminalCards.has(cardId)) state.inFlightCards.delete(cardId);
+      } else if (effectiveRank === 1) {
+        if (!state.terminalCards.has(cardId)) state.inFlightCards.set(cardId, effectiveCard);
+      }
+    }
+    if (patchedCards) {
+      choicesDoc = { ...choicesDoc, cards: patchedCards };
     }
   }
 
-  // 次防线 A：对已锁定的权威终态卡，绝不允许更旧快照把它退回 awaiting/send_failed/in-flight
+  // 次防线 A：对已锁定的权威终态卡，绝不允许更旧快照把它缺失或退回 awaiting/send_failed/in-flight
   if (choicesDoc && state.terminalCards.size > 0) {
     let patchedCards: Record<string, StoredChoiceCard> | null = null;
     for (const [cardId, locked] of state.terminalCards) {
@@ -193,8 +276,7 @@ export function applyMonotonicQaSnapshot(
     }
   }
 
-  // 次防线 B：对在途 pending/queued 卡，仅拦截倒退回裸 awaiting（无 submission 且无 resolved）的旧快照；
-  // 权威 sent/failed 已在上方放行并清锁。
+  // 次防线 B：对在途 pending/queued 卡，仅拦截缺失或倒退回裸 awaiting 的旧快照；权威 sent/failed 已在上方放行并清锁。
   if (choicesDoc && state.inFlightCards.size > 0) {
     let patchedCards: Record<string, StoredChoiceCard> | null = null;
     for (const [cardId, inFlight] of state.inFlightCards) {
@@ -211,7 +293,16 @@ export function applyMonotonicQaSnapshot(
     }
   }
 
-  const blockedFromAwaiting = new Set<string>([...state.terminalCards.keys(), ...state.inFlightCards.keys()]);
+  if (choicesDoc !== null) {
+    state.lastChoices = choicesDoc;
+  }
+
+  // F-REV-R191-R2-02：仅从 topic.awaiting 剔除不可逆终态卡与 R184 queued 卡；
+  // 带图直发 delivery:"pending" 卡必须留在 awaiting，确保冷重开专注页后卡片与恢复栏始终可见。
+  const blockedFromAwaiting = new Set<string>(state.terminalCards.keys());
+  for (const [cardId, card] of state.inFlightCards) {
+    if (isQueuedChoiceCard(card)) blockedFromAwaiting.add(cardId);
+  }
   if (qaDoc && blockedFromAwaiting.size > 0) {
     let patchedTopics: Record<string, QaTopic> | null = null;
     for (const [topicId, topic] of Object.entries(qaDoc.topics)) {

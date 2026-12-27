@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { QA_LIMITS } from "../../shared/qa-contract.ts";
 import { QA_IMAGE_SUBMISSION_ID_REGEX } from "../../shared/qa-images.ts";
 
 /**
@@ -15,10 +16,12 @@ export const QA_IMAGE_SUBMISSIONS_METADATA_KEY = "session-workbench-qa-image-sub
 export const QA_IMAGE_SUBMISSIONS_VERSION = 1 as const;
 export const QA_IMAGE_SUBMISSIONS_MAX_RECORDS = 128;
 /**
- * R191 F-04：非 in-flight 的 pending 带图提交经宿主对账确认未送达后的有界自动结算时限（默认 5 分钟）。
- * 超越该时限且宿主确认未送达时自动结算为 failed(reconcile_timeout)，杜绝冷重启后永久 SEND_UNKNOWN 死锁。
+ * R191 F-04 + I-8 活性看门狗：
+ *  - 非 in-flight 的 pending 带图提交经宿主对账确认未送达后的有界自动结算时限（默认 5 分钟）；
+ *  - 底层宿主 Promise 永不结算时的最大在飞看门狗上界（T_max = 5 分钟，大于真实客户端 150s 超时的 2 倍）。
  */
 export const QA_IMAGE_PENDING_RECONCILE_TTL_MS = 5 * 60_000;
+export const QA_IMAGE_TRANSPORT_WATCHDOG_MS = QA_IMAGE_PENDING_RECONCILE_TTL_MS;
 
 export const qaImageSubmissionRecordSchema = z.object({
   submissionId: z.string().regex(QA_IMAGE_SUBMISSION_ID_REGEX),
@@ -32,8 +35,12 @@ export const qaImageSubmissionRecordSchema = z.object({
   submittedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   /** Present only for a card-bearing submission; ids are opaque card identifiers, never image data. */
   cardIds: z.array(z.string().min(1).max(64)).max(20).optional(),
+  /** S-REV-R191-R2-01：可选纯整数未读消费游标，用于冷重启对账收敛 sent 时同步消费原附带纯问答未读。 */
+  consumeUnreadUpToSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq).optional(),
   /** Sanitized short failure category only (never payload/image bytes). */
   failureReason: z.string().min(1).max(120).optional(),
+  /** I-8 / I-3：超过看门狗被标记孤儿并放弃后，宿主极端迟到送达时诚实收敛 sent 并置此布尔提示用户。 */
+  lateSettledAfterAbandon: z.boolean().optional(),
 }).strict();
 export type QaImageSubmissionRecord = z.output<typeof qaImageSubmissionRecordSchema>;
 
