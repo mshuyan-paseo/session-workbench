@@ -1228,3 +1228,7 @@ controls.toolCallItem = (form, input, status = 'completed') => {
   if (form === 'antigravity') return { ...base, name: `paseo.${CHOICES_TOOL}`, mcp: { server: 'paseo', tool: CHOICES_TOOL } };
   return { ...base, name: `mcp__paseo__${CHOICES_TOOL}` };
 };
+
+// R185 phase 2: production QaImageBar imports HtmlFrame from the official UI kit even on web builds.
+// The web test hosts never mount the native picker branch (Platform.OS === web), so this inert export keeps bundling faithful.
+export function HtmlFrame() { return null; }

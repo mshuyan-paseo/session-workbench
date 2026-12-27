@@ -31,6 +31,7 @@ import type { PluginRuntime } from "../annotations/runtime.ts";
 import type { AnnotationSession } from "../annotations/sessions.ts";
 import { EditorModal } from "../annotations/editor-modal.tsx";
 import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
+import { useQaImages, QaImageBar, toHostImages } from "./image-attach/index.ts";
 
 export type QaFocusScreenProps = PluginScreenProps & {
   runtime?: PluginRuntime;
@@ -126,6 +127,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const keyboardInset = useKeyboardInset(keyboardInsetRuntime);
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
   const rpc = useRpc(qaControlRpc);
+  // R185 phase 2: memory-only bottom-bar image picker (web paste/drop listeners unmount with this screen).
+  const qaImages = useQaImages();
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
   // R174 r3 regression #2: uncovered legacy pending choice cards share the unified curated stream + bottom send.
@@ -684,7 +687,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const [busy, setBusy] = useState<"send" | "read" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
-  const sendDisabled = busy !== null || (filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0);
+  const sendDisabled = busy !== null || (filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0 && qaImages.items.length === 0);
   const readDisabled = busy !== null || (unreadPureTopics.length === 0 && unreadLegacyAnswers.length === 0);
 
   /* --------------------- R184 terminal background failure input recovery --------------------- */
@@ -832,6 +835,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
 
   const sendBatch = useCallback(async () => {
     if (busy !== null) return;
+    // R185: freeze the exact image snapshot carried by this send. Cleanup below removes ONLY these ids,
+    // so screenshots appended while the host confirmation is in flight are never touched.
+    const outgoingImages = qaImages.items.slice();
+    const hostImages = toHostImages(outgoingImages);
+    const hasImages = hostImages.length > 0;
     const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
     const filledNow = pendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
     const legacyPendingNow = legacyVisibleCards.filter(card => {
@@ -845,7 +853,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
     const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
     const hasRaw = raw.trim().length > 0;
-    if (filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw) return;
+    if (filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
     const cardsPayload: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }> = [];
     for (const card of filledNow) {
       const draft = cardDrafts[card.cardId];
@@ -862,7 +870,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const payload = buildCardPayload(card, draft);
       if (payload) legacyPayloads.push(payload);
     }
-    if (cardsPayload.length === 0 && legacyPayloads.length === 0 && !withAnnotations && !hasRaw) return;
+    if (cardsPayload.length === 0 && legacyPayloads.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
     const sentDraftSnapshots = withAnnotations ? notesToSend.map(note => ({ id: note.id, revision: note.revision, question: note.question })) : [];
     let payloadText: string | undefined;
     if (withAnnotations) {
@@ -903,13 +911,14 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     setBusy("send");
     setError(null);
     try {
-      const hasV3Work = cardsPayload.length > 0 || withAnnotations || hasRaw;
+      const hasV3Work = cardsPayload.length > 0 || withAnnotations || hasRaw || hasImages;
       if (hasV3Work) {
         const res: any = await rpcRef.current({
           agentId: resolvedAgentId, action: "submit_batch", cards: cardsPayload,
           ...(payloadText !== undefined ? { text: payloadText } : {}),
           ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
           ...(recovery !== undefined ? { recovery } : {}),
+          ...(hasImages ? { images: hostImages } : {}),
         });
         if (!res || res.ok !== true) {
           setError(formatDisplayError(res?.error ?? "发送失败"));
@@ -918,6 +927,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         anyDelivered = true;
         // R184: server first phase already persisted review=0 and returned delivery:"queued" (or idempotent "sent").
         v3Accepted = true;
+        // R185: only an accepted send clears the frozen snapshot; failures keep every image for edit/retry.
+        if (hasImages) {
+          for (const sentImage of outgoingImages) qaImages.remove(sentImage.id);
+        }
         // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
         if (withAnnotations && annotationSession && annotationScope) {
           const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
@@ -1005,7 +1018,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       setBusy(null);
       if (shouldAutoLeave) leave();
     }
-  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
+  }, [busy, qaImages, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
 
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
@@ -1420,6 +1433,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           {annotationError ? (
             <Text testID="qa-focus-annotation-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{annotationError}</Text>
           ) : null}
+          {/* R185 phase 2: image bar sits inside the unified bottom toolbar above the input row. Web renders
+              the add button + paste/drop; native renders the 44px HtmlFrame picker + native thumbnail strip. */}
+          <QaImageBar images={qaImages} theme={theme} compact={compact} />
           <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             {!hasPending ? (
               <Pressable

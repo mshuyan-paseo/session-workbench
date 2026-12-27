@@ -678,6 +678,9 @@ export function ManualScreenHost() {
   const Component = screen.Component;
   return <Component theme={theme} layout={layout} host={hostProps} openScreen={() => {}} />;
 }
+// R185 phase 2: production QaImageBar imports HtmlFrame from the official UI kit even in native test bundles.
+// The native-ui annotation fixture never exercises the image picker; an inert component keeps bundling faithful.
+export function HtmlFrame() { return null; }
 `;
 const fixture = `
 import React from 'react';

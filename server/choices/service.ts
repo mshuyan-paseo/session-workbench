@@ -8,9 +8,10 @@ import { ChoiceStore } from "./store.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { ChoiceDeliveryProbeResult } from "./delivery-probe.ts";
 import { isUncertainHostSendError } from "../host-delivery.ts";
+import type { QaHostImage } from "../../shared/qa-images.ts";
 
 /** 回传发送面：真实 PaseoApi.agents.ref(id).send 满足该契约（R50 统一 queue，不打断并发任务）。 */
-export type ChoiceSend = (agentId: string, text: string, options: { messageId: string; activeTurnBehavior: string }) => Promise<void>;
+export type ChoiceSend = (agentId: string, text: string, options: { messageId: string; activeTurnBehavior: string; images?: QaHostImage[] }) => Promise<void>;
 
 /**
  * 派单 207-A S-03：单次 send 的有界等待上限。宿主 RPC 硬帽约 30s，SDK send 超时为 150s；
@@ -77,6 +78,14 @@ export interface ChoiceBatchStageHooks {
    * controller reply turn is auto-admitted by QA v3. Card-only/no-text submissions stay plain choice batches.
    */
   followTopicId?: string;
+  /**
+   * R185 phase 2: transient inline images for the direct synchronous legacy `submitBatch` transport only.
+   * Held in process memory for the in-flight attempt; never written to ChoicesDoc/agent.metadata/outbox.
+   * Production no-image submit_batch never passes them and keeps using the R184 queued outbox.
+   */
+  images?: QaHostImage[];
+  /** SHA-256 digest of the ordered images; salts the payload-bound messageId so changed screenshots never reuse a key. */
+  imagesDigest?: string;
   augmentStageOne?: (
     recordedDoc: ChoicesDoc,
     recordedCards: StoredChoiceCard[],
@@ -344,13 +353,16 @@ export class ChoiceService {
     messageId: string,
     signal?: AbortSignal,
     onLateSuccess?: () => void,
+    images?: QaHostImage[],
   ): Promise<void> {
     if (signal?.aborted) throw new Error("多选卡片回传等待已取消");
     const timeoutMs = this.sendTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     let timedOut = false;
-    const attempt = Promise.resolve().then(() => this.send(agentId, text, { messageId, activeTurnBehavior: "queue" }));
+      const attempt = Promise.resolve().then(() => this.send(agentId, text, {
+        messageId, activeTurnBehavior: "queue", ...(images && images.length > 0 ? { images } : {}),
+      }));
     // 无论竞态胜者是谁，底层 attempt 的迟到 rejection 都必须有处理器。
     void attempt.catch(() => {});
     void attempt.then(() => {
@@ -895,7 +907,11 @@ export class ChoiceService {
     if (!Array.isArray(items) || items.length === 0) throw new Error("批量提交至少需要一张已填卡片");
     if (new Set(items.map(i => i.cardId)).size !== items.length) throw new Error("批量提交存在重复卡片");
     const inputText = typeof text === "string" ? text : undefined;
-    const requestKey = this.batchRequestKey(items, inputText);
+    // R185: only the image-bearing direct path passes transient images; R184 no-image callers are untouched.
+    const images = Array.isArray(hooks?.images) && hooks.images.length > 0 ? hooks.images : undefined;
+    const imagesDigest = images !== undefined && typeof hooks?.imagesDigest === "string" && hooks.imagesDigest.length > 0
+      ? hooks.imagesDigest : undefined;
+    const requestKey = `${this.batchRequestKey(items, inputText)}${imagesDigest !== undefined ? `\u0000${imagesDigest}` : ""}`;
     const confirmed = this.batchRuntimeByAgent.get(agentId);
     if (confirmed?.phase === "confirmed_pending_persist") {
       if (confirmed.requestKey === requestKey) return this.retryConfirmedBatch(agentId, confirmed, hooks ?? confirmed.hooks);
@@ -966,21 +982,30 @@ export class ChoiceService {
       if (items.length === 1 && !hasText && priorOnly && choiceDeliveryOf(priorOnly) !== "sent") {
         const draft = drafts[0]!;
         const priorNote = typeof priorOnly.note === "string" ? priorOnly.note.trim() : "";
+        const imageBaseId = imagesDigest !== undefined
+          ? choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, { imagesDigest })
+          : undefined;
+        const sameImageSet = imageBaseId === undefined
+          || priorOnly.messageId === imageBaseId || priorOnly.messageId.startsWith(`${imageBaseId}-r-`);
         const sameAsPrior = priorOnly.action === draft.actionId
           && priorOnly.selectedIds.length === draft.effectiveSelected.length
           && priorOnly.selectedIds.every((id, index) => id === draft.effectiveSelected[index])
-          && priorNote === draft.cleanNote;
+          && priorNote === draft.cleanNote
+          && sameImageSet;
         if (sameAsPrior) {
           retryIdentity = { messageId: priorOnly.messageId, submittedAt: this.rememberAttemptTimestamp(priorOnly.messageId, priorOnly.submittedAt) };
         } else {
-          const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, { forcePayloadKey: true });
+          const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, {
+            forcePayloadKey: true, ...(imagesDigest !== undefined ? { imagesDigest } : {}),
+          });
           const persisted = priorOnly.messageId === baseId || priorOnly.messageId.startsWith(`${baseId}-r-`)
             ? { messageId: priorOnly.messageId, submittedAt: priorOnly.submittedAt }
             : undefined;
           retryIdentity = this.resolveAttemptIdentity(baseId, persisted, now, true);
         }
       } else {
-        const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
+        const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId,
+          imagesDigest !== undefined ? { imagesDigest } : undefined);
         const priorSubs = drafts.map(draft => draft.original.submission);
         const hasPriorSubmission = priorSubs.some(prior => prior !== null);
         let persisted: { messageId: string; submittedAt: number } | undefined;
@@ -1049,7 +1074,7 @@ export class ChoiceService {
     try {
       let sendError: unknown = undefined;
       try {
-        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess);
+        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess, images);
       } catch (error) {
         sendError = error;
       }

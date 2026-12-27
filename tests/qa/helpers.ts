@@ -137,7 +137,7 @@ export function createFakeQaPaseo() {
   const calls = {
     refresh: [] as string[],
     setMetadata: [] as Array<{ agentId: string; patch: Record<string, unknown> }>,
-    send: [] as Array<{ agentId: string; text: string; messageId?: string; activeTurnBehavior?: string }>,
+    send: [] as Array<{ agentId: string; text: string; messageId?: string; activeTurnBehavior?: string; images?: Array<{ data: string; mimeType: string }> }>,
     timelineRefetch: [] as Array<{ agentId: string; options: any }>,
   };
   let sendFailure: Error | null = null;
@@ -205,7 +205,10 @@ export function createFakeQaPaseo() {
             }
           },
           async send(text: string, options?: any) {
-            calls.send.push({ agentId, text, messageId: options?.messageId, activeTurnBehavior: options?.activeTurnBehavior });
+            calls.send.push({
+              agentId, text, messageId: options?.messageId, activeTurnBehavior: options?.activeTurnBehavior,
+              ...(Array.isArray(options?.images) ? { images: structuredClone(options.images) } : {}),
+            });
             if (sendFailure) { const e = sendFailure; sendFailure = null; throw e; }
             if (sendImpl) { await sendImpl(agentId, text, options); return; }
           },
@@ -329,6 +332,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
     submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),
     submitBatchCards: (agentId, cards, text, hooks) => choices.enqueueBatchForQa(paseo.api as any, agentId, cards, text, hooks),
+    submitBatchCardsDirect: (agentId, cards, text, hooks) => choices.submitBatchForQa(paseo.api as any, agentId, cards, text, hooks),
   });
   choices = createChoiceHandlers({
     tx,

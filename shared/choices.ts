@@ -474,10 +474,14 @@ export function choiceBatchSubmitMessageId(
   cards: readonly (string | ChoiceBatchKeyEntry)[],
   text?: string,
   followTopicId?: string,
-  options?: { forcePayloadKey?: boolean },
+  options?: { forcePayloadKey?: boolean; imagesDigest?: string },
 ): string {
   const hasText = typeof text === "string" && text.trim().length > 0;
-  if (cards.length === 1 && !hasText && options?.forcePayloadKey !== true) {
+  const imagesDigest = typeof options?.imagesDigest === "string" && options.imagesDigest.length > 0 ? options.imagesDigest : undefined;
+  // R185: image-bearing sends always use the payload-keyed form salted with the image digest so the same
+  // card/text with a different screenshot set never collides on one host idempotency key. No-image outputs
+  // remain byte-identical to R174/R184 (digest omitted from the canonical JSON when absent).
+  if (cards.length === 1 && !hasText && options?.forcePayloadKey !== true && imagesDigest === undefined) {
     const only = cards[0]!;
     return choiceSubmitMessageId(agentId, typeof only === "string" ? only : only.cardId);
   }
@@ -495,6 +499,7 @@ export function choiceBatchSubmitMessageId(
     agentId,
     cards: canonicalCards,
     text: hasText ? text : null,
+    ...(imagesDigest !== undefined ? { imagesDigest } : {}),
   });
   const digest = choiceBatchHash(canonical);
   if (hasText && typeof followTopicId === "string" && /^qa-[1-9]\d{0,8}$/.test(followTopicId)) {

@@ -35,7 +35,9 @@
     "test:r174-r3-audit-browser": "node tests/r174-r3-audit-browser.mjs",
     "test:r174-r4-audit-browser": "node tests/r174-r4-audit-browser.mjs",
     "test:r184-round-cursor-async-send-browser": "node tests/r184-round-cursor-async-send-browser.mjs",
-    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser && npm run test:r174-r4-audit-browser && npm run test:r184-round-cursor-async-send-browser"
+    "test:r185-qa-image-attach-browser": "node tests/r185-qa-image-attach-browser.mjs",
+    "test:r185-qa-images-focus-browser": "node tests/r185-qa-images-focus-browser.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser && npm run test:r174-r4-audit-browser && npm run test:r184-round-cursor-async-send-browser && npm run test:r185-qa-image-attach-browser && npm run test:r185-qa-images-focus-browser"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",

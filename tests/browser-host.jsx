@@ -825,3 +825,7 @@ export function GoalPillGallery() {
     </div>
   </div>;
 }
+
+// R185 phase 2: production QaImageBar imports HtmlFrame from the official UI kit even on web builds.
+// The web test hosts never mount the native picker branch (Platform.OS === web), so this inert export keeps bundling faithful.
+export function HtmlFrame() { return null; }
