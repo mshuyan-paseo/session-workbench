@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { createQaHarness, sleep, validCardInput, userEntry, assistantEntry, toolEntry, sleep as wait } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, buildChoiceBatchSubmitMessage, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R184 server red→green suite: real MetadataTransactionManager + real ChoiceService + real QA v3 handlers.
@@ -62,11 +62,13 @@ function seed(h: Awaited<ReturnType<typeof createQaHarness>>, topics: QaTopic[],
 
 function readState(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
+  const projection = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta[OUTBOX_KEY]);
   return {
     meta,
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    projection,
+    qa: projection?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
-    outbox: meta[OUTBOX_KEY] ? structuredClone(meta[OUTBOX_KEY] as any) : null,
+    outbox: (projection?.state.outbox ? structuredClone(projection.state.outbox) : null) as any,
   };
 }
 
@@ -192,6 +194,7 @@ test("R184-b 慢 sendPrompt 3000ms：submit_batch <200ms 返回 queued、review 
     assert.equal(immediate.outbox?.jobs?.length, 1);
     assert.equal(immediate.outbox.jobs[0].status, "queued");
     assert.equal(immediate.outbox.jobs[0].queuedPayloadText, queuedSub.queuedPayloadText);
+    await waitFor(() => h.paseo.calls.send.length === 1 ? true : null, 500, "background delivery wakes once the local worker read completes");
     assert.equal(h.paseo.calls.send.length, 1, "background delivery already started once");
     const sent = await waitFor(() => {
       const s = readState(h);
@@ -357,6 +360,7 @@ test("R184-e 纯文字/批注 cards:[]：同样秒级入队；同载荷并发双
     assert.equal(queued.outbox.jobs[0].kind, "text");
     assert.equal(queued.outbox.jobs[0].queuedPayloadText, payload.text);
     assert.equal(queued.outbox.jobs[0].status, "queued");
+    await waitFor(() => h.paseo.calls.send.length === 1 ? true : null, 500, "pure text background worker started");
     assert.equal(h.paseo.calls.send.length, 1, "host send triggered once, still sleeping");
     const sent = await waitFor(() => {
       const s = readState(h);

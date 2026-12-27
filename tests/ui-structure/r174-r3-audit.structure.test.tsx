@@ -5,7 +5,7 @@ import { renderStructure, assertCleanStructure, unmountStructure } from "../../s
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { QaFocusScreen } from "../../client/qa/qa-focus";
 import { QaInboxPill } from "../../client/qa/qa-inbox";
-import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
+import { QA_CONTROL_RPC_NAME, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, projectQaStateDoc, serializeQaPublicDoc, type QaDoc, type QaTopic } from "../../shared/qa-contract";
 import { CHOICES_METADATA_KEY, CHOICES_RPC_NAME, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices";
 import { deriveUnifiedQaInbox } from "../../client/qa/qa-model";
 import { clearChoiceDraftsForAgent, getChoiceDraft } from "../../client/choices/draft-store";
@@ -62,6 +62,13 @@ function choicesDoc(cards: StoredChoiceCard[]): ChoicesDoc {
 function setAgent(metadata: Record<string, unknown>) {
   harness.clientState.agents = [{ id: "a1", workspaceId: "w1", title: "会话", status: "idle", metadata }] as any;
 }
+function persistedMetadata(doc: QaDoc, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    [QA_TOPICS_METADATA_KEY]: serializeQaPublicDoc(doc),
+    [QA_STATE_METADATA_KEY]: projectQaStateDoc("a1", doc, null, doc.updatedAt),
+    ...extra,
+  };
+}
 const textOf = (node: any): string => {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (!node) return "";
@@ -87,7 +94,7 @@ test("R174-r3 B9 幽灵未读根治：服务端 review 仍计 1 条时前端快�
   expect(doc.review.unreadCount).toBe(1);
   expect(doc.review.actionableCount).toBe(1);
   expect(doc.review.items.map(i => i.topicId)).toEqual(["qa-1"]);
-  const metadata = { "session-workbench-qa": doc };
+  const metadata = persistedMetadata(doc);
   setAgent(metadata);
   const inbox = deriveUnifiedQaInbox(metadata as any, "a1", doc, NOW);
   expect(inbox.active.map(e => e.id)).toEqual(["qa-1"]);
@@ -118,7 +125,7 @@ test("R174-r3 B回2 v3 与 legacy 混合：未接管的 legacy 活跃待确认�
   const v3Unread = topic(1, { title: "v3 纯问答未读", unreadAssistant: true, entrySeq: 1 });
   const doc = qaDoc([v3Unread], { readUpToSeq: 0 });
   const legacy = legacyCard("c-9");
-  const metadata = { "session-workbench-qa": doc, [CHOICES_METADATA_KEY]: choicesDoc([legacy]) };
+  const metadata = persistedMetadata(doc, { [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
   setAgent(metadata);
   const inbox = deriveUnifiedQaInbox(metadata as any, "a1", doc, NOW);
   expect(inbox.active.map(e => e.id).sort()).toEqual(["legacy-choice-c-9", "qa-1"]);
@@ -154,6 +161,23 @@ test("R174-r3 B回2 v3 与 legacy 混合：未接管的 legacy 活跃待确认�
   expect(legacyCalls[0]).toMatchObject({ agentId: "a1", action: "submit", cardId: "c-9", actionId: "ok", selectedIds: ["fast"] });
   expect(getChoiceDraft("host-x:a1:c-9")).toBeUndefined();
   expect(allText(r)).toContain("已提交");
+  assertCleanStructure(r.toJSON());
+  await unmountStructure(r);
+});
+
+test("R184-s legacy fallback 同样彻底移除待处理悬浮定位条：仅 legacy choices 会话仍显示待确认卡，但零定位节点/旧文案且保留完整卡片", async () => {
+  const legacy = legacyCard("c-9");
+  setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
+  const r = await renderStructure(h(QaFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: wide, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  const text = allText(r);
+  expect(text).toContain("旧版待确认：请选择发布方式");
+  expect(byTestID(r.root, "qa-focus-choices-c-9").length).toBeGreaterThan(0);
+  expect(byTestID(r.root, "qa-pending-locator")).toHaveLength(0);
+  expect(text).not.toMatch(/待处理\s*\d+\s*项\s*·\s*下一项\s*↓/);
   assertCleanStructure(r.toJSON());
   await unmountStructure(r);
 });

@@ -9,7 +9,7 @@ import { lightTheme, darkTheme } from './tests/host-theme.mjs';
 import { rnStyle, rnTextStyle, Icon } from './tests/shared/rn-test-primitives.jsx';
 import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
 import { renderMarkdownBlocks } from './tests/shared/markdown-blocks.jsx';
-import { QA_TOPICS_METADATA_KEY, deriveReview } from './shared/qa-contract.ts';
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaStoredProjection, projectQaStateDoc, serializeQaPublicDoc } from './shared/qa-contract.ts';
 export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
@@ -610,6 +610,19 @@ function hostQaRpc(input) {
 // ---- R145 问答 v3 忠实宿主替身（权威 QA 索引 + 两阶段提交；DOM 黑盒测试用真实客户端 RPC） ----
 const QA_V3_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAIAAADbtmxLAAAAN0lEQVR4nO3OMQ0AMAgAMIQhEQ0zuJsfE4SrSQU0+uWKrL8ihISEhISEhISEhISEhISEhIQuQwP3oYaXFsPfGwAAAABJRU5ErkJggg==';
 const QA_OUTBOX_METADATA_KEY = 'session-workbench-qa-outbox';
+function readQaProjection(meta, agentId = 'a1') {
+  if (!meta?.[QA_TOPICS_METADATA_KEY]) return null;
+  return parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], agentId, meta[QA_OUTBOX_METADATA_KEY]);
+}
+function readQaWorking(meta, agentId = 'a1') { return readQaProjection(meta, agentId)?.qa ?? null; }
+function readQaOutbox(meta, agentId = 'a1') { return readQaProjection(meta, agentId)?.state.outbox ?? null; }
+function qaPersistPatch(agentId, working, outbox) {
+  return {
+    [QA_TOPICS_METADATA_KEY]: serializeQaPublicDoc(working),
+    [QA_STATE_METADATA_KEY]: projectQaStateDoc(agentId, working, outbox ?? null, Math.max(working.updatedAt ?? 0, outbox?.updatedAt ?? 0)),
+    [QA_OUTBOX_METADATA_KEY]: null,
+  };
+}
 let qaV3SendDelayMs = 0;
 let qaV3FailDeliveries = 0;
 const qaV3DeliveryTimers = new Set();
@@ -663,7 +676,7 @@ controls.seedQaV3 = (agentId, spec = {}) => {
     review: { alertRevision: spec.alertRevision ?? 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
   };
   doc.review = deriveReview(doc, doc.updatedAt, doc.review.alertRevision);
-  const patch = { [QA_TOPICS_METADATA_KEY]: doc, [QA_OUTBOX_METADATA_KEY]: spec.outbox ?? null };
+  const patch = qaPersistPatch(agentId, doc, spec.outbox ?? null);
   if (spec.choices) patch[CHOICES_METADATA_KEY] = structuredClone(spec.choices);
   if (spec.clearChoices) delete readMeta(agentId)[CHOICES_METADATA_KEY];
   controls.setAgentMetadata(agentId, patch);
@@ -680,20 +693,23 @@ controls.seedQaV3 = (agentId, spec = {}) => {
  */
 controls.seedQaV3Raw = (agentId, metadata, rounds = {}) => {
   localStorage.removeItem(metaKey(agentId));
-  controls.setAgentMetadata(agentId, structuredClone(metadata));
+  const raw = structuredClone(metadata);
+  const projection = readQaProjection(raw, agentId);
+  if (projection) Object.assign(raw, qaPersistPatch(agentId, projection.qa, projection.state.outbox));
+  controls.setAgentMetadata(agentId, raw);
   for (const [topicId, list] of Object.entries(rounds)) {
     controls.qaV3Rounds.set(`${agentId}:${topicId}`, structuredClone(list).map((round, index) => ({
       ...round, roundSeq: typeof round.roundSeq === 'number' ? round.roundSeq : index + 1,
     })));
   }
-  return readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
+  return readQaWorking(readMeta(agentId), agentId);
 };
-controls.qaV3Doc = agentId => readMeta(agentId)[QA_TOPICS_METADATA_KEY] ?? null;
+controls.qaV3Doc = agentId => readQaWorking(readMeta(agentId), agentId);
 // R161：模拟服务端状态刷新（另一客户端完成/到期归一化等）——权威账本就地更新后广播新鲜快照。
 controls.refreshQaV3Externally = (agentId, topicId, patch = {}) => {
   const now = Date.now();
   const stored = readMeta(agentId);
-  const doc = structuredClone(stored[QA_TOPICS_METADATA_KEY]);
+  const doc = structuredClone(readQaWorking(stored, agentId));
   if (!doc?.topics?.[topicId]) return false;
   const prev = doc.topics[topicId];
   const next = { ...prev, ...patch, updatedAt: Math.max(now + 1, doc.updatedAt + 1, prev.updatedAt + 1), revision: prev.revision + 1 };
@@ -716,7 +732,7 @@ controls.refreshQaV3Externally = (agentId, topicId, patch = {}) => {
     }
     if (choicesChanged) choices.updatedAt = Math.max(now, choices.updatedAt ?? now);
   }
-  controls.setAgentMetadata(agentId, { [QA_TOPICS_METADATA_KEY]: doc, ...(choicesChanged ? { [CHOICES_METADATA_KEY]: choices } : {}) });
+  controls.setAgentMetadata(agentId, { ...qaPersistPatch(agentId, doc, readQaOutbox(stored, agentId)), ...(choicesChanged ? { [CHOICES_METADATA_KEY]: choices } : {}) });
   return true;
 };
 function readServerMeta(agentId) {
@@ -766,12 +782,13 @@ function qaBatchText(agentId, pairs, text) {
 }
 function deliverQaV3QueuedBatch(agentId, messageId, text, cardIds, sentAt) {
   const meta = readMeta(agentId);
-  const outbox = meta[QA_OUTBOX_METADATA_KEY] ? structuredClone(meta[QA_OUTBOX_METADATA_KEY]) : null;
+  const workingQa = readQaWorking(meta, agentId);
+  const outbox = readQaOutbox(meta, agentId);
   const job = outbox?.jobs?.find(j => j.messageId === messageId && j.status === 'queued');
   if (!job || job.status !== 'queued') return;
   job.status = 'sent';
   job.sentAt = sentAt;
-  const patch = { [QA_OUTBOX_METADATA_KEY]: outbox };
+  const patch = qaPersistPatch(agentId, workingQa, outbox);
   const choices = meta[CHOICES_METADATA_KEY] ? structuredClone(meta[CHOICES_METADATA_KEY]) : null;
   if (choices && cardIds.length > 0) {
     for (const cardId of cardIds) {
@@ -790,13 +807,14 @@ function deliverQaV3QueuedBatch(agentId, messageId, text, cardIds, sentAt) {
 // restored, job failed while retaining its raw retry recovery snapshot). Browser tests use it to verify client rehydration.
 function failQaV3QueuedBatch(agentId, messageId, failedAt) {
   const meta = readMeta(agentId);
-  const outbox = meta[QA_OUTBOX_METADATA_KEY] ? structuredClone(meta[QA_OUTBOX_METADATA_KEY]) : null;
+  const workingQa = readQaWorking(meta, agentId);
+  const outbox = readQaOutbox(meta, agentId);
   const job = outbox?.jobs?.find(j => j.messageId === messageId && j.status === 'queued');
   if (!job || job.status !== 'queued') return;
   job.status = 'failed';
   job.failedAt = failedAt;
   job.failureReason = '后台投递确定性拒绝，已回翻待重试';
-  const patch = { [QA_OUTBOX_METADATA_KEY]: outbox };
+  const patch = {};
   const choices = meta[CHOICES_METADATA_KEY] ? structuredClone(meta[CHOICES_METADATA_KEY]) : null;
   if (choices && job.cardIds.length > 0) {
     let choicesChanged = false;
@@ -812,7 +830,7 @@ function failQaV3QueuedBatch(agentId, messageId, failedAt) {
       patch[CHOICES_METADATA_KEY] = choices;
     }
   }
-  const qaDoc = meta[QA_TOPICS_METADATA_KEY] ? structuredClone(meta[QA_TOPICS_METADATA_KEY]) : null;
+  const qaDoc = workingQa;
   if (qaDoc && qaDoc.archivedAt === null) {
     let anyChanged = false;
     let maxUpdated = qaDoc.updatedAt ?? failedAt;
@@ -882,9 +900,9 @@ function failQaV3QueuedBatch(agentId, messageId, failedAt) {
       qaDoc.revision = (qaDoc.revision ?? 0) + 1;
       qaDoc.updatedAt = Math.max(maxUpdated, (qaDoc.updatedAt ?? failedAt) + 1, failedAt);
       qaDoc.review = deriveReview(qaDoc, qaDoc.updatedAt, qaDoc.review?.alertRevision ?? 1);
-      patch[QA_TOPICS_METADATA_KEY] = qaDoc;
     }
   }
+  Object.assign(patch, qaPersistPatch(agentId, workingQa, outbox));
   controls.setAgentMetadata(agentId, patch);
 }
 function doQaV3Rpc(input) {
@@ -894,9 +912,10 @@ function doQaV3Rpc(input) {
   const agentId = input.agentId;
   const now = Date.now();
   const serverMeta = readServerMeta(agentId);
-  const rawDoc = serverMeta[QA_TOPICS_METADATA_KEY];
   const storedQaChoices = serverMeta[CHOICES_METADATA_KEY];
-  const qaDoc = rawDoc ? structuredClone(rawDoc) : null;
+  const workingQa = readQaWorking(serverMeta, agentId);
+  const existingOutbox = readQaOutbox(serverMeta, agentId);
+  const qaDoc = workingQa ? structuredClone(workingQa) : null;
   if (action === 'get_topic') {
     if (!qaDoc || !qaDoc.topics?.[input.topicId]) return Promise.resolve({ ok: false, error: 'NOT_FOUND' });
     const all = controls.qaV3Rounds.get(`${agentId}:${input.topicId}`) ?? [];
@@ -1018,7 +1037,7 @@ function doQaV3Rpc(input) {
       }
       choices.updatedAt = Math.max(now, choices.updatedAt ?? now);
     }
-    const previousOutbox = serverMeta[QA_OUTBOX_METADATA_KEY]?.jobs ? structuredClone(serverMeta[QA_OUTBOX_METADATA_KEY]) : null;
+    const previousOutbox = existingOutbox?.jobs ? structuredClone(existingOutbox) : null;
     const nextOutboxSeq = (previousOutbox?.nextSeq ?? 0) + 1;
     const previousReadUpToSeq = typeof qaDoc.readUpToSeq === 'number' ? qaDoc.readUpToSeq : 0;
     const job = {
@@ -1040,8 +1059,7 @@ function doQaV3Rpc(input) {
     qaDoc.revision += 1; qaDoc.updatedAt = Math.max(now + 2, qaDoc.updatedAt + 1);
     qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
     commitQaV3Metadata(agentId, {
-      [QA_TOPICS_METADATA_KEY]: qaDoc, ...(choices ? { [CHOICES_METADATA_KEY]: choices } : {}),
-      [QA_OUTBOX_METADATA_KEY]: outbox,
+      ...qaPersistPatch(agentId, qaDoc, outbox), ...(choices ? { [CHOICES_METADATA_KEY]: choices } : {}),
     });
     controls.qaV3QueuedBatches.push({
       agentId, messageId, text, cards: items.map(i => i.cardId),
@@ -1069,7 +1087,7 @@ function doQaV3Rpc(input) {
     topic.unreadAssistant = false; topic.settledAt = now; topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.readUpToSeq = Math.max(qaDoc.readUpToSeq ?? 0, typeof topic.entrySeq === 'number' ? topic.entrySeq : topic.seq);
     qaDoc.revision += 1; qaDoc.updatedAt = Math.max(now + 2, qaDoc.updatedAt + 1, topic.updatedAt + 1); qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc });
+    commitQaV3Metadata(agentId, qaPersistPatch(agentId, qaDoc, existingOutbox));
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
   }
@@ -1115,7 +1133,7 @@ function doQaV3Rpc(input) {
     }
     topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, ...(choicesChanged && choices ? { [CHOICES_METADATA_KEY]: choices } : {}) });
+    commitQaV3Metadata(agentId, { ...qaPersistPatch(agentId, qaDoc, existingOutbox), ...(choicesChanged && choices ? { [CHOICES_METADATA_KEY]: choices } : {}) });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, messageId, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null });
   }
@@ -1140,7 +1158,7 @@ function doQaV3Rpc(input) {
     else { topic.awaiting = null; topic.unreadAssistant = false; topic.settledAt = now; }
     topic.updatedAt = now + 1; topic.revision += 1;
     qaDoc.revision += 1; qaDoc.updatedAt = now + 1; qaDoc.review = deriveReview(qaDoc, now, qaDoc.review?.alertRevision ?? 1);
-    commitQaV3Metadata(agentId, { [QA_TOPICS_METADATA_KEY]: qaDoc, [CHOICES_METADATA_KEY]: choices });
+    commitQaV3Metadata(agentId, { ...qaPersistPatch(agentId, qaDoc, existingOutbox), [CHOICES_METADATA_KEY]: choices });
     controls.qaV3Submissions.push({ agentId, topicId: input.topicId, cardId: input.cardId, actionId: input.actionId, selectedIds, note, at: now });
     const next = activeQaTopics(qaDoc, now)[0] ?? null;
     return Promise.resolve({ ok: true, action, topicRevision: topic.revision, remainingActionable: qaDoc.review.actionableCount, nextTopicId: next?.topicId ?? null, delivery: 'pending' });

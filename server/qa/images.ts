@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { QA_IMAGE_MAX_BYTES, type QaImageErrorCode, type QaImageMime } from "../../shared/qa-contract.ts";
 
@@ -6,8 +7,8 @@ import { QA_IMAGE_MAX_BYTES, type QaImageErrorCode, type QaImageMime } from "../
  * R145 本地图片安全读取（服务端唯一入口）：
  *  - 客户端永不传路径：只传位置，服务端从权威原文/附件重新解析并校验；
  *  - 文本路径只接受本机绝对路径 / file:///（百分号解码一次）；拒绝远程、UNC、data、ADS、设备名；
- *  - realpath 根白名单 containment（大小写归一）+ regular file + fstat 大小/类型；
- *  - 只认栅格位图魔数（PNG/JPEG/GIF/WebP/BMP），拒绝 SVG/HTML/PDF/脚本；≤4 MiB。
+ *  - realpath 多根白名单 containment（cwd + 当前用户受信任会话产物目录；大小写归一）+ regular file + fstat；
+ *  - 只认栅格位图魔数（PNG/JPEG/GIF/WebP），拒绝 SVG/HTML/PDF/脚本/BMP；≤4 MiB。
  */
 
 export const MAX_IMAGE_BYTES = QA_IMAGE_MAX_BYTES;
@@ -33,7 +34,6 @@ export function sniffRasterMime(bytes: Uint8Array): QaImageMime | null {
     const webp = String.fromCharCode(bytes[8]!, bytes[9]!, bytes[10]!, bytes[11]!);
     if (riff === "RIFF" && webp === "WEBP") return "image/webp";
   }
-  if (len >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
   return null;
 }
 
@@ -155,10 +155,33 @@ async function readRegularRaster(filePath: string): Promise<QaImageReadResult> {
 export interface SafeRasterOptions {
   /** 已解码的本机路径（服务端内部解析；不再做百分号解码）。 */
   path: string;
-  /** 文本路径必须位于该根 realpath 内；可信附件不需要。 */
+  /** 向下兼容单根调用：文本路径必须位于该根 realpath 内；可信附件不需要。 */
   root?: string;
+  /** R184: trusted root directory list. Every existing root is realpath-resolved; candidate realpath must be inside one. */
+  roots?: readonly string[];
+  /** Used only when neither root nor roots is supplied: default trusted roots for this cwd (if any) + user artifact dirs. */
+  cwd?: string;
   /** item.images[].path 由宿主登记的附件文件：逐文件校验放行，不开放整个目录。 */
   trustedAttachment?: boolean;
+}
+
+/**
+ * R184 default trusted roots: agent cwd (when available) + current user's Antigravity brain / Paseo / DSH data dirs.
+ * Returned paths are candidates; readSafeRasterImage realpath-resolves only existing directories before containment.
+ */
+export function trustedQaImageRoots(cwd?: string, home: string = os.homedir()): string[] {
+  const roots: string[] = [];
+  const push = (candidate: string | undefined): void => {
+    if (typeof candidate !== "string" || candidate.length === 0 || candidate.includes("\u0000")) return;
+    if (!roots.includes(candidate)) roots.push(candidate);
+  };
+  push(cwd);
+  if (typeof home === "string" && home.length > 0) {
+    push(path.join(home, ".gemini", "antigravity-cli", "brain"));
+    push(path.join(home, ".paseo"));
+    push(path.join(home, ".dsh"));
+  }
+  return roots;
 }
 
 export async function readSafeRasterImage(options: SafeRasterOptions): Promise<QaImageReadResult> {
@@ -171,17 +194,56 @@ export async function readSafeRasterImage(options: SafeRasterOptions): Promise<Q
       if (!path.isAbsolute(rawPath)) return fail("NOT_ALLOWED");
       return await readRegularRaster(rawPath);
     }
-    const root = options.root;
-    if (typeof root !== "string" || root.length === 0) return fail("NOT_ALLOWED");
+    const roots = options.roots !== undefined
+      ? [...options.roots]
+      : (typeof options.root === "string" && options.root.length > 0 ? [options.root] : trustedQaImageRoots(options.cwd));
+    if (roots.length === 0) return fail("NOT_ALLOWED");
     if (!path.isAbsolute(rawPath)) return fail("NOT_ALLOWED");
-    let realRoot: string;
-    try { realRoot = await fs.realpath(root); } catch { return fail("NOT_ALLOWED"); }
-    try { if (!(await fs.lstat(realRoot)).isDirectory()) return fail("NOT_ALLOWED"); } catch { return fail("NOT_ALLOWED"); }
+    const realRoots: string[] = [];
+    for (const root of roots) {
+      if (typeof root !== "string" || root.length === 0 || root.includes("\u0000")) continue;
+      try {
+        const realRoot = await fs.realpath(root);
+        if ((await fs.lstat(realRoot)).isDirectory()) realRoots.push(realRoot);
+      } catch { /* non-existent or inaccessible trusted root is skipped; it never grants access */ }
+    }
+    if (realRoots.length === 0) return fail("NOT_ALLOWED");
+    const lexicalRoots = [...roots, ...realRoots].filter(root => typeof root === "string" && root.length > 0);
+    const candidateResolved = path.resolve(rawPath);
+    const lexicallyInsideTrustedRoot = lexicalRoots.some(root => {
+      try { return withinRoot(path.resolve(root), candidateResolved); } catch { return false; }
+    });
     let realCandidate: string;
     try { realCandidate = await fs.realpath(rawPath); } catch (error: any) {
-      return fail(error?.code === "ENOENT" || error?.code === "ENOTDIR" ? "NOT_FOUND" : "NOT_ALLOWED");
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+        // Missing targets under an escaping/dangling symlink or junction still fail closed as NOT_ALLOWED: walk to the
+        // nearest existing ancestor, reject any link that cannot be resolved, then require its realpath to stay inside
+        // a trusted root before reporting NOT_FOUND for a plain missing file.
+        let probe = rawPath;
+        let realAncestor: string | null = null;
+        for (let depth = 0; depth < 64; depth += 1) {
+          let entry: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+          try { entry = await fs.lstat(probe); } catch { entry = null; }
+          if (entry !== null) {
+            if (entry.isSymbolicLink()) return fail("NOT_ALLOWED");
+            try { realAncestor = await fs.realpath(probe); } catch { return fail("NOT_ALLOWED"); }
+            break;
+          }
+          {
+            const parent = path.dirname(probe);
+            if (parent === probe) break;
+            probe = parent;
+          }
+        }
+        const insideOrAtRoot = realAncestor !== null && realRoots.some(realRoot =>
+          (process.platform === "win32" ? realRoot.toLowerCase() === realAncestor!.toLowerCase() : realRoot === realAncestor)
+          || withinRoot(realRoot, realAncestor!));
+        if (realAncestor !== null && !insideOrAtRoot) return fail("NOT_ALLOWED");
+        return fail(lexicallyInsideTrustedRoot ? "NOT_FOUND" : "NOT_ALLOWED");
+      }
+      return fail("NOT_ALLOWED");
     }
-    if (!withinRoot(realRoot, realCandidate)) return fail("NOT_ALLOWED");
+    if (!realRoots.some(realRoot => withinRoot(realRoot, realCandidate))) return fail("NOT_ALLOWED");
     return await readRegularRaster(realCandidate);
   } catch {
     return fail("NOT_FOUND");

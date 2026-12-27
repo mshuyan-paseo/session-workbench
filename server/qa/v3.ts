@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
@@ -9,14 +9,15 @@ import {
   shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
-  QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY,
+  QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, QA_STATE_METADATA_KEY,
   QA_OUTBOX_METADATA_KEY, QA_QUEUE_RETRY_DELAYS_MS, QA_OUTBOX_MAX_JOBS, QA_OUTBOX_MAX_QUEUED_JOBS,
   assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
   newQaOutboxDoc, normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaOutboxDocStrict, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
   qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
   qaOutboxDocSchema, qaOutboxJobSchema, qaOutboxRecoverySchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
+  newQaStateDoc, parseQaStoredProjection, projectQaStateDoc, serializeQaPublicDoc, validateWorkingQaDoc,
   type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
-  type QaMarkTopicInput, type QaOutboxDoc, type QaOutboxJob, type QaOutboxRecovery, type QaOutboxTopicEffect, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode,
+  type QaMarkTopicInput, type QaOutboxDoc, type QaOutboxJob, type QaOutboxRecovery, type QaOutboxTopicEffect, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode, type QaStateDoc,
 } from "../../shared/qa-contract.ts";
 import { qaImageReadRpc, qaControlRpc } from "../../shared/qa-contract.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
@@ -27,7 +28,7 @@ import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
 import { guardQaControlTarget } from "./guards.ts";
 import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
-import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
+import { decodeLocalImageDestination, readSafeRasterImage, trustedQaImageRoots } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
 import type { ChoiceBatchCardInput, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
 import { nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
@@ -69,6 +70,8 @@ export interface QaV3Options {
   queueRetryDelaysMs?: number[];
   queueSendTimeoutMs?: number;
   queuePersistRetryMs?: number;
+  /** R184 tests may inject a temporary home directory for trusted image-root resolution; production defaults to os.homedir(). */
+  trustedImageHome?: string;
   random?: () => number;
 }
 
@@ -100,6 +103,9 @@ interface Docs {
   qa: QaDoc | null;
   staged: QaStagedDoc | null;
   outbox: QaOutboxDoc | null;
+  state: QaStateDoc;
+  dirty: boolean;
+  legacyOutboxKey: boolean;
 }
 
 type TimelineRead =
@@ -206,6 +212,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   const stagingTtlMs = options.stagingTtlMs ?? 10 * 60_000;
   const maxRetryWindowMs = options.maxRetryWindowMs ?? 10 * 60_000;
   const pageBudgetBytes = options.pageBudgetBytes ?? 512 * 1024;
+  const trustedImageHome = options.trustedImageHome ?? homedir();
 
   let paseoRef: PaseoApi | null = null;
   let disposed = false;
@@ -267,10 +274,21 @@ export function createQaV3Handlers(options: QaV3Options) {
       choices = parsed.data;
     }
     const rawQa = metadata[QA_TOPICS_METADATA_KEY];
+    const rawState = metadata[QA_STATE_METADATA_KEY];
+    const rawLegacyOutbox = metadata[QA_OUTBOX_METADATA_KEY];
     let qa: QaDoc | null = null;
+    let state: QaStateDoc = newQaStateDoc(agentId);
+    let dirty = false;
+    let legacyOutboxKey = false;
     if (rawQa !== undefined && rawQa !== null) {
-      qa = parseQaDocStrict(rawQa, agentId);
-      if (!qa) throw new QaCodeError("CORRUPT", "问答 metadata 损坏或归属不符，已保留原数据");
+      const projection = parseQaStoredProjection(rawQa, rawState, agentId, rawLegacyOutbox);
+      if (!projection) throw new QaCodeError("CORRUPT", "问答 metadata 损坏或归属不符，已保留原数据");
+      qa = projection.qa;
+      state = projection.state;
+      dirty = projection.dirty;
+      legacyOutboxKey = projection.legacyOutboxKey;
+    } else if (rawState !== undefined && rawState !== null) {
+      throw new QaCodeError("CORRUPT", "问答私有状态缺少对应公开文档，已保留原数据");
     }
     const rawStaged = metadata[QA_STAGED_METADATA_KEY];
     let staged: QaStagedDoc | null = null;
@@ -278,13 +296,67 @@ export function createQaV3Handlers(options: QaV3Options) {
       staged = parseQaStagedDocStrict(rawStaged, agentId);
       if (!staged) throw new QaCodeError("CORRUPT", "问答暂存 metadata 损坏或归属不符，已保留原数据");
     }
-    const rawOutbox = metadata[QA_OUTBOX_METADATA_KEY];
-    let outbox: QaOutboxDoc | null = null;
-    if (rawOutbox !== undefined && rawOutbox !== null) {
-      outbox = parseQaOutboxDocStrict(rawOutbox, agentId);
-      if (!outbox) throw new QaCodeError("CORRUPT", "问答待发队列 metadata 损坏或归属不符，已保留原数据");
+    return { choices, qa, staged, outbox: state.outbox, state, dirty, legacyOutboxKey };
+  };
+
+  /**
+   * R184 amendment persistence boundary. The frozen public key receives ONLY the strict 8/13/6/3-key
+   * document; every private extension and the outbox go to `session-workbench-qa-state`.
+   */
+  const qaPersistencePatch = (
+    agentId: string,
+    doc: QaDoc,
+    outbox: QaOutboxDoc | null,
+    legacyOutboxKey = false,
+    admissionReserveBytes = 0,
+  ): Record<string, unknown> => {
+    const publicDoc = serializeQaPublicDoc(doc);
+    const state = projectQaStateDoc(agentId, doc, outbox, Math.max(doc.updatedAt, outbox?.updatedAt ?? 0));
+    // Never persist a state/outbox larger than the strict reader accepts. Without this write-side mirror a perfectly
+    // schema-valid large payload could brick both foreground reads and the background FIFO until manual repair.
+    const stateBytes = Buffer.byteLength(JSON.stringify(state), "utf8");
+    const outboxBytes = outbox === null ? 0 : Buffer.byteLength(JSON.stringify(outbox), "utf8");
+    if (stateBytes > QA_LIMITS.maxStateBytes || outboxBytes > QA_LIMITS.maxOutboxBytes) {
+      throw new QaCodeError("CAPACITY", "问答待发队列或私有状态已达安全上限，请先等待待发任务完成后再试");
     }
-    return { choices, qa, staged, outbox };
+    // A newly admitted queued job still needs room for its future terminal/retry metadata (sentAt, nextAttemptAt,
+    // failedAt/failureReason, attempts) written by the background worker. Reserve that headroom at admission time so
+    // every later lifecycle write also stays readable.
+    if (admissionReserveBytes > 0
+      && (stateBytes + admissionReserveBytes > QA_LIMITS.maxStateBytes || outboxBytes + admissionReserveBytes > QA_LIMITS.maxOutboxBytes)) {
+      throw new QaCodeError("CAPACITY", "待发队列容量不足，请先等待已排队任务完成后再试");
+    }
+    return {
+      [QA_TOPICS_METADATA_KEY]: publicDoc,
+      [QA_STATE_METADATA_KEY]: state,
+      ...(legacyOutboxKey ? { [QA_OUTBOX_METADATA_KEY]: null } : {}),
+    };
+  };
+
+  /** Headroom reserved only when admitting a new job; terminal/retry writes use the hard byte guards above. */
+  const qaOutboxAdmissionReserve = (outbox: QaOutboxDoc): number =>
+    1024 + outbox.jobs.filter(job => job.status === "queued").length * 512;
+
+  /**
+   * Read + self-heal one agent in a transaction: v0.8.6 dirty public docs (`readUpToSeq`/`entrySeq`),
+   * missing private state, stale private keys or the interim outbox key are rewritten clean atomically.
+   * Returns the authoritative hydrated outbox (null when absent/corrupt).
+   */
+  const healQaPersisted = async (agentId: string): Promise<QaOutboxDoc | null> => {
+    try {
+      return await tx.run(agentId, async t => {
+        const fresh = await refreshAgent(agentId);
+        if (!fresh) return null;
+        const docs = readDocs(fresh.metadata, agentId);
+        if (!docs.qa) return docs.outbox;
+        if (docs.dirty || docs.legacyOutboxKey) {
+          await t.write(qaPersistencePatch(agentId, docs.qa, docs.outbox, docs.legacyOutboxKey));
+        }
+        return docs.outbox;
+      });
+    } catch {
+      return null;
+    }
   };
 
   const sessionIsRoot = (agent: LiveAgent): boolean => {
@@ -369,7 +441,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     next = evictProcessed(next, at);
     next.review = deriveReview(next, next.updatedAt, doc.review.alertRevision);
     assertQaDocSize(next);
-    return { doc: qaDocSchema.parse(next), changed: true };
+    return { doc: validateWorkingQaDoc(next), changed: true };
   };
 
   const evictProcessed = (doc: QaDoc, at: number): QaDoc => {
@@ -385,7 +457,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   const enforceQaSize = (doc: QaDoc): QaDoc => {
     let current = evictProcessed(doc, doc.updatedAt);
     current.review = deriveReview(current, current.updatedAt, current.review.alertRevision);
-    if (assertBytesOk(current)) return qaDocSchema.parse(current);
+    if (assertBytesOk(current)) return validateWorkingQaDoc(current);
     // 热尾已由构造保证 ≤8；继续移除最旧已处理主题的 cardBindings
     const processed = Object.values(current.topics).filter(t => t.settledAt !== null).sort((a, b) => (a.settledAt ?? 0) - (b.settledAt ?? 0) || a.seq - b.seq);
     for (const topic of processed) {
@@ -393,10 +465,10 @@ export function createQaV3Handlers(options: QaV3Options) {
       const topics = { ...current.topics, [topic.topicId]: { ...topic, cardBindings: [] } };
       current = { ...current, topics };
       current.review = deriveReview(current, current.updatedAt, current.review.alertRevision);
-      if (assertBytesOk(current)) return qaDocSchema.parse(current);
+      if (assertBytesOk(current)) return validateWorkingQaDoc(current);
     }
     assertQaDocSize(current);
-    return qaDocSchema.parse(current);
+    return validateWorkingQaDoc(current);
   };
 
   const assertBytesOk = (doc: QaDoc): boolean => {
@@ -422,12 +494,16 @@ export function createQaV3Handlers(options: QaV3Options) {
     const result = await tx.run(agentId, async t => {
       const snap = await refreshAgent(agentId);
       if (!snap) return undefined;
-      const { qa } = readDocs(snap.metadata, agentId);
+      const docs = readDocs(snap.metadata, agentId);
+      const { qa } = docs;
       if (!qa || qa.archivedAt !== null) return qa;
       const at = now();
       const normalized = normalizeForNow(qa, at);
-      if (!normalized.changed) return qa;
-      await t.write({ [QA_TOPICS_METADATA_KEY]: normalized.doc });
+      if (!normalized.changed) {
+        if (docs.dirty || docs.legacyOutboxKey) await t.write(qaPersistencePatch(agentId, qa, docs.outbox, docs.legacyOutboxKey));
+        return qa;
+      }
+      await t.write(qaPersistencePatch(agentId, normalized.doc, docs.outbox, docs.legacyOutboxKey));
       return normalized.doc;
     });
     if (!disposed) scheduleExpiry(agentId, result);
@@ -748,8 +824,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         nextDoc = evictProcessed(nextDoc, at);
         nextDoc.review = deriveReview(nextDoc, nextDoc.updatedAt, work.review.alertRevision);
         assertQaDocSize(nextDoc);
-        const validated = qaDocSchema.parse(nextDoc);
-        await t.write({ [QA_TOPICS_METADATA_KEY]: validated });
+        const validated = validateWorkingQaDoc(nextDoc);
+        await t.write(qaPersistencePatch(agentId, validated, docs.outbox, docs.legacyOutboxKey));
         return validated;
       });
       if (result && !disposed) scheduleExpiry(agentId, result);
@@ -1001,7 +1077,10 @@ export function createQaV3Handlers(options: QaV3Options) {
       const freshDocs = readDocs(fresh.metadata, agentId);
       const prevQa = freshDocs.qa ?? newQaDoc(agentId);
       if (prevQa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
-      if (Object.values(prevQa.topics).some(t2 => t2.turnIds.includes(turnId))) return { already: true as const, qa: prevQa };
+      if (Object.values(prevQa.topics).some(t2 => t2.turnIds.includes(turnId))) {
+        if (freshDocs.dirty || freshDocs.legacyOutboxKey) await t.write(qaPersistencePatch(agentId, prevQa, freshDocs.outbox, freshDocs.legacyOutboxKey));
+        return { already: true as const, qa: prevQa };
+      }
       const prevStaged = freshDocs.staged ?? newStagedDoc(agentId);
       const prevChoices = freshDocs.choices;
       const at = now();
@@ -1145,7 +1224,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       nextQa = enforceQaSize({ ...nextQa, review: deriveReview(nextQa, docUpdatedAt, alertRevision) });
       void existingTopicList;
       // R145-r2 D1：归档只是可回源缓存，必须在 metadata 原子提交成功后写穿；此处绝不先落盘 archive。
-      const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: nextQa };
+      const patch: Record<string, unknown> = qaPersistencePatch(agentId, nextQa, freshDocs.outbox, freshDocs.legacyOutboxKey);
       if (choicesChanged) {
         const validatedChoices = choicesDocSchema.parse(nextChoices);
         patch[CHOICES_METADATA_KEY] = validatedChoices;
@@ -1545,12 +1624,11 @@ export function createQaV3Handlers(options: QaV3Options) {
         const queuedOutboxAgents: string[] = [];
         for (const agent of agents) {
           if (disposed) break;
-          const meta = agent.metadata ?? {};
           try {
-            const rawOutbox = meta[QA_OUTBOX_METADATA_KEY];
-            const outbox = rawOutbox !== undefined && rawOutbox !== null ? parseQaOutboxDocStrict(rawOutbox, agent.id) : null;
+            const outbox = await healQaPersisted(agent.id);
             if (outbox?.jobs.some(job => job.status === "queued")) queuedOutboxAgents.push(agent.id);
-          } catch { /* corrupt outbox is left untouched; explicit control reads remain fail-closed */ }
+          } catch { /* corrupt metadata is left untouched; explicit control reads remain fail-closed */ }
+          const meta = agent.metadata ?? {};
           const hasStaged = Object.hasOwn(meta, QA_STAGED_METADATA_KEY) && meta[QA_STAGED_METADATA_KEY] !== null && meta[QA_STAGED_METADATA_KEY] !== undefined;
           let hasJournal = false;
           try { hasJournal = (await archive.loadJournal(agent.id)) !== null; } catch { /* ignore */ }
@@ -1709,7 +1787,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           const base = normalized.doc;
           const nextQa: QaDoc = { ...base, archivedAt: at, revision: base.revision + 1, updatedAt: Math.max(targetUpdatedAt, base.updatedAt) };
           nextQa.review = deriveReview(nextQa, nextQa.updatedAt, base.review.alertRevision);
-          patch[QA_TOPICS_METADATA_KEY] = qaDocSchema.parse(nextQa);
+          Object.assign(patch, qaPersistencePatch(agentId, validateWorkingQaDoc(nextQa), docs.outbox, docs.legacyOutboxKey));
         }
         if (docs.staged && (docs.staged.drafts.length > 0 || docs.staged.marks.length > 0)) {
           const nextStaged: QaStagedDoc = {
@@ -1800,6 +1878,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在或无法核验" };
     let docs: Docs;
     try { docs = readDocs(snap.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+    if (docs.dirty || docs.legacyOutboxKey) await healQaPersisted(agentId);
     const qa = docs.qa;
     if (!qa || !Object.hasOwn(qa.topics, topicId)) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
     const topic = qa.topics[topicId]!;
@@ -1855,6 +1934,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!snap) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
     let docs: Docs;
     try { docs = readDocs(snap.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
+    if (docs.dirty || docs.legacyOutboxKey) await healQaPersisted(agentId);
     const topic = docs.qa?.topics[topicId];
     if (!topic) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
     let archivedTopic: ArchivedTopic | null = null;
@@ -1890,7 +1970,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     const result = await tx.run(agentId, async t => {
       const snap = await refreshAgent(agentId);
       if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
-      const { qa: stored } = readDocs(snap.metadata, agentId);
+      const docs = readDocs(snap.metadata, agentId);
+      const { qa: stored } = docs;
       if (!stored || !Object.hasOwn(stored.topics, topicId)) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
       if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
       const storedTopic = stored.topics[topicId]!;
@@ -1905,8 +1986,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         throw new QaCodeError("PENDING_CHOICE", "该事项仍待选择，请先提交选择或暂不处理", metaOf(target));
       }
       if (!target.unreadAssistant) {
-        if (normalized.changed) {
-          await t.write({ [QA_TOPICS_METADATA_KEY]: work });
+        if (normalized.changed || docs.dirty || docs.legacyOutboxKey) {
+          await t.write(qaPersistencePatch(agentId, work, docs.outbox, docs.legacyOutboxKey));
           return { kind: "ok" as const, doc: work, topicRevision: target.revision };
         }
         return { kind: "ok" as const, doc: work, topicRevision: target.revision };
@@ -1927,8 +2008,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       next = evictProcessed(next, at);
       next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
       assertQaDocSize(next);
-      const validated = qaDocSchema.parse(next);
-      await t.write({ [QA_TOPICS_METADATA_KEY]: validated });
+      const validated = validateWorkingQaDoc(next);
+      await t.write(qaPersistencePatch(agentId, validated, docs.outbox, docs.legacyOutboxKey));
       return { kind: "ok" as const, doc: validated, topicRevision: validated.topics[topicId]!.revision };
     });
     if (result.kind === "stale") return { ok: false, code: "STALE_REVISION", error: "事项已被更新，请刷新后重试", currentMeta: result.currentMeta };
@@ -1982,7 +2063,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         const at = now();
         const fresh = await refreshAgent(agentId);
         if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
-        const { qa } = readDocs(fresh.metadata, agentId);
+        const freshDocs = readDocs(fresh.metadata, agentId);
+        const { qa } = freshDocs;
         if (!qa || !Object.hasOwn(qa.topics, input.topicId)) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
         if (qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
         const storedTopic = qa.topics[input.topicId]!;
@@ -2021,9 +2103,9 @@ export function createQaV3Handlers(options: QaV3Options) {
         next = evictProcessed(next, at);
         next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
         assertQaDocSize(next);
-        const validated = qaDocSchema.parse(next);
+        const validated = validateWorkingQaDoc(next);
         committedTopicRevision = validated.topics[input.topicId]!.revision;
-        return { [QA_TOPICS_METADATA_KEY]: validated };
+        return qaPersistencePatch(agentId, validated, freshDocs.outbox, freshDocs.legacyOutboxKey);
       },
       onStageOne: (pendingView) => {
         if (!stageSignalled) { stageSignalled = true; resolveStage(pendingView); }
@@ -2171,7 +2253,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     next = evictProcessed(next, at);
     next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
     assertQaDocSize(next);
-    const validated = qaDocSchema.parse(next);
+    const validated = validateWorkingQaDoc(next);
     return { doc: validated, changed: true, topicRevision: Math.max(1, ...Object.values(validated.topics).map(t => t.revision)), effects };
   };
 
@@ -2280,11 +2362,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 
   const readPersistedOutbox = async (agentId: string): Promise<QaOutboxDoc | null> => {
-    const snap = await refreshAgent(agentId);
-    if (!snap) return null;
-    const raw = snap.metadata[QA_OUTBOX_METADATA_KEY];
-    if (raw === undefined || raw === null) return null;
-    return parseQaOutboxDocStrict(raw, agentId);
+    return await healQaPersisted(agentId);
   };
 
   /**
@@ -2340,7 +2418,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const fresh = await refreshAgent(agentId);
       if (!fresh) return false;
       const docs = readDocs(fresh.metadata, agentId);
-      if (!docs.outbox) return false;
+      if (!docs.outbox || !docs.qa) return false;
       const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
       if (index < 0) return false;
       const current = docs.outbox.jobs[index]!;
@@ -2371,7 +2449,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         ...docs.outbox, updatedAt: Math.max(at, docs.outbox.updatedAt),
         jobs: docs.outbox.jobs.map((candidate, i) => i === index ? sentJob : candidate),
       });
-      patch[QA_OUTBOX_METADATA_KEY] = nextOutbox;
+      Object.assign(patch, qaPersistencePatch(agentId, docs.qa, nextOutbox, docs.legacyOutboxKey));
       await t.write(patch);
       if (current.kind === "text") rememberRecentTextReplay(agentId, sentJob);
       return true;
@@ -2385,7 +2463,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const fresh = await refreshAgent(agentId);
       if (!fresh) return false;
       const docs = readDocs(fresh.metadata, agentId);
-      if (!docs.outbox) return false;
+      if (!docs.outbox || !docs.qa) return false;
       const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
       if (index < 0) return false;
       const current = docs.outbox.jobs[index]!;
@@ -2395,7 +2473,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         ...docs.outbox, updatedAt: Math.max(now(), docs.outbox.updatedAt),
         jobs: docs.outbox.jobs.map((candidate, i) => i === index ? { ...current, attempts: nextAttempts, nextAttemptAt } : candidate),
       });
-      await t.write({ [QA_OUTBOX_METADATA_KEY]: nextOutbox });
+      await t.write(qaPersistencePatch(agentId, docs.qa, nextOutbox, docs.legacyOutboxKey));
       return true;
     });
   };
@@ -2412,7 +2490,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const fresh = await refreshAgent(agentId);
       if (!fresh) return false;
       const docs = readDocs(fresh.metadata, agentId);
-      if (!docs.outbox) return false;
+      if (!docs.outbox || !docs.qa) return false;
       const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
       if (index < 0) return false;
       const current = docs.outbox.jobs[index]!;
@@ -2420,6 +2498,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
       const at = now();
       const patch: Record<string, unknown> = {};
+      let persistedQa: QaDoc = docs.qa;
       let nextChoices: ChoicesDoc | null = docs.choices;
       if (docs.choices) {
         let choicesChanged = false;
@@ -2529,8 +2608,8 @@ export function createQaV3Handlers(options: QaV3Options) {
           }
           nextQa.review = deriveReview(nextQa, nextQa.updatedAt, normalized.review.alertRevision);
           assertQaDocSize(nextQa);
-          const validated = qaDocSchema.parse(nextQa);
-          patch[QA_TOPICS_METADATA_KEY] = validated;
+          const validated = validateWorkingQaDoc(nextQa);
+          persistedQa = validated;
         }
       }
       const failureReason = sanitizeText(reason === "retry_exhausted" ? "自动重试耗尽，已回翻待重试" : "宿主确定性拒绝，已回翻待重试").slice(0, 500);
@@ -2540,7 +2619,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         ...docs.outbox, updatedAt: Math.max(at, docs.outbox.updatedAt),
         jobs: docs.outbox.jobs.map((candidate, i) => i === index ? failedJob : candidate),
       });
-      patch[QA_OUTBOX_METADATA_KEY] = nextOutbox;
+      Object.assign(patch, qaPersistencePatch(agentId, persistedQa, nextOutbox, docs.legacyOutboxKey));
       await t.write(patch);
       warn("问答后台投递失败，已原子回翻为可重试状态", error);
       return true;
@@ -2561,7 +2640,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const fresh = await refreshAgent(agentId);
       if (!fresh) return;
       const docs = readDocs(fresh.metadata, agentId);
-      if (!docs.outbox) return;
+      if (!docs.outbox || !docs.qa) return;
       const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
       if (index < 0) return;
       const current = docs.outbox.jobs[index]!;
@@ -2592,12 +2671,13 @@ export function createQaV3Handlers(options: QaV3Options) {
         }
       }
       const patch: Record<string, unknown> = {};
+      let reconciledQa: QaDoc = docs.qa;
       if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
       if (docs.qa && docs.qa.archivedAt === null) {
         const applied = applyBatchQaState(
           docs.qa, new Set(current.cardIds), nextChoices, current.consumeUnreadUpToSeq, at,
         );
-        if (applied.changed) patch[QA_TOPICS_METADATA_KEY] = applied.doc;
+        if (applied.changed) reconciledQa = applied.doc;
       }
       const sentAt = at;
       const reconciledJobs: QaOutboxJob[] = [];
@@ -2614,9 +2694,10 @@ export function createQaV3Handlers(options: QaV3Options) {
         reconciledJobs.push(sent);
         return sent;
       });
-      patch[QA_OUTBOX_METADATA_KEY] = qaOutboxDocSchema.parse({
+      const reconciledOutbox = qaOutboxDocSchema.parse({
         ...docs.outbox, updatedAt: Math.max(at, docs.outbox.updatedAt), jobs: nextJobs,
       });
+      Object.assign(patch, qaPersistencePatch(agentId, reconciledQa, reconciledOutbox, docs.legacyOutboxKey));
       await t.write(patch);
       return reconciledJobs;
     });
@@ -2738,8 +2819,7 @@ export function createQaV3Handlers(options: QaV3Options) {
             ...(effectiveFollowTopicId !== undefined ? { followTopicId: effectiveFollowTopicId } : {}), payloadHash: wirePayloadHash, topicEffects: applied.effects,
             ...(input.recovery !== undefined ? { recovery: input.recovery } : {}),
           });
-          const patch: Record<string, unknown> = { [QA_OUTBOX_METADATA_KEY]: appended.doc };
-          if (applied.changed) patch[QA_TOPICS_METADATA_KEY] = applied.doc;
+          const patch = qaPersistencePatch(agentId, applied.changed ? applied.doc : stored, appended.doc, docs.legacyOutboxKey, qaOutboxAdmissionReserve(appended.doc));
           await t.write(patch);
           return {
             kind: "new" as const, job: appended.job, doc: applied.changed ? applied.doc : stored,
@@ -2773,7 +2853,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         const at = now();
         const fresh = await refreshAgent(agentId);
         if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
-        const { qa, outbox } = readDocs(fresh.metadata, agentId);
+        const docs = readDocs(fresh.metadata, agentId);
+        const { qa, outbox } = docs;
         if (!qa) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
         if (qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
         const work = normalizeForNow(qa, at).doc;
@@ -2811,7 +2892,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         });
         capturedDoc = applied.doc;
         capturedRevision = applied.topicRevision;
-        return { [QA_TOPICS_METADATA_KEY]: applied.doc, [QA_OUTBOX_METADATA_KEY]: appended.doc };
+        return qaPersistencePatch(agentId, applied.doc, appended.doc, docs.legacyOutboxKey, qaOutboxAdmissionReserve(appended.doc));
       },
     };
     let outcome: ChoiceQueuedBatchOutcome;
@@ -2947,8 +3028,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         nextQa = evictProcessed(nextQa, at);
         nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
         assertQaDocSize(nextQa);
-        const validated = qaDocSchema.parse(nextQa);
-        const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: validated };
+        const validated = validateWorkingQaDoc(nextQa);
+        const patch: Record<string, unknown> = qaPersistencePatch(agentId, validated, docs.outbox, docs.legacyOutboxKey);
         if (choicesChanged && nextChoices) patch[CHOICES_METADATA_KEY] = choicesDocSchema.parse(nextChoices);
         await t.write(patch);
         compensation = {
@@ -3070,8 +3151,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       let nextQa: QaDoc = { ...work, topics, revision: work.revision + 1, updatedAt: Math.max(updated, work.updatedAt + 1) };
       nextQa.review = deriveReview(nextQa, nextQa.updatedAt, work.review.alertRevision);
       assertQaDocSize(nextQa);
-      const validated = qaDocSchema.parse(nextQa);
-      const patch: Record<string, unknown> = { [QA_TOPICS_METADATA_KEY]: validated };
+      const validated = validateWorkingQaDoc(nextQa);
+      const patch: Record<string, unknown> = qaPersistencePatch(agentId, validated, docs.outbox, docs.legacyOutboxKey);
       if (choicesChanged && nextChoices) patch[CHOICES_METADATA_KEY] = choicesDocSchema.parse(nextChoices);
       await t.write(patch);
       scheduleExpiry(agentId, validated);
@@ -3120,6 +3201,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!snap) return { ok: false, code: "NOT_FOUND" };
     let docs: Docs;
     try { docs = readDocs(snap.metadata, input.agentId); } catch { return { ok: false, code: "NOT_FOUND" }; }
+    if (docs.dirty || docs.legacyOutboxKey) await healQaPersisted(input.agentId);
     if (!docs.qa || !Object.hasOwn(docs.qa.topics, input.topicId)) return { ok: false, code: "NOT_FOUND" };
     const topicForRead = docs.qa.topics[input.topicId]!;
     // R145-r2 D7：与 get_topic 共用同一解析路径——归档存在旧轮次但新轮次写穿缺失时也回源时间线（只读），
@@ -3139,8 +3221,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     const decoded = decodeLocalImageDestination(source.source.dest);
     if (!decoded.ok) return { ok: false, code: "NOT_ALLOWED" };
     const cwd = typeof snap.agent.cwd === "string" && snap.agent.cwd.length > 0 ? snap.agent.cwd : undefined;
-    if (!cwd) return { ok: false, code: "NOT_ALLOWED" };
-    return await readSafeRasterImage({ path: decoded.path, root: cwd });
+    return await readSafeRasterImage({ path: decoded.path, roots: trustedQaImageRoots(cwd, trustedImageHome) });
   };
 
   /* ------------------------------- wiring / dispose ------------------------------- */

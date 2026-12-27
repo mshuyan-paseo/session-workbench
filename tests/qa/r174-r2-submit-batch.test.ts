@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createQaHarness, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, buildChoiceSubmitMessage, deriveChoiceCardView, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r2 module C: server-side atomic submit_batch.
@@ -57,7 +57,7 @@ function metaOf(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
   return {
     meta,
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    qa: parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"])?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
   };
 }

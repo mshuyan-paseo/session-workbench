@@ -296,6 +296,8 @@ export interface QaHarnessOptions {
   queueRetryDelaysMs?: number[];
   queueSendTimeoutMs?: number;
   queuePersistRetryMs?: number;
+  /** R184 amendment: isolated temporary home for trusted artifact image roots. */
+  trustedImageHome?: string;
 }
 
 export async function createQaHarness(options: QaHarnessOptions = {}) {
@@ -322,6 +324,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     ...(options.queueRetryDelaysMs !== undefined ? { queueRetryDelaysMs: options.queueRetryDelaysMs } : {}),
     ...(options.queueSendTimeoutMs !== undefined ? { queueSendTimeoutMs: options.queueSendTimeoutMs } : {}),
     ...(options.queuePersistRetryMs !== undefined ? { queuePersistRetryMs: options.queuePersistRetryMs } : {}),
+    ...(options.trustedImageHome !== undefined ? { trustedImageHome: options.trustedImageHome } : {}),
     log: options.log ?? (() => {}),
     onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
     submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),

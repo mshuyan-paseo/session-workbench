@@ -9,7 +9,7 @@ import {
   type ChoiceCardView, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
-  QA_TOPICS_METADATA_KEY, QA_OUTBOX_METADATA_KEY, parseQaDocStrict, parseQaOutboxDocStrict, qaControlRpc,
+  QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, QA_OUTBOX_METADATA_KEY, parseQaStoredProjection, qaControlRpc,
   type QaDoc, type QaOutboxDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
 } from "../../shared/qa-contract.ts";
 import { isQaPureUnread, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
@@ -107,7 +107,8 @@ function sameDraftState(a: QaFocusCardDraftState, b: QaFocusCardDraftState): boo
  *  - in-session retention: initial snapshot ∪ new arrivals stay on this screen after explicit completion (已提交/已读);
  *  - every card is a local draft form; the bottom 发送 is the only send outlet -> qa.control submit_batch;
  *  - no implicit markRead (scroll/leave/select are inert); explicit 发送 / ✓已读 are the only consumption buttons;
- *  - success never remounts/resets the ScrollView or auto-scrolls; the top locator jumps only when tapped.
+ *  - success never remounts/resets the ScrollView or auto-scrolls; R184 amendment removed the floating
+ *    "待处理 N 项 · 下一项 ↓" locator entirely and restored the original unobstructed top padding.
  */
 export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, runtime }: QaFocusScreenProps) {
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
@@ -155,16 +156,22 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [runtime, annotationScope]);
 
   const rawQa = metadata?.[QA_TOPICS_METADATA_KEY];
-  const qaDoc = useMemo<QaDoc | null>(() => (rawQa === undefined || rawQa === null ? null : parseQaDocStrict(rawQa, resolvedAgentId)), [rawQa, resolvedAgentId]);
+  const rawQaState = metadata?.[QA_STATE_METADATA_KEY];
+  const rawLegacyQaOutbox = metadata?.[QA_OUTBOX_METADATA_KEY];
+  const qaProjection = useMemo(() => (
+    rawQa === undefined || rawQa === null
+      ? null
+      : parseQaStoredProjection(rawQa, rawQaState, resolvedAgentId, rawLegacyQaOutbox)
+  ), [rawQa, rawQaState, rawLegacyQaOutbox, resolvedAgentId]);
+  // Public doc + private state hydrate the plugin's working view; old dirty public docs are tolerated read-only
+  // until the server self-heal write removes their extras.
+  const qaDoc = qaProjection?.qa ?? null;
+  const qaOutbox = qaProjection?.state.outbox ?? null;
   const choicesDoc = useMemo<ChoicesDoc | null>(() => {
     const raw = metadata?.[CHOICES_METADATA_KEY];
     if (raw === undefined || raw === null) return null;
     const parsed = choicesDocSchema.safeParse(raw);
     return parsed.success && parsed.data.agentId === resolvedAgentId ? parsed.data : null;
-  }, [metadata, resolvedAgentId]);
-  const qaOutbox = useMemo<QaOutboxDoc | null>(() => {
-    const raw = metadata?.[QA_OUTBOX_METADATA_KEY];
-    return raw === undefined || raw === null ? null : parseQaOutboxDocStrict(raw, resolvedAgentId);
   }, [metadata, resolvedAgentId]);
 
   const [tickNow, setTickNow] = useState(() => Date.now());
@@ -476,8 +483,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     return state === "awaiting" || state === "send_failed";
   });
   const allVisiblePending = [...visibleEntries.flatMap(entry => pendingCardsFor(entry.topic)), ...legacyPendingCards];
-  const pendingCount = allVisiblePending.length;
-  const hasPending = pendingCount > 0;
+  const hasPending = allVisiblePending.length > 0;
   const filledPending = allVisiblePending.filter(card => cardDrafts[card.cardId]?.filled === true);
   // R174 r4 #3: retained legacy answers stay in the visit snapshot; consumption is optimistic + authoritative.
   // qa-answers mark_read removes the item, so a missing current item also means consumed. The namespaced
@@ -522,32 +528,6 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       }
     } catch { /* structural host without imperative scroll */ }
   }, [allVisiblePending, visibleEntries]);
-
-  const scrollToNextPending = useCallback((animated = true) => {
-    const scroll = scrollRef.current;
-    if (!scroll) return;
-    const candidates = allVisiblePending
-      .map(card => {
-        const layout = cardLayoutsRef.current[card.cardId];
-        if (!layout) return null;
-        const absoluteY = layout.y + (entryOffsetsRef.current[layout.topicId]?.y ?? 0);
-        return Number.isFinite(absoluteY) ? { y: absoluteY, height: layout.height } : null;
-      })
-      .filter((layout): layout is { y: number; height: number } => layout !== null);
-    try {
-      if (candidates.length > 0) {
-        const current = scrollOffsetRef.current;
-        const next = candidates.find(layout => layout.y > current + 8) ?? candidates[0]!;
-        if (typeof scroll.scrollTo === "function") {
-          autoPositionReleasedRef.current = true;
-          autoPositionedRef.current = true;
-          scroll.scrollTo({ x: 0, y: Math.max(0, next.y - 12), animated });
-          return;
-        }
-      }
-      scroll.scrollToEnd?.({ animated });
-    } catch { /* ignore */ }
-  }, [allVisiblePending]);
 
   const cancelPendingInputScroll = useCallback(() => {
     const pending = inputScrollHandleRef.current;
@@ -1090,7 +1070,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             if (keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
           }
         }}
-        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 56 : 60, paddingBottom: 28, gap: compact ? 18 : 24 }}
+        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: 28, gap: compact ? 18 : 24 }}
         scrollEventThrottle={100}
         onScroll={(event: any) => {
           const native = event?.nativeEvent;
@@ -1278,28 +1258,6 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           );
         })}
       </ScrollView>
-
-      {/*
-        R174 r3 audit #3: the pending locator is a floating accessibility capsule (absolute, out of document flow).
-        Showing/unmounting it when the LAST pending card is submitted never changes the ScrollView's bounding box
-        or shifts already-answered cards by even 1px; the constant content paddingTop reserves its visual lane.
-      */}
-      {hasPending ? (
-        <Pressable
-          testID="qa-pending-locator"
-          accessibilityRole="button"
-          accessibilityLabel={`待处理 ${pendingCount} 项，定位到下一项`}
-          onPress={() => scrollToNextPending(true)}
-          style={({ pressed }: any) => ({
-            position: "absolute", top: compact ? 8 : 10, alignSelf: "center", zIndex: 20, elevation: 3,
-            minHeight: 36, paddingHorizontal: 16, paddingVertical: 5, borderRadius: 18, borderWidth: 1, borderColor: c.border,
-            backgroundColor: pressed ? c.surface2 : c.surface1, flexDirection: "row", alignItems: "center", justifyContent: "center",
-            shadowColor: "#000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 2 },
-          })}
-        >
-          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{`待处理 ${pendingCount} 项 · 下一项 ↓`}</Text>
-        </Pressable>
-      ) : null}
 
       <View testID="qa-focus-toolbar" style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}>
         <View style={{ width: "100%", maxWidth, alignSelf: "center", gap: 6 }}>

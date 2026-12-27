@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, rawEntry, payloadOf, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, choiceInputKey, choiceCardInputSchema, deriveChoiceCardView } from "../../shared/choices.ts";
-import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview } from "../../shared/qa-contract.ts";
+import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, parseQaStoredProjection, projectQaReview } from "../../shared/qa-contract.ts";
 
 async function stageOne(h: Awaited<ReturnType<typeof createQaHarness>>, agentId: string, turnId: string, over: Record<string, unknown> = {}) {
   h.startTurn(agentId, turnId);
@@ -27,7 +27,7 @@ test("SW-C3 完稿原子提交: turn.after 读取真实时间线，一次 patch 
     const writes = h.paseo.calls.setMetadata.slice(writesBefore);
     assert.equal(writes.length, 1, "三键必须在同一次 setMetadata 原子提交");
     const patch = writes[0]!.patch;
-    assert.deepEqual(Object.keys(patch).sort(), [CHOICES_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY].sort());
+    assert.deepEqual(Object.keys(patch).sort(), [CHOICES_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, QA_STAGED_METADATA_KEY].sort());
     const meta = h.paseo.metadataOf("a1");
     const choices: any = meta[CHOICES_METADATA_KEY];
     const card = choices.cards[res.cardId];
@@ -42,7 +42,8 @@ test("SW-C3 完稿原子提交: turn.after 读取真实时间线，一次 patch 
     const staged = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
     assert.ok(staged);
     assert.equal(staged!.drafts.length, 0, "已提交草稿删除");
-    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    assert.ok(parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1"), "public doc itself stays strict clean");
+    const qa = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"])?.qa;
     assert.ok(qa);
     assert.equal(qa!.version, 1);
     assert.equal(qa!.agentId, "a1");
@@ -136,7 +137,8 @@ test("SW-S1 延迟落盘: timeline 首读仅 user/空 → 保持 staged 零可�
       assistantEntry("t-delay", 3, "请从下面选择。"),
     ]);
     await sleep(80);
-    const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1");
+    const delayedMeta = h.paseo.metadataOf("a1");
+    const qa = parseQaStoredProjection(delayedMeta[QA_TOPICS_METADATA_KEY], delayedMeta[QA_STATE_METADATA_KEY], "a1", delayedMeta["session-workbench-qa-outbox"])?.qa;
     assert.ok(qa, "退避重试后提交");
     assert.equal(qa!.review.alertRevision, 1);
     assert.equal(qa!.review.pendingCount, 1);

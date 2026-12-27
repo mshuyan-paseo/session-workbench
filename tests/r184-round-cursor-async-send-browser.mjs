@@ -297,7 +297,9 @@ for (const view of viewports) {
       assert.equal(state.oldRounds, 0, 'old round DOM node absent');
       assert.equal(state.newRounds, 1, 'only the new round renders');
       assert.equal(state.card, 1, 'new round pending card remains actionable');
-      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-27']?.consumedUpToRoundSeq, 1);
+      assert.equal(state.meta['session-workbench-qa-state']?.topics?.['qa-27']?.consumedUpToRoundSeq, 1);
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-27']?.consumedUpToRoundSeq, undefined, 'private watermark never pollutes frozen public topic');
+      assert.equal(Object.hasOwn(state.meta['session-workbench-qa'] ?? {}, 'readUpToSeq'), false);
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
       await page.screenshot({ path: join(evidenceDir, `${view.tag}-round-cursor.png`), fullPage: false });
     });
@@ -338,7 +340,7 @@ for (const view of viewports) {
       }));
       assert.equal(state.delivered.length, 1, 'background host send completed exactly once');
       assert.equal(state.meta['session-workbench-choices']?.cards?.['c-1']?.submission?.delivery, 'sent');
-      assert.equal(state.meta['session-workbench-qa-outbox']?.jobs?.[0]?.status, 'sent');
+      assert.equal(state.meta['session-workbench-qa-state']?.outbox?.jobs?.[0]?.status, 'sent');
       assert.ok(state.delivered[0].text.includes('慢发送备注也要随队列入队'), 'note preserved in queued payload');
       assert.equal(await pill(page).count(), 0, 'capsule remains hidden after background settlement');
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
@@ -439,8 +441,8 @@ for (const view of viewports) {
       }));
       assert.equal(failed.meta['session-workbench-choices']?.cards?.['c-31']?.submission?.sendFailed, true);
       assert.equal(failed.meta['session-workbench-choices']?.cards?.['c-31']?.submission?.delivery, 'failed');
-      assert.equal(failed.meta['session-workbench-qa-outbox']?.jobs?.[0]?.status, 'failed');
-      assert.equal(failed.meta['session-workbench-qa-outbox']?.jobs?.[0]?.recovery?.followText, rawSupplement, 'raw composer recovery snapshot persisted');
+      assert.equal(failed.meta['session-workbench-qa-state']?.outbox?.jobs?.[0]?.status, 'failed');
+      assert.equal(failed.meta['session-workbench-qa-state']?.outbox?.jobs?.[0]?.recovery?.followText, rawSupplement, 'raw composer recovery snapshot persisted');
       assert.equal(failed.meta['session-workbench-qa']?.review?.actionableCount, 1, 'server failure relit review capsule');
 
       await pill(page).first().click();
@@ -483,7 +485,7 @@ for (const view of viewports) {
       assert.equal(delivered.meta['session-workbench-choices']?.cards?.['c-31']?.submission?.delivery, 'sent');
       assert.equal(delivered.meta['session-workbench-choices']?.cards?.['c-31']?.submission?.note, '保留备注：按 B 执行，不得回退默认值');
       assert.equal(delivered.meta['session-workbench-qa']?.review?.actionableCount, 0);
-      assert.deepEqual(delivered.meta['session-workbench-qa-outbox']?.jobs?.map(job => job.status), ['failed', 'sent']);
+      assert.deepEqual(delivered.meta['session-workbench-qa-state']?.outbox?.jobs?.map(job => job.status), ['failed', 'sent']);
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
       await page.screenshot({ path: join(evidenceDir, `${view.tag}-failed-card-recovered.png`), fullPage: false });
     });
@@ -505,11 +507,11 @@ for (const view of viewports) {
       const failed = await page.evaluate(() => ({ meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
       const failedTopic = failed.meta['session-workbench-qa']?.topics?.['qa-32'];
       assert.equal(failedTopic?.unreadAssistant, true, 'server unread restored after terminal failure');
-      assert.equal(failedTopic?.consumedUpToRoundSeq ?? 0, 0, 'round watermark compensated back to snapshot');
-      assert.equal(failed.meta['session-workbench-qa']?.readUpToSeq ?? 0, 0, 'cumulative read cursor restored');
+      assert.equal(failed.meta['session-workbench-qa-state']?.topics?.['qa-32']?.consumedUpToRoundSeq ?? 0, 0, 'round watermark compensated back to snapshot');
+      assert.equal(failed.meta['session-workbench-qa-state']?.readUpToSeq ?? 0, 0, 'cumulative read cursor restored');
       assert.equal(failed.meta['session-workbench-qa']?.review?.actionableCount, 1);
-      assert.equal(failed.meta['session-workbench-qa-outbox']?.jobs?.[0]?.status, 'failed');
-      assert.equal(failed.meta['session-workbench-qa-outbox']?.jobs?.[0]?.recovery?.followText, rawText);
+      assert.equal(failed.meta['session-workbench-qa-state']?.outbox?.jobs?.[0]?.status, 'failed');
+      assert.equal(failed.meta['session-workbench-qa-state']?.outbox?.jobs?.[0]?.recovery?.followText, rawText);
 
       await pill(page).first().click();
       await focus(page).waitFor({ state: 'visible' });
@@ -533,9 +535,9 @@ for (const view of viewports) {
       assert.equal(delivered.sent.length, 1);
       assert.equal(delivered.sent[0].text, rawText, 'manual retry sends byte-identical restored body');
       assert.equal(delivered.meta['session-workbench-qa']?.topics?.['qa-32']?.unreadAssistant, false);
-      assert.equal(delivered.meta['session-workbench-qa']?.topics?.['qa-32']?.consumedUpToRoundSeq, 1);
+      assert.equal(delivered.meta['session-workbench-qa-state']?.topics?.['qa-32']?.consumedUpToRoundSeq, 1);
       assert.equal(delivered.meta['session-workbench-qa']?.review?.actionableCount, 0);
-      assert.deepEqual(delivered.meta['session-workbench-qa-outbox']?.jobs?.map(job => job.status), ['failed', 'sent']);
+      assert.deepEqual(delivered.meta['session-workbench-qa-state']?.outbox?.jobs?.map(job => job.status), ['failed', 'sent']);
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
       await page.screenshot({ path: join(evidenceDir, `${view.tag}-failed-pure-recovered.png`), fullPage: false });
     });
@@ -548,7 +550,7 @@ for (const view of viewports) {
       await page.waitForFunction(() => document.querySelector('[data-testid="qa-followup-input"]')?.value === 'first message must still be recoverable', null, { timeout: 4000 });
       const state = await page.evaluate(() => ({
         inputValue: document.querySelector('[data-testid="qa-followup-input"]')?.value ?? null,
-        jobs: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}')['session-workbench-qa-outbox']?.jobs?.map(job => job.status) ?? [],
+        jobs: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}')['session-workbench-qa-state']?.outbox?.jobs?.map(job => job.status) ?? [],
       }));
       assert.equal(state.inputValue, 'first message must still be recoverable', 'older failed job recovery is not hidden by an unrelated later sent job');
       assert.deepEqual(state.jobs, ['failed', 'sent'], 'fixture retains one failed older job and one unrelated delivered later job');
@@ -579,7 +581,7 @@ for (const view of viewports) {
       assert.equal((await page.evaluate(() => window.fixture.qaAnnotationDrafts())).length, 0, 'queued acceptance CAS-cleaned the sent annotation');
       await pill(page).first().waitFor({ state: 'visible', timeout: 5000 });
       const failed = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
-      const failedJob = failed['session-workbench-qa-outbox']?.jobs?.[0];
+      const failedJob = failed['session-workbench-qa-state']?.outbox?.jobs?.[0];
       assert.equal(failedJob?.status, 'failed');
       assert.equal(failedJob?.recovery?.followText, rawBody);
       assert.equal(failedJob?.recovery?.annotations?.[0]?.anchor?.rowId, '', 'real focus annotation with empty rowId accepted and persisted by client schema');
@@ -632,6 +634,42 @@ for (const view of viewports) {
       assert.equal(delivered.meta['session-workbench-qa']?.review?.actionableCount, 0);
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
       await page.screenshot({ path: join(evidenceDir, `${view.tag}-failed-annotation-recovered.png`), fullPage: false });
+    });
+
+    await check(`${view.tag} R184 h·移除顶部待处理定位悬浮条：有未完成卡时也无定位 DOM/文案，顶部预留恢复为原始留白且滚动正文直达视口上沿无遮挡`, async () => {
+      pageErrors.length = 0;
+      const readabilityScenario = allAnsweredScenario();
+      readabilityScenario.rounds['qa-1'] = [roundOf('t-qa1', 'R184-ALL-ANSWERED-ROUND', 14)];
+      await seed(page, view, readabilityScenario);
+      await pill(page).click();
+      await focus(page).waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-choices-c-1"]').waitFor({ state: 'visible' });
+      const info = await page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const content = sc?.firstElementChild;
+        const screenText = document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '';
+        if (sc) {
+          sc.scrollTop = Math.min(180, Math.max(0, sc.scrollHeight - sc.clientHeight));
+          sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+        }
+        const sr = sc.getBoundingClientRect();
+        const probe = document.elementsFromPoint(sr.left + Math.floor(sr.width / 2), sr.top + 12);
+        return {
+          locatorCount: document.querySelectorAll('[data-testid="qa-pending-locator"]').length,
+          screenText,
+          paddingTop: content ? parseFloat(getComputedStyle(content).paddingTop) : null,
+          scrollTop: sc.scrollTop,
+          probe: probe.map(el => ({ testId: el.getAttribute('data-testid'), insideScroll: sc.contains(el) })),
+        };
+      });
+      assert.equal(info.locatorCount, 0, 'no floating pending locator DOM node while unfinished cards exist');
+      assert.equal(/待处理\s*\d+\s*项\s*·\s*下一项\s*↓/.test(info.screenText), false, 'obsolete next-pending floating copy no longer rendered');
+      assert.equal(info.paddingTop, view.compact ? 16 : 24, `top padding restored to original content rhythm (got ${info.paddingTop})`);
+      assert.ok(info.scrollTop > 0, 'probe actually scrolled the long正文');
+      assert.ok(info.probe.some(entry => entry.insideScroll), 'top viewport band is occupied by scrollable正文 content, not a floating overlay');
+      assert.equal(info.probe.some(entry => entry.testId === 'qa-pending-locator'), false);
+      assert.deepEqual(pageErrors, [], 'zero console/page errors');
+      await page.screenshot({ path: join(evidenceDir, `${view.tag}-no-pending-locator.png`), fullPage: false });
     });
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));

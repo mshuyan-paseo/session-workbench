@@ -396,16 +396,6 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       }
     } catch { /* structural host without imperative scroll */ }
   }, [dividerBeforeRounds, newDividerSeq, hasPending, pendingCards, loadState, nextCursor]);
-  const scrollToNextPending = useCallback((animated = true) => {
-    const scroll = scrollRef.current;
-    if (!scroll) return;
-    const first = pendingCards[0];
-    const y = first ? cardLayoutsRef.current[first.cardId]?.y : undefined;
-    try {
-      if (y !== undefined && Number.isFinite(y) && typeof scroll.scrollTo === "function") scroll.scrollTo({ x: 0, y: Math.max(0, y - 12), animated });
-      else scroll.scrollToEnd?.({ animated });
-    } catch { /* ignore */ }
-  }, [pendingCards]);
   // R174 r2 explicit-only consumption: completing one card never auto-scrolls the viewport away.
   const focusedInputRef = useRef<"card" | "followup" | null>(null);
   const pendingCardIdsRef = useRef<string[]>([]);
@@ -817,20 +807,6 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       onLayout={keyboardInset.onLayout}
       style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
     >
-      {pendingCards.length >= 1 ? (
-        <Pressable
-          testID="qa-pending-locator"
-          accessibilityRole="button"
-          accessibilityLabel={`待处理 ${pendingCards.length} 项，定位到下一项`}
-          onPress={() => scrollToNextPending(true)}
-          style={({ pressed }) => ({
-            flexShrink: 0, minHeight: 36, paddingHorizontal: paddingX, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: c.border,
-            backgroundColor: pressed ? c.surface1 : c.surface0, flexDirection: "row", alignItems: "center", justifyContent: "center",
-          })}
-        >
-          <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{`待处理 ${pendingCards.length} 项 · 下一项 ↓`}</Text>
-        </Pressable>
-      ) : null}
       <ScrollView
         ref={scrollRef}
         testID="qa-focus-scroll"

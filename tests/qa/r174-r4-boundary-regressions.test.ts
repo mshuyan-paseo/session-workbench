@@ -5,7 +5,7 @@ import {
   CHOICES_METADATA_KEY, buildChoiceBatchSubmitMessage, choiceBatchSubmitMessageId, choiceSubmitMessageId,
   type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard,
 } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaFollowupMessageId, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaFollowupMessageId, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r4 surgical boundary audit (company-laptop 89dcd2ec re-review of f2ed6d18):
@@ -60,10 +60,11 @@ function seed(h: Awaited<ReturnType<typeof createQaHarness>>, topics: QaTopic[],
 
 function readState(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
+  const projection = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"]);
   return {
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    qa: projection?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
-    outbox: meta["session-workbench-qa-outbox"] ? structuredClone(meta["session-workbench-qa-outbox"] as any) : null,
+    outbox: projection?.state.outbox ? structuredClone(projection.state.outbox) : null,
   };
 }
 

@@ -284,7 +284,7 @@ for (const view of VIEWPORTS) {
       await openFocus(page);
       const cardLoc = page.locator('[data-testid="qa-focus-choices-c-40"]');
       await cardLoc.waitFor({ state: 'attached' });
-      await page.locator('[data-testid="qa-pending-locator"]').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 0, 'R184 amendment removed floating pending locator before send');
       const send = page.locator('[data-testid="qa-followup-send"]');
       assert.equal(await send.isDisabled(), false, 'defaultChecked confirms filled -> send enabled');
       const started = Date.now();

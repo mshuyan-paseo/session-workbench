@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createQaHarness, sleep, userEntry, assistantEntry } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, deriveChoiceCardView, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r3 cross-machine adversarial audit (89dcd2ec) red→green suite for the server transaction state machine,
@@ -55,11 +55,12 @@ function seed(h: Awaited<ReturnType<typeof createQaHarness>>, topics: QaTopic[],
 
 function readState(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
+  const projection = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"]);
   return {
     meta,
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    qa: projection?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
-    outbox: meta["session-workbench-qa-outbox"] ? structuredClone(meta["session-workbench-qa-outbox"] as any) : null,
+    outbox: projection?.state.outbox ? structuredClone(projection.state.outbox) : null,
   };
 }
 
@@ -449,6 +450,8 @@ test("R174-r3 B回1 恢复专注页追问自动入栏：submit_batch 底栏文�
     now += 100;
     const sent = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [], text: "请继续解释这个方案的风险", consumeUnreadUpToSeq: 1 });
     assert.equal(sent.ok, true, JSON.stringify(sent));
+    for (let i = 0; i < 100 && h.paseo.calls.send.length < 1; i += 1) await sleep(5);
+    assert.equal(h.paseo.calls.send.length, 1, "background worker starts the signed focus follow-up");
     const outgoing = h.paseo.calls.send[0]!;
     assert.match(String(outgoing.messageId), /^session-workbench:qa:follow:qa-1:/, "focus follow-up messageId must be signed for automatic admission");
     // Main controller replies in this turn: the user part carries the signed messageId/clientMessageId.
