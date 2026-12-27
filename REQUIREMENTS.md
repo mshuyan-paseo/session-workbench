@@ -3484,7 +3484,7 @@
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA4 场景4：带图提交超时结果待确认 → 仍留在问答页保留查询状态/放弃待确认恢复状态机，不自动回主、绝不伪造卡片已处理`
   - `tests/qa/r185-qa-images-wiring.test.ts` :: `R185-W1 submit_batch images 契约严格校验`
   - `tests/ui-structure/r192-r2-keyboard-fixes.structure.test.tsx` :: `R192 必修 2：iOS 键盘弹起时底部安全区（~34px）只计一次，绝不与键盘高度重复叠加；外层撤回安全区时动态归回完整键盘高`
-- 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（未改生产代码时新增 Node 单元 13 条中 7 条红、ui-structure 新增 7 条中 5 条红、真实 Edge 新增 8 条中 6 条红；既有 R191 状态机/幂等基线保持绿），实现后同一批量测试转绿；真实 Edge 证据目录 `logs/v0812-edge-evidence` 与全套 8 项门禁日志见同目录 `v0812-final-*`。真实 iPhone 真机最终手感/系统键盘动画仍属设备专属项，本会话以宿主同版本编译器产物、真实 `react-native@0.81.5` 导出、hook/结构实测与真实 Edge 回归为证据，不虚构真机已验。
+- 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（未改生产代码时：新建 Node 单元文件在 Windows 短 TEMP 下受 libuv 断言影响只记录到 `tests 8 / fail 7`，之后改用长 TEMP 补全运行至新增 Node 用例 13/13；新建 ui-structure 文件记录 `6 tests / 5 failed / 1 passed`，实现后补齐 V0812-PLANA-5 真实 hook 回归共 7/7；新建真实 Edge 套件 `pass=2 / fail=6`，实现后 8/8。既有 R191 状态机/幂等基线保持绿），实现后同一批量测试转绿；真实 Edge 证据与全套 8 项门禁日志见同目录 `v0812-final-*`。真实 iPhone 真机最终手感/系统键盘动画仍属设备专属项，本会话以宿主同版本编译器产物、真实 `react-native@0.81.5` 导出、hook/结构实测与真实 Edge 回归为证据，不虚构真机已验。
 
 ## 非目标与显式取舍
 
