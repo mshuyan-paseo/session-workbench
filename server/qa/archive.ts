@@ -15,6 +15,8 @@ import type { ExtractedAssistantPart, ExtractedUserPart, UploadedImageLike, Extr
 export interface ArchivedRound {
   turnId: string;
   producedAt: number;
+  /** R184 monotonic ordinal inside this topic generation (1-based); absent on legacy cached rounds. */
+  roundSeq?: number;
   user: ExtractedUserPart[];
   assistant: ExtractedAssistantPart[];
   hasRealUser: boolean;
@@ -121,14 +123,23 @@ export class QaArchive {
 
   private async writeJsonAtomic(file: string, value: unknown): Promise<void> {
     await fs.mkdir(dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.tmp`;
     const text = JSON.stringify(value);
-    try {
-      await fs.writeFile(tmp, text, "utf8");
-      await fs.rename(tmp, file);
-    } catch (error) {
-      try { await fs.rm(tmp, { force: true }); } catch { /* best effort */ }
-      throw error;
+    // Windows can transiently reject rename over an existing file (EPERM/EBUSY/EACCES) while another
+    // reader/indexer still holds a brief handle. Retry the whole fresh-tmp write+rename; never leave partial JSON.
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const tmp = `${file}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.tmp`;
+      try {
+        await fs.writeFile(tmp, text, "utf8");
+        await fs.rename(tmp, file);
+        return;
+      } catch (error) {
+        try { await fs.rm(tmp, { force: true }); } catch { /* best effort */ }
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        const transient = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+        if (!transient || attempt === maxAttempts) throw error;
+        await new Promise<void>(resolve => setTimeout(resolve, attempt * 8));
+      }
     }
   }
 

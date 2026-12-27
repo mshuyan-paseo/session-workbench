@@ -275,7 +275,7 @@ function lastCardScenario() {
   };
 }
 for (const view of VIEWPORTS) {
-  await check(`${view.tag} #3 提交最后一张卡：定位条为浮层不占流，ScrollView 同节点边界盒/scrollTop/卡片 top 全部零位移（≤2px）`, async () => {
+  await check(`${view.tag} #3 R184 提交最后一张卡：本屏已无未完成事项，秒级自动返回主聊天且胶囊立刻隐藏（原位保位由部分提交场景覆盖）`, async () => {
     const errors = [];
     const opened = await openClient(view, errors);
     try {
@@ -285,42 +285,18 @@ for (const view of VIEWPORTS) {
       const cardLoc = page.locator('[data-testid="qa-focus-choices-c-40"]');
       await cardLoc.waitFor({ state: 'attached' });
       await page.locator('[data-testid="qa-pending-locator"]').waitFor({ state: 'visible' });
-      await page.evaluate(() => { document.querySelector('[data-testid="qa-focus-choices-c-40"]')?.scrollIntoView({ block: 'center' }); });
-      await page.waitForTimeout(180);
-      const measure = () => page.evaluate(() => {
-        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
-        const card = document.querySelector('[data-testid="qa-focus-choices-c-40"]');
-        const sr = sc.getBoundingClientRect();
-        const cr = card.getBoundingClientRect();
-        return {
-          sameNode: window.__r3ScrollNode === sc,
-          scrollTop: sc.scrollTop,
-          scrollRect: { top: Math.round(sr.top * 10) / 10, bottom: Math.round(sr.bottom * 10) / 10, height: Math.round(sr.height * 10) / 10 },
-          cardTop: Math.round(cr.top * 10) / 10,
-          locator: document.querySelectorAll('[data-testid="qa-pending-locator"]').length,
-          locatorPos: document.querySelector('[data-testid="qa-pending-locator"]') ? getComputedStyle(document.querySelector('[data-testid="qa-pending-locator"]').parentElement ?? document.querySelector('[data-testid="qa-pending-locator"]')).position : null,
-          text: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
-        };
-      });
-      await page.evaluate(() => { window.__r3ScrollNode = document.querySelector('[data-testid="qa-focus-scroll"]'); });
-      const before = await measure();
-      assert.equal(before.locator, 1);
-      assert.ok(before.scrollTop > 200, `pre-submit scrollTop should be mid/lower for meaningful geometry: ${JSON.stringify(before)}`);
-      assert.ok(before.cardTop > 0 && before.cardTop < view.viewport.height, `last card visible before submit: ${JSON.stringify(before)}`);
       const send = page.locator('[data-testid="qa-followup-send"]');
       assert.equal(await send.isDisabled(), false, 'defaultChecked confirms filled -> send enabled');
+      const started = Date.now();
       await send.click();
+      await main(page).waitFor({ state: 'visible', timeout: 1500 });
+      assert.ok(Date.now() - started < 1500, 'all-answered submit returns to main in sub-second UI time');
+      await focus(page).waitFor({ state: 'detached' });
       await page.waitForFunction(() => (window.fixture.qaV3BatchSends?.length ?? 0) === 1);
-      await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-locator"]'));
-      await page.waitForTimeout(320);
-      const after = await measure();
-      assert.equal(after.locator, 0, 'last pending locator unmounted');
-      assert.ok(after.text.includes('已提交'), 'card switched to 已提交');
-      assert.equal(after.sameNode, true, 'ScrollView DOM node was not remounted');
-      assert.ok(Math.abs(after.scrollTop - before.scrollTop) <= 2, `scrollTop zero shift <=2px: before=${before.scrollTop} after=${after.scrollTop}`);
-      assert.ok(Math.abs(after.scrollRect.top - before.scrollRect.top) <= 2, `ScrollView bounding top zero shift <=2px: before=${before.scrollRect.top} after=${after.scrollRect.top}`);
-      assert.ok(Math.abs(after.scrollRect.height - before.scrollRect.height) <= 2, `ScrollView bounding height zero shift <=2px: before=${before.scrollRect.height} after=${after.scrollRect.height}`);
-      assert.ok(Math.abs(after.cardTop - before.cardTop) <= 2, `answered card viewport top zero shift <=2px: before=${before.cardTop} after=${after.cardTop}`);
+      assert.equal(await pill(page).count(), 0, 'capsule hidden immediately after zero remaining actionable');
+      const meta = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
+      assert.equal(meta['session-workbench-qa']?.review?.actionableCount, 0);
+      assert.equal(meta['session-workbench-choices']?.cards?.['c-40']?.submission?.delivery, 'sent');
       assert.deepEqual(errors, [], 'zero console/page errors');
     } finally { await opened.context.close().catch(() => {}); }
   });

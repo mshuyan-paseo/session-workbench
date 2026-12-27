@@ -62,7 +62,7 @@ test("SW-C3 完稿原子提交: turn.after 读取真实时间线，一次 patch 
     assert.deepEqual(topic.awaiting, { cardIds: ["c-1"], expiresAt: now + 72 * 3600_000 });
     assert.equal(topic.createdAt, now);
     assert.equal(topic.updatedAt, now);
-    assert.deepEqual(topic.cardBindings, [{ cardId: "c-1", callId: "call-1", turnId: "t-1", attachedAt: now }]);
+    assert.deepEqual(topic.cardBindings, [{ cardId: "c-1", callId: "call-1", turnId: "t-1", attachedAt: now, roundSeq: 1 }]);
     assert.deepEqual(qa!.review.items, [{ topicId: "qa-1", unreadAssistant: true, awaitingExpiresAt: now + 72 * 3600_000 }]);
     assert.equal(qa!.review.pendingCount, 1);
     assert.equal(qa!.review.unreadCount, 0, "同主题 pending+unread 只计橙");
@@ -140,7 +140,7 @@ test("SW-S1 延迟落盘: timeline 首读仅 user/空 → 保持 staged 零可�
     assert.ok(qa, "退避重试后提交");
     assert.equal(qa!.review.alertRevision, 1);
     assert.equal(qa!.review.pendingCount, 1);
-    assert.deepEqual(qa!.topics["qa-1"]!.cardBindings, [{ cardId: "c-1", callId: "call-delay", turnId: "t-delay", attachedAt: commitNow }]);
+    assert.deepEqual(qa!.topics["qa-1"]!.cardBindings, [{ cardId: "c-1", callId: "call-delay", turnId: "t-delay", attachedAt: commitNow, roundSeq: 1 }]);
   } finally { await h.dispose(); }
 });
 

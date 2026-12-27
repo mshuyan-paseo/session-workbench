@@ -290,10 +290,16 @@ export interface QaHarnessOptions {
   legacyImmediate?: boolean;
   /** R174 r3: tests inject a short ChoiceService send timeout for deterministic late-success coverage. */
   choiceSendTimeoutMs?: number;
+  /** R184: reuse the same fake host + archive across a cold handler restart. */
+  paseo?: FakeQaPaseo;
+  /** R184: background queued-delivery retry delays (empty = no automatic retry). */
+  queueRetryDelaysMs?: number[];
+  queueSendTimeoutMs?: number;
+  queuePersistRetryMs?: number;
 }
 
 export async function createQaHarness(options: QaHarnessOptions = {}) {
-  const paseo = createFakeQaPaseo();
+  const paseo = options.paseo ?? createFakeQaPaseo();
   const ownArchive = options.archiveRoot === undefined;
   const archiveRoot = options.archiveRoot ?? mkdtempSync(join(tmpdir(), "sw-qa-v3-"));
   const tx = new MetadataTransactionManager(paseo.api.agents as any);
@@ -313,10 +319,13 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     ...(options.continuationWindowMs !== undefined ? { continuationWindowMs: options.continuationWindowMs } : {}),
     ...(options.recoverySweepMs !== undefined ? { recoverySweepMs: options.recoverySweepMs } : {}),
     ...(options.maxRetryWindowMs !== undefined ? { maxRetryWindowMs: options.maxRetryWindowMs } : {}),
+    ...(options.queueRetryDelaysMs !== undefined ? { queueRetryDelaysMs: options.queueRetryDelaysMs } : {}),
+    ...(options.queueSendTimeoutMs !== undefined ? { queueSendTimeoutMs: options.queueSendTimeoutMs } : {}),
+    ...(options.queuePersistRetryMs !== undefined ? { queuePersistRetryMs: options.queuePersistRetryMs } : {}),
     log: options.log ?? (() => {}),
     onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
     submitChoiceCard: (agentId, cardId, actionId, selectedIds, note, hooks) => choices.submitForQa(paseo.api as any, agentId, cardId, actionId, selectedIds, note, hooks),
-    submitBatchCards: (agentId, cards, text, hooks) => choices.submitBatchForQa(paseo.api as any, agentId, cards, text, hooks),
+    submitBatchCards: (agentId, cards, text, hooks) => choices.enqueueBatchForQa(paseo.api as any, agentId, cards, text, hooks),
   });
   choices = createChoiceHandlers({
     tx,

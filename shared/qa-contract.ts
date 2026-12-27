@@ -14,7 +14,10 @@ import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGT
 
 export const QA_TOPICS_METADATA_KEY = "session-workbench-qa";
 export const QA_STAGED_METADATA_KEY = "session-workbench-qa-staged";
+/** R184: durable per-agent FIFO outbox. Written atomically with the first-phase QA + choices state. */
+export const QA_OUTBOX_METADATA_KEY = "session-workbench-qa-outbox";
 export const QA_SCHEMA_VERSION = 1 as const;
+export const QA_OUTBOX_SCHEMA_VERSION = 1 as const;
 export const QA_CONTROL_RPC_NAME = "session-workbench.qa.control";
 export const QA_IMAGE_READ_RPC_NAME = "session-workbench.qa.image.read";
 export const QA_FOCUS_SCREEN_ID = "session-workbench-qa-focus";
@@ -24,6 +27,10 @@ export const QA_CONTINUATION_WINDOW_MS = 15 * 60_000;
 /** R162：主聊真实提问的极简语义标记工具（只传短标题/归并目标，绝不抄写回答正文）。 */
 export const QA_MARK_TOOL = "mark_qa_topic";
 export const QA_MARK_TOOL_TITLE_MAX_CODE_POINTS = 80;
+/** R184 bounded background delivery retry cadence (max 3 automatic retries after the initial attempt). */
+export const QA_QUEUE_RETRY_DELAYS_MS = [1000, 3000, 8000] as const;
+export const QA_OUTBOX_MAX_JOBS = 64;
+export const QA_OUTBOX_MAX_QUEUED_JOBS = 32;
 
 export const QA_LIMITS = {
   maxTopics: 40,
@@ -39,6 +46,7 @@ export const QA_LIMITS = {
   maxStagedMarks: 8,
   maxMetadataBytes: 64 * 1024,
   maxStagingBytes: 64 * 1024,
+  maxOutboxBytes: 1024 * 1024,
   maxTopicSeq: 999_999_999,
 } as const;
 
@@ -92,6 +100,8 @@ export const qaCardBindingSchema = z.object({
   callId: qaCallIdSchema,
   turnId: qaTurnIdSchema,
   attachedAt: safeNonNegInt,
+  /** R184: explicit monotonic round ordinal this card belongs to (absent on legacy bindings). */
+  roundSeq: safePosInt.optional(),
 }).strict();
 
 export const qaAwaitingSchema = z.object({
@@ -115,6 +125,12 @@ export const qaTopicSchema = z.object({
   turnIds: z.array(qaTurnIdSchema).max(QA_LIMITS.maxMetaTurnRefsPerTopic),
   lastAssistantTurnId: qaTurnIdSchema.nullable(),
   cardBindings: z.array(qaCardBindingSchema).max(QA_LIMITS.maxCardBindingsPerTopic),
+  /**
+   * R184 explicit round-level consumption watermark (highest consumed round ordinal).
+   * Missing on legacy docs == 0 (nothing explicitly consumed yet). Monotonic across successful explicit consumption;
+   * a failed queued delivery compensates it back to the persisted pre-consumption snapshot.
+   */
+  consumedUpToRoundSeq: safeNonNegInt.optional(),
 }).strict().superRefine((t, ctx) => {
   if (!t.topicId.endsWith(`-${t.seq}`)) ctx.addIssue({ code: "custom", path: ["seq"], message: "seq 与 topicId 不一致" });
   if (new Set(t.awaiting?.cardIds ?? []).size !== (t.awaiting?.cardIds.length ?? 0)) {
@@ -134,6 +150,15 @@ export const qaTopicSchema = z.object({
   }
   if (new Set(t.cardBindings.map(b => b.callId)).size !== t.cardBindings.length) {
     ctx.addIssue({ code: "custom", path: ["cardBindings"], message: "cardBindings callId 重复" });
+  }
+  if ((t.consumedUpToRoundSeq ?? 0) > t.turnCount) {
+    ctx.addIssue({ code: "custom", path: ["consumedUpToRoundSeq"], message: "已消费轮次水位不能超过主题总轮数" });
+  }
+  for (let i = 0; i < t.cardBindings.length; i += 1) {
+    const roundSeq = t.cardBindings[i]!.roundSeq;
+    if (roundSeq !== undefined && roundSeq > t.turnCount) {
+      ctx.addIssue({ code: "custom", path: ["cardBindings", i, "roundSeq"], message: "卡片绑定轮次不能超过主题总轮数" });
+    }
   }
 });
 export type QaTopic = z.output<typeof qaTopicSchema>;
@@ -294,6 +319,125 @@ export function newQaDoc(agentId: string): QaDoc {
     review: { alertRevision: 0, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
     topics: {},
   };
+}
+
+/* --------------------------- R184 durable outbox contract --------------------------- */
+
+/** Exact pre-consumption snapshot for one affected topic; lets a terminal failure atomically restore it. */
+export const qaOutboxTopicEffectSchema = z.object({
+  topicId: qaTopicIdSchema,
+  previousWatermark: safeNonNegInt,
+  appliedWatermark: safeNonNegInt,
+  previousUnreadAssistant: z.boolean(),
+  previousSettledAt: safeNonNegInt.nullable(),
+  previousAwaitingCardIds: z.array(qaCardIdSchema).max(QA_LIMITS.maxAwaitingCardsPerTopic),
+  submittedCardIds: z.array(qaCardIdSchema).max(20),
+}).strict().superRefine((e, ctx) => {
+  if (e.appliedWatermark < e.previousWatermark) {
+    ctx.addIssue({ code: "custom", path: ["appliedWatermark"], message: "消费水位快照不可倒退" });
+  }
+});
+export type QaOutboxTopicEffect = z.output<typeof qaOutboxTopicEffectSchema>;
+
+/**
+ * R184 UI retry snapshot: raw unformatted composer text + annotation drafts that were CAS-cleaned at first-phase
+ * acceptance. Never used for delivery (queuedPayloadText is the sole wire payload); only lets a terminal failed job
+ * rehydrate the exact editable inputs on any device that opens the panel after the failure.
+ */
+export const qaOutboxRecoveryAnnotationSchema = z.object({
+  question: z.string().min(1).max(32_000),
+  anchor: z.object({
+    messageId: z.string().min(1).max(512),
+    // QA focus annotations (native selection and DOM fallback) legitimately carry an empty rowId.
+    rowId: z.string().max(512),
+    start: safeNonNegInt,
+    end: safeNonNegInt,
+    quote: z.string().max(64_000),
+    prefix: z.string().max(64_000),
+    suffix: z.string().max(64_000),
+  }).strict(),
+}).strict();
+export const qaOutboxRecoverySchema = z.object({
+  followText: z.string().max(32_000).optional(),
+  annotations: z.array(qaOutboxRecoveryAnnotationSchema).max(50).optional(),
+}).strict();
+export type QaOutboxRecovery = z.output<typeof qaOutboxRecoverySchema>;
+
+export const qaOutboxJobSchema = z.object({
+  jobId: z.string().regex(/^qj-[1-9]\d{0,8}$/),
+  order: safePosInt,
+  kind: z.enum(["cards", "text"]),
+  messageId: z.string().min(1).max(300),
+  /** Exact formatted merged payload; automatic retries always resend these same bytes with the same messageId. */
+  queuedPayloadText: z.string().min(1).max(262_144),
+  createdAt: safeNonNegInt,
+  submittedAt: safeNonNegInt,
+  status: z.enum(["queued", "sent", "failed"]),
+  /** Number of automatic retries already consumed (0 on first attempt). */
+  attempts: safeNonNegInt.max(100),
+  nextAttemptAt: safeNonNegInt.optional(),
+  cardIds: z.array(qaCardIdSchema).max(20),
+  consumeUnreadUpToSeq: safeNonNegInt.optional(),
+  /** Exact cumulative-read cursor before/after first-phase consumption; terminal failure restores it when unchanged. */
+  previousReadUpToSeq: safeNonNegInt.optional(),
+  appliedReadUpToSeq: safeNonNegInt.optional(),
+  followTopicId: qaTopicIdSchema.optional(),
+  payloadHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  topicEffects: z.array(qaOutboxTopicEffectSchema).max(QA_LIMITS.maxTopics),
+  recovery: qaOutboxRecoverySchema.optional(),
+  failureReason: z.string().max(500).optional(),
+  sentAt: safeNonNegInt.optional(),
+  failedAt: safeNonNegInt.optional(),
+}).strict().superRefine((job, ctx) => {
+  if (job.kind === "cards" && job.cardIds.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["cardIds"], message: "卡片入队任务必须携带 cardIds" });
+  }
+  if (job.kind === "text" && job.cardIds.length > 0) {
+    ctx.addIssue({ code: "custom", path: ["cardIds"], message: "纯文字入队任务不得携带 cardIds" });
+  }
+  if (job.status === "sent" && job.sentAt === undefined) {
+    ctx.addIssue({ code: "custom", path: ["sentAt"], message: "已送达任务必须带 sentAt" });
+  }
+  if (job.status === "failed" && (job.failedAt === undefined || job.failureReason === undefined)) {
+    ctx.addIssue({ code: "custom", path: ["failedAt"], message: "失败任务必须带 failedAt/failureReason" });
+  }
+});
+export type QaOutboxJob = z.output<typeof qaOutboxJobSchema>;
+
+export const qaOutboxDocSchema = z.object({
+  version: z.literal(QA_OUTBOX_SCHEMA_VERSION),
+  agentId: qaAgentIdSchema,
+  nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
+  updatedAt: safeNonNegInt,
+  jobs: z.array(qaOutboxJobSchema).max(QA_LIMITS.maxTopics + QA_OUTBOX_MAX_JOBS),
+}).strict().superRefine((doc, ctx) => {
+  const ids = new Set<string>();
+  const orders = new Set<number>();
+  for (let i = 0; i < doc.jobs.length; i += 1) {
+    const job = doc.jobs[i]!;
+    if (ids.has(job.jobId)) ctx.addIssue({ code: "custom", path: ["jobs", i, "jobId"], message: "jobId 重复" });
+    ids.add(job.jobId);
+    if (orders.has(job.order)) ctx.addIssue({ code: "custom", path: ["jobs", i, "order"], message: "任务顺序号重复" });
+    orders.add(job.order);
+    if (job.order > doc.nextSeq) ctx.addIssue({ code: "custom", path: ["jobs", i, "order"], message: "任务顺序号超过 nextSeq" });
+  }
+});
+export type QaOutboxDoc = z.output<typeof qaOutboxDocSchema>;
+
+export function newQaOutboxDoc(agentId: string): QaOutboxDoc {
+  return { version: QA_OUTBOX_SCHEMA_VERSION, agentId, nextSeq: 0, updatedAt: 0, jobs: [] };
+}
+
+/** Strict zero-side-effect outbox parse (own plain data, bounded bytes, jitless Zod, ownership checked). */
+export function parseQaOutboxDocStrict(raw: unknown, expectedAgentId?: string): QaOutboxDoc | null {
+  if (raw === undefined || raw === null) return null;
+  const normalized = normalizeQaRawJson(raw, QA_LIMITS.maxOutboxBytes);
+  if (!normalized.ok) return null;
+  let parsed: ReturnType<typeof qaOutboxDocSchema.safeParse>;
+  try { parsed = qaOutboxDocSchema.safeParse(normalized.value, { jitless: true }); } catch { return null; }
+  if (!parsed.success) return null;
+  if (expectedAgentId !== undefined && parsed.data.agentId !== expectedAgentId) return null;
+  return parsed.data;
 }
 
 export const qaStagedDraftSchema = z.object({
@@ -517,9 +661,10 @@ export function projectQaReview(raw: unknown, expectedAgentId: string, now: numb
 }
 
 const REVIEW_TOPIC_KEYS = Object.keys(qaTopicSchema.shape);
-const REVIEW_TOPIC_REQUIRED_KEYS = REVIEW_TOPIC_KEYS.filter(key => key !== "entrySeq");
+const REVIEW_TOPIC_REQUIRED_KEYS = REVIEW_TOPIC_KEYS.filter(key => key !== "entrySeq" && key !== "consumedUpToRoundSeq");
 const REVIEW_AWAITING_KEYS = ["cardIds", "expiresAt"];
-const REVIEW_BINDING_KEYS = ["cardId", "callId", "turnId", "attachedAt"];
+const REVIEW_BINDING_KEYS = ["cardId", "callId", "turnId", "attachedAt", "roundSeq"];
+const REVIEW_BINDING_REQUIRED_KEYS = ["cardId", "callId", "turnId", "attachedAt"];
 const REVIEW_TOPIC_KEY_SET = new Set(REVIEW_TOPIC_KEYS);
 const REVIEW_AWAITING_KEY_SET = new Set(REVIEW_AWAITING_KEYS);
 const REVIEW_BINDING_KEY_SET = new Set(REVIEW_BINDING_KEYS);
@@ -551,7 +696,7 @@ function reviewTopicsEnvelopeIsWellFormed(topics: unknown): boolean {
     }
     if (!Array.isArray(topic.cardBindings)) return false;
     for (const binding of topic.cardBindings) {
-      if (!isPlainRecordShape(binding, REVIEW_BINDING_KEY_SET, REVIEW_BINDING_KEYS)) return false;
+      if (!isPlainRecordShape(binding, REVIEW_BINDING_KEY_SET, REVIEW_BINDING_REQUIRED_KEYS)) return false;
     }
   }
   return true;
@@ -736,6 +881,8 @@ export const qaSubmitBatchInputSchema = z.object({
   cards: z.array(qaSubmitBatchCardSchema).max(20),
   text: z.string().max(32000).optional(),
   consumeUnreadUpToSeq: safeNonNegInt.optional(),
+  /** R184 optional client retry snapshot; never alters the wire payload (text remains the exact queuedPayloadText source). */
+  recovery: qaOutboxRecoverySchema.optional(),
 }).strict().superRefine((value, ctx) => {
   const seen = new Set<string>();
   for (let i = 0; i < value.cards.length; i += 1) {
@@ -804,6 +951,8 @@ export type QaRenderedBlock = z.output<typeof qaRenderedBlockSchema>;
 export const qaRenderedRoundSchema = z.object({
   turnId: z.string().min(1).max(256),
   producedAt: safeNonNegInt.optional(),
+  /** R184: explicit monotonic per-topic round ordinal; frontend drops rounds at/below the consumed watermark. */
+  roundSeq: safePosInt.optional(),
   blocks: z.array(qaRenderedBlockSchema).max(2000),
 }).strict();
 export type QaRenderedRound = z.output<typeof qaRenderedRoundSchema>;
@@ -826,7 +975,7 @@ export const qaRefreshTopicSuccessSchema = z.object({
 export const qaReceiptSuccessSchema = z.object({
   ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up", "submit_batch"]),
   topicRevision: safePosInt, remainingActionable: safeNonNegInt, nextTopicId: qaTopicIdSchema.nullable().optional(),
-  delivery: z.enum(["pending", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
+  delivery: z.enum(["pending", "queued", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
 }).strict();
 
 export const qaControlOutputSchema = z.union([

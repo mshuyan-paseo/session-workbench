@@ -506,7 +506,11 @@ export function renderArchivedRound(
     if (typeof part.text === "string") appendMarkdownText(ctx, "assistant", part.text);
   }
   return {
-    rendered: { turnId: round.turnId, producedAt: round.producedAt, blocks: ctx.blocks },
+    rendered: {
+      turnId: round.turnId, producedAt: round.producedAt,
+      ...(typeof round.roundSeq === "number" ? { roundSeq: round.roundSeq } : {}),
+      blocks: ctx.blocks,
+    },
     sources: ctx.sources,
   };
 }

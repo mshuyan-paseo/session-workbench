@@ -2492,7 +2492,7 @@
   - `tests/ui-structure/r145-qa-v3.structure.test.tsx` :: `R145 专注页主题: 浅/深主题文字均取 theme.colors`
   - `tests/r174-r3-audit-browser.mjs` :: `#1 Lightbox`
   - `tests/r174-r3-audit-browser.mjs` :: `#2 卡片备注真实 DOM scrollHeight`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `B回2 v3+legacy 混合真实 Edge`
   - `tests/qa/r2-hardening.test.ts` :: `R145-r2 D1 原子提交真相先于归档`
@@ -2506,7 +2506,7 @@
   - `tests/qa/r2-hardening.test.ts` :: `R145-r2 D11 渲染图片预算与净化解耦`
   - `tests/r174-r3-audit-browser.mjs` :: `#1 Lightbox`
   - `tests/r174-r3-audit-browser.mjs` :: `#2 卡片备注真实 DOM scrollHeight`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/choices-r80-browser.mjs` :: `R145-r2 D6 存量 choices 单独存在（移除 QA v3 键）`
   - `tests/choices-r81-browser.mjs` :: `R145-r2 D6 移除 QA v3 键后存量 choices 单独存在`
@@ -2621,7 +2621,7 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r145-qa-v3.structure.test.tsx` :: `R145/R158 胶囊: 橙待选 statusWarning「问答 · N」；仅蓝 unread accent；待确认与未读清零仅剩已处理历史立即隐藏；空/归档隐藏`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/choices/r156-r158-contract.test.ts` :: `R157 源码收口: choice-card 彻底移除 R74/R120 背景、选项详情、说明展开与测宽逻辑；description-overflow 模块已删除；说明自然多行保留断词保护`
 
 ### REQ-70：R162 问答面板精准收录——普通传达信息/追加需求/下指令/纯确认回执不再污染问答面板，仅成功确认卡、专注页追问与真实主聊问答的 `mark_qa_topic` 语义标记入栏（派单 242-SW-r162，功能分支 `feat/r162-qa-only-real-questions`，基线 `v0.8.1 = eb10cae2a3ecb045f4c0a070fdd8abc394ddd65a`，版本保持 `0.8.1`，仅推功能分支，不发版/不安装/不重载/不重启 Paseo，受保护文件零 diff）
@@ -2755,17 +2755,17 @@
   - `tests/qa/r2-qa-focus-tombstones.test.ts` :: `R4 F-01c 主防线 docRevision 单调世代号直接丢弃整帧旧快照（含省略当前话题或空快照），零副作用且 leave 重置为 0`
   - `tests/ui-structure/r145-qa-v3.structure.test.tsx` :: `显式已读原位保留并逐条推进游标、绝不自动返回`
   - `tests/r174-r3-audit-browser.mjs` :: `#2 卡片备注真实 DOM scrollHeight`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `B回2 v3+legacy 混合真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `#1 Lightbox`
   - `tests/r174-r3-audit-browser.mjs` :: `#2 卡片备注真实 DOM scrollHeight`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `B回2 v3+legacy 混合真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `#1 Lightbox`
   - `tests/r174-r3-audit-browser.mjs` :: `#2 卡片备注真实 DOM scrollHeight`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
 
 ### REQ-74：R163 问答专注页软键盘整体上移与输入框可见保障——外层容器按真实键盘遮挡整体避让（iOS/Android React Native Keyboard 与移动端 Web visualViewport 跨端，已收缩不重复叠加、隐藏归零）；ScrollView 键盘 tap/dismiss 与卡片备注/纯文字回答/底栏追问输入框获焦及键盘 0→>0 自动延迟一帧滚动到完整可见（派单 242-SW-r161 同批追加，分支 `feat/r161-qa-auto-advance-next-topic` 第二笔普通提交，基线 `a51a9b08fd373dca7e16e5f595f34b2d165d6a2c`，版本保持 `0.8.1`，随 `SW v0.8.2` 一起交付）
@@ -2872,7 +2872,7 @@
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R170-r2 SWV085-R170-02 活跃 QA 下主入口(owner=undefined)调用 openEditor：由当前活跃宿主渲染唯一 1 份 Modal，不再互相压制为 0`
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R170-r2 SWV085-R170-02 预打开主入口草稿后再挂载 QA：全程唯一 1 份 Modal；卸载 QA 无缝切回默认宿主且主入口草稿仍可见`
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内无独立提交/暂不处理；未填卡时文字仅走 submit_batch(text) 且卡草稿/pending 完整保留，填选后随即随唯一发送提交`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
 
 ### REQ-78：R169 + R170 r3 跨机独立终审（`733d8ee9`）两项真实阻断 + 三项建议 + 两项数值边界一轮根治——批注发送后逐条服务端条件移除杜绝 TOCTOU、原生键盘所有返回路径统一屏幕钳制与防溢出、Web 非有限 offsetTop 整帧 fail-closed、缺失话题不抢占宿主、保卡追问同步回执 revision（派单 242-SW-v085-r3，隔离仓 `artifacts/work-242-sw-v085/repo`，在 r2 `a2ff43ee9e3952c6131ee65d5db6f4d94d8b5645` 之上追加单笔普通提交，版本保持 `0.8.4`）
 
@@ -2949,7 +2949,7 @@
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C2 多卡+批注+底栏文字：一次 submit_batch 只投递 1 条合并消息，全部已填卡 submitted、未填卡仍 pending、游标取大`
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C3 单卡且无 text：100% 保持原 <session-workbench-choices submitted> 单卡格式与确定性 messageId`
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C4 任一张校验失败整批拒绝零落盘：未知 action/越权选项/noteRequired/过期卡均不消费任何卡或游标`
-  - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C5 底层投递失败：卡片保留填写内容为 send_failed 可重试，QA pending 与 readUpToSeq 不误推进；重试同 messageId 只成功投递一次`
+  - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C5 后台投递确定性失败原子回翻 send_failed`
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C6 纯文字+批注 submit_batch（cards=0）只发一条原文并仅推进纯问答未读游标；游标越过未提交待确认卡绝不清理 pending`
   - `tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx` :: `R174-r2 A/B 打开快照只渲染未完成流：已完成旧历史不渲染、无分割线、无独立提交/暂不处理；单选可取消，次动作仅切换本地草稿不发 RPC`
   - `tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx` :: `R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 submit_batch，逐条 CAS 清理批注、清空底栏与已提交草稿、未填卡续留，已提交/已读原位保留不回顶`
@@ -2981,10 +2981,10 @@
 - 自动化验证：
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A5 批量幂等键绑定完整真实载荷：卡片顺序/选中项/备注/正文任一变化都是新 messageId，绝不 key_conflict 或静默回放旧内容`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A4 send_failed 编辑后重试：按最新选项/次动作/备注生成新 messageId 与新提交记录并真实发新内容，绝不回放旧失败载荷`
-  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A6 批量发送超时后迟到成功：onLateSuccess 在卡片仍对应本次 messageId 时原子收敛 sent + QA 消费，不滞留假失败`
-  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A7 sendPrompt 成功但写盘失败：内存 pendingPersist 清 inFlight，同载荷重试不再重发而直接落盘收口返回 sent`
+  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A6 后台投递超时后迟到成功`
+  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A7 sendPrompt 成功但 sent 落盘失败`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A7b 进程重启后遗留 delivery:pending 且内存无 inFlight：允许确定性恢复重试，绝不永久卡死正在发送中`
-  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A8 纯文字/批注 submit_batch 并发双击单飞：同载荷共享同一次 sendPrompt，不同载荷明确 BUSY 不双发`
+  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A8 纯文字/批注 submit_batch 并发双击单飞不双发`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 B9 逐条已读 TCP 累积 ACK：标记较后条目绝不跳过更早未读，readUpToSeq 只推进连续已读前缀且 review/胶囊无幽灵`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 B9b submit_batch 提交较后卡片/游标越过：仅按各自已读与连续前缀推进，绝不把更早未读纯问答藏成幽灵`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 B回1 恢复专注页追问自动入栏：submit_batch 底栏文字/批注携带 follow 前缀，主控回复自动入栏并点亮未读；旧 follow_up 同样恢复`
@@ -2992,7 +2992,7 @@
   - `tests/ui-structure/r174-r3-audit.structure.test.tsx` :: `R174-r3 B回2 v3 与 legacy 混合：未接管的 legacy 活跃待确认卡纳入同一精选流并可由唯一底栏发送提交，胶囊计数 2 与流内可见待办 1:1`
   - `tests/r174-r3-audit-browser.mjs` :: `#1 Lightbox`
   - `tests/r174-r3-audit-browser.mjs` :: `#2 卡片备注真实 DOM scrollHeight`
-  - `tests/r174-r3-audit-browser.mjs` :: `#3 提交最后一张卡`
+  - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `B回2 v3+legacy 混合真实 Edge`
   - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 entry snapshot + explicit-only consumption + single-send merged batch + CAS drafts + strict in-place scroll retention + reopen hides completed`
@@ -3011,14 +3011,51 @@
   4. **#4 legacy_choice `send_failed` 编辑换新 ID/新载荷（`server/choices/service.ts::submit` 与 `submitBatch` 统一）**：提取共享 `normalizeSubmissionInput`；失败卡按最新 `(actionId, selectedIds, note)` 重新校验并规范化。与失败快照不同 → 以完整新载荷生成全新 payload-bound `messageId`（`choiceBatchSubmitMessageId(..., {forcePayloadKey:true})`）与新 `submittedAt`，覆盖保存新 submission 并向宿主发送新动作/选项/备注（`submitsSelections:false` 归一首选为空）；与失败快照相同 → 复用旧 `messageId` 与旧 `submittedAt`，正文逐字节旧版一致。批量 `submitBatch` 继续同规则，编辑后失败重试覆盖旧失败记录，单卡与批量行为一致。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：不写回旧 runtime、不改新 pending 卡、不调用旧 QA 消费 hooks`
+  - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：旧任务失败回翻后新编辑排队，旧迟到收敛严格 no-op`
   - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #2a 单卡同内容失败重试：复用旧 messageId 且复用原 submittedAt，宿主正文逐字节一致`
   - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #2b 多卡批量同内容失败重试：messageIdSame === true 且 textByteIdentical === true，持久化 submittedAt 全批保持原值`
   - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #2c 孤儿 delivery:pending 同内容恢复：新进程无内存 runtime，仍复用原 messageId + 原 submittedAt，重发正文逐字节等于原尝试`
   - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #4 legacy choices.submit send_failed 编辑：改 action/selectedIds/note 生成全新 messageId+新 submittedAt 并发新载荷；完全相同载荷重试仍旧 id+旧时间字节一致`
   - `tests/r174-r4-audit-browser.mjs` :: `R174-r4 #3a v3+legacy_answer`
-  - `tests/r174-r4-audit-browser.mjs` :: `R174-r4 #3b v3+legacy_answer`
+  - `tests/r174-r4-audit-browser.mjs` :: `R174-r4 #3b R184 v3+legacy_answer`
 - 说明：红基线在未改生产 `f2ed6d18` 上落盘 `logs/r4-red-node-audit.log`（5 条中 **4 failed / 1 passed**：单卡同内容正向控制旧实现已满足，批量同内容、孤儿恢复、旧迟到隔离、legacy 编辑四项真实失败）与 `logs/r4-red-browser-audit.log`（**0 passed / 4 failed**：两视口均报 legacy_answer 问题/正文不可见，胶囊先为 `问答 · 2`）。实现后 Node **5/5**、真实 Edge **4/4**；全量 unit **2186/2186**。最终官方八项门禁计数、提交 SHA 与日志索引见仓外 `artifacts/work-242-sw-v086-r2/report-242-SW-v086-r4.md`。
+
+### REQ-83：R184 问答面板按轮次隐藏已答旧内容 + 两阶段秒级入队发送、单 `agentId` 后台可靠 FIFO 投递与全部答完秒返主聊天（派单 242-SW-r184，隔离仓 `artifacts/work-242-sw-r184/repo`，分支 `feat/r184-round-cursor-and-async-send`，基线 `origin/main = v0.8.6 = 75cca9a9ed2814f6eec3cfee474b92b6be7726a5`，版本保持 `0.8.6`，仅推功能分支，不发版/不安装/不重载/不重启 Paseo，受保护文件与共享母版零 diff）
+
+- 状态：`active`
+- 来源：派单 242-SW-r184（个人隔离空间，DSH `deepseek-v4.1-flash-1214` `max` 档）——两项真机痛点架构根治：同话题续轮把已通过发送/已读消费的旧轮次再次端回问答面板；点击底栏发送同步等待宿主 `sendPrompt` 数秒卡「发送中」且手动返回主聊天后「问答」胶囊仍残留。
+- 原始需求：在未改生产 `75cca9a9` 上先写真实自动化红基线，再以轮次级消费水位与两阶段秒级受理 + 单 `agentId` 持久化后台 FIFO 投递一次根治：旧轮次只在再次打开时彻底消失、当次停留原位不抽空；全部答完立刻自动返回主聊天且胶囊零残留，部分提交留在原位保位不回顶；后台瞬时失败同 ID 同字节幂等重试、确定性拒绝/耗尽原子回翻 `send_failed` 完整保留用户输入并重亮胶囊、`cards:[]` 同队列且并发不双发、重启自动恢复残留 `queued`；更新 `OVERVIEW.md`/`REQUIREMENTS.md`，官方八项门禁全绿，单笔普通提交推送分支等待跨机独立 0/0 终审。
+- 验收场景与真实宿主契约：
+  1. **轮次级消费水位（`shared/qa-contract.ts`、`server/qa/v3.ts::getTopic/markRead/applyBatchQaState`、`server/qa/render.ts`、`server/qa/archive.ts`）**：`QaTopic.consumedUpToRoundSeq` 可选单调水位，老数据缺省 0；归档与渲染轮携带显式 `roundSeq`，老归档/热尾缺省时按顺序与 `turnIds` 热尾兼容推断，`refresh_topic` 写回保留序号。底栏发送/✓已读在权威 `setMetadata` 事务推进水位；同轮尚有未提交 `awaiting` 时按绑定 `roundSeq` 封顶，旧数据无绑定序号时 fail-closed 不前推。`get_topic` 过滤 `roundSeq <= consumedUpToRoundSeq`，只返回边界之后新轮次（待确认卡所在轮次保留）；`mark_read` 仍硬拒 pending 主题。
+  2. **两阶段本地原子受理（`server/choices/service.ts::enqueueBatch`、`server/choices/index.ts::enqueueBatchForQa`、`server/qa/v3.ts::submitBatch`、`shared/choices.ts`）**：整批校验卡片存在/归属/动作/选项/备注/文本必填/过期/已撤回/已提交，任一非法同步拒绝零写入；首阶段在一个 metadata 事务写 choices（每卡 `delivery:"queued"`、`sendFailed:false`、精确 `messageId`/`submittedAt`、`queuedPayloadText`、`queuedWatermarkSnapshot`）+ `session-workbench-qa`（消费/游标/review）+ `session-workbench-qa-outbox`（严格 schema 持久任务；可选 `recovery` 仅存原始底栏正文与批注问题/锚点用于失败回灌，不参与线缆载荷选择；锚点 `rowId` 接受空串，匹配 QA 专注页原生与 DOM 选区真实 `Anchor` 域）。`submit_batch` 不等待宿主 `send()` 即返回 `{ok:true, action:"submit_batch", delivery:"queued", messageId, remainingActionable, topicRevision}`。`cards:[]` 纯文字/批注走同一事务/队列：未送达的相同内容/同 `recovery` 意图重放合并原任务；已 `sent` 任务仅在短壁钟窗口且所有被消费主题仍精确处于该任务消费后的状态（`turnCount===appliedWatermark`、水位相等、无未读、无 awaiting）时合并快速双击，新助手轮后再发相同文字（如「继续」）必新建任务，绝不永久吞掉合法后续。失败编辑换新 payload-bound ID/时间；卡片同内容手动重试复用旧 ID/旧 `submittedAt`；纯文字/批注终态失败后手动重试亦按原始线缆 `payloadHash` 或 `recoveryIntentKey` 匹配失败任务，复用其 `messageId`/`submittedAt` **及原始持久化 `queuedPayloadText` 字节**（批注格式内嵌随机 `batch:`，重载重新格式化会生成新字节，违反宿主同键同指纹；故同键手动重试只重发原字节，新任务的 `payloadHash` 也按实际原字节记；用户编辑问题/正文改变 recovery 意图或哈希才分配新 ID 发新载荷），旧传输迟到成功只能收敛同号同字节任务，绝不出现第二个不同 ID 或同键异指纹的双发；`delivery:"queued"` 在 UI 视为已提交，legacy `delivery:"pending"` 兼容。
+  3. **单 `agentId` 后台可靠 FIFO（`server/qa/outbox.ts`、`server/qa/v3.ts::markQueuedJobSent/recordQueuedRetry/markQueuedJobFailed/reconcileLateQueuedSuccess/recoverAll`）**：仅最早 `queued` 任务进宿主 `agents.ref(agentId).send(queuedPayloadText,{messageId,activeTurnBehavior:"queue"})`，送达同事务 queued→sent；瞬时/超时/网络连接类/`agent_request_outcome_unknown` 错误先 `probeChoiceTimelineDelivery` 核实，delivered/queued 直接收敛不重发，absent/unknown 按 `[1000,3000,8000]` 有界退避最多 3 次自动重试，始终同 `messageId` 同 `queuedPayloadText`；重试计数（`attempts`/`nextAttemptAt`）必须先持久落盘成功才允许下一次发送，计数写失败只按 `persistRetryMs` 重试写盘不重发，绝不超出初发+3 次上界。迟到成功经 `onLateSuccess` 收敛当前任务或失败回翻后的同号任务，**并原子收敛所有同 `messageId` 且 `queuedPayloadText` 字节相同的尝试记录——无论其仍 `queued` 还是已因回执未定而耗尽成 `failed`**（清除失败终态元数据、写同 `sentAt` 并在成功后刷新最近纯文字重放窗口），不覆写已编辑新 payload/新 messageId 的 attempt；确认送达后的落盘失败仅重试持久化不重发（内存 confirmed）；确定性拒绝立即失败，自动重试耗尽终态失败。失败回翻在同一事务把同 `messageId` 卡翻 `send_failed/sendFailed:true`，按任务 `topicEffects` 恢复 `awaiting`（按 `cardBindings` 规范顺序，独立兄弟任意失败顺序不颠倒）/`unreadAssistant`/`settledAt`/水位/`readUpToSeq` 快照（不覆盖更新后的进展），重算 `review` 让胶囊重新亮起。恢复的 `awaiting` 卡若其轮次已被独立兄弟提交先行推进水位，失败回翻仍将水位封顶到 `min(当前水位, 所有恢复 awaiting 卡的 roundSeq-1)`，无序号旧绑定 fail-closed 退回本任务 `previousWatermark`，保证失败卡轮次上下文可读；`archive.ts::writeJsonAtomic` 对 Windows 瞬时 EPERM/EBUSY/EACCES rename 占用重写新临时文件重试。用户选项/备注/补充正文完整保留可手动重试。`recoverAll`/`recoverAgent` 扫描持久 outbox 残留 `queued` 自动唤醒补发。
+  4. **客户端秒级闭环、失败输入回灌与双视口实测（`client/qa/qa-curated-focus.tsx`、`client/qa/qa-focus-shared.tsx::filterQaRoundsAfterConsumption`）**：打开快照二次按水位过滤轮次，当次停留已加载轮次只合并新到达不抽空；乐观已提交仅在无真实失败时遮蔽，后台回翻 `send_failed` 不被乐观状态掩盖。发送拿到 queued 即清底栏草稿/逐条 CAS 清理批注；本屏无剩余未完成待确认卡、无纯问答未读、无 legacy 未读回答且无失败时 `finally` 立刻 `leave()` 返回主聊天；部分提交保留焦点页、同 ScrollView 节点、`scrollTop` 差 ≤2px、已提交卡原位翻「已提交」。终态后台失败时：`choices.cards[].submission`（`delivery:"failed"`/`sendFailed:true`）把动作/非默认选项/备注/文本回灌为同签名可编辑卡片草稿（已有用户重编辑草稿不覆盖）；`qa-outbox.jobs[].recovery` 把原始底栏正文精确回灌到空底栏，批注经真实 `AnnotationSession.add` 恢复为待发草稿。仅真正取代旧失败意图的新尝试才令旧恢复快照失效：同 `messageId` 重试/编辑、卡片 ID 重叠、批注锚点重叠、或失败后同一 `followTopicId` 的新文本；任意更晚的无关 FIFO 已排队/已送达任务绝不遮蔽旧失败恢复。回灌批注以 `WeakMap<AnnotationSession, Map<noteId, originId>>` 记录来源，用户经真实 `session.update` 编辑问题后卸载/重开仍识别同一草稿绝不重复原问题；若失败任务曾消费的纯问答主题服务端 `unreadAssistant` 已回翻为 true，则同步清除该主题的客户端乐观已读，使 ✓已读/未读列表与胶囊一致。legacy 活跃卡与 legacy 未读 `qa-answers mark_read` 继续同步写回兼容；✓已读仍原位标已读不自动返回。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-a 同话题续轮`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-b 慢 sendPrompt 3000ms`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-c 后台瞬时失败`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-d 后台重试耗尽`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-e 纯文字/批注 cards:[]`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-f 冷启动/重启恢复`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-g 部分提交绝不越过未提交卡所在轮次`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-h 纯文字 cards:[] 后台重试耗尽`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-i 独立兄弟提交先推进水位后`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-j 纯文字同文后续`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-k 纯文字超时后手动重试复用同一幂等键`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-l 批注恢复快照接受真实空 rowId`
+  - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-m 宿主回执 pending→outcome_unknown`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 a·同话题续轮二次打开仅见边界之后的新轮次、旧轮次彻底消失`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 b·慢 sendPrompt 3000ms：全部答完点击发送秒级自动回主聊天且胶囊立刻隐藏`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 c·慢 sendPrompt 部分提交：留在原位、同 ScrollView 不回顶、未答卡与胶囊保留，后台静默 sent`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 d·后台确定性拒绝：自动回主后胶囊重亮`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 e·纯文字后台失败：胶囊重亮`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 f·多任务隔离：失败任务之后另有独立已送达任务`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 g·批注后台失败：空 rowId 恢复为真实待发批注`
+  - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A6 后台投递超时后迟到成功`
+  - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：旧任务失败回翻后新编辑排队，旧迟到收敛严格 no-op`
+  - `tests/ui-structure/r145-qa-v3.structure.test.tsx` :: `R145/R174-r2 专注页待选`
+- 说明：先红基线在未改 `75cca9a9` 上落盘 `artifacts/work-242-sw-r184/logs/r184-red-node.log`（新 Node 套件 **0 pass / 6 fail**：R184-a 真实返回旧两轮正文、R184-b 阻塞约 3013ms 且返 sent、c/d 同步 SEND_FAILED、e 等 357ms、f 残留 queued 无人补发）与 `r184-red-edge.log`（真实 msedge 桌面 1280×900 + 移动 390×844 **0/6**）。实现后新增 Node **13/13**、真实 msedge **14/14**（双视口 a–g）。三轮独立只读对抗自审共发现 8 个阻断并全部修复为可执行回归：第一轮 4 项（兄弟失败水位越过恢复 awaiting 轮、相同纯文字新轮被旧 sent 永久吞、后台失败客户端输入未回灌/乐观已读遮蔽、纯文字手动重试新 ID 致旧迟到成功双发）→ Node i/j/k + Edge d/e；第二轮 3 项（批注恢复 schema 误拒真实空 `rowId`、批注手动重试同键却发重新格式化异字节、无关后续 FIFO 任务遮蔽旧失败回灌；另修编辑回灌批注重开重复）→ Node l + Edge f/g（真实 AnnotationSession.add/update、卸载重开）；第三轮 1 项（宿主回执 pending→outcome_unknown 期间手动同键重试也耗尽后旧回执成功，只收敛原任务而遗漏最新同键同字节 failed 重试记录，导致 UI 仍要求重发已送达消息）→ `reconcileLateQueuedSuccess` 改为原子收敛全部同 `messageId` 同 `queuedPayloadText` 尝试并刷新最近重放窗口，客户端补充「更早同键同字节 sent 证明较新本地失败重试已送达」防御，Node m 真实走 initial timeout + uncertain retries + manual retry exhaustion + late release。旧 R174 同步断言与浏览器「最后一张仍停留」断言按 R184 新契约迁移，保留迟到隔离/同号同字节/256 历史/legacy 兼容覆盖。测试用 `tests/choices-host.jsx` 忠实模拟 queued 首阶段 + 延迟后台 sent/失败回翻；全量单元 2201/2201、Vitest 506/506、结构 199/199、全部真实 Edge 套件均绿；官方八项门禁实测计数、最终提交 SHA 与 `ls-remote` 回读见仓外 `artifacts/work-242-sw-r184/report-242-SW-r184.md`（不入 Git）。
 
 ## 非目标与显式取舍
 
@@ -3042,6 +3079,8 @@
 - `2026-12-26`（派单 242-SW-r134 r4 / `242-SW-r134-rev` 最终封箱返工，功能分支 `feat/r134-242-audit-fixes`，在 `54c6a592f69fa9ff50c984f1615d6a1ee0cb0b42` 之上严格追加单笔新提交不改写历史；版本保持 `0.7.4`，仅推功能分支，受保护文件/脱敏母版/560 向量/scripts 零 diff，不发版/不安装/不重载/不重启 Paseo）：新增 **REQ-64** 关闭唯一阻断 R3-D5 与 Z1/Z2。`server/ask-without-card-guard.ts`：导出 `isCompleteAskGuardSnapshot` 严格合同（纯对象 + 非空同 agentId `id` + 非空 string `status` + 显式自有 `metadata`/`labels` 且均为非数组普通对象），`isCompleteFacts` 改为调用它（metadata/labels null 不再算完整）。`server/goal/engine.ts`：`isValidFastCompletedSnapshot` 复用同一谓词并附加 `status∈{idle,closed}`，快路径对 labels 缺省/[]/"x"/null 与 metadata 缺失/null/[]/"x" 全部 fail-closed 回落完整主路径；`processOrdinaryChatAfter` 增加集合级检查，当前 completed 回合 entries 必须至少含 1 条非空文本 `assistant_message` 才允许快路径，否则回落重读。测试新增 `R134-r4-Z2` 8 类矩阵、`R134-r4-Z1` 仅 user_message 残缺集合真实 R125 提醒回归、`R134-r4-Z2-FACTS-01/02` 直接事实合同回归；红基线 `logs/r4-red-baseline.log` 在未改 `54c6a592` 上 23 tests 19 pass/4 fail（4 条新回归全红：矩阵 labels 四例吞并发目标、Z1 timelineCalls=1 漏提醒、FACTS 两例 null 误判完整零 refresh）；实现后 23/23 全绿（`logs/r4-green-node.log`）。最终全套 `CA_BROWSER_CHANNEL=msedge npm test` 与全部静态门禁结果见 `artifacts/work-242-sw-r134/report-242-SW-r134-r4.md`（不入 Git）。
 
 ## 需求变更记录
+
+- `2026-12-27`（派单 242-SW-r184 / R184，个人隔离空间，仓外隔离克隆 `artifacts/work-242-sw-r184/repo`，分支 `feat/r184-round-cursor-and-async-send`，基线 `origin/main = v0.8.6 = 75cca9a9ed2814f6eec3cfee474b92b6be7726a5`，版本保持 `0.8.6`，仅推功能分支，不发版/不安装/不重载/不重启 Paseo，受保护文件/脱敏母版/向量/受保护 `shared/qa-answers.ts` 零 diff，零新增依赖，仅在 `package.json` scripts 登记真实 Edge 套件）：新增 **REQ-83**。`QaTopic.consumedUpToRoundSeq` 轮次级消费水位 + 归档/渲染 `roundSeq`，`get_topic` 与前端 `filterQaRoundsAfterConsumption` 双层过滤已答旧轮，`submit_batch`/`mark_read` 事务推进且不越过未提交卡所在轮次；当次停留已加载轮次不抽空。新增 `session-workbench-qa-outbox` 持久 outbox 与 `server/qa/outbox.ts` 单 `agentId` FIFO 后台投递：`ChoiceService.enqueueBatch` 单事务校验并落 cards `delivery:"queued"`（`queuedPayloadText`/`queuedWatermarkSnapshot`）+ QA + outbox（可选 `recovery` 原始输入仅用于失败回灌，批注锚点接受真实空 `rowId`），`submit_batch` 秒返不等待 `send`，`cards:[]` 同队列并幂等去重。后台送达推进 `sent`，瞬时/网络/`outcome_unknown` 失败 probe 后同 ID 同字节 1s/3s/8s 最多重试 3 次（重试计数先落盘），迟到成功收敛全部同 `messageId` 同 `queuedPayloadText` 的原/重试任务（含已因回执未定而本地耗尽的 failed 记录）并刷新最近重放窗口，确定拒绝/耗尽原子回翻 `send_failed` + 恢复 awaiting/unread/水位/readUpToSeq + 重亮 review，输入完整保留；启动恢复扫描 queued 自动补发。客户端拿到 queued 清草稿/批注，全答完立即 `leave()` 且胶囊已隐藏，部分提交同节点原位保位（scrollTop ≤2px）；后台终态失败重开时回灌卡片非默认选项/备注/底栏原文/批注并清对应乐观已读；更早同键同字节 sent 视为较新本地失败重试已送达，不再回灌。三轮独立只读对抗自审共 8 阻断全部修复并加回归：第一轮①兄弟独立提交先推进水位后，失败卡恢复 awaiting 时仍按 pending 轮次封顶补偿；②相同纯文字新助手轮后再发为全新任务不被旧 sent 吞；③失败输入跨返回重开真实 Edge 回灌可重试；④纯文字手动重试复用失败幂等键，旧迟到成功绝不异键双发；第二轮⑤批注恢复锚点 schema 接受真实空 `rowId`，不再误拒专注页批注发送；⑥批注重启重载后随机 `batch:` 重新格式化，手动重试仍同 `messageId` 重发原持久化线缆字节并按其指纹落盘，绝不触发宿主 `agent_request_key_conflict`；⑦客户端恢复快照仅被真正同意图的重试/编辑取代，独立后续 FIFO 任务不遮蔽旧失败原文，且回灌批注按会话 WeakMap noteId 来源追踪编辑后卸载重开不重复；第三轮⑧`pending→outcome_unknown` 下同键手动重试也耗尽，旧回执成功后原子收敛所有同键同字节记录为 sent，绝不留下最新 failed 假象继续提示重发。另修 `archive.ts::writeJsonAtomic` Windows 瞬时 rename 占用重试，消除全量并发下 R162 journal 偶发未落定。测试先红：未改 `75cca9a9` 上 Node 新套件 0/6、真实 msedge 双视口 0/6；实现后新增 Node 13/13、真实 Edge 14/14（双视口 a–g），旧 R174 同步契约断言迁移后全部通过；详版红绿日志、三轮复审轨迹与官方门禁证据见 `artifacts/work-242-sw-r184/report-242-SW-r184.md`（不入 Git）。
 
 - `2026-12-27`（R174 `session-workbench v0.8.6` 第二阶段最终收口 / r2，个人隔离空间，仓外隔离仓 `artifacts/work-242-sw-v086-r2/repo`，分支 `feat/r174-sw-v086-minimal-arch`，基线 `24a24cbe67bad88a65a6f5eb5f14694fcd827823，开发期版本保持 `0.8.5`，受保护文件相对 `902d630c` 零 diff，不发版/不安装/不重载/不重启 Paseo，仅推功能分支）：新增 **REQ-80** 并落地最终四模块契约。A 新增 `client/qa/qa-curated-focus.tsx` 纯未完成流专注页与 `computeQaFocusEntrySnapshot/qaEntryIncomplete`：打开仅 `entrySeq>readUpToSeq || hasPendingCard`，已完成历史不再渲染、分割线彻底移除、空态「暂无未处理问答」；页面生命周期集合锁定初始快照∪新到达/更新条目，本次成功后原地乐观「已提交/已读」并保留测高，退出重开重算；删除滚动到底隐式 `mark_read`（含旧 legacy 分支）与提交后自动 `scrollToNextPending`，仅底栏「发送」/「✓ 已读」显式消费。B `ChoiceCardSurface` 专注形态只作草稿表单：隐藏全部独立动作/重试、单选可再点取消、`draft-store` 增 `selectedSecondaryActionId` 本地切换业务次动作（零 RPC）、已填浅字「将一并发送」、未填卡不入批保持 pending。C `shared/qa-contract.ts` 新增严格 `qaSubmitBatchInputSchema` 与回执 action；`shared/choices.ts` 新增 `choiceBatchSubmitMessageId/buildChoiceBatchSubmitMessage`（单卡无 text 字节级旧格式）；`server/choices/service.ts::submitBatch` + `index.ts::submitBatchForQa` + `server/qa/v3.ts::submitBatch` 单 agent 事务整批校验/零落盘拒绝、在途登记防恢复并发、单条合并消息、成功同事务原子卡 sent + QA 消费/`readUpToSeq` CRDT max/纯问答未读清理且绝不覆盖未提交 pending、失败 `send_failed` 保留内容可重试且 QA/游标不误推进；`index.server.ts`/`tests/qa/helpers.ts` 接线。D 底栏「发送」唯一出口按已填卡/批注/文字可点，一次 `submit_batch` 带格式化批注+底栏文字+纯问答最大 entrySeq；成功逐条 CAS `cleanupSentAnnotationSnapshots`、清空底栏、仅清已提交卡草稿；真实 Edge 四视口实测 `ScrollView` 同节点不重挂载/`scrollTop` 非 0 且差 ≤2px/卡片视口 top 差 ≤4px，定位条仅手动点击；`✓ 已读` 显式批量 `mark_read` 原位保留不自动返回。测试：新增 `tests/qa/r174-r2-submit-batch.test.ts`（红基线 4 failed/2 pass → 6/6）、`tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx`（红 0/3 → 3/3）、真实 Edge `tests/r174-r2-focus-retention-browser.mjs`（红 0/6 → 6/6），更新 `tests/r174-curated-qa-browser.mjs`（4/4）与 R145/R169/R170 结构契约（18/18）；详版红→绿日志、官方七项门禁计数、最终提交 SHA 与 ls-remote 回读见仓外 `artifacts/work-242-sw-v086-r2/report-242-SW-v086-r2.md`。
 - `2026-12-27`（派单 242-SW-v085-r3 / R169 + R170 r3 家-pc `733d8ee9` 独立终审整改，在 `a2ff43ee9e3952c6131ee65d5db6f4d94d8b5645` 之上追加单笔普通提交，分支不变，版本保持 `0.8.4`，受保护清单/脚本/脱敏母版/向量/`shared/host-resources.ts` 零改动，仅推功能分支）：新增 **REQ-78** 一轮根治 2 阻断+3 建议+2 边界。① `F-242-R2-01`+`S-02`：彻底移除 `qa-focus.tsx` follow_up 成功后的 scope 级 `clear()`，新增纯客户端 `client/qa/annotation-cleanup.ts::cleanupSentAnnotationSnapshots`，对发送前冻结的每条 `{id,revision,question}` 逐条调用既有服务端 CAS `HostSession.remove(id, sent.revision)`（真实 `AnnotationStore.remove` 的 revision 即 expectedRevision，stale 安全拒绝且不删新修订），每条独立 try/catch，stale 记入 skipped 并继续其余条目，绝不因单条失败中断清理或把成功追问判失败。以真实 `MobileStorage` 磁盘 + 真实 `SessionRegistry`/`HostSession` + 真实 `AnnotationStore` 新增 4 条结构集成：C 同会话在途编辑延迟返回保留 r2、D 另一窗口未推送新增 B 保留、E 另一窗口并发编辑 r2 保留、S-02 三条发送中 B stale 被跳过而 A/C 仍移除；r2 旧 R170 清理断言同步改为绝无 clear/逐条条件 remove。② `F-242-R2-02`+`W-01`+`W-02`：`qa-keyboard-inset.ts` 新增统一权威 `clampKeyboardHeightToScreen`，原生所有返回路径（含畸形帧 previousHeight 回退、height-only、screenHeight 0/负/非有限）均钳制 `[0,max(0,finiteScreenHeight)]`，非有限或≤0 上限0；`roundPx`/normalize 防极大有限值乘法溢出，resolveNative 永为有限非负；Web 非有限 offsetTop（NaN/±Infinity）整帧 fail-closed 归零，readWebViewport 返回 absent 零值、resolve 返回零遮挡，有限负值仍按 r2 钳制。新增 Node r3 键盘矩阵 3 条，旧 R163/R2 无 screenHeight 正值断言同步显式有效屏幕或新契约0。③ `S-01`：QA 宿主激活仅在 `hasFocusContent && runtime && annotationSession && annotationScope` 真正挂载 Focus EditorModal 时进行，缺失话题 early return 不占 `"qa-focus"`，底层主入口预打开 Modal 仍 default 1 份。④ `S-03`：qa-focus 新增按 topicId 单调 `localTopicRevisions` overlay，follow_up/mark_read/submit_choice 成功回执 `topicRevision` 同步生效 revision，提交 expectedRevision 取 max(metadata,receipt)，metadata 延迟不再 STALE_REVISION。先红实测（未改 `a2ff43ee`）：r3 Node 键盘 3 failed/0 passed；真实 HostSession 清理 C/D/E/S-02 4 failed/0 passed（均服务端被旧 clear 抹空 `[]`）；既有 QA 结构 2 failed/5 passed（S-03 expected 3 to be 4、S-01 expected qa-focus to be default）。实现后定向 r3 Node 3/3、真实清理 4/4、两结构文件 11/11、完整纯 Node 2162/2162；末次改动后七项官方门禁与最终 HEAD/计数见仓外 `artifacts/work-242-sw-v085/report-242-SW-v085-r3.md`。

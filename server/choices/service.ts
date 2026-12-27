@@ -1,5 +1,5 @@
 import {
-  actionSubmitsSelections, buildChoiceBatchSubmitMessage, buildChoiceSubmitMessage, choiceBatchSubmitMessageId, choiceDeliveryOf, choiceInputKey, choiceSubmitMessageId, deriveChoiceCardView,
+  actionSubmitsSelections, buildChoiceBatchSubmitMessage, buildChoiceSubmitMessage, choiceBatchSubmitMessageId, choiceDeliveryOf, choiceInputKey, choiceSubmitMessageId, choicesDocSchema, deriveChoiceCardView,
   newChoicesDoc, CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, MAX_NOTE_LENGTH,
   type ChoiceCardInput, type ChoiceCardView, type ChoiceControlInput, type ChoiceControlOutput,
   type ChoiceResolved, type ChoiceResolveInput, type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard,
@@ -98,6 +98,16 @@ export interface ChoiceBatchOutcome {
   text: string;
   views: ChoiceCardView[];
   error?: string;
+  idempotent?: boolean;
+}
+
+/** R184 first-phase acceptance: local durable queued record, no host send awaited here. */
+export interface ChoiceQueuedBatchOutcome {
+  ok: true;
+  delivery: "queued" | "sent";
+  messageId: string;
+  text: string;
+  views: ChoiceCardView[];
   idempotent?: boolean;
 }
 
@@ -316,7 +326,7 @@ export class ChoiceService {
   }
 
   /** 用当前卡片与原提交派生指定发件状态的只读视图（不写盘，不伪造持久化状态）。 */
-  private submissionView(card: StoredChoiceCard, submission: ChoiceSubmission, delivery: "pending" | "sent" | "failed", now = Date.now()): ChoiceCardView {
+  private submissionView(card: StoredChoiceCard, submission: ChoiceSubmission, delivery: "pending" | "queued" | "sent" | "failed", now = Date.now()): ChoiceCardView {
     const projection: StoredChoiceCard = {
       ...card,
       submission: { ...submission, delivery, sendFailed: delivery === "failed" },
@@ -579,7 +589,7 @@ export class ChoiceService {
       let entries = Object.values(cards);
       while (entries.length > MAX_CARDS) {
         const evictable = entries
-          .filter(c => (c.submission !== null && choiceDeliveryOf(c.submission) !== "pending") || c.resolved != null || (c.submission === null && !(c.expiresAt > now)))
+          .filter(c => (c.submission !== null && choiceDeliveryOf(c.submission) !== "pending" && choiceDeliveryOf(c.submission) !== "queued") || c.resolved != null || (c.submission === null && !(c.expiresAt > now)))
           .sort((a, b) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0))[0];
         if (!evictable) break;
         delete cards[evictable.cardId];
@@ -1095,6 +1105,167 @@ export class ChoiceService {
         if (view) this.finishAttempt(key, attempt, view);
       }
     }
+  }
+
+  /**
+   * R184 production batch submission: one metadata transaction validates the whole batch, persists every card as
+   * submitted with delivery:"queued" (exact messageId, submittedAt, queuedPayloadText, watermark snapshot) and writes
+   * the QA + durable outbox patch returned by augmentStageOne. NO host send is awaited or started here: the RPC caller
+   * wakes the per-agent FIFO worker immediately after local persistence returns.
+   *
+   * The legacy `submitBatch` above remains the direct synchronous transport API for old callers/tests; production
+   * QA `submit_batch` routes exclusively through this queued method.
+   */
+  async enqueueBatch(
+    agentId: string,
+    items: readonly ChoiceBatchCardInput[],
+    text?: string,
+    hooks?: ChoiceBatchStageHooks,
+  ): Promise<ChoiceQueuedBatchOutcome> {
+    if (!Array.isArray(items) || items.length === 0) throw new Error("批量提交至少需要一张已填卡片");
+    if (new Set(items.map(i => i.cardId)).size !== items.length) throw new Error("批量提交存在重复卡片");
+    const inputText = typeof text === "string" ? text : undefined;
+    type DraftEntry = { original: StoredChoiceCard; actionId: string; effectiveSelected: string[]; cleanNote: string };
+    const prepared = await this.store.transaction(agentId, async (): Promise<{ outcome: ChoiceQueuedBatchOutcome }> => {
+      const doc = await this.store.readDocLocked(agentId);
+      if (!doc) throw new Error(`会话 ${agentId} 没有多选卡片`);
+      if (doc.archivedAt !== null) throw new Error(`会话 ${agentId} 已归档，卡片不可提交`);
+      const now = Date.now();
+      let acceptedCount = 0;
+      let anyQueued = false;
+      for (const item of items) {
+        const existing = doc.cards[item.cardId];
+        if (!existing?.submission) continue;
+        const delivery = choiceDeliveryOf(existing.submission);
+        if (delivery === "sent" || delivery === "queued") {
+          acceptedCount += 1;
+          if (delivery === "queued") anyQueued = true;
+        }
+      }
+      if (acceptedCount > 0 && acceptedCount < items.length) throw new Error("批量中部分卡片已提交，无法合并重复发送");
+      if (acceptedCount === items.length) {
+        // Whole batch already durably accepted (queued or sent): idempotent zero-write zero-new-job.
+        const firstCard = doc.cards[items[0]!.cardId]!;
+        const firstSub = firstCard.submission!;
+        const views = items.map(item => deriveChoiceCardView(doc.cards[item.cardId]!, now, false));
+        const textOut = firstSub.queuedPayloadText
+          ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
+        return { outcome: { ok: true, delivery: anyQueued ? "queued" : "sent", messageId: firstSub.messageId, text: textOut, views, idempotent: true } };
+      }
+      const drafts: DraftEntry[] = [];
+      for (const item of items) {
+        const original = doc.cards[item.cardId];
+        if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
+        if (original.submission) {
+          const delivery = choiceDeliveryOf(original.submission);
+          if (delivery === "sent" || delivery === "queued") throw new Error(`卡片 ${item.cardId} 已完成提交`);
+          // R184 upgrade compatibility: a persisted legacy delivery:"pending" with no live in-process attempt is an
+          // orphan from a previous process. Allow the user's fresh edited submission to supersede it deterministically;
+          // a genuinely live legacy send still rejects as BUSY.
+          if (delivery === "pending" && this.inFlight.has(this.attemptKey(agentId, original.cardId))) {
+            throw new Error(`卡片 ${item.cardId} 正在发送中`);
+          }
+        }
+        if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
+        if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
+        const action = original.actions.find(a => a.id === item.actionId);
+        if (!action) throw new Error(`动作 ${item.actionId} 不存在于卡片 ${item.cardId}`);
+        const itemIds = new Set(original.items.map(i => i.id));
+        for (const id of item.selectedIds) {
+          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${item.cardId}`);
+        }
+        const mode = original.mode ?? "multi";
+        const cleanNote = typeof item.note === "string" ? item.note.trim().slice(0, MAX_NOTE_LENGTH) : "";
+        const submits = actionSubmitsSelections(action);
+        if (mode === "single" && item.selectedIds.length > 1) throw new Error(`单选卡片 ${item.cardId} 最多只能选择 1 项`);
+        if (mode === "text") {
+          if (submits && (original.noteRequired ?? true) && cleanNote.length === 0) {
+            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
+          }
+        } else if (submits && item.selectedIds.length === 0) {
+          throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
+        }
+        const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
+        drafts.push({ original, actionId: item.actionId, effectiveSelected, cleanNote });
+      }
+      const normalizedEntries = drafts.map(draft => ({
+        cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected,
+        ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
+      }));
+      const hasText = typeof inputText === "string" && inputText.trim().length > 0;
+      const priorOnly = items.length === 1 ? doc.cards[items[0]!.cardId]?.submission : undefined;
+      let retryIdentity: { messageId: string; submittedAt: number };
+      if (items.length === 1 && !hasText && priorOnly && choiceDeliveryOf(priorOnly) !== "sent") {
+        const draft = drafts[0]!;
+        const priorNote = typeof priorOnly.note === "string" ? priorOnly.note.trim() : "";
+        const sameAsPrior = priorOnly.action === draft.actionId
+          && priorOnly.selectedIds.length === draft.effectiveSelected.length
+          && priorOnly.selectedIds.every((id, index) => id === draft.effectiveSelected[index])
+          && priorNote === draft.cleanNote;
+        if (sameAsPrior) {
+          retryIdentity = { messageId: priorOnly.messageId, submittedAt: this.rememberAttemptTimestamp(priorOnly.messageId, priorOnly.submittedAt) };
+        } else {
+          const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, { forcePayloadKey: true });
+          const persisted = priorOnly.messageId === baseId || priorOnly.messageId.startsWith(`${baseId}-r-`)
+            ? { messageId: priorOnly.messageId, submittedAt: priorOnly.submittedAt }
+            : undefined;
+          retryIdentity = this.resolveAttemptIdentity(baseId, persisted, now, true);
+        }
+      } else {
+        const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
+        const priorSubs = drafts.map(draft => draft.original.submission);
+        const hasPriorSubmission = priorSubs.some(prior => prior !== null);
+        let persisted: { messageId: string; submittedAt: number } | undefined;
+        if (priorSubs.length === drafts.length && priorSubs.every((prior): prior is ChoiceSubmission => Boolean(prior) && choiceDeliveryOf(prior!) !== "sent")) {
+          const first = priorSubs[0]!;
+          const allSameAttempt = priorSubs.every(prior => prior!.messageId === first.messageId && prior!.submittedAt === first.submittedAt);
+          if (allSameAttempt && (first.messageId === baseId || first.messageId.startsWith(`${baseId}-r-`))) {
+            persisted = { messageId: first.messageId, submittedAt: first.submittedAt };
+          }
+        }
+        retryIdentity = this.resolveAttemptIdentity(baseId, persisted, now, hasPriorSubmission);
+      }
+      const messageId = retryIdentity.messageId;
+      const attemptSubmittedAt = retryIdentity.submittedAt;
+      const baseSubmissions: ChoiceSubmission[] = drafts.map(draft => ({
+        action: draft.actionId,
+        selectedIds: [...draft.effectiveSelected],
+        ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
+        messageId,
+        submittedAt: attemptSubmittedAt,
+        delivery: "queued" as const,
+        sendFailed: false,
+      }));
+      const preliminaryCards = drafts.map((draft, index) => ({ ...draft.original, submission: baseSubmissions[index]! }));
+      const mergedText = buildChoiceBatchSubmitMessage(
+        preliminaryCards.map((card, index) => ({ card, submission: baseSubmissions[index]! })),
+        inputText,
+      );
+      // queuedPayloadText + watermark snapshot are durable BEFORE any host I/O. The QA stage-one hook fills the
+      // snapshot in-place on these same submission objects (part of recordedDoc) before the single metadata write.
+      const submissions: ChoiceSubmission[] = baseSubmissions.map(submission => ({
+        ...submission, queuedPayloadText: mergedText, queuedWatermarkSnapshot: [],
+      }));
+      const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
+      const recordedCards: StoredChoiceCard[] = [];
+      for (let index = 0; index < drafts.length; index += 1) {
+        const recordedCard: StoredChoiceCard = { ...drafts[index]!.original, submission: submissions[index]! };
+        cards[recordedCard.cardId] = recordedCard;
+        recordedCards.push(recordedCard);
+      }
+      const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: now };
+      const extra = await hooks?.augmentStageOne?.(recordedDoc, recordedCards, submissions, now);
+      // Recorded cards share submission object references, so hook-filled snapshots are validated and persisted atomically.
+      choicesDocSchema.parse(recordedDoc);
+      await this.store.writeDocLocked(agentId, recordedDoc, extra);
+      return {
+        outcome: {
+          ok: true, delivery: "queued", messageId, text: mergedText,
+          views: recordedCards.map((card, index) => this.submissionView(card, submissions[index]!, "queued", now)),
+        },
+      };
+    });
+    return prepared.outcome;
   }
 
   private async promoteBatchSent(

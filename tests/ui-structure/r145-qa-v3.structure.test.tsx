@@ -282,7 +282,7 @@ test("R145/R174-r2 专注页待选: 卡片自然衔接原文下且透明无外�
     }
     if (input.action === "submit_batch") {
       batchCalls.push(structuredClone(input));
-      return { ok: true, action: "submit_batch", delivery: "sent", messageId: "batch-1", remainingActionable: 0, topicRevision: 4 };
+      return { ok: true, action: "submit_batch", delivery: "queued", messageId: "batch-1", remainingActionable: 0, topicRevision: 4 };
     }
     throw new Error("unexpected " + input.action);
   };
@@ -309,15 +309,16 @@ test("R145/R174-r2 专注页待选: 卡片自然衔接原文下且透明无外�
   const bodyText = () => r.root.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join("")).join("\n");
   expect(send().props.disabled).not.toBe(true);
   expect(bodyText()).toContain("将一并发送");
-  // 默认勾选 opt-b 已计入已填：点唯一发送 → submit_batch 携带默认勾选与主动作；成功留在原位显示已提交，不自动返回。
+  // R184 默认勾选 opt-b 已计入已填：点唯一发送 → 秒级 queued 受理后本屏已无未完成事项，立刻 leave() 自动返回主聊天。
   await act(async () => { await send().props.onPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
   expect(batchCalls).toHaveLength(1);
   expect(batchCalls[0]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"] }] });
   expect(batchCalls[0].topicId).toBeUndefined();
-  expect(openAgent).not.toHaveBeenCalled();
-  expect(bodyText()).toContain("已提交");
+  expect(openAgent).toHaveBeenCalledTimes(1);
+  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
   // 显式声明的业务次动作仅作卡内轻切换草稿：点击不发任何 RPC，再点底栏发送才携带该次动作与备注，且不传勾选选项。
   withCards();
+  openAgent.mockClear();
   const rSecondary = await renderStructure(h(QaFocusScreen, {
     agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
     navigation: { openAgent, openWorkspace: () => {} }, openScreen,
@@ -335,7 +336,7 @@ test("R145/R174-r2 专注页待选: 卡片自然衔接原文下且透明无外�
   await act(async () => { await sendSecondary.props.onPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
   expect(batchCalls.length).toBe(beforeToggle + 1);
   expect(batchCalls.at(-1)).toMatchObject({ action: "submit_batch", cards: [{ cardId: "c-1", actionId: "skip_today", selectedIds: [], note: "今天先不发，按备注整理" }] });
-  expect(openAgent).not.toHaveBeenCalled();
+  expect(openAgent).toHaveBeenCalledTimes(1);
   // 本地 defer 占位（无显式 submitsSelections:true）不是业务次动作，不渲染切换按钮；默认主发送仍只携带主动作。
   const localOrange = topic(1, { title: "只有主动作的卡", awaiting: { cardIds: ["c-9"], expiresAt: NOW + 60_000 }, revision: 3 });
   setAgent({

@@ -9,21 +9,21 @@ import {
   type ChoiceCardView, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
-  QA_TOPICS_METADATA_KEY, parseQaDocStrict, qaControlRpc,
-  type QaDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
+  QA_TOPICS_METADATA_KEY, QA_OUTBOX_METADATA_KEY, parseQaDocStrict, parseQaOutboxDocStrict, qaControlRpc,
+  type QaDoc, type QaOutboxDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
 } from "../../shared/qa-contract.ts";
 import { isQaPureUnread, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
 import { qaAnswersRpc } from "../../shared/qa-answers.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice-card.tsx";
-import { choiceDraftKey, clearChoiceDraft } from "../choices/draft-store.ts";
+import { choiceDraftKey, clearChoiceDraft, getChoiceDraft, setChoiceDraft } from "../choices/draft-store.ts";
 import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
 import { QaImageLightbox } from "./qa-image-lightbox.tsx";
 import { useMultilineInputAutosize } from "./use-multiline-input-autosize.ts";
 import { deriveLegacyQaEntries, legacyAnswerItemsOf, legacyAnswerTopicId, type LegacyAnswerInboxEntry, type LegacyChoiceInboxEntry } from "./qa-model.ts";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
-  useKeyboardInset, fontOf, QA_ANNOTATION_OWNER, qaFocusAnnotationMessageId, QaAnnotatedText,
+  useKeyboardInset, fontOf, QA_ANNOTATION_OWNER, qaFocusAnnotationMessageId, QaAnnotatedText, filterQaRoundsAfterConsumption,
 } from "./qa-focus-shared.tsx";
 import { subscribeQaKeydown } from "./web.ts";
 import type { PluginRuntime } from "../annotations/runtime.ts";
@@ -38,6 +38,18 @@ interface PreviewImage { uri: string; alt: string; fileName?: string; }
 const NO_ANNOTATION_SUBSCRIBE = () => () => {};
 const NO_ANNOTATION_SNAPSHOT = () => 0;
 const MAX_TIMER_MS = 2_147_483_000;
+/**
+ * R184 recovered-annotation provenance: session -> (draft note id -> failed-job origin id). A restored annotation
+ * keeps its note id across remote snapshots and edits, so remounting focus never duplicates it even if the user
+ * edited its question. WeakMap keyed by session keeps hosts isolated and releases memory with the session.
+ */
+const recoveredAnnotationOrigins = new WeakMap<AnnotationSession, Map<string, string>>();
+
+function sameAnnotationAnchor(left: Anchor, right: Anchor): boolean {
+  return left.messageId === right.messageId && left.rowId === right.rowId
+    && left.start === right.start && left.end === right.end && left.quote === right.quote
+    && left.prefix === right.prefix && left.suffix === right.suffix;
+}
 
 type RoundsState = {
   rounds: QaRenderedRound[];
@@ -149,6 +161,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     if (raw === undefined || raw === null) return null;
     const parsed = choicesDocSchema.safeParse(raw);
     return parsed.success && parsed.data.agentId === resolvedAgentId ? parsed.data : null;
+  }, [metadata, resolvedAgentId]);
+  const qaOutbox = useMemo<QaOutboxDoc | null>(() => {
+    const raw = metadata?.[QA_OUTBOX_METADATA_KEY];
+    return raw === undefined || raw === null ? null : parseQaOutboxDocStrict(raw, resolvedAgentId);
   }, [metadata, resolvedAgentId]);
 
   const [tickNow, setTickNow] = useState(() => Date.now());
@@ -264,11 +280,22 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [runtime, annotationScope]);
 
   /* ----------------------------- optimistic in-session completion ----------------------------- */
-  const [optimisticCards, setOptimisticCards] = useState<Record<string, { action: string; selectedIds: string[]; note?: string; submittedAt: number }>>({});
+  const [optimisticCards, setOptimisticCards] = useState<Record<string, {
+    action: string; selectedIds: string[]; note?: string; submittedAt: number;
+    /** R184: only the legacy synchronous success path may mask a stale broadcast failure. Queued failures must show real send_failed. */
+    allowOverrideFailed?: boolean;
+  }>>({});
   const [optimisticRead, setOptimisticRead] = useState<Record<string, true>>({});
+  const optimisticAppliesTo = useCallback((card: StoredChoiceCard): boolean => {
+    const optimistic = optimisticCards[card.cardId];
+    if (!optimistic) return false;
+    if (!card.submission) return true;
+    // A background-delivery rollback (send_failed) is authoritative: never mask it with an earlier optimistic tick.
+    return card.submission.sendFailed === true && optimistic.allowOverrideFailed === true;
+  }, [optimisticCards]);
   const effectiveCardView = useCallback((card: StoredChoiceCard): ChoiceCardView => {
     const optimistic = optimisticCards[card.cardId];
-    if (optimistic && (!card.submission || card.submission.sendFailed === true)) {
+    if (optimistic && optimisticAppliesTo(card)) {
       const projection: StoredChoiceCard = {
         ...card,
         submission: {
@@ -280,7 +307,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       return deriveChoiceCardView(projection, tickNow, false);
     }
     return deriveChoiceCardView(card, tickNow, false);
-  }, [optimisticCards, tickNow]);
+  }, [optimisticCards, optimisticAppliesTo, tickNow]);
 
   const pendingCardsFor = useCallback((topic: QaTopic): StoredChoiceCard[] => {
     if (!topic.awaiting || !choicesDoc) return [];
@@ -288,13 +315,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     for (const id of topic.awaiting.cardIds) {
       const card = choicesDoc.cards[id];
       if (!card) continue;
-      if (optimisticCards[id]) continue;
+      if (optimisticAppliesTo(card)) continue;
       if (!(card.expiresAt > tickNow)) continue;
       const state = deriveChoiceCardView(card, tickNow, false).state;
       if (state === "awaiting" || state === "send_failed") out.push(card);
     }
     return out;
-  }, [choicesDoc, optimisticCards, tickNow]);
+  }, [choicesDoc, optimisticAppliesTo, tickNow]);
 
   // Cards ever seen pending on a retained entry stay rendered in place after server completion (已提交 summary).
   const entryCardsRef = useRef<Map<string, string[]>>(new Map());
@@ -338,10 +365,21 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         setRoundsByTopic(prev => {
           const cur = prev[topicId];
           if (!cur || cur.revision !== topic.revision) return prev;
+          const incoming = filterQaRoundsAfterConsumption(topic, Array.isArray(res.rounds) ? res.rounds as QaRenderedRound[] : []);
+          // R184 in-session retention: once rounds are visible during this visit they stay mounted in place even
+          // after the server watermark advances on partial submit; only freshly opened snapshots drop old rounds.
+          const keepExisting = preserve && cur.rounds.length > 0;
+          let rounds: QaRenderedRound[];
+          if (keepExisting) {
+            const seen = new Set(cur.rounds.map(round => round.turnId));
+            rounds = [...cur.rounds, ...incoming.filter(round => !seen.has(round.turnId))];
+          } else {
+            rounds = incoming;
+          }
           return {
             ...prev,
             [topicId]: {
-              rounds: Array.isArray(res.rounds) ? res.rounds : [],
+              rounds,
               nextCursor: typeof res.nextCursor === "string" ? res.nextCursor : null,
               loadState: "ready", error: null, contextComplete: res.contextComplete !== false, revision: topic.revision,
             },
@@ -389,7 +427,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         const current = prev[topicId];
         if (!current) return prev;
         const seen = new Set(current.rounds.map(r => r.turnId));
-        const appended = (Array.isArray(res.rounds) ? res.rounds as QaRenderedRound[] : []).filter(r => !seen.has(r.turnId));
+        const incoming = filterQaRoundsAfterConsumption(topic, Array.isArray(res.rounds) ? res.rounds as QaRenderedRound[] : []);
+        const appended = incoming.filter(r => !seen.has(r.turnId));
         return {
           ...prev,
           [topicId]: {
@@ -432,7 +471,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, []);
 
   const legacyPendingCards = legacyVisibleCards.filter(card => {
-    if (optimisticCards[card.cardId]) return false;
+    if (optimisticAppliesTo(card)) return false;
     const state = effectiveCardView(card).state;
     return state === "awaiting" || state === "send_failed";
   });
@@ -557,6 +596,123 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const sendDisabled = busy !== null || (filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0);
   const readDisabled = busy !== null || (unreadPureTopics.length === 0 && unreadLegacyAnswers.length === 0);
 
+  /* --------------------- R184 terminal background failure input recovery --------------------- */
+  const restoredFailureJobsRef = useRef<Set<string>>(new Set());
+  const restoringFailureAnnotationsRef = useRef<Set<string>>(new Set());
+  // Cards: first-phase clearing removed the local draft; a durable send_failed submission is the retry source of truth.
+  // Restore ONLY when no same-signature draft exists, so a user who already re-edited is never overwritten.
+  useEffect(() => {
+    if (!choicesDoc) return;
+    for (const card of Object.values(choicesDoc.cards)) {
+      const submission = card.submission;
+      if (!submission || submission.sendFailed !== true || submission.delivery !== "failed") continue;
+      const mode = card.mode ?? "multi";
+      const signature = `${mode}\u0001${card.title}\u0001${card.items.map(item => item.id).join(",")}\u0001${card.actions.map(action => action.id).join(",")}`;
+      const key = choiceDraftKey(hostId, resolvedAgentId, card.cardId);
+      const existing = getChoiceDraft(key);
+      if (existing && existing.signature === signature) continue;
+      const action = card.actions.find(candidate => candidate.id === submission.action);
+      const selectedSecondaryActionId = action && action.kind === "secondary" && !isLocalDeferPlaceholder(action) ? action.id : null;
+      setChoiceDraft(key, {
+        selectedIds: mode === "text" ? [] : [...submission.selectedIds],
+        text: mode === "text" ? (submission.note ?? "") : "",
+        note: mode === "text" ? "" : (submission.note ?? ""),
+        selectedSecondaryActionId,
+        signature,
+      });
+    }
+  }, [choicesDoc, hostId, resolvedAgentId]);
+  // Pure text / annotations: the server-persisted failed outbox job restores the raw composer body, annotation drafts,
+  // and clears stale optimistic-read bits for topics whose server unread bit was rolled back by the failure.
+  useEffect(() => {
+    if (!qaOutbox) return;
+    const failed = [...qaOutbox.jobs].reverse().filter(job => job.status === "failed");
+    if (failed.length === 0) return;
+    let restoredFollowText = false;
+    for (const job of failed) {
+      const key = `${resolvedAgentId}:${job.jobId}`;
+      if (restoredFailureJobsRef.current.has(key)) continue;
+      // Only a real retry/edit of THIS failed intent supersedes its recovery snapshot. Unrelated FIFO work accepted
+      // before or after the failure (another topic/card, a different follow-up) must never hide this job's input.
+      const newerSupersedes = qaOutbox.jobs.some(other => other.order > job.order && (
+        other.messageId === job.messageId
+        || (job.cardIds.length > 0 && other.cardIds.some(id => job.cardIds.includes(id)))
+        || (Boolean(job.recovery?.annotations?.length) && Boolean(other.recovery?.annotations?.some(candidate =>
+          job.recovery!.annotations!.some(origin => sameAnnotationAnchor(origin.anchor as Anchor, candidate.anchor as Anchor)))))
+        || (job.kind === "text" && other.kind === "text" && typeof job.followTopicId === "string" && job.followTopicId.length > 0
+          && other.followTopicId === job.followTopicId
+          && (other.createdAt ?? 0) >= (job.failedAt ?? job.createdAt ?? 0))
+      ));
+      const cardSuperseded = job.kind === "cards" && Boolean(choicesDoc) && job.cardIds.some(id => {
+        const submission = choicesDoc?.cards[id]?.submission;
+        return !submission || submission.messageId !== job.messageId || submission.delivery !== "failed";
+      });
+      // Older same-key/byte-identical evidence that the host completed the message proves a newer locally-failed
+      // retry was already delivered; never rehydrate it as unsent input.
+      const compensatedByOlderSent = qaOutbox.jobs.some(other =>
+        other.order < job.order && other.status === "sent"
+        && other.messageId === job.messageId && other.queuedPayloadText === job.queuedPayloadText);
+      if (newerSupersedes || cardSuperseded || compensatedByOlderSent) {
+        restoredFailureJobsRef.current.add(key);
+        continue;
+      }
+      if (qaDoc) {
+        const rolledBackUnread = job.topicEffects
+          .filter(effect => effect.previousUnreadAssistant && qaDoc.topics[effect.topicId]?.unreadAssistant === true)
+          .map(effect => effect.topicId);
+        if (rolledBackUnread.length > 0) {
+          setOptimisticRead(prev => {
+            let changed = false;
+            const next = { ...prev };
+            for (const topicId of rolledBackUnread) {
+              if (next[topicId]) { delete next[topicId]; changed = true; }
+            }
+            return changed ? next : prev;
+          });
+        }
+      }
+      const recovery = job.recovery;
+      if (typeof recovery?.followText === "string" && recovery.followText.length > 0 && !restoredFollowText) {
+        setFollowText(prev => (prev.length > 0 ? prev : recovery.followText!));
+        restoredFollowText = true;
+      }
+      if (recovery?.annotations && recovery.annotations.length > 0) {
+        if (!annotationSession || !annotationScope) continue;
+        if (!restoringFailureAnnotationsRef.current.has(key)) {
+          restoringFailureAnnotationsRef.current.add(key);
+          void (async () => {
+            try {
+              let origins = recoveredAnnotationOrigins.get(annotationSession);
+              if (!origins) { origins = new Map<string, string>(); recoveredAnnotationOrigins.set(annotationSession, origins); }
+              for (let index = 0; index < recovery.annotations!.length; index += 1) {
+                const item = recovery.annotations![index]!;
+                const originId = `${job.jobId}:${index}`;
+                const draftsNow = annotationSession.store.drafts(annotationScope);
+                const activeIds = new Set(draftsNow.map(note => note.id));
+                for (const noteId of [...origins.keys()]) if (!activeIds.has(noteId)) origins.delete(noteId);
+                // Provenance survives question edits: the same restored draft (same note id) is never added twice on remount.
+                if ([...origins.values()].includes(originId)) continue;
+                const alreadyThere = draftsNow.find(note => note.question === item.question && sameAnnotationAnchor(note.anchor, item.anchor as Anchor));
+                if (alreadyThere) { origins.set(alreadyThere.id, originId); continue; }
+                const beforeIds = activeIds;
+                await annotationSession.add(item.anchor as Anchor, item.question);
+                const added = annotationSession.store.drafts(annotationScope).find(note => !beforeIds.has(note.id));
+                if (added) origins.set(added.id, originId);
+              }
+              restoredFailureJobsRef.current.add(key);
+            } catch {
+              // Keep the job recoverable: a later metadata/session refresh retries annotation rehydration.
+            } finally {
+              restoringFailureAnnotationsRef.current.delete(key);
+            }
+          })();
+        }
+        continue;
+      }
+      restoredFailureJobsRef.current.add(key);
+    }
+  }, [qaOutbox, qaDoc, choicesDoc, annotationSession, annotationScope, resolvedAgentId]);
+
   const leave = useCallback(() => {
     try { navigation?.openAgent({ agentId: resolvedAgentId, serverId: hostId }); } catch { /* old host without navigation */ }
   }, [navigation, resolvedAgentId, hostId]);
@@ -587,11 +743,12 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     if (busy !== null) return;
     const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
     const filledNow = pendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
-    const legacyFilledNow = legacyVisibleCards.filter(card => {
-      if (optimisticCards[card.cardId]) return false;
+    const legacyPendingNow = legacyVisibleCards.filter(card => {
+      if (optimisticAppliesTo(card)) return false;
       const state = effectiveCardView(card).state;
-      return (state === "awaiting" || state === "send_failed") && cardDrafts[card.cardId]?.filled === true;
+      return state === "awaiting" || state === "send_failed";
     });
+    const legacyFilledNow = legacyPendingNow.filter(card => cardDrafts[card.cardId]?.filled === true);
     const raw = followText;
     const notesToSend = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
@@ -627,12 +784,28 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     } else if (hasRaw) {
       payloadText = raw;
     }
+    // R184 retry snapshot: raw composer text + annotation drafts that will be CAS-cleaned right after queued ack.
+    // It never changes the wire payload; a terminal background failure uses it to rehydrate editable inputs.
+    const recoveryAnnotations = withAnnotations
+      ? notesToSend.map(note => ({ question: note.question, anchor: { ...note.anchor } }))
+      : [];
+    const recovery = raw.length > 0 || recoveryAnnotations.length > 0
+      ? {
+          ...(raw.length > 0 ? { followText: raw } : {}),
+          ...(recoveryAnnotations.length > 0 ? { annotations: recoveryAnnotations } : {}),
+        }
+      : undefined;
     // Current-screen pure Q&A maximum entrySeq (entries with no pending card). Cards with pending cards are never consumed by cursor.
     const pureSeqs = visibleEntries.filter(entry => pendingCardsFor(entry.topic).length === 0).map(entry => qaEntrySeqOf(entry.topic));
     const consumeUnreadUpToSeq = pureSeqs.length > 0 ? Math.max(...pureSeqs) : undefined;
     const submittedIds = new Set(cardsPayload.map(card => card.cardId));
     const legacyAnswersToConsume = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId }));
     let anyDelivered = false;
+    const legacySubmittedIds = new Set<string>();
+    let legacyAnswersConsumed = 0;
+    let v3Accepted = false;
+    let anyDeliveryFailure = false;
+    let shouldAutoLeave = false;
     const submitAt = Date.now();
     submitStartedRef.current = true;
     relaxAutoPosition();
@@ -645,12 +818,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           agentId: resolvedAgentId, action: "submit_batch", cards: cardsPayload,
           ...(payloadText !== undefined ? { text: payloadText } : {}),
           ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
+          ...(recovery !== undefined ? { recovery } : {}),
         });
         if (!res || res.ok !== true) {
           setError(formatDisplayError(res?.error ?? "发送失败"));
           return;
         }
         anyDelivered = true;
+        // R184: server first phase already persisted review=0 and returned delivery:"queued" (or idempotent "sent").
+        v3Accepted = true;
         // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
         if (withAnnotations && annotationSession && annotationScope) {
           const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
@@ -688,11 +864,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, payload.cardId));
           setOptimisticCards(prev => ({
             ...prev,
-            [payload.cardId]: { action: payload.actionId, selectedIds: [...payload.selectedIds], ...(payload.note !== undefined ? { note: payload.note } : {}), submittedAt: submitAt },
+            [payload.cardId]: { action: payload.actionId, selectedIds: [...payload.selectedIds], ...(payload.note !== undefined ? { note: payload.note } : {}), submittedAt: submitAt, allowOverrideFailed: true },
           }));
           anyDelivered = true;
+          legacySubmittedIds.add(payload.cardId);
         } catch (legacyError) {
           setError(formatDisplayError(legacyError));
+          anyDeliveryFailure = true;
           break;
         }
       }
@@ -705,18 +883,38 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             if (!answerRes || answerRes.ok !== true) throw new Error(typeof answerRes?.error === "string" ? answerRes.error : "标已读失败");
             const key = legacyAnswerTopicId(answer.answerId);
             setOptimisticRead(prev => (prev[key] ? prev : { ...prev, [key]: true }));
+            legacyAnswersConsumed += 1;
           } catch (answerError) {
             setError(formatDisplayError(answerError));
+            anyDeliveryFailure = true;
             break;
           }
         }
       }
+      // R184 experience rule: if this explicit send left zero unfinished items on the visit snapshot,
+      // return to main chat immediately. Otherwise stay in place (same ScrollView, same scrollTop/card position).
+      const remainingPendingAfterSend = [
+        ...pendingNow.filter(card => !submittedIds.has(card.cardId)),
+        ...legacyPendingNow.filter(card => !legacySubmittedIds.has(card.cardId)),
+      ];
+      const remainingPureUnreadAfterSend = visibleEntries.filter(entry => {
+        if (pendingCardsFor(entry.topic).length > 0) return false;
+        if (!entry.topic.unreadAssistant || optimisticRead[entry.topicId] === true) return false;
+        return !(v3Accepted && consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= consumeUnreadUpToSeq);
+      });
+      const remainingLegacyAnswers = legacyAnswersToConsume.length - legacyAnswersConsumed;
+      shouldAutoLeave = !anyDeliveryFailure
+        && (hasV3Work ? v3Accepted : true)
+        && remainingPendingAfterSend.length === 0
+        && remainingPureUnreadAfterSend.length === 0
+        && remainingLegacyAnswers === 0;
     } catch (e) {
       setError(formatDisplayError(e));
     } finally {
       setBusy(null);
+      if (shouldAutoLeave) leave();
     }
-  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticCards, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition]);
+  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
 
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;

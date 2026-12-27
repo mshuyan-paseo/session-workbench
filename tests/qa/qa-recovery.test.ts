@@ -47,7 +47,7 @@ test("SW-S2 崩溃恢复: 插件重建后无 turn.after 钩子、activeTurn 消�
     assert.ok(qa, "恢复扫描必须补提交，绝不丢卡");
     assert.equal(qa!.review.pendingCount, 1);
     assert.equal(qa!.review.alertRevision, 1, "只补提交一次");
-    assert.deepEqual(qa!.topics["qa-1"]!.cardBindings, [{ cardId: "c-1", callId: "call-crash", turnId: "t-crash", attachedAt: now }]);
+    assert.deepEqual(qa!.topics["qa-1"]!.cardBindings, [{ cardId: "c-1", callId: "call-crash", turnId: "t-crash", attachedAt: now, roundSeq: 1 }]);
     const choices: any = meta[CHOICES_METADATA_KEY];
     assert.equal(choices.cards["c-1"].cardId, "c-1");
     assert.equal(choices.cards["c-1"].createdAt, now);

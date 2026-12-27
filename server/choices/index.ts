@@ -148,6 +148,17 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       text: string | undefined,
       hooks: ChoiceBatchStageHooks,
     ): Promise<ChoiceBatchOutcome> => (await ensure(paseo)).submitBatch(agentId, items, text, hooks),
+    /**
+     * R184 production queued batch: durable first-phase acceptance only. QA v3 owns the per-agent background
+     * FIFO worker and calls this to persist choices + QA + outbox in one transaction.
+     */
+    enqueueBatchForQa: async (
+      paseo: PaseoApi,
+      agentId: string,
+      items: readonly ChoiceBatchCardInput[],
+      text: string | undefined,
+      hooks: ChoiceBatchStageHooks,
+    ) => (await ensure(paseo)).enqueueBatch(agentId, items, text, hooks),
     /** R110：index.server 绑定宿主后 await 此入口，完成启动扫描后才继续（测试可确定性等待）。 */
     recoverPending: async (paseo: PaseoApi): Promise<void> => {
       if (disposed) return;

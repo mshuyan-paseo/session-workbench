@@ -10,12 +10,13 @@ import {
 } from "../../shared/choices.ts";
 import {
   QA_LIMITS, QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY,
+  QA_OUTBOX_METADATA_KEY, QA_QUEUE_RETRY_DELAYS_MS, QA_OUTBOX_MAX_JOBS, QA_OUTBOX_MAX_QUEUED_JOBS,
   assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
-  normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
+  newQaOutboxDoc, normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaOutboxDocStrict, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
   qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
-  qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
+  qaOutboxDocSchema, qaOutboxJobSchema, qaOutboxRecoverySchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
   type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
-  type QaMarkTopicInput, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode,
+  type QaMarkTopicInput, type QaOutboxDoc, type QaOutboxJob, type QaOutboxRecovery, type QaOutboxTopicEffect, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode,
 } from "../../shared/qa-contract.ts";
 import { qaImageReadRpc, qaControlRpc } from "../../shared/qa-contract.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
@@ -28,9 +29,10 @@ import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
-import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceSubmitStageHooks } from "../choices/service.ts";
+import type { ChoiceBatchCardInput, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
 import { nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
+import { createQaOutboxWorker } from "./outbox.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -39,7 +41,7 @@ export interface QaSubmitChoiceFn {
 }
 
 export interface QaSubmitBatchFn {
-  (agentId: string, cards: readonly ChoiceBatchCardInput[], text: string | undefined, hooks: ChoiceBatchStageHooks): Promise<ChoiceBatchOutcome>;
+  (agentId: string, cards: readonly ChoiceBatchCardInput[], text: string | undefined, hooks: ChoiceBatchStageHooks): Promise<ChoiceQueuedBatchOutcome>;
 }
 
 export interface QaV3Options {
@@ -63,6 +65,10 @@ export interface QaV3Options {
   submitChoiceCard?: QaSubmitChoiceFn;
   /** R174 r2: atomic multi-card submit_batch through ChoiceService (single merged host message). */
   submitBatchCards?: QaSubmitBatchFn;
+  /** R184 background FIFO delivery tuning (tests inject short delays/timeouts; production uses 1s/3s/8s + 30s). */
+  queueRetryDelaysMs?: number[];
+  queueSendTimeoutMs?: number;
+  queuePersistRetryMs?: number;
   random?: () => number;
 }
 
@@ -93,6 +99,7 @@ interface Docs {
   choices: ChoicesDoc | null;
   qa: QaDoc | null;
   staged: QaStagedDoc | null;
+  outbox: QaOutboxDoc | null;
 }
 
 type TimelineRead =
@@ -116,6 +123,8 @@ interface Compensation {
   previousAwaiting: QaTopic["awaiting"];
   previousUnread: boolean;
   previousSettledAt: number | null;
+  previousWatermark?: number;
+  appliedWatermark?: number;
   resolvedAt: number;
   resolvedCardIds: string[];
   topicRevision: number;
@@ -269,7 +278,13 @@ export function createQaV3Handlers(options: QaV3Options) {
       staged = parseQaStagedDocStrict(rawStaged, agentId);
       if (!staged) throw new QaCodeError("CORRUPT", "问答暂存 metadata 损坏或归属不符，已保留原数据");
     }
-    return { choices, qa, staged };
+    const rawOutbox = metadata[QA_OUTBOX_METADATA_KEY];
+    let outbox: QaOutboxDoc | null = null;
+    if (rawOutbox !== undefined && rawOutbox !== null) {
+      outbox = parseQaOutboxDocStrict(rawOutbox, agentId);
+      if (!outbox) throw new QaCodeError("CORRUPT", "问答待发队列 metadata 损坏或归属不符，已保留原数据");
+    }
+    return { choices, qa, staged, outbox };
   };
 
   const sessionIsRoot = (agent: LiveAgent): boolean => {
@@ -287,6 +302,38 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
     items.sort((a, b) => Number(b.pending) - Number(a.pending) || b.topic.updatedAt - a.topic.updatedAt || b.topic.seq - a.topic.seq);
     return items[0]?.topic.topicId ?? null;
+  };
+
+  /**
+   * R184: compute the monotonic round boundary after explicitly submitting cards.
+   * Never advances past an unsubmitted awaiting card's round; legacy bindings without roundSeq fail closed
+   * (keep the previous watermark) whenever a pending sibling would otherwise be crossed.
+   */
+  const nextConsumedWatermarkForCards = (
+    topic: QaTopic,
+    submittedIds: readonly string[],
+    remainingIds: readonly string[],
+  ): number => {
+    const previous = topic.consumedUpToRoundSeq ?? 0;
+    const bindingRound = new Map<string, number>();
+    for (const binding of topic.cardBindings) {
+      if (typeof binding.roundSeq === "number" && Number.isInteger(binding.roundSeq) && binding.roundSeq >= 1) {
+        bindingRound.set(binding.cardId, Math.min(topic.turnCount, binding.roundSeq));
+      }
+    }
+    let submittedMax = 0;
+    for (const id of submittedIds) {
+      const round = bindingRound.get(id);
+      if (round !== undefined) submittedMax = Math.max(submittedMax, round);
+    }
+    const candidate = submittedMax > 0 ? submittedMax : topic.turnCount;
+    let cap = topic.turnCount;
+    for (const id of remainingIds) {
+      const round = bindingRound.get(id);
+      if (round === undefined) return previous;
+      cap = Math.min(cap, Math.max(0, round - 1));
+    }
+    return Math.max(previous, Math.min(topic.turnCount, candidate, cap));
   };
 
   /** 规范化到期状态：清理 awaiting，settledAt/revision/updatedAt/review 同步；alertRevision 不变。 */
@@ -1000,7 +1047,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         }
       }
       const promotedCards: StoredChoiceCard[] = [];
-      const newBindings: Array<{ cardId: string; callId: string; turnId: string; attachedAt: number }> = [];
+      const newBindings: Array<{ cardId: string; callId: string; turnId: string; attachedAt: number; roundSeq: number }> = [];
+      const nextRoundSeq = (oldTopic?.turnCount ?? 0) + 1;
       for (const pair of livePairs) {
         const draft = pair.draft;
         if (!qaCardIdSchema.safeParse(draft.cardId).success) continue;
@@ -1028,7 +1076,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         };
         nextChoices.cards[draft.cardId] = card;
         promotedCards.push(card);
-        newBindings.push({ cardId: draft.cardId, callId: pair.callId, turnId, attachedAt: at });
+        newBindings.push({ cardId: draft.cardId, callId: pair.callId, turnId, attachedAt: at, roundSeq: nextRoundSeq });
         choicesChanged = true;
       }
       if (promotedCards.length > 0) {
@@ -1036,7 +1084,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         let entriesCards = Object.entries(nextChoices.cards);
         while (entriesCards.length > MAX_CARDS) {
           const evictable = entriesCards
-            .filter(([, c]) => (c.submission !== null && choiceDeliveryOf(c.submission) !== "pending") || c.resolved != null || (c.submission === null && !(c.expiresAt > at)))
+            .filter(([, c]) => (c.submission !== null && choiceDeliveryOf(c.submission) !== "pending" && choiceDeliveryOf(c.submission) !== "queued") || c.resolved != null || (c.submission === null && !(c.expiresAt > at)))
             .filter(([id]) => !promotedCards.some(pc => pc.cardId === id) || !(nextChoices.cards[id]!.expiresAt > at))
             .sort(([, a], [, b]) => a.createdAt - b.createdAt || (a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0))[0];
           if (!evictable) break;
@@ -1085,7 +1133,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         createdAt: isNew ? at : oldTopic!.createdAt, updatedAt: topicUpdatedAt,
         settledAt: null, revision: (oldTopic?.revision ?? 0) + 1,
         unreadAssistant, awaiting: awaiting ? { cardIds: awaiting.cardIds, expiresAt: Math.max(awaiting.expiresAt, topicUpdatedAt) } : null,
-        turnCount: (oldTopic?.turnCount ?? 0) + 1, turnIds, lastAssistantTurnId, cardBindings: bindings,
+        turnCount: nextRoundSeq, turnIds, lastAssistantTurnId, cardBindings: bindings,
+        ...(typeof oldTopic?.consumedUpToRoundSeq === "number" ? { consumedUpToRoundSeq: oldTopic.consumedUpToRoundSeq } : {}),
       };
       const topics = { ...work.topics, [topicId]: newTopic };
       const alertRevision = work.review.alertRevision + 1;
@@ -1118,7 +1167,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const alreadyTopic = Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId) || t.lastAssistantTurnId === turnId);
       if (alreadyTopic) {
         try {
-          const alreadyRound: ArchivedRound = { ...archivedContent, producedAt: committed.qa.updatedAt };
+          const alreadyRound: ArchivedRound = { ...archivedContent, producedAt: committed.qa.updatedAt, roundSeq: alreadyTopic.turnCount };
           await archive.appendRound(agentId, alreadyTopic.topicId, alreadyRound, committed.qa.updatedAt, {
             committed: true, topicCreatedAt: alreadyTopic.createdAt,
           });
@@ -1132,7 +1181,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     // R145-r4：setMetadata 成功是唯一权威真相；事务内权威时间 producedAt + 显式 committed/topicCreatedAt 标记写穿全量归档。
     if (committedTopic) {
       try {
-        const committedRound: ArchivedRound = { ...archivedContent, producedAt: committed.commitAt };
+        const committedRound: ArchivedRound = { ...archivedContent, producedAt: committed.commitAt, roundSeq: committedTopic.turnCount };
         await archive.appendRound(agentId, committedTopic.topicId, committedRound, committed.qa.updatedAt, {
           committed: true, topicCreatedAt: committedTopic.createdAt,
         });
@@ -1393,6 +1442,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!snap) return;
     let docs: Docs;
     try { docs = readDocs(snap.metadata, agentId); } catch (error) { warn("问答恢复扫描发现损坏 metadata（保持原状）", error); return; }
+    if (docs.outbox?.jobs.some(job => job.status === "queued")) outboxWorker.wake(agentId);
     const drafts = docs.staged?.drafts ?? [];
     const marks = docs.staged?.marks ?? [];
     const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
@@ -1492,9 +1542,15 @@ export function createQaV3Handlers(options: QaV3Options) {
     const run = (async () => {
       try {
         const agents = await listAgents();
+        const queuedOutboxAgents: string[] = [];
         for (const agent of agents) {
           if (disposed) break;
           const meta = agent.metadata ?? {};
+          try {
+            const rawOutbox = meta[QA_OUTBOX_METADATA_KEY];
+            const outbox = rawOutbox !== undefined && rawOutbox !== null ? parseQaOutboxDocStrict(rawOutbox, agent.id) : null;
+            if (outbox?.jobs.some(job => job.status === "queued")) queuedOutboxAgents.push(agent.id);
+          } catch { /* corrupt outbox is left untouched; explicit control reads remain fail-closed */ }
           const hasStaged = Object.hasOwn(meta, QA_STAGED_METADATA_KEY) && meta[QA_STAGED_METADATA_KEY] !== null && meta[QA_STAGED_METADATA_KEY] !== undefined;
           let hasJournal = false;
           try { hasJournal = (await archive.loadJournal(agent.id)) !== null; } catch { /* ignore */ }
@@ -1503,6 +1559,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           if (disposed) break;
           if (hasJournal) await recoverJournalTurns(agent.id).catch(error => warn("问答 journal 恢复失败（非致命）", error));
         }
+        if (!disposed && queuedOutboxAgents.length > 0) outboxWorker.recover(queuedOutboxAgents);
       } catch (error) {
         warn("问答恢复扫描枚举会话失败（非致命）", error);
       }
@@ -1687,6 +1744,13 @@ export function createQaV3Handlers(options: QaV3Options) {
   ): Promise<{ effectiveTopic: ArchivedTopic | null; allowedCount: number; initialAllowedCount: number; backfilled: number; unavailable: number }> => {
     const writeThrough = opts.writeThrough !== false;
     const tailTurnIds = [...topic.turnIds];
+    const ordinalFromTail = (turnId: string): number | undefined => {
+      // turnIds is the chronological hot tail (last <=8 admitted rounds); recover its 1-based round ordinal.
+      let idx = -1;
+      for (let i = tailTurnIds.length - 1; i >= 0; i -= 1) if (tailTurnIds[i] === turnId) { idx = i; break; }
+      if (idx < 0) return undefined;
+      return Math.min(topic.turnCount, Math.max(1, topic.turnCount - (tailTurnIds.length - 1 - idx)));
+    };
     let archivedTopic: ArchivedTopic | null = null;
     try { archivedTopic = await archive.loadTopic(agentId, topic.topicId); } catch { archivedTopic = null; }
     const archivedRawRounds = archivedTopic?.rounds ?? [];
@@ -1694,16 +1758,23 @@ export function createQaV3Handlers(options: QaV3Options) {
     // 旧 r1 无标记幽灵残片（无论 producedAt 多晚）与同号旧主题代际遗留 100% 隔离，绝不使用时间戳比较。
     const archivedRounds = archivedRawRounds.filter(r => isCommittedArchiveRound(r, topic.createdAt));
     const initialAllowedCount = archivedRounds.length;
-    const effectiveRounds: ArchivedRound[] = archivedRounds.map(r => ({ ...r }));
+    const effectiveRounds: ArchivedRound[] = archivedRounds.map((r, index) => {
+      const explicit = typeof r.roundSeq === "number" && Number.isInteger(r.roundSeq) && r.roundSeq >= 1
+        ? Math.min(topic.turnCount, r.roundSeq) : undefined;
+      const ordinal = explicit ?? ordinalFromTail(r.turnId) ?? Math.min(topic.turnCount, index + 1);
+      return { ...r, roundSeq: Math.max(1, ordinal) };
+    });
     const seen = new Set(effectiveRounds.map(r => r.turnId));
     let backfilled = 0;
     let unavailable = 0;
-    for (const turnId of tailTurnIds) {
+    for (let tailIndex = 0; tailIndex < tailTurnIds.length; tailIndex += 1) {
+      const turnId = tailTurnIds[tailIndex]!;
       if (seen.has(turnId)) continue;
       const read = await readTurnEntries(agentId, turnId);
       if (read.status !== "found") { unavailable += 1; continue; }
       const turn = extractTurnContext(read.entries, turnId);
-      const round: ArchivedRound = { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser };
+      const roundSeq = Math.min(topic.turnCount, Math.max(1, topic.turnCount - (tailTurnIds.length - 1 - tailIndex)));
+      const round: ArchivedRound = { turnId, producedAt: topic.updatedAt, roundSeq, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser };
       const idx = effectiveRounds.findIndex(r => r.turnId === turnId);
       if (idx >= 0) effectiveRounds[idx] = round; else effectiveRounds.push(round);
       seen.add(turnId);
@@ -1741,7 +1812,22 @@ export function createQaV3Handlers(options: QaV3Options) {
       };
     }
     const cards = docs.choices?.cards;
-    const rendered = renderArchivedTopic(effectiveTopic, cards);
+    // R184 round-level consumption boundary: strictly hide rounds at/below the persisted watermark.
+    const consumedUpTo = typeof topic.consumedUpToRoundSeq === "number" ? topic.consumedUpToRoundSeq : 0;
+    const visibleRounds = effectiveTopic.rounds.filter(round => (round.roundSeq ?? 0) > consumedUpTo);
+    if (visibleRounds.length === 0) {
+      const source = backfilled > 0 ? (initialAllowedCount > 0 ? "mixed" as const : "timeline" as const) : "archive" as const;
+      return {
+        ok: true, action: "get_topic", topicMeta: metaOf(topic), rounds: [], nextCursor: null,
+        source, contextComplete: unavailable === 0,
+      };
+    }
+    const visibleTopic: ArchivedTopic = {
+      ...effectiveTopic,
+      allTurnIds: visibleRounds.map(round => round.turnId),
+      rounds: visibleRounds,
+    };
+    const rendered = renderArchivedTopic(visibleTopic, cards);
     const start = cursorRaw !== undefined ? Number(cursorRaw) : 0;
     if (!Number.isInteger(start) || start < 0 || start > rendered.rounds.length) {
       return { ok: false, code: "INVALID_ARGUMENT", error: "分页游标无效" };
@@ -1758,7 +1844,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       index += 1;
     }
     const nextCursor = index < rendered.rounds.length ? String(index) : null;
-    const contextComplete = unavailable === 0 && rendered.rounds.length >= resolved.allowedCount;
+    const contextComplete = unavailable === 0 && rendered.rounds.length >= visibleRounds.length;
     const source = backfilled > 0 ? (initialAllowedCount > 0 ? "mixed" as const : "timeline" as const) : "archive" as const;
     void context;
     return { ok: true, action: "get_topic", topicMeta: metaOf(topic), rounds: page, nextCursor, source, contextComplete };
@@ -1785,8 +1871,15 @@ export function createQaV3Handlers(options: QaV3Options) {
       const read = await readTurnEntries(agentId, turnId);
       if (read.status !== "found") { missing += 1; continue; }
       const turn = extractTurnContext(read.entries, turnId);
+      const existingRound = validArchivedRounds.find(r => r.turnId === turnId);
+      const tailIndex = [...topic.turnIds].lastIndexOf(turnId);
+      const roundSeq = typeof existingRound?.roundSeq === "number"
+        ? Math.min(topic.turnCount, Math.max(1, existingRound.roundSeq))
+        : tailIndex >= 0
+          ? Math.min(topic.turnCount, Math.max(1, topic.turnCount - (topic.turnIds.length - 1 - tailIndex)))
+          : Math.min(topic.turnCount, Math.max(1, validArchivedRounds.findIndex(r => r.turnId === turnId) + 1));
       try {
-        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt, { committed: true, topicCreatedAt: topic.createdAt });
+        await archive.appendRound(agentId, topicId, { turnId, producedAt: topic.updatedAt, roundSeq, user: turn.user, assistant: turn.assistant, hasRealUser: turn.hasRealUser }, topic.updatedAt, { committed: true, topicCreatedAt: topic.createdAt });
         refreshed += 1;
       } catch { missing += 1; }
     }
@@ -1818,7 +1911,11 @@ export function createQaV3Handlers(options: QaV3Options) {
         }
         return { kind: "ok" as const, doc: work, topicRevision: target.revision };
       }
-      target = { ...target, unreadAssistant: false, settledAt: at, revision: target.revision + 1 };
+      const consumedUpToRoundSeq = Math.max(target.consumedUpToRoundSeq ?? 0, target.turnCount);
+      target = {
+        ...target, unreadAssistant: false, settledAt: at, revision: target.revision + 1,
+        ...(consumedUpToRoundSeq > 0 ? { consumedUpToRoundSeq } : {}),
+      };
       const updated = Math.max(at, work.updatedAt + 1, target.updatedAt + 1);
       target.updatedAt = updated;
       const topics = { ...work.topics, [topicId]: target };
@@ -1974,13 +2071,14 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 
   /**
-   * R174 r2: apply one atomic batch to QA state.
+   * R174 r2 + R184: apply one atomic batch to QA state and return exact topic snapshots for the durable outbox.
    *  - submitted card ids are removed ONLY from topics whose effective awaiting contains them; sibling pending cards,
    *    including cards in the same topic, stay pending; a topic settles only when no pending card remains;
+   *  - each explicitly consumed topic advances its monotonic round watermark to the completed latest round, never
+   *    past an unsubmitted awaiting sibling's round;
    *  - consumeUnreadUpToSeq is only an upper bound: every visible pure-Q&A entry (awaiting === null) up to it
-   *    flips its OWN unreadAssistant bit to false; it NEVER clears or alters a topic that still has pending cards;
-   *  - readUpToSeq is recomputed by TCP cumulative ACK over the contiguous already-read pure prefix, so submitting
-   *    or consuming a later entry can never skip or hide an earlier genuinely unread pure-Q&A entry.
+   *    flips its OWN unreadAssistant bit to false and advances its round watermark; it NEVER clears a pending topic;
+   *  - readUpToSeq is recomputed by TCP cumulative ACK over the contiguous already-read pure prefix.
    */
   const applyBatchQaState = (
     stored: QaDoc,
@@ -1988,7 +2086,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     choicesDoc: ChoicesDoc | null,
     cursor: number | undefined,
     at: number,
-  ): { doc: QaDoc; changed: boolean; topicRevision: number } => {
+  ): { doc: QaDoc; changed: boolean; topicRevision: number; effects: QaOutboxTopicEffect[] } => {
     const normalized = normalizeForNow(stored, at);
     const work = normalized.doc;
     const submittedTopicIds = new Set<string>();
@@ -1998,13 +2096,21 @@ export function createQaV3Handlers(options: QaV3Options) {
       }
     }
     const topics: Record<string, QaTopic> = { ...work.topics };
+    const effects: QaOutboxTopicEffect[] = [];
     let anyTopicChanged = false;
     let maxUpdated = work.updatedAt;
     for (const [topicId, original] of Object.entries(work.topics)) {
       let topic = original;
+      const previousWatermark = original.consumedUpToRoundSeq ?? 0;
+      const previousUnreadAssistant = original.unreadAssistant === true;
+      const previousSettledAt = original.settledAt;
+      const previousAwaitingCardIds = [...(original.awaiting?.cardIds ?? [])];
+      let submittedHere: string[] = [];
+      let appliedWatermark = previousWatermark;
       let topicChanged = false;
       if (submittedTopicIds.has(topicId)) {
-        const remaining = (topic.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id)).filter(id => {
+        submittedHere = (original.awaiting?.cardIds ?? []).filter(id => submittedIds.has(id));
+        const remaining = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id)).filter(id => {
           const card = choicesDoc?.cards[id];
           if (!card) return false;
           const state = deriveChoiceCardView(card, at, choicesDoc?.archivedAt !== null).state;
@@ -2015,32 +2121,42 @@ export function createQaV3Handlers(options: QaV3Options) {
           const card = choicesDoc?.cards[id];
           if (card && card.expiresAt > expiresAt) expiresAt = card.expiresAt;
         }
-        const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
+        const updated = Math.max(at, work.updatedAt + 1, original.updatedAt + 1);
+        appliedWatermark = nextConsumedWatermarkForCards(original, submittedHere, remaining);
         topic = {
-          ...topic,
+          ...original,
           awaiting: remaining.length > 0 ? { cardIds: remaining, expiresAt: Math.max(expiresAt, updated + 1) } : null,
           unreadAssistant: false,
           settledAt: remaining.length > 0 ? null : at,
-          revision: topic.revision + 1,
+          revision: original.revision + 1,
           updatedAt: updated,
+          ...(appliedWatermark > 0 ? { consumedUpToRoundSeq: appliedWatermark } : {}),
         };
         topicChanged = true;
-      } else if (cursor !== undefined && qaEntrySeqOf(topic) <= cursor && topic.awaiting === null && topic.unreadAssistant) {
-        const updated = Math.max(at, work.updatedAt + 1, topic.updatedAt + 1);
-        topic = { ...topic, unreadAssistant: false, settledAt: topic.settledAt ?? at, revision: topic.revision + 1, updatedAt: updated };
+      } else if (cursor !== undefined && qaEntrySeqOf(original) <= cursor && original.awaiting === null && original.unreadAssistant) {
+        const updated = Math.max(at, work.updatedAt + 1, original.updatedAt + 1);
+        appliedWatermark = Math.max(previousWatermark, original.turnCount);
+        topic = {
+          ...original, unreadAssistant: false, settledAt: original.settledAt ?? at, revision: original.revision + 1, updatedAt: updated,
+          ...(appliedWatermark > 0 ? { consumedUpToRoundSeq: appliedWatermark } : {}),
+        };
         topicChanged = true;
       }
       if (topicChanged) {
         topics[topicId] = topic;
         anyTopicChanged = true;
         maxUpdated = Math.max(maxUpdated, topic.updatedAt);
+        effects.push({
+          topicId, previousWatermark, appliedWatermark, previousUnreadAssistant, previousSettledAt,
+          previousAwaitingCardIds, submittedCardIds: submittedHere,
+        });
       }
     }
     const previousCursor = qaReadUpToSeq(work);
     const nextCursor = nextQaReadUpToSeqPrefix({ topics, readUpToSeq: previousCursor });
     const cursorChanged = nextCursor !== previousCursor;
     if (!anyTopicChanged && !cursorChanged) {
-      return { doc: normalized.changed ? work : stored, changed: normalized.changed, topicRevision: Math.max(1, ...Object.values(work.topics).map(t => t.revision)) };
+      return { doc: normalized.changed ? work : stored, changed: normalized.changed, topicRevision: Math.max(1, ...Object.values(work.topics).map(t => t.revision)), effects };
     }
     const updatedAt = Math.max(maxUpdated, work.updatedAt + 1);
     let next: QaDoc = {
@@ -2056,7 +2172,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     next.review = deriveReview(next, next.updatedAt, work.review.alertRevision);
     assertQaDocSize(next);
     const validated = qaDocSchema.parse(next);
-    return { doc: validated, changed: true, topicRevision: Math.max(1, ...Object.values(validated.topics).map(t => t.revision)) };
+    return { doc: validated, changed: true, topicRevision: Math.max(1, ...Object.values(validated.topics).map(t => t.revision)), effects };
   };
 
   /**
@@ -2099,65 +2215,546 @@ export function createQaV3Handlers(options: QaV3Options) {
     consumeUnreadUpToSeq: input.consumeUnreadUpToSeq ?? null,
   });
 
+  /* --------------------------- R184 durable outbox + background FIFO --------------------------- */
+
+  const appendOutboxJob = (
+    existing: QaOutboxDoc | null,
+    agentId: string,
+    draft: {
+      kind: "cards" | "text";
+      messageId: string;
+      queuedPayloadText: string;
+      createdAt: number;
+      submittedAt: number;
+      cardIds: string[];
+      consumeUnreadUpToSeq?: number;
+      previousReadUpToSeq?: number;
+      appliedReadUpToSeq?: number;
+      followTopicId?: string;
+      payloadHash?: string;
+      topicEffects: QaOutboxTopicEffect[];
+      recovery?: QaOutboxRecovery;
+    },
+  ): { doc: QaOutboxDoc; job: QaOutboxJob } => {
+    if (!existing) existing = newQaOutboxDoc(agentId);
+    if (existing.agentId !== agentId) throw new QaCodeError("CORRUPT", "问答待发队列归属不符");
+    const jobs = existing.jobs.map(job => ({ ...job }));
+    // Bounded terminal history: drop oldest non-queued jobs first; never drop a still-queued delivery.
+    while (jobs.length >= QA_OUTBOX_MAX_JOBS) {
+      let oldestIndex = -1;
+      let oldestOrder = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < jobs.length; i += 1) {
+        if (jobs[i]!.status === "queued") continue;
+        if (jobs[i]!.order < oldestOrder) { oldestOrder = jobs[i]!.order; oldestIndex = i; }
+      }
+      if (oldestIndex < 0) break;
+      jobs.splice(oldestIndex, 1);
+    }
+    if (jobs.filter(job => job.status === "queued").length >= QA_OUTBOX_MAX_QUEUED_JOBS) {
+      throw new QaCodeError("BUSY", "待发队列已满，请稍候再试");
+    }
+    const seq = existing.nextSeq + 1;
+    if (seq > QA_LIMITS.maxTopicSeq) throw new QaCodeError("CAPACITY", "待发队列序号已达上限");
+    const job = qaOutboxJobSchema.parse({
+      jobId: `qj-${seq}`, order: seq, kind: draft.kind, messageId: draft.messageId,
+      queuedPayloadText: draft.queuedPayloadText, createdAt: draft.createdAt, submittedAt: draft.submittedAt,
+      status: "queued", attempts: 0, cardIds: [...draft.cardIds],
+      ...(draft.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: draft.consumeUnreadUpToSeq } : {}),
+      ...(draft.previousReadUpToSeq !== undefined ? { previousReadUpToSeq: draft.previousReadUpToSeq } : {}),
+      ...(draft.appliedReadUpToSeq !== undefined ? { appliedReadUpToSeq: draft.appliedReadUpToSeq } : {}),
+      ...(draft.followTopicId !== undefined ? { followTopicId: draft.followTopicId } : {}),
+      ...(draft.payloadHash !== undefined ? { payloadHash: draft.payloadHash } : {}),
+      ...(draft.recovery !== undefined ? { recovery: qaOutboxRecoverySchema.parse(draft.recovery) } : {}),
+      topicEffects: draft.topicEffects.map(effect => ({
+        ...effect,
+        previousAwaitingCardIds: [...effect.previousAwaitingCardIds],
+        submittedCardIds: [...effect.submittedCardIds],
+      })),
+    });
+    const doc = qaOutboxDocSchema.parse({
+      version: 1, agentId, nextSeq: seq,
+      updatedAt: Math.max(draft.createdAt, existing.updatedAt, job.createdAt),
+      jobs: [...jobs, job],
+    });
+    return { doc, job };
+  };
+
+  const readPersistedOutbox = async (agentId: string): Promise<QaOutboxDoc | null> => {
+    const snap = await refreshAgent(agentId);
+    if (!snap) return null;
+    const raw = snap.metadata[QA_OUTBOX_METADATA_KEY];
+    if (raw === undefined || raw === null) return null;
+    return parseQaOutboxDocStrict(raw, agentId);
+  };
+
+  /**
+   * Pure-text idempotency window (wall clock, process memory): a simultaneous double click while the job is still
+   * queued is always merged; after it is sent only a rapid replay whose consumed topics still equal this job's
+   * applied state is merged. A genuinely new unread round (or a later deliberate identical follow-up) becomes a
+   * fresh attempt instead of being swallowed forever by a deterministic messageId/hash match.
+   */
+  const recentSentTextReplays = new Map<string, number>();
+  const RECENT_SENT_TEXT_REPLAY_MS = 2000;
+  const recentTextReplayKey = (agentId: string, job: Pick<QaOutboxJob, "messageId" | "payloadHash">): string =>
+    `${agentId}\u0000${job.messageId}\u0000${job.payloadHash ?? ""}`;
+  const rememberRecentTextReplay = (agentId: string, job: QaOutboxJob): void => {
+    if (job.kind !== "text") return;
+    const key = recentTextReplayKey(agentId, job);
+    recentSentTextReplays.delete(key);
+    recentSentTextReplays.set(key, Date.now());
+    while (recentSentTextReplays.size > 256) {
+      const oldest = recentSentTextReplays.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      recentSentTextReplays.delete(oldest);
+    }
+  };
+  const wasRecentlySentTextReplay = (agentId: string, job: QaOutboxJob): boolean => {
+    const at = recentSentTextReplays.get(recentTextReplayKey(agentId, job));
+    return at !== undefined && Date.now() - at >= 0 && Date.now() - at <= RECENT_SENT_TEXT_REPLAY_MS;
+  };
+  const pureTextConsumptionStillMatches = (job: QaOutboxJob, doc: QaDoc): boolean => {
+    for (const effect of job.topicEffects) {
+      const topic = doc.topics[effect.topicId];
+      if (!topic) return false;
+      if (topic.turnCount !== effect.appliedWatermark) return false;
+      if ((topic.consumedUpToRoundSeq ?? 0) !== effect.appliedWatermark) return false;
+      if (topic.unreadAssistant) return false;
+      if (topic.awaiting !== null) return false;
+    }
+    return true;
+  };
+  const recoveryIntentKey = (recovery: QaOutboxRecovery | undefined): string | undefined => {
+    if (!recovery) return undefined;
+    return JSON.stringify({
+      followText: recovery.followText ?? "",
+      annotations: (recovery.annotations ?? []).map(item => ({
+        question: item.question,
+        anchor: [item.anchor.messageId, item.anchor.rowId, item.anchor.start, item.anchor.end, item.anchor.quote, item.anchor.prefix, item.anchor.suffix],
+      })),
+    });
+  };
+
+  /** Persist delivery success: outbox queued->sent + matching card submissions queued->sent in one metadata write. */
+  const markQueuedJobSent = async (agentId: string, job: QaOutboxJob): Promise<boolean> => {
+    return await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) return false;
+      const docs = readDocs(fresh.metadata, agentId);
+      if (!docs.outbox) return false;
+      const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
+      if (index < 0) return false;
+      const current = docs.outbox.jobs[index]!;
+      if (current.status === "sent") return true;
+      if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
+      const at = now();
+      const patch: Record<string, unknown> = {};
+      let nextChoices: ChoicesDoc | null = docs.choices;
+      if (docs.choices && current.cardIds.length > 0) {
+        const cards = { ...docs.choices.cards };
+        let choicesChanged = false;
+        for (const cardId of current.cardIds) {
+          const card = cards[cardId];
+          const submission = card?.submission;
+          if (!card || !submission || submission.messageId !== current.messageId) continue;
+          if (choiceDeliveryOf(submission) !== "queued") continue;
+          cards[cardId] = { ...card, submission: { ...submission, delivery: "sent", sendFailed: false } };
+          choicesChanged = true;
+        }
+        if (choicesChanged) {
+          nextChoices = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt) });
+          patch[CHOICES_METADATA_KEY] = nextChoices;
+        }
+      }
+      const { nextAttemptAt: _dropNextAttemptAt, ...rest } = current;
+      const sentJob: QaOutboxJob = { ...rest, status: "sent", sentAt: at };
+      const nextOutbox = qaOutboxDocSchema.parse({
+        ...docs.outbox, updatedAt: Math.max(at, docs.outbox.updatedAt),
+        jobs: docs.outbox.jobs.map((candidate, i) => i === index ? sentJob : candidate),
+      });
+      patch[QA_OUTBOX_METADATA_KEY] = nextOutbox;
+      await t.write(patch);
+      if (current.kind === "text") rememberRecentTextReplay(agentId, sentJob);
+      return true;
+    });
+  };
+
+  const recordQueuedRetry = async (
+    agentId: string, job: QaOutboxJob, nextAttempts: number, nextAttemptAt: number,
+  ): Promise<boolean> => {
+    return await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) return false;
+      const docs = readDocs(fresh.metadata, agentId);
+      if (!docs.outbox) return false;
+      const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
+      if (index < 0) return false;
+      const current = docs.outbox.jobs[index]!;
+      if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
+      if (current.attempts !== job.attempts) return false;
+      const nextOutbox = qaOutboxDocSchema.parse({
+        ...docs.outbox, updatedAt: Math.max(now(), docs.outbox.updatedAt),
+        jobs: docs.outbox.jobs.map((candidate, i) => i === index ? { ...current, attempts: nextAttempts, nextAttemptAt } : candidate),
+      });
+      await t.write({ [QA_OUTBOX_METADATA_KEY]: nextOutbox });
+      return true;
+    });
+  };
+
+  /**
+   * Terminal failure rollback: in ONE metadata transaction flip matching card submissions queued->send_failed,
+   * restore every affected topic's awaiting/unread/watermark from the persisted pre-consumption snapshot, and
+   * persist the failed outbox record. All user-entered options/notes/supplement remain intact for manual retry.
+   */
+  const markQueuedJobFailed = async (
+    agentId: string, job: QaOutboxJob, reason: string, error: unknown,
+  ): Promise<boolean> => {
+    return await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) return false;
+      const docs = readDocs(fresh.metadata, agentId);
+      if (!docs.outbox) return false;
+      const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
+      if (index < 0) return false;
+      const current = docs.outbox.jobs[index]!;
+      if (current.status === "sent" || current.status === "failed") return false;
+      if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
+      const at = now();
+      const patch: Record<string, unknown> = {};
+      let nextChoices: ChoicesDoc | null = docs.choices;
+      if (docs.choices) {
+        let choicesChanged = false;
+        const cards = { ...docs.choices.cards };
+        for (const cardId of current.cardIds) {
+          const card = cards[cardId];
+          const submission = card?.submission;
+          if (!card || !submission || submission.messageId !== current.messageId) continue;
+          if (choiceDeliveryOf(submission) !== "queued") continue;
+          cards[cardId] = { ...card, submission: { ...submission, delivery: "failed", sendFailed: true } };
+          choicesChanged = true;
+        }
+        if (choicesChanged) {
+          nextChoices = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt) });
+          patch[CHOICES_METADATA_KEY] = nextChoices;
+        }
+      }
+      if (docs.qa && docs.qa.archivedAt === null) {
+        const normalized = normalizeForNow(docs.qa, at).doc;
+        const topics: Record<string, QaTopic> = { ...normalized.topics };
+        let anyTopicChanged = false;
+        let maxUpdated = normalized.updatedAt;
+        for (const effect of current.topicEffects) {
+          const original = topics[effect.topicId];
+          if (!original) continue;
+          let next: QaTopic = { ...original };
+          let changed = false;
+          const currentWatermark = original.consumedUpToRoundSeq ?? 0;
+          if (effect.submittedCardIds.length > 0) {
+            // Re-attach the failed cards together with any sibling still pending, preserving original order.
+            const restored: string[] = [];
+            let maxExpires = 0;
+            const consider = (id: string): void => {
+              if (restored.includes(id)) return;
+              const card = nextChoices?.cards[id];
+              if (!card) return;
+              const state = deriveChoiceCardView(card, at, false).state;
+              if (state !== "awaiting" && state !== "send_failed") return;
+              restored.push(id);
+              if (card.expiresAt > maxExpires) maxExpires = card.expiresAt;
+            };
+            for (const id of effect.previousAwaitingCardIds) consider(id);
+            for (const id of original.awaiting?.cardIds ?? []) consider(id);
+            // Independent sibling jobs may fail in any order: canonical presentation order is the topic's binding order.
+            const bindingOrder = new Map(original.cardBindings.map((binding, order) => [binding.cardId, order]));
+            restored.sort((a, b) => (bindingOrder.get(a) ?? Number.MAX_SAFE_INTEGER) - (bindingOrder.get(b) ?? Number.MAX_SAFE_INTEGER));
+            const awaitingIds = restored.slice(0, QA_LIMITS.maxAwaitingCardsPerTopic);
+            if (awaitingIds.length > 0) {
+              // Even if an independently queued sibling submission already advanced the watermark past this round,
+              // a failed card restored to awaiting caps the boundary at (pending round - 1). Unknown legacy binding
+              // round fails closed to this job's pre-consumption snapshot. Never leave a restored awaiting card behind
+              // a watermark that would hide its round context on get_topic.
+              let cappedWatermark = currentWatermark;
+              let allBindingsKnown = true;
+              for (const id of awaitingIds) {
+                const binding = original.cardBindings.find(candidate => candidate.cardId === id);
+                if (typeof binding?.roundSeq !== "number") { allBindingsKnown = false; break; }
+                cappedWatermark = Math.min(cappedWatermark, Math.max(0, binding.roundSeq - 1));
+              }
+              if (!allBindingsKnown) cappedWatermark = Math.min(cappedWatermark, effect.previousWatermark);
+              if (cappedWatermark !== currentWatermark || (cappedWatermark === 0 && next.consumedUpToRoundSeq !== undefined)) {
+                if (cappedWatermark > 0) next.consumedUpToRoundSeq = cappedWatermark;
+                else delete next.consumedUpToRoundSeq;
+                changed = true;
+              }
+              const updated = Math.max(at, normalized.updatedAt + 1, original.updatedAt + 1);
+              next.awaiting = { cardIds: awaitingIds, expiresAt: Math.max(maxExpires, updated + 1, at + 1) };
+              next.unreadAssistant = next.unreadAssistant || effect.previousUnreadAssistant;
+              next.settledAt = null;
+              changed = true;
+            } else if (currentWatermark === effect.appliedWatermark && effect.previousWatermark !== effect.appliedWatermark) {
+              // Defensive fallback when no failed card could be reattached (e.g. superseded choices): compensate snapshot.
+              if (effect.previousWatermark > 0) next.consumedUpToRoundSeq = effect.previousWatermark;
+              else delete next.consumedUpToRoundSeq;
+              changed = true;
+            }
+          } else {
+            // Pure text / annotation consumption: re-light unread for the topics whose cursor was rolled back.
+            if (currentWatermark === effect.appliedWatermark && effect.previousUnreadAssistant && !next.unreadAssistant) {
+              next.unreadAssistant = true;
+              next.settledAt = null;
+              changed = true;
+            }
+            if (currentWatermark === effect.appliedWatermark && effect.previousWatermark !== effect.appliedWatermark) {
+              if (effect.previousWatermark > 0) next.consumedUpToRoundSeq = effect.previousWatermark;
+              else delete next.consumedUpToRoundSeq;
+              changed = true;
+            }
+          }
+          if (changed) {
+            const updated = Math.max(at, normalized.updatedAt + 1, original.updatedAt + 1);
+            next.revision = original.revision + 1;
+            next.updatedAt = updated;
+            maxUpdated = Math.max(maxUpdated, updated);
+            topics[effect.topicId] = next;
+            anyTopicChanged = true;
+          }
+        }
+        if (anyTopicChanged) {
+          let nextQa: QaDoc = {
+            ...normalized, topics, revision: normalized.revision + 1,
+            updatedAt: Math.max(maxUpdated, normalized.updatedAt + 1, at),
+          };
+          if (current.previousReadUpToSeq !== undefined && current.appliedReadUpToSeq !== undefined
+            && qaReadUpToSeq(normalized) === current.appliedReadUpToSeq) {
+            nextQa.readUpToSeq = current.previousReadUpToSeq;
+          }
+          nextQa.review = deriveReview(nextQa, nextQa.updatedAt, normalized.review.alertRevision);
+          assertQaDocSize(nextQa);
+          const validated = qaDocSchema.parse(nextQa);
+          patch[QA_TOPICS_METADATA_KEY] = validated;
+        }
+      }
+      const failureReason = sanitizeText(reason === "retry_exhausted" ? "自动重试耗尽，已回翻待重试" : "宿主确定性拒绝，已回翻待重试").slice(0, 500);
+      const { nextAttemptAt: _dropNextAttemptAt, ...rest } = current;
+      const failedJob: QaOutboxJob = { ...rest, status: "failed", failedAt: at, failureReason };
+      const nextOutbox = qaOutboxDocSchema.parse({
+        ...docs.outbox, updatedAt: Math.max(at, docs.outbox.updatedAt),
+        jobs: docs.outbox.jobs.map((candidate, i) => i === index ? failedJob : candidate),
+      });
+      patch[QA_OUTBOX_METADATA_KEY] = nextOutbox;
+      await t.write(patch);
+      warn("问答后台投递失败，已原子回翻为可重试状态", error);
+      return true;
+    });
+  };
+
+  /**
+   * Late transport success after our bounded wait already timed out. If the job is still queued converge to sent;
+   * if it was terminally rolled back, re-apply the original consumption and mark matching failed/queued retries
+   * sent so the already-accepted host message is never sent a second time.
+   */
+  const reconcileLateQueuedSuccess = async (agentId: string, job: QaOutboxJob): Promise<void> => {
+    if (disposed) return;
+    try {
+      if (await markQueuedJobSent(agentId, job)) return;
+    } catch (error) { warn("队列迟到成功收敛为 sent 失败（将尝试失败态补偿）", error); }
+    const converged = await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) return;
+      const docs = readDocs(fresh.metadata, agentId);
+      if (!docs.outbox) return;
+      const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
+      if (index < 0) return;
+      const current = docs.outbox.jobs[index]!;
+      if (current.status === "sent") return;
+      if (current.status !== "failed") return;
+      if (current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return;
+      const at = now();
+      let nextChoices: ChoicesDoc | null = docs.choices;
+      if (docs.choices && current.cardIds.length > 0) {
+        const cards = { ...docs.choices.cards };
+        let choicesChanged = false;
+        for (const cardId of current.cardIds) {
+          const card = cards[cardId];
+          const submission = card?.submission;
+          // A different messageId means the user already edited/re-attempted; the old attempt must not overwrite it.
+          if (card && submission && submission.messageId !== current.messageId) return;
+        }
+        for (const cardId of current.cardIds) {
+          const card = cards[cardId];
+          const submission = card?.submission;
+          if (!card || !submission || submission.messageId !== current.messageId) continue;
+          if (choiceDeliveryOf(submission) === "sent") continue;
+          cards[cardId] = { ...card, submission: { ...submission, delivery: "sent", sendFailed: false } };
+          choicesChanged = true;
+        }
+        if (choicesChanged) {
+          nextChoices = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt) });
+        }
+      }
+      const patch: Record<string, unknown> = {};
+      if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
+      if (docs.qa && docs.qa.archivedAt === null) {
+        const applied = applyBatchQaState(
+          docs.qa, new Set(current.cardIds), nextChoices, current.consumeUnreadUpToSeq, at,
+        );
+        if (applied.changed) patch[QA_TOPICS_METADATA_KEY] = applied.doc;
+      }
+      const sentAt = at;
+      const reconciledJobs: QaOutboxJob[] = [];
+      const nextJobs = docs.outbox.jobs.map(candidate => {
+        // Every attempt on this exact host idempotency key + byte-identical payload converges, regardless of
+        // whether an earlier/later same-key manual retry is still queued or already exhausted to failed locally.
+        // A failed retry record must never keep prompting the user for a message the host has actually delivered.
+        const sameAttempt = candidate.jobId === current.jobId
+          || (candidate.messageId === current.messageId && candidate.queuedPayloadText === current.queuedPayloadText);
+        if (!sameAttempt) return candidate;
+        if (candidate.status === "sent") { reconciledJobs.push(candidate); return candidate; }
+        const { nextAttemptAt: _dropNextAttemptAt, failedAt: _dropFailedAt, failureReason: _dropFailureReason, ...rest } = candidate;
+        const sent: QaOutboxJob = { ...rest, status: "sent", sentAt };
+        reconciledJobs.push(sent);
+        return sent;
+      });
+      patch[QA_OUTBOX_METADATA_KEY] = qaOutboxDocSchema.parse({
+        ...docs.outbox, updatedAt: Math.max(at, docs.outbox.updatedAt), jobs: nextJobs,
+      });
+      await t.write(patch);
+      return reconciledJobs;
+    });
+    for (const convergedJob of converged ?? []) {
+      if (convergedJob.kind === "text") rememberRecentTextReplay(agentId, convergedJob);
+    }
+  };
+
+  const outboxWorker = createQaOutboxWorker({
+    readNextQueued: async (agentId) => {
+      const doc = await readPersistedOutbox(agentId);
+      if (!doc) return null;
+      const queued = doc.jobs.filter(job => job.status === "queued").sort((a, b) => a.order - b.order);
+      return queued[0] ?? null;
+    },
+    hasQueued: async (agentId) => {
+      const doc = await readPersistedOutbox(agentId);
+      return Boolean(doc?.jobs.some(job => job.status === "queued"));
+    },
+    send: async (agentId, job) => {
+      const paseo = paseoRef;
+      if (!paseo) throw new Error("宿主上下文尚未绑定，无法投递待发任务");
+      await paseo.agents.ref(agentId).send(job.queuedPayloadText, { messageId: job.messageId, activeTurnBehavior: "queue" });
+    },
+    probe: async (agentId, job) => {
+      const paseo = paseoRef;
+      if (!paseo) return { status: "unknown", reason: "unavailable", error: new Error("宿主上下文尚未绑定") };
+      return await probeChoiceTimelineDelivery(paseo, agentId, job.messageId);
+    },
+    markSent: markQueuedJobSent,
+    markFailed: markQueuedJobFailed,
+    recordRetry: recordQueuedRetry,
+    onLateSuccess: reconcileLateQueuedSuccess,
+    ...(options.queueRetryDelaysMs !== undefined ? { retryDelaysMs: options.queueRetryDelaysMs } : { retryDelaysMs: QA_QUEUE_RETRY_DELAYS_MS }),
+    ...(options.queueSendTimeoutMs !== undefined ? { sendTimeoutMs: options.queueSendTimeoutMs } : {}),
+    ...(options.queuePersistRetryMs !== undefined ? { persistRetryMs: options.queuePersistRetryMs } : {}),
+    setTimer, clearTimer, log: warn,
+  });
+
   const submitBatchInner = async (agentId: string, input: Extract<QaControlInput, { action: "submit_batch" }>): Promise<QaControlOutput> => {
     const cursor = input.consumeUnreadUpToSeq;
     const inputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
     const followTopicId = inputText !== undefined ? await resolveFocusFollowTopicId(agentId, input.cards.map(c => c.cardId), now()) : undefined;
     if (input.cards.length === 0) {
-      // Pure Q&A reply / annotations: one plain text message, then (only after send acceptance) advance cursor.
+      // R184: pure Q&A reply / annotations use the exact same durable first-phase acceptance + background FIFO.
       if (inputText === undefined) return { ok: false, code: "INVALID_INPUT", error: "批量提交至少需要一张已填卡片或非空补充正文" };
-      const paseo = paseoRef;
-      if (!paseo || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
-      let pre: { agent: LiveAgent; metadata: Record<string, unknown> } | null;
-      try { pre = await refreshAgent(agentId); } catch { pre = null; }
-      if (!pre) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
-      let preDocs: Docs;
-      try { preDocs = readDocs(pre.metadata, agentId); } catch { return { ok: false, code: "UNAVAILABLE", error: "问答数据暂不可用" }; }
-      if (!preDocs.qa) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
-      if (preDocs.qa.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话问答已归档" };
-      const messageId = choiceBatchSubmitMessageId(agentId, [], inputText, followTopicId);
-      let sendError: unknown = undefined;
-      try {
-        await paseo.agents.ref(agentId).send(inputText, { messageId, activeTurnBehavior: "queue" });
-      } catch (error) {
-        sendError = error;
-      }
-      if (sendError !== undefined) {
-        let delivered = false;
-        let unknown = false;
-        if (isUncertainHostSendError(sendError)) {
-          const probe = await probeChoiceTimelineDelivery(paseo, agentId, messageId).catch(() => ({ status: "unknown" as const, error: sendError }));
-          if (probe.status === "delivered" || probe.status === "queued") delivered = true;
-          else if (probe.status === "unknown") unknown = true;
-        }
-        if (!delivered) {
-          if (unknown) {
-            try { await archive.updateOutbound(agentId, messageId, { status: "unknown" }); } catch { /* ignore */ }
-            return { ok: false, code: "SEND_UNKNOWN", error: "消息送达状态未确认，未推进已读游标，请稍后核对" };
-          }
-          try { await archive.updateOutbound(agentId, messageId, { status: "failed" }); } catch { /* ignore */ }
-          warn("批量补充正文发送失败（已读游标未推进）", sendError);
-          return { ok: false, code: "SEND_FAILED", error: sanitizeText(sendError) };
-        }
-      }
+      if (!paseoRef || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+      const baseMessageId = choiceBatchSubmitMessageId(agentId, [], inputText, followTopicId);
+      const payloadHash = sha256Hex(inputText);
+      const recoveryKey = recoveryIntentKey(input.recovery);
       try {
         const result = await tx.run(agentId, async t => {
           const snap = await refreshAgent(agentId);
           if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
-          const { qa: stored } = readDocs(snap.metadata, agentId);
+          const docs = readDocs(snap.metadata, agentId);
+          const stored = docs.qa;
           if (!stored) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
           if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
-          const applied = applyBatchQaState(stored, new Set<string>(), null, cursor, now());
-          if (applied.changed) await t.write({ [QA_TOPICS_METADATA_KEY]: applied.doc });
-          return applied;
+          const outbox = docs.outbox;
+          // Identical payload replay: merge a still-queued duplicate / rapid double-click only while its consumed
+          // topics are still in exactly that consumed state. A new unread round or later deliberate identical text
+          // is a fresh intent and is never swallowed by a stale sent job.
+          const existingActive = outbox?.jobs.find(job => {
+            if (job.kind !== "text") return false;
+            const sameWirePayload = job.payloadHash === payloadHash;
+            const sameRecoveryIntent = recoveryKey !== undefined && recoveryIntentKey(job.recovery) === recoveryKey;
+            if (!sameWirePayload && !sameRecoveryIntent) return false;
+            if (!pureTextConsumptionStillMatches(job, stored)) return false;
+            if (job.status === "queued") return true;
+            return job.status === "sent" && wasRecentlySentTextReplay(agentId, job);
+          });
+          if (existingActive) {
+            const atExisting = now();
+            return {
+              kind: "existing" as const, job: existingActive, doc: stored,
+              revision: Math.max(1, ...Object.values(stored.topics).map(topic => topic.revision)),
+              effective: effectiveReviewOfDoc(stored, atExisting), changed: false,
+            };
+          }
+          // Manual identical retry after terminal failure REUSES the failed job's messageId + submittedAt + payload,
+          // so a timed-out old transport that resolves late can never make the host deliver the same text twice
+          // under two different idempotency keys. A genuinely new identical message (no failed job) after an older
+          // sent job still gets a fresh collision-safe suffix.
+          const existingIds = new Set((outbox?.jobs ?? []).map(job => job.messageId));
+          const latestSameIntent = [...(outbox?.jobs ?? [])].reverse().find(job =>
+            job.kind === "text" && (job.payloadHash === payloadHash || (recoveryKey !== undefined && recoveryIntentKey(job.recovery) === recoveryKey)));
+          const retryFailed = latestSameIntent?.status === "failed" ? latestSameIntent : undefined;
+          let messageId: string;
+          let queuedPayloadText: string;
+          let submittedAt: number;
+          let effectiveFollowTopicId = followTopicId;
+          if (retryFailed) {
+            messageId = retryFailed.messageId;
+            // Same idempotency key MUST carry the original persisted bytes. This matters for annotations: their
+            // formatted text embeds a random batch id, so a rehydrated retry would otherwise change the payload under
+            // the reused key and the host would reject it as agent_request_key_conflict. An edited raw input yields a
+            // different recoveryKey above and therefore a fresh key/payload instead.
+            queuedPayloadText = retryFailed.queuedPayloadText;
+            submittedAt = retryFailed.submittedAt;
+            effectiveFollowTopicId = retryFailed.followTopicId ?? followTopicId;
+          } else {
+            messageId = baseMessageId;
+            let suffixSeq = (outbox?.nextSeq ?? 0) + 1;
+            while (existingIds.has(messageId)) {
+              messageId = `${baseMessageId}-r-${suffixSeq}`;
+              suffixSeq += 1;
+            }
+            queuedPayloadText = inputText;
+            submittedAt = now();
+          }
+          const wirePayloadHash = sha256Hex(queuedPayloadText);
+          const at = now();
+          const previousReadUpToSeq = qaReadUpToSeq(stored);
+          const applied = applyBatchQaState(stored, new Set<string>(), null, cursor, at);
+          const appended = appendOutboxJob(outbox, agentId, {
+            kind: "text", messageId, queuedPayloadText, createdAt: at, submittedAt,
+            cardIds: [], ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
+            previousReadUpToSeq, appliedReadUpToSeq: qaReadUpToSeq(applied.doc),
+            ...(effectiveFollowTopicId !== undefined ? { followTopicId: effectiveFollowTopicId } : {}), payloadHash: wirePayloadHash, topicEffects: applied.effects,
+            ...(input.recovery !== undefined ? { recovery: input.recovery } : {}),
+          });
+          const patch: Record<string, unknown> = { [QA_OUTBOX_METADATA_KEY]: appended.doc };
+          if (applied.changed) patch[QA_TOPICS_METADATA_KEY] = applied.doc;
+          await t.write(patch);
+          return {
+            kind: "new" as const, job: appended.job, doc: applied.changed ? applied.doc : stored,
+            changed: applied.changed, revision: applied.topicRevision, effective: effectiveReviewOfDoc(applied.doc, at),
+          };
         });
-        if (!disposed) scheduleExpiry(agentId, result.doc);
+        if (result.kind === "new" && result.changed && !disposed) scheduleExpiry(agentId, result.doc);
+        if (result.job.status === "queued") outboxWorker.wake(agentId);
         const at = now();
-        const effective = effectiveReviewOfDoc(result.doc, at);
+        const effective = result.effective;
         const nextTopicId = pickNextActionable(result.doc, at);
         return {
-          ok: true, action: "submit_batch", messageId, delivery: "sent",
-          remainingActionable: effective.actionableCount, topicRevision: result.topicRevision,
+          ok: true, action: "submit_batch", messageId: result.job.messageId,
+          delivery: result.job.status === "sent" ? "sent" : "queued",
+          remainingActionable: effective.actionableCount, topicRevision: result.revision,
           ...(nextTopicId !== null ? { nextTopicId } : {}),
         };
       } catch (error) {
@@ -2172,11 +2769,11 @@ export function createQaV3Handlers(options: QaV3Options) {
     let capturedRevision = 1;
     const hooks: ChoiceBatchStageHooks = {
       ...(followTopicId !== undefined ? { followTopicId } : {}),
-      augmentStageOne: async (recordedDoc, recordedCards, _submissions, _serviceAt) => {
+      augmentStageOne: async (recordedDoc, recordedCards, submissions, _serviceAt) => {
         const at = now();
         const fresh = await refreshAgent(agentId);
         if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
-        const { qa } = readDocs(fresh.metadata, agentId);
+        const { qa, outbox } = readDocs(fresh.metadata, agentId);
         if (!qa) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
         if (qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
         const work = normalizeForNow(qa, at).doc;
@@ -2188,22 +2785,36 @@ export function createQaV3Handlers(options: QaV3Options) {
           }
           if (!bound) throw new QaCodeError("NOT_FOUND", `待确认卡片 ${card.cardId} 不存在或不属于待处理事项`);
         }
-        return undefined;
-      },
-      augmentSent: async (sentDoc, sentCards, _submissions, _serviceAt) => {
-        const at = now();
-        const fresh = await refreshAgent(agentId);
-        if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
-        const { qa: stored } = readDocs(fresh.metadata, agentId);
-        if (!stored) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
-        if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
-        const applied = applyBatchQaState(stored, new Set(sentCards.map(card => card.cardId)), sentDoc, cursor, at);
+        const previousReadUpToSeq = qaReadUpToSeq(qa);
+        const applied = applyBatchQaState(qa, new Set(recordedCards.map(card => card.cardId)), recordedDoc, cursor, at);
+        const payloadText = submissions[0]?.queuedPayloadText;
+        const messageId = submissions[0]?.messageId;
+        if (!payloadText || !messageId || submissions.some(submission => submission.messageId !== messageId || !submission.queuedPayloadText)) {
+          throw new QaCodeError("INTERNAL", "队列受理缺少精确 messageId/待发载荷");
+        }
+        // Attach compact watermark snapshots to the shared submission objects before the single metadata write.
+        const snapshot = applied.effects.map(effect => ({
+          topicId: effect.topicId, previous: effect.previousWatermark, applied: effect.appliedWatermark,
+        }));
+        for (const submission of submissions) {
+          submission.queuedWatermarkSnapshot = snapshot.map(item => ({ ...item }));
+        }
+        const appended = appendOutboxJob(outbox, agentId, {
+          kind: "cards", messageId, queuedPayloadText: payloadText,
+          createdAt: at, submittedAt: submissions[0]!.submittedAt,
+          cardIds: recordedCards.map(card => card.cardId),
+          ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
+          previousReadUpToSeq, appliedReadUpToSeq: qaReadUpToSeq(applied.doc),
+          ...(followTopicId !== undefined ? { followTopicId } : {}),
+          payloadHash: sha256Hex(payloadText), topicEffects: applied.effects,
+          ...(input.recovery !== undefined ? { recovery: input.recovery } : {}),
+        });
         capturedDoc = applied.doc;
         capturedRevision = applied.topicRevision;
-        return { [QA_TOPICS_METADATA_KEY]: applied.doc };
+        return { [QA_TOPICS_METADATA_KEY]: applied.doc, [QA_OUTBOX_METADATA_KEY]: appended.doc };
       },
     };
-    let outcome: ChoiceBatchOutcome;
+    let outcome: ChoiceQueuedBatchOutcome;
     try {
       outcome = await submitBatchFn(agentId, input.cards.map(card => ({
         cardId: card.cardId, actionId: card.actionId, selectedIds: card.selectedIds,
@@ -2212,9 +2823,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     } catch (error) {
       return mapSubmitError(error, agentId, "");
     }
-    if (!outcome || outcome.ok !== true || outcome.delivery !== "sent") {
-      return { ok: false, code: "SEND_FAILED", error: sanitizeText(outcome?.error ?? "发送失败，已保留填写内容可重试") };
+    if (!outcome || outcome.ok !== true || (outcome.delivery !== "queued" && outcome.delivery !== "sent")) {
+      return { ok: false, code: "SEND_FAILED", error: "批量提交未能持久受理，请重试" };
     }
+    if (outcome.delivery === "queued") outboxWorker.wake(agentId);
     let doc: QaDoc | null = capturedDoc;
     if (!doc) {
       const fresh = await refreshAgent(agentId);
@@ -2226,7 +2838,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     const nextTopicId = doc ? pickNextActionable(doc, at) : null;
     const topicRevision = capturedDoc ? capturedRevision : Math.max(1, ...Object.values(doc?.topics ?? {}).map(t => t.revision));
     return {
-      ok: true, action: "submit_batch", messageId: outcome.messageId, delivery: "sent",
+      ok: true, action: "submit_batch", messageId: outcome.messageId, delivery: outcome.delivery,
       remainingActionable: effective.actionableCount, topicRevision,
       ...(nextTopicId !== null ? { nextTopicId } : {}),
     };
@@ -2565,6 +3177,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
+    await outboxWorker.dispose();
     for (const timer of retryTimers.values()) { try { clearTimer(timer); } catch { /* ignore */ } }
     retryTimers.clear();
     retryStates.clear();
