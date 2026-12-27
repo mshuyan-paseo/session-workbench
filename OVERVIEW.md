@@ -4,6 +4,16 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
+### Unreleased
+
+- **R185 第二阶段（REQ-89，分支 `feat/r185-qa-images`，第一阶段 `b05b8d7b` 之上普通合并 `origin/main v0.8.10 = 59ba2403`，版本保持 `0.8.10`，仅推功能分支）——问答专注页底栏传图端到端接线**：
+  - **合入与编号**：普通合并保留 `v0.8.7`–`v0.8.10`（R183、R184 全部 5 项根治、R189 等）全部上游内容；R185 需求编号统一为 **REQ-89**（上游已用到 REQ-88），`OVERVIEW.md` 本条置于 `### Unreleased`，`REQUIREMENTS.md` 同步。
+  - **配额收紧适配手机中继**：单次发送上限 **10 张**、总序列化大小 **12 MiB**（单张 base64 JSON 仍 ≤2.5 MiB）；`shared/qa-images.ts`、客户端/手机帧提示、`WIRING.md`、单元测试与服务端 `qaSubmitBatchInputSchema` 共用同一常量与文案。
+  - **底栏 UI 与清理时机（`client/qa/qa-curated-focus.tsx`）**：接入 `useQaImages` + 输入行上方 `<QaImageBar>` + `toHostImages`；仅图片即可点统一「发送」，纯发图、文字+图片、待确认卡片+图片、批注+图片全部随同一次 `submit_batch` 发出；PC/Web 按钮选图、`Ctrl+V` 粘贴、拖拽、缩略图预览/单张移除，手机原生同一组件保持 44px `HtmlFrame` 透明热区与横向缩略图条。仅 RPC `ok:true`（有图路径即宿主确认后）才按冻结快照 `outgoing` 逐张 `remove(id)` CAS 清理本次已发图片，绝不 `clear()`；失败一张不删、文字/批注/卡片草稿保留、错误清晰显示可原样一键重试；发送中追加的新图片不被误删。
+  - **服务端与宿主契约（`shared/qa-contract.ts`、`server/qa/v3.ts`、`server/qa/outbox.ts`、`server/choices/*`）**：`submit_batch` 新增可选 `images?: Array<{data,mimeType}>`，严格白名单 PNG/JPEG/GIF/WebP、纯规范 base64、≤10 张、单张 ≤2.5 MiB、总量 ≤12 MiB、无额外键。无图片 100% 沿用 R184 两阶段秒返 `queued` + 持久 outbox 后台 FIFO；有图片在**同一单 `agentId` FIFO lane**（`outboxWorker.runExclusive`，先让更早无图持久任务投递完毕）直接 `paseo.agents.ref(agentId).send(payloadText, { messageId, activeTurnBehavior: "queue", images })`，纯发图使用清晰默认正文 `QA_IMAGE_DEFAULT_TEXT = "请查看我发送的图片。"`；仅宿主 resolve 确认后提交卡片 `sent` 与 QA 轮次/未读消费，失败回翻 `send_failed`/不消费并保留同键重试；卡片 + 图片由真实 ChoiceService 同步两阶段传输合并为同一消息（`imagesDigest` 盐入幂等键）。经核实 `@getpaseo/plugin 0.22.4` 的 `PaseoAgentHandle.send`/`SendMessageOptions.images`、客户端 `sendAgentMessage`、`@getpaseo/protocol` `SendAgentMessageRequestSchema` 与宿主 `writeUploadedImage`/`preprocessImages` 契约与假设一致，无冲突。
+  - **P0 契约与隐私**：图片仅为 RPC 瞬时入参与内存直发载荷，绝不写入 `agent.metadata`（公开 `session-workbench-qa` 严格维持 8/13/6/3/2/4 冻结白名单；私有 `session-workbench-qa-state`/outbox/`session-workbench-choices` 均无图片字节或 `images` 字段）。
+  - **先红后绿与验证**：合并后未接线 `f059935` 上先红——新 Node 服务栈套件 1 pass/7 fail（唯一通过为 R184 无图回归正向控制）、真实 Edge + 真实 Node 服务栈 E2E 0/6、配额旧码单元 10/12；实现后 Node 8/8、单元 12/12、真实 Edge + Node E2E 7/7（纯发图、文字+Ctrl+V、拖拽+移除、卡片+图、失败保留一键重试、在途追加只清快照、批注+图）。`test:r185-qa-image-attach-browser` 与新增 `test:r185-qa-images-focus-browser` 均纳入 `verify:ui`；全套官方调度器门禁 0 FAIL/0 WARN，证据、截图与 iPhone/Android 真机专属未验项见仓外 `artifacts/work-242-sw-r185-p2/report-242-SW-r185-p2.md`（不入 Git）。
+
 ### v0.8.10（2026-12-27）
 
 - **R184（`feat/r184-round-cursor-and-async-send`，已普通合并 `origin/main = v0.8.9 = 50a786b2345da9f36da1979177566aa46304d455`，开发期/R2 终审修订阶段版本保持 `0.8.9`，最初基线 `75cca9a9ed2814f6eec3cfee474b92b6be7726a5`）——问答面板轮次级消费水位 + 两阶段秒级入队发送/单 `agentId` 后台可靠 FIFO + 图片受信任根/移除悬浮定位条/冻结公开契约净化 + 跨机终审 M1–M4 根治**：

@@ -147,6 +147,11 @@ export default function contribute(server: PluginServerContext, options: Session
       if (!currentPaseo) return Promise.reject(new Error("宿主上下文尚未绑定"));
       return choices.enqueueBatchForQa(currentPaseo, agentId, cards, text, hooks);
     },
+    // R185 phase 2: image-bearing card batches use the direct transport; images stay transient in hooks.
+    submitBatchCardsDirect: (agentId, cards, text, hooks) => {
+      if (!currentPaseo) return Promise.reject(new Error("宿主上下文尚未绑定"));
+      return choices.submitBatchForQa(currentPaseo, agentId, cards, text, hooks);
+    },
   });
   // R122 旧 qa-answers：仅保留旧控制 RPC 与只读/清空兼容；publish_qa_answer 工具与系统提示词注入彻底退役，
   // 生产 open.before 绝不调用旧 QA 注入入口，也绝不把旧摘要写回任何新键。

@@ -44,6 +44,12 @@ export interface QaOutboxWorker {
   recover(agentIds: readonly string[]): void;
   dispose(): Promise<void>;
   isRunning(agentId?: string): boolean;
+  /**
+   * R185 phase 2: run an in-memory direct task (image-bearing host send) inside the SAME per-agent FIFO lane.
+   * Earlier persisted queued jobs always finish/persist first; while the returned promise is pending the lane
+   * never starts another transport call. Callers (QA submit_batch single-flight) keep new queued jobs out.
+   */
+  runExclusive<T>(agentId: string, task: () => Promise<T>): Promise<T>;
 }
 
 const DEFAULT_SEND_TIMEOUT_MS = 30_000;
@@ -82,6 +88,9 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
   const lanes = new Map<string, { running: boolean; promise: Promise<void> }>();
   /** transport-confirmed jobs whose markSent write has not succeeded yet: never resend them. */
   const confirmed = new Set<string>();
+  /** R185: in-memory direct tasks (never persisted, may carry image bytes) waiting behind earlier outbox jobs. */
+  type DirectEntry = { run: () => Promise<unknown>; resolve: (value: unknown) => void; reject: (error: unknown) => void };
+  const directQueues = new Map<string, DirectEntry[]>();
 
   const wait = (ms: number): Promise<void> => {
     if (disposed || ms <= 0) return Promise.resolve();
@@ -175,7 +184,20 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
   async function drain(agentId: string): Promise<void> {
     while (!disposed) {
       const job = await options.readNextQueued(agentId);
-      if (!job || disposed) return;
+      if (disposed) return;
+      if (!job) {
+        // All earlier persisted queued jobs are settled: run the next in-memory direct task in this same lane.
+        const queue = directQueues.get(agentId);
+        const entry = queue && queue.length > 0 ? queue.shift()! : undefined;
+        if (queue && queue.length === 0) directQueues.delete(agentId);
+        if (!entry) return;
+        try {
+          entry.resolve(await entry.run());
+        } catch (error) {
+          entry.reject(error);
+        }
+        continue;
+      }
       const dueAt = typeof job.nextAttemptAt === "number" ? job.nextAttemptAt : 0;
       const waitMs = dueAt - Date.now();
       if (waitMs > 0) {
@@ -258,7 +280,7 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
         if (!disposed) {
           // Close the wake/exit race: a job appended after the last empty read must still be noticed.
           try {
-            if (await options.hasQueued(agentId)) wake(agentId);
+            if ((await options.hasQueued(agentId)) || (directQueues.get(agentId)?.length ?? 0) > 0) wake(agentId);
           } catch { /* next explicit wake/startup recovery still covers it */ }
         }
       }
@@ -273,6 +295,12 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
       try { cancel(); } catch { /* ignore */ }
     }
     waits.clear();
+    for (const queue of directQueues.values()) {
+      for (const entry of queue) {
+        try { entry.reject(new Error("问答图片发送已停止")); } catch { /* ignore */ }
+      }
+    }
+    directQueues.clear();
     // Underlying host sends are intentionally not cancelled (the host may already have accepted them);
     // durable queued/sent records make a process restart idempotent. Do not block plugin shutdown on them.
     const pending = [...lanes.values()].map(lane => lane.promise.catch(() => {}));
@@ -285,6 +313,16 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
     wake,
     recover(agentIds: readonly string[]) { for (const id of agentIds) wake(id); },
     dispose,
+    runExclusive<T>(agentId: string, task: () => Promise<T>): Promise<T> {
+      if (disposed) return Promise.reject(new Error("问答后台投递已停止"));
+      if (typeof agentId !== "string" || agentId.length === 0) return Promise.reject(new Error("会话无效"));
+      return new Promise<T>((resolve, reject) => {
+        const queue = directQueues.get(agentId) ?? [];
+        queue.push({ run: task as () => Promise<unknown>, resolve: resolve as (value: unknown) => void, reject });
+        directQueues.set(agentId, queue);
+        wake(agentId);
+      });
+    },
     isRunning(agentId?: string) {
       if (agentId !== undefined) return lanes.get(agentId)?.running === true;
       return [...lanes.values()].some(lane => lane.running);

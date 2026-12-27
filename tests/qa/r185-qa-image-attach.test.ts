@@ -206,26 +206,29 @@ test("R185 纯逻辑：批量部分接收，非法/不支持/重复均不拖累�
   assert.equal(onlyBad.notice?.text, QA_IMAGE_MESSAGES.unsupportedType, "相同提示只出现一次");
 });
 
-test("R185 纯逻辑：数量上限 100 与宿主 MAX_IMAGES_PER_PROMPT 对齐，第 101 张明确拒绝", () => {
-  assert.equal(QA_IMAGE_MAX_COUNT, 100);
+test("R185 纯逻辑：数量上限收紧为 10 张适配手机中继，第 11 张明确拒绝，仍远低于宿主 MAX_IMAGES_PER_PROMPT=100", () => {
+  assert.equal(QA_IMAGE_MAX_COUNT, 10);
   let items: readonly QaImageItem[] = [];
   for (let i = 0; i < QA_IMAGE_MAX_COUNT; i += 1) {
     const result = addQaImageItem(items, fakeImage(i), `id-${i}`);
     assert.equal(result.rejection, null, `第 ${i + 1} 张应接收`);
     items = result.items;
   }
-  assert.equal(items.length, 100);
+  assert.equal(items.length, 10);
   const overflow = addQaImageItem(items, fakeImage(1000), "overflow");
   assert.equal(overflow.item, null);
   assert.equal(overflow.rejection?.code, "max_count");
   assert.equal(overflow.rejection?.message, QA_IMAGE_MESSAGES.maxCount);
-  assert.equal(overflow.items.length, 100);
+  assert.equal(overflow.rejection?.message, "最多添加 10 张图片");
+  assert.equal(overflow.items.length, 10);
   assert.equal(overflow.items, items, "拒绝时保持原数组引用");
+  assert.ok(QA_IMAGE_MAX_COUNT <= 10, "手机中继单次发送不得超过 10 张");
 });
 
-test("R185 纯逻辑：总量上限 32 MiB，按序列化 JSON 字节累加，避免整条宿主消息逼近 100 MiB 上限", () => {
-  assert.equal(QA_IMAGE_MAX_TOTAL_JSON_BYTES, 32 * 1024 * 1024);
+test("R185 纯逻辑：总量上限收紧为 12 MiB，按序列化 JSON 字节累加，避免手机中继超时或爆内存", () => {
+  assert.equal(QA_IMAGE_MAX_TOTAL_JSON_BYTES, 12 * 1024 * 1024);
   assert.ok(QA_IMAGE_MAX_TOTAL_JSON_BYTES < 100 * 1024 * 1024, "必须小于宿主 WebSocket maxPayload=100 MiB");
+  assert.ok(QA_IMAGE_MAX_TOTAL_JSON_BYTES <= 12 * 1024 * 1024, "手机中继总序列化上限不得超过 12 MiB");
   assert.ok(QA_IMAGE_MAX_JSON_BYTES < 4 * 1024 * 1024, "单张必须小于 HtmlFrame 4 MiB 消息上限");
   assert.ok(QA_IMAGE_MAX_SOURCE_FILE_BYTES < 48 * 1024 * 1024, "手机原始文件预检应早于宿主 64 MiB base64 源上限");
 
@@ -235,7 +238,7 @@ test("R185 纯逻辑：总量上限 32 MiB，按序列化 JSON 字节累加，�
   let items: readonly QaImageItem[] = [];
   const perImageBytes = maxDataChars + overhead;
   const howManyFit = Math.floor(QA_IMAGE_MAX_TOTAL_JSON_BYTES / perImageBytes);
-  assert.equal(howManyFit, 12, "32 MiB / 单张≈2.5 MiB 只能容纳 12 张满额图");
+  assert.equal(howManyFit, 4, "12 MiB / 单张≈2.5 MiB 只能容纳 4 张满额图");
   for (let i = 0; i < howManyFit; i += 1) {
     const data = makeNearMax(new Uint8Array([i + 1, i + 2, i + 3]));
     const result = addQaImageItem(items, { data, mimeType: "image/png", fileName: `near-${i}.png` }, `near-${i}`);
@@ -250,6 +253,7 @@ test("R185 纯逻辑：总量上限 32 MiB，按序列化 JSON 字节累加，�
   assert.equal(overflow.rejection?.code, "total_too_large");
   assert.equal(overflow.rejection?.message, QA_IMAGE_MESSAGES.totalTooLarge);
   assert.equal(overflow.items.length, items.length);
+  assert.ok(qaImageTotalJsonBytes(items) + qaImageJsonBytes(makeNearMax(new Uint8Array([90, 91, 92])), "image/png") > QA_IMAGE_MAX_TOTAL_JSON_BYTES);
 
   // 小图仍可放入剩余额度；额度不足是在追加时判断，不会淘汰已有条目。
   const small = addQaImageItem(items, fakeImage(1), "small");

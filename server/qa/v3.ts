@@ -14,7 +14,7 @@ import {
   assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
   newQaOutboxDoc, normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaOutboxDocStrict, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
   qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
-  qaOutboxDocSchema, qaOutboxJobSchema, qaOutboxRecoverySchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
+  qaOutboxDocSchema, qaOutboxJobSchema, qaOutboxRecoverySchema, qaSubmitBatchInputSchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
   newQaStateDoc, parseQaStoredProjection, projectQaStateDoc, serializeQaPublicDoc, validateWorkingQaDoc,
   type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
   type QaMarkTopicInput, type QaOutboxDoc, type QaOutboxJob, type QaOutboxRecovery, type QaOutboxTopicEffect, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode, type QaStateDoc,
@@ -30,10 +30,11 @@ import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage, trustedQaImageRoots } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
-import type { ChoiceBatchCardInput, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
+import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
 import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 import { createQaOutboxWorker } from "./outbox.ts";
+import { QA_IMAGE_DEFAULT_TEXT, type QaHostImage } from "../../shared/qa-images.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -43,6 +44,11 @@ export interface QaSubmitChoiceFn {
 
 export interface QaSubmitBatchFn {
   (agentId: string, cards: readonly ChoiceBatchCardInput[], text: string | undefined, hooks: ChoiceBatchStageHooks): Promise<ChoiceQueuedBatchOutcome>;
+}
+
+/** R185 phase 2: direct synchronous transport for image-bearing card batches (persist pending → host send with images → promote/rollback). */
+export interface QaSubmitBatchDirectFn {
+  (agentId: string, cards: readonly ChoiceBatchCardInput[], text: string | undefined, hooks: ChoiceBatchStageHooks): Promise<ChoiceBatchOutcome>;
 }
 
 export interface QaV3Options {
@@ -66,6 +72,8 @@ export interface QaV3Options {
   submitChoiceCard?: QaSubmitChoiceFn;
   /** R174 r2: atomic multi-card submit_batch through ChoiceService (single merged host message). */
   submitBatchCards?: QaSubmitBatchFn;
+  /** R185 phase 2: image-bearing card batches use the direct transport (never enqueue images into metadata/outbox). */
+  submitBatchCardsDirect?: QaSubmitBatchDirectFn;
   /** R184 background FIFO delivery tuning (tests inject short delays/timeouts; production uses 1s/3s/8s + 30s). */
   queueRetryDelaysMs?: number[];
   queueSendTimeoutMs?: number;
@@ -2330,6 +2338,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     cards: input.cards.map(card => ({ cardId: card.cardId, actionId: card.actionId, selectedIds: [...card.selectedIds], note: card.note ?? null })),
     text: input.text ?? null,
     consumeUnreadUpToSeq: input.consumeUnreadUpToSeq ?? null,
+    // R185: two different image sets (or image vs no-image) are different payloads, never merged as one click.
+    imagesDigest: input.images && input.images.length > 0
+      ? sha256Hex(JSON.stringify(input.images.map(image => ({ mimeType: image.mimeType, data: image.data }))))
+      : null,
   });
 
   /* --------------------------- R184 durable outbox + background FIFO --------------------------- */
@@ -2870,7 +2882,205 @@ export function createQaV3Handlers(options: QaV3Options) {
     setTimer, clearTimer, log: warn,
   });
 
+  /* ---------------------- R185 phase 2: image-bearing submit_batch ---------------------- */
+  /**
+   * In-memory only retry registry for pure text/annotation + image sends. Images are never persisted, so the
+   * idempotency key for an unchanged retry after failure lives here: a failed attempt reuses its original
+   * messageId (same host fingerprint -> host idempotency), while a deliberate identical send AFTER success
+   * allocates a fresh collision-safe suffix and really delivers again. Bounded; cleared on dispose.
+   */
+  type ImageAttemptRecord = {
+    messageId: string;
+    submittedAt: number;
+    status: "sending" | "sent" | "failed";
+    /** Host already accepted this exact attempt but QA consumption persistence failed; retry only commits. */
+    commitPending?: { cursor: number | undefined };
+  };
+  const imageAttempts = new Map<string, ImageAttemptRecord>();
+  /** Every messageId ever allocated for an image attempt in this process (bounded), so repeated identical
+   *  sends after success always get a fresh key even though the retry registry only keeps the latest record. */
+  const issuedImageMessageIds = new Set<string>();
+  const rememberIssuedImageMessageId = (messageId: string): void => {
+    issuedImageMessageIds.delete(messageId);
+    issuedImageMessageIds.add(messageId);
+    while (issuedImageMessageIds.size > 2048) {
+      const oldest = issuedImageMessageIds.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      issuedImageMessageIds.delete(oldest);
+    }
+  };
+  const rememberImageAttempt = (key: string, record: ImageAttemptRecord): void => {
+    imageAttempts.delete(key);
+    imageAttempts.set(key, record);
+    while (imageAttempts.size > 256) {
+      const oldest = imageAttempts.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      imageAttempts.delete(oldest);
+    }
+  };
+
+  /**
+   * Post-host-confirmation QA consumption for pure image/text sends. Runs in one metadata transaction and
+   * ONLY after `paseo.agents.ref(agentId).send(...)` resolved. Never stores image bytes.
+   */
+  const commitImageQaConsumption = async (agentId: string, cursor: number | undefined, at: number): Promise<QaDoc> => {
+    return await tx.run(agentId, async t => {
+      const fresh = await refreshAgent(agentId);
+      if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
+      const docs = readDocs(fresh.metadata, agentId);
+      if (!docs.qa) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+      if (docs.qa.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+      const applied = applyBatchQaState(docs.qa, new Set<string>(), null, cursor, at);
+      if (applied.changed) await t.write(qaPersistencePatch(agentId, applied.doc, docs.outbox, docs.legacyOutboxKey));
+      return applied.doc;
+    });
+  };
+
+  const imageBatchReceipt = (agentId: string, doc: QaDoc | null, messageId: string, topicRevisionHint?: number): QaControlOutput => {
+    const at = now();
+    if (doc) scheduleExpiry(agentId, doc);
+    const effective = doc ? effectiveReviewOfDoc(doc, at) : ({ actionableCount: 0 } as EffectiveReview);
+    const nextTopicId = doc ? pickNextActionable(doc, at) : null;
+    const topicRevision = topicRevisionHint ?? Math.max(1, ...Object.values(doc?.topics ?? {}).map(topic => topic.revision));
+    return {
+      ok: true, action: "submit_batch", messageId, delivery: "sent",
+      remainingActionable: effective.actionableCount, topicRevision,
+      ...(nextTopicId !== null ? { nextTopicId } : {}),
+    };
+  };
+  const submitBatchWithImages = async (
+    agentId: string,
+    input: Extract<QaControlInput, { action: "submit_batch" }>,
+    images: readonly QaHostImage[],
+  ): Promise<QaControlOutput> => {
+    // Defense in depth: the RPC already parsed qaSubmitBatchInputSchema; internal/direct callers are re-checked.
+    const checked = qaSubmitBatchInputSchema.safeParse(input);
+    if (!checked.success || !input.images || input.images.length === 0) {
+      return { ok: false, code: "INVALID_INPUT", error: "图片消息参数不合法" };
+    }
+    const paseo = paseoRef;
+    if (!paseo || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+    const outboundImages: QaHostImage[] = images.map(image => ({ data: image.data, mimeType: image.mimeType }));
+    const imagesDigest = sha256Hex(JSON.stringify(outboundImages));
+    const cursor = input.consumeUnreadUpToSeq;
+    const rawInputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
+    try {
+      if (input.cards.length === 0) {
+        // Pure image (no text) gets a clear default body so the host/provider never sees an empty prompt;
+        // text/annotation sends keep the exact original formatted bytes.
+        const inputText = rawInputText ?? QA_IMAGE_DEFAULT_TEXT;
+        const followTopicId = await resolveFocusFollowTopicId(agentId, [], now());
+        const pre = await refreshAgent(agentId);
+        if (!pre) return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
+        const preDocs = readDocs(pre.metadata, agentId);
+        if (!preDocs.qa) return { ok: false, code: "NOT_FOUND", error: "问答事项不存在" };
+        if (preDocs.qa.archivedAt !== null) return { ok: false, code: "ARCHIVED", error: "会话问答已归档" };
+        const contentKey = `${agentId}\u0000${sha256Hex(`${inputText}\u0000${imagesDigest}`)}`;
+        const existing = imageAttempts.get(contentKey);
+        if (existing && existing.status === "sent" && existing.commitPending) {
+          // Host already accepted; retry only the local consumption commit, never resend.
+          try {
+            const doc = await commitImageQaConsumption(agentId, existing.commitPending.cursor, now());
+            delete existing.commitPending;
+            return imageBatchReceipt(agentId, doc, existing.messageId);
+          } catch (error) {
+            return { ok: false, code: "INTERNAL", error: sanitizeText(error instanceof Error ? error.message : error) };
+          }
+        }
+        let attempt: ImageAttemptRecord;
+        if (existing && existing.status !== "sent") {
+          // Same in-flight retry key after a deterministic/uncertain failure: reuse messageId + submittedAt.
+          attempt = existing;
+          attempt.status = "sending";
+        } else {
+          const baseId = choiceBatchSubmitMessageId(agentId, [], inputText, followTopicId, { imagesDigest });
+          const used = new Set<string>((preDocs.outbox?.jobs ?? []).map(job => job.messageId));
+          for (const record of imageAttempts.values()) used.add(record.messageId);
+          for (const issued of issuedImageMessageIds) used.add(issued);
+          let messageId = baseId;
+          let suffixSeq = (preDocs.outbox?.nextSeq ?? 0) + 1;
+          while (used.has(messageId)) {
+            messageId = `${baseId}-r-${suffixSeq}`;
+            suffixSeq += 1;
+          }
+          attempt = { messageId, submittedAt: now(), status: "sending" };
+          rememberIssuedImageMessageId(messageId);
+          rememberImageAttempt(contentKey, attempt);
+        }
+        try {
+          await outboxWorker.runExclusive(agentId, async () => {
+            await paseo.agents.ref(agentId).send(inputText, {
+              messageId: attempt.messageId, activeTurnBehavior: "queue", images: outboundImages,
+            });
+          });
+        } catch (error) {
+          attempt.status = "failed";
+          return { ok: false, code: "SEND_FAILED", error: sanitizeText(error instanceof Error ? error.message : error) };
+        }
+        // Host confirmation received. Commit QA consumption atomically; if persistence fails keep the sent
+        // marker + pending commit so a retry persists without ever sending the images a second time.
+        try {
+          const committedAt = now();
+          const doc = await commitImageQaConsumption(agentId, cursor, committedAt);
+          attempt.status = "sent";
+          delete attempt.commitPending;
+          return imageBatchReceipt(agentId, doc, attempt.messageId);
+        } catch (error) {
+          attempt.status = "sent";
+          attempt.commitPending = { cursor };
+          return { ok: false, code: "INTERNAL", error: `消息已送达宿主，但问答状态落盘失败，请重试：${sanitizeText(error instanceof Error ? error.message : error)}` };
+        }
+      }
+
+      // Cards + images: direct synchronous ChoiceService transport. Stage one only records delivery:"pending"
+      // and the deterministic messageId; cards become "sent" and QA awaiting/unread/watermark are consumed
+      // together in `augmentSent` ONLY after host send resolves. Failure rolls cards back to send_failed.
+      const directFn = options.submitBatchCardsDirect;
+      if (!directFn) return { ok: false, code: "UNAVAILABLE", error: "确认卡片批量提交服务尚未就绪" };
+      const followTopicId = rawInputText !== undefined ? await resolveFocusFollowTopicId(agentId, input.cards.map(card => card.cardId), now()) : undefined;
+      let capturedDoc: QaDoc | null = null;
+      let capturedRevision = 1;
+      const hooks: ChoiceBatchStageHooks = {
+        ...(followTopicId !== undefined ? { followTopicId } : {}),
+        images: outboundImages,
+        imagesDigest,
+        augmentSent: async (sentDoc: ChoicesDoc, sentCards: StoredChoiceCard[], _subs: ChoiceSubmission[], at: number) => {
+          const fresh = await refreshAgent(agentId);
+          if (!fresh) return undefined;
+          const docs = readDocs(fresh.metadata, agentId);
+          if (!docs.qa || docs.qa.archivedAt !== null) return undefined;
+          const applied = applyBatchQaState(docs.qa, new Set(sentCards.map(card => card.cardId)), sentDoc, cursor, at);
+          capturedDoc = applied.doc;
+          capturedRevision = applied.topicRevision;
+          return qaPersistencePatch(agentId, applied.doc, docs.outbox, docs.legacyOutboxKey);
+        },
+      };
+      let outcome: ChoiceBatchOutcome;
+      try {
+        outcome = await outboxWorker.runExclusive(agentId, () => directFn(agentId, input.cards.map(card => ({
+          cardId: card.cardId, actionId: card.actionId, selectedIds: card.selectedIds,
+          ...(card.note !== undefined ? { note: card.note } : {}),
+        })), rawInputText, hooks));
+      } catch (error) {
+        return { ok: false, code: "SEND_FAILED", error: sanitizeText(error instanceof Error ? error.message : error) };
+      }
+      if (!outcome || outcome.ok !== true || outcome.delivery !== "sent") {
+        return { ok: false, code: "SEND_FAILED", error: sanitizeText(outcome?.error ?? "图片消息发送失败，请重试") };
+      }
+      let doc: QaDoc | null = capturedDoc;
+      if (!doc) {
+        const fresh = await refreshAgent(agentId);
+        if (fresh) { try { doc = readDocs(fresh.metadata, agentId).qa; } catch { doc = null; } }
+      }
+      return imageBatchReceipt(agentId, doc, outcome.messageId, capturedDoc ? capturedRevision : undefined);
+    } catch (error) {
+      if (error instanceof QaCodeError) return { ok: false, code: error.code, error: sanitizeText(error.message) };
+      return { ok: false, code: "INTERNAL", error: sanitizeText(error) };
+    }
+  };
+
   const submitBatchInner = async (agentId: string, input: Extract<QaControlInput, { action: "submit_batch" }>): Promise<QaControlOutput> => {
+    if (input.images && input.images.length > 0) return await submitBatchWithImages(agentId, input, input.images);
     const cursor = input.consumeUnreadUpToSeq;
     const inputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
     const followTopicId = inputText !== undefined ? await resolveFocusFollowTopicId(agentId, input.cards.map(c => c.cardId), now()) : undefined;
@@ -3405,6 +3615,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     await Promise.allSettled(inflight);
     jobs.clear();
     turnBeforeMemory.clear();
+    imageAttempts.clear();
+    issuedImageMessageIds.clear();
     if (ephemeralArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
   };
 

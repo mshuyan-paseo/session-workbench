@@ -1,5 +1,5 @@
 /**
- * R185 问答输入框传图模块（第一阶段独立模块，尚未接入 QA 专注页）。
+ * R185 问答输入框传图模块（第二阶段已接入 client/qa/qa-curated-focus.tsx 底栏统一发送）。
  * 对外只暴露一个清晰接口：
  *   const images = useQaImages();                 // 状态/选择/粘贴/拖拽/手机帧回传/移除/清空
  *   <QaImageBar images={images} theme={theme} />  // 添加按钮 + 单行缩略图条 + 中文提示

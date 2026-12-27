@@ -1,5 +1,5 @@
 /**
- * R185 第一阶段：问答底部输入框选图/粘贴/拖拽/手机帧回传的纯逻辑。
+ * R185：问答底部输入框选图/粘贴/拖拽/手机帧回传的纯逻辑（第二阶段已接入专注页底栏与 submit_batch）。
  *
  * 这里不碰 DOM、React、日志或宿主存储；所有函数只处理字符串/对象并返回新值。
  * 图片原文（base64）只存在于返回的条目与 toHostImages() 的宿主载荷中：
@@ -7,7 +7,7 @@
  *  - 提示文案只含简短中文原因，绝不拼接 base64 / data URL。
  *
  * 宿主约束依据（Paseo 0.22.4，安装包 app.asar 内 @getpaseo/server/dist/server/server）：
- *  - agent/preprocess-image.js: MAX_IMAGES_PER_PROMPT = 100；
+ *  - agent/preprocess-image.js: MAX_IMAGES_PER_PROMPT = 100（产品上限主动收紧到 10 张适配手机中继）；
  *    MAX_IMAGE_BYTES = 4.5 * 1024 * 1024（base64 长度预算），MAX_SOURCE_BYTES = 64 MiB。
  *  - agent/image-dimensions.js + preprocess-image.js：GIF/动态 WebP 等 passthrough 不能缩放，
  *    超过 2000px 或 4.5 MiB base64 会被宿主拒绝；手机帧因此统一重编码为静态图。
@@ -30,20 +30,21 @@ export const QA_IMAGE_ACCEPT = QA_IMAGE_MIME_TYPES.join(",");
 export const QA_IMAGE_MAX_JSON_BYTES = Math.floor(2.5 * 1024 * 1024);
 
 /**
- * 张数上限直接对齐宿主 MAX_IMAGES_PER_PROMPT（100）：宿主对第 101 张抛 TooManyImagesError。
- * 注意：宿主检查的是整条 prompt 的图片总数；第二阶段接线时若同一发送批次还附带其他来源的图片，
- * 调用方需要把那些图片计入 100 张预算。
+ * 单次发送张数上限：10 张。宿主 MAX_IMAGES_PER_PROMPT 虽是 100，但手机原生帧逐张回传 base64、
+ * 经 WebView 桥与手机中继转发到桌面守护进程，100 张满额图会在中继/客户端内存与超时上失控；
+ * 10 张覆盖日常连续贴多张截图，并远低于宿主 100 张硬限（第 11 张在客户端与服务端均明确拒绝）。
  */
-export const QA_IMAGE_MAX_COUNT = 100;
+export const QA_IMAGE_MAX_COUNT = 10;
 
 /**
- * 已选图片的序列化 JSON 总量上限：32 MiB。
- * 推导：宿主单条 WebSocket 消息 maxPayload = 100 MiB，send_agent_message_request 还要容纳
- * 文本、attachments、messageId 等字段与 JSON 帧开销；100 张满额 2.5 MiB 图片会达到约 250 MiB，
- * 必然超过宿主限制。32 MiB 总量让整条请求（连同信封/文本）仍与 100 MiB 保留至少约 68 MiB 余量，
- * 同时限制客户端内存与序列化峰值。总量按每张 {"data","mimeType"} 的 JSON UTF-8 字节累加。
+ * 已选图片的序列化 JSON 总量上限：12 MiB（张数上限 10 与单张 2.5 MiB 之外的第二道硬闸）。
+ * 推导：手机中继需在手机 WebView → 中继 → 桌面宿主之间转发整条 send_agent_message_request，
+ * 除图片外还要容纳文本、attachments、messageId 等字段。10 张满额 2.5 MiB 约 25 MiB 对手机中继
+ * 内存与超时仍偏重；12 MiB 既满足日常连续贴多张截图（约 4 张满额 2.5 MiB，或更多常规压缩截图），
+ * 又给中继/宿主 WebSocket（maxPayload = 100 MiB）留足余量。总量按每张 {"data","mimeType"} 的
+ * JSON UTF-8 字节累加，客户端选择与服务端 submit_batch 使用同一常量。
  */
-export const QA_IMAGE_MAX_TOTAL_JSON_BYTES = 32 * 1024 * 1024;
+export const QA_IMAGE_MAX_TOTAL_JSON_BYTES = 12 * 1024 * 1024;
 
 /**
  * 手机端原始文件预检上限：32 MiB。超过则在 WebView 解码前直接提示超限，避免大文件把
@@ -56,6 +57,13 @@ export const QA_IMAGE_FRAME_VERSION = 1;
 export const QA_IMAGE_FRAME_ERROR_CODES = ["decode_failed", "too_large", "unsupported", "read_failed", "max_count"] as const;
 export type QaImageFrameErrorCode = (typeof QA_IMAGE_FRAME_ERROR_CODES)[number];
 
+/**
+ * 纯发图（无文字/无卡片/无批注）时随 images 一起发给宿主的清晰默认正文。
+ * 宿主协议 schema 虽允许空 text，但为避免空正文触发 provider/宿主拒绝，客户端与 submit_batch
+ * 统一在“有图且正文为空”时使用这句默认文本；有文字/卡片/批注时绝不注入、不覆盖原文。
+ */
+export const QA_IMAGE_DEFAULT_TEXT = "请查看我发送的图片。";
+
 /** 全部对外可见的简短中文提示；不得包含图片 base64、data URL、堆栈或文件系统路径。 */
 export const QA_IMAGE_MESSAGES = {
   unsupportedType: "仅支持 PNG、JPEG、WebP、GIF 图片",
@@ -65,7 +73,7 @@ export const QA_IMAGE_MESSAGES = {
   frameTooLarge: "图片过大，无法添加",
   duplicate: "已跳过重复图片",
   maxCount: `最多添加 ${QA_IMAGE_MAX_COUNT} 张图片`,
-  totalTooLarge: "图片总大小超过上限，请先移除部分图片",
+  totalTooLarge: "图片总大小超过 12 MB 上限，请先移除部分图片",
   readFailed: "读取图片失败，请重试",
   cancel: "已取消选择图片",
   frameError: "图片选择组件出错，请重试",
@@ -121,7 +129,8 @@ export interface QaImageBatchResult {
 /** 宿主 SendMessageOptions["images"] / PaseoAgentSendOptions["images"] 的结构。 */
 export interface QaHostImage {
   data: string;
-  mimeType: string;
+  /** Always one of the normalized whitelist labels produced by addQaImageItem. */
+  mimeType: QaImageMimeType;
 }
 
 const MIME_SET: ReadonlySet<string> = new Set<string>(QA_IMAGE_MIME_TYPES);
@@ -237,7 +246,7 @@ function reject(items: readonly QaImageItem[], code: QaImageRejectCode, fileName
 }
 
 /**
- * 纯函数追加一张图片：校验 MIME 白名单、规范 base64、单张 2.5 MiB、内容去重、张数 100、总量 32 MiB。
+ * 纯函数追加一张图片：校验 MIME 白名单、规范 base64、单张 2.5 MiB、内容去重、张数 10、总量 12 MiB。
  * 任何拒绝都保持原 items 引用；成功返回新数组。
  */
 export function addQaImageItem(items: readonly QaImageItem[], input: QaImageInput, id?: string): QaImageAddResult {

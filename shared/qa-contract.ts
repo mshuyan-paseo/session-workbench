@@ -1,6 +1,10 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGTH, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
+import {
+  QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES, QA_IMAGE_MIME_TYPES,
+  isCanonicalQaImageBase64, qaImageJsonBytes,
+} from "./qa-images.ts";
 
 /**
  * R145 问答面板 v3 共享权威契约（零 Node/RN 副作用，服务端/客户端/跨仓向量共用）。
@@ -1187,6 +1191,21 @@ export const qaSubmitBatchCardSchema = z.object({
 }).strict();
 export type QaSubmitBatchCard = z.output<typeof qaSubmitBatchCardSchema>;
 
+/**
+ * R185 phase 2: inline image payload accepted by submit_batch. Pure canonical base64 only (no data: URL,
+ * whitespace or URL-safe alphabet) and the exact host raster whitelist. Images are transient RPC input:
+ * they are forwarded to the host `send(..., { images })` and NEVER persisted to agent.metadata/outbox.
+ */
+export const qaSubmitBatchImageSchema = z.object({
+  data: z.string().min(1).max(QA_IMAGE_MAX_JSON_BYTES).refine(isCanonicalQaImageBase64, "图片 data 必须为纯规范 base64（无 data URL 前缀/空白）"),
+  mimeType: z.enum(QA_IMAGE_MIME_TYPES),
+}).strict().superRefine((image, ctx) => {
+  if (qaImageJsonBytes(image.data, image.mimeType) > QA_IMAGE_MAX_JSON_BYTES) {
+    ctx.addIssue({ code: "custom", path: ["data"], message: "单张图片 base64 JSON 超过 2.5 MiB 上限" });
+  }
+});
+export type QaSubmitBatchImage = z.output<typeof qaSubmitBatchImageSchema>;
+
 /** R174 r2: 0..20 filled cards + optional annotations/composer text + optional pure-Q&A read cursor. */
 export const qaSubmitBatchInputSchema = z.object({
   agentId: qaAgentIdSchema,
@@ -1196,6 +1215,8 @@ export const qaSubmitBatchInputSchema = z.object({
   consumeUnreadUpToSeq: safeNonNegInt.optional(),
   /** R184 optional client retry snapshot; never alters the wire payload (text remains the exact queuedPayloadText source). */
   recovery: qaOutboxRecoverySchema.optional(),
+  /** R185 optional inline images; omitted/[] keeps the R184 queued path byte-for-byte unchanged. */
+  images: z.array(qaSubmitBatchImageSchema).max(QA_IMAGE_MAX_COUNT).optional(),
 }).strict().superRefine((value, ctx) => {
   const seen = new Set<string>();
   for (let i = 0; i < value.cards.length; i += 1) {
@@ -1204,8 +1225,17 @@ export const qaSubmitBatchInputSchema = z.object({
     seen.add(id);
   }
   const hasText = typeof value.text === "string" && value.text.trim().length > 0;
-  if (value.cards.length === 0 && !hasText) {
-    ctx.addIssue({ code: "custom", path: ["cards"], message: "submit_batch 至少需要一张已填卡片或非空补充正文" });
+  const images = value.images ?? [];
+  let totalImageBytes = 0;
+  for (let i = 0; i < images.length; i += 1) {
+    totalImageBytes += qaImageJsonBytes(images[i]!.data, images[i]!.mimeType);
+    if (totalImageBytes > QA_IMAGE_MAX_TOTAL_JSON_BYTES) {
+      ctx.addIssue({ code: "custom", path: ["images", i], message: "图片总大小超过 12 MB 上限，请先移除部分图片" });
+      break;
+    }
+  }
+  if (value.cards.length === 0 && !hasText && images.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["cards"], message: "submit_batch 至少需要一张已填卡片、非空补充正文或图片" });
   }
 });
 export const qaControlInputSchema = z.discriminatedUnion("action", [

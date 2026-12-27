@@ -87,8 +87,11 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       tx.bind(paseo.agents);
       const store = new ChoiceStore(paseo.agents, tx);
       // R50：回传统一 activeTurnBehavior:"queue"（不打断后台正在执行的其他任务；idle/waiting_user 立即唤醒）。
-      const send = (agentId: string, text: string, opts: { messageId: string; activeTurnBehavior: string }) =>
-        paseo.agents.ref(agentId).send(text, { messageId: opts.messageId, activeTurnBehavior: "queue" });
+      const send = (agentId: string, text: string, opts: { messageId: string; activeTurnBehavior: string; images?: Array<{ data: string; mimeType: string }> }) =>
+        paseo.agents.ref(agentId).send(text, {
+          messageId: opts.messageId, activeTurnBehavior: "queue",
+          ...(opts.images && opts.images.length > 0 ? { images: opts.images } : {}),
+        });
       service = new ChoiceService(store, {
         send,
         onChoicesChanged: options.onChoicesChanged,
