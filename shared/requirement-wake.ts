@@ -41,7 +41,7 @@ export const REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS = 5 * 60_000;
 /** 兼容别名（语义相同：静置阈值 300_000 ms）。 */
 export const REQUIREMENT_WAKE_QUIET_IDLE_MS = REQUIREMENT_WAKE_QUIET_GUARD_IDLE_MS;
 
-/** 显式免催派豁免原因：总括父需求 / 等外部窗口；确定性字段，不猜中文标题。 */
+/** 显式免催派豁免原因：总括父需求 / 等合适时机（window_wait，外部条件恢复）；确定性字段，不猜中文标题。 */
 export type RequirementWakeExempt = "umbrella" | "window_wait";
 
 /** 归一化可配置的静置阈值：仅接受有限非负数，否则回退默认 300_000 ms。 */
@@ -802,7 +802,7 @@ function verdictFor(
   } else if (handled.has(item.id)) {
     state = "main_handled";
   } else if (item.wakeExempt === "umbrella" || item.wakeExempt === "window_wait") {
-    // R152：总括父需求/等外部窗口需求显式豁免空着需求催派（waiting 失联守卫仍按上方 R112 分支独立生效）。
+    // R152：总括父需求/等合适时机（window_wait）需求显式豁免空着需求催派（waiting 失联守卫仍按上方 R112 分支独立生效）。
     state = "wake_exempt";
   } else {
     const evaluation = evaluateRequirementDeferReason(item.latestNote, facts.children, coverageComplete);

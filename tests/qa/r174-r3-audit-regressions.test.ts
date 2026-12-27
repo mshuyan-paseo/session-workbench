@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createQaHarness, sleep, userEntry, assistantEntry } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, deriveChoiceCardView, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r3 cross-machine adversarial audit (89dcd2ec) red→green suite for the server transaction state machine,
@@ -55,10 +55,12 @@ function seed(h: Awaited<ReturnType<typeof createQaHarness>>, topics: QaTopic[],
 
 function readState(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
+  const projection = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"]);
   return {
     meta,
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    qa: projection?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
+    outbox: projection?.state.outbox ? structuredClone(projection.state.outbox) : null,
   };
 }
 
@@ -98,8 +100,15 @@ test("R174-r3 A5 批量幂等键绑定完整真实载荷：卡片顺序/选中�
       ],
       text: "旧正文", consumeUnreadUpToSeq: 1,
     });
-    assert.equal(first.ok, false, JSON.stringify(first));
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.delivery, "queued");
+    // R184: deterministic rejection is observed asynchronously; wait for terminal rollback before editing.
+    for (let i = 0; i < 100; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "failed") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 1);
+    assert.equal(readState(h).choices.cards["c-1"]!.submission!.delivery, "failed");
     const firstId = h.paseo.calls.send[0]!.messageId;
     assert.equal(typeof firstId, "string");
     // Same cards, reversed order + different selections/notes + different supplement text = a different real payload.
@@ -113,7 +122,10 @@ test("R174-r3 A5 批量幂等键绑定完整真实载荷：卡片顺序/选中�
       text: "新正文", consumeUnreadUpToSeq: 1,
     });
     assert.equal(second.ok, true, `edited payload must be accepted as a new attempt: ${JSON.stringify(second)}`);
-    await sleep(15);
+    for (let i = 0; i < 100; i += 1) {
+      if (h.paseo.calls.send.length >= 2 && readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 2);
     const secondSend = h.paseo.calls.send[1]!;
     assert.notEqual(secondSend.messageId, firstId, "full payload key must differ for changed order/fields/text");
@@ -145,7 +157,12 @@ test("R174-r3 A4 send_failed 编辑后重试：按最新选项/次动作/备注�
       agentId: "a1", action: "submit_batch",
       cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "旧A备注" }],
     });
-    assert.equal(failed.ok, false, JSON.stringify(failed));
+    assert.equal(failed.ok, true, JSON.stringify(failed));
+    assert.equal(failed.delivery, "queued");
+    for (let i = 0; i < 100; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "failed") break;
+      await sleep(5);
+    }
     const oldId = h.paseo.calls.send[0]!.messageId;
     const failedCard = readState(h).choices.cards["c-1"]!;
     assert.equal(failedCard.submission!.delivery, "failed");
@@ -160,7 +177,11 @@ test("R174-r3 A4 send_failed 编辑后重试：按最新选项/次动作/备注�
       ],
     });
     assert.equal(retry.ok, true, JSON.stringify(retry));
-    await sleep(15);
+    assert.equal(retry.delivery, "queued");
+    for (let i = 0; i < 100; i += 1) {
+      if (h.paseo.calls.send.length >= 2 && readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 2, "edited retry sends the latest content");
     const retrySend = h.paseo.calls.send[1]!;
     assert.notEqual(retrySend.messageId, oldId, "edited retry must use a brand-new messageId");
@@ -183,9 +204,9 @@ test("R174-r3 A4 send_failed 编辑后重试：按最新选项/次动作/备注�
   } finally { await h.dispose(); }
 });
 
-test("R174-r3 A6 批量发送超时后迟到成功：onLateSuccess 在卡片仍对应本次 messageId 时原子收敛 sent + QA 消费，不滞留假失败", async () => {
+test("R174-r3 A6 后台投递超时后迟到成功：onLateSuccess 在原任务仍归属本次 messageId 时原子收敛 sent，不重发不滞留假失败", async () => {
   let now = NOW0;
-  const h = await createQaHarness({ now: () => now, choiceSendTimeoutMs: 30 });
+  const h = await createQaHarness({ now: () => now, queueSendTimeoutMs: 30, queueRetryDelaysMs: [1000, 1000, 1000] });
   try {
     const { topics, cards } = batchScenario();
     seed(h, topics, cards, { readUpToSeq: 0 });
@@ -200,22 +221,30 @@ test("R174-r3 A6 批量发送超时后迟到成功：onLateSuccess 在卡片仍�
       ],
       text: "超时迟到正文", consumeUnreadUpToSeq: 1,
     });
-    assert.equal(res.ok, false, `timed-out attempt must report failure first: ${JSON.stringify(res)}`);
-    assert.equal(res.code, "SEND_FAILED");
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.delivery, "queued", "first phase already accepted locally; host promise remains pending");
+    // Let the background bounded wait expire. The host has not accepted yet, so the durable job stays queued for retry.
+    await sleep(65);
     const timedOut = readState(h);
-    assert.equal(timedOut.choices.cards["c-1"]!.submission!.delivery, "failed");
-    assert.deepEqual(timedOut.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"], "QA still pending before late convergence");
-    assert.equal(timedOut.qa.readUpToSeq ?? 0, 0);
+    assert.equal(h.paseo.calls.send.length, 1, "timed-out attempt was not blindly duplicated during backoff");
+    assert.equal(timedOut.choices.cards["c-1"]!.submission!.delivery, "queued");
+    assert.equal((timedOut as any).outbox?.jobs?.[0]?.status, "queued");
+    assert.equal((timedOut as any).outbox?.jobs?.[0]?.attempts, 1);
+    assert.equal(timedOut.qa.review.pendingCount, 1, "only untouched c-3 remains pending");
+    assert.equal(timedOut.qa.review.unreadCount, 0);
     // Underlying transport actually accepted the message after our local bounded wait expired.
     lateResolve?.();
-    await sleep(120);
+    for (let i = 0; i < 100; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
     const after = readState(h);
     for (const id of ["c-1", "c-2"]) {
       assert.equal(after.choices.cards[id]!.submission!.delivery, "sent", `${id} late success converges to sent`);
       assert.equal(after.choices.cards[id]!.submission!.sendFailed, false);
       assert.equal(deriveChoiceCardView(after.choices.cards[id]!, now, false).state, "submitted");
     }
-    assert.equal(after.qa.topics["qa-2"]!.awaiting, null, "QA pending consumed by late success");
+    assert.equal(after.qa.topics["qa-2"]!.awaiting, null, "QA pending consumed exactly once");
     assert.equal(after.qa.topics["qa-2"]!.unreadAssistant, false);
     assert.ok(after.qa.topics["qa-2"]!.settledAt !== null);
     assert.equal(after.qa.topics["qa-1"]!.unreadAssistant, false, "pure visible entry consumed by same batch");
@@ -226,9 +255,9 @@ test("R174-r3 A6 批量发送超时后迟到成功：onLateSuccess 在卡片仍�
   } finally { await h.dispose(); }
 });
 
-test("R174-r3 A7 sendPrompt 成功但写盘失败：内存 pendingPersist 清 inFlight，同载荷重试不再重发而直接落盘收口返回 sent", async () => {
+test("R174-r3 A7 sendPrompt 成功但 sent 落盘失败：内存确认只重试持久化、绝不重发，最终原子收口为 sent", async () => {
   let now = NOW0;
-  const h = await createQaHarness({ now: () => now });
+  const h = await createQaHarness({ now: () => now, queuePersistRetryMs: 12, queueRetryDelaysMs: [] });
   try {
     const { topics, cards } = batchScenario();
     seed(h, topics, cards, { readUpToSeq: 0 });
@@ -243,16 +272,13 @@ test("R174-r3 A7 sendPrompt 成功但写盘失败：内存 pendingPersist 清 in
       text: "落盘失败但已送达正文", consumeUnreadUpToSeq: 1,
     };
     const first = await h.callControl(payload);
-    assert.equal(first.ok, false, `persist failure is surfaced without pretending durable sent: ${JSON.stringify(first)}`);
-    assert.equal(h.paseo.calls.send.length, 1, "host send happened exactly once");
-    const persistedPending = readState(h);
-    assert.equal(persistedPending.choices.cards["c-1"]!.submission!.delivery, "pending", "stage-one pending remains on disk");
-    assert.deepEqual(persistedPending.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"], "QA not advanced before durable persist");
-    h.paseo.setSendImpl(undefined as any);
-    const retry = await h.callControl(payload);
-    assert.equal(retry.ok, true, `retry same payload settles without resend: ${JSON.stringify(retry)}`);
-    assert.equal(retry.delivery, "sent");
-    assert.equal(h.paseo.calls.send.length, 1, "retry must NOT send a duplicate host message");
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.delivery, "queued", "local acceptance was already durable before the host send");
+    for (let i = 0; i < 200; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
+    assert.equal(h.paseo.calls.send.length, 1, "host send happened exactly once; persistence retry never resends");
     const after = readState(h);
     for (const id of ["c-1", "c-2"]) {
       assert.equal(after.choices.cards[id]!.submission!.delivery, "sent");
@@ -265,6 +291,7 @@ test("R174-r3 A7 sendPrompt 成功但写盘失败：内存 pendingPersist 清 in
     assert.equal(after.qa.topics["qa-1"]!.unreadAssistant, false);
     assert.equal(after.qa.review.pendingCount, 1);
     assert.equal(after.qa.review.unreadCount, 0);
+    assert.equal(after.qa.topics["qa-1"]!.unreadAssistant, false);
   } finally { await h.dispose(); }
 });
 
@@ -282,7 +309,11 @@ test("R174-r3 A7b 进程重启后遗留 delivery:pending 且内存无 inFlight�
       cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "重启后最新编辑" }],
     });
     assert.equal(res.ok, true, `orphan persisted pending must be recoverable, not stuck: ${JSON.stringify(res)}`);
-    await sleep(10);
+    assert.equal(res.delivery, "queued", "R184 orphan upgrade is accepted into the durable FIFO");
+    for (let i = 0; i < 100; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 1, "orphan recovery deterministically retries delivery once");
     assert.notEqual(h.paseo.calls.send[0]!.messageId, orphanSub.messageId);
     assert.ok(h.paseo.calls.send[0]!.text.includes("重启后最新编辑"));
@@ -293,7 +324,7 @@ test("R174-r3 A7b 进程重启后遗留 delivery:pending 且内存无 inFlight�
   } finally { await h.dispose(); }
 });
 
-test("R174-r3 A8 纯文字/批注 submit_batch 并发双击单飞：同载荷共享同一次 sendPrompt，不同载荷明确 BUSY 不双发", async () => {
+test("R174-r3 A8 纯文字/批注 submit_batch 并发双击单飞不双发：同载荷共享同一排队任务，不同载荷严格 FIFO 排在后面", async () => {
   let now = NOW0;
   const h = await createQaHarness({ now: () => now });
   try {
@@ -304,28 +335,43 @@ test("R174-r3 A8 纯文字/批注 submit_batch 并发双击单飞：同载荷共
     h.paseo.setSendImpl(() => new Promise<void>(resolve => { releases.push(resolve); }));
     const payload = { agentId: "a1", action: "submit_batch", cards: [], text: "并发双击只发一次", consumeUnreadUpToSeq: 1 };
     const p1 = h.callControl(payload);
-    await sleep(10);
+    const r1 = await p1;
+    // The durable queued job still exists after the first fast local receipt; a replay must not create a second job.
     const p2 = h.callControl(payload);
+    const r2 = await p2;
     const p3 = h.callControl({ ...payload, text: "另一个不同载荷" });
-    await sleep(15);
-    const during = { sends: h.paseo.calls.send.length, texts: h.paseo.calls.send.map(c => c.text) };
-    for (const release of releases) release();
-    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-    assert.equal(during.sends, 1, `same-payload concurrent double click sends exactly once (got ${during.sends}: ${JSON.stringify(during.texts)})`);
+    const r3 = await p3;
     assert.equal(r1.ok, true, JSON.stringify(r1));
     assert.equal(r2.ok, true, JSON.stringify(r2));
-    assert.equal(r1.messageId, r2.messageId, "shared single-flight result");
-    assert.equal(r2.messageId, r1.messageId);
-    assert.equal(r3.ok, false, "different payload while in-flight must be clearly rejected or queued, not double-sent");
-    assert.equal(r3.code, "BUSY");
+    assert.equal(r3.ok, true, JSON.stringify(r3));
+    assert.equal(r1.delivery, "queued");
+    assert.equal(r2.delivery, "queued");
+    assert.equal(r3.delivery, "queued");
+    assert.equal(r1.messageId, r2.messageId, "same payload replay returns the same durable job/messageId");
+    assert.notEqual(r3.messageId, r1.messageId, "different payload gets its own job");
+    assert.equal(h.paseo.calls.send.length, 1, "only the first FIFO job is in flight; no concurrent double send");
+    assert.deepEqual(h.paseo.calls.send.map(c => c.text), ["并发双击只发一次"]);
     const mid = readState(h);
     assert.equal(mid.qa.topics["qa-1"]!.unreadAssistant, false);
     assert.equal(mid.qa.readUpToSeq, 1);
-    // After the first flight settles a new different payload is allowed normally.
-    h.paseo.setSendImpl(async () => {});
-    const r4 = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [], text: "另一个不同载荷", consumeUnreadUpToSeq: 1 });
-    assert.equal(r4.ok, true, JSON.stringify(r4));
+    assert.equal((mid as any).outbox?.jobs?.length, 2, "two distinct payloads => two durable jobs, duplicate click => zero extra job");
+    // Release the first host send: the strict FIFO lane then starts the queued second distinct payload exactly once.
+    releases[0]!();
+    for (let i = 0; i < 100 && releases.length < 2; i += 1) await sleep(5);
+    assert.equal(h.paseo.calls.send.length, 2, "second distinct payload starts only after the first job settles");
+    releases[1]!();
+    for (let i = 0; i < 100; i += 1) {
+      const out = (readState(h) as any).outbox;
+      if (out?.jobs?.every((job: any) => job.status === "sent")) break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 2);
+    // After the lane is idle a new explicit payload is still allowed normally.
+    h.paseo.setSendImpl(async () => {});
+    const r4 = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [], text: "第三条不同载荷" });
+    assert.equal(r4.ok, true, JSON.stringify(r4));
+    for (let i = 0; i < 100 && h.paseo.calls.send.length < 3; i += 1) await sleep(5);
+    assert.equal(h.paseo.calls.send.length, 3);
   } finally { await h.dispose(); }
 });
 
@@ -404,6 +450,8 @@ test("R174-r3 B回1 恢复专注页追问自动入栏：submit_batch 底栏文�
     now += 100;
     const sent = await h.callControl({ agentId: "a1", action: "submit_batch", cards: [], text: "请继续解释这个方案的风险", consumeUnreadUpToSeq: 1 });
     assert.equal(sent.ok, true, JSON.stringify(sent));
+    for (let i = 0; i < 100 && h.paseo.calls.send.length < 1; i += 1) await sleep(5);
+    assert.equal(h.paseo.calls.send.length, 1, "background worker starts the signed focus follow-up");
     const outgoing = h.paseo.calls.send[0]!;
     assert.match(String(outgoing.messageId), /^session-workbench:qa:follow:qa-1:/, "focus follow-up messageId must be signed for automatic admission");
     // Main controller replies in this turn: the user part carries the signed messageId/clientMessageId.

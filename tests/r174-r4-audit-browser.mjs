@@ -181,7 +181,7 @@ for (const view of VIEWPORTS) {
     } finally { await opened.context.close().catch(() => {}); }
   });
 
-  await check(`${view.tag} R174-r4 #3b v3+legacy_answer 混合：胶囊 问答·2 → 流内两条可见 → 底栏发送成功同步消费 legacy 已读写回 → 两条原位已读 → 退出归零隐藏`, async () => {
+  await check(`${view.tag} R174-r4 #3b R184 v3+legacy_answer 混合：底栏发送秒级同步消费 v3 与 legacy 已读，全部答完自动返回主聊天且胶囊归零隐藏`, async () => {
     const errors = [];
     const opened = await openClient(view, errors);
     try {
@@ -195,12 +195,26 @@ for (const view of VIEWPORTS) {
       await input.fill('请继续说明，并同步确认已读。');
       const send = page.locator('[data-testid="qa-followup-send"]');
       assert.equal(await send.isDisabled(), false);
+      const started = Date.now();
       await send.click();
-      await expectBothReadInPlace(page, spec);
+      await main(page).waitFor({ state: 'visible', timeout: 1500 });
+      assert.ok(Date.now() - started < 1500, 'all-answered mixed send returns to main immediately');
+      await focus(page).waitFor({ state: 'detached' });
+      await page.waitForFunction(key => {
+        const meta = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
+        const qa = meta['session-workbench-qa'];
+        const answers = meta[key];
+        return qa?.topics?.['qa-1']?.unreadAssistant === false && Object.keys(answers?.items ?? {}).length === 0;
+      }, QA_META_KEY);
+      await page.waitForFunction(() => (window.fixture.qaV3BatchSends?.length ?? 0) === 1);
+      await page.waitForTimeout(120);
+      assert.equal(await pill(page).count(), 0, 'capsule hides immediately at zero actionable');
       const auth = await readAuthoritative(page);
       assert.equal(auth.qa?.topics?.['qa-1']?.unreadAssistant, false, 'submit_batch text consumed visible v3 pure unread');
       assert.equal(auth.calls.some(call => call.action === 'mark_read' && call.answerId === 'qa-7'), true, 'legacy mark_read written back on successful bottom send');
-      await exitAndAssertCapsuleGone(page, view);
+      assert.equal(auth.qa?.review?.unreadCount ?? 0, 0);
+      assert.equal(auth.qa?.review?.pendingCount ?? 0, 0);
+      assert.equal(auth.answers?.items ? Object.keys(auth.answers.items).length : 0, 0, 'legacy answer durably consumed');
       assert.deepEqual(errors, [], 'zero console/page errors');
     } finally { await opened.context.close().catch(() => {}); }
   });

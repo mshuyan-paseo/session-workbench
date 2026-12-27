@@ -344,12 +344,17 @@ test("R167 确定性归并: 多条无关主题并存时专注页追问(1a)/卡�
     assert.equal(qa.topics["qa-2"]!.turnCount, 1, "无关的 qa-2 不受卡片回执影响");
     assert.equal(qa.nextSeq, 2, "卡片回执绝不新建主题");
     const gotReceipt = await h.callControl({ agentId: "a1", action: "get_topic", topicId: "qa-1" });
-    const actionBlock = gotReceipt.rounds[1].blocks.find((b: any) => b.kind === "user_action");
+    // R184 r2 M2: explicit submit_choice advances the consumed round watermark atomically, so get_topic hides the
+    // already-consumed round 1 and returns the newly admitted receipt round. Assert by stable turnId, not old index.
+    const receiptRound = gotReceipt.rounds.find((r: any) => r.turnId === "t-cpu-receipt");
+    assert.ok(receiptRound, "submitted receipt round remains visible after explicit consumption");
+    assert.equal(gotReceipt.rounds.some((r: any) => r.turnId === "t-cpu"), false, "consumed original card round is hidden");
+    const actionBlock = receiptRound.blocks.find((b: any) => b.kind === "user_action");
     assert.ok(actionBlock, "卡片回执渲染为 user_action 气泡");
     assert.equal(actionBlock.actionLabel, "确认口径");
     assert.deepEqual(actionBlock.selectedLabels, ["按会话状态口径显示"]);
     assert.equal(actionBlock.note, "以后都按这个口径");
-    assert.equal(JSON.stringify(gotReceipt.rounds[1]).includes("<session-workbench-choices submitted>"), false, "机器围栏不进原文");
+    assert.equal(JSON.stringify(receiptRound).includes("<session-workbench-choices submitted>"), false, "机器围栏不进原文");
 
     // 路径 1a：R174 后纯执行追问不再自动准入；带确定性 messageId session-workbench:qa:follow:qa-1:... 且 AI 显式
     // mark_qa_topic(topicId=qa-1) 的专注页追问回合 → 100% 归入 qa-1。

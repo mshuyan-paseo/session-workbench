@@ -226,12 +226,13 @@ for (const view of VIEWPORTS) {
     assert.equal(domBefore.primary, 0, 'no per-card independent primary submit button');
     assert.equal(domBefore.defer, 0, 'no per-card independent 暂不处理 button');
     assert.equal(domBefore.divider, 0, 'obsolete history/new-message divider removed');
-    assert.match(domBefore.locator ?? '', /^待处理 3 项 · 下一项 ↓/);
+    assert.equal(domBefore.locator, null, 'floating pending locator is removed entirely');
+    assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 0, 'no locator DOM node even with pending cards');
     assert.equal(await page.locator('[data-testid="qa-followup-send"]').innerText(), '发送', 'bottom right is the single 发送 outlet');
 
     // 2) Reading only: scroll to the very bottom, leave via Esc, reopen -> nothing consumed.
     const metaBefore = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
-    assert.equal(metaBefore['session-workbench-qa']?.readUpToSeq, 1);
+    assert.equal(metaBefore['session-workbench-qa-state']?.readUpToSeq, 1);
     const topicRevisionBefore = metaBefore['session-workbench-qa']?.topics?.['qa-2']?.revision;
     await scroll(page).evaluate(el => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll', { bubbles: true })); });
     await page.waitForTimeout(250);
@@ -241,14 +242,14 @@ for (const view of VIEWPORTS) {
     }));
     assert.equal(afterScroll.calls.filter(a => a === 'mark_read').length, 0, 'scrolling to bottom NEVER auto-calls mark_read');
     assert.equal(afterScroll.calls.filter(a => a === 'submit_batch' || a === 'submit_choice' || a === 'follow_up').length, 0, 'reading never sends/submits anything');
-    assert.equal(afterScroll.meta['session-workbench-qa']?.readUpToSeq, 1, 'readUpToSeq untouched by scrolling');
+    assert.equal(afterScroll.meta['session-workbench-qa-state']?.readUpToSeq, 1, 'readUpToSeq untouched by scrolling');
     assert.equal(afterScroll.meta['session-workbench-qa']?.topics?.['qa-2']?.unreadAssistant, true);
     assert.equal(afterScroll.meta['session-workbench-qa']?.topics?.['qa-2']?.revision, topicRevisionBefore);
     await page.keyboard.press('Escape');
     await focus(page).waitFor({ state: 'detached' });
     await main(page).waitFor({ state: 'visible' });
     const afterLeave = await page.evaluate(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'));
-    assert.equal(afterLeave['session-workbench-qa']?.readUpToSeq, 1, 'returning/leaving writes nothing');
+    assert.equal(afterLeave['session-workbench-qa-state']?.readUpToSeq, 1, 'returning/leaving writes nothing');
     assert.equal(afterLeave['session-workbench-qa']?.topics?.['qa-3']?.awaiting?.cardIds?.length, 2);
     // Reopen: only-returned content is fully retained.
     await pill(page).click();
@@ -309,7 +310,9 @@ for (const view of VIEWPORTS) {
     assert.deepEqual(choicesAfter.cards['c-2'].submission.selectedIds, ['x']);
     assert.equal(choicesAfter.cards['c-3'].submission, null, 'unfilled third card remains pending');
     const qaAfter = batchState.meta['session-workbench-qa'];
-    assert.equal(qaAfter.readUpToSeq, 3, 'CRDT cursor advances to max(pure consumption 2, submitted entrySeq 3)');
+    const qaStateAfter = batchState.meta['session-workbench-qa-state'];
+    assert.equal(qaStateAfter.readUpToSeq, 3, 'private CRDT cursor advances to max(pure consumption 2, submitted entrySeq 3)');
+    assert.equal(Object.hasOwn(qaAfter, 'readUpToSeq'), false, 'private cursor never enters frozen public doc');
     assert.equal(qaAfter.topics['qa-2'].unreadAssistant, false);
     assert.equal(qaAfter.topics['qa-3'].awaiting, null);
     assert.deepEqual(qaAfter.topics['qa-4'].awaiting.cardIds, ['c-3']);
@@ -320,20 +323,13 @@ for (const view of VIEWPORTS) {
     assert.ok(batchState.text.includes('已提交'), 'submitted cards switch smoothly to 已提交');
     assert.ok(batchState.text.includes('LATER-PENDING-MARKER'), 'untouched pending entry still visible');
     assert.equal(await page.locator('[data-testid="qa-focus-choices-c-3"]').count(), 1);
-    assert.match(batchState.locator ?? '', /^待处理 1 项 · 下一项 ↓/);
-    // Only manual click of the locator jumps; it moves toward the remaining pending card.
-    const beforeLocatorClick = await scroll(page).evaluate(el => el.scrollTop);
-    await page.locator('[data-testid="qa-pending-locator"]').click();
-    await page.waitForTimeout(450);
-    const afterLocatorClick = await scroll(page).evaluate(el => el.scrollTop);
-    assert.ok(afterLocatorClick !== beforeLocatorClick || beforeLocatorClick === 0, `manual locator click moves toward next pending (${beforeLocatorClick} -> ${afterLocatorClick})`);
-    const located = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="qa-focus-choices-c-3"]');
-      const r = el.getBoundingClientRect();
-      const sc = document.querySelector('[data-testid="qa-focus-scroll"]').getBoundingClientRect();
-      return { top: r.top, bottom: r.bottom, scrollTop: sc.top, scrollBottom: sc.bottom };
+    assert.equal(batchState.locator, null, 'pending locator never returns after partial submit');
+    assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 0, 'no floating button covers retained cards');
+    const contentPaddingTop = await page.locator('[data-testid="qa-focus-scroll"]').evaluate(el => {
+      const inner = el.firstElementChild;
+      return inner ? parseFloat(getComputedStyle(inner).paddingTop) : NaN;
     });
-    assert.ok(located.top >= located.scrollTop - 1 && located.top < located.scrollBottom - 40, `manual locator click lands the next pending card inside the viewport (cardTop=${located.top}, viewport=${located.scrollTop}..${located.scrollBottom})`);
+    assert.ok(Number.isFinite(contentPaddingTop) && contentPaddingTop <= 24, `reserved locator lane removed (paddingTop=${contentPaddingTop})`);
 
     // 4) Exit + reopen: completed entries disappear completely; only the unfilled pending entry remains.
     await page.keyboard.press('Escape');
@@ -391,7 +387,7 @@ for (const view of EXTRA) {
     await page.waitForTimeout(220);
     let state = await page.evaluate(() => ({ calls: window.fixture.qaV3Calls.map(c => c.input.action), meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}') }));
     assert.equal(state.calls.filter(a => a === 'mark_read').length, 0, 'scroll never implicitly marks read');
-    assert.equal(state.meta['session-workbench-qa']?.readUpToSeq, 1);
+    assert.equal(state.meta['session-workbench-qa-state']?.readUpToSeq, 1);
     const readBtn = page.locator('[data-testid="qa-mark-read"]');
     assert.equal(await readBtn.count(), 1);
     assert.equal(await readBtn.isDisabled(), false);
@@ -408,7 +404,7 @@ for (const view of EXTRA) {
       open: window.fixture.openAgentCalls.slice(),
     }));
     assert.equal(state.calls.filter(a => a === 'mark_read').length, 1, 'explicit ✓已读 is the single consumption action');
-    assert.equal(state.meta['session-workbench-qa']?.readUpToSeq, 2);
+    assert.equal(state.meta['session-workbench-qa-state']?.readUpToSeq, 2);
     assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-2']?.unreadAssistant, false);
     assert.equal(state.same, true, '✓已读 keeps the same ScrollView mounted');
     assert.ok(state.text.includes('READONLY-PURE-MARKER'), '✓已读 keeps the entry in place this session');

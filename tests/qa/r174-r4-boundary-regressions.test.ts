@@ -5,7 +5,7 @@ import {
   CHOICES_METADATA_KEY, buildChoiceBatchSubmitMessage, choiceBatchSubmitMessageId, choiceSubmitMessageId,
   type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard,
 } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaFollowupMessageId, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaFollowupMessageId, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r4 surgical boundary audit (company-laptop 89dcd2ec re-review of f2ed6d18):
@@ -60,9 +60,11 @@ function seed(h: Awaited<ReturnType<typeof createQaHarness>>, topics: QaTopic[],
 
 function readState(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
+  const projection = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"]);
   return {
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    qa: projection?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
+    outbox: projection?.state.outbox ? structuredClone(projection.state.outbox) : null,
   };
 }
 
@@ -78,11 +80,13 @@ function batchScenario() {
   return { topics, cards: [card("c-1", { title: "卡片一" }), card("c-2", { title: "卡片二" })] };
 }
 
-test("R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：不写回旧 runtime、不改新 pending 卡、不调用旧 QA 消费 hooks", async () => {
+test("R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：旧任务失败回翻后新编辑排队，旧迟到收敛严格 no-op", async () => {
   let now = NOW0;
-  // Long enough that after the OLD attempt times out, the NEW attempt is still genuinely in-flight while we
-  // release the old transport; then we explicitly reject the new one before its own timeout.
-  const h = await createQaHarness({ now: () => now, choiceSendTimeoutMs: 150 });
+  // No automatic retry in this focused stale-success test: one timed-out host promise remains unresolved while the
+  // job rolls back terminally and the user edits/re-submits a newer attempt.
+  // The 180ms local wait is long enough that after the OLD attempt times out and rolls back, the NEW attempt is
+  // still genuinely in-flight while we release the old transport, then explicitly reject the new one.
+  const h = await createQaHarness({ now: () => now, queueSendTimeoutMs: 180, queueRetryDelaysMs: [] });
   try {
     const { topics, cards } = batchScenario();
     seed(h, topics, cards, 0);
@@ -100,9 +104,13 @@ test("R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：不写回�
     });
     const oldPayload = { agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "旧尝试-已超时" }] };
     const first = await h.callControl(oldPayload);
-    assert.equal(first.ok, false, `old attempt times out first: ${JSON.stringify(first)}`);
-    assert.equal(first.code, "SEND_FAILED");
-    assert.equal(h.paseo.calls.send.length, 1);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.delivery, "queued");
+    for (let i = 0; i < 300; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "failed") break;
+      await sleep(5);
+    }
+    assert.equal(h.paseo.calls.send.length, 1, "timed-out old attempt is not duplicated after uncertain probe");
     const oldMessageId = h.paseo.calls.send[0]!.messageId;
     const oldText = h.paseo.calls.send[0]!.text;
     assert.ok(oldText.includes("旧尝试-已超时"));
@@ -110,12 +118,15 @@ test("R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：不写回�
     assert.equal(failedOld.choices.cards["c-1"]!.submission!.messageId, oldMessageId);
     assert.equal(failedOld.choices.cards["c-1"]!.submission!.delivery, "failed");
     assert.deepEqual(failedOld.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"]);
+    assert.equal(failedOld.qa.topics["qa-2"]!.unreadAssistant, true, "failure rollback restores unread before late old promise settles");
 
     // User edits the failed card and submits a NEW attempt while the old transport is still unresolved.
     now += 200;
     const newPayload = { agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "新编辑-独立尝试" }] };
-    const secondPromise = h.callControl(newPayload);
-    for (let i = 0; i < 50 && h.paseo.calls.send.length < 2; i += 1) await sleep(2);
+    const second = await h.callControl(newPayload);
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.delivery, "queued");
+    for (let i = 0; i < 100 && h.paseo.calls.send.length < 2; i += 1) await sleep(5);
     assert.equal(h.paseo.calls.send.length, 2, "new edited attempt reached host send");
     const newMessageId = h.paseo.calls.send[1]!.messageId;
     assert.notEqual(newMessageId, oldMessageId, "edited attempt has a new messageId");
@@ -123,38 +134,42 @@ test("R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：不写回�
     const pendingNew = readState(h);
     assert.equal(pendingNew.choices.cards["c-1"]!.submission!.messageId, newMessageId);
     assert.equal(pendingNew.choices.cards["c-1"]!.submission!.note, "新编辑-独立尝试");
-    assert.equal(pendingNew.choices.cards["c-1"]!.submission!.delivery, "pending");
+    assert.equal(pendingNew.choices.cards["c-1"]!.submission!.delivery, "queued");
+    assert.deepEqual(pendingNew.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-2"], "new accepted attempt consumes only its own card");
+    assert.equal(pendingNew.qa.topics["qa-2"]!.unreadAssistant, false);
 
-    // The OLD transport finally resolves successfully. It must be a complete no-op: newer attempt owns runtime/persistence.
+    // The OLD transport finally resolves successfully. It must be a complete no-op: newer attempt owns cards/outbox/QA.
     releaseOld?.();
-    await sleep(55);
+    await sleep(80);
     const afterOldLate = readState(h);
     assert.equal(h.paseo.calls.send.length, 2, "stale late success never sends or retries anything");
     assert.equal(afterOldLate.choices.cards["c-1"]!.submission!.messageId, newMessageId, "stale old success must not overwrite new card attempt");
     assert.equal(afterOldLate.choices.cards["c-1"]!.submission!.note, "新编辑-独立尝试");
-    assert.equal(afterOldLate.choices.cards["c-1"]!.submission!.delivery, "pending", "new attempt remains pending until its own transport settles");
+    assert.equal(afterOldLate.choices.cards["c-1"]!.submission!.delivery, "queued", "new attempt remains owned by its own queued job");
     assert.equal(afterOldLate.choices.cards["c-1"]!.submission!.sendFailed, false);
-    assert.deepEqual(afterOldLate.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"], "old QA hooks were NOT fired: qa-2 still awaits c-1/c-2");
-    assert.equal(afterOldLate.qa.topics["qa-2"]!.unreadAssistant, true);
-    assert.equal(afterOldLate.qa.topics["qa-2"]!.settledAt, null);
-    assert.ok(afterOldLate.qa.review.items.some(item => item.topicId === "qa-2"), "review still surfaces qa-2 pending");
+    assert.equal((afterOldLate as any).outbox.jobs.find((j: any) => j.jobId === "qj-1")?.status, "failed", "old job stays failed; late success did not rewrite it");
+    assert.equal((afterOldLate as any).outbox.jobs.find((j: any) => j.jobId === "qj-2")?.status, "queued");
+    assert.deepEqual(afterOldLate.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-2"], "old late success did NOT re-consume or overwrite new attempt state");
+    assert.equal(afterOldLate.qa.topics["qa-2"]!.unreadAssistant, false);
+    assert.equal(afterOldLate.qa.topics["qa-1"]!.unreadAssistant, true);
 
-    // The new attempt itself then fails; no stale callback may have consumed QA in the meantime.
+    // The new attempt itself then fails; no stale callback may have consumed its QA state.
     rejectNew?.(new Error("新尝试宿主拒绝"));
-    const second = await secondPromise;
-    assert.equal(second.ok, false, JSON.stringify(second));
-    assert.equal(second.code, "SEND_FAILED");
-    await sleep(30);
+    for (let i = 0; i < 200; i += 1) {
+      const probe = readState(h);
+      if (probe.choices.cards["c-1"]!.submission?.delivery === "failed" && probe.choices.cards["c-1"]!.submission?.messageId === newMessageId) break;
+      await sleep(5);
+    }
     const afterNewFailed = readState(h);
-    assert.equal(h.paseo.calls.send.length, 2);
+    assert.equal(h.paseo.calls.send.length, 2, "certain rejection of new attempt does not resend");
     assert.equal(afterNewFailed.choices.cards["c-1"]!.submission!.messageId, newMessageId);
     assert.equal(afterNewFailed.choices.cards["c-1"]!.submission!.delivery, "failed");
     assert.equal(afterNewFailed.choices.cards["c-1"]!.submission!.sendFailed, true);
     assert.equal(afterNewFailed.choices.cards["c-1"]!.submission!.note, "新编辑-独立尝试");
-    assert.deepEqual(afterNewFailed.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"], "new attempt failure keeps QA pending intact");
+    assert.deepEqual(afterNewFailed.qa.topics["qa-2"]!.awaiting!.cardIds, ["c-1", "c-2"], "new attempt failure restores QA pending");
     assert.equal(afterNewFailed.qa.topics["qa-2"]!.unreadAssistant, true);
     assert.equal(afterNewFailed.qa.topics["qa-2"]!.settledAt, null);
-    assert.equal(afterNewFailed.qa.topics["qa-1"]!.unreadAssistant, true, "old cursor consumption also never fired");
+    assert.equal(afterNewFailed.qa.topics["qa-1"]!.unreadAssistant, true, "cursor consumption never fired for card-only attempt");
     assert.ok(afterNewFailed.qa.review.items.some(item => item.topicId === "qa-2"));
   } finally { await h.dispose(); }
 });
@@ -204,7 +219,12 @@ test("R174-r4 #2b 多卡批量同内容失败重试：messageIdSame === true 且
       text: "同内容补充正文", consumeUnreadUpToSeq: 1,
     };
     const failed = await h.callControl(payload);
-    assert.equal(failed.ok, false, JSON.stringify(failed));
+    assert.equal(failed.ok, true, JSON.stringify(failed));
+    assert.equal(failed.delivery, "queued");
+    for (let i = 0; i < 200; i += 1) {
+      if (readState(h).choices.cards["c-1"]!.submission?.delivery === "failed") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 1);
     const firstSend = { ...h.paseo.calls.send[0]! };
     const oldSubmittedAt1 = readState(h).choices.cards["c-1"]!.submission!.submittedAt;
@@ -214,6 +234,11 @@ test("R174-r4 #2b 多卡批量同内容失败重试：messageIdSame === true 且
     now += 777;
     const retried = await h.callControl(payload);
     assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.delivery, "queued");
+    for (let i = 0; i < 200; i += 1) {
+      if (h.paseo.calls.send.length >= 2 && readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 2);
     const secondSend = h.paseo.calls.send[1]!;
     const after = readState(h);
@@ -255,6 +280,11 @@ test("R174-r4 #2c 孤儿 delivery:pending 同内容恢复：新进程无内存 r
     // Fresh harness runtime has no inFlight/runtime for this orphan; same payload must recover deterministically.
     const recovered = await h.callControl({ agentId: "a1", action: "submit_batch", cards: entries, text });
     assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.delivery, "queued");
+    for (let i = 0; i < 200; i += 1) {
+      if (h.paseo.calls.send.length >= 1 && readState(h).choices.cards["c-1"]!.submission?.delivery === "sent") break;
+      await sleep(5);
+    }
     assert.equal(h.paseo.calls.send.length, 1, "orphan recovery sends once");
     const send = h.paseo.calls.send[0]!;
     assert.equal(send.messageId, orphanMessageId, "existing deterministic messageId reused on same-content orphan recovery");

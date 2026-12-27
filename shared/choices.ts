@@ -249,10 +249,22 @@ export function choiceInputKey(input: Pick<ChoiceCardPayload, "title" | "items" 
   return mode === "multi" ? base : `${mode}\u0001${base}`;
 }
 
-/** R110：持久化发件状态；旧文档缺省 delivery 时由 sendFailed 兼容解释（false→sent / true→failed）。 */
-export const CHOICE_DELIVERY_STATES = ["pending", "sent", "failed"] as const;
+/**
+ * R110/R184: persisted delivery states. Legacy docs omit delivery (sendFailed fallback).
+ * `pending` is the legacy synchronous in-flight state; `queued` is the R184 instant local acceptance state:
+ * it already means submitted to the user, while one background per-agent FIFO owns the actual host send.
+ */
+export const CHOICE_DELIVERY_STATES = ["pending", "queued", "sent", "failed"] as const;
 export const choiceDeliverySchema = z.enum(CHOICE_DELIVERY_STATES);
 export type ChoiceDeliveryState = z.output<typeof choiceDeliverySchema>;
+
+/** R184: compact consumption-watermark snapshot attached to every accepted queued card attempt. */
+export const choiceQueuedWatermarkSnapshotSchema = z.object({
+  topicId: z.string().regex(/^qa-[1-9]\d{0,8}$/),
+  previous: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  applied: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+}).strict();
+export type ChoiceQueuedWatermarkSnapshot = z.output<typeof choiceQueuedWatermarkSnapshotSchema>;
 
 export const choiceSubmissionSchema = z.object({
   action: z.string().min(1).max(32),
@@ -263,6 +275,10 @@ export const choiceSubmissionSchema = z.object({
   sendFailed: z.boolean(),
   /** 旧持久化文档可缺省；新写入始终显式落 pending/sent/failed，且与 sendFailed 保持同步语义。 */
   delivery: choiceDeliverySchema.optional(),
+  /** R184: exact formatted merged user payload durably retained before any host I/O (queued -> retry -> sent/failed). */
+  queuedPayloadText: z.string().min(1).max(262_144).optional(),
+  /** R184: consumption watermark snapshot applied atomically with this queued attempt. */
+  queuedWatermarkSnapshot: z.array(choiceQueuedWatermarkSnapshotSchema).max(40).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.delivery === undefined) return;
   const expectedSendFailed = value.delivery === "failed";
@@ -272,6 +288,14 @@ export const choiceSubmissionSchema = z.object({
       path: ["sendFailed"],
       message: `choice submission delivery=${value.delivery} 与 sendFailed=${String(value.sendFailed)} 不一致`,
     });
+  }
+  if (value.delivery === "queued") {
+    if (typeof value.queuedPayloadText !== "string" || value.queuedPayloadText.length === 0) {
+      ctx.addIssue({ code: "custom", path: ["queuedPayloadText"], message: "queued 提交必须持久化精确待发载荷 queuedPayloadText" });
+    }
+    if (!Array.isArray(value.queuedWatermarkSnapshot)) {
+      ctx.addIssue({ code: "custom", path: ["queuedWatermarkSnapshot"], message: "queued 提交必须持久化消费水位快照" });
+    }
   }
 });
 export type ChoiceSubmission = z.output<typeof choiceSubmissionSchema>;
@@ -358,6 +382,7 @@ export function deriveChoiceCardView(card: StoredChoiceCard, now: number, archiv
   if (archived) state = "archived";
   else if (card.submission) {
     const delivery = choiceDeliveryOf(card.submission);
+    // R184: queued is already submitted from the user's point of view; only the legacy synchronous pending shows sending.
     state = delivery === "failed" ? "send_failed" : delivery === "pending" ? "sending" : "submitted";
   }
   else if (card.resolved != null) state = "resolved";

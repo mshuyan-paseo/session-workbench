@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createQaHarness, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, buildChoiceSubmitMessage, deriveChoiceCardView, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaStoredProjection, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r2 module C: server-side atomic submit_batch.
@@ -57,7 +57,7 @@ function metaOf(h: Awaited<ReturnType<typeof createQaHarness>>) {
   const meta = h.paseo.metadataOf("a1");
   return {
     meta,
-    qa: parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1")!,
+    qa: parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"])?.qa as QaDoc,
     choices: structuredClone(meta[CHOICES_METADATA_KEY] as ChoicesDoc),
   };
 }
@@ -126,7 +126,7 @@ test("R174-r2 C2 多卡+批注+底栏文字：一次 submit_batch 只投递 1 �
     });
     assert.equal(res.ok, true, `multi batch must succeed: ${JSON.stringify(res)}`);
     assert.equal(res.action, "submit_batch");
-    assert.equal(res.delivery, "sent");
+    assert.equal(res.delivery, "queued", "R184 first phase returns immediately; background delivery settles to sent");
     assert.equal(typeof res.messageId, "string");
     assert.equal(res.remainingActionable, 1);
     assert.equal(res.nextTopicId, "qa-3");
@@ -242,7 +242,7 @@ test("R174-r2 C4 任一张校验失败整批拒绝零落盘：未知 action/越�
   } finally { await h.dispose(); }
 });
 
-test("R174-r2 C5 底层投递失败：卡片保留填写内容为 send_failed 可重试，QA pending 与 readUpToSeq 不误推进；重试同 messageId 只成功投递一次", async () => {
+test("R174-r2 C5 后台投递确定性失败原子回翻 send_failed：保留填写内容可重试、QA pending/readUpToSeq 恢复快照；重试同 messageId 只成功投递一次", async () => {
   let now = NOW0;
   const h = await createQaHarness({ now: () => now });
   try {
@@ -250,15 +250,18 @@ test("R174-r2 C5 底层投递失败：卡片保留填写内容为 send_failed �
     seed(h, topics, cards, { readUpToSeq: 1 });
     now += 200;
     h.paseo.failNextSend("宿主拒绝连接：token=abcdefghijklmnop");
-    const failed = await h.callControl({
+    const accepted = await h.callControl({
       agentId: "a1", action: "submit_batch",
       cards: [{ cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "保留我" }, { cardId: "c-3", actionId: "confirm", selectedIds: ["b"] }],
       text: "附加说明也要保留", consumeUnreadUpToSeq: 3,
     });
-    assert.equal(failed.ok, false, JSON.stringify(failed));
-    assert.equal(failed.code, "SEND_FAILED");
-    assert.ok(!String(failed.error).includes("abcdefghijklmnop"), "error sanitized");
-    await sleep(20);
+    assert.equal(accepted.ok, true, JSON.stringify(accepted));
+    assert.equal(accepted.delivery, "queued");
+    for (let i = 0; i < 100; i += 1) {
+      const probe = metaOf(h);
+      if (probe.choices.cards["c-1"]!.submission!.delivery === "failed" && probe.choices.cards["c-3"]!.submission!.delivery === "failed") break;
+      await sleep(10);
+    }
     assert.equal(h.paseo.calls.send.length, 1);
     const failedAt = metaOf(h);
     for (const id of ["c-1", "c-3"]) {
@@ -289,7 +292,12 @@ test("R174-r2 C5 底层投递失败：卡片保留填写内容为 send_failed �
       text: "附加说明也要保留", consumeUnreadUpToSeq: 3,
     });
     assert.equal(retry.ok, true, JSON.stringify(retry));
-    await sleep(20);
+    assert.equal(retry.delivery, "queued");
+    for (let i = 0; i < 100; i += 1) {
+      const probe = metaOf(h);
+      if (probe.choices.cards["c-1"]!.submission!.delivery === "sent" && probe.choices.cards["c-3"]!.submission!.delivery === "sent") break;
+      await sleep(10);
+    }
     assert.equal(h.paseo.calls.send.length, 2, "retry delivers exactly once more");
     const retrySend = h.paseo.calls.send[1]!;
     assert.equal(retrySend.messageId, firstAttempt.messageId, "retry reuses deterministic messageId");

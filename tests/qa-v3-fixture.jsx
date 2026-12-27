@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import { registerQaV3 } from '../client/qa/index.ts';
+import { registerChoiceTimeline } from '../client/choices/timeline.tsx';
+import { PendingChoicesPill } from '../client/choices/pending-choices.tsx';
+import { listChoiceDraftKeys } from '../client/choices/draft-store.ts';
 import { controls, theme, layout, HostContext, useFixtureRevision, ComposerPill } from 'choices-test-host';
 import { SessionRegistry } from '../client/annotations/sessions.ts';
 import { AnnotationStore } from '../shared/store.ts';
@@ -25,6 +28,10 @@ controls.qaV3Pill = null;
 controls.qaV3Screens = new Map();
 controls.qaV3Footers = [];
 controls.qaV3MountUnderlyingPill = false;
+// R183 r2：F-03 五类保护迁移到仍在使用完整表单的待处理面板（生产 PendingChoicesPill/PendingChoicesPanel + ChoiceCardSurface）；
+// 仅当 R183 r2 用例显式开启时额外渲染遗留待处理胶囊，既有 R145/R161/R174 测试保持默认关闭零影响。
+controls.qaV3LegacyPillEnabled = false;
+controls.draftKeys = () => listChoiceDraftKeys();
 // R170：测试宿主在浏览器内提供真实批注持久化 RPC 的内存替身，与生产同一 SessionRegistry/store/sync。
 const annotationRaw = new Map();
 const annotationSeq = new Map();
@@ -77,7 +84,16 @@ controls.resetUiHost = () => {
   controls.openScreenCalls.length = 0;
   controls.closeScreenCalls.length = 0;
 };
+// R183：同一真实宿主替身同时承载生产时间线渲染器（registerChoiceTimeline）与真实问答专注页（registerQaV3）。
+// 时间线「去问答处理 →」经 client.openScreen 闭包调用这里的真实宿主路由，切到当前 QaFocusScreen。
+let presentHostScreen = null;
 const client = {
+  openScreen(request) {
+    controls.openScreenCalls.push(request);
+    presentHostScreen?.(request);
+  },
+  addTimelineTransformer(t) { controls.transformer = t; return () => { controls.transformer = null; }; },
+  addTimelineRenderer(r) { controls.renderer = r; return () => { controls.renderer = null; }; },
   addComposerPillItem(item) { controls.qaV3Pill = item; return () => { if (controls.qaV3Pill === item) controls.qaV3Pill = null; }; },
   addScreen(screen) { controls.qaV3Screens.set(screen.id, screen); return () => { if (controls.qaV3Screens.get(screen.id) === screen) controls.qaV3Screens.delete(screen.id); }; },
   addChatFooterItem(item) { controls.qaV3Footers.push(item); return () => { controls.qaV3Footers = controls.qaV3Footers.filter(f => f !== item); }; },
@@ -88,20 +104,39 @@ const client = {
 annotationRuntime.client = client;
 const AnnotationPill = createAnnotationPillItem(annotationRuntime);
 const unregisterQaV3 = registerQaV3(client, annotationRuntime);
-window.cleanupQaV3 = () => { try { stopWebAnnotations(); } catch { /* ignore */ } try { annotationRegistry.dispose(); } catch { /* ignore */ } unregisterQaV3(); };
+const unregisterChoiceTimeline = registerChoiceTimeline(client);
+window.cleanupQaV3 = () => { try { stopWebAnnotations(); } catch { /* ignore */ } try { unregisterChoiceTimeline(); } catch { /* ignore */ } try { annotationRegistry.dispose(); } catch { /* ignore */ } unregisterQaV3(); };
 
 function App() {
   useFixtureRevision();
   const [screen, setScreen] = useState(null);
   const [popover, setPopover] = useState(null);
+  const [timelineItems, setTimelineItems] = useState([]);
+  const [timelineAgentId, setTimelineAgentId] = useState('a1');
   const liveTheme = { colors: { ...theme.colors }, fontSize: { ...theme.fontSize } };
   const liveLayout = { ...layout };
   const host = { id: 's1', label: 'Test host' };
   const compact = Boolean(liveLayout.compact);
-  const openScreen = request => {
-    controls.openScreenCalls.push(request);
+  const showScreen = request => {
     if (request?.screenId === 'session-workbench-qa-focus') setScreen({ screenId: request.screenId, params: request.params });
   };
+  presentHostScreen = showScreen;
+  controls.mountTimeline = (items, aid = 'a1') => { setTimelineAgentId(aid); setTimelineItems(Array.isArray(items) ? items : []); };
+  controls.clearTimeline = () => setTimelineItems([]);
+  const openScreen = request => {
+    controls.openScreenCalls.push(request);
+    showScreen(request);
+  };
+  const timelineRenderer = controls.renderer;
+  const timelineTransformer = controls.transformer;
+  const timelinePluginItems = [];
+  if (timelineTransformer && timelineRenderer) {
+    for (const it of timelineItems) {
+      const phase = it.status === 'running' ? 'streaming' : 'complete';
+      const res = timelineTransformer.transform({ item: it, phase });
+      if (res) for (const p of res.items) timelinePluginItems.push(p);
+    }
+  }
   const closeScreen = () => setScreen(null);
   if (screen) {
     const contribution = controls.qaV3Screens.get(screen.screenId);
@@ -147,6 +182,7 @@ function App() {
   }
   const Pill = controls.qaV3Pill?.Component;
   const Footer = controls.qaV3Footers[0]?.Component;
+  const LegacyPill = controls.qaV3LegacyPillEnabled ? PendingChoicesPill : null;
   const commonProps = { agentId: 'a1', workspaceId: 'w1', host, theme: liveTheme, layout: liveLayout, openScreen };
   const PopoverContent = popover;
   return (
@@ -172,6 +208,7 @@ function App() {
         >
           <div data-testid="qa-v3-pills" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             {Pill ? <Pill {...commonProps} openPopover={Content => setPopover(() => Content)} /> : null}
+            {LegacyPill ? <LegacyPill {...commonProps} openPopover={Content => setPopover(() => Content)} /> : null}
           </div>
         </section>
         <section style={{ flex: '1 1 auto', display: 'flex', flexDirection: 'column', gap: 10, padding: compact ? '4px 2px' : '8px 4px', minHeight: 0 }}>
@@ -181,6 +218,17 @@ function App() {
           <div style={{ alignSelf: 'flex-start', maxWidth: '92%', color: liveTheme.colors.foreground, fontSize: 14, lineHeight: '22px' }}>
             我先核对关键设置，随后把原文与需要你确认的事项收进问答胶囊。
           </div>
+          {timelinePluginItems.length > 0 && timelineRenderer?.Component ? (
+            <div
+              data-testid="timeline-host"
+              style={{ width: '100%', maxWidth: 860, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 12, boxSizing: 'border-box', minWidth: 0 }}
+            >
+              {timelinePluginItems.map((p, i) => {
+                const TimelineComponent = timelineRenderer.Component;
+                return <TimelineComponent key={p.data.callId + '-' + i} agentId={timelineAgentId} item={p} timestamp={new Date()} host={host} theme={liveTheme} layout={liveLayout} />;
+              })}
+            </div>
+          ) : null}
         </section>
         <footer data-testid="qa-v3-footer-slot" style={{ width: '100%', minHeight: compact ? 52 : 44, display: 'flex', alignItems: 'center', justifyContent: 'center', paddingBottom: compact ? 8 : 10 }}>
           {Footer ? <Footer {...commonProps} /> : null}

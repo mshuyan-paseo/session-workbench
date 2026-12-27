@@ -5,6 +5,7 @@ import { Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { Anchor, Annotation, Scope } from "../../shared/model.ts";
 import { mobileDiagnosticRpc } from "../../shared/mobile-rpc.ts";
+import type { QaRenderedRound, QaTopic } from "../../shared/qa-contract.ts";
 import type { PluginRuntime } from "../annotations/runtime.ts";
 import { attachSelectionMenu, type SelectionMenuHandle } from "../annotations/native-selection-menu.ts";
 import {
@@ -266,6 +267,25 @@ export function fontOf(theme: PluginTheme) {
 /** R170: editor owner/host token claimed by the full-screen QA focus page. */
 export const QA_ANNOTATION_OWNER = "qa-focus";
 const QA_ANNOTATION_INVALID_SELECTION_HINT = "无法定位所选文字，请改用消息下方的“批注”按钮。";
+
+/**
+ * R184 round-level opening-snapshot isolation. The backend already filters get_topic; the client applies the
+ * same persisted monotonic boundary defensively so cached/unfiltered rounds at or below consumedUpToRoundSeq
+ * can never re-enter a freshly opened panel. Legacy rounds without roundSeq fall back to 1-based position.
+ */
+export function filterQaRoundsAfterConsumption(
+  topic: Pick<QaTopic, "consumedUpToRoundSeq">,
+  rounds: readonly QaRenderedRound[],
+): QaRenderedRound[] {
+  const consumed = typeof topic.consumedUpToRoundSeq === "number" && Number.isFinite(topic.consumedUpToRoundSeq)
+    ? Math.max(0, Math.floor(topic.consumedUpToRoundSeq)) : 0;
+  if (consumed <= 0) return [...rounds];
+  return rounds.filter((round, index) => {
+    if (typeof round.roundSeq === "number" && Number.isFinite(round.roundSeq)) return round.roundSeq > consumed;
+    // Backward-compatible unfiltered legacy payload: positional ordinal is the only available boundary.
+    return index + 1 > consumed;
+  });
+}
 
 /** Stable synthetic message ids for QA archive rounds (annotations live in the same per-agent scope). */
 export function qaFocusAnnotationMessageId(turnId: string, blockIndex: number): string {

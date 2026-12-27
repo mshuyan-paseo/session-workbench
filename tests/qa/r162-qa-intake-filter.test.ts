@@ -8,7 +8,7 @@ import {
 } from "./helpers.ts";
 import { buildChoiceSubmitMessage } from "../../shared/choices.ts";
 import {
-  QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview,
+  QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview,
 } from "../../shared/qa-contract.ts";
 import { deriveUnifiedQaInbox } from "../../client/qa/qa-model.ts";
 import { QaArchive } from "../../server/qa/archive.ts";
@@ -338,7 +338,7 @@ test("R162-03 主聊明确提问 + mark_qa_topic：零正文抄写，自定义�
     await h.turnAfter("a1", "t-question");
     const commitWrites = h.paseo.calls.setMetadata.slice(writesBeforeCommit);
     assert.equal(commitWrites.length, 1, "mark_qa_topic 完稿必须一次原子 patch 提交");
-    assert.deepEqual(Object.keys(commitWrites[0]!.patch).sort(), [QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY].sort(), "仅原子写 QA 主题并清理 staged 标记，不触碰 choices");
+    assert.deepEqual(Object.keys(commitWrites[0]!.patch).sort(), [QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY].sort(), "仅原子写 QA 主题+私有状态并清理 staged 标记，不触碰 choices");
     let meta = h.paseo.metadataOf("a1");
     let qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa, "成功完成且配对的 mark_qa_topic 必须原子入栏");

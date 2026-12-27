@@ -1,6 +1,7 @@
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  inspectRequirementWindowWaitReason,
   REQUIREMENT_ASSIGNEE_LIMIT,
   REQUIREMENT_ASSIGNEE_PATTERN,
   requirementSizeSchema,
@@ -25,18 +26,18 @@ export function buildRequirementChecklistPrompt(toolNames: readonly string[]): s
   const lines = ["【需求清单工具规范】"];
   let step = 1;
   if (hasUpsert) {
-    lines.push(`${step++}. 第一时间用${REQUIREMENT_UPSERT_TOOL}建条：单独上线验收，doneWhen写具体版本、不写易变最新版；标size(small/medium/large)、remaining；先查代码，blockedBy evidence位置/接口/改同一处代码`);
-    lines.push(`${step++}. 原id合并覆写detail、changeNote清假设，不要重复建条；doneWhen变更新；撤销cancelled`);
-    lines.push(`${step++}. 没动手就是 pending；开工标in_progress；需用户操作/线下配合/拍板/补信息：先request_user_choices发待确认卡再标waiting+changeNote，勿挂in_progress，严禁只聊天；纯外部自动等待无需用户操作保持in_progress+remaining写明进度，勿标waiting；达标当轮即标done+changeNote，禁攒到最后再关；用户明说优先→userPriority:true+userPriorityReason；总括父需求/等外部窗口标wakeExempt:"umbrella"/"window_wait"豁免空着催派，null清除`);
-    lines.push(`${step++}. 立即并行开始，不叠在大需求分支上；大需求先定设计再拆分；同插件并行开发、逐个发版`);
+    lines.push(`${step++}. 第一时间${REQUIREMENT_UPSERT_TOOL}建条：单独上线验收，doneWhen写具体版本、不写最新版；size(small/medium/large)、remaining；先查代码，blockedBy evidence位置/接口/改同一处代码`);
+    lines.push(`${step++}. id合并覆写detail、changeNote清假设，不要重复建条；doneWhen变更新；撤销cancelled`);
+    lines.push(`${step++}. 没动手就是 pending；开工标in_progress；需用户操作/线下配合/拍板/补信息：先request_user_choices发待确认卡再标waiting+changeNote，勿挂in_progress，严禁只聊天；纯外部自动等待无需用户操作保持in_progress+remaining写明进度，勿标waiting；达标当轮即标done+changeNote，禁攒到最后再关；优先→userPriority:true+userPriorityReason；总括/等合适时机标wakeExempt:"umbrella"/"window_wait"免空着催派；后者windowWaitReason≤8字如任务收尾、等你下班`);
+    lines.push(`${step++}. 立即并行开始不叠在大需求分支上；大需求先定设计再拆分；同插件并行开发、逐个发版`);
     lines.push(`${step++}. 同一件事或须一起验收→合并成一项，mergedInto保留双方原话与全部要求，未更新目标detail拒；清空mergedInto可拆回原状态；area标插件/模块，batch标同次发版`);
-    lines.push(`${step++}. 近改动同batch一起开发测试发版，各自验收关闭；跨size/area不得混批→同时开发，先完成先发。新需求进当前批；末次发版紧接下一版。新增/首填area看sameArea合并/编批/分开`);
+    lines.push(`${step++}. 同batch一起开发测试发版，各自验收关闭；跨size/area不得混批→同时开发，先完成先发。新项进当前批；末次发版紧接下一版。新增/首填area看sameArea合并/编批/分开`);
   }
   if (hasList) {
     lines.push(`${step++}. 实质改造/长会话恢复/阶段验收或子任务回报后及准备宣告全部完成前，先调 \`${REQUIREMENT_LIST_TOOL}\` 核对（全文 \`includeDetail:true\`，指定编号 \`ids\`）；已有满足条件条目未关闭当轮同步更新；openIds 非空就继续或说明阻塞/取舍。`);
   }
   if (hasUpsert) {
-    lines.push(`${step++}. nudges：顺序→并行小项或changeNote「暂不开工：原因」；分批提醒→清空/拆出小项/独立先完成先发；解阻开工；缺判据补；达标关。还剩几项、刚关闭哪项、下一个关闭哪项、next。硬约束 更小可推进pending无暂不开工原因禁改in_progress；batch/area混批拒；${REQUIREMENT_UPSERT_TOOL}传id+assignees，旧标签失效`);
+    lines.push(`${step++}. nudges：顺序→并行或changeNote「暂不开工：原因」；分批提醒→清空/拆出/先完成先发；解阻开工；缺判据补；达标关。还剩几项、刚关闭哪项、下一个关闭哪项、next。硬约束更小可推进pending无暂不开工原因禁改in_progress；batch/area混批拒；${REQUIREMENT_UPSERT_TOOL}传id+assignees，旧标签失效`);
   } else {
     lines.push(`${step++}. 收到 \`nudges\` 或 \`<session-requirements-open>\` 后逐条办：分批提醒→清空/拆出冲突项，先完成先发；其余当轮推进或说明阻塞。`);
   }
@@ -109,7 +110,11 @@ const upsertInputSchema = z.object({
         }
       })
       .optional().describe("把运行中的子会话登记到本条未关闭需求：完整 UUID 的会话 agentId 数组，去重后上限 10，整体覆写（不是追加），传 [] 清空；只要在任意需求登记过（含已关闭/已并入）就绝不回退旧标签，只覆盖仍未关闭且登记它的需求，会话结束后不再算有人在做"),
-    wakeExempt: requirementWakeExemptSchema.nullable().optional().describe("显式免催派豁免（确定性字段，不猜标题）：\"umbrella\"=总括父需求，\"window_wait\"=等外部窗口；带豁免的需求不计入空着需求防遗忘催派，也不触发顺序误催；传 null 清除豁免；旧数据缺省未豁免"),
+    wakeExempt: requirementWakeExemptSchema.nullable().optional().describe("显式免催派豁免（确定性字段，不猜标题）：\"umbrella\"=总括父需求，\"window_wait\"=等合适时机（可配 windowWaitReason 短原因，如任务收尾、等你下班）；带豁免的需求不计入空着需求防遗忘催派，也不触发顺序误催；传 null 清除豁免并连带清除原因；旧数据缺省未豁免"),
+    windowWaitReason: z.string().superRefine((value, ctx) => {
+      const inspected = inspectRequirementWindowWaitReason(value);
+      if (inspected.kind === "error") ctx.addIssue({ code: "custom", message: inspected.message });
+    }).nullable().optional().describe("windowWaitReason：等合适时机（wakeExempt:\"window_wait\"）的可选短原因，去首尾空白后最多 8 个用户可见字符（中英文都算 1 个，禁止换行），要短，如\"任务收尾\"\"等你下班\"；仅 wakeExempt 为 window_wait 时有效，没有 window_wait 却传非空原因整批拒绝零落盘；超长整批拒绝并报上限 8 与实际长度，绝不截断；未传保留原值，传空串、纯空白或 null 清除原因；清除豁免或改为 umbrella 时自动一并清除原因"),
   }).strict()).min(1).max(50).describe("1–50 条；整批校验、一次落盘，任一条非法则整批拒绝"),
 }).strict();
 
@@ -120,7 +125,7 @@ export function createRequirementTools(
     name: REQUIREMENT_LIST_TOOL,
     title: "读取需求清单",
     description:
-      "只读列出本会话需求清单：summary 统计（merged 单列已并入，不计完成/取消）、openIds 未完成编号（按剩余工作量顺序）、next 下一个该关闭、按同一排序的 items（精简含 assignees、waitingCardId、wakeExempt，无 detail）与最多 3 条可执行 nudges（顺序提醒、分批提醒、依赖已解除、缺 doneWhen）；已并入项收在已关闭区并带 mergedInto，includeDetail 可查原文/判据/历史。开始实质改造、长会话恢复、阶段验收或子任务回报后、以及宣告全部完成前先调用核对。默认精简（不含 detail）；需要全文传 includeDetail: true；精确拉取指定编号传 ids（最多 50 个）。收到 nudges 第一时间处理：分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭。",
+      "只读列出本会话需求清单：summary 统计（merged 单列已并入，不计完成/取消）、openIds 未完成编号（按剩余工作量顺序）、next 下一个该关闭、按同一排序的 items（精简含 assignees、waitingCardId、wakeExempt、windowWaitReason，无 detail）与最多 3 条可执行 nudges（顺序提醒、分批提醒、依赖已解除、缺 doneWhen）；已并入项收在已关闭区并带 mergedInto，includeDetail 可查原文/判据/历史。开始实质改造、长会话恢复、阶段验收或子任务回报后、以及宣告全部完成前先调用核对。默认精简（不含 detail）；需要全文传 includeDetail: true；精确拉取指定编号传 ids（最多 50 个）。收到 nudges 第一时间处理：分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭。",
     input: listInputSchema,
     async execute(input, context) {
       try {
@@ -140,7 +145,7 @@ export function createRequirementTools(
     name: REQUIREMENT_UPSERT_TOOL,
     title: "登记、更新与同步需求状态",
     description:
-      "登记/更新会话需求并同步状态（pending→in_progress→waiting/done/cancelled，1–50 条，整批校验、一次落盘）。新增不传 id，title 必填并写 doneWhen；新问题/新功能/可独立验收阶段单开新条。拆到可单独上线验收，doneWhen 写具体版本，标 size 与 remaining；依赖先查代码，blockedBy [{id,evidence}] 的 evidence 必填 ≤200 字。更新传原 id 覆写 detail，doneWhen 空串清空。没动手就是 pending；凡需用户执行操作、线下配合（如切换代理节点、登录账号、修改本机配置、真机核验）、拍板、选择或补信息，必须先发待确认卡片：调用 request_user_choices 发卡后再标 waiting，严禁只聊天文字提醒，不要继续挂着 in_progress；纯外部自动等待无需用户操作保持 in_progress 并在 remaining 写明进度、勿标 waiting。waitingCardId 可选精准绑定；省略时自动绑定最新创建的活跃待确认卡，多卡并行建议显式传入以免绑错。总括父需求/等外部窗口传wakeExempt:\"umbrella\"|\"window_wait\"免空着催派，null清除。单项需求完成并验收确认后必须在当轮立即标为 done，不要攒到全部完成再关闭；撤销传 status: cancelled。立即并行开始，不叠大需求分支；大需求先定设计再拆分；同插件并行开发、逐个发版。同件事或须一起验收→合并成一项：传 mergedInto 保留双方原话与全部要求，同批用目标 detail+doneWhen 写全（未更新目标 detail 拒）；被并入项不可改，清空 mergedInto 可拆回原状态。area 标插件/模块、batch 标同次发版：同插件近改动→同 batch 一起开发测试发版、各自验收关闭；大小悬殊或跨 area 不得同 batch→同时开发，先完成先发；新需求进当前批，末次发版紧接下一版。assignees：在办子会话完整 UUID 数组（去重≤10，整体覆写，[] 清空），登记后忽略旧标签，会话结束不算有人在做。硬约束（整批拒绝、零落盘）：①本次改为 in_progress 时仍有更小可推进 pending 且无有效「暂不开工：原因」→拒；同批开工或写原因或 userPriority:true 放行。②本次显式设 batch/area 新形成大小悬殊（small+large）或跨 area 混批→拒；旧混批不拒。③本次新设/新增/拆回 waiting 无活跃卡，或 waitingCardId 非活跃（含拆回旧绑定失效）→拒；先发卡再标 waiting，或显式改绑/改 in_progress/pending；旧 waiting 仅改其它字段不拒。返回精简 items（含 assignees、waitingCardId、wakeExempt，无 detail）、summary（merged 单列）、openIds、next 与最多 3 条 nudges；同 area 未完项另回 sameArea（≤5 条）；收到即办：分批提醒须清空/拆出更小或独立模块先完成先发。",
+      "登记/更新会话需求并同步状态（pending→in_progress→waiting/done/cancelled，1–50条，整批校验一次落盘）。新增不传id，title+doneWhen必填；新问题/新功能/可独立验收阶段单开新条：拆到可单独上线验收，doneWhen写具体版本，标size与remaining；依赖先查代码，blockedBy [{id,evidence}] evidence必填≤200字。更新传原id覆写detail，doneWhen空串清空。没动手就是 pending；凡需用户操作、线下配合（如切节点、改配置、真机核验）、拍板、补信息，必须先发待确认卡片：调用 request_user_choices 发卡后再标 waiting，严禁只聊天文字提醒，不要继续挂着 in_progress；纯外部自动等待无需用户操作保持 in_progress 并在 remaining 写明进度、勿标 waiting。waitingCardId可选；省略时自动绑定最新创建的活跃待确认卡，多卡并行建议显式传入以免绑错。总括/等合适时机传wakeExempt:\"umbrella\"|\"window_wait\"免空着催派，null清；后者填windowWaitReason短因≤8字（任务收尾、等你下班），超长整批拒，清空豁免连带清，空串/null清。单项需求完成并验收确认后必须在当轮立即标为 done，不要攒到全部完成再关闭；撤销→cancelled。立即并行开始，不叠大需求分支；大需求先设计再拆分；同插件并行开发、逐个发版。同件事/须一起验收→合并成一项：传mergedInto保留双方原话与全部要求，同批用目标detail+doneWhen写全（未更新detail拒）；被并入项不可改，清空mergedInto拆回原状态。area标插件/模块、batch标同次发版：近改动同batch一起开发测试发版、各自验收关闭；大小悬殊/跨area不得同batch→同时开发先完成先发；新项进当前批，末次发版紧接下一版。assignees：在办子会话完整UUID数组（去重≤10、整体覆写、[]清空），登记后忽略旧标签，会话结束不算在做。硬约束（整批拒、零落盘）：①改为in_progress时仍有更小可推进pending且无有效「暂不开工：原因」→拒；同批开工/写原因/userPriority:true放行。②显式设batch/area新成大小悬殊（small+large）或跨area混批→拒；旧混批不拒。③新设/新增/拆回waiting无活跃卡或waitingCardId非活跃（含拆回旧绑定失效）→拒；先发卡再标waiting，或改绑/改in_progress/pending；旧waiting仅改其它字段不拒。返回精简items（含assignees、waitingCardId、wakeExempt、windowWaitReason，无detail）、summary（merged单列）、openIds、next与最多3条nudges；同area未完项另回sameArea（≤5条）；收到即办：分批提醒须清空/拆出更小或独立模块先完成先发。",
     input: upsertInputSchema,
     async execute(input, context) {
       try {

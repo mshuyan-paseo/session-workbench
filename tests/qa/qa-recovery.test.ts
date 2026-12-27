@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, rawEntry, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, summarizePendingChoices } from "../../shared/choices.ts";
-import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict } from "../../shared/qa-contract.ts";
+import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, parseQaStoredProjection } from "../../shared/qa-contract.ts";
 
 function seedFrom(target: Awaited<ReturnType<typeof createQaHarness>>, source: Awaited<ReturnType<typeof createQaHarness>>, agentId: string) {
   const src = source.paseo.ensure(agentId);
@@ -43,11 +43,12 @@ test("SW-S2 崩溃恢复: 插件重建后无 turn.after 钩子、activeTurn 消�
     const writesBefore = second.paseo.calls.setMetadata.length;
     await second.qa.recoverAll();
     const meta = second.paseo.metadataOf("a1");
-    const qa = parseQaDocStrict(meta[QA_TOPICS_METADATA_KEY], "a1");
+    const projection = parseQaStoredProjection(meta[QA_TOPICS_METADATA_KEY], meta[QA_STATE_METADATA_KEY], "a1", meta["session-workbench-qa-outbox"]);
+    const qa = projection?.qa;
     assert.ok(qa, "恢复扫描必须补提交，绝不丢卡");
     assert.equal(qa!.review.pendingCount, 1);
     assert.equal(qa!.review.alertRevision, 1, "只补提交一次");
-    assert.deepEqual(qa!.topics["qa-1"]!.cardBindings, [{ cardId: "c-1", callId: "call-crash", turnId: "t-crash", attachedAt: now }]);
+    assert.deepEqual(qa!.topics["qa-1"]!.cardBindings, [{ cardId: "c-1", callId: "call-crash", turnId: "t-crash", attachedAt: now, roundSeq: 1 }]);
     const choices: any = meta[CHOICES_METADATA_KEY];
     assert.equal(choices.cards["c-1"].cardId, "c-1");
     assert.equal(choices.cards["c-1"].createdAt, now);

@@ -1,5 +1,5 @@
 import type { PluginHandlerContext, PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { buildChoicePrompt, CHOICES_METADATA_KEY, choicesRpc, shouldInjectChoiceTools, type ChoiceControlInput, type ChoiceControlOutput } from "../../shared/choices.ts";
+import { buildChoicePrompt, CHOICES_METADATA_KEY, choicesRpc, shouldInjectChoiceTools, type ChoiceControlInput, type ChoiceControlOutput, type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard } from "../../shared/choices.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { createChoiceTools, type ChoiceToolDelegates } from "./agent-tools.ts";
@@ -18,6 +18,18 @@ export interface ChoiceServerOptions {
   /** R145：生产统一入口注入的 QA v3 暂存/草稿撤回委托。 */
   stageChoice?: ChoiceToolDelegates["stageChoice"];
   resolveStaged?: ChoiceToolDelegates["resolveStaged"];
+  /**
+   * R184 r2 M2: direct timeline ChoiceCard / legacy `choices.submit` atomic QA stage-one delegate. The returned patch
+   * (frozen public QA + private state) is written in the SAME metadata transaction as ChoicesDoc, so awaiting clears
+   * and consumedUpToRoundSeq advances together. Absent for pure legacy installs/tests without QA v3.
+   */
+  augmentSingleSubmit?: (
+    agentId: string,
+    recordedDoc: ChoicesDoc,
+    card: StoredChoiceCard,
+    submission: ChoiceSubmission,
+    now: number,
+  ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   /** R110：测试/嵌入方可注入更短发送超时；生产缺省 CHOICE_SEND_TIMEOUT_MS。 */
   sendTimeoutMs?: number;
 }
@@ -124,8 +136,16 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
         log(`多选卡片归档处置失败（非致命）：${sanitizeText(error)}`);
       }
     },
-    control: async (input: ChoiceControlInput, context: PluginHandlerContext): Promise<ChoiceControlOutput> =>
-      (await ensure(context.paseo)).control(input),
+    control: async (input: ChoiceControlInput, context: PluginHandlerContext): Promise<ChoiceControlOutput> => {
+      const service = await ensure(context.paseo);
+      if (input.action !== "submit" || !options.augmentSingleSubmit) return service.control(input);
+      const augment = options.augmentSingleSubmit;
+      const card = await service.submit(input.agentId, input.cardId, input.actionId, input.selectedIds, input.note, {
+        augmentStageOne: (recordedDoc, recordedCard, submission, at) =>
+          augment(input.agentId, recordedDoc, recordedCard, submission, at),
+      });
+      return { card };
+    },
     /** R145：QA 提交新卡后经同一回调通知目标重评估（不重复创建服务）。 */
     notifyChanged: (agentId: string): void => {
       try { options.onChoicesChanged?.(agentId); } catch { /* 通知失败不影响原子提交 */ }
@@ -148,6 +168,17 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
       text: string | undefined,
       hooks: ChoiceBatchStageHooks,
     ): Promise<ChoiceBatchOutcome> => (await ensure(paseo)).submitBatch(agentId, items, text, hooks),
+    /**
+     * R184 production queued batch: durable first-phase acceptance only. QA v3 owns the per-agent background
+     * FIFO worker and calls this to persist choices + QA + outbox in one transaction.
+     */
+    enqueueBatchForQa: async (
+      paseo: PaseoApi,
+      agentId: string,
+      items: readonly ChoiceBatchCardInput[],
+      text: string | undefined,
+      hooks: ChoiceBatchStageHooks,
+    ) => (await ensure(paseo)).enqueueBatch(agentId, items, text, hooks),
     /** R110：index.server 绑定宿主后 await 此入口，完成启动扫描后才继续（测试可确定性等待）。 */
     recoverPending: async (paseo: PaseoApi): Promise<void> => {
       if (disposed) return;

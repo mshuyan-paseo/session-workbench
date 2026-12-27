@@ -7,7 +7,7 @@ import { buildRequirementChecklistPrompt, REQUIREMENT_LIST_TOOL, REQUIREMENT_UPS
  */
 
 /**
- * R152：提示词新增 1 句 wakeExempt 用法（总括父需求/等外部窗口显式免催派），
+ * R152：提示词新增 1 句 wakeExempt 用法（总括父需求/等合适时机显式免催派；R189 起用户可见说法由旧文案改为「等合适时机」），
  * 以新增后的实测字符数为新上限继续锁死不膨胀；仅 list 路径未新增内容保持旧上限。
  */
 const LEGACY_BOTH_CHARS = 1068;

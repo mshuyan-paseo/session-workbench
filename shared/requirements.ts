@@ -202,6 +202,7 @@ export type RequirementLiveSublineKind =
   | "exempt_umbrella"
   | "exempt_window"
   | "controller_running"
+  | "dispatch_unknown"
   | "awaiting_dispatch"
   | "deferred"
   | "queued";
@@ -219,8 +220,13 @@ export interface RequirementLiveSubline {
  * deriveRequirementLiveSubline 的稳定入参：
  * - item：当前条目；只有未关闭且未并入的条目才会产生副行。
  * - byId / items：用于解析生效中的 blockedBy（指向仍开放需求的依赖）。byId 优先；两者都缺省视为无依赖。
- * - live：requirementLiveRpc 返回的事实；缺省/null 时使用本地静态降级（无运行中 assignee、
- *   主控状态未知按未运行处理、无有效待确认卡信息）。
+ * - live：requirementLiveRpc 返回的事实；缺省/null 表示首次读取尚未返回或读取失败/非法。
+ *   此时不把未知当空闲：已登记 assignees 的 in_progress 诚实显示「已派单 · 状态未取到」，
+ *   未登记 assignees 的 in_progress 保持原静态口径；其余层按既有静态降级处理。
+ * - liveStale：true 表示 live 是同一会话上一次成功、而当前需求视图的重读仍在途的旧事实
+ *   （R187 r2）。旧事实只允许肯定结论：仍登记在当前 assignees 中且上次在跑的 assignee 继续
+ *   「执行中 · 主机名」，主控上次在跑继续「主控推进中」；不得据此新断言「暂未派单」或沿用旧卡事实。
+ *   新结果落定后调用方必须传 false/缺省；失败/超时/非法时调用方应丢弃旧事实传 null。
  * - controllerRunning：显式覆盖主控运行状态（优先于 live.controllerRunning；null/undefined 时回退 live）。
  * - now：保留给调用方做确定性时钟注入；本函数不读系统时钟、不产生副作用。
  */
@@ -229,6 +235,8 @@ export interface RequirementLiveSublineInput {
   byId?: ReadonlyMap<string, RequirementItem>;
   items?: readonly RequirementItem[];
   live?: RequirementLiveFacts | null;
+  /** R187 r2：live 为同一会话上一次成功、当前视图重读仍在途的旧事实（只取肯定结论，不做否定）。 */
+  liveStale?: boolean;
   controllerRunning?: boolean | null;
   now?: number;
 }
@@ -258,8 +266,15 @@ export function compactRequirementDeferReason(reason: string): string {
  *   2. 当前条目任一已登记 assignee 被实时观测为 running/initializing →
  *      CircleDot 蓝：`执行中 · <hostLabel>`（单机有标签）/ `执行中 · N 机`（多主机）/ `执行中`（无标签）；
  *   3. status=waiting，或条目绑定的 waitingCardId 在有效待确认卡集合中 → HelpCircle 橙：`等你确认`；
- *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等外部窗口`；
+ *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等合适时机`；
+ *      有 windowWaitReason 短原因时显示 `等合适时机 · <原因>`（R189；原因最多 8 个可见字符，单行完整显示）；
  *   5. status=in_progress → PauseCircle 灰蓝：主控运行中 `主控推进中`，否则 `已开工 · 暂未派单`；
+ *      其中已登记 assignees 但未观测到运行的需求，仅当 live 覆盖完整（complete=true、
+ *      timedOut=false、无未观测主机，确无运行会话）时才可显示 `已开工 · 暂未派单`；
+ *      首次读取在途、live 未取到、失败、超时或覆盖不完整一律 `已派单 · 状态未取到`；
+ *      未登记 assignees 的进行中需求保持原样 `已开工 · 暂未派单`；
+ *      R187 r2：liveStale=true 时旧事实不能用于否定结论，已登记 assignees 的进行中项绝不显示暂未派单
+ *      （未被旧 running 事实覆盖即未知）；旧主控在跑仍保留主控推进中，旧运行事实仍须匹配当前 assignees。
  *   6. status=pending → Circle 灰：latestNote 含可解析「暂不开工：」原因 → `暂缓 · <简因>`，否则 `待排期`。
  * 已关闭（done/cancelled/已并入）返回 null。不修改入参、不读时钟、无 I/O。
  */
@@ -295,22 +310,38 @@ export function deriveRequirementLiveSubline(input: RequirementLiveSublineInput)
     return { kind: "running", icon: "CircleDot", tone: "accent", text };
   }
   // 3. 等用户确认：waiting 本身，或仍有效绑定的待确认卡。
-  const activeCardIds = new Set((live?.activeChoiceCardIds ?? []).map(id => id.trim()).filter(Boolean));
+  // R187 r2：刷新中的旧事实只作肯定结论；旧卡事实不属于允许沿用的两类，不据此新弹出等你确认。
+  const activeCardIds = new Set((input.liveStale ? [] : live?.activeChoiceCardIds ?? []).map(id => id.trim()).filter(Boolean));
   const boundCardId = typeof item.waitingCardId === "string" ? item.waitingCardId.trim() : "";
   if (item.status === "waiting" || (boundCardId.length > 0 && activeCardIds.has(boundCardId))) {
     return { kind: "confirm", icon: "HelpCircle", tone: "warning", text: "等你确认" };
   }
-  // 4. 显式免催派豁免：总括父需求 / 等外部窗口。
+  // 4. 显式免催派豁免：总括父需求 / 等合适时机（R189：可选短原因仅来自独立字段，绝不猜长文本）。
   if (item.wakeExempt === "umbrella") return { kind: "exempt_umbrella", icon: "Umbrella", tone: "muted", text: "总括追踪" };
-  if (item.wakeExempt === "window_wait") return { kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等外部窗口" };
+  if (item.wakeExempt === "window_wait") {
+    const reason = typeof item.windowWaitReason === "string" ? item.windowWaitReason.trim() : "";
+    return { kind: "exempt_window", icon: "Hourglass", tone: "muted", text: reason.length > 0 ? `等合适时机 · ${reason}` : "等合适时机" };
+  }
   // 5. 已开工：主控在跑 = 主控推进中；否则尚未观测到派单。
   if (item.status === "in_progress") {
     const controllerRunning = typeof input.controllerRunning === "boolean"
       ? input.controllerRunning
       : live?.controllerRunning === true;
-    return controllerRunning
-      ? { kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" }
-      : { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
+    if (controllerRunning) return { kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" };
+    // 已登记 assignees 但未观测到运行：只有覆盖完整且确无运行会话才可断言暂未派单；
+    // 未取到/超时/覆盖不完整时状态未知，诚实显示已派单但状态未取到。未登记 assignees 保持原样。
+    if (assignees.size > 0) {
+      const coverage = live?.coverage;
+      // 旧事实（liveStale）只能肯定不能否定：即便上次完整覆盖且空闲，刷新期间也不得断言暂未派单。
+      const observationComplete = input.liveStale !== true
+        && coverage?.complete === true
+        && coverage.timedOut === false
+        && coverage.unobservedHosts.length === 0;
+      if (!observationComplete) {
+        return { kind: "dispatch_unknown", icon: "PauseCircle", tone: "neutral", text: "已派单 · 状态未取到" };
+      }
+    }
+    return { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
   }
   // 6. 待排期：可解析的暂不开工原因压成短因；否则待排期。
   const parsed = parseDeferReason(item.latestNote);
@@ -380,6 +411,8 @@ export function toRequirementBriefItem(item: RequirementItem): RequirementBriefI
   if (item.waitingCardId !== undefined) brief.waitingCardId = item.waitingCardId;
   // R152：显式免催派豁免随精简回显自然透出；未豁免（旧数据）不输出该键。
   if (item.wakeExempt !== undefined) brief.wakeExempt = item.wakeExempt;
+  // R189：window_wait 的可选短原因随精简回显透出；仅在豁免仍为 window_wait 且值存在时输出，缺省不伪造该键。
+  if (item.wakeExempt === "window_wait" && item.windowWaitReason !== undefined) brief.windowWaitReason = item.windowWaitReason;
   return brief;
 }
 
@@ -444,7 +477,7 @@ export function computeRequirementNudges(
   for (const target of open) {
     if (target.status !== "in_progress") continue;
     const title = truncate(oneLine(target.title), 60);
-    // R152：带 wakeExempt 的更小 pending（总括父需求/等外部窗口）绝不触发顺序误催；
+    // R152：带 wakeExempt 的更小 pending（总括父需求/等合适时机）绝不触发顺序误催；
     // 普通未豁免小项仍按既有规则提醒（即使 in_progress 目标是豁免的总括父需求）。
     const smaller = () => open.filter(candidate =>
       candidate.status === "pending"

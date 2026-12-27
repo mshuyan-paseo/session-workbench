@@ -42,6 +42,20 @@ export function useRequirementView(agentId: string, seed?: RequirementView | nul
   return requirementViewFromMetadata(metadata, agentId);
 }
 
+/**
+ * 242-SW 热修：需求面板 live 读取的视图指纹。
+ * 面板打开期间只有需求视图身份变化（顶层 updatedAt，或条目 revision / updatedAt / 状态 / assignees 变化）
+ * 才重读一次 live；同一指纹重渲染不重复请求。不读时钟、无副作用。
+ */
+export function requirementLiveViewKey(view: RequirementView | null): string {
+  if (!view) return "view:none";
+  return JSON.stringify([
+    view.visible,
+    view.updatedAt,
+    view.items.map(item => [item.id, item.revision, item.updatedAt, item.status, item.assignees ?? []]),
+  ]);
+}
+
 /** 胶囊文案：没有可见需求时完全隐藏；全部取消、全部完成、纯待确认与进行中各有口径。 */
 export function requirementPill(view: RequirementView | null): { title: string; label: string } | null {
   if (!view?.visible || view.items.length === 0) return null;

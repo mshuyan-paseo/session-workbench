@@ -25,7 +25,7 @@ export interface RenderTopicResult {
 }
 
 const MAX_IMAGES_PER_TOPIC = 16;
-const RASTER_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+const RASTER_EXT_RE = /\.(?:png|jpe?g|gif|webp)$/i;
 
 function isRasterPath(pathValue: string): boolean {
   return RASTER_EXT_RE.test(pathValue.split(/[?#]/)[0] ?? pathValue);
@@ -506,7 +506,11 @@ export function renderArchivedRound(
     if (typeof part.text === "string") appendMarkdownText(ctx, "assistant", part.text);
   }
   return {
-    rendered: { turnId: round.turnId, producedAt: round.producedAt, blocks: ctx.blocks },
+    rendered: {
+      turnId: round.turnId, producedAt: round.producedAt,
+      ...(typeof round.roundSeq === "number" ? { roundSeq: round.roundSeq } : {}),
+      blocks: ctx.blocks,
+    },
     sources: ctx.sources,
   };
 }

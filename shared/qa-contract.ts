@@ -14,7 +14,17 @@ import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGT
 
 export const QA_TOPICS_METADATA_KEY = "session-workbench-qa";
 export const QA_STAGED_METADATA_KEY = "session-workbench-qa-staged";
+/**
+ * R184 amendment: ALL private extensions (curated read cursor, per-topic entrySeq, round watermark,
+ * per-card private round mapping and the durable FIFO outbox) live under this single private key.
+ * `session-workbench-qa` itself stays the frozen cross-plugin public 8-key/13-key contract.
+ */
+export const QA_STATE_METADATA_KEY = "session-workbench-qa-state";
+/** Legacy interim outbox key written only before the state isolation amendment; read/migrated then removed. */
+export const QA_OUTBOX_METADATA_KEY = "session-workbench-qa-outbox";
 export const QA_SCHEMA_VERSION = 1 as const;
+export const QA_OUTBOX_SCHEMA_VERSION = 1 as const;
+export const QA_STATE_SCHEMA_VERSION = 1 as const;
 export const QA_CONTROL_RPC_NAME = "session-workbench.qa.control";
 export const QA_IMAGE_READ_RPC_NAME = "session-workbench.qa.image.read";
 export const QA_FOCUS_SCREEN_ID = "session-workbench-qa-focus";
@@ -24,6 +34,10 @@ export const QA_CONTINUATION_WINDOW_MS = 15 * 60_000;
 /** R162：主聊真实提问的极简语义标记工具（只传短标题/归并目标，绝不抄写回答正文）。 */
 export const QA_MARK_TOOL = "mark_qa_topic";
 export const QA_MARK_TOOL_TITLE_MAX_CODE_POINTS = 80;
+/** R184 bounded background delivery retry cadence (max 3 automatic retries after the initial attempt). */
+export const QA_QUEUE_RETRY_DELAYS_MS = [1000, 3000, 8000] as const;
+export const QA_OUTBOX_MAX_JOBS = 64;
+export const QA_OUTBOX_MAX_QUEUED_JOBS = 32;
 
 export const QA_LIMITS = {
   maxTopics: 40,
@@ -39,6 +53,8 @@ export const QA_LIMITS = {
   maxStagedMarks: 8,
   maxMetadataBytes: 64 * 1024,
   maxStagingBytes: 64 * 1024,
+  maxOutboxBytes: 1024 * 1024,
+  maxStateBytes: 1024 * 1024 + 64 * 1024,
   maxTopicSeq: 999_999_999,
 } as const;
 
@@ -102,8 +118,6 @@ export const qaAwaitingSchema = z.object({
 export const qaTopicSchema = z.object({
   topicId: qaTopicIdSchema,
   seq: safePosInt,
-  /** R174 single curated stream: strictly monotonic per-agent admission ordinal (legacy topics project from seq). */
-  entrySeq: safePosInt.optional(),
   title: qaTitleSchema,
   createdAt: safeNonNegInt,
   updatedAt: safeNonNegInt,
@@ -136,8 +150,6 @@ export const qaTopicSchema = z.object({
     ctx.addIssue({ code: "custom", path: ["cardBindings"], message: "cardBindings callId 重复" });
   }
 });
-export type QaTopic = z.output<typeof qaTopicSchema>;
-
 export const qaReviewItemSchema = z.object({
   topicId: qaTopicIdSchema,
   unreadAssistant: z.boolean(),
@@ -245,8 +257,6 @@ export const qaDocSchema = z.object({
   agentId: qaAgentIdSchema,
   revision: safeNonNegInt,
   nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
-  /** R174 CRDT max-register: highest curated entry sequence the user has read. Missing in legacy docs == 0. */
-  readUpToSeq: safeNonNegInt.optional(),
   archivedAt: safeNonNegInt.nullable(),
   updatedAt: safeNonNegInt,
   review: qaReviewSchema,
@@ -286,7 +296,26 @@ export const qaDocSchema = z.object({
     ctx.addIssue({ code: "custom", path: ["review", "items"], message: "review.items 必须与 topics 派生完全一致" });
   }
 });
-export type QaDoc = z.output<typeof qaDocSchema>;
+/** Frozen public wire types (strictly 8 doc keys / 13 topic keys / 4 binding keys). */
+export type QaPublicDoc = z.output<typeof qaDocSchema>;
+export type QaPublicTopic = z.output<typeof qaTopicSchema>;
+export type QaPublicCardBinding = z.output<typeof qaCardBindingSchema>;
+/**
+ * In-process working view hydrated by the plugin from public doc + private state. The four annotated
+ * properties are NEVER persisted inside `session-workbench-qa`; serializers strip them to private state.
+ */
+export type QaTopic = Omit<QaPublicTopic, "cardBindings"> & {
+  /** R174 curated admission ordinal (private; legacy fallback is seq). */
+  entrySeq?: number;
+  /** R184 highest explicitly consumed round ordinal (private; missing == 0). */
+  consumedUpToRoundSeq?: number;
+  cardBindings: Array<QaPublicCardBinding & { roundSeq?: number }>;
+};
+export type QaDoc = Omit<QaPublicDoc, "topics"> & {
+  /** R174 CRDT max-register curated read cursor (private; missing == 0). */
+  readUpToSeq?: number;
+  topics: Record<string, QaTopic>;
+};
 
 export function newQaDoc(agentId: string): QaDoc {
   return {
@@ -294,6 +323,435 @@ export function newQaDoc(agentId: string): QaDoc {
     review: { alertRevision: 0, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
     topics: {},
   };
+}
+
+/* --------------------------- R184 durable outbox contract --------------------------- */
+
+/** Exact pre-consumption snapshot for one affected topic; lets a terminal failure atomically restore it. */
+export const qaOutboxTopicEffectSchema = z.object({
+  topicId: qaTopicIdSchema,
+  previousWatermark: safeNonNegInt,
+  appliedWatermark: safeNonNegInt,
+  previousUnreadAssistant: z.boolean(),
+  previousSettledAt: safeNonNegInt.nullable(),
+  previousAwaitingCardIds: z.array(qaCardIdSchema).max(QA_LIMITS.maxAwaitingCardsPerTopic),
+  submittedCardIds: z.array(qaCardIdSchema).max(20),
+  /** R184 r2 M3: topic.turnCount at the moment this job consumed it; newer rounds protect failure rollback. */
+  turnCountAfter: safePosInt.optional(),
+}).strict().superRefine((e, ctx) => {
+  if (e.appliedWatermark < e.previousWatermark) {
+    ctx.addIssue({ code: "custom", path: ["appliedWatermark"], message: "消费水位快照不可倒退" });
+  }
+});
+export type QaOutboxTopicEffect = z.output<typeof qaOutboxTopicEffectSchema>;
+
+/**
+ * R184 UI retry snapshot: raw unformatted composer text + annotation drafts that were CAS-cleaned at first-phase
+ * acceptance. Never used for delivery (queuedPayloadText is the sole wire payload); only lets a terminal failed job
+ * rehydrate the exact editable inputs on any device that opens the panel after the failure.
+ */
+export const qaOutboxRecoveryAnnotationSchema = z.object({
+  question: z.string().min(1).max(32_000),
+  anchor: z.object({
+    messageId: z.string().min(1).max(512),
+    // QA focus annotations (native selection and DOM fallback) legitimately carry an empty rowId.
+    rowId: z.string().max(512),
+    start: safeNonNegInt,
+    end: safeNonNegInt,
+    quote: z.string().max(64_000),
+    prefix: z.string().max(64_000),
+    suffix: z.string().max(64_000),
+  }).strict(),
+}).strict();
+export const qaOutboxRecoverySchema = z.object({
+  followText: z.string().max(32_000).optional(),
+  annotations: z.array(qaOutboxRecoveryAnnotationSchema).max(50).optional(),
+}).strict();
+export type QaOutboxRecovery = z.output<typeof qaOutboxRecoverySchema>;
+
+export const qaOutboxJobSchema = z.object({
+  jobId: z.string().regex(/^qj-[1-9]\d{0,8}$/),
+  order: safePosInt,
+  kind: z.enum(["cards", "text"]),
+  messageId: z.string().min(1).max(300),
+  /** Exact formatted merged payload; automatic retries always resend these same bytes with the same messageId. */
+  queuedPayloadText: z.string().min(1).max(262_144),
+  createdAt: safeNonNegInt,
+  submittedAt: safeNonNegInt,
+  status: z.enum(["queued", "sent", "failed"]),
+  /** Number of automatic retries already consumed (0 on first attempt). */
+  attempts: safeNonNegInt.max(100),
+  nextAttemptAt: safeNonNegInt.optional(),
+  cardIds: z.array(qaCardIdSchema).max(20),
+  consumeUnreadUpToSeq: safeNonNegInt.optional(),
+  /** Exact cumulative-read cursor before/after first-phase consumption; terminal failure restores it when unchanged. */
+  previousReadUpToSeq: safeNonNegInt.optional(),
+  appliedReadUpToSeq: safeNonNegInt.optional(),
+  followTopicId: qaTopicIdSchema.optional(),
+  payloadHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /**
+   * R184 r2 M1: post-admission QA progress fingerprint for pure-text replay deduplication. Captured for every text job
+   * (even when topicEffects=[]), so any newer assistant round or document/topic progress invalidates queued/sent replay.
+   */
+  replayProgressFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  topicEffects: z.array(qaOutboxTopicEffectSchema).max(QA_LIMITS.maxTopics),
+  recovery: qaOutboxRecoverySchema.optional(),
+  failureReason: z.string().max(500).optional(),
+  sentAt: safeNonNegInt.optional(),
+  failedAt: safeNonNegInt.optional(),
+}).strict().superRefine((job, ctx) => {
+  if (job.kind === "cards" && job.cardIds.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["cardIds"], message: "卡片入队任务必须携带 cardIds" });
+  }
+  if (job.kind === "text" && job.cardIds.length > 0) {
+    ctx.addIssue({ code: "custom", path: ["cardIds"], message: "纯文字入队任务不得携带 cardIds" });
+  }
+  if (job.status === "sent" && job.sentAt === undefined) {
+    ctx.addIssue({ code: "custom", path: ["sentAt"], message: "已送达任务必须带 sentAt" });
+  }
+  if (job.status === "failed" && (job.failedAt === undefined || job.failureReason === undefined)) {
+    ctx.addIssue({ code: "custom", path: ["failedAt"], message: "失败任务必须带 failedAt/failureReason" });
+  }
+});
+export type QaOutboxJob = z.output<typeof qaOutboxJobSchema>;
+
+export const qaOutboxDocSchema = z.object({
+  version: z.literal(QA_OUTBOX_SCHEMA_VERSION),
+  agentId: qaAgentIdSchema,
+  nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
+  updatedAt: safeNonNegInt,
+  jobs: z.array(qaOutboxJobSchema).max(QA_LIMITS.maxTopics + QA_OUTBOX_MAX_JOBS),
+}).strict().superRefine((doc, ctx) => {
+  const ids = new Set<string>();
+  const orders = new Set<number>();
+  for (let i = 0; i < doc.jobs.length; i += 1) {
+    const job = doc.jobs[i]!;
+    if (ids.has(job.jobId)) ctx.addIssue({ code: "custom", path: ["jobs", i, "jobId"], message: "jobId 重复" });
+    ids.add(job.jobId);
+    if (orders.has(job.order)) ctx.addIssue({ code: "custom", path: ["jobs", i, "order"], message: "任务顺序号重复" });
+    orders.add(job.order);
+    if (job.order > doc.nextSeq) ctx.addIssue({ code: "custom", path: ["jobs", i, "order"], message: "任务顺序号超过 nextSeq" });
+  }
+});
+export type QaOutboxDoc = z.output<typeof qaOutboxDocSchema>;
+
+export function newQaOutboxDoc(agentId: string): QaOutboxDoc {
+  return { version: QA_OUTBOX_SCHEMA_VERSION, agentId, nextSeq: 0, updatedAt: 0, jobs: [] };
+}
+
+/* ------------------- R184 amendment: private plugin-only state contract ------------------- */
+
+/**
+ * Per-topic private state. `entrySeq` is the curated admission ordinal; `consumedUpToRoundSeq` is the
+ * explicit round boundary; `cardRounds` maps cardId -> private round ordinal for partial-submit caps.
+ * None of these keys is ever written to the frozen `session-workbench-qa` public document.
+ */
+export const qaTopicPrivateStateSchema = z.object({
+  entrySeq: safePosInt,
+  consumedUpToRoundSeq: safeNonNegInt.optional(),
+  cardRounds: z.record(qaCardIdSchema, safePosInt).optional(),
+}).strict();
+export type QaTopicPrivateState = z.output<typeof qaTopicPrivateStateSchema>;
+
+export const qaStateDocSchema = z.object({
+  version: z.literal(QA_STATE_SCHEMA_VERSION),
+  agentId: qaAgentIdSchema,
+  updatedAt: safeNonNegInt,
+  readUpToSeq: safeNonNegInt,
+  topics: z.record(qaTopicIdSchema, qaTopicPrivateStateSchema),
+  outbox: qaOutboxDocSchema.nullable(),
+}).strict().superRefine((state, ctx) => {
+  const keys = Object.keys(state.topics);
+  if (keys.length > QA_LIMITS.maxTopics) ctx.addIssue({ code: "custom", path: ["topics"], message: "私有主题状态超上限" });
+  if (state.outbox !== null && state.outbox.agentId !== state.agentId) {
+    ctx.addIssue({ code: "custom", path: ["outbox", "agentId"], message: "outbox 归属与私有状态不一致" });
+  }
+});
+export type QaStateDoc = z.output<typeof qaStateDocSchema>;
+
+export function newQaStateDoc(agentId: string): QaStateDoc {
+  return { version: QA_STATE_SCHEMA_VERSION, agentId, updatedAt: 0, readUpToSeq: 0, topics: {}, outbox: null };
+}
+
+/** Strip every private extension and validate the exact frozen public document (8/13/6/3 keys). */
+export function serializeQaPublicDoc(doc: QaDoc | QaPublicDoc): QaPublicDoc {
+  const topics: Record<string, QaPublicTopic> = {};
+  for (const topic of Object.values(doc.topics) as QaTopic[]) {
+    topics[topic.topicId] = qaTopicSchema.parse({
+      topicId: topic.topicId,
+      seq: topic.seq,
+      title: topic.title,
+      createdAt: topic.createdAt,
+      updatedAt: topic.updatedAt,
+      settledAt: topic.settledAt,
+      revision: topic.revision,
+      unreadAssistant: topic.unreadAssistant,
+      awaiting: topic.awaiting === null ? null : { cardIds: [...topic.awaiting.cardIds], expiresAt: topic.awaiting.expiresAt },
+      turnCount: topic.turnCount,
+      turnIds: [...topic.turnIds],
+      lastAssistantTurnId: topic.lastAssistantTurnId,
+      cardBindings: topic.cardBindings.map(binding => ({
+        cardId: binding.cardId,
+        callId: binding.callId,
+        turnId: binding.turnId,
+        attachedAt: binding.attachedAt,
+      })),
+    });
+  }
+  const publicDoc = qaDocSchema.parse({
+    version: doc.version,
+    agentId: doc.agentId,
+    revision: doc.revision,
+    nextSeq: doc.nextSeq,
+    archivedAt: doc.archivedAt,
+    updatedAt: doc.updatedAt,
+    review: {
+      alertRevision: doc.review.alertRevision,
+      pendingCount: doc.review.pendingCount,
+      unreadCount: doc.review.unreadCount,
+      actionableCount: doc.review.actionableCount,
+      earliestExpiresAt: doc.review.earliestExpiresAt,
+      items: doc.review.items.map(item => ({ topicId: item.topicId, unreadAssistant: item.unreadAssistant, awaitingExpiresAt: item.awaitingExpiresAt })),
+    },
+    topics,
+  });
+  assertQaDocSize(publicDoc);
+  return publicDoc;
+}
+
+/** Project working doc + outbox into the single private state key. */
+export function projectQaStateDoc(agentId: string, doc: QaDoc, outbox: QaOutboxDoc | null, updatedAt: number): QaStateDoc {
+  const topics: Record<string, QaTopicPrivateState> = {};
+  for (const topic of Object.values(doc.topics)) {
+    const entrySeq = typeof topic.entrySeq === "number" ? topic.entrySeq : topic.seq;
+    const watermark = topic.consumedUpToRoundSeq ?? 0;
+    const cardRounds: Record<string, number> = {};
+    for (const binding of topic.cardBindings) {
+      if (typeof binding.roundSeq === "number") cardRounds[binding.cardId] = binding.roundSeq;
+    }
+    topics[topic.topicId] = {
+      entrySeq,
+      ...(watermark > 0 ? { consumedUpToRoundSeq: watermark } : {}),
+      ...(Object.keys(cardRounds).length > 0 ? { cardRounds } : {}),
+    };
+  }
+  return qaStateDocSchema.parse({
+    version: QA_STATE_SCHEMA_VERSION,
+    agentId,
+    updatedAt: Math.max(0, Math.trunc(updatedAt)),
+    readUpToSeq: Math.max(0, Math.trunc(doc.readUpToSeq ?? 0)),
+    topics,
+    outbox: outbox === null ? null : qaOutboxDocSchema.parse(outbox),
+  });
+}
+
+/** Rehydrate the in-process working view from a clean public document + private state. */
+export function hydrateQaWorkingDoc(publicDoc: QaPublicDoc | QaDoc, state: QaStateDoc): QaDoc {
+  const topics: Record<string, QaTopic> = {};
+  for (const topic of Object.values(publicDoc.topics)) {
+    const privateTopic = state.topics[topic.topicId];
+    const entrySeq = privateTopic?.entrySeq ?? topic.seq;
+    const consumed = privateTopic?.consumedUpToRoundSeq ?? 0;
+    if (consumed > topic.turnCount) throw new Error("私有轮次水位超过主题总轮数");
+    const cardRounds = privateTopic?.cardRounds ?? {};
+    const bindings = topic.cardBindings.map(binding => {
+      const roundSeq = cardRounds[binding.cardId];
+      if (roundSeq !== undefined && roundSeq > topic.turnCount) throw new Error("私有卡片轮次超过主题总轮数");
+      return roundSeq === undefined ? { ...binding } : { ...binding, roundSeq };
+    });
+    topics[topic.topicId] = {
+      ...topic,
+      awaiting: topic.awaiting === null ? null : { cardIds: [...topic.awaiting.cardIds], expiresAt: topic.awaiting.expiresAt },
+      turnIds: [...topic.turnIds],
+      entrySeq,
+      ...(consumed > 0 ? { consumedUpToRoundSeq: consumed } : {}),
+      cardBindings: bindings,
+    };
+  }
+  const readUpToSeq = state.readUpToSeq ?? 0;
+  return {
+    ...publicDoc,
+    readUpToSeq,
+    topics: topics as Record<string, QaTopic>,
+  } as QaDoc;
+}
+
+/** Validate a working doc (including private projections) and rehydrate its working fields. */
+export function validateWorkingQaDoc(doc: QaDoc): QaDoc {
+  const publicDoc = serializeQaPublicDoc(doc);
+  const state = projectQaStateDoc(doc.agentId, doc, null, doc.updatedAt);
+  // projectQaStateDoc with null outbox is only for validation here; state projection for persistence passes real outbox.
+  return hydrateQaWorkingDoc(publicDoc, { ...state, readUpToSeq: Math.max(0, Math.trunc(doc.readUpToSeq ?? 0)) });
+}
+
+export interface QaStoredProjection {
+  /** Clean hydrated working document; persistence must serialize it back through serializeQaPublicDoc. */
+  qa: QaDoc;
+  state: QaStateDoc;
+  /** True when legacy private fields, a missing state doc, stale state keys or legacy outbox need a healing write. */
+  dirty: boolean;
+  legacyOutboxKey: boolean;
+}
+
+/**
+ * R184 migration/self-heal reader. Accepts frozen v0.8.6 public docs with dirty extras
+ * (`readUpToSeq`, `topic.entrySeq`), interim extras (`consumedUpToRoundSeq`, `cardBindings[].roundSeq`)
+ * and the interim outbox key, extracts them into private state, strips them from the public object and
+ * strictly validates both resulting contracts. Any unknown key, corrupt value or foreign owner => null.
+ */
+export function parseQaStoredProjection(
+  rawPublic: unknown,
+  rawState: unknown,
+  expectedAgentId: string,
+  rawLegacyOutbox?: unknown,
+): QaStoredProjection | null {
+  if (typeof expectedAgentId !== "string" || expectedAgentId.length === 0) return null;
+  if (rawPublic === undefined || rawPublic === null) return null;
+  const normalized = normalizeQaRawJson(rawPublic, QA_LIMITS.maxMetadataBytes);
+  if (!normalized.ok) return null;
+  let dirty = false;
+  let legacyRead = 0;
+  const legacyTopics: Record<string, QaTopicPrivateState> = {};
+  try {
+    if (typeof normalized.value !== "object" || normalized.value === null || Array.isArray(normalized.value)) return null;
+    const rawDoc = normalized.value as Record<string, unknown>;
+    if (Object.hasOwn(rawDoc, "readUpToSeq")) {
+      const parsed = safeNonNegInt.safeParse(rawDoc.readUpToSeq);
+      if (!parsed.success) return null;
+      legacyRead = parsed.data;
+      delete rawDoc.readUpToSeq;
+      dirty = true;
+    }
+    const rawTopics = rawDoc.topics;
+    if (typeof rawTopics !== "object" || rawTopics === null || Array.isArray(rawTopics)) return null;
+    for (const key of Object.keys(rawTopics as Record<string, unknown>)) {
+      const rawTopic = (rawTopics as Record<string, unknown>)[key];
+      if (typeof rawTopic !== "object" || rawTopic === null || Array.isArray(rawTopic)) continue;
+      const topic = rawTopic as Record<string, unknown>;
+      let entrySeq: number | undefined;
+      if (Object.hasOwn(topic, "entrySeq")) {
+        const parsed = safePosInt.safeParse(topic.entrySeq);
+        if (!parsed.success) return null;
+        entrySeq = parsed.data;
+        delete topic.entrySeq;
+        dirty = true;
+      }
+      let consumed: number | undefined;
+      if (Object.hasOwn(topic, "consumedUpToRoundSeq")) {
+        const parsed = safeNonNegInt.safeParse(topic.consumedUpToRoundSeq);
+        if (!parsed.success) return null;
+        consumed = parsed.data;
+        delete topic.consumedUpToRoundSeq;
+        dirty = true;
+      }
+      const cardRounds: Record<string, number> = {};
+      if (Array.isArray(topic.cardBindings)) {
+        for (const rawBinding of topic.cardBindings) {
+          if (typeof rawBinding !== "object" || rawBinding === null || Array.isArray(rawBinding)) continue;
+          const binding = rawBinding as Record<string, unknown>;
+          if (!Object.hasOwn(binding, "roundSeq")) continue;
+          const roundSeq = safePosInt.safeParse(binding.roundSeq);
+          const cardId = qaCardIdSchema.safeParse(binding.cardId);
+          if (!roundSeq.success || !cardId.success) return null;
+          cardRounds[cardId.data] = roundSeq.data;
+          delete binding.roundSeq;
+          dirty = true;
+        }
+      }
+      legacyTopics[key] = {
+        entrySeq: entrySeq ?? (typeof topic.seq === "number" ? topic.seq : 1),
+        ...(consumed !== undefined && consumed > 0 ? { consumedUpToRoundSeq: consumed } : {}),
+        ...(Object.keys(cardRounds).length > 0 ? { cardRounds } : {}),
+      };
+    }
+  } catch { return null; }
+  let publicDoc: QaPublicDoc;
+  try {
+    // The pre-strip clone may have breached 64 KiB only while carrying legacy extras; validate cleaned bytes again.
+    const cleaned = normalizeQaRawJson(normalized.value, QA_LIMITS.maxMetadataBytes);
+    if (!cleaned.ok) return null;
+    const parsed = qaDocSchema.safeParse(cleaned.value, { jitless: true });
+    if (!parsed.success) return null;
+    publicDoc = parsed.data;
+  } catch { return null; }
+  if (publicDoc.agentId !== expectedAgentId) return null;
+  let parsedState: QaStateDoc | null = null;
+  if (rawState !== undefined && rawState !== null) {
+    const normalizedState = normalizeQaRawJson(rawState, QA_LIMITS.maxStateBytes);
+    if (!normalizedState.ok) return null;
+    try {
+      const parsed = qaStateDocSchema.safeParse(normalizedState.value, { jitless: true });
+      if (!parsed.success || parsed.data.agentId !== expectedAgentId) return null;
+      parsedState = parsed.data;
+    } catch { return null; }
+  }
+  let parsedLegacyOutbox: QaOutboxDoc | null = null;
+  const hasLegacyOutboxKey = rawLegacyOutbox !== undefined && rawLegacyOutbox !== null;
+  if (hasLegacyOutboxKey) {
+    parsedLegacyOutbox = parseQaOutboxDocStrict(rawLegacyOutbox, expectedAgentId);
+    if (!parsedLegacyOutbox) return null;
+    dirty = true;
+  }
+  let outbox: QaOutboxDoc | null = null;
+  let stateTopics: Record<string, QaTopicPrivateState>;
+  if (parsedState) {
+    stateTopics = {};
+    for (const topic of Object.values(publicDoc.topics)) {
+      let priv = parsedState.topics[topic.topicId];
+      if (!priv) { priv = legacyTopics[topic.topicId] ?? { entrySeq: topic.seq }; dirty = true; }
+      if ((priv.consumedUpToRoundSeq ?? 0) > topic.turnCount) return null;
+      const validCards = new Set(topic.cardBindings.map(binding => binding.cardId));
+      for (const [cardId, round] of Object.entries(priv.cardRounds ?? {})) {
+        if (!validCards.has(cardId) || round > topic.turnCount) return null;
+      }
+      stateTopics[topic.topicId] = {
+        entrySeq: priv.entrySeq,
+        ...(priv.consumedUpToRoundSeq ? { consumedUpToRoundSeq: priv.consumedUpToRoundSeq } : {}),
+        ...(priv.cardRounds && Object.keys(priv.cardRounds).length > 0 ? { cardRounds: { ...priv.cardRounds } } : {}),
+      };
+    }
+    if (Object.keys(parsedState.topics).some(id => !Object.hasOwn(publicDoc.topics, id))) dirty = true;
+    outbox = parsedState.outbox ?? parsedLegacyOutbox ?? null;
+  } else {
+    dirty = true;
+    stateTopics = {};
+    for (const topic of Object.values(publicDoc.topics)) {
+      const legacy = legacyTopics[topic.topicId] ?? { entrySeq: topic.seq };
+      if ((legacy.consumedUpToRoundSeq ?? 0) > topic.turnCount) return null;
+      const validCards = new Set(topic.cardBindings.map(binding => binding.cardId));
+      for (const [cardId, round] of Object.entries(legacy.cardRounds ?? {})) {
+        if (!validCards.has(cardId) || round > topic.turnCount) return null;
+      }
+      stateTopics[topic.topicId] = legacy;
+    }
+    outbox = parsedLegacyOutbox;
+  }
+  const builtState = qaStateDocSchema.safeParse({
+    version: QA_STATE_SCHEMA_VERSION,
+    agentId: expectedAgentId,
+    updatedAt: Math.max(0, parsedState?.updatedAt ?? 0, publicDoc.updatedAt),
+    readUpToSeq: parsedState ? parsedState.readUpToSeq : legacyRead,
+    topics: stateTopics,
+    outbox,
+  }, { jitless: true });
+  if (!builtState.success) return null;
+  let working: QaDoc;
+  try { working = hydrateQaWorkingDoc(publicDoc, builtState.data); } catch { return null; }
+  // Any existing state whose canonical projection differs (stale keys/revisions) is healed on next write.
+  if (parsedState && JSON.stringify(builtState.data) !== JSON.stringify(projectQaStateDoc(expectedAgentId, working, outbox, builtState.data.updatedAt))) dirty = true;
+  return { qa: working, state: builtState.data, dirty, legacyOutboxKey: hasLegacyOutboxKey };
+}
+
+/** Strict zero-side-effect outbox parse (own plain data, bounded bytes, jitless Zod, ownership checked). */
+export function parseQaOutboxDocStrict(raw: unknown, expectedAgentId?: string): QaOutboxDoc | null {
+  if (raw === undefined || raw === null) return null;
+  const normalized = normalizeQaRawJson(raw, QA_LIMITS.maxOutboxBytes);
+  if (!normalized.ok) return null;
+  let parsed: ReturnType<typeof qaOutboxDocSchema.safeParse>;
+  try { parsed = qaOutboxDocSchema.safeParse(normalized.value, { jitless: true }); } catch { return null; }
+  if (!parsed.success) return null;
+  if (expectedAgentId !== undefined && parsed.data.agentId !== expectedAgentId) return null;
+  return parsed.data;
 }
 
 export const qaStagedDraftSchema = z.object({
@@ -517,9 +975,10 @@ export function projectQaReview(raw: unknown, expectedAgentId: string, now: numb
 }
 
 const REVIEW_TOPIC_KEYS = Object.keys(qaTopicSchema.shape);
-const REVIEW_TOPIC_REQUIRED_KEYS = REVIEW_TOPIC_KEYS.filter(key => key !== "entrySeq");
+const REVIEW_TOPIC_REQUIRED_KEYS = REVIEW_TOPIC_KEYS;
 const REVIEW_AWAITING_KEYS = ["cardIds", "expiresAt"];
 const REVIEW_BINDING_KEYS = ["cardId", "callId", "turnId", "attachedAt"];
+const REVIEW_BINDING_REQUIRED_KEYS = ["cardId", "callId", "turnId", "attachedAt"];
 const REVIEW_TOPIC_KEY_SET = new Set(REVIEW_TOPIC_KEYS);
 const REVIEW_AWAITING_KEY_SET = new Set(REVIEW_AWAITING_KEYS);
 const REVIEW_BINDING_KEY_SET = new Set(REVIEW_BINDING_KEYS);
@@ -551,7 +1010,7 @@ function reviewTopicsEnvelopeIsWellFormed(topics: unknown): boolean {
     }
     if (!Array.isArray(topic.cardBindings)) return false;
     for (const binding of topic.cardBindings) {
-      if (!isPlainRecordShape(binding, REVIEW_BINDING_KEY_SET, REVIEW_BINDING_KEYS)) return false;
+      if (!isPlainRecordShape(binding, REVIEW_BINDING_KEY_SET, REVIEW_BINDING_REQUIRED_KEYS)) return false;
     }
   }
   return true;
@@ -564,7 +1023,6 @@ const qaReviewEnvelopeSchema = z.object({
   nextSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq),
   archivedAt: safeNonNegInt.nullable(),
   updatedAt: safeNonNegInt,
-  readUpToSeq: safeNonNegInt.optional(),
   review: qaReviewSchema,
   topics: z.unknown(),
 }).strict();
@@ -693,7 +1151,7 @@ export function deriveQaTitle(text: string): string {
     .replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_whole, label: string, dest: string) => {
       // 指向本机栅格图片的链接只是图片引用，不作为标题文字；普通链接保留 label。
       const rawDest = dest.trim().replace(/^<|>$/g, "");
-      if (/^(?:file:\/\/\/|[A-Za-z]:[\\/]|\/)/i.test(rawDest) && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#].*)?$/i.test(rawDest)) return imageReplacement;
+      if (/^(?:file:\/\/\/|[A-Za-z]:[\\/]|\/)/i.test(rawDest) && /\.(?:png|jpe?g|gif|webp)(?:[?#].*)?$/i.test(rawDest)) return imageReplacement;
       return label;
     });
   let cleaned = collapseLinks(first, "")
@@ -736,6 +1194,8 @@ export const qaSubmitBatchInputSchema = z.object({
   cards: z.array(qaSubmitBatchCardSchema).max(20),
   text: z.string().max(32000).optional(),
   consumeUnreadUpToSeq: safeNonNegInt.optional(),
+  /** R184 optional client retry snapshot; never alters the wire payload (text remains the exact queuedPayloadText source). */
+  recovery: qaOutboxRecoverySchema.optional(),
 }).strict().superRefine((value, ctx) => {
   const seen = new Set<string>();
   for (let i = 0; i < value.cards.length; i += 1) {
@@ -804,6 +1264,8 @@ export type QaRenderedBlock = z.output<typeof qaRenderedBlockSchema>;
 export const qaRenderedRoundSchema = z.object({
   turnId: z.string().min(1).max(256),
   producedAt: safeNonNegInt.optional(),
+  /** R184: explicit monotonic per-topic round ordinal; frontend drops rounds at/below the consumed watermark. */
+  roundSeq: safePosInt.optional(),
   blocks: z.array(qaRenderedBlockSchema).max(2000),
 }).strict();
 export type QaRenderedRound = z.output<typeof qaRenderedRoundSchema>;
@@ -826,7 +1288,7 @@ export const qaRefreshTopicSuccessSchema = z.object({
 export const qaReceiptSuccessSchema = z.object({
   ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up", "submit_batch"]),
   topicRevision: safePosInt, remainingActionable: safeNonNegInt, nextTopicId: qaTopicIdSchema.nullable().optional(),
-  delivery: z.enum(["pending", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
+  delivery: z.enum(["pending", "queued", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
 }).strict();
 
 export const qaControlOutputSchema = z.union([
@@ -840,7 +1302,7 @@ export const qaControlRpc = defineRpc({
   output: qaControlOutputSchema,
 });
 
-export const QA_IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"] as const;
+export const QA_IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 export const qaImageMimeSchema = z.enum(QA_IMAGE_MIMES);
 export type QaImageMime = z.output<typeof qaImageMimeSchema>;
 export const QA_IMAGE_MAX_BYTES = 4 * 1024 * 1024;

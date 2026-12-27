@@ -185,15 +185,11 @@ for (const view of VIEWPORTS) {
     await page.locator('[data-testid="qa-focus-screen"]').waitFor({ state: 'visible' });
     assert.equal(await page.locator('[data-testid="qa-inbox-root"]').count(), 0, 'secondary inbox popup removed');
     assert.equal(await page.locator('[data-testid="qa-inbox-processed-toggle"]').count(), 0, 'processed recent-10 removed');
-    assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 1, 'pending locator only when pending cards exist');
-    const locatorText = await page.locator('[data-testid="qa-pending-locator"]').innerText();
-    assert.match(locatorText, /待处理 \d+ 项 · 下一项 ↓/, 'pending locator uses concise next-item copy');
+    assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 0, 'R184 amendment removed the floating pending locator');
     // R174 r2: the obsolete history/new-message divider is removed; opening renders the unfinished entries stream.
     assert.equal(await page.locator('[data-testid="qa-new-message-divider"]').count(), 0, 'obsolete drawer divider removed');
     const focusText = await page.locator('[data-testid="qa-focus-screen"]').innerText();
     assert.ok(focusText.includes('第一条：确认发布窗口') && focusText.includes('第二条：确认回滚策略') && focusText.includes('第三条：确认通知范围'), 'all unfinished curated entries render in one stream');
-    assert.match(locatorText, /^待处理 4 项 · 下一项 ↓/, 'locator counts every pending card across the visible stream');
-    await page.locator('[data-testid="qa-pending-locator"]').click();
     const follow = page.locator('[data-testid="qa-followup-input"]');
     await follow.waitFor({ state: 'visible' });
     // R173 fixed bottom composer remains an independently bounded multiline input.

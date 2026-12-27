@@ -23,7 +23,7 @@ import { MetadataTransactionManager } from "../../server/metadata-tx";
 import { createFakePaseo, fixture } from "./helpers";
 
 /**
- * R152：总括父需求 / 等外部窗口需求的显式确定性免催派豁免（wakeExempt），
+ * R152：总括父需求 / 等合适时机需求的显式确定性免催派豁免（wakeExempt），
  * 以及 R126 跨插件投影/租约耦合彻底退役的共享契约与工具面回归。
  */
 
@@ -102,7 +102,7 @@ describe("R152 wakeExempt 共享契约与旧数据兼容", () => {
     const f = await fixture("r152-prompt-");
     try {
       expect(f.upsert.input.safeParse({ items: [{ title: "总括父需求", wakeExempt: "umbrella" }] }).success).toBe(true);
-      expect(f.upsert.input.safeParse({ items: [{ title: "等外部窗口", wakeExempt: "window_wait" }] }).success).toBe(true);
+      expect(f.upsert.input.safeParse({ items: [{ title: "等合适时机", wakeExempt: "window_wait" }] }).success).toBe(true);
       expect(f.upsert.input.safeParse({ items: [{ id: "R1", wakeExempt: null }] }).success).toBe(true);
       expect(f.upsert.input.safeParse({ items: [{ title: "非法值", wakeExempt: "umbrella " }] }).success).toBe(false);
       expect(f.upsert.input.safeParse({ items: [{ title: "非法值", wakeExempt: "guess-by-title" }] }).success).toBe(false);
@@ -131,7 +131,7 @@ describe("R152 wakeExempt 存储往返：设置、改类、null 清除、旧数�
       expect(doc.items[0]!.wakeExempt).toBe("umbrella");
 
       const second = await f.callUpsert("agent-r152", [
-        { title: "等外部窗口", wakeExempt: "window_wait" },
+        { title: "等合适时机", wakeExempt: "window_wait" },
         { title: "普通需求" },
       ]);
       expect(second.isError).toBeUndefined();
@@ -205,7 +205,7 @@ describe("R152 纯判定：wakeExempt 豁免空着需求催派，waiting 失联�
     const d = judgeRequirementWake(facts({
       requirements: [
         wakeItem("R1", { status: "in_progress", wakeExempt: "umbrella", title: "总括父需求" }),
-        wakeItem("R2", { status: "pending", wakeExempt: "window_wait", title: "等外部窗口" }),
+        wakeItem("R2", { status: "pending", wakeExempt: "window_wait", title: "等合适时机" }),
       ],
     }));
     expect(d.action).toBe("silent");
@@ -260,7 +260,7 @@ describe("R152 nudges 顺序提醒同步尊重 wakeExempt", () => {
   it("豁免候选不触发「有更小可推进 pending 尚未开始」误催；普通未豁免小项仍按既有规则提醒", () => {
     const nudges = computeRequirementNudges([
       item("R1", { title: "总括父需求", status: "in_progress", size: "large", wakeExempt: "umbrella" }),
-      item("R2", { title: "等外部窗口", status: "pending", size: "small", wakeExempt: "window_wait" }),
+      item("R2", { title: "等合适时机", status: "pending", size: "small", wakeExempt: "window_wait" }),
       item("R3", { title: "普通小项", status: "pending", size: "small" }),
     ]);
     const order = nudges.filter(line => line.startsWith("顺序提醒"));
