@@ -58,11 +58,24 @@ export function previewViewFromInput(input: ChoiceCardInput): ChoiceCardView {
   };
 }
 
+export interface ChoicesSnapshot {
+  doc: ChoicesDoc | null;
+  /** R191：同一次 metadata 订阅同时供 staging 同步判定读取（公开 QA / qa-staged），不新增订阅。 */
+  metadata: Record<string, unknown> | null;
+}
+
+/** 一个会话的 choices 文档 + 完整 metadata 快照：useAgent 只取 agent.metadata，更新即重渲染。 */
+export function useChoicesSnapshot(agentId: string): ChoicesSnapshot {
+  const metadata = useAgent(agentId, agent => agent.metadata);
+  const record = metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown>
+    : null;
+  return { doc: record ? choicesDocFromMetadata(record, agentId) : null, metadata: record };
+}
+
 /** 一个会话的多选卡片文档：useAgent 选择器只取本插件 metadata 键，快照更新即重渲染。 */
 export function useChoicesDoc(agentId: string): ChoicesDoc | null {
-  const metadata = useAgent(agentId, agent => agent.metadata);
-  if (metadata === null) return null;
-  return choicesDocFromMetadata(metadata, agentId);
+  return useChoicesSnapshot(agentId).doc;
 }
 
 /** 渲染态视图：优先权威存储卡（含提交/过期/归档态），无则入参预览。 */

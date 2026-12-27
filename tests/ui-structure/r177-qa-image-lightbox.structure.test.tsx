@@ -74,7 +74,10 @@ async function setup(overrides: Record<string, unknown> = {}) {
   return { r, onClose, props };
 }
 const press = async (node: any) => {
-  await act(async () => { node.props.onPress(); });
+  await act(async () => {
+    if (typeof node.props.onPress === "function") node.props.onPress();
+    else node.props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 200, pageY: 200 }] } });
+  });
 };
 const drag = async (root: any, from: { x: number; y: number }, to: { x: number; y: number }) => {
   const stage = () => one(root, "qa-image-lightbox-stage");
@@ -141,9 +144,12 @@ test("R174 移动紧凑原生：ScrollView 捏合 1x–4x，双击 1x ↔ 2.5x�
   expect(scroll.props.maximumZoomScale).toBe(4);
   expect(scroll.props.bouncesZoom).toBe(true);
   expect(scroll.props.pinchGestureEnabled).toBe(true);
-  // 原生紧凑模式不渲染桌面 −/＋ 工具栏；关闭按钮仍有 44px 点击区与明确标签。
-  expect(byTestID(root, "qa-image-lightbox-controls")).toHaveLength(0);
-  expect(byTestID(root, "qa-image-lightbox-zoom-in")).toHaveLength(0);
+  // R191 迁移：原生紧凑模式同样常驻 −/百分比/＋ 缩放栏（旧断言“不渲染工具栏”正是手机无法放大的根因）；
+  // 关闭按钮仍有 44px 点击区与明确标签。
+  expect(byTestID(root, "qa-image-lightbox-controls")).toHaveLength(1);
+  expect(byTestID(root, "qa-image-lightbox-zoom-in")).toHaveLength(1);
+  expect(byTestID(root, "qa-image-lightbox-zoom-out")).toHaveLength(1);
+  expect(byTestID(root, "qa-image-lightbox-zoom-reset")).toHaveLength(1);
   const close = one(root, "qa-image-preview-close");
   expect(close.props.accessibilityLabel).toBe("关闭大图预览");
   expect(flatStyle(close).width).toBeGreaterThanOrEqual(44);

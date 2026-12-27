@@ -6,8 +6,9 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { actionSubmitsSelections, choicesRpc, findExplicitSecondaryAction, isLocalDeferPlaceholder, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceItem, type ChoiceSubmission } from "../../shared/choices.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { useMultilineInputAutosize } from "../qa/use-multiline-input-autosize.ts";
-import { deriveRenderView, useChoicesDoc } from "./choices-view.ts";
+import { deriveRenderView, useChoicesSnapshot } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
+import { isTimelineChoiceStagedAwaitingCommit } from "./qa-staged-sync.ts";
 import { deriveTimelineChoiceSummary, type TimelineChoicePendingSummary } from "./timeline-summary.ts";
 
 /** transformer 产出的插件条目数据（提交态由 useAgent 响应式读取，不烘焙于此）。 */
@@ -1093,7 +1094,7 @@ export interface ChoiceTimelineCardProps extends PluginTimelineItemProps<ChoiceT
  * 状态仍经 useAgent 响应式读取 metadata 权威文档并实时同步；桌面/手机由宿主 `layout.compact` 驱动。
  */
 export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: ChoiceTimelineCardProps) {
-  const doc = useChoicesDoc(agentId);
+  const { doc, metadata } = useChoicesSnapshot(agentId);
   const data = item.data;
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const [, forceRender] = useReducer((count: number) => count + 1, 0);
@@ -1120,8 +1121,52 @@ export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: 
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
-  const summary = deriveTimelineChoiceSummary(view);
+  // R191：公开 QA 尚未原子收录该卡时（qa-staged 草稿仍在），主聊天不给可点击药丸；
+  // 一旦 turn.after 把 cardId 写进公开 session-workbench-qa，与底部胶囊同帧放行。
+  const qaStaged = isTimelineChoiceStagedAwaitingCommit({
+    metadata,
+    agentId,
+    inputKey: data.inputKey,
+    state: view.state,
+    cardId: view.cardId,
+    resolved,
+  });
+  const summary = deriveTimelineChoiceSummary(view, { qaStaged });
   const rootTestID = `choice-card-${data.callId}`;
+
+  if (summary.kind === "staged") {
+    // 极克制不可点击等待占位：沿用轻卡外框，仅标题 + 一行中性提示，无 accent 药丸、无 Pressable。
+    return (
+      <View
+        testID={rootTestID}
+        style={{
+          minWidth: 0,
+          gap: 2,
+          paddingVertical: 11,
+          paddingHorizontal: 13,
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface1,
+        }}
+      >
+        <Text
+          testID={`choice-timeline-title-${data.callId}`}
+          numberOfLines={2}
+          style={{ color: c.foreground, fontSize: base, lineHeight: base + 4, fontWeight: "600", flexShrink: 1, minWidth: 0 }}
+        >
+          {summary.title}
+        </Text>
+        <Text
+          testID={`choice-timeline-staged-hint-${data.callId}`}
+          numberOfLines={1}
+          style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, flexShrink: 1, minWidth: 0 }}
+        >
+          {summary.hint}
+        </Text>
+      </View>
+    );
+  }
 
   if (summary.kind === "receipt") {
     // 终态：极轻单行浅灰回执条（surface1 + 1px 轻 border + 14px 圆角；桌面 minHeight 36 / 手机 40）。

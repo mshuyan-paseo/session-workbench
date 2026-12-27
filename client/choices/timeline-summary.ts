@@ -14,6 +14,7 @@ import type { ChoiceCardView } from "../../shared/choices.ts";
 export const TIMELINE_OPEN_QA_LABEL = "去问答处理 →";
 export const TIMELINE_RETRY_LABEL = "去重试 →";
 export const TIMELINE_SEND_FAILED_SUBTITLE = "发送失败 · 点右侧重试";
+export const TIMELINE_STAGED_WAIT_HINT = "待本轮回复完成后进入问答";
 
 /** 副信息色调：只允许中性高对比或警示色；禁止 accent 作为浅/深主题下的小字号前景色。 */
 export type TimelineChoiceTone = "muted" | "danger";
@@ -32,7 +33,14 @@ export interface TimelineChoiceReceiptSummary {
   text: string;
 }
 
-export type TimelineChoiceSummary = TimelineChoicePendingSummary | TimelineChoiceReceiptSummary;
+/** R191：QA v3 staged 尚未随 turn.after 原子入栏时的不可点击等待占位（零药丸零动作）。 */
+export interface TimelineChoiceStagedSummary {
+  kind: "staged";
+  title: string;
+  hint: string;
+}
+
+export type TimelineChoiceSummary = TimelineChoicePendingSummary | TimelineChoiceReceiptSummary | TimelineChoiceStagedSummary;
 
 const RESOLVED_RECEIPT_LABEL: Record<string, string> = {
   answered_in_chat: "已在聊天中回答",
@@ -59,7 +67,13 @@ function submittedReceipt(view: Pick<ChoiceCardView, "submission" | "items" | "a
 
 export function deriveTimelineChoiceSummary(
   view: Pick<ChoiceCardView, "title" | "mode" | "items" | "actions" | "state" | "submission" | "resolved">,
+  options?: { qaStaged?: boolean },
 ): TimelineChoiceSummary {
+  // R191：只有 awaiting 且调用方确认该卡仍在 qa-staged 等待本轮完稿时才降级为等待占位；
+  // 缺省/false 时保持 R183 全部既有语义（legacy 与已提交卡片零回归）。
+  if (view.state === "awaiting" && options?.qaStaged === true) {
+    return { kind: "staged", title: view.title, hint: TIMELINE_STAGED_WAIT_HINT };
+  }
   switch (view.state) {
     case "awaiting": {
       const mode = view.mode ?? "multi";
