@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.10（2026-12-27）
 
 - **R184（`feat/r184-round-cursor-and-async-send`，已普通合并 `origin/main = v0.8.9 = 50a786b2345da9f36da1979177566aa46304d455`，开发期/R2 终审修订阶段版本保持 `0.8.9`，最初基线 `75cca9a9ed2814f6eec3cfee474b92b6be7726a5`）——问答面板轮次级消费水位 + 两阶段秒级入队发送/单 `agentId` 后台可靠 FIFO + 图片受信任根/移除悬浮定位条/冻结公开契约净化 + 跨机终审 M1–M4 根治**：
   - **轮次隔离（全部私有状态）**：工作视图的 `QaTopic` 使用可选单调 `consumedUpToRoundSeq`（老数据缺省 0）；新轮在归档/渲染中携带显式 `roundSeq`（老归档按热尾/顺序兼容推断）。底栏「发送」`submit_batch` 与纯问答 `✓ 已读` 在同一次 `setMetadata` 事务推进水位，遇到尚未提交的 `awaiting` 同轮卡绝不越过。`get_topic` 严格只返回水位之后的新轮次（含未完成卡所在轮次），客户端 `filterQaRoundsAfterConsumption` 二次防御过滤；当次停留已加载轮次不抽空，退出再开旧轮彻底消失。**这些字段只属于 `session-workbench-qa-state`，绝不写入冻结公开 `session-workbench-qa`。**
