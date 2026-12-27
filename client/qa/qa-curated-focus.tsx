@@ -876,6 +876,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         note: mode === "text" ? "" : (submission.note ?? ""),
         selectedSecondaryActionId,
         signature,
+        // R184 + R191 F-02：send_failed 回灌的是用户上次显式提交失败的草稿，标记 touched:true 以支持连同回灌底栏正文一键重试。
+        touched: true,
       });
     }
   }, [choicesDoc, hostId, resolvedAgentId]);
