@@ -44,6 +44,8 @@ describe("requirement_list 筛选与统计", () => {
         next: null,
         items: [],
         nudges: [],
+        // V14 P1-09 D-5：需求服务始终装配租约运行时；无本机受保护配置时如实附带未受保护状态。
+        leaseEnforcement: { state: "unprotected", reason: "CONFIG_MISSING", protectedDomains: [] },
       });
     } finally { await f.dispose(); }
   });

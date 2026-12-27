@@ -1,0 +1,25 @@
+{
+  "schema": "v14.domains/1",
+  "repo": "session-workbench",
+  "defaultWritePaths": [
+    "**"
+  ],
+  "domains": [
+    {
+      "id": "qa-panel",
+      "repo": "session-workbench",
+      "paths": [
+        "client/qa/**",
+        "client/choices/**",
+        "server/qa/**",
+        "server/choices/**",
+        "shared/qa*.ts"
+      ],
+      "aliases": [
+        "问答面板",
+        "QA 面板"
+      ],
+      "ownerDoc": "REQ-65/73/74/26/84"
+    }
+  ]
+}

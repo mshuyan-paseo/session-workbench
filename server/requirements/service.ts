@@ -51,6 +51,8 @@ import { RequirementStore } from "./store.ts";
 import { SANITIZE_MAX_LENGTH } from "../../shared/sanitize.ts";
 import { probeRequirementChildren, withIoTimeout } from "../goal/remote-probe.ts";
 import type { GoalPaseoApi } from "../goal/engine.ts";
+import type { RequirementLeaseCoordinator, LeaseActionView, LeaseWarningView } from "./lease-coordinator.ts";
+import { describeLeaseEnforcement } from "./lease-coordinator.ts";
 
 /** 单会话有效/历史总条数上限（含已取消）；编号永不复用，取消不删除。 */
 export const MAX_ITEMS_PER_SESSION = 200;
@@ -120,6 +122,8 @@ export interface UpsertEntry {
    * 传空串/纯空白/null 清除原因；清除或改写豁免时自动连带清除原因；未传保留原值。
    */
   windowWaitReason?: string | null;
+  /** V14 P1-09 可选显式业务域（不传=旧行为；入列 area 新建时受信任运行时可能要求必须声明）。 */
+  domain?: string;
 }
 
 /** 同 area 提示条目（派单169 追加一）：编号、标题、大小、还差什么、batch（无则 null）；最多 5 条。 */
@@ -148,6 +152,8 @@ export interface RequirementListResult {
   items: Array<RequirementBriefItem | RequirementItem>;
   /** 确定性提醒（最多 3 条）：顺序提醒、分批提醒、依赖已解除可以开工、doneWhen 缺失；无提醒为空数组。 */
   nudges: string[];
+  /** V14 P1-09：仅在需求服务由宿主运行时装配时给出；未受保护如实显示 state:"unprotected"。 */
+  leaseEnforcement?: { state: "protected" | "unprotected"; reason: string; protectedDomains: readonly string[] };
 }
 
 /** R134 SW-H1：同一份 metadata 快照同时派生的 open/all 需求读面（一次读取，两个口径）。 */
@@ -166,6 +172,9 @@ export interface RequirementUpsertResult extends RequirementListResult {
    * 最多 5 条；没有同类时整个字段不出现，也不产生额外 nudges。
    */
   sameArea?: RequirementAreaPeer[];
+  /** V14 P1-09：仅本次有租约动作时出现的非秘密投影（绝不含 token）。 */
+  leaseActions?: LeaseActionView[];
+  leaseWarnings?: LeaseWarningView[];
 }
 
 export type ListStatusFilter = "all" | "open" | RequirementStatus;
@@ -242,7 +251,7 @@ export function requirementAreaKey(value: string | undefined | null): string {
 const MERGED_LOCKED_FIELDS = [
   "title", "detail", "status", "changeNote", "doneWhen", "size", "remaining", "blockedBy",
   "userPriority", "userPriorityReason", "area", "batch", "assignees", "waitingCardId", "wakeExempt",
-  "windowWaitReason",
+  "windowWaitReason", "domain",
 ] as const;
 
 function hasOtherFieldsBesidesMerge(entry: UpsertEntry, allowUnmergeOverrides = false): boolean {
@@ -731,10 +740,12 @@ export class RequirementService {
   private started = false;
   private migrate?: () => Promise<void>;
   private store: RequirementStore;
+  private lease?: RequirementLeaseCoordinator;
 
-  constructor(store: RequirementStore, options: { migrate?: () => Promise<void> } = {}) {
+  constructor(store: RequirementStore, options: { migrate?: () => Promise<void>; lease?: RequirementLeaseCoordinator } = {}) {
     this.store = store;
     this.migrate = options.migrate;
+    this.lease = options.lease;
   }
 
   /** 启动：执行一次性旧账本迁移（幂等；已迁移时零开销跳过）。 */
@@ -899,7 +910,12 @@ export class RequirementService {
         return updated;
       });
       const next: RequirementSessionDoc = { ...doc, items, updatedAt: now };
-      await this.store.writeSessionLocked(agentId, next);
+      if (this.lease) {
+        const closePlan = this.lease.planReleaseAfterClose(agentId, doc.items, next.items);
+        await this.lease.runWithLease(agentId, closePlan, () => this.store.writeSessionLocked(agentId, next));
+      } else {
+        await this.store.writeSessionLocked(agentId, next);
+      }
       return requirementViewOf(next);
     });
   }
@@ -955,7 +971,12 @@ export class RequirementService {
         return updated;
       });
       const next: RequirementSessionDoc = { ...doc, items, updatedAt: now };
-      await this.store.writeSessionLocked(agentId, next);
+      if (this.lease) {
+        const closePlan = this.lease.planReleaseAfterClose(agentId, doc.items, next.items);
+        await this.lease.runWithLease(agentId, closePlan, () => this.store.writeSessionLocked(agentId, next));
+      } else {
+        await this.store.writeSessionLocked(agentId, next);
+      }
       return requirementViewOf(next);
     });
   }
@@ -987,6 +1008,7 @@ export class RequirementService {
       next: nextRequirement(items),
       items: options.includeDetail === true ? filtered.map(item => ({ ...item })) : filtered.map(toRequirementBriefItem),
       nudges: computeRequirementNudges(items),
+      ...(this.lease ? { leaseEnforcement: describeLeaseEnforcement(this.lease.status()) } : {}),
     };
   }
 
@@ -1223,6 +1245,7 @@ export class RequirementService {
             ...(waitingCardId ? { waitingCardId } : {}),
             ...(createdWakeExempt ? { wakeExempt: createdWakeExempt } : {}),
             ...(windowWaitReason ? { windowWaitReason } : {}),
+            ...(typeof entry.domain === "string" && entry.domain.trim() ? { domain: entry.domain.trim() } : {}),
             createdAt: now,
             updatedAt: now,
           };
@@ -1352,6 +1375,11 @@ export class RequirementService {
             if (batch) target.batch = batch;
             else delete target.batch;
             if (batch) touchedBatchNames.add(batch);
+          }
+          if (entry.domain !== undefined) {
+            const domain = normalizedShortText(entry.domain);
+            if (domain) target.domain = domain;
+            else delete target.domain;
           }
           if (entry.assignees !== undefined) {
             const assignees = normalizeAssigneesInput(entry.assignees);
@@ -1681,7 +1709,16 @@ export class RequirementService {
 
       // 显式清零归档标记：已归档会话被唤醒直接写入需求时，立即恢复可见状态。
       const next: RequirementSessionDoc = { ...doc, items, nextSeq, updatedAt: now, archivedAt: null };
-      await this.store.writeSessionLocked(agentId, next);
+      let leaseResult: { leaseActions: LeaseActionView[]; leaseWarnings: LeaseWarningView[] } | undefined;
+      if (this.lease) {
+        const touched = new Set<string>([...createdIds, ...explicitUpdatedIds, ...redirectChangedIds, ...autoChangedIds]);
+        const leasePlan = this.lease.planUpsert({
+          agentId, beforeItems: doc.items, entries, finalItems: items, createdIds, touchedIds: touched,
+        });
+        leaseResult = await this.lease.runWithLease(agentId, leasePlan, () => this.store.writeSessionLocked(agentId, next));
+      } else {
+        await this.store.writeSessionLocked(agentId, next);
+      }
       const view = requirementViewOf(next);
       const responseUpdatedIds = [...updatedIds];
       for (const id of [...redirectChangedIds, ...autoChangedIds]) {
@@ -1701,6 +1738,8 @@ export class RequirementService {
         // 依赖已解除可以开工、doneWhen 缺失；最多 3 条，顺序/分批交替优先。
         nudges: computeRequirementNudges(items, { markedInProgressIds, releasedBy, candidateChangedIds, touchedBatchNames }),
         ...(sameArea ? { sameArea } : {}),
+        ...(leaseResult && leaseResult.leaseActions.length > 0 ? { leaseActions: leaseResult.leaseActions } : {}),
+        ...(leaseResult && leaseResult.leaseWarnings.length > 0 ? { leaseWarnings: leaseResult.leaseWarnings } : {}),
       };
     });
   }
@@ -1780,7 +1819,9 @@ export class RequirementService {
     await this.store.transaction(agentId, async () => {
       const doc = await this.store.readSessionLocked(agentId);
       if (doc && doc.archivedAt === null) {
-        await this.store.writeSessionLocked(agentId, { ...doc, archivedAt: Date.now() });
+        const next: RequirementSessionDoc = { ...doc, archivedAt: Date.now() };
+        if (this.lease) await this.lease.archiveSession(agentId, () => this.store.writeSessionLocked(agentId, next));
+        else await this.store.writeSessionLocked(agentId, next);
       }
     });
   }

@@ -11,6 +11,7 @@ import {
 import type { ListStatusFilter, RequirementService } from "./service.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { probeRequirementChildren } from "../goal/remote-probe.ts";
+import { isRequirementLeaseToolError, type LeaseErrorPayload } from "./lease-errors.ts";
 
 export const REQUIREMENT_LIST_TOOL = "requirement_list";
 export const REQUIREMENT_UPSERT_TOOL = "requirement_upsert";
@@ -71,6 +72,11 @@ function successResult(payload: Record<string, unknown>): AgentToolResult {
   return { text: JSON.stringify(payload), structuredContent: payload };
 }
 
+/** V14 P1-09：租约拒绝的结构化安全投影；旧普通校验错误仍走 errorResult 字符串形态。 */
+function leaseErrorResult(payload: LeaseErrorPayload): AgentToolResult {
+  return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
+}
+
 const listInputSchema = z.object({
   status: z.enum(["all", "open", "pending", "in_progress", "waiting", "done", "cancelled"]).optional()
     .describe("状态筛选，默认 all；open 返回 pending、in_progress 与 waiting"),
@@ -98,6 +104,7 @@ const upsertInputSchema = z.object({
     userPriority: z.boolean().optional().describe("仅用户明确要求优先时设 true，且必须同时提供 userPriorityReason；传 false 取消优先并清除理由"),
     userPriorityReason: z.string().trim().max(300).optional().describe("用户明确要求优先的原话要点（userPriority:true 时必填）"),
     area: z.string().trim().max(80).optional().describe("所属插件或模块短文本（≤80 字）；比较忽略大小写与首尾空格；新增或首次填写时返回同 area 未完成项 sameArea，空串清除"),
+    domain: z.string().trim().min(1).max(64).regex(/^[a-z0-9][a-z0-9-]*$/, "domain 必须是受保护注册表中已登记的小写域 id").optional().describe("V14 受管功能域（如 qa-panel）：只对已入列的 area/仓生效；新建入列 area 条目必须显式声明，缺失整批拒绝 DOMAIN_REQUIRED；旧条目可不传按旧行为；一旦绑定不可改写或清除。程序据此申请跨主机租约，第二个负责会话会被 LEASE_HELD_BY_ACTIVE_WRITER 整批拒绝，须把新要求转给持有者"),
     batch: z.string().trim().max(80).optional().describe("批次名短文本（≤80 字）：同批表示同一次发版、一起开发测试发版但各自验收关闭；同批绝不改变按剩余工作量的排序；空串清除"),
     mergedInto: z.string().trim().max(32).nullable().optional().describe("把本条并入目标需求编号：同一件事或须一起验收才合并，双方原话与全部要求保留；目标须未关闭/非自身/未被并入/不成环，且必须同一批用目标条目的 detail（和 doneWhen）写成合并后完整要求，否则整批拒绝。被并入项存储 status=cancelled+mergedInto、原文历史保留、不可再改；传空串或 null 拆回并恢复原状态：原为 waiting 时拆回须仍有活跃待确认卡（旧绑定活跃则精确恢复，失效则整批拒绝），可同时传 status 或 waitingCardId 显式改状态/改绑"),
     assignees: z.array(z.string().trim().regex(REQUIREMENT_ASSIGNEE_PATTERN, "assignees 每项必须是完整 UUID 的会话 agentId"))
@@ -136,6 +143,7 @@ export function createRequirementTools(
         });
         return successResult({ ...result });
       } catch (error) {
+        if (isRequirementLeaseToolError(error)) return leaseErrorResult(error.toPayload());
         return errorResult(error);
       }
     },
@@ -157,6 +165,7 @@ export function createRequirementTools(
         });
         return successResult({ ...result });
       } catch (error) {
+        if (isRequirementLeaseToolError(error)) return leaseErrorResult(error.toPayload());
         return errorResult(error);
       }
     },

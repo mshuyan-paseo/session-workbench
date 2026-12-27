@@ -10,6 +10,8 @@ import { buildRequirementChecklistPrompt, createRequirementTools, REQUIREMENT_LI
 import { migrateLegacyLedger, MIGRATION_MARKER } from "./migration.ts";
 import { RequirementService } from "./service.ts";
 import { RequirementStore } from "./store.ts";
+import { createRequirementLeaseRuntime, type RequirementLeaseRuntimeOptions } from "./lease-bootstrap.ts";
+import { RequirementLeaseCoordinator } from "./lease-coordinator.ts";
 
 /** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -17,6 +19,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 export interface RequirementServerOptions {
   /** 与目标模块共享的按 agentId 串行事务管理器；未注入时自建。 */
   tx?: MetadataTransactionManager;
+  /** V14 P1-09：租约运行时注入口（生产缺省读本机受保护配置；测试可注入临时配置/宿主适配）。 */
+  lease?: RequirementLeaseRuntimeOptions;
 }
 
 /**
@@ -28,6 +32,7 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
   const legacyRoot = join(home, "plugin-settings", "requirement-checklist");
   const log = (message: string) => console.log(`[session-workbench] ${sanitizeText(message)}`);
   let service: RequirementService | undefined;
+  let leaseRuntime: ReturnType<typeof createRequirementLeaseRuntime> | undefined;
   let starting: Promise<void> | undefined;
   let disposed = false;
   // 旧账本待迁移判定（工厂创建时一次廉价同步检查）：迁移完成前，回合/归档钩子
@@ -43,17 +48,23 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     if (!service) {
       const tx = options.tx ?? new MetadataTransactionManager(paseo.agents);
       tx.bind(paseo.agents);
+      const runtime = createRequirementLeaseRuntime(paseo, options.lease ?? {});
+      const coordinator = new RequirementLeaseCoordinator(runtime.port, runtime.policy);
+      leaseRuntime = runtime;
       const created = new RequirementService(new RequirementStore(paseo.agents, tx), {
         migrate: async () => {
           const result = await migrateLegacyLedger({ root: legacyRoot, access: paseo.agents, log });
           // 迁移每服务实例只跑一次；仍有写入失败时下次插件启动幂等重试。
           legacyPending = result.failed.length > 0;
         },
+        lease: coordinator,
       });
       service = created;
       starting = (async () => { await created.start(); })().catch(async (error: unknown) => {
         if (service === created) { service = undefined; starting = undefined; }
         await created.dispose();
+        await leaseRuntime?.port.dispose();
+        leaseRuntime = undefined;
         throw error;
       });
     }
@@ -162,6 +173,7 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
       disposed = true;
       await starting?.catch(() => {});
       await service?.dispose();
+      await leaseRuntime?.port.dispose();
     },
   };
 }

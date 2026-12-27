@@ -191,6 +191,17 @@ export const requirementItemSchema = z.object({
    * 旧数据缺省：副行只显示「等合适时机」，绝不从 latestNote/remaining 等长文本猜原因。
    */
   windowWaitReason: requirementWindowWaitReasonSchema.optional(),
+  /**
+   * V14 P1-09 可选业务域（显式声明，绝不从 area 猜测）：仅入列域启用租约绑定；旧条目缺省保持旧行为。
+   * 已绑定条目不可改/清 domain；域语法同 P1-08 domainId（不含内置 __merge__）。
+   */
+  domain: z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9-]*$/).optional(),
+  /** 非权威观测投影：记录最近一次成功绑定的代际与时间；绝不存 fencingToken，绝不用于门禁判定。 */
+  leaseBinding: z.object({
+    domainId: z.string().min(1).max(64),
+    generation: z.number().int().positive(),
+    boundAt: z.number().int().nonnegative(),
+  }).optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 }).passthrough();
@@ -224,6 +235,8 @@ export const requirementBriefItemSchema = z.object({
   wakeExempt: requirementWakeExemptSchema.optional(),
   /** R189：window_wait 的可选短原因随精简回显自然透出；无原因（旧数据）不输出该键，绝不携带长文本。 */
   windowWaitReason: requirementWindowWaitReasonSchema.optional(),
+  /** V14 P1-09：受管域绑定随精简回显透出（仅存在时）；租约内部字段不投影。 */
+  domain: z.string().min(1).max(64).optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type RequirementBriefItem = z.output<typeof requirementBriefItemSchema>;

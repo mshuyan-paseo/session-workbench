@@ -413,6 +413,8 @@ export function toRequirementBriefItem(item: RequirementItem): RequirementBriefI
   if (item.wakeExempt !== undefined) brief.wakeExempt = item.wakeExempt;
   // R189：window_wait 的可选短原因随精简回显透出；仅在豁免仍为 window_wait 且值存在时输出，缺省不伪造该键。
   if (item.wakeExempt === "window_wait" && item.windowWaitReason !== undefined) brief.windowWaitReason = item.windowWaitReason;
+  // V14 P1-09：显式受管域随精简回显透出，供模型在更新/合并时保留；租约代际/token 不投影。
+  if (item.domain !== undefined) brief.domain = item.domain;
   return brief;
 }
 

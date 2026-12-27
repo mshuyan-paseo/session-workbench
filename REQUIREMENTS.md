@@ -3502,6 +3502,37 @@
   - `tests/ui-structure/r192-r2-keyboard-fixes.structure.test.tsx` :: `R192 必修 2：iOS 键盘弹起时底部安全区（~34px）只计一次，绝不与键盘高度重复叠加；外层撤回安全区时动态归回完整键盘高`
 - 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（首轮实现前）与 `v0812-r2-red-node.log` / `v0812-r2-red-edge.log`（返工前新增 F-01/F-02/F-03/F-04/F-05/S-01 回归分别红）；修复后目标用例转绿，末次门禁日志为同目录 `v0812-r2-final-*`。真实 iPhone 真机键盘动画/相册原生链与真实桌面宿主外观仍属设备/宿主专属未验项（见返工报告），不虚构真机已验。
 
+### REQ-94：V14 P1-09 `requirement_upsert` 程序拦截与租约状态绑定
+- 状态：`active`
+- 来源：R194 / V14 第一阶段 P1-09 派单与主控决定 `artifacts/v14-phase1/p1-09/DECISIONS-p1-09.md`（D-1～D-9）；设计 `artifacts/v14-phase1/p1-09/DESIGN-p1-09.md`（含实现阶段修订 §0.0）。本条为工程需求记录，不冒充用户逐字原话；硬规则来源为用户既有要求「同一功能只能有一个负责会话」（FEATURES.md）与「绝不丢旧功能」。
+- 原始需求：把「同一功能重复登记」和「第二个负责会话」在需求工具入口用程序直接拒绝，同时旧需求/旧 metadata 无损兼容；只对入列域生效，旧客户端缺字段默认旧行为/不误伤；不把网络调用硬编码进纯逻辑，可注入复用 P1-08 权威。
+- 验收场景与真实宿主契约：
+  1. D-3：metadata 只存非秘密 `domain`（及可选非权威 `leaseBinding.generation/boundAt`），fencingToken 只在受信任运行时内存与权威 ref；工具返回/错误/日志/metadata 不含 token。
+  2. D-4：受保护注册表已入列仓（试点 session-workbench）且本机受信任配置 enforce===true 时，新建条目 `area` 属于入列 area 必须显式声明 `domain`，缺失整批拒绝 `DOMAIN_REQUIRED` 并给可选域清单（仅域名+说明），零写零租约调用；未入列 area/旧条目更新不带 domain 按旧行为放行；旧条目首次补 domain 进入租约流程；不做 area→domain 隐式映射；已绑定条目不可改/清 domain。
+  3. A 首次登记入列域获得跨主机租约（真实 P1-08 Git CAS refs）；B 同域 `requirement_upsert` 返回结构化 `LEASE_HELD_BY_ACTIVE_WRITER` 含持有者会话/主机/分支/域/到期时间且整批零写；混合合法 legacy 项也不得半写。
+  4. A done/cancelled（含控制 RPC `set_status` 最后一条）、归档立即释放墓碑（旧原文保留可读），B 无需等 TTL 即可登记成功；同会话重复更新幂等复用不追加权威历史；assignees 变化不释放不转移；合并必须目标同域且不释放，拆回需重新持有否则整批拒；`bumpStaleTurns` 不纳入拒绝面；归档后 `resume` 只恢复可见不抢锁，后续写入必须重新申请。
+  5. 事务一致性：整批本地校验失败零权威调用零写；取租约先于本地唯一一次落盘，落盘失败补偿释放本次新取域（失败则停止续租并入待释放队列/TTL），不回滚已完成本地事实；网络异常/权威不可达失败关闭 `LEASE_AUTHORITY_UNAVAILABLE` 不写本地；不清空/不双持有。
+  6. 插件重启：本机存活会话经 `recoverFromAuthority` 恢复原 token/generation 可继续写，B 仍被拒；死会话僵尸与无账本绑定的本机孤儿释放，其它主机租约逐字段不动；启动不抢新锁。
+  7. P0/权限：工具 strict schema 拒绝 `trustPolicy/registry/includeCapabilities/authority/fencingToken/p0Ticket/releaseTicket/remoteUrl/owner` 等注入；P0 暂停/预约/完成后原持有者或第三方经需求工具一律 fail-closed，恢复只走控制面真实 rebase/签名票；R8-C 自动恢复仅交接口、触发条件与纯决策单测（P1-10/P1-13 落地控制程序与私钥）。
+  8. 错误脱敏：`leaseError{code,retryable,domainId,holder/pausedOwner,expiresAt,guidance}` 白名单重建、固定模板、枚举与限长；最终经既有 sanitizeText；不含 token/路径/远端 URL/stderr/堆栈。
+  9. D-5/D-9：本机配置 `%USERPROFILE%\\.paseo\\v14\\lease-host.json` 启动读一次；缺失或非法等同全部域 enforce:false 并如实报告未受保护；本次不在任何主机写生产 enforce:true；真机实测仅在隔离 Paseo home+本机临时 bare 远端，不推 GitHub 租约 refs。
+  10. D-2/D-6：P1-08 运行时闭包作为共享母版模板经不可变代际审批同步；P-1 可信凭据接口/P-2 单域 relinquish/P-4 密封调用期覆盖先红后绿；收编后 P1-08 既有 49 条测试原样全绿，补充项新增测试先红后绿；不与 P1-08 重复造租约状态机。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/p1-09-lease.test.ts` :: `D-4 入列 area 新建漏传 domain 整批拒绝 DOMAIN_REQUIRED 且零写零租约；未入列 area 旧行为`
+  - `tests/requirements/p1-09-lease.test.ts` :: `A 首次登记入列域获得租约；B 同域被拒且整批零写；A done 释放后 B 成功`
+  - `tests/requirements/p1-09-lease.test.ts` :: `旧无域条目更新放行；首次补 domain 进入租约流程；控制RPC set_status 释放`
+  - `tests/requirements/p1-09-lease.test.ts` :: `插件重启后租约仍在：本机存活会话恢复原租约可继续写，B 仍被拒`
+  - `tests/requirements/p1-09-lease.test.ts` :: `归档立即释放且原文保留；新 runtime 对不在存活集的僵尸释放；权限注入键被 strict schema 拒绝`
+  - `tests/requirements/p1-09-lease.test.ts` :: `未启用/未配置时旧行为完全不变，并如实报告未受保护`
+  - `tests/requirements/p1-09-lease.test.ts` :: `租约已取得但本地落盘失败：补偿释放墓碑、零登记、不留下无租分裂；修复后 B 可登记`
+  - `tests/requirements/p1-09-lease.test.ts` :: `权威不可达：失败关闭 LEASE_AUTHORITY_UNAVAILABLE，零本地写入、零伪造本地锁`
+  - `tests/requirements/p1-09-auto-recovery.test.ts` :: `T1 P0_COMPLETED 宽限边界：等号不动作，超过 1ms 自动产生绑定原预约的待签释放票`
+  - `tests/requirements/p1-09-auto-recovery.test.ts` :: `T2 PAUSED_FOR_P0 票据过期宽限；有效期内或宽限等号绝不提前释放`
+  - `tests/requirements/p1-09-auto-recovery.test.ts` :: `关闭/未启用/dryRun/缺绑定字段/fake SHA/暂停态自带 SHA 一律不自动动作`
+  - `tests/requirements/p1-09-auto-recovery.test.ts` :: `决定不含私钥/签名输出，标题/授权者可配置但不产生任何 I/O`
+- 说明：红基线/绿证据、P1-08 补充项红绿、49 条收编全绿、全套门禁与真机实测证据位于仓外 `artifacts/v14-phase1/p1-09/evidence/`，报告 `artifacts/v14-phase1/p1-09/report-p1-09.md`；证据不入 Git。实现分支 `feat/p1-09-requirement-lease` 基于 v0.8.12 `388acb7c`，只推特性分支，不发版不打 tag 不碰 main/dev。
+
 ## 非目标与显式取舍
 
 - R48 v0.3.2 独立发版时不做自由文本输入且不向子会话/background/非交互会话开放、不含 R50 目标等待；R50 已随 v0.5.0 以 text 纯文字问答、子会话程序级双层硬拦截与目标模式 `waiting_user` 防空转补齐，R196（REQ-32，待随 v0.5.1 发版）进一步补齐客户端目标胶囊待确认投影与单选无障碍 selected；只读会话无 workspace.write 权限时模型退回文字编号列表。
