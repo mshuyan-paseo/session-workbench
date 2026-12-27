@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.11（2026-12-28）
 
 - **feat/qa-panel 终审 r3 收口（2026-12-28，基于 `72209ba` 普通追加，版本保持 `0.8.10`，仅推 `feat/qa-panel`；详见 `REQUIREMENTS.md` REQ-89 / REQ-92）**：
   - **4 项必修一轮根治**：① `F-REV-R191-R3-01`：`sendBatch` 遇新提交 `SEND_UNKNOWN` 时严禁把未落盘新 ID 写入 `activeImageSubmissionRef`，保持恢复按钮精准指向持久化旧账本 ID，不篡改新草稿；② `F-REV-R191-R3-02`：`reserveImageSubmissionOnce` 在 `existing.status === "pending"` 时严禁覆写 `updatedAt`/落盘，且 `ChoiceService` 暴露 `getBatchTransportStartedAt` 与纯图对称、纯图冷重启探测不再依赖 `createdAt < updatedAt`，杜绝 `submit_same` 重置 5 分钟 I-8 看门狗；③ `F-REV-R191-R3-03`：`qa-focus-guards.ts` 同 `messageId` 单调秩守卫在 `qaDoc.revision` 或 `choicesDoc.updatedAt` 严格前进时放行合法的 R184/R185 原样一键重试（`failed → queued/pending`），服务端 `ChoiceService` 统一 `updatedAt: Math.max(now, doc.updatedAt + 1)` 消除同毫秒碰撞；④ `F-REV-R191-R3-04`：`QaCuratedFocusScreen` 接入基于 `metadata` 账本订阅的迟到终态收敛 `useEffect`——迟到 `failed(host_rejected)` 立即解锁改选新方案、迟到 `sent` 立即调用 `applyConfirmedSubmissionCleanup` 自动清理冻结原图与批注快照。
