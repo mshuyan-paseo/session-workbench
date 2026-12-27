@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import contribute from "../../index.server.ts";
+import { GoalEngine } from "../../server/goal/engine.ts";
+import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
-import { ASK_WITHOUT_CARD_GUARD_STATE_KEY, ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX } from "../../shared/ask-without-card.ts";
 import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
@@ -14,6 +15,9 @@ import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
 const BASE = Date.parse("2026-02-04T00:00:00.000Z");
 const MAIN = "main-root";
+const LEGACY_ASK_WAKE_PREFIX = "session-workbench:ask-without-card-wake:";
+const LEGACY_ASK_GUARD_STATE_KEY = "session-workbench-ask-guard";
+const LEGACY_ASK_TITLE = "【提问未发卡 · 自检】";
 const ASK_TEXT = "需要你帮忙确认的两件事：设备管理的显示名称和默认视图。方便时请找蒋澈问一下，其余我继续处理。";
 
 interface Harness {
@@ -265,7 +269,7 @@ test("R134-r3-D4-01 快路径 timeline entries:[null] → 严格校验元素 fai
   }
 });
 
-test("R134-r3-D4-02 快路径 entries 为残缺对象 [{turnId}]（无有效 item）→ 必须 fail-closed 回落完整主路径，真实 R125 纯聊天提醒不得漏发", async () => {
+test("R134-r3-D4-02 快路径 entries 为残缺对象 [{turnId}]（无有效 item）→ 必须 fail-closed 回落完整主路径重读，且退役后零自检投递", async () => {
   const h = await setup();
   try {
     const fault = installOneShotReadFault(h);
@@ -275,9 +279,9 @@ test("R134-r3-D4-02 快路径 entries 为残缺对象 [{turnId}]（无有效 ite
     await finishTurnWithOutcome(h, "t-partial-entry", { kind: "completed" }, ASK_TEXT, stalePayload);
     assert.equal(fault.timelineMalformedOnce, null);
     assert.ok(fault.timelineCalls >= 2, "快路径拒绝无 item 的残缺条目后完整主路径重新读取真实时间线");
-    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX));
-    assert.equal(sends.length, 1, "残缺条目不得被当作完整事实导致真实 R125 漏提醒；回落完整主路径后必须命中并以 askGuardWake 提醒一次");
-    assert.ok(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], "提醒命中后写入去重状态");
+    const legacySends = h.host.sendCalls.filter(call => call.agentId === MAIN && (String(call.messageId).startsWith(LEGACY_ASK_WAKE_PREFIX) || String(call.text).includes(LEGACY_ASK_TITLE)));
+    assert.equal(legacySends.length, 0, "回落完整主路径后也不得投递任何已退役自检提醒");
+    assert.equal(h.host.metadata(MAIN)[LEGACY_ASK_GUARD_STATE_KEY], undefined, "不得写入历史守卫元数据键");
   } finally {
     await h.cleanup();
   }
@@ -292,9 +296,9 @@ test("R134-r3-D4-03 快路径与回落主路径持续读到 entries:[null] → �
     fault.timelineAlwaysNull = true;
     await finishTurnWithOutcome(h, "t-d4-always-null", { kind: "completed" }, ASK_TEXT, stalePayload);
     assert.ok(fault.timelineCalls >= 2, "快路径拒绝后完整主路径也读取到持续畸形的 [null]");
-    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX));
+    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && (String(call.messageId).startsWith(LEGACY_ASK_WAKE_PREFIX) || String(call.text).includes(LEGACY_ASK_TITLE)));
     assert.equal(sends.length, 0, "持续畸形时间线宁可不发提醒，不抛异常");
-    assert.equal(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], undefined, "畸形读取不得写入去重状态");
+    assert.equal(h.host.metadata(MAIN)[LEGACY_ASK_GUARD_STATE_KEY], undefined, "畸形读取不得写入历史守卫元数据键");
   } finally {
     await h.cleanup();
   }
@@ -376,7 +380,7 @@ test("R134-r4-Z2 快路径权威快照矩阵：labels 缺省 / [] / 原始值 / 
   assert.deepEqual(failures, [], `8 类 metadata/labels 缺失或畸形快照必须全部 fail-closed 回落完整主路径处理并发目标；旧实现吞目标明细：${failures.join(" | ")}`);
 });
 
-test("R134-r4-Z1 快路径时间线集合级完备性：合法但仅含 user_message、无任何可用 assistant_message 的残缺回合集必须 fail-closed 回落完整主路径，真实 R125 提醒不得漏发", async () => {
+test("R134-r4-Z1 快路径时间线集合级完备性：合法但仅含 user_message、无任何可用 assistant_message 的残缺回合集必须 fail-closed 回落完整主路径重读，且退役后零自检投递", async () => {
   const h = await setup();
   try {
     const fault = installOneShotReadFault(h);
@@ -386,10 +390,71 @@ test("R134-r4-Z1 快路径时间线集合级完备性：合法但仅含 user_mes
     await finishTurnWithOutcome(h, "t-user-only", { kind: "completed" }, ASK_TEXT, stalePayload);
     assert.equal(fault.timelineMalformedOnce, null, "一次性仅 user_message 的残缺回合集已被快路径读到");
     assert.ok(fault.timelineCalls >= 2, `仅 user_message 无可用 assistant_message 的合法残缺回合集不得走快路径（实际 timelineCalls=${fault.timelineCalls}）`);
-    const sends = h.host.sendCalls.filter(call => call.agentId === MAIN && String(call.messageId).startsWith(ASK_WITHOUT_CARD_WAKE_MESSAGE_PREFIX));
-    assert.equal(sends.length, 1, "回落完整主路径重读含 assistant_message 的真实回合后，真实 R125 纯聊天提醒必须命中一次，不得漏发");
-    assert.ok(h.host.metadata(MAIN)[ASK_WITHOUT_CARD_GUARD_STATE_KEY], "提醒命中后写入去重状态");
+    const legacySends = h.host.sendCalls.filter(call => call.agentId === MAIN && (String(call.messageId).startsWith(LEGACY_ASK_WAKE_PREFIX) || String(call.text).includes(LEGACY_ASK_TITLE)));
+    assert.equal(legacySends.length, 0, "回落完整主路径重读真实回合后，已退役自检提醒绝不再投递");
+    assert.equal(h.host.metadata(MAIN)[LEGACY_ASK_GUARD_STATE_KEY], undefined, "不得写入历史守卫元数据键");
   } finally {
     await h.cleanup();
   }
+});
+
+test("R186-r2 严格快照 labels 校验直测（补 v0.8.6 Z2 盲区）：GoalEngine 快路径权威 refresh 返回 labels 缺省/数组/原始值/null 必须 fail-closed 回落完整主路径处理并发目标", async () => {
+  const cases: Array<{ label: string; snapshot: Record<string, unknown> }> = [
+    { label: "labels-missing", snapshot: { id: MAIN, status: "idle", metadata: {} } },
+    { label: "labels-array", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: [] } },
+    { label: "labels-primitive", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: "x" } },
+    { label: "labels-null", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: null } },
+  ];
+  const failures: string[] = [];
+  for (const entry of cases) {
+    const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+    host.addAgent(MAIN, { status: "idle", provider: "claude", model: "m1", labels: {}, metadata: {} });
+    const tx = new MetadataTransactionManager(host.api.agents);
+    const engine = new GoalEngine({
+      tx, paseo: host.api, clock: host.clock, nonce: () => `r186labels-${entry.label}`, log: () => {},
+      continuationDelayMs: 0, getOpenRequirements: async () => [], getAllRequirements: async () => [],
+    });
+    try {
+      const turnId = `t-labels-${entry.label}`;
+      host.agents.get(MAIN)!.status = "running";
+      host.pushEntries(MAIN, [{
+        turnId, seqStart: 1, timestamp: new Date(BASE).toISOString(),
+        item: { type: "user_message", text: "普通聊天进行中并发新建目标", messageId: `user-${turnId}`, clientMessageId: `user-${turnId}`, source: "user" },
+      }]);
+      const hookAgent = { id: MAIN, provider: "claude", metadata: {}, labels: {}, background: false };
+      await engine.onTurnBefore({ agent: hookAgent, turnId });
+      // 回合进行中宿主 metadata 被并发写入生效目标；快路径的权威 refresh 必须自行识别并回落，不能靠 QA 或陈旧 payload 兜底。
+      host.metadata(MAIN)[GOAL_METADATA_KEY] = structuredClone(concurrentGoal());
+      const realRef = host.api.agents.ref.bind(host.api.agents);
+      let refreshCalls = 0;
+      host.api.agents.ref = ((agentId: string) => {
+        const real = realRef(agentId);
+        if (agentId !== MAIN) return real;
+        return {
+          ...real,
+          refresh: async () => {
+            refreshCalls += 1;
+            if (refreshCalls === 1) return { agent: structuredClone(entry.snapshot) };
+            return await real.refresh();
+          },
+        };
+      }) as typeof host.api.agents.ref;
+      host.pushEntries(MAIN, [{
+        turnId, seqStart: 2, timestamp: new Date(BASE + 100).toISOString(),
+        item: { type: "assistant_message", text: "进度正常完成。", messageId: `assistant-${turnId}` },
+      }]);
+      host.agents.get(MAIN)!.status = "idle";
+      host.agents.get(MAIN)!.attentionReason = "finished";
+      await engine.onTurnAfter({ agent: hookAgent, turnId, outcome: { kind: "completed" } });
+      await settle(60);
+      const goal = host.goal(MAIN);
+      if (goal?.lastTurn?.turnId !== turnId || goal?.lastTurn?.outcome !== "completed") {
+        failures.push(`${entry.label}: goalLastTurn=${JSON.stringify(goal?.lastTurn ?? null)} refreshCalls=${refreshCalls}`);
+      }
+      if (refreshCalls < 2) failures.push(`${entry.label}: refreshCalls=${refreshCalls} (<2)`);
+    } finally {
+      await engine.dispose();
+    }
+  }
+  assert.deepEqual(failures, [], `labels 缺省/数组/原始值/null 的权威 refresh 快照必须由 GoalEngine 自身严格校验 fail-closed 回落完整主路径；删除 labels 校验会走快路径吞掉并发目标：${failures.join(" | ")}`);
 });

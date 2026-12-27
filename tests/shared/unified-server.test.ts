@@ -44,10 +44,11 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 12, "需求/目标(含内部 goal.wake)/批注/R48 多选卡片/R122 问答面板共 10 个 RPC 与订阅");
-  assert.equal(f.settings.length, 1, "R125：经官方 registerSettings 注册一个宿主设置定义");
+  assert.equal(f.handlers.length, 13, "242-SW 热修补齐正式入口需求 live 后共 13 个 RPC 与订阅（需求 control+live/目标含内部 goal.wake/批注/R48 多选卡片/R122+R145 问答）");
+  assert.equal(f.settings.length, 1, "R186：仍经官方 registerSettings 保留同一宿主设置定义（schema 为空对象）");
   assert.equal(f.settings[0].id, "session-workbench");
-  assert.deepEqual(f.settings[0].schema.parse({}), { askWithoutCardGuard: true }, "提问未发卡守卫默认开启");
+  assert.deepEqual(f.settings[0].schema.parse({}), {}, "R186：已退役唯一开关，默认设置不再产出任何字段");
+  assert.deepEqual(f.settings[0].schema.parse({ askWithoutCardGuard: false }), {}, "旧设置中的 askWithoutCardGuard 字段被安全忽略、升级不报错");
   await cleanup();
   for (const name of ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after", "workspace.archive.before"]) {
     assert.ok(f.removed.includes(name), `dispose 必须解除 ${name}`);

@@ -5,12 +5,11 @@ import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { METADATA_KEY as REQUIREMENTS_METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
 import { CHOICES_METADATA_KEY } from "../../shared/choices.ts";
-import { ASK_WITHOUT_CARD_REMINDER_TEXT } from "../../shared/ask-without-card.ts";
 import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
 /**
  * R152：空着需求催派收敛为极低频防遗忘兜底（0 在跑 + 连续静置 300_000 ms），
- * 同时 R112 waiting 卡片失联提醒与 R125 提问未发卡自检保持独立、及时；
+ * 同时 R112 waiting 卡片失联提醒保持独立、及时（R186 起 R125 提问未发卡自检已彻底退役）；
  * 历史 R126 投影/租约 metadata 键静默忽略且不再写回，旧租约绝不抑制提醒。
  */
 
@@ -45,27 +44,6 @@ function baseGoal(extra: Partial<GoalDoc> = {}): GoalDoc {
     baselineTurnId: "seed-turn",
     baselineAt: BASE,
     ...extra,
-  };
-}
-
-/** 最小高精度 ask 候选注入（真实 GoalEngine + R125 outbox 全链路）。 */
-function askGuardForTest(): any {
-  return {
-    onTurnBefore() {},
-    async evaluate(event: any) {
-      const turnId = event?.turnId;
-      if (typeof turnId !== "string" || turnId.length === 0) return null;
-      return {
-        turnId,
-        dedupeKey: `turn:${turnId}`,
-        text: ASK_WITHOUT_CARD_REMINDER_TEXT,
-        matchedRuleIds: ["r152-test"],
-        windowLow: BASE - 1,
-        windowHigh: BASE + 1_000,
-      };
-    },
-    hasObservedPending() { return false; },
-    async dispose() {},
   };
 }
 
@@ -123,7 +101,6 @@ function setup(options: {
   remotes?: RemoteSpec[];
   autoDispatchQueue?: boolean;
   metadataExtra?: Record<string, unknown>;
-  askGuard?: boolean;
   quietIdleMs?: number;
 } = {}): Harness {
   const host = new R57FakeHost({ start: BASE, autoDispatchQueue: options.autoDispatchQueue ?? false });
@@ -142,7 +119,6 @@ function setup(options: {
     log: message => logs.push(message),
     continuationDelayMs: 1500,
     ...(options.quietIdleMs !== undefined ? { requirementWakeQuietIdleMs: options.quietIdleMs } : {}),
-    ...(options.askGuard ? { askGuard: askGuardForTest() } : {}),
     getOpenRequirements: async () => state.items,
     getAllRequirements: async () => state.items,
   });
@@ -266,7 +242,7 @@ test("R152 主控发消息 / 更新需求重置静置起点：此前累计的静
   await flush();
   assert.equal(h.guardSends().length, 1, "从新回合结束起重新静置满 5 分钟才触发");
   assert.ok(h.guardSends()[0]!.text.includes("- R87"));
-  assert.ok(!h.guardSends()[0]!.text.includes("- R86"), "等外部窗口的豁免项不进防遗忘列表");
+  assert.ok(!h.guardSends()[0]!.text.includes("- R86"), "等合适时机的豁免项不进防遗忘列表");
 });
 
 test("R152 更新需求重置静置起点：静置中途 upsert 修改需求后需重新计满 5 分钟", async () => {
@@ -390,21 +366,6 @@ test("R152 独立保留 R112：有子会话在跑且刚结束回合（静置 0ms
 });
 
 // ---------------------------------------------------------------------------
-// ③ R125 提问未发卡自检不受静置门槛限制（独立及时）
-// ---------------------------------------------------------------------------
-
-test("R152 独立保留 R125：静置未满 5 分钟不催派空着需求时，提问未发卡自检仍随普通续跑及时发出", async () => {
-  const h = setup({ items: [req("R90", { title: "静置中的空着需求" })], askGuard: true });
-  await flush();
-  await runNormalMainTurn(h, "t-ask-timely");
-  await flush();
-  const withAsk = h.sends().filter(call => call.text.includes(ASK_WITHOUT_CARD_REMINDER_TEXT));
-  assert.ok(withAsk.length >= 1, "R125 ask 自检必须按原策略及时送达，不被空着需求静置门槛拖延");
-  assert.ok(withAsk.every(call => !call.text.includes(GUARD_HEAD)), "静置未满时空着催派不得顺便搭车");
-  assert.equal(h.goal().requirementWake, undefined, "空着守卫尚未到静置门槛，不写空着提醒状态");
-});
-
-// ---------------------------------------------------------------------------
 // ④ wakeExempt 引擎接线：仅豁免项时到点也彻底静默；清除豁免后才重新进入防遗忘队列
 // ---------------------------------------------------------------------------
 
@@ -412,7 +373,7 @@ test("R152 wakeExempt 引擎：仅有 umbrella/window_wait 豁免项时满 5 分
   const h = setup({
     items: [
       req("R91", { title: "阶段总括父需求", status: "in_progress", wakeExempt: "umbrella" }),
-      req("R92", { title: "等外部窗口发布", status: "pending", wakeExempt: "window_wait" }),
+      req("R92", { title: "等合适时机发布", status: "pending", wakeExempt: "window_wait" }),
     ],
   });
   installActiveCard(h);
@@ -426,7 +387,7 @@ test("R152 wakeExempt 引擎：仅有 umbrella/window_wait 豁免项时满 5 分
   // 清除 R92 的 window_wait 豁免（requirement_upsert wakeExempt:null）：从更新时刻重新计满 5 分钟才兜底。
   h.state.items = [
     req("R91", { title: "阶段总括父需求", status: "in_progress", wakeExempt: "umbrella", revision: 2 }),
-    req("R92", { title: "等外部窗口发布", status: "pending", revision: 2 }),
+    req("R92", { title: "等合适时机发布", status: "pending", revision: 2 }),
   ];
   h.host.metadata(MAIN)[REQUIREMENTS_METADATA_KEY] = {
     version: 1, agentId: MAIN, nextSeq: 100, archivedAt: null, updatedAt: h.host.clock.now(),

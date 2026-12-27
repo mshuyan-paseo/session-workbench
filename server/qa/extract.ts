@@ -71,6 +71,8 @@ export interface NoiseStripResult {
 
 const NOISE_MESSAGE_ID_PREFIXES = [
   "session-workbench:goal-",
+  // R186 历史兼容：R125「提问未发卡 · 自检」提醒已彻底退役且不再投递；仅保留旧 messageId 命名空间识别，
+  // 防止升级前已写入时间线的旧自检消息被当成真实用户输入混进问答栏（最小识别面，绝不用于新提醒）。
   "session-workbench:ask-without-card-wake:",
   "cho-elastic-wake-",
   "cho-remote-wake-",
@@ -100,6 +102,8 @@ export function isKnownInjectedTemplate(text: string): boolean {
   if (/^【(?:会话需求|需求看守|需求提醒|跨会话目标接力)】/.test(trimmed)) {
     return /继续推进|已停滞|未关闭|请继续|执行需求|需求模式|跨会话接力|自动提醒正文|无需重复/.test(trimmed);
   }
+  // R186 历史兼容：同上，仅识别旧版自检模板正文（标题 + 真实模板特征）防止旧消息混进问答栏；
+  // 用户正常提问「【提问未发卡 · 自检】是什么/为什么」没有模板正文特征，必须原样保留。
   if (/^【提问未发卡\s*·\s*自检】/.test(trimmed)) {
     return /漏发卡|request_user_choices|需要发卡|自检提醒|自检正文/.test(trimmed);
   }

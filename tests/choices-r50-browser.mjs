@@ -323,10 +323,14 @@ try {
     await p.waitFor({ state: 'detached', timeout: 5000 });
     assert.equal(await pill(page).count(), 0, 'TTL 到期后胶囊立即退场');
     await page.waitForFunction(() => window.fixture.draftKeys().length === 0);
-    // 时间线原卡保留并显示已过期（不列条目）。
+    // R183：主聊天区时间线收轻为单行浅灰回执条（surface1 轻框约 36~44px），不再展开旧整卡/选项清单。
     const timelineCard = page.locator('[data-testid^="choice-card-"]').first();
-    assert.ok(await timelineCard.getByText('已过期', { exact: true }).isVisible());
+    await timelineCard.getByText('已过期', { exact: true }).waitFor({ state: 'visible' });
+    const expiredHeight = await timelineCard.evaluate(el => el.getBoundingClientRect().height);
+    assert.ok(expiredHeight >= 35.5 && expiredHeight <= 44.5, `已过期回执应约 36px 单行条: ${expiredHeight}`);
     assert.equal(await timelineCard.getByRole('checkbox').count(), 0);
+    assert.equal(await timelineCard.getByRole('button').count(), 0);
+    assert.equal(await timelineCard.locator('textarea, input').count(), 0);
   });
 
   await check('R50 桌面1280: 时间线原卡保留并实时同步提交/撤回状态', async () => {
@@ -348,9 +352,12 @@ try {
     await buttonIn(popCard, '发送所选').click();
     await panel(page).waitFor({ state: 'detached' });
     const submittedCard = timeline.locator('[data-testid^="choice-card-"]').first();
-    assert.ok(await submittedCard.getByText('已提交', { exact: true }).isVisible(), '时间线原卡实时同步已提交');
+    await submittedCard.getByText('✓ 已提交：条目 A：整理发布说明', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await submittedCard.getByRole('checkbox').count(), 0);
-    assert.ok((await submittedCard.innerText()).includes('发送所选 · 1 项'));
+    assert.equal(await submittedCard.getByRole('button').count(), 0);
+    const submittedHeight = await submittedCard.evaluate(el => el.getBoundingClientRect().height);
+    assert.ok(submittedHeight >= 35.5 && submittedHeight <= 44.5, `已提交回执应约 36px 单行条: ${submittedHeight}`);
+    assert.ok(!(await submittedCard.innerText()).includes('发送所选 · 1 项'), 'R183 回执只保留 ✓ 已提交：选项名，不再展开旧式动作/数量摘要');
   });
 
   await check('R110 桌面1280: pending 回传在途时间线显示发送中…而非已提交/发送失败，不提供重试且不计入待确认', async () => {
@@ -367,15 +374,21 @@ try {
     assert.equal(await pill(page).count(), 0, 'pending 已记录选择不再计入待确认胶囊');
     const card = page.locator('[data-testid="timeline-host"] [data-testid^="choice-card-"]').first();
     await card.waitFor({ state: 'visible' });
-    assert.ok(await card.getByText('发送中…', { exact: true }).first().isVisible(), 'pending 必须显示独立发送中状态');
+    await card.getByText('发送中…', { exact: true }).first().waitFor({ state: 'visible' });
     assert.equal(await card.getByText('已提交', { exact: true }).count(), 0, 'pending 绝不可标成已提交完成态');
     assert.equal(await card.getByText('发送失败', { exact: true }).count(), 0, 'pending 不是失败态');
     assert.equal(await card.getByRole('button', { name: '重试', exact: true }).count(), 0, '发送中不提供失败重试入口');
     assert.equal(await card.getByRole('button', { name: '发送所选', exact: true }).count(), 0, '发送中不提供可再次提交的按钮');
     assert.equal(await card.getByRole('checkbox').count(), 0, '发送中历史卡只读');
-    const summary = await card.innerText();
-    assert.ok(summary.includes('发送所选 · 1 项'), '保留原选择摘要');
-    assert.ok(summary.includes('补充说明：保留说明'), '保留原说明摘要');
+    assert.equal(await card.locator('textarea, input').count(), 0, 'R183 主聊天区不再渲染补充说明输入框');
+    const sendingMetrics = await card.evaluate(el => ({ height: el.getBoundingClientRect().height, bg: getComputedStyle(el).backgroundColor, radius: getComputedStyle(el).borderTopLeftRadius, text: el.innerText, pills: el.querySelectorAll('[data-testid^="choice-timeline-action-"]').length }));
+    assert.ok(sendingMetrics.height <= 84, `发送中在途保持紧凑摘要高度: ${sendingMetrics.height}`);
+    assert.equal(sendingMetrics.bg, 'rgb(250, 250, 250)');
+    assert.equal(sendingMetrics.radius, '14px');
+    assert.equal(sendingMetrics.pills, 1, '在途摘要保留唯一「去问答处理 →」药丸供查看进度');
+    assert.equal(await card.getByRole('button', { name: '去问答处理 →', exact: true }).count(), 1);
+    assert.ok(sendingMetrics.text.includes('R110 发件中：保留选择等待回传'));
+    assert.ok(!sendingMetrics.text.includes('发送所选 · 1 项') && !sendingMetrics.text.includes('补充说明：保留说明'), 'R183 在途摘要不再展开旧式选择/说明长摘要');
   });
 
   await check('R50 桌面1280: 归档会话清理草稿并隐藏胶囊', async () => {

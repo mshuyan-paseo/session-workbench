@@ -1,6 +1,5 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
-import { requirementRpc } from "./shared/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
@@ -11,9 +10,8 @@ import { sessionWorkbenchSettings } from "./shared/settings.ts";
 import { MetadataTransactionManager } from "./server/metadata-tx.ts";
 import { GoalEngine, type GoalClock } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
-import { createAskWithoutCardGuard } from "./server/ask-without-card-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
-import { createRequirementHandlers } from "./server/requirements/index.ts";
+import { createRequirementHandlers, registerRequirementRpcs } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
 import { createQaHandlers } from "./server/qa/index.ts";
 import { createQaV3Handlers } from "./server/qa/v3.ts";
@@ -37,12 +35,8 @@ export interface SessionWorkbenchOptions {
     /** 测试注入；真实隔离宿主可用 SESSION_WORKBENCH_TEST_CADENCE 环境缩短，生产缺省全部默认值。 */
     cadence?: GoalCadenceOverrides;
     random?: () => number;
-    /** 测试注入与 GoalEngine/ask 评估器共享的时钟（真实宿主缺省走系统时钟）。 */
+    /** 测试注入 GoalEngine 使用的时钟（真实宿主缺省走系统时钟）。 */
     clock?: GoalClock;
-    /** R125 r2 测试注入：短超时/并发上限。 */
-    askGuardTimeoutMs?: number;
-    askGuardMaxConcurrent?: number;
-    askGuardNow?: () => number;
     /** R152 测试/配置注入：空着需求静置防遗忘兜底阈值（毫秒，默认 300_000）。 */
     requirementWakeQuietIdleMs?: number;
     /** R145 测试注入：问答 v3 时钟/归档根/退避间隔/暂存 TTL/续问窗口/扫描间隔。 */
@@ -76,21 +70,11 @@ export default function contribute(server: PluginServerContext, options: Session
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
   let currentPaseo: PaseoApi | undefined;
-  // R125 r2：官方宿主设置开关（默认开）+ 高精度粗筛评估器；GoalEngine 单一协调本回合全部提醒。
-  // 不注册新钩子/RPC/定时器；ask 评估器只读，pending/送达/重试由 GoalEngine 统一落盘与投递。
-  const settings = server.registerSettings(sessionWorkbenchSettings);
-  const askGuardNow = options.askGuardNow ?? (options.clock ? () => options.clock!.now() : undefined);
-  const askGuard = createAskWithoutCardGuard({
-    settings,
-    log,
-    ...(askGuardNow ? { now: askGuardNow } : {}),
-    ...(options.askGuardTimeoutMs !== undefined ? { timeoutMs: options.askGuardTimeoutMs } : {}),
-    ...(options.askGuardMaxConcurrent !== undefined ? { maxConcurrent: options.askGuardMaxConcurrent } : {}),
-  });
+  // 宿主设置定义保持注册（R186：唯一历史开关已退役，旧设置字段由空 schema 安全忽略）。
+  server.registerSettings(sessionWorkbenchSettings);
   const goal = new GoalEngine({
     tx,
     log,
-    askGuard,
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.requirementWakeQuietIdleMs !== undefined ? { requirementWakeQuietIdleMs: options.requirementWakeQuietIdleMs } : {}),
     // 派单 107-C（R37）：切号守卫——真实切号期间暂缓合成续跑/接力/重试，落定后按需续跑；
@@ -220,8 +204,6 @@ export default function contribute(server: PluginServerContext, options: Session
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       bind(context.paseo);
-      // R125：尽早记录回合起始时钟（纯内存），供回合结束判断卡片 createdAt 是否落在本回合。
-      askGuard.onTurnBefore(event);
       await requirements.turnBefore(event, context);
       await qaV3!.onTurnBefore(event as any);
       await goal.onTurnBefore(event);
@@ -235,8 +217,6 @@ export default function contribute(server: PluginServerContext, options: Session
       // 排在 QA 原子提交之后，目标续跑附带的未闭索引反映本回合累计后的最新停滞轮数。
       await requirements.turnAfter(event, context);
       await goal.onTurnAfter(event);
-      // R125 r2：提问未发卡粗筛与目标续跑/R112 的合并、独立发送、pending 重试全部由
-      // goal.onTurnAfter 内的 GoalEngine reconcile 单一协调，此处不再另发第二条提醒。
     }),
     server.addHook("agent.archive.after", async (event, context) => {
       bind(context.paseo);
@@ -258,7 +238,7 @@ export default function contribute(server: PluginServerContext, options: Session
   // 解除函数必须纳入统一 cleanup，否则重载/停止时钩子泄漏。
   unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
 
-  server.handle(requirementRpc, requirements.control);
+  registerRequirementRpcs(server, requirements);
   server.handle(choicesRpc, async (input, context) => {
     bind(context.paseo);
     return choices.control(input, context);
@@ -319,7 +299,6 @@ export default function contribute(server: PluginServerContext, options: Session
     startupLoop = null;
     await Promise.allSettled(pendingLoops.map(loop => loop.stop()));
     for (const unhook of unhooks) unhook();
-    await askGuard.dispose();
     await qaV3?.dispose();
     await requirements.dispose();
     await choices.dispose();
