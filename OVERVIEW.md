@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.6（2026-12-27）
 
 - **v0.8.6 / R174 r4 公司-笔记本 `89dcd2ec` 复审四项精准边界一轮根治（先红后绿；开发期版本保持 `0.8.5`；基线 `f2ed6d184526db44c5cdac083ab635840e3232f7`，仅改生产/测试/文档并登记已有 scripts）**：① `ChoiceService.reconcileBatchLateSuccess` 入口严格双检当前 runtime 必须仍指向本次迟到同一 attemptId/messageId 且持久化每张卡 messageId 未换号，任一不满足即 no-op，不写回旧 runtime/不改卡/不调用旧 QA hooks；超时失败态运行态保留为归属标记；`promoteBatchSent` 仅在全部卡仍匹配该 messageId 时调用 augmentSent。② 单卡/批量/孤儿 pending 恢复凡复用旧 `messageId` 必复用首次持久化 `submittedAt`，保证 `messageIdSame === true ⇒ textByteIdentical === true`；仅新 ID 生成新时间。③ curated 专注页把未读 `legacy_answer` 纳入同一未完成快照与保留集合，流内显示问题/回答/补充，`✓已读` 或成功底栏发送同步 legacy `qa-answers mark_read` 写回并原位翻已读，退出胶囊归零隐藏，胶囊计数与 v3+legacy_choice+legacy_answer 可见流 1:1。④ legacy `choices.submit` 的 `send_failed` 编辑重试与 `submitBatch` 统一：载荷不同换新 payload-bound ID/新 submittedAt/新载荷，相同则旧 ID+旧时间字节一致。新增 Node `tests/qa/r174-r4-boundary-regressions.test.ts`（基线 1 pass/4 fail，单卡同内容为已有正向控制；实现后 5/5）与真实 Edge `tests/r174-r4-audit-browser.mjs`（两视口 ✓已读/底栏发送共 4 checks，基线 0/4→4/4），登记 `verify:ui`；全量 unit 2186/2186、Vitest 45/506、ui-structure 25/199。详细证据与最终提交见 `REQUIREMENTS.md` REQ-82 与仓外 `artifacts/work-242-sw-v086-r2/report-242-SW-v086-r4.md`。
 - **v0.8.6 / R174 r3 跨机终审 12 项一轮根治（先红后绿；开发期版本保持 `0.8.5`；隔离仓 `artifacts/work-242-sw-v086-r2/repo`，基线 `8b32fb982c295599314691b083b2bd30e3f583fb`，仅改 `package.json` 的 `scripts`）**：
