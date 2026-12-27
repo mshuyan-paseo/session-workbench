@@ -827,32 +827,174 @@ async function fullFormSuite() {
     await shot(page, 'desktop-r183-r2-fullform-error-sanitized.png');
   });
 
-  await check('R183 r2 完整表单-待处理面板: 并发提交首写获胜且只有一条消息，面板按权威 metadata 收敛关闭', async () => {
+  await check('R183 r3 完整表单-双页并发: 两真实 Edge 页各自完整表单选不同选项并用可控延迟重叠提交，仅先写入者生效、只外发一条消息、两页收敛同一回执', async () => {
+    const raceInput = {
+      title: 'R183 r3 双页并发首写',
+      hint: '两个真实页面各自在待处理面板完整表单选择不同选项后真实点击提交',
+      mode: 'multi',
+      allowNote: false,
+      items: [
+        { id: 'opt-1', label: '选项一：今天发布' },
+        { id: 'opt-2', label: '选项二：明天发布' },
+      ],
+      actions: [{ id: 'send_selected', label: '发送所选', kind: 'primary', submitsSelections: true }],
+    };
     await resetLegacyPage();
-    await seedLegacyCards([{ input: makePlainChoicesInput(6) }]);
-    await openLegacyPanel();
-    const res = await page.evaluate(async () => {
+    await seedLegacyCards([{ input: raceInput }]);
+    await page.evaluate(({ input }) => {
       const f = window.fixture;
+      f.mountTimeline([f.toolCallItem('antigravity', input)]);
+    }, { input: raceInput });
+    await openLegacyPanel();
+    const p1Card = legacyCard(page);
+    const p1Choice = p1Card.getByRole('checkbox', { name: '选项一：今天发布', exact: true });
+    await p1Choice.click();
+    assert.equal(await p1Choice.getAttribute('aria-checked'), 'true', '第一页在真实完整表单选择选项一');
+    const page2 = await context.newPage();
+    page2.on('pageerror', error => errors.push(`full-form r3 race page2 pageerror: ${error.stack ?? error.message}`));
+    page2.on('console', msg => { if (msg.type() === 'error') errors.push(`full-form r3 race page2 console.error: ${msg.text()}`); });
+    page2.setDefaultTimeout(10000);
+    await page2.goto(url);
+    await page2.evaluate(({ input }) => {
+      const f = window.fixture;
+      f.qaV3LegacyPillEnabled = true;
+      f.setTheme('light');
+      f.setLayout({ compact: false, platform: 'web' });
+      f.setArchived('a1', false);
+      f.mountTimeline([f.toolCallItem('antigravity', input)]);
+    }, { input: raceInput });
+    await legacyPill(page2).waitFor({ state: 'visible' });
+    await legacyPill(page2).click();
+    await legacyPanel(page2).waitFor({ state: 'visible' });
+    const p2Card = legacyCard(page2);
+    await p2Card.waitFor({ state: 'visible' });
+    const p2Choice = p2Card.getByRole('checkbox', { name: '选项二：明天发布', exact: true });
+    await p2Choice.click();
+    assert.equal(await p2Choice.getAttribute('aria-checked'), 'true', '第二页在真实完整表单选择选项二');
+    assert.ok((await card(page).innerText()).includes('待确认 · 多选 2 项'), '第一页时间线初始为待确认摘要');
+    assert.ok((await card(page2).innerText()).includes('待确认 · 多选 2 项'), '第二页时间线初始为待确认摘要');
+    await page.evaluate(() => {
+      const f = window.fixture;
+      f.submitCalls = [];
       f.sendCalls = [];
-      const [r1, r2] = await Promise.all([
-        f.callChoicesRpc({ agentId: 'a1', action: 'submit', cardId: 'c-1', actionId: 'send_selected', selectedIds: ['opt-1'] }),
-        f.callChoicesRpc({ agentId: 'a1', action: 'submit', cardId: 'c-1', actionId: 'send_selected', selectedIds: ['opt-2'] }),
-      ]);
+      f.delayNextSubmitRpc(2500);
+    });
+    await page2.evaluate(() => {
+      const f = window.fixture;
+      f.submitCalls = [];
+      f.sendCalls = [];
+    });
+    // 两页各自真实点击自己的完整表单「发送所选」；第一页请求被可控延迟 2500ms，第二页请求在延迟窗口内到达并先写入。
+    await actionButton(p1Card, '发送所选').click();
+    await p1Card.getByRole('button', { name: '发送中…', exact: true }).waitFor({ state: 'visible' });
+    const p1InFlight = await page.evaluate(() => ({
+      sends: window.fixture.sendCalls.length,
+      submits: window.fixture.submitCalls.filter(call => call.action === 'submit').length,
+      panelOpen: Boolean(document.querySelector('[data-testid="choices-pending-panel"]')),
+    }));
+    assert.equal(p1InFlight.sends, 0);
+    assert.equal(p1InFlight.submits, 0, '第一页表单点击已进入真实异步提交，但受控延迟使其 RPC 尚未到达写盘');
+    assert.equal(p1InFlight.panelOpen, true);
+    await actionButton(p2Card, '发送所选').click();
+    await page2.waitForFunction(() => document.querySelector('[data-testid^="choice-card-"]')?.innerText.includes('✓ 已提交：选项二：明天发布'));
+    const overlap = await page.evaluate(() => {
+      const f = window.fixture;
+      const doc = JSON.parse(localStorage.getItem('choices.test.meta.a1'))['session-workbench-choices'];
       return {
-        s1: r1.card.submission.selectedIds,
-        s2: r2.card.submission.selectedIds,
         sends: f.sendCalls.length,
         submits: f.submitCalls.filter(call => call.action === 'submit').length,
-        persisted: f.cardDoc('a1').cards['c-1'].submission.selectedIds,
+        persisted: doc.cards['c-1'].submission.selectedIds,
       };
     });
-    assert.deepEqual(res.s1, ['opt-1']);
-    assert.deepEqual(res.s2, ['opt-1'], '第二笔并发提交读到首写获胜结果，不覆盖');
-    assert.deepEqual(res.persisted, ['opt-1']);
-    assert.equal(res.sends, 1, '并发提交只产生一条外发消息');
-    assert.equal(res.submits, 2, '两次并发 RPC 均进入同一按卡串行事务');
+    assert.equal(overlap.sends, 0, '第二页先写入时第一页延迟请求仍在途，尚未外发');
+    assert.equal(overlap.submits, 0, '第二页落盘完成时第一页 RPC 仍未到达写盘 → 两次请求真实重叠');
+    assert.deepEqual(overlap.persisted, ['opt-2'], '第二页（先写入者）的选项二立即成为权威提交');
+    await page.waitForFunction(() => window.fixture.submitCalls.filter(call => call.action === 'submit').length === 1);
+    await page.waitForTimeout(180);
     await legacyPill(page).waitFor({ state: 'detached' });
-    assert.equal(await legacyPanel(page).count(), 0, '首写落盘广播后待处理面板自动关闭');
+    await legacyPill(page2).waitFor({ state: 'detached' });
+    await page.waitForTimeout(120);
+    const readState = async target => target.evaluate(() => {
+      const f = window.fixture;
+      const doc = JSON.parse(localStorage.getItem('choices.test.meta.a1'))['session-workbench-choices'];
+      const el = document.querySelector('[data-testid^="choice-card-"]');
+      return {
+        sends: f.sendCalls.slice(),
+        submits: f.submitCalls.filter(call => call.action === 'submit'),
+        persisted: doc.cards['c-1'].submission.selectedIds,
+        sendFailed: doc.cards['c-1'].submission.sendFailed,
+        receipt: el?.innerText ?? '',
+        timelineButtons: el?.querySelectorAll('[role="button"],button').length ?? -1,
+        height: el?.getBoundingClientRect().height ?? -1,
+        pendingPanel: Boolean(document.querySelector('[data-testid="choices-pending-panel"]')),
+      };
+    });
+    const p1 = await readState(page);
+    const p2 = await readState(page2);
+    assert.equal(p2.sends.length, 1, `先写入的第二页只外发一条消息（actual p2.sends=${p2.sends.length}）`);
+    assert.equal(p1.sends.length, 0, `后到的第一页请求在外发前被首写保护短路，不得产生第二条消息（actual p1.sends=${p1.sends.length}, p2.sends=${p2.sends.length}, p1.persisted=${JSON.stringify(p1.persisted)}, p2.persisted=${JSON.stringify(p2.persisted)}, p1.receipt=${JSON.stringify(p1.receipt.trim())}）`);
+    assert.equal(p2.submits.length, 1);
+    assert.equal(p1.submits.length, 1, '第一页延迟 RPC 在第二页落盘后仍进入只读短路，不覆盖首写');
+    assert.deepEqual(p2.persisted, ['opt-2'], '第二页先写入者生效');
+    assert.deepEqual(p1.persisted, ['opt-2'], '第一页共享存储读到同一先写入结果，未被其选项一覆盖');
+    assert.equal(p1.sendFailed, false);
+    assert.equal(p2.sendFailed, false);
+    const expectedReceipt = '✓ 已提交：选项二：明天发布';
+    assert.equal(p1.receipt.trim(), expectedReceipt, '第一页收敛到先写入者的同一回执');
+    assert.equal(p2.receipt.trim(), expectedReceipt, '第二页收敛到同一回执');
+    assert.equal(p1.timelineButtons, 0);
+    assert.equal(p2.timelineButtons, 0);
+    assert.ok(p1.height >= 35.5 && p1.height <= 44.5, `第一页回执高度应约 36px: ${p1.height}`);
+    assert.ok(p2.height >= 35.5 && p2.height <= 44.5, `第二页回执高度应约 36px: ${p2.height}`);
+    assert.equal(p1.pendingPanel, false);
+    assert.equal(p2.pendingPanel, false);
+    await page.screenshot({ path: join(evidenceDir, 'desktop-r183-r3-two-page-race-page1.png'), fullPage: true });
+    await page2.screenshot({ path: join(evidenceDir, 'desktop-r183-r3-two-page-race-page2.png'), fullPage: true });
+    await page2.close();
+  });
+
+  await check('R183 r3 完整表单-待处理面板: 同一浏览器任务内对同一提交按钮连续两次真实 DOM click（重渲染禁用前）被同步防重入锁挡住，只 1 次提交 RPC、1 条外发消息', async () => {
+    await resetLegacyPage();
+    await page.evaluate(() => {
+      const f = window.fixture;
+      f.submitCalls = [];
+      f.sendCalls = [];
+      f.delayNextSubmitRpc(220);
+    });
+    await seedLegacyCards([{ input: multiInput({ title: 'R183 r3 同任务真实连击防重入' }) }]);
+    await openLegacyPanel();
+    const cardView = legacyCard(page);
+    const sendBtn = actionButton(cardView, '发送所选');
+    const probe = await sendBtn.evaluate(el => {
+      const nativeClicks = [];
+      const capture = event => {
+        nativeClicks.push({ ariaDisabled: el.getAttribute('aria-disabled'), defaultPrevented: event.defaultPrevented });
+      };
+      const snap = label => ({ label, ariaDisabled: el.getAttribute('aria-disabled'), connected: el.isConnected });
+      el.addEventListener('click', capture, true);
+      const states = [snap('before')];
+      // 同一个 evaluate 回调 = 同一个浏览器任务；两次 el.click() 是真实 DOM click 派发（非直接调用组件函数/onPress）。
+      el.click();
+      states.push(snap('after-first-before-second'));
+      el.click();
+      states.push(snap('after-second'));
+      el.removeEventListener('click', capture, true);
+      return { nativeClicks, states };
+    });
+    console.log(`R3_RENTRANCY_PROBE ${JSON.stringify(probe)}`);
+    assert.equal(probe.nativeClicks.length, 2, '同一任务必须真实派发两次 DOM click 事件');
+    await page.waitForFunction(() => window.fixture.sendCalls.length === 1);
+    await legacyPill(page).waitFor({ state: 'detached' });
+    await page.waitForTimeout(280);
+    const state = await page.evaluate(() => ({
+      sends: window.fixture.sendCalls.slice(),
+      submits: window.fixture.submitCalls.filter(call => call.action === 'submit'),
+      pendingPanel: Boolean(document.querySelector('[data-testid="choices-pending-panel"]')),
+    }));
+    assert.equal(state.submits.length, 1, `同任务两次真实 DOM click 只能有 1 次提交 RPC（actual submits=${state.submits.length}, sends=${state.sends.length}, probe=${JSON.stringify(probe)}）`);
+    assert.equal(state.sends.length, 1, `同任务两次真实 DOM click 只能外发一条消息（actual submits=${state.submits.length}, sends=${state.sends.length}, probe=${JSON.stringify(probe)}）`);
+    assert.equal(state.sends[0].messageId, 'session-workbench:choices:a1:c-1');
+    assert.equal(state.pendingPanel, false);
   });
 
   await check('R183 r2 完整表单-待处理面板跨页同步: 第一页完整表单真实提交，第二页实时看到已提交回执', async () => {
