@@ -39,3 +39,4 @@ export function registerQaV3(client: PluginClientContext, runtime?: PluginRuntim
 }
 
 export { QaInboxPill, QaFocusScreen, QaReturnNoticeFooter, QA_FOCUS_SCREEN_ID };
+export { openQaFocus, qaFocusOpenRequest, type QaFocusOpenRequest } from "./open-focus.ts";

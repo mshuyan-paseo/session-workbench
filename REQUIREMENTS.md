@@ -1,6 +1,7 @@
 # 会话工作台 — 原始需求档案
 
 - 插件 ID：`session-workbench`
+- R183 开发记录（2026-12-27，派单 242-SW-r183，个人隔离空间 `pspace_53f4db048c5f_default`，仓外隔离仓 `artifacts/work-242-sw-r183/repo` 分支 `feat/r183-light-timeline-choice-card`，基线 `origin/main = v0.8.6 = 75cca9a9ed2814f6eec3cfee474b92b6be7726a5`，开发期版本保持 `0.8.6`，仅推功能分支，不发版/不安装/不重载/不重启 Paseo，`package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/`shared/private-text-redaction.ts`/脱敏向量零 diff、零新增依赖）：用户真机反馈「苹果霜雾白 S1」主题下主聊天区时间线中 `addTimelineRenderer` 注册的旧式 `ChoiceCard` 又长又丑（限高 `ScrollView` 切掉选项、大块灰底备注/回答输入域、未勾选时主/次方框按钮 `opacity:0.45` 变泥灰块）。按用户拍板「主聊天区里确认卡收轻即可（紧凑摘要 + 一键打开问答面板）」落地 **REQ-83**：① `client/choices/timeline.tsx::registerChoiceTimeline` 在工厂闭包安全捕获 `client.openScreen`（缺省/非函数/抛错全兜底），经新增 `client/qa/open-focus.ts::openQaFocus(openScreen, agentId)`/`qaFocusOpenRequest` → `openQaFocusForAgent(agentId)` 透传 `ChoiceCard`，`client/qa/index.ts` 统一再导出，点击精确发 `{screenId:"session-workbench-qa-focus",params:{agentId}}`。② 新增纯函数 `client/choices/timeline-summary.ts::deriveTimelineChoiceSummary`（`awaiting` 多选/单选/文字副信息、`send_failed` 警示与 `去重试 →`、`sending` 在途「发送中…」、`submitted` `✓ 已提交：选项名`、`resolved`/`expired`/`archived` 回执，未知/缺省安全降级）；重写时间线 `ChoiceCard` 为苹果风紧凑摘要卡：`surface1` + `1px` `border` + `14px` 圆角 + `11×13` 内边距，待处理左侧最多两行 `fontWeight:"600"` `foreground` 标题 + 一行 `foregroundMuted`（失败 `statusDanger` 加粗）副信息，右侧唯一 `borderRadius:999`/`accent` 底/`accentForeground` 字/`minHeight: compact?36:30`/`opacity:1` 药丸，点击一步直达问答专注页；主聊天区彻底移除选项清单、内部限高 `ScrollView`、`下方还有内容`、`TextInput` 与旧式提交/重试方框按钮；终态为单行 `foregroundMuted` 浅灰回执条（`numberOfLines=1`，桌面 36 / 手机 40px，实测 36~44px，零按钮零输入零滚动）；`ChoiceCardSurface` 完整表单与专注页交互零回归，仅 `focusMode` 内输入框/轻切换按钮克制协调为 `surface1` 柔底、`10px` 圆角与清晰字色字重。③ 测试同步升级：新增 `tests/choices/r183-timeline-summary.test.ts`（7 条）、`tests/qa/r183-open-qa-focus.test.ts`（3 条）、`tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx`（7 条，含旧宿主兜底与 `focusMode` 正向守卫），`tests/qa-v3-fixture.jsx` 同时挂载真实 `registerChoiceTimeline` 与真实 `registerQaV3` 以真实 `openScreen` 路由到 `QaFocusScreen`，`tests/choices-browser.mjs` 升级为 R183 桌面 1280 + 手机 390 × 浅/深 41 checks（真实点击直达专注页并验证 8 复选框/备注输入仍可用、终态高度、可读性零违规），`tests/choices-native.mjs` 升级为 17 checks（iOS 紧凑 36pt 药丸命中区/40px 回执/长标题两行/8 组可读性），`tests/choices-r50-browser.mjs` 4 条时间线断言按新契约升级（保留全部弹层完整表单 16/16）；旧 `REQ-26` 中 29 条旧时间线整卡绑定迁移为 R183 新契约绑定并注明完整表单保留于 `ChoiceCardSurface`，未削弱任何安全/状态机/专注页完整交互断言。先红（未改生产 `75cca9a9`，日志 `artifacts/work-242-sw-r183/logs/r183-red-*.log`）：新 Node 单测 0 passed/2 failed（新模块缺失）、新结构 6 failed/1 passed（正向控制）、真实 Edge `choices-browser` 2 passed/39 failed、`choices-native` 1 passed/16 failed、`r50-browser` 在已过期回执高度断言真实失败（旧整卡 70px）；实现后定向全绿：Node 10/10、结构 7/7、Edge `choices-browser` 41/41、`choices-native` 17/17、`r50-browser` 16/16；官方八项门禁经 `test-scheduler.mjs run --label sw-r183 --max-wait 600` 结果与最终 HEAD/报告见仓外 `artifacts/work-242-sw-r183/report-242-SW-r183.md`。
 - 最后更新：`2026-12-27`（2026-12-27 同批在功能分支 `feat/r152-retire-r126-and-quiet-guard` 追加 R156/R157/R158：R156 根治 v3 本地「暂不处理」被旧 `{id:"defer",kind:"secondary"}` 误当显式次动作提交的跨入口矛盾并保留真实业务 secondary；R157 按用户真机体验指令彻底移除 R74/R120 背景「查看背景与依据」、选项「详情 ▸」、说明单行截断/「展开 ▸」与历史详情回看，说明自然多行对齐 Paseo 默认问答卡片，`detail` schema 向后兼容但不再渲染；R158 问答胶囊在待确认与未读清零（`activeCount===0`）时立即自动隐藏，仅剩历史已处理不再常驻灰胶囊；新增 REQ-67/68/69，R74/R120 正式退休，版本仍保持 `0.8.0` 待随 `v0.8.1` 一次发版，仅推功能分支；上一记录：2026-12-27 追加 R152：基于 `origin/main = origin/dev = tag v0.8.0 = ac2b19f32142983adcddf40ed028097dec32fa44` 新建功能分支 `feat/r152-retire-r126-and-quiet-guard`，彻底物理退役已过期的 R126 跨插件需求投影与租约让位耦合，落地总括父需求/等外部窗口 `wakeExempt` 显式免催派豁免，并将空着需求催派收敛为仅在「0 在跑且有明确未豁免需求静置满 300_000ms」时触发的极低频防遗忘兜底（R112/R125 独立及时零回归，R145 QA v3 零改动）；新增 REQ-66 与完整先红后绿测试绑定，版本保持 `0.8.0`，受保护文件零 diff，仅推功能分支；上一记录：2026-12-27 追加 R145 session-workbench 问答面板 v3，详见 REQ-65 与下条开发记录；上一记录：派单 242-SW-r134 / R134：基于 `origin/main = origin/dev = v0.7.4 = 27d48698e9b05620055e3c29ec0444533b982926` 切出功能分支 `feat/r134-242-audit-fixes`，一轮根治 242-A3 深审 5 项 SW-S1/SW-S2/SW-H1/SW-H2/SW-H3；新增 REQ-61 与 22 条测试/真实 UI 绑定，版本保持 `0.7.4`，受保护文件零 diff，不发版/不安装/不重载线上插件/不重启 Paseo。先红：在未改生产代码 `27d48698` 上新增测试真实失败——S1 0/2（2 失败）、S2 结构 0/6（6 失败）与真实浏览器新增 2 checks 在旧代码 21 通过/2 失败、H1 0/4（4 失败，旧 5 活跃目标实测 refresh=20/timeline.refetch=0/setMetadata=5/agents.list=11/hosts.list=5/hosts.client=5/remote agents.list=5，跨重载 seq 写 1 预期 8）、H2 1/3（H2-01 旧守卫仍刷新 1+refetch 1、H2-03 facts 未传 2 失败，回退正控 1 通过）、H3 2/3（旧纯聊天实测 9 只读 RPC = refresh 6 + timeline.refetch 3，≤2 断言失败；R125 与 `/goal` 旧正控通过）。实现后：S1 2/2 + evaluator 6/6；S2 结构 6/6 + R127 既有 8/8 + 真实无头浏览器 23/23（广播延迟 500ms 窗口内快速双击标已读/全部已读仅 1 次 RPC、0 假错）；H1 4/4（5 目标新实测 refresh=5/timeline.refetch=0/setMetadata=0/agents.list=6/hosts.list=0/hosts.client=0/remote agents.list=0，快照 5 次、旧调用 0；旧投影逐字段保留 seq=7，语义变化 seq=8）；H2 3/3（守卫调用期间 refresh=0/refetch=0，自检仍并入唯一目标续跑）；H3 3/3（纯聊天新实测仅 `timeline.refetch=1 + refresh=1 = 2` 只读 RPC、零写入、零 agents.list，R125 命中仍入队一次、worker-role/子会话/后台静默、`/goal` 仍启动 active 并续跑）。全套 `npm test` 与五项静态门禁全 PASS，详见 `artifacts/work-242-sw-r134/report-242-SW-r134.md`（不入 Git）。r2 独立审查 `242-SW-r134-rev` 六项根治与最终门禁见新增 REQ-62（父 `05bae291` 之上追加新提交，版本仍 `0.7.4`）。r3 最终封箱（REQ-63）：父 `c5c0770` 之上追加单笔新提交，D4 快路径 entries 元素结构严格校验、D5 refresh 快照有效 id/status 严格校验、Y4 旧宿主 mark_all_read 降级仅覆盖点击时 targetIds 快照、Z1 released 守卫变异击杀探针；版本仍 `0.7.4`，受保护文件零 diff。r4 最终封箱返工（REQ-64）：父 `54c6a592` 之上追加单笔新提交，新增同源 `isCompleteAskGuardSnapshot` 严格校验 metadata/labels 均为显式自有非数组普通对象（快路径与 isCompleteFacts 共用），补 Z2 8 类畸形矩阵与 Z1 时间线集合级至少 1 条可用 assistant_message 条件；版本仍 `0.7.4`。）
 - R161 + R163 r4 开发记录（2026-12-27，跨机终审唯一修复引入 `F-01c` 单调水位架构根治，同一隔离仓 `artifacts/work-242-sw-r161/repo`，同一分支 `feat/r161-qa-auto-advance-next-topic` 在 `4ce2989c9af8dcb8f5c945c759e626ea5bc57b2e` 之上追加单笔普通 commit，严禁 amend/rebase/force，版本保持 `0.8.1`，受保护文件零 diff，不碰正式仓）：① **主防线（文档级单调世代号整帧丢弃旧快照）**：`client/qa/qa-focus-flow.ts` 的 `QaFocusFlowState` 新增 `highestDocRevision: number`（初始取权威 `qaDoc?.revision`，`leave`/`manualLeave` 重置为 `0`），`viewChanged` 接受可选 `docRevision`；入站有限正整数 `docRevision < state.highestDocRevision` 时直接判定陈旧乱序帧，零副作用原样返回 `state`（不改 `order`/`currentId`、不立墓碑、不提前 `leave`），正常推进单调递增 `highestDocRevision`。② **次防线（仅对确认外部结算/版本抬升离队立墓碑）**：`viewChanged` 缺席循环仅在入站非活跃且满足「`incomingAllRevisions.has(id) && incomingRev > (prevKnownRev ?? 0)`」或「明确包含于 `settledTopicIds`（由 `qa-focus.tsx` 从 `qaDoc.topics` 的 `settledAt !== null` 收集）」之一时才写入 `completedTopics` 墓碑；绝不对早于话题诞生前旧快照中根本不存在的未知缺席话题误立永久墓碑，最新权威三话题返回立刻自愈恢复顺切。先红基线落盘 `logs/r4-red-baseline.log`（`4ce2989c` 上 Node 9 pass/3 fail、真实 Edge 390×844 6 pass/1 fail），修复后全绿（Node 12/12、Edge 7/7）并经官方调度器 `sw-r161-r163-r4` 跑通全套 7 项门禁。
 - R161 + R163 r3 开发记录（2026-12-27，跨机终审唯一阻断 `F-01b` + `W-01` 统一根治，同一隔离仓 `artifacts/work-242-sw-r161/repo`，同一分支 `feat/r161-qa-auto-advance-next-topic` 在 `2351040fa6d77d43c9ca753b012c83e8dbfa40d4` 之上追加单笔普通 commit，严禁 amend/rebase/force，版本保持 `0.8.1`，受保护文件零 diff，不碰正式仓）：`client/qa/qa-focus-flow.ts` 的 `QaFocusFlowState` 新增单调水位 `knownRevisions: ReadonlyMap<string, number>`，`createQaFocusFlow` 接受初始 `revisions`；`viewChanged` 在 `state.seenActive` 为真时，对 `state.order` 中所有离开本次过滤后活跃集的话题（含 `currentId` 及排队中被外部刷掉的旧话题）一律按 `max(incomingAllRevisions, knownPrevRevision, existingTombstone)` 写入 `completedTopics` 墓碑后再执行顺切/离开；`pruneAndFilterActive` 仅当 `revision > completedRevision` 且话题回到活跃集才清墓碑复活（非活跃态修订抬升仅前推墓碑水位防误解封）；`actionSucceeded` 与 `client/qa/qa-focus.tsx` `resolveCompletedRevision` 双重按 `Math.max` 保底，确保异常宿主回执无 `topicRevision` 或倒退 revision 时（W-01）墓碑水位绝不倒退；`qa-focus.tsx` 传入全部已知话题（含 `settledAt !== null` 已结算话题）的 `topicRevisions`；所有 `leave`/`manualLeave` 路径继续清空墓碑与水位。先红基线落盘 `logs/r3-red-baseline.log`（`2351040f` 上 Node 5 pass/4 fail、真实 Edge 390×844 5 pass/1 fail），修复后全绿（Node 9/9、Edge 6/6）并经官方调度器 `sw-r161-r163-r3` 跑通全套 7 项门禁。
@@ -903,6 +904,7 @@
   4. 状态机（派单 161 紧凑简洁设计 + 16:50 追加修正，桌面/手机严格按宿主传入的 `layout.compact` 区分，不靠窗口宽度自判）：awaiting 头部合并为一行（左标题 14/600 最多两行、去掉装饰图标；右灰色「已选 X/Y」，>5 条加无底色文字按钮「全选/清空」，手机热区 ≥40）；有 hint 时紧跟标题间距 2；条目行单行桌面 32 / 手机 40、行距 0、水平内边距 8、圆角 6、16px 实心主题勾/灰色描边勾选框与首行居中对齐、已选不铺灰底（仅桌面悬停/键盘聚焦浅底/焦点框）；多行条目（带说明或换行标题）上下内边距统一为手机 8 / 桌面 6，相邻条目视觉间隔差 ≤4px；长标题自然换行不截断；分组组名 12 灰色、组前 8（首组 0）组后 2；底部按钮桌面 30 / 手机 40、主实心/次描边或无底色/危险用危险色文字、零勾选禁用主按钮并将原因写入无障碍提示（删除“请至少勾选一项后再提交”文本行，勾选前后卡片高度不跳变），服务端同样拒绝零勾选；提交中按钮显示「发送中…」且宽度不跳变、防重复点击；RPC 失败经 `formatDisplayError` 展示中文脱敏错误且零路径泄漏；submitted 收成摘要（头部右侧「已提交」，次行「动作 · N 项 · HH:mm」，所选条目最多 3 行超出「展开全部」，无旧标签/提示；零选纯动作仅显示动作名与时间）；expired/archived 仅标题+右侧状态+一行说明不列条目；send_failed 保留已选摘要 + 红色短句「发送失败」+「重试」（messageId 不变，服务端写脱敏按卡节流 warning）。回传消息固定围栏 `<session-workbench-choices submitted>` + 单行 JSON（cardId/action/selectedIds/submittedAt/messageId）+ 指引。
   5. 入参上限整批拒绝：title≤120、hint≤300、items 1–50（id≤32 字符集 `^[a-z0-9][a-z0-9_-]*$`、label≤160、description≤300）、groups≤8、actions 1–4（label≤40）、ttlHours 1–168；items/actions id 唯一、groupId 必须存在、至少一个 `submitsSelections:true`。每会话保留最近 20 张，超出只淘汰最旧已提交卡、未提交卡绝不淘汰。
   6. 移动端与可读性（派单 161 修订触屏行高：由 44pt 调整为 40pt，依据是本设计条目行与行相连、行距 0 且整行可点；其余可读性与布局门槛均不放宽）：内联时间线条目，卡片圆角 12 / 1px 边框 / 内边距 12 / 区块间距 8 / 无阴影；手机所有可点元素（勾选行、全选/清空、底部动作、展开全部、下方还有内容）高度 ≥40pt；列表滚动容器 `flexShrink:1, minHeight:0`，基于实际测量内容高度与滚动位置判定（桌面最大高度 420、手机 360；超出部分不足 1 行半直接完整显示不出现滚动；仍需滚动且未到底时下沿固定占位显示细分隔线与灰色小字「下方还有内容」，点击向下滚动一屏，滚到底后隐藏且底部按钮不跳动），50 条可滚到底且头部与按钮始终可见、390 宽不溢出；浅/深真实主题下全部状态可见文字 WCAG 对比度达标（正文 ≥4.5:1、次要 ≥3:1）；键盘 Tab/空格可操作。测试默认证据目录收回 `tmpdir()`，收尾采用 5s 有界超时 + SIGKILL + `closeAllConnections`。
+  7. R183（派单 242-SW-r183）主聊天区时间线收轻修订：时间线 `ChoiceCard` 不再内联渲染上述整卡表单/选项清单/内部限高滚动/备注或回答输入框/旧式提交与重试方框按钮，改为苹果风紧凑摘要卡 + 一键直达问答专注页（完整设计、先红后绿与真实 Edge 证据见 REQ-83）；上述多选/单选/文字问答完整交互、草稿、提交与可读性契约整体保留在 `ChoiceCardSurface`（问答专注页 `focusMode=true` / 待确认面板）并继续由 `tests/choices-r50-browser.mjs`、`tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` 等既有与新增真实/结构测试覆盖，安全与状态机断言零削弱。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/choices/contract.test.ts` :: `schema: 合法最小卡片通过`
@@ -939,35 +941,29 @@
   - `tests/choices/service.test.ts` :: `submit: 提交类动作零勾选服务端拒绝（不只客户端禁用）`
   - `tests/choices/service.test.ts` :: `submit: 发送失败写脱敏 warning 日志且按卡节流`
   - `tests/choices/service.test.ts` :: `dispose: 共享 MetadataTransactionManager 不被 choices.dispose 提前销毁`
-  - `tests/choices-browser.mjs` :: `桌面: Antigravity mcp 形态渲染日报多选卡片（标题+2 分组+8 勾选行且全部可见无截断）`
-  - `tests/choices-browser.mjs` :: `桌面: 紧凑行高 32±1、行间距 0、勾选框可区分且已选行不铺灰底、按钮左右内边距≥10px、可见边框`
-  - `tests/choices-browser.mjs` :: `桌面: 勾选前后卡片高度不变；零勾选禁用主按钮并写入无障碍提示`
-  - `tests/choices-browser.mjs` :: `桌面: 头部单行「已选 X/Y」+「全选/清空」无底色文字按钮`
-  - `tests/choices-browser.mjs` :: `桌面: DSH name 形态渲染卡片与长标题自然换行不溢出`
-  - `tests/choices-browser.mjs` :: `桌面: 勾选切换（真实点击）与键盘 Tab/空格操作`
-  - `tests/choices-browser.mjs` :: `桌面: 提交中显示「发送中…」且按钮宽度不跳变、防重复点击`
-  - `tests/choices-browser.mjs` :: `桌面: 提交后收成紧凑摘要（含 3 行折叠与「展开全部」、无旧标签与提示）`
-  - `tests/choices-browser.mjs` :: `桌面: 纯动作「今天不发」仅显示动作名与时间，不携带勾选`
-  - `tests/choices-browser.mjs` :: `桌面: 超出不足 1 行半（14 条=448px < 420+48）直接完整显示，不出现滚动与提示`
-  - `tests/choices-browser.mjs` :: `桌面: 恰好落在行边界仍需滚动时显示分隔线+「下方还有内容」，点击滚一屏，到底隐藏且按钮不跳动`
-  - `tests/choices-browser.mjs` :: `桌面: 50 项长列表最大高度 420 显示「下方还有内容」，点击可滚、滚到底提示消失且按钮不跳动`
-  - `tests/choices-browser.mjs` :: `桌面: 已过期只读（标题+右侧状态+一行说明，不列条目）`
-  - `tests/choices-browser.mjs` :: `桌面: 会话已归档只读（标题+右侧状态+一行说明，不列条目）`
-  - `tests/choices-browser.mjs` :: `桌面: 发送失败保留已选摘要、红色短句「发送失败」、按钮「重试」（messageId 不变）`
-  - `tests/choices-browser.mjs` :: `桌面: 提交 RPC 报错经 formatDisplayError 脱敏展示且零路径泄漏`
-  - `tests/choices-browser.mjs` :: `桌面: 并发提交首写获胜，仅一条消息`
-  - `tests/choices-browser.mjs` :: `桌面: 跨页同步（第二页见已提交态）`
-  - `tests/choices-browser.mjs` :: `手机: 行高 40±1、行间距 0、所有可点元素高度≥40px`
-  - `tests/choices-browser.mjs` :: `手机: 渲染+勾选+全选+提交+展开全部全链路（含可点热区≥40）`
-  - `tests/choices-browser.mjs` :: `手机: 多行条目（带说明/换行标题）上下内边距统一为 8，相邻条目视觉间隔差≤4px`
-  - `tests/choices-browser.mjs` :: `手机: 超出不足 1 行半（10 条=400px < 360+60）直接完整显示，不出现滚动与提示`
-  - `tests/choices-browser.mjs` :: `手机: 50 条长列表最大高度 360 显示「下方还有内容」（高≥40），滚到底隐藏且按钮不跳动`
-  - `tests/choices-browser.mjs` :: `手机: 卡片与长标题不溢出 390 窄屏 viewport`
-  - `tests/choices-native.mjs` :: `原生: 勾选行触控命中区 40±1pt 且行间距 0（派单 161 紧凑设计）`
-  - `tests/choices-native.mjs` :: `原生: 全部可点按钮命中区 ≥40pt（含全选与底部动作）`
-  - `tests/choices-native.mjs` :: `原生: 滚动容器 flexShrink:1/minHeight:0/maxHeight:360（不塌陷，含下方还有内容提示）`
-  - `tests/choices-native.mjs` :: `原生: 长列表滚到底末条可见且提示消失按钮不跳动`
-  - `tests/choices-native.mjs` :: `原生: 窄屏卡片不溢出且提交摘要完整`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 主聊天区待处理多选长卡收轻为苹果风紧凑摘要（surface1/1px/14px/11×13、高度≤84、仅一个 accent 去问答处理药丸）`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 50 项长列表零内部 ScrollView/零「下方还有内容」，摘要保持单卡紧凑不裁切`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 单选显示「待确认 · 单选 3 项」、文字问答显示「待回答 · 文字问答」，文字模式也无输入框且药丸不灰`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 点击「去问答处理 →」经真实 openScreen 闭包打开问答专注页，页内完整 ChoiceCardSurface（8 复选框/备注输入/可勾选）零回归`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: send_failed 显示浅红「发送失败 · 点右侧重试」+「去重试 →」药丸，点击直达问答专注页可编辑重试，零旧式摘要/提交按钮`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 终态 submitted/resolved/expired 收为单行浅灰回执条（surface1 轻框、36~44px、零按钮零滚动零输入）`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: archived 会话归档收为单行「会话已归档」回执条，不占半屏无按钮`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: sending 在途只显示「发送中…」紧凑摘要，不显示已提交/发送失败/旧式提交重试按钮`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: metadata 实时广播——pending 摘要可即时变为 send_failed 警示态并再收敛为已提交回执`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 主聊天区待处理多选收轻为紧凑摘要，药丸触控高度 36px/圆角999/accent 底色 opacity 1，无内部滚动/输入框/选项清单/横溢`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 50 项长列表摘要仍单屏紧凑零内部滚动；单选/文字问答副信息正确且文字模式零输入框`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 真实点按「去问答处理 →」经 openScreen 打开问答专注页，页内完整 ChoiceCardSurface 选项/备注表单可用且无横溢`
+  - `tests/choices-browser.mjs` :: `R183 手机390: send_failed 浅红警示副信息 + 高 36px「去重试 →」药丸点按直达专注页可编辑重试，零旧式灰块`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 终态 submitted/resolved/expired 收为 40px 单行浅灰回执条，零按钮零输入零滚动零横溢`
+  - `tests/choices-browser.mjs` :: `R183 手机390: archived 与 sending 状态正确——归档收 40px「会话已归档」回执，在途仅「发送中…」紧凑摘要`
+  - `tests/choices-native.mjs` :: `原生: 待处理摘要紧凑高度≤84、药丸命中区高度 36pt/圆角999/accent 底且 opacity 1，零选项/零内部滚动/零输入框`
+  - `tests/choices-native.mjs` :: `原生: 50 项长列表不再出现内部滚动容器/下方还有内容，整卡保持单屏紧凑一次可见`
+  - `tests/choices-native.mjs` :: `原生: 单选/文字问答副信息正确，文字模式无回答输入框；所有待处理药丸触控高度≥36pt`
+  - `tests/choices-native.mjs` :: `原生: 发送失败显示浅红「发送失败 · 点右侧重试」+ 36pt「去重试 →」药丸，无旧式摘要/方框重试按钮`
+  - `tests/choices-native.mjs` :: `原生: 真实点按「去问答处理 →」经官方 openScreen 直达问答专注页，页内完整选项/备注/提交表单与手机热区零回归`
+  - `tests/choices-native.mjs` :: `原生: 终态 submitted/resolved/expired 均收为 40±4px 单行浅灰回执条（零按钮/零输入/零滚动），长选中项单行省略不撑半屏`
+  - `tests/choices-native.mjs` :: `原生: archived 归档回执 40px、sending 在途仍为紧凑摘要「发送中…」不冒充终态`
+  - `tests/choices-native.mjs` :: `原生: 长标题最多两行且不溢出 390 窄屏，副信息保持单行，卡片整体高度≤84`
   - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
 
 ### REQ-27：需求清单按剩余工作量最小优先、依赖须有代码依据、被等需求关闭后自动解除、一次只提示下一个该关闭哪项（派单 169 / R66）
@@ -3019,6 +3015,64 @@
   - `tests/r174-r4-audit-browser.mjs` :: `R174-r4 #3a v3+legacy_answer`
   - `tests/r174-r4-audit-browser.mjs` :: `R174-r4 #3b v3+legacy_answer`
 - 说明：红基线在未改生产 `f2ed6d18` 上落盘 `logs/r4-red-node-audit.log`（5 条中 **4 failed / 1 passed**：单卡同内容正向控制旧实现已满足，批量同内容、孤儿恢复、旧迟到隔离、legacy 编辑四项真实失败）与 `logs/r4-red-browser-audit.log`（**0 passed / 4 failed**：两视口均报 legacy_answer 问题/正文不可见，胶囊先为 `问答 · 2`）。实现后 Node **5/5**、真实 Edge **4/4**；全量 unit **2186/2186**。最终官方八项门禁计数、提交 SHA 与日志索引见仓外 `artifacts/work-242-sw-v086-r2/report-242-SW-v086-r4.md`。
+
+### REQ-83：R183 `session-workbench v0.8.7` 将主聊天区时间线确认卡收轻为极简苹果风紧凑摘要 + 一键直达问答面板（派单 242-SW-r183）
+- 状态：`active`
+- 来源：用户真机反馈（2026-12-27，配「苹果霜雾白 S1」浅色主题）：主聊天区时间线里通过 `addTimelineRenderer` 渲染的旧式确认卡 `ChoiceCard` 又长又丑——内套限高滚动框切掉选项、带大块灰底输入域，未勾选时两个方框按钮用 `opacity:0.45` 把深钛墨主色变成发脏的泥灰块；用户明确拍板「问答面板已经非常好用，主聊天区里的确认卡收得更轻即可（紧凑摘要 + 一键打开问答面板）」。
+- 原始需求：主聊天区时间线 `ChoiceCard` 收轻为苹果风紧凑摘要 + 一键直达问答面板；透传 `openScreen` 能力；待处理只保留精简标题/极轻副信息/唯一圆润 accent 药丸，终态收为单行浅灰回执条；彻底移除主聊天区选项清单、内部滚动、输入框与旧式方框按钮；问答专注页内完整 `ChoiceCardSurface` 表单交互零回归。
+- 验收场景与真实宿主契约：
+  1. **透传 `openScreen`（`client/choices/timeline.tsx` + `client/qa/open-focus.ts` + `client/qa/index.ts`）**：`registerChoiceTimeline` 注册 `addTimelineRenderer` 时在工厂闭包安全捕获 `client.openScreen`（`this` 绑定、缺省/非函数保持 undefined），经 `openQaFocus(openScreen, agentId)` → `openQaFocusForAgent(agentId)` 回调透传给 `ChoiceCard`；`openQaFocus` 仅接受非空字符串 `agentId`，精确发出 `{ screenId: "session-workbench-qa-focus", params: { agentId } }` 返回 true；极端老宿主无 `openScreen`/非函数/空 `agentId` 返回 false，宿主路由抛错被吞掉返回 false，绝不拖垮时间线渲染；`client/qa/index.ts` 统一再导出 `openQaFocus`/`qaFocusOpenRequest`。
+  2. **待处理态紧凑摘要（`awaiting` / `send_failed`，纯函数 `deriveTimelineChoiceSummary` + 时间线 `ChoiceCard`）**：容器主题语义色 `surface1` 底色 + `1px` `c.border` + `14px` 圆角 + 垂直 `11px`/水平 `13px` 内边距 + `flexDirection:row` 居中；左侧最多两行标题 `fontWeight:"600"` `c.foreground` + 单行 `c.foregroundMuted` 副信息：多选 `待确认 · 多选 N 项`、单选 `待确认 · 单选 N 项`、文字问答 `待回答 · 文字问答`；`send_failed` 副信息 `发送失败 · 点右侧重试` 用 `c.statusDanger` 加粗；右侧唯一圆润药丸 `borderRadius:999`、`backgroundColor:c.accent`、文字 `c.accentForeground`、`minHeight: compact ? 36 : 30`、实测桌面高 30px / 手机高 36px、`opacity:1` 无禁用泥灰态，文案 `去问答处理 →`（失败时 `去重试 →`），点击直接调用 `openQaFocus(agentId)` 一步直达本会话问答专注页；主聊天区零选项清单、零内部 `ScrollView`/「下方还有内容」、零 `TextInput`（备注/回答/快捷推荐全移除）、零旧式提交/重试/全选/展开按钮，50 项长列表摘要仍保持单卡紧凑且无裁切无横溢。
+  3. **终态单行浅灰回执条（`submitted` / `resolved` / `expired` / `archived`）**：`surface1` 轻框 + `1px` `c.border` + `14px` 圆角，单行 `c.foregroundMuted` `numberOfLines=1` 省略（`minHeight: compact ? 40 : 36`，真实 Edge 实测桌面 36px / 手机 40px 落在约 36~44px 区间，绝不占半屏）；`submitted` 文本 `✓ 已提交：选项名`（多选按原选中顺序以 `、` 连接全部标签并首行化；纯文字问答取回答正文空白折叠单行；纯动作取动作名）；`resolved` 映射 `已撤回` / `已在聊天中回答` / `已被新卡片取代`（未知原因回退 `已撤回`）；`expired` 为 `已过期`；`archived` 为 `会话已归档`；零按钮零输入零嵌套滚动，metadata 广播实时从 pending 警示态/已提交回执切换。
+  4. **`sending` 在途绝不冒充终态**：保持紧凑摘要卡显示标题 + accent 副信息 `发送中…` + 同款药丸 `去问答处理 →`（`opacity:1`），绝不显示 `✓ 已提交`/`发送失败`/旧式选择与说明长摘要/提交或重试方框按钮，R110 在途语义与 `messageId` 状态机零改动。
+  5. **问答专注页 `ChoiceCardSurface`（`focusMode=true`）完整交互零回归**：三模式选项清单、单选互斥、复选/备注/回答 `TextInput`、显式业务 secondary 轻切换、草稿与主/次提交能力全部保留；仅在 `focusMode` 内把备注/回答输入框与轻切换按钮克制协调为 `surface1` 柔底、`10px` 圆角与更清晰的 `foreground`/`accent` 字重层次，浅色苹果主题更协调且不破坏既有布局断言；真实 Edge 点击时间线药丸打开的真实 `QaFocusScreen` 中 8 个复选框、备注输入框可真实勾选/键入，`pending`/`send_failed` 回执路径保持可编辑重试。
+  6. **测试与文档同步**：新增 Node 纯函数/回调单测、UI 结构回归与真实 Edge 桌面 1280 + 手机 390 × 浅/深验证；`choices-browser`/`choices-native` 旧时间线整卡用例按新契约升级为紧凑摘要 + 零嵌套滚动 + 零泥灰方框 + 真实点击直达专注页 + 终态单行回执 + 可读性断言，`choices-r50-browser` 仅同步 4 条时间线断言（其弹层完整 `ChoiceCardSurface` 全部保留）；`REQ-26` 旧时间线绑定迁移至 R183 真实门禁，安全/状态机/专注页完整交互断言零削弱；`OVERVIEW.md` 顶部唯一 `### Unreleased` 与 `REQUIREMENTS.md` 同步，版本保持 `0.8.6`、受保护文件零 diff。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: awaiting 多选/单选/文字问答各自输出极简副信息与统一去问答处理药丸`
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: send_failed 使用醒目警示副信息「发送失败 · 点右侧重试」与去重试药丸`
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: sending 仍在途——只显示发送中…，绝不冒充已提交/发送失败/终态回执`
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: submitted 收敛为单行「✓ 已提交：选项名」回执（多选取全部选中标签）`
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: submitted 纯文字问答/纯动作回执分别取回答正文首行化与动作名`
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: resolved 撤回/已答/被取代、expired 与 archived 全部极简单行回执`
+  - `tests/choices/r183-timeline-summary.test.ts` :: `R183 摘要: 缺省/未知字段安全降级——默认多选、空选中回退动作名、未知 resolved 原因回退已撤回`
+  - `tests/qa/r183-open-qa-focus.test.ts` :: `R183 openQaFocus: 一步调用 openScreen 打开当前 agentId 的问答专注页且只传 agentId`
+  - `tests/qa/r183-open-qa-focus.test.ts` :: `R183 openQaFocus: 极端老宿主无 openScreen/非函数/空 agentId 一律安全返回 false 零抛错`
+  - `tests/qa/r183-open-qa-focus.test.ts` :: `R183 openQaFocus: openScreen 抛错被吞掉返回 false，绝不拖垮主时间线渲染`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 待处理多选: 真实 registerChoiceTimeline 闭包透传 openScreen；紧凑摘要卡 surface1/14px/11×13、无嵌套滚动/无输入框/无泥灰方框，点药丸一步打开问答专注页`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 单选/文字问答副信息: 单选显示「待确认 · 单选 3 项」，文字问答显示「待回答 · 文字问答」，均无输入框/选项/内部滚动`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 发送失败: 醒目浅红副信息「发送失败 · 点右侧重试」+「去重试 →」药丸仍直达问答专注页重试，不再有旧式摘要/重试按钮`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 终态回执: submitted/resolved/expired/archived 收为单行浅灰回执条（surface1 轻框，桌面 36px / 手机 40px），零按钮零滚动零输入`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 发送中在途: 仍为紧凑摘要并显示「发送中…」，绝不显示已提交/发送失败/旧式提交或重试按钮`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 极端老宿主兜底: 无 openScreen 或 openScreen 抛错时点击药丸安全不崩、样式不灰不禁用`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 守卫 问答专注页完整 ChoiceCardSurface（focusMode=true）零回归：仍渲染完整选项清单、备注输入框与全部交互`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 主聊天区待处理多选长卡收轻为苹果风紧凑摘要（surface1/1px/14px/11×13、高度≤84、仅一个 accent 去问答处理药丸）`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 50 项长列表零内部 ScrollView/零「下方还有内容」，摘要保持单卡紧凑不裁切`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 单选显示「待确认 · 单选 3 项」、文字问答显示「待回答 · 文字问答」，文字模式也无输入框且药丸不灰`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 点击「去问答处理 →」经真实 openScreen 闭包打开问答专注页，页内完整 ChoiceCardSurface（8 复选框/备注输入/可勾选）零回归`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: send_failed 显示浅红「发送失败 · 点右侧重试」+「去重试 →」药丸，点击直达问答专注页可编辑重试，零旧式摘要/提交按钮`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: 终态 submitted/resolved/expired 收为单行浅灰回执条（surface1 轻框、36~44px、零按钮零滚动零输入）`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: archived 会话归档收为单行「会话已归档」回执条，不占半屏无按钮`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: sending 在途只显示「发送中…」紧凑摘要，不显示已提交/发送失败/旧式提交重试按钮`
+  - `tests/choices-browser.mjs` :: `R183 桌面1280: metadata 实时广播——pending 摘要可即时变为 send_failed 警示态并再收敛为已提交回执`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 主聊天区待处理多选收轻为紧凑摘要，药丸触控高度 36px/圆角999/accent 底色 opacity 1，无内部滚动/输入框/选项清单/横溢`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 50 项长列表摘要仍单屏紧凑零内部滚动；单选/文字问答副信息正确且文字模式零输入框`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 真实点按「去问答处理 →」经 openScreen 打开问答专注页，页内完整 ChoiceCardSurface 选项/备注表单可用且无横溢`
+  - `tests/choices-browser.mjs` :: `R183 手机390: send_failed 浅红警示副信息 + 高 36px「去重试 →」药丸点按直达专注页可编辑重试，零旧式灰块`
+  - `tests/choices-browser.mjs` :: `R183 手机390: 终态 submitted/resolved/expired 收为 40px 单行浅灰回执条，零按钮零输入零滚动零横溢`
+  - `tests/choices-browser.mjs` :: `R183 手机390: archived 与 sending 状态正确——归档收 40px「会话已归档」回执，在途仅「发送中…」紧凑摘要`
+  - `tests/choices-native.mjs` :: `原生: 待处理摘要紧凑高度≤84、药丸命中区高度 36pt/圆角999/accent 底且 opacity 1，零选项/零内部滚动/零输入框`
+  - `tests/choices-native.mjs` :: `原生: 50 项长列表不再出现内部滚动容器/下方还有内容，整卡保持单屏紧凑一次可见`
+  - `tests/choices-native.mjs` :: `原生: 单选/文字问答副信息正确，文字模式无回答输入框；所有待处理药丸触控高度≥36pt`
+  - `tests/choices-native.mjs` :: `原生: 发送失败显示浅红「发送失败 · 点右侧重试」+ 36pt「去重试 →」药丸，无旧式摘要/方框重试按钮`
+  - `tests/choices-native.mjs` :: `原生: 真实点按「去问答处理 →」经官方 openScreen 直达问答专注页，页内完整选项/备注/提交表单与手机热区零回归`
+  - `tests/choices-native.mjs` :: `原生: 终态 submitted/resolved/expired 均收为 40±4px 单行浅灰回执条（零按钮/零输入/零滚动），长选中项单行省略不撑半屏`
+  - `tests/choices-native.mjs` :: `原生: archived 归档回执 40px、sending 在途仍为紧凑摘要「发送中…」不冒充终态`
+  - `tests/choices-native.mjs` :: `原生: 长标题最多两行且不溢出 390 窄屏，副信息保持单行，卡片整体高度≤84`
+  - `tests/choices-r50-browser.mjs` :: `R50 桌面1280: 卡片过期自动退场——胶囊按时消失、草稿清理，时间线显示已过期`
+  - `tests/choices-r50-browser.mjs` :: `R50 桌面1280: 时间线原卡保留并实时同步提交/撤回状态`
+  - `tests/choices-r50-browser.mjs` :: `R110 桌面1280: pending 回传在途时间线显示发送中…而非已提交/发送失败，不提供重试且不计入待确认`
+- 先红后绿与证据：未改生产 `75cca9a9ed2814f6eec3cfee474b92b6be7726a5` 上新增 Node 单测因新模块缺失 0 passed/2 failed、新增 UI 结构 6 failed/1 passed（focusMode 正向控制）、真实 Edge `choices-browser` 2 passed/39 failed、`choices-native` 1 passed/16 failed、`choices-r50-browser` 旧整卡已过期高度 70px 真实失败；实现后定向全绿 Node 10/10、结构 7/7、真实 Edge `choices-browser` 41/41、`choices-native` 17/17、`choices-r50-browser` 16/16。仓外日志 `artifacts/work-242-sw-r183/logs/r183-red-*.log` 与绿色证据/截图、官方门禁输出及详版报告见 `artifacts/work-242-sw-r183/report-242-SW-r183.md`（不入 Git）。
 
 ## 非目标与显式取舍
 

@@ -8,6 +8,7 @@ import { formatDisplayError } from "../../shared/sanitize.ts";
 import { useMultilineInputAutosize } from "../qa/use-multiline-input-autosize.ts";
 import { deriveRenderView, useChoicesDoc } from "./choices-view.ts";
 import { choiceDraftKey, clearChoiceDraft, defaultChoiceDraft, pruneChoiceDrafts, setChoiceDraft, useChoiceDraft, type ChoiceDraft } from "./draft-store.ts";
+import { deriveTimelineChoiceSummary, type TimelineChoicePendingSummary } from "./timeline-summary.ts";
 
 /** transformer 产出的插件条目数据（提交态由 useAgent 响应式读取，不烘焙于此）。 */
 export interface ChoiceTimelineData {
@@ -853,11 +854,11 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   lineHeight: lineH,
                   borderWidth: 1,
                   borderColor: c.border,
-                  borderRadius: 8,
+                  borderRadius: focusMode ? 10 : 8,
                   paddingHorizontal: 10,
                   paddingVertical: compact ? 10 : 8,
                   textAlignVertical: "top",
-                  backgroundColor: c.surface0,
+                  backgroundColor: focusMode ? c.surface1 : c.surface0,
                   opacity: interactiveNow && !busy ? 1 : 0.65,
                 }}
               />
@@ -969,11 +970,11 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   lineHeight: lineH,
                   borderWidth: 1,
                   borderColor: c.border,
-                  borderRadius: 8,
+                  borderRadius: focusMode ? 10 : 8,
                   paddingHorizontal: 10,
                   paddingVertical: compact ? 8 : 6,
                   textAlignVertical: "top",
-                  backgroundColor: c.surface0,
+                  backgroundColor: focusMode ? c.surface1 : c.surface0,
                   opacity: interactiveNow && !busy ? 1 : 0.65,
                 }}
               />
@@ -1045,16 +1046,16 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   minHeight: compact ? 40 : 32,
                   paddingHorizontal: 10,
                   paddingVertical: compact ? 8 : 5,
-                  borderRadius: 8,
+                  borderRadius: focusMode ? 10 : 8,
                   borderWidth: 1,
                   borderColor: active ? c.accent : c.border,
-                  backgroundColor: active ? c.surface2 : (pressed ? c.surface1 : "transparent"),
+                  backgroundColor: active ? c.surface2 : (pressed || focusMode ? c.surface1 : "transparent"),
                   justifyContent: "center",
                   alignItems: "center",
                   opacity: busy ? 0.55 : 1,
                 })}
               >
-                <Text style={{ color: active ? c.accent : c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: active ? "600" : "400" }}>
+                <Text style={{ color: active ? c.accent : (focusMode ? c.foreground : c.foregroundMuted), fontSize: sm, lineHeight: smLineH, fontWeight: active ? "600" : (focusMode ? "500" : "400") }}>
                   {action.label}
                 </Text>
               </Pressable>
@@ -1072,12 +1073,25 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   );
 }
 
+export interface ChoiceTimelineCardProps extends PluginTimelineItemProps<ChoiceTimelineData> {
+  /**
+   * R183：由 registerChoiceTimeline 工厂闭包注入的唯一宿主动作——打开当前 agentId 的问答专注页。
+   * 极端老宿主没有 openScreen 时可缺省；点击药丸安全无操作、绝不崩溃。
+   */
+  openQaFocus?: (agentId: string) => void;
+}
+
 /**
- * 多选/单选/文字问答卡片时间线渲染组件（通道 A，R48 派单 161 紧凑设计 + R50 三模式合一扩展）。
- * 桌面/手机严格按宿主传入的 `layout.compact` 区分，不靠窗口宽度自判；提交态经 useAgent 响应式读取
- * metadata 权威文档，时间线保留历史原卡并实时同步已提交/撤回/过期/归档状态。
+ * R183 主聊天区时间线 ChoiceCard（苹果风极简紧凑摘要 + 一键直达问答面板）。
+ *
+ * 主聊天区彻底不再承载完整表单：没有选项清单、内部限高 ScrollView、补充说明/回答 TextInput 与旧式
+ * 主/次提交方框按钮。待处理（awaiting / send_failed）只显示精简标题、一行浅灰/浅红副信息与一个圆润
+ * accent 药丸，点击经 openQaFocus(agentId) 一步直达本次问答专注页；sending 仅显示「发送中…」紧凑摘要；
+ * submitted / resolved / expired / archived 收敛为单行浅灰回执条。完整交互仍由问答专注页与待确认面板内
+ * 的 ChoiceCardSurface 原样提供，本组件绝不改动其实现。
+ * 状态仍经 useAgent 响应式读取 metadata 权威文档并实时同步；桌面/手机由宿主 `layout.compact` 驱动。
  */
-export function ChoiceCard({ agentId, item, theme, layout, host }: PluginTimelineItemProps<ChoiceTimelineData>) {
+export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: ChoiceTimelineCardProps) {
   const doc = useChoicesDoc(agentId);
   const data = item.data;
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
@@ -1101,15 +1115,105 @@ export function ChoiceCard({ agentId, item, theme, layout, host }: PluginTimelin
     return () => clearTimeout(timer);
   }, [resolved, view.state, view.expiresAt, hostId, agentId, doc]);
 
+  const compact = Boolean(layout?.compact);
+  const c = theme.colors;
+  const base = theme.fontSize?.base ?? 14;
+  const sm = theme.fontSize?.sm ?? 12;
+  const summary = deriveTimelineChoiceSummary(view);
+  const rootTestID = `choice-card-${data.callId}`;
+
+  if (summary.kind === "receipt") {
+    // 终态：极轻单行浅灰回执条（surface1 + 1px 轻 border + 14px 圆角；桌面 minHeight 36 / 手机 40）。
+    return (
+      <View
+        testID={rootTestID}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          minWidth: 0,
+          minHeight: compact ? 40 : 36,
+          paddingVertical: 8,
+          paddingHorizontal: 13,
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface1,
+        }}
+      >
+        <Text
+          testID={`choice-timeline-receipt-${data.callId}`}
+          numberOfLines={1}
+          style={{ flex: 1, minWidth: 0, color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}
+        >
+          {summary.text}
+        </Text>
+      </View>
+    );
+  }
+
+  const pending: TimelineChoicePendingSummary = summary;
+  const subtitleColor = pending.tone === "danger"
+    ? c.statusDanger
+    : pending.tone === "accent"
+      ? c.accent
+      : c.foregroundMuted;
+
+  // 待处理 / 在途：surface1 苹果风紧凑摘要卡（14px 圆角 + 1px 轻 border + 11×13 内边距），
+  // 左侧最多两行标题 + 一行极轻副信息，右侧唯一圆润 accent 药丸，绝不出现 opacity:0.45 泥灰方框。
   return (
-    <ChoiceCardSurface
-      agentId={agentId}
-      hostId={hostId}
-      view={view}
-      interactive={view.state === "awaiting" && resolved}
-      testID={`choice-card-${data.callId}`}
-      theme={theme}
-      layout={layout}
-    />
+    <View
+      testID={rootTestID}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        minWidth: 0,
+        paddingVertical: 11,
+        paddingHorizontal: 13,
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: c.border,
+        backgroundColor: c.surface1,
+      }}
+    >
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text
+          testID={`choice-timeline-title-${data.callId}`}
+          numberOfLines={2}
+          style={{ color: c.foreground, fontSize: base, lineHeight: base + 4, fontWeight: "600", flexShrink: 1, minWidth: 0 }}
+        >
+          {pending.title}
+        </Text>
+        <Text
+          testID={`choice-timeline-subtitle-${data.callId}`}
+          numberOfLines={1}
+          style={{ color: subtitleColor, fontSize: sm, lineHeight: sm + 4, fontWeight: pending.tone === "danger" ? "600" : "400", flexShrink: 1, minWidth: 0 }}
+        >
+          {pending.subtitle}
+        </Text>
+      </View>
+      <Pressable
+        testID={`choice-timeline-action-${data.callId}`}
+        accessibilityRole="button"
+        accessibilityLabel={pending.actionLabel}
+        onPress={() => { openQaFocus?.(agentId); }}
+        style={({ pressed }) => ({
+          minHeight: compact ? 36 : 30,
+          paddingHorizontal: compact ? 14 : 12,
+          paddingVertical: compact ? 8 : 6,
+          borderRadius: 999,
+          backgroundColor: c.accent,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+          opacity: 1,
+        })}
+      >
+        <Text style={{ color: c.accentForeground, fontSize: sm, lineHeight: sm + 4, fontWeight: "600" }}>
+          {pending.actionLabel}
+        </Text>
+      </Pressable>
+    </View>
   );
 }
