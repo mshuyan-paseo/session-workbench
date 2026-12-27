@@ -96,3 +96,18 @@ export function isUncertainHostSendError(error: unknown): boolean {
   if (normalized.length === 0) return false;
   return /agent_request_(?:outcome_unknown|key_conflict|duplicate|pending|in_progress)|outcome_unknown|key_conflict|duplicate|already[\s_-]+(?:sent|delivered|accepted|queued|admitted|pending|processing|exists|dispatched)|in[\s_-]?progress|pending[\s_-]+(?:receipt|request|message)|receipt[\s_-]+pending|request[\s_-]+pending|still[\s_-]+pending|timeout|timed[\s_-]+out|超时/.test(normalized);
 }
+
+/**
+ * R185 r2：传输层断线/超时/暂时不可达属于“结果待确认”，与确定性宿主拒绝区分。卡片带图直发、
+ * 纯图通道与 R184 outbox 共用同一分类器；只有确定拒绝才允许落 failed。
+ */
+export function isTransientNetworkSendError(error: unknown): boolean {
+  const record = error !== null && typeof error === "object" ? error as Record<string, unknown> : null;
+  const parts = [
+    typeof error === "string" ? error : undefined,
+    record?.message, record?.code, record?.name, record?.errorCode,
+  ].filter((value): value is string => typeof value === "string");
+  const normalized = parts.join(" ").toLowerCase();
+  if (normalized.length === 0) return false;
+  return /econnreset|econnrefused|econnaborted|etimedout|ehostunreach|enetunreach|eai_again|eagain|socket hang up|fetch failed|network(?:[\s_-]+error)?|temporarily unavailable|service unavailable|bad gateway|gateway timeout|connection (?:reset|refused|closed|aborted)|连接(?:重置|中断|断开|被重置)|网络(?:错误|异常|抖动|不可用|超时)|临时不可用|网关超时/.test(normalized);
+}

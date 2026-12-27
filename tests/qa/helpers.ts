@@ -299,8 +299,13 @@ export interface QaHarnessOptions {
   queueRetryDelaysMs?: number[];
   queueSendTimeoutMs?: number;
   queuePersistRetryMs?: number;
+  /** R185 r2: shorter pure-image wait budget for deterministic unknown-UI browser tests. */
+  imageSendTimeoutMs?: number;
   /** R184 amendment: isolated temporary home for trusted artifact image roots. */
   trustedImageHome?: string;
+  /** R185 r2: injectable virtual clock timers shared by ChoiceService and QA v3 transport wait. */
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 export async function createQaHarness(options: QaHarnessOptions = {}) {
@@ -327,6 +332,9 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
     ...(options.queueRetryDelaysMs !== undefined ? { queueRetryDelaysMs: options.queueRetryDelaysMs } : {}),
     ...(options.queueSendTimeoutMs !== undefined ? { queueSendTimeoutMs: options.queueSendTimeoutMs } : {}),
     ...(options.queuePersistRetryMs !== undefined ? { queuePersistRetryMs: options.queuePersistRetryMs } : {}),
+    ...(options.imageSendTimeoutMs !== undefined ? { imageSendTimeoutMs: options.imageSendTimeoutMs } : {}),
+    ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
+    ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),
     ...(options.trustedImageHome !== undefined ? { trustedImageHome: options.trustedImageHome } : {}),
     log: options.log ?? (() => {}),
     onCommitted: (agentId: string) => { try { choices?.notifyChanged(agentId); } catch { /* ignore */ } },
@@ -337,6 +345,8 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   choices = createChoiceHandlers({
     tx,
     ...(options.choiceSendTimeoutMs !== undefined ? { sendTimeoutMs: options.choiceSendTimeoutMs } : {}),
+    ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
+    ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),
     ...(options.legacyImmediate ? {} : {
       stageChoice: (_paseo: any, agentId: string, input: any) => qa.stageChoice(agentId, input),
       resolveStaged: (paseo: any, agentId: string, input: any) => qa.resolveStaged(paseo, agentId, input),

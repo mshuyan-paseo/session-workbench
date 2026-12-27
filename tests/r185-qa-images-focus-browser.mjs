@@ -21,7 +21,7 @@ import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { launchHeadlessChromium } from "./launch-chromium.mjs";
 import { sanitizeError } from "../shared/sanitize.ts";
-import { createQaHarness } from "./qa/helpers.ts";
+import { createQaHarness, validCardInput } from "./qa/helpers.ts";
 import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview } from "../shared/qa-contract.ts";
 import { CHOICES_METADATA_KEY } from "../shared/choices.ts";
 import { qaControlRpc } from "../shared/qa-contract.ts";
@@ -144,7 +144,7 @@ export function useRpc(contract) {
     }
   }, [name]);
 }
-window.__focusHost = { calls: [], rpcLog: [] };
+window.__focusHost = { calls: [], rpcLog: [], unmounted: false };
 `;
 
 const bundle = await build({
@@ -317,17 +317,17 @@ async function check(name, fn) {
 }
 
 async function withScenario(seedFn, fn, options = {}) {
-  harness = await createQaHarness({ queueSendTimeoutMs: 5000, queueRetryDelaysMs: [10, 20] });
+  harness = await createQaHarness({ queueSendTimeoutMs: 5000, queueRetryDelaysMs: [10, 20], ...(options.harnessOptions ?? {}) });
   rpcLog.length = 0;
   seedFn(harness);
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, ...(options.context ?? {}) });
+  const context = await browser.newContext({ viewport: options.viewport ?? { width: 1280, height: 900 }, ...(options.context ?? {}) });
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.stack ?? error.message}`));
   page.on("console", (msg) => { if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`); });
   try {
-    await page.goto(`${baseUrl}/?mode=light`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${baseUrl}/${options.query ?? "?mode=light"}`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector('[data-testid="qa-focus-e2e-host"]');
     await page.waitForSelector('[data-testid="qa-followup-send"]', { state: "attached" });
     await fn(page, harness, errors);
@@ -428,8 +428,8 @@ await check("R185-E2E-1 纯发图：底部「发送」仅凭图片可用 → 真
     assert.equal(sent.text.includes(fixtures["pure.png"].base64), false, "default text never embeds base64");
     assert.deepEqual(sent.images, [{ data: fixtures["pure.png"].base64, mimeType: "image/png" }], "host received exact real images [{data,mimeType}]");
     assert.equal(sent.activeTurnBehavior, "queue");
-    await waitRemoveCount(page, 0);
-    await page.waitForFunction(() => (window.__focusHost?.calls ?? []).some((c) => c.kind === "openAgent"), null, { timeout: 5000 });
+    // R185 r2: successful send with no remaining unsent content really navigates back (focus screen unmounted).
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
     const state = h.paseo.metadataOf("a1");
     assert.equal(state[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false, "explicitly consumed after host confirmation");
     assert.equal(state[QA_STATE_METADATA_KEY]?.outbox?.jobs?.length ?? 0, 0, "no image job persisted in outbox");
@@ -450,8 +450,7 @@ await check("R185-E2E-2 文字 + Ctrl+V 粘贴截图：同一明文与真实图�
     const sent = hostCalls(h)[0];
     assert.equal(sent.text, "请结合这张截图排查报错");
     assert.deepEqual(sent.images, [{ data: fixtures["paste.png"].base64, mimeType: "image/png" }]);
-    await waitRemoveCount(page, 0);
-    await page.waitForFunction(() => document.querySelector('[data-testid="qa-followup-input"]').value === "", null, { timeout: 5000 });
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
     assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false);
     assertMetaClean(h, [fixtures["paste.png"].base64], "E2E text+image");
   }, { screenshot: "r185-e2e-paste-text-image.png" });
@@ -479,7 +478,7 @@ await check("R185-E2E-3 拖拽图片 + 单张移除：专注页底栏缩略图�
       { data: fixtures["paste.png"].base64, mimeType: "image/png" },
       { data: fixtures["drop.png"].base64, mimeType: "image/png" },
     ]);
-    await waitRemoveCount(page, 0);
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
     assertMetaClean(h, [fixtures["remove-me.png"].base64, fixtures["paste.png"].base64, fixtures["drop.png"].base64], "E2E drop+remove");
   }, { screenshot: "r185-e2e-drop-remove.png" });
 });
@@ -510,8 +509,7 @@ await check("R185-E2E-4 待确认卡片 + 图片：卡片草稿与图片随统�
     assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false);
     assert.equal(meta[QA_STATE_METADATA_KEY]?.outbox?.jobs?.length ?? 0, 0);
     assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 0);
-    await waitRemoveCount(page, 0);
-    await page.waitForFunction(() => (window.__focusHost?.calls ?? []).some((c) => c.kind === "openAgent"), null, { timeout: 5000 });
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
     assertMetaClean(h, [fixtures["card.png"].base64], "E2E card+image");
   }, { screenshot: "r185-e2e-card-image-success.png" });
 });
@@ -548,8 +546,7 @@ await check("R185-E2E-5 发送失败：错误清晰可见、图片/文字一张�
     assert.equal(second.messageId, first.messageId, "manual retry reuses the same idempotency key");
     assert.equal(second.text, first.text, "same key sends byte-identical payload");
     assert.deepEqual(second.images, first.images, "retry carries the exact same retained image bytes");
-    await waitRemoveCount(page, 0);
-    await page.waitForFunction(() => document.querySelector('[data-testid="qa-followup-input"]').value === "", null, { timeout: 5000 });
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
     meta = h.paseo.metadataOf("a1");
     assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false);
     assert.equal(meta[QA_STATE_METADATA_KEY]?.outbox?.jobs?.length ?? 0, 0);
@@ -577,6 +574,8 @@ await check("R185-E2E-6 发送中追加新图：只按快照 CAS 清理本次已
     await waitRemoveCount(page, 2);
     release();
     await waitRemoveCount(page, 1, 6000);
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-host"]').count(), 1, "focus screen stays mounted while an unsent appended image remains");
+    assert.equal(await page.evaluate(() => window.__focusHost.unmounted), false, "must NOT navigate back/unmount and lose the appended image");
     const remainingLabel = await page.locator('[data-testid^="qa-image-remove-"]').first().getAttribute("aria-label");
     assert.equal(remainingLabel, "移除图片：second.png", "only the sent snapshot was removed; newly added image survives");
     assert.equal(hostCalls(h).length, 1, "first send did not carry the later image");
@@ -586,7 +585,7 @@ await check("R185-E2E-6 发送中追加新图：只按快照 CAS 清理本次已
     await page.locator('[data-testid="qa-followup-send"]').click();
     await waitFor(() => hostCalls(h).length === 2, 5000, "second send with the appended image");
     assert.deepEqual(hostCalls(h)[1].images, [{ data: fixtures["second.png"].base64, mimeType: "image/png" }], "second send carries only the surviving new image");
-    await waitRemoveCount(page, 0);
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 6000 });
     assertMetaClean(h, [fixtures["first.png"].base64, fixtures["second.png"].base64], "E2E second image send");
   }, { screenshot: "r185-e2e-snapshot-cas.png" });
 });
@@ -612,8 +611,7 @@ await check("R185-E2E-7 批注 + 图片：真实批注草稿与图片随统一�
     assert.ok(sent.text.includes("请解释这个报错"), "annotation question preserved");
     assert.equal(sent.text.includes("请查看我发送的图片"), false, "default pure-image text never injected when annotation text exists");
     assert.deepEqual(sent.images, [{ data: fixtures["card.png"].base64, mimeType: "image/png" }]);
-    await waitRemoveCount(page, 0);
-    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-focus-annotation-bar"]'), null, { timeout: 5000 });
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
     const remainingDrafts = await page.evaluate((checkScope) => window.__r185E2E.annotationDrafts(checkScope), scope);
     assert.deepEqual(remainingDrafts, [], "sent annotation draft CAS-cleaned after host confirmation");
     const meta = h.paseo.metadataOf("a1");
@@ -621,6 +619,357 @@ await check("R185-E2E-7 批注 + 图片：真实批注草稿与图片随统一�
     assert.equal(meta[QA_STATE_METADATA_KEY]?.outbox?.jobs?.length ?? 0, 0);
     assertMetaClean(h, [fixtures["card.png"].base64], "E2E annotation+image");
   }, { screenshot: "r185-e2e-annotation-image-success.png" });
+});
+
+/* ---------------------- R185 r2 / R191 / R192 combined panel scenarios (real Edge) ---------------------- */
+const COMBO_QUERY = "?mode=light&compact=1&platform=web";
+const COMBO_VIEW = { width: 390, height: 844 };
+const COMBO_CONTEXT = { isMobile: true, hasTouch: true };
+const COMBO_KEYBOARD = 300;
+
+async function comboLayout(page) {
+  return page.evaluate(() => {
+    const box = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+    };
+    const rect = selector => box(document.querySelector(selector));
+    const rects = selector => Array.from(document.querySelectorAll(selector)).map(el => ({ label: el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "", ...box(el) }));
+    const root = document.querySelector('[data-testid="qa-focus-screen"]');
+    const scroll = document.querySelector('[data-testid="qa-focus-scroll"]');
+    const content = scroll?.querySelector('[data-scroll-content="true"]');
+    const input = document.querySelector('[data-testid="qa-followup-input"]');
+    return {
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      vvHeight: window.visualViewport?.height ?? null,
+      rootPaddingBottom: root ? getComputedStyle(root).paddingBottom : null,
+      root: rect('[data-testid="qa-focus-screen"]'),
+      scroll: rect('[data-testid="qa-focus-scroll"]'),
+      toolbar: rect('[data-testid="qa-focus-toolbar"]'),
+      imageBar: rect('[data-testid="qa-image-attach-bar"]'),
+      addButton: rect('[data-testid="qa-image-add-button"]'),
+      thumbScroll: rect('[data-testid="qa-image-thumb-scroll"]'),
+      thumbs: rects('[data-testid^="qa-image-thumb-"]:not([data-testid="qa-image-thumb-scroll"])'),
+      removes: rects('[data-testid^="qa-image-remove-"]'),
+      followup: rect('[data-testid="qa-followup-input"]'),
+      followupSend: rect('[data-testid="qa-followup-send"]'),
+      followupValue: input && "value" in input ? input.value : null,
+      scrollTop: scroll ? scroll.scrollTop : null,
+      contentPaddingBottom: content ? getComputedStyle(content).paddingBottom : null,
+      unmounted: Boolean(document.querySelector('[data-testid="qa-focus-e2e-unmounted"]')),
+      pendingNotice: document.querySelector('[data-testid="qa-pending-notice"]')?.textContent ?? null,
+    };
+  });
+}
+
+async function comboSetKeyboard(page, height) {
+  await page.evaluate(value => { window.fixture.setSimulatedKeyboardHeight(value); }, height);
+  await page.waitForFunction(expected => {
+    const root = document.querySelector('[data-testid="qa-focus-screen"]');
+    const vv = window.visualViewport?.height;
+    return Boolean(root) && Math.round(vv ?? -1) === window.innerHeight - expected
+      && getComputedStyle(root).paddingBottom === `${expected}px`;
+  }, height, { timeout: 6000 });
+}
+
+function assertComboToolbarAboveKeyboard(m, keyboardHeight, label) {
+  const keyboardTop = m.innerHeight - keyboardHeight;
+  assert.equal(m.innerWidth, 390, `${label}: mobile 390 viewport`);
+  assert.equal(m.rootPaddingBottom, `${keyboardHeight}px`, `${label}: real visualViewport inset applied to root`);
+  assert.ok(m.toolbar && m.toolbar.bottom <= keyboardTop + 1, `${label}: toolbar fully above keyboard ${JSON.stringify(m.toolbar)} top=${keyboardTop}`);
+  assert.ok(m.toolbar.left >= -1 && m.toolbar.right <= m.innerWidth + 1, `${label}: toolbar within horizontal viewport`);
+  assert.ok(m.imageBar && m.imageBar.top >= m.toolbar.top - 1 && m.imageBar.bottom <= m.toolbar.bottom + 1, `${label}: image bar lies wholly inside toolbar`);
+  assert.ok(m.imageBar.bottom <= keyboardTop + 1, `${label}: image bar not clipped by keyboard`);
+  assert.ok(m.addButton && m.addButton.top >= m.imageBar.top - 1 && m.addButton.bottom <= m.imageBar.bottom + 1, `${label}: add image control fully visible in bar`);
+  assert.ok(m.addButton.height >= 44 - 0.5 && m.addButton.width >= 44 - 0.5, `${label}: add control hit area >=44`);
+  assert.ok(m.scroll && m.scroll.bottom <= m.toolbar.top + 1, `${label}: scroll viewport shrinks above toolbar (no overlap)`);
+  assert.ok(m.followup && m.followup.top >= m.toolbar.top - 1 && m.followup.bottom <= m.toolbar.bottom + 1 && m.followup.bottom <= keyboardTop + 1, `${label}: follow-up input fully visible above keyboard`);
+  assert.ok(m.followupSend && m.followupSend.bottom <= keyboardTop + 1 && m.followupSend.right <= m.innerWidth + 1, `${label}: send button fully visible above keyboard`);
+}
+
+await check("R185-r2-E2E-8 键盘弹起时底栏带 1 张和多张图片仍完整可见：图片栏/添加按钮/缩略图/追问/发送全部位于键盘上方，收起后回底且图片不丢", async () => {
+  await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, title: "键盘与多图底栏" })], []), async (page) => {
+    await chooseFiles(page, ["pure.png"]);
+    await waitRemoveCount(page, 1);
+    await comboSetKeyboard(page, COMBO_KEYBOARD);
+    let m = await comboLayout(page);
+    const keyboardTop = COMBO_VIEW.height - COMBO_KEYBOARD;
+    assertComboToolbarAboveKeyboard(m, COMBO_KEYBOARD, "one image + keyboard");
+    assert.equal(m.thumbs.length, 1, "single thumbnail visible");
+    assert.equal(m.removes.length, 1, "single remove hit area present");
+    for (const rect of [...m.thumbs, ...m.removes]) {
+      assert.ok(rect.top >= m.imageBar.top - 1 && rect.bottom <= m.imageBar.bottom + 1, `single image thumb/remove inside visible image bar: ${JSON.stringify(rect)}`);
+      assert.ok(rect.bottom <= keyboardTop + 1, "single image not hidden behind keyboard");
+    }
+    await page.screenshot({ path: join(evidenceDir, "r185-r2-keyboard-one-image.png") });
+
+    // Append more screenshots while the keyboard stays up: the whole bar must grow upward inside the toolbar
+    // (not slide under the keyboard), and every thumbnail/remove hit-area stays visible at 390px.
+    await chooseFiles(page, ["paste.png", "drop.png"]);
+    await waitRemoveCount(page, 3);
+    m = await comboLayout(page);
+    assertComboToolbarAboveKeyboard(m, COMBO_KEYBOARD, "three images + keyboard");
+    assert.equal(m.thumbs.length, 3, "all three thumbnails rendered in the bar");
+    assert.equal(m.removes.length, 3, "all three remove hit areas rendered");
+    for (const rect of [...m.thumbs, ...m.removes]) {
+      assert.ok(rect.top >= m.imageBar.top - 1 && rect.bottom <= m.imageBar.bottom + 1, `multi image thumbnail fully inside bar: ${JSON.stringify(rect)}`);
+      assert.ok(rect.left >= -1 && rect.right <= m.innerWidth + 1, `multi image thumbnail within 390px width: ${JSON.stringify(rect)}`);
+      assert.ok(rect.bottom <= keyboardTop + 1, "multi image thumbnail fully above keyboard");
+    }
+    assert.equal(await sendDisabled(page), false, "image bar send still enabled with keyboard up");
+    await page.waitForFunction(() => {
+      const sc = document.querySelector('[data-testid="qa-image-thumb-scroll"]');
+      const content = sc?.querySelector('[data-scroll-content="true"]');
+      return Boolean(sc) && Boolean(content) && content.getBoundingClientRect().height <= sc.getBoundingClientRect().height + 1;
+    }, null, { timeout: 3000 });
+    await page.screenshot({ path: join(evidenceDir, "r185-r2-keyboard-multi-image.png") });
+
+    await page.evaluate(() => { window.fixture.setSimulatedKeyboardHeight(0); });
+    await page.waitForFunction(() => {
+      const root = document.querySelector('[data-testid="qa-focus-screen"]');
+      return Boolean(root) && getComputedStyle(root).paddingBottom === "0px";
+    }, null, { timeout: 5000 });
+    m = await comboLayout(page);
+    assert.equal(m.thumbs.length, 3, "all images preserved after keyboard hides");
+    assert.ok(m.toolbar.bottom <= COMBO_VIEW.height + 1 && m.toolbar.bottom >= COMBO_VIEW.height - 2, `toolbar returns to viewport bottom: ${JSON.stringify(m.toolbar)}`);
+    assert.ok(m.imageBar.bottom <= m.innerHeight + 1, "image bar remains fully visible after keyboard hides");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "keyboard show/hide never unmounts the page");
+  }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY });
+});
+
+await check("R185-r2-E2E-9 带图片 + 中间卡片备注 + 批注 + 正文一次发送：唯一宿主消息同时携带正文/卡片回执/备注/批注/真实 images，成功后全部清理", async () => {
+  await withScenario((h) => seed(h, [
+    topic(1, {
+      title: "中间卡片：灰度发布确认", unreadAssistant: true,
+      awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-1", callId: "call-r185-r2-combo", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+    }),
+    topic(2, { title: "中间卡片之后的后续讨论", unreadAssistant: true }),
+  ], [card("c-1", { title: "灰度发布确认" })]), async (page, h) => {
+    const scope = { serverId: "s1", agentId: "a1", workspaceId: "w1" };
+    const noteText = "中间卡片备注：先灰度观察十分钟再全量";
+    const annotationText = "批注：确认回滚开关已经就绪";
+    const bodyText = "请结合截图、卡片备注和批注一起处理";
+    await page.waitForSelector('[data-testid="qa-focus-card-c-1"]');
+    await page.locator('[data-testid="qa-focus-card-c-1"] [role="checkbox"][aria-label="确认发布"]').click();
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-1"]');
+    const noteInput = page.locator('[data-testid="qa-focus-card-c-1"] textarea[aria-label="补充说明"]');
+    await noteInput.fill(noteText);
+    await page.evaluate(async ({ seedScope, question }) => {
+      const runtime = window.__r185E2E.annotations;
+      const session = runtime.registry.get(seedScope);
+      await session.load().catch(() => {});
+      await session.add({ messageId: "qa-focus:t-qa-1:0", rowId: "", start: 0, end: 4, quote: "报错原文", prefix: "", suffix: "" }, question);
+    }, { seedScope: scope, question: annotationText });
+    await page.waitForSelector('[data-testid="qa-focus-annotation-bar"]');
+    await page.locator('[data-testid="qa-followup-input"]').fill(bodyText);
+    await chooseFiles(page, ["card.png"]);
+    await waitRemoveCount(page, 1);
+    assert.equal(await sendDisabled(page), false, "all four kinds of content enable the single unified send");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 6000, "one combined host send");
+    const sent = hostCalls(h)[0];
+    assert.ok(sent.text.includes("session-workbench-choices"), "merged card receipt marker present in same host message");
+    assert.ok(sent.text.includes("c-1"), "middle card id embedded");
+    assert.ok(sent.text.includes(noteText), "card note text travels in the same host message");
+    assert.ok(sent.text.includes("<chat-annotations"), "annotation block formatted in the same message");
+    assert.ok(sent.text.includes(annotationText), "annotation question present");
+    assert.ok(sent.text.includes(bodyText), "follow-up body present");
+    assert.deepEqual(sent.images, [{ data: fixtures["card.png"].base64, mimeType: "image/png" }], "exact real image rides the same send");
+    assert.equal(sent.activeTurnBehavior, "queue");
+    assert.equal(hostCalls(h).length, 1, "never split into multiple host messages");
+    const meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[CHOICES_METADATA_KEY].cards["c-1"].submission.delivery, "sent");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false);
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 6000 });
+    const remainingDrafts = await page.evaluate((checkScope) => window.__r185E2E.annotationDrafts(checkScope), scope);
+    assert.deepEqual(remainingDrafts, [], "annotation snapshot CAS-cleaned after the combined send");
+    assertMetaClean(h, [fixtures["card.png"].base64], "combined note+annotation+image send");
+  }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY, screenshot: "r185-r2-combo-card-note-annotation-image.png" });
+});
+
+await check("R185-r2-E2E-10 键盘弹起时发送失败：错误清晰、文字/图片/卡片备注全部保留、键盘 padding/底栏位置正常；原样重试同 messageId 成功", async () => {
+  await withScenario((h) => seed(h, [topic(1, {
+    title: "失败保留图文和卡片备注", unreadAssistant: true,
+    awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL },
+    cardBindings: [{ cardId: "c-1", callId: "call-r185-r2-fail", turnId: "t-qa-1", attachedAt: NOW, roundSeq: 1 }],
+  })], [card("c-1", { title: "失败也保留备注" })]), async (page, h) => {
+    const textValue = "失败时这段文字、图片和备注都必须保留";
+    const noteValue = "失败也要保留的中间卡片备注";
+    await page.waitForSelector('[data-testid="qa-focus-card-c-1"]');
+    await page.locator('[data-testid="qa-focus-card-c-1"] [role="checkbox"][aria-label="确认发布"]').click();
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-1"]');
+    const noteInput = page.locator('[data-testid="qa-focus-card-c-1"] textarea[aria-label="补充说明"]');
+    await noteInput.fill(noteValue);
+    await page.locator('[data-testid="qa-followup-input"]').fill(textValue);
+    await chooseFiles(page, ["fail.png"]);
+    await waitRemoveCount(page, 1);
+    await comboSetKeyboard(page, COMBO_KEYBOARD);
+    h.paseo.failNextSend("测试宿主确定性拒绝：键盘弹起发送失败");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForSelector('[data-testid="qa-focus-error"]', { timeout: 6000 });
+    const errorText = await page.locator('[data-testid="qa-focus-error"]').innerText();
+    assert.ok(errorText.trim().length > 0, "clear error shown");
+    assert.equal(errorText.includes(fixtures["fail.png"].base64), false, "error never leaks base64");
+    assert.equal(await page.locator('[data-testid="qa-pending-notice"]').count(), 0, "deterministic host rejection is failure, not pending");
+    assert.equal(hostCalls(h).length, 1);
+    assert.deepEqual(hostCalls(h)[0].images, [{ data: fixtures["fail.png"].base64, mimeType: "image/png" }]);
+    assert.ok(hostCalls(h)[0].text.includes(textValue), "host send carried the text");
+    assert.ok(hostCalls(h)[0].text.includes(noteValue), "host send carried the middle card note");
+    const m = await comboLayout(page);
+    assertComboToolbarAboveKeyboard(m, COMBO_KEYBOARD, "after deterministic failure with keyboard up");
+    assert.equal(m.followupValue, textValue, "follow-up text still present after failure");
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').count(), 1, "image still present after failure");
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').first().getAttribute("aria-label"), "移除图片：fail.png");
+    assert.equal(await noteInput.inputValue(), noteValue, "middle card note still present after failure");
+    assert.equal(await page.locator('[data-testid="qa-focus-card-c-1"] [role="checkbox"][aria-label="确认发布"]').getAttribute("aria-checked"), "true", "card selection retained");
+    assert.equal(m.pendingNotice, null, "no pending banner for a definite failure");
+    let meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[CHOICES_METADATA_KEY].cards["c-1"].submission.delivery, "failed");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, true, "unread untouched on failure");
+    assert.equal(meta[QA_STATE_METADATA_KEY]?.outbox?.jobs?.length ?? 0, 0);
+    assertMetaClean(h, [fixtures["fail.png"].base64], "keyboard failure keeps metadata clean");
+    await page.screenshot({ path: join(evidenceDir, "r185-r2-keyboard-failure-retained.png") });
+
+    // One-click retry with exactly the same frozen content/key, still with keyboard up.
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 2, 6000, "retry reached host");
+    const first = hostCalls(h)[0];
+    const second = hostCalls(h)[1];
+    assert.equal(second.messageId, first.messageId, "retry reuses the same host idempotency key");
+    assert.equal(second.text, first.text, "retry sends byte-identical text");
+    assert.deepEqual(second.images, first.images, "retry sends identical image bytes");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 6000 });
+    meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[CHOICES_METADATA_KEY].cards["c-1"].submission.delivery, "sent");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false);
+    assertMetaClean(h, [fixtures["fail.png"].base64], "keyboard retry success");
+  }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY });
+});
+
+await check("R185-r2-E2E-11 R191 暂存卡被真实服务端撤回：底栏已选图片与正文不丢、专注页不卸载，随后仍可原样发送", async () => {
+  await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, title: "暂存卡撤回不丢已选图" })], []), async (page, h) => {
+    const textValue = "暂存卡撤回时这段文字和已选图片都要保留";
+    await chooseFiles(page, ["pure.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-input"]').fill(textValue);
+    h.startTurn("a1", "t-r185-r2-withdraw");
+    const staged = await h.requestChoices("a1", validCardInput({ title: "本轮暂存后被撤回的卡" }));
+    assert.equal(staged.ok, true, JSON.stringify(staged));
+    assert.equal(staged.state, "staged");
+    assert.equal(staged.cardId, "c-1");
+    let meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null, "staged card is not public awaiting yet");
+    const resolved = await h.resolveChoices("a1", { cardId: staged.cardId, reason: "withdrawn" });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved));
+    assert.equal(resolved.state, "resolved");
+    assert.equal(resolved.resolved?.reason, "withdrawn");
+    // Let the real metadata poll deliver the withdrawal to the mounted Edge page.
+    await page.waitForTimeout(350);
+    meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[CHOICES_METADATA_KEY]?.cards?.["c-1"], undefined, "withdrawn staged card never becomes a formal choices card");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null, "public QA still has no awaiting card");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "focus screen stays mounted after withdrawal");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-host"]').count(), 1);
+    assert.equal(await sendDisabled(page), false, "retained text+image still sendable");
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), textValue, "follow-up text preserved across withdrawal");
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').count(), 1, "selected image preserved across withdrawal");
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').first().getAttribute("aria-label"), "移除图片：pure.png");
+    assert.equal(await page.locator('img[alt="已选图片：pure.png"]').count(), 1, "thumbnail still visibly rendered");
+    assert.equal(await page.locator('[data-testid="qa-pending-notice"]').count(), 0, "withdrawal is not confused with a pending send");
+    await page.screenshot({ path: join(evidenceDir, "r185-r2-withdraw-keeps-images.png") });
+    // The retained image is not just visually present — it still travels intact with the original text.
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 6000, "retained image send after withdrawal");
+    assert.equal(hostCalls(h)[0].text, textValue);
+    assert.deepEqual(hostCalls(h)[0].images, [{ data: fixtures["pure.png"].base64, mimeType: "image/png" }], "selected image intact in unified send after withdrawal");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 6000 });
+    assert.equal(hostCalls(h).length, 1);
+    assertMetaClean(h, [fixtures["pure.png"].base64], "withdraw then send retained images");
+  }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY });
+});
+
+await check("R185-r2-E2E-12 纯图超时结果待确认而非失败：原图/正文保留；超时后编辑并追加的图不会被当作新消息发出；迟到成功后按同一标识查询收敛，再点发送才用新标识发送新内容", async () => {
+  await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, title: "纯图超时待确认" })], []), async (page, h) => {
+    let releaseFirst = null;
+    let firstCall = true;
+    h.paseo.setSendImpl(async () => {
+      if (firstCall) {
+        firstCall = false;
+        await new Promise(resolve => { releaseFirst = resolve; });
+      }
+    });
+    const originalText = "第一版原文：请查看这张图";
+    const editedText = "改后的新内容：稍后单独发送";
+    await chooseFiles(page, ["first.png"]);
+    await waitRemoveCount(page, 1);
+    await page.locator('[data-testid="qa-followup-input"]').fill(originalText);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 5000, "original pure image send entered host and is held past wait budget");
+    await page.waitForSelector('[data-testid="qa-pending-notice"]', { timeout: 5000 });
+    const notice = await page.locator('[data-testid="qa-pending-notice"]').innerText();
+    assert.ok(notice.includes("结果待确认"), `honest pending wording: ${notice}`);
+    assert.equal(await page.locator('[data-testid="qa-focus-error"]').count(), 0, "timeout must not be rendered as SEND_FAILED");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "stays mounted while awaiting confirmation");
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), originalText, "original text retained during pending");
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').count(), 1, "original image retained during pending");
+    const first = hostCalls(h)[0];
+    assert.equal(first.text, originalText);
+    assert.deepEqual(first.images, [{ data: fixtures["first.png"].base64, mimeType: "image/png" }]);
+    assert.equal(await sendDisabled(page), false, "same submission can be queried/retried from the send button");
+    await page.screenshot({ path: join(evidenceDir, "r185-r2-pending-notice.png") });
+
+    // User edits the body and appends a new screenshot while the old submission is still unconfirmed.
+    await page.locator('[data-testid="qa-followup-input"]').fill(editedText);
+    const pasted = await pasteFile(page, "second.png");
+    assert.equal(pasted.defaultPrevented, true);
+    await waitRemoveCount(page, 2);
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), editedText);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForTimeout(250);
+    assert.equal(hostCalls(h).length, 1, "clicking while pending must not send edited content/new identifier or duplicate original");
+    assert.ok((await page.locator('[data-testid="qa-pending-notice"]').innerText()).includes("结果待确认"));
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), editedText, "edited text untouched by pending retry");
+    assert.equal(await page.locator('[data-testid^="qa-image-remove-"]').count(), 2, "edited/appended images untouched by pending retry");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0);
+
+    // The original in-flight host call finally accepts: durable ledger becomes sent, no duplicate host call.
+    assert.ok(releaseFirst, "host first call hook installed");
+    releaseFirst();
+    await waitFor(() => {
+      const meta = h.paseo.metadataOf("a1");
+      const ledger = meta["session-workbench-qa-image-submissions"];
+      return ledger?.submissions?.[0]?.status === "sent" && meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant === false;
+    }, 5000, "late original host acceptance persisted sent");
+    assert.equal(hostCalls(h).length, 1, "late acceptance was still only the original call");
+
+    // Next click queries/retries that SAME identifier. Server ledger says sent -> idempotent receipt, zero host call.
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="qa-pending-notice"]'), null, { timeout: 5000 });
+    assert.equal(hostCalls(h).length, 1, "query/retry of confirmed original did not reach host again");
+    await waitRemoveCount(page, 1);
+    const remainingLabel = await page.locator('[data-testid^="qa-image-remove-"]').first().getAttribute("aria-label");
+    assert.equal(remainingLabel, "移除图片：second.png", "only original frozen image CAS-cleaned; appended image survives");
+    assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), editedText, "edited text not wiped by original confirmation");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "unsent edited text + appended image forbid auto-leave/unmount");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-host"]').count(), 1);
+    assert.equal(await sendDisabled(page), false, "edited/new image can now be sent as their own new submission");
+
+    // Only now is a new click a deliberate new intent: fresh submissionId -> fresh host messageId, new content reaches host.
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 2, 5000, "edited content + appended image reached host as second deliberate message");
+    const second = hostCalls(h)[1];
+    assert.notEqual(second.messageId, first.messageId, "new content after confirmed original gets a fresh host key");
+    assert.equal(second.text, editedText);
+    assert.deepEqual(second.images, [{ data: fixtures["second.png"].base64, mimeType: "image/png" }], "second message carries only current edited content");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 6000 });
+    assert.equal(hostCalls(h).length, 2);
+    assertMetaClean(h, [fixtures["first.png"].base64, fixtures["second.png"].base64], "pending then edited new submission");
+  }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: COMBO_QUERY, harnessOptions: { imageSendTimeoutMs: 180 } });
 });
 
 /* ------------------------------ evidence + teardown ------------------------------ */

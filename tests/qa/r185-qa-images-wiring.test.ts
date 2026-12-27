@@ -23,12 +23,21 @@ const TTL = 600_000;
 const OUTBOX_KEY = "session-workbench-qa-outbox";
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-function imageData(n: number): string {
-  return Buffer.concat([PNG_MAGIC, Buffer.from(`r185-wiring-image-${n}`)]).toString("base64");
+/** R185 r2: fixture bytes carry the real raster magic for the declared MIME (server sniffs actual content). */
+function rasterBytes(n: number, mimeType: string): Buffer {
+  const tail = Buffer.from(`r185-wiring-image-${n}`);
+  if (mimeType === "image/jpeg") return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), tail]);
+  if (mimeType === "image/gif") return Buffer.concat([Buffer.from("GIF89a", "ascii"), tail]);
+  if (mimeType === "image/webp") return Buffer.concat([Buffer.from("RIFF", "ascii"), Buffer.alloc(4), Buffer.from("WEBP", "ascii"), tail]);
+  return Buffer.concat([PNG_MAGIC, tail]);
+}
+
+function imageData(n: number, mimeType = "image/png"): string {
+  return rasterBytes(n, mimeType).toString("base64");
 }
 
 function hostImage(n: number, mimeType = "image/png") {
-  return { data: imageData(n), mimeType };
+  return { data: imageData(n, mimeType), mimeType };
 }
 
 function card(id: string, over: Partial<StoredChoiceCard> & { title?: string } = {}): StoredChoiceCard {
@@ -178,9 +187,10 @@ test("R185-W1 submit_batch images 契约严格校验：白名单 MIME、纯规�
   // 总量 12 MiB：每张接近但不超过 2.5 MiB，5 张 = 12.5 MiB 超总量；4 张 = 10 MiB 正常通过。
   const overhead = Buffer.byteLength(JSON.stringify({ data: "", mimeType: "image/png" }), "utf8");
   const nearMaxLen = Math.floor((QA_IMAGE_MAX_JSON_BYTES - overhead) / 4) * 4;
+  const pngPrefix = Buffer.concat([PNG_MAGIC, Buffer.from([0])]).toString("base64");
   const nearMax = Array.from({ length: 5 }, (_, i) => {
     const suffix = Buffer.from(`R185TOTAL${i}`).toString("base64");
-    return { data: "A".repeat(nearMaxLen - suffix.length) + suffix, mimeType: "image/png" };
+    return { data: pngPrefix + "A".repeat(nearMaxLen - pngPrefix.length - suffix.length) + suffix, mimeType: "image/png" };
   });
   const four = qaSubmitBatchInputSchema.safeParse({ ...base, images: nearMax.slice(0, 4) });
   assert.equal(four.success, true, "4 张近满额图（约 10 MiB）必须在 12 MiB 总量内被接受");

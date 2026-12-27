@@ -7,18 +7,19 @@ import {
 import { ChoiceStore } from "./store.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { ChoiceDeliveryProbeResult } from "./delivery-probe.ts";
-import { isUncertainHostSendError } from "../host-delivery.ts";
-import type { QaHostImage } from "../../shared/qa-images.ts";
+import { isTransientNetworkSendError, isUncertainHostSendError } from "../host-delivery.ts";
+import { QA_IMAGE_SEND_TIMEOUT_MS, type QaHostImage } from "../../shared/qa-images.ts";
 
 /** 回传发送面：真实 PaseoApi.agents.ref(id).send 满足该契约（R50 统一 queue，不打断并发任务）。 */
 export type ChoiceSend = (agentId: string, text: string, options: { messageId: string; activeTurnBehavior: string; images?: QaHostImage[] }) => Promise<void>;
 
 /**
- * 派单 207-A S-03：单次 send 的有界等待上限。宿主 RPC 硬帽约 30s，SDK send 超时为 150s；
- * 插件在锁外只等待此有界时长，超时即按发送失败落 delivery:"failed"/sendFailed:true 并允许幂等重试，
- * 绝不阻塞 metadata 事务锁。
+ * 派单 207-A S-03 / R185 r2：单次 send 的有界等待上限。宿主 RPC 硬帽约 30s，SDK send 超时为 150s；
+ * 全链路只使用 QA_IMAGE_SEND_TIMEOUT_MS=30s 这一个口径，内层不得再设更短的 20s 假失败窗口。
+ * 旧 choices 路径超时仍按原契约落 failed；R185 带图直发（hooks.deferUncertainFailure）超时/断线只返回
+ * “结果待确认”，卡片保持待确认投影，迟到成功按同一 messageId 收敛。
  */
-export const CHOICE_SEND_TIMEOUT_MS = 20_000;
+export const CHOICE_SEND_TIMEOUT_MS = QA_IMAGE_SEND_TIMEOUT_MS;
 /** 派单 207-A S-04：发送失败 warning 节流表的容量上限（按 ${agentId}:${cardId} 键，FIFO/LRU 淘汰）。 */
 export const SEND_FAILURE_WARN_MAX_KEYS = 256;
 /** R110：时间线核对/送达状态落盘失败 warning 的独立有界节流表容量。 */
@@ -40,6 +41,9 @@ export interface ChoiceServiceOptions {
   onDeliveryStateChanged?: (agentId: string, cardId: string, delivery: "pending" | "sent" | "failed") => void;
   /** 发送有界超时（毫秒）；测试注入短超时，生产默认 CHOICE_SEND_TIMEOUT_MS。 */
   sendTimeoutMs?: number;
+  /** R185 r2：可注入时钟定时器，测试用统一虚拟时间推进 19/21/29/31s 迟到成功。 */
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
   /** R110：只读宿主时间线核对确定性 messageId 是否已送达（createChoiceHandlers 注入真实 refetch）。 */
   probeDelivery?: ChoiceDeliveryProbe;
   /** R110：启动扫描枚举代理（真实实现经 paseo.agents.list 分页读取，只处理带 choices metadata 的代理）。 */
@@ -86,6 +90,10 @@ export interface ChoiceBatchStageHooks {
   images?: QaHostImage[];
   /** SHA-256 digest of the ordered images; salts the payload-bound messageId so changed screenshots never reuse a key. */
   imagesDigest?: string;
+  /** R185 r2: stable host idempotency key derived from the client-generated submissionId across retries/restarts. */
+  fixedMessageId?: string;
+  /** R185 r2: image-bearing direct transport never turns timeout/disconnect into a deterministic failure. */
+  deferUncertainFailure?: boolean;
   augmentStageOne?: (
     recordedDoc: ChoicesDoc,
     recordedCards: StoredChoiceCard[],
@@ -98,11 +106,18 @@ export interface ChoiceBatchStageHooks {
     submissions: ChoiceSubmission[],
     now: number,
   ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
+  /** R185 r2: deterministic failure is persisted together with the durable submission ledger (never for uncertain). */
+  augmentFailed?: (
+    failedDoc: ChoicesDoc,
+    failedCards: StoredChoiceCard[],
+    submissions: ChoiceSubmission[],
+    now: number,
+  ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
 }
 
 export interface ChoiceBatchOutcome {
   ok: boolean;
-  delivery: "sent" | "failed";
+  delivery: "sent" | "failed" | "unknown";
   messageId: string;
   text: string;
   views: ChoiceCardView[];
@@ -120,7 +135,7 @@ export interface ChoiceQueuedBatchOutcome {
   idempotent?: boolean;
 }
 
-type BatchRuntimePhase = "sending" | "failed" | "confirmed_pending_persist" | "done";
+type BatchRuntimePhase = "sending" | "awaiting_confirmation" | "failed" | "confirmed_pending_persist" | "done";
 
 /**
  * R174 r3 audit #4-#7: in-memory truth for one concrete batch attempt.
@@ -225,6 +240,8 @@ export class ChoiceService {
   private onChoicesChanged: ((agentId: string) => void) | undefined;
   private onDeliveryStateChanged: ((agentId: string, cardId: string, delivery: "pending" | "sent" | "failed") => void) | undefined;
   private sendTimeoutMs: number;
+  private setTimer: (callback: () => void, ms: number) => unknown;
+  private clearTimer: (handle: unknown) => void;
   private probeDelivery: ChoiceDeliveryProbe | undefined;
   private listAgents: (() => Promise<readonly ChoiceRecoveryAgent[]>) | undefined;
   /** 发送失败 warning 节流：键 `${agentId}:${cardId}`，Set 插入顺序即 FIFO/LRU，容量有界。 */
@@ -265,6 +282,8 @@ export class ChoiceService {
     this.onDeliveryStateChanged = options.onDeliveryStateChanged;
     this.probeDelivery = options.probeDelivery;
     this.listAgents = options.listAgents;
+    this.setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
+    this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     const rawTimeout = options.sendTimeoutMs;
     this.sendTimeoutMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
       ? Math.max(1, Math.floor(rawTimeout))
@@ -354,6 +373,7 @@ export class ChoiceService {
     signal?: AbortSignal,
     onLateSuccess?: () => void,
     images?: QaHostImage[],
+    onLateFailure?: (error: unknown) => void,
   ): Promise<void> {
     if (signal?.aborted) throw new Error("多选卡片回传等待已取消");
     const timeoutMs = this.sendTimeoutMs;
@@ -368,15 +388,20 @@ export class ChoiceService {
     void attempt.then(() => {
       if (!timedOut) return;
       try { onLateSuccess?.(); } catch { /* 迟到成功收敛失败绝不产生未处理拒绝 */ }
-    }, () => {});
+    }, lateError => {
+      if (!timedOut) return;
+      try { onLateFailure?.(lateError); } catch { /* 迟到确定性拒绝收敛失败不产生未处理拒绝 */ }
+    });
     try {
       const racers: Array<Promise<void>> = [
         attempt,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
+          timer = this.setTimer(() => {
             timedOut = true;
-            reject(new Error(`多选卡片回传发送超时（${timeoutMs}ms），选择已保留，可稍后重试`));
-          }, timeoutMs);
+            const timeoutError = new Error(`多选卡片回传发送超时（${timeoutMs}ms），选择已保留，可稍后重试`) as Error & { code?: string };
+            timeoutError.code = "CHOICE_SEND_TIMEOUT";
+            reject(timeoutError);
+          }, timeoutMs) as ReturnType<typeof setTimeout>;
           (timer as { unref?: () => void }).unref?.();
         }),
       ];
@@ -388,7 +413,7 @@ export class ChoiceService {
       }
       await Promise.race(racers);
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      if (timer !== undefined) this.clearTimer(timer);
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
@@ -855,7 +880,8 @@ export class ChoiceService {
     state.phase = "confirmed_pending_persist";
     this.batchRuntimeByAgent.set(agentId, state);
     return {
-      ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views: promoted.views,
+      ok: false, delivery: (hooks ?? state.hooks)?.deferUncertainFailure === true ? "unknown" : "failed",
+      messageId: state.messageId, text: state.text, views: promoted.views,
       error: promoted.error ?? "送达状态落盘重试失败",
     };
   }
@@ -863,7 +889,7 @@ export class ChoiceService {
   /** R174 r3 audit #6: bounded wait timed out, but the underlying host send resolved late. Converge if still ours. */
   private async reconcileBatchLateSuccess(agentId: string, state: BatchRuntimeState): Promise<void> {
     if (this.disposed) return;
-    if (state.phase !== "sending" && state.phase !== "failed") return;
+    if (state.phase !== "sending" && state.phase !== "awaiting_confirmation" && state.phase !== "failed") return;
     // R174 r4 #1: strict ownership double-check BEFORE any mutation/map write/hook invocation.
     //  a) runtime must still point to this exact timed-out attempt (a newer edited attempt supersedes it);
     //  b) every persisted card in the batch must still carry this stale messageId (not re-edited/re-numbered).
@@ -882,10 +908,24 @@ export class ChoiceService {
     }
     // Re-check runtime after the await: a new attempt may have been staged while we were reading persistence.
     const again = this.batchRuntimeByAgent.get(agentId);
-    if (this.disposed || again !== state || (state.phase !== "sending" && state.phase !== "failed")) return;
+    if (this.disposed || again !== state || (state.phase !== "sending" && state.phase !== "awaiting_confirmation" && state.phase !== "failed")) return;
     state.phase = "confirmed_pending_persist";
     this.batchRuntimeByAgent.set(agentId, state);
     await this.retryConfirmedBatch(agentId, state, state.hooks);
+  }
+
+  /** R185 r2: a timed-out image attempt later rejected deterministically; settle honestly as failed (same id can be retried). */
+  private async reconcileBatchLateFailure(agentId: string, state: BatchRuntimeState, error: unknown): Promise<void> {
+    if (this.disposed) return;
+    if (state.phase !== "awaiting_confirmation") return;
+    if (this.batchRuntimeByAgent.get(agentId) !== state || this.batchRuntimeByAgent.get(agentId)?.attemptId !== state.attemptId) return;
+    if (isUncertainHostSendError(error) || isTransientNetworkSendError(error)) {
+      // Still unknown, but the underlying transport is finished: allow a same-identifier retry to resend safely.
+      if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+      return;
+    }
+    await this.markBatchFailed(agentId, state.messageId, state.cards, state.submissions, state.hooks);
+    if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
   }
 
   /**
@@ -911,7 +951,24 @@ export class ChoiceService {
     const images = Array.isArray(hooks?.images) && hooks.images.length > 0 ? hooks.images : undefined;
     const imagesDigest = images !== undefined && typeof hooks?.imagesDigest === "string" && hooks.imagesDigest.length > 0
       ? hooks.imagesDigest : undefined;
-    const requestKey = `${this.batchRequestKey(items, inputText)}${imagesDigest !== undefined ? `\u0000${imagesDigest}` : ""}`;
+    const fixedMessageId = typeof hooks?.fixedMessageId === "string" && hooks.fixedMessageId.length > 0 ? hooks.fixedMessageId : undefined;
+    const requestKey = `${this.batchRequestKey(items, inputText)}${imagesDigest !== undefined ? `\u0000${imagesDigest}` : ""}${fixedMessageId !== undefined ? `\u0000${fixedMessageId}` : ""}`;
+    const activeNow = this.batchRuntimeByAgent.get(agentId);
+    if (activeNow && (activeNow.phase === "sending" || activeNow.phase === "awaiting_confirmation")) {
+      const views = activeNow.cards.map((card, index) => this.submissionView(card, activeNow.submissions[index]!, "pending"));
+      if (activeNow.requestKey === requestKey) {
+        return {
+          ok: false, delivery: "unknown", messageId: activeNow.messageId, text: activeNow.text, views,
+          error: "上一条带图消息结果待确认；请按同一提交标识查询或重试，不会分配新标识重复发送",
+        };
+      }
+      if (activeNow.phase === "awaiting_confirmation") {
+        return {
+          ok: false, delivery: "unknown", messageId: activeNow.messageId, text: activeNow.text, views,
+          error: "上一条带图消息结果待确认，确认前不会以新标识重发",
+        };
+      }
+    }
     const confirmed = this.batchRuntimeByAgent.get(agentId);
     if (confirmed?.phase === "confirmed_pending_persist") {
       if (confirmed.requestKey === requestKey) return this.retryConfirmedBatch(agentId, confirmed, hooks ?? confirmed.hooks);
@@ -979,7 +1036,14 @@ export class ChoiceService {
       const hasText = typeof inputText === "string" && inputText.trim().length > 0;
       const priorOnly = items.length === 1 ? doc.cards[items[0]!.cardId]?.submission : undefined;
       let retryIdentity: { messageId: string; submittedAt: number };
-      if (items.length === 1 && !hasText && priorOnly && choiceDeliveryOf(priorOnly) !== "sent") {
+      if (fixedMessageId !== undefined) {
+        // R185 r2: client submissionId owns the host idempotency key for the whole life of this submission,
+        // including cold restarts. Persisted submittedAt is reused when the same key is still on the cards.
+        const priorAt = priorOnly?.messageId === fixedMessageId
+          ? priorOnly.submittedAt
+          : drafts.map(draft => draft.original.submission).find(prior => prior?.messageId === fixedMessageId)?.submittedAt;
+        retryIdentity = { messageId: fixedMessageId, submittedAt: this.rememberAttemptTimestamp(fixedMessageId, priorAt ?? now) };
+      } else if (items.length === 1 && !hasText && priorOnly && choiceDeliveryOf(priorOnly) !== "sent") {
         const draft = drafts[0]!;
         const priorNote = typeof priorOnly.note === "string" ? priorOnly.note.trim() : "";
         const imageBaseId = imagesDigest !== undefined
@@ -1071,22 +1135,44 @@ export class ChoiceService {
     const onLateSuccess = () => {
       void this.reconcileBatchLateSuccess(agentId, state).catch(() => {});
     };
+    const onLateFailure = (lateError: unknown) => {
+      void this.reconcileBatchLateFailure(agentId, state, lateError).catch(() => {});
+    };
     try {
       let sendError: unknown = undefined;
       try {
-        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess, images);
+        await this.sendOutsideLock(agentId, state.text, state.messageId, undefined, onLateSuccess, images, onLateFailure);
       } catch (error) {
         sendError = error;
       }
       if (sendError !== undefined) {
         let treatAsDelivered = false;
-        if (isUncertainHostSendError(sendError)) {
+        const uncertainSend = isUncertainHostSendError(sendError) || isTransientNetworkSendError(sendError);
+        if (uncertainSend) {
           const probe = await this.probeHostDelivery(agentId, state.messageId).catch(() => ({ status: "unknown" as const, reason: "probe_failed" as const, error: sendError }));
           if (probe.status === "delivered" || probe.status === "queued") treatAsDelivered = true;
         }
         if (!treatAsDelivered) {
+          if (hooks?.deferUncertainFailure === true && uncertainSend) {
+            // R185 r2: timeout/disconnect is NOT a failure. Keep cards in their honest pending projection and
+            // the runtime as the ownership marker; a late host resolve continues through reconcileBatchLateSuccess
+            // with the same messageId. Only a later deterministic rejection may ever mark failed.
+            const locallyTimedOut = (sendError as { code?: unknown })?.code === "CHOICE_SEND_TIMEOUT";
+            if (locallyTimedOut) {
+              state.phase = "awaiting_confirmation";
+              if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.set(agentId, state);
+            } else if (this.batchRuntimeByAgent.get(agentId) === state) {
+              // Transport already rejected (disconnect/outcome_unknown): no late callback will arrive. Drop only
+              // the live marker; cards stay persisted pending and a same-identifier retry restages/sends the same id.
+              this.batchRuntimeByAgent.delete(agentId);
+            }
+            return {
+              ok: false, delivery: "unknown", messageId: state.messageId, text: state.text, views: finalViews,
+              error: "发送结果待确认；请按同一提交重试，不会分配新标识重复发送",
+            };
+          }
           if (!this.disposed) this.warnSendFailure(agentId, items[0]!.cardId, sendError);
-          const failed = await this.markBatchFailed(agentId, state.messageId, state.cards, state.submissions);
+          const failed = await this.markBatchFailed(agentId, state.messageId, state.cards, state.submissions, hooks ?? state.hooks);
           finalViews = failed.views;
           if (state.phase === "sending") {
             state.phase = "failed";
@@ -1122,7 +1208,11 @@ export class ChoiceService {
       }
       state.phase = "confirmed_pending_persist";
       this.batchRuntimeByAgent.set(agentId, state);
-      return { ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views: promoted.views, error: promoted.error ?? "送达状态落盘失败，已保留待重试保存" };
+      return {
+        ok: false, delivery: hooks?.deferUncertainFailure === true ? "unknown" : "failed",
+        messageId: state.messageId, text: state.text, views: promoted.views,
+        error: promoted.error ?? "送达状态落盘失败，已保留待重试保存",
+      };
     } finally {
       for (const { key, attempt } of attempts) {
         const cardId = key.slice(key.indexOf("\u0000") + 1);
@@ -1371,6 +1461,7 @@ export class ChoiceService {
     messageId: string,
     fallbackCards: StoredChoiceCard[],
     fallbackSubmissions: ChoiceSubmission[],
+    hooks?: ChoiceBatchStageHooks,
   ): Promise<{ delivery: "failed"; views: ChoiceCardView[] }> {
     try {
       const outcome = await this.store.transaction(agentId, async () => {
@@ -1408,7 +1499,8 @@ export class ChoiceService {
           changed = true;
         }
         const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
-        if (changed) await this.store.writeDocLocked(agentId, next);
+        const extra = changed ? await hooks?.augmentFailed?.(next, failedCards, fallbackSubmissions, now) : undefined;
+        if (changed || extra !== undefined) await this.store.writeDocLocked(agentId, next, extra);
         if (changed) {
           for (const card of failedCards) {
             if (nextCards[card.cardId]?.submission?.messageId === messageId) this.notifyDelivery(agentId, card.cardId, "failed");

@@ -23,12 +23,26 @@ const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode") === "dark" ? "dark" : "light";
 const theme = mode === "dark" ? darkTheme : lightTheme;
 const compact = params.get("compact") === "1";
-const layout = { compact, platform: compact ? "ios" : "web" };
+const platformParam = params.get("platform");
+const platform = platformParam === "web" || platformParam === "ios" || platformParam === "android"
+  ? platformParam : (compact ? "ios" : "web");
+const layout = { compact, platform };
 const host = { id: "s1", label: "R185 Node-backed test host" };
+let root = null;
 const navigation = {
   openAgent(arg) {
     const api = window.__focusHost;
-    if (api) api.calls.push({ kind: "openAgent", arg: JSON.parse(JSON.stringify(arg ?? null)) });
+    if (api) {
+      api.calls.push({ kind: "openAgent", arg: JSON.parse(JSON.stringify(arg ?? null)) });
+      // R185 r2 audit #1: model the real host navigation truthfully — returning to the main conversation
+      // UNMOUNTS the focus screen, so any image/text/annotation left in component memory would be lost.
+      api.unmounted = true;
+      root?.render(
+        <div data-testid="qa-focus-e2e-unmounted" style={{ padding: 24 }}>
+          已返回主会话 · 问答专注页已真实卸载
+        </div>,
+      );
+    }
   },
   openWorkspace() {},
 };
@@ -101,4 +115,5 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+root = createRoot(document.getElementById("root"));
+root.render(<App />);

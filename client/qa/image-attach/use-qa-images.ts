@@ -38,6 +38,8 @@ export interface QaImagesController {
   readonly pickFiles: () => Promise<void>;
   /** 追加浏览器 File（或同结构对象）；逐张读取校验，部分成功，返回汇总。 */
   readonly addFiles: (files: readonly any[], source?: QaWebInputSource | "pick") => Promise<QaImageBatchResult>;
+  /** R185 r2：同步读取最新内存图片（含 await 期间追加/删除），供自动离开判定与提交快照使用。 */
+  readonly getItems: () => readonly QaImageItem[];
   readonly remove: (id: string) => void;
   readonly clear: () => void;
   /** 供 QaImageBar 的 HtmlFrame onMessage 调用；外部一般无需直接调用。 */
@@ -94,6 +96,7 @@ export function useQaImages(): QaImagesController {
   const updateNotice = useCallback((next: QaImageNotice | null) => {
     if (mountedRef.current) setNoticeState(next);
   }, []);
+  const getItems = useCallback(() => itemsRef.current, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -119,7 +122,6 @@ export function useQaImages(): QaImagesController {
       return { items: itemsRef.current, added: [], rejected: [], notice: null };
     }
     updateNotice(null);
-    let current = itemsRef.current;
     const added: QaImageItem[] = [];
     const rejected: QaImageRejection[] = [];
     for (const file of list) {
@@ -138,17 +140,18 @@ export function useQaImages(): QaImagesController {
         });
         continue;
       }
-      const result = addQaImageItem(current, readResult.input);
+      // R185 r2: never write back an await-stale snapshot. Merge each completion against the live ref so a
+      // user removal during read cannot be resurrected and concurrently appended images cannot be overwritten.
+      const result = addQaImageItem(itemsRef.current, readResult.input);
       if (result.item) {
-        current = result.items;
         added.push(result.item);
-        updateItems(current);
+        updateItems(result.items);
       }
       if (result.rejection) rejected.push(result.rejection);
     }
     const finalNotice = noticeFromRejections(rejected);
     updateNotice(finalNotice);
-    return { items: current, added, rejected, notice: finalNotice };
+    return { items: itemsRef.current, added, rejected, notice: finalNotice };
   }, [updateItems, updateNotice]);
 
   const pickFiles = useCallback(async () => {
@@ -217,9 +220,10 @@ export function useQaImages(): QaImagesController {
     frameToken,
     pickFiles,
     addFiles,
+    getItems,
     remove,
     clear,
     acceptFrameMessage,
     handleFrameError,
-  }), [items, notice, frameToken, pickFiles, addFiles, remove, clear, acceptFrameMessage, handleFrameError]);
+  }), [items, notice, frameToken, pickFiles, addFiles, getItems, remove, clear, acceptFrameMessage, handleFrameError]);
 }

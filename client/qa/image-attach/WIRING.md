@@ -1,4 +1,6 @@
-# REQ-89 / R185 问答底部传图模块 · 接线说明（第二阶段已接线）
+# REQ-89 / R185 问答底部传图模块 · 接线说明（第二阶段已接线；R185 r2 终审修订见下）
+
+> **R185 r2 修订（feat/qa-panel）**：下文第 3 节中“RPC 超时一律不删图但仍按失败提示/可直接改图再发”的旧表述已被统一提交状态机取代。现在客户端每次显式发送生成稳定 `submissionId` 并冻结原图/正文/卡片备注/批注/游标；同一次提交的重试始终复用冻结快照、同一 `submissionId` 与同一宿主 `messageId`。全链路唯一超时 `QA_IMAGE_SEND_TIMEOUT_MS = 30_000`；超时或断线只显示中性「结果待确认」（`ok:true, delivery:"unknown"`，`qa-pending-notice`），不删任何内容、不乐观消费、不显示 SEND_FAILED；待确认期间再次点击「发送」只查询/重试原冻结提交，编辑或追加的内容不会被当作新消息偷发。宿主确认后仅按快照 CAS 移除原图，保留之后编辑的正文和新增图片；只有原提交确认且当前无未发送图/文字/批注才自动返回。确定性宿主拒绝才落 `failed/send_failed` 并允许同标识同键重试；成功后再发相同内容或改内容后新发由客户端生成新 `submissionId`，服务端持久账本 `session-workbench-qa-image-submissions`（只存标识/内容哈希/终态，无图片字节/正文/备注）保证跨重启不复用旧成功键。服务端同时以魔数嗅探真实 PNG/JPEG/WebP/GIF 并校验声明 MIME 一致。原 E2E-1..7 保留，新增 R185-r2-E2E-8..12 覆盖键盘多图底栏、卡片备注+批注+图片单发、失败保留、撤回暂存卡不丢图、纯图超时待确认与编辑保留；详见 `REQUIREMENTS.md` REQ-89 第 9 条。
 
 > 第一阶段交付独立新模块；第二阶段已在 `client/qa/qa-curated-focus.tsx` 完成端到端接线：底栏统一「发送」→ `qa.control submit_batch`（RPC 新增可选 `images`）→ 服务端同 `agentId` FIFO lane 直接调用宿主 `send(text, { messageId, activeTurnBehavior: "queue", images })`。本页保留接口与接线契约，手机原生真机未验项见第 6 节。
 
@@ -32,7 +34,7 @@ const payload = toHostImages(images.items);   // [{ data, mimeType }]，纯 base
 
 - **成功才清空**：仅当 RPC `submit_batch` 明确返回 `ok:true`（有图路径服务端只在宿主 send resolve 后返回）之后，才清理本次发送的图片；点击时、乐观更新时、读取文件完成时、RPC `ok:false` 或抛异常/超时时一律不删。
 - **快照 CAS，绝不 `clear()`**：发送前冻结 `outgoing = qaImages.items.slice()`；成功后仅 `for (const sent of outgoing) qaImages.remove(sent.id)`。发送期间用户追加的新图片 id 不在冻结快照内，原样保留（真实 Edge E2E 已验证在途追加图不被误删且可继续发送）。
-- **失败保留**：抛异常、Promise reject、RPC 返回 `ok:false` / `accepted:false` 或超时（结果不确定）时，**一张都不删**，与现有错误提示（`setError(formatDisplayError(...))`）并存；用户可直接重试、换图或手动移除。宿主以 `TooManyImagesError` / `ImageTooLargeError` / 解码失败拒绝时同样保留，由现有发送错误区显示失败原因。
+- **失败保留**：抛异常、Promise reject、RPC 返回 `ok:false` / `accepted:false` 时，**一张都不删**，与现有错误提示（`setError(formatDisplayError(...))`）并存；用户可直接重试、换图或手动移除。宿主以 `TooManyImagesError` / `ImageTooLargeError` / 解码失败拒绝时同样保留，由现有发送错误区显示失败原因。**超时/断线不再算失败**：显示中性结果待确认，保留冻结快照并按同一 `submissionId` 查询/重试（详见页首 R185 r2 修订）。
 - 现有卡片/多步 legacy 提交若失败后只部分送达，只有实际携带图片的 v3 `submit_batch` 确认成功才清理对应快照；失败提示显示于 `qa-focus-error`，图片、文字、卡片草稿、批注全部保留，可直接点「发送」一键重试。
 
 ## 4. 草稿是否保存图片及理由

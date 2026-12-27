@@ -23,6 +23,15 @@ export type QaImageMimeType = (typeof QA_IMAGE_MIME_TYPES)[number];
 export const QA_IMAGE_ACCEPT = QA_IMAGE_MIME_TYPES.join(",");
 
 /**
+ * R185 r2：带图提交全链路唯一超时口径。宿主单次发送 RPC 的硬上限约 30s；插件内外层、卡片直发与
+ * 纯图/图文通道全部使用这一个等待预算。到期只代表“结果待确认”，绝不再伪装成失败；底层迟到成功
+ * 继续按同一提交标识/同一宿主 messageId 收敛。
+ */
+export const QA_IMAGE_SEND_TIMEOUT_MS = 30_000;
+/** 客户端每次显式点击“发送”生成的稳定提交标识；重试同一次提交始终复用该标识，新意图才换新标识。 */
+export const QA_IMAGE_SUBMISSION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+
+/**
  * 单张图片的 base64 JSON（{"data":...,"mimeType":...} 的 UTF-8 字节数）上限：2.5 MiB。
  * 手机帧整条回传信封（含 token/name/type）同样受这个上限约束，低于 HtmlFrame 的 4 MiB
  * 单条上限，给 WebView 桥与信封留出余量。2.5 MiB 也远低于宿主单图 4.5 MiB 的 base64 预算。

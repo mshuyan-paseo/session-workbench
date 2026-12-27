@@ -32,6 +32,9 @@ export interface ChoiceServerOptions {
   ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   /** R110：测试/嵌入方可注入更短发送超时；生产缺省 CHOICE_SEND_TIMEOUT_MS。 */
   sendTimeoutMs?: number;
+  /** R185 r2：可注入统一时钟定时器（与 QA v3 同一虚拟时钟），生产缺省 setTimeout/clearTimeout。 */
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 /**
@@ -96,7 +99,9 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
         send,
         onChoicesChanged: options.onChoicesChanged,
         ...(options.onDeliveryStateChanged ? { onDeliveryStateChanged: options.onDeliveryStateChanged } : {}),
-        ...(options.sendTimeoutMs !== undefined ? { sendTimeoutMs: options.sendTimeoutMs } : {}),
+  ...(options.sendTimeoutMs !== undefined ? { sendTimeoutMs: options.sendTimeoutMs } : {}),
+  ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
+  ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),
         probeDelivery: (agentId, messageId) => probeChoiceTimelineDelivery(paseo, agentId, messageId),
         listAgents: () => listChoiceRecoveryAgents(paseo),
       });

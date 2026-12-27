@@ -3,7 +3,8 @@ import { z } from "zod";
 import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGTH, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
 import {
   QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES, QA_IMAGE_MIME_TYPES,
-  isCanonicalQaImageBase64, qaImageJsonBytes,
+  QA_IMAGE_SUBMISSION_ID_REGEX,
+  isCanonicalQaImageBase64, qaImageJsonBytes, sniffQaImageMimeFromBase64,
 } from "./qa-images.ts";
 
 /**
@@ -1203,6 +1204,13 @@ export const qaSubmitBatchImageSchema = z.object({
   if (qaImageJsonBytes(image.data, image.mimeType) > QA_IMAGE_MAX_JSON_BYTES) {
     ctx.addIssue({ code: "custom", path: ["data"], message: "单张图片 base64 JSON 超过 2.5 MiB 上限" });
   }
+  // R185 r2：服务端零依赖魔数嗅探，声明类型必须与真实栅格字节一致；SVG/HTML/PDF/伪装扩展名一律拒绝。
+  const sniffed = sniffQaImageMimeFromBase64(image.data);
+  if (sniffed === null) {
+    ctx.addIssue({ code: "custom", path: ["data"], message: "图片内容不是受支持的 PNG/JPEG/WebP/GIF 栅格数据" });
+  } else if (sniffed !== image.mimeType) {
+    ctx.addIssue({ code: "custom", path: ["mimeType"], message: "图片声明类型与真实内容不一致" });
+  }
 });
 export type QaSubmitBatchImage = z.output<typeof qaSubmitBatchImageSchema>;
 
@@ -1217,6 +1225,11 @@ export const qaSubmitBatchInputSchema = z.object({
   recovery: qaOutboxRecoverySchema.optional(),
   /** R185 optional inline images; omitted/[] keeps the R184 queued path byte-for-byte unchanged. */
   images: z.array(qaSubmitBatchImageSchema).max(QA_IMAGE_MAX_COUNT).optional(),
+  /**
+   * R185 r2：客户端为“本次用户发送意图”生成的稳定提交标识。同一次提交的所有重试必须复用同一标识；
+   * 成功后再次发送相同内容或确定性失败后改内容才换新标识。旧调用方缺省时服务端按兼容规则分配。
+   */
+  submissionId: z.string().regex(QA_IMAGE_SUBMISSION_ID_REGEX).optional(),
 }).strict().superRefine((value, ctx) => {
   const seen = new Set<string>();
   for (let i = 0; i < value.cards.length; i += 1) {
@@ -1226,6 +1239,9 @@ export const qaSubmitBatchInputSchema = z.object({
   }
   const hasText = typeof value.text === "string" && value.text.trim().length > 0;
   const images = value.images ?? [];
+  if (value.submissionId !== undefined && images.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["submissionId"], message: "submissionId 仅用于带图片的提交，无图提交继续沿用 R184 持久 outbox" });
+  }
   let totalImageBytes = 0;
   for (let i = 0; i < images.length; i += 1) {
     totalImageBytes += qaImageJsonBytes(images[i]!.data, images[i]!.mimeType);
@@ -1318,7 +1334,9 @@ export const qaRefreshTopicSuccessSchema = z.object({
 export const qaReceiptSuccessSchema = z.object({
   ok: z.literal(true), action: z.enum(["mark_read", "submit_choice", "follow_up", "submit_batch"]),
   topicRevision: safePosInt, remainingActionable: safeNonNegInt, nextTopicId: qaTopicIdSchema.nullable().optional(),
-  delivery: z.enum(["pending", "queued", "sent", "failed"]).optional(), messageId: z.string().min(1).max(300).optional(),
+  /** R185 r2: "unknown" = 已持久记录、结果待确认（非失败）；客户端保留冻结内容并按同一 submissionId 查询/重试。 */
+  delivery: z.enum(["pending", "queued", "sent", "failed", "unknown"]).optional(), messageId: z.string().min(1).max(300).optional(),
+  submissionId: z.string().regex(QA_IMAGE_SUBMISSION_ID_REGEX).optional(),
 }).strict();
 
 export const qaControlOutputSchema = z.union([

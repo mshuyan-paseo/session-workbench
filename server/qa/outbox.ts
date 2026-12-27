@@ -1,6 +1,7 @@
 import { QA_QUEUE_RETRY_DELAYS_MS, type QaOutboxJob } from "../../shared/qa-contract.ts";
+import { QA_IMAGE_SEND_TIMEOUT_MS } from "../../shared/qa-images.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
-import { isUncertainHostSendError } from "../host-delivery.ts";
+import { isTransientNetworkSendError, isUncertainHostSendError } from "../host-delivery.ts";
 import type { ChoiceDeliveryProbeResult } from "../choices/delivery-probe.ts";
 
 /**
@@ -52,20 +53,8 @@ export interface QaOutboxWorker {
   runExclusive<T>(agentId: string, task: () => Promise<T>): Promise<T>;
 }
 
-const DEFAULT_SEND_TIMEOUT_MS = 30_000;
+const DEFAULT_SEND_TIMEOUT_MS = QA_IMAGE_SEND_TIMEOUT_MS;
 const DEFAULT_PERSIST_RETRY_MS = 500;
-
-/** Network/transient transport errors are retryable with the same idempotency key; explicit host rejection stays fatal. */
-function isTransientNetworkSendError(error: unknown): boolean {
-  const record = error !== null && typeof error === "object" ? error as Record<string, unknown> : null;
-  const parts = [
-    typeof error === "string" ? error : undefined,
-    record?.message, record?.code, record?.name, record?.errorCode,
-  ].filter((value): value is string => typeof value === "string");
-  const normalized = parts.join(" ").toLowerCase();
-  if (normalized.length === 0) return false;
-  return /econnreset|econnrefused|econnaborted|etimedout|ehostunreach|enetunreach|eai_again|eagain|socket hang up|fetch failed|network(?:[\s_-]+error)?|temporarily unavailable|service unavailable|bad gateway|gateway timeout|connection (?:reset|refused|closed|aborted)|连接(?:重置|中断|断开|被重置)|网络(?:错误|异常|抖动|不可用|超时)|临时不可用|网关超时/.test(normalized);
-}
 
 export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWorker {
   const retryDelays = (options.retryDelaysMs ?? QA_QUEUE_RETRY_DELAYS_MS).filter(ms => typeof ms === "number" && Number.isFinite(ms) && ms >= 0);

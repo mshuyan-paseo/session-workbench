@@ -32,6 +32,7 @@ import type { AnnotationSession } from "../annotations/sessions.ts";
 import { EditorModal } from "../annotations/editor-modal.tsx";
 import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
 import { useQaImages, QaImageBar, toHostImages } from "./image-attach/index.ts";
+import { QA_IMAGE_SUBMISSION_ID_REGEX, type QaHostImage, type QaImageItem } from "../../shared/qa-images.ts";
 
 export type QaFocusScreenProps = PluginScreenProps & {
   runtime?: PluginRuntime;
@@ -48,6 +49,44 @@ const QA_SCROLL_CARD_TOP_GAP = 12;
 const NO_ANNOTATION_SUBSCRIBE = () => () => {};
 const NO_ANNOTATION_SNAPSHOT = () => 0;
 const MAX_TIMER_MS = 2_147_483_000;
+
+/** R185 r2：一次用户显式发送意图的冻结快照。同标识重试只复用这份原始内容，不掺入之后编辑/追加的数据。 */
+interface FrozenImageSubmission {
+  submissionId: string;
+  signature: string;
+  submittedAt: number;
+  outgoingImages: QaImageItem[];
+  hostImages: QaHostImage[];
+  hasImages: boolean;
+  rawText: string;
+  payloadText?: string;
+  cardsPayload: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }>;
+  legacyPayloads: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }>;
+  withAnnotations: boolean;
+  sentDraftSnapshots: Array<{ id: string; revision: number; question: string }>;
+  recovery?: { followText?: string; annotations?: Array<{ question: string; anchor: Anchor }> };
+  consumeUnreadUpToSeq?: number;
+}
+type ActiveImageSubmission = { status: "unknown" | "failed"; frozen: FrozenImageSubmission };
+
+function createImageSubmissionId(): string {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let suffix = "";
+    try {
+      const cryptoApi = (globalThis as any).crypto;
+      if (cryptoApi && typeof cryptoApi.randomUUID === "function") suffix = String(cryptoApi.randomUUID()).replaceAll("-", "");
+      else if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
+        const bytes = new Uint8Array(16);
+        cryptoApi.getRandomValues(bytes);
+        for (let index = 0; index < bytes.length; index += 1) suffix += Number(bytes[index]).toString(16).padStart(2, "0");
+      }
+    } catch { /* fallback below */ }
+    if (suffix.length < 16) suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+    const candidate = `qis_${suffix.replace(/[^A-Za-z0-9]/g, "").slice(0, 48)}`;
+    if (QA_IMAGE_SUBMISSION_ID_REGEX.test(candidate)) return candidate;
+  }
+  return `qis_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 18)}`;
+}
 /**
  * R184 recovered-annotation provenance: session -> (draft note id -> failed-job origin id). A restored annotation
  * keeps its note id across remote snapshots and edits, so remounting focus never duplicates it even if the user
@@ -660,6 +699,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
 
   /* ----------------------------- explicit bottom send / read ----------------------------- */
   const [followText, setFollowText] = useState("");
+  const followTextRef = useRef("");
+  followTextRef.current = followText;
+  /** 结果待确认的内联提示（非错误色）；非空时发送按钮始终可用于按原快照查询/重试同一 submissionId。 */
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+  const activeImageSubmissionRef = useRef<ActiveImageSubmission | null>(null);
   const followInputRef = useRef<any>(null);
   const followAutosize = useMultilineInputAutosize({
     value: followText, platform: Platform?.OS, compact, lineHeight: lineH,
@@ -687,7 +731,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const [busy, setBusy] = useState<"send" | "read" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
-  const sendDisabled = busy !== null || (filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0 && qaImages.items.length === 0);
+  const sendDisabled = busy !== null || (pendingNotice === null && filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0 && qaImages.items.length === 0);
   const readDisabled = busy !== null || (unreadPureTopics.length === 0 && unreadLegacyAnswers.length === 0);
 
   /* --------------------- R184 terminal background failure input recovery --------------------- */
@@ -835,9 +879,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
 
   const sendBatch = useCallback(async () => {
     if (busy !== null) return;
-    // R185: freeze the exact image snapshot carried by this send. Cleanup below removes ONLY these ids,
-    // so screenshots appended while the host confirmation is in flight are never touched.
-    const outgoingImages = qaImages.items.slice();
+    // R185 r2: freeze every byte of this explicit user intent. Cleanup and retries only ever touch this snapshot.
+    const outgoingImages = qaImages.getItems().slice();
     const hostImages = toHostImages(outgoingImages);
     const hasImages = hostImages.length > 0;
     const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
@@ -853,35 +896,43 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
     const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
     const hasRaw = raw.trim().length > 0;
-    if (filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
+    const active = activeImageSubmissionRef.current;
+    const retryingUnknown = active?.status === "unknown";
+    if (!retryingUnknown && filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
     const cardsPayload: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }> = [];
-    for (const card of filledNow) {
-      const draft = cardDrafts[card.cardId];
-      if (!draft) continue;
-      const payload = buildCardPayload(card, draft);
-      if (payload) cardsPayload.push(payload);
+    if (!retryingUnknown) {
+      for (const card of filledNow) {
+        const draft = cardDrafts[card.cardId];
+        if (!draft) continue;
+        const payload = buildCardPayload(card, draft);
+        if (payload) cardsPayload.push(payload);
+      }
     }
     // Legacy (not-yet-v3-adopted) cards keep their historical per-card choices RPC, but are filled/cleared from
     // the SAME bottom composer and the SAME local draft store, so v3+legacy submit as one explicit user action.
     const legacyPayloads: typeof cardsPayload = [];
-    for (const card of legacyFilledNow) {
-      const draft = cardDrafts[card.cardId];
-      if (!draft) continue;
-      const payload = buildCardPayload(card, draft);
-      if (payload) legacyPayloads.push(payload);
+    if (!retryingUnknown) {
+      for (const card of legacyFilledNow) {
+        const draft = cardDrafts[card.cardId];
+        if (!draft) continue;
+        const payload = buildCardPayload(card, draft);
+        if (payload) legacyPayloads.push(payload);
+      }
     }
-    if (cardsPayload.length === 0 && legacyPayloads.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
+    if (!retryingUnknown && cardsPayload.length === 0 && legacyPayloads.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
     const sentDraftSnapshots = withAnnotations ? notesToSend.map(note => ({ id: note.id, revision: note.revision, question: note.question })) : [];
     let payloadText: string | undefined;
-    if (withAnnotations) {
-      try {
-        payloadText = formatSubmission(raw, notesToSend, annotationBatchId!);
-      } catch (formatError) {
-        setError(formatDisplayError(formatError));
-        return;
+    if (!retryingUnknown) {
+      if (withAnnotations) {
+        try {
+          payloadText = formatSubmission(raw, notesToSend, annotationBatchId!);
+        } catch (formatError) {
+          setError(formatDisplayError(formatError));
+          return;
+        }
+      } else if (hasRaw) {
+        payloadText = raw;
       }
-    } else if (hasRaw) {
-      payloadText = raw;
     }
     // R184 retry snapshot: raw composer text + annotation drafts that will be CAS-cleaned right after queued ack.
     // It never changes the wire payload; a terminal background failure uses it to rehydrate editable inputs.
@@ -896,8 +947,40 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       : undefined;
     // Current-screen pure Q&A maximum entrySeq (entries with no pending card). Cards with pending cards are never consumed by cursor.
     const pureSeqs = visibleEntries.filter(entry => pendingCardsFor(entry.topic).length === 0).map(entry => qaEntrySeqOf(entry.topic));
-    const consumeUnreadUpToSeq = pureSeqs.length > 0 ? Math.max(...pureSeqs) : undefined;
-    const submittedIds = new Set(cardsPayload.map(card => card.cardId));
+    const consumeUnreadUpToSeq = retryingUnknown ? undefined : pureSeqs.length > 0 ? Math.max(...pureSeqs) : undefined;
+    const currentSignature = JSON.stringify({
+      v: 2,
+      raw,
+      cards: cardsPayload,
+      legacy: legacyPayloads,
+      payloadText: payloadText ?? null,
+      annotations: sentDraftSnapshots,
+      images: outgoingImages.map(item => [item.id, item.mimeType, item.data.length]),
+      cursor: consumeUnreadUpToSeq ?? null,
+    });
+    let frozen: FrozenImageSubmission;
+    if (retryingUnknown && active) {
+      // Until a definite result arrives, the button can only query/retry the original frozen submission.
+      // Content edited/appended after the timeout stays in the composer untouched and is never sent under a new id.
+      frozen = active.frozen;
+    } else if (active && active.status === "failed" && hasImages && active.frozen.signature === currentSignature) {
+      // Deterministic failure is terminal; an unchanged one-click retry keeps the same identifier/messageId.
+      frozen = active.frozen;
+    } else {
+      frozen = {
+        submissionId: createImageSubmissionId(),
+        signature: currentSignature,
+        submittedAt: Date.now(),
+        outgoingImages, hostImages, hasImages, rawText: raw,
+        ...(payloadText !== undefined ? { payloadText } : {}),
+        cardsPayload, legacyPayloads, withAnnotations, sentDraftSnapshots,
+        ...(recovery !== undefined ? { recovery } : {}),
+        ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
+      };
+    }
+    const attemptCards = frozen.cardsPayload;
+    const attemptSubmitAt = frozen.submittedAt;
+    const submittedIds = new Set(attemptCards.map(card => card.cardId));
     const legacyAnswersToConsume = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId }));
     let anyDelivered = false;
     const legacySubmittedIds = new Set<string>();
@@ -905,43 +988,85 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     let v3Accepted = false;
     let anyDeliveryFailure = false;
     let shouldAutoLeave = false;
-    const submitAt = Date.now();
     submitStartedRef.current = true;
     relaxAutoPosition();
     setBusy("send");
     setError(null);
     try {
-      const hasV3Work = cardsPayload.length > 0 || withAnnotations || hasRaw || hasImages;
+      const hasV3Work = attemptCards.length > 0 || frozen.withAnnotations || frozen.rawText.trim().length > 0 || frozen.hasImages;
       if (hasV3Work) {
-        const res: any = await rpcRef.current({
-          agentId: resolvedAgentId, action: "submit_batch", cards: cardsPayload,
-          ...(payloadText !== undefined ? { text: payloadText } : {}),
-          ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
-          ...(recovery !== undefined ? { recovery } : {}),
-          ...(hasImages ? { images: hostImages } : {}),
-        });
+        let res: any;
+        try {
+          res = await rpcRef.current({
+            agentId: resolvedAgentId, action: "submit_batch", cards: attemptCards,
+            ...(frozen.payloadText !== undefined ? { text: frozen.payloadText } : {}),
+            ...(frozen.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: frozen.consumeUnreadUpToSeq } : {}),
+            ...(frozen.recovery !== undefined ? { recovery: frozen.recovery } : {}),
+            ...(frozen.hasImages ? { images: frozen.hostImages, submissionId: frozen.submissionId } : {}),
+          });
+        } catch (transportError) {
+          if (frozen.hasImages) {
+            // Transport timeout/disconnect while image bytes were in flight is never a confirmed failure.
+            activeImageSubmissionRef.current = { status: "unknown", frozen };
+            setPendingNotice("结果待确认：上一条发送可能已送达，尚未收到确定回执；原图片、文字、卡片和批注均已保留。再次点击「发送」将按同一提交查询/重试，不会重复送达，也不会把之后修改的内容当作新消息发出。");
+            return;
+          }
+          throw transportError;
+        }
         if (!res || res.ok !== true) {
+          if (frozen.hasImages && res?.code === "SEND_FAILED") {
+            // Definite host rejection: a terminal result, so editing and sending again may allocate a new identifier.
+            activeImageSubmissionRef.current = { status: "failed", frozen };
+            setPendingNotice(null);
+            setError(formatDisplayError(res.error ?? "发送失败"));
+            return;
+          }
+          if (frozen.hasImages && res?.code === "SEND_UNKNOWN") {
+            activeImageSubmissionRef.current = { status: "unknown", frozen };
+            setPendingNotice("结果待确认：上一条带图消息尚未收到确定回执；再次点击「发送」只会查询/重试原提交，不会以新标识重发修改后的内容。");
+            return;
+          }
           setError(formatDisplayError(res?.error ?? "发送失败"));
+          return;
+        }
+        if (frozen.hasImages && res.delivery === "unknown") {
+          // Honest pending state: keep every byte and the same submissionId; no cleanup, no optimistic consumption.
+          activeImageSubmissionRef.current = { status: "unknown", frozen };
+          setPendingNotice("结果待确认：上一条发送可能已送达，尚未收到确定回执；原图片、文字、卡片和批注均已保留。再次点击「发送」将按同一提交查询/重试，不会重复送达，也不会把之后修改的内容当作新消息发出。");
           return;
         }
         anyDelivered = true;
         // R184: server first phase already persisted review=0 and returned delivery:"queued" (or idempotent "sent").
         v3Accepted = true;
-        // R185: only an accepted send clears the frozen snapshot; failures keep every image for edit/retry.
-        if (hasImages) {
-          for (const sentImage of outgoingImages) qaImages.remove(sentImage.id);
+        if (frozen.hasImages) {
+          activeImageSubmissionRef.current = null;
+          setPendingNotice(null);
+          // Snapshot CAS only removes the exact ids carried by this frozen submission; images appended while
+          // waiting (or edited after a pending timeout) keep their own ids and survive untouched.
+          for (const sentImage of frozen.outgoingImages) qaImages.remove(sentImage.id);
         }
         // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
-        if (withAnnotations && annotationSession && annotationScope) {
-          const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
+        if (frozen.withAnnotations && annotationSession && annotationScope) {
+          const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, frozen.sentDraftSnapshots);
           annotationCleanupSkipsRef.current = cleanup.skipped;
         }
-        setFollowText("");
-        for (const card of cardsPayload) clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, card.cardId));
+        if (followTextRef.current === frozen.rawText) {
+          followTextRef.current = "";
+          setFollowText("");
+        } else if (followText === frozen.rawText) {
+          setFollowText(prev => (prev === frozen.rawText ? "" : prev));
+        }
+        for (const card of attemptCards) {
+          const currentCard = pendingNow.find(item => item.cardId === card.cardId);
+          const currentDraft = currentCard ? cardDrafts[card.cardId] : undefined;
+          const builtNow = currentCard && currentDraft ? buildCardPayload(currentCard, currentDraft) : null;
+          // Never wipe an edit made while the previous submission was awaiting confirmation.
+          if (!builtNow || JSON.stringify(builtNow) === JSON.stringify(card)) clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, card.cardId));
+        }
         setOptimisticCards(prev => {
           const next = { ...prev };
-          for (const card of cardsPayload) {
-            next[card.cardId] = { action: card.actionId, selectedIds: [...card.selectedIds], ...(card.note !== undefined ? { note: card.note } : {}), submittedAt: submitAt };
+          for (const card of attemptCards) {
+            next[card.cardId] = { action: card.actionId, selectedIds: [...card.selectedIds], ...(card.note !== undefined ? { note: card.note } : {}), submittedAt: attemptSubmitAt };
           }
           return next;
         });
@@ -950,13 +1075,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           for (const entry of visibleEntries) {
             const pendingIds = pendingCardsFor(entry.topic).map(card => card.cardId);
             const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id));
-            const pureConsumed = pendingIds.length === 0 && consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= consumeUnreadUpToSeq;
+            const pureConsumed = pendingIds.length === 0 && frozen.consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= frozen.consumeUnreadUpToSeq;
             if (fullyByCards || pureConsumed) next[entry.topicId] = true;
           }
           return next;
         });
       }
-      for (const payload of legacyPayloads) {
+      for (const payload of frozen.legacyPayloads) {
         try {
           const legacyRes: any = await legacyChoicesRpcRef.current({
             agentId: resolvedAgentId, action: "submit", cardId: payload.cardId, actionId: payload.actionId,
@@ -968,7 +1093,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           clearChoiceDraft(choiceDraftKey(hostId, resolvedAgentId, payload.cardId));
           setOptimisticCards(prev => ({
             ...prev,
-            [payload.cardId]: { action: payload.actionId, selectedIds: [...payload.selectedIds], ...(payload.note !== undefined ? { note: payload.note } : {}), submittedAt: submitAt, allowOverrideFailed: true },
+            [payload.cardId]: { action: payload.actionId, selectedIds: [...payload.selectedIds], ...(payload.note !== undefined ? { note: payload.note } : {}), submittedAt: attemptSubmitAt, allowOverrideFailed: true },
           }));
           anyDelivered = true;
           legacySubmittedIds.add(payload.cardId);
@@ -996,7 +1121,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         }
       }
       // R184 experience rule: if this explicit send left zero unfinished items on the visit snapshot,
-      // return to main chat immediately. Otherwise stay in place (same ScrollView, same scrollTop/card position).
+      // return to main chat immediately. R185 r2: any still-unsent image, composer text or annotation draft
+      // (for example appended while the send was in flight, or edited while a prior submission was pending)
+      // forbids auto-leaving; otherwise unmounting would silently discard those unsent bytes.
       const remainingPendingAfterSend = [
         ...pendingNow.filter(card => !submittedIds.has(card.cardId)),
         ...legacyPendingNow.filter(card => !legacySubmittedIds.has(card.cardId)),
@@ -1004,14 +1131,19 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const remainingPureUnreadAfterSend = visibleEntries.filter(entry => {
         if (pendingCardsFor(entry.topic).length > 0) return false;
         if (!entry.topic.unreadAssistant || optimisticRead[entry.topicId] === true) return false;
-        return !(v3Accepted && consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= consumeUnreadUpToSeq);
+        return !(v3Accepted && frozen.consumeUnreadUpToSeq !== undefined && qaEntrySeqOf(entry.topic) <= frozen.consumeUnreadUpToSeq);
       });
       const remainingLegacyAnswers = legacyAnswersToConsume.length - legacyAnswersConsumed;
+      const liveAnnotationDrafts = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
+      const hasUnsentImages = qaImages.getItems().length > 0;
+      const hasUnsentText = followTextRef.current.trim().length > 0;
+      const hasUnsentAnnotations = liveAnnotationDrafts.length > 0;
       shouldAutoLeave = !anyDeliveryFailure
         && (hasV3Work ? v3Accepted : true)
         && remainingPendingAfterSend.length === 0
         && remainingPureUnreadAfterSend.length === 0
-        && remainingLegacyAnswers === 0;
+        && remainingLegacyAnswers === 0
+        && !hasUnsentImages && !hasUnsentText && !hasUnsentAnnotations;
     } catch (e) {
       setError(formatDisplayError(e));
     } finally {
@@ -1019,7 +1151,6 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (shouldAutoLeave) leave();
     }
   }, [busy, qaImages, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
-
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
     const targets = visibleEntries
@@ -1464,6 +1595,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               value={followText}
               onChangeText={(value: string) => {
                 const next = String(value ?? "");
+                followTextRef.current = next;
                 setFollowText(next);
                 const scrollComposer = () => followAutosize.scrollToEnd();
                 if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
@@ -1494,6 +1626,16 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>发送</Text>
             </Pressable>
           </View>
+          {pendingNotice ? (
+            <Text
+              testID="qa-pending-notice"
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+              style={{ color: c.foreground, fontSize: sm, lineHeight: smLineH, backgroundColor: c.surface1, borderWidth: 1, borderColor: c.border, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 7 }}
+            >
+              {pendingNotice}
+            </Text>
+          ) : null}
           {error ? <Text testID="qa-focus-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{error}</Text> : null}
         </View>
       </View>
