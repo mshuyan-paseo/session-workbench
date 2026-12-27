@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as ReactNative from "react-native";
-import { Platform, Pressable, Text, View } from "react-native";
+// v0.8.12：Paseo 宿主 compiler-build 把 react-native 作为 CommonJS external 包装；具名导入编译为直接属性读取
+// （import_react_native.Keyboard/Dimensions/KeyboardAvoidingView），不经命名空间 interop getter 循环，Hermes 下更可靠。
+import { Dimensions, Keyboard, Platform, Pressable, Text, View } from "react-native";
 import { Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { Anchor, Annotation, Scope } from "../../shared/model.ts";
@@ -9,7 +10,7 @@ import type { QaRenderedRound, QaTopic } from "../../shared/qa-contract.ts";
 import type { PluginRuntime } from "../annotations/runtime.ts";
 import { attachSelectionMenu, type SelectionMenuHandle } from "../annotations/native-selection-menu.ts";
 import {
-  QA_KEYBOARD_PRE_SHRINK_WINDOW_MS, acknowledgeNativeKeyboardShown, applyNativeLayoutHeight,
+  QA_KEYBOARD_PRE_SHRINK_WINDOW_MS, QA_KEYBOARD_SHRINK_TOLERANCE_PX, acknowledgeNativeKeyboardShown, applyNativeLayoutHeight,
   applyWindowHeightChange, createNativeLayoutGeometry, expireNativeKeyboardShrink, extractLayoutSafeAreaBottom, extractWindowHeight,
   inferIosSafeAreaBottom, nextNativeKeyboardHeight, qaKeyboardEventNames, readWebViewport, resolveKeyboardInset,
   type QaKeyboardResolution, type QaNativeLayoutGeometry, type QaWebViewportMetrics,
@@ -37,6 +38,11 @@ export interface QaKeyboardInsetRuntime {
   layout?: unknown;
   /** R192 必修 2：根容器 ref（iOS 原生经 measureInWindow 实测容器底边离屏底距离，安全区只计一次）。 */
   containerRef?: { current: any };
+  /**
+   * v0.8.12：真实 iOS 分支外层已由原生 KeyboardAvoidingView(behavior="padding") 负责键盘 padding 时置 true，
+   * 本 hook 仍计算真实 keyboardHeight 用于滚动跟随，但 paddingBottom 让位为 0，绝不双倍顶起。
+   */
+  keyboardAvoidingViewActive?: boolean;
 }
 export interface QaKeyboardInsetResult extends QaKeyboardResolution {
   /** 与 paddingBottom 同值别名，便于调用处语义化。 */
@@ -54,7 +60,7 @@ function sameWebViewport(a: QaWebViewportMetrics, b: QaWebViewportMetrics): bool
 }
 function readNativeDimensionsHeight(kind: "window" | "screen" = "window"): number {
   try {
-    return extractWindowHeight((ReactNative as any)?.Dimensions?.get?.(kind));
+    return extractWindowHeight(Dimensions?.get?.(kind));
   } catch {
     return 0;
   }
@@ -73,9 +79,9 @@ function readNativeDimensionsHeight(kind: "window" | "screen" = "window"): numbe
  */
 export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardInsetResult {
   const hasRuntimeKey = (key: keyof QaKeyboardInsetRuntime) => runtime !== undefined && runtime !== null && Object.prototype.hasOwnProperty.call(runtime, key);
-  const platformRaw = hasRuntimeKey("platform") ? runtime!.platform : ((ReactNative as any)?.Platform?.OS as string | undefined);
+  const platformRaw = hasRuntimeKey("platform") ? runtime!.platform : (Platform?.OS as string | undefined);
   const platform = typeof platformRaw === "string" ? platformRaw.toLowerCase() : null;
-  const keyboard = hasRuntimeKey("keyboard") ? runtime!.keyboard : ((ReactNative as any)?.Keyboard as QaKeyboardInsetRuntime["keyboard"]);
+  const keyboard = hasRuntimeKey("keyboard") ? runtime!.keyboard : (Keyboard as unknown as QaKeyboardInsetRuntime["keyboard"]);
   const globalObject = globalThis as any;
   const win = hasRuntimeKey("windowObject") ? runtime!.windowObject : (typeof globalObject.window !== "undefined" ? globalObject.window : null);
   const hasExplicitSafeAreaBottom = hasRuntimeKey("safeAreaBottom") && typeof runtime!.safeAreaBottom === "number";
@@ -148,9 +154,8 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
       }
     }
     try {
-      const dims = (ReactNative as any)?.Dimensions;
-      if (!dims || typeof dims.addEventListener !== "function") return undefined;
-      const sub = dims.addEventListener("change", (event: any) => handleResize(event));
+      if (!Dimensions || typeof Dimensions.addEventListener !== "function") return undefined;
+      const sub: any = Dimensions.addEventListener("change", (event: any) => handleResize(event));
       return () => {
         try {
           if (typeof sub === "function") sub();
@@ -264,17 +269,36 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
     windowHeight: geometry.windowHeight,
   });
 
-  const resolution = useMemo(() => resolveKeyboardInset({
-    platform,
-    nativeKeyboardHeight: nativeHeight,
-    containerHeight: geometry.containerHeight,
-    baselineHeight: geometry.baselineHeight,
-    safeAreaBottom: effectiveSafeAreaBottom,
-    windowInnerHeight: viewport.innerHeight,
-    viewportHeight: viewport.present ? viewport.height : null,
-    viewportOffsetTop: viewport.offsetTop,
-    viewportPresent: viewport.present,
-  }), [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, effectiveSafeAreaBottom, viewport]);
+  // v0.8.12 Bug 2：iOS 上若容器底边实测仍处于键盘顶部之下（被键盘覆盖），即使 onLayout 回读到表观收缩
+  // （如根 padding 反作用于自身高度回读），也绝不误判 systemResized/alreadyAdjusted 把 paddingBottom 清零。
+  const ignoreContainerShrink = platform === "ios"
+    && measuredBottomInWindow !== null
+    && nativeHeight > 0
+    && geometry.windowHeight > 0
+    && geometry.baselineHeight !== null
+    && measuredBottomInWindow > geometry.windowHeight - nativeHeight + QA_KEYBOARD_SHRINK_TOLERANCE_PX;
+  const keyboardAvoidingViewActive = runtime?.keyboardAvoidingViewActive === true;
+
+  const resolution = useMemo(() => {
+    const resolved = resolveKeyboardInset({
+      platform,
+      nativeKeyboardHeight: nativeHeight,
+      containerHeight: geometry.containerHeight,
+      baselineHeight: geometry.baselineHeight,
+      safeAreaBottom: effectiveSafeAreaBottom,
+      windowInnerHeight: viewport.innerHeight,
+      viewportHeight: viewport.present ? viewport.height : null,
+      viewportOffsetTop: viewport.offsetTop,
+      viewportPresent: viewport.present,
+      ...(ignoreContainerShrink ? { ignoreContainerShrink: true } : {}),
+    });
+    // 真实 iOS 外层 KeyboardAvoidingView 已承担 padding：本 hook 只提供 keyboardHeight/active 给滚动跟随，
+    // 不再对根节点叠加第二份 paddingBottom（互斥防双倍顶起）。
+    if (platform === "ios" && keyboardAvoidingViewActive && resolved.active) {
+      return { ...resolved, paddingBottom: 0, alreadyAdjusted: true };
+    }
+    return resolved;
+  }, [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, effectiveSafeAreaBottom, viewport, ignoreContainerShrink, keyboardAvoidingViewActive]);
   return {
     ...resolution,
     inset: resolution.paddingBottom,

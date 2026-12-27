@@ -829,3 +829,7 @@ export function GoalPillGallery() {
 // R185 phase 2: production QaImageBar imports HtmlFrame from the official UI kit even on web builds.
 // The web test hosts never mount the native picker branch (Platform.OS === web), so this inert export keeps bundling faithful.
 export function HtmlFrame() { return null; }
+// v0.8.12: named react-native imports used by production keyboard avoidance / image primitives.
+export const Dimensions = { get: () => ({ width: 390, height: 844 }), addEventListener: () => ({ remove() {} }) };
+export const Keyboard = { addListener: () => ({ remove() {} }), dismiss: () => {} };
+export function KeyboardAvoidingView(props) { return null; }

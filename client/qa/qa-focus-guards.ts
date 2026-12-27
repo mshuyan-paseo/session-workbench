@@ -328,23 +328,51 @@ export function applyMonotonicQaSnapshot(
   return { qaDoc, choicesDoc };
 }
 
+export interface QaBatchSubmitPlan<T> {
+  /** 随本次 send 真正提交选中项/动作的卡（进入 submit_batch.cards 或 legacy submit）。 */
+  readonly submitCards: T[];
+  /**
+   * v0.8.12 规则 A：本屏待处理但未被用户显式触碰提交的卡，随本次 send 在同一原子事务里收口为终态
+   * （superseded / legacy answered_in_chat）；绝不伪造 selectedIds，也绝不把它们留在面板导致不回主/胶囊不消失。
+   */
+  readonly supersedeCardIds: string[];
+}
+
 /**
- * R191 F-02：区分“用户显式纳入本次提交的卡”与“仅因 defaultChecked 非空的未触碰默认卡”。
- *  - 若底栏无任何追问文字/批注/图片，且没有任何卡被显式触碰 → 保留一键确认，提交全部已填充默认卡；
- *  - 只要用户输入了追问文字/批注/图片，或显式触碰过某些卡 → 仅提交被用户显式触碰且已填充的卡，
- *    绝不把未触碰的默认勾选卡随追问一起悄悄提交。
+ * v0.8.12 规则 A（替代 v0.8.11 F-02 留卡不回主口径）纯选择计划：
+ *  1) 底栏为空（无文字/批注/图片）：按 v0.8.10 原样快捷提交全部 filled===true 的卡（含默认勾选卡与已触碰卡）；
+ *  2) 底栏有追问载荷：仅提交用户显式触碰且已填的卡；其余所有待处理卡（未触碰默认卡、未填必填卡、触碰后清空卡）
+ *     全部进入 supersedeCardIds，由服务端同事务收口，保证“发完即走、胶囊归零”。
  */
+export function planQaBatchSubmit<T extends { cardId: string }>(
+  pendingCards: readonly T[],
+  cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
+  hasComposerPayload: boolean,
+): QaBatchSubmitPlan<T> {
+  const filled = pendingCards.filter(card => cardDrafts[card.cardId]?.filled === true);
+  const touchedFilled = filled.filter(card => cardDrafts[card.cardId]?.touched === true);
+  const submitCards = !hasComposerPayload ? filled : touchedFilled;
+  const submitted = new Set(submitCards.map(card => card.cardId));
+  const supersedeCardIds = pendingCards.filter(card => !submitted.has(card.cardId)).map(card => card.cardId);
+  return { submitCards, supersedeCardIds };
+}
+
+/** 返回本次 send 将真正提交选中项的卡（见 planQaBatchSubmit）。 */
 export function selectCardsForBatchSubmit<T extends { cardId: string }>(
   pendingCards: readonly T[],
   cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
   hasComposerPayload: boolean,
 ): T[] {
-  const filled = pendingCards.filter(card => cardDrafts[card.cardId]?.filled === true);
-  const touchedFilled = filled.filter(card => cardDrafts[card.cardId]?.touched === true);
-  if (!hasComposerPayload && touchedFilled.length === 0) {
-    return filled;
-  }
-  return touchedFilled;
+  return planQaBatchSubmit(pendingCards, cardDrafts, hasComposerPayload).submitCards;
+}
+
+/** 返回本次 send 将由服务端原子收口为终态（superseded / legacy answered_in_chat）的未提交卡 ID。 */
+export function selectSupersedeCardIdsForBatchSubmit<T extends { cardId: string }>(
+  pendingCards: readonly T[],
+  cardDrafts: Readonly<Record<string, { filled?: boolean; touched?: boolean } | undefined>>,
+  hasComposerPayload: boolean,
+): string[] {
+  return planQaBatchSubmit(pendingCards, cardDrafts, hasComposerPayload).supersedeCardIds;
 }
 
 export interface QaSendDisabledReasonInput {

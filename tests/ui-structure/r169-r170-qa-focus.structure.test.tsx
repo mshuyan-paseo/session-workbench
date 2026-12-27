@@ -92,7 +92,7 @@ function pendingChoices() {
   };
 }
 
-test("R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内无独立提交/暂不处理；未填卡时文字仅走 submit_batch(text) 且卡草稿/pending 完整保留，填选后随即随唯一发送提交", async () => {
+test("R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填未触碰卡时发文字仅送达文字并原子 supersede 未触碰卡 → 立刻回主；重新进入触碰卡片后仍随唯一发送正常提交", async () => {
   const orange = topic(1, { title: "请选择方案", awaiting: { cardIds: ["c-1"], expiresAt: NOW + 60_000 }, revision: 3 });
   const meta = qaDoc([orange], { revision: 5 });
   const choices = pendingChoices();
@@ -151,18 +151,33 @@ test("R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内
   expect(batchCalls[0].consumeUnreadUpToSeq).toBeUndefined();
   expect(batchCalls[0].topicId).toBeUndefined();
   expect(batchCalls[0].preservePending).toBeUndefined();
-  expect(openAgent).not.toHaveBeenCalled();
+  // v0.8.12 规则 A：未触碰且未填的 c-1 绝不被伪造提交，而是随文字追问原子收口为 superseded；回执成功即回主。
+  expect(batchCalls[0].supersedeCardIds).toEqual(["c-1"]);
+  expect(openAgent).toHaveBeenCalledTimes(1);
+  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
   expect(toolbar().findAll((n: any) => n.props?.testID === "qa-followup-input" && typeof n.props.onChangeText === "function")[0]!.props.value).toBe("");
-  // Card draft & pending remain intact after the follow-up text; filling it then uses the same unique bottom send.
-  expect(byTestID(r.root, "qa-focus-choices-c-1").length).toBeGreaterThan(0);
-  expect(send().props.disabled).toBe(true);
-  const optB = scroll.findAll((n: any) => n.props?.accessibilityLabel === "方案 B" && typeof n.props?.onPress === "function")[0]!;
+  expect(scroll.findAll((n: any) => n.props?.accessibilityLabel === "方案 B" && typeof n.props?.onPress === "function")).toHaveLength(0);
+  await unmountStructure(r);
+
+  // 重新进入（模拟下一次用户访问）：未触碰卡已不在待处理列表；换成用户主动填选路径时仍走同一唯一发送正常提交选中项。
+  openAgent.mockClear();
+  const r2 = await renderStructure(h(QaFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: compact, host,
+    navigation: { openAgent, openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  await act(async () => { await flush(); });
+  const scroll2 = byTestID(r2.root, "qa-focus-scroll")[0]!;
+  const optB = scroll2.findAll((n: any) => n.props?.accessibilityLabel === "方案 B" && typeof n.props?.onPress === "function")[0]!;
   expect(optB).toBeTruthy();
   await act(async () => { optB.props.onPress(); await flush(); });
-  await act(async () => { await send().props.onPress(); await flush(24); });
+  const send2 = byTestID(r2.root, "qa-followup-send").find((n: any) => typeof n.props.onPress === "function")!;
+  expect(send2.props.disabled).not.toBe(true);
+  await act(async () => { await send2.props.onPress(); await flush(24); });
   expect(batchCalls).toHaveLength(2);
   expect(batchCalls[1]).toMatchObject({ agentId: "a1", action: "submit_batch", cards: [{ cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"] }] });
   expect(batchCalls[1].text).toBeUndefined();
+  expect(batchCalls[1].supersedeCardIds).toBeUndefined();
+  await unmountStructure(r2);
   // Retryable failure keeps inline sanitized error at page level; content is not cleared.
   setAgent({ "session-workbench-qa": meta, [CHOICES_METADATA_KEY]: choices });
   const rFail = await renderStructure(h(QaFocusScreen, {
@@ -181,8 +196,7 @@ test("R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内
   expect(textOf(errorNode)).not.toContain("abcdefghijklmnop");
   expect(byTestID(rFail.root, "qa-focus-toolbar")[0]!.findAll((n: any) => n.props?.testID === "qa-focus-card-error")).toHaveLength(0);
   expect(byTestID(rFail.root, "qa-followup-input").find((n: any) => typeof n.props.onChangeText === "function")!.props.value).toBe("这次会失败");
-  assertCleanStructure(r.toJSON());
-  await unmountStructure(r);
+  assertCleanStructure(rFail.toJSON());
   await unmountStructure(rFail);
 });
 

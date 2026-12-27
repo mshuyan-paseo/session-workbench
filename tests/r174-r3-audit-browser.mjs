@@ -784,7 +784,7 @@ for (const view of VIEWPORTS) {
     } finally { await opened.context.close().catch(() => {}); }
   });
 
-  await check(`${tag} MARK-READ-2 同时有未读问答和待确认卡时点「✓ 已读」标完已读但留在原位，待确认卡继续可交互`, async () => {
+  await check(`${tag} v0.8.12 MARK-READ-2 同时有未读问答和待确认卡时隐藏「✓ 已读」；用户触碰卡片并发送后卡片+纯未读一并归零、立刻回主、胶囊隐藏`, async () => {
     const errors = [];
     const opened = await openClient(view, errors);
     try {
@@ -814,25 +814,34 @@ for (const view of VIEWPORTS) {
       await openFocus(page);
       await page.getByText('MARK-READ-MIX-PURE', { exact: false }).first().waitFor({ state: 'visible' });
       await page.locator('[data-testid="qa-focus-card-c-51"]').waitFor({ state: 'visible' });
-      const readBtn = page.locator('[data-testid="qa-mark-read"]');
-      await readBtn.waitFor({ state: 'visible', timeout: 2000 });
-      assert.equal(await readBtn.isDisabled(), false, '有纯未读问答时 ✓已读 可点');
-      await readBtn.click();
-      // 纯未读 qa-1 标完已读，但因为仍有待确认卡 c-51，绝不退出专注页
-      await page.locator('[data-testid="qa-entry-status-qa-1"]').waitFor({ state: 'visible', timeout: 2000 });
-      await page.waitForTimeout(220);
-      assert.equal(await focus(page).count(), 1, '仍有待确认卡时专注页留在原位不退出');
-      assert.equal(await main(page).count(), 0, '未自动跳回主聊天');
-      const state = await page.evaluate(() => ({
-        openAgentCalls: window.fixture.openAgentCalls.slice(),
+      // v0.8.12 Plan A：有待处理卡片时隐藏「✓ 已读」，纯未读仍未消费，等本次发送一并清零。
+      assert.equal(await page.locator('[data-testid="qa-mark-read"]').count(), 0, '待处理卡片存在时隐藏 ✓已读');
+      assert.equal(await focus(page).count(), 1);
+      assert.equal(await main(page).count(), 0);
+      let state = await page.evaluate(() => ({
+        markReads: window.fixture.qaV3Calls.filter(c => c.input.action === 'mark_read').length,
         meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
       }));
-      assert.equal(state.openAgentCalls.length, 0, '有剩余待确认卡时 openAgent 调用次数必须为 0');
-      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-1']?.unreadAssistant, false, '纯未读已落盘消费');
-      // 用户继续勾选待确认卡并发送，照常成功回主
+      assert.equal(state.markReads, 0, '隐藏 ✓已读 后绝无 mark_read 调用');
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-1']?.unreadAssistant, true, '纯未读此时尚未被消费');
+      // 用户显式勾选待确认卡并发送 → 卡片提交 + 纯未读游标一并送达，全部归零立刻回主。
       await page.locator('[data-testid="qa-focus-card-c-51"] [role="checkbox"][aria-label="继续灰度"]').click();
       await page.locator('[data-testid="qa-followup-send"]').click();
       await main(page).waitFor({ state: 'visible', timeout: 2500 });
+      await focus(page).waitFor({ state: 'detached', timeout: 2500 });
+      await page.waitForTimeout(160);
+      state = await page.evaluate(() => ({
+        openAgentCalls: window.fixture.openAgentCalls.slice(),
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+        sends: window.fixture.qaV3BatchSends.slice(),
+      }));
+      assert.equal(state.openAgentCalls.length, 1, '本屏全部处理完毕后自动回主一次');
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-1']?.unreadAssistant, false, '纯未读已随本次发送落盘消费');
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-2']?.awaiting, null, '待确认卡已提交收口');
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-2']?.unreadAssistant, false);
+      assert.equal(state.meta['session-workbench-qa']?.review?.actionableCount, 0);
+      assert.deepEqual(state.sends[0].cards, ['c-51']);
+      assert.deepEqual(state.sends[0].supersedeCardIds, []);
       assert.equal(await pill(page).count(), 0, '处理完剩余待确认卡后胶囊隐藏');
       assert.deepEqual(errors, [], 'zero console/page errors');
     } finally { await opened.context.close().catch(() => {}); }
@@ -884,7 +893,7 @@ for (const view of VIEWPORTS) {
     } finally { await opened.context.close().catch(() => {}); }
   });
 
-  await check(`${tag} F02-FOLLOWUP-ONLY 只发底栏追问文字绝不带走未触碰的默认勾选卡；底栏为空直接点发送仍保留一键确认`, async () => {
+  await check(`${tag} v0.8.12 F02/Rule A 只发底栏追问文字绝不伪造提交未触碰默认卡：原子 supersede 收口、立刻回主、胶囊归零；另开一次底栏为空点发送仍保留一键确认默认卡`, async () => {
     const errors = [];
     const opened = await openClient(view, errors);
     try {
@@ -920,34 +929,66 @@ for (const view of VIEWPORTS) {
       const send = page.locator('[data-testid="qa-followup-send"]');
       assert.equal(await send.isDisabled(), false);
       await send.click();
-      await page.waitForFunction(() => (window.fixture.qaV3Calls ?? []).filter(c => c.input?.action === 'submit_batch').length === 1, null, { timeout: 3000 });
+      await main(page).waitFor({ state: 'visible', timeout: 3000 });
+      await focus(page).waitFor({ state: 'detached', timeout: 3000 });
       await page.waitForTimeout(200);
       const afterFollowup = await page.evaluate(() => ({
         batchInputs: (window.fixture.qaV3Calls ?? []).filter(c => c.input?.action === 'submit_batch').map(c => c.input),
         meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
         focusCount: document.querySelectorAll('[data-testid="qa-v3-screen-host"][data-screen="session-workbench-qa-focus"]').length,
         cardCount: document.querySelectorAll('[data-testid="qa-focus-card-c-31"]').length,
+        openAgentCalls: window.fixture.openAgentCalls.slice(),
+        pills: Array.from(document.querySelectorAll('[data-testid="qa-v3-pills"] button')).map(el => el.innerText),
       }));
       assert.equal(afterFollowup.batchInputs.length, 1);
       assert.deepEqual(afterFollowup.batchInputs[0].cards, [], '只输入底栏追问文字且卡片未触碰时，submit_batch.cards 必须为空数组');
       assert.equal(afterFollowup.batchInputs[0].text, '先问一个细节问题，暂时不确认上面这张卡');
+      assert.equal(afterFollowup.batchInputs[0].text.includes('<session-workbench-choices'), false, '绝不发送伪造选择块');
+      assert.deepEqual(afterFollowup.batchInputs[0].supersedeCardIds, ['c-31'], '未触碰默认卡随追问进入 supersedeCardIds 同事务收口');
       assert.equal(afterFollowup.meta['session-workbench-choices']?.cards?.['c-31']?.submission ?? null, null, '未触碰的默认勾选卡绝不能被提交');
-      assert.deepEqual(afterFollowup.meta['session-workbench-qa']?.topics?.['qa-31']?.awaiting?.cardIds, ['c-31'], '卡片必须保持 awaiting');
-      assert.equal(afterFollowup.focusCount, 1, '仍有未处理待确认卡，留在专注页');
-      assert.equal(afterFollowup.cardCount, 1, '未触碰卡片仍可见可操作');
+      assert.equal(afterFollowup.meta['session-workbench-choices']?.cards?.['c-31']?.resolved?.reason, 'superseded', '卡片原子收口为 superseded 终态');
+      assert.equal(afterFollowup.meta['session-workbench-qa']?.topics?.['qa-31']?.awaiting, null, '卡片所属主题 awaiting 已清零');
+      assert.equal(afterFollowup.meta['session-workbench-qa']?.topics?.['qa-31']?.unreadAssistant, false);
+      assert.equal(afterFollowup.meta['session-workbench-qa']?.review?.actionableCount, 0, 'actionableCount 归零');
+      assert.equal(afterFollowup.focusCount, 0, '确认受理后立刻自动返回主聊天（面板已卸载）');
+      assert.equal(afterFollowup.cardCount, 0, '未触碰卡不再留在面板');
+      assert.equal(afterFollowup.openAgentCalls.length, 1, '自动回主调用一次');
+      assert.equal(afterFollowup.pills.some(label => label.includes('问答')), false, '问答胶囊立即消失');
 
-      // 随后底栏无任何追问文字/批注/图片时直接点发送 → 保留一键确认提交默认卡
-      assert.equal(await followup.inputValue(), '', '追问文字已清空');
-      assert.equal(await send.isDisabled(), false, '存在默认勾选卡时底栏发送仍可一键确认');
-      await send.click();
+      // 另起一次全新用户会话（重新 seed，清空调用记录）：底栏无任何文字/批注/图片时直接点发送 → 保留 v0.8.10 一键确认默认卡。
+      await seed(page, view, {
+        readUpToSeq: 0,
+        topics: [topicOf(31, {
+          title: 'F02 底栏为空一键确认默认卡',
+          unreadAssistant: true,
+          entrySeq: 1,
+          revision: 2,
+          awaiting: { cardIds: ['c-31'], expiresAt },
+          cardBindings: [{ cardId: 'c-31', callId: 'call-c-31', turnId: 't-qa31', attachedAt: T0, roundSeq: 1 }],
+        })],
+        choices: { version: 1, agentId: 'a1', nextSeq: 32, archivedAt: null, updatedAt: T0, cards: { 'c-31': c31 } },
+        rounds: { 'qa-31': [roundsText(31, 'F02 底栏为空一键确认默认卡', 2, 'F02-EMPTY-BAR-QUICK-CONFIRM')] },
+      });
+      await openFocus(page);
+      await page.locator('[data-testid="qa-focus-card-c-31"]').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('[data-testid="qa-followup-input"]').inputValue(), '', '底栏为空');
+      assert.equal(await page.locator('[data-testid="qa-followup-send"]').isDisabled(), false, '存在默认勾选卡时底栏为空发送仍可一键确认');
+      assert.equal(await page.locator('[data-testid="qa-focus-card-filled-c-31"]').count(), 1, '底栏为空时默认卡显示将一并发送');
+      await page.locator('[data-testid="qa-followup-send"]').click();
       await main(page).waitFor({ state: 'visible', timeout: 2500 });
+      await focus(page).waitFor({ state: 'detached', timeout: 2500 });
       const afterConfirm = await page.evaluate(() => ({
         batchInputs: (window.fixture.qaV3Calls ?? []).filter(c => c.input?.action === 'submit_batch').map(c => c.input),
         meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+        pills: Array.from(document.querySelectorAll('[data-testid="qa-v3-pills"] button')).map(el => el.innerText),
       }));
-      assert.equal(afterConfirm.batchInputs.length, 2);
-      assert.deepEqual(afterConfirm.batchInputs[1].cards, [{ cardId: 'c-31', actionId: 'confirm', selectedIds: ['recommended-a'] }], '底栏无追问内容时点发送保留一键确认默认卡');
+      assert.equal(afterConfirm.batchInputs.length, 1);
+      assert.deepEqual(afterConfirm.batchInputs[0].cards, [{ cardId: 'c-31', actionId: 'confirm', selectedIds: ['recommended-a'] }], '底栏无追问内容时点发送保留一键确认默认卡');
+      assert.equal(afterConfirm.batchInputs[0].supersedeCardIds ?? undefined, undefined, '全部 filled 已提交，无额外 supersede');
+      assert.equal(afterConfirm.meta['session-workbench-choices']?.cards?.['c-31']?.submission?.delivery, 'sent');
+      assert.deepEqual(afterConfirm.meta['session-workbench-choices']?.cards?.['c-31']?.submission?.selectedIds, ['recommended-a']);
       assert.equal(afterConfirm.meta['session-workbench-qa']?.topics?.['qa-31']?.awaiting, null);
+      assert.equal(afterConfirm.pills.some(label => label.includes('问答')), false, '一键确认后胶囊同样立即消失');
       assert.deepEqual(errors, [], 'zero console/page errors');
     } finally { await opened.context.close().catch(() => {}); }
   });

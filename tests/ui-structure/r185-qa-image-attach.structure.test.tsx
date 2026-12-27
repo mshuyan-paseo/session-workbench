@@ -69,10 +69,11 @@ for (const [label, theme] of [["light", lightTheme], ["dark", darkTheme]] as con
       expect(add.props.accessibilityLabel).toBe("添加图片");
       expect(add.props.accessibilityRole).toBe("button");
       const addStyle = flatStyle(add);
-      expect(addStyle.minWidth).toBeGreaterThanOrEqual(44);
-      expect(addStyle.minHeight).toBeGreaterThanOrEqual(44);
-      expect(addStyle.backgroundColor).toBe(theme.colors.accent);
-      expect(addStyle.color ?? theme.colors.accentForeground).toBeTruthy();
+      // v0.8.12 Plan A：轻量浅色选图入口（surface0 同底色，不再 accent 深色块），热区 >= 40x40。
+      expect(addStyle.minWidth).toBeGreaterThanOrEqual(40);
+      expect(addStyle.minHeight).toBeGreaterThanOrEqual(40);
+      expect(addStyle.backgroundColor).toBe(theme.colors.surface0);
+      expect(addStyle.backgroundColor).not.toBe(theme.colors.accent);
       await act(async () => { add.props.onPress(); });
       expect(c.pickFiles).toHaveBeenCalledTimes(1);
       expect(c.pickFiles).toHaveBeenCalledWith();
@@ -143,7 +144,7 @@ test("R185 提示区：超限/损坏/取消中文提示可见，错误使用 sta
   }
 });
 
-test("R185 手机端：非 web 平台不渲染桌面按钮，改渲染 44px HtmlFrame 选择器并消费回传消息", async () => {
+test("R185 手机端：非 web 平台不渲染桌面按钮，改渲染 40px HtmlFrame 选择器（surface0 底 + foregroundMuted 细线图标）并消费回传消息", async () => {
   Platform.OS = "ios";
   const c = controller({ items: [], notice: null });
   const r = await renderStructure(h(QaImageBar, { images: c, theme: darkTheme as any }));
@@ -152,7 +153,7 @@ test("R185 手机端：非 web 平台不渲染桌面按钮，改渲染 44px Html
     expect(root.findAll((n: any) => n.props?.testID === "qa-image-add-button" && typeof n.type === "string").length).toBe(0);
     const frame = root.findAll((n: any) => n.props?.testID === "qa-image-picker-frame" && typeof n.type === "string")[0];
     expect(frame).toBeTruthy();
-    expect(frame.props.height).toBe(44);
+    expect(frame.props.height).toBe(40);
     expect(frame.props.autoHeight).toBe(false);
     expect(frame.props.scrollEnabled).toBe(false);
     expect(typeof frame.props.onMessage).toBe("function");
@@ -160,10 +161,12 @@ test("R185 手机端：非 web 平台不渲染桌面按钮，改渲染 44px Html
     expect(typeof frame.props.html).toBe("string");
     expect(frame.props.html).toContain('type="file"');
     expect(frame.props.html).toContain("multiple");
-    expect(frame.props.html).toContain('width:44px;height:44px');
-    expect(frame.props.html).toContain("width:34px;height:34px");
-    expect(frame.props.html).toContain(darkTheme.colors.accent);
-    expect(frame.props.html).toContain(darkTheme.colors.accentForeground);
+    expect(frame.props.html).toContain("width:40px;height:40px");
+    expect(frame.props.html).toContain("width:24px;height:24px");
+    expect(frame.props.html).toContain(`background:${darkTheme.colors.surface0}`);
+    expect(frame.props.html).toContain(`color:${darkTheme.colors.foregroundMuted}`);
+    expect(frame.props.html).not.toContain(`background:${darkTheme.colors.accent}`);
+    expect(frame.props.html).not.toContain(darkTheme.colors.accentForeground);
     const pkg = JSON.stringify(frame.props);
     expect(pkg.includes(RAW_A)).toBe(false);
     await act(async () => { frame.props.onMessage({ any: "frame-value" }); });

@@ -279,31 +279,27 @@ for (const view of VIEWPORTS) {
     assert.equal(await send.isDisabled(), false, 'bottom 发送 enabled by filled cards + text');
     await send.click();
     await page.waitForFunction(() => (window.fixture.qaV3BatchSends?.length ?? 0) === 1);
-    await page.waitForTimeout(250);
-    const geoAfter = await focusGeometry(page);
-    // Strict in-place retention: same ScrollView node, same non-zero scrollTop, same card viewport top.
-    const sameNode = await page.evaluate(() => window.__r174ScrollNode === document.querySelector('[data-testid="qa-focus-scroll"]'));
-    assert.equal(sameNode, true, 'ScrollView was NOT remounted by submit');
-    assert.ok(geoBefore.scrollTop > 400, 'pre-submit scrollTop is mid/lower');
-    assert.ok(Math.abs(geoAfter.scrollTop - geoBefore.scrollTop) <= 2, `scrollTop stays put after submit (before=${geoBefore.scrollTop}, after=${geoAfter.scrollTop})`);
-    assert.ok(geoAfter.scrollTop !== 0, 'scrollTop never jumps to 0');
-    assert.ok(Math.abs(geoAfter.cards[0].top - geoBefore.cards[0].top) <= 4, `answered card keeps its viewport position (before=${geoBefore.cards[0].top}, after=${geoAfter.cards[0].top})`);
-    assert.ok(geoAfter.cards[1].present, 'second submitted card retained in place');
-    // One merged send carrying both filled cards + bottom text + pure-Q&A cursor; unfilled c-3 untouched.
+    // v0.8.12 规则 A（发完即走、胶囊归零）：服务端确认受理后当前屏全部问答收口，面板立刻自动返回主聊天。
+    await focus(page).waitFor({ state: 'detached', timeout: 3000 });
+    await main(page).waitFor({ state: 'visible', timeout: 3000 });
+    // One merged send carrying both touched cards + bottom text + pure-Q&A cursor; untouched c-3 is atomically superseded.
     const batchState = await page.evaluate(() => ({
       sends: window.fixture.qaV3BatchSends.slice(),
       calls: window.fixture.qaV3Calls.map(c => c.input.action),
       meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
-      inputValue: document.querySelector('[data-testid="qa-followup-input"]')?.value ?? null,
-      text: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
+      focusPresent: Boolean(document.querySelector('[data-testid="qa-focus-screen"]')),
+      mainText: document.querySelector('[data-testid="qa-v3-main"]')?.innerText ?? '',
+      pills: Array.from(document.querySelectorAll('[data-testid="qa-v3-pills"] button')).map(el => el.innerText),
       locator: document.querySelector('[data-testid="qa-pending-locator"]')?.innerText ?? null,
     }));
     assert.equal(batchState.sends.length, 1, 'exactly one submit_batch call');
     const sent = batchState.sends[0];
     assert.deepEqual(sent.cards, ['c-1', 'c-2'], 'both filled cards travel in one batch');
+    assert.deepEqual(sent.supersedeCardIds, ['c-3'], 'untouched unfilled c-3 travels as supersedeCardIds in the SAME submit_batch');
     assert.equal(sent.consumeUnreadUpToSeq, 2, 'pure Q&A max entrySeq of current screen travels with the batch');
     assert.ok(sent.text.includes('底栏补充：按计划执行'), 'bottom supplement merged into the single outgoing message');
     assert.equal((sent.text.match(/<session-workbench-choices submitted>/g) ?? []).length, 2, 'two choice blocks in ONE merged message');
+    assert.equal(sent.text.includes('c-3'), false, 'never fabricates a submitted choice block for untouched c-3');
     assert.equal(batchState.calls.filter(a => a === 'submit_batch').length, 1);
     assert.equal(batchState.calls.filter(a => a === 'follow_up' || a === 'submit_choice' || a === 'mark_read').length, 0, 'no fragmented RPCs / implicit reads');
     const choicesAfter = batchState.meta['session-workbench-choices'];
@@ -311,56 +307,32 @@ for (const view of VIEWPORTS) {
     assert.equal(choicesAfter.cards['c-2'].submission.delivery, 'sent');
     assert.equal(choicesAfter.cards['c-2'].submission.action, 'confirm');
     assert.deepEqual(choicesAfter.cards['c-2'].submission.selectedIds, ['x']);
-    assert.equal(choicesAfter.cards['c-3'].submission, null, 'unfilled third card remains pending');
+    assert.equal(choicesAfter.cards['c-3'].submission, null, 'c-3 never receives a fabricated submission/selectedIds');
+    assert.equal(choicesAfter.cards['c-3'].resolved?.reason, 'superseded', 'c-3 atomically closed as superseded');
     const qaAfter = batchState.meta['session-workbench-qa'];
     const qaStateAfter = batchState.meta['session-workbench-qa-state'];
-    assert.equal(qaStateAfter.readUpToSeq, 3, 'private CRDT cursor advances to max(pure consumption 2, submitted entrySeq 3)');
+    assert.ok(qaStateAfter.readUpToSeq >= 3, `private CRDT cursor advances to at least submitted entrySeq 3 (got ${qaStateAfter.readUpToSeq})`);
     assert.equal(Object.hasOwn(qaAfter, 'readUpToSeq'), false, 'private cursor never enters frozen public doc');
     assert.equal(qaAfter.topics['qa-2'].unreadAssistant, false);
     assert.equal(qaAfter.topics['qa-3'].awaiting, null);
-    assert.deepEqual(qaAfter.topics['qa-4'].awaiting.cardIds, ['c-3']);
-    assert.equal(batchState.inputValue, '', 'bottom input cleared after success');
-    // In-session retention: consumed entries remain on this screen as 已读/已提交; pending c-3 remains.
-    assert.ok(batchState.text.includes('PURE-UNREAD-MARKER'), 'just-consumed pure entry stays in place this session');
-    assert.ok(batchState.text.includes('已读'), 'consumed pure entry switches smoothly to 已读');
-    assert.ok(batchState.text.includes('已提交'), 'submitted cards switch smoothly to 已提交');
-    assert.ok(batchState.text.includes('LATER-PENDING-MARKER'), 'untouched pending entry still visible');
-    assert.equal(await page.locator('[data-testid="qa-focus-choices-c-3"]').count(), 1);
-    assert.equal(batchState.locator, null, 'pending locator never returns after partial submit');
+    assert.equal(qaAfter.topics['qa-4'].awaiting, null, 'c-3 topic awaiting cleared in the same atomic transaction');
+    assert.equal(qaAfter.topics['qa-4'].unreadAssistant, false);
+    assert.equal(qaAfter.review.actionableCount, 0, 'actionableCount zero immediately after accepted send');
+    assert.equal(qaAfter.review.pendingCount, 0);
+    assert.equal(qaAfter.review.unreadCount, 0);
+    assert.equal(batchState.focusPresent, false, 'focus screen auto-closed and returned to main chat');
+    assert.equal(batchState.pills.some(label => label.includes('问答')), false, `问答胶囊立即消失 pills=${JSON.stringify(batchState.pills)}`);
+    assert.equal(batchState.locator, null, 'pending locator never returns after Rule A send');
     assert.equal(await page.locator('[data-testid="qa-pending-locator"]').count(), 0, 'no floating button covers retained cards');
-    const contentPaddingTop = await page.locator('[data-testid="qa-focus-scroll"]').evaluate(el => {
-      const inner = el.firstElementChild;
-      return inner ? parseFloat(getComputedStyle(inner).paddingTop) : NaN;
+    assert.equal(await pill(page).count(), 0, 'pill completely hidden when nothing remains actionable');
+    // 4) 已确认受理后重开面板为空：派生 active 为 0，不存在任何剩余待确认/未读条目。
+    const derivedActive = await page.evaluate(() => {
+      const meta = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
+      return Object.values(meta['session-workbench-qa']?.topics ?? {}).filter(t => t.unreadAssistant || (t.awaiting && t.awaiting.expiresAt > Date.now())).map(t => t.topicId);
     });
-    assert.ok(Number.isFinite(contentPaddingTop) && contentPaddingTop <= 24, `reserved locator lane removed (paddingTop=${contentPaddingTop})`);
-
-    // 4) Exit + reopen: completed entries disappear completely; only the unfilled pending entry remains.
-    await page.keyboard.press('Escape');
-    await focus(page).waitFor({ state: 'detached' });
-    await main(page).waitFor({ state: 'visible' });
-    const pillText = await pill(page).innerText();
-    assert.match(pillText, /问答 · 1/, 'pill reflects only the one remaining pending entry');
-    await pill(page).click();
-    await focus(page).waitFor({ state: 'visible' });
-    await page.locator('[data-testid="qa-focus-choices-c-3"]').waitFor({ state: 'attached' });
-    await page.waitForTimeout(250);
-    const afterReopen = await page.evaluate(() => ({
-      text: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
-      c1: document.querySelectorAll('[data-testid="qa-focus-choices-c-1"]').length,
-      c2: document.querySelectorAll('[data-testid="qa-focus-choices-c-2"]').length,
-      c3: document.querySelectorAll('[data-testid="qa-focus-choices-c-3"]').length,
-      old: document.querySelectorAll('[data-testid="qa-new-message-divider"]').length,
-    }));
-    assert.ok(!afterReopen.text.includes('PURE-UNREAD-MARKER'), 'consumed pure Q&A no longer rendered after reopen');
-    assert.ok(!afterReopen.text.includes('PENDING-CONFIRM-MARKER'), 'submitted entry no longer rendered after reopen');
-    assert.ok(!afterReopen.text.includes('OLD-HISTORY-SHOULD-NOT-RENDER'), 'old completed history still absent');
-    assert.equal(afterReopen.c1, 0);
-    assert.equal(afterReopen.c2, 0);
-    assert.equal(afterReopen.c3, 1, 'unfilled pending card is still there to continue answering');
-    assert.ok(afterReopen.text.includes('LATER-PENDING-MARKER'));
-    assert.equal(afterReopen.old, 0);
+    assert.deepEqual(derivedActive, [], '重开面板为空：没有任何 pending/unread 主题残留');
     assert.deepEqual(pageErrors, [], 'zero console/page errors');
-    await check(`${view.tag} r174-r2 entry snapshot + explicit-only consumption + single-send merged batch + CAS drafts + strict in-place scroll retention + reopen hides completed`, async () => {});
+    await check(`${view.tag} r174-r2 + v0.8.12 规则 A: single merged batch carries touched cards + text + pure cursor, untouched c-3 atomically superseded (no fake choice), auto-returns to main, pill zero, reopen empty`, async () => {});
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     failures.push({ view: view.tag, message });

@@ -1102,7 +1102,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
             </Text>
           ) : draftFilled ? (
             <Text testID={`qa-focus-card-deferred-${view.cardId}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>
-              仅发追问，暂不提交此卡
+              仅发追问，此卡将关闭
             </Text>
           ) : null}
         </View>

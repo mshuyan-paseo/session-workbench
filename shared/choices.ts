@@ -347,6 +347,53 @@ export function newChoicesDoc(agentId: string): ChoicesDoc {
   return { version: 1, agentId, nextSeq: 1, archivedAt: null, updatedAt: 0, cards: {} };
 }
 
+export interface ResolveSupersededCardsOptions {
+  /** 终态原因映射；默认 superseded。未绑定 v3 的旧版 legacy 卡由调用方映射为 answered_in_chat。 */
+  reasonForCardId?: (cardId: string) => ChoiceResolveReason;
+}
+
+export interface ResolveSupersededCardsResult {
+  doc: ChoicesDoc;
+  changed: boolean;
+  /** 本次真正从待确认变为终态的卡片 ID（幂等重放/已提交/已过期/已归档均不重复计入）。 */
+  resolvedIds: string[];
+}
+
+/**
+ * v0.8.12 规则 A：把用户“从未触碰”的待处理卡片原子收口为 resolved 终态（默认 superseded；legacy 旧卡可映射
+ * answered_in_chat）。只处理当前仍无 submission 且尚未 resolved、尚未过期的卡；不写任何伪造的 selectedIds，
+ * 不产生 <session-workbench-choices submitted> 记录。纯函数返回新文档，供 submit_batch 各路径同事务落盘。
+ */
+export function resolveSupersededChoiceCards(
+  doc: ChoicesDoc,
+  cardIds: Iterable<string>,
+  at: number,
+  options: ResolveSupersededCardsOptions = {},
+): ResolveSupersededCardsResult {
+  const wanted = new Set<string>();
+  for (const id of cardIds) wanted.add(id);
+  if (wanted.size === 0 || doc.archivedAt !== null) return { doc, changed: false, resolvedIds: [] };
+  const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
+  const resolvedIds: string[] = [];
+  const resolvedAt = Number.isFinite(at) && at > 0 ? Math.round(at) : Date.now();
+  for (const cardId of wanted) {
+    const card = cards[cardId];
+    if (!card) continue;
+    if (card.submission !== null && card.submission !== undefined) continue;
+    if (card.resolved !== null && card.resolved !== undefined) continue;
+    if (!(card.expiresAt > resolvedAt)) continue;
+    const reason = options.reasonForCardId?.(cardId) ?? "superseded";
+    cards[cardId] = { ...card, resolved: { at: resolvedAt, reason } };
+    resolvedIds.push(cardId);
+  }
+  if (resolvedIds.length === 0) return { doc, changed: false, resolvedIds: [] };
+  const next = choicesDocSchema.parse({
+    ...doc, cards,
+    updatedAt: Math.max(resolvedAt, doc.updatedAt + 1),
+  });
+  return { doc: next, changed: true, resolvedIds };
+}
+
 /** 卡片视图状态机。 */
 export const choiceCardStateSchema = z.enum(["awaiting", "sending", "submitted", "expired", "archived", "send_failed", "resolved"]);
 export type ChoiceCardState = z.output<typeof choiceCardStateSchema>;
@@ -732,6 +779,14 @@ export const choiceControlInputSchema = z.discriminatedUnion("action", [
     actionId: z.string().min(1).max(32),
     selectedIds: z.array(z.string().min(1).max(32)).max(50),
     note: z.string().max(MAX_NOTE_LENGTH).optional(),
+  }).strict(),
+  /** v0.8.12：旧版未接管 legacy 卡随追问收口的客户端显式 resolve 入口（与 agent 工具同一 ChoiceService.resolve）。 */
+  z.object({
+    agentId: z.string().min(1).max(256),
+    action: z.literal("resolve"),
+    cardId: z.string().min(1).max(64),
+    reason: choiceResolveReasonSchema.optional(),
+    note: z.string().trim().max(300).optional(),
   }).strict(),
 ]);
 export type ChoiceControlInput = z.output<typeof choiceControlInputSchema>;

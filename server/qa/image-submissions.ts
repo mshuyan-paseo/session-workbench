@@ -35,6 +35,11 @@ export const qaImageSubmissionRecordSchema = z.object({
   submittedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   /** Present only for a card-bearing submission; ids are opaque card identifiers, never image data. */
   cardIds: z.array(z.string().min(1).max(64)).max(20).optional(),
+  /**
+   * v0.8.12 规则 A：随该带图提交在 sent 落盘同一事务里收口为 superseded/answered_in_chat 的未触碰卡片 ID。
+   * 纯图/图文提交均可携带；仅存 ID，绝不存图片字节/正文。
+   */
+  supersedeCardIds: z.array(z.string().min(1).max(64)).max(20).optional(),
   /** S-REV-R191-R2-01：可选纯整数未读消费游标，用于冷重启对账收敛 sent 时同步消费原附带纯问答未读。 */
   consumeUnreadUpToSeq: z.number().int().nonnegative().max(QA_LIMITS.maxTopicSeq).optional(),
   /** Sanitized short failure category only (never payload/image bytes). */

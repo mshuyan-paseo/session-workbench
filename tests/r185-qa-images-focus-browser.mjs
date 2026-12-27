@@ -25,9 +25,14 @@ import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry }
 import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, qaControlRpc, qaImageReadRpc } from "../shared/qa-contract.ts";
 import { CHOICES_METADATA_KEY, choicesRpc } from "../shared/choices.ts";
 import { QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES } from "../shared/qa-images.ts";
+import { deriveUnifiedQaInbox } from "../client/qa/qa-model.ts";
 
 const OUTBOX_KEY = "session-workbench-qa-outbox";
 const NOW = Date.now();
+const activePillCount = (h) => {
+  const meta = h.paseo.metadataOf("a1");
+  return deriveUnifiedQaInbox(meta, "a1", meta[QA_TOPICS_METADATA_KEY], Date.now()).active.length;
+};
 const TTL = 30 * 60 * 1000;
 
 /* ------------------------------ tiny real PNG encoder ------------------------------ */
@@ -681,8 +686,11 @@ function assertComboToolbarAboveKeyboard(m, keyboardHeight, label) {
   assert.ok(m.toolbar.left >= -1 && m.toolbar.right <= m.innerWidth + 1, `${label}: toolbar within horizontal viewport`);
   assert.ok(m.imageBar && m.imageBar.top >= m.toolbar.top - 1 && m.imageBar.bottom <= m.toolbar.bottom + 1, `${label}: image bar lies wholly inside toolbar`);
   assert.ok(m.imageBar.bottom <= keyboardTop + 1, `${label}: image bar not clipped by keyboard`);
-  assert.ok(m.addButton && m.addButton.top >= m.imageBar.top - 1 && m.addButton.bottom <= m.imageBar.bottom + 1, `${label}: add image control fully visible in bar`);
-  assert.ok(m.addButton.height >= 44 - 0.5 && m.addButton.width >= 44 - 0.5, `${label}: add control hit area >=44`);
+  // v0.8.12 Plan A：选图入口从独立深色按钮行内嵌到主输入行同一个圆角边框盒左侧；缩略图条在其正上方。
+  assert.ok(m.addButton && m.addButton.top >= m.toolbar.top - 1 && m.addButton.bottom <= m.toolbar.bottom + 1 && m.addButton.bottom <= keyboardTop + 1, `${label}: add image control fully visible inside toolbar above keyboard`);
+  assert.ok(m.addButton.height >= 40 - 0.5 && m.addButton.width >= 40 - 0.5, `${label}: add control hit area >=40`);
+  // 多行输入增高时按钮按 flex-end 贴底随行；空/单行输入时中心同样对齐（新套件 V0812-EDGE-G1 精确断言 centerY<=4）。
+  assert.ok(m.followup && m.addButton.bottom >= m.followup.bottom - 2 && m.addButton.top <= m.followup.bottom, `${label}: add control sits inside the same composer row box as follow-up`);
   assert.ok(m.scroll && m.scroll.bottom <= m.toolbar.top + 1, `${label}: scroll viewport shrinks above toolbar (no overlap)`);
   assert.ok(m.followup && m.followup.top >= m.toolbar.top - 1 && m.followup.bottom <= m.toolbar.bottom + 1 && m.followup.bottom <= keyboardTop + 1, `${label}: follow-up input fully visible above keyboard`);
   assert.ok(m.followupSend && m.followupSend.bottom <= keyboardTop + 1 && m.followupSend.right <= m.innerWidth + 1, `${label}: send button fully visible above keyboard`);
@@ -1116,50 +1124,50 @@ await check("R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-d
     assert.equal(desc, "请至少勾选一项后再提交", `禁用发送按钮必须带 aria-description: got=${desc}`);
   });
 
-  // Part 2: 页面未关时（同页仍有未处理待确认卡，点 ✓已读 标完纯未读留在原位不退出），
-  // 已标已读的话题收到同话题新助手回合立即复位未读、✓已读按钮重新可点
+  // Part 2（v0.8.12 Plan A / Rule A）：同页有未读纯问答 + 待确认卡时隐藏「✓ 已读」（绝无 mark_read 调用）；
+  // 用户点底栏空发送一键确认默认卡：卡片真实提交 + 纯问答游标一并消费 → 全部归零、立刻回主、胶囊消失。
+  // （同页乐观已读收到新助手回合复位不变量由 r195 结构/单测覆盖，不再依赖有待确认卡时露出 ✓已读 的旧交互。）
   await withScenario((h) => seed(h, [
     topic(1, { title: "R195 seq56 持续话题", unreadAssistant: true, revision: 2, turnCount: 1, lastAssistantTurnId: "t-qa-1" }),
     topic(2, {
-      title: "同页未处理待确认卡（保持页面停留）", unreadAssistant: true, revision: 2,
+      title: "同页待确认卡（隐藏 ✓已读）", unreadAssistant: true, revision: 2,
       awaiting: { cardIds: ["c-196"], expiresAt: NOW + TTL },
       cardBindings: [{ cardId: "c-196", callId: "call-r196", turnId: "t-qa-2", attachedAt: NOW, roundSeq: 1 }],
     }),
-  ], [card("c-196", { title: "保持停留的待确认卡" })]), async (page, h) => {
-    const readBtn = page.locator('[data-testid="qa-mark-read"]');
-    await readBtn.waitFor({ state: "visible" });
-    await readBtn.click();
-    await page.waitForSelector('[data-testid="qa-entry-status-qa-1"]', { timeout: 4000 });
-    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "有未处理待确认卡时点已读不退出页面");
-
-    // 模拟同话题收到新助手回合（revision/turnCount/lastAssistantTurnId 前进且 unreadAssistant=true）
-    const meta = h.paseo.metadataOf("a1");
-    const doc = meta[QA_TOPICS_METADATA_KEY];
-    const nextNow = Math.max(Date.now(), doc.updatedAt + 50);
-    doc.topics["qa-1"] = {
-      ...doc.topics["qa-1"],
-      revision: doc.topics["qa-1"].revision + 1,
-      turnCount: doc.topics["qa-1"].turnCount + 1,
-      turnIds: [...doc.topics["qa-1"].turnIds, "t-qa-1-next"],
-      lastAssistantTurnId: "t-qa-1-next",
-      unreadAssistant: true,
-      settledAt: null,
-      updatedAt: nextNow,
-    };
-    doc.revision += 1;
-    doc.updatedAt = nextNow;
-    doc.review = deriveReview(doc, nextNow, doc.review.alertRevision + 1);
-
-    await page.waitForFunction(() => {
-      const status = document.querySelector('[data-testid="qa-entry-status-qa-1"]');
-      const btn = document.querySelector('[data-testid="qa-mark-read"]');
-      return !status && Boolean(btn) && btn.getAttribute("aria-disabled") !== "true" && !btn.disabled;
-    }, null, { timeout: 5000 });
+  ], [card("c-196", {
+    title: "保持同屏的默认确认卡",
+    mode: "single",
+    allowNote: false,
+    items: [{ id: "ok", label: "确认完成", defaultChecked: true }, { id: "no", label: "仍需修改" }],
+    actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
+  })]), async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-196"]');
+    assert.equal(await page.locator('[data-testid="qa-mark-read"]').count(), 0, "有待处理卡片时隐藏 ✓已读（即使同屏另有纯未读）");
+    assert.equal(await page.locator('[data-testid="qa-entry-status-qa-1"]').count(), 0, "纯未读尚未被消费，不会出现已读态");
+    let meta = h.paseo.metadataOf("a1");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, true, "隐藏 ✓已读 期间纯未读保持未读");
+    assert.equal(await sendDisabled(page), false, "默认勾选卡使底栏发送可直接一键确认");
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
+    await waitFor(() => hostCalls(h).length === 1, 5000, "confirmed default card delivered");
+    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices submitted>"), true, "默认卡按正常一键确认提交");
+    assert.equal(hostCalls(h)[0].text.includes("\"selectedIds\":[\"ok\"]"), true);
+    meta = h.paseo.metadataOf("a1");
+    await waitFor(() => h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-196"].submission?.delivery === "sent", 5000, "c-196 sent");
+    meta = h.paseo.metadataOf("a1");
+    assert.deepEqual(meta[CHOICES_METADATA_KEY].cards["c-196"].submission.selectedIds, ["ok"]);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false, "纯未读随本次发送游标一并消费");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-2"].awaiting, null, "待确认卡提交收口");
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-2"].unreadAssistant, false);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 0);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.pendingCount, 0);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.unreadCount, 0);
+    assert.equal(activePillCount(h), 0, "问答胶囊归零消失");
   });
 });
 
-await check("R191-F02-E2E-16 未触碰默认勾选卡时只发底栏图片/批注/文字绝不带走卡片；显式触碰卡片后再发才携带", async () => {
-  await withScenario((h) => seed(h, [
+await check("v0.8.12 规则 A R191-F02-E2E-16 独立场景矩阵：未触碰默认卡时仅发图片/批注/文字 → 图文/批注/文字真实送达、绝不伪造 selectedIds、卡片原子 superseded、actionable=0 立刻回主；显式触碰后卡片随文字真实提交；空底栏仍一键确认默认勾选", async () => {
+  const seedOne = (h) => seed(h, [
     topic(1, {
       title: "F02 真实服务端追问与默认卡分离",
       unreadAssistant: true,
@@ -1175,19 +1183,36 @@ await check("R191-F02-E2E-16 未触碰默认勾选卡时只发底栏图片/批�
       { id: "alt-b", label: "备选项 B" },
     ],
     actions: [{ id: "confirm", label: "确认", kind: "primary", submitsSelections: true }],
-  })]), async (page, h) => {
-    await page.waitForSelector('[data-testid="qa-focus-card-c-31"]');
+  })]);
+  const assertUntouchedClosed = (h, label) => {
+    const meta = h.paseo.metadataOf("a1");
+    const cardAfter = meta[CHOICES_METADATA_KEY].cards["c-31"];
+    assert.equal(cardAfter.submission, null, `${label}: 未触碰默认卡绝不能被伪造 submission/selectedIds`);
+    assert.equal(cardAfter.resolved?.reason, "superseded", `${label}: 卡片原子收口 superseded`);
+    assert.deepEqual(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null, `${label}: awaiting 清零`);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].unreadAssistant, false);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 0);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.pendingCount, 0);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.unreadCount, 0);
+    assert.equal(activePillCount(h), 0, `${label}: 胶囊派生计数归零`);
+  };
 
-    // 1) 不碰卡片，只发底栏图片 -> 宿主收到纯图默认正文，绝不带卡片回执，c-31 仍 awaiting
+  // 1) 不碰卡片，只发底栏图片 -> 宿主收到纯图默认正文 + 真实图片，绝无选择块；卡片 resolved superseded，立刻回主。
+  await withScenario(seedOne, async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-31"]');
     await chooseFiles(page, ["card.png"]);
     await waitRemoveCount(page, 1);
     await page.locator('[data-testid="qa-followup-send"]').click();
     await waitFor(() => hostCalls(h).length === 1, 5000, "image-only send delivered");
     assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices"), false, "只发图片绝不带走未触碰默认卡");
-    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission, null);
-    assert.deepEqual(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-31"]);
+    assert.deepEqual(hostCalls(h)[0].images, [{ data: fixtures["card.png"].base64, mimeType: "image/png" }]);
+    assertUntouchedClosed(h, "image-only");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
+  });
 
-    // 2) 不碰卡片，只发批注 -> 宿主收到批注，绝不带卡片回执，c-31 仍 awaiting
+  // 2) 不碰卡片，只发批注 -> 宿主收到批注，绝无选择块；卡片 resolved superseded，立刻回主。
+  await withScenario(seedOne, async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-31"]');
     const scope = { serverId: "s1", agentId: "a1", workspaceId: "w1" };
     await page.evaluate(async (seedScope) => {
       const runtime = window.__r185E2E.annotations;
@@ -1197,30 +1222,62 @@ await check("R191-F02-E2E-16 未触碰默认勾选卡时只发底栏图片/批�
     }, scope);
     await page.waitForSelector('[data-testid="qa-focus-annotation-count"]', { timeout: 3000 });
     await page.locator('[data-testid="qa-followup-send"]').click();
-    await waitFor(() => hostCalls(h).length === 2, 5000, "annotation-only send delivered");
-    assert.equal(hostCalls(h)[1].text.includes("<chat-annotations"), true);
-    assert.equal(hostCalls(h)[1].text.includes("<session-workbench-choices"), false, "只发批注绝不带走未触碰默认卡");
-    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission, null);
-    assert.deepEqual(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-31"]);
+    await waitFor(() => hostCalls(h).length === 1, 5000, "annotation-only send delivered");
+    assert.equal(hostCalls(h)[0].text.includes("<chat-annotations"), true);
+    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices"), false, "只发批注绝不带走未触碰默认卡");
+    assertUntouchedClosed(h, "annotation-only");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
+  });
 
-    // 3) 不碰卡片，只发底栏追问文字 -> 宿主收到纯文字，绝不带卡片回执，c-31 仍 awaiting
+  // 3) 不碰卡片，只发底栏追问文字 -> 宿主收到纯文字，绝无选择块；卡片 resolved superseded，立刻回主。
+  await withScenario(seedOne, async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-31"]');
     await page.locator('[data-testid="qa-followup-input"]').fill("再补充一个问题");
     await page.locator('[data-testid="qa-followup-send"]').click();
-    await waitFor(() => hostCalls(h).length === 3, 5000, "text-only followup delivered");
-    assert.equal(hostCalls(h)[2].text, "再补充一个问题");
-    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission, null);
-    assert.deepEqual(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting?.cardIds, ["c-31"]);
+    await waitFor(() => hostCalls(h).length === 1, 5000, "text-only followup delivered");
+    assert.equal(hostCalls(h)[0].text, "再补充一个问题");
+    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices"), false);
+    assertUntouchedClosed(h, "text-only");
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
+  });
 
-    // 4) 用户显式触碰卡片（切换选项到备选项 B）+ 底栏文字一起发送 -> 卡片随同提交
+  // 4) 用户显式触碰卡片（切换选项到备选项 B）+ 底栏文字一起发送 -> 卡片随同真实提交 alt-b；不再 superseded。
+  await withScenario(seedOne, async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-c-31"]');
     await page.locator('[data-testid="qa-focus-card-c-31"] [role="radio"][aria-label="备选项 B"]').click();
     await page.locator('[data-testid="qa-followup-input"]').fill("现在确认选 B");
     await page.locator('[data-testid="qa-followup-send"]').click();
-    await waitFor(() => hostCalls(h).length === 4, 5000, "touched card + text delivered");
-    assert.equal(hostCalls(h)[3].text.includes("<session-workbench-choices"), true, "显式触碰卡片后随底栏文字一起提交");
-    assert.equal(hostCalls(h)[3].text.includes("现在确认选 B"), true);
-    assert.equal(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission?.delivery, "sent");
-    assert.deepEqual(h.paseo.metadataOf("a1")[CHOICES_METADATA_KEY].cards["c-31"].submission?.selectedIds, ["alt-b"]);
-    assert.equal(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null);
+    await waitFor(() => hostCalls(h).length === 1, 5000, "touched card + text delivered");
+    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices submitted>"), true, "显式触碰卡片后随底栏文字一起提交");
+    assert.equal(hostCalls(h)[0].text.includes("\"selectedIds\":[\"alt-b\"]"), true);
+    assert.equal(hostCalls(h)[0].text.includes("现在确认选 B"), true);
+    const meta = h.paseo.metadataOf("a1");
+    const cardAfter = meta[CHOICES_METADATA_KEY].cards["c-31"];
+    assert.equal(cardAfter.resolved ?? null, null, "显式提交的卡不应被 superseded");
+    assert.equal(cardAfter.submission?.delivery, "sent");
+    assert.deepEqual(cardAfter.submission?.selectedIds, ["alt-b"]);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].topics["qa-1"].awaiting, null);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 0);
+    assert.equal(activePillCount(h), 0);
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
+  });
+
+  // 5) 底栏为空直接点发送 -> v0.8.10 快捷一键确认默认勾选卡（真实提交推荐项 A，非 superseded）。
+  await withScenario(seedOne, async (page, h) => {
+    await page.waitForSelector('[data-testid="qa-focus-card-filled-c-31"]');
+    assert.equal(await sendDisabled(page), false);
+    await page.locator('[data-testid="qa-followup-send"]').click();
+    await waitFor(() => hostCalls(h).length === 1, 5000, "empty-bar quick confirm delivered");
+    assert.equal(hostCalls(h)[0].text.includes("<session-workbench-choices submitted>"), true);
+    assert.equal(hostCalls(h)[0].text.includes("\"selectedIds\":[\"recommended-a\"]"), true);
+    const meta = h.paseo.metadataOf("a1");
+    const cardAfter = meta[CHOICES_METADATA_KEY].cards["c-31"];
+    assert.equal(cardAfter.resolved ?? null, null, "默认卡被正常提交，不标 superseded");
+    assert.equal(cardAfter.submission?.delivery, "sent");
+    assert.deepEqual(cardAfter.submission?.selectedIds, ["recommended-a"]);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY].review.actionableCount, 0);
+    assert.equal(activePillCount(h), 0);
+    await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]', { timeout: 5000 });
   });
 });
 

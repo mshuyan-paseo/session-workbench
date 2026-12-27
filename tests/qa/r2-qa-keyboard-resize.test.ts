@@ -31,9 +31,10 @@ test("R2 S-02 离屏 frame 判定: willHide 后尾随 willChangeFrame{height:336
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 336, screenY: 508 } }, 0, windowHeight), 336);
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: 300, screenY: 600 } }, 0, windowHeight), 244);
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: 300, screenY: 100 } }, 0, windowHeight), 300);
-  // 缺 screenY 时取 endCoordinates.height；r3 起所有返回路径都经屏幕上限权威钳制，缺 windowHeight（非有限）时上限为 0。
+  // 缺 screenY 时取 endCoordinates.height；v0.8.12：缺 windowHeight（非有限）时改用安全上限 1200，绝不把真实键盘高度归零。
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 336 } }, 0, windowHeight), 336);
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 336, screenY: 844 } }, 0, undefined), 0);
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 336, screenY: 844 } }, 0, undefined), 336);
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 5000, screenY: 844 } }, 0, undefined), 1200, "不可用坐标系时仍用安全上限封顶");
   // 横屏窗口高度 390：离屏 screenY=390 同样归零，在屏 screenY=190 高 260 裁剪为 min(260,200)=200。
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 260, screenY: 390 } }, 200, 390), 0);
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillChangeFrame", { endCoordinates: { height: 260, screenY: 190 } }, 0, 390), 200);

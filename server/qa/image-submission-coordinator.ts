@@ -5,7 +5,9 @@ import {
   choiceBatchSubmitMessageId,
   choiceDeliveryOf,
   choicesDocSchema,
+  resolveSupersededChoiceCards,
   type ChoicesDoc,
+  type ChoiceResolveReason,
   type ChoiceSubmission,
   type StoredChoiceCard,
 } from "../../shared/choices.ts";
@@ -62,6 +64,7 @@ export interface ImageSubmissionCoordinatorDeps {
     choicesDoc: ChoicesDoc | null,
     consumeUnreadUpToSeq: number | undefined,
     at: number,
+    supersededCardIds?: ReadonlySet<string>,
   ) => { doc: QaDoc; changed: boolean; topicRevision: number };
   qaPersistencePatch: (
     agentId: string,
@@ -149,6 +152,15 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
     const fresh = await deps.refreshAgent(agentId);
     if (!fresh) return null;
     try { return deps.readDocs(fresh.metadata, agentId).qa; } catch { return null; }
+  };
+
+  /** v0.8.12 规则 A：绑定 v3 awaiting 的未触碰卡 → superseded；未接管的 legacy 旧卡 → answered_in_chat。 */
+  const supersedeReasonForQa = (qa: QaDoc | null | undefined): ((cardId: string) => ChoiceResolveReason) => {
+    const bound = new Set<string>();
+    for (const topic of Object.values(qa?.topics ?? {})) {
+      for (const id of topic.awaiting?.cardIds ?? []) bound.add(id);
+    }
+    return (cardId: string) => (bound.has(cardId) ? "superseded" : "answered_in_chat");
   };
 
   const imageBatchReceipt = (
@@ -292,11 +304,18 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             updatedAt: Math.max(at, docs.choices.updatedAt + 1),
             cards: nextCards,
           });
-          patch[CHOICES_METADATA_KEY] = nextChoices;
         }
       }
+      // v0.8.12 规则 A：未触碰卡片与带图提交的 sent 落盘在同一事务里收口为终态（绝不写伪造 submission/selectedIds）。
+      if ((existing.supersedeCardIds?.length ?? 0) > 0 && nextChoices && nextChoices.archivedAt === null) {
+        const resolved = resolveSupersededChoiceCards(nextChoices, existing.supersedeCardIds!, at, {
+          reasonForCardId: supersedeReasonForQa(docs.qa),
+        });
+        if (resolved.changed) nextChoices = resolved.doc;
+      }
+      if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
       const effectiveCursor = opts.cursorOverride ?? existing.consumeUnreadUpToSeq ?? record.consumeUnreadUpToSeq;
-      const applied = deps.applyBatchQaState(docs.qa, settledCardIds, nextChoices, effectiveCursor, at);
+      const applied = deps.applyBatchQaState(docs.qa, settledCardIds, nextChoices, effectiveCursor, at, new Set(existing.supersedeCardIds ?? []));
       topicRevision = applied.topicRevision;
       settledDoc = applied.doc;
       if (applied.changed || settledCardIds.size > 0) {
@@ -547,6 +566,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       kind: "image" | "cards";
       contentHash: string;
       cardIds?: readonly string[];
+      supersedeCardIds?: readonly string[];
       consumeUnreadUpToSeq?: number;
       baseMessageId: string;
     },
@@ -635,6 +655,9 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
           return { ok: true, kind: "reserved", record: existing, existingSent: false, alreadyPending: true };
         }
         const submissionId = existing?.submissionId ?? explicit ?? `qis_auto_${randomUUID()}`;
+        const effectiveSupersede = options.supersedeCardIds !== undefined && options.supersedeCardIds.length > 0
+          ? [...options.supersedeCardIds]
+          : undefined;
         let record: QaImageSubmissionRecord;
         if (existing) {
           record = {
@@ -644,6 +667,8 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             ...(options.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: options.consumeUnreadUpToSeq } : {}),
           };
           delete record.failureReason;
+          if (effectiveSupersede !== undefined) record.supersedeCardIds = effectiveSupersede;
+          else delete record.supersedeCardIds;
         } else {
           record = {
             submissionId,
@@ -655,6 +680,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             updatedAt: at,
             submittedAt: at,
             ...(options.kind === "cards" && options.cardIds && options.cardIds.length > 0 ? { cardIds: [...options.cardIds] } : {}),
+            ...(effectiveSupersede !== undefined ? { supersedeCardIds: effectiveSupersede } : {}),
             ...(options.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: options.consumeUnreadUpToSeq } : {}),
           };
         }
@@ -673,6 +699,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       kind: "image" | "cards";
       contentHash: string;
       cardIds?: readonly string[];
+      supersedeCardIds?: readonly string[];
       consumeUnreadUpToSeq?: number;
       baseMessageId: string;
     },
@@ -931,9 +958,11 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
     const rawInputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
     try {
       const kind: "image" | "cards" = input.cards.length === 0 ? "image" : "cards";
+      const supersedeCardIds = Array.from(new Set(input.supersedeCardIds ?? []));
+      const completionIds = [...input.cards.map(card => card.cardId), ...supersedeCardIds];
       const followTopicId = kind === "image"
-        ? await deps.resolveFocusFollowTopicId(agentId, [], deps.now())
-        : rawInputText !== undefined ? await deps.resolveFocusFollowTopicId(agentId, input.cards.map(card => card.cardId), deps.now()) : undefined;
+        ? await deps.resolveFocusFollowTopicId(agentId, completionIds, deps.now())
+        : rawInputText !== undefined ? await deps.resolveFocusFollowTopicId(agentId, completionIds, deps.now()) : undefined;
       const normalizedCards = input.cards.map(card => ({
         cardId: card.cardId,
         actionId: card.actionId,
@@ -947,6 +976,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         text: wireTextForHash,
         cards: kind === "cards" ? normalizedCards : [],
         imageDigest: imagesDigest,
+        ...(supersedeCardIds.length > 0 ? { supersedeCardIds: [...supersedeCardIds].sort() } : {}),
       }));
       const baseId = choiceBatchSubmitMessageId(
         agentId,
@@ -961,6 +991,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         contentHash,
         baseMessageId: baseId,
         ...(kind === "cards" ? { cardIds: input.cards.map(card => card.cardId) } : {}),
+        ...(supersedeCardIds.length > 0 ? { supersedeCardIds } : {}),
         ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
       });
       if (!reservation.ok) return { ok: false, code: reservation.code, error: reservation.error };
@@ -1001,7 +1032,20 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
             deps.warn(`拒绝非孤儿路径把已放弃卡片提交 ${record.submissionId} 覆写为 sent`);
             return undefined;
           }
-          const applied = deps.applyBatchQaState(docs.qa, new Set(sentCards.map(card => card.cardId)), sentDoc, cursor ?? existing?.consumeUnreadUpToSeq, at);
+          // v0.8.12 规则 A：卡片+图片直发成功时，在同一 ChoicesDoc 写入里把未触碰卡收口为终态（不写伪造提交）。
+          const effectiveSupersede = existing?.supersedeCardIds ?? supersedeCardIds;
+          if (effectiveSupersede.length > 0) {
+            const resolved = resolveSupersededChoiceCards(sentDoc, effectiveSupersede, at, {
+              reasonForCardId: supersedeReasonForQa(docs.qa),
+            });
+            if (resolved.changed) {
+              Object.assign(sentDoc, { cards: resolved.doc.cards, updatedAt: resolved.doc.updatedAt });
+            }
+          }
+          const applied = deps.applyBatchQaState(
+            docs.qa, new Set(sentCards.map(card => card.cardId)), sentDoc,
+            cursor ?? existing?.consumeUnreadUpToSeq, at, new Set(effectiveSupersede),
+          );
           capturedDoc = applied.doc;
           capturedRevision = applied.topicRevision;
           const patch: Record<string, unknown> = deps.qaPersistencePatch(agentId, applied.doc, docs.outbox, docs.legacyOutboxKey);

@@ -341,6 +341,11 @@ export const qaOutboxTopicEffectSchema = z.object({
   previousSettledAt: safeNonNegInt.nullable(),
   previousAwaitingCardIds: z.array(qaCardIdSchema).max(QA_LIMITS.maxAwaitingCardsPerTopic),
   submittedCardIds: z.array(qaCardIdSchema).max(20),
+  /**
+   * v0.8.12 规则 A：本任务在同事务中收口为 superseded（未触碰/未填且未被用户提交）的卡片 ID；
+   * 提交回执或宿主终态失败时可精确回翻这些卡片为待确认，迟到成功时可重新原子收口。
+   */
+  supersededCardIds: z.array(qaCardIdSchema).max(20).optional(),
   /** R184 r2 M3: topic.turnCount at the moment this job consumed it; newer rounds protect failure rollback. */
   turnCountAfter: safePosInt.optional(),
 }).strict().superRefine((e, ctx) => {
@@ -388,6 +393,8 @@ export const qaOutboxJobSchema = z.object({
   attempts: safeNonNegInt.max(100),
   nextAttemptAt: safeNonNegInt.optional(),
   cardIds: z.array(qaCardIdSchema).max(20),
+  /** v0.8.12 规则 A：随本任务原子收口的未触碰卡片 ID（可为纯文字/纯图片任务；cardIds 仍只表示真正提交的卡）。 */
+  supersededCardIds: z.array(qaCardIdSchema).max(20).optional(),
   consumeUnreadUpToSeq: safeNonNegInt.optional(),
   /** Exact cumulative-read cursor before/after first-phase consumption; terminal failure restores it when unchanged. */
   previousReadUpToSeq: safeNonNegInt.optional(),
@@ -1226,6 +1233,11 @@ export const qaSubmitBatchInputSchema = z.object({
   /** R185 optional inline images; omitted/[] keeps the R184 queued path byte-for-byte unchanged. */
   images: z.array(qaSubmitBatchImageSchema).max(QA_IMAGE_MAX_COUNT).optional(),
   /**
+   * v0.8.12 规则 A：用户从未触碰/未填写的待处理卡片 ID，随本次追问文字/批注/图片在同一原子事务里收口为终态，
+   * 绝不伪造用户点击（不产生 <session-workbench-choices submitted> 选择记录）。旧客户端缺省保持原行为。
+   */
+  supersedeCardIds: z.array(qaCardIdSchema).max(20).optional(),
+  /**
    * R185 r2：客户端为“本次用户发送意图”生成的稳定提交标识。同一次提交的所有重试必须复用同一标识；
    * 成功后再次发送相同内容或确定性失败后改内容才换新标识。旧调用方缺省时服务端按兼容规则分配。
    */
@@ -1239,6 +1251,14 @@ export const qaSubmitBatchInputSchema = z.object({
   }
   const hasText = typeof value.text === "string" && value.text.trim().length > 0;
   const images = value.images ?? [];
+  const supersede = value.supersedeCardIds ?? [];
+  const supersedeSeen = new Set<string>();
+  for (let i = 0; i < supersede.length; i += 1) {
+    const id = supersede[i]!;
+    if (supersedeSeen.has(id)) ctx.addIssue({ code: "custom", path: ["supersedeCardIds", i], message: `supersedeCardIds 重复：${id}` });
+    supersedeSeen.add(id);
+    if (seen.has(id)) ctx.addIssue({ code: "custom", path: ["supersedeCardIds", i], message: `supersedeCardIds 不可与 cards 重复：${id}` });
+  }
   if (value.submissionId !== undefined && images.length === 0) {
     ctx.addIssue({ code: "custom", path: ["submissionId"], message: "submissionId 仅用于带图片的提交，无图提交继续沿用 R184 持久 outbox" });
   }
@@ -1250,7 +1270,7 @@ export const qaSubmitBatchInputSchema = z.object({
       break;
     }
   }
-  if (value.cards.length === 0 && !hasText && images.length === 0) {
+  if (value.cards.length === 0 && !hasText && images.length === 0 && supersede.length === 0) {
     ctx.addIssue({ code: "custom", path: ["cards"], message: "submit_batch 至少需要一张已填卡片、非空补充正文或图片" });
   }
 });

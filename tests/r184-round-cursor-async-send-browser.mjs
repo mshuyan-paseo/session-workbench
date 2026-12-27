@@ -347,7 +347,7 @@ for (const view of viewports) {
       await page.screenshot({ path: join(evidenceDir, `${view.tag}-all-answered-returned.png`), fullPage: false });
     });
 
-    await check(`${view.tag} R184 c·慢 sendPrompt 部分提交：留在原位、同 ScrollView 不回顶、未答卡与胶囊保留，后台静默 sent`, async () => {
+    await check(`${view.tag} R184 c + v0.8.12 规则 A·慢 sendPrompt：已填默认卡确认提交，未填未触碰 c-2/c-3 同事务原子 superseded（零伪造），受理即秒级回主、胶囊归零，后台静默 sent`, async () => {
       pageErrors.length = 0;
       await seed(page, view, partialScenario());
       await page.evaluate(() => window.fixture.setQaV3SendDelay(3000));
@@ -376,46 +376,52 @@ for (const view of viewports) {
       const state = await page.evaluate(() => ({
         focusPresent: Boolean(document.querySelector('[data-testid="qa-v3-screen-host"][data-screen="session-workbench-qa-focus"]')),
         mainPresent: Boolean(document.querySelector('[data-testid="qa-v3-main"]')),
-        sameNode: window.__r184ScrollNode === document.querySelector('[data-testid="qa-focus-scroll"]'),
-        text: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
-        inputValue: document.querySelector('[data-testid="qa-followup-input"]')?.value ?? null,
-        c1: document.querySelectorAll('[data-testid="qa-focus-choices-c-1"]').length,
-        c2: document.querySelectorAll('[data-testid="qa-focus-choices-c-2"]').length,
-        c3: document.querySelectorAll('[data-testid="qa-focus-choices-c-3"]').length,
+        pills: Array.from(document.querySelectorAll('[data-testid="qa-v3-pills"] button')).map(el => el.innerText),
+        openAgentCalls: window.fixture.openAgentCalls.slice(),
         delivered: window.fixture.qaV3BatchSends.length,
         meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
         queued: window.fixture.qaV3QueuedBatches.slice(),
       }));
-      assert.equal(state.focusPresent, true, 'partial submission must not auto-leave the focus page');
-      assert.equal(state.mainPresent, false, 'main chat is not shown while unfinished cards remain');
-      assert.equal(state.sameNode, true, 'ScrollView node was never remounted');
-      assert.ok(Math.abs(after.scrollTop - before.scrollTop) <= 2, `scrollTop stays put (before=${before.scrollTop}, after=${after.scrollTop})`);
-      assert.ok(Math.abs((after.top ?? 0) - (before.top ?? 0)) <= 4, `answered card keeps viewport position (before=${before.top}, after=${after.top})`);
-      assert.equal(state.c1, 1);
-      assert.equal(state.c2, 1, 'unfilled c-2 stays');
-      assert.equal(state.c3, 1, 'unfilled c-3 stays');
-      assert.ok(state.text.includes('已提交'), 'answered card flips in place to 已提交 quickly');
-      assert.ok(state.text.includes('R184-PARTIAL-LATER-MARKER'), 'remaining pending content still on screen');
-      assert.equal(state.inputValue, '', 'follow-up text cleared after queued acceptance');
+      // v0.8.12 规则 A：发完即走、胶囊归零——不得留在原位，也不得保留未触碰未填卡。
+      assert.equal(state.focusPresent, false, 'accepted send must auto-leave the focus page immediately (Rule A)');
+      assert.equal(state.mainPresent, true, 'main chat is shown immediately after accepted send');
+      assert.ok(state.openAgentCalls.length >= 1, 'navigation.openAgent invoked to return to main');
+      assert.equal(state.pills.some(label => label.includes('问答')), false, `问答胶囊立刻消失 pills=${JSON.stringify(state.pills)}`);
+      assert.ok(before.scrollTop > 50, 'real pre-send scroll position observed');
+      void after;
       assert.equal(state.queued.length, 1);
-      assert.deepEqual(state.queued[0].cards, ['c-1'], 'only the filled card travels');
+      assert.deepEqual(state.queued[0].cards, ['c-1'], 'only the filled/touched card travels as a real submission');
+      assert.deepEqual(state.queued[0].supersedeCardIds, ['c-2', 'c-3'], 'both untouched unfilled cards travel in the SAME atomic submit_batch as supersedeCardIds');
       assert.equal(state.delivered, 0, 'slow background host send still pending; UI is already unblocked');
       assert.equal(state.meta['session-workbench-choices']?.cards?.['c-1']?.submission?.delivery, 'queued');
       assert.equal(state.meta['session-workbench-choices']?.cards?.['c-2']?.submission, null);
       assert.equal(state.meta['session-workbench-choices']?.cards?.['c-3']?.submission, null);
-      assert.equal(state.meta['session-workbench-qa']?.review?.actionableCount, 2, 'remaining c-2 + c-3 keep capsule alive');
-      assert.equal(await pill(page).count(), 0, 'capsule is not rendered while focus screen covers main chrome');
+      assert.equal(state.meta['session-workbench-choices']?.cards?.['c-2']?.resolved?.reason, 'superseded', 'c-2 honestly closed superseded (never fake selected)');
+      assert.equal(state.meta['session-workbench-choices']?.cards?.['c-3']?.resolved?.reason, 'superseded', 'c-3 honestly closed superseded (never fake selected)');
+      assert.equal(state.meta['session-workbench-qa']?.review?.actionableCount, 0, 'server first-phase atomic transaction zeroes actionableCount immediately');
+      assert.equal(state.meta['session-workbench-qa']?.review?.pendingCount, 0);
+      assert.equal(state.meta['session-workbench-qa']?.review?.unreadCount, 0);
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-2']?.unreadAssistant, false);
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-3']?.awaiting, null);
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-4']?.awaiting, null);
+      assert.equal(await pill(page).count(), 0, 'pill hidden after returning to main at actionable zero');
       await page.waitForFunction(() => window.fixture.qaV3BatchSends.length === 1, null, { timeout: 5000 });
       const settled = await page.evaluate(() => ({
         meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
         delivered: window.fixture.qaV3BatchSends.slice(),
       }));
       assert.equal(settled.delivered.length, 1, 'background send happens exactly once');
+      assert.equal((settled.delivered[0].text.match(/<session-workbench-choices submitted>/g) ?? []).length, 1, 'only c-1 submitted block; never a fabricated c-2/c-3 block');
+      assert.equal(settled.delivered[0].text.includes('"cardId":"c-2"'), false);
+      assert.equal(settled.delivered[0].text.includes('"cardId":"c-3"'), false);
       assert.equal(settled.meta['session-workbench-choices']?.cards?.['c-1']?.submission?.delivery, 'sent');
-      assert.equal(settled.meta['session-workbench-qa']?.review?.actionableCount, 2);
+      assert.equal(settled.meta['session-workbench-qa']?.review?.actionableCount, 0);
       assert.equal(settled.meta['session-workbench-choices']?.cards?.['c-2']?.submission, null);
+      assert.equal(settled.meta['session-workbench-choices']?.cards?.['c-3']?.submission, null);
+      assert.equal(settled.meta['session-workbench-choices']?.cards?.['c-2']?.resolved?.reason, 'superseded');
+      assert.equal(settled.meta['session-workbench-choices']?.cards?.['c-3']?.resolved?.reason, 'superseded');
       assert.deepEqual(pageErrors, [], 'zero console/page errors');
-      await page.screenshot({ path: join(evidenceDir, `${view.tag}-partial-retained.png`), fullPage: false });
+      await page.screenshot({ path: join(evidenceDir, `${view.tag}-rule-a-returned.png`), fullPage: false });
     });
 
     await check(`${view.tag} R184 d·后台确定性拒绝：自动回主后胶囊重亮，重开专注页完整回灌非默认选项/备注/底栏正文，可一键重试成功`, async () => {

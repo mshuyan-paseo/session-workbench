@@ -30,6 +30,10 @@ export interface FrozenSubmissionSnapshot {
   payloadText?: string;
   cardsPayload: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }>;
   legacyPayloads: Array<{ cardId: string; actionId: string; selectedIds: string[]; note?: string }>;
+  /** v0.8.12 规则 A：随本次提交由服务端原子收口的未触碰/未填卡片（绝无 submission/selectedIds）。 */
+  supersedeCardIds: string[];
+  /** 其中属于旧版未接管 legacy 卡、需要显式 resolve(answered_in_chat) 的 ID。 */
+  legacySupersedeCardIds?: string[];
   withAnnotations: boolean;
   sentDraftSnapshots: Array<{ id: string; revision: number; question: string }>;
   recovery?: { followText?: string; annotations?: Array<{ question: string; anchor: Anchor }> };
@@ -92,10 +96,13 @@ export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissio
       clearChoiceDraft(choiceDraftKey(hostId, agentId, card.cardId));
     }
   }
+  // v0.8.12 规则 A：未触碰卡已由服务端收口为终态，本地草稿直接清理（不与任何伪造选中项混淆）。
+  for (const cardId of frozen.supersedeCardIds) clearChoiceDraft(choiceDraftKey(hostId, agentId, cardId));
 
   // 5) 乐观已提交与乐观已读投影
   const submittedIds = new Set(attemptCards.map(card => card.cardId));
-  if (attemptCards.length > 0) {
+  const supersededIds = new Set(frozen.supersedeCardIds);
+  if (attemptCards.length > 0 || supersededIds.size > 0) {
     setOptimisticCards(prev => {
       const next = { ...prev };
       for (const card of attemptCards) {
@@ -106,6 +113,9 @@ export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissio
           submittedAt: frozen.submittedAt,
         };
       }
+      for (const cardId of supersededIds) {
+        next[cardId] = { action: "", selectedIds: [], superseded: true, submittedAt: frozen.submittedAt };
+      }
       return next;
     });
   }
@@ -114,7 +124,7 @@ export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissio
     let changed = false;
     for (const entry of visibleEntries) {
       const pendingIds = pendingCardsFor(entry.topic).map(card => card.cardId);
-      const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id));
+      const fullyByCards = pendingIds.length > 0 && pendingIds.every(id => submittedIds.has(id) || supersededIds.has(id));
       const pureConsumed = pendingIds.length === 0
         && frozen.consumeUnreadUpToSeq !== undefined
         && qaEntrySeqOf(entry.topic) <= frozen.consumeUnreadUpToSeq;

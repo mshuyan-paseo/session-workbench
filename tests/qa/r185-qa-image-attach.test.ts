@@ -361,7 +361,7 @@ test("R185 帧协议：校验版本/来源 token/字段白名单/结构/类型/�
   assert.equal(parseQaImageFrameMessage(polyglot, token).kind, "invalid");
 });
 
-test("R185 手机帧 HTML：label + input[type=file][multiple]，34px 图标 / 44px 热区，主题色注入且脚本可编译", () => {
+test("R185 + v0.8.12 手机帧 HTML：label + input[type=file][multiple]，24px 细线图标 / 40px 热区（surface0 底非 accent），主题色注入且脚本可编译", () => {
   const token = "abc123_TOKEN-xyz";
   const html = buildQaImagePickerHtml({
     token,
@@ -372,8 +372,8 @@ test("R185 手机帧 HTML：label + input[type=file][multiple]，34px 图标 / 4
   assert.match(html, /<input[^>]*multiple/);
   assert.match(html, new RegExp(`accept="${QA_IMAGE_ACCEPT.replace(/\//g, "\\/")}"`));
   assert.match(html, /aria-label="添加图片"/);
-  assert.match(html, /width:44px;height:44px/);
-  assert.match(html, /svg\{width:34px;height:34px/);
+  assert.match(html, /width:40px;height:40px/);
+  assert.match(html, /svg\{width:24px;height:24px/);
   assert.ok(html.includes("rgb(12, 34, 56)"));
   assert.ok(html.includes("rgb(240, 241, 242)"));
   assert.ok(html.includes("rgb(9, 8, 7)"));

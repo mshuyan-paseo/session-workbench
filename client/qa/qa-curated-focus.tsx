@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, useAgent, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -34,11 +34,12 @@ import { type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
 import { applyConfirmedSubmissionCleanup, type FrozenSubmissionSnapshot } from "./qa-submission-cleanup.ts";
 import {
   applyMonotonicQaSnapshot, createMonotonicQaSnapshotState, deriveQaSendDisabledReason,
-  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, selectCardsForBatchSubmit,
+  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, planQaBatchSubmit, selectCardsForBatchSubmit,
   shouldAutoLeaveAfterQaAction, shouldFollowContentGrowth,
   type MonotonicQaSnapshotState, type OptimisticReadMarker,
 } from "./qa-focus-guards.ts";
 import { useQaImages, QaImageBar, toHostImages } from "./image-attach/index.ts";
+import { QaImagePickerButton } from "./image-attach/qa-image-bar.tsx";
 import { QA_IMAGE_SUBMISSION_ID_REGEX, type QaHostImage, type QaImageItem } from "../../shared/qa-images.ts";
 
 export type QaFocusScreenProps = PluginScreenProps & {
@@ -232,11 +233,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
   const webPaneRef = useRef<any>(null);
+  // v0.8.12：真实 iOS 由原生 KeyboardAvoidingView(behavior="padding") 作为第一防线；hook 仍计算 keyboardHeight 供滚动跟随，
+  // 但通过 keyboardAvoidingViewActive 让出根 paddingBottom，绝不相加双倍。测试注入 runtime 时按真实 Platform.OS 判定。
+  const keyboardAvoidingViewActive = Platform.OS === "ios";
   const keyboardInset = useKeyboardInset(useMemo<QaKeyboardInsetRuntime>(() => ({
     layout,
     containerRef: webPaneRef,
+    ...(keyboardAvoidingViewActive ? { keyboardAvoidingViewActive: true } : {}),
     ...(keyboardInsetRuntime ?? {}),
-  }), [layout, keyboardInsetRuntime]));
+  }), [layout, keyboardInsetRuntime, keyboardAvoidingViewActive]));
   const keyboardHeightRef = useRef(0);
   keyboardHeightRef.current = keyboardInset.keyboardHeight;
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
@@ -424,6 +429,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   /* ----------------------------- optimistic in-session completion ----------------------------- */
   const [optimisticCards, setOptimisticCards] = useState<Record<string, {
     action: string; selectedIds: string[]; note?: string; submittedAt: number;
+    /** v0.8.12 规则 A：未触碰卡随本次 send 被服务端收口为 superseded/answered_in_chat 的本地乐观终态（绝无提交）。 */
+    superseded?: boolean;
     /** R184: only the legacy synchronous success path may mask a stale broadcast failure. Queued failures must show real send_failed. */
     allowOverrideFailed?: boolean;
   }>>({});
@@ -451,12 +458,16 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const optimisticAppliesTo = useCallback((card: StoredChoiceCard): boolean => {
     const optimistic = optimisticCards[card.cardId];
     if (!optimistic) return false;
+    if (optimistic.superseded) return card.submission === null || card.submission === undefined;
     if (!card.submission) return true;
     // A background-delivery rollback (send_failed) is authoritative: never mask it with an earlier optimistic tick.
     return card.submission.sendFailed === true && optimistic.allowOverrideFailed === true;
   }, [optimisticCards]);
   const effectiveCardView = useCallback((card: StoredChoiceCard): ChoiceCardView => {
     const optimistic = optimisticCards[card.cardId];
+    if (optimistic?.superseded && optimisticAppliesTo(card)) {
+      return deriveChoiceCardView({ ...card, resolved: { at: optimistic.submittedAt, reason: "superseded" } }, tickNow, false);
+    }
     if (optimistic && optimisticAppliesTo(card)) {
       const projection: StoredChoiceCard = {
         ...card,
@@ -881,7 +892,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const followInputRef = useRef<any>(null);
   const followAutosize = useMultilineInputAutosize({
     value: followText, platform: Platform?.OS, compact, lineHeight: lineH,
-    minHeight: compact ? 44 : 40, paddingVertical: compact ? 9 : 7, maxHeightPx: 120,
+    minHeight: compact ? 44 : 40, paddingVertical: compact ? 9 : 7, borderWidth: 0, maxHeightPx: 120,
     alwaysScrollableFallback: true, alwaysScrollEnabled: true, externalRef: followInputRef,
   });
   // R192：底栏追问框多行增高（onContentSizeChange）时，若当前聚焦的正是它，需要再次滚到底部保持最新内容紧贴输入栏。
@@ -1084,13 +1095,18 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
     const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
     const hasRaw = raw.trim().length > 0;
-    // R191 F-02：仅当底栏无追问文字/批注/图片且无其他已触碰卡时一键确认默认卡；
-    // 用户只输入追问文字/批注/图片且卡片未触碰时，cards 为空，绝不把未触碰的默认勾选卡悄悄提交。
+    // v0.8.12 规则 A（发完即走、胶囊归零）：
+    //  - 底栏为空 → 按 v0.8.10 一键确认全部 filled===true 的卡；
+    //  - 底栏有文字/批注/图片 → 仅提交用户显式触碰且已填的卡；其余待处理卡（未触碰默认卡/未填必填卡等）
+    //    放进 supersedeCardIds 由服务端同事务收口为终态，绝不伪造 selectedIds，也绝不留卡导致不回主。
     const hasComposerPayload = withAnnotations || hasRaw || hasImages;
-    const selectedBatchCards = selectCardsForBatchSubmit([...pendingNow, ...legacyPendingNow], cardDrafts, hasComposerPayload);
-    const selectedBatchIds = new Set(selectedBatchCards.map(card => card.cardId));
-    const filledNow = pendingNow.filter(card => selectedBatchIds.has(card.cardId));
-    const legacyFilledNow = legacyPendingNow.filter(card => selectedBatchIds.has(card.cardId));
+    const v3PendingIds = new Set(pendingNow.map(card => card.cardId));
+    const legacyPendingIds = new Set(legacyPendingNow.map(card => card.cardId));
+    const batchPlan = planQaBatchSubmit([...pendingNow, ...legacyPendingNow], cardDrafts, hasComposerPayload);
+    const filledNow = batchPlan.submitCards.filter(card => v3PendingIds.has(card.cardId));
+    const legacyFilledNow = batchPlan.submitCards.filter(card => legacyPendingIds.has(card.cardId) && !v3PendingIds.has(card.cardId));
+    const supersedeCardIds = batchPlan.supersedeCardIds;
+    const legacySupersedeCardIds = supersedeCardIds.filter(id => legacyPendingIds.has(id) && !v3PendingIds.has(id));
     const active = activeImageSubmissionRef.current;
     const retryingUnknown = active?.status === "unknown";
     if (!retryingUnknown && filledNow.length === 0 && legacyFilledNow.length === 0 && !withAnnotations && !hasRaw && !hasImages) return;
@@ -1152,6 +1168,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       annotations: sentDraftSnapshots,
       images: outgoingImages.map(item => [item.id, item.mimeType, item.data.length]),
       cursor: consumeUnreadUpToSeq ?? null,
+      supersede: supersedeCardIds,
     });
     let frozen: FrozenImageSubmission;
     if (retryingUnknown && active) {
@@ -1169,6 +1186,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         outgoingImages, hostImages, hasImages, rawText: raw,
         ...(payloadText !== undefined ? { payloadText } : {}),
         cardsPayload, legacyPayloads, withAnnotations, sentDraftSnapshots,
+        supersedeCardIds, legacySupersedeCardIds,
         ...(recovery !== undefined ? { recovery } : {}),
         ...(consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq } : {}),
       };
@@ -1188,7 +1206,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     setBusy("send");
     setError(null);
     try {
-      const hasV3Work = attemptCards.length > 0 || frozen.withAnnotations || frozen.rawText.trim().length > 0 || frozen.hasImages;
+      const hasV3Work = attemptCards.length > 0 || frozen.withAnnotations || frozen.rawText.trim().length > 0 || frozen.hasImages || frozen.supersedeCardIds.length > 0;
       if (hasV3Work) {
         let res: any;
         try {
@@ -1196,6 +1214,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             agentId: resolvedAgentId, action: "submit_batch", cards: attemptCards,
             ...(frozen.payloadText !== undefined ? { text: frozen.payloadText } : {}),
             ...(frozen.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: frozen.consumeUnreadUpToSeq } : {}),
+            ...(frozen.supersedeCardIds.length > 0 ? { supersedeCardIds: frozen.supersedeCardIds } : {}),
             ...(frozen.recovery !== undefined ? { recovery: frozen.recovery } : {}),
             ...(frozen.hasImages ? { images: frozen.hostImages, submissionId: frozen.submissionId } : {}),
           });
@@ -1305,13 +1324,30 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           }
         }
       }
+      // v0.8.12 规则 A：未被 v3 接管的旧版 legacy 卡随追问一并收口。带 v3 工作的单已由 submit_batch 服务端在同事务
+      // 原子设为 answered_in_chat（再次 resolve 幂等零写）；仅 legacy 提交的单在此显式调用 ChoiceService.resolve。
+      if (anyDelivered && frozen.legacySupersedeCardIds && frozen.legacySupersedeCardIds.length > 0) {
+        for (const cardId of frozen.legacySupersedeCardIds) {
+          try {
+            const resolveRes: any = await legacyChoicesRpcRef.current({
+              agentId: resolvedAgentId, action: "resolve", cardId, reason: "answered_in_chat",
+            } as any);
+            if (!resolveRes || !resolveRes.card) throw new Error(typeof resolveRes?.error === "string" ? resolveRes.error : "旧版卡片收口失败");
+          } catch (resolveError) {
+            setError(formatDisplayError(resolveError));
+            anyDeliveryFailure = true;
+            break;
+          }
+        }
+      }
       // R184 experience rule: if this explicit send left zero unfinished items on the visit snapshot,
       // return to main chat immediately. R185 r2: any still-unsent image, composer text or annotation draft
       // (for example appended while the send was in flight, or edited while a prior submission was pending)
       // forbids auto-leaving; otherwise unmounting would silently discard those unsent bytes.
+      const supersededCardIdSet = new Set(frozen.supersedeCardIds);
       const remainingPendingAfterSend = [
-        ...visibleEntries.flatMap(entry => activeUnfinishedCardsFor(entry.topic)).filter(card => !submittedIds.has(card.cardId)),
-        ...legacyActiveUnfinishedCards.filter(card => !legacySubmittedIds.has(card.cardId)),
+        ...visibleEntries.flatMap(entry => activeUnfinishedCardsFor(entry.topic)).filter(card => !submittedIds.has(card.cardId) && !supersededCardIdSet.has(card.cardId)),
+        ...legacyActiveUnfinishedCards.filter(card => !legacySubmittedIds.has(card.cardId) && !supersededCardIdSet.has(card.cardId)),
       ];
       const remainingPureUnreadAfterSend = visibleEntries.filter(entry => {
         if (activeUnfinishedCardsFor(entry.topic).length > 0) return false;
@@ -1723,7 +1759,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     </View>
   );
 
-  return (
+  const focusScreen = (
     <View
       ref={webPaneRef}
       testID="qa-focus-screen"
@@ -2050,11 +2086,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           {annotationError ? (
             <Text testID="qa-focus-annotation-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{annotationError}</Text>
           ) : null}
-          {/* R185 phase 2: image bar sits inside the unified bottom toolbar above the input row. Web renders
-              the add button + paste/drop; native renders the 44px HtmlFrame picker + native thumbnail strip. */}
-          <QaImageBar images={qaImages} theme={theme} compact={compact} />
-          <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {!hasPending || unreadPureTopics.length > 0 || unreadLegacyAnswers.length > 0 ? (
+          {/* v0.8.12 Plan A：仅当 items.length>0 才渲染 48px 缩略图条；0 图时 QaImageBar(showPicker=false) 返回 null（无占位 View）。
+              选图入口内嵌到下方主输入行同一个圆角边框盒的输入框左侧（surface0 底色 + 浅灰细线图标）。 */}
+          <QaImageBar images={qaImages} theme={theme} compact={compact} showPicker={false} />
+          <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
+            {!hasPending ? (
               <Pressable
                 testID="qa-mark-read"
                 accessibilityRole="button"
@@ -2062,42 +2098,53 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 disabled={readDisabled}
                 onPress={markVisibleRead}
                 style={({ pressed }: any) => ({
-                  minHeight: compact ? 44 : 40, paddingHorizontal: 12, borderRadius: 10, borderWidth: 1, borderColor: c.border,
+                  width: 64, minWidth: 64, minHeight: compact ? 44 : 40, paddingHorizontal: 0, flexShrink: 0,
+                  borderRadius: 10, borderWidth: 1, borderColor: c.border,
                   backgroundColor: pressed ? c.surface1 : "transparent", justifyContent: "center", alignItems: "center", opacity: readDisabled ? 0.5 : 1,
                 })}
               >
-                <Text style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{"✓ 已读"}</Text>
+                <Text numberOfLines={1} style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{"✓ 已读"}</Text>
               </Pressable>
             ) : null}
-            <TextInput
-              ref={followAutosize.setRef}
-              testID="qa-followup-input"
-              accessibilityLabel="继续追问"
-              multiline
-              scrollEnabled={followAutosize.scrollEnabled}
-              onContentSizeChange={handleFollowupInputContentSizeChange}
-              onFocus={handleFollowupInputFocus}
-              onBlur={handleFollowupInputBlur}
-              value={followText}
-              onChangeText={(value: string) => {
-                const next = String(value ?? "");
-                followTextRef.current = next;
-                setFollowText(next);
-                const scrollComposer = () => followAutosize.scrollToEnd();
-                if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
-                else setTimeout(scrollComposer, 0);
-              }}
-              editable={busy !== "send"}
-              placeholder="继续追问…"
-              placeholderTextColor={c.foregroundMuted}
-              maxLength={8000}
+            <View
+              testID="qa-followup-composer-box"
               style={{
-                flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
-                ...followAutosize.style,
-                color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
-                borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
+                flex: 1, minWidth: 0, flexDirection: "row", alignItems: "flex-end",
+                borderRadius: 12, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0,
               }}
-            />
+            >
+              <QaImagePickerButton images={qaImages} theme={theme} compact={compact} />
+              <TextInput
+                ref={followAutosize.setRef}
+                testID="qa-followup-input"
+                accessibilityLabel="继续追问"
+                multiline
+                numberOfLines={1}
+                scrollEnabled={followAutosize.scrollEnabled}
+                onContentSizeChange={handleFollowupInputContentSizeChange}
+                onFocus={handleFollowupInputFocus}
+                onBlur={handleFollowupInputBlur}
+                value={followText}
+                onChangeText={(value: string) => {
+                  const next = String(value ?? "");
+                  followTextRef.current = next;
+                  setFollowText(next);
+                  const scrollComposer = () => followAutosize.scrollToEnd();
+                  if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
+                  else setTimeout(scrollComposer, 0);
+                }}
+                editable={busy !== "send"}
+                placeholder="继续追问…"
+                placeholderTextColor={c.foregroundMuted}
+                maxLength={8000}
+                style={{
+                  flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
+                  ...followAutosize.style,
+                  color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: "transparent",
+                  borderWidth: 0, paddingHorizontal: compact ? 4 : 6, paddingVertical: compact ? 9 : 7,
+                }}
+              />
+            </View>
             <Pressable
               testID="qa-followup-send"
               accessibilityRole="button"
@@ -2108,7 +2155,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               onPress={() => { void sendBatch(); }}
               style={({ pressed }: any) => ({
                 minWidth: compact ? 60 : 64, minHeight: compact ? 44 : 40, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
-                backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1,
+                backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1, flexShrink: 0,
               })}
             >
               <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>发送</Text>
@@ -2128,4 +2175,19 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       ) : null}
     </View>
   );
+  // v0.8.12：iOS 原生第一防线——直接订阅 iOS 键盘 frame 通知的 KeyboardAvoidingView(padding)，底栏真实随键盘上移；
+  // 与 useKeyboardInset 通过 keyboardAvoidingViewActive 互斥（hook 仅保留 keyboardHeight 供滚动跟随），绝不双倍顶起。
+  if (Platform.OS === "ios") {
+    return (
+      <KeyboardAvoidingView
+        testID="qa-focus-keyboard-avoider"
+        behavior="padding"
+        keyboardVerticalOffset={0}
+        style={{ flex: 1, minHeight: 0, width: "100%" }}
+      >
+        {focusScreen}
+      </KeyboardAvoidingView>
+    );
+  }
+  return focusScreen;
 }

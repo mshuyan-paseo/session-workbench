@@ -14,6 +14,20 @@ export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
 export const Platform = { OS: 'web', Version: 'test' };
+// v0.8.12: named react-native imports used by production keyboard avoidance / image primitives.
+export const Dimensions = {
+  get: (kind) => kind === 'screen'
+    ? { width: typeof window !== 'undefined' ? window.innerWidth : 390, height: typeof window !== 'undefined' ? window.innerHeight : 844 }
+    : { width: typeof window !== 'undefined' ? window.innerWidth : 390, height: typeof window !== 'undefined' ? window.innerHeight : 844 },
+  addEventListener: () => ({ remove() {} }),
+};
+export const Keyboard = {
+  addListener: () => ({ remove() {} }),
+  dismiss: () => {},
+};
+export const KeyboardAvoidingView = forwardRef(function KeyboardAvoidingView({ children, style, testID, behavior, keyboardVerticalOffset, ...rest }, ref) {
+  return <div ref={ref} data-testid={testID} data-behavior={behavior} data-keyboard-vertical-offset={keyboardVerticalOffset} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, ...rnStyle(style) }}>{children}</div>;
+});
 export const HostContext = createContext('s1');
 
 function useLayoutCallback(ref, onLayout) {
@@ -817,7 +831,7 @@ function deliverQaV3QueuedBatch(agentId, messageId, text, cardIds, sentAt) {
     patch[CHOICES_METADATA_KEY] = choices;
   }
   controls.setAgentMetadata(agentId, patch);
-  controls.qaV3BatchSends.push({ agentId, messageId, text, cards: [...cardIds], consumeUnreadUpToSeq: job.consumeUnreadUpToSeq ?? null, at: sentAt });
+  controls.qaV3BatchSends.push({ agentId, messageId, text, cards: [...cardIds], supersedeCardIds: [...(job.supersededCardIds ?? [])], consumeUnreadUpToSeq: job.consumeUnreadUpToSeq ?? null, at: sentAt });
 }
 // R184 fixture mirror of terminal background rollback (cards -> send_failed, QA awaiting/unread/watermark/read cursor
 // restored, job failed while retaining its raw retry recovery snapshot). Browser tests use it to verify client rehydration.
@@ -841,6 +855,13 @@ function failQaV3QueuedBatch(agentId, messageId, failedAt) {
         choicesChanged = true;
       }
     }
+    for (const cardId of job.supersededCardIds ?? []) {
+      const card = choices.cards?.[cardId];
+      if (card && !card.submission && card.resolved) {
+        choices.cards[cardId] = { ...card, resolved: null };
+        choicesChanged = true;
+      }
+    }
     if (choicesChanged) {
       choices.updatedAt = Math.max(failedAt, choices.updatedAt ?? failedAt);
       patch[CHOICES_METADATA_KEY] = choices;
@@ -857,7 +878,7 @@ function failQaV3QueuedBatch(agentId, messageId, failedAt) {
       let changed = false;
       const currentWatermark = typeof original.consumedUpToRoundSeq === 'number' ? original.consumedUpToRoundSeq : 0;
       const updated = Math.max(failedAt, (qaDoc.updatedAt ?? failedAt) + 1, (original.updatedAt ?? failedAt) + 1);
-      if ((effect.submittedCardIds ?? []).length > 0) {
+      if ((effect.submittedCardIds ?? []).length > 0 || (effect.supersededCardIds ?? []).length > 0) {
         const restored = [];
         let maxExpires = 0;
         const consider = id => {
@@ -945,7 +966,8 @@ function doQaV3Rpc(input) {
   if (action === 'submit_batch') {
     const items = Array.isArray(input.cards) ? input.cards : [];
     const hasText = typeof input.text === 'string' && input.text.trim().length > 0;
-    if (items.length === 0 && !hasText) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'empty batch' });
+    const supersedeRequested = Array.isArray(input.supersedeCardIds) ? [...new Set(input.supersedeCardIds)] : [];
+    if (items.length === 0 && !hasText && supersedeRequested.length === 0) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'empty batch' });
     if (items.length > 20) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'too many cards' });
     if (new Set(items.map(c => c.cardId)).size !== items.length) return Promise.resolve({ ok: false, code: 'INVALID_INPUT', error: 'duplicate cardId' });
     if (qaDoc.archivedAt !== null) return Promise.resolve({ ok: false, code: 'ARCHIVED', error: 'archived' });
@@ -993,12 +1015,28 @@ function doQaV3Rpc(input) {
       return { card, sub: value };
     });
     const text = qaBatchText(agentId, finalized, input.text);
+    // v0.8.12 Rule A mirror: untouched cards in supersedeCardIds are resolved in the SAME atomic submit_batch
+    // (never fake submission/selectedIds); v3-bound -> superseded, uncovered legacy -> answered_in_chat.
+    const resolvedSupersedeIds = [];
+    if (choices) {
+      const boundIds = new Set();
+      for (const t of Object.values(qaDoc.topics ?? {})) for (const id of t.awaiting?.cardIds ?? []) boundIds.add(id);
+      for (const id of supersedeRequested) {
+        const card = choices.cards?.[id];
+        if (!card || card.submission || card.resolved || !(card.expiresAt > now)) continue;
+        choices.cards[id] = { ...card, resolved: { at: now, reason: boundIds.has(id) ? 'superseded' : 'answered_in_chat' } };
+        resolvedSupersedeIds.push(id);
+      }
+      if (resolvedSupersedeIds.length > 0) choices.updatedAt = Math.max(now, choices.updatedAt ?? now);
+    }
+    const supersedeSet = new Set(resolvedSupersedeIds);
     const submittedIds = new Set(items.map(i => i.cardId));
+    const handledIds = new Set([...items.map(i => i.cardId), ...resolvedSupersedeIds]);
     const cursor = typeof input.consumeUnreadUpToSeq === 'number' && Number.isFinite(input.consumeUnreadUpToSeq) ? Math.max(0, Math.floor(input.consumeUnreadUpToSeq)) : undefined;
     const submittedTopics = new Set();
     const submittedByTopic = new Map();
     for (const t of Object.values(qaDoc.topics ?? {})) {
-      if (t.awaiting && (t.awaiting.cardIds ?? []).some(id => submittedIds.has(id))) {
+      if (t.awaiting && (t.awaiting.cardIds ?? []).some(id => handledIds.has(id))) {
         submittedTopics.add(t.topicId);
         submittedByTopic.set(t.topicId, (t.awaiting.cardIds ?? []).filter(id => submittedIds.has(id)));
       }
@@ -1007,7 +1045,7 @@ function doQaV3Rpc(input) {
     let maxAffectedRevision = qaDoc.revision ?? 0;
     for (const t of Object.values(qaDoc.topics ?? {})) {
       const wasSubmitted = submittedTopics.has(t.topicId);
-      const remaining = wasSubmitted ? (t.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id)) : [];
+      const remaining = wasSubmitted ? (t.awaiting?.cardIds ?? []).filter(id => !handledIds.has(id)) : [];
       const entrySeq = typeof t.entrySeq === 'number' ? t.entrySeq : t.seq;
       const pureConsumed = cursor !== undefined && entrySeq <= cursor && t.awaiting === null && t.unreadAssistant === true;
       if (!wasSubmitted && !pureConsumed) continue;
@@ -1026,8 +1064,10 @@ function doQaV3Rpc(input) {
         t.settledAt = remaining.length > 0 ? null : now;
         t.revision += 1; t.updatedAt = updated;
         maxAffectedRevision = Math.max(maxAffectedRevision, t.revision);
+        // v0.8.12: superseded-only closure never advances the consumed round watermark (no fake answer happened).
+        const onlySuperseded = (submittedByTopic.get(t.topicId) ?? []).length === 0 && (t.awaiting?.cardIds ?? []).some(id => supersedeSet.has(id));
         const candidate = remaining.length > 0 ? Math.max(0, roundCount - 1) : roundCount;
-        appliedWatermark = Math.max(previousWatermark, candidate);
+        appliedWatermark = onlySuperseded ? previousWatermark : Math.max(previousWatermark, candidate);
       } else {
         const updated = Math.max(now + 1, qaDoc.updatedAt + 1, t.updatedAt + 1);
         t.unreadAssistant = false;
@@ -1040,6 +1080,7 @@ function doQaV3Rpc(input) {
       effects.push({
         topicId: t.topicId, previousWatermark, appliedWatermark, previousUnreadAssistant, previousSettledAt,
         previousAwaitingCardIds, submittedCardIds: submittedByTopic.get(t.topicId) ?? [],
+        ...((t.awaiting?.cardIds ?? []).some(id => supersedeSet.has(id)) ? { supersededCardIds: (t.awaiting?.cardIds ?? []).filter(id => supersedeSet.has(id)) } : {}),
       });
     }
     const watermarkSnapshot = effects.map(e => ({ topicId: e.topicId, previous: e.previousWatermark, applied: e.appliedWatermark }));
@@ -1060,6 +1101,7 @@ function doQaV3Rpc(input) {
       jobId: `qj-${nextOutboxSeq}`, order: nextOutboxSeq, kind: finalized.length > 0 ? 'cards' : 'text',
       messageId, queuedPayloadText: text, createdAt: now, submittedAt: finalized[0]?.sub.submittedAt ?? now,
       status: 'queued', attempts: 0, cardIds: items.map(i => i.cardId),
+      ...(resolvedSupersedeIds.length > 0 ? { supersededCardIds: resolvedSupersedeIds } : {}),
       ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
       ...(input.recovery ? { recovery: structuredClone(input.recovery) } : {}),
       previousReadUpToSeq,
@@ -1079,6 +1121,7 @@ function doQaV3Rpc(input) {
     });
     controls.qaV3QueuedBatches.push({
       agentId, messageId, text, cards: items.map(i => i.cardId),
+      supersedeCardIds: [...resolvedSupersedeIds],
       consumeUnreadUpToSeq: input.consumeUnreadUpToSeq ?? null, jobId: job.jobId,
     });
     const delayMs = qaV3SendDelayMs;

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   CHOICES_METADATA_KEY, DEFAULT_TTL_HOURS, MAX_CARDS, choiceBatchSubmitMessageId, choiceDeliveryOf, choiceInputKey, choicesDocSchema,
-  deriveChoiceCardView, isChildSessionSignals, newChoicesDoc, toChoiceCardPayload, choiceCardInputSchema,
+  deriveChoiceCardView, isChildSessionSignals, newChoicesDoc, toChoiceCardPayload, choiceCardInputSchema, resolveSupersededChoiceCards,
+  type ChoiceResolveReason,
   shouldInjectChoiceTools, type ChoiceCardInput, type ChoiceCardView, type ChoiceResolveInput, type ChoiceSubmission, type ChoicesDoc, type StoredChoiceCard,
 } from "../../shared/choices.ts";
 import {
@@ -2225,13 +2226,14 @@ export function createQaV3Handlers(options: QaV3Options) {
     choicesDoc: ChoicesDoc | null,
     cursor: number | undefined,
     at: number,
+    supersededIds: ReadonlySet<string> = new Set<string>(),
   ): { doc: QaDoc; changed: boolean; topicRevision: number; effects: QaOutboxTopicEffect[] } => {
     const normalized = normalizeForNow(stored, at);
     const work = normalized.doc;
     const submittedTopicIds = new Set<string>();
-    if (submittedIds.size > 0) {
+    if (submittedIds.size > 0 || supersededIds.size > 0) {
       for (const topic of Object.values(work.topics)) {
-        if (topic.awaiting && topic.awaiting.cardIds.some(id => submittedIds.has(id))) submittedTopicIds.add(topic.topicId);
+        if (topic.awaiting && topic.awaiting.cardIds.some(id => submittedIds.has(id) || supersededIds.has(id))) submittedTopicIds.add(topic.topicId);
       }
     }
     const topics: Record<string, QaTopic> = { ...work.topics };
@@ -2245,11 +2247,13 @@ export function createQaV3Handlers(options: QaV3Options) {
       const previousSettledAt = original.settledAt;
       const previousAwaitingCardIds = [...(original.awaiting?.cardIds ?? [])];
       let submittedHere: string[] = [];
+      let supersededHere: string[] = [];
       let appliedWatermark = previousWatermark;
       let topicChanged = false;
       if (submittedTopicIds.has(topicId)) {
         submittedHere = (original.awaiting?.cardIds ?? []).filter(id => submittedIds.has(id));
-        const remaining = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id)).filter(id => {
+        supersededHere = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id) && supersededIds.has(id));
+        const remaining = (original.awaiting?.cardIds ?? []).filter(id => !submittedIds.has(id) && !supersededIds.has(id)).filter(id => {
           const card = choicesDoc?.cards[id];
           if (!card) return false;
           const state = deriveChoiceCardView(card, at, choicesDoc?.archivedAt !== null).state;
@@ -2287,7 +2291,9 @@ export function createQaV3Handlers(options: QaV3Options) {
         maxUpdated = Math.max(maxUpdated, topic.updatedAt);
         effects.push({
           topicId, previousWatermark, appliedWatermark, previousUnreadAssistant, previousSettledAt,
-          previousAwaitingCardIds, submittedCardIds: submittedHere, turnCountAfter: topic.turnCount,
+          previousAwaitingCardIds, submittedCardIds: submittedHere,
+          ...(supersededHere.length > 0 ? { supersededCardIds: supersededHere } : {}),
+          turnCountAfter: topic.turnCount,
         });
       }
     }
@@ -2312,6 +2318,18 @@ export function createQaV3Handlers(options: QaV3Options) {
     assertQaDocSize(next);
     const validated = validateWorkingQaDoc(next);
     return { doc: validated, changed: true, topicRevision: Math.max(1, ...Object.values(validated.topics).map(t => t.revision)), effects };
+  };
+
+  /**
+   * v0.8.12 规则 A：未触碰卡片收口原因。仍绑定在 v3 主题 awaiting 的卡 → superseded（被本次追问取代）；
+   * 未被 v3 接管的旧版 legacy 卡 → answered_in_chat（与 follow_up/ChoiceService.resolve 旧口径一致）。
+   */
+  const supersedeReasonResolverForQa = (qa: QaDoc | null | undefined): ((cardId: string) => ChoiceResolveReason) => {
+    const bound = new Set<string>();
+    for (const topic of Object.values(qa?.topics ?? {})) {
+      for (const id of topic.awaiting?.cardIds ?? []) bound.add(id);
+    }
+    return (cardId: string) => (bound.has(cardId) ? "superseded" : "answered_in_chat");
   };
 
   /**
@@ -2352,6 +2370,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     cards: input.cards.map(card => ({ cardId: card.cardId, actionId: card.actionId, selectedIds: [...card.selectedIds], note: card.note ?? null })),
     text: input.text ?? null,
     consumeUnreadUpToSeq: input.consumeUnreadUpToSeq ?? null,
+    supersedeCardIds: input.supersedeCardIds ?? null,
     // R185: two different image sets (or image vs no-image) are different payloads, never merged as one click.
     imagesDigest: input.images && input.images.length > 0
       ? sha256Hex(JSON.stringify(input.images.map(image => ({ mimeType: image.mimeType, data: image.data }))))
@@ -2370,6 +2389,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       createdAt: number;
       submittedAt: number;
       cardIds: string[];
+      supersededCardIds?: string[];
       consumeUnreadUpToSeq?: number;
       previousReadUpToSeq?: number;
       appliedReadUpToSeq?: number;
@@ -2403,6 +2423,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       jobId: `qj-${seq}`, order: seq, kind: draft.kind, messageId: draft.messageId,
       queuedPayloadText: draft.queuedPayloadText, createdAt: draft.createdAt, submittedAt: draft.submittedAt,
       status: "queued", attempts: 0, cardIds: [...draft.cardIds],
+      ...(draft.supersededCardIds !== undefined && draft.supersededCardIds.length > 0 ? { supersededCardIds: [...draft.supersededCardIds] } : {}),
       ...(draft.consumeUnreadUpToSeq !== undefined ? { consumeUnreadUpToSeq: draft.consumeUnreadUpToSeq } : {}),
       ...(draft.previousReadUpToSeq !== undefined ? { previousReadUpToSeq: draft.previousReadUpToSeq } : {}),
       ...(draft.appliedReadUpToSeq !== undefined ? { appliedReadUpToSeq: draft.appliedReadUpToSeq } : {}),
@@ -2414,6 +2435,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         ...effect,
         previousAwaitingCardIds: [...effect.previousAwaitingCardIds],
         submittedCardIds: [...effect.submittedCardIds],
+        ...(effect.supersededCardIds !== undefined ? { supersededCardIds: [...effect.supersededCardIds] } : {}),
       })),
     });
     const doc = qaOutboxDocSchema.parse({
@@ -2597,8 +2619,16 @@ export function createQaV3Handlers(options: QaV3Options) {
           cards[cardId] = { ...card, submission: { ...submission, delivery: "failed", sendFailed: true } };
           choicesChanged = true;
         }
+        // v0.8.12 规则 A：本任务受理时原子收口的未触碰卡片，在宿主终态失败时同步回翻为待确认（保留原选项/内容可重试）。
+        for (const cardId of current.supersededCardIds ?? []) {
+          const card = cards[cardId];
+          if (!card || card.submission) continue;
+          if (card.resolved === null || card.resolved === undefined) continue;
+          cards[cardId] = { ...card, resolved: null };
+          choicesChanged = true;
+        }
         if (choicesChanged) {
-          nextChoices = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt) });
+          nextChoices = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt + 1) });
           patch[CHOICES_METADATA_KEY] = nextChoices;
         }
       }
@@ -2616,7 +2646,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           let next: QaTopic = { ...original };
           let changed = false;
           const currentWatermark = original.consumedUpToRoundSeq ?? 0;
-          if (effect.submittedCardIds.length > 0) {
+          if (effect.submittedCardIds.length > 0 || (effect.supersededCardIds?.length ?? 0) > 0) {
             // Re-attach the failed cards together with any sibling still pending, preserving original order.
             const restored: string[] = [];
             let maxExpires = 0;
@@ -2746,32 +2776,48 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return;
       const at = now();
       let nextChoices: ChoicesDoc | null = docs.choices;
-      if (docs.choices && current.cardIds.length > 0) {
-        const cards = { ...docs.choices.cards };
+      if (docs.choices) {
         let choicesChanged = false;
-        for (const cardId of current.cardIds) {
-          const card = cards[cardId];
-          const submission = card?.submission;
-          // A different messageId means the user already edited/re-attempted; the old attempt must not overwrite it.
-          if (card && submission && submission.messageId !== current.messageId) return;
+        let baseDoc: ChoicesDoc = docs.choices;
+        if (current.cardIds.length > 0) {
+          const cards = { ...docs.choices.cards };
+          for (const cardId of current.cardIds) {
+            const card = cards[cardId];
+            const submission = card?.submission;
+            // A different messageId means the user already edited/re-attempted; the old attempt must not overwrite it.
+            if (card && submission && submission.messageId !== current.messageId) return;
+          }
+          for (const cardId of current.cardIds) {
+            const card = cards[cardId];
+            const submission = card?.submission;
+            if (!card || !submission || submission.messageId !== current.messageId) continue;
+            if (choiceDeliveryOf(submission) === "sent") continue;
+            cards[cardId] = { ...card, submission: { ...submission, delivery: "sent", sendFailed: false } };
+            choicesChanged = true;
+          }
+          if (choicesChanged) {
+            baseDoc = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt + 1) });
+          }
         }
-        for (const cardId of current.cardIds) {
-          const card = cards[cardId];
-          const submission = card?.submission;
-          if (!card || !submission || submission.messageId !== current.messageId) continue;
-          if (choiceDeliveryOf(submission) === "sent") continue;
-          cards[cardId] = { ...card, submission: { ...submission, delivery: "sent", sendFailed: false } };
-          choicesChanged = true;
+        // v0.8.12 规则 A：宿主迟到成功确认送达时，重新原子收口本任务曾因失败回翻的未触碰卡片。
+        if ((current.supersededCardIds?.length ?? 0) > 0) {
+          const resolved = resolveSupersededChoiceCards(baseDoc, current.supersededCardIds!, at, {
+            reasonForCardId: supersedeReasonResolverForQa(docs.qa),
+          });
+          if (resolved.changed) {
+            nextChoices = resolved.doc;
+            choicesChanged = false;
+          }
         }
         if (choicesChanged) {
-          nextChoices = choicesDocSchema.parse({ ...docs.choices, cards, updatedAt: Math.max(at, docs.choices.updatedAt) });
+          nextChoices = baseDoc;
         }
       }
       const patch: Record<string, unknown> = {};
       let reconciledQa: QaDoc = docs.qa;
       if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
       if (docs.qa && docs.qa.archivedAt === null) {
-        if (current.kind === "text" && current.topicEffects.every(effect => effect.submittedCardIds.length === 0)) {
+        if (current.kind === "text" && current.topicEffects.every(effect => effect.submittedCardIds.length === 0 && (effect.supersededCardIds?.length ?? 0) === 0)) {
           // R184 r2 M3 late-success guard: converge the task to sent, but never let its stale cursor consume a newer
           // assistant round or overwrite further legitimate watermark progress that terminal-failure rollback protected.
           // Re-apply only topics still at this task's admission turn baseline and not advanced beyond its applied watermark.
@@ -2834,6 +2880,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         } else {
           const applied = applyBatchQaState(
             docs.qa, new Set(current.cardIds), nextChoices, current.consumeUnreadUpToSeq, at,
+            new Set(current.supersededCardIds ?? []),
           );
           if (applied.changed) reconciledQa = applied.doc;
         }
@@ -2927,10 +2974,54 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (input.images && input.images.length > 0) return await imageCoordinator.submitBatchWithImages(agentId, input, input.images);
     const cursor = input.consumeUnreadUpToSeq;
     const inputText = typeof input.text === "string" && input.text.trim().length > 0 ? input.text : undefined;
-    const followTopicId = inputText !== undefined ? await resolveFocusFollowTopicId(agentId, input.cards.map(c => c.cardId), now()) : undefined;
+    const supersedeRequested = Array.from(new Set(input.supersedeCardIds ?? []));
+    const completionIds = [...input.cards.map(c => c.cardId), ...supersedeRequested];
+    const followTopicId = inputText !== undefined ? await resolveFocusFollowTopicId(agentId, completionIds, now()) : undefined;
     if (input.cards.length === 0) {
       // R184: pure Q&A reply / annotations use the exact same durable first-phase acceptance + background FIFO.
-      if (inputText === undefined) return { ok: false, code: "INVALID_INPUT", error: "批量提交至少需要一张已填卡片或非空补充正文" };
+      if (inputText === undefined) {
+        // v0.8.12：仅 supersedeCardIds（例如旧版 legacy 卡被单独提交、同屏未填 v3 卡随单收口）——无需宿主投递，仅原子收口。
+        if (supersedeRequested.length === 0) return { ok: false, code: "INVALID_INPUT", error: "批量提交至少需要一张已填卡片或非空补充正文" };
+        if (!paseoRef || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+        try {
+          const result = await tx.run(agentId, async t => {
+            const snap = await refreshAgent(agentId);
+            if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
+            const docs = readDocs(snap.metadata, agentId);
+            const stored = docs.qa;
+            if (!stored) throw new QaCodeError("NOT_FOUND", "问答事项不存在");
+            if (stored.archivedAt !== null) throw new QaCodeError("ARCHIVED", "会话问答已归档");
+            const at = now();
+            let nextChoices: ChoicesDoc | null = docs.choices;
+            let resolvedIds: string[] = [];
+            if (docs.choices) {
+              const resolved = resolveSupersededChoiceCards(docs.choices, supersedeRequested, at, {
+                reasonForCardId: supersedeReasonResolverForQa(stored),
+              });
+              if (resolved.changed) { nextChoices = resolved.doc; resolvedIds = resolved.resolvedIds; }
+            }
+            const applied = applyBatchQaState(stored, new Set<string>(), nextChoices, cursor, at, new Set(resolvedIds));
+            const nextDoc = applied.changed ? applied.doc : stored;
+            const patch = qaPersistencePatch(agentId, nextDoc, docs.outbox, docs.legacyOutboxKey);
+            if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
+            await t.write(patch);
+            return {
+              doc: nextDoc, changed: applied.changed || (nextChoices !== null && nextChoices !== docs.choices),
+              revision: applied.topicRevision, effective: effectiveReviewOfDoc(nextDoc, at),
+            };
+          });
+          if (result.changed && !disposed) scheduleExpiry(agentId, result.doc);
+          const nextTopicId = pickNextActionable(result.doc, now());
+          return {
+            ok: true, action: "submit_batch", delivery: "sent",
+            remainingActionable: result.effective.actionableCount, topicRevision: result.revision,
+            ...(nextTopicId !== null ? { nextTopicId } : {}),
+          };
+        } catch (error) {
+          if (error instanceof QaCodeError) return { ok: false, code: error.code, error: sanitizeText(error.message) };
+          return { ok: false, code: "INTERNAL", error: sanitizeText(error) };
+        }
+      }
       if (!paseoRef || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
       const baseMessageId = choiceBatchSubmitMessageId(agentId, [], inputText, followTopicId);
       const payloadHash = sha256Hex(inputText);
@@ -2998,11 +3089,20 @@ export function createQaV3Handlers(options: QaV3Options) {
           const wirePayloadHash = sha256Hex(queuedPayloadText);
           const at = now();
           const previousReadUpToSeq = qaReadUpToSeq(stored);
-          const applied = applyBatchQaState(stored, new Set<string>(), null, cursor, at);
+          let nextChoices: ChoicesDoc | null = docs.choices;
+          let resolvedSupersedeIds: string[] = [];
+          if (docs.choices && supersedeRequested.length > 0) {
+            const resolved = resolveSupersededChoiceCards(docs.choices, supersedeRequested, at, {
+              reasonForCardId: supersedeReasonResolverForQa(stored),
+            });
+            if (resolved.changed) { nextChoices = resolved.doc; resolvedSupersedeIds = resolved.resolvedIds; }
+          }
+          const applied = applyBatchQaState(stored, new Set<string>(), nextChoices, cursor, at, new Set(resolvedSupersedeIds));
           const nextDoc = applied.changed ? applied.doc : stored;
           const appended = appendOutboxJob(outbox, agentId, {
             kind: "text", messageId, queuedPayloadText, createdAt: at, submittedAt,
-            cardIds: [], ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
+            cardIds: [], ...(resolvedSupersedeIds.length > 0 ? { supersededCardIds: resolvedSupersedeIds } : {}),
+            ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
             previousReadUpToSeq, appliedReadUpToSeq: qaReadUpToSeq(applied.doc),
             ...(effectiveFollowTopicId !== undefined ? { followTopicId: effectiveFollowTopicId } : {}), payloadHash: wirePayloadHash, topicEffects: applied.effects,
             // M1: capture even when applied.effects is empty so queued/sent merges can detect later assistant progress.
@@ -3010,6 +3110,7 @@ export function createQaV3Handlers(options: QaV3Options) {
             ...(input.recovery !== undefined ? { recovery: input.recovery } : {}),
           });
           const patch = qaPersistencePatch(agentId, nextDoc, appended.doc, docs.legacyOutboxKey, qaOutboxAdmissionReserve(appended.doc));
+          if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
           await t.write(patch);
           return {
             kind: "new" as const, job: appended.job, doc: nextDoc,
@@ -3057,7 +3158,20 @@ export function createQaV3Handlers(options: QaV3Options) {
           if (!bound) throw new QaCodeError("NOT_FOUND", `待确认卡片 ${card.cardId} 不存在或不属于待处理事项`);
         }
         const previousReadUpToSeq = qaReadUpToSeq(qa);
-        const applied = applyBatchQaState(qa, new Set(recordedCards.map(card => card.cardId)), recordedDoc, cursor, at);
+        // v0.8.12 规则 A：同一 ChoicesDoc 写入内把未触碰/未填卡原子收口为终态（绝不伪造提交/选中项）。
+        let resolvedSupersedeIds: string[] = [];
+        if (supersedeRequested.length > 0) {
+          const resolved = resolveSupersededChoiceCards(recordedDoc, supersedeRequested, at, {
+            reasonForCardId: supersedeReasonResolverForQa(work),
+          });
+          if (resolved.changed) {
+            resolvedSupersedeIds = resolved.resolvedIds;
+            Object.assign(recordedDoc, { cards: resolved.doc.cards, updatedAt: resolved.doc.updatedAt });
+          }
+        }
+        const applied = applyBatchQaState(
+          qa, new Set(recordedCards.map(card => card.cardId)), recordedDoc, cursor, at, new Set(resolvedSupersedeIds),
+        );
         const payloadText = submissions[0]?.queuedPayloadText;
         const messageId = submissions[0]?.messageId;
         if (!payloadText || !messageId || submissions.some(submission => submission.messageId !== messageId || !submission.queuedPayloadText)) {
@@ -3074,6 +3188,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           kind: "cards", messageId, queuedPayloadText: payloadText,
           createdAt: at, submittedAt: submissions[0]!.submittedAt,
           cardIds: recordedCards.map(card => card.cardId),
+          ...(resolvedSupersedeIds.length > 0 ? { supersededCardIds: resolvedSupersedeIds } : {}),
           ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
           previousReadUpToSeq, appliedReadUpToSeq: qaReadUpToSeq(applied.doc),
           ...(followTopicId !== undefined ? { followTopicId } : {}),

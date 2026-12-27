@@ -21,6 +21,11 @@ export const QA_KEYBOARD_ADJUST_RESIZE_TOLERANCE_PX = 48;
 export const QA_KEYBOARD_ADJUST_RESIZE_RATIO = 0.75;
 /** R192 必修 2：iOS 全面屏底部安全区合理上限（典型 20~34px），用于从实测容器底边距辨别安全区而不误伤非全屏弹窗。 */
 export const QA_IOS_SAFE_AREA_BOTTOM_MAX_PX = 64;
+/**
+ * v0.8.12：当 Dimensions.get("screen") / 坐标系屏幕高度不可用（<=0/非有限）时，真实有限正数键盘高度（常见 216~380px，
+ * 含候选栏/外接键盘可更高）仍必须生效，只用该保守安全上限封顶，绝不再归零。
+ */
+export const QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX = 1200;
 export type QaKeyboardSource = "none" | "native" | "visualViewport";
 
 export interface QaIosSafeAreaBottomInput {
@@ -103,6 +108,11 @@ export interface QaNativeKeyboardInput {
   containerHeight?: number;
   baselineHeight?: number | null;
   safeAreaBottom?: number;
+  /**
+   * v0.8.12：iOS 上容器底边经 measureInWindow 实测仍被键盘覆盖时，容器高度的表观收缩只是自身 padding 引起的
+   * onLayout 回读，不得当作系统 adjustResize/KeyboardAvoiding 已完成收缩而把 paddingBottom 清 0。
+   */
+  ignoreContainerShrink?: boolean;
 }
 
 export interface QaKeyboardInsetInput {
@@ -115,6 +125,7 @@ export interface QaKeyboardInsetInput {
   viewportHeight?: number | null;
   viewportOffsetTop?: number;
   viewportPresent?: boolean;
+  ignoreContainerShrink?: boolean;
 }
 
 export interface QaWebViewportMetrics {
@@ -147,16 +158,19 @@ export function normalizeKeyboardHeight(value: unknown): number {
 }
 
 /**
- * r3 F-242-R2-02: the single authoritative native height bound. Every native return path,
+ * r3 F-242-R2-02 + v0.8.12: the single authoritative native height bound. Every native return path,
  * including malformed-frame previousHeight fallback and height-only frames, must pass through here.
- * Finite positive screenHeight gives [0, screenHeight]; non-finite/zero/negative screenHeight has
- * upper bound 0. All outputs are finite and never exceed the screen.
+ *  - finite positive screenHeight: [0, screenHeight]（保持原有旋转/横竖屏封顶）；
+ *  - screenHeight 不可用（0/负数/非有限/缺失）：绝不把有限正数键盘高度归零，改用
+ *    QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX（1200）作为安全上限；零/负数/非有限 height 仍归一为 0。
+ * 所有输出均为有限值。
  */
 export function clampKeyboardHeightToScreen(height: unknown, screenHeight: unknown): number {
-  const upper = typeof screenHeight === "number" && Number.isFinite(screenHeight) ? Math.max(0, screenHeight) : 0;
-  if (upper <= 0) return 0;
   const normalized = normalizeKeyboardHeight(height);
   if (normalized <= 0) return 0;
+  const upper = typeof screenHeight === "number" && Number.isFinite(screenHeight) && screenHeight > 0
+    ? screenHeight
+    : QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX;
   return roundPx(Math.min(normalized, upper));
 }
 
@@ -353,7 +367,9 @@ export function resolveNativeKeyboardInset(input: QaNativeKeyboardInput): QaKeyb
   const effective = roundPx(Math.max(0, raw - safeAreaBottom));
   const baseline = typeof input.baselineHeight === "number" && Number.isFinite(input.baselineHeight) && input.baselineHeight > 0 ? input.baselineHeight : 0;
   const container = typeof input.containerHeight === "number" && Number.isFinite(input.containerHeight) && input.containerHeight > 0 ? input.containerHeight : 0;
-  const shrunk = baseline > 0 && container > 0 ? Math.max(0, baseline - container) : 0;
+  const shrunk = input.ignoreContainerShrink === true
+    ? 0
+    : (baseline > 0 && container > 0 ? Math.max(0, baseline - container) : 0);
   const residual = roundPx(Math.max(0, effective - shrunk));
   const systemResized = shrunk > 0 && (
     (shrunk >= raw * 0.5 && Math.abs(shrunk - raw) <= QA_KEYBOARD_ADJUST_RESIZE_TOLERANCE_PX)
@@ -374,6 +390,7 @@ export function resolveKeyboardInset(input: QaKeyboardInsetInput = {}): QaKeyboa
       containerHeight: input.containerHeight ?? 0,
       baselineHeight: input.baselineHeight ?? null,
       safeAreaBottom: input.safeAreaBottom ?? 0,
+      ...(input.ignoreContainerShrink === true ? { ignoreContainerShrink: true } : {}),
     });
   }
   const viewportAvailable = input.viewportPresent === true && typeof input.viewportHeight === "number" && Number.isFinite(input.viewportHeight);

@@ -2776,7 +2776,7 @@
   - `tests/qa/r169-r170-qa-focus-annotations.test.ts` :: `R169 keyboard geometry: screen-height minus endCoordinates.screenY yields covered height even when height field is absent`
   - `tests/qa/r169-r170-qa-focus-annotations.test.ts` :: `R169 visualViewport: innerHeight versus visualViewport height/offsetTop stays the authoritative web source`
   - `tests/qa/r163-qa-focus-keyboard.test.ts` :: `R163/R169 平台分发与原生事件契约: iOS/Android 均订阅 show/change-frame/hide 的 will+did 六事件；高度与 screenY 提取容错；隐藏立即归零`
-  - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内无独立提交/暂不处理；未填卡时文字仅走 submit_batch(text) 且卡草稿/pending 完整保留，填选后随即随唯一发送提交`
+  - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填未触碰卡时发文字仅送达文字并原子 supersede 未触碰卡 → 立刻回主；重新进入触碰卡片后仍随唯一发送正常提交`
   - `tests/ui-structure/r163-qa-keyboard-inset.structure.test.tsx` :: `R163/R169 hook iOS: 监听全部 show/change-frame/hide will+did 六事件；无收缩 overlay 补键盘高，原生收缩后不重复叠加，隐藏归零并释放订阅`
   - `tests/ui-structure/r163-qa-keyboard-inset.structure.test.tsx` :: `R163/R169 hook Android: 同样监听全部六个 show/change-frame/hide 事件；adjustResize 已收缩不重复顶起，DidHide 立即归零并移除订阅`
   - `tests/r174-r3-audit-browser.mjs` :: `#1 Lightbox`
@@ -2825,7 +2825,7 @@
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R170-r2 SWV085-R170-01 remove 分支：在途编辑同 ID 又新增另一条草稿时，新修订与新增草稿均保留，仅精确清理未变化的已发快照`
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R170-r2 SWV085-R170-02 活跃 QA 下主入口(owner=undefined)调用 openEditor：由当前活跃宿主渲染唯一 1 份 Modal，不再互相压制为 0`
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R170-r2 SWV085-R170-02 预打开主入口草稿后再挂载 QA：全程唯一 1 份 Modal；卸载 QA 无缝切回默认宿主且主入口草稿仍可见`
-  - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内无独立提交/暂不处理；未填卡时文字仅走 submit_batch(text) 且卡草稿/pending 完整保留，填选后随即随唯一发送提交`
+  - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填未触碰卡时发文字仅送达文字并原子 supersede 未触碰卡 → 立刻回主；重新进入触碰卡片后仍随唯一发送正常提交`
   - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
 
 ### REQ-78：R169 + R170 r3 跨机独立终审（`733d8ee9`）两项真实阻断 + 三项建议 + 两项数值边界一轮根治——批注发送后逐条服务端条件移除杜绝 TOCTOU、原生键盘所有返回路径统一屏幕钳制与防溢出、Web 非有限 offsetTop 整帧 fail-closed、缺失话题不抢占宿主、保卡追问同步回执 revision（派单 242-SW-v085-r3，隔离仓 `artifacts/work-242-sw-v085/repo`，在 r2 `a2ff43ee9e3952c6131ee65d5db6f4d94d8b5645` 之上追加单笔普通提交，版本保持 `0.8.4`）
@@ -2841,7 +2841,7 @@
   5. **严格先红后绿与七项门禁**：在未改生产 `a2ff43ee` 上实际落盘 `logs/r3/red-node-r3-keyboard.log`（新增键盘 3 条 **3 failed / 0 passed**：500@390 畸形回退越界、normalize(1e306)=Infinity、readWebViewport NaN offsetTop 未整帧归零）；`logs/r3/red-structure-r3-cleanup.log`（真实 HostSession C/D/E/S-02 **4 failed / 0 passed**，四条均 `expected [] to deeply equal [ObjectContaining…]`，实证 r2 scope clear 把服务端 r2/并发新增全部抹成空）；`logs/r3/red-structure-r3-s01-s03.log`（既有 QA 结构 7 条中 **2 failed / 5 passed**：R169 pending `expected 3 to be 4` 复现 S-03 旧 revision；S-01 `expected 'qa-focus' to be 'default'` 复现缺失话题抢占宿主）。实现后定向：r3 键盘 Node 3/3、真实 HostSession 清理 4/4、两 QA 结构文件合计 11/11（R2 原文件 7/7、r3 真实清理文件 4/4），完整纯 Node 2162/2162。末次改动后官方调度器 `--label sw-v085-r3 --max-wait 600` 七项门禁全部 PASS，最终计数/截图/提交 SHA 见仓外 `artifacts/work-242-sw-v085/report-242-SW-v085-r3.md`。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/qa/r169-r170-r3-keyboard.test.ts` :: `R3 原生畸形/回退帧统一经 clampKeyboardHeightToScreen：500@390→390、5000@844→844、screenHeight 0/负/非有限→0`
+  - `tests/qa/r169-r170-r3-keyboard.test.ts` :: `R3 + v0.8.12 原生畸形/回退帧统一经 clampKeyboardHeightToScreen：500@390→390、5000@844→844；screenHeight 0/负/非有限时真实正高度改用安全上限 1200 绝不归零`
   - `tests/qa/r169-r170-r3-keyboard.test.ts` :: `R3 W-01 极大有限值防溢出：normalizeKeyboardHeight / resolveNativeKeyboardInset 永不为 Infinity/NaN`
   - `tests/qa/r169-r170-r3-keyboard.test.ts` :: `R3 W-02 Web 非有限 offsetTop 整帧 fail-closed 归零：readWebViewport present=false、resolve 返回零遮挡，有限负值仍按 r2 钳制`
   - `tests/ui-structure/r169-r170-r3-cleanup.structure.test.tsx` :: `R3-C F-242-R2-01 同 HostSession 在途编辑延迟返回：QA 本地仍旧 r1，发送成功清理不得 clear 服务端 r2，新修订保留`
@@ -2849,7 +2849,7 @@
   - `tests/ui-structure/r169-r170-r3-cleanup.structure.test.tsx` :: `R3-E F-242-R2-01 另一窗口并发编辑同 ID 至 r2 未推到 QA：旧 r1 条件移除被拒跳过，服务端 r2 完好`
   - `tests/ui-structure/r169-r170-r3-cleanup.structure.test.tsx` :: `R3-S-02 逐条容错：发送 A/B/C 其中 B 被并发修订为 r2，A/C 仍被条件移除、B 保留，单条 stale 不中断清理也不阻断发送成功收尾`
   - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169-r3 S-01：话题不存在 early return 时不抢占 EditorModal 宿主，底层主入口预打开仍恰 1 份 Modal`
-  - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 pending topic: 底栏常驻追问输入+唯一发送；卡内无独立提交/暂不处理；未填卡时文字仅走 submit_batch(text) 且卡草稿/pending 完整保留，填选后随即随唯一发送提交`
+  - `tests/ui-structure/r169-r170-qa-focus.structure.test.tsx` :: `R169/R174-r2 + v0.8.12 规则 A pending topic: 底栏唯一发送；未填未触碰卡时发文字仅送达文字并原子 supersede 未触碰卡 → 立刻回主；重新进入触碰卡片后仍随唯一发送正常提交`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `B回2 v3+legacy 混合真实 Edge`
 
@@ -2906,11 +2906,11 @@
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C5 后台投递确定性失败原子回翻 send_failed`
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C6 纯文字+批注 submit_batch（cards=0）只发一条原文并仅推进纯问答未读游标；游标越过未提交待确认卡绝不清理 pending`
   - `tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx` :: `R174-r2 A/B 打开快照只渲染未完成流：已完成旧历史不渲染、无分割线、无独立提交/暂不处理；单选可取消，次动作仅切换本地草稿不发 RPC`
-  - `tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx` :: `R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 submit_batch，逐条 CAS 清理批注、清空底栏与已提交草稿、未填卡续留，已提交/已读原位保留不回顶`
+  - `tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx` :: `R174-r2 B/C/D + v0.8.12 规则 A：多卡+批注+底栏文字一次 submit_batch，逐条 CAS 清理批注、清空底栏与草稿；未触碰未填卡随单原子收口 superseded，确认受理后立刻回主、胶囊归零`
   - `tests/ui-structure/r174-r2-unified-draft-focus.structure.test.tsx` :: `R174-r2 A/D 显式按钮消费：仅滑动/返回绝不自动 mark_read；点底栏 ✓已读 才推进游标并原位显示已读，退出重进空态「暂无未处理问答」`
   - `tests/ui-structure/r145-qa-v3.structure.test.tsx` :: `R145/R174-r2 专注页待选: 卡片自然衔接原文下且透明无外层卡片；卡内无独立提交/暂不处理，默认勾选计入已填，唯一底栏发送走 submit_batch；次动作/占位只作本地草稿`
   - `tests/ui-structure/r169-r170-r3-cleanup.structure.test.tsx` :: `R3-S-02 逐条容错：发送 A/B/C 其中 B 被并发修订为 r2，A/C 仍被条件移除、B 保留，单条 stale 不中断清理也不阻断发送成功收尾`
-  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 entry snapshot + explicit-only consumption + single-send merged batch + CAS drafts + strict in-place scroll retention + reopen hides completed`
+  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 + v0.8.12 规则 A: single merged batch carries touched cards + text + pure cursor, untouched c-3 atomically superseded (no fake choice), auto-returns to main, pill zero, reopen empty`
 - 说明：开发期版本保持 `0.8.5`；受保护 `package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/`shared/private-text-redaction.ts`/脱敏向量相对 `902d630c` 零 diff；红基线、最终门禁计数、提交 SHA 见仓外 `artifacts/work-242-sw-v086-r2/report-242-SW-v086-r2.md`。
 
 ### REQ-81：R174 r3 跨机终审 12 项一轮根治——服务端 `submit_batch` 全载荷幂等/失败编辑/迟到成功/落盘恢复/并发单飞 + 未读 TCP 连续前缀与逐条位单一真相 + 专注页追问自动入栏 + v3/legacy 混合流 + 真实 Edge 灯箱背景关闭/备注真实 DOM 撑高/浮层定位条零位移 + `verify:ui` 真门禁（隔离仓 `artifacts/work-242-sw-v086-r2/repo`，在 `8b32fb982c295599314691b083b2bd30e3f583fb` 之上追加单笔普通提交，版本保持 `0.8.5`）
@@ -2949,7 +2949,7 @@
   - `tests/r174-r3-audit-browser.mjs` :: `#3 R184 提交最后一张卡`
   - `tests/r174-r3-audit-browser.mjs` :: `B9 幽灵未读真实 Edge`
   - `tests/r174-r3-audit-browser.mjs` :: `B回2 v3+legacy 混合真实 Edge`
-  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 entry snapshot + explicit-only consumption + single-send merged batch + CAS drafts + strict in-place scroll retention + reopen hides completed`
+  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 + v0.8.12 规则 A: single merged batch carries touched cards + text + pure cursor, untouched c-3 atomically superseded (no fake choice), auto-returns to main, pill zero, reopen empty`
   - `tests/r174-curated-qa-browser.mjs` :: `R174 one-step pill → focus directly; no popup/processed list; unified unfinished stream + pending locator + bounded bottom composer + Esc return`
 - 说明：红基线日志 `logs/r3-red-node-audit.log`（0 pass/9 fail）、`logs/r3-red-ui-audit.log`（0/2）、`logs/r3-red-browser-audit.log`（0/10）；实现后 Node 9/9、UI 2/2、Edge 10/10。完整门禁计数、受保护文件核对、提交清单与日志索引见仓外 `artifacts/work-242-sw-v086-r2/report-242-SW-v086-r3.md`。
 
@@ -3009,7 +3009,7 @@
   - `tests/qa/r184-round-cursor-async-queue.test.ts` :: `R184-m 宿主回执 pending→outcome_unknown`
   - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 a·同话题续轮二次打开仅见边界之后的新轮次、旧轮次彻底消失`
   - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 b·慢 sendPrompt 3000ms：全部答完点击发送秒级自动回主聊天且胶囊立刻隐藏`
-  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 c·慢 sendPrompt 部分提交：留在原位、同 ScrollView 不回顶、未答卡与胶囊保留，后台静默 sent`
+  - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 c + v0.8.12 规则 A·慢 sendPrompt：已填默认卡确认提交，未填未触碰 c-2/c-3 同事务原子 superseded（零伪造），受理即秒级回主、胶囊归零，后台静默 sent`
   - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 d·后台确定性拒绝：自动回主后胶囊重亮`
   - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 e·纯文字后台失败：胶囊重亮`
   - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 f·多任务隔离：失败任务之后另有独立已送达任务`
@@ -3033,7 +3033,7 @@
   - `tests/qa/r174-r2-submit-batch.test.ts` :: `R174-r2 C2 多卡+批注+底栏文字`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 B9 逐条已读 TCP 累积 ACK`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 B9b submit_batch 提交较后卡片/游标越过`
-  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 entry snapshot + explicit-only consumption`
+  - `tests/r174-r2-focus-retention-browser.mjs` :: `r174-r2 + v0.8.12 规则 A`
   - `tests/r174-curated-qa-browser.mjs` :: `R174 one-step pill → focus directly`
   - `tests/qa/r174-r3-audit-regressions.test.ts` :: `R174-r3 A6 后台投递超时后迟到成功`
   - `tests/qa/r174-r4-boundary-regressions.test.ts` :: `R174-r4 #1 旧超时迟到成功绝不覆写新编辑 attempt：旧任务失败回翻后新编辑排队，旧迟到收敛严格 no-op`
@@ -3314,10 +3314,10 @@
   - `tests/qa/r185-qa-image-attach.test.ts` :: `R185 纯逻辑：总量上限收紧为 12 MiB，按序列化 JSON 字节累加，避免手机中继超时或爆内存`
   - `tests/qa/r185-qa-image-attach.test.ts` :: `R185 纯逻辑：toHostImages 只产出宿主 images 的 data/mimeType，不含文件名/ID/元数据，且每次为新数组`
   - `tests/qa/r185-qa-image-attach.test.ts` :: `R185 帧协议：校验版本/来源 token/字段白名单/结构/类型/纯 base64/整条消息 <= 2.5 MiB`
-  - `tests/qa/r185-qa-image-attach.test.ts` :: `R185 手机帧 HTML：label + input[type=file][multiple]，34px 图标 / 44px 热区，主题色注入且脚本可编译`
+  - `tests/qa/r185-qa-image-attach.test.ts` :: `R185 + v0.8.12 手机帧 HTML：label + input[type=file][multiple]，24px 细线图标 / 40px 热区（surface0 底非 accent），主题色注入且脚本可编译`
   - `tests/ui-structure/r185-qa-image-attach.structure.test.tsx` :: `公开接口只导出 useQaImages / QaImageBar / toHostImages`
   - `tests/ui-structure/r185-qa-image-attach.structure.test.tsx` :: `缩略图条单行横向 ScrollView、可移除、无障碍标签、仅用宿主主题令牌`
-  - `tests/ui-structure/r185-qa-image-attach.structure.test.tsx` :: `手机端：非 web 平台不渲染桌面按钮，改渲染 44px HtmlFrame 选择器并消费回传消息`
+  - `tests/ui-structure/r185-qa-image-attach.structure.test.tsx` :: `手机端：非 web 平台不渲染桌面按钮，改渲染 40px HtmlFrame 选择器（surface0 底 + foregroundMuted 细线图标）并消费回传消息`
   - `tests/r185-qa-image-attach-browser.mjs` :: `选图（真实文件选择器）→ 缩略图 + 宿主 images 载荷`
   - `tests/r185-qa-image-attach-browser.mjs` :: `纯文字粘贴不拦截（defaultPrevented=false，不产生图片/提示）`
   - `tests/r185-qa-image-attach-browser.mjs` :: `Ctrl+V 图片粘贴 → 接管事件并新增缩略图`
@@ -3326,9 +3326,9 @@
   - `tests/r185-qa-image-attach-browser.mjs` :: `逐张移除（真实点击移除按钮）→ 条目/缩略图/无障碍标签同步`
   - `tests/r185-qa-image-attach-browser.mjs` :: `损坏图片（损坏 PNG）→ 简短中文提示，已有图片保留`
   - `tests/r185-qa-image-attach-browser.mjs` :: `超限（33 MiB 原始文件 > 2.5 MiB base64 JSON 预算）→ 简短中文提示，已有图片保留`
-  - `tests/r185-qa-image-attach-browser.mjs` :: `手机原生分支只渲染 HtmlFrame（无桌面按钮），34x34 图标在 44x44 label/input 热区内`
+  - `tests/r185-qa-image-attach-browser.mjs` :: `手机原生分支只渲染 HtmlFrame（无桌面按钮），v0.8.12 为 24x24 浅灰细线图标在 40x40 label/input 热区内（surface0 底非 accent 黑块）`
   - `tests/r185-qa-image-attach-browser.mjs` :: `帧内真实执行 canvas 限边压缩并逐张回传（大照片 + PNG + WebP）`
-  - `tests/r185-qa-image-attach-browser.mjs` :: `取消选择 → 帧内 cancel 事件回传 → info 中文提示`
+  - `tests/r185-qa-image-attach-browser.mjs` :: `取消选择 → 帧内 cancel 事件回传 → 静默无「已取消选择图片」提示、已有图片与先前真实错误提示保持原样`
   - `tests/r185-qa-image-attach-browser.mjs` :: `来源/结构/大小校验：错误 token 忽略、非本帧来源忽略、畸形结构中文报错且不入库`
   - `tests/qa/r185-qa-images-wiring.test.ts` :: `R185-W1 submit_batch images 契约严格校验：白名单 MIME、纯规范 base64、≤10 张、单张 2.5 MiB、总量 12 MiB、无额外字段`
   - `tests/qa/r185-qa-images-wiring.test.ts` :: `R185-W2 纯发图无文字：宿主收到非空默认文本 + 真实 images 纯 base64，确认后消费轮次且公开契约/元数据零泄漏`
@@ -3392,10 +3392,10 @@
   2. **seq56（新回合实时复位未读）**：`optimisticRead` 记录权威 `confirmedRevision`/`turnCount`/`lastAssistantTurnId` 水位；页面未关时同话题收到新助手回合（revision/turn 增加且 `unreadAssistant=true`）立即复位为未读、✓已读按钮重新可点，无需退出重开。
   3. **seq57 + F-03（客户端单调快照 + 区分在途与权威终态 + 服务端权威去重）**：客户端复用 `docRevision` 只进不退保护与分层锁——仅将真正不可逆的权威终态（`resolved!=null`、`delivery==="sent"`、过期/归档）锁入 `terminalCards`，而 `pending`/`queued` 在途态只防退回裸 `awaiting`、必须允许后续权威 `sent`/`failed` 覆盖（绝不吞掉真实失败回翻、支持同屏重试）；服务端 `reserveImageSubmission` 与 `ChoiceService.submitBatch` 先按最新落盘状态核验 `sent`/`queued`/`resolved`/`expired` 并与 R185 幂等账本统一，保证重复提交零宿主发送、零悬空 pending 账本。
   4. **seq70（禁用无障碍原因与高度稳定）**：默认多选/单选取消到 0 项时，底栏「发送」按钮输出 `accessibilityHint` / `aria-description`（如「请至少勾选一项后再提交」/「请选择一个选项后再提交」），卡片状态槽位 `qa-focus-card-status-slot-*` 固定占位，真实 Edge 下勾选与取消之间卡片高度差 ≤1px 不跳动。
-  5. **「✓ 已读」清零自动回主（真机追加根治）**：`markVisibleRead` 与 `sendBatch` 共用 `shouldAutoLeaveAfterQaAction` 统一清零判定——所有待标已读目标（含 v3 未读项与 legacy 未读回答）均成功消费、无失败、本页剩余待确认卡为 0、无剩余未读项且无未发草稿时，在 `finally` 立即调用 `leave()` 关闭专注页并返回主聊天；页面仍有未处理待确认卡或标已读失败时留在原位不退出，且同时存在纯未读问答与待确认卡时底栏展示「✓ 已读」按钮供用户先消费纯未读。
-  6. **F-02（只发底栏追问/批注/图片绝不带走未触碰默认勾选卡）**：`draft-store.ts` 记录显式 `touched` 标记，用户未碰卡片只在底栏输入追问文字/批注/图片点发送时 `cards:[]`，卡片保持 `awaiting`；用户点过/改过卡片后再发照常携带；底栏无任何追问文字/批注/图片时点发送保留一键确认默认卡。
+  5. **「✓ 已读」清零自动回主（真机追加根治；v0.8.12 口径更新见 REQ-93）**：`markVisibleRead` 与 `sendBatch` 共用 `shouldAutoLeaveAfterQaAction` 统一清零判定——所有待标已读目标（含 v3 未读项与 legacy 未读回答）均成功消费、无失败、本页剩余待确认卡为 0、无剩余未读项且无未发草稿时，在 `finally` 立即调用 `leave()` 关闭专注页并返回主聊天；页面仍有未处理待确认卡或标已读失败时留在原位不退出。~~且同时存在纯未读问答与待确认卡时底栏展示「✓ 已读」按钮供用户先消费纯未读~~（**v0.8.12 已被 REQ-93 替代：有待处理卡片时一律隐藏「✓ 已读」，发送时由规则 A 一并清零**）。
+  6. **F-02（旧口径：只发底栏追问/批注/图片绝不带走未触碰默认勾选卡——留卡 awaiting 的口径已于 v0.8.12 被 REQ-93 规则 A 替代）**：`draft-store.ts` 记录显式 `touched` 标记，用户未碰卡片只在底栏输入追问文字/批注/图片点发送时 `cards:[]`，~~卡片保持 `awaiting`~~（**v0.8.12 变更：绝不留卡导致不回主/胶囊不消失；改为服务端同一 `submit_batch` 原子事务收口为 `superseded`/legacy `answered_in_chat`，绝不伪造 `selectedIds` 或选择块，见 REQ-93**）；用户点过/改过卡片后再发照常携带；底栏无任何追问文字/批注/图片时点发送保留一键确认默认卡。
   7. **seq48/50 拍板结论（S-04）与 B 类补测/文档清理**：2026-12-27 用户拍板 R195 seq48/50 **选项 A 保持现状**——遵守 `REQ-57` 标已读即移除、`REQ-69` 无记录胶囊自动消失，回看/追问走主聊天记录，不新增恢复「已处理（最近 10 条）」的入口或验收；补齐 seq8/35/46/71/105 回归测试并清理 `REQ-67` 失真绑定与 `REQ-40/61/62` 退役旧反向描述。
-  8. **终审 r2 统一状态机重构与 r3 精修收口（F-REV-R191-R2-01/02/03、S-REV-R191-R2-01/02/03、F-REV-R191-R3-01~04、S-REV-R191-R3-01/02、I-8 活性看门狗与缺口 2）**：拆分独立模块 `server/qa/pending-submission-fsm.ts`（8 态 × 11 服务端事件零空格纯状态机）、`server/qa/image-submission-coordinator.ts`（彻底删除 `cardImageInflight`，以 `ChoiceService` 底层 `attempt` 真实 settle 为唯一在途真相，且暴露 `getBatchTransportStartedAt` 与纯图对称、pending `submit_same` 严禁覆写账本 `updatedAt`；含 5 分钟 `T_max` 看门狗活性与孤儿迟到成功 `I-3 > I-2` 诚实落 `sent` + `lateSettledAfterAbandon` 可见提示；`ChoiceService.submitBatch` 即时清除 `state.hooks.images` 防挂死孤儿常驻内存；持久化 `consumeUnreadUpToSeq` 供冷重启对账同步消费纯问答未读；重发载荷一律来自客户端请求体并按持久化 `contentHash` 校验，冷重启丢图后 UI 仅提供「查询状态 / 放弃待确认」）与 `client/qa/qa-submission-cleanup.ts`（`sendBatch`、`reconcilePendingImage("check")` 与元数据订阅迟到 `sent` 监听三路径共享唯一送达 CAS 清理函数，一次清净图片、批注快照、正文、卡片草稿与乐观态）；客户端收到 `SEND_UNKNOWN` 时绝不把未落盘新 ID 写入 `activeImageSubmissionRef`（保留旧账本 ID 供「查询状态 / 放弃待确认」解锁），并通过 `metadata` 订阅实时感知迟到 `failed(host_rejected)` 解锁改选方案与迟到 `sent` 自动清理；前端 `qa-focus-guards.ts` 保留 `delivery:"pending"` 卡在 `topic.awaiting`（空态仍渲染恢复栏且 pending 期间隐藏「✓ 已读」），增 `highestChoicesUpdatedAt` 与单卡 `(messageId, deliveryRank, updatedAt)` 单调秩守卫（同 revision 且未前进时挡住乱序旧帧，帧版本或 `updatedAt` 严格前进时放行同 `messageId` 原样一键重试 `failed → queued/pending`）；`ChoiceCardSurface` 新增 `willSubmitWithComposer` 精准区分「将一并发送」与「仅发追问，暂不提交此卡」（底栏为空保持原「将一并发送」不变）。独立参考状态机 12,000 随机事件序列 + 2,000 前端乱序帧序列（含同 `messageId` 原样重试）+ 200 条直接驱动真实 `createImageSubmissionCoordinator` + 虚拟时钟随机序列 0 不一致。
+  8. **终审 r2 统一状态机重构与 r3 精修收口（F-REV-R191-R2-01/02/03、S-REV-R191-R2-01/02/03、F-REV-R191-R3-01~04、S-REV-R191-R3-01/02、I-8 活性看门狗与缺口 2）**：拆分独立模块 `server/qa/pending-submission-fsm.ts`（8 态 × 11 服务端事件零空格纯状态机）、`server/qa/image-submission-coordinator.ts`（彻底删除 `cardImageInflight`，以 `ChoiceService` 底层 `attempt` 真实 settle 为唯一在途真相，且暴露 `getBatchTransportStartedAt` 与纯图对称、pending `submit_same` 严禁覆写账本 `updatedAt`；含 5 分钟 `T_max` 看门狗活性与孤儿迟到成功 `I-3 > I-2` 诚实落 `sent` + `lateSettledAfterAbandon` 可见提示；`ChoiceService.submitBatch` 即时清除 `state.hooks.images` 防挂死孤儿常驻内存；持久化 `consumeUnreadUpToSeq` 供冷重启对账同步消费纯问答未读；重发载荷一律来自客户端请求体并按持久化 `contentHash` 校验，冷重启丢图后 UI 仅提供「查询状态 / 放弃待确认」）与 `client/qa/qa-submission-cleanup.ts`（`sendBatch`、`reconcilePendingImage("check")` 与元数据订阅迟到 `sent` 监听三路径共享唯一送达 CAS 清理函数，一次清净图片、批注快照、正文、卡片草稿与乐观态）；客户端收到 `SEND_UNKNOWN` 时绝不把未落盘新 ID 写入 `activeImageSubmissionRef`（保留旧账本 ID 供「查询状态 / 放弃待确认」解锁），并通过 `metadata` 订阅实时感知迟到 `failed(host_rejected)` 解锁改选方案与迟到 `sent` 自动清理；前端 `qa-focus-guards.ts` 保留 `delivery:"pending"` 卡在 `topic.awaiting`（空态仍渲染恢复栏且 pending 期间隐藏「✓ 已读」），增 `highestChoicesUpdatedAt` 与单卡 `(messageId, deliveryRank, updatedAt)` 单调秩守卫（同 revision 且未前进时挡住乱序旧帧，帧版本或 `updatedAt` 严格前进时放行同 `messageId` 原样一键重试 `failed → queued/pending`）；`ChoiceCardSurface` 新增 `willSubmitWithComposer` 精准区分「将一并发送」与未触碰卡随追问收口提示（**v0.8.12 文案更新为「仅发追问，此卡将关闭」**，底栏为空保持原「将一并发送」不变）。独立参考状态机 12,000 随机事件序列 + 2,000 前端乱序帧序列（含同 `messageId` 原样重试）+ 200 条直接驱动真实 `createImageSubmissionCoordinator` + 虚拟时钟随机序列 0 不一致。**v0.8.12 保留以上状态机/幂等/迟到收敛底层能力，仅把发送成功的体验口径升级为 REQ-93 规则 A。**
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `R195 seq34-a：仅存旧版 choices 数据（无 v3 键）提交成功且广播先到清空胶囊后，必须正常自动回主，不得卡在「该问答事项不存在或暂不可用」`
@@ -3413,15 +3413,78 @@
   - `tests/goal/r134-r2-fastpath-failclosed.test.ts` :: `R195 seq105 严格快照 metadata 校验直测（server/goal/engine.ts:195）：GoalEngine 快路径权威 refresh 返回 metadata 缺省/null/数组/原始值/原型继承/非普通对象必须全部 fail-closed 回落完整主路径处理并发目标`
   - `tests/r185-qa-images-focus-browser.mjs` :: `R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-description 且卡片真实高度稳定不跳动；已读话题收到新回合实时复位未读`
   - `tests/r174-r3-audit-browser.mjs` :: `MARK-READ-1 纯未读问答点「✓ 已读」立即自动返回主聊天界面且胶囊隐藏`
-  - `tests/r174-r3-audit-browser.mjs` :: `MARK-READ-2 同时有未读问答和待确认卡时点「✓ 已读」标完已读但留在原位，待确认卡继续可交互`
+  - `tests/r174-r3-audit-browser.mjs` :: `v0.8.12 MARK-READ-2 同时有未读问答和待确认卡时隐藏「✓ 已读」；用户触碰卡片并发送后卡片+纯未读一并归零、立刻回主、胶囊隐藏`
   - `tests/r174-r3-audit-browser.mjs` :: `MARK-READ-3 仅存旧版 qa-answers（无 v3 键）点「✓ 已读」同样自动返回主聊且不卡在「该问答事项不存在或暂不可用」`
-  - `tests/r174-r3-audit-browser.mjs` :: `F02-FOLLOWUP-ONLY 只发底栏追问文字绝不带走未触碰的默认勾选卡；底栏为空直接点发送仍保留一键确认`
-  - `tests/r185-qa-images-focus-browser.mjs` :: `R191-F02-E2E-16 未触碰默认勾选卡时只发底栏图片/批注/文字绝不带走卡片；显式触碰卡片后再发才携带`
+  - `tests/r174-r3-audit-browser.mjs` :: `v0.8.12 F02/Rule A 只发底栏追问文字绝不伪造提交未触碰默认卡：原子 supersede 收口、立刻回主、胶囊归零；另开一次底栏为空点发送仍保留一键确认默认卡`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `v0.8.12 规则 A R191-F02-E2E-16 独立场景矩阵：未触碰默认卡时仅发图片/批注/文字 → 图文/批注/文字真实送达、绝不伪造 selectedIds、卡片原子 superseded、actionable=0 立刻回主；显式触碰后卡片随文字真实提交；空底栏仍一键确认默认勾选`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `R191 F-03 seq57 终态锁区分在途与权威终态`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `S-REV-R191-R2-02 前端快照单调秩`
-  - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `S-REV-R191-R2-03 UI 文案对齐 F-02`
+  - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `v0.8.12 规则 A UI 文案：底栏为空显示「将一并发送」；底栏有追问且默认卡未触碰时不显示「将一并发送」而诚实提示此卡将关闭（绝不伪造提交），触碰后恢复`
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `F-REV-R191-R3-03 同 messageId 原样一键重试`
 - 说明：第一阶段独立模块证据保留于仓外历史报告；第二阶段在合并后未接线提交 `f059935` 上先红：`logs/01-red-node-r185-wiring.log` 新 Node 8 条 **1 pass / 7 fail**（W8 为既有 R184 无图正向回归控制通过；W1/W2/W3/W4 因旧 schema 不识别 `images` 拒绝，W5/W6 因未到达宿主，W7 因旧代码立即拒绝图片任务不进入 FIFO 等待），`logs/02-red-edge-r185-e2e.log` 真实 Edge 159.0.4402.78 + Node v24.24.0 新 E2E **0 pass / 6 fail**（彼时批注场景尚未加入；失败均因未接线底栏无添加图片按钮/文件选择器不可用），`logs/03-red-unit-r185-quota.log` 旧配额 **10 pass / 2 fail**（数量/总量上限断言失败）。实现后 `logs/04-green-node-r185-wiring.log` **8/8**、`logs/05-green-unit-r185-quota.log` **12/12**、`logs/07-green-edge-r185-e2e.log` 真实 Edge + 真实 Node 服务栈 **7/7 PASS、0 FAIL**（含批注 + 图片）；完整官方调度器门禁、最终提交 SHA 与 `git ls-remote` 回读见仓外 `artifacts/work-242-sw-r185-p2/report-242-SW-r185-p2.md` 与 `logs/` 证据（均不入 Git）。真实 iOS/Android 真机专属项（Paseo 真实 `HtmlFrame`/react-native-webview 能否由 label+input 弹出系统相册/文件选择器、iOS 取消是否派发 `cancel`、HEIC/云相册转码后 MIME、低端真机大图 canvas 内存/耗时、44px 热区手感、真实手机中继网络时延/内存峰值、真实宿主深浅主题令牌外观）未在电脑端验证，不写成已通过，列入报告待真机确认。
+
+### REQ-93：R191 接替（DeepSeek）—— v0.8.12 问答面板整体方案 A 底栏重构 + 规则 A「发完即走、胶囊归零」原子收口 + iOS 软键盘避让根治（分支 `feat/qa-panel-v0812`，基线 `origin/main v0.8.11 = c14bf771`，严格基于 `v0.8.10 = 59ba2403` 干净体验演进，版本保持 `0.8.11`）
+
+- 状态：`active`
+- 来源：iPhone 真机实测 `v0.8.11` 暴露三项严重体验退化（底栏选图深色大块独占一行、取消选图废话提示、未触碰默认卡留在面板导致发送后不回主/胶囊不消失、底栏被 iOS 软键盘盖在屏幕最底端）；卡片 `c-99` 用户正式拍板 `rollback_plan_a_atomic`（方案 A 底栏 + 规则 A 原子收口）。原 Gemini 会话 `ad6fb335` 只读分析阶段归档且未改写代码，本会话为 R191 唯一执行会话。
+- 原始需求：用户最新原话与正式变更（替代 REQ-92 第 5/6/8 项旧 F-02「留卡不回主」口径）如下。
+  - 「**严格基于上一版 `v0.8.10`（`59ba24034e6ed01591699ee55ec81a15408a681c`）的干净体验基准演进，绝不推翻重做 `v0.8.10` 已经实现好的能力**」——只保留/迁移四轮实测通过且真机成功的底层能力：图片放大灯箱、相册选图压缩桥接、带图单飞状态机防重发；绝不把 `v0.8.11` 改坏的体验带进来。
+  - 「**底栏布局采用方案 A（用户已看设计图确认）**」：选图入口内嵌输入框左侧（透明底浅灰细线图标，消灭大黑块与独占行）；纯问答未读时左侧自适应紧凑「✓ 已读」；**有待处理卡片时隐藏「✓ 已读」**；**仅当 `qaImages.items.length > 0` 才在主输入行正上方渲染紧凑 48px 横向缩略图条，`items.length === 0` 时上方缩略图区高度严格为 0（不渲染任何占位 View）**；**取消选图零废话提示**（静默无「已取消选择图片」，只保留超大小/不支持格式等真实错误）。
+  - 「**发送语义与胶囊清零采用规则 A（用户已拍板：一点发送即清空问答页、立刻回主、胶囊消失，且绝不伪造点击确认通过）**」——核心不变量「**发完即走、胶囊归零**」：全会话只有一个统一问答面板；只要用户点击「发送」且服务端确认入队/送达，当前这一屏的问答全部视为已处理完毕，`actionableCount` 归 0、面板立刻自动返回主聊天界面、问答胶囊立刻消失，直到 AI 产生新一轮待查看问答或新卡片才重新亮起。唯一留在问答页不离开的例外：发送失败（展示错误并保留全部文字/批注/图片）或带图超 30s 结果待确认（保留「查询状态 / 放弃待确认」防重发状态机）。
+  - 「**iOS 软键盘避让彻底根治（解决真机底栏被键盘盖在屏幕最底端）**」：优先在 iOS 用原生 `KeyboardAvoidingView behavior="padding"` 作为第一防线并与 `useKeyboardInset` 互斥防双倍；同时根治 `clampKeyboardHeightToScreen` 在 `screenHeight<=0/不可用` 时把真实 `endCoordinates.height`（如 336px）归零的致命 Bug，以及 `inferIosSafeAreaBottom` / `systemResized` 误判 `alreadyAdjusted=true` 清空 `paddingBottom` 的缺陷；具名导入替代命名空间动态取属性。
+- 验收场景与真实宿主契约：
+  1. **方案 A 底栏（`client/qa/qa-curated-focus.tsx`、`client/qa/image-attach/*`）**：
+     - 选图入口统一为 `QaImagePickerButton`：Web 为输入框左侧轻量 `Pressable`（`width/height=40`、热区 ≥40×40、`backgroundColor=theme.colors.surface0`、浅灰 `foregroundMuted` 细线 `ImagePlus`，绝不使用深色 `accent` 大方块独占上方一行）；手机端 `MobileQaImagePicker`（`HtmlFrame`）背景由 `accent` 改为 `theme.colors.surface0`、线条前景改为 `theme.colors.foregroundMuted`、容器/HtmlFrame 收紧为 40×40（帧内 `.qa-pick` 40×40、SVG 24×24、仍全部使用宿主主题令牌），且 html 生成不随已选图数量重建（避免重载 iframe 打断多图回传）。
+     - 选图图标与 `TextInput` 包进同一个圆角边框容器 `qa-followup-composer-box`：`flexDirection:"row"`、`alignItems:"flex-end"`、`borderRadius:12`、`borderWidth:1`、`borderColor:c.border`、`backgroundColor:c.surface0`；输入框去掉自身外边框（`borderWidth:0`、透明底、`flex:1,minWidth:0`、`numberOfLines=1` 并按真实 DOM `scrollHeight` 多行自增高且保持贴底）。
+     - 纯问答未读底栏主行 = `[✓ 已读] [同一边框盒(选图+输入)] [发送]`：「✓ 已读」宽度固定 `64px`、`flexShrink:0`、`numberOfLines=1`，390px 窄屏从容单行不折行不截断不右溢；**一旦 `hasPending`（存在任何待处理卡片，含同屏另有纯未读）立即隐藏「✓ 已读」**，主行仅 `[composer box] [发送]`。`✓ 已读` 清零自动回主仍由 `shouldAutoLeaveAfterQaAction` 统一判定。
+     - `QaImageBar` 在专注页以 `showPicker={false}` 渲染：`items.length===0 && notice===null` 时返回 `null`（DOM 中无任何缩略图占位节点）；`items.length>0` 时才渲染 48px 高的横向 `ScrollView` 缩略图条（每张 48×48、右上角 `×` 移除热区 44×44、带中文无障碍标签），位置在主输入行正上方；`items` 清空后缩略图条整体卸载回零占位。独立 `QaImageBar` 默认 `showPicker=true` 保持自包含测试宿主兼容。
+     - `use-qa-images.ts` 彻底删除 `type==="cancel"`、Web 文件选择器 `onCancel` 与空文件列表取消路径的 `setNotice({tone:"muted"/"info", text:"已取消选择图片"})`；取消选图静默无提示、不打扰用户，真实错误（`too_large`/`unsupported_type`/`decode_failed`/`frameError` 等）仍以 `role=alert` 展示。
+  2. **规则 A 三角色发送分支与前后端唯一权威契约（`shared/qa-contract.ts`、`shared/choices.ts`、`server/qa/v3.ts`、`server/qa/image-submission-coordinator.ts`、`client/qa/qa-focus-guards.ts`、`client/qa/qa-submission-cleanup.ts`、`client/qa/qa-curated-focus.tsx`）**：
+     - `planQaBatchSubmit` 统一生成 `{submitCards, supersedeCardIds}`：
+       - **分支 1（底栏为空：无文字/批注/图片）**：按 `v0.8.10` 原样快捷提交全部 `filled===true` 的卡片（含默认勾选卡、已触碰卡），正常写入 `<session-workbench-choices submitted>` 选中项；
+       - **分支 2（用户主动点过/改过 `touched===true` 且已填 + 底栏文字/批注/图片）**：仅把用户显式触碰并已填的卡片放进 `cards`，连同追问文字、批注、图片在同一请求/同一宿主消息一次打包提交；
+       - **分支 3（从未触碰 `touched!==true` 的默认勾选卡或未填必填卡 + 底栏有文字/批注/图片）**：这些卡 ID 全部放进 `submit_batch.supersedeCardIds`，`cards` 为空、绝不伪造 `selectedIds` 或 `<session-workbench-choices submitted>` 选择块；服务端在同一原子事务把用户追问文字/批注/图片真实送达 AI，同时将这些未触碰卡原子收口为终态（v3 绑定卡 `resolved.reason="superseded"`；未接管 legacy 旧卡 `resolved.reason="answered_in_chat"`），清除 `awaiting`/未读并释放 pending 计数，使 `pendingCount=unreadCount=actionableCount=0`；客户端收到权威成功回执后按冻结快照 CAS 清理草稿/图片/批注并立刻 `leave()` 回主，胶囊立即消失，重开面板为空。
+     - `qaSubmitBatchInputSchema` 新增可选 `supersedeCardIds?: string[]`（严格校验：合法 `c-<正整数>` ID、≤20、不重复、不得与 `cards` 重叠、旧客户端缺省完全向后兼容；纯收口 `supersedeCardIds` 无文字/卡片/图片也合法）。`submit_batch` 的纯文字 queued 路径、卡片 queued 路径（`augmentStageOne` 同一 ChoicesDoc 写入）、卡片+图片直发路径（`augmentSent` 同事务）与纯图片带账本路径（`QaImageSubmissionRecord.supersedeCardIds` 持久化，仅在 `sent` 落盘同事务收口，`unknown/failed` 不收口）全部实现同一语义；`QaOutboxJob`/`QaOutboxTopicEffect` 持久化 `supersededCardIds`，宿主终态失败时原子回翻未触碰卡为待确认并保留原内容可重试，迟到成功时重新原子收口。
+     - `choicesRpc` 新增 `{action:"resolve", cardId, reason?, note?}` 复用同一 `ChoiceService.resolve`（旧版未接管 legacy 卡随追问收口为 `answered_in_chat`，幂等零重发）；服务端对 legacy 卡的 inline 收口与客户端显式 `resolve` 行为完全一致。
+     - 场景 4 不退化：带图提交 30s 超时 `unknown` 仍保留 `qa-pending-notice` + `查询状态 / 放弃待确认` 恢复状态机、原文/图片/卡片保留、绝不自动回主、不伪造卡片已处理；`R191` 的 8 态 pending FSM、账本幂等、迟到成功/失败回翻与既有状态机模型测试全部保持绿色。
+  3. **iOS 键盘避让根治（`client/qa/qa-keyboard-inset.ts`、`client/qa/qa-focus-shared.tsx`、`client/qa/qa-curated-focus.tsx`）**：
+     - **Paseo 宿主编译实测**：从本机 `D:\software\Paseo\resources\app.asar` 的 `@getpaseo/server/dist/server/server/plugins/compiler-build.js` 核实客户端 bundle 以 CommonJS + `platform:"neutral"` 编译并把 `react-native` 等列为 external；`react-native@0.81.5` 的 `index.js` 导出 `KeyboardAvoidingView`/`Keyboard`/`Dimensions`。具名导入 `KeyboardAvoidingView, Keyboard, Dimensions, Platform...` 经 `check-host-compile --managed-install` 真实宿主编译器通过 → 可用，无需停在替代方案。
+     - iOS（`Platform.OS==="ios"`）真实主界面由原生 `<KeyboardAvoidingView testID="qa-focus-keyboard-avoider" behavior="padding" keyboardVerticalOffset={0} style={{flex:1,minHeight:0,width:"100%"}}>` 包裹 `qa-focus-screen` 作为第一防线；同时向 `useKeyboardInset` 传 `keyboardAvoidingViewActive:true`，hook 仍提供真实 `keyboardHeight` 给自动滚动/卡片聚焦跟随，但 `paddingBottom` 让位为 0（`alreadyAdjusted:true`），与原生 KBV 互斥绝不双倍顶起。
+     - **Bug 1 修复**：新增 `QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX = 1200`；`clampKeyboardHeightToScreen(height, screenHeight)` 在 `screenHeight<=0/NaN/Infinity/缺失` 时不再返回 0，而是对有限正数 `height` 使用 `Math.min(height, 1200)` 安全上限；`height<=0` 或非有限仍为 0；可用 `screenHeight>0` 时保持 `[0, screenHeight]` 旋转/横竖屏钳制。iOS `Dimensions.get("screen")` 返回 0 时 `endCoordinates.height=336` 仍得到 336（不再被归零），畸形帧回退的上一有效高度同样不再因 screenHeight 不可用而归零。
+     - **Bug 2 修复与实测保护**：`resolveNativeKeyboardInset`/`resolveKeyboardInset` 新增 `ignoreContainerShrink`；hook 在 iOS 上以 `measureInWindow` 实测容器底边：若底边仍被当前键盘覆盖（`measuredBottom > windowHeight - nativeHeight + tolerance`），即使 `onLayout` 回读到自身 padding 反作用造成的表观收缩（如 844→508），也绝不误判 `systemResized/alreadyAdjusted` 把 `paddingBottom` 清 0；只有实测底边真的上移到键盘顶部以上（真实系统收缩）才让位归零。`inferIosSafeAreaBottom` 仍按显式 `safeAreaBottom` > 宿主 `layout.safeAreaInsets/insets.bottom` > iOS 实测底边距（1..64px）单次扣除安全区，绝不与完整键盘高度重复叠加。真实 hook 回归覆盖 `screenHeight=0` 下 336px 键盘生效（底栏真实上移）与上述误判场景；聚焦底栏与聚焦卡片「补充说明」的键盘避让在真实 Edge `R192-A/B`、`F05`、`E2E-13` 回归保持通过。
+     - **具名导入**：`qa-focus-shared.tsx` 改为 `import { Dimensions, Keyboard, Platform, ... } from "react-native"`（直接属性读取，避免 Hermes 下命名空间 `__toESM` getter 循环风险）；`qa-image-bar.tsx` 的 `Image` 仍保留命名空间可选降级以兼容 RN 结构替身。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/qa/r191-v0812-keyboard-inset.test.ts` :: `V0812-KB-1 screenHeight=0/负/NaN/Infinity/undefined 时合法键盘高度不被归零，改用安全上限 1200`
+  - `tests/qa/r191-v0812-keyboard-inset.test.ts` :: `V0812-KB-2 iOS keyboardWillShow/DidShow height-only 帧在屏幕尺寸缺失时给出有效键盘高度`
+  - `tests/qa/r191-v0812-keyboard-inset.test.ts` :: `V0812-KB-3 resolveNativeKeyboardInset: 容器因自身 padding 误报收缩时（ignoreContainerShrink）仍补足真实遮挡`
+  - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-1 空底栏：默认勾选未触碰卡按 v0.8.10 一键确认；有 filled 时即使另有一张被触碰，也提交全部 filled`
+  - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-2 有底栏追问载荷：未触碰默认卡绝不进 submitCards，而是进入 supersedeCardIds`
+  - `tests/qa/r191-v0812-batch-plan.test.ts` :: `V0812-PLAN-3 有载荷：显式触碰且已填的卡提交；未触碰默认卡、未填必填卡、触碰后清空的卡全部随本单收口`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S0 schema: supersedeCardIds 可选且严格校验（旧客户端缺省不变；重复/与 cards 重叠/非法 id 拒绝）`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S1 分支1：空底栏提交默认勾选卡 → 正常选中项送达、pending/actionable=0`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S2 分支2：触碰卡 A + 追问文字 + 图片 → 同一消息提交 A 与图文；未触碰卡 B 原子 superseded，绝不发送伪造 B 选择块`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S3 分支3：从未触碰的默认卡+未填必填卡 + 纯文字追问 → 文字真实送达、零伪造 selectedIds、两卡原子 superseded、actionable=0；失败可回翻重试`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S4 分支3 纯图片+未触碰默认卡：图片真实送达、卡原子 superseded、ledger 记录 supersedeCardIds、actionable=0`
+  - `tests/qa/r191-v0812-rule-a.test.ts` :: `V0812-RA-S5 旧版未接管 legacy 卡片：随追问原子收口为 answered_in_chat；choices resolve RPC 同样可用且幂等`
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-1 纯问答未读 390 手机宽主行：[✓ 已读(64)] [同边框盒 picker+输入] [发送]，缩略图区不存在`
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-2 有待处理卡片时隐藏 ✓已读（即使同屏另有纯未读）；主行仅 composer box + 发送`
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-3 QaImageBar(showPicker=false)：0 图与无提示时不渲染任何占位 View；有图时仅渲染紧凑 48px 横向缩略图条`
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-4 iOS 原生：MobileQaImagePicker 为 40x40 HtmlFrame，底色 surface0、前景 foregroundMuted（非 accent 黑块），外层有原生 KeyboardAvoidingView 且 hook 让出 padding 防双倍`
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-5 iOS 真实 hook 回归：screenHeight=0 时 336px 键盘仍生效；容器自致表观收缩但实测底边仍被键盘覆盖绝不误判 alreadyAdjusted 清 0；真实收缩才让位`
+  - `tests/ui-structure/r191-v0812-cancel-silent.structure.test.tsx` :: `V0812-CANCEL-1 Web 文件选择器取消：notice 保持 null（不再产生「已取消选择图片」）；帧内 cancel 消息同样静默`
+  - `tests/ui-structure/r191-v0812-cancel-silent.structure.test.tsx` :: `V0812-CANCEL-2 真实错误仍保留提示（不支持格式/帧 error），不因取消静默而吞掉错误`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读64 + 同边框盒(选图40浅色surface0 + 输入无边框) + 发送 单行零折行零右溢；0图无缩略图区`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G2 390px 选 1 张图后主输入行正上方展开 48px 缩略图条（带 × 可移除），移除后回到零占位`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G3 有待处理卡片时隐藏 ✓已读：主行为 [同边框盒 picker+输入] [发送]，390px 零右溢`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA1 场景1：默认勾选卡+空底栏点发送 → 正常提交默认选中 → actionableCount=0 → 立刻回主`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA2 场景2：触碰卡A + 底栏文字+图片 → A与图文一包提交；未触碰卡B原子superseded → actionableCount=0立刻回主`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA3 场景3：从未触碰默认卡 + 底栏文字+图片点发送 → 图文真实送达、零伪造 selectedIds/选择块、卡片原子superseded、actionableCount=0、立刻回主重开为空`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA3T 场景3纯文字：从未触碰默认卡 + 仅文字点发送 → 文字真实送达、卡片原子superseded、零伪造选择、立刻回主`
+  - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-RA4 场景4：带图提交超时结果待确认 → 仍留在问答页保留查询状态/放弃待确认恢复状态机，不自动回主、绝不伪造卡片已处理`
+  - `tests/qa/r185-qa-images-wiring.test.ts` :: `R185-W1 submit_batch images 契约严格校验`
+  - `tests/ui-structure/r192-r2-keyboard-fixes.structure.test.tsx` :: `R192 必修 2：iOS 键盘弹起时底部安全区（~34px）只计一次，绝不与键盘高度重复叠加；外层撤回安全区时动态归回完整键盘高`
+- 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（未改生产代码时新增 Node 单元 13 条中 7 条红、ui-structure 新增 7 条中 5 条红、真实 Edge 新增 8 条中 6 条红；既有 R191 状态机/幂等基线保持绿），实现后同一批量测试转绿；真实 Edge 证据目录 `logs/v0812-edge-evidence` 与全套 8 项门禁日志见同目录 `v0812-final-*`。真实 iPhone 真机最终手感/系统键盘动画仍属设备专属项，本会话以宿主同版本编译器产物、真实 `react-native@0.81.5` 导出、hook/结构实测与真实 Edge 回归为证据，不虚构真机已验。
 
 ## 非目标与显式取舍
 

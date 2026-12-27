@@ -34,7 +34,7 @@ export interface QaImagesController {
   readonly notice: QaImageNotice | null;
   /** 本次挂载的手机 HtmlFrame 来源校验 token；只在内存中。 */
   readonly frameToken: string;
-  /** Web/桌面：打开文件选择器；取消时给出提示。原生端为 no-op。 */
+  /** Web/桌面：打开文件选择器；取消选图静默无提示（v0.8.12）。原生端为 no-op。 */
   readonly pickFiles: () => Promise<void>;
   /** 追加浏览器 File（或同结构对象）；逐张读取校验，部分成功，返回汇总。 */
   readonly addFiles: (files: readonly any[], source?: QaWebInputSource | "pick") => Promise<QaImageBatchResult>;
@@ -117,10 +117,8 @@ export function useQaImages(): QaImagesController {
     if (!isQaImageWeb()) {
       return { items: itemsRef.current, added: [], rejected: [], notice: null };
     }
-    if (list.length === 0) {
-      updateNotice({ text: QA_IMAGE_MESSAGES.cancel, tone: "info" });
-      return { items: itemsRef.current, added: [], rejected: [], notice: null };
-    }
+    // v0.8.12：取消/空选择静默无提示（零废话）；只对真实错误（超大小/不支持格式/解码失败）给出 notice。
+    if (list.length === 0) return { items: itemsRef.current, added: [], rejected: [], notice: null };
     updateNotice(null);
     const added: QaImageItem[] = [];
     const rejected: QaImageRejection[] = [];
@@ -158,7 +156,8 @@ export function useQaImages(): QaImagesController {
     if (!isQaImageWeb()) return;
     openQaImageFilePicker({
       onFiles: (files) => { void addFiles(files, "pick").catch(() => updateNotice({ text: QA_IMAGE_MESSAGES.readFailed, tone: "error" })); },
-      onCancel: () => updateNotice({ text: QA_IMAGE_MESSAGES.cancel, tone: "info" }),
+      // v0.8.12：用户主动取消选图静默，不产生「已取消选择图片」等信息提示。
+      onCancel: () => {},
     });
   }, [addFiles, updateNotice]);
 
@@ -193,7 +192,7 @@ export function useQaImages(): QaImagesController {
         updateNotice(null);
         return;
       case "cancel":
-        updateNotice({ text: QA_IMAGE_MESSAGES.cancel, tone: "info" });
+        // v0.8.12：取消选图静默（不写 notice、不打扰用户）。
         return;
       case "error":
         updateNotice({ text: qaImageFrameErrorNotice(parsed.code), tone: "error" });

@@ -1825,6 +1825,14 @@ export class ChoiceService {
       const card = await this.submit(input.agentId, input.cardId, input.actionId, input.selectedIds, input.note);
       return { card };
     }
+    if (input.action === "resolve") {
+      const outcome = await this.resolve(input.agentId, {
+        cardId: input.cardId,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        ...(input.note !== undefined ? { note: input.note } : {}),
+      });
+      return { card: outcome.card };
+    }
     return { cards: await this.getCards(input.agentId) };
   }
 

@@ -54,3 +54,13 @@ export const StyleSheet = {
 export const Platform = { OS: "web", select: (options: Record<string, unknown>) => options.web ?? options.default };
 export const Dimensions = { get: () => ({ width: 1280, height: 800 }) };
 export const I18nManager = { isRTL: false };
+/** v0.8.12: named import surface used by the real iOS keyboard avoidance path. */
+export const Keyboard = {
+  addListener(_eventName: string, _handler: (...args: any[]) => void) {
+    return { remove() {} };
+  },
+  dismiss() {},
+};
+export function KeyboardAvoidingView(props: any) {
+  return createElement("KeyboardAvoidingView", props, props?.children);
+}

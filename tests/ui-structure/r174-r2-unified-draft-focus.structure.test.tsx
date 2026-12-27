@@ -201,7 +201,7 @@ function createAnnotationBackend() {
   return { runtime, registry, editor, calls };
 }
 
-test("R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 submit_batch，逐条 CAS 清理批注、清空底栏与已提交草稿、未填卡续留，已提交/已读原位保留不回顶", async () => {
+test("R174-r2 B/C/D + v0.8.12 规则 A：多卡+批注+底栏文字一次 submit_batch，逐条 CAS 清理批注、清空底栏与草稿；未触碰未填卡随单原子收口 superseded，确认受理后立刻回主、胶囊归零", async () => {
   const done = topic(1, { unreadAssistant: false, settledAt: NOW - 2000, updatedAt: NOW - 2000 });
   const pure = topic(2, { title: "纯问答已读候选" });
   const c1 = card("c-1", { title: "默认单选确认", mode: "single", allowNote: false, items: [{ id: "b", label: "B 默认", defaultChecked: true }, { id: "a", label: "A 备选" }], actions: [{ id: "confirm", label: "确认发送", kind: "primary", submitsSelections: true }] });
@@ -276,6 +276,8 @@ test("R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 
     { cardId: "c-1", actionId: "confirm", selectedIds: ["b"] },
     { cardId: "c-2", actionId: "confirm", selectedIds: ["x"], note: "按这个方案执行" },
   ]);
+  // 从未触碰且未填的 c-3 必须随本次 send 交给服务端同事务收口，绝不留在面板。
+  expect(payload.supersedeCardIds).toEqual(["c-3"]);
   const expectedText = formatSubmission("底栏再补充一句", draftsBefore as any, batchBefore);
   expect(payload.text).toBe(expectedText);
   expect(payload.text).toContain("<chat-annotations>");
@@ -292,7 +294,7 @@ test("R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 
   expect(getChoiceDraft("host-x:a1:c-1")).toBeUndefined();
   expect(getChoiceDraft("host-x:a1:c-2")).toBeUndefined();
   expect(getChoiceDraft("host-x:a1:c-3")).toBeUndefined();
-  // Retained in place: same ScrollView instance (no remount/reset), completed cards switch to 已提交, pure entry to 已读.
+  // Structure host navigation is an inert spy (does not unmount); optimistic terminal projection still applies.
   const scrollAfter = byTestID(r.root, "qa-focus-scroll")[0]!;
   expect(scrollAfter).toBe(scrollBefore);
   const textAfter = allText(r);
@@ -300,11 +302,13 @@ test("R174-r2 B/C/D 全页唯一发送出口：多卡+批注+底栏文字一次 
   expect(textAfter).toContain("已读");
   expect(textAfter).toContain("ROUNDS-AI:qa-2");
   expect(textAfter).toContain("ROUNDS-AI:qa-3");
-  // Unfilled card c-3 remains pending and fillable; nothing auto-navigated away or scrolled.
-  expect(byTestID(r.root, "qa-focus-choices-c-3").length).toBeGreaterThan(0);
-  expect(byLabel(r.root, "A 未选").length).toBeGreaterThan(0);
+  // v0.8.12 规则 A：未触碰未填的 c-3 不留卡（不可再交互、不伪造选中），本屏已无未处理项 → 立刻回主。
+  expect(byLabel(r.root, "A 未选")).toHaveLength(0);
+  expect(byLabel(r.root, "B 未选")).toHaveLength(0);
+  expect(allText(r)).not.toContain("A 未选");
+  expect(openAgent).toHaveBeenCalledTimes(1);
+  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
   expect(send().props.disabled).toBe(true);
-  expect(openAgent).not.toHaveBeenCalled();
   expect(otherCalls.filter(c => c.action === "mark_read")).toHaveLength(0);
   assertCleanStructure(r.toJSON());
   await unmountStructure(r);

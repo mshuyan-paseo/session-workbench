@@ -66,9 +66,10 @@ test("R169-r2 原生 covered 严格钳制到 [0, screenHeight]：超大 height-o
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 5000, screenY: 544 } }, 0, 844), 300, "height and screenY keep min with covered");
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { height: 1000, screenY: 0 } }, 0, 390), 390, "landscape caps at full screen");
   assert.equal(nextNativeKeyboardHeight("android", "keyboardDidShow", { endCoordinates: { screenY: 0 } }, 0, 844), 844, "screenY at top covers at most full screen");
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, -844), 0, "degenerate negative screenHeight caps covered height at max(0, screenHeight)=0");
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, 0), 0, "degenerate zero screenHeight caps covered height at 0");
-  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, undefined), 0, "r3: omitted/non-finite screenHeight has authoritative upper bound 0");
+  // v0.8.12 Bug 1：screenHeight 不可用（<=0/非有限/缺失）时，真实的有限正数 height 绝不归零，改用安全上限 1200。
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, -844), 400, "negative screenHeight falls back to safe bound 1200");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, 0), 400, "zero screenHeight falls back to safe bound, never zeroes real height");
+  assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 400 } }, 0, undefined), 400, "omitted/non-finite screenHeight keeps finite positive height");
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 120 } }, 0, 844), 120, "normal smaller height remains unchanged");
 });
 

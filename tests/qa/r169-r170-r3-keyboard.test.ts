@@ -19,15 +19,17 @@ import {
  *  - non-finite Web offsetTop fails the whole visualViewport frame closed to zero.
  */
 
-test("R3 原生畸形/回退帧统一经 clampKeyboardHeightToScreen：500@390→390、5000@844→844、screenHeight 0/负/非有限→0", () => {
+test("R3 + v0.8.12 原生畸形/回退帧统一经 clampKeyboardHeightToScreen：500@390→390、5000@844→844；screenHeight 0/负/非有限时真实正高度改用安全上限 1200 绝不归零", () => {
   // Rotation regression: previous portrait height 500 must never leak past landscape screen 390.
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardDidChangeFrame", { endCoordinates: { screenY: -1 } }, 500, 390), 390);
   assert.equal(nextNativeKeyboardHeight("android", "keyboardWillChangeFrame", { endCoordinates: { screenY: Number.NaN } }, 500, 390), 390);
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardDidChangeFrame", {}, 5000, 844), 844);
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", null, 5000, 844), 844);
   for (const degenerate of [0, -1, -10, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, undefined, null]) {
-    assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { screenY: -1 } }, 300, degenerate as any), 0, `malformed fallback with screenHeight=${String(degenerate)}`);
-    assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 300 } }, 0, degenerate as any), 0, `valid height-only with degenerate screenHeight=${String(degenerate)}`);
+    assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { screenY: -1 } }, 300, degenerate as any), 300, `malformed fallback keeps previous valid 300 with screenHeight=${String(degenerate)}`);
+    assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 300 } }, 0, degenerate as any), 300, `valid height-only 300 survives degenerate screenHeight=${String(degenerate)}`);
+    assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { screenY: -1 } }, 5000, degenerate as any), 1200, `previous fallback still bounded by safe max with screenHeight=${String(degenerate)}`);
+    assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 5000 } }, 0, degenerate as any), 1200, `huge height capped at safe max with screenHeight=${String(degenerate)}`);
   }
   // Valid frames still clamp to the provided screen and preserve normal values.
   assert.equal(nextNativeKeyboardHeight("ios", "keyboardWillShow", { endCoordinates: { height: 300 } }, 0, 844), 300);
@@ -41,9 +43,10 @@ test("R3 原生畸形/回退帧统一经 clampKeyboardHeightToScreen：500@390�
   assert.equal(typeof clampKeyboardHeightToScreen, "function", "single clamp authority is exported");
   assert.equal(clampKeyboardHeightToScreen(500, 390), 390);
   assert.equal(clampKeyboardHeightToScreen(5000, 844), 844);
-  assert.equal(clampKeyboardHeightToScreen(300, 0), 0);
-  assert.equal(clampKeyboardHeightToScreen(300, -10), 0);
-  assert.equal(clampKeyboardHeightToScreen(300, Number.POSITIVE_INFINITY), 0);
+  assert.equal(clampKeyboardHeightToScreen(300, 0), 300, "v0.8.12: unavailable zero screenHeight never zeroes real keyboard height");
+  assert.equal(clampKeyboardHeightToScreen(300, -10), 300);
+  assert.equal(clampKeyboardHeightToScreen(300, Number.POSITIVE_INFINITY), 300);
+  assert.equal(clampKeyboardHeightToScreen(5000, 0), 1200, "safe max bound when screen unavailable");
   assert.equal(clampKeyboardHeightToScreen(1e306, 844), 844);
   assert.equal(clampKeyboardHeightToScreen(Number.MAX_VALUE, 844), 844);
   assert.equal(clampKeyboardHeightToScreen(Number.NaN, 844), 0);

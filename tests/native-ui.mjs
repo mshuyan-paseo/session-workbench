@@ -29,6 +29,9 @@ import { HostComposerPill } from './tests/shared/host-composer-pill.jsx';
 export { Icon };
 
 export const Platform = { OS: 'ios', Version: 'test' };
+export const Dimensions = { get: () => ({ width: 390, height: 844 }), addEventListener: () => ({ remove() {} }) };
+export const Keyboard = { addListener: () => ({ remove() {} }), dismiss: () => {} };
+export const KeyboardAvoidingView = ({ children, style, testID, ...rest }) => <div data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, ...(style ?? {}) }}>{children}</div>;
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;

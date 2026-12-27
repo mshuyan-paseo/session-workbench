@@ -334,13 +334,16 @@ async function barContrast(page) {
 
 function assertContrast(info, theme, mode, contextLabel) {
   assert.equal(info.missing, false, `${contextLabel}: bar missing`);
-  assert.ok(info.texts.length > 0, `${contextLabel}: no text found in bar`);
+  // v0.8.12 Plan A：Web 选图入口改为纯图标按钮（无「添加图片」文字）；空条允许零文本，但必须有可读图标或提示文字。
+  assert.ok(info.texts.length > 0 || info.icon, `${contextLabel}: neither text nor icon found in bar`);
   for (const text of info.texts) {
     assert.ok(text.ratio >= 4.5, `${contextLabel} ${mode} 文本 ${JSON.stringify(text.text)} 对比度 ${text.ratio} < 4.5 (${text.fg} on ${text.bg})`);
   }
   if (info.icon) assert.ok(info.icon.ratio >= 4.5, `${contextLabel} ${mode} 图标对比度 ${info.icon.ratio} < 4.5 (${info.icon.stroke} on ${info.icon.bg})`);
   assert.equal(info.pageBg, expectedRgb(theme.colors.surface0), `${contextLabel} ${mode} 页面底色应来自主题 surface0`);
-  if (info.addButtonBg) assert.equal(info.addButtonBg, expectedRgb(theme.colors.accent), `${contextLabel} ${mode} 添加按钮底色应来自主题 accent`);
+  // v0.8.12 Plan A：选图按钮不再是 accent 深色大方块，而是与输入框同底色的 surface0 轻量图标。
+  if (info.addButtonBg) assert.equal(info.addButtonBg, expectedRgb(theme.colors.surface0), `${contextLabel} ${mode} 添加按钮底色应来自主题 surface0（非 accent）`);
+  if (info.addButtonBg) assert.notEqual(info.addButtonBg, expectedRgb(theme.colors.accent));
   return info;
 }
 
@@ -369,9 +372,14 @@ function assertHorizontal(info, expectedCount, label) {
   assert.equal(info.count, expectedCount, `${label}: 缩略图数量`);
   assert.equal(info.orientation, "horizontal", `${label}: 必须为横向 ScrollView`);
   assert.ok(info.tops.every((top) => Math.abs(top - info.tops[0]) <= 1), `${label}: 缩略图不在同一行 tops=${JSON.stringify(info.tops)}`);
-  assert.ok(info.scrollWidth > info.clientWidth + 1, `${label}: 应产生横向溢出 scrollWidth=${info.scrollWidth} clientWidth=${info.clientWidth}`);
-  assert.ok(info.scrollLeftAfter > 0, `${label}: 应能实际横向滚动 scrollLeft=${info.scrollLeftAfter}`);
-  return `count=${info.count} scrollWidth=${info.scrollWidth}>clientWidth=${info.clientWidth} scrollLeft=${info.scrollLeftAfter} singleRow=true`;
+  // v0.8.12 紧凑 48px 缩略图：内容超出容器时必须真实横向滚动；桌面宽容器 9 张恰好全部放下时允许不溢出（无需无意义滚动）。
+  if (info.scrollWidth > info.clientWidth + 1) {
+    assert.ok(info.scrollLeftAfter > 0, `${label}: 应能实际横向滚动 scrollLeft=${info.scrollLeftAfter}`);
+    return `count=${info.count} scrollWidth=${info.scrollWidth}>clientWidth=${info.clientWidth} scrollLeft=${info.scrollLeftAfter} singleRow=true`;
+  }
+  assert.ok(info.count >= 1 && info.scrollWidth <= info.clientWidth + 1, `${label}: 内容可完整放下 scrollWidth=${info.scrollWidth} clientWidth=${info.clientWidth}`);
+  assert.equal(info.scrollLeftAfter, 0, `${label}: 无横向溢出时 scrollLeft 保持 0`);
+  return `count=${info.count} scrollWidth=${info.scrollWidth}<=clientWidth=${info.clientWidth} fitsWithoutScroll singleRow=true`;
 }
 
 async function expectItemShape(snapshot, label) {
@@ -581,7 +589,7 @@ async function runMobileScenario(mode) {
   const theme = themes[mode];
   const { context, page, errors } = await openPage({ viewport: { width: 390, height: 844 }, mode, platform: "ios", isMobile: true, hasTouch: true });
   try {
-    await check(`${tag}: 手机原生分支只渲染 HtmlFrame（无桌面按钮），34x34 图标在 44x44 label/input 热区内`, async () => {
+    await check(`${tag}: 手机原生分支只渲染 HtmlFrame（无桌面按钮），v0.8.12 为 24x24 浅灰细线图标在 40x40 label/input 热区内（surface0 底非 accent 黑块）`, async () => {
       const s = await snap(page);
       assert.equal(s.platform, "ios");
       assert.equal(s.mode, mode);
@@ -601,19 +609,24 @@ async function runMobileScenario(mode) {
           labelW: lr.width, labelH: lr.height, svgW: sr.width, svgH: sr.height,
           inputType: input.type, inputMultiple: input.multiple, inputAccept: input.accept,
           inputAria: input.getAttribute("aria-label"), labelAria: label.getAttribute("aria-label"),
+          labelBg: getComputedStyle(label).backgroundColor, labelColor: getComputedStyle(label).color, svgColor: getComputedStyle(svg).color,
           scriptFlag: typeof window.ReactNativeWebView === "undefined" && typeof window.parent.postMessage === "function",
           platformAttr: document.documentElement.dataset.paseoPlatform ?? null,
         };
       });
-      assert.equal(Math.round(metrics.labelW), 44);
-      assert.equal(Math.round(metrics.labelH), 44);
-      assert.equal(Math.round(metrics.svgW), 34);
-      assert.equal(Math.round(metrics.svgH), 34);
+      assert.equal(Math.round(metrics.labelW), 40);
+      assert.equal(Math.round(metrics.labelH), 40);
+      assert.equal(Math.round(metrics.svgW), 24);
+      assert.equal(Math.round(metrics.svgH), 24);
       assert.equal(metrics.inputType, "file");
       assert.equal(metrics.inputMultiple, true);
       assert.equal(metrics.inputAccept, "image/png,image/jpeg,image/webp,image/gif");
       assert.equal(metrics.inputAria, "添加图片");
       assert.equal(metrics.labelAria, "添加图片");
+      assert.equal(metrics.labelBg, expectedRgb(theme.colors.surface0), "v0.8.12 手机帧底板必须与输入框同色 surface0，不再是 accent 深色块");
+      assert.equal(metrics.labelBg === expectedRgb(theme.colors.accent), false);
+      assert.equal(metrics.labelColor, expectedRgb(theme.colors.foregroundMuted), "未选图浅灰细线前景应为 foregroundMuted");
+      assert.equal(metrics.svgColor, expectedRgb(theme.colors.foregroundMuted));
       const info = await barContrast(page);
       assert.equal(info.missing, false);
       assert.equal(info.texts.length, 0, "手机初始空条只有帧内图标，没有桌面按钮文字");
@@ -733,21 +746,24 @@ async function runMobileScenario(mode) {
       return `notice=${notice.text} tone=error ratio=${notice.ratio} items=6`;
     });
 
-    await check(`${tag}: 取消选择 → 帧内 cancel 事件回传 → info 中文提示`, async () => {
+    await check(`${tag}: 取消选择 → 帧内 cancel 事件回传 → 静默无「已取消选择图片」提示、已有图片与先前真实错误提示保持原样`, async () => {
       const frame = page.frames().find((candidate) => candidate !== page.mainFrame());
       assert.ok(frame);
       // 真实 Chromium 原生 input[type=file] 的 cancel 事件；旧 WebView/iOS 是否派发列入真机待验。
+      const before = await snap(page);
       await frameInput(page).evaluate((el) => { el.dispatchEvent(new Event("cancel", { bubbles: true })); });
-      await waitNotice(page, "已取消选择图片");
+      await sleep(180);
       const s = await snap(page);
-      assert.deepEqual(s.notice, { text: "已取消选择图片", tone: "info" });
+      // v0.8.12：取消选图绝不产生「已取消选择图片」废话提示；此前的真实超限错误保持原样。
+      assert.notEqual(s.notice?.text, "已取消选择图片");
+      assert.deepEqual(s.notice, before.notice);
       assert.equal(s.items.length, 6);
+      assert.equal(s.messages.cancel !== undefined, true);
+      const bodyText = await page.evaluate(() => document.body.innerText ?? "");
+      assert.equal(bodyText.includes("已取消选择图片"), false);
       const info = assertContrast(await barContrast(page), theme, mode, tag);
-      const notice = info.texts.find((text) => text.text === "已取消选择图片");
-      assert.ok(notice);
-      assert.equal(notice.fg, expectedRgb(theme.colors.foregroundMuted));
-      assert.equal(notice.ratio >= 4.5, true);
-      return `notice=${notice.text} tone=info ratio=${notice.ratio}`;
+      assert.equal(info.texts.some((text) => text.text.includes("已取消")), false);
+      return `silent cancel: notice kept=${JSON.stringify(s.notice)} items=${s.items.length}`;
     });
 
     await check(`${tag}: 来源/结构/大小校验：错误 token 忽略、非本帧来源忽略、畸形结构中文报错且不入库`, async () => {

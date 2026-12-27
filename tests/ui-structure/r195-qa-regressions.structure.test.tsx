@@ -720,7 +720,7 @@ test("S-REV-R191-R2-02 前端快照单调秩：同 qaDoc.revision 下乱序旧 p
   expect(afterFreshRetry.choicesDoc?.cards["c-92"]?.submission?.messageId).toBe("msg-92-retry-2");
 });
 
-test("S-REV-R191-R2-03 UI 文案对齐 F-02：底栏为空显示「将一并发送」；底栏有追问且默认卡未触碰时不显示「将一并发送」而显示暂不提交提示，触碰后恢复", async () => {
+test("v0.8.12 规则 A UI 文案：底栏为空显示「将一并发送」；底栏有追问且默认卡未触碰时不显示「将一并发送」而诚实提示此卡将关闭（绝不伪造提交），触碰后恢复", async () => {
   const defaultCard = choiceCard("c-93", {
     mode: "single",
     items: [{ id: "opt-a", label: "推荐方案 A", defaultChecked: true }, { id: "opt-b", label: "备选方案 B" }],
@@ -748,13 +748,14 @@ test("S-REV-R191-R2-03 UI 文案对齐 F-02：底栏为空显示「将一并发�
   expect(byTestID(r.root, "qa-focus-card-filled-c-93").length).toBeGreaterThan(0);
   expect(allText(r)).toContain("将一并发送");
 
-  // 2) 底栏输入追问文字，卡片未触碰 -> 不显示「将一并发送」，显示「仅发追问，暂不提交此卡」
+  // 2) 底栏输入追问文字，卡片未触碰 -> 不显示「将一并发送」，显示「仅发追问，此卡将关闭」（服务端将原子 superseded，不再留卡）
   const input = byTestID(r.root, "qa-followup-input").find((n: any) => typeof n.props.onChangeText === "function")!;
   await act(async () => { input.props.onChangeText("先追问一个问题"); await flush(); });
   expect(byTestID(r.root, "qa-focus-card-filled-c-93"), "底栏有追问且默认卡未触碰时不得显示将一并发送").toHaveLength(0);
   expect(allText(r)).not.toContain("将一并发送");
   expect(byTestID(r.root, "qa-focus-card-deferred-c-93").length).toBeGreaterThan(0);
-  expect(allText(r)).toContain("仅发追问，暂不提交此卡");
+  expect(allText(r)).toContain("仅发追问，此卡将关闭");
+  expect(allText(r)).not.toContain("暂不提交此卡");
 
   // 3) 显式触碰卡片（点选 B） -> 恢复「将一并发送」
   const optB = byLabel(r.root, "备选方案 B")[0]!;

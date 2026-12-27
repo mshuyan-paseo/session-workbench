@@ -12,7 +12,8 @@ import {
  * Paseo 的 HtmlFrame 会自动前置 doctype、CSP、viewport 与 bootstrap；本函数只返回
  * <style> + <label><svg/input type=file multiple></label> + <script> 片段，不引用任何外部资源。
  * 脚本只用内联 JS、blob:/data: 图片解码，不写日志、不持久化、不把原文带出帧外。
- * 生成的 34x34 图标与 44x44 热区均使用调用方传入的宿主主题令牌颜色（背景/前景/JPEG 透明底铺色）。
+ * v0.8.12：生成的 24x24 细线图标落在 40x40 label/input 热区内，底板与前景只用调用方传入的宿主主题令牌
+ * （Plan A：surface0 同底色 + foregroundMuted/foreground，不再使用 accent 深色块）。
  */
 
 export const QA_IMAGE_MOBILE_MAX_EDGE = 1600;
@@ -22,9 +23,9 @@ export const QA_IMAGE_MOBILE_JPEG_QUALITIES = [0.86, 0.78, 0.68, 0.58, 0.48, 0.4
 export const QA_IMAGE_MOBILE_MAX_SOURCE_PIXELS = 50_000_000;
 
 export interface QaImagePickerColors {
-  /** 44x44 图标底板，来自宿主 theme.colors.accent。 */
+  /** 40x40 图标底板，来自宿主 theme.colors.surface0（与输入框同底色；JPEG 透明底铺色也用 surface0）。 */
   readonly background: string;
-  /** 34x34 线条图标，来自宿主 theme.colors.accentForeground。 */
+  /** 24x24 线条图标，来自宿主 theme.colors.foregroundMuted（已选图时可切 foreground）。 */
   readonly foreground: string;
   /** JPEG 重编码时透明像素的铺底色，来自宿主 theme.colors.surface0。 */
   readonly matte: string;
@@ -345,13 +346,13 @@ export function buildQaImagePickerHtml(options: QaImagePickerHtmlOptions): strin
   const css = [
     "html,body{margin:0;padding:0;background:transparent;overflow:hidden}",
     "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}",
-    `.qa-pick{position:relative;display:flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:10px;background:${background};color:${foreground};cursor:pointer;user-select:none;-webkit-user-select:none;touch-action:manipulation;overflow:hidden}`,
-    ".qa-pick svg{width:34px;height:34px;display:block;pointer-events:none}",
+    `.qa-pick{position:relative;display:flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:10px;background:${background};color:${foreground};cursor:pointer;user-select:none;-webkit-user-select:none;touch-action:manipulation;overflow:hidden}`,
+    ".qa-pick svg{width:24px;height:24px;display:block;pointer-events:none}",
     ".qa-file{position:absolute;left:0;top:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer;font-size:0}",
     '.qa-pick[data-busy="1"]{opacity:.6}',
   ].join("");
   const icon = [
-    '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 34 34" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 34 34" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">',
     '<rect x="3" y="8" width="25" height="21" rx="5"/>',
     '<circle cx="10.5" cy="15.5" r="2"/>',
     '<path d="M5 25l6.5-6.5 4.5 4.5 3.5-3.5L26 26"/>',
