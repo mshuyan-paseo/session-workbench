@@ -3106,6 +3106,7 @@
   - `tests/ui-structure/requirement.structure.test.tsx` :: `R187 r2 旧事实不得用于否定：刷新期间新登记执行会话但旧事实没有它 → 已派单 · 状态未取到，新事实落定才执行中`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `R187 r2 重读失败/超时/非法响应：丢弃旧成功事实并诚实降级，后续刷新不得复活旧事实；无错误弹层`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `R187 r2 切换会话立即清空旧成功事实：绝不串用上一会话主机，切回原会话也须重新读取`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `R187 r2 切换会话逐次 commit：切到新会话的第一帧起绝不出现上一会话旧状态（同步守卫变异可杀）`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次成功事实；过期先返/迟到旧响应与旧成功均不覆盖最新结果`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `R187 r2 视图为空或隐藏时不发 live 请求；首次读取占位/空清单/隐藏视图零调用，恢复可见后才读取一次`
   - `tests/browser.mjs` :: `R187 r2 真实 Edge 桌面 1280：视图变化重读期间保留旧成功肯定事实——执行中不闪回状态未取到、主控推进中不闪回暂未派单，新结果落定一次替换`

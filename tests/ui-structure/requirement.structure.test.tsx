@@ -1819,6 +1819,46 @@ test("R187 r2 切换会话立即清空旧成功事实：绝不串用上一会话
   await unmountStructure(renderer);
 });
 
+test("R187 r2 切换会话逐次 commit：切到新会话的第一帧起绝不出现上一会话旧状态（同步守卫变异可杀）", async () => {
+  const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const viewA = viewOf([R1], 700);
+  const viewB = viewOf([R1], 701);
+  const pending: Array<ReturnType<typeof deferredLive>> = [];
+  harness.rpcImpls[requirementLiveRpc.name] = () => {
+    const request = deferredLive();
+    pending.push(request);
+    return request.promise;
+  };
+  setAgentView("agent-a", viewA);
+  setAgentView("agent-b", viewB);
+  const { renderer, renders, update } = await mountLiveTrace(h(RequirementPanel, panelProps({ agentId: "agent-a", seed: viewA })), ["R1"]);
+  expect(pending).toHaveLength(1);
+  await settleLive(pending[0]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_a", hostLabel: "A主机" }] } }));
+  expect(renderedLiveTexts(renderer, ["R1"])).toEqual(["执行中 · A主机"]);
+  expect(pending).toHaveLength(1);
+
+  // 只观察切换后的每一次 React commit：同步渲染守卫必须在第一帧就滤掉上一会话的 liveRead，不能等 effect 清空。
+  renders.length = 0;
+  await update(h(RequirementPanel, panelProps({ agentId: "agent-b", seed: viewB })));
+  await flushPanel();
+  expect(pending).toHaveLength(2);
+  expect(renders.length).toBeGreaterThanOrEqual(1);
+  expect(renders[0]).toEqual(["已派单 · 状态未取到"]);
+  for (const frame of renders) {
+    expect(frame).toEqual(["已派单 · 状态未取到"]);
+    expect(frame[0]).not.toContain("A主机");
+    expect(frame[0]).not.toContain("执行中");
+  }
+  expect(renderedLiveTexts(renderer, ["R1"])).toEqual(["已派单 · 状态未取到"]);
+
+  // B 的真实结果落定后才显示 B主机；A 的旧事实不会在任何一帧串入。
+  await settleLive(pending[1]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_b", hostLabel: "B主机" }] } }));
+  expect(renderedLiveTexts(renderer, ["R1"])).toEqual(["执行中 · B主机"]);
+  expect(renders.at(-1)).toEqual(["执行中 · B主机"]);
+  expect(renders.slice(0, -1).every(frame => frame[0] === "已派单 · 状态未取到")).toBe(true);
+  await unmountStructure(renderer);
+});
+
 test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次成功事实；过期先返/迟到旧响应与旧成功均不覆盖最新结果", async () => {
   const base = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
   const pending: Array<ReturnType<typeof deferredLive>> = [];
