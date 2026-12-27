@@ -157,23 +157,12 @@ function isCompleteFastTimelineEntry(entry: unknown): entry is GoalTimelineEntry
   const hasClientMessageId = typeof item.clientMessageId === "string" && item.clientMessageId.trim().length > 0;
   return hasMessageId || hasClientMessageId;
 }
-/** R186：R125 提问未发卡守卫已彻底退役；以下历史字面量只用于识别/清理旧版本遗留的队列项与旧合并正文，绝不生成新提醒。 */
+/** R186：R125 提问未发卡守卫已彻底退役；仅保留旧 messageId 命名空间识别，用于撤回旧队列项与兼容旧入站回合，绝不生成新提醒。 */
 const LEGACY_ASK_WAKE_MESSAGE_PREFIX = "session-workbench:ask-without-card-wake:";
-const LEGACY_ASK_REMINDER_TITLE = "【提问未发卡 · 自检】";
-const LEGACY_ASK_SELF_CHECK_SENTENCE = "如果你刚才向用户提出了需要其处理、确认或线下配合的事项，请改用问答卡发出；若没有，忽略本提醒即可。";
-const LEGACY_ASK_REMINDER_TEXT = `${LEGACY_ASK_REMINDER_TITLE}${LEGACY_ASK_SELF_CHECK_SENTENCE}需要发卡时请调用 request_user_choices。`;
 
 /** 仅识别旧自检提醒 messageId 命名空间（撤回旧队列项 / 兼容旧入站回合保留 waitingLocal），不再有判定或投递语义。 */
 function isLegacyAskWakeMessageId(value: unknown): value is string {
   return typeof value === "string" && value.startsWith(LEGACY_ASK_WAKE_MESSAGE_PREFIX);
-}
-
-/** 旧版把自检段以 `\n\n + 定稿正文` 追加在合法载体末尾；重放旧待发载体时剥离该后缀，只保留载体自身正文。 */
-function stripLegacyAskSegment(text: string): string {
-  const suffix = `\n\n${LEGACY_ASK_REMINDER_TEXT}`;
-  if (!text.endsWith(suffix)) return text;
-  const base = text.slice(0, -suffix.length);
-  return base.length > 0 ? base : text;
 }
 
 type CompleteAuthoritativeSnapshot = GoalAgentSnapshot & {
@@ -3003,8 +2992,8 @@ export class GoalEngine {
       }
     }
     try {
-      // R186：旧版把自检段并入过 R112 专用 pending；重放旧待发正文时只剥离该历史后缀，R112 正文本身原样送达。
-      const accepted = await this.sendGoal(agentId, stripLegacyAskSegment(pending.text), REQUIREMENT_WAKE_ACTION, `rw-${pending.fingerprint}`, pending.messageId);
+      // R186 r2：升级前已生成/待发/已受理的旧 R112 合并消息一律保持原 messageId + 原正文逐字节不变重试，绝不改写正文。
+      const accepted = await this.sendGoal(agentId, pending.text, REQUIREMENT_WAKE_ACTION, `rw-${pending.fingerprint}`, pending.messageId);
       if (accepted) {
         await this.markRequirementWakeDelivered(agentId, pending.messageId);
         return true;
@@ -3651,9 +3640,8 @@ export class GoalEngine {
       if (!fresh || !current || current.sentAt !== undefined || current.messageId !== identity || typeof current.text !== "string") return;
       if (!(await hostReadyForDelivery(this.api(), agentId, fresh, s => this.liveOf(s, agentId), s => this.isArchivedSnapshot(s))).ok) return;
       const at = this.clock.now();
-      // R186：旧版会把自检段追加进待发续跑正文；重放旧待发记录时只剥离该历史后缀后再发送/持久化，目标续跑本身照常。
-      const cleanedText = stripLegacyAskSegment(current.text);
-      const next: GoalDoc = stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, text: cleanedText, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
+      // R186 r2：升级前已生成/待发/已受理的旧目标续跑合并消息一律保持原 messageId + 原正文逐字节不变重试，绝不改写正文。
+      const next: GoalDoc = stripUndefinedDeep({ ...fresh, updatedAt: at, continuationIntent: { ...current, attempts: (current.attempts ?? 0) + 1, lastAttemptAt: at } });
       await tx.write({ [GOAL_METADATA_KEY]: next });
       this.syncDoc(agentId, next);
       attemptBox.doc = next;

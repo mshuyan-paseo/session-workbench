@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import contribute from "../../index.server.ts";
+import { GoalEngine } from "../../server/goal/engine.ts";
+import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { R57FakeHost, settle } from "./helpers/r57-round4-fake-host.ts";
 
@@ -394,4 +396,65 @@ test("R134-r4-Z1 快路径时间线集合级完备性：合法但仅含 user_mes
   } finally {
     await h.cleanup();
   }
+});
+
+test("R186-r2 严格快照 labels 校验直测（补 v0.8.6 Z2 盲区）：GoalEngine 快路径权威 refresh 返回 labels 缺省/数组/原始值/null 必须 fail-closed 回落完整主路径处理并发目标", async () => {
+  const cases: Array<{ label: string; snapshot: Record<string, unknown> }> = [
+    { label: "labels-missing", snapshot: { id: MAIN, status: "idle", metadata: {} } },
+    { label: "labels-array", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: [] } },
+    { label: "labels-primitive", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: "x" } },
+    { label: "labels-null", snapshot: { id: MAIN, status: "idle", metadata: {}, labels: null } },
+  ];
+  const failures: string[] = [];
+  for (const entry of cases) {
+    const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
+    host.addAgent(MAIN, { status: "idle", provider: "claude", model: "m1", labels: {}, metadata: {} });
+    const tx = new MetadataTransactionManager(host.api.agents);
+    const engine = new GoalEngine({
+      tx, paseo: host.api, clock: host.clock, nonce: () => `r186labels-${entry.label}`, log: () => {},
+      continuationDelayMs: 0, getOpenRequirements: async () => [], getAllRequirements: async () => [],
+    });
+    try {
+      const turnId = `t-labels-${entry.label}`;
+      host.agents.get(MAIN)!.status = "running";
+      host.pushEntries(MAIN, [{
+        turnId, seqStart: 1, timestamp: new Date(BASE).toISOString(),
+        item: { type: "user_message", text: "普通聊天进行中并发新建目标", messageId: `user-${turnId}`, clientMessageId: `user-${turnId}`, source: "user" },
+      }]);
+      const hookAgent = { id: MAIN, provider: "claude", metadata: {}, labels: {}, background: false };
+      await engine.onTurnBefore({ agent: hookAgent, turnId });
+      // 回合进行中宿主 metadata 被并发写入生效目标；快路径的权威 refresh 必须自行识别并回落，不能靠 QA 或陈旧 payload 兜底。
+      host.metadata(MAIN)[GOAL_METADATA_KEY] = structuredClone(concurrentGoal());
+      const realRef = host.api.agents.ref.bind(host.api.agents);
+      let refreshCalls = 0;
+      host.api.agents.ref = ((agentId: string) => {
+        const real = realRef(agentId);
+        if (agentId !== MAIN) return real;
+        return {
+          ...real,
+          refresh: async () => {
+            refreshCalls += 1;
+            if (refreshCalls === 1) return { agent: structuredClone(entry.snapshot) };
+            return await real.refresh();
+          },
+        };
+      }) as typeof host.api.agents.ref;
+      host.pushEntries(MAIN, [{
+        turnId, seqStart: 2, timestamp: new Date(BASE + 100).toISOString(),
+        item: { type: "assistant_message", text: "进度正常完成。", messageId: `assistant-${turnId}` },
+      }]);
+      host.agents.get(MAIN)!.status = "idle";
+      host.agents.get(MAIN)!.attentionReason = "finished";
+      await engine.onTurnAfter({ agent: hookAgent, turnId, outcome: { kind: "completed" } });
+      await settle(60);
+      const goal = host.goal(MAIN);
+      if (goal?.lastTurn?.turnId !== turnId || goal?.lastTurn?.outcome !== "completed") {
+        failures.push(`${entry.label}: goalLastTurn=${JSON.stringify(goal?.lastTurn ?? null)} refreshCalls=${refreshCalls}`);
+      }
+      if (refreshCalls < 2) failures.push(`${entry.label}: refreshCalls=${refreshCalls} (<2)`);
+    } finally {
+      await engine.dispose();
+    }
+  }
+  assert.deepEqual(failures, [], `labels 缺省/数组/原始值/null 的权威 refresh 快照必须由 GoalEngine 自身严格校验 fail-closed 回落完整主路径；删除 labels 校验会走快路径吞掉并发目标：${failures.join(" | ")}`);
 });

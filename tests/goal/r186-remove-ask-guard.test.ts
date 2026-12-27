@@ -333,85 +333,34 @@ test("R186-06 重启前排队旧自检提醒不得再投递：启动扫描撤回
   }
 });
 
-test("R186-07 重启前旧合并载体残留自检段不再投递：待发目标续跑仅保留原载体正文并照常送达", async () => {
+test("R186-10 旧自检入站兼容：历史 ask-without-card-wake 插件控制消息回合保留 waitingLocal 且不生成新提醒", async () => {
   const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
-  const baseText = "【目标模式续跑】继续推进旧载体任务并核对结果。";
-  const legacyText = `${baseText}\n\n${LEGACY_REMINDER_TEXT}`;
-  const messageId = `session-workbench:goal-continue:${MAIN}:r1-c1:nonceold`;
-  const goal: GoalDoc = activeGoal({
-    lastTurn: { turnId: "t-old", outcome: "completed", at: BASE - 1_000 },
-    continuationIntent: {
-      key: "t-old", turnId: "t-old", at: BASE - 500, messageId, text: legacyText,
-      action: "goal-continue", attempts: 0, lastAttemptAt: BASE - 500,
-    },
-  });
-  host.addAgent(MAIN, {
-    status: "idle", provider: "claude", model: "m1", labels: {},
-    metadata: {
-      [GOAL_METADATA_KEY]: goal,
-      [LEGACY_STATE_KEY]: {
-        version: 1, reminded: [],
-        pending: { dedupeKey: "turn:t-old", messageId, text: LEGACY_REMINDER_TEXT, at: BASE - 500, attempts: 0, deadline: BASE + 600_000, mode: "merged" },
-      },
-    },
-  });
+  host.addAgent(MAIN, { status: "running", provider: "claude", model: "m1", labels: {}, metadata: { [GOAL_METADATA_KEY]: activeGoal({ waitingLocal: true }) } });
+  const legacyInboundId = `${LEGACY_WAKE_PREFIX}main-root:old:digest`;
+  host.pushEntries(MAIN, [{
+    turnId: "t-legacy-inbound", seqStart: 1, timestamp: new Date(BASE).toISOString(),
+    item: { type: "user_message", text: LEGACY_REMINDER_TEXT, messageId: legacyInboundId, clientMessageId: legacyInboundId, source: "plugin" },
+  }]);
   const tx = new MetadataTransactionManager(host.api.agents);
-  const logs: string[] = [];
   const engine = new GoalEngine({
-    tx, paseo: host.api, clock: host.clock, nonce: () => "r186", log: line => logs.push(line),
+    tx, paseo: host.api, clock: host.clock, nonce: () => "r186in", log: () => {},
     continuationDelayMs: 0, getOpenRequirements: async () => [], getAllRequirements: async () => [],
   });
   try {
-    await engine.startupScan();
-    for (let i = 0; i < 4; i += 1) await flush(1);
-    const sends = host.sendCalls.filter(call => call.agentId === MAIN);
-    assert.equal(sends.length, 1, `旧待发目标续跑应照常送达一次（不因下线自检而丢失合法续跑）；实际=${JSON.stringify(sends.map(c => c.text))} calls=${JSON.stringify(host.calls.map(c => c.method))} logs=${JSON.stringify(logs)} goal=${JSON.stringify(host.goal(MAIN)?.continuationIntent ?? null)}`);
-    assert.equal(sends[0]!.messageId, messageId, "沿用原载体幂等 messageId");
-    assert.equal(sends[0]!.text, baseText, `下发正文必须剥离旧合并的自检残留段，只保留原载体正文；实际=${sends[0]!.text}`);
-    assert.equal(sends[0]!.text.includes(LEGACY_REMINDER_TITLE) || sends[0]!.text.includes(LEGACY_GUIDANCE), false, "旧自检段绝不再随载体投递");
-    assert.ok(logs.every(line => !line.includes("失败")), `不得产生失败日志：${logs.join("\n")}`);
+    await engine.onTurnBefore({
+      agent: { id: MAIN, provider: "claude", metadata: structuredClone(host.metadata(MAIN)), labels: {}, background: false },
+      turnId: "t-legacy-inbound",
+    });
+    assert.equal(host.goal(MAIN).waitingLocal, true, "历史自检提醒作为入站回合时仍按一次性守卫事实通知保留 R112 waitingLocal（升级瞬间在途旧消息兼容）");
+    assert.equal(host.goal(MAIN).active, true, "保留等待事实且目标仍生效");
+    assert.equal(host.sendCalls.filter(call => call.agentId === MAIN).length, 0, "不得因旧入站消息生成或重发任何自检提醒");
+    assert.equal(host.metadata(MAIN)[LEGACY_STATE_KEY], undefined, "不得写入历史守卫元数据键");
   } finally {
     await engine.dispose();
   }
 });
 
-test("R186-08 重启前旧 R112 合并待发正文剥离残留自检段：专用提醒照常按原编号送达且只保留 R112 正文", async () => {
-  const host = new R57FakeHost({ start: BASE, autoDispatchQueue: false });
-  const baseText = "【需求守卫 · 待确认失联（waiting_without_card）请立即处理】\nR82 等待确认卡已失联，请补发卡片。";
-  const messageId = `session-workbench:goal-requirement-wake:${MAIN}:legacyfp01:nonceold`;
-  const goal: GoalDoc = activeGoal({
-    lastTurn: { turnId: "t-old", outcome: "completed", at: BASE - 1_000 },
-    requirementWake: {
-      pending: {
-        fingerprint: "legacyfp01", messageId, text: `${baseText}\n\n${LEGACY_REMINDER_TEXT}`, at: BASE - 500, attempts: 0,
-        deadline: BASE + 600_000, turnId: "t-old",
-      },
-    },
-  });
-  host.addAgent(MAIN, { status: "idle", provider: "claude", model: "m1", labels: {}, metadata: { [GOAL_METADATA_KEY]: goal } });
-  const tx = new MetadataTransactionManager(host.api.agents);
-  const logs: string[] = [];
-  const engine = new GoalEngine({
-    tx, paseo: host.api, clock: host.clock, nonce: () => "r186rw", log: line => logs.push(line),
-    continuationDelayMs: 0, getOpenRequirements: async () => [], getAllRequirements: async () => [],
-  });
-  try {
-    await engine.startupScan();
-    for (let i = 0; i < 4; i += 1) await flush(1);
-    const allSends = host.sendCalls.filter(call => call.agentId === MAIN);
-    const sends = allSends.filter(call => String(call.messageId).startsWith("session-workbench:goal-requirement-wake:"));
-    assert.equal(sends.length, 1, `旧待发 R112 专用提醒应照常送达一次；实际=${JSON.stringify(allSends.map(c => ({ messageId: c.messageId, text: c.text })))}`);
-    assert.equal(sends[0]!.messageId, messageId, "沿用原载体幂等 messageId");
-    assert.equal(sends[0]!.text, baseText, `下发正文必须剥离旧合并的自检残留段，只保留 R112 正文；实际=${sends[0]!.text}`);
-    assert.ok(allSends.every(call => !String(call.text).includes(LEGACY_REMINDER_TITLE) && !String(call.text).includes(LEGACY_GUIDANCE)), "旧自检段绝不再随 R112 专用提醒或后续续跑投递");
-    assert.equal(host.metadata(MAIN)[LEGACY_STATE_KEY], undefined, "不写历史守卫元数据键");
-    assert.ok(logs.every(line => !line.includes("失败")), `不得产生失败日志：${logs.join("\n")}`);
-  } finally {
-    await engine.dispose();
-  }
-});
-
-test("R186-09 彻底清理静态契约：两文件已删除、入口/引擎/设置无判定投递重试与元数据写入；发卡规范与 QA 历史过滤保留", () => {
+test("R186-09 彻底清理静态契约：两文件已删除、入口/引擎/设置无判定投递重试与元数据写入；去后缀逻辑与旧段常量已移除，发卡规范与 QA 历史过滤保留", () => {
   assert.equal(existsSync(`${REPO_ROOT}shared/ask-without-card.ts`), false, "shared/ask-without-card.ts 必须删除");
   assert.equal(existsSync(`${REPO_ROOT}server/ask-without-card-guard.ts`), false, "server/ask-without-card-guard.ts 必须删除");
   const engine = readFileSync(`${REPO_ROOT}server/goal/engine.ts`, "utf8");
@@ -435,6 +384,11 @@ test("R186-09 彻底清理静态契约：两文件已删除、入口/引擎/设�
     "recoverAskPendingFromMetadata",
     "settleAskAfterTurn",
     "session-workbench-ask-guard\"", // 不得向旧元数据键写入
+    "stripLegacyAskSegment",
+    "LEGACY_ASK_REMINDER_TEXT",
+    "LEGACY_ASK_REMINDER_TITLE",
+    "LEGACY_ASK_SELF_CHECK_SENTENCE",
+    "cleanedText",
   ]) {
     assert.equal(engine.includes(forbidden), false, `server/goal/engine.ts 不得残留自检判定/投递/重试/元数据写入：${forbidden}`);
   }
