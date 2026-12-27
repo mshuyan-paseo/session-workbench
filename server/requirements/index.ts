@@ -175,15 +175,26 @@ export function createRequirementChecklistServer(server: PluginServerContext, op
     server.addHook("agent.turn.after", handlers.turnAfter),
     server.addHook("agent.archive.after", handlers.archiveAfter),
   ];
-  // 面板写操作（标完成/取消/清理）仍经 RPC：串行事务新鲜读后直接落 agent.metadata，
-  // 宿主原生广播全端，客户端 useAgent 响应式更新；get/refresh 为权威新鲜读。
-  server.handle(requirementRpc, handlers.control);
-  // R174：实时副行独立只读 RPC（输出不是需求视图，故不与 control 合并）。
-  server.handle(requirementLiveRpc, handlers.live);
+  registerRequirementRpcs(server, handlers);
   return async () => {
     for (const unhook of unhooks) unhook();
     await handlers.dispose();
   };
+}
+
+/**
+ * 242-SW 热修：需求 RPC 注册面唯一实现——正式入口 index.server.ts 与备用独立入口
+ * createRequirementChecklistServer 共用，杜绝正式入口漏注册只读 live 契约。
+ * - control（面板写/读）：串行事务新鲜读后直接落 agent.metadata，宿主原生广播全端，
+ *   客户端 useAgent 响应式更新；get/refresh 为权威新鲜读。
+ * - live（R174 实时副行）：独立只读 RPC，输出不是需求视图，故不与 control 合并。
+ */
+export function registerRequirementRpcs(
+  server: Pick<PluginServerContext, "handle">,
+  handlers: Pick<ReturnType<typeof createRequirementHandlers>, "control" | "live">,
+): void {
+  server.handle(requirementRpc, handlers.control);
+  server.handle(requirementLiveRpc, handlers.live);
 }
 
 export type { RequirementView };

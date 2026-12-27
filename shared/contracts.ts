@@ -220,7 +220,8 @@ export const requirementRpc = defineRpc({
 });
 
 /**
- * R174：需求面板实时副行事实（只读、零写入、一次性拉取，不订阅也不轮询）。
+ * R174：需求面板实时副行事实（只读、零写入；挂载读取，面板打开期间视图 updatedAt/revision 变化时重读，
+ * 不订阅也不轮询）。
  *
  * 与 requirementRpc 分开是因为它的输出不是需求视图，而是「此刻真实观测到的运行态」：
  * - controllerRunning：主控代理当前是否真的在跑（running/initializing 或有待执行下一轮）；
@@ -229,7 +230,8 @@ export const requirementRpc = defineRpc({
  * - runningAssignees：仅包含当前未关闭且未并入的需求条目，按需求编号列出「真实处于
  *   running/initializing 的已登记 assignees」，带其所在主机 id 与展示名；
  * - coverage：观测覆盖度。远端离线/失败/超时不会让整个 RPC 失败，只在 unobservedHosts
- *   记录缺口并把 complete 置 false，客户端仍可使用已证实的本机/在线主机事实。
+ *   记录缺口并把 complete 置 false；客户端仍可使用已证实的运行中事实，但对已登记 assignees
+ *   且未观测到运行的进行中需求，覆盖不完整/超时/读取失败时诚实显示「已派单 · 状态未取到」。
  */
 export const requirementLiveInputSchema = z.object({
   agentId: z.string().min(1).max(256),

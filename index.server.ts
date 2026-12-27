@@ -1,6 +1,5 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
-import { requirementRpc } from "./shared/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
@@ -13,7 +12,7 @@ import { GoalEngine, type GoalClock } from "./server/goal/engine.ts";
 import { createSwitchGuard } from "./server/goal/switch-guard.ts";
 import { createAskWithoutCardGuard } from "./server/ask-without-card-guard.ts";
 import { createAnnotationsHandlers } from "./server/annotations/index.ts";
-import { createRequirementHandlers } from "./server/requirements/index.ts";
+import { createRequirementHandlers, registerRequirementRpcs } from "./server/requirements/index.ts";
 import { createChoiceHandlers } from "./server/choices/index.ts";
 import { createQaHandlers } from "./server/qa/index.ts";
 import { createQaV3Handlers } from "./server/qa/v3.ts";
@@ -251,7 +250,7 @@ export default function contribute(server: PluginServerContext, options: Session
   // 解除函数必须纳入统一 cleanup，否则重载/停止时钩子泄漏。
   unhooks.push(server.addHook("workspace.archive.before", annotations.workspaceArchiveBefore));
 
-  server.handle(requirementRpc, requirements.control);
+  registerRequirementRpcs(server, requirements);
   server.handle(choicesRpc, async (input, context) => {
     bind(context.paseo);
     return choices.control(input, context);

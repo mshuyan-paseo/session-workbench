@@ -32,6 +32,10 @@ export const controls = window.fixture = {
   // 派单 79：目标/需求面板真实点击链路的 RPC 记录与失败注入。
   goalCalls: [],
   requirementCalls: [],
+  // 242-SW 热修：需求面板只读 live RPC 的可编排替身（在途门闩 / 失败注入 / 覆盖度事实）。
+  requirementLiveCalls: [],
+  requirementLiveQueue: [],
+  requirementLivePending: null,
 };
 window.__toastErrors = [];
 window.__toastShows = [];
@@ -472,6 +476,7 @@ controls.seedRequirements = (agentId, items) => {
       ...(item.mergedInto !== undefined ? { mergedInto: item.mergedInto } : {}),
       ...(item.mergedFromStatus !== undefined ? { mergedFromStatus: item.mergedFromStatus } : {}),
       ...(item.staleTurns !== undefined ? { staleTurns: item.staleTurns } : {}),
+      ...(Array.isArray(item.assignees) && item.assignees.length > 0 ? { assignees: [...item.assignees] } : {}),
       createdAt: now, updatedAt: now,
     })),
   };
@@ -532,6 +537,42 @@ function hostRequirementRpc(hostId, input) {
   }
   return Promise.reject(new Error('unexpected requirement action ' + input.action));
 }
+function defaultRequirementLiveFacts() {
+  return {
+    observedAt: Date.now(),
+    controllerRunning: false,
+    activeChoiceCardIds: [],
+    runningAssignees: {},
+    coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+  };
+}
+controls.resetRequirementLive = () => {
+  controls.requirementLiveCalls = [];
+  controls.requirementLiveQueue = [];
+  controls.requirementLivePending = null;
+};
+controls.releaseRequirementLive = () => {
+  const pending = controls.requirementLivePending;
+  if (!pending) throw new Error('no pending requirement live request');
+  pending.release();
+};
+function hostRequirementLiveRpc(hostId, input) {
+  controls.requirementLiveCalls.push({ hostId, ...input });
+  const scripted = controls.requirementLiveQueue.shift();
+  if (scripted?.hold) {
+    return new Promise((resolve, reject) => {
+      controls.requirementLivePending = {
+        release() {
+          controls.requirementLivePending = null;
+          if (scripted.error) reject(new Error(scripted.error));
+          else resolve(scripted.facts ?? defaultRequirementLiveFacts());
+        },
+      };
+    });
+  }
+  if (scripted?.error) return Promise.reject(new Error(scripted.error));
+  return Promise.resolve(scripted?.facts ?? defaultRequirementLiveFacts());
+}
 
 // ---- 派单 79：桌面弹层壳体（忠实 Paseo 0.22.1 AnchoredSurface + boundedContent + MenuPage(rawPage)）----
 // 宿主模块 1395：MenuSurface max-height 440 / overflow hidden / scrollable:false；
@@ -563,6 +604,7 @@ function hostRpc(hostId, contract, request) {
   }
   if (contract.name === 'session-workbench.goal.control') return hostGoalRpc(hostId, request);
   if (contract.name === 'requirement-checklist.control') return hostRequirementRpc(hostId, request);
+  if (contract.name === 'requirement-checklist.live') return hostRequirementLiveRpc(hostId, request);
   return Promise.reject(new Error('unexpected rpc ' + contract.name));
 }
 function hostSubscribe(hostId, contract, input, onEvent) {
