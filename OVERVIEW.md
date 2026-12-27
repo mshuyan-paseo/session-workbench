@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.9（2026-12-27）
 
 - **R189 / 派单 242-SW-r189：需求面板「等外部窗口」文案改为「等合适时机」并为 `window_wait` 需求新增可选 8 字短原因 `windowWaitReason`（隔离仓 `artifacts/work-242-sw-r189/repo`，分支 `feat/r189-window-wait-reason`，基线 `tag v0.8.8 = f62847c015fa7c75936d3d56c85390d864c2003c`，版本保持 `0.8.8`；仅推功能分支，不合入 main/不发版/不部署/不重载或重启 Paseo；报告、红绿日志与截图只存仓外 `artifacts/self-check-242/sw-r189/`，不入 Git；详见 `REQUIREMENTS.md` REQ-87）**：
   - **副行文案与原因展示**：`shared/requirements.ts::deriveRequirementLiveSubline` 第 4 层 `wakeExempt="window_wait"` 改为 Hourglass 灰「等合适时机」，有 `windowWaitReason` 时显示「等合适时机 · 原因」；图标/色调/优先级排序/免催派与低频防遗忘语义、存储值 `window_wait` 均不变。旧数据无该字段时只显示「等合适时机」，绝不从 `latestNote`/`changeNote`/`remaining`/`doneWhen`/标题猜原因；`umbrella` 或无豁免条目即使带残留原因也不展示。`client/requirements/card.tsx` 展开详情与无障碍名同步「免催派：等合适时机（· 原因）」，副行不设 `numberOfLines`/截断（保持既有卡片无截断契约），实测单行完整显示；`shared/requirement-wake.ts` 与 `server/goal/engine.ts` 仅同步注释，唤醒判定/指纹未改。
