@@ -24,6 +24,7 @@ import { deriveLegacyQaEntries, legacyAnswerItemsOf, legacyAnswerTopicId, type L
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   useKeyboardInset, fontOf, QA_ANNOTATION_OWNER, qaFocusAnnotationMessageId, QaAnnotatedText, filterQaRoundsAfterConsumption,
+  type QaKeyboardInsetRuntime,
 } from "./qa-focus-shared.tsx";
 import { subscribeQaKeydown } from "./web.ts";
 import type { PluginRuntime } from "../annotations/runtime.ts";
@@ -31,9 +32,17 @@ import type { AnnotationSession } from "../annotations/sessions.ts";
 import { EditorModal } from "../annotations/editor-modal.tsx";
 import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
 
-export type QaFocusScreenProps = PluginScreenProps & { runtime?: PluginRuntime };
+export type QaFocusScreenProps = PluginScreenProps & {
+  runtime?: PluginRuntime;
+  /** R192 仅测试注入：把真实 useKeyboardInset 的原生/Web 通道接到真实入口 QaCuratedFocusScreen 上。 */
+  keyboardInsetRuntime?: QaKeyboardInsetRuntime;
+};
 
 interface PreviewImage { uri: string; alt: string; fileName?: string; }
+type QaFocusedInputTarget = "followup" | { kind: "card"; cardId: string; topicId: string };
+const QA_SCROLL_BASE_BOTTOM_PADDING = 28;
+const QA_SCROLL_CARD_BOTTOM_GAP = 12;
+const QA_SCROLL_CARD_TOP_GAP = 12;
 
 const NO_ANNOTATION_SUBSCRIBE = () => () => {};
 const NO_ANNOTATION_SNAPSHOT = () => 0;
@@ -110,11 +119,11 @@ function sameDraftState(a: QaFocusCardDraftState, b: QaFocusCardDraftState): boo
  *  - success never remounts/resets the ScrollView or auto-scrolls; R184 amendment removed the legacy floating
  *    pending-locator entirely and restored the original unobstructed top padding.
  */
-export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, runtime }: QaFocusScreenProps) {
+export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, runtime, keyboardInsetRuntime }: QaFocusScreenProps) {
   const resolvedAgentId = ((params as any)?.agentId as string | undefined) ?? "";
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
-  const keyboardInset = useKeyboardInset();
+  const keyboardInset = useKeyboardInset(keyboardInsetRuntime);
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
   const rpc = useRpc(qaControlRpc);
   const rpcRef = useRef(rpc);
@@ -461,7 +470,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const autoPositionReleasedRef = useRef(false);
   const autoPositionedRef = useRef(false);
   const submitStartedRef = useRef(false);
-  const focusedInputRef = useRef<null | "card" | "followup">(null);
+  // R192: 精确跟踪当前聚焦的输入目标：底栏追问 "followup" 或聊天记录中的具体卡片。ref 供 rAF/布局回调同步读取；
+  // state 仅用于聚焦切换时更新 ScrollView contentContainerStyle 的底部可滚动余量。
+  const focusedInputRef = useRef<QaFocusedInputTarget | null>(null);
+  const [focusedInputState, setFocusedInputState] = useState<QaFocusedInputTarget | null>(null);
+  const followInputContentHeightRef = useRef(0);
   const inputScrollHandleRef = useRef<{ kind: "raf" | "timeout"; id: any } | null>(null);
   const relaxAutoPosition = useCallback(() => {
     autoPositionReleasedRef.current = true;
@@ -544,9 +557,50 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const g = globalThis as any;
     const run = () => {
       inputScrollHandleRef.current = null;
+      const target = focusedInputRef.current;
+      if (target === null) return;
       const scroll = scrollRef.current;
       if (!scroll) return;
-      try { scroll.scrollToEnd?.({ animated }); } catch { /* ignore */ }
+      try {
+        const viewportHeight = scrollViewportHeightRef.current;
+        const contentHeight = scrollContentHeightRef.current;
+        if (target === "followup") {
+          // 底栏追问：聊天列表滚到底部，让最新内容紧贴随键盘上移的输入栏上方。
+          if (viewportHeight > 0 && contentHeight > viewportHeight && typeof scroll.scrollTo === "function") {
+            scroll.scrollTo({ x: 0, y: Math.max(0, contentHeight - viewportHeight), animated });
+          } else {
+            scroll.scrollToEnd?.({ animated });
+          }
+          return;
+        }
+        const card = cardLayoutsRef.current[target.cardId];
+        const entry = entryOffsetsRef.current[target.topicId];
+        if (!card || !entry || !(card.height > 0) || !(viewportHeight > 0)) return;
+        // 卡片 onLayout 的 y 相对所属 entry；entry 相对 ScrollView content 顶部（entry style 均带 position:"relative"，
+        // 保证原生 Yoga 与 react-native-web/测试 DOM 的 offsetParent 语义一致）。绝对卡片矩形才是滚动计算依据。
+        const cardTop = entry.y + card.y;
+        const cardBottom = cardTop + card.height;
+        const maxScroll = contentHeight > 0 ? Math.max(0, contentHeight - viewportHeight) : Number.POSITIVE_INFINITY;
+        const minY = Math.max(0, cardBottom - viewportHeight + QA_SCROLL_CARD_BOTTOM_GAP);
+        const topLimit = cardTop - QA_SCROLL_CARD_TOP_GAP;
+        const fitsViewport = card.height <= viewportHeight - QA_SCROLL_CARD_TOP_GAP - QA_SCROLL_CARD_BOTTOM_GAP;
+        if (fitsViewport) {
+          // 卡片可完整容纳：可见区间 [minY, upperY] 内保持用户当前滚动位置；越过边界才按最近边界精确 scrollTo。
+          const upperY = Math.max(0, Math.min(topLimit, maxScroll));
+          if (upperY >= minY - 0.5) {
+            const current = scrollOffsetRef.current;
+            if (Number.isFinite(current) && current >= minY - 0.5 && current <= upperY + 0.5) return;
+            const desiredY = current < minY ? minY : upperY;
+            const clampedY = Number.isFinite(maxScroll) ? Math.min(desiredY, maxScroll) : desiredY;
+            scroll.scrollTo?.({ x: 0, y: Math.max(0, clampedY), animated });
+            return;
+          }
+        }
+        // 卡片高于当前可用视口（或余量尚未量到）：优先保证输入区所在的卡片底部（补充说明/回答输入与光标）完整可见。
+        const desiredY = Math.max(0, cardBottom - viewportHeight + QA_SCROLL_CARD_BOTTOM_GAP);
+        const clampedY = Number.isFinite(maxScroll) ? Math.min(desiredY, maxScroll) : desiredY;
+        scroll.scrollTo?.({ x: 0, y: Math.max(0, clampedY), animated });
+      } catch { /* 旧宿主/结构替身无命令式滚动时保持可输入 */ }
     };
     if (typeof g.requestAnimationFrame === "function") {
       const id = g.requestAnimationFrame(run);
@@ -557,10 +611,49 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     }
   }, [cancelPendingInputScroll]);
   useEffect(() => () => { cancelPendingInputScroll(); }, [cancelPendingInputScroll]);
-  const handleCardInputFocus = useCallback(() => { focusedInputRef.current = "card"; scrollFocusedInputIntoView(true); }, [scrollFocusedInputIntoView]);
-  const handleCardInputBlur = useCallback(() => { if (focusedInputRef.current === "card") focusedInputRef.current = null; }, []);
-  const handleFollowupInputFocus = useCallback(() => { focusedInputRef.current = "followup"; scrollFocusedInputIntoView(true); }, [scrollFocusedInputIntoView]);
-  const handleFollowupInputBlur = useCallback(() => { if (focusedInputRef.current === "followup") focusedInputRef.current = null; }, []);
+  const handleCardInputFocus = useCallback((cardId: string, topicId: string) => {
+    const target: QaFocusedInputTarget = { kind: "card", cardId, topicId };
+    focusedInputRef.current = target;
+    setFocusedInputState(target);
+    scrollFocusedInputIntoView(true);
+  }, [scrollFocusedInputIntoView]);
+  const handleCardInputBlur = useCallback((cardId: string) => {
+    const current = focusedInputRef.current;
+    if (current !== null && current !== "followup" && current.cardId === cardId) {
+      focusedInputRef.current = null;
+      setFocusedInputState(null);
+      cancelPendingInputScroll();
+    }
+  }, [cancelPendingInputScroll]);
+  const handleFollowupInputFocus = useCallback(() => {
+    focusedInputRef.current = "followup";
+    setFocusedInputState("followup");
+    scrollFocusedInputIntoView(true);
+  }, [scrollFocusedInputIntoView]);
+  const handleFollowupInputBlur = useCallback(() => {
+    if (focusedInputRef.current === "followup") {
+      focusedInputRef.current = null;
+      setFocusedInputState(null);
+      cancelPendingInputScroll();
+    }
+  }, [cancelPendingInputScroll]);
+  // R192：恢复 R174 切到 curated 入口时漏迁的键盘高度监听：0→>0 或增高时重新把当前聚焦输入滚入可视区。
+  // 仅当有真实聚焦目标时才触发；键盘收起（→0）与用户手动浏览历史绝不抢滚动。
+  const previousKeyboardHeightRef = useRef(0);
+  useEffect(() => {
+    const previous = previousKeyboardHeightRef.current;
+    const current = keyboardInset.keyboardHeight;
+    previousKeyboardHeightRef.current = current;
+    if (current > 0 && focusedInputRef.current !== null && (previous <= 0 || current > previous + 0.5)) {
+      scrollFocusedInputIntoView(true);
+    }
+  }, [keyboardInset.keyboardHeight, scrollFocusedInputIntoView]);
+  // 键盘激活且聚焦的是聊天记录卡片时，给 ScrollView 内容底部留足可滚动余量（至少一个键盘高度），
+  // 让靠下的卡片/增高的多行输入框也能继续上移，不被 maxScroll 边界卡住。底栏追问不预留，保持最新内容紧贴底栏。
+  const cardKeyboardReserve = focusedInputState !== null && focusedInputState !== "followup" && keyboardInset.keyboardHeight > 0
+    ? Math.max(0, Math.ceil(keyboardInset.keyboardHeight))
+    : 0;
+  const contentBottomPadding = QA_SCROLL_BASE_BOTTOM_PADDING + cardKeyboardReserve;
 
   /* ----------------------------- explicit bottom send / read ----------------------------- */
   const [followText, setFollowText] = useState("");
@@ -570,6 +663,24 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     minHeight: compact ? 44 : 40, paddingVertical: compact ? 9 : 7, maxHeightPx: 120,
     alwaysScrollableFallback: true, alwaysScrollEnabled: true, externalRef: followInputRef,
   });
+  // R192：底栏追问框多行增高（onContentSizeChange）时，若当前聚焦的正是它，需要再次滚到底部保持最新内容紧贴输入栏。
+  const handleFollowupInputContentSizeChange = useCallback((first: any, second?: number) => {
+    let nextHeight: number;
+    if (typeof first === "number") {
+      nextHeight = Number(second);
+    } else {
+      const native = first?.nativeEvent ?? first;
+      nextHeight = Number(native?.contentSize?.height ?? native?.height ?? first?.height);
+    }
+    followAutosize.onContentSizeChange(first, second);
+    const previousHeight = followInputContentHeightRef.current;
+    if (Number.isFinite(nextHeight) && nextHeight > 0) {
+      followInputContentHeightRef.current = nextHeight;
+      if (previousHeight > 0 && nextHeight > previousHeight + 0.5 && focusedInputRef.current === "followup") {
+        scrollFocusedInputIntoView(true);
+      }
+    }
+  }, [followAutosize, scrollFocusedInputIntoView]);
   const [busy, setBusy] = useState<"send" | "read" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
@@ -1067,10 +1178,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           if (Number.isFinite(nextHeight) && nextHeight > 0 && nextHeight !== scrollContentHeightRef.current) {
             scrollContentHeightRef.current = nextHeight;
             maybeAutoPosition(false);
-            if (keyboardInset.keyboardHeight > 0 && focusedInputRef.current !== null) scrollFocusedInputIntoView(true);
+            // R192：不再因任意内容尺寸变化抢滚动（可能来自加载原文/用户浏览历史）；只有聚焦输入框自身增高
+            // （卡片 onLayout 高度增长或底栏 onContentSizeChange）才触发跟随，避免打断用户主动浏览。
           }
         }}
-        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: 28, gap: compact ? 18 : 24 }}
+        contentContainerStyle={{ alignSelf: "center", width: "100%", maxWidth, paddingHorizontal: paddingX, paddingTop: compact ? 16 : 24, paddingBottom: contentBottomPadding, gap: compact ? 18 : 24 }}
         scrollEventThrottle={100}
         onScroll={(event: any) => {
           const native = event?.nativeEvent;
@@ -1099,7 +1211,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                   maybeAutoPosition(false);
                 }
               }}
-              style={{ width: "100%", gap: compact ? 10 : 12 }}
+              style={{ width: "100%", gap: compact ? 10 : 12, position: "relative" }}
             >
               <View style={{ minHeight: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flex: 1, minWidth: 0 }}>{topic.title}</Text>
@@ -1143,8 +1255,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                       const y = Number(layoutValue?.y);
                       const height = Number(layoutValue?.height);
                       if (Number.isFinite(y) && Number.isFinite(height) && height > 0) {
+                        const previous = cardLayoutsRef.current[card.cardId];
                         cardLayoutsRef.current[card.cardId] = { y, height, topicId: entry.topicId };
                         if (card.cardId === allVisiblePending[0]?.cardId) maybeAutoPosition(false);
+                        if (previous && height > previous.height + 0.5) {
+                          const target = focusedInputRef.current;
+                          if (target !== null && target !== "followup" && target.kind === "card" && target.cardId === card.cardId) {
+                            scrollFocusedInputIntoView(true);
+                          }
+                        }
                       }
                     }}
                     style={{ width: "100%", gap: 8, ...(submitted && measured && measured.height > 0 ? { minHeight: measured.height } : {}) }}
@@ -1160,8 +1279,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                       hideActionBar
                       plainChrome
                       onDraftChange={handleDraftChange}
-                      onInputFocus={handleCardInputFocus}
-                      onInputBlur={handleCardInputBlur}
+                      onInputFocus={() => handleCardInputFocus(card.cardId, entry.topicId)}
+                      onInputBlur={() => handleCardInputBlur(card.cardId)}
                     />
                   </View>
                 );
@@ -1192,7 +1311,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                   maybeAutoPosition(false);
                 }
               }}
-              style={{ width: "100%", gap: compact ? 10 : 12 }}
+              style={{ width: "100%", gap: compact ? 10 : 12, position: "relative" }}
             >
               <View style={{ minHeight: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flex: 1, minWidth: 0 }}>{card.title ?? "旧版待确认"}</Text>
@@ -1207,8 +1326,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                   const y = Number(layoutValue?.y);
                   const height = Number(layoutValue?.height);
                   if (Number.isFinite(y) && Number.isFinite(height) && height > 0) {
+                    const previous = cardLayoutsRef.current[card.cardId];
                     cardLayoutsRef.current[card.cardId] = { y, height, topicId: legacyTopicKey };
                     if (card.cardId === allVisiblePending[0]?.cardId) maybeAutoPosition(false);
+                    if (previous && height > previous.height + 0.5) {
+                      const target = focusedInputRef.current;
+                      if (target !== null && target !== "followup" && target.kind === "card" && target.cardId === card.cardId) {
+                        scrollFocusedInputIntoView(true);
+                      }
+                    }
                   }
                 }}
                 style={{ width: "100%", gap: 8, ...(submitted && measured && measured.height > 0 ? { minHeight: measured.height } : {}) }}
@@ -1224,8 +1350,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                   hideActionBar
                   plainChrome
                   onDraftChange={handleDraftChange}
-                  onInputFocus={handleCardInputFocus}
-                  onInputBlur={handleCardInputBlur}
+                  onInputFocus={() => handleCardInputFocus(card.cardId, legacyTopicKey)}
+                  onInputBlur={() => handleCardInputBlur(card.cardId)}
                 />
               </View>
             </View>
@@ -1316,7 +1442,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               accessibilityLabel="继续追问"
               multiline
               scrollEnabled={followAutosize.scrollEnabled}
-              onContentSizeChange={followAutosize.onContentSizeChange}
+              onContentSizeChange={handleFollowupInputContentSizeChange}
               onFocus={handleFollowupInputFocus}
               onBlur={handleFollowupInputBlur}
               value={followText}

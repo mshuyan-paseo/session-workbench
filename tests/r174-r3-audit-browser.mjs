@@ -393,6 +393,344 @@ for (const view of VIEWPORTS) {
   });
 }
 
+/* =====================================================================================
+ * R192 真实 Edge 390×844 移动端 visualViewport 软键盘：真实生效入口 QaCuratedFocusScreen
+ *  - 底栏「继续追问」：键盘弹起外层 paddingBottom=遮挡高，底栏真实上移并收缩 ScrollView；
+ *    宿主已把根缩到 visualViewport.height 时 paddingBottom 归零不双倍，但键盘 0→>0 仍由入口真实联动自动滚到底部；
+ *  - 聊天记录中段卡片（多选补充说明 + 文字问答）：键盘已弹起时真实点按被底栏裁剪的输入框，
+ *    必须按卡片真实 y/height 精确 scrollTo 留在键盘与底栏上方可视区，而不是盲目 scrollToEnd 顶出屏幕；
+ *    键盘激活时 ScrollView content 底部留出足够可滚动余量；多行增高后继续跟随；文字问答输入可真实键入。
+ * ===================================================================================== */
+const R192_KEYBOARD_HEIGHT = 300;
+const R192_VIEWPORTS = [
+  { tag: 'mobile-390-light', viewport: { width: 390, height: 844 }, mode: 'light', compact: true, isMobile: true, hasTouch: true },
+  { tag: 'mobile-390-dark', viewport: { width: 390, height: 844 }, mode: 'dark', compact: true, isMobile: true, hasTouch: true },
+];
+
+function r192FollowScenario() {
+  const title = 'R192 底部追问随键盘上移';
+  const topics = [topicOf(1, { title, updatedAt: T0 - 100 })];
+  return {
+    readUpToSeq: 0, topics,
+    rounds: { 'qa-1': [roundsText(1, title, 26, 'R192-FOLLOW-LONG-MARKER')] },
+  };
+}
+
+function r192MiddleCardScenario() {
+  const expiresAt = T0 + 30 * 60_000;
+  const t1 = topicOf(1, {
+    title: 'R192 中段卡片输入', updatedAt: T0 - 100,
+    awaiting: { cardIds: ['c-21', 'c-22'], expiresAt },
+    cardBindings: [
+      { cardId: 'c-21', callId: 'r192-call-note', turnId: 't-qa1', attachedAt: T0 },
+      { cardId: 'c-22', callId: 'r192-call-text', turnId: 't-qa1', attachedAt: T0 },
+    ],
+  });
+  const t2 = topicOf(2, { title: 'R192 卡片之后的后续长对话', updatedAt: T0 - 200 });
+  const noteCard = cardOf('c-21', '中段多选补充说明卡', {
+    hint: '请选择并填写补充说明。', mode: 'multi', allowNote: true,
+    items: [
+      { id: 'opt-a', label: '今晚 22:00 小流量灰度', defaultChecked: true, description: '先观察错误率与延迟十五分钟。' },
+      { id: 'opt-b', label: '保留上一版本镜像可回滚', description: '回滚窗口内随时可切回。' },
+      { id: 'opt-c', label: '通知值班群与发布负责人', description: '发布与回滚均同步通知。' },
+    ],
+  });
+  const textCard = cardOf('c-22', '中段文字问答卡', {
+    hint: '请填写你的回答。', mode: 'text', allowNote: false,
+    items: [{ id: 'quick-a', label: '保持灰度节奏', recommended: true, description: '沿用当前灰度节奏继续观察。' }],
+    actions: [{ id: 'submit', label: '提交回答', kind: 'primary', submitsSelections: true }],
+  });
+  return {
+    readUpToSeq: 0, topics: [t1, t2],
+    choices: { version: 1, agentId: 'a1', nextSeq: 30, archivedAt: null, updatedAt: T0, cards: { 'c-21': noteCard, 'c-22': textCard } },
+    rounds: {
+      'qa-1': [roundsText(1, 'R192 中段卡片上文', 7, 'R192-CARD-ROUND-MARKER')],
+      'qa-2': [roundsText(2, 'R192 卡片之后的后续长文', 28, 'R192-AFTER-CARD-LONG-MARKER')],
+    },
+  };
+}
+
+async function r192Metrics(page, inputLabel = null, cardId = null) {
+  return page.evaluate(({ inputLabel: label, cardId: id }) => {
+    const box = selector => {
+      const el = document.querySelector(selector);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+    };
+    const root = document.querySelector('[data-testid="qa-focus-screen"]');
+    const scroll = document.querySelector('[data-testid="qa-focus-scroll"]');
+    const content = scroll?.querySelector('[data-scroll-content="true"]');
+    return {
+      innerHeight: window.innerHeight,
+      vvHeight: window.visualViewport?.height ?? null,
+      root: box('[data-testid="qa-focus-screen"]'),
+      rootPaddingBottom: root ? getComputedStyle(root).paddingBottom : null,
+      scroll: box('[data-testid="qa-focus-scroll"]'),
+      toolbar: box('[data-testid="qa-focus-toolbar"]'),
+      followup: box('[data-testid="qa-followup-input"]'),
+      card: id ? box(`[data-testid="qa-focus-choices-${id}"]`) : null,
+      input: label ? box(`textarea[aria-label="${label}"]`) : null,
+      contentPaddingBottom: content ? getComputedStyle(content).paddingBottom : null,
+      scrollTop: scroll ? scroll.scrollTop : null,
+      scrollHeight: scroll ? scroll.scrollHeight : null,
+      clientHeight: scroll ? scroll.clientHeight : null,
+      maxScroll: scroll ? Math.max(0, scroll.scrollHeight - scroll.clientHeight) : null,
+      activeLabel: document.activeElement?.getAttribute?.('aria-label') ?? null,
+    };
+  }, { inputLabel, cardId });
+}
+
+async function r192Seed(page, view, spec) {
+  await seed(page, view, spec);
+  await page.evaluate(() => { window.fixture.setSimulatedKeyboardHeight(0); });
+}
+async function r192SetKeyboard(page, height) {
+  await page.evaluate(h => { window.fixture.setSimulatedKeyboardHeight(h); }, height);
+}
+async function r192WaitPadding(page, expected) {
+  await page.waitForFunction(value => {
+    const root = document.querySelector('[data-testid="qa-focus-screen"]');
+    return !!root && getComputedStyle(root).paddingBottom === value;
+  }, `${expected}px`, { timeout: 4000 }).catch(async () => {
+    throw new Error(`等待 R192 paddingBottom=${expected}px 超时，当前=${JSON.stringify(await r192Metrics(page))}`);
+  });
+}
+
+for (const view of R192_VIEWPORTS) {
+  const { tag } = view;
+  await check(`${tag} R192-A 底栏追问：visualViewport 软键盘弹起 paddingBottom=遮挡高并真实抬起底栏/收缩 ScrollView；宿主已收缩不双倍，0→300 仍自动滚到底部`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      await r192Seed(page, view, r192FollowScenario());
+      await pill(page).click();
+      await focus(page).waitFor({ state: 'visible' });
+      await screen(page).waitFor({ state: 'visible' });
+      await page.waitForFunction(() => {
+        const marker = document.querySelector('[data-testid="qa-focus-screen"]')?.textContent ?? '';
+        const scroll = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return marker.includes('R192-FOLLOW-LONG-MARKER') && !!scroll && scroll.scrollHeight > scroll.clientHeight + 120;
+      }, null, { timeout: 8000 });
+      await page.waitForTimeout(160);
+      let m = await r192Metrics(page);
+      assert.equal(m.innerHeight, 844, '390×844 视口');
+      assert.equal(m.rootPaddingBottom, '0px', '键盘未弹起根 paddingBottom=0');
+      const toolbarBottomBefore = m.toolbar.bottom;
+      assert.ok(toolbarBottomBefore >= 840, `弹键盘前底栏贴屏底: ${toolbarBottomBefore}`);
+      const scrollHeightBefore = m.scroll.height;
+      assert.ok(scrollHeightBefore > 300, `底栏上方 ScrollView 有可视高度: ${scrollHeightBefore}`);
+
+      // 正常 overlay：键盘弹起 300 → 根 paddingBottom=300，底栏真实上移贴键盘上沿，ScrollView 被压缩 300。
+      await r192SetKeyboard(page, R192_KEYBOARD_HEIGHT);
+      await r192WaitPadding(page, R192_KEYBOARD_HEIGHT);
+      await page.waitForTimeout(160);
+      m = await r192Metrics(page);
+      const keyboardTop = 844 - R192_KEYBOARD_HEIGHT;
+      assert.equal(m.vvHeight, 544, 'visualViewport.height=844-300=544');
+      assert.equal(m.rootPaddingBottom, '300px', '真实 visualViewport 遮挡 → 根 paddingBottom=300px');
+      assert.ok(m.toolbar.bottom <= keyboardTop + 4 && m.toolbar.bottom >= keyboardTop - 2, `底栏整体上移贴齐键盘上沿: toolbar.bottom=${m.toolbar.bottom} keyboardTop=${keyboardTop}`);
+      assert.ok(m.toolbar.bottom < toolbarBottomBefore - 250, `底栏真实上移约 300px: before=${toolbarBottomBefore} after=${m.toolbar.bottom}`);
+      assert.ok(m.scroll.bottom <= m.toolbar.top + 1, `ScrollView 底部止于底栏上沿: scroll.bottom=${m.scroll.bottom} toolbar.top=${m.toolbar.top}`);
+      assert.ok(m.scroll.height < scrollHeightBefore - 250, `ScrollView 可视高度真实收缩约 300px: before=${scrollHeightBefore} after=${m.scroll.height}`);
+      assert.ok(m.followup && m.followup.bottom <= keyboardTop + 1, `底栏追问输入框完整位于键盘上方: ${JSON.stringify(m.followup)}`);
+      assert.ok(m.followup.top >= m.toolbar.top - 1 && m.followup.bottom <= m.toolbar.bottom + 1, '底栏追问输入框完整处于已上移的底栏内');
+      assert.equal(m.contentPaddingBottom, '28px', '底栏追问无卡片聚焦时 content paddingBottom 保持基础 28px');
+
+      // 真实鼠标点击底栏追问输入框（键盘已在上方）→ 聚焦触发聊天列表滚到底部，最新内容紧贴底栏上方。
+      await page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        sc.scrollTop = 0; sc.dispatchEvent(new Event('scroll'));
+      });
+      await page.mouse.click(m.followup.left + m.followup.width / 2, m.followup.top + m.followup.height / 2);
+      await page.waitForFunction(() => {
+        const input = document.querySelector('textarea[aria-label="继续追问"]');
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return !!input && document.activeElement === input && sc.scrollTop > 0;
+      }, null, { timeout: 4000 }).catch(async () => { throw new Error(`底栏追问聚焦未自动滚到底部: ${JSON.stringify(await r192Metrics(page))}`); });
+      m = await r192Metrics(page);
+      assert.equal(m.activeLabel, '继续追问', '底栏追问真实获焦');
+      assert.ok(Math.abs(m.scrollTop - m.maxScroll) <= 3, `底栏追问聚焦滚到底部: scrollTop=${m.scrollTop} max=${m.maxScroll}`);
+      assert.ok(m.followup.bottom <= keyboardTop + 1 && m.followup.top >= m.toolbar.top - 1, '聚焦后底栏追问仍在键盘上方底栏内');
+      await page.keyboard.type('R192 follow typed');
+      assert.equal(await page.locator('textarea[aria-label="继续追问"]').inputValue(), 'R192 follow typed', '键盘上方底栏可真实键入');
+      await page.screenshot({ path: join(evidenceDir, `r192-${tag}-followup-keyboard.png`) });
+
+      // 键盘收起：paddingBottom 归零，底栏回屏底；输入框保持焦点。
+      await r192SetKeyboard(page, 0);
+      await r192WaitPadding(page, 0);
+      await page.waitForTimeout(160);
+      m = await r192Metrics(page);
+      assert.equal(m.rootPaddingBottom, '0px', '键盘收起 paddingBottom 归零');
+      assert.ok(m.toolbar.bottom >= 840, `键盘收起底栏回到底部: ${m.toolbar.bottom}`);
+      assert.equal(m.activeLabel, '继续追问', '模拟收起不改变输入框焦点');
+
+      // 宿主/浏览器已把根收缩到 visualViewport.height=544：paddingBottom 必须为 0（不双倍顶起），
+      // 但保持焦点时键盘 0→300 仍必须由真实 QaCuratedFocusScreen 入口联动自动滚到底部（旧入口漏迁 effect 时此处 scrollTop 仍为 0）。
+      await page.evaluate(() => { document.querySelector('[data-testid="qa-v3-screen-host"]').style.height = '544px'; });
+      await page.waitForFunction(() => {
+        const root = document.querySelector('[data-testid="qa-focus-screen"]');
+        return !!root && Math.abs(root.getBoundingClientRect().height - 544) <= 1;
+      }, null, { timeout: 4000 }).catch(async () => { throw new Error(`宿主收缩到 544px 后根未跟随: ${JSON.stringify(await r192Metrics(page))}`); });
+      await page.waitForTimeout(120);
+      await page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        sc.scrollTop = 0; sc.dispatchEvent(new Event('scroll'));
+      });
+      m = await r192Metrics(page);
+      assert.equal(m.activeLabel, '继续追问', '宿主收缩后输入框仍保持焦点');
+      assert.ok(m.scrollTop === 0, `复位后外层位于顶部: ${m.scrollTop}`);
+      await r192SetKeyboard(page, R192_KEYBOARD_HEIGHT);
+      await page.waitForFunction(() => {
+        const root = document.querySelector('[data-testid="qa-focus-screen"]');
+        return !!root && window.visualViewport.height === 544 && getComputedStyle(root).paddingBottom === '0px';
+      }, null, { timeout: 4000 }).catch(async () => { throw new Error(`宿主已收缩到 544 时仍错误叠加 paddingBottom: ${JSON.stringify(await r192Metrics(page))}`); });
+      await page.waitForFunction(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        return !!sc && sc.scrollTop > 0;
+      }, null, { timeout: 2000 }).catch(async () => { throw new Error(`宿主已收缩不补 padding 时，保持聚焦的底栏追问在键盘 0→300 未触发自动滚到底部: ${JSON.stringify(await r192Metrics(page))}`); });
+      m = await r192Metrics(page);
+      assert.equal(m.rootPaddingBottom, '0px', '根高度已等于 vv.height=544 不重复叠加 paddingBottom');
+      assert.ok(m.root.height <= 545, `根高度保持 544 未被 padding 顶起: ${m.root.height}`);
+      assert.ok(m.toolbar.bottom <= keyboardTop + 4 && m.toolbar.bottom >= keyboardTop - 2, `宿主已收缩时底栏自然贴键盘上沿: ${m.toolbar.bottom}`);
+      assert.ok(Math.abs(m.scrollTop - m.maxScroll) <= 3, `键盘 0→300 真实联动滚到底部: scrollTop=${m.scrollTop} max=${m.maxScroll}`);
+      assert.ok(m.followup.bottom <= m.toolbar.bottom + 1 && m.followup.top >= m.toolbar.top - 1, '底栏追问完整位于随键盘上移的底栏内');
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+
+  await check(`${tag} R192-B 聊天记录中间卡片：键盘已弹起时点按被裁剪的补充说明输入框，按卡片真实几何精确 scrollTo 留在底栏上方；底部留余量、多行增高继续跟随；文字问答输入同样可见可键入`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      await r192Seed(page, view, r192MiddleCardScenario());
+      assert.match((await pill(page).innerText()).trim(), /问答 · 2/, '两个未完成条目均点亮胶囊');
+      await pill(page).click();
+      await focus(page).waitFor({ state: 'visible' });
+      await screen(page).waitFor({ state: 'visible' });
+      await page.waitForFunction(() => {
+        const text = document.querySelector('[data-testid="qa-focus-screen"]')?.textContent ?? '';
+        return text.includes('R192-CARD-ROUND-MARKER') && text.includes('R192-AFTER-CARD-LONG-MARKER')
+          && !!document.querySelector('[data-testid="qa-focus-card-c-21"]') && !!document.querySelector('[data-testid="qa-focus-card-c-22"]');
+      }, null, { timeout: 8000 });
+      await page.waitForTimeout(220);
+      // 待确认首卡自动定位可能已把 c-21 置于视口上部；弹起真实 visualViewport 软键盘。
+      await r192SetKeyboard(page, R192_KEYBOARD_HEIGHT);
+      await r192WaitPadding(page, R192_KEYBOARD_HEIGHT);
+      await page.waitForTimeout(160);
+      const keyboardTop = 844 - R192_KEYBOARD_HEIGHT;
+
+      // 将 c-21 的补充说明输入框滚到仅顶部 28px 露出在底栏上沿（模拟用户真实滑到中段卡片准备点按输入）。
+      const clip = await page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const input = document.querySelector('textarea[aria-label="补充说明"]');
+        const sr = sc.getBoundingClientRect();
+        const ir = input.getBoundingClientRect();
+        const visible = 28;
+        const delta = ir.top - (sr.bottom - visible);
+        sc.scrollTop += delta;
+        sc.dispatchEvent(new Event('scroll'));
+        const after = input.getBoundingClientRect();
+        return { scrollTop: sc.scrollTop, top: after.top, bottom: after.bottom, left: after.left, width: after.width, scrollBottom: sr.bottom, height: after.height };
+      });
+      assert.ok(clip.top >= clip.scrollBottom - 36 && clip.top < clip.scrollBottom - 12, `点按前仅顶部露出、底部被底栏裁剪: ${JSON.stringify(clip)}`);
+      assert.ok(clip.bottom > clip.scrollBottom + 4, `点按前输入框底部仍在可视区外: ${JSON.stringify(clip)}`);
+      const before = await r192Metrics(page, '补充说明', 'c-21');
+      assert.equal(before.activeLabel, null, '点按前无输入框聚焦');
+      assert.equal(before.contentPaddingBottom, '28px', '键盘激活但尚未聚焦卡片时 content paddingBottom 仍为基础 28px');
+      assert.ok(before.scrollTop < before.maxScroll - 20, `初始仍可继续向下滚动（中段卡片之后有长历史）: ${before.scrollTop}/${before.maxScroll}`);
+
+      // 真实指针点击露出的 28px；不使用 locator.click 的自动滚动，避免掩盖应用自身聚焦滚动。
+      await page.mouse.click(clip.left + Math.min(40, clip.width / 2), clip.top + 10);
+      await page.waitForFunction(() => {
+        const input = document.querySelector('textarea[aria-label="补充说明"]');
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const tb = document.querySelector('[data-testid="qa-focus-toolbar"]');
+        if (!input || !sc || !tb || document.activeElement !== input) return false;
+        const ir = input.getBoundingClientRect(); const sr = sc.getBoundingClientRect(); const tr = tb.getBoundingClientRect();
+        return ir.top >= sr.top - 1 && ir.bottom <= sr.bottom + 1 && ir.bottom <= tr.top + 1;
+      }, null, { timeout: 2200 }).catch(async () => {
+        throw new Error(`中间卡片补充说明聚焦后未精确滚入键盘/底栏上方可视区（旧代码盲目 scrollToEnd 会把中段卡片顶出视口）: ${JSON.stringify(await r192Metrics(page, '补充说明', 'c-21'))}`);
+      });
+      let m = await r192Metrics(page, '补充说明', 'c-21');
+      assert.equal(m.activeLabel, '补充说明', '补充说明输入框真实获焦');
+      assert.ok(m.input.top >= m.scroll.top - 1, `输入框顶部在 ScrollView 可视区内: input.top=${m.input.top} scroll.top=${m.scroll.top}`);
+      assert.ok(m.input.bottom <= m.scroll.bottom + 1, `输入框底部未被底栏遮挡: input.bottom=${m.input.bottom} scroll.bottom=${m.scroll.bottom}`);
+      assert.ok(m.input.bottom <= m.toolbar.top + 1 && m.input.bottom <= keyboardTop + 1, `输入框完整位于底栏与键盘上方: input.bottom=${m.input.bottom} toolbar.top=${m.toolbar.top} keyboardTop=${keyboardTop}`);
+      assert.ok(m.scrollTop > clip.scrollTop, `聚焦后按需向下精确滚动: before=${clip.scrollTop} after=${m.scrollTop}`);
+      assert.ok(m.scrollTop < m.maxScroll - 20, `精确 scrollTo 中段卡片而非滚到底部: scrollTop=${m.scrollTop} max=${m.maxScroll}`);
+      assert.ok(Number.parseFloat(m.contentPaddingBottom) >= R192_KEYBOARD_HEIGHT, `键盘激活聚焦卡片时 ScrollView 内容底部留足可滚动余量: paddingBottom=${m.contentPaddingBottom}`);
+      assert.ok(m.card && m.card.bottom >= m.input.bottom, `卡片几何覆盖输入框: card=${JSON.stringify(m.card)} input=${JSON.stringify(m.input)}`);
+      const noteHeightBefore = m.input.height;
+      const scrollTopBeforeGrow = m.scrollTop;
+      await page.screenshot({ path: join(evidenceDir, `r192-${tag}-middle-card-focused.png`) });
+
+      // 多行输入让卡片内补充说明从 1 行自然增高到 8 行：卡片真实高度增长后必须继续滚动让正在输入的光标/文本留在键盘上方。
+      const lines8 = Array.from({ length: 8 }, (_, i) => `第 ${i + 1} 行补充说明：卡片输入随键盘与多行增高保持可见`).join('\n');
+      await page.locator('textarea[aria-label="补充说明"]').fill(lines8);
+      await page.waitForFunction(prev => {
+        const input = document.querySelector('textarea[aria-label="补充说明"]');
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const tb = document.querySelector('[data-testid="qa-focus-toolbar"]');
+        if (!input || !sc || !tb || document.activeElement !== input) return false;
+        const ir = input.getBoundingClientRect(); const sr = sc.getBoundingClientRect(); const tr = tb.getBoundingClientRect();
+        return ir.height > prev.height + 40 && sc.scrollTop > prev.scrollTop + 10
+          && ir.top >= sr.top - 1 && ir.bottom <= sr.bottom + 1 && ir.bottom <= tr.top + 1;
+      }, { height: noteHeightBefore, scrollTop: scrollTopBeforeGrow }, { timeout: 3000 }).catch(async () => {
+        throw new Error(`卡片输入框多行增高后未继续跟随滚动留在键盘上方: ${JSON.stringify(await r192Metrics(page, '补充说明', 'c-21'))}`);
+      });
+      m = await r192Metrics(page, '补充说明', 'c-21');
+      assert.equal(m.activeLabel, '补充说明', '多行输入保持焦点');
+      assert.equal(await page.locator('textarea[aria-label="补充说明"]').inputValue(), lines8, '8 行补充说明草稿真实写入');
+      assert.ok(m.input.height > noteHeightBefore + 40, `补充说明输入框真实增高: before=${noteHeightBefore} after=${m.input.height}`);
+      assert.ok(m.input.bottom <= m.toolbar.top + 1 && m.input.bottom <= keyboardTop + 1, '增高后输入框底部仍在底栏与键盘上方');
+      assert.ok(m.scrollTop > scrollTopBeforeGrow, `增高后自动继续向下滚动: before=${scrollTopBeforeGrow} after=${m.scrollTop}`);
+      assert.ok(m.scrollTop < m.maxScroll - 20, `仍未盲目滚到底部: scrollTop=${m.scrollTop} max=${m.maxScroll}`);
+      assert.ok(Number.parseFloat(m.contentPaddingBottom) >= R192_KEYBOARD_HEIGHT, '底部可滚动余量持续保留');
+      await page.screenshot({ path: join(evidenceDir, `r192-${tag}-middle-card-grown.png`) });
+
+      // 文字问答卡（text 模式）同样位于聊天记录中段：把「回答内容」输入框滑到仅顶部露出后真实点按聚焦。
+      const textClip = await page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const input = document.querySelector('textarea[aria-label="回答内容"]');
+        const sr = sc.getBoundingClientRect();
+        const ir = input.getBoundingClientRect();
+        const visible = 24;
+        const delta = ir.top - (sr.bottom - visible);
+        sc.scrollTop += delta;
+        sc.dispatchEvent(new Event('scroll'));
+        const after = input.getBoundingClientRect();
+        return { scrollTop: sc.scrollTop, top: after.top, bottom: after.bottom, left: after.left, width: after.width, scrollBottom: sr.bottom, height: after.height };
+      });
+      assert.ok(textClip.top >= textClip.scrollBottom - 32 && textClip.top < textClip.scrollBottom - 8, `文字问答点按前仅顶部露出: ${JSON.stringify(textClip)}`);
+      assert.ok(textClip.bottom > textClip.scrollBottom + 4, `文字问答点按前底部被裁剪: ${JSON.stringify(textClip)}`);
+      await page.mouse.click(textClip.left + Math.min(40, textClip.width / 2), textClip.top + 10);
+      await page.waitForFunction(() => {
+        const input = document.querySelector('textarea[aria-label="回答内容"]');
+        const sc = document.querySelector('[data-testid="qa-focus-scroll"]');
+        const tb = document.querySelector('[data-testid="qa-focus-toolbar"]');
+        if (!input || !sc || !tb || document.activeElement !== input) return false;
+        const ir = input.getBoundingClientRect(); const sr = sc.getBoundingClientRect(); const tr = tb.getBoundingClientRect();
+        return ir.top >= sr.top - 1 && ir.bottom <= sr.bottom + 1 && ir.bottom <= tr.top + 1;
+      }, null, { timeout: 2200 }).catch(async () => {
+        throw new Error(`中段文字问答输入框聚焦后未滚入键盘/底栏上方可视区: ${JSON.stringify(await r192Metrics(page, '回答内容', 'c-22'))}`);
+      });
+      m = await r192Metrics(page, '回答内容', 'c-22');
+      assert.equal(m.activeLabel, '回答内容', '文字问答输入框真实获焦');
+      assert.ok(m.input.top >= m.scroll.top - 1 && m.input.bottom <= m.scroll.bottom + 1, `文字问答输入框完整处于 ScrollView 可视区: input=${JSON.stringify(m.input)} scroll=${JSON.stringify(m.scroll)}`);
+      assert.ok(m.input.bottom <= m.toolbar.top + 1 && m.input.bottom <= keyboardTop + 1, `文字问答输入框完整位于底栏与键盘上方: input.bottom=${m.input.bottom} toolbar.top=${m.toolbar.top}`);
+      assert.ok(m.scrollTop < m.maxScroll - 20, `文字问答同样精确 scrollTo 而非滚到底部: scrollTop=${m.scrollTop} max=${m.maxScroll}`);
+      assert.ok(Number.parseFloat(m.contentPaddingBottom) >= R192_KEYBOARD_HEIGHT, '文字问答聚焦时底部可滚动余量仍保留');
+      await page.keyboard.type('R192 text answer');
+      assert.equal(await page.locator('textarea[aria-label="回答内容"]').inputValue(), 'R192 text answer', '文字问答输入框在键盘上方可真实键入');
+      await page.screenshot({ path: join(evidenceDir, `r192-${tag}-middle-text-card.png`) });
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+}
+
 console.log(`[r174-r3-audit-browser] ${count} checks passed, ${failures.length} failure(s), evidence: ${evidenceDir}`);
 await browser.close();
 await new Promise(resolve => server.close(resolve));
