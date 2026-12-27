@@ -217,11 +217,23 @@ export class ChoiceService {
   /** R174 r2: original merged payload of pending/failed batches, keyed by deterministic messageId for exact retry. */
   private batchPayloads = new Map<string, string>();
   /**
-   * R174 r4 #2/#4: original submittedAt per reused deterministic messageId. Whenever an attempt ID is presented
-   * again (failed retry, orphan recovery, or an earlier edited payload ID revisited), the outgoing text must be
-   * byte-identical to the first attempt: messageIdSame === true => textByteIdentical === true.
+   * R174 r4 #2/#4 & r5 R4-H05: bounded FIFO history (max 256) mapping an actual sent messageId to its
+   * original submittedAt, paired with a bounded alias map (max 256) from deterministic baseId -> latest
+   * collision-safe suffixed messageId while still tracked in history.
+   *
+   * Strict invariant:
+   *  - A deterministic baseId is reused ONLY when its original submittedAt is provably known (from current
+   *    persisted card submission OR from attemptSubmittedAtHistory).
+   *  - When both lookups miss on a retry/edit/revisit (any card already carries a prior submission), we NEVER
+   *    reuse baseId with a fresh timestamp; instead we allocate a unique suffixed `${baseId}-r-${nonce}` paired
+   *    with `now` and record it in both bounded maps.
+   *  - Brand-new first-ever submissions (all cards have submission === null) use the clean deterministic baseId
+   *    so legacy single-card `session-workbench:choices:a:c` and fresh batch routing stay untouched.
    */
   private attemptSubmittedAtHistory = new Map<string, number>();
+  private attemptMessageIdAlias = new Map<string, string>();
+  private attemptNoncePrefix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  private attemptNonceSeq = 0;
   /** R174 r3: per-agent latest concrete batch attempt (sending / failed / confirmed-pending-persist). */
   private batchRuntimeByAgent = new Map<string, BatchRuntimeState>();
   private batchAttemptSeq = 0;
@@ -587,10 +599,71 @@ export class ChoiceService {
     if (existing !== undefined) return existing;
     if (this.attemptSubmittedAtHistory.size >= 256) {
       const oldest = this.attemptSubmittedAtHistory.keys().next().value as string | undefined;
-      if (oldest !== undefined) this.attemptSubmittedAtHistory.delete(oldest);
+      if (oldest !== undefined) {
+        this.attemptSubmittedAtHistory.delete(oldest);
+        for (const [baseId, aliasId] of this.attemptMessageIdAlias) {
+          if (aliasId === oldest) { this.attemptMessageIdAlias.delete(baseId); break; }
+        }
+      }
     }
     this.attemptSubmittedAtHistory.set(messageId, submittedAt);
     return submittedAt;
+  }
+
+  private rememberAttemptAlias(baseId: string, actualId: string): void {
+    if (baseId === actualId) return;
+    if (this.attemptMessageIdAlias.has(baseId)) {
+      this.attemptMessageIdAlias.delete(baseId);
+    } else if (this.attemptMessageIdAlias.size >= 256) {
+      const oldest = this.attemptMessageIdAlias.keys().next().value as string | undefined;
+      if (oldest !== undefined) this.attemptMessageIdAlias.delete(oldest);
+    }
+    this.attemptMessageIdAlias.set(baseId, actualId);
+  }
+
+  private allocateCollisionSafeAttemptId(baseId: string): string {
+    // `-r-` keeps follow-up IDs within the allowed [A-Za-z0-9_-] suffix alphabet after the last colon.
+    const nonce = `${this.attemptNoncePrefix}-${(++this.attemptNonceSeq).toString(36)}`;
+    return `${baseId}-r-${nonce}`;
+  }
+
+  /**
+   * R174 r5 R4-H05: single authority resolving (messageId, submittedAt) for both single-card and batch paths.
+   *  1) persisted match (current failed/pending card still carries base or its `-r-` replacement)
+   *     => reuse persisted id + original submittedAt;
+   *  2) baseId (or its tracked `-r-` alias) still in bounded attemptSubmittedAtHistory
+   *     => reuse tracked id + original submittedAt;
+   *  3) both lookups miss AND any card already had a prior submission (evicted history or post-restart revisit)
+   *     => NEVER reuse baseId; allocate a fresh collision-safe `${baseId}-r-${nonce}` paired with `now`;
+   *  4) brand-new first-ever submission => use clean deterministic baseId with `now`.
+   */
+  private resolveAttemptIdentity(
+    baseId: string,
+    persisted: { messageId: string; submittedAt: number } | undefined,
+    now: number,
+    hasPriorSubmission: boolean,
+  ): { messageId: string; submittedAt: number } {
+    if (persisted && (persisted.messageId === baseId || persisted.messageId.startsWith(`${baseId}-r-`))) {
+      const submittedAt = this.rememberAttemptTimestamp(persisted.messageId, persisted.submittedAt);
+      this.rememberAttemptAlias(baseId, persisted.messageId);
+      return { messageId: persisted.messageId, submittedAt };
+    }
+    const trackedBaseAt = this.attemptSubmittedAtHistory.get(baseId);
+    if (trackedBaseAt !== undefined) return { messageId: baseId, submittedAt: trackedBaseAt };
+    const aliasId = this.attemptMessageIdAlias.get(baseId);
+    if (aliasId !== undefined) {
+      const aliasAt = this.attemptSubmittedAtHistory.get(aliasId);
+      if (aliasAt !== undefined) return { messageId: aliasId, submittedAt: aliasAt };
+      this.attemptMessageIdAlias.delete(baseId);
+    }
+    if (hasPriorSubmission) {
+      const freshId = this.allocateCollisionSafeAttemptId(baseId);
+      const submittedAt = this.rememberAttemptTimestamp(freshId, now);
+      this.rememberAttemptAlias(baseId, freshId);
+      return { messageId: freshId, submittedAt };
+    }
+    const submittedAt = this.rememberAttemptTimestamp(baseId, now);
+    return { messageId: baseId, submittedAt };
   }
 
   async submit(agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note?: string, stageHooks?: ChoiceSubmitStageHooks): Promise<ChoiceCardView> {
@@ -629,15 +702,20 @@ export class ChoiceService {
           && card.submission.selectedIds.length === normalized.effectiveSelected.length
           && card.submission.selectedIds.every((id, index) => id === normalized.effectiveSelected[index])
           && priorNote === normalized.cleanNote;
-        const retryMessageId = sameAsPrior
-          ? card.submission.messageId
-          : choiceBatchSubmitMessageId(agentId, [{
-              cardId, actionId: normalized.actionId, selectedIds: normalized.effectiveSelected,
-              ...(normalized.cleanNote.length > 0 ? { note: normalized.cleanNote } : {}),
-            }], undefined, undefined, { forcePayloadKey: true });
-        const retrySubmittedAt = sameAsPrior
-          ? this.rememberAttemptTimestamp(retryMessageId, card.submission.submittedAt)
-          : this.rememberAttemptTimestamp(retryMessageId, now);
+        const retryIdentity = sameAsPrior
+          ? { messageId: card.submission.messageId, submittedAt: this.rememberAttemptTimestamp(card.submission.messageId, card.submission.submittedAt) }
+          : (() => {
+              const baseId = choiceBatchSubmitMessageId(agentId, [{
+                cardId, actionId: normalized.actionId, selectedIds: normalized.effectiveSelected,
+                ...(normalized.cleanNote.length > 0 ? { note: normalized.cleanNote } : {}),
+              }], undefined, undefined, { forcePayloadKey: true });
+              const persisted = card.submission.messageId === baseId || card.submission.messageId.startsWith(`${baseId}-r-`)
+                ? { messageId: card.submission.messageId, submittedAt: card.submission.submittedAt }
+                : undefined;
+              return this.resolveAttemptIdentity(baseId, persisted, now, true);
+            })();
+        const retryMessageId = retryIdentity.messageId;
+        const retrySubmittedAt = retryIdentity.submittedAt;
         const retrySubmission: ChoiceSubmission = {
           action: normalized.actionId,
           selectedIds: [...normalized.effectiveSelected],
@@ -666,13 +744,13 @@ export class ChoiceService {
       if (!(card.expiresAt > now)) throw new Error(`卡片 ${cardId} 已过期，不可提交`);
       const normalized = normalizeSubmissionInput(card, cardId, actionId, selectedIds, note);
       const { effectiveSelected, cleanNote } = normalized;
-      const submittedAt = this.rememberAttemptTimestamp(messageId, now);
+      const freshIdentity = this.resolveAttemptIdentity(messageId, undefined, now, false);
       const submission: ChoiceSubmission = {
         action: actionId,
         selectedIds: effectiveSelected,
         ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
-        messageId,
-        submittedAt,
+        messageId: freshIdentity.messageId,
+        submittedAt: freshIdentity.submittedAt,
         delivery: "pending",
         sendFailed: false,
       };
@@ -873,8 +951,8 @@ export class ChoiceService {
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected, ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
       }));
       const hasText = typeof inputText === "string" && inputText.trim().length > 0;
-      let messageId: string;
       const priorOnly = items.length === 1 ? doc.cards[items[0]!.cardId]?.submission : undefined;
+      let retryIdentity: { messageId: string; submittedAt: number };
       if (items.length === 1 && !hasText && priorOnly && choiceDeliveryOf(priorOnly) !== "sent") {
         const draft = drafts[0]!;
         const priorNote = typeof priorOnly.note === "string" ? priorOnly.note.trim() : "";
@@ -882,20 +960,31 @@ export class ChoiceService {
           && priorOnly.selectedIds.length === draft.effectiveSelected.length
           && priorOnly.selectedIds.every((id, index) => id === draft.effectiveSelected[index])
           && priorNote === draft.cleanNote;
-        messageId = sameAsPrior
-          ? priorOnly.messageId
-          : choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, { forcePayloadKey: true });
+        if (sameAsPrior) {
+          retryIdentity = { messageId: priorOnly.messageId, submittedAt: this.rememberAttemptTimestamp(priorOnly.messageId, priorOnly.submittedAt) };
+        } else {
+          const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, undefined, { forcePayloadKey: true });
+          const persisted = priorOnly.messageId === baseId || priorOnly.messageId.startsWith(`${baseId}-r-`)
+            ? { messageId: priorOnly.messageId, submittedAt: priorOnly.submittedAt }
+            : undefined;
+          retryIdentity = this.resolveAttemptIdentity(baseId, persisted, now, true);
+        }
       } else {
-        messageId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
+        const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
+        const priorSubs = drafts.map(draft => draft.original.submission);
+        const hasPriorSubmission = priorSubs.some(prior => prior !== null);
+        let persisted: { messageId: string; submittedAt: number } | undefined;
+        if (priorSubs.length === drafts.length && priorSubs.every((prior): prior is ChoiceSubmission => Boolean(prior) && choiceDeliveryOf(prior!) !== "sent")) {
+          const first = priorSubs[0]!;
+          const allSameAttempt = priorSubs.every(prior => prior!.messageId === first.messageId && prior!.submittedAt === first.submittedAt);
+          if (allSameAttempt && (first.messageId === baseId || first.messageId.startsWith(`${baseId}-r-`))) {
+            persisted = { messageId: first.messageId, submittedAt: first.submittedAt };
+          }
+        }
+        retryIdentity = this.resolveAttemptIdentity(baseId, persisted, now, hasPriorSubmission);
       }
-      // R174 r4 #2: if this deterministic messageId was already persisted by an earlier attempt (failed retry,
-      // orphan pending, or a payload ID revisited after edits), reuse its original submittedAt so every fenced
-      // block JSON and the full outgoing text stay byte-identical to that attempt. Only a brand-new ID uses now.
-      const matchingPriorSubmissions = drafts
-        .map(draft => draft.original.submission)
-        .filter((prior): prior is ChoiceSubmission => Boolean(prior) && choiceDeliveryOf(prior!) !== "sent" && prior!.messageId === messageId);
-      const originalSubmittedAt = matchingPriorSubmissions.length > 0 ? matchingPriorSubmissions[0]!.submittedAt : undefined;
-      const attemptSubmittedAt = this.rememberAttemptTimestamp(messageId, originalSubmittedAt ?? now);
+      const messageId = retryIdentity.messageId;
+      const attemptSubmittedAt = retryIdentity.submittedAt;
       const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
       const recordedCards: StoredChoiceCard[] = [];
       const submissions: ChoiceSubmission[] = [];
@@ -1385,6 +1474,7 @@ export class ChoiceService {
     this.inFlight.clear();
     this.batchPayloads.clear();
     this.attemptSubmittedAtHistory.clear();
+    this.attemptMessageIdAlias.clear();
     this.batchRuntimeByAgent.clear();
     this.sendFailureWarned.clear();
     this.recoveryWarned.clear();

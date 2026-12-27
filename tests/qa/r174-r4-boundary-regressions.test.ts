@@ -5,7 +5,7 @@ import {
   CHOICES_METADATA_KEY, buildChoiceBatchSubmitMessage, choiceBatchSubmitMessageId, choiceSubmitMessageId,
   type ChoicesDoc, type ChoiceSubmission, type StoredChoiceCard,
 } from "../../shared/choices.ts";
-import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
+import { QA_TOPICS_METADATA_KEY, deriveReview, parseQaDocStrict, parseQaFollowupMessageId, type QaDoc, type QaTopic } from "../../shared/qa-contract.ts";
 
 /**
  * R174 r4 surgical boundary audit (company-laptop 89dcd2ec re-review of f2ed6d18):
@@ -320,4 +320,170 @@ test("R174-r4 #4 legacy choices.submit send_failed 编辑：改 action/selectedI
     assert.equal((persisted as any).delivery, "sent");
     assert.equal(persisted.sendFailed, false);
   } finally { await h.dispose(); }
+});
+
+test("R174-r5 R4-H05 批量路径：窗口内重访同号逐字节一致；256 条 FIFO 淘汰后双 miss 重访绝不复用旧号配新时间戳，换新号且不破坏 qa:follow 路由，立即重试同新号逐字节一致", async () => {
+  let now = NOW0;
+  const h = await createQaHarness({ now: () => now });
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const { topics, cards } = batchScenario();
+    seed(h, topics, cards, 0);
+    now += 100;
+    const itemsFor = (note: string) => [
+      { cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note },
+      { cardId: "c-2", actionId: "confirm", selectedIds: ["b"] },
+    ];
+    const sendBatch = async (note: string, fail: boolean) => {
+      if (fail) h.paseo.failNextSend(`R5-H05 batch fail ${note}`);
+      return h.choices.submitBatchForQa(h.paseo.api as any, "a1", itemsFor(note), "R5-H05 专注页补充说明", { followTopicId: "qa-2" });
+    };
+    const targetNote = "R5-H05-BATCH-ORIGINAL-TARGET";
+    const originalOutcome = await sendBatch(targetNote, true);
+    assert.equal(originalOutcome.ok, false, "original target attempt fails deterministically and stays persisted failed");
+    assert.equal(h.paseo.calls.send.length, 1);
+    const originalSend = { ...h.paseo.calls.send[0]! };
+    const originalMessageId = originalSend.messageId!;
+    const originalText = originalSend.text;
+    assert.equal(parseQaFollowupMessageId(originalMessageId), "qa-2", "original batch follow messageId matches qa:follow route");
+    assert.ok(originalText.includes(targetNote));
+
+    // Branch 3: within the 256-entry window, switch to another payload then revisit target -> same id + byte-identical text.
+    const detour = await sendBatch("R5-H05-BATCH-WINDOW-DETOUR", true);
+    assert.equal(detour.ok, false);
+    await sleep(5);
+    now += 1_000;
+    const inWindowRevisit = await sendBatch(targetNote, true);
+    assert.equal(inWindowRevisit.ok, false);
+    const inWindowSend = h.paseo.calls.send[2]!;
+    assert.equal(inWindowSend.messageId, originalMessageId, "within 256 window revisit reuses original deterministic messageId");
+    assert.equal(inWindowSend.text, originalText, "within 256 window revisit keeps original submittedAt (byte-identical)");
+
+    // Branch 4: push 256 OTHER distinct deterministic payload IDs through the bounded FIFO history to evict target.
+    for (let i = 0; i < 256; i += 1) {
+      const padOutcome = await sendBatch(`R5-H05-BATCH-PAD-${String(i).padStart(3, "0")}`, true);
+      assert.equal(padOutcome.ok, false, `pad ${i} fails and records its own deterministic id/timestamp`);
+    }
+    assert.equal(h.paseo.calls.send.length, 259, "target + detour + in-window revisit + 256 distinct pad attempts");
+    const persistedBeforeRevisit = readState(h).choices;
+    assert.ok(persistedBeforeRevisit.cards["c-1"]!.submission!.messageId !== originalMessageId, "current persisted card points to the latest pad, not original target");
+    await sleep(5);
+    now += 50_000;
+    // Revisit the original payload after its history entry was evicted; fail once to verify immediate retry identity.
+    const revisitOutcome = await sendBatch(targetNote, true);
+    assert.equal(revisitOutcome.ok, false);
+    assert.equal(h.paseo.calls.send.length, 260);
+    const revisitSend = { ...h.paseo.calls.send[259]! };
+    const sameMessageId = revisitSend.messageId === originalMessageId;
+    const byteIdenticalToOriginal = revisitSend.text === originalText;
+    assert.ok(!sameMessageId || byteIdenticalToOriginal, `R4-H05 regression: reused evicted messageId ${originalMessageId} with different timestamp/text; sameId=${sameMessageId} byteIdentical=${byteIdenticalToOriginal}`);
+    assert.notEqual(revisitSend.messageId, originalMessageId, "dual miss after eviction MUST allocate a brand-new collision-safe messageId");
+    assert.equal(parseQaFollowupMessageId(revisitSend.messageId!), "qa-2", "collision-safe suffix keeps qa:follow route regex intact");
+    assert.ok(revisitSend.text.includes(targetNote));
+    assert.ok(revisitSend.text.includes(`"messageId":${JSON.stringify(revisitSend.messageId)}`), "new id paired in fresh payload");
+
+    // Immediately retry the same revisited payload: must reuse the NEW id from the failed revisit with byte-identical text.
+    await sleep(5);
+    now += 1_000;
+    const immediateRetry = await sendBatch(targetNote, false);
+    assert.equal(immediateRetry.ok, true, JSON.stringify(immediateRetry));
+    assert.equal(h.paseo.calls.send.length, 261);
+    const retrySend = { ...h.paseo.calls.send[260]! };
+    assert.equal(retrySend.messageId, revisitSend.messageId, "immediate retry reuses whichever id the revisit persisted");
+    assert.equal(retrySend.text, revisitSend.text, "immediate retry of the new id is byte-identical (same submittedAt)");
+    const finalChoices = readState(h).choices;
+    for (const id of ["c-1", "c-2"]) {
+      assert.equal(finalChoices.cards[id]!.submission!.messageId, retrySend.messageId);
+      assert.equal(finalChoices.cards[id]!.submission!.delivery, "sent");
+      assert.equal(finalChoices.cards[id]!.submission!.sendFailed, false);
+    }
+    assert.equal(finalChoices.cards["c-1"]!.submission!.note, targetNote);
+  } finally {
+    console.warn = originalWarn;
+    await h.dispose();
+  }
+});
+
+test("R174-r5 R4-H05 单卡路径：窗口内重访同号逐字节一致；256 条 FIFO 淘汰后双 miss 重访旧载荷绝不复用旧号配新时间戳，换新号且立即重试同新号逐字节一致", async () => {
+  let now = NOW0;
+  const h = await createQaHarness({ now: () => now });
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    seed(h, [], [card("c-1", { title: "R5-H05 单卡容量淘汰目标" })], 0);
+    now += 100;
+    const submitSingle = async (note: string, fail: boolean, actionId = "confirm", selectedIds: string[] = ["a"]) => {
+      if (fail) h.paseo.failNextSend(`R5-H05 single fail ${note}`);
+      return h.choices.submitForQa(h.paseo.api as any, "a1", "c-1", actionId, selectedIds, note, {});
+    };
+    // First fresh attempt uses the legacy deterministic single-card id and occupies one FIFO slot.
+    const seededFail = await submitSingle("R5-H05-SINGLE-SEED", true);
+    assert.equal(seededFail.state, "send_failed");
+    assert.equal(h.paseo.calls.send.length, 1);
+    assert.equal(h.paseo.calls.send[0]!.messageId, choiceSubmitMessageId("a1", "c-1"), "fresh single card keeps legacy deterministic id");
+    // Edited target payload gets its own payload-bound id; fail it so it becomes the historical target.
+    const targetNote = "R5-H05-SINGLE-ORIGINAL-TARGET";
+    const targetFail = await submitSingle(targetNote, true);
+    assert.equal(targetFail.state, "send_failed");
+    assert.equal(h.paseo.calls.send.length, 2);
+    const originalSend = { ...h.paseo.calls.send[1]! };
+    const originalMessageId = originalSend.messageId!;
+    const originalText = originalSend.text;
+    assert.ok(originalText.includes(targetNote));
+    assert.notEqual(originalMessageId, choiceSubmitMessageId("a1", "c-1"), "edited target uses its payload-bound id");
+
+    // Branch 3: within 256 window, edit away then revisit target -> reuses exact same id + original submittedAt.
+    const detour = await submitSingle("R5-H05-SINGLE-WINDOW-DETOUR", true);
+    assert.equal(detour.state, "send_failed");
+    await sleep(5);
+    now += 1_000;
+    const inWindowRevisit = await submitSingle(targetNote, true);
+    assert.equal(inWindowRevisit.state, "send_failed");
+    const inWindowSend = h.paseo.calls.send[3]!;
+    assert.equal(inWindowSend.messageId, originalMessageId, "within 256 window single revisit reuses tracked id");
+    assert.equal(inWindowSend.text, originalText, "within 256 window single revisit stays byte-identical");
+
+    // Branch 4: 256 more distinct edited payloads evict the target from the 256-entry FIFO.
+    for (let i = 0; i < 256; i += 1) {
+      const padFail = await submitSingle(`R5-H05-SINGLE-PAD-${String(i).padStart(3, "0")}`, true);
+      assert.equal(padFail.state, "send_failed", `single pad ${i} persisted failed`);
+    }
+    assert.equal(h.paseo.calls.send.length, 260, "seed + target + detour + in-window revisit + 256 distinct pad attempts");
+    const persistedBeforeRevisit = readState(h).choices.cards["c-1"]!.submission!;
+    assert.ok(persistedBeforeRevisit.messageId !== originalMessageId, "current persisted single card points to latest pad, not evicted target");
+    assert.equal((persistedBeforeRevisit as any).delivery, "failed");
+    await sleep(5);
+    now += 50_000;
+    const revisit = await submitSingle(targetNote, true);
+    assert.equal(revisit.state, "send_failed");
+    assert.equal(h.paseo.calls.send.length, 261);
+    const revisitSend = { ...h.paseo.calls.send[260]! };
+    const sameMessageId = revisitSend.messageId === originalMessageId;
+    const byteIdenticalToOriginal = revisitSend.text === originalText;
+    assert.ok(!sameMessageId || byteIdenticalToOriginal, `R4-H05 legacy single regression: reused evicted messageId ${originalMessageId} with different timestamp/text; sameId=${sameMessageId} byteIdentical=${byteIdenticalToOriginal}`);
+    assert.notEqual(revisitSend.messageId, originalMessageId, "dual miss after eviction MUST allocate a brand-new collision-safe single-card messageId");
+    assert.ok(revisitSend.text.includes(targetNote));
+    assert.ok(revisitSend.text.includes(`"messageId":${JSON.stringify(revisitSend.messageId)}`), "new single id paired in fresh payload");
+
+    // Immediate retry of the revisited payload reuses the NEW id+timestamp persisted by the failed revisit, byte-identical.
+    await sleep(5);
+    now += 1_000;
+    const immediateRetry = await submitSingle(targetNote, false);
+    assert.equal(immediateRetry.state, "submitted", JSON.stringify(immediateRetry));
+    assert.equal(h.paseo.calls.send.length, 262);
+    const retrySend = { ...h.paseo.calls.send[261]! };
+    assert.equal(retrySend.messageId, revisitSend.messageId, "immediate single retry reuses whichever id the revisit persisted");
+    assert.equal(retrySend.text, revisitSend.text, "immediate single retry of the new id is byte-identical (same submittedAt)");
+    const finalSubmission = readState(h).choices.cards["c-1"]!.submission!;
+    assert.equal(finalSubmission.messageId, retrySend.messageId);
+    assert.equal(finalSubmission.action, "confirm");
+    assert.deepEqual(finalSubmission.selectedIds, ["a"]);
+    assert.equal(finalSubmission.note, targetNote);
+    assert.equal((finalSubmission as any).delivery, "sent");
+    assert.equal(finalSubmission.sendFailed, false);
+  } finally {
+    console.warn = originalWarn;
+    await h.dispose();
+  }
 });
