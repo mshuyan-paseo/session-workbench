@@ -33,7 +33,8 @@
     "test:r174-curated-qa-browser": "node tests/r174-curated-qa-browser.mjs",
     "test:r174-r2-focus-retention-browser": "node tests/r174-r2-focus-retention-browser.mjs",
     "test:r174-r3-audit-browser": "node tests/r174-r3-audit-browser.mjs",
-    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser"
+    "test:r174-r4-audit-browser": "node tests/r174-r4-audit-browser.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser && npm run test:r174-r4-audit-browser"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",

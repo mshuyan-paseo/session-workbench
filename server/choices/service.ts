@@ -150,6 +150,45 @@ interface TransitionResult {
 }
 
 /**
+ * R174 r4 #4: single-card submit and batch submitBatch share the exact same normalization/validation for
+ * (action, selectedIds, note). Used both for first submissions and send_failed edited retries.
+ */
+function normalizeSubmissionInput(
+  card: StoredChoiceCard,
+  cardId: string,
+  actionId: string,
+  selectedIds: readonly string[],
+  note?: string,
+): { actionId: string; effectiveSelected: string[]; cleanNote: string } {
+  const action = card.actions.find(a => a.id === actionId);
+  if (!action) throw new Error(`动作 ${actionId} 不存在于卡片 ${cardId}`);
+  const itemIds = new Set(card.items.map(i => i.id));
+  for (const id of selectedIds) {
+    if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${cardId}`);
+  }
+  const mode = card.mode ?? "multi";
+  const cleanNote = typeof note === "string" ? note.trim().slice(0, MAX_NOTE_LENGTH) : "";
+  const submits = actionSubmitsSelections(action);
+  let effectiveSelected: string[];
+  if (mode === "text") {
+    if (submits && (card.noteRequired ?? true) && cleanNote.length === 0) {
+      throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
+    }
+    effectiveSelected = [];
+  } else {
+    if (mode === "single" && selectedIds.length > 1) {
+      throw new Error(`单选卡片 ${cardId} 最多只能选择 1 项`);
+    }
+    // 服务端拦截零勾选（不只客户端禁用）：提交类动作必须至少勾选一项。
+    if (submits && selectedIds.length === 0) {
+      throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
+    }
+    effectiveSelected = submits ? [...selectedIds] : [];
+  }
+  return { actionId, effectiveSelected, cleanNote };
+}
+
+/**
  * 会话确认卡片服务（R50 三模式统一 + 按卡撤回 + TTL + R110 可恢复发件状态机）：
  * 官方 agent.metadata 串行事务，首写获胜 + 确定性 messageId 幂等。
  * 提交采用严格两阶段（S-03 + R110）：
@@ -177,6 +216,12 @@ export class ChoiceService {
   private inFlight = new Map<string, DeliveryAttempt>();
   /** R174 r2: original merged payload of pending/failed batches, keyed by deterministic messageId for exact retry. */
   private batchPayloads = new Map<string, string>();
+  /**
+   * R174 r4 #2/#4: original submittedAt per reused deterministic messageId. Whenever an attempt ID is presented
+   * again (failed retry, orphan recovery, or an earlier edited payload ID revisited), the outgoing text must be
+   * byte-identical to the first attempt: messageIdSame === true => textByteIdentical === true.
+   */
+  private attemptSubmittedAtHistory = new Map<string, number>();
   /** R174 r3: per-agent latest concrete batch attempt (sending / failed / confirmed-pending-persist). */
   private batchRuntimeByAgent = new Map<string, BatchRuntimeState>();
   private batchAttemptSeq = 0;
@@ -537,6 +582,17 @@ export class ChoiceService {
   }
 
   /** 提交：首写获胜、幂等、send 失败可重试（messageId 不变）；两阶段落盘/外发，RPC 返回即状态已落盘。 */
+  private rememberAttemptTimestamp(messageId: string, submittedAt: number): number {
+    const existing = this.attemptSubmittedAtHistory.get(messageId);
+    if (existing !== undefined) return existing;
+    if (this.attemptSubmittedAtHistory.size >= 256) {
+      const oldest = this.attemptSubmittedAtHistory.keys().next().value as string | undefined;
+      if (oldest !== undefined) this.attemptSubmittedAtHistory.delete(oldest);
+    }
+    this.attemptSubmittedAtHistory.set(messageId, submittedAt);
+    return submittedAt;
+  }
+
   async submit(agentId: string, cardId: string, actionId: string, selectedIds: readonly string[], note?: string, stageHooks?: ChoiceSubmitStageHooks): Promise<ChoiceCardView> {
     // ---------- 阶段 1：短事务（只做校验 + 只落盘 pending；登记/合并进程内在途 attempt），不 await send ----------
     const prepared = await this.store.transaction(agentId, async (): Promise<PreparedSubmit> => {
@@ -563,8 +619,34 @@ export class ChoiceService {
           this.inFlight.set(key, attempt);
           return { kind: "recover", key, attempt, card, submission: card.submission };
         }
-        // 失败态重试：复用同一 messageId 与原提交内容，先只在事务内恢复为 pending 再锁外重发。
-        const retrySubmission: ChoiceSubmission = { ...card.submission, delivery: "pending", sendFailed: false };
+        // R174 r4 #4: send_failed retry follows the exact same rules as batch submit:
+        //  - changed (action, selectedIds, note) => brand-new deterministic messageId + fresh submittedAt + new payload;
+        //  - unchanged triple => reuse old messageId AND old submittedAt, so the host receives byte-identical text
+        //    (messageIdSame === true => textByteIdentical === true) and deterministic-ID fingerprint idempotency holds.
+        const normalized = normalizeSubmissionInput(card, cardId, actionId, selectedIds, note);
+        const priorNote = typeof card.submission.note === "string" ? card.submission.note.trim() : "";
+        const sameAsPrior = card.submission.action === normalized.actionId
+          && card.submission.selectedIds.length === normalized.effectiveSelected.length
+          && card.submission.selectedIds.every((id, index) => id === normalized.effectiveSelected[index])
+          && priorNote === normalized.cleanNote;
+        const retryMessageId = sameAsPrior
+          ? card.submission.messageId
+          : choiceBatchSubmitMessageId(agentId, [{
+              cardId, actionId: normalized.actionId, selectedIds: normalized.effectiveSelected,
+              ...(normalized.cleanNote.length > 0 ? { note: normalized.cleanNote } : {}),
+            }], undefined, undefined, { forcePayloadKey: true });
+        const retrySubmittedAt = sameAsPrior
+          ? this.rememberAttemptTimestamp(retryMessageId, card.submission.submittedAt)
+          : this.rememberAttemptTimestamp(retryMessageId, now);
+        const retrySubmission: ChoiceSubmission = {
+          action: normalized.actionId,
+          selectedIds: [...normalized.effectiveSelected],
+          ...(normalized.cleanNote.length > 0 ? { note: normalized.cleanNote } : {}),
+          messageId: retryMessageId,
+          submittedAt: retrySubmittedAt,
+          delivery: "pending",
+          sendFailed: false,
+        };
         const retryCard: StoredChoiceCard = { ...card, submission: retrySubmission };
         const retryDoc: ChoicesDoc = { ...doc, cards: { ...doc.cards, [cardId]: retryCard }, updatedAt: now };
         const retryExtra = await stageHooks?.augmentStageOne?.(retryDoc, retryCard, retrySubmission, now);
@@ -582,37 +664,15 @@ export class ChoiceService {
 
       // 首次提交：校验过期/动作/条目/模式；提交类语义统一走 actionSubmitsSelections。
       if (!(card.expiresAt > now)) throw new Error(`卡片 ${cardId} 已过期，不可提交`);
-      const action = card.actions.find(a => a.id === actionId);
-      if (!action) throw new Error(`动作 ${actionId} 不存在于卡片 ${cardId}`);
-      const itemIds = new Set(card.items.map(i => i.id));
-      for (const id of selectedIds) {
-        if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${cardId}`);
-      }
-      const mode = card.mode ?? "multi";
-      const cleanNote = typeof note === "string" ? note.trim().slice(0, MAX_NOTE_LENGTH) : "";
-      const submits = actionSubmitsSelections(action);
-      let effectiveSelected: string[];
-      if (mode === "text") {
-        if (submits && (card.noteRequired ?? true) && cleanNote.length === 0) {
-          throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
-        }
-        effectiveSelected = [];
-      } else {
-        if (mode === "single" && selectedIds.length > 1) {
-          throw new Error(`单选卡片 ${cardId} 最多只能选择 1 项`);
-        }
-        // 服务端拦截零勾选（不只客户端禁用）：提交类动作必须至少勾选一项。
-        if (submits && selectedIds.length === 0) {
-          throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
-        }
-        effectiveSelected = submits ? [...selectedIds] : [];
-      }
+      const normalized = normalizeSubmissionInput(card, cardId, actionId, selectedIds, note);
+      const { effectiveSelected, cleanNote } = normalized;
+      const submittedAt = this.rememberAttemptTimestamp(messageId, now);
       const submission: ChoiceSubmission = {
         action: actionId,
         selectedIds: effectiveSelected,
         ...(cleanNote.length > 0 ? { note: cleanNote } : {}),
         messageId,
-        submittedAt: now,
+        submittedAt,
         delivery: "pending",
         sendFailed: false,
       };
@@ -704,6 +764,25 @@ export class ChoiceService {
   private async reconcileBatchLateSuccess(agentId: string, state: BatchRuntimeState): Promise<void> {
     if (this.disposed) return;
     if (state.phase !== "sending" && state.phase !== "failed") return;
+    // R174 r4 #1: strict ownership double-check BEFORE any mutation/map write/hook invocation.
+    //  a) runtime must still point to this exact timed-out attempt (a newer edited attempt supersedes it);
+    //  b) every persisted card in the batch must still carry this stale messageId (not re-edited/re-numbered).
+    const currentRuntime = this.batchRuntimeByAgent.get(agentId);
+    if (!currentRuntime || currentRuntime !== state || currentRuntime.attemptId !== state.attemptId || currentRuntime.messageId !== state.messageId) return;
+    let fresh: ChoicesDoc | null;
+    try {
+      fresh = await this.store.readDoc(agentId);
+    } catch {
+      return;
+    }
+    if (!fresh || fresh.archivedAt !== null) return;
+    for (const card of state.cards) {
+      const persisted = fresh.cards[card.cardId];
+      if (!persisted?.submission || persisted.submission.messageId !== state.messageId) return;
+    }
+    // Re-check runtime after the await: a new attempt may have been staged while we were reading persistence.
+    const again = this.batchRuntimeByAgent.get(agentId);
+    if (this.disposed || again !== state || (state.phase !== "sending" && state.phase !== "failed")) return;
     state.phase = "confirmed_pending_persist";
     this.batchRuntimeByAgent.set(agentId, state);
     await this.retryConfirmedBatch(agentId, state, state.hooks);
@@ -809,6 +888,14 @@ export class ChoiceService {
       } else {
         messageId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
       }
+      // R174 r4 #2: if this deterministic messageId was already persisted by an earlier attempt (failed retry,
+      // orphan pending, or a payload ID revisited after edits), reuse its original submittedAt so every fenced
+      // block JSON and the full outgoing text stay byte-identical to that attempt. Only a brand-new ID uses now.
+      const matchingPriorSubmissions = drafts
+        .map(draft => draft.original.submission)
+        .filter((prior): prior is ChoiceSubmission => Boolean(prior) && choiceDeliveryOf(prior!) !== "sent" && prior!.messageId === messageId);
+      const originalSubmittedAt = matchingPriorSubmissions.length > 0 ? matchingPriorSubmissions[0]!.submittedAt : undefined;
+      const attemptSubmittedAt = this.rememberAttemptTimestamp(messageId, originalSubmittedAt ?? now);
       const cards: Record<string, StoredChoiceCard> = { ...doc.cards };
       const recordedCards: StoredChoiceCard[] = [];
       const submissions: ChoiceSubmission[] = [];
@@ -818,7 +905,7 @@ export class ChoiceService {
           selectedIds: [...draft.effectiveSelected],
           ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
           messageId,
-          submittedAt: now,
+          submittedAt: attemptSubmittedAt,
           delivery: "pending",
           sendFailed: false,
         };
@@ -879,7 +966,9 @@ export class ChoiceService {
           finalViews = failed.views;
           if (state.phase === "sending") {
             state.phase = "failed";
-            if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.delete(agentId);
+            // Keep the failed runtime as the ownership marker for this attempt. A late transport success may
+            // converge only while this exact runtime is still current; a new edited attempt replaces it.
+            if (this.batchRuntimeByAgent.get(agentId) === state) this.batchRuntimeByAgent.set(agentId, state);
           }
           return {
             ok: false, delivery: "failed", messageId: state.messageId, text: state.text, views: failed.views,
@@ -940,6 +1029,7 @@ export class ChoiceService {
         const sentCards: StoredChoiceCard[] = [];
         const sentSubs: ChoiceSubmission[] = [];
         let changed = false;
+        let matched = 0;
         for (let i = 0; i < fallbackCards.length; i += 1) {
           const cardId = fallbackCards[i]!.cardId;
           const freshCard = fresh.cards[cardId];
@@ -954,6 +1044,7 @@ export class ChoiceService {
             sentSubs.push(current ?? fallbackSubmissions[i]!);
             continue;
           }
+          matched += 1;
           if (choiceDeliveryOf(current) === "sent") {
             sentCards.push(freshCard);
             sentSubs.push(current);
@@ -966,7 +1057,9 @@ export class ChoiceService {
           changed = true;
         }
         const next: ChoicesDoc = { ...fresh, cards: nextCards, updatedAt: changed ? now : fresh.updatedAt };
-        const extra = await hooks?.augmentSent?.(next, sentCards, sentSubs, now);
+        // R174 r4 #1 defense-in-depth: QA hooks belong ONLY to a batch whose every card still matches this
+        // exact messageId. A stale callback must never consume QA for newer pending/edited cards.
+        const extra = matched === fallbackCards.length ? await hooks?.augmentSent?.(next, sentCards, sentSubs, now) : undefined;
         if (changed || extra !== undefined) await this.store.writeDocLocked(agentId, next, extra);
         for (let i = 0; i < sentCards.length; i += 1) {
           if (nextCards[sentCards[i]!.cardId] && changed) this.notifyDelivery(agentId, sentCards[i]!.cardId, "sent");
@@ -1291,6 +1384,7 @@ export class ChoiceService {
     await Promise.allSettled(attempts.map(attempt => attempt.promise));
     this.inFlight.clear();
     this.batchPayloads.clear();
+    this.attemptSubmittedAtHistory.clear();
     this.batchRuntimeByAgent.clear();
     this.sendFailureWarned.clear();
     this.recoveryWarned.clear();

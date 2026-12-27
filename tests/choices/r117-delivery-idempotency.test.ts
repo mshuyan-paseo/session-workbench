@@ -88,7 +88,7 @@ test("R117 M-01 failed 重试前先核对：时间线已 accepted → 补记 sen
   let sendCalls = 0;
   const { service } = makeService(paseo, { send: async () => { sendCalls += 1; } });
   try {
-    const out = await service.submit("a1", "c-1", "send_selected", ["opt-b"]);
+    const out = await service.submit("a1", "c-1", "send_selected", ["opt-a"], "保留原说明");
     assert.equal(out.state, "submitted", "重试前核对到 accepted 必须补记 sent，绝不再次外发");
     assert.equal(sendCalls, 0, "已受理消息 zero resend");
     assert.ok(paseo.calls.timelineRefetch.length >= 1, "重试前必须核对宿主时间线");
@@ -108,7 +108,7 @@ test("R117 M-01 failed 重试前先核对：消息仍在宿主 queue → 收敛 
   let sendCalls = 0;
   const { service } = makeService(paseo, { send: async () => { sendCalls += 1; } });
   try {
-    const out = await service.submit("a1", "c-1", "send_selected", ["opt-a"]);
+    const out = await service.submit("a1", "c-1", "send_selected", ["opt-a"], "保留原说明");
     assert.equal(out.state, "submitted", "queue 仍持有原回执说明宿主已接收，补记 sent 不假报失败");
     assert.equal(sendCalls, 0, "queue 命中绝不能再次外发");
     assert.ok(paseo.calls.queueList.length >= 1, "必须核对宿主待发送队列 queue.list");
@@ -259,7 +259,7 @@ test("R117 M-01 真正 absent 后 failed 重试同号外发成功推进 sent", {
     },
   });
   try {
-    const out = await service.submit("a1", "c-1", "send_selected", ["opt-b"]);
+    const out = await service.submit("a1", "c-1", "send_selected", ["opt-a"], "保留原说明");
     assert.equal(out.state, "submitted");
     assert.equal(sendCalls, 1, "时间线与队列均确认 absent 才允许同号重投一次");
     assert.equal((paseo.readDoc("a1")!.cards["c-1"].submission as any).delivery, "sent");

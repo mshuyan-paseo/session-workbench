@@ -13,13 +13,14 @@ import {
   type QaDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
 } from "../../shared/qa-contract.ts";
 import { isQaPureUnread, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
+import { qaAnswersRpc } from "../../shared/qa-answers.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice-card.tsx";
 import { choiceDraftKey, clearChoiceDraft } from "../choices/draft-store.ts";
 import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
 import { QaImageLightbox } from "./qa-image-lightbox.tsx";
 import { useMultilineInputAutosize } from "./use-multiline-input-autosize.ts";
-import { deriveLegacyQaEntries, type LegacyChoiceInboxEntry } from "./qa-model.ts";
+import { deriveLegacyQaEntries, legacyAnswerItemsOf, legacyAnswerTopicId, type LegacyAnswerInboxEntry, type LegacyChoiceInboxEntry } from "./qa-model.ts";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   useKeyboardInset, fontOf, QA_ANNOTATION_OWNER, qaFocusAnnotationMessageId, QaAnnotatedText,
@@ -109,6 +110,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const legacyChoicesRpc = useRpc(choicesRpc);
   const legacyChoicesRpcRef = useRef(legacyChoicesRpc);
   legacyChoicesRpcRef.current = legacyChoicesRpc;
+  // R174 r4 #3: uncovered unread legacy qa-answers share the same curated stream + explicit consumption.
+  const legacyAnswersRpc = useRpc(qaAnswersRpc);
+  const legacyAnswersRpcRef = useRef(legacyAnswersRpc);
+  legacyAnswersRpcRef.current = legacyAnswersRpc;
 
   const metadata = useAgent(resolvedAgentId, (agent: any) => agent?.metadata) as Record<string, unknown> | undefined;
   const annotationWorkspaceId = useAgent(resolvedAgentId, (agent: any) => agent?.workspaceId) as string | undefined;
@@ -158,26 +163,44 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [qaDoc?.review.earliestExpiresAt, qaDoc?.updatedAt]);
 
   const legacyActive = useMemo(() => {
-    if (!qaDoc || qaDoc.archivedAt !== null) return [] as LegacyChoiceInboxEntry[];
-    return deriveLegacyQaEntries(metadata, resolvedAgentId, qaDoc, tickNow).filter((entry): entry is LegacyChoiceInboxEntry => entry.kind === "legacy_choice");
+    if (!qaDoc || qaDoc.archivedAt !== null) return [] as Array<LegacyChoiceInboxEntry | LegacyAnswerInboxEntry>;
+    return deriveLegacyQaEntries(metadata, resolvedAgentId, qaDoc, tickNow);
   }, [metadata, resolvedAgentId, qaDoc, tickNow]);
+  const legacyActiveChoices = legacyActive.filter((entry): entry is LegacyChoiceInboxEntry => entry.kind === "legacy_choice");
+  const legacyActiveAnswers = legacyActive.filter((entry): entry is LegacyAnswerInboxEntry => entry.kind === "legacy_answer");
   const legacySnapshotRef = useRef<Map<string, StoredChoiceCard>>(new Map());
   const [legacyRetainedIds, setLegacyRetainedIds] = useState<string[]>(() => {
     const ids: string[] = [];
-    for (const entry of legacyActive) {
+    for (const entry of legacyActiveChoices) {
       if (!legacySnapshotRef.current.has(entry.cardId)) { legacySnapshotRef.current.set(entry.cardId, entry.card); ids.push(entry.cardId); }
+    }
+    return ids;
+  });
+  const legacyAnswerSnapshotRef = useRef<Map<string, LegacyAnswerInboxEntry>>(new Map());
+  const [legacyAnswerRetainedIds, setLegacyAnswerRetainedIds] = useState<string[]>(() => {
+    const ids: string[] = [];
+    for (const entry of legacyActiveAnswers) {
+      if (!legacyAnswerSnapshotRef.current.has(entry.answerId)) { legacyAnswerSnapshotRef.current.set(entry.answerId, entry); ids.push(entry.answerId); }
     }
     return ids;
   });
   useEffect(() => {
     if (!qaDoc || qaDoc.archivedAt !== null) return;
-    let added = false;
+    let addedCards = false;
+    let addedAnswers = false;
     for (const entry of legacyActive) {
-      if (legacySnapshotRef.current.has(entry.cardId)) continue;
-      legacySnapshotRef.current.set(entry.cardId, entry.card);
-      added = true;
+      if (entry.kind === "legacy_choice") {
+        if (legacySnapshotRef.current.has(entry.cardId)) continue;
+        legacySnapshotRef.current.set(entry.cardId, entry.card);
+        addedCards = true;
+      } else {
+        if (legacyAnswerSnapshotRef.current.has(entry.answerId)) continue;
+        legacyAnswerSnapshotRef.current.set(entry.answerId, entry);
+        addedAnswers = true;
+      }
     }
-    if (added) setLegacyRetainedIds([...legacySnapshotRef.current.keys()]);
+    if (addedCards) setLegacyRetainedIds([...legacySnapshotRef.current.keys()]);
+    if (addedAnswers) setLegacyAnswerRetainedIds([...legacyAnswerSnapshotRef.current.keys()]);
   }, [legacyActive, qaDoc]);
   const legacyVisibleCards = legacyRetainedIds
     .map(id => choicesDoc?.cards[id] ?? legacySnapshotRef.current.get(id))
@@ -219,7 +242,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   }, [qaDoc, choicesDoc, tickNow]);
 
   const visibleEntries = useMemo(() => stream.filter(entry => retainedSetRef.current.has(entry.topicId)), [stream, retainedIds]);
-  const hasFocusContent = visibleEntries.length > 0 || legacyVisibleCards.length > 0;
+  const hasFocusContent = visibleEntries.length > 0 || legacyVisibleCards.length > 0 || legacyAnswerRetainedIds.length > 0;
 
   useEffect(() => {
     if (!hasFocusContent || !runtime || !annotationSession || !annotationScope) return undefined;
@@ -417,6 +440,21 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const pendingCount = allVisiblePending.length;
   const hasPending = pendingCount > 0;
   const filledPending = allVisiblePending.filter(card => cardDrafts[card.cardId]?.filled === true);
+  // R174 r4 #3: retained legacy answers stay in the visit snapshot; consumption is optimistic + authoritative.
+  // qa-answers mark_read removes the item, so a missing current item also means consumed. The namespaced
+  // optimistic key prevents qa-1 answer IDs from colliding with qa-1 v3 topic IDs.
+  const legacyAnswersNow = legacyAnswerItemsOf(metadata, resolvedAgentId);
+  const legacyVisibleAnswerEntries = legacyAnswerRetainedIds
+    .map(answerId => {
+      const entry = legacyAnswerSnapshotRef.current.get(answerId);
+      if (!entry) return null;
+      const current = legacyAnswersNow.find(item => item.answerId === answerId);
+      const optimistic = optimisticRead[legacyAnswerTopicId(answerId)] === true;
+      const consumed = optimistic || !current || current.read === true;
+      return { key: legacyAnswerTopicId(answerId), entry, answer: current ?? entry.answer, consumed };
+    })
+    .filter((item): item is { key: string; entry: LegacyAnswerInboxEntry; answer: LegacyAnswerInboxEntry["answer"]; consumed: boolean } => item !== null);
+  const unreadLegacyAnswers = legacyVisibleAnswerEntries.filter(item => !item.consumed).map(item => item.answer);
   const unreadPureTopics = visibleEntries
     .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !optimisticRead[entry.topicId])
     .map(entry => entry.topic);
@@ -517,7 +555,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewImage | null>(null);
   const sendDisabled = busy !== null || (filledPending.length === 0 && annotationDrafts.length === 0 && followText.trim().length === 0);
-  const readDisabled = busy !== null || unreadPureTopics.length === 0;
+  const readDisabled = busy !== null || (unreadPureTopics.length === 0 && unreadLegacyAnswers.length === 0);
 
   const leave = useCallback(() => {
     try { navigation?.openAgent({ agentId: resolvedAgentId, serverId: hostId }); } catch { /* old host without navigation */ }
@@ -593,6 +631,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     const pureSeqs = visibleEntries.filter(entry => pendingCardsFor(entry.topic).length === 0).map(entry => qaEntrySeqOf(entry.topic));
     const consumeUnreadUpToSeq = pureSeqs.length > 0 ? Math.max(...pureSeqs) : undefined;
     const submittedIds = new Set(cardsPayload.map(card => card.cardId));
+    const legacyAnswersToConsume = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId }));
+    let anyDelivered = false;
     const submitAt = Date.now();
     submitStartedRef.current = true;
     relaxAutoPosition();
@@ -610,6 +650,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           setError(formatDisplayError(res?.error ?? "发送失败"));
           return;
         }
+        anyDelivered = true;
         // R170-r0/r3 CAS discipline: only the frozen sent snapshots are conditionally removed one by one; never scope clear.
         if (withAnnotations && annotationSession && annotationScope) {
           const cleanup = await cleanupSentAnnotationSnapshots(annotationSession, sentDraftSnapshots);
@@ -649,9 +690,25 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             ...prev,
             [payload.cardId]: { action: payload.actionId, selectedIds: [...payload.selectedIds], ...(payload.note !== undefined ? { note: payload.note } : {}), submittedAt: submitAt },
           }));
+          anyDelivered = true;
         } catch (legacyError) {
           setError(formatDisplayError(legacyError));
           break;
+        }
+      }
+      // R174 r4 #3: a successful explicit bottom send also consumes every visible unread legacy answer via its
+      // own legacy qa-answers mark_read write-back (same "随发送显式消费" rule as pure v3 unread).
+      if (anyDelivered && legacyAnswersToConsume.length > 0) {
+        for (const answer of legacyAnswersToConsume) {
+          try {
+            const answerRes: any = await legacyAnswersRpcRef.current({ agentId: resolvedAgentId, action: "mark_read", answerId: answer.answerId } as any);
+            if (!answerRes || answerRes.ok !== true) throw new Error(typeof answerRes?.error === "string" ? answerRes.error : "标已读失败");
+            const key = legacyAnswerTopicId(answer.answerId);
+            setOptimisticRead(prev => (prev[key] ? prev : { ...prev, [key]: true }));
+          } catch (answerError) {
+            setError(formatDisplayError(answerError));
+            break;
+          }
         }
       }
     } catch (e) {
@@ -659,14 +716,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     } finally {
       setBusy(null);
     }
-  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, effectiveCardView, optimisticCards, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition]);
+  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, unreadLegacyAnswers, effectiveCardView, optimisticCards, cardDrafts, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition]);
 
   const markVisibleRead = useCallback(async () => {
     if (busy !== null) return;
     const targets = visibleEntries
       .filter(entry => pendingCardsFor(entry.topic).length === 0 && entry.topic.unreadAssistant && !optimisticRead[entry.topicId])
       .map(entry => entry.topic);
-    if (targets.length === 0) return;
+    const legacyTargets = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId }));
+    if (targets.length === 0 && legacyTargets.length === 0) return;
     relaxAutoPosition();
     setBusy("read");
     setError(null);
@@ -685,6 +743,21 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           break;
         }
       }
+      // R174 r4 #3: legacy answers are consumed through the authoritative legacy qa-answers mark_read RPC;
+      // IDs are namespaced in optimisticRead so qa-7 answer never collides with qa-7 v3 topic.
+      for (const target of legacyTargets) {
+        try {
+          const res: any = await legacyAnswersRpcRef.current({ agentId: resolvedAgentId, action: "mark_read", answerId: target.answerId } as any);
+          if (!res || res.ok !== true) {
+            setError(formatDisplayError(res?.error ?? "标已读失败"));
+            break;
+          }
+          consumed.push(legacyAnswerTopicId(target.answerId));
+        } catch (e) {
+          setError(formatDisplayError(e));
+          break;
+        }
+      }
       if (consumed.length > 0) {
         setOptimisticRead(prev => {
           const next = { ...prev };
@@ -695,7 +768,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     } finally {
       setBusy(null);
     }
-  }, [busy, visibleEntries, pendingCardsFor, optimisticRead, resolvedAgentId, relaxAutoPosition]);
+  }, [busy, visibleEntries, pendingCardsFor, unreadLegacyAnswers, optimisticRead, resolvedAgentId, relaxAutoPosition]);
 
   const sendBatchRef = useRef<() => Promise<void>>(async () => {});
   sendBatchRef.current = sendBatch;
@@ -721,7 +794,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     );
   }
 
-  if (visibleEntries.length === 0 && legacyVisibleCards.length === 0) {
+  if (visibleEntries.length === 0 && legacyVisibleCards.length === 0 && legacyAnswerRetainedIds.length === 0) {
     return (
       <View
         ref={webPaneRef}
@@ -976,6 +1049,32 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                   onInputFocus={handleCardInputFocus}
                   onInputBlur={handleCardInputBlur}
                 />
+              </View>
+            </View>
+          );
+        })}
+        {/*
+          R174 r4 #3: uncovered unread legacy qa-answers are first-class unfinished entries in the same curated
+          stream. They share the open snapshot/retention, render question + answer + detail, and flip in place
+          to 已读 on explicit ✓已读 or successful bottom send via the legacy qa-answers mark_read write-back.
+        */}
+        {legacyVisibleAnswerEntries.map(({ key, entry, answer, consumed }) => {
+          const detail = typeof answer.detail === "string" ? answer.detail.trim() : "";
+          const answerBody = detail.length > 0 ? `${answer.answer}\n\n---\n\n${detail}` : answer.answer;
+          return (
+            <View key={key} testID={`qa-entry-${key}`} style={{ width: "100%", gap: compact ? 10 : 12 }}>
+              <View style={{ minHeight: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flex: 1, minWidth: 0 }}>{entry.title}</Text>
+                {consumed ? (
+                  <Text testID={`qa-entry-status-${key}`} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>已读</Text>
+                ) : null}
+              </View>
+              <View testID={`qa-legacy-answer-question-${answer.answerId}`} style={resolveUserBubbleStyle(theme, compact)}>
+                <Text testID="qa-user-label" style={resolveUserBubbleLabelStyle(theme)}>我</Text>
+                <Text selectable style={{ color: c.foreground, fontSize: base, lineHeight: lineH }}>{answer.question}</Text>
+              </View>
+              <View testID={`qa-legacy-answer-body-${answer.answerId}`} style={{ width: "100%", minWidth: 0 }}>
+                <Markdown>{answerBody}</Markdown>
               </View>
             </View>
           );

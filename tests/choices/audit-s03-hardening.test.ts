@@ -188,7 +188,9 @@ test("S-03 有界超时与失败回写：挂死 send 在超时内返回 send_fai
 
     // 恢复后重试成功：同一 messageId、原提交内容（含原 note/首写 selectedIds）不变。
     mode = "ok";
-    const recovered = await service.submit("a1", "c-1", "ok", ["opt-b"]);
+    // R174 r4: same failed triple => same id + original submittedAt + byte-identical text; edited triples are
+    // covered by tests/qa/r174-r4-boundary-regressions.test.ts (#4).
+    const recovered = await service.submit("a1", "c-1", "ok", ["opt-a"]);
     assert.equal(recovered.state, "submitted");
     assert.deepEqual(recovered.submission?.selectedIds, ["opt-a"], "重试不覆盖首次已落盘的提交内容");
     assert.equal(sentIds.length, 3);

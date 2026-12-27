@@ -139,7 +139,9 @@ test("R110 阶段二失败：delivery:failed + sendFailed:true 保持可重试�
     assert.equal(failed.submission?.note, "原始说明");
 
     mode = "ok";
-    const retried = await service.submit("a1", "c-1", "send_selected", ["opt-b"], "新说明不得覆盖");
+    // R174 r4: unchanged triple reuses old messageId + old submittedAt; edited retry (new id/new payload) is
+    // covered by r174-r4-boundary-regressions.test.ts.
+    const retried = await service.submit("a1", "c-1", "send_selected", ["opt-a"], "原始说明");
     assert.equal(retried.state, "submitted");
     assert.deepEqual(retried.submission?.selectedIds, ["opt-a"]);
     assert.equal(retried.submission?.note, "原始说明");
@@ -235,7 +237,7 @@ test("R110 按需核对：时间线查询失败不伪装 sent，转 failed 可�
 
     // 用户重试：同 messageId、原选择与 note 不变，成功后推进 sent。
     const retried = await handlers.control({
-      agentId: "a1", action: "submit", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-b"], note: "覆盖无效",
+      agentId: "a1", action: "submit", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], note: "保留原说明",
     }, harness.context);
     assert.equal(retried.card.state, "submitted");
     assert.deepEqual(retried.card.submission.selectedIds, ["opt-a"]);
@@ -339,7 +341,7 @@ test("R110 旧数据兼容：缺省 delivery 的旧文档按 sendFailed 解释�
   try {
     const before = await failedService.getCards("a1");
     assert.equal(before[0]!.state, "send_failed");
-    const out = await failedService.submit("a1", "c-1", "send_selected", ["opt-b"]);
+    const out = await failedService.submit("a1", "c-1", "send_selected", ["opt-a"], "保留原说明");
     assert.equal(out.state, "submitted");
     assert.equal(resentIds.length, 1);
     assert.equal(resentIds[0], choiceSubmitMessageId("a1", "c-1"));
