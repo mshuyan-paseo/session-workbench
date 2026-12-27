@@ -731,6 +731,152 @@ for (const view of R192_VIEWPORTS) {
   });
 }
 
+/* --------------------- Mark-Read Auto-Leave (Desktop + Mobile Real Edge) --------------------- */
+for (const view of VIEWPORTS) {
+  const { tag } = view;
+  await check(`${tag} MARK-READ-1 纯未读问答点「✓ 已读」立即自动返回主聊天界面且胶囊隐藏`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      const topics = [
+        topicOf(1, { title: '已完成历史', unreadAssistant: false, settledAt: T0 - 5000, entrySeq: 1 }),
+        topicOf(2, { title: '纯未读待确认已读', unreadAssistant: true, entrySeq: 2, revision: 3 }),
+      ];
+      await seed(page, view, {
+        readUpToSeq: 1,
+        topics,
+        choices: { version: 1, agentId: 'a1', nextSeq: 10, archivedAt: null, updatedAt: T0, cards: {} },
+        rounds: { 'qa-2': [roundsText(2, '纯未读待确认已读', 2, 'MARK-READ-PURE-MARKER')] },
+      });
+      assert.match((await pill(page).innerText()).trim(), /问答 · 1/, '打开前胶囊显示 1 条未读');
+      await openFocus(page);
+      await page.getByText('MARK-READ-PURE-MARKER', { exact: false }).first().waitFor({ state: 'visible' });
+      const readBtn = page.locator('[data-testid="qa-mark-read"]');
+      await readBtn.waitFor({ state: 'visible' });
+      assert.equal(await readBtn.isDisabled(), false);
+      const started = Date.now();
+      await readBtn.click();
+      // 清零后无需手动按 Esc，必须自动关闭专注页返回主聊天界面
+      await main(page).waitFor({ state: 'visible', timeout: 2000 });
+      await focus(page).waitFor({ state: 'detached', timeout: 2000 });
+      assert.ok(Date.now() - started < 2000, '点已读清零后立即自动回主');
+      await page.waitForTimeout(160);
+      assert.equal(await pill(page).count(), 0, '回主后胶囊自动隐藏');
+      const state = await page.evaluate(() => ({
+        openAgentCalls: window.fixture.openAgentCalls.slice(),
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+        markReads: window.fixture.qaV3Calls.filter(c => c.input.action === 'mark_read').length,
+      }));
+      assert.equal(state.markReads, 1, '发出一次权威 mark_read');
+      assert.equal(state.openAgentCalls.length, 1, '调用一次 navigation.openAgent 自动回主');
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-2']?.unreadAssistant, false);
+      assert.equal(state.meta['session-workbench-qa']?.review?.unreadCount ?? 0, 0);
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+
+  await check(`${tag} MARK-READ-2 同时有未读问答和待确认卡时点「✓ 已读」标完已读但留在原位，待确认卡继续可交互`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      const c51 = cardOf('c-51', '保留原位的待确认卡', {
+        mode: 'multi',
+        items: [{ id: 'opt-a', label: '继续灰度' }, { id: 'opt-b', label: '全量发布' }],
+      });
+      const topics = [
+        topicOf(1, { title: '纯未读说明', unreadAssistant: true, entrySeq: 1, revision: 2 }),
+        topicOf(2, {
+          title: '待确认卡事项', unreadAssistant: true, entrySeq: 2, revision: 2,
+          awaiting: { cardIds: ['c-51'], expiresAt: T0 + 30 * 60_000 },
+          cardBindings: [{ cardId: 'c-51', callId: 'call-51', turnId: 't-qa2', attachedAt: T0, roundSeq: 1 }],
+        }),
+      ];
+      await seed(page, view, {
+        readUpToSeq: 0,
+        topics,
+        choices: { version: 1, agentId: 'a1', nextSeq: 52, archivedAt: null, updatedAt: T0, cards: { 'c-51': c51 } },
+        rounds: {
+          'qa-1': [roundsText(1, '纯未读说明', 1, 'MARK-READ-MIX-PURE')],
+          'qa-2': [roundsText(2, '待确认卡事项', 1, 'MARK-READ-MIX-CARD')],
+        },
+      });
+      assert.match((await pill(page).innerText()).trim(), /问答 · 2/, '打开前胶囊计 2 条');
+      await openFocus(page);
+      await page.getByText('MARK-READ-MIX-PURE', { exact: false }).first().waitFor({ state: 'visible' });
+      await page.locator('[data-testid="qa-focus-card-c-51"]').waitFor({ state: 'visible' });
+      const readBtn = page.locator('[data-testid="qa-mark-read"]');
+      await readBtn.waitFor({ state: 'visible', timeout: 2000 });
+      assert.equal(await readBtn.isDisabled(), false, '有纯未读问答时 ✓已读 可点');
+      await readBtn.click();
+      // 纯未读 qa-1 标完已读，但因为仍有待确认卡 c-51，绝不退出专注页
+      await page.locator('[data-testid="qa-entry-status-qa-1"]').waitFor({ state: 'visible', timeout: 2000 });
+      await page.waitForTimeout(220);
+      assert.equal(await focus(page).count(), 1, '仍有待确认卡时专注页留在原位不退出');
+      assert.equal(await main(page).count(), 0, '未自动跳回主聊天');
+      const state = await page.evaluate(() => ({
+        openAgentCalls: window.fixture.openAgentCalls.slice(),
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+      }));
+      assert.equal(state.openAgentCalls.length, 0, '有剩余待确认卡时 openAgent 调用次数必须为 0');
+      assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-1']?.unreadAssistant, false, '纯未读已落盘消费');
+      // 用户继续勾选待确认卡并发送，照常成功回主
+      await page.locator('[data-testid="qa-focus-card-c-51"] [role="checkbox"][aria-label="继续灰度"]').click();
+      await page.locator('[data-testid="qa-followup-send"]').click();
+      await main(page).waitFor({ state: 'visible', timeout: 2500 });
+      assert.equal(await pill(page).count(), 0, '处理完剩余待确认卡后胶囊隐藏');
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+
+  await check(`${tag} MARK-READ-3 仅存旧版 qa-answers（无 v3 键）点「✓ 已读」同样自动返回主聊且不卡在「该问答事项不存在或暂不可用」`, async () => {
+    const errors = [];
+    const opened = await openClient(view, errors);
+    try {
+      const { page } = opened;
+      await page.evaluate(({ viewMode, viewCompact, now }) => {
+        const fixture = window.fixture;
+        fixture.resetUiHost?.();
+        fixture.resetQaV3?.();
+        fixture.resetQaAnnotations?.();
+        fixture.setTheme(viewMode);
+        fixture.setLayout({ compact: viewCompact, platform: viewCompact ? 'ios' : 'web' });
+        fixture.seedQaV3Raw('a1', {}, {});
+        fixture.seedQaAnswers('a1', [{
+          answerId: 'qa-1',
+          question: '旧版纯问答：本次发布需要注意什么？',
+          answer: 'LEGACY-ONLY-ANSWER-BODY：请确认镜像版本与回滚开关。',
+          read: false,
+          createdAt: now - 2000,
+          updatedAt: now - 1000,
+        }], now);
+      }, { viewMode: view.mode, viewCompact: view.compact, now: T0 });
+      assert.match((await pill(page).innerText()).trim(), /问答 · 1/, '旧版 qa-answers 点亮胶囊');
+      await openFocus(page);
+      await page.getByText('LEGACY-ONLY-ANSWER-BODY', { exact: false }).first().waitFor({ state: 'visible', timeout: 3000 });
+      const readBtn = page.locator('[data-testid="qa-mark-read"]');
+      await readBtn.waitFor({ state: 'visible' });
+      assert.equal(await readBtn.isDisabled(), false);
+      await readBtn.click();
+      await main(page).waitFor({ state: 'visible', timeout: 2000 });
+      await focus(page).waitFor({ state: 'detached', timeout: 2000 });
+      await page.waitForTimeout(160);
+      assert.equal(await pill(page).count(), 0, '旧版回答清空后胶囊隐藏');
+      const bodyText = await page.evaluate(() => document.body?.innerText ?? '');
+      assert.equal(bodyText.includes('该问答事项不存在或暂不可用'), false, '绝不出现卡死错误页');
+      const state = await page.evaluate(() => ({
+        openAgentCalls: window.fixture.openAgentCalls.slice(),
+        meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
+      }));
+      assert.equal(state.openAgentCalls.length, 1, '旧版 qa-answers 标已读清零后自动回主');
+      assert.equal(Object.keys(state.meta['session-workbench-qa-answers']?.items ?? {}).length, 0, '旧版 qa-answers 已清空');
+      assert.equal(state.meta['session-workbench-qa'], undefined, '未伪造 v3 键');
+      assert.deepEqual(errors, [], 'zero console/page errors');
+    } finally { await opened.context.close().catch(() => {}); }
+  });
+}
+
 console.log(`[r174-r3-audit-browser] ${count} checks passed, ${failures.length} failure(s), evidence: ${evidenceDir}`);
 await browser.close();
 await new Promise(resolve => server.close(resolve));

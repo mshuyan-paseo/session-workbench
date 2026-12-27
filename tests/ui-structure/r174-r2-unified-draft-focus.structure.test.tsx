@@ -350,7 +350,8 @@ test("R174-r2 A/D 显式按钮消费：仅滑动/返回绝不自动 mark_read；
   expect(markReads).toHaveLength(1);
   expect(markReads[0]).toMatchObject({ agentId: "a1", action: "mark_read", topicId: "qa-2", expectedRevision: 4 });
   expect(doc.readUpToSeq).toBe(2);
-  expect(first.openAgent).not.toHaveBeenCalled();
+  expect(first.openAgent, "纯未读点 ✓已读 清零后立即自动返回主聊天").toHaveBeenCalledTimes(1);
+  expect(first.openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
   // Still in place: content remains visible and flips to 已读 in-session.
   expect(allText(first.r)).toContain("ROUNDS-AI:qa-2");
   expect(allText(first.r)).toContain("已读");

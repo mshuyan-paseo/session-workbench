@@ -395,24 +395,18 @@ for (const view of EXTRA) {
     assert.equal(scrollNode, true);
     await readBtn.click();
     await page.waitForFunction(() => window.fixture.qaV3Calls.some(c => c.input.action === 'mark_read'));
-    await page.waitForTimeout(280);
+    await focus(page).waitFor({ state: 'detached', timeout: 2000 });
+    await main(page).waitFor({ state: 'visible', timeout: 2000 });
+    await page.waitForTimeout(160);
     state = await page.evaluate(() => ({
       calls: window.fixture.qaV3Calls.map(c => c.input.action),
       meta: JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}'),
-      text: document.querySelector('[data-testid="qa-focus-screen"]')?.innerText ?? '',
-      same: window.__r174ReadScroll === document.querySelector('[data-testid="qa-focus-scroll"]'),
       open: window.fixture.openAgentCalls.slice(),
     }));
     assert.equal(state.calls.filter(a => a === 'mark_read').length, 1, 'explicit ✓已读 is the single consumption action');
     assert.equal(state.meta['session-workbench-qa-state']?.readUpToSeq, 2);
     assert.equal(state.meta['session-workbench-qa']?.topics?.['qa-2']?.unreadAssistant, false);
-    assert.equal(state.same, true, '✓已读 keeps the same ScrollView mounted');
-    assert.ok(state.text.includes('READONLY-PURE-MARKER'), '✓已读 keeps the entry in place this session');
-    assert.ok(state.text.includes('已读'), 'in-session state flips to 已读');
-    assert.equal(state.open.length, 0, '✓已读 does not auto-navigate away');
-    await page.keyboard.press('Escape');
-    await focus(page).waitFor({ state: 'detached' });
-    await main(page).waitFor({ state: 'visible' });
+    assert.equal(state.open.length, 1, '✓已读清零后自动调用 openAgent 返回主聊天');
     assert.equal(await pill(page).count(), 0, 'pill hides when nothing remains actionable');
     // Reopen the screen via the host route to verify the minimal empty state (no pill when all read).
     await page.evaluate(() => { window.fixture.openScreenCalls.length = 0; });
@@ -426,7 +420,7 @@ for (const view of EXTRA) {
     assert.equal(finalMeta['session-workbench-qa']?.review?.pendingCount, 0);
     assert.equal(finalMeta['session-workbench-qa']?.review?.unreadCount, 0);
     assert.deepEqual(pageErrors, [], 'zero console/page errors');
-    await check(`${view.tag} r174-r2 pure-Q&A explicit ✓已读 consumes cursor in place; scroll never auto-reads; pill hides at zero`, async () => {});
+    await check(`${view.tag} r174-r2 pure-Q&A explicit ✓已读 consumes cursor and auto-returns to main; scroll never auto-reads; pill hides at zero`, async () => {});
   } catch (error) {
     const message = sanitizeError(String(error instanceof Error ? error.stack ?? error.message : error));
     failures.push({ view: `${view.tag}-readonly`, message });

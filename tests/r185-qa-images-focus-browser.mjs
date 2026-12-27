@@ -1118,15 +1118,21 @@ await check("R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-d
     assert.equal(desc, "请至少勾选一项后再提交", `禁用发送按钮必须带 aria-description: got=${desc}`);
   });
 
-  // Part 2: 页面未关时，已标已读的话题收到新助手回合立即复位未读、✓已读按钮重新可点
+  // Part 2: 页面未关时（同页仍有未处理待确认卡，点 ✓已读 标完纯未读留在原位不退出），
+  // 已标已读的话题收到同话题新助手回合立即复位未读、✓已读按钮重新可点
   await withScenario((h) => seed(h, [
     topic(1, { title: "R195 seq56 持续话题", unreadAssistant: true, revision: 2, turnCount: 1, lastAssistantTurnId: "t-qa-1" }),
-  ], []), async (page, h) => {
+    topic(2, {
+      title: "同页未处理待确认卡（保持页面停留）", unreadAssistant: true, revision: 2,
+      awaiting: { cardIds: ["c-196"], expiresAt: NOW + TTL },
+      cardBindings: [{ cardId: "c-196", callId: "call-r196", turnId: "t-qa-2", attachedAt: NOW, roundSeq: 1 }],
+    }),
+  ], [card("c-196", { title: "保持停留的待确认卡" })]), async (page, h) => {
     const readBtn = page.locator('[data-testid="qa-mark-read"]');
     await readBtn.waitFor({ state: "visible" });
     await readBtn.click();
     await page.waitForSelector('[data-testid="qa-entry-status-qa-1"]', { timeout: 4000 });
-    assert.equal(await readBtn.getAttribute("aria-disabled"), "true", "标已读后按钮暂不可点");
+    assert.equal(await page.locator('[data-testid="qa-focus-e2e-unmounted"]').count(), 0, "有未处理待确认卡时点已读不退出页面");
 
     // 模拟同话题收到新助手回合（revision/turnCount/lastAssistantTurnId 前进且 unreadAssistant=true）
     const meta = h.paseo.metadataOf("a1");

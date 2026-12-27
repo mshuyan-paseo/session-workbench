@@ -3371,7 +3371,8 @@
   2. **seq56（新回合实时复位未读）**：`optimisticRead` 记录权威 `confirmedRevision`/`turnCount`/`lastAssistantTurnId` 水位；页面未关时同话题收到新助手回合（revision/turn 增加且 `unreadAssistant=true`）立即复位为未读、✓已读按钮重新可点，无需退出重开。
   3. **seq57（客户端单调快照 + 服务端权威去重）**：客户端复用 `docRevision` 只进不退保护与本窗口单卡终态锁，已完成/已撤回卡收到更旧快照重放不得变回待确认或再次提交；服务端 `reserveImageSubmission` 与 `ChoiceService.submitBatch` 先按最新落盘状态核验 `sent`/`queued`/`resolved`/`expired` 并与 R185 幂等账本统一，保证重复提交零宿主发送、零悬空 pending 账本。
   4. **seq70（禁用无障碍原因与高度稳定）**：默认多选/单选取消到 0 项时，底栏「发送」按钮输出 `accessibilityHint` / `aria-description`（如「请至少勾选一项后再提交」/「请选择一个选项后再提交」），卡片状态槽位 `qa-focus-card-status-slot-*` 固定占位，真实 Edge 下勾选与取消之间卡片高度差 ≤1px 不跳动。
-  5. **seq48/50 核查与 B 类补测/文档清理**：已核实恢复旧已处理历史入口与 `REQ-57`/`REQ-69` 用户原话直接冲突，保持现状并在报告列出冲突点与备选方案；补齐 seq8/35/46/71/105 回归测试并清理 `REQ-67` 失真绑定与 `REQ-40/61/62` 退役旧反向描述。
+  5. **「✓ 已读」清零自动回主（真机追加根治）**：`markVisibleRead` 与 `sendBatch` 共用 `shouldAutoLeaveAfterQaAction` 统一清零判定——所有待标已读目标（含 v3 未读项与 legacy 未读回答）均成功消费、无失败、本页剩余待确认卡为 0、无剩余未读项且无未发草稿时，在 `finally` 立即调用 `leave()` 关闭专注页并返回主聊天；页面仍有未处理待确认卡或标已读失败时留在原位不退出，且同时存在纯未读问答与待确认卡时底栏展示「✓ 已读」按钮供用户先消费纯未读。
+  6. **seq48/50 核查与 B 类补测/文档清理**：已核实恢复旧已处理历史入口与 `REQ-57`/`REQ-69` 用户原话直接冲突，保持现状并在报告列出冲突点与备选方案；补齐 seq8/35/46/71/105 回归测试并清理 `REQ-67` 失真绑定与 `REQ-40/61/62` 退役旧反向描述。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r195-qa-regressions.structure.test.tsx` :: `R195 seq34-a：仅存旧版 choices 数据（无 v3 键）提交成功且广播先到清空胶囊后，必须正常自动回主，不得卡在「该问答事项不存在或暂不可用」`
@@ -3388,6 +3389,9 @@
   - `tests/requirements/r195-seq35-five-cards-visible.test.tsx` :: `R195 seq35：真实服务端同回合发出 5 张确认卡完稿后，QaCuratedFocusScreen 必须完整渲染全部 5 张卡片且全部可交互`
   - `tests/goal/r134-r2-fastpath-failclosed.test.ts` :: `R195 seq105 严格快照 metadata 校验直测（server/goal/engine.ts:195）：GoalEngine 快路径权威 refresh 返回 metadata 缺省/null/数组/原始值/原型继承/非普通对象必须全部 fail-closed 回落完整主路径处理并发目标`
   - `tests/r185-qa-images-focus-browser.mjs` :: `R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-description 且卡片真实高度稳定不跳动；已读话题收到新回合实时复位未读`
+  - `tests/r174-r3-audit-browser.mjs` :: `MARK-READ-1 纯未读问答点「✓ 已读」立即自动返回主聊天界面且胶囊隐藏`
+  - `tests/r174-r3-audit-browser.mjs` :: `MARK-READ-2 同时有未读问答和待确认卡时点「✓ 已读」标完已读但留在原位，待确认卡继续可交互`
+  - `tests/r174-r3-audit-browser.mjs` :: `MARK-READ-3 仅存旧版 qa-answers（无 v3 键）点「✓ 已读」同样自动返回主聊且不卡在「该问答事项不存在或暂不可用」`
 - 说明：第一阶段独立模块证据保留于仓外历史报告；第二阶段在合并后未接线提交 `f059935` 上先红：`logs/01-red-node-r185-wiring.log` 新 Node 8 条 **1 pass / 7 fail**（W8 为既有 R184 无图正向回归控制通过；W1/W2/W3/W4 因旧 schema 不识别 `images` 拒绝，W5/W6 因未到达宿主，W7 因旧代码立即拒绝图片任务不进入 FIFO 等待），`logs/02-red-edge-r185-e2e.log` 真实 Edge 159.0.4402.78 + Node v24.24.0 新 E2E **0 pass / 6 fail**（彼时批注场景尚未加入；失败均因未接线底栏无添加图片按钮/文件选择器不可用），`logs/03-red-unit-r185-quota.log` 旧配额 **10 pass / 2 fail**（数量/总量上限断言失败）。实现后 `logs/04-green-node-r185-wiring.log` **8/8**、`logs/05-green-unit-r185-quota.log` **12/12**、`logs/07-green-edge-r185-e2e.log` 真实 Edge + 真实 Node 服务栈 **7/7 PASS、0 FAIL**（含批注 + 图片）；完整官方调度器门禁、最终提交 SHA 与 `git ls-remote` 回读见仓外 `artifacts/work-242-sw-r185-p2/report-242-SW-r185-p2.md` 与 `logs/` 证据（均不入 Git）。真实 iOS/Android 真机专属项（Paseo 真实 `HtmlFrame`/react-native-webview 能否由 label+input 弹出系统相册/文件选择器、iOS 取消是否派发 `cancel`、HEIC/云相册转码后 MIME、低端真机大图 canvas 内存/耗时、44px 热区手感、真实手机中继网络时延/内存峰值、真实宿主深浅主题令牌外观）未在电脑端验证，不写成已通过，列入报告待真机确认。
 
 ## 非目标与显式取舍

@@ -216,11 +216,12 @@ test("R145/R174-r2 专注页: 原文纵向完整渲染（user+AI Markdown 全文
     await Promise.resolve();
   });
   expect(markReads).toHaveLength(0);
-  // R174-r2：显式点已读 → 当前屏所有纯问答未读逐条 mark_read；原位显示已读、不自动 openAgent、不写返回轻提示。
+  // 点「✓ 已读」：当前屏所有纯问答未读逐条 mark_read；全部清零且无待确认卡时立即自动 openAgent 回主，不写返回轻提示。
   await press(r, "qa-mark-read");
   await act(async () => { await Promise.resolve(); await Promise.resolve(); });
   expect(markReads.map(c => [c.topicId, c.expectedRevision])).toEqual([["qa-1", 4], ["qa-2", 2]]);
-  expect(openAgent, "R2 显式已读后仍留在原屏显示已读态，不自动返回主会话").not.toHaveBeenCalled();
+  expect(openAgent, "点「✓ 已读」清零且无剩余待确认卡时必须自动调用 navigation.openAgent 返回主聊天").toHaveBeenCalledTimes(1);
+  expect(openAgent).toHaveBeenCalledWith({ agentId: "a1", serverId: "host-x" });
   expect(getQaReturnNotice("host-x", "a1")).toBeNull();
   const textAfterRead = r.root.findAll((n: any) => n.type === "Text").map((n: any) => [].concat(n.props.children).join("")).join("\n");
   expect(textAfterRead).toContain("已读");

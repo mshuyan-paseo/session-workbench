@@ -200,3 +200,25 @@ export function deriveQaSendDisabledReason(input: QaSendDisabledReasonInput): st
   }
   return "请输入追问内容或添加图片后再发送";
 }
+
+export interface QaAutoLeaveInput {
+  readonly hasFailure: boolean;
+  readonly remainingPendingCount: number;
+  readonly remainingUnreadCount: number;
+  readonly hasUnsentImages: boolean;
+  readonly hasUnsentText: boolean;
+  readonly hasUnsentAnnotations: boolean;
+}
+
+/**
+ * 统一清零自动回主判定（sendBatch 与 markVisibleRead 共用）：
+ * 无任何失败、本页剩余待确认卡与未读项全部归零、且底栏不存在未发送的图片/文字/批注草稿时自动关闭专注页返回主聊天。
+ */
+export function shouldAutoLeaveAfterQaAction(input: QaAutoLeaveInput): boolean {
+  return !input.hasFailure
+    && input.remainingPendingCount === 0
+    && input.remainingUnreadCount === 0
+    && !input.hasUnsentImages
+    && !input.hasUnsentText
+    && !input.hasUnsentAnnotations;
+}

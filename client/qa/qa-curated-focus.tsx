@@ -33,7 +33,7 @@ import { EditorModal } from "../annotations/editor-modal.tsx";
 import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from "./annotation-cleanup.ts";
 import {
   applyMonotonicQaSnapshot, createMonotonicQaSnapshotState, deriveQaSendDisabledReason,
-  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, shouldFollowContentGrowth,
+  isLegacyAnswerOptimisticallyRead, isTopicOptimisticallyRead, shouldAutoLeaveAfterQaAction, shouldFollowContentGrowth,
   type MonotonicQaSnapshotState, type OptimisticReadMarker,
 } from "./qa-focus-guards.ts";
 import { useQaImages, QaImageBar, toHostImages } from "./image-attach/index.ts";
@@ -1212,12 +1212,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const hasUnsentImages = qaImages.getItems().length > 0;
       const hasUnsentText = followTextRef.current.trim().length > 0;
       const hasUnsentAnnotations = liveAnnotationDrafts.length > 0;
-      shouldAutoLeave = !anyDeliveryFailure
-        && (hasV3Work ? v3Accepted : true)
-        && remainingPendingAfterSend.length === 0
-        && remainingPureUnreadAfterSend.length === 0
-        && remainingLegacyAnswers === 0
-        && !hasUnsentImages && !hasUnsentText && !hasUnsentAnnotations;
+      shouldAutoLeave = (hasV3Work ? v3Accepted : true)
+        && shouldAutoLeaveAfterQaAction({
+          hasFailure: anyDeliveryFailure,
+          remainingPendingCount: remainingPendingAfterSend.length,
+          remainingUnreadCount: remainingPureUnreadAfterSend.length + remainingLegacyAnswers,
+          hasUnsentImages,
+          hasUnsentText,
+          hasUnsentAnnotations,
+        });
     } catch (e) {
       setError(formatDisplayError(e));
     } finally {
@@ -1232,21 +1235,33 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       .map(entry => entry.topic);
     const legacyTargets = unreadLegacyAnswers.map(answer => ({ answerId: answer.answerId, updatedAt: answer.updatedAt }));
     if (targets.length === 0 && legacyTargets.length === 0) return;
+    const pendingNow = visibleEntries.flatMap(entry => pendingCardsFor(entry.topic));
+    const legacyPendingNow = legacyVisibleCards.filter(card => {
+      if (optimisticAppliesTo(card)) return false;
+      const state = effectiveCardView(card).state;
+      return state === "awaiting" || state === "send_failed";
+    });
     relaxAutoPosition();
     setBusy("read");
     setError(null);
+    let anyReadFailure = false;
+    let shouldAutoLeave = false;
     try {
       const consumed: Array<{ id: string; marker: OptimisticReadMarker }> = [];
+      const consumedV3Ids = new Set<string>();
+      const consumedLegacyAnswerIds = new Set<string>();
       for (const target of targets) {
         try {
           const res: any = await rpcRef.current({ agentId: resolvedAgentId, action: "mark_read", topicId: target.topicId, expectedRevision: target.revision });
           if (!res || res.ok !== true) {
             setError(formatDisplayError(res?.error ?? "标已读失败"));
+            anyReadFailure = true;
             break;
           }
           const receiptRev = typeof res.topicRevision === "number" && Number.isFinite(res.topicRevision)
             ? res.topicRevision
             : target.revision + 1;
+          consumedV3Ids.add(target.topicId);
           consumed.push({
             id: target.topicId,
             marker: {
@@ -1258,25 +1273,31 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           });
         } catch (e) {
           setError(formatDisplayError(e));
+          anyReadFailure = true;
           break;
         }
       }
       // R174 r4 #3: legacy answers are consumed through the authoritative legacy qa-answers mark_read RPC;
       // IDs are namespaced in optimisticRead so qa-7 answer never collides with qa-7 v3 topic.
-      for (const target of legacyTargets) {
-        try {
-          const res: any = await legacyAnswersRpcRef.current({ agentId: resolvedAgentId, action: "mark_read", answerId: target.answerId } as any);
-          if (!res || res.ok !== true) {
-            setError(formatDisplayError(res?.error ?? "标已读失败"));
+      if (!anyReadFailure) {
+        for (const target of legacyTargets) {
+          try {
+            const res: any = await legacyAnswersRpcRef.current({ agentId: resolvedAgentId, action: "mark_read", answerId: target.answerId } as any);
+            if (!res || res.ok !== true) {
+              setError(formatDisplayError(res?.error ?? "标已读失败"));
+              anyReadFailure = true;
+              break;
+            }
+            consumedLegacyAnswerIds.add(target.answerId);
+            consumed.push({
+              id: legacyAnswerTopicId(target.answerId),
+              marker: { kind: "legacy_answer", updatedAt: target.updatedAt },
+            });
+          } catch (e) {
+            setError(formatDisplayError(e));
+            anyReadFailure = true;
             break;
           }
-          consumed.push({
-            id: legacyAnswerTopicId(target.answerId),
-            marker: { kind: "legacy_answer", updatedAt: target.updatedAt },
-          });
-        } catch (e) {
-          setError(formatDisplayError(e));
-          break;
         }
       }
       if (consumed.length > 0) {
@@ -1286,10 +1307,26 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           return next;
         });
       }
+      const remainingPureUnreadAfterRead = visibleEntries.filter(entry => {
+        if (pendingCardsFor(entry.topic).length > 0) return false;
+        if (!entry.topic.unreadAssistant || isTopicOptimisticallyRead(entry.topic, optimisticRead[entry.topicId])) return false;
+        return !consumedV3Ids.has(entry.topicId);
+      });
+      const remainingLegacyAnswersAfterRead = legacyTargets.length - consumedLegacyAnswerIds.size;
+      const liveAnnotationDrafts = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
+      shouldAutoLeave = shouldAutoLeaveAfterQaAction({
+        hasFailure: anyReadFailure,
+        remainingPendingCount: pendingNow.length + legacyPendingNow.length,
+        remainingUnreadCount: remainingPureUnreadAfterRead.length + remainingLegacyAnswersAfterRead,
+        hasUnsentImages: qaImages.getItems().length > 0,
+        hasUnsentText: followTextRef.current.trim().length > 0,
+        hasUnsentAnnotations: liveAnnotationDrafts.length > 0,
+      });
     } finally {
       setBusy(null);
+      if (shouldAutoLeave) leave();
     }
-  }, [busy, visibleEntries, pendingCardsFor, unreadLegacyAnswers, optimisticRead, resolvedAgentId, relaxAutoPosition]);
+  }, [busy, visibleEntries, pendingCardsFor, legacyVisibleCards, optimisticAppliesTo, effectiveCardView, unreadLegacyAnswers, optimisticRead, annotationSession, annotationScope, qaImages, resolvedAgentId, relaxAutoPosition, leave]);
 
   const sendBatchRef = useRef<() => Promise<void>>(async () => {});
   sendBatchRef.current = sendBatch;
@@ -1709,7 +1746,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               the add button + paste/drop; native renders the 44px HtmlFrame picker + native thumbnail strip. */}
           <QaImageBar images={qaImages} theme={theme} compact={compact} />
           <View testID="qa-focus-followup-row" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {!hasPending ? (
+            {!hasPending || unreadPureTopics.length > 0 || unreadLegacyAnswers.length > 0 ? (
               <Pressable
                 testID="qa-mark-read"
                 accessibilityRole="button"

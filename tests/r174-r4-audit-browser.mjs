@@ -129,39 +129,8 @@ async function expectBothVisible(page, spec) {
   assert.equal(await page.locator('[data-testid="qa-entry-qa-1"]').count(), 1, 'v3 entry present');
   assert.equal(await page.locator('[data-testid="qa-entry-legacy-answer-qa-7"]').count(), 1, 'legacy_answer entry present as a first-class curated stream entry');
 }
-async function expectBothReadInPlace(page, spec) {
-  await page.waitForFunction(key => {
-    const meta = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
-    const qa = meta['session-workbench-qa'];
-    const answers = meta[key];
-    return qa?.topics?.['qa-1']?.unreadAssistant === false && Object.keys(answers?.items ?? {}).length === 0;
-  }, QA_META_KEY);
-  await page.waitForTimeout(260);
-  const statusV3 = page.locator('[data-testid="qa-entry-status-qa-1"]');
-  const statusLegacy = page.locator('[data-testid="qa-entry-status-legacy-answer-qa-7"]');
-  await statusV3.waitFor({ state: 'visible' });
-  await statusLegacy.waitFor({ state: 'visible' });
-  assert.equal((await statusV3.innerText()).trim(), '已读', 'v3 entry flips to 已读 in place in this visit');
-  assert.equal((await statusLegacy.innerText()).trim(), '已读', 'legacy answer flips to 已读 in place in this visit');
-  const retained = await screen(page).innerText();
-  assert.ok(retained.includes(spec.v3Marker) && retained.includes(spec.legacyMarker), 'both consumed entries stay rendered (已读) until leaving, never yanked from viewport');
-  assert.equal((await readAuthoritative(page)).calls.some(call => call.action === 'mark_read' && call.answerId === 'qa-7'), true, 'legacy qa-answers mark_read write-back was invoked');
-}
-async function exitAndAssertCapsuleGone(page, view) {
-  await page.keyboard.press('Escape');
-  await focus(page).waitFor({ state: 'detached' });
-  await main(page).waitFor({ state: 'visible' });
-  await page.waitForTimeout(260);
-  assert.equal(await pill(page).count(), 0, 'capsule disappears at zero unread/pending (问答 · 2 -> 0)');
-  const auth = await readAuthoritative(page);
-  assert.equal(auth.answers?.items ? Object.keys(auth.answers.items).length : 0, 0, 'legacy answer is durably removed after explicit consumption');
-  assert.equal(auth.qa?.topics?.['qa-1']?.unreadAssistant, false, 'v3 unread bit is durably consumed');
-  assert.equal(auth.qa?.review?.unreadCount ?? 0, 0);
-  assert.equal(auth.qa?.review?.pendingCount ?? 0, 0);
-}
-
 for (const view of VIEWPORTS) {
-  await check(`${view.tag} R174-r4 #3a v3+legacy_answer 混合：胶囊 问答·2 → 直达流两条均可见 → ✓已读两条均消费并原位已读 → 退出胶囊归零隐藏`, async () => {
+  await check(`${view.tag} R174-r4 #3a v3+legacy_answer 混合：胶囊 问答·2 → 直达流两条均可见 → ✓已读两条均消费并自动返回主聊天、胶囊归零隐藏`, async () => {
     const errors = [];
     const opened = await openClient(view, errors);
     try {
@@ -175,8 +144,23 @@ for (const view of VIEWPORTS) {
       await markRead.waitFor({ state: 'visible' });
       assert.equal(await markRead.isDisabled(), false, '✓已读 enabled for v3 + legacy_answer unread');
       await markRead.click();
-      await expectBothReadInPlace(page, spec);
-      await exitAndAssertCapsuleGone(page, view);
+      // v3 与 legacy_answer 全部消费清零且无待确认卡时，自动返回主聊天并隐藏胶囊
+      await main(page).waitFor({ state: 'visible', timeout: 2000 });
+      await focus(page).waitFor({ state: 'detached', timeout: 2000 });
+      await page.waitForFunction(key => {
+        const meta = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
+        const qa = meta['session-workbench-qa'];
+        const answers = meta[key];
+        return qa?.topics?.['qa-1']?.unreadAssistant === false && Object.keys(answers?.items ?? {}).length === 0;
+      }, QA_META_KEY);
+      await page.waitForTimeout(160);
+      assert.equal(await pill(page).count(), 0, 'capsule disappears at zero unread/pending (问答 · 2 -> 0)');
+      const auth = await readAuthoritative(page);
+      assert.equal(auth.calls.some(call => call.action === 'mark_read' && call.answerId === 'qa-7'), true, 'legacy qa-answers mark_read write-back was invoked');
+      assert.equal(auth.answers?.items ? Object.keys(auth.answers.items).length : 0, 0, 'legacy answer is durably removed after explicit consumption');
+      assert.equal(auth.qa?.topics?.['qa-1']?.unreadAssistant, false, 'v3 unread bit is durably consumed');
+      assert.equal(auth.qa?.review?.unreadCount ?? 0, 0);
+      assert.equal(auth.qa?.review?.pendingCount ?? 0, 0);
       assert.deepEqual(errors, [], 'zero console/page errors');
     } finally { await opened.context.close().catch(() => {}); }
   });
