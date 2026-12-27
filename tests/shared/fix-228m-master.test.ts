@@ -150,7 +150,14 @@ test("228-M/229-1 同步清单：本仓向量夹具为 560 条（原 487 + 73 �
   for (const id of ["d229-u1-chinese-period-suffix", "d229-p2-keep-stable", "d229-network-default-off"]) {
     assert.ok(ids.has(id), `缺少 229-1 向量 ${id}`);
   }
-  const templates = join(repo, "..", "scripts", "templates");
+  // release.mjs (R141) 在 <repo>/.git/paseo-release-target-<id>/tree 中物化完整待发版树运行门禁；
+  // 该场景下先回溯到真实仓根再定位兄弟 scripts/templates，其余场景保持原 join(repo, "..", "scripts", "templates")，
+  // 找不到仍严格 fail-closed 报错、绝不跳过或削弱任何逐字节对比断言。
+  const normalizedRepo = repo.replace(/\\/g, "/");
+  const effectiveRepo = /(^|\/)\.git\/paseo-release-target-[^/]+\/tree$/.test(normalizedRepo)
+    ? join(repo, "..", "..", "..")
+    : repo;
+  const templates = join(effectiveRepo, "..", "scripts", "templates");
   for (const [repoRel, templateName] of [
     ["shared/private-text-redaction.ts", "private-text-redaction.ts"],
     ["server/local-daemon-connection.ts", "local-daemon-connection.ts"],
