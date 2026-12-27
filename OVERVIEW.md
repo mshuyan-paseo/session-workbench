@@ -4,7 +4,7 @@
 
 会话工作台把三个会话级能力整合为一个统一跨平台插件：会话目标胶囊、需求清单、聊天批注。其余舰队插件保持独立。本插件替代旧 `chat-annotations`（v0.5.0）与 `requirement-checklist`（v0.4.0），旧数据无损迁移、旧工具名完全兼容。
 
-### Unreleased
+### v0.8.7（2026-12-27）
 
 - **R183 / 派单 242-SW-r183（发版号另定，开发期版本保持 `0.8.6`；隔离分支 `feat/r183-light-timeline-choice-card`，基线 `75cca9a9ed2814f6eec3cfee474b92b6be7726a5`，r1 提交 `0181e836c9a8b635af658e330eb4c77c417ab159`，r2 提交 `d01b87320bfbee9b5a73f4c5eac0057df233af9c` 在家-pc 跨机终审后于同一分支同一隔离仓追加普通提交，r3 在家-pc 复审后于同一分支同一隔离仓追加普通提交（只改测试与文档，产品代码零 diff）；不发版/不安装/不重载/不重启 Paseo；受保护文件零 diff、零新增依赖；详见 `REQUIREMENTS.md` REQ-84 与仓外 `artifacts/work-242-sw-r183/report-242-SW-r183.md`）**：用户真机反馈「苹果霜雾白 S1」主题下主聊天区时间线里的旧式 `ChoiceCard` 又长又丑（限高滚动切选项、灰底输入域、未勾选时 `opacity:0.45` 泥灰方框按钮）。现问答面板已很好用，主聊天区确认卡只收轻为紧凑摘要 + 一键直达问答面板；问答专注页/待确认面板继续使用完整 `ChoiceCardSurface` 表单：
   - **透传 `openScreen` + r2 加固（Y-242-R183-01）**：`client/choices/timeline.tsx::registerChoiceTimeline` 在注册工厂闭包中安全捕获 `client.openScreen`（缺省/非函数/同步抛错均安全兜底），经 `client/qa/open-focus.ts::openQaFocus(openScreen, agentId)` → `openQaFocusForAgent(agentId)` 回调透传给 `ChoiceCard`；`client/qa/index.ts` 统一再导出 `openQaFocus`/`qaFocusOpenRequest`，精确发出 `{ screenId: "session-workbench-qa-focus", params: { agentId } }` 一步直达当前会话问答专注页。r2 起 `openQaFocus` 对纯空白 `agentId`（空串/空格/制表/换行）判无效返回 `false`；若宿主 `openScreen` 返回 thenable（rejecting Promise / 自定义 thenable / 敌意 `then` getter），内部捕获拒绝与异常，避免未处理拒绝且不拖垮时间线。
