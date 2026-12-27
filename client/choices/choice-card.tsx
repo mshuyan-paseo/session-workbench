@@ -225,6 +225,25 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const noteAutosize = useMultilineInputAutosize({
     value: noteValue, platform: Platform?.OS, compact, lineHeight: lineH, minHeight: compact ? 60 : 52, paddingVertical: compact ? 8 : 6,
   });
+  // R192：text 模式「回答内容」位于卡片内部限高 ScrollView 中（上方可能有快捷推荐）。聚焦/多行增高时
+  // 先把内部滚动拉到底让输入框与光标完整露出；外层问答专注页再按卡片真实几何把它滚到键盘与底栏上方。
+  // 仅在输入框真实聚焦期间自动滚底，初始挂载/未聚焦时不打扰用户浏览快捷推荐。
+  const textInputFocusedRef = useRef(false);
+  const handleTextInputFocus = () => {
+    textInputFocusedRef.current = true;
+    onInputFocus?.();
+    try { scrollRef.current?.scrollToEnd?.({ animated: true }); } catch { /* 旧宿主/结构替身无命令式滚动时保持可输入 */ }
+  };
+  const handleTextInputBlur = () => {
+    textInputFocusedRef.current = false;
+    onInputBlur?.();
+  };
+  const handleTextInputContentSizeChange = (first: any, second?: number) => {
+    textAutosize.onContentSizeChange(first, second);
+    if (textInputFocusedRef.current) {
+      try { scrollRef.current?.scrollToEnd?.({ animated: false }); } catch { /* ignore */ }
+    }
+  };
   // R156：本地 defer secondary 占位不参与专注页显式提交/标签协商；真实业务 secondary（如 skip_today）照常保留。
   const focusActions = view.actions.filter(a => !isLocalDeferPlaceholder(a));
   const focusPrimary = focusActions.find(a => a.kind === "primary") ?? focusActions.find(a => actionSubmitsSelections(a)) ?? focusActions[0];
@@ -838,9 +857,9 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                 multiline
                 ref={textAutosize.setRef}
                 scrollEnabled={textAutosize.scrollEnabled}
-                onContentSizeChange={textAutosize.onContentSizeChange}
-                onFocus={onInputFocus}
-                onBlur={onInputBlur}
+                onContentSizeChange={handleTextInputContentSizeChange}
+                onFocus={handleTextInputFocus}
+                onBlur={handleTextInputBlur}
                 value={textValue}
                 onChangeText={value => patchDraft(current => ({ ...current, text: String(value ?? "") }))}
                 editable={interactiveNow && !busy}

@@ -22,23 +22,39 @@ function useLayoutCallback(ref, onLayout) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || typeof cbRef.current !== 'function') return;
+    let lastX = -1;
+    let lastY = -1;
     let lastW = -1;
     let lastH = -1;
     const report = () => {
       if (typeof cbRef.current !== 'function') return;
+      // R192: 与真实 RN onLayout 一致——位置变化（例如上方原文加载后卡片 y 下移）也必须上报，
+      // 不能只在宽高变化时才触发，否则问答专注页的卡片绝对 y 会停留在加载前的旧值。
+      const x = Math.round(el.offsetLeft * 10) / 10;
+      const y = Math.round(el.offsetTop * 10) / 10;
       const r = el.getBoundingClientRect();
       const w = Math.round(r.width * 10) / 10;
       const h = Math.round(r.height * 10) / 10;
-      if (w === lastW && h === lastH) return;
+      if (x === lastX && y === lastY && w === lastW && h === lastH) return;
+      lastX = x;
+      lastY = y;
       lastW = w;
       lastH = h;
-      cbRef.current({ nativeEvent: { layout: { x: el.offsetLeft, y: el.offsetTop, width: w, height: h } } });
+      cbRef.current({ nativeEvent: { layout: { x, y, width: w, height: h } } });
     };
     report();
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(report);
     ro.observe(el);
-    return () => ro.disconnect();
+    // R192: 兄弟节点增高/减少会改变本节点的 y 但不改变自身尺寸；真实 RN 会因此重新触发 onLayout。
+    // 观察 offsetParent 的尺寸变化来忠实补报位置变化（例如上方补充说明多行增高后下方文字问答卡下移）。
+    let parentRo = null;
+    const offsetParent = el.offsetParent;
+    if (offsetParent && offsetParent !== el) {
+      parentRo = new ResizeObserver(report);
+      parentRo.observe(offsetParent);
+    }
+    return () => { ro.disconnect(); parentRo?.disconnect(); };
   }, [ref]);
 }
 
