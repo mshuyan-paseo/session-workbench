@@ -307,6 +307,9 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   // contain). Distinguish a click on the real rendered bitmap from the surrounding mask using the DOM image's
   // natural aspect + transformed bounding rect. Backdrop click closes; bitmap clicks keep double-tap zoom.
   const pointInsideRenderedImage = useCallback((event: any): boolean | null => {
+    // R191 永久不变量：原生 iOS/Android 路径的放大、双击与关闭完全不依赖 Web DOM（document/querySelector/
+    // getBoundingClientRect）。即使宿主运行环境额外注入了 document，原生也绝不查询或测量 DOM。
+    if (nativeMode) return null;
     const raw = event?.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event;
     const sources = [raw?.originalEvent, raw, event, event?.nativeEvent?.originalEvent].filter(Boolean);
     let pt: { x: number; y: number } | null = null;
@@ -341,7 +344,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     }
     const tolerance = 1;
     return pt.x >= draw.left - tolerance && pt.x <= draw.right + tolerance && pt.y >= draw.top - tolerance && pt.y <= draw.bottom + tolerance;
-  }, []);
+  }, [nativeMode]);
 
   // ---- 双击：两次点击间隔 ≤300ms 切换 1x ↔ 2.5x；单击只记录时间；点击图片外遮罩关闭。 ----
   const handleSurfacePress = useCallback((event?: any) => {

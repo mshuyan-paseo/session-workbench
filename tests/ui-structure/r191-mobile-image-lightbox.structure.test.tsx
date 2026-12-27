@@ -105,6 +105,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** R191 永久不变量：原生路径运行时即使存在 document，也绝不允许读取/查询/测量任何 Web DOM API。 */
+async function withPoisonedDocument<T>(fn: (dom: { querySelector: any; querySelectorAll: any; getBoundingClientRect: any }) => Promise<T>): Promise<T> {
+  const dom = {
+    querySelector: vi.fn(() => { throw new Error("native QaImageLightbox must not call document.querySelector"); }),
+    querySelectorAll: vi.fn(() => { throw new Error("native QaImageLightbox must not call document.querySelectorAll"); }),
+    getBoundingClientRect: vi.fn(() => { throw new Error("native QaImageLightbox must not call getBoundingClientRect"); }),
+  };
+  const previousDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: dom });
+  try {
+    return await fn(dom);
+  } finally {
+    if (previousDescriptor) Object.defineProperty(globalThis, "document", previousDescriptor);
+    else delete (globalThis as any).document;
+  }
+}
+
 test("R191 纯平移边界助手：1x 归零、未测视口不臆测、已知视口按 W/H×(zoom-1)/2 钳制正负越界", () => {
   const viewport = { width: 390, height: 844 };
   expect(clampPanForZoom({ x: 99, y: -88 }, 1, viewport)).toEqual({ x: 0, y: 0 });
@@ -125,6 +142,16 @@ test("R191 原生紧凑缩放栏常驻：iOS/Android 均有 −/百分比/＋，
       const lightbox = one(root, "qa-image-lightbox");
       expect(lightbox.type, `${platform} 原生灯箱根不得是 Pressable`).not.toBe("Pressable");
       expect(lightbox.props.onPress, "原生根不得挂整屏 onPress 截胡手势").toBeUndefined();
+      const rawTree: any = r.toJSON();
+      const topNode = Array.isArray(rawTree) ? rawTree[0] : rawTree;
+      expect(topNode?.type, `${platform} 原生渲染最外层必须是纯 View`).toBe("View");
+      const scroll = one(root, "qa-image-lightbox-scroll");
+      expect(scroll.type).toBe("ScrollView");
+      const scrollAncestorTypes: string[] = [];
+      for (let ancestor: any = scroll.parent; ancestor; ancestor = ancestor.parent) {
+        scrollAncestorTypes.push(String(ancestor.type));
+      }
+      expect(scrollAncestorTypes, `${platform} 最外层禁止用 Pressable 包裹 ScrollView`).not.toContain("Pressable");
       expect(byTestID(root, "qa-image-lightbox-controls").length, `${platform} 原生紧凑必须渲染控制栏`).toBeGreaterThanOrEqual(1);
       const zoomIn = one(root, "qa-image-lightbox-zoom-in");
       const zoomOut = one(root, "qa-image-lightbox-zoom-out");
@@ -173,6 +200,50 @@ test("R191 原生紧凑缩放栏常驻：iOS/Android 均有 −/百分比/＋，
       assertCleanStructure(r.toJSON());
       await unmountStructure(r);
     }
+  }
+});
+
+test("R191 永久不变量锁：iOS/Android 原生仅靠常驻缩放栏放大/重置/双击并关闭，注入 document 探针时零 querySelector/getBoundingClientRect 调用", async () => {
+  for (const platform of ["ios", "android"]) {
+    await withPoisonedDocument(async (dom) => {
+      let now = 2_000_000;
+      const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const onClose = vi.fn();
+      const r = await renderStructure(h(QaImageLightbox, {
+        uri: URI, alt: "流程图", fileName: "flow.png", theme: lightTheme, compact: true, platform, onClose,
+      } as any));
+      const root = r.root;
+      expect(byTestID(root, "qa-image-lightbox-controls").length, `${platform} 原生常驻控制栏`).toBe(1);
+      for (const id of ["qa-image-lightbox-zoom-out", "qa-image-lightbox-zoom-reset", "qa-image-lightbox-zoom-in"]) {
+        expect(byTestID(root, id).length, `${platform} 原生必须渲染 ${id}`).toBe(1);
+      }
+      // 放大：只走常驻 ＋ 按钮，不发送任何 DOM 查询。
+      await press(one(root, "qa-image-lightbox-zoom-in"));
+      expect(percentOf(root), `${platform} 原生 ＋ 从 100% 放大`).toBe("125%");
+      expect(transformOf(root, "qa-image-lightbox-surface").scale).toBe(1.25);
+      // 重置：点击百分比按钮回 100%。
+      await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(percentOf(root)).toBe("100%");
+      // 双击：原生 View onTouchStart/onTouchEnd 路径 1x → 2.5x，不走 Pressable/DOM。
+      const surface = one(root, "qa-image-lightbox-surface");
+      expect(typeof surface.props.onTouchEnd).toBe("function");
+      now += 500;
+      await tapNativeSurface(surface);
+      now += 120;
+      await tapNativeSurface(surface);
+      expect(percentOf(root), `${platform} 原生双击放大`).toBe("250%");
+      // 关闭：只走既有 44×44 × 按钮，不查询 DOM。
+      const close = one(root, "qa-image-preview-close");
+      expect(close.props.accessibilityLabel).toBe("关闭大图预览");
+      await press(close);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(dom.querySelector, `${platform} 不得调用 document.querySelector`).not.toHaveBeenCalled();
+      expect(dom.querySelectorAll, `${platform} 不得调用 document.querySelectorAll`).not.toHaveBeenCalled();
+      expect(dom.getBoundingClientRect, `${platform} 不得调用 getBoundingClientRect`).not.toHaveBeenCalled();
+      dateSpy.mockRestore();
+      assertCleanStructure(r.toJSON());
+      await unmountStructure(r);
+    });
   }
 });
 
