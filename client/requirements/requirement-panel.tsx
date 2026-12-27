@@ -5,7 +5,7 @@ import { useRpc, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/cl
 import { requirementLiveFactsSchema, requirementLiveRpc, requirementRpc, type RequirementLiveFacts, type RequirementView } from "../../shared/contracts";
 import { clearableRequirementCount } from "../../shared/requirements";
 import { RequirementCard } from "./card";
-import { requirementPill, useRequirementView } from "./requirement-view";
+import { requirementLiveViewKey, requirementPill, useRequirementView } from "./requirement-view";
 import { fontSizeOf, trackMetrics } from "./theme";
 import { formatDisplayError } from "../../shared/sanitize";
 
@@ -37,9 +37,14 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const call = useRpc(requirementRpc);
   const callLive = useRpc(requirementLiveRpc);
   const view = useRequirementView(agentId, seed);
-  // R174：实时副行事实只读一次（面板挂载或切换会话时）；失败/非法响应静默降级为本地静态副行。
-  // 无定时器、无订阅、无 metadata 写入：快照或 live 均不触发再次拉取。
-  const [liveState, setLiveState] = useState<{ agentId: string; facts: RequirementLiveFacts } | null>(null);
+  const viewKey = requirementLiveViewKey(view);
+  // R174 + 242-SW 热修：实时副行事实只读——面板挂载读取一次；打开期间需求视图变化
+  // （updatedAt / 条目 revision/updatedAt 等视图指纹变动）时重读一次。同一 agent+视图指纹的在途请求去重
+  // （切走再切回可复用同一 promise）；旧请求清理失效，迟到/乱序响应按序号丢弃。
+  // 无定时器、无轮询、无订阅、无 metadata 写入。新读取未完成前旧事实失效；失败/非法响应静默降级。
+  const [liveRead, setLiveRead] = useState<{ agentId: string; viewKey: string; facts: RequirementLiveFacts } | null>(null);
+  const liveRequestSeq = useRef(0);
+  const liveInFlight = useRef(new Map<string, Promise<unknown>>());
   const [busy, setBusy] = useState<null | "clear" | "status">(null);
   const [error, setError] = useState<{ kind: "clear" | "status"; message: string } | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -62,25 +67,43 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   const summary = view?.summary;
   const clearableCount = clearableRequirementCount(view);
   const hasRows = Boolean(view && view.items.length > 0);
-  const liveFacts = liveState?.agentId === agentId ? liveState.facts : null;
+  const liveFacts = liveRead && liveRead.agentId === agentId && liveRead.viewKey === viewKey ? liveRead.facts : null;
 
   useEffect(() => {
-    let cancelled = false;
-    setLiveState(current => current?.agentId === agentId ? current : null);
-    void Promise.resolve()
-      .then(() => callLive({ agentId }))
-      .then(raw => {
-        if (cancelled) return;
-        const parsed = requirementLiveFactsSchema.safeParse(raw);
-        setLiveState(parsed.success ? { agentId, facts: parsed.data } : null);
-      })
-      .catch(() => {
-        // 实时事实是增强项：RPC 失败时保留本地静态副行，不弹错、不关闭面板、不重试轮询。
-        if (!cancelled) setLiveState(null);
-      });
-    return () => { cancelled = true; };
+    const targetAgent = agentId;
+    const targetKey = viewKey;
+    const requestKey = `${targetAgent}\u0000${targetKey}`;
+    const seq = ++liveRequestSeq.current;
+    // 视图指纹/会话变化即作废旧事实；新读取落定前由共享派生函数诚实显示状态未取到（未登记 assignees 保持原样）。
+    setLiveRead(current => current && current.agentId === targetAgent && current.viewKey === targetKey ? current : null);
+    let pending = liveInFlight.current.get(requestKey);
+    if (!pending) {
+      let tracked: Promise<unknown>;
+      tracked = Promise.resolve()
+        .then(() => callLive({ agentId: targetAgent }))
+        .finally(() => {
+          if (liveInFlight.current.get(requestKey) === tracked) liveInFlight.current.delete(requestKey);
+        });
+      pending = tracked;
+      liveInFlight.current.set(requestKey, tracked);
+    }
+    let active = true;
+    void pending.then(raw => {
+      // 乱序/迟到丢弃：只有最新一次消费且仍挂载的响应可落位；旧视图或旧会话响应一律忽略。
+      if (!active || seq !== liveRequestSeq.current) return;
+      const parsed = requirementLiveFactsSchema.safeParse(raw);
+      setLiveRead(parsed.success ? { agentId: targetAgent, viewKey: targetKey, facts: parsed.data } : null);
+    }, () => {
+      // 实时事实是增强项：RPC 失败时静默降级（不弹错、不关闭面板、不重试轮询）。
+      if (!active || seq !== liveRequestSeq.current) return;
+      setLiveRead(null);
+    });
+    return () => {
+      active = false;
+      if (seq === liveRequestSeq.current) liveRequestSeq.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId]);
+  }, [agentId, viewKey]);
 
   /**
    * R82（派单 226）同类横扫：宿主 0.22.4 模块 3680 的弹层由每个注册帧持有，需求胶囊返回 null 只让按钮消失、

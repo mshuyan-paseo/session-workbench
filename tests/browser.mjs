@@ -1631,6 +1631,128 @@ try {
     await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
     await page.setViewportSize({ width: 1200, height: 900 });
   });
+  // ---- 242-SW 独立热修：正式入口补齐 requirement-checklist.live + 诚实降级 + 视图 revision/updatedAt 变动后刷新 ----
+  const verifyRequirementLiveInEdge = async ({ tag, width, height }) => {
+    const ASSIGNEE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const panelSel = '[data-testid="requirement-checklist-panel"]';
+    const sublineSel = id => `[data-testid="requirement-live-subline-${id}"]`;
+    const sublineText = async id => (await page.locator(sublineSel(id)).textContent() ?? '').trim();
+    const waitSubline = async (id, expected) => {
+      await page.waitForFunction(({ id, expected }) => (document.querySelector(`[data-testid="requirement-live-subline-${id}"]`)?.textContent ?? '').trim() === expected, { id, expected });
+    };
+    const waitLiveCalls = async count => {
+      await page.waitForFunction(n => window.fixture.requirementLiveCalls.length === n, count);
+    };
+    const bumpR1 = async () => page.evaluate(() => {
+      const f = window.fixture;
+      const doc = f.requirementDoc('a1');
+      const next = {
+        ...doc,
+        updatedAt: doc.updatedAt + 1,
+        items: doc.items.map(item => item.id === 'R1' ? { ...item, revision: item.revision + 1, updatedAt: item.updatedAt + 1, latestNote: '视图推进 ' + (item.revision + 1) } : item),
+      };
+      f.setAgentMetadata('a1', { 'session-workbench-requirements': next });
+    });
+    await page.setViewportSize({ width, height });
+    await page.evaluate(({ ASSIGNEE }) => {
+      const f = window.fixture;
+      f.removeGoal('a1');
+      f.removeRequirements('a1');
+      f.resetRequirementLive();
+      // 首次读取在途：运行事实先扣住，验证未返回前不闪现「暂未派单」。
+      f.requirementLiveQueue.push({
+        hold: true,
+        facts: {
+          observedAt: 1000, controllerRunning: false, activeChoiceCardIds: [],
+          runningAssignees: { R1: [{ agentId: ASSIGNEE, hostId: 'srv_home', hostLabel: '家-pc' }] },
+          coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+        },
+      });
+      f.seedRequirements('a1', [
+        { title: '热修执行项', status: 'in_progress', assignees: [ASSIGNEE] },
+        { title: '未登记进行项', status: 'in_progress' },
+        { title: '待排期项', status: 'pending' },
+      ]);
+      f.mountWorkbench();
+    }, { ASSIGNEE });
+    const reqPanel = page.locator(panelSel);
+    await reqPanel.waitFor({ state: 'visible' });
+    await waitSubline('R1', '已派单 · 状态未取到');
+    assert.equal(await sublineText('R2'), '已开工 · 暂未派单', `${tag}: 未登记 assignees 的进行中项保持原样`);
+    assert.equal((await sublineText('R1')).includes('暂未派单'), false, `${tag}: 首次读取未返回不得闪现暂未派单`);
+    assert.equal((await page.evaluate(() => window.fixture.requirementLiveCalls)).length, 1, `${tag}: 挂载只发一次 live`);
+
+    // 返回真实运行事实：执行中 · 主机名（单机 hostLabel）。
+    await page.evaluate(() => window.fixture.releaseRequirementLive());
+    await waitSubline('R1', '执行中 · 家-pc');
+    await mkdir(evidenceDir, { recursive: true });
+    await page.screenshot({ path: join(evidenceDir, `sw-live-${tag}-running.png`) });
+    await page.waitForTimeout(180);
+    assert.equal((await page.evaluate(() => window.fixture.requirementLiveCalls)).length, 1, `${tag}: 无视图变化时不得轮询 live`);
+    let overflow = await r66Overflow();
+    assert.ok(overflow.ok, `${tag}: 执行中副行零横向溢出: ${JSON.stringify(overflow)}`);
+
+    // 视图 revision/updatedAt 变动 + live 读取失败 → 重新读取一次并诚实显示状态未取到。
+    await page.evaluate(() => window.fixture.requirementLiveQueue.push({ error: 'requirement live unavailable (edge simulated)' }));
+    await bumpR1();
+    await waitLiveCalls(2);
+    await waitSubline('R1', '已派单 · 状态未取到');
+    assert.equal(await sublineText('R2'), '已开工 · 暂未派单', `${tag}: 降级不影响未登记 assignees 的进行中项`);
+    await page.screenshot({ path: join(evidenceDir, `sw-live-${tag}-status-unknown.png`) });
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, `${tag}: 状态未取到副行零横向溢出: ${JSON.stringify(overflow)}`);
+
+    // 再次变动 + coverage 完整且确无运行会话 → 才允许已开工暂未派单。
+    await page.evaluate(() => window.fixture.requirementLiveQueue.push({
+      facts: {
+        observedAt: 2000, controllerRunning: false, activeChoiceCardIds: [], runningAssignees: { R1: [] },
+        coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+      },
+    }));
+    await bumpR1();
+    await waitLiveCalls(3);
+    await waitSubline('R1', '已开工 · 暂未派单');
+    assert.equal(await sublineText('R2'), '已开工 · 暂未派单');
+    await page.screenshot({ path: join(evidenceDir, `sw-live-${tag}-awaiting-complete.png`) });
+
+    // 再次变动 + 完整覆盖观测到换到另一台主机执行 → 刷新为执行中 · 新主机名。
+    await page.evaluate(({ ASSIGNEE }) => window.fixture.requirementLiveQueue.push({
+      facts: {
+        observedAt: 3000, controllerRunning: false, activeChoiceCardIds: [],
+        runningAssignees: { R1: [{ agentId: ASSIGNEE, hostId: 'srv_company', hostLabel: '公司-pc' }] },
+        coverage: { complete: true, timedOut: false, unobservedHosts: [] },
+      },
+    }), { ASSIGNEE });
+    await bumpR1();
+    await waitLiveCalls(4);
+    await waitSubline('R1', '执行中 · 公司-pc');
+    await page.screenshot({ path: join(evidenceDir, `sw-live-${tag}-running-company.png`) });
+    overflow = await r66Overflow();
+    assert.ok(overflow.ok, `${tag}: 状态刷新后仍零横向溢出: ${JSON.stringify(overflow)}`);
+
+    // 真实状态写动作（标记完成）改变需求视图 → 自动再读一次 live；R1 关闭后不再有副行。
+    await page.getByRole('button', { name: 'R1 热修执行项，进行中', exact: true }).click();
+    await page.getByRole('button', { name: '标记完成 R1', exact: true }).click();
+    await page.getByRole('button', { name: 'R1 热修执行项，已完成', exact: true }).waitFor({ state: 'visible' });
+    await waitLiveCalls(5);
+    assert.equal(await page.locator(sublineSel('R1')).count(), 0, `${tag}: 已完成行不再渲染 live 副行`);
+    assert.equal(await sublineText('R2'), '已开工 · 暂未派单', `${tag}: 未登记项仍保持原样`);
+    await page.screenshot({ path: join(evidenceDir, `sw-live-${tag}-after-status-change.png`) });
+    await page.evaluate(() => {
+      window.fixture.unmountWorkbench();
+      window.fixture.removeRequirements('a1');
+      window.fixture.removeGoal('a1');
+      window.fixture.resetRequirementLive();
+    });
+    await page.locator('[data-workbench-host]').waitFor({ state: 'detached' });
+    await page.setViewportSize({ width: 1200, height: 900 });
+  };
+  await check('242-SW 热修 需求面板 live 真实 Edge 桌面 1280：在途不闪现暂未派单、执行中·主机名、失败诚实状态未取到、完整覆盖才暂未派单、revision/updatedAt 与真实状态写后刷新一次且无轮询零溢出', async () => {
+    await verifyRequirementLiveInEdge({ tag: 'desktop1280', width: 1280, height: 900 });
+  });
+  await check('242-SW 热修 需求面板 live 真实 Edge 移动 390：在途不闪现暂未派单、执行中·主机名、失败诚实状态未取到、完整覆盖才暂未派单、revision/updatedAt 与真实状态写后刷新一次且无轮询零溢出', async () => {
+    await verifyRequirementLiveInEdge({ tag: 'mobile390', width: 390, height: 844 });
+  });
   // ---- 派单 106-A：桌面端边界与异常用例（全屏编辑屏空白禁用/面板只读反向锁定/保存失败保留草稿/暂停继续切换与失败/加载与清除失败错误态）----
   await check('派单106-A G9: 全屏编辑屏空白/纯空白输入禁用「保存目标」，有效输入恢复可用', async () => {
     await page.evaluate(() => { window.fixture.seedGoal('a1', '全屏编辑屏原始目标'); window.fixture.mountGoalEdit(); });

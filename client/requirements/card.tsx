@@ -51,7 +51,7 @@ export function RequirementCard({ items, theme, compact = false, expandedId = nu
   onToggle?: (itemId: string) => void;
   busy?: boolean;
   onSetStatus?: (itemId: string, status: "done" | "cancelled") => void;
-  /** R174：面板一次性拉取的实时事实；缺省/未到达时各行使用本地静态降级。 */
+  /** R174 + 242-SW 热修：面板按需拉取的实时事实；缺省/未到达/视图已变更/失败时传 null，由共享派生函数诚实降级。 */
   live?: RequirementLiveFacts | null;
 }) {
   const colors = theme.colors;

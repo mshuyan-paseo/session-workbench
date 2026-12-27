@@ -115,6 +115,81 @@ describe("R174 deriveRequirementLiveSubline：六层互斥优先级", () => {
     expect(deriveRequirementLiveSubline({ item: target, byId: new Map(), live: withOther })).toMatchObject({ kind: "awaiting_dispatch" });
   });
 
+  it("5b 降级文案诚实：已登记 assignees 的 in_progress 只有在 live 覆盖完整且确无运行会话时才显示「已开工 · 暂未派单」；未取到/超时/覆盖不完整显示「已派单 · 状态未取到」；未登记 assignees 保持原样", () => {
+    const assigned = item({ status: "in_progress", assignees: [A] });
+    const unassigned = item({ status: "in_progress" });
+    const unknown = { kind: "dispatch_unknown", icon: "PauseCircle", tone: "neutral", text: "已派单 · 状态未取到" };
+    const awaiting = { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
+    // 首次读取尚未返回（live 缺省/null）与 RPC 失败/非法响应（调用方同样传 null）：不得断言暂未派单。
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map() })).toEqual(unknown);
+    expect(deriveRequirementLiveSubline({ item: assigned, byId: new Map(), live: null })).toEqual(unknown);
+    // RPC 返回失败/离线缺口：coverage.complete=false → 未知。
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ coverage: { complete: false, timedOut: false, unobservedHosts: [{ hostId: "srv_remote", hostLabel: "离线B", status: "offline" }] } }),
+    })).toEqual(unknown);
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ runningAssignees: { R1: [] }, coverage: { complete: false, timedOut: false, unobservedHosts: [{ hostId: "self", hostLabel: "本机", status: "failed" }] } }),
+    })).toEqual(unknown);
+    // 超时：即使畸形的 complete=true，只要 timedOut=true 仍不得声称暂未派单。
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ coverage: { complete: false, timedOut: true, unobservedHosts: [{ hostId: "self", hostLabel: "本机", status: "unknown" }] } }),
+    })).toEqual(unknown);
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ coverage: { complete: true, timedOut: true, unobservedHosts: [] } }),
+    })).toEqual(unknown);
+    // 不完整覆盖但已经观测到该 assignee 真实运行：仍按第 2 层亮蓝「执行中」。
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({
+        runningAssignees: { R1: [{ agentId: A, hostId: "srv_home", hostLabel: "家-pc" }] },
+        coverage: { complete: false, timedOut: false, unobservedHosts: [{ hostId: "srv_remote", hostLabel: "离线B", status: "offline" }] },
+      }),
+    })).toEqual({ kind: "running", icon: "CircleDot", tone: "accent", text: "执行中 · 家-pc" });
+    // 主控真实运行（已观测事实）仍按第 5 层既有口径显示「主控推进中」，不因其它主机缺口改写。
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ controllerRunning: true, coverage: { complete: false, timedOut: false, unobservedHosts: [{ hostId: "srv_remote", hostLabel: "离线B", status: "offline" }] } }),
+    })).toEqual({ kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" });
+    // 覆盖完整、探针确无运行中的已登记 assignee：才允许显示已开工暂未派单。
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ runningAssignees: { R1: [] }, coverage: { complete: true, timedOut: false, unobservedHosts: [] } }),
+    })).toEqual(awaiting);
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ controllerRunning: false, runningAssignees: {}, coverage: { complete: true, timedOut: false, unobservedHosts: [] } }),
+    })).toEqual(awaiting);
+    // 完整覆盖但运行事实属于别的 assignee：同样确认该需求无运行会话 → 暂未派单。
+    expect(deriveRequirementLiveSubline({
+      item: assigned,
+      byId: new Map(),
+      live: facts({ runningAssignees: { R2: [{ agentId: B, hostId: "srv_b", hostLabel: "远端B" }] } }),
+    })).toEqual(awaiting);
+    // 没有登记 assignees：保持原样，首次挂载/降级/无 live 一律仍是已开工暂未派单。
+    expect(deriveRequirementLiveSubline({ item: unassigned, byId: new Map() })).toEqual(awaiting);
+    expect(deriveRequirementLiveSubline({ item: unassigned, byId: new Map(), live: null })).toEqual(awaiting);
+    expect(deriveRequirementLiveSubline({
+      item: unassigned,
+      byId: new Map(),
+      live: facts({ coverage: { complete: false, timedOut: true, unobservedHosts: [{ hostId: "self", hostLabel: "本机", status: "unknown" }] } }),
+    })).toEqual(awaiting);
+    // 空数组/纯空白登记视为未登记 assignees。
+    expect(deriveRequirementLiveSubline({ item: item({ status: "in_progress", assignees: [] }), byId: new Map() })).toEqual(awaiting);
+    expect(deriveRequirementLiveSubline({ item: item({ status: "in_progress", assignees: ["   "] }), byId: new Map() })).toEqual(awaiting);
+  });
+
   it("6 待排期 pending：可解析暂不开工原因→「暂缓 · 简因」，否则 Circle 灰「待排期」；已关闭/已并入返回 null", () => {
     const deferred = item({ status: "pending", latestNote: "暂不开工：等 R141 修复完成后一起做完整回归验证与发版确认" });
     const result = deriveRequirementLiveSubline({ item: deferred, byId: new Map() });

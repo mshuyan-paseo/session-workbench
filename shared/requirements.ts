@@ -202,6 +202,7 @@ export type RequirementLiveSublineKind =
   | "exempt_umbrella"
   | "exempt_window"
   | "controller_running"
+  | "dispatch_unknown"
   | "awaiting_dispatch"
   | "deferred"
   | "queued";
@@ -219,8 +220,9 @@ export interface RequirementLiveSubline {
  * deriveRequirementLiveSubline 的稳定入参：
  * - item：当前条目；只有未关闭且未并入的条目才会产生副行。
  * - byId / items：用于解析生效中的 blockedBy（指向仍开放需求的依赖）。byId 优先；两者都缺省视为无依赖。
- * - live：requirementLiveRpc 返回的事实；缺省/null 时使用本地静态降级（无运行中 assignee、
- *   主控状态未知按未运行处理、无有效待确认卡信息）。
+ * - live：requirementLiveRpc 返回的事实；缺省/null 表示首次读取尚未返回或读取失败/非法。
+ *   此时不把未知当空闲：已登记 assignees 的 in_progress 诚实显示「已派单 · 状态未取到」，
+ *   未登记 assignees 的 in_progress 保持原静态口径；其余层按既有静态降级处理。
  * - controllerRunning：显式覆盖主控运行状态（优先于 live.controllerRunning；null/undefined 时回退 live）。
  * - now：保留给调用方做确定性时钟注入；本函数不读系统时钟、不产生副作用。
  */
@@ -260,6 +262,10 @@ export function compactRequirementDeferReason(reason: string): string {
  *   3. status=waiting，或条目绑定的 waitingCardId 在有效待确认卡集合中 → HelpCircle 橙：`等你确认`；
  *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等外部窗口`；
  *   5. status=in_progress → PauseCircle 灰蓝：主控运行中 `主控推进中`，否则 `已开工 · 暂未派单`；
+ *      其中已登记 assignees 但未观测到运行的需求，仅当 live 覆盖完整（complete=true、
+ *      timedOut=false、无未观测主机，确无运行会话）时才可显示 `已开工 · 暂未派单`；
+ *      首次读取在途、live 未取到、失败、超时或覆盖不完整一律 `已派单 · 状态未取到`；
+ *      未登记 assignees 的进行中需求保持原样 `已开工 · 暂未派单`；
  *   6. status=pending → Circle 灰：latestNote 含可解析「暂不开工：」原因 → `暂缓 · <简因>`，否则 `待排期`。
  * 已关闭（done/cancelled/已并入）返回 null。不修改入参、不读时钟、无 I/O。
  */
@@ -308,9 +314,19 @@ export function deriveRequirementLiveSubline(input: RequirementLiveSublineInput)
     const controllerRunning = typeof input.controllerRunning === "boolean"
       ? input.controllerRunning
       : live?.controllerRunning === true;
-    return controllerRunning
-      ? { kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" }
-      : { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
+    if (controllerRunning) return { kind: "controller_running", icon: "PauseCircle", tone: "neutral", text: "主控推进中" };
+    // 已登记 assignees 但未观测到运行：只有覆盖完整且确无运行会话才可断言暂未派单；
+    // 未取到/超时/覆盖不完整时状态未知，诚实显示已派单但状态未取到。未登记 assignees 保持原样。
+    if (assignees.size > 0) {
+      const coverage = live?.coverage;
+      const observationComplete = coverage?.complete === true
+        && coverage.timedOut === false
+        && coverage.unobservedHosts.length === 0;
+      if (!observationComplete) {
+        return { kind: "dispatch_unknown", icon: "PauseCircle", tone: "neutral", text: "已派单 · 状态未取到" };
+      }
+    }
+    return { kind: "awaiting_dispatch", icon: "PauseCircle", tone: "neutral", text: "已开工 · 暂未派单" };
   }
   // 6. 待排期：可解析的暂不开工原因压成短因；否则待排期。
   const parsed = parseDeferReason(item.latestNote);

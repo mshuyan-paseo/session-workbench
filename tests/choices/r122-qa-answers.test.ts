@@ -740,7 +740,7 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     // R145：新增 session-workbench.qa.control + session-workbench.qa.image.read；旧 qa-answers 控制 RPC 保留兼容。
     assert.ok(handlerNames.includes("session-workbench.qa.control"), `统一入口必须注册问答 v3 控制 RPC: ${handlerNames.join(",")}`);
     assert.ok(handlerNames.includes("session-workbench.qa.image.read"), `统一入口必须注册安全图片读取 RPC: ${handlerNames.join(",")}`);
-    assert.equal(handlerNames.length, 12, `R145 新增 2 个 v3 RPC 后共 12 个 RPC/订阅: ${handlerNames.join(",")}`);
+    assert.equal(handlerNames.length, 13, `242-SW 热修补齐正式入口需求 live 后共 13 个 RPC/订阅: ${handlerNames.join(",")}`);
     assert.equal(settings.length, 1, "R125：经官方 registerSettings 注册一个宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
     assert.deepEqual(settings[0].schema.parse({}), { askWithoutCardGuard: true }, "提问未发卡守卫默认开启");
