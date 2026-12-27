@@ -1119,6 +1119,10 @@ await check("R195-REQ92-E2E-15 默认多选取消至 0 项底栏发送带 aria-d
     const heightUnchecked = await page.locator('[data-testid="qa-focus-card-c-195"]').evaluate(el => Math.round(el.getBoundingClientRect().height));
     assert.ok(Math.abs(heightChecked - heightUnchecked) <= 1, `取消勾选到 0 项卡片真实高度必须稳定不跳动: checked=${heightChecked} unchecked=${heightUnchecked}`);
     const sendBtn = page.locator('[data-testid="qa-followup-send"]');
+    // R-S1：取消勾选与发送按钮禁用态更新由不同状态切片驱动，存在毫秒级异步收敛窗口；等待 aria-disabled 精确收敛为 "true"
+    // （最长 3s），超时后仍由下方原精确断言失败，绝不放宽期望值或删除该检查。
+    await page.waitForFunction(() => document.querySelector('[data-testid="qa-followup-send"]')?.getAttribute("aria-disabled") === "true", null, { timeout: 3000 }).catch(() => {});
+    assert.equal(await sendBtn.getAttribute("aria-disabled"), "true", "0 勾选时发送按钮必须收敛到精确 aria-disabled=\"true\"");
     assert.equal(await sendDisabled(page), true, "0 勾选时发送按钮禁用");
     const desc = await sendBtn.getAttribute("aria-description");
     assert.equal(desc, "请至少勾选一项后再提交", `禁用发送按钮必须带 aria-description: got=${desc}`);

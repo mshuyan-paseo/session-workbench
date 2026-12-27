@@ -9,6 +9,7 @@
 - **规则 A 发送语义**：底栏为空 → `v0.8.10` 一键确认全部已填卡；显式触碰且已填卡 + 追问 → 同包提交；从未触碰的默认勾选卡/未填必填卡 + 追问文字/批注/图片 → `submit_batch.supersedeCardIds` 在同一原子事务把追问真实送达并收口未触碰卡为 `superseded`（旧版 legacy 未接管卡 `answered_in_chat`），**绝不伪造 `selectedIds` 或 `<session-workbench-choices submitted>` 选择块**；成功后 `pendingCount = unreadCount = actionableCount = 0`、清空草稿与图片、立刻自动回主、问答胶囊立刻消失；发送失败保留全部内容，带图超时 `unknown` 保留「查询状态 / 放弃待确认」防重发状态机。失败回翻与迟到成功重新收口均持久化实际 `supersededCardIds`，兼容旧客户端缺省字段。
 - **iOS 键盘避让根治**：真实 iOS 以原生 `KeyboardAvoidingView behavior="padding"` 为第一防线（宿主编译器实测外部依赖可用），并与 `useKeyboardInset` 互斥防双倍；`screenHeight` 不可用时合法键盘高度改用安全上限 1200 封顶绝不归零；iOS 实测容器底边仍被键盘覆盖时，表观容器收缩不再误判 `alreadyAdjusted` 清零 `paddingBottom`；`Dimensions`/`Keyboard`/`KeyboardAvoidingView` 改具名导入。
 - **跨机终审返工（F-01～F-07、S-01～S-04）**：服务端为唯一权威，仅实际 `resolvedIds` 可收口/回翻/记入账本 `resolvedSupersededCardIds`（请求候选仅 `requestedSupersedeCardIds` 审计）；迟到成功不再吞掉同卡较新失败提交；纯图/卡片+图绝不吞 `send_failed` 显式回答；客户端不再把失败卡列为 supersede 候选或假回主；乐观 superseded 随后台失败/权威回翻立即撤销（单调快照仅对规则 A 暂定终态允许严格更新帧回翻）；统一 `QA_MAX_CARDS_PER_BATCH = maxActiveTopics×maxAwaitingCardsPerTopic = 240` 消除 20 张硬编码；恢复精确游标 `===4`、真实 Edge seq56 复位未读、Web 聚焦无默认黑框、强制满 10 张真实横向滚动与假 RPC 镜像水位/回翻对齐。三项暂缓口径保持现行行为待用户决定。
+- **发版前复审收口（R-S1、R-S3；R-S2 异常帧锁本次不做）**：`R195-REQ92-E2E-15` 取消勾选后以最长 3s 的 `waitForFunction` 等待 `aria-disabled` 精确收敛为 `"true"`，超时仍由原精确断言失败，未放宽/删除检查；REQ-93 实现约定来源补入设计稿 `qa-composer-layout-design.html`（公司-pc 共享盘）的文件名与已核实行号指针 `:344,351-413,418-487,536-537`（A1/A2 可见设计、待处理卡隐藏「✓ 已读」）。
 - 版本号保持 `0.8.11`、不发版、不打 tag；完整需求与验收绑定见 `REQUIREMENTS.md` REQ-93。
 
 ## v0.8.11
