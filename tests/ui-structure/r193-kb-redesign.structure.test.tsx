@@ -368,6 +368,74 @@ function deriveViewFor(c: StoredChoiceCard): any {
   return { cardId: c.cardId, inputKey: c.inputKey, title: c.title, hint: c.hint, mode: c.mode, allowNote: c.allowNote, groups: c.groups, items: c.items, actions: c.actions, createdAt: c.createdAt, expiresAt: c.expiresAt, state: "awaiting", submission: null, resolved: null };
 }
 
+test("R193-STRUCT-IME-1 抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value prop、defaultValue+稳定挂载，输入期间不重挂不回绑", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const input0 = hostNode(renderer, "qa-followup-sheet-input");
+  expect(input0.props.value, "不得传受控 value（iOS 拼音组合态会被覆盖打断）").toBeUndefined();
+  expect(typeof input0.props.defaultValue, "必须非受控 defaultValue").toBe("string");
+  const initialDefault = input0.props.defaultValue;
+  // 模拟中文拼音组合态连续按键：父级可刷新但绝不重挂/回绑受控 value。
+  await act(async () => { input0.props.onChangeText("zhong"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("zhong'wen"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("中文"); await flush(); });
+  const input1 = hostNode(renderer, "qa-followup-sheet-input");
+  expect(input1.props.value, "输入期间仍无受控 value").toBeUndefined();
+  expect(input1.props.defaultValue, "输入期间挂载稳定：defaultValue 保持打开时初值，不随按键重挂").toBe(initialDefault);
+  // 关闭再开：以最新草稿为新 defaultValue 重挂，草稿不丢。
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const reopened = hostNode(renderer, "qa-followup-sheet-input");
+  expect(reopened.props.value).toBeUndefined();
+  expect(reopened.props.defaultValue, "重开以最新草稿为 defaultValue").toBe("中文");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-IME-2 卡片备注抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value、defaultValue+稳定挂载、关闭再开不丢", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry.props.onPress(); await flush(); });
+  const note0 = hostNode(renderer, "choice-note-sheet-input");
+  expect(note0.props.value, "备注抽屉不得传受控 value").toBeUndefined();
+  expect(typeof note0.props.defaultValue).toBe("string");
+  const initialDefault = note0.props.defaultValue;
+  await act(async () => { note0.props.onChangeText("bei"); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("备注中文"); await flush(); });
+  const note1 = hostNode(renderer, "choice-note-sheet-input");
+  expect(note1.props.value).toBeUndefined();
+  expect(note1.props.defaultValue, "输入期间挂载稳定").toBe(initialDefault);
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { entry.props.onPress(); await flush(); });
+  expect(hostNode(renderer, "choice-note-sheet-input").props.defaultValue, "关闭再开备注不丢").toBe("备注中文");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SEND-2 原生底栏右下角发送直接 sendBatch 不弹抽屉（v0.8.15 真机反馈2）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  // 先在抽屉写草稿再关闭（同步草稿），随后点右下角发送应直接提交且不弹抽屉。
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("直接发送草稿"); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
+  expect(submitCalls, "右下角发送直接走 submit_batch").toHaveLength(1);
+  expect(submitCalls[0].text).toBe("直接发送草稿");
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "点右下角发送绝不弹输入抽屉").toHaveLength(0);
+  await unmount(renderer);
+});
+
 test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开保留草稿可重试", async () => {
   const t = topic(1);
   setAgent({ "session-workbench-qa": qaDoc([t]) });
@@ -388,7 +456,7 @@ test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开�
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   const reopened = hostNode(renderer, "qa-followup-sheet-input");
   expect(reopened, "失败后重开抽屉可见").toBeTruthy();
-  expect(reopened.props.value, "失败后重开草稿保留可重试").toBe("失败保留草稿");
+  expect(reopened.props.defaultValue, "失败后重开草稿保留可重试（非受控 defaultValue）").toBe("失败保留草稿");
   await unmount(renderer);
 });
 
@@ -411,7 +479,7 @@ test("R193-STRUCT-MF01-LEGACY legacy 路径发送标记生命周期：落定/手
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   const reopened = hostNode(renderer, "qa-followup-sheet-input");
   expect(reopened, "MF-01 legacy：重开必须停留").toBeTruthy();
-  expect(reopened.props.value).toBe("legacy 草稿");
+  expect(reopened.props.defaultValue).toBe("legacy 草稿");
   // 手动关闭再重开 likewise 停留。
   const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
   await act(async () => { modal.props.onOpenChange(false); await flush(); });
@@ -433,7 +501,7 @@ test("R193-STRUCT-SHEET-4 原生抽屉关闭再打开草稿不丢：追问 + 卡
   let modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
   await act(async () => { modal.props.onOpenChange(false); await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
-  expect(hostNode(renderer, "qa-followup-sheet-input").props.value, "追问草稿关闭再开不丢").toBe("暂存草稿追问");
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "追问草稿关闭再开不丢（非受控 defaultValue）").toBe("暂存草稿追问");
   modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
   await act(async () => { modal.props.onOpenChange(false); await flush(); });
   // 卡片备注双草稿：c-1 写 note1 关；c-2 写 note2 关；重开 c-1 仍 note1、重开 c-2 仍 note2。
@@ -445,9 +513,9 @@ test("R193-STRUCT-SHEET-4 原生抽屉关闭再打开草稿不丢：追问 + 卡
   await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("备注二"); await flush(); });
   await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
   await act(async () => { noteEntries()[0].props.onPress(); await flush(); });
-  expect(hostNode(renderer, "choice-note-sheet-input").props.value, "切换卡片后 c-1 备注不丢").toBe("备注一");
+  expect(hostNode(renderer, "choice-note-sheet-input").props.defaultValue, "切换卡片后 c-1 备注不丢（非受控 defaultValue）").toBe("备注一");
   await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
   await act(async () => { noteEntries()[1].props.onPress(); await flush(); });
-  expect(hostNode(renderer, "choice-note-sheet-input").props.value, "切换卡片后 c-2 备注不丢").toBe("备注二");
+  expect(hostNode(renderer, "choice-note-sheet-input").props.defaultValue, "切换卡片后 c-2 备注不丢（非受控 defaultValue）").toBe("备注二");
   await unmount(renderer);
 });

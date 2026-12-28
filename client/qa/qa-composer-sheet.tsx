@@ -1,9 +1,10 @@
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { Annotation } from "../../shared/model.ts";
 import type { QaImagesController } from "./image-attach/use-qa-images.ts";
-import { QaImageBar } from "./image-attach/qa-image-bar.tsx";
+import { QaImageBar, QaImagePickerButton } from "./image-attach/qa-image-bar.tsx";
 import { Icon } from "@getpaseo/plugin/client/ui";
 
 /**
@@ -44,6 +45,25 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
   const lineH = base + 7;
   const smLineH = sm + 5;
   const drafts = props.annotationDrafts ?? [];
+  // v0.8.15 真机中文 IME 根治（同 editor-modal.tsx:92 先例）：TextInput 非受控 defaultValue + 稳定 key。
+  // sessionKey 仅在「关闭→打开」或「发送成功清空正文」时递增重挂；输入期间保持稳定，绝不重挂、绝不回绑 value。
+  const [sessionKey, setSessionKey] = useState(0);
+  const [initialText, setInitialText] = useState(text);
+  const prevOpenRef = useRef(open);
+  const prevTextRef = useRef(text);
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    const prevText = prevTextRef.current;
+    prevOpenRef.current = open;
+    prevTextRef.current = text;
+    if (open && !wasOpen) {
+      setInitialText(text);
+      setSessionKey(k => k + 1);
+    } else if (open && wasOpen && text === "" && prevText !== "") {
+      setInitialText("");
+      setSessionKey(k => k + 1);
+    }
+  }, [open, text]);
   return (
     <Modal title={props.title ?? "继续追问"} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
@@ -67,25 +87,35 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
         {props.annotationError ? (
           <Text testID="qa-sheet-annotation-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{props.annotationError}</Text>
         ) : null}
-        {props.images ? <QaImageBar images={props.images} theme={theme} compact={compact} showPicker /> : null}
-        <TextInput
-          testID="qa-followup-sheet-input"
-          accessibilityLabel="继续追问"
-          multiline
-          value={text}
-          onChangeText={(value: string) => onTextChange(String(value ?? ""))}
-          editable={editable}
-          placeholder="继续追问…"
-          placeholderTextColor={c.foregroundMuted}
-          maxLength={8000}
+        {/* v0.8.15 反馈3：上方仅缩略图条（showPicker=false，0 图返回 null 不占行）；选图入口与输入框同行居左。 */}
+        {props.images ? <QaImageBar images={props.images} theme={theme} compact={compact} showPicker={false} /> : null}
+        <View
           style={{
-            minHeight: 100, maxHeight: 220,
-            color: c.foreground, fontSize: base, lineHeight: lineH,
+            flexDirection: "row", alignItems: "flex-end", gap: 8,
             borderWidth: 1, borderColor: c.border, borderRadius: 10,
-            paddingHorizontal: 12, paddingVertical: 10, textAlignVertical: "top",
-            backgroundColor: c.surface0,
+            backgroundColor: c.surface0, paddingHorizontal: 8, paddingVertical: 8,
           }}
-        />
+        >
+          {props.images ? <QaImagePickerButton images={props.images} theme={theme} compact={compact} /> : null}
+          <TextInput
+            key={sessionKey}
+            testID="qa-followup-sheet-input"
+            accessibilityLabel="继续追问"
+            multiline
+            defaultValue={initialText}
+            onChangeText={(value: string) => onTextChange(String(value ?? ""))}
+            editable={editable}
+            placeholder="继续追问…"
+            placeholderTextColor={c.foregroundMuted}
+            maxLength={8000}
+            style={{
+              flex: 1, minWidth: 0, minHeight: 84, maxHeight: 220,
+              color: c.foreground, fontSize: base, lineHeight: lineH,
+              borderWidth: 0, paddingHorizontal: 4, paddingVertical: 4, textAlignVertical: "top",
+              backgroundColor: "transparent",
+            }}
+          />
+        </View>
         {props.pendingNotice ? (
           <Text testID="qa-sheet-pending-notice" style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{props.pendingNotice}</Text>
         ) : null}

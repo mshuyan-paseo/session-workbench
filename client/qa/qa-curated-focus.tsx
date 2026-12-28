@@ -905,7 +905,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   /* ----------------------------- explicit bottom send / read ----------------------------- */
   const [followText, setFollowText] = useState("");
   const followTextRef = useRef("");
-  followTextRef.current = followText;
+  // v0.8.15：ref 为正文唯一实时权威（底栏/抽屉 onChangeText 直写）；state 仅用于预览/sendDisabled，
+  // 抽屉输入期间按空/非空切换节流刷新（非受控 TextInput 不回绑 value），关闭抽屉时同步预览。
+  // 绝不在渲染期把 state 回写 ref（否则节流后的旧 state 会覆盖正在输入的草稿）。
   const [busy, setBusy] = useState<"send" | "read" | null>(null);
   /** 结果待确认的内联提示（非错误色）；非空时发送按钮始终可用于按原快照查询/重试同一 submissionId。 */
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
@@ -1058,7 +1060,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       }
       const recovery = job.recovery;
       if (typeof recovery?.followText === "string" && recovery.followText.length > 0 && !restoredFollowText) {
-        setFollowText(prev => (prev.length > 0 ? prev : recovery.followText!));
+        setFollowText(prev => {
+          const next = prev.length > 0 ? prev : recovery.followText!;
+          followTextRef.current = next;
+          return next;
+        });
         restoredFollowText = true;
       }
       if (recovery?.annotations && recovery.annotations.length > 0) {
@@ -1136,7 +1142,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const state = effectiveCardView(card).state;
       return state === "awaiting" || state === "send_failed";
     });
-    const raw = followText;
+    const raw = followTextRef.current;
     const notesToSend = annotationSession && annotationScope ? annotationSession.store.drafts(annotationScope) : [];
     const annotationBatchId = annotationSession && annotationScope ? annotationSession.store.batchId(annotationScope) : undefined;
     const withAnnotations = notesToSend.length > 0 && typeof annotationBatchId === "string" && annotationBatchId.length > 0;
@@ -1446,7 +1452,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     void sendBatch();
   }, [sendBatch]);
   const handleComposerSheetOpenChange = useCallback((open: boolean) => {
-    if (!open) sheetSendPendingRef.current = false;
+    if (!open) {
+      sheetSendPendingRef.current = false;
+      setFollowText(followTextRef.current); // 关闭时把抽屉实时草稿同步回预览/sendDisabled
+    }
     setComposerSheetOpen(open);
   }, []);
   useEffect(() => {
@@ -2273,7 +2282,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               accessibilityHint={sendDisabledReason}
               {...(Platform.OS === "web" && sendDisabledReason ? { "aria-description": sendDisabledReason } as any : {})}
               disabled={sendDisabled}
-              onPress={() => { if (composerSheetEnabled) setComposerSheetOpen(true); else void sendBatch(); }}
+            onPress={() => { void sendBatch(); }}
               style={({ pressed }: any) => ({
                 minWidth: compact ? 60 : 64, minHeight: compact ? 44 : 40, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
                 backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1, flexShrink: 0,
@@ -2298,7 +2307,14 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           theme={theme}
           compact={compact}
           text={followText}
-          onTextChange={(next: string) => { followTextRef.current = next; setFollowText(next); }}
+          onTextChange={(next: string) => {
+            // v0.8.15 真机中文 IME：实时写 ref；仅空/非空切换（影响 sendDisabled）才刷新父渲染，
+            // 拼音组合态期间绝不把受控 value 推回原生 TextInput（抽屉 TextInput 为非受控 defaultValue+稳定 key）。
+            followTextRef.current = next;
+            const wasEmpty = followText.trim().length === 0;
+            const nowEmpty = next.trim().length === 0;
+            if (wasEmpty !== nowEmpty) setFollowText(next);
+          }}
           editable={busy !== "send"}
           sendDisabled={sendDisabled}
           sendDisabledReason={sendDisabledReason}

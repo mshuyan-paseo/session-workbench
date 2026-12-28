@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -23,14 +24,29 @@ export function ChoiceNoteSheet(props: {
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const lineH = base + 7;
+  // v0.8.15 真机中文 IME 根治（同 editor-modal.tsx:92 先例）：非受控 defaultValue + 稳定 key；
+  // 仅关闭→打开时以最新草稿重挂；输入期间不重挂、不回绑 value。onChangeText 实时写 draft-store，
+  // 故关闭/外部提交都能带上刚输入的备注，关闭再开不丢。
+  const [sessionKey, setSessionKey] = useState(0);
+  const [initialValue, setInitialValue] = useState(value);
+  const prevOpenRef = useRef(open);
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (open && !wasOpen) {
+      setInitialValue(value);
+      setSessionKey(k => k + 1);
+    }
+  }, [open, value]);
   return (
     <Modal title={label} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
         <TextInput
+          key={sessionKey}
           testID={testID}
           accessibilityLabel={label}
           multiline
-          value={value}
+          defaultValue={initialValue}
           onChangeText={(next: string) => onChange(String(next ?? ""))}
           editable={editable}
           placeholder={props.placeholder ?? label}

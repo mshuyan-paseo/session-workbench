@@ -334,15 +334,24 @@ await check("R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按�
       await page.locator('[data-testid="qa-followup-input"]').click();
       await page.waitForSelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
       assert.equal(await page.locator('[data-testid="qa-followup-sheet-input"]').count(), 1, "抽屉内 SDK TextInput");
-      // S-03：抽屉内选图入口可见且在抽屉边界内（HtmlFrame 替身保真）。
+      // S-03 + v0.8.15 反馈3：选图入口可见、在抽屉边界内、且与输入框同行位于其左侧（不单独占上方一行）；0 图无多余图片条。
       const pickerBox = await page.evaluate(() => {
         const p = document.querySelector('[data-testid="qa-image-picker-frame"]');
         const s = document.querySelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
-        if (!p || !s) return null;
-        const pr = p.getBoundingClientRect(); const sr = s.getBoundingClientRect();
-        return { w: pr.width, h: pr.height, inside: pr.top >= sr.top - 1 && pr.bottom <= sr.bottom + 1 && pr.left >= sr.left - 1 && pr.right <= sr.right + 1 };
+        const inp = document.querySelector('[data-testid="qa-followup-sheet-input"]');
+        if (!p || !s || !inp) return null;
+        const pr = p.getBoundingClientRect(); const sr = s.getBoundingClientRect(); const ir = inp.getBoundingClientRect();
+        return {
+          w: pr.width, h: pr.height,
+          inside: pr.top >= sr.top - 1 && pr.bottom <= sr.bottom + 1 && pr.left >= sr.left - 1 && pr.right <= sr.right + 1,
+          leftOfInput: pr.right <= ir.left + 2,
+          sameRow: pr.top < ir.bottom && pr.bottom > ir.top,
+          extraBar: !!s.querySelector('[data-testid="qa-image-attach-bar"]') || !!s.querySelector('[data-testid="qa-image-thumb-scroll"]'),
+        };
       });
       assert.ok(pickerBox && pickerBox.w >= 40 && pickerBox.h >= 40 && pickerBox.inside, `抽屉内 40x40 选图入口可见: ${JSON.stringify(pickerBox)}`);
+      assert.ok(pickerBox.leftOfInput && pickerBox.sameRow, `v0.8.15：加图按钮须与输入框同行且在其左侧: ${JSON.stringify(pickerBox)}`);
+      assert.equal(pickerBox.extraBar, false, "v0.8.15：0 图时抽屉内不得有多余图片条占位");
       await page.screenshot({ path: join(evidenceDir, "r193-sheet-light-after.png"), fullPage: false });
       await page.locator('[data-testid="qa-followup-sheet-input"]').fill("抽屉里的追问正文");
       await page.locator('[data-testid="qa-followup-sheet-input"]').focus();

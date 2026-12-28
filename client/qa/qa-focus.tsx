@@ -1149,7 +1149,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
                   accessibilityRole="button"
                   accessibilityLabel="发送追问"
                   disabled={sendDisabled}
-                  onPress={() => { if (composerSheetEnabled) setComposerSheetOpen(true); else void followUp(); }}
+                  onPress={() => { void followUp(); }}
                   style={({ pressed }) => ({
                     minWidth: compact ? 44 : 40, minHeight: compact ? 44 : 40, borderRadius: 10, borderWidth: 1, borderColor: c.border,
                     backgroundColor: pressed ? c.surface2 : c.surface1, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1,
