@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -14,8 +14,10 @@ import { Icon } from "@getpaseo/plugin/client/ui";
  * keyboardBlurBehavior="restore"），SDK TextInput 在 BottomSheetScope 内即 BottomSheetTextInput，
  * 聚焦登记给 sheet 由其抬进可视区（宿主契约见 adaptive-modal-sheet.tsx:955-990 / sheet-aware.tsx:7-23）。
  *
- * 本组件只是现有底栏状态的另一个编辑面：草稿/图片/批注仍是专注页同一份状态，
- * 发送仍调专注页唯一 sendBatch/followUp（outbox、幂等、图片、批注、重试、自动回主语义零变化）。
+ * 本组件只是现有底栏状态的另一个编辑面：草稿/图片/批注仍是专注页同一份状态；
+ * v0.8.16 起「完成」仅保存草稿并关抽屉，发送由问答页底栏统一触发（outbox、幂等、图片、批注、重试、自动回主语义零变化）。
+ * v0.8.17：弹出即自动聚焦（autoFocus=open&&editable + 打开当次短延时 focus 兜底 iOS present 过渡），
+ * 仅绑定 open false→true 转换，不绑 text/value；关闭/不可编辑/卸载绝不聚焦、清定时器。
  */
 export interface QaComposerSheetProps {
   open: boolean;
@@ -56,6 +58,26 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
   const initialTextRef = useRef(text);
   const prevOpenRef = useRef(open);
   const prevResetSeqRef = useRef(resetSeq);
+  // v0.8.17 自动聚焦：ref + 打开当次一次性短延时兜底（宿主 present() 在 passive effect/动画期，首帧 autoFocus 可能未生效）。
+  const inputRef = useRef<any>(null);
+  const focusTimerRef = useRef<any>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const editableRef = useRef(editable);
+  editableRef.current = editable;
+  const prevOpenForFocusRef = useRef(open);
+  useEffect(() => {
+    const opened = open && !prevOpenForFocusRef.current;
+    prevOpenForFocusRef.current = open;
+    if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+    if (!open || !editable || !opened) return;
+    focusTimerRef.current = setTimeout(() => {
+      focusTimerRef.current = null;
+      const el = inputRef.current;
+      if (openRef.current && editableRef.current && el && !el.isFocused?.()) el.focus?.();
+    }, 120);
+    return () => { if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; } };
+  }, [open, editable]);
   if (open && !prevOpenRef.current) {
     mountKeyRef.current += 1;
     initialTextRef.current = text;
@@ -101,9 +123,11 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
           {props.images ? <View style={{ marginTop: 4, flexShrink: 0 }}><QaImagePickerButton images={props.images} theme={theme} compact={compact} /></View> : null}
           <TextInput
             key={mountKeyRef.current}
+            ref={inputRef}
             testID="qa-followup-sheet-input"
             accessibilityLabel="继续追问"
             multiline
+            autoFocus={open && editable}
             defaultValue={initialTextRef.current}
             onChangeText={(value: string) => onTextChange(String(value ?? ""))}
             editable={editable}

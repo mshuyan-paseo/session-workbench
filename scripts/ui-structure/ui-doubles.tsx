@@ -107,6 +107,7 @@ function makeRowDouble(name: string) {
       ref,
       () => ({
         focus: () => harness.inputHandleCalls.push({ method: "focus", args: [] }),
+        isFocused: () => false,
         blur: () => harness.inputHandleCalls.push({ method: "blur", args: [] }),
         getText: () => "",
         replaceText: (text: string) => harness.inputHandleCalls.push({ method: "replaceText", args: [text] }),
@@ -176,7 +177,13 @@ export const Action = "Action";
 export const Combobox = "Combobox";
 
 export const TextInput = forwardRef<any, any>((props, ref) => {
-  useImperativeHandle(ref, () => ({ focus: () => {}, blur: () => {}, clear: () => {} }), []);
+  // v0.8.17：记录 focus/blur 调用供自动聚焦回归断言；isFocused 恒 false 使打开当次兜底 focus 可被观测。
+  useImperativeHandle(ref, () => ({
+    focus: () => harness.inputHandleCalls.push({ method: "focus", args: [] }),
+    blur: () => harness.inputHandleCalls.push({ method: "blur", args: [] }),
+    clear: () => {},
+    isFocused: () => false,
+  }), []);
   return createElement("TextInput", props);
 });
 TextInput.displayName = "TextInput";

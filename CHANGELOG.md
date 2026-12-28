@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### R191 v0.8.17 抽屉弹出即自动聚焦（分支 fix/r191-v0817-sheet-autofocus，基线 v0.8.16=80321bb5）
+
+- **弹出即直接输入（用户真机体验反馈）**：QaComposerSheet 与 ChoiceNoteSheet 的 SDK TextInput 加 `autoFocus={open && editable}` + 打开当次一次性短延时（120ms）`focus()` 兜底（宿主 Gorhom `present()` 在 passive effect/动画期，首帧 autoFocus 可能未生效）；无需二次点击输入框。
+- **三条硬守卫**：仅绑定 open false→true 转换（不绑 text/value），已聚焦不重复 focus、不重挂（不破中文 IME）；open=false 或 editable=false 绝不聚焦（不后台抢焦点弹键盘）；关闭/卸载 clearTimeout。
+- **宿主契约核验（Paseo v0.22.4 一手源码）**：plugins/react-native/modal.tsx:21-28/71-84（Modal 恒挂载 children、AdaptiveModalSheet visible=open）；plugins/react-native/text-input.tsx:6-13 + components/ui/text-input/sheet-aware.tsx:9-24（autoFocus/ref 全量转发 BottomSheetTextInput/NativeTextInput）；adaptive-modal-sheet.tsx:773-781/955-990（visible 当帧 mount children）；isolated-bottom-sheet-modal/index.tsx:269-272 + visibility-tracker.ts:110-118/81-85（present 在 passive effect/动画期）→ 短延时兜底必要。
+- 测试：结构 AUTOFOCUS-1/2（autoFocus 契约+打开当次 focus+输入期间不重复+不可编辑不聚焦）、Edge AUTOFOCUS（curated+备注弹出即 activeElement、打字/删空不丢焦）；先红（80321bb5 结构 2 fail/Edge AUTOFOCUS fail）后绿（结构 28/28、Edge 12/12、DRAFT-PERSIST 5/5、全套门禁绿）。替身保真：choices-host TextInput 转发 autoFocus+ref 并镜像 isFocused；ui-doubles TextInput 记录 focus/blur；r193-sheet-ui 登记打开时已聚焦输入。
+
 ## v0.8.16（2026-12-28）
 
 ### R191 v0.8.16 抽屉改「完成」仅确认不发送（分支 fix/r191-v0816-sheet-confirm-only，基线 v0.8.15=b23e1d40）

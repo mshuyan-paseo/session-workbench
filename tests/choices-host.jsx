@@ -230,10 +230,12 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
 });
 // R174 r3: faithful DOM textarea double. Forwards the DOM node ref (so production can measure real
 // scrollHeight like RN-web TextInput does), honours scrollEnabled->overflowY, and reports content size.
-export const TextInput = forwardRef(function TextInput({ accessibilityLabel, value, defaultValue, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, onFocus, onBlur, onKeyDown, scrollEnabled, onContentSizeChange, onLayout }, ref) {
+export const TextInput = forwardRef(function TextInput({ accessibilityLabel, value, defaultValue, onChangeText, placeholder, editable, multiline, numberOfLines, maxLength, style, testID, autoFocus, onFocus, onBlur, onKeyDown, scrollEnabled, onContentSizeChange, onLayout }, ref) {
   const innerRef = useRef(null);
   const assignRef = node => {
     innerRef.current = node;
+    // v0.8.17：镜像 RN TextInput.isFocused，供生产自动聚焦兜底判定「已聚焦不重复 focus」。
+    if (node) node.isFocused = () => document.activeElement === node;
     if (typeof ref === 'function') ref(node);
     else if (ref) ref.current = node;
   };
@@ -262,6 +264,7 @@ export const TextInput = forwardRef(function TextInput({ accessibilityLabel, val
     })(),
     ...(value !== undefined ? { value } : {}),
     ...(value === undefined && defaultValue !== undefined ? { defaultValue } : {}),
+    ...(autoFocus ? { autoFocus: true } : {}),
     onChange: event => onChangeText?.(event.target.value),
     onFocus: event => onFocus?.(event),
     onBlur: event => onBlur?.(event),

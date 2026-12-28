@@ -368,14 +368,15 @@ function deriveViewFor(c: StoredChoiceCard): any {
   return { cardId: c.cardId, inputKey: c.inputKey, title: c.title, hint: c.hint, mode: c.mode, allowNote: c.allowNote, groups: c.groups, items: c.items, actions: c.actions, createdAt: c.createdAt, expiresAt: c.expiresAt, state: "awaiting", submission: null, resolved: null };
 }
 
-test("R193-STRUCT-IME-3 重开首帧同步派生守卫（源码契约无 useEffect + 重开 defaultValue；v0.8.15 返工#2 R2-S-01 纠偏）", async () => {
+test("R193-STRUCT-IME-3 重开首帧同步派生守卫（源码契约无延迟派生 + 重开 defaultValue；v0.8.15 返工#2 R2-S-01 纠偏）", async () => {
   // 返工#2 R2-S-01 纠偏：旧版 IME-3 包 await act 会冲刷 passive effects，在缺陷父提交上仍 PASS（无效守卫）。
   // 改为直接断言「渲染期同步派生」源码契约（无 useEffect 延迟派生）+ 重开 defaultValue 行为，二者在 b0d81c07 上真红。
   const { readFileSync } = await import("node:fs");
   const { join, dirname } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
   const sheetSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../client/qa/qa-composer-sheet.tsx"), "utf8");
-  expect(sheetSrc.includes("useEffect("), "抽屉不得用 useEffect 延迟派生挂载 key/初值（MF-01 根因）").toBe(false);
+  // MF-01 根因是「useState+useEffect 延迟派生初值/key」；v0.8.17 的 useEffect 仅用于自动聚焦兜底，属合法。
+  expect(sheetSrc.includes("setInitialText") || sheetSrc.includes("setSessionKey"), "抽屉不得用 useState/useEffect 延迟派生挂载 key/初值（MF-01 根因）").toBe(false);
   expect(sheetSrc.includes("if (open && !prevOpenRef.current)"), "必须渲染期同步派生 open 转换").toBe(true);
   expect(sheetSrc.includes("resetSeq !== prevResetSeqRef.current"), "必须渲染期同步派生 resetSeq 转换").toBe(true);
   const t = topic(1);
@@ -566,6 +567,54 @@ test("R193-STRUCT-DONE-EMPTY 空草稿点完成也允许关抽屉回问答页（
   expect(submitCalls).toHaveLength(0);
   expect(byTestID(renderer.root, "qa-followup-sheet-input"), "空草稿完成亦关抽屉").toHaveLength(0);
   await unmount(renderer);
+});
+
+test("R193-STRUCT-AUTOFOCUS-1 追问抽屉弹出即自动聚焦（autoFocus=open&&editable + 打开当次补 focus；v0.8.17）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "关闭时不挂载不抢焦点").toHaveLength(0);
+  const focusBefore = harness.inputHandleCalls.filter(c => c.method === "focus").length;
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const input = hostNode(renderer, "qa-followup-sheet-input");
+  expect(input.props.autoFocus, "open&&editable 时 autoFocus=true").toBe(true);
+  await act(async () => { await new Promise(r => setTimeout(r, 200)); await flush(); });
+  const focusAfter = harness.inputHandleCalls.filter(c => c.method === "focus").length;
+  expect(focusAfter, "打开当次补一次 focus 兜底（iOS present 过渡）").toBeGreaterThan(focusBefore);
+  // 打字/删空期间绝不重复 focus（不绑 text/value）。
+  await act(async () => { input.props.onChangeText("中"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("中文"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText(""); await flush(); });
+  await act(async () => { await new Promise(r => setTimeout(r, 200)); await flush(); });
+  expect(harness.inputHandleCalls.filter(c => c.method === "focus").length, "输入期间不重复 focus").toBe(focusAfter);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-AUTOFOCUS-2 备注抽屉弹出即自动聚焦；不可编辑时绝不聚焦（v0.8.17）", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry.props.onPress(); await flush(); });
+  expect(hostNode(renderer, "choice-note-sheet-input").props.autoFocus, "备注抽屉 open&&editable autoFocus=true").toBe(true);
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  await unmount(renderer);
+  // 不可编辑（interactive=false）时打开抽屉绝不 autoFocus。
+  const { ChoiceCardSurface } = await import("../../client/choices/choice-card");
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  let r2!: ReactTestRenderer;
+  await act(async () => {
+    r2 = create(h(ChoiceCardSurface, { agentId: "a1", hostId: "host-r193", view: { ...deriveViewFor(c1), state: "awaiting" }, interactive: false, testID: "af-card", theme, layout: { compact: true } } as any));
+  });
+  await act(async () => { await flush(); });
+  const entry2 = r2.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry2.props.onPress(); await flush(); });
+  expect(hostNode(r2, "choice-note-sheet-input").props.autoFocus, "editable=false 绝不 autoFocus").not.toBe(true);
+  await unmount(r2);
 });
 
 function failedOutboxMetadata(base: Record<string, unknown>, recoveryText: string): Record<string, unknown> {

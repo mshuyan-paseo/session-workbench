@@ -526,6 +526,27 @@ await check("R193-EDGE-IME-BACKSPACE 逐键输入后逐字退格删到空：DOM 
   }
 });
 
+await check("R193-EDGE-AUTOFOCUS 抽屉弹出即聚焦无需二次点击（curated 追问 + 卡片备注；打字/删空不丢焦；v0.8.17）", async () => {
+  await withScenario(
+    h => seed(h, [topic(1, { unreadAssistant: true, title: "自动聚焦", awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL } })], [card("c-1", { allowNote: true })]),
+    async (page) => {
+      await page.locator('[data-testid="qa-followup-input"]').click();
+      await page.waitForSelector('[data-testid="qa-followup-sheet-input"]');
+      await waitFor(async () => page.evaluate(() => document.activeElement?.getAttribute("data-testid") === "qa-followup-sheet-input"), 4000, "追问抽屉弹出即聚焦（无需二次点击）");
+      await page.keyboard.type("zhong", { delay: 15 });
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Backspace");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "qa-followup-sheet-input", "打字/删空期间保持聚焦");
+      await page.locator('[data-testid="qa-followup-sheet-done"]').click();
+      await page.waitForSelector('[data-testid="qa-followup-sheet-input"]', { state: "detached" });
+      await page.locator('[aria-label="补充说明"]').click();
+      await page.waitForSelector('[data-testid="choice-note-sheet-input"]');
+      await waitFor(async () => page.evaluate(() => document.activeElement?.getAttribute("data-testid") === "choice-note-sheet-input"), 4000, "备注抽屉弹出即聚焦（无需二次点击）");
+    },
+    { viewport: MOBILE_VIEW, context: MOBILE_CONTEXT, query: "?mode=light&compact=1&platform=ios&nativeKeyboard=1" },
+  );
+});
+
 await check("R193-EDGE-SHEET-IMAGE 原生抽屉选图→缩略图→×移除→再选→带图提交 submit_batch.images（S-03）", async () => {
   await withScenario(
     h => seed(h, [topic(1, { unreadAssistant: true, title: "抽屉带图提交" })], []),

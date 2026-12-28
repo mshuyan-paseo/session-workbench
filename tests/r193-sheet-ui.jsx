@@ -73,6 +73,12 @@ function SheetModal({ open, title, children, onOpenChange }) {
       target.scrollIntoView?.({ block: "center" });
     };
     node.addEventListener("focusin", onFocusIn);
+    // v0.8.17：autoFocus 可能在监听器挂载前已聚焦（宿主 present 当帧）；登记当前已聚焦输入，等价 sheet 接管焦点。
+    const active = document.activeElement;
+    if (active && node.contains(active) && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) {
+      setFocusRegistrations(count => count + 1);
+      active.scrollIntoView?.({ block: "center" });
+    }
     return () => node.removeEventListener("focusin", onFocusIn);
   }, [open]);
   useEffect(() => {

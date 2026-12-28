@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -34,6 +34,26 @@ export function ChoiceNoteSheet(props: {
   const initialValueRef = useRef(value);
   const prevOpenRef = useRef(open);
   const prevResetSeqRef = useRef(resetSeq);
+  // v0.8.17 自动聚焦：仅 open false→true 且 editable 当次一次性短延时兜底；不绑 text/value；关闭/卸载清定时器。
+  const inputRef = useRef<any>(null);
+  const focusTimerRef = useRef<any>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const editableRef = useRef(editable);
+  editableRef.current = editable;
+  const prevOpenForFocusRef = useRef(open);
+  useEffect(() => {
+    const opened = open && !prevOpenForFocusRef.current;
+    prevOpenForFocusRef.current = open;
+    if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+    if (!open || !editable || !opened) return;
+    focusTimerRef.current = setTimeout(() => {
+      focusTimerRef.current = null;
+      const el = inputRef.current;
+      if (openRef.current && editableRef.current && el && !el.isFocused?.()) el.focus?.();
+    }, 120);
+    return () => { if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; } };
+  }, [open, editable]);
   if (open && !prevOpenRef.current) {
     mountKeyRef.current += 1;
     initialValueRef.current = value;
@@ -48,9 +68,11 @@ export function ChoiceNoteSheet(props: {
       <Modal.Content>
         <TextInput
           key={mountKeyRef.current}
+          ref={inputRef}
           testID={testID}
           accessibilityLabel={label}
           multiline
+          autoFocus={open && editable}
           defaultValue={initialValueRef.current}
           onChangeText={(next: string) => onChange(String(next ?? ""))}
           editable={editable}
