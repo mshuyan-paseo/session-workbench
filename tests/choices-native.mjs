@@ -158,6 +158,7 @@ async function metrics(page) {
   return card(page).evaluate(el => {
     const cs = getComputedStyle(el);
     const r = el.getBoundingClientRect();
+    const receiptToggle = el.querySelector('[data-testid^="choice-timeline-receipt-toggle-"]');
     const pick = sel => {
       const n = el.querySelector(sel);
       if (!n) return null;
@@ -172,12 +173,15 @@ async function metrics(page) {
       scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
       title: pick('[data-testid^="choice-timeline-title-"]'), subtitle: pick('[data-testid^="choice-timeline-subtitle-"]'),
       button: pick('[data-testid^="choice-timeline-action-"]'), buttonText: (() => { const n = el.querySelector('[data-testid^="choice-timeline-action-"] span'); if (!n) return null; const s = getComputedStyle(n); return { color: s.color, fontWeight: s.fontWeight, text: n.textContent ?? '' }; })(),
-      receipt: pick('[data-testid^="choice-timeline-receipt-"]'),
+      // R204：receipt 文本节点排除新增 toggle/detail（二者 testID 也以 choice-timeline-receipt- 开头）。
+      receipt: pick('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])'),
       buttons: el.querySelectorAll('[role="button"],button').length,
       scrolls: el.querySelectorAll('[data-testid^="choice-scroll-"], [data-testid^="choice-more-slot-"]').length,
       inputs: el.querySelectorAll('input,textarea,[contenteditable="true"]').length,
       choices: el.querySelectorAll('[role="checkbox"],[role="radio"],[data-testid^="choice-box-"]').length,
-      receipts: el.querySelectorAll('[data-testid^="choice-timeline-receipt-"]').length,
+      receipts: el.querySelectorAll('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])').length,
+      receiptDetails: el.querySelectorAll('[data-testid^="choice-timeline-receipt-detail-"]').length,
+      receiptToggle: receiptToggle ? { role: receiptToggle.getAttribute('role'), expanded: receiptToggle.getAttribute('aria-expanded'), height: receiptToggle.getBoundingClientRect().height, label: receiptToggle.getAttribute('aria-label') ?? '' } : null,
     };
   });
 }
@@ -225,7 +229,13 @@ async function expectReceipt(page, expected, mode = 'light') {
   assert.equal(m.border, '1px');
   assert.equal(m.radius, '14px');
   assert.ok(m.rect.height >= 39.5 && m.rect.height <= 44.5, `手机终态回执应约 40px: ${m.rect.height}`);
-  assert.equal(m.buttons, 0);
+  assert.equal(m.buttons, 1, 'R204：终态回执仅唯一展开/收起 Pressable 开关');
+  assert.ok(m.receiptToggle, '应有稳定 receipt toggle');
+  assert.equal(m.receiptToggle.role, 'button');
+  assert.equal(m.receiptToggle.expanded, 'false');
+  assert.ok(m.receiptToggle.height >= 39.5, `原生 toggle 触控高度须≥40: ${m.receiptToggle.height}`);
+  assert.ok(m.receiptToggle.label.includes('展开'));
+  assert.equal(m.receiptDetails, 0, '默认折叠零详情');
   assert.equal(m.scrolls, 0);
   assert.equal(m.inputs, 0);
   assert.equal(m.choices, 0);
@@ -389,7 +399,7 @@ try {
     assert.ok(overflow.sw <= overflow.iw + 1, `专注页/主会话不得横向溢出: ${JSON.stringify(overflow)}`);
     await page.screenshot({ path: join(evidenceDir, 'native-r183-send-receipt.png'), fullPage: true });
   });
-  await check('原生: 终态 submitted/resolved/expired 均收为 40±4px 单行浅灰回执条（零按钮/零输入/零滚动），长选中项单行省略不撑半屏', async () => {
+  await check('原生: 终态 submitted/resolved/expired 默认仍为 40±4px 单行浅灰回执条（仅唯一展开/收起开关、零输入/零滚动、默认零详情），长选中项单行省略不撑半屏', async () => {
     await page.evaluate(() => window.fixture.resetUiHost?.());
     await page.goto(url);
     await page.evaluate(() => { window.fixture.setLayout({ compact: true, platform: 'ios' }); window.fixture.setTheme('light'); });
@@ -407,7 +417,7 @@ try {
     const all = cards(page);
     for (let i = 0; i < expected.length; i += 1) {
       const m = await all.nth(i).evaluate(el => {
-        const receipt = el.querySelector('[data-testid^="choice-timeline-receipt-"]');
+        const receipt = el.querySelector('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])');
         const cs = receipt ? getComputedStyle(receipt) : null;
         const rr = receipt?.getBoundingClientRect();
         return {
@@ -423,7 +433,7 @@ try {
       assert.equal(m.radius, '14px');
       assert.ok(m.height >= 39.5 && m.height <= 44.5, `原生终态回执高度应约 40px: ${m.height}`);
       assert.ok(m.width <= 390, `回执宽度不得超过 390 视口: ${m.width}`);
-      assert.equal(m.buttons, 0);
+      assert.equal(m.buttons, 1, 'R204：终态回执仅唯一展开/收起开关');
       assert.equal(m.scrolls, 0);
       assert.equal(m.inputs, 0);
       assert.equal(m.choices, 0);

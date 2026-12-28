@@ -10,8 +10,9 @@ import { buildRequirementChecklistPrompt, REQUIREMENT_LIST_TOOL, REQUIREMENT_UPS
  * R152：提示词新增 1 句 wakeExempt 用法（总括父需求/等合适时机显式免催派；R189 起用户可见说法由旧文案改为「等合适时机」），
  * 以新增后的实测字符数为新上限继续锁死不膨胀；仅 list 路径未新增内容保持旧上限。
  */
-const LEGACY_BOTH_CHARS = 1068;
-const LEGACY_ONLY_UPSERT_CHARS = 930;
+// R204：单仓 area 硬约束/同子会话同批合并/area 改仓 sameArea 等权威口径入规范后的受控新上限（实测即上限，继续防膨胀）。
+const LEGACY_BOTH_CHARS = 1373;
+const LEGACY_ONLY_UPSERT_CHARS = 1235;
 const LEGACY_ONLY_LIST_CHARS = 273;
 
 describe("R66 需求清单工具规范提示词", () => {
@@ -46,12 +47,22 @@ describe("R66 需求清单工具规范提示词", () => {
     expect(both).toContain("改同一处代码");
   });
 
-  it("状态如实、小需求立即并行、大需求先设计再拆分、同插件并行开发逐个发版", () => {
+  it("状态如实、小需求立即并行、大需求先设计再拆分；R204 取消逐个小需求发版，统一同子会话同批一起开发测试审阅同批发版", () => {
     expect(both).toContain("没动手就是 pending");
     expect(both).toContain("立即并行开始");
     expect(both).toContain("不叠在大需求分支上");
     expect(both).toContain("大需求先定设计再拆分");
-    expect(both).toContain("同插件并行开发、逐个发版");
+    expect(both).not.toContain("同插件并行开发、逐个发版");
+    for (const token of [
+      "同主会话同仓/同功能多个小需求优先合并进同一子会话",
+      "同一 batch",
+      "一起开发、测试、审查并同批发版",
+      "跨仓并行",
+      "原会话已进终审/发版临界不中途加塞",
+      "大需求不与紧急小修复混批",
+    ]) {
+      expect(both, `R204 同批合并口径缺 ${token}`).toContain(token);
+    }
     expect(both).toContain("userPriority");
     expect(both).toContain("userPriorityReason");
   });
@@ -75,7 +86,10 @@ describe("R66 需求清单工具规范提示词", () => {
     expect(both).toContain("mergedInto");
     expect(both).toContain("未更新目标detail拒");
     expect(both).toContain("清空mergedInto可拆回原状态");
-    expect(both).toContain("area标插件/模块，batch标同次发版");
+    expect(both).toContain("area标单仓/可写边界，batch标同次发版");
+    for (const token of ["单仓可写边界优先于功能归类", "1 条需求只归属单个仓库/可写边界", "单 area", "严禁跨仓拼串、严禁跨仓合并", "仅同仓/无跨仓冲突可合并", "被并入项只能传id与mergedInto"]) {
+      expect(both, `R204 单仓归属口径缺 ${token}`).toContain(token);
+    }
     expect(both).toContain("同batch");
     expect(both).toContain("一起开发测试发版，各自验收关闭");
     expect(both).toContain("同时开发，先完成先发");

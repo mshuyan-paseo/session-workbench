@@ -24,7 +24,7 @@ import { MetadataTransactionManager } from "../metadata-tx.ts";
 /** 最小代理 metadata 访问面：真实 PaseoApi.agents 结构满足该契约（方法双变）。 */
 export interface AgentMetadataHandle {
   /** 权威新鲜读：未知/已删除代理返回 null（官方 fetch_agent 契约）。 */
-  refresh(): Promise<{ agent: { metadata?: Readonly<Record<string, unknown>> | null } | null } | null>;
+  refresh(): Promise<{ agent: { metadata?: Readonly<Record<string, unknown>> | null; activeTurn?: { turnId?: unknown } | null } | null } | null>;
   /** 顶层键替换；null 删除键。需要宿主 entityMetadata 能力（0.21.4+ 恒具备）。 */
   setMetadata(patch: Record<string, unknown>): Promise<void>;
 }
@@ -36,6 +36,8 @@ export interface AgentMetadataAccess {
 export interface RequirementSessionSnapshot {
   doc: RequirementSessionDoc | null;
   metadata: Readonly<Record<string, unknown>> | null;
+  /** R204：同一次 refresh 的当轮快照（只读；仅 upsert 解析当前 turnId，供 staged 卡片当轮绑定过滤）。 */
+  agent?: { activeTurn?: { turnId?: unknown } | null } | null;
 }
 
 /** Rename failures Windows reports while antivirus, an indexer or an editor briefly holds the target. */
@@ -140,7 +142,10 @@ export class RequirementStore {
   async readSessionSnapshotLocked(agentId: string): Promise<RequirementSessionSnapshot> {
     const snapshot = await this.access.ref(agentId).refresh();
     if (!snapshot?.agent) return { doc: null, metadata: null };
-    return this.parseSessionSnapshot(agentId, snapshot.agent.metadata ?? null);
+    return {
+      ...this.parseSessionSnapshot(agentId, snapshot.agent.metadata ?? null),
+      agent: { activeTurn: snapshot.agent.activeTurn ?? null },
+    };
   }
 
   /**

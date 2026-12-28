@@ -1189,6 +1189,209 @@ export interface ChoiceTimelineCardProps extends PluginTimelineItemProps<ChoiceT
 }
 
 /**
+ * R204：主聊天终态确认卡片——默认保持紧凑单行回执，点击整行头部展开/收起完整只读回看。
+ * 纯组件本地 useState，不写 metadata、不发 RPC、不迁移历史会话；数据全部来自已实时派生的 view。
+ * 既有 choice-card-${callId} 根节点与 choice-timeline-receipt-${callId} 单行文本 testID 完全保留，
+ * 新增稳定 choice-timeline-receipt-toggle-${callId} / choice-timeline-receipt-detail-${callId}。
+ */
+function ChoiceTimelineReceipt({
+  callId, view, summaryText, theme, compact,
+}: {
+  callId: string;
+  view: ChoiceCardView;
+  summaryText: string;
+  theme: PluginTheme;
+  compact: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const c = theme.colors;
+  const base = theme.fontSize?.base ?? 14;
+  const sm = theme.fontSize?.sm ?? 12;
+  const smLineH = sm + 4;
+  const badge = recommendedBadgePalette(c);
+  const selectedIds = new Set(view.submission?.selectedIds ?? []);
+  const groupIds = new Set(view.groups.map(group => group.id));
+  const grouped = view.groups.map(group => ({
+    group,
+    items: view.items.filter(item => item.groupId === group.id),
+  }));
+  const ungrouped = view.items.filter(item => item.groupId === undefined || !groupIds.has(item.groupId));
+  const note = typeof view.submission?.note === "string" && view.submission.note.length > 0 ? view.submission.note : "";
+
+  const actionLabel = view.submission
+    ? (view.actions.find(action => action.id === view.submission!.action)?.label?.trim() || view.submission.action || "已处理")
+    : "";
+  let footerText = "最终状态：已失效";
+  if (view.submission) {
+    footerText = `最终状态：已提交 · 动作：${actionLabel} · 提交时间：${formatTimeHM(view.submission.submittedAt)}`;
+  } else if (view.state === "resolved") {
+    const reason = RESOLVED_REASON_LABEL[view.resolved?.reason ?? ""] ?? "已撤回";
+    const at = typeof view.resolved?.at === "number" ? ` · 时间：${formatTimeHM(view.resolved.at)}` : "";
+    footerText = `最终状态：${reason}${at}`;
+  } else if (view.state === "expired") {
+    footerText = `最终状态：已过期 · 过期时间：${formatTimeHM(view.expiresAt)}`;
+  } else if (view.state === "archived") {
+    footerText = "最终状态：会话已归档";
+  }
+
+  const renderItem = (item: ChoiceItem) => {
+    const selected = selectedIds.has(item.id);
+    return (
+      <View key={item.id} testID={`choice-receipt-item-${item.id}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
+        <View
+          {...(selected ? { testID: `choice-receipt-selected-${item.id}`, accessibilityLabel: "已选中" } : {})}
+          style={{
+            width: 16, height: 16, marginTop: 2, borderRadius: 8, flexShrink: 0,
+            alignItems: "center", justifyContent: "center",
+            backgroundColor: selected ? c.accent : "transparent",
+            borderWidth: selected ? 0 : 1, borderColor: c.border,
+          }}
+        >
+          {selected ? <Icon name="Check" size={10} color={c.accentForeground} /> : null}
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <Text
+              testID={`choice-receipt-label-${item.id}`}
+              style={{ color: c.foreground, fontSize: base, lineHeight: base + 4, fontWeight: selected ? "600" : "500", ...LONG_TOKEN_TEXT_STYLE }}
+            >
+              {item.label}
+            </Text>
+            {item.recommended === true ? (
+              <View
+                testID={`choice-receipt-recommended-${item.id}`}
+                style={{ flexShrink: 0, paddingHorizontal: 6, paddingVertical: 1, borderRadius: 8, backgroundColor: badge.bg }}
+              >
+                <Text style={{ color: badge.fg, fontSize: sm, lineHeight: smLineH, fontWeight: "600" }}>推荐</Text>
+              </View>
+            ) : null}
+          </View>
+          {typeof item.description === "string" && item.description.trim().length > 0 ? (
+            <Text
+              testID={`choice-receipt-description-${item.id}`}
+              style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 5, ...LONG_TOKEN_TEXT_STYLE }}
+            >
+              {normalizeChoiceDescriptionNewlines(item.description)}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+    );
+  };
+
+  return (
+    <View
+      testID={`choice-card-${callId}`}
+      style={{
+        minWidth: 0,
+        minHeight: compact ? 40 : 36,
+        flexDirection: "column",
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: c.border,
+        backgroundColor: c.surface1,
+      }}
+    >
+      <Pressable
+        testID={`choice-timeline-receipt-toggle-${callId}`}
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={expanded ? "收起已答卡片详情" : "展开已答卡片详情"}
+        onPress={() => setExpanded(value => !value)}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          width: "100%",
+          minWidth: 0,
+          minHeight: compact ? 40 : 36,
+          paddingVertical: 8,
+          paddingHorizontal: 13,
+          borderRadius: 14,
+        }}
+      >
+        <Text
+          testID={`choice-timeline-receipt-${callId}`}
+          numberOfLines={1}
+          style={{ flex: 1, minWidth: 0, color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}
+        >
+          {summaryText}
+        </Text>
+        <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={16} color={c.foregroundMuted} />
+      </Pressable>
+      {expanded ? (
+        <View
+          testID={`choice-timeline-receipt-detail-${callId}`}
+          style={{ paddingHorizontal: 13, paddingBottom: 12, paddingTop: 2, gap: 10, minWidth: 0 }}
+        >
+          <View style={{ gap: 3, minWidth: 0 }}>
+            <Text
+              testID={`choice-receipt-title-${callId}`}
+              style={{ color: c.foreground, fontSize: base, lineHeight: base + 5, fontWeight: "600", ...LONG_TOKEN_TEXT_STYLE }}
+            >
+              {view.title}
+            </Text>
+            {typeof view.hint === "string" && view.hint.trim().length > 0 ? (
+              <Text
+                testID={`choice-receipt-hint-${callId}`}
+                style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 5, ...LONG_TOKEN_TEXT_STYLE }}
+              >
+                {normalizeChoiceDescriptionNewlines(view.hint)}
+              </Text>
+            ) : null}
+          </View>
+          {view.items.length > 0 ? (
+            <View style={{ gap: 10, minWidth: 0 }}>
+              {grouped.map(({ group, items }) => (
+                items.length > 0 ? (
+                  <View key={group.id} style={{ gap: 7, minWidth: 0 }}>
+                    <Text
+                      testID={`choice-receipt-group-${group.id}`}
+                      style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "600", ...LONG_TOKEN_TEXT_STYLE }}
+                    >
+                      {group.label}
+                    </Text>
+                    {items.map(renderItem)}
+                  </View>
+                ) : null
+              ))}
+              {ungrouped.length > 0 ? (
+                <View style={{ gap: 7, minWidth: 0 }}>
+                  {ungrouped.map(renderItem)}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+          {note.length > 0 ? (
+            <View style={{ gap: 3, minWidth: 0 }}>
+              <Text
+                testID={`choice-receipt-label-${callId}`}
+                style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "600" }}
+              >
+                {view.mode === "text" ? "你的回答" : "补充说明"}
+              </Text>
+              <Text
+                testID={`choice-receipt-note-${callId}`}
+                selectable
+                style={{ color: c.foreground, fontSize: base, lineHeight: base + 5, ...LONG_TOKEN_TEXT_STYLE }}
+              >
+                {note}
+              </Text>
+            </View>
+          ) : null}
+          <Text
+            testID={`choice-receipt-footer-${callId}`}
+            style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 5, ...LONG_TOKEN_TEXT_STYLE }}
+          >
+            {footerText}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
  * R183 主聊天区时间线 ChoiceCard（苹果风极简紧凑摘要 + 一键直达问答面板）。
  *
  * 主聊天区彻底不再承载完整表单：没有选项清单、内部限高 ScrollView、补充说明/回答 TextInput 与旧式
@@ -1277,32 +1480,8 @@ export function ChoiceCard({ agentId, item, theme, layout, host, openQaFocus }: 
   }
 
   if (summary.kind === "receipt") {
-    // 终态：极轻单行浅灰回执条（surface1 + 1px 轻 border + 14px 圆角；桌面 minHeight 36 / 手机 40）。
-    return (
-      <View
-        testID={rootTestID}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          minWidth: 0,
-          minHeight: compact ? 40 : 36,
-          paddingVertical: 8,
-          paddingHorizontal: 13,
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: c.border,
-          backgroundColor: c.surface1,
-        }}
-      >
-        <Text
-          testID={`choice-timeline-receipt-${data.callId}`}
-          numberOfLines={1}
-          style={{ flex: 1, minWidth: 0, color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}
-        >
-          {summary.text}
-        </Text>
-      </View>
-    );
+    // R204：终态默认仍为紧凑单行回执；点击展开/收起只读完整详情（本地 state，零 metadata/RPC）。
+    return <ChoiceTimelineReceipt callId={data.callId} view={view} summaryText={summary.text} theme={theme} compact={compact} />;
   }
 
   const pending: TimelineChoicePendingSummary = summary;

@@ -269,7 +269,7 @@ test("R183 结构 发送失败: 醒目浅红副信息「发送失败 · 点右�
   expect(openScreen).toHaveBeenCalledWith({ screenId: QA_FOCUS_SCREEN_ID, params: { agentId: "a1" } });
 });
 
-test("R183 结构 终态回执: submitted/resolved/expired/archived 收为单行浅灰回执条（surface1 轻框，桌面 36px / 手机 40px），零按钮零滚动零输入", async () => {
+test("R183/R204 结构 终态回执: submitted/resolved/expired/archived 默认仍收为单行浅灰回执条（surface1 轻框，桌面 36px / 手机 40px），仅唯一展开/收起开关，零详情零滚动零输入", async () => {
   const input = makeInput();
   const submitted = {
     action: "confirm", selectedIds: ["opt-a", "opt-b"], note: "长备注不应出现在回执",
@@ -294,8 +294,18 @@ test("R183 结构 终态回执: submitted/resolved/expired/archived 收为单行
       expect(style.borderColor).toBe(theme.colors.border);
       expect(style.borderRadius).toBe(14);
       expect(style.minHeight, `${item.state} 高度约束`).toBe(layout === compact ? 40 : 36);
-      expect(style.paddingVertical).toBe(8);
-      expect(style.paddingHorizontal).toBe(13);
+      // R204：padding 落在可点击的整行 Pressable 上（触控高度 ≥36/40），根节点继续承担浅灰外观与最小高度。
+      const toggles = r.root.findAll((n: any) => n.props?.testID === `choice-timeline-receipt-toggle-${CALL_ID}`);
+      expect(toggles, `${item.state} 唯一 toggle`).toHaveLength(1);
+      const toggle = toggles[0];
+      const toggleStyle = flatStyle(toggle);
+      expect(toggle.props.accessibilityRole).toBe("button");
+      expect(toggle.props.accessibilityState).toEqual({ expanded: false });
+      expect(toggleStyle.minHeight).toBe(layout === compact ? 40 : 36);
+      expect(toggleStyle.paddingVertical).toBe(8);
+      expect(toggleStyle.paddingHorizontal).toBe(13);
+      expect(toggleStyle.flexDirection).toBe("row");
+      expect(toggleStyle.alignItems).toBe("center");
       const joined = texts(r).join("\n");
       expect(joined).toBe(item.expected);
       expect(joined).not.toContain("长备注不应出现在回执");
@@ -303,7 +313,8 @@ test("R183 结构 终态回执: submitted/resolved/expired/archived 收为单行
       const receipt = byTestID(r, `choice-timeline-receipt-${CALL_ID}`)[0];
       expect(receipt.props.numberOfLines, "回执必须单行").toBe(1);
       expect(flatStyle(receipt).color).toBe(theme.colors.foregroundMuted);
-      expect(r.root.findAll((n: any) => n.type === "Pressable").length, "终态零按钮").toBe(0);
+      expect(r.root.findAll((n: any) => n.type === "Pressable").length, "终态仅唯一展开/收起开关，零旧式动作按钮").toBe(1);
+      expect(r.root.findAll((n: any) => n.props?.testID === `choice-timeline-receipt-detail-${CALL_ID}`).length, "默认折叠零详情").toBe(0);
       expect(r.root.findAll((n: any) => n.type === "ScrollView").length).toBe(0);
       expect(r.root.findAll((n: any) => n.type === "TextInput").length).toBe(0);
       expectNoLegacyTimelineChrome(r);

@@ -24,6 +24,8 @@ export const CONTROL = "requirement-checklist.control";
 export interface FakeAgentRecord {
   metadata: Record<string, unknown>;
   deleted?: boolean;
+  /** Optional live turn snapshot (R204 staged-card binding tests). */
+  activeTurn?: { turnId: string; startedAt?: string | null } | null;
 }
 
 export function createFakePaseo() {
@@ -52,7 +54,14 @@ export function createFakePaseo() {
             if (failure) throw failure;
             const record = agents.get(agentId);
             if (!record || record.deleted) return null;
-            return { agent: { id: agentId, metadata: { ...record.metadata } }, project: null };
+            return {
+              agent: {
+                id: agentId,
+                metadata: { ...record.metadata },
+                ...(record.activeTurn !== undefined ? { activeTurn: record.activeTurn === null ? null : { ...record.activeTurn } } : {}),
+              },
+              project: null,
+            };
           },
           async setMetadata(patch: Record<string, unknown>) {
             calls.setMetadata.push({ agentId, patch });
@@ -70,7 +79,13 @@ export function createFakePaseo() {
           },
           current() {
             const record = agents.get(agentId);
-            return record && !record.deleted ? { id: agentId, metadata: { ...record.metadata } } : null;
+            return record && !record.deleted
+              ? {
+                id: agentId,
+                metadata: { ...record.metadata },
+                ...(record.activeTurn !== undefined ? { activeTurn: record.activeTurn === null ? null : { ...record.activeTurn } } : {}),
+              }
+              : null;
           },
         };
       },
@@ -96,6 +111,9 @@ export function createFakePaseo() {
     /** 钩子事件中的代理描述：metadata 取当前存储快照（与宿主钩子载荷一致）。 */
     hookAgent(agentId: string) {
       return { id: agentId, metadata: { ...(agents.get(agentId)?.metadata ?? {}) } };
+    },
+    setActiveTurn(agentId: string, turnId: string | null) {
+      ensureRecord(agentId).activeTurn = turnId === null ? null : { turnId, startedAt: null };
     },
   };
 }

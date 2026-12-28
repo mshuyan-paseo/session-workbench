@@ -1827,3 +1827,26 @@ export const qaImageReadRpc = defineRpc({
   input: qaImageReadInputSchema,
   output: qaImageReadOutputSchema,
 });
+
+/**
+ * R204 主聊天本地设计图安全读取 RPC（与旧 QA qaImageReadRpc 完全独立，旧调用 100% 兼容）。
+ * 客户端只提供商单位置 { agentId, messageId, occurrence }，绝不传磁盘路径/根目录/文件名；
+ * 服务端从 Paseo 权威时间线重新读取该 assistant_message 原文并用共享拆分器定位本地图片目标。
+ */
+export const CHAT_TIMELINE_IMAGE_READ_RPC_NAME = "session-workbench.chat.timeline.image.read";
+
+export const chatTimelineImageReadInputSchema = z.object({
+  agentId: qaAgentIdSchema,
+  messageId: z.string().min(1).max(300),
+  occurrence: z.number().int().nonnegative().max(64),
+}).strict();
+export type ChatTimelineImageReadInput = z.output<typeof chatTimelineImageReadInputSchema>;
+
+export const chatTimelineImageReadOutputSchema = qaImageReadOutputSchema;
+export type ChatTimelineImageReadOutput = z.output<typeof chatTimelineImageReadOutputSchema>;
+
+export const chatTimelineImageReadRpc = defineRpc({
+  name: CHAT_TIMELINE_IMAGE_READ_RPC_NAME,
+  input: chatTimelineImageReadInputSchema,
+  output: chatTimelineImageReadOutputSchema,
+});

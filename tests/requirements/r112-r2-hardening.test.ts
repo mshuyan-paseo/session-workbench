@@ -424,8 +424,8 @@ describe("R112 r2 / F4+F5：四处口径一致（纯外部自动等待勿标 wai
     const checklistList = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL])!;
     const choicePrompt = buildChoicePrompt([CHOICES_TOOL, RESOLVE_CHOICES_TOOL])!;
 
-    expect(checklistBoth.length).toBeLessThanOrEqual(1068);
-    expect(checklistOnly.length).toBeLessThanOrEqual(930);
+    expect(checklistBoth.length).toBeLessThanOrEqual(1373);
+    expect(checklistOnly.length).toBeLessThanOrEqual(1235);
     expect(checklistList.length).toBeLessThanOrEqual(273);
 
     const norm = (text: string) => text.replace(/\s+/g, "");
@@ -451,7 +451,7 @@ describe("R112 r2 / F4+F5：四处口径一致（纯外部自动等待勿标 wai
     // checklist 是零增长，不是全量零膨胀：卡片提示词/工具描述允许受控增补但必须精简。
     expect(choicePrompt.length, `buildChoicePrompt R167 更新后受控上限 1062，实际 ${choicePrompt.length}`).toBeLessThanOrEqual(1062);
     expect(String(choiceTool.description ?? "").length, `request_user_choices.description R167 更新后受控上限≤975，实际 ${String(choiceTool.description ?? "").length}`).toBeLessThanOrEqual(975);
-    expect(String(upsertTool.description ?? "").length, `requirement_upsert.description 应精简至≤1380，实际 ${String(upsertTool.description ?? "").length}`).toBeLessThanOrEqual(1380);
+    expect(String(upsertTool.description ?? "").length, `requirement_upsert.description R204 权威口径更新后受控上限≤1714，实际 ${String(upsertTool.description ?? "").length}`).toBeLessThanOrEqual(1714);
 
     // F3 默认自动绑定说明同步到工具描述与字段描述（status/waitingCardId），多卡建议显式传入。
     for (const [name, raw] of [

@@ -151,7 +151,7 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
       const second = await f.callUpsert("agent-a", [{ title: "需求清单排序", area: "session-workbench", size: "medium", remaining: "实现合并编批", batch: "v0.3.3", doneWhen: "R67 回归通过" }]);
       expect(second.isError).toBeUndefined();
       expect(second.structuredContent.sameArea).toEqual([
-        { id: "R1", title: "侧边栏状态", size: "small", remaining: "补回归", batch: "v0.3.3" },
+        { id: "R1", title: "侧边栏状态", status: "pending", size: "small", remaining: "补回归", batch: "v0.3.3" },
       ]);
       // sameArea 不是提醒，不计入 nudges；small+medium 同 area 合理编批零提醒。
       expect(second.structuredContent.nudges).toEqual([]);
@@ -212,10 +212,10 @@ describe("R67 同 area 提示：新增/首次填写才返回，最多 5 条，�
       expect(peers.map((entry: any) => entry.id)).toEqual(["R1", "R6", "R7", "R8", "R2"]);
       expect(peers.every((entry: any) => entry.id !== "R9" && entry.id !== "R5" && entry.id !== "R3")).toBe(true);
       for (const peer of peers) {
-        expect(Object.keys(peer).sort()).toEqual(["batch", "id", "remaining", "size", "title"]);
+        expect(Object.keys(peer).sort()).toEqual(["batch", "id", "remaining", "size", "status", "title"]);
         expect(peer.batch).toBeNull();
       }
-      expect(peers.find((entry: any) => entry.id === "R6")).toEqual({ id: "R6", title: "同区中一", size: "medium", remaining: "中一", batch: null });
+      expect(peers.find((entry: any) => entry.id === "R6")).toEqual({ id: "R6", title: "同区中一", status: "pending", size: "medium", remaining: "中一", batch: null });
     } finally { await f.dispose(); }
   });
 });

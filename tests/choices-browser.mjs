@@ -215,8 +215,9 @@ async function inspectCard(scope) {
     const rect = el.getBoundingClientRect();
     const title = el.querySelector('[data-testid^="choice-timeline-title-"]');
     const subtitle = el.querySelector('[data-testid^="choice-timeline-subtitle-"]');
-    const receipt = el.querySelector('[data-testid^="choice-timeline-receipt-"]');
+    const receipt = el.querySelector('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])');
     const btn = el.querySelector('[data-testid^="choice-timeline-action-"]');
+    const receiptToggle = el.querySelector('[data-testid^="choice-timeline-receipt-toggle-"]');
     const btnText = btn?.querySelector('span') ?? null;
     const styleOf = node => {
       if (!node) return null;
@@ -251,8 +252,16 @@ async function inspectCard(scope) {
         inputs: el.querySelectorAll('input, textarea, [contenteditable="true"]').length,
         choices: el.querySelectorAll('[role="checkbox"], [role="radio"], [data-testid^="choice-box-"]').length,
         pills: el.querySelectorAll('[data-testid^="choice-timeline-action-"]').length,
-        receipts: el.querySelectorAll('[data-testid^="choice-timeline-receipt-"]').length,
+        receipts: el.querySelectorAll('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])').length,
+        receiptToggles: el.querySelectorAll('[data-testid^="choice-timeline-receipt-toggle-"]').length,
+        receiptDetails: el.querySelectorAll('[data-testid^="choice-timeline-receipt-detail-"]').length,
       },
+      receiptToggle: receiptToggle ? {
+        role: receiptToggle.getAttribute('role'),
+        expanded: receiptToggle.getAttribute('aria-expanded'),
+        height: receiptToggle.getBoundingClientRect().height,
+        label: receiptToggle.getAttribute('aria-label') ?? '',
+      } : null,
     };
   });
 }
@@ -316,7 +325,13 @@ async function assertReceipt(page, expected, { mode = 'light', compact = false }
   const m = await inspectCard(page);
   const tokens = mode === 'dark' ? darkTheme : lightTheme;
   assert.equal(m.text.trim(), expected);
-  assert.equal(m.counts.buttons, 0, '终态回执不得有任何按钮');
+  assert.equal(m.counts.buttons, 1, '终态回执仅允许唯一展开/收起 Pressable 开关');
+  assert.equal(m.counts.receiptToggles, 1, '必须有稳定 receipt toggle');
+  assert.equal(m.counts.receiptDetails, 0, '默认折叠不得渲染详情');
+  assert.equal(m.receiptToggle.role, 'button');
+  assert.equal(m.receiptToggle.expanded, 'false');
+  assert.ok(m.receiptToggle.height >= (compact ? 39.5 : 35.5), `toggle 触控高度不足: ${m.receiptToggle.height}`);
+  assert.ok(m.receiptToggle.label.includes('展开'));
   assert.equal(m.counts.scroll, 0);
   assert.equal(m.counts.inputs, 0);
   assert.equal(m.counts.choices, 0);
@@ -436,7 +451,7 @@ async function desktopSuite() {
     await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
   });
 
-  await check('R183 桌面1280: 终态 submitted/resolved/expired 收为单行浅灰回执条（surface1 轻框、36~44px、零按钮零滚动零输入）', async () => {
+  await check('R183/R204 桌面1280: 终态 submitted/resolved/expired 默认仍为单行浅灰回执条（surface1 轻框、36~44px、仅唯一展开开关、零滚动零输入零详情）', async () => {
     await page.evaluate(() => window.fixture.setTheme('light'));
     const submittedInput = multiInput({ title: '已提交的多选卡' });
     const withdrawnInput = singleInput('已撤回的单选卡');
@@ -456,8 +471,115 @@ async function desktopSuite() {
     const allText = await page.locator('[data-testid="timeline-host"]').innerText();
     assert.ok(!allText.includes('备注不占回执'));
     assert.ok(!allText.includes('方案 A：今晚灰度发布'));
-    assert.equal(await page.locator('[data-testid="timeline-host"] [role="button"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="timeline-host"] [data-testid^="choice-timeline-receipt-toggle-"]').count(), 3);
+    assert.equal(await page.locator('[data-testid="timeline-host"] [data-testid^="choice-timeline-receipt-detail-"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="timeline-host"] [data-testid^="choice-timeline-action-"]').count(), 0);
     await shot(page, 'desktop-r183-receipts-light.png');
+  });
+
+  await check('R204 桌面 Edge：已答确认卡片点击展开完整只读回看（标题/提示/分组全部选项/选中与推荐/多行长标识/备注原文/动作与时间），再次点击收起，零输入零横向溢出', async () => {
+    await page.evaluate(() => window.fixture.setTheme('light'));
+    const LONG = 'super_long_identifier_segment_without_any_break_opportunity_0123456789abcdefghijklmnopqrstuvwxyz';
+    const note = `第一段补充理由\n第二段包含超长标识 ${LONG}\n第三段保持原文`;
+    const richInput = {
+      title: '发布窗口终审确认',
+      hint: '请确认后提交；完整提示只在展开详情回看',
+      mode: 'multi',
+      allowNote: true,
+      groups: [{ id: 'tonight', label: '今晚窗口' }, { id: 'tomorrow', label: '明日窗口' }],
+      items: [
+        { id: 'opt-a', label: '今晚 22:00 灰度', description: `第一行说明\n第二行超长标识 ${LONG}`, recommended: true, groupId: 'tonight' },
+        { id: 'opt-b', label: '今晚 23:00 回滚', description: '保留回滚窗口', groupId: 'tonight' },
+        { id: 'opt-c', label: '明早 10:00 全量', description: '次日全量发布说明', groupId: 'tomorrow' },
+        { id: 'opt-d', label: '未分组补充项', description: '未分组项说明' },
+      ],
+      actions: [
+        { id: 'confirm', label: '确认发布', kind: 'primary', submitsSelections: true },
+        { id: 'hold', label: '暂缓发布', kind: 'secondary', submitsSelections: false },
+      ],
+    };
+    const now = Date.now();
+    await seedTimeline(page, [{
+      input: richInput,
+      opts: { cardId: 'c-r204-expand', submission: { action: 'confirm', selectedIds: ['opt-a', 'opt-c'], note, messageId: 'm-r204-expand', submittedAt: now - 200, sendFailed: false, delivery: 'sent' } },
+    }]);
+    const root = card(page);
+    await root.waitFor({ state: 'visible' });
+    const collapsed = await inspectCard(root);
+    assert.equal(collapsed.text.trim(), '✓ 已提交：今晚 22:00 灰度、明早 10:00 全量');
+    assert.ok(!collapsed.text.includes(note));
+    assert.equal(collapsed.counts.receiptDetails, 0);
+    assert.equal(collapsed.receiptToggle.expanded, 'false');
+    const toggle = root.locator('[data-testid^="choice-timeline-receipt-toggle-"]');
+    await toggle.click();
+    await root.locator('[data-testid^="choice-timeline-receipt-detail-"]').waitFor({ state: 'visible' });
+    const expanded = await root.evaluate(el => {
+      const toggle = el.querySelector('[data-testid^="choice-timeline-receipt-toggle-"]');
+      const detail = el.querySelector('[data-testid^="choice-timeline-receipt-detail-"]');
+      const noteNode = el.querySelector('[data-testid^="choice-receipt-note-"]');
+      const desc = el.querySelector('[data-testid="choice-receipt-description-opt-a"]');
+      const selected = [...el.querySelectorAll('[data-testid^="choice-receipt-selected-"]')].map(n => n.getAttribute('data-testid'));
+      const recommended = el.querySelector('[data-testid^="choice-receipt-recommended-"]');
+      const rect = el.getBoundingClientRect();
+      return {
+        expanded: toggle?.getAttribute('aria-expanded'),
+        toggleRole: toggle?.getAttribute('role'),
+        toggleHeight: toggle?.getBoundingClientRect().height,
+        detailText: detail?.innerText ?? '',
+        detailScrollWidth: detail?.scrollWidth ?? 0,
+        detailClientWidth: detail?.clientWidth ?? 0,
+        rootScrollWidth: el.scrollWidth,
+        rootClientWidth: el.clientWidth,
+        rootHeight: rect.height,
+        docScrollWidth: document.documentElement.scrollWidth,
+        viewportWidth: window.innerWidth,
+        inputs: detail?.querySelectorAll('input,textarea,select,[contenteditable="true"]').length ?? -1,
+        buttonsInsideDetail: detail?.querySelectorAll('[role="button"],button').length ?? -1,
+        selected,
+        recommended: recommended?.innerText?.trim() ?? '',
+        descOverflowWrap: desc ? getComputedStyle(desc).overflowWrap : '',
+        descWhiteSpace: desc ? getComputedStyle(desc).whiteSpace : '',
+        noteText: noteNode?.innerText ?? '',
+        footerText: el.querySelector('[data-testid^="choice-receipt-footer-"]')?.innerText ?? '',
+        cardText: el.innerText,
+      };
+    });
+    assert.equal(expanded.expanded, 'true');
+    assert.equal(expanded.toggleRole, 'button');
+    assert.ok(expanded.toggleHeight >= 35.5, `桌面 toggle 触控高度须≥36: ${expanded.toggleHeight}`);
+    for (const token of [
+      '发布窗口终审确认', '请确认后提交；完整提示只在展开详情回看',
+      '今晚窗口', '明日窗口', '今晚 22:00 灰度', '今晚 23:00 回滚', '明早 10:00 全量', '未分组补充项',
+      '第一行说明\n第二行超长标识 ' + LONG, '保留回滚窗口', '次日全量发布说明', '未分组项说明', '推荐', note,
+    ]) {
+      assert.ok(expanded.detailText.includes(token), `展开详情缺 ${JSON.stringify(token.slice(0, 40))}: ${expanded.detailText.slice(0, 900)}`);
+    }
+    const order = ['今晚窗口', '今晚 22:00 灰度', '今晚 23:00 回滚', '明日窗口', '明早 10:00 全量', '未分组补充项'].map(token => expanded.detailText.indexOf(token));
+    assert.ok(order.every(index => index >= 0) && [...order].sort((a, b) => a - b).join(',') === order.join(','), `分组顺序不符: ${order}`);
+    assert.deepEqual(expanded.selected, ['choice-receipt-selected-opt-a', 'choice-receipt-selected-opt-c']);
+    assert.equal(expanded.recommended, '推荐');
+    assert.equal(expanded.noteText, note);
+    assert.equal(expanded.descOverflowWrap, 'anywhere');
+    assert.notEqual(expanded.descWhiteSpace, 'nowrap');
+    assert.ok(expanded.descWhiteSpace === 'normal' || expanded.descWhiteSpace === 'pre-wrap' || expanded.descWhiteSpace === 'pre-line', `说明自然多行: ${expanded.descWhiteSpace}`);
+    assert.equal(expanded.inputs, 0, '只读回看零输入控件');
+    assert.equal(expanded.buttonsInsideDetail, 0, '详情内部零额外按钮');
+    assert.ok(expanded.detailScrollWidth <= expanded.detailClientWidth + 1, `详情横向不得溢出: ${expanded.detailScrollWidth}/${expanded.detailClientWidth}`);
+    assert.ok(expanded.rootScrollWidth <= expanded.rootClientWidth + 1, `卡片横向不得溢出: ${expanded.rootScrollWidth}/${expanded.rootClientWidth}`);
+    assert.ok(expanded.docScrollWidth <= expanded.viewportWidth + 1, `页面横向不得溢出: ${expanded.docScrollWidth}/${expanded.viewportWidth}`);
+    assert.ok(expanded.rootHeight > 44.5, '展开后高度自然增长');
+    assert.ok(expanded.footerText.includes('确认发布') && expanded.footerText.includes('提交时间'));
+    const contrast = await page.evaluate(scanReadability, { mutedRgb: hexToRgb(lightTheme.colors.foregroundMuted), roots: ['[data-testid^="choice-card-"]'] });
+    assert.deepEqual(contrast.violations, [], `展开详情可读性违规: ${JSON.stringify(contrast.violations)}`);
+    await shot(page, 'desktop-r204-receipt-expanded-light.png');
+    await toggle.click();
+    await root.locator('[data-testid^="choice-timeline-receipt-detail-"]').waitFor({ state: 'detached' });
+    const recollapsed = await inspectCard(root);
+    assert.equal(recollapsed.text.trim(), '✓ 已提交：今晚 22:00 灰度、明早 10:00 全量');
+    assert.equal(recollapsed.receiptToggle.expanded, 'false');
+    assert.ok(!recollapsed.text.includes(note));
+    assert.ok(recollapsed.rect.height >= 35.5 && recollapsed.rect.height <= 44.5, `收起后恢复紧凑: ${recollapsed.rect.height}`);
+    assert.equal(await page.evaluate(() => window.fixture.qaImageCalls.length), 0, '回看零额外图片 RPC');
   });
 
   await check('R183 桌面1280: archived 会话归档收为单行「会话已归档」回执条，不占半屏无按钮', async () => {
@@ -630,7 +752,7 @@ async function mobileSuite() {
     await page.locator('[data-testid="qa-v3-main"]').waitFor({ state: 'visible' });
   });
 
-  await check('R183 手机390: 终态 submitted/resolved/expired 收为 40px 单行浅灰回执条，零按钮零输入零滚动零横溢', async () => {
+  await check('R183/R204 手机390: 终态 submitted/resolved/expired 默认仍为单行浅灰回执条，仅唯一展开开关、零输入零滚动零详情零横溢', async () => {
     await page.evaluate(() => window.fixture.setTheme('light'));
     const now = Date.now();
     await seedTimeline(page, [
@@ -642,12 +764,12 @@ async function mobileSuite() {
     const all = cards(page);
     assert.equal(await all.count(), 3);
     for (const [i, expected] of [[0, expectedSubmitted], [1, '已撤回'], [2, '已过期']]) {
-      const m = await all.nth(i).evaluate(el => ({ text: el.innerText.trim(), h: el.getBoundingClientRect().height, bg: getComputedStyle(el).backgroundColor, radius: getComputedStyle(el).borderTopLeftRadius, buttons: el.querySelectorAll('[role="button"],button').length, scroll: el.querySelectorAll('[data-testid^="choice-scroll-"]').length, inputs: el.querySelectorAll('input,textarea').length, receipt: el.querySelector('[data-testid^="choice-timeline-receipt-"]') ? (() => { const r = el.querySelector('[data-testid^="choice-timeline-receipt-"]'); const cs = getComputedStyle(r); const rr = r.getBoundingClientRect(); return { color: cs.color, h: rr.height, lh: parseFloat(cs.lineHeight), overflow: cs.overflow, textOverflow: cs.textOverflow, whiteSpace: cs.whiteSpace }; })() : null }));
+      const m = await all.nth(i).evaluate(el => ({ text: el.innerText.trim(), h: el.getBoundingClientRect().height, bg: getComputedStyle(el).backgroundColor, radius: getComputedStyle(el).borderTopLeftRadius, buttons: el.querySelectorAll('[role="button"],button').length, scroll: el.querySelectorAll('[data-testid^="choice-scroll-"]').length, inputs: el.querySelectorAll('input,textarea').length, receipt: el.querySelector('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])') ? (() => { const r = el.querySelector('[data-testid^="choice-timeline-receipt-"]:not([data-testid^="choice-timeline-receipt-toggle-"]):not([data-testid^="choice-timeline-receipt-detail-"])'); const cs = getComputedStyle(r); const rr = r.getBoundingClientRect(); return { color: cs.color, h: rr.height, lh: parseFloat(cs.lineHeight), overflow: cs.overflow, textOverflow: cs.textOverflow, whiteSpace: cs.whiteSpace }; })() : null }));
       assert.equal(m.text, expected);
       assert.equal(m.bg, rgb(lightTheme.colors.surface1));
       assert.equal(m.radius, '14px');
       assert.ok(m.h >= 39.5 && m.h <= 44.5, `手机终态回执高度应约 40px: ${m.h}`);
-      assert.equal(m.buttons, 0);
+      assert.equal(m.buttons, 1, '手机终态回执仅唯一展开/收起 Pressable');
       assert.equal(m.scroll, 0);
       assert.equal(m.inputs, 0);
       assert.ok(m.receipt && m.receipt.h <= m.receipt.lh + 1.5, `手机回执必须单行省略: ${JSON.stringify(m.receipt)}`);
@@ -657,6 +779,62 @@ async function mobileSuite() {
     const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth }));
     assert.ok(overflow.sw <= overflow.iw + 1, `手机回执不得横向溢出: ${JSON.stringify(overflow)}`);
     await shot(page, 'mobile-r183-receipts-light.png');
+  });
+
+  await check('R204 手机390 Edge：已答卡片点击展开只读完整详情（触控开关≥40、长标识多行不横溢），再次点击收起', async () => {
+    await page.evaluate(() => window.fixture.setTheme('light'));
+    const LONG = 'super_long_identifier_segment_without_any_break_opportunity_0123456789abcdefghijklmnopqrstuvwxyz';
+    const note = `手机第一段备注\n手机第二段超长标识 ${LONG}`;
+    const input = {
+      title: '手机发布终审', hint: '手机端提示文案完整回看', mode: 'multi', allowNote: true,
+      groups: [{ id: 'tonight', label: '今晚窗口' }],
+      items: [
+        { id: 'opt-a', label: '今晚灰度', description: `说明第一行\n说明第二行 ${LONG}`, recommended: true, groupId: 'tonight' },
+        { id: 'opt-b', label: '今晚回滚', description: '回滚说明', groupId: 'tonight' },
+      ],
+      actions: [{ id: 'confirm', label: '确认发布', kind: 'primary', submitsSelections: true }],
+    };
+    const now = Date.now();
+    await seedTimeline(page, [{ input, opts: { cardId: 'c-r204-mobile-expand', submission: { action: 'confirm', selectedIds: ['opt-a'], note, messageId: 'm-r204-mobile-expand', submittedAt: now - 50, sendFailed: false, delivery: 'sent' } } }]);
+    const root = card(page);
+    await root.waitFor({ state: 'visible' });
+    const toggle = root.locator('[data-testid^="choice-timeline-receipt-toggle-"]');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.ok((await toggle.boundingBox()).height >= 39.5, '手机 toggle 触控高度须≥40');
+    await toggle.click();
+    await root.locator('[data-testid^="choice-timeline-receipt-detail-"]').waitFor({ state: 'visible' });
+    const state = await root.evaluate(el => {
+      const detail = el.querySelector('[data-testid^="choice-timeline-receipt-detail-"]');
+      const desc = el.querySelector('[data-testid="choice-receipt-description-opt-a"]');
+      return {
+        expanded: el.querySelector('[data-testid^="choice-timeline-receipt-toggle-"]')?.getAttribute('aria-expanded'),
+        detailText: detail?.innerText ?? '',
+        detailScrollWidth: detail?.scrollWidth ?? 0,
+        detailClientWidth: detail?.clientWidth ?? 0,
+        rootScrollWidth: el.scrollWidth,
+        rootClientWidth: el.clientWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        viewportWidth: window.innerWidth,
+        descOverflowWrap: desc ? getComputedStyle(desc).overflowWrap : '',
+        inputs: el.querySelectorAll('input,textarea,select,[contenteditable="true"]').length,
+        selected: [...el.querySelectorAll('[data-testid^="choice-receipt-selected-"]')].map(n => n.getAttribute('data-testid')),
+      };
+    });
+    assert.equal(state.expanded, 'true');
+    for (const token of ['手机发布终审', '手机端提示文案完整回看', '今晚窗口', '今晚灰度', '今晚回滚', '说明第一行\n说明第二行 ' + LONG, '回滚说明', '推荐', note]) {
+      assert.ok(state.detailText.includes(token), `手机展开缺 ${JSON.stringify(token.slice(0, 30))}`);
+    }
+    assert.deepEqual(state.selected, ['choice-receipt-selected-opt-a']);
+    assert.equal(state.descOverflowWrap, 'anywhere');
+    assert.equal(state.inputs, 0);
+    assert.ok(state.detailScrollWidth <= state.detailClientWidth + 1, `手机详情不得横溢: ${state.detailScrollWidth}/${state.detailClientWidth}`);
+    assert.ok(state.rootScrollWidth <= state.rootClientWidth + 1, `手机卡片不得横溢: ${state.rootScrollWidth}/${state.rootClientWidth}`);
+    assert.ok(state.docScrollWidth <= state.viewportWidth + 1, `手机页面不得横溢: ${state.docScrollWidth}/${state.viewportWidth}`);
+    await shot(page, 'mobile-r204-receipt-expanded-light.png');
+    await toggle.click();
+    await root.locator('[data-testid^="choice-timeline-receipt-detail-"]').waitFor({ state: 'detached' });
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal((await root.innerText()).trim(), '✓ 已提交：今晚灰度');
   });
 
   await check('R183 手机390: archived 与 sending 状态正确——归档收 40px「会话已归档」回执，在途仅「发送中…」紧凑摘要', async () => {
@@ -974,8 +1152,8 @@ async function fullFormSuite() {
     const expectedReceipt = '✓ 已提交：选项二：明天发布';
     assert.equal(p1.receipt.trim(), expectedReceipt, '第一页收敛到先写入者的同一回执');
     assert.equal(p2.receipt.trim(), expectedReceipt, '第二页收敛到同一回执');
-    assert.equal(p1.timelineButtons, 0);
-    assert.equal(p2.timelineButtons, 0);
+    assert.equal(p1.timelineButtons, 1, '回执仅唯一展开/收起开关');
+    assert.equal(p2.timelineButtons, 1, '回执仅唯一展开/收起开关');
     assert.ok(p1.height >= 35.5 && p1.height <= 44.5, `第一页回执高度应约 36px: ${p1.height}`);
     assert.ok(p2.height >= 35.5 && p2.height <= 44.5, `第二页回执高度应约 36px: ${p2.height}`);
     assert.equal(p1.pendingPanel, false);
@@ -1053,7 +1231,8 @@ async function fullFormSuite() {
     await page2.waitForFunction(() => document.querySelector('[data-testid^="choice-card-"]')?.innerText.includes('✓ 已提交：'));
     const page2Text = await page2Card.innerText();
     assert.ok(page2Text.includes('✓ 已提交：完成订单导出接口性能优化、修复移动端列表底部裁切问题、梳理支付回调幂等校验逻辑并补充异常重试与超时边界的集成测试用例，确认压测零重复入账、排查测试环境缓存命中率波动'), `第二页应实时收到已提交回执: ${page2Text}`);
-    assert.equal(await page2Card.getByRole('button').count(), 0);
+    assert.equal(await page2Card.getByRole('button').count(), 1, 'R204：已答回执仅有唯一展开/收起开关');
+    assert.equal(await page2Card.getByRole('button', { name: '展开已答卡片详情', exact: true }).getAttribute('aria-expanded'), 'false');
     const height = await page2Card.evaluate(el => el.getBoundingClientRect().height);
     assert.ok(height >= 35.5 && height <= 44.5, `第二页已提交回执应约 36px: ${height}`);
     await page2.screenshot({ path: join(evidenceDir, 'desktop-r183-r2-cross-page-submitted.png'), fullPage: true });

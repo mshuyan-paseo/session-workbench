@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### R204 主聊天本地设计图与已答卡片只读回看 + 需求清单防覆盖七环 + staged 卡片当轮安全绑定（分支 `feat/r204-r205-sw-v0819`，基线 `v0.8.18 = 72f0911a`，开发期版本保持 `0.8.18`，仅推特性分支不发版/不安装/不重载）
+
+- **块一 · 主聊天本地设计图与批注零回归**：新增纯函数 `shared/markdown-local-images.ts`（从 QA 图片解码与 Markdown 渲染器上提单一权威，旧 QA 路径兼容零行为变化）；新增独立严格位置 RPC `session-workbench.chat.timeline.image.read`，服务端按 `agentId + messageId` 经权威时间线有界分页取原始 `assistant_message`，用共享拆分器定位第 `occurrence` 张本地栅格图并全量复用真实路径多根/常规文件/魔数/≤4 MiB 校验，客户端只传 `{agentId,messageId,occurrence}` 永不传路径；新增 `ChatTimelineImage` 复用既有 LRU 32 张 / 80 MiB / 引用钉住 / 脱敏错误文案与 `QaImageLightbox`，新增共享 `ChatRichMarkdown`（无本地图时零 wrapper 零 RPC 原样交宿主 Markdown；有图时文本段与安全缩略图交替，围栏/行内代码、转义、远程/UNC/非栅格永不误判）；原生 `Message` 与桌面 Web 新 timeline renderer/transformer（仅 `complete` 且含本地图的 `assistant_message` 接管）接入共享实现，流式跳过、图片不进批注引用、宿主真实 `data-message-id` 行划词批注保存及无图消息批注均零回归。
+- **块一 · 已答确认卡片展开只读回看**：`ChoiceTimelineReceipt` 保留原紧凑单行回执外观与 testID，新增唯一 `Pressable` 展开/收起开关（`role=button`、`aria-expanded`、桌面 ≥36 / 手机 ≥40 触控高度）与本地 `useState`；默认零详情，展开后按原分组顺序完整展示标题、多行提示、全部选项标签/多行说明、选中与推荐、备注/回答原文（保留换行/超长标识可折行不截断）、终态动作与时间；纯只读零输入零内部按钮零 RPC 零 metadata 写、历史会话零迁移。
+- **新块二 · 需求清单防覆盖七环**：单仓 `area` 硬校验（新增或显式非空才拦，`+` 独立连接符/中英文逗号顿号分号/& 拒绝跨仓拼串但保留 `/` 子模块与 `C++`；存量旧值不回溯、清空放行，错误 ≤200 整批零落盘）；`mergedInto` 双方非空且归一化 area 不同严禁跨仓合并整批零写；`sameArea` 补 `status`/`assignees` 并仅在新增/首填/改仓触发；顺序提醒区分仅跨仓（旧句逐字不变）、仅同仓（优先追加同一在办子会话/终审临界写原因）、混杂合写一条；新增同仓 `in_progress` 并发提醒（同 area 且 `assignees` 存在互不相交条目对，每 area 一条、零误报、与顺序/分批同级轮转）；`requirement_upsert`/checklist/字段描述与 `requirement-wake` 自动催派同源收口为单仓边界、同主会话同仓小需求优先同子会话同 batch 一起开发测试审查并同批发版及三类例外；初始“area 集合交集/精确同名防重”块二已取消未实现。
+- **新块三 · staged 卡片当轮安全绑定**：仅在 `requirement_upsert` 同一权威 `metadata` 快照只读解析 `session-workbench-qa-staged`，当前回合或 `turnId===null`（或当前无 activeTurn）的未撤回草稿可用于显式绑定与自动最新比较（正式最新活跃 awaiting 卡与本轮 staged 按 `createdAt`，同刻优先 staged，staged 同刻取写入顺序靠后）；陈旧回合草稿绝不接受；拆回旧绑定恢复仍严格只认正式 `activeChoiceCardIds`；正式卡撤回/未转正时 `listActiveChoiceCardIds`/`latestActiveChoiceCardId`/`live`/`judgeRequirementWake` 仍只认正式卡报 `waiting_without_card`，staged 与正式 choices 文档零改写，损坏/错属 staged 安全降级不影响普通需求读写。
+- **先红后绿、契约迁移与门禁**：生产代码未改前新测试真实红基线已落仓外 `logs/red-baseline.log`（Node/Vitest 新用例失败、UI 结构新套件失败、真实 Edge native 前 11 项与 browser 前 79 项通过后新 R204 检查超时、choices-browser 34 通过/20 失败）；实现后新增 49 条绑定全绿（Node 9 / Vitest 22 / UI 结构 11 / 真实 Edge 7）并完成 8 项官方门禁。旧测试仅在契约变化处精准迁移：R183 UI/真实 Edge 回执由零按钮改为唯一展开开关并保留旧外观/高度/可读性/零输入断言（含 `choices-native.mjs` 与 `choices-r50-browser.mjs` 的终态回执迁移），`browser-host.jsx` 的 `Text` 补 `numberOfLines=1` 省略保真、`Modal`/`Image`/`Pressable` 补真属性，native 夹具补 `Pressable`/`Text` testID 与多 Markdown 批注宿主探针；旧提示词/长度预算（both 1373 / onlyUpsert 1235 / upsert description 1714）/sameArea 精确对象/RPC 注册数 15 按新契约更新；脱敏母版、向量、版本、manifest、lock、release 脚本相对 `v0.8.18` 零改动。电脑端实测覆盖 Node/Vitest/结构/真实 Edge msedge；iPhone 真机专属原生手势与真机视觉未测，详见仓外 `artifacts/work-r204-sw-v0819/report-r204-v0819.md`。
+
 ## v0.8.18（2026-12-29）
 
 ### R203 问答发送链路瘦身与 `agent.metadata` 减重（分支 feat/r203-sw-send-speedup，基线 v0.8.17=b00a7e40，仅推特性分支不发版）

@@ -717,11 +717,11 @@ export function listActiveChoiceCardIds(
  * 主键 createdAt 最大者（最新创建）；同一时间戳按 cards 写入顺序取末张。
  * 与 listActiveChoiceCardIds 共用同一活跃谓词；无活跃卡返回 undefined。
  */
-export function latestActiveChoiceCardId(
+function latestActiveChoiceCard(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
   now: number,
   expectedAgentId: string,
-): string | undefined {
+): StoredChoiceCard | undefined {
   // R117 S-01：归属必填且默认拒绝——缺失/空/错属 owner 按无活跃卡返回 undefined。
   const doc = activeChoiceDoc(metadata?.[CHOICES_METADATA_KEY], expectedAgentId, true);
   if (!doc) return undefined;
@@ -730,7 +730,28 @@ export function latestActiveChoiceCardId(
     if (!isActiveChoiceCard(card, now)) continue;
     if (latest === undefined || card.createdAt >= latest.createdAt) latest = card;
   }
-  return latest?.cardId;
+  return latest;
+}
+
+export function latestActiveChoiceCardId(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  now: number,
+  expectedAgentId: string,
+): string | undefined {
+  return latestActiveChoiceCard(metadata, now, expectedAgentId)?.cardId;
+}
+
+/**
+ * R204：requirement_upsert 当轮 staged 安全绑定时，与正式最新活跃卡按 createdAt 比较所需的最小投影。
+ * 与 latestActiveChoiceCardId 共用同一最后一张正式卡选择逻辑，不改变旧函数签名/行为。
+ */
+export function latestActiveChoiceCardRef(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  now: number,
+  expectedAgentId: string,
+): { cardId: string; createdAt: number } | undefined {
+  const latest = latestActiveChoiceCard(metadata, now, expectedAgentId);
+  return latest ? { cardId: latest.cardId, createdAt: latest.createdAt } : undefined;
 }
 
 /**

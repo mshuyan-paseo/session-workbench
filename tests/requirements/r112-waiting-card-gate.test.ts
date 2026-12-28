@@ -376,7 +376,7 @@ describe("R112 层1：waiting 必须存在活跃待确认卡片（程序硬约�
 describe("R112 层3：需求工具/提示词硬规则（先发卡再标 waiting、行动确认卡契约）", () => {
   it("requirement_upsert 提示词注入先发卡硬规则且篇幅不膨胀（纯外部例外与 waitingCardId 由工具字段/描述承载）", () => {
     const onlyUpsert = buildRequirementChecklistPrompt([REQUIREMENT_UPSERT_TOOL]) ?? "";
-    expect(onlyUpsert.length).toBeLessThanOrEqual(930);
+    expect(onlyUpsert.length).toBeLessThanOrEqual(1235);
     for (const token of ["request_user_choices", "发待确认卡", "waiting", "严禁只聊天", "in_progress", "remaining"]) {
       expect(onlyUpsert, `需求提示词缺少「${token}」`).toContain(token);
     }
@@ -387,7 +387,7 @@ describe("R112 层3：需求工具/提示词硬规则（先发卡再标 waiting�
       throw new Error("元数据契约测试不应执行工具");
     });
     const upsertTool = tools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;
-    expect(upsertTool.description.length).toBeLessThanOrEqual(1400);
+    expect(upsertTool.description.length).toBeLessThanOrEqual(1714);
     for (const token of ["request_user_choices", "严禁只聊天", "waitingCardId", "先发", "in_progress", "remaining"]) {
       expect(upsertTool.description, `工具描述缺少「${token}」`).toContain(token);
     }

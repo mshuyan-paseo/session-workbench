@@ -44,7 +44,7 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 14, "R193 新增 mobile.keyboard.beacon 后共 14 个 RPC 与订阅（需求 control+live/目标含内部 goal.wake/批注/R48 多选卡片/R122+R145 问答/R193 键盘信标）");
+    assert.equal(f.handlers.length, 15, "R204 新增主聊天取图 RPC 后共 15 个 RPC 与订阅（需求 control+live/目标含内部 goal.wake/批注/R48 多选卡片/R122+R145 问答/R193 键盘信标/R204 主聊天本地设计图）");
   assert.equal(f.settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
   assert.equal(f.settings[0].id, "session-workbench");
   // R193 契约更新依据：新增唯一默认关闭开关 keyboardBeacon（additive 默认值字段，旧存储 {} 安全解析为 false）；方案A无开关。

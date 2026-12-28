@@ -36,6 +36,10 @@ export const controls = window.fixture = {
   requirementLiveCalls: [],
   requirementLiveQueue: [],
   requirementLivePending: null,
+  // R204: main-chat timeline transformer / local image RPC probe.
+  chatImageCalls: [],
+  richTimelineItems: [],
+  showRichTimeline: false,
 };
 window.__toastErrors = [];
 window.__toastShows = [];
@@ -231,9 +235,14 @@ export const View = forwardRef(function View({ children, style, ...rest }, ref) 
   // box-sizing: border-box；testID 透传为 data-testid 供真实 DOM 定位与测高（派单 79 布局保真）。
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel, testID }) => <span data-testid={testID} style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel, testID, numberOfLines }) => (
+  <span data-testid={testID} style={{ ...rnTextStyle(style), ...(numberOfLines === 1 ? { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } : {}) }} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>
+);
 export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }) => (
-  <div data-testid={testID} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
+  <div data-testid={testID} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} aria-expanded={accessibilityState?.expanded} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
+);
+export const Image = ({ source, style, resizeMode, accessibilityLabel, testID }) => (
+  <img data-testid={testID} alt={accessibilityLabel} src={typeof source === 'string' ? source : source?.uri} style={{ ...rnStyle(style), objectFit: resizeMode === 'contain' ? 'contain' : resizeMode === 'cover' ? 'cover' : undefined }} />
 );
 // 派单 221（R80）：旧替身是无尺寸裸 button（只有 maxWidth160），把宿主胶囊画错成无图标/无内边距/无圆角的文字按钮，
 // 导致旧自绘待确认胶囊（手机 minHeight40、fontSize14、600）在测试里看不出与宿主 Pill 不一致。
@@ -261,7 +270,10 @@ export const copyText = async text => {
   if (copyFailure) { const message = copyFailure; copyFailure = null; throw new Error(message); }
   window.__copied = text;
 };
-export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
+export const Modal = ({ open, visible, title, children, onRequestClose }) => {
+  const shown = open !== undefined ? open : visible === true;
+  return shown ? createPortal(<div role="dialog" aria-modal="true" aria-label={title} data-testid="browser-modal" onClick={event => { if (event.target === event.currentTarget && typeof onRequestClose === 'function') onRequestClose(); }}>{children}</div>, document.body) : null;
+};
 Modal.Content = ({ children }) => <div>{children}</div>;
 // R193：生产新增 shared/settings.ts（defineSettings）与 useSettings/Toggle 引用；补齐默认关闭替身，桌面/移动 Web 行为不变。
 export function defineSettings(definition) { return definition; }
@@ -629,6 +641,12 @@ function hostRpc(hostId, contract, request) {
   if (contract.name === 'session-workbench.goal.control') return hostGoalRpc(hostId, request);
   if (contract.name === 'requirement-checklist.control') return hostRequirementRpc(hostId, request);
   if (contract.name === 'requirement-checklist.live') return hostRequirementLiveRpc(hostId, request);
+  if (contract.name === 'session-workbench.chat.timeline.image.read') {
+    const input = { agentId: request?.agentId, messageId: request?.messageId, occurrence: request?.occurrence };
+    controls.chatImageCalls.push(input);
+    // Real decodable 1x1 PNG keeps the Edge thumbnail/lightbox assertions honest without exposing any path.
+    return Promise.resolve({ ok: true, mime: 'image/png', byteLength: 68, base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' });
+  }
   return Promise.reject(new Error('unexpected rpc ' + contract.name));
 }
 function hostSubscribe(hostId, contract, input, onEvent) {
@@ -669,7 +687,7 @@ controls.delayNextStorageWrite = (op = 'add', ms = 400, hostId = 's1') => {
 const registrations = new Map(); // hostId -> { pillItems, attachmentSources }
 function registrationFor(hostId) {
   let reg = registrations.get(hostId);
-  if (!reg) { reg = { pillItems: [], attachmentSources: [] }; registrations.set(hostId, reg); }
+  if (!reg) { reg = { pillItems: [], attachmentSources: [], timelineRenderers: [], timelineTransformers: [] }; registrations.set(hostId, reg); }
   return reg;
 }
 // 派单 135-B R1：真实 Paseo 0.22.2 主题令牌（tests/host-theme.mjs，出处见该模块 PROVENANCE），
@@ -695,8 +713,8 @@ export function createClient(hostId = 's1') {
     // L-5（派单 100-C）：底线 >=0.22.0 宿主必然提供 addSlashCommand，替身忠实补齐。
     addSlashCommand() { return () => {}; },
     // R48 多选卡片时间线注册替身（桌面/移动均支持）。
-    addTimelineRenderer() { return () => {}; },
-    addTimelineTransformer() { return () => {}; },
+    addTimelineRenderer(renderer) { reg.timelineRenderers.push(renderer); emit(); return () => { const i = reg.timelineRenderers.indexOf(renderer); if (i >= 0) reg.timelineRenderers.splice(i, 1); emit(); }; },
+    addTimelineTransformer(transformer) { reg.timelineTransformers.push(transformer); return () => { const i = reg.timelineTransformers.indexOf(transformer); if (i >= 0) reg.timelineTransformers.splice(i, 1); }; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
     // R57 pending：官方 usePaseo().agents.list({subscribe}) 观察替身，供真实 goalStore 补齐 waiting/permissions 字段。
     paseo: {
@@ -825,6 +843,53 @@ export function PillHost({ agentId, hostId = 's1' }) {
     {reg.pillItems.map(item => <PillItemFrameHost key={item.id} item={item} agentId={agentId} hostId={hostId} />)}
   </HostContext.Provider>;
 }
+
+// R204: real host-shaped wrapper for registered assistant_message timeline transformers/renderers.
+// Mirrors Paseo 0.22.4: transformTimelineItem returns the first non-undefined transformer result,
+// then the row is wrapped in [data-history-row-id] + [data-message-id] (source.id preserved), and
+// the plugin renderer receives the public PluginTimelineItemProps shape.
+export function RichTimelineRows({ hostId = 's1', agentId = 'a1' }) {
+  useFixtureRevision();
+  const reg = registrationFor(hostId);
+  const host = { id: hostId, label: `Test host ${hostId}` };
+  return <div data-testid="rich-timeline-rows">
+    {controls.richTimelineItems.map(entry => {
+      const item = entry.item;
+      const phase = entry.phase ?? 'complete';
+      let result;
+      for (const transformer of reg.timelineTransformers) {
+        if (transformer.query?.itemType !== item.type) continue;
+        try {
+          const candidate = transformer.transform({ item, phase });
+          if (candidate !== undefined) { result = candidate; break; }
+        } catch { /* real host logs and keeps trying */ }
+      }
+      if (!result) {
+        return <div key={item.messageId} data-history-row-id={`rich-${item.messageId}`} data-message-id={item.messageId}>
+          <article data-testid="assistant-message"><p>{item.text}</p></article>
+        </div>;
+      }
+      const out = result.items[0];
+      const renderer = reg.timelineRenderers.find(candidate => candidate.kind === out.kind && candidate.version === out.version);
+      const Component = renderer?.Component;
+      return <div key={item.messageId} data-history-row-id={`rich-${item.messageId}`} data-message-id={item.messageId} data-plugin-row="true" data-plugin-kind={out.kind}>
+        {Component
+          ? <Component agentId={agentId} host={host} theme={theme} layout={layout} timestamp={new Date()} item={{ type: 'plugin', kind: out.kind, version: out.version, data: out.data }} />
+          : <div data-testid="rich-timeline-missing-renderer">未注册 renderer {out.kind}</div>}
+      </div>;
+    })}
+  </div>;
+}
+controls.mountRichTimeline = items => {
+  controls.richTimelineItems = Array.isArray(items) ? items : [];
+  controls.showRichTimeline = true;
+  emit();
+};
+controls.clearRichTimeline = () => {
+  controls.richTimelineItems = [];
+  controls.showRichTimeline = false;
+  emit();
+};
 
 // R57 pending：用真实注册的 session-goal 胶囊组件渲染各状态的汇总画廊（仅浏览器证据用，不参与生产入口）。
 export function GoalPillGallery() {

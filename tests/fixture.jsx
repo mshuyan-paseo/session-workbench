@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from '../index.client.tsx';
-import { controls, client, createClient, PillHost, GoalPillGallery, AnchoredSurface, HostContext, theme, layout } from 'browser-test-host';
+import { controls, client, createClient, PillHost, GoalPillGallery, AnchoredSurface, HostContext, theme, layout, RichTimelineRows } from 'browser-test-host';
 import { GoalEditScreen, GoalPanel } from '../client/goal/goal-panel';
 import { RequirementPanel } from '../client/requirements/requirement-panel';
 
@@ -28,6 +28,7 @@ function Composer({ agentId, hostId = 's1', fixed = true }) {
   </div>;
 }
 function AgentPanel({ agentId }) {
+  React.useSyncExternalStore(listener => { controls.listeners.add(listener); return () => controls.listeners.delete(listener); }, () => controls.revision);
   const [mounted, setMounted] = useState(true);
   const [spacer, setSpacer] = useState(false);
   controls.toggleMessage = () => setMounted(v => !v);
@@ -41,7 +42,7 @@ function AgentPanel({ agentId }) {
   // D-CA-03: an inline SVG carrying a text node, mirroring chart-like host content. The host's
   // rendered-text extraction excludes `svg`, so the plugin must never quote SVG_HIDDEN_TEXT.
   const row5 = <div data-history-row-id="r5"><article data-message-id="m5" data-testid="assistant-message"><p>图表前的文本<svg width="40" height="16" viewBox="0 0 40 16"><text x="0" y="12">SVG_HIDDEN_TEXT</text></svg>图表后的文本</p></article></div>;
-  const rows = <>{row1}{row2}{row3}{row4}{row5}</>;
+  const rows = <>{row1}{row2}{row3}{row4}{row5}{controls.showRichTimeline ? <RichTimelineRows agentId={agentId} hostId="s1" /> : null}</>;
   // Scroll-anchor variants for the DOM degradation regressions. The default
   // renders exactly the original data-testid container; the others exercise the
   // union selector, the nested-match filter, a shared split ancestor and a

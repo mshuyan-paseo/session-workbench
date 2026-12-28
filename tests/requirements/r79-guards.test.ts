@@ -607,11 +607,14 @@ describe("R79 规则文案：需求工具规范与工具描述同步「分批提
       expect(prompt).toContain("先完成先发");
       expect(prompt).toContain("清空/拆出");
       expect(prompt).toMatch(/不得同batch|不得混批|禁止混批/);
-      expect(prompt).toContain("同插件并行开发、逐个发版");
+      expect(prompt).not.toContain("同插件并行开发、逐个发版");
+      expect(prompt).toContain("同一子会话");
+      expect(prompt).toContain("一起开发、测试、审查并同批发版");
+      expect(prompt).toContain("终审/发版临界不中途加塞");
       expect(prompt).toContain("下一版");
     }
-    expect(both.length).toBeLessThanOrEqual(1068);
-    expect(onlyUpsert.length).toBeLessThanOrEqual(930);
+    expect(both.length).toBeLessThanOrEqual(1373);
+    expect(onlyUpsert.length).toBeLessThanOrEqual(1235);
     expect(onlyList).toContain("分批提醒");
     expect(onlyList).toContain("清空/拆出");
     expect(onlyList).toContain("先完成先发");

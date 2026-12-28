@@ -307,7 +307,7 @@
   - `tests/requirements/r66-prompt.test.ts` :: `规范总长度不增加（两种工具齐备及裁剪后均不超过派单前字数）`
   - `tests/requirements/r66-prompt.test.ts` :: `立项拆分：拆到能单独上线和验收，doneWhen 写具体版本、不写会变化的“最新版”，标大小与剩余步骤`
   - `tests/requirements/r66-prompt.test.ts` :: `依赖须先查代码：blockedBy 的 evidence 写具体代码位置/接口或同一处代码文件`
-  - `tests/requirements/r66-prompt.test.ts` :: `状态如实、小需求立即并行、大需求先设计再拆分、同插件并行开发逐个发版`
+  - `tests/requirements/r66-prompt.test.ts` :: `状态如实、小需求立即并行、大需求先设计再拆分；R204 取消逐个小需求发版，统一同子会话同批一起开发测试审阅同批发版`
   - `tests/requirements/r66-prompt.test.ts` :: `汇报口径：还剩几项、刚关闭哪项、下一个关闭哪项（next）`
 
 ### REQ-07：需求胶囊与面板交互（继承 requirement-checklist；派单169 R66 修订面板显示；派单176 R71 需求卡片彻底精简）
@@ -962,7 +962,7 @@
   - `tests/choices-browser.mjs` :: `R183 桌面1280: 单选显示「待确认 · 单选 3 项」、文字问答显示「待回答 · 文字问答」，文字模式也无输入框且药丸不灰`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: 点击「去问答处理 →」经真实 openScreen 闭包打开问答专注页，页内完整 ChoiceCardSurface（8 复选框/备注输入/可勾选）零回归`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: send_failed 显示浅红「发送失败 · 点右侧重试」+「去重试 →」药丸，点击直达问答专注页可编辑重试，零旧式摘要/提交按钮`
-  - `tests/choices-browser.mjs` :: `R183 桌面1280: 终态 submitted/resolved/expired 收为单行浅灰回执条（surface1 轻框、36~44px、零按钮零滚动零输入）`
+  - `tests/choices-browser.mjs` :: `R183/R204 桌面1280: 终态 submitted/resolved/expired 默认仍为单行浅灰回执条（surface1 轻框、36~44px、仅唯一展开开关、零滚动零输入零详情）`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: archived 会话归档收为单行「会话已归档」回执条，不占半屏无按钮`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: sending 在途只显示「发送中…」紧凑摘要，不显示已提交/发送失败/旧式提交重试按钮`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: metadata 实时广播——pending 摘要可即时变为 send_failed 警示态并再收敛为已提交回执`
@@ -970,14 +970,14 @@
   - `tests/choices-browser.mjs` :: `R183 手机390: 50 项长列表摘要仍单屏紧凑零内部滚动；单选/文字问答副信息正确且文字模式零输入框`
   - `tests/choices-browser.mjs` :: `R183 手机390: 真实点按「去问答处理 →」经 openScreen 打开问答专注页，页内完整 ChoiceCardSurface 选项/备注表单可用且无横溢`
   - `tests/choices-browser.mjs` :: `R183 手机390: send_failed 浅红警示副信息 + 高 36px「去重试 →」药丸点按直达专注页可编辑重试，零旧式灰块`
-  - `tests/choices-browser.mjs` :: `R183 手机390: 终态 submitted/resolved/expired 收为 40px 单行浅灰回执条，零按钮零输入零滚动零横溢`
+  - `tests/choices-browser.mjs` :: `R183/R204 手机390: 终态 submitted/resolved/expired 默认仍为单行浅灰回执条，仅唯一展开开关、零输入零滚动零详情零横溢`
   - `tests/choices-browser.mjs` :: `R183 手机390: archived 与 sending 状态正确——归档收 40px「会话已归档」回执，在途仅「发送中…」紧凑摘要`
   - `tests/choices-native.mjs` :: `原生: 待处理摘要紧凑高度≤84、药丸命中区高度 36pt/圆角999/accent 底且 opacity 1，零选项/零内部滚动/零输入框`
   - `tests/choices-native.mjs` :: `原生: 50 项长列表不再出现内部滚动容器/下方还有内容，整卡保持单屏紧凑一次可见`
   - `tests/choices-native.mjs` :: `原生: 单选/文字问答副信息正确，文字模式无回答输入框；所有待处理药丸触控高度≥36pt`
   - `tests/choices-native.mjs` :: `原生: 发送失败显示浅红「发送失败 · 点右侧重试」+ 36pt「去重试 →」药丸，无旧式摘要/方框重试按钮`
   - `tests/choices-native.mjs` :: `原生: 真实点按「去问答处理 →」直达问答专注页并真实发送一次——所选/备注/批注全在载荷内、草稿清空、出现已提交回执`
-  - `tests/choices-native.mjs` :: `原生: 终态 submitted/resolved/expired 均收为 40±4px 单行浅灰回执条（零按钮/零输入/零滚动），长选中项单行省略不撑半屏`
+  - `tests/choices-native.mjs` :: `原生: 终态 submitted/resolved/expired 默认仍为 40±4px 单行浅灰回执条（仅唯一展开/收起开关、零输入/零滚动、默认零详情），长选中项单行省略不撑半屏`
   - `tests/choices-native.mjs` :: `原生: archived 归档回执 40px、sending 在途仍为紧凑摘要「发送中…」不冒充终态`
   - `tests/choices-native.mjs` :: `原生: 长标题最多两行且不溢出 390 窄屏，副信息保持单行，卡片整体高度≤84`
   - `tests/shared/test-asset-contract.test.ts` :: `SW-R46-05-choices: choices-browser/choices-native 收尾同步 SW-01 有界模式（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
@@ -1030,7 +1030,7 @@
   - `tests/requirements/r66-prompt.test.ts` :: `规范总长度不增加（两种工具齐备及裁剪后均不超过派单前字数）`
   - `tests/requirements/r66-prompt.test.ts` :: `立项拆分：拆到能单独上线和验收，doneWhen 写具体版本、不写会变化的“最新版”，标大小与剩余步骤`
   - `tests/requirements/r66-prompt.test.ts` :: `依赖须先查代码：blockedBy 的 evidence 写具体代码位置/接口或同一处代码文件`
-  - `tests/requirements/r66-prompt.test.ts` :: `状态如实、小需求立即并行、大需求先设计再拆分、同插件并行开发逐个发版`
+  - `tests/requirements/r66-prompt.test.ts` :: `状态如实、小需求立即并行、大需求先设计再拆分；R204 取消逐个小需求发版，统一同子会话同批一起开发测试审阅同批发版`
   - `tests/requirements/r66-prompt.test.ts` :: `汇报口径：还剩几项、刚关闭哪项、下一个关闭哪项（next）`
   - `tests/requirements/r66-prompt.test.ts` :: `被取代的旧句已删除：不再要求陈旧/膨胀提醒，不再按轮数催办`
   - `tests/requirements/r66-prompt.test.ts` :: `工具裁剪边界保持：仅一种工具时不泄漏另一种工具名`
@@ -2034,7 +2034,7 @@
   - `tests/choices/r122-qa-answers.test.ts` :: `R122-P01/P02/P03/P04 提示词与工具描述：choices 原规范保留并注明统一进入「问答」胶囊；QA 规范精炼且禁止项齐全`
   - `tests/choices/r122-qa-answers.test.ts` :: `R122-S08 根会话附着 publish_qa_answer 与规范；子会话信号/background/history/工具禁用不附着`
   - `tests/choices/r122-qa-answers.test.ts` :: `R122-S07 子会话硬拦截（执行前实时核验）：五类子会话信号全部 isError、清晰拒绝、零写盘零回答`
-  - `tests/choices/r122-qa-answers.test.ts` :: `R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 工具与规范，cleanup 完整解除（共 10 个 RPC/订阅）`
+  - `tests/choices/r122-qa-answers.test.ts` :: `R122/R204 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 工具与规范，cleanup 完整解除（共 15 个 RPC/订阅）`
   - `tests/choices/r122-qa-answers.test.ts` :: `R122-I01/I02 释放隔离：仅存在 QA metadata 时待确认汇总/活跃卡集合为空；与真实 choices 并存时只返回 c-*，绝不进入活跃卡`
   - `tests/choices/r122-qa-answers.test.ts` :: `R122-I03/I04 R112 红线：requirement_upsert 拒绝 qa-1 作为 waitingCardId（即使 QA 存在/也有真实活跃卡），省略也不绑定回答卡`
   - `tests/ui-structure/r122-qa-panel.structure.test.tsx` :: `R122 胶囊分层四态 + 全零隐藏：问答 · N待答 · M新答 / 问答 · N待答 / 问答 · M新答 / 问答 / null，图标颜色按层取 statusWarning/accent/foregroundMuted`
@@ -3120,7 +3120,7 @@
   - `tests/goal/r134-r2-fastpath-failclosed.test.ts` :: `R134-r3-D4-02 快路径 entries 为残缺对象`
   - `tests/goal/r134-r2-fastpath-failclosed.test.ts` :: `R134-r4-Z2 快路径权威快照矩阵`
   - `tests/shared/unified-server.test.ts` :: `统一入口：workspace.archive.before 注册且 dispose 时解除`
-  - `tests/choices/r122-qa-answers.test.ts` :: `R122 统一入口接线`
+  - `tests/choices/r122-qa-answers.test.ts` :: `R122/R204 统一入口接线`
   - `tests/qa/qa-extract.test.ts` :: `R145 抽取: 已知程序生成消息整条不入`
 
 ### REQ-84：R183 `session-workbench`（发版号另定）将主聊天区时间线确认卡收轻为极简苹果风紧凑摘要 + 一键直达问答面板（派单 242-SW-r183）
@@ -3151,7 +3151,7 @@
   - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 待处理多选: 真实 registerChoiceTimeline 闭包透传 openScreen；紧凑摘要卡 surface1/14px/11×13、无嵌套滚动/无输入框/无泥灰方框，点药丸一步打开问答专注页`
   - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 单选/文字问答副信息: 单选显示「待确认 · 单选 3 项」，文字问答显示「待回答 · 文字问答」，均无输入框/选项/内部滚动`
   - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 发送失败: 醒目浅红副信息「发送失败 · 点右侧重试」+「去重试 →」药丸仍直达问答专注页重试，不再有旧式摘要/重试按钮`
-  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 终态回执: submitted/resolved/expired/archived 收为单行浅灰回执条（surface1 轻框，桌面 36px / 手机 40px），零按钮零滚动零输入`
+  - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183/R204 结构 终态回执: submitted/resolved/expired/archived 默认仍收为单行浅灰回执条（surface1 轻框，桌面 36px / 手机 40px），仅唯一展开/收起开关，零详情零滚动零输入`
   - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 发送中在途: 仍为紧凑摘要并显示「发送中…」，绝不显示已提交/发送失败/旧式提交或重试按钮`
   - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 结构 极端老宿主兜底: 无 openScreen 或 openScreen 抛错时点击药丸安全不崩、样式不灰不禁用`
   - `tests/ui-structure/r183-light-timeline-choice-card.structure.test.tsx` :: `R183 守卫 问答专注页完整 ChoiceCardSurface（focusMode=true）零回归：仍渲染完整选项清单、备注输入框与全部交互`
@@ -3160,7 +3160,7 @@
   - `tests/choices-browser.mjs` :: `R183 桌面1280: 单选显示「待确认 · 单选 3 项」、文字问答显示「待回答 · 文字问答」，文字模式也无输入框且药丸不灰`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: 点击「去问答处理 →」经真实 openScreen 闭包打开问答专注页，页内完整 ChoiceCardSurface（8 复选框/备注输入/可勾选）零回归`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: send_failed 显示浅红「发送失败 · 点右侧重试」+「去重试 →」药丸，点击直达问答专注页可编辑重试，零旧式摘要/提交按钮`
-  - `tests/choices-browser.mjs` :: `R183 桌面1280: 终态 submitted/resolved/expired 收为单行浅灰回执条（surface1 轻框、36~44px、零按钮零滚动零输入）`
+  - `tests/choices-browser.mjs` :: `R183/R204 桌面1280: 终态 submitted/resolved/expired 默认仍为单行浅灰回执条（surface1 轻框、36~44px、仅唯一展开开关、零滚动零输入零详情）`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: archived 会话归档收为单行「会话已归档」回执条，不占半屏无按钮`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: sending 在途只显示「发送中…」紧凑摘要，不显示已提交/发送失败/旧式提交重试按钮`
   - `tests/choices-browser.mjs` :: `R183 桌面1280: metadata 实时广播——pending 摘要可即时变为 send_failed 警示态并再收敛为已提交回执`
@@ -3168,14 +3168,14 @@
   - `tests/choices-browser.mjs` :: `R183 手机390: 50 项长列表摘要仍单屏紧凑零内部滚动；单选/文字问答副信息正确且文字模式零输入框`
   - `tests/choices-browser.mjs` :: `R183 手机390: 真实点按「去问答处理 →」经 openScreen 打开问答专注页，页内完整 ChoiceCardSurface 选项/备注表单可用且无横溢`
   - `tests/choices-browser.mjs` :: `R183 手机390: send_failed 浅红警示副信息 + 高 36px「去重试 →」药丸点按直达专注页可编辑重试，零旧式灰块`
-  - `tests/choices-browser.mjs` :: `R183 手机390: 终态 submitted/resolved/expired 收为 40px 单行浅灰回执条，零按钮零输入零滚动零横溢`
+  - `tests/choices-browser.mjs` :: `R183/R204 手机390: 终态 submitted/resolved/expired 默认仍为单行浅灰回执条，仅唯一展开开关、零输入零滚动零详情零横溢`
   - `tests/choices-browser.mjs` :: `R183 手机390: archived 与 sending 状态正确——归档收 40px「会话已归档」回执，在途仅「发送中…」紧凑摘要`
   - `tests/choices-native.mjs` :: `原生: 待处理摘要紧凑高度≤84、药丸命中区高度 36pt/圆角999/accent 底且 opacity 1，零选项/零内部滚动/零输入框`
   - `tests/choices-native.mjs` :: `原生: 50 项长列表不再出现内部滚动容器/下方还有内容，整卡保持单屏紧凑一次可见`
   - `tests/choices-native.mjs` :: `原生: 单选/文字问答副信息正确，文字模式无回答输入框；所有待处理药丸触控高度≥36pt`
   - `tests/choices-native.mjs` :: `原生: 发送失败显示浅红「发送失败 · 点右侧重试」+ 36pt「去重试 →」药丸，无旧式摘要/方框重试按钮`
   - `tests/choices-native.mjs` :: `原生: 真实点按「去问答处理 →」直达问答专注页并真实发送一次——所选/备注/批注全在载荷内、草稿清空、出现已提交回执`
-  - `tests/choices-native.mjs` :: `原生: 终态 submitted/resolved/expired 均收为 40±4px 单行浅灰回执条（零按钮/零输入/零滚动），长选中项单行省略不撑半屏`
+  - `tests/choices-native.mjs` :: `原生: 终态 submitted/resolved/expired 默认仍为 40±4px 单行浅灰回执条（仅唯一展开/收起开关、零输入/零滚动、默认零详情），长选中项单行省略不撑半屏`
   - `tests/choices-native.mjs` :: `原生: archived 归档回执 40px、sending 在途仍为紧凑摘要「发送中…」不冒充终态`
   - `tests/choices-native.mjs` :: `原生: 长标题最多两行且不溢出 390 窄屏，副信息保持单行，卡片整体高度≤84`
   - `tests/choices-browser.mjs` :: `R183 r2 完整表单-待处理面板: 提交在途显示「发送中…」、按钮定宽不跳变且禁用防重复点击，仅一条消息`
@@ -3716,7 +3716,79 @@
   - `tests/r184-round-cursor-async-send-browser.mjs` :: `R184 g·批注后台失败：空 rowId 恢复为真实待发批注，编辑后卸载重开不重复，重试成功携带编辑后问题`
 - 说明：R203 仅修改 `outbox` 持久化形态与 `submit_batch` 同步读路径，不触碰 `choices.cards` 提交回执（供 R204 继续使用）；不改版本/清单/发布脚本，仅推特性分支 `feat/r203-sw-send-speedup` 并以 `git ls-remote` 回读 40 位 SHA。红绿日志、全套门禁计数、提交 SHA 与差异审计见仓外 `artifacts/work-r203-sw-send-speedup/report-r203.md`（不入 Git）。
 
+### REQ-99：R204 主聊天本地设计图 + 已答卡片只读展开回看 + 需求清单防覆盖七环 + staged 卡片当轮安全绑定（分支 `feat/r204-r205-sw-v0819`，基线 `v0.8.18 = 72f0911a878f66685b33a338c88d3d1f7bd82994`，开发期版本保持 `0.8.18`，仅推特性分支，不发版/不安装/不重载/不打 tag/不触碰 main/dev）
+
+- 状态：`active`
+- 来源：R204 派单（个人隔离空间 `pspace_53f4db048c5f_default`，仓外独立 worktree `artifacts/work-r204-sw-v0819/repo`；红绿与门禁日志、交付报告在仓外 `artifacts/work-r204-sw-v0819/`，不入 Git）。最终范围以用户五轮定稿为准：初始“area 集合交集 + 精确同名防重”块二已取消、未实现；实际交付为块一 R204 + 新块二防覆盖七环 + 新块三 staged 卡片当轮安全绑定。
+- 原始需求：本批在保持 v0.8.18 数据与旧调用兼容前提下，交付主聊天本地设计图安全展示、已答确认卡片只读回看、需求清单防覆盖七环与 staged 卡片当轮安全绑定（分项如下）。
+  1. **块一 R204 主聊天本地设计图**：主聊天中已完成的 assistant 消息若含本机栅格设计图 Markdown，须在原生移动端与桌面 Web 均安全显示可点击缩略图，点击打开复用既有全屏灯箱；普通文本/流式/仅远程图/仅代码内伪图保持宿主原渲染，不得靠弱化脱敏或放宽取图边界实现；已答确认卡片默认保持紧凑单行回执，点击可展开/收起完整只读回看（标题、提示、分组全部选项、选中/推荐、多行说明与超长标识、备注/回答原文、终态动作与时间），零输入、零新写盘、零历史迁移；含本地图的聊天消息在原生与 Web 都必须保留既有划词批注能力。
+  2. **新块二 需求清单防覆盖七环**：① 新增/显式填写非空 `area` 时单仓边界硬校验，跨仓拼串整批拒绝零落盘，错误 ≤200 明确可执行；② `mergedInto` 双方均非空且归一化 `area` 不同时严禁跨仓合并，整批拒绝零落盘；③ `sameArea` 透出同仓未完成项 `status`/`assignees`，新增/首填/改仓触发，重复相同 `area` 或清空不刷屏；④ 顺序提醒按目标 `area` 区分同仓与跨仓：仅跨仓保持旧句，仅同仓提示优先追加同一在办子会话/终审临界写原因，混杂合写一条不裂成两条；⑤ 同 `area` 多条 `in_progress` 且 `assignees` 集合存在互不相交条目对时输出同仓并发防覆盖提醒，零误报、每 area 最多一条、与顺序/分批高优先轮转；⑥ 工具描述、checklist 与 `requirement_upsert` 规范三端口径同源（单仓可写边界优先于功能归类、同主会话同仓小需求同子会话同 batch 一起开发测试审查并同批发版及三类例外）；⑦ 自动催派提醒同源：同仓已有开发中子会话优先追加并登记 `assignees`，否则再 `create_agent` 派单，不破坏旧催派/守卫。
+  3. **新块三 staged 卡片当轮安全绑定**：仅 `requirement_upsert` 在同一权威 `metadata` 快照只读解析未撤回的 `session-workbench-qa-staged` 草稿；当前回合（`activeTurn.turnId` 匹配）或 `turnId === null`（或当前无 activeTurn）的 staged 可显式绑定及参与自动最新比较，陈旧回合草稿绝不接受；自动绑定在正式活跃 awaiting 卡与本轮 staged 中取 `createdAt` 最新（同刻优先 staged，同刻 staged 取写入顺序靠后）；拆回旧绑定恢复仍只认正式 `activeChoiceCardIds`；正式卡撤回/未转正时 `listActiveChoiceCardIds`、`latestActiveChoiceCardId`、`live` 与 `judgeRequirementWake` 继续只认正式卡并报 `waiting_without_card`，staged 文档与正式 choices 文档零改写，损坏/错属 staged 安全降级不影响普通需求读写。
+- 验收场景与真实宿主契约：
+  1. **共享纯函数单一权威（`shared/markdown-local-images.ts`）**：从既有 `server/qa/images.ts` 与 `server/qa/render.ts` 原样上提 `decodeLocalImageDestination` 与 Markdown 扫描/围栏/行内 code/引用图归一逻辑，`server/qa/images.ts` 原样再导出旧符号、`server/qa/render.ts` 改用共享模块且 QA 归档渲染行为零改；`splitMarkdownLocalImageBlocks` 仅产出 `text`/`image` 交替段，`occurrence` 从 0 只计本地栅格图，代码块/行内 code/转义 `\![`/远程/UNC/相对路径/非栅格 SVG 永不入图片段，无 eligible 时返回 `[]`；`hasLocalMarkdownImages` 复用同一扫描。
+  2. **新 RPC 安全边界（`shared/qa-contract.ts` / `server/qa/v3.ts` / `index.server.ts`）**：新增独立 `session-workbench.chat.timeline.image.read`，输入严格仅 `{agentId,messageId,occurrence}`（`occurrence` 0..64）拒绝路径等额外字段；服务端用官方 `agents.ref(agentId).timeline.refetch` 从 tail `{direction:"tail",limit:200}` 起、必要时 `{direction:"before",cursor:startCursor,limit:200}` 有界向更早翻页，仅认 `assistant_message` 同 `messageId` 的原文且畸形/错误页 fail-closed；服务端自行拆分定位目标，再复用 `decodeLocalImageDestination` 与 `readSafeRasterImage` 全部 realpath 多根白名单/常规文件/魔数/≤4 MiB 校验；输出沿用 `qaImageReadOutputSchema` 不含路径，旧 `qaImageReadRpc` 零改兼容。
+  3. **客户端安全复用与共享富文本（`client/qa/qa-image.tsx` / `client/qa/chat-rich-markdown.tsx`）**：新增 `ChatTimelineImage` 仅发位置 RPC，与旧 `QaImage` 共用 LRU 32 张 / 80 MiB、pin/unpin、Blob/data URI 与统一脱敏错误占位（`chat-image-*` 命名空间独立缓存键），错误态无 `button`/灯箱/路径泄漏；`ChatRichMarkdown` 无本地图时直接返回单个宿主 `<Markdown>` 零 wrapper 零 RPC，有图时文本段与图片段交替渲染，每文本段独立容器供原生选区菜单注入，点击在 `Modal` 中打开复用 `QaImageLightbox` 全屏灯箱，缩放/重置/关闭沿用旧实现；移动 `client/annotations/native.tsx` 仅替换正文渲染入口，流式 transformer 跳过规则与批注按钮/chips/菜单零改；桌面新增 `client/annotations/web-chat-images.tsx` 并在 `index.client.tsx` 仅 Web 注册，transformer 仅对 `phase==="complete"` 且含本地栅格图的 `assistant_message` 返回稳定 plugin kind/version/data，不改宿主行外 `data-history-row-id`/`data-message-id`，批注 `web.ts` 零改动且图片不进入引用文本。
+  4. **已答卡片只读回看（`client/choices/choice-card.tsx`）**：`summary.kind==="receipt"` 提取 `ChoiceTimelineReceipt`，根节点外观/高度与旧 `choice-card-*`/`choice-timeline-receipt-*` 保留，新增唯一 `Pressable` 开关 `choice-timeline-receipt-toggle-*`（`role=button`、`aria-expanded`、触控 ≥36 桌面 / ≥40 手机、展开/收起无障碍标签）与本地 `useState`；默认只渲染单行回执与 chevron，展开才渲染 `choice-timeline-receipt-detail-*` 只读详情：标题/多行提示/按 `view.groups` 原顺序分组后接未分组项的标签与说明/选中标记/`recommended` 推荐标签/备注或回答原文（`selectable` 保留换行与长标识，`overflowWrap:anywhere` 不 nowrap 不截断）/终态页脚（已提交动作与时间、resolved 原因与时间、过期时间、归档、失效）；唯一交互节点为 toggle，详情内零输入零按钮零滚动，零 RPC 零 metadata 写、旧文档零迁移。
+  5. **新块二防覆盖七环实现**：`shared/requirements.ts` 新增 `isMultiRepoAreaValue`（命中中英文逗号/顿号/分号/&/＆或两侧均有有效非 `+` 字符的独立 `+`；保留 `/` 子模块与 `C++`/`++` 名称）；`server/requirements/service.ts` upsert 仅对新增或显式非空 `area` 拦截（存量旧值只改其它字段不拦、空串清空放行、显式再传才拦），错误 ≤200 不回显原值；`requestedMerges` 对 source/target 双方非空且归一化不同抛紧凑 `合并校验失败` 整批零写，任一方空或同 area 放行，历史已并入不回溯；`sameArea` 增 `status` 与仅非空时输出的 `assignees` 副本，`areaTriggerIds` 在新增/首填/改到新 area 时加入；`computeRequirementNudges` 重构顺序提醒同仓/跨仓/混杂分支与逐字旧句兼容，并新增 `同仓并发提醒`（只看 open 且 `status==="in_progress"` 且归一化 area 非空、assignees trim+lowercase 非空；存在 disjoint 条目对时每 area 输出一条点名所有冲突项），与顺序/分批按 order→batch→overwrite 高优先轮转，release/doneWhen 低优先不变；`server/requirements/agent-tools.ts` 的 checklist 第1/4条、nudges 提示、`listTool`/`upsertTool.description` 与 `area`/`batch`/`mergedInto`/`status`/`waitingCardId` 参数描述同源改写，`shared/requirement-wake.ts` 自动催派开头改为“同仓已有开发中子会话优先追加并登记 assignees，否则用 create_agent 派单”；旧逐个小需求发版矛盾句删除，测试预算按实测新上限精准更新（both=1373 / onlyUpsert=1235 / upsert description=1714），不删旧契约。
+  6. **新块三只读解析与绑定（`server/requirements/store.ts` / `shared/choices.ts` / `server/requirements/service.ts`）**：`RequirementSessionSnapshot.agent` 携带同次 `refresh` 的 `activeTurn`；`latestActiveChoiceCardRef` 为旧 `latestActiveChoiceCardId` 同源派生最小 `{cardId,createdAt}` 投影，旧函数语义零改；upsert 以 `parseQaStagedDocStrict`+try/catch 解析 staged，仅取 `draft.turnId===null || currentTurnId===undefined || draft.turnId===currentTurnId` 为可绑定集合；显式 `waitingCardId` 接受正式活跃集合 ∪ 本轮可绑定 staged；省略自动绑定取正式最新 ref 与本轮最新 staged 按 `createdAt` 比较，同刻优先 staged，staged 同刻取数组靠后；拆回 `pending.restoreCardId` 严格只查正式 `activeChoiceCardIds`；新建/更新成功只写 requirement 文档，staged 与 choices metadata 原样；损坏/错属 staged 降级空集合，普通读写照常、需卡 waiting 仍按原 `no_active`/`invalid_binding` 拒绝且 ≤200。
+  7. **先红后绿与旧测试迁移**：生产代码未改前新增套件已真实运行并落盘 `logs/red-baseline.log`（Node/Vitest 新用例缺导出/模块失败、UI 结构新套件失败、真实 Edge native 前 11 项通过后 R204 超时、browser 前 79 项通过后 R204 超时、choices-browser 34 passed/20 failed）；实现后定向新套件全绿并完成全套官方门禁。旧测试仅在契约确变处定向更新：`r183-light-timeline-choice-card.structure` receipt 由零按钮更新为唯一 toggle/零详情并保留全部旧外观断言；`tests/choices-browser.mjs` `assertReceipt` 唯一开关并排除 toggle/detail testID、旧归档/默认/跨页终态检查与可读性计数按新开关迁移，`tests/choices-native.mjs` 原生终态回执与 `tests/choices-r50-browser.mjs` 过期/提交时间线回执同步迁移为唯一展开开关并保留旧高度/外观/零输入断言，`browser-host.jsx` 的 `Text` 补 `numberOfLines=1` 单行省略保真、`Pressable`/`Modal`/`Image` 补真宿主属性；`native-ui.mjs` 的 `Pressable`/`Text` testID 与多 Markdown 批注探针忠实升级；`r66/r67/r79/r112/r189/injection` 旧提示词/长度/逐字旧句断言按新单仓与同批口径更新且保留旧测试价值；RPC 注册数因新增独立取图 RPC 由 14 精准更新为 15（r122/r147/unified-server）；`client.test` 注册调用序列补 Web renderer/transformer。所有脱敏母版、向量与受保护版本/清单/发布文件零改动。
+- 验证级别：`auto`（电脑端 Node / Vitest / UI 结构 / 真实 Edge 无头浏览器实测；iPhone 真机专属原生手势与真机视觉未在本机实测，报告单独标注 `device-only`）
+- 自动化验证：
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 共享拆分器：纯文本/远程图/相对路径/非栅格 SVG 不产生本地图片块（零拆分）`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 共享拆分器：file URL/Windows 盘符/POSIX/尖括号/嵌套 alt/title 正确切分，occurrence 只计本地栅格图`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 共享拆分器：围栏与行内代码中的本地图片语法永不误判（含 CRLF、嵌套反引号、闭合后真实图）`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 共享拆分器：引用式图片定义归一化后仍按 occurrence 提取；无本地图不触碰原文`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 RPC 契约：客户端仅传 agentId/messageId/occurrence（严格拒绝磁盘路径等额外字段）`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 RPC 服务端：按 agentId+messageId 从权威时间线取图，occurrence 选第二张，旧 QA 路径不依赖 choices`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 RPC 服务端：代码块/行内代码里的本地路径不计入 occurrence，闭合后的真实图仍是第 0 张`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 RPC 服务端：全量复用 server/qa/images.ts 校验（越界/目录/符号链接/非栅格伪装/超大/缺失均拒绝）`
+  - `tests/qa/r204-chat-local-images.test.ts` :: `R204 RPC 服务端：权威时间线分页向更早回合定位 assistant_message，畸形/错误页 fail-closed`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `命中中英文逗号/顿号/分号/&/＆以及两侧均带有效字符的 +（含空格形式）`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `保留单仓/子模块斜杠、C++ 尾缀、空值与普通单仓命名，不误伤`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `新增跨仓拼串 area 整批拒绝零落盘，错误 ≤200 且明确指引按单仓拆分；单仓斜杠与 C++ 放行`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `存量旧含 + area 只更新其他字段绝不拦截；清空 area 放行；显式再传非空跨仓 area 才拦`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `双方均非空且归一化 area 不同拒绝整批零落盘，错误 ≤200；任一方空或同 area 正常放行；历史并入不回溯`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `同 area 回显包含 status/assignees；重复相同 area 不触发；改到新 area 触发并只列新仓同 area；清空不触发`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `仅跨仓保持旧句逐字不变（标为 in_progress 与已在 in_progress 两分支）`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `仅同仓：标为/已在 in_progress 都提示优先追加同一在办子会话，终审/发版临界写 changeNote 暂不开工原因`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `跨仓 + 同仓混杂合写同一条提醒：分段点名跨仓立即并行项与同仓优先合并/暂不开工项，不裂成两条`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `同 area 两条 in_progress 的 assignees 完全无交集 → 恰一条提醒；同 area 多个冲突只输出一条且点名冲突项`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `零误报：任一方 assignees 为空 / 同一需求内部多 assignees / 不同需求共享至少一个子会话 / 非 in_progress 或已关闭均不报`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `高优先且不挤掉顺序/分批：默认 3 条上限下与顺序、分批同级轮转；area 最多 1 条；未闭索引同步透出`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `checklist 第1/4条与 area/batch/mergedInto：取消逐个发版矛盾句，统一单仓边界与同子会话同批合并`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `requirement_upsert 工具描述、area、batch、mergedInto 参数描述点名单仓/改仓触发/仅同仓合并与只传 id+mergedInto`
+  - `tests/requirements/r204-requirements-anti-overwrite.test.ts` :: `requirement-wake 自动催派正文与三端口径一致：同仓已有开发中子会话优先追加并登记 assignees，否则 create_agent`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `显式 waitingCardId 命中本轮 staged 草稿放行并真实落盘；正式 choices 仍零改动`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `省略 waitingCardId 自动绑定本轮最新：正式卡与本轮 staged 按 createdAt 比较，同 createdAt 优先 staged；同 createdAt staged 取靠后草稿`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `turnId === null 的 staged 草稿可绑定；currentTurnId 缺失（activeTurn 为 null）时按规范接受 staged；绑定后语义仍等待确认`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `上一轮/其他回合的陈旧 staged 草稿不可显式绑定也不参与自动绑定；只有陈旧草稿时整批拒绝零落盘`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `同轮撤回后 QA staged drafts 移除：requirement 绑定失效，listActiveChoiceCardIds 只认正式卡，守卫仍报 waiting_without_card`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `拆回已并入项恢复旧绑定仍严格只认正式 activeChoiceCardIds：同 id staged 草稿不能冒充，正式卡恢复则精确绑定`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `损坏 staged：普通新增/更新照常落盘；需要卡片的 waiting 仍按无活跃卡拒绝；原损坏 staged 原样保留`
+  - `tests/requirements/r204-staged-card-binding.test.ts` :: `归属不符/结构错误 staged 一律降级为空；正式活跃卡与合法空 staged 行为不受影响`
+  - `tests/ui-structure/r204-chat-rich-markdown.structure.test.tsx` :: `R204 结构 ChatRichMarkdown：无本地图/仅远程图/仅代码内伪图 → 单 <Markdown> 原样输出，零 wrapper、零图片节点、零 RPC`
+  - `tests/ui-structure/r204-chat-rich-markdown.structure.test.tsx` :: `R204 结构 ChatRichMarkdown：本地图拆成安全缩略图（只传位置 RPC，occurrence 有序），文本分段交 Markdown，代码内伪图不当作图片`
+  - `tests/ui-structure/r204-chat-rich-markdown.structure.test.tsx` :: `R204 结构 ChatRichMarkdown：点击本地缩略图弹出复用 QaImageLightbox（Modal 内），支持缩放/重置/关闭，关闭后回到消息`
+  - `tests/ui-structure/r204-chat-rich-markdown.structure.test.tsx` :: `R204 结构 ChatRichMarkdown：服务端错误码安全降级为占位（不泄漏路径，不提供查看大图/灯箱）`
+  - `tests/ui-structure/r204-chat-rich-markdown.structure.test.tsx` :: `R204 结构 ChatRichMarkdown：不同 agentId/messageId 的缓存键互相隔离，错误消息不影响同消息其他 occurrence 成功渲染`
+  - `tests/ui-structure/r204-choice-receipt.structure.test.tsx` :: `R204 结构 已答卡片：默认紧凑单行回执 + 可点击展开/收起完整只读详情（标题/提示/分组选项/选中/推荐/多行说明/备注原文/终态动作时间）`
+  - `tests/ui-structure/r204-choice-receipt.structure.test.tsx` :: `R204 结构 已答卡片：手机紧凑触控高度 ≥40；无备注时仅展示选择；长 token/多行均不截断`
+  - `tests/ui-structure/r204-choice-receipt.structure.test.tsx` :: `R204 结构 已答卡片：纯文字回答完整原文回看（多行/长标识不截断）并保留推荐标签与提交动作`
+  - `tests/ui-structure/r204-choice-receipt.structure.test.tsx` :: `R204 结构 已答卡片：resolved（撤回/取代/已回答）、expired、archived、已失效均可展开看原因与原有选项详情，历史文档零迁移`
+  - `tests/ui-structure/r204-web-chat-images.structure.test.tsx` :: `R204 Web 结构 transformer：仅已完成且含本地栅格图的 assistant_message 接管，返回稳定 plugin kind/version/data`
+  - `tests/ui-structure/r204-web-chat-images.structure.test.tsx` :: `R204 Web 结构 renderer：插件渲染器组件把 messageId/text 交给共享 ChatRichMarkdown，点击缩略图打开真实灯箱`
+  - `tests/native-ui.mjs` :: `R204 原生 Edge：主聊天含本地图消息走真实 Message/ChatRichMarkdown 显示两张可点击缩略图，RPC 只传 {agentId,messageId,occurrence}，代码/远程图不误判`
+  - `tests/native-ui.mjs` :: `R204 原生 Edge：点击主聊天缩略图弹出真实 QaImageLightbox，放大到 125% 后关闭回到原消息；无图消息仍可保持既有选区批注注入`
+  - `tests/browser.mjs` :: `R204 桌面 Edge：仅已完成且含本地图的 assistant_message 被安全 timeline transformer 接管；无图/流式/仅代码或远程图消息保持宿主原渲染`
+  - `tests/browser.mjs` :: `R204 桌面 Edge：点击桌面主聊天缩略图打开复用 QaImageLightbox（滚轮/按钮放大、Esc 关闭），关闭后消息与图片仍在`
+  - `tests/browser.mjs` :: `R204 桌面 Edge：含本地图消息文本仍可正常划词批注（web.ts 用真实宿主 data-message-id 行定位），无图消息批注零回归，保存后图片不丢`
+  - `tests/choices-browser.mjs` :: `R204 桌面 Edge：已答确认卡片点击展开完整只读回看（标题/提示/分组全部选项/选中与推荐/多行长标识/备注原文/动作与时间），再次点击收起，零输入零横向溢出`
+  - `tests/choices-browser.mjs` :: `R204 手机390 Edge：已答卡片点击展开只读完整详情（触控开关≥40、长标识多行不横溢），再次点击收起`
+- 说明：本批不安装/不重载/不发版、不打 tag，版本/清单/lock/发布脚本/脱敏母版与向量相对基线零改动；红绿证据、8 项官方门禁日志、零 diff 核验、提交 SHA 与 iPhone 真机专属未测项见仓外报告 `artifacts/work-r204-sw-v0819/report-r204-v0819.md`（不入 Git）。
+
 ## 需求变更记录
+
+- `2026-12-29`（R204，个人隔离空间，仓外独立 worktree `artifacts/work-r204-sw-v0819/repo`，分支 `feat/r204-r205-sw-v0819`，基线 `72f0911a878f66685b33a338c88d3d1f7bd82994`，版本保持 `0.8.18`，仅推特性分支，不发版/不安装不重载/不打 tag/不触碰 main/dev）：新增 **REQ-99**。块一交付共享拆分器 + 独立主聊天安全取图 RPC + 原生/桌面共享 `ChatRichMarkdown`/`ChatTimelineImage` + 已答回执只读展开；新块二落地单仓 area 校验、跨仓合并禁令、sameArea status/assignees、同仓/跨仓/混杂顺序提醒、同仓并发防覆盖提醒、三端提示词/描述与 wake 同源；新块三仅在 upsert 只读绑定本轮 staged 草稿并保持正式卡守卫/拆回严格正式。初始 area 交集/精确同名块二已取消未实现。新增 49 条自动化绑定（Node 9 + Vitest 22 + UI 结构 11 + 真实 Edge 7），旧测试仅按新契约精准迁移；红绿与全套门禁计数、提交回读、零 diff 审计见仓外 `report-r204-v0819.md`。
 
 - `2026-12-28`（R203 **返工 #2**，跨机独立终审 R2 一轮清零 `R2-MF-01`/`R2-MF-02`/`R2-MF-03` + `R2-S-01`/`R2-S-02`，同分支 `feat/r203-sw-send-speedup` 在 `6d6aafc7` 之上普通追加，版本保持 `0.8.17`，不触碰 main/dev/tag/发版/安装）：① **R2-MF-01** `shared/qa-contract.ts` 抽出唯一 `findOlderSentCompensatingJob` 供客户端 `isQaOutboxFailedCompensatedByOlderSent` 与服务端 `canonicalizeQaOutboxDoc` 共用；服务端对未消解 `failed` 先查更早 `order` 同 `messageId` + 同 `payloadHash` 旧 `sent`，命中即原子落有界 `recoveryResolvedAt` 墓碑（时刻取 `olderSent.sentAt ?? failedAt ?? doc.updatedAt`），消解先于 12 条 sent 裁剪；② **R2-MF-02** `resolveQaOutboxRecovery` 的 `samePayload` 整单覆盖收紧为同 `followTopicId`（`?? ""`）且 `witness.createdAt >= failedAt ?? createdAt`，`sameMessageId`/`cardOverlap` 不变；真实 `createQaHarness` 验证跨话题同文不误杀、同话题早于 `failedAt` 的见证不倒推误杀、晚于 `failedAt` 的同话题原样重发正确补偿；③ **R2-MF-03** `client/qa/qa-curated-focus.tsx` 批注回灌 `originId` 改为 `${job.jobId}:${anchorKey}:${occurrence}`（局部 `anchorCounts` Map），同锚点多条不同问题批注全部无损恢复，重挂载/编辑/其他锚点部分剪除移位均不重复不丢失，全文件同类写点复核无遗漏；④ **R2-S-01/S-02** `CHANGELOG.md`/`REQUIREMENTS.md` 纠正首轮旧断言迁移为 4 处（M1b / R184-j / R184-k / R184-l），补注 2 秒纯文字重放防重窗口为进程内存态（基线既有设计，重启后不保证跨进程合并），更新 REQ-98 验收第 4/6/8 项与 8 条新绑定（5 Node + 3 结构）。先红（`6d6aafc7` 生产代码零改动：Node 5/5 失败、结构 3/3 失败，`logs/rework2-red.log`）后绿（Node 27/27、结构 7/7、R184 相关 21/21，全套门禁与提交回读详见仓外 `report-r203.md` 返工 #2 章节）。
 

@@ -329,7 +329,9 @@ try {
     const expiredHeight = await timelineCard.evaluate(el => el.getBoundingClientRect().height);
     assert.ok(expiredHeight >= 35.5 && expiredHeight <= 44.5, `已过期回执应约 36px 单行条: ${expiredHeight}`);
     assert.equal(await timelineCard.getByRole('checkbox').count(), 0);
-    assert.equal(await timelineCard.getByRole('button').count(), 0);
+    // R204：终态回执仅保留唯一可展开只读回看的按钮，不再有旧式作答/重试按钮。
+    assert.equal(await timelineCard.getByRole('button', { name: '展开已答卡片详情', exact: true }).count(), 1);
+    assert.equal(await timelineCard.locator('[data-testid^="choice-timeline-receipt-detail-"]').count(), 0);
     assert.equal(await timelineCard.locator('textarea, input').count(), 0);
   });
 
@@ -354,7 +356,8 @@ try {
     const submittedCard = timeline.locator('[data-testid^="choice-card-"]').first();
     await submittedCard.getByText('✓ 已提交：条目 A：整理发布说明', { exact: true }).waitFor({ state: 'visible' });
     assert.equal(await submittedCard.getByRole('checkbox').count(), 0);
-    assert.equal(await submittedCard.getByRole('button').count(), 0);
+    assert.equal(await submittedCard.getByRole('button', { name: '展开已答卡片详情', exact: true }).count(), 1);
+    assert.equal(await submittedCard.locator('[data-testid^="choice-timeline-receipt-detail-"]').count(), 0);
     const submittedHeight = await submittedCard.evaluate(el => el.getBoundingClientRect().height);
     assert.ok(submittedHeight >= 35.5 && submittedHeight <= 44.5, `已提交回执应约 36px 单行条: ${submittedHeight}`);
     assert.ok(!(await submittedCard.innerText()).includes('发送所选 · 1 项'), 'R183 回执只保留 ✓ 已提交：选项名，不再展开旧式动作/数量摘要');

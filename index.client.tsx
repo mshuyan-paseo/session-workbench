@@ -12,6 +12,7 @@ import { createAnnotationPillItem } from './client/annotations/annotations.tsx';
 import { registerNativeSurfaces } from './client/annotations/native.tsx';
 import { createToastBridge } from './client/annotations/toast-bridge.ts';
 import { startWebAnnotations } from './client/annotations/web.ts';
+import { registerWebChatImages } from './client/annotations/web-chat-images.tsx';
 import { RequirementPanel } from './client/requirements/requirement-panel';
 import { requirementPill, useRequirementView } from './client/requirements/requirement-view';
 import { GoalEditScreen, GoalPanel } from './client/goal/goal-panel';
@@ -167,6 +168,8 @@ export default function contribute(client: PluginClientContext) {
   // 其注册在 removers 胶囊区首位（R81 顺序：待确认 → 批注 → 目标停下位 → 需求 → 目标末位），解除函数仍由同一 removers 统一完整执行。
   const stopWeb = startWebAnnotations(runtime);
   if (Platform.OS === 'web') {
+    // R204：桌面 Web 仅对已完成且含本地栅格设计图的 assistant_message 注册安全富文本渲染。
+    removers.push(registerWebChatImages(client));
     // Desktop/browser: the same annotation flow as the context menu, reachable
     // from Settings → Shortcuts and the Command Center without touching the host
     // context menu.

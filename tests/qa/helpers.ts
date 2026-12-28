@@ -389,6 +389,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   const requestMark = (agentId: string, input: unknown) => callTool("mark_qa_topic", agentId, input);
   const callControl = (input: unknown) => qa.control(input as any, { paseo: paseo.api } as any) as Promise<any>;
   const callImage = (input: unknown) => qa.imageRead(input as any, { paseo: paseo.api } as any) as Promise<any>;
+  const callChatImage = (input: unknown) => (qa as any).chatImageRead(input as any, { paseo: paseo.api } as any) as Promise<any>;
   const turnBefore = async (agentId: string, turnId: string | null) => {
     paseo.ensure(agentId);
     await qa.onTurnBefore({ agent: paseo.hookAgent(agentId) as any, turnId });
@@ -404,7 +405,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   };
   return {
     paseo, tx, qa, choices, handlers, hooks, archiveRoot, opened, tools, request,
-    callTool, requestChoices, resolveChoices, requestMark, callControl, callImage, turnBefore, turnAfter, archiveAfter,
+    callTool, requestChoices, resolveChoices, requestMark, callControl, callImage, callChatImage, turnBefore, turnAfter, archiveAfter,
     startTurn(agentId: string, turnId: string, status = "running") {
       const r = paseo.ensure(agentId);
       r.activeTurn = { turnId, startedAt: new Date().toISOString() };

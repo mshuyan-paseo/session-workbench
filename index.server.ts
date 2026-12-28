@@ -2,7 +2,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import { qaAnswersRpc } from "./shared/qa-answers.ts";
-import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
+import { chatTimelineImageReadRpc, qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { keyboardBeaconRpc } from "./shared/keyboard-beacon.ts";
@@ -273,6 +273,10 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(qaImageReadRpc, async (input, context) => {
     bind(context.paseo);
     return qaV3!.imageRead(input as any, context);
+  });
+  server.handle(chatTimelineImageReadRpc, async (input, context) => {
+    bind(context.paseo);
+    return qaV3!.chatImageRead(input as any, context);
   });
   server.handle(goalControlRpc, async (input, context) => {
     bind(context.paseo);

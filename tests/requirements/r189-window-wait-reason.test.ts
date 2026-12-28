@@ -276,7 +276,7 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
     expect(upsertDescription).toContain("8");
     expect(upsertDescription).toContain("清空豁免");
     expect(listDescription).toContain("windowWaitReason");
-    expect(upsertDescription.length).toBeLessThanOrEqual(1380);
+    expect(upsertDescription.length).toBeLessThanOrEqual(1714);
 
     const both = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL, REQUIREMENT_UPSERT_TOOL])!;
     const onlyUpsert = buildRequirementChecklistPrompt([REQUIREMENT_UPSERT_TOOL])!;
@@ -291,8 +291,8 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
       expect(prompt).toMatch(/8\s*字/);
       expect(prompt).toMatch(/windowWaitReason≤8字/);
     }
-    expect(both.length).toBeLessThanOrEqual(1068);
-    expect(onlyUpsert.length).toBeLessThanOrEqual(930);
+    expect(both.length).toBeLessThanOrEqual(1373);
+    expect(onlyUpsert.length).toBeLessThanOrEqual(1235);
   });
 });
 

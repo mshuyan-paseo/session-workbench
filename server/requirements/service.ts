@@ -27,7 +27,8 @@ import {
   type RequirementWakeChildFact,
   type RequirementWakeObservation,
 } from "../../shared/requirement-wake.ts";
-import { latestActiveChoiceCardId, listActiveChoiceCardIds } from "../../shared/choices.ts";
+import { latestActiveChoiceCardRef, listActiveChoiceCardIds } from "../../shared/choices.ts";
+import { QA_STAGED_METADATA_KEY, parseQaStagedDocStrict, type QaStagedDraft } from "../../shared/qa-contract.ts";
 import {
   AUTO_UNBLOCK_NOTE_PREFIX,
   AUTO_UNBLOCK_PARTIAL_NOTE_PREFIX,
@@ -36,6 +37,7 @@ import {
   isAdvanceableRequirement,
   isClosedRequirement,
   isMergedRequirement,
+  isMultiRepoAreaValue,
   isOpenRequirement,
   nextRequirement,
   openRequirementIds,
@@ -122,10 +124,15 @@ export interface UpsertEntry {
   windowWaitReason?: string | null;
 }
 
-/** 同 area 提示条目（派单169 追加一）：编号、标题、大小、还差什么、batch（无则 null）；最多 5 条。 */
+/**
+ * 同 area 提示条目（派单169 追加一；R204 补齐状态与归属）：编号、标题、状态、大小、还差什么、batch（无则 null）；
+ * assignees 与精简条目契约一致——仅登记非空时输出脱敏副本，未登记不输出该键；最多 5 条。
+ */
 export interface RequirementAreaPeer {
   id: string;
   title: string;
+  status: RequirementStatus;
+  assignees?: string[];
   size: RequirementSize;
   remaining: string;
   batch: string | null;
@@ -236,6 +243,31 @@ function normalizedShortText(value: string | undefined): string | undefined {
 /** area 比较键：忽略大小写和首尾空格（存储已 trim，这里仍防御旧数据）。 */
 export function requirementAreaKey(value: string | undefined | null): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+/* ----------------------- R204 防覆盖：单仓 area 校验紧凑错误 ----------------------- */
+
+const AREA_SINGLE_REPO_HEAD = "area 校验失败，整批未写入：";
+const AREA_SINGLE_REPO_GUIDANCE = "1 条需求只归属单个代码仓/可写边界，严禁跨仓拼写 area，请按仓库拆为独立单仓需求以防双会话写覆盖。";
+const REQUIREMENT_ERROR_TEXT_LIMIT_R204 = 200;
+
+/** 前端/模型均可见的紧凑拒单：不回显原始 area 值，动态标签折叠后保证 ≤200。 */
+function multiRepoAreaFailure(label: string, existingId?: string): Error {
+  const who = existingId !== undefined ? existingId : label;
+  let message = `${AREA_SINGLE_REPO_HEAD}${who}：${AREA_SINGLE_REPO_GUIDANCE}`;
+  if (message.length > REQUIREMENT_ERROR_TEXT_LIMIT_R204) message = `${AREA_SINGLE_REPO_HEAD}${AREA_SINGLE_REPO_GUIDANCE}`;
+  if (message.length > REQUIREMENT_ERROR_TEXT_LIMIT_R204) message = message.slice(0, REQUIREMENT_ERROR_TEXT_LIMIT_R204);
+  return new Error(message);
+}
+
+const MERGE_CROSS_AREA_HEAD = "合并校验失败，整批未写入：";
+const MERGE_CROSS_AREA_GUIDANCE = "分属不同仓库/模块，严禁跨仓合并以防双会话写覆盖；请各自保留或并入同 area 需求。";
+
+function crossAreaMergeFailure(sourceId: string, targetId: string): Error {
+  let message = `${MERGE_CROSS_AREA_HEAD}${sourceId} 与 ${targetId} ${MERGE_CROSS_AREA_GUIDANCE}`;
+  if (message.length > REQUIREMENT_ERROR_TEXT_LIMIT_R204) message = `${MERGE_CROSS_AREA_HEAD}两项${MERGE_CROSS_AREA_GUIDANCE}`;
+  if (message.length > REQUIREMENT_ERROR_TEXT_LIMIT_R204) message = message.slice(0, REQUIREMENT_ERROR_TEXT_LIMIT_R204);
+  return new Error(message);
 }
 
 /** 被并入项除 id/mergedInto 外一律不可在 upsert 中携带的字段（保留原文与历史）。 */
@@ -1016,7 +1048,33 @@ export class RequirementService {
       const now = Date.now();
       // R117 S-01：传入当前 agentId 校验 ChoicesDoc.agentId 归属；错属 choices 文档按无活跃卡 fail-closed。
       const activeChoiceCardIds = new Set(listActiveChoiceCardIds(snapshot.metadata, now, agentId));
-      const latestActiveCardId = latestActiveChoiceCardId(snapshot.metadata, now, agentId);
+      const latestActiveCardRef = latestActiveChoiceCardRef(snapshot.metadata, now, agentId);
+      // R204 块三：仅 upsert 写盘校验层只读解析同快照未撤回的本轮 staged 草稿；listActiveChoiceCardIds/守卫保持
+      // 只认正式 awaiting 卡不变。损坏/错属 qa-staged 一律安全降级为空集合，绝不拖垮正常 upsert。
+      const currentTurnRaw = snapshot.agent?.activeTurn?.turnId;
+      const currentTurnId = typeof currentTurnRaw === "string" && currentTurnRaw.trim().length > 0 ? currentTurnRaw : undefined;
+      let bindableStagedDrafts: readonly QaStagedDraft[] = [];
+      try {
+        const stagedDoc = parseQaStagedDocStrict(snapshot.metadata?.[QA_STAGED_METADATA_KEY], agentId);
+        if (stagedDoc) {
+          bindableStagedDrafts = stagedDoc.drafts.filter(draft =>
+            draft.turnId === null || currentTurnId === undefined || draft.turnId === currentTurnId);
+        }
+      } catch {
+        bindableStagedDrafts = [];
+      }
+      const bindableStagedCardIds = new Set(bindableStagedDrafts.map(draft => draft.cardId));
+      let latestStagedDraft: QaStagedDraft | undefined;
+      for (const draft of bindableStagedDrafts) {
+        // 同 createdAt 取 drafts 写入顺序靠后的新草稿。
+        if (latestStagedDraft === undefined || draft.createdAt >= latestStagedDraft.createdAt) latestStagedDraft = draft;
+      }
+      // 自动绑定：正式最新活跃卡 vs 本轮最新 staged，按 createdAt 取最新；同 createdAt 优先刚 staged 的新卡。
+      const latestBindableCardId = latestStagedDraft === undefined
+        ? latestActiveCardRef?.cardId
+        : latestActiveCardRef === undefined || latestStagedDraft.createdAt >= latestActiveCardRef.createdAt
+          ? latestStagedDraft.cardId
+          : latestActiveCardRef.cardId;
       const byId = new Map(doc.items.map(item => [item.id, item]));
       const errors: string[] = [];
       const seen = new Set<string>();
@@ -1133,6 +1191,8 @@ export class RequirementService {
         if (entry.area !== undefined) {
           if (typeof entry.area !== "string") errors.push(`${label}：area 必须是短文本`);
           else if (entry.area.trim().length > MAX_AREA_LENGTH) errors.push(`${label}：area 不能超过 ${MAX_AREA_LENGTH} 字`);
+          // R204：仅对新增或本次显式传入非空 area 的条目拦截跨仓拼串；清空 "" 放行；存量旧含 + area 只更新其他字段不经过此处。
+          else if (entry.area.trim().length > 0 && isMultiRepoAreaValue(entry.area)) throw multiRepoAreaFailure(label, entry.id);
         }
         if (entry.batch !== undefined) {
           if (typeof entry.batch !== "string") errors.push(`${label}：batch 必须是短文本`);
@@ -1345,7 +1405,8 @@ export class RequirementService {
             const area = normalizedShortText(entry.area);
             if (area) target.area = area;
             else delete target.area;
-            if (area && requirementAreaKey(original.area) === "") areaTriggerIds.add(target.id);
+            // R204：新增带 area、首次填写、或改换到新 area（归一化不同）均触发返回新仓 sameArea；重复相同 area 不刷屏。
+            if (area && requirementAreaKey(original.area) !== requirementAreaKey(area)) areaTriggerIds.add(target.id);
           }
           if (entry.batch !== undefined) {
             const batch = normalizedShortText(entry.batch);
@@ -1402,7 +1463,8 @@ export class RequirementService {
           return;
         }
         const requested = entry.waitingCardId.trim();
-        if (!activeChoiceCardIds.has(requested)) {
+        // R204 块三：显式绑定允许正式活跃 awaiting 卡或当前回合可绑定 staged 草稿。
+        if (!activeChoiceCardIds.has(requested) && !bindableStagedCardIds.has(requested)) {
           waitingCardViolations.push({ id: ownerId, kind: "invalid_binding" });
         }
       });
@@ -1415,12 +1477,12 @@ export class RequirementService {
           else waitingCardViolations.push({ id: pending.id, kind: "invalid_binding" });
           continue;
         }
-        if (activeChoiceCardIds.size === 0 || latestActiveCardId === undefined) {
+        if (latestBindableCardId === undefined) {
           waitingCardViolations.push({ id: pending.id, kind: "no_active" });
           continue;
         }
-        // F3：省略 waitingCardId 时实际落盘绑定最新创建的活跃待确认卡（同时间戳取写入顺序末张）。
-        owner!.waitingCardId = latestActiveCardId;
+        // F3/R204：省略 waitingCardId 时落盘正式活跃卡与本轮 staged 中按 (createdAt, 顺序) 最新的可绑定卡。
+        owner!.waitingCardId = latestBindableCardId;
       }
       if (waitingCardViolations.length > 0) throw waitingCardFailure(waitingCardViolations);
 
@@ -1471,6 +1533,13 @@ export class RequirementService {
           if (isClosedRequirement(targetFinal)) {
             mergeErrors.push(`${request.label}：并入目标 ${request.target} 已关闭（${statusLabel(targetFinal.status)}），不能并入已关闭项`);
             continue;
+          }
+          // R204 后门封堵：被并入项与目标项均填非空 area 且归一化后不同 → 整批拒绝零落盘，严禁跨仓合并覆盖。
+          const sourceFinal = finalById.get(sourceId);
+          const sourceAreaKey = requirementAreaKey(sourceFinal?.area);
+          const targetAreaKey = requirementAreaKey(targetFinal.area);
+          if (sourceFinal && sourceAreaKey !== "" && targetAreaKey !== "" && sourceAreaKey !== targetAreaKey) {
+            throw crossAreaMergeFailure(sourceId, request.target);
           }
           const targetEntry = batchEntryByFinalId.get(request.target);
           const detailUpdated = targetEntry !== undefined && typeof targetEntry.detail === "string" && targetEntry.detail.trim().length > 0;
@@ -1672,6 +1741,8 @@ export class RequirementService {
           sameArea = sortRequirements(peers).slice(0, SAME_AREA_LIMIT).map(item => ({
             id: item.id,
             title: item.title,
+            status: item.status,
+            ...(item.assignees && item.assignees.length > 0 ? { assignees: [...item.assignees] } : {}),
             size: requirementSizeOf(item),
             remaining: item.remaining ?? "",
             batch: item.batch ?? null,
