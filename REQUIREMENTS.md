@@ -3613,16 +3613,25 @@
 - 原始需求：用户真实 iPhone 实测 v0.8.14（4b658844）反馈 3 项：① 抽屉输入框无法输入中文（P0）；② 问答面板右下角「发送」应直接发送而非弹输入面板；③ 抽屉内上传图标独占一行应放到输入框左侧。主控已源码定位根因并给出统一修复方案与同仓先例（editor-modal.tsx:92 非受控 defaultValue+key）。
 - 来源：R191 v0.8.15 真机反馈派单（2026-12-28）；根因一手证据：`qa-composer-sheet.tsx:71`/`choice-note-sheet.tsx:31` 受控 value+每键 setState 回写打断 iOS markedTextRange 组合缓冲；`qa-curated-focus.tsx:2276`/`qa-focus.tsx:1152` 右下角发送误开抽屉；`qa-composer-sheet.tsx:66` QaImageBar showPicker 独占上方行。
 - 验收场景与真实宿主契约：
-  1. **中文 IME 非受控根治（两处抽屉统一）**：QaComposerSheet 与 ChoiceNoteSheet 的 SDK TextInput 移除受控 `value`，改 `key={sessionKey}`+`defaultValue={initial}`；sessionKey 仅「关闭→打开」或「发送成功清空正文」递增重挂，输入期间稳定不重挂不回绑；onChangeText 实时写草稿（followTextRef/draft-store），父级仅空/非空切换或关闭/发送时刷新渲染；关闭再开以最新草稿为新 defaultValue 不丢（结构 IME-1/IME-2 + 既有 SHEET-4/DRAFT-PERSIST 迁移 defaultValue 断言）。
+  1. **中文 IME 非受控根治（两处抽屉统一）**：QaComposerSheet 与 ChoiceNoteSheet 的 SDK TextInput 移除受控 `value`，改 `key={mountKey}`+`defaultValue={initial}`；onChangeText 实时写草稿（followTextRef/draft-store），父级仅空/非空切换或关闭/发送时刷新渲染；关闭再开以最新草稿为新 defaultValue 不丢（结构 IME-1/IME-2 + 既有 SHEET-4/DRAFT-PERSIST 迁移 defaultValue 断言）。**返工#1 MF-01**：挂载 key/初值改**渲染期同步派生**（open 关闭→打开 或 resetSeq 递增 的当帧即重挂取最新草稿），彻底取消 useEffect 延迟派生，重开首帧 0ms 即最新草稿（结构 IME-3 + 官方 Edge DRAFT-PERSIST 连续 5 遍 5/5）。**返工#1 MF-02**：删除「text 非空→空即重挂」启发式；重挂仅来自 open 转换或父级显式单调 `resetSeq`（仅发送成功/迟到 sent CAS 真正清空时递增）；用户退格删到空绝不重挂不失焦（结构 IME-4 + 真实 Edge IME-BACKSPACE curated+legacy 逐键/逐退格同节点聚焦无 blur）。
   2. **右下角发送直发不弹抽屉**：`qa-curated-focus.tsx` 右下角 qa-followup-send onPress 直接 `void sendBatch()`、`qa-focus.tsx` 直接 `void followUp()`（桌面/原生一致）；仅底栏输入区/加图入口开抽屉；sendDisabled 语义保持（已选卡/图片/批注/草稿可点直发）（结构 SEND-2：submit_batch 一次且抽屉不打开）。
   3. **抽屉选图入口同行居左**：QaComposerSheet 上方仅 `QaImageBar showPicker={false}`（0 图返回 null 不占行）；下方统一圆角边框 row 容器左 `QaImagePickerButton`（≥40×40）右 `flex:1,minWidth:0` 非受控 TextInput（去内层重复边框）；真实 Edge 断言 picker.right<=input.left+2 且纵坐标重叠、0 图无多余图片条（Edge SHEET-LIGHT 布局断言）。
   4. **如实边界**：本机无 iPhone，中文 IME 组合态/真机手感仍需用户复测；替身与 Edge 证明非受控契约/直发/排版，不等同真机 IME 实测。
+  5. **返工#1 MF-03 迟到清理 CAS 唯一权威 ref**：`qa-submission-cleanup.ts` 正文 CAS 一律读实时 `followTextRef.current`（绝不用滞后 state）；仅 ref===冻结原文才清 ref+state 并经 `onFollowTextCleared` 递增 resetSeq；否则保留 ref、预览 state 同步为 ref、绝不重挂清空（结构 MF03-LATE：带图 unknown→抽屉追加→reconcile/迟到 sent 保留追加稿）。
+  6. **返工#1 S-01/S-02**：固化 legacy 原生直发不弹抽屉（SEND-LEGACY）、备注经完成/遮罩关闭带入卡片提交与主底栏统一发送（NOTE-CARRY-CARD/BAR）、Edge 退格聚焦（IME-BACKSPACE）；S-02 输入行 `alignItems:"flex-start"`+图标 marginTop 4 与首行文字齐平，重截浅/深 after 图。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-1 抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value prop、defaultValue+稳定挂载，输入期间不重挂不回绑`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-2 卡片备注抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value、defaultValue+稳定挂载、关闭再开不丢`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SEND-2 原生底栏右下角发送直接 sendBatch 不弹抽屉（v0.8.15 真机反馈2）`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按开 Gorhom 契约抽屉，键盘 extend 抬高，发送走唯一 submit_batch 并自动回主（抽屉前后截图）`（含 v0.8.15 选图同行居左+0 图无占位断言）
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-3 重开抽屉首帧（0ms 无 flush）即最新草稿（v0.8.15 返工#1 MF-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-4 备注抽屉删到空不重挂（v0.8.15 返工#1 MF-02）：defaultValue 保持打开初值、挂载稳定`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-MF03-LATE 带图 unknown 待确认期间追加正文，迟到 sent 清理保留追加稿不重挂（v0.8.15 返工#1 MF-03）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角发送直发不弹抽屉（v0.8.15 返工#1 S-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-NOTE-CARRY-CARD 备注经完成关闭后完整带入卡片动作提交（v0.8.15 返工#1 S-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-NOTE-CARRY-BAR 备注经遮罩关闭后完整带入主底栏统一发送且不弹追问抽屉（v0.8.15 返工#1 S-01）`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-IME-BACKSPACE 逐键输入后逐字退格删到空：DOM 节点不变、保持聚焦、无 blur（curated+legacy，MF-02）`
 
 ## 需求变更记录
 

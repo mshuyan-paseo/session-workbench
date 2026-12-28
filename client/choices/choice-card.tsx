@@ -186,6 +186,8 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   // R193 方案A：仅原生 iOS/Android 备注/回答走抽屉；桌面/移动 Web 保持内联输入。
   const noteSheetEnabled = Platform.OS === "ios" || Platform.OS === "android";
   const [noteSheetOpen, setNoteSheetOpen] = useState(false);
+  // v0.8.15 返工#1 MF-02：备注抽屉外部清空信号（提交成功/签名失配清草稿时递增）；用户删到空绝不递增。
+  const [noteResetSeq, setNoteResetSeq] = useState(0);
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -284,7 +286,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   );
 
   useEffect(() => {
-    if (rawStoredDraft && rawStoredDraft.signature !== signature) clearChoiceDraft(draftKey);
+    if (rawStoredDraft && rawStoredDraft.signature !== signature) { clearChoiceDraft(draftKey); setNoteResetSeq(n => n + 1); }
   }, [rawStoredDraft, signature, draftKey]);
 
   // R157：切到另一张卡时仅重置已提交摘要的展开态；旧背景/说明/详情折叠已彻底移除。
@@ -337,6 +339,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
       }
       // RPC 返回即服务端已落盘 submission（含 sendFailed）：清理草稿并通知弹层移出/切下一张/关闭。
       clearChoiceDraft(draftKey);
+      setNoteResetSeq(n => n + 1);
       onSubmitted?.(view.cardId);
     } catch (e) {
       setError(formatDisplayError(e));
@@ -1166,6 +1169,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           theme={theme}
           label={isText ? "回答内容" : "补充说明"}
           value={isText ? textValue : noteValue}
+          resetSeq={noteResetSeq}
           onChange={value => patchDraft(current => ({ ...current, ...(isText ? { text: value } : { note: value }) }))}
           editable={interactiveNow && !busy}
           placeholder={view.notePlaceholder ?? (isText ? "输入你的回答…" : "补充说明（可选）")}

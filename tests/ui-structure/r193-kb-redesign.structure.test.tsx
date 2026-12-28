@@ -368,6 +368,140 @@ function deriveViewFor(c: StoredChoiceCard): any {
   return { cardId: c.cardId, inputKey: c.inputKey, title: c.title, hint: c.hint, mode: c.mode, allowNote: c.allowNote, groups: c.groups, items: c.items, actions: c.actions, createdAt: c.createdAt, expiresAt: c.expiresAt, state: "awaiting", submission: null, resolved: null };
 }
 
+test("R193-STRUCT-IME-3 重开抽屉首帧（0ms 无 flush）即最新草稿（v0.8.15 返工#1 MF-01）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("首帧草稿"); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  // 重开后不做任何 flush：首帧 defaultValue 必须已是最新草稿（渲染期同步派生，非 useEffect 事后纠正）。
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "重开首帧即最新草稿，无旧值/空帧").toBe("首帧草稿");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-IME-4 备注抽屉删到空不重挂（v0.8.15 返工#1 MF-02）：defaultValue 保持打开初值、挂载稳定", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry.props.onPress(); await flush(); });
+  const n0 = hostNode(renderer, "choice-note-sheet-input");
+  await act(async () => { n0.props.onChangeText("abc"); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { entry.props.onPress(); await flush(); });
+  expect(hostNode(renderer, "choice-note-sheet-input").props.defaultValue, "重开取最新草稿").toBe("abc");
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("ab"); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText(""); await flush(); });
+  const n1 = hostNode(renderer, "choice-note-sheet-input");
+  expect(n1.props.defaultValue, "用户删到空绝不重挂：defaultValue 保持打开初值 abc").toBe("abc");
+  expect(n1.props.value).toBeUndefined();
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-MF03-LATE 带图 unknown 待确认期间追加正文，迟到 sent 清理保留追加稿不重挂（v0.8.15 返工#1 MF-03）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") return { ok: true, topicMeta: t, rounds: [], nextCursor: null, source: "archive", contextComplete: true };
+    if (input.action === "submit_batch") return { ok: true, delivery: "unknown", submissionId: input.submissionId };
+    if (input.action === "reconcile_pending_image") return { ok: true, delivery: "sent", submissionId: input.submissionId, resolvedSupersededCardIds: [] };
+    return { ok: true };
+  };
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("原始草稿"); await flush(); });
+  let modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  // 抽屉内选图（真实 acceptFrameMessage 信封）。
+  const frame = hostNode(renderer, "qa-image-picker-frame");
+  const token = /qa_img_[A-Za-z0-9]+/.exec(String(frame.props.html ?? ""))?.[0] ?? "";
+  await act(async () => { frame.props.onMessage({ v: 1, token, type: "image", name: "a.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }); await flush(); });
+  await act(async () => { await hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  expect(byTestID(renderer.root, "qa-sheet-pending-notice").length, "unknown 待确认横幅在抽屉内").toBeGreaterThan(0);
+  const before = hostNode(renderer, "qa-followup-sheet-input");
+  expect(before.props.defaultValue).toBe("原始草稿");
+  // 待确认期间用户追加正文（只更新 ref，父 state 停在发送时旧稿）。
+  await act(async () => { before.props.onChangeText("原始草稿+追加"); await flush(); });
+  // 迟到 sent（reconcile check）→ 清理只清原图/原发送稿，保留追加稿、不重挂。
+  await act(async () => { await hostNode(renderer, "qa-pending-check").props.onPress(); await flush(32); });
+  const after = hostNode(renderer, "qa-followup-sheet-input");
+  expect(after.props.defaultValue, "迟到 sent 不得重挂清空非受控输入（defaultValue 保持打开初值）").toBe("原始草稿");
+  expect(after.props.value).toBeUndefined();
+  modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  const preview = hostNode(renderer, "qa-followup-input").props.children?.props?.children;
+  expect(String(preview), "关闭后预览=保留的追加稿").toContain("原始草稿+追加");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角发送直发不弹抽屉（v0.8.15 返工#1 S-01）", async () => {
+  const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
+  setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
+  setupRpc([], [], []);
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(QaFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any), { createNodeMock: (el: any) => (el?.props?.testID === "qa-focus-scroll" ? { scrollTo: () => {}, scrollToEnd: () => {} } : {}) });
+  });
+  await act(async () => { await flush(); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "legacy 右下角发送绝不弹抽屉").toHaveLength(0);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-NOTE-CARRY-CARD 备注经完成关闭后完整带入卡片动作提交（v0.8.15 返工#1 S-01）", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const choiceCalls: any[] = [];
+  harness.rpcImpls[CHOICES_RPC_NAME] = async (input: any) => { choiceCalls.push(input); return { ok: true }; };
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  const { ChoiceCardSurface } = await import("../../client/choices/choice-card");
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(ChoiceCardSurface, {
+      agentId: "a1", hostId: "host-r193", view: { ...deriveViewFor(c1), state: "awaiting" }, interactive: true, testID: "carry-card", theme, layout: { compact: true },
+    } as any));
+  });
+  await act(async () => { await flush(); });
+  const entry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry.props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("完成备注"); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  const opt = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "选项 X" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { opt.props.onPress(); await flush(); });
+  const confirm = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "确认发送" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { await confirm.props.onPress(); await flush(32); });
+  expect(choiceCalls.some(c => c.action === "submit" && c.cardId === "c-1" && c.note === "完成备注"), `卡片提交带完成备注: ${JSON.stringify(choiceCalls)}`).toBe(true);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-NOTE-CARRY-BAR 备注经遮罩关闭后完整带入主底栏统一发送且不弹追问抽屉（v0.8.15 返工#1 S-01）", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entry = () => renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry().props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("遮罩备注"); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
+  const batch = submitCalls[submitCalls.length - 1];
+  expect(batch.cards?.[0]?.note, "主底栏统一发送带遮罩备注").toBe("遮罩备注");
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "主底栏发送不弹追问抽屉").toHaveLength(0);
+  await unmount(renderer);
+});
+
 test("R193-STRUCT-IME-1 抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value prop、defaultValue+稳定挂载，输入期间不重挂不回绑", async () => {
   const t = topic(1);
   setAgent({ "session-workbench-qa": qaDoc([t]) });

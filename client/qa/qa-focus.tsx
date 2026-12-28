@@ -343,6 +343,8 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
   }, [nextCursor, resolvedAgentId, currentTopicId]);
 
   const [followText, setFollowText] = useState("");
+  // v0.8.15 返工#1 MF-02：抽屉外部清空信号，仅发送成功清空时递增（用户删到空绝不递增）。
+  const [composerResetSeq, setComposerResetSeq] = useState(0);
   // R145-r3 D5 + R170：clientRequestId 绑定发送前正文与批注快照；相同载荷重试复用，正文/批注变化即换新 ID，成功/清空/切题重置。
   const followDraftRef = useRef<{ topicId: string; text: string; annotationSignature: string; id: string } | null>(null);
   const followInputRef = useRef<any>(null);
@@ -522,6 +524,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
     cancelPendingInputScroll();
     followDraftRef.current = null;
     setFollowText("");
+    setComposerResetSeq(n => n + 1);
     setError(null);
     setPreview(null);
     setCardUi(INITIAL_CARD_UI);
@@ -679,8 +682,9 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       }
       // 推送先到并已顺切时，旧话题的迟到回执不得清掉新话题正在编辑的草稿。
       if (flowRef.current.currentId === actionTopicId) {
-        followDraftRef.current = null;
-        setFollowText("");
+    followDraftRef.current = null;
+    setFollowText("");
+    setComposerResetSeq(n => n + 1);
       }
       // 正常回执的 nextTopicId 不再指向当前（已清 awaiting/unread）→ 活跃条目离队顺切；若服务端确认当前仍活跃（极晚到达的幂等回放遇新回复）则停留；历史回看只正常返回。
       // r3 S-03: receipt topicRevision is authoritative for an immediate follow-up submit even if metadata lags.
@@ -1183,6 +1187,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
           theme={theme}
           compact={compact}
           text={followText}
+          resetSeq={composerResetSeq}
           onTextChange={(next: string) => {
             setFollowText(next);
             if (next.length === 0) { followDraftRef.current = null; return; }

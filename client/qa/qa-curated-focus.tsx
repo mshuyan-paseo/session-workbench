@@ -905,6 +905,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   /* ----------------------------- explicit bottom send / read ----------------------------- */
   const [followText, setFollowText] = useState("");
   const followTextRef = useRef("");
+  // v0.8.15 返工#1 MF-02/03：抽屉外部清空信号，仅 CAS 真正清空原文时递增（用户删到空绝不递增）。
+  const [composerResetSeq, setComposerResetSeq] = useState(0);
   // v0.8.15：ref 为正文唯一实时权威（底栏/抽屉 onChangeText 直写）；state 仅用于预览/sendDisabled，
   // 抽屉输入期间按空/非空切换节流刷新（非受控 TextInput 不回绑 value），关闭抽屉时同步预览。
   // 绝不在渲染期把 state 回写 ref（否则节流后的旧 state 会覆盖正在输入的草稿）。
@@ -1336,6 +1338,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           followTextRef,
           followText,
           setFollowText,
+          onFollowTextCleared: () => setComposerResetSeq(n => n + 1),
           pendingNow,
           cardDrafts,
           buildCardPayload,
@@ -1501,6 +1504,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             followTextRef,
             followText,
             setFollowText,
+            onFollowTextCleared: () => setComposerResetSeq(n => n + 1),
             pendingNow,
             cardDrafts,
             buildCardPayload,
@@ -1675,6 +1679,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         followTextRef,
         followText: ctx.followText,
         setFollowText,
+        onFollowTextCleared: () => setComposerResetSeq(n => n + 1),
         pendingNow,
         cardDrafts: ctx.cardDrafts,
         buildCardPayload,
@@ -2307,6 +2312,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           theme={theme}
           compact={compact}
           text={followText}
+          resetSeq={composerResetSeq}
           onTextChange={(next: string) => {
             // v0.8.15 真机中文 IME：实时写 ref；仅空/非空切换（影响 sendDisabled）才刷新父渲染，
             // 拼音组合态期间绝不把受控 value 推回原生 TextInput（抽屉 TextInput 为非受控 defaultValue+稳定 key）。

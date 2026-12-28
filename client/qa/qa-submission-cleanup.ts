@@ -57,6 +57,8 @@ export interface ConfirmedSubmissionCleanupParams {
   followTextRef: { current: string };
   followText: string;
   setFollowText: (value: string | ((prev: string) => string)) => void;
+  /** v0.8.15 返工#1 MF-03：仅当 CAS 真正清空原文时回调（父级递增抽屉 resetSeq 重挂清空）；保留追加稿时绝不回调。 */
+  onFollowTextCleared?: () => void;
   pendingNow: readonly StoredChoiceCard[];
   cardDrafts: Readonly<Record<string, QaFocusCardDraftState | undefined>>;
   buildCardPayload: (card: StoredChoiceCard, draft: QaFocusCardDraftState) => { cardId: string; actionId: string; selectedIds: string[]; note?: string } | null;
@@ -70,7 +72,7 @@ export interface ConfirmedSubmissionCleanupParams {
 export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissionCleanupParams): Promise<void> {
   const {
     frozen, resolvedSupersedeCardIds, choicesBaselineUpdatedAt, hostId, agentId, qaImages, annotationSession, annotationScope,
-    followTextRef, followText, setFollowText, pendingNow, cardDrafts, buildCardPayload,
+    followTextRef, setFollowText, onFollowTextCleared, pendingNow, cardDrafts, buildCardPayload,
     visibleEntries, pendingCardsFor, setOptimisticCards, setOptimisticRead, onCleanupSkips,
   } = params;
 
@@ -85,12 +87,15 @@ export async function applyConfirmedSubmissionCleanup(params: ConfirmedSubmissio
     onCleanupSkips?.(cleanup.skipped);
   }
 
-  // 3) 底栏正文：仅当当前正文仍等于冻结原文才清空，不抹掉用户后编辑的新内容
+  // 3) 底栏正文（返工#1 MF-03）：CAS 一律以唯一实时权威 followTextRef 判定，绝不用可能滞后的 followText state。
+  //    仅当 ref 仍等于冻结原文才清空 ref+state 并通知父级递增 resetSeq；否则保留 ref（用户追加/编辑稿），
+  //    把预览 state 同步为 ref，绝不重挂清空非受控输入。
   if (followTextRef.current === frozen.rawText) {
     followTextRef.current = "";
     setFollowText("");
-  } else if (followText === frozen.rawText) {
-    setFollowText(prev => (prev === frozen.rawText ? "" : prev));
+    onFollowTextCleared?.();
+  } else {
+    setFollowText(followTextRef.current);
   }
 
   // 4) 卡片草稿：仅当当前草稿载荷仍等于冻结载荷才清理

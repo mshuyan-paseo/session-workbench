@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -35,6 +35,8 @@ export interface QaComposerSheetProps {
   annotationError?: string;
   error?: string | null;
   pendingNotice?: string | null;
+  /** v0.8.15 返工#1 MF-02：父级显式单调递增的外部清空信号（仅发送成功/迟到 sent CAS 真正清空时递增）；用户删到空绝不递增。 */
+  resetSeq?: number;
 }
 
 export function QaComposerSheet(props: QaComposerSheetProps) {
@@ -46,24 +48,24 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
   const smLineH = sm + 5;
   const drafts = props.annotationDrafts ?? [];
   // v0.8.15 真机中文 IME 根治（同 editor-modal.tsx:92 先例）：TextInput 非受控 defaultValue + 稳定 key。
-  // sessionKey 仅在「关闭→打开」或「发送成功清空正文」时递增重挂；输入期间保持稳定，绝不重挂、绝不回绑 value。
-  const [sessionKey, setSessionKey] = useState(0);
-  const [initialText, setInitialText] = useState(text);
+  // 返工#1 MF-01：渲染期同步派生挂载 key/初值（open 关闭→打开 或 父级 resetSeq 递增 的当帧即重挂取最新草稿），
+  // 彻底取消 useEffect 延迟派生，消除重开首帧旧值/空帧竞态。
+  // 返工#1 MF-02：删除「text 非空→空即重挂」启发式；重挂仅来自 open 转换或父级显式 resetSeq（外部 CAS 清空），
+  // 用户按键删到空绝不重挂、不失焦。输入期间挂载稳定、绝不回绑 value。
+  const resetSeq = props.resetSeq ?? 0;
+  const mountKeyRef = useRef(0);
+  const initialTextRef = useRef(text);
   const prevOpenRef = useRef(open);
-  const prevTextRef = useRef(text);
-  useEffect(() => {
-    const wasOpen = prevOpenRef.current;
-    const prevText = prevTextRef.current;
-    prevOpenRef.current = open;
-    prevTextRef.current = text;
-    if (open && !wasOpen) {
-      setInitialText(text);
-      setSessionKey(k => k + 1);
-    } else if (open && wasOpen && text === "" && prevText !== "") {
-      setInitialText("");
-      setSessionKey(k => k + 1);
-    }
-  }, [open, text]);
+  const prevResetSeqRef = useRef(resetSeq);
+  if (open && !prevOpenRef.current) {
+    mountKeyRef.current += 1;
+    initialTextRef.current = text;
+  } else if (resetSeq !== prevResetSeqRef.current) {
+    mountKeyRef.current += 1;
+    initialTextRef.current = text;
+  }
+  prevOpenRef.current = open;
+  prevResetSeqRef.current = resetSeq;
   return (
     <Modal title={props.title ?? "继续追问"} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
@@ -91,18 +93,19 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
         {props.images ? <QaImageBar images={props.images} theme={theme} compact={compact} showPicker={false} /> : null}
         <View
           style={{
-            flexDirection: "row", alignItems: "flex-end", gap: 8,
+            flexDirection: "row", alignItems: "flex-start", gap: 8,
             borderWidth: 1, borderColor: c.border, borderRadius: 10,
             backgroundColor: c.surface0, paddingHorizontal: 8, paddingVertical: 8,
           }}
         >
-          {props.images ? <QaImagePickerButton images={props.images} theme={theme} compact={compact} /> : null}
+          {/* S-02：顶部对齐 + 图标 marginTop 4 与首行文字基线齐平。 */}
+          {props.images ? <View style={{ marginTop: 4, flexShrink: 0 }}><QaImagePickerButton images={props.images} theme={theme} compact={compact} /></View> : null}
           <TextInput
-            key={sessionKey}
+            key={mountKeyRef.current}
             testID="qa-followup-sheet-input"
             accessibilityLabel="继续追问"
             multiline
-            defaultValue={initialText}
+            defaultValue={initialTextRef.current}
             onChangeText={(value: string) => onTextChange(String(value ?? ""))}
             editable={editable}
             placeholder="继续追问…"

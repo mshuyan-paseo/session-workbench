@@ -484,6 +484,38 @@ await check("R193-EDGE-DRAFT-PERSIST 原生抽屉关闭再打开草稿不丢（�
   );
 });
 
+await check("R193-EDGE-IME-BACKSPACE 逐键输入后逐字退格删到空：DOM 节点不变、保持聚焦、无 blur（curated+legacy，MF-02）", async () => {
+  for (const legacy of [false, true]) {
+    await withScenario(
+      h => (legacy ? seedLegacyOnly(h) : seed(h, [topic(1, { unreadAssistant: true, title: "退格聚焦" })], [])),
+      async (page) => {
+        await page.locator('[data-testid="qa-followup-input"]').click();
+        await page.waitForSelector('[data-testid="qa-followup-sheet-input"]');
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="qa-followup-sheet-input"]');
+          window.__probeEl = el; window.__blurs = 0;
+          el.addEventListener("blur", () => { window.__blurs += 1; });
+          el.focus();
+        });
+        await page.keyboard.type("zhong", { delay: 20 });
+        for (let i = 0; i < 5; i += 1) {
+          await page.keyboard.press("Backspace");
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        const probe = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="qa-followup-sheet-input"]');
+          return { sameNode: el === window.__probeEl, focused: document.activeElement === window.__probeEl, blurs: window.__blurs, value: el?.value };
+        });
+        assert.equal(probe.sameNode, true, `${legacy ? "legacy" : "curated"} 删到空 DOM 节点不变: ${JSON.stringify(probe)}`);
+        assert.equal(probe.focused, true, `${legacy ? "legacy" : "curated"} 删到空保持聚焦: ${JSON.stringify(probe)}`);
+        assert.equal(probe.blurs, 0, `${legacy ? "legacy" : "curated"} 删到空无 blur: ${JSON.stringify(probe)}`);
+        assert.equal(probe.value, "", "删到空值为空");
+      },
+      { viewport: MOBILE_VIEW, context: MOBILE_CONTEXT, query: `?mode=light&compact=1&platform=ios&nativeKeyboard=1${legacy ? "&screen=legacy" : ""}`, expectNoPageErrors: false },
+    );
+  }
+});
+
 await check("R193-EDGE-SHEET-IMAGE 原生抽屉选图→缩略图→×移除→再选→带图提交 submit_batch.images（S-03）", async () => {
   await withScenario(
     h => seed(h, [topic(1, { unreadAssistant: true, title: "抽屉带图提交" })], []),

@@ -8,6 +8,7 @@
 - **右下角发送直发（REQ-97②）**：qa-curated-focus/qa-focus 右下角 qa-followup-send 直接 sendBatch/followUp，不再弹输入抽屉；仅底栏输入区/加图入口开抽屉；sendDisabled 语义保持。
 - **抽屉选图同行居左（REQ-97③）**：QaComposerSheet 上方仅缩略图条（showPicker=false，0 图不占行），下方统一圆角 row 容器左 QaImagePickerButton（≥40×40）右非受控 TextInput；真实 Edge 断言同行居左+0 图无占位。
 - 测试：结构新增 IME-1/IME-2/SEND-2 + 既有草稿断言迁移 defaultValue；Edge SHEET-LIGHT 增布局断言；先红（结构 6 fail/Edge LIGHT fail）后绿（结构 14/14、Edge 10/10、全套门禁绿）；重截浅/深四图至仓外 screenshots-r191-v0815。
+- **返工#1（跨机审查 bb50772e 一轮清零 MF-01/02/03 + S-01/02）**：MF-01 两处抽屉挂载 key/初值改渲染期同步派生（取消 useEffect 延迟），重开首帧 0ms 即最新草稿，官方 DRAFT-PERSIST 连续 5 遍 5/5；MF-02 删除「text 非空→空即重挂」启发式，改父级显式单调 resetSeq（仅发送成功/迟到 sent CAS 真正清空递增），退格删到空不重挂不失焦（Edge IME-BACKSPACE curated+legacy）；MF-03 清理器正文 CAS 一律读实时 followTextRef（弃滞后 state 回退），保留待确认期间追加稿、仅真正清空才递增 resetSeq；S-01 固化 IME-3/IME-4/MF03-LATE/SEND-LEGACY/NOTE-CARRY-CARD/BAR/Edge IME-BACKSPACE；S-02 输入行 flex-start+图标 marginTop 4 与首行齐平并重截浅/深 after。
 
 ## v0.8.14（2026-12-28）
 

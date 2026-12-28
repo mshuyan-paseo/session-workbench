@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -19,34 +19,39 @@ export function ChoiceNoteSheet(props: {
   editable: boolean;
   placeholder?: string;
   testID: string;
+  /** v0.8.15 返工#1 MF-02：父级显式外部清空信号（提交成功清草稿时递增）；用户删到空绝不递增。 */
+  resetSeq?: number;
 }) {
   const { open, onOpenChange, theme, label, value, onChange, editable, testID } = props;
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const lineH = base + 7;
-  // v0.8.15 真机中文 IME 根治（同 editor-modal.tsx:92 先例）：非受控 defaultValue + 稳定 key；
-  // 仅关闭→打开时以最新草稿重挂；输入期间不重挂、不回绑 value。onChangeText 实时写 draft-store，
-  // 故关闭/外部提交都能带上刚输入的备注，关闭再开不丢。
-  const [sessionKey, setSessionKey] = useState(0);
-  const [initialValue, setInitialValue] = useState(value);
+  // v0.8.15 真机中文 IME 根治（同 editor-modal.tsx:92 先例）：非受控 defaultValue + 稳定 key。
+  // 返工#1 MF-01：渲染期同步派生（open 关闭→打开 或 resetSeq 递增 当帧重挂取最新草稿），取消 useEffect 延迟。
+  // 返工#1 MF-02：重挂仅来自 open 转换或父级显式 resetSeq；用户删到空不重挂不失焦。onChangeText 实时写 draft-store。
+  const resetSeq = props.resetSeq ?? 0;
+  const mountKeyRef = useRef(0);
+  const initialValueRef = useRef(value);
   const prevOpenRef = useRef(open);
-  useEffect(() => {
-    const wasOpen = prevOpenRef.current;
-    prevOpenRef.current = open;
-    if (open && !wasOpen) {
-      setInitialValue(value);
-      setSessionKey(k => k + 1);
-    }
-  }, [open, value]);
+  const prevResetSeqRef = useRef(resetSeq);
+  if (open && !prevOpenRef.current) {
+    mountKeyRef.current += 1;
+    initialValueRef.current = value;
+  } else if (resetSeq !== prevResetSeqRef.current) {
+    mountKeyRef.current += 1;
+    initialValueRef.current = value;
+  }
+  prevOpenRef.current = open;
+  prevResetSeqRef.current = resetSeq;
   return (
     <Modal title={label} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
         <TextInput
-          key={sessionKey}
+          key={mountKeyRef.current}
           testID={testID}
           accessibilityLabel={label}
           multiline
-          defaultValue={initialValue}
+          defaultValue={initialValueRef.current}
           onChangeText={(next: string) => onChange(String(next ?? ""))}
           editable={editable}
           placeholder={props.placeholder ?? label}
