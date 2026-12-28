@@ -186,6 +186,8 @@ export default function contribute(server: PluginServerContext, options: Session
     bound = true;
     currentPaseo = paseo;
     tx.bind(paseo.agents);
+    // 返工 #1 M2：宿主上下文已受信任绑定，立即预热需求运行时并主动异步恢复租约，不等待工具调用。
+    requirements.warm(paseo);
     goal.bind(paseo);
     // 派单147-S B-1：非自举路径先取消回连；自举 RPC 返回后再由官方 client 自己断开。
     if (!fromWake) cancelWakeAttempt();

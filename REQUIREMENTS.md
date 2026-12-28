@@ -3541,6 +3541,7 @@
   - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-1 重启后绑定即主动恢复，空闲多个周期仍由续租定时器推进 RENEWED`
   - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-2 首次恢复瞬时失败不缓存为已就绪：失败期间写被拒且自锁不误报；权威恢复后自动收敛并正常写`
   - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-3 恢复失败期间归档：本地归档成功，墓碑进 pending；恢复后补发 SESSION_ARCHIVED 墓碑`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-4 正式入口上下文绑定即 warm：不调用任何工具/租约计划，空闲续租自动推进 RENEWED`
   - `tests/requirements/p1-09-rework-integration.test.ts` :: `M7-1 健康时 protected；权威断开后续租失败降级为 DEGRADED（脱敏码+计数）；恢复后回到 protected`
   - `tests/requirements/p1-09-rework-integration.test.ts` :: `M6-1 宿主 owner 解析失败：工具返回 LEASE_OWNER_UNRESOLVED + reason 枚举 + retryable:false，零写零租约`
   - `tests/requirements/p1-09-rework-integration.test.ts` :: `M8-1 墓碑原因按 done/cancelled 与 upsert/控制 RPC 入口细分`

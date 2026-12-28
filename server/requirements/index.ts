@@ -169,6 +169,14 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     /** R134 SW-H1：合并读取 open/all 需求与 metadata 快照（GoalEngine 已取得 metadata 时纯解析零 RPC）。 */
     itemsSnapshot: async (agentId: string, paseo: PaseoApi, metadata?: Readonly<Record<string, unknown>> | null) =>
       (await ensure(paseo)).itemsSnapshot(agentId, metadata),
+    /**
+     * 返工 #1 M2：正式入口在首次完成宿主上下文绑定（含启动自举 goal.wake）时主动预热运行时；
+     * ensure 同步构造租约运行时并立即异步启动恢复，不等待任何工具调用或租约计划。
+     */
+    warm: (paseo: PaseoApi): void => {
+      if (disposed) return;
+      void ensure(paseo).catch(error => console.warn(`[session-workbench] 需求运行时预热失败（非致命，下一次访问会重试）：${sanitizeText(error)}`));
+    },
     dispose: async () => {
       disposed = true;
       await starting?.catch(() => {});

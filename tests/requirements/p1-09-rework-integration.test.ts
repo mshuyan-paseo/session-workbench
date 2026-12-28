@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, renameSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRequirementChecklistServer } from "../../server/requirements/index";
+import { createRequirementChecklistServer, createRequirementHandlers } from "../../server/requirements/index";
 import { REQUIREMENT_UPSERT_TOOL, REQUIREMENT_LIST_TOOL } from "../../server/requirements/agent-tools";
 import { createFakePaseo, createHarness, CONTROL } from "./helpers";
 
@@ -314,6 +314,38 @@ describe("P1-09 返工#1 M2：主动恢复、失败退避重试、失败期归�
       expect(released.releaseReason).toContain("SESSION_ARCHIVED");
       expect(released.owner.sessionId).toBe("agent-a");
     } finally { await f.dispose(); }
+  }, 90000);
+
+  it("M2-4 正式入口上下文绑定即 warm：不调用任何工具/租约计划，空闲续租自动推进 RENEWED", async () => {
+    const f = await setup({ autoStart: true, renewIntervalMs: 220 });
+    let warmed: ReturnType<typeof createRequirementHandlers> | undefined;
+    try {
+      const first = await f.current.callUpsert("agent-a", [{ title: "绑定即恢复", area: "session-workbench", domain: "qa-panel" }]);
+      expect(first.isError).toBeUndefined();
+      const baseline = showLease(f.bare)!;
+      f.alive.add("agent-a");
+      await f.dispose(); // 停掉旧进程运行时，模拟 daemon worker 重启后的新进程
+      warmed = createRequirementHandlers({
+        lease: {
+          configRaw: { schema: "v14.lease-host/1", repo: "session-workbench", remoteUrl: f.bare, hostId: "host-test", enrollment: { "qa-panel": true } },
+          autoStart: true,
+          renewIntervalMs: 220,
+          host: {
+            resolveOwner: async (agentId: string) => ({ hostId: "host-test", serverId: "srv-test", sessionId: agentId, branch: agentId === "agent-a" ? "feat/qa-panel" : "feat/other" }),
+            aliveAgentIds: async () => [...f.alive],
+          },
+        },
+      });
+      // 真实正式入口 index.server.ts 在 bind() 内调用该 warm；这里不再调用任何工具/列表/控制 RPC。
+      warmed.warm(f.paseo.api as any);
+      const renewed = await waitFor(() => showLease(f.bare), lease => Boolean(lease && lease.generation > baseline.generation && lease.state === "RENEWED" && lease.owner?.sessionId === "agent-a"));
+      expect(renewed.owner.sessionId).toBe("agent-a");
+      const formalEntry = readFileSync(new URL("../../index.server.ts", import.meta.url), "utf8");
+      expect(formalEntry).toContain("requirements.warm(paseo);");
+    } finally {
+      await warmed?.dispose();
+      await f.dispose();
+    }
   }, 90000);
 });
 
