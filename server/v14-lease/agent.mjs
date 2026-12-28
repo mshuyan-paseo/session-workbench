@@ -39,6 +39,9 @@ export class LeaseAgent {
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
     this.leases = new Map();
     this.pendingReleases = new Map();
+    // P1-09 rework M2: release intents accepted while authority recovery is unavailable and no
+    // capability/token is known yet. They are fulfilled by the next successful recovery.
+    this.deferredReleases = new Map();
     this.gates = new Map();
     this._inflight = new Set();
     this._tickPromise = null;
@@ -334,6 +337,9 @@ export class LeaseAgent {
       if (this.pendingReleases.has(domainId)) {
         return { domainId, status: 'PENDING', code: this.pendingReleases.get(domainId).lastErrorCode };
       }
+      if (this.deferredReleases.has(domainId)) {
+        return { domainId, status: 'PENDING', code: 'RECOVERY_UNAVAILABLE' };
+      }
       return { domainId, status: 'ALREADY_LOST', code: 'NOT_TRACKED' };
     }
     // Stop renewals before any await so a concurrent tick cannot extend an abandoned lease.
@@ -347,6 +353,62 @@ export class LeaseAgent {
       return { domainId, status: 'RELEASED', alreadyReleased: Boolean(outcome.alreadyReleased) };
     }
     return { domainId, status: 'ALREADY_LOST', code: outcome.code ?? 'UNKNOWN' };
+  }
+
+  /**
+   * M2: remember a tombstone duty for one session/domain while the authority (and therefore the
+   * capability restore) is unavailable. No token is invented; the next successful recovery
+   * either releases the restored lease with this reason or records that it was already zombie-released.
+   */
+  deferRelease(domainId, sessionId, reason = 'SESSION_ARCHIVED') {
+    if (typeof domainId !== 'string' || !domainId) throw new LeaseError('INVALID_ARGUMENT', 'deferRelease 需要非空 domainId');
+    if (typeof sessionId !== 'string' || !sessionId) throw new LeaseError('INVALID_ARGUMENT', 'deferRelease 需要非空 sessionId');
+    const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : 'SESSION_ARCHIVED';
+    if (this.pendingReleases.has(domainId)) {
+      return { domainId, status: 'PENDING', code: this.pendingReleases.get(domainId).lastErrorCode };
+    }
+    const existing = this.deferredReleases.get(domainId);
+    if (existing && existing.sessionId === sessionId) {
+      existing.reason = cleanReason;
+      existing.updatedAtMs = this._now();
+      return { domainId, status: 'PENDING', code: 'RECOVERY_UNAVAILABLE' };
+    }
+    this.deferredReleases.set(domainId, {
+      domainId, sessionId, reason: cleanReason, queuedAtMs: this._now(), updatedAtMs: this._now(),
+    });
+    this._emit('release_deferred', { domainId, reason: cleanReason });
+    return { domainId, status: 'PENDING', code: 'RECOVERY_UNAVAILABLE' };
+  }
+
+  /** M2: after a successful capability restore, flush deferred tombstone intents (tracked or zombie). */
+  getDeferredReleaseReason(domainId, sessionId) {
+    const intent = this.deferredReleases.get(domainId);
+    return intent && intent.sessionId === sessionId ? intent.reason : null;
+  }
+
+  async applyDeferredReleases(nowMs = this._now()) {
+    const outcomes = [];
+    for (const [domainId, intent] of [...this.deferredReleases.entries()]) {
+      const entry = this.leases.get(domainId);
+      if (!entry || entry.inactive || entry.lost) {
+        this.deferredReleases.delete(domainId);
+        outcomes.push({ domainId, status: 'ALREADY_LOST', reason: intent.reason });
+        continue;
+      }
+      if (entry.record.owner.hostId !== this.hostId || entry.record.owner.sessionId !== intent.sessionId) {
+        this.deferredReleases.delete(domainId);
+        outcomes.push({ domainId, status: 'ALREADY_LOST', reason: intent.reason, code: 'OWNER_MISMATCH' });
+        continue;
+      }
+      this.deferredReleases.delete(domainId);
+      entry.inactive = true;
+      this._closeGate(domainId, 'LOCAL_SESSION_ENDED', { nowMs, sessionId: intent.sessionId, releaseReason: intent.reason });
+      const out = await this._releaseEntry(entry, intent.reason);
+      if (out.status === 'RELEASED') outcomes.push({ domainId, status: 'RELEASED', reason: intent.reason, alreadyReleased: Boolean(out.alreadyReleased) });
+      else if (out.status === 'QUEUED') outcomes.push({ domainId, status: 'PENDING', reason: intent.reason, code: out.code });
+      else outcomes.push({ domainId, status: 'ALREADY_LOST', reason: intent.reason, code: out.code ?? 'UNKNOWN' });
+    }
+    return outcomes;
   }
 
   async _endSession(sessionId, reason) {
@@ -419,7 +481,7 @@ export class LeaseAgent {
   }
 
   getPendingReleases() {
-    return [...this.pendingReleases.values()].map((item) => ({
+    const queued = [...this.pendingReleases.values()].map((item) => ({
       domainId: item.domainId,
       sessionId: item.record.owner.sessionId,
       reason: item.reason,
@@ -427,6 +489,16 @@ export class LeaseAgent {
       attempts: item.attempts,
       lastErrorCode: item.lastErrorCode,
     }));
+    const deferred = [...this.deferredReleases.values()].map((item) => ({
+      domainId: item.domainId,
+      sessionId: item.sessionId,
+      reason: item.reason,
+      queuedAtMs: item.queuedAtMs,
+      attempts: 0,
+      lastErrorCode: 'RECOVERY_UNAVAILABLE',
+      deferred: true,
+    }));
+    return [...queued, ...deferred];
   }
 
   async retryPendingReleases(nowMs = this._now()) {
@@ -524,6 +596,8 @@ export class LeaseAgent {
     const skipped = [];
     for (const status of statuses) {
       const record = status.record;
+      const deferredIntent = this.deferredReleases.get(record.domainId);
+      const matchingDeferred = deferredIntent && deferredIntent.sessionId === record.owner.sessionId ? deferredIntent : null;
       if (!ACTIVE_NORMAL_STATES.includes(record.state) || record.purpose !== 'NORMAL') {
         if (record.pausedOwner && record.pausedOwner.hostId === this.hostId) {
           skipped.push({ domainId: record.domainId, reason: 'PAUSED_RESERVATION_NOT_MANAGED_BY_RECOVERY' });
@@ -550,14 +624,16 @@ export class LeaseAgent {
         continue;
       }
       // Local holder is no longer in the alive-session set: release the zombie immediately.
+      const zombieReason = matchingDeferred ? matchingDeferred.reason : 'RECOVERY_ZOMBIE_RELEASE';
       try {
         const result = await this.authority.release({
           domainId: record.domainId,
           owner: record.owner,
           fencingToken: record.fencingToken,
-          reason: 'RECOVERY_ZOMBIE_RELEASE',
+          reason: zombieReason,
           nowMs,
         });
+        if (matchingDeferred) this.deferredReleases.delete(record.domainId);
         releasedZombies.push(result.record);
         this._emit('zombie_released', {
           domainId: record.domainId,
@@ -572,12 +648,13 @@ export class LeaseAgent {
           this.pendingReleases.set(record.domainId, {
             domainId: record.domainId,
             record,
-            reason: 'RECOVERY_ZOMBIE_RELEASE',
+            reason: zombieReason,
             queuedAtMs: this._now(),
             attempts: 1,
             lastErrorCode: code,
             lastAttemptAtMs: nowMs,
           });
+          if (matchingDeferred) this.deferredReleases.delete(record.domainId);
           skipped.push({ domainId: record.domainId, reason: 'ZOMBIE_RELEASE_QUEUED', code });
           this._emit('zombie_release_queued', { domainId: record.domainId, code });
         }

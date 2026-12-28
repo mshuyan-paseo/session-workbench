@@ -1,0 +1,4 @@
+# V14 P1-09 shared lease runtime: checkout must stay LF for every host.
+server/v14-lease/** text eol=lf
+protected/*.json text eol=lf
+server/v14-lease/protected/*.json text eol=lf

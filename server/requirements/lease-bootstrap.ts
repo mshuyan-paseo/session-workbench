@@ -16,7 +16,7 @@ import { loadLeaseHostConfig, parseLeaseHostConfig, type LeaseHostConfig } from 
 import type { HostOwner, HostOwnerResolver, RequirementLeaseCoordinatorPort } from "./lease-port.ts";
 import type { LeaseBindingPolicy, LeaseDomainOption } from "./lease-binding.ts";
 import { createRequirementLeasePort } from "./lease-port.ts";
-import { cleanLeaseText } from "./lease-errors.ts";
+import { cleanLeaseText, OwnerUnresolvedError } from "./lease-errors.ts";
 
 export interface LeaseHostAdapter {
   resolveOwner?: HostOwnerResolver;
@@ -54,9 +54,14 @@ async function git(args: string[], cwd?: string): Promise<string> {
 }
 
 async function defaultServerId(paseo: any): Promise<string> {
-  const directory = await paseo?.hosts?.list?.();
+  let directory: any;
+  try {
+    directory = await paseo?.hosts?.list?.();
+  } catch {
+    throw new OwnerUnresolvedError("HOST_IDENTITY_UNAVAILABLE");
+  }
   const serverId = directory?.self?.serverId;
-  if (typeof serverId !== "string" || !serverId.trim() || CONTROL_RE.test(serverId)) throw new Error("serverId unavailable");
+  if (typeof serverId !== "string" || !serverId.trim() || CONTROL_RE.test(serverId)) throw new OwnerUnresolvedError("HOST_IDENTITY_UNAVAILABLE");
   return serverId.trim();
 }
 
@@ -64,11 +69,16 @@ async function defaultOwnerResolver(paseo: any, hostId: string, agentId: string)
   const serverId = await defaultServerId(paseo);
   const refreshed = await paseo?.agents?.ref?.(agentId)?.refresh?.();
   const agent = refreshed?.agent;
-  if (!agent) throw new Error("session unknown");
+  if (!agent) throw new OwnerUnresolvedError("SESSION_UNKNOWN");
   const cwd = [agent.cwd, agent.workspace?.cwd, agent.config?.cwd].find((value: unknown): value is string => typeof value === "string" && value.trim().length > 0);
-  if (!cwd) throw new Error("cwd unavailable");
-  const branch = (await git(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
-  if (!branch || branch === "HEAD" || CONTROL_RE.test(branch) || branch.length > 200) throw new Error("branch unresolved");
+  if (!cwd) throw new OwnerUnresolvedError("BRANCH_UNRESOLVED");
+  let branch = "";
+  try {
+    branch = (await git(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
+  } catch {
+    throw new OwnerUnresolvedError("BRANCH_UNRESOLVED");
+  }
+  if (!branch || branch === "HEAD" || CONTROL_RE.test(branch) || branch.length > 200) throw new OwnerUnresolvedError("BRANCH_UNRESOLVED");
   return { hostId, serverId, sessionId: agentId, branch };
 }
 
@@ -103,11 +113,11 @@ export function createRequirementLeaseRuntime(paseo: any, options: RequirementLe
   const rawLoad = options.configRaw !== undefined
     ? parseLeaseHostConfig(options.configRaw, options.configPath ?? "<injected>")
     : loadLeaseHostConfig(options.configPath !== undefined ? { path: options.configPath } : {});
-  const unprotected = (reason: string, repo = "session-workbench"): RequirementLeaseBundle => {
+  const unprotected = (reason: string, repo = "session-workbench", enforcement: "UNENROLLED" | "HOST_POLICY_INVALID" = "UNENROLLED"): RequirementLeaseBundle => {
     const policy = emptyPolicy(repo);
     const clock = options.clock ?? (() => Date.now());
     const port = createRequirementLeasePort({
-      authority: null, agent: null, policy, enforcement: "UNENROLLED", reason, clock,
+      authority: null, agent: null, policy, enforcement, reason, clock,
       resolveOwner: async () => { throw new Error("unconfigured"); },
     });
     return { port, policy };
@@ -121,10 +131,11 @@ export function createRequirementLeaseRuntime(paseo: any, options: RequirementLe
       ...(Object.keys(config.repoBindings).length > 0 ? { repoBindings: config.repoBindings } : {}),
     });
   } catch {
-    return unprotected("HOST_POLICY_INVALID", config.repo);
+    // M4：与“未配置”明确区分；只读视图报 invalid / HOST_POLICY_INVALID。
+    return unprotected("HOST_POLICY_INVALID", config.repo, "HOST_POLICY_INVALID");
   }
   const registry = policy?.domainRegistry;
-  if (!registry || registry.repo !== config.repo) return unprotected("HOST_POLICY_REPO_MISMATCH", config.repo);
+  if (!registry || registry.repo !== config.repo) return unprotected("HOST_POLICY_INVALID", config.repo, "HOST_POLICY_INVALID");
   const domains = registry.domains as Record<string, { id: string; aliases?: string[]; title?: string; description?: string }>;
   const registeredDomains = new Set(Object.keys(domains));
   const enforcedDomains = new Set(Object.keys(domains).filter(id => config.enrollment[id] === true));
@@ -149,8 +160,30 @@ export function createRequirementLeaseRuntime(paseo: any, options: RequirementLe
   const bindingPolicy: LeaseBindingPolicy = { repo: config.repo, registeredDomains, enforcedDomains, enrolledAreaKeys, domainOptions };
 
   const clock = options.clock ?? (() => Date.now());
-  let stateReason = "OK";
+  let recovered = false;
   let recoveryError: string | null = null;
+  let authorityDegradedReason: string | null = null;
+  let failureCount = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryIndex = 0;
+  let attemptInFlight: Promise<boolean> | null = null;
+  let recoverySeq = 0;
+  let disposed = false;
+  const RECOVERY_BACKOFF_MS = [200, 400, 800, 1600, 3000, 5000] as const;
+  const safeCode = (error: unknown, fallback: string): string => {
+    const raw = (error as { code?: unknown } | null | undefined)?.code;
+    return typeof raw === "string" && /^[A-Z0-9_]{1,64}$/.test(raw) ? raw : fallback;
+  };
+  const markAuthorityError = (reason: string): void => {
+    authorityDegradedReason = /^[A-Z0-9_]{1,64}$/.test(reason) ? reason : "AUTHORITY_UNREACHABLE";
+    failureCount += 1;
+  };
+  const markAuthorityOk = (): void => {
+    authorityDegradedReason = null;
+  };
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
+  };
   let agent: any;
   try {
     const authority = new GitCasAuthority({
@@ -169,9 +202,11 @@ export function createRequirementLeaseRuntime(paseo: any, options: RequirementLe
       clock,
       autoStart: options.autoStart !== false,
       onEvent: (event: string, payload: any) => {
-        // 只保留枚举型事件/域/码；payload 永不整体序列化（防未来字段带入 capability）。
-        void payload;
-        void event;
+        // 只消费枚举型事件/码；payload 永不整体序列化（防未来字段带入 capability）。
+        if (event === "renewed") { markAuthorityOk(); return; }
+        if (event === "renew_failed" || event === "release_queued") { markAuthorityError("AUTHORITY_UNREACHABLE"); return; }
+        if (event === "lease_lost") { markAuthorityError(safeCode(payload, "LEASE_STALE")); return; }
+        if (event === "local_ttl_deadline") { markAuthorityError(safeCode(payload, "LOCAL_TTL_DEADLINE")); return; }
       },
     });
   } catch {
@@ -182,43 +217,95 @@ export function createRequirementLeaseRuntime(paseo: any, options: RequirementLe
     ?? ((agentId: string) => defaultOwnerResolver(paseo, config.hostId, agentId));
   const port = createRequirementLeasePort({
     authority: null, agent, policy: bindingPolicy, enforcement: "ENFORCED", clock,
-    reason: stateReason,
+    ready: () => attemptRecovery().then(() => undefined),
+    health: () => {
+      const reason = recoveryError ?? authorityDegradedReason;
+      return { degraded: Boolean(reason), reason, failureCount };
+    },
+    isRecovered: () => recovered,
+    onAuthorityError: markAuthorityError,
+    onAuthorityOk: markAuthorityOk,
     resolveOwner: async (agentId: string) => {
       const resolved = await resolveOwner(agentId);
-      if (!resolved || resolved.hostId !== config.hostId || !resolved.serverId || resolved.sessionId !== agentId) {
-        throw new Error("owner identity mismatch");
-      }
+      if (!resolved || resolved.hostId !== config.hostId || !resolved.serverId) throw new OwnerUnresolvedError("HOST_IDENTITY_UNAVAILABLE");
+      if (resolved.sessionId !== agentId) throw new OwnerUnresolvedError("SESSION_UNKNOWN");
+      if (typeof resolved.branch !== "string" || !resolved.branch.trim()) throw new OwnerUnresolvedError("BRANCH_UNRESOLVED");
       agent.serverId = resolved.serverId;
       return resolved;
     },
   });
-  const rawReady = async (): Promise<void> => {
-    try {
-      const alive = options.host?.aliveAgentIds ? await options.host.aliveAgentIds(paseo) : await defaultAliveAgentIds(paseo);
-      const result = await agent.recoverFromAuthority(alive, { nowMs: clock() });
-      // 孤儿对账：恢复出的本机活跃租约在对应会话账本中必须仍有一条该域开放绑定条目；否则释放。
-      for (const record of result.restored ?? []) {
-        const refreshed = await paseo?.agents?.ref?.(record.owner.sessionId)?.refresh?.();
-        const aliveAgent = refreshed?.agent;
-        if (!aliveAgent || !hasOpenBinding(aliveAgent, record.domainId)) {
-          await agent.relinquishDomain(record.domainId, { reason: "RECOVERY_ORPHAN_RELEASE", nowMs: clock() });
+
+  function scheduleRecoveryRetry(): void {
+    if (disposed) return;
+    clearRetryTimer();
+    const delay = RECOVERY_BACKOFF_MS[Math.min(retryIndex, RECOVERY_BACKOFF_MS.length - 1)]!;
+    retryIndex += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed) void attemptRecovery().catch(() => undefined);
+    }, delay);
+    if (retryTimer && typeof (retryTimer as { unref?: () => void }).unref === "function") (retryTimer as { unref: () => void }).unref();
+  }
+
+  /**
+   * M2：主动恢复 + 有界退避重试。成功前 recovered=false，动作端口会失败关闭而不是走无 token
+   * acquire 自锁；成功后才置 recovered 并由 LeaseAgent 续租定时器接管已恢复的 tracked 租约。
+   */
+  function attemptRecovery(): Promise<boolean> {
+    if (disposed) return Promise.resolve(false);
+    if (recovered) return Promise.resolve(true);
+    if (attemptInFlight) return attemptInFlight;
+    clearRetryTimer();
+    const seq = ++recoverySeq;
+    const run = (async (): Promise<boolean> => {
+      try {
+        const alive = options.host?.aliveAgentIds ? await options.host.aliveAgentIds(paseo) : await defaultAliveAgentIds(paseo);
+        const result = await agent.recoverFromAuthority(alive, { nowMs: clock() });
+        // 孤儿对账：恢复出的本机活跃租约在对应会话账本中必须仍有一条该域开放绑定条目；否则释放。
+        for (const record of result.restored ?? []) {
+          const refreshed = await paseo?.agents?.ref?.(record.owner.sessionId)?.refresh?.();
+          const aliveAgent = refreshed?.agent;
+          if (!aliveAgent || !hasOpenBinding(aliveAgent, record.domainId)) {
+            const deferredReason = typeof agent.getDeferredReleaseReason === "function"
+              ? agent.getDeferredReleaseReason(record.domainId, record.owner.sessionId)
+              : null;
+            await agent.relinquishDomain(record.domainId, { reason: deferredReason ?? "RECOVERY_ORPHAN_RELEASE", nowMs: clock() });
+          }
         }
+        // M2：恢复成功后可安全兑现失败期间记录的归档/关闭墓碑；zombie 路径已在 recover 内用原 intent reason 释放。
+        await agent.applyDeferredReleases(clock());
+        recovered = true;
+        recoveryError = null;
+        authorityDegradedReason = null;
+        retryIndex = 0;
+        clearRetryTimer();
+        return true;
+      } catch (error) {
+        recovered = false;
+        recoveryError = safeCode(error, "RECOVERY_FAILED");
+        failureCount += 1;
+        if (!disposed) scheduleRecoveryRetry();
+        return false;
+      } finally {
+        if (recoverySeq === seq) attemptInFlight = null;
       }
-    } catch (error) {
-      recoveryError = cleanLeaseText((error as { code?: string } | undefined)?.code ?? "RECOVERY_FAILED", 80);
-    }
-  };
-  let readyPromise: Promise<void> | null = null;
-  // Wrap frozen port: whenReady is supplied through closure deps below instead of mutation.
-  void readyPromise;
+    })();
+    attemptInFlight = run;
+    return run;
+  }
+
   const finalPort = Object.freeze({
     ...port,
-    whenReady: () => {
-      if (!readyPromise) readyPromise = rawReady();
-      return readyPromise;
+    whenReady: () => attemptRecovery().then(() => undefined),
+    diagnostics: (): Readonly<Record<string, unknown>> => ({ ...port.diagnostics(), recovered, recoveryError, failureCount }),
+    async dispose(): Promise<void> {
+      disposed = true;
+      clearRetryTimer();
+      try { await attemptInFlight?.catch(() => undefined); } catch { /* ignore */ }
+      try { await port.dispose(); } catch { /* non-fatal */ }
     },
-    diagnostics: (): Readonly<Record<string, unknown>> => ({ ...port.diagnostics(), recoveryError }),
   });
-  void stateReason;
+  // M2：运行时完成首次宿主上下文绑定即异步启动恢复，不依赖任何租约计划或工具动作。
+  void attemptRecovery().catch(() => undefined);
   return { port: finalPort, policy: bindingPolicy };
 }

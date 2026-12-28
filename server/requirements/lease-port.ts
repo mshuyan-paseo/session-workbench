@@ -7,7 +7,7 @@ import type { LeaseBindingPolicy } from "./lease-binding.ts";
 import { cleanLeaseText, mapLeaseError, RequirementLeaseToolError } from "./lease-errors.ts";
 
 export interface HostOwner { hostId: string; serverId: string; sessionId: string; branch: string; }
-export type LeaseEnforcementState = "ENFORCED" | "DISABLED_BY_POLICY" | "UNENROLLED";
+export type LeaseEnforcementState = "ENFORCED" | "DEGRADED" | "HOST_POLICY_INVALID" | "DISABLED_BY_POLICY" | "UNENROLLED";
 
 export interface LeaseView {
   domainId: string;
@@ -29,13 +29,15 @@ export interface LeaseRuntimeStatus {
   protectedDomains: readonly string[];
   enforcedDomains: readonly string[];
   reason?: string;
+  /** M7：降级期间仅暴露脱敏错误码与计数。 */
+  failureCount?: number;
 }
 
 export interface RequirementLeaseCoordinatorPort {
   status(): LeaseRuntimeStatus;
   ensureHeld(domainId: string, agentId: string): Promise<LeaseView>;
   relinquish(domainId: string, agentId: string, reason: string): Promise<LeaseReleaseOutcome>;
-  releaseAllForSession(agentId: string, reason: string): Promise<LeaseReleaseOutcome[]>;
+  releaseAllForSession(agentId: string, reason: string, knownDomains?: readonly string[]): Promise<LeaseReleaseOutcome[]>;
   diagnostics(): Readonly<Record<string, unknown>>;
   whenReady?(): Promise<void>;
   dispose(): Promise<void>;
@@ -52,6 +54,11 @@ export interface LeasePortDeps {
   resolveOwner: HostOwnerResolver;
   clock: () => number;
   ready?: () => Promise<void>;
+  /** M7：运行时健康（恢复失败/权威不可达/续租失效）→ DEGRADED。 */
+  health?: () => { degraded: boolean; reason: string | null; failureCount: number };
+  isRecovered?: () => boolean;
+  onAuthorityError?: (reason: string) => void;
+  onAuthorityOk?: () => void;
 }
 
 function requireAgent(agent: any): any {
@@ -84,19 +91,40 @@ function gateFailure(agent: any, domainId: string): RequirementLeaseToolError {
 export function createRequirementLeasePort(deps: LeasePortDeps): RequirementLeaseCoordinatorPort {
   const { agent, policy, enforcement, clock } = deps;
   const enforced = [...policy.enforcedDomains];
-  const status = (): LeaseRuntimeStatus => ({
-    enforcement,
-    protectedDomains: enforcement === "ENFORCED" ? Object.freeze([...policy.enforcedDomains]) : Object.freeze([]),
-    enforcedDomains: enforcement === "ENFORCED" ? Object.freeze([...policy.enforcedDomains]) : Object.freeze([]),
-    ...(deps.reason ? { reason: cleanLeaseText(deps.reason, 80) } : {}),
-  });
+  void enforced;
+  const status = (): LeaseRuntimeStatus => {
+    if (enforcement === "ENFORCED") {
+      const health = deps.health?.();
+      if (health?.degraded) {
+        return {
+          enforcement: "DEGRADED", protectedDomains: Object.freeze([]), enforcedDomains: Object.freeze([...policy.enforcedDomains]),
+          reason: health.reason && /^[A-Z0-9_]{1,64}$/.test(health.reason) ? health.reason : "DEGRADED",
+          failureCount: Number.isSafeInteger(health.failureCount) && health.failureCount >= 0 ? health.failureCount : 1,
+        };
+      }
+      return { enforcement: "ENFORCED", protectedDomains: Object.freeze([...policy.enforcedDomains]), enforcedDomains: Object.freeze([...policy.enforcedDomains]), failureCount: 0 };
+    }
+    return {
+      enforcement,
+      protectedDomains: Object.freeze([]), enforcedDomains: Object.freeze([]),
+      ...(deps.reason ? { reason: cleanLeaseText(deps.reason, 80) } : {}),
+    };
+  };
 
   async function ensureHeld(domainId: string, agentId: string): Promise<LeaseView> {
     if (enforcement !== "ENFORCED" || !policy.enforcedDomains.has(domainId)) {
       throw new RequirementLeaseToolError("LEASE_DOMAIN_INVALID", false, "LEASE_DOMAIN_INVALID：该域未在本机受信任配置中强制启用。", { domainId });
     }
     const runtime = requireAgent(agent);
-    const owner = await deps.resolveOwner(agentId);
+    let owner: HostOwner;
+    try {
+      owner = await deps.resolveOwner(agentId);
+    } catch (error) {
+      throw mapLeaseError(error, domainId);
+    }
+    if (deps.isRecovered && !deps.isRecovered()) {
+      throw new RequirementLeaseToolError("LEASE_AUTHORITY_UNAVAILABLE", true, "LEASE_AUTHORITY_UNAVAILABLE：租约权威恢复尚未成功，已失败关闭且整批未写入，可稍后重试。", { domainId, reason: "REMOTE_UNAVAILABLE", retryAfterMs: 2000 });
+    }
     const tracked = runtime.getTrackedLease(domainId);
     if (tracked && tracked.owner?.sessionId === agentId && tracked.owner?.hostId === owner.hostId && tracked.owner?.serverId === owner.serverId) {
       if (!runtime.isWriteOpen(domainId)) throw gateFailure(runtime, domainId);
@@ -106,44 +134,58 @@ export function createRequirementLeasePort(deps: LeasePortDeps): RequirementLeas
         // Branch drift is not silently adopted under an old owner record; require explicit re-acquire.
         throw new RequirementLeaseToolError("LEASE_STALE", false, "LEASE_STALE：当前分支与租约登记不一致，请重新确认负责关系。", { domainId, reason: "OWNER_MISMATCH" });
       }
+      deps.onAuthorityOk?.();
       return toView(tracked, true);
     }
     try {
       const result = await runtime.acquire({ domainId, sessionId: agentId, owner, nowMs: clock() });
+      deps.onAuthorityOk?.();
       return toView(result.record, Boolean(result.reused), result.expiresAt);
     } catch (error) {
-      throw mapLeaseError(error, domainId);
+      const mapped = mapLeaseError(error, domainId);
+      if (mapped.code === "LEASE_AUTHORITY_UNAVAILABLE") deps.onAuthorityError?.("AUTHORITY_UNREACHABLE");
+      throw mapped;
     }
   }
 
   async function relinquish(domainId: string, agentId: string, reason: string): Promise<LeaseReleaseOutcome> {
     const runtime = requireAgent(agent);
+    const cleanReason = cleanLeaseText(reason, 120) || "REQUIREMENT_CLOSED";
     const tracked = runtime.getTrackedLease(domainId);
     if (tracked && tracked.owner?.sessionId !== agentId) {
       return { status: "ALREADY_LOST", domainId, reason: "OWNER_MISMATCH" };
     }
+    if (!tracked && deps.isRecovered && !deps.isRecovered() && typeof runtime.deferRelease === "function") {
+      // M2：恢复失败期间没有可用的 capability，但归档/关闭的墓碑义务必须保留。
+      runtime.deferRelease(domainId, agentId, cleanReason);
+      return { status: "PENDING", domainId, code: "RECOVERY_UNAVAILABLE" };
+    }
     let raw: any;
     try {
-      raw = await runtime.relinquishDomain(domainId, { reason: cleanLeaseText(reason, 120) || "REQUIREMENT_CLOSED", nowMs: clock() });
+      raw = await runtime.relinquishDomain(domainId, { reason: cleanReason, nowMs: clock() });
     } catch (error) {
       const mapped = mapLeaseError(error, domainId);
-      if (mapped.code === "LEASE_AUTHORITY_UNAVAILABLE") return { status: "PENDING", domainId, code: mapped.code };
+      if (mapped.code === "LEASE_AUTHORITY_UNAVAILABLE") {
+        deps.onAuthorityError?.("AUTHORITY_UNREACHABLE");
+        return { status: "PENDING", domainId, code: mapped.code };
+      }
       throw mapped;
     }
-    if (raw.status === "RELEASED") return { status: "RELEASED", domainId, alreadyReleased: Boolean(raw.alreadyReleased) };
-    if (raw.status === "PENDING") return { status: "PENDING", domainId, code: String(raw.code ?? "UNKNOWN") };
+    if (raw.status === "RELEASED") { deps.onAuthorityOk?.(); return { status: "RELEASED", domainId, alreadyReleased: Boolean(raw.alreadyReleased) }; }
+    if (raw.status === "PENDING") { deps.onAuthorityError?.("AUTHORITY_UNREACHABLE"); return { status: "PENDING", domainId, code: String(raw.code ?? "UNKNOWN") }; }
     return { status: "ALREADY_LOST", domainId, reason: typeof raw.code === "string" ? raw.code : null };
   }
 
-  async function releaseAllForSession(agentId: string, reason: string): Promise<LeaseReleaseOutcome[]> {
+  async function releaseAllForSession(agentId: string, reason: string, knownDomains: readonly string[] = []): Promise<LeaseReleaseOutcome[]> {
     if (!agent) return [];
-    const domains: string[] = [];
+    const domains = new Set<string>();
     for (const [domainId, entry] of agent.leases as Map<string, any>) {
       if (!entry || entry.inactive || entry.lost) continue;
-      if (entry.record?.owner?.sessionId === agentId && entry.record?.purpose === "NORMAL") domains.push(domainId);
+      if (entry.record?.owner?.sessionId === agentId && entry.record?.purpose === "NORMAL") domains.add(domainId);
     }
+    if (deps.isRecovered && !deps.isRecovered()) for (const domainId of knownDomains) if (policy.enforcedDomains.has(domainId)) domains.add(domainId);
     const outcomes: LeaseReleaseOutcome[] = [];
-    for (const domainId of domains.sort()) outcomes.push(await relinquish(domainId, agentId, reason));
+    for (const domainId of [...domains].sort()) outcomes.push(await relinquish(domainId, agentId, reason));
     return outcomes;
   }
 

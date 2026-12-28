@@ -1,5 +1,5 @@
 /**
- * V14 P1-09 租约错误的唯一对外投影：白名单重建、固定模板、枚举/长度限制。
+ * V14 P1-09 租约错误的唯一对外投影：白名单重建、固定模板、枚举/长度限制（返工#1 M5/M6 强化）。
  * 绝不透传上游 details/record/stack/stderr；绝不含 fencingToken、远端 URL、路径或凭据。
  */
 import { sanitizeText } from "../../shared/sanitize.ts";
@@ -34,8 +34,18 @@ const OWNER_STATES = new Set(["ACQUIRED", "RENEWED", "EXPIRED_TAKEOVER", "PAUSED
 const PURPOSES = new Set(["NORMAL", "P0"]);
 const STALE_REASONS = new Set(["LEASE_EXPIRED", "TOKEN_MISMATCH", "STATE_INACTIVE", "OWNER_MISMATCH", "P0_TICKET_EXPIRED", "NOT_TRACKED", "NOT_VALID", "LOCAL_TTL_DEADLINE", "LEASE_PAUSED_FOR_P0"]);
 const UNAVAILABLE_STAGES = new Set(["REMOTE_UNAVAILABLE", "CAS_BUSY", "UNKNOWN"]);
+const OWNER_UNRESOLVED_REASONS = new Set(["HOST_IDENTITY_UNAVAILABLE", "SESSION_UNKNOWN", "BRANCH_UNRESOLVED"]);
+const COMPENSATIONS = new Set(["RELEASED", "PENDING", "NOT_NEEDED"]);
+const PUBLIC_CODES = new Set([
+  "DOMAIN_REQUIRED", "LEASE_HELD_BY_ACTIVE_WRITER", "LEASE_RESERVED_FOR_PAUSED", "LEASE_PAUSED_FOR_P0",
+  "RESUME_PROOF_REQUIRED", "LEASE_STALE", "LEASE_AUTHORITY_UNAVAILABLE", "LEASE_WRITE_FAILED",
+  "LEASE_RELEASE_PENDING", "LEASE_DOMAIN_INVALID", "LEASE_BINDING_IMMUTABLE", "LEASE_MERGE_DOMAIN_CONFLICT",
+  "LEASE_DOMAIN_SWITCH_REQUIRES_RELEASE_FIRST", "LEASE_OWNER_UNRESOLVED", "LEASE_CONFIG_INVALID",
+  "WRITE_PATH_OVERLAP", "LEASE_INTERNAL_ERROR",
+]);
 const ID_MAX = 128;
 const BRANCH_MAX = 200;
+const CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /** 清洗任意字符串为单行限长纯文本；最终再交现有唯一脱敏漏斗 sanitizeText。 */
 export function cleanLeaseText(value: unknown, max = MAX_TEXT): string {
@@ -85,28 +95,77 @@ function projectOwner(raw: unknown, domainId?: string): LeaseOwnerView | undefin
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** 逐字段重建：只允许 LeaseErrorPayload.leaseError 的公开键，未知/恶意键全部丢弃。 */
+function projectPublicFields(raw: unknown): Omit<LeaseErrorPayload["leaseError"], "code" | "retryable"> {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const out: Omit<LeaseErrorPayload["leaseError"], "code" | "retryable"> = {};
+  const domainId = cleanId(source.domainId, 64);
+  if (domainId !== undefined) out.domainId = domainId;
+  for (const key of ["holder", "pausedOwner", "currentOwner"] as const) {
+    const owner = projectOwner(source[key], domainId);
+    if (owner !== undefined) out[key] = owner;
+  }
+  if (typeof source.state === "string" && OWNER_STATES.has(source.state)) out.state = source.state;
+  if (typeof source.hotfixMainSha === "string" && /^[0-9a-f]{40}$/.test(source.hotfixMainSha)) out.hotfixMainSha = source.hotfixMainSha;
+  if (typeof source.reason === "string" && CODE_RE.test(source.reason)) out.reason = source.reason;
+  if (typeof source.guidance === "string") {
+    const guidance = cleanLeaseText(source.guidance, MAX_TEXT);
+    if (guidance) out.guidance = guidance;
+  }
+  for (const key of ["expiresAt", "retryAfterMs"] as const) {
+    const cleaned = cleanTime(source[key]);
+    if (cleaned !== undefined) out[key] = cleaned;
+  }
+  if (typeof source.compensation === "string" && COMPENSATIONS.has(source.compensation)) {
+    out.compensation = source.compensation as "RELEASED" | "PENDING" | "NOT_NEEDED";
+  }
+  if (Array.isArray(source.options)) {
+    const options = source.options.slice(0, 32).flatMap(entry => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+      const o = entry as Record<string, unknown>;
+      const domain = cleanId(o.domain, 64);
+      if (!domain) return [];
+      return [{ domain, description: cleanLeaseText(o.description, 80) }];
+    });
+    if (options.length > 0) out.options = options;
+  }
+  const conflictingDomainId = cleanId(source.conflictingDomainId, 64);
+  if (conflictingDomainId !== undefined) out.conflictingDomainId = conflictingDomainId;
+  if (typeof source.itemId === "string") {
+    const itemId = cleanLeaseText(source.itemId, 64);
+    if (itemId) out.itemId = itemId;
+  }
+  return out;
+}
+
 export class RequirementLeaseToolError extends Error {
-  readonly code: string;
-  readonly retryable: boolean;
-  readonly publicMessage: string;
-  readonly fields: Omit<LeaseErrorPayload["leaseError"], "code" | "retryable">;
+  #code: string;
+  #retryable: boolean;
+  #message: string;
+  #fields: unknown;
 
   constructor(code: string, retryable: boolean, publicMessage: string, fields: Omit<LeaseErrorPayload["leaseError"], "code" | "retryable"> = {}) {
-    super(publicMessage);
+    const canonicalCode = typeof code === "string" && PUBLIC_CODES.has(code) ? code : "LEASE_INTERNAL_ERROR";
+    const canonicalMessage = cleanLeaseText(publicMessage, MAX_TEXT) || "LEASE_INTERNAL_ERROR：租约操作未完成，本次未完成写入；请稍后重试。";
+    super(canonicalMessage);
     this.name = "RequirementLeaseToolError";
-    this.code = code;
-    this.retryable = retryable;
-    this.publicMessage = publicMessage;
-    this.fields = fields;
+    this.#code = canonicalCode;
+    this.#retryable = retryable === true;
+    this.#message = canonicalMessage;
+    this.#fields = fields;
   }
 
+  get code(): string { return this.#code; }
+  get retryable(): boolean { return this.#retryable; }
+  get publicMessage(): string { return this.#message; }
+  get fields(): Omit<LeaseErrorPayload["leaseError"], "code" | "retryable"> { return { ...projectPublicFields(this.#fields) }; }
+
   toPayload(): LeaseErrorPayload {
-    const payload: LeaseErrorPayload = {
+    return {
       ok: false,
-      error: sanitizeText(this.publicMessage),
-      leaseError: { code: this.code, retryable: this.retryable, ...this.fields },
+      error: sanitizeText(this.#message),
+      leaseError: { code: this.#code, retryable: this.#retryable, ...projectPublicFields(this.#fields) },
     };
-    return payload;
   }
 }
 
@@ -114,22 +173,59 @@ export function isRequirementLeaseToolError(value: unknown): value is Requiremen
   return value instanceof RequirementLeaseToolError;
 }
 
+export type OwnerUnresolvedReason = "HOST_IDENTITY_UNAVAILABLE" | "SESSION_UNKNOWN" | "BRANCH_UNRESOLVED";
+
+/** M6：宿主身份/会话/cwd/分支解析失败的显式类型；port/mapLeaseError 统一映射 LEASE_OWNER_UNRESOLVED。 */
+export class OwnerUnresolvedError extends Error {
+  readonly code = "LEASE_OWNER_UNRESOLVED";
+  readonly reason: OwnerUnresolvedReason;
+  constructor(reason: OwnerUnresolvedReason) {
+    super(`lease owner unresolved: ${reason}`);
+    this.name = "OwnerUnresolvedError";
+    this.reason = OWNER_UNRESOLVED_REASONS.has(reason) ? reason : "SESSION_UNKNOWN";
+  }
+}
+
+export function classifyOwnerFailure(error: unknown): OwnerUnresolvedReason {
+  if (error && typeof error === "object") {
+    const candidate = (error as { reason?: unknown }).reason;
+    if (typeof candidate === "string" && OWNER_UNRESOLVED_REASONS.has(candidate)) return candidate as OwnerUnresolvedReason;
+  }
+  const text = (error instanceof Error ? error.message : String((error as { message?: unknown } | null)?.message ?? "")).toLowerCase();
+  if (/serverid|hostidentity|host id|directory|hosts\.list/.test(text)) return "HOST_IDENTITY_UNAVAILABLE";
+  if (/cwd|branch|detached|rev-parse/.test(text)) return "BRANCH_UNRESOLVED";
+  return "SESSION_UNKNOWN";
+}
+
+function ownerUnresolvedError(reason: OwnerUnresolvedReason, domainId?: string): RequirementLeaseToolError {
+  const text = reason === "HOST_IDENTITY_UNAVAILABLE"
+    ? "宿主身份（serverId/hostId）不可用"
+    : reason === "BRANCH_UNRESOLVED" ? "会话工作目录或当前分支不可解析" : "会话身份不可确认";
+  return new RequirementLeaseToolError("LEASE_OWNER_UNRESOLVED", false, `LEASE_OWNER_UNRESOLVED：${text}，无法安全确定租约负责人，本次未写入；请修复宿主上下文后重试。`, { domainId, reason });
+}
+
 function guidanceForHolder(holder: LeaseOwnerView | undefined, domainId: string | undefined): string {
   const d = domainId ?? holder?.domainId ?? "该域";
   const who = holder?.sessionId ? `会话 ${holder.sessionId}` : "另一活跃会话";
   const host = holder?.hostId ? `（主机 ${holder.hostId}${holder.branch ? `，分支 ${holder.branch}` : ""}）` : "";
-  return `将新要求转交给负责${who}${host}，由它作为 ${d} 的唯一负责会话；不要另行登记同一功能或另开第二个开发会话。`;
+  return cleanLeaseText(`将新要求转交给负责${who}${host}，由它作为 ${d} 的唯一负责会话；不要另行登记同一功能或另开第二个开发会话。`, MAX_TEXT);
 }
 
 function holderSummaryError(code: string, domainId: string | undefined, holder: LeaseOwnerView | undefined, expiresAt: number | null | undefined): RequirementLeaseToolError {
   const when = typeof expiresAt === "number" ? `，租约有效至 ${new Date(expiresAt).toISOString()}` : "";
-  const msg = `${code}：域 ${domainId ?? holder?.domainId ?? "未知"} 正由负责会话 ${holder?.sessionId ?? "未知"} 持有活跃租约${when}。${guidanceForHolder(holder, domainId)}`;
-  return new RequirementLeaseToolError(code, false, msg, { domainId, holder, expiresAt: expiresAt ?? null, guidance: guidanceForHolder(holder, domainId) });
+  const guidance = guidanceForHolder(holder, domainId);
+  const msg = cleanLeaseText(`${code}：域 ${domainId ?? holder?.domainId ?? "未知"} 正由负责会话 ${holder?.sessionId ?? "未知"} 持有活跃租约${when}。${guidance}`, MAX_TEXT);
+  return new RequirementLeaseToolError(code, false, msg, { domainId, holder, expiresAt: expiresAt ?? null, guidance });
 }
 
 /** 将 P1-08 LeaseError / 本地失权/未知错误统一收敛为对外安全错误。 */
 export function mapLeaseError(error: unknown, domainId?: string): RequirementLeaseToolError {
   if (error instanceof RequirementLeaseToolError) return error;
+  if (error instanceof OwnerUnresolvedError || (error as { code?: unknown } | null)?.code === "LEASE_OWNER_UNRESOLVED") {
+    return ownerUnresolvedError(classifyOwnerFailure(error), domainId);
+  }
+  const isPlainError = error instanceof Error && typeof (error as { code?: unknown }).code !== "string";
+  if (isPlainError) return ownerUnresolvedError(classifyOwnerFailure(error), domainId);
   const e = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
   const code = typeof e.code === "string" ? e.code : "UNKNOWN";
   const details = (e.details && typeof e.details === "object" && !Array.isArray(e.details) ? e.details : {}) as Record<string, unknown>;
@@ -173,7 +269,8 @@ export function mapLeaseError(error: unknown, domainId?: string): RequirementLea
       return new RequirementLeaseToolError("WRITE_PATH_OVERLAP", false, `WRITE_PATH_OVERLAP：写集与活跃域 ${conflictingDomainId ?? ""} 重叠，拒绝并发登记；请转交该域负责会话。`, { domainId, conflictingDomainId, holder });
     }
     default:
-      return new RequirementLeaseToolError("LEASE_INTERNAL_ERROR", true, `LEASE_INTERNAL_ERROR：租约操作未完成（${cleanLeaseText(code, 64) || "UNKNOWN"}），本次未完成写入；请稍后重试。`, { domainId });
+      // M5：未知/恶意上游 code 一律固定占位，不回显。
+      return new RequirementLeaseToolError("LEASE_INTERNAL_ERROR", true, "LEASE_INTERNAL_ERROR：租约操作发生内部错误，本次未完成写入；请稍后重试。", { domainId });
   }
 }
 
@@ -182,7 +279,7 @@ export function domainRequiredError(repo: string, options: Array<{ domain: strin
   return new RequirementLeaseToolError(
     "DOMAIN_REQUIRED",
     false,
-    `DOMAIN_REQUIRED：新建属于已入列仓 ${repo} 的条目必须显式声明 domain；可选域：${list}。本次整批未写入。`,
+    `DOMAIN_REQUIRED：入列 area 的开放条目必须显式声明 domain（旧在途条目首次离开再回来/重开同样适用）；可选域：${list}。本次整批未写入。`,
     { options: options.map(o => ({ domain: cleanId(o.domain, 64) ?? "unknown", description: cleanLeaseText(o.description, 80) })) },
   );
 }

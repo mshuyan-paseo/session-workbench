@@ -104,7 +104,9 @@ const upsertInputSchema = z.object({
     userPriority: z.boolean().optional().describe("仅用户明确要求优先时设 true，且必须同时提供 userPriorityReason；传 false 取消优先并清除理由"),
     userPriorityReason: z.string().trim().max(300).optional().describe("用户明确要求优先的原话要点（userPriority:true 时必填）"),
     area: z.string().trim().max(80).optional().describe("所属插件或模块短文本（≤80 字）；比较忽略大小写与首尾空格；新增或首次填写时返回同 area 未完成项 sameArea，空串清除"),
-    domain: z.string().trim().min(1).max(64).regex(/^[a-z0-9][a-z0-9-]*$/, "domain 必须是受保护注册表中已登记的小写域 id").optional().describe("V14 受管功能域（如 qa-panel）：只对已入列的 area/仓生效；新建入列 area 条目必须显式声明，缺失整批拒绝 DOMAIN_REQUIRED；旧条目可不传按旧行为；一旦绑定不可改写或清除。程序据此申请跨主机租约，第二个负责会话会被 LEASE_HELD_BY_ACTIVE_WRITER 整批拒绝，须把新要求转给持有者"),
+    // 返工 #1 M9：不再由 zod 用旧字符串错误抢先拒绝非法/清空 domain；统一交纯规划器输出完整结构化码
+    // （已绑定清空/改写→LEASE_BINDING_IMMUTABLE；非法/未登记/空白→LEASE_DOMAIN_INVALID），仍整批零写。
+    domain: z.union([z.string(), z.null()]).optional().describe("V14 受管功能域（如 qa-panel）：只对已入列的 area/仓生效；新建入列 area 条目必须显式声明，缺失整批拒绝 DOMAIN_REQUIRED；旧条目可不传按旧行为；一旦绑定不可改写或清除（清空/改写 LEASE_BINDING_IMMUTABLE，非法 LEASE_DOMAIN_INVALID）。程序据此申请跨主机租约，第二个负责会话会被 LEASE_HELD_BY_ACTIVE_WRITER 整批拒绝，须把新要求转给持有者"),
     batch: z.string().trim().max(80).optional().describe("批次名短文本（≤80 字）：同批表示同一次发版、一起开发测试发版但各自验收关闭；同批绝不改变按剩余工作量的排序；空串清除"),
     mergedInto: z.string().trim().max(32).nullable().optional().describe("把本条并入目标需求编号：同一件事或须一起验收才合并，双方原话与全部要求保留；目标须未关闭/非自身/未被并入/不成环，且必须同一批用目标条目的 detail（和 doneWhen）写成合并后完整要求，否则整批拒绝。被并入项存储 status=cancelled+mergedInto、原文历史保留、不可再改；传空串或 null 拆回并恢复原状态：原为 waiting 时拆回须仍有活跃待确认卡（旧绑定活跃则精确恢复，失效则整批拒绝），可同时传 status 或 waitingCardId 显式改状态/改绑"),
     assignees: z.array(z.string().trim().regex(REQUIREMENT_ASSIGNEE_PATTERN, "assignees 每项必须是完整 UUID 的会话 agentId"))
@@ -160,7 +162,9 @@ export function createRequirementTools(
         const service = await ensureService(context.paseo);
         // r3-3：不在锁外预检/预探查；把探查回调交给 service，在 per-agent 串行写事务内基于最终结果按需取新鲜观察。
         // 仍满足 r2-1：无开工目标、无 UUID 暂不开工引用或目标 userPriority 时零探查 RPC。
-        const result = await service.upsert(context.agent.id, input.items, {
+        // 显式 null 清域与空串同义进入纯规划器，由租约绑定规则返回结构化错误（而不是底层 trim 异常）。
+        const items = input.items.map(entry => ({ ...entry, domain: entry.domain === null ? "" : entry.domain }));
+        const result = await service.upsert(context.agent.id, items, {
           probeGuardObservation: () => probeRequirementChildren(context.paseo, context.agent.id),
         });
         return successResult({ ...result });

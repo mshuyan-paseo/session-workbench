@@ -153,7 +153,7 @@ export interface RequirementListResult {
   /** 确定性提醒（最多 3 条）：顺序提醒、分批提醒、依赖已解除可以开工、doneWhen 缺失；无提醒为空数组。 */
   nudges: string[];
   /** V14 P1-09：仅在需求服务由宿主运行时装配时给出；未受保护如实显示 state:"unprotected"。 */
-  leaseEnforcement?: { state: "protected" | "unprotected"; reason: string; protectedDomains: readonly string[] };
+  leaseEnforcement?: { state: "protected" | "degraded" | "invalid" | "unprotected"; reason: string; protectedDomains: readonly string[]; failureCount?: number };
 }
 
 /** R134 SW-H1：同一份 metadata 快照同时派生的 open/all 需求读面（一次读取，两个口径）。 */
@@ -972,7 +972,7 @@ export class RequirementService {
       });
       const next: RequirementSessionDoc = { ...doc, items, updatedAt: now };
       if (this.lease) {
-        const closePlan = this.lease.planReleaseAfterClose(agentId, doc.items, next.items);
+        const closePlan = this.lease.planReleaseAfterClose(agentId, doc.items, next.items, status);
         await this.lease.runWithLease(agentId, closePlan, () => this.store.writeSessionLocked(agentId, next));
       } else {
         await this.store.writeSessionLocked(agentId, next);
@@ -1820,7 +1820,7 @@ export class RequirementService {
       const doc = await this.store.readSessionLocked(agentId);
       if (doc && doc.archivedAt === null) {
         const next: RequirementSessionDoc = { ...doc, archivedAt: Date.now() };
-        if (this.lease) await this.lease.archiveSession(agentId, () => this.store.writeSessionLocked(agentId, next));
+        if (this.lease) await this.lease.archiveSession(agentId, () => this.store.writeSessionLocked(agentId, next), this.lease.archiveDomains(doc.items));
         else await this.store.writeSessionLocked(agentId, next);
       }
     });

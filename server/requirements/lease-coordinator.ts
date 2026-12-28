@@ -4,7 +4,7 @@
  */
 import type { RequirementItem } from "../../shared/contracts.ts";
 import {
-  planReleaseAfterClose, planUpsertLease, type LeaseBindingPolicy, type LeasePlan, type UpsertLeasePlanningInput,
+  openEnforcedDomains, planReleaseAfterClose, planUpsertLease, type LeaseBindingPolicy, type LeasePlan, type UpsertLeasePlanningInput,
 } from "./lease-binding.ts";
 import {
   isRequirementLeaseToolError, RequirementLeaseToolError, type LeaseOwnerView,
@@ -15,12 +15,12 @@ import type { UpsertEntry } from "./service.ts";
 
 export interface LeaseActionView {
   domainId: string;
-  action: "HELD" | "REUSED" | "RELEASED" | "PENDING_RELEASE";
+  action: "HELD" | "REUSED" | "RELEASED" | "PENDING_RELEASE" | "ALREADY_LOST";
   generation?: number;
   expiresAt?: number | null;
 }
 
-export interface LeaseWarningView { domainId: string; status: "PENDING_RELEASE"; }
+export interface LeaseWarningView { domainId: string; status: "PENDING_RELEASE" | "ALREADY_LOST"; }
 
 export interface LeaseExecutionResult {
   leaseActions: LeaseActionView[];
@@ -50,8 +50,12 @@ export class RequirementLeaseCoordinator {
     return planUpsertLease(this.policy, input);
   }
 
-  planReleaseAfterClose(agentId: string, beforeItems: readonly RequirementItem[], afterItems: readonly RequirementItem[]): LeasePlan {
-    return planReleaseAfterClose(this.policy, { agentId, beforeItems, afterItems });
+  planReleaseAfterClose(agentId: string, beforeItems: readonly RequirementItem[], afterItems: readonly RequirementItem[], status?: "done" | "cancelled"): LeasePlan {
+    return planReleaseAfterClose(this.policy, { agentId, beforeItems, afterItems, ...(status ? { source: "PANEL" as const, status } : {}) });
+  }
+
+  archiveDomains(items: readonly RequirementItem[]): string[] {
+    return openEnforcedDomains(this.policy, items);
   }
 
   private async compensate(agentId: string, domains: readonly string[], reason: string): Promise<"RELEASED" | "PENDING" | "NOT_NEEDED"> {
@@ -71,7 +75,8 @@ export class RequirementLeaseCoordinator {
   private toLeaseActionView(outcome: LeaseReleaseOutcome): LeaseActionView {
     if (outcome.status === "RELEASED") return { domainId: outcome.domainId, action: "RELEASED" };
     if (outcome.status === "PENDING") return { domainId: outcome.domainId, action: "PENDING_RELEASE" };
-    return { domainId: outcome.domainId, action: "RELEASED" };
+    // M8：ALREADY_LOST 不冒充 RELEASED。
+    return { domainId: outcome.domainId, action: "ALREADY_LOST" };
   }
 
   /**
@@ -82,8 +87,13 @@ export class RequirementLeaseCoordinator {
     const actions: LeaseActionView[] = [];
     const warnings: LeaseWarningView[] = [];
     const newly: string[] = [];
-    const active = this.port.status().enforcement === "ENFORCED" && this.port.status().enforcedDomains.length > 0;
-    if (plan.acquire.length > 0 || plan.releaseAfter.length > 0) await this.port.whenReady?.();
+    if (plan.acquire.length > 0 || plan.releaseAfter.length > 0) {
+      try {
+        await this.port.whenReady?.();
+      } catch (error) {
+        if (plan.acquire.length > 0) throw mapLeaseError(error, plan.acquire[0]);
+      }
+    }
     for (const domainId of plan.acquire) {
       try {
         const view = await this.port.ensureHeld(domainId, agentId);
@@ -114,30 +124,31 @@ export class RequirementLeaseCoordinator {
     }
     for (const domainId of plan.releaseAfter) {
       try {
-        const outcome = await this.port.relinquish(domainId, agentId, "REQUIREMENT_CLOSED");
+        const outcome = await this.port.relinquish(domainId, agentId, plan.releaseReasons?.[domainId] ?? "REQUIREMENT_CLOSED");
         const view = this.toLeaseActionView(outcome);
         actions.push(view);
         if (outcome.status === "PENDING") warnings.push({ domainId, status: "PENDING_RELEASE" });
+        else if (outcome.status === "ALREADY_LOST") warnings.push({ domainId, status: "ALREADY_LOST" });
       } catch {
         warnings.push({ domainId, status: "PENDING_RELEASE" });
         actions.push({ domainId, action: "PENDING_RELEASE" });
       }
     }
-    void active;
     return { leaseActions: actions, leaseWarnings: warnings };
   }
 
   /** 归档：先完成本地归档标记写入，再释放该会话全部域；释放失败只入待释放队列，不破坏归档。 */
-  async archiveSession(agentId: string, write: () => Promise<void>): Promise<LeaseExecutionResult> {
+  async archiveSession(agentId: string, write: () => Promise<void>, knownDomains: readonly string[] = []): Promise<LeaseExecutionResult> {
     await write();
     const actions: LeaseActionView[] = [];
     const warnings: LeaseWarningView[] = [];
     try {
       await this.port.whenReady?.();
-      const outcomes = await this.port.releaseAllForSession(agentId, "SESSION_ARCHIVED");
+      const outcomes = await this.port.releaseAllForSession(agentId, "SESSION_ARCHIVED", knownDomains);
       for (const outcome of outcomes) {
         actions.push(this.toLeaseActionView(outcome));
         if (outcome.status === "PENDING") warnings.push({ domainId: outcome.domainId, status: "PENDING_RELEASE" });
+        else if (outcome.status === "ALREADY_LOST") warnings.push({ domainId: outcome.domainId, status: "ALREADY_LOST" });
       }
     } catch {
       // 归档已经成功；释放异常由端口 pending/TTL 兜底，这里只返回非秘密告警。
@@ -147,9 +158,16 @@ export class RequirementLeaseCoordinator {
 }
 
 /** 给 requirement_list/诊断的只读非秘密投影；未受保护时如实说明。 */
-export function describeLeaseEnforcement(status: LeaseRuntimeStatus): { state: "protected" | "unprotected"; reason: string; protectedDomains: readonly string[] } {
+export function describeLeaseEnforcement(status: LeaseRuntimeStatus): { state: "protected" | "degraded" | "invalid" | "unprotected"; reason: string; protectedDomains: readonly string[]; failureCount?: number } {
   if (status.enforcement === "ENFORCED" && status.protectedDomains.length > 0) {
     return { state: "protected", reason: "ENFORCED", protectedDomains: [...status.protectedDomains] };
+  }
+  if (status.enforcement === "DEGRADED") {
+    // M7：只暴露脱敏错误码与失败计数，不冒充 protected/ENFORCED。
+    return { state: "degraded", reason: status.reason ?? "DEGRADED", protectedDomains: [], failureCount: status.failureCount ?? 1 };
+  }
+  if (status.enforcement === "HOST_POLICY_INVALID") {
+    return { state: "invalid", reason: "HOST_POLICY_INVALID", protectedDomains: [] };
   }
   return { state: "unprotected", reason: status.reason ?? status.enforcement, protectedDomains: [] };
 }

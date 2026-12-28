@@ -3508,13 +3508,13 @@
 - 原始需求：把「同一功能重复登记」和「第二个负责会话」在需求工具入口用程序直接拒绝，同时旧需求/旧 metadata 无损兼容；只对入列域生效，旧客户端缺字段默认旧行为/不误伤；不把网络调用硬编码进纯逻辑，可注入复用 P1-08 权威。
 - 验收场景与真实宿主契约：
   1. D-3：metadata 只存非秘密 `domain`（及可选非权威 `leaseBinding.generation/boundAt`），fencingToken 只在受信任运行时内存与权威 ref；工具返回/错误/日志/metadata 不含 token。
-  2. D-4：受保护注册表已入列仓（试点 session-workbench）且本机受信任配置 enforce===true 时，新建条目 `area` 属于入列 area 必须显式声明 `domain`，缺失整批拒绝 `DOMAIN_REQUIRED` 并给可选域清单（仅域名+说明），零写零租约调用；未入列 area/旧条目更新不带 domain 按旧行为放行；旧条目首次补 domain 进入租约流程；不做 area→domain 隐式映射；已绑定条目不可改/清 domain。
+  2. D-4（返工 #1 M1 收紧为最终状态判据）：受保护注册表已入列仓（试点 session-workbench）且本机受信任配置 enforce===true 时，本批写入后最终为开放状态（pending/in_progress/waiting）且规范化 `area` 命中入列键（NFKC、去零宽/Cf、trim、大小写折叠；不改写存储）却没有 `domain` 的条目，整批拒绝 `DOMAIN_REQUIRED` 并给可选域清单（仅域名+说明），零写零租约调用；两段式改 area、零宽/全角/别名绕过、reopen、合并/拆回同受约束。唯一 grandfather 豁免：本批前已存在、已开放、已在入列 area、无 domain 且本批未改 area（规范化相同）的旧在途条目照常放行；离开入列 area 后再回来/重开即失去豁免。新完成/取消态不触发；旧条目首次补 domain 进入租约流程；不做 area→domain 隐式映射；已绑定条目不可改/清 domain。
   3. A 首次登记入列域获得跨主机租约（真实 P1-08 Git CAS refs）；B 同域 `requirement_upsert` 返回结构化 `LEASE_HELD_BY_ACTIVE_WRITER` 含持有者会话/主机/分支/域/到期时间且整批零写；混合合法 legacy 项也不得半写。
-  4. A done/cancelled（含控制 RPC `set_status` 最后一条）、归档立即释放墓碑（旧原文保留可读），B 无需等 TTL 即可登记成功；同会话重复更新幂等复用不追加权威历史；assignees 变化不释放不转移；合并必须目标同域且不释放，拆回需重新持有否则整批拒；`bumpStaleTurns` 不纳入拒绝面；归档后 `resume` 只恢复可见不抢锁，后续写入必须重新申请。
-  5. 事务一致性：整批本地校验失败零权威调用零写；取租约先于本地唯一一次落盘，落盘失败补偿释放本次新取域（失败则停止续租并入待释放队列/TTL），不回滚已完成本地事实；网络异常/权威不可达失败关闭 `LEASE_AUTHORITY_UNAVAILABLE` 不写本地；不清空/不双持有。
-  6. 插件重启：本机存活会话经 `recoverFromAuthority` 恢复原 token/generation 可继续写，B 仍被拒；死会话僵尸与无账本绑定的本机孤儿释放，其它主机租约逐字段不动；启动不抢新锁。
+  4. A done/cancelled（含控制 RPC `set_status` 最后一条）、归档立即释放墓碑（旧原文保留可读），B 无需等 TTL 即可登记成功；墓碑原因按关闭状态与入口细分（upsert done/cancelled=`REQUIREMENT_CLOSED_DONE`/`REQUIREMENT_CLOSED_CANCELLED`，控制 RPC 入口为同名原因追加控制端后缀，归档=`SESSION_ARCHIVED`，精确常量见 `lease-binding.ts`）；释放回执 `ALREADY_LOST` 保留原语义并带 warning，不冒充 `RELEASED`；同会话重复更新幂等复用不追加权威历史；assignees 变化不释放不转移；合并必须目标同域且不释放，拆回需重新持有否则整批拒；`bumpStaleTurns` 不纳入拒绝面；归档后 `resume` 只恢复可见不抢锁，后续写入必须重新申请。
+  5. 事务一致性：整批本地校验失败零权威调用零写；取租约先于本地唯一一次落盘，多域部分获取失败按逆序补偿本次新取域；落盘失败补偿释放本次新取域（失败则停止续租并入待释放队列/TTL，补偿遇 PENDING 如实回报且继续尝试其余域），不回滚已完成本地事实；网络异常/权威不可达失败关闭 `LEASE_AUTHORITY_UNAVAILABLE` 不写本地；不清空/不双持有。
+  6. 插件重启（返工 #1 M2）：运行时完成首次宿主上下文绑定后主动异步启动恢复，不依赖租约计划；成功后由续租定时器接管（空闲多周期仍 RENEWED）；恢复失败不缓存成已就绪，按有上限退避自动重试且下一次租约动作重新进入恢复；恢复成功前动作失败关闭而不走无 token acquire 自锁；恢复失败期间归档/关闭先入 pending 队列，恢复后补发原原因墓碑；本机存活会话经 `recoverFromAuthority` 恢复原 token/generation 可继续写，B 仍被拒；死会话僵尸与无账本绑定的本机孤儿释放，其它主机租约逐字段不动；启动不抢新锁。
   7. P0/权限：工具 strict schema 拒绝 `trustPolicy/registry/includeCapabilities/authority/fencingToken/p0Ticket/releaseTicket/remoteUrl/owner` 等注入；P0 暂停/预约/完成后原持有者或第三方经需求工具一律 fail-closed，恢复只走控制面真实 rebase/签名票；R8-C 自动恢复仅交接口、触发条件与纯决策单测（P1-10/P1-13 落地控制程序与私钥）。
-  8. 错误脱敏：`leaseError{code,retryable,domainId,holder/pausedOwner,expiresAt,guidance}` 白名单重建、固定模板、枚举与限长；最终经既有 sanitizeText；不含 token/路径/远端 URL/stderr/堆栈。
+  8. 错误脱敏（返工 #1 M5/M6/M7）：`leaseError{code,retryable,domainId,holder/pausedOwner/currentOwner,expiresAt,guidance}` 逐字段白名单重建、固定模板、枚举与限长（guidance/message≤300）；`code`/`retryable` 不可被字段覆盖；未知/恶意上游 code 默认固定占位不回显；宿主 serverId/session/cwd/分支解析失败映射 `LEASE_OWNER_UNRESOLVED` + reason 枚举 + 不可重试；最终经既有 sanitizeText；不含 token/路径/远端 URL/stderr/堆栈。只读 `leaseEnforcement` 在恢复失败、权威不可达或续租失效时显示 `degraded`（仅脱敏码+计数），策略被篡改显示 `invalid/HOST_POLICY_INVALID`，均不冒充 protected/ENFORCED。
   9. D-5/D-9：本机配置 `%USERPROFILE%\\.paseo\\v14\\lease-host.json` 启动读一次；缺失或非法等同全部域 enforce:false 并如实报告未受保护；本次不在任何主机写生产 enforce:true；真机实测仅在隔离 Paseo home+本机临时 bare 远端，不推 GitHub 租约 refs。
   10. D-2/D-6：P1-08 运行时闭包作为共享母版模板经不可变代际审批同步；P-1 可信凭据接口/P-2 单域 relinquish/P-4 密封调用期覆盖先红后绿；收编后 P1-08 既有 49 条测试原样全绿，补充项新增测试先红后绿；不与 P1-08 重复造租约状态机。
 - 验证级别：`auto`
@@ -3531,6 +3531,32 @@
   - `tests/requirements/p1-09-auto-recovery.test.ts` :: `T2 PAUSED_FOR_P0 票据过期宽限；有效期内或宽限等号绝不提前释放`
   - `tests/requirements/p1-09-auto-recovery.test.ts` :: `关闭/未启用/dryRun/缺绑定字段/fake SHA/暂停态自带 SHA 一律不自动动作`
   - `tests/requirements/p1-09-auto-recovery.test.ts` :: `决定不含私钥/签名输出，标题/授权者可配置但不产生任何 I/O`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-1 两段式改 area 绕过：先未入列新建再改为入列 area 整批 DOMAIN_REQUIRED 零写零租约`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-2 零宽/大小写/别名/域id/全角变体新建漏传 domain 全部被拒且零写零租约`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-3 两段零宽绕过：先以入列+零宽新建（按规范化已入列→拒），合法未入列再改回入列仍拒`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-4 grandfather：原本开放入列 area 无 domain 旧条目更新放行；出去再回来/reopen 失去豁免被拒`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-5 reopen（done/cancelled→开放）进入入列 area 无 domain 整批拒绝；新完成态不触发`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-6 批量多域/合并拆回：带域合并目标异域被拒整批零写零租约；同域合并保持持有`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-7 拆回（mergedInto 清空恢复开放）进入入列 area 且无 domain：非豁免整批 DOMAIN_REQUIRED 零写`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-1 重启后绑定即主动恢复，空闲多个周期仍由续租定时器推进 RENEWED`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-2 首次恢复瞬时失败不缓存为已就绪：失败期间写被拒且自锁不误报；权威恢复后自动收敛并正常写`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-3 恢复失败期间归档：本地归档成功，墓碑进 pending；恢复后补发 SESSION_ARCHIVED 墓碑`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M7-1 健康时 protected；权威断开后续租失败降级为 DEGRADED（脱敏码+计数）；恢复后回到 protected`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M6-1 宿主 owner 解析失败：工具返回 LEASE_OWNER_UNRESOLVED + reason 枚举 + retryable:false，零写零租约`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M8-1 墓碑原因按 done/cancelled 与 upsert/控制 RPC 入口细分`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M9-assignees：变更/清空 assignees 不转移不释放租约，被登记为 assignee 的会话另登记同域仍被拒`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M9-merge：同域合并保持持有；释放后他会话持有期间拆回被拒整批零写（LEASE_HELD_BY_ACTIVE_WRITER）`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M9-domain 显式空串/空白/null 清 domain 或改写已绑定域：完整结构化 LEASE_BINDING_IMMUTABLE 零写；非法新域 LEASE_DOMAIN_INVALID`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M4-1 纯 CRLF 检出经可信规范化后策略仍有效；混合换行与篡改仍 PROTECTED_POLICY_INVALID`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M4-2 仓内 .gitattributes 覆盖 server/v14-lease/** 与 protected/*.json 为 LF`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M4-3 HOST_POLICY_INVALID 在只读视图明确区别于未配置/未受保护`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M5-1 toPayload 逐字段白名单重建：code/retryable 不可覆盖、未知键丢弃、guidance/message ≤300`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M5-2 未知/恶意上游 code 默认分支只输出固定占位，不回显上游 code/token`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M6 宿主 serverId/session/cwd/分支解析失败映射 LEASE_OWNER_UNRESOLVED + reason 枚举 + 不可重试`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M7 DEGRADED 只读视图只暴露脱敏错误码和计数，不冒充 protected/ENFORCED`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M9-comp 多域部分获取：按获取顺序的逆序补偿已新取域、保留预占有域，不写本地`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M9-pending 补偿遇 PENDING：错误回报 PENDING、不写本地、补偿仍逆序尝试全部新取域`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M8-回执 ALREADY_LOST 保留原语义并带 warning，绝不报成 RELEASED`
 - 说明：红基线/绿证据、P1-08 补充项红绿、49 条收编全绿、全套门禁与真机实测证据位于仓外 `artifacts/v14-phase1/p1-09/evidence/`，报告 `artifacts/v14-phase1/p1-09/report-p1-09.md`；证据不入 Git。实现分支 `feat/p1-09-requirement-lease` 基于 v0.8.12 `388acb7c`，只推特性分支，不发版不打 tag 不碰 main/dev。
 
 ## 非目标与显式取舍

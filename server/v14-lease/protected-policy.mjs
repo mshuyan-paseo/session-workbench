@@ -42,6 +42,17 @@ function loadDefaultRegistry() {
     if (!EMBEDDED_PROTECTED_BASELINE) throw new LeaseError('PROTECTED_POLICY_INVALID', '受保护域基线文件不可读');
     bytes = Buffer.from(EMBEDDED_PROTECTED_BASELINE, 'utf8');
   }
+  // P1-09 rework M4: a trusted Windows CRLF checkout must not silently disable the policy.
+  // Pure LF or pure CRLF are canonicalized to LF before the SHA anchor check; any mixed/lone-CR
+  // variant is rejected outright (never normalized leniently).
+  let baselineText = bytes.toString('utf8');
+  if (baselineText.includes('\r')) {
+    const stripped = baselineText.replace(/\r\n/g, '');
+    if (stripped.includes('\r') || stripped.includes('\n')) {
+      throw new LeaseError('PROTECTED_POLICY_INVALID', '受保护域基线换行符混合或含孤立 CR，拒绝加载');
+    }
+    bytes = Buffer.from(baselineText.replace(/\r\n/g, '\n'), 'utf8');
+  }
   const digest = crypto.createHash('sha256').update(bytes).digest('hex');
   if (digest !== PROTECTED_BASELINE_SHA256) {
     throw new LeaseError('PROTECTED_POLICY_INVALID', '受保护域基线摘要不匹配，拒绝加载被篡改的基线');
