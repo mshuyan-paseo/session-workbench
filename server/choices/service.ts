@@ -71,6 +71,12 @@ export interface ChoiceBatchCardInput {
   note?: string;
 }
 
+/** R203: the exact fresh snapshot read inside the batch submit transaction. */
+export interface ChoiceBatchSnapshotContext {
+  metadata: Readonly<Record<string, unknown>>;
+  agent: unknown;
+}
+
 /**
  * R174 r2: ChoiceService.submitBatch hooks. Stage one can veto the whole transaction (zero write);
  * augmentSent runs inside the promotion transaction after the single merged host send succeeded, so
@@ -84,6 +90,16 @@ export interface ChoiceBatchStageHooks {
    * controller reply turn is auto-admitted by QA v3. Card-only/no-text submissions stay plain choice batches.
    */
   followTopicId?: string;
+  /**
+   * R203: resolve the signed focus follow topic from the SAME fresh snapshot as the batch stage-one read, so
+   * submit_batch does not spend an extra refreshAgent round-trip before entering the transaction.
+   */
+  resolveFollowTopicId?: (context: ChoiceBatchSnapshotContext) => string | undefined | Promise<string | undefined>;
+  /**
+   * R203: called once with the transaction snapshot (before validation/write). QA uses it to validate the live
+   * target guard and to keep the latest QA doc for the response without any post-write refresh.
+   */
+  onSnapshot?: (context: ChoiceBatchSnapshotContext) => void | Promise<void>;
   /**
    * R185 phase 2: transient inline images for the direct synchronous legacy `submitBatch` transport only.
    * Held in process memory for the in-flight attempt; never written to ChoicesDoc/agent.metadata/outbox.
@@ -101,6 +117,7 @@ export interface ChoiceBatchStageHooks {
     recordedCards: StoredChoiceCard[],
     submissions: ChoiceSubmission[],
     now: number,
+    snapshot?: ChoiceBatchSnapshotContext,
   ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   augmentSent?: (
     sentDoc: ChoicesDoc,
@@ -1326,7 +1343,11 @@ export class ChoiceService {
     const inputText = typeof text === "string" ? text : undefined;
     type DraftEntry = { original: StoredChoiceCard; actionId: string; effectiveSelected: string[]; cleanNote: string };
     const prepared = await this.store.transaction(agentId, async (): Promise<{ outcome: ChoiceQueuedBatchOutcome }> => {
-      const doc = await this.store.readDocLocked(agentId);
+      const snapshot = await this.store.readSnapshotLocked(agentId);
+      const snapshotContext: ChoiceBatchSnapshotContext = { metadata: snapshot.metadata, agent: snapshot.agent };
+      // R203: live target guard + QA capture from the same transaction snapshot (before any validation/write).
+      await hooks?.onSnapshot?.(snapshotContext);
+      const doc = snapshot.doc;
       if (!doc) throw new Error(`会话 ${agentId} 没有多选卡片`);
       if (doc.archivedAt !== null) throw new Error(`会话 ${agentId} 已归档，卡片不可提交`);
       const now = Date.now();
@@ -1411,7 +1432,8 @@ export class ChoiceService {
           retryIdentity = this.resolveAttemptIdentity(baseId, persisted, now, true);
         }
       } else {
-        const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, hooks?.followTopicId);
+        const followTopicId = hooks?.followTopicId ?? await hooks?.resolveFollowTopicId?.(snapshotContext);
+        const baseId = choiceBatchSubmitMessageId(agentId, normalizedEntries, inputText, followTopicId);
         const priorSubs = drafts.map(draft => draft.original.submission);
         const hasPriorSubmission = priorSubs.some(prior => prior !== null);
         let persisted: { messageId: string; submittedAt: number } | undefined;
@@ -1453,7 +1475,7 @@ export class ChoiceService {
         recordedCards.push(recordedCard);
       }
       const recordedDoc: ChoicesDoc = { ...doc, cards, updatedAt: Math.max(now, doc.updatedAt + 1) };
-      const extra = await hooks?.augmentStageOne?.(recordedDoc, recordedCards, submissions, now);
+      const extra = await hooks?.augmentStageOne?.(recordedDoc, recordedCards, submissions, now, snapshotContext);
       // Recorded cards share submission object references, so hook-filled snapshots are validated and persisted atomically.
       choicesDocSchema.parse(recordedDoc);
       await this.store.writeDocLocked(agentId, recordedDoc, extra);

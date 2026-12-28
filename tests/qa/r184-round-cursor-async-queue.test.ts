@@ -629,7 +629,9 @@ test("R184-j 纯文字同文后续：新助手轮到达后再次发送完全相�
       return s.outbox?.jobs?.[0]?.status === "sent" ? s : null;
     }, 1500, "first pure text sent");
     assert.equal((firstSent.qa.topics["qa-1"] as any).consumedUpToRoundSeq, 1);
-    assert.equal(firstSent.outbox.jobs[0].recovery.followText, text, "raw retry snapshot persisted alongside exact wire payload");
+    assert.equal("recovery" in firstSent.outbox.jobs[0], false, "R203: sent summary strips the raw recovery snapshot");
+    assert.equal("queuedPayloadText" in firstSent.outbox.jobs[0], false, "R203: sent summary strips raw wire bytes");
+    assert.match(String(firstSent.outbox.jobs[0].payloadHash), /^[a-f0-9]{64}$/, "sent summary retains the wire payload hash");
     const outgoing = h.paseo.calls.send[0]!;
     assert.match(String(outgoing.messageId), /^session-workbench:qa:follow:qa-1:/);
 
@@ -697,7 +699,8 @@ test("R184-k 纯文字超时后手动重试复用同一幂等键；旧传输迟�
       return s.outbox?.jobs?.length === 2 && s.outbox.jobs[1]?.status === "sent" ? s : null;
     }, 1500, "manual retry delivered");
     assert.equal(retrySent.outbox.jobs[1].messageId, accepted.messageId);
-    assert.equal(retrySent.outbox.jobs[1].queuedPayloadText, text);
+    assert.equal("queuedPayloadText" in retrySent.outbox.jobs[1], false, "R203: sent retry summary strips raw wire bytes");
+    assert.equal(retrySent.outbox.jobs[1].payloadHash, retrySent.outbox.jobs[0].payloadHash, "sent retry summary keeps the failed original wire payload hash");
     // The old transport promise now reports late success after the retry already succeeded.
     firstTransport.release!();
     const converged = await waitFor(() => {
@@ -758,7 +761,8 @@ test("R184-l 批注恢复快照接受真实空 rowId；重新格式化的手动�
       return s.outbox?.jobs?.length === 2 && s.outbox.jobs[1]?.status === "sent" ? s : null;
     }, 1500, "annotation retry delivered");
     assert.equal(retrySent.outbox.jobs[1].messageId, accepted.messageId);
-    assert.equal(retrySent.outbox.jobs[1].queuedPayloadText, originalWire, "reused key sends the original persisted wire bytes, not reformatted bytes");
+    assert.equal("queuedPayloadText" in retrySent.outbox.jobs[1], false, "R203: sent retry summary strips raw wire bytes");
+    assert.equal(retrySent.outbox.jobs[1].payloadHash, retrySent.outbox.jobs[0].payloadHash, "reused key keeps the original persisted wire payload hash, not reformatted bytes");
     assert.equal(h.paseo.calls.send.length, 2);
     assert.equal(h.paseo.calls.send[0]!.messageId, accepted.messageId);
     assert.equal(h.paseo.calls.send[1]!.messageId, accepted.messageId);

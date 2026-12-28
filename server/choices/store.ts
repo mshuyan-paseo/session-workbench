@@ -7,7 +7,7 @@ import { MetadataTransactionManager } from "../metadata-tx.ts";
  * 每次写入前新鲜读（setMetadata 无 CAS，严防并发覆写）；损坏 fail-closed 明确报错。
  */
 export interface AgentMetadataHandle {
-  refresh(): Promise<{ agent: { metadata?: Readonly<Record<string, unknown>> | null } | null } | null>;
+  refresh(): Promise<{ agent: { metadata?: Readonly<Record<string, unknown>> | null; [key: string]: unknown } | null } | null>;
   setMetadata(patch: Record<string, unknown>): Promise<void>;
 }
 export interface AgentMetadataAccess {
@@ -35,15 +35,28 @@ export class ChoiceStore {
 
   /** 新鲜权威读：代理不存在→null；无本插件键→null；损坏/归属不符→明确报错绝不改写。 */
   async readDocLocked(agentId: string): Promise<ChoicesDoc | null> {
+    return (await this.readSnapshotLocked(agentId)).doc;
+  }
+
+  /**
+   * R203: one refresh returns both the parsed choices document and the raw metadata/agent snapshot, so a batch
+   * submit can resolve its follow topic and augment QA state from this exact same transaction snapshot.
+   */
+  async readSnapshotLocked(agentId: string): Promise<{
+    doc: ChoicesDoc | null;
+    metadata: Readonly<Record<string, unknown>>;
+    agent: unknown;
+  }> {
     const snapshot = await this.access.ref(agentId).refresh();
-    if (!snapshot?.agent) return null;
-    const raw = snapshot.agent.metadata?.[CHOICES_METADATA_KEY];
-    if (raw === undefined || raw === null) return null;
+    if (!snapshot?.agent) return { doc: null, metadata: {}, agent: null };
+    const metadata = snapshot.agent.metadata ?? {};
+    const raw = metadata[CHOICES_METADATA_KEY];
+    if (raw === undefined || raw === null) return { doc: null, metadata, agent: snapshot.agent };
     const parsed = choicesDocSchema.safeParse(raw);
     if (!parsed.success || parsed.data.agentId !== agentId) {
       throw new Error(`会话 ${agentId} 的多选卡片 metadata 损坏或归属不符，已保留原数据`);
     }
-    return parsed.data;
+    return { doc: parsed.data, metadata, agent: snapshot.agent };
   }
 
   /**

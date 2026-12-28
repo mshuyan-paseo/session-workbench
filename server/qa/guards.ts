@@ -105,24 +105,32 @@ export async function guardQaControlTarget(paseo: any, agentId: string): Promise
       return fail("宿主未提供会话实时核验接口，已拒绝问答控制操作");
     }
     const raw: unknown = await ref.refresh();
-    if (raw === null || raw === undefined) {
-      return fail(`会话 ${agentId} 不存在或无法核验，已拒绝问答控制操作`);
-    }
-    const snapshot = parseLiveQaAgentSnapshot(raw);
-    if (!snapshot || snapshot.id !== agentId) {
-      return fail(`会话 ${agentId} 不存在、身份不匹配或实时快照无效，已拒绝问答控制操作`);
-    }
-    if (snapshotArchived(snapshot)) {
-      return fail(`会话 ${agentId} 已归档，已拒绝问答控制操作`);
-    }
-    if (snapshotIsChild(snapshot)) {
-      return fail(`子会话 ${agentId} 不能执行问答控制操作；仅交互式顶层根会话可用。`);
-    }
-    if (snapshotBackground(snapshot)) {
-      return fail(`后台会话 ${agentId} 不能执行问答控制操作；仅交互式顶层根会话可用。`);
-    }
-    return { ok: true, snapshot };
+    return validateQaControlTargetSnapshot(raw, agentId);
   } catch (error) {
     return fail(`会话实时核验失败，已拒绝问答控制操作：${sanitizeText(error)}`);
   }
+}
+
+/**
+ * R203: pure guard validation over an already-refreshed fresh snapshot. submit_batch runs it inside its
+ * serialized metadata transaction so the live target check and the first authoritative read share one IPC refresh.
+ */
+export function validateQaControlTargetSnapshot(raw: unknown, agentId: string): QaGuardResult {
+  if (raw === null || raw === undefined) {
+    return fail(`会话 ${agentId} 不存在或无法核验，已拒绝问答控制操作`);
+  }
+  const snapshot = parseLiveQaAgentSnapshot(raw);
+  if (!snapshot || snapshot.id !== agentId) {
+    return fail(`会话 ${agentId} 不存在、身份不匹配或实时快照无效，已拒绝问答控制操作`);
+  }
+  if (snapshotArchived(snapshot)) {
+    return fail(`会话 ${agentId} 已归档，已拒绝问答控制操作`);
+  }
+  if (snapshotIsChild(snapshot)) {
+    return fail(`子会话 ${agentId} 不能执行问答控制操作；仅交互式顶层根会话可用。`);
+  }
+  if (snapshotBackground(snapshot)) {
+    return fail(`后台会话 ${agentId} 不能执行问答控制操作；仅交互式顶层根会话可用。`);
+  }
+  return { ok: true, snapshot };
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### R203 问答发送链路瘦身与 `agent.metadata` 减重（分支 feat/r203-sw-send-speedup，基线 v0.8.17=b00a7e40，仅推特性分支不发版）
+
+- **已终态 `sent` outbox 立即瘦身 + 有界历史**：`shared/qa-contract.ts` 允许 `sent` 摘要不携带 `queuedPayloadText`/`topicEffects`，新增 `canonicalizeQaOutboxDoc`/`slimQaOutboxSentJob` 与 `QA_OUTBOX_SENT_HISTORY_LIMIT=12`。`queued`→`sent` 结算与迟到成功收敛同一事务落盘轻量摘要（保留 `jobId/order/kind/messageId/createdAt/submittedAt/attempts/cardIds/supersededCardIds/followTopicId/payloadHash/recoveryIntentHash/replayProgressFingerprint/sentAt`），**不再持久化大体积 `queuedPayloadText`、`recovery`、`topicEffects` 等**；仅保留最近 12 条 `sent` 摘要，超出自动淘汰，`queued`/`failed` 任务完整保留且永不被该上限提前裁剪。`choices.cards` 既有结构与提交回执零改动。
+- **旧档平滑兼容自愈**：旧版含 64 条胖 `sent` 的 `session-workbench-qa-state` 严格解析兼容；`projectQaStateDoc` 成为唯一 canonical 持久化边界，旧档在下次正常写入（`get_topic` 自愈写、`mark_read`、`submit_batch` 或后台终态写）自动裁剪瘦身；字节守卫按实际将落盘的 canonical `outbox` 计算。主控长会话样例中的 86 KB outbox 预期坍缩至约 1–3 KB 量级。
+- **R184/R185/R191 幂等与恢复不变量保持**：`sent` 摘要保留 `payloadHash`/`replayProgressFingerprint`/`recoveryIntentHash`，2 秒内同文或同原始 recovery 意图重放仍合并原任务，新助手轮/水位/游标进展仍必二发；`failed`/`queued` 继续保留完整载荷、恢复快照与主题回翻快照供失败回灌、同键同字节重试与迟到收敛；前端 `compensatedByOlderSent` 改按 `payloadHash` 比较并保留旧字段回退。
+- **`submit_batch` 同步链路消除冗余刷新**：纯文字/批注路径把焦点话题解析并入原 `tx.run` 同一新鲜快照；带卡片路径由 `ChoiceStore.readSnapshotLocked` 单次刷新返回 choices+metadata+agent 快照，`ChoiceBatchStageHooks` 新增 `resolveFollowTopicId`/`onSnapshot` 并把同一快照传入 `augmentStageOne`，幂等零写早退路径也直接复用捕获的权威 QA 文档，移除写入后回退刷新。M-01 实时目标守卫（非归档/非子会话/非后台/存在且 id 匹配）改在同一事务新鲜快照上以 `validateQaControlTargetSnapshot` 执行，拒绝语义与零写盘不变；`MetadataTransactionManager` 串行锁、single-flight `BUSY`、后台 FIFO/重试/CAS 清理未动。三条路径同步刷新由旧基线 3/3/4 次降为 **1 次 refresh + 1 次 setMetadata**。
+- **先红后绿与门禁**：新增 `tests/qa/r203-outbox-slim-and-send-speedup.test.ts`（A 瘦身/有界/failed 保留/旧档自愈、B 三条同步路径单次刷新 + 内联守卫、C 轻量摘要重放幂等）；未改基线 `b00a7e40` 上红基线见仓外 `artifacts/work-r203-sw-send-speedup/logs/red-baseline.log`，修复后定向绿与全套门禁结果见 `report-r203.md`。仅迁移 R184 三处旧 `sent` 胖字段存储形态断言，功能与宿主载荷不变量断言零放宽；版本与受保护清单/发布脚本零改动。
+
 ## v0.8.17（2026-12-28）
 
 ### R191 v0.8.17 抽屉弹出即自动聚焦（分支 fix/r191-v0817-sheet-autofocus，基线 v0.8.16=80321bb5）

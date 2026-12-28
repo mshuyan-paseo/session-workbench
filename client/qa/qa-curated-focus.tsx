@@ -1040,13 +1040,17 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       // retry was already delivered; never rehydrate it as unsent input.
       const compensatedByOlderSent = qaOutbox.jobs.some(other =>
         other.order < job.order && other.status === "sent"
-        && other.messageId === job.messageId && other.queuedPayloadText === job.queuedPayloadText);
+        && other.messageId === job.messageId
+        // R203: sent jobs are lightweight summaries without queuedPayloadText; payloadHash proves identical wire bytes.
+        && ((typeof other.payloadHash === "string" && other.payloadHash === job.payloadHash)
+          || (typeof other.queuedPayloadText === "string" && typeof job.queuedPayloadText === "string"
+            && other.queuedPayloadText === job.queuedPayloadText)));
       if (newerSupersedes || cardSuperseded || compensatedByOlderSent) {
         restoredFailureJobsRef.current.add(key);
         continue;
       }
       if (qaDoc) {
-        const rolledBackUnread = job.topicEffects
+        const rolledBackUnread = (job.topicEffects ?? [])
           .filter(effect => effect.previousUnreadAssistant && qaDoc.topics[effect.topicId]?.unreadAssistant === true)
           .map(effect => effect.topicId);
         if (rolledBackUnread.length > 0) {

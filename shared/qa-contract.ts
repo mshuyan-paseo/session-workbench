@@ -43,6 +43,11 @@ export const QA_MARK_TOOL_TITLE_MAX_CODE_POINTS = 80;
 export const QA_QUEUE_RETRY_DELAYS_MS = [1000, 3000, 8000] as const;
 export const QA_OUTBOX_MAX_JOBS = 64;
 export const QA_OUTBOX_MAX_QUEUED_JOBS = 32;
+/**
+ * R203: terminal `sent` jobs are kept only as a bounded lightweight summary (idempotency/replay guard).
+ * queued/failed jobs are never evicted by this bound.
+ */
+export const QA_OUTBOX_SENT_HISTORY_LIMIT = 12;
 
 export const QA_LIMITS = {
   maxTopics: 40,
@@ -390,8 +395,11 @@ export const qaOutboxJobSchema = z.object({
   order: safePosInt,
   kind: z.enum(["cards", "text"]),
   messageId: z.string().min(1).max(300),
-  /** Exact formatted merged payload; automatic retries always resend these same bytes with the same messageId. */
-  queuedPayloadText: z.string().min(1).max(262_144),
+  /**
+   * Exact formatted merged payload; automatic retries always resend these same bytes with the same messageId.
+   * R203: required while queued/failed, stripped immediately once the job settles as `sent`.
+   */
+  queuedPayloadText: z.string().min(1).max(262_144).optional(),
   createdAt: safeNonNegInt,
   submittedAt: safeNonNegInt,
   status: z.enum(["queued", "sent", "failed"]),
@@ -408,11 +416,17 @@ export const qaOutboxJobSchema = z.object({
   followTopicId: qaTopicIdSchema.optional(),
   payloadHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   /**
+   * R203: compact SHA-256 of the raw recovery intent (followText + annotations). Queued/failed keep the full
+   * recovery snapshot; a sent summary keeps only this hash so rapid same-intent replay protection survives slimming.
+   */
+  recoveryIntentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /**
    * R184 r2 M1: post-admission QA progress fingerprint for pure-text replay deduplication. Captured for every text job
    * (even when topicEffects=[]), so any newer assistant round or document/topic progress invalidates queued/sent replay.
    */
   replayProgressFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  topicEffects: z.array(qaOutboxTopicEffectSchema).max(QA_LIMITS.maxTopics),
+  /** Required while queued/failed for exact failure rollback; stripped once settled as `sent`. */
+  topicEffects: z.array(qaOutboxTopicEffectSchema).max(QA_LIMITS.maxTopics).optional(),
   recovery: qaOutboxRecoverySchema.optional(),
   failureReason: z.string().max(500).optional(),
   sentAt: safeNonNegInt.optional(),
@@ -423,6 +437,14 @@ export const qaOutboxJobSchema = z.object({
   }
   if (job.kind === "text" && job.cardIds.length > 0) {
     ctx.addIssue({ code: "custom", path: ["cardIds"], message: "纯文字入队任务不得携带 cardIds" });
+  }
+  if (job.status !== "sent") {
+    if (job.queuedPayloadText === undefined) {
+      ctx.addIssue({ code: "custom", path: ["queuedPayloadText"], message: "未送达任务必须持久化精确待发载荷" });
+    }
+    if (job.topicEffects === undefined) {
+      ctx.addIssue({ code: "custom", path: ["topicEffects"], message: "未送达任务必须持久化主题效果快照" });
+    }
   }
   if (job.status === "sent" && job.sentAt === undefined) {
     ctx.addIssue({ code: "custom", path: ["sentAt"], message: "已送达任务必须带 sentAt" });
@@ -455,6 +477,53 @@ export type QaOutboxDoc = z.output<typeof qaOutboxDocSchema>;
 
 export function newQaOutboxDoc(agentId: string): QaOutboxDoc {
   return { version: QA_OUTBOX_SCHEMA_VERSION, agentId, nextSeq: 0, updatedAt: 0, jobs: [] };
+}
+
+/**
+ * R203 terminal sent summary. Drops every large recovery/delivery-only field while keeping the lightweight
+ * idempotency, replay-fingerprint and client-supersession witnesses. Legacy fat sent jobs are accepted by the
+ * reader and normalize through this function on the next write.
+ */
+export function slimQaOutboxSentJob(job: QaOutboxJob): QaOutboxJob {
+  if (job.status !== "sent") return job;
+  // Typed construction only: every persistence boundary validates the full document once after projection.
+  return {
+    jobId: job.jobId,
+    order: job.order,
+    kind: job.kind,
+    messageId: job.messageId,
+    createdAt: job.createdAt,
+    submittedAt: job.submittedAt,
+    status: "sent",
+    attempts: job.attempts,
+    cardIds: [...job.cardIds],
+    ...(job.supersededCardIds !== undefined && job.supersededCardIds.length > 0 ? { supersededCardIds: [...job.supersededCardIds] } : {}),
+    ...(job.followTopicId !== undefined ? { followTopicId: job.followTopicId } : {}),
+    ...(job.payloadHash !== undefined ? { payloadHash: job.payloadHash } : {}),
+    ...(job.recoveryIntentHash !== undefined ? { recoveryIntentHash: job.recoveryIntentHash } : {}),
+    ...(job.replayProgressFingerprint !== undefined ? { replayProgressFingerprint: job.replayProgressFingerprint } : {}),
+    sentAt: job.sentAt!,
+  };
+}
+
+/**
+ * R203 canonical outbox projection used by every persistence write: slim every `sent` job and retain only the
+ * most recent bounded sent summaries. queued/failed jobs are preserved verbatim and never evicted here.
+ */
+export function canonicalizeQaOutboxDoc(doc: QaOutboxDoc): QaOutboxDoc {
+  const sent = doc.jobs.filter(job => job.status === "sent");
+  let keepSentIds: Set<string> | null = null;
+  if (sent.length > QA_OUTBOX_SENT_HISTORY_LIMIT) {
+    const ranked = sent.slice().sort((a, b) => {
+      const sentDiff = (b.sentAt ?? 0) - (a.sentAt ?? 0);
+      return sentDiff !== 0 ? sentDiff : b.order - a.order;
+    });
+    keepSentIds = new Set(ranked.slice(0, QA_OUTBOX_SENT_HISTORY_LIMIT).map(job => job.jobId));
+  }
+  const jobs = doc.jobs
+    .filter(job => job.status !== "sent" || keepSentIds === null || keepSentIds.has(job.jobId))
+    .map(job => job.status === "sent" ? slimQaOutboxSentJob(job) : job);
+  return { ...doc, jobs };
 }
 
 /* ------------------- R184 amendment: private plugin-only state contract ------------------- */
@@ -559,7 +628,7 @@ export function projectQaStateDoc(agentId: string, doc: QaDoc, outbox: QaOutboxD
     updatedAt: Math.max(0, Math.trunc(updatedAt)),
     readUpToSeq: Math.max(0, Math.trunc(doc.readUpToSeq ?? 0)),
     topics,
-    outbox: outbox === null ? null : qaOutboxDocSchema.parse(outbox),
+    outbox: outbox === null ? null : canonicalizeQaOutboxDoc(outbox),
   });
 }
 

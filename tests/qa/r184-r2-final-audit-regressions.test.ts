@@ -166,7 +166,8 @@ test("R184-r2-M1b 纯文字 effects=[] 且首任务刚 sent（2 秒实钟窗口�
     }, 1500, "first pure text sent");
     const wallSentAt = Date.now();
     assert.equal(sends, 1);
-    assert.deepEqual(firstSent.state.outbox.jobs[0].topicEffects, [], "precondition: sent job has zero topicEffects");
+    assert.equal("topicEffects" in firstSent.state.outbox.jobs[0], false, "R203 precondition: sent summary strips topicEffects; replay guard relies on the retained progress fingerprint");
+    assert.match(String(firstSent.state.outbox.jobs[0].replayProgressFingerprint), /^[a-f0-9]{64}$/);
 
     await appendNewRoundOnSameTopic(h, "t-r2-m1-sent", "主控新回答：2 秒窗口内到达的新轮次。");
     const advanced = readWorking(h);
