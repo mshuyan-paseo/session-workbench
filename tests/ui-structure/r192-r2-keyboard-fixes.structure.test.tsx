@@ -9,12 +9,13 @@ import { CHOICES_METADATA_KEY, type ChoicesDoc, type StoredChoiceCard } from "..
 import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
 
 /**
- * R192 独立终审 2 项必修回归锁（先红后绿）：
+ * R192 独立终审 2 项必修回归锁（R193/REQ-96 设计变更迁移）：
  *  - 必修 1：原文异步到达或上方内容增高把已聚焦的卡片输入框整体推到键盘下方时，
  *    只要输入框仍聚焦且键盘弹起，必须重新滚回可见；用户正在手动滚动（拖拽/滚轮）时绝不抢滚动。
- *  - 必修 2：iOS 键盘弹起时底部安全区（约 34px）只计一次，绝不与完整键盘高度重复叠加；
- *    支持宿主 layout.safeAreaInsets.bottom、原生容器 measureInWindow 实测底边距与 runtime.safeAreaBottom，
- *    且当外层撤掉安全区或已收缩时动态收敛，不误伤全屏零安全区与 Android。
+ *    迁移到移动 Web visualViewport 路径（fakeViewportWindow）驱动——同一套滚动跟随几何在 Web 仍生效。
+ *  - 必修 2：旧 iOS 底部安全区只计一次的原生 measureInWindow/safeAreaInsets 机制已随 R193 移除
+ *    （原生键盘/安全区交宿主 SDK Modal 抽屉）。改为断言 Web 不双倍顶起不变量（根高已等于 vv.height →
+ *    paddingBottom 0），并补充原生新契约：根 paddingBottom 在键盘弹起时恒 0（安全区由宿主负责）。
  */
 
 const theme = {
@@ -25,7 +26,6 @@ const theme = {
   },
   fontSize: { base: 14, sm: 12, lg: 16 },
 } as any;
-const iosLayout = { compact: true, platform: "ios" } as any;
 const host = { id: "host-r192-r2", label: "Host R192 R2" } as any;
 const NOW = Date.now();
 
@@ -45,6 +45,33 @@ function fakeKeyboard() {
     },
     emit(name: string, event: any) { for (const fn of [...(listeners.get(name) ?? [])]) fn(event); },
     count() { let total = 0; for (const set of listeners.values()) total += set.size; return total; },
+  };
+}
+
+/** R193 迁移：移动 Web visualViewport 替身（setKeyboard 收缩 vv.height 并触发 resize/scroll；listenerCount 供卸载释放断言）。 */
+function fakeViewportWindow(initial = 844) {
+  const vvListeners = new Set<(event?: any) => void>();
+  const winListeners = new Set<(event?: any) => void>();
+  const vv = {
+    height: initial,
+    offsetTop: 0,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.delete(fn); },
+  };
+  const win = {
+    innerHeight: initial,
+    visualViewport: vv,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.delete(fn); },
+  };
+  return {
+    win,
+    setKeyboard(h: number) {
+      vv.height = initial - h;
+      for (const fn of [...vvListeners]) fn();
+      for (const fn of [...winListeners]) fn();
+    },
+    listenerCount: () => vvListeners.size + winListeners.size,
   };
 }
 
@@ -111,17 +138,16 @@ interface ScrollCall { kind: "scrollTo" | "scrollToEnd"; x?: number; y?: number;
 async function mountFocus(options: {
   layout?: any;
   keyboardRuntime?: any;
-  measureRootInWindow?: () => { x: number; y: number; width: number; height: number } | null;
 } = {}) {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-  // v0.8.13: keep actual Platform.OS and the injected keyboard runtime on the same native platform.
-  // The old suite injected native iOS events while Platform.OS stayed "web", masking the real iOS branch.
-  Platform.OS = options.keyboardRuntime?.platform === "android" ? "android" : "ios";
+  // R193 迁移：Platform.OS 与注入 runtime.platform 对齐（web 走 visualViewport 内联输入；ios/android 走宿主抽屉入口）。
+  const platform = options.keyboardRuntime?.platform === "android" ? "android" : options.keyboardRuntime?.platform === "web" ? "web" : "ios";
+  Platform.OS = platform;
   const calls: ScrollCall[] = [];
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(h(QaCuratedFocusScreen, {
-      agentId: "a1", params: { agentId: "a1" }, theme, layout: options.layout ?? iosLayout, host,
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: options.layout ?? { compact: true, platform }, host,
       navigation: { openAgent: () => {}, openWorkspace: () => {} }, openScreen: () => {},
       ...(options.keyboardRuntime ? { keyboardInsetRuntime: options.keyboardRuntime } : {}),
     } as any), {
@@ -130,14 +156,6 @@ async function mountFocus(options: {
           return {
             scrollTo: (opts: any) => { calls.push({ kind: "scrollTo", x: opts?.x ?? 0, y: opts?.y ?? 0, animated: opts?.animated }); },
             scrollToEnd: (opts: any) => { calls.push({ kind: "scrollToEnd", animated: opts?.animated }); },
-          };
-        }
-        if (element?.props?.testID === "qa-focus-screen" && options.measureRootInWindow) {
-          return {
-            measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => {
-              const rect = options.measureRootInWindow?.();
-              if (rect) cb(rect.x, rect.y, rect.width, rect.height);
-            },
           };
         }
         return {};
@@ -172,11 +190,11 @@ function seedTwoEntriesWithCard() {
   };
 }
 
-test("R192 必修 1：原文异步到达或上方内容增高把已聚焦卡片整体推到键盘下方时自动重滚回可见；用户手动滚动期间绝不抢滚动", async () => {
-  const keyboard = fakeKeyboard();
+test("R192 必修 1（Web visualViewport，R193 迁移）：原文异步到达或上方内容增高把已聚焦卡片整体推到键盘下方时自动重滚回可见；用户手动滚动期间绝不抢滚动", async () => {
+  const vp = fakeViewportWindow(844);
   seedTwoEntriesWithCard();
   const { renderer, calls } = await mountFocus({
-    keyboardRuntime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 },
+    keyboardRuntime: { platform: "web", windowObject: vp.win },
   });
   const root = hostNode(renderer, "qa-focus-screen");
   const scroll = hostNode(renderer, "qa-focus-scroll");
@@ -193,7 +211,7 @@ test("R192 必修 1：原文异步到达或上方内容增高把已聚焦卡片�
   const noteInput = allByLabel(renderer, "补充说明")[0]!;
   expect(noteInput).toBeTruthy();
   await act(async () => { noteInput.props.onFocus({}); });
-  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
+  await act(async () => { vp.setKeyboard(336); });
   await waitFrames();
   calls.length = 0;
 
@@ -247,48 +265,49 @@ test("R192 必修 1：原文异步到达或上方内容增高把已聚焦卡片�
   expect(calls.filter(c => c.kind === "scrollTo").length, "用户重新聚焦后恢复滚回输入框可见").toBeGreaterThan(0);
 
   await act(async () => { renderer.unmount(); });
-  expect(keyboard.count()).toBe(0);
+  expect(vp.listenerCount()).toBe(0);
 });
 
-test("R192 必修 2：iOS 键盘弹起时底部安全区（~34px）只计一次，绝不与键盘高度重复叠加；外层撤回安全区时动态归回完整键盘高", async () => {
-  // 场景 1：真实 iOS SafeAreaView 壳（windowHeight=844，顶部 91px + 容器 719px → 底边 810，离物理屏底已留 34px 安全区）。
-  const keyboard = fakeKeyboard();
+test("R192 必修 2（R193 迁移）：Web 根高已等于 vv.height 时不双倍顶起（alreadyAdjusted→0）；原生安全区/键盘交宿主抽屉，根 paddingBottom 恒 0", async () => {
+  // Web 不双倍顶起不变量：键盘弹起 336 时根未收缩 → 补 336；宿主/浏览器已把根收缩到 508（==vv.height 844-336）→ 归零不重复叠加。
+  const vp = fakeViewportWindow(844);
   seedTwoEntriesWithCard();
-  let containerRect = { x: 0, y: 91, width: 390, height: 719 };
   const mounted = await mountFocus({
-    layout: iosLayout,
-    keyboardRuntime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 },
-    measureRootInWindow: () => containerRect,
+    keyboardRuntime: { platform: "web", windowObject: vp.win },
   });
   const root = hostNode(mounted.renderer, "qa-focus-screen");
-  await layoutNode(root, 0, 719);
+  await layoutNode(root, 0, 844);
   expect(rootPaddingBottom(mounted.renderer)).toBe(0);
 
-  // 键盘弹起 336px（screenY=508，已包含底部 34px Home Indicator）：
-  // 因为外层已占 34px 底部安全区，根 paddingBottom 必须只补 336 - 34 = 302px，而不是 336px（避免多出 34px 空白）。
-  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-  expect(rootPaddingBottom(mounted.renderer), "iOS 外层已留 34px 安全区时，paddingBottom 应为 336 - 34 = 302，只计一次安全区").toBe(302);
+  await act(async () => { vp.setKeyboard(336); });
+  expect(rootPaddingBottom(mounted.renderer), "根未收缩时按真实遮挡补 336").toBe(336);
 
-  // 场景 2：若外层 SafeAreaView 在键盘弹起后自己撤回 34px 安全区（容器扩到底边 844），再次 onLayout 测量 bottomGap=0，
-  // 此时 paddingBottom 应自动变为完整 336px，不会让底栏沉进键盘 34px。
-  containerRect = { x: 0, y: 91, width: 390, height: 753 };
-  await layoutNode(root, 0, 753);
-  expect(rootPaddingBottom(mounted.renderer), "外层撤回安全区后底边贴屏底，paddingBottom 恢复完整 336px").toBe(336);
+  // 根高度已经与 vv.height(508) 一致 → 布局已自行收缩，不再重复叠加 padding（不双倍顶起）。
+  await layoutNode(root, 0, 508);
+  expect(rootPaddingBottom(mounted.renderer), "根高已等于 vv.height 时 paddingBottom=0，不双倍顶起").toBe(0);
 
-  await act(async () => { keyboard.emit("keyboardWillHide", {}); });
+  // 键盘收起：可视视口恢复全高 → 立即归零。
+  await act(async () => { vp.setKeyboard(0); });
   expect(rootPaddingBottom(mounted.renderer)).toBe(0);
   await act(async () => { mounted.renderer.unmount(); });
+  expect(vp.listenerCount()).toBe(0);
 
-  // 场景 3：宿主通过 layout.safeAreaInsets.bottom=34 显式传入底部安全区（即使无 measureInWindow）也同样只计一次。
+  // 原生新契约：底部安全区与键盘避让均由宿主 SDK Modal 抽屉负责，插件根不再让位——
+  // 即使注入真实键盘事件与收缩布局，根 paddingBottom 仍恒 0，且不订阅公开 RN Keyboard。
   resetHarness();
-  const keyboard2 = fakeKeyboard();
   seedTwoEntriesWithCard();
-  const mounted2 = await mountFocus({
-    layout: { compact: true, platform: "ios", safeAreaInsets: { bottom: 34 } },
-    keyboardRuntime: { platform: "ios", keyboard: keyboard2, windowObject: null, windowHeight: 844, screenHeight: 844 },
+  const keyboard = fakeKeyboard();
+  const native = await mountFocus({
+    keyboardRuntime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 },
   });
-  await layoutNode(hostNode(mounted2.renderer, "qa-focus-screen"), 0, 719);
-  await act(async () => { keyboard2.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-  expect(rootPaddingBottom(mounted2.renderer), "layout.safeAreaInsets.bottom=34 只计一次安全区 -> 302px").toBe(302);
-  await act(async () => { mounted2.renderer.unmount(); });
+  const nativeRoot = hostNode(native.renderer, "qa-focus-screen");
+  await layoutNode(nativeRoot, 0, 719);
+  expect(rootPaddingBottom(native.renderer)).toBe(0);
+  expect(keyboard.count()).toBe(0);
+  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
+  expect(rootPaddingBottom(native.renderer), "原生安全区/键盘交宿主，根 paddingBottom 恒 0").toBe(0);
+  await layoutNode(nativeRoot, 0, 508);
+  expect(rootPaddingBottom(native.renderer)).toBe(0);
+  await act(async () => { native.renderer.unmount(); });
+  expect(keyboard.count()).toBe(0);
 });

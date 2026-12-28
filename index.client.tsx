@@ -19,6 +19,7 @@ import { goalPillLabel, goalPillSlot, goalPillTitle, useGoalRuntime, useGoalView
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
 import { registerQaV3 } from './client/qa/index.ts';
+import { DiagnosticsSettingsScreen } from './client/settings/diagnostics-settings.tsx';
 
 /** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
 function RequirementPill({ agentId, openPopover }: PluginComposerPillItemProps) {
@@ -93,6 +94,10 @@ export default function contribute(client: PluginClientContext) {
     },
   };
   const removers = [
+    // R193 诊断设置页（REQ-95）：键盘诊断信标开关（默认关闭）。方案A为原生无条件完整实现，无开关。
+    ...(typeof (client as any).addSettingsScreen === 'function'
+      ? [(client as any).addSettingsScreen({ id: 'diagnostics', title: '诊断', icon: 'Bug', Component: DiagnosticsSettingsScreen })]
+      : []),
     client.addAttachmentSource({
       id: ANNOTATION_SOURCE_ID,
       title: '聊天批注',

@@ -201,7 +201,9 @@ describe("胶囊注册与清理", () => {
     // 派单 223（R81）：宿主按注册顺序渲染胶囊——待确认 → 批注 → 目标（停下位）→ 需求 → 目标（末位）。
     // 正常态目标只在末位渲染；目标不会自己继续时只在停下位渲染（同一工厂、两个注册位置，任一时刻至多一枚）。
     expect(calls).toEqual([
-
+      // R193 契约更新依据：新增官方 addSettingsScreen「诊断与原型」页（键盘信标/方案A两个默认关闭开关），
+      // 注册在 removers 首位并纳入统一 cleanup；其余注册顺序与胶囊顺序不变。
+      "addSettingsScreen",
       "addAttachmentSource",
       // R145：问答 v3 注册官方胶囊 choices-pending + 全屏专注页 addScreen + 主会话底部轻提示 addChatFooterItem。
       "addComposerPillItem", "addScreen", "addChatFooterItem",

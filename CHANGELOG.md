@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### R193 止损重设计原型（分支 fix/r191-kb-redesign，基线 v0.8.13，未发版）
+
+- **根因调查**（官方 Paseo v0.22.4 + RNKC 1.21.12 + RN 0.86.3 只读源码，file:line 见仓外报告）：插件 `react-native` 为真模块（evaluate.ts 描述符转发，Keyboard 未做桩）；插件 screen 为普通 stack push（无 formSheet/modal，父链 flex 约束，padding 不会被吞）；宿主根部 RNKC KeyboardProvider 在位，但宿主主聊天自身从不消费 RN Keyboard 事件（走 RNKC+Reanimated 原生驱动），源码层面未发现 RNKC 阻断 RN 事件派发；移动端 bundle 每次连接从所连 daemon 新鲜拉取、按内容同一性复用、无持久缓存。真机上事件是否到达插件、手机实际加载的包 revision 与所连主机：未证实，由信标取证。
+- **键盘诊断信标（REQ-95，默认关闭）**：设置「诊断与原型」页开启后，专注页把客户端构建标识（shared/build-info.ts）、Platform.OS、每个公开 RN Keyboard 事件（名称/height/screenY/时间）、根与底栏 onLayout、window 尺寸、hook 解析结果经新增 `mobile.keyboard.beacon` RPC 写插件日志；严格白名单键、脱敏、客户端+服务端双重限频；旧正式包无信标代码，开启后仍零日志即证明手机在跑旧客户端包。
+- **方案 A 完整实现（REQ-96，用户 c-120 拍板）**：原生 iOS/Android 问答底栏与卡片备注/回答输入保持外观只作入口，点按打开 SDK Modal 底部抽屉（宿主 Gorhom keyboardBehavior=extend/restore 契约），抽屉内 SDK TextInput 编辑同一草稿，图片/批注/发送按原功能保留，抽屉关闭再打开草稿不丢；发送仍走唯一 submit_batch/followUp，outbox/幂等/图片/批注/重试/自动回主语义零变化；卡片结构化提交（cardId/actionId/selectedIds/note）不变。桌面/移动 Web 保持 v0.8.13 内联输入不变（方案A仅原生，无开关）。批注编辑器 editor-modal.tsx 已核实为同机制真机先例。
+- **清理 useKeyboardInset 原生-only 分支**：移除原生 RN Keyboard/Dimensions 订阅、原生几何/pre-shrink、measureInWindow 安全区推断；原生恒零避让（键盘交宿主抽屉）；移动 Web visualViewport 路径逐字保留。被 intentional 移除的原生根 padding 旧断言按 REQ-94→REQ-96 接替先例迁移（几何/滚动断言迁到仍存活的 web 路径，原生-only 断言改新原生契约），web 与其余套件断言零删除零放宽。
+- 测试：新增 Node 信标契约/限频/脱敏 4 条、结构 7 条、真实 Edge 移动视口 9 条（原生通道浅/深抽屉前后四截图 + 卡片结构化提交 + 草稿不丢 + web 零回归 + legacy 语义保留 + 信标开/关）；先红后绿日志在仓外 logs/。
+
 ## v0.8.13（2026-12-28）
 
 ### R191 iOS 真机回归：固定底部输入统一改用公开 RN Keyboard 真实 frame 高度

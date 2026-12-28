@@ -44,11 +44,12 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 13, "242-SW 热修补齐正式入口需求 live 后共 13 个 RPC 与订阅（需求 control+live/目标含内部 goal.wake/批注/R48 多选卡片/R122+R145 问答）");
-  assert.equal(f.settings.length, 1, "R186：仍经官方 registerSettings 保留同一宿主设置定义（schema 为空对象）");
+  assert.equal(f.handlers.length, 14, "R193 新增 mobile.keyboard.beacon 后共 14 个 RPC 与订阅（需求 control+live/目标含内部 goal.wake/批注/R48 多选卡片/R122+R145 问答/R193 键盘信标）");
+  assert.equal(f.settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
   assert.equal(f.settings[0].id, "session-workbench");
-  assert.deepEqual(f.settings[0].schema.parse({}), {}, "R186：已退役唯一开关，默认设置不再产出任何字段");
-  assert.deepEqual(f.settings[0].schema.parse({ askWithoutCardGuard: false }), {}, "旧设置中的 askWithoutCardGuard 字段被安全忽略、升级不报错");
+  // R193 契约更新依据：新增两个默认关闭的原型开关（keyboardBeacon/composerSheet），additive 默认值字段，旧存储 {} 安全解析为双 false。
+  assert.deepEqual(f.settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关（方案A为原生无条件完整实现，无开关）");
+  assert.deepEqual(f.settings[0].schema.parse({ askWithoutCardGuard: false }), { keyboardBeacon: false }, "旧设置中的 askWithoutCardGuard 字段被安全忽略、升级不报错");
   await cleanup();
   for (const name of ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after", "workspace.archive.before"]) {
     assert.ok(f.removed.includes(name), `dispose 必须解除 ${name}`);

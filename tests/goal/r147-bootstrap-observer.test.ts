@@ -64,7 +64,8 @@ test("147-S/B1-S3 自举只调用内部 goal.wake：首次失败退避恢复；�
   const wake = async () => { wakeCalls += 1; if (wakeCalls === 1) throw new Error("daemon restarting"); const h = f.handlers.get("session-workbench.goal.wake"); assert.equal(typeof h, "function", "goal.wake RPC 已注册"); bound = await h!({}, { paseo }); return bound; };
   const cleanup = contribute(f.server as any, { wake, setTimer: clock.setTimer, clearTimer: clock.clearTimer, log: l => logs.push(l) });
   assert.equal(f.handlers.has("session-workbench.goal.wake"), true); assert.equal(goalWakeRpc.input.safeParse({}).success, true); assert.equal(goalWakeRpc.input.safeParse({ text: "x" }).success, false);
-  assert.equal(f.handlers.size, 13, "242-SW 热修补齐正式入口需求 live 后共 13 个；不暴露客户端发送入口");
+  // R193 契约更新依据：新增 mobile.keyboard.beacon 信标 RPC（13→14）；仍不暴露客户端发送入口。
+  assert.equal(f.handlers.size, 14, "R193 新增键盘信标后共 14 个；不暴露客户端发送入口");
   await flush(); assert.equal(wakeCalls, 1, "贡献后异步首次自举"); assert.ok(logs.length === 1 && logs[0]!.includes("将退避重试"), "首次失败记一次脱敏日志");
   clock.advance(500); await flush(); assert.equal(wakeCalls, 2, "0.5秒后恢复重试"); assert.equal(bound, true);
   await flush(); assert.equal(calls.goalList, 2, "startObservation + startupScan 各列一次，无重复绑定/扫描"); assert.equal(calls.send, 0, "唤醒路径不发消息"); assert.equal(calls.setMetadata, 0, "唤醒路径不读写元数据");

@@ -3,6 +3,7 @@ import { Platform, Pressable, Text, View, type ScrollView as NativeScrollView } 
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { ChoiceNoteSheet } from "./choice-note-sheet.tsx";
 import { actionSubmitsSelections, choicesRpc, findExplicitSecondaryAction, isLocalDeferPlaceholder, SELECT_ALL_THRESHOLD, type ChoiceCardInput, type ChoiceCardView, type ChoiceItem, type ChoiceSubmission } from "../../shared/choices.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { useMultilineInputAutosize } from "../qa/use-multiline-input-autosize.ts";
@@ -180,6 +181,11 @@ export interface QaFocusCardController {
  * - 未提交草稿存客户端运行时内存 Map（按 hostId:agentId:cardId），提交成功/撤回/过期/归档才清理。
  */
 export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, theme, layout, maxHeight, onSubmitted, submitChoice, hideActionBar, plainChrome, focusControllerRef, onFocusStateChange, onInputFocus, onInputBlur, onDraftChange, willSubmitWithComposer }: ChoiceCardSurfaceProps) {
+  // R193 方案A（REQ-96 原型，默认关闭）：备注/回答输入成为抽屉入口，编辑同一份 draft-store 草稿；
+  // 结构化提交（cardId/actionId/selectedIds/note）仍由卡片动作或专注页唯一底栏发送，语义零变化。
+  // R193 方案A：仅原生 iOS/Android 备注/回答走抽屉；桌面/移动 Web 保持内联输入。
+  const noteSheetEnabled = Platform.OS === "ios" || Platform.OS === "android";
+  const [noteSheetOpen, setNoteSheetOpen] = useState(false);
   const call = useRpc(choicesRpc);
   const mode = view.mode ?? "multi";
   const draftKey = choiceDraftKey(hostId, agentId, view.cardId || `preview-${testID}`);
@@ -860,36 +866,56 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
               contentContainerStyle={{ paddingHorizontal: 8, gap: 8 }}
             >
               {quickItems}
-              <TextInput
-                accessibilityLabel="回答内容"
-                multiline
-                ref={textAutosize.setRef}
-                scrollEnabled={textAutosize.scrollEnabled}
-                onContentSizeChange={handleTextInputContentSizeChange}
-                onFocus={handleTextInputFocus}
-                onBlur={handleTextInputBlur}
-                value={textValue}
-                onChangeText={value => patchDraft(current => ({ ...current, text: String(value ?? "") }))}
-                editable={interactiveNow && !busy}
-                placeholder={view.notePlaceholder ?? "输入你的回答…"}
-                placeholderTextColor={c.foregroundMuted}
-                maxLength={4000}
-                style={{
-                  minHeight: compact ? 88 : 72,
-                  ...textAutosize.style,
-                  color: c.foreground,
-                  fontSize: base,
-                  lineHeight: lineH,
-                  borderWidth: 1,
-                  borderColor: c.border,
-                  borderRadius: focusMode ? 10 : 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: compact ? 10 : 8,
-                  textAlignVertical: "top",
-                  backgroundColor: focusMode ? c.surface1 : c.surface0,
-                  opacity: interactiveNow && !busy ? 1 : 0.65,
-                }}
-              />
+              {noteSheetEnabled ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="回答内容"
+                  disabled={!interactiveNow || busy}
+                  onPress={() => setNoteSheetOpen(true)}
+                  style={{
+                    minHeight: compact ? 88 : 72,
+                    borderWidth: 1, borderColor: c.border, borderRadius: focusMode ? 10 : 8,
+                    paddingHorizontal: 10, paddingVertical: compact ? 10 : 8,
+                    backgroundColor: focusMode ? c.surface1 : c.surface0,
+                    opacity: interactiveNow && !busy ? 1 : 0.65,
+                  }}
+                >
+                  <Text numberOfLines={3} style={{ color: textValue.trim().length > 0 ? c.foreground : c.foregroundMuted, fontSize: base, lineHeight: lineH }}>
+                    {textValue.trim().length > 0 ? textValue : (view.notePlaceholder ?? "输入你的回答…")}
+                  </Text>
+                </Pressable>
+              ) : (
+                <TextInput
+                  accessibilityLabel="回答内容"
+                  multiline
+                  ref={textAutosize.setRef}
+                  scrollEnabled={textAutosize.scrollEnabled}
+                  onContentSizeChange={handleTextInputContentSizeChange}
+                  onFocus={handleTextInputFocus}
+                  onBlur={handleTextInputBlur}
+                  value={textValue}
+                  onChangeText={value => patchDraft(current => ({ ...current, text: String(value ?? "") }))}
+                  editable={interactiveNow && !busy}
+                  placeholder={view.notePlaceholder ?? "输入你的回答…"}
+                  placeholderTextColor={c.foregroundMuted}
+                  maxLength={4000}
+                  style={{
+                    minHeight: compact ? 88 : 72,
+                    ...textAutosize.style,
+                    color: c.foreground,
+                    fontSize: base,
+                    lineHeight: lineH,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                    borderRadius: focusMode ? 10 : 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: compact ? 10 : 8,
+                    textAlignVertical: "top",
+                    backgroundColor: focusMode ? c.surface1 : c.surface0,
+                    opacity: interactiveNow && !busy ? 1 : 0.65,
+                  }}
+                />
+              )}
             </ScrollView>
             {moreSlot}
           </View>
@@ -976,36 +1002,56 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
           {view.allowNote ? (
             <View style={{ gap: 4, flexShrink: 0 }}>
               <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>{isSingle ? "补充说明（可选）" : "补充说明（可选）"}</Text>
-              <TextInput
-                accessibilityLabel="补充说明"
-                multiline
-                ref={noteAutosize.setRef}
-                scrollEnabled={noteAutosize.scrollEnabled}
-                onContentSizeChange={noteAutosize.onContentSizeChange}
-                onFocus={onInputFocus}
-                onBlur={onInputBlur}
-                value={noteValue}
-                onChangeText={value => patchDraft(current => ({ ...current, note: String(value ?? "") }))}
-                editable={interactiveNow && !busy}
-                placeholder={view.notePlaceholder ?? "补充说明（可选）"}
-                placeholderTextColor={c.foregroundMuted}
-                maxLength={4000}
-                style={{
-                  minHeight: compact ? 60 : 52,
-                  ...noteAutosize.style,
-                  color: c.foreground,
-                  fontSize: base,
-                  lineHeight: lineH,
-                  borderWidth: 1,
-                  borderColor: c.border,
-                  borderRadius: focusMode ? 10 : 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: compact ? 8 : 6,
-                  textAlignVertical: "top",
-                  backgroundColor: focusMode ? c.surface1 : c.surface0,
-                  opacity: interactiveNow && !busy ? 1 : 0.65,
-                }}
-              />
+              {noteSheetEnabled ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="补充说明"
+                  disabled={!interactiveNow || busy}
+                  onPress={() => setNoteSheetOpen(true)}
+                  style={{
+                    minHeight: compact ? 60 : 52,
+                    borderWidth: 1, borderColor: c.border, borderRadius: focusMode ? 10 : 8,
+                    paddingHorizontal: 10, paddingVertical: compact ? 8 : 6,
+                    backgroundColor: focusMode ? c.surface1 : c.surface0,
+                    opacity: interactiveNow && !busy ? 1 : 0.65,
+                  }}
+                >
+                  <Text numberOfLines={3} style={{ color: noteValue.trim().length > 0 ? c.foreground : c.foregroundMuted, fontSize: base, lineHeight: lineH }}>
+                    {noteValue.trim().length > 0 ? noteValue : (view.notePlaceholder ?? "补充说明（可选）")}
+                  </Text>
+                </Pressable>
+              ) : (
+                <TextInput
+                  accessibilityLabel="补充说明"
+                  multiline
+                  ref={noteAutosize.setRef}
+                  scrollEnabled={noteAutosize.scrollEnabled}
+                  onContentSizeChange={noteAutosize.onContentSizeChange}
+                  onFocus={onInputFocus}
+                  onBlur={onInputBlur}
+                  value={noteValue}
+                  onChangeText={value => patchDraft(current => ({ ...current, note: String(value ?? "") }))}
+                  editable={interactiveNow && !busy}
+                  placeholder={view.notePlaceholder ?? "补充说明（可选）"}
+                  placeholderTextColor={c.foregroundMuted}
+                  maxLength={4000}
+                  style={{
+                    minHeight: compact ? 60 : 52,
+                    ...noteAutosize.style,
+                    color: c.foreground,
+                    fontSize: base,
+                    lineHeight: lineH,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                    borderRadius: focusMode ? 10 : 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: compact ? 8 : 6,
+                    textAlignVertical: "top",
+                    backgroundColor: focusMode ? c.surface1 : c.surface0,
+                    opacity: interactiveNow && !busy ? 1 : 0.65,
+                  }}
+                />
+              )}
             </View>
           ) : null}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
@@ -1108,6 +1154,23 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         </View>
       ) : null}
       {error && !focusMode ? <Text style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH, flexShrink: 0 }}>{error}</Text> : null}
+      {noteSheetEnabled ? (
+        <ChoiceNoteSheet
+          open={noteSheetOpen}
+          onOpenChange={(open) => {
+            setNoteSheetOpen(open);
+            if (open) onInputFocus?.();
+            else onInputBlur?.();
+          }}
+          theme={theme}
+          label={isText ? "回答内容" : "补充说明"}
+          value={isText ? textValue : noteValue}
+          onChange={value => patchDraft(current => ({ ...current, ...(isText ? { text: value } : { note: value }) }))}
+          editable={interactiveNow && !busy}
+          placeholder={view.notePlaceholder ?? (isText ? "输入你的回答…" : "补充说明（可选）")}
+          testID={isText ? "choice-text-sheet-input" : "choice-note-sheet-input"}
+        />
+      ) : null}
     </View>
   );
 }

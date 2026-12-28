@@ -5,10 +5,16 @@ import { renderStructure, unmountStructure } from "../../scripts/ui-structure/st
 import { useKeyboardInset } from "../../client/qa/qa-focus";
 
 /**
- * R2 真实 Hook 回归（Vitest ui-structure，React 真实渲染 + 注入 fake Keyboard/Dimensions 通道）：
- *  - F-02：竖屏 844→旋转 390 后立即重算基准并继续为真正键盘遮挡补 padding；小窗 600→大窗 844（含固定顶栏）基准跟随。
- *  - F-03：Android adjustResize 先 onLayout(844→544) 后 keyboardDidShow(300) 不双倍顶起；经典顺序反之亦然；超时无键盘事件才收敛。
- *  - S-02：willHide 后尾随离屏 willChangeFrame{height:336,screenY:844} 不重新激活 padding。
+ * R2 真实 Hook 回归（Vitest ui-structure，React 真实渲染 + 注入 fake Keyboard/Dimensions 通道；R193/REQ-96 迁移）。
+ *
+ * 旧 F-02（Dimensions resize 重算基准）、F-03（Android adjustResize pre-shrink 保留基准/超时收敛）、
+ * S-02（willHide 后尾随离屏 frame 去重）都是原生专用机制，已随 R193 清理：原生 iOS/Android 键盘避让交宿主
+ * SDK Modal 抽屉，useKeyboardInset 恒返回零避让、不订阅公开 RN Keyboard/Dimensions、onLayout 不再记录原生几何。
+ * 本文件改为：
+ *  - 原生新契约：恒零避让，注入的 keyboard/Dimensions/onLayout 全部无效，零监听无泄漏；
+ *  - 在仍然生效的移动 Web visualViewport 路径上保留等价覆盖：旋转/改窗后按真实遮挡补 padding（F-02 等价）、
+ *    根高已等于 vv.height 时 alreadyAdjusted 不双倍顶起（F-03 等价）、40px 阈值以下不误抬（超时收敛等价）、
+ *    收起后尾随全高 frame 不重激活、真实再遮挡仍抬起（S-02 等价）。
  */
 function fakeKeyboard() {
   const listeners = new Map<string, Set<(event: any) => void>>();
@@ -39,6 +45,34 @@ function fakeWindowResize(initialHeight: number) {
     get activeSubscriptions() { return subscriptions; },
   };
 }
+/**
+ * R193 迁移：移动 Web visualViewport 替身。setKeyboard(h) 把 vv.height 收缩到 initial-h 并触发 resize/scroll
+ * （及 window resize）；rotate(nextInner, keyboardH) 同步改变 window.innerHeight 与 vv.height（保持遮挡 keyboardH），
+ * 用于在 Web 路径复现旋转/改窗几何；listenerCount 供卸载释放断言。
+ */
+function fakeViewportWindow(initial = 844) {
+  const vvListeners = new Set<(event?: any) => void>();
+  const winListeners = new Set<(event?: any) => void>();
+  const vv = {
+    height: initial,
+    offsetTop: 0,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.delete(fn); },
+  };
+  const win = {
+    innerHeight: initial,
+    visualViewport: vv,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.delete(fn); },
+  };
+  const fire = () => { for (const fn of [...vvListeners]) fn(); for (const fn of [...winListeners]) fn(); };
+  return {
+    win,
+    setKeyboard(h: number) { vv.height = initial - h; fire(); },
+    rotate(nextInner: number, keyboardH: number) { win.innerHeight = nextInner; vv.height = nextInner - keyboardH; fire(); },
+    listenerCount: () => vvListeners.size + winListeners.size,
+  };
+}
 let latestHook: any = null;
 function HookProbe({ runtime }: { runtime: any }) {
   latestHook = useKeyboardInset(runtime);
@@ -48,78 +82,97 @@ const callLayout = async (height: number) => {
   await act(async () => { latestHook.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } }); });
 };
 
-test("R2 hook F-02 窗口高度变化: 竖屏844→旋转390 后基准立即390并继续补真实键盘300；小窗600→大窗844（固定顶栏）基准跟随", async () => {
+test("R2 hook F-02（R193 迁移）：原生恒零、不订阅 Dimensions/Keyboard，注入 resize/键盘无效；Web 旋转/改窗等价仍按真实遮挡补 padding，宿主收缩才归零", async () => {
+  // 原生新契约：不订阅 Dimensions（onWindowResize）与 RN Keyboard，注入事件全部无效。
   const keyboard = fakeKeyboard();
   const win = fakeWindowResize(844);
   const r = await renderStructure(h(HookProbe, {
     runtime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, onWindowResize: win.subscribe },
   }));
-  expect(win.activeSubscriptions).toBe(1);
-  expect(latestHook).toMatchObject({ windowHeight: 844, paddingBottom: 0, keyboardHeight: 0 });
+  expect(win.activeSubscriptions).toBe(0);
+  expect(keyboard.names()).toEqual([]);
+  expect(latestHook).toMatchObject({ windowHeight: 0, paddingBottom: 0, keyboardHeight: 0, baselineHeight: null, chromeHeight: 0 });
   await callLayout(844);
-  expect(latestHook).toMatchObject({ windowHeight: 844, baselineHeight: 844, chromeHeight: 0, paddingBottom: 0 });
+  expect(latestHook).toMatchObject({ containerHeight: 0, paddingBottom: 0 });
   await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 300, screenY: 544 } }); });
-  expect(latestHook).toMatchObject({ keyboardHeight: 300, paddingBottom: 300, alreadyAdjusted: false, baselineHeight: 844 });
-
-  // 旋转到横屏窗口高度390（键盘仍弹出300）：基准立即重算为390，绝不再用旧竖屏844。
+  expect(latestHook).toMatchObject({ keyboardHeight: 0, paddingBottom: 0 });
+  // 旋转 Dimensions 事件到达：原生无订阅，hook 不受影响仍恒零。
   await act(async () => { win.resize(390); });
-  expect(latestHook).toMatchObject({ windowHeight: 390, baselineHeight: 390, chromeHeight: 0, keyboardHeight: 300, paddingBottom: 300, alreadyAdjusted: false });
-  // 横屏容器 onLayout=390（未因键盘收缩）仍是 overlay：必须补300。旧基准844会误算已收缩454→错误补0。
-  await callLayout(390);
-  expect(latestHook).toMatchObject({ baselineHeight: 390, paddingBottom: 300, keyboardHeight: 300, alreadyAdjusted: false });
-  // 横屏若宿主 adjustResize 真正收缩到90（390-300），才识别已调整归零。
-  await callLayout(90);
-  expect(latestHook).toMatchObject({ baselineHeight: 390, paddingBottom: 0, keyboardHeight: 300, alreadyAdjusted: true });
+  expect(latestHook).toMatchObject({ windowHeight: 0, paddingBottom: 0, keyboardHeight: 0 });
   await unmountStructure(r);
   expect(win.activeSubscriptions).toBe(0);
   expect(keyboard.count()).toBe(0);
 
-  // 小窗600→大窗844：固定顶栏50（基准550），旋转/改窗后 chrome 保持50，基准跟随为794。
-  const keyboardSmall = fakeKeyboard();
-  const winSmall = fakeWindowResize(600);
-  const rSmall = await renderStructure(h(HookProbe, {
-    runtime: { platform: "android", keyboard: keyboardSmall, windowObject: null, windowHeight: 600, onWindowResize: winSmall.subscribe },
-  }));
+  // Web 旋转等价：竖屏 844 键盘 300 → 补 300；旋转到横屏窗口 390（键盘仍 300，vv.height=90）仍按真实遮挡补 300；
+  // 横屏容器 onLayout=390（未收缩）仍是 overlay 补 300；宿主真正收缩到 90（==vv.height）才 alreadyAdjusted 归零。
+  const vp = fakeViewportWindow(844);
+  const rw = await renderStructure(h(HookProbe, { runtime: { platform: "web", keyboard: null, windowObject: vp.win } }));
+  await callLayout(844);
+  await act(async () => { vp.setKeyboard(300); });
+  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, alreadyAdjusted: false });
+  await act(async () => { vp.rotate(390, 300); });
+  expect(latestHook).toMatchObject({ windowHeight: 390, keyboardHeight: 300, paddingBottom: 300, alreadyAdjusted: false });
+  await callLayout(390);
+  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, alreadyAdjusted: false });
+  await callLayout(90);
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 300, alreadyAdjusted: true });
+  await unmountStructure(rw);
+  expect(vp.listenerCount()).toBe(0);
+
+  // Web 小窗 600 → 大窗 844（无键盘）：遮挡始终 0，改窗不误抬。
+  const vpSmall = fakeViewportWindow(600);
+  const rSmall = await renderStructure(h(HookProbe, { runtime: { platform: "web", keyboard: null, windowObject: vpSmall.win } }));
   await callLayout(550);
-  expect(latestHook).toMatchObject({ windowHeight: 600, baselineHeight: 550, chromeHeight: 50, paddingBottom: 0 });
-  await act(async () => { winSmall.resize(844); });
-  expect(latestHook).toMatchObject({ windowHeight: 844, baselineHeight: 794, chromeHeight: 50, paddingBottom: 0 });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0 });
+  await act(async () => { vpSmall.rotate(844, 0); });
+  expect(latestHook).toMatchObject({ windowHeight: 844, paddingBottom: 0, keyboardHeight: 0 });
   await unmountStructure(rSmall);
-  expect(winSmall.activeSubscriptions).toBe(0);
+  expect(vpSmall.listenerCount()).toBe(0);
 });
 
-test("R2 hook F-03 Android adjustResize 先 onLayout844→544 后 keyboardDidShow300: 保留收缩前基准，paddingBottom=0 alreadyAdjusted=true；经典顺序同样去重", async () => {
+test("R2 hook F-03（R193 迁移）：原生恒零、无 pre-shrink 基准保留，onLayout 收缩与 keyboardDidShow/DidHide 均无效；Web 根高==vv.height 时 alreadyAdjusted 不双倍顶起", async () => {
+  // 原生新契约：无 pre-shrink 机制，onLayout 不记录几何，键盘事件无效。
   const keyboard = fakeKeyboard();
   const win = fakeWindowResize(844);
   const r = await renderStructure(h(HookProbe, {
     runtime: { platform: "android", keyboard, windowObject: null, windowHeight: 844, onWindowResize: win.subscribe },
   }));
-  expect(keyboard.names()).toEqual(["keyboardDidChangeFrame", "keyboardDidHide", "keyboardDidShow", "keyboardWillChangeFrame", "keyboardWillHide", "keyboardWillShow"]);
+  expect(keyboard.names()).toEqual([]);
   await callLayout(844);
-  expect(latestHook).toMatchObject({ containerHeight: 844, baselineHeight: 844, pendingShrink: false, paddingBottom: 0 });
-  // adjustResize 的 onLayout 先到，窗口高度844未变、键盘事件尚未到达。
+  expect(latestHook).toMatchObject({ containerHeight: 0, baselineHeight: null, pendingShrink: false, paddingBottom: 0 });
+  // adjustResize 的 onLayout 先到（844→544）：原生不记录、不保留基准、不 pending。
   await callLayout(544);
-  expect(latestHook).toMatchObject({ containerHeight: 544, baselineHeight: 844, pendingShrink: true, paddingBottom: 0, keyboardHeight: 0 });
-  // 随后 keyboardDidShow(300) 到达：必须识别系统已收缩300，paddingBottom=0，绝不双倍顶起。
+  expect(latestHook).toMatchObject({ containerHeight: 0, baselineHeight: null, pendingShrink: false, paddingBottom: 0, keyboardHeight: 0 });
+  // 随后 keyboardDidShow(300) 到达：原生仍恒零（宿主抽屉负责）。
   await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 300, screenY: 544 } }); });
-  expect(latestHook).toMatchObject({
-    paddingBottom: 0, inset: 0, keyboardHeight: 300, active: true, alreadyAdjusted: true,
-    baselineHeight: 844, pendingShrink: false, source: "native",
-  });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, inset: 0, keyboardHeight: 0, active: false, source: "native" });
   await act(async () => { keyboard.emit("keyboardDidHide", {}); });
   expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
-
-  // 经典顺序：keyboardDidShow 先到（overlay 补300）→ onLayout 收缩到544 后去重归零。
+  // 经典顺序同样无效。
   await callLayout(844);
   await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 300, screenY: 544 } }); });
-  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true, alreadyAdjusted: false, baselineHeight: 844 });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
   await callLayout(544);
-  expect(latestHook).toMatchObject({ paddingBottom: 0, inset: 0, keyboardHeight: 300, active: true, alreadyAdjusted: true, baselineHeight: 844 });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, inset: 0, keyboardHeight: 0, active: false });
   await unmountStructure(r);
   expect(keyboard.count()).toBe(0);
+
+  // Web 不双倍顶起等价：键盘 300 → 补 300；宿主把根收缩到 544（==vv.height 844-300）→ alreadyAdjusted 归零。
+  const vp = fakeViewportWindow(844);
+  const rw = await renderStructure(h(HookProbe, { runtime: { platform: "web", keyboard: null, windowObject: vp.win } }));
+  await callLayout(844);
+  await act(async () => { vp.setKeyboard(300); });
+  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true, alreadyAdjusted: false });
+  await callLayout(544);
+  expect(latestHook).toMatchObject({ paddingBottom: 0, inset: 0, keyboardHeight: 300, active: true, alreadyAdjusted: true });
+  await act(async () => { vp.setKeyboard(0); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
+  await unmountStructure(rw);
+  expect(vp.listenerCount()).toBe(0);
 });
 
-test("R2 hook F-03 超时收敛: 可疑前收缩在短窗口内无键盘事件到达后自动更新基准清除 pending，不永久滞留", async () => {
+test("R2 hook F-03 超时收敛（R193 迁移）：原生无 pending 滞留，可疑收缩布局恒零、等待后仍零；Web 40px 阈值以下遮挡不误抬", async () => {
+  // 原生新契约：pre-shrink 超时收敛机制已移除——无 pending 状态，收缩布局与等待都不产生避让。
   const keyboard = fakeKeyboard();
   const win = fakeWindowResize(844);
   const r = await renderStructure(h(HookProbe, {
@@ -127,14 +180,26 @@ test("R2 hook F-03 超时收敛: 可疑前收缩在短窗口内无键盘事件�
   }));
   await callLayout(844);
   await callLayout(544);
-  expect(latestHook).toMatchObject({ baselineHeight: 844, pendingShrink: true, paddingBottom: 0 });
+  expect(latestHook).toMatchObject({ baselineHeight: null, pendingShrink: false, paddingBottom: 0, containerHeight: 0 });
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 90)); });
-  expect(latestHook).toMatchObject({ containerHeight: 544, baselineHeight: 544, pendingShrink: false, chromeHeight: 300, paddingBottom: 0 });
+  expect(latestHook).toMatchObject({ containerHeight: 0, baselineHeight: null, pendingShrink: false, chromeHeight: 0, paddingBottom: 0 });
   await unmountStructure(r);
   expect(keyboard.count()).toBe(0);
+
+  // Web 阈值等价：遮挡 30px（<=40）不生效，绝不因小幅视口变化误抬；收起归零。
+  const vp = fakeViewportWindow(844);
+  const rw = await renderStructure(h(HookProbe, { runtime: { platform: "web", keyboard: null, windowObject: vp.win } }));
+  await callLayout(844);
+  await act(async () => { vp.setKeyboard(30); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
+  await act(async () => { vp.setKeyboard(0); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
+  await unmountStructure(rw);
+  expect(vp.listenerCount()).toBe(0);
 });
 
-test("R2 hook S-02 iOS willHide 后尾随离屏 willChangeFrame{height:336,screenY:844} 保持 paddingBottom=0 不重激活；真实在屏 frame 仍正常避让", async () => {
+test("R2 hook S-02（R193 迁移）：原生恒零，willHide 后尾随离屏/在屏 frame 均无效；Web 收起后尾随全高 frame 不重激活、真实再遮挡仍抬起", async () => {
+  // 原生新契约：所有键盘 frame 事件无效，恒零。
   const keyboard = fakeKeyboard();
   const win = fakeWindowResize(844);
   const r = await renderStructure(h(HookProbe, {
@@ -142,17 +207,34 @@ test("R2 hook S-02 iOS willHide 后尾随离屏 willChangeFrame{height:336,scree
   }));
   await callLayout(844);
   await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 300, screenY: 544 } }); });
-  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
   await act(async () => { keyboard.emit("keyboardWillHide", { endCoordinates: { height: 336, screenY: 844 } }); });
   expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
-  // 系统在 willHide 后补发离屏 willChangeFrame：不得误重新顶起。
   await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 336, screenY: 844 } }); });
   expect(latestHook).toMatchObject({ paddingBottom: 0, inset: 0, keyboardHeight: 0, active: false });
-  // 真正回屏的 frame（screenY=508 时完整覆盖336）仍正常避让。
   await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 336, screenY: 508 } }); });
-  expect(latestHook).toMatchObject({ paddingBottom: 336, keyboardHeight: 336, active: true });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
   await act(async () => { keyboard.emit("keyboardWillHide", {}); });
   expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
   await unmountStructure(r);
   expect(keyboard.count()).toBe(0);
+
+  // Web 等价：键盘 300 → 补 300；收起 → 0；尾随全高 resize（vv.height 恢复 844）不重激活；真实再遮挡 336 仍抬起；再收起归零。
+  const vp = fakeViewportWindow(844);
+  const rw = await renderStructure(h(HookProbe, { runtime: { platform: "web", keyboard: null, windowObject: vp.win } }));
+  await callLayout(844);
+  await act(async () => { vp.setKeyboard(300); });
+  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true });
+  await act(async () => { vp.setKeyboard(0); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
+  // 尾随全高 frame：可视视口已是全高，绝不重新顶起。
+  await act(async () => { vp.setKeyboard(0); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, inset: 0, keyboardHeight: 0, active: false });
+  // 真实再遮挡仍正常避让。
+  await act(async () => { vp.setKeyboard(336); });
+  expect(latestHook).toMatchObject({ paddingBottom: 336, keyboardHeight: 336, active: true });
+  await act(async () => { vp.setKeyboard(0); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
+  await unmountStructure(rw);
+  expect(vp.listenerCount()).toBe(0);
 });

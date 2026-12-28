@@ -143,6 +143,10 @@ export function useRpc(contract) {
     }
   }, [name]);
 }
+export function useSettings(definition) {
+  const values = definition && definition.schema ? definition.schema.parse({}) : {};
+  return { status: "ready", values, revision: "r191-bridge", saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
+}
 window.__focusHost = { calls: [], rpcLog: [], unmounted: false };
 `;
 

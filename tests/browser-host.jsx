@@ -263,6 +263,15 @@ export const copyText = async text => {
 };
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
+// R193：生产新增 shared/settings.ts（defineSettings）与 useSettings/Toggle 引用；补齐默认关闭替身，桌面/移动 Web 行为不变。
+export function defineSettings(definition) { return definition; }
+export function useSettings(definition) {
+  const values = definition?.schema ? definition.schema.parse({}) : {};
+  return { status: 'ready', values, revision: 'browser-test', saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
+}
+export function Toggle({ title, value, onValueChange, testID }) {
+  return <div data-testid={testID} role="switch" aria-checked={value ? true : false} aria-label={title} onClick={() => onValueChange?.({ value: !value })} style={{ cursor: 'pointer' }}>{title}</div>;
+}
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
   <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...rnStyle(style) }}
     {...(value !== undefined ? { value } : { defaultValue })}

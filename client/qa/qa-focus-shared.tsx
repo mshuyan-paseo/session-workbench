@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-// Paseo 宿主 compiler-build 把 react-native 作为 CommonJS external 包装；具名导入编译为直接属性读取，
-// 不经命名空间 interop getter 循环，Hermes 下更可靠。v0.8.13 起原生避让只依赖公开 Keyboard/Dimensions，不再使用 KeyboardAvoidingView。
-import { Dimensions, Keyboard, Platform, Pressable, Text, View } from "react-native";
+// Paseo 宿主 compiler-build 把 react-native 作为 CommonJS external 包装；具名导入编译为直接属性读取。
+// R193（REQ-96）：原生 iOS/Android 键盘避让改由宿主 SDK Modal 底部抽屉负责，useKeyboardInset 不再订阅
+// 公开 RN Keyboard/Dimensions、不再维护原生几何/安全区/measureInWindow；仅保留移动 Web visualViewport 路径。
+import { Platform, Pressable, Text, View } from "react-native";
 import { Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { Anchor, Annotation, Scope } from "../../shared/model.ts";
@@ -10,10 +11,8 @@ import type { QaRenderedRound, QaTopic } from "../../shared/qa-contract.ts";
 import type { PluginRuntime } from "../annotations/runtime.ts";
 import { attachSelectionMenu, type SelectionMenuHandle } from "../annotations/native-selection-menu.ts";
 import {
-  QA_KEYBOARD_PRE_SHRINK_WINDOW_MS, QA_KEYBOARD_SHRINK_TOLERANCE_PX, acknowledgeNativeKeyboardShown, applyNativeLayoutHeight,
-  applyWindowHeightChange, createNativeLayoutGeometry, expireNativeKeyboardShrink, extractLayoutSafeAreaBottom, extractWindowHeight,
-  inferIosSafeAreaBottom, nextNativeKeyboardHeight, qaKeyboardEventNames, readWebViewport, resolveKeyboardInset,
-  type QaKeyboardResolution, type QaNativeLayoutGeometry, type QaWebViewportMetrics,
+  readWebViewport, resolveKeyboardInset,
+  type QaKeyboardResolution, type QaWebViewportMetrics,
 } from "./qa-keyboard-inset.ts";
 
 type QaKeyboardSubscription = { remove?: () => void };
@@ -53,164 +52,26 @@ const EMPTY_WEB_VIEWPORT: QaWebViewportMetrics = { present: false, innerHeight: 
 function sameWebViewport(a: QaWebViewportMetrics, b: QaWebViewportMetrics): boolean {
   return a.present === b.present && a.innerHeight === b.innerHeight && a.height === b.height && a.offsetTop === b.offsetTop;
 }
-function readNativeDimensionsHeight(kind: "window" | "screen" = "window"): number {
-  try {
-    return extractWindowHeight(Dimensions?.get?.(kind));
-  } catch {
-    return 0;
-  }
-}
 /**
- * R163 + R2 轻量软键盘避让 hook（qa-focus.tsx 专用，可在非 RN 单测中通过 runtime 注入驱动）：
- *  - R169：iOS/Android 均监听 keyboardWillShow/DidShow/WillChangeFrame/DidChangeFrame/WillHide/DidHide 全部六事件；
- *    endCoordinates 的 screenY 以 Dimensions.get("screen") 的完整屏幕高度换算遮挡（缺失时回退 window 高度），
- *    只有 screenY 没有 height 的事件也能得到有效键盘高度；
- *    安全读取 Keyboard 与 Dimensions，缺失时静默降级不崩溃；
- *    R2 F-02 实时订阅窗口尺寸变化按固定顶栏 chromeHeight 重算 baselineHeight；
- *    R2 F-03 处理 Android adjustResize 先 onLayout 后 keyboardDidShow 竞态（短窗口留存旧基准防双倍顶起，超时收敛）；
- *    R2 S-02 结合 windowHeight 与 endCoordinates.screenY 判定离屏收起态与覆盖裁剪。
- *  - Web 监听 visualViewport resize/scroll（及 window resize），按 innerHeight-(vv.height+vv.offsetTop) 计算遮挡；
- *    >40px 生效，根高度已等于 vv.height 时不重复叠加；键盘隐藏/遮挡消失立即归零。
+ * R163 轻量软键盘避让 hook（移动 Web 专用；R193/REQ-96 清理原生分支）。
+ *
+ * 原生 iOS/Android：键盘避让改由宿主 SDK Modal 底部抽屉（Gorhom keyboardBehavior=extend +
+ * BottomSheetTextInput 聚焦登记）负责，插件根不再需要 paddingBottom；本 hook 在原生恒返回零避让，
+ * 不再订阅公开 RN Keyboard/Dimensions、不再维护原生几何/安全区/measureInWindow/pre-shrink。
+ * 移动 Web：保留 v0.8.13 visualViewport 路径逐字不变——监听 resize/scroll（及 window resize），
+ * 按 innerHeight-(vv.height+vv.offsetTop) 计算遮挡；>40px 生效，根高度已等于 vv.height 时不重复叠加；
+ * 键盘隐藏/遮挡消失立即归零。可在非 RN 单测中通过 runtime.windowObject/platform 注入驱动。
  */
 export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardInsetResult {
   const hasRuntimeKey = (key: keyof QaKeyboardInsetRuntime) => runtime !== undefined && runtime !== null && Object.prototype.hasOwnProperty.call(runtime, key);
   const platformRaw = hasRuntimeKey("platform") ? runtime!.platform : (Platform?.OS as string | undefined);
   const platform = typeof platformRaw === "string" ? platformRaw.toLowerCase() : null;
-  const keyboard = hasRuntimeKey("keyboard") ? runtime!.keyboard : (Keyboard as unknown as QaKeyboardInsetRuntime["keyboard"]);
   const globalObject = globalThis as any;
   const win = hasRuntimeKey("windowObject") ? runtime!.windowObject : (typeof globalObject.window !== "undefined" ? globalObject.window : null);
-  const hasExplicitSafeAreaBottom = hasRuntimeKey("safeAreaBottom") && typeof runtime!.safeAreaBottom === "number";
-  const explicitSafeAreaBottom = hasExplicitSafeAreaBottom ? runtime!.safeAreaBottom : undefined;
-  const layoutInsetsBottom = extractLayoutSafeAreaBottom(runtime?.layout);
-  const containerRef = runtime?.containerRef;
   const isNative = platform === "ios" || platform === "android";
-  const hasCustomWindowHeight = hasRuntimeKey("windowHeight");
-  const hasCustomScreenHeight = hasRuntimeKey("screenHeight");
-  const hasCustomWindowResize = hasRuntimeKey("onWindowResize");
-  const customWindowResize = hasCustomWindowResize ? runtime!.onWindowResize : undefined;
-  const initialWindowHeight = isNative
-    ? (hasCustomWindowHeight ? extractWindowHeight(runtime!.windowHeight) : readNativeDimensionsHeight())
-    : 0;
-  const preShrinkWindowMs = typeof runtime?.preShrinkWindowMs === "number" && Number.isFinite(runtime.preShrinkWindowMs) && runtime.preShrinkWindowMs > 0
-    ? runtime.preShrinkWindowMs
-    : QA_KEYBOARD_PRE_SHRINK_WINDOW_MS;
 
-  const [nativeHeight, setNativeHeight] = useState(0);
-  const nativeHeightRef = useRef(0);
   const [viewport, setViewport] = useState<QaWebViewportMetrics>(() => readWebViewport(win));
-  const [geometry, setGeometry] = useState<QaNativeLayoutGeometry>(() => createNativeLayoutGeometry(initialWindowHeight));
-  const geometryRef = useRef(geometry);
-  geometryRef.current = geometry;
-  const [measuredBottomInWindow, setMeasuredBottomInWindow] = useState<number | null>(null);
-  const measureIosContainerBottom = useCallback(() => {
-    if (platform !== "ios" || hasExplicitSafeAreaBottom) return;
-    const node = containerRef?.current;
-    if (!node || typeof node.measureInWindow !== "function") return;
-    try {
-      node.measureInWindow((_x: number, y: number, _w: number, h: number) => {
-        if (typeof y === "number" && Number.isFinite(y) && y >= 0 && typeof h === "number" && Number.isFinite(h) && h > 0) {
-          const nextBottom = y + h;
-          setMeasuredBottomInWindow(prev => (prev === nextBottom ? prev : nextBottom));
-        }
-      });
-    } catch { /* 老宿主/非原生替身无 measureInWindow 时保持静默降级 */ }
-  }, [platform, hasExplicitSafeAreaBottom, containerRef]);
-
-  const updateGeometry = useCallback((updater: (prev: QaNativeLayoutGeometry) => QaNativeLayoutGeometry) => {
-    setGeometry(prev => {
-      const next = updater(prev);
-      geometryRef.current = next;
-      return next;
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!isNative) return undefined;
-    if (initialWindowHeight > 0 && geometryRef.current.windowHeight !== initialWindowHeight) {
-      updateGeometry(prev => applyWindowHeightChange(prev, initialWindowHeight));
-    }
-    const handleResize = (nextHeight: unknown) => {
-      const parsed = extractWindowHeight(nextHeight);
-      if (parsed <= 0) return;
-      updateGeometry(prev => applyWindowHeightChange(prev, parsed));
-    };
-    if (hasCustomWindowResize) {
-      if (typeof customWindowResize !== "function") return undefined;
-      try {
-        const sub = customWindowResize(handleResize);
-        return () => {
-          try {
-            if (typeof sub === "function") sub();
-            else if (sub && typeof sub === "object") sub.remove?.();
-          } catch { /* ignore */ }
-        };
-      } catch {
-        return undefined;
-      }
-    }
-    try {
-      if (!Dimensions || typeof Dimensions.addEventListener !== "function") return undefined;
-      const sub: any = Dimensions.addEventListener("change", (event: any) => handleResize(event));
-      return () => {
-        try {
-          if (typeof sub === "function") sub();
-          else if (sub && typeof sub === "object") sub.remove?.();
-        } catch { /* ignore */ }
-      };
-    } catch {
-      return undefined;
-    }
-  }, [isNative, initialWindowHeight, hasCustomWindowResize, customWindowResize, updateGeometry]);
-
-  useEffect(() => {
-    if (!isNative) {
-      if (nativeHeightRef.current !== 0) {
-        nativeHeightRef.current = 0;
-        setNativeHeight(0);
-      }
-      return undefined;
-    }
-    const keyboardObject = keyboard;
-    const addListener = keyboardObject && typeof keyboardObject.addListener === "function" ? keyboardObject.addListener.bind(keyboardObject) : null;
-    if (!addListener) return undefined;
-    const subs: QaKeyboardSubscription[] = [];
-    for (const eventName of qaKeyboardEventNames(platform)) {
-      try {
-        const sub = addListener(eventName, (event: any) => {
-          const previous = nativeHeightRef.current;
-          const currentWindowHeight = geometryRef.current.windowHeight > 0 ? geometryRef.current.windowHeight : undefined;
-          const screenHeight = hasCustomScreenHeight
-            ? extractWindowHeight(runtime!.screenHeight)
-            : hasCustomWindowHeight
-              ? extractWindowHeight(runtime!.windowHeight)
-              : readNativeDimensionsHeight("screen");
-          const coordinateHeight = screenHeight > 0 ? screenHeight : currentWindowHeight;
-          const next = nextNativeKeyboardHeight(platform, eventName, event, previous, coordinateHeight);
-          if (next > 0) {
-            updateGeometry(prev => acknowledgeNativeKeyboardShown(prev));
-          }
-          measureIosContainerBottom();
-          if (next === previous) return;
-          nativeHeightRef.current = next;
-          setNativeHeight(next);
-        });
-        if (sub && typeof sub === "object") subs.push(sub);
-      } catch { /* 单事件不可用不拖垮其它监听 */ }
-    }
-    return () => {
-      for (const sub of subs) {
-        try { sub.remove?.(); } catch { /* ignore */ }
-      }
-    };
-  }, [isNative, platform, keyboard, updateGeometry, hasCustomScreenHeight, hasCustomWindowHeight, runtime?.screenHeight, runtime?.windowHeight]);
-
-  useEffect(() => {
-    if (!isNative || geometry.pendingShrinkAt === null) return undefined;
-    const timer = setTimeout(() => {
-      updateGeometry(prev => expireNativeKeyboardShrink(prev, preShrinkWindowMs, preShrinkWindowMs));
-    }, preShrinkWindowMs);
-    return () => { clearTimeout(timer); };
-  }, [isNative, geometry.pendingShrinkAt, preShrinkWindowMs, updateGeometry]);
+  const [containerHeight, setContainerHeight] = useState(0);
 
   useEffect(() => {
     if (platform !== "web") {
@@ -244,56 +105,31 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
   }, [platform, win]);
 
   const onLayout = useCallback((event: any) => {
+    if (isNative) return; // 原生键盘由宿主抽屉负责，根不再让位
     const height = Number(event?.nativeEvent?.layout?.height);
     if (!Number.isFinite(height) || height <= 0) return;
-    updateGeometry(prev => {
-      if (isNative) {
-        return applyNativeLayoutHeight(prev, height, Date.now(), nativeHeightRef.current > 0);
-      }
-      if (prev.containerHeight === height) return prev;
-      return { ...prev, containerHeight: height };
-    });
-    measureIosContainerBottom();
-  }, [isNative, updateGeometry, measureIosContainerBottom]);
+    setContainerHeight(prev => (prev === height ? prev : height));
+  }, [isNative]);
 
-  const effectiveSafeAreaBottom = inferIosSafeAreaBottom({
-    platform,
-    explicitSafeAreaBottom,
-    layoutInsetsBottom,
-    containerBottomInWindow: measuredBottomInWindow,
-    windowHeight: geometry.windowHeight,
-  });
-
-  // v0.8.12 Bug 2：iOS 上若容器底边实测仍处于键盘顶部之下（被键盘覆盖），即使 onLayout 回读到表观收缩
-  // （如根 padding 反作用于自身高度回读），也绝不误判 systemResized/alreadyAdjusted 把 paddingBottom 清零。
-  const ignoreContainerShrink = platform === "ios"
-    && measuredBottomInWindow !== null
-    && nativeHeight > 0
-    && geometry.windowHeight > 0
-    && geometry.baselineHeight !== null
-    && measuredBottomInWindow > geometry.windowHeight - nativeHeight + QA_KEYBOARD_SHRINK_TOLERANCE_PX;
   const resolution = useMemo(() => {
     return resolveKeyboardInset({
       platform,
-      nativeKeyboardHeight: nativeHeight,
-      containerHeight: geometry.containerHeight,
-      baselineHeight: geometry.baselineHeight,
-      safeAreaBottom: effectiveSafeAreaBottom,
+      nativeKeyboardHeight: 0,
+      containerHeight,
       windowInnerHeight: viewport.innerHeight,
       viewportHeight: viewport.present ? viewport.height : null,
       viewportOffsetTop: viewport.offsetTop,
       viewportPresent: viewport.present,
-      ...(ignoreContainerShrink ? { ignoreContainerShrink: true } : {}),
     });
-  }, [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, effectiveSafeAreaBottom, viewport, ignoreContainerShrink]);
+  }, [platform, containerHeight, viewport]);
   return {
     ...resolution,
     inset: resolution.paddingBottom,
-    windowHeight: geometry.windowHeight,
-    containerHeight: geometry.containerHeight,
-    baselineHeight: geometry.baselineHeight,
-    chromeHeight: geometry.chromeHeight,
-    pendingShrink: geometry.pendingShrinkAt !== null,
+    windowHeight: viewport.innerHeight,
+    containerHeight,
+    baselineHeight: null,
+    chromeHeight: 0,
+    pendingShrink: false,
     onLayout,
   };
 }

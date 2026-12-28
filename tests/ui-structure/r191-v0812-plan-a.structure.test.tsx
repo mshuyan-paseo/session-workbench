@@ -18,9 +18,9 @@ import { lightTheme as theme, darkTheme } from "../host-theme.mjs";
  *  - pure unread row = [✓ 已读(width 64)] [composer box] [发送]; pending cards hide ✓已读 entirely;
  *  - thumbnail strip exists only with images, compact 48px; zero images renders no placeholder View;
  *  - native MobileQaImagePicker HtmlFrame uses surface0/foregroundMuted, 40x40 hit area;
- *  - v0.8.13 R191 native iOS keyboard: Paseo's real keyboard mechanism is not exposed to plugin screens,
- *    so production plugin UI uses the public RN Keyboard events and applies the real height to the fixed
- *    bottom composer. It must never delegate to an inert KeyboardAvoidingView double again.
+ *  - R193（REQ-96）迁移：原生 iOS/Android 键盘避让交宿主 SDK Modal 抽屉，底栏/选图成为入口 Pressable，
+ *    插件根 paddingBottom 恒 0、不再订阅公开 RN Keyboard、无 KeyboardAvoidingView；
+ *    "真实键盘高度驱动 padding" 的覆盖迁移到仍生效的移动 Web visualViewport 路径（NATIVE-KB-1/2 的 Web 子断言）。
  */
 
 const NOW = Date.now();
@@ -70,6 +70,46 @@ const flatStyle = (style: any): Record<string, any> => {
   if (typeof style === "function") return flatStyle(style({ pressed: false }));
   return style ?? {};
 };
+
+/** R193 迁移：本地 fake RN Keyboard，用于证明原生 hook 不再订阅（零监听）。 */
+function fakeKeyboard() {
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  return {
+    addListener(name: string, fn: (event: any) => void) {
+      let set = listeners.get(name); if (!set) { set = new Set(); listeners.set(name, set); }
+      set.add(fn); return { remove() { set!.delete(fn); } };
+    },
+    emit(name: string, event: any) { for (const fn of [...(listeners.get(name) ?? [])]) fn(event); },
+    count() { let total = 0; for (const set of listeners.values()) total += set.size; return total; },
+  };
+}
+
+/** R193 迁移：移动 Web visualViewport 替身（setKeyboard 收缩 vv.height 并触发 resize/scroll；listenerCount 供卸载释放断言）。 */
+function fakeViewportWindow(initial = 844) {
+  const vvListeners = new Set<(event?: any) => void>();
+  const winListeners = new Set<(event?: any) => void>();
+  const vv = {
+    height: initial,
+    offsetTop: 0,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.delete(fn); },
+  };
+  const win = {
+    innerHeight: initial,
+    visualViewport: vv,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.delete(fn); },
+  };
+  return {
+    win,
+    setKeyboard(h: number) {
+      vv.height = initial - h;
+      for (const fn of [...vvListeners]) fn();
+      for (const fn of [...winListeners]) fn();
+    },
+    listenerCount: () => vvListeners.size + winListeners.size,
+  };
+}
 
 function rpcFor(topics: QaTopic[]) {
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
@@ -231,94 +271,98 @@ test("V0812-PLANA-3 QaImageBar(showPicker=false)：0 图与无提示时不渲染
   } finally { await unmountStructure(bar); }
 });
 
-test("V0813-NATIVE-KB-1 iOS 生产入口：MobileQaImagePicker 40x40 HtmlFrame 保持，不再用 KeyboardAvoidingView；真实 Keyboard 事件按高度驱动根 paddingBottom，收起归零", async () => {
+test("V0813-NATIVE-KB-1 iOS 生产入口（R193 新原生契约）：底栏/选图均为抽屉入口 Pressable（40x40 图标入口），无 HtmlFrame/KeyboardAvoidingView；键盘交宿主根 paddingBottom 恒 0；Web 真实高度仍驱动 padding", async () => {
   Platform.OS = "ios";
   const t1 = topic(1, { title: "iOS 键盘" });
   setAgent({ "session-workbench-qa": qaDoc([t1]) });
   rpcFor([t1]);
-  const listeners = new Map<string, Set<(event: any) => void>>();
-  const keyboard = {
-    addListener(name: string, fn: (event: any) => void) {
-      let set = listeners.get(name); if (!set) { set = new Set(); listeners.set(name, set); }
-      set.add(fn); return { remove() { set!.delete(fn); } };
-    },
-    emit(name: string, event: any) { for (const fn of [...(listeners.get(name) ?? [])]) fn(event); },
-  };
-  // Paseo host BottomSafeAreaInset already reserves the 34px home-indicator inset below the plugin surface.
-  // The plugin measures its own root bottom in window coordinates and subtracts that inset exactly once.
-  const containerRect = { x: 0, y: 0, width: 390, height: 810 };
+  const keyboard = fakeKeyboard();
   const renderer = await mountScreen({
     layout: { compact: true, platform: "ios" },
     runtime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 },
     createNodeMock: (element: any) => {
-      if (element?.props?.testID === "qa-focus-screen") {
-        return { measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => cb(containerRect.x, containerRect.y, containerRect.width, containerRect.height) };
-      }
       if (element?.props?.testID === "qa-focus-scroll") return { scrollTo() {}, scrollToEnd() {} };
       return {};
     },
   });
   try {
-    expect(hostNode(renderer, "qa-image-add-button")).toBeFalsy();
-    const frame = hostNode(renderer, "qa-image-picker-frame");
-    expect(frame).toBeTruthy();
-    expect(frame.props.height).toBe(40);
-    expect(frame.props.autoHeight).toBe(false);
-    expect(frame.props.scrollEnabled).toBe(false);
-    expect(frame.props.html).toContain(`background:${theme.colors.surface0}`);
-    expect(frame.props.html).toContain(`color:${theme.colors.foregroundMuted}`);
-    expect(frame.props.html).not.toContain(`background:${theme.colors.accent}`);
-    expect(frame.props.html).not.toContain(`color:${theme.colors.accentForeground}`);
-    expect(frame.props.html).toContain("width:40px;height:40px");
-    const pickerWrap = frame.parent;
-    expect(pickerWrap).toBeTruthy();
-    const wStyle = flatStyle((pickerWrap as any).props?.style);
-    expect(wStyle.width).toBe(40);
-    expect(wStyle.height).toBe(40);
+    // 原生底栏选图成为抽屉入口 Pressable（图标入口，保留 40x40 热区/surface0/foregroundMuted），不再用 HtmlFrame。
+    const picker = hostNode(renderer, "qa-image-add-button");
+    expect(picker, "原生选图图标入口存在").toBeTruthy();
+    expect(typeof picker.props.onPress).toBe("function");
+    expect(picker.props.accessibilityLabel).toBe("添加图片");
+    const pStyle = flatStyle(picker.props.style);
+    expect(pStyle.width).toBeGreaterThanOrEqual(40);
+    expect(pStyle.height).toBeGreaterThanOrEqual(40);
+    expect(pStyle.backgroundColor).toBe(theme.colors.surface0);
+    expect(pStyle.backgroundColor).not.toBe(theme.colors.accent);
+    const iconNode = picker.findAll((n: any) => n.props?.name === "ImagePlus" || n.props?.icon === "ImagePlus")[0];
+    if (iconNode) expect(iconNode.props.color).toBe(theme.colors.foregroundMuted);
+    expect(hostNode(renderer, "qa-image-picker-frame"), "原生底栏不再渲染 HtmlFrame").toBeFalsy();
     const composer = hostNode(renderer, "qa-followup-composer-box");
-    expect(composer.findAll((n: any) => n.props?.testID === "qa-image-picker-frame" && typeof n.type === "string")).toHaveLength(1);
+    expect(composer.findAll((n: any) => n.props?.testID === "qa-image-add-button" && typeof n.type === "string")).toHaveLength(1);
 
+    // 底栏输入区为入口 Pressable（onPress、无 onChangeText）。
+    const entry = hostNode(renderer, "qa-followup-input");
+    expect(typeof entry.props.onPress).toBe("function");
+    expect(entry.props.onChangeText).toBeUndefined();
     expect(renderer.root.findAll((n: any) => n.type === "KeyboardAvoidingView" || n.props?.testID === "qa-focus-keyboard-avoider")).toHaveLength(0);
     const root = hostNode(renderer, "qa-focus-screen");
     const padding = () => Number(flatStyle(root.props.style).paddingBottom ?? 0);
-    const rootLayout = root.props.onLayout;
-    await act(async () => { rootLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 810 } } }); });
+    // 原生不订阅公开 RN Keyboard：零监听，事件到达根仍恒 0。
+    expect(keyboard.count()).toBe(0);
+    await act(async () => { root.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 810 } } }); });
     expect(padding()).toBe(0);
     await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-    expect(padding(), "336px keyboard minus 34px host safe area already below plugin = 302px real lift").toBe(302);
+    expect(padding(), "原生键盘交宿主抽屉，根 paddingBottom 恒 0").toBe(0);
     await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-    expect(padding(), "didShow after willShow must remain the same real lift, never doubled").toBe(302);
+    expect(padding()).toBe(0);
     await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 380, screenY: 464 } }); });
-    expect(padding(), "keyboard frame growth tracks real height 380 - 34 = 346").toBe(346);
+    expect(padding()).toBe(0);
     await act(async () => { keyboard.emit("keyboardWillHide", { endCoordinates: { height: 0, screenY: 844 } }); });
-    expect(padding(), "hide clears the entire inset immediately").toBe(0);
+    expect(padding()).toBe(0);
+    // 入口点按打开 SDK Modal 抽屉，抽屉内出现 TextInput。
+    await act(async () => { entry.props.onPress(); await flush(); });
+    expect(hostNode(renderer, "qa-followup-sheet-input")).toBeTruthy();
+    expect(renderer.root.findAll((n: any) => n.type === "Modal").length).toBeGreaterThan(0);
   } finally {
     await act(async () => { renderer.unmount(); });
   }
+
+  // Web 真实高度驱动 padding 覆盖（保留）：visualViewport 遮挡 336 → 根 paddingBottom=336；增高 380 跟随；收起归零。
+  Platform.OS = "web";
+  const vp = fakeViewportWindow(844);
+  const webRenderer = await mountScreen({
+    layout: { compact: true, platform: "web" },
+    runtime: { platform: "web", windowObject: vp.win },
+    createNodeMock: (element: any) => (element?.props?.testID === "qa-focus-scroll" ? { scrollTo() {}, scrollToEnd() {} } : {}),
+  });
+  try {
+    const webRoot = hostNode(webRenderer, "qa-focus-screen");
+    const webPadding = () => Number(flatStyle(webRoot.props.style).paddingBottom ?? 0);
+    await act(async () => { webRoot.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } }); });
+    expect(webPadding()).toBe(0);
+    await act(async () => { vp.setKeyboard(336); });
+    expect(webPadding(), "Web 真实遮挡 336 驱动根 paddingBottom=336").toBe(336);
+    await act(async () => { vp.setKeyboard(380); });
+    expect(webPadding(), "键盘增高 380 跟随").toBe(380);
+    await act(async () => { vp.setKeyboard(0); });
+    expect(webPadding(), "收起归零").toBe(0);
+  } finally {
+    await act(async () => { webRenderer.unmount(); });
+  }
 });
 
-test("V0813-NATIVE-KB-2 iOS 生产路径：screenHeight=0 时真实 Keyboard 336px 仍生效；实测底边仍被覆盖绝不误清零；只有宿主真实收缩才让位", async () => {
-  Platform.OS = "ios"; // 与真机一致：不是 web visualViewport，也不经任何 KeyboardAvoidingView 互斥旁路
+test("V0813-NATIVE-KB-2 iOS 生产路径（R193 新原生契约）：screenHeight=0/表观收缩/真实收缩均恒零（键盘交宿主，不订阅 RN Keyboard）；Web 真实高度抬起、宿主真实收缩才让位不双倍", async () => {
+  Platform.OS = "ios"; // 与真机一致：原生键盘交宿主抽屉，不经任何 KeyboardAvoidingView 互斥旁路
   const t1 = topic(1, { title: "iOS hook 防误清零" });
   setAgent({ "session-workbench-qa": qaDoc([t1]) });
   rpcFor([t1]);
-  const listeners = new Map<string, Set<(event: any) => void>>();
-  const keyboard = {
-    addListener(name: string, fn: (event: any) => void) {
-      let set = listeners.get(name); if (!set) { set = new Set(); listeners.set(name, set); }
-      set.add(fn); return { remove() { set!.delete(fn); } };
-    },
-    emit(name: string, event: any) { for (const fn of [...(listeners.get(name) ?? [])]) fn(event); },
-  };
-  // 外层 SafeAreaView 留 34px：容器 y=0 height=810 → measureInWindow bottom=810，窗口 844。
-  let containerRect = { x: 0, y: 0, width: 390, height: 810 };
+  const keyboard = fakeKeyboard();
   const renderer = await mountScreen({
     layout: { compact: true, platform: "ios" },
     runtime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 0 },
     createNodeMock: (element: any) => {
-      if (element?.props?.testID === "qa-focus-screen") {
-        return { measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => cb(containerRect.x, containerRect.y, containerRect.width, containerRect.height) };
-      }
       if (element?.props?.testID === "qa-focus-scroll") return { scrollTo() {}, scrollToEnd() {} };
       return {};
     },
@@ -326,20 +370,47 @@ test("V0813-NATIVE-KB-2 iOS 生产路径：screenHeight=0 时真实 Keyboard 336
   try {
     const root = hostNode(renderer, "qa-focus-screen");
     const padding = () => Number(flatStyle(root.props.style).paddingBottom ?? 0);
+    expect(keyboard.count()).toBe(0);
     await act(async () => { root.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 810 } } }); });
-    // screenHeight 运行时为 0（Bug 1）：event height=336/screenY=508 仍必须得到有效遮挡；safeArea 实测 34 → 302。
+    // screenHeight 运行时为 0：原生根本不让位，键盘事件到达仍恒 0。
     await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-    expect(padding(), "screenHeight=0 不得归零键盘高度；34px 安全区只扣一次 → 302").toBe(302);
-    // Bug 2：模拟根 padding 反作用导致 onLayout 回读表观收缩到 508，但 measureInWindow 实测底边仍在 810（键盘顶 508 之下）。
+    expect(padding(), "原生 screenHeight=0 也不抬起（键盘交宿主抽屉）").toBe(0);
+    // 表观收缩 onLayout 回读 508：原生恒零（不再由插件计算 alreadyAdjusted）。
     await act(async () => { root.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 508 } } }); });
-    expect(padding(), "实测底边 810 仍被键盘覆盖时，表观收缩绝不误判 alreadyAdjusted，paddingBottom 不得被清 0").toBe(302);
-    // 真实系统收缩：外层容器底边确实上移到 508（键盘顶部）。此时才允许让位 padding=0，避免双倍顶起。
-    containerRect = { x: 0, y: 0, width: 390, height: 508 };
+    expect(padding()).toBe(0);
     await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-    expect(padding(), "真实系统已收缩到键盘顶部以上才 alreadyAdjusted 归零").toBe(0);
+    expect(padding()).toBe(0);
     await act(async () => { keyboard.emit("keyboardWillHide", { endCoordinates: { height: 0, screenY: 844 } }); });
     expect(padding()).toBe(0);
+    // 抽屉入口仍在（onPress、无 onChangeText）。
+    const entry = hostNode(renderer, "qa-followup-input");
+    expect(typeof entry.props.onPress).toBe("function");
+    expect(entry.props.onChangeText).toBeUndefined();
+    expect(renderer.root.findAll((n: any) => n.type === "KeyboardAvoidingView" || n.props?.testID === "qa-focus-keyboard-avoider")).toHaveLength(0);
   } finally {
     await act(async () => { renderer.unmount(); });
+  }
+
+  // Web 等价：真实遮挡 336 抬起；只有宿主真实收缩到 vv.height(508) 才 alreadyAdjusted 归零（不双倍顶起）；收起归零。
+  Platform.OS = "web";
+  const vp = fakeViewportWindow(844);
+  const webRenderer = await mountScreen({
+    layout: { compact: true, platform: "web" },
+    runtime: { platform: "web", windowObject: vp.win },
+    createNodeMock: (element: any) => (element?.props?.testID === "qa-focus-scroll" ? { scrollTo() {}, scrollToEnd() {} } : {}),
+  });
+  try {
+    const webRoot = hostNode(webRenderer, "qa-focus-screen");
+    const webPadding = () => Number(flatStyle(webRoot.props.style).paddingBottom ?? 0);
+    await act(async () => { webRoot.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } }); });
+    await act(async () => { vp.setKeyboard(336); });
+    expect(webPadding(), "Web 真实遮挡 336 抬起").toBe(336);
+    // 宿主真实收缩到 508（==vv.height 844-336）→ 让位归零。
+    await act(async () => { webRoot.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 508 } } }); });
+    expect(webPadding(), "宿主真实收缩到 vv.height 才 alreadyAdjusted 归零，不双倍顶起").toBe(0);
+    await act(async () => { vp.setKeyboard(0); });
+    expect(webPadding()).toBe(0);
+  } finally {
+    await act(async () => { webRenderer.unmount(); });
   }
 });

@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
-import { useRpc, useAgent, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useRpc, useAgent, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { sessionWorkbenchSettings } from "../../shared/settings.ts";
+import { useKeyboardBeacon } from "./keyboard-beacon.tsx";
+import { QaComposerSheet } from "./qa-composer-sheet.tsx";
 import { formatSubmission, type Anchor, type Annotation, type Scope } from "../../shared/model.ts";
 import {
   CHOICES_METADATA_KEY, actionSubmitsSelections, choicesDocSchema, choicesRpc, deriveChoiceCardView, isLocalDeferPlaceholder,
@@ -242,6 +245,17 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     containerRef: webPaneRef,
     ...(keyboardInsetRuntime ?? {}),
   }), [layout, keyboardInsetRuntime]));
+  // R193（REQ-95/REQ-96 原型分支）：两个默认关闭的宿主设置开关。
+  //  - keyboardBeacon：独立信标订阅公开 RN Keyboard 事件并经插件 RPC 写日志（真机取证）。
+  //  - composerSheet：方案A——底栏只作入口，点按打开 SDK Modal 底部抽屉编辑/发送，键盘定位交宿主。
+  // 开关关闭时 v0.8.13 行为逐字不变；发送/outbox/幂等/图片/批注/重试/自动回主语义零变化。
+  const settings = useSettings(sessionWorkbenchSettings);
+  const beaconEnabled = settings.status === "ready" && settings.values.keyboardBeacon === true;
+  // R193 方案A（REQ-96，用户拍板完整实现）：仅原生 iOS/Android 走 SDK Modal 底部抽屉（键盘交宿主）；
+  // 桌面/移动 Web 保持 v0.8.13 内联输入，行为不变。
+  const composerSheetEnabled = Platform.OS === "ios" || Platform.OS === "android";
+  const beacon = useKeyboardBeacon({ enabled: beaconEnabled, screen: "qa-curated-focus", resolution: keyboardInset });
+  const [composerSheetOpen, setComposerSheetOpen] = useState(false);
   const keyboardHeightRef = useRef(0);
   keyboardHeightRef.current = keyboardInset.keyboardHeight;
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
@@ -1419,6 +1433,22 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (shouldAutoLeave) leave();
     }
   }, [busy, qaImages, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, legacyVisibleCards, legacyActiveUnfinishedCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, choicesDoc, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
+  // R193 方案A：抽屉发送成功（busy 落定 null 且无错误/无待确认）即关闭抽屉；失败/待确认保持打开便于重试。
+  // 用显式发送标记而非 busy 前后帧比较：React 可能把 send→null 批成单帧，比较法会漏。
+  // 自动回主（leave）会直接卸载本页，抽屉随之消失；此 effect 覆盖"发送成功但仍有剩余条目"的停留场景。
+  const sheetSendPendingRef = useRef(false);
+  const [sheetSendAttempt, setSheetSendAttempt] = useState(0);
+  const sendFromComposerSheet = useCallback(() => {
+    sheetSendPendingRef.current = true;
+    setSheetSendAttempt(n => n + 1);
+    void sendBatch();
+  }, [sendBatch]);
+  useEffect(() => {
+    if (composerSheetOpen && sheetSendPendingRef.current && busy === null && error === null && pendingNotice === null) {
+      sheetSendPendingRef.current = false;
+      setComposerSheetOpen(false);
+    }
+  }, [busy, error, pendingNotice, composerSheetOpen, sheetSendAttempt]);
   const reconcilePendingImage = useCallback(async (mode: "check" | "abandon") => {
     if (busy !== null || reconcilingPending !== null) return;
     const targetId = pendingSubmissionIdForActions;
@@ -1812,7 +1842,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       ref={webPaneRef}
       testID="qa-focus-screen"
       {...(webPaneAttrs as any)}
-      onLayout={keyboardInset.onLayout}
+      onLayout={(event: any) => {
+        keyboardInset.onLayout(event);
+        beacon.reportLayout("qa-focus-screen", event?.nativeEvent?.layout ?? {});
+      }}
       style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
     >
       <ScrollView
@@ -2099,7 +2132,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         })}
       </ScrollView>
 
-      <View testID="qa-focus-toolbar" style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}>
+      <View
+        testID="qa-focus-toolbar"
+        onLayout={(event: any) => beacon.reportLayout("qa-focus-toolbar", event?.nativeEvent?.layout ?? {})}
+        style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}
+      >
         <View style={{ width: "100%", maxWidth, alignSelf: "center", gap: 6 }}>
           {annotationDraftsNow.length > 0 && annotationSession && annotationScope ? (
             <View testID="qa-focus-annotation-bar" style={{ width: "100%", flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2161,39 +2198,65 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 borderRadius: 12, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0,
               }}
             >
-              <QaImagePickerButton images={qaImages} theme={theme} compact={compact} />
-              <TextInput
-                ref={followAutosize.setRef}
-                testID="qa-followup-input"
-                accessibilityLabel="继续追问"
-                multiline
-                numberOfLines={1}
-                scrollEnabled={followAutosize.scrollEnabled}
-                onContentSizeChange={handleFollowupInputContentSizeChange}
-                onFocus={handleFollowupInputFocus}
-                onBlur={handleFollowupInputBlur}
-                value={followText}
-                onChangeText={(value: string) => {
-                  const next = String(value ?? "");
-                  followTextRef.current = next;
-                  setFollowText(next);
-                  const scrollComposer = () => followAutosize.scrollToEnd();
-                  if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
-                  else setTimeout(scrollComposer, 0);
-                }}
-                editable={busy !== "send"}
-                placeholder="继续追问…"
-                placeholderTextColor={c.foregroundMuted}
-                maxLength={8000}
-                style={{
-                  flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
-                  ...followAutosize.style,
-                  color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: "transparent",
-                  borderWidth: 0, paddingHorizontal: compact ? 4 : 6, paddingVertical: compact ? 9 : 7,
-                  // S-01：Web 聚焦不绘制浏览器默认方形黑框；外轮廓只由同一圆角 composer 边框盒承担。
-                  ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0, outlineColor: "transparent", boxShadow: "none" } as any) : null),
-                }}
-              />
+              {composerSheetEnabled ? (
+                <Pressable
+                  testID="qa-image-add-button"
+                  accessibilityRole="button"
+                  accessibilityLabel="添加图片"
+                  onPress={() => setComposerSheetOpen(true)}
+                  style={{ width: 40, height: 40, minWidth: 40, minHeight: 40, borderRadius: 10, backgroundColor: c.surface0, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                >
+                  <Icon name="ImagePlus" size={20} color={qaImages.items.length > 0 ? c.foreground : c.foregroundMuted} />
+                </Pressable>
+              ) : (
+                <QaImagePickerButton images={qaImages} theme={theme} compact={compact} />
+              )}
+              {composerSheetEnabled ? (
+                <Pressable
+                  testID="qa-followup-input"
+                  accessibilityRole="button"
+                  accessibilityLabel="继续追问"
+                  onPress={() => setComposerSheetOpen(true)}
+                  style={{ flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, justifyContent: "center", paddingHorizontal: compact ? 4 : 6, paddingVertical: compact ? 9 : 7 }}
+                >
+                  <Text numberOfLines={1} style={{ color: followText.trim().length > 0 ? c.foreground : c.foregroundMuted, fontSize: base, lineHeight: lineH }}>
+                    {followText.trim().length > 0 ? followText : "继续追问…"}
+                  </Text>
+                </Pressable>
+              ) : (
+                <TextInput
+                  ref={followAutosize.setRef}
+                  testID="qa-followup-input"
+                  accessibilityLabel="继续追问"
+                  multiline
+                  numberOfLines={1}
+                  scrollEnabled={followAutosize.scrollEnabled}
+                  onContentSizeChange={handleFollowupInputContentSizeChange}
+                  onFocus={handleFollowupInputFocus}
+                  onBlur={handleFollowupInputBlur}
+                  value={followText}
+                  onChangeText={(value: string) => {
+                    const next = String(value ?? "");
+                    followTextRef.current = next;
+                    setFollowText(next);
+                    const scrollComposer = () => followAutosize.scrollToEnd();
+                    if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
+                    else setTimeout(scrollComposer, 0);
+                  }}
+                  editable={busy !== "send"}
+                  placeholder="继续追问…"
+                  placeholderTextColor={c.foregroundMuted}
+                  maxLength={8000}
+                  style={{
+                    flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
+                    ...followAutosize.style,
+                    color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: "transparent",
+                    borderWidth: 0, paddingHorizontal: compact ? 4 : 6, paddingVertical: compact ? 9 : 7,
+                    // S-01：Web 聚焦不绘制浏览器默认方形黑框；外轮廓只由同一圆角 composer 边框盒承担。
+                    ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0, outlineColor: "transparent", boxShadow: "none" } as any) : null),
+                  }}
+                />
+              )}
             </View>
             <Pressable
               testID="qa-followup-send"
@@ -2202,7 +2265,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               accessibilityHint={sendDisabledReason}
               {...(Platform.OS === "web" && sendDisabledReason ? { "aria-description": sendDisabledReason } as any : {})}
               disabled={sendDisabled}
-              onPress={() => { void sendBatch(); }}
+              onPress={() => { if (composerSheetEnabled) setComposerSheetOpen(true); else void sendBatch(); }}
               style={({ pressed }: any) => ({
                 minWidth: compact ? 60 : 64, minHeight: compact ? 44 : 40, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
                 backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1, flexShrink: 0,
@@ -2219,6 +2282,26 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
 
       {preview ? (
         <QaImageLightbox uri={preview.uri} alt={preview.alt} {...(preview.fileName ? { fileName: preview.fileName } : {})} theme={theme} compact={compact} onClose={() => setPreview(null)} />
+      ) : null}
+      {composerSheetEnabled ? (
+        <QaComposerSheet
+          open={composerSheetOpen}
+          onOpenChange={setComposerSheetOpen}
+          theme={theme}
+          compact={compact}
+          text={followText}
+          onTextChange={(next: string) => { followTextRef.current = next; setFollowText(next); }}
+          editable={busy !== "send"}
+          sendDisabled={sendDisabled}
+          sendDisabledReason={sendDisabledReason}
+          onSend={sendFromComposerSheet}
+          images={qaImages}
+          annotationDrafts={annotationDraftsNow}
+          onOpenAnnotation={annotationSession && annotationScope ? (note) => openAnnotationEditor(note.anchor, note) : undefined}
+          annotationError={annotationError}
+          error={error}
+          pendingNotice={pendingNotice}
+        />
       ) : null}
       {runtime && annotationSession && annotationScope ? (
         <EditorModal runtime={runtime} session={annotationSession} theme={theme} owner={QA_ANNOTATION_OWNER} hostToken={QA_ANNOTATION_OWNER} />

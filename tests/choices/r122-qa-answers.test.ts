@@ -740,12 +740,14 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     // R145：新增 session-workbench.qa.control + session-workbench.qa.image.read；旧 qa-answers 控制 RPC 保留兼容。
     assert.ok(handlerNames.includes("session-workbench.qa.control"), `统一入口必须注册问答 v3 控制 RPC: ${handlerNames.join(",")}`);
     assert.ok(handlerNames.includes("session-workbench.qa.image.read"), `统一入口必须注册安全图片读取 RPC: ${handlerNames.join(",")}`);
-    assert.equal(handlerNames.length, 13, `242-SW 热修补齐正式入口需求 live 后共 13 个 RPC/订阅: ${handlerNames.join(",")}`);
-    assert.equal(settings.length, 1, "R186：仍经官方 registerSettings 保留同一宿主设置定义（schema 为空对象）");
+    // R193 契约更新依据：新增 mobile.keyboard.beacon 信标 RPC（13→14）；设置 schema 新增两个默认 false 的原型开关
+    // （keyboardBeacon/composerSheet，additive 默认值字段）。R186 旧开关退役语义保留：askWithoutCardGuard 仍被安全忽略。
+    assert.equal(handlerNames.length, 14, `R193 新增键盘信标后共 14 个 RPC/订阅: ${handlerNames.join(",")}`);
+    assert.equal(settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
-    assert.deepEqual(settings[0].schema.parse({}), {}, "R186：旧唯一开关已退役，默认设置不再产出任何字段");
-    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: false }), {}, "旧设置关闭值被安全忽略");
-    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: true }), {}, "旧设置开启值被安全忽略");
+    assert.deepEqual(settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关");
+    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: false }), { keyboardBeacon: false }, "旧设置关闭值被安全忽略");
+    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: true }), { keyboardBeacon: false }, "旧设置开启值被安全忽略");
     const out = await hooks.get("agent.open.before")!({
       request: {
         agentId: "agent-a", provider: "antigravity", purpose: "interactive", background: false, reason: "create",

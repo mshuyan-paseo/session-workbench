@@ -283,9 +283,12 @@ test("R186-04 历史 session-workbench-ask-guard 元数据安全忽略：合法 
 });
 
 test("R186-05 旧设置 askWithoutCardGuard 安全忽略：schema 解析不报错且不再产出该字段", async () => {
+  // R193 契约更新依据：schema 新增 keyboardBeacon/composerSheet 两个默认 false 原型开关（additive 兼容）；
+  // R186 核心语义不变——旧 askWithoutCardGuard 任意值仍被安全忽略、绝不复活。
+  const R193_DEFAULTS = { keyboardBeacon: false };
   for (const legacy of [{}, { askWithoutCardGuard: false }, { askWithoutCardGuard: true }, { askWithoutCardGuard: "broken" }, { askWithoutCardGuard: null }]) {
     const parsed = sessionWorkbenchSettings.schema.parse(legacy);
-    assert.deepEqual(parsed, {}, `旧设置 ${JSON.stringify(legacy)} 必须安全忽略为合法空设置`);
+    assert.deepEqual(parsed, R193_DEFAULTS, `旧设置 ${JSON.stringify(legacy)} 必须安全忽略为合法默认设置（旧开关绝不复活）`);
   }
   assert.equal(sessionWorkbenchSettings.id, "session-workbench");
   assert.equal(sessionWorkbenchSettings.scope, "host");
@@ -296,7 +299,7 @@ test("R186-05 旧设置 askWithoutCardGuard 安全忽略：schema 解析不报�
     await h.open();
     await flush();
     assert.equal(h.state.definition.id, "session-workbench");
-    assert.deepEqual(h.state.definition.schema.parse(h.state.settings), {});
+    assert.deepEqual(h.state.definition.schema.parse(h.state.settings), R193_DEFAULTS);
     await beginTurn(h, "t-legacy-settings");
     await finishTurn(h, "t-legacy-settings", ASK_TEXT);
     assert.equal(selfCheckSends(h).length, 0, "旧设置关闭态/开启态均不再影响已退役提醒");

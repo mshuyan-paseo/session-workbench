@@ -11,14 +11,16 @@ import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
 /**
  * R192 真实生效入口 QaCuratedFocusScreen 键盘避让 + 中间卡片聚焦滚入可视区回归锁。
  *
- * 旧 R163/R2 结构用例只直接驱动 useKeyboardInset 探针或历史 QaFocusScreen 包装；
- * 本文件直接挂载生产 QaCuratedFocusScreen，并通过仅测试注入的 keyboardInsetRuntime
- * 驱动真实 useKeyboardInset 的 iOS / Android 原生分支与 fake ScrollView 几何：
+ * R193（REQ-96）设计变更迁移：原生 iOS/Android 键盘避让改由宿主 SDK Modal 底部抽屉负责，
+ * useKeyboardInset 在原生恒返回零避让、不再订阅公开 RN Keyboard/Dimensions；移动 Web 的
+ * visualViewport 路径逐字保留。旧原生 fakeKeyboard 几何断言迁移到 Web visualViewport 替身
+ * （fakeViewportWindow）驱动——同一套 paddingBottom + 滚动跟随几何在 Web 路径仍然生效：
  *  - 0→336 键盘升起（及增高）即使 ScrollView 视口未再次 onLayout 也必须触发自动滚动；
- *  - overlay 场景根节点真实 paddingBottom 抬起底栏；宿主已收缩容器时归零 alreadyAdjusted 不双倍顶起；
+ *  - overlay 场景根节点真实 paddingBottom 抬起底栏；宿主已收缩容器（根高==vv.height）时归零 alreadyAdjusted 不双倍顶起；
  *  - 聊天流中间卡片聚焦时按真实 y/height 精确 scrollTo（不是盲目 scrollToEnd），
  *    键盘激活时 contentContainerStyle.paddingBottom 增加可滚动余量，多行增高后继续把输入框留在可视区；
  *  - 底栏多行增高时当前聚焦追问框再次滚到底部，失焦/无焦点时不乱抢滚动。
+ * Android 用例改为断言新原生契约：根 paddingBottom 恒 0、底栏为入口 Pressable（onPress、无 onChangeText）、无 KeyboardAvoidingView。
  */
 
 const theme = {
@@ -29,7 +31,6 @@ const theme = {
   },
   fontSize: { base: 14, sm: 12, lg: 16 },
 } as any;
-const layout = { compact: true, platform: "ios" } as any;
 const host = { id: "host-r192", label: "Host R192" } as any;
 const NOW = Date.now();
 
@@ -50,6 +51,36 @@ function fakeKeyboard() {
     emit(name: string, event: any) { for (const fn of [...(listeners.get(name) ?? [])]) fn(event); },
     names() { return [...listeners.keys()].sort(); },
     count() { let total = 0; for (const set of listeners.values()) total += set.size; return total; },
+  };
+}
+
+/**
+ * R193 迁移：移动 Web visualViewport 替身。setKeyboard(h) 把 vv.height 收缩到 initial-h 并触发
+ * resize/scroll（及 window resize）监听，复现旧原生 fakeKeyboard 的遮挡几何；listenerCount 用于卸载释放断言。
+ */
+function fakeViewportWindow(initial = 844) {
+  const vvListeners = new Set<(event?: any) => void>();
+  const winListeners = new Set<(event?: any) => void>();
+  const vv = {
+    height: initial,
+    offsetTop: 0,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { vvListeners.delete(fn); },
+  };
+  const win = {
+    innerHeight: initial,
+    visualViewport: vv,
+    addEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.add(fn); },
+    removeEventListener: (_t: string, fn: (event?: any) => void) => { winListeners.delete(fn); },
+  };
+  return {
+    win,
+    setKeyboard(h: number) {
+      vv.height = initial - h;
+      for (const fn of [...vvListeners]) fn();
+      for (const fn of [...winListeners]) fn();
+    },
+    listenerCount: () => vvListeners.size + winListeners.size,
   };
 }
 
@@ -119,15 +150,15 @@ interface ScrollCall { kind: "scrollTo" | "scrollToEnd"; x?: number; y?: number;
 
 async function mountFocus(keyboardRuntime?: any) {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-  // v0.8.13: native path tests must run with the same real Platform.OS as the injected native channel.
-  // Previously this suite left Platform.OS="web" while injecting platform:"ios", so it silently exercised
-  // the mobile-web visualViewport resolution and never rendered the production iOS keyboard branch.
-  Platform.OS = keyboardRuntime?.platform === "android" ? "android" : "ios";
+  // R193 迁移：Platform.OS 必须与注入的 runtime.platform 一致——web 走 visualViewport 内联输入，
+  // ios/android 走宿主抽屉入口（composerSheetEnabled 直接读 Platform.OS）。layout.platform 同步对齐。
+  const platform = keyboardRuntime?.platform === "android" ? "android" : keyboardRuntime?.platform === "web" ? "web" : "ios";
+  Platform.OS = platform;
   const calls: ScrollCall[] = [];
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(h(QaCuratedFocusScreen, {
-      agentId: "a1", params: { agentId: "a1" }, theme, layout, host,
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: { compact: true, platform }, host,
       navigation: { openAgent: () => {}, openWorkspace: () => {} }, openScreen: () => {},
       ...(keyboardRuntime ? { keyboardInsetRuntime: keyboardRuntime } : {}),
     } as any), {
@@ -166,15 +197,16 @@ function pureUnreadScenario() {
   return t;
 }
 
-test("R192 QaCuratedFocusScreen iOS 真实分支：底栏聚焦后键盘 0→336 即使 ScrollView 未再次 onLayout 也自动滚到底部；根 paddingBottom 真实抬起底栏；宿主已收缩时不双倍顶起", async () => {
-  const keyboard = fakeKeyboard();
+test("R192 QaCuratedFocusScreen Web visualViewport（R193 迁移自 iOS 原生分支）：底栏聚焦后键盘 0→336 即使 ScrollView 未再次 onLayout 也自动滚到底部；根 paddingBottom 真实抬起底栏；宿主已收缩时不双倍顶起", async () => {
+  const vp = fakeViewportWindow(844);
   pureUnreadScenario();
-  const { renderer, calls } = await mountFocus({ platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 });
+  const { renderer, calls } = await mountFocus({ platform: "web", windowObject: vp.win });
   const root = hostNode(renderer, "qa-focus-screen");
   const scroll = hostNode(renderer, "qa-focus-scroll");
   expect(root, "真实 QaCuratedFocusScreen 根节点已渲染").toBeTruthy();
   expect(scroll).toBeTruthy();
-  expect(keyboard.names().sort()).toEqual(["keyboardDidChangeFrame", "keyboardDidHide", "keyboardDidShow", "keyboardWillChangeFrame", "keyboardWillHide", "keyboardWillShow"]);
+  // Web 路径订阅 visualViewport resize+scroll 与 window resize（共 3 个监听），不再订阅原生 RN Keyboard。
+  expect(vp.listenerCount()).toBe(3);
   await layoutNode(root, 0, 844);
   await layoutNode(scroll, 0, 460);
   await act(async () => { scroll.props.onContentSizeChange(390, 1800); });
@@ -186,7 +218,7 @@ test("R192 QaCuratedFocusScreen iOS 真实分支：底栏聚焦后键盘 0→336
   calls.length = 0;
 
   // 键盘 0→336：不触发 ScrollView onLayout；旧 curated 入口漏迁 keyboardHeight effect 时这里没有任何滚动。
-  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
+  await act(async () => { vp.setKeyboard(336); });
   expect(rootPaddingBottom(renderer), "未收缩容器 overlay：根 paddingBottom=336 真实抬起底栏并收缩 ScrollView").toBe(336);
   await waitFrames();
   const afterShow = calls.filter(c => c.kind === "scrollTo");
@@ -195,43 +227,65 @@ test("R192 QaCuratedFocusScreen iOS 真实分支：底栏聚焦后键盘 0→336
 
   // 键盘增高 336→380 也必须重新滚到底部，让最新内容仍紧贴底栏上方。
   calls.length = 0;
-  await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 380, screenY: 464 } }); });
+  await act(async () => { vp.setKeyboard(380); });
   expect(rootPaddingBottom(renderer)).toBe(380);
   await waitFrames();
   expect(calls.filter(c => c.kind === "scrollTo").length, "键盘增高再次触发自动滚动").toBeGreaterThan(0);
 
-  // 宿主 KeyboardAvoiding/系统已按 380 的键盘把根从 844 收缩到 464：alreadyAdjusted 生效，paddingBottom 归零不双倍顶起。
+  // 宿主/移动浏览器已按 380 的键盘把根从 844 收缩到 464（根高==vv.height）：alreadyAdjusted 生效，paddingBottom 归零不双倍顶起。
   await layoutNode(root, 0, 464);
   expect(rootPaddingBottom(renderer), "宿主已收缩量覆盖键盘 380 时 paddingBottom=0，不双倍顶起").toBe(0);
-  await act(async () => { keyboard.emit("keyboardWillHide", {}); });
+  await act(async () => { vp.setKeyboard(0); });
   expect(rootPaddingBottom(renderer)).toBe(0);
   await unmount(renderer);
-  expect(keyboard.count()).toBe(0);
+  expect(vp.listenerCount()).toBe(0);
 });
 
-test("R192 QaCuratedFocusScreen Android 真实分支：keyboardDidShow 300 overlay 补 paddingBottom=300 且触发自动滚动；adjustResize 收缩 544 后归零不双倍", async () => {
+test("R192 QaCuratedFocusScreen Android 新原生契约（R193/REQ-96）：键盘交宿主抽屉，根 paddingBottom 恒 0、不订阅 RN Keyboard；底栏为入口 Pressable（onPress、无 onChangeText）；无 KeyboardAvoidingView；Web 等价几何 300/544 仍生效", async () => {
   const keyboard = fakeKeyboard();
   pureUnreadScenario();
-  const { renderer, calls } = await mountFocus({ platform: "android", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 });
+  const { renderer } = await mountFocus({ platform: "android", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 });
   const root = hostNode(renderer, "qa-focus-screen");
   const scroll = hostNode(renderer, "qa-focus-scroll");
   await layoutNode(root, 0, 844);
   await layoutNode(scroll, 0, 460);
   await act(async () => { scroll.props.onContentSizeChange(390, 1800); });
-  const follow = hostNode(renderer, "qa-followup-input");
-  await act(async () => { follow.props.onFocus({}); });
-  await waitFrames();
-  calls.length = 0;
+  // 原生不再订阅公开 RN Keyboard：注入通道零监听，事件到达也不抬起根。
+  expect(keyboard.names()).toEqual([]);
+  expect(keyboard.count()).toBe(0);
+  const entry = hostNode(renderer, "qa-followup-input");
+  expect(entry, "底栏入口节点保留原 testID").toBeTruthy();
+  expect(typeof entry.props.onPress, "原生底栏输入区必须是入口 Pressable").toBe("function");
+  expect(entry.props.onChangeText, "原生底栏不再直接键入").toBeUndefined();
+  expect(entry.props.onFocus, "原生入口不再是内联输入框").toBeUndefined();
+  expect(renderer.root.findAll((n: any) => n.type === "KeyboardAvoidingView" || n.props?.testID === "qa-focus-keyboard-avoider")).toHaveLength(0);
+  expect(rootPaddingBottom(renderer)).toBe(0);
   await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 300, screenY: 544 } }); });
-  expect(rootPaddingBottom(renderer)).toBe(300);
-  await waitFrames();
-  expect(calls.filter(c => c.kind === "scrollTo").length, "Android keyboardDidShow 同样触发焦点滚动").toBeGreaterThan(0);
-  expect(calls[calls.length - 1]).toMatchObject({ kind: "scrollTo", y: 1340 });
-  // Android adjustResize 宿主把根缩到 544：补齐的 300 立即撤销，避免双倍顶起。
+  expect(rootPaddingBottom(renderer), "原生键盘事件到达根仍恒 0（宿主抽屉负责避让）").toBe(0);
+  // adjustResize 宿主把根缩到 544：原生根本就不补 padding，仍恒 0。
   await layoutNode(root, 0, 544);
-  expect(rootPaddingBottom(renderer), "宿主已收缩 300 后 paddingBottom=0").toBe(0);
+  expect(rootPaddingBottom(renderer)).toBe(0);
+  // 入口点按打开 SDK Modal 底部抽屉，抽屉内出现 TextInput（键盘定位交宿主）。
+  await act(async () => { entry.props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input"), "点按入口后抽屉内出现 TextInput").toBeTruthy();
+  expect(renderer.root.findAll((n: any) => n.type === "Modal").length, "抽屉必须是 SDK Modal").toBeGreaterThan(0);
   await unmount(renderer);
   expect(keyboard.count()).toBe(0);
+
+  // Web 等价几何（保留旧 Android 300/544 覆盖）：visualViewport 遮挡 300 → paddingBottom=300；宿主收缩到 544（==vv.height）→ 归零不双倍。
+  const vp = fakeViewportWindow(844);
+  const web = await mountFocus({ platform: "web", windowObject: vp.win });
+  const webRoot = hostNode(web.renderer, "qa-focus-screen");
+  const webScroll = hostNode(web.renderer, "qa-focus-scroll");
+  await layoutNode(webRoot, 0, 844);
+  await layoutNode(webScroll, 0, 460);
+  await act(async () => { webScroll.props.onContentSizeChange(390, 1800); });
+  await act(async () => { vp.setKeyboard(300); });
+  expect(rootPaddingBottom(web.renderer), "Web 遮挡 300 → paddingBottom=300").toBe(300);
+  await layoutNode(webRoot, 0, 544);
+  expect(rootPaddingBottom(web.renderer), "宿主已收缩 300 后 paddingBottom=0").toBe(0);
+  await unmount(web.renderer);
+  expect(vp.listenerCount()).toBe(0);
 });
 
 function middleCardScenario(mode: "multi" | "text") {
@@ -257,13 +311,13 @@ function middleCardScenario(mode: "multi" | "text") {
   return mode === "multi" ? cMid : cText;
 }
 
-test("R192 QaCuratedFocusScreen 中间卡片输入框：聚焦按真实卡片 y/height 精确 scrollTo（绝非盲目 scrollToEnd），键盘激活留足底部可滚动余量，多行增高继续跟随；失焦与无焦点不乱抢滚动", async () => {
+test("R192 QaCuratedFocusScreen 中间卡片输入框（Web visualViewport，R193 迁移）：聚焦按真实卡片 y/height 精确 scrollTo（绝非盲目 scrollToEnd），键盘激活留足底部可滚动余量，多行增高继续跟随；失焦与无焦点不乱抢滚动", async () => {
   for (const mode of ["multi", "text"] as const) {
     resetHarness();
     clearChoiceDraftsForAgent("host-r192", "a1");
-    const keyboard = fakeKeyboard();
+    const vp = fakeViewportWindow(844);
     middleCardScenario(mode);
-    const { renderer, calls } = await mountFocus({ platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 });
+    const { renderer, calls } = await mountFocus({ platform: "web", windowObject: vp.win });
     const root = hostNode(renderer, "qa-focus-screen");
     const scroll = hostNode(renderer, "qa-focus-scroll");
     expect(root).toBeTruthy();
@@ -302,7 +356,7 @@ test("R192 QaCuratedFocusScreen 中间卡片输入框：聚焦按真实卡片 y/
     expect(contentPaddingBottom(renderer), "键盘未弹起时不预留卡片余量").toBe(28);
     // 键盘随后弹起 0→336：当前聚焦中间卡片，仍需再次校正滚动并预留底部余量。
     calls.length = 0;
-    await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
+    await act(async () => { vp.setKeyboard(336); });
     expect(rootPaddingBottom(renderer)).toBe(336);
     await waitFrames();
     scrollTos = calls.filter(c => c.kind === "scrollTo");
@@ -326,19 +380,19 @@ test("R192 QaCuratedFocusScreen 中间卡片输入框：聚焦按真实卡片 y/
     await act(async () => { inputs[0]!.props.onBlur({}); });
     calls.length = 0;
     await layoutNode(focusedCard, focusedCardY, focusedCardHeight + 140);
-    await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 380, screenY: 464 } }); });
+    await act(async () => { vp.setKeyboard(380); });
     await waitFrames();
     expect(calls.length, "失焦后卡片增高/键盘变化不抢滚动").toBe(0);
     expect(contentPaddingBottom(renderer), "失焦后卡片余量撤销").toBe(28);
     await unmount(renderer);
-    expect(keyboard.count()).toBe(0);
+    expect(vp.listenerCount()).toBe(0);
   }
 });
 
-test("R192 QaCuratedFocusScreen 底栏追问多行增高：聚焦时再次滚到底部；失焦后增高不乱抢；文本输入 onChangeText 仍正常更新草稿", async () => {
-  const keyboard = fakeKeyboard();
+test("R192 QaCuratedFocusScreen 底栏追问多行增高（Web visualViewport，R193 迁移）：聚焦时再次滚到底部；失焦后增高不乱抢；文本输入 onChangeText 仍正常更新草稿", async () => {
+  const vp = fakeViewportWindow(844);
   pureUnreadScenario();
-  const { renderer, calls } = await mountFocus({ platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 });
+  const { renderer, calls } = await mountFocus({ platform: "web", windowObject: vp.win });
   const root = hostNode(renderer, "qa-focus-screen");
   const scroll = hostNode(renderer, "qa-focus-scroll");
   await layoutNode(root, 0, 844);
@@ -346,7 +400,7 @@ test("R192 QaCuratedFocusScreen 底栏追问多行增高：聚焦时再次滚到
   await act(async () => { scroll.props.onContentSizeChange(390, 1800); });
   const follow = () => hostNode(renderer, "qa-followup-input");
   await act(async () => { follow().props.onFocus({}); });
-  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
+  await act(async () => { vp.setKeyboard(336); });
   await waitFrames();
   await act(async () => { follow().props.onChangeText("第一行\n第二行\n第三行"); await flush(); });
   // 旧输入框初始内容高度 44（仅记录基准，不触发）；随后多行增高到 96 才触发跟随。
@@ -364,5 +418,5 @@ test("R192 QaCuratedFocusScreen 底栏追问多行增高：聚焦时再次滚到
   await waitFrames();
   expect(calls.length, "底栏失焦后多行增高不抢滚动").toBe(0);
   await unmount(renderer);
-  expect(keyboard.count()).toBe(0);
+  expect(vp.listenerCount()).toBe(0);
 });

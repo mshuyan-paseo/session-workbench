@@ -188,7 +188,8 @@ export function useToast() {
 }
 
 export const Modal = Object.assign(
-  ({ open, children }: { open: boolean; children?: ReactNode }) =>
-    open ? createElement("Modal", null, children) : null,
+  // R193：透传 title/onOpenChange 到宿主节点（保真宿主 Modal 契约），供抽屉关闭/草稿保存结构测试驱动。
+  ({ open, title, onOpenChange, children }: { open: boolean; title?: string; onOpenChange?: (open: boolean) => void; children?: ReactNode }) =>
+    open ? createElement("Modal", { title, onOpenChange }, children) : null,
   { Content: ({ children }: { children?: ReactNode }) => createElement("ModalContent", null, children) },
 );

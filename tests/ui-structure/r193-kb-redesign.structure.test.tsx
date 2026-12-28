@@ -1,0 +1,319 @@
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { createElement as h } from "react";
+import { beforeEach, expect, test, vi } from "vitest";
+import { Keyboard, Platform } from "react-native";
+import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
+import { QaCuratedFocusScreen } from "../../client/qa/qa-curated-focus";
+import { QaFocusScreen } from "../../client/qa/qa-focus";
+import { DiagnosticsSettingsScreen } from "../../client/settings/diagnostics-settings";
+import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
+import { CHOICES_METADATA_KEY, CHOICES_RPC_NAME, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices";
+import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
+import { sessionWorkbenchSettings } from "../../shared/settings";
+import { SW_CLIENT_BUILD } from "../../shared/build-info";
+
+/**
+ * R193 止损重设计（REQ-95/REQ-96，方案A经用户拍板为完整实现）结构回归：
+ *  - 方案A仅原生 iOS/Android：底栏只作入口，点按打开 SDK Modal 底部抽屉编辑同一草稿；
+ *    发送仍走唯一 submit_batch/follow_up 结构化通道；成功关抽屉并自动回主；抽屉关闭再开草稿不丢。
+ *  - 桌面/移动 Web：保持 v0.8.13 内联输入，行为逐字不变（无抽屉）。
+ *  - 诊断信标：仅设置 keyboardBeacon=true 时上报结构化证据；默认关闭零上报；卸载静默。
+ */
+
+const theme = {
+  colors: {
+    surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5",
+    foreground: "#1a1a1e", foregroundMuted: "#71717a", accent: "#20744A", accentForeground: "#ffffff",
+    border: "rgba(26, 26, 30, 0.063)", statusSuccess: "#3e704a", statusWarning: "#7b5d39", statusDanger: "#9d433b",
+  },
+  fontSize: { base: 14, sm: 12, lg: 16 },
+} as any;
+const iosLayout = { compact: true, platform: "ios" } as any;
+const webLayout = { compact: true, platform: "web" } as any;
+const host = { id: "host-r193", label: "Host R193" } as any;
+const NOW = Date.now();
+
+beforeEach(() => {
+  resetHarness();
+  clearChoiceDraftsForAgent("host-r193", "a1");
+  Platform.OS = "web";
+});
+
+function topic(seq: number, over: Partial<QaTopic> = {}): QaTopic {
+  return {
+    topicId: `qa-${seq}`, seq, entrySeq: seq, title: `事项 ${seq}`, createdAt: NOW - 5000 + seq, updatedAt: NOW - 1000 + seq,
+    settledAt: null, revision: 1, unreadAssistant: true, awaiting: null, turnCount: 1, turnIds: [`t-${seq}`],
+    lastAssistantTurnId: `t-${seq}`, cardBindings: [], ...over,
+  };
+}
+function qaDoc(topics: QaTopic[]): QaDoc {
+  const T = NOW + 10;
+  const doc: QaDoc = {
+    version: 1, agentId: "a1", revision: 3, nextSeq: Math.max(0, ...topics.map(t => t.seq)), archivedAt: null,
+    updatedAt: T, review: { alertRevision: 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
+    topics: Object.fromEntries(topics.map(t => [t.topicId, t])),
+  };
+  doc.review = deriveReview(doc, T, 1);
+  return doc;
+}
+function card(id: string, over: Partial<StoredChoiceCard> = {}): StoredChoiceCard {
+  return {
+    cardId: id, inputKey: `k-${id}`, title: `卡片 ${id}`, hint: "请确认", mode: "multi", allowNote: true,
+    groups: [], items: [{ id: "x", label: "选项 X" }, { id: "y", label: "选项 Y" }],
+    actions: [{ id: "confirm", label: "确认发送", kind: "primary", submitsSelections: true }],
+    createdAt: NOW, expiresAt: NOW + 600_000, submission: null, resolved: null, ...over,
+  } as StoredChoiceCard;
+}
+function choicesDoc(cards: StoredChoiceCard[]): ChoicesDoc {
+  return { version: 1, agentId: "a1", nextSeq: cards.length + 1, archivedAt: null, updatedAt: NOW, cards: Object.fromEntries(cards.map(c => [c.cardId, c])) };
+}
+function setAgent(metadata: Record<string, unknown>) {
+  harness.clientState.agents = [{ id: "a1", workspaceId: "w1", title: "会话", status: "idle", metadata }] as any;
+}
+const flush = async (rounds = 16) => { for (let i = 0; i < rounds; i += 1) await Promise.resolve(); };
+const byTestID = (root: any, testID: string) => root.findAll((n: any) => n.props?.testID === testID);
+const hostNode = (renderer: ReactTestRenderer, testID: string) =>
+  renderer.root.findAll((n: any) => n.props?.testID === testID && typeof n.type === "string")[0];
+
+function settingsState(values: { keyboardBeacon?: boolean }, saveSpy?: (values: any, revision: string) => Promise<boolean>) {
+  return {
+    status: "ready",
+    values: { keyboardBeacon: false, ...values },
+    revision: "1",
+    saving: false,
+    saveError: null,
+    save: saveSpy ?? (async () => true),
+    reset: async () => true,
+    reload: async () => {},
+  } as any;
+}
+
+function setupRpc(topics: QaTopic[], submitCalls: any[], followCalls: any[] = []) {
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") {
+      return {
+        ok: true, topicMeta: topics.find(t => t.topicId === input.topicId),
+        rounds: [{ turnId: `t-${input.topicId}`, blocks: [{ kind: "text", role: "assistant", text: `原文 ${input.topicId}` }] }],
+        nextCursor: null, source: "archive", contextComplete: true,
+      };
+    }
+    if (input.action === "submit_batch") {
+      submitCalls.push(structuredClone(input));
+      return { ok: true, delivery: "sent", resolvedSupersededCardIds: [] };
+    }
+    if (input.action === "follow_up") {
+      followCalls.push(structuredClone(input));
+      return { ok: true, topicRevision: 2, nextTopicId: null };
+    }
+    return { ok: true };
+  };
+}
+
+async function mountCurated(options: { settings?: any; platform?: "ios" | "web" } = {}) {
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = options.platform ?? "web";
+  if (options.settings) harness.settingsOverride = options.settings;
+  let renderer!: ReactTestRenderer;
+  const navigation = { openAgent: vi.fn(), openWorkspace: () => {} };
+  await act(async () => {
+    renderer = create(h(QaCuratedFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: Platform.OS === "ios" ? iosLayout : webLayout, host,
+      navigation, openScreen: () => {},
+    } as any), {
+      createNodeMock: (element: any) => {
+        if (element?.props?.testID === "qa-focus-scroll") return { scrollTo: () => {}, scrollToEnd: () => {} };
+        return {};
+      },
+    });
+  });
+  await act(async () => { await flush(); });
+  return { renderer, navigation };
+}
+
+async function unmount(renderer: ReactTestRenderer) {
+  await act(async () => { renderer.unmount(); });
+}
+
+test("R193-STRUCT-BEACON-1 信标默认关闭零上报；开启后上报构建标识/平台/键盘事件/根布局，客户端限频，卸载后静默", async () => {
+  const reports: any[] = [];
+  harness.rpcImpls["mobile.keyboard.beacon"] = async (input: any) => { reports.push(structuredClone(input)); return { ok: true }; };
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const off = await mountCurated({ platform: "ios" });
+  await act(async () => { (Keyboard as any).emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 464 } }); await flush(); });
+  expect(reports, "默认关闭时信标绝不发任何 RPC").toHaveLength(0);
+  await unmount(off.renderer);
+  const on = await mountCurated({ platform: "ios", settings: settingsState({ keyboardBeacon: true }) });
+  await act(async () => { await flush(); });
+  const open = reports.find(r => r.kind === "open");
+  expect(open, "开启后专注页挂载即上报 open").toBeTruthy();
+  expect(open.build).toBe(SW_CLIENT_BUILD);
+  expect(open.platform).toBe("ios");
+  const before = reports.length;
+  await act(async () => {
+    for (let i = 0; i < 30; i += 1) (Keyboard as any).emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 464 } });
+    await flush();
+  });
+  const willShow = reports.slice(before).filter(r => r.kind === "keyboard" && r.name === "keyboardWillShow");
+  expect(willShow.length, "同名事件高频到达必须客户端限频").toBeGreaterThan(0);
+  expect(willShow.length).toBeLessThanOrEqual(2);
+  expect(willShow[0]).toMatchObject({ height: 336, screenY: 464, platform: "ios", build: SW_CLIENT_BUILD });
+  const root = hostNode(on.renderer, "qa-focus-screen");
+  await act(async () => { root.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 810 } } }); await flush(); });
+  expect(reports.some(r => r.kind === "layout" && r.name === "qa-focus-screen" && r.height === 810)).toBe(true);
+  const countAtUnmount = reports.length;
+  await unmount(on.renderer);
+  await act(async () => { (Keyboard as any).emit("keyboardDidShow", { endCoordinates: { height: 336, screenY: 464 } }); await flush(); });
+  expect(reports.length, "卸载后信标订阅必须释放，不再上报").toBe(countAtUnmount);
+});
+
+test("R193-STRUCT-SHEET-1 原生方案A：底栏只作入口，点按打开 SDK Modal 抽屉编辑同一草稿，发送仍走唯一 submit_batch，成功后抽屉关闭并自动回主", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer, navigation } = await mountCurated({ platform: "ios" });
+  const entry = hostNode(renderer, "qa-followup-input");
+  expect(entry, "底栏入口节点保留原 testID").toBeTruthy();
+  expect(typeof entry.props.onPress, "原生底栏输入区必须是入口 Pressable").toBe("function");
+  expect(entry.props.onChangeText, "原生底栏不再直接键入").toBeUndefined();
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "初始抽屉关闭").toHaveLength(0);
+  await act(async () => { entry.props.onPress(); await flush(); });
+  const sheetInput = hostNode(renderer, "qa-followup-sheet-input");
+  expect(sheetInput, "点按入口后 SDK Modal 抽屉内出现 TextInput").toBeTruthy();
+  expect(renderer.root.findAll((n: any) => n.type === "Modal").length, "抽屉必须是 SDK Modal").toBeGreaterThan(0);
+  await act(async () => { sheetInput.props.onChangeText("抽屉里的追问"); await flush(); });
+  const sheetSend = hostNode(renderer, "qa-followup-sheet-send");
+  expect(sheetSend.props.disabled, "有文字时抽屉发送可点").not.toBe(true);
+  await act(async () => { await sheetSend.props.onPress(); await flush(32); });
+  expect(submitCalls).toHaveLength(1);
+  expect(submitCalls[0]).toMatchObject({ agentId: "a1", action: "submit_batch", text: "抽屉里的追问" });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "成功发送后抽屉关闭").toHaveLength(0);
+  expect(navigation.openAgent, "自动回主语义保持不变").toHaveBeenCalled();
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SHEET-2 桌面/移动 Web 保持 v0.8.13 内联输入（方案A仅原生），无抽屉", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "web" });
+  const input = hostNode(renderer, "qa-followup-input");
+  expect(typeof input.props.onChangeText, "Web 仍可直接键入").toBe("function");
+  await act(async () => { input.props.onChangeText("底栏直接输入"); await flush(); });
+  const send = hostNode(renderer, "qa-followup-send");
+  await act(async () => { await send.props.onPress(); await flush(32); });
+  expect(submitCalls).toHaveLength(1);
+  expect(submitCalls[0].text).toBe("底栏直接输入");
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "Web 无抽屉").toHaveLength(0);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SHEET-3 原生卡片文字回答入口打开抽屉编辑同一草稿，结构化提交 cardId/actionId/selectedIds/note 语义不变", async () => {
+  const textCard = card("c-1", { mode: "text", items: [], allowNote: false, actions: [{ id: "send", label: "发送回答", kind: "primary", submitsSelections: false }] });
+  const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([textCard]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entries = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "回答内容" && typeof n.props?.onPress === "function");
+  expect(entries.length, "原生文字回答输入成为抽屉入口").toBeGreaterThan(0);
+  expect(entries[0].props.onChangeText).toBeUndefined();
+  await act(async () => { entries[0].props.onPress(); await flush(); });
+  const sheetInput = hostNode(renderer, "choice-text-sheet-input");
+  expect(sheetInput, "卡片回答抽屉内 TextInput").toBeTruthy();
+  await act(async () => { sheetInput.props.onChangeText("结构化回答正文"); await flush(); });
+  const done = hostNode(renderer, "choice-sheet-done");
+  await act(async () => { done.props.onPress(); await flush(); });
+  const barEntry = hostNode(renderer, "qa-followup-input");
+  await act(async () => { barEntry.props.onPress(); await flush(); });
+  const sheetSend = hostNode(renderer, "qa-followup-sheet-send");
+  expect(sheetSend.props.disabled, "已填回答卡使发送可点").not.toBe(true);
+  await act(async () => { await sheetSend.props.onPress(); await flush(32); });
+  expect(submitCalls).toHaveLength(1);
+  expect(submitCalls[0].cards).toHaveLength(1);
+  expect(submitCalls[0].cards[0]).toMatchObject({ cardId: "c-1", actionId: "send", selectedIds: [], note: "结构化回答正文" });
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SHEET-4 原生抽屉关闭再打开草稿不丢（追问与卡片备注）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entry = hostNode(renderer, "qa-followup-input");
+  await act(async () => { entry.props.onPress(); await flush(); });
+  let sheetInput = hostNode(renderer, "qa-followup-sheet-input");
+  await act(async () => { sheetInput.props.onChangeText("暂存草稿追问"); await flush(); });
+  // 关闭抽屉（Modal onOpenChange(false)），不发送。
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "抽屉已关闭").toHaveLength(0);
+  // 入口预览应显示暂存草稿（Pressable 的子 Text 的 children）。
+  const previewText = hostNode(renderer, "qa-followup-input").props.children?.props?.children;
+  expect(String(previewText)).toContain("暂存草稿追问");
+  // 重新打开，草稿仍在。
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  sheetInput = hostNode(renderer, "qa-followup-sheet-input");
+  expect(sheetInput.props.value, "抽屉关闭再打开草稿不丢").toBe("暂存草稿追问");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SHEET-5 原生 legacy 卡片专注页底栏成入口、抽屉编辑草稿；v0.8.13 语义保留（legacy-choice 路由追问本就不发 RPC，卡片提交仍走 choices 结构化通道）", async () => {
+  const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }, { id: "safe", label: "稳妥发布" }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
+  setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
+  const submitCalls: any[] = [];
+  const followCalls: any[] = [];
+  const choiceCalls: any[] = [];
+  setupRpc([], submitCalls, followCalls);
+  harness.rpcImpls[CHOICES_RPC_NAME] = async (input: any) => { choiceCalls.push(structuredClone(input)); return { card: { ...legacy, state: "submitted" } }; };
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(QaFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host,
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {},
+    } as any), { createNodeMock: (el: any) => (el?.props?.testID === "qa-focus-scroll" ? { scrollTo: () => {}, scrollToEnd: () => {} } : {}) });
+  });
+  await act(async () => { await flush(); });
+  const entry = hostNode(renderer, "qa-followup-input");
+  expect(typeof entry.props.onPress, "原生 legacy 底栏同样成为入口").toBe("function");
+  expect(entry.props.onChangeText).toBeUndefined();
+  await act(async () => { entry.props.onPress(); await flush(); });
+  const sheetInput = hostNode(renderer, "qa-followup-sheet-input");
+  expect(sheetInput).toBeTruthy();
+  await act(async () => { sheetInput.props.onChangeText("legacy 抽屉追问"); await flush(); });
+  const sheetSend = hostNode(renderer, "qa-followup-sheet-send");
+  await act(async () => { await sheetSend.props.onPress(); await flush(32); });
+  expect(followCalls, "legacy-choice 路由追问语义与 v0.8.13 一致（topic=null 不发 follow_up）").toHaveLength(0);
+  expect(submitCalls, "不得误走 v3 submit_batch").toHaveLength(0);
+  const primary = byTestID(renderer.root, "qa-focus-primary").find((n: any) => typeof n.props.onPress === "function")!;
+  expect(primary).toBeTruthy();
+  await act(async () => { await primary.props.onPress(); await flush(32); });
+  expect(choiceCalls).toHaveLength(1);
+  expect(choiceCalls[0]).toMatchObject({ agentId: "a1", action: "submit", cardId: "c-9", actionId: "ok", selectedIds: ["fast"] });
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SETTINGS-1 诊断设置页：信标开关默认关闭，切换经官方 settings.save 持久化", async () => {
+  expect(sessionWorkbenchSettings.schema.parse({})).toEqual({ keyboardBeacon: false });
+  const saved: any[] = [];
+  harness.settingsOverride = settingsState({}, async (values: any, revision: string) => { saved.push({ values, revision }); return true; });
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(DiagnosticsSettingsScreen, { theme, layout: iosLayout, host } as any));
+  });
+  await act(async () => { await flush(); });
+  const toggles = renderer.root.findAll((n: any) => n.type === "Toggle");
+  expect(toggles.length, "仅信标一个开关（方案A无开关）").toBe(1);
+  expect(toggles[0].props.value).toBe(false);
+  await act(async () => { await toggles[0].props.onValueChange({ value: true }); await flush(); });
+  expect(saved).toHaveLength(1);
+  expect(saved[0].values).toMatchObject({ keyboardBeacon: true });
+  expect(saved[0].revision).toBe("1");
+  await unmount(renderer);
+});

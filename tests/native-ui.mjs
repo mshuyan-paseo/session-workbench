@@ -611,6 +611,16 @@ export const useRpc = contract => async input => {
   return client.rpc(contract, input);
 };
 
+// ---- R193 settings doubles (default off; native drawer handled by production platform gate) ----
+export function defineSettings(definition) { return definition; }
+export function useSettings(definition) {
+  const values = definition?.schema ? definition.schema.parse({}) : {};
+  return { status: 'ready', values, revision: 'native-test', saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
+}
+export function Toggle({ title, value, onValueChange, testID }) {
+  return { type: 'Toggle', props: { title, value, onValueChange, testID } };
+}
+
 // ---- mobile storage RPC + watch double ----
 const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
 let raw = null;

@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import * as ReactNative from "react-native";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useAgent, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useAgent, useRpc, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { sessionWorkbenchSettings } from "../../shared/settings.ts";
+import { useKeyboardBeacon } from "./keyboard-beacon.tsx";
+import { QaComposerSheet } from "./qa-composer-sheet.tsx";
 import { formatSubmission, type Anchor, type Annotation, type Scope } from "../../shared/model.ts";
 import { mobileDiagnosticRpc } from "../../shared/mobile-rpc.ts";
 import {
@@ -86,6 +89,13 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
   const keyboardInset = useKeyboardInset();
+  // R193（REQ-95/REQ-96 原型分支）：与现行问答页同源的两个默认关闭开关；关闭时 v0.8.13 行为逐字不变。
+  const settings = useSettings(sessionWorkbenchSettings);
+  const beaconEnabled = settings.status === "ready" && settings.values.keyboardBeacon === true;
+  // R193 方案A：仅原生 iOS/Android 走抽屉；桌面/移动 Web 保持内联输入。
+  const composerSheetEnabled = Platform.OS === "ios" || Platform.OS === "android";
+  const beacon = useKeyboardBeacon({ enabled: beaconEnabled, screen: "qa-legacy-focus", resolution: keyboardInset });
+  const [composerSheetOpen, setComposerSheetOpen] = useState(false);
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
   const rpc = useRpc(qaControlRpc);
   const rpcRef = useRef(rpc);
@@ -681,6 +691,21 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       setBusy(null);
     }
   }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, rememberTopicRevision, annotationSession, annotationScope, annotationRevision, hasPending]);
+  // R193 方案A：抽屉追问成功（busy 落定 null 且无错误）即关闭抽屉；失败保持打开便于重试。
+  // 显式发送标记防 React 单帧批处理漏掉 follow→null 过渡。
+  const sheetSendPendingRef = useRef(false);
+  const [sheetSendAttempt, setSheetSendAttempt] = useState(0);
+  const sendFromComposerSheet = useCallback(() => {
+    sheetSendPendingRef.current = true;
+    setSheetSendAttempt(n => n + 1);
+    void followUp();
+  }, [followUp]);
+  useEffect(() => {
+    if (composerSheetOpen && sheetSendPendingRef.current && busy === null && error === null) {
+      sheetSendPendingRef.current = false;
+      setComposerSheetOpen(false);
+    }
+  }, [busy, error, composerSheetOpen, sheetSendAttempt]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;
@@ -825,7 +850,10 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       ref={webPaneRef}
       testID="qa-focus-screen"
       {...(webPaneAttrs as any)}
-      onLayout={keyboardInset.onLayout}
+      onLayout={(event: any) => {
+        keyboardInset.onLayout(event);
+        beacon.reportLayout("qa-focus-screen", event?.nativeEvent?.layout ?? {});
+      }}
       style={{ flex: 1, minHeight: 0, width: "100%", backgroundColor: c.surface0, position: "relative", paddingBottom: keyboardInset.paddingBottom }}
     >
       <ScrollView
@@ -993,7 +1021,11 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
         )) : null}
       </ScrollView>
 
-      <View testID="qa-focus-toolbar" style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}>
+      <View
+        testID="qa-focus-toolbar"
+        onLayout={(event: any) => beacon.reportLayout("qa-focus-toolbar", event?.nativeEvent?.layout ?? {})}
+        style={{ borderTopWidth: 1, borderTopColor: c.border, backgroundColor: c.surface0, paddingHorizontal: paddingX, paddingTop: 10, paddingBottom: compact ? 12 : 10 }}
+      >
         <View style={{ width: "100%", maxWidth, alignSelf: "center", gap: 6 }}>
           {annotationDrafts.length > 0 && annotationSession && annotationScope ? (
             <View testID="qa-focus-annotation-bar" style={{ width: "100%", flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1051,48 +1083,66 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
             ) : null}
             {legacyAnswerId === null ? (
               <>
-                <TextInput
-                  ref={followInputRef}
-                  testID="qa-followup-input"
-                  accessibilityLabel="继续追问"
-                  multiline
-                  scrollEnabled
-                  onContentSizeChange={() => { if (focusedInputRef.current === "followup") followInputRef.current?.scrollToEnd?.({ animated: false }); }}
-                  onFocus={handleFollowupInputFocus}
-                  onBlur={handleFollowupInputBlur}
-                  value={followText}
-                  onChangeText={(value: string) => {
-                    const next = String(value ?? "");
-                    setFollowText(next);
-                    // R173: fixed bottom composer keeps independent bounded scroll pinned to the bottom on input/newline.
-                    const scrollComposer = () => followInputRef.current?.scrollToEnd?.({ animated: false });
-                    if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
-                    else setTimeout(scrollComposer, 0);
-                    if (next.length === 0) {
-                      followDraftRef.current = null;
-                      return;
-                    }
-                    const bound = followDraftRef.current;
-                    if (bound && bound.topicId === followTopicKey && bound.text !== next) {
-                      followDraftRef.current = { topicId: followTopicKey, text: next, annotationSignature: "", id: newFollowRequestId() };
-                    }
-                  }}
-                  editable={busy !== "follow"}
-                  placeholder="继续追问…"
-                  placeholderTextColor={c.foregroundMuted}
-                  maxLength={8000}
-                  style={{
-                    flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
-                    color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
-                    borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
-                  }}
-                />
+                {composerSheetEnabled ? (
+                  <Pressable
+                    testID="qa-followup-input"
+                    accessibilityRole="button"
+                    accessibilityLabel="继续追问"
+                    onPress={() => setComposerSheetOpen(true)}
+                    style={{
+                      flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, justifyContent: "center",
+                      backgroundColor: c.surface0, borderWidth: 1, borderColor: c.border, borderRadius: 10,
+                      paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
+                    }}
+                  >
+                    <Text numberOfLines={1} style={{ color: followText.trim().length > 0 ? c.foreground : c.foregroundMuted, fontSize: base, lineHeight: lineH }}>
+                      {followText.trim().length > 0 ? followText : "继续追问…"}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <TextInput
+                    ref={followInputRef}
+                    testID="qa-followup-input"
+                    accessibilityLabel="继续追问"
+                    multiline
+                    scrollEnabled
+                    onContentSizeChange={() => { if (focusedInputRef.current === "followup") followInputRef.current?.scrollToEnd?.({ animated: false }); }}
+                    onFocus={handleFollowupInputFocus}
+                    onBlur={handleFollowupInputBlur}
+                    value={followText}
+                    onChangeText={(value: string) => {
+                      const next = String(value ?? "");
+                      setFollowText(next);
+                      // R173: fixed bottom composer keeps independent bounded scroll pinned to the bottom on input/newline.
+                      const scrollComposer = () => followInputRef.current?.scrollToEnd?.({ animated: false });
+                      if (typeof (globalThis as any).requestAnimationFrame === "function") (globalThis as any).requestAnimationFrame(scrollComposer);
+                      else setTimeout(scrollComposer, 0);
+                      if (next.length === 0) {
+                        followDraftRef.current = null;
+                        return;
+                      }
+                      const bound = followDraftRef.current;
+                      if (bound && bound.topicId === followTopicKey && bound.text !== next) {
+                        followDraftRef.current = { topicId: followTopicKey, text: next, annotationSignature: "", id: newFollowRequestId() };
+                      }
+                    }}
+                    editable={busy !== "follow"}
+                    placeholder="继续追问…"
+                    placeholderTextColor={c.foregroundMuted}
+                    maxLength={8000}
+                    style={{
+                      flex: 1, minWidth: 0, minHeight: compact ? 44 : 40, maxHeight: 120,
+                      color: c.foreground, fontSize: base, lineHeight: lineH, backgroundColor: c.surface0,
+                      borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: compact ? 9 : 7,
+                    }}
+                  />
+                )}
                 <Pressable
                   testID="qa-followup-send"
                   accessibilityRole="button"
                   accessibilityLabel="发送追问"
                   disabled={sendDisabled}
-                  onPress={followUp}
+                  onPress={() => { if (composerSheetEnabled) setComposerSheetOpen(true); else void followUp(); }}
                   style={({ pressed }) => ({
                     minWidth: compact ? 44 : 40, minHeight: compact ? 44 : 40, borderRadius: 10, borderWidth: 1, borderColor: c.border,
                     backgroundColor: pressed ? c.surface2 : c.surface1, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1,
@@ -1117,6 +1167,30 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
           theme={theme}
           compact={compact}
           onClose={() => setPreview(null)}
+        />
+      ) : null}
+      {composerSheetEnabled && legacyAnswerId === null ? (
+        <QaComposerSheet
+          open={composerSheetOpen}
+          onOpenChange={setComposerSheetOpen}
+          theme={theme}
+          compact={compact}
+          text={followText}
+          onTextChange={(next: string) => {
+            setFollowText(next);
+            if (next.length === 0) { followDraftRef.current = null; return; }
+            const bound = followDraftRef.current;
+            if (bound && bound.topicId === followTopicKey && bound.text !== next) {
+              followDraftRef.current = { topicId: followTopicKey, text: next, annotationSignature: "", id: newFollowRequestId() };
+            }
+          }}
+          editable={busy !== "follow"}
+          sendDisabled={sendDisabled}
+          onSend={sendFromComposerSheet}
+          annotationDrafts={annotationDrafts}
+          onOpenAnnotation={annotationSession && annotationScope ? (note) => openAnnotationEditor(note.anchor, note) : undefined}
+          annotationError={annotationError}
+          error={error}
         />
       ) : null}
       {runtime && annotationSession && annotationScope ? (

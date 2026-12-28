@@ -147,6 +147,10 @@ export function useRpc(contract) {
     }
   }, [name]);
 }
+export function useSettings(definition) {
+  const values = definition && definition.schema ? definition.schema.parse({}) : {};
+  return { status: "ready", values, revision: "r185-bridge", saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
+}
 window.__focusHost = { calls: [], rpcLog: [], unmounted: false };
 `;
 
@@ -1544,41 +1548,32 @@ await check("F-REV-R191-R3-04-E2E-20 迟到拒绝后改选方案 B 发送绝不�
 /* ------------ R191 v0.8.13: native iOS keyboard channel in real Edge mobile viewport ------------- */
 const NATIVE_KB_QUERY = "?mode=light&compact=1&platform=ios&nativeKeyboard=1";
 
-await check("V0813-EDGE-NATIVE-KB-1 iOS原生 RN Keyboard 事件驱动问答底栏：keyboardWillShow/DidShow 真实高度抬起输入框、增高跟随、隐藏归零（不走visualViewport、不用KeyboardAvoidingView）", async () => {
+// R193/REQ-96（用户拍板方案A完整实现）：原生 iOS 键盘避让改由宿主 SDK Modal 底部抽屉负责，
+// 插件根不再应用 paddingBottom。本用例迁移为新原生契约回归：原生键盘事件到达时根 padding 恒 0、
+// 底栏为抽屉入口（非内联 textarea）、不用 KeyboardAvoidingView、visualViewport 不被原生通道触碰。
+// 抽屉随键盘抬高的几何由 tests/r193-kb-redesign-browser.mjs（忠实 Gorhom 替身）覆盖。
+await check("V0813-EDGE-NATIVE-KB-1 iOS原生键盘改由宿主抽屉负责：根 paddingBottom 恒0、底栏为抽屉入口、不用KAV、visualViewport 不被原生通道触碰（R193 迁移）", async () => {
   await withScenario((h) => seed(h, [topic(1, { unreadAssistant: true, title: "iOS 原生键盘底栏" })], []), async (page) => {
     const before = await comboLayout(page);
-    assert.equal(before.vvHeight, COMBO_VIEW.height, "native keyboard fixture starts with an unshrunk real visualViewport (web channel not used)");
+    assert.equal(before.vvHeight, COMBO_VIEW.height, "native keyboard fixture starts with an unshrunk real visualViewport");
     assert.equal(before.rootPaddingBottom, "0px", "no keyboard => no bottom inset");
     assert.equal(await page.locator('[data-testid="qa-focus-keyboard-avoider"]').count(), 0, "production plugin must not rely on KeyboardAvoidingView");
+    const entryTag = await page.evaluate(() => document.querySelector('[data-testid="qa-followup-input"]')?.tagName);
+    assert.notEqual(entryTag, "TEXTAREA", "native bottom bar is a sheet entry, not an inline textarea");
+
+    await page.evaluate((height) => window.fixture.setNativeKeyboardHeight(height), COMBO_KEYBOARD);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const shown = await comboLayout(page);
+    assert.equal(shown.vvHeight, COMBO_VIEW.height, "native keyboard does not mutate visualViewport");
+    assert.equal(shown.rootPaddingBottom, "0px", "R193: native root no longer applies paddingBottom (host sheet owns keyboard)");
     assert.equal(await page.evaluate(() => window.fixture.simulatedKeyboardHeight()), 0, "mobile-web visualViewport simulation stays zero during native event test");
 
-    // iOS keyboardWillShow + keyboardDidShow carry real endCoordinates {height, screenY}; no visualViewport changes.
-    await page.evaluate((height) => window.fixture.setNativeKeyboardHeight(height), COMBO_KEYBOARD);
-    await page.waitForFunction((expected) => getComputedStyle(document.querySelector('[data-testid="qa-focus-screen"]')).paddingBottom === `${expected}px`, COMBO_KEYBOARD, { timeout: 3000 });
-    const shown = await comboLayout(page);
-    assert.equal(shown.vvHeight, COMBO_VIEW.height, "native keyboard does not mutate visualViewport; only RN Keyboard events drive this path");
-    const shownTop = COMBO_VIEW.height - COMBO_KEYBOARD;
-    assert.equal(shown.rootPaddingBottom, `${COMBO_KEYBOARD}px`, "native Keyboard height applied to root paddingBottom");
-    assert.ok(shown.toolbar && shown.toolbar.bottom <= shownTop + 1, `native keyboard clears toolbar: ${JSON.stringify(shown.toolbar)} top=${shownTop}`);
-    assert.ok(shown.followup && shown.followup.top >= shown.toolbar.top - 1 && shown.followup.bottom <= shown.toolbar.bottom + 1 && shown.followup.bottom <= shownTop + 1, `native keyboard keeps follow-up input fully visible: ${JSON.stringify(shown.followup)}`);
-    assert.ok(shown.followupSend && shown.followupSend.bottom <= shownTop + 1 && shown.followupSend.right <= COMBO_VIEW.width + 1, `native keyboard keeps send visible: ${JSON.stringify(shown.followupSend)}`);
-    assert.ok(shown.scroll && shown.scroll.bottom <= shown.toolbar.top + 1, `native keyboard shrinks scroll viewport above toolbar: ${JSON.stringify(shown.scroll)}`);
-    assert.equal(shown.followupValue ?? "", "", "follow-up input remains mounted and usable");
-
-    // Real frame-growth notification (keyboard height 300 -> 380).
     await page.evaluate(() => window.fixture.emitNativeKeyboard("keyboardWillChangeFrame", 380));
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-testid="qa-focus-screen"]')).paddingBottom === "380px", null, { timeout: 3000 });
-    const grown = await comboLayout(page);
-    const grownTop = COMBO_VIEW.height - 380;
-    assert.equal(grown.rootPaddingBottom, "380px", "keyboardWillChangeFrame height tracks real growth");
-    assert.ok(grown.toolbar.bottom <= grownTop + 1 && grown.followup.bottom <= grownTop + 1 && grown.followupSend.bottom <= grownTop + 1, `grown keyboard still fully clears toolbar: ${JSON.stringify({ toolbar: grown.toolbar, followup: grown.followup, top: grownTop })}`);
-
-    // Hide clears the inset immediately and toolbar returns to viewport bottom.
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal((await comboLayout(page)).rootPaddingBottom, "0px", "frame growth still leaves native root padding 0");
     await page.evaluate(() => window.fixture.emitNativeKeyboard("keyboardWillHide", 0));
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-testid="qa-focus-screen"]')).paddingBottom === "0px", null, { timeout: 3000 });
-    const hidden = await comboLayout(page);
-    assert.equal(hidden.rootPaddingBottom, "0px", "keyboardWillHide clears native inset");
-    assert.ok(hidden.toolbar.bottom > grownTop, "toolbar returns down after keyboard hidden");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal((await comboLayout(page)).rootPaddingBottom, "0px", "hide leaves native root padding 0");
   }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: NATIVE_KB_QUERY });
 });
 

@@ -288,6 +288,15 @@ export const layout = { compact: false, platform: 'web' };
 export const ComposerPill = props => <HostComposerPill {...props} theme={theme} />;
 export function defineRpc(c) { return c; }
 export function defineSubscription(c) { return c; }
+// R193：生产新增 shared/settings.ts（defineSettings）与 useSettings/Toggle 引用；补齐默认关闭替身。
+export function defineSettings(definition) { return definition; }
+export function useSettings(definition) {
+  const values = definition?.schema ? definition.schema.parse({}) : {};
+  return { status: 'ready', values, revision: 'choices-test', saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
+}
+export function Toggle({ title, value, onValueChange, testID }) {
+  return <Pressable testID={testID} accessibilityRole="switch" accessibilityState={{ checked: value ? true : false }} accessibilityLabel={title} onPress={() => onValueChange?.({ value: !value })}><Text>{title}</Text></Pressable>;
+}
 export const PluginAttachmentItemSchema = z.any();
 export const PluginAttachmentSearchPayloadSchema = z.any();
 export async function copyText() {}

@@ -9,12 +9,13 @@ import { QaFocusScreen, useKeyboardInset } from "../../client/qa/qa-focus";
 import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
 
 /**
- * R163 结构/真实 Hook 回归（Vitest ui-structure，React 真实渲染 + rn/ui doubles）：
- *  - 直接执行生产 useKeyboardInset：R169 起 iOS/Android 均订阅 show/change-frame/hide 的 will+did 六事件、隐藏立即归零、
- *    overlay 补 padding / 原生已收缩不重复叠加、Web visualViewport resize+scroll 与根已等于 vv.height 不叠加。
+ * R163 结构/真实 Hook 回归（Vitest ui-structure，React 真实渲染 + rn/ui doubles；R193/REQ-96 迁移）：
+ *  - 直接执行生产 useKeyboardInset：原生 iOS/Android 键盘避让已交宿主 SDK Modal 抽屉，hook 恒返回零避让、
+ *    不再订阅公开 RN Keyboard/Dimensions、onLayout 不再记录原生几何（新原生契约）；
+ *    移动 Web visualViewport resize+scroll 与根已等于 vv.height 不叠加路径逐字保留。
  *  - QaFocusScreen 实际渲染：qa-focus-scroll 已声明 keyboardShouldPersistTaps="handled" 与 keyboardDismissMode="interactive"，
  *    外层 qa-focus-screen 接线 onLayout 与 paddingBottom。
- *  - ChoiceCardSurface 备注输入框与 text 模式纯文字回答输入框均把 onFocus/onBlur 接到 onInputFocus/onInputBlur。
+ *  - ChoiceCardSurface（Web）备注输入框与 text 模式纯文字回答输入框均把 onFocus/onBlur 接到 onInputFocus/onInputBlur。
  */
 const theme = {
   colors: {
@@ -90,44 +91,44 @@ const callLayout = async (height: number) => {
   await act(async () => { latestHook.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } }); });
 };
 
-const ALL_NATIVE_EVENTS = ["keyboardDidChangeFrame", "keyboardDidHide", "keyboardDidShow", "keyboardWillChangeFrame", "keyboardWillHide", "keyboardWillShow"];
-
-test("R163/R169 hook iOS: 监听全部 show/change-frame/hide will+did 六事件；无收缩 overlay 补键盘高，原生收缩后不重复叠加，隐藏归零并释放订阅", async () => {
+test("R163/R169 hook iOS（R193 新原生契约）：键盘交宿主抽屉，恒返回零避让、不订阅公开 RN Keyboard；onLayout 不再记录原生几何，注入键盘事件无效", async () => {
   const keyboard = fakeKeyboard();
   const r = await renderStructure(h(HookProbe, { runtime: { platform: "ios", keyboard, windowObject: null } }));
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false, alreadyAdjusted: false, source: "native", windowHeight: 0 });
+  // 原生不再订阅任何 RN Keyboard 事件（零监听，无泄漏）。
+  expect(keyboard.names()).toEqual([]);
+  expect(keyboard.count()).toBe(0);
+  await callLayout(844);
+  // 原生 onLayout 为 no-op：containerHeight 不记录，几何字段保持零/null。
+  expect(latestHook).toMatchObject({ paddingBottom: 0, containerHeight: 0, baselineHeight: null, chromeHeight: 0, pendingShrink: false });
+  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 300 } }); });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
+  await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 336 } }); });
   expect(latestHook.paddingBottom).toBe(0);
   expect(latestHook.keyboardHeight).toBe(0);
-  expect(latestHook.active).toBe(false);
-  expect(keyboard.names()).toEqual(ALL_NATIVE_EVENTS);
-  await callLayout(844);
-  expect(latestHook.paddingBottom).toBe(0);
-  await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 300 } }); });
-  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true, alreadyAdjusted: false, source: "native" });
-  await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 336 } }); });
-  expect(latestHook.paddingBottom).toBe(336);
-  expect(latestHook.keyboardHeight).toBe(336);
-  // 宿主自动收缩容器：844 → 508（收缩 336）→ 不再叠加 padding，但键盘高度仍报告用于聚焦滚动。
+  // 宿主收缩容器布局到达：原生根本不让位，仍恒零（alreadyAdjusted 不再由插件计算）。
   await callLayout(508);
-  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 336, active: true, alreadyAdjusted: true });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false, alreadyAdjusted: false });
   await act(async () => { keyboard.emit("keyboardWillHide", {}); });
   expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
-  // 隐藏后布局恢复全高：基准高度刷新；下一次弹起 overlay 仍正确补 padding。
   await callLayout(844);
   await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 280 } }); });
-  expect(latestHook.paddingBottom).toBe(280);
+  expect(latestHook.paddingBottom).toBe(0);
   await unmountStructure(r);
   expect(keyboard.count()).toBe(0);
 });
 
-test("R163/R169 hook Android: 同样监听全部六个 show/change-frame/hide 事件；adjustResize 已收缩不重复顶起，DidHide 立即归零并移除订阅", async () => {
+test("R163/R169 hook Android（R193 新原生契约）：同样恒返回零避让、不订阅六事件；adjustResize 收缩布局与 DidShow/DidHide 均不改变零避让，卸载零监听", async () => {
   const keyboard = fakeKeyboard();
   const r = await renderStructure(h(HookProbe, { runtime: { platform: "android", keyboard, windowObject: null } }));
-  expect(keyboard.names()).toEqual(ALL_NATIVE_EVENTS);
+  expect(keyboard.names()).toEqual([]);
+  expect(keyboard.count()).toBe(0);
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false, source: "native" });
   await callLayout(844);
   await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 300 } }); });
-  expect(latestHook).toMatchObject({ paddingBottom: 300, keyboardHeight: 300, active: true, source: "native" });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
   await callLayout(544);
-  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 300, active: true, alreadyAdjusted: true });
+  expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false, alreadyAdjusted: false, containerHeight: 0 });
   await act(async () => { keyboard.emit("keyboardDidHide", {}); });
   expect(latestHook).toMatchObject({ paddingBottom: 0, keyboardHeight: 0, active: false });
   await unmountStructure(r);

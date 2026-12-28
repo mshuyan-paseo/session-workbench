@@ -5,6 +5,8 @@ import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
+import { keyboardBeaconRpc } from "./shared/keyboard-beacon.ts";
+import { createKeyboardBeaconHandler } from "./server/keyboard-beacon.ts";
 import { sanitizeText } from "./shared/sanitize.ts";
 import { sessionWorkbenchSettings } from "./shared/settings.ts";
 import { MetadataTransactionManager } from "./server/metadata-tx.ts";
@@ -282,6 +284,8 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(annotationsStateSubscription, annotations.watchState);
   server.handle(mobileDiagnosticRpc, annotations.mobileDiagnostic);
   server.handle(webDiagnosticRpc, annotations.webDiagnostic);
+  // R193 键盘诊断信标：默认关闭（客户端设置 keyboardBeacon 开启才上报）；服务端限频+脱敏写插件日志。
+  server.handle(keyboardBeaconRpc, createKeyboardBeaconHandler({ log }));
   server.handle(annotationSearchRpc, annotations.search);
 
   if (options.autoWake !== false) {

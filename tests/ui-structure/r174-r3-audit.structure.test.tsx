@@ -183,7 +183,7 @@ test("R184-s legacy fallback 同样彻底移除待处理悬浮定位条：仅 le
   await unmountStructure(r);
 });
 
-test("V0813-NATIVE-KB-LEGACY-1 历史/卡片专注页（QaFocusScreen legacy-only）与现行问答页共用公开 RN Keyboard 原生通道：带高度/屏幕坐标真实frame抬起底栏、增高跟随、收起归零", async () => {
+test("V0813-NATIVE-KB-LEGACY-1 历史/卡片专注页（QaFocusScreen legacy-only，R193 新原生契约）：键盘交宿主抽屉，根 paddingBottom 恒 0；底栏为抽屉入口 Pressable（onPress、无 onChangeText）；无 KeyboardAvoidingView", async () => {
   const previousPlatform = Platform.OS;
   Platform.OS = "ios";
   const legacy = legacyCard("c-9");
@@ -202,14 +202,24 @@ test("V0813-NATIVE-KB-LEGACY-1 历史/卡片专注页（QaFocusScreen legacy-onl
     };
     expect(padding()).toBe(0);
     expect(r.root.findAll((n: any) => n.type === "KeyboardAvoidingView" || n.props?.testID === "qa-focus-keyboard-avoider")).toHaveLength(0);
+    // 底栏为抽屉入口 Pressable（onPress、无 onChangeText）。
+    const entry = byTestID(r.root, "qa-followup-input").find((n: any) => typeof n.type === "string")!;
+    expect(entry, "legacy 底栏入口节点保留原 testID").toBeTruthy();
+    expect(typeof entry.props.onPress, "原生 legacy 底栏同样成为入口").toBe("function");
+    expect(entry.props.onChangeText).toBeUndefined();
+    // 原生键盘事件到达根仍恒 0（宿主抽屉负责避让，插件不再订阅公开 RN Keyboard）。
     await act(async () => { (Keyboard as any).emit("keyboardWillShow", { endCoordinates: { height: 300, screenY: 500 } }); });
-    expect(padding(), "legacy/card focus bottom composer must rise by real Keyboard height 300").toBe(300);
+    expect(padding(), "legacy 原生键盘交宿主，根 paddingBottom 恒 0").toBe(0);
     await act(async () => { (Keyboard as any).emit("keyboardDidShow", { endCoordinates: { height: 300, screenY: 500 } }); });
-    expect(padding(), "didShow after willShow remains exactly 300 (no double padding)").toBe(300);
+    expect(padding()).toBe(0);
     await act(async () => { (Keyboard as any).emit("keyboardWillChangeFrame", { endCoordinates: { height: 350, screenY: 450 } }); });
-    expect(padding(), "frame growth to 350 is followed by the same hook").toBe(350);
+    expect(padding()).toBe(0);
     await act(async () => { (Keyboard as any).emit("keyboardWillHide", { endCoordinates: { height: 0, screenY: 800 } }); });
-    expect(padding(), "hide clears legacy/card inset").toBe(0);
+    expect(padding()).toBe(0);
+    // 入口点按打开 SDK Modal 抽屉，抽屉内出现 TextInput。
+    await act(async () => { entry.props.onPress(); await flush(); });
+    expect(byTestID(r.root, "qa-followup-sheet-input").length, "点按入口后抽屉内出现 TextInput").toBeGreaterThan(0);
+    expect(r.root.findAll((n: any) => n.type === "Modal").length, "抽屉必须是 SDK Modal").toBeGreaterThan(0);
   } finally {
     Platform.OS = previousPlatform;
     await unmountStructure(r);
