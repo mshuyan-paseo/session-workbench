@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### R191 v0.8.16 抽屉改「完成」仅确认不发送（分支 fix/r191-v0816-sheet-confirm-only，基线 v0.8.15=b23e1d40）
+
+- **抽屉仅确认不发送（用户真机交互反馈）**：QaComposerSheet 右下角「发送」改「完成」（testID qa-followup-sheet-done），点击仅把非受控草稿同步回父级预览/ref 并关抽屉回问答页，绝不触发 submit_batch/followUp；空草稿也允许完成（不禁用），移除「请输入…后再发送」误导文案；保留文字与已选图片回底栏。ChoiceNoteSheet 核查已为「完成」仅保存备注关抽屉，统一口径。
+- **唯一最终提交入口**：问答页底栏右下角「发送」直发文字/图片/已选卡片，不弹抽屉；原「抽屉内发送 + sheetSendPendingRef/sheetSendAttempt + 落定自动关抽屉」状态机整体移除（死代码精简），curated/legacy 一致。
+- **保留 v0.8.15 全部修复**：非受控 defaultValue + 渲染期同步派生 mountKeyRef + 显式 resetSeq + followTextRef 唯一权威 + 选图居左首行齐平；中文 IME/退格不失焦/重开不闪旧值/recovery 不截断 均不回退。
+- 测试：结构 SHEET-1/INFLIGHT-MAIN/INFLIGHT-FAIL/DONE-LEGACY/DONE-IMAGES/DONE-EMPTY 与 Edge LIGHT/DARK/NATIVE/IMAGE/LEGACY 改「完成→底栏发送」链路；先红（b23e1d40 结构 7 fail/Edge LIGHT fail）后绿（结构 26/26、Edge 11/11、DRAFT-PERSIST 5/5、全套门禁绿）；重截浅/深四图至仓外 screenshots-r191-v0816（抽屉「完成」、选图居左齐平、底栏「发送」）。
+
 ## v0.8.15（2026-12-28）
 
 ### R191 v0.8.15 真机三项修复（分支 fix/r191-v0815-ime-send-layout，基线 v0.8.14=4b658844）

@@ -696,27 +696,11 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       setBusy(null);
     }
   }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, rememberTopicRevision, annotationSession, annotationScope, annotationRevision, hasPending]);
-  // R193 方案A（返工#1 MF-01，与主路径同模式）：发送标记单次请求生命周期；手动关抽屉立即清零；
-  // 落定（busy===null）无论成功/失败/抽屉是否仍开先清零，仅清零前为 true 且仍开且无错误才自动关闭。
-  const sheetSendPendingRef = useRef(false);
-  const [sheetSendAttempt, setSheetSendAttempt] = useState(0);
-  const sendFromComposerSheet = useCallback(() => {
-    sheetSendPendingRef.current = true;
-    setSheetSendAttempt(n => n + 1);
-    void followUp();
-  }, [followUp]);
+  // v0.8.16（与主路径一致）：抽屉仅「完成」确认编辑并关抽屉，绝不发送；唯一最终提交为底栏右下角「发送」。
+  // 原「抽屉内发送 + 发送标记自动关抽屉」状态机随抽屉不再发送整体移除（死代码精简）。
   const handleComposerSheetOpenChange = useCallback((open: boolean) => {
-    if (!open) sheetSendPendingRef.current = false;
     setComposerSheetOpen(open);
   }, []);
-  useEffect(() => {
-    if (busy !== null) return;
-    const wasPending = sheetSendPendingRef.current;
-    sheetSendPendingRef.current = false;
-    if (wasPending && composerSheetOpen && error === null) {
-      setComposerSheetOpen(false);
-    }
-  }, [busy, error, composerSheetOpen, sheetSendAttempt]);
 
   const submitChoice = useCallback(async (payload: { cardId: string; actionId: string; selectedIds: string[]; note?: string }) => {
     const actionTopicId = currentTopicId;
@@ -1197,8 +1181,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
             }
           }}
           editable={busy !== "follow"}
-          sendDisabled={sendDisabled}
-          onSend={sendFromComposerSheet}
+          onDone={() => handleComposerSheetOpenChange(false)}
           annotationDrafts={annotationDrafts}
           onOpenAnnotation={annotationSession && annotationScope ? (note) => openAnnotationEditor(note.anchor, note) : undefined}
           annotationError={annotationError}

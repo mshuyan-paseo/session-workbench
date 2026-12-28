@@ -26,9 +26,8 @@ export interface QaComposerSheetProps {
   text: string;
   onTextChange: (next: string) => void;
   editable: boolean;
-  sendDisabled: boolean;
-  sendDisabledReason?: string;
-  onSend: () => void;
+  /** v0.8.16：仅确认编辑完成并关抽屉，绝不发送；最终提交由底栏右下角「发送」执行。 */
+  onDone: () => void;
   images?: QaImagesController;
   annotationDrafts?: Annotation[];
   onOpenAnnotation?: (note: Annotation) => void;
@@ -40,7 +39,7 @@ export interface QaComposerSheetProps {
 }
 
 export function QaComposerSheet(props: QaComposerSheetProps) {
-  const { open, onOpenChange, theme, compact, text, onTextChange, editable, sendDisabled, onSend } = props;
+  const { open, onOpenChange, theme, compact, text, onTextChange, editable, onDone } = props;
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
@@ -126,22 +125,18 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
           <Text testID="qa-sheet-error" accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: sm, lineHeight: smLineH }}>{props.error}</Text>
         ) : null}
         <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 12 }}>
-          {props.sendDisabledReason ? (
-            <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, flex: 1 }}>{props.sendDisabledReason}</Text>
-          ) : null}
           <Pressable
-            testID="qa-followup-sheet-send"
+            testID="qa-followup-sheet-done"
             accessibilityRole="button"
-            accessibilityLabel="发送"
-            accessibilityHint={props.sendDisabledReason}
-            disabled={sendDisabled}
-            onPress={onSend}
+            accessibilityLabel="完成"
+            accessibilityHint="确认文字输入完毕并返回问答页，不会发送"
+            onPress={onDone}
             style={({ pressed }: any) => ({
               minWidth: compact ? 60 : 64, minHeight: compact ? 44 : 40, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: c.accent,
-              backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", opacity: sendDisabled ? 0.45 : 1, flexShrink: 0,
+              backgroundColor: pressed ? c.surface2 : c.accent, justifyContent: "center", alignItems: "center", flexShrink: 0,
             })}
           >
-            <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>发送</Text>
+            <Text style={{ color: c.accentForeground, fontSize: base, lineHeight: lineH, fontWeight: "600" }}>完成</Text>
           </Pressable>
         </View>
       </Modal.Content>

@@ -1448,33 +1448,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (shouldAutoLeave) leave();
     }
   }, [busy, qaImages, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, legacyVisibleCards, legacyActiveUnfinishedCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, choicesDoc, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
-  // R193 方案A（返工#1 MF-01）：发送标记按单次请求生命周期管理，杜绝"只置不清"过期标记死锁。
-  //  - 用户手动关抽屉（onOpenChange(false)，遮罩/下滑/系统返回）立即清零标记；
-  //  - 请求落定（busy===null）无论成功/失败、无论抽屉是否仍开，先清零标记；
-  //    仅当清零前为 true 且抽屉仍开且无错误/无待确认才自动关闭（成功停留场景）。
-  // 自动回主（leave）直接卸载本页；此 effect 覆盖"成功但仍有剩余条目"的停留场景。
-  const sheetSendPendingRef = useRef(false);
-  const [sheetSendAttempt, setSheetSendAttempt] = useState(0);
-  const sendFromComposerSheet = useCallback(() => {
-    sheetSendPendingRef.current = true;
-    setSheetSendAttempt(n => n + 1);
-    void sendBatch();
-  }, [sendBatch]);
+  // v0.8.16：抽屉仅「完成」确认编辑并关抽屉，绝不发送；唯一最终提交入口为底栏右下角「发送」。
+  // 关闭（完成/遮罩/下滑/系统返回）时把抽屉实时草稿同步回预览 state；followTextRef 始终为唯一实时权威。
+  // 原「抽屉内发送 + sheetSendPendingRef/sheetSendAttempt + 落定自动关抽屉」状态机随抽屉不再发送整体移除（死代码精简）。
   const handleComposerSheetOpenChange = useCallback((open: boolean) => {
-    if (!open) {
-      sheetSendPendingRef.current = false;
-      setFollowText(followTextRef.current); // 关闭时把抽屉实时草稿同步回预览/sendDisabled
-    }
+    if (!open) setFollowText(followTextRef.current);
     setComposerSheetOpen(open);
   }, []);
-  useEffect(() => {
-    if (busy !== null) return; // 在途：保留标记，等待落定
-    const wasPending = sheetSendPendingRef.current;
-    sheetSendPendingRef.current = false; // 落定即清零（成功/失败/抽屉已关均清）
-    if (wasPending && composerSheetOpen && error === null && pendingNotice === null) {
-      setComposerSheetOpen(false);
-    }
-  }, [busy, error, pendingNotice, composerSheetOpen, sheetSendAttempt]);
   const reconcilePendingImage = useCallback(async (mode: "check" | "abandon") => {
     if (busy !== null || reconcilingPending !== null) return;
     const targetId = pendingSubmissionIdForActions;
@@ -2328,9 +2308,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             if (wasEmpty !== nowEmpty) setFollowText(next);
           }}
           editable={busy !== "send"}
-          sendDisabled={sendDisabled}
-          sendDisabledReason={sendDisabledReason}
-          onSend={sendFromComposerSheet}
+          onDone={() => handleComposerSheetOpenChange(false)}
           images={qaImages}
           annotationDrafts={annotationDraftsNow}
           onOpenAnnotation={annotationSession && annotationScope ? (note) => openAnnotationEditor(note.anchor, note) : undefined}

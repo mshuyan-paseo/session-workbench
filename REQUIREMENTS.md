@@ -3573,9 +3573,11 @@
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SHEET-2 桌面/移动 Web 保持 v0.8.13 内联输入（方案A仅原生），无抽屉`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SHEET-3 原生卡片文字回答入口打开抽屉编辑同一草稿，结构化提交 cardId/actionId/selectedIds/note 语义不变`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SHEET-4 原生抽屉关闭再打开草稿不丢：追问 + 卡片备注双草稿、切换卡片不丢（S-04）`
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功真实停留本页（仍有未读待办）→再点入口必须保持打开可编辑（过期标记死锁回归）`
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开保留草稿可重试`
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-MF01-LEGACY legacy 路径发送标记生命周期：落定/手动关闭即清零，重开不被过期标记弹掉（legacy-choice topic=null 追问早退，在途不可达）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-INFLIGHT-MAIN 底栏在途发送期间重开抽屉必须停留可编辑、成功真实停留本页（v0.8.16 抽屉仅完成不发送）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-INFLIGHT-FAIL 底栏在途发送失败→重开抽屉保留草稿可重试（v0.8.16 抽屉仅完成不发送）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-DONE-LEGACY legacy 抽屉完成仅关抽屉不发送、重开草稿不丢（v0.8.16）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-DONE-IMAGES 抽屉完成保留文字+已选图片回底栏，底栏发送才带图 submit_batch（v0.8.16）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-DONE-EMPTY 空草稿点完成也允许关抽屉回问答页（不清空禁用、无发送误导文案；v0.8.16）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SHEET-5 原生 legacy 卡片专注页底栏成入口、抽屉编辑草稿；v0.8.13 语义保留（legacy-choice 路由追问本就不发 RPC，卡片提交仍走 choices 结构化通道）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SETTINGS-1 诊断设置页用宿主 SettingsSwitch（MF-02）：label/value/onValueChange(boolean) 契约 + 默认关闭 + save 持久化`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按开 Gorhom 契约抽屉，键盘 extend 抬高，发送走唯一 submit_batch 并自动回主（抽屉前后截图）`
@@ -3621,6 +3623,7 @@
   6. **返工#1 S-01/S-02**：固化 legacy 原生直发不弹抽屉（SEND-LEGACY）、备注经完成/遮罩关闭带入卡片提交与主底栏统一发送（NOTE-CARRY-CARD/BAR）、Edge 退格聚焦（IME-BACKSPACE）；S-02 输入行 `alignItems:"flex-start"`+图标 marginTop 4 与首行文字齐平，重截浅/深 after 图。
   7. **返工#2 R2-MF-01（live failed-outbox recovery 不得截断实时 ref）**：恢复 effect 以 `followTextRef.current` 为唯一当前正文权威；`current.length>0` 完全保留 current（仅同步预览 state，不覆盖/不递增 resetSeq/不打断输入）；仅 `current.length===0` 且 recovery 非空才写 ref+state 并递增 resetSeq 让已开非受控抽屉当帧显示恢复稿；保留 supersede/幂等/补偿判定不变。同类横扫全仓 16 个 followTextRef/setFollowText 写点统一同一不变量（见报告 §13 横扫表），唯一违例即该 recovery 写点。回归 RECOVERY-THROTTLED/RECOVERY-EMPTY 先红（be22025）后绿。
   8. **返工#2 R2-S-01/S-02（测试可信度/正向性）**：IME-3 纠偏为「渲染期同步派生」源码契约+重开 defaultValue 双断言（旧 await act 版在缺陷父提交仍 PASS 属无效守卫，已废）；IME-4 如实定位为备注删空稳定性守卫（首轮已满足）；新增 IME-5/IME-6 curated/legacy 键入→删空 defaultValue 保持打开初值（旧启发式重挂置空真红）；SEND-LEGACY 加固 sendDisabled 正/负语义+直发不弹抽屉+legacy-choice 早退语义+源码契约 onPress 直接 followUp（真实 follow_up 载荷正向断言在 curated SEND-2，legacy 路由 topic 恒 null 不可达）。
+  9. **v0.8.16 抽屉「完成」仅确认不发送（用户真机交互反馈）**：QaComposerSheet 右下角按钮文案「发送」→「完成」（testID `qa-followup-sheet-done`），点击仅同步草稿回父级预览/ref 并关抽屉，**绝不**触发 submit_batch/followUp；空草稿亦允许完成（不禁用）、移除「…后再发送」误导文案；ChoiceNoteSheet 核查已为「完成」仅保存备注关抽屉。底栏右下角「发送」为唯一最终提交入口（直发文字/图片/已选卡，不弹抽屉）。原「抽屉内发送 + sheetSendPendingRef/sheetSendAttempt + 落定自动关抽屉」状态机整体移除（死代码精简），curated/legacy 行为一致。保留 v0.8.15 全部修复（非受控 defaultValue+渲染期同步派生+resetSeq+ref 唯一权威+选图居左齐平）。回归 SHEET-1/INFLIGHT-MAIN/INFLIGHT-FAIL/DONE-LEGACY/DONE-IMAGES/DONE-EMPTY + Edge LIGHT/DARK/NATIVE/IMAGE/LEGACY 改「完成→底栏发送」链路，先红（b23e1d40）后绿。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-1 抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value prop、defaultValue+稳定挂载，输入期间不重挂不回绑`

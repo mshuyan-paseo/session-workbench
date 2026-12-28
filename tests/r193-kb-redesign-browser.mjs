@@ -334,6 +334,9 @@ await check("R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按�
       await page.locator('[data-testid="qa-followup-input"]').click();
       await page.waitForSelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
       assert.equal(await page.locator('[data-testid="qa-followup-sheet-input"]').count(), 1, "抽屉内 SDK TextInput");
+      // v0.8.16：抽屉右下角为「完成」（仅确认不发送），底栏右下角仍为「发送」。
+      assert.equal((await page.locator('[data-testid="qa-followup-sheet-done"]').textContent())?.trim(), "完成", "抽屉按钮文案完成");
+      assert.equal((await page.locator('[data-testid="qa-followup-send"]').textContent())?.trim(), "发送", "底栏按钮文案发送");
       // S-03 + v0.8.15 反馈3：选图入口可见、在抽屉边界内、且与输入框同行位于其左侧（不单独占上方一行）；0 图无多余图片条。
       const pickerBox = await page.evaluate(() => {
         const p = document.querySelector('[data-testid="qa-image-picker-frame"]');
@@ -362,7 +365,10 @@ await check("R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按�
       assert.equal(m.keyboardHeight, 300, "抽屉替身按 RN Keyboard 真实高度 extend");
       assert.ok(m.sheet && m.sheet.bottom <= 545, `抽屉底边必须抬到键盘上沿之上: ${JSON.stringify(m.sheet)}`);
       assert.ok(m.input && m.input.bottom <= m.sheet.bottom + 1 && m.input.top >= m.sheet.top - 1, "聚焦输入位于抽屉可视区内");
-      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await page.locator('[data-testid="qa-followup-sheet-done"]').click();
+      await waitFor(async () => (await page.locator('[data-testid="plugin-modal"]').count()) === 0, 4000, "完成关抽屉");
+      assert.equal(hostCalls(h).length, 0, "完成绝不发送");
+      await page.locator('[data-testid="qa-followup-send"]').click();
       await waitFor(() => hostCalls(h).length === 1, 6000, "唯一 submit_batch 送达宿主");
       assert.ok(hostCalls(h)[0].text.includes("抽屉里的追问正文"), "正文经原结构化通道送达");
       await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]');
@@ -394,7 +400,10 @@ await check("R193-EDGE-SHEET-DARK 方案A深色：同一抽屉契约与发送链
       assert.ok(m.sheet && m.sheet.bottom <= 545, "深色下抽屉同样抬到键盘上沿");
       const bg = await page.evaluate(() => getComputedStyle(document.querySelector('[data-testid="plugin-modal"]')).backgroundColor);
       assert.equal(bg, "rgb(24, 27, 26)", "深色抽屉使用宿主深色 surface0");
-      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await page.locator('[data-testid="qa-followup-sheet-done"]').click();
+      await waitFor(async () => (await page.locator('[data-testid="plugin-modal"]').count()) === 0, 4000, "深色完成关抽屉");
+      assert.equal(hostCalls(h).length, 0, "深色完成绝不发送");
+      await page.locator('[data-testid="qa-followup-send"]').click();
       await waitFor(() => hostCalls(h).length === 1, 6000, "深色发送送达");
       await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]');
     },
@@ -417,7 +426,10 @@ await check("R193-EDGE-SHEET-NATIVE 方案A原生通道：Platform.OS=ios 时 RN
       const m = await sheetBox(page);
       assert.equal(m.vvHeight, 844, "原生通道绝不触碰 visualViewport");
       assert.equal(m.keyboardHeight, 300, "抽屉替身按 RN Keyboard 真实高度 extend");
-      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await page.locator('[data-testid="qa-followup-sheet-done"]').click();
+      await waitFor(async () => (await page.locator('[data-testid="plugin-modal"]').count()) === 0, 4000, "原生完成关抽屉");
+      assert.equal(hostCalls(h).length, 0, "原生完成绝不发送");
+      await page.locator('[data-testid="qa-followup-send"]').click();
       await waitFor(() => hostCalls(h).length === 1, 6000, "原生通道发送送达");
       await page.waitForSelector('[data-testid="qa-focus-e2e-unmounted"]');
     },
@@ -435,9 +447,7 @@ await check("R193-EDGE-CARD-NOTE 方案A卡片回答：入口开抽屉编辑同�
       await page.locator('[data-testid="choice-text-sheet-input"]').fill("结构化回答正文");
       await page.locator('[data-testid="choice-sheet-done"]').click();
       await page.waitForSelector('[data-testid="choice-text-sheet-input"]', { state: "detached" });
-      await page.locator('[data-testid="qa-followup-input"]').click();
-      await page.waitForSelector('[data-testid="qa-followup-sheet-send"]');
-      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await page.locator('[data-testid="qa-followup-send"]').click();
       await waitFor(() => rpcLog.some(r => r.name === qaControlRpc.name && r.input?.action === "submit_batch"), 6000, "submit_batch 发出");
       const batch = rpcLog.find(r => r.name === qaControlRpc.name && r.input?.action === "submit_batch").input;
       assert.equal(batch.cards.length, 1);
@@ -533,7 +543,11 @@ await check("R193-EDGE-SHEET-IMAGE 原生抽屉选图→缩略图→×移除→�
       await page.locator(`${SHEET} [data-testid="qa-image-picker-frame"]`).click();
       await page.waitForSelector(THUMB);
       await page.locator('[data-testid="qa-followup-sheet-input"]').fill("带图追问");
-      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await page.locator('[data-testid="qa-followup-sheet-done"]').click();
+      await waitFor(async () => (await page.locator('[data-testid="plugin-modal"]').count()) === 0, 4000, "带图完成关抽屉");
+      assert.equal(hostCalls(h).length, 0, "带图完成绝不发送");
+      assert.equal(await page.locator('[data-testid="qa-image-thumb-scroll"]').count(), 1, "完成后底栏保留已选缩略图条");
+      await page.locator('[data-testid="qa-followup-send"]').click();
       await waitFor(() => rpcLog.some(r => r.name === qaControlRpc.name && r.input?.action === "submit_batch" && Array.isArray(r.input?.images) && r.input.images.length === 1), 6000, "带图 submit_batch");
       const batch = rpcLog.find(r => r.name === qaControlRpc.name && r.input?.action === "submit_batch").input;
       assert.equal(batch.images[0].mimeType, "image/png");
@@ -590,7 +604,8 @@ await check("R193-EDGE-LEGACY-SHEET 方案A legacy 卡片专注页：底栏成�
       await page.locator('[data-testid="qa-followup-input"]').click();
       await page.waitForSelector('[data-testid="qa-followup-sheet-input"]');
       await page.locator('[data-testid="qa-followup-sheet-input"]').fill("legacy 抽屉追问");
-      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await page.locator('[data-testid="qa-followup-sheet-done"]').click();
+      await page.waitForSelector('[data-testid="qa-followup-sheet-input"]', { state: "detached" });
       await new Promise(resolve => setTimeout(resolve, 300));
       // v0.8.13 语义保留：legacy-choice 路由 topic=null，followUp 直接返回，底栏发送从不发 follow_up。
       assert.equal(rpcLog.some(r => r.name === qaControlRpc.name && r.input?.action === "follow_up"), false, "legacy-choice 路由追问语义不变");

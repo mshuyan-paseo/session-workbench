@@ -184,13 +184,18 @@ test("R193-STRUCT-SHEET-1 原生方案A：底栏只作入口，点按打开 SDK 
   expect(sheetInput, "点按入口后 SDK Modal 抽屉内出现 TextInput").toBeTruthy();
   expect(renderer.root.findAll((n: any) => n.type === "Modal").length, "抽屉必须是 SDK Modal").toBeGreaterThan(0);
   await act(async () => { sheetInput.props.onChangeText("抽屉里的追问"); await flush(); });
-  const sheetSend = hostNode(renderer, "qa-followup-sheet-send");
-  expect(sheetSend.props.disabled, "有文字时抽屉发送可点").not.toBe(true);
-  await act(async () => { await sheetSend.props.onPress(); await flush(32); });
+  const done = hostNode(renderer, "qa-followup-sheet-done");
+  expect(done.props.accessibilityLabel, "抽屉按钮文案为完成").toBe("完成");
+  expect(done.props.disabled, "完成永不因空内容禁用").not.toBe(true);
+  await act(async () => { await done.props.onPress(); await flush(32); });
+  expect(submitCalls, "完成绝不触发发送").toHaveLength(0);
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "完成后抽屉关闭").toHaveLength(0);
+  expect(navigation.openAgent, "完成不自动回主").not.toHaveBeenCalled();
+  expect(String(hostNode(renderer, "qa-followup-input").props.children?.props?.children), "底栏预览显示刚输入文字").toContain("抽屉里的追问");
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
   expect(submitCalls).toHaveLength(1);
   expect(submitCalls[0]).toMatchObject({ agentId: "a1", action: "submit_batch", text: "抽屉里的追问" });
-  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "成功发送后抽屉关闭").toHaveLength(0);
-  expect(navigation.openAgent, "自动回主语义保持不变").toHaveBeenCalled();
+  expect(navigation.openAgent, "底栏发送后自动回主语义保持不变").toHaveBeenCalled();
   await unmount(renderer);
 });
 
@@ -227,11 +232,7 @@ test("R193-STRUCT-SHEET-3 原生卡片文字回答入口打开抽屉编辑同一
   await act(async () => { sheetInput.props.onChangeText("结构化回答正文"); await flush(); });
   const done = hostNode(renderer, "choice-sheet-done");
   await act(async () => { done.props.onPress(); await flush(); });
-  const barEntry = hostNode(renderer, "qa-followup-input");
-  await act(async () => { barEntry.props.onPress(); await flush(); });
-  const sheetSend = hostNode(renderer, "qa-followup-sheet-send");
-  expect(sheetSend.props.disabled, "已填回答卡使发送可点").not.toBe(true);
-  await act(async () => { await sheetSend.props.onPress(); await flush(32); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
   expect(submitCalls).toHaveLength(1);
   expect(submitCalls[0].cards).toHaveLength(1);
   expect(submitCalls[0].cards[0]).toMatchObject({ cardId: "c-1", actionId: "send", selectedIds: [], note: "结构化回答正文" });
@@ -263,8 +264,9 @@ test("R193-STRUCT-SHEET-5 原生 legacy 卡片专注页底栏成入口、抽屉�
   const sheetInput = hostNode(renderer, "qa-followup-sheet-input");
   expect(sheetInput).toBeTruthy();
   await act(async () => { sheetInput.props.onChangeText("legacy 抽屉追问"); await flush(); });
-  const sheetSend = hostNode(renderer, "qa-followup-sheet-send");
-  await act(async () => { await sheetSend.props.onPress(); await flush(32); });
+  const sheetDone = hostNode(renderer, "qa-followup-sheet-done");
+  expect(sheetDone.props.accessibilityLabel).toBe("完成");
+  await act(async () => { await sheetDone.props.onPress(); await flush(32); });
   expect(followCalls, "legacy-choice 路由追问语义与 v0.8.13 一致（topic=null 不发 follow_up）").toHaveLength(0);
   expect(submitCalls, "不得误走 v3 submit_batch").toHaveLength(0);
   const primary = byTestID(renderer.root, "qa-focus-primary").find((n: any) => typeof n.props.onPress === "function")!;
@@ -299,7 +301,7 @@ test("R193-STRUCT-SETTINGS-1 诊断设置页用宿主 SettingsSwitch（MF-02）�
   await unmount(renderer);
 });
 
-test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功真实停留本页（仍有未读待办）→再点入口必须保持打开可编辑（过期标记死锁回归）", async () => {
+test("R193-STRUCT-INFLIGHT-MAIN 底栏在途发送期间重开抽屉必须停留可编辑、成功真实停留本页（v0.8.16 抽屉仅完成不发送）", async () => {
   // 真实停留场景（返工#2 R2-S-01）：t1 带已填待办卡 c-1 + t2 纯未读；发送消费 t1 后 t2 未读仍在 →
   // 真实宿主 shouldAutoLeave=false 停留本页（不依赖 openAgent 空桩不卸载）。
   const c1 = card("c-1", { mode: "multi", allowNote: true, items: [{ id: "x", label: "选项 X", defaultChecked: true }, { id: "y", label: "选项 Y" }] });
@@ -317,11 +319,9 @@ test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功真实停留本�
   const { renderer, navigation } = await mountCurated({ platform: "ios" });
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("在途追问"); await flush(); });
-  await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(); });
-  // 在途：用户点遮罩/下滑关闭抽屉（不取消请求）。
-  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
-  await act(async () => { modal.props.onOpenChange(false); await flush(); });
-  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "在途手动关闭后抽屉消失").toHaveLength(0);
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-send").props.onPress(); await flush(); });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "完成后抽屉关闭、底栏在途发送").toHaveLength(0);
   // 请求落定成功；t2 未读仍在 → 真实停留，不回主。
   await act(async () => { resolveSend({ ok: true, delivery: "sent", resolvedSupersededCardIds: [] }); await flush(32); });
   expect(navigation.openAgent, "仍有未读待办 → 真实停留本页，不自动回主").not.toHaveBeenCalled();
@@ -433,7 +433,7 @@ test("R193-STRUCT-MF03-LATE 带图 unknown 待确认期间追加正文，迟到 
   const frame = hostNode(renderer, "qa-image-picker-frame");
   const token = /qa_img_[A-Za-z0-9]+/.exec(String(frame.props.html ?? ""))?.[0] ?? "";
   await act(async () => { frame.props.onMessage({ v: 1, token, type: "image", name: "a.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }); await flush(); });
-  await act(async () => { await hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
   expect(byTestID(renderer.root, "qa-sheet-pending-notice").length, "unknown 待确认横幅在抽屉内").toBeGreaterThan(0);
   const before = hostNode(renderer, "qa-followup-sheet-input");
   expect(before.props.defaultValue).toBe("原始草稿");
@@ -527,6 +527,47 @@ test("R193-STRUCT-IME-6 legacy 追问抽屉键入→删空挂载身份不变（v
   await unmount(renderer);
 });
 
+test("R193-STRUCT-DONE-IMAGES 抽屉完成保留文字+已选图片回底栏，底栏发送才带图 submit_batch（v0.8.16）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("带图完成"); await flush(); });
+  const frame = hostNode(renderer, "qa-image-picker-frame");
+  const token = /qa_img_[A-Za-z0-9]+/.exec(String(frame.props.html ?? ""))?.[0] ?? "";
+  await act(async () => { frame.props.onMessage({ v: 1, token, type: "image", name: "a.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }); await flush(); });
+  await act(async () => { await hostNode(renderer, "qa-followup-sheet-done").props.onPress(); await flush(32); });
+  expect(submitCalls, "完成绝不发送").toHaveLength(0);
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "完成后抽屉关闭").toHaveLength(0);
+  expect(byTestID(renderer.root, "qa-image-thumb-scroll").length, "底栏保留已选缩略图条").toBeGreaterThan(0);
+  expect(String(hostNode(renderer, "qa-followup-input").props.children?.props?.children), "底栏预览保留文字").toContain("带图完成");
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
+  expect(submitCalls).toHaveLength(1);
+  expect(submitCalls[0].text).toBe("带图完成");
+  expect(submitCalls[0].images).toHaveLength(1);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-DONE-EMPTY 空草稿点完成也允许关抽屉回问答页（不清空禁用、无发送误导文案；v0.8.16）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const done = hostNode(renderer, "qa-followup-sheet-done");
+  expect(done.props.disabled, "空草稿完成不禁用").not.toBe(true);
+  expect(done.props.accessibilityLabel).toBe("完成");
+  const sheetTexts = renderer.root.findAll((n: any) => n.type === "Text").map((n: any) => String(n.props.children ?? ""));
+  expect(sheetTexts.some(s => s.includes("后再发送")), "抽屉内不得残留「…后再发送」误导文案").toBe(false);
+  await act(async () => { await done.props.onPress(); await flush(32); });
+  expect(submitCalls).toHaveLength(0);
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "空草稿完成亦关抽屉").toHaveLength(0);
+  await unmount(renderer);
+});
+
 function failedOutboxMetadata(base: Record<string, unknown>, recoveryText: string): Record<string, unknown> {
   return {
     ...base,
@@ -555,7 +596,7 @@ test("R193-STRUCT-RECOVERY-THROTTLED 节流新稿并发 live failed-outbox recov
   // 实时元数据推送 failed outbox recovery（state 节流停在「新」，ref 为「新稿」）。
   setAgent(failedOutboxMetadata(base, "服务器恢复旧稿"));
   await act(async () => { renderer.update(h(QaCuratedFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any)); await flush(32); });
-  await act(async () => { await hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
   expect(submitCalls[submitCalls.length - 1].text, "live recovery 不得截断实时 ref：发送完整新稿").toBe("新稿");
   await unmount(renderer);
 });
@@ -572,7 +613,7 @@ test("R193-STRUCT-RECOVERY-EMPTY 空稿时 live failed-outbox recovery 恢复文
   setAgent(failedOutboxMetadata(base, "服务器恢复旧稿"));
   await act(async () => { renderer.update(h(QaCuratedFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any)); await flush(32); });
   expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "空稿恢复后已开抽屉当帧显示恢复稿").toBe("服务器恢复旧稿");
-  await act(async () => { await hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
   expect(submitCalls[submitCalls.length - 1].text, "恢复稿可完整发送").toBe("服务器恢复旧稿");
   await unmount(renderer);
 });
@@ -690,7 +731,7 @@ test("R193-STRUCT-SEND-2 原生底栏右下角发送直接 sendBatch 不弹抽�
   await unmount(renderer);
 });
 
-test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开保留草稿可重试", async () => {
+test("R193-STRUCT-INFLIGHT-FAIL 底栏在途发送失败→重开抽屉保留草稿可重试（v0.8.16 抽屉仅完成不发送）", async () => {
   const t = topic(1);
   setAgent({ "session-workbench-qa": qaDoc([t]) });
   let resolveSend!: (v: any) => void;
@@ -703,9 +744,8 @@ test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开�
   const { renderer } = await mountCurated({ platform: "ios" });
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("失败保留草稿"); await flush(); });
-  await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(); });
-  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
-  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-send").props.onPress(); await flush(); });
   await act(async () => { resolveSend({ ok: false, error: "发送失败" }); await flush(32); });
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   const reopened = hostNode(renderer, "qa-followup-sheet-input");
@@ -714,7 +754,7 @@ test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开�
   await unmount(renderer);
 });
 
-test("R193-STRUCT-MF01-LEGACY legacy 路径发送标记生命周期：落定/手动关闭即清零，重开不被过期标记弹掉（legacy-choice topic=null 追问早退，在途不可达）", async () => {
+test("R193-STRUCT-DONE-LEGACY legacy 抽屉完成仅关抽屉不发送、重开草稿不丢（v0.8.16）", async () => {
   const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
   setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
   setupRpc([], [], []);
@@ -727,9 +767,8 @@ test("R193-STRUCT-MF01-LEGACY legacy 路径发送标记生命周期：落定/手
   await act(async () => { await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("legacy 草稿"); await flush(); });
-  await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
-  // legacy-choice topic=null → followUp 早退、busy 落定 null → 标记清零并关闭。
-  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "落定后抽屉关闭").toHaveLength(0);
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-done").props.onPress(); await flush(32); });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "完成后抽屉关闭").toHaveLength(0);
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   const reopened = hostNode(renderer, "qa-followup-sheet-input");
   expect(reopened, "MF-01 legacy：重开必须停留").toBeTruthy();
