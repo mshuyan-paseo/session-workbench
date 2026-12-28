@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.15（2026-12-28）
 
 ### R191 v0.8.15 真机三项修复（分支 fix/r191-v0815-ime-send-layout，基线 v0.8.14=4b658844）
 
