@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### v0.8.15 真机三项修复（分支 fix/r191-v0815-ime-send-layout，基线 v0.8.14=4b658844，未发版）
+### R191 v0.8.15 真机三项修复（分支 fix/r191-v0815-ime-send-layout，基线 v0.8.14=4b658844）
 
 - **中文 IME 根治（REQ-97①，P0）**：QaComposerSheet/ChoiceNoteSheet 的 SDK TextInput 移除受控 `value`，改 `key={sessionKey}`+`defaultValue`（同 editor-modal.tsx:92 真机先例）；sessionKey 仅关闭→打开/发送成功清空时递增重挂，输入期间稳定不重挂不回绑，iOS 拼音组合态不再被覆盖打断；onChangeText 实时写草稿、父级空/非空切换节流刷新，关闭再开以最新草稿重挂不丢。
 - **右下角发送直发（REQ-97②）**：qa-curated-focus/qa-focus 右下角 qa-followup-send 直接 sendBatch/followUp，不再弹输入抽屉；仅底栏输入区/加图入口开抽屉；sendDisabled 语义保持。
