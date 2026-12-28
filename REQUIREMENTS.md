@@ -3619,19 +3619,25 @@
   4. **如实边界**：本机无 iPhone，中文 IME 组合态/真机手感仍需用户复测；替身与 Edge 证明非受控契约/直发/排版，不等同真机 IME 实测。
   5. **返工#1 MF-03 迟到清理 CAS 唯一权威 ref**：`qa-submission-cleanup.ts` 正文 CAS 一律读实时 `followTextRef.current`（绝不用滞后 state）；仅 ref===冻结原文才清 ref+state 并经 `onFollowTextCleared` 递增 resetSeq；否则保留 ref、预览 state 同步为 ref、绝不重挂清空（结构 MF03-LATE：带图 unknown→抽屉追加→reconcile/迟到 sent 保留追加稿）。
   6. **返工#1 S-01/S-02**：固化 legacy 原生直发不弹抽屉（SEND-LEGACY）、备注经完成/遮罩关闭带入卡片提交与主底栏统一发送（NOTE-CARRY-CARD/BAR）、Edge 退格聚焦（IME-BACKSPACE）；S-02 输入行 `alignItems:"flex-start"`+图标 marginTop 4 与首行文字齐平，重截浅/深 after 图。
+  7. **返工#2 R2-MF-01（live failed-outbox recovery 不得截断实时 ref）**：恢复 effect 以 `followTextRef.current` 为唯一当前正文权威；`current.length>0` 完全保留 current（仅同步预览 state，不覆盖/不递增 resetSeq/不打断输入）；仅 `current.length===0` 且 recovery 非空才写 ref+state 并递增 resetSeq 让已开非受控抽屉当帧显示恢复稿；保留 supersede/幂等/补偿判定不变。同类横扫全仓 16 个 followTextRef/setFollowText 写点统一同一不变量（见报告 §13 横扫表），唯一违例即该 recovery 写点。回归 RECOVERY-THROTTLED/RECOVERY-EMPTY 先红（be22025）后绿。
+  8. **返工#2 R2-S-01/S-02（测试可信度/正向性）**：IME-3 纠偏为「渲染期同步派生」源码契约+重开 defaultValue 双断言（旧 await act 版在缺陷父提交仍 PASS 属无效守卫，已废）；IME-4 如实定位为备注删空稳定性守卫（首轮已满足）；新增 IME-5/IME-6 curated/legacy 键入→删空 defaultValue 保持打开初值（旧启发式重挂置空真红）；SEND-LEGACY 加固 sendDisabled 正/负语义+直发不弹抽屉+legacy-choice 早退语义+源码契约 onPress 直接 followUp（真实 follow_up 载荷正向断言在 curated SEND-2，legacy 路由 topic 恒 null 不可达）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-1 抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value prop、defaultValue+稳定挂载，输入期间不重挂不回绑`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-2 卡片备注抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value、defaultValue+稳定挂载、关闭再开不丢`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SEND-2 原生底栏右下角发送直接 sendBatch 不弹抽屉（v0.8.15 真机反馈2）`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按开 Gorhom 契约抽屉，键盘 extend 抬高，发送走唯一 submit_batch 并自动回主（抽屉前后截图）`（含 v0.8.15 选图同行居左+0 图无占位断言）
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-3 重开抽屉首帧（0ms 无 flush）即最新草稿（v0.8.15 返工#1 MF-01）`
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-4 备注抽屉删到空不重挂（v0.8.15 返工#1 MF-02）：defaultValue 保持打开初值、挂载稳定`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-3 重开首帧同步派生守卫（源码契约无 useEffect + 重开 defaultValue；v0.8.15 返工#2 R2-S-01 纠偏）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-4 备注抽屉删空稳定性守卫（首轮已满足）：defaultValue 保持打开初值、非受控`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-MF03-LATE 带图 unknown 待确认期间追加正文，迟到 sent 清理保留追加稿不重挂（v0.8.15 返工#1 MF-03）`
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角发送直发不弹抽屉（v0.8.15 返工#1 S-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角直发不弹抽屉 + sendDisabled 语义 + onPress 直接 followUp 源码契约（v0.8.15 返工#2 R2-S-02 加固）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-NOTE-CARRY-CARD 备注经完成关闭后完整带入卡片动作提交（v0.8.15 返工#1 S-01）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-NOTE-CARRY-BAR 备注经遮罩关闭后完整带入主底栏统一发送且不弹追问抽屉（v0.8.15 返工#1 S-01）`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-IME-BACKSPACE 逐键输入后逐字退格删到空：DOM 节点不变、保持聚焦、无 blur（curated+legacy，MF-02）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-RECOVERY-THROTTLED 节流新稿并发 live failed-outbox recovery 不得截断实时 ref（v0.8.15 返工#2 R2-MF-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-RECOVERY-EMPTY 空稿时 live failed-outbox recovery 恢复文本且已开抽屉当帧显示（v0.8.15 返工#2 R2-MF-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-5 curated 追问抽屉键入→删空挂载身份不变（v0.8.15 返工#2 R2-S-01 结构层 MF-02 守卫）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-6 legacy 追问抽屉键入→删空挂载身份不变（v0.8.15 返工#2 R2-S-01 结构层 MF-02 守卫）`
 
 ## 需求变更记录
 

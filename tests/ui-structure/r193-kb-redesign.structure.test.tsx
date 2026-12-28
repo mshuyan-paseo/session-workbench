@@ -368,7 +368,16 @@ function deriveViewFor(c: StoredChoiceCard): any {
   return { cardId: c.cardId, inputKey: c.inputKey, title: c.title, hint: c.hint, mode: c.mode, allowNote: c.allowNote, groups: c.groups, items: c.items, actions: c.actions, createdAt: c.createdAt, expiresAt: c.expiresAt, state: "awaiting", submission: null, resolved: null };
 }
 
-test("R193-STRUCT-IME-3 重开抽屉首帧（0ms 无 flush）即最新草稿（v0.8.15 返工#1 MF-01）", async () => {
+test("R193-STRUCT-IME-3 重开首帧同步派生守卫（源码契约无 useEffect + 重开 defaultValue；v0.8.15 返工#2 R2-S-01 纠偏）", async () => {
+  // 返工#2 R2-S-01 纠偏：旧版 IME-3 包 await act 会冲刷 passive effects，在缺陷父提交上仍 PASS（无效守卫）。
+  // 改为直接断言「渲染期同步派生」源码契约（无 useEffect 延迟派生）+ 重开 defaultValue 行为，二者在 b0d81c07 上真红。
+  const { readFileSync } = await import("node:fs");
+  const { join, dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const sheetSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../client/qa/qa-composer-sheet.tsx"), "utf8");
+  expect(sheetSrc.includes("useEffect("), "抽屉不得用 useEffect 延迟派生挂载 key/初值（MF-01 根因）").toBe(false);
+  expect(sheetSrc.includes("if (open && !prevOpenRef.current)"), "必须渲染期同步派生 open 转换").toBe(true);
+  expect(sheetSrc.includes("resetSeq !== prevResetSeqRef.current"), "必须渲染期同步派生 resetSeq 转换").toBe(true);
   const t = topic(1);
   setAgent({ "session-workbench-qa": qaDoc([t]) });
   setupRpc([t], []);
@@ -377,13 +386,14 @@ test("R193-STRUCT-IME-3 重开抽屉首帧（0ms 无 flush）即最新草稿（v
   await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("首帧草稿"); await flush(); });
   const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
   await act(async () => { modal.props.onOpenChange(false); await flush(); });
-  // 重开后不做任何 flush：首帧 defaultValue 必须已是最新草稿（渲染期同步派生，非 useEffect 事后纠正）。
-  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); });
-  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "重开首帧即最新草稿，无旧值/空帧").toBe("首帧草稿");
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "重开即最新草稿").toBe("首帧草稿");
   await unmount(renderer);
 });
 
-test("R193-STRUCT-IME-4 备注抽屉删到空不重挂（v0.8.15 返工#1 MF-02）：defaultValue 保持打开初值、挂载稳定", async () => {
+// 返工#2 R2-S-01 如实定位：备注抽屉首轮即无「文本清空重挂」逻辑，本用例为删空稳定性守卫（父提交亦 PASS）；
+// 真正区分 MF-02 的是 Edge IME-BACKSPACE 与下方 IME-5/IME-6 的 curated/legacy 挂载身份不变量。
+test("R193-STRUCT-IME-4 备注抽屉删空稳定性守卫（首轮已满足）：defaultValue 保持打开初值、非受控", async () => {
   const c1 = card("c-1", { allowNote: true });
   const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
   setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
@@ -441,7 +451,59 @@ test("R193-STRUCT-MF03-LATE 带图 unknown 待确认期间追加正文，迟到 
   await unmount(renderer);
 });
 
-test("R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角发送直发不弹抽屉（v0.8.15 返工#1 S-01）", async () => {
+test("R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角直发不弹抽屉 + sendDisabled 语义 + onPress 直接 followUp 源码契约（v0.8.15 返工#2 R2-S-02 加固）", async () => {
+  // 加固（R2-S-02）：sendDisabled 正/负语义 + 直发不弹抽屉 + legacy-choice v0.8.13 语义（topic=null 追问早退）
+  // + 源码契约断言右下角 onPress 直接 followUp（非开抽屉）。真实 follow_up 载荷正向断言见 curated SEND-2
+  // （legacy 路由 topic 恒 null，schema 不接受 legacy id 键入的 v3 topic，故 legacy 无真实 follow_up 载荷可达）。
+  const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
+  setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
+  const followCalls: any[] = [];
+  const submitCalls: any[] = [];
+  setupRpc([], submitCalls, followCalls);
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(QaFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any), { createNodeMock: (el: any) => (el?.props?.testID === "qa-focus-scroll" ? { scrollTo: () => {}, scrollToEnd: () => {} } : {}) });
+  });
+  await act(async () => { await flush(); });
+  expect(hostNode(renderer, "qa-followup-send").props.disabled, "空草稿 sendDisabled=true").toBe(true);
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("legacy 直发草稿"); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  expect(hostNode(renderer, "qa-followup-send").props.disabled, "有草稿 sendDisabled=false").toBe(false);
+  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "legacy 右下角发送绝不弹抽屉").toHaveLength(0);
+  expect(followCalls, "legacy-choice topic=null 追问早退（v0.8.13 语义保留）").toHaveLength(0);
+  expect(submitCalls, "不得误走 v3 submit_batch").toHaveLength(0);
+  const { readFileSync } = await import("node:fs");
+  const { join, dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../client/qa/qa-focus.tsx"), "utf8");
+  expect(/testID="qa-followup-send"[\s\S]{0,220}?onPress=\{\(\) => \{ void followUp\(\); \}\}/.test(src), "legacy 右下角 onPress 必须直接 followUp（非开抽屉/非空实现）").toBe(true);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-IME-5 curated 追问抽屉键入→删空挂载身份不变（v0.8.15 返工#2 R2-S-01 结构层 MF-02 守卫）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const n0 = hostNode(renderer, "qa-followup-sheet-input");
+  await act(async () => { n0.props.onChangeText("已有草稿"); await flush(); });
+  let modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "重开取最新草稿").toBe("已有草稿");
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("已有"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText(""); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "curated 删到空不重挂：defaultValue 保持打开初值（旧启发式会重挂置空）").toBe("已有草稿");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-IME-6 legacy 追问抽屉键入→删空挂载身份不变（v0.8.15 返工#2 R2-S-01 结构层 MF-02 守卫）", async () => {
   const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
   setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
   setupRpc([], [], []);
@@ -452,8 +514,66 @@ test("R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角发送直发不弹抽�
     renderer = create(h(QaFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any), { createNodeMock: (el: any) => (el?.props?.testID === "qa-focus-scroll" ? { scrollTo: () => {}, scrollToEnd: () => {} } : {}) });
   });
   await act(async () => { await flush(); });
-  await act(async () => { await hostNode(renderer, "qa-followup-send").props.onPress(); await flush(32); });
-  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "legacy 右下角发送绝不弹抽屉").toHaveLength(0);
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const n0 = hostNode(renderer, "qa-followup-sheet-input");
+  await act(async () => { n0.props.onChangeText("已有草稿"); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "重开取最新草稿").toBe("已有草稿");
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("已有"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText(""); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "legacy 删到空不重挂：defaultValue 保持打开初值").toBe("已有草稿");
+  await unmount(renderer);
+});
+
+function failedOutboxMetadata(base: Record<string, unknown>, recoveryText: string): Record<string, unknown> {
+  return {
+    ...base,
+    "session-workbench-qa-outbox": {
+      version: 1, agentId: "a1", nextSeq: 1, updatedAt: NOW,
+      jobs: [{
+        jobId: "qj-1", order: 1, kind: "text", messageId: "session-workbench:qa:follow:qa-1:batch-recover-1",
+        queuedPayloadText: recoveryText, createdAt: NOW - 1000, submittedAt: NOW - 999,
+        status: "failed", attempts: 1, cardIds: [], topicEffects: [],
+        recovery: { followText: recoveryText }, failureReason: "host_rejected", failedAt: NOW - 10,
+      }],
+    },
+  };
+}
+
+test("R193-STRUCT-RECOVERY-THROTTLED 节流新稿并发 live failed-outbox recovery 不得截断实时 ref（v0.8.15 返工#2 R2-MF-01）", async () => {
+  const t = topic(1);
+  const base = { "session-workbench-qa": qaDoc([t]) };
+  setAgent(base);
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("新"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("新稿"); await flush(); });
+  // 实时元数据推送 failed outbox recovery（state 节流停在「新」，ref 为「新稿」）。
+  setAgent(failedOutboxMetadata(base, "服务器恢复旧稿"));
+  await act(async () => { renderer.update(h(QaCuratedFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any)); await flush(32); });
+  await act(async () => { await hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  expect(submitCalls[submitCalls.length - 1].text, "live recovery 不得截断实时 ref：发送完整新稿").toBe("新稿");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-RECOVERY-EMPTY 空稿时 live failed-outbox recovery 恢复文本且已开抽屉当帧显示（v0.8.15 返工#2 R2-MF-01）", async () => {
+  const t = topic(1);
+  const base = { "session-workbench-qa": qaDoc([t]) };
+  setAgent(base);
+  const submitCalls: any[] = [];
+  setupRpc([t], submitCalls);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue).toBe("");
+  setAgent(failedOutboxMetadata(base, "服务器恢复旧稿"));
+  await act(async () => { renderer.update(h(QaCuratedFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any)); await flush(32); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.defaultValue, "空稿恢复后已开抽屉当帧显示恢复稿").toBe("服务器恢复旧稿");
+  await act(async () => { await hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  expect(submitCalls[submitCalls.length - 1].text, "恢复稿可完整发送").toBe("服务器恢复旧稿");
   await unmount(renderer);
 });
 

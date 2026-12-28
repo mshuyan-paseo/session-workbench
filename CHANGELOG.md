@@ -9,6 +9,7 @@
 - **抽屉选图同行居左（REQ-97③）**：QaComposerSheet 上方仅缩略图条（showPicker=false，0 图不占行），下方统一圆角 row 容器左 QaImagePickerButton（≥40×40）右非受控 TextInput；真实 Edge 断言同行居左+0 图无占位。
 - 测试：结构新增 IME-1/IME-2/SEND-2 + 既有草稿断言迁移 defaultValue；Edge SHEET-LIGHT 增布局断言；先红（结构 6 fail/Edge LIGHT fail）后绿（结构 14/14、Edge 10/10、全套门禁绿）；重截浅/深四图至仓外 screenshots-r191-v0815。
 - **返工#1（跨机审查 bb50772e 一轮清零 MF-01/02/03 + S-01/02）**：MF-01 两处抽屉挂载 key/初值改渲染期同步派生（取消 useEffect 延迟），重开首帧 0ms 即最新草稿，官方 DRAFT-PERSIST 连续 5 遍 5/5；MF-02 删除「text 非空→空即重挂」启发式，改父级显式单调 resetSeq（仅发送成功/迟到 sent CAS 真正清空递增），退格删到空不重挂不失焦（Edge IME-BACKSPACE curated+legacy）；MF-03 清理器正文 CAS 一律读实时 followTextRef（弃滞后 state 回退），保留待确认期间追加稿、仅真正清空才递增 resetSeq；S-01 固化 IME-3/IME-4/MF03-LATE/SEND-LEGACY/NOTE-CARRY-CARD/BAR/Edge IME-BACKSPACE；S-02 输入行 flex-start+图标 marginTop 4 与首行齐平并重截浅/深 after。
+- **返工#2（二轮终审 bb50772e 清零 R2-MF-01 + R2-S-01/02）**：failed-outbox 恢复 effect 改以实时 followTextRef 为唯一权威（非空新稿完全保留仅同步预览；仅空稿才恢复快照并递增 resetSeq 让已开抽屉当帧显示），同类横扫全仓 16 写点统一不变量；IME-3 纠偏为源码契约+行为双断言（旧 act 冲刷版无效）、IME-4 如实定位首轮已满足、新增 IME-5/6 删空挂载稳定守卫、SEND-LEGACY 加固 sendDisabled/直发/早退语义+源码契约；RECOVERY-THROTTLED/EMPTY 先红（be22025）后绿。
 
 ## v0.8.14（2026-12-28）
 

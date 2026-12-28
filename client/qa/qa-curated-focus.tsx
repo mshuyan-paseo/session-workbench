@@ -1062,11 +1062,17 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       }
       const recovery = job.recovery;
       if (typeof recovery?.followText === "string" && recovery.followText.length > 0 && !restoredFollowText) {
-        setFollowText(prev => {
-          const next = prev.length > 0 ? prev : recovery.followText!;
-          followTextRef.current = next;
-          return next;
-        });
+        // R2-MF-01（v0.8.15 返工#2）：以实时权威 followTextRef 为唯一当前正文，绝不用滞后 state 回写 ref。
+        const current = followTextRef.current;
+        if (current.length > 0) {
+          // 用户已有正在输入/待发内容：完全保留 current（仅同步预览 state），不覆盖、不递增 resetSeq、不打断输入。
+          setFollowText(current);
+        } else {
+          // 仅空稿时才恢复 failed job 快照，并显式递增 resetSeq 让已打开的非受控抽屉当帧显示恢复稿。
+          followTextRef.current = recovery.followText;
+          setFollowText(recovery.followText);
+          setComposerResetSeq(n => n + 1);
+        }
         restoredFollowText = true;
       }
       if (recovery?.annotations && recovery.annotations.length > 0) {
