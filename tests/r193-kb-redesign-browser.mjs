@@ -3,10 +3,10 @@
  *  - 生产 QaCuratedFocusScreen / QaFocusScreen 挂载于真实 Microsoft Edge 移动视口 390×844；
  *  - SDK Modal 由 tests/r193-sheet-ui.jsx 的忠实 Gorhom 底部抽屉替身渲染（底部锚定、
  *    keyboardBehavior=extend 随键盘抬高、聚焦登记滚入可视区、遮罩点击关闭）；
- *  - 方案A（composerSheet=1）：底栏只作入口 → 点按开抽屉 → 键入 → 键盘抬高 → 发送仍走
- *    唯一 submit_batch/follow_up 结构化通道 → 成功关抽屉并自动回主；浅/深色截图抽屉前后；
+ *  - 方案A（仅原生 platform=ios/android，无开关）：底栏只作入口 → 点按开抽屉 → 键入 → 键盘抬高 →
+ *    发送仍走唯一 submit_batch/follow_up 结构化通道 → 成功关抽屉并自动回主；浅/深色截图抽屉前后；
  *  - 信标（keyboardBeacon=1）：真实服务端处理器把结构化证据写日志；默认关闭零上报；
- *  - 默认开关关闭时 v0.8.13 底栏直接键入行为零回归。
+ *  - 桌面/移动 Web（platform=web）保持 v0.8.13 底栏直接键入行为零回归、无抽屉。
  *
  * Run: $env:CA_BROWSER_CHANNEL='msedge'; $env:R193_EVIDENCE_DIR='...'; node tests/r193-kb-redesign-browser.mjs
  */

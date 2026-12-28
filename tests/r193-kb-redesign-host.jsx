@@ -1,6 +1,7 @@
 /**
  * R193 止损重设计真实 Edge E2E 宿主页（仅测试）：挂载生产 QaCuratedFocusScreen / QaFocusScreen，
- * URL 开关 composerSheet=1 / keyboardBeacon=1 经 @getpaseo/plugin/client 桥的 useSettings 注入。
+ * URL 开关 keyboardBeacon=1 经 @getpaseo/plugin/client 桥的 useSettings 注入；方案A无开关，
+ * 由 platform=ios/android（nativeKeyboard=1）门控原生抽屉，platform=web 保持内联。
  * RN/SDK 原语来自 tests/r193-sheet-ui.jsx（choices-host + 忠实 Gorhom 抽屉 Modal 替身）。
  * QA/choices RPC 经 HTTP 桥到真实 Node 插件服务栈；信标 RPC 到真实服务端信标处理器。
  */

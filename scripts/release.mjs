@@ -93,11 +93,6 @@ function runWorkspaceChecks(workdir) {
     throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
   }
   const scripts = pkg.scripts ?? {};
-  // R193 返工#1 S-02：发版前自动注入真实版本 + Git short SHA 到 shared/build-revision.ts（信标 revision 溯源，非 git 兜底 nogit）。
-  const stampBuild = join(workdir, 'scripts', 'stamp-build.mjs');
-  if (existsSync(stampBuild)) {
-    runGateCommand('stamp-build.mjs', process.execPath, [stampBuild], workdir);
-  }
   if (scripts.typecheck) runNpmScript('typecheck', workdir);
   if (scripts['build:check']) runNpmScript('build:check', workdir);
   // G1-11: the real host-compile gate (--managed-install) is mandatory whenever synced into the repo;

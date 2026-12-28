@@ -8,7 +8,7 @@ import { QaFocusScreen } from "../../client/qa/qa-focus";
 import { DiagnosticsSettingsScreen } from "../../client/settings/diagnostics-settings";
 import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
 import { CHOICES_METADATA_KEY, CHOICES_RPC_NAME, type ChoicesDoc, type StoredChoiceCard } from "../../shared/choices";
-import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
+import { clearChoiceDraftsForAgent, choiceDraftKey, defaultChoiceDraft, setChoiceDraft } from "../../client/choices/draft-store";
 import { sessionWorkbenchSettings } from "../../shared/settings";
 import { SW_CLIENT_BUILD } from "../../shared/build-info";
 
@@ -299,17 +299,22 @@ test("R193-STRUCT-SETTINGS-1 诊断设置页用宿主 SettingsSwitch（MF-02）�
   await unmount(renderer);
 });
 
-test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功仍停留→再点入口必须保持打开可编辑（过期标记死锁回归）", async () => {
-  const t = topic(1);
-  setAgent({ "session-workbench-qa": qaDoc([t]) });
+test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功真实停留本页（仍有未读待办）→再点入口必须保持打开可编辑（过期标记死锁回归）", async () => {
+  // 真实停留场景（返工#2 R2-S-01）：t1 带已填待办卡 c-1 + t2 纯未读；发送消费 t1 后 t2 未读仍在 →
+  // 真实宿主 shouldAutoLeave=false 停留本页（不依赖 openAgent 空桩不卸载）。
+  const c1 = card("c-1", { mode: "multi", allowNote: true, items: [{ id: "x", label: "选项 X", defaultChecked: true }, { id: "y", label: "选项 Y" }] });
+  const t1 = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  const t2 = topic(2, { unreadAssistant: true });
+  setAgent({ "session-workbench-qa": qaDoc([t1, t2]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
+  setChoiceDraft(choiceDraftKey("host-r193", "a1", "c-1"), { ...defaultChoiceDraft("multi", c1.items), touched: true, selectedIds: ["x"] });
   let resolveSend!: (v: any) => void;
   const deferred = new Promise<any>(res => { resolveSend = res; });
   harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
-    if (input.action === "get_topic") return { ok: true, topicMeta: t, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "原文" }] }], nextCursor: null, source: "archive", contextComplete: true };
+    if (input.action === "get_topic") return { ok: true, topicMeta: [t1, t2].find(t => t.topicId === input.topicId), rounds: [{ turnId: `t-${input.topicId}`, blocks: [{ kind: "text", role: "assistant", text: "原文" }] }], nextCursor: null, source: "archive", contextComplete: true };
     if (input.action === "submit_batch") return deferred;
     return { ok: true };
   };
-  const { renderer } = await mountCurated({ platform: "ios" });
+  const { renderer, navigation } = await mountCurated({ platform: "ios" });
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("在途追问"); await flush(); });
   await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(); });
@@ -317,8 +322,9 @@ test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功仍停留→再�
   const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
   await act(async () => { modal.props.onOpenChange(false); await flush(); });
   expect(byTestID(renderer.root, "qa-followup-sheet-input"), "在途手动关闭后抽屉消失").toHaveLength(0);
-  // 请求落定成功（仍有剩余条目/或自动回主被 stub 不卸载）。
+  // 请求落定成功；t2 未读仍在 → 真实停留，不回主。
   await act(async () => { resolveSend({ ok: true, delivery: "sent", resolvedSupersededCardIds: [] }); await flush(32); });
+  expect(navigation.openAgent, "仍有未读待办 → 真实停留本页，不自动回主").not.toHaveBeenCalled();
   // 再次点入口：必须保持打开可编辑，绝不被过期标记立即弹掉。
   await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
   const reopened = hostNode(renderer, "qa-followup-sheet-input");
@@ -326,6 +332,41 @@ test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功仍停留→再�
   expect(typeof reopened.props.onChangeText).toBe("function");
   await unmount(renderer);
 });
+
+test("R193-STRUCT-S05 卡片备注入口 onPress 触发 onInputFocus、Done/遮罩关闭触发 onInputBlur（防假透传回归）", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const focusCalls: string[] = [];
+  const blurCalls: string[] = [];
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  let renderer!: ReactTestRenderer;
+  const { ChoiceCardSurface } = await import("../../client/choices/choice-card");
+  const view = { ...deriveViewFor(c1), state: "awaiting" } as any;
+  await act(async () => {
+    renderer = create(h(ChoiceCardSurface, {
+      agentId: "a1", hostId: "host-r193", view, interactive: true, testID: "s05-card", theme, layout: { compact: true },
+      onInputFocus: () => focusCalls.push("focus"), onInputBlur: () => blurCalls.push("blur"),
+    } as any));
+  });
+  await act(async () => { await flush(); });
+  const noteEntry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { noteEntry.props.onPress(); await flush(); });
+  expect(focusCalls, "点入口触发 onInputFocus 一次").toEqual(["focus"]);
+  expect(blurCalls).toEqual([]);
+  const done = hostNode(renderer, "choice-sheet-done");
+  await act(async () => { done.props.onPress(); await flush(); });
+  expect(blurCalls, "Done 关闭触发 onInputBlur 一次").toEqual(["blur"]);
+  // 遮罩/宿主 dismiss 关闭 likewise blur。
+  await act(async () => { noteEntry.props.onPress(); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  expect(blurCalls, "遮罩关闭再触发 onInputBlur").toEqual(["blur", "blur"]);
+  await unmount(renderer);
+});
+
+function deriveViewFor(c: StoredChoiceCard): any {
+  return { cardId: c.cardId, inputKey: c.inputKey, title: c.title, hint: c.hint, mode: c.mode, allowNote: c.allowNote, groups: c.groups, items: c.items, actions: c.actions, createdAt: c.createdAt, expiresAt: c.expiresAt, state: "awaiting", submission: null, resolved: null };
+}
 
 test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开保留草稿可重试", async () => {
   const t = topic(1);
