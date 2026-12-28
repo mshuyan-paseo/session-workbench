@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.18（2026-12-29）
 
 ### R203 问答发送链路瘦身与 `agent.metadata` 减重（分支 feat/r203-sw-send-speedup，基线 v0.8.17=b00a7e40，仅推特性分支不发版）
 
