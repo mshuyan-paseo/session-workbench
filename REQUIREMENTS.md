@@ -3451,8 +3451,8 @@
      - F-04：客户端 `optimisticCards.superseded` 绑定写入时 `ChoicesDoc.updatedAt` 基线；权威文档更新且该卡不再规则 A 终态（典型后台失败回翻）时，`optimisticAppliesTo` 立即失效并由 effect 清除覆盖。单调快照锁区分规则 A 暂定 resolved 与 `withdrawn` 等不可逆终态：仅当 choices `updatedAt` 严格前进且服务端把卡恢复为裸 awaiting 时允许回翻；旧快照重放仍被拦截。恢复后的原始卡重新可见可交互。
      - F-05：统一导出 `QA_MAX_CARDS_PER_BATCH = QA_LIMITS.maxActiveTopics * QA_LIMITS.maxAwaitingCardsPerTopic`（界面真实可持有上限 30×8=240）；`qaSubmitBatchInputSchema.cards/supersedeCardIds`、`qaOutboxTopicEffectSchema.submittedCardIds/supersededCardIds`、`qaOutboxJobSchema.cardIds/supersededCardIds`、`qaImageSubmissionRecordSchema.cardIds/requestedSupersedeCardIds/resolvedSupersededCardIds` 与回执字段全部引用同一常量，不再散落数字 20。24 张合法默认卡纯追问真实受理并全部原子收口。
   3. **iOS 软键盘避让（来源：`REQ-90`/R192 键盘避让需求 + v0.8.12 用户真机反馈“键盘盖住底栏”的既有 R191 记录 + 本轮 F-01/F-04 工程约定；实现细目非聊天逐字原话）**：
-     - iOS `Platform.OS==="ios"` 主界面由原生 `<KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={0}>` 包裹为第一防线，并向 `useKeyboardInset` 传 `keyboardAvoidingViewActive:true`，hook 保留真实 `keyboardHeight` 供滚动但 `paddingBottom` 让位为 0，二者互斥不叠加。`Dimensions/Keyboard/KeyboardAvoidingView` 具名导入；经本机 Paseo 0.22.4 安装包编译产物核实的 external 机制与 `react-native@0.81.5` 导出检查、真实宿主编译器 managed-install 通过。
-     - `QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX=1200`：`screenHeight` 不可用/非正/非有限时正有限键盘高度取 `min(height,1200)` 不归零；`height<=0` 或非有限仍 0；可用 screenHeight 保持旋转钳制。iOS 用 `measureInWindow` 实测底边，若仍被当前键盘覆盖则容器自致表观收缩绝不清零 padding；真实系统收缩才让位。聚焦底栏与卡片「补充说明」随键盘上移由真实 Edge R192-A/B、F05 与 hook 结构回归保护。
+     - **历史失效实现（仅存证，已被 REQ-94 更正）**：v0.8.12 曾在 iOS `Platform.OS==="ios"` 主界面外包 RN `<KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={0}>`，并向 `useKeyboardInset` 传 `keyboardAvoidingViewActive:true` 让 hook 的 `paddingBottom=0`。该做法既不是 Paseo 0.22.4 主聊天的真实避让机制，也没有宿主公开接口；真实 iPhone 实测底栏仍被键盘遮住，且违反 REQ-75“不引入 KeyboardAvoidingView”。v0.8.13 已全部移除，不得恢复。
+     - `QA_KEYBOARD_FALLBACK_MAX_HEIGHT_PX=1200`：`screenHeight` 不可用/非正/非有限时正有限键盘高度取 `min(height,1200)` 不归零；`height<=0` 或非有限仍 0；可用 screenHeight 保持旋转钳制。iOS 用 `measureInWindow` 实测底边，若仍被当前键盘覆盖则容器自致表观收缩绝不清零 padding；真实系统收缩才让位。该项在 v0.8.13 由真实 `Platform.OS` 下的公开 RN Keyboard 事件链路重新验证，见 REQ-94；v0.8.12 的 R192 结构用例当时注入 platform:"ios" 却把 `Platform.OS` 留在 web，仅证明 web 分支，不能作为原生生效凭据。
   4. **测试与文档卫生约定（来源：本轮用户逐字 F-07/S-03/F-06 指令 + 终审 S-01～S-04）**：
      - F-07：`r174-r2-focus-retention-browser.mjs` 私有 CRDT 游标恢复精确相等 `===4`（纯未读 qa-2 消费 cursor=2；显式提交 qa-3 entrySeq3；同包原子 superseded qa-4 entrySeq4；连续已处理前缀精确推进到 4，不越界不降为下界）。
      - S-02：`tests/choices-host.jsx` 假 RPC 镜像复用真实共享纯函数 `advanceQaConsumedWatermarkForExplicitCards`/`nextQaReadUpToSeqPrefix`，先冻结原始 awaiting 再写 effects；纯 supersede 不误推进水位、`supersededCardIds` 真正写入 effect；后台失败分支对 `job.cardIds=[]` 的纯文字/纯图也回翻实际 resolved 卡，choices.updatedAt 严格前进。
@@ -3480,8 +3480,7 @@
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-1 纯问答未读 390 手机宽主行：[✓ 已读(64)] [同边框盒 picker+输入] [发送]，缩略图区不存在`
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-2 有待处理卡片时隐藏 ✓已读（即使同屏另有纯未读）；主行仅 composer box + 发送`
   - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-3 QaImageBar(showPicker=false)：0 图与无提示时不渲染任何占位 View；有图时仅渲染紧凑 48px 横向缩略图条`
-  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-4 iOS 原生：MobileQaImagePicker 为 40x40 HtmlFrame，底色 surface0、前景 foregroundMuted（非 accent 黑块），外层有原生 KeyboardAvoidingView 且 hook 让出 padding 防双倍`
-  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0812-PLANA-5 iOS 真实 hook 回归：screenHeight=0 时 336px 键盘仍生效；容器自致表观收缩但实测底边仍被键盘覆盖绝不误判 alreadyAdjusted 清 0；真实收缩才让位`
+  - 原 `V0812-PLANA-4/5` 绑定的 KeyboardAvoidingView 互斥口径已因真机失效由 REQ-94 废止并更名替换为 `V0813-NATIVE-KB-1/2`。
   - `tests/ui-structure/r191-v0812-cancel-silent.structure.test.tsx` :: `V0812-CANCEL-1 Web 文件选择器取消：notice 保持 null（不再产生「已取消选择图片」）；帧内 cancel 消息同样静默`
   - `tests/ui-structure/r191-v0812-cancel-silent.structure.test.tsx` :: `V0812-CANCEL-2 真实错误仍保留提示（不支持格式/帧 error），不因取消静默而吞掉错误`
   - `tests/r191-v0812-panel-browser.mjs` :: `V0812-EDGE-G1 390px 纯问答未读底栏方案A几何：✓已读64 + 同边框盒(选图40浅色surface0 + 输入无边框，S-01 聚焦无默认黑框 outlineStyle=none/width=0) + 发送 单行零折行零右溢；0图无缩略图区`
@@ -3501,6 +3500,33 @@
   - `tests/qa/r185-qa-images-wiring.test.ts` :: `R185-W1 submit_batch images 契约严格校验`
   - `tests/ui-structure/r192-r2-keyboard-fixes.structure.test.tsx` :: `R192 必修 2：iOS 键盘弹起时底部安全区（~34px）只计一次，绝不与键盘高度重复叠加；外层撤回安全区时动态归回完整键盘高`
 - 说明：先红后绿证据位于仓外 `artifacts/work-242-sw-r191/logs/v0812-red-baseline.log`（首轮实现前）与 `v0812-r2-red-node.log` / `v0812-r2-red-edge.log`（返工前新增 F-01/F-02/F-03/F-04/F-05/S-01 回归分别红）；修复后目标用例转绿，末次门禁日志为同目录 `v0812-r2-final-*`。真实 iPhone 真机键盘动画/相册原生链与真实桌面宿主外观仍属设备/宿主专属未验项（见返工报告），不虚构真机已验。
+
+### REQ-94：R191 v0.8.13 真机回归根治——问答固定底栏弃用伪 KeyboardAvoidingView，统一复用公开 RN Keyboard 真实 frame 高度（分支 `fix/r191-v0813-ios-keyboard`，基线 `v0.8.12 = 388acb7c`，版本 0.8.13，仅特性分支不发版）
+
+- 状态：`active`（待跨机审查；不推 main、不打 tag、不发布）
+- 原始需求：用户在真实 iPhone 实测 v0.8.12（c-116）：相册选图上传、AI 收到图片通过；主聊天输入框随键盘上移，但问答专注页最下面底栏追问输入框完全不上移被键盘挡住；卡片内滚动区“补充说明”可见正常。主控明确要求先查 Paseo 0.22.4 主聊天真实机制，按根因修，不估高度，同类固定底栏统一处理，先红后绿并保留真实 Edge 移动视口；R-S2 与三项暂缓（c-115）不在本单。
+- 来源：R191 用户真机回归反馈与主控派单（2026-12-28）；上游 Paseo `v0.22.4` 源码与安装包、公开插件 SDK 为本条宿主契约证据。
+- **宿主机制一手证据（公开源码 tag `v0.22.4` → commit `c0accf5796c054f3c5a7efb20db2e85ea9af049e`；仅只读检出到仓外 `logs/paseo-src-v0.22.4` 对照，不成为产品依赖）**：
+  1. 根布局 `packages/app/src/app/_layout.tsx:944-953` 在应用根部同时挂 `<KeyboardProvider>`（`react-native-keyboard-controller`）和内部 `<KeyboardShiftProvider>`（`@/keyboard/shift`）。
+  2. `packages/app/src/keyboard/shift/internal/provider.ts:26-47` 用 `useReanimatedKeyboardAnimation()` 取真实键盘进度/高度；`:49-91` 通过 `useGenericKeyboardHandler` 的 start/end 事件维护 `layoutShift` 与目标位移；`:110-131` 的 `useKeyboardShiftStyle` 把 `shift` 映射为 `translateY(-shift)` 或 `paddingBottom`。
+  3. `packages/app/src/keyboard/shift/internal/translate.ios.tsx:42-68,104-113` 的 `KeyboardTranslateView` 用 `useKeyboardAnimation()` 的 `height/progress` 计算 `Animated` `translateY`，由原生驱动逐帧移动整个子树（并参考 `useSafeAreaInsets().bottom` 扣底部安全区）。
+  4. 主聊天输入框所在的 `packages/app/src/composer/dock/index.native.tsx:283-328`（尤其 `:293-307` 对话区和 `:309-328` composer 区）用 `<KeyboardTranslateView>` 包裹 dock 内容与输入框；全屏 composer 的发送行也由 `packages/app/src/composer/dock/internal/fullscreen.native.tsx:29-32` 同一组件驱动。它不使用 RN `KeyboardAvoidingView`。
+  5. 插件全屏路由 `packages/app/src/plugins/surface-screen.tsx:279-318` 只把插件 `Surface` 放进宿主头部和 `<BottomSafeAreaInset>`；`packages/app/src/components/ui/bottom-safe-area-inset.tsx:10-24` 已消费一次底部安全区并向子树发布 `bottom:0`。没有 `KeyboardTranslateView`/`KeyboardShiftProvider` 的公开包装或键盘高度注入口。
+  6. 公开插件契约 `packages/plugin/src/client/contracts.ts:40-50,94-100` 的 `PluginScreenProps.layout` 仅 `{compact, platform}`，另有 theme/host/navigation/params/openScreen，无 keyboardHeight、keyboardInset、safeAreaInsets；`packages/app/src/plugins/evaluate.ts:972-999` 的插件 `runtimeRequire` 白名单仅 React、RN、`@getpaseo/plugin*`、TanStack/Zod，不能导入宿主内部 `@/keyboard/shift` 或 keyboard-controller/reanimated。结论：宿主确实未向插件暴露该能力，唯一合规通道是 RN 公共 `Keyboard` API，禁止硬编码估计高度。
+- **v0.8.12 真机失效根因**：`client/qa/qa-curated-focus.tsx` 当时在 `Platform.OS==="ios"` 时额外包 RN `KeyboardAvoidingView` 并把 `keyboardAvoidingViewActive:true` 传给 hook；`client/qa/qa-focus-shared.tsx` 据此把本可正确算出的原生 `paddingBottom` 强制为 0。RN KAV 不是宿主真实机制，其行为只依赖自身 onLayout/事件并非插件可用的宿主位移；真机实测该“第一防线”没有抬起底栏，而真正有效的公开 `Keyboard` 驱动被主动让位。旧测试漏因：`tests/choices-host.jsx` 原 `Keyboard.addListener` 永不回调、`KeyboardAvoidingView` 只是普通 div，`tests/native-ui.mjs` 同样惰性；r185 真实 Edge 宿主虽传 compact/layout ios，`Platform.OS` 始终 web，只测 `visualViewport`；r192/r192-r2 结构测试注入 `platform:"ios"` 却把实际 `Platform.OS` 留在 web；唯一把实际 `Platform.OS` 设 ios 的 `V0812-PLANA-4` 反而断言 padding=0，因此测试从未验证真机同一路径。
+- 验收场景与真实宿主契约：
+  1. **原生实现约定（非硬编码估高）**：移除 `KeyboardAvoidingView` 渲染、`keyboardAvoidingViewActive` 参数与 hook 让位分支。`QaCuratedFocusScreen`（v3 默认与含卡精选流）和历史/卡片专注页 `QaLegacyFocusScreen` 共用 `useKeyboardInset` 的原生通道，订阅公开 `Keyboard` 六事件 `keyboardWillShow/DidShow/WillChangeFrame/DidChangeFrame/WillHide/DidHide`；用 `endCoordinates.height` 与完整屏幕坐标 `screenY` 计算真实键盘 frame 高度，`useSafeAreaInsets` 由宿主已负责时只扣一次。根 `paddingBottom` 驱动同一底栏包含追问输入、图片条/添加按钮/发送等全部内容，键盘增高跟帧高，隐藏立即归零；不增加固定 pad、不恢复被暂停的 c-115 行为。
+  2. **同类入口统一**：全仓 `TextInput` 对照：卡片「补充说明」/纯文字回答在 ScrollView 内，由既有滚动跟随与内容余量处理（真机已正常）；批注编辑与目标面板使用宿主官方模态/滚动容器，不属固定底栏。实际固定底栏两处 `qa-curated-focus.tsx::qa-focus-screen` 与 `qa-focus.tsx::qa-focus-screen` 均经同一 hook；v0.8.13 清除前者错误旁路并为后者补原生事件回归，无其他需复制补丁的固定底栏。
+  3. **测试替身忠实与先红后绿**：三处 RN 替身 `tests/choices-host.jsx`、`tests/native-ui.mjs`、`scripts/ui-structure/rn-mock.tsx` 的 Keyboard 改为真实订阅/回调/退订，`KeyboardAvoidingView` 改为显式抛错禁止误用。结构旧 r192/r192-r2 注入 native runtime 时同步实际 `Platform.OS`；更新原 PLAN-A-4/5 为原生真实事件断言。修复前红：目标结构 11 tests 中 5 fail（KAV 被实际渲染、padding=0 而非302/336）；真实 Edge 新原生用例因旧生产触发禁用 KAV 直接 FAIL。修复后结构化与真实 Edge 原生/原 Web `visualViewport` 均绿。Web 仍以 `visualViewport` resize/scroll 驱动，不混用。
+  4. **如实边界**：本机无 iPhone，不宣称真机已复测；自动化证明生产 iOS 分支只走公开 RN Keyboard 事件、实际 padding/toolbar/input 几何随高度变化，真机仍需用户对摄像头/候选条等真实键盘 frame 的最终目视确认。R-S1 取消勾选等待修复、三项暂缓、规则 A 等无关行为保持。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0813-NATIVE-KB-1 iOS 生产入口：MobileQaImagePicker 40x40 HtmlFrame 保持，不再用 KeyboardAvoidingView；真实 Keyboard 事件按高度驱动根 paddingBottom，收起归零`
+  - `tests/ui-structure/r191-v0812-plan-a.structure.test.tsx` :: `V0813-NATIVE-KB-2 iOS 生产路径：screenHeight=0 时真实 Keyboard 336px 仍生效；实测底边仍被覆盖绝不误清零；只有宿主真实收缩才让位`
+  - `tests/ui-structure/r174-r3-audit.structure.test.tsx` :: `V0813-NATIVE-KB-LEGACY-1 历史/卡片专注页（QaFocusScreen legacy-only）与现行问答页共用公开 RN Keyboard 原生通道：带高度/屏幕坐标真实frame抬起底栏、增高跟随、收起归零`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `V0813-EDGE-NATIVE-KB-1 iOS原生 RN Keyboard 事件驱动问答底栏：keyboardWillShow/DidShow 真实高度抬起输入框、增高跟随、隐藏归零（不走visualViewport、不用KeyboardAvoidingView）`
+  - `tests/r185-qa-images-focus-browser.mjs` :: `R185-r2-E2E-8 键盘弹起时底栏带 1 张和多张图片仍完整可见：图片栏/添加按钮/缩略图/追问/发送全部位于键盘上方，收起后回底且图片不丢`（既有真实 Edge 移动 Web visualViewport 保留）
+  - `tests/ui-structure/r192-qa-curated-keyboard.structure.test.tsx`、`tests/ui-structure/r192-r2-keyboard-fixes.structure.test.tsx`（既有原生结构用例修正实际 Platform.OS 后全绿）
 
 ## 非目标与显式取舍
 

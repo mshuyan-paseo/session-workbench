@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.13（待跨机审查，未发布）
+
+### R191 iOS 真机回归：固定底部输入统一改用公开 RN Keyboard 真实 frame 高度（不发版）
+
+- **真机现象与根因**：v0.8.12 在真实 iPhone 上主聊天输入框随键盘上移，但问答专注页底部追问输入被键盘遮住。Paseo 0.22.4 主聊天由根 `KeyboardShiftProvider`（`react-native-keyboard-controller` + Reanimated）驱动内部 `KeyboardTranslateView` 位移；插件公开 `PluginScreenProps.layout` 仅 `{compact, platform}`，没有键盘高度/inset，插件页面也不在宿主的位移容器内。v0.8.12 在 iOS 生产分支改用 RN `KeyboardAvoidingView` 并把真实 `useKeyboardInset` 的 `paddingBottom` 强制归零；而旧结构/真实 Edge 测试替身要么把 `KeyboardAvoidingView` 画成惰性 div，要么让 `Platform.OS` 停留在 web 只验证 `visualViewport`，因此漏过真机。
+- **修法**：移除生效入口 `QaCuratedFocusScreen` 的 `KeyboardAvoidingView` 包装、`keyboardAvoidingViewActive` 互斥让位及 hook 内归零分支。iOS/Android 固定底栏与历史/卡片专注页 `QaFocusScreen` 共用同一个 `useKeyboardInset`：直接订阅公开 RN `Keyboard` 的 will/did show、change-frame、hide 真实坐标/高度，按实高扣宿主底部安全区一次后写入根 `paddingBottom`，键盘增高跟随、收起归零；不估固定高度、不叠加双份 padding。卡片「补充说明」仍在滚动区，沿用原滚动跟随。三项暂缓（c-115）保持原样，未触碰其他功能。
+- **忠实测试替身与回归**：`tests/choices-host.jsx`、`tests/native-ui.mjs`、`scripts/ui-structure/rn-mock.tsx` 的 `Keyboard.addListener` 改为真实订阅/退订的事件替身；`KeyboardAvoidingView` 改为显式报错，禁止再以惰性 div 伪装可用。把曾在 iOS 原生用例中把 `Platform.OS` 留在 `web` 的 r192/r192-r2 结构测试对齐为真实 `ios/android`；新增/更新 V0813-NATIVE-KB-1/2、V0813-NATIVE-KB-LEGACY-1 与真实 Edge 移动视口 V0813-EDGE-NATIVE-KB-1，既保留原 `visualViewport` 移动 Web 端到端，也覆盖原生 RN Keyboard 的真实高度驱动。版本推进 0.8.13，仅特性分支交付；不发版、不打 tag。
+
 ## v0.8.12（2026-12-28）
 
 ### R191 → v0.8.12（DeepSeek 接替）：问答面板方案 A 底栏重构 + 规则 A「发完即走、胶囊归零」原子收口 + iOS 软键盘避让根治

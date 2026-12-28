@@ -18,7 +18,9 @@ import { lightTheme as theme, darkTheme } from "../host-theme.mjs";
  *  - pure unread row = [✓ 已读(width 64)] [composer box] [发送]; pending cards hide ✓已读 entirely;
  *  - thumbnail strip exists only with images, compact 48px; zero images renders no placeholder View;
  *  - native MobileQaImagePicker HtmlFrame uses surface0/foregroundMuted, 40x40 hit area;
- *  - iOS wraps the real screen with native KeyboardAvoidingView (padding) and hook yields padding to it.
+ *  - v0.8.13 R191 native iOS keyboard: Paseo's real keyboard mechanism is not exposed to plugin screens,
+ *    so production plugin UI uses the public RN Keyboard events and applies the real height to the fixed
+ *    bottom composer. It must never delegate to an inert KeyboardAvoidingView double again.
  */
 
 const NOW = Date.now();
@@ -229,7 +231,7 @@ test("V0812-PLANA-3 QaImageBar(showPicker=false)：0 图与无提示时不渲染
   } finally { await unmountStructure(bar); }
 });
 
-test("V0812-PLANA-4 iOS 原生：MobileQaImagePicker 为 40x40 HtmlFrame，底色 surface0、前景 foregroundMuted（非 accent 黑块），外层有原生 KeyboardAvoidingView 且 hook 让出 padding 防双倍", async () => {
+test("V0813-NATIVE-KB-1 iOS 生产入口：MobileQaImagePicker 40x40 HtmlFrame 保持，不再用 KeyboardAvoidingView；真实 Keyboard 事件按高度驱动根 paddingBottom，收起归零", async () => {
   Platform.OS = "ios";
   const t1 = topic(1, { title: "iOS 键盘" });
   setAgent({ "session-workbench-qa": qaDoc([t1]) });
@@ -242,9 +244,19 @@ test("V0812-PLANA-4 iOS 原生：MobileQaImagePicker 为 40x40 HtmlFrame，底�
     },
     emit(name: string, event: any) { for (const fn of [...(listeners.get(name) ?? [])]) fn(event); },
   };
+  // Paseo host BottomSafeAreaInset already reserves the 34px home-indicator inset below the plugin surface.
+  // The plugin measures its own root bottom in window coordinates and subtracts that inset exactly once.
+  const containerRect = { x: 0, y: 0, width: 390, height: 810 };
   const renderer = await mountScreen({
     layout: { compact: true, platform: "ios" },
     runtime: { platform: "ios", keyboard, windowObject: null, windowHeight: 844, screenHeight: 844 },
+    createNodeMock: (element: any) => {
+      if (element?.props?.testID === "qa-focus-screen") {
+        return { measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => cb(containerRect.x, containerRect.y, containerRect.width, containerRect.height) };
+      }
+      if (element?.props?.testID === "qa-focus-scroll") return { scrollTo() {}, scrollToEnd() {} };
+      return {};
+    },
   });
   try {
     expect(hostNode(renderer, "qa-image-add-button")).toBeFalsy();
@@ -266,25 +278,27 @@ test("V0812-PLANA-4 iOS 原生：MobileQaImagePicker 为 40x40 HtmlFrame，底�
     const composer = hostNode(renderer, "qa-followup-composer-box");
     expect(composer.findAll((n: any) => n.props?.testID === "qa-image-picker-frame" && typeof n.type === "string")).toHaveLength(1);
 
-    const avoider = hostNode(renderer, "qa-focus-keyboard-avoider");
-    expect(avoider, "iOS 必须渲染原生 KeyboardAvoidingView 第一防线").toBeTruthy();
-    expect(avoider.type).toBe("KeyboardAvoidingView");
-    expect(avoider.props.behavior).toBe("padding");
-    expect(avoider.props.keyboardVerticalOffset).toBe(0);
+    expect(renderer.root.findAll((n: any) => n.type === "KeyboardAvoidingView" || n.props?.testID === "qa-focus-keyboard-avoider")).toHaveLength(0);
     const root = hostNode(renderer, "qa-focus-screen");
-    expect(avoider.findAll((n: any) => n.props?.testID === "qa-focus-screen" && typeof n.type === "string")).toHaveLength(1);
+    const padding = () => Number(flatStyle(root.props.style).paddingBottom ?? 0);
     const rootLayout = root.props.onLayout;
-    await act(async () => { rootLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } }); });
+    await act(async () => { rootLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 810 } } }); });
+    expect(padding()).toBe(0);
     await act(async () => { keyboard.emit("keyboardWillShow", { endCoordinates: { height: 336, screenY: 508 } }); });
-    // 原生 KeyboardAvoidingView 已负责真实 padding；生产根节点不得再叠加第二份 padding。
-    expect(Number(flatStyle(root.props.style).paddingBottom ?? 0)).toBe(0);
+    expect(padding(), "336px keyboard minus 34px host safe area already below plugin = 302px real lift").toBe(302);
+    await act(async () => { keyboard.emit("keyboardDidShow", { endCoordinates: { height: 336, screenY: 508 } }); });
+    expect(padding(), "didShow after willShow must remain the same real lift, never doubled").toBe(302);
+    await act(async () => { keyboard.emit("keyboardWillChangeFrame", { endCoordinates: { height: 380, screenY: 464 } }); });
+    expect(padding(), "keyboard frame growth tracks real height 380 - 34 = 346").toBe(346);
+    await act(async () => { keyboard.emit("keyboardWillHide", { endCoordinates: { height: 0, screenY: 844 } }); });
+    expect(padding(), "hide clears the entire inset immediately").toBe(0);
   } finally {
     await act(async () => { renderer.unmount(); });
   }
 });
 
-test("V0812-PLANA-5 iOS 真实 hook 回归：screenHeight=0 时 336px 键盘仍生效；容器自致表观收缩但实测底边仍被键盘覆盖绝不误判 alreadyAdjusted 清 0；真实收缩才让位", async () => {
-  Platform.OS = "web"; // 让真实 hook 单独承担 padding（不经 KBV 互斥），直接观测根节点 paddingBottom
+test("V0813-NATIVE-KB-2 iOS 生产路径：screenHeight=0 时真实 Keyboard 336px 仍生效；实测底边仍被覆盖绝不误清零；只有宿主真实收缩才让位", async () => {
+  Platform.OS = "ios"; // 与真机一致：不是 web visualViewport，也不经任何 KeyboardAvoidingView 互斥旁路
   const t1 = topic(1, { title: "iOS hook 防误清零" });
   setAgent({ "session-workbench-qa": qaDoc([t1]) });
   rpcFor([t1]);

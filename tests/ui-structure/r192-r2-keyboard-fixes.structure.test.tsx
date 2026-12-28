@@ -1,6 +1,7 @@
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { createElement as h } from "react";
 import { beforeEach, expect, test } from "vitest";
+import { Platform } from "react-native";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { QaCuratedFocusScreen } from "../../client/qa/qa-curated-focus";
 import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
@@ -113,6 +114,9 @@ async function mountFocus(options: {
   measureRootInWindow?: () => { x: number; y: number; width: number; height: number } | null;
 } = {}) {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  // v0.8.13: keep actual Platform.OS and the injected keyboard runtime on the same native platform.
+  // The old suite injected native iOS events while Platform.OS stayed "web", masking the real iOS branch.
+  Platform.OS = options.keyboardRuntime?.platform === "android" ? "android" : "ios";
   const calls: ScrollCall[] = [];
   let renderer!: ReactTestRenderer;
   await act(async () => {

@@ -30,8 +30,40 @@ export { Icon };
 
 export const Platform = { OS: 'ios', Version: 'test' };
 export const Dimensions = { get: () => ({ width: 390, height: 844 }), addEventListener: () => ({ remove() {} }) };
-export const Keyboard = { addListener: () => ({ remove() {} }), dismiss: () => {} };
-export const KeyboardAvoidingView = ({ children, style, testID, ...rest }) => <div data-testid={testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, ...(style ?? {}) }}>{children}</div>;
+// v0.8.13: faithful RN Keyboard pub/sub double (old inert listener + inert KAV div hid the real iOS bug).
+const nativeKeyboardListeners = new Map();
+let nativeKeyboardVisible = false;
+export const Keyboard = {
+  addListener(name, handler) {
+    let set = nativeKeyboardListeners.get(name);
+    if (!set) { set = new Set(); nativeKeyboardListeners.set(name, set); }
+    set.add(handler);
+    return { remove() { set.delete(handler); } };
+  },
+  dismiss() {},
+  isVisible() { return nativeKeyboardVisible; },
+};
+export function KeyboardAvoidingView() {
+  throw new Error('KeyboardAvoidingView is not Paseo host keyboard avoidance and is unavailable to plugin UI');
+}
+window.nativeEmitKeyboard = (eventName, height) => {
+  const screenHeight = Number(window.innerHeight) || 844;
+  const rawHeight = Math.max(0, Number(height) || 0);
+  const hiding = eventName === 'keyboardWillHide' || eventName === 'keyboardDidHide' || rawHeight === 0;
+  nativeKeyboardVisible = !hiding;
+  const event = { endCoordinates: { height: hiding ? 0 : rawHeight, width: Number(window.innerWidth) || 390, screenX: 0, screenY: hiding ? screenHeight : screenHeight - rawHeight } };
+  for (const handler of Array.from(nativeKeyboardListeners.get(eventName) ?? [])) handler(event);
+};
+window.nativeSetKeyboardHeight = height => {
+  const rawHeight = Math.max(0, Number(height) || 0);
+  if (rawHeight > 0) {
+    window.nativeEmitKeyboard('keyboardWillShow', rawHeight);
+    window.nativeEmitKeyboard('keyboardDidShow', rawHeight);
+  } else {
+    window.nativeEmitKeyboard('keyboardWillHide', 0);
+    window.nativeEmitKeyboard('keyboardDidHide', 0);
+  }
+};
 const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;

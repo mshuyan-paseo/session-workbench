@@ -54,13 +54,22 @@ export const StyleSheet = {
 export const Platform = { OS: "web", select: (options: Record<string, unknown>) => options.web ?? options.default };
 export const Dimensions = { get: () => ({ width: 1280, height: 800 }) };
 export const I18nManager = { isRTL: false };
-/** v0.8.12: named import surface used by the real iOS keyboard avoidance path. */
+// v0.8.13: faithful RN Keyboard event carrier for native-branch structure regressions.
+const keyboardListeners = new Map<string, Set<(...args: any[]) => void>>();
 export const Keyboard = {
-  addListener(_eventName: string, _handler: (...args: any[]) => void) {
-    return { remove() {} };
+  addListener(eventName: string, handler: (...args: any[]) => void) {
+    let set = keyboardListeners.get(eventName);
+    if (!set) { set = new Set(); keyboardListeners.set(eventName, set); }
+    set.add(handler);
+    return { remove() { set!.delete(handler); } };
   },
   dismiss() {},
+  emit(eventName: string, event: any) {
+    for (const handler of Array.from(keyboardListeners.get(eventName) ?? [])) handler(event);
+  },
 };
-export function KeyboardAvoidingView(props: any) {
-  return createElement("KeyboardAvoidingView", props, props?.children);
+// Paseo 0.22.4's host composer does not use RN KeyboardAvoidingView and plugins cannot access its
+// internal KeyboardTranslateView. Throwing here prevents an inert fake div from ever masking misuse again.
+export function KeyboardAvoidingView(): never {
+  throw new Error("KeyboardAvoidingView is not Paseo host keyboard avoidance and is unavailable to plugin UI");
 }

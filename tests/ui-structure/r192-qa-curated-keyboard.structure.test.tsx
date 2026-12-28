@@ -1,6 +1,7 @@
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { createElement as h } from "react";
 import { beforeEach, expect, test } from "vitest";
+import { Platform } from "react-native";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { QaCuratedFocusScreen } from "../../client/qa/qa-curated-focus";
 import { QA_CONTROL_RPC_NAME, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
@@ -118,6 +119,10 @@ interface ScrollCall { kind: "scrollTo" | "scrollToEnd"; x?: number; y?: number;
 
 async function mountFocus(keyboardRuntime?: any) {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  // v0.8.13: native path tests must run with the same real Platform.OS as the injected native channel.
+  // Previously this suite left Platform.OS="web" while injecting platform:"ios", so it silently exercised
+  // the mobile-web visualViewport resolution and never rendered the production iOS keyboard branch.
+  Platform.OS = keyboardRuntime?.platform === "android" ? "android" : "ios";
   const calls: ScrollCall[] = [];
   let renderer!: ReactTestRenderer;
   await act(async () => {

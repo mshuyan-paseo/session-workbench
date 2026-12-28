@@ -15,6 +15,11 @@ export { Icon };
 
 // ---- 忠实宿主替身：SDK UI 原语（与 browser-host.jsx 同语义，RN 基础样式 + 真实 RN-web 展开）----
 export const Platform = { OS: 'web', Version: 'test' };
+// v0.8.13：原生键盘回归可显式让真实 RN 平台分支运行在 Edge 中；默认仍为 web，既有移动 Web 套件不受影响。
+if (typeof window !== 'undefined') {
+  const swQuery = new URLSearchParams(window.location?.search ?? '');
+  if (swQuery.get('nativeKeyboard') === '1') Platform.OS = swQuery.get('platform') === 'android' ? 'android' : 'ios';
+}
 // v0.8.12: named react-native imports used by production keyboard avoidance / image primitives.
 export const Dimensions = {
   get: (kind) => kind === 'screen'
@@ -22,13 +27,25 @@ export const Dimensions = {
     : { width: typeof window !== 'undefined' ? window.innerWidth : 390, height: typeof window !== 'undefined' ? window.innerHeight : 844 },
   addEventListener: () => ({ remove() {} }),
 };
+// v0.8.13：忠实 RN Keyboard 事件替身。旧版 addListener 永不回调、KeyboardAvoidingView 只是普通 div，
+// 既不能驱动真实 hook，也无法暴露生产误用非宿主 KAV 的问题。现在按 RN API 订阅/退订并派发真实形状事件。
+const swNativeKeyboardListeners = new Map();
+let swNativeKeyboardVisible = false;
 export const Keyboard = {
-  addListener: () => ({ remove() {} }),
+  addListener: (eventName, handler) => {
+    let set = swNativeKeyboardListeners.get(eventName);
+    if (!set) { set = new Set(); swNativeKeyboardListeners.set(eventName, set); }
+    set.add(handler);
+    return { remove() { set.delete(handler); } };
+  },
   dismiss: () => {},
+  isVisible: () => swNativeKeyboardVisible,
 };
-export const KeyboardAvoidingView = forwardRef(function KeyboardAvoidingView({ children, style, testID, behavior, keyboardVerticalOffset, ...rest }, ref) {
-  return <div ref={ref} data-testid={testID} data-behavior={behavior} data-keyboard-vertical-offset={keyboardVerticalOffset} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, ...rnStyle(style) }}>{children}</div>;
-});
+// Paseo 0.22.4 的主聊天避让由内部 KeyboardShiftProvider / KeyboardTranslateView（keyboard-controller + Reanimated）承担，
+// 并不向插件公开；插件误用 RN KeyboardAvoidingView 时测试必须显式失败，绝不再用惰性 div 伪装它生效。
+export function KeyboardAvoidingView() {
+  throw new Error('KeyboardAvoidingView is not Paseo host keyboard avoidance and is unavailable to plugin UI');
+}
 export const HostContext = createContext('s1');
 
 function useLayoutCallback(ref, onLayout) {
@@ -312,6 +329,27 @@ controls.setSimulatedKeyboardHeight = height => {
   try { swKeyboardViewportTarget?.dispatchEvent(new Event('resize')); } catch { /* ignore */ }
 };
 controls.simulatedKeyboardHeight = () => swSimulatedKeyboardHeight;
+// v0.8.13：RN 原生 Keyboard 事件夹具（仅 nativeKeyboard=1 时生产 hook 使用）。不触发 visualViewport；
+// 事件形状与 iOS Keyboard 模块一致：endCoordinates.screenY 为完整屏幕坐标，键盘顶 = 屏高 - 键盘高。
+controls.emitNativeKeyboard = (eventName, height) => {
+  const screenHeight = Math.max(0, Number(window.innerHeight) || 844);
+  const screenWidth = Math.max(0, Number(window.innerWidth) || 390);
+  const rawHeight = Math.max(0, Number(height) || 0);
+  const hiding = eventName === 'keyboardWillHide' || eventName === 'keyboardDidHide' || rawHeight === 0;
+  swNativeKeyboardVisible = !hiding;
+  const event = { endCoordinates: { height: hiding ? 0 : rawHeight, width: screenWidth, screenX: 0, screenY: hiding ? screenHeight : screenHeight - rawHeight } };
+  for (const handler of Array.from(swNativeKeyboardListeners.get(eventName) ?? [])) handler(event);
+};
+controls.setNativeKeyboardHeight = height => {
+  const rawHeight = Math.max(0, Number(height) || 0);
+  if (rawHeight > 0) {
+    controls.emitNativeKeyboard('keyboardWillShow', rawHeight);
+    controls.emitNativeKeyboard('keyboardDidShow', rawHeight);
+  } else {
+    controls.emitNativeKeyboard('keyboardWillHide', 0);
+    controls.emitNativeKeyboard('keyboardDidHide', 0);
+  }
+};
 const emit = () => { controls.revision++; controls.listeners.forEach(l => l()); };
 // 派单 135-B R1 / 158：浅/深主题切换（同步文档背景色，emit 触发组件重渲染）。
 controls.setTheme = (mode) => {

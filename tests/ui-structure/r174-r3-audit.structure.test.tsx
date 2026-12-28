@@ -1,6 +1,7 @@
 import { act } from "react-test-renderer";
 import { createElement as h } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
+import { Keyboard, Platform } from "react-native";
 import { renderStructure, assertCleanStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { QaFocusScreen } from "../../client/qa/qa-focus";
@@ -180,4 +181,37 @@ test("R184-s legacy fallback 同样彻底移除待处理悬浮定位条：仅 le
   expect(text).not.toMatch(/待处理\s*\d+\s*项\s*·\s*下一项\s*↓/);
   assertCleanStructure(r.toJSON());
   await unmountStructure(r);
+});
+
+test("V0813-NATIVE-KB-LEGACY-1 历史/卡片专注页（QaFocusScreen legacy-only）与现行问答页共用公开 RN Keyboard 原生通道：带高度/屏幕坐标真实frame抬起底栏、增高跟随、收起归零", async () => {
+  const previousPlatform = Platform.OS;
+  Platform.OS = "ios";
+  const legacy = legacyCard("c-9");
+  setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
+  const r = await renderStructure(h(QaFocusScreen, {
+    agentId: "a1", params: { agentId: "a1" }, theme, layout: { compact: true, platform: "ios" }, host,
+    navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+  } as any));
+  try {
+    await act(async () => { await flush(); });
+    expect(byTestID(r.root, "qa-focus-choices-c-9").length).toBeGreaterThan(0);
+    const root = byTestID(r.root, "qa-focus-screen").find((n: any) => typeof n.type === "string")!;
+    const padding = () => {
+      const style = typeof root.props.style === "function" ? root.props.style({}) : root.props.style;
+      return Number((Array.isArray(style) ? Object.assign({}, ...style.filter(Boolean)) : (style ?? {})).paddingBottom ?? 0);
+    };
+    expect(padding()).toBe(0);
+    expect(r.root.findAll((n: any) => n.type === "KeyboardAvoidingView" || n.props?.testID === "qa-focus-keyboard-avoider")).toHaveLength(0);
+    await act(async () => { (Keyboard as any).emit("keyboardWillShow", { endCoordinates: { height: 300, screenY: 500 } }); });
+    expect(padding(), "legacy/card focus bottom composer must rise by real Keyboard height 300").toBe(300);
+    await act(async () => { (Keyboard as any).emit("keyboardDidShow", { endCoordinates: { height: 300, screenY: 500 } }); });
+    expect(padding(), "didShow after willShow remains exactly 300 (no double padding)").toBe(300);
+    await act(async () => { (Keyboard as any).emit("keyboardWillChangeFrame", { endCoordinates: { height: 350, screenY: 450 } }); });
+    expect(padding(), "frame growth to 350 is followed by the same hook").toBe(350);
+    await act(async () => { (Keyboard as any).emit("keyboardWillHide", { endCoordinates: { height: 0, screenY: 800 } }); });
+    expect(padding(), "hide clears legacy/card inset").toBe(0);
+  } finally {
+    Platform.OS = previousPlatform;
+    await unmountStructure(r);
+  }
 });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRpc, useAgent, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -235,15 +235,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
   const webPaneRef = useRef<any>(null);
-  // v0.8.12：真实 iOS 由原生 KeyboardAvoidingView(behavior="padding") 作为第一防线；hook 仍计算 keyboardHeight 供滚动跟随，
-  // 但通过 keyboardAvoidingViewActive 让出根 paddingBottom，绝不相加双倍。测试注入 runtime 时按真实 Platform.OS 判定。
-  const keyboardAvoidingViewActive = Platform.OS === "ios";
+  // v0.8.13：Paseo 0.22.4 的根 KeyboardShiftProvider/KeyboardTranslateView 未向插件公开，公开 layout 也无键盘 inset；
+  // 插件原生固定底栏统一由 useKeyboardInset 订阅公开 RN Keyboard 真实 frame 高度驱动根 paddingBottom（legacy 入口同源）。
   const keyboardInset = useKeyboardInset(useMemo<QaKeyboardInsetRuntime>(() => ({
     layout,
     containerRef: webPaneRef,
-    ...(keyboardAvoidingViewActive ? { keyboardAvoidingViewActive: true } : {}),
     ...(keyboardInsetRuntime ?? {}),
-  }), [layout, keyboardInsetRuntime, keyboardAvoidingViewActive]));
+  }), [layout, keyboardInsetRuntime]));
   const keyboardHeightRef = useRef(0);
   keyboardHeightRef.current = keyboardInset.keyboardHeight;
   const { c, base, sm, lg, lineH, smLineH } = fontOf(theme);
@@ -2227,19 +2225,5 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       ) : null}
     </View>
   );
-  // v0.8.12：iOS 原生第一防线——直接订阅 iOS 键盘 frame 通知的 KeyboardAvoidingView(padding)，底栏真实随键盘上移；
-  // 与 useKeyboardInset 通过 keyboardAvoidingViewActive 互斥（hook 仅保留 keyboardHeight 供滚动跟随），绝不双倍顶起。
-  if (Platform.OS === "ios") {
-    return (
-      <KeyboardAvoidingView
-        testID="qa-focus-keyboard-avoider"
-        behavior="padding"
-        keyboardVerticalOffset={0}
-        style={{ flex: 1, minHeight: 0, width: "100%" }}
-      >
-        {focusScreen}
-      </KeyboardAvoidingView>
-    );
-  }
   return focusScreen;
 }

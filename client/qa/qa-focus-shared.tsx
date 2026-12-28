@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-// v0.8.12：Paseo 宿主 compiler-build 把 react-native 作为 CommonJS external 包装；具名导入编译为直接属性读取
-// （import_react_native.Keyboard/Dimensions/KeyboardAvoidingView），不经命名空间 interop getter 循环，Hermes 下更可靠。
+// Paseo 宿主 compiler-build 把 react-native 作为 CommonJS external 包装；具名导入编译为直接属性读取，
+// 不经命名空间 interop getter 循环，Hermes 下更可靠。v0.8.13 起原生避让只依赖公开 Keyboard/Dimensions，不再使用 KeyboardAvoidingView。
 import { Dimensions, Keyboard, Platform, Pressable, Text, View } from "react-native";
 import { Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -38,11 +38,6 @@ export interface QaKeyboardInsetRuntime {
   layout?: unknown;
   /** R192 必修 2：根容器 ref（iOS 原生经 measureInWindow 实测容器底边离屏底距离，安全区只计一次）。 */
   containerRef?: { current: any };
-  /**
-   * v0.8.12：真实 iOS 分支外层已由原生 KeyboardAvoidingView(behavior="padding") 负责键盘 padding 时置 true，
-   * 本 hook 仍计算真实 keyboardHeight 用于滚动跟随，但 paddingBottom 让位为 0，绝不双倍顶起。
-   */
-  keyboardAvoidingViewActive?: boolean;
 }
 export interface QaKeyboardInsetResult extends QaKeyboardResolution {
   /** 与 paddingBottom 同值别名，便于调用处语义化。 */
@@ -277,10 +272,8 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
     && geometry.windowHeight > 0
     && geometry.baselineHeight !== null
     && measuredBottomInWindow > geometry.windowHeight - nativeHeight + QA_KEYBOARD_SHRINK_TOLERANCE_PX;
-  const keyboardAvoidingViewActive = runtime?.keyboardAvoidingViewActive === true;
-
   const resolution = useMemo(() => {
-    const resolved = resolveKeyboardInset({
+    return resolveKeyboardInset({
       platform,
       nativeKeyboardHeight: nativeHeight,
       containerHeight: geometry.containerHeight,
@@ -292,13 +285,7 @@ export function useKeyboardInset(runtime?: QaKeyboardInsetRuntime): QaKeyboardIn
       viewportPresent: viewport.present,
       ...(ignoreContainerShrink ? { ignoreContainerShrink: true } : {}),
     });
-    // 真实 iOS 外层 KeyboardAvoidingView 已承担 padding：本 hook 只提供 keyboardHeight/active 给滚动跟随，
-    // 不再对根节点叠加第二份 paddingBottom（互斥防双倍顶起）。
-    if (platform === "ios" && keyboardAvoidingViewActive && resolved.active) {
-      return { ...resolved, paddingBottom: 0, alreadyAdjusted: true };
-    }
-    return resolved;
-  }, [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, effectiveSafeAreaBottom, viewport, ignoreContainerShrink, keyboardAvoidingViewActive]);
+  }, [platform, nativeHeight, geometry.containerHeight, geometry.baselineHeight, effectiveSafeAreaBottom, viewport, ignoreContainerShrink]);
   return {
     ...resolution,
     inset: resolution.paddingBottom,
