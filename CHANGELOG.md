@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.16（2026-12-28）
 
 ### R191 v0.8.16 抽屉改「完成」仅确认不发送（分支 fix/r191-v0816-sheet-confirm-only，基线 v0.8.15=b23e1d40）
 
