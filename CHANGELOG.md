@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.14（2026-12-28）
 
 ### R193 止损重设计原型（分支 fix/r191-kb-redesign，基线 v0.8.13，未发版）
 
