@@ -35,12 +35,26 @@ export class ChoiceStore {
 
   /** 新鲜权威读：代理不存在→null；无本插件键→null；损坏/归属不符→明确报错绝不改写。 */
   async readDocLocked(agentId: string): Promise<ChoicesDoc | null> {
-    return (await this.readSnapshotLocked(agentId)).doc;
+    const snapshot = await this.access.ref(agentId).refresh();
+    if (!snapshot?.agent) return null;
+    return this.parseLockedDoc(agentId, snapshot.agent.metadata);
+  }
+
+  private parseLockedDoc(agentId: string, metadata: Readonly<Record<string, unknown>> | null | undefined): ChoicesDoc | null {
+    const raw = metadata?.[CHOICES_METADATA_KEY];
+    if (raw === undefined || raw === null) return null;
+    const parsed = choicesDocSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.agentId !== agentId) {
+      throw new Error(`会话 ${agentId} 的多选卡片 metadata 损坏或归属不符，已保留原数据`);
+    }
+    return parsed.data;
   }
 
   /**
-   * R203: one refresh returns both the parsed choices document and the raw metadata/agent snapshot, so a batch
-   * submit can resolve its follow topic and augment QA state from this exact same transaction snapshot.
+   * R203: one refresh returns both the parsed choices document and an isolated read-only view of the
+   * metadata/agent snapshot, so a batch submit can resolve its follow topic and augment QA state from this exact
+   * same transaction snapshot. R203 rework #1 S-01: callers can never mutate the live host snapshot by accident;
+   * the parsed doc is independent, the metadata is cloned exactly once, and readDocLocked stays clone-free.
    */
   async readSnapshotLocked(agentId: string): Promise<{
     doc: ChoicesDoc | null;
@@ -49,14 +63,23 @@ export class ChoiceStore {
   }> {
     const snapshot = await this.access.ref(agentId).refresh();
     if (!snapshot?.agent) return { doc: null, metadata: {}, agent: null };
-    const metadata = snapshot.agent.metadata ?? {};
-    const raw = metadata[CHOICES_METADATA_KEY];
-    if (raw === undefined || raw === null) return { doc: null, metadata, agent: snapshot.agent };
-    const parsed = choicesDocSchema.safeParse(raw);
-    if (!parsed.success || parsed.data.agentId !== agentId) {
-      throw new Error(`会话 ${agentId} 的多选卡片 metadata 损坏或归属不符，已保留原数据`);
-    }
-    return { doc: parsed.data, metadata, agent: snapshot.agent };
+    const rawMetadata = snapshot.agent.metadata ?? {};
+    const doc = this.parseLockedDoc(agentId, rawMetadata);
+    const cloneRecordSafely = (input: Record<string, unknown>): Record<string, unknown> => {
+      try {
+        return structuredClone(input) as Record<string, unknown>;
+      } catch {
+        const out: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(input)) {
+          try { out[key] = structuredClone(value); } catch { out[key] = value; }
+        }
+        return out;
+      }
+    };
+    const metadata = Object.freeze(cloneRecordSafely(rawMetadata));
+    const { metadata: _liveMetadata, ...agentRest } = snapshot.agent as Record<string, unknown>;
+    const agent = Object.freeze({ ...cloneRecordSafely(agentRest), metadata });
+    return { doc, metadata, agent };
   }
 
   /**

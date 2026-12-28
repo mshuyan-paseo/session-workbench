@@ -13,6 +13,7 @@ import {
 } from "../../shared/choices.ts";
 import {
   QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, QA_OUTBOX_METADATA_KEY, parseQaStoredProjection, qaControlRpc,
+  isQaOutboxFailedCompensatedByOlderSent, qaAnnotationLocatorKey, resolveQaOutboxRecovery,
   type QaDoc, type QaOutboxDoc, type QaRenderedBlock, type QaRenderedRound, type QaTopic,
 } from "../../shared/qa-contract.ts";
 import { isQaPureUnread, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq, type QaCuratedEntry } from "../../shared/qa-stream.ts";
@@ -1021,31 +1022,19 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     for (const job of failed) {
       const key = `${resolvedAgentId}:${job.jobId}`;
       if (restoredFailureJobsRef.current.has(key)) continue;
-      // Only a real retry/edit of THIS failed intent supersedes its recovery snapshot. Unrelated FIFO work accepted
-      // before or after the failure (another topic/card, a different follow-up) must never hide this job's input.
-      const newerSupersedes = qaOutbox.jobs.some(other => other.order > job.order && (
-        other.messageId === job.messageId
-        || (job.cardIds.length > 0 && other.cardIds.some(id => job.cardIds.includes(id)))
-        || (Boolean(job.recovery?.annotations?.length) && Boolean(other.recovery?.annotations?.some(candidate =>
-          job.recovery!.annotations!.some(origin => sameAnnotationAnchor(origin.anchor as Anchor, candidate.anchor as Anchor)))))
-        || (job.kind === "text" && other.kind === "text" && typeof job.followTopicId === "string" && job.followTopicId.length > 0
-          && other.followTopicId === job.followTopicId
-          && (other.createdAt ?? 0) >= (job.failedAt ?? job.createdAt ?? 0))
-      ));
+      // R203 rework #1: one shared rule set with server canonicalization decides which parts of this failed
+      // recovery are already compensated/superseded. includeUnsent:true also hides pieces covered by an in-flight
+      // retry/edited resend; unrelated same-topic successes with different content never hide still-uncompensated drafts.
+      const recoveryView = resolveQaOutboxRecovery(job, qaOutbox.jobs, { includeUnsent: true });
       const cardSuperseded = job.kind === "cards" && Boolean(choicesDoc) && job.cardIds.some(id => {
         const submission = choicesDoc?.cards[id]?.submission;
         return !submission || submission.messageId !== job.messageId || submission.delivery !== "failed";
       });
       // Older same-key/byte-identical evidence that the host completed the message proves a newer locally-failed
       // retry was already delivered; never rehydrate it as unsent input.
-      const compensatedByOlderSent = qaOutbox.jobs.some(other =>
-        other.order < job.order && other.status === "sent"
-        && other.messageId === job.messageId
-        // R203: sent jobs are lightweight summaries without queuedPayloadText; payloadHash proves identical wire bytes.
-        && ((typeof other.payloadHash === "string" && other.payloadHash === job.payloadHash)
-          || (typeof other.queuedPayloadText === "string" && typeof job.queuedPayloadText === "string"
-            && other.queuedPayloadText === job.queuedPayloadText)));
-      if (newerSupersedes || cardSuperseded || compensatedByOlderSent) {
+      const compensatedByOlderSent = isQaOutboxFailedCompensatedByOlderSent(job, qaOutbox.jobs);
+      // Resolved tombstones / fully compensated failed drafts never rehydrate anything (not even stale optimistic-read rollback).
+      if (recoveryView.resolved || cardSuperseded || compensatedByOlderSent) {
         restoredFailureJobsRef.current.add(key);
         continue;
       }
@@ -1064,7 +1053,12 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
           });
         }
       }
-      const recovery = job.recovery;
+      const recovery = recoveryView.recovery;
+      if (!recovery || ((typeof recovery.followText !== "string" || recovery.followText.length === 0)
+        && !(recovery.annotations && recovery.annotations.length > 0))) {
+        restoredFailureJobsRef.current.add(key);
+        continue;
+      }
       if (typeof recovery?.followText === "string" && recovery.followText.length > 0 && !restoredFollowText) {
         // R2-MF-01（v0.8.15 返工#2）：以实时权威 followTextRef 为唯一当前正文，绝不用滞后 state 回写 ref。
         const current = followTextRef.current;
@@ -1089,7 +1083,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
               if (!origins) { origins = new Map<string, string>(); recoveredAnnotationOrigins.set(annotationSession, origins); }
               for (let index = 0; index < recovery.annotations!.length; index += 1) {
                 const item = recovery.annotations![index]!;
-                const originId = `${job.jobId}:${index}`;
+                // Stable anchor locator identity survives partial pruning (index shift) and question edits.
+                const originId = `${job.jobId}:${qaAnnotationLocatorKey(item.anchor)}`;
                 const draftsNow = annotationSession.store.drafts(annotationScope);
                 const activeIds = new Set(draftsNow.map(note => note.id));
                 for (const noteId of [...origins.keys()]) if (!activeIds.has(noteId)) origins.delete(noteId);

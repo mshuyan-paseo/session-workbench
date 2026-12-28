@@ -18,6 +18,7 @@ import {
   qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
   qaOutboxDocSchema, qaOutboxJobSchema, qaOutboxRecoverySchema, qaSubmitBatchInputSchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
   newQaStateDoc, parseQaStoredProjection, projectQaStateDoc, serializeQaPublicDoc, slimQaOutboxSentJob, validateWorkingQaDoc,
+  qaOutboxFollowTextHash, qaOutboxRecoveryIntentHash,
   type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
   type QaMarkTopicInput, type QaOutboxDoc, type QaOutboxJob, type QaOutboxRecovery, type QaOutboxTopicEffect, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode, type QaStateDoc,
 } from "../../shared/qa-contract.ts";
@@ -260,6 +261,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     const checked = validateQaControlTargetSnapshot(rawAgent, agentId);
     if (!checked.ok) throw new QaCodeError(/归档/.test(checked.error) ? "ARCHIVED" : "NOT_FOUND", checked.error);
   };
+  /** R203 rework #1 S-02: original M-01 guard wording for a missing target (inline submit_batch paths). */
+  const missingQaControlTargetMessage = (agentId: string): string => `会话 ${agentId} 不存在或无法核验，已拒绝问答控制操作`;
 
   /** 解析当前活跃回合：优先快照 activeTurn，其次 turn.before 记忆；无效/缺失为 null。 */
   const resolveLiveTurnId = (snap: { agent: LiveAgent } | null, agentId: string): string | null => {
@@ -2450,7 +2453,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
     const seq = existing.nextSeq + 1;
     if (seq > QA_LIMITS.maxTopicSeq) throw new QaCodeError("CAPACITY", "待发队列序号已达上限");
-    const recoveryIntentHash = draft.recovery !== undefined ? sha256Hex(recoveryIntentKey(draft.recovery) ?? "") : undefined;
+    const recoveryIntentHash = draft.recovery !== undefined ? qaOutboxRecoveryIntentHash(draft.recovery) : undefined;
+    const recoveryFollowTextHash = draft.recovery !== undefined ? qaOutboxFollowTextHash(draft.recovery.followText) : undefined;
     const job = qaOutboxJobSchema.parse({
       jobId: `qj-${seq}`, order: seq, kind: draft.kind, messageId: draft.messageId,
       queuedPayloadText: draft.queuedPayloadText, createdAt: draft.createdAt, submittedAt: draft.submittedAt,
@@ -2462,6 +2466,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       ...(draft.followTopicId !== undefined ? { followTopicId: draft.followTopicId } : {}),
       ...(draft.payloadHash !== undefined ? { payloadHash: draft.payloadHash } : {}),
       ...(recoveryIntentHash !== undefined ? { recoveryIntentHash } : {}),
+      ...(recoveryFollowTextHash !== undefined ? { recoveryFollowTextHash } : {}),
       ...(draft.replayProgressFingerprint !== undefined ? { replayProgressFingerprint: draft.replayProgressFingerprint } : {}),
       ...(draft.recovery !== undefined ? { recovery: qaOutboxRecoverySchema.parse(draft.recovery) } : {}),
       topicEffects: draft.topicEffects.map(effect => ({
@@ -2512,8 +2517,8 @@ export function createQaV3Handlers(options: QaV3Options) {
         consumedUpToRoundSeq: topic.consumedUpToRoundSeq ?? 0,
       })),
   }));
-  const recentTextReplayKey = (agentId: string, job: Pick<QaOutboxJob, "messageId" | "payloadHash">): string =>
-    `${agentId}\u0000${job.messageId}\u0000${job.payloadHash ?? ""}`;
+  const recentTextReplayKey = (agentId: string, job: Pick<QaOutboxJob, "messageId" | "payloadHash" | "queuedPayloadText">): string =>
+    `${agentId}\u0000${job.messageId}\u0000${jobWirePayloadHash(job) ?? ""}`;
   const rememberRecentTextReplay = (agentId: string, job: QaOutboxJob): void => {
     if (job.kind !== "text") return;
     const key = recentTextReplayKey(agentId, job);
@@ -2544,22 +2549,26 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
     return true;
   };
-  const recoveryIntentKey = (recovery: QaOutboxRecovery | undefined): string | undefined => {
-    if (!recovery) return undefined;
-    return JSON.stringify({
-      followText: recovery.followText ?? "",
-      annotations: (recovery.annotations ?? []).map(item => ({
-        question: item.question,
-        anchor: [item.anchor.messageId, item.anchor.rowId, item.anchor.start, item.anchor.end, item.anchor.quote, item.anchor.prefix, item.anchor.suffix],
-      })),
-    });
-  };
   /** R203: sent summaries keep only the compact recovery intent hash; legacy queued/failed jobs still carry recovery. */
   const jobRecoveryIntentHash = (job: QaOutboxJob): string | undefined => {
     if (typeof job.recoveryIntentHash === "string") return job.recoveryIntentHash;
     if (!job.recovery) return undefined;
-    const key = recoveryIntentKey(job.recovery);
-    return key === undefined ? undefined : sha256Hex(key);
+    return qaOutboxRecoveryIntentHash(job.recovery);
+  };
+  /** R203 rework #1: compare exact wire bytes via compact payloadHash, with legacy raw-text fallback. */
+  const jobWirePayloadHash = (job: Pick<QaOutboxJob, "payloadHash" | "queuedPayloadText">): string | undefined =>
+    typeof job.payloadHash === "string"
+      ? job.payloadHash
+      : typeof job.queuedPayloadText === "string" && job.queuedPayloadText.length > 0 ? sha256Hex(job.queuedPayloadText) : undefined;
+  const sameOutboxWirePayload = (
+    left: Pick<QaOutboxJob, "payloadHash" | "queuedPayloadText">,
+    right: Pick<QaOutboxJob, "payloadHash" | "queuedPayloadText">,
+  ): boolean => {
+    const leftHash = jobWirePayloadHash(left);
+    const rightHash = jobWirePayloadHash(right);
+    if (leftHash !== undefined && rightHash !== undefined) return leftHash === rightHash;
+    return typeof left.queuedPayloadText === "string" && typeof right.queuedPayloadText === "string"
+      && left.queuedPayloadText === right.queuedPayloadText;
   };
 
   /** Persist delivery success: outbox queued->sent + matching card submissions queued->sent in one metadata write. */
@@ -2573,7 +2582,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (index < 0) return false;
       const current = docs.outbox.jobs[index]!;
       if (current.status === "sent") return true;
-      if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
+      if (current.status !== "queued" || current.messageId !== job.messageId || !sameOutboxWirePayload(current, job)) return false;
       const at = now();
       const patch: Record<string, unknown> = {};
       let nextChoices: ChoicesDoc | null = docs.choices;
@@ -2618,7 +2627,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const index = docs.outbox.jobs.findIndex(candidate => candidate.jobId === job.jobId);
       if (index < 0) return false;
       const current = docs.outbox.jobs[index]!;
-      if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
+      if (current.status !== "queued" || current.messageId !== job.messageId || !sameOutboxWirePayload(current, job)) return false;
       if (current.attempts !== job.attempts) return false;
       const nextOutbox = qaOutboxDocSchema.parse({
         ...docs.outbox, updatedAt: Math.max(now(), docs.outbox.updatedAt),
@@ -2646,7 +2655,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (index < 0) return false;
       const current = docs.outbox.jobs[index]!;
       if (current.status === "sent" || current.status === "failed") return false;
-      if (current.status !== "queued" || current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return false;
+      if (current.status !== "queued" || current.messageId !== job.messageId || !sameOutboxWirePayload(current, job)) return false;
       const at = now();
       const patch: Record<string, unknown> = {};
       let persistedQa: QaDoc = docs.qa;
@@ -2816,7 +2825,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const current = docs.outbox.jobs[index]!;
       if (current.status === "sent") return;
       if (current.status !== "failed") return;
-      if (current.messageId !== job.messageId || current.queuedPayloadText !== job.queuedPayloadText) return;
+      if (current.messageId !== job.messageId || !sameOutboxWirePayload(current, job)) return;
       const at = now();
       let nextChoices: ChoicesDoc | null = docs.choices;
       // F-01：仅记录迟到任务本次真正从待确认收口为终态的 ID；被较新 failed/in-flight submission 占用的卡绝不覆盖。
@@ -2862,7 +2871,9 @@ export function createQaV3Handlers(options: QaV3Options) {
       const patch: Record<string, unknown> = {};
       let reconciledQa: QaDoc = docs.qa;
       if (nextChoices && nextChoices !== docs.choices) patch[CHOICES_METADATA_KEY] = nextChoices;
-      if (docs.qa && docs.qa.archivedAt === null) {
+      // R203 rework #1: a fully compensated failed tombstone was already resolved by a later sent success; late
+      // transport evidence only flips its lightweight history status to sent, never re-applies stale QA effects.
+      if (current.recoveryResolvedAt === undefined && docs.qa && docs.qa.archivedAt === null) {
         if (current.kind === "text" && (current.topicEffects ?? []).every(effect => effect.submittedCardIds.length === 0 && (effect.supersededCardIds?.length ?? 0) === 0)) {
           // R184 r2 M3 late-success guard: converge the task to sent, but never let its stale cursor consume a newer
           // assistant round or overwrite further legitimate watermark progress that terminal-failure rollback protected.
@@ -2938,9 +2949,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         // whether an earlier/later same-key manual retry is still queued or already exhausted to failed locally.
         // A failed retry record must never keep prompting the user for a message the host has actually delivered.
         // R203: already-sent candidates may be lightweight summaries without queuedPayloadText; compare payloadHash.
-        const sameWirePayload = candidate.payloadHash !== undefined && job.payloadHash !== undefined
-          ? candidate.payloadHash === job.payloadHash
-          : candidate.queuedPayloadText !== undefined && job.queuedPayloadText !== undefined && candidate.queuedPayloadText === job.queuedPayloadText;
+        const sameWirePayload = sameOutboxWirePayload(candidate, job);
         const sameAttempt = candidate.jobId === current.jobId
           || (candidate.messageId === current.messageId && sameWirePayload);
         if (!sameAttempt) return candidate;
@@ -3038,7 +3047,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         try {
           const result = await tx.run(agentId, async t => {
             const snap = await refreshAgent(agentId);
-            if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
+            if (!snap) throw new QaCodeError("NOT_FOUND", missingQaControlTargetMessage(agentId));
             assertQaControlTargetSnapshot(snap.agent, agentId);
             const docs = readDocs(snap.metadata, agentId);
             const stored = docs.qa;
@@ -3079,12 +3088,11 @@ export function createQaV3Handlers(options: QaV3Options) {
       }
       if (!paseoRef || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
       const payloadHash = sha256Hex(inputText);
-      const recoveryKey = recoveryIntentKey(input.recovery);
-      const recoveryKeyHash = recoveryKey !== undefined ? sha256Hex(recoveryKey) : undefined;
+      const recoveryKeyHash = input.recovery !== undefined ? qaOutboxRecoveryIntentHash(input.recovery) : undefined;
       try {
         const result = await tx.run(agentId, async t => {
           const snap = await refreshAgent(agentId);
-          if (!snap) throw new QaCodeError("NOT_FOUND", "会话不存在");
+          if (!snap) throw new QaCodeError("NOT_FOUND", missingQaControlTargetMessage(agentId));
           assertQaControlTargetSnapshot(snap.agent, agentId);
           const docs = readDocs(snap.metadata, agentId);
           const stored = docs.qa;
@@ -3099,7 +3107,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           // is a fresh intent and is never swallowed by a stale sent job.
           const existingActive = outbox?.jobs.find(job => {
             if (job.kind !== "text") return false;
-            const sameWirePayload = job.payloadHash === payloadHash;
+            const sameWirePayload = jobWirePayloadHash(job) === payloadHash;
             const sameRecoveryIntent = recoveryKeyHash !== undefined && jobRecoveryIntentHash(job) === recoveryKeyHash;
             if (!sameWirePayload && !sameRecoveryIntent) return false;
             if (!pureTextConsumptionStillMatches(job, stored)) return false;
@@ -3121,8 +3129,12 @@ export function createQaV3Handlers(options: QaV3Options) {
           // sent job still gets a fresh collision-safe suffix.
           const existingIds = new Set((outbox?.jobs ?? []).map(job => job.messageId));
           const latestSameIntent = [...(outbox?.jobs ?? [])].reverse().find(job =>
-            job.kind === "text" && (job.payloadHash === payloadHash || (recoveryKeyHash !== undefined && jobRecoveryIntentHash(job) === recoveryKeyHash)));
-          const retryFailed = latestSameIntent?.status === "failed" ? latestSameIntent : undefined;
+            job.kind === "text" && (jobWirePayloadHash(job) === payloadHash || (recoveryKeyHash !== undefined && jobRecoveryIntentHash(job) === recoveryKeyHash)));
+          // R203 rework #1: once a failed recovery was resolved or partially pruned, its original wire bytes no longer
+          // match the remaining intent; never reuse that stale messageId/payload for a fresh remainder retry.
+          const retryFailed = latestSameIntent?.status === "failed"
+            && latestSameIntent.recoveryResolvedAt === undefined && latestSameIntent.recoveryTrimmedAt === undefined
+            ? latestSameIntent : undefined;
           let messageId: string;
           let queuedPayloadText: string;
           let submittedAt: number;
@@ -3235,7 +3247,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           docs = readDocs(snapshot.metadata, agentId);
         } else {
           const fresh = await refreshAgent(agentId);
-          if (!fresh) throw new QaCodeError("NOT_FOUND", "会话不存在");
+          if (!fresh) throw new QaCodeError("NOT_FOUND", missingQaControlTargetMessage(agentId));
           assertQaControlTargetSnapshot(fresh.agent, agentId);
           docs = readDocs(fresh.metadata, agentId);
         }

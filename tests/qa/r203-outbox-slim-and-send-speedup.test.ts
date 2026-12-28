@@ -266,6 +266,10 @@ test("R203-A3 failed/queued 永不提前裁剪：长 sent 历史后仍保留失�
     assert.equal(failedState.jobs[0].queuedPayloadText, failText);
     assert.equal(failedState.jobs[0].recovery.followText, recovery.followText);
     assert.ok(Array.isArray(failedState.jobs[0].topicEffects) && failedState.jobs[0].topicEffects.length > 0);
+    // Mark qa-1 read so the 70 subsequent sends target an unrelated followTopicId (qa-2) instead of superseding qa-1.
+    const revAfterFail = (h.paseo.ensure("a1").metadata as any)[QA_TOPICS_METADATA_KEY].topics["qa-1"].revision;
+    const marked = await h.callControl({ agentId: "a1", action: "mark_read", topicId: "qa-1", expectedRevision: revAfterFail });
+    assert.equal(marked.ok, true, JSON.stringify(marked));
 
     for (let i = 0; i < 70; i += 1) {
       now += 1;

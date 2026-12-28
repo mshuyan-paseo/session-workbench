@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGTH, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
+import { sha256Hex } from "./sha256.ts";
 import {
   QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES, QA_IMAGE_MIME_TYPES,
   QA_IMAGE_SUBMISSION_ID_REGEX,
@@ -420,6 +421,14 @@ export const qaOutboxJobSchema = z.object({
    * recovery snapshot; a sent summary keeps only this hash so rapid same-intent replay protection survives slimming.
    */
   recoveryIntentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** R203 rework #1: compact hash of raw recovery.followText only, lets a successful resend prove followText coverage. */
+  recoveryFollowTextHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /**
+   * R203 rework #1: bounded locator fingerprints (SHA-256 of anchor messageId/rowId/start/end only; never question,
+   * quote, prefix or suffix) for annotations carried by this sent job. Lets slim sent records supersede older failed
+   * annotation drafts without persisting any annotation long text.
+   */
+  supersededAnnotationKeys: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(50).optional(),
   /**
    * R184 r2 M1: post-admission QA progress fingerprint for pure-text replay deduplication. Captured for every text job
    * (even when topicEffects=[]), so any newer assistant round or document/topic progress invalidates queued/sent replay.
@@ -431,6 +440,10 @@ export const qaOutboxJobSchema = z.object({
   failureReason: z.string().max(500).optional(),
   sentAt: safeNonNegInt.optional(),
   failedAt: safeNonNegInt.optional(),
+  /** R203 rework #1: old failed recovery had covered parts removed by later sent success; unusable as raw-byte retry. */
+  recoveryTrimmedAt: safeNonNegInt.optional(),
+  /** R203 rework #1: old failed recovery fully compensated/superseded; persisted only as a lightweight resolved tombstone. */
+  recoveryResolvedAt: safeNonNegInt.optional(),
 }).strict().superRefine((job, ctx) => {
   if (job.kind === "cards" && job.cardIds.length === 0) {
     ctx.addIssue({ code: "custom", path: ["cardIds"], message: "卡片入队任务必须携带 cardIds" });
@@ -439,10 +452,11 @@ export const qaOutboxJobSchema = z.object({
     ctx.addIssue({ code: "custom", path: ["cardIds"], message: "纯文字入队任务不得携带 cardIds" });
   }
   if (job.status !== "sent") {
-    if (job.queuedPayloadText === undefined) {
+    const resolvedFailed = job.status === "failed" && job.recoveryResolvedAt !== undefined;
+    if (!resolvedFailed && job.queuedPayloadText === undefined) {
       ctx.addIssue({ code: "custom", path: ["queuedPayloadText"], message: "未送达任务必须持久化精确待发载荷" });
     }
-    if (job.topicEffects === undefined) {
+    if (!resolvedFailed && job.topicEffects === undefined) {
       ctx.addIssue({ code: "custom", path: ["topicEffects"], message: "未送达任务必须持久化主题效果快照" });
     }
   }
@@ -479,39 +493,327 @@ export function newQaOutboxDoc(agentId: string): QaOutboxDoc {
   return { version: QA_OUTBOX_SCHEMA_VERSION, agentId, nextSeq: 0, updatedAt: 0, jobs: [] };
 }
 
+/* ------------------ R203 rework #1: compact outbox witnesses + failed recovery compensation ------------------ */
+
+/** Locator subset of a QA annotation anchor; excludes all long free text (question/quote/prefix/suffix). */
+export interface QaOutboxAnnotationLocator {
+  messageId: string;
+  rowId: string;
+  start: number;
+  end: number;
+}
+
+/** Stable compact locator fingerprint used by slim sent summaries and client/server recovery supersede rules. */
+export function qaAnnotationLocatorKey(anchor: QaOutboxAnnotationLocator): string {
+  return sha256Hex(JSON.stringify([anchor.messageId, anchor.rowId, anchor.start, anchor.end]));
+}
+
+/**
+ * Canonical raw recovery intent string (followText + ordered annotations). Single authority shared by the
+ * server replay guard and slim/canonical hash backfill, so legacy backfilled hashes equal new-job hashes.
+ */
+export function qaOutboxRecoveryIntentKey(recovery: QaOutboxRecovery): string {
+  return JSON.stringify({
+    followText: recovery.followText ?? "",
+    annotations: (recovery.annotations ?? []).map(item => ({
+      question: item.question,
+      anchor: [
+        item.anchor.messageId, item.anchor.rowId, item.anchor.start, item.anchor.end,
+        item.anchor.quote, item.anchor.prefix, item.anchor.suffix,
+      ],
+    })),
+  });
+}
+
+export function qaOutboxRecoveryIntentHash(recovery: QaOutboxRecovery): string {
+  return sha256Hex(qaOutboxRecoveryIntentKey(recovery));
+}
+
+/** Hash of raw followText only; empty/missing text has no coverage witness. */
+export function qaOutboxFollowTextHash(followText: string | undefined): string | undefined {
+  return typeof followText === "string" && followText.length > 0 ? sha256Hex(followText) : undefined;
+}
+
+/** Bounded sorted unique annotation locator keys carried by a recovery snapshot. */
+export function qaOutboxRecoveryAnnotationKeys(recovery: QaOutboxRecovery | undefined): string[] {
+  if (!recovery?.annotations?.length) return [];
+  return [...new Set(recovery.annotations.map(item => qaAnnotationLocatorKey(item.anchor)))].sort();
+}
+
+function outboxPayloadHashOf(job: QaOutboxJob): string | undefined {
+  if (typeof job.payloadHash === "string") return job.payloadHash;
+  return typeof job.queuedPayloadText === "string" && job.queuedPayloadText.length > 0 ? sha256Hex(job.queuedPayloadText) : undefined;
+}
+
+function outboxRecoveryIntentHashOf(job: QaOutboxJob): string | undefined {
+  if (typeof job.recoveryIntentHash === "string") return job.recoveryIntentHash;
+  return job.recovery ? qaOutboxRecoveryIntentHash(job.recovery) : undefined;
+}
+
+function outboxFollowTextHashOf(job: QaOutboxJob): string | undefined {
+  if (typeof job.recoveryFollowTextHash === "string") return job.recoveryFollowTextHash;
+  return qaOutboxFollowTextHash(job.recovery?.followText);
+}
+
+function outboxAnnotationWitnessKeysOf(job: QaOutboxJob): string[] {
+  const keys = new Set<string>(job.supersededAnnotationKeys ?? []);
+  for (const key of qaOutboxRecoveryAnnotationKeys(job.recovery)) keys.add(key);
+  return [...keys].sort();
+}
+
+function outboxHasFollowText(job: QaOutboxJob): boolean {
+  return typeof job.recoveryFollowTextHash === "string"
+    || (typeof job.recovery?.followText === "string" && job.recovery.followText.length > 0);
+}
+
+function outboxHasAnnotations(job: QaOutboxJob): boolean {
+  return (job.supersededAnnotationKeys?.length ?? 0) > 0 || (job.recovery?.annotations?.length ?? 0) > 0;
+}
+
+/** Backfill missing compact hashes from legacy fat fields without dropping anything yet. */
+function backfillQaOutboxHashes(job: QaOutboxJob): QaOutboxJob {
+  const payloadHash = outboxPayloadHashOf(job);
+  const recoveryIntentHash = outboxRecoveryIntentHashOf(job);
+  const recoveryFollowTextHash = outboxFollowTextHashOf(job);
+  if (job.payloadHash === payloadHash && job.recoveryIntentHash === recoveryIntentHash && job.recoveryFollowTextHash === recoveryFollowTextHash) {
+    return job;
+  }
+  return {
+    ...job,
+    ...(payloadHash !== undefined ? { payloadHash } : {}),
+    ...(recoveryIntentHash !== undefined ? { recoveryIntentHash } : {}),
+    ...(recoveryFollowTextHash !== undefined ? { recoveryFollowTextHash } : {}),
+  };
+}
+
+export interface QaOutboxRecoveryResolution {
+  /** Remaining un-compensated raw inputs still eligible for failed-draft rehydration. */
+  recovery?: QaOutboxRecovery;
+  /** True when the failed recovery is fully compensated/superseded or already tombstoned. */
+  resolved: boolean;
+  resolvedAt?: number;
+  /** Latest timestamp of a later sent/replacement witness that covered a piece of this failed recovery. */
+  coveredAt?: number;
+  /** True when this resolution removed at least one followText/annotation component from the original recovery. */
+  changed?: boolean;
+}
+
+/**
+ * R203 rework #1: the single client/server rule set for which parts of an earlier failed recovery are already
+ * compensated/superseded by later jobs.
+ *  - server canonicalization uses the default sent-only witnesses (queued/failed never resolve a failed draft);
+ *  - the client passes includeUnsent:true so an in-flight retry/edited resend hides only the pieces it replaces;
+ *  - full replacement: same messageId, same wire payloadHash, or overlapping cardIds -> whole failed job covered;
+ *  - annotations: covered one-by-one by a witness carrying the same locator key (no question/quote comparison);
+ *  - followText: covered by a witness on the same followTopicId created at/after failedAt that carried followText
+ *    (including an edited resend on the same topic, matching v0.8.17) or a legacy pure-text witness without annotations.
+ */
+export function resolveQaOutboxRecovery(
+  failedJob: QaOutboxJob,
+  allJobs: readonly QaOutboxJob[],
+  options: { includeUnsent?: boolean } = {},
+): QaOutboxRecoveryResolution {
+  if (failedJob.status !== "failed") return { resolved: false };
+  if (failedJob.recoveryResolvedAt !== undefined) {
+    return { resolved: true, resolvedAt: failedJob.recoveryResolvedAt };
+  }
+  const includeUnsent = options.includeUnsent === true;
+  const witnesses = allJobs.filter(job => {
+    if (job.order <= failedJob.order) return false;
+    if (job.status === "sent") return true;
+    if (!includeUnsent) return false;
+    if (job.status === "failed" && job.recoveryResolvedAt !== undefined) return false;
+    return job.status === "queued" || job.status === "failed";
+  });
+  const witnessTime = (job: QaOutboxJob): number => job.sentAt ?? job.failedAt ?? job.createdAt ?? 0;
+
+  // 1) Whole-intent compensation/supersede (applies even when failedJob has no recovery, e.g. retried pure cards).
+  const failedPayloadHash = outboxPayloadHashOf(failedJob);
+  let fullCoverAt: number | undefined;
+  for (const witness of witnesses) {
+    const witnessPayloadHash = outboxPayloadHashOf(witness);
+    const sameMessageId = witness.messageId === failedJob.messageId;
+    const samePayload = failedPayloadHash !== undefined && witnessPayloadHash !== undefined && failedPayloadHash === witnessPayloadHash;
+    const cardOverlap = failedJob.cardIds.length > 0 && witness.cardIds.some(id => failedJob.cardIds.includes(id));
+    if (sameMessageId || samePayload || cardOverlap) {
+      fullCoverAt = Math.max(fullCoverAt ?? 0, witnessTime(witness));
+    }
+  }
+  if (fullCoverAt !== undefined) {
+    return { resolved: true, resolvedAt: fullCoverAt, coveredAt: fullCoverAt, changed: true };
+  }
+
+  const original = failedJob.recovery;
+  if (!original) return { resolved: false };
+  const originalAnnotations = original.annotations ?? [];
+  const originalFollow = typeof original.followText === "string" && original.followText.length > 0 ? original.followText : undefined;
+  if (originalFollow === undefined && originalAnnotations.length === 0) return { resolved: false };
+
+  // 2) Per-annotation locator coverage.
+  const originalKeys = new Set(originalAnnotations.map(item => qaAnnotationLocatorKey(item.anchor)));
+  const coveredKeys = new Set<string>();
+  let latestCoverAt: number | undefined;
+  for (const witness of witnesses) {
+    const keys = outboxAnnotationWitnessKeysOf(witness);
+    let hit = false;
+    for (const key of keys) {
+      if (originalKeys.has(key)) { coveredKeys.add(key); hit = true; }
+    }
+    if (hit) latestCoverAt = Math.max(latestCoverAt ?? 0, witnessTime(witness));
+  }
+
+  // 3) FollowText coverage: same topic + not older than the failure + witness carried followText (edited or identical)
+  //    or was a pure-text send without annotations (legacy/direct call without recovery). Annotation-only or card-only
+  //    sends without followText never wipe an un-sent followText draft; sends on other topics never touch it.
+  let followCovered = false;
+  if (originalFollow !== undefined && typeof failedJob.followTopicId === "string" && failedJob.followTopicId.length > 0) {
+    const failedAt = failedJob.failedAt ?? failedJob.createdAt;
+    for (const witness of witnesses) {
+      if (witness.followTopicId !== failedJob.followTopicId) continue;
+      if (witness.createdAt < failedAt) continue;
+      const carriesFollow = outboxHasFollowText(witness)
+        || (failedJob.kind === "text" && witness.kind === "text" && !outboxHasAnnotations(witness));
+      if (!carriesFollow) continue;
+      followCovered = true;
+      latestCoverAt = Math.max(latestCoverAt ?? 0, witnessTime(witness));
+    }
+  }
+
+  const remainingAnnotations = originalAnnotations.filter(item => !coveredKeys.has(qaAnnotationLocatorKey(item.anchor)));
+  const removedFollow = originalFollow !== undefined && followCovered;
+  const removedAnnotations = remainingAnnotations.length < originalAnnotations.length;
+  const remaining: { followText?: string; annotations?: typeof originalAnnotations } = {};
+  if (original.followText !== undefined && !removedFollow) remaining.followText = original.followText;
+  if (original.annotations !== undefined && (remainingAnnotations.length > 0 || originalAnnotations.length === 0)) {
+    remaining.annotations = remainingAnnotations;
+  }
+  const hasRemaining = Boolean((remaining.followText !== undefined && remaining.followText.length > 0) || remainingAnnotations.length > 0);
+  if (!hasRemaining) {
+    const resolvedAt = latestCoverAt ?? failedJob.failedAt ?? failedJob.createdAt;
+    return { resolved: true, resolvedAt, coveredAt: latestCoverAt, changed: removedFollow || removedAnnotations };
+  }
+  return {
+    recovery: remaining as QaOutboxRecovery,
+    resolved: false,
+    ...(latestCoverAt !== undefined ? { coveredAt: latestCoverAt } : {}),
+    changed: removedFollow || removedAnnotations,
+  };
+}
+
+/** Client-side compensation check: an older sent job with the same messageId and byte-identical payload proves delivery. */
+export function isQaOutboxFailedCompensatedByOlderSent(failedJob: QaOutboxJob, allJobs: readonly QaOutboxJob[]): boolean {
+  if (failedJob.status !== "failed") return false;
+  const failedHash = outboxPayloadHashOf(failedJob);
+  for (const other of allJobs) {
+    if (other.status !== "sent" || other.order >= failedJob.order) continue;
+    if (other.messageId !== failedJob.messageId) continue;
+    const otherHash = outboxPayloadHashOf(other);
+    if (failedHash !== undefined && otherHash !== undefined) {
+      if (failedHash === otherHash) return true;
+      continue;
+    }
+    if (typeof other.queuedPayloadText === "string" && typeof failedJob.queuedPayloadText === "string"
+      && other.queuedPayloadText === failedJob.queuedPayloadText) return true;
+  }
+  return false;
+}
+
 /**
  * R203 terminal sent summary. Drops every large recovery/delivery-only field while keeping the lightweight
  * idempotency, replay-fingerprint and client-supersession witnesses. Legacy fat sent jobs are accepted by the
- * reader and normalize through this function on the next write.
+ * reader; missing compact hashes/annotation locator keys are backfilled BEFORE the source fields are stripped.
  */
 export function slimQaOutboxSentJob(job: QaOutboxJob): QaOutboxJob {
   if (job.status !== "sent") return job;
+  const normalized = backfillQaOutboxHashes(job);
+  const annotationKeys = outboxAnnotationWitnessKeysOf(normalized);
   // Typed construction only: every persistence boundary validates the full document once after projection.
   return {
-    jobId: job.jobId,
-    order: job.order,
-    kind: job.kind,
-    messageId: job.messageId,
-    createdAt: job.createdAt,
-    submittedAt: job.submittedAt,
+    jobId: normalized.jobId,
+    order: normalized.order,
+    kind: normalized.kind,
+    messageId: normalized.messageId,
+    createdAt: normalized.createdAt,
+    submittedAt: normalized.submittedAt,
     status: "sent",
-    attempts: job.attempts,
-    cardIds: [...job.cardIds],
-    ...(job.supersededCardIds !== undefined && job.supersededCardIds.length > 0 ? { supersededCardIds: [...job.supersededCardIds] } : {}),
-    ...(job.followTopicId !== undefined ? { followTopicId: job.followTopicId } : {}),
-    ...(job.payloadHash !== undefined ? { payloadHash: job.payloadHash } : {}),
-    ...(job.recoveryIntentHash !== undefined ? { recoveryIntentHash: job.recoveryIntentHash } : {}),
-    ...(job.replayProgressFingerprint !== undefined ? { replayProgressFingerprint: job.replayProgressFingerprint } : {}),
-    sentAt: job.sentAt!,
+    attempts: normalized.attempts,
+    cardIds: [...normalized.cardIds],
+    ...(normalized.supersededCardIds !== undefined && normalized.supersededCardIds.length > 0 ? { supersededCardIds: [...normalized.supersededCardIds] } : {}),
+    ...(normalized.followTopicId !== undefined ? { followTopicId: normalized.followTopicId } : {}),
+    ...(normalized.payloadHash !== undefined ? { payloadHash: normalized.payloadHash } : {}),
+    ...(normalized.recoveryIntentHash !== undefined ? { recoveryIntentHash: normalized.recoveryIntentHash } : {}),
+    ...(normalized.recoveryFollowTextHash !== undefined ? { recoveryFollowTextHash: normalized.recoveryFollowTextHash } : {}),
+    ...(annotationKeys.length > 0 ? { supersededAnnotationKeys: annotationKeys } : {}),
+    ...(normalized.replayProgressFingerprint !== undefined ? { replayProgressFingerprint: normalized.replayProgressFingerprint } : {}),
+    sentAt: normalized.sentAt!,
+  };
+}
+
+/** Fully compensated earlier failed job: lightweight tombstone that can never rehydrate and keeps R184 late convergence ids. */
+function slimResolvedFailedJob(job: QaOutboxJob, resolvedAt: number): QaOutboxJob {
+  const normalized = backfillQaOutboxHashes(job);
+  return {
+    jobId: normalized.jobId,
+    order: normalized.order,
+    kind: normalized.kind,
+    messageId: normalized.messageId,
+    createdAt: normalized.createdAt,
+    submittedAt: normalized.submittedAt,
+    status: "failed",
+    attempts: normalized.attempts,
+    cardIds: [...normalized.cardIds],
+    ...(normalized.supersededCardIds !== undefined && normalized.supersededCardIds.length > 0 ? { supersededCardIds: [...normalized.supersededCardIds] } : {}),
+    ...(normalized.followTopicId !== undefined ? { followTopicId: normalized.followTopicId } : {}),
+    ...(normalized.payloadHash !== undefined ? { payloadHash: normalized.payloadHash } : {}),
+    ...(normalized.recoveryIntentHash !== undefined ? { recoveryIntentHash: normalized.recoveryIntentHash } : {}),
+    ...(normalized.recoveryFollowTextHash !== undefined ? { recoveryFollowTextHash: normalized.recoveryFollowTextHash } : {}),
+    ...(normalized.replayProgressFingerprint !== undefined ? { replayProgressFingerprint: normalized.replayProgressFingerprint } : {}),
+    failureReason: normalized.failureReason!,
+    failedAt: normalized.failedAt!,
+    recoveryResolvedAt: normalized.recoveryResolvedAt ?? resolvedAt,
+  };
+}
+
+/** Partially compensated failed job: keep original delivery/failure witnesses but prune only covered recovery pieces. */
+function withPrunedFailedRecovery(job: QaOutboxJob, resolution: QaOutboxRecoveryResolution): QaOutboxJob {
+  const normalized = backfillQaOutboxHashes(job);
+  const recovery = resolution.recovery!;
+  const recoveryIntentHash = qaOutboxRecoveryIntentHash(recovery);
+  const recoveryFollowTextHash = qaOutboxFollowTextHash(recovery.followText);
+  const { recoveryFollowTextHash: _oldFollowHash, recoveryIntentHash: _oldIntentHash, recoveryResolvedAt: _oldResolved, recoveryTrimmedAt: _oldTrimmed, ...rest } = normalized;
+  return {
+    ...rest,
+    recovery,
+    recoveryIntentHash,
+    ...(recoveryFollowTextHash !== undefined ? { recoveryFollowTextHash } : {}),
+    recoveryTrimmedAt: normalized.recoveryTrimmedAt ?? resolution.coveredAt ?? normalized.failedAt ?? normalized.createdAt,
   };
 }
 
 /**
- * R203 canonical outbox projection used by every persistence write: slim every `sent` job and retain only the
- * most recent bounded sent summaries. queued/failed jobs are preserved verbatim and never evicted here.
+ * R203 canonical outbox projection used by every persistence write:
+ *  1. backfill missing compact hashes on every legacy job from its still-present fat fields;
+ *  2. slim every sent job (deriving annotation locator keys/followText hash before stripping recovery);
+ *  3. atomically compensate/supersede earlier failed recoveries against sent witnesses (partial pruning or resolved tombstone);
+ *  4. retain only the most recent bounded sent summaries. queued/failed jobs are never evicted by this cap.
  */
 export function canonicalizeQaOutboxDoc(doc: QaOutboxDoc): QaOutboxDoc {
-  const sent = doc.jobs.filter(job => job.status === "sent");
+  const normalized = doc.jobs.map(job => backfillQaOutboxHashes(job));
+  // Sent witnesses are slimmed (with backfilled keys/hashes) before coverage analysis so even a sent job that is
+  // about to fall out of the 12-item retention window still compensates older failed drafts permanently.
+  const witnesses = normalized.map(job => job.status === "sent" ? slimQaOutboxSentJob(job) : job);
+  const resolved = normalized.map((job, index) => {
+    if (job.status === "sent") return witnesses[index]!;
+    if (job.status !== "failed") return job;
+    if (job.recoveryResolvedAt !== undefined) return slimResolvedFailedJob(job, job.recoveryResolvedAt);
+    const resolution = resolveQaOutboxRecovery(job, witnesses, { includeUnsent: false });
+    if (resolution.resolved) return slimResolvedFailedJob(job, resolution.resolvedAt ?? doc.updatedAt);
+    if (resolution.recovery && (resolution.changed === true || JSON.stringify(resolution.recovery) !== JSON.stringify(job.recovery))) {
+      return withPrunedFailedRecovery(job, resolution);
+    }
+    return job;
+  });
+  const sent = resolved.filter(job => job.status === "sent");
   let keepSentIds: Set<string> | null = null;
   if (sent.length > QA_OUTBOX_SENT_HISTORY_LIMIT) {
     const ranked = sent.slice().sort((a, b) => {
@@ -520,9 +822,26 @@ export function canonicalizeQaOutboxDoc(doc: QaOutboxDoc): QaOutboxDoc {
     });
     keepSentIds = new Set(ranked.slice(0, QA_OUTBOX_SENT_HISTORY_LIMIT).map(job => job.jobId));
   }
-  const jobs = doc.jobs
-    .filter(job => job.status !== "sent" || keepSentIds === null || keepSentIds.has(job.jobId))
-    .map(job => job.status === "sent" ? slimQaOutboxSentJob(job) : job);
+  // Bound fully-resolved failed tombstones identically to sent summaries so historical retries can never cause a
+  // permanent CAPACITY lockout; unresolved failed jobs and queued jobs are NEVER evicted.
+  const resolvedFailed = resolved.filter(job => job.status === "failed" && job.recoveryResolvedAt !== undefined);
+  let keepResolvedFailedIds: Set<string> | null = null;
+  if (resolvedFailed.length > QA_OUTBOX_SENT_HISTORY_LIMIT) {
+    const ranked = resolvedFailed.slice().sort((a, b) => {
+      const resolvedDiff = (b.recoveryResolvedAt ?? 0) - (a.recoveryResolvedAt ?? 0);
+      return resolvedDiff !== 0 ? resolvedDiff : b.order - a.order;
+    });
+    keepResolvedFailedIds = new Set(ranked.slice(0, QA_OUTBOX_SENT_HISTORY_LIMIT).map(job => job.jobId));
+  }
+  const jobs = (keepSentIds === null && keepResolvedFailedIds === null)
+    ? resolved
+    : resolved.filter(job => {
+      if (job.status === "sent") return keepSentIds === null || keepSentIds.has(job.jobId);
+      if (job.status === "failed" && job.recoveryResolvedAt !== undefined) {
+        return keepResolvedFailedIds === null || keepResolvedFailedIds.has(job.jobId);
+      }
+      return true;
+    });
   return { ...doc, jobs };
 }
 
