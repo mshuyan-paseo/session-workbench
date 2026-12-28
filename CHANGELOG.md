@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.13（2026-12-28）
 
 ### R191 iOS 真机回归：固定底部输入统一改用公开 RN Keyboard 真实 frame 高度
 
