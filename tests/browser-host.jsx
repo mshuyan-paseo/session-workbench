@@ -269,8 +269,20 @@ export function useSettings(definition) {
   const values = definition?.schema ? definition.schema.parse({}) : {};
   return { status: 'ready', values, revision: 'browser-test', saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
 }
-export function Toggle({ title, value, onValueChange, testID }) {
-  return <div data-testid={testID} role="switch" aria-checked={value ? true : false} aria-label={title} onClick={() => onValueChange?.({ value: !value })} style={{ cursor: 'pointer' }}>{title}</div>;
+// R193 返工#1 MF-02：Toggle=作曲家工具栏图标控件（非设置开关）；设置开关用 SettingsSwitch（真实 switch 语义）。
+export function Toggle({ value, onValueChange, testID }) {
+  return <div data-testid={testID} role="button" aria-pressed={value ? true : false} onClick={() => onValueChange?.({ value: !value })}>{value ? '●' : '○'}</div>;
+}
+export function SettingsSection({ title, info, children, testID }) {
+  return <div data-testid={testID} data-settings-section="true"><strong>{title}</strong>{info ? <div>{info}</div> : null}{children}</div>;
+}
+export function SettingsSwitch({ label, hint, value, onValueChange, disabled, testID }) {
+  return (
+    <div data-testid={testID} role="switch" aria-checked={value ? true : false} aria-label={label} aria-disabled={disabled ? true : undefined}
+      onClick={disabled ? undefined : () => onValueChange?.(!value)} style={{ cursor: disabled ? 'default' : 'pointer' }}>
+      <span>{label}</span>{hint ? <span style={{ opacity: 0.7 }}>{hint}</span> : null}
+    </div>
+  );
 }
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
   <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...rnStyle(style) }}

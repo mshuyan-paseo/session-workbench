@@ -620,6 +620,13 @@ export function useSettings(definition) {
 export function Toggle({ title, value, onValueChange, testID }) {
   return { type: 'Toggle', props: { title, value, onValueChange, testID } };
 }
+// R193 返工#1 MF-02：设置开关真实契约 SettingsSwitch（label/hint/value/onValueChange(boolean)）。
+export function SettingsSection({ title, info, children, testID }) {
+  return { type: 'SettingsSection', props: { title, info, children, testID } };
+}
+export function SettingsSwitch({ label, hint, value, onValueChange, disabled, testID }) {
+  return { type: 'SettingsSwitch', props: { label, hint, value, onValueChange, disabled, testID } };
+}
 
 // ---- mobile storage RPC + watch double ----
 const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });

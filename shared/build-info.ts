@@ -1,9 +1,8 @@
 /**
- * R193 客户端构建标识（诊断信标用）。
- *
- * 客户端 bundle 由宿主从源码现编译，包内没有 package.json 运行时可读；信标用这个内嵌常量
- * 标明"手机正在跑的是哪一份客户端代码"。每次原型构建必须递增修订号。
- * v0.8.12/v0.8.13 正式包不含本常量与信标代码：开关打开后仍无任何信标日志，
- * 即证明手机加载的是旧客户端包（或连接的主机仍在旧 revision）。
+ * R193 客户端构建标识（诊断信标 revision 溯源）。
+ * 返工#1 S-02：版本 + Git short SHA 由 scripts/stamp-build.mjs 自动注入 shared/build-revision.ts
+ * （发版流程 release.mjs 调用；非 git 环境兜底 nogit），不再手改常量，消除漂移错报。
  */
-export const SW_CLIENT_BUILD = "0.8.13+r191-kb.1";
+import { BUILD_VERSION, BUILD_REVISION } from "./build-revision.ts";
+
+export const SW_CLIENT_BUILD = `${BUILD_VERSION}+${BUILD_REVISION}`;

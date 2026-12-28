@@ -122,7 +122,8 @@ const bundle = await build({
   }],
 });
 const clientJs = bundle.outputFiles[0].text.replaceAll("</script", "<\\/script");
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}*{box-sizing:border-box}</style></head><body><div id="root"></div><script src="/app.js"></script></body></html>`;
+// R193 返工#1 S-03：清除测试 <textarea> 默认亮白 focus outline（网页替身痕迹，非宿主 RN 样式），深色截图干净。
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}*{box-sizing:border-box}textarea,textarea:focus{outline:none!important;box-shadow:none!important}</style></head><body><div id="root"></div><script src="/app.js"></script></body></html>`;
 
 /* ------------------------------ real Node service stack ------------------------------ */
 let harness = null;
@@ -333,6 +334,15 @@ await check("R193-EDGE-SHEET-LIGHT 方案A浅色：底栏只作入口，点按�
       await page.locator('[data-testid="qa-followup-input"]').click();
       await page.waitForSelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
       assert.equal(await page.locator('[data-testid="qa-followup-sheet-input"]').count(), 1, "抽屉内 SDK TextInput");
+      // S-03：抽屉内选图入口可见且在抽屉边界内（HtmlFrame 替身保真）。
+      const pickerBox = await page.evaluate(() => {
+        const p = document.querySelector('[data-testid="qa-image-picker-frame"]');
+        const s = document.querySelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
+        if (!p || !s) return null;
+        const pr = p.getBoundingClientRect(); const sr = s.getBoundingClientRect();
+        return { w: pr.width, h: pr.height, inside: pr.top >= sr.top - 1 && pr.bottom <= sr.bottom + 1 && pr.left >= sr.left - 1 && pr.right <= sr.right + 1 };
+      });
+      assert.ok(pickerBox && pickerBox.w >= 40 && pickerBox.h >= 40 && pickerBox.inside, `抽屉内 40x40 选图入口可见: ${JSON.stringify(pickerBox)}`);
       await page.screenshot({ path: join(evidenceDir, "r193-sheet-light-after.png"), fullPage: false });
       await page.locator('[data-testid="qa-followup-sheet-input"]').fill("抽屉里的追问正文");
       await page.locator('[data-testid="qa-followup-sheet-input"]').focus();
@@ -361,6 +371,14 @@ await check("R193-EDGE-SHEET-DARK 方案A深色：同一抽屉契约与发送链
       await page.locator('[data-testid="qa-followup-input"]').click();
       await page.waitForSelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
       await page.locator('[data-testid="qa-followup-sheet-input"]').fill("深色抽屉追问");
+      // S-03：深色下测试 textarea 不得有默认亮白 focus outline（替身痕迹已清）。
+      const outline = await page.evaluate(() => {
+        const t = document.querySelector('[data-testid="qa-followup-sheet-input"]');
+        t?.focus();
+        const cs = getComputedStyle(t);
+        return { outlineWidth: cs.outlineWidth, outlineStyle: cs.outlineStyle, boxShadow: cs.boxShadow };
+      });
+      assert.equal(outline.outlineStyle, "none", `深色 textarea 无默认 focus outline: ${JSON.stringify(outline)}`);
       await setNativeKeyboard(page, 300);
       await page.screenshot({ path: join(evidenceDir, "r193-sheet-dark-after.png"), fullPage: false });
       const m = await sheetBox(page);
@@ -452,6 +470,36 @@ await check("R193-EDGE-DRAFT-PERSIST 原生抽屉关闭再打开草稿不丢（�
       await page.waitForSelector('[data-testid="qa-followup-sheet-input"]');
       const value = await page.locator('[data-testid="qa-followup-sheet-input"]').inputValue();
       assert.equal(value, "暂存草稿追问", "抽屉关闭再打开草稿不丢");
+    },
+    { viewport: MOBILE_VIEW, context: MOBILE_CONTEXT, query: "?mode=light&compact=1&platform=ios&nativeKeyboard=1" },
+  );
+});
+
+await check("R193-EDGE-SHEET-IMAGE 原生抽屉选图→缩略图→×移除→再选→带图提交 submit_batch.images（S-03）", async () => {
+  await withScenario(
+    h => seed(h, [topic(1, { unreadAssistant: true, title: "抽屉带图提交" })], []),
+    async (page, h) => {
+      await page.locator('[data-testid="qa-followup-input"]').click();
+      await page.waitForSelector('[data-testid="plugin-modal"][data-sheet="bottom"]');
+      const SHEET = '[data-testid="plugin-modal"]';
+      const THUMB = `${SHEET} [data-testid^="qa-image-thumb-"]:not([data-testid="qa-image-thumb-scroll"])`;
+      await page.locator(`${SHEET} [data-testid="qa-image-picker-frame"]`).click();
+      await page.waitForSelector(THUMB);
+      assert.equal(await page.locator(THUMB).count(), 1, "选图后抽屉内 1 缩略图");
+      assert.equal(await page.locator(`${SHEET} [data-testid^="qa-image-preview-"]`).count(), 1, "真实 <img> 缩略图");
+      await page.locator(`${SHEET} [data-testid^="qa-image-remove-"]`).click();
+      await waitFor(async () => (await page.locator(THUMB).count()) === 0, 4000, "× 移除后缩略图归零");
+      await page.locator(`${SHEET} [data-testid="qa-image-picker-frame"]`).click();
+      await page.waitForSelector(THUMB);
+      await page.locator('[data-testid="qa-followup-sheet-input"]').fill("带图追问");
+      await page.locator('[data-testid="qa-followup-sheet-send"]').click();
+      await waitFor(() => rpcLog.some(r => r.name === qaControlRpc.name && r.input?.action === "submit_batch" && Array.isArray(r.input?.images) && r.input.images.length === 1), 6000, "带图 submit_batch");
+      const batch = rpcLog.find(r => r.name === qaControlRpc.name && r.input?.action === "submit_batch").input;
+      assert.equal(batch.images[0].mimeType, "image/png");
+      assert.equal(typeof batch.images[0].data, "string");
+      assert.ok(batch.images[0].data.length > 0, "base64 非空");
+      await waitFor(() => hostCalls(h).length === 1, 6000, "宿主收到带图消息");
+      assert.equal(hostCalls(h)[0].images.length, 1, "宿主 images 长度 1");
     },
     { viewport: MOBILE_VIEW, context: MOBILE_CONTEXT, query: "?mode=light&compact=1&platform=ios&nativeKeyboard=1" },
   );

@@ -238,29 +238,6 @@ test("R193-STRUCT-SHEET-3 原生卡片文字回答入口打开抽屉编辑同一
   await unmount(renderer);
 });
 
-test("R193-STRUCT-SHEET-4 原生抽屉关闭再打开草稿不丢（追问与卡片备注）", async () => {
-  const t = topic(1);
-  setAgent({ "session-workbench-qa": qaDoc([t]) });
-  setupRpc([t], []);
-  const { renderer } = await mountCurated({ platform: "ios" });
-  const entry = hostNode(renderer, "qa-followup-input");
-  await act(async () => { entry.props.onPress(); await flush(); });
-  let sheetInput = hostNode(renderer, "qa-followup-sheet-input");
-  await act(async () => { sheetInput.props.onChangeText("暂存草稿追问"); await flush(); });
-  // 关闭抽屉（Modal onOpenChange(false)），不发送。
-  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
-  await act(async () => { modal.props.onOpenChange(false); await flush(); });
-  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "抽屉已关闭").toHaveLength(0);
-  // 入口预览应显示暂存草稿（Pressable 的子 Text 的 children）。
-  const previewText = hostNode(renderer, "qa-followup-input").props.children?.props?.children;
-  expect(String(previewText)).toContain("暂存草稿追问");
-  // 重新打开，草稿仍在。
-  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
-  sheetInput = hostNode(renderer, "qa-followup-sheet-input");
-  expect(sheetInput.props.value, "抽屉关闭再打开草稿不丢").toBe("暂存草稿追问");
-  await unmount(renderer);
-});
-
 test("R193-STRUCT-SHEET-5 原生 legacy 卡片专注页底栏成入口、抽屉编辑草稿；v0.8.13 语义保留（legacy-choice 路由追问本就不发 RPC，卡片提交仍走 choices 结构化通道）", async () => {
   const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }, { id: "safe", label: "稳妥发布" }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
   setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
@@ -298,7 +275,7 @@ test("R193-STRUCT-SHEET-5 原生 legacy 卡片专注页底栏成入口、抽屉�
   await unmount(renderer);
 });
 
-test("R193-STRUCT-SETTINGS-1 诊断设置页：信标开关默认关闭，切换经官方 settings.save 持久化", async () => {
+test("R193-STRUCT-SETTINGS-1 诊断设置页用宿主 SettingsSwitch（MF-02）：label/value/onValueChange(boolean) 契约 + 默认关闭 + save 持久化", async () => {
   expect(sessionWorkbenchSettings.schema.parse({})).toEqual({ keyboardBeacon: false });
   const saved: any[] = [];
   harness.settingsOverride = settingsState({}, async (values: any, revision: string) => { saved.push({ values, revision }); return true; });
@@ -308,12 +285,128 @@ test("R193-STRUCT-SETTINGS-1 诊断设置页：信标开关默认关闭，切换
     renderer = create(h(DiagnosticsSettingsScreen, { theme, layout: iosLayout, host } as any));
   });
   await act(async () => { await flush(); });
-  const toggles = renderer.root.findAll((n: any) => n.type === "Toggle");
-  expect(toggles.length, "仅信标一个开关（方案A无开关）").toBe(1);
-  expect(toggles[0].props.value).toBe(false);
-  await act(async () => { await toggles[0].props.onValueChange({ value: true }); await flush(); });
+  const switches = renderer.root.findAll((n: any) => n.type === "SettingsSwitch");
+  expect(switches.length, "仅信标一个设置开关（方案A无开关）").toBe(1);
+  expect(String(switches[0].props.label)).toContain("键盘诊断信标");
+  expect(switches[0].props.value).toBe(false);
+  expect(typeof switches[0].props.onValueChange).toBe("function");
+  expect(renderer.root.findAll((n: any) => n.type === "Toggle").length, "不得误用作曲家 Toggle").toBe(0);
+  expect(renderer.root.findAll((n: any) => n.props?.["data-spike"] === "SettingsSection").length, "SettingsSection 包裹").toBeGreaterThan(0);
+  await act(async () => { await switches[0].props.onValueChange(true); await flush(); });
   expect(saved).toHaveLength(1);
   expect(saved[0].values).toMatchObject({ keyboardBeacon: true });
   expect(saved[0].revision).toBe("1");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-MF01-MAIN 在途手动关抽屉→发送成功仍停留→再点入口必须保持打开可编辑（过期标记死锁回归）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  let resolveSend!: (v: any) => void;
+  const deferred = new Promise<any>(res => { resolveSend = res; });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") return { ok: true, topicMeta: t, rounds: [{ turnId: "t-1", blocks: [{ kind: "text", role: "assistant", text: "原文" }] }], nextCursor: null, source: "archive", contextComplete: true };
+    if (input.action === "submit_batch") return deferred;
+    return { ok: true };
+  };
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("在途追问"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(); });
+  // 在途：用户点遮罩/下滑关闭抽屉（不取消请求）。
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "在途手动关闭后抽屉消失").toHaveLength(0);
+  // 请求落定成功（仍有剩余条目/或自动回主被 stub 不卸载）。
+  await act(async () => { resolveSend({ ok: true, delivery: "sent", resolvedSupersededCardIds: [] }); await flush(32); });
+  // 再次点入口：必须保持打开可编辑，绝不被过期标记立即弹掉。
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const reopened = hostNode(renderer, "qa-followup-sheet-input");
+  expect(reopened, "MF-01：再开抽屉必须停留可编辑").toBeTruthy();
+  expect(typeof reopened.props.onChangeText).toBe("function");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-MF01-MAIN-FAIL 在途手动关抽屉→发送失败→重开保留草稿可重试", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  let resolveSend!: (v: any) => void;
+  const deferred = new Promise<any>(res => { resolveSend = res; });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input.action === "get_topic") return { ok: true, topicMeta: t, rounds: [], nextCursor: null, source: "archive", contextComplete: true };
+    if (input.action === "submit_batch") return deferred;
+    return { ok: true };
+  };
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("失败保留草稿"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(); });
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { resolveSend({ ok: false, error: "发送失败" }); await flush(32); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const reopened = hostNode(renderer, "qa-followup-sheet-input");
+  expect(reopened, "失败后重开抽屉可见").toBeTruthy();
+  expect(reopened.props.value, "失败后重开草稿保留可重试").toBe("失败保留草稿");
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-MF01-LEGACY legacy 路径发送标记生命周期：落定/手动关闭即清零，重开不被过期标记弹掉（legacy-choice topic=null 追问早退，在途不可达）", async () => {
+  const legacy = card("c-9", { mode: "single", allowNote: false, items: [{ id: "fast", label: "快速发布", defaultChecked: true }], actions: [{ id: "ok", label: "确认", kind: "primary", submitsSelections: true }] });
+  setAgent({ [CHOICES_METADATA_KEY]: choicesDoc([legacy]) });
+  setupRpc([], [], []);
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  Platform.OS = "ios";
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(QaFocusScreen, { agentId: "a1", params: { agentId: "a1" }, theme, layout: iosLayout, host, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: () => {} } as any), { createNodeMock: (el: any) => (el?.props?.testID === "qa-focus-scroll" ? { scrollTo: () => {}, scrollToEnd: () => {} } : {}) });
+  });
+  await act(async () => { await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("legacy 草稿"); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-send").props.onPress(); await flush(32); });
+  // legacy-choice topic=null → followUp 早退、busy 落定 null → 标记清零并关闭。
+  expect(byTestID(renderer.root, "qa-followup-sheet-input"), "落定后抽屉关闭").toHaveLength(0);
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const reopened = hostNode(renderer, "qa-followup-sheet-input");
+  expect(reopened, "MF-01 legacy：重开必须停留").toBeTruthy();
+  expect(reopened.props.value).toBe("legacy 草稿");
+  // 手动关闭再重开 likewise 停留。
+  const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input"), "手动关后再开停留").toBeTruthy();
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-SHEET-4 原生抽屉关闭再打开草稿不丢：追问 + 卡片备注双草稿、切换卡片不丢（S-04）", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const c2 = card("c-2", { allowNote: true });
+  const t = topic(1, { awaiting: { cardIds: ["c-1", "c-2"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1, c2]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  // 追问草稿：开→写→关→再开仍在。
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-sheet-input").props.onChangeText("暂存草稿追问"); await flush(); });
+  let modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  expect(hostNode(renderer, "qa-followup-sheet-input").props.value, "追问草稿关闭再开不丢").toBe("暂存草稿追问");
+  modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
+  await act(async () => { modal.props.onOpenChange(false); await flush(); });
+  // 卡片备注双草稿：c-1 写 note1 关；c-2 写 note2 关；重开 c-1 仍 note1、重开 c-2 仍 note2。
+  const noteEntries = () => renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function");
+  await act(async () => { noteEntries()[0].props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("备注一"); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { noteEntries()[1].props.onPress(); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-note-sheet-input").props.onChangeText("备注二"); await flush(); });
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { noteEntries()[0].props.onPress(); await flush(); });
+  expect(hostNode(renderer, "choice-note-sheet-input").props.value, "切换卡片后 c-1 备注不丢").toBe("备注一");
+  await act(async () => { hostNode(renderer, "choice-sheet-done").props.onPress(); await flush(); });
+  await act(async () => { noteEntries()[1].props.onPress(); await flush(); });
+  expect(hostNode(renderer, "choice-note-sheet-input").props.value, "切换卡片后 c-2 备注不丢").toBe("备注二");
   await unmount(renderer);
 });

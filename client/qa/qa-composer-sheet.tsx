@@ -7,7 +7,7 @@ import { QaImageBar } from "./image-attach/qa-image-bar.tsx";
 import { Icon } from "@getpaseo/plugin/client/ui";
 
 /**
- * R193 方案A 追问抽屉（REQ-96 原型，composerSheet=true 才挂载）。
+ * R193 方案A 追问抽屉（REQ-96 完整实现；仅原生 iOS/Android 挂载，桌面/移动 Web 不渲染）。
  *
  * 键盘定位完全交宿主：SDK Modal → 宿主 Gorhom 底部抽屉（compact keyboardBehavior="extend"、
  * keyboardBlurBehavior="restore"），SDK TextInput 在 BottomSheetScope 内即 BottomSheetTextInput，

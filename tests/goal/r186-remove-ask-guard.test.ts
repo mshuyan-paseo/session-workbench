@@ -283,7 +283,7 @@ test("R186-04 历史 session-workbench-ask-guard 元数据安全忽略：合法 
 });
 
 test("R186-05 旧设置 askWithoutCardGuard 安全忽略：schema 解析不报错且不再产出该字段", async () => {
-  // R193 契约更新依据：schema 新增 keyboardBeacon/composerSheet 两个默认 false 原型开关（additive 兼容）；
+  // R193 契约更新依据：schema 新增唯一默认 false 开关 keyboardBeacon（additive 兼容）；方案A无开关；
   // R186 核心语义不变——旧 askWithoutCardGuard 任意值仍被安全忽略、绝不复活。
   const R193_DEFAULTS = { keyboardBeacon: false };
   for (const legacy of [{}, { askWithoutCardGuard: false }, { askWithoutCardGuard: true }, { askWithoutCardGuard: "broken" }, { askWithoutCardGuard: null }]) {

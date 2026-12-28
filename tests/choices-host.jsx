@@ -294,8 +294,21 @@ export function useSettings(definition) {
   const values = definition?.schema ? definition.schema.parse({}) : {};
   return { status: 'ready', values, revision: 'choices-test', saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} };
 }
-export function Toggle({ title, value, onValueChange, testID }) {
-  return <Pressable testID={testID} accessibilityRole="switch" accessibilityState={{ checked: value ? true : false }} accessibilityLabel={title} onPress={() => onValueChange?.({ value: !value })}><Text>{title}</Text></Pressable>;
+// R193 返工#1 MF-02：Toggle 是作曲家工具栏控件（仅图标、无设置开关语义），不再伪装成带文字开关；
+// 设置开关用 SettingsSwitch（真实 switch 语义：可见 label + aria-checked + onValueChange(boolean)）。
+export function Toggle({ value, onValueChange, testID }) {
+  return <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ checked: value ? true : false }} onPress={() => onValueChange?.({ value: !value })}><Text>{value ? '●' : '○'}</Text></Pressable>;
+}
+export function SettingsSection({ title, info, children, testID }) {
+  return <div data-testid={testID} data-settings-section="true"><strong>{title}</strong>{info ? <div>{info}</div> : null}{children}</div>;
+}
+export function SettingsSwitch({ label, hint, value, onValueChange, disabled, testID }) {
+  return (
+    <div data-testid={testID} role="switch" aria-checked={value ? true : false} aria-label={label} aria-disabled={disabled ? true : undefined}
+      onClick={disabled ? undefined : () => onValueChange?.(!value)} style={{ cursor: disabled ? 'default' : 'pointer', display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <span>{label}</span>{hint ? <span style={{ opacity: 0.7 }}>{hint}</span> : null}
+    </div>
+  );
 }
 export const PluginAttachmentItemSchema = z.any();
 export const PluginAttachmentSearchPayloadSchema = z.any();

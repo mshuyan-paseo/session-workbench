@@ -89,7 +89,8 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
   const hostId = (host as { id?: string } | undefined)?.id ?? "web";
   const compact = Boolean((layout as any)?.compact);
   const keyboardInset = useKeyboardInset();
-  // R193（REQ-95/REQ-96 原型分支）：与现行问答页同源的两个默认关闭开关；关闭时 v0.8.13 行为逐字不变。
+  // R193（REQ-95/REQ-96；返工#1 S-06 收口）：与现行问答页同源——唯一设置开关 keyboardBeacon（默认关闭）；
+  // 方案A 无开关，原生无条件走抽屉，桌面/移动 Web 保持 v0.8.13 内联输入。
   const settings = useSettings(sessionWorkbenchSettings);
   const beaconEnabled = settings.status === "ready" && settings.values.keyboardBeacon === true;
   // R193 方案A：仅原生 iOS/Android 走抽屉；桌面/移动 Web 保持内联输入。
@@ -691,8 +692,8 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       setBusy(null);
     }
   }, [topic, topicRevision, busy, followText, resolvedAgentId, applyActionSuccess, resolveCompletedRevision, rememberTopicRevision, annotationSession, annotationScope, annotationRevision, hasPending]);
-  // R193 方案A：抽屉追问成功（busy 落定 null 且无错误）即关闭抽屉；失败保持打开便于重试。
-  // 显式发送标记防 React 单帧批处理漏掉 follow→null 过渡。
+  // R193 方案A（返工#1 MF-01，与主路径同模式）：发送标记单次请求生命周期；手动关抽屉立即清零；
+  // 落定（busy===null）无论成功/失败/抽屉是否仍开先清零，仅清零前为 true 且仍开且无错误才自动关闭。
   const sheetSendPendingRef = useRef(false);
   const [sheetSendAttempt, setSheetSendAttempt] = useState(0);
   const sendFromComposerSheet = useCallback(() => {
@@ -700,9 +701,15 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
     setSheetSendAttempt(n => n + 1);
     void followUp();
   }, [followUp]);
+  const handleComposerSheetOpenChange = useCallback((open: boolean) => {
+    if (!open) sheetSendPendingRef.current = false;
+    setComposerSheetOpen(open);
+  }, []);
   useEffect(() => {
-    if (composerSheetOpen && sheetSendPendingRef.current && busy === null && error === null) {
-      sheetSendPendingRef.current = false;
+    if (busy !== null) return;
+    const wasPending = sheetSendPendingRef.current;
+    sheetSendPendingRef.current = false;
+    if (wasPending && composerSheetOpen && error === null) {
       setComposerSheetOpen(false);
     }
   }, [busy, error, composerSheetOpen, sheetSendAttempt]);
@@ -1172,7 +1179,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       {composerSheetEnabled && legacyAnswerId === null ? (
         <QaComposerSheet
           open={composerSheetOpen}
-          onOpenChange={setComposerSheetOpen}
+          onOpenChange={handleComposerSheetOpenChange}
           theme={theme}
           compact={compact}
           text={followText}

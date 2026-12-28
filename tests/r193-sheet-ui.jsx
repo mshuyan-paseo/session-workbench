@@ -139,3 +139,24 @@ SheetModal.Content = function SheetContent({ children }) {
 };
 
 export const Modal = SheetModal;
+
+// R193 返工#1 S-03：原生选图 HtmlFrame 替身保真——对 testID="qa-image-picker-frame" 渲染可见 40×40
+// 选图触发器（真实宿主为 react-native-webview），点击回传合法 qa_img_* image 信封（exact keys
+// v/token/type/name/mimeType/data，data 为纯 base64 真实 1×1 PNG），供 acceptFrameMessage 校验入库。
+// 其余 HtmlFrame 保持 null（与 choices-host 一致）。
+const R193_PNG_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+export function HtmlFrame(props) {
+  if (props?.testID !== "qa-image-picker-frame") return null;
+  const tokenMatch = /qa_img_[A-Za-z0-9]+/.exec(String(props?.html ?? ""));
+  const token = tokenMatch ? tokenMatch[0] : "";
+  return (
+    <button
+      data-testid="qa-image-picker-frame"
+      aria-label="添加图片"
+      onClick={() => props?.onMessage?.({ v: 1, token, type: "image", name: "r193-test.png", mimeType: "image/png", data: R193_PNG_1x1 })}
+      style={{ width: 40, height: 40, minWidth: 40, minHeight: 40, borderRadius: 10, border: "1px solid rgba(128,128,128,0.4)", background: "transparent", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0 }}
+    >
+      <span aria-hidden="true" style={{ fontSize: 18, lineHeight: "18px", opacity: 0.7 }}>🖼</span>
+    </button>
+  );
+}

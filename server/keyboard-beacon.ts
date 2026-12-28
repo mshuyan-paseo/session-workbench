@@ -20,11 +20,13 @@ export function createKeyboardBeaconHandler(options: {
   const log = options.log;
   return async (input) => {
     if (limiter.allow()) {
+      // R193 返工#1 S-01：逐字符串字段脱敏/限长（字段本身短，sanitizeText 不会截断），
+      // 最终 JSON.stringify 后不再对整行做 200 字截断，保证落盘行恒为合法 JSON 且 detail/source 不丢。
       const payload = {
-        build: input.build,
-        platform: input.platform,
+        build: sanitizeText(input.build),
+        platform: sanitizeText(input.platform),
         kind: input.kind,
-        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.name !== undefined ? { name: sanitizeText(input.name) } : {}),
         ...(input.height !== undefined ? { height: input.height } : {}),
         ...(input.screenY !== undefined ? { screenY: input.screenY } : {}),
         ...(input.width !== undefined ? { width: input.width } : {}),
@@ -33,7 +35,8 @@ export function createKeyboardBeaconHandler(options: {
         at: input.at,
         ...(input.detail !== undefined ? { detail: sanitizeText(input.detail) } : {}),
       };
-      log(`[kb-beacon] ${sanitizeText(JSON.stringify(payload))}`);
+      const line = JSON.stringify(payload);
+      log(`[kb-beacon] ${line}`);
     }
     return { ok: true };
   };

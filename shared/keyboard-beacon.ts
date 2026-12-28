@@ -23,13 +23,13 @@ export const KEYBOARD_BEACON_REPORT_KEYS = [
 ] as const;
 
 export const keyboardBeaconReportSchema = z.object({
-  /** 客户端 bundle 内嵌构建标识（shared/build-info.ts），判别手机实际加载的客户端代码。 */
-  build: z.string().min(1).max(64),
-  /** Platform.OS 原值（ios/android/web）。 */
-  platform: z.string().min(1).max(16),
+  /** 客户端 bundle 内嵌构建标识（版本+Git short SHA，shared/build-info.ts 自动 stamped）。 */
+  build: z.string().regex(/^\d+\.\d+\.\d+\+[A-Za-z0-9._-]{1,40}$/),
+  /** Platform.OS 原值，限定枚举。 */
+  platform: z.enum(["ios", "android", "web"]),
   kind: z.enum(KEYBOARD_BEACON_KINDS),
-  /** 事件名或节点 testID 等固定短标识，绝不携带用户正文。 */
-  name: z.string().max(48).optional(),
+  /** 事件名或节点 testID 等固定短标识（安全字符集），绝不携带用户正文。 */
+  name: z.string().regex(/^[A-Za-z0-9_.:-]{1,48}$/).optional(),
   height: z.number().finite().optional(),
   screenY: z.number().finite().optional(),
   width: z.number().finite().optional(),
@@ -38,8 +38,8 @@ export const keyboardBeaconReportSchema = z.object({
   value: z.number().finite().optional(),
   /** 客户端毫秒时间戳。 */
   at: z.number().int().nonnegative(),
-  /** 结构化短说明（如 subs=6 / active=true,source=native），服务端仍会脱敏。 */
-  detail: z.string().max(160).optional(),
+  /** 结构化短说明（安全字符集，如 subs=6 / active=true,source=native），服务端仍会逐字段脱敏。 */
+  detail: z.string().regex(/^[A-Za-z0-9_=.,:xX-]{0,160}$/).optional(),
 }).strict();
 
 export type KeyboardBeaconReport = z.infer<typeof keyboardBeaconReportSchema>;

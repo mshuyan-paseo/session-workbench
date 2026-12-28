@@ -60,7 +60,7 @@ export function useKeyboardBeacon(options: {
     if (!limiterRef.current!.allow()) return;
     const payload: KeyboardBeaconReport = {
       build: SW_CLIENT_BUILD,
-      platform: typeof Platform?.OS === "string" ? Platform.OS : "unknown",
+      platform: Platform?.OS === "ios" || Platform?.OS === "android" || Platform?.OS === "web" ? Platform.OS : "web",
       at: Date.now(),
       ...report,
     };

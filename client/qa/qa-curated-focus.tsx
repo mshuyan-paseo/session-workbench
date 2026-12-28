@@ -245,10 +245,10 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     containerRef: webPaneRef,
     ...(keyboardInsetRuntime ?? {}),
   }), [layout, keyboardInsetRuntime]));
-  // R193（REQ-95/REQ-96 原型分支）：两个默认关闭的宿主设置开关。
-  //  - keyboardBeacon：独立信标订阅公开 RN Keyboard 事件并经插件 RPC 写日志（真机取证）。
-  //  - composerSheet：方案A——底栏只作入口，点按打开 SDK Modal 底部抽屉编辑/发送，键盘定位交宿主。
-  // 开关关闭时 v0.8.13 行为逐字不变；发送/outbox/幂等/图片/批注/重试/自动回主语义零变化。
+  // R193（REQ-95/REQ-96；返工#1 S-06 收口）：唯一宿主设置开关 keyboardBeacon（默认关闭），
+  // 开启后独立信标订阅公开 RN Keyboard 事件并经插件 RPC 写日志（真机取证）。
+  // 方案A 无开关：原生 iOS/Android 无条件走 SDK Modal 底部抽屉（用户 c-120 拍板完整实现）；
+  // 桌面/移动 Web 保持 v0.8.13 内联输入。发送/outbox/幂等/图片/批注/重试/自动回主语义零变化。
   const settings = useSettings(sessionWorkbenchSettings);
   const beaconEnabled = settings.status === "ready" && settings.values.keyboardBeacon === true;
   // R193 方案A（REQ-96，用户拍板完整实现）：仅原生 iOS/Android 走 SDK Modal 底部抽屉（键盘交宿主）；
@@ -1433,9 +1433,11 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       if (shouldAutoLeave) leave();
     }
   }, [busy, qaImages, visibleEntries, pendingCardsFor, activeUnfinishedCardsFor, legacyVisibleCards, legacyActiveUnfinishedCards, unreadLegacyAnswers, effectiveCardView, optimisticAppliesTo, optimisticRead, cardDrafts, choicesDoc, followText, annotationSession, annotationScope, resolvedAgentId, hostId, relaxAutoPosition, leave]);
-  // R193 方案A：抽屉发送成功（busy 落定 null 且无错误/无待确认）即关闭抽屉；失败/待确认保持打开便于重试。
-  // 用显式发送标记而非 busy 前后帧比较：React 可能把 send→null 批成单帧，比较法会漏。
-  // 自动回主（leave）会直接卸载本页，抽屉随之消失；此 effect 覆盖"发送成功但仍有剩余条目"的停留场景。
+  // R193 方案A（返工#1 MF-01）：发送标记按单次请求生命周期管理，杜绝"只置不清"过期标记死锁。
+  //  - 用户手动关抽屉（onOpenChange(false)，遮罩/下滑/系统返回）立即清零标记；
+  //  - 请求落定（busy===null）无论成功/失败、无论抽屉是否仍开，先清零标记；
+  //    仅当清零前为 true 且抽屉仍开且无错误/无待确认才自动关闭（成功停留场景）。
+  // 自动回主（leave）直接卸载本页；此 effect 覆盖"成功但仍有剩余条目"的停留场景。
   const sheetSendPendingRef = useRef(false);
   const [sheetSendAttempt, setSheetSendAttempt] = useState(0);
   const sendFromComposerSheet = useCallback(() => {
@@ -1443,9 +1445,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     setSheetSendAttempt(n => n + 1);
     void sendBatch();
   }, [sendBatch]);
+  const handleComposerSheetOpenChange = useCallback((open: boolean) => {
+    if (!open) sheetSendPendingRef.current = false;
+    setComposerSheetOpen(open);
+  }, []);
   useEffect(() => {
-    if (composerSheetOpen && sheetSendPendingRef.current && busy === null && error === null && pendingNotice === null) {
-      sheetSendPendingRef.current = false;
+    if (busy !== null) return; // 在途：保留标记，等待落定
+    const wasPending = sheetSendPendingRef.current;
+    sheetSendPendingRef.current = false; // 落定即清零（成功/失败/抽屉已关均清）
+    if (wasPending && composerSheetOpen && error === null && pendingNotice === null) {
       setComposerSheetOpen(false);
     }
   }, [busy, error, pendingNotice, composerSheetOpen, sheetSendAttempt]);
@@ -2286,7 +2294,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       {composerSheetEnabled ? (
         <QaComposerSheet
           open={composerSheetOpen}
-          onOpenChange={setComposerSheetOpen}
+          onOpenChange={handleComposerSheetOpenChange}
           theme={theme}
           compact={compact}
           text={followText}
