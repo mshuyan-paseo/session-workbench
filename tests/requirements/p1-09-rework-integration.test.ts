@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createRequirementChecklistServer, createRequirementHandlers } from "../../server/requirements/index";
 import { REQUIREMENT_UPSERT_TOOL, REQUIREMENT_LIST_TOOL } from "../../server/requirements/agent-tools";
 import { createFakePaseo, createHarness, CONTROL } from "./helpers";
@@ -340,7 +341,7 @@ describe("P1-09 返工#1 M2：主动恢复、失败退避重试、失败期归�
       warmed.warm(f.paseo.api as any);
       const renewed = await waitFor(() => showLease(f.bare), lease => Boolean(lease && lease.generation > baseline.generation && lease.state === "RENEWED" && lease.owner?.sessionId === "agent-a"));
       expect(renewed.owner.sessionId).toBe("agent-a");
-      const formalEntry = readFileSync(new URL("../../index.server.ts", import.meta.url), "utf8");
+      const formalEntry = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "index.server.ts"), "utf8");
       expect(formalEntry).toContain("requirements.warm(paseo);");
     } finally {
       await warmed?.dispose();
