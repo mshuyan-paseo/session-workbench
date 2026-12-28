@@ -3,7 +3,7 @@ import * as ReactNative from "react-native";
 import { View } from "react-native";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { splitMarkdownLocalImageBlocks } from "../../shared/markdown-local-images.ts";
+import { CHAT_TIMELINE_IMAGE_MAX_OCCURRENCE, splitMarkdownLocalImageBlocks } from "../../shared/markdown-local-images.ts";
 import { ChatTimelineImage, type LoadedQaImage } from "./qa-image.tsx";
 import { QaImageLightbox } from "./qa-image-lightbox.tsx";
 
@@ -25,6 +25,13 @@ export interface ChatRichMarkdownProps {
   text: string;
   theme: PluginTheme;
   compact?: boolean;
+}
+
+/** O-01：超过共享 RPC 上限的第 66 张起不再发起取图，按普通 Markdown 链接降级展示（绝不显示错误占位）。 */
+function overflowImageAsLink(alt: string, destination: string): string {
+  const label = (alt.trim() || "图片").replace(/\\/g, "\\\\").replace(/[\[\]]/g, "\\$&").replace(/\r?\n/g, " ");
+  const safeDestination = destination.replace(/</g, "%3C").replace(/>/g, "%3E");
+  return `[${label}](<${safeDestination}>)`;
 }
 
 export function ChatRichMarkdown({ agentId, messageId, text, theme, compact }: ChatRichMarkdownProps) {
@@ -56,6 +63,13 @@ export function ChatRichMarkdown({ agentId, messageId, text, theme, compact }: C
           // 每个文本段独占一个轻量容器：原生 Fabric 侧每个 Markdown 都是独立可选择宿主节点，
           // 便于 attachSelectionMenu 在富文本消息内为每段文本分别注入选区批注菜单。
           return <View key={`text-${index}`} style={{ minWidth: 0 }}><Markdown>{part.text}</Markdown></View>;
+        }
+        if (part.occurrence > CHAT_TIMELINE_IMAGE_MAX_OCCURRENCE) {
+          return (
+            <View key={`image-overflow-${part.occurrence}`} style={{ minWidth: 0 }}>
+              <Markdown>{overflowImageAsLink(part.alt, part.destination)}</Markdown>
+            </View>
+          );
         }
         return (
           <View key={`image-${part.occurrence}`} style={{ alignSelf: "flex-start", maxWidth: "100%" }}>

@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { MAX_AWAITING_CARDS_PER_TOPIC, MAX_CHOICE_CARDS_PER_TURN, MAX_NOTE_LENGTH, choiceCardPayloadSchema, choiceInputKey } from "./choices.ts";
 import { sha256Hex } from "./sha256.ts";
+import { CHAT_TIMELINE_IMAGE_MAX_OCCURRENCE } from "./local-image-limits.ts";
 import {
   QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES, QA_IMAGE_MIME_TYPES,
   QA_IMAGE_SUBMISSION_ID_REGEX,
@@ -1838,7 +1839,7 @@ export const CHAT_TIMELINE_IMAGE_READ_RPC_NAME = "session-workbench.chat.timelin
 export const chatTimelineImageReadInputSchema = z.object({
   agentId: qaAgentIdSchema,
   messageId: z.string().min(1).max(300),
-  occurrence: z.number().int().nonnegative().max(64),
+  occurrence: z.number().int().nonnegative().max(CHAT_TIMELINE_IMAGE_MAX_OCCURRENCE),
 }).strict();
 export type ChatTimelineImageReadInput = z.output<typeof chatTimelineImageReadInputSchema>;
 

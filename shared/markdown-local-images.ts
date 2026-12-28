@@ -1,3 +1,11 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTable } from "micromark-extension-gfm-table";
+export {
+  CHAT_TIMELINE_IMAGE_MAX_COUNT,
+  CHAT_TIMELINE_IMAGE_MAX_OCCURRENCE,
+} from "./local-image-limits.ts";
+
 /**
  * R204 shared pure Markdown local-image primitives (zero Node/RN/DOM side effects).
  *
@@ -346,46 +354,149 @@ export interface MarkdownLocalImageImagePart {
 
 export type MarkdownLocalImagePart = MarkdownLocalImageTextPart | MarkdownLocalImageImagePart;
 
-function eligibleMarkdownImageEvents(markdown: string): { expanded: string; events: MarkdownImageEvent[] } {
-  const expanded = expandReferenceImages(markdown);
-  const events = scanMarkdownImages(expanded, findCodeRanges(expanded)).filter(event => event.eligible);
-  return { expanded, events };
+/* ---------------------- R204 rework: host-parser-backed extraction ---------------------- */
+
+interface MarkdownAstNode {
+  type?: unknown;
+  url?: unknown;
+  alt?: unknown;
+  identifier?: unknown;
+  children?: unknown;
+  position?: { start?: { offset?: unknown }; end?: { offset?: unknown } } | null;
+}
+
+interface ExtractedLocalImage {
+  start: number;
+  end: number;
+  alt: string;
+  destination: string;
+}
+
+// Single-child inline wrappers are replaced as a whole so removing an image node never leaves
+// dangling delimiters such as "[" / "](https://…)" or "**" in the ordinary-Markdown segments.
+const INLINE_WRAPPER_TYPES = new Set(["link", "strong", "emphasis", "delete", "linkReference"]);
+
+function isAstNode(value: unknown): value is MarkdownAstNode {
+  return typeof value === "object" && value !== null && typeof (value as { type?: unknown }).type === "string";
 }
 
 /**
- * 主聊天/服务端共用拆分器：把正文按普通文本段与本地栅格图片语法段交替切分。
- * 无任何本地栅格图片语法时返回空数组（0 拆分，调用方直接原样交给 Markdown / 返回 NOT_FOUND）。
- * occurrence 为 0 基，只统计真正本地栅格图片事件；代码块/行内代码/转义/远程/非栅格永远留在文本段。
+ * Parse with the SAME source parser + configuration Paseo's main-chat Markdown rendering pipeline
+ * uses before drawing: `mdast-util-from-markdown` + GFM table extensions (pinned to the versions in
+ * Paseo 0.22.4). The AST is authoritative for CommonMark containers (indented/fenced/list/quote
+ * code, multi-line inline code, HTML blocks such as <pre>) and resolves reference images globally.
+ * No hand-written fence/backtick scanner participates in main-chat extraction.
+ */
+function parseMarkdownAst(markdown: string): MarkdownAstNode {
+  return fromMarkdown(markdown, {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  }) as unknown as MarkdownAstNode;
+}
+
+function collectDefinitions(root: MarkdownAstNode): Map<string, string> {
+  const definitions = new Map<string, string>();
+  const visit = (node: MarkdownAstNode): void => {
+    if (node.type === "definition" && typeof node.identifier === "string" && typeof node.url === "string") {
+      // FIRST definition wins, matching CommonMark/mdast rendering semantics.
+      if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url);
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) if (isAstNode(child)) visit(child);
+    }
+  };
+  visit(root);
+  return definitions;
+}
+
+function extractEligibleLocalImages(markdown: string): ExtractedLocalImage[] {
+  const root = parseMarkdownAst(markdown);
+  const definitions = collectDefinitions(root);
+  const parentByNode = new WeakMap<object, MarkdownAstNode>();
+  const found: Array<{ node: MarkdownAstNode; start: number; end: number; alt: string; destination: string }> = [];
+
+  const visit = (node: MarkdownAstNode, parent: MarkdownAstNode | undefined): void => {
+    if (parent) parentByNode.set(node, parent);
+    if (node.type === "image" || node.type === "imageReference") {
+      const destination = node.type === "image"
+        ? (typeof node.url === "string" ? node.url : undefined)
+        : (typeof node.identifier === "string" ? definitions.get(node.identifier) : undefined);
+      if (typeof destination === "string") {
+        const decoded = decodeLocalImageDestination(destination);
+        if (decoded.ok && isLocalRasterPath(decoded.path)) {
+          const start = node.position?.start?.offset;
+          const end = node.position?.end?.offset;
+          if (typeof start === "number" && typeof end === "number" && Number.isInteger(start) && Number.isInteger(end)
+            && start >= 0 && end > start && end <= markdown.length) {
+            found.push({
+              node, start, end, destination,
+              alt: typeof node.alt === "string" ? node.alt : "",
+            });
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) if (isAstNode(child)) visit(child, node);
+    }
+  };
+  visit(root, undefined);
+
+  return found.map(image => {
+    let start = image.start;
+    let end = image.end;
+    let current: MarkdownAstNode | undefined = image.node;
+    for (;;) {
+      const parent: MarkdownAstNode | undefined = current ? parentByNode.get(current) : undefined;
+      if (!parent || typeof parent.type !== "string" || !INLINE_WRAPPER_TYPES.has(parent.type)) break;
+      if (!Array.isArray(parent.children) || parent.children.length !== 1) break;
+      const parentStart = parent.position?.start?.offset;
+      const parentEnd = parent.position?.end?.offset;
+      if (typeof parentStart !== "number" || typeof parentEnd !== "number" || parentStart < 0 || parentEnd > markdown.length) break;
+      start = parentStart;
+      end = parentEnd;
+      current = parent;
+    }
+    return { start, end, alt: image.alt, destination: image.destination };
+  });
+}
+
+/**
+ * 主聊天/服务端共用拆分器（R204 rework AST 单一权威）：先用宿主同源 Markdown 解析器得到
+ * image/imageReference 节点，只有解析器认定为图片且目标为本机栅格路径的节点才计入 occurrence。
+ * 无 eligible 本地图返回空数组（调用方原样交给 Markdown / RPC 返回 NOT_FOUND）。
+ * occurrence 为 0 基；代码/HTML 容器、未解析引用、远程/相对/SVG 图片永不计数、永不发起取图。
  */
 export function splitMarkdownLocalImageBlocks(markdown: string): MarkdownLocalImagePart[] {
   if (typeof markdown !== "string" || markdown.length === 0) return [];
-  const { expanded, events } = eligibleMarkdownImageEvents(markdown);
-  if (events.length === 0) return [];
+  const images = extractEligibleLocalImages(markdown);
+  if (images.length === 0) return [];
   const parts: MarkdownLocalImagePart[] = [];
   let cursor = 0;
   let occurrence = 0;
-  for (const event of events) {
-    if (event.start > cursor) {
-      parts.push({ kind: "text", text: expanded.slice(cursor, event.start), start: cursor, end: event.start });
+  for (const image of images) {
+    if (image.start < cursor) continue; // defensive: overlapping wrapper ranges never duplicate text
+    if (image.start > cursor) {
+      parts.push({ kind: "text", text: markdown.slice(cursor, image.start), start: cursor, end: image.start });
     }
     parts.push({
       kind: "image",
       occurrence: occurrence++,
-      alt: event.alt,
-      destination: event.dest,
-      raw: expanded.slice(event.start, event.end),
-      start: event.start,
-      end: event.end,
+      alt: image.alt,
+      destination: image.destination,
+      raw: markdown.slice(image.start, image.end),
+      start: image.start,
+      end: image.end,
     });
-    cursor = event.end;
+    cursor = image.end;
   }
-  if (cursor < expanded.length) {
-    parts.push({ kind: "text", text: expanded.slice(cursor), start: cursor, end: expanded.length });
+  if (cursor < markdown.length) {
+    parts.push({ kind: "text", text: markdown.slice(cursor), start: cursor, end: markdown.length });
   }
   return parts;
 }
 
 export function hasLocalMarkdownImages(markdown: string): boolean {
   if (typeof markdown !== "string" || markdown.length === 0) return false;
-  return eligibleMarkdownImageEvents(markdown).events.length > 0;
+  return extractEligibleLocalImages(markdown).length > 0;
 }

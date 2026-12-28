@@ -985,6 +985,11 @@ try {
       '![代码块伪图](C:/repo/fake-code.png)',
       '```',
       '行内 `![行内伪图](C:/repo/fake-inline.png)` 保持原文',
+      '    ![缩进代码伪图](C:/repo/fake-indented.png)',
+      '- 外层列表\n  - 内层列表\n\n    ```md\n    ![列表围栏伪图](C:/repo/fake-list-fence.png)\n    ```',
+      '> ```md\n> ![引用围栏伪图](C:/repo/fake-blockquote-fence.png)\n> ```',
+      '行内跨行 `开始\n![跨行行内伪图](C:/repo/fake-multiline-code.png)\n结束` 保持原文',
+      '<pre>\n![pre块伪图](C:/repo/fake-pre.png)\n</pre>',
       '结尾远程图 ![远程图](https://example.com/remote.png) 保持 Markdown',
     ].join('\n\n');
     await check('R204 原生 Edge：主聊天含本地图消息走真实 Message/ChatRichMarkdown 显示两张可点击缩略图，RPC 只传 {agentId,messageId,occurrence}，代码/远程图不误判', async () => {

@@ -2688,6 +2688,14 @@ try {
       '![代码伪图](C:/repo/fake-code.png)',
       '```',
       '行内 `![行内伪图](C:/repo/fake-inline.png)` 保留',
+      '    ![缩进代码伪图](C:/repo/fake-indented.png)',
+      '- 外层列表\n  - 内层列表\n\n    ```md\n    ![列表围栏伪图](C:/repo/fake-list-fence.png)\n    ```',
+      '> ```md\n> ![引用围栏伪图](C:/repo/fake-blockquote-fence.png)\n> ```',
+      '行内跨行 `开始\n![跨行行内伪图](C:/repo/fake-multiline-code.png)\n结束` 保留',
+      '<pre>\n![pre块伪图](C:/repo/fake-pre.png)\n</pre>',
+      '![参考设计图][r204-ref]',
+      '```\n引用定义前的代码分隔\n```',
+      '[r204-ref]: file:///C:/Users/designer/r204-desktop-ref.png',
       '远程图 ![远程](https://example.com/remote.png) 保留 Markdown',
     ].join('\n\n');
     await check('R204 桌面 Edge：仅已完成且含本地图的 assistant_message 被安全 timeline transformer 接管；无图/流式/仅代码或远程图消息保持宿主原渲染', async () => {
@@ -2704,6 +2712,7 @@ try {
       await richPage.waitForSelector('[data-testid="chat-rich-markdown-m-rich-web"]', { state: 'visible' });
       await richPage.waitForSelector('[data-testid="chat-image-m-rich-web-0"]', { state: 'visible' });
       await richPage.waitForSelector('[data-testid="chat-image-m-rich-web-1"]', { state: 'visible' });
+      await richPage.waitForSelector('[data-testid="chat-image-m-rich-web-2"]', { state: 'visible' });
       const info = await richPage.evaluate(() => {
         const row = id => document.querySelector(`[data-message-id="${id}"]`);
         return {
@@ -2711,6 +2720,7 @@ try {
           richRowId: row('m-rich-web')?.getAttribute('data-history-row-id'),
           richImages: row('m-rich-web')?.querySelectorAll('[data-testid^="chat-image-"]').length ?? 0,
           richImageSrc: row('m-rich-web')?.querySelector('img[alt="桌面设计稿"]')?.getAttribute('src') ?? '',
+          refThumbLabel: row('m-rich-web')?.querySelector('[data-testid="chat-image-m-rich-web-2"]')?.getAttribute('aria-label') ?? '',
           richText: row('m-rich-web')?.innerText ?? '',
           plainPlugin: row('m-plain-web')?.getAttribute('data-plugin-row'),
           plainArticle: !!row('m-plain-web')?.querySelector('[data-testid="assistant-message"]'),
@@ -2728,11 +2738,12 @@ try {
       });
       assert.equal(info.richPlugin, 'true');
       assert.equal(info.richRowId, 'rich-m-rich-web');
-      assert.equal(info.richImages, 2);
+      assert.equal(info.richImages, 3, '两张内联本地图 + 一张跨代码分隔的引用式本地图；五种受保护容器内的伪图均不计入');
       assert.ok(info.richImageSrc.startsWith('data:image/png;base64,') || info.richImageSrc.startsWith('blob:'), info.richImageSrc.slice(0, 50));
       assert.ok(info.richText.includes('桌面说明文字，用于批注回归。'));
       assert.ok(info.richText.includes('设计图之间的第二段说明。'));
       assert.ok(info.richText.includes('远程图'));
+      assert.equal(info.refThumbLabel, '查看大图：参考设计图');
       assert.ok(!info.richText.includes('r204-desktop-a.png'));
       assert.ok(!info.richText.includes('r204-desktop-b.png'));
       assert.equal(info.plainPlugin, null, '无图消息不注册插件行');
@@ -2749,6 +2760,7 @@ try {
       assert.deepEqual(info.calls, [
         { agentId: 'a1', messageId: 'm-rich-web', occurrence: 0 },
         { agentId: 'a1', messageId: 'm-rich-web', occurrence: 1 },
+        { agentId: 'a1', messageId: 'm-rich-web', occurrence: 2 },
       ]);
       assert.ok(!JSON.stringify(info.calls).includes('designer'));
     });
@@ -2808,20 +2820,27 @@ try {
       await richPage.waitForFunction(() => window.fixture.attachmentItems('a1').some(item => item.text.includes('含本地图消息的桌面批注') && item.text.includes('桌面说明文字')));
       await annotateRich('m-plain-web', '普通无图桌面消息', '无图消息桌面批注');
       await richPage.waitForFunction(() => window.fixture.attachmentItems('a1').some(item => item.text.includes('无图消息桌面批注') && item.text.includes('普通无图桌面消息')));
-      // 平台既有语义：滚动/可见性驱动，只为进入视口的引用绘制浮层标记。刚标注完 m-plain-web 时 m-rich-web 已被滚出视口上方；
-      // 滚回含图行后，两个真实草稿的 DOM 标记都应可见（富文本行锚点不因插件渲染而失效）。
-      await richPage.evaluate(() => { document.querySelector('[data-message-id="m-rich-web"]').scrollIntoView({ block: 'center' }); });
-      await richPage.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 2);
+      // 平台既有语义：滚动/可见性驱动，只为进入视口的引用绘制浮层标记。含图行加入更多回归文本后高度可能超过视口，
+      // 因此分别滚回两行验证各自真实 DOM 标记（富文本行锚点不因扩展后的多段渲染而失效）。
+      await richPage.evaluate(() => {
+        const row = document.querySelector('[data-message-id="m-rich-web"]');
+        (row?.querySelector('[data-md-block="paragraph"]') ?? row)?.scrollIntoView({ block: 'center' });
+      });
+      await richPage.waitForFunction(() => Array.from(document.querySelectorAll('[data-ca-marker]')).some(el => el.getAttribute('aria-label') === '打开批注：含本地图消息的桌面批注'));
+      const richMarkerLabels = await richPage.evaluate(() => Array.from(document.querySelectorAll('[data-ca-marker]')).map(el => el.getAttribute('aria-label')).filter(label => label === '打开批注：含本地图消息的桌面批注'));
+      await richPage.evaluate(() => { document.querySelector('[data-message-id="m-plain-web"]').scrollIntoView({ block: 'center' }); });
+      await richPage.waitForFunction(() => Array.from(document.querySelectorAll('[data-ca-marker]')).some(el => el.getAttribute('aria-label') === '打开批注：无图消息桌面批注'));
+      const plainMarkerLabels = await richPage.evaluate(() => Array.from(document.querySelectorAll('[data-ca-marker]')).map(el => el.getAttribute('aria-label')).filter(label => label === '打开批注：无图消息桌面批注'));
       const state = await richPage.evaluate(() => ({
-        markers: document.querySelectorAll('[data-ca-marker]').length,
         richImages: document.querySelectorAll('[data-message-id="m-rich-web"] [data-testid^="chat-image-"]').length,
         richPlugin: document.querySelector('[data-message-id="m-rich-web"]')?.getAttribute('data-plugin-row'),
         plainPlugin: document.querySelector('[data-message-id="m-plain-web"]')?.getAttribute('data-plugin-row'),
         attachmentText: window.fixture.attachmentItems('a1').map(item => item.text).join('\n'),
         pill: document.querySelector('[data-testid="plugin-composer-pill-session-workbench-annotations"]')?.innerText ?? '',
       }));
-      assert.equal(state.markers, 2, '含图行与无图行各产生一个真实 DOM 批注标记');
-      assert.equal(state.richImages, 2, '保存批注后含图消息两张缩略图仍在');
+      assert.deepEqual(richMarkerLabels, ['打开批注：含本地图消息的桌面批注'], '含图行产生真实 DOM 批注标记');
+      assert.deepEqual(plainMarkerLabels, ['打开批注：无图消息桌面批注'], '无图行产生真实 DOM 批注标记');
+      assert.equal(state.richImages, 3, '保存批注后含图消息三张缩略图仍在（含跨代码分隔的引用式本地图）');
       assert.equal(state.richPlugin, 'true');
       assert.equal(state.plainPlugin, null);
       assert.ok(state.attachmentText.includes('含本地图消息的桌面批注'));
