@@ -547,6 +547,25 @@ await check("R193-EDGE-AUTOFOCUS 抽屉弹出即聚焦无需二次点击（curat
   );
 });
 
+await check("R193-EDGE-AF-GUARD3 打开已聚焦后 120ms 窗口内用户主动 blur，兜底绝不重抢（curated+备注；MF-01）", async () => {
+  for (const note of [false, true]) {
+    await withScenario(
+      h => seed(h, [topic(1, { unreadAssistant: true, title: "守卫3", awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL } })], [card("c-1", { allowNote: true })]),
+      async (page) => {
+        const entrySel = note ? '[aria-label="补充说明"]' : '[data-testid="qa-followup-input"]';
+        const inputSel = note ? '[data-testid="choice-note-sheet-input"]' : '[data-testid="qa-followup-sheet-input"]';
+        await page.locator(entrySel).click();
+        await page.waitForSelector(inputSel);
+        await waitFor(async () => page.evaluate(s => document.activeElement === document.querySelector(s), inputSel), 4000, "打开即聚焦");
+        await page.evaluate(s => document.querySelector(s)?.blur(), inputSel);
+        await new Promise(resolve => setTimeout(resolve, 220));
+        assert.equal(await page.evaluate(s => document.activeElement === document.querySelector(s), inputSel), false, `${note ? "备注" : "追问"}用户 blur 后 120ms 兜底绝不重抢焦点`);
+      },
+      { viewport: MOBILE_VIEW, context: MOBILE_CONTEXT, query: "?mode=light&compact=1&platform=ios&nativeKeyboard=1" },
+    );
+  }
+});
+
 await check("R193-EDGE-SHEET-IMAGE 原生抽屉选图→缩略图→×移除→再选→带图提交 submit_batch.images（S-03）", async () => {
   await withScenario(
     h => seed(h, [topic(1, { unreadAssistant: true, title: "抽屉带图提交" })], []),

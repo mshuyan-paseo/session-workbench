@@ -30,6 +30,8 @@ export interface QaComposerSheetProps {
   editable: boolean;
   /** v0.8.16：仅确认编辑完成并关抽屉，绝不发送；最终提交由底栏右下角「发送」执行。 */
   onDone: () => void;
+  /** 外部聚焦回调（若有则串联，不吞掉）。 */
+  onFocus?: (event?: any) => void;
   images?: QaImagesController;
   annotationDrafts?: Annotation[];
   onOpenAnnotation?: (note: Annotation) => void;
@@ -58,29 +60,42 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
   const initialTextRef = useRef(text);
   const prevOpenRef = useRef(open);
   const prevResetSeqRef = useRef(resetSeq);
-  // v0.8.17 自动聚焦：ref + 打开当次一次性短延时兜底（宿主 present() 在 passive effect/动画期，首帧 autoFocus 可能未生效）。
+  // v0.8.17 自动聚焦 + 返工#1 MF-01：focusedInOpenRef 区分「首帧从未聚焦（需兜底）」与「已聚焦后用户主动 blur（绝不重抢）」。
+  // 打开当次重置 focusedInOpenRef；onFocus 一旦发生立即置 true 并当场取消兜底定时器；
+  // 兜底回调仅在本次打开从未获得过焦点且当前未聚焦时才 focus，调用后置 true；关闭/卸载/不可编辑取消定时器。
   const inputRef = useRef<any>(null);
-  const focusTimerRef = useRef<any>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusedInOpenRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
   const editableRef = useRef(editable);
   editableRef.current = editable;
   const prevOpenForFocusRef = useRef(open);
+  const cancelFocusTimer = () => { if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; } };
+  const handleInputFocus = (event?: any) => {
+    focusedInOpenRef.current = true;
+    cancelFocusTimer();
+    props.onFocus?.(event);
+  };
   useEffect(() => {
     const opened = open && !prevOpenForFocusRef.current;
     prevOpenForFocusRef.current = open;
-    if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+    // focusedInOpenRef 的重置在渲染期 open 转换处完成（早于 mount autoFocus 的 onFocus），此处绝不重置。
+    cancelFocusTimer();
     if (!open || !editable || !opened) return;
     focusTimerRef.current = setTimeout(() => {
       focusTimerRef.current = null;
       const el = inputRef.current;
-      if (openRef.current && editableRef.current && el && !el.isFocused?.()) el.focus?.();
+      if (!openRef.current || !editableRef.current || focusedInOpenRef.current || el?.isFocused?.()) return;
+      el?.focus?.();
+      focusedInOpenRef.current = true;
     }, 120);
-    return () => { if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; } };
+    return cancelFocusTimer;
   }, [open, editable]);
   if (open && !prevOpenRef.current) {
     mountKeyRef.current += 1;
     initialTextRef.current = text;
+    focusedInOpenRef.current = false;
   } else if (resetSeq !== prevResetSeqRef.current) {
     mountKeyRef.current += 1;
     initialTextRef.current = text;
@@ -128,6 +143,7 @@ export function QaComposerSheet(props: QaComposerSheetProps) {
             accessibilityLabel="继续追问"
             multiline
             autoFocus={open && editable}
+            onFocus={handleInputFocus}
             defaultValue={initialTextRef.current}
             onChangeText={(value: string) => onTextChange(String(value ?? ""))}
             editable={editable}

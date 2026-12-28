@@ -13,6 +13,8 @@ export interface HarnessState {
   subscriptionPush: ((event: any) => void) | null;
   toastCalls: Array<{ kind: "show" | "error"; message: string; options?: any }>;
   inputHandleCalls: Array<{ method: string; args: any[] }>;
+  /** v0.8.17 返工#1 S-01：最近挂载的 TextInput imperative handle（状态化焦点），供守卫3负向回归驱动 blur/isFocused。 */
+  textInputHandles: any[];
 
   // --- client state collections (useAgent/useWorkspace/... and list hooks derive from these) ---
   clientState: {
@@ -63,6 +65,7 @@ export const harness: HarnessState = {
   subscriptionPush: null,
   toastCalls: [],
   inputHandleCalls: [],
+  textInputHandles: [],
 
   clientState: { workspaces: [], agents: [], projects: [], terminals: [] },
   hosts: [],
@@ -102,6 +105,7 @@ export function resetHarness() {
   harness.subscriptionPush = null;
   harness.toastCalls = [];
   harness.inputHandleCalls = [];
+  harness.textInputHandles = [];
   harness.clientState = { workspaces: [], agents: [], projects: [], terminals: [] };
   harness.hosts = [];
   harness.files = {};

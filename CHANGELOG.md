@@ -8,6 +8,7 @@
 - **三条硬守卫**：仅绑定 open false→true 转换（不绑 text/value），已聚焦不重复 focus、不重挂（不破中文 IME）；open=false 或 editable=false 绝不聚焦（不后台抢焦点弹键盘）；关闭/卸载 clearTimeout。
 - **宿主契约核验（Paseo v0.22.4 一手源码）**：plugins/react-native/modal.tsx:21-28/71-84（Modal 恒挂载 children、AdaptiveModalSheet visible=open）；plugins/react-native/text-input.tsx:6-13 + components/ui/text-input/sheet-aware.tsx:9-24（autoFocus/ref 全量转发 BottomSheetTextInput/NativeTextInput）；adaptive-modal-sheet.tsx:773-781/955-990（visible 当帧 mount children）；isolated-bottom-sheet-modal/index.tsx:269-272 + visibility-tracker.ts:110-118/81-85（present 在 passive effect/动画期）→ 短延时兜底必要。
 - 测试：结构 AUTOFOCUS-1/2（autoFocus 契约+打开当次 focus+输入期间不重复+不可编辑不聚焦）、Edge AUTOFOCUS（curated+备注弹出即 activeElement、打字/删空不丢焦）；先红（80321bb5 结构 2 fail/Edge AUTOFOCUS fail）后绿（结构 28/28、Edge 12/12、DRAFT-PERSIST 5/5、全套门禁绿）。替身保真：choices-host TextInput 转发 autoFocus+ref 并镜像 isFocused；ui-doubles TextInput 记录 focus/blur；r193-sheet-ui 登记打开时已聚焦输入。
+- **返工#1（跨机审查 0a461b3c 清零 MF-01 + S-01）**：MF-01 两抽屉增 focusedInOpenRef（渲染期 open 转换重置）+ onFocus 立即置 true 并当场取消兜底定时器；兜底仅「本次打开从未聚焦且当前未聚焦」才 focus，杜绝 120ms 窗口内用户主动收起键盘/点选图后被重抢；关闭/卸载/不可编辑取消定时器；外部 onFocus 串联不吞。S-01 ui-doubles 状态化焦点模型 + harness.textInputHandles；守卫3负向回归 AF-GUARD3-QA/NOTE + Edge AF-GUARD3（窗口内 blur 后不重抢、终态失焦）+ 正向 AF-FALLBACK（首帧未聚焦兜底仍一次）；先红（7eb855da）后绿（结构 31/31、Edge 13/13、DRAFT-PERSIST 5/5、全套门禁绿）。
 
 ## v0.8.16（2026-12-28）
 

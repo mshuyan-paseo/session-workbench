@@ -31,7 +31,9 @@ import {
   createElement,
   forwardRef,
   isValidElement,
+  useEffect,
   useImperativeHandle,
+  useRef,
   type ReactNode,
 } from "react";
 import { View, Text } from "./rn-mock";
@@ -176,15 +178,21 @@ export const Select = "Select";
 export const Action = "Action";
 export const Combobox = "Combobox";
 
+// v0.8.17 返工#1 S-01：状态化焦点模型。focus()/onFocus 置 true、blur()/onBlur 置 false，isFocused 真实反映；
+// autoFocus 不自动施加（模拟宿主 present 过渡吞掉首帧 autoFocus，由生产 120ms 兜底负责），使兜底正向可观测。
 export const TextInput = forwardRef<any, any>((props, ref) => {
-  // v0.8.17：记录 focus/blur 调用供自动聚焦回归断言；isFocused 恒 false 使打开当次兜底 focus 可被观测。
-  useImperativeHandle(ref, () => ({
-    focus: () => harness.inputHandleCalls.push({ method: "focus", args: [] }),
-    blur: () => harness.inputHandleCalls.push({ method: "blur", args: [] }),
+  const focusedRef = useRef(false);
+  const handle = {
+    focus: () => { focusedRef.current = true; harness.inputHandleCalls.push({ method: "focus", args: [] }); },
+    blur: () => { focusedRef.current = false; harness.inputHandleCalls.push({ method: "blur", args: [] }); },
     clear: () => {},
-    isFocused: () => false,
-  }), []);
-  return createElement("TextInput", props);
+    isFocused: () => focusedRef.current,
+  };
+  useImperativeHandle(ref, () => handle, []);
+  useEffect(() => { harness.textInputHandles.push(handle); return () => { const i = harness.textInputHandles.indexOf(handle); if (i >= 0) harness.textInputHandles.splice(i, 1); }; }, []);
+  const onFocus = (event: any) => { focusedRef.current = true; props.onFocus?.(event); };
+  const onBlur = (event: any) => { focusedRef.current = false; props.onBlur?.(event); };
+  return createElement("TextInput", { ...props, onFocus, onBlur });
 });
 TextInput.displayName = "TextInput";
 

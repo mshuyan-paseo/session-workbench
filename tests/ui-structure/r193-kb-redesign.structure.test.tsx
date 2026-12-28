@@ -617,6 +617,59 @@ test("R193-STRUCT-AUTOFOCUS-2 备注抽屉弹出即自动聚焦；不可编辑�
   await unmount(r2);
 });
 
+test("R193-STRUCT-AF-GUARD3-QA 追问抽屉：打开已聚焦后 120ms 窗口内用户主动 blur，兜底绝不重抢（v0.8.17 返工#1 MF-01）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const input = hostNode(renderer, "qa-followup-sheet-input");
+  const handle = harness.textInputHandles[harness.textInputHandles.length - 1];
+  // 模拟首帧 autoFocus 已成功（生产 onFocus 置 focusedInOpenRef 并取消兜底）。
+  await act(async () => { input.props.onFocus?.({}); await flush(); });
+  const focusBefore = harness.inputHandleCalls.filter(c => c.method === "focus").length;
+  // 用户在 120ms 窗口内主动收起键盘/切走焦点。
+  await act(async () => { handle.blur(); await flush(); });
+  await act(async () => { await new Promise(r => setTimeout(r, 200)); await flush(); });
+  expect(harness.inputHandleCalls.filter(c => c.method === "focus").length, "窗口内用户 blur 后兜底绝不重抢 focus").toBe(focusBefore);
+  expect(handle.isFocused(), "终态保持失焦").toBe(false);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-AF-GUARD3-NOTE 备注抽屉：打开已聚焦后 120ms 窗口内用户主动 blur，兜底绝不重抢（v0.8.17 返工#1 MF-01）", async () => {
+  const c1 = card("c-1", { allowNote: true });
+  const t = topic(1, { awaiting: { cardIds: ["c-1"], expiresAt: NOW + 600_000 } });
+  setAgent({ "session-workbench-qa": qaDoc([t]), [CHOICES_METADATA_KEY]: choicesDoc([c1]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const entry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
+  await act(async () => { entry.props.onPress(); await flush(); });
+  const input = hostNode(renderer, "choice-note-sheet-input");
+  const handle = harness.textInputHandles[harness.textInputHandles.length - 1];
+  await act(async () => { input.props.onFocus?.({}); await flush(); });
+  const focusBefore = harness.inputHandleCalls.filter(c => c.method === "focus").length;
+  await act(async () => { handle.blur(); await flush(); });
+  await act(async () => { await new Promise(r => setTimeout(r, 200)); await flush(); });
+  expect(harness.inputHandleCalls.filter(c => c.method === "focus").length, "备注窗口内用户 blur 后兜底绝不重抢").toBe(focusBefore);
+  expect(handle.isFocused(), "终态保持失焦").toBe(false);
+  await unmount(renderer);
+});
+
+test("R193-STRUCT-AF-FALLBACK 首帧从未聚焦时 120ms 兜底仍正常触发一次 focus（v0.8.17 返工#1 正向保持）", async () => {
+  const t = topic(1);
+  setAgent({ "session-workbench-qa": qaDoc([t]) });
+  setupRpc([t], []);
+  const { renderer } = await mountCurated({ platform: "ios" });
+  const focusBefore = harness.inputHandleCalls.filter(c => c.method === "focus").length;
+  await act(async () => { hostNode(renderer, "qa-followup-input").props.onPress(); await flush(); });
+  const handle = harness.textInputHandles[harness.textInputHandles.length - 1];
+  expect(handle.isFocused(), "首帧未聚焦（替身模拟宿主 present 吞掉 autoFocus）").toBe(false);
+  await act(async () => { await new Promise(r => setTimeout(r, 200)); await flush(); });
+  expect(harness.inputHandleCalls.filter(c => c.method === "focus").length, "首帧未聚焦兜底触发一次").toBe(focusBefore + 1);
+  expect(handle.isFocused(), "兜底后已聚焦").toBe(true);
+  await unmount(renderer);
+});
+
 function failedOutboxMetadata(base: Record<string, unknown>, recoveryText: string): Record<string, unknown> {
   return {
     ...base,

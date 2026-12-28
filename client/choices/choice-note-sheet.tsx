@@ -19,6 +19,8 @@ export function ChoiceNoteSheet(props: {
   editable: boolean;
   placeholder?: string;
   testID: string;
+  /** 外部聚焦回调（若有则串联，不吞掉）。 */
+  onFocus?: (event?: any) => void;
   /** v0.8.15 返工#1 MF-02：父级显式外部清空信号（提交成功清草稿时递增）；用户删到空绝不递增。 */
   resetSeq?: number;
 }) {
@@ -34,29 +36,40 @@ export function ChoiceNoteSheet(props: {
   const initialValueRef = useRef(value);
   const prevOpenRef = useRef(open);
   const prevResetSeqRef = useRef(resetSeq);
-  // v0.8.17 自动聚焦：仅 open false→true 且 editable 当次一次性短延时兜底；不绑 text/value；关闭/卸载清定时器。
+  // v0.8.17 自动聚焦 + 返工#1 MF-01（与 QaComposerSheet 完全一致）：focusedInOpenRef 区分从未聚焦 vs 已聚焦后用户 blur。
   const inputRef = useRef<any>(null);
-  const focusTimerRef = useRef<any>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusedInOpenRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
   const editableRef = useRef(editable);
   editableRef.current = editable;
   const prevOpenForFocusRef = useRef(open);
+  const cancelFocusTimer = () => { if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; } };
+  const handleInputFocus = (event?: any) => {
+    focusedInOpenRef.current = true;
+    cancelFocusTimer();
+    props.onFocus?.(event);
+  };
   useEffect(() => {
     const opened = open && !prevOpenForFocusRef.current;
     prevOpenForFocusRef.current = open;
-    if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+    // focusedInOpenRef 的重置在渲染期 open 转换处完成（早于 mount autoFocus 的 onFocus），此处绝不重置。
+    cancelFocusTimer();
     if (!open || !editable || !opened) return;
     focusTimerRef.current = setTimeout(() => {
       focusTimerRef.current = null;
       const el = inputRef.current;
-      if (openRef.current && editableRef.current && el && !el.isFocused?.()) el.focus?.();
+      if (!openRef.current || !editableRef.current || focusedInOpenRef.current || el?.isFocused?.()) return;
+      el?.focus?.();
+      focusedInOpenRef.current = true;
     }, 120);
-    return () => { if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; } };
+    return cancelFocusTimer;
   }, [open, editable]);
   if (open && !prevOpenRef.current) {
     mountKeyRef.current += 1;
     initialValueRef.current = value;
+    focusedInOpenRef.current = false;
   } else if (resetSeq !== prevResetSeqRef.current) {
     mountKeyRef.current += 1;
     initialValueRef.current = value;
@@ -73,6 +86,7 @@ export function ChoiceNoteSheet(props: {
           accessibilityLabel={label}
           multiline
           autoFocus={open && editable}
+          onFocus={handleInputFocus}
           defaultValue={initialValueRef.current}
           onChangeText={(next: string) => onChange(String(next ?? ""))}
           editable={editable}

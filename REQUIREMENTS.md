@@ -3625,6 +3625,7 @@
   8. **返工#2 R2-S-01/S-02（测试可信度/正向性）**：IME-3 纠偏为「渲染期同步派生」源码契约+重开 defaultValue 双断言（旧 await act 版在缺陷父提交仍 PASS 属无效守卫，已废）；IME-4 如实定位为备注删空稳定性守卫（首轮已满足）；新增 IME-5/IME-6 curated/legacy 键入→删空 defaultValue 保持打开初值（旧启发式重挂置空真红）；SEND-LEGACY 加固 sendDisabled 正/负语义+直发不弹抽屉+legacy-choice 早退语义+源码契约 onPress 直接 followUp（真实 follow_up 载荷正向断言在 curated SEND-2，legacy 路由 topic 恒 null 不可达）。
   9. **v0.8.16 抽屉「完成」仅确认不发送（用户真机交互反馈）**：QaComposerSheet 右下角按钮文案「发送」→「完成」（testID `qa-followup-sheet-done`），点击仅同步草稿回父级预览/ref 并关抽屉，**绝不**触发 submit_batch/followUp；空草稿亦允许完成（不禁用）、移除「…后再发送」误导文案；ChoiceNoteSheet 核查已为「完成」仅保存备注关抽屉。底栏右下角「发送」为唯一最终提交入口（直发文字/图片/已选卡，不弹抽屉）。原「抽屉内发送 + sheetSendPendingRef/sheetSendAttempt + 落定自动关抽屉」状态机整体移除（死代码精简），curated/legacy 行为一致。保留 v0.8.15 全部修复（非受控 defaultValue+渲染期同步派生+resetSeq+ref 唯一权威+选图居左齐平）。回归 SHEET-1/INFLIGHT-MAIN/INFLIGHT-FAIL/DONE-LEGACY/DONE-IMAGES/DONE-EMPTY + Edge LIGHT/DARK/NATIVE/IMAGE/LEGACY 改「完成→底栏发送」链路，先红（b23e1d40）后绿。
   10. **v0.8.17 抽屉弹出即自动聚焦（用户真机体验反馈）**：QaComposerSheet/ChoiceNoteSheet 的 SDK TextInput `autoFocus={open && editable}` + 打开当次一次性 120ms `focus()` 兜底（宿主 Gorhom present 在 passive effect/动画期）；三条硬守卫：仅绑 open false→true（不绑 text/value）、已聚焦不重复 focus 不重挂（不破 IME）、open=false/editable=false 绝不聚焦、关闭/卸载 clearTimeout。宿主契约一手核验（v0.22.4）：plugins/react-native/modal.tsx:21-28/71-84、text-input.tsx:6-13、components/ui/text-input/sheet-aware.tsx:9-24、adaptive-modal-sheet.tsx:773-781/955-990、isolated-bottom-sheet-modal/index.tsx:269-272、visibility-tracker.ts:110-118/81-85。回归 AUTOFOCUS-1/2 + Edge AUTOFOCUS，先红（80321bb5）后绿。
+  11. **v0.8.17 返工#1 MF-01（120ms 窗口用户主动失焦被重抢）**：两抽屉增 `focusedInOpenRef`（渲染期 open 转换重置，早于 mount autoFocus 的 onFocus）；TextInput `onFocus` 一旦发生立即置 true 并当场 clearTimeout（串联外部 onFocus 不吞掉）；兜底回调仅当 `open&&editable&&!focusedInOpenRef&&!isFocused()` 才 focus 并置 true；关闭/卸载/不可编辑 clearTimeout。区分「首帧从未聚焦（需兜底）」与「已聚焦后用户 blur（绝不重抢）」。S-01：ui-doubles 状态化焦点（focus/onFocus 置 true、blur/onBlur 置 false、isFocused 真实反映；autoFocus 不自动施加模拟宿主 present 吞掉首帧）+ harness.textInputHandles 注册表；守卫3负向回归结构 AF-GUARD3-QA/NOTE + Edge AF-GUARD3（窗口内 blur 后 >180ms 不重抢、终态失焦）+ 正向 AF-FALLBACK（首帧未聚焦兜底仍一次）。先红（7eb855da 结构 2 fail/Edge AF-GUARD3 fail）后绿。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-1 抽屉 TextInput 非受控（v0.8.15 真机中文 IME）：无 value prop、defaultValue+稳定挂载，输入期间不重挂不回绑`
@@ -3635,6 +3636,10 @@
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-AUTOFOCUS-1 追问抽屉弹出即自动聚焦（autoFocus=open&&editable + 打开当次补 focus；v0.8.17）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-AUTOFOCUS-2 备注抽屉弹出即自动聚焦；不可编辑时绝不聚焦（v0.8.17）`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-AUTOFOCUS 抽屉弹出即聚焦无需二次点击（curated 追问 + 卡片备注；打字/删空不丢焦；v0.8.17）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-AF-GUARD3-QA 追问抽屉：打开已聚焦后 120ms 窗口内用户主动 blur，兜底绝不重抢（v0.8.17 返工#1 MF-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-AF-GUARD3-NOTE 备注抽屉：打开已聚焦后 120ms 窗口内用户主动 blur，兜底绝不重抢（v0.8.17 返工#1 MF-01）`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-AF-FALLBACK 首帧从未聚焦时 120ms 兜底仍正常触发一次 focus（v0.8.17 返工#1 正向保持）`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-AF-GUARD3 打开已聚焦后 120ms 窗口内用户主动 blur，兜底绝不重抢（curated+备注；MF-01）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-IME-4 备注抽屉删空稳定性守卫（首轮已满足）：defaultValue 保持打开初值、非受控`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-MF03-LATE 带图 unknown 待确认期间追加正文，迟到 sent 清理保留追加稿不重挂（v0.8.15 返工#1 MF-03）`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-SEND-LEGACY legacy 原生底栏右下角直发不弹抽屉 + sendDisabled 语义 + onPress 直接 followUp 源码契约（v0.8.15 返工#2 R2-S-02 加固）`
