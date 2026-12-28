@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.17（2026-12-28）
 
 ### R191 v0.8.17 抽屉弹出即自动聚焦（分支 fix/r191-v0817-sheet-autofocus，基线 v0.8.16=80321bb5）
 
