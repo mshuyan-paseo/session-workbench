@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as leaseErrors from "../../server/requirements/lease-errors";
 import { describeLeaseEnforcement, RequirementLeaseCoordinator } from "../../server/requirements/lease-coordinator";
-import type { LeaseBindingPolicy, LeasePlan } from "../../server/requirements/lease-binding";
+import { normalizeEnrolledAreaKey, type LeaseBindingPolicy, type LeasePlan } from "../../server/requirements/lease-binding";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { mapLeaseError, OwnerUnresolvedError, RequirementLeaseToolError } = leaseErrors;
@@ -107,11 +107,8 @@ describe("P1-09 返工#1 M5/M6/M7：错误投影封闭、OWNER_UNRESOLVED、DEGR
 
   it("M6 宿主 serverId/session/cwd/分支解析失败映射 LEASE_OWNER_UNRESOLVED + reason 枚举 + 不可重试", () => {
     const cases: Array<[unknown, string]> = [
-      [new Error("serverId unavailable"), "HOST_IDENTITY_UNAVAILABLE"],
-      [new Error("session unknown"), "SESSION_UNKNOWN"],
-      [new Error("cwd unavailable"), "BRANCH_UNRESOLVED"],
-      [new Error("branch unresolved"), "BRANCH_UNRESOLVED"],
       [new OwnerUnresolvedError("HOST_IDENTITY_UNAVAILABLE"), "HOST_IDENTITY_UNAVAILABLE"],
+      [new OwnerUnresolvedError("SESSION_UNKNOWN"), "SESSION_UNKNOWN"],
       [new OwnerUnresolvedError("BRANCH_UNRESOLVED"), "BRANCH_UNRESOLVED"],
     ];
     for (const [error, reason] of cases) {
@@ -122,6 +119,61 @@ describe("P1-09 返工#1 M5/M6/M7：错误投影封闭、OWNER_UNRESOLVED、DEGR
     }
     const direct = new OwnerUnresolvedError("NOT_A_REASON" as any);
     expect(direct.reason).toBe("SESSION_UNKNOWN");
+  });
+
+  it("M6-R2 仅 resolveOwner 的 catch 包装身份解析失败；普通无 code Error/TypeError 保持 LEASE_INTERNAL_ERROR(retryable:true)", () => {
+    // 边界建议2：对外通用投影不能把所有普通 Error 都误标为不可重试的身份故障。
+    for (const internal of [
+      new Error("serverId unavailable"), new Error("session unknown"), new TypeError("cannot read properties of undefined"),
+      new RangeError("internal bound"), new Error("unexpected internal failure"),
+    ]) {
+      const payload = mapLeaseError(internal, "qa-panel").toPayload();
+      expect(payload.leaseError.code, internal.stack).toBe("LEASE_INTERNAL_ERROR");
+      expect(payload.leaseError.retryable).toBe(true);
+      expect(Object.keys(payload.leaseError).sort()).toEqual(["code", "domainId", "retryable"]);
+      expect(payload.error).toContain("LEASE_INTERNAL_ERROR");
+      expect(payload.error).not.toContain("serverId");
+      expect(payload.error).not.toContain("TypeError");
+    }
+    // 只有身份解析 catch 专用包装才把其捕获的解析失败映射为 owner unresolved（显式 reason 优先，普通消息才分类）。
+    const wrap = (leaseErrors as any).mapOwnerResolutionError as ((error: unknown, domainId?: string) => InstanceType<typeof RequirementLeaseToolError>) | undefined;
+    expect(typeof wrap).toBe("function");
+    const cases: Array<[unknown, string]> = [
+      [new Error("serverId unavailable"), "HOST_IDENTITY_UNAVAILABLE"],
+      [new Error("session unknown"), "SESSION_UNKNOWN"],
+      [new Error("cwd unavailable"), "BRANCH_UNRESOLVED"],
+      [new Error("branch unresolved"), "BRANCH_UNRESOLVED"],
+      [new TypeError("agent.refresh unavailable"), "SESSION_UNKNOWN"],
+      [new OwnerUnresolvedError("BRANCH_UNRESOLVED"), "BRANCH_UNRESOLVED"],
+    ];
+    for (const [error, reason] of cases) {
+      const payload = wrap!(error, "qa-panel").toPayload();
+      expect(payload.leaseError).toMatchObject({ code: "LEASE_OWNER_UNRESOLVED", retryable: false, domainId: "qa-panel", reason });
+      expect(Object.keys(payload.leaseError).sort()).toEqual(["code", "domainId", "reason", "retryable"]);
+    }
+    // 已被下层规范化的显式租约错误经 owner catch 不降级/不改写。
+    const explicit = new RequirementLeaseToolError("LEASE_AUTHORITY_UNAVAILABLE", true, "LEASE_AUTHORITY_UNAVAILABLE：fix", { domainId: "qa-panel" });
+    expect(wrap!(explicit, "qa-panel")).toBe(explicit);
+  });
+
+  it("M1-9 规范化前后剥离 Default_Ignorable/Cf/Mn/Me/Cc 并 NFKC；不误伤中英文合法字符，仅用于比较", () => {
+    const clean: Array<[string, string]> = [
+      ["session-workbench", "session-workbench"],
+      ["  SESSION-WorkBench  ", "session-workbench"],
+      ["ｓｅｓｓｉｏｎ－ｗｏｒｋｂｅｎｃｈ", "session-workbench"],
+      ["问答面板", "问答面板"], ["QA 面板", "qa 面板"], ["docs-only", "docs-only"], ["文档区", "文档区"],
+      ["café", "café"], ["naïve", "naïve"], ["版本 v2.0", "版本 v2.0"],
+    ];
+    for (const [input, expected] of clean) expect(normalizeEnrolledAreaKey(input), JSON.stringify(input)).toBe(expected);
+    for (const marker of ["\uFE0F", "\uFE00", "\u{E0100}", "\u034F", "\u180B", "\u180C", "\u180D", "\u3164", "\u115F", "\u1160", "\u{E0001}", "\u{E0041}", "\u202E", "\u2066", "\u2069", "\u061C", "\u200B", "\u2060", "\uFEFF", "\u00AD"]) {
+      expect(normalizeEnrolledAreaKey(`session-workbench${marker}`), JSON.stringify(marker)).toBe("session-workbench");
+      expect(normalizeEnrolledAreaKey(`问答面板${marker}`)).toBe("问答面板");
+      expect(normalizeEnrolledAreaKey(`session-workbench\uFE0F${marker}\u034F`)).toBe("session-workbench");
+    }
+    // 存储原值不受规范化影响（纯函数只返回比较键）。
+    const stored = "session-workbench\uFE0F";
+    expect(normalizeEnrolledAreaKey(stored)).toBe("session-workbench");
+    expect(stored).toBe("session-workbench\uFE0F");
   });
 
   it("M7 DEGRADED 只读视图只暴露脱敏错误码和计数，不冒充 protected/ENFORCED", () => {

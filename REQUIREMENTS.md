@@ -3558,6 +3558,11 @@
   - `tests/requirements/p1-09-rework-unit.test.ts` :: `M9-comp 多域部分获取：按获取顺序的逆序补偿已新取域、保留预占有域，不写本地`
   - `tests/requirements/p1-09-rework-unit.test.ts` :: `M9-pending 补偿遇 PENDING：错误回报 PENDING、不写本地、补偿仍逆序尝试全部新取域`
   - `tests/requirements/p1-09-rework-unit.test.ts` :: `M8-回执 ALREADY_LOST 保留原语义并带 warning，绝不报成 RELEASED`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M1-8 Default_Ignorable 变体（Mn/Cf/Lo 填充符/tag/bidi）新建、更新、直接推进全部 DOMAIN_REQUIRED 零写零租约`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M7-2 权威断开→degraded→TTL 内缓存命中 REUSED 写盘成功→立即 list 仍 degraded→恢复 renewed 才 protected`
+  - `tests/requirements/p1-09-rework-integration.test.ts` :: `M2-5 跨会话同域 deferred 不互盖：A 故障期归档 + B 故障期关闭旧本地绑定，恢复后仍按 A 的 SESSION_ARCHIVED 补发墓碑`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M6-R2 仅 resolveOwner 的 catch 包装身份解析失败；普通无 code Error/TypeError 保持 LEASE_INTERNAL_ERROR(retryable:true)`
+  - `tests/requirements/p1-09-rework-unit.test.ts` :: `M1-9 规范化前后剥离 Default_Ignorable/Cf/Mn/Me/Cc 并 NFKC；不误伤中英文合法字符，仅用于比较`
 - 说明：红基线/绿证据、P1-08 补充项红绿、49 条收编全绿、全套门禁与真机实测证据位于仓外 `artifacts/v14-phase1/p1-09/evidence/`，报告 `artifacts/v14-phase1/p1-09/report-p1-09.md`；证据不入 Git。实现分支 `feat/p1-09-requirement-lease` 基于 v0.8.12 `388acb7c`，只推特性分支，不发版不打 tag 不碰 main/dev。
 
 ## 非目标与显式取舍

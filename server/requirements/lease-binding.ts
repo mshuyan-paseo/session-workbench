@@ -12,13 +12,18 @@ const DOMAIN_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 /**
  * M1：入列 area 比较的唯一规范化（只用于比较，绝不写回存储的 area）。
- * NFKC + 去零宽/不可见格式字符（Cf、U+200B–U+200D、U+2060、U+FEFF）+ trim + 小写折叠。
+ * 返工 #2 M1：先剥离 Unicode Default_Ignorable_Code_Point 及不可见格式/组合/控制符，
+ * 再 NFKC，再剥离一次（NFKC 可能产生新的可忽略/组合码点）+ trim + 小写折叠。
+ * 覆盖 variation selectors(U+FE00–FE0F/U+E0100…)、CGJ(U+034F)、蒙古自由变体(U+180B–180D)、
+ * 韩文填充(U+115F/1160/U+3164)、tags/bidi/既有零宽等；不做字符黑名单。
  */
 export function normalizeEnrolledAreaKey(value: string | undefined | null): string {
   if (typeof value !== "string") return "";
+  const invisible = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Mn}\p{Me}\p{Cc}]/gu;
   return value
+    .replace(invisible, "")
     .normalize("NFKC")
-    .replace(/[\p{Cf}\u200B-\u200D\u2060\uFEFF]/gu, "")
+    .replace(invisible, "")
     .trim()
     .toLowerCase();
 }

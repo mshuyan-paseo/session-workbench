@@ -204,6 +204,21 @@ function ownerUnresolvedError(reason: OwnerUnresolvedReason, domainId?: string):
   return new RequirementLeaseToolError("LEASE_OWNER_UNRESOLVED", false, `LEASE_OWNER_UNRESOLVED：${text}，无法安全确定租约负责人，本次未写入；请修复宿主上下文后重试。`, { domainId, reason });
 }
 
+/**
+ * 返工 #2 建议2：仅用于 resolveOwner 的 catch。身份解析调用抛出的普通 Error/TypeError 都发生在这个路径，
+ * 在这里分类成 LEASE_OWNER_UNRESOLVED；通用 mapLeaseError 绝不把普通内部 Error 猜成身份故障。
+ */
+export function mapOwnerResolutionError(error: unknown, domainId?: string): RequirementLeaseToolError {
+  if (error instanceof RequirementLeaseToolError) return error;
+  if (error instanceof OwnerUnresolvedError || (error as { code?: unknown } | null)?.code === "LEASE_OWNER_UNRESOLVED") {
+    return ownerUnresolvedError(classifyOwnerFailure(error), domainId);
+  }
+  if ((error as { code?: unknown } | null)?.code && typeof (error as { code?: unknown }).code === "string") {
+    return mapLeaseError(error, domainId);
+  }
+  return ownerUnresolvedError(classifyOwnerFailure(error), domainId);
+}
+
 function guidanceForHolder(holder: LeaseOwnerView | undefined, domainId: string | undefined): string {
   const d = domainId ?? holder?.domainId ?? "该域";
   const who = holder?.sessionId ? `会话 ${holder.sessionId}` : "另一活跃会话";
@@ -224,8 +239,6 @@ export function mapLeaseError(error: unknown, domainId?: string): RequirementLea
   if (error instanceof OwnerUnresolvedError || (error as { code?: unknown } | null)?.code === "LEASE_OWNER_UNRESOLVED") {
     return ownerUnresolvedError(classifyOwnerFailure(error), domainId);
   }
-  const isPlainError = error instanceof Error && typeof (error as { code?: unknown }).code !== "string";
-  if (isPlainError) return ownerUnresolvedError(classifyOwnerFailure(error), domainId);
   const e = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
   const code = typeof e.code === "string" ? e.code : "UNKNOWN";
   const details = (e.details && typeof e.details === "object" && !Array.isArray(e.details) ? e.details : {}) as Record<string, unknown>;

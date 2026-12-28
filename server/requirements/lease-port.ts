@@ -4,7 +4,7 @@
  * 不暴露任何 P0/管理方法，不暴露 includeCapabilities/listLeases/record。
  */
 import type { LeaseBindingPolicy } from "./lease-binding.ts";
-import { cleanLeaseText, mapLeaseError, RequirementLeaseToolError } from "./lease-errors.ts";
+import { cleanLeaseText, mapLeaseError, mapOwnerResolutionError, RequirementLeaseToolError } from "./lease-errors.ts";
 
 export interface HostOwner { hostId: string; serverId: string; sessionId: string; branch: string; }
 export type LeaseEnforcementState = "ENFORCED" | "DEGRADED" | "HOST_POLICY_INVALID" | "DISABLED_BY_POLICY" | "UNENROLLED";
@@ -120,7 +120,8 @@ export function createRequirementLeasePort(deps: LeasePortDeps): RequirementLeas
     try {
       owner = await deps.resolveOwner(agentId);
     } catch (error) {
-      throw mapLeaseError(error, domainId);
+      // 返工 #2 建议2：只有 owner 解析 catch 路径把失败归为身份不可解析；通用 mapLeaseError 不吞普通内部 Error。
+      throw mapOwnerResolutionError(error, domainId);
     }
     if (deps.isRecovered && !deps.isRecovered()) {
       throw new RequirementLeaseToolError("LEASE_AUTHORITY_UNAVAILABLE", true, "LEASE_AUTHORITY_UNAVAILABLE：租约权威恢复尚未成功，已失败关闭且整批未写入，可稍后重试。", { domainId, reason: "REMOTE_UNAVAILABLE", retryAfterMs: 2000 });
@@ -134,7 +135,8 @@ export function createRequirementLeasePort(deps: LeasePortDeps): RequirementLeas
         // Branch drift is not silently adopted under an old owner record; require explicit re-acquire.
         throw new RequirementLeaseToolError("LEASE_STALE", false, "LEASE_STALE：当前分支与租约登记不一致，请重新确认负责关系。", { domainId, reason: "OWNER_MISMATCH" });
       }
-      deps.onAuthorityOk?.();
+      // 返工 #2 M7：缓存命中 REUSED 只证明本地 TTL 仍开；revalidateWriteGate 在权威不可达时也返回 true。
+      // 此处不得清除 degraded，仅 renewed/新 acquire/真实 release 等实际权威成功才调用 onAuthorityOk。
       return toView(tracked, true);
     }
     try {

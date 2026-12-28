@@ -521,3 +521,116 @@ describe("P1-09 返工#1 M6/M8/M9：错误契约、墓碑原因、释放回执�
     } finally { await f.dispose(); }
   }, 60000);
 });
+
+describe("P1-09 返工#2：Unicode 默认可忽略字符根治 / DEGRADED 不被缓存复用洗白 / 跨会话 deferred 隔离", () => {
+  it("M1-8 Default_Ignorable 变体（Mn/Cf/Lo 填充符/tag/bidi）新建、更新、直接推进全部 DOMAIN_REQUIRED 零写零租约", async () => {
+    const f = await setup();
+    try {
+      const c = f.current;
+      const legacy = await c.callUpsert("agent-b", [{ title: "B先登记未入列区", area: "docs-only" }]);
+      expect(legacy.isError).toBeUndefined();
+      const docBefore = JSON.stringify(f.paseo.readDoc("agent-b"));
+      const writesBefore = f.paseo.calls.setMetadata.length;
+      // 非 Cf 的默认可忽略码点（Variation Selectors/CGJ/蒙古自由变体/韩文填充/补充变体），以及 tag/bidi/既有零宽。
+      const invisible = [
+        "\uFE0F", "\uFE00", "\uFE01", "\uFE0E", "\u{E0100}", "\u034F",
+        "\u180B", "\u180C", "\u180D", "\u180E", "\u180F",
+        "\u3164", "\u115F", "\u1160", "\u17B4", "\u2065",
+        "\u{E0001}", "\u{E0020}", "\u{E0041}", "\u{E007F}",
+        "\u202A", "\u202B", "\u202C", "\u202D", "\u202E", "\u2066", "\u2067", "\u2068", "\u2069", "\u061C", "\u200E", "\u200F",
+        "\u200B", "\u200C", "\u200D", "\u2060", "\uFEFF", "\u00AD",
+      ];
+      for (const marker of invisible) {
+        const area = `session-workbench${marker}`;
+        const label = [...marker].map(ch => `U+${ch.codePointAt(0)!.toString(16).toUpperCase()}`).join("+");
+        const directPending = await c.callUpsert("agent-b", [{ title: `新建pending ${label}`, area }]);
+        expect(directPending.isError, `new pending ${label}`).toBe(true);
+        expect(directPending.structuredContent.leaseError.code, `new pending ${label}`).toBe("DOMAIN_REQUIRED");
+        expect(directPending.structuredContent.leaseError.options).toEqual([{ domain: "qa-panel", description: "问答面板" }]);
+        const directProgress = await c.callUpsert("agent-b", [{ title: `直接推进 ${label}`, area, status: "in_progress" }]);
+        expect(directProgress.isError, `new direct in_progress ${label}`).toBe(true);
+        expect(directProgress.structuredContent.leaseError.code, `new direct in_progress ${label}`).toBe("DOMAIN_REQUIRED");
+        const advance = await c.callUpsert("agent-b", [{ id: "R1", area, status: "in_progress", detail: `B继续推进重复需求 ${label}`, changeNote: "返工2不可见字符" }]);
+        expect(advance.isError, `update/advance ${label}`).toBe(true);
+        expect(advance.structuredContent.leaseError.code, `update/advance ${label}`).toBe("DOMAIN_REQUIRED");
+        expect(JSON.stringify(f.paseo.readDoc("agent-b")), `zero write ${label}`).toBe(docBefore);
+        expect(f.paseo.calls.setMetadata.length, `zero metadata write ${label}`).toBe(writesBefore);
+        expect(leaseRefs(f.bare), `zero lease calls ${label}`).toEqual([]);
+      }
+      // 若多个不可见字符混用，仍按同一入列键整批拒绝；真中文/英文未入列 area 仍正常走旧行为。
+      const combo = await c.callUpsert("agent-b", [{ title: "混合不可见", area: "session-workbench\uFE0F\u034F\u3164\u202E" }]);
+      expect(combo.isError).toBe(true);
+      expect(combo.structuredContent.leaseError.code).toBe("DOMAIN_REQUIRED");
+      const chineseOutside = await c.callUpsert("agent-b", [{ title: "中文合法未入列区", area: "文档区" }]);
+      expect(chineseOutside.isError, JSON.stringify(chineseOutside)).toBeUndefined();
+      expect(f.paseo.readDoc("agent-b")!.items[1]!.area).toBe("文档区");
+      expect(leaseRefs(f.bare)).toEqual([]);
+    } finally { await f.dispose(); }
+  }, 60000);
+
+  it("M7-2 权威断开→degraded→TTL 内缓存命中 REUSED 写盘成功→立即 list 仍 degraded→恢复 renewed 才 protected", async () => {
+    const f = await setup({ autoStart: true, renewIntervalMs: 200 });
+    try {
+      const c = f.current;
+      let r = await c.callUpsert("agent-a", [{ title: "缓存复用不洗白", area: "session-workbench", domain: "qa-panel", status: "in_progress" }]);
+      expect(r.isError).toBeUndefined();
+      expect((await c.callList("agent-a")).structuredContent.leaseEnforcement).toMatchObject({ state: "protected", reason: "ENFORCED" });
+      const off = `${f.bare}.off`;
+      renameSync(f.bare, off);
+      let beforeWrite: any = null;
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        beforeWrite = (await c.callList("agent-a")).structuredContent.leaseEnforcement;
+        if (beforeWrite?.state === "degraded") break;
+        await sleep(100);
+      }
+      expect(beforeWrite).toMatchObject({ state: "degraded", reason: "AUTHORITY_UNREACHABLE", protectedDomains: [] });
+      // 仍然离线；本地 TTL 内缓存复用允许写，但这一成功不构成权威可达证据。
+      r = await c.callUpsert("agent-a", [{ id: "R1", detail: "故障期间本地缓存写入" }]);
+      expect(r.isError, JSON.stringify(r)).toBeUndefined();
+      expect(r.structuredContent.leaseActions).toEqual([expect.objectContaining({ domainId: "qa-panel", action: "REUSED" })]);
+      expect(f.paseo.readDoc("agent-a")!.items[0]!.detail).toBe("故障期间本地缓存写入");
+      const afterWrite = (await c.callList("agent-a")).structuredContent.leaseEnforcement;
+      expect(afterWrite).toMatchObject({ state: "degraded", reason: "AUTHORITY_UNREACHABLE", protectedDomains: [] });
+      expect(afterWrite.failureCount).toBeGreaterThanOrEqual(1);
+      expect(Object.keys(afterWrite).sort()).toEqual(["failureCount", "protectedDomains", "reason", "state"]);
+      renameSync(off, f.bare);
+      let healthy: any = null;
+      const deadline2 = Date.now() + 15_000;
+      while (Date.now() < deadline2) {
+        healthy = (await c.callList("agent-a")).structuredContent.leaseEnforcement;
+        if (healthy?.state === "protected") break;
+        await sleep(100);
+      }
+      expect(healthy).toEqual({ state: "protected", reason: "ENFORCED", protectedDomains: ["qa-panel"] });
+    } finally { await f.dispose(); }
+  }, 90000);
+
+  it("M2-5 跨会话同域 deferred 不互盖：A 故障期归档 + B 故障期关闭旧本地绑定，恢复后仍按 A 的 SESSION_ARCHIVED 补发墓碑", async () => {
+    const f = await setup({ autoStart: true, renewIntervalMs: 220 });
+    try {
+      let c = f.current;
+      const a = await c.callUpsert("agent-a", [{ title: "A持有并将在故障期归档", area: "session-workbench", domain: "qa-panel", status: "in_progress" }]);
+      expect(a.isError).toBeUndefined();
+      f.alive.add("agent-a");
+      // B 是另一会话，账本里也有一条本地开放 qa-panel 旧绑定，但它不是权威持有者。
+      const now = Date.now();
+      f.paseo.seedDoc("agent-b", {
+        version: 1, agentId: "agent-b", nextSeq: 2, archivedAt: null, updatedAt: now,
+        items: [{ id: "R1", title: "B旧本地绑定", detail: "", status: "in_progress", revision: 1, area: "session-workbench", domain: "qa-panel", createdAt: now, updatedAt: now }],
+      } as any);
+      const off = `${f.bare}.off`;
+      renameSync(f.bare, off);
+      c = await f.restart();
+      await c.fireArchive("agent-a");
+      expect(f.paseo.readDoc("agent-a")!.archivedAt).not.toBeNull();
+      // 故障期 B 面板关闭：B 的 deferRelease(qa-panel,B,REQUIREMENT_CLOSED_DONE_PANEL) 不得覆盖 A 的归档意向。
+      const closed = await c.setStatus("agent-b", "R1", "done");
+      expect(closed.items[0]!.status).toBe("done");
+      renameSync(off, f.bare);
+      const released = await waitFor(() => showLease(f.bare), lease => lease?.state === "RELEASED", 20_000);
+      expect(released.releaseReason).toContain("SESSION_ARCHIVED");
+      expect(released.owner.sessionId).toBe("agent-a");
+    } finally { await f.dispose(); }
+  }, 90000);
+});

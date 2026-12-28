@@ -367,46 +367,61 @@ export class LeaseAgent {
     if (this.pendingReleases.has(domainId)) {
       return { domainId, status: 'PENDING', code: this.pendingReleases.get(domainId).lastErrorCode };
     }
-    const existing = this.deferredReleases.get(domainId);
-    if (existing && existing.sessionId === sessionId) {
+    // 返工 #2 建议1：按 (domainId, sessionId) 分桶保存，别会话同域意向绝不覆盖本会话原因。
+    let bySession = this.deferredReleases.get(domainId);
+    if (!bySession) {
+      bySession = new Map();
+      this.deferredReleases.set(domainId, bySession);
+    }
+    const existing = bySession.get(sessionId);
+    if (existing) {
       existing.reason = cleanReason;
       existing.updatedAtMs = this._now();
       return { domainId, status: 'PENDING', code: 'RECOVERY_UNAVAILABLE' };
     }
-    this.deferredReleases.set(domainId, {
+    bySession.set(sessionId, {
       domainId, sessionId, reason: cleanReason, queuedAtMs: this._now(), updatedAtMs: this._now(),
     });
-    this._emit('release_deferred', { domainId, reason: cleanReason });
+    this._emit('release_deferred', { domainId, sessionId, reason: cleanReason });
     return { domainId, status: 'PENDING', code: 'RECOVERY_UNAVAILABLE' };
   }
 
   /** M2: after a successful capability restore, flush deferred tombstone intents (tracked or zombie). */
   getDeferredReleaseReason(domainId, sessionId) {
-    const intent = this.deferredReleases.get(domainId);
-    return intent && intent.sessionId === sessionId ? intent.reason : null;
+    return this.deferredReleases.get(domainId)?.get(sessionId)?.reason ?? null;
+  }
+
+  _deleteDeferredRelease(domainId, sessionId) {
+    const bySession = this.deferredReleases.get(domainId);
+    if (!bySession) return;
+    bySession.delete(sessionId);
+    if (bySession.size === 0) this.deferredReleases.delete(domainId);
   }
 
   async applyDeferredReleases(nowMs = this._now()) {
     const outcomes = [];
-    for (const [domainId, intent] of [...this.deferredReleases.entries()]) {
-      const entry = this.leases.get(domainId);
-      if (!entry || entry.inactive || entry.lost) {
-        this.deferredReleases.delete(domainId);
-        outcomes.push({ domainId, status: 'ALREADY_LOST', reason: intent.reason });
-        continue;
+    for (const [domainId, bySession] of [...this.deferredReleases.entries()]) {
+      for (const [sessionId, intent] of [...bySession.entries()]) {
+        const entry = this.leases.get(domainId);
+        if (!entry || entry.inactive || entry.lost) {
+          this._deleteDeferredRelease(domainId, sessionId);
+          outcomes.push({ domainId, sessionId, status: 'ALREADY_LOST', reason: intent.reason });
+          continue;
+        }
+        if (entry.record.owner.hostId !== this.hostId || entry.record.owner.sessionId !== sessionId) {
+          // 其它会话同域的意向独立保留到各自处理；只有与真实 tracked owner 不符的这一条报 ALREADY_LOST。
+          this._deleteDeferredRelease(domainId, sessionId);
+          outcomes.push({ domainId, sessionId, status: 'ALREADY_LOST', reason: intent.reason, code: 'OWNER_MISMATCH' });
+          continue;
+        }
+        this._deleteDeferredRelease(domainId, sessionId);
+        entry.inactive = true;
+        this._closeGate(domainId, 'LOCAL_SESSION_ENDED', { nowMs, sessionId, releaseReason: intent.reason });
+        const out = await this._releaseEntry(entry, intent.reason);
+        if (out.status === 'RELEASED') outcomes.push({ domainId, sessionId, status: 'RELEASED', reason: intent.reason, alreadyReleased: Boolean(out.alreadyReleased) });
+        else if (out.status === 'QUEUED') outcomes.push({ domainId, sessionId, status: 'PENDING', reason: intent.reason, code: out.code });
+        else outcomes.push({ domainId, sessionId, status: 'ALREADY_LOST', reason: intent.reason, code: out.code ?? 'UNKNOWN' });
       }
-      if (entry.record.owner.hostId !== this.hostId || entry.record.owner.sessionId !== intent.sessionId) {
-        this.deferredReleases.delete(domainId);
-        outcomes.push({ domainId, status: 'ALREADY_LOST', reason: intent.reason, code: 'OWNER_MISMATCH' });
-        continue;
-      }
-      this.deferredReleases.delete(domainId);
-      entry.inactive = true;
-      this._closeGate(domainId, 'LOCAL_SESSION_ENDED', { nowMs, sessionId: intent.sessionId, releaseReason: intent.reason });
-      const out = await this._releaseEntry(entry, intent.reason);
-      if (out.status === 'RELEASED') outcomes.push({ domainId, status: 'RELEASED', reason: intent.reason, alreadyReleased: Boolean(out.alreadyReleased) });
-      else if (out.status === 'QUEUED') outcomes.push({ domainId, status: 'PENDING', reason: intent.reason, code: out.code });
-      else outcomes.push({ domainId, status: 'ALREADY_LOST', reason: intent.reason, code: out.code ?? 'UNKNOWN' });
     }
     return outcomes;
   }
@@ -489,7 +504,7 @@ export class LeaseAgent {
       attempts: item.attempts,
       lastErrorCode: item.lastErrorCode,
     }));
-    const deferred = [...this.deferredReleases.values()].map((item) => ({
+    const deferred = [...this.deferredReleases.values()].flatMap((bySession) => [...bySession.values()].map((item) => ({
       domainId: item.domainId,
       sessionId: item.sessionId,
       reason: item.reason,
@@ -497,7 +512,7 @@ export class LeaseAgent {
       attempts: 0,
       lastErrorCode: 'RECOVERY_UNAVAILABLE',
       deferred: true,
-    }));
+    })));
     return [...queued, ...deferred];
   }
 
@@ -596,8 +611,7 @@ export class LeaseAgent {
     const skipped = [];
     for (const status of statuses) {
       const record = status.record;
-      const deferredIntent = this.deferredReleases.get(record.domainId);
-      const matchingDeferred = deferredIntent && deferredIntent.sessionId === record.owner.sessionId ? deferredIntent : null;
+      const matchingDeferred = this.deferredReleases.get(record.domainId)?.get(record.owner.sessionId) ?? null;
       if (!ACTIVE_NORMAL_STATES.includes(record.state) || record.purpose !== 'NORMAL') {
         if (record.pausedOwner && record.pausedOwner.hostId === this.hostId) {
           skipped.push({ domainId: record.domainId, reason: 'PAUSED_RESERVATION_NOT_MANAGED_BY_RECOVERY' });
@@ -633,7 +647,7 @@ export class LeaseAgent {
           reason: zombieReason,
           nowMs,
         });
-        if (matchingDeferred) this.deferredReleases.delete(record.domainId);
+        if (matchingDeferred) this._deleteDeferredRelease(record.domainId, record.owner.sessionId);
         releasedZombies.push(result.record);
         this._emit('zombie_released', {
           domainId: record.domainId,
@@ -654,7 +668,7 @@ export class LeaseAgent {
             lastErrorCode: code,
             lastAttemptAtMs: nowMs,
           });
-          if (matchingDeferred) this.deferredReleases.delete(record.domainId);
+          if (matchingDeferred) this._deleteDeferredRelease(record.domainId, record.owner.sessionId);
           skipped.push({ domainId: record.domainId, reason: 'ZOMBIE_RELEASE_QUEUED', code });
           this._emit('zombie_release_queued', { domainId: record.domainId, code });
         }
