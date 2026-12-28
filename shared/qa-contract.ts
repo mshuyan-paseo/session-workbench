@@ -603,7 +603,9 @@ export interface QaOutboxRecoveryResolution {
  * compensated/superseded by later jobs.
  *  - server canonicalization uses the default sent-only witnesses (queued/failed never resolve a failed draft);
  *  - the client passes includeUnsent:true so an in-flight retry/edited resend hides only the pieces it replaces;
- *  - full replacement: same messageId, same wire payloadHash, or overlapping cardIds -> whole failed job covered;
+ *  - full replacement: same messageId, overlapping cardIds, or (same wire payloadHash AND same followTopicId AND
+ *    witness.createdAt >= failedJob.failedAt) -> whole failed job covered; identical bytes on another topic or a
+ *    success created before the failure never back-compensate a later failure;
  *  - annotations: covered one-by-one by a witness carrying the same locator key (no question/quote comparison);
  *  - followText: covered by a witness on the same followTopicId created at/after failedAt that carried followText
  *    (including an edited resend on the same topic, matching v0.8.17) or a legacy pure-text witness without annotations.
@@ -633,7 +635,10 @@ export function resolveQaOutboxRecovery(
   for (const witness of witnesses) {
     const witnessPayloadHash = outboxPayloadHashOf(witness);
     const sameMessageId = witness.messageId === failedJob.messageId;
-    const samePayload = failedPayloadHash !== undefined && witnessPayloadHash !== undefined && failedPayloadHash === witnessPayloadHash;
+    const samePayload = failedPayloadHash !== undefined && witnessPayloadHash !== undefined
+      && failedPayloadHash === witnessPayloadHash
+      && (witness.followTopicId ?? "") === (failedJob.followTopicId ?? "")
+      && witness.createdAt >= (failedJob.failedAt ?? failedJob.createdAt);
     const cardOverlap = failedJob.cardIds.length > 0 && witness.cardIds.some(id => failedJob.cardIds.includes(id));
     if (sameMessageId || samePayload || cardOverlap) {
       fullCoverAt = Math.max(fullCoverAt ?? 0, witnessTime(witness));
@@ -700,22 +705,31 @@ export function resolveQaOutboxRecovery(
   };
 }
 
-/** Client-side compensation check: an older sent job with the same messageId and byte-identical payload proves delivery. */
-export function isQaOutboxFailedCompensatedByOlderSent(failedJob: QaOutboxJob, allJobs: readonly QaOutboxJob[]): boolean {
-  if (failedJob.status !== "failed") return false;
+/**
+ * R203 rework #2: single authority for reverse compensation by an OLDER sent job (`order < failedJob.order`).
+ * An older sent record with the same messageId and byte-identical payload proves the newer failed attempt was
+ * already delivered. Shared by the client recovery guard and server canonicalization so both can never drift.
+ */
+export function findOlderSentCompensatingJob(failedJob: QaOutboxJob, allJobs: readonly QaOutboxJob[]): QaOutboxJob | undefined {
+  if (failedJob.status !== "failed") return undefined;
   const failedHash = outboxPayloadHashOf(failedJob);
   for (const other of allJobs) {
     if (other.status !== "sent" || other.order >= failedJob.order) continue;
     if (other.messageId !== failedJob.messageId) continue;
     const otherHash = outboxPayloadHashOf(other);
     if (failedHash !== undefined && otherHash !== undefined) {
-      if (failedHash === otherHash) return true;
+      if (failedHash === otherHash) return other;
       continue;
     }
     if (typeof other.queuedPayloadText === "string" && typeof failedJob.queuedPayloadText === "string"
-      && other.queuedPayloadText === failedJob.queuedPayloadText) return true;
+      && other.queuedPayloadText === failedJob.queuedPayloadText) return other;
   }
-  return false;
+  return undefined;
+}
+
+/** Client-side compensation check: an older sent job with the same messageId and byte-identical payload proves delivery. */
+export function isQaOutboxFailedCompensatedByOlderSent(failedJob: QaOutboxJob, allJobs: readonly QaOutboxJob[]): boolean {
+  return findOlderSentCompensatingJob(failedJob, allJobs) !== undefined;
 }
 
 /**
@@ -794,7 +808,9 @@ function withPrunedFailedRecovery(job: QaOutboxJob, resolution: QaOutboxRecovery
  * R203 canonical outbox projection used by every persistence write:
  *  1. backfill missing compact hashes on every legacy job from its still-present fat fields;
  *  2. slim every sent job (deriving annotation locator keys/followText hash before stripping recovery);
- *  3. atomically compensate/supersede earlier failed recoveries against sent witnesses (partial pruning or resolved tombstone);
+ *  3. atomically compensate/supersede earlier failed recoveries against sent witnesses: first reverse compensation by an
+ *     older sent job with the same messageId + byte-identical payload, then later sent-witness coverage (partial pruning
+ *     or resolved tombstone); both happen BEFORE the bounded 12-item trimming below;
  *  4. retain only the most recent bounded sent summaries. queued/failed jobs are never evicted by this cap.
  */
 export function canonicalizeQaOutboxDoc(doc: QaOutboxDoc): QaOutboxDoc {
@@ -806,6 +822,10 @@ export function canonicalizeQaOutboxDoc(doc: QaOutboxDoc): QaOutboxDoc {
     if (job.status === "sent") return witnesses[index]!;
     if (job.status !== "failed") return job;
     if (job.recoveryResolvedAt !== undefined) return slimResolvedFailedJob(job, job.recoveryResolvedAt);
+    // R2-MF-01: older sent proof must be consumed atomically even when 12-item trimming is about to evict that sent job.
+    // resolveQaOutboxRecovery only inspects later-order witnesses, so check the reverse direction first with the shared helper.
+    const olderSent = findOlderSentCompensatingJob(job, witnesses);
+    if (olderSent) return slimResolvedFailedJob(job, olderSent.sentAt ?? job.failedAt ?? doc.updatedAt);
     const resolution = resolveQaOutboxRecovery(job, witnesses, { includeUnsent: false });
     if (resolution.resolved) return slimResolvedFailedJob(job, resolution.resolvedAt ?? doc.updatedAt);
     if (resolution.recovery && (resolution.changed === true || JSON.stringify(resolution.recovery) !== JSON.stringify(job.recovery))) {

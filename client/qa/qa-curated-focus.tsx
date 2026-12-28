@@ -1081,10 +1081,16 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
             try {
               let origins = recoveredAnnotationOrigins.get(annotationSession);
               if (!origins) { origins = new Map<string, string>(); recoveredAnnotationOrigins.set(annotationSession, origins); }
+              // R203 rework #2 (R2-MF-03): AnnotationStore allows several different-question notes on the SAME anchor.
+              // The per-anchor local occurrence keeps their provenance ids distinct while staying stable when other
+              // anchors are partially pruned (index shift) or any question text is edited.
+              const anchorCounts = new Map<string, number>();
               for (let index = 0; index < recovery.annotations!.length; index += 1) {
                 const item = recovery.annotations![index]!;
-                // Stable anchor locator identity survives partial pruning (index shift) and question edits.
-                const originId = `${job.jobId}:${qaAnnotationLocatorKey(item.anchor)}`;
+                const anchorKey = qaAnnotationLocatorKey(item.anchor);
+                const occurrence = anchorCounts.get(anchorKey) ?? 0;
+                anchorCounts.set(anchorKey, occurrence + 1);
+                const originId = `${job.jobId}:${anchorKey}:${occurrence}`;
                 const draftsNow = annotationSession.store.drafts(annotationScope);
                 const activeIds = new Set(draftsNow.map(note => note.id));
                 for (const noteId of [...origins.keys()]) if (!activeIds.has(noteId)) origins.delete(noteId);

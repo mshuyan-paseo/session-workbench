@@ -622,10 +622,19 @@ test("R203-R1-MF-04 旧胖 sent 缺 payloadHash 瘦身后回填：仍按同键�
     assert.equal("queuedPayloadText" in sentJob, false);
     assert.equal(failedJob.status, "failed");
     assert.equal(failedJob.payloadHash, sha256(text), "旧 failed 也应回填 payloadHash 保持同键同字节可比较");
-    assert.equal(failedJob.recovery.followText, text, "真实更晚 failed 恢复稿保留（由更早同键 sent 补偿抑制回灌）");
+    // R203 rework #2 (R2-MF-01): backfill-first + shared findOlderSentCompensatingJob now atomically tombstones the
+    // newer failed record during the same canonical heal instead of leaving the fat recovery for the client to hide.
+    assert.equal(typeof failedJob.recoveryResolvedAt, "number", "旧胖 sent 回填 payloadHash 后服务端 canonical 反向补偿较新 failed 为墓碑");
+    assert.equal(failedJob.recoveryResolvedAt, sentJob.sentAt, "墓碑消解时刻取更早 sent.sentAt");
+    assert.equal("recovery" in failedJob, false, "已消解 failed 不保留恢复稿");
+    assert.equal("queuedPayloadText" in failedJob, false, "已消解 failed 不保留线缆载荷");
+    assert.equal("topicEffects" in failedJob, false, "已消解 failed 不保留主题快照");
     const mod: any = await import("../../shared/qa-contract.ts");
     assert.equal(typeof mod.isQaOutboxFailedCompensatedByOlderSent, "function", "客户端共享补偿判定必须存在");
     assert.equal(mod.isQaOutboxFailedCompensatedByOlderSent(failedJob, healed.jobs), true, "旧胖 sent 回填 payloadHash 后仍正确抑制更晚 failed 稿回灌");
+    const tombstoneView = mod.resolveQaOutboxRecovery(failedJob, healed.jobs, { includeUnsent: true });
+    assert.equal(tombstoneView.resolved, true);
+    assert.equal(tombstoneView.recovery, undefined, "服务端墓碑使客户端零可回灌内容");
     const olderSentNoHash = { ...sentJob, payloadHash: undefined, queuedPayloadText: undefined };
     assert.equal(mod.isQaOutboxFailedCompensatedByOlderSent(failedJob, [olderSentNoHash, failedJob]), false, "无任何字节见证时绝不误抑制真实失败稿");
   } finally { await h.dispose(); }
