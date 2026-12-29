@@ -26,6 +26,8 @@ export interface ChatImageStripProps {
   theme: PluginTheme;
   /** Optional override (tests). Otherwise native and <=600px web use the compact 72×56 tile. */
   compact?: boolean;
+  /** R1-S-04: top margin inside an existing parent stack gap. Web default 8; native parent gap6 -> pass 2. */
+  topMargin?: number;
 }
 
 function stripKey(hostId: string, agentId: string, messageId: string, index: number): string {
@@ -116,7 +118,7 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
  * No candidates => zero nodes and zero RPC. Failed slots vanish; TOO_LARGE is a static notice;
  * the "+N" overflow ghost is never pressable and never causes a ninth request.
  */
-export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride }: ChatImageStripProps) {
+export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride, topMargin }: ChatImageStripProps) {
   const c = theme.colors;
   const extraction = useMemo(() => extractChatStripImageCandidates(text), [text]);
   const dims = useWindowDims();
@@ -147,7 +149,7 @@ export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compac
         showsHorizontalScrollIndicator={false}
         testID="chat-image-strip"
         accessibilityLabel="消息附图条"
-        style={{ marginTop: 8, maxWidth: "100%", flexGrow: 0 }}
+        style={{ marginTop: topMargin ?? 8, maxWidth: "100%", flexGrow: 0 }}
         contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
       >
         {visible.map(candidate => (

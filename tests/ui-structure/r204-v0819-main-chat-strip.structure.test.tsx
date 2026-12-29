@@ -6,10 +6,13 @@ import contribute from "../../index.client";
 import { registerNativeSurfaces } from "../../client/annotations/native.tsx";
 
 /**
- * R204 v0.8.19 剥离回归：主聊天不再接管本地图语法。
- *  - Web 统一入口不注册用于主聊天本地图的 timeline renderer/transformer；
- *  - native Message 把含 ![本地图](C:/...) 的整条原文一次性交给宿主 <Markdown>，不产生缩略图 wrapper；
- *  - 不调用已撤出的位置取图 RPC（即使测试替身提供成功响应也不得触发）。
+ * R204 v0.8.19 剥离回归（R1-O-02 澄清）：锁定的是已退役的“原位接管/拆分 Markdown”实现，
+ * 不是禁止后续独立需求。R208 起主聊天新增并列的下方附图条（独立 RPC + 完整原文交宿主后加
+ * 兄弟组件），因此本测试明确分开：
+ *  - Web 永不注册被撤出的 chat-local-images renderer/transformer；不复活旧位置 RPC；
+ *  - native 仍把含 ![本地图](C:/...) 的整条原文一次性交给宿主 <Markdown>，不产生旧的
+ *    chat-rich-markdown/旧原位缩略段；R208 的独立 strip 属于正文兄弟而非旧原位实现；
+ *  - 已撤出的旧位置取图 RPC 即使替身提供成功响应也绝不调用。
  */
 
 const REMOVED_CHAT_IMAGE_RPC = "session-workbench.chat.timeline.image.read";
@@ -28,7 +31,7 @@ beforeEach(() => {
   });
 });
 
-test("R204 v0.8.19 剥离回归：主聊天含本地图语法整条原文交宿主 Markdown，不注册本地图接管、不渲染缩略图、不发任何取图 RPC", async () => {
+test("R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-images 永不注册/旧位置 RPC 永不调用；R208 独立下方附图条仅作正文兄弟且原文完整交宿主一次", async () => {
   const webRenderers: any[] = [];
   const webTransformers: any[] = [];
   const cleanupWeb = contribute({
@@ -71,6 +74,9 @@ test("R204 v0.8.19 剥离回归：主聊天含本地图语法整条原文交宿�
     "![本地设计稿](C:/repo/design.png)",
     "`![行内伪图](C:/repo/inline.png)` 与远程图 ![remote](https://example.com/r.png) 均保持原文",
   ].join("\n\n");
+  // Keep R208 strip in its stable loading state so this structural assertion does not depend on image bytes.
+  harness.rpcImpls["session-workbench.chat.message.image.read"] = () => new Promise(() => {});
+  harness.clientState.agents = [{ id: "a1", workspaceId: "w1" } as any];
   const renderer = await renderStructure(h(nativeRenderer.Component, {
     agentId: "a1",
     host: { id: "h1", label: "H1" },
@@ -82,20 +88,28 @@ test("R204 v0.8.19 剥离回归：主聊天含本地图语法整条原文交宿�
   try {
     const markdowns = renderer.root.findAll((n: any) => n.type === "Markdown");
     const testIDs = renderer.root.findAll((n: any) => typeof n.props?.testID === "string").map((n: any) => n.props.testID);
+    const r208Strip = renderer.root.findAll((n: any) => n.type === "ScrollView" && n.props?.testID === "chat-image-strip");
     expect({
-      // 既有已答卡片 choices renderer/transformer 必须保留；这里只锁定已撤出的主聊天本地图接管。
+      // 既有已答卡片 choices renderer/transformer 必须保留；这里只锁定已撤出的旧原位接管名。
       chatLocalImageRenderers: webRenderers.map(def => `${def.kind}@${def.version}`).filter(kind => kind.includes("chat-local-images")),
       chatLocalImageTransformers: webTransformers.map(def => def.id).filter(id => typeof id === "string" && id.includes("chat-local-images")),
+      r208IndependentRegistration: [
+        ...webRenderers.map(def => `${def.kind}@${def.version}`).filter(kind => kind === "chat-image-strip@1"),
+        ...webTransformers.map(def => def.id).filter(id => id === "chat-image-strip"),
+      ],
       markdownCount: markdowns.length,
       wholeOriginalTextUntouched: markdowns.length === 1 && markdowns[0]!.props.children === text,
-      chatFeatureTestIDs: testIDs.filter(id => id.startsWith("chat-rich-markdown-") || id.startsWith("chat-image-")),
+      legacyInPlaceTestIDs: testIDs.filter(id => id.startsWith("chat-rich-markdown-") || id.startsWith("chat-timeline-image-") || id === "chat-image"),
+      r208IndependentSiblingCount: r208Strip.length,
       removedChatImageRpcCalls: harness.rpcCalls.filter(call => call.name === REMOVED_CHAT_IMAGE_RPC),
     }).toEqual({
       chatLocalImageRenderers: [],
       chatLocalImageTransformers: [],
+      r208IndependentRegistration: ["chat-image-strip@1", "chat-image-strip"],
       markdownCount: 1,
       wholeOriginalTextUntouched: true,
-      chatFeatureTestIDs: [],
+      legacyInPlaceTestIDs: [],
+      r208IndependentSiblingCount: 1,
       removedChatImageRpcCalls: [],
     });
   } finally {

@@ -61,9 +61,10 @@ test("R208 识别器：围栏/缩进/多行行内代码/HTML/公式里的伪图�
     "<pre>" + fake + "</pre>",
     "<code>" + fake + "</code>",
     "<script>const x='" + fake + "';</script>",
+    // R1-MF-02: real mdast/math nodes replace the former handwritten masks. Canonical
+    // micromark-extension-math defines `$…$`, same-line `$$…$$` and block `$$` math nodes.
     "$$\n" + fake + "\n$$",
-    "\\[" + fake + "\\]",
-    "\\(" + fake + "\\)",
+    "$$" + fake + "$$",
     "$" + fake + "$",
     '<img src="C:/repo/raw.png" alt="x">',
   ];

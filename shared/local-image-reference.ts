@@ -82,7 +82,10 @@ export function isLocalRasterPath(pathValue: string): boolean {
   return /\.(?:png|jpe?g|gif|webp)$/i.test(pathValue);
 }
 
-/** R208: normalized-path dedupe key. Windows drive paths compare case-insensitively; POSIX keeps case. */
+/**
+ * R208-only dedupe key (R1-S-01): unify separator direction, fold repeated slashes and compare
+ * case-insensitively. Used ONLY by the message-bottom strip; shared decoding/QA reader never see it.
+ */
 export function localImageDedupeKey(normalizedPath: string): string {
-  return /^[A-Za-z]:\//.test(normalizedPath) ? normalizedPath.toLowerCase() : normalizedPath;
+  return normalizedPath.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### R208 消息下方本地附图条（分支 `feat/r208-chat-image-strip`，基线 `v0.8.19 = f296e9e8`，版本保持 `0.8.19`，未发版）
+
+- **R1-MF-02 解析器重设计**：候选发现改为真正的 CommonMark/GFM/math AST（`fromMarkdown` 只收集 `image` 与可解析 `imageReference`；代码、HTML、数学节点由解析器归为不透明），服务端与客户端共用同一纯识别器；旧的整条正文仍原样交宿主公开 `<Markdown>`，附图条只是正文兄弟。
+- **运行时依赖（本仓库 `dependencies` 新增 5 项精确版本）**：`mdast-util-from-markdown@2.0.3`、`mdast-util-gfm-table@2.0.0`、`micromark-extension-gfm-table@2.1.2` 与 Paseo 0.22.4 安装包依赖版本一致；该版本未单独发布数学扩展包，故采用同代 micromark/mdast v3 规范的 `micromark-extension-math@3.1.0`、`mdast-util-math@3.0.0`，使 `$…$`/`$$…$$` 成为真正数学节点。全部为纯 JavaScript/类型声明；传递依赖包含 `katex`（仅声明体积大，运行时语法扩展不调用其渲染器，客户端编译产物增量以 `build:check` 实测为准）；`package-lock.json` 随 npm 安装精确同步，无既有依赖升降级。
+- **同批修复**：R1-MF-01 解码只在 AST URL→本地路径处执行一次；R1-S-01 去重键折叠分隔符/大小写（不改共享解码）；R1-O-01 服务端按 `(agentId,messageId)` 缓存权威文本30秒并合并并发回取（仅文本不缓存图字节）；R1-S-04 原生父栈 gap6 + strip 自身 marginTop2 总间距8。
+
 ## v0.8.19（2026-12-29）
 
 ### R204 已答确认卡片只读回看 + 需求清单防覆盖七环 + staged 卡片当轮安全绑定（分支 `feat/r204-r205-sw-v0819`，基线 `v0.8.18 = 72f0911a`，开发期版本保持 `0.8.18`，仅推特性分支不发版/不安装/不重载；v0.8.19 只发已两轮过审部分，原主聊天本地图原位显示已按用户裁决整块撤出）

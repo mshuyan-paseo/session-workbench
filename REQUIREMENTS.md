@@ -3760,7 +3760,7 @@
   - `tests/ui-structure/r204-choice-receipt.structure.test.tsx` :: `R204 结构 已答卡片：resolved（撤回/取代/已回答）、expired、archived、已失效均可展开看原因与原有选项详情，历史文档零迁移`
   - `tests/choices-browser.mjs` :: `R204 桌面 Edge：已答确认卡片点击展开完整只读回看（标题/提示/分组全部选项/选中与推荐/多行长标识/备注原文/动作与时间），再次点击收起，零输入零横向溢出`
   - `tests/choices-browser.mjs` :: `R204 手机390 Edge：已答卡片点击展开只读完整详情（触控开关≥40、长标识多行不横溢），再次点击收起`
-  - `tests/ui-structure/r204-v0819-main-chat-strip.structure.test.tsx` :: `R204 v0.8.19 剥离回归：主聊天含本地图语法整条原文交宿主 Markdown，不注册本地图接管、不渲染缩略图、不发任何取图 RPC`
+- `tests/ui-structure/r204-v0819-main-chat-strip.structure.test.tsx` :: `R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-images 永不注册/旧位置 RPC 永不调用；R208 独立下方附图条仅作正文兄弟且原文完整交宿主一次`
 - 说明：本批不安装/不重载/不发版、不打 tag；版本文件、`package.json`/`package-lock.json`、`paseo-plugin.json`、发布脚本相对 `v0.8.18` 零改动；脱敏母版/向量在 R204 剥离时曾零 diff，`v0.8.19` 发版前按主控 R204/R132 裁决以官方 `sync-gates.mjs --apply --repos session-workbench` 同步现行晋升模板 `a9fc4d76`/`32d41b4f`（母版300,767B、向量619,511B/1892条；对应发布/门禁脚本及 `server/local-daemon-connection.ts` 统一 LF 后逐字节同模板，Git 内容仅母版与向量两项变化），详见仓外报告“母版同步”章。主聊天已恢复 v0.8.18 行为：整条原文交宿主 Markdown，不注册主聊天看图 timeline renderer/transformer、不渲染缩略图、位置 RPC `session-workbench.chat.timeline.image.read` 已撤出；QA 面板旧扫描器属既有行为本轮不改。红绿证据（`logs/strip-red-no-takeover.log`、`logs/strip-green-no-takeover.log`）、8 项官方门禁日志、提交 SHA 与 iPhone 真机专属未测项见仓外报告 `artifacts/work-r204-sw-v0819/report-r204-v0819.md` 剥离章及“母版同步”章（不入 Git）。
 
 ### REQ-100：R204 块一主聊天本地设计图原位安全显示（v0.8.19 撤出，延期至下一版“消息下方附图条”另开需求）
@@ -3775,12 +3775,17 @@
 
 - 状态：`active`
 - 来源：R208 派单（个人隔离空间 `pspace_53f4db048c5f_default`，仓外隔离 worktree `artifacts/work-r208-sw-v0820/repo`）及用户 c-146「就按效果图做」确认；视觉以仓外 `artifacts/work-r208-sw-v0820/mockup/` 四张效果图为准，仅作视觉参考的“刚刚 · 3 张本地附图”及图标不实现。
-- 原始需求：已完成的 assistant 消息若正文含本地栅格图片 Markdown 引用，保持正文整条原文交宿主原样渲染/预处理的权威结果，仅在正文之后追加轻量附图条；桌面 Web 缩略图 88×64，手机/原生 72×56，间隙 8，圆角 10，1px 宿主 border、surface1 白底；可点可用图打开复用现行全屏灯箱，触控 ≥44；只读权威时间线重算候选，不接受客户端路径；远程/相对/代码/HTML/Math/普通链接/非栅格不产生槽位；同规范路径去重首现定胜；仅 `TOO_LARGE` 显示不可点“图片过大”，其余取图失败隐藏槽位，全失败整条消失；最多 8 个可取图槽位，超过时末尾以更淡更窄的 56×56 幽灵格显示 `+N` 且不可点、不发第 N 个请求；`+N` 是客户端展示，不成为 RPC 入参；加载用同尺寸安静灰色三点占位；不复刻宿主 Markdown，不新增依赖，不改变旧 QA 图片读取契约/受保护文件/旧聊天行为。
+- 原始需求：已完成的 assistant 消息若正文含本地栅格图片 Markdown 引用，保持正文整条原文交宿主原样渲染/预处理的权威结果，仅在正文之后追加轻量附图条；桌面 Web 缩略图 88×64，手机/原生 72×56，间隙 8，圆角 10，1px 宿主 border、surface1 白底；可点可用图打开复用现行全屏灯箱，触控 ≥44；只读权威时间线重算候选，不接受客户端路径；远程/相对/代码/HTML/Math/普通链接/非栅格不产生槽位；同规范路径去重首现定胜；仅 `TOO_LARGE` 显示不可点“图片过大”，其余取图失败隐藏槽位，全失败整条消失；最多 8 个可取图槽位，超过时末尾以更淡更窄的 56×56 幽灵格显示 `+N` 且不可点、不发第 N 个请求；`+N` 是客户端展示，不成为 RPC 入参；加载用同尺寸安静灰色三点占位；不复刻宿主 Markdown，不改变旧 QA 图片读取契约/受保护文件/旧聊天行为。R1 终审后按裁决允许新增真正 mdast 解析器运行时依赖（见 CHANGELOG Unreleased），手写扫描器整体退役。
 - 验收场景与真实宿主契约：
   1. 驳回严格 no-link；直接复用现行 `readSafeRasterImage` realpath/multi-root reader，根内 link 指向根内普通文件放行。
   2. O1 raw `<img>` 不支持；O2 规范路径去重首次胜出；O3 `TOO_LARGE` 不可点，其余失败隐藏槽，全失败整条消失；O4 超 8 末尾不可点 `+N`。
   3. O5/O6 归档/关闭/messageId 真实宿主行为未实测者不得假定，找不到稳定消息时不显示条。
-- 验证级别：`auto`（Node 识别器/安全/RPC 测试 + Vitest 门禁 + 真实 Edge 组件级视觉/交互实测；真实 Paseo 守护进程/provider 全链路与真机手势为 `device-only` / 未在本机验证，报告单列）
+  4. **R1-MF-01**：整条链只在 AST URL→路径处解码一次；服务端不得对已解码 destination 再解码，`%2520`/`%25`/`%2525` 与 QA 单次解码语义一致。
+  5. **R1-MF-02**：单一共享识别函数 = `fromMarkdown` + `gfmTable` + `math` 的 AST，仅收集 `image` 与能解析到定义的 `imageReference`；代码/HTML/数学由解析器作不透明节点（行内 HTML 所在容器保守忽略），不复刻私有 normalizeMarkdownHtml；问答读图链纯搬移 70 行行为不得改变；差分语料逐条期望槽位数见 `r208-r1-mf02-differential.test.ts`。
+  6. **R1-MF-03 安全约束（威胁模型）**：Paseo 0.22.4 `PluginHandlerContext` 只有 `{paseo}`，RPC 无调用者身份，只有已鉴权 UI 边界可调用。附图条 RPC 是只读预览，不是控制动作；**读取有意不套用 QA `guardQaControlTarget`**（该守卫只是问答交互根适用范围，不是权限边界）。安全由可信根 `trustedQaImageRoots(cwd)` + realpath containment + 魔数/大小校验保证；子会话、归档会话、后台会话可正常读图，越信任根、非栅格、越界链接、UNC、`..` 在任何会话均拒绝，错误仅封闭码无路径；不允许写操作/跨主机 URL。
+  7. **R1-S-01/O-01/O-02/S-04**：去重键仅附图条折叠连续分隔符、统一方向且大小写不敏感，不改共享解码；权威文本按 `(agentId,messageId)` 缓存30秒并合并并发回取，只缓存文本不缓存图字节，RPC 契约不变；旧 R204 原位接管回归更名澄清但旧断言保留；原生父容器 gap6 + strip marginTop2 = 总间距8，Web默认8。
+- 验证级别：`auto`（Node AST差分/安全/RPC/缓存测试 + Vitest UI结构 + 真实 Edge 组件级与受控宿主对照，全部接入官方门禁；真实 Paseo daemon/provider 全链路、真机手势不在本机自动化内）
+- 真实宿主实测项（R1-S-03，**不接入 npm test**；v0.8.20 发版后仅公司-pc 试点，由主控执行）：使用 `tests/manual/r208-real-paseo-web-ab.mjs` 在真实 Paseo Web（真实守护进程、Edge 打开真实页面）对同一条含本地图消息分别采集插件启用（R208 公开 Markdown 壳+strip）与禁用（宿主原生/回退 v0.8.19）两态的正文 DOM、innerText、几何位置、链接与真实 Ctrl+C 划词复制结果；脚本 `compare` 全部一致才允许滚动其他主机，不一致立即回退 v0.8.19 并停手。本轮仅交付脚本与操作契约，未在真实启用态执行，不写成已实测。
 - 自动化验证：
   - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 识别器：inline 裸目标/尖括号/file URL/标题，仅本地栅格，远程相对SVG普通链接与转义排除`
   - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 识别器：引用式 full/collapsed/shortcut、定义先后与首定义、去重按规范路径首现定序`
@@ -3800,7 +3805,13 @@
   - `tests/r208-chat-image-strip-browser.mjs` :: `状态真实Edge同屏：灰色三点加载、TOO_LARGE不可点灰格、+3幽灵格不发第9次请求、NOT_FOUND隐藏空槽/全失败整条消失`
   - `tests/r208-web-strip-compare-browser.mjs` :: `R208 real-Edge A/B: original host renderer == public Markdown shell DOM/innerText/geometry; click/select/Ctrl+C identical`
   - `tests/r208-web-strip-compare-browser.mjs` :: `R208 real-Edge transition: streaming original -> completed shell, every rAF frame body-stable, public Markdown exactly once with raw full string`
-- 说明：版本/锁文件/manifest/发布脚本/受保护文件相对基线零 diff；零新增依赖；不安装、不重载、不合入 main/dev、不发版。为让 REQ-101 的两个真实 Edge 脚本进入官方发版门禁，`package.json` 仅追加 `test:r208-chat-image-strip-browser`、`test:r208-web-strip-compare-browser` 两条测试脚本并接到 `verify:ui` 末尾（17→19），版本、依赖与其他脚本零改；测试所需三张已批准示意设计稿作为 PNG 夹具打包在 `tests/fixtures/r208/`，runner 不依赖仓外 mockup。真实 Edge 截图验证实际生产组件与受控富 Markdown 宿主；测试外围简单 host 容器不是完整真实 Paseo 外壳，未验证真实归档/关闭/长历史/原生真机手势。
+  - `tests/qa/r208-r1-mf01-single-decode.test.ts` :: `R1-MF-01 整条链只解码一次：%2520/%25/%2525 原文读取字面文件而非二次解码诱饵`
+  - `tests/qa/r208-r1-mf02-differential.test.ts` :: `R1-MF02 去重与8/64上界仍由同一AST遍历保证，原文永不被改写`
+  - `tests/qa/r208-r1-o01-authority-cache.test.ts` :: `R1-O-01 同消息8图并发合并为一次 timeline.refetch，30秒内命中文本缓存、过期重取且绝不缓存图片字节`
+  - `tests/qa/r208-r1-mf03-read-scope.test.ts` :: `R1-MF-03 读取范围：子会话/归档会话/后台会话可读原字节；越界/非栅格/越界链接/UNC/.. 在任何会话均拒绝；错配NOT_FOUND`
+  - `tests/ui-structure/r208-r1-native-spacing.structure.test.tsx` :: `R208 R1-S-04 原生结构：父容器 gap6 + 附图条 marginTop2 = 正文到附图条总间距8，且 Markdown 原文完整、strip 为兄弟`
+  - `tests/ui-structure/r208-r1-native-spacing.structure.test.tsx` :: `R208 R1-S-04 Web默认间距保持8：未传 topMargin 时 body 到 strip 只留8`
+- 说明：版本保持 `0.8.19`，manifest/发布脚本/脱敏母版等受保护文件相对基线零 diff，不安装、不重载、不合入 main/dev、不发版。R1 终审明确允许后，`package.json.dependencies` 新增 5 项 mdast/GFM/math 解析器精确版本且 `package-lock.json` 同步、`CHANGELOG.md` 记入 Unreleased 依赖与体积；`package.json.scripts` 仅追加 `test:r208-chat-image-strip-browser`、`test:r208-web-strip-compare-browser` 两条并接到 `verify:ui` 末尾（17→19），版本与其他脚本未改。三张已批准示意设计稿作为 PNG 夹具备份在 `tests/fixtures/r208/`，runner 不依赖仓外 mockup。真实 Edge 截图验证实际生产组件与受控富 Markdown 宿主；测试外围简单 host 容器不是完整真实 Paseo 外壳，真实宿主启用/禁用对照按 R1-S-03 仅在发版后公司-pc 用 `tests/manual/r208-real-paseo-web-ab.mjs` 实测。
 
 ## 需求变更记录
 
