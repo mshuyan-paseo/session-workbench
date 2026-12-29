@@ -65,12 +65,14 @@ export type GoalOrigin = z.output<typeof goalOriginSchema>;
 /** 修订历史保留条数上限（派单 63 返工 1 §B：保留最近 20 条）。 */
 export const GOAL_HISTORY_LIMIT = 20;
 
-/** 修订历史条目：每次更新覆写后的完整正文 + 变更说明 + 来源 + 时间。 */
+/** 修订历史条目：每次更新覆写后的完整正文 + 变更说明 + 来源 + 时间。R214：用户显式修订原始目标时可选记录新锚点全文。 */
 export const goalHistoryEntrySchema = z.object({
   text: z.string().min(1).max(8000),
   changeNote: z.string().max(500),
   source: goalOriginSchema,
   at: z.number().int().nonnegative(),
+  /** R214：仅当用户本人显式修订原始目标锚点时写入，旧历史条目无此字段仍无损读取。 */
+  originalGoal: z.string().min(1).max(8000).optional(),
 });
 export type GoalHistoryEntry = z.output<typeof goalHistoryEntrySchema>;
 
@@ -290,6 +292,14 @@ const rawGoalDocSchema = z.object({
   }).optional(),
   /** 目标来源（可选，旧文档按 user 处理）。 */
   origin: goalOriginSchema.optional(),
+  /**
+   * R214：只读原始目标锚点（用户最初设定/用户本人手动修订的长期方向）。
+   * 全部可选——历史旧文档无这些字段仍无损读取，不升 schema version；
+   * 新建目标时由引擎写入，AI 的 session_goal_update 永远不能改写或清空。
+   */
+  originalGoal: z.string().min(1).max(8000).optional(),
+  originalGoalSetAt: z.number().int().nonnegative().optional(),
+  originalGoalSource: goalOriginSchema.optional(),
   /** AI 自启时的一句话判断依据（必填限长，审计用；仅 origin ai 携带）。 */
   rationale: z.string().min(1).max(500).optional(),
   /** 触发自启回合的真实用户消息稳定标识（宿主 messageId/clientMessageId；仅 origin ai 携带）。 */
@@ -466,7 +476,15 @@ export function newGoalDoc(agentId: string, text: string, now: number): GoalDoc 
 export const goalControlInputSchema = z.discriminatedUnion("action", [
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("get") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("set"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional() }).strict(),
-  z.object({ agentId: z.string().min(1).max(256), action: z.literal("update"), text: z.string().trim().min(1).max(8000), notify: z.boolean().optional(), changeNote: z.string().max(500).optional() }).strict(),
+  z.object({
+    agentId: z.string().min(1).max(256),
+    action: z.literal("update"),
+    text: z.string().trim().min(1).max(8000),
+    notify: z.boolean().optional(),
+    changeNote: z.string().max(500).optional(),
+    /** R214：仅用户本人经控制 RPC / 面板手动修订原始目标锚点时可传；未传时已有锚点保持不变。 */
+    originalGoal: z.string().trim().min(1).max(8000).optional(),
+  }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("delete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("complete") }).strict(),
   z.object({ agentId: z.string().min(1).max(256), action: z.literal("cancel") }).strict(),

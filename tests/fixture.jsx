@@ -102,6 +102,17 @@ function GoalEditHost() {
     </div>
   </HostContext.Provider>;
 }
+// R214：真实手机底部抽屉壳体（对齐 browser-host.jsx 的 compact PillHost bottom-sheet 样式）——
+// 390×844 真实 Edge 验收生产 GoalPanel 的查看/编辑长文本滚动、裁切与固定按钮可达性。
+function GoalDrawerHost() {
+  return <HostContext.Provider value="s1">
+    <div data-testid="goal-drawer-overlay" data-host-pill-popover="true" data-placement="bottom-sheet" style={{ position: 'fixed', inset: 0, zIndex: 201, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'stretch', boxSizing: 'border-box' }}>
+      <div data-testid="goal-drawer" data-host-bottom-sheet="true" style={{ width: '100%', maxWidth: '100%', maxHeight: '85vh', minHeight: 0, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', background: theme.colors.surface0, borderTopLeftRadius: 16, borderTopRightRadius: 16, boxShadow: '0 -8px 32px rgba(0,0,0,0.24)', overflow: 'hidden' }}>
+        <GoalPanel agentId="a1" theme={theme} layout={{ compact: true, platform: 'web' }} close={() => controls.unmountGoalDrawer?.()} store={null} />
+      </div>
+    </div>
+  </HostContext.Provider>;
+}
 function App() {
   const [agent, setAgent] = useState('a1');
   const [hostB, setHostB] = useState(false);
@@ -109,6 +120,7 @@ function App() {
   const [epoch, setEpoch] = useState(0);
   const [workbench, setWorkbench] = useState(false);
   const [goalEdit, setGoalEdit] = useState(false);
+  const [goalDrawer, setGoalDrawer] = useState(false);
   const [gallery, setGallery] = useState(false);
   controls.switchAgent = setAgent;
   // Remount the panel so the pill re-runs tagComposerPane against the current
@@ -129,6 +141,8 @@ function App() {
   controls.unmountWorkbench = () => setWorkbench(false);
   controls.mountGoalEdit = () => setGoalEdit(true);
   controls.unmountGoalEdit = () => setGoalEdit(false);
+  controls.mountGoalDrawer = () => setGoalDrawer(true);
+  controls.unmountGoalDrawer = () => setGoalDrawer(false);
   controls.mountGoalPillGallery = () => setGallery(true);
   controls.unmountGoalPillGallery = () => setGallery(false);
   return <>
@@ -136,6 +150,7 @@ function App() {
     {hostB && <HostBPanel />}
     {workbench && <WorkbenchHost />}
     {goalEdit && <GoalEditHost />}
+    {goalDrawer && <GoalDrawerHost />}
   </>;
 }
 // Simulates the host streaming a reply: one text node per animation frame is

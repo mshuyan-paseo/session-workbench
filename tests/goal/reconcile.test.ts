@@ -590,14 +590,31 @@ test("R57第四轮 A/T1 世代闸门：暂停/清除/编辑/真实用户新回�
       await f.turnAfter("a", "claude", "t1", { kind: "completed" });
       await flush(60);
       assert.equal(injected, true, `${operation}: 确实穿过发送最终阶段`);
-      assert.equal(f.sends.some(send => send.text.includes("旧目标全文不可越权投递")), false, `${operation}: 旧授权正文零投递`);
-      assert.equal([...f.receipts.values()].some(text => text.includes("旧目标全文不可越权投递")), false, `${operation}: 宿主未收到任何旧 request key/旧正文`);
       if (operation !== "edit") {
+        assert.equal(f.sends.some(send => send.text.includes("旧目标全文不可越权投递")), false, `${operation}: 旧授权正文零投递`);
+        assert.equal([...f.receipts.values()].some(text => text.includes("旧目标全文不可越权投递")), false, `${operation}: 宿主未收到任何旧 request key/旧正文`);
         assert.equal(f.sends.length, 0, `${operation}: 无新授权时零发送`);
         assert.equal(f.goal("a")?.continuationCount ?? 0, 0, `${operation}: 未发出不虚增计数`);
       } else {
-        // 编辑后的新事实可独立重新授权，只允许包含用户新正文的新消息，绝不能混入旧目标全文。
-        for (const sent of f.sends) { assert.ok(sent.text.includes("用户刚改成全新正文")); assert.ok(!sent.text.includes("旧目标全文不可越权投递")); }
+        // R214：新建目标时旧正文已锁存为只读原始目标锚点；用户编辑仅改当前阶段计划 text 未传 originalGoal 时，
+        // 锚点按契约保留，编辑后独立重新授权的新消息允许在 <session-goal-original readonly="true"> 中携带旧正文作锚点，
+        // 但旧授权消息/旧 <session-goal> 阶段计划块绝不得投递，新消息必须携带用户新阶段计划且旧文本只允许出现在只读锚点块。
+        const legacyStageBlock = "<session-goal>\n旧目标全文不可越权投递\n</session-goal>";
+        const readonlyOriginalBlock = "<session-goal-original readonly=\"true\">\n旧目标全文不可越权投递\n</session-goal-original>";
+        assert.equal(f.sends.some(send => send.text.includes(legacyStageBlock)), false, "edit: 旧授权阶段计划块零投递");
+        assert.equal([...f.receipts.values()].some(text => text.includes(legacyStageBlock)), false, "edit: 宿主未收到任何旧授权阶段计划请求正文");
+        assert.ok(f.sends.length >= 1, "edit: 编辑后的新事实独立重新授权至少一条新消息");
+        for (const sent of f.sends) {
+          assert.ok(sent.text.includes("用户刚改成全新正文"), "edit: 新授权消息必须包含用户新阶段计划");
+          assert.ok(sent.text.includes(readonlyOriginalBlock), "edit: 旧正文只允许作为只读原始目标锚点保留在新授权消息中");
+          assert.ok(!sent.text.includes(legacyStageBlock), "edit: 新授权消息不得混入旧阶段计划块");
+        }
+        for (const text of f.receipts.values()) {
+          assert.ok(!text.includes(legacyStageBlock), "edit: 宿主回执中不得出现旧阶段计划块");
+          if (text.includes("旧目标全文不可越权投递")) {
+            assert.ok(text.includes(readonlyOriginalBlock) && text.includes("用户刚改成全新正文"), "edit: 旧正文只能随新阶段计划出现在只读锚点块中");
+          }
+        }
       }
     } finally { await f.engine.dispose(); }
   }

@@ -286,11 +286,25 @@ export function SettingsSwitch({ label, hint, value, onValueChange, disabled, te
     </div>
   );
 }
-export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style }) => (
-  <textarea aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false} style={{ boxSizing: 'border-box', ...rnStyle(style) }}
-    {...(value !== undefined ? { value } : { defaultValue })}
-    onChange={event => onChangeText(event.target.value)} />
-);
+export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style, multiline, scrollEnabled }) => {
+  const ref = useRef(null);
+  const s = rnStyle(style);
+  // R214：与 tests/native-ui.mjs 的原生多行 TextInput 替身同口径——显式 scrollEnabled=false 时随内容撑高，
+  // 滚动全部交给外层唯一 ScrollView（目标面板编辑态长文本双输入区不被内部滚动/固定高度裁切）。
+  const autoGrow = multiline === true && scrollEnabled === false;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !autoGrow) return;
+    el.style.height = 'auto';
+    el.style.height = Math.max(el.scrollHeight, typeof s.minHeight === 'number' ? s.minHeight : 0) + 'px';
+  });
+  return (
+    <textarea ref={ref} aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false}
+      style={{ boxSizing: 'border-box', ...s, ...(autoGrow ? { overflowY: 'hidden', resize: 'none' } : {}) }}
+      {...(value !== undefined ? { value } : { defaultValue })}
+      onChange={event => onChangeText(event.target.value)} />
+  );
+};
 export const defineRpc = contract => contract;
 export const defineSubscription = contract => contract;
 export const PluginAttachmentSearchPayloadSchema = { safeParse: value => ({ success: true, data: value }) };
@@ -376,6 +390,8 @@ controls.seedGoal = (agentId, text, patch = {}) => {
     createdAt: now, updatedAt: now, archivedAt: null,
     lastActiveProvider: 'claude', lastActiveModel: 'qwen4-max', nativeGoalProvider: null,
     continuationCount: 2, lastContinuedTurnId: null, maxContinuations: 30, origin: 'user',
+    // R214：新格式目标默认原始目标锚点=初始 text；需要模拟历史旧文档时由 patch 显式置 undefined。
+    originalGoal: text, originalGoalSetAt: now, originalGoalSource: 'user',
     ...patch,
   };
   writeGoal(agentId, doc);
@@ -438,6 +454,7 @@ function hostGoalRpc(hostId, input) {
       createdAt: activeExisting ? activeExisting.createdAt : now, updatedAt: now,
       continuationCount: 0, noProgressCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null,
       origin: 'user', rationale: undefined, triggerMessageId: undefined, history: undefined,
+      originalGoal: input.text, originalGoalSetAt: now, originalGoalSource: 'user',
       lastActiveProvider: activeExisting ? (activeExisting.lastActiveProvider ?? null) : null,
       lastActiveModel: null,
     };
@@ -445,12 +462,26 @@ function hostGoalRpc(hostId, input) {
     return Promise.resolve({ goal: doc });
   }
   if (input.action === 'update') {
-    // SW-03（修订派单 89-B）：对齐 engine.control update——拒绝不存在与非生效/已归档文档（防止旧计数/旧来源复活）；
-    // 历史条目写新正文、changeNote trim 后空值回退默认文案、保留最近 20 条。
+    // SW-03（修订派单 89-B）+ R214：对齐 engine.control update——拒绝不存在与非生效/已归档文档（防止旧计数/旧来源复活）；
+    // 历史条目写新正文、changeNote trim 后空值回退默认文案、保留最近 20 条；
+    // 用户显式传入非空 originalGoal 时才能修订锚点并刷新 originalGoalSetAt/originalGoalSource=user，写入 history.originalGoal；
+    // 只改 text 时已有 originalGoal 原样保留且不刷新时间/来源；legacy 旧文档无 originalGoal 时保持老语义。
     if (!existing) return Promise.reject(new Error(`会话 ${agentId} 没有会话目标，无法编辑`));
     if (!existing.active || existing.archivedAt !== null) return Promise.reject(new Error(`会话 ${agentId} 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）`));
-    const history = [...(existing.history ?? []), { text: input.text, changeNote: input.changeNote?.trim() || '用户手动编辑目标', source: 'user', at: now }].slice(-20);
-    const doc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history };
+    const hasOriginalGoalInput = typeof input.originalGoal === 'string';
+    const requestedOriginalGoal = hasOriginalGoalInput ? input.originalGoal.trim() : undefined;
+    if (hasOriginalGoalInput && !requestedOriginalGoal) return Promise.reject(new Error('原始目标锚点不能为空或纯空白'));
+    const entry = {
+      text: input.text,
+      changeNote: input.changeNote?.trim() || (requestedOriginalGoal !== undefined ? '用户手动修订原始目标锚点' : '用户手动编辑目标'),
+      source: 'user', at: now,
+      ...(requestedOriginalGoal !== undefined ? { originalGoal: requestedOriginalGoal } : {}),
+    };
+    const history = [...(existing.history ?? []), entry].slice(-20);
+    const doc = {
+      ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history,
+      ...(requestedOriginalGoal !== undefined ? { originalGoal: requestedOriginalGoal, originalGoalSetAt: now, originalGoalSource: 'user' } : {}),
+    };
     writeGoal(agentId, doc);
     return Promise.resolve({ goal: doc });
   }

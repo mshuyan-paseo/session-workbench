@@ -30,6 +30,23 @@ export function useGoalView(agentId: string): GoalDoc | null {
   return goalViewFromMetadata(metadata, agentId);
 }
 
+/**
+ * R214：只读原始目标锚点的纯展示投影（不改变胶囊标题/状态标签/槽位等既有外部消费者）。
+ * - goalOriginalText：有效非空锚点原文；历史旧文档无 originalGoal 返回 null；
+ * - goalOriginalDiffers：原始目标与当前阶段计划实质不同（trim 后比较）时为 true，
+ *   面板据此决定渲染「原始目标（已锁定 · AI 不可改）」+「当前阶段计划」双区，或只渲染一份正文。
+ */
+export function goalOriginalText(goal: Pick<GoalDoc, "originalGoal"> | null | undefined): string | null {
+  const value = goal?.originalGoal;
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+export function goalOriginalDiffers(goal: Pick<GoalDoc, "text" | "originalGoal"> | null | undefined): boolean {
+  if (!goal) return false;
+  const original = goalOriginalText(goal);
+  return original !== null && original.trim() !== goal.text.trim();
+}
+
 function metadataRecord(value: unknown): Readonly<Record<string, unknown>> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : null;
 }

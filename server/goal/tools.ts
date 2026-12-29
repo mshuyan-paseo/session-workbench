@@ -1,6 +1,15 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { GOAL_MARKDOWN_FORMAT_RULE, SESSION_GOAL_CANCEL_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_START_TOOL, SESSION_GOAL_UPDATE_TOOL } from "../../shared/goal/prompt.ts";
+import {
+  GOAL_COMPLETE_VERIFY_RULE,
+  GOAL_MARKDOWN_FORMAT_RULE,
+  GOAL_ORIGINAL_ANCHOR_RULE,
+  GOAL_UPDATE_SCOPE_RULE,
+  SESSION_GOAL_CANCEL_TOOL,
+  SESSION_GOAL_COMPLETE_TOOL,
+  SESSION_GOAL_START_TOOL,
+  SESSION_GOAL_UPDATE_TOOL,
+} from "../../shared/goal/prompt.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { GoalEngine } from "./engine.ts";
 
@@ -19,7 +28,7 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
   const updateTool = defineAgentTool({
     name: SESSION_GOAL_UPDATE_TOOL,
     title: "更新会话目标（重新整理）",
-    description: "用户提出新要求或补充、或你在执行中发现关键补充时调用，把最新完整目标重新整理后覆写（不是追加碎片）。text 为合并后的完整目标全文；changeNote 一句话说明本次变更。不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。更新不会向会话发送变更消息。" + GOAL_MARKDOWN_FORMAT_RULE,
+    description: "用户提出新要求或补充、或你在执行中发现关键补充时调用，仅更新「当前阶段计划」，无法改写原始目标锚点（原始目标锚点是用户设定的只读长期方向，AI 不可改写）。text 为整理后的当前阶段计划完整正文（不是追加碎片，也不是新的原始目标）；changeNote 一句话说明本次变更。不得借更新删掉用户明确提出的要求或降低验收标准，确需取舍时先问用户。更新不会向会话发送变更消息。" + GOAL_ORIGINAL_ANCHOR_RULE + GOAL_UPDATE_SCOPE_RULE + GOAL_COMPLETE_VERIFY_RULE + GOAL_MARKDOWN_FORMAT_RULE,
     input: z.object({
       text: z.string().trim().min(1).max(8000),
       changeNote: z.string().trim().min(1).max(500),
@@ -38,10 +47,10 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
         const userRequested = verdict.userRequested === true;
         // 派单 143-B（R55）：明确告知是否恢复了循环并清零续跑次数；自主续跑触发的更新不恢复不清零。
         const message = restored
-          ? "目标已更新；已按你的明确要求恢复目标循环并清零续跑次数"
+          ? "已更新当前阶段计划，原始目标锚点保持锁定不变；已按你的明确要求恢复目标循环并清零续跑次数"
           : userRequested
-            ? "目标已更新；已按你的明确要求清零续跑计数并重新判定目标循环"
-            : "目标已更新（本次不是用户在真实消息中要求继续，未恢复停止原因、未清零计数）";
+            ? "已更新当前阶段计划，原始目标锚点保持锁定不变；已按你的明确要求清零续跑计数并重新判定目标循环"
+            : "已更新当前阶段计划，原始目标锚点保持锁定不变（本次不是用户在真实消息中要求继续，未恢复停止原因、未清零计数）";
         const payload = { ok: true, revision: verdict.goal.revision, restored, message };
         return { text: JSON.stringify(payload), structuredContent: payload };
       } catch (error) {
@@ -53,7 +62,7 @@ export function createGoalTools(engine: GoalEngine): AgentToolDefinition[] {
   const completeTool = defineAgentTool({
     name: SESSION_GOAL_COMPLETE_TOOL,
     title: "标记会话目标完成",
-    description: "会话目标全部完成并经实测验证后调用，关闭目标模式并隐藏目标胶囊。仅目标生效时有效；无生效目标时确定性拒绝。仅在确认目标达成时调用。派单 77（R24）：会话仍有未关闭需求时默认拒绝关闭（返回待处理精简列表）——请先逐条关闭需求；确需带未闭需求关闭时传 allowOpenRequirements: true 并附非空 openRequirementsReason 说明理由（返回留痕摘要）。",
+    description: "会话目标全部完成并经实测验证后调用，关闭目标模式并隐藏目标胶囊。调用前必须先逐条核对不可变原始目标是否全部达成，不能只看当前阶段计划完成就关闭；原始目标锚点是只读长期依据，仍有原始目标缺口时严禁关闭。" + GOAL_COMPLETE_VERIFY_RULE + "仅目标生效时有效；无生效目标时确定性拒绝。派单 77（R24）：会话仍有未关闭需求时默认拒绝关闭（返回待处理精简列表）——请先逐条关闭需求；确需带未闭需求关闭时传 allowOpenRequirements: true 并附非空 openRequirementsReason 说明理由（返回留痕摘要）。",
     input: z.object({
       allowOpenRequirements: z.boolean().optional().describe("显式允许带未关闭需求关闭目标；必须同时附非空 openRequirementsReason"),
       openRequirementsReason: z.string().max(500).optional().describe("带未关闭需求关闭目标的一句话理由（留痕审计用）"),
@@ -109,7 +118,7 @@ export function createGoalStartTool(engine: GoalEngine): AgentToolDefinition {
   return defineAgentTool({
     name: SESSION_GOAL_START_TOOL,
     title: "启动会话目标模式",
-    description: "当你理解用户希望你以目标模式持续执行时调用。text 为你充分理解用户目标后整理的完整目标正文（建议含目标、成功标准、关键约束，1–8000 字），不是用户原话摘抄；rationale 一句话说明你为什么判断用户要以目标模式运行（必填，≤500 字，审计用）。插件程序核实：只允许交互式根会话、已有生效目标时拒绝（改用 session_goal_update）、本回合必须由真实用户消息触发（自主续跑/子会话通知/定时任务触发的回合拒绝）。" + GOAL_MARKDOWN_FORMAT_RULE,
+    description: "当你理解用户希望你以目标模式持续执行时调用。text 为你充分理解用户目标后整理的完整目标正文（建议含目标、成功标准、关键约束，1–8000 字），不是用户原话摘抄；启动时 text 会同时锁存为只读原始目标锚点与初始当前阶段计划，之后 AI 只能更新当前阶段计划，无法改写原始目标锚点；rationale 一句话说明你为什么判断用户要以目标模式运行（必填，≤500 字，审计用）。插件程序核实：只允许交互式根会话、已有生效目标时拒绝（改用 session_goal_update）、本回合必须由真实用户消息触发（自主续跑/子会话通知/定时任务触发的回合拒绝）。" + GOAL_ORIGINAL_ANCHOR_RULE + GOAL_UPDATE_SCOPE_RULE + GOAL_COMPLETE_VERIFY_RULE + GOAL_MARKDOWN_FORMAT_RULE,
     input: z.object({
       text: z.string().trim().min(1).max(8000),
       rationale: z.string().trim().min(1).max(500),
@@ -128,7 +137,7 @@ export function createGoalStartTool(engine: GoalEngine): AgentToolDefinition {
           ok: true,
           origin: "ai",
           revision: verdict.goal.revision,
-          message: "目标已启动。后续如需调整请调用 session_goal_update；全部完成并经实测验证后调用 session_goal_complete 或输出 <!-- GOAL_COMPLETE --> 退出目标模式。",
+          message: "目标已启动，text 已同时锁存为只读原始目标锚点与初始当前阶段计划。后续如需调整请调用 session_goal_update 仅更新当前阶段计划（无法改写原始目标锚点）；调用 session_goal_complete 前必须先逐条核对不可变原始目标是否全部达成，不能只看阶段计划完成就关闭；原始目标全部完成并经实测验证后调用 session_goal_complete 或输出 <!-- GOAL_COMPLETE --> 退出目标模式。",
         };
         return { text: JSON.stringify(payload), structuredContent: payload };
       } catch (error) {

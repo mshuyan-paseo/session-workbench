@@ -417,6 +417,8 @@ window.nativeSeedGoal = (agentId, text, patch) => {
     createdAt: now, updatedAt: now, archivedAt: null,
     lastActiveProvider: 'claude', lastActiveModel: 'qwen4-max', nativeGoalProvider: null,
     continuationCount: 2, lastContinuedTurnId: null, maxContinuations: 30, origin: 'user',
+    // R214：新格式目标默认原始目标锚点=初始 text；历史旧文档由 patch 显式置 undefined。
+    originalGoal: text, originalGoalSetAt: now, originalGoalSource: 'user',
     ...(patch || {}),
   };
   window.nativeSetAgentMetadata(agentId, { [NATIVE_GOAL_KEY]: doc });
@@ -474,6 +476,7 @@ function nativeGoalRpc(input) {
       createdAt: activeExisting ? activeExisting.createdAt : now, updatedAt: now,
       continuationCount: 0, noProgressCount: 0, lastContinuedTurnId: null, nativeGoalProvider: null,
       origin: 'user', rationale: undefined, triggerMessageId: undefined, history: undefined,
+      originalGoal: input.text, originalGoalSetAt: now, originalGoalSource: 'user',
       lastActiveProvider: activeExisting ? (activeExisting.lastActiveProvider ?? null) : null,
       lastActiveModel: null,
     };
@@ -481,12 +484,25 @@ function nativeGoalRpc(input) {
     return Promise.resolve({ goal: doc });
   }
   if (input.action === 'update') {
-    // SW-03（修订派单 89-B）：对齐 engine.control update——拒绝不存在与非生效/已归档文档（防止旧计数/旧来源复活）；
-    // 历史条目写新正文、changeNote trim 后空值回退默认文案、保留最近 20 条。
+    // SW-03（修订派单 89-B）+ R214：拒绝不存在与非生效/已归档文档；
+    // 用户显式传非空 originalGoal 才修订锚点并刷新时间/来源=user、写入 history.originalGoal；
+    // 只改 text 时已有 originalGoal 原样保留且不刷新；legacy 旧文档无 originalGoal 保持老语义。
     if (!existing) return Promise.reject(new Error('会话 ' + agentId + ' 没有会话目标，无法编辑'));
     if (!existing.active || existing.archivedAt !== null) return Promise.reject(new Error('会话 ' + agentId + ' 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）'));
-    const history = [...(existing.history || []), { text: input.text, changeNote: input.changeNote?.trim() || '用户手动编辑目标', source: 'user', at: now }].slice(-20);
-    const doc = { ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history };
+    const hasOriginalGoalInput = typeof input.originalGoal === 'string';
+    const requestedOriginalGoal = hasOriginalGoalInput ? input.originalGoal.trim() : undefined;
+    if (hasOriginalGoalInput && !requestedOriginalGoal) return Promise.reject(new Error('原始目标锚点不能为空或纯空白'));
+    const entry = {
+      text: input.text,
+      changeNote: input.changeNote?.trim() || (requestedOriginalGoal !== undefined ? '用户手动修订原始目标锚点' : '用户手动编辑目标'),
+      source: 'user', at: now,
+      ...(requestedOriginalGoal !== undefined ? { originalGoal: requestedOriginalGoal } : {}),
+    };
+    const history = [...(existing.history || []), entry].slice(-20);
+    const doc = {
+      ...existing, text: input.text, revision: existing.revision + 1, active: true, status: 'active', archivedAt: null, updatedAt: now, history,
+      ...(requestedOriginalGoal !== undefined ? { originalGoal: requestedOriginalGoal, originalGoalSetAt: now, originalGoalSource: 'user' } : {}),
+    };
     write(doc);
     return Promise.resolve({ goal: doc });
   }
@@ -1138,20 +1154,20 @@ try {
     assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
     await assertBodyTailSentinelInsideSheet(page, panelSel);
   };
-  // 派单 106-A：顶部仅暂停/继续 + 清除两正交按钮，与底部元信息行一起钉住。
+  // 派单 106-A + R214：顶部查看态三个正交按钮（暂停/继续、编辑、清除），与底部元信息行一起钉住。
   const assertGoalPinned = async page => {
-    for (const name of ['暂停目标模式', '清除会话目标']) {
+    for (const name of ['暂停目标模式', '编辑会话目标', '清除会话目标']) {
       await assertInsideSheet(page, page.getByRole('button', { name, exact: true }), 'top button ' + name);
     }
     await assertInsideSheet(page, goalPanelLoc().locator('span').filter({ hasText: /^状态：/ }), 'bottom meta row');
   };
-  await check('派单106-A N1: 查看态官方 Markdown 渲染 + ScrollView 挂载、零编辑按钮/零输入框、根容器无 flex:1 静态塌陷', async () => {
+  await check('派单106-A + R214 N1: 查看态官方 Markdown 渲染 + ScrollView 挂载、提供编辑入口但查看态零输入框/零保存/零开关、根容器无 flex:1 静态塌陷', async () => {
     await goalSheet.page.evaluate(text => window.nativeSeedGoal('a1', text), SHORT_GOAL);
     await goalPanelLoc().waitFor({ state: 'visible' });
     await goalSheet.page.waitForFunction(() => window.__sheetState().hasScrollView === true);
     assert.equal((await sheetState()).mode, 'scroll');
-    // 派单 106-A：面板编辑彻底移除——零编辑按钮、零原地输入框、零保存/通知开关。
-    assert.equal(await goalPress('编辑会话目标').count(), 0);
+    // R214：查看态提供「编辑」入口（点击后才进编辑态）；查看态本身零原地输入框、零保存/通知开关。
+    assert.equal(await goalPress('编辑会话目标').count(), 1);
     assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     assert.equal(await goalPress('保存会话目标').count(), 0);
     assert.equal(await goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }).count(), 0);
@@ -1263,23 +1279,23 @@ try {
     assert.deepEqual(goalSheet.errors, []);
   });
   // ---- 派单 106-A：移动端边界与异常用例（面板只读反向锁定/远程 revision 刷新/全屏编辑屏保存失败保留草稿/暂停继续切换与失败）----
-  await check('派单106-A N9: 面板只读反向锁定——查看/确认清除双态零输入框/零保存/零通知开关（compact）', async () => {
+  await check('派单106-A + R214 N9: 面板查看/确认清除双态只读反向锁定——两态零输入框/零保存/零通知开关；查看态提供编辑入口、确认清除态仅确认/取消（compact）', async () => {
     await goalSheet.page.evaluate(text => { window.nativeSeedGoal('a1', text); window.nativeReopenGoalSheet(); }, SHORT_GOAL);
     await goalPanelLoc().waitFor({ state: 'visible' });
-    const assertReadOnly = async () => {
+    const assertReadOnly = async viewMode => {
       assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
-      assert.equal(await goalPress('编辑会话目标').count(), 0);
+      assert.equal(await goalPress('编辑会话目标').count(), viewMode ? 1 : 0);
       assert.equal(await goalPress('保存会话目标').count(), 0);
       assert.equal(await goalPress('取消编辑会话目标').count(), 0);
       assert.equal(await goalSheet.page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }).count(), 0);
       assert.equal(await goalPanelLoc().locator('[data-markdown="true"]').count(), 1);
     };
-    await assertReadOnly(); // 查看态
+    await assertReadOnly(true); // 查看态
     await goalPress('清除会话目标').click();
     await goalPress('确认清除会话目标').waitFor({ state: 'visible' });
-    await assertReadOnly(); // 确认清除态
+    await assertReadOnly(false); // 确认清除态
     await goalPress('取消清除').click();
-    await assertReadOnly(); // 回到查看态
+    await assertReadOnly(true); // 回到查看态
     await goalPanelLoc().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
     assertNoStaticCollapse(await rootLayout());
   });
@@ -1332,13 +1348,13 @@ try {
   });
   // ---- 派单 83：移动端底抽屉滚到底部根治（先红后绿）----
   // 哨兵/长目标常量与测高助手已上移至 N1 之前（派单 106-A 起 N2/N3 也复用）。
-  await check('派单83 N13: 8000 字长目标直接打开——长 Markdown 双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见（派单91：哨兵在正文末尾、来源/历史零渲染；派单106-A：块级渲染、零编辑元素）', async () => {
+  await check('派单83 + R214 N13: 8000 字长目标直接打开——长 Markdown 双态测高不锁 intrinsic、滚动器弹性、可滚到底部哨兵可见（派单91：哨兵在正文末尾、来源/历史零渲染；派单106-A：块级渲染；R214：查看态提供编辑入口但零输入框）', async () => {
     await goalSheet.page.evaluate(({ text, patch }) => { window.nativeSeedGoal('a1', text, patch); window.nativeReopenGoalSheet(); }, { text: LONG_GOAL_TEXT, patch: LONG_GOAL_PATCH });
     await goalPanelLoc().getByText('长目标段落').first().waitFor({ state: 'visible' });
     await assertLongGoalScrollsToBottom(goalSheet.page, '[data-testid="session-goal-panel"]');
     await assertGoalPinned(goalSheet.page);
-    // 派单 106-A：长目标下同样零编辑入口，正文经官方 Markdown 块级渲染。
-    assert.equal(await goalPress('编辑会话目标').count(), 0);
+    // R214：长目标查看态提供固定「编辑」入口，但仍是只读查看态（零输入框/零保存）；正文经官方 Markdown 块级渲染。
+    assert.equal(await goalPress('编辑会话目标').count(), 1);
     assert.equal(await goalSheet.page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     assert.equal(await goalPress('保存会话目标').count(), 0);
     assert.ok(await goalPanelLoc().locator('[data-md-block="list-item"]').count() > 0, 'long markdown goal must render list-item blocks');

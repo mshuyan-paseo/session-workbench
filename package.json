@@ -41,7 +41,8 @@
     "test:r193-kb-redesign-browser": "node tests/r193-kb-redesign-browser.mjs",
     "test:r208-chat-image-strip-browser": "node tests/r208-chat-image-strip-browser.mjs",
     "test:r208-web-strip-compare-browser": "node tests/r208-web-strip-compare-browser.mjs",
-    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser && npm run test:r174-r4-audit-browser && npm run test:r184-round-cursor-async-send-browser && npm run test:r185-qa-image-attach-browser && npm run test:r185-qa-images-focus-browser && npm run test:r191-v0812-panel-browser && npm run test:r193-kb-redesign-browser && npm run test:r208-chat-image-strip-browser && npm run test:r208-web-strip-compare-browser"
+    "test:r214-goal-anchor-browser": "node tests/r214-goal-anchor-browser.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui && npm run test:choices-browser && npm run test:choices-native && npm run test:choices-r50-browser && npm run test:choices-r80-browser && npm run test:choices-r81-browser && npm run test:choices-r122-browser && npm run test:r174-curated-qa-browser && npm run test:r174-r2-focus-retention-browser && npm run test:r174-r3-audit-browser && npm run test:r174-r4-audit-browser && npm run test:r184-round-cursor-async-send-browser && npm run test:r185-qa-image-attach-browser && npm run test:r185-qa-images-focus-browser && npm run test:r191-v0812-panel-browser && npm run test:r193-kb-redesign-browser && npm run test:r208-chat-image-strip-browser && npm run test:r208-web-strip-compare-browser && npm run test:r214-goal-anchor-browser"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",

@@ -147,6 +147,28 @@ function LucideShape({ name }) {
           <line x1="14" x2="14" y1="11" y2="17" />
         </>
       );
+    case 'Lock':
+      return (
+        <>
+          <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+          <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+        </>
+      );
+    case 'Anchor':
+      return (
+        <>
+          <path d="M12 22V8" />
+          <path d="M5 12H2a10 10 0 0 0 20 0h-3" />
+          <circle cx="12" cy="5" r="3" />
+        </>
+      );
+    case 'Pencil':
+      return (
+        <>
+          <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+          <path d="m15 5 4 4" />
+        </>
+      );
     case 'Check':
       return <path d="M20 6 9 17l-5-5" />;
     case 'X':

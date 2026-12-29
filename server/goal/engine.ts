@@ -463,6 +463,8 @@ export interface ExecutionCleanupOptions {
 
 export function clearExecutionFacts(doc: GoalDoc, options: ExecutionCleanupOptions = {}): GoalDoc {
   const next: GoalDoc = {
+    // R214：执行事实清理只清执行态/暂停/等待/需求守卫等字段；doc 上的只读原始目标锚点
+    // （originalGoal/originalGoalSetAt/originalGoalSource）随 ...doc 原样保留，绝不在此处清空或改写。
     ...doc,
     retryPlan: undefined,
     failureStreak: undefined,
@@ -1129,16 +1131,30 @@ export class GoalEngine {
       return { goal: doc };
     }
     if (input.action === "update") {
+      // R214（用户本人手动修订）：仅当用户显式传入非空 originalGoal 时允许修订锚点并刷新时间/来源；
+      // 只编辑 text 时已有 originalGoal 原样保留且不刷新 setAt/source；历史旧文档无 originalGoal
+      // 且旧单栏调用仅传 text 时保持老语义（不偷偷冻结），由用户显式补设或 AI 首次更新时再锁定。
+      const hasOriginalGoalInput = typeof input.originalGoal === "string";
+      const requestedOriginalGoal = hasOriginalGoalInput ? input.originalGoal!.trim() : undefined;
+      if (hasOriginalGoalInput && !requestedOriginalGoal) throw new Error("原始目标锚点不能为空或纯空白");
+      if (requestedOriginalGoal !== undefined && requestedOriginalGoal.length > 8000) throw new Error("原始目标锚点超过 8000 字上限，请精简后重试");
       const baseline = await hostTurnBaseline(this.api(), agentId);
       const doc = await this.options.tx.run(agentId, async tx => {
         const existing = parseGoalDoc((await tx.refresh())?.agent?.metadata, agentId);
         if (!existing) throw new Error(`会话 ${agentId} 没有会话目标，无法编辑`);
         if (!goalVisible(existing)) throw new Error(`会话 ${agentId} 没有生效的会话目标，无法编辑（已删除/已完成/已取消或已归档的目标不能复活）`);
         const now = this.clock.now();
-        const entry: GoalHistoryEntry = { text: input.text, changeNote: input.changeNote?.trim() || "用户手动编辑目标", source: "user", at: now };
+        const entry: GoalHistoryEntry = {
+          text: input.text,
+          changeNote: input.changeNote?.trim() || (requestedOriginalGoal !== undefined ? "用户手动修订原始目标锚点" : "用户手动编辑目标"),
+          source: "user",
+          at: now,
+          ...(requestedOriginalGoal !== undefined ? { originalGoal: requestedOriginalGoal } : {}),
+        };
         const next: GoalDoc = stripUndefinedDeep({
           ...this.scrubExecution(agentId, existing, { clearRequirementWake: true }),
           text: input.text, revision: existing.revision + 1, active: true, status: "active", archivedAt: null, updatedAt: now,
+          ...(requestedOriginalGoal !== undefined ? { originalGoal: requestedOriginalGoal, originalGoalSetAt: now, originalGoalSource: "user" as const } : {}),
           baselineTurnId: baseline.ok ? baseline.turnId : undefined,
           baselineAt: baseline.ok ? now : undefined,
           history: [...(existing.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
@@ -1236,6 +1252,7 @@ export class GoalEngine {
     // 不能沿用旧目标的执行事实与创建时间。
     const activeExisting = goalVisible(existing) ? existing : null;
     const base = activeExisting ?? newGoalDoc(agentId, text, now);
+    const origin: GoalOrigin = extra.origin ?? "user";
     return stripUndefinedDeep({
       ...this.scrubExecution(agentId, base, { resetProgress: true, clearSuspension: true, clearWaiting: true, clearRequirementWake: true }),
       text, active: true, status: "active", archivedAt: null,
@@ -1247,8 +1264,13 @@ export class GoalEngine {
       // createdAt 契约（R109）：仅活跃旧目标被整体替换时沿用原 createdAt；旧目标已关闭后新建的全新目标取本次 now。
       createdAt: activeExisting ? activeExisting.createdAt : now,
       updatedAt: now,
-      nativeGoalProvider: null, lastTurn: undefined, origin: "user", rationale: undefined, triggerMessageId: undefined, history: undefined,
+      nativeGoalProvider: null, lastTurn: undefined, rationale: undefined, triggerMessageId: undefined, history: undefined,
       ...extra,
+      // R214：任何新建/整体重设目标都同时把新 text 锁存为只读原始目标锚点（用户 set 与 AI 自启 /goal 同一入口）。
+      origin,
+      originalGoal: text,
+      originalGoalSetAt: now,
+      originalGoalSource: origin,
     });
   }
 
@@ -1374,8 +1396,14 @@ export class GoalEngine {
         const entry: GoalHistoryEntry = { text, changeNote, source: "ai", at: now };
         const hadStop = fresh.paused === true || fresh.obstruction !== undefined || fresh.continuationCount > 0 || (fresh.noProgressCount ?? 0) > 0;
         const cleaned = this.scrubExecution(agentId, fresh, userRequested ? { resetProgress: true, clearSuspension: true, clearRequirementWake: true } : {});
+        // R214：AI 只能更新当前阶段计划 text。已有锚点原样保留（含时间/来源，哪怕旧写入缺字段也不补改）；
+        // 历史旧文档没有 originalGoal 时，首次 AI 更新先把修改前的 existing.text 冻结为锚点，时间取 createdAt、来源取 origin。
+        const originalAnchorFields: Pick<GoalDoc, "originalGoal" | "originalGoalSetAt" | "originalGoalSource"> =
+          fresh.originalGoal !== undefined
+            ? {}
+            : { originalGoal: fresh.text, originalGoalSetAt: fresh.createdAt ?? now, originalGoalSource: fresh.origin ?? "user" };
         const next: GoalDoc = {
-          ...cleaned, text, revision: fresh.revision + 1, updatedAt: now,
+          ...cleaned, ...originalAnchorFields, text, revision: fresh.revision + 1, updatedAt: now,
           history: [...(fresh.history ?? []), entry].slice(-GOAL_HISTORY_LIMIT),
           ...(userRequested ? { resumeRequestedAt: now } : {}),
         };
@@ -1472,7 +1500,16 @@ export class GoalEngine {
       let created: GoalDoc | null = null;
       await this.options.tx.run(agentId, async tx => {
         if ((await tx.refresh())?.agent?.metadata?.[GOAL_METADATA_KEY] != null) return;
-        const next: GoalDoc = { ...newGoalDoc(agentId, command!.text, this.clock.now()), origin: "user", lastActiveProvider: snap.provider, lastActiveModel: snap.model ?? null };
+        const now = this.clock.now();
+        const next: GoalDoc = {
+          ...newGoalDoc(agentId, command!.text, now),
+          origin: "user",
+          originalGoal: command!.text,
+          originalGoalSetAt: now,
+          originalGoalSource: "user",
+          lastActiveProvider: snap.provider,
+          lastActiveModel: snap.model ?? null,
+        };
         await tx.write({ [GOAL_METADATA_KEY]: next });
         created = next;
       });
