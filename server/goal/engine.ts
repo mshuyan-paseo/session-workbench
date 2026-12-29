@@ -78,6 +78,14 @@ import {
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { CHOICES_METADATA_KEY, isChildSessionSignals, listActiveChoiceCardIds, summarizePendingChoices } from "../../shared/choices.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
+import { createFailureThrottle, type FailureThrottle } from "../failure-throttle.ts";
+import {
+  readTurn,
+  scanTimeline,
+  type ReadTurnResult,
+  type TimelineLike,
+  type TimelineReadReason,
+} from "../timeline-reader.ts";
 import type { SwitchGuard, SwitchGuardStatus } from "./switch-guard.ts";
 import { createGoalStartTool, createGoalTools } from "./tools.ts";
 import {
@@ -399,8 +407,18 @@ const RETRYABLE_REASONS = new Set<GoalStopReason>(["turn_failed", "network_timeo
 const BLOCKED_REASONS = new Set<GoalStopReason>([
   "turn_failed", "network_timeout", "process_exit", "quota_wait", "send_failed", "delivery_unknown", "agent_error", "relay_missed", "native_loop_lost", "unknown",
 ]);
-const OFFLINE_PAGE_LIMIT = 100;
-const OFFLINE_MAX_PAGES = 10;
+/** R221 D-C3 explicit protection budgets for every bounded goal timeline read. */
+const GOAL_TURN_MAX_PAGES = 200;
+const GOAL_TURN_MAX_ENTRIES = 2000;
+const GOAL_TURN_MAX_BYTES = 32 * 1024 * 1024;
+const GOAL_TURN_TIMEOUT_MS = 15_000;
+const GOAL_OFFLINE_MAX_PAGES = 100;
+const GOAL_OFFLINE_MAX_ENTRIES = 5000;
+const GOAL_OFFLINE_MAX_BYTES = 32 * 1024 * 1024;
+const GOAL_GUARD_MAX_PAGES = 100;
+const GOAL_GUARD_MAX_ENTRIES = 4000;
+const GOAL_GUARD_MAX_BYTES = 32 * 1024 * 1024;
+const GOAL_GUARD_TIMEOUT_MS = 15_000;
 /** R117 S-03：服务端目标观察订阅失效后的受控退避档位（首档 500ms 起，之后稳定 30s）。 */
 export const GOAL_OBSERVATION_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000, 10_000] as const;
 export const GOAL_OBSERVATION_RETRY_STEADY_MS = 30_000;
@@ -503,6 +521,7 @@ export class GoalEngine {
   private observationLastRebuildError: unknown = null;
   private observationRetryDelays: readonly number[];
   private observationRetrySteadyMs: number;
+  private failureThrottle: FailureThrottle;
   private background = new Set<Promise<unknown>>();
   private remoteCaptures = new Map<string, Set<Promise<void>>>();
   private probeCache: RemoteProbeCache = createRemoteProbeCache();
@@ -541,6 +560,11 @@ export class GoalEngine {
     const configuredSteady = options.observationRetrySteadyMs;
     this.observationRetrySteadyMs = typeof configuredSteady === "number" && Number.isFinite(configuredSteady) && configuredSteady >= 0
       ? configuredSteady : GOAL_OBSERVATION_RETRY_STEADY_MS;
+    this.failureThrottle = createFailureThrottle({
+      log: line => this.log(line),
+      everyN: 10,
+      everyMs: 60_000,
+    });
   }
 
   bind(paseo: GoalPaseoApi): void {
@@ -559,7 +583,23 @@ export class GoalEngine {
   }
 
   private fail(scope: string, error: unknown): void {
-    this.log(`[session-workbench] 目标引擎${scope}失败（非致命）：${sanitizeText(error)}`);
+    // R221 D-C8: the outer contribute logger owns the single `[session-workbench]` prefix.
+    this.log(`目标引擎${scope}失败（非致命）：${sanitizeText(error)}`);
+  }
+
+  /** R221 D-C3: single typed access to the official timeline handle for unified bounded reads. */
+  private timelineOf(agentId: string): TimelineLike<GoalTimelineEntry> {
+    return this.api().agents.ref(agentId).timeline as unknown as TimelineLike<GoalTimelineEntry>;
+  }
+
+  private readGoalTurn(agentId: string, turnId?: string | null): Promise<ReadTurnResult<GoalTimelineEntry>> {
+    return readTurn<GoalTimelineEntry>(this.timelineOf(agentId), {
+      ...(turnId !== undefined ? { turnId } : {}),
+      maxPages: GOAL_TURN_MAX_PAGES,
+      maxEntries: GOAL_TURN_MAX_ENTRIES,
+      maxBytes: GOAL_TURN_MAX_BYTES,
+      timeoutMs: GOAL_TURN_TIMEOUT_MS,
+    });
   }
 
   // ---- 单一 AgentRuntime 生命周期与唯一调度入口 ----
@@ -1354,12 +1394,18 @@ export class GoalEngine {
     const rootReason = await this.rootRejection(agentId, caller);
     if (rootReason) return { ok: false, reason: rootReason };
     if (goalVisible(await this.readGoal(agentId))) return { ok: false, reason: "本会话已有生效目标，不能重复启动；如需调整目标请改用 session_goal_update" };
-    let entries: readonly GoalTimelineEntry[];
+    let read: ReadTurnResult<GoalTimelineEntry>;
     try {
-      entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
+      read = await this.readGoalTurn(agentId);
     } catch {
       return { ok: false, reason: "无法读取会话时间线，无法核实触发来源，未启动目标模式" };
     }
+    // R221 D-C3: a bounded page slice is never treated as the whole turn. If the protected
+    // budget cannot prove the turn beginning, fail closed with an explicit verification error.
+    if (!read.complete || read.truncated) {
+      return { ok: false, reason: "无法完整读取本回合时间线，无法核实触发来源，未启动目标模式" };
+    }
+    const entries = read.entries;
     const inbound = latestInboundMessage(entries);
     if (!inbound) return { ok: false, reason: "本回合没有找到入站消息，无法核实触发来源，未启动目标模式" };
     if (inbound.kind === "plugin") return { ok: false, reason: "本回合由插件自身的续跑/接力消息触发，不能自行启动目标模式" };
@@ -1371,13 +1417,15 @@ export class GoalEngine {
     return { ok: true, goal: doc };
   }
 
-  private async isRealUserTurn(agentId: string): Promise<boolean> {
+  /** true=user-initiated, false=AI/other, null=incomplete/unknown (caller fails closed without writes). */
+  private async isRealUserTurn(agentId: string): Promise<boolean | null> {
     try {
-      const entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
-      const kind = latestInboundMessage(entries)?.kind;
+      const read = await this.readGoalTurn(agentId);
+      if (!read.complete || read.truncated) return null;
+      const kind = latestInboundMessage(read.entries)?.kind;
       // 用户主动答卡与真实用户消息同级：均属于用户交互回合（S-01）。
       return kind === "user" || kind === "user-card";
-    } catch { return false; }
+    } catch { return null; }
   }
 
   async updateVerified(agentId: string, text: string, changeNote: string, caller: { parentAgentId?: string | null; background?: boolean }): Promise<GoalWriteVerdict> {
@@ -1386,7 +1434,11 @@ export class GoalEngine {
     if (rootReason) return { ok: false, reason: rootReason };
     this.beginOperation(agentId);
     try {
-      const userRequested = await this.isRealUserTurn(agentId);
+      const realUserTurn = await this.isRealUserTurn(agentId);
+      // Incomplete big-turn evidence must not be misclassified as AI self-edit (which would keep
+      // stale progress/obstruction) nor as a user override without proof; refuse without writing.
+      if (realUserTurn === null) return { ok: false, reason: "无法完整读取本回合时间线，无法确认更新来源，未写入任何数据" };
+      const userRequested = realUserTurn;
       let updated: GoalDoc | null = null;
       let restored = false;
       await this.options.tx.run(agentId, async tx => {
@@ -1478,7 +1530,28 @@ export class GoalEngine {
     try {
       const snap = (await this.api().agents.ref(agentId).refresh())?.agent;
       if (!snap || snap.metadata?.[GOAL_METADATA_KEY] != null) return false;
-      const entries = await this.offlineEntries(agentId);
+      const offlineRead = await this.offlineEntries(agentId);
+      const entries = offlineRead.entries;
+      if (!offlineRead.complete) {
+        // Bounded lookback could not reach the full user window; only a command actually seen in
+        // the collected pages may be restored. Missing /goal never becomes a false negative log spam.
+        const budgetReason: TimelineReadReason | undefined = offlineRead.reason;
+        const mayBeBudget = budgetReason === "page_limit" || budgetReason === "entries_limit"
+          || budgetReason === "bytes_limit" || budgetReason === "time_limit";
+        let sawCommand = false;
+        for (const entry of entries) {
+          const item = entry?.item;
+          if (item?.type === "user_message" && typeof item.text === "string" && parseGoalCommand(item.text)) { sawCommand = true; break; }
+        }
+        if (!sawCommand) {
+          if (mayBeBudget) {
+            this.failureThrottle.failure("goal:offline:budget", "目标引擎离线目标回查达到读取预算（降级跳过）", budgetReason);
+          } else {
+            this.failureThrottle.failure("goal:offline:read", "目标引擎离线目标回查失败（非致命）", offlineRead.error ?? offlineRead.reason ?? "读取失败");
+          }
+          return false;
+        }
+      }
       let users = 0; let cut = 0;
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         if (entries[i]?.item?.type === "user_message" && ++users >= this.offlineLookbackUsers) { cut = i; break; }
@@ -1525,42 +1598,60 @@ export class GoalEngine {
     }
   }
 
-  private async offlineEntries(agentId: string): Promise<readonly GoalTimelineEntry[]> {
-    const collected: GoalTimelineEntry[] = [];
-    const seen = new Set<number>();
-    let cursor: { epoch: string; seq: number } | undefined;
+  private async offlineEntries(agentId: string): Promise<{ entries: GoalTimelineEntry[]; complete: boolean; reason?: TimelineReadReason; error?: unknown }> {
     let users = 0;
-    for (let page = 0; page < OFFLINE_MAX_PAGES; page += 1) {
-      const result = await this.api().agents.ref(agentId).timeline.refetch({
-        direction: cursor ? "before" : "tail", limit: OFFLINE_PAGE_LIMIT, wholeTurns: true, ...(cursor ? { cursor } : {}),
-      });
-      const fresh: GoalTimelineEntry[] = [];
-      for (const entry of result?.entries ?? []) {
-        if (typeof entry.seqStart === "number") { if (seen.has(entry.seqStart)) continue; seen.add(entry.seqStart); }
-        fresh.push(entry);
-      }
-      collected.unshift(...fresh);
-      users += fresh.filter(e => e.item?.type === "user_message").length;
-      if (users >= this.offlineLookbackUsers || !result?.hasOlder || !result.startCursor) break;
-      cursor = result.startCursor;
-    }
-    return collected;
+    const lookbackUsers = this.offlineLookbackUsers;
+    const scan = await scanTimeline<GoalTimelineEntry>(this.timelineOf(agentId), {
+      limit: 200,
+      wholeTurns: true,
+      maxPages: GOAL_OFFLINE_MAX_PAGES,
+      maxEntries: GOAL_OFFLINE_MAX_ENTRIES,
+      maxBytes: GOAL_OFFLINE_MAX_BYTES,
+      timeoutMs: GOAL_TURN_TIMEOUT_MS,
+      onPage(entries) {
+        for (const entry of entries) {
+          if (entry?.item?.type === "user_message") users += 1;
+        }
+        if (users >= lookbackUsers) return "stop";
+        return undefined;
+      },
+    });
+    return {
+      entries: scan.entries,
+      complete: scan.complete,
+      ...(scan.reason ? { reason: scan.reason } : {}),
+      ...(scan.error !== undefined ? { error: scan.error } : {}),
+    };
   }
 
-  private async turnEntries(agentId: string, turnId: string | null): Promise<readonly GoalTimelineEntry[]> {
-    const entries = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
-    return turnId === null ? entries : entries.filter(entry => entry.turnId === turnId);
+  private async turnEntries(agentId: string, turnId: string | null): Promise<{ entries: GoalTimelineEntry[]; complete: boolean; truncated: boolean; reason?: TimelineReadReason }> {
+    const read = await this.readGoalTurn(agentId, turnId);
+    return {
+      entries: read.entries,
+      complete: read.complete,
+      truncated: read.truncated,
+      ...(read.reason ? { reason: read.reason } : {}),
+    };
   }
 
   /** R89：一次公开尾读同时给出本回合条目与最新整轮 turnId，供“后继已出现”的乱序/迟到回退。 */
-  private async turnObservation(agentId: string, turnId: string | null): Promise<{ entries: readonly GoalTimelineEntry[]; rawEntries: readonly GoalTimelineEntry[]; latestTurnId: string | null }> {
-    const raw = (await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }))?.entries ?? [];
+  private async turnObservation(agentId: string, turnId: string | null): Promise<{ entries: readonly GoalTimelineEntry[]; rawEntries: readonly GoalTimelineEntry[]; latestTurnId: string | null; complete: boolean; truncated: boolean; reason?: TimelineReadReason; error?: unknown }> {
+    const read = await this.readGoalTurn(agentId, turnId);
+    const raw = read.rawEntries;
     let latestTurnId: string | null = null;
     for (let index = raw.length - 1; index >= 0; index -= 1) {
       const id = raw[index]?.turnId;
       if (typeof id === "string" && id.length > 0) { latestTurnId = id; break; }
     }
-    return { entries: turnId === null ? raw : raw.filter(entry => entry?.turnId === turnId), rawEntries: raw, latestTurnId };
+    return {
+      entries: read.entries,
+      rawEntries: raw,
+      latestTurnId,
+      complete: read.complete,
+      truncated: read.truncated,
+      ...(read.reason ? { reason: read.reason } : {}),
+      ...(read.error !== undefined ? { error: read.error } : {}),
+    };
   }
 
   private requirementDigest(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
@@ -1647,12 +1738,15 @@ export class GoalEngine {
     if (outcomeKind !== "completed") return { handled: false };
     let rawEntries: readonly GoalTimelineEntry[];
     try {
-      const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      const read = await this.readGoalTurn(agentId, event.turnId);
+      // R221 D-C3: incomplete/truncated evidence is never proof that this was ordinary chat.
+      // Fall back to the full path without marking the turn finished.
+      if (!read.complete || read.truncated) return { handled: false };
       // Y2：读取抛错、返回畸形/空条目、或没有覆盖本回合条目 → 事实不确定，必须回落完整主路径。
-      if (!page || !Array.isArray(page.entries) || page.entries.length === 0) return { handled: false };
+      if (!Array.isArray(read.rawEntries) || read.rawEntries.length === 0) return { handled: false };
       // r3/D4：逐元素严格校验非 null 普通对象 + 完整有效 item；[null]/残缺对象等绝不进入 filter/assistantText 造成异常或误判完整。
-      if (!page.entries.every(entry => isCompleteFastTimelineEntry(entry))) return { handled: false };
-      rawEntries = page.entries;
+      if (!read.rawEntries.every(entry => isCompleteFastTimelineEntry(entry))) return { handled: false };
+      rawEntries = read.rawEntries;
     } catch (error) {
       this.fail("普通聊天回合观察", error);
       return { handled: false };
@@ -1666,7 +1760,10 @@ export class GoalEngine {
       entry.item?.type === "assistant_message" && typeof entry.item.text === "string" && entry.item.text.trim().length > 0);
     if (!hasUsableAssistantMessage) return { handled: false };
     const text = lastUserMessageText(entries);
-    const command = text === null ? null : parseGoalCommand(text);
+    // R221 D-C3: absence of the user message may mean the bounded tail cut it off. Fail closed
+    // to the full path instead of silently marking this turn handled and losing /goal.
+    if (text === null) return { handled: false };
+    const command = parseGoalCommand(text);
     if (command) return { handled: false }; // /goal 指令交给完整原链路处理（applyCommand/启动/幂等/续跑）
     // Y2：快路径必须以权威 refresh 复核（不能用陈旧 after payload 代替）。
     // 读取抛错或返回 null/undefined 都是状态不确定 → 不标完成、不写候选，回落完整主路径重读处理并发目标。
@@ -1735,7 +1832,13 @@ export class GoalEngine {
       }
       await this.captureRequirementBaseline(agentId, eventMetadata);
       await this.settleRemoteCaptures(agentId);
-      const entries = await this.turnEntries(agentId, event.turnId);
+      const read = await this.turnEntries(agentId, event.turnId);
+      if (!read.complete || read.truncated) {
+        // R221 D-C3: incomplete evidence must not scrub/attribute/stop from a partial slice.
+        this.failureThrottle.failure("goal:turn-before", "目标引擎回合前时间线读取不完整（降级跳过本轮前处理）", read.reason ?? "truncated");
+        return;
+      }
+      const entries = read.entries;
       const text = lastUserMessageText(entries);
       const command = text === null ? null : parseGoalCommand(text);
       if (command) {
@@ -1860,16 +1963,45 @@ export class GoalEngine {
     try {
       await this.settleRemoteCaptures(agentId);
       const observed = await this.turnObservation(agentId, event.turnId);
+      if (!observed.complete || observed.truncated) {
+        // R221 D-C3: partial slices cannot prove completion/cancel markers, tool progress or
+        // user attribution. Preserve goal/runtime state and leave the turn open for a later read.
+        this.failureThrottle.failure(
+          "goal:turn-after",
+          "目标引擎回合后处理暂缓（时间线读取不完整，降级保留现场待重试）",
+          observed.error ?? observed.reason ?? "truncated",
+        );
+        return;
+      }
       // R89-R3：seenSeq 已知且未在入口淘汰的回合由内存序证明不旧（含 C 已 before 但 tail 暂未追上的在线新回合），
       // 直接免于冷启动歧义核查；未见过的回合若 observed.latest===event，则宿主权威证实它就是最新整轮（双丢 hook 的新 B）。
       const observedIsLatest = event.turnId !== null && observed.latestTurnId === event.turnId;
       const coldAmbiguous = event.turnId !== null && seenSeqAtEntry === undefined && !observedIsLatest;
       let widerEntries: readonly GoalTimelineEntry[] | null | undefined;
-      const loadWiderEntries = async (): Promise<readonly GoalTimelineEntry[] | null> => {
+      const loadWiderEntries = async (eventTurnId: string, anchorTurnId: string): Promise<readonly GoalTimelineEntry[] | null> => {
         if (widerEntries !== undefined) return widerEntries;
         try {
-          const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 10, wholeTurns: true });
-          widerEntries = page?.entries ?? [];
+          let sawEvent = false;
+          let sawAnchor = false;
+          const scan = await scanTimeline<GoalTimelineEntry>(this.timelineOf(agentId), {
+            limit: 200,
+            wholeTurns: true,
+            maxPages: GOAL_TURN_MAX_PAGES,
+            maxEntries: GOAL_TURN_MAX_ENTRIES,
+            maxBytes: GOAL_TURN_MAX_BYTES,
+            timeoutMs: GOAL_TURN_TIMEOUT_MS,
+            onPage(entries) {
+              for (const entry of entries) {
+                const id = entry?.turnId;
+                if (typeof id !== "string" || id.length === 0) continue;
+                if (id === eventTurnId) sawEvent = true;
+                if (id === anchorTurnId) sawAnchor = true;
+              }
+              return sawEvent && sawAnchor ? "stop" : undefined;
+            },
+          });
+          // Budget exhaustion before both anchors are located cannot prove absence/staleness.
+          widerEntries = scan.complete ? scan.entries : null;
         } catch (error) {
           this.fail("旧回合宽尾页顺序核查", error);
           widerEntries = null;
@@ -1881,7 +2013,7 @@ export class GoalEngine {
       if (coldAmbiguous && event.turnId !== null) {
         const openAnchor = rt0.openTurnId;
         if (openAnchor !== null && openAnchor !== event.turnId && observed.latestTurnId === openAnchor) {
-          const wider = await loadWiderEntries();
+          const wider = await loadWiderEntries(event.turnId, openAnchor);
           if (this.disposed) return;
           if (this.widerTailProvesStale(wider, event.turnId, openAnchor, event.outcome?.kind, rt0.sending === null && rt0.preAuth === null)) {
             this.dropStaleTerminal(rt0, event.turnId);
@@ -1935,7 +2067,7 @@ export class GoalEngine {
             return;
           }
           if (coldAmbiguous && observed.latestTurnId === anchor) {
-            const wider = await loadWiderEntries();
+            const wider = await loadWiderEntries(event.turnId, anchor);
             if (this.disposed) return;
             if (this.widerTailProvesStale(wider, event.turnId, anchor, event.outcome?.kind, rt0.sending === null && rt0.preAuth === null)) {
               staleTerminal = true;
@@ -2215,9 +2347,10 @@ export class GoalEngine {
         if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
         cursor = result.pageInfo.nextCursor;
       }
+      this.failureThrottle.recovered("goal:startup-scan", "目标引擎启动扫描已恢复");
       return true;
     } catch (error) {
-      this.fail("启动扫描", error);
+      this.failureThrottle.failure("goal:startup-scan", "目标引擎启动扫描失败（非致命）", error);
       return false;
     }
   }
@@ -2236,7 +2369,7 @@ export class GoalEngine {
     const delay = attempt <= this.observationRetryDelays.length
       ? this.observationRetryDelays[attempt - 1]!
       : this.observationRetrySteadyMs;
-    if (attempt === 1 || attempt % 10 === 0) this.fail("状态观察重建", error);
+    this.failureThrottle.failure("goal:observation:rebuild", "目标引擎状态观察重建失败（非致命，将退避重试）", error);
     this.clearObservationRetry();
     let handle = 0;
     handle = this.clock.setTimer(() => {
@@ -2269,12 +2402,14 @@ export class GoalEngine {
       result = await this.api().agents.list({ filter: { includeArchived: false, includeBackground: true }, page: { limit: 200 }, subscribe: {} });
     } catch (error) {
       this.observationLastRebuildError = error;
-      this.fail("状态观察建立", error);
+      this.failureThrottle.failure("goal:observation:rebuild", "目标引擎状态观察建立失败（非致命）", error);
       return false;
     }
     const subscription = result?.subscription;
     if (!subscription) {
-      this.observationLastRebuildError = new Error("宿主未返回目标状态观察订阅句柄");
+      const error = new Error("宿主未返回目标状态观察订阅句柄");
+      this.observationLastRebuildError = error;
+      this.failureThrottle.failure("goal:observation:rebuild", "目标引擎状态观察建立失败（非致命）", error);
       return false;
     }
     if (this.disposed) {
@@ -2338,6 +2473,7 @@ export class GoalEngine {
       return this.disposed;
     }
     this.observationUnsub = typeof unsubscribe === "function" ? unsubscribe : null;
+    this.failureThrottle.recovered("goal:observation:rebuild", "目标引擎状态观察已恢复");
     return true;
   }
 
@@ -2681,23 +2817,39 @@ export class GoalEngine {
   private async hasUnprocessedUserMessage(agentId: string, lastTurnId: string | null | undefined): Promise<boolean> {
     if (!lastTurnId) return true;
     try {
-      const page = await withIoTimeout(Promise.resolve(this.api().agents.ref(agentId).timeline.refetch({
-        direction: "tail", limit: 20, wholeTurns: true,
-      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-      const entries = Array.isArray(page?.entries) ? page!.entries : [];
       const choicesPrefix = `${GOAL_MESSAGE_PREFIX}choices:`;
-      // 只认出现在刚结束回合（lastTurnId）之后、尚未处理的新真实用户消息；
-      // 已处理过的更早用户消息（例如自动续跑回合之前的原始指令）不是用户抢发。
-      for (let index = entries.length - 1; index >= 0; index -= 1) {
-        const entry = entries[index];
-        if (typeof entry.turnId === "string" && entry.turnId === lastTurnId) break;
-        const item = entry?.item;
-        if (item?.type !== "user_message") continue;
-        const messageId = typeof item.messageId === "string" ? item.messageId : typeof item.clientMessageId === "string" ? item.clientMessageId : null;
-        // 本插件托管的续跑/通知不是用户消息；choices 回传是用户主动交互，按用户消息对待。
-        if (messageId && messageId.startsWith(GOAL_MESSAGE_PREFIX) && !messageId.startsWith(choicesPrefix)) continue;
-        return true;
-      }
+      let foundUser = false;
+      let reachedLastTurn = false;
+      const scan = await scanTimeline<GoalTimelineEntry>(this.timelineOf(agentId), {
+        limit: 20,
+        wholeTurns: false,
+        maxPages: GOAL_GUARD_MAX_PAGES,
+        maxEntries: GOAL_GUARD_MAX_ENTRIES,
+        maxBytes: GOAL_GUARD_MAX_BYTES,
+        timeoutMs: GOAL_GUARD_TIMEOUT_MS,
+        onPage(entries) {
+          // Pages arrive newest -> older; within a page scan newest row first as well.
+          for (let index = entries.length - 1; index >= 0; index -= 1) {
+            const entry = entries[index];
+            if (typeof entry?.turnId === "string" && entry.turnId === lastTurnId) {
+              reachedLastTurn = true;
+              return "stop";
+            }
+            const item = entry?.item;
+            if (item?.type !== "user_message") continue;
+            const messageId = typeof item.messageId === "string" ? item.messageId : typeof item.clientMessageId === "string" ? item.clientMessageId : null;
+            // 本插件托管的续跑/通知不是用户消息；choices 回传是用户主动交互，按用户消息对待。
+            if (messageId && messageId.startsWith(GOAL_MESSAGE_PREFIX) && !messageId.startsWith(choicesPrefix)) continue;
+            foundUser = true;
+            return "stop";
+          }
+          return undefined;
+        },
+      });
+      if (foundUser) return true;
+      if (reachedLastTurn && scan.complete) return false;
+      // R221 D-C3: budget/error truncation cannot prove there is no newer user message -> yield.
+      if (!scan.complete || scan.truncated) return true;
       return false;
     } catch {
       return true;
@@ -3778,5 +3930,6 @@ export class GoalEngine {
     await Promise.all([...this.background, ...inFlight, ...lifecycleLanes]);
     this.lifecycleLanes.clear();
     this.runtimes.clear();
+    this.failureThrottle.dispose();
   }
 }

@@ -17,6 +17,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 export interface RequirementServerOptions {
   /** 与目标模块共享的按 agentId 串行事务管理器；未注入时自建。 */
   tx?: MetadataTransactionManager;
+  /** R221: long-lived host service API injected from contribute(server.paseo). */
+  paseo?: PaseoApi;
 }
 
 /**
@@ -41,11 +43,12 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
   async function ensure(paseo: PaseoApi): Promise<RequirementService> {
     if (disposed) throw new Error("需求清单插件已停止");
     if (!service) {
-      const tx = options.tx ?? new MetadataTransactionManager(paseo.agents);
-      tx.bind(paseo.agents);
-      const created = new RequirementService(new RequirementStore(paseo.agents, tx), {
+      const runtimePaseo = options.paseo ?? paseo;
+      const tx = options.tx ?? new MetadataTransactionManager(runtimePaseo.agents);
+      tx.bind(runtimePaseo.agents);
+      const created = new RequirementService(new RequirementStore(runtimePaseo.agents, tx), {
         migrate: async () => {
-          const result = await migrateLegacyLedger({ root: legacyRoot, access: paseo.agents, log });
+          const result = await migrateLegacyLedger({ root: legacyRoot, access: runtimePaseo.agents, log });
           // 迁移每服务实例只跑一次；仍有写入失败时下次插件启动幂等重试。
           legacyPending = result.failed.length > 0;
         },
@@ -167,7 +170,8 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
 }
 
 export function createRequirementChecklistServer(server: PluginServerContext, options: RequirementServerOptions = {}) {
-  const handlers = createRequirementHandlers(options);
+  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  const handlers = createRequirementHandlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore),
     server.addHook("agent.turn.before", handlers.turnBefore),

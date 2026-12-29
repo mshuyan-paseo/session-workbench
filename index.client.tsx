@@ -88,10 +88,10 @@ export default function contribute(client: PluginClientContext) {
   const reportedWebDiagnostics = new Set<string>();
   const runtime: PluginRuntime = {
     instanceId, client, registry, sync, editor, toast,
-    reportWebDiagnostic: (reason, selectorCount, detail) => {
+    reportWebDiagnostic: (reason, selectorCount, detail, counts) => {
       if (reportedWebDiagnostics.has(reason)) return;
       reportedWebDiagnostics.add(reason);
-      void client.rpc(webDiagnosticRpc, { reason, selectorCount, detail }).catch(() => { /* diagnostics are best-effort */ });
+      void client.rpc(webDiagnosticRpc, { reason, selectorCount, detail, ...(counts ?? {}) }).catch(() => { /* diagnostics are best-effort */ });
     },
   };
   const removers = [

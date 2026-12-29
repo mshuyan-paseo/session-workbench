@@ -29,6 +29,7 @@
  */
 
 import { classifyHostTimelineEntries, lookupHostQueueMessage } from "../host-delivery.ts";
+import { scanTimeline as scanBoundedTimeline, type TimelineLike, type TimelineReadReason } from "../timeline-reader.ts";
 
 export type ChoiceDeliveryProbeUnknownReason = "rejected" | "missing_turn" | "malformed" | "unavailable" | "page_limit" | "queue_error";
 
@@ -38,9 +39,16 @@ export type ChoiceDeliveryProbeResult =
   | { status: "absent" }
   | { status: "unknown"; error: unknown; reason?: ChoiceDeliveryProbeUnknownReason };
 
-/** 单次核对最多向前翻 20 页 × 200 条；更早历史未核完时按 unknown 保守转可重试，不冒充结论。 */
+/**
+ * R221 D-C5 explicit cumulative budget. The old fixed 20-page ceiling collapsed to only a few
+ * dozen rows under 0.23.0's 512 KiB page budget; budgets are now explicit and generous while
+ * any exhausted budget is still reported as unknown(page_limit), never absent/delivered.
+ */
 export const CHOICE_TIMELINE_PROBE_PAGE_LIMIT = 200;
-export const CHOICE_TIMELINE_PROBE_MAX_PAGES = 20;
+export const CHOICE_TIMELINE_PROBE_MAX_PAGES = 200;
+export const CHOICE_TIMELINE_PROBE_MAX_ENTRIES = 40_000;
+export const CHOICE_TIMELINE_PROBE_MAX_BYTES = 64 * 1024 * 1024;
+export const CHOICE_TIMELINE_PROBE_TIMEOUT_MS = 15_000;
 
 type TimelineScanResult =
   | { status: "delivered" }
@@ -48,24 +56,26 @@ type TimelineScanResult =
   | { status: "unknown"; error: Error; reason: ChoiceDeliveryProbeUnknownReason };
 
 async function scanTimeline(timeline: any, messageId: string): Promise<TimelineScanResult> {
-  let cursor: { epoch?: unknown; seq?: unknown } | undefined;
-  let direction: "tail" | "before" = "tail";
-  for (let page = 0; page < CHOICE_TIMELINE_PROBE_MAX_PAGES; page += 1) {
-    const payload = await timeline.refetch({
-      direction,
+  try {
+    let matched: ReturnType<typeof classifyHostTimelineEntries> | null = null;
+    const scan = await scanBoundedTimeline<unknown>(timeline as TimelineLike<unknown>, {
       limit: CHOICE_TIMELINE_PROBE_PAGE_LIMIT,
-      ...(cursor !== undefined ? { cursor } : {}),
+      maxPages: CHOICE_TIMELINE_PROBE_MAX_PAGES,
+      maxEntries: CHOICE_TIMELINE_PROBE_MAX_ENTRIES,
+      maxBytes: CHOICE_TIMELINE_PROBE_MAX_BYTES,
+      timeoutMs: CHOICE_TIMELINE_PROBE_TIMEOUT_MS,
+      onPage(entries) {
+        const match = classifyHostTimelineEntries(entries, messageId);
+        if (match.status !== "not_found") {
+          matched = match;
+          return "stop";
+        }
+        return undefined;
+      },
     });
-    if (!payload || payload.error !== undefined && payload.error !== null) {
-      return { status: "unknown", reason: "unavailable", error: new Error(String(payload?.error ?? "时间线查询返回空结果")) };
-    }
-    // 严格校验响应形状：缺 entries / entries 非数组是畸形响应，绝不能被当成“历史为空”而判 absent。
-    if (!Array.isArray(payload.entries)) {
-      return { status: "unknown", reason: "malformed", error: new Error("时间线响应缺少 entries 数组，无法核对送达状态") };
-    }
-    const match = classifyHostTimelineEntries(payload.entries, messageId);
-    if (match.status === "accepted") return { status: "delivered" };
-    if (match.status === "unaccepted") {
+    const match = matched as ReturnType<typeof classifyHostTimelineEntries> | null;
+    if (match?.status === "accepted") return { status: "delivered" };
+    if (match?.status === "unaccepted") {
       return {
         status: "unknown",
         reason: match.reason,
@@ -74,24 +84,29 @@ async function scanTimeline(timeline: any, messageId: string): Promise<TimelineS
           : "时间线匹配的 user_message 缺少有效 accepted turnId，无法确认已送达"),
       };
     }
-    if (match.status === "malformed") {
+    if (match?.status === "malformed") {
       return { status: "unknown", reason: "malformed", error: new Error("时间线响应含畸形条目，无法核对送达状态") };
     }
-    if (payload.hasOlder !== true) return { status: "absent" };
-    const next = payload.startCursor as { epoch?: unknown; seq?: unknown } | null | undefined;
-    if (!next || typeof next !== "object") {
-      return { status: "unknown", reason: "page_limit", error: new Error("时间线仍有更早历史但缺少分页游标") };
+    if (scan.complete) return { status: "absent" };
+    const reason = scan.reason as TimelineReadReason | undefined;
+    if (reason === "malformed") {
+      return { status: "unknown", reason: "malformed", error: new Error("时间线响应缺少 entries 数组，无法核对送达状态") };
     }
-    if (cursor && next.epoch === cursor.epoch && next.seq === cursor.seq) {
-      return { status: "unknown", reason: "page_limit", error: new Error("时间线分页游标未推进") };
+    if (reason === "error" || reason === "throw" || reason === "unavailable") {
+      return { status: "unknown", reason: "unavailable", error: new Error(String(scan.error ?? "时间线查询返回错误，无法核对送达状态")) };
     }
-    if (page === CHOICE_TIMELINE_PROBE_MAX_PAGES - 1) {
-      return { status: "unknown", reason: "page_limit", error: new Error("时间线历史超过核对页数上限") };
-    }
-    cursor = next;
-    direction = "before";
+    return {
+      status: "unknown",
+      reason: "page_limit",
+      error: new Error(reason === "cursor_missing"
+        ? "时间线仍有更早历史但缺少分页游标"
+        : reason === "cursor_stuck"
+          ? "时间线分页游标未推进"
+          : `时间线核对预算未穷尽（${String(reason ?? "unknown")}）`),
+    };
+  } catch (error) {
+    return { status: "unknown", reason: "unavailable", error: error instanceof Error ? error : new Error(String(error)) };
   }
-  return { status: "unknown", reason: "page_limit", error: new Error("时间线历史未能完成核对") };
 }
 
 export async function probeChoiceTimelineDelivery(
@@ -108,7 +123,7 @@ export async function probeChoiceTimelineDelivery(
     }
     const timeline = ref?.timeline;
     let timelineResult: TimelineScanResult;
-    if (!timeline || typeof timeline.refetch !== "function") {
+    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) {
       timelineResult = { status: "unknown", reason: "unavailable", error: new Error("宿主未提供会话时间线查询接口") };
     } else {
       timelineResult = await scanTimeline(timeline, messageId);

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased（R221 Wave 2A，版本保持 `0.8.21`，仅特性分支 `feat/r221-0230-wave2a`）
+
+### R221 Wave 2A：Paseo 0.23.0 双轨兼容彻底根治后台作用域、15 处有界分页、异步批注挂载与日志卫生
+
+- **D-C1/D-C6/S-C1 服务身份单源**：`index.server.ts` 最外层解析 `server.paseo` 并一次性注入目标/需求/choices/qa/chat-image/annotations 全部长命子系统；0.23.0 立即启动观察/扫描/待发恢复，不注册不启动 `goalWakeRpc`/`wake-bootstrap` 自连，RPC/hook 绝不再 `bind(context.paseo)` 或把调用者作用域带出 handler；0.22.4 无 `server.paseo` 时完整保留旧回退，已绑定句柄不被后续 RPC 覆写。批注归档 sweep 使用注入服务并纳入 dispose 等待。
+- **D-C2 忠实替身先红后绿**：`tests/shared/r221-faithful-host.ts` 以精确作用域销毁/`Daemon client closed` 语义与 `maxRows:200`/`512 KiB`/`wholeTurns`/游标/`pages()` 分页替身驱动新增回归；未改生产基线保留红日志，生产修复后全绿。
+- **D-C3/D-C4/D-C5/S-C2 统一有界读取器**：新增 `server/timeline-reader.ts`（0.23 `pages()` 优先、0.22.4 `refetch` 游标回退，显式页/条/字节/时间上限，返回 `{entries,complete,truncated,pages}`），迁移 Batch C 全部 15 处调用。Goal 快路径/启动/AI 自启/用户归因/无进展/需求让位/离线回查与宽页旧回合顺序均对不完整证据 fail-closed；QA 完整跨页配对大回合暂存卡、绝不从截断切片执行 TTL 清理或覆盖完整归档，默认预算 2000 行/32 MiB/200 页/15s；确认卡与目标送达核对及主聊附图条采用显式累计预算，`page_limit/截断` 不再制造 choices/qa outbox 假失败，附图条区分确认无匹配与预算未穷尽并低频诊断。
+- **D-C7/S-C7 批注异步挂载恢复**：`tagComposerPane` 以轻量 `MutationObserver` 幂等重试，宿主延后插入聊天滚动区后自动标记，成功后立即断开、unmount 彻底清理，无轮询；超时/歧义仅一次脱敏结构化计数诊断（`composerConnected/ancestorDepth/scrollRegionCount/testidHits/scrollIdHits/virtualizedIdHits`），真实 Edge 先挂胶囊延后 100ms 插滚动区回归由红转绿。
+- **D-C8/S-C3 日志节流**：新增 `server/failure-throttle.ts`（首条立即、每第10次或60s附累计失败次数、成功一条恢复摘要、全脱敏）接入 QA 枚举/刷新、Goal 观察/重建/启动/离线与批注 sweep；QA 恢复扫描指数退避 15s→30s→60s→120s 成功重置；移除 GoalEngine 内嵌插件前缀并取消 0.23 外层重复失败日志。版本号、SDK pin、lockfile、manifest 与共享脚本/母版零改动，未提前做 Wave 2B，不发版。
+
 ## v0.8.21（2026-12-29）
 
 ### R214 目标胶囊只读「原始目标」锚点 + 可更新「当前阶段计划」防漂移（返工收口：GoalPanel 恪守 R36 只读双按钮 + 只读双层展示；双字段手动编辑收敛于 Command Center GoalEditScreen；分支 `feat/r214-goal-original-anchor`，基线 `v0.8.20 = 341bd6b9779daa45d9ee62d32a684cb0216d66e1`，开发期版本保持 `0.8.20`，仅推特性分支，不发版/不打 tag/不推 main）

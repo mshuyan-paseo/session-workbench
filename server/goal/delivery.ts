@@ -2,7 +2,13 @@ import { GOAL_MESSAGE_PREFIX, isGoalManagedMessageId, type GoalDoc, type GoalObs
 import { hasWaitingWork, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import type { GoalAgentSnapshot, GoalPaseoApi } from "./engine.ts";
 import { GOAL_REMOTE_QUERY_TIMEOUT_MS, withIoTimeout } from "./remote-probe.ts";
-import { classifyHostTimelineEntries, lookupHostQueueMessage } from "../host-delivery.ts";
+import { classifyHostTimelineEntries, lookupHostQueueMessage, type HostTimelineMatch } from "../host-delivery.ts";
+import { latestTurnId, scanTimeline, type TimelineLike } from "../timeline-reader.ts";
+
+/** R221 D-C5 explicit delivery-lookup budgets (old fixed 20 pages collapsed under 0.23 byte caps). */
+export const GOAL_DELIVERY_MAX_PAGES = 200;
+export const GOAL_DELIVERY_MAX_ENTRIES = 40_000;
+export const GOAL_DELIVERY_MAX_BYTES = 64 * 1024 * 1024;
 
 export interface PreAuthSnapshot {
   messageId: string;
@@ -39,27 +45,29 @@ function matchesMessageId(entry: { id?: unknown; messageId?: unknown; clientMess
  */
 export async function lookupContinuationOutcome(api: GoalPaseoApi, agentId: string, messageId: string): Promise<"delivered" | "absent" | "unknown"> {
   const ref = api.agents.ref(agentId);
-  let cursor: { epoch: string; seq: number } | undefined;
+  const state: { match: HostTimelineMatch | null } = { match: null };
   try {
-    for (let pageNo = 0; pageNo < 20; pageNo += 1) {
-      const page = await withIoTimeout(Promise.resolve(ref.timeline.refetch({
-        direction: cursor ? "before" : "tail",
-        limit: 200,
-        wholeTurns: true,
-        ...(cursor ? { cursor } : {}),
-      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
-      if (!page || !Array.isArray(page.entries)) return "unknown";
-      if ((page as { error?: unknown }).error !== undefined && (page as { error?: unknown }).error !== null) return "unknown";
-      const match = classifyHostTimelineEntries(page.entries, messageId);
-      if (match.status === "accepted") return "delivered";
-      if (match.status === "unaccepted" || match.status === "malformed") return "unknown";
-      if (page.hasOlder !== true) break;
-      if (!page.startCursor) return "unknown";
-      const next = page.startCursor;
-      if (cursor && next.epoch === cursor.epoch && next.seq === cursor.seq) return "unknown";
-      if (pageNo === 19) return "unknown";
-      cursor = next;
-    }
+    const scan = await scanTimeline<unknown>(ref.timeline as unknown as TimelineLike<unknown>, {
+      limit: 200,
+      wholeTurns: true,
+      maxPages: GOAL_DELIVERY_MAX_PAGES,
+      maxEntries: GOAL_DELIVERY_MAX_ENTRIES,
+      maxBytes: GOAL_DELIVERY_MAX_BYTES,
+      timeoutMs: GOAL_REMOTE_QUERY_TIMEOUT_MS,
+      onPage(entries) {
+        const found = classifyHostTimelineEntries(entries, messageId);
+        if (found.status !== "not_found") {
+          state.match = found;
+          return "stop";
+        }
+        return undefined;
+      },
+    });
+    const matched = state.match as HostTimelineMatch | null;
+    if (matched !== null && matched.status === "accepted") return "delivered";
+    if (matched !== null && (matched.status === "unaccepted" || matched.status === "malformed")) return "unknown";
+    // Budget exhaustion/transport malformation is explicitly unknown, never "absent".
+    if (!scan.complete) return "unknown";
   } catch {
     return "unknown";
   }
@@ -81,15 +89,12 @@ export async function lookupContinuationOutcome(api: GoalPaseoApi, agentId: stri
 /** 读取宿主最新任意带 turnId 的条目（不限 user_message，覆盖子会话通知/定时任务/跨会话消息）。 */
 export async function hostTurnBaseline(api: GoalPaseoApi, agentId: string, limit = 30): Promise<{ ok: boolean; turnId: string | null }> {
   try {
-    const page = await withIoTimeout(
-      Promise.resolve(api.agents.ref(agentId).timeline.refetch({ direction: "tail", limit, wholeTurns: true })),
-      GOAL_REMOTE_QUERY_TIMEOUT_MS,
+    void limit;
+    const latest = await latestTurnId<unknown>(
+      api.agents.ref(agentId).timeline as unknown as TimelineLike<unknown>,
+      { timeoutMs: GOAL_REMOTE_QUERY_TIMEOUT_MS },
     );
-    if (page?.hasOlder === true && !page.startCursor) return { ok: false, turnId: null };
-    for (const entry of [...(page?.entries ?? [])].reverse()) {
-      if (typeof entry.turnId === "string" && entry.turnId.length > 0) return { ok: true, turnId: entry.turnId };
-    }
-    return { ok: true, turnId: null };
+    return { ok: latest.ok, turnId: latest.turnId };
   } catch {
     return { ok: false, turnId: null };
   }

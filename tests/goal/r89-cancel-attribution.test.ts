@@ -1098,10 +1098,12 @@ test("R89-R3 R2-F1a 冷启动真实 limit:1/wholeTurns 尾页只含 B：旧 A �
     assert.equal(rt.seenTurnSeq.has("A"), false, "陈旧事件不分配/污染内存回合序");
     assert.equal(rt.latestCommittedTurnSeq, 0);
     assert.equal(managedSends(host).length, 1, "无重复发送");
-    // 第一次常规尾读真实只回最新整轮 B；仅歧义分支再按需一次更宽只读页，从中看见 A 严格早于 B。
+    // R221：统一 bounded reader 首次仍以 limit:1/wholeTurns 取最新整轮 B；未见目标 A 时用 before
+    // 游标跨页读取，完整读到 A 严格早于 B 后零写盘拒收，不再使用旧 limit:10 宽页补丁。
     assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
-    const wideCalls = host.refetchCalls.filter(call => call.options.direction === "tail" && call.options.limit === 10 && call.options.wholeTurns === true);
-    assert.equal(wideCalls.length, 1, "歧义冷启动仅一次 limit:10 宽尾页核查");
+    const olderPages = host.refetchCalls.filter(call => call.options.direction === "before" && call.options.limit === 1 && call.options.wholeTurns === true);
+    assert.ok(olderPages.length >= 1, "统一 bounded reader 以 before 游标跨页读到旧回合 A");
+    assert.equal(host.refetchCalls.some(call => call.options.direction === "tail" && call.options.limit === 10), false, "不再使用旧 limit:10 宽页补丁");
     assert.equal(host.refetchCalls.every(call => call.agentId === "a"), true);
   } finally { await second.engine.dispose(); await second.tx.dispose(); }
 });
@@ -1142,7 +1144,9 @@ test("R89-R3 R2-F1b 冷启动后同进程已先打开新 B，旧 A 首次迟到�
     assert.equal(managedSends(host).length, 0);
     assert.deepEqual(host.withdrawCalls, []);
     assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
-    assert.equal(host.refetchCalls.filter(call => call.options.limit === 10 && call.options.wholeTurns === true).length, 1, "以 openTurnId=B 为锚点做一次宽页核查");
+    const olderPages = host.refetchCalls.filter(call => call.options.direction === "before" && call.options.limit === 1 && call.options.wholeTurns === true);
+    assert.ok(olderPages.length >= 1, "统一 bounded reader 通过 before 跨页确认旧 A 早于锚点 B");
+    assert.equal(host.refetchCalls.some(call => call.options.limit === 10), false, "不再使用旧 limit:10 宽页补丁");
   } finally { await second.engine.dispose(); await second.tx.dispose(); }
 });
 

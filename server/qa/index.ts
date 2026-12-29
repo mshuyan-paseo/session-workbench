@@ -13,6 +13,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 export interface QaServerOptions {
   /** 与 choices/requirements/goal 共享的按 agentId 串行事务管理器；未注入时自建。 */
   tx?: MetadataTransactionManager;
+  /** R221: long-lived host service API injected from contribute(server.paseo). */
+  paseo?: PaseoApi;
   /** 测试可注入确定性时钟。 */
   now?: () => number;
 }
@@ -33,8 +35,9 @@ export function createQaHandlers(options: QaServerOptions = {}) {
   const ensure = async (paseo: PaseoApi): Promise<QaAnswerService> => {
     if (disposed) throw new Error("问答面板插件已停止");
     if (!service) {
-      tx.bind(paseo.agents);
-      const store = new QaAnswerStore(paseo.agents, tx);
+      const runtimePaseo = options.paseo ?? paseo;
+      tx.bind(runtimePaseo.agents);
+      const store = new QaAnswerStore(runtimePaseo.agents, tx);
       service = new QaAnswerService(store, options.now ? { now: options.now } : {});
     }
     return service;
@@ -82,7 +85,8 @@ export function createQaHandlers(options: QaServerOptions = {}) {
 
 /** 独立注册包装（测试/独立部署）；生产由统一入口 index.server.ts 共享同一 MetadataTransactionManager 接线。 */
 export function createQaServer(server: PluginServerContext, options: QaServerOptions = {}) {
-  const handlers = createQaHandlers(options);
+  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  const handlers = createQaHandlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
   const unhook = server.addHook("agent.open.before", handlers.openBefore);
   server.handle(qaAnswersRpc, handlers.control);
   return async () => {

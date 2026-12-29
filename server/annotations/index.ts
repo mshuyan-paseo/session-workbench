@@ -8,10 +8,13 @@ import { sanitizeText } from '../../shared/sanitize.ts';
 import { resolvePaseoHome } from '../paseo-home.ts';
 import { MobileStorage } from './mobile-storage.ts';
 import { migrateAnnotationDrafts } from './migration.ts';
+import { createFailureThrottle } from '../failure-throttle.ts';
 
 export interface AnnotationsServerOptions {
   /** 草稿迁移根目录（plugin-data 的父目录）；注入自定义 storage 且未指定时跳过自动迁移。 */
   pluginDataRoot?: string;
+  /** R221: long-lived host service API injected from contribute(server.paseo); never a caller-scoped RPC API. */
+  paseo?: PluginHandlerContext['paseo'];
 }
 
 /**
@@ -41,10 +44,16 @@ export function createAnnotationsHandlers(
   // drafts BEFORE a workspace archive destroys them; cleanup still happens only in
   // agent.archive.after, i.e. after the archive is confirmed (the user forced past the warning).
   let swept = false;
-  const sweepOnce = (paseo: PluginHandlerContext['paseo']) => {
+  let sweepTask: Promise<void> | null = null;
+  const sweepThrottle = createFailureThrottle({ log: line => warn(line), everyN: 10, everyMs: 60_000 });
+  const sweepOnce = (legacyPaseo?: PluginHandlerContext['paseo']) => {
     if (swept || disposed) return;
+    // 0.23.0 always injects the long-lived service handle at construction. Only the 0.22.4
+    // legacy branch (no injected service) may fall back to the old hook/RPC context API.
+    const paseo = options.paseo ?? legacyPaseo;
+    if (!paseo?.agents?.list) return;
     swept = true;
-    void (async () => {
+    const task = (async () => {
       const confirmedArchived = new Set<string>();
       let cursor: string | undefined;
       let complete = false;
@@ -59,13 +68,17 @@ export function createAnnotationsHandlers(
         if (!result.pageInfo.nextCursor) return;
         cursor = result.pageInfo.nextCursor;
       }
-      if (!complete || disposed) return;
+      if (!complete) return;
       const removed = await store.forgetAgents(agentId => confirmedArchived.has(agentId));
+      sweepThrottle.recovered('annotations:sweep', '[chat-annotations] 清理已结束会话的批注草稿已恢复');
       if (removed > 0) console.log(`[chat-annotations] 已清理 ${removed} 个已确认归档会话的批注草稿`);
     })().catch(error => {
       swept = false;
-      warn(`[chat-annotations] 清理已结束会话的批注草稿失败：${error instanceof Error ? error.message : String(error)}`);
+      sweepThrottle.failure('annotations:sweep', '[chat-annotations] 清理已结束会话的批注草稿失败', error);
+    }).finally(() => {
+      if (sweepTask === task) sweepTask = null;
     });
+    sweepTask = task;
   };
 
   // 旧目录草稿一次性只读拷贝迁移：先于任何存储读写完成；失败只记警告不阻塞批注功能。
@@ -97,7 +110,9 @@ export function createAnnotationsHandlers(
     },
     mobileState: async (request: MobileRequest, context: PluginHandlerContext | undefined): Promise<MobileStateSnapshot> => {
       await ensureMigrated();
-      if (context?.paseo?.agents?.list) sweepOnce(context.paseo);
+      // On 0.23.0+ the injected service handle is the only identity allowed for this background sweep.
+      if (options.paseo) sweepOnce();
+      else if (context?.paseo?.agents?.list) sweepOnce(context.paseo);
       return store.action(request);
     },
     // Real-time draft watch: one initial snapshot, then one push per actual change.
@@ -130,16 +145,26 @@ export function createAnnotationsHandlers(
     // Web/desktop DOM-anchor degradation: the renderer console never reaches
     // `paseo plugin logs`, so the selection layer forwards a structural report
     // (reason + match count + fixed detail, never any user text).
-    webDiagnostic: async (report: { reason: 'chat-scroll-missing' | 'chat-scroll-ambiguous'; selectorCount: number; detail: string }) => {
+    webDiagnostic: async (report: {
+      reason: 'chat-scroll-missing' | 'chat-scroll-ambiguous'; selectorCount: number; detail: string;
+      composerConnected?: boolean; ancestorDepth?: number; scrollRegionCount?: number;
+      testidHits?: number; scrollIdHits?: number; virtualizedIdHits?: number;
+    }) => {
       const reasonText = report.reason === 'chat-scroll-missing'
         ? '未找到聊天滚动区锚点，选区批注已降级为手动引用'
         : '聊天滚动区锚点不唯一，无法安全归属窗格，选区批注已降级为手动引用';
-      warn(`[chat-annotations] Web 端诊断（${report.reason}，锚点匹配数 ${report.selectorCount}）：${reasonText}；${report.detail}`);
+      const counts = report.composerConnected === undefined && report.ancestorDepth === undefined && report.scrollRegionCount === undefined
+        ? ''
+        : `（composerConnected=${String(report.composerConnected ?? false)}，ancestorDepth=${String(report.ancestorDepth ?? 0)}，scrollRegionCount=${String(report.scrollRegionCount ?? 0)}，testidHits=${String(report.testidHits ?? 0)}，scrollIdHits=${String(report.scrollIdHits ?? 0)}，virtualizedIdHits=${String(report.virtualizedIdHits ?? 0)}）`;
+      warn(`[chat-annotations] Web 端诊断（${report.reason}，锚点匹配数 ${report.selectorCount}）${counts}：${reasonText}；${report.detail}`);
       return { ok: true as const };
     },
     // The attachment picker stays empty: annotations are created from chat selections.
     search: async () => ({ items: [] }),
-    dispose: () => { disposed = true; },
+    dispose: async () => {
+      disposed = true;
+      try { if (sweepTask) await sweepTask; } finally { sweepThrottle.dispose(); }
+    },
   };
 }
 

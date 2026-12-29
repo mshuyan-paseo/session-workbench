@@ -207,6 +207,7 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
         continue;
       }
       let uncertain = outcome.uncertain;
+      let probeUnknown = false;
       if (uncertain) {
         // Never blindly resend: check timeline + host queue first. delivered/queued is positive evidence of success.
         let probe: ChoiceDeliveryProbeResult;
@@ -217,6 +218,10 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
           if (!persisted && disposed) return;
           continue;
         }
+        // R221 D-C5: an unknown probe (including page_limit/truncated budget) is not terminal
+        // evidence of failure. Keep the durable queued job for later reconciliation; never mark
+        // it failed merely because the bounded timeline probe could not prove delivery.
+        probeUnknown = probe.status === "unknown";
         // absent or unknown: same messageId retry is host-idempotent; persist bounded retry accounting below.
       } else {
         uncertain = false;
@@ -227,6 +232,25 @@ export function createQaOutboxWorker(options: QaOutboxWorkerOptions): QaOutboxWo
         continue;
       }
       if (job.attempts >= retryDelays.length) {
+        if (probeUnknown) {
+          const recheckMs = retryDelays.length > 0 ? Math.max(1, retryDelays[retryDelays.length - 1]!) : 30_000;
+          let recorded = false;
+          let stillQueued = false;
+          while (!disposed && !recorded) {
+            try {
+              stillQueued = await options.recordRetry(agentId, job, job.attempts, Date.now() + recheckMs);
+              recorded = true;
+            } catch (error) {
+              warn(`队列待核对任务重检计划落盘失败（保留 queued，绝不误判失败）：${sanitizeText(error)}`);
+              await wait(persistRetryMs);
+            }
+          }
+          if (!recorded) return;
+          if (!stillQueued) continue;
+          // Keep waiting in this lane with the same durable messageId; every future send/recheck
+          // remains idempotent and the job is never rolled back to failed on unknown evidence.
+          continue;
+        }
         const persisted = await persistFailure(agentId, job, "retry_exhausted", outcome.error);
         if (!persisted && disposed) return;
         continue;

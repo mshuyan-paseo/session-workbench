@@ -343,6 +343,15 @@ export class ChoiceService {
     console.warn(`[session-workbench] 多选卡片回传状态核对失败（转可重试，不冒充已送达）：${sanitizeText(error)}`);
   }
 
+  /**
+   * R221 D-C5: bounded timeline budget exhaustion is NOT evidence of delivery failure.
+   * Keep the persisted pending state for a later authoritative check and name the reason.
+   */
+  private warnUnknownPending(agentId: string, cardId: string, reason: string, error: unknown): void {
+    if (!this.warnBounded(this.recoveryWarned, `${agentId}:${cardId}:unknown:${reason}`, RECOVERY_WARN_MAX_KEYS)) return;
+    console.warn(`[session-workbench] 多选卡片回传状态待核对（保留待核对 pending，不误报失败；原因 ${sanitizeText(reason)}）：${sanitizeText(error)}`);
+  }
+
   /** R110：送达状态短事务写回失败（实际 send 已受理时）→ 保留 pending 并告警，下次启动核对补记。 */
   private warnStateWriteFailure(agentId: string, cardId: string, error: unknown): void {
     if (!this.warnBounded(this.recoveryWarned, `${agentId}:${cardId}:state`, RECOVERY_WARN_MAX_KEYS)) return;
@@ -617,6 +626,10 @@ export class ChoiceService {
         if (probe.status === "delivered" || probe.status === "queued") {
           const promoted = await this.promoteSent(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission, { suppressNotify: attempt.stageOneNotified });
           return promoted.view;
+        }
+        if (probe.status === "unknown" && probe.reason === "page_limit") {
+          this.warnUnknownPending(agentId, cardId, probe.reason, probe.error);
+          return pendingView;
         }
         this.warnRecoveryFailure(agentId, cardId, probe.status === "unknown" ? probe.error : error);
       }
@@ -1703,6 +1716,13 @@ export class ChoiceService {
         && probe.reason === "unavailable";
       if (attempt.retryFromFailed && transientLookupFailure) {
         finalView = await this.deliverAndFinalize(agentId, cardId, freshCard, freshSubmission, attempt);
+        return;
+      }
+      if (probe.status === "unknown" && probe.reason === "page_limit") {
+        // Budget exhaustion/truncated scan: keep durable pending and surface the reason; a later
+        // reconciliation/restart can settle it. Never manufacture a user-visible failed state.
+        this.warnUnknownPending(agentId, cardId, probe.reason, probe.error);
+        finalView = deriveChoiceCardView(freshCard, Date.now(), false);
         return;
       }
       this.warnRecoveryFailure(agentId, cardId, probe.error);

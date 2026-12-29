@@ -30,6 +30,14 @@ function Composer({ agentId, hostId = 's1', fixed = true }) {
 function AgentPanel({ agentId }) {
   const [mounted, setMounted] = useState(true);
   const [spacer, setSpacer] = useState(false);
+  const variant = controls.scrollVariant ?? 'testid';
+  // R221 D-C7 async host mount: ComposerPill first, chat scroll region inserted 100ms later.
+  const [lateScrollReady, setLateScrollReady] = useState(variant !== 'async');
+  React.useEffect(() => {
+    if (variant !== 'async') return;
+    const timer = setTimeout(() => setLateScrollReady(true), 100);
+    return () => clearTimeout(timer);
+  }, [variant]);
   controls.toggleMessage = () => setMounted(v => !v);
   // A block above the messages: toggling it moves every message without touching them.
   controls.toggleSpacer = () => setSpacer(v => !v);
@@ -46,8 +54,9 @@ function AgentPanel({ agentId }) {
   // renders exactly the original data-testid container; the others exercise the
   // union selector, the nested-match filter, a shared split ancestor and a
   // completely missing anchor.
-  const variant = controls.scrollVariant ?? 'testid';
-  const scroll = variant === 'id-only'
+  const scroll = variant === 'async'
+    ? (lateScrollReady ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div> : null)
+    : variant === 'id-only'
     ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div>
     : variant === 'nested'
       ? <div data-testid="agent-chat-scroll"><div id="agent-chat-scroll-web-dom-virtualized">{rows}</div></div>

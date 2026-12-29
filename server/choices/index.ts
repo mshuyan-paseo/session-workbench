@@ -11,6 +11,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 
 export interface ChoiceServerOptions {
   tx?: MetadataTransactionManager;
+  /** R221: long-lived host service API injected from contribute(server.paseo); preferred over any caller-scoped fallback. */
+  paseo?: PaseoApi;
   /** R50：卡片创建/提交/撤回后通知目标引擎立即重评估并刷新定时器。 */
   onChoicesChanged?: (agentId: string) => void;
   /** R145：发送终态通知（sent/failed）供 QA reconcile；旧测试不注入时零影响。 */
@@ -89,11 +91,12 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
   const ensure = async (paseo: PaseoApi): Promise<ChoiceService> => {
     if (disposed) throw new Error("多选卡片插件已停止");
     if (!service) {
-      tx.bind(paseo.agents);
-      const store = new ChoiceStore(paseo.agents, tx);
+      const runtimePaseo = options.paseo ?? paseo;
+      tx.bind(runtimePaseo.agents);
+      const store = new ChoiceStore(runtimePaseo.agents, tx);
       // R50：回传统一 activeTurnBehavior:"queue"（不打断后台正在执行的其他任务；idle/waiting_user 立即唤醒）。
       const send = (agentId: string, text: string, opts: { messageId: string; activeTurnBehavior: string; images?: Array<{ data: string; mimeType: string }> }) =>
-        paseo.agents.ref(agentId).send(text, {
+        runtimePaseo.agents.ref(agentId).send(text, {
           messageId: opts.messageId, activeTurnBehavior: "queue",
           ...(opts.images && opts.images.length > 0 ? { images: opts.images } : {}),
         });
@@ -105,8 +108,8 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
   ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
   ...(options.clearTimer !== undefined ? { clearTimer: options.clearTimer } : {}),
   ...(options.now !== undefined ? { now: options.now } : {}),
-        probeDelivery: (agentId, messageId) => probeChoiceTimelineDelivery(paseo, agentId, messageId),
-        listAgents: () => listChoiceRecoveryAgents(paseo),
+        probeDelivery: (agentId, messageId) => probeChoiceTimelineDelivery(runtimePaseo, agentId, messageId),
+        listAgents: () => listChoiceRecoveryAgents(runtimePaseo),
       });
       // R110：服务创建即启动异步 pending 扫描（不阻塞首次 open/工具调用）；on-demand getCards 再次兜底核对。
       if (!startupRecoveryStarted) {
@@ -220,7 +223,8 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
 
 /** 独立注册包装（测试与单独部署用）；统一入口经 createChoiceHandlers 合并接线。 */
 export function createChoiceServer(server: PluginServerContext, options: ChoiceServerOptions = {}) {
-  const handlers = createChoiceHandlers(options);
+  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  const handlers = createChoiceHandlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore),
     server.addHook("agent.archive.after", handlers.archiveAfter),

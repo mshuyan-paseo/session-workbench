@@ -68,17 +68,25 @@ export interface SessionWorkbenchOptions {
  */
 export default function contribute(server: PluginServerContext, options: SessionWorkbenchOptions = {}) {
   const log = options.log ?? ((message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`));
-  const tx = new MetadataTransactionManager();
-  const requirements = createRequirementHandlers({ tx });
+  // R221 D-C1/S-C1: Paseo 0.23.0+ exposes the long-lived service API on server.paseo. Resolve it
+  // once at the outermost boundary and inject it into every subsystem; only the 0.22.4 legacy
+  // branch (server.paseo absent) may bind a caller-scoped context API.
+  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  const tx = new MetadataTransactionManager(servicePaseo?.agents);
+  const requirements = createRequirementHandlers({
+    tx,
+    ...(servicePaseo ? { paseo: servicePaseo } : {}),
+  });
   // 派单 77（R24）：目标引擎 ↔ 需求清单联动——续跑附带精简未闭索引、关目标前置守卫。
   // 只读回调在首个宿主上下文到达后生效；读取失败安全降级返回空数组并打脱敏 warning，
   // 绝不阻断目标续跑/关闭。未绑定宿主前按无未闭需求处理。
-  let currentPaseo: PaseoApi | undefined;
+  let currentPaseo: PaseoApi | undefined = servicePaseo;
   // 宿主设置定义保持注册（R186：唯一历史开关已退役，旧设置字段由空 schema 安全忽略）。
   server.registerSettings(sessionWorkbenchSettings);
   const goal = new GoalEngine({
     tx,
     log,
+    ...(servicePaseo ? { paseo: servicePaseo } : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.requirementWakeQuietIdleMs !== undefined ? { requirementWakeQuietIdleMs: options.requirementWakeQuietIdleMs } : {}),
     // 派单 107-C（R37）：切号守卫——真实切号期间暂缓合成续跑/接力/重试，落定后按需续跑；
@@ -107,11 +115,15 @@ export default function contribute(server: PluginServerContext, options: Session
   // 提交/发送终态回调触发 QA reconcile（发送失败重新标回待处理可重试）。
   let qaV3: ReturnType<typeof createQaV3Handlers> | undefined;
   // R208: message-bottom attachment strip reader; late-bound to the same host as QA handlers.
-  const chatMessageImageRead = createChatMessageImageHandler({ getPaseo: () => currentPaseo });
+  const chatMessageImageRead = createChatMessageImageHandler({
+    getPaseo: () => servicePaseo ?? currentPaseo,
+    log,
+  });
   const qaNow = options.qaNow ?? (options.clock ? () => options.clock!.now() : undefined);
   // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。
   const choices = createChoiceHandlers({
     tx,
+    ...(servicePaseo ? { paseo: servicePaseo } : {}),
     ...(qaNow ? { now: qaNow } : {}),
     onChoicesChanged: agentId => {
       void goal.onChoicesChanged(agentId).catch(error => log(`确认卡片变更后目标重评估失败（非致命）：${sanitizeText(error)}`));
@@ -135,6 +147,7 @@ export default function contribute(server: PluginServerContext, options: Session
   });
   qaV3 = createQaV3Handlers({
     tx,
+    ...(servicePaseo ? { paseo: servicePaseo } : {}),
     ...(qaNow ? { now: qaNow } : {}),
     ...(options.qaArchiveRoot !== undefined ? { archiveRoot: options.qaArchiveRoot } : {}),
     ...(options.qaRetryDelaysMs !== undefined ? { retryDelaysMs: options.qaRetryDelaysMs } : {}),
@@ -167,8 +180,10 @@ export default function contribute(server: PluginServerContext, options: Session
   });
   // R122 旧 qa-answers：仅保留旧控制 RPC 与只读/清空兼容；publish_qa_answer 工具与系统提示词注入彻底退役，
   // 生产 open.before 绝不调用旧 QA 注入入口，也绝不把旧摘要写回任何新键。
-  const qaAnswers = createQaHandlers({ tx });
-  const annotations = createAnnotationsHandlers();
+  const qaAnswers = servicePaseo
+    ? createQaHandlers({ tx, paseo: servicePaseo })
+    : createQaHandlers({ tx });
+  const annotations = createAnnotationsHandlers(console, undefined, servicePaseo ? { paseo: servicePaseo } : {});
   let bound = false;
   let disposed = false;
   let wakeAbort: AbortController | null = null;
@@ -186,21 +201,14 @@ export default function contribute(server: PluginServerContext, options: Session
     if (!observed || disposed) return observed || disposed;
     return await goal.startupScan();
   };
-  const bind = (paseo: PaseoApi, fromWake = false): boolean => {
-    if (bound) return true;
-    if (disposed) return false;
-    bound = true;
-    currentPaseo = paseo;
-    tx.bind(paseo.agents);
-    goal.bind(paseo);
-    // 派单147-S B-1：非自举路径先取消回连；自举 RPC 返回后再由官方 client 自己断开。
-    if (!fromWake) cancelWakeAttempt();
+  const startSubsystems = (paseo: PaseoApi): void => {
     // 派单 58 §3.2 + 147-S B-1：观察/启动扫描首次失败仍要有界退避重试，不能一次失败永久失效。
+    // R221 D-C8: failures are logged once by GoalEngine's state-keyed throttle (establish/rebuild/
+    // startup/offline); the outer scheduler must not emit a second duplicate line on either track.
     startupLoop = createRetryScheduler({
       label: "目标状态观察/启动扫描",
       attempt: runStartup,
       isCancelled: () => disposed || !bound,
-      log,
       ...retryTimers,
     });
     startupLoop.start();
@@ -208,14 +216,32 @@ export default function contribute(server: PluginServerContext, options: Session
     // 与首次工具/控制访问的 on-demand 核对共用进程内在途表，重复触发幂等合并，失败不影响目标/需求启动。
     void choices.recoverPending(paseo).catch(error => log(`多选卡片启动恢复失败（非致命）：${sanitizeText(error)}`));
     // R145：启动恢复扫描 staged/journal 遗留草稿；先持久成功证据核对再补提交或清理孤儿，不抢跑。
-    void qaV3!.bind(paseo).then(() => { qaV3!.startRecovery(paseo); }).catch(error => log(`问答启动恢复失败（非致命）：${sanitizeText(error)}`));
+    // startRecovery uses the handle already injected at construction on 0.23.0+ (never a scoped RPC API).
+    try {
+      qaV3!.startRecovery(paseo);
+    } catch (error) {
+      log(`问答启动恢复失败（非致命）：${sanitizeText(error)}`);
+    }
+  };
+  const bind = (paseo: PaseoApi, fromWake = false): boolean => {
+    if (bound) return true;
+    if (disposed) return false;
+    // The long-lived service handle can never be replaced by a later RPC's scoped context.
+    if (servicePaseo) return true;
+    bound = true;
+    currentPaseo = paseo;
+    tx.bind(paseo.agents);
+    goal.bind(paseo);
+    // 派单147-S B-1：非自举路径先取消回连；自举 RPC 返回后再由官方 client 自己断开。
+    if (!fromWake) cancelWakeAttempt();
+    startSubsystems(paseo);
     return true;
   };
 
   const unhooks = [
     // 合并 open.before：需求工具 → 多选卡片工具 → 问答面板工具 → 目标规则/工具（同一请求链式叠加）。
     server.addHook("agent.open.before", async ({ request }, context) => {
-      bind(context.paseo);
+      if (!servicePaseo) bind(context.paseo);
       const withRequirements = await requirements.openBefore({ request });
       const afterRequirements = { ...request, ...(withRequirements ?? {}) } as typeof request;
       const withChoices = await choices.openBefore({ request: afterRequirements });
@@ -226,13 +252,13 @@ export default function contribute(server: PluginServerContext, options: Session
       return (withQaMark as any) ?? withGoal ?? withChoices ?? withRequirements;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
-      bind(context.paseo);
+      if (!servicePaseo) bind(context.paseo);
       await requirements.turnBefore(event, context);
       await qaV3!.onTurnBefore(event as any);
       await goal.onTurnBefore(event);
     }),
     server.addHook("agent.turn.after", async (event, context) => {
-      bind(context.paseo);
+      if (!servicePaseo) bind(context.paseo);
       // R145-r2 D8：问答完稿原子提交（QA+choices+清 staged）必须是 turn.after 第一个写入方，
       // 先让本回合新卡/新回复成为权威可见状态，再做需求停滞累计与目标 reconcile。
       await qaV3!.onTurnAfter(event as any);
@@ -242,7 +268,7 @@ export default function contribute(server: PluginServerContext, options: Session
       await goal.onTurnAfter(event);
     }),
     server.addHook("agent.archive.after", async (event, context) => {
-      bind(context.paseo);
+      if (!servicePaseo) bind(context.paseo);
       await requirements.archiveAfter(event, context);
       await choices.archiveAfter(event, context);
       await qaV3!.archiveAfter(event as any);
@@ -263,31 +289,34 @@ export default function contribute(server: PluginServerContext, options: Session
 
   registerRequirementRpcs(server, requirements);
   server.handle(choicesRpc, async (input, context) => {
-    bind(context.paseo);
+    if (!servicePaseo) bind(context.paseo);
     return choices.control(input, context);
   });
   server.handle(qaAnswersRpc, async (input, context) => {
-    bind(context.paseo);
+    if (!servicePaseo) bind(context.paseo);
     return qaAnswers.control(input, context);
   });
   server.handle(qaControlRpc, async (input, context) => {
-    bind(context.paseo);
+    if (!servicePaseo) bind(context.paseo);
     return qaV3!.control(input as any, context);
   });
   server.handle(qaImageReadRpc, async (input, context) => {
-    bind(context.paseo);
+    if (!servicePaseo) bind(context.paseo);
     return qaV3!.imageRead(input as any, context);
   });
   server.handle(chatMessageImageReadRpc, async (input, context) => {
-    bind(context.paseo);
+    if (!servicePaseo) bind(context.paseo);
     return chatMessageImageRead(input);
   });
   server.handle(goalControlRpc, async (input, context) => {
-    bind(context.paseo);
+    if (!servicePaseo) bind(context.paseo);
     return goal.control(input);
   });
-  // 派单147-S B-1：仅绑定上下文的内部唤醒 RPC；由插件自己的自举连接调用，不暴露给客户端。
-  server.handle(goalWakeRpc, (_input, context) => bind(context.paseo, true));
+  // 派单147-S B-1 legacy 0.22.4 fallback only: the private self-wake bridge is never registered
+  // when the host already supplied server.paseo.
+  if (!servicePaseo) {
+    server.handle(goalWakeRpc, (_input, context) => bind(context.paseo, true));
+  }
   server.handle(mobileStateRpc, annotations.mobileState);
   server.handle(annotationsStateSubscription, annotations.watchState);
   server.handle(mobileDiagnosticRpc, annotations.mobileDiagnostic);
@@ -296,7 +325,12 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(keyboardBeaconRpc, createKeyboardBeaconHandler({ log }));
   server.handle(annotationSearchRpc, annotations.search);
 
-  if (options.autoWake !== false) {
+  if (servicePaseo) {
+    // 0.23.0+ single-source path: immediately start observation/scan/recovery from the long-lived
+    // service API, with zero wake-bootstrap self-connection and zero private wake RPC.
+    bound = true;
+    startSubsystems(servicePaseo);
+  } else if (options.autoWake !== false) {
     const wake = options.wake ?? createLocalGoalWake();
     wakeLoop = createRetryScheduler({
       label: "目标引擎自举唤醒",
@@ -332,7 +366,7 @@ export default function contribute(server: PluginServerContext, options: Session
     await requirements.dispose();
     await choices.dispose();
     await qaAnswers.dispose();
-    annotations.dispose();
+    await annotations.dispose();
     await goal.dispose();
     await tx.dispose();
   };

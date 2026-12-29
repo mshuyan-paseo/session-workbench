@@ -17,6 +17,7 @@ import {
   type DomEvent,
   type DomMutationRecord,
   type DomNode,
+  type DomObserver,
   type DomRange,
   type DomRectLike,
   type DomSelection,
@@ -111,9 +112,48 @@ export function tagComposerPane(
   scope: Scope,
   ownerId: string,
   onTagged?: () => void,
-  onDiagnostic?: (reason: 'chat-scroll-missing' | 'chat-scroll-ambiguous', selectorCount: number, detail: string) => void,
+  onDiagnostic?: (
+    reason: 'chat-scroll-missing' | 'chat-scroll-ambiguous',
+    selectorCount: number,
+    detail: string,
+    counts?: {
+      composerConnected: boolean;
+      ancestorDepth: number;
+      scrollRegionCount: number;
+      testidHits: number;
+      scrollIdHits: number;
+      virtualizedIdHits: number;
+    },
+  ) => void,
 ): () => void {
   if (Platform.OS !== 'web' || !domGlobals.document || !isDomElement(node)) return () => {};
+  const root = node;
+  // R221 D-C7: hosts may mount the composer pill before inserting the chat scroll region
+  // (Paseo 0.23.0 observed ordering). Retry idempotently on DOM mutations instead of one-shot
+  // useLayoutEffect probing; once tagged, disconnect immediately. No setInterval polling.
+  const DIAGNOSTIC_TIMEOUT_MS = 600;
+  let finalCleanup: (() => void) | null = null;
+  let detached = false;
+  let observer: DomObserver | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pendingReason: 'chat-scroll-missing' | 'chat-scroll-ambiguous' = 'chat-scroll-missing';
+  let lastAmbiguousCount = 0;
+  const diagnosticCounts = () => {
+    const documentRef = doc();
+    const all = Array.from(documentRef.querySelectorAll<DomElement>(CHAT_SCROLL_SELECTOR));
+    const testidHits = all.filter(el => el.matches('[data-testid="agent-chat-scroll"]')).length;
+    const scrollIdHits = all.filter(el => el.matches('#agent-chat-scroll-web-dom-scroll')).length;
+    const virtualizedIdHits = all.filter(el => el.matches('#agent-chat-scroll-web-dom-virtualized')).length;
+    return {
+      composerConnected: documentRef.body.contains(root),
+      ancestorDepth: revealedAncestorDepth,
+      scrollRegionCount: lastAmbiguousCount,
+      testidHits,
+      scrollIdHits,
+      virtualizedIdHits,
+    };
+  };
+  let revealedAncestorDepth = 0;
   const tag = (el: DomElement): (() => void) => {
     const serialized = JSON.stringify(scope);
     el.dataset.caScope = serialized;
@@ -128,20 +168,77 @@ export function tagComposerPane(
       onTagged?.();
     };
   };
-  for (let el: DomElement | null = node; el; el = el.parentElement) {
-    const chats = chatScrollRegions(el);
-    if (chats.length === 1) return tag(el);
-    if (chats.length > 1) {
-      // A shared ancestor (split panes): tagging it would attribute every pane's
-      // selections to this instance. Downgrade only to a unique independent region.
-      const candidate = independentPane(el, node, chats, ownerId);
-      if (candidate) return tag(candidate);
-      onDiagnostic?.('chat-scroll-ambiguous', chats.length, `shared ancestor holds ${chats.length} chat scroll regions; no unique independent pane contains this composer`);
-      return () => {};
+  const attempt = (): boolean => {
+    if (detached || finalCleanup) return true;
+    let depth = 0;
+    for (let el: DomElement | null = root; el; el = el.parentElement) {
+      depth += 1;
+      revealedAncestorDepth = depth;
+      const chats = chatScrollRegions(el);
+      if (chats.length === 1) {
+        lastAmbiguousCount = 1;
+        finalCleanup = tag(el);
+        return true;
+      }
+      if (chats.length > 1) {
+        // A shared ancestor (split panes): tagging it would attribute every pane's
+        // selections to this instance. Downgrade only to a unique independent region.
+        const candidate = independentPane(el, root, chats, ownerId);
+        if (candidate) {
+          lastAmbiguousCount = chats.length;
+          finalCleanup = tag(candidate);
+          return true;
+        }
+        pendingReason = 'chat-scroll-ambiguous';
+        lastAmbiguousCount = chats.length;
+        revealedAncestorDepth = depth;
+        return false;
+      }
     }
+    pendingReason = 'chat-scroll-missing';
+    lastAmbiguousCount = 0;
+    revealedAncestorDepth = depth;
+    return false;
+  };
+  const stopWatching = () => {
+    if (observer) { try { observer.disconnect(); } catch { /* best effort */ } observer = null; }
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+  };
+  const diagnose = () => {
+    if (detached || finalCleanup) return;
+    const counts = diagnosticCounts();
+    if (pendingReason === 'chat-scroll-ambiguous') {
+      const count = Math.max(1, lastAmbiguousCount);
+      onDiagnostic?.('chat-scroll-ambiguous', count, `shared ancestor holds ${count} chat scroll regions; no unique independent pane contains this composer`, counts);
+    } else {
+      onDiagnostic?.('chat-scroll-missing', 0, 'no chat scroll region matches the composer pane selectors after the async mount window', counts);
+    }
+  };
+  const cleanup = (): void => {
+    if (detached) return;
+    detached = true;
+    stopWatching();
+    const cleanupTag = finalCleanup;
+    finalCleanup = null;
+    cleanupTag?.();
+  };
+  if (attempt()) return cleanup;
+  timer = setTimeout(() => {
+    timer = null;
+    if (detached || finalCleanup) return;
+    if (attempt()) { stopWatching(); return; }
+    diagnose();
+  }, DIAGNOSTIC_TIMEOUT_MS);
+  if (domGlobals.MutationObserver && domGlobals.document.body) {
+    try {
+      observer = new domGlobals.MutationObserver(() => {
+        if (detached || finalCleanup) return;
+        if (attempt()) stopWatching();
+      });
+      observer.observe(domGlobals.document.body, { childList: true, subtree: true });
+    } catch { observer = null; }
   }
-  onDiagnostic?.('chat-scroll-missing', 0, 'no chat scroll region matches the composer pane selectors');
-  return () => {};
+  return cleanup;
 }
 
 function textNodes(root: DomElement): DomNode[] {

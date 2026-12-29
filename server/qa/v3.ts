@@ -38,6 +38,13 @@ import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix, pr
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 import { createQaOutboxWorker } from "./outbox.ts";
 import { createImageSubmissionCoordinator, hasPendingImageSubmissionMetadata } from "./image-submission-coordinator.ts";
+import { createFailureThrottle } from "../failure-throttle.ts";
+import {
+  readTurn,
+  scanTimeline,
+  type TimelineLike,
+  type TimelineReadReason,
+} from "../timeline-reader.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -56,6 +63,8 @@ export interface QaSubmitBatchDirectFn {
 
 export interface QaV3Options {
   tx: MetadataTransactionManager;
+  /** R221: long-lived host service API injected from contribute(server.paseo); never overwritten by scoped RPC contexts. */
+  paseo?: PaseoApi;
   now?: () => number;
   archiveRoot?: string;
   retryDelaysMs?: number[];
@@ -161,6 +170,21 @@ interface Compensation {
 }
 
 const MAX_TIMER_MS = 2_147_483_000;
+/** R221 D-C4 explicit protection budgets for bounded QA timeline reads. */
+const QA_TURN_MAX_PAGES = 200;
+const QA_TURN_MAX_ENTRIES = 2000;
+const QA_TURN_MAX_BYTES = 32 * 1024 * 1024;
+const QA_TURN_TIMEOUT_MS = 15_000;
+const QA_RECENT_MAX_PAGES = 200;
+const QA_RECENT_MAX_ENTRIES = 2000;
+const QA_RECENT_MAX_BYTES = 32 * 1024 * 1024;
+const QA_RECOVERY_BASE_SWEEP_MS = 15_000;
+const QA_RECOVERY_MAX_SWEEP_MS = 120_000;
+
+function isBudgetIncompleteReason(reason: string | undefined): boolean {
+  return reason === "page_limit" || reason === "entries_limit" || reason === "bytes_limit"
+    || reason === "time_limit" || reason === "aborted" || reason === "truncated";
+}
 
 function metaOf(topic: QaTopic): QaTopicMeta {
   return {
@@ -235,7 +259,8 @@ export function createQaV3Handlers(options: QaV3Options) {
   const pageBudgetBytes = options.pageBudgetBytes ?? 512 * 1024;
   const trustedImageHome = options.trustedImageHome ?? homedir();
 
-  let paseoRef: PaseoApi | null = null;
+  const fixedPaseo = options.paseo !== undefined;
+  let paseoRef: PaseoApi | null = options.paseo ?? null;
   let disposed = false;
   const turnBeforeMemory = new Map<string, string | null>();
   const retryTimers = new Map<string, unknown>();
@@ -245,7 +270,9 @@ export function createQaV3Handlers(options: QaV3Options) {
   // R145-r2 D5：同 agent+topic+clientRequestId 的并发追问复用同一在途 Promise，杜绝双发。
   const followUpInflight = new Map<string, Promise<QaControlOutput>>();
   let recoveryTimer: unknown = null;
+  let recoveryScheduledDelay: number | null = null;
   let recoveryInFlight: Promise<void> | null = null;
+  let recoveryFailureStreak = 0;
 
   const now = (): number => {
     const raw = clock();
@@ -255,6 +282,8 @@ export function createQaV3Handlers(options: QaV3Options) {
   const warn = (message: string, error?: unknown): void => {
     try { log(error === undefined ? message : `${message}：${sanitizeText(error)}`); } catch { /* ignore */ }
   };
+  const refreshFailureThrottle = createFailureThrottle({ log, everyN: 10, everyMs: 60_000 });
+  const recoverEnumThrottle = createFailureThrottle({ log, everyN: 10, everyMs: 60_000 });
 
   /** R203: run the M-01 live target guard over the transaction's fresh snapshot (no extra IPC refresh). */
   const assertQaControlTargetSnapshot = (rawAgent: unknown, agentId: string): void => {
@@ -278,6 +307,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!paseo) return null;
     try {
       const raw: unknown = await paseo.agents.ref(agentId).refresh();
+      refreshFailureThrottle.recovered("qa:refresh","问答服务刷新会话快照已恢复");
       if (!raw || typeof raw !== "object") return null;
       const record = raw as Record<string, unknown>;
       const agentRaw = Object.hasOwn(record, "agent") ? record.agent : record;
@@ -287,7 +317,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const metadata = metaRaw && typeof metaRaw === "object" && !Array.isArray(metaRaw) ? metaRaw as Record<string, unknown> : {};
       return { agent, metadata };
     } catch (error) {
-      warn("问答服务刷新会话快照失败（非致命）", error);
+      refreshFailureThrottle.failure("qa:refresh", "问答服务刷新会话快照失败（非致命）", error);
       return null;
     }
   };
@@ -548,62 +578,55 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (!paseo) return { status: "unknown", reason: "unbound" };
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { timeline = undefined; }
-    if (!timeline || typeof timeline.refetch !== "function") return { status: "unknown", reason: "unavailable" };
-    const parsePage = (response: any): { ok: true; payload: any; entries: unknown[] } | { ok: false; reason: string } => {
-      if (!response || typeof response !== "object") return { ok: false, reason: "malformed" };
-      const payload = response.payload && typeof response.payload === "object" ? response.payload : response;
-      if (payload.error !== undefined && payload.error !== null) return { ok: false, reason: "error" };
-      if (!Array.isArray(payload.entries)) return { ok: false, reason: "malformed" };
-      return { ok: true, payload, entries: payload.entries };
-    };
-    const matching = (entries: unknown[]): unknown[] => entries.filter(e => e && typeof e === "object" && !Array.isArray(e) && (e as any).turnId === turnId);
+    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) {
+      return { status: "unknown", reason: "unavailable" };
+    }
     try {
-      const tailRaw = await timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
-      const tail = parsePage(tailRaw);
-      if (!tail.ok) return { status: "unknown", reason: tail.reason };
-      const tailMatches = matching(tail.entries);
-      if (tailMatches.length > 0) return { status: "found", entries: tailMatches };
-      // 目标不在 tail：可能是延迟落盘或新回合抢先 → 用 startCursor 向更早方向有界翻页
-      let cursor = tail.payload.startCursor;
-      let pages = 0;
-      const seen = new Set<string>();
-      while (pages < 20) {
-        if (!cursor || typeof cursor !== "object") return { status: "not_found" };
-        if (tail.payload.hasOlder !== true) return { status: "not_found" };
-        const key = `${String((cursor as any).epoch)}:${String((cursor as any).seq)}`;
-        if (seen.has(key)) return { status: "unknown", reason: "cursor_stuck" };
-        seen.add(key);
-        pages += 1;
-        let response: any;
-        try { response = await timeline.refetch({ direction: "before", cursor, limit: 1, wholeTurns: true }); } catch { return { status: "unknown", reason: "throw" }; }
-        const page = parsePage(response);
-        if (!page.ok) return { status: "unknown", reason: page.reason };
-        const found = matching(page.entries);
-        if (found.length > 0) return { status: "found", entries: found };
-        if (page.payload.hasOlder !== true) return { status: "not_found" };
-        const next = page.payload.startCursor;
-        if (!next || typeof next !== "object") return { status: "unknown", reason: "cursor_missing" };
-        const nextKey = `${String((next as any).epoch)}:${String((next as any).seq)}`;
-        if (nextKey === key) return { status: "unknown", reason: "cursor_stuck" };
-        cursor = next;
+      // R221 D-C4: collect the complete target turn across every bounded page. Never return
+      // the first matching slice; only a proven-complete read is `found`/`not_found`.
+      const read = await readTurn<unknown>(timeline as TimelineLike<unknown>, {
+        turnId,
+        maxPages: QA_TURN_MAX_PAGES,
+        maxEntries: QA_TURN_MAX_ENTRIES,
+        maxBytes: QA_TURN_MAX_BYTES,
+        timeoutMs: QA_TURN_TIMEOUT_MS,
+      });
+      if (read.complete) {
+        return read.entries.length > 0 ? { status: "found", entries: [...read.entries] } : { status: "not_found" };
       }
-      return { status: "unknown", reason: "page_limit" };
+      return { status: "unknown", reason: read.reason ?? "truncated" };
     } catch {
       return { status: "unknown", reason: "throw" };
     }
   };
 
-  const listRecentEntries = async (agentId: string, limit = 200): Promise<unknown[] | null> => {
+  const listRecentEntries = async (
+    agentId: string,
+    _limit = 200,
+  ): Promise<{ entries: unknown[]; complete: boolean; reason?: TimelineReadReason } | null> => {
     const paseo = paseoRef;
     if (!paseo) return null;
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
-    if (!timeline || typeof timeline.refetch !== "function") return null;
+    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) return null;
     try {
-      const response: any = await timeline.refetch({ direction: "tail", limit });
-      const payload = response?.payload && typeof response.payload === "object" ? response.payload : response;
-      if (!payload || (payload.error !== undefined && payload.error !== null) || !Array.isArray(payload.entries)) return null;
-      return payload.entries;
+      const scan = await scanTimeline<unknown>(timeline as TimelineLike<unknown>, {
+        limit: 200,
+        wholeTurns: true,
+        maxPages: QA_RECENT_MAX_PAGES,
+        maxEntries: QA_RECENT_MAX_ENTRIES,
+        maxBytes: QA_RECENT_MAX_BYTES,
+        timeoutMs: QA_TURN_TIMEOUT_MS,
+      });
+      if (scan.pages === 0 && scan.reason && scan.reason !== "unavailable") {
+        // Transport/malformed failures are treated like the old null (recoverNullDrafts must not destroy).
+        if (scan.reason === "throw" || scan.reason === "malformed" || scan.reason === "error" || scan.reason === "cursor_stuck" || scan.reason === "cursor_missing") return null;
+      }
+      return {
+        entries: scan.entries,
+        complete: scan.complete,
+        ...(scan.reason ? { reason: scan.reason } : {}),
+      };
     } catch { return null; }
   };
 
@@ -964,7 +987,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     agentId: string,
     turnId: string,
     outcomeKind: "completed" | "failed" | "canceled",
-    opts: { recovery?: boolean; entriesOverride?: unknown[]; finalAttempt?: boolean } = {},
+    opts: { recovery?: boolean; entriesOverride?: unknown[]; entriesComplete?: boolean; finalAttempt?: boolean } = {},
   ): Promise<CommitOutcome> => {
     if (disposed) return { status: "not_ready" };
     const snapshot = await refreshAgent(agentId);
@@ -992,10 +1015,16 @@ export function createQaV3Handlers(options: QaV3Options) {
     const marksForTurn = existingStaged?.marks ?? [];
 
     let entries: unknown[];
-    if (opts.entriesOverride) entries = opts.entriesOverride;
-    else {
+    if (opts.entriesOverride) {
+      entries = opts.entriesOverride;
+    } else {
       const read = await readTurnEntries(agentId, turnId);
       if (read.status !== "found") {
+        // R221 D-C4: incomplete evidence caused by the protected page/row/byte/time budget must
+        // never trigger destructive cleanup or ignored archival, even for failed/canceled turns.
+        if (read.status === "unknown" && isBudgetIncompleteReason(read.reason)) {
+          return { status: "unknown" };
+        }
         if (outcomeKind !== "completed") {
           // R162-r2 M1：failed/canceled/aborted 已落定且 timeline 暂时不可读/未找到时，无法确认任何成功卡证据；
           // 必须立即终态收口本回合/null 的 staged marks 与未配对 drafts、标 ignored 并清 pending journal，
@@ -1013,6 +1042,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       }
       entries = read.entries;
     }
+    if (opts.entriesComplete === false) return { status: "unknown" };
     const turn = extractTurnContext(entries, turnId);
     const assistantTextPresent = turn.assistant.some(a => a.text.trim().length > 0);
     const pairingPool = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null);
@@ -1494,11 +1524,15 @@ export function createQaV3Handlers(options: QaV3Options) {
       await cleanupExpired();
       return;
     }
-    const entries = await listRecentEntries(agentId);
-    if (!entries) {
+    const recent = await listRecentEntries(agentId);
+    if (!recent) {
       await cleanupExpired();
       return;
     }
+    // R221 D-C4: budget-truncated scan is never proof of absence and must not run TTL destruction.
+    // Keep every null draft/mark until a complete bounded read can pair it or prove it orphaned.
+    if (!recent.complete) return;
+    const entries = recent.entries;
     const byTurn = new Map<string, unknown[]>();
     for (const e of entries) {
       if (!e || typeof e !== "object" || Array.isArray(e)) continue;
@@ -1517,7 +1551,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     }
     if (candidates.size === 1) {
       const [tid, list] = [...candidates.entries()][0]!;
-      const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list });
+      const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list, entriesComplete: true });
       if (outcome.status === "done" || outcome.status === "discarded" || outcome.status === "ignored") return;
       await cleanupExpired();
       return;
@@ -1575,7 +1609,9 @@ export function createQaV3Handlers(options: QaV3Options) {
       const read = await readTurnEntries(agentId, turnId);
       const expired = [...turnDrafts, ...turnMarks].every(item => at - item.createdAt >= stagingTtlMs);
       if (read.status !== "found") {
-        if (expired) {
+        // R221 D-C4: only a definitive complete not_found permits TTL cleanup. Transport errors
+        // and truncated budget reads keep staged evidence untouched for a later recovery pass.
+        if (expired && read.status === "not_found") {
           await discardDraftsForTurn(agentId, turnId, [], false);
           try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
           await clearPendingTurnJournal(agentId, turnId);
@@ -1596,7 +1632,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       }
       // R162-r3：已超时/已结算的无正文 pending turn 以 finalAttempt:true 终次回收（本次重读的 entries 为准：
       // 正文/卡片已补齐则正常提交；确认仍无正文则清理本 turnId 孤儿 staged marks/drafts、markIgnored 并清 pending journal）。
-      const outcome = await attemptFinalize(agentId, turnId, "completed", { recovery: true, entriesOverride: read.entries, finalAttempt: expired });
+      const outcome = await attemptFinalize(agentId, turnId, "completed", { recovery: true, entriesOverride: read.entries, entriesComplete: true, finalAttempt: expired });
       if ((outcome.status === "not_ready" || outcome.status === "unknown") && expired) {
         await discardDraftsForTurn(agentId, turnId, [], false);
         try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
@@ -1634,8 +1670,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (disposed) return;
     if (recoveryInFlight) return recoveryInFlight;
     const run = (async () => {
+      let sweepFailed = false;
       try {
         const agents = await listAgents();
+        recoverEnumThrottle.recovered("qa:recover:list", "问答恢复扫描枚举会话已恢复");
         const queuedOutboxAgents: string[] = [];
         for (const agent of agents) {
           if (disposed) break;
@@ -1658,14 +1696,32 @@ export function createQaV3Handlers(options: QaV3Options) {
         }
         if (!disposed && queuedOutboxAgents.length > 0) outboxWorker.recover(queuedOutboxAgents);
       } catch (error) {
-        warn("问答恢复扫描枚举会话失败（非致命）", error);
+        sweepFailed = true;
+        recoverEnumThrottle.failure("qa:recover:list", "问答恢复扫描枚举会话失败（非致命）", error);
       }
-      if (!disposed && recoveryTimer === null && (options.recoverySweepMs ?? 15000) > 0) {
-        const sweep = options.recoverySweepMs ?? 15000;
+      // R221 D-C8: consecutive failed sweeps exponentially back off 15s -> 30s -> 60s -> 120s
+      // (capped). Any successful sweep clears the streak and resets the next delay to the base.
+      if (sweepFailed) recoveryFailureStreak += 1;
+      else recoveryFailureStreak = 0;
+      const sweepBase = options.recoverySweepMs ?? QA_RECOVERY_BASE_SWEEP_MS;
+      if (!disposed && sweepBase > 0) {
+        const cap = Math.max(sweepBase, QA_RECOVERY_MAX_SWEEP_MS);
+        const delay = recoveryFailureStreak <= 0
+          ? sweepBase
+          : Math.min(sweepBase * (2 ** Math.min(recoveryFailureStreak - 1, 10)), cap);
+        const desiredDelay = Math.min(Math.max(delay, 1000), MAX_TIMER_MS);
+        if (recoveryTimer !== null && recoveryScheduledDelay === desiredDelay) return;
+        if (recoveryTimer !== null) {
+          try { clearTimer(recoveryTimer); } catch { /* stale timer cleanup best effort */ }
+          recoveryTimer = null;
+          recoveryScheduledDelay = null;
+        }
         recoveryTimer = setTimer(() => {
           recoveryTimer = null;
+          recoveryScheduledDelay = null;
           if (!disposed) void recoverAll().catch(() => {});
-        }, Math.min(Math.max(sweep, 1000), MAX_TIMER_MS));
+        }, desiredDelay);
+        recoveryScheduledDelay = desiredDelay;
       }
     })();
     recoveryInFlight = run;
@@ -1699,20 +1755,22 @@ export function createQaV3Handlers(options: QaV3Options) {
               if (!timedOut) {
                 result = await attemptFinalize(agentId, turnId, "completed", { recovery: true, finalAttempt: true });
               }
-              if (result.status === "not_ready" || result.status === "unknown") {
+              if (result.status === "not_ready") {
                 // 终次重读仍不可用（快照/时间线暂时不可读）：超时后确定性清理本回合孤儿暂存并落定，防 8 枚容量泄漏。
                 await discardDraftsForTurn(agentId, turnId, [], false);
                 try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
                 await clearPendingTurnJournal(agentId, turnId);
                 warn("已终次回收超时且时间线不可读的 pending 回合孤儿暂存");
+                const latest = await archive.loadJournal(agentId);
+                if (latest && latest.pendingTurns.includes(turnId)) {
+                  latest.pendingTurns = latest.pendingTurns.filter(id => id !== turnId);
+                  if (latest.activeTurnId === turnId) latest.activeTurnId = null;
+                  latest.updatedAt = now();
+                  await archive.saveJournal(agentId, latest);
+                }
               }
-              const latest = await archive.loadJournal(agentId);
-              if (latest && latest.pendingTurns.includes(turnId)) {
-                latest.pendingTurns = latest.pendingTurns.filter(id => id !== turnId);
-                if (latest.activeTurnId === turnId) latest.activeTurnId = null;
-                latest.updatedAt = now();
-                await archive.saveJournal(agentId, latest);
-              }
+              // result.status === "unknown" (R221 truncated budget / unavailable snapshot / timeline):
+              // never discard, markIgnored or clear the pending journal from incomplete evidence.
             }
           }
         } catch { /* ignore */ }
@@ -3664,13 +3722,16 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 
   const bind = async (paseo: PaseoApi): Promise<void> => {
-    paseoRef = paseo;
-    try { tx.bind(paseo.agents as any); } catch { /* 已绑定幂等 */ }
+    // R221 D-C1: on 0.23.0+ the injected server.paseo is the single long-lived identity. Legacy
+    // tests/hosts without injection may bind once; subsequent calls can never overwrite it.
+    if (!fixedPaseo && paseoRef === null) paseoRef = paseo;
+    const runtimePaseo = paseoRef ?? paseo;
+    try { tx.bind(runtimePaseo.agents as any); } catch { /* 已绑定幂等 */ }
   };
 
   const startRecovery = (paseo: PaseoApi): void => {
     if (disposed) return;
-    paseoRef = paseo;
+    if (!fixedPaseo && paseoRef === null) paseoRef = paseo;
     void recoverAll().catch(error => warn("问答启动恢复扫描失败（非致命）", error));
   };
 
@@ -3683,12 +3744,14 @@ export function createQaV3Handlers(options: QaV3Options) {
     retryStates.clear();
     for (const timer of expiryTimers.values()) { try { clearTimer(timer); } catch { /* ignore */ } }
     expiryTimers.clear();
-    if (recoveryTimer !== null) { try { clearTimer(recoveryTimer); } catch { /* ignore */ } recoveryTimer = null; }
+    if (recoveryTimer !== null) { try { clearTimer(recoveryTimer); } catch { /* ignore */ } recoveryTimer = null; recoveryScheduledDelay = null; }
     const inflight = [...jobs.values()];
     await Promise.allSettled(inflight);
     jobs.clear();
     turnBeforeMemory.clear();
     imageCoordinator.dispose();
+    refreshFailureThrottle.dispose();
+    recoverEnumThrottle.dispose();
     if (ephemeralArchive) { try { rmSync(archiveRoot, { recursive: true, force: true }); } catch { /* best effort */ } }
   };
 
@@ -3718,15 +3781,22 @@ export function createQaV3Handlers(options: QaV3Options) {
 }
 
 export function createQaV3Server(server: PluginServerContext, options: QaV3Options) {
-  const handlers = createQaV3Handlers(options);
+  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  const handlers = createQaV3Handlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore as any),
     server.addHook("agent.turn.before", handlers.onTurnBefore as any),
   ];
   const offAfter = server.addHook("agent.turn.after", handlers.onTurnAfter as any);
   const offArchive = server.addHook("agent.archive.after", handlers.archiveAfter as any);
-  server.handle(qaControlRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.control(input as any, context); });
-  server.handle(qaImageReadRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.imageRead(input as any, context); });
+  server.handle(qaControlRpc, async (input, context) => {
+    if (!servicePaseo) await handlers.bind(context.paseo);
+    return handlers.control(input as any, context);
+  });
+  server.handle(qaImageReadRpc, async (input, context) => {
+    if (!servicePaseo) await handlers.bind(context.paseo);
+    return handlers.imageRead(input as any, context);
+  });
   return async () => {
     for (const unhook of unhooks) unhook();
     offAfter(); offArchive();

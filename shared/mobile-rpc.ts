@@ -63,6 +63,13 @@ export const webDiagnosticRpc = defineRpc({
     reason: z.enum(['chat-scroll-missing', 'chat-scroll-ambiguous']),
     selectorCount: z.number().int().nonnegative(),
     detail: z.string().max(200),
+    // R221 D-C7: optional structured structural counts (numbers/booleans only; never user text).
+    composerConnected: z.boolean().optional(),
+    ancestorDepth: z.number().int().nonnegative().optional(),
+    scrollRegionCount: z.number().int().nonnegative().optional(),
+    testidHits: z.number().int().nonnegative().optional(),
+    scrollIdHits: z.number().int().nonnegative().optional(),
+    virtualizedIdHits: z.number().int().nonnegative().optional(),
   }),
   output: z.object({ ok: z.literal(true) }),
 });

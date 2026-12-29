@@ -3,6 +3,8 @@ import { chatMessageImageReadInputSchema, type ChatMessageImageReadOutput } from
 import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
 import { isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { readSafeRasterImage, trustedQaImageRoots } from "../qa/images.ts";
+import { createFailureThrottle } from "../failure-throttle.ts";
+import { scanTimeline, type TimelineLike } from "../timeline-reader.ts";
 
 const NOT_FOUND: ChatMessageImageReadOutput = { ok: false, code: "NOT_FOUND" };
 
@@ -12,6 +14,12 @@ export interface ChatImageStripHandlerOptions {
   /** Test seam; production uses current user's home for the existing trusted artifact roots. */
   trustedImageHome?: string;
   maxPages?: number;
+  /** R221 explicit protection budgets for the unified bounded timeline reader. */
+  maxEntries?: number;
+  maxBytes?: number;
+  timeoutMs?: number;
+  /** Optional low-frequency diagnostic sink (never receives user text or paths). */
+  log?: (line: string) => void;
   /** R1-O-01 test seam; production wall clock. */
   now?: () => number;
   /** Authority-text cache TTL; defaults to 30 seconds. Image bytes are never cached here. */
@@ -36,7 +44,12 @@ export interface ChatImageStripHandlerOptions {
  */
 export function createChatMessageImageHandler(options: ChatImageStripHandlerOptions) {
   const trustedHome = options.trustedImageHome ?? homedir();
-  const maxPages = options.maxPages ?? 50;
+  // R221 D-C5: old 50-page cap collapsed under 0.23.0's 512 KiB page budget. Keep an explicit
+  // large page/entry/byte/time budget and report "budget not exhausted" separately from "absent".
+  const maxPages = options.maxPages ?? 200;
+  const maxEntries = options.maxEntries ?? 20_000;
+  const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
+  const timeoutMs = options.timeoutMs ?? 15_000;
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? 30_000;
   const authorityTextCache = new Map<string, { text: string; expiresAt: number }>();
@@ -44,6 +57,11 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
   const maxCachedTexts = 256;
   const maxCachedChars = Math.max(0, options.maxCachedChars ?? 2 * 1024 * 1024);
   let cachedAuthorityChars = 0;
+  const incompleteThrottle = createFailureThrottle({
+    log: options.log ?? (() => {}),
+    everyN: 10,
+    everyMs: 60_000,
+  });
   const sweepExpiredAuthority = (at: number): void => {
     for (const [key, entry] of authorityTextCache) {
       if (entry.expiresAt <= at) {
@@ -66,39 +84,52 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
   };
 
   /**
-   * Newest-pages-first bounded backward pagination through official timeline.refetch. A repeated
-   * stable messageId with divergent text is ambiguous and fails closed; malformed/error pages fail closed.
+   * R221 D-C5: unified bounded pages reader (0.23 pages() preferred, 0.22 refetch fallback).
+   * A repeated stable messageId with divergent text is ambiguous and fails closed; malformed/error
+   * pages fail closed. Budget exhaustion is tracked separately from a confirmed absence and only
+   * emits a throttled structural diagnostic.
    */
   const readAuthoritativeText = async (paseo: any, agentId: string, messageId: string): Promise<string | null> => {
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
-    if (!timeline || typeof timeline.refetch !== "function") return null;
+    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) return null;
     let found: string | null = null;
-    let opts: { direction: "tail" | "before"; cursor?: unknown; limit: number } = { direction: "tail", limit: 200 };
-    const seenCursors = new Set<string>();
-    for (let page = 0; page < maxPages; page += 1) {
-      let response: any;
-      try { response = await timeline.refetch(opts); } catch { return null; }
-      const payload = response?.payload ?? response;
-      if (!payload || typeof payload !== "object" || Array.isArray(payload)
-        || (payload.error !== undefined && payload.error !== null) || !Array.isArray(payload.entries)) return null;
-      for (let index = payload.entries.length - 1; index >= 0; index -= 1) {
-        const item = (payload.entries[index] as any)?.item;
-        if (!item || typeof item !== "object" || item.type !== "assistant_message"
-          || item.messageId !== messageId || typeof item.text !== "string") continue;
-        if (found !== null && found !== item.text) return null;
-        found = item.text;
-      }
-      if (payload.hasOlder !== true) return found;
-      const cursor = payload.startCursor;
-      if (!cursor || typeof cursor !== "object") return null;
-      let key: string;
-      try { key = JSON.stringify(cursor); } catch { return null; }
-      if (seenCursors.has(key)) return null;
-      seenCursors.add(key);
-      opts = { direction: "before", cursor, limit: 200 };
+    let ambiguous = false;
+    const scan = await scanTimeline<unknown>(timeline as TimelineLike<unknown>, {
+      limit: 200,
+      maxPages,
+      maxEntries,
+      maxBytes,
+      timeoutMs,
+      onPage(entries) {
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+          const item = (entries[index] as { item?: { type?: unknown; messageId?: unknown; text?: unknown } } | null)?.item;
+          if (!item || typeof item !== "object" || item.type !== "assistant_message"
+            || item.messageId !== messageId || typeof item.text !== "string") continue;
+          if (found !== null && found !== item.text) { ambiguous = true; return "stop"; }
+          found = item.text;
+        }
+        return undefined;
+      },
+    });
+    if (ambiguous) return null;
+    if (found !== null) {
+      incompleteThrottle.recovered("image-strip:authority-budget", "[chat-annotations] 主聊附图条权威原文读取已恢复");
+      return found;
     }
-    // Did not reach the oldest page within the bound: do not claim an unambiguous authoritative hit.
+    if (!scan.complete) {
+      const budgetReason = scan.reason === "page_limit" || scan.reason === "entries_limit" || scan.reason === "bytes_limit" || scan.reason === "time_limit";
+      if (budgetReason) {
+        incompleteThrottle.failure(
+          "image-strip:authority-budget",
+          "[chat-annotations] 主聊附图条权威原文读取预算未穷尽（降级为不可用，未完成分页）",
+          scan.reason,
+        );
+      }
+      return null;
+    }
+    // Complete scan with no matching assistant_message: confirmed absence, never mislabeled as budget exhaustion.
+    incompleteThrottle.recovered("image-strip:authority-budget", "[chat-annotations] 主聊附图条权威原文读取已恢复");
     return null;
   };
 

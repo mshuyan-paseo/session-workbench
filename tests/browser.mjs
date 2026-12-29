@@ -506,6 +506,27 @@ try {
     await page.getByRole('button', { name: '删除', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
   });
+  await check('R221 D-C7 async mount: delayed chat scroll inserted 100ms after ComposerPill recovers pane tagging and selection annotation without degradation', async () => {
+    await page.evaluate(() => {
+      window.fixture.webDiagnostics.length = 0;
+      window.fixture.setScrollVariant('async');
+      window.fixture.remountPanel();
+    });
+    // The host renders the ComposerPill shell first; the chat scroll region arrives asynchronously.
+    await page.waitForSelector('[data-host-panel="s1"] #agent-chat-scroll-web-dom-scroll', { state: 'attached' });
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+    await page.waitForTimeout(900);
+    assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 1, 'pane is tagged once the late scroll region arrives');
+    assert.equal(await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-missing').length), 0, 'recovered async mount must not report a missing-anchor degradation');
+    await annotate('m4', '被引用的关键结论', '异步挂载恢复后的批注');
+    await page.locator('[data-ca-marker][aria-label="打开批注：异步挂载恢复后的批注"]').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('异步挂载恢复后的批注'));
+    await page.locator('[data-ca-marker][aria-label="打开批注：异步挂载恢复后的批注"]').click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await page.evaluate(() => { window.fixture.setScrollVariant('testid'); window.fixture.remountPanel(); });
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+  });
   await check('split panes: a shared ancestor is never tagged; one ambiguous diagnostic without user text', async () => {
     await page.evaluate(() => { window.fixture.setScrollVariant('split'); window.fixture.remountPanel(); });
     await page.waitForFunction(() => window.fixture.webDiagnostics.some(d => d.reason === 'chat-scroll-ambiguous'));
@@ -517,7 +538,11 @@ try {
     const reports = await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-ambiguous'));
     assert.equal(reports.length, 1);
     assert.equal(reports[0].selectorCount, 2);
-    assert.deepEqual(Object.keys(reports[0]).sort(), ['detail', 'hostId', 'reason', 'selectorCount']);
+    assert.deepEqual(Object.keys(reports[0]).sort(), ['ancestorDepth', 'composerConnected', 'detail', 'hostId', 'reason', 'scrollIdHits', 'scrollRegionCount', 'selectorCount', 'testidHits', 'virtualizedIdHits']);
+    assert.equal(typeof reports[0].composerConnected, 'boolean');
+    assert.ok(reports[0].ancestorDepth > 0);
+    assert.equal(reports[0].scrollRegionCount, 2);
+    assert.equal(reports[0].testidHits, 2);
     assert.ok(!/[\u4e00-\u9fff]/.test(reports[0].detail), 'the detail carries no user text');
     // A second remount must not report again: one report per reason per instance.
     await page.evaluate(() => window.fixture.remountPanel());
@@ -532,7 +557,11 @@ try {
     const reports = await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-missing'));
     assert.equal(reports.length, 1, 'one report per reason per instance');
     assert.equal(reports[0].selectorCount, 0);
-    assert.deepEqual(Object.keys(reports[0]).sort(), ['detail', 'hostId', 'reason', 'selectorCount']);
+    assert.deepEqual(Object.keys(reports[0]).sort(), ['ancestorDepth', 'composerConnected', 'detail', 'hostId', 'reason', 'scrollIdHits', 'scrollRegionCount', 'selectorCount', 'testidHits', 'virtualizedIdHits']);
+    assert.equal(typeof reports[0].composerConnected, 'boolean');
+    assert.ok(reports[0].ancestorDepth > 0);
+    assert.equal(reports[0].scrollRegionCount, 0);
+    assert.equal(reports[0].testidHits, 0);
     assert.ok(!/[\u4e00-\u9fff]/.test(reports[0].detail), 'the detail carries no user text');
     assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 0);
     assert.equal(await page.evaluate(() => window.fixture.webDiagnostics.length), 2, 'exactly the two structural reports so far');

@@ -351,7 +351,10 @@ test('a failed sweep warns, keeps drafts and retries on a later state RPC', asyn
   await waitUntil(async () => !(await readdir(folder)).includes(draftName('archived-later')), 'the later RPC must retry the sweep');
   assert.equal(listCalls, 2);
   assert.equal(storage.sweepRuns, 1);
-  assert.equal(warnings.length, 1);
+  // R221 D-C8: first failure logs immediately (with cumulative count) and successful recovery emits one summary.
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[1]!, /已恢复/);
+  assert.match(warnings[1]!, /累计失败 1 次/);
 }));
 test('an incomplete 50-page agent walk removes no drafts', async () => withFolder(async folder => {
   const storage = new TrackingStorage(folder);

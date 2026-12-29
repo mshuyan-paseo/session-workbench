@@ -40,7 +40,19 @@ export interface PluginRuntime {
    * implementation reports each reason at most once per instance; reports
    * carry structural facts only, never selected text or message content.
    */
-  reportWebDiagnostic?: (reason: WebDiagnostic['reason'], selectorCount: number, detail: string) => void;
+  reportWebDiagnostic?: (
+    reason: WebDiagnostic['reason'],
+    selectorCount: number,
+    detail: string,
+    counts?: {
+      composerConnected: boolean;
+      ancestorDepth: number;
+      scrollRegionCount: number;
+      testidHits: number;
+      scrollIdHits: number;
+      virtualizedIdHits: number;
+    },
+  ) => void;
 }
 
 let sequence = 0;
