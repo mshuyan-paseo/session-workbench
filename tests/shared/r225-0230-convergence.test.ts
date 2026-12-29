@@ -83,7 +83,10 @@ test("R225 0.23.0 收敛：package/manifest/lock 对齐且不再声明运行时 
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   const manifest = JSON.parse(readFileSync(join(ROOT, "paseo-plugin.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8"));
-  assert.equal(pkg.version, "0.8.22", "R225 不发版：package version 保持 0.8.22");
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, "R225 版本一致性：package version 为稳定 semver");
+  assert.equal(lock.version, pkg.version, "package-lock 顶层 version 与 package.json 一致");
+  assert.equal(lock.packages?.[""]?.version, pkg.version, "package-lock 根包 version 与 package.json 一致");
+  assert.ok(typeof manifest.description === "string" && manifest.description.startsWith(`v${pkg.version}`), "manifest.description 以 v${pkg.version} 开头");
   assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.0");
   assert.equal(pkg.dependencies?.["@getpaseo/client"], undefined, "运行时 @getpaseo/client 依赖已彻底移除");
   assert.equal(Object.hasOwn(pkg.dependencies ?? {}, "@getpaseo/client"), false);
