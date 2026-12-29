@@ -2,6 +2,12 @@
 
 ## Unreleased（R221 Wave 2A，版本保持 `0.8.21`，仅特性分支 `feat/r221-0230-wave2a`）
 
+### R221 R2 集中快修：根治 R2-M01、R2-M02 并收口 R2-S01（基于 `f8715c81` 普通追加）
+
+- **R2-M02 延迟终态误删新鲜 null 项**：`QaJournal.terminalTurns` 兼容旧字符串并新增冻结快照 `{outcome,draftIds,markIds}`；`rememberTerminalTurnOutcome` 仅首次失败/取消时记录当时实际存在的显式 turnId 与 `turnId:null` 项 ID，保持 32 键有界；`finalizeRememberedTerminal` 恢复可读后只清理显式属于该 turnId 或落在冻结快照中的项，绝不动态连坐恢复时刻新建的新鲜 null 草稿/标记。
+- **R2-S01 孤立 terminalTurns 残留**：`recoverJournalTurns` 改为遍历 `pendingTurns ∪ Object.keys(terminalTurns)` 去重并集；仅 `turn.after(failed)` 无 turn.before/staged 的孤立终态在时间线恢复确定完整后也正常 `markIgnored` 并清空 journal 记录，不完整证据仍保留。
+- **R2-M01 legacy scoped 超时早退逃逸**：`requirements/index.ts` live 与 `requirements/agent-tools.ts` 工具在无 `options.paseo` 的 0.22.4 legacy 路径显式传 `awaitSettlementOnTimeout:true`，0.23.0+ 继续只用长命 `servicePaseo`。`withAbortableIoTimeout` 修正注释与实现：真实 0.22.4 SDK 不消费 signal；legacy caller-scoped 模式超时先 abort，再真正等待在途 work 结算（abort 后10ms异步 reject 或忽略 signal 3023ms自然 resolve 均等待），结算后仍抛超时错误降级、绝不把晚到结果冒充成功；默认硬超时（长命服务/直接调用）不等待不可确认的 in-flight，never-settle mock 不挂死。严格 scoped 回归四模式 pendingAtReturn 均0、abortedAtReturn1、零作用域错误。
+
 ### R221 R1 集中返工：根治 5 项必修 MF-01～MF-05 + 收口 SG-01～SG-03（基于 `b00fc047` 普通追加）
 
 - **MF-01（D-C4）**：`recoverNullDrafts` 仅在时间线扫描确定完整后允许 TTL 清理；`throw`/`malformed`/`error`/`cursor_stuck` 等任何 `listRecentEntries` 不可用或不完整一律直接返回，保留过期的 null 暂存草稿/标记。

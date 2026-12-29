@@ -150,8 +150,14 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
     control: async (input: RequirementControlInput, context: PluginHandlerContext): Promise<RequirementView> =>
       (await ensure(context.paseo)).control(input),
     /** R174：面板挂载时一次性读取实时副行事实（只读；无轮询、无 metadata 写入）。 */
-    live: async (input: RequirementLiveInput, context: PluginHandlerContext): Promise<RequirementLiveFacts> =>
-      (await ensure(context.paseo)).live(input.agentId, options.paseo ?? context.paseo),
+    live: async (input: RequirementLiveInput, context: PluginHandlerContext): Promise<RequirementLiveFacts> => {
+      const service = await ensure(context.paseo);
+      if (options.paseo) return service.live(input.agentId, options.paseo);
+      // R221 R2-M01: legacy 0.22.4 has no long-lived service API. The caller-scoped context.paseo
+      // is the only handle; explicitly settle in-flight work after timeout before returning so
+      // scope.dispose() never rejects it with "Daemon client closed".
+      return service.live(input.agentId, context.paseo, { awaitSettlementOnTimeout: true });
+    },
     /** 目标模式联动只读面（派单 77 R24）：index.server.ts 接入 GoalEngine.getOpenRequirements。 */
     openItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
       (await ensure(paseo)).openItems(agentId),

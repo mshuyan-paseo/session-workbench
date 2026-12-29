@@ -57,6 +57,16 @@ export interface ArchiveIndex {
   baselineEstablished?: boolean;
 }
 
+export interface QaTerminalTurnRecord {
+  outcome: "failed" | "canceled";
+  /** Frozen IDs that existed when the terminal outcome was first remembered. */
+  draftIds: string[];
+  markIds: string[];
+}
+
+/** Backward compatible: legacy journals stored only the plain outcome string. */
+export type QaTerminalTurnEntry = "failed" | "canceled" | QaTerminalTurnRecord;
+
 export interface QaJournal {
   version: 1;
   agentId: string;
@@ -64,7 +74,7 @@ export interface QaJournal {
   activeTurnId: string | null;
   pendingTurns: string[];
   /** R221 R1 MF-02: terminal failed/canceled outcomes observed while timeline evidence was incomplete. */
-  terminalTurns?: Record<string, "failed" | "canceled">;
+  terminalTurns?: Record<string, QaTerminalTurnEntry>;
   updatedAt: number;
 }
 

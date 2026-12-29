@@ -663,7 +663,9 @@ test("R162-r2-M1/R221 R1 MF-02 failed/canceled 终态遇 timeline.refetch 首次
       assert.equal(accounted.committed, false, `${outcomeKind}: 绝不能标 committed`);
       let journalAfter = await archive.loadJournal("a1");
       assert.equal(journalAfter?.pendingTurns.includes(turnId) ?? false, true, `${outcomeKind}: 必须保留 pending turn journal 待恢复`);
-      assert.equal(journalAfter?.terminalTurns?.[turnId], outcomeKind, `${outcomeKind}: 终态 failed/canceled 记忆持久化供完整读取后收口`);
+      const remembered = journalAfter?.terminalTurns?.[turnId];
+      assert.ok(remembered !== undefined, `${outcomeKind}: 终态 failed/canceled 记忆持久化供完整读取后收口`);
+      assert.equal(typeof remembered === "object" ? remembered.outcome : remembered, outcomeKind);
 
       // 稍后 timeline 恢复可读并触发恢复扫描：仅凭记住的失败/取消终态收口 ignored，
       // 即使 timeline 含 completed 工具行与部分正文，也绝不当完成回合补亮。

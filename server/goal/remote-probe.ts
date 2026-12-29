@@ -27,6 +27,8 @@ export interface RequirementChildrenProbeOptions {
   skip?: boolean;
   /** R221 R1 MF-04: abort signal propagated to in-flight host probes. */
   signal?: AbortSignal;
+  /** R221 R2-M01: legacy caller-scoped path waits for in-flight work settlement after timeout. */
+  awaitSettlementOnTimeout?: boolean;
 }
 
 interface ProbedRemoteChild {
@@ -93,16 +95,28 @@ export async function withIoTimeout<T>(work: Promise<T>, ms: number, label = "re
 }
 
 /**
- * R221 R1 MF-04: abortable I/O timeout. The signal is handed to the host API so cancellation
- * tears down the in-flight request before the timeout returns to its caller. This matters for
- * 0.23.0 caller-scoped proxies (dispose rejects still-pending requests with "Daemon client closed")
- * and for legacy 0.22.4 scans that only receive the scoped context.paseo.
+ * R221 R1 MF-04 / R2-M01: abort-aware I/O timeout.
+ *
+ * The AbortSignal is passed to the host API for timely cancellation where supported (0.23.0
+ * long-lived service path and cooperative callers). However the real 0.22.4 SDK `fetchAgents`
+ * does NOT consume `options.signal`: a request may reject asynchronously after abort or ignore it
+ * and resolve much later. When such a request is made through an unconfirmed caller-scoped
+ * `context.paseo`, waiting only a couple of microtasks would let the handler return while the
+ * scoped proxy still tracks in-flight work; scope.dispose() would then reject it with
+ * "Daemon client closed".
+ *
+ * Therefore `awaitSettlementOnTimeout` is used only for legacy caller-scoped calls: on timeout we
+ * still abort and we STILL reject with the timeout error, but only after the in-flight `work`
+ * actually settles (late results are never promoted to success). The default (false) preserves a
+ * hard timeout for long-lived service handles and direct callers so a never-settling request can
+ * never hang the caller.
  */
 export async function withAbortableIoTimeout<T>(
   ms: number,
   label: string,
   start: (signal: AbortSignal) => Promise<T> | T,
   outerSignal?: AbortSignal,
+  awaitSettlementOnTimeout = false,
 ): Promise<T> {
   const controller = new AbortController();
   let handle: ReturnType<typeof setTimeout> | undefined;
@@ -121,17 +135,45 @@ export async function withAbortableIoTimeout<T>(
     outerSignal?.removeEventListener("abort", onOuterAbort ?? (() => {}));
     throw error;
   }
-  // Observe late rejection after a timeout win; the caller only sees the timeout error.
+  // Observe late rejection after a hard-timeout win; the caller only sees the timeout error.
   void work.catch(() => {});
   try {
+    if (awaitSettlementOnTimeout) {
+      return await new Promise<T>((resolve, reject) => {
+        let timedOut = false;
+        let settled = false;
+        const finish = (fn: () => void): void => {
+          if (settled) return;
+          settled = true;
+          fn();
+        };
+        handle = setTimeout(() => {
+          if (settled) return;
+          timedOut = true;
+          try { controller.abort(); } catch { /* noop */ }
+          // Caller-scoped legacy path: the request may reject 10ms after abort or ignore the
+          // signal and naturally settle at 3023ms. Either way wait for real settlement, then
+          // unconditionally throw the timeout error (a late success is NOT a successful probe).
+          void work.then(
+            () => finish(() => reject(new Error(label))),
+            () => finish(() => reject(new Error(label))),
+          );
+        }, ms);
+        (handle as { unref?: () => void }).unref?.();
+        work.then(
+          value => { if (!timedOut) finish(() => resolve(value)); },
+          error => { if (!timedOut) finish(() => reject(error)); },
+        );
+      });
+    }
     return await Promise.race([
       work,
       new Promise<T>((_, reject) => {
         handle = setTimeout(() => {
           const error = new Error(label);
           try { controller.abort(); } catch { /* noop */ }
-          // Let abort listeners reject the underlying promise (and scoped-proxy pending tracking
-          // remove it) before the timeout rejection reaches the caller.
+          // Hard timeout for long-lived service handles: abort is requested, but we deliberately
+          // do NOT await an unconfirmed scoped request here (the caller must use settlement mode).
           void Promise.resolve().then(() => Promise.resolve()).then(() => reject(error));
         }, ms);
         (handle as { unref?: () => void }).unref?.();
@@ -336,7 +378,12 @@ async function probeRemoteHostChildrenDetailed(
 }
 
 /** 本机直接子会话：翻完全部分页并保留真实 labels/status；任何失败/畸形/游标异常按覆盖不完整处理。 */
-async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string, outerSignal?: AbortSignal): Promise<{ ok: boolean; children: RequirementWakeChildFact[] }> {
+async function probeLocalRequirementChildren(
+  api: GoalPaseoApi,
+  parentId: string,
+  outerSignal?: AbortSignal,
+  awaitSettlementOnTimeout = false,
+): Promise<{ ok: boolean; children: RequirementWakeChildFact[] }> {
   try {
     const children: RequirementWakeChildFact[] = [];
     let cursor: string | undefined;
@@ -351,6 +398,7 @@ async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string
           signal,
         })),
         outerSignal,
+        awaitSettlementOnTimeout,
       );
       if (!result || !Array.isArray(result.entries)) return { ok: false, children: [] };
       for (const entry of result.entries) {
@@ -383,6 +431,7 @@ async function listRemoteChildrenWithClient(
   client: GoalHostClient,
   parentId: string,
   outerSignal?: AbortSignal,
+  awaitSettlementOnTimeout = false,
 ): Promise<{ failed: boolean; children: ProbedRemoteChild[] }> {
   try {
     let cursor: string | undefined;
@@ -398,6 +447,7 @@ async function listRemoteChildrenWithClient(
           signal,
         })),
         outerSignal,
+        awaitSettlementOnTimeout,
       );
       if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
       for (const entry of result.entries) {
@@ -545,7 +595,7 @@ export async function probeRequirementChildren(
       const current = queue.shift()!;
       expanded.add(current.agentId);
       if (localOk) {
-        const local = await probeLocalRequirementChildren(api, current.agentId, options.signal);
+        const local = await probeLocalRequirementChildren(api, current.agentId, options.signal, options.awaitSettlementOnTimeout === true);
         if (!local.ok) {
           localOk = false;
         } else {
@@ -558,7 +608,7 @@ export async function probeRequirementChildren(
       if (limitExceeded) break;
       for (const slot of slots) {
         if (slot.status !== "complete" || !slot.route?.ok) continue;
-        const probed = await listRemoteChildrenWithClient(slot.route.client, current.agentId, options.signal);
+        const probed = await listRemoteChildrenWithClient(slot.route.client, current.agentId, options.signal, options.awaitSettlementOnTimeout === true);
         if (probed.failed) {
           slot.status = "failed";
           continue;

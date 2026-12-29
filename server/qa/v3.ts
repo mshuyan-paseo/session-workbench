@@ -29,7 +29,7 @@ import { resolvePaseoHome } from "../paseo-home.ts";
 import { isTransientNetworkSendError, isUncertainHostSendError } from "../host-delivery.ts";
 import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
 import { guardQaControlTarget, validateQaControlTargetSnapshot } from "./guards.ts";
-import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
+import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic, type QaTerminalTurnEntry } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage, trustedQaImageRoots } from "./images.ts";
 import { renderArchivedTopic } from "./render.ts";
@@ -581,10 +581,29 @@ export function createQaV3Handlers(options: QaV3Options) {
    * evidence is available, so a later readable completed tool row can never masquerade as a
    * completed turn or leave an ambiguous failed/canceled draft to be mis-promoted.
    */
-  const rememberTerminalTurnOutcome = async (agentId: string, turnId: string, outcome: "failed" | "canceled"): Promise<void> => {
+  const rememberTerminalTurnOutcome = async (
+    agentId: string,
+    turnId: string,
+    outcome: "failed" | "canceled",
+    drafts: QaStagedDoc["drafts"],
+    marks: QaStagedDoc["marks"],
+  ): Promise<void> => {
     try {
       const existing = await archive.loadJournal(agentId);
-      const terminalTurns: Record<string, "failed" | "canceled"> = { ...(existing?.terminalTurns ?? {}), [turnId]: outcome };
+      const terminalTurns: Record<string, QaTerminalTurnEntry> = { ...(existing?.terminalTurns ?? {}) };
+      const prior = terminalTurns[turnId];
+      if (prior === undefined) {
+        // R221 R2-M02: freeze only the concrete items that exist at the FIRST failed/canceled
+        // observation (explicit turnId + current turnId:null items). Later recovery must not
+        // dynamically sweep unrelated fresh null drafts/marks created after this snapshot.
+        terminalTurns[turnId] = {
+          outcome,
+          draftIds: [...new Set(drafts.filter(d => d.turnId === turnId || d.turnId === null).map(d => d.cardId))],
+          markIds: [...new Set(marks.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId))],
+        };
+      }
+      // Existing object snapshots are immutable first-observation evidence; legacy string entries
+      // remain readable as-is (no snapshot could be inferred retroactively without risk of overreach).
       const keys = Object.keys(terminalTurns);
       while (keys.length > 32) {
         const oldest = keys.shift();
@@ -1015,9 +1034,15 @@ export function createQaV3Handlers(options: QaV3Options) {
     turnId: string,
     draftsForTurn: QaStagedDoc["drafts"],
     marksForTurn: QaStagedDoc["marks"],
+    remembered: QaTerminalTurnEntry,
   ): Promise<CommitOutcome> => {
-    const draftIds = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null).map(d => d.cardId);
-    const markIds = marksForTurn.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId);
+    const frozen = typeof remembered === "object" ? remembered : undefined;
+    const frozenDraftIds = new Set(frozen?.draftIds ?? []);
+    const frozenMarkIds = new Set(frozen?.markIds ?? []);
+    // R221 R2-M02: only explicit turnId rows or items frozen in the first terminal snapshot may
+    // be removed. Never dynamically include turnId:null items created later during recovery.
+    const draftIds = draftsForTurn.filter(d => d.turnId === turnId || frozenDraftIds.has(d.cardId)).map(d => d.cardId);
+    const markIds = marksForTurn.filter(m => m.turnId === turnId || frozenMarkIds.has(m.markId)).map(m => m.markId);
     if (draftIds.length > 0 || markIds.length > 0) {
       await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
     }
@@ -1069,7 +1094,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         // staged drafts/marks and remember the terminal outcome; cleanup is only allowed after a
         // later complete read, never from unknown evidence.
         if (outcomeKind !== "completed") {
-          await rememberTerminalTurnOutcome(agentId, turnId, outcomeKind);
+          await rememberTerminalTurnOutcome(agentId, turnId, outcomeKind, draftsForTurn, marksForTurn);
           return { status: "unknown" };
         }
         return { status: read.status === "not_found" ? "not_ready" : "unknown" };
@@ -1080,8 +1105,9 @@ export function createQaV3Handlers(options: QaV3Options) {
     // A remembered failed/canceled terminal observed during incomplete evidence is finalized only
     // now that this turn's entries were read completely (including recovery/override callers).
     const rememberedJournal = await readJournal(agentId);
-    if (rememberedJournal?.terminalTurns?.[turnId]) {
-      return await finalizeRememberedTerminal(agentId, turnId, draftsForTurn, marksForTurn);
+    const rememberedTerminal = rememberedJournal?.terminalTurns?.[turnId];
+    if (rememberedTerminal !== undefined) {
+      return await finalizeRememberedTerminal(agentId, turnId, draftsForTurn, marksForTurn, rememberedTerminal);
     }
     const turn = extractTurnContext(entries, turnId);
     const assistantTextPresent = turn.assistant.some(a => a.text.trim().length > 0);
@@ -1767,15 +1793,41 @@ export function createQaV3Handlers(options: QaV3Options) {
 
   const recoverJournalTurns = async (agentId: string): Promise<void> => {
     const journal = await readJournal(agentId);
-    if (!journal || journal.pendingTurns.length === 0) return;
+    if (!journal) return;
+    // R221 R2-S01: terminal-only journals (turn.after failed/canceled without turn.before or
+    // staged items) must be recovered too, not only entries present in pendingTurns.
+    const journalTurnIds = [...new Set([
+      ...journal.pendingTurns,
+      ...Object.keys(journal.terminalTurns ?? {}),
+    ])];
+    if (journalTurnIds.length === 0) return;
     const snap = await refreshAgent(agentId);
     if (!snap) return;
     const activeTurn = snap.agent.activeTurn && typeof snap.agent.activeTurn === "object" ? snap.agent.activeTurn.turnId : undefined;
-    for (const turnId of [...journal.pendingTurns]) {
+    for (const turnId of journalTurnIds) {
       if (disposed) return;
       if (activeTurn === turnId) continue;
       const existing = jobs.get(`${agentId}\u0000${turnId}`);
       if (existing) continue;
+      const remembered = journal.terminalTurns?.[turnId];
+      if (remembered !== undefined) {
+        // Only a definitively complete timeline read may finalize a remembered failed/canceled
+        // turn; incomplete evidence keeps the journal record for a later recovery pass.
+        const read = await readTurnEntries(agentId, turnId);
+        if (read.complete !== true) continue;
+        const freshSnap = await refreshAgent(agentId);
+        if (!freshSnap) continue;
+        let freshDocs: Docs;
+        try { freshDocs = readDocs(freshSnap.metadata, agentId); } catch { continue; }
+        await finalizeRememberedTerminal(
+          agentId,
+          turnId,
+          freshDocs.staged?.drafts ?? [],
+          freshDocs.staged?.marks ?? [],
+          remembered,
+        );
+        continue;
+      }
       // R162-r3：pending turn 已超时（真实时钟或注入时钟越过 maxRetryWindowMs）→ 直接经 finalAttempt:true 终次回收：
       // 正文/卡片已补齐则正常提交；确认仍无正文则清理孤儿 staged marks/drafts、markIgnored 并清 pending journal。
       const journalAge = Math.max(Date.now() - journal.updatedAt, now() - journal.updatedAt);

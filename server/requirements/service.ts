@@ -797,7 +797,11 @@ export class RequirementService {
    * - 远端离线/失败/整体超时均降级：返回已观测到的本机/在线事实并标记 coverage，不抛错、不挂起面板；
    * - 没有任何开放需求需要判定 assignee 运行态时零探针（只读一次 metadata 快照）。
    */
-  async live(agentId: string, paseo: GoalPaseoApi): Promise<RequirementLiveFacts> {
+  async live(
+    agentId: string,
+    paseo: GoalPaseoApi,
+    options: { awaitSettlementOnTimeout?: boolean } = {},
+  ): Promise<RequirementLiveFacts> {
     const observedAt = Date.now();
     const refreshed = await paseo.agents.ref(agentId).refresh();
     const agent = refreshed?.agent ?? null;
@@ -839,7 +843,10 @@ export class RequirementService {
       probe = await withAbortableIoTimeout(
         REQUIREMENT_LIVE_PROBE_TIMEOUT_MS,
         "requirement live probe timeout",
-        signal => probeRequirementChildren(paseo, agentId, { signal }),
+        signal => probeRequirementChildren(paseo, agentId, {
+          signal,
+          ...(options.awaitSettlementOnTimeout === true ? { awaitSettlementOnTimeout: true } : {}),
+        }),
       );
     } catch {
       timedOut = true;
