@@ -691,7 +691,7 @@ async function r210ScrollToBottom(page) {
   await page.locator('[data-testid="qa-focus-scroll"]').evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); el.dispatchEvent(new Event("scroll")); });
   await page.waitForTimeout(120);
 }
-async function r210InputScenario(mode, label) {
+async function r210InputScenario(mode, label, query = R210_WEB_QUERY) {
   const holdPromise = (() => { let release; const p = new Promise(r => { release = r; }); return { p, release: () => release() }; })();
   const hold = { held: 0, promise: holdPromise.p, match: (name, input) => name === qaControlRpc.name && input?.action === "get_topic" };
   r210RpcHold = hold;
@@ -736,12 +736,15 @@ async function r210InputScenario(mode, label) {
         assert.ok(after.targetValue.includes(mode === "multi" ? "真实点击后键入补充说明" : "真实点击后键入回答内容"), "真实点击后可键入且值进入草稿");
         assert.equal(after.activeLabel, label, "聚焦的是被点击的输入框本身");
       },
-      { query: R210_WEB_QUERY },
+      { query },
     );
   } finally { holdPromise.release(); r210RpcHold = null; }
 }
 await check("R210-EDGE-WEB-NOTE 真实Edge真实RNW onLayout：长原文异步加载卡片未重报onLayout，用户下滚后点击补充说明零向上跳动且可键入", async () => {
   await r210InputScenario("multi", "补充说明");
+});
+await check("R210-EDGE-WEB-WRAPPER-FALLBACK 真实Edge极端兼容：纯包装句柄连getScrollableNode都没有时仅靠cardEl祖先反查滚动DOM仍零向上跳动", async () => {
+  await r210InputScenario("multi", "补充说明", R210_WEB_QUERY + "&bareScrollHandle=1");
 });
 await check("R210-EDGE-WEB-ANSWER 真实Edge真实RNW onLayout：同一异步长文场景点击回答内容输入框零向上跳动且可键入", async () => {
   await r210InputScenario("text", "回答内容");

@@ -196,20 +196,29 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
   useImperativeHandle(ref, () => {
     const el = outerRef.current;
     if (!el) return null;
-    // R210: like real react-native-web, expose the actual DOM scroll element (live scrollTop,
-    // clientHeight/scrollHeight, getBoundingClientRect/ownerDocument/contains) augmented with
-    // RN ScrollView imperative methods. The old plain object hid all DOM geometry from production.
-    el.scrollTo = ({ x = 0, y = 0 } = {}) => {
+    const scrollTo = ({ x = 0, y = 0 } = {}) => {
       el.scrollLeft = x;
       el.scrollTop = y;
       el.dispatchEvent(new Event('scroll'));
     };
     // R163：真实 RN ScrollView.scrollToEnd 忠实替身（滚到内容底部并触发 onScroll 同步）。
-    el.scrollToEnd = ({ animated = true } = {}) => {
+    const scrollToEnd = ({ animated = true } = {}) => {
       void animated;
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
       el.dispatchEvent(new Event('scroll'));
     };
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location?.search ?? '');
+      if (params.get('realOnLayout') === '1') {
+        // R210 wrapper fidelity: real react-native-web ScrollView ref.current is an imperative
+        // handle, NOT the DOM node. Top-level geometry props intentionally do not exist.
+        if (params.get('bareScrollHandle') === '1') return { scrollTo, scrollToEnd };
+        return { scrollTo, scrollToEnd, getScrollableNode: () => el, getNativeScrollRef: () => null };
+      }
+    }
+    // Legacy default suites keep the augmented real DOM element.
+    el.scrollTo = scrollTo;
+    el.scrollToEnd = scrollToEnd;
     return el;
   });
   return (

@@ -5,6 +5,7 @@ import { useRpc, useAgent, useSettings, type PluginScreenProps } from "@getpaseo
 import type { PluginTheme } from "@getpaseo/plugin";
 import { sessionWorkbenchSettings } from "../../shared/settings.ts";
 import { useKeyboardBeacon } from "./keyboard-beacon.tsx";
+import { resolveDomScrollElement, scrollToY, isDomScrollNode } from "./qa-focus-shared.ts";
 import { QaComposerSheet } from "./qa-composer-sheet.tsx";
 import { formatSubmission, type Anchor, type Annotation, type Scope } from "../../shared/model.ts";
 import {
@@ -770,12 +771,15 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       // R210: on the Web DOM prefer live geometry for one-shot auto-positioning. Fall back to
       // onLayout caches on native/structural hosts or before real layout boxes exist.
       const firstDom = firstPending ? cardDomRefsRef.current[firstPending.cardId] : null;
-      if (firstDom && typeof firstDom.getBoundingClientRect === "function" && typeof scroll.getBoundingClientRect === "function" && typeof scroll.scrollTop === "number") {
+      // RNW ref may be an imperative wrapper; resolve its underlying DOM node (or nearest
+      // scrollable ancestor of the card) before reading live geometry.
+      const domScroll = resolveDomScrollElement(scroll, firstDom);
+      if (isDomScrollNode(firstDom) && domScroll) {
         const cardRect = firstDom.getBoundingClientRect();
-        const scrollRect = scroll.getBoundingClientRect();
-        const liveTop = cardRect.top - scrollRect.top + scroll.scrollTop;
-        if (cardRect.height > 0 && scrollRect.height > 0 && Number.isFinite(liveTop) && typeof scroll.scrollTo === "function") {
-          scroll.scrollTo({ x: 0, y: Math.max(0, liveTop - QA_SCROLL_CARD_TOP_GAP), animated });
+        const scrollRect = domScroll.getBoundingClientRect();
+        const liveTop = cardRect.top - scrollRect.top + domScroll.scrollTop;
+        if (cardRect.height > 0 && scrollRect.height > 0 && Number.isFinite(liveTop)) {
+          scrollToY(scroll, domScroll, Math.max(0, liveTop - QA_SCROLL_CARD_TOP_GAP), animated);
           autoPositionedRef.current = true;
           return;
         }
@@ -817,10 +821,16 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       const scroll = scrollRef.current;
       if (!scroll) return;
       try {
+        const targetCardEl = target === "followup" ? null : cardDomRefsRef.current[target.cardId];
+        const hintDoc = targetCardEl?.ownerDocument ?? scroll?.ownerDocument ?? (g as any).document;
+        // R210 follow-up: resolve the real DOM element behind a react-native-web imperative
+        // ScrollView handle. Fall back to nearest scrollable ancestor from the card when even
+        // getScrollableNode/getNativeScrollRef are absent.
+        const domScroll = resolveDomScrollElement(scroll, targetCardEl ?? hintDoc?.activeElement);
         // S-01：优先读取滚动容器实时测量的 clientHeight/scrollHeight（避免 rAF 早于 ResizeObserver/onLayout
         // 触发时沿用键盘弹起前旧高度而少滚一个键盘高度），无 DOM 测量值时回退 onLayout 缓存。
-        const liveClientH = Number((scroll as any)?.clientHeight);
-        const liveScrollH = Number((scroll as any)?.scrollHeight);
+        const liveClientH = Number(domScroll?.clientHeight);
+        const liveScrollH = Number(domScroll?.scrollHeight);
         if (Number.isFinite(liveClientH) && liveClientH > 0) scrollViewportHeightRef.current = liveClientH;
         if (Number.isFinite(liveScrollH) && liveScrollH > 0) scrollContentHeightRef.current = liveScrollH;
         const viewportHeight = scrollViewportHeightRef.current;
@@ -839,10 +849,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         // R210: on a real DOM scroll container, always measure the actually focused input with
         // live rects + live scrollTop. Never use stale entry.y+card.y, and never pull the viewport
         // back to the card title when the focused bottom input is already safely visible.
-        const domScroll = scroll as any;
-        if (typeof domScroll.getBoundingClientRect === "function" && typeof domScroll.scrollTop === "number") {
-          const cardEl = cardDomRefsRef.current[target.cardId];
-          const doc = domScroll.ownerDocument;
+        if (domScroll) {
+          const cardEl = targetCardEl;
+          const doc = domScroll.ownerDocument ?? hintDoc;
           const activeEl = doc?.activeElement;
           const isTextControl = (el: any) => !!el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable === true);
           let targetEl: any = null;
@@ -883,7 +892,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 ? Math.max(0, domScroll.scrollHeight - domScroll.clientHeight) : Number.POSITIVE_INFINITY;
               const desiredY = Math.max(0, Math.min(Number.isFinite(liveMax) ? liveMax : Number.POSITIVE_INFINITY, currentTop + delta));
               if (Math.abs(desiredY - currentTop) <= 0.5) return;
-              scroll.scrollTo?.({ x: 0, y: desiredY, animated });
+              scrollToY(scroll, domScroll, desiredY, animated);
               scrollOffsetRef.current = desiredY;
               return;
             }

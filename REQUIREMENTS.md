@@ -3825,11 +3825,12 @@
 - 来源：用户反馈「问答输入框中补充说明的文本框，只要一点击输入框，屏幕自动向上滚动」；主控 `ADJUDICATION-R2.md` 同仓合入随 `sw-v0.8.20`。按 R194 `req-context` 回查 REQ-95/REQ-96 与 R193 原始需求（原生抽屉方案A仅入口，键盘由宿主 Gorhom 接管，背景页不滚动）。
 - 原始需求：Web 真实 `react-native-web` 中 `View.onLayout` 只监听自身尺寸；上方长原文异步加载把问答卡片顶到下方但卡片自身宽高不变时不得依赖过时缓存导致点击输入屏幕向上跳。点击聚焦「补充说明」/「回答内容」时以当前聚焦输入框本身为目标：已完整位于滚动容器安全视口内必须零滚动；仅底边被键盘/底栏遮挡时向下最小避让，仅输入框自身顶边在视口上方时向上最小；绝不因卡片标题滑出上方而拉回顶部。原生/iOS/Android 独立抽屉打开/关闭不得触发背景页 onInputFocus/onInputBlur、背景滚动或键盘留白；R192 既有移动端键盘避让、底部余量、多行增高跟随全部保留。
 - 验收场景与真实宿主契约：
-  1. Web 实时 `scrollTop`/`clientHeight`/`scrollHeight`/`getBoundingClientRect` 优先；`scroll.ownerDocument.activeElement` 是容器内且属于目标卡片的输入框优先，卡片DOM ref查询输入框/卡片盒为回退；DOM不可用的原生/结构环境走底部输入区保护 fallback，不再按整卡顶部 upperY 拉回。`maybeAutoPosition` 在真实DOM可用时也用实时卡片位置。
+  1. Web 实时 `scrollTop`/`clientHeight`/`scrollHeight`/`getBoundingClientRect` 优先；**真实 react-native-web `ScrollView` ref 是 imperative 包装句柄**，统一经 `qa-focus-shared.ts::resolveDomScrollElement(scroll, childHintEl)` 按 `scroll自身是DOM`→`getScrollableNode()`→`getNativeScrollRef()`→从卡片DOM/activeElement沿`parentElement`寻找最近可滚动祖先（overflowY auto/scroll/overlay或scrollHeight>clientHeight+1）解析真实DOM，`maybeAutoPosition`、实时clientHeight/scrollHeight、聚焦几何与滚动执行全部用该DOM；执行优先`scroll.scrollTo({x,y,animated})`，无则DOM `scrollTo`/`scrollTop=desiredY`。`scroll.ownerDocument.activeElement` 是容器内且属于目标卡片的输入框优先，卡片DOM ref查询输入框/卡片盒为回退；DOM不可用的原生/结构环境走底部输入区保护 fallback，不再按整卡顶部 upperY 拉回。真实DOM可用时自动定位也用实时卡片位置。
   2. 原生抽屉键盘避让由宿主 Modal/Gorhom BottomSheetTextInput 负责，不在背景调用onInputFocus/onInputBlur。旧 `R193-STRUCT-S05` 原断言“入口触发onInputFocus、关闭触发onInputBlur”与 REQ-96 的独立模态背景不动冲突，按 R210 裁决校正为不调用，保留真实打开抽屉/输入/关闭断言。
-  3. 反失真测试：`tests/choices-host.jsx` 默认旧套件保留；新增 `realOnLayout=1` 只让元素自身 ResizeObserver 报 onLayout（不观察 offsetParent 人工补报坐标），ScrollView ref 暴露真实DOM。R193 Edge runner 用真实服务器 `get_topic` 异步闸门先渲染卡片再送达长原文（卡片 onLayout 未重报、内容坐标 y>1200），真实鼠标坐标点击（避免 Playwright自动滚动污染度量）并真实键入。
+  3. 反失真测试：`tests/choices-host.jsx` 默认旧套件保留；新增 `realOnLayout=1` 只让元素自身 ResizeObserver 报 onLayout（不观察 offsetParent 人工补报坐标），ScrollView ref 返回真实RNW形态纯包装句柄 `{scrollTo,scrollToEnd,getScrollableNode:()=>domEl}`，顶层无 `getBoundingClientRect/scrollTop/clientHeight/scrollHeight`；`bareScrollHandle=1` 连getter也省略，仅靠cardEl祖先反查。R193 Edge runner 用真实服务器 `get_topic` 异步闸门先渲染卡片再送达长原文（卡片 onLayout 未重报、内容坐标 y>1200），真实鼠标坐标点击（避免 Playwright自动滚动污染度量）并真实键入。
 - 自动化验证：
   - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-NOTE 真实Edge真实RNW onLayout：长原文异步加载卡片未重报onLayout，用户下滚后点击补充说明零向上跳动且可键入`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-WRAPPER-FALLBACK 真实Edge极端兼容：纯包装句柄连getScrollableNode都没有时仅靠cardEl祖先反查滚动DOM仍零向上跳动`
   - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-ANSWER 真实Edge真实RNW onLayout：同一异步长文场景点击回答内容输入框零向上跳动且可键入`
   - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-PAST-TITLE 真实Edge：用户已滚过卡片标题、补充说明完整在安全视口内时点击仍零向上滚动`
   - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-KEYBOARD 移动390×844 visualViewport键盘遮挡/多行增高仍向下最小避让、保留底部余量并真实键入`
