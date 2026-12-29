@@ -58,6 +58,7 @@ function useLayoutCallback(ref, onLayout) {
     let lastY = -1;
     let lastW = -1;
     let lastH = -1;
+    const realOnLayout = typeof window !== 'undefined' && new URLSearchParams(window.location?.search ?? '').get('realOnLayout') === '1';
     const report = () => {
       if (typeof cbRef.current !== 'function') return;
       // R192: 与真实 RN onLayout 一致——位置变化（例如上方原文加载后卡片 y 下移）也必须上报，
@@ -72,17 +73,23 @@ function useLayoutCallback(ref, onLayout) {
       lastY = y;
       lastW = w;
       lastH = h;
+      if (realOnLayout) {
+        const log = (window.__swR210LayoutReports ??= []);
+        log.push({ testID: el.getAttribute('data-testid') ?? null, y, width: w, height: h });
+      }
       cbRef.current({ nativeEvent: { layout: { x, y, width: w, height: h } } });
     };
     report();
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(report);
     ro.observe(el);
-    // R192: 兄弟节点增高/减少会改变本节点的 y 但不改变自身尺寸；真实 RN 会因此重新触发 onLayout。
-    // 观察 offsetParent 的尺寸变化来忠实补报位置变化（例如上方补充说明多行增高后下方文字问答卡下移）。
+    // R192 legacy test double: the historical suite intentionally observed offsetParent size changes
+    // so cached card y followed siblings. Real react-native-web onLayout only observes the element's
+    // OWN box; R210 adds `realOnLayout=1` to bypass this artificial parent repaint and reproduce the
+    // genuine stale-onLayout bug (sibling growth does not change this card's width/height).
     let parentRo = null;
     const offsetParent = el.offsetParent;
-    if (offsetParent && offsetParent !== el) {
+    if (!realOnLayout && offsetParent && offsetParent !== el) {
       parentRo = new ResizeObserver(report);
       parentRo.observe(offsetParent);
     }
@@ -186,23 +193,25 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  useImperativeHandle(ref, () => ({
-    scrollTo({ x = 0, y = 0 } = {}) {
-      const el = outerRef.current;
-      if (!el) return;
+  useImperativeHandle(ref, () => {
+    const el = outerRef.current;
+    if (!el) return null;
+    // R210: like real react-native-web, expose the actual DOM scroll element (live scrollTop,
+    // clientHeight/scrollHeight, getBoundingClientRect/ownerDocument/contains) augmented with
+    // RN ScrollView imperative methods. The old plain object hid all DOM geometry from production.
+    el.scrollTo = ({ x = 0, y = 0 } = {}) => {
       el.scrollLeft = x;
       el.scrollTop = y;
       el.dispatchEvent(new Event('scroll'));
-    },
+    };
     // R163：真实 RN ScrollView.scrollToEnd 忠实替身（滚到内容底部并触发 onScroll 同步）。
-    scrollToEnd({ animated = true } = {}) {
+    el.scrollToEnd = ({ animated = true } = {}) => {
       void animated;
-      const el = outerRef.current;
-      if (!el) return;
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
       el.dispatchEvent(new Event('scroll'));
-    },
-  }));
+    };
+    return el;
+  });
   return (
     <div
       ref={outerRef}

@@ -3548,7 +3548,7 @@
   - `tests/qa/r193-keyboard-beacon.test.ts` :: `R193-BEACON-5 日志恒为合法 JSON（S-01）：遍历全 kind + Web 高精度分辨率，落盘行可 JSON.parse 且 build/at/detail/source 不丢`
   - `tests/qa/r193-keyboard-beacon.test.ts` :: `R193-BEACON-6 schema 收紧（S-01）：platform 枚举、name/detail 安全字符集、build 版本+SHA 正则；自由文本夹带一律拒绝`
   - `tests/qa/r193-keyboard-beacon.test.ts` :: `R193-BEACON-2 构建标识确定性溯源（返工#2 R2-MF-01/02）：PLUGIN_VERSION=package.json.version，SW_CLIENT_BUILD 含该版本且过严格 schema；共享 release.mjs 原生更新 version.ts，无 stamp/无时间戳`
-  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-S05 卡片备注入口 onPress 触发 onInputFocus、Done/遮罩关闭触发 onInputBlur（防假透传回归）`
+- `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-S05（R210 校正）原生独立抽屉打开/关闭不调用背景页 onInputFocus/onInputBlur；宿主负责抽屉键盘避让`
   - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-BEACON-1 信标默认关闭零上报；开启后上报构建标识/平台/键盘事件/根布局，客户端限频，卸载后静默`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-BEACON-ON 信标开启：open/键盘事件结构化证据经真实服务端处理器写日志（构建标识+平台+高度）`
   - `tests/r193-kb-redesign-browser.mjs` :: `R193-EDGE-BEACON-OFF 信标默认关闭：键盘事件到达也零上报`
@@ -3785,6 +3785,9 @@
   6. **R1-MF-03 安全约束（威胁模型）**：Paseo 0.22.4 `PluginHandlerContext` 只有 `{paseo}`，RPC 无调用者身份，只有已鉴权 UI 边界可调用。附图条 RPC 是只读预览，不是控制动作；**读取有意不套用 QA `guardQaControlTarget`**（该守卫只是问答交互根适用范围，不是权限边界）。安全由可信根 `trustedQaImageRoots(cwd)` + realpath containment + 魔数/大小校验保证；子会话、归档会话、后台会话可正常读图，越信任根、非栅格、越界链接、UNC、`..` 在任何会话均拒绝，错误仅封闭码无路径；不允许写操作/跨主机 URL。
   7. **R1-S-01/O-01/O-02/S-04**：去重键仅附图条折叠连续分隔符、统一方向且大小写不敏感，不改共享解码；权威文本按 `(agentId,messageId)` 缓存30秒并合并并发回取，只缓存文本不缓存图字节，RPC 契约不变；旧 R204 原位接管回归更名澄清但旧断言保留；原生父容器 gap6 + strip marginTop2 = 总间距8，Web默认8。
   8. **R1B 返工补正**：宿主在 fromMarkdown 前还会屏蔽 `\(…\)`、`\[…\]` 公式区间；保留恢复原有两条反斜杠公式零槽期望，并在 AST 层仅以非代码/非HTML/非数学的 `text` 节点源码范围配对反斜杠分隔符，图片节点起点落在区间内即跳过。支持行内 `\(…\)`、单行/跨行块级/嵌套 `\[…\]`、跨行圆括号；代码区里的 `\(`/`\)` 不生效；只有开头没有结尾的开分隔符保守屏蔽至文档末尾；不复刻私有 adaptMarkdownMath，QA 搬移70行与读图行为不变。差分用例文件 `tests/qa/r208-r1b-math-delimiters.test.ts`（20例）与旧零候选表恢复两条。
+  9. **R2-MF-01 转义奇偶**：反斜杠公式边界以最大连续反斜杠串判断；仅 `runLen % 2 === 1` 时最后一个反斜杠与紧跟的 `(`/`[`/`)`/`]` 构成分隔符并跳过串+括号，偶数串（`\\(`、`\\)`、`\\\\[`、`\\\\]` 等）是字面量、绝不开/闭公式；1/2/3/4连续反斜杠×四种括号矩阵及真实 Edge R208组件runner正反双例锁定。
+  10. **R2-S-01 去重大小写**：先统一斜杠方向并折叠连续 `/+`；仅 `/^[A-Za-z]:\//` Windows盘符路径转小写，POSIX保留原始大小写（`/tmp/Logo.png` 与 `/tmp/logo.png` 是两个槽）；不改共享解码与QA搬移70行。
+  11. **R2-S-02 缓存预算/过期清扫 + R2-O-01口径**：服务端权威文本缓存双上限：256条且总字符预算默认 `2*1024*1024`（可注入 `maxCachedChars`），单条超预算不入缓存，读写前顺带清理过期项，超限从最旧淘汰；只缓存文本，**服务端不缓存图片字节**（客户端复用既有 `useCachedSecureImage` LRU防闪烁，R2-O-01已驳回不加客户端失效/TTL，不改代码）。
 - 验证级别：`auto`（Node AST差分/安全/RPC/缓存测试 + Vitest UI结构 + 真实 Edge 组件级与受控宿主对照，全部接入官方门禁；真实 Paseo daemon/provider 全链路、真机手势不在本机自动化内）
 - 真实宿主实测项（R1-S-03，**不接入 npm test**；v0.8.20 发版后仅公司-pc 试点，由主控执行）：使用 `tests/manual/r208-real-paseo-web-ab.mjs` 在真实 Paseo Web（真实守护进程、Edge 打开真实页面）对同一条含本地图消息分别采集插件启用（R208 公开 Markdown 壳+strip）与禁用（宿主原生/回退 v0.8.19）两态的正文 DOM、innerText、几何位置、链接与真实 Ctrl+C 划词复制结果；脚本 `compare` 全部一致才允许滚动其他主机，不一致立即回退 v0.8.19 并停手。本轮仅交付脚本与操作契约，未在真实启用态执行，不写成已实测。
 - 自动化验证：
@@ -3812,7 +3815,28 @@
   - `tests/qa/r208-r1-mf03-read-scope.test.ts` :: `R1-MF-03 读取范围：子会话/归档会话/后台会话可读原字节；越界/非栅格/越界链接/UNC/.. 在任何会话均拒绝；错配NOT_FOUND`
   - `tests/ui-structure/r208-r1-native-spacing.structure.test.tsx` :: `R208 R1-S-04 原生结构：父容器 gap6 + 附图条 marginTop2 = 正文到附图条总间距8，且 Markdown 原文完整、strip 为兄弟`
   - `tests/ui-structure/r208-r1-native-spacing.structure.test.tsx` :: `R208 R1-S-04 Web默认间距保持8：未传 topMargin 时 body 到 strip 只留8`
+  - `tests/qa/r208-r2-dedupe-cache.test.ts` :: `R2-S-01 去重键：POSIX 大小写敏感保留两槽；Windows盘符大小写/斜杠方向与重复分隔符折叠为一槽`
+  - `tests/qa/r208-r2-dedupe-cache.test.ts` :: `R2-S-02 缓存预算：按最旧淘汰维持总字符上限、单条超预算不入缓存、TTL过期读取顺带清扫且不挤占新条目`
 - 说明：版本保持 `0.8.19`，manifest/发布脚本/脱敏母版等受保护文件相对基线零 diff，不安装、不重载、不合入 main/dev、不发版。R1 终审明确允许后，`package.json.dependencies` 新增 5 项 mdast/GFM/math 解析器精确版本且 `package-lock.json` 同步、`CHANGELOG.md` 记入 Unreleased 依赖与体积；`package.json.scripts` 仅追加 `test:r208-chat-image-strip-browser`、`test:r208-web-strip-compare-browser` 两条并接到 `verify:ui` 末尾（17→19），版本与其他脚本未改。三张已批准示意设计稿作为 PNG 夹具备份在 `tests/fixtures/r208/`，runner 不依赖仓外 mockup。真实 Edge 截图验证实际生产组件与受控富 Markdown 宿主；测试外围简单 host 容器不是完整真实 Paseo 外壳，真实宿主启用/禁用对照按 R1-S-03 仅在发版后公司-pc 用 `tests/manual/r208-real-paseo-web-ab.mjs` 实测。
+
+### REQ-102：R210 点击问答「补充说明」输入框导致屏幕自动向上滚动（同仓合入 R208 批次，版本保持 `0.8.19`，R2+R210裁决）
+
+- 状态：`active`
+- 来源：用户反馈「问答输入框中补充说明的文本框，只要一点击输入框，屏幕自动向上滚动」；主控 `ADJUDICATION-R2.md` 同仓合入随 `sw-v0.8.20`。按 R194 `req-context` 回查 REQ-95/REQ-96 与 R193 原始需求（原生抽屉方案A仅入口，键盘由宿主 Gorhom 接管，背景页不滚动）。
+- 原始需求：Web 真实 `react-native-web` 中 `View.onLayout` 只监听自身尺寸；上方长原文异步加载把问答卡片顶到下方但卡片自身宽高不变时不得依赖过时缓存导致点击输入屏幕向上跳。点击聚焦「补充说明」/「回答内容」时以当前聚焦输入框本身为目标：已完整位于滚动容器安全视口内必须零滚动；仅底边被键盘/底栏遮挡时向下最小避让，仅输入框自身顶边在视口上方时向上最小；绝不因卡片标题滑出上方而拉回顶部。原生/iOS/Android 独立抽屉打开/关闭不得触发背景页 onInputFocus/onInputBlur、背景滚动或键盘留白；R192 既有移动端键盘避让、底部余量、多行增高跟随全部保留。
+- 验收场景与真实宿主契约：
+  1. Web 实时 `scrollTop`/`clientHeight`/`scrollHeight`/`getBoundingClientRect` 优先；`scroll.ownerDocument.activeElement` 是容器内且属于目标卡片的输入框优先，卡片DOM ref查询输入框/卡片盒为回退；DOM不可用的原生/结构环境走底部输入区保护 fallback，不再按整卡顶部 upperY 拉回。`maybeAutoPosition` 在真实DOM可用时也用实时卡片位置。
+  2. 原生抽屉键盘避让由宿主 Modal/Gorhom BottomSheetTextInput 负责，不在背景调用onInputFocus/onInputBlur。旧 `R193-STRUCT-S05` 原断言“入口触发onInputFocus、关闭触发onInputBlur”与 REQ-96 的独立模态背景不动冲突，按 R210 裁决校正为不调用，保留真实打开抽屉/输入/关闭断言。
+  3. 反失真测试：`tests/choices-host.jsx` 默认旧套件保留；新增 `realOnLayout=1` 只让元素自身 ResizeObserver 报 onLayout（不观察 offsetParent 人工补报坐标），ScrollView ref 暴露真实DOM。R193 Edge runner 用真实服务器 `get_topic` 异步闸门先渲染卡片再送达长原文（卡片 onLayout 未重报、内容坐标 y>1200），真实鼠标坐标点击（避免 Playwright自动滚动污染度量）并真实键入。
+- 自动化验证：
+  - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-NOTE 真实Edge真实RNW onLayout：长原文异步加载卡片未重报onLayout，用户下滚后点击补充说明零向上跳动且可键入`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-ANSWER 真实Edge真实RNW onLayout：同一异步长文场景点击回答内容输入框零向上跳动且可键入`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-PAST-TITLE 真实Edge：用户已滚过卡片标题、补充说明完整在安全视口内时点击仍零向上滚动`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-WEB-KEYBOARD 移动390×844 visualViewport键盘遮挡/多行增高仍向下最小避让、保留底部余量并真实键入`
+  - `tests/r193-kb-redesign-browser.mjs` :: `R210-EDGE-NATIVE-DRAWER iOS/Android独立备注抽屉打开/关闭不触发背景问答页滚动或键盘留白`
+  - `tests/ui-structure/r193-kb-redesign.structure.test.tsx` :: `R193-STRUCT-S05（R210 校正）原生独立抽屉打开/关闭不调用背景页 onInputFocus/onInputBlur；宿主负责抽屉键盘避让`
+  - `tests/ui-structure/r192-qa-curated-keyboard.structure.test.tsx`、`r192-r2-keyboard-fixes.structure.test.tsx` 既有全部结构断言保留并随 `verify:ui`/完整门禁通过。
+- 说明：真实 Edge测试模拟可自动化的移动视口/visualViewport/真实DOM；物理软键盘与真机手势仍未实测。不改 scripts/**、不发版。
 
 ## 需求变更记录
 

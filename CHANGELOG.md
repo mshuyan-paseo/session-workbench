@@ -8,6 +8,14 @@
 - **运行时依赖（本仓库 `dependencies` 新增 5 项精确版本）**：`mdast-util-from-markdown@2.0.3`、`mdast-util-gfm-table@2.0.0`、`micromark-extension-gfm-table@2.1.2` 与 Paseo 0.22.4 安装包依赖版本一致；该版本未单独发布数学扩展包，故采用同代 micromark/mdast v3 规范的 `micromark-extension-math@3.1.0`、`mdast-util-math@3.0.0`，使 `$…$`/`$$…$$` 成为真正数学节点。全部为纯 JavaScript/类型声明；传递依赖包含 `katex`（仅 `mathHtml` 可选渲染器引用，本插件只调用语法扩展 `math`，不调用 katex 渲染）；`overrides.katex="0.19.4"` 将传递依赖从受 GHSA-238p-pmpm-9mq7 影响的 0.16.47 升到已修复版本，消除运行时审计全部 low；`package-lock.json` 随 npm 安装精确同步，无既有依赖升降级。
 - **同批修复**：R1-MF-01 解码只在 AST URL→本地路径处执行一次；R1-S-01 去重键折叠分隔符/大小写（不改共享解码）；R1-O-01 服务端按 `(agentId,messageId)` 缓存权威文本30秒并合并并发回取（仅文本不缓存图字节）；R1-S-04 原生父栈 gap6 + strip 自身 marginTop2 总间距8。
 - **R1B 补正**：除 `$`/`$$` math 节点外，按真实宿主 `adaptMarkdownMath` 的公式区间口径，在 AST `text` 节点源码范围内保守识别 `\(…\)`/`\[…\]`（含跨行、嵌套与未闭合 fail-closed），落在区间内的图片节点不进入附图条；代码/围栏/缩进/行内代码及 HTML 内的反斜杠分隔符不生效；不复刻宿主私有扫描器全文，不改 QA 读图链。
+- **R2 补正**：反斜杠公式边界按最大连续反斜杠串奇偶判断（仅奇数串最后一个反斜杠与括号构成 `\(`/`\[`/`\)`/`\]`，偶数 `\\(`、`\\)` 等是字面量）；附图条去重键仅 Windows 盘符路径忽略大小写，POSIX 保留大小写；服务端权威文本缓存同时受256条/总字符预算（默认2MiB字符，可注入 `maxCachedChars`）约束，读写顺带清理TTL过期项，单条超预算不入缓存；口径明确为“服务端不缓存图片字节”，客户端继续复用现有 `useCachedSecureImage` LRU（R2-O-01驳回不改）。
+
+### R210 修复点击问答「补充说明」输入框导致屏幕自动向上滚动（同批随 v0.8.20，版本保持 `0.8.19`，未发版）
+
+- **Web 实时 DOM 几何优先**：`QaCuratedFocusScreen`（及 legacy `qa-focus` 同类路径）在真实 DOM ScrollView 上以 `ownerDocument.activeElement`/卡片内输入框为聚焦目标，实时读取 `scrollTop`、`clientHeight`、`scrollHeight` 与双方 `getBoundingClientRect()`。输入框已在安全区内直接零滚动；仅底边被键盘/底栏遮挡时向下最小滚动，仅输入框自身顶边在视口上方时向上最小滚动，不再因卡片标题滚出视口而把底部输入框拉回顶部；一次性自动定位在 DOM 可用时也用实时几何，避免过时 `onLayout`。
+- **无 DOM 回退**：原生/结构环境改以卡片底部输入区为目标，保持 R192 键盘避让、卡片底部余量 `cardKeyboardReserve`、多行增高跟随与用户手动浏览不乱抢滚动；滚过标题但底部输入仍可见时原地不动。
+- **原生独立抽屉不搅动背景**：iOS/Android `ChoiceNoteSheet` 由宿主 Modal/Gorhom 负责键盘避让，打开/关闭不再调用背景问答页 `onInputFocus/onInputBlur`；同步校正旧 R193-STRUCT-S05 误绑定为“不再调用”并保留抽屉打开/草稿等原断言。
+- **验证**：新增 `tests/qa/r208-r2-*.test.ts` 19项与 R193 Edge runner 的 R210 五项真实 Edge用例（仅自身尺寸 `realOnLayout=1` 反失真、异步闸门长原文、补充说明/回答内容点击零跳、滚过标题零跳、390×844 visualViewport键盘/多行向下避让、原生抽屉背景零滚动）；旧 `8d53c394` 红基实测补充说明 `scrollTop 3695→3555(-140)`、回答内容 `3685→3519(-166)`，新代码均保持原位。
 
 ## v0.8.19（2026-12-29）
 

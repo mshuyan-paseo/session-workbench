@@ -874,7 +874,9 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   accessibilityRole="button"
                   accessibilityLabel="回答内容"
                   disabled={!interactiveNow || busy}
-                  onPress={() => { setNoteSheetOpen(true); onInputFocus?.(); }}
+                  // R210/REQ-96: native modal drawer owns keyboard avoidance; never scroll or
+                  // reserve padding on the background QA page when opening it.
+                  onPress={() => { setNoteSheetOpen(true); }}
                   style={{
                     minHeight: compact ? 88 : 72,
                     borderWidth: 1, borderColor: c.border, borderRadius: focusMode ? 10 : 8,
@@ -1010,7 +1012,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   accessibilityRole="button"
                   accessibilityLabel="补充说明"
                   disabled={!interactiveNow || busy}
-                  onPress={() => { setNoteSheetOpen(true); onInputFocus?.(); }}
+                  onPress={() => { setNoteSheetOpen(true); }}
                   style={{
                     minHeight: compact ? 60 : 52,
                     borderWidth: 1, borderColor: c.border, borderRadius: focusMode ? 10 : 8,
@@ -1161,10 +1163,10 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
         <ChoiceNoteSheet
           open={noteSheetOpen}
           onOpenChange={(open) => {
-            // R193 返工#1 S-05：宿主 Modal 只回 dismiss=false；聚焦在入口 onPress 显式置位，
-            // 此处仅负责关闭时 blur，保持聚焦态机与注释/行为一致。
+            // R210: native ChoiceNoteSheet is an independent modality managed by host
+            // Modal/Gorhom BottomSheetTextInput. Opening/closing it must not report focus/blur
+            // to the background QA page (that caused needless scroll and keyboard reserve jumps).
             setNoteSheetOpen(open);
-            if (!open) onInputBlur?.();
           }}
           theme={theme}
           label={isText ? "回答内容" : "补充说明"}

@@ -685,6 +685,9 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
   const scrollViewportHeightRef = useRef(0);
   const scrollContentHeightRef = useRef(0);
   const cardLayoutsRef = useRef<Record<string, { y: number; height: number; topicId: string }>>({});
+  // R210: real DOM nodes for each card wrapper. Web uses live geometry (not cached onLayout y,
+  // which react-native-web does not refresh when siblings above grow but this card's box is unchanged).
+  const cardDomRefsRef = useRef<Record<string, any>>({});
   const entryOffsetsRef = useRef<Record<string, { y: number; height: number }>>({});
   const autoPositionReleasedRef = useRef(false);
   const autoPositionedRef = useRef(false);
@@ -764,6 +767,19 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     if (!scroll) return;
     try {
       const firstPending = allVisiblePending[0];
+      // R210: on the Web DOM prefer live geometry for one-shot auto-positioning. Fall back to
+      // onLayout caches on native/structural hosts or before real layout boxes exist.
+      const firstDom = firstPending ? cardDomRefsRef.current[firstPending.cardId] : null;
+      if (firstDom && typeof firstDom.getBoundingClientRect === "function" && typeof scroll.getBoundingClientRect === "function" && typeof scroll.scrollTop === "number") {
+        const cardRect = firstDom.getBoundingClientRect();
+        const scrollRect = scroll.getBoundingClientRect();
+        const liveTop = cardRect.top - scrollRect.top + scroll.scrollTop;
+        if (cardRect.height > 0 && scrollRect.height > 0 && Number.isFinite(liveTop) && typeof scroll.scrollTo === "function") {
+          scroll.scrollTo({ x: 0, y: Math.max(0, liveTop - QA_SCROLL_CARD_TOP_GAP), animated });
+          autoPositionedRef.current = true;
+          return;
+        }
+      }
       const firstLayout = firstPending ? cardLayoutsRef.current[firstPending.cardId] : undefined;
       const y = firstLayout ? firstLayout.y + (entryOffsetsRef.current[firstLayout.topicId]?.y ?? 0) : undefined;
       if (firstPending && y !== undefined && Number.isFinite(y) && typeof scroll.scrollTo === "function") {
@@ -820,6 +836,59 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         }
         const card = cardLayoutsRef.current[target.cardId];
         const entry = entryOffsetsRef.current[target.topicId];
+        // R210: on a real DOM scroll container, always measure the actually focused input with
+        // live rects + live scrollTop. Never use stale entry.y+card.y, and never pull the viewport
+        // back to the card title when the focused bottom input is already safely visible.
+        const domScroll = scroll as any;
+        if (typeof domScroll.getBoundingClientRect === "function" && typeof domScroll.scrollTop === "number") {
+          const cardEl = cardDomRefsRef.current[target.cardId];
+          const doc = domScroll.ownerDocument;
+          const activeEl = doc?.activeElement;
+          const isTextControl = (el: any) => !!el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable === true);
+          let targetEl: any = null;
+          if (activeEl && isTextControl(activeEl) && typeof domScroll.contains === "function" && domScroll.contains(activeEl)
+            && (!cardEl || typeof cardEl.contains !== "function" || cardEl.contains(activeEl))) targetEl = activeEl;
+          if (!targetEl && cardEl && typeof cardEl.getBoundingClientRect === "function") {
+            // Native/React focus can reach our handler a frame before DOM activeElement updates:
+            // fall back to the focused card's own input control, then to the card box itself.
+            let controls: any[] = [];
+            try { controls = Array.from(cardEl.querySelectorAll?.('textarea,input,[contenteditable="true"]') ?? []); } catch { /* ignore */ }
+            targetEl = controls.find(el => el === activeEl) ?? controls.find(el => el.getAttribute?.("aria-label") === "补充说明")
+              ?? controls.find(el => el.getAttribute?.("aria-label") === "回答内容") ?? controls[0] ?? cardEl;
+          }
+          if (targetEl && typeof targetEl.getBoundingClientRect === "function") {
+            const scrollRect = domScroll.getBoundingClientRect();
+            const targetRect = targetEl.getBoundingClientRect();
+            if (scrollRect.height > 0 && targetRect.height > 0) {
+              const safeTop = scrollRect.top + QA_SCROLL_CARD_TOP_GAP;
+              const safeBottom = scrollRect.bottom - QA_SCROLL_CARD_BOTTOM_GAP;
+              // Already fully inside the focused-input safe zone: preserve the user's position exactly.
+              if (targetRect.top >= safeTop - 0.5 && targetRect.bottom <= safeBottom + 0.5) return;
+              let delta = 0;
+              const bottomOverflow = targetRect.bottom - safeBottom;
+              const topOverflow = safeTop - targetRect.top;
+              if (bottomOverflow > 0.5) {
+                // Keyboard/bottom bar covers the input: scroll DOWN only the minimum amount, never
+                // so far that the input's top edge leaves the safe viewport above.
+                const roomAbove = Math.max(0, targetRect.top - safeTop);
+                delta = Math.min(bottomOverflow, roomAbove);
+              } else if (topOverflow > 0.5) {
+                // The focused input itself is genuinely above the viewport: scroll UP minimally.
+                const roomBelow = Math.max(0, safeBottom - targetRect.bottom);
+                delta = -Math.min(topOverflow, roomBelow);
+              }
+              if (Math.abs(delta) <= 0.5) return;
+              const currentTop = domScroll.scrollTop;
+              const liveMax = typeof domScroll.scrollHeight === "number" && typeof domScroll.clientHeight === "number"
+                ? Math.max(0, domScroll.scrollHeight - domScroll.clientHeight) : Number.POSITIVE_INFINITY;
+              const desiredY = Math.max(0, Math.min(Number.isFinite(liveMax) ? liveMax : Number.POSITIVE_INFINITY, currentTop + delta));
+              if (Math.abs(desiredY - currentTop) <= 0.5) return;
+              scroll.scrollTo?.({ x: 0, y: desiredY, animated });
+              scrollOffsetRef.current = desiredY;
+              return;
+            }
+          }
+        }
         if (!card || !entry || !(card.height > 0) || !(viewportHeight > 0)) return;
         // 卡片 onLayout 的 y 相对所属 entry；entry 相对 ScrollView content 顶部（entry style 均带 position:"relative"，
         // 保证原生 Yoga 与 react-native-web/测试 DOM 的 offsetParent 语义一致）。绝对卡片矩形才是滚动计算依据。
@@ -828,23 +897,24 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         const maxScroll = contentHeight > 0 ? Math.max(0, contentHeight - viewportHeight) : Number.POSITIVE_INFINITY;
         const minY = Math.max(0, cardBottom - viewportHeight + QA_SCROLL_CARD_BOTTOM_GAP);
         const topLimit = cardTop - QA_SCROLL_CARD_TOP_GAP;
-        const fitsViewport = card.height <= viewportHeight - QA_SCROLL_CARD_TOP_GAP - QA_SCROLL_CARD_BOTTOM_GAP;
-        if (fitsViewport) {
-          // 卡片可完整容纳：可见区间 [minY, upperY] 内保持用户当前滚动位置；越过边界才按最近边界精确 scrollTo。
-          const upperY = Math.max(0, Math.min(topLimit, maxScroll));
-          if (upperY >= minY - 0.5) {
-            const current = scrollOffsetRef.current;
-            if (Number.isFinite(current) && current >= minY - 0.5 && current <= upperY + 0.5) return;
-            const desiredY = current < minY ? minY : upperY;
-            const clampedY = Number.isFinite(maxScroll) ? Math.min(desiredY, maxScroll) : desiredY;
-            scroll.scrollTo?.({ x: 0, y: Math.max(0, clampedY), animated });
-            return;
-          }
+        // R210 no-DOM fallback (native/structural): the focused bottom input zone is the target,
+        // not the whole card. A user who scrolled past the title while the bottom input remains
+        // visible stays put. Only cover the bottom input area (or recover it when truly above).
+        const current = scrollOffsetRef.current;
+        const inputZoneHeight = Math.min(card.height, 96);
+        const inputBottom = cardBottom;
+        const inputTop = Math.max(cardTop, cardBottom - inputZoneHeight);
+        const desiredBottomY = Math.max(0, inputBottom - viewportHeight + QA_SCROLL_CARD_BOTTOM_GAP);
+        const clampedBottomY = Number.isFinite(maxScroll) ? Math.min(desiredBottomY, maxScroll) : desiredBottomY;
+        if (Number.isFinite(current) && current < clampedBottomY - 0.5) {
+          scroll.scrollTo?.({ x: 0, y: Math.max(0, clampedBottomY), animated });
+          return;
         }
-        // 卡片高于当前可用视口（或余量尚未量到）：优先保证输入区所在的卡片底部（补充说明/回答输入与光标）完整可见。
-        const desiredY = Math.max(0, cardBottom - viewportHeight + QA_SCROLL_CARD_BOTTOM_GAP);
-        const clampedY = Number.isFinite(maxScroll) ? Math.min(desiredY, maxScroll) : desiredY;
-        scroll.scrollTo?.({ x: 0, y: Math.max(0, clampedY), animated });
+        const inputAboveY = Math.max(0, inputTop - QA_SCROLL_CARD_TOP_GAP);
+        if (Number.isFinite(current) && current > inputAboveY + 0.5 && current > clampedBottomY - 0.5) {
+          const clampedTopY = Number.isFinite(maxScroll) ? Math.min(inputAboveY, maxScroll) : inputAboveY;
+          scroll.scrollTo?.({ x: 0, y: Math.max(0, clampedTopY), animated });
+        }
       } catch { /* 旧宿主/结构替身无命令式滚动时保持可输入 */ }
     };
     if (typeof g.requestAnimationFrame === "function") {
@@ -1975,6 +2045,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 return (
                   <View
                     key={card.cardId}
+                    ref={(node: any) => { if (node) cardDomRefsRef.current[card.cardId] = node; else delete cardDomRefsRef.current[card.cardId]; }}
                     testID={`qa-focus-choices-${card.cardId}`}
                     onLayout={(event: any) => {
                       const layoutValue = event?.nativeEvent?.layout;
@@ -2068,6 +2139,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
                 ) : null}
               </View>
               <View
+                ref={(node: any) => { if (node) cardDomRefsRef.current[card.cardId] = node; else delete cardDomRefsRef.current[card.cardId]; }}
                 testID={`qa-focus-choices-${card.cardId}`}
                 onLayout={(event: any) => {
                   const layoutValue = event?.nativeEvent?.layout;

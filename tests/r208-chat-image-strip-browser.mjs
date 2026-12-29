@@ -148,6 +148,30 @@ await check('状态真实Edge同屏：灰色三点加载、TOO_LARGE不可点灰
   await page.screenshot({ path: join(evidenceDir,'actual-states-390.png') });
 });
 
+const runParityCase = async c => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => { window.r208Reset(); window.__r208Respond = async () => ({ ok:true, mime:'image/png', byteLength:100, base64:window.__R208_IMAGES[0] }); });
+  await page.evaluate(({ theme, c }) => { document.body.innerHTML = '<div id="r208-root"></div>'; window.__r208Mount({ agentId:'a1', messageId:c.id, hostId:'h1', theme, text:c.text }); }, { theme: apple, c });
+  await page.waitForFunction(n => document.querySelectorAll('[data-testid^="chat-image-strip-item-"] img').length >= n, c.waitTiles, { timeout: 1500 }).catch(() => {});
+  await page.waitForTimeout(350);
+  const r = await page.evaluate(() => ({
+    ready: [...document.querySelectorAll('[data-testid^="chat-image-strip-item-"] img')].map(e => e.getAttribute('alt')),
+    loading: document.querySelectorAll('[data-testid^="chat-image-strip-loading-"]').length,
+    calls: window.__R208_CALLS.map(x => x.index),
+    present: !!document.querySelector('[data-testid="chat-image-strip"]'),
+  }));
+  assert.equal(r.loading, 0, `${c.id}: no forever-loading tiles`);
+  assert.equal(r.present, true, `${c.id}: real strip must be present with candidate(s)`);
+  assert.deepEqual(r.ready, c.expectedAlts, `${c.id}: only genuine Markdown images outside math are rendered`);
+  assert.deepEqual(r.calls, c.expectedAlts.map((_, i) => i), `${c.id}: RPC count/indexes match visible genuine images only`);
+};
+await check('R208 R2-MF-01 真实Edge正例：偶数双反斜杠是字面量，不吞后续两张真图且只对真图发RPC', async () => {
+  await runParityCase({ id: 'm-r2-literal-even', waitTiles: 2, text: String.raw`字面 \\( 不是公式，后面第一张 ![字面后真图一](C:/稿/r2-visible-a.png) 与第二张 ![字面后真图二](C:/稿/r2-visible-b.png)` , expectedAlts: ['字面后真图一','字面后真图二'] });
+});
+await check('R208 R2-MF-01 真实Edge反例：公式内双反斜杠不提前闭合，公式内伪图不发RPC，真闭合后仅公式外真图可见', async () => {
+  await runParityCase({ id: 'm-r2-even-close', waitTiles: 1, text: String.raw`公式 \( 内部 \\) ![公式内伪图](C:/稿/r2-hidden.png) 再正常闭合 \) 后面 ![公式外真图](C:/稿/r2-after.png)`, expectedAlts: ['公式外真图'] });
+});
+
 console.log(JSON.stringify({ edge:true, checks:count, failures:failures.length, evidenceDir, errors }, null, 2));
 await browser.close(); server.close();
 if (failures.length) process.exit(1);

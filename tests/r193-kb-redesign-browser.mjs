@@ -18,7 +18,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import { launchHeadlessChromium } from "./launch-chromium.mjs";
 import { sanitizeError } from "../shared/sanitize.ts";
-import { createQaHarness } from "./qa/helpers.ts";
+import { createQaHarness, assistantEntry, userEntry } from "./qa/helpers.ts";
 import { QA_TOPICS_METADATA_KEY, deriveReview, qaControlRpc, qaImageReadRpc } from "../shared/qa-contract.ts";
 import { CHOICES_METADATA_KEY, choicesRpc } from "../shared/choices.ts";
 import { keyboardBeaconRpc } from "../shared/keyboard-beacon.ts";
@@ -127,6 +127,9 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 
 /* ------------------------------ real Node service stack ------------------------------ */
 let harness = null;
+// R210: optional RPC hold lets the real page render the card first (short placeholder), then
+// asynchronously deliver long original rounds and push the card down without changing its own box.
+let r210RpcHold = null;
 const rpcLog = [];
 const beaconLines = [];
 const beaconHandler = createKeyboardBeaconHandler({ log: line => beaconLines.push(line), capacity: 500, windowMs: 60_000 });
@@ -167,6 +170,10 @@ const server = createServer(async (req, res) => {
       const { name, input } = JSON.parse(raw || "{}");
       rpcLog.push({ name, input });
       if (!harness) throw new Error("harness not ready");
+      if (r210RpcHold && r210RpcHold.match(name, input)) {
+        r210RpcHold.held += 1;
+        await r210RpcHold.promise;
+      }
       let result;
       if (name === qaControlRpc.name) result = await harness.callControl(input);
       else if (name === qaImageReadRpc.name) result = await harness.callImage(input);
@@ -658,6 +665,195 @@ await check("R193-EDGE-LEGACY-SHEET 方案A legacy 卡片专注页：底栏成�
     },
     { viewport: MOBILE_VIEW, context: MOBILE_CONTEXT, query: "?mode=light&compact=1&platform=ios&nativeKeyboard=1&screen=legacy", expectNoPageErrors: false },
   );
+});
+
+/* ------------------------------ R210: real react-native-web onLayout + live input geometry ------------------------------ */
+const R210_LONG = Array.from({ length: 46 }, (_, i) =>
+  `第 ${i + 1} 段异步加载的长原文：这是问答助手此前给出的详细分析与依据，包含足够多的文字用于把下方的确认卡片推到真实滚动内容的很下方。`).join("\n\n");
+const R210_WEB_QUERY = "?mode=light&compact=1&platform=web&realOnLayout=1";
+async function r210Measure(page, label) {
+  return page.evaluate(label => {
+    const s = document.querySelector('[data-testid="qa-focus-scroll"]');
+    const t = [...s.querySelectorAll("textarea,input")].find(x => x.getAttribute("aria-label") === label);
+    if (!t) return { missing: true, labels: [...s.querySelectorAll("textarea,input")].map(x => x.getAttribute("aria-label")) };
+    const sr = s.getBoundingClientRect(); const tr = t.getBoundingClientRect();
+    const c = document.querySelector('[data-testid="qa-focus-choices-c-1"]'); const cr = c.getBoundingClientRect();
+    const content = s.firstElementChild;
+    return {
+      scrollTop: s.scrollTop, clientHeight: s.clientHeight, scrollHeight: s.scrollHeight, rectTop: sr.top, rectBottom: sr.bottom,
+      targetTop: tr.top, targetBottom: tr.bottom, targetHeight: tr.height, targetCenterX: tr.left + tr.width / 2, targetCenterY: tr.top + tr.height / 2, targetValue: t.value, activeLabel: document.activeElement?.getAttribute?.("aria-label") ?? document.activeElement?.tagName,
+      cardTop: cr.top, cardBottom: cr.bottom, cardHeight: cr.height, cardCssHeight: getComputedStyle(c).height, contentPaddingBottom: getComputedStyle(content).paddingBottom,
+      cardReports: (window.__swR210LayoutReports ?? []).filter(x => x.testID === "qa-focus-choices-c-1"),
+    };
+  }, label);
+}
+async function r210ScrollToBottom(page) {
+  await page.locator('[data-testid="qa-focus-scroll"]').evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); el.dispatchEvent(new Event("scroll")); });
+  await page.waitForTimeout(120);
+}
+async function r210InputScenario(mode, label) {
+  const holdPromise = (() => { let release; const p = new Promise(r => { release = r; }); return { p, release: () => release() }; })();
+  const hold = { held: 0, promise: holdPromise.p, match: (name, input) => name === qaControlRpc.name && input?.action === "get_topic" };
+  r210RpcHold = hold;
+  try {
+    await withScenario(
+      h => {
+        const c = card("c-1", { mode, allowNote: mode === "multi", hint: mode === "multi" ? "请核对发布说明并填写补充说明" : "请填写回答内容" });
+        if (mode === "text") c.items = [{ id: "a", label: "按计划继续发布" }];
+        seed(h, [topic(1, { title: "R210 异步长原文", unreadAssistant: true, turnIds: ["t-r210"], lastAssistantTurnId: "t-r210", awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL } })], [c]);
+        h.paseo.setTimeline("a1", [userEntry("t-r210", 1, "请先详细说明发布依据"), assistantEntry("t-r210", 2, R210_LONG)]);
+      },
+      async (page) => {
+        await page.waitForSelector('[data-testid="qa-focus-choices-c-1"]', { state: "attached" });
+        for (let i = 0; i < 250 && hold.held === 0; i += 1) await page.waitForTimeout(20);
+        assert.ok(hold.held > 0, "真实 get_topic RPC 已发出并被异步闸门暂存");
+        await page.waitForTimeout(120);
+        const initial = await r210Measure(page, label);
+        holdPromise.release(); r210RpcHold = null;
+        await page.waitForSelector('[data-testid="qa-round-t-r210"]');
+        await page.waitForTimeout(250);
+        const afterRounds = await r210Measure(page, label);
+        assert.ok(afterRounds.scrollTop + afterRounds.cardTop > 1200, `长原文异步到达后卡片真实内容坐标被推到 y>1200: scrollTop=${afterRounds.scrollTop} viewportCardTop=${afterRounds.cardTop} absolute=${afterRounds.scrollTop + afterRounds.cardTop}`);
+        assert.equal(afterRounds.cardReports.length, initial.cardReports.length, "真实RNW onLayout只观察自身尺寸：上方原文增长未让卡片重报onLayout");
+        assert.deepEqual(afterRounds.cardReports.at(-1), initial.cardReports.at(-1), "onLayout缓存的卡片y仍为长文加载前的旧值");
+        await r210ScrollToBottom(page);
+        const before = await r210Measure(page, label);
+        assert.ok(before.scrollTop > 500, `用户已向下真实滚动: ${before.scrollTop}`);
+        assert.ok(before.targetTop >= before.rectTop && before.targetBottom <= before.rectBottom, `聚焦前输入框在真实滚动视口内可见: ${JSON.stringify(before)}`);
+        // Real pointer at the visible input coordinates (locator.click may auto-scroll-into-view
+        // before dispatching, which would contaminate the before/after scrollTop measurement).
+        await page.mouse.click(before.targetCenterX, before.targetCenterY);
+        await page.waitForTimeout(350);
+        const afterClick = await r210Measure(page, label);
+        console.log(`# R210 ${label} afterClick=${JSON.stringify(afterClick)}`);
+        await page.keyboard.insertText(mode === "multi" ? "真实点击后键入补充说明" : "真实点击后键入回答内容");
+        await page.waitForTimeout(350);
+        const after = await r210Measure(page, label);
+        const jump = after.scrollTop - before.scrollTop;
+        console.log(`# R210 ${label} before=${JSON.stringify(before)} after=${JSON.stringify(after)} jump=${jump}`);
+        assert.ok(Math.abs(jump) <= 1 && after.scrollTop >= before.scrollTop - 1,
+          `R210 ${label}：点击并键入后零向上跳动，scrollTop before=${before.scrollTop} after=${after.scrollTop} delta=${jump}；${JSON.stringify({ before, after })}`);
+        assert.ok(after.targetValue.includes(mode === "multi" ? "真实点击后键入补充说明" : "真实点击后键入回答内容"), "真实点击后可键入且值进入草稿");
+        assert.equal(after.activeLabel, label, "聚焦的是被点击的输入框本身");
+      },
+      { query: R210_WEB_QUERY },
+    );
+  } finally { holdPromise.release(); r210RpcHold = null; }
+}
+await check("R210-EDGE-WEB-NOTE 真实Edge真实RNW onLayout：长原文异步加载卡片未重报onLayout，用户下滚后点击补充说明零向上跳动且可键入", async () => {
+  await r210InputScenario("multi", "补充说明");
+});
+await check("R210-EDGE-WEB-ANSWER 真实Edge真实RNW onLayout：同一异步长文场景点击回答内容输入框零向上跳动且可键入", async () => {
+  await r210InputScenario("text", "回答内容");
+});
+await check("R210-EDGE-WEB-PAST-TITLE 真实Edge：用户已滚过卡片标题、补充说明完整在安全视口内时点击仍零向上滚动", async () => {
+  const holdPromise = (() => { let release; const p = new Promise(r => { release = r; }); return { p, release: () => release() }; })();
+  const hold = { held: 0, promise: holdPromise.p, match: (name, input) => name === qaControlRpc.name && input?.action === "get_topic" };
+  r210RpcHold = hold;
+  try {
+    await withScenario(
+      h => {
+        const c = card("c-1", { mode: "multi", allowNote: true, hint: "请逐项核对发布检查清单并在底部补充说明" });
+        c.items = Array.from({ length: 18 }, (_, i) => ({ id: `check-${i + 1}`, label: `发布前逐项人工核对第 ${i + 1} 项：版本、回滚脚本、烟测结果、窗口时间、值班人、备份与监控` }));
+        seed(h, [topic(1, { title: "R210 滚过卡片标题", unreadAssistant: true, turnIds: ["t-r210"], lastAssistantTurnId: "t-r210", awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL } })], [c]);
+        h.paseo.setTimeline("a1", [userEntry("t-r210", 1, "请先详细说明发布依据"), assistantEntry("t-r210", 2, R210_LONG)]);
+      },
+      async page => {
+        await page.waitForSelector('[data-testid="qa-focus-choices-c-1"]', { state: "attached" });
+        for (let i = 0; i < 250 && hold.held === 0; i += 1) await page.waitForTimeout(20);
+        holdPromise.release(); r210RpcHold = null;
+        await page.waitForSelector('[data-testid="qa-round-t-r210"]'); await page.waitForTimeout(250);
+        await r210ScrollToBottom(page);
+        const before = await r210Measure(page, "补充说明");
+        console.log(`# R210 past-title before=${JSON.stringify(before)}`);
+        assert.ok(before.cardTop < before.rectTop - 0.5, `卡片顶部确实已滚出视口上方: cardTop=${before.cardTop} scrollRectTop=${before.rectTop}`);
+        assert.ok(before.targetTop >= before.rectTop && before.targetBottom <= before.rectBottom, "补充说明完整位于视口内");
+        await page.mouse.click(before.targetCenterX, before.targetCenterY);
+        await page.keyboard.insertText("滚过标题后仍原地输入");
+        await page.waitForTimeout(350);
+        const after = await r210Measure(page, "补充说明");
+        const jump = after.scrollTop - before.scrollTop;
+        console.log(`# R210 past-title scrollTop before=${before.scrollTop} after=${after.scrollTop} delta=${jump} cardTop=${before.cardTop} note=[${before.targetTop},${before.targetBottom}] viewport=[${before.rectTop},${before.rectBottom}]`);
+        assert.ok(Math.abs(jump) <= 1, `R210 已滚过卡片标题：只保护底部聚焦输入框，不回拉卡片顶部；before=${before.scrollTop} after=${after.scrollTop} delta=${jump} cardTop=${before.cardTop} note=[${before.targetTop},${before.targetBottom}] viewport=[${before.rectTop},${before.rectBottom}]`);
+        assert.ok(after.targetValue.includes("滚过标题后仍原地输入"), "补充说明真实输入成功");
+      },
+      { query: R210_WEB_QUERY, viewport: { width: 390, height: 600 } },
+    );
+  } finally { holdPromise.release(); r210RpcHold = null; }
+});
+await check("R210-EDGE-WEB-KEYBOARD 移动390×844 visualViewport键盘遮挡/多行增高仍向下最小避让、保留底部余量并真实键入", async () => {
+  await withScenario(
+    h => {
+      seed(h, [topic(1, { title: "R210 移动键盘避让", unreadAssistant: true, turnIds: ["t-r210"], lastAssistantTurnId: "t-r210", awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL } })], [card("c-1", { allowNote: true })]);
+      h.paseo.setTimeline("a1", [userEntry("t-r210", 1, "请说明"), assistantEntry("t-r210", 2, Array.from({ length: 14 }, (_, i) => `移动端原文段落 ${i + 1}：用于验证键盘弹起后聚焦输入仍被正确避让。`).join("\n\n"))]);
+    },
+    async page => {
+      await page.waitForSelector('[data-testid="qa-round-t-r210"]'); await page.waitForTimeout(200);
+      await r210ScrollToBottom(page);
+      const note = page.locator('[data-testid="qa-focus-scroll"] [aria-label="补充说明"]');
+      const start = await r210Measure(page, "补充说明");
+      await page.mouse.click(start.targetCenterX, start.targetCenterY); await page.keyboard.insertText("首行");
+      await page.waitForTimeout(200);
+      const beforeKb = await r210Measure(page, "补充说明");
+      await page.evaluate(() => window.fixture.setSimulatedKeyboardHeight(336));
+      await page.waitForTimeout(500);
+      const withKb = await r210Measure(page, "补充说明");
+      console.log(`# R210 keyboard beforeKbTop=${beforeKb.scrollTop} withKbTop=${withKb.scrollTop} clientHeight ${beforeKb.clientHeight}->${withKb.clientHeight} target=[${withKb.targetTop},${withKb.targetBottom}] rect=[${withKb.rectTop},${withKb.rectBottom}] padding=${withKb.contentPaddingBottom}`);
+      assert.ok(withKb.clientHeight <= beforeKb.clientHeight - 200, `键盘弹起后真实滚动容器视口收缩: before=${beforeKb.clientHeight} after=${withKb.clientHeight}`);
+      assert.ok(withKb.scrollTop > beforeKb.scrollTop + 20, `输入框被键盘遮挡时向下避让: before=${beforeKb.scrollTop} after=${withKb.scrollTop}`);
+      assert.ok(withKb.targetTop >= withKb.rectTop - 0.5 && withKb.targetBottom <= withKb.rectBottom + 0.5, `键盘弹起后聚焦输入框真实位于可视区内: target=[${withKb.targetTop},${withKb.targetBottom}] rect=[${withKb.rectTop},${withKb.rectBottom}]`);
+      assert.equal(withKb.contentPaddingBottom, "364px", "R192 底部余量仍为 基础28 + 键盘336");
+      await page.keyboard.insertText("第二行\n第三行\n第四行继续真实多行键入");
+      await page.waitForTimeout(450);
+      const grown = await r210Measure(page, "补充说明");
+      console.log(`# R210 keyboard-grown top=${withKb.scrollTop}->${grown.scrollTop} targetHeight ${withKb.targetHeight}->${grown.targetHeight} target=[${grown.targetTop},${grown.targetBottom}] rect=[${grown.rectTop},${grown.rectBottom}] padding=${grown.contentPaddingBottom}`);
+      assert.ok(grown.targetHeight > withKb.targetHeight + 5, `多行键入后输入框真实增高: ${withKb.targetHeight} -> ${grown.targetHeight}`);
+      assert.ok(grown.scrollTop > withKb.scrollTop + 1 || grown.targetBottom <= withKb.targetBottom + 1, `多行增高后继续跟随: top ${withKb.scrollTop}->${grown.scrollTop}, bottom ${withKb.targetBottom}->${grown.targetBottom}`);
+      assert.ok(grown.targetBottom <= grown.rectBottom + 0.5 && grown.targetTop >= grown.rectTop - 0.5, `多行增高后底部未被键盘遮挡: target=[${grown.targetTop},${grown.targetBottom}] rect=[${grown.rectTop},${grown.rectBottom}]`);
+      assert.ok(grown.targetValue.includes("第四行继续真实多行键入"), "键盘弹起和多行输入后真实键入值保留");
+      assert.equal(grown.contentPaddingBottom, "364px", "多行增高后底部余量保持");
+      await page.screenshot({ path: join(evidenceDir, "r210-web-keyboard.png") });
+    },
+    { query: "?mode=light&compact=1&platform=web&realOnLayout=1", context: { hasTouch: true } },
+  );
+});
+await check("R210-EDGE-NATIVE-DRAWER iOS/Android独立备注抽屉打开/关闭不触发背景问答页滚动或键盘留白", async () => {
+  const holdPromise = (() => { let release; const p = new Promise(r => { release = r; }); return { p, release: () => release() }; })();
+  const hold = { held: 0, promise: holdPromise.p, match: (name, input) => name === qaControlRpc.name && input?.action === "get_topic" };
+  r210RpcHold = hold;
+  try {
+    await withScenario(
+      h => {
+        seed(h, [topic(1, { title: "R210 原生抽屉背景", unreadAssistant: true, turnIds: ["t-r210"], lastAssistantTurnId: "t-r210", awaiting: { cardIds: ["c-1"], expiresAt: NOW + TTL } })], [card("c-1", { allowNote: true })]);
+        h.paseo.setTimeline("a1", [userEntry("t-r210", 1, "请先详细说明"), assistantEntry("t-r210", 2, R210_LONG)]);
+      },
+      async (page, h) => {
+        await page.waitForSelector('[data-testid="qa-focus-choices-c-1"]', { state: "attached" });
+        for (let i = 0; i < 250 && hold.held === 0; i += 1) await page.waitForTimeout(20);
+        holdPromise.release(); r210RpcHold = null;
+        await page.waitForSelector('[data-testid="qa-round-t-r210"]'); await page.waitForTimeout(250);
+        await r210ScrollToBottom(page);
+        const bgTop = () => page.locator('[data-testid="qa-focus-scroll"]').evaluate(el => ({ top: el.scrollTop, paddingBottom: getComputedStyle(el.firstElementChild).paddingBottom }));
+        const before = await bgTop();
+        assert.ok(before.top > 500, `背景页已下滚: ${before.top}`);
+        await page.locator('[aria-label="补充说明"][role="button"]').click();
+        await page.waitForSelector('[data-testid="choice-note-sheet-input"], [data-testid="plugin-modal"]');
+        await page.waitForTimeout(350);
+        const opened = await bgTop();
+        assert.equal(opened.top, before.top, `R210 原生抽屉打开不滚动背景页: before=${before.top} opened=${opened.top}`);
+        assert.equal(opened.paddingBottom, before.paddingBottom, `R210 原生抽屉打开不为背景卡片增加键盘留白: ${before.paddingBottom} -> ${opened.paddingBottom}`);
+        const done = page.locator('[data-testid="choice-sheet-done"]');
+        if (await done.count()) await done.first().click();
+        else await page.locator('[data-testid="plugin-modal"]').first().click({ position: { x: 5, y: 5 } });
+        await page.waitForTimeout(300);
+        const closed = await bgTop();
+        console.log(`# R210 native-drawer scrollTop before=${before.top} opened=${opened.top} closed=${closed.top} paddingBottom=${before.paddingBottom}/${opened.paddingBottom}/${closed.paddingBottom}`);
+        assert.equal(closed.top, before.top, `R210 原生抽屉关闭也不滚动背景页: before=${before.top} closed=${closed.top}`);
+        assert.equal(closed.paddingBottom, before.paddingBottom, `R210 原生抽屉关闭不改背景底部留白: ${before.paddingBottom} -> ${closed.paddingBottom}`);
+      },
+      { query: "?mode=light&compact=1&platform=ios&nativeKeyboard=1&realOnLayout=1", context: MOBILE_CONTEXT },
+    );
+  } finally { holdPromise.release(); r210RpcHold = null; }
 });
 
 /* ------------------------------ teardown ------------------------------ */

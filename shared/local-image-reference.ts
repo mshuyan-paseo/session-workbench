@@ -83,9 +83,12 @@ export function isLocalRasterPath(pathValue: string): boolean {
 }
 
 /**
- * R208-only dedupe key (R1-S-01): unify separator direction, fold repeated slashes and compare
- * case-insensitively. Used ONLY by the message-bottom strip; shared decoding/QA reader never see it.
+ * R208-only dedupe key (R1-S-01 + R2-S-01): unify separator direction and fold repeated slashes;
+ * only Windows drive-letter paths compare case-insensitively. POSIX paths are case-sensitive
+ * (Linux/Cage hosts may contain distinct Logo.png/logo.png). Used ONLY by the message-bottom
+ * strip; shared decoding/QA reader never see it.
  */
 export function localImageDedupeKey(normalizedPath: string): string {
-  return normalizedPath.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+  const folded = normalizedPath.replace(/\\/g, "/").replace(/\/+/g, "/");
+  return /^[A-Za-z]:\//.test(folded) ? folded.toLowerCase() : folded;
 }

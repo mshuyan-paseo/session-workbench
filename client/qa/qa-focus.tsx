@@ -402,6 +402,17 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
     const scroll = scrollRef.current;
     if (!scroll) return;
     const firstPending = pendingCards[0];
+    // R210: live DOM geometry when available (same anti-stale rule as curated focus).
+    const firstDom = firstPending ? cardDomRefsRef.current[firstPending.cardId] : null;
+    if (firstDom && typeof firstDom.getBoundingClientRect === "function" && typeof scroll.getBoundingClientRect === "function" && typeof scroll.scrollTop === "number") {
+      const cardRect = firstDom.getBoundingClientRect();
+      const scrollRect = scroll.getBoundingClientRect();
+      if (cardRect.height > 0 && scrollRect.height > 0 && typeof scroll.scrollTo === "function") {
+        scroll.scrollTo({ x: 0, y: Math.max(0, cardRect.top - scrollRect.top + scroll.scrollTop - 12), animated });
+        autoPositionedRef.current = true;
+        return;
+      }
+    }
     const pendingY = firstPending ? cardLayoutsRef.current[firstPending.cardId]?.y : undefined;
     const dividerY = dividerOffsetRef.current;
     try {
@@ -428,6 +439,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
   const activeCardIdRef = useRef<string | null>(null);
   activeCardIdRef.current = pendingCards[0]?.cardId ?? null;
   const cardLayoutsRef = useRef<Record<string, { y: number; height: number }>>({});
+  const cardDomRefsRef = useRef<Record<string, any>>({});
   const scrollViewportHeightRef = useRef(0);
   const scrollContentHeightRef = useRef(0);
   const scrollContentGap = compact ? 18 : 24;
@@ -458,6 +470,44 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
         const cardIds = pendingCardIdsRef.current;
         const activeCardId = activeCardIdRef.current;
         const activeIndex = activeCardId ? cardIds.indexOf(activeCardId) : -1;
+        // R210: real DOM element => live focused-input geometry, zero scroll when safely visible.
+        const domScroll = scroll as any;
+        if (focusedKind === "card" && activeCardId && typeof domScroll.getBoundingClientRect === "function" && typeof domScroll.scrollTop === "number") {
+          const cardEl = cardDomRefsRef.current[activeCardId];
+          const doc = domScroll.ownerDocument;
+          const activeEl = doc?.activeElement;
+          const isTextControl = (el: any) => !!el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable === true);
+          let targetEl: any = null;
+          if (activeEl && isTextControl(activeEl) && typeof domScroll.contains === "function" && domScroll.contains(activeEl)
+            && (!cardEl || typeof cardEl.contains !== "function" || cardEl.contains(activeEl))) targetEl = activeEl;
+          if (!targetEl && cardEl && typeof cardEl.getBoundingClientRect === "function") {
+            let controls: any[] = [];
+            try { controls = Array.from(cardEl.querySelectorAll?.('textarea,input,[contenteditable="true"]') ?? []); } catch { /* ignore */ }
+            targetEl = controls.find(el => el === activeEl) ?? controls.find(el => el.getAttribute?.("aria-label") === "补充说明")
+              ?? controls.find(el => el.getAttribute?.("aria-label") === "回答内容") ?? controls[0] ?? cardEl;
+          }
+          if (targetEl && typeof targetEl.getBoundingClientRect === "function") {
+            const scrollRect = domScroll.getBoundingClientRect();
+            const targetRect = targetEl.getBoundingClientRect();
+            if (scrollRect.height > 0 && targetRect.height > 0) {
+              const safeTop = scrollRect.top + 12;
+              const safeBottom = scrollRect.bottom - 8;
+              if (targetRect.top >= safeTop - 0.5 && targetRect.bottom <= safeBottom + 0.5) return;
+              const bottomOverflow = targetRect.bottom - safeBottom;
+              let delta = 0;
+              if (bottomOverflow > 0.5) delta = Math.min(bottomOverflow, Math.max(0, targetRect.top - safeTop));
+              else if (safeTop - targetRect.top > 0.5) delta = -Math.min(safeTop - targetRect.top, Math.max(0, safeBottom - targetRect.bottom));
+              if (Math.abs(delta) <= 0.5) return;
+              const currentTop = domScroll.scrollTop;
+              const liveMax = typeof domScroll.scrollHeight === "number" && typeof domScroll.clientHeight === "number"
+                ? Math.max(0, domScroll.scrollHeight - domScroll.clientHeight) : Number.POSITIVE_INFINITY;
+              const desiredY = Math.max(0, Math.min(liveMax, currentTop + delta));
+              if (Math.abs(desiredY - currentTop) <= 0.5) return;
+              scroll.scrollTo({ x: 0, y: desiredY, animated });
+              return;
+            }
+          }
+        }
         const viewportHeight = scrollViewportHeightRef.current;
         const contentHeight = scrollContentHeightRef.current;
         if (focusedKind === "card" && cardIds.length > 1 && activeIndex >= 0 && contentHeight > 0 && viewportHeight > 0 && typeof scroll.scrollTo === "function") {
@@ -954,6 +1004,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
         {nextCursor === null && loadState === "ready" && hasPending ? pendingCards.map((card, index) => (
           <View
             key={card.cardId}
+            ref={(node: any) => { if (node) cardDomRefsRef.current[card.cardId] = node; else delete cardDomRefsRef.current[card.cardId]; }}
             testID={`qa-focus-choices-${card.cardId}`}
             onLayout={(event: any) => {
               const layout = event?.nativeEvent?.layout;

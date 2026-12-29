@@ -333,7 +333,7 @@ test("R193-STRUCT-INFLIGHT-MAIN 底栏在途发送期间重开抽屉必须停留
   await unmount(renderer);
 });
 
-test("R193-STRUCT-S05 卡片备注入口 onPress 触发 onInputFocus、Done/遮罩关闭触发 onInputBlur（防假透传回归）", async () => {
+test("R193-STRUCT-S05（R210 校正）原生独立抽屉打开/关闭不调用背景页 onInputFocus/onInputBlur；宿主负责抽屉键盘避让", async () => {
   const c1 = card("c-1", { allowNote: true });
   const focusCalls: string[] = [];
   const blurCalls: string[] = [];
@@ -351,16 +351,17 @@ test("R193-STRUCT-S05 卡片备注入口 onPress 触发 onInputFocus、Done/遮�
   await act(async () => { await flush(); });
   const noteEntry = renderer.root.findAll((n: any) => n.props?.accessibilityLabel === "补充说明" && typeof n.props?.onPress === "function")[0]!;
   await act(async () => { noteEntry.props.onPress(); await flush(); });
-  expect(focusCalls, "点入口触发 onInputFocus 一次").toEqual(["focus"]);
+  expect(hostNode(renderer, "choice-note-sheet-input"), "点入口真实打开原生独立备注抽屉").toBeTruthy();
+  expect(focusCalls, "R210：独立模态抽屉不通知背景问答页聚焦（不触发背景滚动/键盘留白）").toEqual([]);
   expect(blurCalls).toEqual([]);
   const done = hostNode(renderer, "choice-sheet-done");
   await act(async () => { done.props.onPress(); await flush(); });
-  expect(blurCalls, "Done 关闭触发 onInputBlur 一次").toEqual(["blur"]);
+  expect(blurCalls, "Done 关闭不通知背景页失焦").toEqual([]);
   // 遮罩/宿主 dismiss 关闭 likewise blur。
   await act(async () => { noteEntry.props.onPress(); await flush(); });
   const modal = renderer.root.findAll((n: any) => n.type === "Modal")[0]!;
   await act(async () => { modal.props.onOpenChange(false); await flush(); });
-  expect(blurCalls, "遮罩关闭再触发 onInputBlur").toEqual(["blur", "blur"]);
+  expect(blurCalls, "遮罩关闭同样不通知背景页").toEqual([]);
   await unmount(renderer);
 });
 

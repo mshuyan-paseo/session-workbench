@@ -16,6 +16,8 @@ export interface ChatImageStripHandlerOptions {
   now?: () => number;
   /** Authority-text cache TTL; defaults to 30 seconds. Image bytes are never cached here. */
   cacheTtlMs?: number;
+  /** R2-S-02 test seam: total cached authoritative-text character budget (production default 2 MiB chars). */
+  maxCachedChars?: number;
 }
 
 /**
@@ -39,7 +41,17 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
   const cacheTtlMs = options.cacheTtlMs ?? 30_000;
   const authorityTextCache = new Map<string, { text: string; expiresAt: number }>();
   const inflightAuthority = new Map<string, Promise<string | null>>();
-  const MAX_CACHED_AUTHORITY_TEXTS = 256;
+  const maxCachedTexts = 256;
+  const maxCachedChars = Math.max(0, options.maxCachedChars ?? 2 * 1024 * 1024);
+  let cachedAuthorityChars = 0;
+  const sweepExpiredAuthority = (at: number): void => {
+    for (const [key, entry] of authorityTextCache) {
+      if (entry.expiresAt <= at) {
+        authorityTextCache.delete(key);
+        cachedAuthorityChars -= entry.text.length;
+      }
+    }
+  };
 
   const refreshAgent = async (paseo: any, agentId: string): Promise<any | null> => {
     try {
@@ -91,26 +103,37 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
   };
 
   /**
-   * R1-O-01: cache only the authoritative text (never image bytes) per (agentId,messageId) for a
-   * short TTL and share one in-flight backward-pagination scan across concurrent image requests.
-   * RPC shape is unchanged. Failures are not cached so transient errors can recover on retry.
+   * R1-O-01 + R2-S-02: cache only the authoritative text per (agentId,messageId) for a short TTL
+   * and share one in-flight backward-pagination scan across concurrent image requests. The server
+   * never caches image bytes (the client reuses its existing secure-image LRU by design, R2-O-01).
+   * RPC shape is unchanged. Failures are not cached. Reads/writes opportunistically sweep expired
+   * entries; capacity is bounded by both entry count (256) and total text characters (default 2 MiB
+   * chars); an individually oversized text is never inserted. Eviction is oldest insertion first.
    */
   const readAuthoritativeTextShared = (paseo: any, agentId: string, messageId: string): Promise<string | null> => {
     const key = `${agentId}\u0000${messageId}`;
+    const atRead = now();
+    sweepExpiredAuthority(atRead);
     const cached = authorityTextCache.get(key);
-    if (cached) {
-      if (cached.expiresAt > now()) return Promise.resolve(cached.text);
-      authorityTextCache.delete(key);
-    }
+    if (cached && cached.expiresAt > atRead) return Promise.resolve(cached.text);
     const running = inflightAuthority.get(key);
     if (running) return running;
     const task = readAuthoritativeText(paseo, agentId, messageId).then(text => {
-      if (text !== null && cacheTtlMs > 0) {
-        authorityTextCache.delete(key);
-        authorityTextCache.set(key, { text, expiresAt: now() + cacheTtlMs });
-        while (authorityTextCache.size > MAX_CACHED_AUTHORITY_TEXTS) {
+      const atWrite = now();
+      sweepExpiredAuthority(atWrite);
+      if (text !== null && cacheTtlMs > 0 && text.length <= maxCachedChars) {
+        const existing = authorityTextCache.get(key);
+        if (existing) {
+          authorityTextCache.delete(key);
+          cachedAuthorityChars -= existing.text.length;
+        }
+        authorityTextCache.set(key, { text, expiresAt: atWrite + cacheTtlMs });
+        cachedAuthorityChars += text.length;
+        while (authorityTextCache.size > maxCachedTexts || cachedAuthorityChars > maxCachedChars) {
           const oldest = authorityTextCache.keys().next().value as string | undefined;
           if (oldest === undefined) break;
+          const evicted = authorityTextCache.get(oldest);
+          if (evicted) cachedAuthorityChars -= evicted.text.length;
           authorityTextCache.delete(oldest);
         }
       }

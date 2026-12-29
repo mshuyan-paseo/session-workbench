@@ -116,21 +116,33 @@ function collectSlashMathRanges(root: AstNode, originalMarkdown: string): Array<
     const end = node.position?.end?.offset;
     if (typeof start !== "number" || typeof end !== "number" || start < 0 || end <= start) continue;
     const raw = originalMarkdown.slice(start, end);
-    for (let i = 0; i < raw.length - 1; i += 1) {
-      if (raw[i] !== "\\") continue;
-      const next = raw[i + 1];
-      if (next === "(" || next === "[") {
-        openers.push({ kind: next, start: start + i });
-      } else if (next === ")" || next === "]") {
-        const wanted = next === ")" ? "(" : "[";
-        const top = openers[openers.length - 1];
-        if (top && top.kind === wanted) {
-          openers.pop();
-          ranges.push({ start: top.start, end: start + i + 2 });
+    let i = 0;
+    while (i < raw.length) {
+      if (raw[i] !== "\\") { i += 1; continue; }
+      // R2-MF-01: consume the maximal consecutive backslash run. Only an ODD run escapes the
+      // final backslash into a LaTeX delimiter; even runs are literal escaped backslashes.
+      const runStart = i;
+      while (i < raw.length && raw[i] === "\\") i += 1;
+      const runEnd = i;
+      const runLen = runEnd - runStart;
+      const next = raw[runEnd];
+      if (runLen % 2 === 1 && (next === "(" || next === "[" || next === ")" || next === "]")) {
+        const delimStart = runEnd - 1; // the last (odd) backslash pairs with the following bracket
+        if (next === "(" || next === "[") {
+          openers.push({ kind: next, start: start + delimStart });
+        } else {
+          const wanted = next === ")" ? "(" : "[";
+          const top = openers[openers.length - 1];
+          if (top && top.kind === wanted) {
+            openers.pop();
+            ranges.push({ start: top.start, end: start + runEnd + 1 });
+          }
+          // Mismatched/orphan closers are ordinary characters; an outer unmatched opener stays open
+          // and consequently fails closed to EOF.
         }
-        // Mismatched/orphan closers are ordinary characters; an outer unmatched opener stays open
-        // and consequently fails closed to EOF.
+        i = runEnd + 1; // skip both the last backslash and its paired bracket
       }
+      // Even run or non-target following character: the whole backslash run is already skipped.
     }
   }
   for (const leftover of openers) ranges.push({ start: leftover.start, end: originalMarkdown.length });
