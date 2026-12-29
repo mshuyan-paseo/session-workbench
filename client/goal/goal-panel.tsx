@@ -19,30 +19,34 @@ import {
 import type { GoalLiveStore } from "./live-runtime";
 
 /**
- * 会话目标面板与 Command Center 目标设置屏共用的编辑器。
+ * 会话目标只读面板（GoalPanel）与 Command Center 目标设置屏（GoalEditScreen / GoalEditor）共用视觉令牌。
  * 对齐需求清单面板的轨道几何（trackMetrics 桌面/手机响应式）；
  * 所有可按压元素互为兄弟节点，绝不嵌套 Pressable；
  * 写操作经 operating 互斥锁防重入，失败在面板内展示脱敏错误，绝不吞错。
  *
- * R214（原始目标锚点防漂移，优先于派单 106-A 的面板只读子口径）：
- * - 查看态保留官方 <Markdown> 渲染与派单 83 双态测高契约：原始目标锚点存在且与当前阶段计划
- *   实质不同（trim 后不等）时，顶部独立分区展示带锁标识的「原始目标（已锁定 · AI 不可改）」，
- *   下方展示「当前阶段计划」；两者相同或历史旧文档无 originalGoal 时只渲染一份正文，
- *   同文附轻标签「原始目标已锁定」，不重复占屏。
- * - 编辑态重新开放于胶囊弹层与 390×844 手机抽屉：同文默认单输入框同步编辑并可通过开关
- *   「分开编辑原始目标与当前阶段计划」展开为两块；异文直接展示「原始目标（锚点）」「当前阶段计划」
- *   两块独立输入区。保存时仅当用户实际修订锚点才向控制 RPC 传 originalGoal；
- *   只改阶段计划绝不刷新 originalGoalSetAt / originalGoalSource。
- * - 顶部固定操作区承载编辑态「取消 / 保存会话目标」，长文本输入在外层唯一 ScrollView 内滚动，
- *   手机抽屉按钮始终钉在可视区；失败经 formatDisplayError 脱敏并保留草稿。
+ * R36（派单 106-A，用户正式确认，R214 恪守不推翻）：GoalPanel 胶囊弹层永远只读查看，
+ * 顶部仅暂停/继续与清除两个正交按钮，绝不提供原地编辑按钮、TextInput、保存或通知开关；
+ * 完整目标编辑统一承载于 Command Center 全屏编辑屏 GoalEditScreen（GoalEditor / useGoalEditorState）。
+ *
+ * R214（只读双层展示，不改变 R36 只读边界）：
+ * - 原始目标锚点存在且与当前阶段计划实质不同（trim 后不等）时，ScrollView 内顶部独立分区展示
+ *   Lock 图标 +「原始目标（已锁定 · AI 不可改）」+ 官方 <Markdown> 原始目标，再经分隔线展示
+ *   Target 图标 +「当前阶段计划」+ 官方 <Markdown> 当前阶段计划。
+ * - 两者一致时只渲染一份正文并附轻标签 goal-anchor-badge「原始目标已锁定」；
+ * - 历史旧文档无 originalGoal 时与 v0.8.20 完全一致：仅渲染 <Markdown>{goal.text}</Markdown>。
+ *
+ * R214 双字段手动编辑完全收敛在 GoalEditScreen：同文默认单输入框同步编辑并可开启
+ * 「分开编辑原始目标与当前阶段计划」展开两块；异文直接两块独立输入区；仅用户实际修订锚点才向控制 RPC
+ * 传 originalGoal，只改阶段计划绝不传该字段、不刷新 originalGoalSetAt/originalGoalSource；
+ * 空白锚点禁用保存，失败脱敏并保留双草稿。
  *
  * 派单 83 双态测高契约完整保留（对齐 Paseo v0.22.1 官方原始画布弹层）：
- * 外层容器双态——有 goal（查看/编辑/确认清除各态均挂载纵向 ScrollView）时 flex: 1, minHeight: 0，
+ * 外层容器双态——有 goal（查看/确认清除双态均挂载纵向 ScrollView）时 flex: 1, minHeight: 0，
  * 由宿主明确高度（440px / 80%+ 屏高）约束，弹性滚动器 flexible=true 可滚到底；
  * !goal（加载态、R2-G5-04 错误态，无 ScrollView）时 flexShrink: 1, minHeight: 0，绝不使用 flex: 1
  * （静态自动测高无确定高度，Yoga 下 flexBasis: 0 会塌陷为 0px 白屏）。
  * ScrollView flex: 1, minHeight: 0 + contentContainerStyle={{ paddingBottom: 4 }}（绝不设 flexGrow: 1，
- * 防短目标误拉满宿主有界高度）；查看/确认清除/编辑切态同一个 ScrollView 实例零卸载/零重挂载。
+ * 防短目标误拉满宿主有界高度）；查看/确认清除切态同一个 ScrollView 实例零卸载/零重挂载。
  *
  * 派单 100-C SW-1 全屏编辑屏防丢草稿保留并扩展为双字段基线：GoalEditScreen 仅按 agentId 键控；
  * useGoalEditorState 追踪 baseText/baseOriginal 权威基线：远程更新时未修改草稿静默同步并清提示，
@@ -226,8 +230,8 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
 type GoalEditorState = ReturnType<typeof useGoalEditorState>;
 
 /** 编辑器可滚动内容：双字段/同步单栏输入 + 可选分开编辑开关 + 通知开关 + 脱敏提示。
- * autoGrow=true 供目标面板弹层/手机抽屉使用：关闭输入框内部滚动，由外层唯一 ScrollView 承担长文本滚动；
- * 全屏编辑屏保持既有 bounded/maxHeight 变体零回归。 */
+ * autoGrow=true 供 Command Center 全屏 GoalEditScreen 使用：关闭输入框内部滚动，由外层唯一 ScrollView 承担长文本滚动；
+ * 其余嵌入场景保持既有 bounded/maxHeight 变体零回归。 */
 function GoalEditorFields({ state, theme, layout, bounded = false, autoGrow = false, showMessages = true }: {
   state: GoalEditorState;
   theme: PluginTheme;
@@ -346,7 +350,7 @@ function GoalEditorFields({ state, theme, layout, bounded = false, autoGrow = fa
   );
 }
 
-/** 编辑器底部/顶部按钮行：「取消或返回 / 保存目标」同行并排（全屏设置屏与面板编辑态共用）。 */
+/** 编辑器按钮行：「取消或返回 / 保存目标」同行并排（Command Center 全屏编辑屏专用）。 */
 function GoalEditorActions({ state, theme, layout, onBack, backAccessibilityLabel = "返回目标详情" }: {
   state: GoalEditorState;
   theme: PluginTheme;
@@ -387,18 +391,41 @@ function GoalEditorActions({ state, theme, layout, onBack, backAccessibilityLabe
   );
 }
 
-/** 全屏设置屏编辑器（Command Center）：输入区 + 按钮行，行为与派单 74 完全一致（R214 双字段同步扩展）。 */
-export function GoalEditor({ agentId, theme, layout, goal, bounded = false, onBack, onSaved }: {
+/** 全屏设置屏编辑器（Command Center）：输入区 + 按钮行，行为与派单 74 完全一致（R214 双字段同步扩展）。
+ * scrollable=true（GoalEditScreen 专用）：双字段输入随内容自然撑高，由唯一外层 ScrollView 承担长文本滚动，
+ * 「保存目标」按钮固定在底部始终可见，避免 390×844 手机/桌面长文时按钮被顶出可视区或输入区被压成小窗。 */
+export function GoalEditor({ agentId, theme, layout, goal, bounded = false, scrollable = false, onBack, onSaved }: {
   agentId: string;
   theme: PluginTheme;
   layout: { compact: boolean };
   goal: GoalDoc | null;
   bounded?: boolean;
+  scrollable?: boolean;
   onBack?: () => void;
   onSaved?: (doc: GoalDoc | null, notify: boolean) => void;
 }) {
   const state = useGoalEditorState(agentId, goal, onSaved);
   const m = trackMetrics(layout.compact);
+  const c = theme.colors;
+  const sm = fontSizeOf(theme, "sm", layout.compact ? 13 : 12);
+  if (scrollable) {
+    return (
+      <>
+        <ScrollView
+          testID="goal-edit-scroll"
+          style={{ flex: 1, minHeight: 0 }}
+          contentContainerStyle={{ paddingBottom: 4 }}
+          keyboardShouldPersistTaps="handled"
+        >
+          <GoalEditorFields state={state} theme={theme} layout={layout} bounded={bounded} autoGrow showMessages={false} />
+        </ScrollView>
+        {/* 远程更新温和提示/保存失败脱敏错误固定于滚动区与按钮之间：长文滚到底部保存失败也立即可见。 */}
+        {!!state.remoteNotice && <Text accessibilityLabel="目标远程更新提示" style={{ fontSize: sm, color: c.foregroundMuted }}>{state.remoteNotice}</Text>}
+        {!!state.error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{state.error}</Text>}
+        <GoalEditorActions state={state} theme={theme} layout={layout} onBack={onBack} />
+      </>
+    );
+  }
   return (
     <View style={{ gap: m.gap }}>
       <GoalEditorFields state={state} theme={theme} layout={layout} bounded={bounded} />
@@ -407,18 +434,18 @@ export function GoalEditor({ agentId, theme, layout, goal, bounded = false, onBa
   );
 }
 
-/** 胶囊弹层（派单 79 / 83 / R36 Markdown / R214 双层锚点与可编辑阶段计划）：
- * 顶部固定操作区（状态/进度 + 查看态暂停·继续/编辑/清除或编辑态取消/保存 + 错误位 + 分隔线）
- * → 中间唯一可滚动正文（查看态官方 Markdown 单/双区；编辑态双字段输入）→ 底部紧凑元信息行。 */
+/** 胶囊弹层（派单 79 / 83 / R36 只读 Markdown / R214 只读双层锚点与阶段计划展示）：
+ * 顶部固定操作区（状态/进度 + 暂停·继续/清除两个正交按钮 + 错误位 + 分隔线）
+ * → 中间唯一可滚动正文（只读官方 Markdown 单/双区）→ 底部紧凑元信息行。
+ * R214：绝不在此弹层内提供编辑入口；双字段手动编辑只在 Command Center GoalEditScreen。 */
 export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: PluginComposerPillPopoverProps & { store?: GoalLiveStore | null; ownerSlot?: Exclude<GoalPillSlot, "none"> }) {
   const call = useRpc(goalControlRpc);
   const goal = useGoalView(agentId);
   const runtime = useGoalRuntime(agentId, store);
-  const [mode, setMode] = useState<"view" | "edit" | "confirm-delete">("view");
+  const [mode, setMode] = useState<"view" | "confirm-delete">("view");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const operating = useRef(false);
-  const editor = useGoalEditorState(agentId, goal, () => { setMode("view"); setError(null); });
   // R82：面板请求宿主关闭至多一次（显式清除成功与桌面切槽自动关闭共用同一闸门，避免重复 close）。
   const closeRequested = useRef(false);
   const requestClose = () => {
@@ -433,15 +460,12 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
   const m = trackMetrics(true);
   const sm = Math.max(GOAL_CARD_MIN_SM, fontSizeOf(theme, "sm", GOAL_CARD_MIN_SM));
 
-  /**
-   * R82（派单 226）：目标胶囊切槽位后关闭旧槽位持有的桌面弹层。R214：编辑态绝不自动关闭，
-   * 防止远程广播切槽时把用户正在编辑的草稿与输入区丢弃；暂停/继续/清除等既有行为保持。
-   */
+  /** R82（派单 226）：目标胶囊切槽位后关闭旧槽位持有的桌面弹层（R36 只读面板原条件）。 */
   const activeSlot = goalVisible(goal) ? goalPillSlot(runtime) : "none";
   useEffect(() => {
-    if (compact || !ownerSlot || error || busy || mode === "edit") return;
+    if (compact || !ownerSlot || error || busy) return;
     if (activeSlot !== ownerSlot) requestClose();
-  }, [compact, ownerSlot, activeSlot, error, busy, mode, close]);
+  }, [compact, ownerSlot, activeSlot, error, busy, close]);
 
   async function remove() {
     if (operating.current) return;
@@ -481,20 +505,6 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
     } finally {
       operating.current = false; setBusy(false);
     }
-  }
-
-  function enterEdit() {
-    if (operating.current || busy || editor.busy) return;
-    editor.resetDraft();
-    setError(null);
-    setMode("edit");
-  }
-
-  function cancelEdit() {
-    if (editor.busy) return;
-    editor.resetDraft();
-    setError(null);
-    setMode("view");
   }
 
   const actionButton = (label: string, accessibilityLabel: string, onPress: () => void, danger = false, disabled = false, icon?: string) => (
@@ -543,7 +553,7 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
         )
       ) : (
         <>
-          {/* 顶部固定区：查看/编辑/确认清除共用同一三段骨架，原地切换零跳动。flexShrink: 0 永不被长目标顶出裁切边界。 */}
+          {/* 顶部固定区：查看/确认清除共用同一三段骨架，原地切换零跳动。flexShrink: 0 永不被长目标顶出裁切边界。 */}
           <View testID="goal-panel-header" style={{ flexShrink: 0, gap: m.gap }}>
             {/* 第一行：执行状态（含等待重试原因+本地时间/停止原因）+ 已续跑 N 次（不限总次数）。 */}
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: m.gap }}>
@@ -554,7 +564,7 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
               )}
               <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{`已续跑 ${goal.continuationCount} 次`}</Text>
             </View>
-            {/* 第二行：按钮槽。查看态暂停/继续+编辑+清除；编辑态取消编辑+保存；确认清除态确认/取消。兄弟 Pressable 绝不嵌套。 */}
+            {/* 第二行：按钮槽。R36 只读查看态严格两正交按钮（暂停/继续、清除）；确认清除态确认/取消。兄弟 Pressable 绝不嵌套。 */}
             {mode === "confirm-delete" ? (
               <>
                 <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusDanger }}>
@@ -565,28 +575,22 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
                   {actionButton("取消", "取消清除", () => setMode("view"), false, busy)}
                 </View>
               </>
-            ) : mode === "edit" ? (
-              <GoalEditorActions state={editor} theme={theme} layout={layout} onBack={cancelEdit} backAccessibilityLabel="取消编辑会话目标" />
             ) : (
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: m.gap }}>
                 {showResume
                   ? actionButton("继续", "继续目标模式", () => void resume(), false, busy, "Play")
                   : actionButton("暂停", "暂停目标模式", () => void pause(), false, busy, "Pause")}
-                {/* R214：重新开放胶囊面板编辑；R36 官方 Markdown 只读查看作为查看态保留，派单 79 的冗余「完成」仍移除。 */}
-                {actionButton("编辑", "编辑会话目标", enterEdit, false, busy || editor.busy, "Pencil")}
                 {/* 批注 2：退出按钮统一改名「清除」对齐 Codex clear；RPC 仍发 action delete（协议不变）。 */}
                 {actionButton("清除", "清除会话目标", () => setMode("confirm-delete"), true, busy, "Trash2")}
               </View>
             )}
-            {/* 固定错误/提示位：查看态暂停等错误、编辑态保存失败脱敏错误与远程更新温和提示均钉在头部可见。 */}
+            {/* 固定错误/提示位：只读态暂停/继续等错误钉在头部可见。 */}
             {!!error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{error}</Text>}
-            {mode === "edit" && !!editor.error && <Text accessibilityRole="alert" style={{ fontSize: sm, color: c.statusWarning }}>{editor.error}</Text>}
-            {mode === "edit" && !!editor.remoteNotice && <Text accessibilityLabel="目标远程更新提示" style={{ fontSize: sm, color: c.foregroundMuted }}>{editor.remoteNotice}</Text>}
-            {mode !== "edit" && !!hint && <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{hint}</Text>}
+            {!!hint && <Text style={{ fontSize: sm, color: c.foregroundMuted }}>{hint}</Text>}
             {/* 1px 分隔线（原位不动）。 */}
             <View style={{ height: 1, backgroundColor: c.border }} />
           </View>
-          {/* 中间唯一可滚动区：同一个 ScrollView 实例，查看/编辑/确认清除切态零卸载/零重挂载。
+          {/* 中间唯一可滚动区：同一个 ScrollView 实例，查看/确认清除切态零卸载/零重挂载。
               flex: 1 / minHeight: 0（弹性滚动器 flexible=true），由宿主 440px / 手机抽屉高度统一约束。
               铁律：contentContainerStyle 仅 paddingBottom: 4，绝不设 flexGrow: 1（防短目标误拉满宿主有界高度）。 */}
           <ScrollView
@@ -595,9 +599,7 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
             contentContainerStyle={{ paddingBottom: 4 }}
             keyboardShouldPersistTaps="handled"
           >
-            {mode === "edit" ? (
-              <GoalEditorFields state={editor} theme={theme} layout={layout} autoGrow showMessages={false} />
-            ) : distinctOriginal ? (
+            {distinctOriginal ? (
               <>
                 <View testID="goal-original-section" style={{ gap: 4 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -615,13 +617,14 @@ export function GoalPanel({ agentId, theme, layout, close, store, ownerSlot }: P
                   <Markdown>{goal.text}</Markdown>
                 </View>
               </>
-            ) : (
+            ) : originalText !== null ? (
               <View testID="goal-single-section" style={{ gap: 4 }}>
-                {originalText !== null && (
-                  <Text testID="goal-anchor-badge" style={{ fontSize: sm, color: c.foregroundMuted }}>原始目标已锁定</Text>
-                )}
+                <Text testID="goal-anchor-badge" style={{ fontSize: sm, color: c.foregroundMuted }}>原始目标已锁定</Text>
                 <Markdown>{goal.text}</Markdown>
               </View>
+            ) : (
+              /* 历史旧文档无 originalGoal：与 v0.8.20 完全一致，仅渲染一份官方 Markdown 正文。 */
+              <Markdown>{goal.text}</Markdown>
             )}
           </ScrollView>
           {/* 底部固定元信息行：状态 · Provider · 模型。 */}
@@ -643,7 +646,7 @@ export function GoalEditScreen({ theme, layout, params }: PluginScreenProps) {
   const base = fontSizeOf(theme, "base", layout.compact ? 15 : 14);
   const sm = fontSizeOf(theme, "sm", layout.compact ? 13 : 12);
   return (
-    <View style={{ flex: 1, padding: layout.compact ? 16 : 24, gap: 12, backgroundColor: c.surface0 }}>
+    <View style={{ flex: 1, minHeight: 0, padding: layout.compact ? 16 : 24, gap: 12, backgroundColor: c.surface0 }}>
       <Text style={{ fontSize: base, color: c.foreground }}>{goal ? "编辑会话目标" : "设置会话目标"}</Text>
       {!agentId ? (
         <Text style={{ fontSize: sm, color: c.foregroundMuted }}>缺少会话参数，请从会话上下文打开。</Text>
@@ -651,7 +654,7 @@ export function GoalEditScreen({ theme, layout, params }: PluginScreenProps) {
         <>
           {/* 派单 100-C SW-1：仅按 agentId 键控——远程 revision 更新不再 remount 丢草稿，
               草稿保护与温和提示由 useGoalEditorState 的 baseText/baseOriginal 基线策略接管。 */}
-          <GoalEditor key={agentId} agentId={agentId} theme={theme} layout={layout} goal={goal} onSaved={(_doc, notify) => setSaved(notify ? "notified" : "quiet")} />
+          <GoalEditor key={agentId} agentId={agentId} theme={theme} layout={layout} goal={goal} scrollable onSaved={(_doc, notify) => setSaved(notify ? "notified" : "quiet")} />
           {saved && (
             <Text style={{ fontSize: sm, color: c.statusSuccess }}>
               {saved === "notified" ? "目标已保存，已通知会话按新目标执行。" : "目标已保存（未发送会话通知）。"}

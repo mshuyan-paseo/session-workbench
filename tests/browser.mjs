@@ -757,12 +757,12 @@ try {
     ]);
     window.fixture.mountWorkbench();
   }, { shortGoal: SHORT_GOAL });
-  await check('R214 G1: 目标面板查看态顶部操作栏 3 个正交按钮（暂停·继续/编辑/清除），保留派单79零「完成」、查看态零输入框', async () => {
+  await check('派单106-A G1: 目标面板顶部操作栏仅 2 个正交按钮（暂停·继续/清除），零「编辑」与「完成」', async () => {
     await goalPanel().waitFor({ state: 'visible' });
-    // 派单 79 移除冗余「完成」；R214 重新开放「编辑」入口（原始目标锚点/当前阶段计划双字段编辑）。
-    // 查看态仍然只读（零输入框），服务端 complete/update RPC 与 AI 工具保留。
-    assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '编辑会话目标', '清除会话目标']);
-    assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 1);
+    // 派单 79 移除「完成」（与清除功能重复）；派单 106-A 移除「编辑」——目标修改直接在对话里让 AI 调整，
+    // 面板只读。服务端 complete/update RPC 与 AI session_goal_complete/session_goal_update 保留（协议兼容）。
+    assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '清除会话目标']);
+    assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '标记目标已完成', exact: true }).count(), 0);
     assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
   });
@@ -785,7 +785,7 @@ try {
     await mkdir(evidenceDir, { recursive: true });
     await page.screenshot({ path: join(evidenceDir, 'dispatch79-goal-short-view.png') });
   });
-  await check('派单106-A + R214 G3: 查看态经官方 Markdown 块级渲染（###/- /**）——短目标贴合<440，提供编辑入口但查看态零原地输入框', async () => {
+  await check('派单106-A G3: 查看态经官方 Markdown 块级渲染（###/- /**）——短目标贴合<440，零编辑按钮/零原地输入框', async () => {
     await page.evaluate(text => window.fixture.seedGoal('a1', text), MD_GOAL);
     const md = goalPanel().locator('[data-markdown="true"]');
     await md.waitFor({ state: 'visible' });
@@ -803,8 +803,8 @@ try {
     assert.ok(shell && shell.height > 0 && shell.height < 440, `short markdown goal must fit (<440): ${shell && shell.height}`);
     await assertVisibleInShell(md);
     await assertVisibleInShell(goalMeta());
-    // R214：查看态只读，提供「编辑」入口但点击前零输入框/零保存/零开关。
-    assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 1);
+    // 零编辑入口（派单 106-A：面板编辑彻底移除）。
+    assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 0);
     assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '保存会话目标', exact: true }).count(), 0);
     assert.equal(await page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }).count(), 0);
@@ -832,7 +832,7 @@ try {
     await assertVisibleInShell(page.getByRole('button', { name: '确认清除会话目标', exact: true }));
     await assertVisibleInShell(page.getByRole('button', { name: '取消清除', exact: true }));
     await page.getByRole('button', { name: '取消清除', exact: true }).click();
-    assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '编辑会话目标', '清除会话目标']);
+    assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '清除会话目标']);
     assert.equal(await goalPanel().locator('[data-markdown="true"]').count(), 1);
   });
   await check('派单143-B G17（R57改）真实浏览器：等待重试与频繁停下两状态，桌面1200与390宽文案不溢出、截图留存', async () => {
@@ -1079,12 +1079,12 @@ try {
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'resume'));
     await page.getByRole('button', { name: '暂停目标模式', exact: true }).waitFor({ state: 'visible' });
   });
-  await check('派单79 + R214 G7: 清除→原地二次确认→取消恢复查看态 3 个正交按钮（暂停/编辑/清除）→再清除→确认清除→RPC delete 并关闭弹层', async () => {
+  await check('派单79 G7: 清除→原地二次确认→取消恢复 3 按钮→再清除→确认清除→RPC delete 并关闭弹层', async () => {
     await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
     await page.getByRole('button', { name: '确认清除会话目标', exact: true }).waitFor({ state: 'visible' });
     assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'delete').length), 0, 'first step never deletes');
     await page.getByRole('button', { name: '取消清除', exact: true }).click();
-    assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '编辑会话目标', '清除会话目标']);
+    assert.deepEqual(await goalButtonLabels(), ['暂停目标模式', '清除会话目标']);
     await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
     await page.getByRole('button', { name: '确认清除会话目标', exact: true }).click();
     await page.waitForFunction(() => window.fixture.goalCalls.some(c => c.action === 'delete'));
@@ -1107,7 +1107,7 @@ try {
     assert.ok(await goalPanel().locator('[data-md-block="list-item"]').count() > 0, 'long markdown goal must render list-item blocks');
     const shell = await rectOf(GOAL_SHELL);
     assert.ok(Math.abs(shell.height - 440) <= 1, `long goal must clamp the shell to 440px, got ${shell.height}`);
-    for (const name of ['暂停目标模式', '编辑会话目标', '清除会话目标']) {
+    for (const name of ['暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
     await assertVisibleInShell(goalMeta());
@@ -1120,12 +1120,12 @@ try {
     assert.ok(after.scrollTop > 0, 'must actually scroll down: ' + JSON.stringify(after));
     assert.ok(after.scrollTop + after.clientHeight >= after.scrollHeight - 2, 'must reach the bottom: ' + JSON.stringify(after));
     await assertBodyTailSentinelInShell('[data-testid="session-goal-panel"]', GOAL_SHELL, SENTINEL);
-    for (const name of ['暂停目标模式', '编辑会话目标', '清除会话目标']) {
+    for (const name of ['暂停目标模式', '清除会话目标']) {
       await assertVisibleInShell(page.getByRole('button', { name, exact: true }));
     }
     await assertVisibleInShell(goalMeta());
-    // R214：长目标下查看态仍提供固定「编辑」入口，但仍是只读查看态（零输入框）。
-    assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 1);
+    // 派单 106-A：长目标下同样零编辑入口。
+    assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 0);
     assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
     await page.screenshot({ path: join(evidenceDir, 'dispatch106a-goal-markdown-long.png') });
     await page.evaluate(() => { window.fixture.unmountWorkbench(); window.fixture.removeGoal('a1'); window.fixture.removeRequirements('a1'); });
@@ -2009,24 +2009,24 @@ try {
     await page.evaluate(() => { window.fixture.unmountGoalEdit(); window.fixture.removeGoal('a1'); });
     await page.locator('[data-goal-edit-host]').waitFor({ state: 'detached' });
   });
-  await check('R214 G10: 面板查看/确认清除双态只读反向锁定——两态零输入框/零保存/零通知开关，查看态提供编辑入口、确认清除态仅确认/取消，取消清除零 update RPC', async () => {
+  await check('派单106-A G10: 面板只读反向锁定——查看/确认清除双态零输入框/零保存/零通知开关，取消清除零 update RPC', async () => {
     await page.evaluate(({ shortGoal }) => { window.fixture.seedGoal('a1', shortGoal); window.fixture.mountWorkbench(); }, { shortGoal: SHORT_GOAL });
     await goalPanel().waitFor({ state: 'visible' });
     const updatesBefore = await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length);
-    const assertReadOnly = async (viewMode) => {
+    const assertReadOnly = async () => {
       assert.equal(await page.getByRole('textbox', { name: '会话目标全文' }).count(), 0);
-      assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), viewMode ? 1 : 0);
+      assert.equal(await page.getByRole('button', { name: '编辑会话目标', exact: true }).count(), 0);
       assert.equal(await page.getByRole('button', { name: '保存会话目标', exact: true }).count(), 0);
       assert.equal(await page.getByRole('button', { name: '取消编辑会话目标', exact: true }).count(), 0);
       assert.equal(await page.getByRole('switch', { name: '保存后立即通知会话按新目标执行' }).count(), 0);
       assert.equal(await goalPanel().locator('[data-markdown="true"]').count(), 1);
     };
-    await assertReadOnly(true); // 查看态
+    await assertReadOnly(); // 查看态
     await page.getByRole('button', { name: '清除会话目标', exact: true }).click();
     await page.getByRole('button', { name: '确认清除会话目标', exact: true }).waitFor({ state: 'visible' });
-    await assertReadOnly(false); // 确认清除态
+    await assertReadOnly(); // 确认清除态
     await page.getByRole('button', { name: '取消清除', exact: true }).click();
-    await assertReadOnly(true); // 回到查看态
+    await assertReadOnly(); // 回到查看态
     await goalPanel().getByText(SHORT_GOAL).waitFor({ state: 'visible' });
     assert.equal(await page.evaluate(() => window.fixture.goalCalls.filter(c => c.action === 'update').length), updatesBefore);
   });
@@ -2552,8 +2552,7 @@ try {
       assert.equal(m.panelInline.paddingBottom, '8px', `${tag}: 底部留白 8`);
       assert.equal(m.panelInline.gap, '8px', `${tag}: 行间层次 gap 8`);
       assert.ok(m.shell && m.shell.height > 0 && m.shell.height <= 440.5, `${tag}: 宿主 440 边界内`);
-      assert.equal(m.buttons.length, 3, `${tag}: 查看态三个正交按钮（暂停/继续、编辑、清除）`);
-      assert.deepEqual(m.buttons.map(b => b.label), ['暂停目标模式', '编辑会话目标', '清除会话目标'], `${tag}: 查看态按钮顺序与 R214 一致`);
+      assert.equal(m.buttons.length, 2, `${tag}: 仅暂停/继续与清除两个正交按钮`);
       for (const b of m.buttons) {
         assert.ok(b.height >= 35.5, `${tag}: 按钮触控/鼠标统一高度 >=36，实际 ${b.height} (${b.label})`);
         assert.equal(b.minHeight, '36px');

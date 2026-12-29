@@ -97,13 +97,23 @@ function WorkbenchHost() {
 // 经与生产一致的 HostContext/useRpc/useAgent 替身链路；远程 revision 广播经 seedGoal 模拟。
 function GoalEditHost() {
   return <HostContext.Provider value="s1">
-    <div data-goal-edit-host="true" style={{ position: 'fixed', left: 20, top: 20, width: 480, zIndex: 101, background: '#fff', border: '1px solid #ddd', borderRadius: 12, boxSizing: 'border-box' }}>
+    <div data-goal-edit-host="true" style={{ position: 'fixed', left: 20, top: 20, width: 480, height: 760, zIndex: 101, display: 'flex', flexDirection: 'column', background: '#fff', border: '1px solid #ddd', borderRadius: 12, boxSizing: 'border-box', overflow: 'hidden' }}>
       <GoalEditScreen theme={theme} layout={layout} params={{ agentId: 'a1' }} openScreen={() => {}} host={{ id: 's1', label: 'Test host s1' }} />
     </div>
   </HostContext.Provider>;
 }
+// R214：Command Center 全屏编辑屏（GoalEditScreen）桌面宽屏 + 390×844 手机真实入口——
+// production GoalEditScreen 在 compact/wide 两种宿主布局下都完整铺满目标屏幕，双字段手动编辑只在此承载。
+function R214GoalEditHost() {
+  const narrow = typeof window !== 'undefined' && window.innerWidth <= 500;
+  return <HostContext.Provider value="s1">
+    <div data-testid="r214-goal-edit-host" style={{ position: 'fixed', inset: 0, zIndex: 205, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', background: theme.colors.surface0, overflow: 'hidden' }}>
+      <GoalEditScreen theme={theme} layout={{ compact: narrow, platform: 'web' }} params={{ agentId: 'a1' }} openScreen={() => {}} host={{ id: 's1', label: 'Test host s1' }} />
+    </div>
+  </HostContext.Provider>;
+}
 // R214：真实手机底部抽屉壳体（对齐 browser-host.jsx 的 compact PillHost bottom-sheet 样式）——
-// 390×844 真实 Edge 验收生产 GoalPanel 的查看/编辑长文本滚动、裁切与固定按钮可达性。
+// 390×844 真实 Edge 验收生产 GoalPanel（R36 只读两按钮）新双层只读展示的长文本滚动与裁切。
 function GoalDrawerHost() {
   return <HostContext.Provider value="s1">
     <div data-testid="goal-drawer-overlay" data-host-pill-popover="true" data-placement="bottom-sheet" style={{ position: 'fixed', inset: 0, zIndex: 201, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'stretch', boxSizing: 'border-box' }}>
@@ -120,6 +130,7 @@ function App() {
   const [epoch, setEpoch] = useState(0);
   const [workbench, setWorkbench] = useState(false);
   const [goalEdit, setGoalEdit] = useState(false);
+  const [r214GoalEdit, setR214GoalEdit] = useState(false);
   const [goalDrawer, setGoalDrawer] = useState(false);
   const [gallery, setGallery] = useState(false);
   controls.switchAgent = setAgent;
@@ -141,6 +152,8 @@ function App() {
   controls.unmountWorkbench = () => setWorkbench(false);
   controls.mountGoalEdit = () => setGoalEdit(true);
   controls.unmountGoalEdit = () => setGoalEdit(false);
+  controls.mountR214GoalEdit = () => setR214GoalEdit(true);
+  controls.unmountR214GoalEdit = () => setR214GoalEdit(false);
   controls.mountGoalDrawer = () => setGoalDrawer(true);
   controls.unmountGoalDrawer = () => setGoalDrawer(false);
   controls.mountGoalPillGallery = () => setGallery(true);
@@ -150,6 +163,7 @@ function App() {
     {hostB && <HostBPanel />}
     {workbench && <WorkbenchHost />}
     {goalEdit && <GoalEditHost />}
+    {r214GoalEdit && <R214GoalEditHost />}
     {goalDrawer && <GoalDrawerHost />}
   </>;
 }

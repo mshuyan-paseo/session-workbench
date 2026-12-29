@@ -109,27 +109,27 @@
   - `tests/goal/pause.test.ts` :: `complete 运行中发结束通知（goal-complete-exit）；空闲不发`
   - `tests/goal/pause.test.ts` :: `complete 结束通知发送失败：目标已标记完成，统一脱敏报错`
   - `tests/goal/prompt.test.ts` :: `派单 74：暂停/完成通知语义明确（暂停停续跑、完成停循环）`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单79 + R214：2000 字超长目标操作栏置顶`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A + R214：GoalPanel 查看态经官方 Markdown 渲染`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单79：2000 字超长目标操作栏置顶`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：GoalPanel 查看态经官方 Markdown 渲染`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：含 ###/- /** 的 Markdown 目标原样传入官方 Markdown`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A + R214：面板查看/确认清除双态只读`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `R214：查看态 3 个正交按钮`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板只读反向锁定`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板仅 2 个正交按钮`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：查看/确认清除双态三段骨架`
-  - `tests/browser.mjs` :: `R214 G1: 目标面板查看态顶部操作栏 3 个正交按钮`
-  - `tests/browser.mjs` :: `派单106-A + R214 G3: 查看态经官方 Markdown 块级渲染`
+  - `tests/browser.mjs` :: `派单106-A G1: 目标面板顶部操作栏仅 2 个正交按钮`
+  - `tests/browser.mjs` :: `派单106-A G3: 查看态经官方 Markdown 块级渲染`
   - `tests/browser.mjs` :: `派单106-A G4: 面板只读`
   - `tests/browser.mjs` :: `派单106-A G5: 确认清除态骨架`
   - `tests/browser.mjs` :: `派单79 G6: 暂停→RPC pause`
-  - `tests/browser.mjs` :: `派单79 + R214 G7: 清除→原地二次确认`
+  - `tests/browser.mjs` :: `派单79 G7: 清除→原地二次确认`
   - `tests/browser.mjs` :: `派单79 G8: 8000 字长目标`
-  - `tests/native-ui.mjs` :: `派单106-A + R214 N1: 查看态官方 Markdown 渲染`
+  - `tests/native-ui.mjs` :: `派单106-A N1: 查看态官方 Markdown 渲染`
   - `tests/native-ui.mjs` :: `派单106-A N2: 短 Markdown 目标`
   - `tests/native-ui.mjs` :: `派单106-A N3: 确认清除态`
   - `tests/native-ui.mjs` :: `派单79 N5: 清除二次确认`
   - `tests/native-ui.mjs` :: `派单79 N6: !goal 加载态`
   - `tests/native-ui.mjs` :: `派单79 N7: 清除失败`
   - `tests/native-ui.mjs` :: `派单79 N8: goal 已空但退出发送失败`
-  - `tests/native-ui.mjs` :: `派单83 + R214 N13: 8000 字长目标直接打开`
+  - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
   - `tests/native-ui.mjs` :: `派单83 N14: 长目标四条路径`
   - `tests/native-ui.mjs` :: `派单106-A N15: 长 Markdown 目标 + 软键盘 300px`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单83：!goal 加载态/错误态根容器 flexShrink:1/minHeight:0`
@@ -249,7 +249,7 @@
   - `tests/goal/engine.test.ts` :: `/goal 激活目标：记录 Provider/模型；原生段标记统一 null（派单 67 单轨）`
   - `tests/goal/engine.test.ts` :: `GOAL_COMPLETE / GOAL_CANCELLED 标记`
   - `tests/goal/engine.test.ts` :: `代码块/行内代码中的标记不误关闭目标`
-  - `tests/browser.mjs` :: `派单79 + R214 G7: 清除→原地二次确认`
+  - `tests/browser.mjs` :: `派单79 G7: 清除→原地二次确认`
   - `tests/native-ui.mjs` :: `派单79 N5: 清除二次确认`
 
 ### REQ-05：目标模式工具与权威规则注入（启动/更新/完成/取消）
@@ -541,18 +541,18 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊文案随实时执行状态变化`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 清除成功但退出发送失败：goal 为空且有错误时展示脱敏提示与关闭按钮，不出现读取占位（R2-G5-04）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A批注：全屏编辑屏空白/纯空白输入禁用「保存目标」`
-  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A + R214：面板查看/确认清除双态只读`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板只读反向锁定`
   - `tests/ui-structure/goal.structure.test.tsx` :: `派单79批注：暂停 RPC 失败脱敏报错不崩`
   - `tests/browser.mjs` :: `派单106-A G9: 全屏编辑屏空白/纯空白输入禁用「保存目标」`
-  - `tests/browser.mjs` :: `R214 G10: 面板查看/确认清除双态只读反向锁定`
+  - `tests/browser.mjs` :: `派单106-A G10: 面板只读反向锁定`
   - `tests/browser.mjs` :: `派单106-A G11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢`
   - `tests/browser.mjs` :: `派单79 G12: 暂停/继续连续切换`
   - `tests/browser.mjs` :: `派单79 G13: 加载态与清除失败错误态桌面边界内完整可见`
-  - `tests/native-ui.mjs` :: `派单106-A + R214 N9: 面板查看/确认清除双态只读反向锁定`
+  - `tests/native-ui.mjs` :: `派单106-A N9: 面板只读反向锁定`
   - `tests/native-ui.mjs` :: `派单106-A N10: 远程 revision+1 广播`
   - `tests/native-ui.mjs` :: `派单106-A N11: 全屏编辑屏保存 RPC 失败脱敏提示错误且保留用户草稿不丢`
   - `tests/native-ui.mjs` :: `派单79 批注 N12: 暂停/继续连续切换`
-  - `tests/native-ui.mjs` :: `派单83 + R214 N13: 8000 字长目标直接打开`
+  - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
   - `tests/native-ui.mjs` :: `派单83 N14: 长目标四条路径`
   - `tests/native-ui.mjs` :: `派单106-A N15: 长 Markdown 目标 + 软键盘 300px`
   - `tests/goal/runtime.test.ts` :: `decide 2 已暂停：paused 事实最先命中，即使实时 running/有权限请求/有阻碍`
@@ -681,7 +681,7 @@
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPanel 来源精简（派单91）：origin ai + rationale + history 齐全时滚动区仅展示 goal.text，整个面板绝不渲染来源/理由（REQ-18）`
   - `tests/ui-structure/goal.structure.test.tsx` :: `GoalPill 胶囊（R57/R78）：可见文案状态词优先，title 仅保留极简短标题；AI 来源只留服务端留痕，未经 title 泄露（REQ-18）`
   - `tests/browser.mjs` :: `派单79 G8: 8000 字长目标`
-  - `tests/native-ui.mjs` :: `派单83 + R214 N13: 8000 字长目标直接打开`
+  - `tests/native-ui.mjs` :: `派单83 N13: 8000 字长目标直接打开`
 
 ### REQ-20：AI 持续整理并更新目标，修订历史可审计
 - 状态：`active`
@@ -760,7 +760,7 @@
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配`
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：用户目标文本原样透传（不改用户自己写的内容）`
   - `tests/goal/prompt.test.ts` :: `续跑与接力提示包含自检验收纪律（逐条对照成功标准、禁止凭记忆宣称完成）`
-  - `tests/browser.mjs` :: `派单106-A + R214 G3: 查看态经官方 Markdown 块级渲染`
+  - `tests/browser.mjs` :: `派单106-A G3: 查看态经官方 Markdown 块级渲染`
 
 ### REQ-22：需求清单子系统根治改造——精简回显、完成判据、旧提醒收敛与目标联动（派单 77 / R24；派单 169 / R66 修订提醒与索引）
 - 状态：`active`
@@ -3842,19 +3842,19 @@
   - `tests/ui-structure/r192-qa-curated-keyboard.structure.test.tsx`、`r192-r2-keyboard-fixes.structure.test.tsx` 既有全部结构断言保留并随 `verify:ui`/完整门禁通过。
 - 说明：真实 Edge测试模拟可自动化的移动视口/visualViewport/真实DOM；物理软键盘与真机手势仍未实测。不改 scripts/**、不发版。
 
-### REQ-103：R214 目标胶囊拆分只读「原始目标」锚点与可更新「当前阶段计划」防漂移（分支 `feat/r214-goal-original-anchor`，基线 `origin/main = v0.8.20 = 341bd6b9779daa45d9ee62d32a684cb0216d66e1`，版本保持 `0.8.20`，仅推特性分支）
+### REQ-103：R214 目标胶囊只读「原始目标」锚点与可更新「当前阶段计划」防漂移（返工收口：GoalPanel 恪守 R36 只读双按钮 + 只读双层展示；双字段手动编辑统一收敛于 Command Center GoalEditScreen；分支 `feat/r214-goal-original-anchor`，基线 `origin/main = v0.8.20 = 341bd6b9779daa45d9ee62d32a684cb0216d66e1`，版本保持 `0.8.20`，仅推特性分支）
 
 - 状态：`active`
-- 来源：用户正式拍板方案 A（R214），个人隔离空间 `pspace_53f4db048c5f_default` 仓外隔离克隆 `artifacts/work-r214-sw-goal-anchor/repo`。背景：本会话目标胶囊历经 64 次 AI `session_goal_update` 全文覆写后，把用户最初设定的长期大方向「持续升级自检优化」在精简与合并插单中洗成单批次任务清单，切模型后 AI 误判目标完成提前关闭。
-- 原始需求：把目标胶囊拆分为两层——AI 不可覆写的只读「原始目标」锚点 + AI 可迭代更新的「当前阶段计划」，从程序层面杜绝多轮目标调整把最初目标洗丢。目标文档保持 `version: 1` 无损兼容历史旧文档；新建目标同时锁存 `originalGoal = text`、`originalGoalSetAt = now`、`originalGoalSource = origin`；AI 更新只改当前阶段计划，工具 schema 仍严格只读 `{ text, changeNote }` 绝不暴露改写锚点参数；旧文档首次 AI 更新自动将修改前 `text` 冻结为锚点；仅用户本人经控制 RPC / 面板显式修订可更新锚点并留痕 history；全通道提示词/工具描述明确更新边界与完成前逐条核对原始目标；客户端查看态与编辑态按双层清晰呈现且 390×844 手机抽屉长文本可滚动、无裁切、固定按钮不挤出可视区。
+- 来源：用户正式拍板方案 A（R214），个人隔离空间 `pspace_53f4db048c5f_default` 仓外隔离克隆 `artifacts/work-r214-sw-goal-anchor/repo`。背景：本会话目标胶囊历经 64 次 AI `session_goal_update` 全文覆写后，把用户最初设定的长期大方向「持续升级自检优化」在精简与合并插单中洗成单批次任务清单，切模型后 AI 误判目标完成提前关闭。主控验收把关退回唯一架构问题：胶囊弹层必须严格恪守用户已正式确认的派单 106-A（R36）只读约定，不得把原地编辑加回 GoalPanel。
+- 原始需求：把目标数据结构拆分为两层——AI 不可覆写的只读「原始目标」锚点 + AI 可迭代更新的「当前阶段计划」，从程序层面杜绝多轮目标调整把最初目标洗丢。目标文档保持 `version: 1` 无损兼容历史旧文档；新建目标同时锁存 `originalGoal = text`、`originalGoalSetAt = now`、`originalGoalSource = origin`；AI 更新只改当前阶段计划，工具 schema 仍严格只读 `{ text, changeNote }` 绝不暴露改写锚点参数；旧文档首次 AI 更新自动将修改前 `text` 冻结为锚点；仅用户本人经控制 RPC / Command Center 全屏编辑屏显式修订可更新锚点并留痕 history；全通道提示词/工具描述明确更新边界与完成前逐条核对原始目标。客户端严格分层：`GoalPanel` 胶囊弹层保持 R36 只读查看态（严格仅暂停/继续与清除两个正交按钮，零编辑入口），R214 仅新增双层只读展示；全部双字段手动编辑能力只承载于 Command Center 全屏编辑屏 `GoalEditScreen`（`GoalEditor` / `useGoalEditorState` / `GoalEditorFields`）。
 - 验收场景与真实宿主契约：
-  1. **共享契约与旧文档无损**：`GoalDoc` 新增可选 `originalGoal`（1–8000 字）、`originalGoalSetAt`（非负整数毫秒时间戳）、`originalGoalSource`（`user`/`ai`），历史旧文档缺省三字段仍合法读取不升版本；`goalControlInputSchema` 的 `action:"update"` 仅增加可选 `originalGoal`（trim 后非空、≤8000 字）供用户控制 RPC/面板手动修订，AI `session_goal_update` 的 `z.object({text,changeNote}).strict()` 保持不变，多传 `originalGoal`/`originalGoalSetAt` 等一律拒绝。history 条目可选记录 `originalGoal` 仅用于用户显式锚点修订留痕，旧条目无该字段兼容。
+  1. **共享契约与旧文档无损**：`GoalDoc` 新增可选 `originalGoal`（1–8000 字）、`originalGoalSetAt`（非负整数毫秒时间戳）、`originalGoalSource`（`user`/`ai`），历史旧文档缺省三字段仍合法读取不升版本；`goalControlInputSchema` 的 `action:"update"` 仅增加可选 `originalGoal`（trim 后非空、≤8000 字）供用户控制 RPC/Command Center 手动修订，AI `session_goal_update` 的 `z.object({text,changeNote}).strict()` 保持不变，多传 `originalGoal`/`originalGoalSetAt` 等一律拒绝。history 条目可选记录 `originalGoal` 仅用于用户显式锚点修订留痕，旧条目无该字段兼容。
   2. **服务端程序级硬锁定**：用户 `control set`、`/goal` 文本/离线回查与 AI `startVerified` 新建目标均写入三字段（用户来源 `user`、AI 自启来源 `ai`）；AI `updateVerified` 仅更新 `text` 与 AI history，已有锚点三字段原样保留，历史旧文档无 `originalGoal` 时首次 AI 更新冻结修改前 `existing.text` 为 `originalGoal`，`originalGoalSetAt = existing.createdAt ?? now`、`originalGoalSource = existing.origin ?? "user"`，此后多轮更新永不漂移；更新工具返回提示简短确认「已更新当前阶段计划，原始目标锚点保持锁定不变」。`clearExecutionFacts`/`scrubExecution`、暂停、恢复、跨 Provider 接力、关闭/归档均不删除或改写锚点三字段。
   3. **用户手动修订语义**：`control update` 显式传入非空 `originalGoal` 时更新锚点并刷新 `originalGoalSetAt = now`、`originalGoalSource = "user"`，history 末条保留新锚点全文与用户来源，默认 changeNote 可区分锚点修订；只传 `text` 未传 `originalGoal` 时已有锚点三字段原样保留且不刷新时间/来源；历史旧文档无锚点且旧单栏调用只传 `text` 时保持老语义不偷偷冻结，待用户显式补设或 AI 首次更新时再锁定。
   4. **全通道提示词与工具描述**：`shared/goal/prompt.ts` 导出统一 `goalBlock(doc: Pick<GoalDoc,"text"|"originalGoal">)`；异文（trim 后不等）输出只读 `<session-goal-original readonly="true">…</session-goal-original>` 置顶并保留既有 `<session-goal>…</session-goal>` 当前阶段计划，同文或旧文档仅输出一份 `<session-goal>` 并在规则中明确「已锁定为原始目标锚点」，避免重复消耗 token；`buildGoalModePrompt`、`buildGoalUpdateMessage`、`buildGoalStartMessage`、`buildGoalRelayMessage`、`buildGoalContinuationMessage` 五处全部单源复用 `goalBlock(doc)`；规则/工具描述明确 `session_goal_update` 仅更新当前阶段计划、无法改写原始目标锚点，调用 `session_goal_complete` 前必须先逐条核对不可变原始目标是否全部达成、不能只看阶段计划完成就关闭。派单 67 零裸斜杠目标命令字样守卫继续全过，用户正文原样透传。
-  5. **客户端查看态**：`client/goal/goal-view.ts` 新增只投影辅助 `goalOriginalText`/`goalOriginalDiffers`，既有胶囊标题、状态标签、槽位与外部消费者零改动；`client/goal/goal-panel.tsx` 在 `originalGoal` 存在且与 `text` 实质不同时，顶部独立带锁图标分区展示「原始目标（已锁定 · AI 不可改）」+ 下方「当前阶段计划」，两区各自官方 `<Markdown>` 渲染并保持行间清晰分隔；同文仅渲染一份正文并附轻标签「原始目标已锁定」；历史旧文档无 originalGoal 同样单份无损展示。
-  6. **客户端编辑态与分开保存**：R214 取代派单 106-A（R36）中「面板只读零编辑入口」的子口径（查看态 R36 官方 Markdown、派单 83 双态测高、派单 79 去除冗余「完成」均保留）。查看态提供「编辑」入口；同文初始默认单输入框同步编辑，提供开关「分开编辑原始目标与当前阶段计划」勾选展开后两块草稿继承同步文本；异文初始直接展示「原始目标（锚点）」「当前阶段计划」两块独立输入区。保存时仅用户实际修订锚点才向控制 RPC 传 `originalGoal`，只改阶段计划省略该字段且不刷新锚点三字段；原始目标修订/阶段计划保存分别落盘并写 history；失败经脱敏提示且保留双草稿，取消编辑丢弃草稿回查看态。
-  7. **真实 Edge 桌面 1280×800 + 手机 390×844**：真实 Microsoft Edge 挂载生产 `GoalPanel`/`goal-view` 经与生产一致 `useRpc`/`useAgent` 链路：桌面弹层异文双区顺序/锁标识/官方 Markdown 块级渲染/弹层不出 440 与视口；同文/旧文档仅一份 Markdown 内容且同文有轻标签；桌面异文双输入区分别改锚点与阶段计划保存后 `goalDoc.originalGoal`/`text`/`originalGoalSetAt`/`originalGoalSource`/history 分别正确；仅改阶段计划请求不带 `originalGoal` 且原锚点值/时间戳/AI 来源原样；同文单输入同步草稿展开分开编辑后分别保存。390×844 真实底部抽屉异文超长双区可纵向滚到底、尾部哨兵落在可视区、无横向溢出/无裁切；编辑态双长文本输入区由外层唯一 ScrollView 承担滚动，固定「取消编辑会话目标」「保存会话目标」按钮始终钉在可视区且不挤出，长文本保存完整无截断。
+  5. **GoalPanel 胶囊弹层严格 R36 只读（澄清最终边界）**：`mode` 严格仅 `"view" | "confirm-delete"`，移除任何 `enterEdit`/`cancelEdit`/`mode === "edit"`/编辑按钮/Pencil/原地输入区/开关；顶部查看态操作栏严格仅暂停/继续与清除两个正交按钮，R82 槽位变化关闭守卫恢复原条件，派单 79 冗余「完成」仍移除。R214 只在只读正文增加双层展示：异文时 `ScrollView` 内展示 `goal-original-section`（Lock 图标 +「原始目标（已锁定 · AI 不可改）」+ `<Markdown>{originalGoal}</Markdown>`）、`goal-stage-divider`、`goal-stage-section`（Target 图标 +「当前阶段计划」+ `<Markdown>{text}</Markdown>`）；同文时只渲染一份 Markdown 并附 `goal-anchor-badge`「原始目标已锁定」；历史旧文档无 `originalGoal` 时仅渲染 `<Markdown>{goal.text}</Markdown>`，与 `v0.8.20` 完全一致。`client/goal/goal-view.ts` 仅新增 `goalOriginalText`/`goalOriginalDiffers` 只投影辅助，既有胶囊标题、状态标签、槽位与外部消费者零改动。
+  6. **双字段手动编辑完全收敛于 Command Center `GoalEditScreen`**：保留 `useGoalEditorState`、`GoalEditorFields`、`GoalEditor`、`GoalEditScreen` 的全部 R214 能力——同文初始默认单输入框同步更新两字段草稿，可开启「分开编辑原始目标与当前阶段计划」开关展开两块并继承同步文本；异文直接展示「原始目标（锚点）」「当前阶段计划」两块独立输入区；仅用户实际修订锚点时才向控制 RPC 传 `originalGoal`，只改阶段计划省略该字段且不刷新锚点值/时间戳/来源；用户显式修订锚点刷新 `setAt/source=user` 并写 history；空白/纯空白锚点与空白阶段计划均禁用保存且零 RPC；SW-1 以 `baseText/baseOriginal` 双基线护草稿：远程 revision 更新时未修改双草稿静默同步并清提示，已修改双草稿均保留并显示温和中文提示，保存后提示清空；RPC 失败经 `[REDACTED]` 脱敏展示、双字段草稿完整保留且可重试。`GoalEditScreen` 使用唯一外层 `ScrollView`（`goal-edit-scroll`）+ 自动撑高双多行输入（`scrollEnabled=false`、无内部裁切），固定底部「保存目标」按钮与固定错误/远程提示区，桌面宽屏与 390×844 手机长文本滚动均按钮可见不溢出。
+  7. **真实 Microsoft Edge 双入口（桌面 1280×800 + 手机 390×844）**：真实 Edge `159.0.4402.78` 挂载生产 `GoalPanel` 与 `GoalEditScreen` 经与生产一致 `useRpc`/`useAgent` 链路：GoalPanel 桌面弹层/390×844 底部抽屉均严格 2 按钮、反向断言无编辑按钮/Pencil/输入框/开关；异文双区 Lock/Target/分隔线/双 Markdown 置顶、同文单份 `goal-anchor-badge`、旧文档单份裸 Markdown、长文滚到底无裁切无横溢按钮钉住；GoalEditScreen 桌面与手机均测同文默认同步+开关展开分开双输入、异文直接双输入、同时保存分别落盘写 history、仅改阶段计划请求不带 `originalGoal` 锚点三字段原样、仅改锚点携带 `originalGoal` 刷新时间来源、空白锚点拦截禁用保存零 RPC、SW-1 远程 revision 不影响未保存双草稿并可保存/未修改静默同步、RPC 失败脱敏且保留双草稿可重试；手机长文双字段随内容撑高由外层 ScrollView 滚到底、无内部裁切/横向溢出、固定保存按钮与脱敏错误始终在可视区。
 - 自动化验证：
   - `tests/goal/r214-original-anchor.test.ts` :: `R214 契约：GoalDoc 三个可选锚点字段无损兼容旧文档`
   - `tests/goal/r214-original-anchor.test.ts` :: `R214 正向主流程：用户 set 创建即锁存锚点`
@@ -3863,22 +3863,29 @@
   - `tests/goal/r214-original-anchor.test.ts` :: `R214 历史旧文档首次 AI 更新：冻结修改前的 existing.text 为锚点`
   - `tests/goal/r214-original-anchor.test.ts` :: `R214 用户手动修订原始目标：显式 originalGoal 刷新 setAt/source=user`
   - `tests/goal/r214-original-anchor.test.ts` :: `R214 scrubExecution/暂停/恢复/跨 Provider 接力`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面1280×800 查看态`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面查看态同文去重`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面编辑态异文双区`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面仅改当前阶段计划`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面同文编辑`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 手机390×844 查看态真实底部抽屉`
-  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 手机390×844 编辑态长文本`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面1280×800 GoalPanel只读`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalPanel同文/旧文档只读`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalPanel只读长文`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 手机390×844 GoalPanel真实底部抽屉只读`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 手机390×844 GoalPanel同文/旧文档只读`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalEditScreen同文默认同步编辑`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalEditScreen异文直接双输入`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalEditScreen仅改当前阶段计划`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalEditScreen仅修订原始目标锚点`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalEditScreen远程 revision 更新 SW-1`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 桌面 GoalEditScreen保存 RPC 失败`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 手机390×844 GoalEditScreen同文默认同步+分开编辑`
+  - `tests/r214-goal-anchor-browser.mjs` :: `R214 Edge 手机390×844 GoalEditScreen异文长文本`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：GoalPanel 查看态经官方 Markdown 渲染`
+  - `tests/ui-structure/goal.structure.test.tsx` :: `派单106-A：面板只读反向锁定`
+  - `tests/browser.mjs` :: `派单106-A G1: 目标面板顶部操作栏仅 2 个正交按钮`
+  - `tests/native-ui.mjs` :: `派单106-A N1: 查看态官方 Markdown 渲染`
   - `tests/goal/prompt.test.ts` :: `提示词零裸 /goal：全部构造器在干净输入下输出零 /goal 匹配`
-  - `tests/goal/markdown-format.test.ts` :: `派单106-A：session_goal_start / session_goal_update 工具描述接入极简 Markdown 排版规范`
-  - `tests/browser.mjs` :: `R78 真实无头浏览器：PC 目标胶囊悬停 title 收敛为极简短标题`
-  - `tests/native-ui.mjs` :: `派单106-A + R214 N1`
-- 说明：先红后绿证据在仓外 `artifacts/work-r214-sw-goal-anchor/logs/`（红基线：新增单测 0/7 通过、真实 Edge 新回归 0/7 通过；实现后单测 7/7、Edge 7/7、既有全部目标/结构/浏览器/原生测试零回归）。`package.json` 版本保持 `0.8.20`，仅追加 `test:r214-goal-anchor-browser` 并将新真实 Edge 回归接入 `verify:ui`；不新增依赖、不发版、不打 tag、不推 main、不安装或重载插件、不修改受保护 `scripts/**` 或 templates、不读写 secrets、不派生子会话。
+- 说明：**R36 既有边界零改动**：`tests/ui-structure/goal.structure.test.tsx`、`tests/browser.mjs`、`tests/native-ui.mjs` 相对基线 `341bd6b9` 逐字节零 diff，`REQUIREMENTS.md` 既有 REQ-01/REQ-05/REQ-36 等条目与旧绑定原样保留；胶囊弹层不提供任何编辑入口，双字段手动编辑仅在 Command Center `GoalEditScreen`。首轮误加回 GoalPanel 的编辑入口已在既有提交 `1656e0232491b5f6bddc9b37309be7b5d619d3dd` 之上普通追加返工提交收回，不改写历史、不 amend/rebase/强推。`package.json` 版本保持 `0.8.20`，仅 R214 新脚本接入 `verify:ui`；零新增依赖、不发版、不打 tag、不推 main、不安装或重载插件、不修改受保护 `scripts/**` 或模板母版、不读写 secrets、不派生子会话。
 
 ## 需求变更记录
 
-- `2026-12-29`（R214，个人隔离空间 `pspace_53f4db048c5f_default`，仓外隔离克隆 `artifacts/work-r214-sw-goal-anchor/repo`，分支 `feat/r214-goal-original-anchor`，基线 `origin/main = v0.8.20 = 341bd6b9779daa45d9ee62d32a684cb0216d66e1`，版本保持 `0.8.20`，仅推特性分支，不发版/不安装重载/不打 tag/不触碰 main/dev）：新增 **REQ-103**，落地方案 A。共享契约 `GoalDoc` 无损新增可选 `originalGoal/originalGoalSetAt/originalGoalSource` 与 history 可选 `originalGoal`；`goalControlInputSchema.update` 仅对用户开放可选 `originalGoal`，AI `session_goal_update` 保持 strict `{text,changeNote}`。引擎 `setGoalTransaction`/AI 自启/斜杠与离线回查新建即锁存锚点；`updateVerified` 只改 `text` 并保留锚点（旧文档首次 AI 更新冻结修改前 `text`、来源取 `origin??user`、时间取 `createdAt??now`），返回提示确认原始目标锚点保持锁定；`control update` 仅显式非空 `originalGoal` 才刷新锚点时间/来源=user 并记入 history，纯 `text` 保留原锚点，旧单栏调用保持老语义；执行事实清理/暂停/恢复/接力/关闭均不触碰锚点。`shared/goal/prompt.ts` 导出 `goalBlock(doc)` 单源供五通道复用：异文置顶 `<session-goal-original readonly="true">` + 保留 `<session-goal>`，同文/旧文档单份并明确锁定；规则/工具描述明确更新仅阶段计划与完成前逐条核对不可变原始目标，派单67零裸斜杠守卫保持。客户端 `goal-view.ts` 增只投影辅助且不改既有胶囊标题/状态标签/外部消费者；`goal-panel.tsx` 查看态双区/同文去重 Markdown，重新开放双层编辑（同文默认同步+开关展开分开，异文直接双输入），仅锚点实际修改才传 `originalGoal`，手机抽屉外层 ScrollView 滚动与固定取消/保存按钮经真实 Edge 390×844 验证。旧面板只读断言（goal.structure 4 处、browser G1/G3/G5/G7/G8/G10/R78 按钮数、native N1/N9/N13/固定按钮列表）按 R214 新契约同步为查看态只读+编辑入口，`reconcile` 编辑注入用例按只读锚点保留契约收紧为禁止旧阶段块只允许旧正文出现在只读锚点块。真实 Edge 新回归接入 `verify:ui`；先红后绿与全套门禁结果见仓外日志。
+- `2026-12-29`（R214 返工收口，主控验收把关退回唯一架构问题：不得推翻 R36 面板只读；同一隔离仓 `artifacts/work-r214-sw-goal-anchor/repo`、分支 `feat/r214-goal-original-anchor`，在 `1656e0232491b5f6bddc9b37309be7b5d619d3dd` 之上普通追加，基线仍 `v0.8.20 = 341bd6b9…`，版本保持 `0.8.20`，仅推特性分支）：**保留不动**已通过的服务端/共享契约/提示词/投影（`shared/goal/contracts.ts`、`shared/goal/prompt.ts`、`server/goal/engine.ts`、`server/goal/tools.ts`、`client/goal/goal-view.ts`、`tests/goal/r214-original-anchor.test.ts`）。**收回 UI 边界越位**：`client/goal/goal-panel.tsx` 的 `GoalPanel` 严格恢复 R36 只读——`mode` 仅 `"view" | "confirm-delete"`，删除面板内 `useGoalEditorState`/`enterEdit`/`cancelEdit`/编辑按钮/Pencil/输入框分支与 R82 额外编辑豁免，查看态严格仅暂停/继续+清除两正交按钮；完整保留 R214 只读双层展示（异文 Lock+「原始目标（已锁定 · AI 不可改）」+Markdown、分隔线、Target+「当前阶段计划」+Markdown；同文单份+`goal-anchor-badge`；旧文档无 `originalGoal` 仅裸 Markdown 同 v0.8.20）。**双字段手动编辑全部收敛于 Command Center `GoalEditScreen`**：保留同步/分开开关、异文双输入、仅改阶段不传 `originalGoal`、改锚点传 `originalGoal`、空白锚点禁用、SW-1 `baseText/baseOriginal` 远程护双草稿、失败脱敏保留双草稿；新增唯一外层 `goal-edit-scroll` ScrollView + 双多行输入随内容自动撑高（无内部裁切）+ 固定底部保存按钮/固定远程提示与脱敏错误区，优化桌面宽屏与 390×844 手机长文体验。**测试与文档回归**：`tests/ui-structure/goal.structure.test.tsx`、`tests/browser.mjs`、`tests/native-ui.mjs` 原样恢复 `341bd6b9`（相对基线零 diff）；既有 REQ-01/REQ-05/REQ-36 条目与旧绑定原样恢复零改动，R214 新需求/绑定完整收敛于本 REQ-103；`tests/r214-goal-anchor-browser.mjs` 重写为真实 Edge 13 项（桌面+390×844：GoalPanel 只读两按钮反向断言无编辑入口、异文双区只读、同文轻标签、旧文档兼容、长文滚动；GoalEditScreen 完整双字段交互流含 SW-1/失败/长文）；`tests/fixture.jsx` 增加 Command Center 响应式真实入口、`tests/browser-host.jsx` 保留 R214 写替身与自动撑高多行输入替身；`CHANGELOG.md` `## Unreleased` 同步纠正口径。全套门禁（typecheck、build:check、check-host-compile --managed-install、check-requirements、check-docs、check-log-sanitize、release-selftest、完整 npm test 含 verify:ui 全部真实 Edge runner）结果与截图见仓外 `logs/`，不入 Git。
 
 - `2026-12-29`（R204，个人隔离空间，仓外独立 worktree `artifacts/work-r204-sw-v0819/repo`，分支 `feat/r204-r205-sw-v0819`，基线 `72f0911a878f66685b33a338c88d3d1f7bd82994`，版本保持 `0.8.18`，仅推特性分支，不发版/不安装不重载/不打 tag/不触碰 main/dev）：**REQ-99 最终 active 范围为已答确认卡片只读回看 + 需求清单防覆盖七环 + staged 卡片当轮安全绑定**；块一主聊天本地图原位显示经初版与返工 r1 后仍未过 R2，加可行性调查确认宿主无公开图片渲染接口，用户裁决 v0.8.19 只发已过审部分，主聊天本地图整块撤出（共享拆分器、位置 RPC `session-workbench.chat.timeline.image.read`、ChatRichMarkdown/ChatTimelineImage、Web timeline 接管、三项 mdast 运行时依赖与专属测试全部移除），主聊天恢复整条原文交宿主 Markdown，原需求与延期原因原文保留于 **REQ-100（retired，延期至下一版“消息下方附图条”另开需求）**。最终保留新增自动化绑定 **30 条**（Vitest 23 = 防覆盖 15 + staged 8；UI 结构 5 = 已答回执 4 + 新增 v0.8.19 不接管剥离回归 1；真实 Edge 2 = choices-browser 桌面/手机已答回执）；撤出的主聊天看图专属测试 29 条不再计数。QA 旧扫描器为既有行为本轮不改。`package.json`/`package-lock.json`/版本/清单/发布脚本相对 v0.8.18 零 diff。**随后 R204/R132 母版同步（v0.8.19 发版前）**：按已晋升现行模板 `scripts/templates/`，以官方 `sync-gates.mjs --apply --repos session-workbench` 将 `shared/private-text-redaction.ts` 与 `tests/shared/path-redaction-vectors.json` 逐字节同步。**大小/SHA-256 均为 LF 规范 Git blob 口径（`git show <rev>:<path>` 原始字节复算，旧侧不取 CRLF 工作树检出字节）**：母版旧 `190,312B`/`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f` → 新 `300,767B`/`a9fc4d76ec8c6a8d0a1c81df5b0ec013699f26c8ef592fbf18f6aaaddda42379`；向量旧 `189,542B`/`dcb110af748cc42c63794c2e4fc6e9cf71c2c0580aa26a21a2a2e4971685524d` → 新 `619,511B`/`32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`（560→1892条）。另外8个对应脚本/daemon副本统一LF后逐字节同模板、Git canonical 无 diff；新母版19个导出名集合与旧版一致、typecheck/全部母版相关3802用例通过，仅更新既有 `tests/shared/fix-228m-master.test.ts` 硬编码向量数560→1892及REQ绑定标题（无生产适配代码）。`sync-gates --check` PASS，8项门禁全部exit0；先红后绿、8门禁与报告见 `report-r204-v0819.md` 剥离章及“母版同步”章。
 
