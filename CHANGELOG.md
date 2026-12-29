@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.0（2026-12-30）
 
 ### R225 session-workbench Wave 2B：纯 0.23.0 收敛与精简（目标 v0.9.0，开发期版本保持 `0.8.22`，仅功能分支）
 
