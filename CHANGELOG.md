@@ -2,6 +2,15 @@
 
 ## Unreleased（R221 Wave 2A，版本保持 `0.8.21`，仅特性分支 `feat/r221-0230-wave2a`）
 
+### R221 R1 集中返工：根治 5 项必修 MF-01～MF-05 + 收口 SG-01～SG-03（基于 `b00fc047` 普通追加）
+
+- **MF-01（D-C4）**：`recoverNullDrafts` 仅在时间线扫描确定完整后允许 TTL 清理；`throw`/`malformed`/`error`/`cursor_stuck` 等任何 `listRecentEntries` 不可用或不完整一律直接返回，保留过期的 null 暂存草稿/标记。
+- **MF-02（D-C4）**：删除预算原因窄白名单；`attemptFinalize` 对 failed/canceled 遇任意非确定完整读取（含 cursor_stuck/cursor_missing/malformed/error/throw/超时/预算）一律保留 staged drafts/marks 与 pending journal，绝不 `discardDraftsForTurn`/`markIgnored`；失败/取消终态持久化到 journal `terminalTurns`（有界32），只待后续完整读取确认后按终态收口 ignored。
+- **MF-03（D-C5）**：`ChoiceService` 对 delivery-probe 任意 `unknown`（page_limit/malformed/queue_error/unavailable/rejected/missing_turn/timeout/truncated 等）一律保留 pending/可重试并记录原因，绝不 `markFailed`/`send_failed`；旧 failed 重试遇 unavailable 的同 messageId 幂等重发兼容保留。
+- **MF-04（D-C1）**：0.23.0 `servicePaseo` 存在时需求 `live` 与 `requirement_upsert` 工具探针全部使用长命句柄；`remote-probe.ts` 新增 `withAbortableIoTimeout`，向 `agents.list` 传 AbortSignal 并在超时返回前先 abort 取消在途调用；严格 scoped 慢响应 3023ms 回归断言 handler/tool 返回时 `pendingAtReturn===0`、0 `Daemon client closed`/`Caller-scoped`，0.22.4 旧路径同样安全收敛。
+- **MF-05 + SG-02（S-C2）**：`readTurn` 首读恢复 `limit:200, wholeTurns:true` 默认首页，普通多轮小回合一次 RPC 即证明边界（pages yieldedPages=1、refetch 回退 refetchCalls=1），仅超大回合翻第2页；R89 F1a/F1b 精确收紧为 1 次 bounded RPC，F1c 为 1 次 turn 读 + 1 次投递就绪读，清除 limit1/10 旧断言。
+- **SG-01/SG-03**：failure-throttle Map 增加 `maxKeys` 默认128 LRU 有界淘汰；GoalEngine 离线回查/回合前/回合后成功完整读取补 `recovered`，清除状态并各输出恰一条恢复摘要。既有 R110/R117/R162-R2-M1/SW-S1 测试随新契约同步收紧为 pending 保护、不完整保留现场及真实 before 竞态，其余断言与脱敏/幂等保护零退化。
+
 ### R221 Wave 2A：Paseo 0.23.0 双轨兼容彻底根治后台作用域、15 处有界分页、异步批注挂载与日志卫生
 
 - **D-C1/D-C6/S-C1 服务身份单源**：`index.server.ts` 最外层解析 `server.paseo` 并一次性注入目标/需求/choices/qa/chat-image/annotations 全部长命子系统；0.23.0 立即启动观察/扫描/待发恢复，不注册不启动 `goalWakeRpc`/`wake-bootstrap` 自连，RPC/hook 绝不再 `bind(context.paseo)` 或把调用者作用域带出 handler；0.22.4 无 `server.paseo` 时完整保留旧回退，已绑定句柄不被后续 RPC 覆写。批注归档 sweep 使用注入服务并纳入 dispose 等待。

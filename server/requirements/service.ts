@@ -51,7 +51,7 @@ import {
 } from "../../shared/requirements.ts";
 import { RequirementStore } from "./store.ts";
 import { SANITIZE_MAX_LENGTH } from "../../shared/sanitize.ts";
-import { probeRequirementChildren, withIoTimeout } from "../goal/remote-probe.ts";
+import { probeRequirementChildren, withAbortableIoTimeout } from "../goal/remote-probe.ts";
 import type { GoalPaseoApi } from "../goal/engine.ts";
 
 /** 单会话有效/历史总条数上限（含已取消）；编号永不复用，取消不删除。 */
@@ -836,7 +836,11 @@ export class RequirementService {
     let timedOut = false;
     let probe: Awaited<ReturnType<typeof probeRequirementChildren>>;
     try {
-      probe = await withIoTimeout(probeRequirementChildren(paseo, agentId), REQUIREMENT_LIVE_PROBE_TIMEOUT_MS, "requirement live probe timeout");
+      probe = await withAbortableIoTimeout(
+        REQUIREMENT_LIVE_PROBE_TIMEOUT_MS,
+        "requirement live probe timeout",
+        signal => probeRequirementChildren(paseo, agentId, { signal }),
+      );
     } catch {
       timedOut = true;
       probe = { children: [], observation: { directoryOk: false, localComplete: false, remotes: [] } };

@@ -194,7 +194,7 @@ test("R117 M-01 重复/待定回执统一识别：outcome_unknown/key_conflict/d
   }
 });
 
-test("R117 M-01 外发抛 key_conflict 且时间线只有 rejected/无 turnId → 绝不判 delivered，保留可重试 failed", { timeout: 5000 }, async () => {
+test("R117 M-01/R221 R1 MF-03 外发抛 key_conflict 且时间线只有 rejected/无 turnId → 绝不判 delivered/send_failed，保留可重试 pending", { timeout: 5000 }, async () => {
   for (const variant of [
     { name: "无 turnId wire 投影", options: { turnId: null } as any },
     { name: "显式 rejected", options: { turnId: "turn-rejected-x", entry: { outcome: "rejected" } } as any },
@@ -213,11 +213,11 @@ test("R117 M-01 外发抛 key_conflict 且时间线只有 rejected/无 turnId �
     });
     try {
       const out = await service.submit("a1", "c-1", "send_selected", ["opt-a"]);
-      assert.equal(out.state, "send_failed", `${variant.name}: rejected/无回合记录绝不补记 sent`);
+      assert.equal(out.state, "sending", `${variant.name}: rejected/无回合记录属 unknown，保留 pending 发送中，绝不补记 sent 或伪失败`);
       assert.equal(sendCalls, 1, `${variant.name}: 核对不明不得在同一次提交中自动重发`);
       const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
-      assert.equal((persisted as any).delivery, "failed");
-      assert.equal(persisted.sendFailed, true);
+      assert.equal((persisted as any).delivery, "pending");
+      assert.equal(persisted.sendFailed, false);
     } finally {
       await service.dispose();
       console.warn = originalWarn;

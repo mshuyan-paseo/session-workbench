@@ -1098,12 +1098,12 @@ test("R89-R3 R2-F1a 冷启动真实 limit:1/wholeTurns 尾页只含 B：旧 A �
     assert.equal(rt.seenTurnSeq.has("A"), false, "陈旧事件不分配/污染内存回合序");
     assert.equal(rt.latestCommittedTurnSeq, 0);
     assert.equal(managedSends(host).length, 1, "无重复发送");
-    // R221：统一 bounded reader 首次仍以 limit:1/wholeTurns 取最新整轮 B；未见目标 A 时用 before
-    // 游标跨页读取，完整读到 A 严格早于 B 后零写盘拒收，不再使用旧 limit:10 宽页补丁。
-    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
-    const olderPages = host.refetchCalls.filter(call => call.options.direction === "before" && call.options.limit === 1 && call.options.wholeTurns === true);
-    assert.ok(olderPages.length >= 1, "统一 bounded reader 以 before 游标跨页读到旧回合 A");
-    assert.equal(host.refetchCalls.some(call => call.options.direction === "tail" && call.options.limit === 10), false, "不再使用旧 limit:10 宽页补丁");
+    // R221 R1 MF-05/SG-02：统一 bounded reader 首页一次 limit:200/wholeTurns 即带回 B 与更早 A 边界，
+    // 严格 1 次 RPC 数学证明 A 严格早于 B 后零写盘拒收；不再有 limit:1 两页退化或旧 limit:10 补丁。
+    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 200, wholeTurns: true });
+    assert.equal(host.refetchCalls.length, 1, "ordinary multi-turn cold-late check is exactly one bounded RPC");
+    assert.equal(host.refetchCalls.some(call => call.options.direction === "before"), false, "complete first page needs no before continuation");
+    assert.equal(host.refetchCalls.some(call => call.options.limit === 1 || call.options.limit === 10), false, "no legacy limit:1/limit:10 call shapes");
     assert.equal(host.refetchCalls.every(call => call.agentId === "a"), true);
   } finally { await second.engine.dispose(); await second.tx.dispose(); }
 });
@@ -1143,10 +1143,10 @@ test("R89-R3 R2-F1b 冷启动后同进程已先打开新 B，旧 A 首次迟到�
     assert.equal(rt.seenTurnSeq.has("A"), false, "陈旧 A 不进入 seenTurnSeq");
     assert.equal(managedSends(host).length, 0);
     assert.deepEqual(host.withdrawCalls, []);
-    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
-    const olderPages = host.refetchCalls.filter(call => call.options.direction === "before" && call.options.limit === 1 && call.options.wholeTurns === true);
-    assert.ok(olderPages.length >= 1, "统一 bounded reader 通过 before 跨页确认旧 A 早于锚点 B");
-    assert.equal(host.refetchCalls.some(call => call.options.limit === 10), false, "不再使用旧 limit:10 宽页补丁");
+    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 200, wholeTurns: true });
+    assert.equal(host.refetchCalls.length, 1, `openTurnId=B anchor check is exactly one bounded RPC: ${JSON.stringify(host.refetchCalls)}`);
+    assert.equal(host.refetchCalls.some(call => call.options.direction === "before"), false, "first page carries both B anchor and older A boundary");
+    assert.equal(host.refetchCalls.some(call => call.options.limit === 1 || call.options.limit === 10), false, "no legacy limit:1/limit:10 call shapes");
   } finally { await second.engine.dispose(); await second.tx.dispose(); }
 });
 
@@ -1181,8 +1181,11 @@ test("R89-R3 R2-F1c 已通过 before 见过的新回合 C（seenSeq=2 > committe
     assert.equal(rt.openTurnId, null);
     assert.equal(rt.finishedTurnIds.has("C"), true);
     assert.equal(rt.latestCommittedTurnSeq, 2, "成功提交后才推进 committed 到 C 的序号");
-    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 1, wholeTurns: true });
-    assert.equal(host.refetchCalls.some(call => call.options.limit === 10), false, "seenSeq 已知的在线新回合零额外宽页请求");
+    assert.deepEqual(host.refetchCalls[0]?.options, { direction: "tail", limit: 200, wholeTurns: true });
+    assert.equal(host.refetchCalls.length, 2, `seenSeq-known online new turn uses one bounded turn read + one bounded delivery readiness read: ${JSON.stringify(host.refetchCalls)}`);
+    assert.deepEqual(host.refetchCalls[1]?.options, { direction: "tail", limit: 30, wholeTurns: false });
+    assert.equal(host.refetchCalls.some(call => call.options.direction === "before"), false, "ordinary online new turn needs no before continuation");
+    assert.equal(host.refetchCalls.some(call => call.options.limit === 1 || call.options.limit === 10), false, "no legacy limit:1/limit:10 call shapes");
     // 尾页延迟时 hostReadyForDelivery 仍按既有投递安全闸不抢发；待 timeline 追上 C 后正常 reconcile 只续跑一次。
     assert.equal(managedSends(host).length, 1, "尾页尚未追上时不基于陈旧宿主事实抢发");
     host.append("a", delayedCEntries);

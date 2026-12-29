@@ -241,6 +241,7 @@ export interface GoalHostClient {
     list(options: {
       filter?: { labels?: Record<string, string>; includeBackground?: boolean };
       page?: { limit: number; cursor?: string };
+      signal?: AbortSignal;
     }): Promise<{ entries: ReadonlyArray<{ agent: { id?: string; status?: string; labels?: Readonly<Record<string, string>> | null } }>; pageInfo?: { hasMore?: boolean; nextCursor?: string | null } }>;
   };
   dispose?: () => Promise<void> | void;
@@ -279,6 +280,7 @@ export interface GoalPaseoApi {
       filter?: { labels?: Record<string, string>; includeBackground?: boolean; includeArchived?: boolean };
       page?: { limit: number; cursor?: string };
       subscribe?: Record<string, never>;
+      signal?: AbortSignal;
     }): Promise<{
       entries: ReadonlyArray<{ agent: GoalAgentListItem }>;
       pageInfo: { hasMore: boolean; nextCursor?: string | null };
@@ -1552,6 +1554,8 @@ export class GoalEngine {
           return false;
         }
       }
+      this.failureThrottle.recovered("goal:offline:read", "目标引擎离线目标回查已恢复");
+      this.failureThrottle.recovered("goal:offline:budget", "目标引擎离线目标回查已恢复（预算已充足）");
       let users = 0; let cut = 0;
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         if (entries[i]?.item?.type === "user_message" && ++users >= this.offlineLookbackUsers) { cut = i; break; }
@@ -1838,6 +1842,7 @@ export class GoalEngine {
         this.failureThrottle.failure("goal:turn-before", "目标引擎回合前时间线读取不完整（降级跳过本轮前处理）", read.reason ?? "truncated");
         return;
       }
+      this.failureThrottle.recovered("goal:turn-before", "目标引擎回合前时间线读取已恢复");
       const entries = read.entries;
       const text = lastUserMessageText(entries);
       const command = text === null ? null : parseGoalCommand(text);
@@ -1973,6 +1978,7 @@ export class GoalEngine {
         );
         return;
       }
+      this.failureThrottle.recovered("goal:turn-after", "目标引擎回合后时间线读取已恢复");
       // R89-R3：seenSeq 已知且未在入口淘汰的回合由内存序证明不旧（含 C 已 before 但 tail 暂未追上的在线新回合），
       // 直接免于冷启动歧义核查；未见过的回合若 observed.latest===event，则宿主权威证实它就是最新整轮（双丢 hook 的新 B）。
       const observedIsLatest = event.turnId !== null && observed.latestTurnId === event.turnId;
@@ -2013,6 +2019,13 @@ export class GoalEngine {
       if (coldAmbiguous && event.turnId !== null) {
         const openAnchor = rt0.openTurnId;
         if (openAnchor !== null && openAnchor !== event.turnId && observed.latestTurnId === openAnchor) {
+          // R221 R1 MF-05: the default 200-row first page usually already carries both the anchor
+          // and the strictly older late event. Prove staleness from the observed rows without a
+          // redundant wider read; only a genuinely missing boundary needs the extra scan.
+          if (this.persistedTurnIsNewer(observed.rawEntries, event.turnId, openAnchor)) {
+            this.dropStaleTerminal(rt0, event.turnId);
+            return;
+          }
           const wider = await loadWiderEntries(event.turnId, openAnchor);
           if (this.disposed) return;
           if (this.widerTailProvesStale(wider, event.turnId, openAnchor, event.outcome?.kind, rt0.sending === null && rt0.preAuth === null)) {

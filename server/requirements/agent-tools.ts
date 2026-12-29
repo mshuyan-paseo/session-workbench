@@ -120,6 +120,8 @@ const upsertInputSchema = z.object({
 
 export function createRequirementTools(
   ensureService: (paseo: AgentToolContext["paseo"]) => Promise<RequirementService>,
+  /** R221 R1 MF-04: 0.23.0+ long-lived server.paseo; async probes must never retain the RPC/agent-call scoped context. */
+  getLongLivedPaseo?: () => AgentToolContext["paseo"] | undefined,
 ): AgentToolDefinition[] {
   const listTool = defineAgentTool({
     name: REQUIREMENT_LIST_TOOL,
@@ -150,10 +152,11 @@ export function createRequirementTools(
     async execute(input, context) {
       try {
         const service = await ensureService(context.paseo);
+        const probePaseo = getLongLivedPaseo?.() ?? context.paseo;
         // r3-3：不在锁外预检/预探查；把探查回调交给 service，在 per-agent 串行写事务内基于最终结果按需取新鲜观察。
         // 仍满足 r2-1：无开工目标、无 UUID 暂不开工引用或目标 userPriority 时零探查 RPC。
         const result = await service.upsert(context.agent.id, input.items, {
-          probeGuardObservation: () => probeRequirementChildren(context.paseo, context.agent.id),
+          probeGuardObservation: () => probeRequirementChildren(probePaseo, context.agent.id),
         });
         return successResult({ ...result });
       } catch (error) {

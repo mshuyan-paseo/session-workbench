@@ -63,6 +63,8 @@ export interface QaJournal {
   baselineEstablished: boolean;
   activeTurnId: string | null;
   pendingTurns: string[];
+  /** R221 R1 MF-02: terminal failed/canceled outcomes observed while timeline evidence was incomplete. */
+  terminalTurns?: Record<string, "failed" | "canceled">;
   updatedAt: number;
 }
 

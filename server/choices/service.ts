@@ -627,11 +627,14 @@ export class ChoiceService {
           const promoted = await this.promoteSent(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission, { suppressNotify: attempt.stageOneNotified });
           return promoted.view;
         }
-        if (probe.status === "unknown" && probe.reason === "page_limit") {
-          this.warnUnknownPending(agentId, cardId, probe.reason, probe.error);
+        if (probe.status === "unknown") {
+          // R221 R1 MF-03: ANY unknown probe outcome (page_limit/malformed/queue_error/unavailable/
+          // rejected/missing_turn/timeout/...) is not evidence of failure. Keep the durable pending
+          // submission for a later authoritative check and never manufacture send_failed.
+          this.warnUnknownPending(agentId, cardId, probe.reason ?? "unknown", probe.error);
           return pendingView;
         }
-        this.warnRecoveryFailure(agentId, cardId, probe.status === "unknown" ? probe.error : error);
+        this.warnRecoveryFailure(agentId, cardId, error);
       }
       this.warnSendFailure(agentId, cardId, error);
       const failed = await this.markFailed(agentId, cardId, pendingSubmission.messageId, card, pendingSubmission);
@@ -1718,17 +1721,14 @@ export class ChoiceService {
         finalView = await this.deliverAndFinalize(agentId, cardId, freshCard, freshSubmission, attempt);
         return;
       }
-      if (probe.status === "unknown" && probe.reason === "page_limit") {
-        // Budget exhaustion/truncated scan: keep durable pending and surface the reason; a later
-        // reconciliation/restart can settle it. Never manufacture a user-visible failed state.
-        this.warnUnknownPending(agentId, cardId, probe.reason, probe.error);
+      if (probe.status === "unknown") {
+        // R221 R1 MF-03: all unknown probe reasons keep durable pending and surface the reason;
+        // only legacy failed retry + transient unavailable was already retried above.
+        this.warnUnknownPending(agentId, cardId, probe.reason ?? "unknown", probe.error);
         finalView = deriveChoiceCardView(freshCard, Date.now(), false);
         return;
       }
-      this.warnRecoveryFailure(agentId, cardId, probe.error);
-      const failed = await this.markFailed(agentId, cardId, expectedMessageId, freshCard, freshSubmission);
-      if (failed.changed && !attempt.stageOneNotified) this.notifyChanged(agentId);
-      finalView = failed.view;
+      // All probe outcomes are handled above (delivered/queued/absent/unknown); no fall-through failure.
     } catch (error) {
       if (!this.disposed) {
         this.warnRecoveryFailure(agentId, cardId, error);

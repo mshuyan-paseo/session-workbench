@@ -78,7 +78,7 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
       const disabled = new Set(request.capabilities?.disabledTools ?? []);
       const tools = request.capabilities?.tools === false
         ? []
-        : createRequirementTools(ensure).filter(tool => !disabled.has(tool.name));
+        : createRequirementTools(ensure, () => options.paseo).filter(tool => !disabled.has(tool.name));
       const prompt = request.capabilities?.appendSystemPrompt === false
         ? undefined
         : buildRequirementChecklistPrompt(tools.map(tool => tool.name));
@@ -151,7 +151,7 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
       (await ensure(context.paseo)).control(input),
     /** R174：面板挂载时一次性读取实时副行事实（只读；无轮询、无 metadata 写入）。 */
     live: async (input: RequirementLiveInput, context: PluginHandlerContext): Promise<RequirementLiveFacts> =>
-      (await ensure(context.paseo)).live(input.agentId, context.paseo),
+      (await ensure(context.paseo)).live(input.agentId, options.paseo ?? context.paseo),
     /** 目标模式联动只读面（派单 77 R24）：index.server.ts 接入 GoalEngine.getOpenRequirements。 */
     openItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
       (await ensure(paseo)).openItems(agentId),

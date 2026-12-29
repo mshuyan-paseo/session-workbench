@@ -620,7 +620,7 @@ test("R162-08B timeline-only 恢复兜底：staged 标记缺失但 journal 待�
   }
 });
 
-test("R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立即清理 staged marks/未配对 drafts、标 ignored 并清 journal，恢复可读后 recoverAll 不得补亮假条目", async () => {
+test("R162-r2-M1/R221 R1 MF-02 failed/canceled 终态遇 timeline.refetch 首次抛错：不完整证据 fail-closed 保留现场不清理；恢复可读后仅凭记住的终态收口 ignored、清 journal 且不得补亮假条目", async () => {
   for (const outcomeKind of ["failed", "canceled"] as const) {
     const archiveRoot = mkdtempSync(join(tmpdir(), `sw-r162-r2-m1-${outcomeKind}-`));
     const now = 2_770_000_000_000;
@@ -651,28 +651,22 @@ test("R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立�
       h.paseo.setTimelineFailure(new Error("timeline temporarily unavailable"));
       await h.turnAfter("a1", turnId, { kind: outcomeKind });
       const archive = new QaArchive(archiveRoot);
-      const terminalReached = await waitUntil(async () => {
-        const stagedNow = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
-        if ((stagedNow?.marks.length ?? 0) !== 0 || (stagedNow?.drafts.length ?? 0) !== 0) return false;
-        const accountedNow = await archive.isTurnAccounted("a1", turnId);
-        if (accountedNow.ignored !== true || accountedNow.committed !== false) return false;
-        const journalNow = await archive.loadJournal("a1");
-        return !(journalNow?.pendingTurns.includes(turnId) ?? false);
-      });
-      assert.equal(terminalReached, true, `${outcomeKind}: 终态清理必须在有界时间内完成 staged + archive ignored + journal 完整落定`);
-
+      // R221 R1 MF-02: throw is NOT a budget-only exception. Unknown evidence must preserve every
+      // staged draft/mark and journal entry; terminal outcome is remembered for later complete read.
       let meta = h.paseo.metadataOf("a1");
-      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: timeline 暂不可读也必须立即终态收口，零 QA 主题`);
+      assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: timeline 暂不可读不得补亮 QA 主题`);
       const stagedAfter = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
-      assert.equal(stagedAfter?.marks.length ?? 0, 0, `${outcomeKind}: 必须立即清理本回合 staged marks`);
-      assert.equal(stagedAfter?.drafts.length ?? 0, 0, `${outcomeKind}: 必须立即清理无成功配对的 staged drafts`);
+      assert.equal(stagedAfter?.marks.length ?? 0, 1, `${outcomeKind}: 不完整读取必须保留本回合 staged marks`);
+      assert.equal(stagedAfter?.drafts.length ?? 0, 1, `${outcomeKind}: 不完整读取必须保留 staged draft`);
       let accounted = await archive.isTurnAccounted("a1", turnId);
-      assert.equal(accounted.ignored, true, `${outcomeKind}: 必须立即 archive.markIgnored`);
+      assert.equal(accounted.ignored, false, `${outcomeKind}: 不完整读取绝不 archive.markIgnored`);
       assert.equal(accounted.committed, false, `${outcomeKind}: 绝不能标 committed`);
-      const journalAfter = await archive.loadJournal("a1");
-      assert.equal(journalAfter?.pendingTurns.includes(turnId) ?? false, false, `${outcomeKind}: 必须清理 pending turn journal`);
+      let journalAfter = await archive.loadJournal("a1");
+      assert.equal(journalAfter?.pendingTurns.includes(turnId) ?? false, true, `${outcomeKind}: 必须保留 pending turn journal 待恢复`);
+      assert.equal(journalAfter?.terminalTurns?.[turnId], outcomeKind, `${outcomeKind}: 终态 failed/canceled 记忆持久化供完整读取后收口`);
 
-      // 稍后 timeline 恢复可读并触发恢复扫描：旧实现会把 failed/canceled 阶段暂存的 completed mark 行误当完成回合补亮。
+      // 稍后 timeline 恢复可读并触发恢复扫描：仅凭记住的失败/取消终态收口 ignored，
+      // 即使 timeline 含 completed 工具行与部分正文，也绝不当完成回合补亮。
       h.paseo.setTimelineFailure(null);
       await h.qa.recoverAll();
       await sleep(NEGATIVE_OBSERVATION_MS); // 负向观察窗：恢复可读并 recoverAll 后仍不得补亮假条目
@@ -680,10 +674,15 @@ test("R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立�
       assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, `${outcomeKind}: recoverAll 后仍零 QA`);
       assert.equal(projectQaReview(meta[QA_TOPICS_METADATA_KEY], "a1", now), null, `${outcomeKind}: 零未读/零待选`);
       assertPillHidden(meta, "a1", now);
-      assert.equal(parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1")?.marks.length ?? 0, 0, `${outcomeKind}: 恢复后 staged marks 仍为 0`);
+      const cleaned = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+      assert.equal(cleaned?.marks.length ?? 0, 0, `${outcomeKind}: 完整读取确认终态后 staged marks 清零`);
+      assert.equal(cleaned?.drafts.length ?? 0, 0, `${outcomeKind}: 完整读取确认终态后 staged drafts 清零`);
       accounted = await archive.isTurnAccounted("a1", turnId);
-      assert.equal(accounted.ignored, true, `${outcomeKind}: 恢复后仍为 ignored`);
+      assert.equal(accounted.ignored, true, `${outcomeKind}: 完整读取后按记住的终态标 ignored`);
       assert.equal(accounted.committed, false);
+      journalAfter = await archive.loadJournal("a1");
+      assert.equal(journalAfter?.pendingTurns.includes(turnId) ?? false, false, `${outcomeKind}: 收口后清理 pending journal`);
+      assert.equal(journalAfter?.terminalTurns?.[turnId], undefined, `${outcomeKind}: 收口后清除终态记忆`);
     } finally {
       await h.dispose();
       rmSync(archiveRoot, { recursive: true, force: true });

@@ -164,6 +164,9 @@ test("S-03 有界超时与失败回写：挂死 send 在超时内返回 send_fai
       if (mode === "late-reject") return new Promise<void>((_, reject) => { setTimeout(() => reject(new Error("late socket reset")), 80); });
     },
     sendTimeoutMs: 40,
+    // R221 R1 MF-03: a hung send only becomes failed when the delivery probe confirms absent;
+    // unknown/unavailable probe results stay pending instead of manufacturing send_failed.
+    probeDelivery: async () => ({ status: "absent" }),
   });
   try {
     const startedAt = Date.now();

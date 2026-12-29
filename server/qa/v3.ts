@@ -139,9 +139,9 @@ interface Docs {
 }
 
 type TimelineRead =
-  | { status: "found"; entries: unknown[] }
-  | { status: "not_found" }
-  | { status: "unknown"; reason: string };
+  | { status: "found"; entries: unknown[]; complete: true }
+  | { status: "not_found"; complete: true }
+  | { status: "unknown"; reason: string; complete: false };
 
 interface RetryState {
   attempt: number;
@@ -180,11 +180,6 @@ const QA_RECENT_MAX_ENTRIES = 2000;
 const QA_RECENT_MAX_BYTES = 32 * 1024 * 1024;
 const QA_RECOVERY_BASE_SWEEP_MS = 15_000;
 const QA_RECOVERY_MAX_SWEEP_MS = 120_000;
-
-function isBudgetIncompleteReason(reason: string | undefined): boolean {
-  return reason === "page_limit" || reason === "entries_limit" || reason === "bytes_limit"
-    || reason === "time_limit" || reason === "aborted" || reason === "truncated";
-}
 
 function metaOf(topic: QaTopic): QaTopicMeta {
   return {
@@ -555,6 +550,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         version: 1 as const, agentId, baselineEstablished: true,
         activeTurnId,
         pendingTurns: [...pending].slice(-32),
+        ...(existing?.terminalTurns ? { terminalTurns: { ...existing.terminalTurns } } : {}),
         updatedAt: now(),
       };
       await archive.saveJournal(agentId, journal);
@@ -565,21 +561,53 @@ export function createQaV3Handlers(options: QaV3Options) {
     try {
       const existing = await archive.loadJournal(agentId);
       if (!existing) return;
-      if (!existing.pendingTurns.includes(turnId)) return;
-      existing.pendingTurns = existing.pendingTurns.filter(id => id !== turnId);
+      const hadPending = existing.pendingTurns.includes(turnId);
+      const hadTerminal = Boolean(existing.terminalTurns && Object.hasOwn(existing.terminalTurns, turnId));
+      if (!hadPending && !hadTerminal) return;
+      if (hadPending) existing.pendingTurns = existing.pendingTurns.filter(id => id !== turnId);
+      if (hadTerminal && existing.terminalTurns) {
+        delete existing.terminalTurns[turnId];
+        if (Object.keys(existing.terminalTurns).length === 0) delete existing.terminalTurns;
+      }
       if (existing.activeTurnId === turnId) existing.activeTurnId = null;
       existing.updatedAt = now();
       await archive.saveJournal(agentId, existing);
     } catch { /* non fatal */ }
   };
 
+  /**
+   * R221 R1 MF-02: remember a failed/canceled terminal observation without touching staged
+   * evidence while the timeline read is incomplete. Recovery only finalizes it once complete
+   * evidence is available, so a later readable completed tool row can never masquerade as a
+   * completed turn or leave an ambiguous failed/canceled draft to be mis-promoted.
+   */
+  const rememberTerminalTurnOutcome = async (agentId: string, turnId: string, outcome: "failed" | "canceled"): Promise<void> => {
+    try {
+      const existing = await archive.loadJournal(agentId);
+      const terminalTurns: Record<string, "failed" | "canceled"> = { ...(existing?.terminalTurns ?? {}), [turnId]: outcome };
+      const keys = Object.keys(terminalTurns);
+      while (keys.length > 32) {
+        const oldest = keys.shift();
+        if (oldest !== undefined) delete terminalTurns[oldest];
+      }
+      const journal = existing ?? {
+        version: 1 as const, agentId, baselineEstablished: true, activeTurnId: null, pendingTurns: [], updatedAt: now(),
+      };
+      journal.terminalTurns = terminalTurns;
+      journal.updatedAt = now();
+      await archive.saveJournal(agentId, journal);
+    } catch (error) {
+      warn("问答失败回合终态暂存标记写入失败（非致命）", error);
+    }
+  };
+
   const readTurnEntries = async (agentId: string, turnId: string): Promise<TimelineRead> => {
     const paseo = paseoRef;
-    if (!paseo) return { status: "unknown", reason: "unbound" };
+    if (!paseo) return { status: "unknown", reason: "unbound", complete: false };
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { timeline = undefined; }
     if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) {
-      return { status: "unknown", reason: "unavailable" };
+      return { status: "unknown", reason: "unavailable", complete: false };
     }
     try {
       // R221 D-C4: collect the complete target turn across every bounded page. Never return
@@ -592,11 +620,13 @@ export function createQaV3Handlers(options: QaV3Options) {
         timeoutMs: QA_TURN_TIMEOUT_MS,
       });
       if (read.complete) {
-        return read.entries.length > 0 ? { status: "found", entries: [...read.entries] } : { status: "not_found" };
+        return read.entries.length > 0
+          ? { status: "found", entries: [...read.entries], complete: true }
+          : { status: "not_found", complete: true };
       }
-      return { status: "unknown", reason: read.reason ?? "truncated" };
+      return { status: "unknown", reason: read.reason ?? "truncated", complete: false };
     } catch {
-      return { status: "unknown", reason: "throw" };
+      return { status: "unknown", reason: "throw", complete: false };
     }
   };
 
@@ -618,10 +648,6 @@ export function createQaV3Handlers(options: QaV3Options) {
         maxBytes: QA_RECENT_MAX_BYTES,
         timeoutMs: QA_TURN_TIMEOUT_MS,
       });
-      if (scan.pages === 0 && scan.reason && scan.reason !== "unavailable") {
-        // Transport/malformed failures are treated like the old null (recoverNullDrafts must not destroy).
-        if (scan.reason === "throw" || scan.reason === "malformed" || scan.reason === "error" || scan.reason === "cursor_stuck" || scan.reason === "cursor_missing") return null;
-      }
       return {
         entries: scan.entries,
         complete: scan.complete,
@@ -983,6 +1009,23 @@ export function createQaV3Handlers(options: QaV3Options) {
     } catch (error) { warn("清理孤儿暂存草稿失败（非致命）", error); }
   };
 
+  /** MF-02: clean a failed/canceled turn only after a complete read confirms its remembered terminal outcome. */
+  const finalizeRememberedTerminal = async (
+    agentId: string,
+    turnId: string,
+    draftsForTurn: QaStagedDoc["drafts"],
+    marksForTurn: QaStagedDoc["marks"],
+  ): Promise<CommitOutcome> => {
+    const draftIds = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null).map(d => d.cardId);
+    const markIds = marksForTurn.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId);
+    if (draftIds.length > 0 || markIds.length > 0) {
+      await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
+    }
+    try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+    await clearPendingTurnJournal(agentId, turnId);
+    return { status: "ignored", turnId };
+  };
+
   const attemptFinalize = async (
     agentId: string,
     turnId: string,
@@ -1016,33 +1059,30 @@ export function createQaV3Handlers(options: QaV3Options) {
 
     let entries: unknown[];
     if (opts.entriesOverride) {
+      if (opts.entriesComplete === false) return { status: "unknown" };
       entries = opts.entriesOverride;
     } else {
       const read = await readTurnEntries(agentId, turnId);
-      if (read.status !== "found") {
-        // R221 D-C4: incomplete evidence caused by the protected page/row/byte/time budget must
-        // never trigger destructive cleanup or ignored archival, even for failed/canceled turns.
-        if (read.status === "unknown" && isBudgetIncompleteReason(read.reason)) {
-          return { status: "unknown" };
-        }
+      if (read.status !== "found" || read.complete !== true) {
+        // R221 R1 MF-02: ANY not-definitively-complete read (throw/malformed/error/cursor_stuck/
+        // cursor_missing/budget/timeout/etc.) is fail-closed for failed/canceled turns. Preserve
+        // staged drafts/marks and remember the terminal outcome; cleanup is only allowed after a
+        // later complete read, never from unknown evidence.
         if (outcomeKind !== "completed") {
-          // R162-r2 M1：failed/canceled/aborted 已落定且 timeline 暂时不可读/未找到时，无法确认任何成功卡证据；
-          // 必须立即终态收口本回合/null 的 staged marks 与未配对 drafts、标 ignored 并清 pending journal，
-          // 绝不提前 return 留给后续 recoverAll 把残留 completed 工具行误当完成回合补亮假条目。
-          const draftIds = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null).map(d => d.cardId);
-          const markIds = marksForTurn.filter(m => m.turnId === turnId || m.turnId === null).map(m => m.markId);
-          if (draftIds.length > 0 || markIds.length > 0) {
-            await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
-          }
-          try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-          await clearPendingTurnJournal(agentId, turnId);
-          return { status: "ignored", turnId };
+          await rememberTerminalTurnOutcome(agentId, turnId, outcomeKind);
+          return { status: "unknown" };
         }
         return { status: read.status === "not_found" ? "not_ready" : "unknown" };
       }
       entries = read.entries;
     }
     if (opts.entriesComplete === false) return { status: "unknown" };
+    // A remembered failed/canceled terminal observed during incomplete evidence is finalized only
+    // now that this turn's entries were read completely (including recovery/override callers).
+    const rememberedJournal = await readJournal(agentId);
+    if (rememberedJournal?.terminalTurns?.[turnId]) {
+      return await finalizeRememberedTerminal(agentId, turnId, draftsForTurn, marksForTurn);
+    }
     const turn = extractTurnContext(entries, turnId);
     const assistantTextPresent = turn.assistant.some(a => a.text.trim().length > 0);
     const pairingPool = draftsForTurn.filter(d => d.turnId === turnId || d.turnId === null);
@@ -1525,13 +1565,10 @@ export function createQaV3Handlers(options: QaV3Options) {
       return;
     }
     const recent = await listRecentEntries(agentId);
-    if (!recent) {
-      await cleanupExpired();
-      return;
-    }
-    // R221 D-C4: budget-truncated scan is never proof of absence and must not run TTL destruction.
-    // Keep every null draft/mark until a complete bounded read can pair it or prove it orphaned.
-    if (!recent.complete) return;
+    // R221 R1 MF-01: null/unavailable/malformed/error/cursor_stuck/budget-truncated scans are
+    // never proof of absence. Fail closed and keep every expired null draft/mark untouched;
+    // cleanupExpired is reachable only after a definitively complete read below.
+    if (!recent || !recent.complete) return;
     const entries = recent.entries;
     const byTurn = new Map<string, unknown[]>();
     for (const e of entries) {

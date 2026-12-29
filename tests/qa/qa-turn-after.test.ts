@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, rawEntry, payloadOf, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, choiceInputKey, choiceCardInputSchema, deriveChoiceCardView } from "../../shared/choices.ts";
 import { QA_STAGED_METADATA_KEY, QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, parseQaStoredProjection, projectQaReview } from "../../shared/qa-contract.ts";
+import { createBoundedTimeline } from "../shared/r221-faithful-host.ts";
 
 async function stageOne(h: Awaited<ReturnType<typeof createQaHarness>>, agentId: string, turnId: string, over: Record<string, unknown> = {}) {
   h.startTurn(agentId, turnId);
@@ -151,13 +152,25 @@ test("SW-S1 新回合竞态: tail 返回更新的回合时用 before 游标向�
   try {
     await stageOne(h, "a1", "t-old", { title: "旧回合的选择" });
     h.endTurn("a1");
-    h.paseo.setTimeline("a1", [
+    const entries: any[] = [
       userEntry("t-old", 1, "旧回合用户原文"),
       toolEntry("t-old", 2, validCardInput({ title: "旧回合的选择" }), { callId: "call-old" }),
       assistantEntry("t-old", 3, "旧回合 AI 原文"),
       userEntry("t-new", 4, "新回合用户原文"),
-      assistantEntry("t-new", 5, "新回合 AI 原文不应归到旧主题"),
-    ]);
+    ];
+    // R221 R1 MF-05: first page is now limit:200. Make the newer turn >200 rows so the target
+    // old turn genuinely straddles the first-page boundary and can only be read via before cursor.
+    for (let i = 0; i < 200; i += 1) entries.push(rawEntry("t-new", 5 + i, { type: "reasoning", text: `新回合推理 ${i}` }));
+    entries.push(assistantEntry("t-new", 205, "新回合 AI 原文不应归到旧主题"));
+    h.paseo.setTimeline("a1", entries);
+    // Faithful 0.22.4 refetch pager: hasOlder/startCursor are accurate when the tail slice is full.
+    const originalRef = h.paseo.api.agents.ref.bind(h.paseo.api.agents);
+    const bounded = createBoundedTimeline(() => h.paseo.timelineEntries.get("a1") ?? [], { pages: false });
+    h.paseo.api.agents.ref = ((id: string) => {
+      const real = originalRef(id);
+      if (id !== "a1") return real;
+      return { ...real, timeline: { ...real.timeline, refetch: bounded.refetch } };
+    }) as typeof h.paseo.api.agents.ref;
     await h.turnAfter("a1", "t-old");
     const qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1");
     assert.ok(qa, "before 游标应找到旧回合并提交");
@@ -170,7 +183,7 @@ test("SW-S1 新回合竞态: tail 返回更新的回合时用 before 游标向�
     assert.ok(dump.includes("旧回合 AI 原文"));
     assert.equal(dump.includes("新回合"), false, "绝不把新回合内容提交到旧主题");
     // 确认确实走过 before 分页
-    assert.ok(h.paseo.calls.timelineRefetch.some(c => c.options?.direction === "before"));
+    assert.ok(bounded.stats.refetchCalls.some(c => c.direction === "before"), `before cursor must be used: ${JSON.stringify(bounded.stats.refetchCalls)}`);
   } finally { await h.dispose(); }
 });
 

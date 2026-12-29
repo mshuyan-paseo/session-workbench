@@ -1666,12 +1666,12 @@
   - `tests/choices/r110-delivery-recovery.test.ts` :: `R110 阶段二失败：delivery:failed + sendFailed:true 保持可重试；重试同 messageId/原内容并推进 sent`
   - `tests/choices/r110-delivery-recovery.test.ts` :: `R110 启动扫描：重启后 pending 经时间线同一 messageId 证实已送达 → 补记 sent 零重投`
   - `tests/choices/r110-delivery-recovery.test.ts` :: `R110 启动扫描：重启后 pending 经时间线确认未送达 → 用同一确定性 messageId 幂等重投并记 sent`
-  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110 按需核对：时间线查询失败不伪装 sent，转 failed 可重试并脱敏限长节流告警；重试同号成功`
+  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110/R221 R1 MF-03 按需核对：时间线 unavailable 保留可重试 pending 不伪失败，告警脱敏限长节流；核对确认 absent 后同号重发成功`
   - `tests/choices/r110-delivery-recovery.test.ts` :: `R110 dispose：挂起发送时取消在途定时器并优雅收敛，安全保留 pending，重启核对已送达补记 sent`
   - `tests/choices/r110-delivery-recovery.test.ts` :: `R110 旧数据兼容：缺省 delivery 的旧文档按 sendFailed 解释；sent 幂等短路、failed 可同号重试`
-  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2 时间线核对：同 id 但无有效 turnId 的 rejected user_message wire 投影 → unknown 转可重试 failed，不补记 sent`
-  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2 时间线核对：显式 rejected:true 或 outcome:rejected 即使带 turnId 也绝不判 delivered`
-  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2 时间线核对：响应缺 entries 或 entries 非数组 → unknown，不判 absent、不重投、不补记 sent`
+  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2/R221 R1 MF-03 时间线核对：同 id 但无有效 turnId 的 rejected user_message wire 投影 → unknown 保留 pending，不补记 sent/不伪失败`
+  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2/R221 R1 MF-03 时间线核对：显式 rejected:true 或 outcome:rejected 即使带 turnId 也绝不判 delivered，保留 pending`
+  - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2/R221 R1 MF-03 时间线核对：响应缺 entries 或 entries 非数组 → unknown 保留 pending，不判 absent/不重投/不补记 sent/不伪失败`
   - `tests/choices/r110-delivery-recovery.test.ts` :: `R110-r2 时间线核对：带有效非空 turnId 的 accepted user_message 正常补记 sent 且零重投`
   - `tests/choices/audit-s03-hardening.test.ts` :: `S-03 并发幂等：submit 在途/完成后并发重复提交只发送一次，首写获胜`
   - `tests/ui-structure/r110-r111-runtime.structure.test.tsx` :: `R110 pending 确认卡片视图：显示独立发送中态，不伪装「已提交」完成态、不提供失败重试`
@@ -1781,7 +1781,7 @@
   - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 外发抛 outcome_unknown 但时间线已 accepted → promote sent 不假报失败`
   - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 外发抛 outcome_unknown 但宿主 queue 持有消息 → promote sent 不重投`
   - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 重复/待定回执统一识别：outcome_unknown/key_conflict/duplicate/already-pending 均先核对 queue 或时间线收敛 sent`
-  - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 外发抛 key_conflict 且时间线只有 rejected/无 turnId → 绝不判 delivered，保留可重试 failed`
+  - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01/R221 R1 MF-03 外发抛 key_conflict 且时间线只有 rejected/无 turnId → 绝不判 delivered/send_failed，保留可重试 pending`
   - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 外发抛 outcome_unknown 且时间线/队列均无记录 → 保留 failed 绝不伪造 sent`
   - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 真正 absent 后 failed 重试同号外发成功推进 sent`
   - `tests/choices/r117-delivery-idempotency.test.ts` :: `R117 M-01 本地超时后的迟到成功自动幂等收敛为 sent，零额外发送`
@@ -2609,7 +2609,7 @@
   - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-07 mark_qa_topic 回合失败/中止/无正文：自动清理不亮假条目，不留假未读`
   - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-08 掉钩子恢复：turn.after 未执行/进程重建后，凭 staged 标记与 timeline completed tool_call 精确补提交一次`
   - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-08B timeline-only 恢复兜底：staged 标记缺失但 journal 待恢复且 timeline 有 completed mark_qa_topic → 从工具调用精确重建并原子提交`
-  - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-r2-M1 failed/canceled 终态遇 timeline.refetch 首次抛错：立即清理 staged marks/未配对 drafts、标 ignored 并清 journal，恢复可读后 recoverAll 不得补亮假条目`
+  - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-r2-M1/R221 R1 MF-02 failed/canceled 终态遇 timeline.refetch 首次抛错：不完整证据 fail-closed 保留现场不清理；恢复可读后仅凭记住的终态收口 ignored、清 journal 且不得补亮假条目`
   - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-r3-M2 连续 10 个 completed 无正文且 mark tool failed 回合（真实 turn.before/turn.after 同步连跑）：首读只等待退避不 0ms 清理，跨回合主动收割清零不 CAPACITY，第 11 个正常回合正常入栏且零泄漏`
   - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-r3-REG-1A completed 首读仅 user（无正文无完成 mark）：15ms 后正文与 completed mark 补齐，非终次不得 0ms 删 staged mark/写 markIgnored，退避重试后正常入栏`
   - `tests/qa/r162-qa-intake-filter.test.ts` :: `R162-r3-REG-1B completed 首读 user_message + running mark：15ms 后 running 转 completed 且正文补齐，非终次不得 0ms 删 staged mark/写 markIgnored，退避重试后正常入栏`
@@ -3940,7 +3940,37 @@
   - `tests/goal/r89-cancel-attribution.test.ts` :: `R89-R3 R2-F1b 冷启动后同进程已先打开新 B，旧 A 首次迟到：以 openTurnId=B 为锚点宽页证实 A 更旧，保留 open=B 零写盘`（同步为统一 bounded before 游标）
 - 说明：相对基线 `package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/共享母版/真实 templates 零 diff；版本保持 `0.8.21` 仅推 `feat/r221-0230-wave2a`，不提前做 Wave 2B（不删 `wake-bootstrap.ts`/`@getpaseo/client`/`goalWakeRpc` 旧分支，不给 0.22.4 `defineRpc` 加权限字段）。新回归先红日志保存于仓外 `artifacts/work-r221-sw/logs/red-*.log`，全套门禁与真实 Edge 证据保存于同目录 `logs/`，不提交任何日志/临时文件。
 
+### REQ-105：R221 R1 集中一轮返工｜根治 MF-01～MF-05 并收口 SG-01～SG-03（基于 `b00fc047`，版本保持 `0.8.21`）
+
+- 状态：`active`
+- 来源：R1 跨机独立终审（公司-笔记本 `c7fc3279`）5 项必修 + 3 项建议集中返工；同一隔离 worktree `artifacts/work-r221-sw/repo`、分支 `feat/r221-0230-wave2a`，在 `b00fc04732009ea2db0f135c56886575db10c380` 之上普通追加，严禁 amend/rebase/强推。本条为 D-C4/D-C5/D-C1/S-C2/D-C8 的最新权威口径，取代 REQ-104 中仅预算原因白名单保护、旧 R162-M1 立即清理及 `readTurn` 首读 `limit:1` 的旧实现描述。
+- 原始需求：R1 独立终审 5 项必修 MF-01～MF-05 全部根治、3 项建议 SG-01～SG-03 顺手收口，先红后绿、普通追加提交并全套门禁回归。
+- 验收场景与真实宿主契约：
+  1. **MF-01（D-C4 数据丢失）**：`listRecentEntries` 对 throw/malformed/error/cursor_stuck 等任何失败/截断均不得转化为可清理信号；`recoverNullDrafts` 遇 `!recent || !recent.complete` 一律 fail-closed 直接返回，严禁调用 `cleanupExpired()`；仅在完整扫描成功且未匹配/孤儿确证后才允许 TTL 清理。回补抛错、malformed/error、cursor_stuck 循环与 error payload 回归。
+  2. **MF-02（D-C4 数据丢失）**：删除仅预算原因保护窄白名单；`attemptFinalize` 只要 `read.status !== "found" || read.complete !== true`（涵括 cursor_stuck/cursor_missing/malformed/error/throw/预算/超时等全部未知/不完整），对 failed/canceled 一律保留 staged drafts/marks 与 pending journal，绝不 `discardDraftsForTurn` 或写 `archive.markIgnored`；仅把失败/取消终态记入 journal `terminalTurns`（有界 32），待后续完整读取确认后才按该终态收口 ignored 并清 journal，绝不把 later completed 工具行误当完成回合补亮。
+  3. **MF-03（D-C5 假失败）**：`ChoiceService.deliverAndFinalize` 与 `runRecoveryAttempt` 对 `delivery-probe` 返回 `status === "unknown"` 的任何原因（page_limit/malformed/queue_error/unavailable/rejected/missing_turn/timeout/truncated 等）一律绝不 `markFailed`，持久保留 pending/可重试并记录未核实原因；不确定发送核对 unknown 返回 pending 视图、零二次盲发；旧 failed 重试遇 `unavailable` 的同 messageId 幂等重发兼容分支保留在未知保护之前。仅真实 absent 且随后发送确定失败才可标 send_failed（S-03 超时用例显式注入 probe absent 保持原断言）。
+  4. **MF-04（D-C1 作用域逃逸）**：0.23.0+ 存在 `servicePaseo` 时，需求 `live` RPC 与 `requirement_upsert`/agent-tool 探针一律使用注入长命 `servicePaseo`，严禁把 scoped `context.paseo` 交给带超时的异步 `remote-probe`；`server/goal/remote-probe.ts` 新增 `withAbortableIoTimeout`，把 AbortSignal 传入 SDK 公开 `agents.list({...signal})`，并在超时返回前先 `abort()` 取消在途请求（等待底层拒绝/作用域 pending 清理再返回），0.22.4 无 servicePaseo 旧路径同样经 scoped context 传播 signal 安全收敛；严格 scoped 慢响应 3023ms 超时单测断言 handler/tool 返回时 `pendingAtReturn===0`、真实 abort、0 `Daemon client closed`/`Caller-scoped`。
+  5. **MF-05 + SG-02（S-C2 性能回归）**：`readTurn` 首读默认改用 `limit:200, wholeTurns:true`（显式极小 limit 才收窄），常规多轮小回合第一页即带回最新回合与更早回合边界行，严格 1 次 RPC 数学证明完整；仅超大单回合 >200 行/512 KiB 填满首页仍无更早 turnId 且 hasOlder=true 才翻第 2 页。忠实 0.23 pages() 替身两小回合断言 yieldedPages=1、零 refetch；0.22.4 refetch 回退断言 refetchCalls=1 且选项 `{direction:"tail",limit:200,wholeTurns:true}`；超大回合断言 pages=2、完整 260 行。`r89-cancel-attribution.test.ts` F1a/F1b 收紧为精确 1 次 bounded RPC（首读 raw 已含旧 A 与锚点 B 时引擎直接证明陈旧，不再冗余宽读），F1c 精确为 1 次 turn 读取 + 1 次既有投递就绪 limit30 读取，并禁止 limit1/10/before 旧形状。
+  6. **SG-01（日志节流状态有界）**：`server/failure-throttle.ts` 增加 `maxKeys`（默认 128），Map 访问刷新 LRU 顺序，新键超限淘汰最旧插入/访问键；恢复/失败/重置均维持有界，补 maxKeys=3 LRU 淘汰与默认 200 动态键仅保留最新 128 条单测。
+  7. **SG-03（GoalEngine 恢复摘要）**：离线回查（read 与 budget 键）、回合前、回合后失败节流键在各自完整成功读取路径调用 `recovered`，清除节流状态并输出恰一条含此前累计失败次数的恢复摘要；补三键 failure→recovery 实测。
+- 自动化验证：
+  - `tests/qa/r221-r1-incomplete-fail-closed.test.ts` :: `R221 R1 MF-01 recoverNullDrafts：timeline 抛错/malformed/error/cursor_stuck 任何不可用或不完整都 fail-closed 保留过期 null 草稿，绝不 cleanupExpired`
+  - `tests/qa/r221-r1-incomplete-fail-closed.test.ts` :: `R221 R1 MF-02 attemptFinalize：failed/canceled 遇 cursor_stuck 等非预算不完整读取一律保留暂存卡与标记，绝不 discardDraftsForTurn 或 markIgnored`
+  - `tests/choices/r221-r1-unknown-pending.test.ts` :: `R221 R1 MF-03 ChoiceService：delivery-probe 任意 unknown(malformed/queue_error/unavailable) 一律保留 pending 可重试，绝不 markFailed/send_failed`
+  - `tests/shared/r221-r1-scoped-probe.test.ts` :: `R221 R1 MF-04 0.23.0 注入 servicePaseo：requirement_live 慢探针超时绝不把 scoped context.paseo 带出 handler，pendingAtReturn===0 且不逃逸`
+  - `tests/shared/r221-r1-scoped-probe.test.ts` :: `R221 R1 MF-04 工具探针：requirement_upsert 在 0.23.0 使用注入长命 servicePaseo，慢 agents.list 超时先 abort 后返回 pendingAtReturn===0`
+  - `tests/shared/r221-r1-scoped-probe.test.ts` :: `R221 R1 MF-04 0.22.4 无 servicePaseo 旧路径：scoped context.paseo 的慢探针在超时返回前 abort 取消在途请求，pendingAtReturn===0`
+  - `tests/goal/r221-r1-first-page-recovery.test.ts` :: `R221 R1 MF-05 0.23.0 pages()：两个各3行的小回合读最新回合首页一次即数学证明完整边界（yieldedPages===1 且零 refetch）`
+  - `tests/goal/r221-r1-first-page-recovery.test.ts` :: `R221 R1 MF-05 0.22.4 回退：两个各3行的小回合读最新回合仅一次 refetch（limit:200 / wholeTurns:true），不退化为两页`
+  - `tests/goal/r221-r1-first-page-recovery.test.ts` :: `R221 R1 MF-05 超大单回合 >200 行：首页塞满仍未见更早 turnId 时继续 before 翻页并完整返回全部行`
+  - `tests/goal/r221-r1-first-page-recovery.test.ts` :: `R221 R1 SG-03 GoalEngine：离线回查/回合前/回合后失败节流键在完整成功读取路径 recovered 清除状态并各输出一条恢复摘要`
+  - `tests/shared/r221-failure-throttle.test.ts` :: `R221 R1 SG-01 状态键节流器有界容量：maxKeys 超限按最旧插入/访问顺序淘汰且默认上限 128，恢复/失败只保留有界状态`
+- 自动化绑定（随新契约同步收紧的既有保护）：上文 R110/R110-r2/R117 key_conflict 相关条目已挂接地由 failed 改为 pending 的新标题（原零补记 sent/零盲重投/脱敏断言全部保留并新增 persistent pending/sendFailed:false 断言）；`tests/qa/r162-qa-intake-filter.test.ts` R162-r2-M1 标题已更新并改为验证不完整证据保留现场、完整恢复后按终态收口 ignored；`tests/qa/qa-turn-after.test.ts` SW-S1 用 >200 行新回合 + 忠实 0.22.4 分页模拟真实 before 竞态；`tests/goal/r89-cancel-attribution.test.ts` F1a/F1b/F1c 已按 SG-02 收紧精确 RPC 上界与选项。
+- 说明：先红基线（未改生产 `b00fc047`）保存于仓外 `artifacts/work-r221-sw/logs/r1-red-qa.log`（0/2）、`r1-red-choices.log`（0/1）、`r1-red-requirements-probe.log`（0/3，三项 pendingAtReturn 均 1）、`r1-red-goal-timeline.log`（1/4，MF-05 两卡退化 + SG-03 无恢复摘要失败、超大回合保护原绿）、`r1-red-throttle.log`（1/2，SG-01 淘汰失败）。修复后新增回归全绿并完整跑通全套门禁；版本、SDK pin、manifest、lockfile、scripts/母版零变更。
+
 ## 需求变更记录
+
+- `2026-12-29`（R221 R1 集中返工，基于 `b00fc047` 普通追加，分支 `feat/r221-0230-wave2a`，版本保持 `0.8.21`）：新增 REQ-105。MF-01 `recoverNullDrafts` 对任何 null/不完整时间线扫描 fail-closed 保留过期 null 草稿；MF-02 failed/canceled 任何非确定完整读取保留 staged 并持久化有界终态记忆，仅完整读取后按终态 ignored 收口；MF-03 `ChoiceService` 对 delivery-probe 任意 unknown 保留 pending、绝不 markFailed，保留 failed 重试 unavailable 同号幂等重发；MF-04 requirement live/tool 在 0.23.0 注入 servicePaseo 且 remote-probe 新增可取消超时 `withAbortableIoTimeout` 向 SDK agents.list 传 AbortSignal、超时先 abort，legacy scoped 同样 pendingAtReturn=0；MF-05/SG-02 `readTurn` 首读恢复 limit200 常规多轮一页一 RPC，忠实替身验 pages yieldedPages1/refetchCalls1 与超大回合翻页，R89 F1a/F1b 精确 1 RPC、F1c 2 RPC 有限上界；SG-01 throttle maxKeys 默认128 LRU 有界；SG-03 GoalEngine 离线/回合前/回合后成功路径补 recovered 摘要。先红后绿并同步既有 R110/R117/R162/SW-S1/R89 保护断言。
 
 - `2026-12-29`（R221 Wave 2A，分支 `feat/r221-0230-wave2a`，基线 `origin/main = v0.8.21 = 5ecad4e3…`，版本保持 `0.8.21`）：新增 REQ-104。① `index.server.ts` 最长命 `server.paseo` 单源注入目标/需求/choices/qa/chat-image/annotations 各子系统，0.23.0 立即启动且不注册/不启动 `goalWakeRpc` 与 `wake-bootstrap`，全部 RPC/hook 去除 `bind(context.paseo)` 与作用域外泄，0.22.4 旧分支保留；② `server/timeline-reader.ts` 统一 `pages()` 优先/`refetch` 游标回退的有界分页，迁移全部 15 处调用并逐点落地 incomplete fail-closed；③ `tagComposerPane` 加轻量 `MutationObserver` 幂等恢复与脱敏结构化计数诊断；④ `server/failure-throttle.ts` 状态键节流接入 QA/Goal/annotations，QA 恢复扫描指数退避 15s→30s→60s→120s，0.23 路径消除外层重复日志并移除 GoalEngine 内嵌双前缀。先红基线（生产未改）实测服务生命周期 1 pass/3 fail、Goal bounded 0 pass/7 fail、QA bounded 0 pass/6 fail、choices delivery 0 pass/4 fail、image strip 0 pass/2 fail、真实 Edge browser 在 async mount 场景超时失败；生产修改后新增回归全绿、全套单测/集成/UI 结构/真实 Edge 继续完整回归。
 

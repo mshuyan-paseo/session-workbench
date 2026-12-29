@@ -25,6 +25,8 @@ export interface RequirementChildrenProbeOptions {
    * 返回完整空观测（无子会话、目录/本机覆盖完整、无远端缺口）。
    */
   skip?: boolean;
+  /** R221 R1 MF-04: abort signal propagated to in-flight host probes. */
+  signal?: AbortSignal;
 }
 
 interface ProbedRemoteChild {
@@ -87,6 +89,57 @@ export async function withIoTimeout<T>(work: Promise<T>, ms: number, label = "re
     ]);
   } finally {
     if (handle !== undefined) clearTimeout(handle);
+  }
+}
+
+/**
+ * R221 R1 MF-04: abortable I/O timeout. The signal is handed to the host API so cancellation
+ * tears down the in-flight request before the timeout returns to its caller. This matters for
+ * 0.23.0 caller-scoped proxies (dispose rejects still-pending requests with "Daemon client closed")
+ * and for legacy 0.22.4 scans that only receive the scoped context.paseo.
+ */
+export async function withAbortableIoTimeout<T>(
+  ms: number,
+  label: string,
+  start: (signal: AbortSignal) => Promise<T> | T,
+  outerSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  let onOuterAbort: (() => void) | undefined;
+  if (outerSignal) {
+    if (outerSignal.aborted) controller.abort();
+    else {
+      onOuterAbort = () => { try { controller.abort(); } catch { /* already aborted */ } };
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  let work: Promise<T>;
+  try {
+    work = Promise.resolve().then(() => start(controller.signal));
+  } catch (error) {
+    outerSignal?.removeEventListener("abort", onOuterAbort ?? (() => {}));
+    throw error;
+  }
+  // Observe late rejection after a timeout win; the caller only sees the timeout error.
+  void work.catch(() => {});
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        handle = setTimeout(() => {
+          const error = new Error(label);
+          try { controller.abort(); } catch { /* noop */ }
+          // Let abort listeners reject the underlying promise (and scoped-proxy pending tracking
+          // remove it) before the timeout rejection reaches the caller.
+          void Promise.resolve().then(() => Promise.resolve()).then(() => reject(error));
+        }, ms);
+        (handle as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } finally {
+    if (handle !== undefined) clearTimeout(handle);
+    if (outerSignal && onOuterAbort) outerSignal.removeEventListener("abort", onOuterAbort);
   }
 }
 
@@ -238,14 +291,20 @@ async function probeRemoteHostChildrenDetailed(
   const pendingClient = Promise.resolve().then(() => getClient(serverId));
   try {
     client = await withIoTimeout(pendingClient, GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    const activeClient = client;
     let cursor: string | undefined;
     const seen = new Set<string>();
     const children: ProbedRemoteChild[] = [];
     for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
-      const result: any = await withIoTimeout(client.agents.list({
-        filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
-        page: { limit: 200, ...(cursor ? { cursor } : {}) },
-      }), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      const result: any = await withAbortableIoTimeout(
+        GOAL_REMOTE_QUERY_TIMEOUT_MS,
+        "remote query timeout",
+        signal => Promise.resolve(activeClient.agents.list({
+          filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
+          page: { limit: 200, ...(cursor ? { cursor } : {}) },
+          signal,
+        })),
+      );
       if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
       for (const entry of result.entries) {
         const checked = validateChildEntry(entry, agentId);
@@ -277,16 +336,22 @@ async function probeRemoteHostChildrenDetailed(
 }
 
 /** 本机直接子会话：翻完全部分页并保留真实 labels/status；任何失败/畸形/游标异常按覆盖不完整处理。 */
-async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string): Promise<{ ok: boolean; children: RequirementWakeChildFact[] }> {
+async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string, outerSignal?: AbortSignal): Promise<{ ok: boolean; children: RequirementWakeChildFact[] }> {
   try {
     const children: RequirementWakeChildFact[] = [];
     let cursor: string | undefined;
     const seen = new Set<string>();
     for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
-      const result: any = await withIoTimeout(Promise.resolve(api.agents.list({
-        filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
-        page: { limit: 200, ...(cursor ? { cursor } : {}) },
-      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      const result: any = await withAbortableIoTimeout(
+        GOAL_REMOTE_QUERY_TIMEOUT_MS,
+        "remote query timeout",
+        signal => Promise.resolve(api.agents.list({
+          filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
+          page: { limit: 200, ...(cursor ? { cursor } : {}) },
+          signal,
+        })),
+        outerSignal,
+      );
       if (!result || !Array.isArray(result.entries)) return { ok: false, children: [] };
       for (const entry of result.entries) {
         const checked = validateChildEntry(entry, parentId);
@@ -317,16 +382,23 @@ async function probeLocalRequirementChildren(api: GoalPaseoApi, parentId: string
 async function listRemoteChildrenWithClient(
   client: GoalHostClient,
   parentId: string,
+  outerSignal?: AbortSignal,
 ): Promise<{ failed: boolean; children: ProbedRemoteChild[] }> {
   try {
     let cursor: string | undefined;
     const seen = new Set<string>();
     const children: ProbedRemoteChild[] = [];
     for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
-      const result: any = await withIoTimeout(Promise.resolve().then(() => client.agents.list({
-        filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
-        page: { limit: 200, ...(cursor ? { cursor } : {}) },
-      })), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      const result: any = await withAbortableIoTimeout(
+        GOAL_REMOTE_QUERY_TIMEOUT_MS,
+        "remote query timeout",
+        signal => Promise.resolve().then(() => client.agents.list({
+          filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
+          page: { limit: 200, ...(cursor ? { cursor } : {}) },
+          signal,
+        })),
+        outerSignal,
+      );
       if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
       for (const entry of result.entries) {
         const checked = validateChildEntry(entry, parentId);
@@ -473,7 +545,7 @@ export async function probeRequirementChildren(
       const current = queue.shift()!;
       expanded.add(current.agentId);
       if (localOk) {
-        const local = await probeLocalRequirementChildren(api, current.agentId);
+        const local = await probeLocalRequirementChildren(api, current.agentId, options.signal);
         if (!local.ok) {
           localOk = false;
         } else {
@@ -486,7 +558,7 @@ export async function probeRequirementChildren(
       if (limitExceeded) break;
       for (const slot of slots) {
         if (slot.status !== "complete" || !slot.route?.ok) continue;
-        const probed = await listRemoteChildrenWithClient(slot.route.client, current.agentId);
+        const probed = await listRemoteChildrenWithClient(slot.route.client, current.agentId, options.signal);
         if (probed.failed) {
           slot.status = "failed";
           continue;

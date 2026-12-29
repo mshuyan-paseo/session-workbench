@@ -50,3 +50,34 @@ test("R221 D-C8 状态键节流器：首条立即、每第10次或60s一条附�
   assert.equal(throttle.failure("other", "after dispose"), false);
   assert.equal(lines.length, 5);
 });
+
+test("R221 R1 SG-01 状态键节流器有界容量：maxKeys 超限按最旧插入/访问顺序淘汰且默认上限 128，恢复/失败只保留有界状态", () => {
+  const lines: string[] = [];
+  const bounded = createFailureThrottle({ log: line => lines.push(line), maxKeys: 3 });
+  bounded.failure("a", "A 失败");
+  bounded.failure("b", "B 失败");
+  bounded.failure("c", "C 失败");
+  // Accessing a refreshes its recency; adding d must evict b, not a.
+  bounded.failure("a", "A 失败");
+  bounded.failure("d", "D 失败");
+  assert.equal(bounded.peek("a")?.count, 2, "recently accessed key stays");
+  assert.equal(bounded.peek("c")?.count, 1);
+  assert.equal(bounded.peek("d")?.count, 1);
+  assert.equal(bounded.peek("b"), undefined, "least-recently used key is evicted at capacity");
+  // Recovered removes a key; capacity applies again for a new key.
+  assert.equal(bounded.recovered("a", "A 已恢复"), true);
+  bounded.failure("e", "E 失败");
+  assert.equal(bounded.peek("a"), undefined);
+  assert.equal(bounded.peek("e")?.count, 1);
+  bounded.dispose();
+
+  // Default bound prevents an unbounded dynamic-key Map from growing without limit.
+  const defaults = createFailureThrottle({ log: () => {} });
+  for (let i = 0; i < 200; i += 1) defaults.failure(`dynamic-key-${i}`, "失败");
+  let live = 0;
+  for (let i = 0; i < 200; i += 1) if (defaults.peek(`dynamic-key-${i}`)) live += 1;
+  assert.equal(live, 128, "default maxKeys is 128");
+  assert.equal(defaults.peek("dynamic-key-71"), undefined, "oldest key evicted by default bound");
+  assert.equal(defaults.peek("dynamic-key-72")?.count, 1, "newest 128 keys retained");
+  defaults.dispose();
+});

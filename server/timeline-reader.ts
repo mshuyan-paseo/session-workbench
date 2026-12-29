@@ -91,6 +91,8 @@ export interface TimelineScanResult<T = unknown> {
 export interface ReadTurnOptions {
   /** Omit or null to target the newest turn found in the first page. */
   turnId?: string | null;
+  /** Rows requested on the first bounded page; defaults to the 200-row host page budget. */
+  limit?: number;
   maxPages?: number;
   maxEntries?: number;
   maxBytes?: number;
@@ -466,10 +468,15 @@ export async function readTurn<T = unknown>(
   let target: string | null = typeof options.turnId === "string" && options.turnId.length > 0 ? options.turnId : null;
   let found = false;
   let boundaryProven = false;
+  // R221 R1 MF-05: request the full bounded host page (200 rows) by default. Ordinary multi-turn
+  // chats then return the latest turn together with older boundary rows in ONE RPC; only an
+  // oversized latest turn (page full of same turnId with hasOlder=true) needs a second before page.
+  const firstPageLimit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+    ? Math.min(TIMELINE_PAGE_LIMIT, Math.floor(options.limit))
+    : TIMELINE_PAGE_LIMIT;
   const scan = await scanTimeline<T>(timeline, {
-    // Read one whole target turn at a time. 0.23.0 pages() still extends wholeTurns within its
-    // 200-row/512 KiB page budget, and 0.22.4 refetch keeps its native whole-turn semantics.
-    limit: 1,
+    // wholeTurns still protects a target turn straddling the host's row/byte budget on both tracks.
+    limit: firstPageLimit,
     wholeTurns: true,
     maxPages: options.maxPages ?? TIMELINE_DEFAULT_MAX_PAGES,
     maxEntries: options.maxEntries ?? TIMELINE_DEFAULT_MAX_ENTRIES,

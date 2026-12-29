@@ -18,6 +18,8 @@ export interface FailureThrottleOptions {
   everyN?: number;
   everyMs?: number;
   now?: () => number;
+  /** R221 R1 SG-01: bounded state map capacity (LRU eviction; default 128). */
+  maxKeys?: number;
 }
 
 export interface FailureThrottleState {
@@ -38,7 +40,10 @@ export function createFailureThrottle(options: FailureThrottleOptions): FailureT
   const rawMs = options.everyMs;
   const everyN = typeof rawN === "number" && Number.isFinite(rawN) && rawN >= 1 ? Math.floor(rawN) : 10;
   const everyMs = typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs >= 0 ? Math.floor(rawMs) : 60_000;
+  const rawMaxKeys = options.maxKeys;
+  const maxKeys = typeof rawMaxKeys === "number" && Number.isFinite(rawMaxKeys) && rawMaxKeys >= 1 ? Math.floor(rawMaxKeys) : 128;
   const now = options.now ?? Date.now;
+  // Map insertion order doubles as LRU order: failures refresh the key, eviction removes the oldest.
   const states = new Map<string, FailureThrottleState>();
   let disposed = false;
 
@@ -51,6 +56,7 @@ export function createFailureThrottle(options: FailureThrottleOptions): FailureT
       if (disposed) return false;
       const at = now();
       const existing = states.get(key);
+      if (existing) states.delete(key);
       const state: FailureThrottleState = existing ?? { count: 0, lastEmittedAt: 0 };
       state.count += 1;
       const first = state.count === 1;
@@ -63,6 +69,10 @@ export function createFailureThrottle(options: FailureThrottleOptions): FailureT
         const hasError = error !== undefined;
         const safeError = hasError ? sanitizeText(error) : "";
         emit(`${safeMessage}（累计失败 ${state.count} 次）${hasError ? `：${safeError}` : ""}`);
+      }
+      if (!existing && states.size >= maxKeys) {
+        const oldest = states.keys().next();
+        if (!oldest.done) states.delete(oldest.value);
       }
       states.set(key, state);
       return shouldEmit;

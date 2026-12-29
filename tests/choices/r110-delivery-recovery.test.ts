@@ -207,7 +207,7 @@ test("R110 启动扫描：重启后 pending 经时间线确认未送达 → 用�
   }
 });
 
-test("R110 按需核对：时间线查询失败不伪装 sent，转 failed 可重试并脱敏限长节流告警；重试同号成功", { timeout: 5000 }, async () => {
+test("R110/R221 R1 MF-03 按需核对：时间线 unavailable 保留可重试 pending 不伪失败，告警脱敏限长节流；核对确认 absent 后同号重发成功", { timeout: 5000 }, async () => {
   const paseo = createFakePaseo();
   paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
   const expectedId = choiceSubmitMessageId("a1", "c-1");
@@ -220,22 +220,23 @@ test("R110 按需核对：时间线查询失败不伪装 sent，转 failed 可�
   const handlers = createChoiceHandlers() as any;
   try {
     const out = await handlers.control({ agentId: "a1", action: "get" }, harness.context);
-    assert.equal(out.cards[0].state, "send_failed", "时间线核对失败必须转为可重试失败态，绝不显示完成");
+    assert.equal(out.cards[0].state, "sending", "时间线 unavailable 只能保留可重试 pending/发送中，绝不伪报失败或完成");
     assert.equal(paseo.calls.send.length, 0, "状态不明时不可盲目重投");
     const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
-    assert.equal((persisted as any).delivery, "failed");
-    assert.equal(persisted.sendFailed, true);
+    assert.equal((persisted as any).delivery, "pending");
+    assert.equal(persisted.sendFailed, false);
     const recoveryWarnings = warnings.filter(line => line.includes("多选卡片") && line.includes("核对"));
     assert.equal(recoveryWarnings.length, 1, "同一卡复核失败 warning 应记录且节流");
     assert.ok(recoveryWarnings[0]!.includes("[REDACTED]") || recoveryWarnings[0]!.includes("已隐藏"), "warning 必须脱敏");
     assert.ok(!recoveryWarnings[0]!.includes("supersecret1234567890"), "warning 不得含原始凭据");
     assert.ok(!recoveryWarnings[0]!.includes("alice@example.com"), "warning 不得含明文邮箱");
     assert.ok(recoveryWarnings[0]!.length <= 280, `warning 必须限长，实际 ${recoveryWarnings[0]!.length}`);
-    // 已为 failed 后再次按需访问不重复核对、不重复刷日志。
+    // 仍为 pending 时再次按需访问会再核对但同原因告警节流，不重复刷日志、不盲重投。
     await handlers.control({ agentId: "a1", action: "get" }, harness.context);
     assert.equal(warnings.filter(line => line.includes("多选卡片") && line.includes("核对")).length, 1);
 
-    // 用户重试：同 messageId、原选择与 note 不变，成功后推进 sent。
+    // 核对通道恢复且明确确认 absent 后，用户重试才同 messageId、原选择与 note 不变重发成功。
+    paseo.setTimelineFailure(null);
     const retried = await handlers.control({
       agentId: "a1", action: "submit", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"], note: "保留原说明",
     }, harness.context);
@@ -353,7 +354,7 @@ test("R110 旧数据兼容：缺省 delivery 的旧文档按 sendFailed 解释�
   }
 });
 
-test("R110-r2 时间线核对：同 id 但无有效 turnId 的 rejected user_message wire 投影 → unknown 转可重试 failed，不补记 sent", { timeout: 5000 }, async () => {
+test("R110-r2/R221 R1 MF-03 时间线核对：同 id 但无有效 turnId 的 rejected user_message wire 投影 → unknown 保留 pending，不补记 sent/不伪失败", { timeout: 5000 }, async () => {
   const originalWarn = console.warn;
   console.warn = () => {};
   try {
@@ -372,11 +373,11 @@ test("R110-r2 时间线核对：同 id 但无有效 turnId 的 rejected user_mes
       try {
         await handlers.recoverPending(paseo.api);
         const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
-        assert.equal((persisted as any).delivery, "failed", `${variant.name}: 缺少 accepted turnId 只能转可重试 failed，绝不能补记 sent`);
-        assert.equal(persisted.sendFailed, true, `${variant.name}: sendFailed 必须为 true`);
+        assert.equal((persisted as any).delivery, "pending", `${variant.name}: 缺少 accepted turnId 属 unknown，必须保留可重试 pending 且绝不能补记 sent`);
+        assert.equal(persisted.sendFailed, false, `${variant.name}: unknown 不得伪失败 sendFailed:true`);
         assert.equal(paseo.calls.send.length, 0, `${variant.name}: unknown 不得自动重投`);
         const out = await handlers.control({ agentId: "a1", action: "get" }, harness.context);
-        assert.equal(out.cards[0].state, "send_failed", `${variant.name}: 视图应为可重试发送失败`);
+        assert.equal(out.cards[0].state, "sending", `${variant.name}: 视图保留待核对的 pending/发送中而非 send_failed`);
       } finally {
         await handlers.dispose();
       }
@@ -386,7 +387,7 @@ test("R110-r2 时间线核对：同 id 但无有效 turnId 的 rejected user_mes
   }
 });
 
-test("R110-r2 时间线核对：显式 rejected:true 或 outcome:rejected 即使带 turnId 也绝不判 delivered", { timeout: 5000 }, async () => {
+test("R110-r2/R221 R1 MF-03 时间线核对：显式 rejected:true 或 outcome:rejected 即使带 turnId 也绝不判 delivered，保留 pending", { timeout: 5000 }, async () => {
   const originalWarn = console.warn;
   console.warn = () => {};
   try {
@@ -405,11 +406,11 @@ test("R110-r2 时间线核对：显式 rejected:true 或 outcome:rejected 即使
       try {
         await handlers.recoverPending(paseo.api);
         const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
-        assert.equal((persisted as any).delivery, "failed", `${variant.name}: 显式 rejected 记录绝不能补记 sent`);
-        assert.equal(persisted.sendFailed, true);
+        assert.equal((persisted as any).delivery, "pending", `${variant.name}: 显式 rejected 属 unknown，绝不能补记 sent 也不得 markFailed`);
+        assert.equal(persisted.sendFailed, false);
         assert.equal(paseo.calls.send.length, 0, `${variant.name}: rejected 记录应转可重试而非自动重投`);
         const out = await handlers.control({ agentId: "a1", action: "get" }, harness.context);
-        assert.equal(out.cards[0].state, "send_failed");
+        assert.equal(out.cards[0].state, "sending");
       } finally {
         await handlers.dispose();
       }
@@ -419,7 +420,7 @@ test("R110-r2 时间线核对：显式 rejected:true 或 outcome:rejected 即使
   }
 });
 
-test("R110-r2 时间线核对：响应缺 entries 或 entries 非数组 → unknown，不判 absent、不重投、不补记 sent", { timeout: 5000 }, async () => {
+test("R110-r2/R221 R1 MF-03 时间线核对：响应缺 entries 或 entries 非数组 → unknown 保留 pending，不判 absent/不重投/不补记 sent/不伪失败", { timeout: 5000 }, async () => {
   const originalWarn = console.warn;
   console.warn = () => {};
   try {
@@ -436,8 +437,8 @@ test("R110-r2 时间线核对：响应缺 entries 或 entries 非数组 → unkn
       try {
         await handlers.recoverPending(paseo.api);
         const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
-        assert.equal((persisted as any).delivery, "failed", `${variant.name}: 畸形响应必须按 unknown 转可重试 failed`);
-        assert.equal(persisted.sendFailed, true);
+        assert.equal((persisted as any).delivery, "pending", `${variant.name}: 畸形响应必须保留可重试 pending，不得制造假失败`);
+        assert.equal(persisted.sendFailed, false);
         assert.equal(paseo.calls.send.length, 0, `${variant.name}: 畸形响应绝不能被当 absent 触发重投`);
       } finally {
         await handlers.dispose();
