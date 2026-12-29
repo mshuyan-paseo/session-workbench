@@ -212,6 +212,8 @@ describe("胶囊注册与清理", () => {
       "addScreen", "addCommandCenterItem",
       "addSlashCommand",
       "addTimelineRenderer", "addTimelineTransformer",
+      // R208: desktop Web shell registers its own parallel message-bottom strip renderer + transformer.
+      "addTimelineRenderer", "addTimelineTransformer",
       "addAction", "addKeybinding",
     ]);
     const contribution = pills.find(pill => pill.id === "requirement-checklist");

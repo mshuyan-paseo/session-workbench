@@ -19,6 +19,7 @@ import { goalPillLabel, goalPillSlot, goalPillTitle, useGoalRuntime, useGoalView
 import { createGoalLiveStore, type GoalLiveStore } from './client/goal/live-runtime';
 import { registerChoiceTimeline } from './client/choices/timeline.tsx';
 import { registerQaV3 } from './client/qa/index.ts';
+import { registerWebChatImageStrip } from './client/chat/web-strip-timeline.tsx';
 import { DiagnosticsSettingsScreen } from './client/settings/diagnostics-settings.tsx';
 
 /** 需求清单胶囊：一个会话输入框上方，Paseo 为每个可见会话标签页挂载。 */
@@ -166,6 +167,7 @@ export default function contribute(client: PluginClientContext) {
   // R50 统一待确认胶囊（顶栏「待确认 · N」，R80 起直接复用宿主 ComposerPill，仅图标保留 statusWarning）与三模式卡片弹层；
   // 其注册在 removers 胶囊区首位（R81 顺序：待确认 → 批注 → 目标停下位 → 需求 → 目标末位），解除函数仍由同一 removers 统一完整执行。
   const stopWeb = startWebAnnotations(runtime);
+  if (Platform.OS === 'web') removers.push(registerWebChatImageStrip(client));
   if (Platform.OS === 'web') {
     // Desktop/browser: the same annotation flow as the context menu, reachable
     // from Settings → Shortcuts and the Command Center without touching the host

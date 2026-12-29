@@ -3,6 +3,8 @@ import { goalControlRpc, goalWakeRpc } from "./shared/goal/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
+import { chatMessageImageReadRpc } from "./shared/chat-image-contract.ts";
+import { createChatMessageImageHandler } from "./server/chat/image-strip.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { keyboardBeaconRpc } from "./shared/keyboard-beacon.ts";
@@ -104,6 +106,8 @@ export default function contribute(server: PluginServerContext, options: Session
   // R145：问答面板 v3 唯一状态真相（staged → turn.after 原子提交）。choices 工具经注入委托暂存；
   // 提交/发送终态回调触发 QA reconcile（发送失败重新标回待处理可重试）。
   let qaV3: ReturnType<typeof createQaV3Handlers> | undefined;
+  // R208: message-bottom attachment strip reader; late-bound to the same host as QA handlers.
+  const chatMessageImageRead = createChatMessageImageHandler({ getPaseo: () => currentPaseo });
   const qaNow = options.qaNow ?? (options.clock ? () => options.clock!.now() : undefined);
   // R50：确认卡片创建/提交/撤回后主动通知目标引擎立即重评估并刷新唯一调度定时器。
   const choices = createChoiceHandlers({
@@ -273,6 +277,10 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(qaImageReadRpc, async (input, context) => {
     bind(context.paseo);
     return qaV3!.imageRead(input as any, context);
+  });
+  server.handle(chatMessageImageReadRpc, async (input, context) => {
+    bind(context.paseo);
+    return chatMessageImageRead(input);
   });
   server.handle(goalControlRpc, async (input, context) => {
     bind(context.paseo);

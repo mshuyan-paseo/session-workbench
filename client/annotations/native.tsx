@@ -9,6 +9,7 @@ import type { PluginRuntime } from './runtime.ts';
 import { EditorModal } from './editor-modal.tsx';
 import { fontSizeOf } from './theme.ts';
 import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
+import { ChatImageStrip } from '../chat/image-strip.tsx';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
@@ -72,6 +73,13 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     const annotate = () => editor.openEditor(scope, messageAnchor(props.item.data));
     return <View ref={viewRef} collapsable={false} style={{ gap: 6 }}>
       <Markdown>{props.item.data.text}</Markdown>
+      <ChatImageStrip
+        agentId={props.agentId}
+        messageId={props.item.data.messageId}
+        text={props.item.data.text}
+        hostId={props.host.id}
+        theme={props.theme}
+      />
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         {notes.map(note => <Pressable key={note.id} accessibilityRole="button" accessibilityLabel={`打开批注：${note.question}`} onPress={() => editor.openEditor(scope, note.anchor, note)} style={{ padding: 5, borderRadius: 7, backgroundColor: props.theme.colors.surface1 }}>
           <Icon name="MessageSquareText" size={16} color={props.theme.colors.accent} />

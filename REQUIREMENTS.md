@@ -3771,6 +3771,32 @@
 - 原始需求：（原文保留，未改写）1. **块一 R204 主聊天本地设计图**：主聊天中已完成的 assistant 消息若含本机栅格设计图 Markdown，须在原生移动端与桌面 Web 均安全显示可点击缩略图，点击打开复用既有全屏灯箱；普通文本/流式/仅远程图/仅代码内伪图保持宿主原渲染，不得靠弱化脱敏或放宽取图边界实现；含本地图的聊天消息在原生与 Web 都必须保留既有划词批注能力。
 - 历史验收设计（已撤出、不再生效，仅留档）：曾实现共享拆分器/服务端位置取图 RPC `session-workbench.chat.timeline.image.read`/`ChatRichMarkdown`/`ChatTimelineImage`与桌面 timeline renderer；返工曾改用 mdast AST，但 R2 差分复审证明仍漏宿主 HTML/数学预处理且破坏行内结构。以上生产代码、依赖与自动化绑定均已移除；不要求当前版本或 QA 旧扫描器继承这些实现。延期后的可点击缩略图/批注等原始需求须在下一版“消息下方附图条”新需求中重新评审验收。
 
+### REQ-101：R208 主聊天消息下方附图条（分支 `feat/r208-chat-image-strip`，基线 `origin/main v0.8.19 = f296e9e813ec70d3402067801dc253eb142bc378`，开发期版本保持 `0.8.19`，仅推功能分支）
+
+- 状态：`active`
+- 来源：R208 派单（个人隔离空间 `pspace_53f4db048c5f_default`，仓外隔离 worktree `artifacts/work-r208-sw-v0820/repo`）及用户 c-146「就按效果图做」确认；视觉以仓外 `artifacts/work-r208-sw-v0820/mockup/` 四张效果图为准，仅作视觉参考的“刚刚 · 3 张本地附图”及图标不实现。
+- 原始需求：已完成的 assistant 消息若正文含本地栅格图片 Markdown 引用，保持正文整条原文交宿主原样渲染/预处理的权威结果，仅在正文之后追加轻量附图条；桌面 Web 缩略图 88×64，手机/原生 72×56，间隙 8，圆角 10，1px 宿主 border、surface1 白底；可点可用图打开复用现行全屏灯箱，触控 ≥44；只读权威时间线重算候选，不接受客户端路径；远程/相对/代码/HTML/Math/普通链接/非栅格不产生槽位；同规范路径去重首现定胜；仅 `TOO_LARGE` 显示不可点“图片过大”，其余取图失败隐藏槽位，全失败整条消失；最多 8 个可取图槽位，超过时末尾以更淡更窄的 56×56 幽灵格显示 `+N` 且不可点、不发第 N 个请求；`+N` 是客户端展示，不成为 RPC 入参；加载用同尺寸安静灰色三点占位；不复刻宿主 Markdown，不新增依赖，不改变旧 QA 图片读取契约/受保护文件/旧聊天行为。
+- 验收场景与真实宿主契约：
+  1. 驳回严格 no-link；直接复用现行 `readSafeRasterImage` realpath/multi-root reader，根内 link 指向根内普通文件放行。
+  2. O1 raw `<img>` 不支持；O2 规范路径去重首次胜出；O3 `TOO_LARGE` 不可点，其余失败隐藏槽，全失败整条消失；O4 超 8 末尾不可点 `+N`。
+  3. O5/O6 归档/关闭/messageId 真实宿主行为未实测者不得假定，找不到稳定消息时不显示条。
+- 验证级别：`auto`（Node 识别器/安全/RPC 测试 + Vitest 门禁 + 真实 Edge 组件级视觉/交互实测；真实 Paseo 守护进程/provider 全链路与真机手势为 `device-only` / 未在本机验证，报告单列）
+- 自动化验证：
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 识别器：inline 裸目标/尖括号/file URL/标题，仅本地栅格，远程相对SVG普通链接与转义排除`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 识别器：引用式 full/collapsed/shortcut、定义先后与首定义、去重按规范路径首现定序`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 识别器：围栏/缩进/多行行内代码/HTML/公式里的伪图不进候选，区间外真图仍在`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 识别器：CRLF/转义斜杠与8张上限、超8统计+N及有界计数，绝不改写原文`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 RPC 契约：新并列方法，严格只收 agentId/messageId/index 0..7，输出沿用QA封闭码`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 服务端：权威原文重算 index，按原字节返回PNG/JPEG/GIF/WebP；旧QA reader契约不变`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 服务端：时间线向前分页、重复messageId异文/畸形/错误页/错agent/user_message 全部fail-closed`
+  - `tests/qa/r208-chat-image-strip.test.ts` :: `R208 服务端安全：复用现行reader——越界/悬空链接拒绝，目录/SVG伪装/BMP/超大拒绝，根内link指向根内普通文件按现行放行`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `Web timeline shell：仅完成且有候选的 assistant_message 被认领，原文原样、streaming/无候选/停止均不碰`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `桌面真实Edge：3张88×64白瓦片+1px边+radius10，仅发起3次RPC，不显示“刚刚/本地附图”示意chrome`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `真实灯箱：点击第1张打开现行QaImageLightbox，390×844白底控件44+完整截图，点×关闭`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `手机真实Edge：5张72×56、gap8、strip可横滑，最后一张仅露约38/72，页面根无横溢`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `状态真实Edge同屏：灰色三点加载、TOO_LARGE不可点灰格、+3幽灵格不发第9次请求、NOT_FOUND隐藏空槽/全失败整条消失`
+- 说明：版本/锁文件/manifest/发布脚本/受保护文件相对基线零 diff；零新增依赖；不安装、不重载、不合入 main/dev、不发版。真实 Edge 截图只验证实际生产组件渲染与交互；测试外围简单 host 容器不是真实 Paseo 外壳，未验证真实归档/关闭/长历史/原生真机手势。
+
 ## 需求变更记录
 
 - `2026-12-29`（R204，个人隔离空间，仓外独立 worktree `artifacts/work-r204-sw-v0819/repo`，分支 `feat/r204-r205-sw-v0819`，基线 `72f0911a878f66685b33a338c88d3d1f7bd82994`，版本保持 `0.8.18`，仅推特性分支，不发版/不安装不重载/不打 tag/不触碰 main/dev）：**REQ-99 最终 active 范围为已答确认卡片只读回看 + 需求清单防覆盖七环 + staged 卡片当轮安全绑定**；块一主聊天本地图原位显示经初版与返工 r1 后仍未过 R2，加可行性调查确认宿主无公开图片渲染接口，用户裁决 v0.8.19 只发已过审部分，主聊天本地图整块撤出（共享拆分器、位置 RPC `session-workbench.chat.timeline.image.read`、ChatRichMarkdown/ChatTimelineImage、Web timeline 接管、三项 mdast 运行时依赖与专属测试全部移除），主聊天恢复整条原文交宿主 Markdown，原需求与延期原因原文保留于 **REQ-100（retired，延期至下一版“消息下方附图条”另开需求）**。最终保留新增自动化绑定 **30 条**（Vitest 23 = 防覆盖 15 + staged 8；UI 结构 5 = 已答回执 4 + 新增 v0.8.19 不接管剥离回归 1；真实 Edge 2 = choices-browser 桌面/手机已答回执）；撤出的主聊天看图专属测试 29 条不再计数。QA 旧扫描器为既有行为本轮不改。`package.json`/`package-lock.json`/版本/清单/发布脚本相对 v0.8.18 零 diff。**随后 R204/R132 母版同步（v0.8.19 发版前）**：按已晋升现行模板 `scripts/templates/`，以官方 `sync-gates.mjs --apply --repos session-workbench` 将 `shared/private-text-redaction.ts` 与 `tests/shared/path-redaction-vectors.json` 逐字节同步。**大小/SHA-256 均为 LF 规范 Git blob 口径（`git show <rev>:<path>` 原始字节复算，旧侧不取 CRLF 工作树检出字节）**：母版旧 `190,312B`/`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f` → 新 `300,767B`/`a9fc4d76ec8c6a8d0a1c81df5b0ec013699f26c8ef592fbf18f6aaaddda42379`；向量旧 `189,542B`/`dcb110af748cc42c63794c2e4fc6e9cf71c2c0580aa26a21a2a2e4971685524d` → 新 `619,511B`/`32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`（560→1892条）。另外8个对应脚本/daemon副本统一LF后逐字节同模板、Git canonical 无 diff；新母版19个导出名集合与旧版一致、typecheck/全部母版相关3802用例通过，仅更新既有 `tests/shared/fix-228m-master.test.ts` 硬编码向量数560→1892及REQ绑定标题（无生产适配代码）。`sync-gates --check` PASS，8项门禁全部exit0；先红后绿、8门禁与报告见 `report-r204-v0819.md` 剥离章及“母版同步”章。

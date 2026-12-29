@@ -112,6 +112,56 @@ export function getCachedQaImage(input: QaImageReadInput): LoadedQaImage | null 
   return entry ? { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt: entry.alt, ...(entry.fileName ? { fileName: entry.fileName } : {}) } : null;
 }
 
+export interface CachedImageState {
+  status: "loading" | "ready" | "error";
+  image?: LoadedQaImage;
+  code?: string;
+}
+
+/**
+ * R208: generic secure-image loader reusing the exact QA LRU/pin/URI lifecycle.
+ * Callers must pass a namespaced key (the chat strip uses `chat-strip\0host\0agent\0message\0index`),
+ * so strip entries share bounded memory without ever colliding with QA archive cache keys.
+ */
+export function useCachedSecureImage(key: string, alt: string, read: () => Promise<any>): CachedImageState {
+  const readRef = useRef(read);
+  readRef.current = read;
+  const hit0 = imageCache.get(key);
+  const [state, setState] = useState<CachedImageState>(hit0
+    ? { status: "ready", image: { uri: hit0.uri, mime: hit0.mime, byteLength: hit0.byteLength, alt } }
+    : { status: "loading" });
+  useEffect(() => {
+    pinQaImageKey(key);
+    return () => { unpinQaImageKey(key); };
+  }, [key]);
+  useEffect(() => {
+    let cancelled = false;
+    const hit = imageCache.get(key);
+    if (hit) {
+      setState({ status: "ready", image: { uri: hit.uri, mime: hit.mime, byteLength: hit.byteLength, alt } });
+      return () => { cancelled = true; };
+    }
+    setState({ status: "loading" });
+    (async () => {
+      try {
+        const res: any = await readRef.current();
+        if (cancelled) return;
+        if (!res || res.ok !== true) {
+          setState({ status: "error", code: typeof res?.code === "string" ? res.code : "NOT_FOUND" });
+          return;
+        }
+        const uri = createQaImageUri(res.mime, res.base64);
+        const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt, base64: res.base64 });
+        if (!cancelled) setState({ status: "ready", image: { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt } });
+      } catch {
+        if (!cancelled) setState({ status: "error", code: "NOT_FOUND" });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [key, alt]);
+  return state;
+}
+
 const ERROR_LABEL: Record<string, string> = {
   TOO_LARGE: "图片过大", UNSUPPORTED: "不支持的图片格式", NOT_ALLOWED: "图片不可访问", NOT_FOUND: "图片不存在",
 };
