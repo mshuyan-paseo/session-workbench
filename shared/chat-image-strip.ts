@@ -48,6 +48,7 @@ interface AstNode {
   alt?: string | null;
   identifier?: string | null;
   children?: readonly AstNode[];
+  position?: { start?: { offset?: number | null }; end?: { offset?: number | null } } | null;
 }
 
 function cleanAlt(raw: string | null | undefined): string {
@@ -77,16 +78,63 @@ function* walk(root: AstNode): Generator<AstNode> {
  * real image sharing a paragraph with inline HTML (accepted false negative: same policy as host
  * raw HTML being private/unreplicated). Definitions are still collected from ordinary AST nodes.
  */
-function* walkImageNodes(root: AstNode): Generator<AstNode> {
+function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque: boolean }> {
   const stack: Array<{ node: AstNode; htmlOpaque: boolean }> = [{ node: root, htmlOpaque: false }];
   while (stack.length > 0) {
     const { node, htmlOpaque } = stack.pop()!;
-    if (!htmlOpaque && (node.type === "image" || node.type === "imageReference")) yield node;
+    yield { node, htmlOpaque };
     const children = node.children;
     if (!children || children.length === 0) continue;
     const inlineHtmlBoundary = node !== root && children.some(child => child.type === "html");
     for (let i = children.length - 1; i >= 0; i -= 1) stack.push({ node: children[i]!, htmlOpaque: htmlOpaque || inlineHtmlBoundary });
   }
+}
+
+/** R1B: image nodes only, excluding the conservative inline-raw-HTML boundary. */
+function* walkImageNodes(root: AstNode): Generator<AstNode> {
+  for (const { node, htmlOpaque } of walkConservative(root)) {
+    if (!htmlOpaque && (node.type === "image" || node.type === "imageReference")) yield node;
+  }
+}
+
+/**
+ * R1B (host adaptMarkdownMath parity for slash delimiters; NOT a copy of private code):
+ * Paseo 0.22.4 hides `\(…\)` and `\[…\]` math ranges from final image collection. Canonical
+ * micromark math only recognizes dollar forms, so we conservatively derive slash-delimiter ranges
+ * from mdast `text` node raw source positions only. Text inside code/inlineCode/html/math nodes is
+ * never a `text` child (or is under the htmlOpaque boundary), so a delimiter merely quoted in code
+ * cannot open/close math. Delimiters pair across text nodes/paragraphs in document order for the
+ * common inline case; any unmatched opener fails closed through EOF. We intentionally do not parse
+ * TeX, validate escapes beyond raw `\\(`/`\\[` pairs, or reproduce the host's private full scanner.
+ */
+function collectSlashMathRanges(root: AstNode, originalMarkdown: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  const openers: Array<{ kind: "(" | "["; start: number }> = [];
+  for (const { node, htmlOpaque } of walkConservative(root)) {
+    if (htmlOpaque || node.type !== "text") continue;
+    const start = node.position?.start?.offset;
+    const end = node.position?.end?.offset;
+    if (typeof start !== "number" || typeof end !== "number" || start < 0 || end <= start) continue;
+    const raw = originalMarkdown.slice(start, end);
+    for (let i = 0; i < raw.length - 1; i += 1) {
+      if (raw[i] !== "\\") continue;
+      const next = raw[i + 1];
+      if (next === "(" || next === "[") {
+        openers.push({ kind: next, start: start + i });
+      } else if (next === ")" || next === "]") {
+        const wanted = next === ")" ? "(" : "[";
+        const top = openers[openers.length - 1];
+        if (top && top.kind === wanted) {
+          openers.pop();
+          ranges.push({ start: top.start, end: start + i + 2 });
+        }
+        // Mismatched/orphan closers are ordinary characters; an outer unmatched opener stays open
+        // and consequently fails closed to EOF.
+      }
+    }
+  }
+  for (const leftover of openers) ranges.push({ start: leftover.start, end: originalMarkdown.length });
+  return ranges;
 }
 
 /**
@@ -99,6 +147,11 @@ export function extractChatStripImageCandidates(markdown: string): ChatStripImag
     extensions: [gfmTable(), math()],
     mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
   }) as unknown as AstNode;
+  const slashMathRanges = collectSlashMathRanges(root, markdown);
+  const insideSlashMath = (offset: number | null | undefined): boolean => {
+    if (typeof offset !== "number") return true; // no source position => cannot clear the node, fail closed
+    return slashMathRanges.some(range => offset >= range.start && offset < range.end);
+  };
   // First collect parsed definitions only. Definitions inside code/inlineCode/html/math never
   // become `definition` nodes. CommonMark identifiers are already Unicode-normalized lowercase.
   const definitions = new Map<string, string>();
@@ -121,6 +174,7 @@ export function extractChatStripImageCandidates(markdown: string): ChatStripImag
       rawAlt = node.alt;
     } else continue;
     if (rawDestination === null) continue;
+    if (insideSlashMath(node.position?.start?.offset)) continue;
     // The ONLY percent decoding in the whole chain. Store the decoded normalized path.
     const decoded = decodeLocalImageDestination(rawDestination);
     if (!decoded.ok || !isLocalRasterPath(decoded.path)) continue;

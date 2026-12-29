@@ -3784,6 +3784,7 @@
   5. **R1-MF-02**：单一共享识别函数 = `fromMarkdown` + `gfmTable` + `math` 的 AST，仅收集 `image` 与能解析到定义的 `imageReference`；代码/HTML/数学由解析器作不透明节点（行内 HTML 所在容器保守忽略），不复刻私有 normalizeMarkdownHtml；问答读图链纯搬移 70 行行为不得改变；差分语料逐条期望槽位数见 `r208-r1-mf02-differential.test.ts`。
   6. **R1-MF-03 安全约束（威胁模型）**：Paseo 0.22.4 `PluginHandlerContext` 只有 `{paseo}`，RPC 无调用者身份，只有已鉴权 UI 边界可调用。附图条 RPC 是只读预览，不是控制动作；**读取有意不套用 QA `guardQaControlTarget`**（该守卫只是问答交互根适用范围，不是权限边界）。安全由可信根 `trustedQaImageRoots(cwd)` + realpath containment + 魔数/大小校验保证；子会话、归档会话、后台会话可正常读图，越信任根、非栅格、越界链接、UNC、`..` 在任何会话均拒绝，错误仅封闭码无路径；不允许写操作/跨主机 URL。
   7. **R1-S-01/O-01/O-02/S-04**：去重键仅附图条折叠连续分隔符、统一方向且大小写不敏感，不改共享解码；权威文本按 `(agentId,messageId)` 缓存30秒并合并并发回取，只缓存文本不缓存图字节，RPC 契约不变；旧 R204 原位接管回归更名澄清但旧断言保留；原生父容器 gap6 + strip marginTop2 = 总间距8，Web默认8。
+  8. **R1B 返工补正**：宿主在 fromMarkdown 前还会屏蔽 `\(…\)`、`\[…\]` 公式区间；保留恢复原有两条反斜杠公式零槽期望，并在 AST 层仅以非代码/非HTML/非数学的 `text` 节点源码范围配对反斜杠分隔符，图片节点起点落在区间内即跳过。支持行内 `\(…\)`、单行/跨行块级/嵌套 `\[…\]`、跨行圆括号；代码区里的 `\(`/`\)` 不生效；只有开头没有结尾的开分隔符保守屏蔽至文档末尾；不复刻私有 adaptMarkdownMath，QA 搬移70行与读图行为不变。差分用例文件 `tests/qa/r208-r1b-math-delimiters.test.ts`（20例）与旧零候选表恢复两条。
 - 验证级别：`auto`（Node AST差分/安全/RPC/缓存测试 + Vitest UI结构 + 真实 Edge 组件级与受控宿主对照，全部接入官方门禁；真实 Paseo daemon/provider 全链路、真机手势不在本机自动化内）
 - 真实宿主实测项（R1-S-03，**不接入 npm test**；v0.8.20 发版后仅公司-pc 试点，由主控执行）：使用 `tests/manual/r208-real-paseo-web-ab.mjs` 在真实 Paseo Web（真实守护进程、Edge 打开真实页面）对同一条含本地图消息分别采集插件启用（R208 公开 Markdown 壳+strip）与禁用（宿主原生/回退 v0.8.19）两态的正文 DOM、innerText、几何位置、链接与真实 Ctrl+C 划词复制结果；脚本 `compare` 全部一致才允许滚动其他主机，不一致立即回退 v0.8.19 并停手。本轮仅交付脚本与操作契约，未在真实启用态执行，不写成已实测。
 - 自动化验证：

@@ -66,6 +66,9 @@ test("R208 识别器：围栏/缩进/多行行内代码/HTML/公式里的伪图�
     "$$\n" + fake + "\n$$",
     "$$" + fake + "$$",
     "$" + fake + "$",
+    // R1B: the host also treats LaTeX slash delimiters as math, so these expectations are mandatory.
+    "\\[" + fake + "\\]",
+    "\\(" + fake + "\\)",
     '<img src="C:/repo/raw.png" alt="x">',
   ];
   for (const text of cases) {
