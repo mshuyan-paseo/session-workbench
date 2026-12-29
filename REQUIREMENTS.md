@@ -3997,37 +3997,65 @@
 - 验收场景与真实宿主契约：
   1. **R3-M01 外层与内层统一结算**：`server/requirements/service.ts` live 外层 `withAbortableIoTimeout(REQUIREMENT_LIVE_PROBE_TIMEOUT_MS,...)` 传入第五参 `options.awaitSettlementOnTimeout === true`，同时把 signal 与结算模式传给 `probeRequirementChildren`。`probeRequirementChildren` 链条内全部 I/O 统一为可结算超时：目录 `hosts.list({signal})`（新增 GoalHostsApi 可选信号参数）、远端 routed client `getClient` 获取 `acquireRemoteProbeClient`、本机 `agents.list({signal})`、远端 `client.agents.list({signal})` 均接收 outerSignal 与 awaitSettlementOnTimeout；`recordAuthoritativeRemoteHosts`/`evaluateRemoteWait`/`probeRemoteHostChildrenDetailed` 增加可选 `{awaitSettlementOnTimeout,signal}` 并默认 false 保留既有硬超时。0.23.0+ 长命 `servicePaseo` 仍不传结算模式，6000ms 忽略 signal 的慢服务硬超时 3s 内降级返回、scoped pending=0；legacy 6000ms 超出外层 5000ms 总预算时外层与内层都等待到真实结算，仍按外层超时降级 coverage.complete=false/timedOut=true、pendingAtReturn=0、abortedAtReturn=1、0 `Daemon client closed`/`Caller-scoped`。
   2. **全仓调用点核查**：最终 `server/goal/remote-probe.ts` 8 处超时全部为 `withAbortableIoTimeout`（目录 hosts.list、缓存 hosts.list、Detailed getClient、Detailed agents.list、Requirement local agents.list、Requirement remote list agents.list、acquire getClient、Requirement 目录 hosts.list），均接收对应 signal/settlement 参数，无 `withIoTimeout` 残留；`server/requirements/service.ts` 1 处外层已透传第五参。剩余 `withIoTimeout` 10 处仅在 `server/goal/delivery.ts`（queue.list/refresh/queue.withdraw 4 处）与 `server/goal/engine.ts`（send wait/queue list/withdraw×2/providers.listUsage 6 处），均为 GoalEngine 长命引擎句柄的硬超时/历史兼容路径，不在 `awaitSettlementOnTimeout===true` 链路也不接收 requirement legacy scoped 探针上下文，按原契约保持不变。
-  3. **R3-S01 旧字符串遗留 null 孤儿**：`recoverNullDrafts` 建立候选时同时保存按 completed 工具调用精确配对出的 null draftIds/markIds；当唯一候选 `attemptFinalize` 返回 `ignored`（含人工/旧字符串 `terminalTurns={"t-failed-legacy":"failed"}` 无可冻结快照、由已完整时间线确认旧 c-1 归属该 failed turn 并 markIgnored 的场景），仅对这批已确认配对的 ID 调用 `discardDraftsForTurn(agentId,null,draftIds,false,markIds)` 清理，随后返回；新鲜无关 null c-2 未配对绝不被扫，仍保留且无 QA 主题、ignored=true、legacy terminal 记录清空。缺失/截断时间线仍受 REQ-105/106 fail-closed 保护不进入此分支。
+  3. **R3-S01 旧字符串遗留 null 孤儿（历史实现，已由 REQ-109 最终取代）**：R3 曾在 recoverNullDrafts 按 completed 调用实时配对即时清理 null；R4 先改为最旧配额迁移；R5 实证任何按 inputKey 猜配额即时删旧都可能补位误删新鲜项，已彻底删除 `oldestPairedIds`/`legacyStringUnsettled` 及全部即时 null 删除。现行唯一契约：旧字符串终态无冻结快照，只结案 ignored/清 terminal，绝不即时删除任何 turnId:null 项；结案退池后由正常 `cleanupExpired()` 仅在超 stagingTtlMs 时清理旧孤儿。缺失/截断时间线仍受 REQ-105/106 fail-closed 保护。详见 REQ-109。
 - 自动化验证：
   - `tests/shared/r221-r3-outer-settlement.test.ts` :: `R221 R3-M01 legacy live 外层5s与内层agents.list 6000ms忽略signal：透传结算模式，等待至自然完成仍按超时降级，pendingAtReturn===0`
   - `tests/shared/r221-r3-outer-settlement.test.ts` :: `R221 R3-M01 legacy live hosts.list 6000ms慢于外层总预算：目录探测同样等待结算并归类外层超时，pendingAtReturn===0 且 abortedAtReturn===1`
   - `tests/shared/r221-r3-outer-settlement.test.ts` :: `R221 R3-M01 legacy requirement_upsert 内层agents.list 6000ms忽略signal：工具等待真实结算后 fail-closed，pendingAtReturn===0`
   - `tests/shared/r221-r3-outer-settlement.test.ts` :: `R221 R3-M01 legacy requirement_upsert hosts.list 6000ms慢探针：目录调用同样进入结算链路，工具返回 pendingAtReturn===0`
   - `tests/shared/r221-r3-outer-settlement.test.ts` :: `R221 R3-M01 0.23.0 servicePaseo live 6000ms忽略signal：长命服务路径保持硬超时返回不卡死，scoped pendingAtReturn===0`
-  - `tests/qa/r221-r3-legacy-null-orphan.test.ts` :: `R221 R3-S01 旧字符串 terminalTurns 遗留：已配对归属 ignored 旧回合的旧 null 孤儿 c-1 被清理，新鲜无关 null c-2 完好保留，零主题且 ignored:true`
+  - `tests/qa/r221-r3-legacy-null-orphan.test.ts` :: `R221 R3-S01/R5-M01 旧字符串 terminalTurns 遗留：无快照不做启发式即时删，c-1/c-2 多轮保留，结案退池后推过TTL由cleanupExpired仅清超龄旧c-1，新鲜c-2完好且ignored:true`
   - 回归复用：`tests/shared/r221-r2-scoped-settlement.test.ts` 6 条、`tests/shared/r221-r1-scoped-probe.test.ts` 3 条、`tests/qa/r221-r2-terminal-snapshot.test.ts` 2 条、`tests/qa/r221-r1-incomplete-fail-closed.test.ts` 2 条、既有 Goal remote-wait/S06 dispose/R134 启动去重共 37 条均通过。
 - 说明：先红基线（未改生产 `2a756c58`）存仓外 `logs/r3-red-scoped-6s.log`（3 fail/2 pass：legacy live agents/hosts 与 legacy tool hosts 三项 pendingAtReturn 均1；legacy tool agents 与0.23硬超时两项原绿）与 `logs/r3-red-legacy-null.log`（0/1：c-1 未清，actual ['c-1','c-2']）。修复后 `logs/r3-green-scoped-6s.log` 5/5、`logs/r3-green-legacy-null.log` 1/1、`logs/r3-green-combined.log` 19/19、`logs/r3-unit-first.log` 5130/5130 全绿，最终全套门禁见 `logs/r3-full-npm-test-final.log` 等最终日志。版本/SDK pin/manifest/lockfile/scripts/母版零变更。
 
 ### REQ-108：R221 R4 唯一必修 R4-M01 根治收口｜已结案旧回合退出 null 候选池，严禁实时 inputKey 连坐新鲜同输入项（基于 `ad6a932749`，版本保持 `0.8.21`）
 
 - 状态：`active`
-- 来源：公司-笔记本 `c7fc3279` R4 复审确认 R3-M01 七路径 100% PASS、0 建议；仅余唯一阻断必修 R4-M01：R3-S01 在 recoverNullDrafts 对已 ignored 且无 terminal 的旧回合仍实时按 inputKey 配对并无条件删除同输入新鲜 null 草稿/mark，连续两轮恢复会连坐清掉新鲜 c-2/qm-2。本条仅改 `server/qa/v3.ts` 与 QA 回归/文档，为 REQ-107 中 R3-S01 恢复语义的最终取代与收紧。
-- 原始需求：彻底撤除已结案旧回合的无条件实时 inputKey 清理；构造候选池前检查 archive accounted 与 journal.terminalTurns，已结案且无待收口 terminal 的回合直接退出候选池；对象冻结快照只清显式 turnId 与冻结 IDs；旧字符串终态仅在首轮「仍为字符串且 !accounted.ignored」时一次性清理当前 createdAt 最旧且精确配对的旧孤儿（按旧 completed call 同 inputKey 计数封顶）；历史超龄 null 孤儿交正常 cleanupExpired 按 TTL 清理，新鲜同输入项绝不误删；连续两轮 recoverAll 后新鲜项仍完好。
+- 来源：公司-笔记本 `c7fc3279` R4 复审确认 R3-M01 七路径 100% PASS、0 建议；仅余唯一阻断必修 R4-M01：R3-S01 在 recoverNullDrafts 对已 ignored 且无 terminal 的旧回合仍实时按 inputKey 配对并无条件删除同输入新鲜 null 草稿/mark，连续两轮恢复会连坐清掉新鲜 c-2/qm-2。本条仅改 `server/qa/v3.ts` 与 QA 回归/文档。**R5 后记：本条保留有效的只有“已结案无 terminal 退池 / 对象冻结快照 / 正常 TTL 清理”；其中旧字符串最旧配额即时迁移仍存在补位误删反例，已由 REQ-109 彻底删除，以下旧字符串即时删除描述仅作历史追溯。**
+- 原始需求：彻底撤除已结案旧回合的无条件实时 inputKey 清理；构造候选池前检查 archive accounted 与 journal.terminalTurns，已结案且无待收口 terminal 的回合直接退出候选池；对象冻结快照只清显式 turnId 与冻结 IDs；旧字符串终态 R4 曾仅在首轮「仍为字符串且 !accounted.ignored」时按 createdAt 最旧配额清理旧孤儿（该启发式已被 R5 删除，现行见 REQ-109）；历史超龄 null 孤儿交正常 cleanupExpired 按 TTL 清理，新鲜同输入项绝不误删。
 - 验收场景与真实宿主契约：
-  1. **候选池唯一不变量**：`recoverNullDrafts` 读取 journal，对每个 timeline 回合查 `archive.isTurnAccounted`；若 `committed || ignored` 且 `journal.terminalTurns[tid] === undefined`，`continue` 跳过，不参与 `pairDraftsWithCalls`/`pairMarksWithCalls` 候选匹配，更不调用 `discardDraftsForTurn`。已 ignored 但仍有陈旧 terminal 的回合若进入候选，只由 attemptFinalize 清陈旧记录，`legacyStringUnsettled` 因 `!accounted.ignored` 为假绝不删除 null 项。
-  2. **冻结对象快照唯一终态收口**：`terminalTurns[tid]` 为对象时 `legacyStringUnsettled=false`；attemptFinalize → finalizeRememberedTerminal 仅按显式 turnId 或冻结 `{draftIds,markIds}` 清理并 markIgnored/清 terminal，recoverNullDrafts 不再做任何实时配对删除；第二轮该回合已结案且 terminal 清空，退出候选池。
-  3. **旧字符串仅首轮一次性迁移**：仅当候选构造时 terminal 仍为纯字符串、`!accounted.committed && !accounted.ignored`，且本次 attemptFinalize 返回 ignored 时，`oldestPairedIds` 对不同 inputKey 统计旧 completed call 次数、对 null 项按 `createdAt` 升序（并列按 ID）选取最旧匹配项，总数不超过旧调用数；draft/mark 分别按 completedChoiceCalls/completedQaMarks 精确同 inputKey 选择，只 discard 选中 ID。首轮 attemptFinalize 已 markIgnored 并删除 terminal；第二轮 ignored+无 terminal 直接跳过，同输入新鲜 c-2/qm-2 绝不再触碰。
+  1. **候选池唯一不变量（R5 继续保留）**：`recoverNullDrafts` 读取 journal，对每个 timeline 回合查 `archive.isTurnAccounted`；若 `committed || ignored` 且 `journal.terminalTurns[tid] === undefined`，`continue` 跳过，不参与 `pairDraftsWithCalls`/`pairMarksWithCalls` 候选匹配，更不调用 `discardDraftsForTurn`。已 ignored 但仍有陈旧 terminal 的回合若进入候选，只由 attemptFinalize 清陈旧记录，recoverNullDrafts 不删除任何 null 项。
+  2. **冻结对象快照唯一终态收口（R5 继续保留）**：`terminalTurns[tid]` 为对象时 attemptFinalize → finalizeRememberedTerminal 仅按显式 turnId 或冻结 `{draftIds,markIds}` 清理并 markIgnored/清 terminal，recoverNullDrafts 不做任何实时配对删除；第二轮该回合已结案且 terminal 清空，退出候选池。
+  3. **旧字符串仅首轮一次性迁移（历史，已由 REQ-109 删除）**：R4 曾用 `oldestPairedIds` 按旧 completed call 同 inputKey 配额选择最旧 null 项即时 discard；R5 反例证明无旧孤儿或旧少新多时会把新鲜同输入项补位删除，此启发式及 `legacyStringUnsettled` 已彻底物理删除，现行旧字符串绝不即时删任何 null 项，仅结案退池并交正常 TTL cleanupExpired。
   4. **超龄历史孤儿正常 TTL 收口**：已 ignored 且无 terminal 的旧回合退出候选后，若同输入旧 null c-1 已超 stagingTtlMs，则走到末尾 `cleanupExpired()` 按 expired IDs 清理；未超 TTL 的新鲜同输入 c-2 不在 expired 名单，完好保留。缺失/截断 timeline 的 R1 MF-01 fail-closed 保护不变。
 - 自动化验证：
   - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01 冻结对象快照 × 相同inputKey draft：连续两轮 recoverAll 仅清旧 c-1，新鲜同输入 c-2 在两轮后仍完好`
   - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01 冻结对象快照 × 相同inputKey mark：连续两轮 recoverAll 仅清旧 qm-1，新鲜同输入 qm-2 在两轮后仍完好`
-  - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01 旧字符串终态 × 相同inputKey draft：连续两轮 recoverAll 首轮仅清旧 c-1 并清terminalTurns，次轮新鲜同输入 c-2 仍完好`
-  - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01 旧字符串终态 × 相同inputKey mark：连续两轮 recoverAll 首轮仅清旧 qm-1 并清terminalTurns，次轮新鲜同输入 qm-2 仍完好`
+  - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01/R5-M01 旧字符串终态 × 相同inputKey draft：首轮不做启发式即时删并清terminalTurns，多轮TTL内旧c-1与新鲜c-2均完好，推过TTL后仅清超龄旧c-1保留新鲜c-2`
+  - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01/R5-M01 旧字符串终态 × 相同inputKey mark：首轮不做启发式即时删并清terminalTurns，多轮TTL内旧qm-1与新鲜qm-2均完好，推过TTL后仅清超龄旧qm-1保留新鲜qm-2`
   - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01 已ignored且无terminal旧回合退出候选池：超TTL旧null孤儿由cleanupExpired清理，未超TTL同输入新鲜c-2保留`
   - 回归保护：`tests/qa/r221-r3-legacy-null-orphan.test.ts` 1条、`tests/qa/r221-r2-terminal-snapshot.test.ts` 2条、`tests/qa/r221-r1-incomplete-fail-closed.test.ts` 2条随新实现全部绿；`tests/qa/r162-qa-intake-filter.test.ts` 等既有 R162/R221 恢复回归经全套门禁复验。
 - 说明：先红基线（未改生产 `ad6a9327`，仅新增回归）仓外 `logs/r4-red-null-same-input.log`：4 fail/1 pass，四组对象/字符串×draft/mark 均首轮通过、第二轮 pass2 新鲜 c-2/qm-2 被实时配对删光（actual [] 期望 ['c-2']/['qm-2']）；第五组已 ignored+TTL 由旧 cleanupExpired 路径原绿守卫。修复后 `logs/r4-green-qa.log` 10/10（R4 五条+R1/R2/R3 五条）、`logs/r4-unit-first.log` 5135/5135，最终全套日志 `logs/r4-full-npm-test-final.log` 等。生产仅改 `server/qa/v3.ts`，未触碰 remote-probe/requirements/choices/goal/timeline-reader/package*/manifest/scripts/脱敏母版。
 
+### REQ-109：R221 R5 减法根治 R5-M01｜彻底删除 oldestPairedIds 启发式即时删除，回归纯粹不变量（基于 `35cc1cb48b`，版本保持 `0.8.21`）
+
+- 状态：`active`
+- 来源：公司-笔记本 `c7fc3279` R5 复审确认「已结案回合退出候选池 + 冻结对象快照 + TTL 清理」全部 PASS、0 建议，唯一阻断 R5-M01：旧版纯字符串终态不含 draftIds/markIds 快照，任何按 inputKey 猜旧调用配额的即时删除都存在“无旧孤儿或旧孤儿少于旧调用数时把新鲜同输入 null 项补位删掉”的不可解反例。本条为 REQ-107/108 中 R3-S01/R4-M01 旧字符串清理语义的最终物理删除与取代；只改 `server/qa/v3.ts` 与本分支新增 R221 QA 测试/文档，未碰任何非 QA 生产文件、主线既有测试或受保护文件。
+- 原始需求：彻底删除 `oldestPairedIds` 与 `legacyStringUnsettled` 即时删除逻辑；`finalizeRememberedTerminal` 保持纯粹，只清理有确定归属证据的项（显式 `turnId===turnId` 与冻结对象快照明确记录的 `draftIds/markIds`）；旧字符串终态只清理显式 turnId、markIgnored 并删除 terminalTurns 结案，绝不即时删除任何 `turnId:null` 项；保留已结案且无待收口 terminal 旧回合退出候选池的不变量；刚刚从 terminal 结案的 ignored 结果不提前 return 跳过 cleanupExpired，让真正超龄旧 null 孤儿按正常 TTL 清理，TTL 内新鲜项在任意组合、连续多轮 recoverAll 下 100% 保留。
+- 验收场景与真实宿主契约：
+  1. **旧字符串结案但不即时删 null**：`terminalTurns[tid]` 仍为纯字符串时，`attemptFinalize → finalizeRememberedTerminal` 因 `frozen=undefined` 仅选择 `d.turnId===turnId`/`m.turnId===turnId` 的显式项；null 项不在清理集，最终仍 markIgnored 并 `clearPendingTurnJournal` 删除 terminalTurns。`recoverNullDrafts` 不再存在 `oldestPairedIds`/`legacyStringUnsettled`/候选实时清理分支。
+  2. **结案当轮不跳过正常 TTL 清理**：`recoverNullDrafts` 唯一候选 attemptFinalize 返回 ignored（对象冻结或旧字符串）时与 not_ready 一样落入末尾 `await cleanupExpired()` 后再返回；`expiredDrafts/expiredMarks` 仍严格按 `at - createdAt >= stagingTtlMs` 计算，只清理已超 TTL 项，不在 TTL 内的一律保留。后续轮次该回合已 ignored 且无 terminal，候选池在 pairing 前即跳过，超龄旧孤儿继续由 cleanupExpired 收口。
+  3. **冻结对象快照保持不变**：对象 `{outcome,draftIds,markIds}` 在首轮即时且仅清冻结旧项、markIgnored/清 terminal；同输入新鲜 draft/mark 在首轮与第二轮均保留，已 ignored+TTL 场景继续通过。
+  4. **R5 四反例连续多轮 + TTL 闭环**：
+     - 旧字符串 × 无旧孤儿仅新鲜 draft：首轮不补位删除，pass1/pass2/pass3 保留，直到该新鲜项自身达到 stagingTtlMs 才由正常 TTL 清理；
+     - 旧字符串 × 无旧孤儿仅新鲜 mark：同上，多轮保留，过自身TTL才正常过期；
+     - 旧字符串 × 旧2 calls 仅1旧孤儿 + 1新鲜同输入 draft：旧字符串无快照首轮不删任何 null（旧+新均留），多轮 TTL 内均完好；时钟推过旧孤儿 TTL 而新鲜项仍差10s未过期时，cleanupExpired 仅清旧孤儿，新鲜同输入 c-2 保留；
+     - 旧字符串 × 旧A+B calls 仅旧B孤儿 + 新鲜A draft：首轮不把新鲜A按旧A调用配额补位删，旧B+新A多轮均保留；推过旧B TTL 且新鲜A未过期时仅旧B被清，新鲜A保留。
+  5. **既有 R221 恢复回归同步**：`r221-r3-legacy-null-orphan.test.ts` 按新契约为旧字符串旧 c-1 与新鲜无关 c-2 多轮保留、结案 ignored/清 terminal、推过旧TTL后由 cleanupExpired 只清 c-1；`r221-r4-null-same-input.test.ts` 对象 draft/mark 仍首轮冻结清理+多轮保留，旧字符串 draft/mark 改为首轮旧+新均留/多轮保留，推过旧TTL后仅清超龄旧项保留新鲜；未改动任何主线既有测试。
+- 自动化验证：
+  - `tests/qa/r221-r5-legacy-no-heuristic.test.ts` :: `R221 R5-M01 旧字符串×无旧孤儿仅新鲜draft：不按旧completed call启发式配额补位删新鲜，连续多轮保留且过TTL后才正常过期`
+  - `tests/qa/r221-r5-legacy-no-heuristic.test.ts` :: `R221 R5-M01 旧字符串×无旧孤儿仅新鲜mark：不按旧completed调用配额补位删新鲜，连续多轮保留且过TTL后才正常过期`
+  - `tests/qa/r221-r5-legacy-no-heuristic.test.ts` :: `R221 R5-M01 旧字符串×旧2calls仅1旧孤儿+1新鲜同输入draft：首轮不删任何null，结案退池后推时钟由cleanupExpired只清超龄旧孤儿保留新鲜`
+  - `tests/qa/r221-r5-legacy-no-heuristic.test.ts` :: `R221 R5-M01 旧字符串×旧A+B calls仅旧B孤儿+新鲜A draft：不把新鲜A补位删掉，结案退池后TTL只清超龄旧B保留新鲜A`
+  - `tests/qa/r221-r3-legacy-null-orphan.test.ts` :: `R221 R3-S01/R5-M01 旧字符串 terminalTurns 遗留：无快照不做启发式即时删，c-1/c-2 多轮保留，结案退池后推过TTL由cleanupExpired仅清超龄旧c-1，新鲜c-2完好且ignored:true`
+  - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01/R5-M01 旧字符串终态 × 相同inputKey draft：首轮不做启发式即时删并清terminalTurns，多轮TTL内旧c-1与新鲜c-2均完好，推过TTL后仅清超龄旧c-1保留新鲜c-2`
+  - `tests/qa/r221-r4-null-same-input.test.ts` :: `R221 R4-M01/R5-M01 旧字符串终态 × 相同inputKey mark：首轮不做启发式即时删并清terminalTurns，多轮TTL内旧qm-1与新鲜qm-2均完好，推过TTL后仅清超龄旧qm-1保留新鲜qm-2`
+  - 对象快照两条、TTL 已ignored一条及 R1/R2 QA 回归继续绑定 REQ-108/REQ-106/REQ-105；全套门禁复验 R162 等主线既有测试。
+- 说明：先红基线（未改生产 `35cc1cb4`，新增 R5 四反例）仓外 `logs/r5-red-legacy-quota.log`：**0 pass / 4 fail**，四例旧码首轮均把新鲜项按旧调用配额即时删掉，actual `[]`，expected `['c-1']`（仅新鲜draft）、`['qm-1']`（仅新鲜mark）、`['c-1','c-2']`（旧2calls）、`['c-1','c-2']`（混合A/B）。减法修复后 `logs/r5-green-legacy-quota.log` 4/4、`logs/r5-green-qa.log` 14/14、`logs/r5-unit-first.log` 5139/5139，最终全套门禁见 `logs/r5-full-npm-test-final.log` 等。`server/qa/v3.ts` 相对 `35cc1cb4` 为 **+6/-45，净减39行**，彻底删除启发式而非追加补丁；版本、受保护文件与所有禁止子系统零改动。
+
 ## 需求变更记录
+
+- `2026-12-29`（R221 R5 减法根治，基于 `35cc1cb48b` 普通追加 1 笔，分支 `feat/r221-0230-wave2a`，版本保持 `0.8.21`）：新增 REQ-109。彻底物理删除 `oldestPairedIds` 启发式与 `legacyStringUnsettled` 即时删除；旧字符串无冻结快照只 markIgnored/清 terminal，绝不即时删任何 turnId:null；结案 ignored 不跳过末尾 cleanupExpired，超龄旧孤儿交正常 TTL 清理，TTL 内新鲜项经 R5 四反例+更新后的 R3/R4 矩阵连续多轮验证全保留。仅改 `server/qa/v3.ts`、本分支新增 QA 测试与两份文档；先红后绿并全套门禁回归。
 
 - `2026-12-29`（R221 R4 极速终末收口，基于 `ad6a932749` 普通追加 1 笔，分支 `feat/r221-0230-wave2a`，版本保持 `0.8.21`）：新增 REQ-108，仅改 `server/qa/v3.ts` 与 QA 回归/文档。R4-M01 根治 R3-S01 两轮恢复连坐：recoverNullDrafts 先查 archive accounted+journal terminal，已结案且无待收口 terminal 的旧回合直接退出候选池；对象冻结快照仅 finalizeRememberedTerminal 按冻结 IDs 清旧项；旧字符串仅首轮 unsettled 时按同 inputKey 旧 completed call 计数选取 createdAt 最旧 null 孤儿一次性迁移清理并 markIgnored/清 terminal；第二轮无候选，新鲜同输入 c-2/qm-2 完好；已结案旧回合下超 TTL 旧孤儿交 cleanupExpired 正常清理。矩阵4组合×连续两轮 recoverAll+TTL 场景先红后绿并全套门禁回归。
 

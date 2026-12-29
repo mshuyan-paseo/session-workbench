@@ -1606,29 +1606,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       byTurn.set(tid, arr);
     }
     const journal = await archive.loadJournal(agentId);
-    // R221 R4-M01: only the oldest currently staged null items that exactly match old completed
-    // calls may be migrated ONCE for a legacy plain-string terminal record. Never use this for
-    // already-settled turns or object snapshots (whose frozen ID sets are authoritative).
-    const oldestPairedIds = <T extends { createdAt: number; inputKey: string }>(
-      items: readonly T[],
-      calls: readonly { inputKey: string }[],
-      idOf: (item: T) => string,
-    ): string[] => {
-      if (items.length === 0 || calls.length === 0) return [];
-      const remaining = new Map<string, number>();
-      for (const call of calls) remaining.set(call.inputKey, (remaining.get(call.inputKey) ?? 0) + 1);
-      const sorted = [...items].sort((a, b) => a.createdAt - b.createdAt || idOf(a).localeCompare(idOf(b)));
-      const selected: string[] = [];
-      for (const item of sorted) {
-        const left = remaining.get(item.inputKey) ?? 0;
-        if (left <= 0) continue;
-        remaining.set(item.inputKey, left - 1);
-        selected.push(idOf(item));
-        if (selected.length >= calls.length) break;
-      }
-      return selected;
-    };
-    const candidates = new Map<string, { list: unknown[]; legacyStringUnsettled: boolean }>();
+    const candidates = new Map<string, { list: unknown[] }>();
     for (const [tid, list] of byTurn) {
       let accounted: { committed: boolean; ignored: boolean } = { committed: false, ignored: false };
       try { accounted = await archive.isTurnAccounted(agentId, tid); } catch { /* non fatal; attemptFinalize rechecks */ }
@@ -1640,34 +1618,17 @@ export function createQaV3Handlers(options: QaV3Options) {
       const turn = extractTurnContext(list, tid);
       const draftPairs = pairDraftsWithCalls(nullDrafts, turn.completedChoiceCalls);
       const markPairs = pairMarksWithCalls(nullMarks, turn.completedQaMarks);
-      if (draftPairs.length > 0 || markPairs.length > 0) {
-        candidates.set(tid, {
-          list,
-          legacyStringUnsettled: typeof terminal === "string" && !accounted.committed && !accounted.ignored,
-        });
-      }
+      if (draftPairs.length > 0 || markPairs.length > 0) candidates.set(tid, { list });
     }
     if (candidates.size === 1) {
       const [tid, matched] = [...candidates.entries()][0]!;
       const { list } = matched;
       const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list, entriesComplete: true });
-      if (outcome.status === "ignored") {
-        // R221 R4-M01: only a legacy plain-string terminal record observed as unsettled before this
-        // first finalization is eligible for one-time oldest-paired orphan migration. Frozen
-        // object snapshots are cleaned solely by finalizeRememberedTerminal using frozen IDs;
-        // already-ignored turns and all later recovery passes never delete live null items here.
-        if (matched.legacyStringUnsettled) {
-          const turn = extractTurnContext(list, tid);
-          const draftIds = oldestPairedIds(nullDrafts, turn.completedChoiceCalls, draft => draft.cardId);
-          const markIds = oldestPairedIds(nullMarks, turn.completedQaMarks, mark => mark.markId);
-          if (draftIds.length > 0 || markIds.length > 0) {
-            await discardDraftsForTurn(agentId, null, draftIds, false, markIds);
-            warn("已一次性迁移清理旧字符串终态遗留的无回合暂存草稿");
-          }
-        }
-        return;
-      }
       if (outcome.status === "done" || outcome.status === "discarded") return;
+      // R221 R5-M01: legacy plain-string terminal records have no frozen IDs. finalizeIgnored
+      // settles only explicit turnId items; turnId:null items are NEVER guessed/deleted here.
+      // After settlement the old turn exits the candidate pool above, and this pass falls through
+      // to normal TTL cleanupExpired() so genuinely expired null orphans are still collected.
       await cleanupExpired();
       return;
     }

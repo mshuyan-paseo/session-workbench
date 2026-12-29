@@ -9,13 +9,14 @@ import { QaArchive } from "../../server/qa/archive.ts";
 
 const NOW = 2_996_000_000_000;
 
-test("R221 R3-S01 旧字符串 terminalTurns 遗留：已配对归属 ignored 旧回合的旧 null 孤儿 c-1 被清理，新鲜无关 null c-2 完好保留，零主题且 ignored:true", async () => {
+test("R221 R3-S01/R5-M01 旧字符串 terminalTurns 遗留：无快照不做启发式即时删，c-1/c-2 多轮保留，结案退池后推过TTL由cleanupExpired仅清超龄旧c-1，新鲜c-2完好且ignored:true", async () => {
   const archiveRoot = mkdtempSync(join(tmpdir(), "sw-r221-r3-s01-"));
+  const stagingTtlMs = 3_600_000;
   let now = NOW;
   const h = await createQaHarness({
     archiveRoot,
     now: () => now,
-    stagingTtlMs: 3_600_000,
+    stagingTtlMs,
     recoverySweepMs: 0,
     retryDelaysMs: [3_600_000],
   });
@@ -58,16 +59,36 @@ test("R221 R3-S01 旧字符串 terminalTurns 遗留：已配对归属 ignored �
     ]);
 
     await h.qa.recoverAll();
-    const meta = h.paseo.metadataOf("a1");
-    const after = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
-    assert.deepEqual(after?.drafts.map(d => d.cardId), ["c-2"], "old paired null orphan c-1 cleaned; fresh unrelated null c-2 preserved");
-    assert.equal(after?.drafts[0]?.turnId, null);
+    let meta = h.paseo.metadataOf("a1");
+    let after = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+    assert.deepEqual(after?.drafts.map(d => d.cardId), ["c-1", "c-2"], "legacy plain-string terminal has no frozen IDs: no heuristic immediate deletion of any null draft");
     assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined, "ignored legacy failed turn creates zero QA topics");
-    const accounted = await archive.isTurnAccounted("a1", legacyTurnId);
+    let accounted = await archive.isTurnAccounted("a1", legacyTurnId);
     assert.equal(accounted.ignored, true, "legacy failed turn accounted ignored");
     assert.equal(accounted.committed, false);
-    const journal = await archive.loadJournal("a1");
+    let journal = await archive.loadJournal("a1");
     assert.equal(journal?.terminalTurns?.[legacyTurnId], undefined, "legacy terminal record cleared after recovery");
+    assert.equal(Object.keys(journal?.terminalTurns ?? {}).length, 0);
+
+    // Settled turn exited candidate pool: repeated recovery while both items are under TTL keeps both untouched.
+    await h.qa.recoverAll();
+    after = parseQaStagedDocStrict(h.paseo.metadataOf("a1")[QA_STAGED_METADATA_KEY], "a1");
+    assert.deepEqual(after?.drafts.map(d => d.cardId), ["c-1", "c-2"], "second pass keeps both under-TTL null drafts; no live inputKey pairing deletion");
+
+    // Advance only past old c-1 TTL; fresh c-2 remains under TTL by 9s and must survive normal cleanupExpired.
+    now = NOW + stagingTtlMs + 1_000;
+    await h.qa.recoverAll();
+    meta = h.paseo.metadataOf("a1");
+    after = parseQaStagedDocStrict(meta[QA_STAGED_METADATA_KEY], "a1");
+    assert.deepEqual(after?.drafts.map(d => d.cardId), ["c-2"], "expired old null orphan c-1 is collected by normal TTL cleanup; under-TTL fresh c-2 preserved");
+    assert.equal(after?.drafts[0]?.turnId, null);
+    assert.equal(after?.drafts[0]?.createdAt, NOW + 10_000);
+    assert.equal(meta[QA_TOPICS_METADATA_KEY], undefined);
+    accounted = await archive.isTurnAccounted("a1", legacyTurnId);
+    assert.equal(accounted.ignored, true);
+    assert.equal(accounted.committed, false);
+    journal = await archive.loadJournal("a1");
+    assert.equal(Object.keys(journal?.terminalTurns ?? {}).length, 0, "terminalTurns remains empty after TTL cleanup");
   } finally {
     await h.dispose().catch(() => {});
     rmSync(archiveRoot, { recursive: true, force: true });
