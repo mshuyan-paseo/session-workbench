@@ -8,6 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import contribute from "../../index.server.ts";
+import { createBareServicePaseo } from "../shared/fake-service-paseo.ts";
 import { createFakePaseo, createHarness } from "./helpers.ts";
 import {
   CHOICES_METADATA_KEY, CHOICES_RPC_NAME, CHOICES_TOOL, RESOLVE_CHOICES_TOOL,
@@ -709,6 +710,7 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
   const removed: string[] = [];
   const settings: any[] = [];
   const server = {
+    paseo: createBareServicePaseo(),
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); removed.push(name); }; },
     handle(contract: { name: string }) { handlerNames.push(contract.name); },
     registerSettings(definition: any) {
@@ -719,7 +721,7 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
       };
     },
   } as any;
-  const cleanup = contribute(server, { autoWake: false });
+  const cleanup = contribute(server, {});
   const paseo = {
     agents: {
       async list() {
@@ -744,7 +746,7 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     // keyboardBeacon（additive 默认值字段；方案A为原生无条件完整实现、无开关）。R186 旧开关退役语义保留：askWithoutCardGuard 仍被安全忽略。
     // R208 契约更新依据：新增并列的 session-workbench.chat.message.image.read（14→15）；QA 归档读 RPC 原样保留。
     assert.ok(handlerNames.includes("session-workbench.chat.message.image.read"), `统一入口必须注册 R208 消息附图条读取 RPC: ${handlerNames.join(",")}`);
-    assert.equal(handlerNames.length, 15, `R208 新增附图条读取后共 15 个 RPC/订阅: ${handlerNames.join(",")}`);
+    assert.equal(handlerNames.length, 14, `R225 退役 goal.wake 后共 14 个 RPC/订阅（13 RPC + 1 订阅）: ${handlerNames.join(",")}`);
     assert.equal(settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
     assert.deepEqual(settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关");

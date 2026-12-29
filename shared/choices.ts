@@ -830,4 +830,5 @@ export const choicesRpc = defineRpc({
   name: CHOICES_RPC_NAME,
   input: choiceControlInputSchema,
   output: choiceControlOutputSchema,
+  permissions: ["daemon.manage"],
 });

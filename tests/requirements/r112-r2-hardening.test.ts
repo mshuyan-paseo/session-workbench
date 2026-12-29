@@ -411,7 +411,7 @@ describe("R112 r2 / F3：新设 waiting 省略 waitingCardId 自动绑定最新�
 
 describe("R112 r2 / F4+F5：四处口径一致（纯外部自动等待勿标 waiting）、checklist 零增长、描述受控精简", () => {
   it("checklist 遵守 1046/869/273 旧上限；四处均先发卡再标 waiting、纯外部自动等待保持 in_progress+remaining 写明进度勿标 waiting，无外部恢复矛盾", async () => {
-    const reqTools = createRequirementTools(async () => { throw new Error("元数据契约测试不应执行工具"); });
+    const reqTools = createRequirementTools(async () => { throw new Error("元数据契约测试不应执行工具"); }, () => { throw new Error("元数据契约测试不应读取宿主句柄"); });
     const choiceTools = createChoiceTools(async () => { throw new Error("元数据契约测试不应执行工具"); });
     const upsertTool = reqTools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;
     const choiceTool = choiceTools.find(tool => tool.name === CHOICES_TOOL)!;

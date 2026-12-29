@@ -23,6 +23,7 @@ import { METADATA_KEY as REQUIREMENT_METADATA_KEY } from "../../shared/contracts
 import { createQaHandlers } from "../../server/qa/index.ts";
 import contribute from "../../index.server.ts";
 import { createFakePaseo } from "./helpers.ts";
+import { withPages } from "../goal/helpers/timeline-pages.ts";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 
 const QA_TOOL = "publish_qa_answer";
@@ -246,7 +247,7 @@ test("R128r2-A07 严格保留既有契约：第 2/3/4 条逐字不变，R122/R12
 
 async function directOpen(openOptions: { context?: "paseo" | "none" | "empty"; request?: Record<string, unknown> } = {}) {
   const paseo = createFakePaseo();
-  const handlers = createQaHandlers();
+  const handlers = createQaHandlers({ paseo: paseo.api as any });
   const request = baseRequest(openOptions.request);
   const mode = openOptions.context ?? "paseo";
   let out: any;
@@ -297,7 +298,7 @@ test("R128r2-B02 工具描述既有禁止项零削弱：明确提问/原理取�
 
 test("R128r2-B03 交互式顶层根会话始终挂载工具与无冻结通用规范；单参旧调用兼容；重复打开提示恒等无当前态", async () => {
   const paseo = createFakePaseo();
-  const handlers = createQaHandlers();
+  const handlers = createQaHandlers({ paseo: paseo.api as any });
   try {
     const singleArg = await handlers.openBefore({ request: baseRequest() }) as any;
     assert.ok(toolNamesOf(singleArg).includes(QA_TOOL), "单参旧调用仍必须挂载工具");
@@ -315,7 +316,7 @@ test("R128r2-B03 交互式顶层根会话始终挂载工具与无冻结通用规
 
 test("R128r2-B04 openBefore 零额外网络往返：不调用 agents.ref().refresh()/get/list/setMetadata/send，不增加开会话延迟", async () => {
   const f = createFakePaseo();
-  const handlers = createQaHandlers();
+  const handlers = createQaHandlers({ paseo: f.api as any });
   let refAccess = 0, getAccess = 0, listAccess = 0;
   const originalRef = f.api.agents.ref.bind(f.api.agents);
   (f.api.agents as any).ref = (...args: any[]) => { refAccess += 1; return (originalRef as any)(...args); };
@@ -398,7 +399,7 @@ test("R128r2-B07 服务端源码架构锁定：server/qa/index.ts 与 index.serv
   ]) {
     assert.equal(indexServerSource.includes(forbidden), false, `index.server.ts 必须恢复 origin/main 零 QA 风险注入「${forbidden}」`);
   }
-  assert.ok(indexServerSource.includes("createQaHandlers({ tx })"), "index.server.ts 只保留既有 createQaHandlers({ tx })");
+  assert.ok(indexServerSource.includes("createQaHandlers({ tx, paseo: servicePaseo })"), "R225：index.server.ts 的旧 QA 控制入口显式注入长命 server.paseo");
   // R145：生产统一入口彻底退役 publish_qa_answer 工具与提示词注入，旧 qaAnswers 只保留控制 RPC 兼容。
   assert.equal(indexServerSource.includes("qaAnswers.openBefore"), false, "R145：index.server.ts 生产链路不再调用旧 QA openBefore 注入 publish 工具/提示词");
   assert.ok(indexServerSource.includes("createQaV3Handlers"), "R145：生产统一入口接入问答 v3 权威状态机（staged → turn.after 原子提交）");
@@ -531,7 +532,7 @@ function createContributePaseo() {
             }
           },
           async send(...args: any[]) { calls.send.push({ agentId, args }); },
-          timeline: { async refetch() { return { entries: [], hasOlder: false, hasNewer: false, startCursor: null, endCursor: null, error: null }; } },
+          timeline: withPages({ async refetch() { return { entries: [], hasOlder: false, hasNewer: false, startCursor: null, endCursor: null, error: null }; } }),
           queue: { async list() { return { items: [] }; } },
         };
       },
@@ -562,6 +563,7 @@ async function openThroughContribute(
   const metadata = fake.seed(seedId, seed);
   const hooks = new Map<string, (...args: any[]) => any>();
   const server: any = {
+    paseo: fake.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle() {},
     registerSettings(definition: any) {
@@ -571,7 +573,7 @@ async function openThroughContribute(
       };
     },
   };
-  const cleanup = contribute(server, { autoWake: false, log: () => {} } as any);
+  const cleanup = contribute(server, { log: () => {} } as any);
   const requestMetadata = typeof metadata === "object" && metadata !== null && !Array.isArray(metadata)
     ? { ...(metadata as Record<string, unknown>) }
     : metadata;
@@ -653,13 +655,14 @@ test("R128r2-C04 统一入口纯问答答完即停不调用 + 多次打开状态
   const recordMetadata = fake.seed("a1", { metadata: {}, waitingOn: 0, localWaitingOn: 0, backgroundWork: { count: 0 } });
   const hooks = new Map<string, (...args: any[]) => any>();
   const server: any = {
+    paseo: fake.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle() {},
     registerSettings(definition: any) {
       return { read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }), subscribe: () => () => {} };
     },
   };
-  const cleanup = contribute(server, { autoWake: false, log: () => {} } as any);
+  const cleanup = contribute(server, { log: () => {} } as any);
   const open = async () => await hooks.get("agent.open.before")!({
     request: baseRequest({ agentId: "a1", reason: "refresh", metadata: { ...recordMetadata } }),
   }, { paseo: fake.api }) as any;

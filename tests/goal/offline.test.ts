@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 63 REQ-19：插件离线期间输入的 /goal 不丢失。
@@ -99,7 +100,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: {
+          timeline: withPages({
             async refetch(options: any) {
               refetchCalls.push({ agentId, options });
               const failure = timelineFailures.get(agentId);
@@ -123,7 +124,7 @@ function createFakePaseo() {
               const hasOlder = first ? all.some(entry => entry.seqStart < first.seqStart) : false;
               return { entries: slice, hasOlder, startCursor: first ? { epoch: "e", seq: first.seqStart } : null };
             },
-          },
+          }),
         };
       },
       async list(options: any) {

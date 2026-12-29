@@ -4,6 +4,7 @@ import { GoalEngine, type GoalPaseoApi } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { buildGoalModePrompt, buildGoalStartHint, SESSION_GOAL_CANCEL_TOOL, SESSION_GOAL_COMPLETE_TOOL, SESSION_GOAL_START_TOOL, SESSION_GOAL_UPDATE_TOOL } from "../../shared/goal/prompt.ts";
 import { newGoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 106-A（R36）：极简 Markdown 排版规范唯一权威常量统一接入回归。
@@ -67,7 +68,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: [] }; } },
+          timeline: withPages({ async refetch() { return { entries: [] }; } }),
         };
       },
       async list() { return { entries: [], pageInfo: { hasMore: false } }; },

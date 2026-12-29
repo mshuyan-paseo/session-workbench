@@ -3,11 +3,11 @@
  *
  * PROVENANCE: behavior mirrors @getpaseo/plugin@0.20.3 dist/{rpc,settings,attachments,icons}.js
  * VERBATIM (the root entry's dist JS is a real implementation, not a stub). The export
- * surface is exactly the 9 runtime value exports of dist/index.d.ts; `definePlugin`
- * (present in earlier drafts) does NOT exist in SDK 0.20.3 and was removed.
+ * surface was 9 runtime values through 0.22.4; 0.23.0 adds the 10th root export
+ * DirectoryFieldValueSchema, re-exported verbatim from
+ * @getpaseo/protocol@0.23.0 dist/provider-config.js:46-49 (z.discriminatedUnion("mode", ...)).
+ * `definePlugin` does NOT exist in the SDK root entry.
  * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
- * 0.21.3 upgrade (W3): export surface re-verified against the installed SDK — unchanged
- * (still exactly the 9 runtime value exports); behavior provenance above carries over.
  */
 import { z } from "zod";
 
@@ -107,3 +107,9 @@ export function findSvgIconProblem(svg: string): string | null {
   }
   return null;
 }
+
+// --- dist/index.js re-export from @getpaseo/protocol/provider-config (0.23.0) ---
+export const DirectoryFieldValueSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("managed") }),
+  z.object({ mode: z.literal("custom"), path: z.string().trim().min(1) }),
+]);

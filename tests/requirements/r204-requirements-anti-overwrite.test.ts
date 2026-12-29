@@ -414,6 +414,8 @@ describe("R204 2.6 三端提示词同源收口", () => {
   it("requirement_upsert 工具描述、area、batch、mergedInto 参数描述点名单仓/改仓触发/仅同仓合并与只传 id+mergedInto", async () => {
     const tools = createRequirementTools(async () => {
       throw new Error("metadata contract test must not execute tools");
+    }, () => {
+      throw new Error("metadata contract test must not read the host handle");
     });
     const upsertTool = tools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;
     const description = String(upsertTool.description);

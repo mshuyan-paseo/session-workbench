@@ -28,6 +28,7 @@ import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import { resolvePaseoHome } from "../paseo-home.ts";
 import { isTransientNetworkSendError, isUncertainHostSendError } from "../host-delivery.ts";
 import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
+import { requireServicePaseo } from "../service-paseo.ts";
 import { guardQaControlTarget, validateQaControlTargetSnapshot } from "./guards.ts";
 import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic, type QaTerminalTurnEntry } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
@@ -63,8 +64,8 @@ export interface QaSubmitBatchDirectFn {
 
 export interface QaV3Options {
   tx: MetadataTransactionManager;
-  /** R221: long-lived host service API injected from contribute(server.paseo); never overwritten by scoped RPC contexts. */
-  paseo?: PaseoApi;
+  /** R225 S-C1: 0.23.0 长命 server.paseo，唯一允许的后台/状态读写句柄。 */
+  paseo: PaseoApi;
   now?: () => number;
   archiveRoot?: string;
   retryDelaysMs?: number[];
@@ -254,8 +255,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   const pageBudgetBytes = options.pageBudgetBytes ?? 512 * 1024;
   const trustedImageHome = options.trustedImageHome ?? homedir();
 
-  const fixedPaseo = options.paseo !== undefined;
-  let paseoRef: PaseoApi | null = options.paseo ?? null;
+  const servicePaseo = options.paseo;
   let disposed = false;
   const turnBeforeMemory = new Map<string, string | null>();
   const retryTimers = new Map<string, unknown>();
@@ -298,7 +298,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 
   const refreshAgent = async (agentId: string): Promise<{ agent: LiveAgent; metadata: Record<string, unknown> } | null> => {
-    const paseo = paseoRef;
+    const paseo = servicePaseo;
     if (!paseo) return null;
     try {
       const raw: unknown = await paseo.agents.ref(agentId).refresh();
@@ -621,11 +621,11 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 
   const readTurnEntries = async (agentId: string, turnId: string): Promise<TimelineRead> => {
-    const paseo = paseoRef;
+    const paseo = servicePaseo;
     if (!paseo) return { status: "unknown", reason: "unbound", complete: false };
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { timeline = undefined; }
-    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) {
+    if (!timeline || typeof timeline.pages !== "function") {
       return { status: "unknown", reason: "unavailable", complete: false };
     }
     try {
@@ -653,11 +653,11 @@ export function createQaV3Handlers(options: QaV3Options) {
     agentId: string,
     _limit = 200,
   ): Promise<{ entries: unknown[]; complete: boolean; reason?: TimelineReadReason } | null> => {
-    const paseo = paseoRef;
+    const paseo = servicePaseo;
     if (!paseo) return null;
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
-    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) return null;
+    if (!timeline || typeof timeline.pages !== "function") return null;
     try {
       const scan = await scanTimeline<unknown>(timeline as TimelineLike<unknown>, {
         limit: 200,
@@ -1720,7 +1720,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 
   const listAgents = async (): Promise<Array<{ id: string; metadata: Record<string, unknown> | null }>> => {
-    const paseo = paseoRef;
+    const paseo = servicePaseo;
     const agents = paseo?.agents as any;
     if (!agents || typeof agents.list !== "function") return [];
     const out: Array<{ id: string; metadata: Record<string, unknown> | null }> = [];
@@ -3143,7 +3143,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       return Boolean(doc?.jobs.some(job => job.status === "queued"));
     },
     send: async (agentId, job) => {
-      const paseo = paseoRef;
+      const paseo = servicePaseo;
       if (!paseo) throw new Error("宿主上下文尚未绑定，无法投递待发任务");
       if (typeof job.queuedPayloadText !== "string" || job.queuedPayloadText.length === 0) {
         throw new Error("待发任务缺少精确线缆载荷（sent 摘要不可投递）");
@@ -3151,7 +3151,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       await paseo.agents.ref(agentId).send(job.queuedPayloadText, { messageId: job.messageId, activeTurnBehavior: "queue" });
     },
     probe: async (agentId, job) => {
-      const paseo = paseoRef;
+      const paseo = servicePaseo;
       if (!paseo) return { status: "unknown", reason: "unavailable", error: new Error("宿主上下文尚未绑定") };
       return await probeChoiceTimelineDelivery(paseo, agentId, job.messageId);
     },
@@ -3173,7 +3173,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     setTimer,
     clearTimer,
     warn,
-    getPaseo: () => paseoRef ?? undefined,
+    getPaseo: () => servicePaseo,
     isDisposed: () => disposed,
     refreshAgent,
     readDocs,
@@ -3203,7 +3203,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       if (inputText === undefined) {
         // v0.8.12：仅 supersedeCardIds（例如旧版 legacy 卡被单独提交、同屏未填 v3 卡随单收口）——无需宿主投递，仅原子收口。
         if (supersedeRequested.length === 0) return { ok: false, code: "INVALID_INPUT", error: "批量提交至少需要一张已填卡片或非空补充正文" };
-        if (!paseoRef || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+        if (disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
         try {
           const result = await tx.run(agentId, async t => {
             const snap = await refreshAgent(agentId);
@@ -3246,7 +3246,7 @@ export function createQaV3Handlers(options: QaV3Options) {
           return { ok: false, code: "INTERNAL", error: sanitizeText(error) };
         }
       }
-      if (!paseoRef || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
+      if (disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
       const payloadHash = sha256Hex(inputText);
       const recoveryKeyHash = input.recovery !== undefined ? qaOutboxRecoveryIntentHash(input.recovery) : undefined;
       try {
@@ -3520,7 +3520,7 @@ export function createQaV3Handlers(options: QaV3Options) {
     const rawText = input.text;
     if (typeof rawText !== "string" || rawText.trim().length === 0) return { ok: false, code: "INVALID_INPUT", error: "追问内容不能为空" };
     if (Array.from(rawText).length > 8000) return { ok: false, code: "INVALID_INPUT", error: "追问内容过长（最多 8000 字）" };
-    const paseo = paseoRef;
+    const paseo = servicePaseo;
     if (!paseo || disposed) return { ok: false, code: "UNAVAILABLE", error: "问答面板插件不可用" };
     // 幂等：同 clientRequestId 已成功受理则直接返回同一 messageId，不重复发送
     const requestTextHash = sha256Hex(rawText);
@@ -3823,17 +3823,8 @@ export function createQaV3Handlers(options: QaV3Options) {
     };
   };
 
-  const bind = async (paseo: PaseoApi): Promise<void> => {
-    // R221 D-C1: on 0.23.0+ the injected server.paseo is the single long-lived identity. Legacy
-    // tests/hosts without injection may bind once; subsequent calls can never overwrite it.
-    if (!fixedPaseo && paseoRef === null) paseoRef = paseo;
-    const runtimePaseo = paseoRef ?? paseo;
-    try { tx.bind(runtimePaseo.agents as any); } catch { /* 已绑定幂等 */ }
-  };
-
-  const startRecovery = (paseo: PaseoApi): void => {
+  const startRecovery = (): void => {
     if (disposed) return;
-    if (!fixedPaseo && paseoRef === null) paseoRef = paseo;
     void recoverAll().catch(error => warn("问答启动恢复扫描失败（非致命）", error));
   };
 
@@ -3871,7 +3862,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   );
 
   return {
-    bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose,
+    stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose,
     _internal: {
       normalizeForNow,
       evictProcessed,
@@ -3882,23 +3873,17 @@ export function createQaV3Handlers(options: QaV3Options) {
   };
 }
 
-export function createQaV3Server(server: PluginServerContext, options: QaV3Options) {
-  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
-  const handlers = createQaV3Handlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
+export function createQaV3Server(server: PluginServerContext, options: Omit<QaV3Options, "paseo">) {
+  const servicePaseo = requireServicePaseo(server);
+  const handlers = createQaV3Handlers({ ...options, paseo: servicePaseo });
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore as any),
     server.addHook("agent.turn.before", handlers.onTurnBefore as any),
   ];
   const offAfter = server.addHook("agent.turn.after", handlers.onTurnAfter as any);
   const offArchive = server.addHook("agent.archive.after", handlers.archiveAfter as any);
-  server.handle(qaControlRpc, async (input, context) => {
-    if (!servicePaseo) await handlers.bind(context.paseo);
-    return handlers.control(input as any, context);
-  });
-  server.handle(qaImageReadRpc, async (input, context) => {
-    if (!servicePaseo) await handlers.bind(context.paseo);
-    return handlers.imageRead(input as any, context);
-  });
+  server.handle(qaControlRpc, async (input, context) => handlers.control(input as any, context));
+  server.handle(qaImageReadRpc, async (input, context) => handlers.imageRead(input as any, context));
   return async () => {
     for (const unhook of unhooks) unhook();
     offAfter(); offArchive();

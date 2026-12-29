@@ -152,9 +152,10 @@ export function seedActiveChoiceCard(paseo: FakePaseo, agentId: string, cardId =
   paseo.ensureRecord(agentId).metadata[CHOICES_METADATA_KEY] = doc;
 }
 
-export function createHarness(paseo: FakePaseo["api"]) {
+export function createHarness(paseo: FakePaseo["api"] = createFakePaseo().api) {
   const hooks = new Map<string, HookFn>(), handlers = new Map<string, HookFn>();
   const server = {
+    paseo,
     addHook(name: string, fn: HookFn) { hooks.set(name, fn); return () => hooks.delete(name); },
     handle(contract: { name: string }, fn: HookFn) { handlers.set(contract.name, fn); },
   } as unknown as PluginServerContext;

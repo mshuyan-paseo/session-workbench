@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createChatMessageImageHandler } from "../../server/chat/image-strip.ts";
+import { withPages } from "../goal/helpers/timeline-pages.ts";
 
 const PNG = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
 const bytes = (tag: string) => Buffer.concat([PNG, Buffer.from(tag, "utf8")]);
@@ -22,11 +23,11 @@ test("R1-O-01 同消息8图并发合并为一次 timeline.refetch，30秒内命�
     let nextText: string | null = null;
     const api = { agents: { ref: (id: string) => ({
       refresh: async () => { refreshCalls += 1; return { agent: { id, cwd } }; },
-      timeline: { refetch: async () => {
+      timeline: withPages({ refetch: async () => {
         refetches += 1;
         await gate;
         return { payload: { entries: [{ item: { type: "assistant_message", messageId: "m-cache", text: nextText ?? text } }], hasOlder: false } };
-      } },
+      } }),
     }) } };
     const read = createChatMessageImageHandler({ getPaseo: () => api, trustedImageHome: home, now: () => now });
     // Eight simultaneous requests start while the single refetch is held open: all must join it.

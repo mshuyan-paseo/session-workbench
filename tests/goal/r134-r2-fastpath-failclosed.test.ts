@@ -47,6 +47,7 @@ async function setup(): Promise<Harness> {
   const hooks = new Map<string, (...args: any[]) => any>();
   const state = { settings: {} as Record<string, unknown> };
   const server = {
+    paseo: host.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(_contract: { name: string }, _fn: (...args: any[]) => any) {},
     registerSettings(definition: any) {
@@ -57,7 +58,7 @@ async function setup(): Promise<Harness> {
     },
   };
   host.addAgent(MAIN, { status: "idle", provider: "claude", model: "m1", labels: {}, metadata: {} });
-  const cleanup = contribute(server as any, { autoWake: false, log: () => {}, clock: host.clock }) as unknown as () => Promise<void>;
+  const cleanup = contribute(server as any, { log: () => {}, clock: host.clock }) as unknown as () => Promise<void>;
   const context = { paseo: host.api };
   const h: Harness = { host, hooks, context, cleanup, describe: id => describeAgent(host, id) };
   host.hookSink = async event => {

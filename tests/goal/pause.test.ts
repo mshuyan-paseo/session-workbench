@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi, type GoalAgentSnapshot } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import type { GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 74：暂停/继续/标记完成闭环回归（先红后绿）。
@@ -90,7 +91,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

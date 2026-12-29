@@ -6,6 +6,7 @@ import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts"
 import { METADATA_KEY as REQUIREMENTS_METADATA_KEY } from "../../shared/contracts.ts";
 import { decide, GOAL_NO_PROGRESS_LIMIT } from "../../shared/goal/runtime.ts";
 import { resolveGoalCadence, type GoalCadenceOverrides } from "../../shared/goal/cadence.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 143-B（目标模式状态机 §四–§八）：引擎只存事实、只有 decide 的 resuming/continue 能发送一次续跑。
@@ -59,7 +60,7 @@ function setup(fixtureOptions: { cadence?: GoalCadenceOverrides; random?: () => 
             if (fixtureOptions.beforeSendResolve) await fixtureOptions.beforeSendResolve({ messageId: options?.messageId ?? "" });
           },
           async setMetadata(patch: Record<string, unknown>) { const r = agents.get(agentId)!; for (const [k, v] of Object.entries(patch)) { if (v === null) delete r.metadata[k]; else r.metadata[k] = v; } },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

@@ -800,7 +800,6 @@ export class RequirementService {
   async live(
     agentId: string,
     paseo: GoalPaseoApi,
-    options: { awaitSettlementOnTimeout?: boolean } = {},
   ): Promise<RequirementLiveFacts> {
     const observedAt = Date.now();
     const refreshed = await paseo.agents.ref(agentId).refresh();
@@ -843,12 +842,7 @@ export class RequirementService {
       probe = await withAbortableIoTimeout(
         REQUIREMENT_LIVE_PROBE_TIMEOUT_MS,
         "requirement live probe timeout",
-        signal => probeRequirementChildren(paseo, agentId, {
-          signal,
-          ...(options.awaitSettlementOnTimeout === true ? { awaitSettlementOnTimeout: true } : {}),
-        }),
-        undefined,
-        options.awaitSettlementOnTimeout === true,
+        signal => probeRequirementChildren(paseo, agentId, { signal }),
       );
     } catch {
       timedOut = true;

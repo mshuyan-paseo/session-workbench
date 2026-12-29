@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import contribute from "../../index.server.ts";
+import { createBareServicePaseo } from "./fake-service-paseo.ts";
 
 /**
  * 统一入口生命周期回归（第 2 轮验收返工 #5）：
@@ -17,6 +18,7 @@ function createFakeServer(options: { rejectArchiveBefore?: boolean } = {}) {
   const warnings: string[] = [];
   const settings: any[] = [];
   const server = {
+    paseo: createBareServicePaseo(),
     addHook(name: string, fn: (...args: any[]) => any) {
       if (options.rejectArchiveBefore && name === "workspace.archive.before") {
         throw new Error(`Unknown lifecycle hook: ${name}`);
@@ -38,13 +40,13 @@ function createFakeServer(options: { rejectArchiveBefore?: boolean } = {}) {
 
 test("统一入口：workspace.archive.before 注册且 dispose 时解除（重载泄漏回归）", async () => {
   const f = createFakeServer();
-  const cleanup = contribute(f.server as any, { autoWake: false });
+  const cleanup = contribute(f.server as any, {});
   assert.equal(typeof f.hooks.get("workspace.archive.before"), "function", "0.22.0 宿主注册归档前检查");
   assert.equal(typeof f.hooks.get("agent.open.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 15, "R208 新增 chat.message.image.read 后共 15 个 RPC 与订阅（既有 14 个 + R208 主聊天附图条；QA reader 契约不变）");
+  assert.equal(f.handlers.length, 14, "R225 退役 goal.wake 后共 14 个 RPC 与订阅（13 RPC + 1 订阅；R208 主聊天附图条仍在）");
   assert.equal(f.settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
   assert.equal(f.settings[0].id, "session-workbench");
   // R193 契约更新依据：新增唯一默认关闭开关 keyboardBeacon（additive 默认值字段，旧存储 {} 安全解析为 false）；方案A无开关。
@@ -62,12 +64,12 @@ test("统一入口：L-5 底线 >=0.22.0——宿主拒绝 workspace.archive.bef
   // 四机已统一 0.22.1，manifest 底线 >=0.22.0 内 workspace.archive.before 必然在位；
   // 不支持的宿主由 manifest 底线拒装，代码不再吞错降级。
   const f = createFakeServer({ rejectArchiveBefore: true });
-  assert.throws(() => contribute(f.server as any, { autoWake: false }), /Unknown lifecycle hook: workspace.archive.before/);
+  assert.throws(() => contribute(f.server as any, {}), /Unknown lifecycle hook: workspace.archive.before/);
 });
 
 test("统一入口：R48 工具经真实 open.before 链提供给 Antigravity、DSH 与定时任务顶层会话（子会话/background 不附着）", async () => {
   const f = createFakeServer();
-  const cleanup = contribute(f.server as any, { autoWake: false });
+  const cleanup = contribute(f.server as any, {});
   const release = async () => {};
   const paseo = {
     agents: {

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, goalVisible, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 73-A 根治回归（先红后绿）：
@@ -102,7 +103,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list() { return { entries: children, pageInfo: { hasMore: false } }; },

@@ -326,7 +326,6 @@ describe("R152 R126 物理退役：导出与生产源码不再保留投影/租�
       "shared/goal/runtime.ts",
       "shared/goal/contracts.ts",
       "server/goal/engine.ts",
-      "server/goal/wake-bootstrap.ts",
       "index.server.ts",
     ];
     const forbidden = [

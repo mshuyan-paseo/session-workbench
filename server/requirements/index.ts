@@ -1,31 +1,30 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { PluginHandlerContext, PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { LEGACY_METADATA_KEY, METADATA_KEY, requirementLiveRpc, requirementRpc, requirementSessionSchema, type RequirementControlInput, type RequirementItem, type RequirementLiveFacts, type RequirementLiveInput, type RequirementView } from "../../shared/contracts.ts";
 import { formatOpenRequirementsIndex } from "../../shared/requirements.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import { MetadataTransactionManager } from "../metadata-tx.ts";
 import { resolvePaseoHome } from "../paseo-home.ts";
+import { requireServicePaseo, type ServicePaseoApi } from "../service-paseo.ts";
 import { buildRequirementChecklistPrompt, createRequirementTools, REQUIREMENT_LIST_TOOL, shouldInjectRequirementTools } from "./agent-tools.ts";
 import { migrateLegacyLedger, MIGRATION_MARKER } from "./migration.ts";
 import { RequirementService } from "./service.ts";
 import { RequirementStore } from "./store.ts";
 
 /** 服务端上下文中的完整官方 PaseoApi（类型经 SDK 派生，不直接 import @getpaseo/client）。 */
-type PaseoApi = PluginHandlerContext["paseo"];
-
 export interface RequirementServerOptions {
   /** 与目标模块共享的按 agentId 串行事务管理器；未注入时自建。 */
   tx?: MetadataTransactionManager;
-  /** R221: long-lived host service API injected from contribute(server.paseo). */
-  paseo?: PaseoApi;
+  /** R225 S-C1: 0.23.0 长命 server.paseo，唯一允许的宿主句柄来源。 */
+  paseo: ServicePaseoApi;
 }
 
 /**
  * 需求清单处理器集（不注册钩子）：统一入口把同名钩子合并为一次注册；
  * createRequirementChecklistServer 是独立注册包装（测试与单独部署用）。
  */
-export function createRequirementHandlers(options: RequirementServerOptions = {}) {
+export function createRequirementHandlers(options: RequirementServerOptions) {
   const home = resolvePaseoHome();
   const legacyRoot = join(home, "plugin-settings", "requirement-checklist");
   const log = (message: string) => console.log(`[session-workbench] ${sanitizeText(message)}`);
@@ -37,13 +36,13 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
   let legacyPending = existsSync(legacyRoot) && !existsSync(join(legacyRoot, MIGRATION_MARKER));
 
   /**
-   * 懒初始化：首个工具执行/RPC/相关钩子到达时绑定该上下文的官方 PaseoApi 并启动服务
+   * 懒初始化：首个工具执行/RPC/相关钩子到达时启动服务，长命句柄固定为注入的 server.paseo
    * （含一次性旧账本迁移）。失败的启动不会被半吊子复用：下一次调用从头开始。
    */
-  async function ensure(paseo: PaseoApi): Promise<RequirementService> {
+  async function ensure(): Promise<RequirementService> {
     if (disposed) throw new Error("需求清单插件已停止");
     if (!service) {
-      const runtimePaseo = options.paseo ?? paseo;
+      const runtimePaseo = options.paseo;
       const tx = options.tx ?? new MetadataTransactionManager(runtimePaseo.agents);
       tx.bind(runtimePaseo.agents);
       const created = new RequirementService(new RequirementStore(runtimePaseo.agents, tx), {
@@ -115,11 +114,11 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
         ...(appended.length ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...appended] } : {}),
       };
     },
-    turnBefore: async (event: PluginHookPayload<"agent.turn.before">, context: PluginHookContext) => {
+    turnBefore: async (event: PluginHookPayload<"agent.turn.before">, _context: PluginHookContext) => {
       // 归档过的会话重新运行：清除归档标记（宿主广播后客户端 useAgent 自动恢复展示）。
       // 钩子快照无本模块数据且无待迁移旧账本时零 RPC 跳过。
       if (disposed || !relevant(event.agent.metadata)) return;
-      const ready = await ensure(context.paseo);
+      const ready = await ensure();
       await ready.resume(event.agent.id);
     },
     /**
@@ -128,45 +127,39 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
      * 钩子快照无本模块数据且无待迁移旧账本时零 RPC 跳过；
      * 失败按非致命脱敏 warning 记录，绝不影响回合收尾，绝不向任何会话发消息。
      */
-    turnAfter: async (event: PluginHookPayload<"agent.turn.after">, context: PluginHookContext) => {
+    turnAfter: async (event: PluginHookPayload<"agent.turn.after">, _context: PluginHookContext) => {
       if (disposed || !relevant(event.agent.metadata)) return;
       try {
-        const ready = await ensure(context.paseo);
+        const ready = await ensure();
         await ready.bumpStaleTurns(event.agent.id);
       } catch (error) {
         console.warn(`[session-workbench] 需求停滞轮数累计失败（非致命）：${sanitizeText(error)}`);
       }
     },
-    archiveAfter: async (event: PluginHookPayload<"agent.archive.after">, context: PluginHookContext) => {
+    archiveAfter: async (event: PluginHookPayload<"agent.archive.after">, _context: PluginHookContext) => {
       // 宿主不等待这个钩子：失败只记录非致命警告，绝不影响会话归档本身。
       if (disposed || !relevant(event.agent.metadata)) return;
       try {
-        const ready = await ensure(context.paseo);
+        const ready = await ensure();
         await ready.archive(event.agent.id);
       } catch (error) {
         console.warn(`[session-workbench] 归档处置失败（非致命）：${sanitizeText(error)}`);
       }
     },
-    control: async (input: RequirementControlInput, context: PluginHandlerContext): Promise<RequirementView> =>
-      (await ensure(context.paseo)).control(input),
+    control: async (input: RequirementControlInput): Promise<RequirementView> =>
+      (await ensure()).control(input),
     /** R174：面板挂载时一次性读取实时副行事实（只读；无轮询、无 metadata 写入）。 */
-    live: async (input: RequirementLiveInput, context: PluginHandlerContext): Promise<RequirementLiveFacts> => {
-      const service = await ensure(context.paseo);
-      if (options.paseo) return service.live(input.agentId, options.paseo);
-      // R221 R2-M01: legacy 0.22.4 has no long-lived service API. The caller-scoped context.paseo
-      // is the only handle; explicitly settle in-flight work after timeout before returning so
-      // scope.dispose() never rejects it with "Daemon client closed".
-      return service.live(input.agentId, context.paseo, { awaitSettlementOnTimeout: true });
-    },
+    live: async (input: RequirementLiveInput): Promise<RequirementLiveFacts> =>
+      (await ensure()).live(input.agentId, options.paseo),
     /** 目标模式联动只读面（派单 77 R24）：index.server.ts 接入 GoalEngine.getOpenRequirements。 */
-    openItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
-      (await ensure(paseo)).openItems(agentId),
+    openItems: async (agentId: string): Promise<RequirementItem[]> =>
+      (await ensure()).openItems(agentId),
     /** r2-6：需求全集（含已关闭/已并入）供目标引擎守卫锁定曾登记过的运行中子会话。 */
-    allItems: async (agentId: string, paseo: PaseoApi): Promise<RequirementItem[]> =>
-      (await ensure(paseo)).allItems(agentId),
+    allItems: async (agentId: string): Promise<RequirementItem[]> =>
+      (await ensure()).allItems(agentId),
     /** R134 SW-H1：合并读取 open/all 需求与 metadata 快照（GoalEngine 已取得 metadata 时纯解析零 RPC）。 */
-    itemsSnapshot: async (agentId: string, paseo: PaseoApi, metadata?: Readonly<Record<string, unknown>> | null) =>
-      (await ensure(paseo)).itemsSnapshot(agentId, metadata),
+    itemsSnapshot: async (agentId: string, metadata?: Readonly<Record<string, unknown>> | null) =>
+      (await ensure()).itemsSnapshot(agentId, metadata),
     dispose: async () => {
       disposed = true;
       await starting?.catch(() => {});
@@ -175,9 +168,9 @@ export function createRequirementHandlers(options: RequirementServerOptions = {}
   };
 }
 
-export function createRequirementChecklistServer(server: PluginServerContext, options: RequirementServerOptions = {}) {
-  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
-  const handlers = createRequirementHandlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
+export function createRequirementChecklistServer(server: PluginServerContext, options: Omit<RequirementServerOptions, "paseo"> = {}) {
+  const servicePaseo = requireServicePaseo(server);
+  const handlers = createRequirementHandlers({ ...options, paseo: servicePaseo });
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore),
     server.addHook("agent.turn.before", handlers.turnBefore),

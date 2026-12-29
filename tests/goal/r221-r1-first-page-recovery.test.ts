@@ -34,19 +34,6 @@ test("R221 R1 MF-05 0.23.0 pages()：两个各3行的小回合读最新回合首
   assert.equal(bounded.stats.refetchCalls.length, 0, "pages() host never falls back to refetch");
 });
 
-test("R221 R1 MF-05 0.22.4 回退：两个各3行的小回合读最新回合仅一次 refetch（limit:200 / wholeTurns:true），不退化为两页", async () => {
-  const entries = [...smallTurn("t-old", 1), ...smallTurn("t-new", 4)];
-  const bounded = createBoundedTimeline(entries, { pages: false });
-  const result = await readTurn(bounded.timeline, { turnId: "t-new" });
-  assert.equal(result.complete, true);
-  assert.equal(result.found, true);
-  assert.equal(result.pages, 1);
-  assert.deepEqual(result.entries.map((e: any) => e.turnId), ["t-new", "t-new", "t-new"]);
-  assert.deepEqual(result.rawEntries.map((e: any) => e.turnId), ["t-old", "t-old", "t-old", "t-new", "t-new", "t-new"]);
-  assert.equal(bounded.stats.refetchCalls.length, 1, "legacy refetch fallback makes exactly one RPC for an ordinary multi-turn chat");
-  assert.deepEqual(bounded.stats.refetchCalls[0], { direction: "tail", limit: 200, wholeTurns: true });
-});
-
 test("R221 R1 MF-05 超大单回合 >200 行：首页塞满仍未见更早 turnId 时继续 before 翻页并完整返回全部行", async () => {
   const entries: any[] = [];
   for (let i = 0; i < 260; i += 1) {

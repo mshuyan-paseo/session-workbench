@@ -9,12 +9,13 @@ import { resolvePaseoHome } from '../paseo-home.ts';
 import { MobileStorage } from './mobile-storage.ts';
 import { migrateAnnotationDrafts } from './migration.ts';
 import { createFailureThrottle } from '../failure-throttle.ts';
+import { requireServicePaseo } from '../service-paseo.ts';
 
 export interface AnnotationsServerOptions {
   /** 草稿迁移根目录（plugin-data 的父目录）；注入自定义 storage 且未指定时跳过自动迁移。 */
   pluginDataRoot?: string;
-  /** R221: long-lived host service API injected from contribute(server.paseo); never a caller-scoped RPC API. */
-  paseo?: PluginHandlerContext['paseo'];
+  /** R225 S-C1: 0.23.0 长命 server.paseo，唯一允许的宿主句柄来源。 */
+  paseo: PluginHandlerContext['paseo'];
 }
 
 /**
@@ -25,8 +26,8 @@ export interface AnnotationsServerOptions {
  */
 export function createAnnotationsHandlers(
   log: { warn(message: string): void } = console,
-  storage?: MobileStorage,
-  options: AnnotationsServerOptions = {},
+  storage: MobileStorage | undefined,
+  options: AnnotationsServerOptions,
 ) {
   const store = storage ?? new MobileStorage();
   const warn = (message: string) => log.warn(sanitizeText(message));
@@ -46,12 +47,10 @@ export function createAnnotationsHandlers(
   let swept = false;
   let sweepTask: Promise<void> | null = null;
   const sweepThrottle = createFailureThrottle({ log: line => warn(line), everyN: 10, everyMs: 60_000 });
-  const sweepOnce = (legacyPaseo?: PluginHandlerContext['paseo']) => {
+  const sweepOnce = () => {
     if (swept || disposed) return;
-    // 0.23.0 always injects the long-lived service handle at construction. Only the 0.22.4
-    // legacy branch (no injected service) may fall back to the old hook/RPC context API.
-    const paseo = options.paseo ?? legacyPaseo;
-    if (!paseo?.agents?.list) return;
+    const paseo = options.paseo;
+    if (!paseo.agents?.list) return;
     swept = true;
     const task = (async () => {
       const confirmedArchived = new Set<string>();
@@ -108,11 +107,10 @@ export function createAnnotationsHandlers(
       await ensureMigrated();
       await store.forgetAgent(agent.id).catch(error => warn(`[chat-annotations] 清理已归档会话的批注草稿失败：${error instanceof Error ? error.message : String(error)}`));
     },
-    mobileState: async (request: MobileRequest, context: PluginHandlerContext | undefined): Promise<MobileStateSnapshot> => {
+    mobileState: async (request: MobileRequest, _context?: PluginHandlerContext): Promise<MobileStateSnapshot> => {
       await ensureMigrated();
-      // On 0.23.0+ the injected service handle is the only identity allowed for this background sweep.
-      if (options.paseo) sweepOnce();
-      else if (context?.paseo?.agents?.list) sweepOnce(context.paseo);
+      // R225 S-C1: 长命 service 句柄是后台归档 sweep 的唯一身份，绝不使用调用方作用域 context.paseo。
+      sweepOnce();
       return store.action(request);
     },
     // Real-time draft watch: one initial snapshot, then one push per actual change.
@@ -172,9 +170,10 @@ export function createAnnotationsServer(
   server: PluginServerContext,
   log: { warn(message: string): void } = console,
   storage?: MobileStorage,
-  options: AnnotationsServerOptions = {},
+  options: Omit<AnnotationsServerOptions, 'paseo'> = {},
 ) {
-  const handlers = createAnnotationsHandlers(log, storage, options);
+  const servicePaseo = requireServicePaseo(server);
+  const handlers = createAnnotationsHandlers(log, storage, { ...options, paseo: servicePaseo });
   // 派单 100-C L-5（同类横扫第二处）：manifest 底线 >=0.22.0，workspace.archive.before 必然在位，
   // 移除 <0.22.0 try/catch 降级，直接注册；不支持的宿主由 manifest 底线拒装。
   server.addHook('workspace.archive.before', handlers.workspaceArchiveBefore);

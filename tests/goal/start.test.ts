@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 63 返工 1 REQ-18/REQ-20：session_goal_start(text, rationale) 与
@@ -96,13 +97,13 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: {
+          timeline: withPages({
             async refetch() {
               const failure = timelineFailures.get(agentId);
               if (failure) throw failure;
               return { entries: timelines.get(agentId) ?? [] };
             },
-          },
+          }),
         };
       },
       async list() { return { entries: children, pageInfo: { hasMore: false } }; },

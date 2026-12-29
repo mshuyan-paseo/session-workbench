@@ -3,7 +3,7 @@
  * - shared/sanitize.ts 的 sanitizeText / sanitizeError / formatDisplayError 全部遮蔽普通邮箱，
  *   包括紧跟句末句号/逗号/括号/引号的邮箱（派单 215-B 起由 213-M 共享母版统一承担，本仓无局部兜底）；
  * - 同步后的共享 createSanitizedSdkLogger 走脱敏/限长/稳定键限流漏斗，不裸打 Error/邮箱/路径；
- * - 自建 lean client 的 wake-bootstrap 直接注入共享 logger（默认 console sink）。
+ * - R225 退役自举 lean client 后，共享 logger 仍由其他脱敏回归覆盖（本文件保留行为锁）。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -81,14 +81,4 @@ test("R207A SDK logger：共享 createSanitizedSdkLogger 输出单行脱敏限�
   logger.reset();
   logger.error({ err: new Error("again") }, "Send failed for bob.smith+tag@sub.example.co.uk");
   assert.equal(lines.length, 4, "reset 后首条重新记录");
-});
-
-test("R207A 自建 lean client：wake-bootstrap 源码向 createLeanHostClient 注入共享脱敏 logger（静态 + 行为锁）", async () => {
-  // 使用测试注入 createClient 驱动真实 createLocalGoalWake 的工厂路径：需要合法本机回环候选；
-  // 采用临时 PASEO_HOME 写最小 paseo.pid/config 过于依赖宿主布局，因此静态锁定接线 + 共享 logger 行为已分别断言。
-  const { readFileSync } = await import("node:fs");
-  const source = readFileSync("server/goal/wake-bootstrap.ts", "utf8");
-  assert.match(source, /createSanitizedSdkLogger\(/);
-  assert.match(source, /logger:\s*logger\b|\blogger,\s*\n/);
-  assert.doesNotMatch(source, /redactResidualEmails|RESIDUAL_EMAIL/, "215-B: local residual-email fallback must stay removed");
 });

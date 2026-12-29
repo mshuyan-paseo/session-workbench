@@ -138,7 +138,7 @@ test("R221 D-C1 0.23.0 server.paseo 单源启动：不依赖 wake/RPC，立即�
   const scoped = createScopedPaseo(backend.service);
   const f = fakeServer(backend.service);
   const logs: string[] = [];
-  const cleanup = contribute(f.server as any, { autoWake: false, log: line => logs.push(line) }) as unknown as () => Promise<void>;
+  const cleanup = contribute(f.server as any, { log: line => logs.push(line) }) as unknown as () => Promise<void>;
   try {
     // 0.23.0 branch does not register the private self-wake RPC and never self-connects.
     assert.equal(f.handlers.has("session-workbench.goal.wake"), false, "0.23.0 service path must not register/use goalWakeRpc");

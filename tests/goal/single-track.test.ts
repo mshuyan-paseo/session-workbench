@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 67 单轨根治回归：
@@ -86,7 +87,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list() { return { entries: [], pageInfo: { hasMore: false } }; },

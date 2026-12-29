@@ -89,7 +89,7 @@ const MODE_LABEL: Record<string, string> = { multi: "多选卡片", single: "互
  * R50 确认卡片工具：立即返回不阻塞执行器；execute 内先做实时子会话核验，再 schema 校验 + 落盘，
  * 毫秒级完成。失败返回结构化脱敏错误。同时提供 resolve_user_choices 按卡撤回/标已解决。
  */
-export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceService>, delegates: ChoiceToolDelegates = {}): AgentToolDefinition[] {
+export function createChoiceTools(ensureService: () => Promise<ChoiceService>, delegates: ChoiceToolDelegates = {}): AgentToolDefinition[] {
   const tool = defineAgentTool({
     name: CHOICES_TOOL,
     title: "向用户展示确认卡片（多选/单选/纯文字问答/行动确认）",
@@ -108,7 +108,7 @@ export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceS
           const payload = { ok: false, error: sanitizeText(parsed.error.message) };
           return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
         }
-        const service = await ensureService(context.paseo);
+        const service = await ensureService();
         if (delegates.stageChoice) {
           const staged = await delegates.stageChoice(context.paseo, context.agent.id, parsed.data);
           if (!staged.ok) {
@@ -164,7 +164,7 @@ export function createChoiceTools(ensureService: (paseo: any) => Promise<ChoiceS
           const payload = { ok: false, error: sanitizeText(parsed.error.message) };
           return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
         }
-        const service = await ensureService(context.paseo);
+        const service = await ensureService();
         if (delegates.resolveStaged) {
           const stagedResult = await delegates.resolveStaged(context.paseo, context.agent.id, parsed.data);
           if (stagedResult.matched) {

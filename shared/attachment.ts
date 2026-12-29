@@ -14,6 +14,7 @@ export const annotationSearchRpc = defineRpc({
   name: 'chat-annotations.search',
   input: z.object({ query: z.string() }),
   output: PluginAttachmentSearchPayloadSchema,
+  permissions: ["daemon.manage"],
 });
 
 export function aggregateItemId(scope: Scope, revision: number): string {

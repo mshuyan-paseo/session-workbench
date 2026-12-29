@@ -120,6 +120,7 @@ describe("重启持久与插件停止", () => {
       const harness2 = { hooks: new Map(), handlers: new Map() } as any;
       const { createRequirementChecklistServer } = await import("../../server/requirements/index");
       const server2 = {
+        paseo: f.paseo.api,
         addHook(name: string, fn: any) { harness2.hooks.set(name, fn); return () => harness2.hooks.delete(name); },
         handle(contract: { name: string }, fn: any) { harness2.handlers.set(contract.name, fn); },
       } as any;
@@ -297,6 +298,7 @@ describe("旧账本迁移标记与零开销跳过", () => {
       const { createRequirementChecklistServer } = await import("../../server/requirements/index");
       const hooks = new Map(), handlers = new Map();
       const server2 = {
+        paseo: f.paseo.api,
         addHook(name: string, fn: any) { hooks.set(name, fn); return () => hooks.delete(name); },
         handle(contract: { name: string }, fn: any) { handlers.set(contract.name, fn); },
       } as any;

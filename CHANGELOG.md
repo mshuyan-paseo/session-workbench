@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### R225 session-workbench Wave 2B：纯 0.23.0 收敛与精简（目标 v0.9.0，开发期版本保持 `0.8.22`，仅功能分支）
+
+- **SDK / 安装清单对齐**：`@getpaseo/plugin` 精确升至 `0.23.0`，`paseo-plugin.json.requirements.paseo` 抬升 `>=0.23.0`；彻底移除运行时 `@getpaseo/client` 依赖并同步 `package-lock.json`（`@getpaseo/plugin` 仅编译期 SDK；运行时保留 markdown 解析依赖与 `build: [["npm","ci","--omit=dev"]]`）。`scripts/ui-structure/sdk-mock.ts` 仅补 0.23.0 第 10 个根导出 `DirectoryFieldValueSchema`（与 protocol `z.discriminatedUnion("mode", ...)` 忠实一致）。
+- **S-C1 阶段 C 退役与 0.23.0 fail-closed 单源**：删除 `server/goal/wake-bootstrap.ts` 及旧测试/引用，删除 `goalWakeRpc`（`defineRpc` 15→14，注册端点 14=13 RPC+1 订阅），移除 `index.server.ts` 的自举重连/重试循环、`bind()`/`currentPaseo` 作用域缓存回退及 `0.22.4` 兼容分支；`contribute(server)` 在注册任何钩子/RPC 前要求长命 `server.paseo`，缺失立即明确报错。目标/需求/确认卡/问答 v3/旧问答控制/批注/附图条统一由构造时注入的长命 service 句柄承担后台与状态操作；调用者作用域 `context.paseo` 仅保留在实时权限/目标守卫。通用有界退避调度保留于 `server/retry-scheduler.ts`（观察/启动扫描仍用）。
+- **projectless 核验**：本机 `0.23.0` `SDK_CLIENT_CAPABILITIES` 不含 `projectless_workspaces`；原自举 lean client 仅调用私有 `goal.wake`、未启用 projectless，且 v0.8.22 在 0.23.0 上本就只走长命 `server.paseo` 分支。工作台按 agentId 读写单会话、不读取 workspace/projectId；批注归档清理继续保守：列表不可见的 projectless 会话不清理草稿，仅显式 `archivedAt` 的完整分页遍历才清理，50 页/缺游标/不完整不删。相对 v0.8.22 无功能退化。
+- **S-C3 显式 RPC 权限**：按 0.23.0 `PluginRpcPermissions` 契约与服务端 `normalizeContractPermissions`/`runtime.js` 校验语义，对全部 14 个注册端点（13 条 RPC + `annotations.state.watch` 订阅）显式声明 `permissions: ["daemon.manage"]`。0.22.4 无契约字段但操作鉴权对 invoke/subscribe 亦统一要求 `daemon.manage`；显式化不放宽为 `daemon.read`、不新增更高门槛，不改变正常调用。
+- **统一有界 `pages()` 与旧回退清理**：`server/timeline-reader.ts`、确认卡送达探针、主聊附图条、QA v3、需求/目标探测只走 `0.23.0` `timeline.pages()` 异步分页，仅提供 `refetch` 的旧宿主显式失败关闭且零回退调用；删除 `awaitSettlementOnTimeout` legacy caller-scoped 结算模式，保留 abort-aware 硬超时、迟到结果不晋升、fail-closed、分页/条目/字节/时间预算、冻结终态快照、节流/限频与去双前缀等真实保护。清理 `server/annotations/`、`server/requirements/`、`server/choices/`、`server/qa/v3.ts`、`server/qa/index.ts`、`server/chat/image-strip.ts` 等工厂的 `options.paseo ?? context.paseo` 回退。
+- **测试与文档**：新增 `tests/shared/r225-0230-convergence.test.ts`（8 条：包/manifest/lock、根导出、缺失 `server.paseo` fail-closed、`goalWakeRpc` 退役且无旧依赖/legacy 分支、显式权限、单源注册、pages-only 读取、确认卡/附图条守卫）与 `tests/shared/r225-retry-scheduler.test.ts`（2 条）；旧代码红基线 8/8 fail → 实现后 10/10 绿。迁移旧替身到 `pages()` 仅作为测试适配，不保留生产回退；删除只验证已退役自举/legacy scoped/0.22 refetch 行为的旧测试，保留保护测试同步至 0.23.0 长命 API。浏览器测试夹具 `tests/fixture.jsx` 的 `remountPanel()` 改为 `flushSync` 同步提交，消除“切换空会话变体后断言仍看到上一面板”的测试竞态（不改任何生产代码或断言）。同步 `REQUIREMENTS.md` 新增 REQ-110 并更新失效绑定/标题至无断链；全部门禁实测见仓外 `artifacts/work-r225-sw/logs/`。
+
 ## v0.8.22（2026-12-30）
 
 ### R221 R5 减法根治 R5-M01：彻底删除 oldestPairedIds 启发式即时删除，回归纯粹不变量（基于 `35cc1cb48b` 普通追加）

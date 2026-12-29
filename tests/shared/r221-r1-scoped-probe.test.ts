@@ -96,7 +96,7 @@ test("R221 R1 MF-04 0.23.0 注入 servicePaseo：requirement_live 慢探针超�
     const scope = scoped.openScoped();
     let result: unknown;
     try {
-      result = await handlers.live({ agentId: "a" }, { paseo: scope.paseo } as any);
+      result = await handlers.live({ agentId: "a" });
     } finally {
       const pendingAtReturn = scope.state.pending.size;
       await scope.dispose();
@@ -147,29 +147,5 @@ test("R221 R1 MF-04 工具探针：requirement_upsert 在 0.23.0 使用注入长
     console.warn = origWarn;
     await service.dispose().catch(() => {});
     await tx.dispose().catch(() => {});
-  }
-});
-
-test("R221 R1 MF-04 0.22.4 无 servicePaseo 旧路径：scoped context.paseo 的慢探针在超时返回前 abort 取消在途请求，pendingAtReturn===0", async (t) => {
-  const doc: RequirementSessionDoc = {
-    version: 1, agentId: "a", nextSeq: 2, archivedAt: null, updatedAt: 1,
-    items: [item({ id: "R1", title: "旧宿主在办需求", status: "in_progress", assignees: [CHILD] })],
-  };
-  const raw = createSlowService(doc);
-  const scoped = createScopedPaseo(raw.service);
-  const handlers = createRequirementHandlers();
-  try {
-    const scope = scoped.openScoped();
-    try {
-      await handlers.live({ agentId: "a" }, { paseo: scope.paseo } as any);
-    } finally {
-      const pendingAtReturn = scope.state.pending.size;
-      await scope.dispose();
-      assert.equal(pendingAtReturn, 0, `legacy scoped handler returned with ${pendingAtReturn} in-flight requests`);
-    }
-    assert.ok(raw.calls.probeCalls >= 1, "legacy local probe ran via scoped context");
-    assert.ok(raw.calls.aborted >= 1, "legacy timeout must abort the in-flight scoped probe");
-  } finally {
-    await handlers.dispose();
   }
 });

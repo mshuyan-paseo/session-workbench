@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { withPages } from "./helpers/timeline-pages.ts";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -177,7 +178,7 @@ function setup(cadenceOptions: { cadence?: GoalCadenceOverrides; random?: () => 
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

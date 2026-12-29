@@ -206,7 +206,7 @@ test("R184-r2-M2a timeline ChoiceCard 的 choices.submit 清 awaiting 同事务�
     now += 50;
     h.paseo.setSendImpl(async () => {});
     // Direct timeline ChoiceCard RPC path (not QA control submit_choice, not submit_batch): no QA stage hooks passed by caller.
-    const first = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "首卡" }, { paseo: h.paseo.api } as any);
+    const first = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "首卡" });
     assert.equal(first.card?.cardId, "c-1");
     const partial = readWorking(h);
     assert.ok(partial.projection, "metadata remains readable strict public+private projection");
@@ -216,7 +216,7 @@ test("R184-r2-M2a timeline ChoiceCard 的 choices.submit 清 awaiting 同事务�
     assertFrozenPublicKeys(partial.rawPublic, "M2 partial");
 
     now += 50;
-    const second = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-2", actionId: "confirm", selectedIds: ["a"], note: "二卡" }, { paseo: h.paseo.api } as any);
+    const second = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-2", actionId: "confirm", selectedIds: ["a"], note: "二卡" });
     assert.equal(second.card?.cardId, "c-2");
     const done = readWorking(h);
     assert.ok(done.projection);
@@ -239,7 +239,7 @@ test("R184-r2-M2b choices.submit 对无 roundSeq 老绑定保持 fail-closed 不
     });
     now += 50;
     h.paseo.setSendImpl(async () => {});
-    const legacy = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "老卡" }, { paseo: h.paseo.api } as any);
+    const legacy = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "老卡" });
     assert.equal(legacy.card?.cardId, "c-1");
     const afterLegacy = readWorking(h);
     assert.equal(afterLegacy.qa.topics["qa-1"]!.awaiting, null, "legacy awaiting still clears");
@@ -255,7 +255,7 @@ test("R184-r2-M2b choices.submit 对无 roundSeq 老绑定保持 fail-closed 不
     });
     now += 50;
     h2.paseo.setSendImpl(async () => {});
-    const known = await h2.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "新卡" }, { paseo: h2.paseo.api } as any);
+    const known = await h2.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "新卡" });
     assert.equal(known.card?.cardId, "c-1");
     const afterKnown = readWorking(h2);
     assert.equal((afterKnown.qa.topics["qa-1"] as any).consumedUpToRoundSeq, 1);
@@ -285,7 +285,7 @@ test("R184-r2-M2c choices.submit 阶段一推进后宿主发送失败：reconcil
     });
     now += 50;
     h.paseo.setSendImpl(async () => { throw new Error("模拟确定性宿主拒绝"); });
-    const failedView = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "失败重试" }, { paseo: h.paseo.api } as any);
+    const failedView = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "失败重试" });
     assert.equal(failedView.card?.state, "send_failed");
     const rolledBack = await waitFor(() => {
       const s = readWorking(h);
@@ -299,7 +299,7 @@ test("R184-r2-M2c choices.submit 阶段一推进后宿主发送失败：reconcil
 
     now += 100;
     h.paseo.setSendImpl(async () => {});
-    const retried = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "失败重试" }, { paseo: h.paseo.api } as any);
+    const retried = await h.choices.control({ action: "submit", agentId: "a1", cardId: "c-1", actionId: "confirm", selectedIds: ["a"], note: "失败重试" });
     assert.equal(retried.card?.state, "submitted");
     const recovered = readWorking(h);
     assert.equal(recovered.qa.topics["qa-1"]!.awaiting, null);

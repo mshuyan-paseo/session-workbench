@@ -1794,6 +1794,7 @@ export const qaControlRpc = defineRpc({
   name: QA_CONTROL_RPC_NAME,
   input: qaControlInputSchema,
   output: qaControlOutputSchema,
+  permissions: ["daemon.manage"],
 });
 
 export const QA_IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
@@ -1826,4 +1827,5 @@ export const qaImageReadRpc = defineRpc({
   name: QA_IMAGE_READ_RPC_NAME,
   input: qaImageReadInputSchema,
   output: qaImageReadOutputSchema,
+  permissions: ["daemon.manage"],
 });

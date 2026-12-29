@@ -248,6 +248,19 @@ export function createFakeQaPaseo() {
               }
               return payloadOf(all);
             },
+            async *pages(options: any = {}) {
+              let direction = options.direction ?? "tail";
+              let cursor = options.cursor;
+              for (;;) {
+                const page = await this.refetch({ ...options, direction, ...(cursor ? { cursor } : {}) });
+                yield page;
+                const payload = page?.payload ?? page;
+                if (!payload || payload.error || payload.hasOlder !== true) return;
+                if (!payload.startCursor || typeof payload.startCursor !== "object") throw new Error("cursor_missing");
+                cursor = payload.startCursor;
+                direction = "before";
+              }
+            },
           },
         };
       },
@@ -324,6 +337,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   } as unknown as PluginServerContext;
   const qa = createQaV3Handlers({
     tx,
+    paseo: paseo.api as any,
     ...(options.now ? { now: options.now } : {}),
     archiveRoot,
     ...(options.retryDelaysMs ? { retryDelaysMs: options.retryDelaysMs } : {}),
@@ -352,6 +366,7 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
   });
   choices = createChoiceHandlers({
     tx,
+    paseo: paseo.api as any,
     ...(options.now ? { now: options.now } : {}),
     ...(options.choiceSendTimeoutMs !== undefined ? { sendTimeoutMs: options.choiceSendTimeoutMs } : {}),
     ...(options.setTimer !== undefined ? { setTimer: options.setTimer } : {}),
@@ -367,7 +382,6 @@ export async function createQaHarness(options: QaHarnessOptions = {}) {
       return augmented?.patch;
     },
   });
-  await qa.bind(paseo.api as any);
   const request = {
     background: false, purpose: "interactive", labels: {}, agentId: "a1", workspaceId: "w1", provider: "test", cwd: process.cwd(), title: null, reason: "create", metadata: {}, appendSystemPrompt: [], tools: [], mcpServers: {}, env: {},
     capabilities: { tools: true, appendSystemPrompt: true, mcpServers: true, disabledTools: [] },

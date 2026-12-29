@@ -167,6 +167,21 @@ export class R57FakeHost {
                 await host.note({ method: "timeline.refetch", agentId, options: refetchOptions });
                 return host.timelinePage(agentId, refetchOptions);
               },
+              /** R225 test adapter: production only calls 0.23.0 pages(); yield pages from the overridable refetch fake. */
+              async *pages(pagesOptions: any = {}) {
+                let direction = pagesOptions.direction ?? "tail";
+                let cursor = pagesOptions.cursor;
+                for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
+                  const page = await this.refetch({ ...pagesOptions, direction, ...(cursor ? { cursor } : {}) });
+                  yield page;
+                  const payload: any = (page as any)?.payload ?? page;
+                  if (!payload || payload.error || payload.hasOlder !== true) return;
+                  if (!payload.startCursor || typeof payload.startCursor !== "object") throw new Error("timeline page cursor missing while hasOlder=true");
+                  cursor = payload.startCursor;
+                  direction = "before";
+                }
+                throw new Error("timeline pages guard exceeded");
+              },
             },
             queue: {
               async list() {
@@ -198,7 +213,11 @@ export class R57FakeHost {
             entries = entries.filter(a => Object.entries(options.filter.labels).every(([k, v]) => a.labels[k] === v));
           }
           if (options.filter?.includeArchived !== true) entries = entries.filter(a => !a.archived);
-          return { entries: entries.map(a => ({ agent: structuredClone(a) })), pageInfo: { hasMore: false } };
+          return {
+            entries: entries.map(a => ({ agent: structuredClone(a) })),
+            pageInfo: { hasMore: false },
+            ...(options?.subscribe ? { subscription: { ready: Promise.resolve(), subscribe: () => () => {}, release: async () => {} } } : {}),
+          };
         },
       },
     };

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import contribute from '../index.client.tsx';
 import { controls, client, createClient, PillHost, GoalPillGallery, AnchoredSurface, HostContext, theme, layout } from 'browser-test-host';
 import { GoalEditScreen, GoalPanel } from '../client/goal/goal-panel';
@@ -151,7 +152,9 @@ function App() {
   controls.switchAgent = setAgent;
   // Remount the panel so the pill re-runs tagComposerPane against the current
   // scroll-anchor variant (a DOM attribute change alone never re-tags).
-  controls.remountPanel = () => setEpoch(v => v + 1);
+  // Tests change scrollVariant then immediately inspect the remounted DOM. Flush the React commit
+  // synchronously so an assertion can never observe the previous panel after the remount call.
+  controls.remountPanel = () => flushSync(() => setEpoch(v => v + 1));
   controls.setScrollVariant = variant => { controls.scrollVariant = variant; };
   // Closing the whole agent tab (not switching to another one) is the path that
   // used to leave the selection layer observing the document for a draft whose

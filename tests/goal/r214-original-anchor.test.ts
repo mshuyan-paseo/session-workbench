@@ -5,6 +5,7 @@ import { createGoalStartTool, createGoalTools } from "../../server/goal/tools.ts
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, goalControlInputSchema, goalDocSchema, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import * as goalPrompt from "../../shared/goal/prompt.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * R214（session-workbench v0.8.21）：目标胶囊拆分只读原始目标锚点与可更新当前阶段计划。
@@ -78,9 +79,9 @@ function setup() {
               else record.metadata[key] = value;
             }
           },
-          timeline: {
+          timeline: withPages({
             async refetch() { return { entries: structuredClone(timelines.get(agentId) ?? []) }; },
-          },
+          }),
         };
       },
       async list(options: any) {

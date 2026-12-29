@@ -10,6 +10,7 @@ import { parseGoalDoc, GoalEngine, type GoalPaseoApi } from "../../server/goal/e
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { RequirementStore } from "../../server/requirements/store.ts";
 import { RequirementService } from "../../server/requirements/service.ts";
+import { withPages } from "../goal/helpers/timeline-pages.ts";
 import { sanitizeError } from "../../shared/sanitize.ts";
 
 const BODY = "请检查 C:\\Users\\O'Brien\\My Docs\\plan.md、/home/o'brien/private/notes.txt 与 https://example.com/a/b?x=1；PGPASSWORD=syntheticPGPassw0rd123 只是示例文本；联系 sentinel.person@example.invalid";
@@ -38,7 +39,7 @@ test("派单145-C3: 批注正文、目标全文、需求内容经真实持久化
           async refresh() { const r = agents.get(agentId); return r ? { agent: { ...r, metadata: { ...r.metadata } } } : null; },
           async send(text: string) { sends.push(text); },
           async setMetadata(patch: Record<string, unknown>) { const r = agents.get(agentId)!; for (const [k, v] of Object.entries(patch)) { if (v === null) delete r.metadata[k]; else r.metadata[k] = v; } },
-          timeline: { async refetch() { return { entries: [] }; } },
+          timeline: withPages({ async refetch() { return { entries: [] }; } }),
         };
       },
       async list() { return { entries: [], pageInfo: { hasMore: false } }; },

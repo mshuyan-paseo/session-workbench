@@ -124,7 +124,24 @@ function setup(): Setup {
   } };
 }
 function fakePaseo(agentId: string, cwd: string, responses: any[], calls: any[] = []) {
-  const timeline = { refetch: async (opts: any) => { calls.push(opts); const v = responses.shift(); if (v instanceof Error) throw v; return v; } };
+  const timeline = {
+    async *pages(opts: any = {}) {
+      let direction = opts.direction ?? "tail";
+      let cursor = opts.cursor;
+      for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
+        calls.push({ ...opts, direction, ...(cursor ? { cursor } : {}) });
+        const v = responses.shift();
+        if (v instanceof Error) throw v;
+        yield v;
+        const payload: any = v?.payload ?? v;
+        if (!payload || payload.error || payload.hasOlder !== true) return;
+        if (!payload.startCursor || typeof payload.startCursor !== "object") throw new Error("timeline cursor missing while hasOlder=true");
+        if (cursor && JSON.stringify(cursor) === JSON.stringify(payload.startCursor)) throw new Error("timeline cursor did not advance");
+        cursor = payload.startCursor;
+        direction = "before";
+      }
+    },
+  };
   return { calls, api: { agents: { ref: (id: string) => ({ refresh: async () => { if (id !== agentId) throw new Error("no agent"); return { agent: { id: agentId, cwd } }; }, timeline }) } } };
 }
 
@@ -155,7 +172,11 @@ test("R208 服务端：时间线向前分页、重复messageId异文/畸形/错�
     let fake = fakePaseo("a", s.cwd, r);
     let read = createChatMessageImageHandler({ getPaseo: () => fake.api, trustedImageHome: s.home });
     assert.equal((await read({ agentId:"a", messageId:"msg-1", index:0 })).ok, true);
-    assert.deepEqual(fake.calls[1], { direction: "before", cursor: { id:"c1" }, limit:200 });
+    assert.equal(fake.calls[1].direction, "before");
+    assert.deepEqual(fake.calls[1].cursor, { id: "c1" });
+    assert.equal(fake.calls[1].limit, 200);
+    assert.equal(typeof fake.calls[1].timeoutMs, "number");
+    assert.ok(fake.calls[1].signal instanceof AbortSignal);
     assert.deepEqual(await read({ agentId:"a", messageId:"missing", index:0 }), { ok:false, code:"NOT_FOUND" });
     // user_message with colliding id is never authoritative
     fake = fakePaseo("a", s.cwd, s.pages(`![real](${realDest})`).map(p => ({ payload: { ...p.payload, entries: [{ item: { type:"user_message", messageId:"msg-1", text:p.payload.entries[0].item.text } }] } })));

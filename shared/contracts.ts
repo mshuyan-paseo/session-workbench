@@ -292,6 +292,7 @@ export const requirementRpc = defineRpc({
   name: "requirement-checklist.control",
   input: requirementControlInputSchema,
   output: requirementViewSchema,
+  permissions: ["daemon.manage"],
 });
 
 /**
@@ -347,4 +348,5 @@ export const requirementLiveRpc = defineRpc({
   name: "requirement-checklist.live",
   input: requirementLiveInputSchema,
   output: requirementLiveFactsSchema,
+  permissions: ["daemon.manage"],
 });

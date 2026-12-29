@@ -12,7 +12,7 @@ const TOOL_DESCRIPTION = [
   "严禁把常规派单汇报、子会话回调、执行确认等非问答内容塞入面板；严禁子会话调用（仅交互式顶层根会话可用）。回答卡严禁代替待确认卡（request_user_choices）或用于绑定 waiting 需求。",
 ].join("");
 
-export function createQaTools(ensureService: (paseo: any) => Promise<QaAnswerService>): AgentToolDefinition[] {
+export function createQaTools(ensureService: () => Promise<QaAnswerService>): AgentToolDefinition[] {
   const publishTool = defineAgentTool({
     name: QA_ANSWERS_TOOL,
     title: "发布 AI 回答到问答面板",
@@ -30,7 +30,7 @@ export function createQaTools(ensureService: (paseo: any) => Promise<QaAnswerSer
           const payload = { ok: false, error: sanitizeText(parsed.error.message) };
           return { text: JSON.stringify(payload), structuredContent: payload, isError: true };
         }
-        const service = await ensureService(context.paseo);
+        const service = await ensureService();
         const result = await service.publish(context.agent.id, parsed.data);
         const payload = {
           ok: true,

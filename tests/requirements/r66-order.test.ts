@@ -621,6 +621,7 @@ describe("R66 兼容、重启、隔离与并发", () => {
       const harness2 = { hooks: new Map(), handlers: new Map() } as any;
       const { createRequirementChecklistServer } = await import("../../server/requirements/index");
       const server2 = {
+        paseo: f.paseo.api,
         addHook(name: string, fn: any) { harness2.hooks.set(name, fn); return () => harness2.hooks.delete(name); },
         handle(contract: { name: string }, fn: any) { harness2.handlers.set(contract.name, fn); },
       } as any;

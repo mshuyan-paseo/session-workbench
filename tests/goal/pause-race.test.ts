@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { GoalEngine, parseGoalDoc, type GoalPaseoApi, type GoalAgentSnapshot } from "../../server/goal/engine.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 137-B SW-R46-01（audit-136-z2 必修，先红后绿·最坏时序对抗铁律）：
@@ -58,7 +59,7 @@ function createFakePaseo() {
             sends.push({ agentId, text, messageId: id ?? "" });
           },
           async setMetadata(patch: Record<string, unknown>) { const r = agents.get(agentId); if (!r) throw new Error("no agent"); for (const [k, v] of Object.entries(patch)) { if (v === null) delete r.metadata[k]; else r.metadata[k] = v; } },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

@@ -198,7 +198,7 @@ test("submit: 发送失败写脱敏 warning 日志且按卡节流", async () => 
 test("dispose: 共享 MetadataTransactionManager 不被 choices.dispose 提前销毁", async () => {
   const paseo = createFakePaseo();
   const sharedTx = new MetadataTransactionManager(paseo.api.agents);
-  const handlers = createChoiceHandlers({ tx: sharedTx });
+  const handlers = createChoiceHandlers({ tx: sharedTx, paseo: paseo.api as any });
   await handlers.dispose();
   // 共享 tx 在 choices 退出后仍应可供同进程其他模块（如 goal.dispose）继续使用，直到统一入口显式 dispose。
   let ran = false;

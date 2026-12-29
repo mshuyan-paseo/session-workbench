@@ -14,9 +14,10 @@ const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
 const anchor = { messageId: 'm1', rowId: '', start: 0, end: 2, quote: '原文', prefix: '', suffix: '' };
 
 type Handler = (input: any, context?: any) => any;
-function setup(storage?: MobileStorage) {
+function setup(storage?: MobileStorage, paseo: any = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } }) {
   const handlers = new Map<string, Handler>(), hooks = new Map<string, Handler>(), warnings: string[] = [];
   contribute({
+    paseo,
     handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
     addHook(name: string, handler: Handler) { hooks.set(name, handler); },
   } as unknown as Parameters<typeof contribute>[0],
@@ -261,6 +262,7 @@ test('L-5: a host rejecting workspace.archive.before fails the load instead of d
   await seedDraft(storage, 'a1');
   const handlers = new Map<string, Handler>(), hooks = new Map<string, Handler>();
   assert.throws(() => contribute({
+    paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } },
     handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
     addHook(name: string, handler: Handler) {
       if (name === 'workspace.archive.before') throw new Error(`Unknown lifecycle hook: ${name}`);
@@ -279,9 +281,9 @@ test('the first state RPC sweeps confirmed-archived drafts across pages, keeps l
     }
     return { entries: [{ agent: { id: 'live-2' } }, { agent: { id: 'archived-2', archivedAt: '2026-01-02T00:00:00.000Z' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: 'page-1' } };
   };
-  const { handlers } = setup(storage);
+  const { handlers } = setup(storage, { agents: { list } });
   const handler = handlers.get(mobileStateRpc.name)!;
-  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await handler({ op: 'read', scope });
   await waitUntil(async () => {
     const names = await readdir(folder);
     return !names.includes(draftName('archived-1')) && !names.includes(draftName('archived-2'));
@@ -290,7 +292,7 @@ test('the first state RPC sweeps confirmed-archived drafts across pages, keeps l
   assert.deepEqual(pageCalls.map(call => call.page), [{ limit: 200 }, { limit: 200, cursor: 'page-2' }]);
   assert.deepEqual(pageCalls.map(call => call.filter), [{ includeBackground: true, includeArchived: true }, { includeBackground: true, includeArchived: true }]);
   assert.equal(storage.sweepRuns, 1);
-  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await handler({ op: 'read', scope });
   await flush();
   assert.equal(pageCalls.length, 2, 'a second RPC must not list agents again');
   assert.equal(storage.sweepRuns, 1, 'the sweep stays single-flight for the plugin run');
@@ -302,8 +304,8 @@ test('an agent merely absent from the archived-inclusive list keeps its drafts',
   await seedDraft(storage, 'projectless-invisible');
   await seedDraft(storage, 'hard-deleted-maybe');
   const list = async () => ({ entries: [{ agent: { id: 'someone-else' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } });
-  const { handlers } = setup(storage);
-  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  const { handlers } = setup(storage, { agents: { list } });
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope });
   await waitUntil(() => storage.sweepRuns === 1, 'the sweep must run');
   await flush();
   assert.deepEqual((await readdir(folder)).sort(), [draftName('hard-deleted-maybe'), draftName('projectless-invisible')].sort(),
@@ -313,8 +315,8 @@ test('a complete walk with only live agents removes nothing', async () => withFo
   const storage = new TrackingStorage(folder);
   await seedDraft(storage, 'live-only');
   const list = async () => ({ entries: [{ agent: { id: 'live-only' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } });
-  const { handlers } = setup(storage);
-  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  const { handlers } = setup(storage, { agents: { list } });
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope });
   await waitUntil(() => storage.sweepRuns === 1, 'the sweep must run');
   await flush();
   assert.deepEqual(await readdir(folder), [draftName('live-only')]);
@@ -327,8 +329,8 @@ test('an archivedAt entry in the walk confirms the archive and removes exactly t
     { agent: { id: 'confirmed-archived', archivedAt: '2026-01-01T00:00:00.000Z' } },
     { agent: { id: 'still-live', archivedAt: null } },
   ], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } });
-  const { handlers } = setup(storage);
-  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  const { handlers } = setup(storage, { agents: { list } });
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope });
   await waitUntil(async () => !(await readdir(folder)).includes(draftName('confirmed-archived')), 'the confirmed archive is removed');
   assert.deepEqual(await readdir(folder), [draftName('still-live')]);
 }));
@@ -341,13 +343,13 @@ test('a failed sweep warns, keeps drafts and retries on a later state RPC', asyn
     if (listCalls === 1) throw new Error('host offline');
     return { entries: [{ agent: { id: 'archived-later', archivedAt: '2026-01-01T00:00:00.000Z' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
   };
-  const { handlers, warnings } = setup(storage);
+  const { handlers, warnings } = setup(storage, { agents: { list } });
   const handler = handlers.get(mobileStateRpc.name)!;
-  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await handler({ op: 'read', scope });
   await waitUntil(() => warnings.length === 1, 'the first failure must be logged');
   assert.match(warnings[0], /host offline/);
   assert.deepEqual(await readdir(folder), [draftName('archived-later')], 'a failed walk removes nothing');
-  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await handler({ op: 'read', scope });
   await waitUntil(async () => !(await readdir(folder)).includes(draftName('archived-later')), 'the later RPC must retry the sweep');
   assert.equal(listCalls, 2);
   assert.equal(storage.sweepRuns, 1);
@@ -364,8 +366,8 @@ test('an incomplete 50-page agent walk removes no drafts', async () => withFolde
     listCalls++;
     return { entries: [{ agent: { id: `live-${listCalls}` } }], pageInfo: { hasMore: true, nextCursor: `cursor-${listCalls}`, prevCursor: null } };
   };
-  const { handlers } = setup(storage);
-  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  const { handlers } = setup(storage, { agents: { list } });
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope });
   await waitUntil(() => listCalls === 50, 'the sweep must stop at the page cap');
   await flush();
   assert.equal(listCalls, 50);
@@ -380,8 +382,8 @@ test('a page claiming more without a cursor is treated as incomplete', async () 
     listCalls++;
     return { entries: [{ agent: { id: 'live-1' } }], pageInfo: { hasMore: true, nextCursor: null, prevCursor: null } };
   };
-  const { handlers } = setup(storage);
-  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  const { handlers } = setup(storage, { agents: { list } });
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope });
   await waitUntil(() => listCalls === 1, 'the first page must be requested');
   await flush();
   assert.equal(storage.sweepRuns, 0);

@@ -30,7 +30,7 @@ export interface ChatImageStripHandlerOptions {
 
 /**
  * R208 authoritative reader. Client input is strictly {agentId,messageId,index}; the text,
- * destination and trust roots are recomputed server-side from Paseo's official timeline refetch.
+ * destination and trust roots are recomputed server-side from Paseo 0.23.0's official timeline.pages().
  * All errors collapse to the four closed QA image codes, with no paths / names / stacks.
  *
  * R1-MF-03 threat model: Paseo 0.22.4 PluginHandlerContext exposes only `{paseo}` (no caller
@@ -84,7 +84,7 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
   };
 
   /**
-   * R221 D-C5: unified bounded pages reader (0.23 pages() preferred, 0.22 refetch fallback).
+   * R221 D-C5 / R225: unified bounded pages reader using only 0.23.0 timeline.pages().
    * A repeated stable messageId with divergent text is ambiguous and fails closed; malformed/error
    * pages fail closed. Budget exhaustion is tracked separately from a confirmed absence and only
    * emits a throttled structural diagnostic.
@@ -92,7 +92,7 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
   const readAuthoritativeText = async (paseo: any, agentId: string, messageId: string): Promise<string | null> => {
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
-    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) return null;
+    if (!timeline || typeof timeline.pages !== "function") return null;
     let found: string | null = null;
     let ambiguous = false;
     const scan = await scanTimeline<unknown>(timeline as TimelineLike<unknown>, {

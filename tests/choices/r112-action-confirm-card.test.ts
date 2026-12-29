@@ -242,6 +242,7 @@ async function r145UnifiedHarness() {
   host.addAgent(R145_MAIN, { status: "idle", provider: "claude", model: "m1", labels: {}, metadata: {} });
   const hooks = new Map<string, (...args: any[]) => any>();
   const server = {
+    paseo: host.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(_contract: { name: string }, _fn: (...args: any[]) => any) {},
     registerSettings(definition: any) {
@@ -251,7 +252,7 @@ async function r145UnifiedHarness() {
       };
     },
   };
-  const cleanup = contribute(server as any, { autoWake: false, log: () => {}, clock: host.clock }) as () => Promise<void>;
+  const cleanup = contribute(server as any, { log: () => {}, clock: host.clock }) as () => Promise<void>;
   const context = { paseo: host.api };
   const describe = () => {
     const a = host.agents.get(R145_MAIN)! as any;

@@ -339,7 +339,6 @@ test("V0812-RA-S5 旧版未接管 legacy 卡片：随追问原子收口为 answe
 
     const resolved: any = await h.choices.control(
       { agentId: "a1", action: "resolve", cardId: "c-52", reason: "answered_in_chat" },
-      { paseo: h.paseo.api } as any,
     );
     assert.equal(resolved.card?.state, "resolved", `choices.control resolve 必须返回已解决卡视图: ${JSON.stringify(resolved)}`);
     after = stateOf(h);
@@ -347,7 +346,6 @@ test("V0812-RA-S5 旧版未接管 legacy 卡片：随追问原子收口为 answe
     assert.equal(after.choices.cards["c-52"]!.submission, null);
     const again: any = await h.choices.control(
       { agentId: "a1", action: "resolve", cardId: "c-52", reason: "answered_in_chat" },
-      { paseo: h.paseo.api } as any,
     );
     assert.equal(again.card?.state, "resolved");
     assert.equal(h.paseo.calls.send.length, 1, "resolve 幂等零重发");

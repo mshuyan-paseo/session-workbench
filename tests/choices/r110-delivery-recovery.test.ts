@@ -163,7 +163,7 @@ test("R110 启动扫描：重启后 pending 经时间线同一 messageId 证实�
   const expectedId = choiceSubmitMessageId("a1", "c-1");
   paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>");
   const harness = createHarness(paseo.api);
-  const handlers = createChoiceHandlers() as any;
+  const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
   try {
     assert.equal(typeof handlers.recoverPending, "function", "服务端应暴露启动恢复入口");
     await handlers.recoverPending(paseo.api);
@@ -184,7 +184,7 @@ test("R110 启动扫描：重启后 pending 经时间线确认未送达 → 用�
   paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
   const expectedId = choiceSubmitMessageId("a1", "c-1");
   const harness = createHarness(paseo.api);
-  const handlers = createChoiceHandlers() as any;
+  const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
   try {
     await handlers.recoverPending(paseo.api);
     assert.equal(paseo.calls.send.length, 1, "确认未送达的 pending 应由启动扫描自动重投一次");
@@ -217,7 +217,7 @@ test("R110/R221 R1 MF-03 按需核对：时间线 unavailable 保留可重试 pe
   const originalWarn = console.warn;
   console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
   const harness = createHarness(paseo.api);
-  const handlers = createChoiceHandlers() as any;
+  const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
   try {
     const out = await handlers.control({ agentId: "a1", action: "get" }, harness.context);
     assert.equal(out.cards[0].state, "sending", "时间线 unavailable 只能保留可重试 pending/发送中，绝不伪报失败或完成");
@@ -300,7 +300,7 @@ test("R110 dispose：挂起发送时取消在途定时器并优雅收敛，安�
     restarted.seedDoc("a1", structuredClone(paseo.readDoc("a1")!));
     const expectedId = choiceSubmitMessageId("a1", "c-1");
     restarted.pushTimelineUserMessage("a1", expectedId);
-    const handlers = createChoiceHandlers() as any;
+    const handlers = createChoiceHandlers({ paseo: restarted.api } as any) as any;
     try {
       await handlers.recoverPending(restarted.api);
       assert.equal(restarted.calls.send.length, 0);
@@ -369,7 +369,7 @@ test("R110-r2/R221 R1 MF-03 时间线核对：同 id 但无有效 turnId 的 rej
       const expectedId = choiceSubmitMessageId("a1", "c-1");
       paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>", variant.options as any);
       const harness = createHarness(paseo.api);
-      const handlers = createChoiceHandlers() as any;
+      const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
       try {
         await handlers.recoverPending(paseo.api);
         const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
@@ -402,7 +402,7 @@ test("R110-r2/R221 R1 MF-03 时间线核对：显式 rejected:true 或 outcome:r
       const expectedId = choiceSubmitMessageId("a1", "c-1");
       paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>", variant.options as any);
       const harness = createHarness(paseo.api);
-      const handlers = createChoiceHandlers() as any;
+      const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
       try {
         await handlers.recoverPending(paseo.api);
         const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
@@ -433,7 +433,7 @@ test("R110-r2/R221 R1 MF-03 时间线核对：响应缺 entries 或 entries 非�
       const paseo = createFakePaseo();
       paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
       paseo.setTimelineResponse(variant.response);
-      const handlers = createChoiceHandlers() as any;
+      const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
       try {
         await handlers.recoverPending(paseo.api);
         const persisted = paseo.readDoc("a1")!.cards["c-1"].submission!;
@@ -454,7 +454,7 @@ test("R110-r2 时间线核对：带有效非空 turnId 的 accepted user_message
   paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
   const expectedId = choiceSubmitMessageId("a1", "c-1");
   paseo.pushTimelineUserMessage("a1", expectedId, "<session-workbench-choices submitted>", { turnId: "turn-accepted-r2" });
-  const handlers = createChoiceHandlers() as any;
+  const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
   try {
     await handlers.recoverPending(paseo.api);
     assert.equal(paseo.calls.send.length, 0, "accepted 正证据应补记且不重投");

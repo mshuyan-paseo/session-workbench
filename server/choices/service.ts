@@ -46,7 +46,7 @@ export interface ChoiceServiceOptions {
   clearTimer?: (handle: unknown) => void;
   /** R191 r3：可注入统一时钟源，使卡片直发 startedAt 与 QA 协调器看门狗同源同钟。 */
   now?: () => number;
-  /** R110：只读宿主时间线核对确定性 messageId 是否已送达（createChoiceHandlers 注入真实 refetch）。 */
+  /** R110/R225：只读宿主时间线核对确定性 messageId 是否已送达（注入真实 0.23.0 pages() 核对）。 */
   probeDelivery?: ChoiceDeliveryProbe;
   /** R110：启动扫描枚举代理（真实实现经 paseo.agents.list 分页读取，只处理带 choices metadata 的代理）。 */
   listAgents?: () => Promise<readonly ChoiceRecoveryAgent[]>;

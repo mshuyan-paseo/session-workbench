@@ -4,6 +4,7 @@ import { GoalEngine, parseGoalDoc, type GoalPaseoApi, type GoalAgentSnapshot } f
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, goalVisible, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { decide } from "../../shared/goal/runtime.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 143-B：统一状态机下的 reconcile 回归（旧重试/接力/自动恢复断言已按新契约改写）。
@@ -84,7 +85,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

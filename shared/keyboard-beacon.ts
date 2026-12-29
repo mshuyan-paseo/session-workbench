@@ -48,6 +48,7 @@ export const keyboardBeaconRpc = defineRpc({
   name: "mobile.keyboard.beacon",
   input: keyboardBeaconReportSchema,
   output: z.object({ ok: z.literal(true) }),
+  permissions: ["daemon.manage"],
 });
 
 /**

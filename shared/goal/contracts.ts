@@ -502,16 +502,7 @@ export const goalControlRpc = defineRpc({
   name: "session-workbench.goal.control",
   input: goalControlInputSchema,
   output: goalControlOutputSchema,
-});
-
-/**
- * 派单147-S B-1：仅内部自举唤醒 RPC（无输入，返回是否已绑定）。不对外暴露客户端入口。
- * 处理器只绑定 context.paseo；不读写目标、不发消息、不订阅。
- */
-export const goalWakeRpc = defineRpc({
-  name: "session-workbench.goal.wake",
-  input: z.object({}).strict(),
-  output: z.boolean(),
+  permissions: ["daemon.manage"],
 });
 
 /** 目标完成/取消标记（AI 回复中输出即被引擎识别）。 */

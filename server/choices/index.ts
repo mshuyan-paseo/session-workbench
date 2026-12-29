@@ -6,13 +6,14 @@ import { createChoiceTools, type ChoiceToolDelegates } from "./agent-tools.ts";
 import { ChoiceService, type ChoiceBatchCardInput, type ChoiceBatchOutcome, type ChoiceBatchStageHooks, type ChoiceRecoveryAgent } from "./service.ts";
 import { ChoiceStore } from "./store.ts";
 import { probeChoiceTimelineDelivery } from "./delivery-probe.ts";
+import { requireServicePaseo } from "../service-paseo.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
 export interface ChoiceServerOptions {
   tx?: MetadataTransactionManager;
-  /** R221: long-lived host service API injected from contribute(server.paseo); preferred over any caller-scoped fallback. */
-  paseo?: PaseoApi;
+  /** R225 S-C1: 0.23.0 长命 server.paseo，唯一允许的宿主句柄来源。 */
+  paseo: PaseoApi;
   /** R50：卡片创建/提交/撤回后通知目标引擎立即重评估并刷新定时器。 */
   onChoicesChanged?: (agentId: string) => void;
   /** R145：发送终态通知（sent/failed）供 QA reconcile；旧测试不注入时零影响。 */
@@ -42,7 +43,7 @@ export interface ChoiceServerOptions {
 }
 
 /**
- * R110：启动扫描枚举候选代理（真实 Paseo 0.22.4 agents.list 分页，entries[].agent 含完整 metadata）。
+ * R110：启动扫描枚举候选代理（真实 Paseo 0.23.0 agents.list 分页，entries[].agent 含完整 metadata）。
  * 旧测试替身若未实现 list，按无候选返回空集，不把宿主能力缺失误报为恢复失败。
  */
 async function listChoiceRecoveryAgents(paseo: PaseoApi): Promise<ChoiceRecoveryAgent[]> {
@@ -80,7 +81,7 @@ async function listChoiceRecoveryAgents(paseo: PaseoApi): Promise<ChoiceRecovery
  * 多选卡片处理器集（不注册钩子）：统一入口把同名钩子合并为一次注册。
  * 与需求/目标共享 MetadataTransactionManager，同会话并发读改写互不覆写。
  */
-export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
+export function createChoiceHandlers(options: ChoiceServerOptions) {
   const ownsTx = options.tx === undefined;
   const tx = options.tx ?? new MetadataTransactionManager();
   let service: ChoiceService | undefined;
@@ -88,10 +89,10 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
   let startupRecoveryStarted = false;
   const log = (message: string) => console.warn(`[session-workbench] ${sanitizeText(message)}`);
 
-  const ensure = async (paseo: PaseoApi): Promise<ChoiceService> => {
+  const ensure = async (): Promise<ChoiceService> => {
     if (disposed) throw new Error("多选卡片插件已停止");
     if (!service) {
-      const runtimePaseo = options.paseo ?? paseo;
+      const runtimePaseo = options.paseo;
       tx.bind(runtimePaseo.agents);
       const store = new ChoiceStore(runtimePaseo.agents, tx);
       // R50：回传统一 activeTurnBehavior:"queue"（不打断后台正在执行的其他任务；idle/waiting_user 立即唤醒）。
@@ -140,18 +141,18 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
         ...(prompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] } : {}),
       };
     },
-    archiveAfter: async (event: PluginHookPayload<"agent.archive.after">, context: PluginHookContext) => {
+    archiveAfter: async (event: PluginHookPayload<"agent.archive.after">, _context: PluginHookContext) => {
       if (disposed) return;
       const raw = event.agent.metadata?.[CHOICES_METADATA_KEY];
       if (raw === undefined || raw === null) return;
       try {
-        await (await ensure(context.paseo)).archive(event.agent.id);
+        await (await ensure()).archive(event.agent.id);
       } catch (error) {
         log(`多选卡片归档处置失败（非致命）：${sanitizeText(error)}`);
       }
     },
-    control: async (input: ChoiceControlInput, context: PluginHandlerContext): Promise<ChoiceControlOutput> => {
-      const service = await ensure(context.paseo);
+    control: async (input: ChoiceControlInput): Promise<ChoiceControlOutput> => {
+      const service = await ensure();
       if (input.action !== "submit" || !options.augmentSingleSubmit) return service.control(input);
       const augment = options.augmentSingleSubmit;
       const card = await service.submit(input.agentId, input.cardId, input.actionId, input.selectedIds, input.note, {
@@ -166,22 +167,22 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
     },
     /** R145：QA 专注页 submit_choice 复用完整 ChoiceService 两阶段发送/校验，并在阶段一原子附加 QA patch。 */
     submitForQa: async (
-      paseo: PaseoApi,
+      _paseo: PaseoApi,
       agentId: string,
       cardId: string,
       actionId: string,
       selectedIds: readonly string[],
       note: string | undefined,
       hooks: import("./service.ts").ChoiceSubmitStageHooks,
-    ) => (await ensure(paseo)).submit(agentId, cardId, actionId, selectedIds, note, hooks),
+    ) => (await ensure()).submit(agentId, cardId, actionId, selectedIds, note, hooks),
     /** R174 r2: QA 专注页 submit_batch 复用同一 ChoiceService 的单事务多卡校验 + 唯一合并消息两阶段投递。 */
     submitBatchForQa: async (
-      paseo: PaseoApi,
+      _paseo: PaseoApi,
       agentId: string,
       items: readonly ChoiceBatchCardInput[],
       text: string | undefined,
       hooks: ChoiceBatchStageHooks,
-    ): Promise<ChoiceBatchOutcome> => (await ensure(paseo)).submitBatch(agentId, items, text, hooks),
+    ): Promise<ChoiceBatchOutcome> => (await ensure()).submitBatch(agentId, items, text, hooks),
     /** R191 r2：暴露底层批次传输真实在途/落盘待完成/看门狗孤儿化入口，供 QA 协调器单一真相查询。 */
     isBatchMessageInflight: (agentId: string, messageId: string): boolean =>
       service?.isBatchMessageInflight(agentId, messageId) ?? false,
@@ -198,17 +199,17 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
      * FIFO worker and calls this to persist choices + QA + outbox in one transaction.
      */
     enqueueBatchForQa: async (
-      paseo: PaseoApi,
+      _paseo: PaseoApi,
       agentId: string,
       items: readonly ChoiceBatchCardInput[],
       text: string | undefined,
       hooks: ChoiceBatchStageHooks,
-    ) => (await ensure(paseo)).enqueueBatch(agentId, items, text, hooks),
+    ) => (await ensure()).enqueueBatch(agentId, items, text, hooks),
     /** R110：index.server 绑定宿主后 await 此入口，完成启动扫描后才继续（测试可确定性等待）。 */
-    recoverPending: async (paseo: PaseoApi): Promise<void> => {
+    recoverPending: async (_paseo?: PaseoApi): Promise<void> => {
       if (disposed) return;
       try {
-        await (await ensure(paseo)).recoverPending();
+        await (await ensure()).recoverPending();
       } catch (error) {
         log(`多选卡片启动恢复失败（非致命）：${sanitizeText(error)}`);
       }
@@ -222,9 +223,9 @@ export function createChoiceHandlers(options: ChoiceServerOptions = {}) {
 }
 
 /** 独立注册包装（测试与单独部署用）；统一入口经 createChoiceHandlers 合并接线。 */
-export function createChoiceServer(server: PluginServerContext, options: ChoiceServerOptions = {}) {
-  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
-  const handlers = createChoiceHandlers({ ...options, ...(servicePaseo ? { paseo: servicePaseo } : {}) });
+export function createChoiceServer(server: PluginServerContext, options: Omit<ChoiceServerOptions, "paseo"> = {}) {
+  const servicePaseo = requireServicePaseo(server);
+  const handlers = createChoiceHandlers({ ...options, paseo: servicePaseo });
   const unhooks = [
     server.addHook("agent.open.before", handlers.openBefore),
     server.addHook("agent.archive.after", handlers.archiveAfter),

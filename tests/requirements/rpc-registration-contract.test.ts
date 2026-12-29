@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import contribute from "../../index.server.ts";
+import { createBareServicePaseo } from "../shared/fake-service-paseo.ts";
 
 /**
  * 242-SW 热修契约守卫（先红后绿）：
@@ -255,6 +256,7 @@ function createRegistrationServer(): FakeRegistrationServer {
   const hooks = new Map<string, (...args: any[]) => any>();
   const handlers = new Map<string, (...args: any[]) => any>();
   const server = {
+    paseo: createBareServicePaseo(),
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(contract: { name: string }, fn: (...args: any[]) => any) {
       if (handlers.has(contract.name)) throw new Error(`重复注册 RPC/订阅：${contract.name}`);
@@ -276,7 +278,7 @@ describe("RPC registration contract：正式入口对客户端引用的 RPC/订�
     expect(clientReferences.get("annotations.state.watch")?.size ?? 0).toBeGreaterThan(0);
 
     const registration = createRegistrationServer();
-    const cleanup = contribute(registration.server as any, { autoWake: false, log: () => {} });
+    const cleanup = contribute(registration.server as any, { log: () => {} });
     try {
       const registered = new Set(registration.handlers.keys());
       const missing = [...clientReferences.entries()]

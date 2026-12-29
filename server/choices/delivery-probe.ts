@@ -1,9 +1,8 @@
 /**
  * R110/R117：确认卡片回传送达核对（只读宿主公开时间线 + 待发送队列）。
  *
- * 真实 Paseo 0.22.4 契约（@getpaseo/client@0.22.4 的 PaseoAgentHandle.timeline.refetch →
- * daemonClient.fetchAgentTimeline → fetch_agent_timeline_request；宿主 session.js:
- * handleFetchAgentTimelineRequest 返回 fetch_agent_timeline_response payload）：
+ * Paseo 0.23.0 契约（公开 PaseoAgentHandle.timeline.pages() 有界异步分页 →
+ * daemonClient.fetchAgentTimelinePages → fetch_agent_timeline_response payload）：
  *  - 返回 `{ entries: Array<{ item }>, hasOlder, startCursor, endCursor, error, ... }`；
  *  - 已提交的人类消息为 `item.type === "user_message"`，同一条确定性发送 messageId 同时写入
  *    `item.clientMessageId` 与 `item.messageId`（宿主 agent-manager.js recordSubmittedPrompt /
@@ -17,8 +16,8 @@
  *    ② entry.turnId 必须是非空字符串（trim 后非空）才返回 delivered；
  *    ③ 匹配到无有效 turnId 或 rejected 的记录一律 unknown（走可重试，绝不补记 sent）。
  *  - 响应 `entries` 必须严格是数组；缺失或非数组属畸形响应 → unknown，绝不按空历史判 absent。
- *  - `refetch` 遇 payload.error 会抛错；`hasOlder` 为 true 时用 `startCursor` + direction:"before"
- *    继续向前翻页，直到找到或确认历史耗尽；
+ *  - pages() 由宿主 SDK 按 startCursor/direction:"before" 逐页向前迭代；遇到 payload.error、
+ *    畸形页、游标问题或异常时由统一有界读取器显式失败关闭；
  *  - 任何接口缺失、抛错、payload.error、畸形 entries、分页游标不推进或超过有界页数 → unknown，
  *    绝不盲判已送达/未送达。
  *
@@ -123,7 +122,7 @@ export async function probeChoiceTimelineDelivery(
     }
     const timeline = ref?.timeline;
     let timelineResult: TimelineScanResult;
-    if (!timeline || (typeof timeline.pages !== "function" && typeof timeline.refetch !== "function")) {
+    if (!timeline || typeof timeline.pages !== "function") {
       timelineResult = { status: "unknown", reason: "unavailable", error: new Error("宿主未提供会话时间线查询接口") };
     } else {
       timelineResult = await scanTimeline(timeline, messageId);

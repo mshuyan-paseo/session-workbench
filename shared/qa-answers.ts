@@ -301,6 +301,7 @@ export const qaAnswersRpc = defineRpc({
   name: QA_ANSWERS_RPC_NAME,
   input: qaControlInputSchema,
   output: qaControlOutputSchema,
+  permissions: ["daemon.manage"],
 });
 
 /**

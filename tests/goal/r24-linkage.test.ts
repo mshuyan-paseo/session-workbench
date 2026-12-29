@@ -8,6 +8,7 @@ import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc } from "../../shared/goal/contracts.ts";
 import { METADATA_KEY, type RequirementItem } from "../../shared/contracts.ts";
 import contribute from "../../index.server.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 77（R24）先红后绿回归 · 第 3 部分：需求清单 × 目标模式 3 合 1 联动。
@@ -91,7 +92,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list() { return { entries: [], pageInfo: { hasMore: false } }; },
@@ -336,13 +337,14 @@ test("R24 统一入口：turn.after 停滞累计与目标续跑协同（同一 t
     const hooks = new Map<string, (...args: any[]) => any>();
     const handlers = new Map<string, (...args: any[]) => any>();
     const server = {
+      paseo: fake.api,
       addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); },
       handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); },
       registerSettings(definition: any) {
         return { read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }), subscribe: () => () => {} };
       },
     };
-    const cleanup = contribute(server as any, { autoWake: false });
+    const cleanup = contribute(server as any, {});
     try {
       fake.seed("a");
       const record = fake.agents.get("a")!;
@@ -394,13 +396,14 @@ test("R24 统一入口：完成守卫经真实接线生效——有未关需求�
     const hooks = new Map<string, (...args: any[]) => any>();
     const handlers = new Map<string, (...args: any[]) => any>();
     const server = {
+      paseo: fake.api,
       addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => hooks.delete(name); },
       handle(contract: { name: string }, fn: (...args: any[]) => any) { handlers.set(contract.name, fn); },
       registerSettings(definition: any) {
         return { read: async () => ({ status: "ready", revision: "test", values: definition.schema.parse({}) }), subscribe: () => () => {} };
       },
     };
-    const cleanup = contribute(server as any, { autoWake: false });
+    const cleanup = contribute(server as any, {});
     try {
       fake.seed("a");
       const record = fake.agents.get("a")!;

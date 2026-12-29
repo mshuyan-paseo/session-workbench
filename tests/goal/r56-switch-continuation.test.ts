@@ -9,6 +9,7 @@ import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { decide } from "../../shared/goal/runtime.ts";
 import type { GoalCadenceOverrides } from "../../shared/goal/cadence.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /** 派单 143-B / R56（2026-12-23）：切换后目标必须延续。 */
 
@@ -58,7 +59,7 @@ function setup(cadenceOptions: { cadence?: GoalCadenceOverrides; random?: () => 
           async refresh() { const r = agents.get(agentId); return r ? { agent: { ...r, metadata: { ...r.metadata } } } : null; },
           async send(text: string, options?: { messageId?: string }) { if (sendFailure) throw sendFailure; sends.push({ agentId, text, messageId: options?.messageId ?? "" }); },
           async setMetadata(patch: Record<string, unknown>) { const r = agents.get(agentId)!; for (const [k, v] of Object.entries(patch)) { if (v === null) delete r.metadata[k]; else r.metadata[k] = v; } },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

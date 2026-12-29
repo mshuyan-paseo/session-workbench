@@ -385,6 +385,8 @@ describe("R112 层3：需求工具/提示词硬规则（先发卡再标 waiting�
   it("requirement_upsert 工具描述与 waiting 字段描述明确硬规则、两条出路和可选精准绑定", () => {
     const tools = createRequirementTools(async () => {
       throw new Error("元数据契约测试不应执行工具");
+    }, () => {
+      throw new Error("元数据契约测试不应读取宿主句柄");
     });
     const upsertTool = tools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;
     expect(upsertTool.description.length).toBeLessThanOrEqual(1714);

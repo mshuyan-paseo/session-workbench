@@ -26,7 +26,7 @@ export type MobileRequest = z.infer<typeof requestSchema>;
  */
 const stateSnapshotSchema = z.object({ raw: z.string(), epoch: z.string(), seq: z.number().int().nonnegative() });
 export type MobileStateSnapshot = z.infer<typeof stateSnapshotSchema>;
-export const mobileStateRpc = defineRpc({ name: 'mobile.annotations.state', input: requestSchema, output: stateSnapshotSchema });
+export const mobileStateRpc = defineRpc({ name: 'mobile.annotations.state', input: requestSchema, output: stateSnapshotSchema, permissions: ["daemon.manage"] });
 /**
  * Real-time draft watch: the host pushes the initial snapshot on subscribe and
  * then one snapshot per actual change, so every client (phone, desktop, other
@@ -36,6 +36,7 @@ export const annotationsStateSubscription = defineSubscription({
   name: 'annotations.state.watch',
   input: z.object({ scope: scopeSchema }),
   event: stateSnapshotSchema,
+  permissions: ["daemon.manage"],
 });
 
 /**
@@ -48,6 +49,7 @@ export const mobileDiagnosticRpc = defineRpc({
   name: 'mobile.annotations.diagnostic',
   input: z.object({ reason: z.enum(['selection-menu-unavailable']), detail: z.string().max(200) }),
   output: z.object({ ok: z.literal(true) }),
+  permissions: ["daemon.manage"],
 });
 export type MobileDiagnostic = RpcInput<typeof mobileDiagnosticRpc>;
 
@@ -72,5 +74,6 @@ export const webDiagnosticRpc = defineRpc({
     virtualizedIdHits: z.number().int().nonnegative().optional(),
   }),
   output: z.object({ ok: z.literal(true) }),
+  permissions: ["daemon.manage"],
 });
 export type WebDiagnostic = RpcInput<typeof webDiagnosticRpc>;

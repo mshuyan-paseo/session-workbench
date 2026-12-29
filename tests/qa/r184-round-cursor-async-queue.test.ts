@@ -429,7 +429,7 @@ test("R184-f 冷启动/重启恢复：残留 delivery:queued 的持久化记录�
     await h1.dispose();
     // Cold restart: brand-new tx/ChoiceService/QA handler over the same persisted host state.
     h2 = await createQaHarness({ now: () => now, paseo: sharedPaseo, archiveRoot, queueRetryDelaysMs: [20, 20, 20] });
-    h2.qa.startRecovery(sharedPaseo.api as any);
+    h2.qa.startRecovery();
     const sent = await waitFor(() => {
       const s = readState(h2!);
       return s.choices.cards["c-1"]!.submission!.delivery === "sent" ? s : null;

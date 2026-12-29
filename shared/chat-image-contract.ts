@@ -23,4 +23,5 @@ export const chatMessageImageReadRpc = defineRpc({
   name: CHAT_MESSAGE_IMAGE_READ_RPC_NAME,
   input: chatMessageImageReadInputSchema,
   output: qaImageReadOutputSchema,
+  permissions: ["daemon.manage"],
 });

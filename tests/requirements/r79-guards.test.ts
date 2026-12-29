@@ -622,6 +622,8 @@ describe("R79 规则文案：需求工具规范与工具描述同步「分批提
     expect(onlyList.length).toBeLessThanOrEqual(273);
     const tools = createRequirementTools(async () => {
       throw new Error("元数据契约测试不应执行工具");
+    }, () => {
+      throw new Error("元数据契约测试不应读取宿主句柄");
     });
     const listTool = tools.find(tool => tool.name === REQUIREMENT_LIST_TOOL)!;
     const upsertTool = tools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;

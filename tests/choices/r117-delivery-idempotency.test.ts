@@ -377,7 +377,7 @@ test("R117 M-01 dispose/重启交叉：pending 落盘后宿主 queue 持有原�
   paseo.seedDoc("a1", seededDoc("a1", pendingSubmission()));
   const expectedId = choiceSubmitMessageId("a1", "c-1");
   paseo.pushQueueItem("a1", { messageId: expectedId, text: "重启前仍在队列", state: "queued" });
-  const handlers = createChoiceHandlers() as any;
+  const handlers = createChoiceHandlers({ paseo: paseo.api } as any) as any;
   try {
     await handlers.recoverPending(paseo.api);
     assert.equal(paseo.calls.send.length, 0, "重启核对发现 queue 持有原消息时绝不重投");

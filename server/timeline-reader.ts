@@ -1,10 +1,10 @@
 import { Buffer } from "node:buffer";
 
 /**
- * R221 Wave 2A unified bounded timeline reader (Paseo 0.22.4 + 0.23.0 dual-track).
+ * R225 unified bounded timeline reader (pure Paseo 0.23.0).
  *
- * - Prefers the public 0.23.0 `handle.timeline.pages({...})` async iterator when present;
- * - falls back to the same bounded `refetch` + startCursor loop on 0.22.4 (or test doubles);
+ * - Uses only the public 0.23.0 `handle.timeline.pages({...})` async iterator;
+ * - a missing pages() interface is explicit `unavailable` (no legacy fallback);
  * - every public helper requires explicit page/entry/byte/time limits and returns an explicit
  *   `{ entries, complete, truncated, pages }` result so callers can fail closed on partial data;
  * - a normal small turn finishes on its first page: exactly one RPC, zero extra calls.
@@ -32,13 +32,6 @@ export interface TimelinePage<T = unknown> {
 
 export type TimelineCursor = { epoch?: unknown; seq?: unknown; [key: string]: unknown };
 
-export interface TimelineRefetchOptions {
-  direction: "tail" | "before";
-  limit: number;
-  wholeTurns?: boolean;
-  cursor?: TimelineCursor;
-}
-
 export interface TimelinePagesOptions {
   direction: "tail" | "before";
   limit: number;
@@ -49,7 +42,6 @@ export interface TimelinePagesOptions {
 }
 
 export interface TimelineLike<T = unknown> {
-  refetch?(options: TimelineRefetchOptions): Promise<unknown>;
   pages?(options: TimelinePagesOptions): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>;
 }
 
@@ -161,14 +153,6 @@ function normalizePage<T>(raw: unknown): NormalizedPage<T> {
   };
 }
 
-function cursorKey(cursor: TimelineCursor): string | null {
-  try {
-    return JSON.stringify(cursor);
-  } catch {
-    return null;
-  }
-}
-
 interface Deadline {
   signal: AbortSignal;
   race<V>(promise: Promise<V>): Promise<V>;
@@ -234,84 +218,48 @@ async function* streamPages<T>(
   },
 ): AsyncGenerator<NormalizedPage<T>, void, unknown> {
   if (!timeline) throw new TimelineStreamError("unavailable", "timeline is unavailable");
-  const hasPages = typeof timeline.pages === "function";
-  const hasRefetch = typeof timeline.refetch === "function";
-  if (!hasPages && !hasRefetch) throw new TimelineStreamError("unavailable", "host provides neither timeline.pages nor timeline.refetch");
+  if (typeof timeline.pages !== "function") throw new TimelineStreamError("unavailable", "host does not provide timeline.pages");
   const deadline = createDeadline(options.timeoutMs, options.signal);
   try {
-    if (hasPages) {
-      const pagesFn = timeline.pages!;
-      const request: TimelinePagesOptions = {
-        direction: options.direction,
-        limit: options.limit,
-        ...(options.wholeTurns !== undefined ? { wholeTurns: options.wholeTurns } : {}),
-        ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
-        timeoutMs: options.timeoutMs,
-        signal: deadline.signal,
-      };
-      let iterable: AsyncIterable<unknown>;
-      try {
-        iterable = await deadline.race(Promise.resolve(pagesFn.call(timeline, request)));
-      } catch (error) {
-        if (error instanceof TimelineStreamError) throw error;
-        throw new TimelineStreamError("throw", "timeline.pages failed", error);
-      }
-      if (!iterable || typeof (iterable as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] !== "function") {
-        throw new TimelineStreamError("malformed", "timeline.pages did not return an async iterable");
-      }
-      const iterator = iterable[Symbol.asyncIterator]();
-      try {
-        for (;;) {
-          let step: IteratorResult<unknown>;
-          try {
-            step = await deadline.race(Promise.resolve(iterator.next()));
-          } catch (error) {
-            if (error instanceof TimelineStreamError) throw error;
-            throw new TimelineStreamError("throw", "timeline.pages next failed", error);
-          }
-          if (step.done) return;
-          const page = normalizePage<T>(step.value);
-          yield page;
-          if (page.hasOlder !== true) return;
-        }
-      } finally {
-        try {
-          const returnFn = iterator.return;
-          if (typeof returnFn === "function") void Promise.resolve(returnFn.call(iterator)).catch(() => {});
-        } catch { /* iterator cleanup is best effort */ }
-      }
+    const pagesFn = timeline.pages;
+    const request: TimelinePagesOptions = {
+      direction: options.direction,
+      limit: options.limit,
+      ...(options.wholeTurns !== undefined ? { wholeTurns: options.wholeTurns } : {}),
+      ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+      timeoutMs: options.timeoutMs,
+      signal: deadline.signal,
+    };
+    let iterable: AsyncIterable<unknown>;
+    try {
+      iterable = await deadline.race(Promise.resolve(pagesFn.call(timeline, request)));
+    } catch (error) {
+      if (error instanceof TimelineStreamError) throw error;
+      throw new TimelineStreamError("throw", "timeline.pages failed", error);
     }
-    // 0.22.4 compatible fallback: refetch tail then before with monotonic startCursor.
-    const refetchFn = timeline.refetch!;
-    let direction: "tail" | "before" = options.direction;
-    let cursor: TimelineCursor | undefined = options.cursor;
-    const seenCursors = new Set<string>();
-    for (;;) {
-      const request: TimelineRefetchOptions = {
-        direction,
-        limit: options.limit,
-        ...(options.wholeTurns !== undefined ? { wholeTurns: options.wholeTurns } : {}),
-        ...(cursor !== undefined ? { cursor } : {}),
-      };
-      let raw: unknown;
+    if (!iterable || typeof (iterable as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] !== "function") {
+      throw new TimelineStreamError("malformed", "timeline.pages did not return an async iterable");
+    }
+    const iterator = iterable[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        let step: IteratorResult<unknown>;
+        try {
+          step = await deadline.race(Promise.resolve(iterator.next()));
+        } catch (error) {
+          if (error instanceof TimelineStreamError) throw error;
+          throw new TimelineStreamError("throw", "timeline.pages next failed", error);
+        }
+        if (step.done) return;
+        const page = normalizePage<T>(step.value);
+        yield page;
+        if (page.hasOlder !== true) return;
+      }
+    } finally {
       try {
-        raw = await deadline.race(Promise.resolve(refetchFn.call(timeline, request)));
-      } catch (error) {
-        if (error instanceof TimelineStreamError) throw error;
-        throw new TimelineStreamError("throw", "timeline.refetch failed", error);
-      }
-      const page = normalizePage<T>(raw);
-      yield page;
-      if (page.hasOlder !== true) return;
-      if (!page.startCursor) throw new TimelineStreamError("cursor_missing", "hasOlder=true but startCursor is missing");
-      const key = cursorKey(page.startCursor);
-      const previousKey = cursor !== undefined ? cursorKey(cursor) : null;
-      if ((key !== null && seenCursors.has(key)) || (key !== null && previousKey !== null && key === previousKey)) {
-        throw new TimelineStreamError("cursor_stuck", "timeline cursor did not advance");
-      }
-      if (key !== null) seenCursors.add(key);
-      cursor = page.startCursor;
-      direction = "before";
+        const returnFn = iterator.return;
+        if (typeof returnFn === "function") void Promise.resolve(returnFn.call(iterator)).catch(() => {});
+      } catch { /* iterator cleanup is best effort */ }
     }
   } catch (error) {
     if (error instanceof TimelineStreamError) throw error;

@@ -50,6 +50,7 @@ async function setup(options: HarnessOptions = {}): Promise<Harness> {
   const logs: string[] = [];
   const hooks = new Map<string, (...args: any[]) => any>();
   const server = {
+    paseo: host.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(_contract: { name: string }, _fn: (...args: any[]) => any) {},
     registerSettings(definition: any) {
@@ -75,7 +76,7 @@ async function setup(options: HarnessOptions = {}): Promise<Harness> {
       provider: a.provider, cwd: "/w", title: null, background: a.background === true, metadata: structuredClone(a.metadata),
     };
   };
-  const cleanup = contribute(server as any, { autoWake: false, log: line => logs.push(line), clock: host.clock }) as () => Promise<void>;
+  const cleanup = contribute(server as any, { log: line => logs.push(line), clock: host.clock }) as () => Promise<void>;
   host.hookSink = async event => {
     const agent = describe(event.agentId);
     if (event.kind === "turn.before") await hooks.get("agent.turn.before")!({ agent, turnId: event.turnId }, context);

@@ -49,6 +49,7 @@ async function setup(options: { labels?: Record<string, string>; background?: bo
   const state = { settings: {} as Record<string, unknown> };
   const hooks = new Map<string, (...args: any[]) => any>();
   const server = {
+    paseo: host.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(_contract: { name: string }, _fn: (...args: any[]) => any) {},
     registerSettings(definition: any) {
@@ -64,7 +65,7 @@ async function setup(options: { labels?: Record<string, string>; background?: bo
     metadata: {},
   });
   if (options.background === true) (host.agents.get(MAIN) as any).background = true;
-  const cleanup = contribute(server as any, { autoWake: false, log: line => logs.push(line), clock: host.clock }) as unknown as () => Promise<void>;
+  const cleanup = contribute(server as any, { log: line => logs.push(line), clock: host.clock }) as unknown as () => Promise<void>;
   const context = { paseo: host.api };
   host.hookSink = async event => {
     const agent = describeAgent(host, event.agentId);

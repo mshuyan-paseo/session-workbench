@@ -101,6 +101,7 @@ async function setup(options: HarnessOptions = {}): Promise<Harness> {
   const hooks = new Map<string, (...args: any[]) => any>();
   const logs: string[] = [];
   const server = {
+    paseo: host.api,
     addHook(name: string, fn: (...args: any[]) => any) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(_contract: { name: string }, _fn: (...args: any[]) => any) {},
     registerSettings(definition: any) {
@@ -114,7 +115,7 @@ async function setup(options: HarnessOptions = {}): Promise<Harness> {
       };
     },
   };
-  const cleanup = contribute(server as any, { autoWake: false, log: line => logs.push(line), clock: host.clock }) as () => Promise<void>;
+  const cleanup = contribute(server as any, { log: line => logs.push(line), clock: host.clock }) as () => Promise<void>;
   const context = { paseo: host.api };
   const describe = (agentId: string) => {
     const a = host.agents.get(agentId)! as any;

@@ -8,6 +8,7 @@ import { createSwitchGuard, type SwitchGuard } from "../../server/goal/switch-gu
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { decide } from "../../shared/goal/runtime.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单 143-B：切号守卫与目标状态机（旧 R37-B 引擎测试按新契约改写）。
@@ -75,7 +76,7 @@ function createFakePaseo() {
           async refresh() { const r = agents.get(agentId); if (!r) return null; return { agent: { ...r, metadata: { ...r.metadata } } }; },
           async send(text: string, options?: { messageId?: string }) { sends.push({ agentId, text, messageId: options?.messageId ?? "" }); },
           async setMetadata(patch: Record<string, unknown>) { const r = agents.get(agentId); if (!r) throw new Error("no agent"); for (const [k, v] of Object.entries(patch)) { if (v === null) delete r.metadata[k]; else r.metadata[k] = v; } },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {

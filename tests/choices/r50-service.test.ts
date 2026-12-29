@@ -15,7 +15,7 @@ function requireChoices() { return choicesModule; }
 async function r50Fixture(options: { onChoicesChanged?: (agentId: string) => void } = {}) {
   const paseo = createFakePaseo();
   const harness = createHarness(paseo.api as any);
-  const handlers = createChoiceHandlers({ onChoicesChanged: (id: string) => options.onChoicesChanged?.(id) } as any);
+  const handlers = createChoiceHandlers({ paseo: paseo.api as any, onChoicesChanged: (id: string) => options.onChoicesChanged?.(id) } as any);
   const request = {
     background: false, purpose: "interactive", labels: {},
     appendSystemPrompt: [], tools: [],
@@ -32,7 +32,7 @@ async function r50Fixture(options: { onChoicesChanged?: (agentId: string) => voi
   };
   const requestChoices = (agentId: string, input: unknown) => callTool(CHOICES_TOOL, agentId, input);
   const resolveChoices = (agentId: string, input: unknown) => callTool(RESOLVE_TOOL, agentId, input);
-  const callControl = (input: unknown) => handlers.control(input as any, { paseo: paseo.api } as any) as Promise<any>;
+  const callControl = (input: unknown) => handlers.control(input as any) as Promise<any>;
   const fireArchive = (agentId: string) => handlers.archiveAfter({ agent: paseo.hookAgent(agentId), archivedAt: new Date().toISOString() } as any, { paseo: paseo.api } as any);
   return {
     paseo, opened, tools, callTool, requestChoices, resolveChoices, callControl, fireArchive,

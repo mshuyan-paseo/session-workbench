@@ -7,6 +7,7 @@ import { GoalEngine, parseGoalDoc, type GoalAgentSnapshot, type GoalPaseoApi } f
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, goalDocSchema, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { decide } from "../../shared/goal/runtime.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * 派单154-B：旧线上版（origin/main 24fc9b8）把执行结论写在 goal.loop。
@@ -392,7 +393,7 @@ function setup({ raw, start = NOW }: { raw: Record<string, any>; start?: number 
       async refresh() { return { agent: { ...agent, metadata: { ...agent.metadata } } }; },
       async send(text: string, options?: { messageId?: string }) { sends.push({ text, messageId: options?.messageId ?? "" }); },
       async setMetadata(patch: Record<string, unknown>) { for (const [k, v] of Object.entries(patch)) { if (v === null) delete agent.metadata[k]; else agent.metadata[k] = JSON.parse(JSON.stringify(v)); } },
-      timeline: { async refetch() { return { entries: timeline }; } },
+      timeline: withPages({ async refetch() { return { entries: timeline }; } }),
     }; },
     async list(options: any) {
       if (options?.filter?.labels) return { entries: [], pageInfo: { hasMore: false } } as any;

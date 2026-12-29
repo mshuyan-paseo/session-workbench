@@ -317,7 +317,7 @@ test("SW-T1 旧内联卡提交与 AI 撤回: 经 choices 旧 RPC / resolve_user_
   try {
     await commitAnswer(h, "a1", "t-1", "第一问", "回答一", validCardInput({ title: "内联卡" }));
     // 旧内联卡提交（直接 choices RPC）
-    const out = await h.choices.control({ agentId: "a1", action: "submit", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"] } as any, { paseo: h.paseo.api } as any);
+    const out = await h.choices.control({ agentId: "a1", action: "submit", cardId: "c-1", actionId: "send_selected", selectedIds: ["opt-a"] } as any);
     assert.equal(out.card?.state, "submitted");
     await sleep(20);
     let qa = parseQaDocStrict(h.paseo.metadataOf("a1")[QA_TOPICS_METADATA_KEY], "a1")!;

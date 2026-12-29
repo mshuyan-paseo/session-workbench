@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
 import { createChatMessageImageHandler } from "../../server/chat/image-strip.ts";
+import { withPages } from "../goal/helpers/timeline-pages.ts";
 
 test("R2-S-01 去重键：POSIX 大小写敏感保留两槽；Windows盘符大小写/斜杠方向与重复分隔符折叠为一槽", () => {
   const text = [
@@ -34,7 +35,7 @@ test("R2-S-02 缓存预算：按最旧淘汰维持总字符上限、单条超预
     let now = 5_000_000; let refetches = 0;
     const api = { agents: { ref: (id: string) => ({
       refresh: async () => ({ agent: { id, cwd } }),
-      timeline: { refetch: async () => { refetches += 1; return { payload: { entries: Object.entries(texts).map(([messageId, text]) => ({ item: { type: "assistant_message", messageId, text } })), hasOlder: false } }; } },
+      timeline: withPages({ refetch: async () => { refetches += 1; return { payload: { entries: Object.entries(texts).map(([messageId, text]) => ({ item: { type: "assistant_message", messageId, text } })), hasOlder: false } }; } }),
     }) } };
 
     // Budget holds newest m2+m3 but not all three: inserting m3 evicts oldest m1; m2/m3 remain.
@@ -49,7 +50,7 @@ test("R2-S-02 缓存预算：按最旧淘汰维持总字符上限、单条超预
     assert.equal(refetches, 4, "oldest m1 was evicted to satisfy total char budget; reaccess refetches");
 
     // Single authoritative text larger than entire budget must never enter cache.
-    let refetches2 = 0; const api2 = { agents: { ref: (id: string) => ({ refresh: async () => ({ agent: { id, cwd } }), timeline: { refetch: async () => { refetches2 += 1; return { payload: { entries: [{ item: { type: "assistant_message", messageId: "big", text: texts.m3 } }], hasOlder: false } }; } } }) } };
+    let refetches2 = 0; const api2 = { agents: { ref: (id: string) => ({ refresh: async () => ({ agent: { id, cwd } }), timeline: withPages({ refetch: async () => { refetches2 += 1; return { payload: { entries: [{ item: { type: "assistant_message", messageId: "big", text: texts.m3 } }], hasOlder: false } }; } }) }) } };
     const readSmall = createChatMessageImageHandler({ getPaseo: () => api2, trustedImageHome: home, now: () => now, maxCachedChars: lens.m3! - 1 });
     await readSmall({ agentId: "a", messageId: "big", index: 0 });
     await readSmall({ agentId: "a", messageId: "big", index: 0 });
@@ -61,14 +62,14 @@ test("R2-S-02 缓存预算：按最旧淘汰维持总字符上限、单条超预
       agents: {
         ref: (id: string) => ({
           refresh: async () => ({ agent: { id, cwd } }),
-          timeline: {
+          timeline: withPages({
             refetch: async () => {
               refetches3 += 1;
               const entries = ([["one", texts.m1], ["two", texts.m2], ["three", texts.m3]] as const)
                 .map(([messageId, text]) => ({ item: { type: "assistant_message", messageId, text } }));
               return { payload: { entries, hasOlder: false } };
             },
-          },
+          }),
         }),
       },
     };

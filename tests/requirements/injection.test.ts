@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createRequirementChecklistServer } from "../../server/requirements/index";
+import { createBareServicePaseo } from "../shared/fake-service-paseo.ts";
 import {
   buildRequirementChecklistPrompt,
   createRequirementTools,
@@ -15,6 +16,7 @@ type HookFn = (...args: any[]) => any;
 function createHarness() {
   const hooks = new Map<string, HookFn>();
   const server = {
+    paseo: createBareServicePaseo(),
     addHook(name: string, fn: HookFn) { hooks.set(name, fn); return () => hooks.delete(name); },
     handle() {},
   } as unknown as PluginServerContext;
@@ -161,6 +163,8 @@ describe("状态实时同步契约", () => {
     // 只检查工具元数据，不执行工具：ensureService 桩一旦被调用即报错。
     const tools = createRequirementTools(async () => {
       throw new Error("元数据契约测试不应执行工具");
+    }, () => {
+      throw new Error("元数据契约测试不应读取宿主句柄");
     });
     const listTool = tools.find(tool => tool.name === REQUIREMENT_LIST_TOOL)!;
     const upsertTool = tools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;

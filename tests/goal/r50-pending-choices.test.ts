@@ -122,8 +122,7 @@ test("R50 引擎: 创建/提交卡片经 ChoiceService.onChoicesChanged 实时�
   host.addAgent("p", { status: "idle", waitingOn: 0, localWaitingOn: 0, backgroundWork: { count: 0 }, metadata: { [GOAL_METADATA_KEY]: goalDoc() } });
   const tx = new MetadataTransactionManager(host.api.agents);
   const engine = new GoalEngine({ tx, paseo: host.api, clock: host.clock, log: () => {} });
-  engine.bind(host.api);
-  const handlers = createChoiceHandlers({ tx, onChoicesChanged: (agentId: string) => { void (engine as any).onChoicesChanged(agentId); } } as any);
+  const handlers = createChoiceHandlers({ tx, paseo: host.api, onChoicesChanged: (agentId: string) => { void (engine as any).onChoicesChanged(agentId); } } as any);
   try {
     const opened = await handlers.openBefore({
       request: {
@@ -150,7 +149,7 @@ test("R50 引擎: 创建/提交卡片经 ChoiceService.onChoicesChanged 实时�
     // 提交：先落盘 submission + queue 回传，回调立即让 GoalEngine 恢复续跑。
     const submitted = await handlers.control({
       agentId: "p", action: "submit", cardId: createdBody.cardId, actionId: "send_selected", selectedIds: ["opt-a"], note: "优先做 A",
-    } as any, { paseo: host.api } as any) as any;
+    } as any) as any;
     assert.equal(submitted.card.state, "submitted");
     for (let i = 0; i < 6; i++) await settle();
     const choiceSend = host.sendCalls.find(c => c.messageId === `session-workbench:choices:p:${createdBody.cardId}`);

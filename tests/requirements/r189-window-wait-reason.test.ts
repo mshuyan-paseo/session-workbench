@@ -188,6 +188,8 @@ describe("R189 副行文案与短原因展示（纯函数/契约）", () => {
 describe("R189 工具入参、工具描述与系统提示词同步", () => {
   const tools = createRequirementTools(async () => {
     throw new Error("元数据契约测试不应执行工具");
+  }, () => {
+    throw new Error("元数据契约测试不应读取宿主句柄");
   });
   const upsertTool = tools.find(tool => tool.name === REQUIREMENT_UPSERT_TOOL)!;
   const listTool = tools.find(tool => tool.name === REQUIREMENT_LIST_TOOL)!;
@@ -610,6 +612,7 @@ describe("R189 重启恢复、并入与拆回", () => {
       const harness2: any = { hooks: new Map(), handlers: new Map() };
       const { createRequirementChecklistServer } = await import("../../server/requirements/index");
       const server2 = {
+        paseo: f.paseo.api,
         addHook(name: string, fn: any) { harness2.hooks.set(name, fn); return () => harness2.hooks.delete(name); },
         handle(contract: { name: string }, fn: any) { harness2.handlers.set(contract.name, fn); },
       } as any;

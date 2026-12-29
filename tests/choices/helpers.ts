@@ -172,6 +172,19 @@ export function createFakePaseo() {
                 error: null,
               };
             },
+            async *pages(options: any = {}) {
+              let direction = options.direction ?? "tail";
+              let cursor = options.cursor;
+              for (;;) {
+                const page = await this.refetch({ ...options, direction, ...(cursor ? { cursor } : {}) });
+                yield page;
+                const payload = page?.payload ?? page;
+                if (!payload || payload.error || payload.hasOlder !== true) return;
+                if (payload.startCursor === null || payload.startCursor === undefined) throw new Error("cursor_missing");
+                cursor = payload.startCursor;
+                direction = "before";
+              }
+            },
           },
           current() {
             const record = agents.get(agentId);
@@ -208,6 +221,7 @@ export type FakePaseo = ReturnType<typeof createFakePaseo>;
 export function createHarness(paseo: FakePaseo["api"]) {
   const hooks = new Map<string, HookFn>(), handlers = new Map<string, HookFn>();
   const server = {
+    paseo,
     addHook(name: string, fn: HookFn) { hooks.set(name, fn); return () => hooks.delete(name); },
     handle(contract: { name: string }, fn: HookFn) { handlers.set(contract.name, fn); },
   } as unknown as PluginServerContext;

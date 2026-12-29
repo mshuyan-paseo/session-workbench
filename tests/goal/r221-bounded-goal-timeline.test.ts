@@ -5,6 +5,7 @@ import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
 import { R57FakeHost } from "./helpers/r57-round4-fake-host.ts";
 import { createBoundedTimeline } from "../shared/r221-faithful-host.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 const BASE = Date.parse("2026-03-01T00:00:00.000Z");
 const MAIN = "a";
@@ -212,7 +213,7 @@ test("R221 D-C8 GoalEngine establishObservation：状态键节流首条立即、
           async refresh() { return null; },
           async send() {},
           async setMetadata() {},
-          timeline: { async refetch() { return { entries: [] }; } },
+          timeline: withPages({ async refetch() { return { entries: [] }; } }),
         };
       },
     },

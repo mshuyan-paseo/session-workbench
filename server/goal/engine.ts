@@ -267,12 +267,9 @@ export interface GoalPaseoApi {
         withdraw?(messageId: string): Promise<{ withdrawn?: boolean; reason?: string } | null>;
       };
       timeline: {
-        refetch(options: { direction: "tail" | "before"; limit: number; wholeTurns: true; cursor?: { epoch: string; seq: number } }): Promise<{
-          entries?: readonly GoalTimelineEntry[] | null;
-          hasOlder?: boolean;
-          startCursor?: { epoch: string; seq: number } | null;
-        } | null>;
-        /** R89：宿主公开 live stream（含 turn_canceled.nextTurnPending）；旧替身可缺省，归因自动回退。 */
+        /** 0.23.0 公开有界分页异步迭代器；R225 起只接受 pages()。 */
+        pages(options?: GoalTimelinePagesOptions): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>;
+        /** R89：宿主公开 live stream（含 turn_canceled.nextTurnPending）。 */
         subscribe?(handler: (event: unknown) => void): ((() => void) & { ready?: Promise<unknown> });
       };
     };
@@ -289,6 +286,19 @@ export interface GoalPaseoApi {
   };
   hosts?: GoalHostsApi;
   providers?: GoalProviderUsageApi;
+}
+
+/**
+ * R225: structural subset of the 0.23.0 public `timeline.pages()` options. The concrete Paseo
+ * handle (whose cursor is `{epoch:string; seq:number}`) must remain assignable.
+ */
+export interface GoalTimelinePagesOptions {
+  direction?: "tail" | "before";
+  limit?: number;
+  wholeTurns?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  cursor?: { epoch: string; seq: number };
 }
 
 export interface GoalClock {
@@ -327,7 +337,8 @@ export interface GoalTurnHookAgent {
 
 export interface GoalEngineOptions {
   tx: MetadataTransactionManager;
-  paseo?: GoalPaseoApi;
+  /** R225 S-C1: 0.23.0 长命 server.paseo；引擎不再支持后绑定/调用方作用域回退。 */
+  paseo: GoalPaseoApi;
   clock?: GoalClock;
   nonce?: () => string;
   log?: (message: string) => void;
@@ -503,7 +514,7 @@ export function clearExecutionFacts(doc: GoalDoc, options: ExecutionCleanupOptio
 
 export class GoalEngine {
   private options: GoalEngineOptions;
-  private paseo: GoalPaseoApi | undefined;
+  private paseo: GoalPaseoApi;
   private clock: GoalClock;
   private nonce: () => string;
   private log: (message: string) => void;
@@ -569,12 +580,7 @@ export class GoalEngine {
     });
   }
 
-  bind(paseo: GoalPaseoApi): void {
-    if (!this.paseo) this.paseo = paseo;
-  }
-
   private api(): GoalPaseoApi {
-    if (!this.paseo) throw new Error("目标引擎尚未绑定宿主上下文");
     return this.paseo;
   }
 
@@ -666,7 +672,7 @@ export class GoalEngine {
     const rt = this.runtimeOf(agentId);
     if (rt.timelineUnsub) return;
     try {
-      const timeline = this.paseo?.agents?.ref(agentId)?.timeline;
+      const timeline = this.paseo.agents.ref(agentId).timeline;
       if (!timeline || typeof timeline.subscribe !== "function") return;
       const stop = timeline.subscribe(message => this.observeTurnMarker(agentId, message, stop));
       if (typeof stop !== "function") return;
@@ -684,7 +690,7 @@ export class GoalEngine {
   }
 
   /**
-   * R89-R2 N-01：@getpaseo/client 0.22.4 `handle.timeline.subscribe(handler)` 交付的是协议 payload
+   * R89-R2 N-01：`handle.timeline.subscribe(handler)` 交付的是协议 payload
    * `{ agentId, event }`（外层没有 `type:"agent_stream"`）；兼容读取外层直传对象，但必须先核对 agentId。
    * error/replacement/rewind/restored 同样是 `{ agentId, event:{type,...} }`。
    */
@@ -1726,7 +1732,7 @@ export class GoalEngine {
 
   /**
    * R134 SW-H3：普通纯聊天 completed 回合只做最小必需读取：
-   * - 1 次权威 timeline.refetch（取整回合 entries / 排除 /goal 指令 / 提取 assistant 文本）；
+   * - 1 次权威 timeline.pages 有界读取（取整回合 entries / 排除 /goal 指令 / 提取 assistant 文本）；
    * - 1 次权威 refresh 得完整快照（严格校验 status/labels/metadata，fail-closed 回落完整主路径）。
    * 无目标/需求事务、无基线 refresh、无 reconcile、无 projection 读取/写入。
    * 返回 {handled:false} 表示读取后发现 /goal 指令或会话已不满足快路径条件 → 回落完整原链路（不丢任何行为）。
@@ -2762,10 +2768,10 @@ export class GoalEngine {
   private async resolveQuotaResetAt(message: string | undefined | null, provider: string, now: number): Promise<number | null> {
     const fromText = parseQuotaResetAt(message, now);
     if (fromText !== null) return fromText;
-    const listUsage = this.paseo?.providers?.listUsage;
+    const listUsage = this.paseo.providers?.listUsage;
     if (typeof listUsage !== "function") return null;
     try {
-      const payload = await withIoTimeout(Promise.resolve().then(() => listUsage.call(this.paseo!.providers)), 5_000, "usage query timeout");
+      const payload = await withIoTimeout(Promise.resolve().then(() => listUsage.call(this.paseo.providers)), 5_000, "usage query timeout");
       return exhaustedQuotaResetFromUsage(payload, provider, now);
     } catch (error) {
       this.fail("用量窗口读取", error);

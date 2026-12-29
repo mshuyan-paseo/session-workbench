@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createChatMessageImageHandler } from "../../server/chat/image-strip.ts";
+import { withPages } from "../goal/helpers/timeline-pages.ts";
 
 /**
  * R1-MF-03: Paseo 0.22.4 PluginHandlerContext has no caller identity; this is a read-only,
@@ -33,7 +34,7 @@ test("R1-MF-03 读取范围：子会话/归档会话/后台会话可读原字节
     for (const [agentId, agent] of sessions) {
       const makeApi = (messageId: string, text: string) => ({ agents: { ref: (id: string) => ({
         refresh: async () => id === agentId ? { agent } : Promise.reject(new Error("wrong agent")),
-        timeline: { refetch: async () => ({ payload: { entries: [{ item: { type: "assistant_message", messageId, text } }], hasOlder: false } }) },
+        timeline: withPages({ refetch: async () => ({ payload: { entries: [{ item: { type: "assistant_message", messageId, text } }], hasOlder: false } }) }),
       }) } });
       const readWith = (api: any, now = 1000) => createChatMessageImageHandler({ getPaseo: () => api, trustedImageHome: home, now: () => now });
       const okRead = readWith(makeApi("ok", `![设计稿](${base}/design.png)`));

@@ -7,6 +7,7 @@ import { GoalEngine, parseGoalDoc, type GoalPaseoApi, type GoalAgentSnapshot } f
 import { createSwitchGuard, RESUME_SETTLE_TTL_MS, STALE_GUARD_TTL_MS, type SwitchGuard } from "../../server/goal/switch-guard.ts";
 import { MetadataTransactionManager } from "../../server/metadata-tx.ts";
 import { GOAL_METADATA_KEY, newGoalDoc, type GoalDoc } from "../../shared/goal/contracts.ts";
+import { withPages } from "./helpers/timeline-pages.ts";
 
 /**
  * R37（派单 107-C）：切号期间禁止目标续跑打扰切号，落定后按需续跑。
@@ -313,7 +314,7 @@ function createFakePaseo() {
               else record.metadata[key] = value;
             }
           },
-          timeline: { async refetch() { return { entries: timelines.get(agentId) ?? [] }; } },
+          timeline: withPages({ async refetch() { return { entries: timelines.get(agentId) ?? [] }; } }),
         };
       },
       async list(options: any) {
