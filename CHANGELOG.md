@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased（R221 Wave 2A，版本保持 `0.8.21`，仅特性分支 `feat/r221-0230-wave2a`）
+## Unreleased
 
 ### R221 R5 减法根治 R5-M01：彻底删除 oldestPairedIds 启发式即时删除，回归纯粹不变量（基于 `35cc1cb48b` 普通追加）
 
