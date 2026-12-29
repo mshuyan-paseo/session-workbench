@@ -2,6 +2,11 @@
 
 ## Unreleased（R221 Wave 2A，版本保持 `0.8.21`，仅特性分支 `feat/r221-0230-wave2a`）
 
+### R221 R3 极速终末收口：修复 R3-M01 外层5s漏传结算模式 + 收口 R3-S01 旧字符串 null 孤儿（基于 `2a756c588d` 普通追加）
+
+- **R3-M01**：`RequirementService.live` 外层 5s `withAbortableIoTimeout` 透传 `awaitSettlementOnTimeout`；`probeRequirementChildren` 链路内目录 `hosts.list({signal})`、`acquireRemoteProbeClient`、本机/远端 `agents.list` 全部统一接收 outerSignal 与结算模式；`recordAuthoritativeRemoteHosts`/`evaluateRemoteWait`/`probeRemoteHostChildrenDetailed` 增加可选结算参数且默认 false 保留既有硬超时。全仓最终 remote-probe 8 处超时全为可 abort 包装，无 withIoTimeout 残留；剩余 delivery/engine 10 处硬超时为长命引擎内部句柄，不在 legacy 探针结算链路。legacy 6000ms 忽略 signal（含 hosts.list 超出外层 5s 预算）外层与内层统一等待真实结算后仍按超时降级 `coverage.complete=false/timedOut=true`、pendingAtReturn=0、abortedAtReturn=1、零作用域错误；0.23 servicePaseo 仍硬超时返回不挂死。
+- **R3-S01**：`recoverNullDrafts` 保存 completed 调用精确配对的 null draft/mark IDs；唯一候选收口为 `ignored`（含旧字符串 `terminalTurns` 无冻结快照、旧 null 草稿确认归属 failed 旧回合）时仅清理已配对旧项，新鲜无关 null c-2 完好保留，零主题且 ignored:true。
+
 ### R221 R2 集中快修：根治 R2-M01、R2-M02 并收口 R2-S01（基于 `f8715c81` 普通追加）
 
 - **R2-M02 延迟终态误删新鲜 null 项**：`QaJournal.terminalTurns` 兼容旧字符串并新增冻结快照 `{outcome,draftIds,markIds}`；`rememberTerminalTurnOutcome` 仅首次失败/取消时记录当时实际存在的显式 turnId 与 `turnId:null` 项 ID，保持 32 键有界；`finalizeRememberedTerminal` 恢复可读后只清理显式属于该 turnId 或落在冻结快照中的项，绝不动态连坐恢复时刻新建的新鲜 null 草稿/标记。

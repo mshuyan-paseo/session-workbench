@@ -1605,17 +1605,35 @@ export function createQaV3Handlers(options: QaV3Options) {
       arr.push(e);
       byTurn.set(tid, arr);
     }
-    const candidates = new Map<string, unknown[]>();
+    const candidates = new Map<string, { list: unknown[]; draftIds: string[]; markIds: string[] }>();
     for (const [tid, list] of byTurn) {
       const turn = extractTurnContext(list, tid);
       const draftPairs = pairDraftsWithCalls(nullDrafts, turn.completedChoiceCalls);
       const markPairs = pairMarksWithCalls(nullMarks, turn.completedQaMarks);
-      if (draftPairs.length > 0 || markPairs.length > 0) candidates.set(tid, list);
+      if (draftPairs.length > 0 || markPairs.length > 0) {
+        candidates.set(tid, {
+          list,
+          draftIds: draftPairs.map(pair => pair.draft.cardId),
+          markIds: markPairs.map(pair => pair.mark.markId),
+        });
+      }
     }
     if (candidates.size === 1) {
-      const [tid, list] = [...candidates.entries()][0]!;
+      const [tid, matched] = [...candidates.entries()][0]!;
+      const { list, draftIds, markIds } = matched;
       const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list, entriesComplete: true });
-      if (outcome.status === "done" || outcome.status === "discarded" || outcome.status === "ignored") return;
+      if (outcome.status === "ignored") {
+        // R221 R3-S01: legacy terminal string records have no frozen ID snapshot, so an ignored
+        // old failed/canceled turn can still have its confirmed null-attributed orphan paired to
+        // completed calls in that turn. Clean ONLY those paired null items; never sweep unrelated
+        // fresh null drafts/marks that merely happen to exist during recovery.
+        if (draftIds.length > 0 || markIds.length > 0) {
+          await discardDraftsForTurn(agentId, null, draftIds, false, markIds);
+          warn("已清理归属已忽略旧回合的无回合暂存草稿");
+        }
+        return;
+      }
+      if (outcome.status === "done" || outcome.status === "discarded") return;
       await cleanupExpired();
       return;
     }

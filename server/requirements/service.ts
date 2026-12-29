@@ -847,6 +847,8 @@ export class RequirementService {
           signal,
           ...(options.awaitSettlementOnTimeout === true ? { awaitSettlementOnTimeout: true } : {}),
         }),
+        undefined,
+        options.awaitSettlementOnTimeout === true,
       );
     } catch {
       timedOut = true;

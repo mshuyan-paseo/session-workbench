@@ -218,13 +218,23 @@ export function remoteWaitCandidates(
   return [...byId.values()];
 }
 
-export async function recordAuthoritativeRemoteHosts(api: GoalPaseoApi, goal: GoalDoc): Promise<GoalRemoteWait | undefined> {
+export async function recordAuthoritativeRemoteHosts(
+  api: GoalPaseoApi,
+  goal: GoalDoc,
+  options: { awaitSettlementOnTimeout?: boolean; signal?: AbortSignal } = {},
+): Promise<GoalRemoteWait | undefined> {
   const hostsApi = api.hosts;
   const prev = goal.remoteWait;
   if (!hostsApi?.list) return undefined;
   let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
   try {
-    directory = await withIoTimeout(hostsApi.list(), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    directory = await withAbortableIoTimeout(
+      GOAL_REMOTE_QUERY_TIMEOUT_MS,
+      "remote query timeout",
+      signal => Promise.resolve(hostsApi.list({ signal })),
+      options.signal,
+      options.awaitSettlementOnTimeout === true,
+    );
   } catch {
     return { ...(prev ?? { hosts: [] }), unconfirmed: true, offline: undefined, childrenUnknown: undefined };
   }
@@ -245,13 +255,20 @@ export async function evaluateRemoteWait(
   agentId: string,
   rw: GoalRemoteWait,
   now: number,
+  options: { awaitSettlementOnTimeout?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ rw: GoalRemoteWait; resolved: boolean }> {
   const hostsApi = api.hosts;
   if (!hostsApi?.list) return { rw: { ...rw, unconfirmed: true, offline: undefined, childrenUnknown: undefined }, resolved: false };
   let directory: { self?: { serverId?: string }; hosts: ReadonlyArray<GoalHostRow> };
   try {
     if (!cache.directory) {
-      const pending = withIoTimeout(Promise.resolve(hostsApi.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      const pending = withAbortableIoTimeout(
+        GOAL_REMOTE_QUERY_TIMEOUT_MS,
+        "remote query timeout",
+        signal => Promise.resolve(hostsApi.list({ signal })),
+        options.signal,
+        options.awaitSettlementOnTimeout === true,
+      );
       cache.directory = pending;
       void pending.finally(() => { if (cache.directory === pending) cache.directory = undefined; }).catch(() => {});
     }
@@ -295,7 +312,13 @@ export async function evaluateRemoteWait(
     const key = `${rec.serverId}\u0000${agentId}`;
     let pending = cache.remote.get(key);
     if (!pending) {
-      pending = probeRemoteHostChildren(hostsApi.client, rec.serverId, agentId);
+      pending = probeRemoteHostChildren(
+        hostsApi.client,
+        rec.serverId,
+        agentId,
+        options.signal,
+        options.awaitSettlementOnTimeout === true,
+      );
       cache.remote.set(key, pending);
       void pending.finally(() => { if (cache.remote.get(key) === pending) cache.remote.delete(key); }).catch(() => {});
     }
@@ -312,8 +335,10 @@ async function probeRemoteHostChildren(
   getClient: (serverId: string) => Promise<GoalHostClient>,
   serverId: string,
   agentId: string,
+  outerSignal?: AbortSignal,
+  awaitSettlementOnTimeout = false,
 ): Promise<{ failed: boolean; running: boolean }> {
-  const probed = await probeRemoteHostChildrenDetailed(getClient, serverId, agentId);
+  const probed = await probeRemoteHostChildrenDetailed(getClient, serverId, agentId, outerSignal, awaitSettlementOnTimeout);
   const running = probed.children.some(child => child.status === "running" || child.status === "initializing");
   return { failed: probed.failed, running };
 }
@@ -326,13 +351,21 @@ async function probeRemoteHostChildrenDetailed(
   getClient: (serverId: string) => Promise<GoalHostClient>,
   serverId: string,
   agentId: string,
+  outerSignal?: AbortSignal,
+  awaitSettlementOnTimeout = false,
 ): Promise<{ failed: boolean; children: ProbedRemoteChild[] }> {
   let client: GoalHostClient | undefined;
   // S-06：getClient（真实 SDK hosts.client）必须单独持有原始 promise。超时/异常放弃时若 routed API
   // 之后才迟到建成，立刻 dispose 释放 route scope，绝不让句柄悬空累积到插件停止。
   const pendingClient = Promise.resolve().then(() => getClient(serverId));
   try {
-    client = await withIoTimeout(pendingClient, GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    client = await withAbortableIoTimeout(
+      GOAL_REMOTE_QUERY_TIMEOUT_MS,
+      "remote query timeout",
+      () => pendingClient,
+      outerSignal,
+      awaitSettlementOnTimeout,
+    );
     const activeClient = client;
     let cursor: string | undefined;
     const seen = new Set<string>();
@@ -346,6 +379,8 @@ async function probeRemoteHostChildrenDetailed(
           page: { limit: 200, ...(cursor ? { cursor } : {}) },
           signal,
         })),
+        outerSignal,
+        awaitSettlementOnTimeout,
       );
       if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
       for (const entry of result.entries) {
@@ -473,11 +508,19 @@ async function listRemoteChildrenWithClient(
 async function acquireRemoteProbeClient(
   getClient: (serverId: string) => Promise<GoalHostClient>,
   serverId: string,
+  outerSignal?: AbortSignal,
+  awaitSettlementOnTimeout = false,
 ): Promise<{ ok: true; client: GoalHostClient; dispose: () => Promise<void> } | { ok: false }> {
   const pendingClient = Promise.resolve().then(() => getClient(serverId));
   let client: GoalHostClient;
   try {
-    client = await withIoTimeout(pendingClient, GOAL_REMOTE_QUERY_TIMEOUT_MS);
+    client = await withAbortableIoTimeout(
+      GOAL_REMOTE_QUERY_TIMEOUT_MS,
+      "remote query timeout",
+      () => pendingClient,
+      outerSignal,
+      awaitSettlementOnTimeout,
+    );
   } catch {
     void pendingClient.then(late => {
       if (!late?.dispose) return undefined;
@@ -527,7 +570,15 @@ export async function probeRequirementChildren(
     const hostsApi = api.hosts;
     if (!hostsApi?.list) return { ok: true, hosts: [] };
     try {
-      const result = await withIoTimeout(Promise.resolve(hostsApi.list()), GOAL_REMOTE_QUERY_TIMEOUT_MS);
+      // R221 R3-M01: hosts.list is the first inner step of the same legacy caller-scoped chain.
+      // Propagate both the outer abort signal and settlement mode; 0.23 raw service keeps hard timeout.
+      const result = await withAbortableIoTimeout(
+        GOAL_REMOTE_QUERY_TIMEOUT_MS,
+        "remote query timeout",
+        signal => Promise.resolve(hostsApi.list({ signal })),
+        options.signal,
+        options.awaitSettlementOnTimeout === true,
+      );
       if (!result || !Array.isArray(result.hosts)) return { ok: false, hosts: [] };
       return { ok: true, selfId: result.self?.serverId, hosts: result.hosts };
     } catch {
@@ -562,7 +613,12 @@ export async function probeRequirementChildren(
   const getClient = api.hosts?.client?.bind(api.hosts);
   if (onlineSlots.length > 0 && getClient) {
     await Promise.all(onlineSlots.map(async slot => {
-      slot.route = await acquireRemoteProbeClient(getClient, slot.serverId);
+      slot.route = await acquireRemoteProbeClient(
+        getClient,
+        slot.serverId,
+        options.signal,
+        options.awaitSettlementOnTimeout === true,
+      );
       if (!slot.route.ok) slot.status = "failed";
     }));
   }

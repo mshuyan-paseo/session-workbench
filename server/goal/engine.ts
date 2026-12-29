@@ -248,7 +248,7 @@ export interface GoalHostClient {
 }
 
 export interface GoalHostsApi {
-  list(): Promise<{ self?: { serverId?: string; label?: string | null }; hosts: ReadonlyArray<GoalHostRow> }>;
+  list(options?: { signal?: AbortSignal }): Promise<{ self?: { serverId?: string; label?: string | null }; hosts: ReadonlyArray<GoalHostRow> }>;
   client?(serverId: string): Promise<GoalHostClient>;
 }
 
