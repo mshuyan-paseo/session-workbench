@@ -499,7 +499,7 @@ try {
     await page.screenshot({ path: join(evidenceDir, 'r214-desktop-goaledit-same-after-save.png') });
   });
 
-  await check('R214 Edge 桌面 GoalEditScreen异文直接双输入：无同步单框/无分开开关，初始各显其文；同时修订原始目标锚点与当前阶段计划后分别保存、刷新锚点时间来源并写 history', async () => {
+  await check('R214 Edge 桌面 GoalEditScreen异文直接双输入：无同步单框，分开编辑开关锁定开启并提示「内容已不同需分别编辑」，初始各显其文；同时修订原始目标锚点与当前阶段计划后分别保存、刷新锚点时间来源并写 history', async () => {
     const OLD_ORIGINAL = '旧原始目标锚点：持续升级自检优化，长期方向不可丢。';
     const OLD_STAGE = '旧阶段计划：只做当前批次。';
     const NEW_ORIGINAL = '用户修订后的原始目标锚点：持续升级自检优化并保留长期验收标准。';
@@ -514,7 +514,11 @@ try {
     assert.equal(await originalInput.inputValue(), OLD_ORIGINAL);
     assert.equal(await stageInput.inputValue(), OLD_STAGE);
     assert.equal(await host.getByRole('textbox', { name: '会话目标全文', exact: true }).count(), 0, '异文 GoalEditScreen 默认直接显示两块独立输入区');
-    assert.equal(await host.getByRole('switch', { name: '分开编辑原始目标与当前阶段计划', exact: true }).count(), 0, '异文无需再提供同步/分开切换开关');
+    const lockedSwitch = host.getByRole('switch', { name: '分开编辑原始目标与当前阶段计划', exact: true });
+    assert.equal(await lockedSwitch.count(), 1, '异文直接处于分开编辑态并显示开关供用户确认边界');
+    assert.equal(await lockedSwitch.getAttribute('aria-checked'), 'true');
+    assert.equal(await lockedSwitch.getAttribute('aria-disabled'), 'true', '异文两端内容不同，开关必须锁定开启');
+    assert.ok((await host.innerText()).includes('原始目标与当前阶段计划内容已不同，需分别编辑'));
     const before = Date.now();
     await originalInput.fill(NEW_ORIGINAL);
     await stageInput.fill(NEW_STAGE);
@@ -758,7 +762,7 @@ try {
         scroll: (() => { const el = hostEl.querySelector('[data-testid="goal-edit-scroll"]'); return el ? { rect: r(el), clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, clientWidth: el.clientWidth, scrollWidth: el.scrollWidth } : null; })(),
         inputs: [...hostEl.querySelectorAll('textarea')].map(el => ({ label: el.getAttribute('aria-label'), rect: r(el), valueLength: el.value.length, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, overflowY: getComputedStyle(el).overflowY })),
         save: r(hostEl.querySelector('[aria-label="保存会话目标"]')),
-        switches: [...hostEl.querySelectorAll('[role="switch"]')].map(el => el.getAttribute('aria-label')),
+        switches: [...hostEl.querySelectorAll('[role="switch"]')].map(el => ({ label: el.getAttribute('aria-label'), checked: el.getAttribute('aria-checked'), disabled: el.getAttribute('aria-disabled') })),
       };
     });
     assert.deepEqual(layout.docWidth, [390, 390], '手机编辑长文无页面横向溢出');
@@ -777,7 +781,11 @@ try {
       assert.ok(input.valueLength > 900, `${input.label} 长文本完整载入不截断`);
     }
     assert.ok(layout.inputs[0].rect.top >= layout.scroll.rect.top - 1 && layout.inputs[0].rect.top < layout.scroll.rect.bottom, '第一个长输入区初始可见');
-    assert.equal(layout.switches.includes('分开编辑原始目标与当前阶段计划'), false, '异文不显示同步/分开切换开关，仅通知开关');
+    const separateSwitch = layout.switches.find(item => item.label === '分开编辑原始目标与当前阶段计划');
+    assert.ok(separateSwitch, '异文手机编辑态同样显示分开编辑开关以明示锁定状态');
+    assert.equal(separateSwitch.checked, 'true');
+    assert.equal(separateSwitch.disabled, 'true', '异文手机长文两端不同，分开编辑开关必须锁定开启');
+    assert.ok((await host.innerText()).includes('原始目标与当前阶段计划内容已不同，需分别编辑'), '异文锁定提示文案必须清晰可见');
     assert.ok(layout.save.left >= 0 && layout.save.right <= 390 && layout.save.top >= 0 && layout.save.bottom <= 844, `手机长文编辑态保存按钮必须固定可见不被顶出：${JSON.stringify(layout.save)}`);
     assert.ok(layout.save.top >= layout.scroll.rect.bottom - 1, '固定保存按钮位于滚动区之外的下方，不随长文滚动跑走');
     await page.screenshot({ path: join(evidenceDir, 'r214-mobile-goaledit-long-distinct.png') });
@@ -842,6 +850,188 @@ try {
     assert.equal(result.doc.history.at(-1).text, UPDATED_STAGE);
     assert.equal(result.doc.history.at(-1).originalGoal, undefined);
     await page.screenshot({ path: join(evidenceDir, 'r214-mobile-goaledit-long-saved.png') });
+  });
+
+  // ===================== R1 终审必修 MF-01 / MF-02（GoalEditScreen 双字段草稿边界） =====================
+  const SEPARATE_LABEL = '分开编辑原始目标与当前阶段计划';
+  const LOCKED_HINT = '原始目标与当前阶段计划内容已不同，需分别编辑';
+
+  await check('R214 R1 MF-01a Edge 桌面 GoalEditScreen同文开分开后仅改阶段计划为C：开关锁定开启并显示提示，强制触发也不得关回覆盖锚点A；保存请求不传 originalGoal，落盘锚点A/阶段C且 history 不记锚点修订', async () => {
+    const A = '同文初始目标A：持续升级自检优化。';
+    const C = '仅修改当前阶段计划C：本批次整理完毕，但原始锚点A绝不能被阶段计划覆盖。';
+    const OLD_SET_AT = 1700000000333;
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, A, {
+      originalGoal: A, originalGoalSetAt: OLD_SET_AT, originalGoalSource: 'user', revision: 1,
+    });
+    const linked = host.getByRole('textbox', { name: '会话目标全文', exact: true });
+    await linked.waitFor({ state: 'visible' });
+    const toggle = host.getByRole('switch', { name: SEPARATE_LABEL, exact: true });
+    await toggle.click();
+    const originalInput = host.getByRole('textbox', { name: '原始目标（锚点）', exact: true });
+    const stageInput = host.getByRole('textbox', { name: '当前阶段计划', exact: true });
+    await originalInput.waitFor({ state: 'visible' });
+    await stageInput.fill(C);
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true', 'MF-01a：两端草稿 A≠C 时开关必须锁定开启');
+    assert.ok((await host.innerText()).includes(LOCKED_HINT), 'MF-01a：开关下方必须显示内容已不同需分别编辑的提示');
+    await page.screenshot({ path: join(evidenceDir, 'r214-r1-mf01-locked-toggle-stage-only-changed.png') });
+    await toggle.evaluate(el => el.click()); // 即使强行触发 DOM click，硬守卫也不得折叠/覆写
+    await page.waitForTimeout(60);
+    assert.equal(await originalInput.count(), 1, 'MF-01a：强制触发后仍保持分开编辑，原始目标输入区不消失');
+    assert.equal(await originalInput.inputValue(), A, 'MF-01a：原始目标锚点草稿 A 绝不能被阶段计划 C 覆盖');
+    assert.equal(await stageInput.inputValue(), C);
+    assert.equal(await host.getByRole('textbox', { name: '会话目标全文', exact: true }).count(), 0, 'MF-01a：草稿分歧时绝不可关回同步单输入框');
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(stage => window.fixture.goalCalls.some(call => call.action === 'update' && call.text === stage), C);
+    const result = await page.evaluate(() => ({
+      call: window.fixture.goalCalls.filter(call => call.action === 'update').at(-1),
+      doc: window.fixture.goalDoc('a1'),
+    }));
+    assert.equal(Object.prototype.hasOwnProperty.call(result.call, 'originalGoal'), false, 'MF-01a：仅改阶段计划保存请求绝不携带被覆盖的 originalGoal=C');
+    assert.equal(result.doc.originalGoal, A, 'MF-01a：落盘原始目标锚点保持 A');
+    assert.equal(result.doc.text, C);
+    assert.equal(result.doc.originalGoalSetAt, OLD_SET_AT, 'MF-01a：未修订锚点不得刷新 originalGoalSetAt');
+    assert.equal(result.doc.history.at(-1).text, C);
+    assert.equal(result.doc.history.at(-1).originalGoal, undefined, 'MF-01a：阶段计划修订的 history 不冒充锚点修订');
+  });
+
+  await check('R214 R1 MF-01b Edge 桌面 GoalEditScreen分开后锚点改B、阶段改C：开关锁定开启，强制触发不丢失锚点草稿B；保存分别落盘 originalGoal=B / text=C 并留痕 history', async () => {
+    const A = '同文初始目标A：长期方向。';
+    const B = '用户修订原始目标锚点B：长期方向澄清并保留全部原始要求。';
+    const C = '用户修订当前阶段计划C：本批次交付内容。';
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, A, {
+      originalGoal: A, originalGoalSetAt: 1700000000444, originalGoalSource: 'user', revision: 1,
+    });
+    const toggle = host.getByRole('switch', { name: SEPARATE_LABEL, exact: true });
+    await toggle.click();
+    const originalInput = host.getByRole('textbox', { name: '原始目标（锚点）', exact: true });
+    const stageInput = host.getByRole('textbox', { name: '当前阶段计划', exact: true });
+    await originalInput.waitFor({ state: 'visible' });
+    await originalInput.fill(B);
+    await stageInput.fill(C);
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true', 'MF-01b：B≠C 时开关锁定开启');
+    assert.ok((await host.innerText()).includes(LOCKED_HINT));
+    await toggle.evaluate(el => el.click());
+    await page.waitForTimeout(60);
+    assert.equal(await originalInput.count(), 1, 'MF-01b：分开编辑双输入区必须保持');
+    assert.equal(await originalInput.inputValue(), B, 'MF-01b：锚点草稿 B 绝不能丢失或被阶段计划 C 覆盖');
+    assert.equal(await stageInput.inputValue(), C);
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    const before = Date.now();
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(({ original, stage }) => window.fixture.goalCalls.some(call => call.action === 'update' && call.originalGoal === original && call.text === stage), { original: B, stage: C });
+    const doc = await page.evaluate(() => window.fixture.goalDoc('a1'));
+    assert.equal(doc.originalGoal, B, 'MF-01b：保存后锚点为 B');
+    assert.equal(doc.text, C, 'MF-01b：保存后阶段计划为 C');
+    assert.equal(doc.originalGoalSource, 'user');
+    assert.ok(doc.originalGoalSetAt >= before, 'MF-01b：用户修订锚点刷新时间戳');
+    assert.equal(doc.history.at(-1).originalGoal, B);
+    assert.equal(doc.history.at(-1).text, C);
+  });
+
+  await check('R214 R1 MF-01c Edge 桌面 GoalEditScreen分开后仅改锚点B：阶段仍A，两端B≠A开关锁定开启，强制触发不丢失草稿B；保存 originalGoal=B / text=A 并留痕 history', async () => {
+    const A = '同文初始目标A：阶段计划保持此内容。';
+    const B = '用户仅修订原始目标锚点B：长期方向更清晰，阶段计划暂不改。';
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, A, {
+      originalGoal: A, originalGoalSetAt: 1700000000555, originalGoalSource: 'user', revision: 1,
+    });
+    const toggle = host.getByRole('switch', { name: SEPARATE_LABEL, exact: true });
+    await toggle.click();
+    const originalInput = host.getByRole('textbox', { name: '原始目标（锚点）', exact: true });
+    const stageInput = host.getByRole('textbox', { name: '当前阶段计划', exact: true });
+    await originalInput.waitFor({ state: 'visible' });
+    await originalInput.fill(B);
+    assert.equal(await stageInput.inputValue(), A);
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true', 'MF-01c：B≠A 时开关锁定开启');
+    assert.ok((await host.innerText()).includes(LOCKED_HINT));
+    await toggle.evaluate(el => el.click());
+    await page.waitForTimeout(60);
+    assert.equal(await originalInput.count(), 1);
+    assert.equal(await originalInput.inputValue(), B, 'MF-01c：仅改锚点 B 后强制触发也不能静默丢失 B');
+    assert.equal(await stageInput.inputValue(), A, 'MF-01c：阶段计划草稿仍为 A');
+    const before = Date.now();
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(original => window.fixture.goalCalls.some(call => call.action === 'update' && call.originalGoal === original), B);
+    const result = await page.evaluate(() => ({
+      call: window.fixture.goalCalls.filter(call => call.action === 'update').at(-1),
+      doc: window.fixture.goalDoc('a1'),
+    }));
+    assert.equal(result.call.originalGoal, B);
+    assert.equal(result.call.text, A, 'MF-01c：仅改锚点时仍提交当前阶段计划 A');
+    assert.equal(result.doc.originalGoal, B);
+    assert.equal(result.doc.text, A);
+    assert.ok(result.doc.originalGoalSetAt >= before);
+    assert.equal(result.doc.history.at(-1).originalGoal, B);
+    assert.equal(result.doc.history.at(-1).text, A);
+  });
+
+  await check('R214 R1 MF-01d Edge 桌面 GoalEditScreen两端草稿相等时可安全关回同步：D=D 开关解锁恢复可用，关回后单输入框为D且无丢失；再同步改写E后重新展开双输入均继承E', async () => {
+    const A = '同文初始目标A：可安全往返同步编辑。';
+    const D = '两端分别改成相同内容D：此时才允许安全回到同步单输入框。';
+    const E = '关回同步后单栏改写为E：原始目标与阶段计划重新一起同步更新。';
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, A, {
+      originalGoal: A, originalGoalSetAt: 1700000000666, originalGoalSource: 'user', revision: 1,
+    });
+    const toggle = host.getByRole('switch', { name: SEPARATE_LABEL, exact: true });
+    await toggle.click();
+    const originalInput = host.getByRole('textbox', { name: '原始目标（锚点）', exact: true });
+    const stageInput = host.getByRole('textbox', { name: '当前阶段计划', exact: true });
+    await originalInput.waitFor({ state: 'visible' });
+    await stageInput.fill(D);
+    await originalInput.fill(D);
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.notEqual(await toggle.getAttribute('aria-disabled'), 'true', 'MF-01d：D=D 两端相等时开关必须解锁可安全关回同步');
+    assert.ok(!(await host.innerText()).includes(LOCKED_HINT), 'MF-01d：两端相等后不再显示锁定提示');
+    await toggle.click();
+    const linked = host.getByRole('textbox', { name: '会话目标全文', exact: true });
+    await linked.waitFor({ state: 'visible' });
+    assert.equal(await linked.inputValue(), D, 'MF-01d：安全关回后同步单输入框保留共同草稿 D');
+    assert.equal(await originalInput.count(), 0);
+    assert.equal(await stageInput.count(), 0);
+    await linked.fill(E);
+    await toggle.click();
+    await originalInput.waitFor({ state: 'visible' });
+    assert.equal(await originalInput.inputValue(), E, 'MF-01d：重新展开后锚点草稿继承同步更新 E');
+    assert.equal(await stageInput.inputValue(), E, 'MF-01d：重新展开后阶段计划草稿继承同步更新 E');
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(stage => window.fixture.goalCalls.some(call => call.action === 'update' && call.text === stage), E);
+    const doc = await page.evaluate(() => window.fixture.goalDoc('a1'));
+    assert.equal(doc.originalGoal, E);
+    assert.equal(doc.text, E);
+    assert.equal(doc.history.at(-1).originalGoal, E);
+    assert.equal(doc.history.at(-1).text, E);
+  });
+
+  await check('R214 R1 MF-02 Edge 桌面 GoalEditScreen历史无锚点旧文档单栏改字：不显示分开编辑/锚点输入区，保存 RPC 载荷严格仅 action/agentId/notify/text、不含 originalGoal，不提前冻结锚点', async () => {
+    const OLD_LEGACY_TEXT = '历史旧文档无锚点的原始正文：旧单栏整体目标。';
+    const NEW_LEGACY_TEXT = '历史旧文档单栏改字后的新正文：仅更新 text，不偷偷冻结 originalGoal。';
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, OLD_LEGACY_TEXT, {
+      originalGoal: undefined, originalGoalSetAt: undefined, originalGoalSource: undefined, revision: 5,
+    });
+    const linked = host.getByRole('textbox', { name: '会话目标全文', exact: true });
+    await linked.waitFor({ state: 'visible' });
+    assert.equal(await linked.inputValue(), OLD_LEGACY_TEXT);
+    assert.equal(await host.getByRole('textbox', { name: '原始目标（锚点）', exact: true }).count(), 0, 'MF-02：旧文档无锚点只显示单栏，不出现双字段输入区');
+    assert.equal(await host.getByRole('textbox', { name: '当前阶段计划', exact: true }).count(), 0);
+    assert.equal(await host.getByRole('switch', { name: SEPARATE_LABEL, exact: true }).count(), 0, 'MF-02：旧文档无原始锚点不提供分开编辑开关');
+    await linked.fill(NEW_LEGACY_TEXT);
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(text => window.fixture.goalCalls.some(call => call.action === 'update' && call.text === text), NEW_LEGACY_TEXT);
+    const result = await page.evaluate(() => ({
+      call: window.fixture.goalCalls.filter(call => call.action === 'update').at(-1),
+      doc: window.fixture.goalDoc('a1'),
+    }));
+    assert.equal(result.call.text, NEW_LEGACY_TEXT);
+    assert.equal(Object.prototype.hasOwnProperty.call(result.call, 'originalGoal'), false, 'MF-02：旧文档单栏改字保存 RPC 载荷严格不得含 originalGoal 字段');
+    // 夹具 goalCalls 额外记录来源 hostId（非 RPC 输入字段）；排除该审计字段后真实 update 输入严格只有 action/agentId/notify/text。
+    assert.deepEqual(Object.keys(result.call).filter(key => key !== 'hostId').sort(), ['action', 'agentId', 'notify', 'text'], 'MF-02：旧文档单栏 update 载荷只能是 action/agentId/notify/text');
+    assert.equal(result.doc.text, NEW_LEGACY_TEXT);
+    assert.equal(result.doc.originalGoal, undefined, 'MF-02：旧文档保存后不得被提前冻结 originalGoal');
+    assert.equal(result.doc.originalGoalSetAt, undefined);
+    assert.equal(result.doc.originalGoalSource, undefined);
+    assert.equal(result.doc.history.at(-1).text, NEW_LEGACY_TEXT);
+    assert.equal(result.doc.history.at(-1).originalGoal, undefined, 'MF-02：旧单栏修订 history 不写 originalGoal');
+    await page.screenshot({ path: join(evidenceDir, 'r214-r1-mf02-legacy-single-field.png') });
   });
 } finally {
   await browser.close();

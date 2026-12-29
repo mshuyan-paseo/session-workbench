@@ -53,17 +53,29 @@ export function buildGoalStartHint(): string {
 }
 
 /**
+ * R214 R1 MF-03：仅用于提示词块内部正文的纯转义函数（绝不修改持久化 doc.text / doc.originalGoal 与 UI 展示）。
+ * 把正文里任意大小写、任意空白、带或不带属性的 session-goal / session-goal-original 开闭标签的
+ * 尖括号转义为 &lt;，防止正文提前闭合提示词块或伪造第二个只读原始目标标签。
+ * 只匹配目标标签名后的边界；普通 Markdown、非目标 HTML 标签、比较符号和已转义实体保持原样。
+ */
+const GOAL_PROMPT_TAG_RE = /<(\s*\/?\s*session-goal(?:-original)?\b)/gi;
+export function sanitizeGoalPromptBody(raw: string): string {
+  return raw.replace(GOAL_PROMPT_TAG_RE, "&lt;$1");
+}
+
+/**
  * R214：全通道唯一目标正文注入块构造器。
  * - 有只读原始目标锚点且与当前阶段计划实质不同（trim 后不等）时，把
  *   `<session-goal-original readonly="true">` 置顶，再输出既有 `<session-goal>` 当前阶段计划；
  * - 两者相同或历史旧文档无 originalGoal 时只输出一份 `<session-goal>`，避免重复消耗 token。
+ * - R1 MF-03：正文与锚点只在渲染提示词块时经 sanitizeGoalPromptBody 转义目标标签，真实标签对严格唯一。
  */
 export function goalBlock(doc: Pick<GoalDoc, "text" | "originalGoal">): string {
   const original = typeof doc.originalGoal === "string" && doc.originalGoal.trim().length > 0 ? doc.originalGoal : null;
   if (original !== null && original.trim() !== doc.text.trim()) {
-    return `<session-goal-original readonly="true">\n${original}\n</session-goal-original>\n<session-goal>\n${doc.text}\n</session-goal>`;
+    return `<session-goal-original readonly="true">\n${sanitizeGoalPromptBody(original)}\n</session-goal-original>\n<session-goal>\n${sanitizeGoalPromptBody(doc.text)}\n</session-goal>`;
   }
-  return `<session-goal>\n${doc.text}\n</session-goal>`;
+  return `<session-goal>\n${sanitizeGoalPromptBody(doc.text)}\n</session-goal>`;
 }
 
 function hasDistinctOriginal(doc: Pick<GoalDoc, "text" | "originalGoal">): boolean {

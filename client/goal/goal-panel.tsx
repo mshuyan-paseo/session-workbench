@@ -110,12 +110,15 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
  * - draft/baseText：当前阶段计划草稿与基线；originalDraft/baseOriginal：原始目标锚点草稿与基线。
  * - 新格式文档两者初始相同 → 默认同步编辑（separateFields=false），可勾选展开两块独立输入；
  *   两者初始不同 → 直接 separateFields=true，清晰展示两块输入区。
- * - 历史旧文档无 originalGoal → 仅单栏同步编辑（兼容旧调用与旧单测），保存时若改写则把新全文作为锚点与阶段计划。
+ * - 历史旧文档无 originalGoal 或新建目标 → 仅单栏编辑，只更新阶段草稿，保存 RPC 绝不携带 originalGoal（不偷偷提前冻结）。
+ * - R1 MF-01：分开编辑后两端草稿 trim 不等时开关锁定开启并提示「内容已不同，需分别编辑」；
+ *   toggleSeparate 硬守卫拒绝关回且绝不改写 originalDraft；仅两端相等时才可安全关回同步单输入框。
  * - 远程更新时按双字段基线判定草稿是否修改：未修改静默同步，已修改保留并温和提示。
  */
 function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: (doc: GoalDoc | null, notify: boolean) => void) {
   const goal = goalVisible(rawGoal) ? rawGoal : null;
   const call = useRpc(goalControlRpc);
+  const hasOriginalAnchor = goalOriginalText(goal) !== null;
   const initialAnchor = goal ? (goalOriginalText(goal) ?? goal.text) : "";
   const [draft, setDraft] = useState(goal?.text ?? "");
   const [baseText, setBaseText] = useState(goal?.text ?? "");
@@ -149,16 +152,16 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
 
   const updateLinkedDraft = (value: string) => {
     setDraft(value);
-    setOriginalDraft(value);
+    // R1 MF-02：历史无锚点旧文档与新建目标只更新阶段草稿，不写入/改写 originalDraft，绝不提前冻结锚点。
+    if (hasOriginalAnchor) setOriginalDraft(value);
   };
 
   const toggleSeparate = () => {
     if (operating.current) return;
-    setSeparateFields(prev => {
-      const next = !prev;
-      if (!next) setOriginalDraft(draft);
-      return next;
-    });
+    // R1 MF-01：仅已存在原始锚点的文档可分开/合并；两者 trim 后不等时硬守卫拒绝关回，且绝不再用阶段草稿覆写 originalDraft。
+    if (!hasOriginalAnchor) return;
+    if (separateFields && originalDraft.trim() !== draft.trim()) return;
+    setSeparateFields(prev => !prev);
   };
 
   const resetDraft = () => {
@@ -175,23 +178,17 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
 
   async function save(): Promise<boolean> {
     const stage = draft.trim();
-    const anchor = originalDraft.trim();
-    if (!stage || !anchor || operating.current) return false;
+    const trimmedOriginal = originalDraft.trim();
+    // R1 MF-02：仅已有 originalGoal 的文档需要校验/发送锚点；旧文档与新建目标只校验阶段正文。
+    if (!stage || (hasOriginalAnchor && !trimmedOriginal) || operating.current) return false;
     operating.current = true; setBusy(true); setError(null);
     try {
-      // R214 分开保存：仅当用户实际修订了原始目标锚点（或旧文档显式展开分开编辑）时才传 originalGoal；
-      // 仅修改当前阶段计划时省略该字段，服务端原样保留锚点值/时间戳/来源，不误刷新。
-      const goalAnchor = goalOriginalText(goal);
-      const anchorChanged = goalAnchor !== null && anchor !== goalAnchor.trim();
+      // R214 + R1 MF-02 分开保存：仅当已有原始锚点且用户实际把它改到与原值不同（trim 后比较）时才传 originalGoal；
+      // 仅修改当前阶段计划省略该字段；历史无锚点旧文档单栏改字绝不传 originalGoal（不偷偷冻结）。
+      const existingOriginal = hasOriginalAnchor ? goalOriginalText(goal)! : null;
       let originalGoalToSend: string | undefined;
-      if (goal) {
-        if (!separateFields) {
-          if (stage !== baseText.trim() || anchor !== baseOriginal.trim()) originalGoalToSend = anchor;
-        } else if (goalAnchor === null) {
-          originalGoalToSend = anchor;
-        } else if (anchorChanged) {
-          originalGoalToSend = anchor;
-        }
+      if (goal && hasOriginalAnchor && trimmedOriginal !== existingOriginal!.trim()) {
+        originalGoalToSend = trimmedOriginal;
       }
       const result = goal
         ? await call({
@@ -202,7 +199,8 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
       // 保存成功：以权威保存文档刷新基线与草稿（去首尾空白归一），清空远程更新提示。
       const savedGoal = result.goal ?? null;
       const savedText = savedGoal?.text ?? stage;
-      const savedAnchor = goalOriginalText(savedGoal) ?? originalGoalToSend ?? (goalAnchor ?? savedText);
+      // 旧文档若服务端未返回 originalGoal，仅将本地虚拟基线同步为新正文以便后续继续单栏编辑；真实持久化仍无锚点。
+      const savedAnchor = goalOriginalText(savedGoal) ?? originalGoalToSend ?? (hasOriginalAnchor ? existingOriginal! : savedText);
       setBaseText(savedText); setDraft(savedText);
       setBaseOriginal(savedAnchor); setOriginalDraft(savedAnchor);
       setSeparateFields(savedAnchor.trim() !== savedText.trim());
@@ -217,13 +215,16 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
     }
   }
 
-  const goalHadAnchor = goalOriginalText(goal) !== null;
-  const canSeparate = goalHadAnchor && baseOriginal.trim() === baseText.trim() && baseText.trim().length > 0;
+  const draftsDiverged = originalDraft.trim() !== draft.trim();
+  const canCollapseSeparate = !separateFields || !draftsDiverged;
+  const separateFieldsLocked = separateFields && draftsDiverged;
+  const canSeparate = hasOriginalAnchor && baseOriginal.trim() === baseText.trim() && baseText.trim().length > 0;
   return {
     draft, setDraft,
     originalDraft, setOriginalDraft,
     updateLinkedDraft,
-    separateFields, toggleSeparate, canSeparate, resetDraft,
+    hasOriginalAnchor, separateFields, toggleSeparate, canSeparate,
+    draftsDiverged, canCollapseSeparate, separateFieldsLocked, resetDraft,
     notify, setNotify, busy, error, remoteNotice, save,
   };
 }
@@ -245,7 +246,7 @@ function GoalEditorFields({ state, theme, layout, bounded = false, autoGrow = fa
   const m = trackMetrics(compact);
   const base = fontSizeOf(theme, "base", compact ? 15 : 14);
   const sm = fontSizeOf(theme, "sm", compact ? 13 : 12);
-  const { draft, originalDraft, separateFields, canSeparate, notify, setNotify, busy, error, remoteNotice } = state;
+  const { draft, originalDraft, separateFields, hasOriginalAnchor, separateFieldsLocked, canSeparate, notify, setNotify, busy, error, remoteNotice } = state;
   const baseInputStyle = {
     color: c.foreground,
     fontSize: base,
@@ -305,7 +306,7 @@ function GoalEditorFields({ state, theme, layout, bounded = false, autoGrow = fa
         </>
       ) : (
         <>
-          {canSeparate && (
+          {hasOriginalAnchor && (
             <Text style={fieldHintStyle}>原始目标锚点与当前阶段计划当前一致，默认同步编辑；需要分别修改时可开启下方开关。</Text>
           )}
           <TextInput
@@ -321,18 +322,25 @@ function GoalEditorFields({ state, theme, layout, bounded = false, autoGrow = fa
           />
         </>
       )}
-      {canSeparate && (
-        <Pressable
-          accessibilityRole="switch"
-          accessibilityLabel="分开编辑原始目标与当前阶段计划"
-          accessibilityState={{ checked: separateFields }}
-          disabled={busy}
-          onPress={state.toggleSeparate}
-          style={{ flexDirection: "row", alignItems: "center", gap: m.gap, paddingVertical: m.rowPaddingV, paddingHorizontal: m.rowPaddingH, minHeight: m.rowMinHeight, borderRadius: m.radius }}
-        >
-          <Icon name={separateFields ? "CheckSquare" : "Square"} size={m.statusIcon} color={separateFields ? c.accent : c.foregroundMuted} />
-          <Text style={{ flex: 1, fontSize: sm, color: c.foreground }}>分开编辑原始目标与当前阶段计划</Text>
-        </Pressable>
+      {hasOriginalAnchor && (
+        <>
+          <Pressable
+            accessibilityRole="switch"
+            accessibilityLabel="分开编辑原始目标与当前阶段计划"
+            accessibilityState={{ checked: separateFields, disabled: busy || separateFieldsLocked }}
+            disabled={busy || separateFieldsLocked}
+            onPress={state.toggleSeparate}
+            style={{ flexDirection: "row", alignItems: "center", gap: m.gap, paddingVertical: m.rowPaddingV, paddingHorizontal: m.rowPaddingH, minHeight: m.rowMinHeight, borderRadius: m.radius, opacity: busy || separateFieldsLocked ? 0.65 : 1 }}
+          >
+            <Icon name={separateFields ? "CheckSquare" : "Square"} size={m.statusIcon} color={separateFields ? c.accent : c.foregroundMuted} />
+            <Text style={{ flex: 1, fontSize: sm, color: c.foreground }}>分开编辑原始目标与当前阶段计划</Text>
+          </Pressable>
+          {separateFieldsLocked && (
+            <Text testID="goal-separate-locked-hint" style={{ fontSize: sm, color: c.foregroundMuted }}>
+              原始目标与当前阶段计划内容已不同，需分别编辑
+            </Text>
+          )}
+        </>
       )}
       {/* 通知开关行：自绘 switch（官方 Toggle 属输入框控件，不适用弹层）。 */}
       <Pressable
@@ -362,8 +370,9 @@ function GoalEditorActions({ state, theme, layout, onBack, backAccessibilityLabe
   const compact = layout.compact;
   const m = trackMetrics(compact);
   const base = fontSizeOf(theme, "base", compact ? 15 : 14);
-  const { draft, originalDraft, busy, save } = state;
-  const invalid = !draft.trim() || !originalDraft.trim();
+  const { draft, originalDraft, hasOriginalAnchor, busy, save } = state;
+  // R1 MF-02：历史无锚点旧文档/新建目标只校验阶段正文；只有已有原始锚点的文档才要求锚点非空。
+  const invalid = !draft.trim() || (hasOriginalAnchor && !originalDraft.trim());
   return (
     <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap", gap: m.gap }}>
       {onBack ? (
