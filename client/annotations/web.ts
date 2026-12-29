@@ -128,19 +128,44 @@ export function tagComposerPane(
 ): () => void {
   if (Platform.OS !== 'web' || !domGlobals.document || !isDomElement(node)) return () => {};
   const root = node;
-  // R221 D-C7: hosts may mount the composer pill before inserting the chat scroll region
-  // (Paseo 0.23.0 observed ordering). Retry idempotently on DOM mutations instead of one-shot
-  // useLayoutEffect probing; once tagged, disconnect immediately. No setInterval polling.
-  const DIAGNOSTIC_TIMEOUT_MS = 600;
+  // R221 D-C7 (0.23.0 app-dist evidence): the selector set is unchanged and there is no Portal.
+  // AgentTracks (pill) mounts from the plugin registry before the chat scroll area, which only
+  // renders when `draft || hasHistory`; an empty new chat may mount it only after the first user
+  // message. Observe the nearest `[data-testid^="agent-chat-"]` container (not document.body),
+  // keep observing until the scroll area appears or the component unmounts, then tag + disconnect.
+  // Diagnostics: ambiguous scroll regions are reported after a short stability check; missing is
+  // reported only after sustained absence while conversation content is actually present, so an
+  // empty new chat opening does not emit chat-scroll-missing. No polling / setInterval.
+  const AMBIGUOUS_DIAGNOSTIC_GRACE_MS = 500;
+  const MISSING_DIAGNOSTIC_GRACE_MS = 3_000;
   let finalCleanup: (() => void) | null = null;
   let detached = false;
   let observer: DomObserver | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let diagnosticTimer: ReturnType<typeof setTimeout> | null = null;
+  let diagnosticScheduledFor: 'chat-scroll-missing' | 'chat-scroll-ambiguous' | null = null;
+  const diagnosed = new Set<'chat-scroll-missing' | 'chat-scroll-ambiguous'>();
   let pendingReason: 'chat-scroll-missing' | 'chat-scroll-ambiguous' = 'chat-scroll-missing';
   let lastAmbiguousCount = 0;
+  let revealedAncestorDepth = 0;
+  const nearestChatContainer = (): DomElement => {
+    try {
+      const chat = root.closest<DomElement>('[data-testid^="agent-chat-"]');
+      if (chat) return chat;
+    } catch { /* fall through to a bounded ancestor fallback */ }
+    // Fallback: the top-level pane ancestor (direct child of body), never the whole document.body.
+    let current: DomElement | null = root;
+    let fallback: DomElement | null = null;
+    while (current) {
+      if (current.parentElement === doc().body) { fallback = current; break; }
+      current = current.parentElement;
+    }
+    return fallback ?? root.parentElement ?? root;
+  };
+  const observeTarget = nearestChatContainer();
   const diagnosticCounts = () => {
     const documentRef = doc();
-    const all = Array.from(documentRef.querySelectorAll<DomElement>(CHAT_SCROLL_SELECTOR));
+    let all: DomElement[] = [];
+    try { all = Array.from(observeTarget.querySelectorAll<DomElement>(CHAT_SCROLL_SELECTOR)); } catch { all = []; }
     const testidHits = all.filter(el => el.matches('[data-testid="agent-chat-scroll"]')).length;
     const scrollIdHits = all.filter(el => el.matches('#agent-chat-scroll-web-dom-scroll')).length;
     const virtualizedIdHits = all.filter(el => el.matches('#agent-chat-scroll-web-dom-virtualized')).length;
@@ -153,7 +178,16 @@ export function tagComposerPane(
       virtualizedIdHits,
     };
   };
-  let revealedAncestorDepth = 0;
+  /** DOM evidence that this chat actually has message history/draft rows, not merely an empty shell. */
+  const hasConversationContent = (): boolean => {
+    try {
+      return observeTarget.querySelectorAll(
+        '[data-message-id], [data-history-row-id], [data-testid="assistant-message"], [data-testid="user-message"], [data-testid*="user-message"], [data-testid*="assistant-message"]',
+      ).length > 0;
+    } catch {
+      return false;
+    }
+  };
   const tag = (el: DomElement): (() => void) => {
     const serialized = JSON.stringify(scope);
     el.dataset.caScope = serialized;
@@ -202,17 +236,50 @@ export function tagComposerPane(
   };
   const stopWatching = () => {
     if (observer) { try { observer.disconnect(); } catch { /* best effort */ } observer = null; }
-    if (timer !== null) { clearTimeout(timer); timer = null; }
+    clearDiagnosticTimer();
   };
-  const diagnose = () => {
+  const clearDiagnosticTimer = () => {
+    if (diagnosticTimer !== null) { clearTimeout(diagnosticTimer); diagnosticTimer = null; }
+    diagnosticScheduledFor = null;
+  };
+  const diagnose = (reason: 'chat-scroll-missing' | 'chat-scroll-ambiguous') => {
     if (detached || finalCleanup) return;
     const counts = diagnosticCounts();
-    if (pendingReason === 'chat-scroll-ambiguous') {
+    diagnosed.add(reason);
+    if (reason === 'chat-scroll-ambiguous') {
       const count = Math.max(1, lastAmbiguousCount);
       onDiagnostic?.('chat-scroll-ambiguous', count, `shared ancestor holds ${count} chat scroll regions; no unique independent pane contains this composer`, counts);
     } else {
-      onDiagnostic?.('chat-scroll-missing', 0, 'no chat scroll region matches the composer pane selectors after the async mount window', counts);
+      onDiagnostic?.('chat-scroll-missing', 0, 'no chat scroll region matches the composer pane selectors after sustained missing with conversation content', counts);
     }
+  };
+  const scheduleDiagnostic = () => {
+    if (detached || finalCleanup) return;
+    const reason = pendingReason;
+    if (diagnosed.has(reason)) return;
+    // Empty new chat: the host intentionally withholds the scroll area until draft/history exists.
+    // Keep observing without any timer or false chat-scroll-missing; a later mutation that adds
+    // content (or the scroll area itself) re-enters this scheduler.
+    if (reason === 'chat-scroll-missing' && !hasConversationContent()) {
+      if (diagnosticScheduledFor === 'chat-scroll-missing') clearDiagnosticTimer();
+      return;
+    }
+    if (diagnosticTimer !== null && diagnosticScheduledFor === reason) return;
+    clearDiagnosticTimer();
+    diagnosticScheduledFor = reason;
+    const delay = reason === 'chat-scroll-ambiguous' ? AMBIGUOUS_DIAGNOSTIC_GRACE_MS : MISSING_DIAGNOSTIC_GRACE_MS;
+    diagnosticTimer = setTimeout(() => {
+      diagnosticTimer = null;
+      diagnosticScheduledFor = null;
+      if (detached || finalCleanup) return;
+      if (attempt()) { stopWatching(); return; }
+      const current = pendingReason;
+      if (diagnosed.has(current)) return;
+      if (current === 'chat-scroll-missing' && !hasConversationContent()) return;
+      diagnose(current);
+      // Never stop observing because a diagnostic fired: the host may mount the scroll area much
+      // later (first user message in an empty chat). Only tag success or unmount disconnects.
+    }, delay);
   };
   const cleanup = (): void => {
     if (detached) return;
@@ -223,19 +290,15 @@ export function tagComposerPane(
     cleanupTag?.();
   };
   if (attempt()) return cleanup;
-  timer = setTimeout(() => {
-    timer = null;
-    if (detached || finalCleanup) return;
-    if (attempt()) { stopWatching(); return; }
-    diagnose();
-  }, DIAGNOSTIC_TIMEOUT_MS);
-  if (domGlobals.MutationObserver && domGlobals.document.body) {
+  scheduleDiagnostic();
+  if (domGlobals.MutationObserver) {
     try {
       observer = new domGlobals.MutationObserver(() => {
         if (detached || finalCleanup) return;
-        if (attempt()) stopWatching();
+        if (attempt()) { stopWatching(); return; }
+        scheduleDiagnostic();
       });
-      observer.observe(domGlobals.document.body, { childList: true, subtree: true });
+      observer.observe(observeTarget, { childList: true, subtree: true });
     } catch { observer = null; }
   }
   return cleanup;

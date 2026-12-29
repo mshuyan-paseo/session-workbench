@@ -527,6 +527,50 @@ try {
     await page.evaluate(() => { window.fixture.setScrollVariant('testid'); window.fixture.remountPanel(); });
     await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
   });
+  await check('R221 D-C7 empty new chat: observes only the nearest agent-chat container, keeps waiting past the diagnostic grace, then tags on first user message with zero premature chat-scroll-missing', async () => {
+    await page.evaluate(() => {
+      window.fixture.webDiagnostics.length = 0;
+      window.__r221ObservedTargets = [];
+      window.__r221NativeMutationObserver = window.MutationObserver;
+      window.MutationObserver = class extends window.__r221NativeMutationObserver {
+        observe(target, options) {
+          window.__r221ObservedTargets.push(target);
+          return super.observe(target, options);
+        }
+      };
+      window.fixture.setScrollVariant('empty');
+      window.fixture.remountPanel();
+    });
+    await page.waitForSelector('[data-host-panel="s1"] [data-testid="message-input-root"] textarea[data-composer-input]');
+    assert.equal(await page.locator('[data-host-panel="s1"] #agent-chat-scroll-web-dom-scroll').count(), 0, 'empty new chat has no scroll region yet');
+    assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 0, 'no tag while the scroll region is absent');
+    // Longer than the 3s sustained-missing grace: an empty shell must stay silent and keep observing.
+    await page.waitForTimeout(3400);
+    assert.equal(await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-missing').length), 0, 'empty new chat must not emit premature chat-scroll-missing');
+    const observedTargets = await page.evaluate(() => window.__r221ObservedTargets.map(el => el === document.body ? 'BODY' : (el.getAttribute('data-testid') ?? el.tagName)));
+    assert.ok(observedTargets.length >= 1, 'an observer was attached for the missing scroll region');
+    assert.ok(observedTargets.every(id => String(id).startsWith('agent-chat-')), `observer must target the nearest agent-chat container, got ${observedTargets.join(',')}`);
+    // User sends the first message after the old one-shot/grace windows: the host now mounts the scroll region.
+    await page.evaluate(() => window.fixture.sendFirstMessage());
+    await page.waitForSelector('[data-host-panel="s1"] #agent-chat-scroll-web-dom-scroll');
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+    await page.waitForTimeout(400);
+    assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 1, 'pane is tagged after the first message mounts history');
+    assert.equal(await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-missing').length), 0, 'no missing diagnostic when the late scroll region recovers');
+    await annotate('m4', '被引用的关键结论', '空会话首条消息后的批注');
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('空会话首条消息后的批注'));
+    await page.locator('[data-ca-marker][aria-label="打开批注：空会话首条消息后的批注"]').click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await page.evaluate(() => {
+      window.fixture.setScrollVariant('testid');
+      window.fixture.remountPanel();
+      if (window.__r221NativeMutationObserver) window.MutationObserver = window.__r221NativeMutationObserver;
+      delete window.__r221NativeMutationObserver;
+      delete window.__r221ObservedTargets;
+    });
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+  });
   await check('split panes: a shared ancestor is never tagged; one ambiguous diagnostic without user text', async () => {
     await page.evaluate(() => { window.fixture.setScrollVariant('split'); window.fixture.remountPanel(); });
     await page.waitForFunction(() => window.fixture.webDiagnostics.some(d => d.reason === 'chat-scroll-ambiguous'));

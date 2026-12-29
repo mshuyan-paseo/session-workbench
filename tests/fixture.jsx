@@ -33,6 +33,10 @@ function AgentPanel({ agentId }) {
   const variant = controls.scrollVariant ?? 'testid';
   // R221 D-C7 async host mount: ComposerPill first, chat scroll region inserted 100ms later.
   const [lateScrollReady, setLateScrollReady] = useState(variant !== 'async');
+  // R221 D-C7 real 0.23.0 ordering: empty new chat has no scroll region (draft/hasHistory false)
+  // until the user sends the first message; the pill mounts first and must stay recoverable.
+  const [firstMessageSent, setFirstMessageSent] = useState(false);
+  controls.sendFirstMessage = () => setFirstMessageSent(true);
   React.useEffect(() => {
     if (variant !== 'async') return;
     const timer = setTimeout(() => setLateScrollReady(true), 100);
@@ -56,6 +60,8 @@ function AgentPanel({ agentId }) {
   // completely missing anchor.
   const scroll = variant === 'async'
     ? (lateScrollReady ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div> : null)
+    : variant === 'empty'
+      ? (firstMessageSent ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div> : null)
     : variant === 'id-only'
     ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div>
     : variant === 'nested'
@@ -65,7 +71,7 @@ function AgentPanel({ agentId }) {
         : variant === 'none'
           ? <div>{rows}</div>
           : <div data-testid="agent-chat-scroll">{rows}</div>;
-  return <main data-host-panel="s1">
+  return <main data-host-panel="s1" data-testid="agent-chat-a1">
     <h1>聊天批注测试会话</h1>
     {spacer && <div data-spacer="true" style={{ height: 120 }} />}
     {scroll}
