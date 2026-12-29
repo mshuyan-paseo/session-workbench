@@ -826,7 +826,13 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         // R210 follow-up: resolve the real DOM element behind a react-native-web imperative
         // ScrollView handle. Fall back to nearest scrollable ancestor from the card when even
         // getScrollableNode/getNativeScrollRef are absent.
-        const domScroll = resolveDomScrollElement(scroll, targetCardEl ?? hintDoc?.activeElement);
+        // R3-S-01: for a card target only the outer card DOM may be an ancestor hint. Never use
+        // activeElement: a text-mode textarea can live inside the card's INNER ScrollView, and
+        // resolving that small inner scroller would corrupt outer-page geometry. If the outer
+        // card ref is unavailable and the handle has no DOM getter, fall through to no-DOM logic.
+        const domScroll = target === "followup"
+          ? resolveDomScrollElement(scroll, hintDoc?.activeElement)
+          : resolveDomScrollElement(scroll, targetCardEl);
         // S-01：优先读取滚动容器实时测量的 clientHeight/scrollHeight（避免 rAF 早于 ResizeObserver/onLayout
         // 触发时沿用键盘弹起前旧高度而少滚一个键盘高度），无 DOM 测量值时回退 onLayout 缓存。
         const liveClientH = Number(domScroll?.clientHeight);

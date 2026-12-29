@@ -56,16 +56,20 @@ export function resolveDomScrollElement(scroll: any, childHintEl?: any): any | n
  * absent fall back to the resolved DOM element's native scrollTo or direct scrollTop assignment.
  */
 export function scrollToY(scroll: any, domScroll: any, desiredY: number, animated = true): void {
-  if (typeof scroll?.scrollTo === "function") {
+  // Only a non-DOM react-native-web imperative handle uses the RN `{x,y,animated}` signature.
+  // A real DOM node has native Element.prototype.scrollTo, which expects `{left,top,behavior}`;
+  // passing `{x,y}` there is silently ignored (R3-MF-01).
+  if (scroll && !isDomScrollNode(scroll) && typeof scroll.scrollTo === "function") {
     scroll.scrollTo({ x: 0, y: desiredY, animated });
     return;
   }
-  if (!domScroll) return;
-  if (typeof domScroll.scrollTo === "function") {
+  const target = isDomScrollNode(scroll) ? scroll : domScroll;
+  if (!isDomScrollNode(target)) return;
+  if (typeof target.scrollTo === "function") {
     try {
-      domScroll.scrollTo({ left: 0, top: desiredY, behavior: animated ? "smooth" : "auto" });
+      target.scrollTo({ left: 0, top: desiredY, behavior: animated ? "smooth" : "auto" });
       return;
     } catch { /* fall through to direct assignment */ }
   }
-  domScroll.scrollTop = desiredY;
+  target.scrollTop = desiredY;
 }

@@ -859,6 +859,47 @@ await check("R210-EDGE-NATIVE-DRAWER iOS/Android独立备注抽屉打开/关闭�
   } finally { holdPromise.release(); r210RpcHold = null; }
 });
 
+await check("R210-R3-TEXT-WRAPPER-FALLBACK 真实Edge极端兼容：bare包装句柄下text模式回答内容位于卡片内层ScrollView，仍靠外层cardEl反查原生DOM且零跳动可键入", async () => {
+  await r210InputScenario("text", "回答内容", R210_WEB_QUERY + "&bareScrollHandle=1");
+});
+await check("R210-R3-MF-01 真实Edge原生DOM：未覆写scrollTo的div由生产scrollToY立即/动画滚动均生效（绝不传RN {x,y}给Element.scrollTo）", async () => {
+  await withScenario(
+    h => seed(h, [topic(1, { unreadAssistant: true, title: "R210 native DOM probe" })], []),
+    async page => {
+      const probe = await page.evaluate(async () => {
+        const fn = window.__r210ScrollToY;
+        const outer = document.createElement("div");
+        outer.id = "r210-untouched-native-dom";
+        outer.style.cssText = "position:fixed;left:-9999px;top:0;width:100px;height:100px;overflow-y:auto";
+        const spacer = document.createElement("div"); spacer.style.height = "1000px"; outer.appendChild(spacer);
+        document.body.appendChild(outer);
+        const isNative = outer.scrollTo === Element.prototype.scrollTo;
+        const ownScrollTo = Object.prototype.hasOwnProperty.call(outer, "scrollTo");
+        try {
+          outer.scrollTop = 300;
+          fn(outer, outer, 200, false);
+          const afterInstant = outer.scrollTop;
+          outer.scrollTop = 300;
+          fn(outer, outer, 180, true);
+          const started = performance.now(); let afterSmooth = outer.scrollTop;
+          while (performance.now() - started < 1500 && Math.abs(afterSmooth - 180) > 0.5) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            afterSmooth = outer.scrollTop;
+          }
+          return { isNative, ownScrollTo, typeofFn: typeof fn, afterInstant, afterSmooth, elapsed: performance.now() - started };
+        } finally { outer.remove(); }
+      });
+      console.log(`# R210 native-dom probe=${JSON.stringify(probe)}`);
+      assert.equal(probe.typeofFn, "function", "真实Edge加载打包后的生产scrollToY");
+      assert.equal(probe.isNative, true, "测试元素scrollTo严格等于未覆写的Element.prototype.scrollTo");
+      assert.equal(probe.ownScrollTo, false, "测试div没有自定义/实例scrollTo");
+      assert.equal(probe.afterInstant, 200, `animated=false立即滚到200: ${JSON.stringify(probe)}`);
+      assert.ok(Math.abs(probe.afterSmooth - 180) <= 0.5, `animated=true原生smooth最终滚到180: ${JSON.stringify(probe)}`);
+    },
+    { query: "?mode=light&compact=1&platform=web&realOnLayout=1" },
+  );
+});
+
 /* ------------------------------ teardown ------------------------------ */
 const summary = {
   generatedAt: new Date().toISOString(),

@@ -476,7 +476,11 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
         // via getScrollableNode/getNativeScrollRef or nearest scrollable card ancestor.
         const activeCardEl = focusedKind === "card" && activeCardId ? cardDomRefsRef.current[activeCardId] : null;
         const hintDoc = activeCardEl?.ownerDocument ?? scroll?.ownerDocument ?? (g as any).document;
-        const domScroll = resolveDomScrollElement(scroll, activeCardEl ?? hintDoc?.activeElement);
+        // R3-S-01: card targets pass ONLY the outer card DOM as ancestor hint, never activeElement
+        // (text-mode reply input may sit in the card's inner ScrollView). Followup keeps active hint.
+        const domScroll = focusedKind === "card"
+          ? resolveDomScrollElement(scroll, activeCardEl)
+          : resolveDomScrollElement(scroll, hintDoc?.activeElement);
         if (focusedKind === "card" && activeCardId && domScroll) {
           const cardEl = activeCardEl;
           const doc = domScroll.ownerDocument ?? hintDoc;

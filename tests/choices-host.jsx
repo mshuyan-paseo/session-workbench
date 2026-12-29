@@ -196,7 +196,12 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
   useImperativeHandle(ref, () => {
     const el = outerRef.current;
     if (!el) return null;
-    const scrollTo = ({ x = 0, y = 0 } = {}) => {
+    // RN wrapper calls ({x,y,animated}); native DOM / R3 scrollToY calls ({left,top,behavior}).
+    // Accept both when this fixture augments a real DOM node; native Element.prototype.scrollTo
+    // itself is never relied upon to understand RN keys.
+    const scrollTo = (opts = {}) => {
+      const x = opts.x ?? opts.left ?? 0;
+      const y = opts.y ?? opts.top ?? 0;
       el.scrollLeft = x;
       el.scrollTop = y;
       el.dispatchEvent(new Event('scroll'));

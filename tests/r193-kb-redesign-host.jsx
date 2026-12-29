@@ -9,6 +9,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { QaCuratedFocusScreen } from "../client/qa/qa-curated-focus.tsx";
 import { QaFocusScreen } from "../client/qa/qa-focus.tsx";
+import { scrollToY } from "../client/qa/qa-focus-shared.ts";
 import { SessionRegistry } from "../client/annotations/sessions.ts";
 import { AnnotationStore } from "../shared/store.ts";
 import { scopeKey } from "../shared/model.ts";
@@ -71,6 +72,9 @@ const annotationRuntime = {
   toast: createToastBridge(),
 };
 window.__r193E2E = { annotations: annotationRuntime, annotationRaw };
+// R3-MF-01 real-Edge probe: directly exercise the production scroll helper against an untouched
+// native DOM element (outer.scrollTo === Element.prototype.scrollTo), no fixture override.
+window.__r210ScrollToY = scrollToY;
 
 document.documentElement.style.background = theme.colors.surface0;
 document.body.style.background = theme.colors.surface0;

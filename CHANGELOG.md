@@ -16,6 +16,7 @@
 - **RNW ScrollView 包装句柄解析（主控把关补正）**：新增 `client/qa/qa-focus-shared.ts` 的 `resolveDomScrollElement(scroll, childHintEl)`/`scrollToY`。真实 react-native-web `ScrollView` 的 `ref.current` 是 imperative 包装对象而非DOM，统一按 `scroll` 本身→`getScrollableNode()`→`getNativeScrollRef()`→从卡片DOM/activeElement沿`parentElement`找最近可滚动祖先解析真实DOM，再读几何；滚动仍优先`scroll.scrollTo({x,y,animated})`，无此方法才退回DOM `scrollTo`/`scrollTop`。夹具`realOnLayout=1`返回不含顶层DOM几何的纯包装句柄，新增极端用例连getter都没有仅靠cardEl祖先反查仍零跳并通过。
 - **无 DOM 回退**：原生/结构环境改以卡片底部输入区为目标，保持 R192 键盘避让、卡片底部余量 `cardKeyboardReserve`、多行增高跟随与用户手动浏览不乱抢滚动；滚过标题但底部输入仍可见时原地不动。
 - **原生独立抽屉不搅动背景**：iOS/Android `ChoiceNoteSheet` 由宿主 Modal/Gorhom 负责键盘避让，打开/关闭不再调用背景问答页 `onInputFocus/onInputBlur`；同步校正旧 R193-STRUCT-S05 误绑定为“不再调用”并保留抽屉打开/草稿等原断言。
+- **R3 收口**：`scrollToY` 仅对非DOM的RN句柄传`{x,y,animated}`；真实DOM（自身即DOM或解析所得）走原生`scrollTo({left:0,top:desiredY,behavior})`/`scrollTop`，修复原生DOM被误传RN键静默不滚。卡片目标解析祖先只传外层`cardEl`，绝不把`activeElement`当提示，避免text模式回答输入框误命中卡片内层ScrollView；原生DOM未覆写`scrollTo`探针及bare句柄text模式真实Edge回归锁定。
 - **验证**：新增 `tests/qa/r208-r2-*.test.ts` 19项与 R193 Edge runner 的 R210 六项真实 Edge用例（仅自身尺寸 `realOnLayout=1` 反失真、异步闸门长原文、补充说明/回答内容点击零跳、滚过标题零跳、390×844 visualViewport键盘/多行向下避让、原生抽屉背景零滚动、纯包装句柄+无getter祖先反查极端兼容）；旧 `8d53c394` 红基实测补充说明 `scrollTop 3695→3555(-140)`、回答内容 `3685→3519(-166)`；`c4f8572` 在纯包装句柄下五项再次红、修复后六项全绿均保持原位。
 
 ## v0.8.19（2026-12-29）
