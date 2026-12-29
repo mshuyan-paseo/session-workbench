@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.21（2026-12-29）
 
 ### R214 目标胶囊只读「原始目标」锚点 + 可更新「当前阶段计划」防漂移（返工收口：GoalPanel 恪守 R36 只读双按钮 + 只读双层展示；双字段手动编辑收敛于 Command Center GoalEditScreen；分支 `feat/r214-goal-original-anchor`，基线 `v0.8.20 = 341bd6b9779daa45d9ee62d32a684cb0216d66e1`，开发期版本保持 `0.8.20`，仅推特性分支，不发版/不打 tag/不推 main）
 

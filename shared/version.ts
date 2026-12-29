@@ -5,4 +5,4 @@
  * 客户端信标构建标识 SW_CLIENT_BUILD 由 shared/build-info.ts 从本常量确定性构造，
  * 始终与 package.json.version 同步；不得手改、不得写入时间戳或构建期改写已跟踪文件。
  */
-export const PLUGIN_VERSION = "0.8.20";
+export const PLUGIN_VERSION = "0.8.21";
