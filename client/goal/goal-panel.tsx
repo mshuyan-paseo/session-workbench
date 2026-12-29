@@ -113,6 +113,8 @@ function ActionButton({ label, accessibilityLabel, onPress, theme, layout, dange
  * - 历史旧文档无 originalGoal 或新建目标 → 仅单栏编辑，只更新阶段草稿，保存 RPC 绝不携带 originalGoal（不偷偷提前冻结）。
  * - R1 MF-01：分开编辑后两端草稿 trim 不等时开关锁定开启并提示「内容已不同，需分别编辑」；
  *   toggleSeparate 硬守卫拒绝关回且绝不改写 originalDraft；仅两端相等时才可安全关回同步单输入框。
+ * - R2-MF-01：历史无锚点旧文档在用户输入脏草稿期间遇 AI 首次冻结锚点时，自动对齐新锚点基线并展开双输入保留阶段草稿；
+ *   updateLinkedDraft 仅在锚点基线已对齐远端且两端草稿一致时同步写入，绝不在竞态窗口用阶段草稿覆写 originalDraft。
  * - 远程更新时按双字段基线判定草稿是否修改：未修改静默同步，已修改保留并温和提示。
  */
 function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: (doc: GoalDoc | null, notify: boolean) => void) {
@@ -134,9 +136,12 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
   // 远程 revision 更新（宿主广播 goal 变化）不再经 remount 丢草稿：
   // 未修改草稿（阶段草稿与原始锚点草稿都等于各自基线）静默同步最新正文/锚点并更新基线；
   // 已有未保存改动保留草稿并温和提示（保存将覆盖最新正文）。
+  // R2-MF-01：若远端首次出现/更新真实 originalGoal，且用户未手动改过锚点草稿（originalDraft === baseOriginal），
+  // 把锚点草稿与基线对齐远端冻结值（不动用户正在输入的阶段草稿 draft），并在两端不同时立即自动展开双输入。
   useEffect(() => {
     if (!goal) return;
-    const nextAnchor = goalOriginalText(goal) ?? goal.text;
+    const remoteOriginal = goalOriginalText(goal);
+    const nextAnchor = remoteOriginal ?? goal.text;
     if (goal.text === baseText && nextAnchor === baseOriginal) return;
     if (draft === baseText && originalDraft === baseOriginal) {
       setDraft(goal.text);
@@ -147,13 +152,30 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
       setRemoteNotice(null);
     } else {
       setRemoteNotice("目标已被更新，已保留你的当前草稿，保存将覆盖最新正文。");
+      if (remoteOriginal !== null) {
+        if (originalDraft === baseOriginal) {
+          // 此前无真实锚点（虚拟基线）或用户未动锚点：远端新冻结/更新的锚点成为新基线，阶段草稿完整保留。
+          setOriginalDraft(remoteOriginal);
+          setBaseOriginal(remoteOriginal);
+          if (draft.trim() !== remoteOriginal.trim()) setSeparateFields(true);
+        } else if (!separateFields && originalDraft.trim() !== draft.trim()) {
+          // 用户此前改过锚点草稿且远端到达后两端已分叉：也自动展开，避免单栏隐藏 originalDraft。
+          setSeparateFields(true);
+        }
+      }
     }
   }, [goal, draft, baseText, originalDraft, baseOriginal]);
 
   const updateLinkedDraft = (value: string) => {
     setDraft(value);
     // R1 MF-02：历史无锚点旧文档与新建目标只更新阶段草稿，不写入/改写 originalDraft，绝不提前冻结锚点。
-    if (hasOriginalAnchor) setOriginalDraft(value);
+    // R2-MF-01 写入硬守卫：只有已有真实锚点、仍处同步单栏、锚点基线已对齐远端当前锚点、且 originalDraft 与 draft 原本一致时
+    // 才同步更新 originalDraft；只要两端已不一致或基线尚未对齐远端刚冻结的锚点，绝不覆写 originalDraft。
+    const existingOriginal = goalOriginalText(goal);
+    const canSyncAnchorDraft = hasOriginalAnchor && !separateFields && existingOriginal !== null
+      && baseOriginal.trim() === existingOriginal.trim()
+      && originalDraft.trim() === draft.trim();
+    if (canSyncAnchorDraft) setOriginalDraft(value);
   };
 
   const toggleSeparate = () => {
@@ -183,11 +205,13 @@ function useGoalEditorState(agentId: string, rawGoal: GoalDoc | null, onSaved?: 
     if (!stage || (hasOriginalAnchor && !trimmedOriginal) || operating.current) return false;
     operating.current = true; setBusy(true); setError(null);
     try {
-      // R214 + R1 MF-02 分开保存：仅当已有原始锚点且用户实际把它改到与原值不同（trim 后比较）时才传 originalGoal；
+      // R214 + R1 MF-02 + R2-MF-01 保存前再次核对：仅当已有原始锚点且用户实际把它改到与原值不同（trim 后比较）时才传 originalGoal；
+      // 若 originalDraft.trim() === existingOriginalTrimmed（如 AI 刚冻结的 OLD 仍完好保留在锚点草稿）则绝不传 originalGoal；
       // 仅修改当前阶段计划省略该字段；历史无锚点旧文档单栏改字绝不传 originalGoal（不偷偷冻结）。
       const existingOriginal = hasOriginalAnchor ? goalOriginalText(goal)! : null;
       let originalGoalToSend: string | undefined;
-      if (goal && hasOriginalAnchor && trimmedOriginal !== existingOriginal!.trim()) {
+      const anchorTrulyEditedByUser = existingOriginal !== null && trimmedOriginal !== existingOriginal.trim();
+      if (goal && anchorTrulyEditedByUser) {
         originalGoalToSend = trimmedOriginal;
       }
       const result = goal

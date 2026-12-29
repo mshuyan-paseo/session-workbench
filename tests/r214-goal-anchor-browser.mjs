@@ -1033,6 +1033,114 @@ try {
     assert.equal(result.doc.history.at(-1).originalGoal, undefined, 'MF-02：旧单栏修订 history 不写 originalGoal');
     await page.screenshot({ path: join(evidenceDir, 'r214-r1-mf02-legacy-single-field.png') });
   });
+
+  // ===================== R2 复审唯一必修 R2-MF-01：旧无锚点脏草稿 × AI 首次冻结锚点并发边界 =====================
+  const freezeLegacyAnchorFromRemote = async () => {
+    const frozen = await page.evaluate(() => {
+      const current = window.fixture.goalDoc('a1');
+      const doc = window.fixture.seedGoal('a1', 'AI_STAGE', {
+        originalGoal: 'OLD', originalGoalSetAt: Date.now(), originalGoalSource: 'ai', origin: 'ai', revision: current.revision + 1,
+      });
+      return { originalGoal: doc.originalGoal, originalGoalSetAt: doc.originalGoalSetAt, originalGoalSource: doc.originalGoalSource, text: doc.text, revision: doc.revision };
+    });
+    assert.equal(frozen.originalGoal, 'OLD');
+    assert.equal(frozen.text, 'AI_STAGE');
+    assert.equal(frozen.originalGoalSource, 'ai');
+    return frozen;
+  };
+  const waitAutoSeparatedLegacyDraft = async () => page.waitForFunction(() => {
+    const hostEl = document.querySelector('[data-testid="r214-goal-edit-host"]');
+    if (!hostEl) return false;
+    const inputs = [...hostEl.querySelectorAll('textarea')];
+    const values = new Map(inputs.map(el => [el.getAttribute('aria-label'), el.value]));
+    return inputs.length === 2 && values.get('原始目标（锚点）') === 'OLD' && values.get('当前阶段计划') === 'DRAFT_1';
+  }, { timeout: 2500 }).then(() => true).catch(() => false);
+
+  await check('R214 R2 R2-MF-01A Edge 桌面 GoalEditScreen旧无锚点脏草稿DRAFT_1遇AI首次冻结锚点OLD并广播阶段AI_STAGE：自动展开双输入并锁定（锚点OLD/阶段DRAFT_1不丢）；继续键入DRAFT_2保存RPC严格不含originalGoal仅更新text，锚点OLD与来源ai/时间均完好', async () => {
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, 'OLD', {
+      originalGoal: undefined, originalGoalSetAt: undefined, originalGoalSource: undefined, revision: 7,
+    });
+    const linked = host.getByRole('textbox', { name: '会话目标全文', exact: true });
+    await linked.waitFor({ state: 'visible' });
+    assert.equal(await linked.inputValue(), 'OLD');
+    assert.equal(await host.getByRole('switch', { name: SEPARATE_LABEL, exact: true }).count(), 0, 'R2-MF-01A：旧无锚点初始只有单栏');
+    await linked.fill('DRAFT_1');
+    const frozen = await freezeLegacyAnchorFromRemote();
+    const autoSeparated = await waitAutoSeparatedLegacyDraft();
+    assert.equal(autoSeparated, true, 'R2-MF-01A：远端首次冻结原锚点且用户已有脏草稿时，必须自动切换为分开编辑双输入（锚点=OLD、阶段=DRAFT_1），不得继续伪装同步单栏');
+    const originalInput = host.getByRole('textbox', { name: '原始目标（锚点）', exact: true });
+    const stageInput = host.getByRole('textbox', { name: '当前阶段计划', exact: true });
+    assert.equal(await originalInput.inputValue(), 'OLD', 'R2-MF-01A：刚冻结的原始目标锚点 OLD 必须完整显示在锚点输入区');
+    assert.equal(await stageInput.inputValue(), 'DRAFT_1', 'R2-MF-01A：用户正在输入的阶段草稿 DRAFT_1 不得丢失');
+    assert.equal(await host.getByRole('textbox', { name: '会话目标全文', exact: true }).count(), 0, 'R2-MF-01A：自动切换后不再显示同步单栏');
+    const toggle = host.getByRole('switch', { name: SEPARATE_LABEL, exact: true });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true', 'R2-MF-01A：锚点 OLD 与阶段草稿 DRAFT_1 不同，自动分开后开关必须锁定开启');
+    assert.ok((await host.innerText()).includes(LOCKED_HINT), 'R2-MF-01A：锁定态必须清晰提示两端内容已不同需分别编辑');
+    assert.ok((await host.innerText()).includes('目标已被更新，已保留你的当前草稿'), 'R2-MF-01A：仍保留 SW-1 温和远程更新提示，不静默丢弃用户草稿');
+    assert.ok(!(await host.innerText()).includes('原始目标锚点与当前阶段计划当前一致，默认同步编辑'), 'R2-MF-01A：不得错误提示当前一致默认同步编辑');
+    await page.screenshot({ path: join(evidenceDir, 'r214-r2-mf01-a-auto-separated-anchor-locked.png') });
+    // 用户在已自动展开的阶段框继续键入 DRAFT_2（不再通过同步单栏写入锚点）。
+    await stageInput.fill('DRAFT_2');
+    assert.equal(await originalInput.inputValue(), 'OLD', 'R2-MF-01A：继续在阶段框键入 DRAFT_2 后锚点草稿仍为 OLD');
+    assert.equal(await stageInput.inputValue(), 'DRAFT_2');
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true');
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(text => window.fixture.goalCalls.some(call => call.action === 'update' && call.text === text), 'DRAFT_2');
+    const result = await page.evaluate(() => ({
+      call: window.fixture.goalCalls.filter(call => call.action === 'update').at(-1),
+      doc: window.fixture.goalDoc('a1'),
+    }));
+    assert.equal(result.call.text, 'DRAFT_2');
+    assert.equal(Object.prototype.hasOwnProperty.call(result.call, 'originalGoal'), false, 'R2-MF-01A：仅改阶段草稿 DRAFT_2 的保存 RPC 严格不得含 originalGoal，绝不把 AI 刚冻结的 OLD 覆写成 DRAFT_2');
+    assert.deepEqual(Object.keys(result.call).filter(key => key !== 'hostId').sort(), ['action', 'agentId', 'notify', 'text'], 'R2-MF-01A：保存真实 RPC 输入仅 action/agentId/notify/text');
+    assert.equal(result.doc.text, 'DRAFT_2', 'R2-MF-01A：阶段计划正确落盘 DRAFT_2');
+    assert.equal(result.doc.originalGoal, 'OLD', 'R2-MF-01A：AI 首次冻结的原始目标锚点 OLD 完好无损');
+    assert.equal(result.doc.originalGoalSource, 'ai', 'R2-MF-01A：未修订锚点不得篡改来源 ai');
+    assert.equal(result.doc.originalGoalSetAt, frozen.originalGoalSetAt, 'R2-MF-01A：未修订锚点不得刷新冻结时间戳');
+    assert.equal(result.doc.history.at(-1).text, 'DRAFT_2');
+    assert.equal(result.doc.history.at(-1).originalGoal, undefined, 'R2-MF-01A：阶段修订 history 不得冒充锚点修订');
+  });
+
+  await check('R214 R2 R2-MF-01B Edge 桌面 GoalEditScreen旧无锚点脏草稿遇AI首次冻结后自动分开，用户继续键入阶段DRAFT_2并主动把锚点OLD改为USER_ANCHOR保存：RPC正确携带originalGoal=USER_ANCHOR与text=DRAFT_2并刷新user来源与history', async () => {
+    const host = await seedAndMountEdit({ width: 1280, height: 800 }, 'OLD', {
+      originalGoal: undefined, originalGoalSetAt: undefined, originalGoalSource: undefined, revision: 9,
+    });
+    const linked = host.getByRole('textbox', { name: '会话目标全文', exact: true });
+    await linked.waitFor({ state: 'visible' });
+    await linked.fill('DRAFT_1');
+    const frozen = await freezeLegacyAnchorFromRemote();
+    assert.equal(await waitAutoSeparatedLegacyDraft(), true, 'R2-MF-01B：并发首次冻结后同样先自动进入分开双输入并保留 DRAFT_1');
+    const originalInput = host.getByRole('textbox', { name: '原始目标（锚点）', exact: true });
+    const stageInput = host.getByRole('textbox', { name: '当前阶段计划', exact: true });
+    const toggle = host.getByRole('switch', { name: SEPARATE_LABEL, exact: true });
+    assert.equal(await originalInput.inputValue(), 'OLD');
+    assert.equal(await stageInput.inputValue(), 'DRAFT_1');
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true');
+    await stageInput.fill('DRAFT_2');
+    await originalInput.fill('USER_ANCHOR');
+    assert.equal(await originalInput.inputValue(), 'USER_ANCHOR');
+    assert.equal(await stageInput.inputValue(), 'DRAFT_2');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.equal(await toggle.getAttribute('aria-disabled'), 'true', 'R2-MF-01B：用户主动修订锚点后两端仍不同，开关保持锁定');
+    await page.screenshot({ path: join(evidenceDir, 'r214-r2-mf01-b-user-anchor-revised.png') });
+    const before = Date.now();
+    await host.getByRole('button', { name: '保存会话目标', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.goalCalls.some(call => call.action === 'update' && call.originalGoal === 'USER_ANCHOR' && call.text === 'DRAFT_2'));
+    const result = await page.evaluate(() => ({
+      call: window.fixture.goalCalls.filter(call => call.action === 'update').at(-1),
+      doc: window.fixture.goalDoc('a1'),
+    }));
+    assert.equal(result.call.originalGoal, 'USER_ANCHOR', 'R2-MF-01B：用户主动把锚点改为 USER_ANCHOR 后保存必须携带 originalGoal=USER_ANCHOR');
+    assert.equal(result.call.text, 'DRAFT_2', 'R2-MF-01B：同时保存继续键入后的阶段草稿 DRAFT_2');
+    assert.deepEqual(Object.keys(result.call).filter(key => key !== 'hostId').sort(), ['action', 'agentId', 'notify', 'originalGoal', 'text']);
+    assert.equal(result.doc.originalGoal, 'USER_ANCHOR');
+    assert.equal(result.doc.text, 'DRAFT_2');
+    assert.equal(result.doc.originalGoalSource, 'user', 'R2-MF-01B：用户显式修订锚点后来源刷新为 user');
+    assert.ok(result.doc.originalGoalSetAt >= before && result.doc.originalGoalSetAt >= frozen.originalGoalSetAt, 'R2-MF-01B：用户修订锚点刷新 originalGoalSetAt');
+    assert.equal(result.doc.history.at(-1).originalGoal, 'USER_ANCHOR', 'R2-MF-01B：history 留痕用户新锚点');
+    assert.equal(result.doc.history.at(-1).text, 'DRAFT_2');
+  });
 } finally {
   await browser.close();
   server.close();
