@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.20（2026-12-29）
 
 ### R208 消息下方本地附图条（分支 `feat/r208-chat-image-strip`，基线 `v0.8.19 = f296e9e8`，版本保持 `0.8.19`，未发版）
 
