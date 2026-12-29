@@ -70,9 +70,6 @@
     }
   },
   "dependencies": {
-    "@getpaseo/client": "0.22.4",
-    "mdast-util-from-markdown": "2.0.3",
-    "mdast-util-gfm-table": "2.0.0",
-    "micromark-extension-gfm-table": "2.1.2"
+    "@getpaseo/client": "0.22.4"
   }
 }

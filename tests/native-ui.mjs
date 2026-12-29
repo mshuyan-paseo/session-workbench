@@ -68,13 +68,9 @@ const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} data-testid={rest.testID} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
 });
-export const Text = ({ children, style, accessibilityRole, accessibilityLabel, testID }) => <span data-testid={testID} style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
-export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }) => (
-  <div data-testid={testID} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} aria-expanded={accessibilityState?.expanded} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
-);
-// R204: production ChatTimelineImage / QaImageLightbox use RN Image when available; real <img> keeps Edge checks honest.
-export const Image = ({ source, style, resizeMode, accessibilityLabel, testID }) => (
-  <img data-testid={testID} alt={accessibilityLabel} src={typeof source === 'string' ? source : source?.uri} style={{ ...rnStyle(style), objectFit: resizeMode === 'contain' ? 'contain' : resizeMode === 'cover' ? 'cover' : undefined }} />
+export const Text = ({ children, style, accessibilityRole, accessibilityLabel }) => <span style={rnTextStyle(style)} role={accessibilityRole} aria-label={accessibilityLabel}>{children}</span>;
+export const Pressable = ({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState }) => (
+  <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={disabled ? true : undefined} aria-checked={accessibilityState?.checked} onClick={disabled ? undefined : onPress} style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, ...rnStyle(style) }}>{children}</div>
 );
 
 // Markdown double: in 'present'/'broken' modes it exposes the private native
@@ -89,10 +85,8 @@ export const Markdown = ({ children }) => {
   const attach = node => {
     if (!node || menuMode === 'absent') return;
     if (menuMode === 'late' && !window.__nativeSurfaceReady) return;
-    if (node.__r204Attached || node.__nativeProps) return;
-    node.__r204Attached = true;
     const owner = node.parentElement;
-    if (!owner) return;
+    if (!owner || owner.__internalInstanceHandle) return;
     const baseProps = { markdown: String(children), contextMenuItems: [], onContextMenuItemPress: undefined };
     const canonical = {
       publicInstance: {
@@ -104,23 +98,12 @@ export const Markdown = ({ children }) => {
       viewConfig: { validAttributes: { contextMenuItems: true, onContextMenuItemPress: true } },
       currentProps: baseProps,
     };
-    // R204: real native Fabric exposes one host fiber per Markdown view under the message subtree.
-    // This DOM double keeps a linked list of host fibers on the nearest plugin message root view so
-    // nested/multiple Markdown segments in one rich message are all discoverable by attachSelectionMenu.
-    let rootEl = owner;
-    while (rootEl.parentElement && !rootEl.parentElement.hasAttribute('data-native-message-id')) rootEl = rootEl.parentElement;
-    let state = rootEl.__nativeProbeState;
-    if (!state) {
-      const probe = { return: null, child: null, stateNode: {} };
-      const root = { stateNode: {} }; root.stateNode.current = root;
-      probe.return = root;
-      state = rootEl.__nativeProbeState = { probe, lastHost: null };
-      rootEl.__internalInstanceHandle = probe;
-    }
-    const hostFiber = { memoizedProps: baseProps, stateNode: { canonical }, child: null, sibling: null, return: state.probe };
-    if (state.lastHost) state.lastHost.sibling = hostFiber;
-    else state.probe.child = hostFiber;
-    state.lastHost = hostFiber;
+    const hostFiber = { memoizedProps: baseProps, stateNode: { canonical }, child: null, sibling: null };
+    const probe = { return: null, child: hostFiber, stateNode: {} };
+    hostFiber.return = probe;
+    const root = { stateNode: {} }; root.stateNode.current = root;
+    probe.return = root;
+    owner.__internalInstanceHandle = probe;
     node.__canonical = canonical;
   };
   return <div ref={attach} data-markdown="true" style={{ color: theme.colors.foreground }}>{renderMarkdownBlocks(children)}</div>;
@@ -317,10 +300,7 @@ export function BottomSheetScope({ children, windowHeight = 800 }) {
     </div>
   </ScrollRegisterContext.Provider>;
 }
-export const Modal = ({ open, visible, title, children, onRequestClose }) => {
-  const shown = open !== undefined ? open : visible === true;
-  return shown ? createPortal(<div role="dialog" aria-modal="true" aria-label={title} data-testid="native-modal" onClick={event => { if (event.target === event.currentTarget && typeof onRequestClose === 'function') onRequestClose(); }}>{children}</div>, document.body) : null;
-};
+export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style, multiline, scrollEnabled }) => {
   const ref = useRef(null);
@@ -624,22 +604,10 @@ function nativeRequirementRpc(input) {
 window.nativeCallGoalRpc = nativeGoalRpc;
 window.nativeCallRequirementRpc = nativeRequirementRpc;
 window.nativeRequirementDoc = nativeReqDoc;
-// R204: position-only main-chat image RPC double. Production client sends only {agentId,messageId,occurrence}.
-const nativeChatImages = new Map();
-window.nativeChatImageCalls = [];
-window.nativeSeedChatImage = (messageId, occurrence, response, agentId = 'a1') => {
-  nativeChatImages.set(agentId + '|' + messageId + '|' + occurrence, response);
-};
-window.nativeResetChatImages = () => { nativeChatImages.clear(); window.nativeChatImageCalls = []; };
-async function nativeChatImageRpc(input) {
-  window.nativeChatImageCalls.push(JSON.parse(JSON.stringify(input)));
-  return nativeChatImages.get(input?.agentId + '|' + input?.messageId + '|' + input?.occurrence) ?? { ok: false, code: 'NOT_FOUND' };
-}
 // 统一入口的目标/需求面板经 useRpc 调宿主（派单 79 起原生夹具真实挂载目标面板，派单 83 起需求面板同型）。
 export const useRpc = contract => async input => {
   if (contract.name === 'session-workbench.goal.control') return nativeGoalRpc(input);
   if (contract.name === 'requirement-checklist.control') return nativeRequirementRpc(input);
-  if (contract.name === 'session-workbench.chat.timeline.image.read') return nativeChatImageRpc(input);
   return client.rpc(contract, input);
 };
 
@@ -753,7 +721,7 @@ export function PluginMessage({ text, messageId }) {
   useRevision();
   const Renderer = renderers[0]?.Component;
   if (!Renderer) return null;
-  return <div data-native-message-id={messageId}><Renderer agentId="a1" host={hostProps} layout={layout} theme={theme} timestamp={new Date()} item={{ type: 'plugin', kind: 'chat-annotations', version: 1, data: { messageId, text } }} /></div>;
+  return <Renderer agentId="a1" host={hostProps} layout={layout} theme={theme} timestamp={new Date()} item={{ type: 'plugin', kind: 'chat-annotations', version: 1, data: { messageId, text } }} />;
 }
 export function ManualScreenHost() {
   useRevision();
@@ -807,11 +775,8 @@ if (pageParams.get('workbench') === 'goal') {
 } else {
   window.stopNativeAnnotations = contribute(client);
   function App() {
-    const [extra, setExtra] = React.useState([]);
-    window.nativeSetExtraMessages = list => setExtra(Array.isArray(list) ? list : []);
     return <>
       <PluginMessage messageId="m1" text="历史回复的第一段内容。" />
-      {extra.map(message => <PluginMessage key={message.messageId} messageId={message.messageId} text={message.text} />)}
       <Pills />
       <ManualScreenHost />
     </>;
@@ -971,117 +936,6 @@ try {
     assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);
   });
   await page.close();
-
-  // ---- R204: main-chat local design images on the native mobile renderer (real Edge + real RN-style component paths) ----
-  {
-    const richPage = await openPage();
-    const SMALL_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-    const richText = [
-      '主聊天设计图：',
-      '![移动端首页设计稿](file:///C:/Users/designer/r204-design-a.png)',
-      '两图之间的说明段落',
-      '![第二张设计稿](C:/Users/designer/r204-design-b.png)',
-      '```md',
-      '![代码块伪图](C:/repo/fake-code.png)',
-      '```',
-      '行内 `![行内伪图](C:/repo/fake-inline.png)` 保持原文',
-      '    ![缩进代码伪图](C:/repo/fake-indented.png)',
-      '- 外层列表\n  - 内层列表\n\n    ```md\n    ![列表围栏伪图](C:/repo/fake-list-fence.png)\n    ```',
-      '> ```md\n> ![引用围栏伪图](C:/repo/fake-blockquote-fence.png)\n> ```',
-      '行内跨行 `开始\n![跨行行内伪图](C:/repo/fake-multiline-code.png)\n结束` 保持原文',
-      '<pre>\n![pre块伪图](C:/repo/fake-pre.png)\n</pre>',
-      '结尾远程图 ![远程图](https://example.com/remote.png) 保持 Markdown',
-    ].join('\n\n');
-    await check('R204 原生 Edge：主聊天含本地图消息走真实 Message/ChatRichMarkdown 显示两张可点击缩略图，RPC 只传 {agentId,messageId,occurrence}，代码/远程图不误判', async () => {
-      await richPage.page.evaluate(({ richText, png }) => {
-        window.nativeResetChatImages();
-        window.nativeSeedChatImage('m-rich', 0, { ok: true, mime: 'image/png', byteLength: 68, base64: png });
-        window.nativeSeedChatImage('m-rich', 1, { ok: true, mime: 'image/png', byteLength: 68, base64: png });
-        window.nativeSetExtraMessages([
-          { messageId: 'm-rich', text: richText },
-          { messageId: 'm-plain', text: '普通无图消息 ![remote](https://example.com/a.png)' },
-          { messageId: 'm-code-only', text: '```\n![fake](C:/repo/a.png)\n```' },
-        ]);
-      }, { richText, png: SMALL_PNG_B64 });
-      await richPage.page.waitForSelector('[data-testid="chat-image-m-rich-0"]', { state: 'visible' });
-      await richPage.page.waitForSelector('[data-testid="chat-image-m-rich-1"]', { state: 'visible' });
-      await richPage.page.waitForFunction(() => document.querySelectorAll('[data-testid^="chat-image-m-rich-"]').length === 2);
-      const calls = await richPage.page.evaluate(() => window.nativeChatImageCalls);
-      assert.deepEqual(calls, [
-        { agentId: 'a1', messageId: 'm-rich', occurrence: 0 },
-        { agentId: 'a1', messageId: 'm-rich', occurrence: 1 },
-      ]);
-      assert.ok(!JSON.stringify(calls).includes('designer'));
-      assert.ok(!JSON.stringify(calls).includes('C:/'));
-      const state = await richPage.page.evaluate(() => {
-        const rich = document.querySelector('[data-native-message-id="m-rich"]');
-        return {
-          rich: !!rich,
-          firstImgSrc: rich?.querySelector('img[alt="移动端首页设计稿"]')?.getAttribute('src') ?? '',
-          secondImgAlt: rich?.querySelector('img[alt="第二张设计稿"]')?.getAttribute('alt') ?? '',
-          richText: rich?.innerText ?? '',
-          richMarkdowns: rich?.querySelectorAll('[data-markdown]').length ?? 0,
-          plainWrapper: !!document.querySelector('[data-native-message-id="m-plain"] [data-testid="chat-rich-markdown-m-plain"]'),
-          plainImages: document.querySelectorAll('[data-native-message-id="m-plain"] [data-testid^="chat-image-"]').length,
-          plainMarkdown: document.querySelectorAll('[data-native-message-id="m-plain"] [data-markdown]').length,
-          codeOnlyImages: document.querySelectorAll('[data-native-message-id="m-code-only"] [data-testid^="chat-image-"]').length,
-          codeOnlyKeepsFenceText: (document.querySelector('[data-native-message-id="m-code-only"]')?.innerText ?? '').includes('![fake](C:/repo/a.png)'),
-          legacyM1Rich: !!document.querySelector('[data-native-message-id="m1"] [data-testid="chat-rich-markdown-m1"]'),
-          legacyM1Markdown: document.querySelectorAll('[data-native-message-id="m1"] [data-markdown]').length,
-        };
-      });
-      assert.equal(state.rich, true);
-      assert.ok(state.firstImgSrc.startsWith('data:image/png;base64,') || state.firstImgSrc.startsWith('blob:'), state.firstImgSrc.slice(0, 40));
-      assert.equal(state.secondImgAlt, '第二张设计稿');
-      assert.ok(state.richText.includes('主聊天设计图：'));
-      assert.ok(state.richText.includes('两图之间的说明段落'));
-      assert.ok(state.richText.includes('结尾远程图'));
-      assert.equal(state.richMarkdowns, 3, '两张本地图前后三个普通文本段各交 Markdown，图片语法不泄漏成原始路径文本');
-      assert.ok(!state.richText.includes('r204-design-a.png'));
-      assert.ok(!state.richText.includes('r204-design-b.png'));
-      assert.equal(state.plainWrapper, false, '无本地图普通消息零额外 wrapper');
-      assert.equal(state.plainImages, 0);
-      assert.equal(state.plainMarkdown, 1);
-      assert.equal(state.codeOnlyImages, 0, '代码块内伪图绝不渲染为图片');
-      assert.equal(state.codeOnlyKeepsFenceText, true);
-      assert.equal(state.legacyM1Rich, false, '无图历史消息保持原 Markdown 路径');
-      assert.equal(state.legacyM1Markdown, 1);
-      assert.equal(await richPage.page.evaluate(() => window.nativeChatImageCalls.length), 2, '代码/远程图不额外触发取图 RPC');
-      assert.equal(richPage.page.url().includes('m-rich'), false);
-    });
-    await check('R204 原生 Edge：点击主聊天缩略图弹出真实 QaImageLightbox，放大到 125% 后关闭回到原消息；无图消息仍可保持既有选区批注注入', async () => {
-      await richPage.page.getByRole('button', { name: '查看大图：移动端首页设计稿', exact: true }).click();
-      await richPage.page.waitForSelector('[data-testid="qa-image-lightbox"]', { state: 'visible' });
-      assert.equal(await richPage.page.locator('[data-testid="qa-image-lightbox"] img[alt="移动端首页设计稿"]').count(), 1);
-      assert.equal((await richPage.page.locator('[data-testid="qa-image-lightbox-zoom-percent"]').innerText()).trim(), '100%');
-      await richPage.page.getByRole('button', { name: '放大', exact: true }).click();
-      await richPage.page.waitForFunction(() => document.querySelector('[data-testid="qa-image-lightbox-zoom-percent"]')?.textContent?.trim() === '125%');
-      await richPage.page.getByRole('button', { name: '关闭大图预览', exact: true }).click();
-      await richPage.page.waitForSelector('[data-testid="qa-image-lightbox"]', { state: 'detached' });
-      assert.equal(await richPage.page.locator('[data-native-message-id="m-rich"] [data-testid="chat-image-m-rich-0"]').count(), 1);
-      // attachSelectionMenu attaches to every Markdown host inside the rich message too; selecting text there opens the annotation editor.
-      await richPage.page.waitForFunction(() => {
-        const nodes = Array.from(document.querySelectorAll('[data-native-message-id="m-rich"] [data-markdown]'));
-        return nodes.length > 0 && nodes.some(node => node.__nativeProps?.contextMenuItems?.some(item => item.text === '批注'));
-      });
-      const attached = await richPage.page.evaluate(() => {
-        const nodes = Array.from(document.querySelectorAll('[data-native-message-id="m-rich"] [data-markdown]'));
-        return nodes.map(node => (node.__nativeProps?.contextMenuItems ?? []).some(item => item.text === '批注'));
-      });
-      assert.ok(attached.filter(Boolean).length >= 2, `含图消息的多个文本 Markdown 宿主仍需注入批注项: ${JSON.stringify(attached)}`);
-      await richPage.page.evaluate(() => {
-        const node = Array.from(document.querySelectorAll('[data-native-message-id="m-rich"] [data-markdown]')).find(n => n.__nativeProps?.onContextMenuItemPress);
-        const quote = '主聊天设计图';
-        node.__nativeProps.onContextMenuItemPress({ nativeEvent: { itemText: '批注', selectedText: quote, selectionStart: 0, selectionEnd: quote.length } });
-      });
-      await richPage.page.getByRole('textbox', { name: '批注问题' }).fill('含图消息的选区批注仍可用');
-      await richPage.page.getByRole('button', { name: '保存批注', exact: true }).click();
-      await richPage.page.waitForFunction(() => window.nativeAttachmentItems().some(item => item.text.includes('含图消息的选区批注仍可用') && item.text.includes('主聊天设计图')));
-      assert.equal(await richPage.page.locator('[data-native-message-id="m-rich"] [data-testid="chat-image-m-rich-0"]').count(), 1, '批注保存后图片渲染不丢');
-      assert.deepEqual(richPage.errors, []);
-      await richPage.page.close();
-    });
-  }
 
   // ---- private surface absent: silent degradation ----
   const absent = await openPage('?menu=absent');

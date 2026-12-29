@@ -3,7 +3,7 @@ import * as ReactNative from "react-native";
 import { Pressable, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { QA_IMAGE_READ_RPC_NAME, qaImageReadRpc, chatTimelineImageReadRpc, type ChatTimelineImageReadInput, type QaImageReadInput } from "../../shared/qa-contract.ts";
+import { QA_IMAGE_READ_RPC_NAME, qaImageReadRpc, type QaImageReadInput } from "../../shared/qa-contract.ts";
 import { createQaImageUri, revokeQaImageUri } from "./web.ts";
 
 /**
@@ -43,11 +43,6 @@ function isPinned(entry: CacheEntry): boolean {
 
 function cacheKeyOf(input: QaImageReadInput): string {
   return `${input.agentId}\u0000${input.topicId}\u0000${input.turnId}\u0000${input.block}\u0000${input.occurrence ?? 0}`;
-}
-
-/** R204：主聊天图片缓存键带命名空间前缀，绝不复用/污染 QA 图片键。 */
-function cacheKeyOfChat(input: ChatTimelineImageReadInput): string {
-  return `chat\u0000${input.agentId}\u0000${input.messageId}\u0000${input.occurrence}`;
 }
 
 function dropEntry(key: string, force = false): void {
@@ -134,21 +129,18 @@ export interface QaImageProps {
   onOpen?: (image: LoadedQaImage, input: QaImageReadInput) => void;
 }
 
-type LoadedImageState = { status: "loading" | "ready" | "error"; image?: LoadedQaImage; code?: string };
-
-function useLoadedImage(
-  key: string,
-  alt: string,
-  fileName: string | undefined,
-  deps: readonly unknown[],
-  read: () => Promise<any>,
-): LoadedImageState {
-  const readRef = useRef(read);
-  readRef.current = read;
-  const initial = imageCache.get(key);
-  const [state, setState] = useState<LoadedImageState>(initial
-    ? { status: "ready", image: { uri: initial.uri, mime: initial.mime, byteLength: initial.byteLength, alt: initial.alt, ...(initial.fileName ? { fileName: initial.fileName } : {}) } }
-    : { status: "loading" });
+export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, theme, compact, onOpen }: QaImageProps) {
+  const rpc = useRpc(qaImageReadRpc);
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+  const inputRef = useRef<QaImageReadInput>({ agentId, topicId, turnId, block: blockIndex, occurrence: 0, variant: "thumb" });
+  inputRef.current = { agentId, topicId, turnId, block: blockIndex, occurrence: 0, variant: "thumb" };
+  const key = cacheKeyOf(inputRef.current);
+  const cached = getCachedQaImage(inputRef.current);
+  const [state, setState] = useState<{ status: "loading" | "ready" | "error"; image?: LoadedQaImage; code?: string }>(cached ? { status: "ready", image: cached } : { status: "loading" });
+  const c = theme.colors;
+  const sm = theme.fontSize?.sm ?? 12;
+  const base = theme.fontSize?.base ?? 14;
 
   // 当前已挂载缩略图持有的 Blob URL 全程钉住；切换主题/卸载后才允许按 LRU 回收。
   useEffect(() => {
@@ -166,7 +158,7 @@ function useLoadedImage(
     setState({ status: "loading" });
     (async () => {
       try {
-        const res: any = await readRef.current();
+        const res: any = await rpcRef.current(inputRef.current);
         if (cancelled) return;
         if (!res || res.ok !== true) {
           setState({ status: "error", code: typeof res?.code === "string" ? res.code : "NOT_FOUND" });
@@ -180,22 +172,9 @@ function useLoadedImage(
       }
     })();
     return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, alt, fileName, ...deps]);
-  return state;
-}
+  }, [agentId, topicId, turnId, blockIndex, alt, fileName, key]);
 
-function ImageFrameState({ state, label, kindPrefix, idSuffix, theme, compact, onOpen }: {
-  state: LoadedImageState;
-  label: string;
-  kindPrefix: string;
-  idSuffix: string;
-  theme: PluginTheme;
-  compact?: boolean;
-  onOpen?: (image: LoadedQaImage) => void;
-}) {
-  const c = theme.colors;
-  const sm = theme.fontSize?.sm ?? 12;
+  const label = alt?.trim().length ? alt.trim() : "图片";
   const maxW = compact ? 220 : 280;
   const height = compact ? 132 : 158;
   const frameStyle = {
@@ -207,13 +186,13 @@ function ImageFrameState({ state, label, kindPrefix, idSuffix, theme, compact, o
     const content = RNImage
       ? <RNImage source={{ uri: image.uri }} style={{ width: "100%", height: "100%" }} resizeMode="cover" accessibilityLabel={label} />
       : <Text style={{ color: c.foregroundMuted, fontSize: sm }}>{label}</Text>;
-    if (!onOpen) return <View testID={`${kindPrefix}-${idSuffix}`} style={frameStyle}>{content}</View>;
+    if (!onOpen) return <View testID={`qa-image-${turnId}-${blockIndex}`} style={frameStyle}>{content}</View>;
     return (
       <Pressable
-        testID={`${kindPrefix}-${idSuffix}`}
+        testID={`qa-image-${turnId}-${blockIndex}`}
         accessibilityRole="button"
         accessibilityLabel={`查看大图：${label}`}
-        onPress={() => onOpen(image)}
+        onPress={() => onOpen(image, { ...inputRef.current, variant: "full" })}
         style={({ pressed }) => ({ ...frameStyle, opacity: pressed ? 0.85 : 1 })}
       >
         {content}
@@ -222,7 +201,7 @@ function ImageFrameState({ state, label, kindPrefix, idSuffix, theme, compact, o
   }
   if (state.status === "error") {
     return (
-      <View testID={`${kindPrefix}-error-${idSuffix}`} style={frameStyle}>
+      <View testID={`qa-image-error-${turnId}-${blockIndex}`} style={frameStyle}>
         <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, textAlign: "center", paddingHorizontal: 10 }}>
           {ERROR_LABEL[state.code ?? ""] ?? "图片不可用"}
         </Text>
@@ -231,65 +210,9 @@ function ImageFrameState({ state, label, kindPrefix, idSuffix, theme, compact, o
     );
   }
   return (
-    <View testID={`${kindPrefix}-loading-${idSuffix}`} style={frameStyle}>
+    <View testID={`qa-image-loading-${turnId}-${blockIndex}`} style={frameStyle}>
       <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>图片加载中…</Text>
     </View>
-  );
-}
-
-export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, theme, compact, onOpen }: QaImageProps) {
-  const rpc = useRpc(qaImageReadRpc);
-  const rpcRef = useRef(rpc);
-  rpcRef.current = rpc;
-  const input: QaImageReadInput = { agentId, topicId, turnId, block: blockIndex, occurrence: 0, variant: "thumb" };
-  const key = cacheKeyOf(input);
-  const state = useLoadedImage(key, alt, fileName, [agentId, topicId, turnId, blockIndex], () => rpcRef.current(input));
-  const label = alt?.trim().length ? alt.trim() : "图片";
-  return (
-    <ImageFrameState
-      state={state}
-      label={label}
-      kindPrefix="qa-image"
-      idSuffix={`${turnId}-${blockIndex}`}
-      theme={theme}
-      compact={compact}
-      onOpen={onOpen ? image => onOpen(image, { ...input, variant: "full" }) : undefined}
-    />
-  );
-}
-
-export interface ChatTimelineImageProps {
-  agentId: string;
-  messageId: string;
-  occurrence: number;
-  alt: string;
-  theme: PluginTheme;
-  compact?: boolean;
-  onOpen?: (image: LoadedQaImage) => void;
-}
-
-/**
- * R204 主聊天本地设计图缩略图：复用 QaImage 同一套 LRU 缓存（32 张 / 80 MiB）、引用钉住、
- * 安全错误降级与尺寸；客户端只经新 RPC 传 { agentId, messageId, occurrence }，永不传路径。
- */
-export function ChatTimelineImage({ agentId, messageId, occurrence, alt, theme, compact, onOpen }: ChatTimelineImageProps) {
-  const rpc = useRpc(chatTimelineImageReadRpc);
-  const rpcRef = useRef(rpc);
-  rpcRef.current = rpc;
-  const input: ChatTimelineImageReadInput = { agentId, messageId, occurrence };
-  const key = cacheKeyOfChat(input);
-  const state = useLoadedImage(key, alt, undefined, [agentId, messageId, occurrence], () => rpcRef.current(input));
-  const label = alt?.trim().length ? alt.trim() : "图片";
-  return (
-    <ImageFrameState
-      state={state}
-      label={label}
-      kindPrefix="chat-image"
-      idSuffix={`${messageId}-${occurrence}`}
-      theme={theme}
-      compact={compact}
-      onOpen={onOpen}
-    />
   );
 }
 

@@ -212,8 +212,6 @@ describe("胶囊注册与清理", () => {
       "addScreen", "addCommandCenterItem",
       "addSlashCommand",
       "addTimelineRenderer", "addTimelineTransformer",
-      // R204：桌面 Web 主聊天本地设计图安全渲染 renderer + transformer（仅已完成且含本地图消息）。
-      "addTimelineRenderer", "addTimelineTransformer",
       "addAction", "addKeybinding",
     ]);
     const contribution = pills.find(pill => pill.id === "requirement-checklist");

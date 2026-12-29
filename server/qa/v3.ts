@@ -16,16 +16,13 @@ import {
   assertQaDocSize, assertStagedDocSize, deriveQaTitle, deriveReview, effectiveReviewOfDoc, newQaDoc, newStagedDoc,
   newQaOutboxDoc, normalizeQaTitle, parseQaDocStrict, parseQaFollowupMessageId, parseQaOutboxDocStrict, parseQaStagedDocStrict, qaCardIdSchema, qaControlInputSchema,
   qaDocSchema, qaFollowupMessageId, qaImageReadInputSchema, qaMarkInputKey, qaMarkTopicInputSchema, qaStagedDocSchema,
-  chatTimelineImageReadInputSchema,
   qaOutboxDocSchema, qaOutboxJobSchema, qaOutboxRecoverySchema, qaSubmitBatchInputSchema, qaTitleSchema, qaTopicIdSchema, qaTurnIdSchema, buildQaMarkPrompt,
   newQaStateDoc, parseQaStoredProjection, projectQaStateDoc, serializeQaPublicDoc, slimQaOutboxSentJob, validateWorkingQaDoc,
   qaOutboxFollowTextHash, qaOutboxRecoveryIntentHash,
   type EffectiveReview, type QaControlInput, type QaControlOutput, type QaDoc, type QaImageReadInput, type QaImageReadOutput,
-  type ChatTimelineImageReadInput,
   type QaMarkTopicInput, type QaOutboxDoc, type QaOutboxJob, type QaOutboxRecovery, type QaOutboxTopicEffect, type QaStagedDoc, type QaStagedMark, type QaRenderedRound, type QaTopic, type QaTopicMeta, type QaErrorCode, type QaStateDoc,
 } from "../../shared/qa-contract.ts";
-import { qaImageReadRpc, qaControlRpc, chatTimelineImageReadRpc } from "../../shared/qa-contract.ts";
-import { splitMarkdownLocalImageBlocks } from "../../shared/markdown-local-images.ts";
+import { qaImageReadRpc, qaControlRpc } from "../../shared/qa-contract.ts";
 import { sanitizeText } from "../../shared/sanitize.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import { resolvePaseoHome } from "../paseo-home.ts";
@@ -3646,74 +3643,6 @@ export function createQaV3Handlers(options: QaV3Options) {
     return await readSafeRasterImage({ path: decoded.path, roots: trustedQaImageRoots(cwd, trustedImageHome) });
   };
 
-  /* ------------------------- RPC: main-chat local image read ------------------------- */
-
-  /**
-   * R204: locate an authoritative assistant_message by messageId through the SAME official
-   * agents.ref(agentId).timeline.refetch path used by QA turn reading. Newest pages first; bounded
-   * backward pagination; any malformed/error page fails closed. Client never supplies a path.
-   */
-  const readChatAssistantText = async (agentId: string, messageId: string): Promise<string | null> => {
-    const paseo = paseoRef;
-    if (!paseo) return null;
-    let timeline: any;
-    try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
-    if (!timeline || typeof timeline.refetch !== "function") return null;
-    const findText = (entries: readonly unknown[]): string | null => {
-      for (let index = entries.length - 1; index >= 0; index -= 1) {
-        const entry = entries[index] as any;
-        const item = entry?.item;
-        if (item && typeof item === "object" && item.type === "assistant_message"
-          && item.messageId === messageId && typeof item.text === "string") return item.text;
-      }
-      return null;
-    };
-    let options: { direction: "tail" | "before"; cursor?: unknown; limit: number } = { direction: "tail", limit: 200 };
-    const seenCursors = new Set<string>();
-    for (let page = 0; page < 50; page += 1) {
-      let response: any;
-      try { response = await timeline.refetch(options); } catch { return null; }
-      const payload = response?.payload ?? response;
-      if (!payload || typeof payload !== "object" || !Array.isArray(payload.entries)) return null;
-      const found = findText(payload.entries);
-      if (found !== null) return found;
-      if (payload.hasOlder !== true) break;
-      const cursor = payload.startCursor;
-      if (!cursor || typeof cursor !== "object") break;
-      let cursorKey: string;
-      try { cursorKey = JSON.stringify(cursor); } catch { break; }
-      if (seenCursors.has(cursorKey)) break;
-      seenCursors.add(cursorKey);
-      options = { direction: "before", cursor, limit: 200 };
-    }
-    return null;
-  };
-
-  /**
-   * R204 main-chat local design image RPC: input is strictly { agentId, messageId, occurrence }.
-   * Re-reads the authoritative assistant_message server-side, takes the occurrence-th local raster
-   * image target via the shared Markdown splitter (code blocks/inline code excluded), then reuses the
-   * complete server/qa/images.ts security pipeline (decode + realpath trusted roots + regular file +
-   * raster magic PNG/JPEG/GIF/WebP + ≤4 MiB). Old qaImageReadRpc is untouched and fully compatible.
-   */
-  const chatImageRead = async (rawInput: ChatTimelineImageReadInput, _context: PluginHandlerContext): Promise<QaImageReadOutput> => {
-    if (disposed) return { ok: false, code: "NOT_FOUND" };
-    const parsed = chatTimelineImageReadInputSchema.safeParse(rawInput);
-    if (!parsed.success) return { ok: false, code: "NOT_FOUND" };
-    const input = parsed.data;
-    let snap: { agent: LiveAgent; metadata: Record<string, unknown> } | null;
-    try { snap = await refreshAgent(input.agentId); } catch { return { ok: false, code: "NOT_FOUND" }; }
-    if (!snap || snap.agent.id !== input.agentId) return { ok: false, code: "NOT_FOUND" };
-    const text = await readChatAssistantText(input.agentId, input.messageId);
-    if (text === null) return { ok: false, code: "NOT_FOUND" };
-    const image = splitMarkdownLocalImageBlocks(text).find(part => part.kind === "image" && part.occurrence === input.occurrence);
-    if (!image || image.kind !== "image") return { ok: false, code: "NOT_FOUND" };
-    const decoded = decodeLocalImageDestination(image.destination);
-    if (!decoded.ok) return { ok: false, code: "NOT_ALLOWED" };
-    const cwd = typeof snap.agent.cwd === "string" && snap.agent.cwd.length > 0 ? snap.agent.cwd : undefined;
-    return await readSafeRasterImage({ path: decoded.path, roots: trustedQaImageRoots(cwd, trustedImageHome) });
-  };
-
   /* ------------------------------- wiring / dispose ------------------------------- */
 
   /** R162：仅交互式顶层根会话附着 mark_qa_topic 与精简规范；与 request_user_choices 同口径，执行前另有实时硬拦截。 */
@@ -3777,7 +3706,7 @@ export function createQaV3Handlers(options: QaV3Options) {
   );
 
   return {
-    bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, chatImageRead, recoverAll, recoverAgent, startRecovery, dispose,
+    bind, stageChoice, stageMark, openBefore, resolveStaged, reconcileChoices, augmentSingleChoiceSubmitStageOne, onTurnBefore, onTurnAfter, archiveAfter, control, imageRead, recoverAll, recoverAgent, startRecovery, dispose,
     _internal: {
       normalizeForNow,
       evictProcessed,
@@ -3798,7 +3727,6 @@ export function createQaV3Server(server: PluginServerContext, options: QaV3Optio
   const offArchive = server.addHook("agent.archive.after", handlers.archiveAfter as any);
   server.handle(qaControlRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.control(input as any, context); });
   server.handle(qaImageReadRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.imageRead(input as any, context); });
-  server.handle(chatTimelineImageReadRpc, async (input, context) => { await handlers.bind(context.paseo); return handlers.chatImageRead(input as any, context); });
   return async () => {
     for (const unhook of unhooks) unhook();
     offAfter(); offArchive();

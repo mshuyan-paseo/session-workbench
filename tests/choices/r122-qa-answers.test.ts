@@ -703,7 +703,7 @@ test("R122-S07 子会话硬拦截（执行前实时核验）：五类子会话�
   }
 });
 
-test("R122/R204 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 工具与规范，cleanup 完整解除（共 15 个 RPC/订阅）", async () => {
+test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 工具与规范，cleanup 完整解除（共 10 个 RPC/订阅）", async () => {
   const hooks = new Map<string, (...args: any[]) => any>();
   const handlerNames: string[] = [];
   const removed: string[] = [];
@@ -740,11 +740,9 @@ test("R122/R204 统一入口接线：root contribute 注册 QA RPC、链路附�
     // R145：新增 session-workbench.qa.control + session-workbench.qa.image.read；旧 qa-answers 控制 RPC 保留兼容。
     assert.ok(handlerNames.includes("session-workbench.qa.control"), `统一入口必须注册问答 v3 控制 RPC: ${handlerNames.join(",")}`);
     assert.ok(handlerNames.includes("session-workbench.qa.image.read"), `统一入口必须注册安全图片读取 RPC: ${handlerNames.join(",")}`);
-    // R204：主聊天本地设计图安全取图专用 RPC（仅位置输入，与旧 QA 取图 RPC 并存兼容）。
-    assert.ok(handlerNames.includes("session-workbench.chat.timeline.image.read"), `统一入口必须注册主聊天安全图片读取 RPC: ${handlerNames.join(",")}`);
     // R193 契约更新依据：新增 mobile.keyboard.beacon 信标 RPC（13→14）；设置 schema 新增唯一默认 false 开关
     // keyboardBeacon（additive 默认值字段；方案A为原生无条件完整实现、无开关）。R186 旧开关退役语义保留：askWithoutCardGuard 仍被安全忽略。
-    assert.equal(handlerNames.length, 15, `R204 新增主聊天取图 RPC 后共 15 个 RPC/订阅: ${handlerNames.join(",")}`);
+    assert.equal(handlerNames.length, 14, `R193 新增键盘信标后共 14 个 RPC/订阅: ${handlerNames.join(",")}`);
     assert.equal(settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
     assert.deepEqual(settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关");
