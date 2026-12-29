@@ -2,6 +2,12 @@
 
 ## Unreleased（R221 Wave 2A，版本保持 `0.8.21`，仅特性分支 `feat/r221-0230-wave2a`）
 
+### R221 R4 唯一必修 R4-M01 根治收口：已结案旧回合退出 null 候选池，严禁实时 inputKey 连坐新鲜同输入项（基于 `ad6a932749` 普通追加）
+
+- **候选池不变量**：`recoverNullDrafts` 构造候选前查 `archive.isTurnAccounted` 与 `journal.terminalTurns`；已 `committed/ignored` 且无待收口 terminal 的旧回合直接跳过，不再参与按实时 `inputKey` 的 null 草稿/mark 配对，历史超龄孤儿自然落入 `cleanupExpired()` 按 TTL 清理。
+- **对象冻结快照**：仅 `finalizeRememberedTerminal` 按显式 turnId/冻结 IDs 清理并 markIgnored/清 terminal，`recoverNullDrafts` 不做任何实时配对删除；第二轮旧回合已结案且无 terminal，新鲜同输入 c-2/qm-2 完好。
+- **旧字符串一次性迁移**：仅首轮 terminal 仍为纯字符串且未结案 ignored 时，按同 inputKey 旧 completed call 计数从当前 null 项中取 `createdAt` 最旧者（并列按 ID、总数不超过旧调用数）清理，随即 markIgnored 并删 terminal；第二轮已结案退出候选池，不再触碰同输入新鲜项。生产仅改 `server/qa/v3.ts`，矩阵 4 组合×连续两轮 `recoverAll()` + 已 ignored 超 TTL 场景先红后绿。
+
 ### R221 R3 极速终末收口：修复 R3-M01 外层5s漏传结算模式 + 收口 R3-S01 旧字符串 null 孤儿（基于 `2a756c588d` 普通追加）
 
 - **R3-M01**：`RequirementService.live` 外层 5s `withAbortableIoTimeout` 透传 `awaitSettlementOnTimeout`；`probeRequirementChildren` 链路内目录 `hosts.list({signal})`、`acquireRemoteProbeClient`、本机/远端 `agents.list` 全部统一接收 outerSignal 与结算模式；`recordAuthoritativeRemoteHosts`/`evaluateRemoteWait`/`probeRemoteHostChildrenDetailed` 增加可选结算参数且默认 false 保留既有硬超时。全仓最终 remote-probe 8 处超时全为可 abort 包装，无 withIoTimeout 残留；剩余 delivery/engine 10 处硬超时为长命引擎内部句柄，不在 legacy 探针结算链路。legacy 6000ms 忽略 signal（含 hosts.list 超出外层 5s 预算）外层与内层统一等待真实结算后仍按超时降级 `coverage.complete=false/timedOut=true`、pendingAtReturn=0、abortedAtReturn=1、零作用域错误；0.23 servicePaseo 仍硬超时返回不挂死。

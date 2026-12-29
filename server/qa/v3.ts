@@ -1605,31 +1605,65 @@ export function createQaV3Handlers(options: QaV3Options) {
       arr.push(e);
       byTurn.set(tid, arr);
     }
-    const candidates = new Map<string, { list: unknown[]; draftIds: string[]; markIds: string[] }>();
+    const journal = await archive.loadJournal(agentId);
+    // R221 R4-M01: only the oldest currently staged null items that exactly match old completed
+    // calls may be migrated ONCE for a legacy plain-string terminal record. Never use this for
+    // already-settled turns or object snapshots (whose frozen ID sets are authoritative).
+    const oldestPairedIds = <T extends { createdAt: number; inputKey: string }>(
+      items: readonly T[],
+      calls: readonly { inputKey: string }[],
+      idOf: (item: T) => string,
+    ): string[] => {
+      if (items.length === 0 || calls.length === 0) return [];
+      const remaining = new Map<string, number>();
+      for (const call of calls) remaining.set(call.inputKey, (remaining.get(call.inputKey) ?? 0) + 1);
+      const sorted = [...items].sort((a, b) => a.createdAt - b.createdAt || idOf(a).localeCompare(idOf(b)));
+      const selected: string[] = [];
+      for (const item of sorted) {
+        const left = remaining.get(item.inputKey) ?? 0;
+        if (left <= 0) continue;
+        remaining.set(item.inputKey, left - 1);
+        selected.push(idOf(item));
+        if (selected.length >= calls.length) break;
+      }
+      return selected;
+    };
+    const candidates = new Map<string, { list: unknown[]; legacyStringUnsettled: boolean }>();
     for (const [tid, list] of byTurn) {
+      let accounted: { committed: boolean; ignored: boolean } = { committed: false, ignored: false };
+      try { accounted = await archive.isTurnAccounted(agentId, tid); } catch { /* non fatal; attemptFinalize rechecks */ }
+      const terminal = journal?.terminalTurns?.[tid];
+      // Core R4 invariant: a settled old turn with no terminal record still to finalize exits the
+      // candidate pool entirely. Its completed calls can no longer absorb fresh same-input null
+      // drafts/marks; any historical expired null orphans fall through to cleanupExpired() below.
+      if ((accounted.committed || accounted.ignored) && terminal === undefined) continue;
       const turn = extractTurnContext(list, tid);
       const draftPairs = pairDraftsWithCalls(nullDrafts, turn.completedChoiceCalls);
       const markPairs = pairMarksWithCalls(nullMarks, turn.completedQaMarks);
       if (draftPairs.length > 0 || markPairs.length > 0) {
         candidates.set(tid, {
           list,
-          draftIds: draftPairs.map(pair => pair.draft.cardId),
-          markIds: markPairs.map(pair => pair.mark.markId),
+          legacyStringUnsettled: typeof terminal === "string" && !accounted.committed && !accounted.ignored,
         });
       }
     }
     if (candidates.size === 1) {
       const [tid, matched] = [...candidates.entries()][0]!;
-      const { list, draftIds, markIds } = matched;
+      const { list } = matched;
       const outcome = await attemptFinalize(agentId, tid, "completed", { recovery: true, entriesOverride: list, entriesComplete: true });
       if (outcome.status === "ignored") {
-        // R221 R3-S01: legacy terminal string records have no frozen ID snapshot, so an ignored
-        // old failed/canceled turn can still have its confirmed null-attributed orphan paired to
-        // completed calls in that turn. Clean ONLY those paired null items; never sweep unrelated
-        // fresh null drafts/marks that merely happen to exist during recovery.
-        if (draftIds.length > 0 || markIds.length > 0) {
-          await discardDraftsForTurn(agentId, null, draftIds, false, markIds);
-          warn("已清理归属已忽略旧回合的无回合暂存草稿");
+        // R221 R4-M01: only a legacy plain-string terminal record observed as unsettled before this
+        // first finalization is eligible for one-time oldest-paired orphan migration. Frozen
+        // object snapshots are cleaned solely by finalizeRememberedTerminal using frozen IDs;
+        // already-ignored turns and all later recovery passes never delete live null items here.
+        if (matched.legacyStringUnsettled) {
+          const turn = extractTurnContext(list, tid);
+          const draftIds = oldestPairedIds(nullDrafts, turn.completedChoiceCalls, draft => draft.cardId);
+          const markIds = oldestPairedIds(nullMarks, turn.completedQaMarks, mark => mark.markId);
+          if (draftIds.length > 0 || markIds.length > 0) {
+            await discardDraftsForTurn(agentId, null, draftIds, false, markIds);
+            warn("已一次性迁移清理旧字符串终态遗留的无回合暂存草稿");
+          }
         }
         return;
       }
