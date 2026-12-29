@@ -3793,7 +3793,14 @@
   - `tests/qa/r208-baseline-contract.test.ts` :: `R208 先红后绿黑盒：共享保守识别器存在且可识别本地栅格、排除代码伪图`
   - `tests/qa/r208-baseline-contract.test.ts` :: `R208 先红后绿黑盒：并列 RPC 契约存在、严格三键、只允许 index 0..7、不复活旧名`
   - `tests/qa/r208-baseline-contract.test.ts` :: `R208 先红后绿黑盒：服务端 handler 工厂存在，旧 QA 图片 reader 仅行为保持重导出`
-- 说明：版本/锁文件/manifest/发布脚本/受保护文件相对基线零 diff；零新增依赖；不安装、不重载、不合入 main/dev、不发版。真实 Edge 截图只验证实际生产组件渲染与交互；测试外围简单 host 容器不是真实 Paseo 外壳，未验证真实归档/关闭/长历史/原生真机手势。
+  - `tests/r208-chat-image-strip-browser.mjs` :: `Web timeline shell：仅完成且有候选的 assistant_message 被认领，原文原样、streaming/无候选/停止均不碰`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `桌面真实Edge：3张88×64白瓦片+1px边+radius10，仅发起3次RPC，不显示“刚刚/本地附图”示意chrome`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `真实灯箱：点击第1张打开现行QaImageLightbox，390×844白底控件44+完整截图，点×关闭`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `手机真实Edge：5张72×56、gap8、strip可横滑，最后一张仅露约38/72，页面根无横溢`
+  - `tests/r208-chat-image-strip-browser.mjs` :: `状态真实Edge同屏：灰色三点加载、TOO_LARGE不可点灰格、+3幽灵格不发第9次请求、NOT_FOUND隐藏空槽/全失败整条消失`
+  - `tests/r208-web-strip-compare-browser.mjs` :: `R208 real-Edge A/B: original host renderer == public Markdown shell DOM/innerText/geometry; click/select/Ctrl+C identical`
+  - `tests/r208-web-strip-compare-browser.mjs` :: `R208 real-Edge transition: streaming original -> completed shell, every rAF frame body-stable, public Markdown exactly once with raw full string`
+- 说明：版本/锁文件/manifest/发布脚本/受保护文件相对基线零 diff；零新增依赖；不安装、不重载、不合入 main/dev、不发版。为让 REQ-101 的两个真实 Edge 脚本进入官方发版门禁，`package.json` 仅追加 `test:r208-chat-image-strip-browser`、`test:r208-web-strip-compare-browser` 两条测试脚本并接到 `verify:ui` 末尾（17→19），版本、依赖与其他脚本零改；测试所需三张已批准示意设计稿作为 PNG 夹具打包在 `tests/fixtures/r208/`，runner 不依赖仓外 mockup。真实 Edge 截图验证实际生产组件与受控富 Markdown 宿主；测试外围简单 host 容器不是完整真实 Paseo 外壳，未验证真实归档/关闭/长历史/原生真机手势。
 
 ## 需求变更记录
 

@@ -29,7 +29,8 @@ const browser = await launchHeadlessChromium();
 let count = 0; const failures = [];
 async function check(name, fn) { try { await fn(); console.log(`PASS ${++count}: ${name}`); } catch (e) { failures.push(name); console.error(`FAIL: ${name}: ${String(e?.message || e).slice(0, 800)}`); } }
 const images = [];
-for (const f of ['login-draft.png','dashboard-draft.png','mobile-confirm-draft.png']) images.push((await readFile(resolve(root, '../mockup/assets', f))).toString('base64'));
+// Official verify:ui runners must be self-contained in the repo (no dependency on external mockup artifacts).
+for (const f of ['login-draft.png','dashboard-draft.png','mobile-confirm-draft.png']) images.push((await readFile(resolve(root, 'tests/fixtures/r208', f))).toString('base64'));
 const apple = { name: 'Apple Grouped Frost', appearance: 'light', colors: { surface0:'#f5f6f8',surface1:'#ffffff',surface2:'#f0f2f5',surface3:'#e1e5eb',surface4:'#cbd1dc',border:'#e4e7ec',foreground:'#171a1f',foregroundMuted:'#666d7a',accent:'#1f2937',accentForeground:'#ffffff',danger:'#b42318',success:'#177245',warning:'#9a6700' }, fontSize: { sm:12, base:14, lg:16 } };
 const ready = i => ({ ok:true, mime:'image/png', byteLength: Buffer.from(images[i % 3], 'base64').length, base64: images[i % 3] });
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });

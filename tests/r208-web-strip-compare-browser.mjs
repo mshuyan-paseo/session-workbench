@@ -33,7 +33,8 @@ const evidenceDir = process.env.R208_EVIDENCE_DIR?.trim() || join(tmpdir(), 'ses
 await mkdir(evidenceDir, { recursive: true });
 const browser = await launchHeadlessChromium();
 const images = [];
-for (const f of ['login-draft.png','dashboard-draft.png','mobile-confirm-draft.png']) images.push((await readFile(resolve(root, '../mockup/assets', f))).toString('base64'));
+// Tracked fixture bytes keep this official verify:ui runner independent of external mockup artifacts.
+for (const f of ['login-draft.png','dashboard-draft.png','mobile-confirm-draft.png']) images.push((await readFile(resolve(root, 'tests/fixtures/r208', f))).toString('base64'));
 const theme = { name:'Apple Grouped Frost', appearance:'light', colors:{ surface0:'#f5f6f8',surface1:'#ffffff',surface2:'#f0f2f5',surface3:'#e1e5eb',surface4:'#cbd1dc',border:'#e4e7ec',foreground:'#171a1f',foregroundMuted:'#666d7a',accent:'#1f2937',accentForeground:'#ffffff' }, fontSize:{ sm:12, base:14, lg:16 } };
 const TEXT = [
   '# 霜雾白 · 交付校样',
@@ -84,6 +85,12 @@ const snapshot = () => page.evaluate(() => {
   return { outerHTML: md.outerHTML, innerHTML: md.innerHTML, innerText: md.innerText, textContent: md.textContent, rect: { x:b.x, y:b.y, width:b.width, height:b.height, right:b.right, bottom:b.bottom }, tags: [...md.querySelectorAll('*')].map(e => e.tagName), links: [...md.querySelectorAll('a')].map(a => ({text:a.textContent,href:a.getAttribute('href')})), stripInBody: !!md.querySelector('[data-testid="chat-image-strip"]'), publicCalls: window.__R208_MARKDOWN_CALLS.slice() };
 });
 const results = {};
+let passed = 0;
+async function check(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`PASS ${name}`);
+}
 try {
   // A: original host renderer (plugin does not claim this completed message when invoked directly as original).
   await mount('original');
@@ -183,11 +190,26 @@ try {
   assert.equal(await page.locator('[data-testid^="chat-image-strip-item-"]').count(), 3);
   assert.equal(await page.evaluate(() => !!document.querySelector('[data-testid="host-original-message"]')), false, 'host original renderer replaced by plugin shell only at completed boundary');
   results.checks = 8;
-  results.originalVsShell = { domEqual: true, innerTextEqual: true, rectEqual: true, links: shell.links.length, linkClickable: true, copiedOriginal, copiedShell };
-  results.transition = { sampledFrames: frames.length, everyFrameBodyStable: true, publicMarkdownCallsAfterCompletion: after.publicCalls.length, rawStringExact: after.publicCalls[0] === TEXT, bodyChars: after.innerText.length };
+  results.originalVsShell = { domEqual: shell.outerHTML === original.outerHTML && shell.innerHTML === original.innerHTML, innerTextEqual: shell.innerText === original.innerText && shell.textContent === original.textContent, rectEqual: JSON.stringify(shell.rect) === JSON.stringify(original.rect), links: shell.links.length, linkClickable: true, copiedOriginal, copiedShell };
+  results.transition = { sampledFrames: frames.length, everyFrameBodyStable: frames.length >= 2 && frames.every(f => f.text === streaming.innerText && f.html === streaming.innerHTML && JSON.stringify(f.rect) === JSON.stringify(expectedFrameRect)), publicMarkdownCallsAfterCompletion: after.publicCalls.length, rawStringExact: after.publicCalls[0] === TEXT, bodyChars: after.innerText.length };
   results.pageErrors = errors;
   assert.deepEqual(errors, []);
-  console.log('PASS R208 real-Edge A/B: original host renderer == public Markdown shell DOM/innerText/geometry; click/select/Ctrl+C identical');
-  console.log('PASS R208 real-Edge transition: streaming original -> completed shell, every rAF frame body-stable, public Markdown exactly once with raw full string');
+  await check('R208 real-Edge A/B: original host renderer == public Markdown shell DOM/innerText/geometry; click/select/Ctrl+C identical', async () => {
+    assert.equal(results.originalVsShell.domEqual, true, 'DOM equality recorded');
+    assert.equal(results.originalVsShell.innerTextEqual, true, 'innerText/textContent equality recorded');
+    assert.equal(results.originalVsShell.rectEqual, true, 'Markdown bounding rectangle equality recorded');
+    assert.equal(results.originalVsShell.links, 1); assert.equal(results.originalVsShell.linkClickable, true);
+    assert.deepEqual(results.originalVsShell.copiedShell, results.originalVsShell.copiedOriginal);
+    assert.equal(results.originalVsShell.copiedShell.chars, 266);
+  });
+  await check('R208 real-Edge transition: streaming original -> completed shell, every rAF frame body-stable, public Markdown exactly once with raw full string', async () => {
+    assert.equal(results.transition.everyFrameBodyStable, true, 'every sampled animation frame keeps identical body DOM/text/geometry');
+    assert.ok(results.transition.sampledFrames >= 2);
+    assert.equal(results.transition.publicMarkdownCallsAfterCompletion, 1);
+    assert.equal(results.transition.rawStringExact, true);
+    assert.equal(results.transition.bodyChars, after.innerText.length);
+    assert.deepEqual(results.pageErrors, []);
+  });
+  assert.equal(passed, 2);
   console.log(JSON.stringify(results, null, 2));
 } finally { await browser.close(); server.close(); }
