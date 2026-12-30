@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.6（2026-12-30）
 
 ### R249 手机原生大图灯箱关闭按钮避让顶部安全区 + 紧凑底栏拇指可达关闭（分支 `feat/sw-096-lightbox-mobile-close`，基线 `origin/main = origin/dev = v0.9.5^{} = 852d87c05ee9ef71865ea39485d516435c7ce519`；版本保持 `0.9.5`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不安装或重载插件）
 
