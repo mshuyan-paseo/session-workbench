@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.2（2026-12-30）
 
 ### R235-r4 F-R3-01 修复真实 0.23.1 `cursorSort` 绑定回归：首屏订阅与非订阅补页共用 `created_at ASC`（同分支 `feat/r235-qa-mark-gate` 在已推 `200e7f94` 上普通追加 1 笔，版本保持 `0.9.1`，仅推功能分支，不发版/不打 tag）
 
