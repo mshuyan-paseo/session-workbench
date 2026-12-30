@@ -37,6 +37,11 @@ export const QA_IMAGE_NATIVE_IOS_TOP_INSET_FALLBACK = 62;
 export const QA_IMAGE_NATIVE_ANDROID_TOP_INSET_FALLBACK = 36;
 /** 任何来源的顶部安全区结果都钳制在该上限内，避免异常宿主值把关闭按钮推出屏幕。 */
 export const QA_IMAGE_MAX_TOP_SAFE_AREA_INSET = 120;
+/** R251 横滑切图：最小水平位移（px）与相对纵向位移的方向阈值倍数。 */
+export const LIGHTBOX_SWIPE_MIN_DX = 48;
+export const LIGHTBOX_SWIPE_DIRECTION_RATIO = 1.4;
+/** Web responder 在 1x 多图模式下开始接管横滑的最小水平位移，避免抢走普通点击/双击。 */
+const LIGHTBOX_SWIPE_CLAIM_DX = 12;
 /** 每 100px（一个普通滚轮刻度）的缩放增量。 */
 const WHEEL_ZOOM_PER_100_PX = 0.25;
 const WHEEL_LINE_PX = 33;
@@ -162,6 +167,49 @@ export function resolveLightboxCloseTop(input: QaImageLightboxCloseTopInput): nu
   return resolveLightboxTopInset(input) + (input.compact ? 12 : 18);
 }
 
+export interface LightboxSwipeInput {
+  dx: number;
+  dy: number;
+  zoom: number;
+  multiTouch?: boolean;
+  currentIndex: number;
+  totalCount: number;
+}
+
+/**
+ * R251 纯函数手势判定器：仅 1x（zoom <= 1）且非多指时允许横滑切图。
+ * 方向符合手机相册（列表旧→新）：右滑 dx>0 上一张(-1)，左滑 dx<0 下一张(+1)。
+ * 阈值 |dx| >= 48 且 |dx| >= |dy| * 1.4（用精确的 5/7 整数倍比较避免 1.4 浮点边界误差）；
+ * 放大、多指、纵向为主、位移不足、非法数值或首尾边界一律返回 0。
+ */
+export function resolveLightboxSwipeDelta(input: LightboxSwipeInput): -1 | 0 | 1 {
+  if (!input || input.multiTouch === true) return 0;
+  const { dx, dy, zoom, currentIndex, totalCount } = input;
+  if (!Number.isFinite(zoom) || zoom > QA_IMAGE_MIN_ZOOM) return 0;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 0;
+  if (!Number.isInteger(totalCount) || totalCount < 2) return 0;
+  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= totalCount) return 0;
+  const absDx = Math.abs(dx);
+  const absDy = Math.abs(dy);
+  if (absDx < LIGHTBOX_SWIPE_MIN_DX) return 0;
+  if (absDx * 5 < absDy * 7) return 0;
+  if (dx > 0) return currentIndex > 0 ? -1 : 0;
+  if (dx < 0) return currentIndex < totalCount - 1 ? 1 : 0;
+  return 0;
+}
+
+const LIGHTBOX_ERROR_LABELS: Record<string, string> = {
+  TOO_LARGE: "图片过大，无法预览",
+  UNSUPPORTED: "不支持的图片格式",
+  NOT_ALLOWED: "图片不可访问",
+  NOT_FOUND: "图片不存在或已被删除",
+};
+
+/** R251 失败态统一中文文案（四类封闭错误码及未知兜底），绝不回显路径或堆栈。 */
+export function lightboxErrorMessage(code: string | null | undefined): string {
+  return LIGHTBOX_ERROR_LABELS[code ?? ""] ?? "图片加载失败，请稍后重试";
+}
+
 export interface QaImagePan {
   x: number;
   y: number;
@@ -253,6 +301,18 @@ export interface QaImageLightboxProps {
   safeAreaTop?: number;
   /** 仅测试注入；默认读取 ReactNative.Platform.OS（web 为 Web/桌面，ios/android 为原生）。 */
   platform?: string | null;
+  /** R251 多图相册：总张数；仅当 totalCount > 1 且提供 onNavigate 时启用多图导航 UI。 */
+  totalCount?: number;
+  /** R251 当前索引（0 起始，旧→新顺序）。 */
+  currentIndex?: number;
+  /** R251 切换请求：-1 上一张（更早历史图），+1 下一张（更新图）。 */
+  onNavigate?: (delta: -1 | 1) => void;
+  /** R251 历史图读取中：显示干净加载占位，空 uri 不 pin。 */
+  loading?: boolean;
+  /** R251 读取失败中文提示；始终保留关闭与继续左右切换能力。 */
+  errorMessage?: string | null;
+  /** R251 轻来源提示（如「AI 附图」/「我的图片」）。 */
+  sourceHint?: string;
 }
 
 interface PinToken {
@@ -260,7 +320,10 @@ interface PinToken {
   active: boolean;
 }
 
-export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, platform, layout, safeAreaTop }: QaImageLightboxProps) {
+export function QaImageLightbox({
+  uri, alt, fileName, theme, compact, onClose, platform, layout, safeAreaTop,
+  totalCount, currentIndex, onNavigate, loading, errorMessage, sourceHint,
+}: QaImageLightboxProps) {
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
@@ -271,6 +334,28 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const nativeMode = platformName === "ios" || platformName === "android";
   // R249：右上角关闭按钮与内容区顶部留白共用同一安全区解析，Web/桌面仍为 0。
   const closeTop = resolveLightboxCloseTop({ platform: platformName, safeAreaTop, layout, compact });
+  // R251 多图模式判定：仅 totalCount>1 且提供 onNavigate 时启用；否则保持完全单图 UI。
+  const hasMultiNavigation = typeof onNavigate === "function"
+    && typeof totalCount === "number" && Number.isInteger(totalCount) && totalCount > 1;
+  const safeTotalCount = hasMultiNavigation ? totalCount! : 0;
+  const hasValidIndex = typeof currentIndex === "number" && Number.isInteger(currentIndex);
+  const multiMode = hasMultiNavigation && hasValidIndex;
+  const safeCurrentIndex = multiMode ? Math.max(0, Math.min(safeTotalCount - 1, currentIndex!)) : 0;
+  const canGoPrev = multiMode && safeCurrentIndex > 0;
+  const canGoNext = multiMode && safeCurrentIndex < safeTotalCount - 1;
+  const onNavigateRef = useRef(onNavigate);
+  onNavigateRef.current = onNavigate;
+  const navStateRef = useRef({ multiMode, index: safeCurrentIndex, total: safeTotalCount });
+  navStateRef.current = { multiMode, index: safeCurrentIndex, total: safeTotalCount };
+  const lastTapAtRef = useRef<number | null>(null);
+  const navigateBy = useCallback((delta: -1 | 1) => {
+    const nav = navStateRef.current;
+    if (!nav.multiMode) return;
+    if (delta === -1 && nav.index <= 0) return;
+    if (delta === 1 && nav.index >= nav.total - 1) return;
+    lastTapAtRef.current = null;
+    onNavigateRef.current?.(delta);
+  }, []);
 
   const [zoom, setZoomState] = useState<number>(QA_IMAGE_MIN_ZOOM);
   const zoomRef = useRef<number>(QA_IMAGE_MIN_ZOOM);
@@ -302,11 +387,12 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   useEffect(() => {
     const token: PinToken = { uri, active: true };
     pinTokenRef.current = token;
-    pinQaImageUri(uri);
+    // R251：加载占位/失败态 uri 为空字符串时绝不 pin 空串。
+    if (uri) pinQaImageUri(uri);
     return () => {
       if (token.active) {
         token.active = false;
-        unpinQaImageUri(token.uri);
+        if (token.uri) unpinQaImageUri(token.uri);
       }
       if (pinTokenRef.current === token) pinTokenRef.current = null;
     };
@@ -316,7 +402,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     const token = pinTokenRef.current;
     if (token?.active) {
       token.active = false;
-      unpinQaImageUri(token.uri);
+      if (token.uri) unpinQaImageUri(token.uri);
     }
   }, []);
 
@@ -328,38 +414,54 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   }, [releasePin]);
 
   // 新图片从 1x/居中开始，清空上张图的缩放、平移、拖拽与双击计时。
-  const lastTapAtRef = useRef<number | null>(null);
   const dragRef = useRef<{ x: number; y: number; baseX: number; baseY: number } | null>(null);
   const draggedSinceLastPressRef = useRef(false);
   const lastDragMovedAtRef = useRef<number | null>(null);
   const lastDragPointRef = useRef<{ x: number; y: number } | null>(null);
   const multiTouchGestureRef = useRef(false);
+  const nativeSwipeRef = useRef<{ startX: number; startY: number; lastX: number; lastY: number } | null>(null);
+  const nativeSwipeInvalidRef = useRef(false);
+  const swipeRef = useRef<{ startX: number; startY: number; lastX: number; lastY: number } | null>(null);
+  const resetKey = `${uri}\u0000${multiMode ? safeCurrentIndex : -1}`;
   useEffect(() => {
     zoomRef.current = QA_IMAGE_MIN_ZOOM;
     setZoomState(QA_IMAGE_MIN_ZOOM);
     panRef.current = { x: 0, y: 0 };
     setPanState({ x: 0, y: 0 });
     dragRef.current = null;
+    swipeRef.current = null;
+    nativeSwipeRef.current = null;
+    nativeSwipeInvalidRef.current = false;
     pointerStartRef.current = null;
     lastTapAtRef.current = null;
     draggedSinceLastPressRef.current = false;
     lastDragMovedAtRef.current = null;
     lastDragPointRef.current = null;
     multiTouchGestureRef.current = false;
-  }, [uri]);
+  }, [resetKey]);
 
   // ---- Web 键盘：Esc 关闭（全局 keydown + 根 onKeyDown，同一 DOM 事件只处理一次）。 ----
   const seenKeysRef = useRef<WeakSet<object>>(new WeakSet<object>());
   const handleKeyDown = useCallback((event: any) => {
-    if (!isEscapeKey(event)) return;
+    const key = event?.key ?? event?.nativeEvent?.key;
+    const keyCode = event?.keyCode ?? event?.nativeEvent?.keyCode;
+    const escape = isEscapeKey(event);
+    const arrowLeft = key === "ArrowLeft" || key === "Left" || keyCode === 37;
+    const arrowRight = key === "ArrowRight" || key === "Right" || keyCode === 39;
+    if (!escape && !(navStateRef.current.multiMode && (arrowLeft || arrowRight))) return;
     const dom = asDomEvent(event);
     if (dom) {
       if (seenKeysRef.current.has(dom)) return;
       seenKeysRef.current.add(dom);
     }
     try { event?.preventDefault?.(); } catch { /* ignore */ }
-    handleClose();
-  }, [handleClose]);
+    if (escape) {
+      handleClose();
+      return;
+    }
+    if (arrowLeft) navigateBy(-1);
+    else if (arrowRight) navigateBy(1);
+  }, [handleClose, navigateBy]);
 
   useEffect(() => {
     if (nativeMode) return undefined;
@@ -470,15 +572,18 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
       if (target.closest('[data-testid="qa-image-lightbox-surface"]')) return;
       if (target.closest('[data-testid="qa-image-lightbox-controls"]')) return;
       if (target.closest('[data-testid="qa-image-lightbox-close"]')) return;
+      if (target.closest('[data-testid="qa-image-lightbox-prev"]')) return;
+      if (target.closest('[data-testid="qa-image-lightbox-next"]')) return;
     }
     handleClose();
   }, [handleClose]);
 
-  // ---- 拖拽平移：仅 zoom > 1 时接管 responder；1x 时完全不改变 transform。 ----
+  // ---- 拖拽平移 + R251 Web 1x 横滑切图：仅 zoom > 1 时平移；1x 多图模式仅接管水平横滑。 ----
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const rememberPointerStart = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       pointerStartRef.current = null;
+      swipeRef.current = null;
       return false;
     }
     const p = pointOf(event);
@@ -488,9 +593,25 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const shouldClaimDrag = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       pointerStartRef.current = null;
+      swipeRef.current = null;
       return false;
     }
-    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) return false;
+    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+      // R251：Web/桌面 1x 多图模式水平滑动达到接管阈值才 claim responder，普通点击/双击仍归 Pressable。
+      if (!nativeMode && navStateRef.current.multiMode) {
+        if (!event) return false;
+        const p = pointOf(event);
+        const start = pointerStartRef.current;
+        if (!start) {
+          pointerStartRef.current = { x: p.x, y: p.y };
+          return false;
+        }
+        const dx = p.x - start.x;
+        const dy = p.y - start.y;
+        if (Math.abs(dx) >= LIGHTBOX_SWIPE_CLAIM_DX && Math.abs(dx) * 5 >= Math.abs(dy) * 7) return true;
+      }
+      return false;
+    }
     if (!event) return true;
     const p = pointOf(event);
     const start = pointerStartRef.current;
@@ -500,22 +621,50 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
       return false;
     }
     return Math.hypot(p.x - start.x, p.y - start.y) >= DRAG_CLAIM_THRESHOLD_PX;
-  }, []);
+  }, [nativeMode]);
   const handleResponderGrant = useCallback((event: any) => {
-    if (touchCountOf(event) >= 2 || zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+    if (touchCountOf(event) >= 2) {
       dragRef.current = null;
+      swipeRef.current = null;
       return;
     }
+    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+      dragRef.current = null;
+      if (!nativeMode && navStateRef.current.multiMode) {
+        const start = pointerStartRef.current;
+        if (!start) { swipeRef.current = null; return; }
+        const p = pointOf(event);
+        swipeRef.current = { startX: start.x, startY: start.y, lastX: p.x, lastY: p.y };
+        pointerStartRef.current = null;
+        return;
+      }
+      swipeRef.current = null;
+      return;
+    }
+    swipeRef.current = null;
     pointerStartRef.current = null;
     const p = pointOf(event);
     dragRef.current = { x: p.x, y: p.y, baseX: panRef.current.x, baseY: panRef.current.y };
-  }, []);
+  }, [nativeMode]);
 
   const handleResponderMove = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       dragRef.current = null;
+      swipeRef.current = null;
       return;
     }
+    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+      const swipe = swipeRef.current;
+      if (!nativeMode && swipe) {
+        const p = pointOf(event);
+        swipe.lastX = p.x;
+        swipe.lastY = p.y;
+        draggedSinceLastPressRef.current = true;
+        lastDragMovedAtRef.current = Date.now();
+      }
+      return;
+    }
+    swipeRef.current = null;
     const drag = dragRef.current;
     if (!drag || zoomRef.current <= QA_IMAGE_MIN_ZOOM) return;
     draggedSinceLastPressRef.current = true;
@@ -524,16 +673,42 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     lastDragPointRef.current = { x: p.x, y: p.y };
     const raw = { x: drag.baseX + (p.x - drag.x), y: drag.baseY + (p.y - drag.y) };
     setPan(clampPanForZoom(raw, zoomRef.current, viewportRef.current));
-  }, [setPan]);
+  }, [nativeMode, setPan]);
 
   const handleResponderEnd = useCallback(() => {
+    const swipe = swipeRef.current;
+    swipeRef.current = null;
     dragRef.current = null;
     pointerStartRef.current = null;
+    if (swipe) {
+      const nav = navStateRef.current;
+      const delta = resolveLightboxSwipeDelta({
+        dx: swipe.lastX - swipe.startX, dy: swipe.lastY - swipe.startY,
+        zoom: zoomRef.current, multiTouch: false,
+        currentIndex: nav.index, totalCount: nav.multiMode ? nav.total : 1,
+      });
+      draggedSinceLastPressRef.current = false;
+      lastDragPointRef.current = null;
+      lastDragMovedAtRef.current = Date.now();
+      Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
+      if (delta !== 0) {
+        lastTapAtRef.current = null;
+        navigateBy(delta);
+      }
+      return;
+    }
     // Suppress only the synthetic click that belongs to this drag gesture (same task); later taps work normally.
     if (draggedSinceLastPressRef.current) {
       lastDragMovedAtRef.current = Date.now();
       Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
     }
+  }, [navigateBy]);
+
+  const handleResponderCancel = useCallback(() => {
+    dragRef.current = null;
+    swipeRef.current = null;
+    pointerStartRef.current = null;
+    draggedSinceLastPressRef.current = false;
   }, []);
 
   const handleStageLayout = useCallback((event: any) => {
@@ -548,6 +723,57 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     }
   }, [setPan]);
 
+  // R251 原生横滑：舞台 View 仅记录单指起止点，touches>=2 立即作废本次滑动；切图同步抑制双击。
+  const handleStageTouchStart = useCallback((event: any) => {
+    if (touchCountOf(event) >= 2) {
+      nativeSwipeRef.current = null;
+      nativeSwipeInvalidRef.current = true;
+      return;
+    }
+    const p = pointOf(event);
+    nativeSwipeInvalidRef.current = false;
+    nativeSwipeRef.current = { startX: p.x, startY: p.y, lastX: p.x, lastY: p.y };
+  }, []);
+  const handleStageTouchMove = useCallback((event: any) => {
+    if (touchCountOf(event) >= 2) {
+      nativeSwipeRef.current = null;
+      nativeSwipeInvalidRef.current = true;
+      return;
+    }
+    const swipe = nativeSwipeRef.current;
+    if (!swipe || nativeSwipeInvalidRef.current) return;
+    const p = pointOf(event);
+    swipe.lastX = p.x;
+    swipe.lastY = p.y;
+  }, []);
+  const handleStageTouchEnd = useCallback((event: any) => {
+    const native = event?.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event;
+    const activeTouches = native?.touches ?? event?.touches;
+    const activeCount = Array.isArray(activeTouches) || typeof activeTouches?.length === "number" ? activeTouches.length : 0;
+    const swipe = nativeSwipeRef.current;
+    const invalid = nativeSwipeInvalidRef.current;
+    if (activeCount > 0) return;
+    nativeSwipeRef.current = null;
+    nativeSwipeInvalidRef.current = false;
+    if (!swipe || invalid || touchCountOf(event) >= 2) return;
+    const p = pointOf(event);
+    const nav = navStateRef.current;
+    const delta = resolveLightboxSwipeDelta({
+      dx: p.x - swipe.startX, dy: p.y - swipe.startY,
+      zoom: zoomRef.current, multiTouch: false,
+      currentIndex: nav.index, totalCount: nav.multiMode ? nav.total : 1,
+    });
+    if (delta !== 0) {
+      lastTapAtRef.current = null;
+      draggedSinceLastPressRef.current = false;
+      navigateBy(delta);
+    }
+  }, [navigateBy]);
+  const handleStageTouchCancel = useCallback(() => {
+    nativeSwipeRef.current = null;
+    nativeSwipeInvalidRef.current = true;
+  }, []);
+
   // 原生图片舞台直接用 View + onTouchStart/onTouchEnd 处理双击，不再用整屏 Pressable 与 ScrollView 抢 responder。
   const handleNativeSurfaceTouchStart = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) multiTouchGestureRef.current = true;
@@ -561,6 +787,21 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
       lastTapAtRef.current = null;
       if (activeCount === 0) multiTouchGestureRef.current = false;
       return;
+    }
+    // 滑动切图手势：目标 surface 先于冒泡的 stage 收到 touchEnd，此处同步抑制本次点击/双击；
+    // 实际切图由 stage onTouchEnd 统一调用纯函数判定与 onNavigate。
+    if (nativeSwipeRef.current && !nativeSwipeInvalidRef.current) {
+      const pending = pointOf(event);
+      const nav = navStateRef.current;
+      const pendingDelta = resolveLightboxSwipeDelta({
+        dx: pending.x - nativeSwipeRef.current.startX, dy: pending.y - nativeSwipeRef.current.startY,
+        zoom: zoomRef.current, multiTouch: false,
+        currentIndex: nav.index, totalCount: nav.multiMode ? nav.total : 1,
+      });
+      if (pendingDelta !== 0) {
+        lastTapAtRef.current = null;
+        return;
+      }
     }
     const now = Date.now();
     const dragAt = lastDragMovedAtRef.current;
@@ -592,6 +833,10 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
 
   const label = alt?.trim() || fileName?.trim() || "大图预览";
   const caption = fileName?.trim() || alt?.trim() || "";
+  const loadingNow = loading === true;
+  const errorText = typeof errorMessage === "string" && errorMessage.trim().length > 0 ? errorMessage.trim() : null;
+  const hasUri = typeof uri === "string" && uri.length > 0;
+  const showImage = !loadingNow && errorText === null && hasUri;
   const percent = formatZoomPercent(zoom);
   const atMin = zoom <= QA_IMAGE_MIN_ZOOM;
   const atMax = zoom >= QA_IMAGE_MAX_ZOOM;
@@ -626,6 +871,43 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const imageContent = RNImage
     ? <RNImage source={{ uri }} style={{ width: "100%", height: "100%" }} resizeMode="contain" accessibilityLabel={label} />
     : <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4 }}>{label}</Text>;
+  const placeholderBoxStyle: any = { flex: 1, width: "100%", height: "100%", justifyContent: "center", alignItems: "center", paddingHorizontal: compact ? 24 : 48 };
+  let surfaceContent: any;
+  if (loadingNow) {
+    surfaceContent = (
+      <View testID="qa-image-lightbox-loading" style={placeholderBoxStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4 }}>图片加载中…</Text>
+      </View>
+    );
+  } else if (errorText !== null) {
+    surfaceContent = (
+      <View testID="qa-image-lightbox-error" accessibilityRole="alert" style={placeholderBoxStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4, textAlign: "center" }}>{errorText}</Text>
+      </View>
+    );
+  } else if (showImage) {
+    surfaceContent = imageContent;
+  } else {
+    surfaceContent = (
+      <View testID="qa-image-lightbox-empty" style={placeholderBoxStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4 }}>{label}</Text>
+      </View>
+    );
+  }
+  const stageTouchProps: Record<string, any> = nativeMode
+    ? {
+      onTouchStart: handleStageTouchStart,
+      onTouchMove: handleStageTouchMove,
+      onTouchEnd: handleStageTouchEnd,
+      onTouchCancel: handleStageTouchCancel,
+    }
+    : {};
+  const contentContainerStyle: any = {
+    flexGrow: 1, justifyContent: "center", alignItems: "center",
+    padding: compact ? 12 : 24,
+    paddingTop: scrollPaddingTop, paddingBottom: scrollPaddingBottom,
+    ...(multiMode && !compact ? { paddingLeft: 80, paddingRight: 80 } : {}),
+  };
   const overlayContent = (
     <>
       {/* 兼容别名：既有 R145 浏览器/结构用例仍以 qa-image-preview 定位覆盖层。 */}
@@ -633,7 +915,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
         <ScrollView
           testID="qa-image-lightbox-scroll"
           style={{ flex: 1, width: "100%", height: "100%" }}
-          contentContainerStyle={{ flexGrow: 1, justifyContent: "center", alignItems: "center", padding: compact ? 12 : 24, paddingTop: scrollPaddingTop, paddingBottom: scrollPaddingBottom }}
+          contentContainerStyle={contentContainerStyle}
           minimumZoomScale={QA_IMAGE_MIN_ZOOM}
           maximumZoomScale={QA_IMAGE_MAX_ZOOM}
           bouncesZoom
@@ -653,8 +935,9 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
             onResponderGrant={handleResponderGrant}
             onResponderMove={handleResponderMove}
             onResponderRelease={handleResponderEnd}
-            onResponderTerminate={handleResponderEnd}
+            onResponderTerminate={handleResponderCancel}
             onResponderTerminationRequest={() => true}
+            {...stageTouchProps}
           >
             {nativeMode ? (
               <View
@@ -665,7 +948,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
                 onTouchEnd={handleNativeSurfaceTouchEnd}
                 style={surfaceStyle}
               >
-                {imageContent}
+                {surfaceContent}
               </View>
             ) : (
               <Pressable
@@ -675,11 +958,55 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
                 onPress={handleSurfacePress}
                 style={surfaceStyle}
               >
-                {imageContent}
+                {surfaceContent}
               </Pressable>
             )}
           </View>
         </ScrollView>
+
+        {multiMode ? (
+          <View
+            testID="qa-image-lightbox-counter"
+            pointerEvents="none"
+            style={{ position: "absolute", top: closeTop, left: compact ? 12 : 24, right: compact ? 68 : 80, height: 44, flexDirection: "row", alignItems: "center", zIndex: 104 }}
+          >
+            <View style={{ height: 32, maxWidth: "100%", paddingHorizontal: 12, borderRadius: 999, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text testID="qa-image-lightbox-counter-text" style={{ color: c.foreground, fontSize: sm, lineHeight: sm + 4, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                {`${safeCurrentIndex + 1} / ${safeTotalCount}`}
+              </Text>
+              {sourceHint?.trim() ? (
+                <Text testID="qa-image-lightbox-source-hint" numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>
+                  {sourceHint.trim()}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
+
+        {multiMode && !compact ? (
+          <>
+            <Pressable
+              testID="qa-image-lightbox-prev"
+              accessibilityRole="button"
+              accessibilityLabel="上一张"
+              disabled={!canGoPrev}
+              onPress={() => navigateBy(-1)}
+              style={{ position: "absolute", left: 16, top: "50%", marginTop: -22, width: 44, height: 44, minWidth: 44, minHeight: 44, borderRadius: 22, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center", zIndex: 103, opacity: canGoPrev ? 1 : 0.45 }}
+            >
+              <Text style={{ color: canGoPrev ? c.foreground : c.foregroundMuted, fontSize: 22, lineHeight: 26, fontWeight: "600" }}>{"<"}</Text>
+            </Pressable>
+            <Pressable
+              testID="qa-image-lightbox-next"
+              accessibilityRole="button"
+              accessibilityLabel="下一张"
+              disabled={!canGoNext}
+              onPress={() => navigateBy(1)}
+              style={{ position: "absolute", right: 16, top: "50%", marginTop: -22, width: 44, height: 44, minWidth: 44, minHeight: 44, borderRadius: 22, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center", zIndex: 103, opacity: canGoNext ? 1 : 0.45 }}
+            >
+              <Text style={{ color: canGoNext ? c.foreground : c.foregroundMuted, fontSize: 22, lineHeight: 26, fontWeight: "600" }}>{">"}</Text>
+            </Pressable>
+          </>
+        ) : null}
 
         {caption ? (
           <View pointerEvents="none" style={{ position: "absolute", bottom: captionBottom, left: compact ? 12 : 24, right: compact ? 12 : 24, zIndex: 101 }}>

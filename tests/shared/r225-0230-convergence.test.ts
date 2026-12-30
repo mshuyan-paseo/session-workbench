@@ -8,7 +8,7 @@ import { scanTimeline } from "../../server/timeline-reader.ts";
 import { probeChoiceTimelineDelivery } from "../../server/choices/delivery-probe.ts";
 import { createChatMessageImageHandler } from "../../server/chat/image-strip.ts";
 import { annotationSearchRpc } from "../../shared/attachment.ts";
-import { chatMessageImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { chatMessageImageReadRpc, chatSessionImageReadRpc, chatSessionImagesListRpc } from "../../shared/chat-image-contract.ts";
 import { choicesRpc } from "../../shared/choices.ts";
 import { requirementLiveRpc, requirementRpc } from "../../shared/contracts.ts";
 import * as goalContracts from "../../shared/goal/contracts.ts";
@@ -143,6 +143,8 @@ test("R225 S-C3 显式权限：全部 14 个注册端点显式声明 daemon.mana
   const contracts = [
     annotationSearchRpc,
     chatMessageImageReadRpc,
+    chatSessionImagesListRpc,
+    chatSessionImageReadRpc,
     choicesRpc,
     requirementRpc,
     requirementLiveRpc,
@@ -156,8 +158,8 @@ test("R225 S-C3 显式权限：全部 14 个注册端点显式声明 daemon.mana
     qaControlRpc,
     qaImageReadRpc,
   ] as Array<{ name: string; permissions?: unknown }>;
-  assert.equal(contracts.length, 14);
-  assert.equal(new Set(contracts.map(contract => contract.name)).size, 14);
+  assert.equal(contracts.length, 16);
+  assert.equal(new Set(contracts.map(contract => contract.name)).size, 16);
   for (const contract of contracts) {
     assert.deepEqual(contract.permissions, ["daemon.manage"], `${contract.name} 必须显式保持 daemon.manage 边界`);
   }
@@ -167,7 +169,7 @@ test("R225 0.23.0 单源注册：contribute 使用 server.paseo 只注册 14 个
   const f = createServer(createServicePaseo());
   const cleanup = contribute(f.server as any, { log: () => {} });
   try {
-    assert.equal(f.registrations.size, 14);
+    assert.equal(f.registrations.size, 16);
     assert.equal(f.registrations.has("session-workbench.goal.wake"), false);
     for (const { contract } of f.registrations.values()) {
       assert.deepEqual(contract.permissions, ["daemon.manage"], `${contract.name} 注册契约必须带显式权限`);

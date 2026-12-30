@@ -1,0 +1,394 @@
+import { homedir } from "node:os";
+import {
+  CHAT_SESSION_GALLERY_MAX_ITEMS,
+  chatSessionImageReadInputSchema,
+  chatSessionImagesListInputSchema,
+  type ChatSessionGalleryItem,
+  type ChatSessionImagesListOutput,
+  type ChatSessionImageReadOutput,
+} from "../../shared/chat-image-contract.ts";
+import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
+import { isLocalRasterPath } from "../../shared/local-image-reference.ts";
+import { createFailureThrottle } from "../failure-throttle.ts";
+import { readSafeRasterImage, trustedQaImageRoots } from "../qa/images.ts";
+import { scanTimeline, type TimelineLike, type TimelineReadReason } from "../timeline-reader.ts";
+
+/**
+ * R251 authoritative whole-session gallery reader + unified safe image reader.
+ *
+ * - Reuses the bounded scanTimeline budget (pages/entries/bytes/time) over timeline.pages();
+ * - Collects assistant_message local-raster Markdown candidates and user_message.images[]
+ *   attachments in chronological order (oldest -> newest), retaining at most the newest
+ *   CHAT_SESSION_GALLERY_MAX_ITEMS entries (still ascending) with truncated:true;
+ * - Public output never includes local paths, roots or user body text;
+ * - Read accepts only {agentId, kind, locator, index}. Assistant images reuse trusted roots via
+ *   readSafeRasterImage({path, roots}); user images reuse readSafeRasterImage({path, trustedAttachment:true});
+ * - A short-TTL single-flight metadata index cache (default 30s, bounded by entry count and
+ *   character budget, failures never cached) avoids re-scanning the entire timeline on each swipe.
+ *   Only metadata is cached; image bytes are always read fresh from disk (never cached here).
+ */
+
+const NOT_FOUND: ChatSessionImageReadOutput = { ok: false, code: "NOT_FOUND" };
+const LIST_NOT_FOUND: ChatSessionImagesListOutput = { ok: false, code: "NOT_FOUND" };
+const MAX_MESSAGE_ID_CHARS = 300;
+const MAX_ALT_CHARS = 300;
+const MAX_FILE_NAME_CHARS = 200;
+const MAX_IMAGE_ID_CHARS = 300;
+const DEFAULT_CACHE_TTL_MS = 30_000;
+const DEFAULT_MAX_CACHED_AGENTS = 64;
+const DEFAULT_MAX_CACHED_CHARS = 2 * 1024 * 1024;
+
+export interface ChatSessionGalleryHandlerOptions {
+  /** Late-bound to the same host PaseoApi instance that serves the plugin's other RPCs. */
+  getPaseo: () => any | null;
+  /** Test seam; production uses current user's home for the existing trusted artifact roots. */
+  trustedImageHome?: string;
+  maxPages?: number;
+  maxEntries?: number;
+  maxBytes?: number;
+  timeoutMs?: number;
+  /** Optional low-frequency structural diagnostic sink (never receives user text or paths). */
+  log?: (line: string) => void;
+  /** Test seam; production wall clock. */
+  now?: () => number;
+  /** Metadata index TTL; defaults to 30 seconds. Image bytes are never cached here. */
+  cacheTtlMs?: number;
+  /** Bounded metadata cache entry count; defaults to 64 agents. */
+  maxCachedAgents?: number;
+  /** Bounded metadata cache character budget; defaults to 2 MiB chars. */
+  maxCachedChars?: number;
+}
+
+export interface ChatSessionGalleryHandlers {
+  list(rawInput: unknown): Promise<ChatSessionImagesListOutput>;
+  read(rawInput: unknown): Promise<ChatSessionImageReadOutput>;
+}
+
+interface InternalGalleryItem {
+  item: ChatSessionGalleryItem;
+  /** Internal authoritative destination/path; never copied into any public output. */
+  path: string;
+}
+
+interface GalleryIndex {
+  items: InternalGalleryItem[];
+  truncated: boolean;
+}
+
+interface CachedIndex {
+  index: GalleryIndex;
+  expiresAt: number;
+  chars: number;
+}
+
+const BUDGET_REASONS: ReadonlySet<TimelineReadReason> = new Set(["page_limit", "entries_limit", "bytes_limit", "time_limit"]);
+
+function validLocator(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length > 0
+    && value.length <= MAX_MESSAGE_ID_CHARS
+    && value.trim().length > 0
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+}
+
+function clampCodePoints(raw: string, max: number): string {
+  return Array.from(raw).slice(0, max).join("");
+}
+
+/** Filename-only metadata: drop any directory component and control chars so paths never leak. */
+function safeDisplayFileName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const withoutControls = stripControlChars(raw);
+  if (withoutControls.length === 0) return "";
+  const segments = withoutControls.split(/[\\/]/);
+  let last = "";
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segment = segments[i]!.trim();
+    if (segment.length > 0) { last = segment; break; }
+  }
+  return clampCodePoints(last, MAX_FILE_NAME_CHARS);
+}
+
+function safeImageId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return clampCodePoints(stripControlChars(raw), MAX_IMAGE_ID_CHARS);
+}
+
+function safeAlt(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  const cleaned = clampCodePoints(raw.replace(/\s+/g, " ").trim(), MAX_ALT_CHARS);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function fileNameFromDestination(destination: string): string {
+  const name = safeDisplayFileName(destination);
+  return name.length > 0 ? name : "图片";
+}
+
+/** Stable authoritative locator for a user_message entry: messageId > clientMessageId > timeline seq. */
+function resolveUserMessageLocator(entry: any, item: any): string | null {
+  if (validLocator(item?.messageId)) return item.messageId;
+  if (validLocator(item?.clientMessageId)) return item.clientMessageId;
+  const seqStart = entry?.seqStart;
+  if (typeof seqStart === "number" && Number.isFinite(seqStart)) {
+    const locator = `seq:${seqStart}`;
+    if (validLocator(locator)) return locator;
+  }
+  return null;
+}
+
+interface ValidUploadedImage {
+  path: string;
+  imageId: string;
+  fileName: string;
+  alt: string;
+}
+
+/** Normalize user images; only entries with a non-empty string path become gallery slots (contiguous indexes). */
+function normalizeUserImages(rawImages: unknown): ValidUploadedImage[] {
+  if (!Array.isArray(rawImages)) return [];
+  const valid: ValidUploadedImage[] = [];
+  for (const entry of rawImages) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.path !== "string" || record.path.length === 0) continue;
+    const fileName = safeDisplayFileName(record.fileName);
+    valid.push({
+      path: record.path,
+      imageId: safeImageId(record.id),
+      fileName,
+      alt: fileName.length > 0 ? fileName : "用户图片",
+    });
+  }
+  return valid;
+}
+
+function buildGalleryIndexFromEntries(entries: readonly unknown[]): GalleryIndex {
+  const all: InternalGalleryItem[] = [];
+  let perMessageTruncated = false;
+  for (const rawEntry of entries) {
+    const entry = rawEntry as { item?: any } | null;
+    const item = entry?.item;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (item.type === "assistant_message") {
+      if (!validLocator(item.messageId) || typeof item.text !== "string" || item.text.length === 0) continue;
+      let extracted;
+      try { extracted = extractChatStripImageCandidates(item.text); } catch { continue; }
+      for (const candidate of extracted.items) {
+        // candidate.destination is already decoded exactly once by the shared recognizer.
+        if (!isLocalRasterPath(candidate.destination)) continue;
+        const fileName = fileNameFromDestination(candidate.destination);
+        const publicItem: ChatSessionGalleryItem = {
+          kind: "assistant",
+          messageId: item.messageId,
+          index: candidate.index,
+          alt: safeAlt(candidate.alt, fileName),
+          fileName,
+        };
+        all.push({ item: publicItem, path: candidate.destination });
+      }
+    } else if (item.type === "user_message") {
+      const valid = normalizeUserImages(item.images);
+      if (valid.length === 0) continue;
+      const locator = resolveUserMessageLocator(entry, item);
+      if (locator === null) continue;
+      let kept = valid;
+      if (valid.length > CHAT_SESSION_GALLERY_MAX_ITEMS) {
+        kept = valid.slice(valid.length - CHAT_SESSION_GALLERY_MAX_ITEMS);
+        perMessageTruncated = true;
+      }
+      kept.forEach((image, index) => {
+        const publicItem: ChatSessionGalleryItem = {
+          kind: "user",
+          messageId: locator,
+          imageId: image.imageId,
+          index,
+          alt: image.alt,
+          ...(image.fileName.length > 0 ? { fileName: image.fileName } : {}),
+        };
+        all.push({ item: publicItem, path: image.path });
+      });
+    }
+  }
+  let truncated = perMessageTruncated;
+  let keptItems = all;
+  if (all.length > CHAT_SESSION_GALLERY_MAX_ITEMS) {
+    keptItems = all.slice(all.length - CHAT_SESSION_GALLERY_MAX_ITEMS);
+    truncated = true;
+  }
+  return { items: keptItems, truncated };
+}
+
+function indexChars(index: GalleryIndex): number {
+  let total = 0;
+  for (const entry of index.items) {
+    total += JSON.stringify(entry.item).length + entry.path.length + 64;
+  }
+  return total;
+}
+
+function publicItemsOf(index: GalleryIndex): ChatSessionGalleryItem[] {
+  return index.items.map(entry => entry.item);
+}
+
+export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHandlerOptions): ChatSessionGalleryHandlers {
+  const trustedHome = options.trustedImageHome ?? homedir();
+  const maxPages = options.maxPages ?? 200;
+  const maxEntries = options.maxEntries ?? 20_000;
+  const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const now = options.now ?? Date.now;
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const maxCachedAgents = Math.max(0, Math.floor(options.maxCachedAgents ?? DEFAULT_MAX_CACHED_AGENTS));
+  const maxCachedChars = Math.max(0, Math.floor(options.maxCachedChars ?? DEFAULT_MAX_CACHED_CHARS));
+
+  const indexCache = new Map<string, CachedIndex>();
+  const inflight = new Map<string, Promise<GalleryIndex | null>>();
+  let cachedChars = 0;
+  const incompleteThrottle = createFailureThrottle({
+    log: options.log ?? (() => {}),
+    everyN: 10,
+    everyMs: 60_000,
+  });
+
+  const sweepExpired = (at: number): void => {
+    for (const [key, entry] of indexCache) {
+      if (entry.expiresAt <= at) {
+        indexCache.delete(key);
+        cachedChars = Math.max(0, cachedChars - entry.chars);
+      }
+    }
+  };
+
+  const storeIndex = (agentId: string, index: GalleryIndex, at: number): void => {
+    sweepExpired(at);
+    if (cacheTtlMs <= 0 || maxCachedAgents <= 0) return;
+    const chars = indexChars(index);
+    if (chars > maxCachedChars) return;
+    const existing = indexCache.get(agentId);
+    if (existing) {
+      indexCache.delete(agentId);
+      cachedChars = Math.max(0, cachedChars - existing.chars);
+    }
+    indexCache.set(agentId, { index, expiresAt: at + cacheTtlMs, chars });
+    cachedChars += chars;
+    while (indexCache.size > maxCachedAgents || cachedChars > maxCachedChars) {
+      const oldest = indexCache.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      const evicted = indexCache.get(oldest);
+      indexCache.delete(oldest);
+      if (evicted) cachedChars = Math.max(0, cachedChars - evicted.chars);
+    }
+  };
+
+  const refreshAgent = async (paseo: any, agentId: string): Promise<any | null> => {
+    try {
+      const raw: unknown = await paseo.agents.ref(agentId).refresh();
+      if (!raw || typeof raw !== "object") return null;
+      const record = raw as Record<string, unknown>;
+      const candidate = Object.hasOwn(record, "agent") ? record.agent : record;
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+      const agent = candidate as any;
+      return agent.id === agentId ? agent : null;
+    } catch { return null; }
+  };
+
+  const scanIndex = async (paseo: any, agentId: string): Promise<GalleryIndex | null> => {
+    let timeline: any;
+    try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
+    if (!timeline || typeof timeline.pages !== "function") return null;
+    const scan = await scanTimeline<unknown>(timeline as TimelineLike<unknown>, {
+      limit: 200,
+      maxPages,
+      maxEntries,
+      maxBytes,
+      timeoutMs,
+    });
+    if (!scan.complete) {
+      const budgetExhausted = scan.reason !== undefined && BUDGET_REASONS.has(scan.reason);
+      if (!budgetExhausted) {
+        return null;
+      }
+      incompleteThrottle.failure(
+        "session-gallery:index-budget",
+        "[chat-gallery] 整场相册清单扫描预算未穷尽（返回部分并标记 truncated）",
+        scan.reason,
+      );
+    } else {
+      incompleteThrottle.recovered("session-gallery:index-budget", "[chat-gallery] 整场相册清单权威扫描已恢复");
+    }
+    const built = buildGalleryIndexFromEntries(scan.entries);
+    return { items: built.items, truncated: built.truncated || !scan.complete };
+  };
+
+  const readIndexShared = (paseo: any, agentId: string): Promise<GalleryIndex | null> => {
+    const atRead = now();
+    sweepExpired(atRead);
+    const cached = indexCache.get(agentId);
+    if (cached && cached.expiresAt > atRead) return Promise.resolve(cached.index);
+    const running = inflight.get(agentId);
+    if (running) return running;
+    const task = scanIndex(paseo, agentId).then(index => {
+      if (index !== null) storeIndex(agentId, index, now());
+      return index;
+    }).finally(() => {
+      if (inflight.get(agentId) === task) inflight.delete(agentId);
+    });
+    inflight.set(agentId, task);
+    return task;
+  };
+
+  const list = async (rawInput: unknown): Promise<ChatSessionImagesListOutput> => {
+    try {
+      const parsed = chatSessionImagesListInputSchema.safeParse(rawInput);
+      if (!parsed.success) return LIST_NOT_FOUND;
+      const input = parsed.data;
+      const paseo = options.getPaseo();
+      if (!paseo) return LIST_NOT_FOUND;
+      const agent = await refreshAgent(paseo, input.agentId);
+      if (!agent) return LIST_NOT_FOUND;
+      const index = await readIndexShared(paseo, input.agentId);
+      if (index === null) return LIST_NOT_FOUND;
+      return { ok: true, items: publicItemsOf(index), truncated: index.truncated };
+    } catch {
+      return LIST_NOT_FOUND;
+    }
+  };
+
+  const read = async (rawInput: unknown): Promise<ChatSessionImageReadOutput> => {
+    try {
+      const parsed = chatSessionImageReadInputSchema.safeParse(rawInput);
+      if (!parsed.success) return NOT_FOUND;
+      const input = parsed.data;
+      const paseo = options.getPaseo();
+      if (!paseo) return NOT_FOUND;
+      const agent = await refreshAgent(paseo, input.agentId);
+      if (!agent) return NOT_FOUND;
+      const index = await readIndexShared(paseo, input.agentId);
+      if (index === null) return NOT_FOUND;
+      const matches = index.items.filter(entry =>
+        entry.item.kind === input.kind
+        && entry.item.messageId === input.locator
+        && entry.item.index === input.index,
+      );
+      if (matches.length === 0) return NOT_FOUND;
+      const paths = new Set(matches.map(entry => entry.path));
+      if (paths.size !== 1) return NOT_FOUND;
+      const path = paths.values().next().value as string;
+      if (input.kind === "assistant") {
+        if (!isLocalRasterPath(path)) return { ok: false, code: "UNSUPPORTED" };
+        const cwd = typeof agent.cwd === "string" && agent.cwd.length > 0 ? agent.cwd : undefined;
+        return await readSafeRasterImage({ path, roots: trustedQaImageRoots(cwd, trustedHome) });
+      }
+      return await readSafeRasterImage({ path, trustedAttachment: true });
+    } catch {
+      return NOT_FOUND;
+    }
+  };
+
+  return { list, read };
+}

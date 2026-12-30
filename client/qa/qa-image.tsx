@@ -38,6 +38,7 @@ let cachedBytes = 0;
 const pinnedKeys = new Map<string, number>();
 const pinnedUris = new Map<string, number>();
 const evictionListeners = new Map<string, Set<() => void>>();
+const inflightSecureReads = new Map<string, Promise<CachedImageState>>();
 
 function isFullyPinned(entry: CacheEntry): boolean {
   return pinnedKeys.has(entry.key) || pinnedUris.has(entry.uri);
@@ -67,7 +68,12 @@ function notifyQaImageEvicted(key: string): void {
 }
 
 function cacheKeyOf(input: QaImageReadInput): string {
-  return `${input.agentId}\u0000${input.topicId}\u0000${input.turnId}\u0000${input.block}\u0000${input.occurrence ?? 0}`;
+  return qaImageCacheKeyOf(input.agentId, input.topicId, input.turnId, input.block, input.occurrence ?? 0);
+}
+
+/** R251: single authoritative cache key for QA archive images (shared by thumbnails and gallery lightbox). */
+export function qaImageCacheKeyOf(agentId: string, topicId: string, turnId: string, block: number, occurrence = 0): string {
+  return `${agentId}\u0000${topicId}\u0000${turnId}\u0000${block}\u0000${occurrence}`;
 }
 
 function dropEntry(key: string, force = false): void {
@@ -130,6 +136,7 @@ export function resetQaImageCacheForTests(): void {
   pinnedKeys.clear();
   pinnedUris.clear();
   evictionListeners.clear();
+  inflightSecureReads.clear();
   for (const key of [...imageCache.keys()]) dropEntry(key, true);
   cachedBytes = 0;
 }
@@ -184,12 +191,60 @@ export function getCachedQaImage(input: QaImageReadInput): LoadedQaImage | null 
   return entry ? { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt: entry.alt, ...(entry.fileName ? { fileName: entry.fileName } : {}) } : null;
 }
 
+/** R251: read-only cache hit for generic secure images (chat strip / chat gallery / QA gallery). */
+export function getCachedSecureImage(key: string): LoadedQaImage | null {
+  const entry = imageCache.get(key);
+  return entry ? { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt: entry.alt, ...(entry.fileName ? { fileName: entry.fileName } : {}) } : null;
+}
+
 export interface CachedImageState {
   status: "loading" | "ready" | "error" | "evicted";
   image?: LoadedQaImage;
   code?: string;
   /** 仅 evicted 安全可恢复态提供：调用后重新核对缓存/重新读取，绝不恢复已撤销的旧 URI。 */
   reload?: () => void;
+}
+
+function readySecureState(entry: CacheEntry, alt: string): CachedImageState {
+  return { status: "ready", image: { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt } };
+}
+
+/**
+ * R251: single-flight generic secure image loader on top of the existing bounded LRU/pin cache.
+ * Both the mounted hook and adjacent gallery prefetch share one in-flight request per cache key;
+ * failures are returned to the caller but never inserted into the cache.
+ */
+export function loadSecureImage(key: string, alt: string, read: () => Promise<any>): Promise<CachedImageState> {
+  const hit = imageCache.get(key);
+  if (hit) return Promise.resolve(readySecureState(hit, alt));
+  const running = inflightSecureReads.get(key);
+  if (running) return running;
+  let task!: Promise<CachedImageState>;
+  task = (async (): Promise<CachedImageState> => {
+    try {
+      const res: any = await read();
+      if (!res || res.ok !== true) {
+        return { status: "error", code: typeof res?.code === "string" ? res.code : "NOT_FOUND" };
+      }
+      const raced = imageCache.get(key);
+      if (raced) return readySecureState(raced, alt);
+      const uri = createQaImageUri(res.mime, res.base64);
+      const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt });
+      return readySecureState(entry, alt);
+    } catch {
+      return { status: "error", code: "NOT_FOUND" };
+    }
+  })().finally(() => {
+    if (inflightSecureReads.get(key) === task) inflightSecureReads.delete(key);
+  });
+  inflightSecureReads.set(key, task);
+  return task;
+}
+
+/** R251: light adjacent prefetch reusing the existing cache; never duplicates an in-flight read or caches failures. */
+export function prefetchSecureImage(key: string, alt: string, read: () => Promise<any>): void {
+  if (imageCache.has(key) || inflightSecureReads.has(key)) return;
+  void loadSecureImage(key, alt, read).catch(() => { /* prefetch failures are intentionally not cached */ });
 }
 
 /**
@@ -200,23 +255,25 @@ export interface CachedImageState {
 export function useCachedSecureImage(key: string, alt: string, read: () => Promise<any>): CachedImageState {
   const readRef = useRef(read);
   readRef.current = read;
-  const hit0 = imageCache.get(key);
   const [reloadNonce, setReloadNonce] = useState(0);
   const reload = useCallback(() => { setReloadNonce(n => n + 1); }, []);
-  const [state, setState] = useState<CachedImageState>(hit0
-    ? { status: "ready", image: { uri: hit0.uri, mime: hit0.mime, byteLength: hit0.byteLength, alt } }
-    : { status: "loading" });
+  const freshState = useCallback((targetKey: string): CachedImageState => {
+    const hit = imageCache.get(targetKey);
+    return hit ? readySecureState(hit, alt) : { status: "loading" };
+  }, [alt]);
+  const [record, setRecord] = useState<{ key: string; value: CachedImageState }>(() => ({ key, value: freshState(key) }));
   useEffect(() => {
     pinQaImageKey(key);
     return () => { unpinQaImageKey(key); };
   }, [key]);
   useEffect(() => {
     const listener = () => {
-      setState(prev => {
-        if (prev.status !== "ready" || !prev.image) return prev;
+      setRecord(prev => {
+        if (prev.key !== key) return prev;
+        if (prev.value.status !== "ready" || !prev.value.image) return prev;
         const live = imageCache.get(key);
-        if (live && live.uri === prev.image.uri) return prev;
-        return { status: "evicted", reload };
+        if (live && live.uri === prev.value.image.uri) return prev;
+        return { key, value: { status: "evicted", reload } };
       });
     };
     return subscribeQaImageEviction(key, listener);
@@ -225,28 +282,18 @@ export function useCachedSecureImage(key: string, alt: string, read: () => Promi
     let cancelled = false;
     const hit = imageCache.get(key);
     if (hit) {
-      setState({ status: "ready", image: { uri: hit.uri, mime: hit.mime, byteLength: hit.byteLength, alt } });
+      setRecord({ key, value: readySecureState(hit, alt) });
       return () => { cancelled = true; };
     }
-    setState({ status: "loading" });
-    (async () => {
-      try {
-        const res: any = await readRef.current();
-        if (cancelled) return;
-        if (!res || res.ok !== true) {
-          setState({ status: "error", code: typeof res?.code === "string" ? res.code : "NOT_FOUND" });
-          return;
-        }
-        const uri = createQaImageUri(res.mime, res.base64);
-        const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt });
-        if (!cancelled) setState({ status: "ready", image: { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt } });
-      } catch {
-        if (!cancelled) setState({ status: "error", code: "NOT_FOUND" });
-      }
-    })();
+    setRecord({ key, value: { status: "loading" } });
+    void loadSecureImage(key, alt, () => readRef.current()).then(result => {
+      if (cancelled) return;
+      setRecord({ key, value: result });
+    });
     return () => { cancelled = true; };
   }, [key, alt, reloadNonce]);
-  return state;
+  // Keyed guard: when key changes, never expose the previous slide's URI for even one render.
+  return record.key === key ? record.value : freshState(key);
 }
 
 const ERROR_LABEL: Record<string, string> = {

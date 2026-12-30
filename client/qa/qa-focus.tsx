@@ -22,8 +22,8 @@ import {
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { qaNewMessageDividerSeq } from "../../shared/qa-stream.ts";
 import { ChoiceCardSurface, type QaFocusCardController, type QaFocusCardState } from "../choices/choice-card.tsx";
-import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
-import { QaImageLightbox } from "./qa-image-lightbox.tsx";
+import { QaImage, qaImageCacheKeyOf } from "./qa-image.tsx";
+import { QaGalleryLightbox, buildQaGallerySlides, type QaGallerySlide } from "./qa-gallery-lightbox.tsx";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyAnswerTopicId, legacyChoicesDocOf,
@@ -51,11 +51,7 @@ import { cleanupSentAnnotationSnapshots, type SkippedAnnotationCleanup } from ".
 let RNImage: any;
 try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
 
-interface PreviewImage {
-  uri: string;
-  alt: string;
-  fileName?: string;
-}
+interface PreviewImage { slides: QaGallerySlide[]; initialKey: string; }
 
 const INITIAL_CARD_UI: QaFocusCardState = {
   busy: false, canSubmit: false, hasExplicitSecondary: false, primaryLabel: "提交", secondaryLabel: "暂不处理", error: null,
@@ -884,7 +880,11 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
         <QaImage
           agentId={resolvedAgentId} topicId={currentTopicId} turnId={round.turnId} blockIndex={index}
           alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
-          onOpen={(image: LoadedQaImage) => setPreview({ uri: image.uri, alt: image.alt, ...(image.fileName ? { fileName: image.fileName } : {}) })}
+          onOpen={() => {
+            const slides = buildQaGallerySlides(displayRounds, resolvedAgentId, currentTopicId);
+            const initialKey = qaImageCacheKeyOf(resolvedAgentId, currentTopicId, round.turnId, index, 0);
+            setPreview({ slides, initialKey });
+          }}
         />
       </View>
     );
@@ -1215,10 +1215,9 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
       </View>
 
       {preview ? (
-        <QaImageLightbox
-          uri={preview.uri}
-          alt={preview.alt}
-          {...(preview.fileName ? { fileName: preview.fileName } : {})}
+        <QaGalleryLightbox
+          slides={preview.slides}
+          initialKey={preview.initialKey}
           theme={theme}
           compact={compact}
           layout={layout}

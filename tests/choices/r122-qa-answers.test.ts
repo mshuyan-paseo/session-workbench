@@ -746,7 +746,11 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     // keyboardBeacon（additive 默认值字段；方案A为原生无条件完整实现、无开关）。R186 旧开关退役语义保留：askWithoutCardGuard 仍被安全忽略。
     // R208 契约更新依据：新增并列的 session-workbench.chat.message.image.read（14→15）；QA 归档读 RPC 原样保留。
     assert.ok(handlerNames.includes("session-workbench.chat.message.image.read"), `统一入口必须注册 R208 消息附图条读取 RPC: ${handlerNames.join(",")}`);
-    assert.equal(handlerNames.length, 14, `R225 退役 goal.wake 后共 14 个 RPC/订阅（13 RPC + 1 订阅）: ${handlerNames.join(",")}`);
+    // R251 契约更新依据：新增并列只读 session-workbench.chat.session.images.list + session-workbench.chat.session.image.read（14→16）；
+    // 旧 R208 chat.message.image.read 与 QA 归档读 RPC 原样保留。
+    assert.ok(handlerNames.includes("session-workbench.chat.session.images.list"), `统一入口必须注册 R251 整场相册清单 RPC: ${handlerNames.join(",")}`);
+    assert.ok(handlerNames.includes("session-workbench.chat.session.image.read"), `统一入口必须注册 R251 统一安全读图 RPC: ${handlerNames.join(",")}`);
+    assert.equal(handlerNames.length, 16, `R225 退役 goal.wake 后 14 个 RPC/订阅 + R251 两个只读 RPC = 16: ${handlerNames.join(",")}`);
     assert.equal(settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
     assert.deepEqual(settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关");

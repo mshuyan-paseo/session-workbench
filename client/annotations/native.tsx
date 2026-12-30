@@ -80,6 +80,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
         hostId={props.host.id}
         theme={props.theme}
         topMargin={2}
+        layout={props.layout}
       />
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         {notes.map(note => <Pressable key={note.id} accessibilityRole="button" accessibilityLabel={`打开批注：${note.question}`} onPress={() => editor.openEditor(scope, note.anchor, note)} style={{ padding: 5, borderRadius: 7, backgroundColor: props.theme.colors.surface1 }}>

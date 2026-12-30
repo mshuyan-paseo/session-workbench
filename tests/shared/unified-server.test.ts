@@ -46,7 +46,7 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(typeof f.hooks.get("agent.turn.before"), "function");
   assert.equal(typeof f.hooks.get("agent.turn.after"), "function");
   assert.equal(typeof f.hooks.get("agent.archive.after"), "function");
-  assert.equal(f.handlers.length, 14, "R225 退役 goal.wake 后共 14 个 RPC 与订阅（13 RPC + 1 订阅；R208 主聊天附图条仍在）");
+  assert.equal(f.handlers.length, 16, "R225 退役 goal.wake 后原 14 个端点 + R251 整场相册清单/统一读图两个只读 RPC = 16");
   assert.equal(f.settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
   assert.equal(f.settings[0].id, "session-workbench");
   // R193 契约更新依据：新增唯一默认关闭开关 keyboardBeacon（additive 默认值字段，旧存储 {} 安全解析为 false）；方案A无开关。

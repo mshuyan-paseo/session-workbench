@@ -22,8 +22,8 @@ import { qaAnswersRpc } from "../../shared/qa-answers.ts";
 import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice-card.tsx";
 import { choiceDraftKey, clearChoiceDraft, getChoiceDraft, setChoiceDraft } from "../choices/draft-store.ts";
-import { QaImage, type LoadedQaImage } from "./qa-image.tsx";
-import { QaImageLightbox } from "./qa-image-lightbox.tsx";
+import { QaImage, qaImageCacheKeyOf } from "./qa-image.tsx";
+import { QaGalleryLightbox, buildQaGallerySlides, type QaGallerySlide } from "./qa-gallery-lightbox.tsx";
 import { useMultilineInputAutosize } from "./use-multiline-input-autosize.ts";
 import { deriveLegacyQaEntries, legacyAnswerItemsOf, legacyAnswerTopicId, type LegacyAnswerInboxEntry, type LegacyChoiceInboxEntry } from "./qa-model.ts";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
@@ -53,7 +53,7 @@ export type QaFocusScreenProps = PluginScreenProps & {
   keyboardInsetRuntime?: QaKeyboardInsetRuntime;
 };
 
-interface PreviewImage { uri: string; alt: string; fileName?: string; }
+interface PreviewImage { slides: QaGallerySlide[]; initialKey: string; }
 type QaFocusedInputTarget = "followup" | { kind: "card"; cardId: string; topicId: string };
 const QA_SCROLL_BASE_BOTTOM_PADDING = 28;
 const QA_SCROLL_CARD_BOTTOM_GAP = 12;
@@ -1924,7 +1924,12 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     return (
       <View key={`${round.turnId}-${index}`} style={{ alignSelf, maxWidth: "100%" }}>
         <QaImage agentId={resolvedAgentId} topicId={topicId} turnId={round.turnId} blockIndex={index} alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
-          onOpen={(image: LoadedQaImage) => setPreview({ uri: image.uri, alt: image.alt, ...(image.fileName ? { fileName: image.fileName } : {}) })} />
+          onOpen={() => {
+            const loadedRounds = roundsByTopic[topicId]?.rounds ?? [];
+            const slides = buildQaGallerySlides(loadedRounds, resolvedAgentId, topicId);
+            const initialKey = qaImageCacheKeyOf(resolvedAgentId, topicId, round.turnId, index, 0);
+            setPreview({ slides, initialKey });
+          }} />
       </View>
     );
   };
@@ -2381,7 +2386,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       </View>
 
       {preview ? (
-        <QaImageLightbox uri={preview.uri} alt={preview.alt} {...(preview.fileName ? { fileName: preview.fileName } : {})} theme={theme} compact={compact} layout={layout} onClose={() => setPreview(null)} />
+        <QaGalleryLightbox slides={preview.slides} initialKey={preview.initialKey} theme={theme} compact={compact} layout={layout} onClose={() => setPreview(null)} />
       ) : null}
       {composerSheetEnabled ? (
         <QaComposerSheet

@@ -6,7 +6,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { chatMessageImageReadRpc } from "../../shared/chat-image-contract.ts";
 import { chatStripOverflowLabel, extractChatStripImageCandidates, type ChatStripImageCandidate } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
-import { QaImageLightbox } from "../qa/qa-image-lightbox.tsx";
+import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
+import { chatStripImageCacheKey } from "./chat-image-cache-keys.ts";
 
 // Older hosts / partial RN mocks may expose getters that throw on namespace property access.
 let RNImage: any; let RNModal: any; let rnUseWindowDimensions: any;
@@ -28,10 +29,12 @@ export interface ChatImageStripProps {
   compact?: boolean;
   /** R1-S-04: top margin inside an existing parent stack gap. Web default 8; native parent gap6 -> pass 2. */
   topMargin?: number;
+  /** R249/R251: host layout pass-through for native top safe-area resolution. */
+  layout?: unknown;
 }
 
 function stripKey(hostId: string, agentId: string, messageId: string, index: number): string {
-  return `chat-strip\u0000${hostId}\u0000${agentId}\u0000${messageId}\u0000${index}`;
+  return chatStripImageCacheKey(hostId, agentId, messageId, index);
 }
 
 /** R208 pure classification used by UI and tests. Only TOO_LARGE has a visible disabled tile. */
@@ -47,7 +50,7 @@ interface TileProps {
   compact: boolean;
   candidate: ChatStripImageCandidate;
   onOutcome: (index: number, outcome: Outcome) => void;
-  onOpen: (image: LoadedQaImage) => void;
+  onOpen: (image: LoadedQaImage, index: number) => void;
 }
 
 function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOutcome, onOpen }: TileProps) {
@@ -119,7 +122,7 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
       testID={`chat-image-strip-item-${candidate.index}`}
       accessibilityRole="button"
       accessibilityLabel={`查看大图：${label}`}
-      onPress={() => onOpen(image)}
+      onPress={() => onOpen(image, candidate.index)}
       style={({ pressed }: any) => ({ width, height, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden", opacity: pressed ? 0.86 : 1 })}
     >
       {content}
@@ -132,7 +135,7 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
  * No candidates => zero nodes and zero RPC. Failed slots vanish; TOO_LARGE is a static notice;
  * the "+N" overflow ghost is never pressable and never causes a ninth request.
  */
-export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride, topMargin }: ChatImageStripProps) {
+export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride, topMargin, layout }: ChatImageStripProps) {
   const c = theme.colors;
   const extraction = useMemo(() => extractChatStripImageCandidates(text), [text]);
   const dims = useWindowDims();
@@ -140,12 +143,12 @@ export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compac
   try { nativeOS = (ReactNative as any)?.Platform?.OS !== "web"; } catch { nativeOS = false; }
   const compact = compactOverride ?? (nativeOS || dims.width < 600);
   const [outcomes, setOutcomes] = useState<Record<number, Outcome>>({});
-  const [preview, setPreview] = useState<LoadedQaImage | null>(null);
+  const [preview, setPreview] = useState<{ image: LoadedQaImage; index: number } | null>(null);
   useEffect(() => { setOutcomes({}); setPreview(null); }, [hostId, agentId, messageId, text]);
   const onOutcome = useCallback((index: number, outcome: Outcome) => {
     setOutcomes(prev => prev[index] === outcome ? prev : { ...prev, [index]: outcome });
   }, []);
-  const onOpen = useCallback((image: LoadedQaImage) => setPreview(image), []);
+  const onOpen = useCallback((image: LoadedQaImage, index: number) => setPreview({ image, index }), []);
   const overflow = chatStripOverflowLabel(extraction);
   if (extraction.items.length === 0) return null;
   const visible = extraction.items.filter(item => outcomes[item.index] !== "hidden");
@@ -154,7 +157,17 @@ export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compac
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const lightbox = preview ? (
-    <QaImageLightbox uri={preview.uri} alt={preview.alt} theme={theme} compact={compact} onClose={() => setPreview(null)} />
+    <ChatGalleryLightbox
+      agentId={agentId}
+      messageId={messageId}
+      hostId={hostId}
+      initialImage={preview.image}
+      initialIndex={preview.index}
+      theme={theme}
+      compact={compact}
+      layout={layout}
+      onClose={() => setPreview(null)}
+    />
   ) : null;
   return (
     <>

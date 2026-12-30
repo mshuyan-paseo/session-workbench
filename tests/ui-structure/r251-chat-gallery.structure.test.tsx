@@ -1,0 +1,535 @@
+import { act } from "react-test-renderer";
+import { createElement as h } from "react";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { Platform } from "react-native";
+import { renderStructure, assertCleanStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
+import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
+import { ChatImageStrip } from "../../client/chat/image-strip.tsx";
+import { QaCuratedFocusScreen } from "../../client/qa/qa-curated-focus";
+import { QaFocusScreen } from "../../client/qa/qa-focus";
+import { QA_CONTROL_RPC_NAME, QA_IMAGE_READ_RPC_NAME, QA_TOPICS_METADATA_KEY, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
+import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
+import * as qaImage from "../../client/qa/qa-image.tsx";
+
+const webState = vi.hoisted(() => ({ seq: 0, created: [] as string[], revoked: [] as string[] }));
+vi.mock("../../client/qa/web.ts", () => ({
+  isQaWeb: () => true,
+  createQaImageUri: (_mime: string, base64: string) => {
+    const uri = `blob:r251-${++webState.seq}-${base64}`;
+    webState.created.push(uri);
+    return uri;
+  },
+  revokeQaImageUri: (uri: string | undefined) => {
+    if (typeof uri === "string" && uri.length > 0 && !webState.revoked.includes(uri)) webState.revoked.push(uri);
+  },
+  subscribeQaKeydown: (handler: (event: any) => void) => {
+    const win = (globalThis as any).window;
+    if (!win || typeof win.addEventListener !== "function") return () => {};
+    const listener = (event: any) => handler(event);
+    win.addEventListener("keydown", listener);
+    return () => { try { win.removeEventListener("keydown", listener); } catch { /* ignore */ } };
+  },
+}));
+
+/**
+ * R251 主聊天整场相册控制器与问答面板多轮队列结构回归（先红后绿）：
+ *  - 点击附图零延迟打开既有缓存图；整场清单异步返回后自动定位当前图并进入多图模式；
+ *  - 仅当前图按需 RPC + 最多预载相邻 ±1，绝不批量拉全会话；快速连滑乱序响应不回写覆盖当前图；
+ *  - 清单失败/仅 1 张平滑保持单图灯箱不报错；空 uri 不 pin；切换/关闭 pin–unpin 与缓存硬上界不变；
+ *  - QaCuratedFocusScreen 与 QaFocusScreen 汇总同主题已加载多轮图片队列，支持点击/方向键无缝切换。
+ */
+
+const LIST = "session-workbench.chat.session.images.list";
+const READ = "session-workbench.chat.session.image.read";
+const OLD = "session-workbench.chat.message.image.read";
+
+const theme = {
+  colors: {
+    surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", border: "rgba(26, 26, 30, 0.063)",
+    foreground: "#1a1a1e", foregroundMuted: "#71717a", accent: "#20744A", accentForeground: "#ffffff",
+    statusSuccess: "#3e704a", statusWarning: "#7b5d39", statusDanger: "#9d433b",
+  },
+  fontSize: { sm: 12, base: 14, lg: 16 },
+} as any;
+
+const byTestID = (root: any, testID: string) => root.findAll((n: any) => n.props?.testID === testID);
+const one = (root: any, testID: string) => {
+  const nodes = byTestID(root, testID);
+  expect(nodes.length, `${testID} 应至少有一个节点`).toBeGreaterThanOrEqual(1);
+  return nodes[0]!;
+};
+const textOf = (node: any): string => {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (!node) return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return (node.children ?? []).map(textOf).join("");
+};
+const flush = async (rounds = 48) => { for (let i = 0; i < rounds; i += 1) await Promise.resolve(); };
+const actFlush = async (rounds = 32) => { await act(async () => { await flush(rounds); }); };
+const press = async (node: any) => {
+  await act(async () => {
+    await node.props.onPress?.();
+    await flush(32);
+  });
+};
+const surfaceLabel = (root: any) => one(root, "qa-image-lightbox-surface").props.accessibilityLabel;
+const captionText = (root: any) => {
+  const nodes = byTestID(root, "qa-image-lightbox-caption");
+  return nodes.length ? textOf(nodes[0]) : "";
+};
+const counterText = (root: any) => {
+  const nodes = byTestID(root, "qa-image-lightbox-counter-text");
+  return nodes.length ? textOf(nodes[0]) : null;
+};
+const hintText = (root: any) => {
+  const nodes = byTestID(root, "qa-image-lightbox-source-hint");
+  return nodes.length ? textOf(nodes[0]) : null;
+};
+function deferred<T = any>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: any) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const okImage = (token: string) => ({ ok: true, mime: "image/png", byteLength: 4, base64: token });
+
+const CHAT_TEXT = "正文\n![当前消息图一](C:/稿/m2a.png)\n![当前消息图二](C:/稿/m2b.png)";
+const FULL_ITEMS = [
+  { kind: "assistant", messageId: "m1", index: 0, alt: "轮一图一", fileName: "r1a.png" },
+  { kind: "assistant", messageId: "m1", index: 1, alt: "轮一图二", fileName: "r1b.png" },
+  { kind: "user", messageId: "u1", imageId: "ui-1", index: 0, alt: "用户上传图", fileName: "mine.png" },
+  { kind: "assistant", messageId: "m2", index: 0, alt: "当前消息图一", fileName: "m2a.png" },
+  { kind: "assistant", messageId: "m2", index: 1, alt: "当前消息图二", fileName: "m2b.png" },
+];
+
+function installOldRead() {
+  harness.rpcImpls[OLD] = async (input: any) => okImage(`old-${input.messageId}-${input.index}`);
+}
+function safeRpcStats(): any {
+  return (qaImage as any).getQaImageCacheStatsForTests();
+}
+
+beforeEach(() => {
+  resetHarness();
+  webState.seq = 0;
+  webState.created.length = 0;
+  webState.revoked.length = 0;
+  Platform.OS = "web";
+  clearChoiceDraftsForAgent("host-r251", "a1");
+  (qaImage as any).resetQaImageCacheForTests();
+});
+afterEach(() => {
+  Platform.OS = "web";
+  (qaImage as any).resetQaImageCacheForTests();
+  vi.restoreAllMocks();
+});
+
+describe("R251 主聊天整场相册控制器", () => {
+  test("R251-chat-1 点击附图零延迟开图，整场清单返回后跨多轮定位当前图；仅按需+相邻预载，不批量拉全会话", async () => {
+    installOldRead();
+    const listDeferred = deferred<any>();
+    const readDeferred = deferred<any>();
+    const readCalls: any[] = [];
+    harness.rpcImpls[LIST] = (input: any) => {
+      expect(input).toEqual({ agentId: "a1" });
+      return listDeferred.promise;
+    };
+    harness.rpcImpls[READ] = (input: any) => {
+      readCalls.push(input);
+      if (input.kind === "user") return readDeferred.promise;
+      return Promise.resolve(okImage(`session-${input.kind}-${input.locator}-${input.index}`));
+    };
+    const r = await renderStructure(h(ChatImageStrip, {
+      agentId: "a1", messageId: "m2", hostId: "h1", theme, text: CHAT_TEXT, layout: { compact: false, platform: "web", safeAreaInsets: { top: 0 } },
+    } as any));
+    try {
+      await actFlush();
+      expect(harness.rpcCalls.filter(c => c.name === OLD).map(c => c.input.index)).toEqual([0, 1]);
+      const statsBefore = safeRpcStats();
+      expect(statsBefore.pinnedKeys).toBe(2);
+      expect(statsBefore.pinnedUris).toBe(0);
+      // 点击第 2 张（消息 m2 index1）：清单尚未返回时立即显示初始已加载图，单图无计数胶囊、无报错等待。
+      const tile = byTestID(r.root, "chat-image-strip-item-1").find((n: any) => typeof n.props?.onPress === "function");
+      expect(tile).toBeTruthy();
+      await press(tile);
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(surfaceLabel(r.root)).toBe("当前消息图二");
+      expect(captionText(r.root), "清单返回前保持单图既有 alt 标题，零延迟显示当前图").toBe("当前消息图二");
+      expect(counterText(r.root)).toBeNull();
+      expect(byTestID(r.root, "qa-image-lightbox-next")).toHaveLength(0);
+      expect(safeRpcStats().pinnedUris, "初始已缓存图打开即 pin").toBe(1);
+      // 清单返回 5 张跨多轮：自动定位到索引 4（5 / 5），来源提示 AI 附图。
+      await act(async () => {
+        listDeferred.resolve({ ok: true, items: FULL_ITEMS, truncated: false });
+        await flush(48);
+      });
+      expect(counterText(r.root)).toBe("5 / 5");
+      expect(hintText(r.root)).toBe("AI 附图");
+      expect(surfaceLabel(r.root)).toBe("当前消息图二");
+      expect(byTestID(r.root, "qa-image-lightbox-prev").length).toBe(1);
+      expect(byTestID(r.root, "qa-image-lightbox-next").length).toBe(1);
+      // 初始位于末张：只允许预载相邻 index-1（m2 idx0 已由附图条缓存命中），不发起任何 session read，更不批量拉全 5 张。
+      expect(readCalls).toEqual([]);
+      // 上一张 → 索引 3（当前消息图一，已缓存），并预载新邻居 index2（用户图，唯一请求）。
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("4 / 5");
+      expect(surfaceLabel(r.root)).toBe("当前消息图一");
+      expect(readCalls).toEqual([{ agentId: "a1", kind: "user", locator: "u1", index: 0 }]);
+      // 再上一张 → 索引 2 用户图：预载在途，显示加载占位（空 uri 不 pin），解析后显示用户图与来源提示。
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("3 / 5");
+      expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(1);
+      expect(textOf(one(r.root, "qa-image-lightbox-loading"))).toMatch(/加载中/);
+      expect(safeRpcStats().pinnedUris, "加载占位空 uri 绝不 pin 空串").toBe(0);
+      await act(async () => {
+        readDeferred.resolve(okImage("session-user-u1-0"));
+        await flush(48);
+      });
+      expect(surfaceLabel(r.root)).toBe("用户上传图");
+      expect(captionText(r.root)).toBe("mine.png");
+      expect(hintText(r.root)).toBe("我的图片");
+      expect(counterText(r.root)).toBe("3 / 5");
+      expect(safeRpcStats().pinnedUris).toBe(1);
+      // 新邻居：index1（m1 idx1）预载，index3 已缓存；始终只多出相邻请求，绝未触碰 index0（m1 idx0）。
+      expect(readCalls).toContainEqual({ agentId: "a1", kind: "assistant", locator: "m1", index: 1 });
+      expect(readCalls.some(call => call.kind === "assistant" && call.locator === "m1" && call.index === 0), "不得批量拉全会话所有图").toBe(false);
+      expect(new Set(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`)).size).toBeLessThanOrEqual(2);
+      // 继续向左切到索引 1/0 才按需加载更早历史图，证明可跨多轮滑动到更早图片。
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      await actFlush();
+      expect(counterText(r.root)).toBe("1 / 5");
+      expect(surfaceLabel(r.root)).toBe("轮一图一");
+      expect(captionText(r.root)).toBe("r1a.png");
+      expect(one(r.root, "qa-image-lightbox-prev").props.disabled).toBe(true);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+    expect(safeRpcStats().pinnedUris, "卸载关闭后零 pin 泄漏").toBe(0);
+  });
+
+  test("R251-chat-2 快速连滑乱序竞态：先切到慢图再切快图，慢响应迟到不得覆盖当前图；pin/unpin 与缓存硬上界维持", async () => {
+    installOldRead();
+    const pendingRead = new Map<string, any>();
+    const readCalls: any[] = [];
+    const items = [
+      { kind: "assistant", messageId: "m-open", index: 0, alt: "起始图", fileName: "start.png" },
+      { kind: "assistant", messageId: "m-slow", index: 0, alt: "慢图二", fileName: "slow2.png" },
+      { kind: "assistant", messageId: "m-fast", index: 0, alt: "快图三", fileName: "fast3.png" },
+      { kind: "assistant", messageId: "m-last", index: 0, alt: "图四", fileName: "four4.png" },
+    ];
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items, truncated: false });
+    harness.rpcImpls[READ] = (input: any) => {
+      readCalls.push(input);
+      const key = `${input.locator}:${input.index}`;
+      const d = deferred<any>();
+      pendingRead.set(key, d);
+      return d.promise;
+    };
+    const r = await renderStructure(h(ChatImageStrip, {
+      agentId: "a1", messageId: "m-open", hostId: "h1", theme, text: "![起始图](C:/稿/start.png)",
+    } as any));
+    try {
+      await actFlush();
+      const tile = byTestID(r.root, "chat-image-strip-item-0").find((n: any) => typeof n.props?.onPress === "function");
+      await press(tile);
+      await actFlush();
+      expect(counterText(r.root)).toBe("1 / 4");
+      expect(surfaceLabel(r.root)).toBe("起始图");
+      // 清单返回后预载 index1（m-slow），请求在途。
+      expect(readCalls.map(c => `${c.locator}:${c.index}`)).toEqual(["m-slow:0"]);
+      // 连滑两次：先到 index1（慢图，仍在途），立刻到 index2（快图）。
+      await press(one(r.root, "qa-image-lightbox-next"));
+      expect(counterText(r.root)).toBe("2 / 4");
+      expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(1);
+      expect(safeRpcStats().pinnedUris).toBe(0);
+      await press(one(r.root, "qa-image-lightbox-next"));
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(1);
+      expect(readCalls.map(c => `${c.locator}:${c.index}`)).toEqual(["m-slow:0", "m-fast:0", "m-last:0"]);
+      // 快图先返回：显示快图三并 pin。
+      await act(async () => {
+        pendingRead.get("m-fast:0")!.resolve(okImage("session-fast-3"));
+        await flush(48);
+      });
+      expect(surfaceLabel(r.root)).toBe("快图三");
+      expect(captionText(r.root)).toBe("fast3.png");
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(safeRpcStats().pinnedUris).toBe(1);
+      // 慢图（旧序号）迟到返回：绝不能把当前图回写成慢图二。
+      await act(async () => {
+        pendingRead.get("m-slow:0")!.resolve(okImage("session-slow-2"));
+        await flush(48);
+      });
+      expect(surfaceLabel(r.root), "迟到旧请求不得回写覆盖当前图").toBe("快图三");
+      expect(captionText(r.root)).toBe("fast3.png");
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(0);
+      // 迟到末图预载也不改写当前显示；缓存硬上界不变。
+      await act(async () => {
+        pendingRead.get("m-last:0")?.resolve(okImage("session-last-4"));
+        await flush(32);
+      });
+      expect(surfaceLabel(r.root)).toBe("快图三");
+      const stats = safeRpcStats();
+      expect(stats.maxEntries).toBe(32);
+      expect(stats.maxBytes).toBe(80 * 1024 * 1024);
+      expect(stats.size).toBeLessThanOrEqual(32);
+      expect(stats.pinnedUris).toBe(1);
+      // 关闭后灯箱 unpin、释放挂载 key，只剩附图条自身 1 个 pinned key。
+      await press(one(r.root, "qa-image-preview-close"));
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(0);
+      const afterClose = safeRpcStats();
+      expect(afterClose.pinnedUris).toBe(0);
+      expect(afterClose.pinnedKeys).toBe(1);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+    expect(safeRpcStats().pinnedUris).toBe(0);
+    expect(safeRpcStats().pinnedKeys).toBe(0);
+  });
+
+  test("R251-chat-3 清单失败/异常/仅含当前一张：平滑保持单图灯箱不报错，关闭与既有缓存链路不变", async () => {
+    for (const [label, impl] of [
+      ["ok:false", async () => ({ ok: false, code: "NOT_FOUND" })],
+      ["throw", async () => { throw new Error("network down"); }],
+      ["malformed", async () => ({ ok: true, items: "not-array" })],
+      ["only-current", async () => ({ ok: true, items: [FULL_ITEMS[4]], truncated: false })],
+    ] as const) {
+      resetHarness();
+      (qaImage as any).resetQaImageCacheForTests();
+      installOldRead();
+      harness.rpcImpls[LIST] = impl as any;
+      const r = await renderStructure(h(ChatImageStrip, {
+        agentId: "a1", messageId: "m2", hostId: "h1", theme, text: CHAT_TEXT, compact: false,
+      } as any));
+      try {
+        await actFlush();
+        const tile = byTestID(r.root, "chat-image-strip-item-1").find((n: any) => typeof n.props?.onPress === "function");
+        await press(tile);
+        await actFlush();
+        expect(byTestID(r.root, "qa-image-lightbox"), label).toHaveLength(1);
+        expect(surfaceLabel(r.root), label).toBe("当前消息图二");
+        expect(captionText(r.root), `${label}: 单图回退保持既有 alt 标题`).toBe("当前消息图二");
+        expect(counterText(r.root), `${label}: 失败/单图应保持单图 UI`).toBeNull();
+        expect(byTestID(r.root, "qa-image-lightbox-prev"), label).toHaveLength(0);
+        expect(byTestID(r.root, "qa-image-lightbox-next"), label).toHaveLength(0);
+        expect(byTestID(r.root, "qa-image-lightbox-error"), label).toHaveLength(0);
+        expect(harness.rpcCalls.filter(c => c.name === READ), `${label}: 单图回退不得调用新读图 RPC`).toEqual([]);
+        await press(one(r.root, "qa-image-preview-close"));
+        expect(byTestID(r.root, "qa-image-lightbox"), label).toHaveLength(0);
+        assertCleanStructure(r.toJSON());
+      } finally { await unmountStructure(r); }
+    }
+  });
+
+  test("R251-chat-4 失败/加载切换：某张图读图失败显示中文提示且仍可继续左右滑到下一张成功图与关闭", async () => {
+    installOldRead();
+    const items = [
+      { kind: "assistant", messageId: "m-open", index: 0, alt: "起始图", fileName: "start.png" },
+      { kind: "user", messageId: "u-bad", imageId: "bad", index: 0, alt: "坏图", fileName: "bad.png" },
+      { kind: "assistant", messageId: "m-good", index: 0, alt: "好图", fileName: "good.png" },
+    ];
+    const readCalls: any[] = [];
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items, truncated: false });
+    harness.rpcImpls[READ] = async (input: any) => {
+      readCalls.push(input);
+      if (input.locator === "u-bad") return { ok: false, code: "TOO_LARGE" };
+      return okImage(`session-${input.locator}-${input.index}`);
+    };
+    const r = await renderStructure(h(ChatImageStrip, {
+      agentId: "a1", messageId: "m-open", hostId: "h1", theme, text: "![起始图](C:/稿/start.png)",
+    } as any));
+    try {
+      await actFlush();
+      await press(byTestID(r.root, "chat-image-strip-item-0").find((n: any) => typeof n.props?.onPress === "function"));
+      await actFlush();
+      await press(one(r.root, "qa-image-lightbox-next"));
+      await actFlush();
+      expect(counterText(r.root)).toBe("2 / 3");
+      expect(byTestID(r.root, "qa-image-lightbox-error")).toHaveLength(1);
+      expect(textOf(one(r.root, "qa-image-lightbox-error"))).toMatch(/图片过大/);
+      expect(safeRpcStats().pinnedUris, "失败空 uri 不 pin").toBe(0);
+      expect(one(r.root, "qa-image-preview-close")).toBeTruthy();
+      // 失败态继续切换到下一张成功图。
+      await press(one(r.root, "qa-image-lightbox-next"));
+      await actFlush();
+      expect(counterText(r.root)).toBe("3 / 3");
+      expect(surfaceLabel(r.root)).toBe("好图");
+      expect(captionText(r.root)).toBe("good.png");
+      expect(byTestID(r.root, "qa-image-lightbox-error")).toHaveLength(0);
+      expect(readCalls).toContainEqual({ agentId: "a1", kind: "user", locator: "u-bad", index: 0 });
+      expect(readCalls).toContainEqual({ agentId: "a1", kind: "assistant", locator: "m-good", index: 0 });
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+});
+
+/* ------------------------- 问答多轮图片队列 ------------------------- */
+const NOW = Date.now();
+function topic(seq: number, over: Partial<QaTopic> = {}): QaTopic {
+  return {
+    topicId: `qa-${seq}`, seq, entrySeq: seq, title: `事项 ${seq}`, createdAt: NOW - 5000 + seq, updatedAt: NOW - 1000 + seq,
+    settledAt: null, revision: 1, unreadAssistant: true, awaiting: null, turnCount: 1, turnIds: [`t-${seq}`],
+    lastAssistantTurnId: `t-${seq}`, cardBindings: [], ...over,
+  };
+}
+function qaDoc(topics: QaTopic[]): QaDoc {
+  const T = NOW + 10;
+  const doc: QaDoc = {
+    version: 1, agentId: "a1", revision: 3, nextSeq: Math.max(0, ...topics.map(t => t.seq)), archivedAt: null,
+    updatedAt: T, review: { alertRevision: 1, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] },
+    topics: Object.fromEntries(topics.map(t => [t.topicId, t])),
+  };
+  doc.review = deriveReview(doc, T, 1);
+  return doc;
+}
+const QA_ROUNDS = [
+  { turnId: "t-r1", blocks: [
+    { kind: "text", role: "assistant", text: "第一轮回复" },
+    { kind: "image", role: "assistant", imgRef: "img:r1", alt: "图一", fileName: "one.png", mimeType: "image/png", size: 4 },
+  ] },
+  { turnId: "t-r2", blocks: [
+    { kind: "image", role: "user", imgRef: "img:r2a", alt: "图二", fileName: "two.png", mimeType: "image/png", size: 4 },
+    { kind: "text", role: "assistant", text: "第二轮说明" },
+    { kind: "image", role: "assistant", imgRef: "img:r2b", alt: "图三", fileName: "three.png", mimeType: "image/png", size: 4 },
+  ] },
+  { turnId: "t-r3", blocks: [
+    { kind: "image", role: "assistant", imgRef: "img:r3", alt: "图四", fileName: "four.png", mimeType: "image/png", size: 4 },
+  ] },
+];
+
+function installQaRpc() {
+  const calls: any[] = [];
+  const t = topic(1, { title: "多轮图片主题", turnIds: ["t-r1", "t-r2", "t-r3"], lastAssistantTurnId: "t-r3", turnCount: 3 });
+  harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+    if (input?.action === "get_topic") {
+      return {
+        ok: true, topicMeta: t, nextCursor: null, source: "archive", contextComplete: true, rounds: QA_ROUNDS,
+      };
+    }
+    return { ok: true };
+  };
+  harness.rpcImpls[QA_IMAGE_READ_RPC_NAME] = async (input: any) => {
+    calls.push(input);
+    return okImage(`qa-${input.turnId}-${input.block}-${input.variant ?? "x"}`);
+  };
+  return { calls, topic: t };
+}
+
+describe("R251 问答面板同主题多轮图片队列", () => {
+  test("R251-qa-curated 真实 QaCuratedFocusScreen：汇总已加载多轮图片队列，点击定位后按钮/方向键无缝切换并可关闭", async () => {
+    Platform.OS = "web";
+    const { calls, topic: t } = installQaRpc();
+    harness.clientState.agents = [{ id: "a1", workspaceId: "w1", title: "会话", status: "idle", metadata: { [QA_TOPICS_METADATA_KEY]: qaDoc([t]) } }] as any;
+    const r = await renderStructure(h(QaCuratedFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: { compact: false, platform: "web" }, host: { id: "host-r251", label: "Host R251" },
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+    } as any));
+    try {
+      await actFlush(64);
+      const thumbIds = ["qa-image-t-r1-1", "qa-image-t-r2-0", "qa-image-t-r2-2", "qa-image-t-r3-0"];
+      for (const id of thumbIds) expect(byTestID(r.root, id).find((n: any) => typeof n.props?.onPress === "function"), id).toBeTruthy();
+      expect(calls.filter(c => c.variant === "thumb").length).toBe(4);
+      // 点击第二轮第一张图（队列第 2 张）：灯箱应以当前主题已加载全部 4 张多轮图为队列。
+      await press(byTestID(r.root, "qa-image-t-r2-0").find((n: any) => typeof n.props?.onPress === "function"));
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("2 / 4");
+      expect(surfaceLabel(r.root)).toBe("图二");
+      expect(captionText(r.root)).toBe("two.png");
+      expect(hintText(r.root)).toBe("我的图片");
+      expect(one(r.root, "qa-image-lightbox-prev").props.disabled).toBe(false);
+      expect(one(r.root, "qa-image-lightbox-next").props.disabled).toBe(false);
+      // 点击下一张 → 图三（同一轮第二张）。
+      await press(one(r.root, "qa-image-lightbox-next"));
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(surfaceLabel(r.root)).toBe("图三");
+      expect(captionText(r.root)).toBe("three.png");
+      expect(hintText(r.root)).toBe("AI 附图");
+      // 键盘 ArrowRight → 图四（下一轮）。
+      await act(async () => { one(r.root, "qa-image-lightbox").props.onKeyDown({ key: "ArrowRight", preventDefault: vi.fn() }); });
+      expect(counterText(r.root)).toBe("4 / 4");
+      expect(surfaceLabel(r.root)).toBe("图四");
+      expect(captionText(r.root)).toBe("four.png");
+      expect(one(r.root, "qa-image-lightbox-next").props.disabled).toBe(true);
+      // 连续 ArrowLeft/点击上一张回到更早多轮图一并禁用首张。
+      await act(async () => { one(r.root, "qa-image-lightbox").props.onKeyDown({ key: "ArrowLeft", preventDefault: vi.fn() }); });
+      expect(counterText(r.root)).toBe("3 / 4");
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("2 / 4");
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("1 / 4");
+      expect(surfaceLabel(r.root)).toBe("图一");
+      expect(captionText(r.root)).toBe("one.png");
+      expect(one(r.root, "qa-image-lightbox-prev").props.disabled).toBe(true);
+      // 缩略图已进既有缓存：切换全程零新增 QA_IMAGE_READ RPC（复用缓存而非重复读取）。
+      expect(calls.length, "全部队列图片应复用既有 QA 图片缓存命中").toBe(4);
+      // 关闭灯箱，预览状态清空。
+      await press(one(r.root, "qa-image-preview-close"));
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(0);
+      expect(byTestID(r.root, "qa-image-t-r2-0").length).toBeGreaterThanOrEqual(1);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R251-qa-legacy 旧 QaFocusScreen：同样汇总当前主题多轮图片队列并支持按钮/方向键切换，保留 R249 安全区关闭", async () => {
+    Platform.OS = "ios";
+    const { calls, topic: t } = installQaRpc();
+    harness.clientState.agents = [{ id: "a1", workspaceId: "w1", title: "会话", status: "idle", metadata: { [QA_TOPICS_METADATA_KEY]: qaDoc([t]) } }] as any;
+    const layout = { compact: true, platform: "ios", width: 390, height: 844, safeAreaInsets: { top: 59 } };
+    const r = await renderStructure(h(QaFocusScreen, {
+      agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout, host: { id: "host-r251", label: "Host R251" },
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+    } as any));
+    try {
+      await actFlush(64);
+      const thumb = byTestID(r.root, "qa-image-t-r2-2").find((n: any) => typeof n.props?.onPress === "function");
+      expect(thumb, "旧专注页应渲染多轮图片缩略图").toBeTruthy();
+      await press(thumb);
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(surfaceLabel(r.root)).toBe("图三");
+      // 原生紧凑多图：计数器与关闭同一 closeTop=71pt 安全区避让，无侧边按钮叠加，底栏拇指关闭保留。
+      const closeTop = (() => {
+        const style = one(r.root, "qa-image-lightbox-close").props.style;
+        return Array.isArray(style) ? Object.assign({}, ...style).top : style.top;
+      })();
+      const counterStyle = one(r.root, "qa-image-lightbox-counter").props.style;
+      const counterTop = Array.isArray(counterStyle) ? Object.assign({}, ...counterStyle).top : counterStyle.top;
+      expect(closeTop).toBe(71);
+      expect(counterTop).toBe(71);
+      expect(byTestID(r.root, "qa-image-lightbox-prev")).toHaveLength(0);
+      expect(byTestID(r.root, "qa-image-lightbox-next")).toHaveLength(0);
+      expect(flatMin(one(r.root, "qa-image-lightbox-bottom-close"))).toBeGreaterThanOrEqual(44);
+      // 原生紧凑靠 stage 单指横滑切换多轮队列：左滑到下一张图四、右滑回图三。
+      const stage = one(r.root, "qa-image-lightbox-stage");
+      const touchStart = (x: number, y: number) => ({ nativeEvent: { touches: [{ pageX: x, pageY: y }], changedTouches: [{ pageX: x, pageY: y }] } });
+      const touchEnd = (x: number, y: number) => ({ nativeEvent: { touches: [], changedTouches: [{ pageX: x, pageY: y }] } });
+      await act(async () => {
+        stage.props.onTouchStart(touchStart(300, 400));
+        stage.props.onTouchMove(touchStart(240, 402));
+        stage.props.onTouchEnd(touchEnd(200, 404));
+        await flush(16);
+      });
+      expect(counterText(r.root)).toBe("4 / 4");
+      expect(surfaceLabel(r.root)).toBe("图四");
+      await act(async () => {
+        stage.props.onTouchStart(touchStart(100, 400));
+        stage.props.onTouchMove(touchStart(160, 402));
+        stage.props.onTouchEnd(touchEnd(200, 404));
+        await flush(16);
+      });
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(surfaceLabel(r.root)).toBe("图三");
+      expect(calls.length).toBe(4);
+      // 底部拇指关闭仍可关闭整个预览。
+      await press(one(r.root, "qa-image-lightbox-bottom-close"));
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(0);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+});
+
+function flatMin(node: any): number {
+  const style = typeof node.props.style === "function" ? node.props.style({ pressed: false }) : node.props.style;
+  const flat = Array.isArray(style) ? Object.assign({}, ...style.filter(Boolean)) : (style ?? {});
+  return flat.minWidth ?? 0;
+}

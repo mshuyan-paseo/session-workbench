@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { qaAgentIdSchema, qaImageReadOutputSchema, type QaImageReadOutput } from "./qa-contract.ts";
+import { qaAgentIdSchema, qaImageErrorCodeSchema, qaImageReadOutputSchema, type QaImageReadOutput } from "./qa-contract.ts";
 import { CHAT_IMAGE_STRIP_MAX_INDEX } from "./chat-image-strip.ts";
 
 /**
@@ -22,6 +22,94 @@ export type ChatMessageImageReadOutput = QaImageReadOutput;
 export const chatMessageImageReadRpc = defineRpc({
   name: CHAT_MESSAGE_IMAGE_READ_RPC_NAME,
   input: chatMessageImageReadInputSchema,
+  output: qaImageReadOutputSchema,
+  permissions: ["daemon.manage"],
+});
+
+/**
+ * R251: read-only whole-session gallery index and unified safe image read.
+ * Additive siblings of chatMessageImageReadRpc (kept byte-for-byte compatible).
+ * Client input carries only stable locator metadata (kind/locator/index); local paths and
+ * user text are never accepted and never returned.
+ */
+export const CHAT_SESSION_GALLERY_MAX_ITEMS = 200;
+export const CHAT_SESSION_IMAGES_LIST_RPC_NAME = "session-workbench.chat.session.images.list";
+export const CHAT_SESSION_IMAGE_READ_RPC_NAME = "session-workbench.chat.session.image.read";
+
+const galleryMessageIdSchema = z.string().min(1).max(300).refine(
+  value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value),
+  "messageId 非法",
+);
+const galleryLocatorSchema = z.string().min(1).max(300).refine(
+  value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value),
+  "locator 非法",
+);
+
+export const chatSessionGalleryAssistantItemSchema = z.object({
+  kind: z.literal("assistant"),
+  messageId: galleryMessageIdSchema,
+  index: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX),
+  alt: z.string().max(300),
+  fileName: z.string().max(255),
+}).strict();
+
+export const chatSessionGalleryUserItemSchema = z.object({
+  kind: z.literal("user"),
+  messageId: galleryLocatorSchema,
+  imageId: z.string().max(300),
+  index: z.number().int().nonnegative().max(CHAT_SESSION_GALLERY_MAX_ITEMS - 1),
+  alt: z.string().max(300),
+  fileName: z.string().max(255).optional(),
+}).strict();
+
+export const chatSessionGalleryItemSchema = z.discriminatedUnion("kind", [
+  chatSessionGalleryAssistantItemSchema,
+  chatSessionGalleryUserItemSchema,
+]);
+export type ChatSessionGalleryItem = z.output<typeof chatSessionGalleryItemSchema>;
+
+export const chatSessionImagesListInputSchema = z.object({
+  agentId: qaAgentIdSchema,
+}).strict();
+export type ChatSessionImagesListInput = z.output<typeof chatSessionImagesListInputSchema>;
+
+export const chatSessionImagesListOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    items: z.array(chatSessionGalleryItemSchema).max(CHAT_SESSION_GALLERY_MAX_ITEMS),
+    truncated: z.boolean(),
+  }).strict(),
+  z.object({ ok: z.literal(false), code: qaImageErrorCodeSchema }).strict(),
+]);
+export type ChatSessionImagesListOutput = z.output<typeof chatSessionImagesListOutputSchema>;
+
+export const chatSessionImageReadInputSchema = z.discriminatedUnion("kind", [
+  z.object({
+    agentId: qaAgentIdSchema,
+    kind: z.literal("assistant"),
+    locator: galleryLocatorSchema,
+    index: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX),
+  }).strict(),
+  z.object({
+    agentId: qaAgentIdSchema,
+    kind: z.literal("user"),
+    locator: galleryLocatorSchema,
+    index: z.number().int().nonnegative().max(CHAT_SESSION_GALLERY_MAX_ITEMS - 1),
+  }).strict(),
+]);
+export type ChatSessionImageReadInput = z.output<typeof chatSessionImageReadInputSchema>;
+export type ChatSessionImageReadOutput = QaImageReadOutput;
+
+export const chatSessionImagesListRpc = defineRpc({
+  name: CHAT_SESSION_IMAGES_LIST_RPC_NAME,
+  input: chatSessionImagesListInputSchema,
+  output: chatSessionImagesListOutputSchema,
+  permissions: ["daemon.manage"],
+});
+
+export const chatSessionImageReadRpc = defineRpc({
+  name: CHAT_SESSION_IMAGE_READ_RPC_NAME,
+  input: chatSessionImageReadInputSchema,
   output: qaImageReadOutputSchema,
   permissions: ["daemon.manage"],
 });

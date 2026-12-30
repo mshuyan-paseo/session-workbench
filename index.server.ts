@@ -3,8 +3,9 @@ import { goalControlRpc } from "./shared/goal/contracts.ts";
 import { choicesRpc } from "./shared/choices.ts";
 import { qaAnswersRpc } from "./shared/qa-answers.ts";
 import { qaControlRpc, qaImageReadRpc } from "./shared/qa-contract.ts";
-import { chatMessageImageReadRpc } from "./shared/chat-image-contract.ts";
+import { chatMessageImageReadRpc, chatSessionImageReadRpc, chatSessionImagesListRpc } from "./shared/chat-image-contract.ts";
 import { createChatMessageImageHandler } from "./server/chat/image-strip.ts";
+import { createChatSessionGalleryHandlers } from "./server/chat/session-gallery.ts";
 import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { keyboardBeaconRpc } from "./shared/keyboard-beacon.ts";
@@ -93,6 +94,11 @@ export default function contribute(server: PluginServerContext, options: Session
   let qaV3: ReturnType<typeof createQaV3Handlers> | undefined;
   // R208: message-bottom attachment strip reader uses the same long-lived service handle.
   const chatMessageImageRead = createChatMessageImageHandler({
+    getPaseo: () => servicePaseo,
+    log,
+  });
+  // R251: whole-session gallery index + unified safe image read for cross-turn image switching.
+  const chatSessionGallery = createChatSessionGalleryHandlers({
     getPaseo: () => servicePaseo,
     log,
   });
@@ -234,6 +240,8 @@ export default function contribute(server: PluginServerContext, options: Session
   server.handle(qaControlRpc, (input, context) => qaV3!.control(input as any, context));
   server.handle(qaImageReadRpc, (input, context) => qaV3!.imageRead(input as any, context));
   server.handle(chatMessageImageReadRpc, input => chatMessageImageRead(input));
+  server.handle(chatSessionImagesListRpc, input => chatSessionGallery.list(input));
+  server.handle(chatSessionImageReadRpc, input => chatSessionGallery.read(input));
   server.handle(goalControlRpc, input => goal.control(input));
   server.handle(mobileStateRpc, annotations.mobileState);
   server.handle(annotationsStateSubscription, annotations.watchState);

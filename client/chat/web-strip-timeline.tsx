@@ -25,6 +25,7 @@ function WebBodyWithStrip(props: PluginTimelineItemProps<Data>) {
         text={props.item.data.text}
         hostId={props.host.id}
         theme={props.theme}
+        layout={props.layout}
       />
     </View>
   );
