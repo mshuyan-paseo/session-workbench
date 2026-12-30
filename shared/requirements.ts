@@ -9,6 +9,10 @@ import type {
   RequirementView,
 } from "./contracts.ts";
 import { parseDeferReason } from "./requirement-wake.ts";
+import { parseRequirementEmphasis, stripRequirementEmphasis } from "./requirement-emphasis.ts";
+
+// R248：关键词强调解析唯一入口，供客户端卡片、服务端索引与测试统一从本模块引入。
+export { parseRequirementEmphasis, stripRequirementEmphasis };
 
 /**
  * 需求清单的纯统计、排序、提醒与视图构造（零 Node/RN 副作用，服务端与客户端共用）。
@@ -727,7 +731,7 @@ export function formatOpenRequirementsIndex(
     const remaining = item.remaining?.trim() ? truncate(oneLine(item.remaining), 120) : "未填写";
     const parts = [
       item.id,
-      truncate(oneLine(item.title), 60),
+      truncate(oneLine(stripRequirementEmphasis(item.title)), 60),
       requirementSizeOf(item),
       `还差：${remaining}`,
       `等：${waiting}`,

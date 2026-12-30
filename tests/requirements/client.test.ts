@@ -148,7 +148,11 @@ const textContent = (el: any): string => {
     if (node === null || node === undefined || typeof node === "boolean") return "";
     if (typeof node === "string" || typeof node === "number") return String(node);
     if (Array.isArray(node)) return node.map(flatten).join("");
-    if (typeof node === "object" && node.props) return flatten(node.props.children);
+    if (typeof node === "object" && node.props) {
+      // R248：纯内联 EmphasizedText 无钩子，按真实渲染语义展开其返回的片段后再展平文本。
+      if (typeof node.type === "function" && !LEAF_TYPES.has(node.type)) return flatten(node.type(node.props));
+      return flatten(node.props.children);
+    }
     return "";
   };
   return flatten(el.props.children);

@@ -1437,7 +1437,7 @@ try {
     assertNoWorkloadUi('R71 desktop1280 expanded R1', snap, R69_FORBIDDEN_REST);
     assert.ok(!snap.rows.R1.frameLeaves.includes('等待 R2'), 'R71 expanded R1: 无纯「等待 Rx」标签');
     assert.ok(!snap.rows.R1.frameLeaves.some(text => text.startsWith('原要求：')), 'R71 expanded R1: 普通目标不出现原要求');
-    assert.ok(!snap.rows.R1.frameLeaves.some(text => text.includes('的依据：')), 'R71 expanded R1: 未阻塞项不出现任何等待依据');
+    assert.ok(!snap.rows.R1.frameLeaves.some(text => text.startsWith('等待 R')), 'R71 expanded R1: 未阻塞项不出现任何等待依据');
     let overflow = await r66Overflow();
     assert.ok(overflow.ok, 'R71 desktop expanded R1 must not overflow horizontally: ' + JSON.stringify(overflow));
     // 展开显式中项 R10：无批次/无依据/无 doneWhen，仍只有备注与关单按钮，无中/还差。
@@ -1451,9 +1451,9 @@ try {
     assert.ok(!snap.leafTexts.some(text => text.startsWith('批次：')), 'R71 desktop: 展开未带批次项时面板没有批次标签');
     // 展开被阻塞的旧需求 R8：等待依据保留，但纯「等待 Rx」标签不再绘制，也无默认中/还差。
     snap = await clickRequirementRow(reqPanel, 'R8');
-    assertExpandedRowLeaves('R71 desktop1280 expanded R8', snap, 'R8', ['仅被阻塞的旧需求', '等待 R2 的依据：接口 onTurnAfter 的等待事实', '暂无进展备注', '标记完成', '取消需求']);
+    assertExpandedRowLeaves('R71 desktop1280 expanded R8', snap, 'R8', ['仅被阻塞的旧需求', '等待 R2「旧数据：未填大小与剩余」：接口 onTurnAfter 的等待事实', '暂无进展备注', '标记完成', '取消需求']);
     assertNoWorkloadUi('R71 desktop1280 expanded R8', snap, R69_FORBIDDEN_REST);
-    assert.ok(!snap.leafTexts.some(text => /^等待 R\d+$/.test(text)), 'R71 desktop: 任何状态都不显示纯「等待 Rx」标签（只保留带「的依据：」的展开依据行）');
+    assert.ok(!snap.leafTexts.some(text => /^等待 R\d+$/.test(text)), 'R71 desktop: 任何状态都不显示纯「等待 Rx」标签（只保留展开详情里带目标标题的等待行）');
     // 展开已完成且带批次 R5：批次历史标签只在展开详情按需出现，显式 large/remaining 不显示，已结束无关单按钮。
     snap = await clickRequirementRow(reqPanel, 'R5');
     assertExpandedRowLeaves('R71 desktop1280 expanded R5', snap, 'R5', ['已完成：保留批次隐藏大小与还差', '批次：v0.3.4', '完成标准：验收通过', '暂无进展备注']);
@@ -1526,17 +1526,17 @@ try {
     assert.ok(!collapsed.leafTexts.some(text => text.startsWith('批次：') || text.startsWith('已并入 ')), 'R66 collapsed: 无批次/已并入视觉标签');
     // 折叠态不泄漏依据/完成标准/旧停滞数/remaining 原文（R66 经 R71 修订：旧数据与显式项都不画元信息）。
     const panelText = collapsed.panelText;
-    for (const hidden of ['的依据：', '完成标准：', '停滞', '接口 onTurnAfter 回报时目标续跑仍占用', 'R99', '批次：', '已并入 R']) assert.ok(!panelText.includes(hidden), `R66 collapsed rows must not show ${hidden}`);
+    for (const hidden of ['等待 R2「', '等待 R5「', '完成标准：', '停滞', '接口 onTurnAfter 回报时目标续跑仍占用', 'R99', '批次：', '已并入 R']) assert.ok(!panelText.includes(hidden), `R66 collapsed rows must not show ${hidden}`);
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-desktop-collapsed.png') });
     // 真实点击被阻塞项 R6 展开：逐条显示依据与备注/关单按钮；展开态同样无大小/还差/纯等待标签。
     let snap = await clickRequirementRow(reqPanel, 'R6');
-    assertExpandedRowLeaves('R66 desktop1200 expanded R6', snap, 'R6', ['需求清单按剩余工作量排序与依赖依据', '等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', '等待 R5 的依据：改同一处代码：shared/requirements.ts', '暂无进展备注', '标记完成', '取消需求']);
+    assertExpandedRowLeaves('R66 desktop1200 expanded R6', snap, 'R6', ['需求清单按剩余工作量排序与依赖依据', '等待 R2「目标续跑重构：状态机、停顿重试、单轨化、切号守卫与远程等待核验的超长标题会完整换行而不截断」：接口 onTurnAfter 回报时目标续跑仍占用', '等待 R5「灵动岛改用官方会话状态判定」：改同一处代码：shared/requirements.ts', '暂无进展备注', '标记完成', '取消需求']);
     assertNoWorkloadUi('R66 desktop1200 expanded R6', snap, R66_FORBIDDEN_REST);
     assert.ok(!snap.leafTexts.some(text => /^等待 R\d+(、R\d+)*$/.test(text)), 'R66 expanded: 不再绘制纯「等待 Rx、Ry」标签');
-    await reqPanel.getByText('等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', { exact: true }).waitFor({ state: 'visible' });
-    await reqPanel.getByText('等待 R5 的依据：改同一处代码：shared/requirements.ts', { exact: true }).waitFor({ state: 'visible' });
-    assert.equal(await reqPanel.getByText('的依据：', { exact: false }).count(), 2, 'exactly the expanded row evidence lines');
+    await reqPanel.getByText('等待 R2「目标续跑重构：状态机、停顿重试、单轨化、切号守卫与远程等待核验的超长标题会完整换行而不截断」：接口 onTurnAfter 回报时目标续跑仍占用', { exact: true }).waitFor({ state: 'visible' });
+    await reqPanel.getByText('等待 R5「灵动岛改用官方会话状态判定」：改同一处代码：shared/requirements.ts', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await reqPanel.getByText(/^等待 R\d+「/).count(), 2, 'exactly the expanded row evidence lines with target titles');
     // 其他行仍折叠只剩标题（如 R2 显式 large + remaining + doneWhen）。
     assertTitleOnlyRow('R66 desktop1200 expanded R6 other rows', snap, R66_REQ_ITEMS, 'R2');
     const overflow = await r66Overflow();
@@ -1566,7 +1566,7 @@ try {
     assert.ok(metrics.panelWidth >= 380 && metrics.panelWidth <= 390, 'panel width fills narrow viewport: ' + JSON.stringify(metrics));
     assert.ok(metrics.shellHeight <= 441 && metrics.shellHeight >= 300, 'shell height clamped to native <=440: ' + JSON.stringify(metrics));
     assert.ok(metrics.scrollHeight >= metrics.clientHeight && metrics.shellHeight <= 441, 'content bounded by native 440 limit: ' + JSON.stringify(metrics));
-    assert.ok(!collapsed.panelText.includes('的依据：'), 'collapsed by default');
+    assert.ok(!collapsed.panelText.includes('等待 R'), 'collapsed by default: no waiting evidence lines');
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-mobile390-collapsed.png') });
     await scrollToBottom('[data-testid="requirement-checklist-panel"]');
@@ -1583,10 +1583,10 @@ try {
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-mobile390-bottom.png') });
     // 真实点击 R6 展开：390 宽依据完整换行，仍无大小/还差。
     let snap = await clickRequirementRow(reqPanel, 'R6');
-    assertExpandedRowLeaves('R66 mobile390 expanded R6', snap, 'R6', ['需求清单按剩余工作量排序与依赖依据', '等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', '等待 R5 的依据：改同一处代码：shared/requirements.ts', '暂无进展备注', '标记完成', '取消需求']);
+    assertExpandedRowLeaves('R66 mobile390 expanded R6', snap, 'R6', ['需求清单按剩余工作量排序与依赖依据', '等待 R2「目标续跑重构：状态机、停顿重试、单轨化、切号守卫与远程等待核验的超长标题会完整换行而不截断」：接口 onTurnAfter 回报时目标续跑仍占用', '等待 R5「灵动岛改用官方会话状态判定」：改同一处代码：shared/requirements.ts', '暂无进展备注', '标记完成', '取消需求']);
     assertNoWorkloadUi('R66 mobile390 expanded R6', snap, R66_FORBIDDEN_REST);
-    await reqPanel.getByText('等待 R2 的依据：接口 onTurnAfter 回报时目标续跑仍占用', { exact: true }).waitFor({ state: 'visible' });
-    await reqPanel.getByText('等待 R5 的依据：改同一处代码：shared/requirements.ts', { exact: true }).waitFor({ state: 'visible' });
+    await reqPanel.getByText('等待 R2「目标续跑重构：状态机、停顿重试、单轨化、切号守卫与远程等待核验的超长标题会完整换行而不截断」：接口 onTurnAfter 回报时目标续跑仍占用', { exact: true }).waitFor({ state: 'visible' });
+    await reqPanel.getByText('等待 R5「灵动岛改用官方会话状态判定」：改同一处代码：shared/requirements.ts', { exact: true }).waitFor({ state: 'visible' });
     overflow = await r66Overflow();
     assert.ok(overflow.ok, '390-wide expanded evidence must wrap without horizontal overflow: ' + JSON.stringify(overflow));
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r66-mobile390-expanded.png') });
@@ -1682,7 +1682,7 @@ try {
     assert.deepEqual(snap.wrapRows, [], 'R69 desktop1280 collapsed: no meta wrap rows');
     const overflow = await r66Overflow();
     assert.ok(overflow.ok, 'desktop R69 panel must not overflow horizontally: ' + JSON.stringify(overflow));
-    assert.ok(!snap.panelText.includes('的依据：'), 'collapsed rows keep evidence hidden');
+    assert.ok(!snap.panelText.includes('等待 R'), 'collapsed rows keep evidence hidden');
     await mkdir(evidenceDir, { recursive: true });
     await page.locator(REQ_SHELL).screenshot({ path: join(evidenceDir, 'r69-desktop-collapsed.png') });
   });
@@ -2750,6 +2750,9 @@ try {
     });
     await page.setViewportSize({ width: 1280, height: 900 });
   });
+  // ---- R248：需求面板大白话 + **关键词** 内联高亮真实排版验收（独立 Edge 页、桌面 1280 + 手机 390/320、浅/深）。 ----
+  // 独立脚本 tests/r248-requirement-emphasis-browser.mjs 自带页面/浏览器/清理，随 verify:ui 自动执行；失败向上抛出计入主门禁。
+  await import('./r248-requirement-emphasis-browser.mjs');
   await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
 } catch (error) {

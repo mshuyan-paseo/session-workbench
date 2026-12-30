@@ -940,7 +940,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R1").props.onPress(); });
     const expandedR1Tree = renderer.toJSON();
     const expandedR1 = textsOf(findRowFrame(expandedR1Tree, "R1"));
-    expect(expandedR1).toEqual(["续跑重构", "等 R3", "等待 R3 的依据：接口 POST /agents/turn", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR1).toEqual(["续跑重构", "等 R3", "等待 R3「侧边栏状态」：接口 POST /agents/turn", "暂无进展备注", "标记完成", "取消需求"]);
     expect(titleColumnNode(expandedR1Tree, "R1").children).toHaveLength(2);
     expect(textsOf(expandedR1Tree).join(" | ")).not.toContain("改同一处代码：shared/requirements.ts"); // 仅展开项显示自己的依据
     expect(expandedR1).not.toContain("大");
@@ -951,7 +951,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R6").props.onPress(); });
     const expandedR6Tree = renderer.toJSON();
     const expandedR6 = textsOf(findRowFrame(expandedR6Tree, "R6"));
-    expect(expandedR6).toEqual(["需求排序", "等 R3", "等待 R3 的依据：改同一处代码：shared/requirements.ts", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR6).toEqual(["需求排序", "等 R3", "等待 R3「侧边栏状态」：改同一处代码：shared/requirements.ts", "暂无进展备注", "标记完成", "取消需求"]);
     expect(textsOf(expandedR6Tree).join(" | ")).not.toContain("接口 POST /agents/turn");
     expect(expandedR6).not.toContain("小");
     expect(expandedR6.some((text) => text.startsWith("还差：") || text.includes("等侧边栏接口"))).toBe(false);
@@ -1097,7 +1097,7 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：显式大小�
       { id: "R3", expected: ["只填还差不补徽标", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
       { id: "R4", expected: ["显式中等且还差", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
       { id: "R5", expected: ["显式大且剩余纯空白", "等你确认", "暂无进展备注", "标记完成", "取消需求"], hidden: ["大"] },
-      { id: "R6", expected: ["仅被阻塞的旧数据", "等 R1", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中", "等待 R1"] },
+      { id: "R6", expected: ["仅被阻塞的旧数据", "等 R1", "等待 R1「旧数据待办」：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中", "等待 R1"] },
       { id: "R1", expected: ["旧数据待办", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
     ];
     for (const { id, expected, hidden } of cases) {

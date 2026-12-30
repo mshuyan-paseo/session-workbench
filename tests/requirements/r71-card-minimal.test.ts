@@ -64,7 +64,11 @@ const textContent = (el: any): string => {
     if (node === null || node === undefined || typeof node === "boolean") return "";
     if (typeof node === "string" || typeof node === "number") return String(node);
     if (Array.isArray(node)) return node.map(flatten).join("");
-    if (typeof node === "object" && node.props) return flatten(node.props.children);
+    if (typeof node === "object" && node.props) {
+      // R248：纯内联 EmphasizedText 无钩子，按真实渲染语义展开其返回的片段后再展平文本。
+      if (typeof node.type === "function" && !LEAF_TYPES.has(node.type)) return flatten(node.type(node.props));
+      return flatten(node.props.children);
+    }
     return "";
   };
   return flatten(el.props.children);
@@ -205,7 +209,7 @@ describe("派单176 R71：需求卡片彻底精简——列表只列出有哪些
         "带批次与阻塞的显式小项",
         "等 R2",
         "批次：v0.3.4",
-        "等待 R2 的依据：接口 onTurnAfter 的等待事实",
+        "等待 R2「前置大项」：接口 onTurnAfter 的等待事实",
         "完成标准：v0.3.4 实测通过",
         "正在收尾",
         "标记完成",
@@ -219,7 +223,7 @@ describe("派单176 R71：需求卡片彻底精简——列表只列出有哪些
       // 展开态同样不显示大小徽标与剩余量/还差——原始数据仍在条目上，只是不给用户看。
       NO_WORKLOAD_NOISE(rowTexts(expandedR1, "R1"));
       for (const hidden of ["小", "还差：只差回归与实测", "只差回归与实测"]) expect(rowTexts(expandedR1, "R1")).not.toContain(hidden);
-      expect(rowTexts(expandedR1, "R1").some(text => text.startsWith("等待 R2") && !text.includes("依据"))).toBe(false);
+      expect(rowTexts(expandedR1, "R1").some(text => /^等待 R\d+$/.test(text))).toBe(false);
       expect(rowTexts(expandedR1, "R1").some(text => text.startsWith("原要求："))).toBe(false);
       // 未展开的活跃行保持折叠：标题 Text + 静态副行 View（展开块是兄弟节点，不影响标题列）。
       expect(rowTexts(expandedR1, "R2")).toEqual(["前置大项", "待排期"]);

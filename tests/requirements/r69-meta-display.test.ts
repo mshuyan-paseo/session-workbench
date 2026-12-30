@@ -60,7 +60,11 @@ const textContent = (el: any): string => {
     if (node === null || node === undefined || typeof node === "boolean") return "";
     if (typeof node === "string" || typeof node === "number") return String(node);
     if (Array.isArray(node)) return node.map(flatten).join("");
-    if (typeof node === "object" && node.props) return flatten(node.props.children);
+    if (typeof node === "object" && node.props) {
+      // R248：纯内联 EmphasizedText 无钩子，按真实渲染语义展开其返回的片段后再展平文本。
+      if (typeof node.type === "function" && !LEAF_TYPES.has(node.type)) return flatten(node.type(node.props));
+      return flatten(node.props.children);
+    }
     return "";
   };
   return flatten(el.props.children);
@@ -258,7 +262,7 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
       expect(all.filter(text => text === "小" || text === "大")).toEqual([]);
       // 展开 R2：逐条依据可见；不显示纯「等待 Rx」标签，也不显示大小/还差。
       const expanded = render(items, { compact, expandedId: "R2" });
-      expect(rowTexts(expanded, "R2")).toEqual(["等待中的旧需求", "等 R1", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"]);
+      expect(rowTexts(expanded, "R2")).toEqual(["等待中的旧需求", "等 R1", "等待 R1「前置需求」：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"]);
       expect(rowTexts(expanded, "R2")).not.toContain("等待 R1");
       expect(rowTexts(expanded, "R2")).not.toContain("中");
       expect(rowTexts(expanded, "R2").some(text => text.startsWith("还差："))).toBe(false);
@@ -267,7 +271,7 @@ describe("派单171 R69（经派单176 R71 彻底精简修订）：需求面板�
       // 展开 R3（显式大 + remaining + doneWhen + 两条之一依据）：依据与完成标准在，仍无「大」「还差」。
       const expandedR3 = render(items, { compact, expandedId: "R3" });
       expect(rowTexts(expandedR3, "R3")).toEqual([
-        "显式大且被阻塞", "等 R1", "等待 R1 的依据：改同一处代码：shared/requirements.ts", "完成标准：回归通过", "暂无进展备注", "标记完成", "取消需求",
+        "显式大且被阻塞", "等 R1", "等待 R1「前置需求」：改同一处代码：shared/requirements.ts", "完成标准：回归通过", "暂无进展备注", "标记完成", "取消需求",
       ]);
       expect(rowTexts(expandedR3, "R3")).not.toContain("大");
       expect(rowTexts(expandedR3, "R3").some(text => text.startsWith("还差：") || text.includes("重写状态机"))).toBe(false);

@@ -7,7 +7,9 @@ import {
   effectiveBlockedBy,
   isMergedRequirement,
   mergedRequirementIdsOf,
+  parseRequirementEmphasis,
   partitionRequirements,
+  stripRequirementEmphasis,
   type RequirementLiveSublineTone,
 } from "../../shared/requirements";
 import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from "./theme";
@@ -81,9 +83,43 @@ const STATUS_LABEL: Record<RequirementItem["status"], string> = {
 
 /** R152：显式免催派豁免的克制短文案（仅展开详情展示，折叠标题行保持 R71 极简几何）。 */
 const WAKE_EXEMPT_LABEL: Record<NonNullable<RequirementItem["wakeExempt"]>, string> = {
-  umbrella: "免催派：总括父需求",
-  window_wait: "免催派：等合适时机",
+  // R248：面向用户的大白话，不再泄露内部「免催派」调度术语；存储值/判定语义不变。
+  umbrella: "总目标",
+  window_wait: "暂缓等待",
 };
+
+/**
+ * R248：标题与展开说明共用的纯内联关键词强调。
+ * 只输出原始字符串与嵌套的 <Text testID="requirement-emphasis-mark">，绝不生成背景色块、圆角胶囊或 padding：
+ *  - 标题未完成项：主题 accent + 600，一眼定位核心词；普通片段沿用外层颜色/字重；
+ *  - 标题已关闭项：高亮仅加 600，继承外层灰化色、opacity 与删除线，不抢焦点；
+ *  - 展开说明：高亮正文主色 foreground + 600，普通说明由外层保持 foregroundMuted + 400。
+ * 外层 <Text> 负责字号/行高/颜色继承，因此 Web 与 iOS/Android 原生的自然折行、行盒几何完全一致。
+ */
+function EmphasizedText({ text, variant, closed = false, theme }: {
+  text: string;
+  variant: "title" | "detail";
+  closed?: boolean;
+  theme: PluginTheme;
+}) {
+  const colors = theme.colors;
+  const segments = parseRequirementEmphasis(text);
+  return (
+    <>
+      {segments.map((segment, index) => {
+        if (!segment.highlighted) return segment.text;
+        const style = variant === "title"
+          ? (closed ? { fontWeight: "600" as const } : { color: colors.accent, fontWeight: "600" as const })
+          : { color: colors.foreground, fontWeight: "600" as const };
+        return (
+          <Text key={`emphasis-${index}`} testID="requirement-emphasis-mark" style={style}>
+            {segment.text}
+          </Text>
+        );
+      })}
+    </>
+  );
+}
 
 /**
  * 一条轨道行。外层普通 View 承载轨道几何并用 justifyContent:"center"（纵向主轴）让单行内容在
@@ -120,7 +156,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const mergedLabel = mergedTarget ? `已并入 ${mergedTarget}` : null;
   const statusText = mergedLabel ?? STATUS_LABEL[item.status];
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
-  // R189/R233：等合适时机有可选短原因（最多 12 个用户可见字符）时，展开详情与无障碍名一并带上。
+  // R189/R233/R248：暂缓等待有可选短原因（最多 12 个用户可见字符）时，展开详情与无障碍名一并带上人话标签。
   const wakeExemptReason = item.wakeExempt === "window_wait" && typeof item.windowWaitReason === "string" ? item.windowWaitReason.trim() : "";
   const wakeExemptLabel = item.wakeExempt !== undefined
     ? (wakeExemptReason.length > 0 ? `${WAKE_EXEMPT_LABEL[item.wakeExempt]} · ${wakeExemptReason}` : WAKE_EXEMPT_LABEL[item.wakeExempt])
@@ -131,6 +167,12 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   // R174：主条目展开时按需汇总挂在其名下的已并入子项（扁平列表不再绘制子项行）。
   const mergedIds = merged && expanded ? [] : mergedRequirementIdsOf([...byId.values()], item.id);
   const note = item.latestNote && item.latestNote.trim() ? item.latestNote : "暂无进展备注";
+  // R248：无有效 **关键词** 的普通标题/说明保持原有纯字符串子节点，零额外组件/文本碎片；
+  // 仅含成对高亮标记时才经 EmphasizedText 产出纯内联嵌套 <Text>。
+  const titleHasEmphasis = parseRequirementEmphasis(item.title).some(segment => segment.highlighted);
+  const doneWhenText = item.doneWhen?.trim() ?? "";
+  const doneWhenHasEmphasis = doneWhenText.length > 0 && parseRequirementEmphasis(doneWhenText).some(segment => segment.highlighted);
+  const noteHasEmphasis = parseRequirementEmphasis(note).some(segment => segment.highlighted);
   // 派单 176（R71）：size / remaining 仍完整保留在 item 与 shared 排序算法中供 AI 内部调度，
   // 但面板任何状态都不读取、不渲染它们；blockedBy 只用于展开详情里的依据（开放阻塞项）。
   // 已关闭/已并入行不再展示依据；只有仍开放的阻塞项可在展开详情逐条核对 evidence。
@@ -151,7 +193,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
         accessible
         accessibilityRole="button"
         accessibilityState={{ expanded }}
-        accessibilityLabel={`${item.id} ${item.title}，${statusText}${wakeExemptLabel !== null ? `，${wakeExemptLabel}` : ""}`}
+        accessibilityLabel={`${item.id} ${stripRequirementEmphasis(item.title)}，${statusText}${wakeExemptLabel !== null ? `，${wakeExemptLabel}` : ""}`}
         onPress={() => onToggle?.(item.id)}
       >
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: m.gap }}>
@@ -180,7 +222,9 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
                 textDecorationLine: closed ? "line-through" : "none",
               }}
             >
-              {item.title}
+              {titleHasEmphasis
+                ? <EmphasizedText text={item.title} variant="title" closed={closed} theme={theme} />
+                : item.title}
             </Text>
             {/* R174：实时副行（仅 active 条目，六层互斥优先级由 deriveRequirementLiveSubline 唯一决定）。
                 非 Pressable、无按钮：等待确认只是状态提示，绝不新增确认卡片按钮。 */}
@@ -239,15 +283,28 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
           ) : null}
           {/* 派单169 R66：被阻塞条目展开后逐条展示等待依据（具体代码位置/接口/同一处代码文件）；
               旧条目或未阻塞条目不渲染任何依据行；R71 起折叠态也不再画「等待 Rx」标签。 */}
-          {blockers.map(entry => (
-            <Text key={entry.id} style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{`等待 ${entry.id} 的依据：${entry.evidence}`}</Text>
-          ))}
+          {blockers.map(entry => {
+            const target = byId.get(entry.id);
+            const targetTitle = target ? stripRequirementEmphasis(target.title) : "";
+            const waitingText = targetTitle.trim().length > 0
+              ? `等待 ${entry.id}「${targetTitle}」：${entry.evidence}`
+              : `等待 ${entry.id}：${entry.evidence}`;
+            return (
+              <Text key={entry.id} style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{waitingText}</Text>
+            );
+          })}
           {/* 派单 77（R24）：完成判据克制展示——做到哪一步即关单一目了然；
               折叠态零变化，旧条目无 doneWhen 时不渲染该行。 */}
-          {item.doneWhen?.trim() ? (
-            <Text style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{`完成标准：${item.doneWhen.trim()}`}</Text>
+          {doneWhenText ? (
+            <Text style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>
+              {doneWhenHasEmphasis
+                ? <EmphasizedText text={`完成标准：${doneWhenText}`} variant="detail" theme={theme} />
+                : `完成标准：${doneWhenText}`}
+            </Text>
           ) : null}
-          <Text style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>{note}</Text>
+          <Text style={{ fontSize: sm, fontWeight: "400", color: colors.foregroundMuted }}>
+            {noteHasEmphasis ? <EmphasizedText text={note} variant="detail" theme={theme} /> : note}
+          </Text>
           {/* 仅未完成条目可手动关单；已结束条目只展示备注，不渲染任何按钮。 */}
           {!closed && (
             <View style={{ flexDirection: "row", gap: m.gap, marginTop: 6 }}>
