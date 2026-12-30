@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.1（2026-12-30）
 
 ### R233 单条隐藏需求胶囊、`windowWaitReason` 12 字上限与索引静态回显（2026-12-30 用户经 `c-154` 拍板，分支 `feat/r233-capsule-and-window-wait`，基线 `origin/main = v0.9.0 = b8f5ec3d`，版本保持 `0.9.0`，仅功能分支）
 
