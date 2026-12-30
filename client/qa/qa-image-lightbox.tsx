@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as ReactNative from "react-native";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { pinQaImageKey, pinQaImageUri, unpinQaImageKey, unpinQaImageUri } from "./qa-image.tsx";
 import { subscribeQaKeydown } from "./web.ts";
 
@@ -240,7 +241,7 @@ export function resolveLightboxSwipeDelta(input: LightboxSwipeInput): -1 | 0 | 1
 }
 
 const LIGHTBOX_ERROR_LABELS: Record<string, string> = {
-  TOO_LARGE: "图片过大，无法预览",
+  TOO_LARGE: `图片过大，无法预览（单张上限 ${QA_IMAGE_MAX_SIZE_LABEL}）`,
   UNSUPPORTED: "不支持的图片格式",
   NOT_ALLOWED: "图片不可访问",
   NOT_FOUND: "图片不存在或已被删除",

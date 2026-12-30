@@ -4,6 +4,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { chatMessageImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { chatStripOverflowLabel, extractChatStripImageCandidates, type ChatStripImageCandidate, type ChatStripImageExtraction } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
@@ -80,7 +81,7 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
     return (
       <View
         testID={`chat-image-strip-oversized-${candidate.index}`}
-        accessibilityLabel="图片过大"
+        accessibilityLabel={`图片过大（单张上限 ${QA_IMAGE_MAX_SIZE_LABEL}）`}
         aria-disabled={true}
         style={{ width, height, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface2 ?? c.surface1, alignItems: "center", justifyContent: "center" }}
       >

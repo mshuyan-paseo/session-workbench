@@ -24,6 +24,7 @@ import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice
 import { choiceDraftKey, clearChoiceDraft, getChoiceDraft, setChoiceDraft } from "../choices/draft-store.ts";
 import { QaImage, qaImageCacheKeyOf } from "./qa-image.tsx";
 import { QaGalleryLightbox, buildQaTopicsGallerySlides, type QaGallerySlide } from "./qa-gallery-lightbox.tsx";
+import { QaRoundImageStrip, groupQaRoundRenderUnits } from "./qa-round-image-strip.tsx";
 import { useMultilineInputAutosize } from "./use-multiline-input-autosize.ts";
 import { deriveLegacyQaEntries, legacyAnswerItemsOf, legacyAnswerTopicId, type LegacyAnswerInboxEntry, type LegacyChoiceInboxEntry } from "./qa-model.ts";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
@@ -1890,6 +1891,14 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
     ? { dataSet: { caScope: JSON.stringify(annotationScope), caOwner: runtime.instanceId } }
     : {};
 
+  const openQaGalleryAt = (topicId: string, turnId: string, blockIndex: number) => {
+    // R255 / REQ-123: 当前问答专注页所有可见话题的已加载图片汇成同一队列，可跨话题左右滑切。
+    // R257: inline 大图与 strip 缩略图共用同一 qaImageCacheKeyOf(agentId, topicId, turnId, blockIndex, 0)。
+    const slides = buildQaTopicsGallerySlides(visibleEntries, roundsByTopic, resolvedAgentId);
+    const initialKey = qaImageCacheKeyOf(resolvedAgentId, topicId, turnId, blockIndex, 0);
+    setPreview({ slides, initialKey });
+  };
+
   const renderBlock = (round: QaRenderedRound, block: QaRenderedBlock, index: number, topicId: string) => {
     if (block.kind === "text") {
       const messageId = qaFocusAnnotationMessageId(round.turnId, index);
@@ -1920,23 +1929,32 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
         </View>
       );
     }
-    const alignSelf = block.role === "user" ? "flex-end" : "flex-start";
+    // R257: inline big image / user attachment = clean full-width adaptive rounded image (chat-aligned).
     return (
-      <View key={`${round.turnId}-${index}`} style={{ alignSelf, maxWidth: "100%" }}>
+      <View key={`${round.turnId}-${index}`} style={{ width: "100%", maxWidth: "100%", minWidth: 0 }}>
         <QaImage agentId={resolvedAgentId} topicId={topicId} turnId={round.turnId} blockIndex={index} alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
-          onOpen={() => {
-            // R255 / REQ-123: 当前问答专注页所有可见话题的已加载图片汇成同一队列，可跨话题左右滑切。
-            const slides = buildQaTopicsGallerySlides(visibleEntries, roundsByTopic, resolvedAgentId);
-            const initialKey = qaImageCacheKeyOf(resolvedAgentId, topicId, round.turnId, index, 0);
-            setPreview({ slides, initialKey });
-          }} />
+          display={block.display === "strip" ? "strip" : "inline"}
+          onOpen={() => openQaGalleryAt(topicId, round.turnId, index)} />
       </View>
     );
   };
 
   const renderRound = (round: QaRenderedRound, roundIndex: number, topicId: string) => (
     <View key={`${round.turnId}-${roundIndex}`} testID={`qa-round-${round.turnId}`} style={{ width: "100%", gap: compact ? 10 : 12 }}>
-      {round.blocks.map((block, index) => renderBlock(round, block, index, topicId))}
+      {groupQaRoundRenderUnits(round.blocks).map(unit => (
+        unit.kind === "image_strip" ? (
+          <QaRoundImageStrip
+            key={`strip-${round.turnId}-${unit.items[0]?.index ?? 0}`}
+            agentId={resolvedAgentId}
+            topicId={topicId}
+            turnId={round.turnId}
+            items={unit.items}
+            theme={theme}
+            compact={compact}
+            onOpen={blockIndex => openQaGalleryAt(topicId, round.turnId, blockIndex)}
+          />
+        ) : renderBlock(round, unit.block, unit.index, topicId)
+      ))}
     </View>
   );
 

@@ -99,15 +99,15 @@ function* walk(root: AstNode): Generator<AstNode> {
  * real image sharing a paragraph with inline HTML (accepted false negative: same policy as host
  * raw HTML being private/unreplicated). Definitions are still collected from ordinary AST nodes.
  */
-function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly string[] }> {
-  const stack: Array<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly string[] }> = [{ node: root, htmlOpaque: false, ancestors: [] }];
+function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly AstNode[] }> {
+  const stack: Array<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly AstNode[] }> = [{ node: root, htmlOpaque: false, ancestors: [] }];
   while (stack.length > 0) {
     const { node, htmlOpaque, ancestors } = stack.pop()!;
     yield { node, htmlOpaque, ancestors };
     const children = node.children;
     if (!children || children.length === 0) continue;
     const inlineHtmlBoundary = node !== root && children.some(child => child.type === "html");
-    const childAncestors = [...ancestors, node.type];
+    const childAncestors = [...ancestors, node];
     for (let i = children.length - 1; i >= 0; i -= 1) stack.push({ node: children[i]!, htmlOpaque: htmlOpaque || inlineHtmlBoundary, ancestors: childAncestors });
   }
 }
@@ -143,10 +143,38 @@ function plainTextOf(root: AstNode): string {
   return out;
 }
 
+/** R257: readable fallback for a link wrapper that contains an image: replace each image node with `[图片：alt]`. */
+function readableTextWithImagePlaceholders(root: AstNode): string {
+  let out = "";
+  const stack: AstNode[] = [...(root.children ?? [])].reverse();
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
+      if (typeof node.value === "string") out += node.value;
+      continue;
+    }
+    if (node.type === "image" || node.type === "imageReference") {
+      const readable = readablePlaceholderAlt(node.alt ?? "");
+      out += `[图片：${readable.length > 0 ? readable : "未提供说明"}]`;
+      continue;
+    }
+    if (node.children && node.children.length > 0) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
+    }
+  }
+  return out;
+}
+
+/** R145 placeholder alt normalization (shared by QA render placeholders + link-wrapper fallback text). */
+export function readablePlaceholderAlt(raw: string | null | undefined): string {
+  return String(raw ?? "").replace(/[\[\]<>\`\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
 interface ParsedChatMarkdown {
   readonly root: AstNode;
   readonly definitions: ReadonlyMap<string, string>;
   readonly insideSlashMath: (offset: number | null | undefined) => boolean;
+  readonly slashMathRanges: readonly { start: number; end: number }[];
 }
 
 function parseChatMarkdown(markdown: string): ParsedChatMarkdown {
@@ -166,10 +194,26 @@ function parseChatMarkdown(markdown: string): ParsedChatMarkdown {
     if (node.type !== "definition" || typeof node.identifier !== "string" || typeof node.url !== "string") continue;
     if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url); // first definition wins
   }
-  return { root, definitions, insideSlashMath };
+  return { root, definitions, insideSlashMath, slashMathRanges };
 }
 
-interface LocalImageOccurrence {
+export interface QaMarkdownLinkWrapper {
+  readonly start: number;
+  readonly end: number;
+  /** Path-free readable replacement text (inner images become `[图片：alt]`). */
+  readonly text: string;
+}
+
+/**
+ * R257: one unified mdast occurrence shared by the chat recognizer and the QA renderer.
+ *  - `eligible` is true only for a decoded legal local raster destination;
+ *  - `htmlOpaque` mirrors the chat raw-inline-HTML boundary (chat excludes opaque occurrences;
+ *    QA still sanitizes them to plain text placeholders without ever promoting them to image blocks);
+ *  - `promotable` is true only for a top-level paragraph direct child image (QA inline split);
+ *  - `linkWrapper` identifies an enclosing link/linkReference for image-wrapped links so QA can
+ *    replace the whole wrapper and never leak the outer destination.
+ */
+export interface QaMarkdownImageOccurrence {
   readonly kind: "inline_image" | "link";
   readonly key: string;
   readonly destination: string;
@@ -177,8 +221,25 @@ interface LocalImageOccurrence {
   readonly alt: string;
   readonly start: number | null;
   readonly end: number | null;
-  /** MF-01: true only for image/imageReference whose strict ancestor chain is root -> paragraph. */
   readonly promotable: boolean;
+  readonly eligible: boolean;
+  readonly htmlOpaque: boolean;
+  readonly linkWrapper: QaMarkdownLinkWrapper | null;
+}
+
+export interface QaMarkdownDefinitionRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface QaMarkdownImageAnalysis {
+  readonly occurrences: readonly QaMarkdownImageOccurrence[];
+  readonly definitions: readonly QaMarkdownDefinitionRange[];
+  /**
+   * R145 safety shield: parser-owned opaque ranges (code/inlineCode/math/inlineMath + slash-delimiter math)
+   * where residual legacy-syntax downgrade must never touch source text.
+   */
+  readonly protectedRanges: readonly { readonly start: number; readonly end: number }[];
 }
 
 /**
@@ -187,23 +248,19 @@ interface LocalImageOccurrence {
  * (`link`/`linkReference`). The same conservative HTML/math/code filters as R208 apply to both.
  * Percent decoding happens exactly once here (R1-MF-01).
  */
-function collectLocalImageOccurrences(markdown: string): readonly LocalImageOccurrence[] {
-  const parsed = parseChatMarkdown(markdown);
-  const out: LocalImageOccurrence[] = [];
+function collectOccurrencesFromParsed(parsed: ParsedChatMarkdown): QaMarkdownImageOccurrence[] {
+  const out: QaMarkdownImageOccurrence[] = [];
   for (const { node, htmlOpaque, ancestors } of walkConservative(parsed.root)) {
-    if (htmlOpaque) continue;
     let kind: "inline_image" | "link";
     let rawDestination: string | null = null;
     let rawLabel = "";
     if (node.type === "image") {
       kind = "inline_image";
-      if (typeof node.url !== "string") continue;
-      rawDestination = node.url;
+      rawDestination = typeof node.url === "string" ? node.url : null;
       rawLabel = node.alt ?? "";
     } else if (node.type === "imageReference") {
       kind = "inline_image";
-      if (typeof node.identifier !== "string") continue;
-      rawDestination = parsed.definitions.get(node.identifier) ?? null;
+      rawDestination = typeof node.identifier === "string" ? parsed.definitions.get(node.identifier) ?? null : null;
       rawLabel = node.alt ?? "";
     } else if (node.type === "link") {
       kind = "link";
@@ -218,33 +275,99 @@ function collectLocalImageOccurrences(markdown: string): readonly LocalImageOccu
       rawDestination = parsed.definitions.get(node.identifier) ?? null;
       rawLabel = plainTextOf(node);
     } else continue;
-    if (rawDestination === null) continue;
     const start = node.position?.start?.offset;
     const end = node.position?.end?.offset;
     if (parsed.insideSlashMath(start)) continue;
-    const decoded = decodeWorkspaceLocalImageDestination(rawDestination);
-    if (!decoded.ok || !isLocalRasterPath(decoded.path)) continue;
+    const decoded: ReturnType<typeof decodeWorkspaceLocalImageDestination> = rawDestination === null
+      ? { ok: false }
+      : decodeWorkspaceLocalImageDestination(rawDestination);
+    const eligible = decoded.ok && isLocalRasterPath(decoded.path);
+    // Pure links only participate when they resolve to a legal local raster path (R256 behavior).
+    // Image/imageReference nodes are also reported when remote/invalid/unresolved so QA can still
+    // downgrade their raw syntax to a safe plain-text placeholder (chat filters them via `eligible`).
+    if (kind === "link" && !eligible) continue;
+    let linkWrapper: QaMarkdownLinkWrapper | null = null;
+    if (kind === "inline_image") {
+      for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+        const ancestor = ancestors[i]!;
+        if (ancestor.type !== "link" && ancestor.type !== "linkReference") continue;
+        const wrapperStart = ancestor.position?.start?.offset;
+        const wrapperEnd = ancestor.position?.end?.offset;
+        if (typeof wrapperStart === "number" && typeof wrapperEnd === "number" && wrapperEnd > wrapperStart) {
+          linkWrapper = { start: wrapperStart, end: wrapperEnd, text: readableTextWithImagePlaceholders(ancestor) };
+        }
+        break;
+      }
+    }
     out.push({
       kind,
-      key: localImageDedupeKey(decoded.path),
-      destination: decoded.path,
-      relative: decoded.relative,
+      key: decoded.ok ? localImageDedupeKey(decoded.path) : "",
+      destination: decoded.ok ? decoded.path : (rawDestination ?? ""),
+      relative: decoded.ok ? decoded.relative : false,
       alt: cleanAlt(rawLabel),
       start: typeof start === "number" ? start : null,
       end: typeof end === "number" ? end : null,
-      promotable: kind === "inline_image" && ancestors.length === 2 && ancestors[0] === "root" && ancestors[1] === "paragraph",
+      promotable: kind === "inline_image" && ancestors.length === 2 && ancestors[0]!.type === "root" && ancestors[1]!.type === "paragraph",
+      eligible,
+      htmlOpaque,
+      linkWrapper,
     });
   }
   return out;
 }
 
-function buildStripExtraction(occurrences: readonly LocalImageOccurrence[]): ChatStripImageExtraction {
+function collectLocalImageOccurrences(markdown: string): readonly QaMarkdownImageOccurrence[] {
+  return collectOccurrencesFromParsed(parseChatMarkdown(markdown));
+}
+
+function collectDefinitionRanges(root: AstNode): QaMarkdownDefinitionRange[] {
+  const ranges: QaMarkdownDefinitionRange[] = [];
+  for (const node of walk(root)) {
+    if (node.type !== "definition") continue;
+    const start = node.position?.start?.offset;
+    const end = node.position?.end?.offset;
+    if (typeof start === "number" && typeof end === "number" && end > start) ranges.push({ start, end });
+  }
+  return ranges.sort((a, b) => a.start - b.start);
+}
+
+/** R257: single authoritative AST occurrence list shared with QA (chat consumers filter `eligible`/`htmlOpaque`). */
+export function collectChatImageOccurrences(markdown: string): readonly QaMarkdownImageOccurrence[] {
+  if (typeof markdown !== "string" || markdown.length === 0) return [];
+  return collectLocalImageOccurrences(markdown);
+}
+
+/**
+ * R257: QA-facing view of the same mdast parse: every legal local raster link plus every
+ * image/imageReference occurrence (including non-local ones so QA can safely downgrade them),
+ * with decoded-once destinations and definition ranges for path-free rewriting.
+ */
+export function collectQaMarkdownImageAnalysis(markdown: string): QaMarkdownImageAnalysis {
+  if (typeof markdown !== "string" || markdown.length === 0) return { occurrences: [], definitions: [], protectedRanges: [] };
+  const parsed = parseChatMarkdown(markdown);
+  const protectedRanges: Array<{ start: number; end: number }> = [...parsed.slashMathRanges];
+  for (const node of walk(parsed.root)) {
+    if (node.type !== "code" && node.type !== "inlineCode" && node.type !== "math" && node.type !== "inlineMath") continue;
+    const start = node.position?.start?.offset;
+    const end = node.position?.end?.offset;
+    if (typeof start === "number" && typeof end === "number" && end > start) protectedRanges.push({ start, end });
+  }
+  protectedRanges.sort((a, b) => a.start - b.start);
+  return {
+    occurrences: collectOccurrencesFromParsed(parsed),
+    definitions: collectDefinitionRanges(parsed.root),
+    protectedRanges,
+  };
+}
+
+function buildStripExtraction(occurrences: readonly QaMarkdownImageOccurrence[]): ChatStripImageExtraction {
   const inlineKeys = new Set<string>();
-  for (const occ of occurrences) if (occ.kind === "inline_image") inlineKeys.add(occ.key);
+  for (const occ of occurrences) if (!occ.htmlOpaque && occ.eligible && occ.kind === "inline_image") inlineKeys.add(occ.key);
   const seen = new Set<string>();
   const all: ChatStripImageCandidate[] = [];
   let distinct = 0;
   for (const occ of occurrences) {
+    if (occ.htmlOpaque || !occ.eligible) continue;
     if (occ.kind !== "link") continue;
     if (inlineKeys.has(occ.key) || seen.has(occ.key)) continue;
     seen.add(occ.key);
@@ -260,13 +383,14 @@ function buildStripExtraction(occurrences: readonly LocalImageOccurrence[]): Cha
   };
 }
 
-function buildGalleryExtraction(occurrences: readonly LocalImageOccurrence[]): ChatGalleryAssistantExtraction {
+function buildGalleryExtraction(occurrences: readonly QaMarkdownImageOccurrence[]): ChatGalleryAssistantExtraction {
   const inlineKeys = new Set<string>();
-  for (const occ of occurrences) if (occ.kind === "inline_image") inlineKeys.add(occ.key);
+  for (const occ of occurrences) if (!occ.htmlOpaque && occ.eligible && occ.kind === "inline_image") inlineKeys.add(occ.key);
   // Map visible pure-link strip candidates to their strip index (mirrors buildStripExtraction).
   const linkStripIndex = new Map<string, number>();
   const seenLinks = new Set<string>();
   for (const occ of occurrences) {
+    if (occ.htmlOpaque || !occ.eligible) continue;
     if (occ.kind !== "link") continue;
     if (inlineKeys.has(occ.key) || seenLinks.has(occ.key)) continue;
     seenLinks.add(occ.key);
@@ -276,6 +400,7 @@ function buildGalleryExtraction(occurrences: readonly LocalImageOccurrence[]): C
   const all: ChatGalleryAssistantCandidate[] = [];
   let distinct = 0;
   for (const occ of occurrences) {
+    if (occ.htmlOpaque || !occ.eligible) continue;
     if (seen.has(occ.key)) continue;
     seen.add(occ.key);
     if (distinct < CHAT_GALLERY_ASSISTANT_MAX_TRACKED) {
@@ -378,7 +503,7 @@ export function extractChatGalleryAssistantCandidates(markdown: string): ChatGal
   return buildGalleryExtraction(collectLocalImageOccurrences(markdown));
 }
 
-function splitAssistantBlocksFromOccurrences(markdown: string, occurrences: readonly LocalImageOccurrence[]): readonly ChatAssistantBlock[] {
+function splitAssistantBlocksFromOccurrences(markdown: string, occurrences: readonly QaMarkdownImageOccurrence[]): readonly ChatAssistantBlock[] {
   const galleryIndexByKey = new Map<string, number>();
   for (const item of buildGalleryExtraction(occurrences).items) {
     galleryIndexByKey.set(localImageDedupeKey(item.destination), item.index);
@@ -386,8 +511,8 @@ function splitAssistantBlocksFromOccurrences(markdown: string, occurrences: read
   // MF-01: only direct children of a top-level paragraph (root -> paragraph -> image) may be promoted.
   // Lists, blockquotes, tables, links, emphasis/strong/delete, headings etc stay byte-for-byte in one markdown block.
   const inline = occurrences
-    .filter((occ): occ is LocalImageOccurrence & { start: number; end: number } =>
-      occ.promotable && typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start)
+    .filter((occ): occ is QaMarkdownImageOccurrence & { start: number; end: number } =>
+      occ.eligible && !occ.htmlOpaque && occ.promotable && typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start)
     .sort((a, b) => a.start - b.start);
   if (inline.length === 0) return [{ kind: "markdown", text: markdown, startOffset: 0 }];
   const blocks: ChatAssistantBlock[] = [];

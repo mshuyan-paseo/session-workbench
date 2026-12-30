@@ -24,7 +24,7 @@ test("R145 图片: 魔数嗅探只认栅格位图（PNG/JPEG/GIF/WebP），拒�
   assert.equal(sniffRasterMime(HTML), null);
   assert.equal(sniffRasterMime(PDF), null);
   assert.equal(sniffRasterMime(Buffer.from("RIFF....WAVE")), null);
-  assert.equal(MAX_IMAGE_BYTES, 4 * 1024 * 1024);
+  assert.equal(MAX_IMAGE_BYTES, 8 * 1024 * 1024, "R257: 单图只读预览上限放宽至 8 MiB");
 });
 
 test("R145 图片: URI 解析只接受本机栅格图片路径，拒绝远程/UNC/data/ADS/设备名/非法编码/穿越", () => {

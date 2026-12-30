@@ -154,7 +154,10 @@ test("R254-03 QA 渲染：ca26e54e 混合消息 1/8~7/8 工作区相对路径 + 
   for (let i = 1; i <= 8; i += 1) assert.ok(alts.some((alt: string) => alt.includes(`v5 设计稿 ${i}/8`)), `缺少第 ${i}/8 张 image 块 alt`);
   const dests = result.sources.map((s: any) => s.source.kind === "path" ? s.source.dest : null);
   for (let i = 0; i < 7; i += 1) assert.equal(dests[i], `auto-route-design-v5/${V5_FILES[i]!}`);
-  assert.equal(dests[7], absoluteEighth);
+  // R257: unified mdast recognizer returns decoded-once canonical paths (no raw file:/// URL stored in sources).
+  assert.equal(dests[7], "E:/ai-workspace/杂项/auto-route-design-v5/v5_08_player_autoswitch.png");
+  assert.equal(result.sources[7]!.source.kind === "path" ? result.sources[7]!.source.relative : null, false);
+  assert.deepEqual(imageBlocks.map((b: any) => b.display), Array.from({ length: 8 }, () => "inline"));
   const allText = result.rendered.blocks.filter((b: any) => b.kind === "text").map((b: any) => b.text).join("\n");
   for (let i = 1; i <= 7; i += 1) assert.equal(allText.includes(`[图片：v5 设计稿 ${i}/8`), false, `第 ${i}/8 张不得降级为纯文本占位`);
 
@@ -165,7 +168,15 @@ test("R254-03 QA 渲染：ca26e54e 混合消息 1/8~7/8 工作区相对路径 + 
   const linkedResult = renderArchivedRound("a-r254", "qa-r254", linked, undefined);
   const linkedImages = linkedResult.rendered.blocks.filter((b: any) => b.kind === "image");
   assert.equal(linkedImages.length, 1);
-  assert.equal(linkedResult.sources[0]!.source.kind === "path" ? (linkedResult.sources[0]!.source as any).dest : null, "docs/%E5%AF%BC%E8%88%AA%20v5.png");
+  // R257: pure local raster links are cleaned to readable text in place and collected as round-bottom strip blocks;
+  // destination is decoded exactly once by the shared recognizer and carries the relative marker.
+  assert.equal((linkedImages[0] as any).display, "strip");
+  assert.equal((linkedImages[0] as any).alt, "导航图");
+  assert.equal(linkedResult.sources[0]!.source.kind === "path" ? (linkedResult.sources[0]!.source as any).dest : null, "docs/导航 v5.png");
+  assert.equal(linkedResult.sources[0]!.source.kind === "path" ? (linkedResult.sources[0]!.source as any).relative : null, true);
+  const linkedText = linkedResult.rendered.blocks.filter((b: any) => b.kind === "text").map((b: any) => b.text).join("\n");
+  assert.equal(linkedText, "参考：导航图", "正文保留可读链接文字，不泄漏原始链接/路径");
+  assert.equal(JSON.stringify(linkedResult.rendered).includes("docs/"), false);
 });
 
 test("R254-04 QA 端到端 imageRead：工作区相对路径 PNG 1/8~7/8 + 绝对 8/8 全部读出真实字节；cwd 缺失/非绝对/符号链接逃逸一律 NOT_ALLOWED，越界相对路径不成为 image 块", async () => {

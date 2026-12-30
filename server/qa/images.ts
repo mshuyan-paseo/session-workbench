@@ -9,7 +9,7 @@ import { decodeWorkspaceLocalImageDestination, type WorkspaceLocalDestinationRes
  *  - 客户端永不传路径：只传位置，服务端从权威原文/附件重新解析并校验；
  *  - 文本路径只接受本机绝对路径 / file:///（百分号解码一次）；拒绝远程、UNC、data、ADS、设备名；
  *  - realpath 多根白名单 containment（cwd + 当前用户受信任会话产物目录；大小写归一）+ regular file + fstat；
- *  - 只认栅格位图魔数（PNG/JPEG/GIF/WebP），拒绝 SVG/HTML/PDF/脚本/BMP；≤4 MiB。
+ *  - 只认栅格位图魔数（PNG/JPEG/GIF/WebP），拒绝 SVG/HTML/PDF/脚本/BMP；R257 起单图只读预览上限 ≤8 MiB。
  */
 
 export const MAX_IMAGE_BYTES = QA_IMAGE_MAX_BYTES;
@@ -65,7 +65,7 @@ function absoluteWorkspaceCwd(cwd: unknown): string | null {
  *  - workspace-relative destinations require a valid ABSOLUTE workspace cwd, resolve with
  *    path.resolve(cwd, relativePath) and return STRICTLY [cwd] as roots — never home/.paseo/.gemini/.dsh;
  *  - missing/empty/non-absolute cwd fails closed as NOT_ALLOWED. readSafeRasterImage then applies
- *    realpath containment + symlink/junction escape checks + raster magic + ≤4 MiB validation.
+ *    realpath containment + symlink/junction escape checks + raster magic + ≤8 MiB validation (R257).
  */
 export function resolveWorkspaceLocalImageReadTarget(
   decoded: WorkspaceLocalDestinationResult | { ok: false },

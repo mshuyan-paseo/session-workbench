@@ -3,13 +3,14 @@ import * as ReactNative from "react-native";
 import { Pressable, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { QA_IMAGE_READ_RPC_NAME, qaImageReadRpc, type QaImageReadInput } from "../../shared/qa-contract.ts";
+import { QA_IMAGE_MAX_SIZE_LABEL, QA_IMAGE_READ_RPC_NAME, qaImageReadRpc, type QaImageReadInput } from "../../shared/qa-contract.ts";
 import { createQaImageUri, revokeQaImageUri } from "./web.ts";
 
 /**
- * R145 本地图片懒加载缩略图（服务端安全白名单 realpath + 魔数 + ≤4 MiB 栅格图）。
+ * R145 本地图片懒加载缩略图（服务端安全白名单 realpath + 魔数 + R257 起 ≤8 MiB 栅格图）。
  * 客户端只持位置 token，永不传路径；Web 用 Blob URL，原生退回 data URI。
- * 缓存 LRU 严格硬上界：32 张 / 80 MiB（≥ 单主题 16 张上限，R145-r2 D10 预算内零驱逐）。
+ * 缓存 LRU 严格硬上界：32 张 / 80 MiB（可同时容纳 10 张 8 MiB 单图；R257 inline 大图与 strip 缩略图
+ * 共用同一 qaImageCacheKeyOf 缓存键，点击缩略图打开大图命中缓存零重复 RPC）。
  * R244-r2 F1：pinnedKeys 表示已挂载缩略图的软保护（超限兜底时可被驱逐并通知订阅方重载安全占位）；
  * R251 r2 F02：pinnedKeyCounts 表示灯箱 cacheKey 的精确条目 key 硬保护（永不被驱逐，按引用计数）；
  * pinnedUris 保留为无 cacheKey 调用方的 URI 兜底——blob: 唯一对象 URL 原语义不变，data: 等非唯一
@@ -422,7 +423,8 @@ export function useQaImageCacheVersion(): number {
 }
 
 const ERROR_LABEL: Record<string, string> = {
-  TOO_LARGE: "图片过大", UNSUPPORTED: "不支持的图片格式", NOT_ALLOWED: "图片不可访问", NOT_FOUND: "图片不存在",
+  TOO_LARGE: `图片过大（单张上限 ${QA_IMAGE_MAX_SIZE_LABEL}）`,
+  UNSUPPORTED: "不支持的图片格式", NOT_ALLOWED: "图片不可访问", NOT_FOUND: "图片不存在",
 };
 
 export interface QaImageProps {
@@ -435,10 +437,12 @@ export interface QaImageProps {
   size?: number;
   theme: PluginTheme;
   compact?: boolean;
+  /** R257: inline (default) = clean full-width adaptive rounded image; strip = horizontal-row thumbnail tile (desktop 88×64 / compact 72×56). */
+  display?: "inline" | "strip";
   onOpen?: (image: LoadedQaImage, input: QaImageReadInput) => void;
 }
 
-export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, theme, compact, onOpen }: QaImageProps) {
+export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, theme, compact, display, onOpen }: QaImageProps) {
   const rpc = useRpc(qaImageReadRpc);
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
@@ -448,9 +452,11 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
   const cached = getCachedQaImage(inputRef.current);
   const [state, setState] = useState<{ status: "loading" | "ready" | "error" | "evicted"; image?: LoadedQaImage; code?: string }>(cached ? { status: "ready", image: cached } : { status: "loading" });
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [aspectRatio, setAspectRatio] = useState<number>(4 / 3);
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
+  const displayMode: "inline" | "strip" = display === "strip" ? "strip" : "inline";
 
   // 当前已挂载缩略图持有的 Blob URL 全程钉住；切换主题/卸载后才允许按 LRU 回收。
   useEffect(() => {
@@ -498,16 +504,42 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
   }, [agentId, topicId, turnId, blockIndex, alt, fileName, key, reloadNonce]);
 
   const label = alt?.trim().length ? alt.trim() : "图片";
-  const maxW = compact ? 220 : 280;
-  const height = compact ? 132 : 158;
-  const frameStyle = {
-    width: maxW, maxWidth: "100%" as const, height, borderRadius: 10, overflow: "hidden" as const,
-    borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center" as const, alignItems: "center" as const,
-  };
+  const smLineH = sm + 4;
+  const tileWidth = compact ? 72 : 88;
+  const tileHeight = compact ? 56 : 64;
+  const frameStyle: any = displayMode === "strip"
+    ? {
+        width: tileWidth, height: tileHeight, borderRadius: 10, overflow: "hidden" as const,
+        borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1,
+        justifyContent: "center" as const, alignItems: "center" as const,
+      }
+    : {
+        width: "100%" as const, maxWidth: "100%" as const, aspectRatio, marginVertical: 4, borderRadius: 12, overflow: "hidden" as const,
+        borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1,
+        justifyContent: "center" as const, alignItems: "center" as const, alignSelf: "stretch" as const, minWidth: 0,
+      };
   if (state.status === "ready" && state.image) {
     const image = state.image;
     const content = RNImage
-      ? <RNImage source={{ uri: image.uri }} style={{ width: "100%", height: "100%" }} resizeMode="cover" accessibilityLabel={label} />
+      ? (
+        <RNImage
+          source={{ uri: image.uri }}
+          style={{ width: "100%", height: "100%" }}
+          resizeMode={displayMode === "strip" ? "cover" : "contain"}
+          accessibilityLabel={label}
+          {...(displayMode === "strip" ? {} : {
+            onLoad: (event: any) => {
+              const source = event?.nativeEvent?.source;
+              const width = Number(source?.width);
+              const height = Number(source?.height);
+              if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+                const next = Math.max(0.5, Math.min(3, width / height));
+                setAspectRatio(prev => (Math.abs(prev - next) < 0.01 ? prev : next));
+              }
+            },
+          })}
+        />
+      )
       : <Text style={{ color: c.foregroundMuted, fontSize: sm }}>{label}</Text>;
     if (!onOpen) return <View testID={`qa-image-${turnId}-${blockIndex}`} style={frameStyle}>{content}</View>;
     return (
@@ -523,6 +555,24 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
     );
   }
   if (state.status === "evicted") {
+    if (displayMode === "strip") {
+      return (
+        <View testID={`qa-image-evicted-${turnId}-${blockIndex}`} style={frameStyle}>
+          <Pressable
+            testID={`qa-image-reload-${turnId}-${blockIndex}`}
+            accessibilityRole="button"
+            accessibilityLabel={`点击加载：${label}`}
+            onPress={() => setReloadNonce(n => n + 1)}
+            style={({ pressed }: any) => ({
+              width: "100%", height: "100%", alignItems: "center", justifyContent: "center",
+              opacity: pressed ? 0.78 : 1,
+            })}
+          >
+            <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "500", textAlign: "center" }}>点击加载</Text>
+          </Pressable>
+        </View>
+      );
+    }
     // 安全占位：绝不渲染已撤销的 Blob URL；显示文件名/alt 与克制「点击加载」，点击后经 RPC 重新加载入缓存。
     const display = fileName && fileName.trim().length > 0 ? fileName.trim() : label;
     return (
@@ -544,6 +594,19 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
     );
   }
   if (state.status === "error") {
+    if (displayMode === "strip") {
+      const oversized = state.code === "TOO_LARGE";
+      return (
+        <View testID={`qa-image-error-${turnId}-${blockIndex}`} accessibilityLabel={oversized ? "图片过大" : `图片不可用：${label}`} style={{ ...frameStyle, backgroundColor: c.surface2 ?? c.surface1, paddingHorizontal: 4 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: Math.max(11, sm - 1), lineHeight: smLineH, fontWeight: "500", textAlign: "center" }}>
+            {oversized ? "图片过大" : (ERROR_LABEL[state.code ?? ""] ?? "图片不可用")}
+          </Text>
+          {oversized ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: Math.max(10, sm - 2), lineHeight: smLineH, textAlign: "center" }}>{`单张上限 ${QA_IMAGE_MAX_SIZE_LABEL}`}</Text>
+          ) : null}
+        </View>
+      );
+    }
     return (
       <View testID={`qa-image-error-${turnId}-${blockIndex}`} style={frameStyle}>
         <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, textAlign: "center", paddingHorizontal: 10 }}>
@@ -554,9 +617,21 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
     );
   }
   return (
-    <View testID={`qa-image-loading-${turnId}-${blockIndex}`} style={frameStyle}>
-      <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>图片加载中…</Text>
-    </View>
+    displayMode === "strip" ? (
+      <View
+        testID={`qa-image-loading-${turnId}-${blockIndex}`}
+        accessibilityLabel="图片加载中"
+        style={{ ...frameStyle, backgroundColor: c.surface2 ?? c.surface1, flexDirection: "row", gap: 3 }}
+      >
+        {[0.55, 0.82, 0.55].map((opacity, i) => (
+          <View key={i} style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: c.foregroundMuted, opacity }} />
+        ))}
+      </View>
+    ) : (
+      <View testID={`qa-image-loading-${turnId}-${blockIndex}`} accessibilityLabel={`图片加载中：${label}`} style={frameStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH }}>图片加载中…</Text>
+      </View>
+    )
   );
 }
 

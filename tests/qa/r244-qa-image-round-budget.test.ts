@@ -73,7 +73,9 @@ test("R244-01 单轮独立常量与 renderArchivedRound 默认独立预算：单
   assert.equal(single.sources.length, 3);
   assert.deepEqual(single.sources.map((s: any) => s.turnId), ["t-r3", "t-r3", "t-r3"]);
   assert.deepEqual(single.sources.map((s: any) => s.blockIndex), single.rendered.blocks.map((b: any, i: number) => b.kind === "image" ? i : -1).filter((i: number) => i >= 0));
-  assert.deepEqual(single.sources.map((s: any) => s.source.dest), [fileUrl(files[16]!), fileUrl(files[17]!), fileUrl(files[18]!)]);
+  // R257: render.ts consumes the shared mdast recognizer; source.dest is the decoded-once canonical path.
+  assert.deepEqual(single.sources.map((s: any) => s.source.dest), [files[16]!, files[17]!, files[18]!]);
+  assert.deepEqual(single.rendered.blocks.filter((b: any) => b.kind === "image").map((b: any) => b.display), ["inline", "inline", "inline"]);
   // O1：对外可变 imageBudget 第 5 参已移除——即使调用方额外传入 { remaining: 0 } 也必须被忽略，单轮仍独立完整渲染。
   const withExtraBudgetArg = renderArchivedRound("a1", "qa-33", r3, undefined, { remaining: 0 });
   assert.deepEqual(withExtraBudgetArg, single, "renderArchivedRound 签名不得再暴露可变 imageBudget：第 5 参必须无效，单轮预算固定内部全新 16");

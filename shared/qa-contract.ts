@@ -1781,6 +1781,8 @@ export const qaRenderedBlockSchema = z.discriminatedUnion("kind", [
     kind: z.literal("image"), role: z.enum(["user", "assistant"]), imgRef: z.string().min(1).max(128),
     alt: z.string().max(300), fileName: z.string().max(255).optional(), mimeType: z.string().max(64).optional(),
     size: safeNonNegInt.optional(),
+    /** R257: absent/inline = full-width adaptive inline image or user attachment; strip = round-bottom thumbnail row. */
+    display: z.enum(["inline", "strip"]).optional(),
   }).strict(),
 ]);
 export type QaRenderedBlock = z.output<typeof qaRenderedBlockSchema>;
@@ -1837,7 +1839,16 @@ export const qaControlRpc = defineRpc({
 export const QA_IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 export const qaImageMimeSchema = z.enum(QA_IMAGE_MIMES);
 export type QaImageMime = z.output<typeof qaImageMimeSchema>;
-export const QA_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+/**
+ * R257: read-only local image preview limit raised from 4 MiB to 8 MiB.
+ * Paseo 0.23.1 relay websocket max message is 32 MiB; 8 MiB raw -> ~10.67 MiB base64 has ample headroom.
+ * NOTE: upload attachment limits (shared/qa-images.ts QA_IMAGE_MAX_JSON_BYTES etc.) are intentionally unchanged.
+ */
+export const QA_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+/** R257: single derived base64 bound for one max-size image (never scatter a hardcoded 7_000_000 again). */
+export const QA_IMAGE_MAX_BASE64_LENGTH = Math.ceil(QA_IMAGE_MAX_BYTES / 3) * 4;
+/** R257: client-facing TOO_LARGE copy derived from the single byte limit (8 MiB). */
+export const QA_IMAGE_MAX_SIZE_LABEL = `${QA_IMAGE_MAX_BYTES / (1024 * 1024)} MiB`;
 export const QA_IMAGE_ERROR_CODES = ["NOT_FOUND", "NOT_ALLOWED", "TOO_LARGE", "UNSUPPORTED"] as const;
 export const qaImageErrorCodeSchema = z.enum(QA_IMAGE_ERROR_CODES);
 export type QaImageErrorCode = z.output<typeof qaImageErrorCodeSchema>;
@@ -1854,7 +1865,7 @@ export type QaImageReadInput = z.output<typeof qaImageReadInputSchema>;
 
 export const qaImageReadOutputSchema = z.union([
   z.object({
-    ok: z.literal(true), mime: qaImageMimeSchema, byteLength: safePosInt.max(QA_IMAGE_MAX_BYTES), base64: z.string().min(1).max(7_000_000),
+    ok: z.literal(true), mime: qaImageMimeSchema, byteLength: safePosInt.max(QA_IMAGE_MAX_BYTES), base64: z.string().min(1).max(QA_IMAGE_MAX_BASE64_LENGTH),
   }).strict(),
   z.object({ ok: z.literal(false), code: qaImageErrorCodeSchema }).strict(),
 ]);

@@ -212,8 +212,9 @@ test("R208 服务端安全：复用现行reader——越界/悬空链接拒绝�
     const outside = join(s.root, "outside"); mkdirSync(outside);
     writeFileSync(join(outside, "secret.png"), PNG); writeFileSync(join(project, "good.png"), PNG);
     writeFileSync(join(project, "fake.png"), SVG); writeFileSync(join(project, "pic.bmp"), Buffer.from("BM......"));
-    writeFileSync(join(project, "huge.png"), Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024 + 1 - PNG.length)]));
-    const exact = Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024 - PNG.length)]); writeFileSync(join(project, "exact.png"), exact);
+    // R257: preview limit raised from 4 MiB to 8 MiB; exact 8 MiB remains accepted, 8 MiB + 1 byte TOO_LARGE.
+    writeFileSync(join(project, "huge.png"), Buffer.concat([PNG, Buffer.alloc(8 * 1024 * 1024 + 1 - PNG.length)]));
+    const exact = Buffer.concat([PNG, Buffer.alloc(8 * 1024 * 1024 - PNG.length)]); writeFileSync(join(project, "exact.png"), exact);
     mkdirSync(join(project, "dir.png"));
     let junctionMade = false; try { symlinkSync(outside, join(project, "escape-link"), "junction"); junctionMade = true; } catch {}
     let insideLinkMade = false; try { symlinkSync(join(project, "good.png"), join(project, "inside-link.png"), "file"); insideLinkMade = true; } catch {}
@@ -236,7 +237,7 @@ test("R208 服务端安全：复用现行reader——越界/悬空链接拒绝�
     assert.equal((byAlt.sv as any).code, "UNSUPPORTED"); assert.equal((byAlt.huge as any).code, "TOO_LARGE");
     // .bmp is not on the local raster extension allowlist, so it never becomes a candidate/RPC slot.
     assert.equal((byAlt.bmp as any)?.ok, undefined);
-    assert.equal(byAlt.exact.ok, true); assert.equal((byAlt.exact as any).byteLength, 4 * 1024 * 1024);
+    assert.equal(byAlt.exact.ok, true); assert.equal((byAlt.exact as any).byteLength, 8 * 1024 * 1024);
     assert.equal((byAlt.dir as any).ok, false);
     if (junctionMade) { assert.equal((byAlt.escape as any).ok, false); assert.equal((byAlt.escape as any).code, "NOT_ALLOWED"); }
     // Main-controller ruling: same trusted-root containment semantics as QA; in-root link to in-root regular raster is allowed.

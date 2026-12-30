@@ -1,18 +1,32 @@
 import type { StoredChoiceCard } from "../../shared/choices.ts";
 import type { QaRenderedBlock, QaRenderedRound } from "../../shared/qa-contract.ts";
-import { decodeWorkspaceLocalImageDestination } from "./images.ts";
+import { collectQaMarkdownImageAnalysis, readablePlaceholderAlt, type QaMarkdownImageOccurrence } from "../../shared/chat-image-strip.ts";
+import { decodeWorkspaceLocalImageDestination, isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
+import { scanLegacyResidualDefinitions, scanLegacyResidualLocalLinks, scanLegacyResidualMarkdownImages } from "./render-legacy-safety.ts";
 
 /**
  * 服务端原文 → 客户端展示块（纯函数）。
- * 原文 Markdown 不被摘要/改写：仅在图片语法位置拆出 image 块，其余文字原样保留；
- * R244：图片展示预算按「单轮」独立计算——单轮最多 16 个 image 引用，超出及远程/HTML 图一律
- * 纯文本安全占位；不同轮次互不共享预算，任意轮次切片/分页/已读水位推进都不改变同一轮的
- * blocks/blockIndex/imgRef/imageSources。imgRef 为不透明短令牌，客户端永不见路径。
+ *
+ * R257：Markdown 图片/链接识别唯一权威源是 `shared/chat-image-strip.ts` 的 mdast 语法树引擎
+ * （CommonMark + GFM table + $…$/$$…$$ 数学 + inline raw-HTML 边界 + 相对/绝对路径单次解码），
+ * 本文件不再维护任何手写 Markdown 图片/链接正则：
+ *  - 顶层段落直接子节点的合法本地栅格 `![...]` 原地拆为 `display:"inline"` image 块；
+ *  - 嵌套在列表/引用/表格/链接包图/强调/标题内的合法本地图不被裸切：原语法位置替换为
+ *    无路径安全可读占位（链接包图整体替换为内部占位文字，外层 y 绝不泄漏/误收），
+ *    图片归入本回合末尾 `display:"strip"` 缩略图条；
+ *  - 纯本地栅格图片链接 `[文字](本地图)` 在正文中清洗为可读纯文本（如保留链接文字），
+ *    编号列表/正文绝不拆分，去重后按文档顺序收集到回合末尾 `display:"strip"` 块；
+ *  - 引用式定义行（可能携带本机路径/远程 URL）从正文移除，图片/链接仍经 AST definitions 解析。
+ *
+ * 既有安全红线原样保留：代码围栏/行内反引号原文逐字保真；原始危险 HTML（`<img>`/`<svg>`/
+ * `<script>`/`<iframe>` 等及危险事件属性）按 R145-r3/r4/r5 降级为纯文本 `[图片：…]`；
+ * 远程/非栅格/越界/预算耗尽的 `![...]` 图片降级为 `[图片：…]`；客户端仅见不透明 imgRef，
+ * 永不接触本机路径。R244：单轮 `MAX_IMAGES_PER_ROUND = 16` 独立预算与引用透明性 100% 保留。
  */
 
 export type ImageBlockSource =
-  | { kind: "path"; dest: string }
+  | { kind: "path"; dest: string; relative: boolean }
   | { kind: "attachment"; path: string; fileName?: string; mimeType?: string; size?: number };
 
 export interface RenderedImageSource {
@@ -27,34 +41,14 @@ export interface RenderTopicResult {
 }
 
 /**
- * R244：单轮最多 16 个 image 块。预算严格限定在单个 renderArchivedRound 调用内部：
- * 超出预算的本地图、远程/非白名单 Markdown 图与原始 HTML 图片一律降级为纯文本安全占位，
- * 完整保持 R145-r2 D11「展示预算与安全净化解耦」（预算耗尽也必须净化危险语法）。
+ * R244：单轮最多 16 个 image 块（附件 + inline 大图 + strip 缩略图共用同一单轮预算）。
+ * 预算严格限定在单个 renderArchivedRound 调用内部：超出预算的本地图、远程/非白名单 Markdown 图
+ * 与原始 HTML 图片一律降级为纯文本安全占位，完整保持 R145-r2 D11「展示预算与安全净化解耦」。
  */
 export const MAX_IMAGES_PER_ROUND = 16;
-const RASTER_EXT_RE = /\.(?:png|jpe?g|gif|webp)$/i;
-
-function isRasterPath(pathValue: string): boolean {
-  return RASTER_EXT_RE.test(pathValue.split(/[?#]/)[0] ?? pathValue);
-}
 
 function makeImgRef(agentId: string, topicId: string, turnId: string, blockIndex: number, occurrence: number): string {
   return "i" + sha256Hex(`${agentId}\u0001${topicId}\u0001${turnId}\u0001${blockIndex}\u0001${occurrence}`).slice(0, 20);
-}
-
-interface TextEvent {
-  start: number;
-  end: number;
-  alt: string;
-  dest: string;
-  eligible: boolean;
-  kind: "markdown" | "html";
-}
-
-function cleanDest(raw: string): string {
-  let d = raw.trim();
-  if (d.startsWith("<") && d.endsWith(">")) d = d.slice(1, -1).trim();
-  return d;
 }
 
 interface CodeRange { start: number; end: number }
@@ -81,7 +75,8 @@ export function isEscapedAt(text: string, index: number): boolean {
 
 /**
  * R145-r3 D11：识别围栏代码块与行内反引号区间；这些区间内的 Markdown/HTML 原文必须逐字保留，
- * 不参与任何图片/富 HTML 净化替换。
+ * 不参与任何图片/富 HTML 净化替换。R257 起 Markdown 图片/链接识别改由 mdast 完成，本函数只服务
+ * 于原始危险 HTML 的 R145 词法扫描（保持 R145-r4/r5 全部反斜杠/围栏边界逐字不变）。
  */
 function findCodeRanges(text: string): CodeRange[] {
   const ranges: CodeRange[] = [];
@@ -136,156 +131,6 @@ function findCodeRanges(text: string): CodeRange[] {
 
 function isProtectedIndex(ranges: readonly CodeRange[], index: number): boolean {
   return ranges.some(r => index >= r.start && index < r.end);
-}
-
-function overlapsProtected(ranges: readonly CodeRange[], start: number, end: number): boolean {
-  return ranges.some(r => start < r.end && end > r.start);
-}
-
-/** 把引用式图片 `![alt][id]` 归一为内联形态（定义行不再展示），保持其余文字原样。 */
-function expandReferenceImagesProse(text: string): string {
-  const defs = new Map<string, string>();
-  const lines = text.split("\n");
-  const kept: string[] = [];
-  let sawDefinition = false;
-  for (const line of lines) {
-    const m = /^\s*\[([^\]]+)\]:\s*(<[^>]+>|\S+)(?:\s+["'(].*)?$/.exec(line);
-    if (m) {
-      defs.set(m[1]!.trim().toLowerCase(), cleanDest(m[2]!));
-      sawDefinition = true;
-      continue;
-    }
-    kept.push(line);
-  }
-  if (!sawDefinition || defs.size === 0) return text;
-  let out = kept.join("\n");
-  out = out.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (whole, alt: string, idRaw: string) => {
-    const id = (idRaw.trim().length > 0 ? idRaw : alt).trim().toLowerCase();
-    const dest = defs.get(id);
-    if (!dest) return whole;
-    return `![${alt}](${dest})`;
-  });
-  return out;
-}
-
-function expandReferenceImages(text: string): string {
-  const ranges = findCodeRanges(text);
-  if (ranges.length === 0) return expandReferenceImagesProse(text);
-  // 仅对代码区间之外的普通 Markdown 段落归一引用式图片，代码块/行内代码逐字保留。
-  let out = "";
-  let cursor = 0;
-  for (const r of ranges) {
-    if (r.start > cursor) out += expandReferenceImagesProse(text.slice(cursor, r.start));
-    out += text.slice(r.start, r.end);
-    cursor = r.end;
-  }
-  if (cursor < text.length) out += expandReferenceImagesProse(text.slice(cursor));
-  return out;
-}
-
-/**
- * R145-r3 D11：方括号深度平衡扫描 Markdown 内联图片（支持任意嵌套 `[...]` alt、折行空白与尖括号 URL）。
- * 代码区间内不扫描；其余位置一律产出事件，远程/非本机白名单图片最终降级为安全占位。
- */
-function scanMarkdownImages(text: string, codeRanges: readonly CodeRange[]): TextEvent[] {
-  const events: TextEvent[] = [];
-  let i = 0;
-  while (i < text.length - 1) {
-    if (isProtectedIndex(codeRanges, i)) { i += 1; continue; }
-    if (text[i] !== "!" || text[i + 1] !== "[") { i += 1; continue; }
-    if (isEscapedAt(text, i)) { i += 1; continue; }
-    let j = i + 2;
-    let depth = 1;
-    let labelEnd = -1;
-    while (j < text.length) {
-      const ch = text[j]!;
-      if (ch === "\\") { j += 2; continue; }
-      if (ch === "`") {
-        // R145-r4：alt 文本内的 CommonMark 行内 code span：匹配等长反引号闭合序列，其内 [ ] 不计深度。
-        let runLen = 0;
-        while (j + runLen < text.length && text[j + runLen] === "`") runLen += 1;
-        let k = j + runLen;
-        let closeAt = -1;
-        while (k < text.length) {
-          if (text[k] !== "`") { k += 1; continue; }
-          let closeRun = 0;
-          while (k + closeRun < text.length && text[k + closeRun] === "`") closeRun += 1;
-          if (closeRun === runLen) { closeAt = k + closeRun; break; }
-          k += closeRun;
-        }
-        if (closeAt > 0) { j = closeAt; continue; }
-        j += runLen;
-        continue;
-      }
-      if (ch === "[") depth += 1;
-      else if (ch === "]") { depth -= 1; if (depth === 0) { labelEnd = j; break; } }
-      j += 1;
-    }
-    if (labelEnd < 0) { i += 2; continue; }
-    let k = labelEnd + 1;
-    while (k < text.length && /\s/.test(text[k]!)) k += 1;
-    if (text[k] !== "(") { i += 2; continue; }
-    k += 1;
-    while (k < text.length && /\s/.test(text[k]!)) k += 1;
-    let dest = "";
-    if (text[k] === "<") {
-      k += 1;
-      const dStart = k;
-      while (k < text.length && text[k] !== ">") k += 1;
-      if (text[k] !== ">") { i += 2; continue; }
-      dest = text.slice(dStart, k).trim();
-      k += 1;
-    } else {
-      const dStart = k;
-      let parenDepth = 0;
-      while (k < text.length) {
-        const ch = text[k]!;
-        if (ch === "\\" && k + 1 < text.length) { k += 2; continue; }
-        if (ch === "(") { parenDepth += 1; k += 1; continue; }
-        if (ch === ")") { if (parenDepth === 0) break; parenDepth -= 1; k += 1; continue; }
-        if (/\s/.test(ch)) break;
-        k += 1;
-      }
-      dest = text.slice(dStart, k).trim();
-    }
-    while (k < text.length && /\s/.test(text[k]!)) k += 1;
-    if (text[k] === "\"" || text[k] === "'") {
-      const quote = text[k]!;
-      k += 1;
-      while (k < text.length) {
-        if (text[k] === "\\") { k += 2; continue; }
-        if (text[k] === quote) { k += 1; break; }
-        k += 1;
-      }
-      while (k < text.length && /\s/.test(text[k]!)) k += 1;
-    } else if (text[k] === "(") {
-      // R145-r5 D11（CommonMark §6.3）：第三种合法链接 title 形态 (...)，支持可选嵌套/平衡括号与反斜杠转义。
-      k += 1;
-      let titleDepth = 1;
-      while (k < text.length) {
-        const ch = text[k]!;
-        if (ch === "\\" && k + 1 < text.length) { k += 2; continue; }
-        if (ch === "(") titleDepth += 1;
-        else if (ch === ")") {
-          titleDepth -= 1;
-          if (titleDepth === 0) { k += 1; break; }
-        }
-        k += 1;
-      }
-      if (titleDepth !== 0) { i += 2; continue; }
-      while (k < text.length && /\s/.test(text[k]!)) k += 1;
-    }
-    if (text[k] !== ")") { i += 2; continue; }
-    const end = k + 1;
-    const alt = text.slice(i + 2, labelEnd);
-    const cleanedDest = cleanDest(dest);
-    // R254 / REQ-122: Markdown 图片语法统一支持工作区相对路径；绝对路径仍沿用既有本机规则。
-    const decoded = decodeWorkspaceLocalImageDestination(cleanedDest);
-    const eligible = decoded.ok && isRasterPath(decoded.path);
-    events.push({ start: i, end, alt, dest: cleanedDest, eligible, kind: "markdown" });
-    i = end;
-  }
-  return events;
 }
 
 const DANGEROUS_HTML_TAGS = new Set([
@@ -346,13 +191,15 @@ function tokenizeHtmlTags(text: string, codeRanges: readonly CodeRange[]): HtmlT
   return tokens;
 }
 
+interface HtmlEvent { start: number; end: number; alt: string }
+
 /**
  * R145-r3 D11：富 HTML 安全事件：img/picture/source/svg/image/iframe/video/audio/object/embed/script/style/link…
  * 单标签、自闭合与成对嵌套块均整体降级为纯文本占位；代码区间内原文不触碰。
  */
-function scanRichHtmlEvents(text: string, codeRanges: readonly CodeRange[]): TextEvent[] {
+function scanRichHtmlEvents(text: string, codeRanges: readonly CodeRange[]): HtmlEvent[] {
   const tokens = tokenizeHtmlTags(text, codeRanges);
-  const events: TextEvent[] = [];
+  const events: HtmlEvent[] = [];
   const coveredUntil: number[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]!;
@@ -376,40 +223,23 @@ function scanRichHtmlEvents(text: string, codeRanges: readonly CodeRange[]): Tex
       const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(rawBlock);
       alt = altMatch?.[1] ?? altMatch?.[2] ?? altMatch?.[3] ?? "";
     }
-    events.push({ start: token.start, end, alt, dest: "", eligible: false, kind: "html" });
+    events.push({ start: token.start, end, alt });
     coveredUntil.push(end);
   }
   return events;
 }
 
-function findImageEvents(text: string): TextEvent[] {
-  const codeRanges = findCodeRanges(text);
-  const events: TextEvent[] = scanMarkdownImages(text, codeRanges);
-  const linkRe = /\[([^\]]+)\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+["'][^"']*["'])?\s*\)/g;
-  for (const m of text.matchAll(linkRe)) {
-    const start = m.index ?? 0;
-    if (overlapsProtected(codeRanges, start, start + m[0].length)) continue;
-    if (start > 0 && text[start - 1] === "!") continue; // 已由图片规则处理
-    if (events.some(e => start >= e.start && start < e.end)) continue;
-    const dest = cleanDest(m[2]!);
-    // R254 / REQ-122: 本地图片链接与 ![] 图片语法共用同一工作区相对路径解码器。
-    const decoded = decodeWorkspaceLocalImageDestination(dest);
-    if (!decoded.ok || !isRasterPath(decoded.path)) continue;
-    events.push({ start, end: start + m[0].length, alt: m[1] ?? "", dest, eligible: true, kind: "markdown" });
-  }
-  for (const ev of scanRichHtmlEvents(text, codeRanges)) {
-    if (events.some(e => ev.start >= e.start && ev.start < e.end)) continue;
-    events.push(ev);
-  }
-  events.sort((a, b) => a.start - b.start);
-  // 去掉被前一个更宽事件覆盖的重叠片段
-  const nonOverlap: TextEvent[] = [];
-  for (const ev of events) {
-    const last = nonOverlap[nonOverlap.length - 1];
-    if (last && ev.start < last.end) continue;
-    nonOverlap.push(ev);
-  }
-  return nonOverlap;
+function placeholderText(altRaw: string | null | undefined): string {
+  const clean = readablePlaceholderAlt(altRaw);
+  return `[图片：${clean.length > 0 ? clean : "未提供说明"}]`;
+}
+
+interface RoundStripCandidate {
+  readonly role: "user" | "assistant";
+  readonly key: string;
+  readonly destination: string;
+  readonly relative: boolean;
+  readonly alt: string;
 }
 
 interface RenderContext {
@@ -419,50 +249,165 @@ interface RenderContext {
   blocks: QaRenderedBlock[];
   sources: RenderedImageSource[];
   imageBudget: { remaining: number };
+  /** R257: nested legal local images + pure local raster links queued for the round-bottom strip. */
+  stripCandidates: RoundStripCandidate[];
+  /** R257: keys of inline images actually emitted in this round (links/nested duplicates are excluded). */
+  inlineShownKeys: Set<string>;
 }
 
-function appendImageBlock(ctx: RenderContext, role: "user" | "assistant", alt: string, source: ImageBlockSource, meta: { fileName?: string; mimeType?: string; size?: number } = {}): void {
-  if (ctx.imageBudget.remaining <= 0) return;
+function appendImageBlock(
+  ctx: RenderContext,
+  role: "user" | "assistant",
+  alt: string,
+  source: ImageBlockSource,
+  meta: { fileName?: string; mimeType?: string; size?: number } = {},
+  display?: "inline" | "strip",
+): boolean {
+  if (ctx.imageBudget.remaining <= 0) return false;
   ctx.imageBudget.remaining -= 1;
   const blockIndex = ctx.blocks.length;
   const imgRef = makeImgRef(ctx.agentId, ctx.topicId, ctx.turnId, blockIndex, 0);
   ctx.blocks.push({
     kind: "image", role, imgRef, alt: alt.slice(0, 300),
+    ...(display !== undefined ? { display } : {}),
     ...(meta.fileName !== undefined ? { fileName: meta.fileName.slice(0, 255) } : {}),
     ...(meta.mimeType !== undefined ? { mimeType: meta.mimeType.slice(0, 64) } : {}),
     ...(meta.size !== undefined ? { size: meta.size } : {}),
   });
   ctx.sources.push({ turnId: ctx.turnId, blockIndex, source });
+  return true;
+}
+
+type QaBodyEvent =
+  | { start: number; end: number; kind: "inline_image"; occurrence: QaMarkdownImageOccurrence }
+  | { start: number; end: number; kind: "strip_image"; occurrence: QaMarkdownImageOccurrence; text: string }
+  | { start: number; end: number; kind: "plain_link"; occurrence: QaMarkdownImageOccurrence; text: string }
+  | { start: number; end: number; kind: "plain_text"; text: string }
+  | { start: number; end: number; kind: "placeholder"; text: string }
+  | { start: number; end: number; kind: "definition" };
+
+/**
+ * R257: one AST analysis produces in-place text substitutions plus the only block-splitting events
+ * (promotable top-level inline local images). Everything else is merged inline into one Markdown
+ * text block so lists/tables/blockquotes never break apart.
+ */
+function buildQaBodyEvents(raw: string): QaBodyEvent[] {
+  const analysis = collectQaMarkdownImageAnalysis(raw);
+  const events: QaBodyEvent[] = [];
+  for (const range of analysis.definitions) events.push({ start: range.start, end: range.end, kind: "definition" });
+  const seenWrapperRanges = new Set<string>();
+  for (const occ of analysis.occurrences) {
+    const start = occ.start;
+    const end = occ.end;
+    if (typeof start !== "number" || typeof end !== "number" || end <= start) continue;
+    if (occ.kind === "link") {
+      events.push({ start, end, kind: "plain_link", occurrence: occ, text: occ.alt.length > 0 ? occ.alt : "链接" });
+      continue;
+    }
+    // Inline image occurrence.
+    if (occ.linkWrapper) {
+      const wrapperKey = `${occ.linkWrapper.start}:${occ.linkWrapper.end}`;
+      if (seenWrapperRanges.has(wrapperKey)) continue;
+      seenWrapperRanges.add(wrapperKey);
+      const safeNested = occ.eligible && !occ.htmlOpaque;
+      events.push(safeNested
+        ? { start: occ.linkWrapper.start, end: occ.linkWrapper.end, kind: "strip_image", occurrence: occ, text: occ.linkWrapper.text }
+        : { start: occ.linkWrapper.start, end: occ.linkWrapper.end, kind: "placeholder", text: occ.linkWrapper.text });
+      continue;
+    }
+    if (occ.eligible && !occ.htmlOpaque && occ.promotable) {
+      events.push({ start, end, kind: "inline_image", occurrence: occ });
+      continue;
+    }
+    if (occ.eligible && !occ.htmlOpaque) {
+      events.push({ start, end, kind: "strip_image", occurrence: occ, text: placeholderText(occ.alt) });
+      continue;
+    }
+    events.push({ start, end, kind: "placeholder", text: placeholderText(occ.alt) });
+  }
+  // R145 compatibility shield (downgrade-only): residual raw image syntax that mdast leaves in raw HTML
+  // blocks or rejects due to legacy nested-parentheses titles is still converted to a safe placeholder.
+  // Ranges already handled by the authoritative AST pass are excluded; code/math ranges are protected.
+  const coveredRanges: Array<{ start: number; end: number }> = [];
+  for (const occ of analysis.occurrences) {
+    if (typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start) coveredRanges.push({ start: occ.start, end: occ.end });
+  }
+  for (const range of analysis.definitions) coveredRanges.push(range);
+  for (const legacy of scanLegacyResidualMarkdownImages(raw, analysis.protectedRanges, coveredRanges)) {
+    events.push({ start: legacy.start, end: legacy.end, kind: "placeholder", text: placeholderText(legacy.alt) });
+  }
+  for (const legacy of scanLegacyResidualLocalLinks(raw, analysis.protectedRanges, coveredRanges, isLocalRasterPath, decodeWorkspaceLocalImageDestination)) {
+    events.push({ start: legacy.start, end: legacy.end, kind: "plain_text", text: legacy.label });
+  }
+  for (const legacy of scanLegacyResidualDefinitions(raw, analysis.protectedRanges, coveredRanges)) {
+    events.push({ start: legacy.start, end: legacy.end, kind: "definition" });
+  }
+  for (const html of scanRichHtmlEvents(raw, findCodeRanges(raw))) {
+    events.push({ start: html.start, end: html.end, kind: "placeholder", text: placeholderText(html.alt) });
+  }
+  events.sort((a, b) => (a.start - b.start) || (b.end - a.end));
+  const nonOverlap: QaBodyEvent[] = [];
+  let lastEnd = -1;
+  for (const ev of events) {
+    if (ev.start < lastEnd) continue;
+    nonOverlap.push(ev);
+    lastEnd = ev.end;
+  }
+  return nonOverlap;
 }
 
 function appendMarkdownText(ctx: RenderContext, role: "user" | "assistant", raw: string): void {
-  const text = expandReferenceImages(raw);
-  if (text.trim().length === 0) {
-    // 纯空白不生成可见块
-    return;
-  }
-  const events = findImageEvents(text);
+  if (typeof raw !== "string" || raw.trim().length === 0) return;
+  const events = buildQaBodyEvents(raw);
+  let out = "";
   let cursor = 0;
-  const pushPlaceholder = (altRaw: string): void => {
-    const cleanAlt = altRaw.replace(/[\[\]<>`\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
-    ctx.blocks.push({ kind: "text", role, text: `[图片：${cleanAlt.length > 0 ? cleanAlt : "未提供说明"}]` });
+  const flushText = (): void => {
+    if (out.trim().length > 0) ctx.blocks.push({ kind: "text", role, text: out });
+    out = "";
   };
   for (const ev of events) {
     if (ev.start < cursor) continue;
-    const before = text.slice(cursor, ev.start);
-    if (before.length > 0) ctx.blocks.push({ kind: "text", role, text: before });
+    out += raw.slice(cursor, ev.start);
     cursor = ev.end;
-    if (ev.kind === "markdown" && ev.eligible && ctx.imageBudget.remaining > 0) {
-      appendImageBlock(ctx, role, ev.alt.trim().length > 0 ? ev.alt.trim() : "图片", { kind: "path", dest: ev.dest });
-    } else {
-      // 远程/非本机栅格 Markdown 图、原始 HTML <img>、以及本轮 16 图展示预算耗尽后的本地图：
-      // 一律替换为纯文本安全占位，绝不让原始危险语法泄漏给 Markdown 渲染器。
-      pushPlaceholder(ev.alt);
+    if (ev.kind === "inline_image") {
+      flushText();
+      const occ = ev.occurrence;
+      const alt = occ.alt.trim().length > 0 ? occ.alt.trim() : "图片";
+      const emitted = appendImageBlock(ctx, role, alt, { kind: "path", dest: occ.destination, relative: occ.relative }, {}, "inline");
+      if (emitted) ctx.inlineShownKeys.add(occ.key);
+      else out += placeholderText(occ.alt);
+    } else if (ev.kind === "strip_image") {
+      out += ev.text;
+      const occ = ev.occurrence;
+      ctx.stripCandidates.push({ role, key: occ.key, destination: occ.destination, relative: occ.relative, alt: occ.alt });
+    } else if (ev.kind === "plain_link") {
+      out += ev.text;
+      const occ = ev.occurrence;
+      if (!occ.htmlOpaque) ctx.stripCandidates.push({ role, key: occ.key, destination: occ.destination, relative: occ.relative, alt: occ.alt });
+    } else if (ev.kind === "plain_text") {
+      out += ev.text;
+    } else if (ev.kind === "placeholder") {
+      out += ev.text;
     }
+    // kind === "definition": reference definitions are dropped from the visible body.
   }
-  if (cursor < text.length) {
-    const rest = text.slice(cursor);
-    if (rest.trim().length > 0) ctx.blocks.push({ kind: "text", role, text: rest });
+  out += raw.slice(cursor);
+  flushText();
+}
+
+/**
+ * R257: flush round-bottom strip candidates in document order under the same single-round budget.
+ * Same-round dedupe: paths already emitted inline win; nested images/links share one first-wins key set.
+ */
+function flushRoundStripCandidates(ctx: RenderContext): void {
+  if (ctx.stripCandidates.length === 0) return;
+  const seen = new Set<string>(ctx.inlineShownKeys);
+  for (const candidate of ctx.stripCandidates) {
+    if (candidate.key.length === 0 || seen.has(candidate.key)) continue;
+    seen.add(candidate.key);
+    if (ctx.imageBudget.remaining <= 0) continue;
+    const alt = candidate.alt.trim().length > 0 ? candidate.alt.trim() : "图片";
+    appendImageBlock(ctx, candidate.role, alt, { kind: "path", dest: candidate.destination, relative: candidate.relative }, {}, "strip");
   }
 }
 
@@ -485,6 +430,7 @@ function actionBlock(part: NonNullable<ArchivedRound["user"][number]>, cards: Re
  * 渲染单个归档回合；blocks 下标即图像 RPC 的位置（服务端据此重新校验，不信任客户端路径）。
  * R244 + R245-r2/O1：函数内部固定新建全新单轮独立预算 `const imageBudget = { remaining: MAX_IMAGES_PER_ROUND }`，
  * 不再对外暴露任何可变 imageBudget 参数，从类型签名上永久杜绝跨轮共享预算回潮。
+ * R257：strip 候选同样只存在本次调用的局部上下文中，于回合末尾按文档顺序消耗同一单轮预算。
  * 本函数对 (agentId, topicId, round, cards) 100% 引用透明：不读取也不修改任何跨轮/跨调用状态，
  * 任意调用顺序、轮次切片、分页或已读水位推进都产出逐字段相同的 rendered/sources。
  */
@@ -495,7 +441,10 @@ export function renderArchivedRound(
   cards: Readonly<Record<string, StoredChoiceCard>> | undefined,
 ): { rendered: QaRenderedRound; sources: RenderedImageSource[] } {
   const imageBudget = { remaining: MAX_IMAGES_PER_ROUND };
-  const ctx: RenderContext = { agentId, topicId, turnId: round.turnId, blocks: [], sources: [], imageBudget };
+  const ctx: RenderContext = {
+    agentId, topicId, turnId: round.turnId, blocks: [], sources: [], imageBudget,
+    stripCandidates: [], inlineShownKeys: new Set<string>(),
+  };
   for (const part of round.user) {
     if (part.userAction) {
       if (typeof part.text === "string" && part.text.trim().length > 0) appendMarkdownText(ctx, "user", part.text);
@@ -520,6 +469,8 @@ export function renderArchivedRound(
   for (const part of round.assistant) {
     if (typeof part.text === "string") appendMarkdownText(ctx, "assistant", part.text);
   }
+  // R257: legal nested local images and pure local raster links collect at the round bottom as a strip.
+  flushRoundStripCandidates(ctx);
   return {
     rendered: {
       turnId: round.turnId, producedAt: round.producedAt,

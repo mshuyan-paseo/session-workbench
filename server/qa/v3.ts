@@ -32,7 +32,7 @@ import { requireServicePaseo } from "../service-paseo.ts";
 import { guardQaControlTarget, validateQaControlTargetSnapshot } from "./guards.ts";
 import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic, type QaTerminalTurnEntry } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
-import { decodeWorkspaceLocalImageDestination, readSafeRasterImage, resolveWorkspaceLocalImageReadTarget } from "./images.ts";
+import { readSafeRasterImage, resolveDecodedWorkspaceLocalImageTarget } from "./images.ts";
 import { renderArchivedRound, renderArchivedTopic } from "./render.ts";
 import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
 import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
@@ -3857,10 +3857,9 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (source.source.kind === "attachment") {
       return await readSafeRasterImage({ path: source.source.path, trustedAttachment: true });
     }
-    // R254 / REQ-122: 文本图路径统一走工作区相对路径解码；相对路径仅以有效绝对 cwd 为唯一根（绝不放行 home 产物目录）。
-    const decoded = decodeWorkspaceLocalImageDestination(source.source.dest);
-    if (!decoded.ok) return { ok: false, code: "NOT_ALLOWED" };
-    const readTarget = resolveWorkspaceLocalImageReadTarget(decoded, { cwd: snap.agent.cwd, trustedHome: trustedImageHome });
+    // R254 / REQ-122 + R257: render.ts 与聊天共用同一 mdast 识别器，source.dest 已由权威识别器单次解码并携带 relative。
+    // 这里绝不再二次解码：相对路径仅以有效绝对 cwd 为唯一根（绝不放行 home 产物目录），绝对路径沿用既有 trusted roots。
+    const readTarget = resolveDecodedWorkspaceLocalImageTarget(source.source.dest, source.source.relative === true, { cwd: snap.agent.cwd, trustedHome: trustedImageHome });
     if (!readTarget.ok) return { ok: false, code: readTarget.code };
     return await readSafeRasterImage({ path: readTarget.path, roots: readTarget.roots });
   };

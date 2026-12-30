@@ -21,7 +21,7 @@ import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { launchHeadlessChromium } from "./launch-chromium.mjs";
 import { sanitizeError } from "../shared/sanitize.ts";
-import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry } from "./qa/helpers.ts";
+import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry } from "./qa/helpers.ts";
 import { QA_TOPICS_METADATA_KEY, QA_STATE_METADATA_KEY, deriveReview, qaControlRpc, qaImageReadRpc } from "../shared/qa-contract.ts";
 import { CHOICES_METADATA_KEY, choicesRpc } from "../shared/choices.ts";
 import { QA_IMAGE_MAX_COUNT, QA_IMAGE_MAX_JSON_BYTES, QA_IMAGE_MAX_TOTAL_JSON_BYTES } from "../shared/qa-images.ts";
@@ -327,7 +327,7 @@ async function check(name, fn) {
 async function withScenario(seedFn, fn, options = {}) {
   harness = await createQaHarness({ queueSendTimeoutMs: 5000, queueRetryDelaysMs: [10, 20], ...(options.harnessOptions ?? {}) });
   rpcLog.length = 0;
-  seedFn(harness);
+  await seedFn(harness);
   const context = await browser.newContext({ viewport: options.viewport ?? { width: 1280, height: 900 }, ...(options.context ?? {}) });
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
@@ -1576,6 +1576,160 @@ await check("V0813-EDGE-NATIVE-KB-1 iOS原生键盘改由宿主抽屉负责：�
     assert.equal((await comboLayout(page)).rootPaddingBottom, "0px", "hide leaves native root padding 0");
   }, { viewport: COMBO_VIEW, context: COMBO_CONTEXT, query: NATIVE_KB_QUERY });
 });
+
+/* ------------------------------ R257 unified QA image strip E2E ------------------------------ */
+// 320 / 390 / 1280 real Edge: pure-link numbered list stays one continuous Markdown body (no broken
+// numbering, no file:/// or raw link syntax), links collect into one horizontal `qa-round-image-strip`
+// row (mobile compact 72×56 / desktop 88×64), clicking a tile opens the shared full-screen
+// QaGalleryLightbox precisely positioned with swipe/next/prev/filmstrip jumping, zero horizontal overflow.
+async function withR257StripScenario(options, run) {
+  await withScenario(async (h) => {
+      h.paseo.ensure("a1").waitingOn = 1;
+      h.paseo.ensure("a1").cwd = fixtureDir;
+      const turnId = "t-r257";
+      const markInput = { title: "R257 截图列表验收" };
+      h.startTurn("a1", turnId);
+      const marked = await h.requestMark("a1", markInput);
+      assert.equal(marked.ok, true, `R257 mark_qa_topic 暂存失败: ${JSON.stringify(marked)}`);
+      h.endTurn("a1");
+      const url = (name) => "file:///" + fixturePath(name).replace(/\\/g, "/");
+      const text = [
+        "截图如下：",
+        "",
+        `1. 登录页 [登录页终稿](<${url("pure.png")}>)`,
+        `2. 首页 [首页设计](<${url("paste.png")}>)`,
+        `3. 列表 [列表草稿](<${url("drop.png")}>)`,
+        `4. 详情 [详情页终稿](<${url("first.png")}>)`,
+        "",
+        "以上为全部截图。",
+      ].join("\n");
+      h.paseo.setTimeline("a1", [
+        userEntry(turnId, 1, "请汇总这四张截图"),
+        markToolEntry(turnId, 2, markInput, { callId: "call-mark-r257" }),
+        assistantEntry(turnId, 3, text),
+      ]);
+      await h.turnAfter("a1", turnId);
+    }, async (page, h, errors) => {
+      await page.waitForSelector('[data-testid="qa-round-image-strip"]');
+      await page.waitForFunction(() => {
+        const imgs = [...document.querySelectorAll('[data-testid="qa-round-image-strip"] img')];
+        return imgs.length === 4 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+      }, null, { timeout: 8000 });
+      const expected = options.compact ? { w: 72, h: 56 } : { w: 88, h: 64 };
+      const snap = await page.evaluate(({ expected }) => {
+        const rect = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height }; };
+        const cs = (el) => getComputedStyle(el);
+        const root = document.documentElement;
+        const screen = document.querySelector('[data-testid="qa-focus-screen"]');
+        const markdowns = [...document.querySelectorAll('[data-testid="qa-focus-screen"] [data-markdown="true"]')];
+        const listItems = [...document.querySelectorAll('[data-testid="qa-focus-screen"] [data-md-block="list-item"]')];
+        const strips = [...document.querySelectorAll('[data-testid="qa-round-image-strip"]')];
+        const strip = strips[0];
+        const tileEls = strip ? [...strip.querySelectorAll('[data-testid^="qa-image-t-r257-"]')].filter((el) => el.getAttribute('role') === 'button') : [];
+        const tiles = tileEls.map((el) => {
+          const s = cs(el);
+          return { id: el.getAttribute('data-testid'), ...rect(el), borderRadius: s.borderRadius, borderWidth: s.borderTopWidth, overflow: s.overflow, bg: s.backgroundColor, label: el.getAttribute('aria-label') };
+        });
+        const imgs = tileEls.map((el) => { const img = el.querySelector('img'); return img ? { complete: img.complete, naturalWidth: img.naturalWidth, fit: cs(img).objectFit } : null; });
+        return {
+          viewport: [window.innerWidth, window.innerHeight],
+          doc: { scrollWidth: root.scrollWidth, clientWidth: root.clientWidth, bodyScrollWidth: document.body.scrollWidth },
+          screen: { scrollWidth: screen.scrollWidth, clientWidth: screen.clientWidth },
+          markdownCount: markdowns.length,
+          listItemTexts: listItems.map((li) => li.textContent.replace(/\s+/g, ' ').trim()),
+          listMarkdownContainers: new Set(listItems.map((li) => li.closest('[data-markdown="true"]'))).size,
+          screenText: screen.innerText,
+          stripCount: strips.length,
+          strip: strip ? { ...rect(strip), overflowX: cs(strip).overflowX, display: cs(strip).display, flexDirection: cs(strip).flexDirection, scrollWidth: strip.scrollWidth, clientWidth: strip.clientWidth } : null,
+          tiles,
+          imgs,
+          expected,
+        };
+      }, { expected });
+      assert.equal(snap.doc.scrollWidth <= snap.doc.clientWidth, true, `页面零横向溢出: ${JSON.stringify(snap.doc)}`);
+      assert.equal(snap.doc.bodyScrollWidth <= snap.viewport[0], true, `body 零横向溢出: ${snap.doc.bodyScrollWidth} <= ${snap.viewport[0]}`);
+      assert.equal(snap.screen.scrollWidth <= snap.screen.clientWidth, true, `专注页根零横向溢出: ${JSON.stringify(snap.screen)}`);
+      // 纯链接编号列表完整连贯：四个列表项同属一个 Markdown 正文容器，文字保留且无路径/原始链接语法。
+      assert.equal(snap.listItemTexts.length, 4, `必须渲染 1/2/3/4 四个完整列表项: ${JSON.stringify(snap.listItemTexts)}`);
+      assert.equal(snap.listMarkdownContainers, 1, "四个列表项必须位于同一个 Markdown 正文块内，绝不被链接拆成多个 Markdown 宿");
+      assert.deepEqual(snap.listItemTexts, [
+        "1.登录页 登录页终稿",
+        "2.首页 首页设计",
+        "3.列表 列表草稿",
+        "4.详情 详情页终稿",
+      ]);
+      for (const forbidden of ["file:///", "pure.png", "paste.png", "drop.png", "first.png", "](", "![", "r185-e2e-fixtures"]) {
+        assert.equal(snap.screenText.includes(forbidden), false, `专注页可见正文不得包含路径/原始链接/文件名: ${forbidden}`);
+      }
+      assert.ok(snap.screenText.includes("以上为全部截图。"));
+      // 下方一横排可滚缩略图条：桌面 88×64 / 移动紧凑 72×56。
+      assert.equal(snap.stripCount, 1, "纯链接列表回合必须聚成一横排 qa-round-image-strip");
+      assert.equal(snap.strip.flexDirection, "row", "strip 必须横向排布");
+      assert.equal(["auto", "scroll"].includes(snap.strip.overflowX), true, `strip 必须可横向滚动 overflow-x=${snap.strip.overflowX}`);
+      assert.equal(snap.tiles.length, 4, `应有四张可点缩略图瓦片: ${JSON.stringify(snap.tiles.map((t) => t.id))}`);
+      assert.deepEqual(snap.tiles.map((t) => t.id), [
+        "qa-image-t-r257-2", "qa-image-t-r257-3", "qa-image-t-r257-4", "qa-image-t-r257-5",
+      ]);
+      for (const tile of snap.tiles) {
+        assert.equal(Math.round(tile.width), snap.expected.w, `${tile.id} 宽度必须为 ${snap.expected.w}`);
+        assert.equal(Math.round(tile.height), snap.expected.h, `${tile.id} 高度必须为 ${snap.expected.h}`);
+        assert.equal(tile.borderRadius, "10px");
+        assert.equal(tile.borderWidth, "1px");
+        assert.equal(tile.overflow, "hidden");
+        assert.match(tile.label, /^查看大图：/);
+      }
+      for (let i = 1; i < snap.tiles.length; i += 1) {
+        const prev = snap.tiles[i - 1];
+        const cur = snap.tiles[i];
+        assert.ok(Math.abs(cur.top - prev.top) <= 1, `所有缩略图必须同一横排 top 对齐: ${prev.top} vs ${cur.top}`);
+        const gap = cur.left - prev.right;
+        assert.ok(Math.abs(gap - 8) <= 1, `相邻缩略图间距必须为 8px，实际 ${gap}`);
+      }
+      for (let i = 0; i < snap.imgs.length; i += 1) {
+        assert.ok(snap.imgs[i] && snap.imgs[i].complete && snap.imgs[i].naturalWidth > 0, `第 ${i + 1} 张缩略图必须真实加载成功: ${JSON.stringify(snap.imgs[i])}`);
+        assert.equal(snap.imgs[i].fit, "cover");
+      }
+      // 点击第 2 张缩略图 → 全屏 QaGalleryLightbox 精确定位 2/4，支持连滑/胶片条直跳。
+      await page.locator('[data-testid="qa-round-image-strip"] [data-testid="qa-image-t-r257-3"]').click();
+      await page.waitForSelector('[data-testid="qa-image-lightbox"]');
+      const waitCounter = async (text) => { await page.waitForFunction((t) => document.querySelector('[data-testid="qa-image-lightbox-counter-text"]')?.textContent === t, text, { timeout: 4000 }); };
+      const surfaceAlt = async () => page.evaluate(() => document.querySelector('[data-testid="qa-image-lightbox-surface"] img')?.getAttribute('alt'));
+      await waitCounter("2 / 4");
+      assert.equal(await surfaceAlt(), "首页设计");
+      assert.equal(await page.locator('[data-testid^="qa-image-lightbox-filmstrip-item-"]').count(), 4, "底部胶片条必须覆盖同回合全部四张图");
+      await page.locator('[data-testid="qa-image-lightbox-next"]').click();
+      await waitCounter("3 / 4");
+      assert.equal(await surfaceAlt(), "列表草稿");
+      await page.locator('[data-testid="qa-image-lightbox-prev"]').click();
+      await waitCounter("2 / 4");
+      assert.equal(await surfaceAlt(), "首页设计");
+      await page.locator('[data-testid="qa-image-lightbox-filmstrip-item-3"]').click();
+      await waitCounter("4 / 4");
+      assert.equal(await surfaceAlt(), "详情页终稿");
+      await page.locator('[data-testid="qa-image-preview-close"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="qa-image-lightbox"]'), null, { timeout: 3000 });
+      assert.deepEqual(errors, [], "R257 Edge 全流程零页面错误/console.error");
+  }, {
+    viewport: options.viewport,
+    context: options.context ?? {},
+    query: options.query,
+    harnessOptions: { trustedImageHome: fixtureDir },
+    screenshot: options.screenshot,
+  });
+}
+
+await check("R257-EDGE-MOBILE-320 真实 Edge 320x720：纯链接编号列表正文连贯不断裂 + 横排 qa-round-image-strip 72×56 缩略图 + 点击开全屏灯箱精确定位连滑 + 零横向溢出", () => withR257StripScenario({
+  viewport: { width: 320, height: 720 }, context: { isMobile: true, hasTouch: true }, compact: true,
+  query: "?mode=light&compact=1&platform=web", screenshot: "r257-qa-strip-320.png",
+}));
+await check("R257-EDGE-MOBILE-390 真实 Edge 390x844：纯链接编号列表正文连贯不断裂 + 横排 qa-round-image-strip 72×56 缩略图 + 点击开全屏灯箱精确定位连滑 + 零横向溢出", () => withR257StripScenario({
+  viewport: { width: 390, height: 844 }, context: { isMobile: true, hasTouch: true }, compact: true,
+  query: "?mode=light&compact=1&platform=web", screenshot: "r257-qa-strip-390.png",
+}));
+await check("R257-EDGE-DESKTOP-1280 真实 Edge 1280x800：纯链接编号列表正文连贯不断裂 + 横排 qa-round-image-strip 88×64 缩略图 + 点击开全屏灯箱精确定位连滑 + 零横向溢出", () => withR257StripScenario({
+  viewport: { width: 1280, height: 800 }, compact: false,
+  query: "?mode=light", screenshot: "r257-qa-strip-1280.png",
+}));
 
 /* ------------------------------ evidence + teardown ------------------------------ */
 const summary = {

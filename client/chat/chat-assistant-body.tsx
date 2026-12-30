@@ -5,6 +5,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { chatSessionImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { analyzeChatAssistantBody, type ChatAssistantBodyModel } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
@@ -72,10 +73,11 @@ function InlineChatImage({ agentId, messageId, hostId, theme, galleryIndex, alt,
   }
   if (state.status === "error") {
     const oversized = state.code === "TOO_LARGE";
+    const oversizedLabel = `图片过大（单张上限 ${QA_IMAGE_MAX_SIZE_LABEL}）`;
     return (
-      <View testID={`chat-inline-image-error-${galleryIndex}`} accessibilityLabel={oversized ? "图片过大" : `图片暂不可用：${label}`} style={frameStyle}>
+      <View testID={`chat-inline-image-error-${galleryIndex}`} accessibilityLabel={oversized ? oversizedLabel : `图片暂不可用：${label}`} style={frameStyle}>
         <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, textAlign: "center", paddingHorizontal: 16 }}>
-          {oversized ? "图片过大" : "图片暂不可用"}
+          {oversized ? oversizedLabel : "图片暂不可用"}
         </Text>
       </View>
     );

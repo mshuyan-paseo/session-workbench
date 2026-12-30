@@ -24,6 +24,7 @@ import { qaNewMessageDividerSeq } from "../../shared/qa-stream.ts";
 import { ChoiceCardSurface, type QaFocusCardController, type QaFocusCardState } from "../choices/choice-card.tsx";
 import { QaImage, qaImageCacheKeyOf } from "./qa-image.tsx";
 import { QaGalleryLightbox, buildQaGallerySlides, type QaGallerySlide } from "./qa-gallery-lightbox.tsx";
+import { QaRoundImageStrip, groupQaRoundRenderUnits } from "./qa-round-image-strip.tsx";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
 import {
   deriveUnifiedQaInbox, legacyAnswerItemsOf, legacyAnswerTopicId, legacyChoicesDocOf,
@@ -837,6 +838,13 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
   const secondaryLabel = cardUi.hasExplicitSecondary ? cardUi.secondaryLabel : "暂不处理";
   const primaryDisabled = !cardUi.canSubmit || cardUi.busy;
 
+  const openQaGalleryAt = (turnId: string, blockIndex: number) => {
+    // R251 + R257: 旧专注页同样把 inline 大图与 strip 缩略图汇入同一多图队列，缓存键口径完全一致。
+    const slides = buildQaGallerySlides(displayRounds, resolvedAgentId, currentTopicId);
+    const initialKey = qaImageCacheKeyOf(resolvedAgentId, currentTopicId, turnId, blockIndex, 0);
+    setPreview({ slides, initialKey });
+  };
+
   const renderBlock = (round: QaRenderedRound, block: QaRenderedBlock, index: number) => {
     if (block.kind === "text") {
       const messageId = qaFocusAnnotationMessageId(round.turnId, index);
@@ -873,18 +881,14 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
         </View>
       );
     }
-    // image block
-    const alignSelf = block.role === "user" ? "flex-end" : "flex-start";
+    // image block: R257 inline big image / user attachment = clean full-width adaptive rounded image.
     return (
-      <View key={`${round.turnId}-${index}`} style={{ alignSelf, maxWidth: "100%" }}>
+      <View key={`${round.turnId}-${index}`} style={{ width: "100%", maxWidth: "100%", minWidth: 0 }}>
         <QaImage
           agentId={resolvedAgentId} topicId={currentTopicId} turnId={round.turnId} blockIndex={index}
           alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
-          onOpen={() => {
-            const slides = buildQaGallerySlides(displayRounds, resolvedAgentId, currentTopicId);
-            const initialKey = qaImageCacheKeyOf(resolvedAgentId, currentTopicId, round.turnId, index, 0);
-            setPreview({ slides, initialKey });
-          }}
+          display={block.display === "strip" ? "strip" : "inline"}
+          onOpen={() => openQaGalleryAt(round.turnId, index)}
         />
       </View>
     );
@@ -892,7 +896,20 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
 
   const renderRound = (round: QaRenderedRound, roundIndex: number) => (
     <View key={`${round.turnId}-${roundIndex}`} testID={`qa-round-${round.turnId}`} style={{ width: "100%", gap: compact ? 10 : 12 }}>
-      {round.blocks.map((block, index) => renderBlock(round, block, index))}
+      {groupQaRoundRenderUnits(round.blocks).map(unit => (
+        unit.kind === "image_strip" ? (
+          <QaRoundImageStrip
+            key={`strip-${round.turnId}-${unit.items[0]?.index ?? 0}`}
+            agentId={resolvedAgentId}
+            topicId={currentTopicId}
+            turnId={round.turnId}
+            items={unit.items}
+            theme={theme}
+            compact={compact}
+            onOpen={blockIndex => openQaGalleryAt(round.turnId, blockIndex)}
+          />
+        ) : renderBlock(round, unit.block, unit.index)
+      ))}
     </View>
   );
   const webPaneAttrs = Platform.OS === "web" && runtime && annotationScope

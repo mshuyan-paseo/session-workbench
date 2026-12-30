@@ -17,12 +17,14 @@ export const chatMessageImageReadInputSchema = z.object({
 }).strict();
 
 export type ChatMessageImageReadInput = z.output<typeof chatMessageImageReadInputSchema>;
-export type ChatMessageImageReadOutput = QaImageReadOutput;
+/** R257: explicit output schema alias; shares the single 8 MiB limit-derived QA image read schema. */
+export const chatMessageImageReadOutputSchema = qaImageReadOutputSchema;
+export type ChatMessageImageReadOutput = z.output<typeof chatMessageImageReadOutputSchema> & QaImageReadOutput;
 
 export const chatMessageImageReadRpc = defineRpc({
   name: CHAT_MESSAGE_IMAGE_READ_RPC_NAME,
   input: chatMessageImageReadInputSchema,
-  output: qaImageReadOutputSchema,
+  output: chatMessageImageReadOutputSchema,
   permissions: ["daemon.manage"],
 });
 
@@ -101,7 +103,9 @@ export const chatSessionImageReadInputSchema = z.discriminatedUnion("kind", [
   }).strict(),
 ]);
 export type ChatSessionImageReadInput = z.output<typeof chatSessionImageReadInputSchema>;
-export type ChatSessionImageReadOutput = QaImageReadOutput;
+/** R257: explicit output schema alias; same 8 MiB derived limit for whole-session gallery reads. */
+export const chatSessionImageReadOutputSchema = qaImageReadOutputSchema;
+export type ChatSessionImageReadOutput = z.output<typeof chatSessionImageReadOutputSchema> & QaImageReadOutput;
 
 export const chatSessionImagesListRpc = defineRpc({
   name: CHAT_SESSION_IMAGES_LIST_RPC_NAME,
@@ -113,6 +117,6 @@ export const chatSessionImagesListRpc = defineRpc({
 export const chatSessionImageReadRpc = defineRpc({
   name: CHAT_SESSION_IMAGE_READ_RPC_NAME,
   input: chatSessionImageReadInputSchema,
-  output: qaImageReadOutputSchema,
+  output: chatSessionImageReadOutputSchema,
   permissions: ["daemon.manage"],
 });

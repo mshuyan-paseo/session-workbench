@@ -23,7 +23,8 @@ const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x4
 const GIF = Buffer.from("GIF89a\x01\x00\x01\x00\x00\x00\x00;", "latin1");
 const WEBP = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x1a, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.alloc(14)]);
 const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
-const HUGE = Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024 + 1 - PNG.length)]);
+// R257: preview read limit is 8 MiB; 8 MiB + 1 byte is the smallest rejected raster.
+const HUGE = Buffer.concat([PNG, Buffer.alloc(8 * 1024 * 1024 + 1 - PNG.length)]);
 
 interface Setup {
   root: string; cwd: string; home: string; attach: string;
@@ -395,7 +396,7 @@ test("R251-A5 用户图 trustedAttachment 安全拒绝：越界段/相对路径/
     // trustedAttachment 是逐文件信任：绝对路径本身可读，不开放目录（这是与旧 QA 本地路径根 containment 的既定差异）。
     assert.equal((await readAt(3)).ok, true, "trustedAttachment 仅按宿主权威登记的绝对文件逐文件放行");
     assert.deepEqual(await readAt(4), { ok: false, code: "UNSUPPORTED" }, "SVG 伪装 png 必须按魔数拒绝");
-    assert.deepEqual(await readAt(5), { ok: false, code: "TOO_LARGE" }, "超过 4MiB 必须拒绝");
+    assert.deepEqual(await readAt(5), { ok: false, code: "TOO_LARGE" }, "超过 8MiB 必须拒绝");
     assert.deepEqual(await readAt(6), { ok: false, code: "NOT_ALLOWED" }, "目录不是常规文件");
     assert.deepEqual(await readAt(7), { ok: false, code: "NOT_FOUND" }, "缺失文件");
     if (linkMade) assert.deepEqual(await readAt(8), { ok: false, code: "NOT_ALLOWED" }, "符号链接 lstat 非普通文件必须拒绝");
