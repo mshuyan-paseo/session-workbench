@@ -323,6 +323,12 @@ function parseChoiceFencePayload(raw: string): ExtractedUserAction | null {
 
 const CHOICE_SUBMIT_OPEN_TAG = "<session-workbench-choices submitted>";
 const CHOICE_SUBMIT_CLOSE_TAG = "</session-workbench-choices>";
+const MAX_CHOICE_JSON_DEPTH = 32;
+
+// R4 F-01-R3：RFC 8259 外层 JSON 词法允许字符（字符串内的 `<`/`>`/反引号/花括号等不受此表限制）。
+// 允许空白仅 \t \n \r 空格；其余非结构/非数字/非字面量字符（含 `<`、`>`、反引号、反斜杠、控制字符、非 ASCII）即刻快速失败。
+const CHOICE_JSON_OUTER_CHAR = new Uint8Array(128);
+for (const ch of "{}[]:,\"-+.0123456789eEtrufalsn\t\n\r ") CHOICE_JSON_OUTER_CHAR[ch.charCodeAt(0)] = 1;
 
 function skipChoiceWhitespace(rawText: string, index: number): number {
   let pos = index;
@@ -330,63 +336,134 @@ function skipChoiceWhitespace(rawText: string, index: number): number {
   return pos;
 }
 
-/**
- * R3 F-01-R2：标准 JSON 词法状态机（仅扫描对象边界，最终仍由 JSON.parse 做完整语法/值校验）。
- * 追踪 inString / escaped 与 {} 嵌套 depth，字符串内部的闭标签、{、}、反引号、\"、\\ 永远只是字符串内容。
- * 返回值是匹配起始 `{` 的对应闭合 `}` 下标；未闭合/越过全文返回 null。
- */
-function scanChoiceJsonObjectClose(rawText: string, openBraceIndex: number): number | null {
-  if (rawText[openBraceIndex] !== "{") return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let index = openBraceIndex; index < rawText.length; index += 1) {
-    const ch = rawText[index]!;
-    if (inString) {
-      if (escaped) { escaped = false; continue; }
-      if (ch === "\\") { escaped = true; continue; }
-      if (ch === '"') inString = false;
-      continue;
+/** findChoiceCodeRanges 已按 start 单调产出；此处 O(M) 合并重叠/相邻区间，保证有序非重叠供二分使用。 */
+function normalizeChoiceCodeRanges(ranges: readonly ChoiceTextRange[]): ChoiceTextRange[] {
+  const merged: ChoiceTextRange[] = [];
+  for (const range of ranges) {
+    if (range.end <= range.start) continue;
+    const last = merged[merged.length - 1];
+    if (last && range.start <= last.end) {
+      if (range.end > last.end) last.end = range.end;
+    } else {
+      merged.push({ start: range.start, end: range.end });
     }
-    if (ch === '"') { inString = true; continue; }
-    if (ch === "{") { depth += 1; continue; }
-    if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return index;
-      if (depth < 0) return null;
+  }
+  return merged;
+}
+
+/** 在有序非重叠代码区间中二分定位包含 index 的区间；无则 null。O(log M)。 */
+function choiceCodeRangeAt(ranges: readonly ChoiceTextRange[], index: number): ChoiceTextRange | null {
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const range = ranges[mid]!;
+    if (range.start <= index) {
+      if (index < range.end) return range;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
     }
   }
   return null;
 }
 
+interface ChoiceJsonScanOutcome {
+  /** 对应闭合 `}` 下标；失败为 -1。 */
+  closeIndex: number;
+  /** 扫到 scanLimit 仍处于字符串内时，当前未闭合字符串的起始引号下标。 */
+  unterminatedStringAt?: number;
+}
+
 /**
- * R2 F-01 + R3 F-01-R2：确定性全局按序解析一条消息内的全部真实提交围栏。
+ * R3 F-01-R2 + R4 F-01-R3：严格线性单次扫描的标准 JSON 词法边界扫描（最终仍由 JSON.parse 做完整语法/值校验）。
+ *  - 字符串内允许闭标签/开标签/{/}/反引号/\" / \\ 等任意 >0x1F 字符；未转义控制字符立即失败；
+ *  - 字符串外仅允许 RFC 8259 词法字符，遇 `<`/`>`/反引号等立即返回 -1（重复 `{"x":` 仅扫 5 字符即停）；
+ *  - 追踪 {} / [] 嵌套总深度，超过 MAX_CHOICE_JSON_DEPTH 立即失败，杜绝 `{{{{...` 长扫；
+ *  - 扫描上界严格为 scanLimit（最后一个闭标签起点），扫到上界仍 inString 时报告未闭合引号位置，供调用方记忆避免二次长扫。
+ */
+function scanChoiceJsonObjectClose(rawText: string, openBraceIndex: number, scanLimit: number): ChoiceJsonScanOutcome {
+  if (rawText[openBraceIndex] !== "{") return { closeIndex: -1 };
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  for (let index = openBraceIndex; index < scanLimit; index += 1) {
+    const code = rawText.charCodeAt(index);
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        // RFC 8259：转义后也不允许原始控制字符（如反斜杠后紧跟原始换行）。
+        if (code < 0x20) return { closeIndex: -1 };
+        continue;
+      }
+      if (code === 0x5c) { escaped = true; continue; }
+      if (code === 0x22) { inString = false; stringStart = -1; continue; }
+      if (code < 0x20) return { closeIndex: -1 };
+      continue;
+    }
+    if (code === 0x22) { inString = true; stringStart = index; continue; }
+    if (code === 0x7b || code === 0x5b) {
+      depth += 1;
+      if (depth > MAX_CHOICE_JSON_DEPTH) return { closeIndex: -1 };
+      continue;
+    }
+    if (code === 0x7d || code === 0x5d) {
+      if (depth === 0) return { closeIndex: -1 };
+      depth -= 1;
+      if (depth === 0) return code === 0x7d ? { closeIndex: index } : { closeIndex: -1 };
+      continue;
+    }
+    if (code >= 128 || CHOICE_JSON_OUTER_CHAR[code] !== 1) return { closeIndex: -1 };
+  }
+  if (inString) return { closeIndex: -1, unterminatedStringAt: stringStart };
+  return { closeIndex: -1 };
+}
+
+/**
+ * R2 F-01 + R3 F-01-R2 + R4 F-01-R3：确定性全局按序解析一条消息内的全部真实提交围栏，严格 O(N)。
  * 弃用非贪婪闭合正则：从每个开标签后定位 `{`，按 JSON 词法状态机找对应闭合 `}`，再要求跳过空白后精确紧跟闭标签，
  * 对对象切片执行 JSON.parse + 合法提交字段校验。note 内嵌闭标签/开标签/反引号/换行/转义引号均不会提前截断。
  * R145-r2 D4：开标签位于代码保护区，或整段围栏完全落在代码区间内时跳过；损坏候选只前进到开标签之后，不牵连后续合法围栏。
+ * 性能：先取 lastCloseTag 作为硬上界（不存在闭标签零扫描直接返回）；损坏 JSON 快速失败；未闭合字符串位置记忆后跳过其后的
+ * 候选（该引号后到上界无未转义引号，不可能存在任何合法 JSON 动作）；代码保护判定用合并区间二分 O(log M)，杜绝 O(N²) 重扫。
  */
 function parseChoiceSubmitFenceRanges(rawText: string): { actions: ExtractedUserAction[]; ranges: ChoiceTextRange[] } {
   const actions: ExtractedUserAction[] = [];
   const ranges: ChoiceTextRange[] = [];
   if (typeof rawText !== "string" || rawText.length === 0) return { actions, ranges };
-  const codeRanges = findChoiceCodeRanges(rawText);
+  const lastCloseTag = rawText.lastIndexOf(CHOICE_SUBMIT_CLOSE_TAG);
+  if (lastCloseTag < 0) return { actions, ranges };
+  const codeRanges = normalizeChoiceCodeRanges(findChoiceCodeRanges(rawText));
   let cursor = 0;
-  while (cursor < rawText.length) {
+  let unterminatedStringFrom = Number.POSITIVE_INFINITY;
+  while (cursor < lastCloseTag) {
     const start = rawText.indexOf(CHOICE_SUBMIT_OPEN_TAG, cursor);
-    if (start < 0) break;
+    if (start < 0 || start >= lastCloseTag) break;
     const openTagEnd = start + CHOICE_SUBMIT_OPEN_TAG.length;
     // R145-r2 D4：开标签本身落在代码保护区间 → 跳过字面示例。
-    if (codeRanges.some(range => start >= range.start && start < range.end)) {
+    if (choiceCodeRangeAt(codeRanges, start) !== null) {
       cursor = openTagEnd;
       continue;
     }
     const objectStart = skipChoiceWhitespace(rawText, openTagEnd);
-    if (rawText[objectStart] !== "{") {
+    if (objectStart >= lastCloseTag || rawText[objectStart] !== "{") {
       cursor = openTagEnd;
       continue;
     }
-    const objectClose = scanChoiceJsonObjectClose(rawText, objectStart);
-    if (objectClose === null) {
+    // R4 未闭合记忆：之前的扫描已证明从 q 到 scanLimit 无未转义引号，其后的候选不可能构成含字符串字段的合法 JSON。
+    if (objectStart > unterminatedStringFrom) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const scanned = scanChoiceJsonObjectClose(rawText, objectStart, lastCloseTag);
+    if (scanned.unterminatedStringAt !== undefined) {
+      if (scanned.unterminatedStringAt < unterminatedStringFrom) unterminatedStringFrom = scanned.unterminatedStringAt;
+      cursor = openTagEnd;
+      continue;
+    }
+    const objectClose = scanned.closeIndex;
+    if (objectClose < 0) {
       cursor = openTagEnd;
       continue;
     }
@@ -397,7 +474,8 @@ function parseChoiceSubmitFenceRanges(rawText: string): { actions: ExtractedUser
     }
     const end = closeTagStart + CHOICE_SUBMIT_CLOSE_TAG.length;
     // R145-r2 D4：整段候选围栏完全落在代码区间内 → 用户引用的字面示例，绝不解析/剥离。
-    if (codeRanges.some(range => range.start <= start && range.end >= end)) {
+    const enclosingCodeRange = choiceCodeRangeAt(codeRanges, start);
+    if (enclosingCodeRange !== null && enclosingCodeRange.end >= end) {
       cursor = openTagEnd;
       continue;
     }

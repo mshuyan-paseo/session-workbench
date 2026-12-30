@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { performance as nodePerformance } from "node:perf_hooks";
 import { buildChoiceBatchSubmitMessage, buildChoiceSubmitMessage, type StoredChoiceCard } from "../../shared/choices.ts";
 import { extractTurnContext, parseChoiceSubmitFence } from "../../server/qa/extract.ts";
 import { renderArchivedTopic } from "../../server/qa/render.ts";
@@ -253,4 +254,88 @@ test("R2 F-01-R2 双卡批量双侧 note 均含闭标签+开标签+反引号+花
   assert.deepEqual(actions.map(action => action.note), [trickyA, trickyB]);
   assert.deepEqual(actions.map(action => action.actionLabel), ["确认并提交", "确认并提交"]);
   assert.equal(blocks.some(block => block.kind === "text" && block.role === "user"), false, "纯双卡回执零用户正文块");
+});
+
+/**
+ * R4 F-01-R3（算法性能必修）：严格 O(N) 线性化，消除重复损坏开标签/多代码区间下的 O(N²) 退化。
+ * 性能断言采用宽松绝对阈值（4000 组 < 200ms）与近线性倍增上限（不按墙钟抖动误杀），
+ * 同时校验尾部合法围栏功能结果完全正确。
+ */
+function timed<T>(fn: () => T): { value: T; ms: number } {
+  const start = nodePerformance.now();
+  const value = fn();
+  return { value, ms: nodePerformance.now() - start };
+}
+
+test("R2 F-01-R3 性能线性：重复损坏开标签+残缺 JSON 4000 组与尾随单闭标签变体快速完成，尾部合法围栏正确解析且耗时近线性", () => {
+  const c1 = card("c-1", "single");
+  const tailNote = "尾部合法围栏：线性解析保留备注";
+  const validFence = buildChoiceSubmitMessage(c1, {
+    action: "confirm", selectedIds: [], note: tailNote,
+    messageId: "session-workbench:choices:r4-tail", submittedAt: NOW, sendFailed: false, delivery: "sent",
+  } as any);
+  const brokenUnit = '<session-workbench-choices submitted>{"x":';
+  assert.equal(brokenUnit.length, 42);
+  const buildWithValid = (k: number) => brokenUnit.repeat(k) + validFence;
+
+  const small = timed(() => parseChoiceSubmitFence(buildWithValid(2000)));
+  assert.equal(small.value?.note, tailNote, "2000 组损坏前缀后尾部合法围栏必须正确解析");
+  const large = timed(() => parseChoiceSubmitFence(buildWithValid(4000)));
+  assert.equal(large.value?.note, tailNote, "4000 组损坏前缀后尾部合法围栏必须正确解析");
+  assert.equal(large.value?.cardId, "c-1");
+  assert.deepEqual(large.value?.selectedIds, []);
+  assert.ok(large.ms < 200, `4000 组重复损坏标签 + 合法尾部围栏必须 <200ms，实际 ${large.ms.toFixed(2)}ms`);
+  assert.ok(
+    large.ms <= Math.max(40, small.ms * 3.5),
+    `损坏组数翻倍耗时须近线性（~2×）而非二次方（~4×）：2000 组 ${small.ms.toFixed(2)}ms，4000 组 ${large.ms.toFixed(2)}ms`,
+  );
+
+  const tailOnlyClose = brokenUnit.repeat(4000) + "</session-workbench-choices>";
+  const tailOnly = timed(() => parseChoiceSubmitFence(tailOnlyClose));
+  assert.equal(tailOnly.value, null, "重复损坏前缀 + 尾部单个闭标签不得误解析出 userAction");
+  assert.ok(tailOnly.ms < 200, `4000 组重复损坏标签 + 尾部单个闭标签必须 <200ms，实际 ${tailOnly.ms.toFixed(2)}ms`);
+
+  const closeBeforeValid = brokenUnit.repeat(4000) + "</session-workbench-choices>\n" + validFence;
+  const crossClose = timed(() => parseChoiceSubmitFence(closeBeforeValid));
+  assert.equal(crossClose.value?.note, tailNote, "损坏前缀尾部孤闭标签之后的合法围栏仍须解析");
+  assert.ok(crossClose.ms < 200, `损坏前缀+孤闭标签+合法围栏必须 <200ms，实际 ${crossClose.ms.toFixed(2)}ms`);
+});
+
+test("R2 F-01-R3 性能线性：2000 组多行内反引号代码区间 + 2000 个损坏标签 + 尾随合法围栏快速完成且不削弱代码保护", () => {
+  const c1 = card("c-1", "single");
+  const tailNote = "多行内反引号区间夹击后的合法尾部围栏";
+  const validFence = buildChoiceSubmitMessage(c1, {
+    action: "confirm", selectedIds: [], note: tailNote,
+    messageId: "session-workbench:choices:r4-many-ranges", submittedAt: NOW, sendFailed: false, delivery: "sent",
+  } as any);
+  const groups = 2000;
+  const unit = "`inline-code`<session-workbench-choices submitted>{\"x\":\n";
+  const text = unit.repeat(groups) + validFence;
+  const measured = timed(() => parseChoiceSubmitFence(text));
+  assert.equal(measured.value?.note, tailNote, "多代码区间与损坏标签夹击下仍须正确解析尾部合法围栏");
+  assert.equal(measured.value?.cardId, "c-1");
+  assert.ok(measured.ms < 200, `2000 组行内反引号区间+损坏标签+合法围栏必须 <200ms，实际 ${measured.ms.toFixed(2)}ms`);
+});
+
+test("R2 F-01-R3 病理构造对抗：重复未闭合字符串/重复深嵌套花括号（含尾部单闭标签与合法围栏变体）均快速失败且不误伤后续合法围栏", () => {
+  const c1 = card("c-1", "single");
+  const tailNote = "病理构造之后的合法围栏备注";
+  const validFence = buildChoiceSubmitMessage(c1, {
+    action: "confirm", selectedIds: [], note: tailNote,
+    messageId: "session-workbench:choices:r4-adversarial", submittedAt: NOW, sendFailed: false, delivery: "sent",
+  } as any);
+  const k = 4000;
+  const patterns: Array<[string, string]> = [
+    ["重复未闭合字符串", '<session-workbench-choices submitted>{"x":"'],
+    ["重复深嵌套花括号", "<session-workbench-choices submitted>{{{{"],
+    ["重复未闭合字符串+原始换行控制字符", '<session-workbench-choices submitted>{"x":"\n'],
+  ];
+  for (const [label, unit] of patterns) {
+    const withValid = timed(() => parseChoiceSubmitFence(unit.repeat(k) + validFence));
+    assert.equal(withValid.value?.note, tailNote, `${label}: 尾部合法围栏必须仍被正确解析`);
+    assert.ok(withValid.ms < 200, `${label}+合法围栏必须 <200ms，实际 ${withValid.ms.toFixed(2)}ms`);
+    const withSingleClose = timed(() => parseChoiceSubmitFence(unit.repeat(k) + "</session-workbench-choices>"));
+    assert.equal(withSingleClose.value, null, `${label}+尾部单闭标签不得误解析`);
+    assert.ok(withSingleClose.ms < 200, `${label}+尾部单闭标签必须 <200ms，实际 ${withSingleClose.ms.toFixed(2)}ms`);
+  }
 });
