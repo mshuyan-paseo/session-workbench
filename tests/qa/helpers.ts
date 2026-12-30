@@ -25,6 +25,11 @@ export interface FakeQaAgent {
   background?: boolean;
   archivedAt?: string | null;
   deleted?: boolean;
+  /** R235: Paseo 0.23.0 live snapshot fields used by the deterministic mark gate. */
+  waitingOn?: number;
+  localWaitingOn?: number;
+  backgroundWork?: { count?: number } | null;
+  nextTurnPending?: boolean;
 }
 
 export interface TimelineEntryLike {
@@ -171,6 +176,10 @@ export function createFakeQaPaseo() {
       ...(r.parentAgent !== undefined ? { parentAgent: r.parentAgent } : {}),
       background: r.background ?? false,
       archivedAt: r.archivedAt ?? null,
+      waitingOn: r.waitingOn ?? 0,
+      localWaitingOn: r.localWaitingOn ?? 0,
+      backgroundWork: r.backgroundWork === undefined ? null : r.backgroundWork,
+      nextTurnPending: r.nextTurnPending ?? false,
     };
   };
 

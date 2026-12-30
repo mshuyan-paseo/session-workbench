@@ -1,8 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, sleep } from "./helpers.ts";
+import { createQaHarness as createBaseQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, markToolEntry, sleep } from "./helpers.ts";
 import { CHOICES_METADATA_KEY, buildChoiceSubmitMessage, deriveChoiceCardView } from "../../shared/choices.ts";
 import { QA_TOPICS_METADATA_KEY, QA_STAGED_METADATA_KEY, parseQaDocStrict, parseQaStagedDocStrict, projectQaReview } from "../../shared/qa-contract.ts";
+
+/**
+ * R235：本文件历史主聊 mark_qa_topic 入栏/归并/已读用例验证的是长任务运行中（回答可能被后续输出刷走）的入栏路径；
+ * 统一在隔离宿主替身补充 Paseo 0.23.0 真实运行态 waitingOn=1。纯问答答完即停拦截矩阵见 r235-qa-mark-gate.test.ts。
+ */
+async function createQaHarness(options: Parameters<typeof createBaseQaHarness>[0] = {}) {
+  const h = await createBaseQaHarness(options);
+  h.paseo.ensure("a1").waitingOn = 1;
+  return h;
+}
 
 async function commitAnswer(h: Awaited<ReturnType<typeof createQaHarness>>, agentId: string, turnId: string, userText: string, aiText: string, card?: Record<string, unknown>) {
   h.startTurn(agentId, turnId);

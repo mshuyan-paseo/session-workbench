@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### R235 纯问答答完即停禁止入问答面板：恢复 `mark_qa_topic` 提示词前提 + `turn.after` 确定性程序门控（分支 `feat/r235-qa-mark-gate`，基线 `origin/main = origin/dev = v0.9.1 = bf0e90024a4958130719480ef1efb5372956b70b`，版本保持 `0.9.1`，仅推功能分支，不发版）
+
+- **根因**：真实会话 `cbbe2ccb-24af-4851-bb66-ed800074a078` 单轮纯问答无目标模式、无在跑子会话（`waitingOn: 0`、`localWaitingOn: 0`）答完即停 `idle`，仅因 AI 顺手调用 `mark_qa_topic` 被旧 `turn.after` 无条件写入 `qa-1`。① `shared/qa-contract.ts::buildQaMarkPrompt` 与 `server/qa/mark-tools.ts::TOOL_DESCRIPTION` 在 v2→v3 迁移丢失原 `publish_qa_answer` 的刷屏风险前提；② `server/qa/v3.ts::attemptFinalize` 未校验 `refreshAgent` 原样返回的实时快照。
+- **提示词层恢复前提**：`buildQaMarkPrompt` 与工具描述均明确仅当处于运行中的目标模式、或有正在运行/等待的子会话或后台任务（回答可能被后续消息刷走）时才可对主聊真实问答调用 `mark_qa_topic`；纯问答答完即停在聊天底部时严禁调用（避免无意义的标已读负担）。既有 R162 主聊明确提问、实质解答、未发确认卡、排除传达信息/追加需求/指令/回执/反馈与礼貌请求已直接执行等全部前提与 token 原样保留。
+- **`turn.after` 确定性门控（零新增 RPC/存储/配置/定时器）**：`server/qa/v3.ts` 新增导出纯函数 `shouldAdmitQaMark(snap, agentId)`，仅读已有 `snap.agent` 与 `snap.metadata`：生效且未暂停的目标模式（`goalVisible(parseGoalDoc(snap.metadata, agentId)) && goal.paused !== true`；经核实 `parseGoalDoc` 对 completed/cancelled/deleted/archived 历史文档仍返回对象，必须复用目标引擎 `goalVisible` 的 `active===true && archivedAt===null` 口径并排除 `paused===true`）；或 `(waitingOn ?? 0) > 0 || (backgroundWork?.count ?? 0) > 0`（含跨机子会话 `waitingOn>0`）；或 `nextTurnPending === true || status === "running"`；其余一律 false。`LiveAgent` 补齐 Paseo `0.23.0` 可选快照字段 `waitingOn?: number`、`localWaitingOn?: number`、`backgroundWork?: { count?: number } | null`、`nextTurnPending?: boolean`、`status?: string`。
+- **两处一致收口与清理**：`stageMark` 调用瞬间绝不拒掉（容许同回合稍后开启目标/派子会话）；`attemptFinalize` 预判 `completedMarkHints` 仅在顶层快照门控为 true 时参与 `admitted`，`tx.run` 内对 `fresh` 再次核验，仅门控为 true 时 `liveMarkHints` 参与 `finalAdmitted`。`request_user_choices` 确认卡（`promotedDrafts`/`livePromoted`）与专注页追问（`focusFollowup`）完全不受影响。仅靠 `mark_qa_topic` 且被拦截时：零 `session-workbench-qa`/私有状态/`choices` 写入、零主题/零未读；完整清理本回合 `staged.marks`（预判与 `fresh` 两处配对 ID 并集加同 `turnId` 全量过滤，连续多轮不累积占满 8 枚上限）、写入 `archive.markIgnored`、清理 `pendingTurnJournal`；预判 `snapshot` 为 true 而 `tx.run` 内 `fresh` 变为 false 的并发竞态同样收口 ignored 并清空，无泄漏。
+- **先红后绿与测试/门禁**：未改基线 `bf0e9002` 上新 `tests/qa/r235-qa-mark-gate.test.ts` **7 pass / 7 fail**（R235-01 旧代码真实把单轮纯问答写进 `qa-1`，红基线日志仓外 `artifacts/work-r235-sw/logs/red-baseline.log`）；实现后 **14/14 全绿**，覆盖单轮纯问答与连续 10 轮清理/ignored、生效目标、暂停目标、completed/cancelled/deleted/archived 历史目标、同回合启动/关闭目标、`waitingOn>0`（跨机）、`backgroundWork.count>0`、`nextTurnPending`/`running`、并发竞态、确认卡与专注页追问刚需通道、提示词与工具描述前提/禁令。既有 R162/R174/R184/R2-R4 测试中依赖 `mark_qa_topic` 入栏的正控按语义补充真实运行态 `waitingOn=1`（仅测试夹具，零删除零削弱断言）；全量 `npm run test:unit` **5147/5147**，其余门禁实测日志见仓外 `logs/`。同步更新 `REQUIREMENTS.md` REQ-112 与 `OVERVIEW.md`。
+
 ## v0.9.1（2026-12-30）
 
 ### R233 单条隐藏需求胶囊、`windowWaitReason` 12 字上限与索引静态回显（2026-12-30 用户经 `c-154` 拍板，分支 `feat/r233-capsule-and-window-wait`，基线 `origin/main = v0.9.0 = b8f5ec3d`，版本保持 `0.9.0`，仅功能分支）

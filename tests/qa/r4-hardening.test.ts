@@ -11,6 +11,8 @@ async function simpleTurn(
   h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string,
   extra: Record<string, unknown> = {}, markInput: Record<string, unknown> = {},
 ) {
+  // R235：历史 mark_qa_topic 入栏/归档用例代表长任务运行中（回答可能被后续输出刷走）的会话，补充真实运行态快照。
+  h.paseo.ensure("a1").waitingOn = 1;
   h.startTurn("a1", turnId);
   // R162×R167×R174：主聊真实问答与后续专注页追问都必须由 AI 显式 mark_qa_topic 才入栏；
   // 空提示标记不再盲合并，后续同主题追问回合传 topicId=qa-1，同时用户消息保留确定性 follow messageId 路由。

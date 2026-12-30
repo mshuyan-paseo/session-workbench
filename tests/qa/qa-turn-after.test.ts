@@ -258,6 +258,8 @@ test("SW-C3 异常回合: outcome failed/canceled 仅在时间线有 completed �
 test("SW-C3 孤儿草稿/失败调用: completed 回合里 failed/canceled/running 调用不配卡，但有真实 AI 原文仍以蓝未读入栏", async () => {
   const h = await createQaHarness();
   try {
+    // R235：本用例验证主聊真实问答 mark_qa_topic 入栏路径，补充 Paseo 0.23.0 真实运行态快照（长任务等待中）。
+    h.paseo.ensure("a1").waitingOn = 1;
     await stageOne(h, "a1", "t-orphan");
     // R162：普通主聊不再自动入栏；本回合确实以文字回答，显式 mark_qa_topic 才以蓝未读收录。
     const markInput = { title: "工具失败后的文字解答" };

@@ -665,6 +665,8 @@ test("R191-R2/R3 模型测试 3（S-REV-R191-R3-02）：200 条带种子随机�
       recoverySweepMs: 0,
     });
     const sharedArchive = h.archiveRoot;
+    // R235：模型测试的纯问答 mark_qa_topic 入栏正控代表长任务运行中（回答可能被后续输出刷走）的会话，补充真实运行态快照。
+    paseo.ensure(a).waitingOn = 1;
     try {
       await h.turnBefore(a, "t-1");
       let cardId: string | undefined;

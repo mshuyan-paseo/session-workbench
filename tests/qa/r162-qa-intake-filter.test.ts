@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, rawEntry, sleep,
+  createQaHarness as createBaseQaHarness, validCardInput, userEntry, assistantEntry, toolEntry, rawEntry, sleep,
 } from "./helpers.ts";
 import { buildChoiceSubmitMessage } from "../../shared/choices.ts";
 import {
@@ -12,6 +12,16 @@ import {
 } from "../../shared/qa-contract.ts";
 import { deriveUnifiedQaInbox } from "../../client/qa/qa-model.ts";
 import { QaArchive } from "../../server/qa/archive.ts";
+
+/**
+ * R235：本文件历史 R162 主聊 mark_qa_topic 入栏/合并/掉钩子恢复用例代表长任务运行中、回答可能被后续输出刷走的主聊会话，
+ * 统一补充 Paseo 0.23.0 真实运行态 waitingOn=1；纯问答答完即停拦截矩阵见 r235-qa-mark-gate.test.ts。
+ */
+async function createQaHarness(options: Parameters<typeof createBaseQaHarness>[0] = {}) {
+  const h = await createBaseQaHarness(options);
+  h.paseo.ensure("a1").waitingOn = 1;
+  return h;
+}
 
 const MARK_TOOL = "mark_qa_topic";
 

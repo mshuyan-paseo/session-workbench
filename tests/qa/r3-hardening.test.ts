@@ -15,6 +15,8 @@ async function simpleTurn(
   h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, userText: string, assistantText: string,
   extra: Record<string, unknown> = {}, markInput: Record<string, unknown> = {},
 ) {
+  // R235：历史 mark_qa_topic 入栏/恢复/归档用例代表长任务运行中（回答可能被后续输出刷走）的会话，补充真实运行态快照。
+  h.paseo.ensure("a1").waitingOn = 1;
   h.startTurn("a1", turnId);
   // R162×R167×R174：主聊真实问答与后续专注页追问都必须由 AI 显式 mark_qa_topic 才入栏；
   // 空提示标记不再盲合并，后续同主题追问回合传 topicId=qa-1，同时用户消息保留确定性 follow messageId 路由。
@@ -137,6 +139,8 @@ test("R145-r3 D1 恢复全量归档：11 轮全部保留可读，首提交仅重
   let now = NOW;
   const h = await createQaHarness({ now: () => now, retryDelaysMs: [3_600_000] });
   try {
+    // R235：写失败回合本身处在可能被后续输出刷走的长任务会话中（先提交失败再被下回合收割补提交）。
+    h.paseo.ensure("a1").waitingOn = 1;
     const archive = new QaArchive(h.archiveRoot);
     // 1) 失败首回合绝不写 archive
     h.startTurn("a1", "t-fail");

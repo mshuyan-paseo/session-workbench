@@ -40,6 +40,8 @@ import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 import { createQaOutboxWorker } from "./outbox.ts";
 import { createImageSubmissionCoordinator, hasPendingImageSubmissionMetadata } from "./image-submission-coordinator.ts";
 import { createFailureThrottle } from "../failure-throttle.ts";
+import { goalVisible } from "../../shared/goal/contracts.ts";
+import { parseGoalDoc } from "../goal/engine.ts";
 import {
   readTurn,
   scanTimeline,
@@ -106,10 +108,10 @@ export interface QaV3Options {
   random?: () => number;
 }
 
-interface LiveAgent {
+export interface LiveAgent {
   id?: unknown;
   cwd?: unknown;
-  status?: unknown;
+  status?: string;
   activeTurn?: { turnId?: unknown } | null;
   metadata?: unknown;
   labels?: unknown;
@@ -117,6 +119,31 @@ interface LiveAgent {
   parentAgent?: unknown;
   background?: unknown;
   archivedAt?: unknown;
+  /** Paseo 0.23.0 live snapshot: unified count of local background work + local/remote waiting children. */
+  waitingOn?: number;
+  localWaitingOn?: number;
+  backgroundWork?: { count?: number } | null;
+  nextTurnPending?: boolean;
+}
+
+/**
+ * R235：mark_qa_topic 的 turn.after 确定性门控（零 RPC/存储/配置/定时器，仅读已有实时快照）。
+ * 仅当回答可能被后续输出刷走时放行：生效且未暂停的目标模式 / 在跑或等待的子会话或后台任务 /
+ * 已排队下一回合或运行态。纯问答答完即停在聊天底部（无目标无等待 idle）一律拦截。
+ */
+export function shouldAdmitQaMark(
+  snap: { agent: LiveAgent; metadata: Record<string, unknown> } | null | undefined,
+  agentId: string,
+): boolean {
+  if (!snap) return false;
+  const goal = parseGoalDoc(snap.metadata, agentId);
+  // parseGoalDoc 只校验文档归属与结构：completed/cancelled/deleted/archived 历史文档仍会返回，
+  // 必须复用目标引擎同一生效口径 goalVisible(active===true && archivedAt===null)，再排除手动暂停。
+  if (goalVisible(goal) && goal.paused !== true) return true;
+  const agent = snap.agent;
+  if ((agent.waitingOn ?? 0) > 0 || (agent.backgroundWork?.count ?? 0) > 0) return true;
+  if (agent.nextTurnPending === true || agent.status === "running") return true;
+  return false;
 }
 
 class QaCodeError extends Error {
@@ -1136,7 +1163,8 @@ export function createQaV3Handlers(options: QaV3Options) {
       return { hints: [], pairedMarkIds: [] };
     };
     const preMarkPairing = resolveMarkPairing(marksForTurn);
-    const completedMarkHints = outcomeKind === "completed" ? preMarkPairing.hints : [];
+    // R235：仅生效实时快照满足前提时，completed mark hints 才可参与入栏预判；确认卡与专注页追问不经过本门控。
+    const completedMarkHints = outcomeKind === "completed" && shouldAdmitQaMark(snapshot, agentId) ? preMarkPairing.hints : [];
     const hasStagedToClean = pairingPool.length > 0 || marksForTurn.some(m => m.turnId === turnId || m.turnId === null);
 
     if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
@@ -1204,9 +1232,10 @@ export function createQaV3Handlers(options: QaV3Options) {
       const livePairs = pairDraftsWithCalls(liveDrafts, turn.completedChoiceCalls);
       const livePromoted = livePairs.map(p => p.draft);
       const liveMarkPairing = resolveMarkPairing(prevStaged.marks);
-      const liveMarkHints = outcomeKind === "completed" ? liveMarkPairing.hints : [];
+      // R235：事务内以 fresh 实时快照最终复核（防预判后目标关闭/暂停或等待工作结束的并发窗口）。
+      const liveMarkHints = outcomeKind === "completed" && shouldAdmitQaMark(fresh, agentId) ? liveMarkPairing.hints : [];
       const finalAdmitted = livePromoted.length > 0 || focusFollowup || liveMarkHints.length > 0;
-      if (!finalAdmitted) return { ignored: true as const };
+      if (!finalAdmitted) return { ignored: true as const, ignoredMarkIds: liveMarkPairing.pairedMarkIds };
       const resolvedRoute = resolveTopicForCommit(work, turn, livePromoted, liveMarkHints, agentId);
       const isNew = resolvedRoute.isNew;
       if (isNew && activeCount >= QA_LIMITS.maxActiveTopics) {
@@ -1348,7 +1377,9 @@ export function createQaV3Handlers(options: QaV3Options) {
     });
 
     if ("ignored" in committed) {
-      await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
+      // R235：预判与 fresh 最终核验两处的配对标记都要清理；同 turnId 的 staged.marks 由 discardDraftsForTurn 全量清除。
+      const ignoredMarkIds = [...new Set([...preMarkPairing.pairedMarkIds, ...(committed.ignoredMarkIds ?? [])])];
+      await discardDraftsForTurn(agentId, turnId, [], false, ignoredMarkIds);
       try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
       await clearPendingTurnJournal(agentId, turnId);
       return { status: "ignored", turnId };

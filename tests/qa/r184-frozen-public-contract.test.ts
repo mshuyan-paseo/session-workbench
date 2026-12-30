@@ -78,6 +78,8 @@ async function commitCardTurn(h: Awaited<ReturnType<typeof createQaHarness>>, tu
 }
 
 async function commitMarkTurn(h: Awaited<ReturnType<typeof createQaHarness>>, turnId: string, question: string, answer: string) {
+  // R235：历史 mark_qa_topic 入栏正控代表长任务运行中（回答可能被后续输出刷走）的会话，补充真实运行态快照。
+  h.paseo.ensure("a1").waitingOn = 1;
   h.startTurn("a1", turnId);
   const markInput = {};
   const marked = await h.requestMark("a1", markInput);

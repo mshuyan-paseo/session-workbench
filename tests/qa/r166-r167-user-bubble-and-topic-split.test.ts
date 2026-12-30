@@ -124,6 +124,8 @@ async function commitTurn(
   card?: Record<string, unknown>,
   markInput: Record<string, unknown> | null = {},
 ): Promise<any> {
+  // R235：历史 mark_qa_topic 入栏/拆条/归并用例代表长任务运行中、回答可能被后续输出刷走的主聊会话，补充真实运行态快照。
+  h.paseo.ensure("a1").waitingOn = 1;
   h.startTurn("a1", turnId);
   let staged: any;
   let markStaged: any;
@@ -149,6 +151,8 @@ async function commitTurn(
 }
 
 async function commitWithExplicitMessageId(h: QaHarness, turnId: string, userText: string, aiText: string, messageId: string, markInput: Record<string, unknown> | null = null): Promise<void> {
+  // R235：显式 mark_qa_topic 的历史归并正控运行在长任务主聊会话（waitingOn=1）；纯问答拦截矩阵见 r235-qa-mark-gate.test.ts。
+  h.paseo.ensure("a1").waitingOn = 1;
   h.startTurn("a1", turnId);
   if (markInput !== null) {
     // R162×R174：纯卡片回执与专注页追问默认都不入栏；验证「已收录回合仍按确定性 messageId 归原话题」时
