@@ -481,18 +481,18 @@ function actionBlock(part: NonNullable<ArchivedRound["user"][number]>, cards: Re
 
 /**
  * 渲染单个归档回合；blocks 下标即图像 RPC 的位置（服务端据此重新校验，不信任客户端路径）。
- * R244：默认每次调用持有一份全新的单轮独立预算 `{ remaining: MAX_IMAGES_PER_ROUND }`，
- * 使本函数对 (agentId, topicId, round, cards) 100% 引用透明：不读取也不修改任何跨轮/跨调用状态，
+ * R244 + R245-r2/O1：函数内部固定新建全新单轮独立预算 `const imageBudget = { remaining: MAX_IMAGES_PER_ROUND }`，
+ * 不再对外暴露任何可变 imageBudget 参数，从类型签名上永久杜绝跨轮共享预算回潮。
+ * 本函数对 (agentId, topicId, round, cards) 100% 引用透明：不读取也不修改任何跨轮/跨调用状态，
  * 任意调用顺序、轮次切片、分页或已读水位推进都产出逐字段相同的 rendered/sources。
- * 可选 imageBudget 仅供单轮内部复用（分块渲染同一轮），跨轮严禁共享同一个可变预算对象。
  */
 export function renderArchivedRound(
   agentId: string,
   topicId: string,
   round: ArchivedRound,
   cards: Readonly<Record<string, StoredChoiceCard>> | undefined,
-  imageBudget: { remaining: number } = { remaining: MAX_IMAGES_PER_ROUND },
 ): { rendered: QaRenderedRound; sources: RenderedImageSource[] } {
+  const imageBudget = { remaining: MAX_IMAGES_PER_ROUND };
   const ctx: RenderContext = { agentId, topicId, turnId: round.turnId, blocks: [], sources: [], imageBudget };
   for (const part of round.user) {
     if (part.userAction) {
@@ -542,7 +542,7 @@ export function renderArchivedTopic(topic: ArchivedTopic, cards: Readonly<Record
     return (ai < 0 ? Number.MAX_SAFE_INTEGER : ai) - (bi < 0 ? Number.MAX_SAFE_INTEGER : bi);
   });
   for (const round of ordered) {
-    // R244：每轮独立默认预算（不传 imageBudget），单轮渲染引用透明。
+    // R244：每轮独立预算（函数内部固定新建，无任何可变外部参数），单轮渲染引用透明。
     const { rendered, sources } = renderArchivedRound(topic.agentId, topic.topicId, round, cards);
     rounds.push(rendered);
     imageSources.push(...sources);

@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as qaContract from "../../shared/qa-contract.ts";
 import { createQaMarkTools } from "../../server/qa/mark-tools.ts";
 
@@ -36,6 +39,16 @@ test("R246-01 单一权威源：QA_MARK_CORE_RULES 导出为共享常量对象�
   assert.ok(description.length > 0, "mark_qa_topic 必须有工具描述");
   assert.equal(qaContract.buildQaMarkPrompt([]), undefined, "未附着 mark_qa_topic 时不注入规范");
   assert.equal(qaContract.buildQaMarkPrompt(["other_tool"]), undefined, "仅附着其他工具时不注入规范");
+
+  // O1：权威规则对象内统一用 ${QA_MARK_TOOL} 插值，不硬编码工具名字面量（输出文本保持不变）。
+  const contractPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "shared", "qa-contract.ts");
+  const source = readFileSync(contractPath, "utf8");
+  const start = source.indexOf("export const QA_MARK_CORE_RULES = {");
+  const end = source.indexOf("} as const;", start);
+  assert.ok(start >= 0 && end > start, "必须存在 QA_MARK_CORE_RULES 单一权威源定义块");
+  const block = source.slice(start, end);
+  assert.ok(block.includes("${QA_MARK_TOOL}"), "QA_MARK_CORE_RULES 内必须用 ${QA_MARK_TOOL} 插值工具名");
+  assert.equal(block.includes("mark_qa_topic"), false, "QA_MARK_CORE_RULES 内不得硬编码 mark_qa_topic 字面量");
 });
 
 test("R246-02 混合回合优先判据双端同源：含需阅读/回看/据以决策的实质解答时，即使同轮顺手派单/纠偏/修复也必须调用 mark_qa_topic；仅纯通知才严禁", () => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as ReactNative from "react-native";
 import { Pressable, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -9,8 +9,10 @@ import { createQaImageUri, revokeQaImageUri } from "./web.ts";
 /**
  * R145 本地图片懒加载缩略图（服务端安全白名单 realpath + 魔数 + ≤4 MiB 栅格图）。
  * 客户端只持位置 token，永不传路径；Web 用 Blob URL，原生退回 data URI。
- * 缓存 LRU：32 张 / 80 MiB（≥ 单主题 16 张上限）；当前页面/大图预览正在引用的 Blob URL 以引用计数钉住，
- * 严禁被 LRU 淘汰撤销，仅在无引用且超限时回收。
+ * 缓存 LRU 严格硬上界：32 张 / 80 MiB（≥ 单主题 16 张上限，R145-r2 D10 预算内零驱逐）。
+ * R244-r2 F1：pinnedKeys 表示已挂载缩略图（超限兜底时可被驱逐并通知订阅方重载安全占位）；
+ * pinnedUris 表示正在灯箱大图预览的硬钉住条目（永不被驱逐）。淘汰两阶段：先淘汰完全未 pin 的最旧项；
+ * 若仍超限再淘汰最旧的可驱逐已挂载缩略图并立刻通知其订阅方脱离已撤销 Blob URL。
  */
 
 // 通过命名空间按需取 RN Image：宿主/测试替身未提供 Image 时降级为 alt 文本占位，绝不因缺导出崩溃。
@@ -29,16 +31,39 @@ export interface LoadedQaImage {
 
 interface CacheEntry extends LoadedQaImage {
   key: string;
-  base64: string;
 }
 
 const imageCache = new Map<string, CacheEntry>();
 let cachedBytes = 0;
 const pinnedKeys = new Map<string, number>();
 const pinnedUris = new Map<string, number>();
+const evictionListeners = new Map<string, Set<() => void>>();
 
-function isPinned(entry: CacheEntry): boolean {
+function isFullyPinned(entry: CacheEntry): boolean {
   return pinnedKeys.has(entry.key) || pinnedUris.has(entry.uri);
+}
+
+function subscribeQaImageEviction(key: string, listener: () => void): () => void {
+  let listeners = evictionListeners.get(key);
+  if (!listeners) {
+    listeners = new Set();
+    evictionListeners.set(key, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = evictionListeners.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) evictionListeners.delete(key);
+  };
+}
+
+function notifyQaImageEvicted(key: string): void {
+  const listeners = evictionListeners.get(key);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of [...listeners]) {
+    try { listener(); } catch { /* 订阅方异常绝不能阻断淘汰与撤销 */ }
+  }
 }
 
 function cacheKeyOf(input: QaImageReadInput): string {
@@ -48,18 +73,36 @@ function cacheKeyOf(input: QaImageReadInput): string {
 function dropEntry(key: string, force = false): void {
   const entry = imageCache.get(key);
   if (!entry) return;
-  if (!force && isPinned(entry)) return;
+  if (!force && isFullyPinned(entry)) return;
   imageCache.delete(key);
-  cachedBytes -= entry.byteLength;
+  cachedBytes = Math.max(0, cachedBytes - entry.byteLength);
+  notifyQaImageEvicted(key);
   revokeQaImageUri(entry.uri);
 }
 
-function evictIfNeeded(): void {
-  while (imageCache.size > MAX_CACHE_ENTRIES || (cachedBytes > MAX_CACHE_BYTES && imageCache.size > 1)) {
-    // Map 迭代顺序即 LRU 顺序；只淘汰确认无引用的最旧项。
+function cacheOverBudget(): boolean {
+  return imageCache.size > MAX_CACHE_ENTRIES || (cachedBytes > MAX_CACHE_BYTES && imageCache.size > 1);
+}
+
+function evictIfNeeded(protectedKey?: string): void {
+  // 阶段 1：优先淘汰最旧且完全未 pin（不在 pinnedKeys 也不在 pinnedUris）的条目（与既有 LRU 完全一致）。
+  while (cacheOverBudget()) {
     let victim: string | undefined;
     for (const [key, entry] of imageCache) {
-      if (!isPinned(entry)) { victim = key; break; }
+      if (key === protectedKey) continue;
+      if (!pinnedKeys.has(entry.key) && !pinnedUris.has(entry.uri)) { victim = key; break; }
+    }
+    if (victim === undefined) break;
+    dropEntry(victim, true);
+  }
+  // 阶段 2（超限兜底）：仍超硬上界时，淘汰最旧的已挂载缩略图（可驱逐占位），但灯箱 pinnedUris 永不被驱逐。
+  // 通过 evictionListeners 通知对应已挂载订阅方立刻脱离失效 URI 并进入安全占位，随后安全撤销 Blob URL。
+  while (cacheOverBudget()) {
+    let victim: string | undefined;
+    for (const [key, entry] of imageCache) {
+      if (key === protectedKey) continue;
+      if (pinnedUris.has(entry.uri)) continue;
+      victim = key; break;
     }
     if (victim === undefined) break;
     dropEntry(victim, true);
@@ -70,21 +113,50 @@ function rememberImage(key: string, value: Omit<CacheEntry, "key">): CacheEntry 
   const existing = imageCache.get(key);
   if (existing) {
     imageCache.delete(key);
-    cachedBytes -= existing.byteLength;
-    if (existing.uri !== value.uri) revokeQaImageUri(existing.uri);
+    cachedBytes = Math.max(0, cachedBytes - existing.byteLength);
+    if (existing.uri !== value.uri) {
+      notifyQaImageEvicted(key);
+      revokeQaImageUri(existing.uri);
+    }
   }
   const entry: CacheEntry = { key, ...value };
   imageCache.set(key, entry);
   cachedBytes += entry.byteLength;
-  evictIfNeeded();
+  evictIfNeeded(key);
   return entry;
 }
 
 export function resetQaImageCacheForTests(): void {
   pinnedKeys.clear();
   pinnedUris.clear();
+  evictionListeners.clear();
   for (const key of [...imageCache.keys()]) dropEntry(key, true);
   cachedBytes = 0;
+}
+
+export interface QaImageCacheStats {
+  size: number;
+  bytes: number;
+  maxEntries: number;
+  maxBytes: number;
+  pinnedKeys: number;
+  pinnedUris: number;
+  listeners: number;
+}
+
+/** 只读诊断快照（仅测试直接精准断言 32 张 / 80 MiB 硬上界；生产渲染/加载路径零额外开销）。 */
+export function getQaImageCacheStatsForTests(): QaImageCacheStats {
+  let listeners = 0;
+  for (const set of evictionListeners.values()) listeners += set.size;
+  return {
+    size: imageCache.size,
+    bytes: cachedBytes,
+    maxEntries: MAX_CACHE_ENTRIES,
+    maxBytes: MAX_CACHE_BYTES,
+    pinnedKeys: pinnedKeys.size,
+    pinnedUris: pinnedUris.size,
+    listeners,
+  };
 }
 
 export function pinQaImageKey(key: string): void {
@@ -113,9 +185,11 @@ export function getCachedQaImage(input: QaImageReadInput): LoadedQaImage | null 
 }
 
 export interface CachedImageState {
-  status: "loading" | "ready" | "error";
+  status: "loading" | "ready" | "error" | "evicted";
   image?: LoadedQaImage;
   code?: string;
+  /** 仅 evicted 安全可恢复态提供：调用后重新核对缓存/重新读取，绝不恢复已撤销的旧 URI。 */
+  reload?: () => void;
 }
 
 /**
@@ -127,6 +201,8 @@ export function useCachedSecureImage(key: string, alt: string, read: () => Promi
   const readRef = useRef(read);
   readRef.current = read;
   const hit0 = imageCache.get(key);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const reload = useCallback(() => { setReloadNonce(n => n + 1); }, []);
   const [state, setState] = useState<CachedImageState>(hit0
     ? { status: "ready", image: { uri: hit0.uri, mime: hit0.mime, byteLength: hit0.byteLength, alt } }
     : { status: "loading" });
@@ -134,6 +210,17 @@ export function useCachedSecureImage(key: string, alt: string, read: () => Promi
     pinQaImageKey(key);
     return () => { unpinQaImageKey(key); };
   }, [key]);
+  useEffect(() => {
+    const listener = () => {
+      setState(prev => {
+        if (prev.status !== "ready" || !prev.image) return prev;
+        const live = imageCache.get(key);
+        if (live && live.uri === prev.image.uri) return prev;
+        return { status: "evicted", reload };
+      });
+    };
+    return subscribeQaImageEviction(key, listener);
+  }, [key, reload]);
   useEffect(() => {
     let cancelled = false;
     const hit = imageCache.get(key);
@@ -151,14 +238,14 @@ export function useCachedSecureImage(key: string, alt: string, read: () => Promi
           return;
         }
         const uri = createQaImageUri(res.mime, res.base64);
-        const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt, base64: res.base64 });
+        const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt });
         if (!cancelled) setState({ status: "ready", image: { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt } });
       } catch {
         if (!cancelled) setState({ status: "error", code: "NOT_FOUND" });
       }
     })();
     return () => { cancelled = true; };
-  }, [key, alt]);
+  }, [key, alt, reloadNonce]);
   return state;
 }
 
@@ -187,7 +274,8 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
   inputRef.current = { agentId, topicId, turnId, block: blockIndex, occurrence: 0, variant: "thumb" };
   const key = cacheKeyOf(inputRef.current);
   const cached = getCachedQaImage(inputRef.current);
-  const [state, setState] = useState<{ status: "loading" | "ready" | "error"; image?: LoadedQaImage; code?: string }>(cached ? { status: "ready", image: cached } : { status: "loading" });
+  const [state, setState] = useState<{ status: "loading" | "ready" | "error" | "evicted"; image?: LoadedQaImage; code?: string }>(cached ? { status: "ready", image: cached } : { status: "loading" });
+  const [reloadNonce, setReloadNonce] = useState(0);
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
@@ -196,6 +284,19 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
   useEffect(() => {
     pinQaImageKey(key);
     return () => { unpinQaImageKey(key); };
+  }, [key]);
+
+  // R244-r2 F1：被超限兜底驱逐的已挂载缩略图立刻脱离已撤销 URI（不渲染死 Blob URL），进入可点击重载占位态。
+  useEffect(() => {
+    const listener = () => {
+      setState(prev => {
+        if (prev.status !== "ready" || !prev.image) return prev;
+        const live = imageCache.get(key);
+        if (live && live.uri === prev.image.uri) return prev;
+        return { status: "evicted" };
+      });
+    };
+    return subscribeQaImageEviction(key, listener);
   }, [key]);
 
   useEffect(() => {
@@ -215,14 +316,14 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
           return;
         }
         const uri = createQaImageUri(res.mime, res.base64);
-        const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt, base64: res.base64, ...(fileName ? { fileName } : {}) });
+        const entry = rememberImage(key, { uri, mime: res.mime, byteLength: res.byteLength, alt, ...(fileName ? { fileName } : {}) });
         if (!cancelled) setState({ status: "ready", image: { uri: entry.uri, mime: entry.mime, byteLength: entry.byteLength, alt, ...(fileName ? { fileName } : {}) } });
       } catch {
         if (!cancelled) setState({ status: "error", code: "NOT_FOUND" });
       }
     })();
     return () => { cancelled = true; };
-  }, [agentId, topicId, turnId, blockIndex, alt, fileName, key]);
+  }, [agentId, topicId, turnId, blockIndex, alt, fileName, key, reloadNonce]);
 
   const label = alt?.trim().length ? alt.trim() : "图片";
   const maxW = compact ? 220 : 280;
@@ -247,6 +348,27 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
       >
         {content}
       </Pressable>
+    );
+  }
+  if (state.status === "evicted") {
+    // 安全占位：绝不渲染已撤销的 Blob URL；显示文件名/alt 与克制「点击加载」，点击后经 RPC 重新加载入缓存。
+    const display = fileName && fileName.trim().length > 0 ? fileName.trim() : label;
+    return (
+      <View testID={`qa-image-evicted-${turnId}-${blockIndex}`} style={frameStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, textAlign: "center", paddingHorizontal: 10 }} numberOfLines={1}>{display}</Text>
+        <Pressable
+          testID={`qa-image-reload-${turnId}-${blockIndex}`}
+          accessibilityRole="button"
+          accessibilityLabel={`点击加载：${label}`}
+          onPress={() => setReloadNonce(n => n + 1)}
+          style={({ pressed }: any) => ({
+            marginTop: 8, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999, borderWidth: 1,
+            borderColor: c.border, backgroundColor: c.surface2 ?? c.surface1, opacity: pressed ? 0.75 : 1,
+          })}
+        >
+          <Text style={{ color: c.foreground, fontSize: sm, fontWeight: "600" }}>点击加载</Text>
+        </Pressable>
+      </View>
     );
   }
   if (state.status === "error") {

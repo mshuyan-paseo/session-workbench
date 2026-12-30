@@ -83,6 +83,20 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
       </View>
     );
   }
+  if (state.status === "evicted") {
+    // R244-r2 F1：缓存超硬上界兜底驱逐后不保留死 Blob URL；保守显示可点击重载占位，点击后重新读取。
+    return (
+      <Pressable
+        testID={`chat-image-strip-evicted-${candidate.index}`}
+        accessibilityRole="button"
+        accessibilityLabel={`点击加载：${label}`}
+        onPress={() => state.reload?.()}
+        style={({ pressed }: any) => ({ width, height, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface2 ?? c.surface1, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.78 : 1 })}
+      >
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: smLineH, fontWeight: "500", textAlign: "center" }}>点击加载</Text>
+      </Pressable>
+    );
+  }
   if (state.status === "loading" || !state.image) {
     return (
       <View

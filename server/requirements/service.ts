@@ -41,6 +41,7 @@ import {
   isOpenRequirement,
   nextRequirement,
   openRequirementIds,
+  requirementBatchKey,
   requirementSizeOf,
   requirementSizeRank,
   requirementViewOf,
@@ -451,15 +452,17 @@ function batchConflictOf(group: readonly RequirementItem[]): { mixedSize: boolea
   return { mixedSize, crossArea: areaKeys.size >= 2 };
 }
 
-function openBatchGroups(items: readonly RequirementItem[]): Map<string, RequirementItem[]> {
-  const groups = new Map<string, RequirementItem[]>();
+/** R245-r2 F3：按唯一 requirementBatchKey 归组；保留首次出现的原始 batchName 供展示，大小写/首尾空白变体同属一批。 */
+function openBatchGroups(items: readonly RequirementItem[]): Map<string, { batchName: string; items: RequirementItem[] }> {
+  const groups = new Map<string, { batchName: string; items: RequirementItem[] }>();
   for (const item of items) {
     if (!isOpenRequirement(item)) continue;
     const batchName = typeof item.batch === "string" ? item.batch.trim() : "";
-    if (!batchName) continue;
-    const group = groups.get(batchName);
-    if (group) group.push(item);
-    else groups.set(batchName, [item]);
+    const batchKey = requirementBatchKey(item.batch);
+    if (!batchKey) continue;
+    const group = groups.get(batchKey);
+    if (group) group.items.push(item);
+    else groups.set(batchKey, { batchName, items: [item] });
   }
   return groups;
 }
@@ -537,10 +540,10 @@ function collectBatchRuleViolations(
   const beforeGroups = openBatchGroups(originalItems);
   const finalGroups = openBatchGroups(finalItems);
   const violations: BatchRuleViolation[] = [];
-  for (const [batchName, group] of finalGroups) {
+  for (const [batchKey, { batchName, items: group }] of finalGroups) {
     const after = batchConflictOf(group);
     if (!after.mixedSize && !after.crossArea) continue;
-    const before = batchConflictOf(beforeGroups.get(batchName) ?? []);
+    const before = batchConflictOf(beforeGroups.get(batchKey)?.items ?? []);
     const types: BatchConflictType[] = [];
     if (after.mixedSize && !before.mixedSize) types.push("mixed_size");
     if (after.crossArea && !before.crossArea) types.push("cross_area");
@@ -1296,7 +1299,7 @@ export class RequirementService {
           items.push(created);
           finalById.set(id, created);
           createdIds.push(id);
-          if (batch) touchedBatchNames.add(batch);
+          if (batch) touchedBatchNames.add(requirementBatchKey(batch));
           if (entry.changeNote !== undefined) explicitChangeNoteIds.add(id);
           if (entry.blockedBy !== undefined) explicitBlockedIds.add(id);
           if (entry.status === "in_progress") markedInProgressIds.add(id);
@@ -1307,7 +1310,7 @@ export class RequirementService {
           const original = byId.get(entry.id)!;
           const target = finalById.get(entry.id)!;
           const existingBatch = typeof target.batch === "string" ? target.batch.trim() : "";
-          if (existingBatch) touchedBatchNames.add(existingBatch);
+          if (existingBatch) touchedBatchNames.add(requirementBatchKey(existingBatch));
           // 派单169 追加一：已被并入项唯一允许的操作是清空 mergedInto 拆回；R112 r2 起可按需同时传 status / waitingCardId。
           // 拆回恢复 waiting 时绝不提前绕过层1闸门：统一登记 newlyWaitingEntries，由同快照活跃卡校验/自动绑定/精确恢复。
           if (isMergedRequirement(original)) {
@@ -1419,7 +1422,7 @@ export class RequirementService {
             const batch = normalizedShortText(entry.batch);
             if (batch) target.batch = batch;
             else delete target.batch;
-            if (batch) touchedBatchNames.add(batch);
+            if (batch) touchedBatchNames.add(requirementBatchKey(batch));
           }
           if (entry.assignees !== undefined) {
             const assignees = normalizeAssigneesInput(entry.assignees);
@@ -1728,7 +1731,7 @@ export class RequirementService {
       for (const id of [...redirectChangedIds, ...autoChangedIds]) {
         const changedItem = finalById.get(id);
         const batch = typeof changedItem?.batch === "string" ? changedItem.batch.trim() : "";
-        if (batch) touchedBatchNames.add(batch);
+        if (batch) touchedBatchNames.add(requirementBatchKey(batch));
       }
 
       // 派单169 追加一：仅对“新增需求”或“首次填写 area”的触发器，返回同 area（忽略大小写/首尾空格）的
