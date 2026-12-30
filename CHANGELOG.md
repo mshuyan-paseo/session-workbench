@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.7（2026-12-31）
 
 ### R251 主聊天整场相册跨多轮滑动 + 问答多主题多轮图片队列（分支 `feat/r251-chat-gallery-swipe`，基线 `origin/main = origin/dev = v0.9.6^{} = 520a7fcaee3059188ca5e169947a2a16ecd845f2`；版本保持 `0.9.6`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不安装或重载插件）
 
