@@ -233,6 +233,9 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const textValue = draft.text;
   const textTrimmed = textValue.trim();
   const noteValue = draft.note;
+  const noteTrimmed = noteValue.trim();
+  // R242：仅当卡片允许补充说明（allowNote !== false）且补充说明 trim 后非空，single/multi 零勾选也可提交。
+  const noteAllowsZeroSubmit = view.allowNote !== false && noteTrimmed.length > 0;
   // R174 r3 audit #2: real DOM scrollHeight autosize (shared with the bottom composer), native logical fallback.
   const textAutosize = useMultilineInputAutosize({
     value: textValue, platform: Platform?.OS, compact, lineHeight: lineH, minHeight: compact ? 88 : 72, paddingVertical: compact ? 10 : 8,
@@ -266,12 +269,13 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
   const focusSecondaryActions = view.actions.filter(a => a.kind === "secondary" && !isLocalDeferPlaceholder(a));
   const selectedSecondaryActionId = focusSecondaryActions.some(a => a.id === draft.selectedSecondaryActionId) ? draft.selectedSecondaryActionId : null;
   const draftFilled = draft.selectedIds.length > 0
-    || (mode === "text" ? textTrimmed.length > 0 : noteValue.trim().length > 0)
+    || (mode === "text" ? textTrimmed.length > 0 : noteTrimmed.length > 0)
     || selectedSecondaryActionId !== null;
   const focusPrimarySubmits = focusPrimary ? actionSubmitsSelections(focusPrimary) : false;
   const focusZeroDisabled = !focusPrimary ? true : !focusPrimarySubmits ? false
     : mode === "text" ? ((view.noteRequired ?? true) && textTrimmed.length === 0)
-      : mode === "single" ? selected.size !== 1 : selected.size === 0;
+      : noteAllowsZeroSubmit ? false
+        : mode === "single" ? selected.size !== 1 : selected.size === 0;
   const focusCanSubmit = interactiveNow && !busy && !focusZeroDisabled;
 
   const patchDraft = (updater: (current: ChoiceDraft) => ChoiceDraft) => setChoiceDraft(draftKey, { ...updater(draft), touched: true });
@@ -1063,7 +1067,11 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
             {view.actions.map(a => {
               if (hideActionBar) return null;
               const submits = actionSubmitsSelections(a);
-              const zeroDisabled = submits && (isSingle ? selected.size !== 1 : selected.size === 0);
+              // R242：allowNote !== false 且补充说明非空时放行零勾选；双空仍禁用且提示准确反映可填写补充说明。
+              const zeroDisabled = submits && !noteAllowsZeroSubmit && (isSingle ? selected.size !== 1 : selected.size === 0);
+              const zeroDisabledHint = view.allowNote !== false
+                ? (isSingle ? "请选择一个选项或填写补充说明后再提交" : "请至少勾选一项或填写补充说明后再提交")
+                : (isSingle ? "请选择一个选项后再提交" : "请至少勾选一项后再提交");
               const disabled = !interactiveNow || busy || zeroDisabled;
               const isBusyThis = busyActionId === a.id;
               const isPrimary = a.kind === "primary";
@@ -1077,7 +1085,7 @@ export function ChoiceCardSurface({ agentId, hostId, view, interactive, testID, 
                   key={a.id}
                   accessibilityRole="button"
                   accessibilityLabel={isBusyThis ? "发送中…" : a.label}
-                  accessibilityHint={zeroDisabled ? (isSingle ? "请选择一个选项后再提交" : "请至少勾选一项后再提交") : undefined}
+                  accessibilityHint={zeroDisabled ? zeroDisabledHint : undefined}
                   disabled={disabled}
                   onLayout={e => rememberWidth(a.id, e.nativeEvent.layout.width)}
                   onPress={() => doSubmit(a.id, submits)}

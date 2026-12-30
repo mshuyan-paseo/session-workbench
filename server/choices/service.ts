@@ -239,9 +239,16 @@ function normalizeSubmissionInput(
     if (mode === "single" && selectedIds.length > 1) {
       throw new Error(`单选卡片 ${cardId} 最多只能选择 1 项`);
     }
-    // 服务端拦截零勾选（不只客户端禁用）：提交类动作必须至少勾选一项。
-    if (submits && selectedIds.length === 0) {
-      throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
+    // R242 唯一校验口径：提交类动作允许「勾选至少一项」或「卡片允许备注且补充说明非空（trim 后）」直接提交；
+    // allowNote=false 时调用方硬传 note 也不得绕过零勾选拦截；双空拦截文案按模式精准区分，禁用备注保留原提示。
+    if (submits) {
+      const noteAllowed = card.allowNote !== false;
+      const hasSelection = selectedIds.length > 0;
+      const hasNote = noteAllowed && cleanNote.length > 0;
+      if (!hasSelection && !hasNote) {
+        if (!noteAllowed) throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
+        throw new Error(mode === "single" ? `请选择一个选项或填写补充说明后再提交` : `请至少勾选一项或填写补充说明后再提交`);
+      }
     }
     effectiveSelected = submits ? [...selectedIds] : [];
   }
@@ -1118,25 +1125,9 @@ export class ChoiceService {
         if (original.submission && choiceDeliveryOf(original.submission) === "sent") throw new Error(`卡片 ${item.cardId} 已完成提交`);
         if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
         if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
-        const action = original.actions.find(a => a.id === item.actionId);
-        if (!action) throw new Error(`动作 ${item.actionId} 不存在于卡片 ${item.cardId}`);
-        const itemIds = new Set(original.items.map(i => i.id));
-        for (const id of item.selectedIds) {
-          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${item.cardId}`);
-        }
-        const mode = original.mode ?? "multi";
-        const cleanNote = typeof item.note === "string" ? item.note.trim().slice(0, MAX_NOTE_LENGTH) : "";
-        const submits = actionSubmitsSelections(action);
-        if (mode === "single" && item.selectedIds.length > 1) throw new Error(`单选卡片 ${item.cardId} 最多只能选择 1 项`);
-        if (mode === "text") {
-          if (submits && (original.noteRequired ?? true) && cleanNote.length === 0) {
-            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
-          }
-        } else if (submits && item.selectedIds.length === 0) {
-          throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
-        }
-        const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
-        drafts.push({ original, actionId: item.actionId, effectiveSelected, cleanNote });
+        // R242：与单卡 submit 共用唯一校验/归一化助手，消除三处重复逻辑。
+        const normalized = normalizeSubmissionInput(original, item.cardId, item.actionId, item.selectedIds, item.note);
+        drafts.push({ original, actionId: normalized.actionId, effectiveSelected: normalized.effectiveSelected, cleanNote: normalized.cleanNote });
       }
       const normalizedEntries = drafts.map(draft => ({
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected, ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
@@ -1404,25 +1395,9 @@ export class ChoiceService {
         }
         if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
         if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
-        const action = original.actions.find(a => a.id === item.actionId);
-        if (!action) throw new Error(`动作 ${item.actionId} 不存在于卡片 ${item.cardId}`);
-        const itemIds = new Set(original.items.map(i => i.id));
-        for (const id of item.selectedIds) {
-          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${item.cardId}`);
-        }
-        const mode = original.mode ?? "multi";
-        const cleanNote = typeof item.note === "string" ? item.note.trim().slice(0, MAX_NOTE_LENGTH) : "";
-        const submits = actionSubmitsSelections(action);
-        if (mode === "single" && item.selectedIds.length > 1) throw new Error(`单选卡片 ${item.cardId} 最多只能选择 1 项`);
-        if (mode === "text") {
-          if (submits && (original.noteRequired ?? true) && cleanNote.length === 0) {
-            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
-          }
-        } else if (submits && item.selectedIds.length === 0) {
-          throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
-        }
-        const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
-        drafts.push({ original, actionId: item.actionId, effectiveSelected, cleanNote });
+        // R242：与单卡 submit / submitBatch 共用唯一校验/归一化助手，消除三处重复逻辑。
+        const normalized = normalizeSubmissionInput(original, item.cardId, item.actionId, item.selectedIds, item.note);
+        drafts.push({ original, actionId: normalized.actionId, effectiveSelected: normalized.effectiveSelected, cleanNote: normalized.cleanNote });
       }
       const normalizedEntries = drafts.map(draft => ({
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected,

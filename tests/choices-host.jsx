@@ -620,13 +620,15 @@ function doChoicesRpc(input) {
     const action = card.actions.find(a => a.id === input.actionId);
     const mode = card.mode ?? 'multi';
     const note = typeof input.note === 'string' ? input.note.trim() : '';
+    // R242：allowNote!==false 且补充说明非空时，single/multi 零勾选也可直接提交；allowNote=false 不得硬传 note 绕过。
+    const noteAllowed = card.allowNote !== false;
     if (mode === 'single' && input.selectedIds.length > 1) return Promise.reject(new Error('单选卡片最多只能选择 1 项'));
     // 派单 207-A S-02：替身服务端与真实服务端/客户端共用唯一权威 actionSubmitsSelections（省略口径一致）。
     const submits = actionSubmitsSelections(action);
     if (mode === 'text') {
       if (submits && (card.noteRequired ?? true) && !note) return Promise.reject(new Error('文本回答不能为空，请输入回答或选择推荐答案'));
-    } else if (submits && input.selectedIds.length === 0) {
-      return Promise.reject(new Error('请至少选择一项后再提交'));
+    } else if (submits && input.selectedIds.length === 0 && !(noteAllowed && note.length > 0)) {
+      return Promise.reject(new Error(noteAllowed ? (mode === 'single' ? '请选择一个选项或填写补充说明后再提交' : '请至少勾选一项或填写补充说明后再提交') : '请至少选择一项后再提交'));
     }
     const selectedIds = mode === 'text' || !submits ? [] : input.selectedIds;
     const sub = { action: input.actionId, selectedIds, ...(note ? { note } : {}), messageId, submittedAt: now, sendFailed: false };
@@ -1086,9 +1088,11 @@ function doQaV3Rpc(input) {
       const ids = new Set((card.items ?? []).map(i => i.id));
       if (rawSelected.some(id => !ids.has(id))) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'ITEM_NOT_FOUND' });
       if (mode === 'single' && rawSelected.length > 1) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'SINGLE_TOO_MANY' });
+      // R242：与真实服务端一致——allowNote!==false 且 note 非空时零勾选可直接提交；禁用备注时不允许硬传绕过。
+      const noteAllowed = card.allowNote !== false;
       if (mode === 'text') {
         if (submits && (card.noteRequired ?? true) && !note) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'EMPTY_ANSWER' });
-      } else if (submits && rawSelected.length === 0) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'EMPTY_SELECTION' });
+      } else if (submits && rawSelected.length === 0 && !(noteAllowed && note.length > 0)) return Promise.resolve({ ok: false, code: 'INVALID_ARGUMENT', error: 'EMPTY_SELECTION' });
       const selectedIds = mode === 'text' || !submits ? [] : [...rawSelected];
       pairs.push({ card, pendingSub: { action: item.actionId, selectedIds, ...(note ? { note } : {}) } });
     }
@@ -1299,9 +1303,11 @@ function doQaV3Rpc(input) {
     const submits = actionSubmitsSelections(choiceAction);
     const selectedIds = card.mode === 'text' || !submits ? [] : (input.selectedIds ?? []);
     const note = typeof input.note === 'string' ? input.note.trim() : '';
+    // R242：与真实服务端一致——allowNote!==false 且 note 非空时零勾选可直接提交；禁用备注时不允许硬传绕过。
+    const noteAllowed = card.allowNote !== false;
     if (card.mode === 'text') {
       if (submits && (card.noteRequired ?? true) && !note) return Promise.resolve({ ok: false, error: 'EMPTY_ANSWER' });
-    } else if (submits && selectedIds.length === 0) return Promise.resolve({ ok: false, error: 'EMPTY_SELECTION' });
+    } else if (submits && selectedIds.length === 0 && !(noteAllowed && note.length > 0)) return Promise.resolve({ ok: false, error: 'EMPTY_SELECTION' });
     if (card.mode === 'single' && selectedIds.length > 1) return Promise.resolve({ ok: false, error: 'SINGLE_TOO_MANY' });
     const submission = { action: input.actionId, selectedIds, ...(note ? { note } : {}), messageId: `qa-submit-${input.cardId}`, submittedAt: now, sendFailed: false };
     choices.cards[input.cardId] = { ...card, submission };

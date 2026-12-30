@@ -341,7 +341,7 @@
   - `tests/ui-structure/requirement.structure.test.tsx` :: `派单83：需求面板双态滚动契约`
   - `tests/requirements/client.test.ts` :: `滚动区：flex 1 / minHeight 0`
   - `tests/requirements/client.test.ts` :: `固定顶部（派单83）：清理操作行 / 分隔线 / 错误位 flexShrink 0`
-  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀`
+  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；R71 精简；R174 实时副行；R243 行首编号）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 行首编号内联标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：按剩余工作量排序不变，折叠与展开均不显示大小徽标/还差/等待标签，展开仍可见阻塞依据、完成标准、备注与关单按钮`
   - `tests/browser.mjs` :: `派单169 R66；派单171 R69；派单176 R71 修订: 桌面真实无头浏览器——排序不变、折叠与展开均不画大小/还差/等待/批次/已并入标签，折叠行只剩标题且零溢出，展开仍见阻塞依据/关单按钮`
   - `tests/browser.mjs` :: `派单169 R66；派单176 R71 修订: 390 宽真实无头浏览器——长标题/120字剩余/多个等待/旧数据折叠只剩标题且触屏行高≥44、完整换行零溢出，展开依据仍可见无大小/还差`
@@ -1041,7 +1041,7 @@
   - `tests/requirements/r66-return-size.test.ts` :: `只返回本次改动条目等必要字段；返回字节数较旧实现减少 80% 以上`
   - `tests/requirements/contracts.test.ts` :: `openIds 含 pending / in_progress / waiting，按新执行顺序输出（派单169 R66）`
   - `tests/requirements/contracts.test.ts` :: `open 组可推进在前（同为 medium 时已开始先于未开始），等用户在后；closed 组 done 先于 cancelled 保持稳定`
-  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀`
+  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；R71 精简；R174 实时副行；R243 行首编号）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 行首编号内联标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：按剩余工作量排序不变，折叠与展开均不显示大小徽标/还差/等待标签，展开仍可见阻塞依据、完成标准、备注与关单按钮`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；排序 可推进已开始→可推进待办→等用户→已结束`
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel：折叠态视觉 100% 保持原样——doneWhen 不改变折叠态任何节点（wide/compact）`
@@ -1116,7 +1116,7 @@
   - `tests/ui-structure/requirement.structure.test.tsx` :: `panel（派单176 R71 精简；原派单171 R69 修订）：已关闭/已并入折叠只剩标题，批次/已并入历史标签只在展开详情按需显示，仍无大小/还差且已结束无关单按钮`
   - `tests/browser.mjs` :: `派单171 R69；派单176 R71 修订: 桌面真实无头浏览器——显式大小/还差、等待/批次/已并入标签一律不绘制，折叠行只剩标题且标题列仅标题 Text，零溢出`
   - `tests/browser.mjs` :: `派单171 R69；派单176 R71 修订: 390 宽真实无头浏览器——折叠只剩标题且触屏行高 44、零溢出，展开已并入项仍显示原要求/批次/已并入历史标签/判据/备注且无大小/还差/关单按钮`
-  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀`
+  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；R71 精简；R174 实时副行；R243 行首编号）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 行首编号内联标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据`
 
 ### REQ-30：需求卡片彻底精简——不向用户展示大中小与「还差：…」，列表只简洁列出有哪些需求（派单 176 / R71）
 - 状态：`active`
@@ -1144,7 +1144,7 @@
   - `tests/browser.mjs` :: `派单169 R66；派单176 R71 修订: 390 宽真实无头浏览器——长标题/120字剩余/多个等待/旧数据折叠只剩标题且触屏行高≥44、完整换行零溢出，展开依据仍可见无大小/还差`
   - `tests/browser.mjs` :: `派单169 追加一 R67；派单176 R71 修订: 桌面真实无头浏览器——折叠只列标题不显示批次/已并入，已并入收在已关闭区，展开可见原要求/批次/已并入历史标签/完成标准且零溢出`
   - `tests/browser.mjs` :: `派单169 追加一 R67；派单176 R71 修订: 390 宽真实无头浏览器——折叠只剩标题且触屏行高 44 零溢出，展开已并入项/开放项详情完整可读（批次/已并入历史标签只在展开出现）`
-  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；派单171 R69 修订；派单176 R71 精简）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]，不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀`
+  - `tests/requirements/client.test.ts` :: `折叠态（派单169 R66；R71 精简；R174 实时副行；R243 行首编号）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 行首编号内联标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据`
 
 
 ### REQ-31：R50 统一「待确认 · N」胶囊、单一三模式卡片、子会话硬禁、并发 queue、按卡撤回与目标模式防空转（派单 184，未发版仅功能分支；派单 221 / R80 修订：直接复用宿主 ComposerPill，图标橙色、其余跟随宿主）
@@ -2868,7 +2868,7 @@
   5. **模块5 R177 大图预览缩放**：新增零依赖 `client/qa/qa-image-lightbox.tsx::QaImageLightbox`；移动紧凑原生 `ScrollView minimumZoomScale=1 maximumZoomScale=4` 捏合、双击 1x↔2.5x、放大拖拽平移、≥44px关闭按钮；Web/桌面滚轮缩放、−/百分比复位/+、放大鼠标拖拽、Esc关闭，缩放恒钳制1..4。组件自身 pinQaImageUri 挂载、关闭/卸载立即 unpin 且幂等，切图释放旧钉新零泄漏；qa-focus 不再重复 pin/unpin。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/requirements/r174-live-subline.test.ts` :: `1 阻塞最高：即使同时运行中/等待确认/豁免/主控在跑，也只显示 Clock 灰「等 R141」；多个开放阻塞折叠为「等 Rx 等 N 项」；已关闭依赖不算`
+  - `tests/requirements/r174-live-subline.test.ts` :: `1 阻塞最高：即使同时运行中/等待确认/豁免/主控在跑，也只显示 Clock 灰「等 R141 · 目标标题」；多个开放阻塞折叠为「等 Rx 等 N 项 · 目标标题」；已关闭依赖不算`
   - `tests/requirements/r174-live-subline.test.ts` :: `2 运行中 assignee 次优先：单机 hostLabel / 多机 N 机 / 无标签 执行中，并压过 waiting、豁免与主控在跑`
   - `tests/requirements/r174-live-subline.test.ts` :: `partitionRequirements 过滤 merged：底部可见已关闭数 == 清理按钮数 == done + 非 merged cancelled；merged 只汇总到主条目`
   - `tests/requirements/r174-live-subline.test.ts` :: `clearClosed：关闭主条目被清理时同一事务删除挂在其名下的 merged；开放主条目的 attachments、以及原拒绝项自动解阻语义保留`
@@ -4179,7 +4179,64 @@
   - `tests/goal/r117-live-pagination.test.ts` :: `R235-r4 F-R3-01 201 行会话：首屏订阅与初始/重连补页统一 created_at ASC，真实 cursorSort 绑定校验下第 2 页目标初始与重连均正常加载`
   - 既有合规回归：`tests/qa/r162-qa-intake-filter.test.ts`、`tests/qa/r166-r167-user-bubble-and-topic-split.test.ts`、`tests/qa/r174-r4-boundary-regressions.test.ts`、`tests/qa/r2-hardening.test.ts`、`tests/qa/r3-hardening.test.ts`、`tests/qa/r4-hardening.test.ts`、`tests/qa/r184-frozen-public-contract.test.ts`、`tests/qa/r184-r2-final-audit-regressions.test.ts`、`tests/qa/r184-trusted-image-roots.test.ts`、`tests/qa/r191-r2-pending-state-machine.model.test.ts` 全部通过。
 
+### REQ-113：R242 单选/多选卡片支持零勾选仅填写补充说明直接提交（分支 `feat/sw-093-choice-note-and-req-id`，基线 `origin/feat/r235-qa-mark-gate = 907f9355fb6c122d4e46bb60dd73ff8653e0d53e`，版本保持 `0.9.1`，仅推功能分支）
+
+- 状态：`active`（隔离仓 `artifacts/work-sw-093/repo`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不改 `scripts/**` 与共享脱敏母版/路径向量/QA 向量/`package.json`/`package-lock.json`/`paseo-plugin.json`/不安装插件）
+- 来源：R242 用户反馈——问答面板出现选项时，单选下什么都不选会提示必须选一个；用户有时不想选任何选项，只想在下方「补充说明」输入自己想做什么后直接提交。按同类根治原则同时覆盖 `single` 与 `multi`，并同步修复客户端单卡与问答专注页底栏批量发送。
+- 原始需求：服务端三处提交入口收口唯一校验口径，允许 `selectedIds: []` + 非空 `note` 直接提交且 `allowNote=false` 不得硬传绕过；客户端 `ChoiceCardSurface` 与 `deriveQaSendDisabledReason` 同步放宽并更新无障碍提示；不削弱双空、单选互斥、非法 ID、`text` 模式与单选再次点击取消语义；先红后绿并跑通全量门禁。
+- 验收场景与真实宿主契约：
+  1. **服务端唯一校验助手（`server/choices/service.ts::normalizeSubmissionInput`）**：单卡 `submit`、直接批量 `submitBatch`、生产排队批量 `enqueueBatch` 三处均调用同一助手，后两处不再重复 action/条目/模式校验。非 `text` 模式提交类动作（`actionSubmitsSelections(action) === true`）条件为 `selectedIds.length > 0 || (card.allowNote !== false && cleanNote.length > 0)`；`cleanNote` 仍 `trim().slice(0, MAX_NOTE_LENGTH)`。`single` 仍强制 `selectedIds.length <= 1`、所有 `selectedIds` 仍须存在于 `card.items`；`text` 空回答/`noteRequired` 与次要非提交动作零勾选语义保持。
+  2. **防绕过与精准报错**：`card.allowNote === false` 且零勾选时，调用方硬传非空白 `note` 三入口仍报错 `动作 <id> 需要至少勾选一项后再提交` 且零落盘零外发；允许备注但 `selectedIds=[]` 且 `note` 缺失/纯空白仍分别报错「请选择一个选项或填写补充说明后再提交」（single）/「请至少勾选一项或填写补充说明后再提交」（multi）。
+  3. **两阶段发送与全链路闭环**：`selectedIds: []` + 非空 `note` 的单卡提交阶段一先落盘 `delivery:"pending"`/`sendFailed:false`/`selectedIds:[]`/`note`，阶段二 send 成功推进 `delivery:"sent"`；`send_failed` 后同载荷重试沿用原 `messageId` 且正文逐字节一致；`submitBatch` 多卡合并一条消息两围栏块并保留 `submitBatch` 幂等重试零重发；`enqueueBatch` 原子 `delivery:"queued"` 并持久化含 `selectedIds:[]` 与 `note` 的 `queuedPayloadText`，幂等重试零新增。回传主控 `<session-workbench-choices submitted>` 固定围栏 JSON 载荷保留 `selectedIds: []` 与 `note`；`client/choices/timeline-summary.ts` 对零勾选非空备注回执展示 `✓ 已提交：<note>`。
+  4. **客户端单卡（`client/choices/choice-card.tsx`）**：`allowNote !== false && noteValue.trim().length > 0` 时 `focusZeroDisabled=false` 且动作按钮 `zeroDisabled=false`，`single`/`multi` 零勾选主按钮可点并提交 `selectedIds: []` + trim 后 `note`；双空/纯空白仍禁用。`accessibilityHint` 对允许备注卡为「请选择一个选项或填写补充说明后再提交」/「请至少勾选一项或填写补充说明后再提交」，`allowNote=false` 保留旧提示且不渲染备注入口。单选 `defaultChecked:true` 再次点击可取消勾选，取消后凭非空备注仍可提交；`text` 模式空回答仍禁用并保持「请输入回答或选择推荐答案后再提交」，填写回答后仍以 `selectedIds:[]` + `note` 提交。
+  5. **客户端问答专注页底栏（`client/qa/qa-focus-guards.ts::deriveQaSendDisabledReason` + `client/qa/qa-curated-focus.tsx`）**：`single`/`multi` 零勾选 + 非空补充说明草稿 `filled=true`，底栏「发送」放行并提交 `submit_batch` 载荷 `{cardId,actionId,selectedIds:[],note}`；双空/纯空白仍禁用并输出允许备注感知的无障碍原因（Web `aria-description` 同源）；`allowNote=false`/`text`/已有文本或图片/非禁用状态原因保持。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端单卡 submit：single 零勾选 + 非空 note 两阶段落盘发送、围栏载荷/回执闭环、幂等重试不重发`
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端单卡 submit：multi 零勾选 + note 放行；send_failed 后同载荷重试沿用原 messageId`
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端 submitBatch：single + multi 两卡均零勾选仅填 note，一次合并消息两围栏块、幂等重试零重复发送`
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端 submitBatch：零勾选 + note 首次发送失败后同载荷重试沿用原 messageId 并收敛 sent`
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端 enqueueBatch：single/multi 零勾选 + note 均原子 queued、持久化精确载荷并幂等重试零新增`
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端 enqueueBatch：单卡零勾选 + note 单独入队同样通过（single 与 multi 分别覆盖）`
+  - `tests/choices/r242-zero-selection-note.test.ts` :: `R242 服务端防绕过与唯一校验：allowNote=false 硬传 note 零勾选三入口均拦截；双空按模式精准提示；single>1/非法ID/文本空回答语义不变`
+  - `tests/ui-structure/r242-choice-note-zero.structure.test.tsx` :: `R242 单卡 ${mode}：零勾选 + 非空补充说明放行提交并携带 selectedIds:[] 与 note；双空/纯空白仍禁用、提示含「或填写补充说明」`
+  - `tests/ui-structure/r242-choice-note-zero.structure.test.tsx` :: `R242 单卡 allowNote=false：不渲染补充说明入口，零勾选仍禁用并保持原提示，绝不出现「或填写补充说明」`
+  - `tests/ui-structure/r242-choice-note-zero.structure.test.tsx` :: `R242 单选交互保留：defaultChecked:true 可再次点击取消勾选；取消后凭非空补充说明仍可提交且 selectedIds:[]`
+  - `tests/ui-structure/r242-choice-note-zero.structure.test.tsx` :: `R242 text 模式语义不变：空回答仍禁用并保留原提示；填写回答后提交 selectedIds:[] + note，仍不走零勾选备注分支`
+  - `tests/ui-structure/r242-choice-note-zero.structure.test.tsx` :: `R242 守卫 deriveQaSendDisabledReason：allowNote!==false 的 single/multi 提示含「或填写补充说明」，allowNote=false 保留旧提示，text 与非零填充不变`
+  - `tests/ui-structure/r242-choice-note-zero.structure.test.tsx` :: `R242 问答专注页 ${mode}：零勾选仅填补充说明底栏发送放行并提交 submit_batch(selectedIds:[], note)；双空仍禁用且无障碍原因含备注提示`
+  - `tests/choices-browser.mjs` :: `R242 完整表单-待处理面板 single：零勾选仅填补充说明即可直接提交，双空/纯空白仍禁用且提示含「或填写补充说明」；回传载荷 selectedIds:[] + note 与落盘一致`
+  - `tests/choices-browser.mjs` :: `R242 问答专注页真实 Edge：single 与 multi 零勾选仅填补充说明底栏发送均放行，双空/纯空白仍禁用并输出含备注提示；submit_batch 载荷/宿主回传/落盘/时间线回执全链路闭环`
+  - 既有合规回归：`tests/choices/audit-s02-defaults.test.ts`、`tests/choices/service.test.ts`、`tests/qa/r174-r2-submit-batch.test.ts`、`tests/ui-structure/r195-qa-regressions.structure.test.tsx`、`tests/ui-structure/r195-b-class-regressions.structure.test.tsx`、`tests/choices/r50-service.test.ts` 全部保留并通过。
+
+### REQ-114：R243 需求面板行首轻量编号且「等 Rxxx」副行带目标标题（分支 `feat/sw-093-choice-note-and-req-id`，基线 `origin/feat/r235-qa-mark-gate = 907f9355fb6c122d4e46bb60dd73ff8653e0d53e`，版本保持 `0.9.1`，仅推功能分支）
+
+- 状态：`active`（隔离仓 `artifacts/work-sw-093/repo`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不改 `scripts/**` 与共享脱敏母版/路径向量/QA 向量/`package.json`/`package-lock.json`/`paseo-plugin.json`/不安装插件）
+- 来源：R243 用户需求，用户 `c-156` 拍板 `both_id_and_title`——需求面板行首标轻量编号，且「等 Rxxx」副行带被等目标标题。
+- 原始需求：`RequirementRow` 标题行首内联轻量次色等宽编号且零额外行高、桌面与 390px 窄屏不溢出、不破坏 R71/R174 折叠极简几何与已关闭态删除线/透明度；`deriveRequirementLiveSubline` 的开放阻塞分支带简短目标标题，单项 `等 Rxxx · 标题`、多项 `等 Rxxx 等 N 项 · 标题`（编号/总数固定在长标题前，省略不丢），缺目标/空标题优雅回退；副行严格单行尾部省略；补真实 Edge 桌面/390 布局截断回归。
+- 验收场景与真实宿主契约：
+  1. **标题行首内联轻量编号（`client/requirements/card.tsx`）**：`RequirementRow` 外层标题 `<Text>` 内首个子节点为嵌套 `<Text testID="requirement-title-id-${item.id}" style={{ color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{`${item.id} `}</Text>` 后接 `{item.title}`。编号与正文同属一个外层标题 `<Text>`，自然同行折行、单行/多行均不增加额外行高；外层沿用原 `fontSize`/`lineHeight`/`fontWeight:400` 与状态着色；已关闭态 `textDecorationLine:"line-through"` 与 `opacity: EXTRA_MUTED_OPACITY` 仍在外层同一标题节点覆盖编号与正文；不引入新按钮/嵌套 Pressable/元信息行。
+  2. **「等 Rxxx」副行带目标标题（`shared/requirements.ts::deriveRequirementLiveSubline`）**：开放 `blockedBy` 最高优先分支取 `first = blockers[0]`、`targetTitle = byId.get(first.id)?.title?.trim() ?? ""`；`targetTitle` 非空时单项 `等 ${first.id} · ${targetTitle}`、多项 `等 ${first.id} 等 ${blockers.length} 项 · ${targetTitle}`（总数在标题前）；目标缺失或标题为空/纯空白/缺字段回退 `等 ${first.id}` / `等 ${first.id} 等 ${blockers.length} 项`，不崩溃。已关闭/缺失依赖仍不参与阻塞，其他五层优先级与文案不受影响。
+  3. **副行单行省略（`client/requirements/card.tsx`）**：副行 `<Text>` 增加 `numberOfLines={1}`、`ellipsizeMode="tail"`、`flexShrink:1`、`minWidth:0`，Web `Platform.OS === "web"` 时显式 `{ overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }`；图标容器 `flexShrink:0`，副行行容器 `minWidth:0`。长目标标题仅尾部省略，绝不换行撑高；前缀「等 Rxxx 等 N 项 · 」位于截断前可见。
+  4. **既有测试合法更新**：同步更新 `tests/requirements/r174-live-subline.test.ts`、`tests/requirements/client.test.ts`、`tests/requirements/r69-meta-display.test.ts`、`tests/requirements/r71-card-minimal.test.ts`、`tests/ui-structure/requirement.structure.test.tsx` 与 `tests/browser.mjs` 中受新副行文案与行首编号影响的旧期望（标题外层文本改为 `R${id} ${title}`、底层 `textsOf` 兼容内联编号片段；R71 折叠极简/无大小还差/无嵌套按钮断言完整保留），未削弱任何既有边界断言。
+  5. **真实 Edge 布局与截断证据**：`tests/browser.mjs` 新增独立页面检查 `R243 真实 Edge 桌面 1280` 与 `R243 真实 Edge 手机 390`，验证每行标题外层文本 `R${id} ${title}`、嵌套编号 `R${id} ` 可见且与外层标题首行同行/贴行首、编号高度不超过行高、短标题外层高度不超过单行行高、长标题自然折行高度受控、已关闭行删除线/透明度保持、进行中行编号仍为次色且全行 `fontVariant` 计算值含 `tabular-nums`；副行单项/多项带目标标题完整 DOM 文本、`whiteSpace:nowrap`/`overflow:hidden`/`textOverflow:ellipsis`、单行行高不折行、多项长标题真实 `scrollWidth > clientWidth` 触发尾部省略且前缀「等 R3 等 2 项 · 」Range 右缘位于文本盒/面板内，文档/面板/滚动区/行矩形零横向溢出；`R243_EDGE_EVIDENCE` 记录桌面 1280 与 390 实测几何。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/r243-requirement-id-target-title.test.ts` :: `单项开放阻塞：展示「等 R1 · 目标标题」，目标标题前后空白被 trim`
+  - `tests/requirements/r243-requirement-id-target-title.test.ts` :: `多项开放阻塞：展示「等 R_first 等 N 项 · 目标标题」，编号与总数位于标题之前，长标题不会吞掉总数`
+  - `tests/requirements/r243-requirement-id-target-title.test.ts` :: `回退：目标标题为空/纯空白/缺失时单项回退「等 R1」，多项回退「等 R1 等 N 项」`
+  - `tests/requirements/r243-requirement-id-target-title.test.ts` :: `回退：byId 在标题解析时找不到目标（防御性缺失）仍保留「等 R1」/「等 R1 等 N 项」不崩溃`
+  - `tests/requirements/r243-requirement-id-target-title.test.ts` :: `边界不变：仅已关闭/缺失依赖不算阻塞，按原优先级落回待排期；非阻塞层文案不被标题拼接影响`
+  - `tests/ui-structure/r243-requirement-card-id-subline.structure.test.tsx` :: `R243 组件 ${variant}：行首编号与标题内联同一 <Text>，次色等宽 tokens；已关闭态删除线/透明度仍在同一标题节点`
+  - `tests/ui-structure/r243-requirement-card-id-subline.structure.test.tsx` :: `R243 组件：单行副行带目标标题（单项/多项固定前缀），numberOfLines=1 + ellipsizeMode=tail + Web overflow/textOverflow/whiteSpace`
+  - `tests/browser.mjs` :: `R243 真实 Edge 桌面 1280：行首轻量次色等宽编号与标题内联同行零额外行高；「等 Rxxx」副行单项/多项带目标标题且单行省略不丢总数、零横向溢出`
+  - `tests/browser.mjs` :: `R243 真实 Edge 手机 390：行首轻量次色等宽编号与标题内联同行零额外行高；「等 Rxxx」副行单项/多项带目标标题且单行省略不丢总数、零横向溢出`
+  - `tests/requirements/r174-live-subline.test.ts` :: `1 阻塞最高：即使同时运行中/等待确认/豁免/主控在跑，也只显示 Clock 灰「等 R141 · 目标标题」；多个开放阻塞折叠为「等 Rx 等 N 项 · 目标标题」；已关闭依赖不算`
+  - 既有受新编号/副行文案影响回归已合法迁移并通过：`tests/requirements/client.test.ts`、`tests/requirements/r69-meta-display.test.ts`、`tests/requirements/r71-card-minimal.test.ts`、`tests/ui-structure/requirement.structure.test.tsx` 及 `tests/browser.mjs` R71/R174/R189/R233 既有检查（完整 suite **83/83**）。
+
 ## 需求变更记录
+
+- `2026-12-30`（R242 + R243 `session-workbench` `sw-0.9.3` 双小需求合并实现；隔离仓 `artifacts/work-sw-093/repo`，分支 `feat/sw-093-choice-note-and-req-id`，基线 `origin/feat/r235-qa-mark-gate = 907f9355fb6c122d4e46bb60dd73ff8653e0d53e`，版本保持 `0.9.1`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`，`scripts/**`/共享脱敏母版/路径向量/QA 向量/`package.json`/`package-lock.json`/`paseo-plugin.json` 零 diff，不安装插件；日志仓外 `artifacts/work-sw-093/logs/`）：新增 **REQ-113（R242）** 与 **REQ-114（R243）**。R242 将 `server/choices/service.ts` 三处提交校验收口为唯一 `normalizeSubmissionInput`，`single`/`multi` 提交类动作允许零勾选 + `allowNote !== false` 的非空补充说明，双空/`allowNote=false` 硬传绕过/single>1/非法 ID/text 空回答仍拦截；客户端 `choice-card.tsx` 与 `qa-focus-guards.ts` 同步放宽并更新无障碍提示，单选取消、text 语义、两阶段发送/幂等重试/围栏载荷/时间线回执全链路验证。R243 `RequirementRow` 标题行首内联次色 `tabular-nums` 编号同节点自然折行零额外行高，`deriveRequirementLiveSubline` 开放阻塞副行带目标标题且多项为「等 Rxxx 等 N 项 · 标题」保证省略不丢总数，`card.tsx` 副行单行尾部省略，补真实 Edge 桌面 1280/手机 390 几何与截断回归。未改生产码 `907f9355` 红基线 `logs/red-baseline.log`：新 R242 Node 0/7、新 R243 shared 3/5、新 UI 结构 3 通过/9 失败、`tests/choices-browser.mjs` 54 通过/2 失败、`tests/browser.mjs` 新 R243 检查失败；实现后新 R242 Node 7/7、新 R243 shared 5/5、新 UI 结构 11/11、`tests/choices-browser.mjs` 56/56、`tests/browser.mjs` 83/83；完整 8 项门禁实测日志存仓外 `logs/`。
 
 - `2026-12-30`（R235-r4 公司-pc R3 复审 `F-R3-01` 精准高危回归修复；隔离仓 `artifacts/work-r235-sw/repo`、分支 `feat/r235-qa-mark-gate`，基于已推 `200e7f94e85fa50195f306b97c08f75ea287776d` 普通追加 1 笔，版本保持 `0.9.1`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`，不改 `scripts/**`/共享脱敏母版/路径向量/QA 向量及 `package.json`/lock，不安装插件）：更新 **REQ-112**（新增验收项15，校正 r3 修订摘要与 O-R2-01 完成口径）。**根因**：r3 O-R2-01 只给 `client/goal/live-runtime.ts::collectAllPages` 非订阅补页加 `sort:[{key:"created_at",direction:"asc"}]`，首屏 `connectOnce` 的 `agents.list({subscribe:{}})` 省略 `sort` 走真实宿主默认 `updated_at DESC`；0.23.1 `pagination/cursor.js::decodeCursor` 严格校验 `nextCursor.cursorSort` 与下一页请求 `sort` 全等，否则抛 `CursorError("fetch_agents cursor does not match current sort")`，>200 会话初始与重连补页均失败。**修复**：导出唯一共享常量 `GOAL_LIVE_LIST_SORT: Array<{key:"created_at";direction:"asc"}> = [{key:"created_at",direction:"asc"}]`；核查全文件 `agents.list` 仅 `collectAllPages`（初始/重连非订阅补页）与 `connectOnce`（首屏订阅）两处，均显式传同一常量，三处 `sort` 恒为 `created_at ASC`，`OwnedSubscriptions` 订阅/实时更新/重连/退避语义不变。**测试**：升级 `tests/goal/r117-live-pagination.test.ts::createPagedPaseo` 忠实模拟 cursorSort 绑定——首屏按实际 `sort`（省略即 `updated_at DESC`）把 `{token,cursorSort}` 编入不透明 `nextCursor`，下一页请求 `sort` 不一致即记录并在调用 handler 前抛 `name="CursorError"`、消息 `fetch_agents cursor does not match current sort`；包装 `OwnedSubscriptions.subscribe` 使初始/重连 raw snapshot cursor 按原始首屏 sort 绑定；断言首屏、初始补页、重连补页三处 `sort=created_at ASC` 且解码 `cursorSort=created_at:asc`；新增 `R235-r4 F-R3-01` 201 行初始与重连加载第 2 页目标回归。**红绿与门禁**：未改生产码 `200e7f94` 上升级后 r117 套件 8 tests / 1 pass / 7 fail（`logs/red-r4-baseline.log`，实际输出 CursorError 消息）；修复后定向 8/8（`logs/r4-green-focused.log`）、全量 Node unit 5170/5170（`logs/r4-unit.log`）；完整 8 项门禁日志存仓外 `artifacts/work-r235-sw/logs/`。
 

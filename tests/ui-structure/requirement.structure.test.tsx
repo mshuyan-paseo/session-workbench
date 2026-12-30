@@ -190,8 +190,14 @@ function expectTitleOnlyRow(tree: any, id: string, title: string) {
   expect(column).toBeTruthy();
   expect(column.children.length === 1 || column.children.length === 2).toBe(true);
   expect(column.children[0].type).toBe("Text");
-  expect(textsOf(column.children[0])).toEqual([title]);
-  const expected = [title];
+  // R243：标题 <Text> 行首内联轻量编号（同一标题节点内的嵌套 Text 片段「Rxx 」+ 正文），编号不单独占一行。
+  const inlineId = `${id} `;
+  expect(textsOf(column.children[0])).toEqual([inlineId, title]);
+  const inlineIdNode = jsonFind(column.children[0], (node) => node.type === "Text" && node.props?.testID === `requirement-title-id-${id}`);
+  expect(inlineIdNode, "R243 行首编号必须内联在标题 <Text> 内").toBeTruthy();
+  expect(inlineIdNode.props.style.color).toBe(theme.colors.foregroundMuted);
+  expect(inlineIdNode.props.style.fontVariant).toEqual(["tabular-nums"]);
+  const expected = [inlineId, title];
   if (column.children.length === 2) {
     const subline = column.children[1];
     expect(subline.type).toBe("View");
@@ -589,7 +595,7 @@ test("panel：waiting 行 Clock/statusWarning 不弱化、标题 foreground；�
   const clockBox = findClockBox(renderer.toJSON());
   expect(clockBox.type).toBe("View");
   expect(clockBox.props.style.opacity).toBeUndefined();
-  const title = renderer.root.findAll((n) => (n.type as string) === "Text" && n.props.children === "待确认");
+  const title = renderer.root.findAll((n) => (n.type as string) === "Text" && textsOf(n as any).join("") === "R3 待确认");
   expect(title).toHaveLength(1);
   expect(title[0]!.props.style.color).toBe(theme.colors.foreground);
   expect(title[0]!.props.style.textDecorationLine).toBe("none");
@@ -940,7 +946,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R1").props.onPress(); });
     const expandedR1Tree = renderer.toJSON();
     const expandedR1 = textsOf(findRowFrame(expandedR1Tree, "R1"));
-    expect(expandedR1).toEqual(["续跑重构", "等 R3", "等待 R3 的依据：接口 POST /agents/turn", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR1).toEqual(["R1 ", "续跑重构", "等 R3 · 侧边栏状态", "等待 R3 的依据：接口 POST /agents/turn", "暂无进展备注", "标记完成", "取消需求"]);
     expect(titleColumnNode(expandedR1Tree, "R1").children).toHaveLength(2);
     expect(textsOf(expandedR1Tree).join(" | ")).not.toContain("改同一处代码：shared/requirements.ts"); // 仅展开项显示自己的依据
     expect(expandedR1).not.toContain("大");
@@ -951,7 +957,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R6").props.onPress(); });
     const expandedR6Tree = renderer.toJSON();
     const expandedR6 = textsOf(findRowFrame(expandedR6Tree, "R6"));
-    expect(expandedR6).toEqual(["需求排序", "等 R3", "等待 R3 的依据：改同一处代码：shared/requirements.ts", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR6).toEqual(["R6 ", "需求排序", "等 R3 · 侧边栏状态", "等待 R3 的依据：改同一处代码：shared/requirements.ts", "暂无进展备注", "标记完成", "取消需求"]);
     expect(textsOf(expandedR6Tree).join(" | ")).not.toContain("接口 POST /agents/turn");
     expect(expandedR6).not.toContain("小");
     expect(expandedR6.some((text) => text.startsWith("还差：") || text.includes("等侧边栏接口"))).toBe(false);
@@ -959,7 +965,7 @@ test("panel（派单169 R66；派单171 R69 修订；派单176 R71 精简）：�
     await act(async () => { rowById(renderer, "R2").props.onPress(); });
     const expandedR2Tree = renderer.toJSON();
     const expandedR2 = textsOf(findRowFrame(expandedR2Tree, "R2"));
-    expect(expandedR2).toEqual(["多选卡片发版", "已开工 · 暂未派单", "完成标准：v0.3.2 实测通过", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(expandedR2).toEqual(["R2 ", "多选卡片发版", "已开工 · 暂未派单", "完成标准：v0.3.2 实测通过", "暂无进展备注", "标记完成", "取消需求"]);
     expect(expandedR2).not.toContain("依据：");
     expect(expandedR2).not.toContain("小");
     expect(expandedR2.some((text) => text.startsWith("还差：") || text.includes("只差发版与实测"))).toBe(false);
@@ -1018,6 +1024,7 @@ test("panel（R174 扁平列表）：已并入子项不再作为独立行/分隔
     const targetFrame = findRowFrame(targetTree, "R1");
     const targetExpanded = textsOf(targetFrame);
     expect(targetExpanded).toEqual([
+      "R1 ",
       "多选卡片：多选与提交",
       "已开工 · 暂未派单",
       "已合并：R2",
@@ -1085,20 +1092,20 @@ test("panel（派单176 R71 精简；原派单171 R69 修订）：显式大小�
     // 行序仍是共享排序：R2(小,进行中) → R1/R3/R4(中,待办) → R6(被阻塞,旧数据默认中) → R7(旧数据待确认) → R5(大,待确认)。
     // R174：活跃条目多一行静态降级副行（无 live 事实时：进行中=已开工·暂未派单；阻塞=等 R1；待确认=等你确认；待办=待排期）。
     expect(all).toEqual([
-      "显式小且还差", "已开工 · 暂未派单", "旧数据待办", "待排期", "只填还差不补徽标", "待排期",
-      "显式中等且还差", "待排期", "仅被阻塞的旧数据", "等 R1", "旧数据待确认", "等你确认", "显式大且剩余纯空白", "等你确认",
+      "R2 ", "显式小且还差", "已开工 · 暂未派单", "R1 ", "旧数据待办", "待排期", "R3 ", "只填还差不补徽标", "待排期",
+      "R4 ", "显式中等且还差", "待排期", "R6 ", "仅被阻塞的旧数据", "等 R1 · 旧数据待办", "R7 ", "旧数据待确认", "等你确认", "R5 ", "显式大且剩余纯空白", "等你确认",
     ]);
     expect(all.filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
     expect(all.some((text) => text.startsWith("还差：") || text.includes("未填写"))).toBe(false);
     expect(all.some((text) => text.includes("等待 ") || text.includes("依据：") || text.startsWith("批次：") || text.startsWith("已并入 "))).toBe(false);
     // 逐条点击展开：备注与关单按钮照常按需出现；展开态同样不出现任何大小徽标、还差或纯等待标签。
     const cases = [
-      { id: "R2", expected: ["显式小且还差", "已开工 · 暂未派单", "暂无进展备注", "标记完成", "取消需求"], hidden: ["小"] },
-      { id: "R3", expected: ["只填还差不补徽标", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
-      { id: "R4", expected: ["显式中等且还差", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
-      { id: "R5", expected: ["显式大且剩余纯空白", "等你确认", "暂无进展备注", "标记完成", "取消需求"], hidden: ["大"] },
-      { id: "R6", expected: ["仅被阻塞的旧数据", "等 R1", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中", "等待 R1"] },
-      { id: "R1", expected: ["旧数据待办", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
+      { id: "R2", expected: ["R2 ", "显式小且还差", "已开工 · 暂未派单", "暂无进展备注", "标记完成", "取消需求"], hidden: ["小"] },
+      { id: "R3", expected: ["R3 ", "只填还差不补徽标", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
+      { id: "R4", expected: ["R4 ", "显式中等且还差", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
+      { id: "R5", expected: ["R5 ", "显式大且剩余纯空白", "等你确认", "暂无进展备注", "标记完成", "取消需求"], hidden: ["大"] },
+      { id: "R6", expected: ["R6 ", "仅被阻塞的旧数据", "等 R1 · 旧数据待办", "等待 R1 的依据：接口 onTurnAfter 的等待事实", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中", "等待 R1"] },
+      { id: "R1", expected: ["R1 ", "旧数据待办", "待排期", "暂无进展备注", "标记完成", "取消需求"], hidden: ["中"] },
     ];
     for (const { id, expected, hidden } of cases) {
       await act(async () => { rowById(renderer, id).props.onPress(); });
@@ -1143,8 +1150,8 @@ test("panel（R174 扁平列表）：已关闭行只剩标题，已并入子项�
     // R174 折叠态：已关闭行只剩 [状态图标 + 标题]；唯一活跃行 R1 为标题 + 静态实时副行；R3 已并入不再成行；无任何标签/徽标/还差。
     for (const id of ["R1", "R2", "R4", "R5", "R6"]) expectTitleOnlyRow(tree, id, titleOf(id));
     expect(findRowFrame(tree, "R3")).toBeNull();
-    expect(textsOf(findRowFrame(tree, "R2"))).toEqual(["已完成保留批次"]);
-    expect(textsOf(findRowFrame(tree, "R6"))).toEqual(["已取消保留批次"]);
+    expect(textsOf(findRowFrame(tree, "R2"))).toEqual(["R2 ", "已完成保留批次"]);
+    expect(textsOf(findRowFrame(tree, "R6"))).toEqual(["R6 ", "已取消保留批次"]);
     expect(findMetaViews(tree)).toHaveLength(0);
     const all = textsOf(tree);
     expect(all.filter((text) => text === "小" || text === "中" || text === "大")).toEqual([]);
@@ -1162,7 +1169,7 @@ test("panel（R174 扁平列表）：已关闭行只剩标题，已并入子项�
     await act(async () => { rowById(renderer, "R2").props.onPress(); });
     const doneTree = renderer.toJSON();
     const doneRow = textsOf(findRowFrame(doneTree, "R2"));
-    expect(doneRow).toEqual(["已完成保留批次", "批次：v0.3.4", "完成标准：验收通过", "暂无进展备注"]);
+    expect(doneRow).toEqual(["R2 ", "已完成保留批次", "批次：v0.3.4", "完成标准：验收通过", "暂无进展备注"]);
     expect(findMetaViews(findRowFrame(doneTree, "R2")).map((meta) => textsOf(meta))).toEqual([["批次：v0.3.4"]]);
     expect(doneRow).not.toContain("大");
     expect(doneRow.some((text) => text.startsWith("还差：") || text.includes("完成后旧剩余"))).toBe(false);
@@ -1172,7 +1179,7 @@ test("panel（R174 扁平列表）：已关闭行只剩标题，已并入子项�
     await act(async () => { rowById(renderer, "R6").props.onPress(); });
     const cancelledTree = renderer.toJSON();
     const cancelledRow = textsOf(findRowFrame(cancelledTree, "R6"));
-    expect(cancelledRow).toEqual(["已取消保留批次", "批次：v0.3.4", "暂无进展备注"]);
+    expect(cancelledRow).toEqual(["R6 ", "已取消保留批次", "批次：v0.3.4", "暂无进展备注"]);
     expect(cancelledRow).not.toContain("大");
     expect(cancelledRow.some((text) => text.startsWith("还差：") || text.includes("取消后旧剩余"))).toBe(false);
     expect(cancelledRow).not.toContain("标记完成");
@@ -1181,14 +1188,14 @@ test("panel（R174 扁平列表）：已关闭行只剩标题，已并入子项�
     await act(async () => { rowById(renderer, "R4").props.onPress(); });
     const plainClosedTree = renderer.toJSON();
     const plainClosedRow = textsOf(findRowFrame(plainClosedTree, "R4"));
-    expect(plainClosedRow).toEqual(["已完成显式残留", "暂无进展备注"]);
+    expect(plainClosedRow).toEqual(["R4 ", "已完成显式残留", "暂无进展备注"]);
     expect(findMetaViews(plainClosedTree)).toHaveLength(0);
     expect(plainClosedRow.some((text) => text.startsWith("还差：") || text.includes("完成后旧剩余二"))).toBe(false);
     // 展开仍开放的显式 small 项 R1：展开块显示名下已合并子项 R3；备注与关单按钮保留，仍无小/还差。
     await act(async () => { rowById(renderer, "R1").props.onPress(); });
     const openTree = renderer.toJSON();
     const openRow = textsOf(findRowFrame(openTree, "R1"));
-    expect(openRow).toEqual(["仍开放的目标", "已开工 · 暂未派单", "已合并：R3", "暂无进展备注", "标记完成", "取消需求"]);
+    expect(openRow).toEqual(["R1 ", "仍开放的目标", "已开工 · 暂未派单", "已合并：R3", "暂无进展备注", "标记完成", "取消需求"]);
     expect(findMetaViews(openTree)).toHaveLength(0);
     expect(titleColumnNode(openTree, "R1").children).toHaveLength(2);
     // 展开主条目只多出普通文本汇总行；按钮仍只有原有行内关单按钮，没有任何确认卡片按钮。
@@ -1374,7 +1381,7 @@ test("R174 live RPC：挂载恰好一次、无控制 RPC/轮询；首次读取�
   expect(sublineTextOf(renderer, "R2")).toBe("已派单 · 状态未取到");
   expect(sublineTextOf(renderer, "R6")).toBe("已开工 · 暂未派单");
   expect(sublineTextOf(renderer, "R8")).toBe("待排期");
-  expect(sublineTextOf(renderer, "R1")).toBe("等 R141");
+  expect(sublineTextOf(renderer, "R1")).toBe("等 R141 · 被等项");
   expect(sublineTextOf(renderer, "R3")).toBe("等你确认");
   expect(sublineTextOf(renderer, "R4")).toBe("总括追踪");
   expect(sublineTextOf(renderer, "R5")).toBe("等合适时机");
@@ -1393,7 +1400,7 @@ test("R174 live RPC：挂载恰好一次、无控制 RPC/轮询；首次读取�
   expect(sublineTextOf(renderer, "R6")).toBe("主控推进中");
   expect(sublineTextOf(renderer, "R8")).toBe("等你确认");
   // 优先级不被 live 事实破坏：阻塞仍压过一切，waiting/豁免/暂缓保持原层。
-  expect(sublineTextOf(renderer, "R1")).toBe("等 R141");
+  expect(sublineTextOf(renderer, "R1")).toBe("等 R141 · 被等项");
   expect(sublineTextOf(renderer, "R3")).toBe("等你确认");
   expect(sublineTextOf(renderer, "R4")).toBe("总括追踪");
   expect(sublineTextOf(renderer, "R5")).toBe("等合适时机");

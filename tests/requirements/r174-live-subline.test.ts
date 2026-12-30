@@ -43,7 +43,7 @@ describe("R174 deriveRequirementLiveSubline：六层互斥优先级", () => {
     expect(requirementLiveFactsSchema.safeParse({ ...value, runningAssignees: { R1: [{ agentId: A }] } }).success).toBe(false);
   });
 
-  it("1 阻塞最高：即使同时运行中/等待确认/豁免/主控在跑，也只显示 Clock 灰「等 R141」；多个开放阻塞折叠为「等 Rx 等 N 项」；已关闭依赖不算", () => {
+  it("1 阻塞最高：即使同时运行中/等待确认/豁免/主控在跑，也只显示 Clock 灰「等 R141 · 目标标题」；多个开放阻塞折叠为「等 Rx 等 N 项 · 目标标题」；已关闭依赖不算", () => {
     const byId = new Map<string, RequirementItem>([
       ["R141", item({ id: "R141", status: "in_progress" })],
       ["R142", item({ id: "R142", status: "pending" })],
@@ -57,9 +57,9 @@ describe("R174 deriveRequirementLiveSubline：六层互斥优先级", () => {
       controllerRunning: true, activeChoiceCardIds: ["c-1"],
       runningAssignees: { R1: [{ agentId: A, hostId: "self", hostLabel: "本机" }] },
     });
-    expect(deriveRequirementLiveSubline({ item: target, byId, live })).toEqual({ kind: "blocked", icon: "Clock", tone: "muted", text: "等 R141" });
+    expect(deriveRequirementLiveSubline({ item: target, byId, live })).toEqual({ kind: "blocked", icon: "Clock", tone: "muted", text: "等 R141 · 需求" });
     const two = { ...target, blockedBy: [{ id: "R141", evidence: "x" }, { id: "R142", evidence: "y" }] };
-    expect(deriveRequirementLiveSubline({ item: two, byId, live })).toMatchObject({ kind: "blocked", text: "等 R141 等 2 项" });
+    expect(deriveRequirementLiveSubline({ item: two, byId, live })).toMatchObject({ kind: "blocked", text: "等 R141 等 2 项 · 需求" });
     // items 数组可作为 byId 的替代入参；只有已关闭依赖时不再算阻塞。
     const onlyClosed = { ...target, assignees: [], blockedBy: [{ id: "R143", evidence: "已关闭" }] };
     expect(deriveRequirementLiveSubline({ item: onlyClosed, items: [...byId.values()], live })).toMatchObject({ kind: "confirm", text: "等你确认" });
