@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { createGoalLiveStore } from "../../client/goal/live-runtime.ts";
 
 const MAX_PAGES = 50;
+const CREATED_ASC_SORT = [{ key: "created_at", direction: "asc" }];
 const flush = async (rounds = 12): Promise<void> => {
   for (let i = 0; i < rounds; i += 1) await new Promise<void>(resolve => setImmediate(resolve));
 };
@@ -44,41 +45,101 @@ function manualScheduler() {
   };
 }
 
+/** R235-r4 F-R3-01：忠实模拟 Paseo 0.23.1 的 cursorSort 绑定（首屏省略 sort 即宿主默认 updated_at DESC）。 */
+function cursorSortKey(sort: unknown): string {
+  const spec = Array.isArray(sort) && sort.length > 0 ? sort : [{ key: "updated_at", direction: "desc" }];
+  return spec.map((item: any) => `${String(item?.key)}:${String(item?.direction)}`).join(",");
+}
+
+function encodeWireCursor(token: string, cursorSort: string): string {
+  return Buffer.from(JSON.stringify({ token, cursorSort }), "utf8").toString("base64url");
+}
+
+function decodeWireCursor(raw: unknown): { token: string; cursorSort: string } | null {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (parsed && typeof parsed === "object" && typeof parsed.token === "string" && typeof parsed.cursorSort === "string") {
+      return parsed as { token: string; cursorSort: string };
+    }
+  } catch { /* raw legacy/test token is not an encoded wire cursor */ }
+  return null;
+}
+
+function bindCursorSort(pageInfo: any, cursorSort: string): any {
+  if (!pageInfo || typeof pageInfo !== "object" || Array.isArray(pageInfo)) return pageInfo;
+  const token = pageInfo.nextCursor;
+  if (typeof token !== "string" || token.length === 0) return pageInfo;
+  if (decodeWireCursor(token)) return pageInfo;
+  return { ...pageInfo, nextCursor: encodeWireCursor(token, cursorSort) };
+}
+
 function createPagedPaseo(handler: (options: any, callNo: number) => any | Promise<any>) {
   const calls: any[] = [];
   const observers: any[] = [];
+  const cursorErrors: string[] = [];
   let releases = 0;
   let unsubscribes = 0;
   const paseo = {
     calls,
     observers,
+    cursorErrors,
     get releases() { return releases; },
     get unsubscribes() { return unsubscribes; },
     agents: {
       async list(options: any) {
         calls.push(structuredClone(options));
-        const res = await handler(options, calls.length);
+        let handlerOptions = options;
+        if (!options?.subscribe) {
+          const decoded = decodeWireCursor(options?.page?.cursor);
+          if (decoded) {
+            // 真实 0.23.1 pagination/cursor.js::decodeCursor：nextCursor 绑定签发时的 cursorSort，
+            // 下一页请求 sort 必须完全一致，否则在调用 handler/宿主查询前即抛 CursorError。
+            if (cursorSortKey(options.sort) !== decoded.cursorSort) {
+              const message = "fetch_agents cursor does not match current sort";
+              cursorErrors.push(message);
+              const error = new Error(message);
+              error.name = "CursorError";
+              throw error;
+            }
+            handlerOptions = { ...options, page: { ...options.page, cursor: decoded.token } };
+          }
+        }
+        const cursorSort = cursorSortKey(handlerOptions.sort);
+        const res = await handler(handlerOptions, calls.length);
+        const wireRes = { ...res, pageInfo: bindCursorSort(res?.pageInfo, cursorSort) };
         if (options?.subscribe) {
-          const snapshot = {
+          const rawSnapshot = {
             requestId: "r117-req",
             subscriptionId: "r117-sub",
-            entries: res.entries,
-            pageInfo: res.pageInfo,
+            entries: wireRes.entries,
+            pageInfo: res?.pageInfo,
           };
+          const wireSnapshot = { ...rawSnapshot, pageInfo: wireRes.pageInfo };
           const subscription = {
             subscriptionId: "r117-sub",
-            ready: Promise.resolve(snapshot),
+            ready: Promise.resolve(wireSnapshot),
             subscribe(observer: any) {
-              observers.push(observer);
+              const wrapped = {
+                snapshot(snapshot: any) {
+                  const encoded = snapshot && typeof snapshot === "object" && "pageInfo" in snapshot
+                    ? { ...snapshot, pageInfo: bindCursorSort(snapshot.pageInfo, cursorSort) }
+                    : snapshot;
+                  observer.snapshot?.(encoded);
+                },
+                update(update: any) { observer.update?.(update); },
+                error(error: any) { observer.error?.(error); },
+              };
+              observers.push(wrapped);
               // 与真实 OwnedSubscription.subscribe 一致：同步投递初始 snapshot（仅首屏）。
-              observer.snapshot?.(snapshot);
+              wrapped.snapshot(rawSnapshot);
               return () => { unsubscribes += 1; };
             },
             async release() { releases += 1; },
           };
-          return { ...snapshot, subscription };
+          return { ...wireSnapshot, subscription };
         }
-        return res;
+        return wireRes;
       },
     },
   } as any;
@@ -110,12 +171,15 @@ test("R117 R-01 初始拉取沿 pageInfo.nextCursor 翻完所有页：第 2 页�
   } as any);
   try {
     await store.start();
+    assert.deepEqual(paseo.cursorErrors, [], "首屏与补页 sort 必须一致，否则真实 0.23.1 抛 CursorError: fetch_agents cursor does not match current sort");
     assert.equal(paseo.calls.length, 2, "初始必须发出第一页（subscribe）+ 第二页（cursor）两次请求");
     assert.ok(paseo.calls[0].subscribe, "第一页带 subscribe 建立实时订阅");
     assert.equal(paseo.calls[0].page.limit, 200);
-    assert.equal(paseo.calls[1].page.cursor, "cursor-2", "第二页必须沿 pageInfo.nextCursor 请求");
+    assert.deepEqual(paseo.calls[0].sort, CREATED_ASC_SORT, "首屏订阅同样显式使用不可变 created_at ASC 排序");
+    assert.equal(decodeWireCursor(paseo.calls[1].page.cursor)?.token, "cursor-2", "第二页必须沿 pageInfo.nextCursor 请求");
+    assert.equal(decodeWireCursor(paseo.calls[1].page.cursor)?.cursorSort, "created_at:asc", "游标由首屏 created_at ASC 签发");
     assert.equal(paseo.calls[1].subscribe, undefined, "后续页是只读补齐，不重复建立订阅");
-    assert.deepEqual(paseo.calls[1].sort, [{ key: "created_at", direction: "asc" }], "非订阅补页显式使用不可变 created_at ASC 排序");
+    assert.deepEqual(paseo.calls[1].sort, CREATED_ASC_SORT, "非订阅补页显式使用不可变 created_at ASC 排序");
     assert.equal(store.isAvailable(), true, "全部页加载成功后才标记观察可用");
     const target = store.getSnapshot("target-on-page2") as any;
     assert.ok(target, "第 2 页目标必须进入完整快照，而不是 null → live_missing → unknown");
@@ -156,6 +220,8 @@ test("R117 R-01 第 2 页后续 agent_update 实时生效；重连 snapshot 重�
   } as any);
   try {
     await store.start();
+    assert.deepEqual(paseo.cursorErrors, [], "初始首屏订阅与补页 sort 必须一致（真实 cursorSort 绑定校验）");
+    assert.deepEqual(paseo.calls[0].sort, CREATED_ASC_SORT, "重连场景首屏订阅同样显式使用 created_at ASC 排序");
     assert.equal(store.getSnapshot("target-on-page2")?.waitingOn, 1);
     assert.equal(paseo.calls.length, 2);
     // 第 2 页目标收到 agent_update：实时字段照常更新。
@@ -179,9 +245,11 @@ test("R117 R-01 第 2 页后续 agent_update 实时生效；重连 snapshot 重�
       pageInfo: { hasMore: true, nextCursor: "cursor-2" },
     });
     await flush();
+    assert.deepEqual(paseo.cursorErrors, [], "重连 snapshot 的 cursorSort 与非订阅补页 sort 必须一致");
     assert.equal(paseo.calls.length, 3, "重连 snapshot 有更多页时必须重新取完后续页");
-    assert.equal(paseo.calls[2].page.cursor, "cursor-2");
-    assert.deepEqual(paseo.calls[2].sort, [{ key: "created_at", direction: "asc" }], "重连后的非订阅补页同样显式使用不可变 created_at ASC 排序");
+    assert.equal(decodeWireCursor(paseo.calls[2].page.cursor)?.token, "cursor-2");
+    assert.equal(decodeWireCursor(paseo.calls[2].page.cursor)?.cursorSort, "created_at:asc");
+    assert.deepEqual(paseo.calls[2].sort, CREATED_ASC_SORT, "重连后的非订阅补页同样显式使用不可变 created_at ASC 排序");
     assert.equal(store.isAvailable(), true, "完整分页加载完成后才恢复可用");
     assert.equal(store.getSnapshot("target-on-page2")?.waitingOn, 9, "第 2 页目标更新为新快照值");
     assert.equal(store.getSnapshot("target-on-page2")?.nextTurnPending, true);
@@ -370,12 +438,14 @@ test("R235-r3 O-R2-01 非订阅补页显式携带不可变 created_at ASC sort�
   } as any);
   try {
     await store.start();
+    assert.deepEqual(paseo.cursorErrors, [], "O-R2-01 首屏与补页 sort 不一致会触发真实 0.23.1 CursorError: fetch_agents cursor does not match current sort");
     assert.equal(paseo.calls.length, 2, "首屏订阅 + 一次非订阅补页");
     assert.ok(paseo.calls[0].subscribe, "首屏保持 OwnedSubscriptions 订阅");
+    assert.deepEqual(paseo.calls[0].sort, expectedSort, "r4 起首屏订阅同样显式携带 created_at ASC sort");
     assert.equal(paseo.calls[1].subscribe, undefined, "补页绝不重复订阅");
     assert.deepEqual(paseo.calls[1].filter, { includeArchived: false });
     assert.equal(paseo.calls[1].page.limit, 200);
-    assert.equal(paseo.calls[1].page.cursor, "cursor-2");
+    assert.equal(decodeWireCursor(paseo.calls[1].page.cursor)?.token, "cursor-2");
     assert.deepEqual(paseo.calls[1].sort, expectedSort, "补页实参必须显式携带不可变 created_at ASC sort");
     assert.equal(store.isAvailable(), true);
     assert.equal(store.getSnapshot("target-page2")?.waitingOn, 2);
@@ -394,6 +464,7 @@ test("R235-r3 O-R2-01 非订阅补页显式携带不可变 created_at ASC sort�
       pageInfo: { hasMore: true, nextCursor: "cursor-2" },
     });
     await flush();
+    assert.deepEqual(paseo.cursorErrors, [], "重连补页不得出现 cursorSort 不匹配");
     assert.equal(paseo.calls.length, 3, "重连只新增一次非订阅补页");
     assert.equal(paseo.calls[2].subscribe, undefined, "重连补页仍不建立第二个订阅");
     assert.deepEqual(paseo.calls[2].sort, expectedSort, "重连补页同样显式携带 sort");
@@ -401,6 +472,64 @@ test("R235-r3 O-R2-01 非订阅补页显式携带不可变 created_at ASC sort�
     assert.equal(store.getSnapshot("target-page2")?.waitingOn, 7);
     assert.equal(store.getSnapshot("target-reconnect-new")?.waitingOn, 3);
     assert.equal(scheduler.timers.length, 0, "完整补页后不排重试");
+  } finally {
+    store.stop();
+  }
+});
+
+test("R235-r4 F-R3-01 201 行会话：首屏订阅与初始/重连补页统一 created_at ASC，真实 cursorSort 绑定校验下第 2 页目标初始与重连均正常加载", { timeout: 5000 }, async () => {
+  const page1 = Array.from({ length: 200 }, (_, index) => entry(`p1-${String(index).padStart(3, "0")}`, { waitingOn: 0 }));
+  let page2Rows = [entry("target-page2", { waitingOn: 3, nextTurnPending: true })];
+  const paseo = createPagedPaseo((options) => {
+    if (options?.subscribe) {
+      return { entries: page1, pageInfo: { hasMore: true, nextCursor: "cursor-page-2" } };
+    }
+    if (options?.page?.cursor === "cursor-page-2") {
+      return { entries: page2Rows.map(row => structuredClone(row)), pageInfo: { hasMore: false, nextCursor: null } };
+    }
+    throw new Error(`unexpected page request cursor=${String(options?.page?.cursor)}`);
+  });
+  const scheduler = manualScheduler();
+  const store = createGoalLiveStore(paseo, {
+    baseDelayMs: 20,
+    maxDelayMs: 80,
+    setTimer: scheduler.setTimer,
+    clearTimer: scheduler.clearTimer,
+    warn: () => {},
+  } as any);
+  try {
+    await store.start();
+    assert.deepEqual(paseo.cursorErrors, [], "201 行首屏与初始补页 sort 必须一致，否则真实 0.23.1 抛 CursorError: fetch_agents cursor does not match current sort");
+    assert.equal(paseo.calls.length, 2, "200 行首屏 + 第 2 页目标：必须发出首屏订阅与一次非订阅补页");
+    assert.ok(paseo.calls[0].subscribe, "首屏使用 OwnedSubscriptions 订阅");
+    assert.deepEqual(paseo.calls[0].sort, CREATED_ASC_SORT, "201 行首屏订阅显式 sort=created_at ASC");
+    assert.deepEqual(paseo.calls[1].sort, CREATED_ASC_SORT, "201 行初始补页显式 sort=created_at ASC");
+    assert.equal(paseo.calls[1].subscribe, undefined, "初始补页绝不重复订阅");
+    assert.equal(decodeWireCursor(paseo.calls[1].page.cursor)?.token, "cursor-page-2");
+    assert.equal(decodeWireCursor(paseo.calls[1].page.cursor)?.cursorSort, "created_at:asc", "nextCursor 内 cursorSort 由首屏 created_at ASC 签发");
+    assert.equal(store.isAvailable(), true, "完整翻完 201 行后才可用");
+    assert.equal(store.getSnapshot("p1-000")?.waitingOn, 0, "首屏第 1 行存在");
+    assert.equal(store.getSnapshot("p1-199")?.waitingOn, 0, "首屏第 200 行存在");
+    assert.equal(store.getSnapshot("target-page2")?.waitingOn, 3, "初始加载成功读取第 2 页目标真实运行态");
+    assert.equal(store.getSnapshot("target-page2")?.nextTurnPending, true);
+
+    // OwnedSubscriptions.restore 重投首屏 snapshot（仍 200 行 + hasMore 同一 cursorSort），目标已更新。
+    page2Rows = [entry("target-page2", { waitingOn: 8, nextTurnPending: false })];
+    paseo.observers[0].snapshot({
+      entries: page1,
+      pageInfo: { hasMore: true, nextCursor: "cursor-page-2" },
+    });
+    await flush();
+    assert.deepEqual(paseo.cursorErrors, [], "201 行重连补页不得出现 CursorError");
+    assert.equal(paseo.calls.length, 3, "重连只新增一次非订阅补页，不建立第二个订阅");
+    assert.equal(paseo.calls[2].subscribe, undefined, "重连补页不重复订阅");
+    assert.deepEqual(paseo.calls[2].sort, CREATED_ASC_SORT, "201 行重连补页显式 sort=created_at ASC");
+    assert.equal(decodeWireCursor(paseo.calls[2].page.cursor)?.token, "cursor-page-2");
+    assert.equal(decodeWireCursor(paseo.calls[2].page.cursor)?.cursorSort, "created_at:asc");
+    assert.equal(store.isAvailable(), true, "重连完整翻完 201 行后恢复可用");
+    assert.equal(store.getSnapshot("target-page2")?.waitingOn, 8, "重连后第 2 页目标加载为新值");
+    assert.equal(store.getSnapshot("target-page2")?.nextTurnPending, false);
+    assert.equal(scheduler.timers.length, 0, "完整成功后不得排重试");
   } finally {
     store.stop();
   }

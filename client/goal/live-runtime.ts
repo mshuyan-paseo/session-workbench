@@ -35,6 +35,8 @@ const GOAL_LIVE_WARN_MAX_KEYS = 32;
 /** R117 R-01：agents.list 单页上限与完整分页翻页页数上限（与服务端恢复扫描同口径）。 */
 export const GOAL_LIVE_LIST_PAGE_LIMIT = 200;
 export const GOAL_LIVE_LIST_MAX_PAGES = 50;
+/** R235-r4 F-R3-01：首屏订阅、非订阅补页与重连补页共用同一不可变排序，确保 nextCursor 的 cursorSort 严格匹配。 */
+export const GOAL_LIVE_LIST_SORT: Array<{ key: "created_at"; direction: "asc" }> = [{ key: "created_at", direction: "asc" }];
 
 export interface GoalLiveRetryOptions {
   /** 首次失败后的退避基数（毫秒），默认 1000；每次再失败翻倍。 */
@@ -293,7 +295,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       }
       const next: any = await paseo.agents.list({
         filter: { includeArchived: false },
-        sort: [{ key: "created_at", direction: "asc" }],
+        sort: GOAL_LIVE_LIST_SORT,
         page: { limit: GOAL_LIVE_LIST_PAGE_LIMIT, cursor },
       });
       if (!next || !Array.isArray(next.entries)) throw new Error(`${label}后续页缺少 entries 数组`);
@@ -443,7 +445,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
     if (stopped || !paseo) return;
     let result: any;
     try {
-      result = await paseo.agents.list({ filter: { includeArchived: false }, page: { limit: GOAL_LIVE_LIST_PAGE_LIMIT }, subscribe: {} });
+      result = await paseo.agents.list({ filter: { includeArchived: false }, sort: GOAL_LIVE_LIST_SORT, page: { limit: GOAL_LIVE_LIST_PAGE_LIMIT }, subscribe: {} });
     } catch (error) {
       if (!stopped) scheduleRetry("订阅失败", error);
       return;
