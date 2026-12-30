@@ -106,6 +106,7 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
   return (
     <QaImageLightbox
       uri={uri}
+      cacheKey={current.key}
       alt={current.alt}
       {...(current.fileName ? { fileName: current.fileName } : {})}
       theme={theme}

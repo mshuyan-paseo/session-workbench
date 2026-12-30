@@ -211,6 +211,7 @@ export function ChatGalleryLightbox({
   return (
     <QaImageLightbox
       uri={uri}
+      cacheKey={activeSlide.key}
       alt={activeSlide.alt}
       {...(activeSlide.fileName ? { fileName: activeSlide.fileName } : {})}
       theme={theme}

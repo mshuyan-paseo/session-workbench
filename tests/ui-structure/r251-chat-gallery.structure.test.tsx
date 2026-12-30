@@ -157,7 +157,8 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(captionText(r.root), "清单返回前保持单图既有 alt 标题，零延迟显示当前图").toBe("当前消息图二");
       expect(counterText(r.root)).toBeNull();
       expect(byTestID(r.root, "qa-image-lightbox-next")).toHaveLength(0);
-      expect(safeRpcStats().pinnedUris, "初始已缓存图打开即 pin").toBe(1);
+      expect(safeRpcStats().pinnedKeyCounts, "初始已缓存图打开即按精确 cacheKey pin").toBe(1);
+      expect(safeRpcStats().pinnedUris, "有 cacheKey 时不依赖 URI 兜底 pin").toBe(0);
       // 清单返回 5 张跨多轮：自动定位到索引 4（5 / 5），来源提示 AI 附图。
       await act(async () => {
         listDeferred.resolve({ ok: true, items: FULL_ITEMS, truncated: false });
@@ -180,7 +181,8 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(counterText(r.root)).toBe("3 / 5");
       expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(1);
       expect(textOf(one(r.root, "qa-image-lightbox-loading"))).toMatch(/加载中/);
-      expect(safeRpcStats().pinnedUris, "加载占位空 uri 绝不 pin 空串").toBe(0);
+      expect(safeRpcStats().pinnedKeyCounts, "加载占位空 uri 绝不 pin 空串/未展示 key").toBe(0);
+      expect(safeRpcStats().pinnedUris).toBe(0);
       await act(async () => {
         readDeferred.resolve(okImage("session-user-u1-0"));
         await flush(48);
@@ -189,7 +191,7 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(captionText(r.root)).toBe("mine.png");
       expect(hintText(r.root)).toBe("我的图片");
       expect(counterText(r.root)).toBe("3 / 5");
-      expect(safeRpcStats().pinnedUris).toBe(1);
+      expect(safeRpcStats().pinnedKeyCounts).toBe(1);
       // 新邻居：index1（m1 idx1）预载，index3 已缓存；始终只多出相邻请求，绝未触碰 index0（m1 idx0）。
       expect(readCalls).toContainEqual({ agentId: "a1", kind: "assistant", locator: "m1", index: 1 });
       expect(readCalls.some(call => call.kind === "assistant" && call.locator === "m1" && call.index === 0), "不得批量拉全会话所有图").toBe(false);
@@ -204,7 +206,8 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(one(r.root, "qa-image-lightbox-prev").props.disabled).toBe(true);
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
-    expect(safeRpcStats().pinnedUris, "卸载关闭后零 pin 泄漏").toBe(0);
+    expect(safeRpcStats().pinnedKeyCounts, "卸载关闭后零 pin 泄漏").toBe(0);
+    expect(safeRpcStats().pinnedUris).toBe(0);
   });
 
   test("R251-chat-2 快速连滑乱序竞态：先切到慢图再切快图，慢响应迟到不得覆盖当前图；pin/unpin 与缓存硬上界维持", async () => {
@@ -241,7 +244,7 @@ describe("R251 主聊天整场相册控制器", () => {
       await press(one(r.root, "qa-image-lightbox-next"));
       expect(counterText(r.root)).toBe("2 / 4");
       expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(1);
-      expect(safeRpcStats().pinnedUris).toBe(0);
+      expect(safeRpcStats().pinnedKeyCounts).toBe(0);
       await press(one(r.root, "qa-image-lightbox-next"));
       expect(counterText(r.root)).toBe("3 / 4");
       expect(byTestID(r.root, "qa-image-lightbox-loading")).toHaveLength(1);
@@ -254,7 +257,7 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(surfaceLabel(r.root)).toBe("快图三");
       expect(captionText(r.root)).toBe("fast3.png");
       expect(counterText(r.root)).toBe("3 / 4");
-      expect(safeRpcStats().pinnedUris).toBe(1);
+      expect(safeRpcStats().pinnedKeyCounts).toBe(1);
       // 慢图（旧序号）迟到返回：绝不能把当前图回写成慢图二。
       await act(async () => {
         pendingRead.get("m-slow:0")!.resolve(okImage("session-slow-2"));
@@ -274,15 +277,17 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(stats.maxEntries).toBe(32);
       expect(stats.maxBytes).toBe(80 * 1024 * 1024);
       expect(stats.size).toBeLessThanOrEqual(32);
-      expect(stats.pinnedUris).toBe(1);
+      expect(stats.pinnedKeyCounts).toBe(1);
       // 关闭后灯箱 unpin、释放挂载 key，只剩附图条自身 1 个 pinned key。
       await press(one(r.root, "qa-image-preview-close"));
       expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(0);
       const afterClose = safeRpcStats();
+      expect(afterClose.pinnedKeyCounts).toBe(0);
       expect(afterClose.pinnedUris).toBe(0);
       expect(afterClose.pinnedKeys).toBe(1);
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
+    expect(safeRpcStats().pinnedKeyCounts).toBe(0);
     expect(safeRpcStats().pinnedUris).toBe(0);
     expect(safeRpcStats().pinnedKeys).toBe(0);
   });
@@ -347,7 +352,7 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(counterText(r.root)).toBe("2 / 3");
       expect(byTestID(r.root, "qa-image-lightbox-error")).toHaveLength(1);
       expect(textOf(one(r.root, "qa-image-lightbox-error"))).toMatch(/图片过大/);
-      expect(safeRpcStats().pinnedUris, "失败空 uri 不 pin").toBe(0);
+      expect(safeRpcStats().pinnedKeyCounts, "失败空 uri 不 pin").toBe(0);
       expect(one(r.root, "qa-image-preview-close")).toBeTruthy();
       // 失败态继续切换到下一张成功图。
       await press(one(r.root, "qa-image-lightbox-next"));

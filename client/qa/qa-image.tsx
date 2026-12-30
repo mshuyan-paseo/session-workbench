@@ -10,9 +10,11 @@ import { createQaImageUri, revokeQaImageUri } from "./web.ts";
  * R145 本地图片懒加载缩略图（服务端安全白名单 realpath + 魔数 + ≤4 MiB 栅格图）。
  * 客户端只持位置 token，永不传路径；Web 用 Blob URL，原生退回 data URI。
  * 缓存 LRU 严格硬上界：32 张 / 80 MiB（≥ 单主题 16 张上限，R145-r2 D10 预算内零驱逐）。
- * R244-r2 F1：pinnedKeys 表示已挂载缩略图（超限兜底时可被驱逐并通知订阅方重载安全占位）；
- * pinnedUris 表示正在灯箱大图预览的硬钉住条目（永不被驱逐）。淘汰两阶段：先淘汰完全未 pin 的最旧项；
- * 若仍超限再淘汰最旧的可驱逐已挂载缩略图并立刻通知其订阅方脱离已撤销 Blob URL。
+ * R244-r2 F1：pinnedKeys 表示已挂载缩略图的软保护（超限兜底时可被驱逐并通知订阅方重载安全占位）；
+ * R251 r2 F02：pinnedKeyCounts 表示灯箱 cacheKey 的精确条目 key 硬保护（永不被驱逐，按引用计数）；
+ * pinnedUris 保留为无 cacheKey 调用方的 URI 兜底——blob: 唯一对象 URL 原语义不变，data: 等非唯一
+ * 内容等值 URI 每个至多只豁免最新绑定的 1 条匹配条目，绝不整组豁免。淘汰两阶段：先淘汰完全未 pin 的最旧项；
+ * 若仍超限再淘汰最旧的软保护缩略图并立刻通知其订阅方脱离已撤销 Blob URL，硬保护条目始终保留。
  */
 
 // 通过命名空间按需取 RN Image：宿主/测试替身未提供 Image 时降级为 alt 文本占位，绝不因缺导出崩溃。
@@ -36,12 +38,45 @@ interface CacheEntry extends LoadedQaImage {
 const imageCache = new Map<string, CacheEntry>();
 let cachedBytes = 0;
 const pinnedKeys = new Map<string, number>();
+const pinnedKeyCounts = new Map<string, number>();
 const pinnedUris = new Map<string, number>();
+const pinnedUriTargetKeys = new Map<string, string | null>();
 const evictionListeners = new Map<string, Set<() => void>>();
 const inflightSecureReads = new Map<string, Promise<CachedImageState>>();
 
+function isUniqueObjectUri(uri: string): boolean {
+  return uri.startsWith("blob:");
+}
+
+function newestCacheKeyForUri(uri: string): string | null {
+  let found: string | null = null;
+  for (const [key, entry] of imageCache) {
+    if (entry.uri === uri) found = key;
+  }
+  return found;
+}
+
+/** Non-unique content-equivalent URIs (data:) bind to at most one target entry key while pinned. */
+function resolvePinnedUriTargetKey(uri: string): string | null {
+  const current = pinnedUriTargetKeys.get(uri);
+  if (typeof current === "string") {
+    const entry = imageCache.get(current);
+    if (entry && entry.uri === uri) return current;
+  }
+  const fallback = newestCacheKeyForUri(uri);
+  pinnedUriTargetKeys.set(uri, fallback);
+  return fallback;
+}
+
+function isHardPinnedEntry(key: string, entry: CacheEntry): boolean {
+  if (pinnedKeyCounts.has(key)) return true;
+  if (!pinnedUris.has(entry.uri)) return false;
+  if (isUniqueObjectUri(entry.uri)) return true;
+  return resolvePinnedUriTargetKey(entry.uri) === key;
+}
+
 function isFullyPinned(entry: CacheEntry): boolean {
-  return pinnedKeys.has(entry.key) || pinnedUris.has(entry.uri);
+  return pinnedKeys.has(entry.key) || isHardPinnedEntry(entry.key, entry);
 }
 
 function subscribeQaImageEviction(key: string, listener: () => void): () => void {
@@ -82,6 +117,9 @@ function dropEntry(key: string, force = false): void {
   if (!force && isFullyPinned(entry)) return;
   imageCache.delete(key);
   cachedBytes = Math.max(0, cachedBytes - entry.byteLength);
+  for (const [uri, target] of pinnedUriTargetKeys) {
+    if (target === key) pinnedUriTargetKeys.set(uri, null);
+  }
   notifyQaImageEvicted(key);
   revokeQaImageUri(entry.uri);
 }
@@ -91,23 +129,24 @@ function cacheOverBudget(): boolean {
 }
 
 function evictIfNeeded(protectedKey?: string): void {
-  // 阶段 1：优先淘汰最旧且完全未 pin（不在 pinnedKeys 也不在 pinnedUris）的条目（与既有 LRU 完全一致）。
+  // 阶段 1：优先淘汰最旧且既无软保护也无硬保护的条目（与既有 LRU 完全一致）。
   while (cacheOverBudget()) {
     let victim: string | undefined;
     for (const [key, entry] of imageCache) {
       if (key === protectedKey) continue;
-      if (!pinnedKeys.has(entry.key) && !pinnedUris.has(entry.uri)) { victim = key; break; }
+      if (!pinnedKeys.has(entry.key) && !isHardPinnedEntry(entry.key, entry)) { victim = key; break; }
     }
     if (victim === undefined) break;
     dropEntry(victim, true);
   }
-  // 阶段 2（超限兜底）：仍超硬上界时，淘汰最旧的已挂载缩略图（可驱逐占位），但灯箱 pinnedUris 永不被驱逐。
+  // 阶段 2（超限兜底）：仍超硬上界时，淘汰最旧的软保护已挂载缩略图（可驱逐占位）；
+  // 精确 cacheKey 硬保护与非唯一 URI 唯一豁免目标永不被驱逐。
   // 通过 evictionListeners 通知对应已挂载订阅方立刻脱离失效 URI 并进入安全占位，随后安全撤销 Blob URL。
   while (cacheOverBudget()) {
     let victim: string | undefined;
     for (const [key, entry] of imageCache) {
       if (key === protectedKey) continue;
-      if (pinnedUris.has(entry.uri)) continue;
+      if (isHardPinnedEntry(key, entry)) continue;
       victim = key; break;
     }
     if (victim === undefined) break;
@@ -128,13 +167,20 @@ function rememberImage(key: string, value: Omit<CacheEntry, "key">): CacheEntry 
   const entry: CacheEntry = { key, ...value };
   imageCache.set(key, entry);
   cachedBytes += entry.byteLength;
+  if (pinnedUris.has(entry.uri) && !isUniqueObjectUri(entry.uri)) {
+    const target = pinnedUriTargetKeys.get(entry.uri);
+    const valid = typeof target === "string" && imageCache.get(target)?.uri === entry.uri;
+    if (!valid) pinnedUriTargetKeys.set(entry.uri, key);
+  }
   evictIfNeeded(key);
   return entry;
 }
 
 export function resetQaImageCacheForTests(): void {
   pinnedKeys.clear();
+  pinnedKeyCounts.clear();
   pinnedUris.clear();
+  pinnedUriTargetKeys.clear();
   evictionListeners.clear();
   inflightSecureReads.clear();
   for (const key of [...imageCache.keys()]) dropEntry(key, true);
@@ -147,6 +193,8 @@ export interface QaImageCacheStats {
   maxEntries: number;
   maxBytes: number;
   pinnedKeys: number;
+  /** R251 r2 F-02: hard exact-key pins (lightbox cacheKey), independent from soft mounted pinnedKeys. */
+  pinnedKeyCounts: number;
   pinnedUris: number;
   listeners: number;
 }
@@ -161,16 +209,28 @@ export function getQaImageCacheStatsForTests(): QaImageCacheStats {
     maxEntries: MAX_CACHE_ENTRIES,
     maxBytes: MAX_CACHE_BYTES,
     pinnedKeys: pinnedKeys.size,
+    pinnedKeyCounts: pinnedKeyCounts.size,
     pinnedUris: pinnedUris.size,
     listeners,
   };
 }
 
 export function pinQaImageKey(key: string): void {
-  pinnedKeys.set(key, (pinnedKeys.get(key) ?? 0) + 1);
+  pinnedKeyCounts.set(key, (pinnedKeyCounts.get(key) ?? 0) + 1);
 }
 
 export function unpinQaImageKey(key: string): void {
+  const next = (pinnedKeyCounts.get(key) ?? 0) - 1;
+  if (next > 0) pinnedKeyCounts.set(key, next); else pinnedKeyCounts.delete(key);
+  evictIfNeeded();
+}
+
+/** Internal soft pin for mounted thumbnails/hooks: protected in phase 1, evictable with notification in phase 2. */
+function pinMountedQaImageKey(key: string): void {
+  pinnedKeys.set(key, (pinnedKeys.get(key) ?? 0) + 1);
+}
+
+function unpinMountedQaImageKey(key: string): void {
   const next = (pinnedKeys.get(key) ?? 0) - 1;
   if (next > 0) pinnedKeys.set(key, next); else pinnedKeys.delete(key);
   evictIfNeeded();
@@ -178,11 +238,21 @@ export function unpinQaImageKey(key: string): void {
 
 export function pinQaImageUri(uri: string): void {
   pinnedUris.set(uri, (pinnedUris.get(uri) ?? 0) + 1);
+  if (!isUniqueObjectUri(uri)) {
+    const current = pinnedUriTargetKeys.get(uri);
+    const valid = typeof current === "string" && imageCache.get(current)?.uri === uri;
+    if (!valid) pinnedUriTargetKeys.set(uri, newestCacheKeyForUri(uri));
+  }
 }
 
 export function unpinQaImageUri(uri: string): void {
   const next = (pinnedUris.get(uri) ?? 0) - 1;
-  if (next > 0) pinnedUris.set(uri, next); else pinnedUris.delete(uri);
+  if (next > 0) {
+    pinnedUris.set(uri, next);
+  } else {
+    pinnedUris.delete(uri);
+    pinnedUriTargetKeys.delete(uri);
+  }
   evictIfNeeded();
 }
 
@@ -263,8 +333,8 @@ export function useCachedSecureImage(key: string, alt: string, read: () => Promi
   }, [alt]);
   const [record, setRecord] = useState<{ key: string; value: CachedImageState }>(() => ({ key, value: freshState(key) }));
   useEffect(() => {
-    pinQaImageKey(key);
-    return () => { unpinQaImageKey(key); };
+    pinMountedQaImageKey(key);
+    return () => { unpinMountedQaImageKey(key); };
   }, [key]);
   useEffect(() => {
     const listener = () => {
@@ -329,8 +399,8 @@ export function QaImage({ agentId, topicId, turnId, blockIndex, alt, fileName, t
 
   // 当前已挂载缩略图持有的 Blob URL 全程钉住；切换主题/卸载后才允许按 LRU 回收。
   useEffect(() => {
-    pinQaImageKey(key);
-    return () => { unpinQaImageKey(key); };
+    pinMountedQaImageKey(key);
+    return () => { unpinMountedQaImageKey(key); };
   }, [key]);
 
   // R244-r2 F1：被超限兜底驱逐的已挂载缩略图立刻脱离已撤销 URI（不渲染死 Blob URL），进入可点击重载占位态。

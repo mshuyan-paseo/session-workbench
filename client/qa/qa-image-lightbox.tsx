@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as ReactNative from "react-native";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { pinQaImageUri, unpinQaImageUri } from "./qa-image.tsx";
+import { pinQaImageKey, pinQaImageUri, unpinQaImageKey, unpinQaImageUri } from "./qa-image.tsx";
 import { subscribeQaKeydown } from "./web.ts";
 
 /**
@@ -15,8 +15,9 @@ import { subscribeQaKeydown } from "./web.ts";
  * - Web / 桌面：滚轮缩放（1x–4x 钳制）、− / 百分比（点击重置）/ ＋ 工具栏、放大后鼠标拖拽平移、
  *   Esc 关闭。滚轮与 Esc 同时挂全局监听（DOM API 只经 web.ts / globalThis 访问，原生不引用）。
  *
- * Blob URL 生命周期严格跟随灯箱挂载：挂载即 pinQaImageUri(uri)，关闭或卸载立即且只 unpin 一次；
- * 切换 uri 时先释放旧引用再钉住新引用。父组件不要再自行 pin，否则会重复计数。
+ * Blob URL / 缓存条目生命周期严格跟随灯箱挂载：有精确 cacheKey 时优先按条目 key pin（R251 r2 F-02，
+ * 避免原生同字节 data: URI 整组豁免撑破缓存硬上界），否则回退 pinQaImageUri(uri)；关闭或卸载立即且只 unpin 一次；
+ * 切换 uri/cacheKey 时先释放旧引用再钉住新引用。父组件不要再自行 pin，否则会重复计数。
  *
  * 零第三方依赖：仅 React、React Native、宿主类型与仓库内 qa-image.tsx / web.ts。
  */
@@ -313,16 +314,27 @@ export interface QaImageLightboxProps {
   errorMessage?: string | null;
   /** R251 轻来源提示（如「AI 附图」/「我的图片」）。 */
   sourceHint?: string;
+  /** R251 r2 F-02：当前展示图在有限缓存中的精确条目 key；提供时优先按 key 硬钉住，不再整组豁免同 data: URI。 */
+  cacheKey?: string;
 }
 
 interface PinToken {
   uri: string;
+  cacheKey: string | null;
+  pinned: boolean;
   active: boolean;
+}
+
+function releasePinToken(token: PinToken): void {
+  if (!token.pinned) return;
+  token.pinned = false;
+  if (token.cacheKey) unpinQaImageKey(token.cacheKey);
+  else if (token.uri) unpinQaImageUri(token.uri);
 }
 
 export function QaImageLightbox({
   uri, alt, fileName, theme, compact, onClose, platform, layout, safeAreaTop,
-  totalCount, currentIndex, onNavigate, loading, errorMessage, sourceHint,
+  totalCount, currentIndex, onNavigate, loading, errorMessage, sourceHint, cacheKey,
 }: QaImageLightboxProps) {
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
@@ -382,27 +394,32 @@ export function QaImageLightbox({
     if (clamped.x !== panRef.current.x || clamped.y !== panRef.current.y) setPan(clamped);
   }, [setPan]);
 
-  // ---- pinQaImageUri 生命周期：挂载钉住、关闭/卸载/切换 uri 立即释放，幂等不重复 unpin。 ----
+  // ---- pin 生命周期：挂载钉住、关闭/卸载/切换 uri 或 cacheKey 立即释放，幂等不重复 unpin。 ----
   const pinTokenRef = useRef<PinToken | null>(null);
   useEffect(() => {
-    const token: PinToken = { uri, active: true };
+    const exactKey = typeof cacheKey === "string" && cacheKey.length > 0 ? cacheKey : null;
+    const token: PinToken = { uri, cacheKey: exactKey, pinned: false, active: true };
     pinTokenRef.current = token;
-    // R251：加载占位/失败态 uri 为空字符串时绝不 pin 空串。
-    if (uri) pinQaImageUri(uri);
+    // R251：加载占位/失败态 uri 为空字符串时绝不 pin 空串；有精确 key 时优先按条目 key 硬钉住。
+    if (uri) {
+      if (exactKey) pinQaImageKey(exactKey);
+      else pinQaImageUri(uri);
+      token.pinned = true;
+    }
     return () => {
       if (token.active) {
         token.active = false;
-        if (token.uri) unpinQaImageUri(token.uri);
+        releasePinToken(token);
       }
       if (pinTokenRef.current === token) pinTokenRef.current = null;
     };
-  }, [uri]);
+  }, [uri, cacheKey]);
 
   const releasePin = useCallback(() => {
     const token = pinTokenRef.current;
     if (token?.active) {
       token.active = false;
-      if (token.uri) unpinQaImageUri(token.uri);
+      releasePinToken(token);
     }
   }, []);
 

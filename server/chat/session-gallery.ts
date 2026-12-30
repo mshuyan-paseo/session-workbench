@@ -37,6 +37,8 @@ const MAX_IMAGE_ID_CHARS = 300;
 const DEFAULT_CACHE_TTL_MS = 30_000;
 const DEFAULT_MAX_CACHED_AGENTS = 64;
 const DEFAULT_MAX_CACHED_CHARS = 2 * 1024 * 1024;
+const BIDI_CONTROL_CHARS = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+const ASCII_CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
 
 export interface ChatSessionGalleryHandlerOptions {
   /** Late-bound to the same host PaseoApi instance that serves the plugin's other RPCs. */
@@ -73,6 +75,8 @@ interface InternalGalleryItem {
 interface GalleryIndex {
   items: InternalGalleryItem[];
   truncated: boolean;
+  /** True only when scanTimeline reached the proven history end (truncated may still be true for the 200-item cap). */
+  complete: boolean;
 }
 
 interface CachedIndex {
@@ -95,6 +99,11 @@ function stripControlChars(raw: string): string {
   return raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
 }
 
+/** R251 r2 S-01: remove ASCII controls and Unicode bidi overrides/isolates from display names. */
+function stripDisplayControls(raw: string): string {
+  return raw.replace(BIDI_CONTROL_CHARS, "").replace(ASCII_CONTROL_CHARS, "");
+}
+
 function clampCodePoints(raw: string, max: number): string {
   return Array.from(raw).slice(0, max).join("");
 }
@@ -102,14 +111,17 @@ function clampCodePoints(raw: string, max: number): string {
 /** Filename-only metadata: drop any directory component and control chars so paths never leak. */
 function safeDisplayFileName(raw: unknown): string {
   if (typeof raw !== "string") return "";
-  const withoutControls = stripControlChars(raw);
-  if (withoutControls.length === 0) return "";
-  const segments = withoutControls.split(/[\\/]/);
+  const cleaned = stripDisplayControls(raw).trim();
+  if (cleaned.length === 0) return "";
+  // R251 r2 S-01: trailing separators denote a directory path/tail segment, never a safe file label.
+  if (/[\\/]$/.test(cleaned)) return "";
+  const segments = cleaned.split(/[\\/]/);
   let last = "";
   for (let i = segments.length - 1; i >= 0; i -= 1) {
     const segment = segments[i]!.trim();
     if (segment.length > 0) { last = segment; break; }
   }
+  if (last.length === 0 || last === "." || last === "..") return "";
   return clampCodePoints(last, MAX_FILE_NAME_CHARS);
 }
 
@@ -120,7 +132,7 @@ function safeImageId(raw: unknown): string {
 
 function safeAlt(raw: unknown, fallback: string): string {
   if (typeof raw !== "string") return fallback;
-  const cleaned = clampCodePoints(raw.replace(/\s+/g, " ").trim(), MAX_ALT_CHARS);
+  const cleaned = clampCodePoints(stripDisplayControls(raw).replace(/\s+/g, " ").trim(), MAX_ALT_CHARS);
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
@@ -167,7 +179,7 @@ function normalizeUserImages(rawImages: unknown): ValidUploadedImage[] {
   return valid;
 }
 
-function buildGalleryIndexFromEntries(entries: readonly unknown[]): GalleryIndex {
+function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<GalleryIndex, "items" | "truncated"> {
   const all: InternalGalleryItem[] = [];
   let perMessageTruncated = false;
   for (const rawEntry of entries) {
@@ -322,7 +334,7 @@ export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHand
       incompleteThrottle.recovered("session-gallery:index-budget", "[chat-gallery] 整场相册清单权威扫描已恢复");
     }
     const built = buildGalleryIndexFromEntries(scan.entries);
-    return { items: built.items, truncated: built.truncated || !scan.complete };
+    return { items: built.items, truncated: built.truncated || !scan.complete, complete: scan.complete };
   };
 
   const readIndexShared = (paseo: any, agentId: string): Promise<GalleryIndex | null> => {
@@ -333,7 +345,10 @@ export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHand
     const running = inflight.get(agentId);
     if (running) return running;
     const task = scanIndex(paseo, agentId).then(index => {
-      if (index !== null) storeIndex(agentId, index, now());
+      // R251 r2 F-01: only a scan that reached the proven history end may enter the 30s metadata cache.
+      // Budget-truncated partial scans are returned to this caller with truncated:true but never stored
+      // (and can never overwrite a previously complete cached index).
+      if (index !== null && index.complete) storeIndex(agentId, index, now());
       return index;
     }).finally(() => {
       if (inflight.get(agentId) === task) inflight.delete(agentId);
