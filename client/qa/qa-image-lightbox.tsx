@@ -465,6 +465,8 @@ export function QaImageLightbox({
   const webAnimationRafRef = useRef<any>(null);
   const webAnimationTokenRef = useRef(0);
   const pendingWebNavRef = useRef<-1 | 1 | null>(null);
+  // R256 r4 / R3-M1: one-shot target-index credential authorizing ONLY a resetKey handoff caused by flushPendingWebNav.
+  const preserveNextWebResetTargetIndexRef = useRef<number | null>(null);
   const pagerRef = useRef<any>(null);
   const suppressPagerCommitRef = useRef(false);
   // MF-07: gesture-level latch; set only when a zero-velocity drag-end committed, consumed by its trailing momentumEnd.
@@ -516,7 +518,11 @@ export function QaImageLightbox({
     if (delta === null) return false;
     pendingWebNavRef.current = null;
     lastTapAtRef.current = null;
+    const indexBeforeFlush = navStateRef.current.index;
     navigateBy(delta);
+    // navigateBy optimistically advances navStateRef.current.index synchronously. Only a real synchronous handoff advance
+    // issues the one-shot credential for the very next resetKey effect; natural animation completion never writes it.
+    if (navStateRef.current.index !== indexBeforeFlush) preserveNextWebResetTargetIndexRef.current = navStateRef.current.index;
     setTrackOffset(0);
     cancelWebAnimation();
     return true;
@@ -630,15 +636,19 @@ export function QaImageLightbox({
     setPanState({ x: 0, y: 0 });
     nativeZoomScaleRef.current = 1;
     setNativeZoomScale(1);
-    // When a committed delta flushed into a brand-new slide before this parent render arrived, keep that new
-    // animation alive; it owns the track until its own commit. External/reset renders keep the old reset behavior.
-    // R256 r3 / R2-M2: a second full Web drag can start BEFORE this parent render arrives. Its grant flushed the
-    // first gesture (causing this resetKey change) and then established the new active swipe/track offset; never
-    // clear that active gesture or cancel its in-flight hand-following track — only zoom/pan resets on this render.
+    // R256 r4 / R3-M1: consume the one-shot handoff credential written ONLY by flushPendingWebNav and verify its
+    // target index against this render's real parent currentIndex. Authorized => keep the brand-new pending slide
+    // and/or active relayed swipe that belong to that flush. Unauthorized (external parent force during active drag
+    // or pending animation, filmstrip jump, or a same-tick force overriding the expected target) => immediately cancel
+    // the old rAF, clear pending nav, recenter the track and clear all gesture refs.
+    const expectedHandoffIndex = preserveNextWebResetTargetIndexRef.current;
+    preserveNextWebResetTargetIndexRef.current = null;
+    const isAuthorizedHandoff = expectedHandoffIndex !== null && currentIndex === expectedHandoffIndex;
     const activeWebDrag = !nativeMode && swipeRef.current !== null;
-    const keepWebTrack = (!nativeMode && pendingWebNavRef.current !== null) || activeWebDrag;
+    const keepWebTrack = isAuthorizedHandoff && !nativeMode && (pendingWebNavRef.current !== null || activeWebDrag);
     if (!keepWebTrack) {
       cancelWebAnimation();
+      pendingWebNavRef.current = null;
       setTrackOffset(0);
     }
     // R256 r3 / R2-M1: do NOT clear committedDragEndRef here. The parent resetKey changes immediately after a
@@ -649,7 +659,7 @@ export function QaImageLightbox({
       try { clearTimeout(pagerButtonPendingRef.current.timer); } catch { /* ignore */ }
       pagerButtonPendingRef.current = null;
     }
-    if (!activeWebDrag) {
+    if (!(isAuthorizedHandoff && activeWebDrag)) {
       responderHandledSwipeRef.current = false;
       dragRef.current = null;
       swipeRef.current = null;
@@ -667,6 +677,7 @@ export function QaImageLightbox({
   useEffect(() => () => {
     committedDragEndRef.current = false;
     pendingWebNavRef.current = null;
+    preserveNextWebResetTargetIndexRef.current = null;
     swipeRef.current = null;
     dragRef.current = null;
     pointerStartRef.current = null;

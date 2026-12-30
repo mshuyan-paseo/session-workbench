@@ -1,4 +1,4 @@
-﻿# Changelog
+# Changelog
 
 ## Unreleased
 
@@ -18,6 +18,12 @@
 - **Web/桌面三槽并排连滑轨道（`client/qa/qa-image-lightbox.tsx`）**：`!nativeMode && multiMode` 渲染 `qa-image-lightbox-track`（`flexDirection:"row"`、宽 `pageWidth*3`、`flexShrink:0`、`translateX: -pageWidth + swipeOffsetX`，视口舞台 `overflow:"hidden"`、`justifyContent:"flex-start"` + 外层 flex 填充防双重居中/高度塌陷），始终 `[prev|current|next]` 三槽（不存在侧为空槽、存在但 URI 未就绪显示「加载中…」占位）；拖动时 `swipeOffsetX` 1:1 跟手滑出当前图/滑入相邻图；松手达阈值（或点 `<`/`>`/键盘 ←→）以 `LIGHTBOX_WEB_SLIDE_MS=220` + `cubic-bezier(0.22,1,0.36,1)`（`cubicBezierProgress` 24 步二分求解）平滑滑过整页宽度后才落定 `onNavigate`；未达阈值以 200ms ease-out 弹回原位；无 `requestAnimationFrame` 替身同步落定；切图/reset 清理动画 token 与 rAF，`pinQaImageKey` 生命周期、单图零侵入、R249 安全区/拇指关闭、R255 紧凑底栏按钮保持。
 - **先红后绿 r2**：未改生产 `815a8e63` 上新 `tests/ui-structure/r255-r2-pager.structure.test.tsx` **0/3**，新增 `R255-r2-modal-neighbors` **失败**，真实 Edge 新 `R255-EDGE-TRACK-DESKTOP` **失败**（旧代码无轨道）；实现后新 UI **3/3**、`r251-chat-gallery.structure` **8/8**、全量 UI 结构 **54 files / 377 tests** 全绿、R255 真实 Edge **4/4**（320/390 紧凑零回归 + 桌面 1280×800 拖动 1:1 跟手/多帧采样 220ms 平滑动画/按钮切换/零横向溢出）、R251 真实 Edge **6/6**。同步更新旧契约断言：`R255-struct-1/2`（旧 responder 横滑 → 原生 pager/缩放互锁）、`R251-lightbox-3/4`（旧 1x capture / stage onTouch* → 原生 pager 停稳/惯性/放大锁分页/末张边界）、`R251-qa-legacy`（旧 stage onTouch* → pager `onMomentumScrollEnd`），未删测试未削弱安全/功能断言；新增边界修复：Web 轨道 CSS `flexShrink:0` 与 `justifyContent:"flex-start"` 避免三槽被压缩/双重居中（真实 Edge 校验当前槽左缘与宽度精确对齐舞台）。需求、验收与测试绑定同步写入 `REQUIREMENTS.md` **REQ-123 r2**。
 - **未验证边界 r2**：真实 iPhone 上 `UIModal` 之上右滑是否完全不再拉出 Paseo Drawer、真机原生 `UIScrollView pagingEnabled` 弹簧动效/三槽相邻图观感与 Edge 等价性仍为 `device-only`；本会话未操作真机，需快进推送并上线后由主控/用户真机实测确认。
+
+### R256 r4 家-pc R3 复审唯一必修 R3-M1 根治（一次性目标索引交接凭据；`sw-0.9.8` 同分支在 `cd0eebab` 上普通追加 1 笔，版本保持 `0.9.7`，不发版/不打 tag/不推 `main`/`dev`）
+
+- **R3-M1 一次性交接凭据（`client/qa/qa-image-lightbox.tsx`）**：R3 复审 建议0/优化0，仅剩此必修。新增 `preserveNextWebResetTargetIndexRef: number|null`。仅在 `flushPendingWebNav()` 同步结算上一笔 `pendingDelta`（在途 Web 动画被新拖拽 grant 或快速连点新导航打断并立即结算）且 `navigateBy(delta)` 乐观推进 `navStateRef.current.index` 后写入目标索引。`resetKey` effect 一次性消费凭据并双重核验 `expectedHandoffIndex !== null && currentIndex === expectedHandoffIndex`：仅授权交接才保留本次新 `pendingWebNavRef`/新活跃 `swipeRef` 与轨道偏移；凡未授权（活跃拖拽中外部强切、pending 动画中外部强切、胶片条跳页、交接目标被父同拍覆盖）一律立即 `cancelWebAnimation()`、`pendingWebNavRef=null`、`setTrackOffset(0)` 归中并清空 `swipeRef/dragRef/pointerStartRef/responderHandledSwipeRef/draggedSinceLastPressRef/nativeSwipe*/multiTouchGestureRef`。正常单笔动画自然 `onDone→navigateBy` 不写凭据，归中照旧；unmount/close cleanup 同步清凭据。
+- **新增真实父 state WebHost + 可控 rAF/Date.now 三条 R3 回归**：`R256-r4-R3-M1-P10A` 活跃拖拽 dx=-80 轨道-1080时父 `force(3)` 到4/5 → 立即归中-1000并清手势 → 原位松手无导航、推进300ms保持4/5、navs=[]；`P10B` 左拖松手50ms动画在途父 `force(3)` → rAF队列立即取消为0、轨道归中-1000、推进350ms旧onDone不触发、保持4/5、navs=[]；`极端竞态` 首笔flush预期目标索引2但父同拍强切索引4(4!==2) → 凭据不匹配立即取消/归中-1000/清空第二笔swipe → flush仅navs[1]，旧松手不再导航保持5/5。既有 R2-M1、R2-M2（P4A/B/C、P6、连续三笔、双向）、R2-MF04/05/06/07 全部保留通过。
+- **先红后绿与最终门禁**：旧 `cd0eebab` 红基线 `logs/red-r256-r4.log` 三条全红（P10A轨道实际-1080期望-1000；P10B rAF队列实际1期望0；极端竞态轨道实际-1100期望-1000）；修复后目标测试文件9/9全绿。最终全量官方门禁：Node **5230/5230**、Vitest **51 files/539 tests**、UI structure **55 files/393 tests**、native-ui **37 checks**、真实 Edge R208+R256 **16/16**、A/B compare **8 checks**（251/251/251）、R251 **6/6**、R255 **4/4**、`npm test` exit0；typecheck、普通+managed host compile、runtime contracts、docs、requirements、sync-gates、git diff --check 全绿。`REQUIREMENTS.md` 新增 **REQ-124 r4** 并绑定3条新用例；仅改 `client/qa/qa-image-lightbox.tsx`、测试与文档；真机专属仍 device-only。
 
 ### R256 r3 家-pc R2 复审最后精准收口（最后2必修 + O-01/S-01残余；`sw-0.9.8` 同分支在 `e815fdb3` 上普通追加 1 笔，版本保持 `0.9.7`，不发版/不打 tag/不推 `main`/`dev`）
 

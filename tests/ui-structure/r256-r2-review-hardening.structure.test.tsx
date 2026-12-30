@@ -88,6 +88,73 @@ const filmstripItems = [
   { key: "p2", index: 2, alt: "竖图二", fileName: "p2.png" },
 ];
 
+/** R256 r4 / R3-M1: real parent-state WebHost with controllable rAF clock, external force(index) and same-tick nav override. */
+function createR3WebHarness() {
+  let now = 3_000_000;
+  let rafSeq = 0;
+  const rafQueue = new Map<number, (ts: number) => void>();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  vi.stubGlobal("requestAnimationFrame", (cb: (ts: number) => void) => { rafQueue.set(++rafSeq, cb); return rafSeq; });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => { rafQueue.delete(id); });
+  let nav = vi.fn();
+  let forceToIndex: ((index: number) => void) | null = null;
+  let overrideNextNav: number | null = null;
+  const clamp = (value: number, total: number) => Math.max(0, Math.min(total - 1, value));
+  function WebHost({ initial = 1, total = 5 }: { initial?: number; total?: number }) {
+    const [idx, setIdx] = useState(initial);
+    forceToIndex = (index: number) => setIdx(clamp(index, total));
+    const uri = `blob:https://paseo.local/r256r4-web-${idx}`;
+    return h(QaImageLightbox, {
+      uri, alt: `网页图${idx + 1}`, fileName: `web-${idx + 1}.png`, theme,
+      compact: false, platform: "web", layout: { compact: false, platform: "web" },
+      totalCount: total, currentIndex: idx,
+      prevUri: idx > 0 ? `blob:https://paseo.local/r256r4-web-${idx - 1}` : null,
+      nextUri: idx < total - 1 ? `blob:https://paseo.local/r256r4-web-${idx + 1}` : null,
+      prevAlt: idx > 0 ? `网页图${idx}` : undefined,
+      nextAlt: idx < total - 1 ? `网页图${idx + 2}` : undefined,
+      onNavigate: (delta: -1 | 1) => {
+        nav(delta);
+        if (overrideNextNav !== null) {
+          const target = overrideNextNav;
+          overrideNextNav = null;
+          setIdx(clamp(target, total));
+          return;
+        }
+        setIdx(prev => clamp(prev + delta, total));
+      },
+      onClose: vi.fn(),
+    } as any);
+  }
+  const tick = async (ms: number) => {
+    now += ms;
+    const batch = [...rafQueue.entries()];
+    rafQueue.clear();
+    await act(async () => { for (const [, cb] of batch) cb(now); await flush(8); });
+  };
+  const mount = async (initial = 1) => {
+    nav = vi.fn();
+    forceToIndex = null;
+    overrideNextNav = null;
+    rafQueue.clear();
+    now = 3_000_000;
+    const r = await renderStructure(h(WebHost, { initial, total: 5 }));
+    await act(async () => { one(r.root, "qa-image-lightbox-stage").props.onLayout(layoutEvent(1000, 600)); });
+    await actFlush(4);
+    return r;
+  };
+  return {
+    mount,
+    tick,
+    get nav() { return nav; },
+    get rafSize() { return rafQueue.size; },
+    setOverrideNextNav(value: number | null) { overrideNextNav = value; },
+    force: async (index: number) => {
+      await act(async () => { forceToIndex?.(index); });
+      await actFlush(8);
+    },
+  };
+}
+
 beforeEach(() => {
   pinMock.mockClear();
   unpinMock.mockClear();
@@ -459,5 +526,118 @@ describe("R256 r2 review hardening lightbox", () => {
     await run("P6");
     await run("triple-left");
     await run("bidirectional");
+  });
+
+  test("R256-r4-R3-M1-P10A 活跃拖拽中外部强切：2/5 左拖dx=-80未松手(轨道-1080)→父force(3)到4/5→轨道立刻归中-1000并清空手势→原位松手无导航严格保持4/5、navs=[]", async () => {
+    const harn = createR3WebHarness();
+    const r = await harn.mount(1);
+    try {
+      const root = r.root;
+      const stage = () => one(root, "qa-image-lightbox-stage");
+      const counter = () => textOf(one(root, "qa-image-lightbox-counter-text"));
+      const trackX = () => flatTransform(flatStyle(one(root, "qa-image-lightbox-track"))).translateX;
+      expect(counter()).toBe("2 / 5");
+      expect(trackX()).toBe(-1000);
+      await act(async () => {
+        stage().props.onStartShouldSetResponderCapture(responderEvent(400, 300));
+        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(320, 300))).toBe(true);
+        stage().props.onResponderGrant(responderEvent(320, 300));
+      });
+      await actFlush(8);
+      await act(async () => { stage().props.onResponderMove(responderEvent(320, 300)); });
+      expect(trackX(), "active left drag dx=-80 before release").toBe(-1080);
+      // External parent force(index=3) while the old drag is still held down; no flush/handoff occurred.
+      await harn.force(3);
+      expect(counter()).toBe("4 / 5");
+      expect(trackX(), "external force must immediately recenter track to -1000, not keep stale -1080 drag offset").toBe(-1000);
+      // Releasing the stale finger position must not navigate (stale swipeRef was cleared by unauthorized reset).
+      await act(async () => { stage().props.onResponderRelease(responderEvent(320, 300)); });
+      await harn.tick(300);
+      await actFlush();
+      expect(harn.nav).not.toHaveBeenCalled();
+      expect(counter()).toBe("4 / 5");
+      expect(trackX()).toBe(-1000);
+      expect(harn.rafSize).toBe(0);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r4-R3-M1-P10B pending 动画中外部强切：2/5 左拖松手50ms动画在途→父force(3)到4/5→rAF立即取消队列0、轨道归中-1000→推进>300ms旧onDone不触发严格保持4/5、navs=[]", async () => {
+    const harn = createR3WebHarness();
+    const r = await harn.mount(1);
+    try {
+      const root = r.root;
+      const stage = () => one(root, "qa-image-lightbox-stage");
+      const counter = () => textOf(one(root, "qa-image-lightbox-counter-text"));
+      const trackX = () => flatTransform(flatStyle(one(root, "qa-image-lightbox-track"))).translateX;
+      expect(counter()).toBe("2 / 5");
+      await act(async () => {
+        stage().props.onStartShouldSetResponderCapture(responderEvent(400, 300));
+        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(320, 300))).toBe(true);
+        stage().props.onResponderGrant(responderEvent(320, 300));
+        stage().props.onResponderMove(responderEvent(320, 300));
+        stage().props.onResponderRelease(responderEvent(320, 300));
+      });
+      expect(harn.rafSize, "first slide rAF is in flight").toBeGreaterThanOrEqual(1);
+      expect(harn.nav).toHaveBeenCalledTimes(0);
+      await harn.tick(50);
+      expect(harn.rafSize).toBeGreaterThanOrEqual(1);
+      expect(trackX()).not.toBe(-1000);
+      // External parent force(index=3) while old slide animation is still pending; no new drag/click flush happened.
+      await harn.force(3);
+      expect(counter()).toBe("4 / 5");
+      expect(harn.rafSize, "old pending rAF must be cancelled immediately on unauthorized force").toBe(0);
+      expect(trackX(), "external force must recenter track to -1000 immediately").toBe(-1000);
+      // Advance well past 220ms: the old onDone must never fire navigateBy(+1) into 5/5.
+      await harn.tick(350);
+      await actFlush();
+      expect(harn.nav).not.toHaveBeenCalled();
+      expect(counter()).toBe("4 / 5");
+      expect(trackX()).toBe(-1000);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r4-R3-M1 极端竞态：首笔 flush 目标索引2但父同拍强切到索引4(4!==2)→凭据不匹配立即取消/归中-1000/清空swipe→随后旧松手不再导航，保持5/5、navs仅[1]", async () => {
+    const harn = createR3WebHarness();
+    const r = await harn.mount(1);
+    try {
+      const root = r.root;
+      const stage = () => one(root, "qa-image-lightbox-stage");
+      const counter = () => textOf(one(root, "qa-image-lightbox-counter-text"));
+      const trackX = () => flatTransform(flatStyle(one(root, "qa-image-lightbox-track"))).translateX;
+      expect(counter()).toBe("2 / 5");
+      // First full left drag release => pending +1 animation.
+      await act(async () => {
+        stage().props.onStartShouldSetResponderCapture(responderEvent(400, 300));
+        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(320, 300))).toBe(true);
+        stage().props.onResponderGrant(responderEvent(320, 300));
+        stage().props.onResponderMove(responderEvent(320, 300));
+        stage().props.onResponderRelease(responderEvent(320, 300));
+      });
+      await harn.tick(50);
+      // Same-tick race: second drag grant flushes pending +1 (expected target index 2), but parent's onNavigate handler
+      // also forces index 4 in that same state batch. The one-shot credential (target 2) must NOT authorize index 4.
+      harn.setOverrideNextNav(4);
+      await act(async () => {
+        stage().props.onStartShouldSetResponderCapture(responderEvent(400, 300));
+        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(300, 300))).toBe(true);
+        stage().props.onResponderGrant(responderEvent(300, 300));
+      });
+      await actFlush(12);
+      expect(harn.nav.mock.calls.map(call => call[0]), "flush itself synchronously committed the first +1").toEqual([1]);
+      expect(counter(), "parent forced zero-based index4 => 5/5, overriding expected handoff index2").toBe("5 / 5");
+      expect(trackX(), "mismatched credential must immediately recenter track and clear active swipe offset").toBe(-1000);
+      expect(harn.rafSize).toBe(0);
+      // Subsequent release/move of the second drag must not navigate beyond the forced 5/5.
+      await act(async () => { stage().props.onResponderRelease(responderEvent(300, 300)); });
+      await harn.tick(350);
+      await actFlush();
+      expect(harn.nav.mock.calls.map(call => call[0])).toEqual([1]);
+      expect(counter()).toBe("5 / 5");
+      expect(trackX()).toBe(-1000);
+      expect(harn.rafSize).toBe(0);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
   });
 });
