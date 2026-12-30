@@ -6,7 +6,9 @@ import { sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts"
 /**
  * 服务端原文 → 客户端展示块（纯函数）。
  * 原文 Markdown 不被摘要/改写：仅在图片语法位置拆出 image 块，其余文字原样保留；
- * 每主题最多 16 个 image 引用，超出后保留原文文本。imgRef 为不透明短令牌，客户端永不见路径。
+ * R244：图片展示预算按「单轮」独立计算——单轮最多 16 个 image 引用，超出及远程/HTML 图一律
+ * 纯文本安全占位；不同轮次互不共享预算，任意轮次切片/分页/已读水位推进都不改变同一轮的
+ * blocks/blockIndex/imgRef/imageSources。imgRef 为不透明短令牌，客户端永不见路径。
  */
 
 export type ImageBlockSource =
@@ -24,7 +26,12 @@ export interface RenderTopicResult {
   imageSources: RenderedImageSource[];
 }
 
-const MAX_IMAGES_PER_TOPIC = 16;
+/**
+ * R244：单轮最多 16 个 image 块。预算严格限定在单个 renderArchivedRound 调用内部：
+ * 超出预算的本地图、远程/非白名单 Markdown 图与原始 HTML 图片一律降级为纯文本安全占位，
+ * 完整保持 R145-r2 D11「展示预算与安全净化解耦」（预算耗尽也必须净化危险语法）。
+ */
+export const MAX_IMAGES_PER_ROUND = 16;
 const RASTER_EXT_RE = /\.(?:png|jpe?g|gif|webp)$/i;
 
 function isRasterPath(pathValue: string): boolean {
@@ -446,7 +453,7 @@ function appendMarkdownText(ctx: RenderContext, role: "user" | "assistant", raw:
     if (ev.kind === "markdown" && ev.eligible && ctx.imageBudget.remaining > 0) {
       appendImageBlock(ctx, role, ev.alt.trim().length > 0 ? ev.alt.trim() : "图片", { kind: "path", dest: ev.dest });
     } else {
-      // 远程/非本机栅格 Markdown 图、原始 HTML <img>、以及 16 图展示预算耗尽后的本地图：
+      // 远程/非本机栅格 Markdown 图、原始 HTML <img>、以及本轮 16 图展示预算耗尽后的本地图：
       // 一律替换为纯文本安全占位，绝不让原始危险语法泄漏给 Markdown 渲染器。
       pushPlaceholder(ev.alt);
     }
@@ -472,14 +479,20 @@ function actionBlock(part: NonNullable<ArchivedRound["user"][number]>, cards: Re
   };
 }
 
-/** 渲染单个归档回合；blocks 下标即图像 RPC 的位置（服务端据此重新校验，不信任客户端路径）。 */
+/**
+ * 渲染单个归档回合；blocks 下标即图像 RPC 的位置（服务端据此重新校验，不信任客户端路径）。
+ * R244 + R245-r2/O1：函数内部固定新建全新单轮独立预算 `const imageBudget = { remaining: MAX_IMAGES_PER_ROUND }`，
+ * 不再对外暴露任何可变 imageBudget 参数，从类型签名上永久杜绝跨轮共享预算回潮。
+ * 本函数对 (agentId, topicId, round, cards) 100% 引用透明：不读取也不修改任何跨轮/跨调用状态，
+ * 任意调用顺序、轮次切片、分页或已读水位推进都产出逐字段相同的 rendered/sources。
+ */
 export function renderArchivedRound(
   agentId: string,
   topicId: string,
   round: ArchivedRound,
   cards: Readonly<Record<string, StoredChoiceCard>> | undefined,
-  imageBudget: { remaining: number },
 ): { rendered: QaRenderedRound; sources: RenderedImageSource[] } {
+  const imageBudget = { remaining: MAX_IMAGES_PER_ROUND };
   const ctx: RenderContext = { agentId, topicId, turnId: round.turnId, blocks: [], sources: [], imageBudget };
   for (const part of round.user) {
     if (part.userAction) {
@@ -515,8 +528,12 @@ export function renderArchivedRound(
   };
 }
 
+/**
+ * 渲染整条归档话题：R244 对每个 round 独立调用 renderArchivedRound（各自默认全新单轮预算），
+ * 不再向各轮传递跨轮共享的可变 imageBudget。get_topic 可见轮次切片与 imageRead 单轮读取因此共用
+ * 同一个纯渲染函数与同一预算口径。
+ */
 export function renderArchivedTopic(topic: ArchivedTopic, cards: Readonly<Record<string, StoredChoiceCard>> | undefined): RenderTopicResult {
-  const imageBudget = { remaining: MAX_IMAGES_PER_TOPIC };
   const rounds: QaRenderedRound[] = [];
   const imageSources: RenderedImageSource[] = [];
   const ordered = [...topic.rounds].sort((a, b) => {
@@ -525,7 +542,8 @@ export function renderArchivedTopic(topic: ArchivedTopic, cards: Readonly<Record
     return (ai < 0 ? Number.MAX_SAFE_INTEGER : ai) - (bi < 0 ? Number.MAX_SAFE_INTEGER : bi);
   });
   for (const round of ordered) {
-    const { rendered, sources } = renderArchivedRound(topic.agentId, topic.topicId, round, cards, imageBudget);
+    // R244：每轮独立预算（函数内部固定新建，无任何可变外部参数），单轮渲染引用透明。
+    const { rendered, sources } = renderArchivedRound(topic.agentId, topic.topicId, round, cards);
     rounds.push(rendered);
     imageSources.push(...sources);
   }

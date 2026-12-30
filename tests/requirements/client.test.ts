@@ -596,7 +596,7 @@ describe("RequirementPanel 轨道面板契约", () => {
     ]);
     expect(props.close).not.toHaveBeenCalled();
     const after = renderPanel(props, false);
-    expect(texts(after)).toContain("需求");
+    expect(texts(after)).toContain("R1 需求");
   });
 
   it("清理到仅剩 1 条有效需求：R233 立即调用 close 关闭面板（桌面与 compact 一致），绝不留下悬空弹层", async () => {
@@ -874,7 +874,7 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     return kids.some((k: any) => k && k.type === Pressable && String(k.props?.accessibilityLabel ?? "").startsWith(`${id} `));
   })!;
 
-  it("折叠态（派单169 R66；R71 精简；R174 实时副行）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据/可见 R 前缀", () => {
+  it("折叠态（派单169 R66；R71 精简；R174 实时副行；R243 行首编号）：每行恰 1 个手风琴 Pressable，只列 [状态图标 + 行首编号内联标题]（活跃行另有唯一二级副行），不画小/中/大徽标与「还差：…」也不渲染元信息 View；无备注/关单按钮/隐藏依据", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     expect(pressables(tree)).toHaveLength(items.length);
     expect(pressables(tree).every(el => el.props.accessibilityRole === "button")).toBe(true);
@@ -882,25 +882,34 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     const all = texts(tree);
     // 新排序：进行中 R2 → 待办 R1/R5/R6 → 待确认 R7 → 已完成 R3 → 已取消 R4。
     // R71：不画默认「中」徽标/「还差：未填写」/大小/remaining；R174：活跃行（R2/R1/R5/R6/R7）第二行显示本地静态降级副文案，
-    // 已关闭行 R3/R4 仍只有标题。副行不是 wrap 元信息 View，也没有任何按钮。
+    // 已关闭行 R3/R4 仍只有标题；R243：每个标题 <Text> 行首内联轻量编号（外层完整文本「R1 标题」+ 嵌套编号 Text「R1 」）。
+    // 副行不是 wrap 元信息 View，也没有任何按钮。
     expect(all).toEqual([
-      "进行中需求",
+      "R2 进行中需求",
+      "R2 ",
       "已开工 · 暂未派单",
-      "待办需求",
+      "R1 待办需求",
+      "R1 ",
       "待排期",
-      "正文与标题相同",
+      "R5 正文与标题相同",
+      "R5 ",
       "待排期",
-      "空白正文",
+      "R6 空白正文",
+      "R6 ",
       "待排期",
-      "待确认需求",
+      "R7 待确认需求",
+      "R7 ",
       "等你确认",
-      "已完成需求",
-      "已取消需求",
+      "R3 已完成需求",
+      "R3 ",
+      "R4 已取消需求",
+      "R4 ",
     ]);
     expect(tree.filter(el => el.type === View && el.props.style?.flexDirection === "row" && el.props.style?.flexWrap === "wrap")).toHaveLength(0);
     expect(all).not.toContain("中");
     expect(all.some(t => t.includes("还差：") || t.includes("未填写"))).toBe(false);
-    expect(all.some(t => /^R\d/.test(t))).toBe(false);
+    // R243：行首轻量编号可见且与标题内联（外层完整标题 + 同一 <Text> 内嵌套编号）。
+    expect(all.filter(t => /^R\d+ /.test(t))).toHaveLength(items.length * 2);
     expect(all.some(t => t.includes("最新合并要求正文"))).toBe(false);
     expect(all.some(t => t.includes("变更："))).toBe(false);
     expect(all.some(t => t.includes("用户撤销"))).toBe(false);
@@ -968,18 +977,32 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
   it("标题字重全部 400；待办 foregroundMuted、进行中 foreground、已完成/已取消 foregroundMuted + opacity 0.6 + 删除线；无截断", () => {
     const tree = collect(RequirementCard({ items, theme }), [], true);
     for (const el of tree.filter(el => el.type === Text)) {
+      if (typeof el.props.testID === "string" && el.props.testID.startsWith("requirement-title-id-")) {
+        // R243：行首轻量编号次色等宽，无独立行高/截断。
+        expect(el.props.style.color).toBe(theme.colors.foregroundMuted);
+        expect(el.props.style.fontVariant).toEqual(["tabular-nums"]);
+        expect(el.props.numberOfLines).toBeUndefined();
+        continue;
+      }
       expect(el.props.style.fontWeight).toBe("400");
-      expect(el.props.numberOfLines).toBeUndefined();
+      if (el.props.numberOfLines !== undefined) {
+        // R243：仅「等 Rxxx」等副行单行尾部省略；标题 <Text> 仍不截断自然折行。
+        expect(el.props.numberOfLines).toBe(1);
+        expect(el.props.ellipsizeMode).toBe("tail");
+        expect(el.props.style.textOverflow).toBe("ellipsis");
+      } else {
+        expect(el.props.style.textOverflow).toBeUndefined();
+      }
     }
-    expect(titleOf(tree, "待办需求").props.style.color).toBe(theme.colors.foregroundMuted);
-    expect(titleOf(tree, "待办需求").props.style.opacity).toBeUndefined();
-    expect(titleOf(tree, "待办需求").props.style.textDecorationLine).toBe("none");
-    expect(titleOf(tree, "进行中需求").props.style.color).toBe(theme.colors.foreground);
-    expect(titleOf(tree, "进行中需求").props.style.textDecorationLine).toBe("none");
-    expect(titleOf(tree, "待确认需求").props.style.color).toBe(theme.colors.foreground);
-    expect(titleOf(tree, "待确认需求").props.style.opacity).toBeUndefined();
-    expect(titleOf(tree, "待确认需求").props.style.textDecorationLine).toBe("none");
-    for (const t of ["已完成需求", "已取消需求"]) {
+    expect(titleOf(tree, "R1 待办需求").props.style.color).toBe(theme.colors.foregroundMuted);
+    expect(titleOf(tree, "R1 待办需求").props.style.opacity).toBeUndefined();
+    expect(titleOf(tree, "R1 待办需求").props.style.textDecorationLine).toBe("none");
+    expect(titleOf(tree, "R2 进行中需求").props.style.color).toBe(theme.colors.foreground);
+    expect(titleOf(tree, "R2 进行中需求").props.style.textDecorationLine).toBe("none");
+    expect(titleOf(tree, "R7 待确认需求").props.style.color).toBe(theme.colors.foreground);
+    expect(titleOf(tree, "R7 待确认需求").props.style.opacity).toBeUndefined();
+    expect(titleOf(tree, "R7 待确认需求").props.style.textDecorationLine).toBe("none");
+    for (const t of ["R3 已完成需求", "R4 已取消需求"]) {
       expect(titleOf(tree, t).props.style.color).toBe(theme.colors.foregroundMuted);
       expect(titleOf(tree, t).props.style.opacity).toBe(0.6);
       expect(titleOf(tree, t).props.style.textDecorationLine).toBe("line-through");
@@ -988,23 +1011,23 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
 
   it("标题字号跟随 theme.fontSize.base，行高 round(base*1.4)；旧宿主兜底手机 15 / 桌面 14；大小字体等比缩放", () => {
     const single = [item({ id: "R1", title: "待办需求" })];
-    const desktopTitle = titleOf(collect(RequirementCard({ items: single, theme }), [], true), "待办需求");
-    const compactTitle = titleOf(collect(RequirementCard({ items: single, theme, compact: true }), [], true), "待办需求");
+    const desktopTitle = titleOf(collect(RequirementCard({ items: single, theme }), [], true), "R1 待办需求");
+    const compactTitle = titleOf(collect(RequirementCard({ items: single, theme, compact: true }), [], true), "R1 待办需求");
     expect(desktopTitle.props.style.fontSize).toBe(14);
     expect(compactTitle.props.style.fontSize).toBe(14);
     expect(desktopTitle.props.style.lineHeight).toBe(20);
     expect(compactTitle.props.style.lineHeight).toBe(20);
-    const fallbackCompact = titleOf(collect(RequirementCard({ items: single, theme: { colors: theme.colors } as any, compact: true }), [], true), "待办需求");
-    const fallbackDesktop = titleOf(collect(RequirementCard({ items: single, theme: { colors: theme.colors } as any }), [], true), "待办需求");
+    const fallbackCompact = titleOf(collect(RequirementCard({ items: single, theme: { colors: theme.colors } as any, compact: true }), [], true), "R1 待办需求");
+    const fallbackDesktop = titleOf(collect(RequirementCard({ items: single, theme: { colors: theme.colors } as any }), [], true), "R1 待办需求");
     expect(fallbackCompact.props.style.fontSize).toBe(15);
     expect(fallbackCompact.props.style.lineHeight).toBe(21);
     expect(fallbackDesktop.props.style.fontSize).toBe(14);
     const scaled = { ...theme, fontSize: { sm: 15, base: 18, lg: 22 } };
-    const scaledTitle = titleOf(collect(RequirementCard({ items: single, theme: scaled, compact: true }), [], true), "待办需求");
+    const scaledTitle = titleOf(collect(RequirementCard({ items: single, theme: scaled, compact: true }), [], true), "R1 待办需求");
     expect(scaledTitle.props.style.fontSize).toBe(18);
     expect(scaledTitle.props.style.lineHeight).toBe(25);
     const small = { ...theme, fontSize: { base: 9 } };
-    const smallTitle = titleOf(collect(RequirementCard({ items: single, theme: small, compact: true }), [], true), "待办需求");
+    const smallTitle = titleOf(collect(RequirementCard({ items: single, theme: small, compact: true }), [], true), "R1 待办需求");
     expect(smallTitle.props.style.fontSize).toBe(9);
     expect(smallTitle.props.style.lineHeight).toBe(13);
   });
@@ -1051,8 +1074,14 @@ describe("RequirementCard 轨道行渲染（折叠态视觉契约）", () => {
     const rowIds = tree.filter(el => el.props?.accessibilityRole === "button").map(el => String(el.props.accessibilityLabel).split(" ")[0]);
     // 派单169 R66：同为默认 medium，可推进的已开始 R3、待办 R1 在前，等用户 R5 在后，已结束沉底。
     expect(rowIds).toEqual(["R3", "R1", "R5", "R2", "R4"]);
-    // R71：不画大小/还差元信息；R174：活跃三条各带一行本地静态降级副文案，已关闭两条只有标题。
-    expect(texts(tree)).toEqual(["进行中", "已开工 · 暂未派单", "待办", "待排期", "待确认", "等你确认", "已完成", "已取消"]);
+    // R71：不画大小/还差元信息；R174：活跃三条各带一行本地静态降级副文案，已关闭两条只有标题；R243：行首内联编号。
+    expect(texts(tree)).toEqual([
+      "R3 进行中", "R3 ", "已开工 · 暂未派单",
+      "R1 待办", "R1 ", "待排期",
+      "R5 待确认", "R5 ", "等你确认",
+      "R2 已完成", "R2 ",
+      "R4 已取消", "R4 ",
+    ]);
     expect(tree.filter(el => el.type === View && el.props.style?.flexDirection === "row" && el.props.style?.flexWrap === "wrap")).toHaveLength(0);
     const dividers = tree.filter(el => el.type === View && el.props.style?.height === 1);
     expect(dividers).toHaveLength(1);

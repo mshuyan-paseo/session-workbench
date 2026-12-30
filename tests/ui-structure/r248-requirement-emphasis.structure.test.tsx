@@ -145,22 +145,35 @@ test("R248 结构：标题 **关键词** 纯内联高亮——未完成项 accen
       expect(blocks.length).toBeGreaterThanOrEqual(1);
       return blocks[0]!;
     };
-    expect(rowTexts(tree, "R1")[0]).toBe("修复登录闪退");
-    expect(rowTexts(tree, "R2")[0]).toBe("导出周报并核对格式");
-    expect(rowTexts(tree, "R3")[0]).toBe("普通需求");
-    expect(rowTexts(tree, "R4")[0]).toBe("清理旧缓存");
-    expect(rowTexts(tree, "R5")[0]).toBe("下线旧入口");
+    // R243 × R248：标题外层 <Text> 同时承载行首轻量编号与高亮标题，纯文本为「Rxxx 标题」。
+    expect(rowTexts(tree, "R1")[0]).toBe("R1 修复登录闪退");
+    expect(rowTexts(tree, "R2")[0]).toBe("R2 导出周报并核对格式");
+    expect(rowTexts(tree, "R3")[0]).toBe("R3 普通需求");
+    expect(rowTexts(tree, "R4")[0]).toBe("R4 清理旧缓存");
+    expect(rowTexts(tree, "R5")[0]).toBe("R5 下线旧入口");
     for (const id of ["R1", "R2", "R3", "R4", "R5"]) {
       expect(rowTexts(tree, id).join("\n"), `${id} 不得出现裸 **`).not.toContain("**");
     }
 
-    // 普通标题不产生额外嵌套 Text 元素（保持 R71 极简结构）；高亮标题在普通片段上仍是原始字符串。
+    // 普通标题不产生高亮嵌套 Text（保持 R71 极简结构 + R243 行首编号）；高亮标题在普通片段上仍是原始字符串。
+    for (const [id, prefix] of [["R1", "R1 "], ["R2", "R2 "], ["R3", "R3 "], ["R4", "R4 "], ["R5", "R5 "]] as const) {
+      let idNode: JsonNode | null = null;
+      walk(rowButton(tree, id), node => {
+        if (!idNode && node.type === "Text" && node.props?.testID === `requirement-title-id-${id}`) idNode = node;
+      });
+      expect(idNode, `${id} 行首 R243 编号节点`).toBeTruthy();
+      expect(textContent(idNode)).toBe(prefix);
+      expect((idNode as unknown as JsonNode).props.style).toEqual({ color: colors.foregroundMuted, fontVariant: ["tabular-nums"] });
+    }
     let plainTitleOuter: JsonNode | null = null;
     walk(rowButton(tree, "R3"), node => {
-      if (!plainTitleOuter && node.type === "Text" && node.props?.testID === undefined && textContent(node) === "普通需求") plainTitleOuter = node;
+      if (!plainTitleOuter && node.type === "Text" && node.props?.testID === undefined && textContent(node) === "R3 普通需求") plainTitleOuter = node;
     });
     expect(plainTitleOuter).toBeTruthy();
-    expect((plainTitleOuter as unknown as JsonNode).children).toEqual(["普通需求"]);
+    expect((plainTitleOuter as unknown as JsonNode).children).toEqual([
+      expect.objectContaining({ type: "Text", props: expect.objectContaining({ testID: "requirement-title-id-R3" }) }),
+      "普通需求",
+    ]);
     expect(JSON.stringify(rowButton(tree, "R3"))).not.toContain(MARK_TEST_ID);
     const r1Marks = markHits(rowButton(tree, "R1"));
     expect(r1Marks).toHaveLength(1);
@@ -318,5 +331,48 @@ test("R248 结构：展开区去内部调度术语——总目标、暂缓等待
     expect(danglingTexts.some(text => text.startsWith("等待 R404"))).toBe(false);
     await unmountStructure(renderDangling);
     await unmountStructure(renderEmptyTarget);
+  }
+});
+
+test("R248 × R243 合并回归：行首编号与高亮标题同行共存，折叠等待副行带目标标题且去星号，展开等待行同样去星号", async () => {
+  const items = [
+    item({ id: "R1", title: "修复**登录**闪退", status: "pending" }),
+    item({ id: "R2", title: "导出**对账表**", status: "pending", blockedBy: [{ id: "R1", evidence: "接口 refreshSession 修复后才能联调" }] }),
+    item({ id: "R3", title: "清理**旧缓存**", status: "in_progress", blockedBy: [{ id: "R2", evidence: "等对账表字段定稿" }] }),
+  ];
+  for (const compact of [false, true]) {
+    const renderer = await renderCard(items, { compact, expandedId: "R2" });
+    const tree = renderer.toJSON() as JsonNode;
+    assertCleanStructure(tree);
+
+    // 行首编号：R243 轻量次色等宽内联 <Text>，与标题同处一个外层标题 <Text>，不另起行/块。
+    for (const [id, titleOuterText, keyword] of [["R1", "R1 修复登录闪退", "登录"], ["R2", "R2 导出对账表", "对账表"], ["R3", "R3 清理旧缓存", "旧缓存"]] as const) {
+      const rowMarks = markHits(rowButton(tree, id));
+      expect(rowMarks.map(hit => textContent(hit.node)), `${id} 标题仍只高亮关键词`).toEqual([keyword]);
+      const outer = rowMarks[0]!.ancestors[rowMarks[0]!.ancestors.length - 1]!;
+      expect(outer.type).toBe("Text");
+      expect(textContent(outer)).toBe(titleOuterText);
+      const children = outer.children ?? [];
+      const idNode = children[0];
+      expect(typeof idNode).not.toBe("string");
+      if (typeof idNode !== "string") {
+        expect(idNode.props.testID).toBe(`requirement-title-id-${id}`);
+        expect(textContent(idNode)).toBe(`${id} `);
+        expect(idNode.props.style).toEqual({ color: colors.foregroundMuted, fontVariant: ["tabular-nums"] });
+      }
+      expect(rowMarks[0]!.node.props.style).toEqual({ color: colors.accent, fontWeight: "600" });
+      expect(rowTexts(tree, id).join("\n")).not.toContain("**");
+    }
+
+    // R243 折叠副行：带被等目标标题，且目标标题内成对 ** 已由共享派生函数去星号；展开等待行同样去星号。
+    expect(rowTexts(tree, "R2")[0]).toBe("R2 导出对账表");
+    expect(rowTexts(tree, "R2")).toContain("等 R1 · 修复登录闪退");
+    expect(rowTexts(tree, "R3")[0]).toBe("R3 清理旧缓存");
+    expect(rowTexts(tree, "R3")).toContain("等 R2 · 导出对账表");
+    expect(rowTexts(tree, "R2")).toContain("等待 R1「修复登录闪退」：接口 refreshSession 修复后才能联调");
+    expect(rowTexts(tree, "R2").join("\n")).not.toContain("**");
+    expect(rowTexts(tree, "R3").join("\n")).not.toContain("**");
+    expect(String(rowButton(tree, "R2").props.accessibilityLabel)).toBe("R2 导出对账表，待办");
+    await unmountStructure(renderer);
   }
 });

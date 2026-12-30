@@ -402,21 +402,27 @@ export function selectSupersedeCardIdsForBatchSubmit<T extends { cardId: string;
 export interface QaSendDisabledReasonInput {
   readonly sendDisabled: boolean;
   readonly busy: "send" | "read" | null;
-  readonly pendingCards: readonly Pick<StoredChoiceCard, "mode">[];
+  /** R242：需读取 allowNote 以决定禁用提示是否应告知可改填补充说明（缺省按允许备注口径，与客户端 allowNote !== false 一致）。 */
+  readonly pendingCards: readonly (Pick<StoredChoiceCard, "mode"> & { readonly allowNote?: boolean })[];
   readonly filledPendingCount: number;
   readonly hasText: boolean;
   readonly hasImages: boolean;
   readonly hasAnnotations: boolean;
 }
 
-/** R195 seq70：底栏「发送」处于禁用态时的无障碍原因（供 accessibilityHint 与 Web aria-description 共用）。 */
+/**
+ * R195 seq70 + R242：底栏「发送」处于禁用态时的无障碍原因（供 accessibilityHint 与 Web aria-description 共用）。
+ * R242：submit 类草稿在 allowNote !== false 且补充说明非空时已由 ChoiceCardSurface 记为 filled=true（零勾选也放行），
+ * 因此这里 filledPendingCount>0 时不会给出禁用原因；仅在双空等仍禁用场景输出提示，并对允许备注的卡明确提示「或填写补充说明」。
+ */
 export function deriveQaSendDisabledReason(input: QaSendDisabledReasonInput): string | undefined {
   if (!input.sendDisabled || input.busy !== null) return undefined;
   if (input.pendingCards.length > 0 && input.filledPendingCount === 0 && !input.hasText && !input.hasImages && !input.hasAnnotations) {
     const modes = new Set(input.pendingCards.map(card => card.mode ?? "multi"));
-    if (modes.size === 1 && modes.has("single")) return "请选择一个选项后再提交";
+    const noteAllowed = input.pendingCards.some(card => card.allowNote !== false);
+    if (modes.size === 1 && modes.has("single")) return noteAllowed ? "请选择一个选项或填写补充说明后再提交" : "请选择一个选项后再提交";
     if (modes.size === 1 && modes.has("text")) return "请输入回答或选择推荐答案后再提交";
-    return "请至少勾选一项后再提交";
+    return noteAllowed ? "请至少勾选一项或填写补充说明后再提交" : "请至少勾选一项后再提交";
   }
   return "请输入追问内容或添加图片后再发送";
 }

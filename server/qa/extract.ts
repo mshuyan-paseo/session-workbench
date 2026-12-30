@@ -241,15 +241,77 @@ export function stripInjectedNoise(rawText: string, options: { messageId?: strin
   return { text, changed, hasRealContent: true };
 }
 
-const CHOICE_FENCE_RE = /<session-workbench-choices submitted>\s*([\s\S]*?)\s*<\/session-workbench-choices>/;
+interface ChoiceTextRange { start: number; end: number }
 
-/** 解析用户点击选择产生的机器回传围栏为结构化 userAction（不把围栏当正文）。 */
-export function parseChoiceSubmitFence(rawText: string): ExtractedUserAction | null {
-  if (typeof rawText !== "string") return null;
-  const m = CHOICE_FENCE_RE.exec(rawText);
-  if (!m) return null;
+function choiceLineBoundsAt(text: string, start: number): { end: number; next: number } {
+  let end = start;
+  while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end += 1;
+  let next = end;
+  if (next < text.length && text[next] === "\r" && text[next + 1] === "\n") next += 2;
+  else if (next < text.length) next += 1;
+  return { end, next };
+}
+
+function isEscapedBacktick(text: string, index: number): boolean {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+
+/**
+ * R145-r2 D4 + R2 F-01：识别围栏代码块与行内反引号区间（与 render.ts 的代码区间算法同口径），
+ * 代码里的字面提交标签绝不参与真实围栏解析/剥离。
+ */
+function findChoiceCodeRanges(text: string): ChoiceTextRange[] {
+  const ranges: ChoiceTextRange[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const bounds = choiceLineBoundsAt(text, pos);
+    const lineEnd = bounds.end;
+    const nextPos = bounds.next;
+    const line = text.slice(pos, lineEnd);
+    const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    const validFence = fence !== null && (fence[1]![0] !== "`" || !line.slice(fence[0].length).includes("`"));
+    if (fence && validFence) {
+      const marker = fence[1]!;
+      const closeRe = new RegExp(`^[ \\t]{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}[ \\t]*$`);
+      let scan = nextPos;
+      let end = text.length;
+      while (scan < text.length) {
+        const scanBounds = choiceLineBoundsAt(text, scan);
+        if (closeRe.test(text.slice(scan, scanBounds.end))) { end = scanBounds.next; break; }
+        scan = scanBounds.next;
+      }
+      ranges.push({ start: pos, end });
+      pos = end;
+      continue;
+    }
+    let j = pos;
+    while (j < lineEnd) {
+      if (text[j] !== "`") { j += 1; continue; }
+      if (isEscapedBacktick(text, j)) { j += 1; continue; }
+      let openLen = 0;
+      while (j + openLen < lineEnd && text[j + openLen] === "`") openLen += 1;
+      let k = j + openLen;
+      let closeAt = -1;
+      while (k < lineEnd) {
+        if (text[k] !== "`") { k += 1; continue; }
+        let run = 0;
+        while (k + run < lineEnd && text[k + run] === "`") run += 1;
+        if (run === openLen) { closeAt = k + run; break; }
+        k += run;
+      }
+      if (closeAt > 0) { ranges.push({ start: j, end: closeAt }); j = closeAt; }
+      else j += openLen;
+    }
+    pos = nextPos;
+  }
+  return ranges;
+}
+
+function parseChoiceFencePayload(raw: string): ExtractedUserAction | null {
   let parsed: unknown;
-  try { parsed = JSON.parse(m[1]!); } catch { return null; }
+  try { parsed = JSON.parse(raw); } catch { return null; }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const rec = parsed as Record<string, unknown>;
   if (typeof rec.action !== "string" || rec.action.length === 0) return null;
@@ -257,6 +319,193 @@ export function parseChoiceSubmitFence(rawText: string): ExtractedUserAction | n
   const note = typeof rec.note === "string" && rec.note.length > 0 ? rec.note : undefined;
   const cardId = typeof rec.cardId === "string" && rec.cardId.length > 0 ? rec.cardId : undefined;
   return { ...(cardId !== undefined ? { cardId } : {}), action: rec.action, selectedIds, ...(note !== undefined ? { note } : {}) };
+}
+
+const CHOICE_SUBMIT_OPEN_TAG = "<session-workbench-choices submitted>";
+const CHOICE_SUBMIT_CLOSE_TAG = "</session-workbench-choices>";
+const MAX_CHOICE_JSON_DEPTH = 32;
+
+// R4 F-01-R3：RFC 8259 外层 JSON 词法允许字符（字符串内的 `<`/`>`/反引号/花括号等不受此表限制）。
+// 允许空白仅 \t \n \r 空格；其余非结构/非数字/非字面量字符（含 `<`、`>`、反引号、反斜杠、控制字符、非 ASCII）即刻快速失败。
+const CHOICE_JSON_OUTER_CHAR = new Uint8Array(128);
+for (const ch of "{}[]:,\"-+.0123456789eEtrufalsn\t\n\r ") CHOICE_JSON_OUTER_CHAR[ch.charCodeAt(0)] = 1;
+
+function skipChoiceWhitespace(rawText: string, index: number): number {
+  let pos = index;
+  while (pos < rawText.length && /\s/.test(rawText[pos]!)) pos += 1;
+  return pos;
+}
+
+/** findChoiceCodeRanges 已按 start 单调产出；此处 O(M) 合并重叠/相邻区间，保证有序非重叠供二分使用。 */
+function normalizeChoiceCodeRanges(ranges: readonly ChoiceTextRange[]): ChoiceTextRange[] {
+  const merged: ChoiceTextRange[] = [];
+  for (const range of ranges) {
+    if (range.end <= range.start) continue;
+    const last = merged[merged.length - 1];
+    if (last && range.start <= last.end) {
+      if (range.end > last.end) last.end = range.end;
+    } else {
+      merged.push({ start: range.start, end: range.end });
+    }
+  }
+  return merged;
+}
+
+/** 在有序非重叠代码区间中二分定位包含 index 的区间；无则 null。O(log M)。 */
+function choiceCodeRangeAt(ranges: readonly ChoiceTextRange[], index: number): ChoiceTextRange | null {
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const range = ranges[mid]!;
+    if (range.start <= index) {
+      if (index < range.end) return range;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return null;
+}
+
+interface ChoiceJsonScanOutcome {
+  /** 对应闭合 `}` 下标；失败为 -1。 */
+  closeIndex: number;
+  /** 扫到 scanLimit 仍处于字符串内时，当前未闭合字符串的起始引号下标。 */
+  unterminatedStringAt?: number;
+}
+
+/**
+ * R3 F-01-R2 + R4 F-01-R3：严格线性单次扫描的标准 JSON 词法边界扫描（最终仍由 JSON.parse 做完整语法/值校验）。
+ *  - 字符串内允许闭标签/开标签/{/}/反引号/\" / \\ 等任意 >0x1F 字符；未转义控制字符立即失败；
+ *  - 字符串外仅允许 RFC 8259 词法字符，遇 `<`/`>`/反引号等立即返回 -1（重复 `{"x":` 仅扫 5 字符即停）；
+ *  - 追踪 {} / [] 嵌套总深度，超过 MAX_CHOICE_JSON_DEPTH 立即失败，杜绝 `{{{{...` 长扫；
+ *  - 扫描上界严格为 scanLimit（最后一个闭标签起点），扫到上界仍 inString 时报告未闭合引号位置，供调用方记忆避免二次长扫。
+ */
+function scanChoiceJsonObjectClose(rawText: string, openBraceIndex: number, scanLimit: number): ChoiceJsonScanOutcome {
+  if (rawText[openBraceIndex] !== "{") return { closeIndex: -1 };
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  for (let index = openBraceIndex; index < scanLimit; index += 1) {
+    const code = rawText.charCodeAt(index);
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        // RFC 8259：转义后也不允许原始控制字符（如反斜杠后紧跟原始换行）。
+        if (code < 0x20) return { closeIndex: -1 };
+        continue;
+      }
+      if (code === 0x5c) { escaped = true; continue; }
+      if (code === 0x22) { inString = false; stringStart = -1; continue; }
+      if (code < 0x20) return { closeIndex: -1 };
+      continue;
+    }
+    if (code === 0x22) { inString = true; stringStart = index; continue; }
+    if (code === 0x7b || code === 0x5b) {
+      depth += 1;
+      if (depth > MAX_CHOICE_JSON_DEPTH) return { closeIndex: -1 };
+      continue;
+    }
+    if (code === 0x7d || code === 0x5d) {
+      if (depth === 0) return { closeIndex: -1 };
+      depth -= 1;
+      if (depth === 0) return code === 0x7d ? { closeIndex: index } : { closeIndex: -1 };
+      continue;
+    }
+    if (code >= 128 || CHOICE_JSON_OUTER_CHAR[code] !== 1) return { closeIndex: -1 };
+  }
+  if (inString) return { closeIndex: -1, unterminatedStringAt: stringStart };
+  return { closeIndex: -1 };
+}
+
+/**
+ * R2 F-01 + R3 F-01-R2 + R4 F-01-R3：确定性全局按序解析一条消息内的全部真实提交围栏，严格 O(N)。
+ * 弃用非贪婪闭合正则：从每个开标签后定位 `{`，按 JSON 词法状态机找对应闭合 `}`，再要求跳过空白后精确紧跟闭标签，
+ * 对对象切片执行 JSON.parse + 合法提交字段校验。note 内嵌闭标签/开标签/反引号/换行/转义引号均不会提前截断。
+ * R145-r2 D4：开标签位于代码保护区，或整段围栏完全落在代码区间内时跳过；损坏候选只前进到开标签之后，不牵连后续合法围栏。
+ * 性能：先取 lastCloseTag 作为硬上界（不存在闭标签零扫描直接返回）；损坏 JSON 快速失败；未闭合字符串位置记忆后跳过其后的
+ * 候选（该引号后到上界无未转义引号，不可能存在任何合法 JSON 动作）；代码保护判定用合并区间二分 O(log M)，杜绝 O(N²) 重扫。
+ */
+function parseChoiceSubmitFenceRanges(rawText: string): { actions: ExtractedUserAction[]; ranges: ChoiceTextRange[] } {
+  const actions: ExtractedUserAction[] = [];
+  const ranges: ChoiceTextRange[] = [];
+  if (typeof rawText !== "string" || rawText.length === 0) return { actions, ranges };
+  const lastCloseTag = rawText.lastIndexOf(CHOICE_SUBMIT_CLOSE_TAG);
+  if (lastCloseTag < 0) return { actions, ranges };
+  const codeRanges = normalizeChoiceCodeRanges(findChoiceCodeRanges(rawText));
+  let cursor = 0;
+  let unterminatedStringFrom = Number.POSITIVE_INFINITY;
+  while (cursor < lastCloseTag) {
+    const start = rawText.indexOf(CHOICE_SUBMIT_OPEN_TAG, cursor);
+    if (start < 0 || start >= lastCloseTag) break;
+    const openTagEnd = start + CHOICE_SUBMIT_OPEN_TAG.length;
+    // R145-r2 D4：开标签本身落在代码保护区间 → 跳过字面示例。
+    if (choiceCodeRangeAt(codeRanges, start) !== null) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const objectStart = skipChoiceWhitespace(rawText, openTagEnd);
+    if (objectStart >= lastCloseTag || rawText[objectStart] !== "{") {
+      cursor = openTagEnd;
+      continue;
+    }
+    // R4 未闭合记忆：之前的扫描已证明从 q 到 scanLimit 无未转义引号，其后的候选不可能构成含字符串字段的合法 JSON。
+    if (objectStart > unterminatedStringFrom) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const scanned = scanChoiceJsonObjectClose(rawText, objectStart, lastCloseTag);
+    if (scanned.unterminatedStringAt !== undefined) {
+      if (scanned.unterminatedStringAt < unterminatedStringFrom) unterminatedStringFrom = scanned.unterminatedStringAt;
+      cursor = openTagEnd;
+      continue;
+    }
+    const objectClose = scanned.closeIndex;
+    if (objectClose < 0) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const closeTagStart = skipChoiceWhitespace(rawText, objectClose + 1);
+    if (!rawText.startsWith(CHOICE_SUBMIT_CLOSE_TAG, closeTagStart)) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const end = closeTagStart + CHOICE_SUBMIT_CLOSE_TAG.length;
+    // R145-r2 D4：整段候选围栏完全落在代码区间内 → 用户引用的字面示例，绝不解析/剥离。
+    const enclosingCodeRange = choiceCodeRangeAt(codeRanges, start);
+    if (enclosingCodeRange !== null && enclosingCodeRange.end >= end) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const action = parseChoiceFencePayload(rawText.slice(objectStart, objectClose + 1));
+    if (!action) {
+      cursor = openTagEnd;
+      continue;
+    }
+    actions.push(action);
+    ranges.push({ start, end });
+    cursor = end;
+  }
+  return { actions, ranges };
+}
+
+function stripChoiceFenceRanges(rawText: string, ranges: readonly ChoiceTextRange[]): string {
+  if (ranges.length === 0) return rawText;
+  let out = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start < cursor) { cursor = Math.max(cursor, range.end); continue; }
+    out += rawText.slice(cursor, range.start);
+    cursor = range.end;
+  }
+  return out + rawText.slice(cursor);
+}
+
+/** 解析用户点击选择产生的机器回传围栏为结构化 userAction（单段兼容；多段请经 extractTurnContext 全量解析）。 */
+export function parseChoiceSubmitFence(rawText: string): ExtractedUserAction | null {
+  return parseChoiceSubmitFenceRanges(rawText).actions[0] ?? null;
 }
 
 function normalizeImages(raw: unknown): UploadedImageLike[] {
@@ -347,23 +596,27 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
       const messageId = typeof item.messageId === "string" && item.messageId.length > 0 ? item.messageId : undefined;
       const clientMessageId = typeof item.clientMessageId === "string" && item.clientMessageId.length > 0 ? item.clientMessageId : undefined;
       const images = normalizeImages(item.images);
-      const userAction = parseChoiceSubmitFence(rawText) ?? undefined;
+      const parsedFences = parseChoiceSubmitFenceRanges(rawText);
+      const userActions = parsedFences.actions;
       let textCandidate = rawText;
-      if (userAction) {
-        const before = textCandidate.replace(CHOICE_FENCE_RE, "");
+      if (userActions.length > 0) {
+        const before = stripChoiceFenceRanges(textCandidate, parsedFences.ranges);
         // 去掉 buildChoiceSubmitMessage 的机器指引行（不属于人类原文）。
         textCandidate = before.split(/\r?\n/).filter(line => !line.trim().startsWith("用户已在确认卡片上完成选择或回答")).join("\n");
       }
       const noise = stripInjectedNoise(textCandidate, { messageId: messageId ?? clientMessageId });
-      if (userAction) {
+      if (userActions.length > 0) {
         const residual = noise.hasRealContent ? noise.text : "";
+        // 单段围栏保持既有快照形态：残余正文/原始 images/消息 id 与 userAction 同一 part。
         user.push({
           ...(residual.length > 0 ? { text: residual } : {}),
           ...(messageId !== undefined ? { messageId } : {}),
           ...(clientMessageId !== undefined ? { clientMessageId } : {}),
           ...(images.length > 0 ? { images } : {}),
-          userAction,
+          userAction: userActions[0]!,
         });
+        // R2 F-01：同一条批量消息内其余真实提交围栏各自生成独立 userAction 条目，按原围栏顺序输出。
+        for (const userAction of userActions.slice(1)) user.push({ userAction });
       } else if (noise.hasRealContent || images.length > 0) {
         user.push({
           ...(noise.hasRealContent ? { text: noise.text } : {}),

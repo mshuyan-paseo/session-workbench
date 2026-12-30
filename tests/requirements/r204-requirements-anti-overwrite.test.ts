@@ -253,23 +253,26 @@ describe("R204 2.4 顺序提醒按同仓/跨仓分流且混杂合写一条", () 
     expect(noArea[0]).toContain("请立即并行开始它们");
   });
 
-  it("仅同仓：标为/已在 in_progress 都提示优先追加同一在办子会话，终审/发版临界写 changeNote 暂不开工原因", () => {
+  // R245-r2/F2：同仓/混杂采用 220 字硬上限内有界精炼引导（标题≤20、area≤20、多 ID 折叠），核心新规永不截断；跨仓分支仍保持原句。
+  const SAME_REPO_GUIDE_R245_R2 = "同仓优先并同会话；终审/发版临界有空机即开独立worktree/新分支并行下一批（禁blockedBy干等）；无空机或有代码依赖再写暂不开工。";
+
+  it("仅同仓：标为/已在 in_progress 都提示优先追加同一在办子会话，终审/发版临界有空闲主机立即独立 worktree/新分支并行开工下一批", () => {
     const items = [
       req("R1", { title: "同仓小项", size: "small", status: "pending", area: "sw", doneWhen: "完成" }),
       req("R2", { title: "同仓大项", size: "large", status: "in_progress", area: " SW ", doneWhen: "完成" }),
     ];
     const marked = computeRequirementNudges(items, { markedInProgressIds: new Set(["R2"]) });
     expect(marked).toEqual([
-      "顺序提醒：需求 R2「同仓大项」标为 in_progress，更小可推进 pending R1 与之同属 area=sw，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。",
+      "顺序提醒：R2「同仓大项」标为in_progress，更小可推进pending R1 同属area=sw；" + SAME_REPO_GUIDE_R245_R2,
     ]);
     expect(marked[0]).not.toContain("立即并行开始");
     const candidate = computeRequirementNudges(items, { candidateChangedIds: new Set(["R1"]) });
     expect(candidate).toEqual([
-      "顺序提醒：需求 R2「同仓大项」已在 in_progress，更小可推进 pending R1 与之同属 area=sw，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。",
+      "顺序提醒：R2「同仓大项」已在in_progress，更小可推进pending R1 同属area=sw；" + SAME_REPO_GUIDE_R245_R2,
     ]);
   });
 
-  it("跨仓 + 同仓混杂合写同一条提醒：分段点名跨仓立即并行项与同仓优先合并/暂不开工项，不裂成两条", () => {
+  it("跨仓 + 同仓混杂合写同一条提醒：分段点名跨仓立即并行项与同仓优先合并/并行下一批项，不裂成两条", () => {
     const items = [
       req("R1", { title: "跨仓小项", size: "small", status: "pending", area: "cho", doneWhen: "完成" }),
       req("R2", { title: "同仓小项一", size: "small", status: "pending", area: "sw", doneWhen: "完成" }),
@@ -280,14 +283,19 @@ describe("R204 2.4 顺序提醒按同仓/跨仓分流且混杂合写一条", () 
     expect(marked.filter(line => line.startsWith("顺序提醒")).length, "每目标只发一条").toBe(1);
     const [line] = marked;
     expect(line).toBe(
-      "顺序提醒：需求 R4「在办大项」标为 in_progress，但仍有更小、可推进且尚未开始的需求：跨仓 R1 请立即并行开始它们；同仓 R2、R3 与之同属 area=sw，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。",
+      "顺序提醒：R4「在办大项」标为in_progress，更小可推进pending：跨仓 R1 请立即并行开始；同仓 R2、R3 同属area=sw；" + SAME_REPO_GUIDE_R245_R2,
     );
     expect(line).not.toContain("不要叠在大需求上等待或拖进大任务批次");
     const candidate = computeRequirementNudges(items, { candidateChangedIds: new Set(["R1", "R2", "R3"]) });
     expect(candidate.filter(n => n.startsWith("顺序提醒")).length).toBe(1);
-    expect(candidate[0]).toContain("跨仓 R1，请立即并行开始它们，不要叠在大需求上等待或拖进大任务批次");
-    expect(candidate[0]).toContain("同仓 R2、R3 与之同属 area=sw，请优先追加合并进同一在办子会话");
-    expect(candidate[0]).toContain("若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因");
+    expect(candidate[0]).toBe(
+      "顺序提醒：R4「在办大项」已在in_progress，更小可推进pending：跨仓 R1 请立即并行开始；同仓 R2、R3 同属area=sw；" + SAME_REPO_GUIDE_R245_R2,
+    );
+    expect(candidate[0]).toContain("跨仓 R1 请立即并行开始");
+    expect(candidate[0]).toContain("同仓 R2、R3 同属area=sw");
+    expect(candidate[0]).toContain("独立worktree/新分支并行");
+    expect(candidate[0]).toContain("禁blockedBy干等");
+    expect(candidate[0]).toContain("暂不开工");
   });
 });
 

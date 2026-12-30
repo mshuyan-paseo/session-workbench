@@ -213,7 +213,7 @@ interface TransitionResult {
  * R174 r4 #4: single-card submit and batch submitBatch share the exact same normalization/validation for
  * (action, selectedIds, note). Used both for first submissions and send_failed edited retries.
  */
-function normalizeSubmissionInput(
+export function normalizeSubmissionInput(
   card: StoredChoiceCard,
   cardId: string,
   actionId: string,
@@ -239,13 +239,59 @@ function normalizeSubmissionInput(
     if (mode === "single" && selectedIds.length > 1) {
       throw new Error(`单选卡片 ${cardId} 最多只能选择 1 项`);
     }
-    // 服务端拦截零勾选（不只客户端禁用）：提交类动作必须至少勾选一项。
-    if (submits && selectedIds.length === 0) {
-      throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
+    // R242 唯一校验口径：提交类动作允许「勾选至少一项」或「卡片允许备注且补充说明非空（trim 后）」直接提交；
+    // allowNote=false 时调用方硬传 note 也不得绕过零勾选拦截；双空拦截文案按模式精准区分，禁用备注保留原提示。
+    if (submits) {
+      const noteAllowed = card.allowNote !== false;
+      const hasSelection = selectedIds.length > 0;
+      const hasNote = noteAllowed && cleanNote.length > 0;
+      if (!hasSelection && !hasNote) {
+        if (!noteAllowed) throw new Error(`动作 ${actionId} 需要至少勾选一项后再提交`);
+        throw new Error(mode === "single" ? `请选择一个选项或填写补充说明后再提交` : `请至少勾选一项或填写补充说明后再提交`);
+      }
     }
     effectiveSelected = submits ? [...selectedIds] : [];
   }
   return { actionId, effectiveSelected, cleanNote };
+}
+
+export interface ValidatedChoiceBatchCardDraft {
+  original: StoredChoiceCard;
+  actionId: string;
+  effectiveSelected: string[];
+  cleanNote: string;
+}
+
+/**
+ * R2 F-02：纯确定性预检/归一化助手（零 I/O、零副作用），与单卡 `normalizeSubmissionInput` 完全同源。
+ * ChoiceService 批量提交（submitBatch / enqueueBatch）与 QA 带图提交协调器（在预留 image-submissions 账本前）
+ * 共用这一个实现：卡片存在性、终态/撤回/过期、action 合法性、selectedIds 合法性、single 互斥上限、
+ * allowNote:false 拒零勾选硬传 note、双空拦截、text 必填与有效动作归一化全部在此一处决定。
+ */
+export function validateChoiceBatchSubmissionInputs(
+  cards: Readonly<Record<string, StoredChoiceCard>> | null | undefined,
+  items: readonly ChoiceBatchCardInput[],
+  now: number,
+  options: { readonly isPendingSubmissionInFlight?: (cardId: string) => boolean } = {},
+): ValidatedChoiceBatchCardDraft[] {
+  if (!cards) throw new Error("没有多选卡片");
+  const drafts: ValidatedChoiceBatchCardDraft[] = [];
+  for (const item of items) {
+    const original = cards[item.cardId];
+    if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
+    if (original.submission) {
+      const delivery = choiceDeliveryOf(original.submission);
+      if (delivery === "sent" || delivery === "queued") throw new Error(`卡片 ${item.cardId} 已完成提交`);
+      if (delivery === "pending" && options.isPendingSubmissionInFlight?.(item.cardId) === true) {
+        throw new Error(`卡片 ${item.cardId} 正在发送中`);
+      }
+    }
+    if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
+    if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
+    const normalized = normalizeSubmissionInput(original, item.cardId, item.actionId, item.selectedIds, item.note);
+    drafts.push({ original, actionId: normalized.actionId, effectiveSelected: normalized.effectiveSelected, cleanNote: normalized.cleanNote });
+  }
+  return drafts;
 }
 
 /**
@@ -1111,33 +1157,8 @@ export class ChoiceService {
         const textOut = stored ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
         return { kind: "sent", delivery: anyQueued ? "queued" : "sent", messageId, text: textOut, views };
       }
-      const drafts: DraftEntry[] = [];
-      for (const item of items) {
-        const original = doc.cards[item.cardId];
-        if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
-        if (original.submission && choiceDeliveryOf(original.submission) === "sent") throw new Error(`卡片 ${item.cardId} 已完成提交`);
-        if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
-        if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
-        const action = original.actions.find(a => a.id === item.actionId);
-        if (!action) throw new Error(`动作 ${item.actionId} 不存在于卡片 ${item.cardId}`);
-        const itemIds = new Set(original.items.map(i => i.id));
-        for (const id of item.selectedIds) {
-          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${item.cardId}`);
-        }
-        const mode = original.mode ?? "multi";
-        const cleanNote = typeof item.note === "string" ? item.note.trim().slice(0, MAX_NOTE_LENGTH) : "";
-        const submits = actionSubmitsSelections(action);
-        if (mode === "single" && item.selectedIds.length > 1) throw new Error(`单选卡片 ${item.cardId} 最多只能选择 1 项`);
-        if (mode === "text") {
-          if (submits && (original.noteRequired ?? true) && cleanNote.length === 0) {
-            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
-          }
-        } else if (submits && item.selectedIds.length === 0) {
-          throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
-        }
-        const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
-        drafts.push({ original, actionId: item.actionId, effectiveSelected, cleanNote });
-      }
+      // R2 F-02：统一复用导出的纯预检/归一化助手（供带图协调器账本预留前同源预检）。
+      const drafts: DraftEntry[] = validateChoiceBatchSubmissionInputs(doc.cards, items, now);
       const normalizedEntries = drafts.map(draft => ({
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected, ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
       }));
@@ -1388,42 +1409,10 @@ export class ChoiceService {
           ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
         return { outcome: { ok: true, delivery: anyQueued ? "queued" : "sent", messageId: firstSub.messageId, text: textOut, views, idempotent: true } };
       }
-      const drafts: DraftEntry[] = [];
-      for (const item of items) {
-        const original = doc.cards[item.cardId];
-        if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
-        if (original.submission) {
-          const delivery = choiceDeliveryOf(original.submission);
-          if (delivery === "sent" || delivery === "queued") throw new Error(`卡片 ${item.cardId} 已完成提交`);
-          // R184 upgrade compatibility: a persisted legacy delivery:"pending" with no live in-process attempt is an
-          // orphan from a previous process. Allow the user's fresh edited submission to supersede it deterministically;
-          // a genuinely live legacy send still rejects as BUSY.
-          if (delivery === "pending" && this.inFlight.has(this.attemptKey(agentId, original.cardId))) {
-            throw new Error(`卡片 ${item.cardId} 正在发送中`);
-          }
-        }
-        if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
-        if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
-        const action = original.actions.find(a => a.id === item.actionId);
-        if (!action) throw new Error(`动作 ${item.actionId} 不存在于卡片 ${item.cardId}`);
-        const itemIds = new Set(original.items.map(i => i.id));
-        for (const id of item.selectedIds) {
-          if (!itemIds.has(id)) throw new Error(`所选条目 ${id} 不存在于卡片 ${item.cardId}`);
-        }
-        const mode = original.mode ?? "multi";
-        const cleanNote = typeof item.note === "string" ? item.note.trim().slice(0, MAX_NOTE_LENGTH) : "";
-        const submits = actionSubmitsSelections(action);
-        if (mode === "single" && item.selectedIds.length > 1) throw new Error(`单选卡片 ${item.cardId} 最多只能选择 1 项`);
-        if (mode === "text") {
-          if (submits && (original.noteRequired ?? true) && cleanNote.length === 0) {
-            throw new Error(`文本回答不能为空，请输入回答或选择推荐答案后再提交`);
-          }
-        } else if (submits && item.selectedIds.length === 0) {
-          throw new Error(`动作 ${item.actionId} 需要至少勾选一项后再提交`);
-        }
-        const effectiveSelected = mode === "text" || !submits ? [] : [...item.selectedIds];
-        drafts.push({ original, actionId: item.actionId, effectiveSelected, cleanNote });
-      }
+      // R184 兼容 + R2 F-02：持久 legacy pending 无 live attempt 可被新编辑覆盖；真有在飞 attempt 仍拒绝 BUSY。
+      const drafts: DraftEntry[] = validateChoiceBatchSubmissionInputs(doc.cards, items, now, {
+        isPendingSubmissionInFlight: cardId => this.inFlight.has(this.attemptKey(agentId, cardId)),
+      });
       const normalizedEntries = drafts.map(draft => ({
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected,
         ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),

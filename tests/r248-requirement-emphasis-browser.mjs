@@ -164,6 +164,19 @@ try {
         frameHeight: frame ? Math.round(frame.getBoundingClientRect().height * 100) / 100 : null,
         titleText: title ? title.textContent : null,
         titleTag: title ? title.tagName : null,
+        idNode: (() => {
+          const node = button.querySelector(`[data-testid="requirement-title-id-${id}"]`);
+          if (!node) return null;
+          const cs = getComputedStyle(node);
+          return {
+            text: node.textContent,
+            color: cs.color,
+            fontVariantNumeric: cs.fontVariantNumeric,
+            display: cs.display,
+            parentIsTitle: Boolean(title) && node.parentElement === title,
+          };
+        })(),
+        sublineText: frame?.querySelector(`[data-testid="requirement-live-subline-${id}"]`)?.textContent ?? null,
         titleStyle: title ? (() => {
           const cs = getComputedStyle(title);
           return {
@@ -180,6 +193,7 @@ try {
             color: cs.color, fontWeight: cs.fontWeight, backgroundColor: cs.backgroundColor, borderRadius: cs.borderRadius,
             paddingTop: cs.paddingTop, paddingRight: cs.paddingRight, paddingBottom: cs.paddingBottom, paddingLeft: cs.paddingLeft,
             display: cs.display, opacity: cs.opacity, textDecorationLine: cs.textDecorationLine,
+            parentIsTitle: Boolean(title) && mark.parentElement === title,
             rect: { left: markRect.left, right: markRect.right, top: markRect.top, bottom: markRect.bottom, width: markRect.width, height: markRect.height },
           };
         }),
@@ -192,6 +206,9 @@ try {
     const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
     for (let node; (node = walker.nextNode());) {
       if (!node.data.trim()) continue;
+      // R243 × R248：折叠等待副行是宿主认可的单行尾部省略文本（whiteSpace:nowrap/overflow:hidden/textOverflow:ellipsis），
+      // 原始文本 Range 宽度可超出裁剪盒，由 R243 专属断言核验 scrollWidth<=clientWidth；此处只扫描标题/展开说明等非截断文本。
+      if (node.parentElement?.closest('[data-testid^="requirement-live-subline-"]')) continue;
       const range = document.createRange();
       range.selectNodeContents(node);
       for (const rect of range.getClientRects()) {
@@ -268,12 +285,20 @@ try {
       }
       for (const id of [...OPEN_IDS, ...CLOSED_IDS]) {
         const row = snap.rows[id];
-        assert.equal(row.titleText, PLAIN[id], `${tag}/${mode} ${id} 标题去标记纯文本`);
+        // R243 × R248：行首轻量编号与高亮标题同处一个外层标题 span，去标记纯文本为「Rxxx 标题」，高亮标记仍是其直接子 span。
+        assert.equal(row.titleText, `${id} ${PLAIN[id]}`, `${tag}/${mode} ${id} 标题为编号+去标记纯文本`);
         assert.equal(row.titleTag, "SPAN", `${tag}/${mode} ${id} 标题仍是宿主 Text span`);
         assert.ok(!row.ariaLabel.includes("**"), `${tag}/${mode} ${id} aria-label 不读出星号: ${row.ariaLabel}`);
         assert.ok(row.ariaLabel.startsWith(`${id} ${PLAIN[id]}，`), `${tag}/${mode} ${id} aria-label 含去标记标题: ${row.ariaLabel}`);
+        assert.ok(row.idNode, `${tag}/${mode} ${id} R243 行首编号节点存在`);
+        assert.equal(row.idNode.text, `${id} `, `${tag}/${mode} ${id} 行首编号纯文本含尾随空格`);
+        assert.equal(row.idNode.color, expected.foregroundMuted, `${tag}/${mode} ${id} 行首编号保持轻量次色`);
+        assert.equal(row.idNode.fontVariantNumeric, "tabular-nums", `${tag}/${mode} ${id} 行首编号等宽数字`);
+        assert.equal(row.idNode.display, "inline", `${tag}/${mode} ${id} 行首编号纯内联`);
+        assert.equal(row.idNode.parentIsTitle, true, `${tag}/${mode} ${id} 行首编号与标题同一外层 Text 自然混排`);
         assert.deepEqual(row.marks.map(mark => mark.text), TITLE_MARKS[id], `${tag}/${mode} ${id} 标题内高亮标记`);
         const mark = row.marks[0];
+        assert.equal(mark.parentIsTitle, true, `${tag}/${mode} ${id} 高亮标记与行首编号同为外层标题直接子节点`);
         assert.equal(mark.fontWeight, "600", `${tag}/${mode} ${id} 高亮字重 600`);
         assert.equal(mark.backgroundColor, "rgba(0, 0, 0, 0)", `${tag}/${mode} ${id} 高亮无背景色块`);
         assert.equal(mark.borderRadius, "0px", `${tag}/${mode} ${id} 高亮无圆角胶囊`);
@@ -304,6 +329,9 @@ try {
       const panelTextCollapsed = await page.locator(panelSel).innerText();
       assert.ok(!panelTextCollapsed.includes("**"), `${tag}/${mode} 折叠态面板不出现裸 **`);
       assert.ok(!/免催派|总括父需求|的依据：/.test(panelTextCollapsed), `${tag}/${mode} 折叠态不泄露内部调度术语`);
+      // R243 × R248：折叠等待副行保留目标标题且目标标题内 ** 已去星号（R5 等待 R1）。
+      assert.equal(snap.rows.R5.sublineText, `等 R1 · ${PLAIN.R1}`, `${tag}/${mode} R5 等待副行带去星号目标标题`);
+      assert.ok(!snap.rows.R5.sublineText.includes("**"), `${tag}/${mode} R5 等待副行不出现星号`);
 
       // 自然折行与零行高异常：所有带高亮标题的行高与显式 lineHeight 严格一致；长标题在手机窄宽必须真实多行。
       for (const id of ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]) {
@@ -377,6 +405,7 @@ try {
           },
         },
         titleOpenSample: { id: "R2", color: snap.rows.R2.marks[0].color, fontWeight: snap.rows.R2.marks[0].fontWeight, backgroundColor: snap.rows.R2.marks[0].backgroundColor, borderRadius: snap.rows.R2.marks[0].borderRadius, padding: snap.rows.R2.marks[0].paddingTop, display: snap.rows.R2.marks[0].display, outerFontWeight: snap.rows.R2.titleStyle.fontWeight, outerColor: snap.rows.R2.titleStyle.color },
+        r243CoexistSample: { id: "R2", titleText: snap.rows.R2.titleText, idNode: snap.rows.R2.idNode, mark: { text: snap.rows.R2.marks[0].text, parentIsTitle: snap.rows.R2.marks[0].parentIsTitle, color: snap.rows.R2.marks[0].color, fontWeight: snap.rows.R2.marks[0].fontWeight }, sublineText: snap.rows.R5.sublineText },
         titleClosedSample: { id: "R3", color: snap.rows.R3.marks[0].color, fontWeight: snap.rows.R3.marks[0].fontWeight, backgroundColor: snap.rows.R3.marks[0].backgroundColor, display: snap.rows.R3.marks[0].display, outerColor: snap.rows.R3.titleStyle.color, outerOpacity: snap.rows.R3.titleStyle.opacity, outerTextDecorationLine: snap.rows.R3.titleStyle.textDecorationLine, outerFontWeight: snap.rows.R3.titleStyle.fontWeight },
         titleCancelledSample: { id: "R4", color: snap.rows.R4.marks[0].color, fontWeight: snap.rows.R4.marks[0].fontWeight, outerOpacity: snap.rows.R4.titleStyle.opacity, outerTextDecorationLine: snap.rows.R4.titleStyle.textDecorationLine },
         detailSample: details.marks.map(mark => ({ text: mark.text, color: mark.color, fontWeight: mark.fontWeight, backgroundColor: mark.backgroundColor, borderRadius: mark.borderRadius, padding: mark.padding, display: mark.display, parentColor: mark.parentColor, parentFontWeight: mark.parentFontWeight })),
@@ -386,19 +415,19 @@ try {
         plainLanguage: { waiting: waitingLine, umbrella: "总目标", windowWait: "暂缓等待 · 等你下班" },
       };
       evidence.push(themeEvidence);
-      console.log(`R248_EDGE_EVIDENCE ${JSON.stringify({ tag, mode, width, accent: themeEvidence.titleOpenSample.color, titleWeight: themeEvidence.titleOpenSample.fontWeight, detailColor: details.marks[0].color, detailWeight: details.marks[0].fontWeight, closedColor: themeEvidence.titleClosedSample.color, closedOpacity: themeEvidence.titleClosedSample.outerOpacity, closedDecoration: themeEvidence.titleClosedSample.outerTextDecorationLine, r1Lines: longTitle.lineCount, r1LineHeight: longTitle.lineHeight, r1OuterHeight: longTitle.outerRect.height, r1Gaps: longTitle.gaps, overflowOk: snap.ok, contrast: themeEvidence.expected.contrast })}`);
+      console.log(`R248_EDGE_EVIDENCE ${JSON.stringify({ tag, mode, width, accent: themeEvidence.titleOpenSample.color, titleWeight: themeEvidence.titleOpenSample.fontWeight, detailColor: details.marks[0].color, detailWeight: details.marks[0].fontWeight, closedColor: themeEvidence.titleClosedSample.color, closedOpacity: themeEvidence.titleClosedSample.outerOpacity, closedDecoration: themeEvidence.titleClosedSample.outerTextDecorationLine, r1Lines: longTitle.lineCount, r1LineHeight: longTitle.lineHeight, r1OuterHeight: longTitle.outerRect.height, r1Gaps: longTitle.gaps, r243Id: `${snap.rows.R2.idNode.text}|${snap.rows.R2.idNode.color}|${snap.rows.R2.idNode.fontVariantNumeric}|${snap.rows.R2.idNode.display}`, r243Subline: snap.rows.R5.sublineText, overflowOk: snap.ok, contrast: themeEvidence.expected.contrast })}`);
       await mkdir(evidenceDir, { recursive: true });
       await page.locator('[data-testid="requirement-shell"]').screenshot({ path: join(evidenceDir, `r248-${tag}-${mode}.png`) });
     }
   };
 
-  await check("R248 真实 Edge 桌面 1280：标题/展开说明关键词主题色与字重、已关闭灰化删除线、纯内联自然折行零横溢、人话展开", async () => {
+  await check("R248 真实 Edge 桌面 1280：标题/展开说明关键词主题色与字重、已关闭灰化删除线、纯内联自然折行零横溢、人话展开（R243 编号+高亮+副行去星号共存）", async () => {
     await verifyViewport({ tag: "desktop1280", width: 1280, height: 900 });
   });
-  await check("R248 真实 Edge 手机 390×844：标题/展开说明关键词主题色与字重、已关闭灰化删除线、长标题自然多行零行高异常零横溢、人话展开", async () => {
+  await check("R248 真实 Edge 手机 390×844：标题/展开说明关键词主题色与字重、已关闭灰化删除线、长标题自然多行零行高异常零横溢、人话展开（R243 编号+高亮+副行去星号共存）", async () => {
     await verifyViewport({ tag: "mobile390", width: 390, height: 844 });
   });
-  await check("R248 真实 Edge 手机 320×720：标题/展开说明关键词主题色与字重、已关闭灰化删除线、长标题自然多行零行高异常零横溢、人话展开", async () => {
+  await check("R248 真实 Edge 手机 320×720：标题/展开说明关键词主题色与字重、已关闭灰化删除线、长标题自然多行零行高异常零横溢、人话展开（R243 编号+高亮+副行去星号共存）", async () => {
     await verifyViewport({ tag: "mobile320", width: 320, height: 720 });
   });
 

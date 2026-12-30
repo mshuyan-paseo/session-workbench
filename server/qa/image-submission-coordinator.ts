@@ -25,7 +25,7 @@ import { sanitizeText } from "../../shared/sanitize.ts";
 import { isTransientNetworkSendError, isUncertainHostSendError } from "../host-delivery.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import { probeChoiceTimelineDelivery } from "../choices/delivery-probe.ts";
-import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks } from "../choices/service.ts";
+import { validateChoiceBatchSubmissionInputs, type ChoiceBatchCardInput, type ChoiceBatchOutcome, type ChoiceBatchStageHooks } from "../choices/service.ts";
 import type { QaOutboxWorker } from "./outbox.ts";
 import {
   QA_IMAGE_SUBMISSIONS_METADATA_KEY,
@@ -572,7 +572,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
   type ReserveImageResult =
     | { ok: true; kind: "reserved"; record: QaImageSubmissionRecord; existingSent: boolean; alreadyPending: boolean }
     | { ok: true; kind: "already_submitted"; delivery: "sent" | "queued"; messageId: string; submissionId?: string }
-    | { ok: false; code: "IDEMPOTENCY_CONFLICT" | "SEND_UNKNOWN" | "NOT_FOUND" | "ARCHIVED" | "STALE_REVISION" | "INTERNAL"; error: string };
+    | { ok: false; code: "IDEMPOTENCY_CONFLICT" | "SEND_UNKNOWN" | "NOT_FOUND" | "ARCHIVED" | "STALE_REVISION" | "INVALID_ARGUMENT" | "INTERNAL"; error: string };
 
   const reserveImageSubmissionOnce = async (
     agentId: string,
@@ -584,6 +584,8 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       supersedeCardIds?: readonly string[];
       consumeUnreadUpToSeq?: number;
       baseMessageId: string;
+      /** R2 F-02：带图卡片预检输入；仅用于元数据账本预留前的纯确定性校验，不落盘。 */
+      preflightCards?: readonly ChoiceBatchCardInput[];
     },
   ): Promise<ReserveImageResult | { ok: false; code: "NEEDS_RECONCILE" }> => {
     try {
@@ -669,6 +671,16 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         if (existing?.status === "pending") {
           return { ok: true, kind: "reserved", record: existing, existingSent: false, alreadyPending: true };
         }
+        // R2 F-02：在预留 image-submissions 账本之前，先在同一新鲜事务快照上复用 ChoiceService 导出的
+        // 单一纯校验助手对全部待提交卡片做确定性预检。任何确定性输入错误直接返回失败，零 metadata 写入、
+        // 零账本、零外发；只有真正进入发送阶段后的网络/宿主不确定性故障才走账本跟踪。
+        if (options.kind === "cards" && options.preflightCards && options.preflightCards.length > 0) {
+          try {
+            validateChoiceBatchSubmissionInputs(docs.choices?.cards, options.preflightCards, at);
+          } catch (error) {
+            return { ok: false, code: "INVALID_ARGUMENT", error: sanitizeText(error instanceof Error ? error.message : error) };
+          }
+        }
         const submissionId = existing?.submissionId ?? explicit ?? `qis_auto_${randomUUID()}`;
         const effectiveSupersede = options.supersedeCardIds !== undefined && options.supersedeCardIds.length > 0
           ? [...options.supersedeCardIds]
@@ -720,6 +732,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
       supersedeCardIds?: readonly string[];
       consumeUnreadUpToSeq?: number;
       baseMessageId: string;
+      preflightCards?: readonly ChoiceBatchCardInput[];
     },
   ): Promise<ReserveImageResult> => {
     const first = await reserveImageSubmissionOnce(agentId, options);
@@ -1009,6 +1022,7 @@ export function createImageSubmissionCoordinator(deps: ImageSubmissionCoordinato
         contentHash,
         baseMessageId: baseId,
         ...(kind === "cards" ? { cardIds: input.cards.map(card => card.cardId) } : {}),
+        ...(kind === "cards" ? { preflightCards: normalizedCards } : {}),
         ...(supersedeCardIds.length > 0 ? { supersedeCardIds } : {}),
         ...(cursor !== undefined ? { consumeUnreadUpToSeq: cursor } : {}),
       });
