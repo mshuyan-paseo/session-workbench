@@ -3,7 +3,7 @@ import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
 import { mathFromMarkdown } from "mdast-util-math";
 import { gfmTable } from "micromark-extension-gfm-table";
 import { math } from "micromark-extension-math";
-import { decodeLocalImageDestination, isLocalRasterPath, localImageDedupeKey } from "./local-image-reference.ts";
+import { decodeWorkspaceLocalImageDestination, isLocalRasterPath, localImageDedupeKey } from "./local-image-reference.ts";
 
 /**
  * R208 (R1-MF-02 redesign): ONE shared CommonMark/GFM/math AST recognizer used by both the
@@ -30,6 +30,8 @@ export interface ChatStripImageCandidate {
   readonly index: number;
   /** Decoded, normalized local path (decoded EXACTLY ONCE here; server must not decode again). */
   readonly destination: string;
+  /** R254 / REQ-122: true for a validated workspace-relative destination (server resolves only against agent cwd). */
+  readonly relative: boolean;
   readonly alt: string;
 }
 
@@ -188,7 +190,8 @@ export function extractChatStripImageCandidates(markdown: string): ChatStripImag
     if (rawDestination === null) continue;
     if (insideSlashMath(node.position?.start?.offset)) continue;
     // The ONLY percent decoding in the whole chain. Store the decoded normalized path.
-    const decoded = decodeLocalImageDestination(rawDestination);
+    // R254 / REQ-122: workspace-relative raster candidates are allowed; absolute paths keep the legacy rule.
+    const decoded = decodeWorkspaceLocalImageDestination(rawDestination);
     if (!decoded.ok || !isLocalRasterPath(decoded.path)) continue;
     // R1-S-01: strip-only dedupe normalization folds repeated separators and case. Decoded path
     // itself is never rewritten, so returned destination preserves the first occurrence's path.
@@ -196,7 +199,7 @@ export function extractChatStripImageCandidates(markdown: string): ChatStripImag
     if (seen.has(key)) continue;
     seen.add(key);
     if (distinct < CHAT_IMAGE_STRIP_MAX_TRACKED) {
-      all.push({ index: all.length, destination: decoded.path, alt: cleanAlt(rawAlt) });
+      all.push({ index: all.length, destination: decoded.path, relative: decoded.relative, alt: cleanAlt(rawAlt) });
     }
     distinct += 1;
   }

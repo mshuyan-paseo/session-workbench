@@ -17,18 +17,22 @@ const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1
 
 function candidates(text: string) { return extractChatStripImageCandidates(text); }
 
-test("R208 识别器：inline 裸目标/尖括号/file URL/标题，仅本地栅格，远程相对SVG普通链接与转义排除", () => {
+test("R208 识别器：inline 裸目标/尖括号/file URL/标题，仅本地栅格，R254 合法工作区相对路径纳入；远程/SVG/普通链接/转义仍排除", () => {
   const text = [
     "远程 ![r](https://x/a.png) 相对 ![rel](assets/a.png) 矢量 ![v](C:/a.svg) 普通 [link](C:/a.png) 转义 \\![esc](C:/a.png)",
     '![登录页终稿](<file:///C:/设计稿/a%20b.png> "标题") 与 ![工作台](D:\\design\\two.jpg \'t\') 和 ![移动](C:/three.webp)',
     "末尾 `![code](C:/fake.png)`。",
   ].join("\n");
   const r = candidates(text);
-  assert.deepEqual(r.items.map(x => x.alt), ["登录页终稿", "工作台", "移动"]);
-  assert.deepEqual(r.items.map(x => x.index), [0, 1, 2]);
-  assert.equal(r.total, 3);
-  assert.equal(r.items[0]!.destination, "C:/设计稿/a b.png");
-  assert.equal(r.items[1]!.destination, "D:/design/two.jpg");
+  // R254 / REQ-122：assets/a.png 是合法工作区相对栅格路径，按出现顺序纳入并标记 relative。
+  assert.deepEqual(r.items.map(x => x.alt), ["rel", "登录页终稿", "工作台", "移动"]);
+  assert.deepEqual(r.items.map(x => x.index), [0, 1, 2, 3]);
+  assert.equal(r.total, 4);
+  assert.equal(r.items[0]!.destination, "assets/a.png");
+  assert.equal(r.items[0]!.relative, true);
+  assert.equal(r.items[1]!.destination, "C:/设计稿/a b.png");
+  assert.equal(r.items[1]!.relative, false);
+  assert.equal(r.items[2]!.destination, "D:/design/two.jpg");
 });
 
 test("R208 识别器：引用式 full/collapsed/shortcut、定义先后与首定义、去重按规范路径首现定序", () => {

@@ -51,6 +51,15 @@ const WHEEL_PAGE_PX = 400;
 const DRAG_CLAIM_THRESHOLD_PX = 4;
 /** 拖拽结束后的短时间内忽略合成 touchEnd，避免平移被误判成双击。 */
 const NATIVE_TAP_SUPPRESS_AFTER_DRAG_MS = 350;
+/** R255：原生 1x 跟手横滑首尾越界方向的阻尼系数。 */
+const LIGHTBOX_SWIPE_EDGE_DAMPING = 0.3;
+
+function swipeOffsetFor(dx: number, nav: { multiMode: boolean; index: number; total: number }): number {
+  if (!Number.isFinite(dx) || !nav.multiMode) return 0;
+  if (dx < 0 && nav.index >= nav.total - 1) return dx * LIGHTBOX_SWIPE_EDGE_DAMPING;
+  if (dx > 0 && nav.index <= 0) return dx * LIGHTBOX_SWIPE_EDGE_DAMPING;
+  return dx;
+}
 
 /** 把任意数值钳制到 [1, 4]；NaN 回落到最小缩放，±Infinity 落到对应边界。 */
 export function clampZoom(value: number): number {
@@ -374,6 +383,25 @@ export function QaImageLightbox({
   const [pan, setPanState] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const viewportRef = useRef<QaImageViewport>({ width: 0, height: 0 });
+  // R255：原生捏合缩放由 UIScrollView 原生驱动，onScroll 的 zoomScale 同步到 ref + state；
+  // 1x 多图横滑与放大态判定同时参考 JS zoom 与原生 zoomScale，切图/重置时归 1。
+  const nativeZoomScaleRef = useRef<number>(1);
+  const [nativeZoomScale, setNativeZoomScale] = useState<number>(1);
+  const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
+  const responderHandledSwipeRef = useRef(false);
+
+  const isZoomedNow = useCallback((): boolean =>
+    zoomRef.current > QA_IMAGE_MIN_ZOOM || nativeZoomScaleRef.current > 1.02, []);
+  const resetNativeZoomTracking = useCallback(() => {
+    nativeZoomScaleRef.current = 1;
+    setNativeZoomScale(1);
+  }, []);
+  const handleNativeScroll = useCallback((event: any) => {
+    const raw = event?.nativeEvent?.zoomScale;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return;
+    nativeZoomScaleRef.current = raw;
+    setNativeZoomScale(prev => (prev === raw ? prev : raw));
+  }, []);
 
   const setPan = useCallback((next: { x: number; y: number }) => {
     panRef.current = next;
@@ -445,6 +473,10 @@ export function QaImageLightbox({
     setZoomState(QA_IMAGE_MIN_ZOOM);
     panRef.current = { x: 0, y: 0 };
     setPanState({ x: 0, y: 0 });
+    nativeZoomScaleRef.current = 1;
+    setNativeZoomScale(1);
+    setSwipeOffsetX(0);
+    responderHandledSwipeRef.current = false;
     dragRef.current = null;
     swipeRef.current = null;
     nativeSwipeRef.current = null;
@@ -455,7 +487,7 @@ export function QaImageLightbox({
     lastDragMovedAtRef.current = null;
     lastDragPointRef.current = null;
     multiTouchGestureRef.current = false;
-  }, [resetKey]);
+  }, [resetKey, resetNativeZoomTracking]);
 
   // ---- Web 键盘：Esc 关闭（全局 keydown + 根 onKeyDown，同一 DOM 事件只处理一次）。 ----
   const seenKeysRef = useRef<WeakSet<object>>(new WeakSet<object>());
@@ -562,6 +594,12 @@ export function QaImageLightbox({
 
   // ---- 双击：两次点击间隔 ≤300ms 切换 1x ↔ 2.5x；单击只记录时间；点击图片外遮罩关闭。 ----
   const handleSurfacePress = useCallback((event?: any) => {
+    // R255：responder 已接管的横滑手势，其合成 click/tap 一律吞掉，避免误触发双击放大或遮罩关闭。
+    if (responderHandledSwipeRef.current) {
+      draggedSinceLastPressRef.current = false;
+      lastTapAtRef.current = null;
+      return;
+    }
     if (draggedSinceLastPressRef.current) {
       draggedSinceLastPressRef.current = false;
       lastTapAtRef.current = null;
@@ -595,14 +633,17 @@ export function QaImageLightbox({
     handleClose();
   }, [handleClose]);
 
-  // ---- 拖拽平移 + R251 Web 1x 横滑切图：仅 zoom > 1 时平移；1x 多图模式仅接管水平横滑。 ----
+  // ---- 拖拽平移 + R255 Web/原生 1x 多图 responder 横滑：仅 JS zoom > 1 时平移；1x 多图统一接管水平横滑。 ----
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const rememberPointerStart = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       pointerStartRef.current = null;
       swipeRef.current = null;
+      setSwipeOffsetX(0);
       return false;
     }
+    // 新手势起手：清除上一手势的 responder 接管标记；本回调只记录起点，永不抢单击/双击/捏合。
+    responderHandledSwipeRef.current = false;
     const p = pointOf(event);
     pointerStartRef.current = { x: p.x, y: p.y };
     return false;
@@ -611,11 +652,14 @@ export function QaImageLightbox({
     if (touchCountOf(event) >= 2) {
       pointerStartRef.current = null;
       swipeRef.current = null;
+      setSwipeOffsetX(0);
       return false;
     }
     if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
-      // R251：Web/桌面 1x 多图模式水平滑动达到接管阈值才 claim responder，普通点击/双击仍归 Pressable。
-      if (!nativeMode && navStateRef.current.multiMode) {
+      // R255：Web 与原生 iOS/Android 1x 多图共用同一水平接管判定（|dx|>=12 且水平占优），
+      // 让 React Native 通知父 UIScrollView 放弃 pan，避免 onTouchCancel 清空状态；
+      // 原生捏合 zoomScale>1.02 时 isZoomedNow() 为真，不再接管 1x 切图，交还原生 ScrollView。
+      if (!isZoomedNow() && navStateRef.current.multiMode) {
         if (!event) return false;
         const p = pointOf(event);
         const start = pointerStartRef.current;
@@ -638,70 +682,86 @@ export function QaImageLightbox({
       return false;
     }
     return Math.hypot(p.x - start.x, p.y - start.y) >= DRAG_CLAIM_THRESHOLD_PX;
-  }, [nativeMode]);
+  }, [isZoomedNow]);
   const handleResponderGrant = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       dragRef.current = null;
       swipeRef.current = null;
+      setSwipeOffsetX(0);
       return;
     }
     if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
       dragRef.current = null;
-      if (!nativeMode && navStateRef.current.multiMode) {
+      if (!isZoomedNow() && navStateRef.current.multiMode) {
         const start = pointerStartRef.current;
         if (!start) { swipeRef.current = null; return; }
         const p = pointOf(event);
         swipeRef.current = { startX: start.x, startY: start.y, lastX: p.x, lastY: p.y };
         pointerStartRef.current = null;
+        responderHandledSwipeRef.current = true;
+        setSwipeOffsetX(swipeOffsetFor(p.x - start.x, navStateRef.current));
         return;
       }
       swipeRef.current = null;
       return;
     }
+    responderHandledSwipeRef.current = false;
     swipeRef.current = null;
     pointerStartRef.current = null;
+    setSwipeOffsetX(0);
     const p = pointOf(event);
     dragRef.current = { x: p.x, y: p.y, baseX: panRef.current.x, baseY: panRef.current.y };
-  }, [nativeMode]);
+  }, [isZoomedNow]);
 
   const handleResponderMove = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
+      // R255 双指硬护栏：任意阶段第二指出现立即放弃横滑并复位跟手偏移，交回原生捏合。
       dragRef.current = null;
       swipeRef.current = null;
+      setSwipeOffsetX(0);
+      nativeSwipeRef.current = null;
+      nativeSwipeInvalidRef.current = true;
+      responderHandledSwipeRef.current = true;
       return;
     }
     if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
       const swipe = swipeRef.current;
-      if (!nativeMode && swipe) {
+      if (swipe) {
         const p = pointOf(event);
         swipe.lastX = p.x;
         swipe.lastY = p.y;
         draggedSinceLastPressRef.current = true;
         lastDragMovedAtRef.current = Date.now();
+        setSwipeOffsetX(swipeOffsetFor(p.x - swipe.startX, navStateRef.current));
       }
       return;
     }
     swipeRef.current = null;
     const drag = dragRef.current;
-    if (!drag || zoomRef.current <= QA_IMAGE_MIN_ZOOM) return;
+    if (!drag) return;
     draggedSinceLastPressRef.current = true;
     lastDragMovedAtRef.current = Date.now();
     const p = pointOf(event);
     lastDragPointRef.current = { x: p.x, y: p.y };
     const raw = { x: drag.baseX + (p.x - drag.x), y: drag.baseY + (p.y - drag.y) };
     setPan(clampPanForZoom(raw, zoomRef.current, viewportRef.current));
-  }, [nativeMode, setPan]);
+  }, [setPan]);
 
   const handleResponderEnd = useCallback(() => {
     const swipe = swipeRef.current;
     swipeRef.current = null;
     dragRef.current = null;
     pointerStartRef.current = null;
+    setSwipeOffsetX(0);
     if (swipe) {
       const nav = navStateRef.current;
+      // 原生捏合后的 zoomScale 记入 nativeZoomScaleRef；JS zoomRef 仍为 1 时也要把原生放大态交给判定器。
+      const swipeZoom = zoomRef.current > QA_IMAGE_MIN_ZOOM
+        ? zoomRef.current
+        : (nativeZoomScaleRef.current > 1.02 ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
       const delta = resolveLightboxSwipeDelta({
         dx: swipe.lastX - swipe.startX, dy: swipe.lastY - swipe.startY,
-        zoom: zoomRef.current, multiTouch: false,
+        zoom: swipeZoom, multiTouch: false,
         currentIndex: nav.index, totalCount: nav.multiMode ? nav.total : 1,
       });
       draggedSinceLastPressRef.current = false;
@@ -726,7 +786,13 @@ export function QaImageLightbox({
     swipeRef.current = null;
     pointerStartRef.current = null;
     draggedSinceLastPressRef.current = false;
+    setSwipeOffsetX(0);
+    // 被取消的横滑绝不交给旧 onTouch* 兜底重复触发；下一手势起手时清除此标记。
+    responderHandledSwipeRef.current = true;
+    nativeSwipeRef.current = null;
+    nativeSwipeInvalidRef.current = true;
   }, []);
+  const handleResponderTerminationRequest = useCallback(() => !swipeRef.current, []);
 
   const handleStageLayout = useCallback((event: any) => {
     const layout = event?.nativeEvent?.layout;
@@ -740,8 +806,10 @@ export function QaImageLightbox({
     }
   }, [setPan]);
 
-  // R251 原生横滑：舞台 View 仅记录单指起止点，touches>=2 立即作废本次滑动；切图同步抑制双击。
+  // R255 旧 onTouch* 兼容兜底：仅当本次手势未被 responder 接管、未被多指作废且确实发生有效横滑时生效；
+  // responder 接管的手势由 responderHandledSwipeRef 防重，绝不重复触发两次 navigateBy。
   const handleStageTouchStart = useCallback((event: any) => {
+    responderHandledSwipeRef.current = false;
     if (touchCountOf(event) >= 2) {
       nativeSwipeRef.current = null;
       nativeSwipeInvalidRef.current = true;
@@ -769,15 +837,23 @@ export function QaImageLightbox({
     const activeCount = Array.isArray(activeTouches) || typeof activeTouches?.length === "number" ? activeTouches.length : 0;
     const swipe = nativeSwipeRef.current;
     const invalid = nativeSwipeInvalidRef.current;
+    const handledByResponder = responderHandledSwipeRef.current;
     if (activeCount > 0) return;
     nativeSwipeRef.current = null;
     nativeSwipeInvalidRef.current = false;
-    if (!swipe || invalid || touchCountOf(event) >= 2) return;
+    if (handledByResponder) {
+      responderHandledSwipeRef.current = false;
+      return;
+    }
+    if (!swipe || invalid || touchCountOf(event) >= 2 || isZoomedNow()) return;
     const p = pointOf(event);
     const nav = navStateRef.current;
+    const swipeZoom = zoomRef.current > QA_IMAGE_MIN_ZOOM
+      ? zoomRef.current
+      : (nativeZoomScaleRef.current > 1.02 ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
     const delta = resolveLightboxSwipeDelta({
       dx: p.x - swipe.startX, dy: p.y - swipe.startY,
-      zoom: zoomRef.current, multiTouch: false,
+      zoom: swipeZoom, multiTouch: false,
       currentIndex: nav.index, totalCount: nav.multiMode ? nav.total : 1,
     });
     if (delta !== 0) {
@@ -785,7 +861,7 @@ export function QaImageLightbox({
       draggedSinceLastPressRef.current = false;
       navigateBy(delta);
     }
-  }, [navigateBy]);
+  }, [isZoomedNow, navigateBy]);
   const handleStageTouchCancel = useCallback(() => {
     nativeSwipeRef.current = null;
     nativeSwipeInvalidRef.current = true;
@@ -805,14 +881,23 @@ export function QaImageLightbox({
       if (activeCount === 0) multiTouchGestureRef.current = false;
       return;
     }
+    // R255：responder 已接管并处理的横滑，本次合成 touchEnd 不再进入点击/双击判定。
+    if (responderHandledSwipeRef.current) {
+      draggedSinceLastPressRef.current = false;
+      lastTapAtRef.current = null;
+      return;
+    }
     // 滑动切图手势：目标 surface 先于冒泡的 stage 收到 touchEnd，此处同步抑制本次点击/双击；
     // 实际切图由 stage onTouchEnd 统一调用纯函数判定与 onNavigate。
-    if (nativeSwipeRef.current && !nativeSwipeInvalidRef.current) {
+    if (nativeSwipeRef.current && !nativeSwipeInvalidRef.current && !isZoomedNow()) {
       const pending = pointOf(event);
       const nav = navStateRef.current;
+      const pendingZoom = zoomRef.current > QA_IMAGE_MIN_ZOOM
+        ? zoomRef.current
+        : (nativeZoomScaleRef.current > 1.02 ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
       const pendingDelta = resolveLightboxSwipeDelta({
         dx: pending.x - nativeSwipeRef.current.startX, dy: pending.y - nativeSwipeRef.current.startY,
-        zoom: zoomRef.current, multiTouch: false,
+        zoom: pendingZoom, multiTouch: false,
         currentIndex: nav.index, totalCount: nav.multiMode ? nav.total : 1,
       });
       if (pendingDelta !== 0) {
@@ -834,7 +919,7 @@ export function QaImageLightbox({
       return;
     }
     handleSurfacePress(event);
-  }, [handleSurfacePress]);
+  }, [handleSurfacePress, isZoomedNow]);
 
   const zoomOut = useCallback(() => {
     applyZoom(stepZoom(zoomRef.current, -QA_IMAGE_ZOOM_STEP));
@@ -845,8 +930,11 @@ export function QaImageLightbox({
   const resetZoom = useCallback(() => {
     lastTapAtRef.current = null;
     dragRef.current = null;
+    swipeRef.current = null;
+    setSwipeOffsetX(0);
+    resetNativeZoomTracking();
     applyZoom(QA_IMAGE_MIN_ZOOM, true);
-  }, [applyZoom]);
+  }, [applyZoom, resetNativeZoomTracking]);
 
   const label = alt?.trim() || fileName?.trim() || "大图预览";
   const caption = fileName?.trim() || alt?.trim() || "";
@@ -858,13 +946,18 @@ export function QaImageLightbox({
   const atMin = zoom <= QA_IMAGE_MIN_ZOOM;
   const atMax = zoom >= QA_IMAGE_MAX_ZOOM;
   const controlHeight = compact ? 44 : 40;
+  // R255：紧凑多图在底栏内新增 prev/next 一行（两行之间 8px gap），底栏占位高度随行数增加，
+  // 标题与舞台上下对称留白同步避让，确保按钮不遮挡图片/标题且不横向溢出。
+  const compactSwipeControls = multiMode && compact;
+  const controlsBlockHeight = compactSwipeControls ? controlHeight + 8 + controlHeight : controlHeight;
   const controlsBottom = compact ? (nativeMode ? QA_IMAGE_NATIVE_COMPACT_BOTTOM_INSET : 16) : 24;
-  const captionBottom = controlsBottom + controlHeight + (compact ? 16 : 14);
-  // R249：原生上下对称留白，同时让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外，
-  // 且不低于底栏占位（controlsBottom+controlHeight+8），小安全区下舞台也绝不与底栏重叠；
-  // Web/桌面继续沿用既有顶部/底部内边距，不改动任何缩放/平移/捏合几何。
-  const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8, controlsBottom + controlHeight + 8) : (compact ? 12 : 24);
-  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (compact ? 12 : 76);
+  const captionBottom = controlsBottom + controlsBlockHeight + (compact ? 16 : 14);
+  const bottomBarOccupancy = controlsBottom + controlsBlockHeight + 8;
+  // R249/R255：原生上下对称留白，同时让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外，
+  // 且不低于底栏占位（controlsBottom+controlsBlockHeight+8），小安全区下舞台也绝不与底栏重叠；
+  // Web/桌面桌面沿用既有内边距；Web 紧凑多图底部留出两行底栏占位，单图仍维持 12/12 零回归。
+  const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8, bottomBarOccupancy) : (compact ? 12 : 24);
+  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (compactSwipeControls ? Math.max(compact ? 12 : 76, bottomBarOccupancy) : (compact ? 12 : 76));
 
   const rootWebProps: Record<string, any> = nativeMode
     ? {}
@@ -872,16 +965,18 @@ export function QaImageLightbox({
 
   const surfaceStyle: any = {
     width: "100%", height: "100%", justifyContent: "center", alignItems: "center",
-    transform: [{ translateX: pan.x }, { translateY: pan.y }, { scale: zoom }],
+    transform: [{ translateX: pan.x + swipeOffsetX }, { translateY: pan.y }, { scale: zoom }],
   };
   const controlStyle: any = {
     minWidth: compact ? 44 : 40, minHeight: compact ? 44 : 40, paddingHorizontal: 12, borderRadius: 10,
     borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center",
   };
   const rootStyle: any = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: c.surface0 };
-  // R191：原生 1x 完全不挂 capture responder；放大后也只接管单指拖拽，touches>=2 一律拒绝交给原生捏合。
+  // R191/R255：原生单图 1x 仍完全不挂 capture responder；原生 1x 多图与放大态挂 capture 接管单指横滑/拖拽，
+  // touches>=2 一律立即拒绝并清空，把原生捏合 100% 留给 ScrollView。
+  const renderZoomedNow = zoom > QA_IMAGE_MIN_ZOOM || nativeZoomScale > 1.02;
   const stageCaptureProps: Record<string, any> = nativeMode
-    ? (zoom > QA_IMAGE_MIN_ZOOM
+    ? ((renderZoomedNow || multiMode)
       ? { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag }
       : {})
     : { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag };
@@ -941,6 +1036,15 @@ export function QaImageLightbox({
           showsHorizontalScrollIndicator={false}
           showsVerticalScrollIndicator={false}
           scrollEnabled={nativeMode}
+          {...(nativeMode ? {
+            // R255：1x 关闭 UIScrollView 回弹/横纵 alwaysBounce，避免原生 pan 抢走单指横滑并回弹；
+            // 放大后恢复 bounces；原生双指捏合能力（pinchGestureEnabled/bouncesZoom/min/max）完整保留。
+            bounces: renderZoomedNow,
+            alwaysBounceHorizontal: false,
+            alwaysBounceVertical: false,
+            onScroll: handleNativeScroll,
+            scrollEventThrottle: 16,
+          } : {})}
         >
           <View
             testID="qa-image-lightbox-stage"
@@ -953,7 +1057,7 @@ export function QaImageLightbox({
             onResponderMove={handleResponderMove}
             onResponderRelease={handleResponderEnd}
             onResponderTerminate={handleResponderCancel}
-            onResponderTerminationRequest={() => true}
+            onResponderTerminationRequest={handleResponderTerminationRequest}
             {...stageTouchProps}
           >
             {nativeMode ? (
@@ -1035,48 +1139,79 @@ export function QaImageLightbox({
 
         <View
           testID="qa-image-lightbox-controls"
-          style={{ position: "absolute", bottom: controlsBottom, left: 0, right: 0, zIndex: 102, flexDirection: "row", justifyContent: "center", alignItems: "center", gap: 8, pointerEvents: "box-none" } as any}
+          style={{ position: "absolute", bottom: controlsBottom, left: 0, right: 0, zIndex: 102, flexDirection: "column", justifyContent: "center", alignItems: "center", gap: compactSwipeControls ? 8 : 0, pointerEvents: "box-none" } as any}
         >
-          <Pressable
-            testID="qa-image-lightbox-zoom-out"
-            accessibilityRole="button"
-            accessibilityLabel="缩小"
-            disabled={atMin}
-            onPress={zoomOut}
-            style={{ ...controlStyle, opacity: 1 }}
-          >
-            <Text style={{ color: atMin ? c.foregroundMuted : c.foreground, fontSize: 20, lineHeight: 24 }}>−</Text>
-          </Pressable>
-          <Pressable
-            testID="qa-image-lightbox-zoom-reset"
-            accessibilityRole="button"
-            accessibilityLabel="重置缩放"
-            onPress={resetZoom}
-            style={{ ...controlStyle, minWidth: compact ? 60 : 64 }}
-          >
-            <Text testID="qa-image-lightbox-zoom-percent" style={{ color: c.foreground, fontSize: base, lineHeight: base + 4 }}>{percent}</Text>
-          </Pressable>
-          <Pressable
-            testID="qa-image-lightbox-zoom-in"
-            accessibilityRole="button"
-            accessibilityLabel="放大"
-            disabled={atMax}
-            onPress={zoomIn}
-            style={{ ...controlStyle, opacity: 1 }}
-          >
-            <Text style={{ color: atMax ? c.foregroundMuted : c.foreground, fontSize: 20, lineHeight: 24 }}>＋</Text>
-          </Pressable>
-          {nativeMode && compact ? (
-            <Pressable
-              testID="qa-image-lightbox-bottom-close"
-              accessibilityRole="button"
-              accessibilityLabel="关闭"
-              onPress={handleClose}
-              style={{ ...controlStyle, marginLeft: 4 }}
+          {compactSwipeControls ? (
+            // R255：手机紧凑多图无侧边悬浮按钮，底栏上方新增一行 44×44 上一张/下一张兜底点按入口；
+            // 与下方缩放栏分行居中，320px/390px 窄屏零横向溢出。
+            <View
+              testID="qa-image-lightbox-swipe-controls"
+              style={{ flexDirection: "row", justifyContent: "center", alignItems: "center", gap: 16, pointerEvents: "box-none" } as any}
             >
-              <Text style={{ color: c.foreground, fontSize: 22, lineHeight: 26 }}>×</Text>
-            </Pressable>
+              <Pressable
+                testID="qa-image-lightbox-prev"
+                accessibilityRole="button"
+                accessibilityLabel="上一张"
+                disabled={!canGoPrev}
+                onPress={() => navigateBy(-1)}
+                style={{ ...controlStyle, width: 44, height: 44, minWidth: 44, minHeight: 44, paddingHorizontal: 0, borderRadius: 22, opacity: canGoPrev ? 1 : 0.45 }}
+              >
+                <Text style={{ color: canGoPrev ? c.foreground : c.foregroundMuted, fontSize: 24, lineHeight: 28, fontWeight: "600" }}>{"‹"}</Text>
+              </Pressable>
+              <Pressable
+                testID="qa-image-lightbox-next"
+                accessibilityRole="button"
+                accessibilityLabel="下一张"
+                disabled={!canGoNext}
+                onPress={() => navigateBy(1)}
+                style={{ ...controlStyle, width: 44, height: 44, minWidth: 44, minHeight: 44, paddingHorizontal: 0, borderRadius: 22, opacity: canGoNext ? 1 : 0.45 }}
+              >
+                <Text style={{ color: canGoNext ? c.foreground : c.foregroundMuted, fontSize: 24, lineHeight: 28, fontWeight: "600" }}>{"›"}</Text>
+              </Pressable>
+            </View>
           ) : null}
+          <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "center", gap: 8, pointerEvents: "box-none" } as any}>
+            <Pressable
+              testID="qa-image-lightbox-zoom-out"
+              accessibilityRole="button"
+              accessibilityLabel="缩小"
+              disabled={atMin}
+              onPress={zoomOut}
+              style={{ ...controlStyle, opacity: 1 }}
+            >
+              <Text style={{ color: atMin ? c.foregroundMuted : c.foreground, fontSize: 20, lineHeight: 24 }}>−</Text>
+            </Pressable>
+            <Pressable
+              testID="qa-image-lightbox-zoom-reset"
+              accessibilityRole="button"
+              accessibilityLabel="重置缩放"
+              onPress={resetZoom}
+              style={{ ...controlStyle, minWidth: compact ? 60 : 64 }}
+            >
+              <Text testID="qa-image-lightbox-zoom-percent" style={{ color: c.foreground, fontSize: base, lineHeight: base + 4 }}>{percent}</Text>
+            </Pressable>
+            <Pressable
+              testID="qa-image-lightbox-zoom-in"
+              accessibilityRole="button"
+              accessibilityLabel="放大"
+              disabled={atMax}
+              onPress={zoomIn}
+              style={{ ...controlStyle, opacity: 1 }}
+            >
+              <Text style={{ color: atMax ? c.foregroundMuted : c.foreground, fontSize: 20, lineHeight: 24 }}>＋</Text>
+            </Pressable>
+            {nativeMode && compact ? (
+              <Pressable
+                testID="qa-image-lightbox-bottom-close"
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+                onPress={handleClose}
+                style={{ ...controlStyle, marginLeft: 4 }}
+              >
+                <Text style={{ color: c.foreground, fontSize: 22, lineHeight: 26 }}>×</Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
       </View>
 

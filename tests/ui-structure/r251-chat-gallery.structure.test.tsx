@@ -366,6 +366,89 @@ describe("R251 主聊天整场相册控制器", () => {
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
   });
+
+  test("R255-qa-curated-cross-topic 真实 QaCuratedFocusScreen：按可见话题顺序汇总全部已加载话题图片，点开任意话题图可跨话题滑切并精确定位", async () => {
+    Platform.OS = "web";
+    const t1 = topic(1, { title: "主题一", turnIds: ["t1-r1", "t1-r2"], lastAssistantTurnId: "t1-r2", turnCount: 2 });
+    const t2 = topic(2, { title: "主题二", turnIds: ["t2-r1", "t2-r2"], lastAssistantTurnId: "t2-r2", turnCount: 2 });
+    const roundsByTopic: Record<string, any[]> = {
+      "qa-1": [
+        { turnId: "t1-r1", blocks: [
+          { kind: "text", role: "assistant", text: "主题一第一轮" },
+          { kind: "image", role: "assistant", imgRef: "img:t1a", alt: "主题一图A", fileName: "a.png", mimeType: "image/png", size: 4 },
+        ] },
+        { turnId: "t1-r2", blocks: [
+          { kind: "image", role: "assistant", imgRef: "img:t1b", alt: "主题一图B", fileName: "b.png", mimeType: "image/png", size: 4 },
+        ] },
+      ],
+      "qa-2": [
+        { turnId: "t2-r1", blocks: [
+          { kind: "image", role: "user", imgRef: "img:t2c", alt: "主题二图C", fileName: "c.png", mimeType: "image/png", size: 4 },
+        ] },
+        { turnId: "t2-r2", blocks: [
+          { kind: "image", role: "assistant", imgRef: "img:t2d", alt: "主题二图D", fileName: "d.png", mimeType: "image/png", size: 4 },
+        ] },
+      ],
+    };
+    const calls: any[] = [];
+    harness.rpcImpls[QA_CONTROL_RPC_NAME] = async (input: any) => {
+      if (input?.action === "get_topic") {
+        const meta = input.topicId === "qa-2" ? t2 : t1;
+        return { ok: true, topicMeta: meta, nextCursor: null, source: "archive", contextComplete: true, rounds: roundsByTopic[input.topicId] ?? [] };
+      }
+      return { ok: true };
+    };
+    harness.rpcImpls[QA_IMAGE_READ_RPC_NAME] = async (input: any) => {
+      calls.push(input);
+      return okImage(`r255-${input.topicId}-${input.turnId}-${input.block}-${input.variant ?? "x"}`);
+    };
+    harness.clientState.agents = [{ id: "a1", workspaceId: "w1", title: "会话", status: "idle", metadata: { [QA_TOPICS_METADATA_KEY]: qaDoc([t1, t2]) } }] as any;
+    const r = await renderStructure(h(QaCuratedFocusScreen, {
+      agentId: "a1", params: { agentId: "a1" }, theme, layout: { compact: false, platform: "web" }, host: { id: "host-r255", label: "Host R255" },
+      navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn(),
+    } as any));
+    try {
+      await actFlush(80);
+      // 两个话题的缩略图均已加载（共 4 张）。
+      for (const id of ["qa-image-t1-r1-1", "qa-image-t1-r2-0", "qa-image-t2-r1-0", "qa-image-t2-r2-0"]) {
+        expect(byTestID(r.root, id).find((n: any) => typeof n.props?.onPress === "function"), id).toBeTruthy();
+      }
+      // 从较早话题 qa-1 的第二张图打开：队列应为 [qa-1 图A, qa-1 图B, qa-2 图C, qa-2 图D]，精确定位 2 / 4。
+      await press(byTestID(r.root, "qa-image-t1-r2-0").find((n: any) => typeof n.props?.onPress === "function"));
+      expect(counterText(r.root)).toBe("2 / 4");
+      expect(surfaceLabel(r.root)).toBe("主题一图B");
+      expect(captionText(r.root)).toBe("b.png");
+      // 下一张跨话题进入 qa-2 的用户图 C。
+      await press(one(r.root, "qa-image-lightbox-next"));
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(surfaceLabel(r.root)).toBe("主题二图C");
+      expect(captionText(r.root)).toBe("c.png");
+      expect(hintText(r.root)).toBe("我的图片");
+      // 再下一张到 qa-2 的最后一张 AI 图 D。
+      await press(one(r.root, "qa-image-lightbox-next"));
+      expect(counterText(r.root)).toBe("4 / 4");
+      expect(surfaceLabel(r.root)).toBe("主题二图D");
+      expect(hintText(r.root)).toBe("AI 附图");
+      expect(one(r.root, "qa-image-lightbox-next").props.disabled).toBe(true);
+      // 上一张跨回 qa-1 图B、再上一张到 qa-1 首图 A。
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("3 / 4");
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("2 / 4");
+      expect(surfaceLabel(r.root)).toBe("主题一图B");
+      await press(one(r.root, "qa-image-lightbox-prev"));
+      expect(counterText(r.root)).toBe("1 / 4");
+      expect(surfaceLabel(r.root)).toBe("主题一图A");
+      expect(one(r.root, "qa-image-lightbox-prev").props.disabled).toBe(true);
+      await press(one(r.root, "qa-image-preview-close"));
+      // 从较晚话题 qa-2 的第一张图重新打开：初始定位仍精确到跨话题队列第 3 张。
+      await press(byTestID(r.root, "qa-image-t2-r1-0").find((n: any) => typeof n.props?.onPress === "function"));
+      expect(counterText(r.root)).toBe("3 / 4");
+      expect(surfaceLabel(r.root)).toBe("主题二图C");
+      expect(calls.length).toBe(4);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
 });
 
 /* ------------------------- 问答多轮图片队列 ------------------------- */
@@ -492,7 +575,7 @@ describe("R251 问答面板同主题多轮图片队列", () => {
       expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
       expect(counterText(r.root)).toBe("3 / 4");
       expect(surfaceLabel(r.root)).toBe("图三");
-      // 原生紧凑多图：计数器与关闭同一 closeTop=71pt 安全区避让，无侧边按钮叠加，底栏拇指关闭保留。
+      // 原生紧凑多图：计数器与关闭同一 closeTop=71pt 安全区避让；R255 底栏新增 44×44 prev/next 点按入口，底栏拇指关闭保留。
       const closeTop = (() => {
         const style = one(r.root, "qa-image-lightbox-close").props.style;
         return Array.isArray(style) ? Object.assign({}, ...style).top : style.top;
@@ -501,8 +584,10 @@ describe("R251 问答面板同主题多轮图片队列", () => {
       const counterTop = Array.isArray(counterStyle) ? Object.assign({}, ...counterStyle).top : counterStyle.top;
       expect(closeTop).toBe(71);
       expect(counterTop).toBe(71);
-      expect(byTestID(r.root, "qa-image-lightbox-prev")).toHaveLength(0);
-      expect(byTestID(r.root, "qa-image-lightbox-next")).toHaveLength(0);
+      expect(byTestID(r.root, "qa-image-lightbox-prev").length).toBeGreaterThanOrEqual(1);
+      expect(byTestID(r.root, "qa-image-lightbox-next").length).toBeGreaterThanOrEqual(1);
+      expect(flatMin(one(r.root, "qa-image-lightbox-prev"))).toBeGreaterThanOrEqual(44);
+      expect(flatMin(one(r.root, "qa-image-lightbox-next"))).toBeGreaterThanOrEqual(44);
       expect(flatMin(one(r.root, "qa-image-lightbox-bottom-close"))).toBeGreaterThanOrEqual(44);
       // 原生紧凑靠 stage 单指横滑切换多轮队列：左滑到下一张图四、右滑回图三。
       const stage = one(r.root, "qa-image-lightbox-stage");

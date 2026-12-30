@@ -225,7 +225,7 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
     }
   });
 
-  test("R251-lightbox-3 原生多图紧凑：计数器与关闭共用 closeTop 安全区不顶进灵动岛，无侧边遮挡按钮，R249/R191 不变量保持", async () => {
+  test("R251-lightbox-3 原生多图紧凑：计数器与关闭共用 closeTop 安全区不顶进灵动岛，R255 底栏点按切图替代侧边悬浮按钮，R249/R191 不变量保持", async () => {
     const nav = vi.fn();
     const r = await renderStructure(h(QaImageLightbox, multiBase({
       platform: "ios", compact: true, layout: { safeAreaInsets: { top: 59 } }, totalCount: 5, currentIndex: 2,
@@ -242,8 +242,11 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
       expect(flatStyle(counter).right).toBeLessThanOrEqual(68);
       expect(textOf(one(root, "qa-image-lightbox-counter-text"))).toBe("3 / 5");
       expect(textOf(one(root, "qa-image-lightbox-source-hint"))).toBe("我的图片");
-      expect(byTestID(root, "qa-image-lightbox-prev")).toHaveLength(0);
-      expect(byTestID(root, "qa-image-lightbox-next")).toHaveLength(0);
+      // R255：紧凑多图不再叠加宽屏侧边悬浮按钮，改在底栏提供可点 prev/next 兜底入口。
+      expect(byTestID(root, "qa-image-lightbox-prev").length).toBeGreaterThanOrEqual(1);
+      expect(byTestID(root, "qa-image-lightbox-next").length).toBeGreaterThanOrEqual(1);
+      expect(one(root, "qa-image-lightbox-prev").props.accessibilityLabel).toBe("上一张");
+      expect(one(root, "qa-image-lightbox-next").props.accessibilityLabel).toBe("下一张");
       const bottomClose = one(root, "qa-image-lightbox-bottom-close");
       expect(bottomClose.props.accessibilityLabel).toBe("关闭");
       expect(flatStyle(bottomClose).minWidth).toBeGreaterThanOrEqual(44);
@@ -251,12 +254,17 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
       const scroll = one(root, "qa-image-lightbox-scroll");
       expect(scroll.props.minimumZoomScale).toBe(1);
       expect(scroll.props.maximumZoomScale).toBe(4);
+      expect(scroll.props.bounces).toBe(false);
+      expect(scroll.props.alwaysBounceHorizontal).toBe(false);
+      expect(scroll.props.alwaysBounceVertical).toBe(false);
       expect(scroll.props.pinchGestureEnabled).toBe(true);
-      expect(scroll.props.contentContainerStyle.paddingTop).toBe(123);
-      expect(scroll.props.contentContainerStyle.paddingBottom).toBe(123);
+      // R255：紧凑多图底栏为 prev/next + 缩放/关闭两行（34 + 96 + 8 = 138pt 占位），上下对称留白同步提升。
+      expect(scroll.props.contentContainerStyle.paddingTop).toBe(138);
+      expect(scroll.props.contentContainerStyle.paddingBottom).toBe(138);
       const stage = one(root, "qa-image-lightbox-stage");
-      expect(stage.props.onStartShouldSetResponderCapture, "1x 多图仍不得挂 capture 抢原生捏合").toBeUndefined();
-      expect(stage.props.onMoveShouldSetResponderCapture).toBeUndefined();
+      // R255：原生 1x 多图必须挂 capture 以单指横滑接管 responder（双指硬护栏仍归还原生捏合）；单图 1x 不挂 capture 由 R191 锁定。
+      expect(typeof stage.props.onStartShouldSetResponderCapture).toBe("function");
+      expect(typeof stage.props.onMoveShouldSetResponderCapture).toBe("function");
       expect(stage.type).toBe("View");
       expect(one(root, "qa-image-lightbox")).not.toBe("Pressable");
       // 原生 onTouch* 记录 handlers 在舞台 View 上。
@@ -273,7 +281,7 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
     try {
       expect(flatStyle(one(android.root, "qa-image-lightbox-close")).top).toBe(48);
       expect(flatStyle(one(android.root, "qa-image-lightbox-counter")).top).toBe(48);
-      expect(byTestID(android.root, "qa-image-lightbox-prev")).toHaveLength(0);
+      expect(byTestID(android.root, "qa-image-lightbox-prev").length).toBeGreaterThanOrEqual(1);
     } finally { await unmountStructure(android); }
 
     // Web 紧凑：状态胶囊仍显示，但保持简洁不叠加侧边按钮；关闭保持 12px、底栏无拇指关闭。
@@ -281,8 +289,8 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
     try {
       expect(flatStyle(one(webCompact.root, "qa-image-lightbox-close")).top).toBe(12);
       expect(flatStyle(one(webCompact.root, "qa-image-lightbox-counter")).top).toBe(12);
-      expect(byTestID(webCompact.root, "qa-image-lightbox-prev")).toHaveLength(0);
-      expect(byTestID(webCompact.root, "qa-image-lightbox-next")).toHaveLength(0);
+      expect(byTestID(webCompact.root, "qa-image-lightbox-prev").length).toBeGreaterThanOrEqual(1);
+      expect(byTestID(webCompact.root, "qa-image-lightbox-next").length).toBeGreaterThanOrEqual(1);
       expect(byTestID(webCompact.root, "qa-image-lightbox-bottom-close")).toHaveLength(0);
     } finally { await unmountStructure(webCompact); }
   });

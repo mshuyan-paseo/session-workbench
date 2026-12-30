@@ -7,6 +7,9 @@
  */
 
 export type LocalDestinationResult = { ok: true; path: string } | { ok: false };
+export type WorkspaceLocalDestinationResult =
+  | { ok: true; path: string; relative: boolean }
+  | { ok: false };
 
 const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 
@@ -77,6 +80,45 @@ export function decodeLocalImageDestination(dest: unknown): LocalDestinationResu
   return { ok: true, path: normalized };
 }
 
+/**
+ * R254 / REQ-122: workspace-aware local-image destination rule.
+ *
+ * Absolute local paths keep the exact legacy `decodeLocalImageDestination` behavior (relative:false).
+ * Only when that rejects does this function consider a conservative workspace-relative path:
+ *  - reject non-string / blank / control chars / any protocol or colon (also blocks Windows drive-relative and NTFS ADS);
+ *  - reject any leading `/`, `\`, `//`, `\\` (absolute/UNC/device paths are never relative);
+ *  - percent-decode EXACTLY ONCE (invalid escapes rejected, then control/colon/leading-slash rechecked);
+ *  - normalize `\` to `/`, skip only leading `./` prefixes, reject any `.`/`..` segment, empty segment,
+ *    trailing space/dot segment, and Windows reserved device names (with or without extension) in every segment;
+ *  - return the normalized relative path and `relative:true`; callers MUST resolve it against a valid absolute
+ *    workspace cwd only. The legacy default decoder above still rejects every relative path.
+ */
+export function decodeWorkspaceLocalImageDestination(dest: unknown): WorkspaceLocalDestinationResult {
+  const absolute = decodeLocalImageDestination(dest);
+  if (absolute.ok) return { ok: true, path: absolute.path, relative: false };
+  if (typeof dest !== "string") return { ok: false };
+  const raw = dest.trim();
+  if (raw.length === 0) return { ok: false };
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return { ok: false };
+  if (raw.startsWith("/") || raw.startsWith("\\")) return { ok: false };
+  if (raw.includes(":")) return { ok: false };
+  const decoded = decodePercentOnce(raw);
+  if (decoded === null) return { ok: false };
+  if (/[\u0000-\u001f\u007f]/.test(decoded)) return { ok: false };
+  if (decoded.startsWith("/") || decoded.startsWith("\\")) return { ok: false };
+  if (decoded.includes(":")) return { ok: false };
+  let normalized = decoded.replace(/\\/g, "/");
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  if (normalized.length === 0) return { ok: false };
+  for (const seg of normalized.split("/")) {
+    if (seg.length === 0) return { ok: false };
+    if (seg === "." || seg === "..") return { ok: false };
+    if (/[. ]$/.test(seg)) return { ok: false };
+    if (WINDOWS_RESERVED.test(seg)) return { ok: false };
+  }
+  return { ok: true, path: normalized, relative: true };
+}
+
 /** Local raster extension allowlist (final type is always decided by server magic sniffing). */
 export function isLocalRasterPath(pathValue: string): boolean {
   return /\.(?:png|jpe?g|gif|webp)$/i.test(pathValue);
@@ -89,6 +131,10 @@ export function isLocalRasterPath(pathValue: string): boolean {
  * strip; shared decoding/QA reader never see it.
  */
 export function localImageDedupeKey(normalizedPath: string): string {
-  const folded = normalizedPath.replace(/\\/g, "/").replace(/\/+/g, "/");
-  return /^[A-Za-z]:\//.test(folded) ? folded.toLowerCase() : folded;
+  const folded = normalizedPath.replace(/\\/g, "/");
+  if (/^[A-Za-z]:\//.test(folded)) return folded.replace(/\/+/g, "/").toLowerCase();
+  if (folded.startsWith("/")) return folded.replace(/\/+/g, "/");
+  let relative = folded;
+  while (relative.startsWith("./")) relative = relative.slice(2);
+  return `rel:${relative.replace(/\/+/g, "/")}`;
 }

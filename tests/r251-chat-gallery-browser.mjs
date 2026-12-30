@@ -326,7 +326,7 @@ await check('R251-EDGE-ERROR-LOADING 历史图读取失败显示中文提示且�
   await page.waitForFunction(() => !document.querySelector('[data-testid="qa-image-lightbox"]'));
 });
 
-await check('R251-EDGE-MOBILE-R249 手机 390×844 真实 Edge：紧凑多图无侧边遮挡、计数胶囊与关闭同避安全区，真实滑动切图，底栏 Web 三键零回归', async () => {
+await check('R251-EDGE-MOBILE-R249 手机 390×844 真实 Edge：紧凑多图无侧边遮挡、计数胶囊与关闭同避安全区，真实滑动切图，R255 底栏 prev/next + Web 缩放三键零回归', async () => {
   await mount({ width: 390, height: 844, compact: true });
   await openTile(0);
   await waitCounter('4 / 5');
@@ -347,10 +347,11 @@ await check('R251-EDGE-MOBILE-R249 手机 390×844 真实 Edge：紧凑多图无
   assert.equal(geom.close.top, 12, 'Web 紧凑关闭保持 R249 既有 12px（安全区为 0）');
   assert.equal(geom.counter.top, 12, '紧凑计数胶囊同样与关闭同一安全区水平线');
   assert.equal(geom.close.right, 12);
-  assert.equal(geom.prev, false);
-  assert.equal(geom.next, false);
+  // R255：紧凑多图底栏新增可点 prev/next（宽屏侧边悬浮按钮不出现）；下方缩放三键保持。
+  assert.equal(geom.prev, true);
+  assert.equal(geom.next, true);
   assert.equal(geom.bottomClose, false, '底部拇指关闭仅原生紧凑出现，Web 不回归');
-  assert.deepEqual(geom.controls.map(b => b.id), ['qa-image-lightbox-zoom-out', 'qa-image-lightbox-zoom-reset', 'qa-image-lightbox-zoom-in']);
+  assert.deepEqual(geom.controls.map(b => b.id), ['qa-image-lightbox-prev', 'qa-image-lightbox-next', 'qa-image-lightbox-zoom-out', 'qa-image-lightbox-zoom-reset', 'qa-image-lightbox-zoom-in']);
   for (const b of geom.controls) assert.ok(b.w >= 44 && b.h >= 44, JSON.stringify(b));
   assert.equal(geom.zoom, '100%');
   await page.screenshot({ path: join(evidenceDir, 'r251-mobile-390-gallery.png') });
@@ -359,7 +360,8 @@ await check('R251-EDGE-MOBILE-R249 手机 390×844 真实 Edge：紧凑多图无
   await waitCounter('5 / 5');
   await waitCaption('m2b.png');
   assert.equal((await currentImage()).alt, '第三轮·当前图二');
-  assert.equal(await page.locator('[data-testid="qa-image-lightbox-next"]').count(), 0);
+  assert.equal(await page.locator('[data-testid="qa-image-lightbox-next"]').count(), 1);
+  assert.equal(await page.locator('[data-testid="qa-image-lightbox-next"]').getAttribute('aria-disabled'), 'true');
   await page.screenshot({ path: join(evidenceDir, 'r251-mobile-390-gallery-next.png') });
   // 关闭按钮仍可点。
   await page.locator('[data-testid="qa-image-preview-close"]').click();

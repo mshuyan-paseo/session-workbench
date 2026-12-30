@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { QA_IMAGE_MAX_BYTES, type QaImageErrorCode, type QaImageMime } from "../../shared/qa-contract.ts";
+import { decodeWorkspaceLocalImageDestination, type WorkspaceLocalDestinationResult } from "../../shared/local-image-reference.ts";
 
 /**
  * R145 本地图片安全读取（服务端唯一入口）：
@@ -37,14 +38,62 @@ export function sniffRasterMime(bytes: Uint8Array): QaImageMime | null {
   return null;
 }
 
-export { decodeLocalImageDestination } from '../../shared/local-image-reference.ts';
-export type { LocalDestinationResult } from '../../shared/local-image-reference.ts';
+export { decodeLocalImageDestination, decodeWorkspaceLocalImageDestination } from '../../shared/local-image-reference.ts';
+export type { LocalDestinationResult, WorkspaceLocalDestinationResult } from '../../shared/local-image-reference.ts';
 
 function withinRoot(realRoot: string, realCandidate: string): boolean {
   const a = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
   const b = process.platform === "win32" ? realCandidate.toLowerCase() : realCandidate;
   const rel = path.relative(a, b);
   return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+export type ResolvedWorkspaceLocalImageTarget =
+  | { ok: true; path: string; roots: string[] }
+  | { ok: false; code: QaImageErrorCode };
+
+function absoluteWorkspaceCwd(cwd: unknown): string | null {
+  if (typeof cwd !== "string" || cwd.length === 0) return null;
+  if (/[\u0000-\u001f\u007f]/.test(cwd)) return null;
+  if (!path.isAbsolute(cwd)) return null;
+  return cwd;
+}
+
+/**
+ * R254 / REQ-122 server-side single authority for local-image read targets.
+ *  - absolute destinations keep the existing trusted roots (cwd + user artifact dirs);
+ *  - workspace-relative destinations require a valid ABSOLUTE workspace cwd, resolve with
+ *    path.resolve(cwd, relativePath) and return STRICTLY [cwd] as roots — never home/.paseo/.gemini/.dsh;
+ *  - missing/empty/non-absolute cwd fails closed as NOT_ALLOWED. readSafeRasterImage then applies
+ *    realpath containment + symlink/junction escape checks + raster magic + ≤4 MiB validation.
+ */
+export function resolveWorkspaceLocalImageReadTarget(
+  decoded: WorkspaceLocalDestinationResult | { ok: false },
+  options: { cwd?: unknown; trustedHome?: string } = {},
+): ResolvedWorkspaceLocalImageTarget {
+  if (!decoded || decoded.ok !== true) return { ok: false, code: "NOT_ALLOWED" };
+  const trustedHome = options.trustedHome ?? os.homedir();
+  if (decoded.relative === true) {
+    const cwd = absoluteWorkspaceCwd(options.cwd);
+    if (cwd === null) return { ok: false, code: "NOT_ALLOWED" };
+    const resolvedCwd = path.resolve(cwd);
+    const resolved = path.resolve(cwd, decoded.path);
+    // Defense in depth: a normalized relative path can never escape cwd lexically.
+    if (!withinRoot(resolvedCwd, resolved)) return { ok: false, code: "NOT_ALLOWED" };
+    return { ok: true, path: resolved, roots: [cwd] };
+  }
+  const rawCwd = typeof options.cwd === "string" && options.cwd.length > 0 ? options.cwd : undefined;
+  return { ok: true, path: decoded.path, roots: trustedQaImageRoots(rawCwd, trustedHome) };
+}
+
+/** For callers that already hold a decoded-once candidate (R1-MF-01: never percent-decode again). */
+export function resolveDecodedWorkspaceLocalImageTarget(
+  decodedPath: unknown,
+  relative: boolean,
+  options: { cwd?: unknown; trustedHome?: string } = {},
+): ResolvedWorkspaceLocalImageTarget {
+  if (typeof decodedPath !== "string" || decodedPath.length === 0) return { ok: false, code: "NOT_ALLOWED" };
+  return resolveWorkspaceLocalImageReadTarget({ ok: true, path: decodedPath, relative: relative === true }, options);
 }
 
 async function readRegularRaster(filePath: string): Promise<QaImageReadResult> {

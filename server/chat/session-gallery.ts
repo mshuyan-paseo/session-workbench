@@ -10,7 +10,7 @@ import {
 import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
 import { isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { createFailureThrottle } from "../failure-throttle.ts";
-import { readSafeRasterImage, trustedQaImageRoots } from "../qa/images.ts";
+import { readSafeRasterImage, resolveDecodedWorkspaceLocalImageTarget } from "../qa/images.ts";
 import { scanTimeline, type TimelineLike, type TimelineReadReason } from "../timeline-reader.ts";
 
 /**
@@ -70,6 +70,8 @@ interface InternalGalleryItem {
   item: ChatSessionGalleryItem;
   /** Internal authoritative destination/path; never copied into any public output. */
   path: string;
+  /** R254 / REQ-122: true only for decoded workspace-relative assistant candidates. */
+  relative: boolean;
 }
 
 interface GalleryIndex {
@@ -201,7 +203,7 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
           alt: safeAlt(candidate.alt, fileName),
           fileName,
         };
-        all.push({ item: publicItem, path: candidate.destination });
+        all.push({ item: publicItem, path: candidate.destination, relative: candidate.relative === true });
       }
     } else if (item.type === "user_message") {
       const valid = normalizeUserImages(item.images);
@@ -222,7 +224,7 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
           alt: image.alt,
           ...(image.fileName.length > 0 ? { fileName: image.fileName } : {}),
         };
-        all.push({ item: publicItem, path: image.path });
+        all.push({ item: publicItem, path: image.path, relative: false });
       });
     }
   }
@@ -391,13 +393,19 @@ export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHand
         && entry.item.index === input.index,
       );
       if (matches.length === 0) return NOT_FOUND;
-      const paths = new Set(matches.map(entry => entry.path));
-      if (paths.size !== 1) return NOT_FOUND;
-      const path = paths.values().next().value as string;
+      // R254: distinguish relative/absolute targets; duplicate locator pointing at divergent targets stays fail-closed.
+      const targets = new Map<string, InternalGalleryItem>();
+      for (const entry of matches) targets.set(`${entry.relative ? "rel" : "abs"}\u0000${entry.path}`, entry);
+      if (targets.size !== 1) return NOT_FOUND;
+      const targetEntry = targets.values().next().value as InternalGalleryItem;
+      const path = targetEntry.path;
       if (input.kind === "assistant") {
         if (!isLocalRasterPath(path)) return { ok: false, code: "UNSUPPORTED" };
-        const cwd = typeof agent.cwd === "string" && agent.cwd.length > 0 ? agent.cwd : undefined;
-        return await readSafeRasterImage({ path, roots: trustedQaImageRoots(cwd, trustedHome) });
+        // R254 / REQ-122: relative assistant images resolve ONLY against a valid absolute agent cwd
+        // (roots strictly [cwd]); absolute paths keep existing trusted roots.
+        const target = resolveDecodedWorkspaceLocalImageTarget(path, targetEntry.relative, { cwd: agent.cwd, trustedHome });
+        if (!target.ok) return { ok: false, code: target.code };
+        return await readSafeRasterImage({ path: target.path, roots: target.roots });
       }
       return await readSafeRasterImage({ path, trustedAttachment: true });
     } catch {

@@ -23,7 +23,7 @@ import { formatDisplayError } from "../../shared/sanitize.ts";
 import { ChoiceCardSurface, type QaFocusCardDraftState } from "../choices/choice-card.tsx";
 import { choiceDraftKey, clearChoiceDraft, getChoiceDraft, setChoiceDraft } from "../choices/draft-store.ts";
 import { QaImage, qaImageCacheKeyOf } from "./qa-image.tsx";
-import { QaGalleryLightbox, buildQaGallerySlides, type QaGallerySlide } from "./qa-gallery-lightbox.tsx";
+import { QaGalleryLightbox, buildQaTopicsGallerySlides, type QaGallerySlide } from "./qa-gallery-lightbox.tsx";
 import { useMultilineInputAutosize } from "./use-multiline-input-autosize.ts";
 import { deriveLegacyQaEntries, legacyAnswerItemsOf, legacyAnswerTopicId, type LegacyAnswerInboxEntry, type LegacyChoiceInboxEntry } from "./qa-model.ts";
 import { resolveUserBubbleLabelStyle, resolveUserBubbleStyle } from "./qa-user-bubble.ts";
@@ -1925,8 +1925,8 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       <View key={`${round.turnId}-${index}`} style={{ alignSelf, maxWidth: "100%" }}>
         <QaImage agentId={resolvedAgentId} topicId={topicId} turnId={round.turnId} blockIndex={index} alt={block.alt} {...(block.fileName ? { fileName: block.fileName } : {})} theme={theme} compact={compact}
           onOpen={() => {
-            const loadedRounds = roundsByTopic[topicId]?.rounds ?? [];
-            const slides = buildQaGallerySlides(loadedRounds, resolvedAgentId, topicId);
+            // R255 / REQ-123: 当前问答专注页所有可见话题的已加载图片汇成同一队列，可跨话题左右滑切。
+            const slides = buildQaTopicsGallerySlides(visibleEntries, roundsByTopic, resolvedAgentId);
             const initialKey = qaImageCacheKeyOf(resolvedAgentId, topicId, round.turnId, index, 0);
             setPreview({ slides, initialKey });
           }} />

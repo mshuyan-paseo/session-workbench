@@ -1,6 +1,6 @@
 import type { StoredChoiceCard } from "../../shared/choices.ts";
 import type { QaRenderedBlock, QaRenderedRound } from "../../shared/qa-contract.ts";
-import { decodeLocalImageDestination } from "./images.ts";
+import { decodeWorkspaceLocalImageDestination } from "./images.ts";
 import { sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
 
 /**
@@ -279,7 +279,8 @@ function scanMarkdownImages(text: string, codeRanges: readonly CodeRange[]): Tex
     const end = k + 1;
     const alt = text.slice(i + 2, labelEnd);
     const cleanedDest = cleanDest(dest);
-    const decoded = decodeLocalImageDestination(cleanedDest);
+    // R254 / REQ-122: Markdown 图片语法统一支持工作区相对路径；绝对路径仍沿用既有本机规则。
+    const decoded = decodeWorkspaceLocalImageDestination(cleanedDest);
     const eligible = decoded.ok && isRasterPath(decoded.path);
     events.push({ start: i, end, alt, dest: cleanedDest, eligible, kind: "markdown" });
     i = end;
@@ -391,7 +392,8 @@ function findImageEvents(text: string): TextEvent[] {
     if (start > 0 && text[start - 1] === "!") continue; // 已由图片规则处理
     if (events.some(e => start >= e.start && start < e.end)) continue;
     const dest = cleanDest(m[2]!);
-    const decoded = decodeLocalImageDestination(dest);
+    // R254 / REQ-122: 本地图片链接与 ![] 图片语法共用同一工作区相对路径解码器。
+    const decoded = decodeWorkspaceLocalImageDestination(dest);
     if (!decoded.ok || !isRasterPath(decoded.path)) continue;
     events.push({ start, end: start + m[0].length, alt: m[1] ?? "", dest, eligible: true, kind: "markdown" });
   }

@@ -44,7 +44,9 @@ const rows: Row[] = [
   { name: "代码内伪图与块外真图并存", text: "```md\n![伪图](C:/稿/bad-mixed.png)\n```\n\n<div>![伪块](C:/稿/bad-mixed-div.png)</div>\n\n真图 ![真图](C:/稿/real-mixed.png)", dest: ["C:/稿/real-mixed.png"], alt: ["真图"] },
   { name: "远程https不取", text: "![远程](https://example.invalid/a.png)", dest: [] },
   { name: "协议相对远程不取", text: "![远程](//example.invalid/a.png)", dest: [] },
-  { name: "相对路径不取", text: "![相对](assets/local.png)", dest: [] },
+  // R254 / REQ-122：安全的工作区相对路径纳入本地候选；越界相对路径（..）仍一律拒绝。
+  { name: "合法工作区相对路径提取", text: "![相对](assets/local.png)", dest: ["assets/local.png"], alt: ["相对"] },
+  { name: "越界相对路径仍拒绝", text: "![越界](../escape.png)\n\n![中间穿越](assets/../secret.png)", dest: [] },
   { name: "本地SVG不取", text: "![矢量](C:/稿/vector.svg)", dest: [] },
   { name: "普通Markdown链接不取", text: "[普通链接](C:/稿/just-link.png)", dest: [] },
   { name: "转义感叹号不取", text: "\\![非图](C:/稿/escaped.png)", dest: [] },

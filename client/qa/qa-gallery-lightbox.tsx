@@ -47,6 +47,39 @@ export function buildQaGallerySlides(rounds: readonly QaRenderedRound[] | null |
   return slides;
 }
 
+/** R255 / REQ-123: minimal structural inputs for the cross-topic gallery (no import cycle with focus screens). */
+export interface QaGalleryTopicEntry {
+  readonly topicId: string;
+}
+
+export type QaGalleryRoundsByTopic = Readonly<Record<string, { readonly rounds?: readonly QaRenderedRound[] | null } | null | undefined>>;
+
+/**
+ * R255 / REQ-123: aggregate every loaded image of every currently visible QA topic, in the focus page's
+ * topic display order — within one topic rounds/blocks keep their loaded chronological (old -> new) order.
+ * Opening any image builds one multi-image queue so the user can swipe/click across topics; `initialKey`
+ * locates the clicked image precisely. Unknown, duplicate, unloaded or prototypal topics are skipped safely.
+ */
+export function buildQaTopicsGallerySlides(
+  entries: readonly QaGalleryTopicEntry[] | null | undefined,
+  roundsByTopic: QaGalleryRoundsByTopic | null | undefined,
+  agentId: string,
+): QaGallerySlide[] {
+  const slides: QaGallerySlide[] = [];
+  if (!Array.isArray(entries) || !roundsByTopic || typeof roundsByTopic !== "object") return slides;
+  const seen = new Set<string>();
+  for (const entry of entries as readonly (QaGalleryTopicEntry | null | undefined)[]) {
+    const topicId = entry && typeof entry.topicId === "string" ? entry.topicId : "";
+    if (topicId.length === 0 || seen.has(topicId)) continue;
+    seen.add(topicId);
+    if (!Object.hasOwn(roundsByTopic, topicId)) continue;
+    const state = roundsByTopic[topicId];
+    if (!state || typeof state !== "object" || !Array.isArray(state.rounds)) continue;
+    slides.push(...buildQaGallerySlides(state.rounds, agentId, topicId));
+  }
+  return slides;
+}
+
 export interface QaGalleryLightboxProps {
   slides: readonly QaGallerySlide[];
   initialKey: string;

@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { chatMessageImageReadInputSchema, type ChatMessageImageReadOutput } from "../../shared/chat-image-contract.ts";
 import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
 import { isLocalRasterPath } from "../../shared/local-image-reference.ts";
-import { readSafeRasterImage, trustedQaImageRoots } from "../qa/images.ts";
+import { readSafeRasterImage, resolveDecodedWorkspaceLocalImageTarget } from "../qa/images.ts";
 import { createFailureThrottle } from "../failure-throttle.ts";
 import { scanTimeline, type TimelineLike } from "../timeline-reader.ts";
 
@@ -190,9 +190,11 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
       // R1-MF-01: candidate.destination is already decoded exactly once by the shared recognizer.
       // Never percent-decode it again (that would turn literal %2520 -> %20 -> space).
       if (!isLocalRasterPath(candidate.destination)) return { ok: false, code: "UNSUPPORTED" };
-      const cwd = typeof agent.cwd === "string" && agent.cwd.length > 0 ? agent.cwd : undefined;
-      // Single contract: reuse current trusted roots + realpath reader exactly; no extra link policy.
-      return await readSafeRasterImage({ path: candidate.destination, roots: trustedQaImageRoots(cwd, trustedHome) });
+      // R254 / REQ-122: candidate.destination is already decoded once. Absolute paths keep trusted roots;
+      // workspace-relative paths require an absolute cwd and are confined strictly to [cwd] (never home artifact roots).
+      const target = resolveDecodedWorkspaceLocalImageTarget(candidate.destination, candidate.relative === true, { cwd: agent.cwd, trustedHome });
+      if (!target.ok) return { ok: false, code: target.code };
+      return await readSafeRasterImage({ path: target.path, roots: target.roots });
     } catch { return NOT_FOUND; }
   };
 }

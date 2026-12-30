@@ -32,7 +32,7 @@ import { requireServicePaseo } from "../service-paseo.ts";
 import { guardQaControlTarget, validateQaControlTargetSnapshot } from "./guards.ts";
 import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic, type QaTerminalTurnEntry } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
-import { decodeLocalImageDestination, readSafeRasterImage, trustedQaImageRoots } from "./images.ts";
+import { decodeWorkspaceLocalImageDestination, readSafeRasterImage, resolveWorkspaceLocalImageReadTarget } from "./images.ts";
 import { renderArchivedRound, renderArchivedTopic } from "./render.ts";
 import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
 import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
@@ -3857,10 +3857,12 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (source.source.kind === "attachment") {
       return await readSafeRasterImage({ path: source.source.path, trustedAttachment: true });
     }
-    const decoded = decodeLocalImageDestination(source.source.dest);
+    // R254 / REQ-122: 文本图路径统一走工作区相对路径解码；相对路径仅以有效绝对 cwd 为唯一根（绝不放行 home 产物目录）。
+    const decoded = decodeWorkspaceLocalImageDestination(source.source.dest);
     if (!decoded.ok) return { ok: false, code: "NOT_ALLOWED" };
-    const cwd = typeof snap.agent.cwd === "string" && snap.agent.cwd.length > 0 ? snap.agent.cwd : undefined;
-    return await readSafeRasterImage({ path: decoded.path, roots: trustedQaImageRoots(cwd, trustedImageHome) });
+    const readTarget = resolveWorkspaceLocalImageReadTarget(decoded, { cwd: snap.agent.cwd, trustedHome: trustedImageHome });
+    if (!readTarget.ok) return { ok: false, code: readTarget.code };
+    return await readSafeRasterImage({ path: readTarget.path, roots: readTarget.roots });
   };
 
   /* ------------------------------- wiring / dispose ------------------------------- */
