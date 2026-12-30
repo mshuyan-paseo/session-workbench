@@ -1,4 +1,4 @@
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { RequirementItem, RequirementLiveFacts } from "../../shared/contracts";
@@ -11,6 +11,11 @@ import {
   type RequirementLiveSublineTone,
 } from "../../shared/requirements";
 import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from "./theme";
+
+/** R243：副行严格单行尾部省略；RN Web 除 numberOfLines/ellipsizeMode 外显式补齐 CSS 兼容属性。 */
+const SUBLINE_WEB_SINGLE_LINE_STYLE: any = Platform.OS === "web"
+  ? { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
+  : {};
 
 /**
  * 需求清单列表：对齐 Paseo v0.21.4 原生「任务 / 子代理」轨道面板的行框架
@@ -27,7 +32,8 @@ import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from ".
  *    「标记完成 / 取消需求」按钮；展开态同样不渲染任何大小徽标或「还差：…」。
  *  - size / remaining / blockedBy / batch / mergedInto 仍完整保留在数据结构、shared/requirements.ts
  *    排序算法与工具契约/系统提示词中，仅供 AI 内部排序调度；本组件只读展示，不改写条目、不参与排序计算。
- *  - 仍无行背景、无竖条、无可见编号；仅展示必要详情，不提供拖动或编辑。
+ *  - 仍无行背景、无竖条；R243 起标题行首内联轻量次色等宽编号（与标题同一 <Text> 节点自然折行、零额外行高），
+ *    副行「等 Rxxx」携带目标标题且单行尾部省略；仅展示必要详情，不提供拖动或编辑。
  * 行框架是普通 View（承载轨道几何）；仅标题行 [图标 + 标题] 是 Pressable
  * （accessibilityRole="button" + accessibilityState.expanded），点击原地手风琴展开单条
  * expandedId（仅展开一条，再点收起）。展开块是标题行 Pressable 的兄弟节点而非子节点：
@@ -167,8 +173,9 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
           >
             <StatusIcon status={item.status} theme={theme} size={m.statusIcon} />
           </View>
-          {/* 标题列：R71 起永远只有标题 <Text> 一个子节点——标题完整换行不截断，390 窄宽与长文本不溢出；
-              折叠态不再有任何第二行元信息（大小徽标 / 还差 / 等待 Rx / 批次 / 已并入 全部不进列表）。 */}
+          {/* 标题列：R71 起折叠态不再有任何第二行元信息（大小徽标 / 还差 / 等待 Rx / 批次 / 已并入 全部不进列表）；
+              R243 起标题 <Text> 行首内联轻量次色等宽编号（同一文本节点自然同行折行、不增行高、不截断长标题），
+              已关闭态删除线/透明度仍落在这同一标题 <Text> 上。 */}
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text
               style={{
@@ -180,25 +187,36 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
                 textDecorationLine: closed ? "line-through" : "none",
               }}
             >
+              <Text
+                testID={`requirement-title-id-${item.id}`}
+                style={{ color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}
+              >
+                {`${item.id} `}
+              </Text>
               {item.title}
             </Text>
-            {/* R174：实时副行（仅 active 条目，六层互斥优先级由 deriveRequirementLiveSubline 唯一决定）。
+            {/* R174 + R243：实时副行（仅 active 条目，六层互斥优先级由 deriveRequirementLiveSubline 唯一决定）；
+                「等 Rxxx」带目标标题且固定前缀「等 R1 等 N 项 · 」在前，长标题单行尾部省略不折行不撑高。
                 非 Pressable、无按钮：等待确认只是状态提示，绝不新增确认卡片按钮。 */}
             {subline !== null ? (
               <View
                 testID={`requirement-live-subline-${item.id}`}
-                style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 1 }}
+                style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 1, minWidth: 0 }}
               >
-              <View>
+              <View style={{ flexShrink: 0 }}>
                   <Icon name={subline.icon} size={12} color={sublineColor(subline.tone, theme)} />
                 </View>
                 <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
                   style={{
                     flexShrink: 1,
+                    minWidth: 0,
                     fontSize: sm,
                     lineHeight: textLineHeight(sm),
                     fontWeight: "400",
                     color: subline.tone === "muted" ? colors.foregroundMuted : sublineColor(subline.tone, theme),
+                    ...SUBLINE_WEB_SINGLE_LINE_STYLE,
                   }}
                 >
                   {subline.text}

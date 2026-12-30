@@ -1242,6 +1242,116 @@ async function fullFormSuite() {
     await page2.close();
   });
 
+  await check('R242 完整表单-待处理面板 single：零勾选仅填补充说明即可直接提交，双空/纯空白仍禁用且提示含「或填写补充说明」；回传载荷 selectedIds:[] + note 与落盘一致', async () => {
+    await resetLegacyPage();
+    await page.evaluate(() => { window.fixture.submitCalls = []; window.fixture.sendCalls = []; });
+    const input = singleInput('R242 单选只写补充说明');
+    await seedLegacyCards([{ input }]);
+    await openLegacyPanel();
+    const cardView = legacyCard(page);
+    const confirm = actionButton(cardView, '确认方案');
+    const hintOf = async button => (await button.getAttribute('aria-description')) || (await button.getAttribute('data-accessibility-hint')) || '';
+    assert.equal(await confirm.getAttribute('aria-disabled'), 'true', '双空初始主按钮禁用');
+    assert.equal(await hintOf(confirm), '请选择一个选项或填写补充说明后再提交', '禁用要求文案准确反映可填写补充说明');
+    const note = cardView.getByRole('textbox', { name: '补充说明', exact: true });
+    await note.fill('   ');
+    assert.equal(await confirm.getAttribute('aria-disabled'), 'true', '纯空白补充说明不解除禁用');
+    assert.equal(await hintOf(confirm), '请选择一个选项或填写补充说明后再提交');
+    await note.fill('  不选任何方案，先按我的补充说明小范围试运行  ');
+    assert.equal(await confirm.getAttribute('aria-disabled'), null, '非空补充说明使零勾选主按钮可点击');
+    assert.equal((await hintOf(confirm)).length, 0, '可提交后不再输出禁用原因');
+    await confirm.click();
+    await legacyPill(page).waitFor({ state: 'detached' });
+    await page.waitForFunction(() => window.fixture.sendCalls.length === 1);
+    const state = await page.evaluate(() => {
+      const sends = window.fixture.sendCalls.slice();
+      const doc = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}')['session-workbench-choices'];
+      return { sends, submission: doc?.cards?.['c-1']?.submission ?? null };
+    });
+    assert.equal(state.sends.length, 1, '点击一次只外发一条消息');
+    const payload = JSON.parse(state.sends[0].text.split('\n')[1]);
+    assert.deepEqual({ cardId: payload.cardId, action: payload.action, selectedIds: payload.selectedIds, note: payload.note }, {
+      cardId: 'c-1', action: 'confirm_plan', selectedIds: [], note: '不选任何方案，先按我的补充说明小范围试运行',
+    });
+    assert.deepEqual(state.submission.selectedIds, []);
+    assert.equal(state.submission.note, '不选任何方案，先按我的补充说明小范围试运行');
+    assert.equal(state.submission.sendFailed, false);
+    // choices-host 的 legacy 单卡替身沿用旧文档形态（缺省 delivery 且 sendFailed:false 等价 sent）；真实服务端两阶段另由 R242 node 回归锁定。
+    assert.ok(state.submission.delivery === undefined || state.submission.delivery === 'sent', `legacy 替身落盘应为已送达语义: ${state.submission.delivery}`);
+    await shot(page, 'r242-legacy-single-note-submit.png');
+  });
+
+  await check('R242 问答专注页真实 Edge：single 与 multi 零勾选仅填补充说明底栏发送均放行，双空/纯空白仍禁用并输出含备注提示；submit_batch 载荷/宿主回传/落盘/时间线回执全链路闭环', async () => {
+    const variants = [
+      { mode: 'single', input: singleInput('R242 专注页单选只写补充说明'), actionId: 'confirm_plan', label: '确认方案', hint: '请选择一个选项或填写补充说明后再提交' },
+      {
+        mode: 'multi',
+        input: {
+          ...multiInput(),
+          title: 'R242 专注页多选只写补充说明',
+          groups: [],
+          notePlaceholder: '补充说明（可选）',
+          items: [{ id: 'opt-a', label: '选项 A' }, { id: 'opt-b', label: '选项 B' }],
+        },
+        actionId: 'send_selected',
+        label: '发送所选',
+        hint: '请至少勾选一项或填写补充说明后再提交',
+      },
+    ];
+    for (const variant of variants) {
+      await page.goto(url);
+      await page.evaluate(() => { window.fixture.qaV3LegacyPillEnabled = false; });
+      await seedWithFocus(page, variant.input, { mode: 'light', compact: false });
+      await actionButton(card(page), '去问答处理 →').click();
+      await focusHost(page).waitFor({ state: 'visible' });
+      await focusScreen(page).waitFor({ state: 'visible' });
+      const focusCard = page.locator('[data-testid="qa-focus-card-c-1"]');
+      await focusCard.waitFor({ state: 'visible' });
+      const send = page.locator('[data-testid="qa-followup-send"]');
+      await send.waitFor({ state: 'visible' });
+      const hintOf = async () => (await send.getAttribute('aria-description')) || (await send.getAttribute('data-accessibility-hint')) || '';
+      assert.equal(await send.getAttribute('aria-disabled'), 'true', `${variant.mode}: 双空底栏发送禁用`);
+      assert.equal(await hintOf(), variant.hint, `${variant.mode}: 禁用无障碍原因包含备注提示`);
+      const note = focusCard.getByRole('textbox', { name: '补充说明', exact: true });
+      await note.fill('   ');
+      assert.equal(await send.getAttribute('aria-disabled'), 'true', `${variant.mode}: 纯空白备注仍禁用`);
+      assert.equal(await hintOf(), variant.hint);
+      const noteText = variant.mode === 'single' ? '只在专注页写补充说明，先小范围验证' : '多选都不合适，按补充说明执行';
+      await note.fill(`  ${noteText}  `);
+      assert.equal(await send.getAttribute('aria-disabled'), null, `${variant.mode}: 非空补充说明使底栏发送放行`);
+      assert.equal((await hintOf()).length, 0, `${variant.mode}: 可发送后不输出禁用原因`);
+      await send.click();
+      await page.waitForFunction(() => window.fixture.qaV3BatchSends.length === 1);
+      await page.waitForFunction(() => JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}')['session-workbench-choices']?.cards?.['c-1']?.submission?.delivery === 'sent');
+      await page.waitForFunction(() => (document.querySelector('[data-testid^="choice-card-"]')?.innerText ?? '').includes('✓ 已提交：'));
+      const state = await page.evaluate(() => {
+        const meta = JSON.parse(localStorage.getItem('choices.test.meta.a1') ?? '{}');
+        const f = window.fixture;
+        return {
+          batchCalls: f.qaV3Calls.filter(call => call.input?.action === 'submit_batch').map(call => call.input),
+          sends: f.qaV3BatchSends.slice(),
+          submission: meta['session-workbench-choices']?.cards?.['c-1']?.submission ?? null,
+          receipt: document.querySelector('[data-testid^="choice-card-"]')?.innerText ?? '',
+        };
+      });
+      assert.equal(state.batchCalls.length, 1, `${variant.mode}: 仅一次 submit_batch`);
+      assert.deepEqual(state.batchCalls[0].cards, [{ cardId: 'c-1', actionId: variant.actionId, selectedIds: [], note: noteText }], `${variant.mode}: 批量载荷零勾选 + trim 后 note`);
+      assert.equal(state.sends.length, 1, `${variant.mode}: 仅外发一条`);
+      assert.ok(state.sends[0].text.includes('<session-workbench-choices submitted>'), `${variant.mode}: 回传含固定围栏`);
+      const fenced = JSON.parse(state.sends[0].text.split('\n')[1]);
+      assert.deepEqual({ cardId: fenced.cardId, action: fenced.action, selectedIds: fenced.selectedIds, note: fenced.note }, {
+        cardId: 'c-1', action: variant.actionId, selectedIds: [], note: noteText,
+      }, `${variant.mode}: 发回主控载荷 selectedIds:[] + note`);
+      assert.deepEqual(state.submission.selectedIds, []);
+      assert.equal(state.submission.action, variant.actionId);
+      assert.equal(state.submission.note, noteText);
+      assert.equal(state.submission.delivery, 'sent');
+      assert.equal(state.submission.sendFailed, false);
+      assert.ok(state.receipt.includes(`✓ 已提交：${noteText}`), `${variant.mode}: 主聊天时间线回执展示补充说明原文: ${state.receipt}`);
+      await shot(page, `r242-focus-${variant.mode}-note-submit.png`);
+    }
+  });
+
   await check('R183 r2 完整表单迁移: 全程零 pageerror / console.error', async () => {
     assert.deepEqual(errors, []);
   });

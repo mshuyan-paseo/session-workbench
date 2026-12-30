@@ -1300,7 +1300,8 @@ try {
         for (let node; (node = walker.nextNode());) {
           const text = node.data.trim();
           // R174: the approved second-line live subline is asserted separately; legacy R71 helpers normalize it out.
-          if (text && !node.parentElement?.closest('[data-testid^="requirement-live-subline-"]')) frameLeaves.push(text);
+          // R243: inline line-start id is a nested lightweight fragment inside the title <Text>; asserted via titleChildTestIds/titleIdText below.
+          if (text && !node.parentElement?.closest('[data-testid^="requirement-live-subline-"]') && !node.parentElement?.closest('[data-testid^="requirement-title-id-"]')) frameLeaves.push(text);
         }
       }
       rows[id] = {
@@ -1309,6 +1310,8 @@ try {
         titleText: titleNode?.textContent ?? '',
         titleTag: titleNode?.tagName ?? null,
         titleHasElementChildren: titleNode ? titleNode.children.length > 0 : null,
+        titleChildTestIds: titleNode ? [...titleNode.children].map(child => child.getAttribute('data-testid')) : [],
+        titleIdText: titleNode?.querySelector('[data-testid^="requirement-title-id-"]')?.textContent ?? '',
         frameText: frameLeaves.join('\n'),
         frameLeaves,
         hasLiveSubline: Boolean(frame?.querySelector('[data-testid^="requirement-live-subline-"]')),
@@ -1331,9 +1334,10 @@ try {
     const title = titleOfIndexed(items, id);
     const row = snap.rows[id];
     assert.ok(row, `${label}: row ${id} present`);
-    assert.equal(row.titleText, title, `${label}: ${id} 标题列唯一内容就是标题`);
+    assert.equal(row.titleText, `${id} ${title}`, `${label}: ${id} 标题列文本为行首轻量编号 + 标题`);
     assert.ok(row.columnChildren === 1 || row.columnChildren === 2, `${label}: ${id} 折叠行标题列为标题 Text（R174 活跃行另可带唯一实况副行）`);
-    assert.equal(row.titleHasElementChildren, false, `${label}: ${id} 标题节点内部不得嵌套徽标/子元素`);
+    assert.deepEqual(row.titleChildTestIds, [`requirement-title-id-${id}`], `${label}: ${id} R243 标题节点唯一内联子元素为行首轻量编号`);
+    assert.equal(row.titleIdText, `${id} `, `${label}: ${id} R243 行首编号紧跟空格再同行标题`);
     assert.deepEqual(row.frameLeaves, [title], `${label}: ${id} 折叠行只剩标题文本，无第二条元信息行`);
     assert.equal(row.frameText, title, `${label}: ${id} 折叠行整行可读文本只有标题`);
   };
@@ -1397,6 +1401,16 @@ try {
     const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
     for (let node; (node = walker.nextNode());) {
       if (!node.data.trim()) continue;
+      // R243:「等 Rxxx」副行是严格单行尾部省略（nowrap + overflow hidden + textOverflow ellipsis）。
+      // 其 Range 固有文本矩形会超过裁剪盒，但裁剪盒自身必须在面板内且 scrollWidth 不增长；此时不算布局横向溢出。
+      const leaf = node.parentElement;
+      if (leaf) {
+        const leafStyle = getComputedStyle(leaf);
+        if (leafStyle.whiteSpace === 'nowrap' && leafStyle.overflow === 'hidden' && leafStyle.textOverflow === 'ellipsis') {
+          const leafRect = leaf.getBoundingClientRect();
+          if (leafRect.left >= rect.left - 1 && leafRect.right <= rect.right + 1 && leaf.scrollWidth >= leaf.clientWidth) continue;
+        }
+      }
       const range = document.createRange();
       range.selectNodeContents(node);
       for (const r of range.getClientRects()) {
@@ -2749,6 +2763,248 @@ try {
       window.fixture.removeGoal('a1');
     });
     await page.setViewportSize({ width: 1280, height: 900 });
+  });
+  // ---- R243：需求行首轻量编号 + 「等 Rxxx」副行带目标标题；真实 Edge 桌面 1280 / 手机 390 布局与截断回归 ----
+  const verifyR243RequirementIdAndTargetTitleInEdge = async ({ tag, width, height }) => {
+    const page = await browser.newPage({ viewport: { width, height } });
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.stack ?? error.message));
+    page.on('console', msg => { if (msg.type() === 'error') pageErrors.push(msg.text()); });
+    try {
+      await page.goto(url);
+      await page.waitForSelector('[data-ca-scope]');
+      const longTargetTitle = '完成跨端全链路真实浏览器回归并核对所有边界条件、门禁日志与发布说明的最终版本后再统一收口';
+      const items = [
+        { title: '准备发布材料', status: 'pending' },
+        { title: '完成接口联调', status: 'in_progress' },
+        { title: longTargetTitle, status: 'in_progress' },
+        { title: '等待发布', status: 'pending', blockedBy: [{ id: 'R1', evidence: '先准备材料' }] },
+        { title: '等待多项前置', status: 'pending', blockedBy: [{ id: 'R3', evidence: '先做完长目标' }, { id: 'R1', evidence: '再准备材料' }] },
+        { title: '已关闭需求', status: 'done' },
+      ].map((item, index) => ({ ...item, id: `R${index + 1}` }));
+      const expectedSubline = {
+        R4: '等 R1 · 准备发布材料',
+        R5: `等 R3 等 2 项 · ${longTargetTitle}`,
+      };
+      await page.setViewportSize({ width, height });
+      await page.evaluate(({ items }) => {
+        const f = window.fixture;
+        f.setTheme('light');
+        f.unmountWorkbench?.();
+        f.removeGoal('a1');
+        f.removeRequirements('a1');
+        f.resetRequirementLive();
+        f.seedRequirements('a1', items);
+        f.mountWorkbench();
+      }, { items });
+      await page.locator('[data-testid="requirement-checklist-panel"]').waitFor({ state: 'visible' });
+      await page.waitForFunction(({ expected }) => {
+        const read = id => (document.querySelector(`[data-testid="requirement-live-subline-${id}"]`)?.textContent ?? '').trim();
+        return read('R4') === expected.R4 && read('R5') === expected.R5;
+      }, { expected: expectedSubline });
+      await page.waitForTimeout(180);
+
+      const measured = await page.evaluate(({ items, expected }) => {
+        const panel = document.querySelector('[data-testid="requirement-checklist-panel"]');
+        const panelRect = panel.getBoundingClientRect();
+        const scroll = panel.querySelector('[data-scrollview="true"]');
+        const failures = [];
+        const titles = {};
+        for (const item of items) {
+          const row = [...panel.querySelectorAll('[role="button"]')].find(el => (el.getAttribute('aria-label') ?? '').startsWith(`${item.id} `));
+          if (!row) { failures.push(`row ${item.id} missing`); continue; }
+          const idSpan = row.querySelector(`[data-testid="requirement-title-id-${item.id}"]`);
+          const titleOuter = idSpan?.parentElement;
+          if (!idSpan || !titleOuter) { failures.push(`title id/title outer ${item.id} missing`); continue; }
+          const idRect = idSpan.getBoundingClientRect();
+          const outerRect = titleOuter.getBoundingClientRect();
+          const rowRect = row.getBoundingClientRect();
+          const outerStyle = getComputedStyle(titleOuter);
+          const idStyle = getComputedStyle(idSpan);
+          titles[item.id] = {
+            idText: idSpan.textContent,
+            outerText: titleOuter.textContent,
+            idRect: { left: idRect.left, right: idRect.right, top: idRect.top, bottom: idRect.bottom, width: idRect.width, height: idRect.height },
+            outerRect: { left: outerRect.left, right: outerRect.right, top: outerRect.top, bottom: outerRect.bottom, width: outerRect.width, height: outerRect.height },
+            rowRect: { left: rowRect.left, right: rowRect.right, top: rowRect.top, bottom: rowRect.bottom },
+            lineHeight: Number.parseFloat(outerStyle.lineHeight),
+            fontSize: Number.parseFloat(outerStyle.fontSize),
+            titleColor: outerStyle.color,
+            idColor: idStyle.color,
+            idFontVariant: idStyle.fontVariant,
+            idFontVariantNumeric: idStyle.fontVariantNumeric,
+            textDecorationLine: outerStyle.textDecorationLine,
+            opacity: Number(outerStyle.opacity),
+            titleWhiteSpace: outerStyle.whiteSpace,
+            titleOverflowWrap: outerStyle.overflowWrap || outerStyle.wordBreak,
+            rowChildCount: titleOuter.parentElement?.children.length ?? -1,
+          };
+        }
+        const measureSubline = (id, expectedText) => {
+          const outer = document.querySelector(`[data-testid="requirement-live-subline-${id}"]`);
+          if (!outer) return { ok: false, reason: 'outer missing' };
+          const outerText = (outer.textContent ?? '').trim();
+          const leaves = [...outer.querySelectorAll('span')].filter(el => (el.textContent ?? '').trim() === expectedText && el.children.length === 0);
+          const leaf = leaves.length > 0 ? leaves[leaves.length - 1] : null;
+          if (!leaf) return { ok: false, reason: 'leaf missing', outerText, html: outer.outerHTML.slice(0, 600) };
+          const style = getComputedStyle(leaf);
+          const leafRect = leaf.getBoundingClientRect();
+          const outerRect = outer.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(leaf);
+          const lineRects = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
+          const tops = [...new Set(lineRects.map(rect => Math.round(rect.top * 10) / 10))];
+          let prefix = null;
+          if (id === 'R5') {
+            const prefixText = '等 R3 等 2 项 · ';
+            const textNode = leaf.firstChild;
+            if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+              const prefixRange = document.createRange();
+              prefixRange.setStart(textNode, 0);
+              prefixRange.setEnd(textNode, prefixText.length);
+              const pr = prefixRange.getBoundingClientRect();
+              prefix = {
+                text: textNode.data.slice(0, prefixText.length),
+                width: pr.width, left: pr.left, right: pr.right, top: pr.top, bottom: pr.bottom, height: pr.height,
+              };
+            }
+          }
+          return {
+            ok: true,
+            outerText,
+            leafText: leaf.textContent,
+            leafScrollWidth: leaf.scrollWidth,
+            leafClientWidth: leaf.clientWidth,
+            outerScrollWidth: outer.scrollWidth,
+            outerClientWidth: outer.clientWidth,
+            leafRect: { left: leafRect.left, right: leafRect.right, top: leafRect.top, bottom: leafRect.bottom, width: leafRect.width, height: leafRect.height },
+            outerRect: { left: outerRect.left, right: outerRect.right, top: outerRect.top, bottom: outerRect.bottom, width: outerRect.width, height: outerRect.height },
+            lineHeight: Number.parseFloat(style.lineHeight),
+            fontSize: Number.parseFloat(style.fontSize),
+            whiteSpace: style.whiteSpace,
+            textOverflow: style.textOverflow,
+            overflow: style.overflow,
+            lineRectCount: lineRects.length,
+            distinctLineTops: tops.length,
+            color: style.color,
+            prefix,
+          };
+        };
+        const sublines = {
+          R4: measureSubline('R4', expected.R4),
+          R5: measureSubline('R5', expected.R5),
+        };
+        const rowButtons = [...panel.querySelectorAll('[role="button"]')].filter(el => /^R\d+ /.test(el.getAttribute('aria-label') ?? ''));
+        const rowRects = rowButtons.map(el => {
+          const r = el.getBoundingClientRect();
+          return { label: (el.getAttribute('aria-label') ?? '').slice(0, 40), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        });
+        return {
+          ok: failures.length === 0,
+          failures,
+          titles,
+          sublines,
+          panelRect: { left: panelRect.left, right: panelRect.right, top: panelRect.top, bottom: panelRect.bottom, width: panelRect.width, height: panelRect.height },
+          rowRects,
+          docScrollWidth: document.documentElement.scrollWidth,
+          bodyScrollWidth: document.body.scrollWidth,
+          panelScrollWidth: panel.scrollWidth,
+          panelClientWidth: panel.clientWidth,
+          scrollScrollWidth: scroll?.scrollWidth ?? null,
+          scrollClientWidth: scroll?.clientWidth ?? null,
+          viewport: { width: innerWidth, height: innerHeight },
+        };
+      }, { items, expected: expectedSubline });
+
+      assert.deepEqual(measured.failures, [], `${tag}: R243 行/编号 DOM 缺失: ${JSON.stringify(measured.failures)}`);
+      for (const item of items) {
+        const m = measured.titles[item.id];
+        assert.ok(m, `${tag}/${item.id}: 必须测量到标题行`);
+        assert.equal(m.idText, `${item.id} `, `${tag}/${item.id}: 行首编号文本`);
+        assert.equal(m.outerText, `${item.id} ${item.title}`, `${tag}/${item.id}: 编号与标题同属一个标题 <Text> 节点`);
+        assert.ok(m.idRect.width > 0 && m.idRect.height > 0, `${tag}/${item.id}: 行首编号可见`);
+        assert.ok(m.idRect.left >= measured.panelRect.left - 1 && m.idRect.right <= measured.panelRect.right + 1, `${tag}/${item.id}: 编号在面板内 ${JSON.stringify(m.idRect)} vs ${JSON.stringify(measured.panelRect)}`);
+        assert.ok(m.idRect.right <= measured.viewport.width + 1, `${tag}/${item.id}: 编号不得横向溢出视口`);
+        assert.ok(m.idRect.top >= m.outerRect.top - 1.5 && m.idRect.top <= m.outerRect.top + 3, `${tag}/${item.id}: 编号必须位于标题首行同行位置 idTop=${m.idRect.top} outerTop=${m.outerRect.top}`);
+        assert.ok(m.idRect.height <= m.lineHeight + 3, `${tag}/${item.id}: 编号不得撑高行高 idH=${m.idRect.height} lineH=${m.lineHeight}`);
+        assert.ok(m.idRect.left >= m.outerRect.left - 1 && m.idRect.left <= m.outerRect.left + 2, `${tag}/${item.id}: 编号必须内联在标题行首 idLeft=${m.idRect.left} outerLeft=${m.outerRect.left}`);
+        assert.ok(m.outerRect.right <= measured.panelRect.right + 1, `${tag}/${item.id}: 标题不得溢出面板`);
+        assert.ok(m.outerRect.height >= m.lineHeight - 1, `${tag}/${item.id}: 标题高度不低于单行行高`);
+        const isLongTarget = item.title === longTargetTitle;
+        if (!isLongTarget) {
+          assert.ok(m.outerRect.height <= m.lineHeight + 3, `${tag}/${item.id}: 短标题保持单行零额外行高 outerH=${m.outerRect.height} lineH=${m.lineHeight}`);
+        } else {
+          assert.ok(m.outerRect.height <= m.lineHeight * 4, `${tag}/${item.id}: 长标题自然折行且高度受控 outerH=${m.outerRect.height} lineH=${m.lineHeight}`);
+        }
+        if (item.status === 'done') {
+          assert.ok(m.textDecorationLine.includes('line-through'), `${tag}/${item.id}: 已关闭态删除线覆盖整条标题（含编号）: ${m.textDecorationLine}`);
+          assert.ok(m.opacity > 0 && m.opacity < 1, `${tag}/${item.id}: 已关闭态透明度保持弱化: ${m.opacity}`);
+        } else {
+          assert.equal(m.textDecorationLine, 'none', `${tag}/${item.id}: 开放行无删除线`);
+        }
+      }
+      // 次色等宽编号：进行中行标题为前景色，编号仍为次色（与待办行次色标题一致）；且启用 tabular-nums。
+      assert.notEqual(measured.titles.R2.idColor, measured.titles.R2.titleColor, `${tag}: 进行中行编号必须为次色而非正文前景色`);
+      assert.equal(measured.titles.R2.idColor, measured.titles.R1.titleColor, `${tag}: 编号颜色应等于主题次色 fogroundMuted`);
+      for (const item of items) {
+        const m = measured.titles[item.id];
+        const variant = `${m.idFontVariant ?? ''} ${m.idFontVariantNumeric ?? ''}`;
+        assert.ok(variant.includes('tabular-nums'), `${tag}/${item.id}: 编号启用 tabular-nums 等宽数字，实际 fontVariant=${m.idFontVariant} numeric=${m.idFontVariantNumeric}`);
+      }
+
+      const s4 = measured.sublines.R4;
+      assert.ok(s4.ok, `${tag}: R4 单行副行可测量: ${JSON.stringify(s4)}`);
+      assert.equal(s4.outerText, expectedSubline.R4, `${tag}: 单项副行「等 R1 · 目标标题」完整展示`);
+      assert.equal(s4.leafText.trim(), expectedSubline.R4);
+      assert.equal(s4.whiteSpace, 'nowrap', `${tag}: 副行 nowrap`);
+      assert.equal(s4.overflow, 'hidden', `${tag}: 副行 overflow hidden`);
+      assert.equal(s4.textOverflow, 'ellipsis', `${tag}: 副行 textOverflow ellipsis`);
+      assert.equal(s4.distinctLineTops, 1, `${tag}: 单项副行必须单行不折行`);
+      assert.ok(s4.leafRect.height <= s4.lineHeight + 2, `${tag}: 单项副行高度不超过单行行高 ${s4.leafRect.height} vs ${s4.lineHeight}`);
+      assert.ok(s4.leafRect.left >= measured.panelRect.left - 1 && s4.leafRect.right <= measured.panelRect.right + 1, `${tag}: 单项副行在面板内`);
+      assert.ok(s4.leafScrollWidth <= s4.leafClientWidth + 1, `${tag}: 短标题单项副行完整无需省略`);
+      assert.ok(s4.outerScrollWidth <= s4.outerClientWidth + 1, `${tag}: 单项副行容器零横向溢出`);
+
+      const s5 = measured.sublines.R5;
+      assert.ok(s5.ok, `${tag}: R5 多项副行可测量: ${JSON.stringify(s5)}`);
+      assert.equal(s5.outerText, expectedSubline.R5, `${tag}: 多项副行完整文本为「等 R3 等 2 项 · 长标题」`);
+      assert.equal(s5.leafText.trim(), expectedSubline.R5);
+      assert.equal(s5.whiteSpace, 'nowrap', `${tag}: 多项副行 nowrap`);
+      assert.equal(s5.overflow, 'hidden', `${tag}: 多项副行 overflow hidden`);
+      assert.equal(s5.textOverflow, 'ellipsis', `${tag}: 多项副行 textOverflow ellipsis`);
+      assert.equal(s5.distinctLineTops, 1, `${tag}: 长目标标题副行必须单行不折行`);
+      assert.ok(s5.leafRect.height <= s5.lineHeight + 2, `${tag}: 长目标标题副行高度不超过单行行高 ${s5.leafRect.height} vs ${s5.lineHeight}`);
+      assert.ok(s5.leafRect.left >= measured.panelRect.left - 1 && s5.leafRect.right <= measured.panelRect.right + 1, `${tag}: 多项副行在面板内`);
+      assert.ok(s5.leafScrollWidth > s5.leafClientWidth, `${tag}: 长目标标题必须真实触发单行尾部省略 scrollWidth=${s5.leafScrollWidth} clientWidth=${s5.leafClientWidth}`);
+      assert.ok(s5.outerScrollWidth <= s5.outerClientWidth + 1, `${tag}: 多项副行容器零横向溢出 outerScroll=${s5.outerScrollWidth} outerClient=${s5.outerClientWidth}`);
+      assert.ok(s5.prefix, `${tag}: 多项副行前缀可测量`);
+      assert.equal(s5.prefix.text, '等 R3 等 2 项 · ', `${tag}: 多项副行固定前缀「等 R3 等 2 项 · 」`);
+      assert.ok(s5.prefix.width > 0 && s5.prefix.right <= s5.leafRect.right + 1, `${tag}: 前缀「等 R3 等 2 项 · 」位于截断前且完整可见 prefixRight=${s5.prefix.right} leafRight=${s5.leafRect.right}`);
+      assert.ok(s5.prefix.right <= measured.panelRect.right + 1, `${tag}: 前缀不得被裁出面板`);
+      assert.ok(s5.prefix.top >= s5.leafRect.top - 1 && s5.prefix.top <= s5.leafRect.top + 3, `${tag}: 前缀与单行副行同一行`);
+
+      assert.equal(measured.docScrollWidth, measured.viewport.width, `${tag}: 文档零横向溢出 doc=${measured.docScrollWidth} viewport=${measured.viewport.width}`);
+      assert.ok(measured.bodyScrollWidth <= measured.viewport.width + 1, `${tag}: body 零横向溢出 ${measured.bodyScrollWidth}`);
+      assert.ok(measured.panelScrollWidth <= measured.panelClientWidth + 1, `${tag}: 面板自身零横向溢出 ${measured.panelScrollWidth}/${measured.panelClientWidth}`);
+      if (measured.scrollScrollWidth !== null) {
+        assert.ok(measured.scrollScrollWidth <= measured.scrollClientWidth + 1, `${tag}: 面板滚动区零横向溢出 ${measured.scrollScrollWidth}/${measured.scrollClientWidth}`);
+      }
+      for (const r of measured.rowRects) {
+        assert.ok(r.left >= measured.panelRect.left - 1 && r.right <= measured.panelRect.right + 1, `${tag}: 行 ${r.label} 不得溢出面板 ${JSON.stringify(r)}`);
+      }
+      console.log(`R243_EDGE_EVIDENCE ${JSON.stringify({ tag, width, height, titles: measured.titles, sublines: measured.sublines })}`);
+      await mkdir(evidenceDir, { recursive: true });
+      await page.screenshot({ path: join(evidenceDir, `r243-${tag}.png`) });
+      assert.deepEqual(pageErrors, [], `${tag}: R243 独立真实 Edge 页零 pageerror/console.error`);
+    } finally {
+      await page.close();
+    }
+  };
+  await check('R243 真实 Edge 桌面 1280：行首轻量次色等宽编号与标题内联同行零额外行高；「等 Rxxx」副行单项/多项带目标标题且单行省略不丢总数、零横向溢出', async () => {
+    await verifyR243RequirementIdAndTargetTitleInEdge({ tag: 'desktop1280', width: 1280, height: 900 });
+  });
+  await check('R243 真实 Edge 手机 390：行首轻量次色等宽编号与标题内联同行零额外行高；「等 Rxxx」副行单项/多项带目标标题且单行省略不丢总数、零横向溢出', async () => {
+    await verifyR243RequirementIdAndTargetTitleInEdge({ tag: 'mobile390', width: 390, height: 844 });
   });
   await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
   console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
