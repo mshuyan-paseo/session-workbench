@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.3（2026-12-30）
 
 ### R242 单选/多选卡片支持零勾选仅填写补充说明直接提交 + R243 需求行首轻量编号与「等 Rxxx」副行带目标标题（`session-workbench` `v0.9.3` 批次 `sw-0.9.3`，隔离仓 `artifacts/work-sw-093/repo`，分支 `feat/sw-093-choice-note-and-req-id`，初建基线 `origin/feat/r235-qa-mark-gate = 907f9355fb6c122d4e46bb60dd73ff8653e0d53e`；已普通 `--no-ff` 合并 `origin/main = origin/dev = v0.9.2^{} = a7d4eb8d1e19cb85dca1e13c2e2e34278c98bfee`，当前版本与 `origin/main` 一致保持 `0.9.2`、未改到 `0.9.3`，仅推功能分支，不发版/不打 tag）
 
