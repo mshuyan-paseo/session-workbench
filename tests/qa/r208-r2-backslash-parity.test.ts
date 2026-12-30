@@ -8,8 +8,8 @@ import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.t
  * and must never open/close math. Matrix: run lengths 1..4 x each of (, [, ), ].
  */
 const slashes = (n: number) => "\\".repeat(n);
-const fake = "![公式内伪图](C:/repo/r2-fake.png)";
-const real = "![公式外真图](C:/repo/r2-real.png)";
+const fake = "[公式内伪图](C:/repo/r2-fake.png)";
+const real = "[公式外真图](C:/repo/r2-real.png)";
 
 for (const bracket of ["(", "["] as const) {
   for (let n = 1; n <= 4; n += 1) {

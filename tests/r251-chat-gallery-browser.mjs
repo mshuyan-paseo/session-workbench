@@ -42,7 +42,7 @@ const items = [
 const LIST = 'session-workbench.chat.session.images.list';
 const READ = 'session-workbench.chat.session.image.read';
 const OLD = 'session-workbench.chat.message.image.read';
-const TEXT = '第一轮、第二轮与第三轮共五张图：\n![第三轮·当前图一](C:/稿/m2a.png)\n![第三轮·当前图二](C:/稿/m2b.png)';
+const TEXT = '第一轮、第二轮与第三轮共五张图：\n[第三轮·当前图一](C:/稿/m2a.png)\n[第三轮·当前图二](C:/稿/m2b.png)';
 
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 const errors = [];
@@ -142,7 +142,9 @@ await check('R251-EDGE-CROSS-TURN-OPEN 跨多轮整场相册：点击零延迟�
   assert.equal(await page.locator('[data-testid="qa-image-lightbox-source-hint"]').innerText(), 'AI 附图');
   assert.equal(await page.locator('[data-testid="qa-image-lightbox-next"]').getAttribute('aria-disabled'), 'true');
   assert.equal(await page.locator('[data-testid="qa-image-lightbox-prev"]').getAttribute('aria-disabled'), null);
-  assert.deepEqual(await readCalls(), [], '末张相邻图已由附图条缓存命中，不发起任何额外读图 RPC');
+  // R256 / REQ-124：±2 预载——末张（5/5）只预载 index2 用户图与 index3（m2 idx0 已由附图条缓存命中），仍绝不批量拉全。
+  await page.waitForFunction(() => (window.__R251_CALLS || []).some(c => c.name === 'session-workbench.chat.session.image.read' && c.input.kind === 'user'));
+  assert.deepEqual((await readCalls()).map(c => `${c.kind}:${c.locator}:${c.index}`), ['user:u1:0'], '±2 只预载相邻用户图，其余已由附图条缓存命中');
   // 上一张 → 索引3（当前消息第一张，同样已缓存）。
   await page.locator('[data-testid="qa-image-lightbox-prev"]').click();
   await waitCounter('4 / 5');
@@ -150,9 +152,9 @@ await check('R251-EDGE-CROSS-TURN-OPEN 跨多轮整场相册：点击零延迟�
   await waitNoLoading();
   assert.equal((await currentImage()).alt, '第三轮·当前图一');
   assert.equal((await imageMatches(images[1])).ok, true, '真实渲染图片字节应为 dashboard 夹具');
-  await page.waitForFunction(() => (window.__R251_CALLS || []).some(c => c.name === 'session-workbench.chat.session.image.read' && c.input.kind === 'user'));
+  await page.waitForFunction(() => (window.__R251_CALLS || []).some(c => c.name === 'session-workbench.chat.session.image.read' && c.input.locator === 'm1' && c.input.index === 1));
   let calls = await readCalls();
-  assert.deepEqual(calls.map(c => `${c.kind}:${c.locator}:${c.index}`), ['user:u1:0'], '仅预载相邻的用户图，未触碰更早 m1 图');
+  assert.deepEqual(calls.map(c => `${c.kind}:${c.locator}:${c.index}`), ['user:u1:0', 'assistant:m1:1'], '±2 仅预载相邻用户图与下一张历史图 m1#1');
   // 再上一张 → 索引2 用户上传图（真正走新 RPC 读取）。
   await page.locator('[data-testid="qa-image-lightbox-prev"]').click();
   await waitCounter('3 / 5');
@@ -161,9 +163,10 @@ await check('R251-EDGE-CROSS-TURN-OPEN 跨多轮整场相册：点击零延迟�
   assert.equal((await currentImage()).alt, '第二轮·我的图片');
   assert.equal((await imageMatches(images[2])).ok, true, '用户上传图应由新 gallery read RPC 返回并经安全缓存显示');
   assert.equal(await page.locator('[data-testid="qa-image-lightbox-source-hint"]').innerText(), '我的图片');
-  await page.waitForFunction(() => (window.__R251_CALLS || []).some(c => c.name === 'session-workbench.chat.session.image.read' && c.input.locator === 'm1' && c.input.index === 1));
+  await page.waitForFunction(() => (window.__R251_CALLS || []).some(c => c.name === 'session-workbench.chat.session.image.read' && c.input.locator === 'm1' && c.input.index === 0));
   calls = await readCalls();
-  assert.equal(calls.some(c => c.locator === 'm1' && c.index === 0), false, '尚未滑动到最旧图前不得批量预取');
+  assert.equal(calls.some(c => c.locator === 'm1' && c.index === 0), true, '±2 邻域在当前 index2 时允许预载最远的 index0');
+  assert.equal(new Set(calls.map(c => `${c.kind}:${c.locator}:${c.index}`)).size <= 3, true, '仅 ±2 邻域，绝无批量全量请求');
   // 键盘 ArrowLeft 同事件全局+根去重，只切一张到索引1（第一轮工作台）；再切到索引0（第一轮登录页）。
   await page.locator('[data-testid="qa-image-lightbox"]').focus();
   await page.keyboard.press('ArrowLeft');

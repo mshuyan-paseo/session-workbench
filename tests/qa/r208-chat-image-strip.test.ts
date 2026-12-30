@@ -17,29 +17,32 @@ const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1
 
 function candidates(text: string) { return extractChatStripImageCandidates(text); }
 
-test("R208 识别器：inline 裸目标/尖括号/file URL/标题，仅本地栅格，R254 合法工作区相对路径纳入；远程/SVG/普通链接/转义仍排除", () => {
+test("R208/R256 识别器：纯链接 [文字](本地图) 裸目标/尖括号/file URL/标题，仅本地栅格，R254 合法工作区相对路径纳入；远程/SVG/转义仍排除", () => {
   const text = [
-    "远程 ![r](https://x/a.png) 相对 ![rel](assets/a.png) 矢量 ![v](C:/a.svg) 普通 [link](C:/a.png) 转义 \\![esc](C:/a.png)",
-    '![登录页终稿](<file:///C:/设计稿/a%20b.png> "标题") 与 ![工作台](D:\\design\\two.jpg \'t\') 和 ![移动](C:/three.webp)',
-    "末尾 `![code](C:/fake.png)`。",
+    "远程 [r](https://x/a.png) 相对 [rel](assets/a.png) 矢量 [v](C:/a.svg) 普通 [link](C:/a.png)",
+    '[登录页终稿](<file:///C:/设计稿/a%20b.png> "标题") 与 [工作台](D:\\design\\two.jpg \'t\') 和 [移动](C:/three.webp)',
+    "末尾 `[code](C:/fake.png)`。",
+    "转义 \\[esc](C:/a.png)",
   ].join("\n");
   const r = candidates(text);
   // R254 / REQ-122：assets/a.png 是合法工作区相对栅格路径，按出现顺序纳入并标记 relative。
-  assert.deepEqual(r.items.map(x => x.alt), ["rel", "登录页终稿", "工作台", "移动"]);
-  assert.deepEqual(r.items.map(x => x.index), [0, 1, 2, 3]);
-  assert.equal(r.total, 4);
+  // R256 / REQ-124：普通 [link](C:/a.png) 纯链接现在进入消息底部附图条。
+  assert.deepEqual(r.items.map(x => x.alt), ["rel", "link", "登录页终稿", "工作台", "移动"]);
+  assert.deepEqual(r.items.map(x => x.index), [0, 1, 2, 3, 4]);
+  assert.equal(r.total, 5);
   assert.equal(r.items[0]!.destination, "assets/a.png");
   assert.equal(r.items[0]!.relative, true);
-  assert.equal(r.items[1]!.destination, "C:/设计稿/a b.png");
-  assert.equal(r.items[1]!.relative, false);
-  assert.equal(r.items[2]!.destination, "D:/design/two.jpg");
+  assert.equal(r.items[1]!.destination, "C:/a.png");
+  assert.equal(r.items[2]!.destination, "C:/设计稿/a b.png");
+  assert.equal(r.items[2]!.relative, false);
+  assert.equal(r.items[3]!.destination, "D:/design/two.jpg");
 });
 
 test("R208 识别器：引用式 full/collapsed/shortcut、定义先后与首定义、去重按规范路径首现定序", () => {
   const text = [
-    "先看 ![总览][Hero] 与 ![图注][hero] 和 ![Hero][]。",
-    "![唯一入口] 后面紧接 ![别名](C:/稿/a.png)。",
-    "![重复编码](<file:///C:/稿/a%2Epng>)",
+    "先看 [总览][Hero] 与 [图注][hero] 和 [Hero][]。",
+    "[唯一入口] 后面紧接 [别名](C:/稿/a.png)。",
+    "[重复编码](<file:///C:/稿/a%2Epng>)",
     "",
     "[HERO]: C:/稿/主视觉.png \"title\"",
     "[hero]: C:/稿/不应覆盖.png",
@@ -53,7 +56,7 @@ test("R208 识别器：引用式 full/collapsed/shortcut、定义先后与首定
 });
 
 test("R208 识别器：围栏/缩进/多行行内代码/HTML/公式里的伪图不进候选，区间外真图仍在", () => {
-  const fake = "![伪图](C:/repo/fake.png)";
+  const fake = "[伪图](C:/repo/fake.png)";
   const cases = [
     "```md\n" + fake + "\n```",
     "~~~\n" + fake + "\n~~~",
@@ -78,12 +81,12 @@ test("R208 识别器：围栏/缩进/多行行内代码/HTML/公式里的伪图�
   for (const text of cases) {
     assert.deepEqual(candidates(text).items, [], "应保守屏蔽/不支持: " + text);
   }
-  const mixed = "``" + fake + "``\n<pre>" + fake + "</pre>\n真图 ![真图](C:/repo/real.png)";
+  const mixed = "``" + fake + "``\n<pre>" + fake + "</pre>\n真图 [真图](C:/repo/real.png)";
   assert.deepEqual(candidates(mixed).items.map(x => [x.index, x.alt, x.destination]), [[0, "真图", "C:/repo/real.png"]]);
 });
 
 test("R208 识别器：CRLF/转义斜杠与8张上限、超8统计+N及有界计数，绝不改写原文", () => {
-  const refs = Array.from({ length: 11 }, (_, i) => `![图${i + 1}](C:/稿/${i + 1}.png)`).join("\r\n");
+  const refs = Array.from({ length: 11 }, (_, i) => `[图${i + 1}](C:/稿/${i + 1}.png)`).join("\r\n");
   const frozen = refs;
   const r = candidates(refs);
   assert.equal(frozen, refs);
@@ -93,7 +96,7 @@ test("R208 识别器：CRLF/转义斜杠与8张上限、超8统计+N及有界计
   assert.equal(r.countCapped, false);
   assert.equal(chatStripOverflowLabel(r), "+3");
   assert.equal(chatStripOverflowLabel(candidates(refs.split("\r\n").slice(0,8).join("\n"))), null);
-  const many = Array.from({ length: 70 }, (_, i) => `![g${i}](C:/稿/overflow-${i}.png)`).join("\n");
+  const many = Array.from({ length: 70 }, (_, i) => `[g${i}](C:/稿/overflow-${i}.png)`).join("\n");
   const capped = candidates(many);
   assert.equal(capped.items.length, 8);
   assert.equal(capped.total, CHAT_IMAGE_STRIP_MAX_TRACKED);
@@ -153,7 +156,7 @@ test("R208 服务端：权威原文重算 index，按原字节返回PNG/JPEG/GIF
   const s = setup(); try {
     for (const [name, bytes] of [["a.png", PNG],["b.jpg", JPEG],["c.gif", GIF],["d.webp", WEBP]] as const) writeFileSync(join(s.cwd, "稿", name), bytes);
     const p = s.cwd.replace(/\\/g, "/");
-    const text = `前 ![甲](<${p}/稿/a.png>) 中 ![乙](${p}/稿/b.jpg) ![丙](${p}/稿/c.gif) ![丁](${p}/稿/d.webp) 后`;
+    const text = `前 [甲](<${p}/稿/a.png>) 中 [乙](${p}/稿/b.jpg) [丙](${p}/稿/c.gif) [丁](${p}/稿/d.webp) 后`;
     for (const [i, [mime, bytes]] of [["image/png",PNG],["image/jpeg",JPEG],["image/gif",GIF],["image/webp",WEBP]].entries()) {
       const fake = fakePaseo("agent-1", s.cwd, s.pages(text));
       const read = createChatMessageImageHandler({ getPaseo: () => fake.api, trustedImageHome: s.home });
@@ -171,7 +174,7 @@ test("R208 服务端：时间线向前分页、重复messageId异文/畸形/错�
   const s = setup(); try {
     writeFileSync(join(s.cwd,"real.png"), PNG);
     const realDest = s.cwd.replace(/\\/g, "/") + "/real.png";
-    let r = s.pages(`![real](${realDest})`);
+    let r = s.pages(`[real](${realDest})`);
     r = [{ payload: { entries: [{ item: { type: "text", text: "newer" } }], hasOlder: true, startCursor: { id: "c1" } } }, ...r];
     let fake = fakePaseo("a", s.cwd, r);
     let read = createChatMessageImageHandler({ getPaseo: () => fake.api, trustedImageHome: s.home });
@@ -183,7 +186,7 @@ test("R208 服务端：时间线向前分页、重复messageId异文/畸形/错�
     assert.ok(fake.calls[1].signal instanceof AbortSignal);
     assert.deepEqual(await read({ agentId:"a", messageId:"missing", index:0 }), { ok:false, code:"NOT_FOUND" });
     // user_message with colliding id is never authoritative
-    fake = fakePaseo("a", s.cwd, s.pages(`![real](${realDest})`).map(p => ({ payload: { ...p.payload, entries: [{ item: { type:"user_message", messageId:"msg-1", text:p.payload.entries[0].item.text } }] } })));
+    fake = fakePaseo("a", s.cwd, s.pages(`[real](${realDest})`).map(p => ({ payload: { ...p.payload, entries: [{ item: { type:"user_message", messageId:"msg-1", text:p.payload.entries[0].item.text } }] } })));
     read = createChatMessageImageHandler({ getPaseo: () => fake.api, trustedImageHome: s.home });
     assert.deepEqual(await read({ agentId:"a", messageId:"msg-1", index:0 }), { ok:false, code:"NOT_FOUND" });
     for (const bad of [
@@ -191,7 +194,7 @@ test("R208 服务端：时间线向前分页、重复messageId异文/畸形/错�
       [{ payload: { entries: [], hasOlder: true, startCursor: { id: "same" } } }, { payload: { entries: [], hasOlder: true, startCursor: { id: "same" } } }],
       [{ payload: { entries: [], hasOlder: true, startCursor: { id: "x" } } }, { payload: { entries: [], hasOlder: true, startCursor: { id: "y" } } }, { payload: { entries: [], hasOlder: false } }],
       [{ payload: { error: "boom" } }], [{ payload: { entries: "no" } }], [new Error("network")],
-      [{ payload: { entries: [{ item:{ type:"assistant_message", messageId:"msg-1", text:`![x](${realDest})` } }, { item:{ type:"assistant_message", messageId:"msg-1", text:`![y](${realDest}) other` } }], hasOlder:false } }],
+      [{ payload: { entries: [{ item:{ type:"assistant_message", messageId:"msg-1", text:`[x](${realDest})` } }, { item:{ type:"assistant_message", messageId:"msg-1", text:`[y](${realDest}) other` } }], hasOlder:false } }],
     ]) {
       fake = fakePaseo("a", s.cwd, bad);
       read = createChatMessageImageHandler({ getPaseo: () => fake.api, trustedImageHome: s.home });
@@ -216,10 +219,10 @@ test("R208 服务端安全：复用现行reader——越界/悬空链接拒绝�
     let insideLinkMade = false; try { symlinkSync(join(project, "good.png"), join(project, "inside-link.png"), "file"); insideLinkMade = true; } catch {}
     const base = "C:/";
     const text = [
-      `![outside](${outside.replace(/\\/g,"/")}/secret.png)`, `![sv](${project.replace(/\\/g,"/")}/fake.png)`, `![bmp](${project.replace(/\\/g,"/")}/pic.bmp)`,
-      `![huge](${project.replace(/\\/g,"/")}/huge.png)`, `![exact](${project.replace(/\\/g,"/")}/exact.png)`, `![dir](${project.replace(/\\/g,"/")}/dir.png)`,
-      ...(junctionMade ? [`![escape](${project.replace(/\\/g,"/")}/escape-link/secret.png)`] : []),
-      `![insideLink](${project.replace(/\\/g,"/")}/inside-link.png)`,
+      `[outside](${outside.replace(/\\/g,"/")}/secret.png)`, `[sv](${project.replace(/\\/g,"/")}/fake.png)`, `[bmp](${project.replace(/\\/g,"/")}/pic.bmp)`,
+      `[huge](${project.replace(/\\/g,"/")}/huge.png)`, `[exact](${project.replace(/\\/g,"/")}/exact.png)`, `[dir](${project.replace(/\\/g,"/")}/dir.png)`,
+      ...(junctionMade ? [`[escape](${project.replace(/\\/g,"/")}/escape-link/secret.png)`] : []),
+      `[insideLink](${project.replace(/\\/g,"/")}/inside-link.png)`,
     ].join("\n");
     const results: any[] = []; for (let i=0;i<8;i++) {
       const fake = fakePaseo("a", project, s.pages(text));

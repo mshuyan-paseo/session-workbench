@@ -195,6 +195,96 @@ describe("R255 原生滑切/compact 底栏/跨话题图库", () => {
     } finally { await unmountStructure(r); }
   });
 
+  test("R255-zoom-lock-3 放大态绝对禁止滑切：JS 放大/双击放大与原生捏合 zoomScale>1.01 均立刻锁死外层 pager、四路 onScroll 同步缩放、分页停稳/拖拽事件绝不 onNavigate；缩回 1 或点 100% 重置后自动解锁恢复左右滑切", async () => {
+    const nav = vi.fn();
+    const r = await renderStructure(h(QaImageLightbox, multiBase({ onNavigate: nav }) as any));
+    try {
+      const root = r.root;
+      const pager = () => one(root, "qa-image-lightbox-pager");
+      const scroll = () => one(root, "qa-image-lightbox-scroll");
+      const surface = () => one(root, "qa-image-lightbox-surface");
+      await act(async () => { pager().props.onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } }); });
+      // ① JS 放大（＋）：pager 立刻禁用；放大态下任何分页停稳/拖拽事件都绝不调用 onNavigate。
+      expect(pager().props.scrollEnabled).toBe(true);
+      await press(one(root, "qa-image-lightbox-zoom-in"));
+      expect(one(root, "qa-image-lightbox-zoom-percent").props.children).toBe("125%");
+      expect(pager().props.scrollEnabled).toBe(false);
+      expect(scroll().props.bounces).toBe(true);
+      expect(typeof one(root, "qa-image-lightbox-stage").props.onMoveShouldSetResponderCapture).toBe("function");
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      await act(async () => { pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 0, y: 0 } } }); });
+      await act(async () => { pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 2, y: 0 } } }); });
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
+      expect(nav).not.toHaveBeenCalled();
+      // 层 3：点 100% 重置 → 双源归零、内层 ScrollView 重置 key 递增、pager 立刻重新可用且左右滑切恢复。
+      await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(one(root, "qa-image-lightbox-zoom-percent").props.children).toBe("100%");
+      expect(pager().props.scrollEnabled).toBe(true);
+      expect(scroll().props.bounces).toBe(false);
+      expect(one(root, "qa-image-lightbox-stage").props.onMoveShouldSetResponderCapture).toBeUndefined();
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(1);
+      expect(nav).toHaveBeenLastCalledWith(-1);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(2);
+      expect(nav).toHaveBeenLastCalledWith(1);
+      // 双击放大（JS 2.5x）：同样锁死；再双击复原为 100% 后解锁。
+      await act(async () => { surface().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 200, pageY: 400 }] } }); });
+      await act(async () => { surface().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 200, pageY: 400 }] } }); });
+      expect(one(root, "qa-image-lightbox-zoom-percent").props.children).toBe("250%");
+      expect(pager().props.scrollEnabled).toBe(false);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(2);
+      await act(async () => { surface().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 200, pageY: 400 }] } }); });
+      await act(async () => { surface().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 200, pageY: 400 }] } }); });
+      expect(one(root, "qa-image-lightbox-zoom-percent").props.children).toBe("100%");
+      expect(pager().props.scrollEnabled).toBe(true);
+      // ② 原生捏合 onScroll 报告 zoomScale=1.05（>1.01 阈值）：立刻锁死；分页停稳/拖拽绝不 onNavigate；
+      // 四路 onScroll* 均绑定同一缩放追踪器。
+      for (const name of ["onScroll", "onScrollBeginDrag", "onScrollEndDrag", "onMomentumScrollEnd"]) {
+        expect(typeof scroll().props[name], name).toBe("function");
+      }
+      expect(scroll().props.scrollEventThrottle).toBe(16);
+      await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.05 } }); });
+      expect(pager().props.scrollEnabled).toBe(false);
+      expect(scroll().props.bounces).toBe(true);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      await act(async () => { pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(2);
+      await act(async () => { scroll().props.onScrollBeginDrag({ nativeEvent: { zoomScale: 1.5 } }); });
+      expect(pager().props.scrollEnabled).toBe(false);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(2);
+      // ③ a) 原生 onScroll 回到 zoomScale=1（<=1.01 正常大小）：自动解锁并恢复左右滑切。
+      await act(async () => { scroll().props.onScrollEndDrag({ nativeEvent: { zoomScale: 1 } }); });
+      expect(pager().props.scrollEnabled).toBe(true);
+      expect(scroll().props.bounces).toBe(false);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(3);
+      expect(nav).toHaveBeenLastCalledWith(-1);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(4);
+      expect(nav).toHaveBeenLastCalledWith(1);
+      // ③ b) 再次原生放大到 1.05 后点击 100% 复位按钮：同样自动解锁并恢复左/右切图。
+      await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.05 } }); });
+      expect(pager().props.scrollEnabled).toBe(false);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(4);
+      await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(pager().props.scrollEnabled).toBe(true);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(5);
+      expect(nav).toHaveBeenLastCalledWith(-1);
+      await act(async () => { pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(6);
+      expect(nav).toHaveBeenLastCalledWith(1);
+      // 阈值精度：严格 >1.01，1.01 本身仍属正常大小；JS 放大态下点按 ‹/› 显式按钮仍允许（不在此处阻断）。
+      await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.01 } }); });
+      expect(pager().props.scrollEnabled).toBe(true);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
   test("R255-struct-3 手机紧凑多图底栏：prev/next 真实出现、44x44、accessibilityLabel 明确、首尾禁用并可点按切图；宽屏悬浮按钮与单图零侵入保持", async () => {
     const nav = vi.fn();
     const r = await renderStructure(h(QaImageLightbox, multiBase({ onNavigate: nav, totalCount: 3, currentIndex: 1 }) as any));

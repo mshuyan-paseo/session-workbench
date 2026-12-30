@@ -9,8 +9,8 @@ import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.t
  * HTML nodes never contribute delimiters; unmatched openers fail closed (hide the remainder).
  * This is deliberately NOT a copy of private adaptMarkdownMath: only two pairs are recognized.
  */
-const fake = "![公式伪图](C:/repo/inside-math.png)";
-const real = "![真图](C:/repo/real-after.png)";
+const fake = "[公式伪图](C:/repo/inside-math.png)";
+const real = "[真图](C:/repo/real-after.png)";
 const cases: Array<{ name: string; text: string; expected: string[] }> = [
   { name: "行内反斜杠圆括号公式", text: `前文 \\( ${fake} \\) 后文`, expected: [] },
   { name: "行内反斜杠方括号公式", text: `前文 \\[ ${fake} \\] 后文`, expected: [] },
@@ -31,7 +31,7 @@ const cases: Array<{ name: string; text: string; expected: string[] }> = [
   { name: "裸HTML code标签里的开分隔符不生效", text: "前文 <code>\\(</code> 结束\n\n" + real, expected: ["C:/repo/real-after.png"] },
   { name: "引用块内公式同样屏蔽", text: `> 引用公式 \\( ${fake} \\)\n>\n> ${real}`, expected: ["C:/repo/real-after.png"] },
   { name: "强调包裹内公式同样屏蔽", text: `**重要 \\( ${fake} \\) 说明**`, expected: [] },
-  { name: "引用式图片位置落在公式范围也屏蔽", text: `\\( ![ref][ref] \\)\n\n[ref]: C:/repo/ref-math.png`, expected: [] },
+  { name: "引用式图片位置落在公式范围也屏蔽", text: `\\( [ref][ref] \\)\n\n[ref]: C:/repo/ref-math.png`, expected: [] },
 ];
 
 for (const row of cases) {

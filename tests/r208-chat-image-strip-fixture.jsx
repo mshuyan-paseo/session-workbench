@@ -2,7 +2,9 @@ import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { OriginalAssistantMessage } from 'react-native';
 import { ChatImageStrip } from '../client/chat/image-strip.tsx';
+import { ChatAssistantBody } from '../client/chat/chat-assistant-body.tsx';
 import { registerWebChatImageStrip } from '../client/chat/web-strip-timeline.tsx';
+import { resetQaImageCacheForTests } from '../client/qa/qa-image.tsx';
 
 let root;
 window.__r208Mount = config => {
@@ -26,6 +28,15 @@ window.__r208MountMany = configs => {
   if (root) { try { root.unmount(); } catch {} }
   root = createRoot(el);
   root.render(<div>{configs.map((c, i) => <section key={i} data-r208-section={i}><ChatImageStrip {...c} /></section>)}</div>);
+};
+window.__r256ResetCache = () => { resetQaImageCacheForTests(); };
+window.__r256MountBody = config => {
+  const el = document.getElementById('r208-root');
+  document.documentElement.style.background = config.background || '#f5f6f8';
+  document.body.style.background = config.background || '#f5f6f8';
+  if (root) { try { root.unmount(); } catch {} }
+  root = createRoot(el);
+  root.render(<ChatAssistantBody {...config} />);
 };
 
 function HostTimelineTransition({ text, theme, renderer, transformer }) {

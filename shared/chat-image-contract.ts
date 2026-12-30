@@ -48,9 +48,12 @@ const galleryLocatorSchema = z.string().min(1).max(300).refine(
 export const chatSessionGalleryAssistantItemSchema = z.object({
   kind: z.literal("assistant"),
   messageId: galleryMessageIdSchema,
-  index: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX),
+  /** R256 / REQ-124: gallery-order index across all assistant images in the message. */
+  index: z.number().int().nonnegative().max(CHAT_SESSION_GALLERY_MAX_ITEMS - 1),
   alt: z.string().max(300),
   fileName: z.string().max(255),
+  /** R256 / REQ-124: matching message-bottom link-strip index when this image is also a strip candidate. */
+  stripIndex: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX).optional(),
 }).strict();
 
 export const chatSessionGalleryUserItemSchema = z.object({
@@ -88,7 +91,7 @@ export const chatSessionImageReadInputSchema = z.discriminatedUnion("kind", [
     agentId: qaAgentIdSchema,
     kind: z.literal("assistant"),
     locator: galleryLocatorSchema,
-    index: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX),
+    index: z.number().int().nonnegative().max(CHAT_SESSION_GALLERY_MAX_ITEMS - 1),
   }).strict(),
   z.object({
     agentId: qaAgentIdSchema,

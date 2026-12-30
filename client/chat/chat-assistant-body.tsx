@@ -1,0 +1,189 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import * as ReactNative from "react-native";
+import { Pressable, Text, View } from "react-native";
+import { useRpc } from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { Markdown } from "@getpaseo/plugin/client/ui";
+import { chatSessionImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { splitChatAssistantBlocks, type ChatAssistantBlock } from "../../shared/chat-image-strip.ts";
+import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
+import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
+import { ChatImageStrip } from "./image-strip.tsx";
+import { chatInlineImageCacheKey } from "./chat-image-cache-keys.ts";
+
+// Same graceful getter pattern as image-strip.tsx: partial host/test RN namespaces never crash rendering.
+let RNImage: any; let RNModal: any;
+try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
+try { RNModal = (ReactNative as any)?.Modal; } catch { RNModal = undefined; }
+
+export interface ChatAssistantBodyProps {
+  agentId: string;
+  messageId: string;
+  text: string;
+  hostId: string;
+  theme: PluginTheme;
+  /** Optional override forwarded to the pure-link strip's compact tile sizing. */
+  compact?: boolean;
+  /** Extra top margin for the pure-link strip beyond the body stack gap (defaults to 2 -> total ~8). */
+  topMargin?: number;
+  layout?: unknown;
+}
+
+interface InlineImageProps {
+  agentId: string;
+  messageId: string;
+  hostId: string;
+  theme: PluginTheme;
+  galleryIndex: number;
+  alt: string;
+  fileName: string;
+  compact: boolean;
+  onOpen: (image: LoadedQaImage, galleryIndex: number) => void;
+}
+
+function InlineChatImage({ agentId, messageId, hostId, theme, galleryIndex, alt, fileName, compact, onOpen }: InlineImageProps) {
+  const rpc = useRpc(chatSessionImageReadRpc);
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+  const c = theme.colors;
+  const base = theme.fontSize?.base ?? 14;
+  const sm = theme.fontSize?.sm ?? 12;
+  const label = alt.trim() || fileName.trim() || "图片";
+  const key = chatInlineImageCacheKey(hostId, agentId, messageId, galleryIndex);
+  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, kind: "assistant", locator: messageId, index: galleryIndex }));
+  const [aspectRatio, setAspectRatio] = useState<number>(4 / 3);
+  const frameStyle: any = {
+    width: "100%", maxWidth: "100%", aspectRatio, marginVertical: 4, borderRadius: 12, borderWidth: 1,
+    borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden",
+    alignItems: "center", justifyContent: "center", alignSelf: "stretch", minWidth: 0,
+  };
+  if (state.status === "loading" || state.status === "evicted" || (state.status === "ready" && !state.image)) {
+    return (
+      <View testID={`chat-inline-image-loading-${galleryIndex}`} accessibilityLabel={`图片加载中：${label}`} style={frameStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>图片加载中…</Text>
+      </View>
+    );
+  }
+  if (state.status === "error") {
+    const oversized = state.code === "TOO_LARGE";
+    return (
+      <View testID={`chat-inline-image-error-${galleryIndex}`} accessibilityLabel={oversized ? "图片过大" : `图片暂不可用：${label}`} style={frameStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4, textAlign: "center", paddingHorizontal: 16 }}>
+          {oversized ? "图片过大" : "图片暂不可用"}
+        </Text>
+      </View>
+    );
+  }
+  const image = state.image!;
+  const content = RNImage ? (
+    <RNImage
+      source={{ uri: image.uri }}
+      style={{ width: "100%", height: "100%" }}
+      resizeMode="contain"
+      accessibilityLabel={label}
+      onLoad={(event: any) => {
+        const source = event?.nativeEvent?.source;
+        const width = Number(source?.width);
+        const height = Number(source?.height);
+        if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+          const next = Math.max(0.5, Math.min(3, width / height));
+          setAspectRatio(prev => (Math.abs(prev - next) < 0.01 ? prev : next));
+        }
+      }}
+    />
+  ) : (
+    <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4 }}>{label}</Text>
+  );
+  return (
+    <Pressable
+      testID={`chat-inline-image-${galleryIndex}`}
+      accessibilityRole="button"
+      accessibilityLabel={`查看大图：${label}`}
+      onPress={() => onOpen(image, galleryIndex)}
+      style={({ pressed }: any) => ({ ...frameStyle, opacity: pressed ? 0.86 : 1 })}
+    >
+      {content}
+    </Pressable>
+  );
+}
+
+/**
+ * R256 / REQ-124 shared assistant message body (native annotations + desktop web shell):
+ *  - pure text messages render exactly one public <Markdown> block (zero churn);
+ *  - legal local raster inline images `![...]` are split out of Markdown and rendered as clean full-width
+ *    clickable images that open OUR multi-image ChatGalleryLightbox at the exact whole-message gallery index;
+ *  - pure local raster links `[label](local.png)` stay in Markdown (blue links) and are collected below by
+ *    ChatImageStrip into one horizontal thumbnail row; paths already rendered as inline images are excluded.
+ */
+export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, compact = false, topMargin, layout }: ChatAssistantBodyProps) {
+  const blocks = useMemo<readonly ChatAssistantBlock[]>(() => {
+    try { return splitChatAssistantBlocks(text); } catch { return [{ kind: "markdown", text }]; }
+  }, [text]);
+  const [preview, setPreview] = useState<{ image: LoadedQaImage; index: number } | null>(null);
+  useEffect(() => { setPreview(null); }, [hostId, agentId, messageId, text]);
+  const c = theme.colors;
+  const lightbox = preview ? (
+    <ChatGalleryLightbox
+      agentId={agentId}
+      messageId={messageId}
+      hostId={hostId}
+      initialImage={preview.image}
+      initialIndex={preview.index}
+      initialMatch="gallery"
+      theme={theme}
+      compact={compact}
+      layout={layout}
+      onClose={() => setPreview(null)}
+    />
+  ) : null;
+  // Fragment (no extra host wrapper): on native, Markdown remains a direct child of the annotated
+  // Message View so the private selection-menu fiber probe keeps working; parent stack gaps provide spacing.
+  return (
+    <>
+      {blocks.map((block, index) => {
+        if (block.kind === "inline_image") {
+          return (
+            <InlineChatImage
+              key={`inline-${block.galleryIndex}-${index}`}
+              agentId={agentId}
+              messageId={messageId}
+              hostId={hostId}
+              theme={theme}
+              galleryIndex={block.galleryIndex}
+              alt={block.alt}
+              fileName={block.fileName}
+              compact={compact}
+              onOpen={(image, galleryIndex) => setPreview({ image, index: galleryIndex })}
+            />
+          );
+        }
+        if (block.text.trim().length === 0) return null;
+        return <Markdown key={`markdown-${index}`}>{block.text}</Markdown>;
+      })}
+      <ChatImageStrip
+        agentId={agentId}
+        messageId={messageId}
+        text={text}
+        hostId={hostId}
+        theme={theme}
+        compact={compact}
+        topMargin={topMargin ?? 8}
+        layout={layout}
+      />
+      {preview ? (
+        RNModal ? (
+          <RNModal
+            visible
+            transparent
+            animationType="none"
+            presentationStyle="overFullScreen"
+            statusBarTranslucent
+            onRequestClose={() => setPreview(null)}
+          >
+            <View style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: c.surface0 }}>{lightbox}</View>
+          </RNModal>
+        ) : lightbox
+      ) : null}
+    </>
+  );
+}

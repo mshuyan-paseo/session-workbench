@@ -397,6 +397,30 @@ export function useCachedNeighborImage(key: string | null | undefined, alt: stri
   return { status: "loading" };
 }
 
+/**
+ * R256 / REQ-124: read-only cache peek for the full-screen filmstrip. Never pins, never loads,
+ * never initiates RPC; a cache miss returns null so callers render a lightweight numbered card.
+ */
+export function peekCachedQaImageUri(key: string | null | undefined): string | null {
+  if (typeof key !== "string" || key.length === 0) return null;
+  const hit = imageCache.get(key);
+  return hit && typeof hit.uri === "string" && hit.uri.length > 0 ? hit.uri : null;
+}
+
+/** R256 / REQ-124: lightweight subscription to cache insert/evict events (returns an unsubscribe fn). */
+export function subscribeQaImageCache(listener: (key?: string | null) => void): () => void {
+  if (typeof listener !== "function") return () => {};
+  cacheChangeListeners.add(listener);
+  return () => { cacheChangeListeners.delete(listener); };
+}
+
+/** R256 / REQ-124: re-render on any bounded-cache insert/evict so visible filmstrip thumbs fill in live. */
+export function useQaImageCacheVersion(): number {
+  const [version, setVersion] = useState(0);
+  useEffect(() => subscribeQaImageCache(() => setVersion(v => v + 1)), []);
+  return version;
+}
+
 const ERROR_LABEL: Record<string, string> = {
   TOO_LARGE: "图片过大", UNSUPPORTED: "不支持的图片格式", NOT_ALLOWED: "图片不可访问", NOT_FOUND: "图片不存在",
 };

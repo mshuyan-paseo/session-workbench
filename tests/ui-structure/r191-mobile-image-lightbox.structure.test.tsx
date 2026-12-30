@@ -312,30 +312,30 @@ test("R191 原生手势与平移根治：1x 不挂 capture、双指不抢 respon
 
   // 原生双击（onTouchEnd 单指）：300ms 内两次 1x → 2.5x；再双击回 1x 并清平移。
   now += 500;
-  await tapNativeSurface(surface);
+  await tapNativeSurface(one(root, "qa-image-lightbox-surface"));
   expect(transformOf(root, "qa-image-lightbox-surface").scale).toBe(1);
   now += 120;
-  await tapNativeSurface(surface);
+  await tapNativeSurface(one(root, "qa-image-lightbox-surface"));
   expect(percentOf(root)).toBe("250%");
   expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 2.5 });
   await nativeDrag(root, { x: 200, y: 300 }, { x: 230, y: 270 });
   expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 30, translateY: -30, scale: 2.5 });
   now += 500;
-  await tapNativeSurface(surface);
+  await tapNativeSurface(one(root, "qa-image-lightbox-surface"));
   now += 100;
-  await tapNativeSurface(surface);
+  await tapNativeSurface(one(root, "qa-image-lightbox-surface"));
   expect(percentOf(root)).toBe("100%");
   expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
 
   // 多指触控结束绝不误判成双击。
   now += 500;
   await act(async () => {
-    surface.props.onTouchEnd({
+    one(root, "qa-image-lightbox-surface").props.onTouchEnd({
       nativeEvent: { touches: [], changedTouches: [{ pageX: 150, pageY: 300 }, { pageX: 250, pageY: 300 }] },
     });
   });
   now += 80;
-  await tapNativeSurface(surface);
+  await tapNativeSurface(one(root, "qa-image-lightbox-surface"));
   expect(transformOf(root, "qa-image-lightbox-surface").scale).toBe(1);
 
   assertCleanStructure(r.toJSON());

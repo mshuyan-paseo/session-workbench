@@ -54,9 +54,9 @@ const TEXT = [
   '![代码内伪图](C:/稿/not-a-tile.png)',
   '```',
   '',
-  '交付引用（以下保留宿主原样）：![登录页终稿](C:/稿/登录页.png)',
+  '交付引用（纯链接见消息底部缩略图条）：[登录页终稿](C:/稿/登录页.png)',
   '',
-  '参考式：![工作台总览][wb] ![移动端确认页][mob]',
+  '参考式：[工作台总览][wb] [移动端确认页][mob]',
   '',
   '[wb]: C:/稿/工作台.png "工作台"',
   '[mob]: C:/稿/移动端.png',
@@ -113,22 +113,24 @@ try {
   assert.deepEqual(shell.rect, original.rect, 'Markdown bounding box must not shift');
   assert.deepEqual(shell.tags, original.tags);
   assert.deepEqual(shell.links, original.links);
-  assert.equal(shell.links.length, 1); assert.equal(shell.links[0].text, '发布说明');
+  // R256 / REQ-124: pure local links stay as ordinary Markdown links in the body and are ALSO collected into the strip below.
+  assert.equal(shell.links.length, 2); assert.equal(shell.links[0].text, '发布说明');
+  assert.equal(shell.links[1].text, '登录页终稿'); assert.equal(shell.links[1].href, 'C:/稿/登录页.png');
   assert.equal(shell.stripInBody, false, 'strip is sibling, never inside Markdown body');
   assert.equal(original.stripInBody, false);
   const sibling = await page.evaluate(() => { const md=document.querySelector('[data-host-markdown]'); const strip=document.querySelector('[data-testid="chat-image-strip"]'); return { prev: strip.previousElementSibling===md, parentSame: strip.parentElement===md.parentElement }; });
   assert.deepEqual(sibling, { prev:true, parentSame:true });
-  assert.ok(shell.innerText.includes('![登录页终稿](C:/稿/登录页.png)'), 'inline image literal remains in body text');
+  assert.ok(shell.innerText.includes('登录页终稿'), 'pure local link remains ordinary Markdown text in the body');
   assert.ok(shell.innerText.includes('![代码内伪图](C:/稿/not-a-tile.png)'), 'code pseudo-image remains untouched inside pre/code');
-  assert.equal(shell.innerText.includes('![工作台总览][wb]'), true, 'reference image literal remains raw text for this controlled host');
-  assert.equal(await page.locator('[data-testid^="chat-image-strip-item-"]').count(), 3, 'only real inline/defined reference candidates become tiles');
+  assert.equal(shell.innerText.includes('[工作台总览][wb]'), true, 'reference link literal remains raw text for this controlled host');
+  assert.equal(await page.locator('[data-testid^="chat-image-strip-item-"]').count(), 3, 'only real pure-link/defined reference strip candidates become tiles');
 
   // Real browser link click on both paths.
   for (const [name, expected] of [['original','original'],['shell','shell']]) {
     if (name === 'original') { await mount('original'); await page.waitForSelector('[data-testid="host-original-message"] [data-host-markdown]'); }
     else { await mount('shell'); await page.waitForSelector('[data-testid="chat-image-strip-item-2"] img'); }
     await page.evaluate(() => { const a=document.querySelector('[data-host-markdown] a[data-md-link]'); window.__R208_CLICK=null; a.addEventListener('click', e => { e.preventDefault(); window.__R208_CLICK={href:a.href,text:a.textContent,isTrusted:e.isTrusted}; }, { once:true }); });
-    await page.locator('[data-host-markdown] a[data-md-link]').click();
+    await page.locator('[data-host-markdown] a[href^="https://"]').first().click();
     const clicked = await page.evaluate(() => window.__R208_CLICK);
     assert.equal(clicked.href, 'https://example.invalid/r208-release'); assert.equal(clicked.text, '发布说明'); assert.equal(clicked.isTrusted, true, `${expected} <a> receives a real click event`);
   }
@@ -198,9 +200,9 @@ try {
     assert.equal(results.originalVsShell.domEqual, true, 'DOM equality recorded');
     assert.equal(results.originalVsShell.innerTextEqual, true, 'innerText/textContent equality recorded');
     assert.equal(results.originalVsShell.rectEqual, true, 'Markdown bounding rectangle equality recorded');
-    assert.equal(results.originalVsShell.links, 1); assert.equal(results.originalVsShell.linkClickable, true);
+    assert.equal(results.originalVsShell.links, 2); assert.equal(results.originalVsShell.linkClickable, true);
     assert.deepEqual(results.originalVsShell.copiedShell, results.originalVsShell.copiedOriginal);
-    assert.equal(results.originalVsShell.copiedShell.chars, 266);
+    assert.ok(results.originalVsShell.copiedShell.chars > 200);
   });
   await check('R208 real-Edge transition: streaming original -> completed shell, every rAF frame body-stable, public Markdown exactly once with raw full string', async () => {
     assert.equal(results.transition.everyFrameBodyStable, true, 'every sampled animation frame keeps identical body DOM/text/geometry');

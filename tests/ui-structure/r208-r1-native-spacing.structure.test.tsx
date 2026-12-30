@@ -20,13 +20,13 @@ beforeEach(() => {
   harness.rpcImpls[RPC] = () => new Promise(() => {}); // stable loading placeholders for structure assertion
 });
 
-test("R208 R1-S-04 原生结构：父容器 gap6 + 附图条 marginTop2 = 正文到附图条总间距8，且 Markdown 原文完整、strip 为兄弟", async () => {
+test("R208/R256 R1-S-04 原生结构：纯链接附图条保持 父容器 gap6 + marginTop2 = 正文到附图条总间距8，Markdown 原文完整、strip 为兄弟", async () => {
   let nativeRenderer: any;
   const cleanup = registerNativeSurfaces({
     addScreen: () => () => {}, addCommandCenterItem: () => () => {}, addTimelineRenderer: (def: any) => { nativeRenderer = def; return () => {}; },
     addTimelineTransformer: () => () => {}, rpc: async () => ({}),
   } as any, { editor: { openEditor: () => {}, closeEditor: () => {}, getEditing: () => null }, registry: { get: () => ({ revision: 0, subscribe: () => () => {}, retain: () => () => {}, load: async () => {}, store: { drafts: () => [] } }) } } as any);
-  const text = "原生正文\n\n![设计稿](C:/repo/design.png)";
+  const text = "原生正文\n\n[设计稿](C:/repo/design.png)";
   harness.clientState.agents = [{ id: "a-spacing", workspaceId: "w-spacing" } as any];
   const renderer = await renderStructure(h(nativeRenderer.Component, {
     agentId: "a-spacing", host: { id: "h-spacing", label: "H" }, theme, layout: { compact: false, platform: "web" }, timestamp: new Date(),
@@ -48,7 +48,7 @@ test("R208 R1-S-04 原生结构：父容器 gap6 + 附图条 marginTop2 = 正文
 });
 
 test("R208 R1-S-04 Web默认间距保持8：未传 topMargin 时 body 到 strip 只留8", async () => {
-  const renderer = await renderStructure(h(ChatImageStrip, { agentId: "a-web", messageId: "m-web", hostId: "h-web", theme, text: "![设计稿](C:/repo/design.png)" } as any));
+  const renderer = await renderStructure(h(ChatImageStrip, { agentId: "a-web", messageId: "m-web", hostId: "h-web", theme, text: "[设计稿](C:/repo/design.png)" } as any));
   try {
     const strip = renderer.root.findAll((n: any) => n.type === "ScrollView" && n.props?.testID === "chat-image-strip");
     expect(strip).toHaveLength(1);

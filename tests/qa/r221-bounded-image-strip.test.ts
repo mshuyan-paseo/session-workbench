@@ -22,7 +22,7 @@ function setup() {
 function entriesWithOldImage(dest: string, fillerCount: number) {
   const entries: any[] = [{
     turnId: "t-image", seqStart: 1,
-    item: { type: "assistant_message", messageId: "msg-old", text: `请看历史附图 ![旧图](${dest}) 完毕` },
+      item: { type: "assistant_message", messageId: "msg-old", text: `请看历史附图 [旧图](${dest}) 完毕` },
   }];
   for (let i = 0; i < fillerCount; i += 1) {
     entries.push({

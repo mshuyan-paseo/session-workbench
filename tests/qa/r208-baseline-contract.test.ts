@@ -18,7 +18,7 @@ test("R208 先红后绿黑盒：共享保守识别器存在且可识别本地栅
   const scanner = await optionalModule("../../shared/chat-image-strip.ts");
   assert.ok(scanner, "v0.8.19 基线缺少 shared/chat-image-strip.ts：消息下方附图条尚未实现");
   assert.equal(typeof scanner.extractChatStripImageCandidates, "function", "必须导出共享纯识别器");
-  const result = scanner.extractChatStripImageCandidates("正文 ![终稿](C:/稿/a.png)\n`![代码伪图](C:/稿/fake.png)`");
+  const result = scanner.extractChatStripImageCandidates("正文 [终稿](C:/稿/a.png)\n`[代码伪图](C:/稿/fake.png)`");
   assert.deepEqual(result.items?.map((x: any) => [x.index, x.destination, x.alt]), [[0, "C:/稿/a.png", "终稿"]]);
 });
 

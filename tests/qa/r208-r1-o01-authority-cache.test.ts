@@ -16,7 +16,7 @@ test("R1-O-01 同消息8图并发合并为一次 timeline.refetch，30秒内命�
     const names = Array.from({ length: 8 }, (_, i) => `cache-${i}.png`);
     for (const [i, name] of names.entries()) writeFileSync(join(cwd, name), bytes(`v1:${i}`));
     const base = cwd.replace(/\\/g, "/");
-    const text = names.map((name, i) => `![图${i}](${base}/${name})`).join("\n\n");
+    const text = names.map((name, i) => `[图${i}](${base}/${name})`).join("\n\n");
     let now = 1_000_000;
     let refetches = 0; let refreshCalls = 0; let releaseGate!: () => void;
     const gate = new Promise<void>(resolve => { releaseGate = resolve; });
@@ -46,7 +46,7 @@ test("R1-O-01 同消息8图并发合并为一次 timeline.refetch，30秒内命�
     assert.equal(refetches, 1); assert.equal(updated.ok, true); assert.deepEqual(Buffer.from(updated.base64, "base64"), bytes("v2:updated-on-disk"), "image bytes must not be cached");
     // At 30s boundary the entry is expired -> a new authoritative fetch observes updated text.
     now += 2;
-    nextText = `![新图](${base}/${names[0]})`;
+    nextText = `[新图](${base}/${names[0]})`;
     const afterExpiry: any = await read({ agentId: "a", messageId: "m-cache", index: 0 });
     assert.equal(refetches, 2); assert.equal(afterExpiry.ok, true); assert.deepEqual(Buffer.from(afterExpiry.base64, "base64"), bytes("v2:updated-on-disk"));
     // Different message keys never collide.

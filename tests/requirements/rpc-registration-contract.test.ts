@@ -294,8 +294,12 @@ describe("RPC registration contract：正式入口对客户端引用的 RPC/订�
 
 describe("R187 r2 契约守卫静态边界：无法静态识别的引用写法直接失败，不静默漏掉", () => {
   const fixtureFile = join(ROOT, "client", "requirements", "__r187_static_guard_fixture__.ts");
+  // Shared contract definitions are immutable for this suite: parse/import them once instead of
+  // re-scanning every shared module for each of the 12 synthetic-source cases (keeps the 5s timeout deterministic).
+  let sharedContracts: Promise<Map<string, Map<string, ContractDefinition>>> | undefined;
   const analyze = async (text: string): Promise<string[]> => {
-    const shared = await collectSharedContracts(ROOT);
+    sharedContracts ??= collectSharedContracts(ROOT);
+    const shared = await sharedContracts;
     return analyzeClientRpcSource(ROOT, fixtureFile, parseSourceText(fixtureFile, text), shared);
   };
   const rejection = /RPC 引用无法静态识别/;

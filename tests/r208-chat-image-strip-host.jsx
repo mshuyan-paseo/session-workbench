@@ -1,7 +1,8 @@
 import React, { forwardRef } from 'react';
 
 /** Minimal faithful browser host for R208 real-Edge tests of the actual production strip + lightbox. */
-const unitless = new Set(['opacity','flex','flexGrow','flexShrink','zIndex','fontWeight','lineHeight','aspectRatio']);
+// React Native numeric lineHeight is px (CSS lineHeight unitless would multiply by font-size -> giant controls/text).
+const unitless = new Set(['opacity','flex','flexGrow','flexShrink','zIndex','fontWeight','aspectRatio']);
 function css(style) {
   if (Array.isArray(style)) return Object.assign({}, ...style.map(css));
   if (!style || typeof style !== 'object') return {};
@@ -9,6 +10,7 @@ function css(style) {
   for (const [k, v] of Object.entries(style)) {
     if (v === undefined || k === 'testID') continue;
     out[k] = typeof v === 'number' && !unitless.has(k) ? `${v}px` : v;
+    if (k === 'borderWidth' && out.borderStyle === undefined) out.borderStyle = 'solid';
   }
   return out;
 }
@@ -18,6 +20,7 @@ const domProps = rest => {
     if (k === 'testID') out['data-testid'] = v;
     else if (k === 'accessibilityLabel') out['aria-label'] = v;
     else if (k === 'accessibilityRole' && v === 'button') out.role = 'button';
+    else if (k === 'accessibilityState' && v && typeof v === 'object') { if (typeof v.selected === 'boolean') out['aria-selected'] = String(v.selected); }
     else if (k === 'aria-disabled') out['aria-disabled'] = v;
     else if (k.startsWith('on') || k.startsWith('accessibility') || k === 'minimumZoomScale' || k === 'maximumZoomScale') continue;
     else if (['contentContainerStyle','showsHorizontalScrollIndicator','resizeMode','source','horizontal','numberOfLines','collapsable','pointerEvents'].includes(k)) continue;
@@ -28,11 +31,15 @@ const domProps = rest => {
 export const Platform = { OS: window.__R208_PLATFORM__ || 'web', Version: 'test' };
 export const useWindowDimensions = () => ({ width: window.innerWidth, height: window.innerHeight });
 export const StyleSheet = { create: x => x, flatten: css };
-export const View = forwardRef(({ children, style, ...rest }, ref) => <div ref={ref} {...domProps(rest)} style={{ display: 'flex', flexDirection: 'column', minWidth: 0, ...css(style) }}>{children}</div>);
+export const View = forwardRef(({ children, style, ...rest }, ref) => {
+  const raw = Array.isArray(style) ? Object.assign({}, ...style) : (style || {});
+  const pe = raw.pointerEvents === 'box-none' || raw.pointerEvents === 'none' ? 'none' : (raw.pointerEvents === 'auto' ? 'auto' : undefined);
+  return <div ref={ref} {...domProps(rest)} style={{ display: 'flex', flexDirection: 'column', minWidth: 0, boxSizing: 'border-box', ...css(style), ...(pe ? { pointerEvents: pe } : {}) }}>{children}</div>;
+});
 export const Text = ({ children, style, ...rest }) => <span {...domProps(rest)} style={{ display: 'inline', ...css(style) }}>{children}</span>;
 export const Pressable = forwardRef(({ children, style, onPress, disabled, ...rest }, ref) => {
   const resolved = typeof style === 'function' ? style({ pressed: false }) : style;
-  return <button ref={ref} type="button" disabled={disabled} onClick={onPress} {...domProps(rest)} style={{ appearance: 'none', padding: 0, font: 'inherit', color: 'inherit', cursor: disabled ? 'default' : 'pointer', ...css(resolved) }}>{children}</button>;
+  return <div ref={ref} role={rest.accessibilityRole === 'button' ? 'button' : domProps(rest).role} tabIndex={rest.tabIndex ?? (disabled ? -1 : 0)} aria-disabled={disabled ? 'true' : undefined} onClick={e => { if (!disabled) onPress?.(e); }} {...domProps(rest)} style={{ appearance: 'none', padding: 0, font: 'inherit', color: 'inherit', cursor: disabled ? 'default' : 'pointer', pointerEvents: 'auto', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', minWidth: 0, ...css(resolved) }}>{children}</div>;
 });
 export const Image = ({ source, style, resizeMode, accessibilityLabel, ...rest }) => <img src={source?.uri} alt={accessibilityLabel || ''} draggable={false} style={{ display: 'block', objectFit: resizeMode || 'cover', ...css(style) }} />;
 export const ScrollView = forwardRef(({ children, style, contentContainerStyle, ...rest }, ref) => <div ref={ref} {...domProps(rest)} style={{ overflowX: 'auto', scrollbarWidth: 'none', ...css(style) }}><div style={{ display: 'flex', flexDirection: 'row', width: 'max-content', ...css(contentContainerStyle) }}>{children}</div></div>);
@@ -114,7 +121,9 @@ export function OriginalAssistantMessage({ text }) {
   // wrapper as production WebBodyWithStrip uses. This keeps the A/B faithful (no artificial block wrapper).
   return <View testID="host-original-message"><OriginalHostMarkdown>{text}</OriginalHostMarkdown></View>;
 }
-export const useRpc = () => async input => {
+export const useRpc = rpc => async input => {
+  // R256 browser checks route by RPC name through __R256_RESPOND; legacy R208 checks keep their input-only responder.
+  if (typeof window.__R256_RESPOND === 'function') return await window.__R256_RESPOND((rpc && rpc.name) || '', input);
   (window.__R208_CALLS ||= []).push(input);
   return await window.__r208Respond(input);
 };

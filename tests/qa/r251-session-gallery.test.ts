@@ -130,11 +130,12 @@ test("R251-A1 契约与权限：新只读 list/read RPC 名字、strict 输入�
   for (const good of [
     { agentId: "a1", kind: "assistant", locator: "m1", index: 0 },
     { agentId: "a1", kind: "assistant", locator: "m1", index: 7 },
+    { agentId: "a1", kind: "assistant", locator: "m1", index: 199 },
     { agentId: "a1", kind: "user", locator: "u1", index: 0 },
     { agentId: "a1", kind: "user", locator: "seq:42", index: 199 },
   ]) assert.equal(readInput.safeParse(good).success, true, `read 应接受 ${JSON.stringify(good)}`);
   for (const bad of [
-    null, [], {}, { agentId: "a1", kind: "assistant", locator: "m1", index: 8 },
+    null, [], {}, { agentId: "a1", kind: "assistant", locator: "m1", index: 200 },
     { agentId: "a1", kind: "assistant", locator: "m1", index: -1 },
     { agentId: "a1", kind: "assistant", locator: "m1", index: 0.5 },
     { agentId: "a1", kind: "assistant", locator: "m1", index: "0" },
@@ -291,7 +292,8 @@ test("R251-A4 统一安全读图：assistant 沿用可信根与旧 RPC 字节一
     writeFileSync(join(s.attach, "u3.gif"), GIF);
     writeFileSync(join(s.attach, "u4.webp"), WEBP);
     const p = s.cwdPosix;
-    const m1Text = `四张 ![甲](${p}/稿/a.png) ![乙](${p}/稿/b.jpg) ![丙](${p}/稿/c.gif) ![丁](${p}/稿/d.webp)`;
+    // R256 / REQ-124: rare backward-compat check with a legacy pure-link message (old strip RPC reads the same four links).
+    const m1Text = `四张 [甲](${p}/稿/a.png) [乙](${p}/稿/b.jpg) [丙](${p}/稿/c.gif) [丁](${p}/稿/d.webp)`;
     const entries = [
       userEntry("t1", 1, "u1", [
         img("u-0", "u1.png", join(s.attach, "u1.png")),

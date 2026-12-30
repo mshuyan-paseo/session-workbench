@@ -5,6 +5,7 @@ import { Platform } from "react-native";
 import { renderStructure, assertCleanStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { ChatImageStrip } from "../../client/chat/image-strip.tsx";
+import { ChatAssistantBody } from "../../client/chat/chat-assistant-body.tsx";
 import { QaCuratedFocusScreen } from "../../client/qa/qa-curated-focus";
 import { QaFocusScreen } from "../../client/qa/qa-focus";
 import { QaImageLightbox } from "../../client/qa/qa-image-lightbox";
@@ -94,7 +95,8 @@ function deferred<T = any>() {
 }
 const okImage = (token: string) => ({ ok: true, mime: "image/png", byteLength: 4, base64: token });
 
-const CHAT_TEXT = "正文\n![当前消息图一](C:/稿/m2a.png)\n![当前消息图二](C:/稿/m2b.png)";
+// R256 / REQ-124: pure-link local images form the bottom strip; inline `![...]` are host big images and excluded.
+const CHAT_TEXT = "正文\n[当前消息图一](C:/稿/m2a.png)\n[当前消息图二](C:/稿/m2b.png)";
 const FULL_ITEMS = [
   { kind: "assistant", messageId: "m1", index: 0, alt: "轮一图一", fileName: "r1a.png" },
   { kind: "assistant", messageId: "m1", index: 1, alt: "轮一图二", fileName: "r1b.png" },
@@ -170,13 +172,16 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(surfaceLabel(r.root)).toBe("当前消息图二");
       expect(byTestID(r.root, "qa-image-lightbox-prev").length).toBe(1);
       expect(byTestID(r.root, "qa-image-lightbox-next").length).toBe(1);
-      // 初始位于末张：只允许预载相邻 index-1（m2 idx0 已由附图条缓存命中），不发起任何 session read，更不批量拉全 5 张。
-      expect(readCalls).toEqual([]);
+      // R256 ±2 预载：初始位于末张（index4），只预载相邻 index2/3（index3 m2 idx0 已由附图条缓存命中），仅发起用户图1次。
+      expect(readCalls).toEqual([{ agentId: "a1", kind: "user", locator: "u1", index: 0 }]);
       // 上一张 → 索引 3（当前消息图一，已缓存），并预载新邻居 index2（用户图，唯一请求）。
       await press(one(r.root, "qa-image-lightbox-prev"));
       expect(counterText(r.root)).toBe("4 / 5");
       expect(surfaceLabel(r.root)).toBe("当前消息图一");
-      expect(readCalls).toEqual([{ agentId: "a1", kind: "user", locator: "u1", index: 0 }]);
+      expect(readCalls).toEqual([
+        { agentId: "a1", kind: "user", locator: "u1", index: 0 },
+        { agentId: "a1", kind: "assistant", locator: "m1", index: 1 },
+      ]);
       // 再上一张 → 索引 2 用户图：预载在途，显示加载占位（空 uri 不 pin），解析后显示用户图与来源提示。
       await press(one(r.root, "qa-image-lightbox-prev"));
       expect(counterText(r.root)).toBe("3 / 5");
@@ -193,10 +198,10 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(hintText(r.root)).toBe("我的图片");
       expect(counterText(r.root)).toBe("3 / 5");
       expect(safeRpcStats().pinnedKeyCounts).toBe(1);
-      // 新邻居：index1（m1 idx1）预载，index3 已缓存；始终只多出相邻请求，绝未触碰 index0（m1 idx0）。
+      // ±2 邻域：index2 的 ±2 覆盖 index0..4（index3 已缓存、index1 已预载、index0 m1 idx0 为当前最远邻居）。
       expect(readCalls).toContainEqual({ agentId: "a1", kind: "assistant", locator: "m1", index: 1 });
-      expect(readCalls.some(call => call.kind === "assistant" && call.locator === "m1" && call.index === 0), "不得批量拉全会话所有图").toBe(false);
-      expect(new Set(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`)).size).toBeLessThanOrEqual(2);
+      expect(readCalls).toContainEqual({ agentId: "a1", kind: "assistant", locator: "m1", index: 0 });
+      expect(new Set(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`)).size).toBeLessThanOrEqual(3);
       // 继续向左切到索引 1/0 才按需加载更早历史图，证明可跨多轮滑动到更早图片。
       await press(one(r.root, "qa-image-lightbox-prev"));
       await press(one(r.root, "qa-image-lightbox-prev"));
@@ -230,7 +235,7 @@ describe("R251 主聊天整场相册控制器", () => {
       return d.promise;
     };
     const r = await renderStructure(h(ChatImageStrip, {
-      agentId: "a1", messageId: "m-open", hostId: "h1", theme, text: "![起始图](C:/稿/start.png)",
+      agentId: "a1", messageId: "m-open", hostId: "h1", theme, text: "[起始图](C:/稿/start.png)",
     } as any));
     try {
       await actFlush();
@@ -239,8 +244,8 @@ describe("R251 主聊天整场相册控制器", () => {
       await actFlush();
       expect(counterText(r.root)).toBe("1 / 4");
       expect(surfaceLabel(r.root)).toBe("起始图");
-      // 清单返回后预载 index1（m-slow），请求在途。
-      expect(readCalls.map(c => `${c.locator}:${c.index}`)).toEqual(["m-slow:0"]);
+      // R256 ±2 预载：清单返回后只预载 index1（m-slow）与 index2（m-fast），请求在途，仍不触碰 index3。
+      expect(readCalls.map(c => `${c.locator}:${c.index}`)).toEqual(["m-slow:0", "m-fast:0"]);
       // 连滑两次：先到 index1（慢图，仍在途），立刻到 index2（快图）。
       await press(one(r.root, "qa-image-lightbox-next"));
       expect(counterText(r.root)).toBe("2 / 4");
@@ -342,7 +347,7 @@ describe("R251 主聊天整场相册控制器", () => {
       return okImage(`session-${input.locator}-${input.index}`);
     };
     const r = await renderStructure(h(ChatImageStrip, {
-      agentId: "a1", messageId: "m-open", hostId: "h1", theme, text: "![起始图](C:/稿/start.png)",
+      agentId: "a1", messageId: "m-open", hostId: "h1", theme, text: "[起始图](C:/稿/start.png)",
     } as any));
     try {
       await actFlush();
@@ -494,6 +499,143 @@ describe("R251 主聊天整场相册控制器", () => {
         assertCleanStructure(r.toJSON());
       } finally { await unmountStructure(r); }
     }
+  });
+
+  test("R256-assistant-inline-filmstrip 含 2 张连续 ![Image] 的聊天消息只渲染全宽 chat-inline-image-*、零重复 chat-image-strip；点击大图进入 ChatGalleryLightbox 多图连滑+胶片条，filmstrip 仅 ±2 预载不批量拉全、点击第 7 张直跳并同步高亮", async () => {
+    Platform.OS = "ios";
+    const items = [
+      { kind: "assistant", messageId: "m1", index: 0, alt: "旧图零", fileName: "old0.png" },
+      { kind: "assistant", messageId: "m1", index: 1, alt: "旧图一", fileName: "old1.png" },
+      { kind: "assistant", messageId: "m1", index: 2, alt: "旧图二", fileName: "old2.png" },
+      { kind: "assistant", messageId: "m1", index: 3, alt: "旧图三", fileName: "old3.png" },
+      { kind: "assistant", messageId: "ma", index: 0, alt: "大图一", fileName: "a.png" },
+      { kind: "assistant", messageId: "ma", index: 1, alt: "大图二", fileName: "b.png" },
+      { kind: "assistant", messageId: "m2", index: 0, alt: "旧图六", fileName: "old6.png" },
+      { kind: "assistant", messageId: "m2", index: 1, alt: "旧图七", fileName: "old7.png" },
+    ];
+    const readCalls: any[] = [];
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items, truncated: false });
+    harness.rpcImpls[READ] = async (input: any) => {
+      readCalls.push(input);
+      return okImage(`r256-${input.kind}-${input.locator}-${input.index}`);
+    };
+    harness.rpcImpls[OLD] = async (input: any) => okImage(`r256-old-${input.messageId}-${input.index}`);
+    const text = "说明文字\n![大图一](C:/稿/a.png)\n![大图二](C:/稿/b.png)";
+    const r = await renderStructure(h(ChatAssistantBody, {
+      agentId: "a1", messageId: "ma", hostId: "h1", theme, text, layout: { compact: false, platform: "web", safeAreaInsets: { top: 0 } },
+    } as any));
+    try {
+      await actFlush();
+      expect(byTestID(r.root, "chat-inline-image-0")).toHaveLength(1);
+      expect(byTestID(r.root, "chat-inline-image-1")).toHaveLength(1);
+      expect(byTestID(r.root, "chat-image-strip"), "已由宿主/插件渲染的 ![Image] 大图绝不再重复挂缩略图条").toHaveLength(0);
+      expect(readCalls.map(c => ({ k: c.kind, l: c.locator, i: c.index }))).toEqual([
+        { k: "assistant", l: "ma", i: 0 }, { k: "assistant", l: "ma", i: 1 },
+      ]);
+      // 点击第一张大图直接弹出我们自己的多图灯箱，精确定位到 gallery index 4（全局第5张）。
+      const first = byTestID(r.root, "chat-inline-image-0").find((n: any) => typeof n.props?.onPress === "function");
+      expect(first).toBeTruthy();
+      await press(first);
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("5 / 8");
+      expect(surfaceLabel(r.root)).toBe("大图一");
+      expect(byTestID(r.root, "qa-image-lightbox-pager")).toHaveLength(1);
+      expect(one(r.root, "qa-image-lightbox-filmstrip").type).toBe("ScrollView");
+      expect(byTestID(r.root, "qa-image-lightbox-filmstrip").length).toBe(1);
+      for (let i = 0; i < 8; i += 1) expect(byTestID(r.root, `qa-image-lightbox-filmstrip-item-${i}`), `filmstrip item ${i}`).toHaveLength(1);
+      const item4 = one(r.root, "qa-image-lightbox-filmstrip-item-4");
+      expect(item4.props.accessibilityRole).toBe("button");
+      expect(item4.props.accessibilityLabel).toBe("查看第 5 张：大图一");
+      expect(item4.props.accessibilityState).toEqual({ selected: true });
+      const style4 = Array.isArray(item4.props.style) ? Object.assign({}, ...item4.props.style) : item4.props.style;
+      expect(style4.borderWidth).toBe(2);
+      expect(style4.borderColor).toBe(theme.colors.accent);
+      expect(style4.height).toBeGreaterThanOrEqual(44);
+      expect(style4.width).toBeGreaterThanOrEqual(52);
+      expect(one(r.root, "qa-image-lightbox-filmstrip-item-3").props.accessibilityState).toEqual({ selected: false });
+      // 仅按需读当前（已由大图缓存命中）+ ±2 邻居（最多4张相邻）：总 READ 仅 5 次，绝不为 filmstrip 批量拉全 8 张。
+      expect(readCalls.length).toBe(5);
+      const requested = readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`).sort();
+      expect(requested).toEqual([
+        "assistant:m1:2", "assistant:m1:3", "assistant:m2:0", "assistant:ma:0", "assistant:ma:1",
+      ]);
+      expect(requested.includes("assistant:m1:0")).toBe(false);
+      expect(requested.includes("assistant:m1:1")).toBe(false);
+      expect(requested.includes("assistant:m2:1")).toBe(false);
+      // 命中缓存的相邻 ±2 缩略图显示真实微缩图；远端未缓存位置显示轻量编号卡片，不发起 RPC。
+      expect(byTestID(r.root, "qa-image-lightbox-filmstrip-fallback-4")).toHaveLength(0);
+      expect(byTestID(r.root, "qa-image-lightbox-filmstrip-fallback-0")).toHaveLength(1);
+      expect(textOf(one(r.root, "qa-image-lightbox-filmstrip-fallback-0"))).toBe("1");
+      expect(byTestID(r.root, "qa-image-lightbox-filmstrip-fallback-2")).toHaveLength(0);
+      // 点第 7 张缩略图（index6）→ 立即直跳 7/8、当前高亮切换、不关闭灯箱；并立即预载其新 ±2 邻居。
+      const callsBeforeJump = readCalls.length;
+      const item6 = byTestID(r.root, "qa-image-lightbox-filmstrip-item-6").find((n: any) => typeof n.props?.onPress === "function");
+      expect(item6).toBeTruthy();
+      await press(item6);
+      expect(counterText(r.root)).toBe("7 / 8");
+      expect(surfaceLabel(r.root)).toBe("旧图六");
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(one(r.root, "qa-image-lightbox-filmstrip-item-6").props.accessibilityState).toEqual({ selected: true });
+      expect(one(r.root, "qa-image-lightbox-filmstrip-item-4").props.accessibilityState).toEqual({ selected: false });
+      const style6 = one(r.root, "qa-image-lightbox-filmstrip-item-6").props.style;
+      const flat6 = Array.isArray(style6) ? Object.assign({}, ...style6) : style6;
+      expect(flat6.borderColor).toBe(theme.colors.accent);
+      const readAfterJump = readCalls.slice(callsBeforeJump).map(c => `${c.kind}:${c.locator}:${c.index}`).sort();
+      expect(readAfterJump).toEqual(["assistant:m2:1"]);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-link-strip-mixed 同消息混排 ![大图] + 2 条纯链接：大图与链接缩略图同时存在且不重复；点击大图按 galleryIndex 定位第1张，点击链接缩略图按 stripIndex 精确跳到第2张（绝不被同消息 index0 大图错配），不误关闭", async () => {
+    const mixedItems = [
+      { kind: "assistant", messageId: "mixed", index: 0, alt: "大图甲", fileName: "a.png" },
+      { kind: "assistant", messageId: "mixed", index: 1, alt: "链接乙", fileName: "b.png", stripIndex: 0 },
+      { kind: "assistant", messageId: "mixed", index: 2, alt: "链接丙", fileName: "c.png", stripIndex: 1 },
+    ];
+    const readCalls: any[] = [];
+    const oldCalls: any[] = [];
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items: mixedItems, truncated: false });
+    harness.rpcImpls[READ] = async (input: any) => {
+      readCalls.push(input);
+      return okImage(`r256-mixed-${input.kind}-${input.locator}-${input.index}`);
+    };
+    harness.rpcImpls[OLD] = async (input: any) => {
+      oldCalls.push(input);
+      return okImage(`r256-old-link-${input.messageId}-${input.index}`);
+    };
+    const text = "开场 ![大图甲](C:/稿/a.png)\n[链接乙](C:/稿/b.png)\n[链接丙](C:/稿/c.png)";
+    const r = await renderStructure(h(ChatAssistantBody, {
+      agentId: "a1", messageId: "mixed", hostId: "h1", theme, text, layout: { compact: false, platform: "web" },
+    } as any));
+    try {
+      await actFlush();
+      expect(byTestID(r.root, "chat-inline-image-0")).toHaveLength(1);
+      expect(byTestID(r.root, "chat-image-strip")).toHaveLength(1);
+      expect(byTestID(r.root, "chat-image-strip-item-0")).toHaveLength(1);
+      expect(byTestID(r.root, "chat-image-strip-item-1")).toHaveLength(1);
+      // 大图甲的 galleryIndex=0 不占链接 strip 索引；strip 只发 OLD 0/1，inline 大图只发 READ gallery index0。
+      expect(oldCalls.map(c => c.index).sort()).toEqual([0, 1]);
+      expect(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`)).toEqual(["assistant:mixed:0"]);
+      // 点击链接乙缩略图（stripIndex 0，但服务端 gallery index 是1）：优先 stripIndex 精确定位 → 2/3 链接乙。
+      const tile0 = byTestID(r.root, "chat-image-strip-item-0").find((n: any) => typeof n.props?.onPress === "function");
+      await press(tile0);
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("2 / 3");
+      expect(surfaceLabel(r.root)).toBe("链接乙");
+      expect(byTestID(r.root, "qa-image-lightbox-filmstrip")).toHaveLength(1);
+      expect(one(r.root, "qa-image-lightbox-filmstrip-item-1").props.accessibilityState).toEqual({ selected: true });
+      // 点击胶片第1张（大图甲）→ 1/3；关闭；再点大图本体同样精确到 1/3（gallery 匹配，不被 stripIndex 错配）。
+      await press(byTestID(r.root, "qa-image-lightbox-filmstrip-item-0").find((n: any) => typeof n.props?.onPress === "function"));
+      expect(counterText(r.root)).toBe("1 / 3");
+      expect(surfaceLabel(r.root)).toBe("大图甲");
+      await press(one(r.root, "qa-image-preview-close"));
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(0);
+      const inline = byTestID(r.root, "chat-inline-image-0").find((n: any) => typeof n.props?.onPress === "function");
+      await press(inline);
+      expect(counterText(r.root)).toBe("1 / 3");
+      expect(surfaceLabel(r.root)).toBe("大图甲");
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
   });
 });
 

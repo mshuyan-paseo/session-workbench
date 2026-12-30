@@ -25,7 +25,7 @@ test("R1-MF-01 整条链只解码一次：%2520/%25/%2525 原文读取字面文�
     for (const [i, name] of [...files.values()].entries()) writeFileSync(join(cwd, name), bytes(`${i}:${name}`));
     const base = cwd.replace(/\\/g, "/");
     const refs = [...files.keys()];
-    const markdown = refs.map((raw, i) => `![用例${i}](${base}/${raw})`).join("\n");
+    const markdown = refs.map((raw, i) => `[用例${i}](${base}/${raw})`).join("\n");
     const calls: any[] = [];
     const api = { agents: { ref: (id: string) => ({
       refresh: async () => ({ agent: { id, cwd } }),

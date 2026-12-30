@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useAgent, useAgents, type AgentRef, type PluginClientContext, type PluginScreenProps, type PluginTimelineItemProps } from '@getpaseo/plugin/client';
-import { Icon, Markdown, ScrollView, TextInput, useToast } from '@getpaseo/plugin/client/ui';
+import { Icon, ScrollView, TextInput, useToast } from '@getpaseo/plugin/client/ui';
 import { z } from 'zod';
 import { scopeKey, type Anchor, type Scope } from '../../shared/model.ts';
 import { mobileDiagnosticRpc } from '../../shared/mobile-rpc.ts';
@@ -9,7 +9,7 @@ import type { PluginRuntime } from './runtime.ts';
 import { EditorModal } from './editor-modal.tsx';
 import { fontSizeOf } from './theme.ts';
 import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
-import { ChatImageStrip } from '../chat/image-strip.tsx';
+import { ChatAssistantBody } from '../chat/chat-assistant-body.tsx';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
@@ -68,12 +68,21 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
       else menuRef.current.resync(onSelect);
     });
     useEffect(() => () => { menuRef.current?.cleanup(); menuRef.current = undefined; }, []);
-    if (!workspaceId) return <Markdown>{props.item.data.text}</Markdown>;
+    if (!workspaceId) {
+      return <ChatAssistantBody
+        agentId={props.agentId}
+        messageId={props.item.data.messageId}
+        text={props.item.data.text}
+        hostId={props.host.id}
+        theme={props.theme}
+        topMargin={2}
+        layout={props.layout}
+      />;
+    }
     const notes = session.store.drafts(scope).filter(note => note.anchor.messageId === props.item.data.messageId);
     const annotate = () => editor.openEditor(scope, messageAnchor(props.item.data));
     return <View ref={viewRef} collapsable={false} style={{ gap: 6 }}>
-      <Markdown>{props.item.data.text}</Markdown>
-      <ChatImageStrip
+      <ChatAssistantBody
         agentId={props.agentId}
         messageId={props.item.data.messageId}
         text={props.item.data.text}

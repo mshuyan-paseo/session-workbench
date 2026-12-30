@@ -313,7 +313,7 @@ describe("R249 真实入口接线", () => {
     Platform.OS = "ios";
     harness.rpcImpls[CHAT_IMAGE_READ_RPC] = async () => IMAGE_OK;
     const r = await renderStructure(h(ChatImageStrip, {
-      agentId: "a-ios", messageId: "m-r249", hostId: "host-r249", theme, text: "![设计稿](C:/repo/design.png)",
+      agentId: "a-ios", messageId: "m-r249", hostId: "host-r249", theme, text: "[设计稿](C:/repo/design.png)",
     } as any));
     try {
       await act(async () => { await flush(32); });

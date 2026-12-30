@@ -31,7 +31,7 @@ beforeEach(() => {
   });
 });
 
-test("R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-images 永不注册/旧位置 RPC 永不调用；R208 独立下方附图条仅作正文兄弟且原文完整交宿主一次", async () => {
+test("R204/R256 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-images 永不注册/旧位置 RPC 永不调用；合法 ![大图] 由共享 ChatAssistantBody 全宽渲染，纯链接独立附图条仅作正文兄弟", async () => {
   const webRenderers: any[] = [];
   const webTransformers: any[] = [];
   const cleanupWeb = contribute({
@@ -73,6 +73,7 @@ test("R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-image
     "主聊天说明文字",
     "![本地设计稿](C:/repo/design.png)",
     "`![行内伪图](C:/repo/inline.png)` 与远程图 ![remote](https://example.com/r.png) 均保持原文",
+    "[纯链接设计稿](C:/repo/link.png)",
   ].join("\n\n");
   // Keep R208 strip in its stable loading state so this structural assertion does not depend on image bytes.
   harness.rpcImpls["session-workbench.chat.message.image.read"] = () => new Promise(() => {});
@@ -87,8 +88,10 @@ test("R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-image
   }));
   try {
     const markdowns = renderer.root.findAll((n: any) => n.type === "Markdown");
+    const markdownText = markdowns.map((n: any) => n.props.children).join("");
     const testIDs = renderer.root.findAll((n: any) => typeof n.props?.testID === "string").map((n: any) => n.props.testID);
     const r208Strip = renderer.root.findAll((n: any) => n.type === "ScrollView" && n.props?.testID === "chat-image-strip");
+    const inlineImages = testIDs.filter(id => id.startsWith("chat-inline-image-"));
     expect({
       // 既有已答卡片 choices renderer/transformer 必须保留；这里只锁定已撤出的旧原位接管名。
       chatLocalImageRenderers: webRenderers.map(def => `${def.kind}@${def.version}`).filter(kind => kind.includes("chat-local-images")),
@@ -98,7 +101,10 @@ test("R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-image
         ...webTransformers.map(def => def.id).filter(id => id === "chat-image-strip"),
       ],
       markdownCount: markdowns.length,
-      wholeOriginalTextUntouched: markdowns.length === 1 && markdowns[0]!.props.children === text,
+      // R256 / REQ-124: the legal local inline image is split out for the shared clickable full-width renderer;
+      // code/remote Markdown stays untouched and the pure local link stays in Markdown for the strip.
+      nonInlineMarkdownPreserved: markdownText.includes("主聊天说明文字") && markdownText.includes("`![行内伪图](C:/repo/inline.png)` 与远程图 ![remote](https://example.com/r.png) 均保持原文") && markdownText.includes("[纯链接设计稿](C:/repo/link.png)") && !markdownText.includes("![本地设计稿]"),
+      inlineBigImageCount: inlineImages.filter(id => ["chat-inline-image-0", "chat-inline-image-loading-0", "chat-inline-image-error-0"].includes(id)).length,
       legacyInPlaceTestIDs: testIDs.filter(id => id.startsWith("chat-rich-markdown-") || id.startsWith("chat-timeline-image-") || id === "chat-image"),
       r208IndependentSiblingCount: r208Strip.length,
       removedChatImageRpcCalls: harness.rpcCalls.filter(call => call.name === REMOVED_CHAT_IMAGE_RPC),
@@ -106,8 +112,9 @@ test("R204 旧原位接管实现退役回归（R1-O-02）：旧 chat-local-image
       chatLocalImageRenderers: [],
       chatLocalImageTransformers: [],
       r208IndependentRegistration: ["chat-image-strip@1", "chat-image-strip"],
-      markdownCount: 1,
-      wholeOriginalTextUntouched: true,
+      markdownCount: 2,
+      nonInlineMarkdownPreserved: true,
+      inlineBigImageCount: 1,
       legacyInPlaceTestIDs: [],
       r208IndependentSiblingCount: 1,
       removedChatImageRpcCalls: [],

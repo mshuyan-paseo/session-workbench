@@ -27,6 +27,10 @@ export const QA_IMAGE_MAX_ZOOM = 4;
 export const QA_IMAGE_DOUBLE_TAP_ZOOM = 2.5;
 export const QA_IMAGE_ZOOM_STEP = 0.25;
 export const QA_IMAGE_DOUBLE_TAP_WINDOW_MS = 300;
+/** R255 r255 supplement: any JS zoom above normal by more than 0.001 is strictly zoomed. */
+export const QA_IMAGE_ZOOMED_JS_EPSILON = 0.001;
+/** Native pinch zoomScale must be strictly above 1.01 to count as zoomed; <=1.01 is normal size. */
+export const QA_IMAGE_NATIVE_ZOOMED_THRESHOLD = 1.01;
 /** 手机原生紧凑控制栏距底部的安全留白（覆盖 iPhone Home Indicator 34pt）。 */
 export const QA_IMAGE_NATIVE_COMPACT_BOTTOM_INSET = 34;
 /**
@@ -361,6 +365,19 @@ export interface QaImageLightboxProps {
   nextUri?: string | null;
   prevAlt?: string;
   nextAlt?: string;
+  /** R256 / REQ-124: optional bottom filmstrip entries (gallery-index order). */
+  filmstripItems?: readonly QaImageFilmstripItem[];
+  onSelectIndex?: (index: number) => void;
+}
+
+export interface QaImageFilmstripItem {
+  key: string;
+  /** Full gallery index used for selection, current highlight and testID. */
+  index: number;
+  alt: string;
+  fileName?: string;
+  /** Cached thumbnail/full URI if already available; null/undefined shows a lightweight numbered card. */
+  uri?: string | null;
 }
 
 interface PinToken {
@@ -380,7 +397,7 @@ function releasePinToken(token: PinToken): void {
 export function QaImageLightbox({
   uri, alt, fileName, theme, compact, onClose, platform, layout, safeAreaTop,
   totalCount, currentIndex, onNavigate, loading, errorMessage, sourceHint, cacheKey,
-  prevUri, nextUri, prevAlt, nextAlt,
+  prevUri, nextUri, prevAlt, nextAlt, filmstripItems, onSelectIndex,
 }: QaImageLightboxProps) {
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
@@ -436,6 +453,10 @@ export function QaImageLightbox({
   // 1x 多图横滑与放大态判定同时参考 JS zoom 与原生 zoomScale，切图/重置时归 1。
   const nativeZoomScaleRef = useRef<number>(1);
   const [nativeZoomScale, setNativeZoomScale] = useState<number>(1);
+  // R255 supplement: explicit reset token remounts the native inner zoom ScrollView so iOS UIScrollView zoomScale truly returns to 1.0.
+  const [innerZoomResetKey, setInnerZoomResetKey] = useState<number>(0);
+  const filmstripRef = useRef<any>(null);
+  const [filmstripViewportWidth, setFilmstripViewportWidth] = useState<number>(0);
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
   const swipeOffsetRef = useRef<number>(0);
   const responderHandledSwipeRef = useRef(false);
@@ -448,7 +469,8 @@ export function QaImageLightbox({
   const pagerLastCenterKeyRef = useRef<string | null>(null);
 
   const isZoomedNow = useCallback((): boolean =>
-    zoomRef.current > QA_IMAGE_MIN_ZOOM || nativeZoomScaleRef.current > 1.02, []);
+    zoomRef.current > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON
+    || nativeZoomScaleRef.current > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD, []);
   const resetNativeZoomTracking = useCallback(() => {
     nativeZoomScaleRef.current = 1;
     setNativeZoomScale(1);
@@ -457,7 +479,12 @@ export function QaImageLightbox({
     const raw = event?.nativeEvent?.zoomScale;
     if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return;
     nativeZoomScaleRef.current = raw;
-    setNativeZoomScale(prev => (prev === raw ? prev : raw));
+    // Only a threshold crossing needs a React update (outer pager scrollEnabled / inner bounces).
+    setNativeZoomScale(prev => {
+      const wasZoomed = prev > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD;
+      const nowZoomed = raw > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD;
+      return wasZoomed === nowZoomed ? prev : raw;
+    });
   }, []);
   const setTrackOffset = useCallback((value: number) => {
     const next = Number.isFinite(value) ? value : 0;
@@ -517,6 +544,13 @@ export function QaImageLightbox({
     // 回到 1x 时平移必须归零；双击/重置按钮也显式归零。
     if (next <= QA_IMAGE_MIN_ZOOM || resetPan) {
       setPan({ x: 0, y: 0 });
+    }
+    if (next <= QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON) {
+      // R255 supplement layer 3: restoring normal size clears BOTH JS and native zoom tracking
+      // and bumps the inner native zoom ScrollView key so its real UIScrollView zoomScale resets to 1.0.
+      nativeZoomScaleRef.current = 1;
+      setNativeZoomScale(1);
+      setInnerZoomResetKey(prev => prev + 1);
       return;
     }
     // 缩小/切换缩放比时同步收紧已有平移，平移范围始终跟随当前缩放比例。
@@ -646,9 +680,21 @@ export function QaImageLightbox({
     }
     navigateBy(delta);
   }, [nativeMode, pageWidth, currentPageIndex, pagerPageCount, startWebTrackAnimation, finishPagerNavigation, navigateBy]);
+  const resetPagerToCenterSilently = useCallback(() => {
+    const pager = pagerRef.current;
+    if (!pager || typeof pager.scrollTo !== "function" || pageWidth <= 0) return;
+    suppressPagerCommitRef.current = true;
+    try { pager.scrollTo({ x: currentPageIndex * pageWidth, y: 0, animated: false }); } catch { /* ignore */ }
+    Promise.resolve().then(() => { suppressPagerCommitRef.current = false; });
+  }, [pageWidth, currentPageIndex]);
   const handlePagerSettle = useCallback((event: any) => {
-    if (!(nativeMode && multiMode) || suppressPagerCommitRef.current || isZoomedNow()) return;
+    if (!(nativeMode && multiMode) || suppressPagerCommitRef.current) return;
     const x = Number(event?.nativeEvent?.contentOffset?.x);
+    if (isZoomedNow()) {
+      // R255 supplement layer 2: zoomed state absolutely forbids swipe navigation; silently snap back if the pager moved at all.
+      if (Number.isFinite(x) && pageWidth > 0 && Math.abs(x - currentPageIndex * pageWidth) > 0.5) resetPagerToCenterSilently();
+      return;
+    }
     if (!Number.isFinite(x) || pageWidth <= 0) return;
     const page = Math.max(0, Math.min(pagerPageCount - 1, Math.round(x / pageWidth)));
     const relative = page - currentPageIndex;
@@ -661,13 +707,14 @@ export function QaImageLightbox({
     if (relative < 0 && !pagerHasPrev) return;
     if (relative > 0 && !pagerHasNext) return;
     finishPagerNavigation(relative < 0 ? -1 : 1);
-  }, [nativeMode, multiMode, isZoomedNow, pageWidth, pagerPageCount, currentPageIndex, pagerHasPrev, pagerHasNext, finishPagerNavigation]);
+  }, [nativeMode, multiMode, isZoomedNow, pageWidth, pagerPageCount, currentPageIndex, pagerHasPrev, pagerHasNext, finishPagerNavigation, resetPagerToCenterSilently]);
   const handlePagerMomentumEnd = useCallback((event: any) => { handlePagerSettle(event); }, [handlePagerSettle]);
   const handlePagerScrollEndDrag = useCallback((event: any) => {
+    if (isZoomedNow()) { handlePagerSettle(event); return; }
     const vx = Number(event?.nativeEvent?.velocity?.x);
     if (Number.isFinite(vx) && Math.abs(vx) > 0.01) return; // 有惯性：等 onMomentumScrollEnd 停稳
     handlePagerSettle(event);
-  }, [handlePagerSettle]);
+  }, [handlePagerSettle, isZoomedNow]);
   const handlePagerLayout = useCallback((event: any) => {
     const width = Number(event?.nativeEvent?.layout?.width);
     if (!Number.isFinite(width) || width <= 0) return;
@@ -817,11 +864,18 @@ export function QaImageLightbox({
     const last = lastTapAtRef.current;
     if (last !== null && now - last >= 0 && now - last <= QA_IMAGE_DOUBLE_TAP_WINDOW_MS) {
       lastTapAtRef.current = null;
-      applyZoom(toggleDoubleTapZoom(zoomRef.current), true);
+      // R255 supplement layer 3: double-tap on a natively pinched image (JS zoom still 1x) restores normal size;
+      // toggling down from JS double-tap zoom to 1x resets both JS and native zoom and remounts the native zoom scroll.
+      const nativeZoomed = nativeZoomScaleRef.current > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD;
+      const next = nativeZoomed && zoomRef.current <= QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON
+        ? QA_IMAGE_MIN_ZOOM
+        : toggleDoubleTapZoom(zoomRef.current);
+      if (next <= QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON) resetNativeZoomTracking();
+      applyZoom(next, true);
       return;
     }
     lastTapAtRef.current = now;
-  }, [applyZoom, handleClose, pointInsideRenderedImage]);
+  }, [applyZoom, handleClose, pointInsideRenderedImage, resetNativeZoomTracking]);
 
   const handleBackdropPress = useCallback((event: any) => {
     const raw = event?.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event;
@@ -832,6 +886,7 @@ export function QaImageLightbox({
       if (target.closest('[data-testid="qa-image-lightbox-close"]')) return;
       if (target.closest('[data-testid="qa-image-lightbox-prev"]')) return;
       if (target.closest('[data-testid="qa-image-lightbox-next"]')) return;
+      if (target.closest('[data-testid="qa-image-lightbox-filmstrip"]')) return;
     }
     handleClose();
   }, [handleClose]);
@@ -860,10 +915,12 @@ export function QaImageLightbox({
       setTrackOffset(0);
       return false;
     }
-    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+    const jsZoomed = zoomRef.current > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON;
+    if (!jsZoomed) {
       // R255：Web 与原生 iOS/Android 1x 多图共用同一水平接管判定（|dx|>=12 且水平占优），
       // 让 React Native 通知父 UIScrollView 放弃 pan，避免 onTouchCancel 清空状态；
-      // 原生捏合 zoomScale>1.02 时 isZoomedNow() 为真，不再接管 1x 切图，交还原生 ScrollView。
+      // R255 supplement layer 2: native pinch zoomScale>1.01 or JS zoom makes isZoomedNow() true,
+      // so this entry NEVER claims a horizontal swipe-to-navigate gesture while zoomed.
       if (!isZoomedNow() && navStateRef.current.multiMode) {
         if (!event) return false;
         const p = pointOf(event);
@@ -896,7 +953,8 @@ export function QaImageLightbox({
       setTrackOffset(0);
       return;
     }
-    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+    const jsZoomed = zoomRef.current > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON;
+    if (!jsZoomed) {
       dragRef.current = null;
       if (!isZoomedNow() && navStateRef.current.multiMode) {
         const start = pointerStartRef.current;
@@ -933,9 +991,17 @@ export function QaImageLightbox({
       responderHandledSwipeRef.current = true;
       return;
     }
-    if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
+    const jsZoomed = zoomRef.current > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON;
+    if (!jsZoomed) {
       const swipe = swipeRef.current;
       if (swipe) {
+        // If zoom state changes mid-gesture (e.g. native pinch), abort swipe tracking immediately.
+        if (isZoomedNow()) {
+          swipeRef.current = null;
+          cancelWebAnimation();
+          setTrackOffset(0);
+          return;
+        }
         const p = pointOf(event);
         swipe.lastX = p.x;
         swipe.lastY = p.y;
@@ -954,13 +1020,24 @@ export function QaImageLightbox({
     lastDragPointRef.current = { x: p.x, y: p.y };
     const raw = { x: drag.baseX + (p.x - drag.x), y: drag.baseY + (p.y - drag.y) };
     setPan(clampPanForZoom(raw, zoomRef.current, viewportRef.current));
-  }, [setPan, cancelWebAnimation, setTrackOffset]);
+  }, [setPan, cancelWebAnimation, setTrackOffset, isZoomedNow]);
 
   const handleResponderEnd = useCallback(() => {
     const swipe = swipeRef.current;
     swipeRef.current = null;
     dragRef.current = null;
     pointerStartRef.current = null;
+    // R255 supplement layer 2: entry re-check at commit time. While zoomed (JS button/double-tap OR
+    // native pinch), NEVER call navigateBy and silently drop any in-flight track offset.
+    if (isZoomedNow()) {
+      cancelWebAnimation();
+      if (swipeOffsetRef.current !== 0) setTrackOffset(0);
+      draggedSinceLastPressRef.current = false;
+      lastDragPointRef.current = null;
+      lastDragMovedAtRef.current = Date.now();
+      Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
+      return;
+    }
     if (swipe) {
       const nav = navStateRef.current;
       // 原生捏合后的 zoomScale 记入 nativeZoomScaleRef；JS zoomRef 仍为 1 时也要把原生放大态交给判定器。
@@ -1005,7 +1082,7 @@ export function QaImageLightbox({
       lastDragMovedAtRef.current = Date.now();
       Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
     }
-  }, [navigateBy, nativeMode, pageWidth, startWebTrackAnimation, cancelWebAnimation, setTrackOffset]);
+  }, [navigateBy, nativeMode, pageWidth, startWebTrackAnimation, cancelWebAnimation, setTrackOffset, isZoomedNow]);
 
   const handleResponderCancel = useCallback(() => {
     dragRef.current = null;
@@ -1040,6 +1117,11 @@ export function QaImageLightbox({
   // responder 接管的手势由 responderHandledSwipeRef 防重，绝不重复触发两次 navigateBy。
   const handleStageTouchStart = useCallback((event: any) => {
     responderHandledSwipeRef.current = false;
+    if (isZoomedNow()) {
+      nativeSwipeRef.current = null;
+      nativeSwipeInvalidRef.current = true;
+      return;
+    }
     if (touchCountOf(event) >= 2) {
       nativeSwipeRef.current = null;
       nativeSwipeInvalidRef.current = true;
@@ -1048,8 +1130,13 @@ export function QaImageLightbox({
     const p = pointOf(event);
     nativeSwipeInvalidRef.current = false;
     nativeSwipeRef.current = { startX: p.x, startY: p.y, lastX: p.x, lastY: p.y };
-  }, []);
+  }, [isZoomedNow]);
   const handleStageTouchMove = useCallback((event: any) => {
+    if (isZoomedNow()) {
+      nativeSwipeRef.current = null;
+      nativeSwipeInvalidRef.current = true;
+      return;
+    }
     if (touchCountOf(event) >= 2) {
       nativeSwipeRef.current = null;
       nativeSwipeInvalidRef.current = true;
@@ -1060,7 +1147,7 @@ export function QaImageLightbox({
     const p = pointOf(event);
     swipe.lastX = p.x;
     swipe.lastY = p.y;
-  }, []);
+  }, [isZoomedNow]);
   const handleStageTouchEnd = useCallback((event: any) => {
     const native = event?.nativeEvent && typeof event.nativeEvent === "object" ? event.nativeEvent : event;
     const activeTouches = native?.touches ?? event?.touches;
@@ -1080,7 +1167,7 @@ export function QaImageLightbox({
     const nav = navStateRef.current;
     const swipeZoom = zoomRef.current > QA_IMAGE_MIN_ZOOM
       ? zoomRef.current
-      : (nativeZoomScaleRef.current > 1.02 ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
+      : (nativeZoomScaleRef.current > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
     const delta = resolveLightboxSwipeDelta({
       dx: p.x - swipe.startX, dy: p.y - swipe.startY,
       zoom: swipeZoom, multiTouch: false,
@@ -1124,7 +1211,7 @@ export function QaImageLightbox({
       const nav = navStateRef.current;
       const pendingZoom = zoomRef.current > QA_IMAGE_MIN_ZOOM
         ? zoomRef.current
-        : (nativeZoomScaleRef.current > 1.02 ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
+        : (nativeZoomScaleRef.current > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD ? nativeZoomScaleRef.current : QA_IMAGE_MIN_ZOOM);
       const pendingDelta = resolveLightboxSwipeDelta({
         dx: pending.x - nativeSwipeRef.current.startX, dy: pending.y - nativeSwipeRef.current.startY,
         zoom: pendingZoom, multiTouch: false,
@@ -1166,6 +1253,21 @@ export function QaImageLightbox({
     resetNativeZoomTracking();
     applyZoom(QA_IMAGE_MIN_ZOOM, true);
   }, [applyZoom, resetNativeZoomTracking, cancelWebAnimation, setTrackOffset]);
+  const handleFilmstripSelect = useCallback((target: number) => {
+    if (!multiMode || typeof onSelectIndex !== "function") return;
+    if (typeof target !== "number" || !Number.isInteger(target) || target < 0 || target >= safeTotalCount) return;
+    lastTapAtRef.current = null;
+    dragRef.current = null;
+    swipeRef.current = null;
+    nativeSwipeRef.current = null;
+    nativeSwipeInvalidRef.current = false;
+    pointerStartRef.current = null;
+    cancelWebAnimation();
+    setTrackOffset(0);
+    resetNativeZoomTracking();
+    applyZoom(QA_IMAGE_MIN_ZOOM, true);
+    onSelectIndex(target);
+  }, [multiMode, onSelectIndex, safeTotalCount, cancelWebAnimation, setTrackOffset, resetNativeZoomTracking, applyZoom]);
 
   const label = alt?.trim() || fileName?.trim() || "大图预览";
   const caption = fileName?.trim() || alt?.trim() || "";
@@ -1177,18 +1279,27 @@ export function QaImageLightbox({
   const atMin = zoom <= QA_IMAGE_MIN_ZOOM;
   const atMax = zoom >= QA_IMAGE_MAX_ZOOM;
   const controlHeight = compact ? 44 : 40;
+  // R256 / REQ-124: bottom filmstrip sits directly above the controls; every bottom-anchored
+  // caption / controls / safe-area padding includes its height so nothing overlaps on 320/390/desktop.
+  const filmstripVisible = multiMode && Array.isArray(filmstripItems) && filmstripItems.length > 1 && typeof onSelectIndex === "function";
+  const filmstripItemWidth = 56;
+  const filmstripItemGap = 8;
+  const filmstripHeight = 48;
   // R255：紧凑多图在底栏内新增 prev/next 一行（两行之间 8px gap），底栏占位高度随行数增加，
   // 标题与舞台上下对称留白同步避让，确保按钮不遮挡图片/标题且不横向溢出。
   const compactSwipeControls = multiMode && compact;
   const controlsBlockHeight = compactSwipeControls ? controlHeight + 8 + controlHeight : controlHeight;
   const controlsBottom = compact ? (nativeMode ? QA_IMAGE_NATIVE_COMPACT_BOTTOM_INSET : 16) : 24;
-  const captionBottom = controlsBottom + controlsBlockHeight + (compact ? 16 : 14);
-  const bottomBarOccupancy = controlsBottom + controlsBlockHeight + 8;
+  const filmstripBottom = controlsBottom + controlsBlockHeight + 8;
+  const filmstripExtra = filmstripVisible ? filmstripHeight + 8 : 0;
+  const captionBottom = controlsBottom + controlsBlockHeight + filmstripExtra + (compact ? 16 : 14);
+  const bottomBarOccupancy = controlsBottom + controlsBlockHeight + 8 + filmstripExtra;
   // R249/R255：原生上下对称留白，同时让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外，
   // 且不低于底栏占位（controlsBottom+controlsBlockHeight+8），小安全区下舞台也绝不与底栏重叠；
   // Web/桌面桌面沿用既有内边距；Web 紧凑多图底部留出两行底栏占位，单图仍维持 12/12 零回归。
   const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8, bottomBarOccupancy) : (compact ? 12 : 24);
-  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (compactSwipeControls ? Math.max(compact ? 12 : 76, bottomBarOccupancy) : (compact ? 12 : 76));
+  const baseWebBottomPadding = compactSwipeControls ? Math.max(compact ? 12 : 76, bottomBarOccupancy) : (compact ? 12 : 76);
+  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (filmstripVisible ? Math.max(baseWebBottomPadding, bottomBarOccupancy) : baseWebBottomPadding);
 
   const rootWebProps: Record<string, any> = nativeMode
     ? {}
@@ -1203,9 +1314,10 @@ export function QaImageLightbox({
     borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center",
   };
   const rootStyle: any = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: c.surface0 };
-  // R191/R255 r2：原生单图/多图 1x 均不挂 capture responder（多图水平手势交外层原生分页器）；
-  // 一旦放大（JS zoom 或原生 zoomScale>1.02）才挂 capture 接管单指拖拽平移，双指一律立即拒绝交还原生捏合。
-  const renderZoomedNow = zoom > QA_IMAGE_MIN_ZOOM || nativeZoomScale > 1.02;
+  // R191/R255 r2/r3：原生单图/多图 1x 均不挂 capture responder（多图水平手势交外层原生分页器）；
+  // 只要 JS zoom > 1.001 或原生 zoomScale > 1.01（严格放大态）就挂 capture 接管单指拖拽平移，双指立即拒绝交还原生捏合。
+  const renderZoomedNow = zoom > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON
+    || nativeZoomScale > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD;
   const stageCaptureProps: Record<string, any> = nativeMode
     ? (renderZoomedNow
       ? { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag }
@@ -1339,6 +1451,7 @@ export function QaImageLightbox({
   );
   const nativeInnerZoomScroll = (
     <ScrollView
+      key={`${resetKey}\u0000${innerZoomResetKey}`}
       testID="qa-image-lightbox-scroll"
       style={{ flex: 1, width: "100%", height: "100%" }}
       contentContainerStyle={contentContainerStyle}
@@ -1354,6 +1467,9 @@ export function QaImageLightbox({
       alwaysBounceHorizontal={false}
       alwaysBounceVertical={false}
       onScroll={handleNativeScroll}
+      onScrollBeginDrag={handleNativeScroll}
+      onScrollEndDrag={handleNativeScroll}
+      onMomentumScrollEnd={handleNativeScroll}
       scrollEventThrottle={16}
     >
       {stageView}
@@ -1398,6 +1514,75 @@ export function QaImageLightbox({
       scrollEnabled={nativeMode}
     >
       {stageView}
+    </ScrollView>
+  ) : null;
+  // R256 / REQ-124: bottom clickable filmstrip (full-screen viewer only, multi-image mode).
+  const safeFilmstripItems = filmstripVisible ? filmstripItems! : [];
+  const filmstripCurrentPosition = safeFilmstripItems.findIndex(item => item && item.index === safeCurrentIndex);
+  useEffect(() => {
+    if (!filmstripVisible || filmstripCurrentPosition < 0) return;
+    const scroller = filmstripRef.current;
+    if (!scroller || typeof scroller.scrollTo !== "function") return; // test doubles without scrollTo silently skip
+    const viewport = filmstripViewportWidth > 0 ? filmstripViewportWidth : fallbackWindowWidth;
+    const stride = filmstripItemWidth + filmstripItemGap;
+    const centered = filmstripCurrentPosition * stride - Math.max(0, (viewport - filmstripItemWidth) / 2);
+    try { scroller.scrollTo({ x: Math.max(0, centered), y: 0, animated: false }); } catch { /* ignore */ }
+  }, [filmstripVisible, filmstripCurrentPosition, filmstripViewportWidth, fallbackWindowWidth]);
+  const filmstripElement = filmstripVisible ? (
+    <ScrollView
+      ref={filmstripRef}
+      testID="qa-image-lightbox-filmstrip"
+      accessibilityLabel="图片缩略图条"
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      onLayout={(event: any) => {
+        const width = Number(event?.nativeEvent?.layout?.width);
+        if (Number.isFinite(width) && width > 0) setFilmstripViewportWidth(prev => (Math.abs(prev - width) < 0.5 ? prev : width));
+      }}
+      style={{ position: "absolute", bottom: filmstripBottom, left: 0, right: 0, zIndex: 102, maxWidth: "100%" }}
+      contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: filmstripItemGap, paddingHorizontal: 12 }}
+    >
+      {safeFilmstripItems.map(item => {
+        if (!item || typeof item.index !== "number" || !Number.isInteger(item.index) || item.index < 0) return null;
+        const isCurrent = item.index === safeCurrentIndex;
+        const itemLabel = (typeof item.alt === "string" && item.alt.trim().length > 0)
+          ? item.alt.trim()
+          : (typeof item.fileName === "string" && item.fileName.trim().length > 0 ? item.fileName.trim() : "图片");
+        return (
+          <Pressable
+            key={`${item.key}\u0000${item.index}`}
+            testID={`qa-image-lightbox-filmstrip-item-${item.index}`}
+            accessibilityRole="button"
+            accessibilityLabel={`查看第 ${item.index + 1} 张：${itemLabel}`}
+            accessibilityState={{ selected: isCurrent }}
+            onPress={() => handleFilmstripSelect(item.index)}
+            style={{
+              width: filmstripItemWidth, height: filmstripHeight, minWidth: 52, minHeight: 44,
+              borderRadius: 10, borderWidth: 2, borderColor: isCurrent ? c.accent : c.border,
+              backgroundColor: c.surface1, overflow: "hidden", alignItems: "center", justifyContent: "center",
+            }}
+          >
+            {item.uri ? (
+              RNImage ? (
+                <RNImage source={{ uri: item.uri }} style={{ width: 52, height: 40, borderRadius: 6 }} resizeMode="cover" accessibilityLabel={itemLabel} />
+              ) : (
+                <View style={{ width: 52, height: 40, borderRadius: 6, alignItems: "center", justifyContent: "center", backgroundColor: c.surface2 ?? c.surface1 }}>
+                  <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>{itemLabel}</Text>
+                </View>
+              )
+            ) : (
+              <View
+                testID={`qa-image-lightbox-filmstrip-fallback-${item.index}`}
+                style={{ width: 52, height: 40, borderRadius: 6, alignItems: "center", justifyContent: "center", backgroundColor: c.surface2 ?? c.surface1 }}
+              >
+                <Text style={{ color: isCurrent ? c.accent : c.foregroundMuted, fontSize: base, lineHeight: base + 4, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                  {String(item.index + 1)}
+                </Text>
+              </View>
+            )}
+          </Pressable>
+        );
+      })}
     </ScrollView>
   ) : null;
   const overlayContent = (
@@ -1450,6 +1635,8 @@ export function QaImageLightbox({
           </>
         ) : null}
 
+        {filmstripElement}
+
         {caption ? (
           <View pointerEvents="none" style={{ position: "absolute", bottom: captionBottom, left: compact ? 12 : 24, right: compact ? 12 : 24, zIndex: 101 }}>
             <Text testID="qa-image-lightbox-caption" numberOfLines={1} style={{ textAlign: "center", color: c.foregroundMuted, fontSize: sm, lineHeight: sm + 4 }}>
@@ -1491,7 +1678,7 @@ export function QaImageLightbox({
               </Pressable>
             </View>
           ) : null}
-          <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "center", gap: 8, pointerEvents: "box-none" } as any}>
+          <View testID="qa-image-lightbox-zoom-controls" style={{ flexDirection: "row", justifyContent: "center", alignItems: "center", gap: 8, pointerEvents: "box-none" } as any}>
             <Pressable
               testID="qa-image-lightbox-zoom-out"
               accessibilityRole="button"

@@ -289,21 +289,21 @@ function chatEntriesFromMarkdown(messageId: string, text: string, extra: any[] =
 
 test("R254-05 主聊附图条 extractChatStripImageCandidates：相对路径归一化/去重/relative 标记 + 协议/穿越/盘符/设备名/远程仍拒绝", () => {
   const markdown = [
-    "![设计稿6](auto-route-design-v5/v5_06_split_video_direct.png)",
-    "![重复 ./](./auto-route-design-v5/v5_06_split_video_direct.png)",
-    "![编码图](<sub/%E4%B8%AD%E6%96%87%20a.webp>)",
-    "![反斜杠](sub\\win.png)",
-    "![绝对](file:///C:/Users/alice/a%20b.png)",
-    "![越界](../escape.png)",
-    "![远程](https://evil.example/r.png)",
-    "![协议相对](//evil.example/r.png)",
-    "![盘符](C:rel.png)",
-    "![设备](sub/CON.png)",
-    "![ADS](sub/a.png:stream)",
-    "![控制](sub/a%01.png)",
-    "![空段](sub//a.png)",
-    "![尾点](sub/a.png.)",
-    "![SVG](sub/vector.svg)",
+    "[设计稿6](auto-route-design-v5/v5_06_split_video_direct.png)",
+    "[重复 ./](./auto-route-design-v5/v5_06_split_video_direct.png)",
+    "[编码图](<sub/%E4%B8%AD%E6%96%87%20a.webp>)",
+    "[反斜杠](sub\\win.png)",
+    "[绝对](file:///C:/Users/alice/a%20b.png)",
+    "[越界](../escape.png)",
+    "[远程](https://evil.example/r.png)",
+    "[协议相对](//evil.example/r.png)",
+    "[盘符](C:rel.png)",
+    "[设备](sub/CON.png)",
+    "[ADS](sub/a.png:stream)",
+    "[控制](sub/a%01.png)",
+    "[空段](sub//a.png)",
+    "[尾点](sub/a.png.)",
+    "[SVG](sub/vector.svg)",
   ].join("\n\n");
   const extraction = extractChatStripImageCandidates(markdown);
   assert.deepEqual(extraction.items.map(x => x.destination), [
@@ -335,12 +335,12 @@ test("R254-06 主聊附图条服务端：相对路径 PNG/WebP 返回原字节�
     makeJunction(s.outside, join(s.cwd, "escape-link"));
 
     const text = [
-      "![v5 设计稿 6/8](auto-route-design-v5/v5_06_split_video_direct.png)",
-      "![v5 设计稿 7/8](<sub/%E4%B8%AD%E6%96%87%20a.webp>)",
-      "![绝对图](<" + fileUrl(join(s.cwd, "abs.png")) + ">)",
-      "![逃逸](escape-link/secret.png)",
-      "![诱饵](home-secret.png)",
-      "![越界](../outside/secret.png)",
+      "[v5 设计稿 6/8](auto-route-design-v5/v5_06_split_video_direct.png)",
+      "[v5 设计稿 7/8](<sub/%E4%B8%AD%E6%96%87%20a.webp>)",
+      "[绝对图](<" + fileUrl(join(s.cwd, "abs.png")) + ">)",
+      "[逃逸](escape-link/secret.png)",
+      "[诱饵](home-secret.png)",
+      "[越界](../outside/secret.png)",
     ].join("\n\n");
     const entries = chatEntriesFromMarkdown("m-r254", text);
     let cwd: string = s.cwd;

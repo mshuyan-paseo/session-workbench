@@ -45,7 +45,7 @@ const items = [
   { kind: 'assistant', messageId: 'm2', index: 0, alt: '第三轮·当前图一', fileName: 'm2a.png' },
   { kind: 'assistant', messageId: 'm2', index: 1, alt: '第三轮·当前图二', fileName: 'm2b.png' },
 ];
-const TEXT = '第一轮、第二轮与第三轮共五张图：\n![第三轮·当前图一](C:/稿/m2a.png)\n![第三轮·当前图二](C:/稿/m2b.png)';
+const TEXT = '第一轮、第二轮与第三轮共五张图：\n[第三轮·当前图一](C:/稿/m2a.png)\n[第三轮·当前图二](C:/稿/m2b.png)';
 
 const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
 const errors = [];

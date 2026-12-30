@@ -4,8 +4,8 @@ import { View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { qaImageReadRpc, type QaRenderedBlock, type QaRenderedRound } from "../../shared/qa-contract.ts";
-import { prefetchSecureImage, qaImageCacheKeyOf, useCachedNeighborImage, useCachedSecureImage } from "./qa-image.tsx";
-import { QaImageLightbox, lightboxErrorMessage } from "./qa-image-lightbox.tsx";
+import { peekCachedQaImageUri, prefetchSecureImage, qaImageCacheKeyOf, useCachedNeighborImage, useCachedSecureImage, useQaImageCacheVersion } from "./qa-image.tsx";
+import { QaImageLightbox, lightboxErrorMessage, type QaImageFilmstripItem } from "./qa-image-lightbox.tsx";
 
 // R255 r2: 原生全屏灯箱必须运行在宿主侧边栏 Drawer 之上的原生 Modal 层，隔离右滑拉出会话列表手势；
 // 测试替身/旧宿主无 Modal 时平滑降级直接渲染灯箱（与 chat/image-strip.tsx 相同策略）。
@@ -112,6 +112,7 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
     return found >= 0 ? found : 0;
   }, [safeSlides, initialKey]);
   const [index, setIndex] = useState(initialIndex);
+  const cacheVersion = useQaImageCacheVersion();
   useEffect(() => { setIndex(initialIndex); }, [initialKey, initialIndex]);
   const safeIndex = safeSlides.length > 0 ? Math.max(0, Math.min(safeSlides.length - 1, index)) : 0;
   const current = safeSlides[safeIndex];
@@ -139,10 +140,15 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
       return next >= 0 && next < safeSlides.length ? next : prev;
     });
   }, [safeSlides.length]);
+  const selectIndex = useCallback((target: number) => {
+    if (!Number.isInteger(target) || target < 0 || target >= safeSlides.length) return;
+    setIndex(target);
+  }, [safeSlides.length]);
 
   useEffect(() => {
     if (!multiMode) return;
-    for (const target of [safeIndex - 1, safeIndex + 1]) {
+    // R256 / REQ-124: bounded ±2 prefetch (at most 4 neighbors); never bulk-loads the whole gallery.
+    for (const target of [safeIndex - 2, safeIndex - 1, safeIndex + 1, safeIndex + 2]) {
       if (target < 0 || target >= safeSlides.length) continue;
       const slide = safeSlides[target];
       if (!slide) continue;
@@ -156,6 +162,16 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
   const errorMessage = state.status === "error" ? lightboxErrorMessage(state.code) : null;
   const prevUri = prevState.status === "ready" && prevState.image ? prevState.image.uri : undefined;
   const nextUri = nextState.status === "ready" && nextState.image ? nextState.image.uri : undefined;
+  const filmstripItems: QaImageFilmstripItem[] | undefined = multiMode ? (() => {
+    void cacheVersion;
+    return safeSlides.map((slide, slideIndex) => ({
+      key: slide.key,
+      index: slideIndex,
+      alt: slide.alt,
+      ...(slide.fileName ? { fileName: slide.fileName } : {}),
+      uri: peekCachedQaImageUri(slide.key),
+    }));
+  })() : undefined;
   const lightbox = (
     <QaImageLightbox
       uri={uri}
@@ -175,6 +191,8 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
       nextUri={multiMode ? nextUri : undefined}
       prevAlt={multiMode ? prevSlide?.alt : undefined}
       nextAlt={multiMode ? nextSlide?.alt : undefined}
+      filmstripItems={multiMode ? filmstripItems : undefined}
+      onSelectIndex={multiMode ? selectIndex : undefined}
       onClose={onClose}
     />
   );

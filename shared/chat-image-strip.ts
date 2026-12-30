@@ -25,6 +25,8 @@ export const CHAT_IMAGE_STRIP_MAX_VISIBLE = 8;
 export const CHAT_IMAGE_STRIP_MAX_INDEX = CHAT_IMAGE_STRIP_MAX_VISIBLE - 1;
 export const CHAT_IMAGE_STRIP_MAX_TRACKED = 64;
 export const CHAT_IMAGE_STRIP_ALT_MAX_CODE_POINTS = 120;
+/** R256 / REQ-124: hard bound for the assistant whole-message gallery candidates (server session cap is 200). */
+export const CHAT_GALLERY_ASSISTANT_MAX_TRACKED = 200;
 
 export interface ChatStripImageCandidate {
   readonly index: number;
@@ -44,10 +46,27 @@ export interface ChatStripImageExtraction {
   readonly countCapped: boolean;
 }
 
+/** R256 / REQ-124: one assistant-message gallery candidate (inline `![...]` and link `[...](local)`) in document order. */
+export interface ChatGalleryAssistantCandidate extends ChatStripImageCandidate {
+  /** Present only when this image is also a visible message-bottom link-strip candidate. */
+  readonly stripIndex?: number;
+}
+
+export interface ChatGalleryAssistantExtraction {
+  readonly items: readonly ChatGalleryAssistantCandidate[];
+  readonly total: number;
+  readonly countCapped: boolean;
+}
+
+export type ChatAssistantBlock =
+  | { readonly kind: "markdown"; readonly text: string }
+  | { readonly kind: "inline_image"; readonly galleryIndex: number; readonly alt: string; readonly fileName: string };
+
 interface AstNode {
   type: string;
   url?: string | null;
   alt?: string | null;
+  value?: string | null;
   identifier?: string | null;
   children?: readonly AstNode[];
   position?: { start?: { offset?: number | null }; end?: { offset?: number | null } } | null;
@@ -92,11 +111,182 @@ function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque
   }
 }
 
-/** R1B: image nodes only, excluding the conservative inline-raw-HTML boundary. */
-function* walkImageNodes(root: AstNode): Generator<AstNode> {
-  for (const { node, htmlOpaque } of walkConservative(root)) {
-    if (!htmlOpaque && (node.type === "image" || node.type === "imageReference")) yield node;
+function plainTextOf(root: AstNode): string {
+  let out = "";
+  const stack: AstNode[] = [...(root.children ?? [])].reverse();
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
+      if (typeof node.value === "string") out += node.value;
+      continue;
+    }
+    if (node.type === "image" || node.type === "imageReference") {
+      if (typeof node.alt === "string") out += node.alt;
+      continue;
+    }
+    if (node.children && node.children.length > 0) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
+    }
   }
+  return out;
+}
+
+interface ParsedChatMarkdown {
+  readonly root: AstNode;
+  readonly definitions: ReadonlyMap<string, string>;
+  readonly insideSlashMath: (offset: number | null | undefined) => boolean;
+}
+
+function parseChatMarkdown(markdown: string): ParsedChatMarkdown {
+  const root = fromMarkdown(markdown, {
+    extensions: [gfmTable(), math()],
+    mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
+  }) as unknown as AstNode;
+  const slashMathRanges = collectSlashMathRanges(root, markdown);
+  const insideSlashMath = (offset: number | null | undefined): boolean => {
+    if (typeof offset !== "number") return true; // no source position => cannot clear the node, fail closed
+    return slashMathRanges.some(range => offset >= range.start && offset < range.end);
+  };
+  // Definitions inside code/inlineCode/html/math never become `definition` nodes.
+  // CommonMark identifiers are already Unicode-normalized lowercase.
+  const definitions = new Map<string, string>();
+  for (const node of walk(root)) {
+    if (node.type !== "definition" || typeof node.identifier !== "string" || typeof node.url !== "string") continue;
+    if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url); // first definition wins
+  }
+  return { root, definitions, insideSlashMath };
+}
+
+interface LocalImageOccurrence {
+  readonly kind: "inline_image" | "link";
+  readonly key: string;
+  readonly destination: string;
+  readonly relative: boolean;
+  readonly alt: string;
+  readonly start: number | null;
+  readonly end: number | null;
+}
+
+/**
+ * R256 / REQ-124 single AST walk: collect every legal local-raster image in document order,
+ * distinguishing host-rendered inline images (`image`/`imageReference`) from pure local links
+ * (`link`/`linkReference`). The same conservative HTML/math/code filters as R208 apply to both.
+ * Percent decoding happens exactly once here (R1-MF-01).
+ */
+function collectLocalImageOccurrences(markdown: string): readonly LocalImageOccurrence[] {
+  const parsed = parseChatMarkdown(markdown);
+  const out: LocalImageOccurrence[] = [];
+  for (const { node, htmlOpaque } of walkConservative(parsed.root)) {
+    if (htmlOpaque) continue;
+    let kind: "inline_image" | "link";
+    let rawDestination: string | null = null;
+    let rawLabel = "";
+    if (node.type === "image") {
+      kind = "inline_image";
+      if (typeof node.url !== "string") continue;
+      rawDestination = node.url;
+      rawLabel = node.alt ?? "";
+    } else if (node.type === "imageReference") {
+      kind = "inline_image";
+      if (typeof node.identifier !== "string") continue;
+      rawDestination = parsed.definitions.get(node.identifier) ?? null;
+      rawLabel = node.alt ?? "";
+    } else if (node.type === "link") {
+      kind = "link";
+      if (typeof node.url !== "string") continue;
+      rawDestination = node.url;
+      rawLabel = plainTextOf(node);
+    } else if (node.type === "linkReference") {
+      kind = "link";
+      if (typeof node.identifier !== "string") continue;
+      rawDestination = parsed.definitions.get(node.identifier) ?? null;
+      rawLabel = plainTextOf(node);
+    } else continue;
+    if (rawDestination === null) continue;
+    const start = node.position?.start?.offset;
+    const end = node.position?.end?.offset;
+    if (parsed.insideSlashMath(start)) continue;
+    const decoded = decodeWorkspaceLocalImageDestination(rawDestination);
+    if (!decoded.ok || !isLocalRasterPath(decoded.path)) continue;
+    out.push({
+      kind,
+      key: localImageDedupeKey(decoded.path),
+      destination: decoded.path,
+      relative: decoded.relative,
+      alt: cleanAlt(rawLabel),
+      start: typeof start === "number" ? start : null,
+      end: typeof end === "number" ? end : null,
+    });
+  }
+  return out;
+}
+
+function buildStripExtraction(occurrences: readonly LocalImageOccurrence[]): ChatStripImageExtraction {
+  const inlineKeys = new Set<string>();
+  for (const occ of occurrences) if (occ.kind === "inline_image") inlineKeys.add(occ.key);
+  const seen = new Set<string>();
+  const all: ChatStripImageCandidate[] = [];
+  let distinct = 0;
+  for (const occ of occurrences) {
+    if (occ.kind !== "link") continue;
+    if (inlineKeys.has(occ.key) || seen.has(occ.key)) continue;
+    seen.add(occ.key);
+    if (distinct < CHAT_IMAGE_STRIP_MAX_TRACKED) {
+      all.push({ index: all.length, destination: occ.destination, relative: occ.relative, alt: occ.alt });
+    }
+    distinct += 1;
+  }
+  return {
+    items: all.slice(0, CHAT_IMAGE_STRIP_MAX_VISIBLE),
+    total: Math.min(distinct, CHAT_IMAGE_STRIP_MAX_TRACKED),
+    countCapped: distinct > CHAT_IMAGE_STRIP_MAX_TRACKED,
+  };
+}
+
+function buildGalleryExtraction(occurrences: readonly LocalImageOccurrence[]): ChatGalleryAssistantExtraction {
+  const inlineKeys = new Set<string>();
+  for (const occ of occurrences) if (occ.kind === "inline_image") inlineKeys.add(occ.key);
+  // Map visible pure-link strip candidates to their strip index (mirrors buildStripExtraction).
+  const linkStripIndex = new Map<string, number>();
+  const seenLinks = new Set<string>();
+  for (const occ of occurrences) {
+    if (occ.kind !== "link") continue;
+    if (inlineKeys.has(occ.key) || seenLinks.has(occ.key)) continue;
+    seenLinks.add(occ.key);
+    if (seenLinks.size <= CHAT_IMAGE_STRIP_MAX_VISIBLE) linkStripIndex.set(occ.key, seenLinks.size - 1);
+  }
+  const seen = new Set<string>();
+  const all: ChatGalleryAssistantCandidate[] = [];
+  let distinct = 0;
+  for (const occ of occurrences) {
+    if (seen.has(occ.key)) continue;
+    seen.add(occ.key);
+    if (distinct < CHAT_GALLERY_ASSISTANT_MAX_TRACKED) {
+      const stripIdx = occ.kind === "link" ? linkStripIndex.get(occ.key) : undefined;
+      all.push({
+        index: all.length,
+        destination: occ.destination,
+        relative: occ.relative,
+        alt: occ.alt,
+        ...(stripIdx !== undefined ? { stripIndex: stripIdx } : {}),
+      });
+    }
+    distinct += 1;
+  }
+  return {
+    items: all,
+    total: Math.min(distinct, CHAT_GALLERY_ASSISTANT_MAX_TRACKED),
+    countCapped: distinct > CHAT_GALLERY_ASSISTANT_MAX_TRACKED,
+  };
+}
+
+function displayFileNameFromDestination(destination: string): string {
+  const segments = destination.split(/[\\/]/);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segment = segments[i]!.trim();
+    if (segment.length > 0 && segment !== "." && segment !== "..") return segment;
+  }
+  return "图片";
 }
 
 /**
@@ -157,57 +347,58 @@ function collectSlashMathRanges(root: AstNode, originalMarkdown: string): Array<
  */
 export function extractChatStripImageCandidates(markdown: string): ChatStripImageExtraction {
   if (typeof markdown !== "string" || markdown.length === 0) return { items: [], total: 0, countCapped: false };
-  const root = fromMarkdown(markdown, {
-    extensions: [gfmTable(), math()],
-    mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
-  }) as unknown as AstNode;
-  const slashMathRanges = collectSlashMathRanges(root, markdown);
-  const insideSlashMath = (offset: number | null | undefined): boolean => {
-    if (typeof offset !== "number") return true; // no source position => cannot clear the node, fail closed
-    return slashMathRanges.some(range => offset >= range.start && offset < range.end);
-  };
-  // First collect parsed definitions only. Definitions inside code/inlineCode/html/math never
-  // become `definition` nodes. CommonMark identifiers are already Unicode-normalized lowercase.
-  const definitions = new Map<string, string>();
-  for (const node of walk(root)) {
-    if (node.type !== "definition" || typeof node.identifier !== "string" || typeof node.url !== "string") continue;
-    if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url); // first definition wins
+  return buildStripExtraction(collectLocalImageOccurrences(markdown));
+}
+
+/**
+ * R256 / REQ-124: whole-message assistant gallery candidates in document order.
+ * Includes BOTH host-rendered inline images (`![...]`) and pure local raster links (`[label](local)`),
+ * deduplicated by the shared path key on first occurrence. `stripIndex` is present only for images
+ * that are also visible link-strip candidates (for zero-extra-RPC strip tile cache reuse).
+ */
+export function extractChatGalleryAssistantCandidates(markdown: string): ChatGalleryAssistantExtraction {
+  if (typeof markdown !== "string" || markdown.length === 0) return { items: [], total: 0, countCapped: false };
+  return buildGalleryExtraction(collectLocalImageOccurrences(markdown));
+}
+
+/**
+ * R256 / REQ-124: split an assistant message at legal local-raster inline image positions.
+ * Messages without any legal local `![...]` return a single untouched markdown block (zero churn).
+ * Inline images are never included in the message-bottom link strip (extractChatStripImageCandidates).
+ */
+export function splitChatAssistantBlocks(markdown: string): readonly ChatAssistantBlock[] {
+  if (typeof markdown !== "string" || markdown.length === 0) return [{ kind: "markdown", text: typeof markdown === "string" ? markdown : "" }];
+  const occurrences = collectLocalImageOccurrences(markdown);
+  const galleryIndexByKey = new Map<string, number>();
+  for (const item of buildGalleryExtraction(occurrences).items) {
+    galleryIndexByKey.set(localImageDedupeKey(item.destination), item.index);
   }
-  const seen = new Set<string>();
-  const all: ChatStripImageCandidate[] = [];
-  let distinct = 0;
-  for (const node of walkImageNodes(root)) {
-    let rawDestination: string | null = null;
-    let rawAlt: string | null | undefined;
-    if (node.type === "image" && typeof node.url === "string") {
-      rawDestination = node.url;
-      rawAlt = node.alt;
-    } else if (node.type === "imageReference" && typeof node.identifier === "string") {
-      // Only resolved references are candidates; unresolved labels remain ordinary text/AST nodes.
-      rawDestination = definitions.get(node.identifier) ?? null;
-      rawAlt = node.alt;
-    } else continue;
-    if (rawDestination === null) continue;
-    if (insideSlashMath(node.position?.start?.offset)) continue;
-    // The ONLY percent decoding in the whole chain. Store the decoded normalized path.
-    // R254 / REQ-122: workspace-relative raster candidates are allowed; absolute paths keep the legacy rule.
-    const decoded = decodeWorkspaceLocalImageDestination(rawDestination);
-    if (!decoded.ok || !isLocalRasterPath(decoded.path)) continue;
-    // R1-S-01: strip-only dedupe normalization folds repeated separators and case. Decoded path
-    // itself is never rewritten, so returned destination preserves the first occurrence's path.
-    const key = localImageDedupeKey(decoded.path);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (distinct < CHAT_IMAGE_STRIP_MAX_TRACKED) {
-      all.push({ index: all.length, destination: decoded.path, relative: decoded.relative, alt: cleanAlt(rawAlt) });
+  const inline = occurrences
+    .filter((occ): occ is LocalImageOccurrence & { start: number; end: number } =>
+      occ.kind === "inline_image" && typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start)
+    .sort((a, b) => a.start - b.start);
+  if (inline.length === 0) return [{ kind: "markdown", text: markdown }];
+  const blocks: ChatAssistantBlock[] = [];
+  let cursor = 0;
+  for (const occ of inline) {
+    if (occ.start < cursor) continue; // overlapping/nested inline image cannot be split twice
+    const before = markdown.slice(cursor, occ.start);
+    if (before.trim().length > 0) blocks.push({ kind: "markdown", text: before });
+    const galleryIndex = galleryIndexByKey.get(occ.key);
+    if (galleryIndex !== undefined) {
+      const fileName = displayFileNameFromDestination(occ.destination);
+      blocks.push({
+        kind: "inline_image",
+        galleryIndex,
+        alt: occ.alt.trim().length > 0 ? occ.alt : fileName,
+        fileName,
+      });
     }
-    distinct += 1;
+    cursor = occ.end;
   }
-  return {
-    items: all.slice(0, CHAT_IMAGE_STRIP_MAX_VISIBLE),
-    total: Math.min(distinct, CHAT_IMAGE_STRIP_MAX_TRACKED),
-    countCapped: distinct > CHAT_IMAGE_STRIP_MAX_TRACKED,
-  };
+  const tail = markdown.slice(cursor);
+  if (tail.trim().length > 0) blocks.push({ kind: "markdown", text: tail });
+  return blocks.length > 0 ? blocks : [{ kind: "markdown", text: markdown }];
 }
 
 /** Client-only visible "+N" label; never sent to the server and never creates a fetchable slot. */

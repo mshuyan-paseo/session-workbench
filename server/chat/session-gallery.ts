@@ -7,7 +7,7 @@ import {
   type ChatSessionImagesListOutput,
   type ChatSessionImageReadOutput,
 } from "../../shared/chat-image-contract.ts";
-import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
+import { extractChatGalleryAssistantCandidates } from "../../shared/chat-image-strip.ts";
 import { isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { createFailureThrottle } from "../failure-throttle.ts";
 import { readSafeRasterImage, resolveDecodedWorkspaceLocalImageTarget } from "../qa/images.ts";
@@ -191,7 +191,7 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
     if (item.type === "assistant_message") {
       if (!validLocator(item.messageId) || typeof item.text !== "string" || item.text.length === 0) continue;
       let extracted;
-      try { extracted = extractChatStripImageCandidates(item.text); } catch { continue; }
+      try { extracted = extractChatGalleryAssistantCandidates(item.text); } catch { continue; }
       for (const candidate of extracted.items) {
         // candidate.destination is already decoded exactly once by the shared recognizer.
         if (!isLocalRasterPath(candidate.destination)) continue;
@@ -202,6 +202,7 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
           index: candidate.index,
           alt: safeAlt(candidate.alt, fileName),
           fileName,
+          ...(candidate.stripIndex !== undefined ? { stripIndex: candidate.stripIndex } : {}),
         };
         all.push({ item: publicItem, path: candidate.destination, relative: candidate.relative === true });
       }

@@ -9,11 +9,11 @@ import { withPages } from "../goal/helpers/timeline-pages.ts";
 
 test("R2-S-01 去重键：POSIX 大小写敏感保留两槽；Windows盘符大小写/斜杠方向与重复分隔符折叠为一槽", () => {
   const text = [
-    "![大写Logo](/tmp/Logo.png)",
-    "![小写logo](/tmp/logo.png)",
-    "![Win首现](C:/Dir//A.png)",
-    "![Win重复](c:\\\\dir\\\\a.png)",
-    "![POSIX重复斜杠](/tmp//Logo.png)",
+    "[大写Logo](/tmp/Logo.png)",
+    "[小写logo](/tmp/logo.png)",
+    "[Win首现](C:/Dir//A.png)",
+    "[Win重复](c:\\\\dir\\\\a.png)",
+    "[POSIX重复斜杠](/tmp//Logo.png)",
   ].join("\n\n");
   const r = extractChatStripImageCandidates(text);
   assert.deepEqual(r.items.map(x => x.destination), ["/tmp/Logo.png", "/tmp/logo.png", "C:/Dir//A.png"]);
@@ -27,9 +27,9 @@ test("R2-S-02 缓存预算：按最旧淘汰维持总字符上限、单条超预
     writeFileSync(join(cwd, "a.png"), Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]), Buffer.from("r2-cache")]));
     const base = cwd.replace(/\\/g, "/");
     const texts: Record<string, string> = {
-      m1: `![m1](${base}/a.png)`,
-      m2: `![m2](${base}/a.png) 这是第二号消息`,
-      m3: `![m3](${base}/a.png) 这是第三号消息，加长一些用于预算`,
+      m1: `[m1](${base}/a.png)`,
+      m2: `[m2](${base}/a.png) 这是第二号消息`,
+      m3: `[m3](${base}/a.png) 这是第三号消息，加长一些用于预算`,
     };
     const lens = Object.fromEntries(Object.entries(texts).map(([k, v]) => [k, v.length]));
     let now = 5_000_000; let refetches = 0;
