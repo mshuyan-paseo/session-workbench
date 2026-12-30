@@ -258,9 +258,10 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
       expect(scroll.props.alwaysBounceHorizontal).toBe(false);
       expect(scroll.props.alwaysBounceVertical).toBe(false);
       expect(scroll.props.pinchGestureEnabled).toBe(true);
-      // R255：紧凑多图底栏为 prev/next + 缩放/关闭两行（34 + 96 + 8 = 138pt 占位），上下对称留白同步提升。
-      expect(scroll.props.contentContainerStyle.paddingTop).toBe(138);
-      expect(scroll.props.contentContainerStyle.paddingBottom).toBe(138);
+      // R255 + R256 r2 MF-04：紧凑多图底栏两行 chrome 占位 34+96+8=138pt；存在 caption 时其自身占位为
+      // captionBottom(34+96+16=146)+reserved(28)=174pt，上下对称留白取两者最大值 174pt，竖长图不再被 caption 覆盖。
+      expect(scroll.props.contentContainerStyle.paddingTop).toBe(174);
+      expect(scroll.props.contentContainerStyle.paddingBottom).toBe(174);
       const stage = one(root, "qa-image-lightbox-stage");
       // R255 r2：原生 1x 多图水平滑动归外层原生分页器，stage 不再挂 capture/onTouch* 与分页器抢手势；单图 1x 由 R191 锁定。
       expect(stage.props.onStartShouldSetResponderCapture).toBeUndefined();

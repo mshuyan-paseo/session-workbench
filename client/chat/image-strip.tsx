@@ -4,7 +4,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { chatMessageImageReadRpc } from "../../shared/chat-image-contract.ts";
-import { chatStripOverflowLabel, extractChatStripImageCandidates, type ChatStripImageCandidate } from "../../shared/chat-image-strip.ts";
+import { chatStripOverflowLabel, extractChatStripImageCandidates, type ChatStripImageCandidate, type ChatStripImageExtraction } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
 import { chatStripImageCacheKey } from "./chat-image-cache-keys.ts";
@@ -31,6 +31,8 @@ export interface ChatImageStripProps {
   topMargin?: number;
   /** R249/R251: host layout pass-through for native top safe-area resolution. */
   layout?: unknown;
+  /** R256 r2 / O-01: precomputed pure-link extraction shared with ChatAssistantBody (one AST walk). */
+  extraction?: ChatStripImageExtraction;
 }
 
 function stripKey(hostId: string, agentId: string, messageId: string, index: number): string {
@@ -135,9 +137,9 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
  * No candidates => zero nodes and zero RPC. Failed slots vanish; TOO_LARGE is a static notice;
  * the "+N" overflow ghost is never pressable and never causes a ninth request.
  */
-export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride, topMargin, layout }: ChatImageStripProps) {
+export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride, topMargin, layout, extraction: precomputedExtraction }: ChatImageStripProps) {
   const c = theme.colors;
-  const extraction = useMemo(() => extractChatStripImageCandidates(text), [text]);
+  const extraction = useMemo(() => precomputedExtraction ?? extractChatStripImageCandidates(text), [text, precomputedExtraction]);
   const dims = useWindowDims();
   let nativeOS = false;
   try { nativeOS = (ReactNative as any)?.Platform?.OS !== "web"; } catch { nativeOS = false; }

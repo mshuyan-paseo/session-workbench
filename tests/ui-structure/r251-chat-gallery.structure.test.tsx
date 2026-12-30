@@ -1,5 +1,5 @@
 import { act } from "react-test-renderer";
-import { createElement as h } from "react";
+import { createElement as h, Fragment } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { Platform } from "react-native";
 import { renderStructure, assertCleanStructure, unmountStructure } from "../../scripts/ui-structure/structure-check";
@@ -636,6 +636,163 @@ describe("R251 主聊天整场相册控制器", () => {
       expect(surfaceLabel(r.root)).toBe("大图甲");
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r2-MF03 生产调用形态不显式传 compact：移动原生自动紧凑，纯链接瓦片 72×56，点击打开紧凑多图底栏含 ‹/› 与原生底部关闭、无左右悬浮箭头", async () => {
+    Platform.OS = "ios";
+    const oldCalls: any[] = [];
+    const readCalls: any[] = [];
+    harness.rpcImpls[LIST] = async () => ({
+      ok: true, truncated: false, items: [
+        { kind: "assistant", messageId: "m-native", index: 0, alt: "原生链接一", fileName: "pc-a.png", stripIndex: 0 },
+        { kind: "assistant", messageId: "m-native", index: 1, alt: "原生链接二", fileName: "pc-b.png", stripIndex: 1 },
+      ],
+    });
+    harness.rpcImpls[OLD] = async (input: any) => { oldCalls.push(input); return okImage(`pc-old-${input.index}`); };
+    harness.rpcImpls[READ] = async (input: any) => { readCalls.push(input); return okImage(`pc-read-${input.index}`); };
+    const text = "请看两份交付稿：\n[链接甲](C:/稿/pc-a.png)\n[链接乙](C:/稿/pc-b.png)";
+    const r = await renderStructure(h(ChatAssistantBody, {
+      agentId: "a1", messageId: "m-native", hostId: "h1", theme, text,
+      layout: { compact: false, platform: "web", safeAreaInsets: { top: 59 } },
+    } as any));
+    try {
+      await actFlush();
+      const tile = byTestID(r.root, "chat-image-strip-item-0").find((n: any) => typeof n.props?.onPress === "function");
+      expect(tile).toBeTruthy();
+      const rawStyle = typeof tile.props.style === "function" ? tile.props.style({ pressed: false }) : tile.props.style;
+      const tileStyle = Array.isArray(rawStyle) ? Object.assign({}, ...rawStyle.filter(Boolean)) : rawStyle;
+      expect(tileStyle.width, "原生生产调用不传 compact 时瓦片必须自动为紧凑 72 宽").toBe(72);
+      expect(tileStyle.height, "原生生产调用不传 compact 时瓦片必须自动为紧凑 56 高").toBe(56);
+      expect(oldCalls.map(c => c.index).sort()).toEqual([0, 1]);
+      await press(tile);
+      // ScrollView 夹具实例退化为普通节点；通过测试树中的真实 Pressable 点击同款链接瓦片并验证打开紧凑灯箱。
+      const tileNodes = r.root.findAll((n: any) => n.props?.testID === "chat-image-strip-item-0" && typeof n.props?.onPress === "function");
+      expect(tileNodes.length).toBeGreaterThanOrEqual(1);
+      if (byTestID(r.root, "qa-image-lightbox").length === 0) {
+        // react-native ScrollView mock may render children as data props; Pressable onPress still exists on tile composite.
+        await press(tileNodes[0]);
+      }
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("1 / 2");
+      const swipeControls = one(r.root, "qa-image-lightbox-swipe-controls");
+      expect(swipeControls.findAll((n: any) => n.props?.testID === "qa-image-lightbox-prev").length).toBeGreaterThanOrEqual(1);
+      expect(swipeControls.findAll((n: any) => n.props?.testID === "qa-image-lightbox-next").length).toBeGreaterThanOrEqual(1);
+      expect(byTestID(r.root, "qa-image-lightbox-prev").length).toBe(1);
+      expect(byTestID(r.root, "qa-image-lightbox-next").length).toBe(1);
+      expect(byTestID(r.root, "qa-image-lightbox-bottom-close").length, "原生紧凑灯箱包含拇指可达底部关闭按钮").toBe(1);
+      // Compact native bottom buttons are 44x44 and controls sit at the native compact safe inset (34).
+      const controls = one(r.root, "qa-image-lightbox-controls");
+      const controlsStyle = Array.isArray(controls.props.style) ? Object.assign({}, ...controls.props.style.filter(Boolean)) : controls.props.style;
+      expect(controlsStyle.bottom).toBe(34);
+      const prevStyleRaw = one(r.root, "qa-image-lightbox-prev").props.style;
+      const prevStyle = Array.isArray(prevStyleRaw) ? Object.assign({}, ...prevStyleRaw.filter(Boolean)) : prevStyleRaw;
+      expect(prevStyle.width).toBe(44);
+      expect(prevStyle.height).toBe(44);
+      expect(byTestID(r.root, "qa-image-lightbox-prev").some((n: any) => n.props?.testID === "qa-image-lightbox-prev" && n.props?.style?.position === "absolute" && n.props?.style?.left === 16)).toBe(false);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r2-S03 纯 inline 多消息缓存命名空间统一：两条消息大图已由 ChatAssistantBody 缓存，打开任一 inline 多图相册时另一消息相邻大图零新增 READ RPC、不占双份缓存", async () => {
+    Platform.OS = "ios";
+    const items = [
+      { kind: "assistant", messageId: "m-il1", index: 0, alt: "内联甲", fileName: "il1.png" },
+      { kind: "assistant", messageId: "m-il2", index: 0, alt: "内联乙", fileName: "il2.png" },
+    ];
+    const readCalls: any[] = [];
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items, truncated: false });
+    harness.rpcImpls[READ] = async (input: any) => {
+      readCalls.push(input);
+      return okImage(`r256r2-s03-${input.locator}-${input.index}`);
+    };
+    harness.rpcImpls[OLD] = async () => okImage("should-not-call-old");
+    const text1 = "消息一\n![内联甲](C:/稿/il1.png)";
+    const text2 = "消息二\n![内联乙](C:/稿/il2.png)";
+    const r = await renderStructure(h(Fragment, null,
+      h(ChatAssistantBody, { agentId: "a1", messageId: "m-il1", hostId: "h1", theme, text: text1, layout: { compact: false, platform: "web" } } as any),
+      h(ChatAssistantBody, { agentId: "a1", messageId: "m-il2", hostId: "h1", theme, text: text2, layout: { compact: false, platform: "web" } } as any),
+    ));
+    try {
+      await actFlush();
+      expect(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`).sort()).toEqual(["assistant:m-il1:0", "assistant:m-il2:0"]);
+      const firstInline = byTestID(r.root, "chat-inline-image-0").find((n: any) => typeof n.props?.onPress === "function");
+      expect(firstInline).toBeTruthy();
+      await press(firstInline);
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("1 / 2");
+      await actFlush();
+      // Gallery neighbor m-il2#0 is preloaded under the same inline namespace already cached by its body: no extra READ.
+      expect(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`).sort()).toEqual(["assistant:m-il1:0", "assistant:m-il2:0"]);
+      expect(safeRpcStats().pinnedKeyCounts).toBe(1);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r2-S03b 新服务端带 stripIndex 的链接入口打开整场相册：所有非 stripBacked 助手项统一复用 inline 命名空间，纯 inline 邻图零新增 READ RPC", async () => {
+    Platform.OS = "ios";
+    const items = [
+      { kind: "assistant", messageId: "m-link", index: 0, alt: "链接首图", fileName: "link0.png", stripIndex: 0 },
+      { kind: "assistant", messageId: "m-il1", index: 0, alt: "内联甲", fileName: "il1.png" },
+      { kind: "assistant", messageId: "m-il2", index: 0, alt: "内联乙", fileName: "il2.png" },
+    ];
+    const readCalls: any[] = [];
+    const oldCalls: any[] = [];
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items, truncated: false });
+    harness.rpcImpls[READ] = async (input: any) => { readCalls.push(input); return okImage(`r256r2-s03b-${input.locator}-${input.index}`); };
+    harness.rpcImpls[OLD] = async (input: any) => { oldCalls.push(input); return okImage(`r256r2-s03b-old-${input.messageId}-${input.index}`); };
+    const body = (messageId: string, text: string) => h(ChatAssistantBody, { agentId: "a1", messageId, hostId: "h1", theme, text, layout: { compact: false, platform: "web" } } as any);
+    const r = await renderStructure(h(Fragment, null,
+      body("m-link", "链接消息\n[链接首图](C:/稿/link0.png)"),
+      body("m-il1", "消息一\n![内联甲](C:/稿/il1.png)"),
+      body("m-il2", "消息二\n![内联乙](C:/稿/il2.png)"),
+    ));
+    try {
+      await actFlush();
+      expect(oldCalls.map(c => `${c.messageId}:${c.index}`)).toEqual(["m-link:0"]);
+      expect(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`).sort()).toEqual(["assistant:m-il1:0", "assistant:m-il2:0"]);
+      const tile = byTestID(r.root, "chat-image-strip-item-0").find((n: any) => typeof n.props?.onPress === "function");
+      expect(tile).toBeTruthy();
+      await press(tile);
+      expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+      expect(counterText(r.root)).toBe("1 / 3");
+      await actFlush();
+      expect(readCalls.map(c => `${c.kind}:${c.locator}:${c.index}`).sort(), "new-server strip entry must reuse already cached inline keys for all non-stripBacked neighbors").toEqual(["assistant:m-il1:0", "assistant:m-il2:0"]);
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r2-O01 纯文字/仅 inline 消息不挂载 ChatImageStrip（单次预计算提取，不重复解析/无多余订阅）；纯链接消息透传同一预计算 extraction 给 ChatImageStrip", async () => {
+    harness.rpcImpls[OLD] = async (input: any) => okImage(`r256r2-o01-old-${input.index}`);
+    harness.rpcImpls[READ] = async (input: any) => okImage(`r256r2-o01-read-${input.index}`);
+    harness.rpcImpls[LIST] = async () => ({ ok: true, items: [], truncated: false });
+    const pure = await renderStructure(h(ChatAssistantBody, {
+      agentId: "a1", messageId: "m-pure", hostId: "h1", theme, text: "纯文字消息，没有任何本地图片。", layout: { compact: false, platform: "web" },
+    } as any));
+    try {
+      await actFlush();
+      expect(pure.root.findAllByType(ChatImageStrip), "纯文字消息不渲染/不订阅 ChatImageStrip").toHaveLength(0);
+      expect(byTestID(pure.root, "chat-image-strip")).toHaveLength(0);
+    } finally { await unmountStructure(pure); }
+    const inlineOnly = await renderStructure(h(ChatAssistantBody, {
+      agentId: "a1", messageId: "m-inline-only", hostId: "h1", theme, text: "仅内联大图\n![仅内联](C:/稿/o01-inline.png)", layout: { compact: false, platform: "web" },
+    } as any));
+    try {
+      await actFlush();
+      expect(byTestID(inlineOnly.root, "chat-inline-image-0")).toHaveLength(1);
+      expect(inlineOnly.root.findAllByType(ChatImageStrip), "仅 inline 大图消息没有纯链接，不挂载 ChatImageStrip").toHaveLength(0);
+    } finally { await unmountStructure(inlineOnly); }
+    const links = await renderStructure(h(ChatAssistantBody, {
+      agentId: "a1", messageId: "m-links-only", hostId: "h1", theme, text: "纯链接\n[链接一](C:/稿/o01-l1.png)\n[链接二](C:/稿/o01-l2.png)", layout: { compact: false, platform: "web" },
+    } as any));
+    try {
+      await actFlush();
+      const strips = links.root.findAllByType(ChatImageStrip);
+      expect(strips).toHaveLength(1);
+      expect(strips[0].props.extraction, "ChatAssistantBody 必须把预计算 extraction 透传给 ChatImageStrip，避免二次解析").toBeTruthy();
+      expect(strips[0].props.extraction.items).toHaveLength(2);
+      expect(byTestID(links.root, "chat-image-strip-item-0")).toHaveLength(1);
+      expect(byTestID(links.root, "chat-image-strip-item-1")).toHaveLength(1);
+    } finally { await unmountStructure(links); }
   });
 });
 

@@ -5,16 +5,20 @@ import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { chatSessionImageReadRpc } from "../../shared/chat-image-contract.ts";
-import { splitChatAssistantBlocks, type ChatAssistantBlock } from "../../shared/chat-image-strip.ts";
+import { analyzeChatAssistantBody, type ChatAssistantBodyModel } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
 import { ChatImageStrip } from "./image-strip.tsx";
 import { chatInlineImageCacheKey } from "./chat-image-cache-keys.ts";
 
 // Same graceful getter pattern as image-strip.tsx: partial host/test RN namespaces never crash rendering.
-let RNImage: any; let RNModal: any;
+let RNImage: any; let RNModal: any; let rnUseWindowDimensions: any;
 try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
 try { RNModal = (ReactNative as any)?.Modal; } catch { RNModal = undefined; }
+try { rnUseWindowDimensions = (ReactNative as any)?.useWindowDimensions; } catch { rnUseWindowDimensions = undefined; }
+const useViewportDims: () => { width?: number; height?: number } = typeof rnUseWindowDimensions === "function"
+  ? rnUseWindowDimensions
+  : () => ({ width: 1280, height: 800 });
 
 export interface ChatAssistantBodyProps {
   agentId: string;
@@ -22,7 +26,7 @@ export interface ChatAssistantBodyProps {
   text: string;
   hostId: string;
   theme: PluginTheme;
-  /** Optional override forwarded to the pure-link strip's compact tile sizing. */
+  /** Optional override; omitted => auto compact on native, layout.compact===true, or viewport width <600. */
   compact?: boolean;
   /** Extra top margin for the pure-link strip beyond the body stack gap (defaults to 2 -> total ~8). */
   topMargin?: number;
@@ -115,10 +119,20 @@ function InlineChatImage({ agentId, messageId, hostId, theme, galleryIndex, alt,
  *  - pure local raster links `[label](local.png)` stay in Markdown (blue links) and are collected below by
  *    ChatImageStrip into one horizontal thumbnail row; paths already rendered as inline images are excluded.
  */
-export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, compact = false, topMargin, layout }: ChatAssistantBodyProps) {
-  const blocks = useMemo<readonly ChatAssistantBlock[]>(() => {
-    try { return splitChatAssistantBlocks(text); } catch { return [{ kind: "markdown", text }]; }
+export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, compact, topMargin, layout }: ChatAssistantBodyProps) {
+  const dims = useViewportDims();
+  let nativeOS = false;
+  try { nativeOS = (ReactNative as any)?.Platform?.OS !== "web"; } catch { nativeOS = false; }
+  const layoutCompact = !!(layout && typeof layout === "object" && (layout as any).compact === true);
+  const viewportWidth = Number(dims?.width) > 0 ? Number(dims.width) : 1280;
+  // MF-03: same auto-compact rule as image-strip.tsx; never default to desktop false.
+  const effectiveCompact = compact ?? (nativeOS || layoutCompact || viewportWidth < 600);
+  // O-01: one AST walk gives both split blocks and the precomputed pure-link strip extraction.
+  const model = useMemo<ChatAssistantBodyModel>(() => {
+    try { return analyzeChatAssistantBody(text); }
+    catch { return { blocks: [{ kind: "markdown", text, startOffset: 0 }], strip: { items: [], total: 0, countCapped: false } }; }
   }, [text]);
+  const blocks = model.blocks;
   const [preview, setPreview] = useState<{ image: LoadedQaImage; index: number } | null>(null);
   useEffect(() => { setPreview(null); }, [hostId, agentId, messageId, text]);
   const c = theme.colors;
@@ -131,7 +145,7 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
       initialIndex={preview.index}
       initialMatch="gallery"
       theme={theme}
-      compact={compact}
+      compact={effectiveCompact}
       layout={layout}
       onClose={() => setPreview(null)}
     />
@@ -152,7 +166,7 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
               galleryIndex={block.galleryIndex}
               alt={block.alt}
               fileName={block.fileName}
-              compact={compact}
+              compact={effectiveCompact}
               onOpen={(image, galleryIndex) => setPreview({ image, index: galleryIndex })}
             />
           );
@@ -160,16 +174,19 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
         if (block.text.trim().length === 0) return null;
         return <Markdown key={`markdown-${index}`}>{block.text}</Markdown>;
       })}
-      <ChatImageStrip
-        agentId={agentId}
-        messageId={messageId}
-        text={text}
-        hostId={hostId}
-        theme={theme}
-        compact={compact}
-        topMargin={topMargin ?? 8}
-        layout={layout}
-      />
+      {model.strip.items.length > 0 ? (
+        <ChatImageStrip
+          agentId={agentId}
+          messageId={messageId}
+          text={text}
+          hostId={hostId}
+          theme={theme}
+          compact={effectiveCompact}
+          extraction={model.strip}
+          topMargin={topMargin ?? 8}
+          layout={layout}
+        />
+      ) : null}
       {preview ? (
         RNModal ? (
           <RNModal

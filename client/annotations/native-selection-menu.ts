@@ -55,6 +55,12 @@ export interface SelectionMenuHooks {
   /** The native selection event could not be mapped onto the rendered text; no editor opens. */
   onInvalidSelection?(): void;
   /**
+   * R256 r2 / S-01: when one assistant message renders multiple <Markdown> hosts (split around
+   * promoted inline images), map that host's Markdown text to its exact source start offset so
+   * local selection offsets become whole-message global offsets. Missing/undefined => 0 (legacy).
+   */
+  selectionOffsetForMarkdown?(markdown: string): number | undefined;
+  /**
    * The private surface is unavailable, at most once per plugin load. A report made because
    * no selection host was found is released when one turns up again. A returned promise that
    * rejects means the report was not delivered: the next failure reports again.
@@ -291,7 +297,7 @@ type HostPatch = {
   cleanup: () => void;
 };
 
-function createSelectionHostPatch(fiber: NativeFiber, select: (selection: SelectionQuote) => void, notify: Notifier): HostPatch | undefined {
+function createSelectionHostPatch(fiber: NativeFiber, select: (selection: SelectionQuote) => void, notify: Notifier, hooks: SelectionMenuHooks): HostPatch | undefined {
   const initialHost = selectionMenuHost(fiber);
   if (!initialHost) return;
   const key = initialHost.key;
@@ -314,7 +320,9 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
     // an event that fails this check cannot be anchored, so tell the user
     // instead of leaving the tap without any effect.
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || typeof quote !== 'string' || !quote.trim() || quote.length !== end - start) { notify.invalidSelection(); return; }
-    latestSelect({ start, end, quote });
+    const rawOffset = typeof hooks.selectionOffsetForMarkdown === 'function' ? hooks.selectionOffsetForMarkdown(String(baseProps.markdown ?? '')) : undefined;
+    const offset = typeof rawOffset === 'number' && Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+    latestSelect({ start: start + offset, end: end + offset, quote });
   };
   const item = { text: '批注', icon: 'text.bubble', visible: true, onPress: press };
   ownedMenuItems.add(item);
@@ -417,12 +425,12 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
         if (existing) {
           if (!existing.sync(fiber, latestSelect)) {
             existing.cleanup(); patches.delete(key);
-            const replacement = createSelectionHostPatch(fiber, latestSelect, notify);
+            const replacement = createSelectionHostPatch(fiber, latestSelect, notify, hooks);
             if (replacement) patches.set(key, replacement);
             else notify.degraded('injection failed');
           }
         } else {
-          const created = createSelectionHostPatch(fiber, latestSelect, notify);
+          const created = createSelectionHostPatch(fiber, latestSelect, notify, hooks);
           if (created) patches.set(key, created);
           else notify.degraded('injection failed');
         }

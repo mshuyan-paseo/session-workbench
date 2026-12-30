@@ -59,7 +59,7 @@ export interface ChatGalleryAssistantExtraction {
 }
 
 export type ChatAssistantBlock =
-  | { readonly kind: "markdown"; readonly text: string }
+  | { readonly kind: "markdown"; readonly text: string; readonly startOffset: number }
   | { readonly kind: "inline_image"; readonly galleryIndex: number; readonly alt: string; readonly fileName: string };
 
 interface AstNode {
@@ -99,16 +99,28 @@ function* walk(root: AstNode): Generator<AstNode> {
  * real image sharing a paragraph with inline HTML (accepted false negative: same policy as host
  * raw HTML being private/unreplicated). Definitions are still collected from ordinary AST nodes.
  */
-function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque: boolean }> {
-  const stack: Array<{ node: AstNode; htmlOpaque: boolean }> = [{ node: root, htmlOpaque: false }];
+function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly string[] }> {
+  const stack: Array<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly string[] }> = [{ node: root, htmlOpaque: false, ancestors: [] }];
   while (stack.length > 0) {
-    const { node, htmlOpaque } = stack.pop()!;
-    yield { node, htmlOpaque };
+    const { node, htmlOpaque, ancestors } = stack.pop()!;
+    yield { node, htmlOpaque, ancestors };
     const children = node.children;
     if (!children || children.length === 0) continue;
     const inlineHtmlBoundary = node !== root && children.some(child => child.type === "html");
-    for (let i = children.length - 1; i >= 0; i -= 1) stack.push({ node: children[i]!, htmlOpaque: htmlOpaque || inlineHtmlBoundary });
+    const childAncestors = [...ancestors, node.type];
+    for (let i = children.length - 1; i >= 0; i -= 1) stack.push({ node: children[i]!, htmlOpaque: htmlOpaque || inlineHtmlBoundary, ancestors: childAncestors });
   }
+}
+
+/** MF-02: a link/linkReference with any image/imageReference descendant is an image wrapper, never a pure link. */
+function containsImageDescendant(root: AstNode): boolean {
+  const stack: AstNode[] = [...(root.children ?? [])];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "image" || node.type === "imageReference") return true;
+    if (node.children && node.children.length > 0) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
+  }
+  return false;
 }
 
 function plainTextOf(root: AstNode): string {
@@ -165,6 +177,8 @@ interface LocalImageOccurrence {
   readonly alt: string;
   readonly start: number | null;
   readonly end: number | null;
+  /** MF-01: true only for image/imageReference whose strict ancestor chain is root -> paragraph. */
+  readonly promotable: boolean;
 }
 
 /**
@@ -176,7 +190,7 @@ interface LocalImageOccurrence {
 function collectLocalImageOccurrences(markdown: string): readonly LocalImageOccurrence[] {
   const parsed = parseChatMarkdown(markdown);
   const out: LocalImageOccurrence[] = [];
-  for (const { node, htmlOpaque } of walkConservative(parsed.root)) {
+  for (const { node, htmlOpaque, ancestors } of walkConservative(parsed.root)) {
     if (htmlOpaque) continue;
     let kind: "inline_image" | "link";
     let rawDestination: string | null = null;
@@ -193,11 +207,13 @@ function collectLocalImageOccurrences(markdown: string): readonly LocalImageOccu
       rawLabel = node.alt ?? "";
     } else if (node.type === "link") {
       kind = "link";
+      if (containsImageDescendant(node)) continue;
       if (typeof node.url !== "string") continue;
       rawDestination = node.url;
       rawLabel = plainTextOf(node);
     } else if (node.type === "linkReference") {
       kind = "link";
+      if (containsImageDescendant(node)) continue;
       if (typeof node.identifier !== "string") continue;
       rawDestination = parsed.definitions.get(node.identifier) ?? null;
       rawLabel = plainTextOf(node);
@@ -216,6 +232,7 @@ function collectLocalImageOccurrences(markdown: string): readonly LocalImageOccu
       alt: cleanAlt(rawLabel),
       start: typeof start === "number" ? start : null,
       end: typeof end === "number" ? end : null,
+      promotable: kind === "inline_image" && ancestors.length === 2 && ancestors[0] === "root" && ancestors[1] === "paragraph",
     });
   }
   return out;
@@ -361,29 +378,24 @@ export function extractChatGalleryAssistantCandidates(markdown: string): ChatGal
   return buildGalleryExtraction(collectLocalImageOccurrences(markdown));
 }
 
-/**
- * R256 / REQ-124: split an assistant message at legal local-raster inline image positions.
- * Messages without any legal local `![...]` return a single untouched markdown block (zero churn).
- * Inline images are never included in the message-bottom link strip (extractChatStripImageCandidates).
- */
-export function splitChatAssistantBlocks(markdown: string): readonly ChatAssistantBlock[] {
-  if (typeof markdown !== "string" || markdown.length === 0) return [{ kind: "markdown", text: typeof markdown === "string" ? markdown : "" }];
-  const occurrences = collectLocalImageOccurrences(markdown);
+function splitAssistantBlocksFromOccurrences(markdown: string, occurrences: readonly LocalImageOccurrence[]): readonly ChatAssistantBlock[] {
   const galleryIndexByKey = new Map<string, number>();
   for (const item of buildGalleryExtraction(occurrences).items) {
     galleryIndexByKey.set(localImageDedupeKey(item.destination), item.index);
   }
+  // MF-01: only direct children of a top-level paragraph (root -> paragraph -> image) may be promoted.
+  // Lists, blockquotes, tables, links, emphasis/strong/delete, headings etc stay byte-for-byte in one markdown block.
   const inline = occurrences
     .filter((occ): occ is LocalImageOccurrence & { start: number; end: number } =>
-      occ.kind === "inline_image" && typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start)
+      occ.promotable && typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start)
     .sort((a, b) => a.start - b.start);
-  if (inline.length === 0) return [{ kind: "markdown", text: markdown }];
+  if (inline.length === 0) return [{ kind: "markdown", text: markdown, startOffset: 0 }];
   const blocks: ChatAssistantBlock[] = [];
   let cursor = 0;
   for (const occ of inline) {
     if (occ.start < cursor) continue; // overlapping/nested inline image cannot be split twice
     const before = markdown.slice(cursor, occ.start);
-    if (before.trim().length > 0) blocks.push({ kind: "markdown", text: before });
+    if (before.trim().length > 0) blocks.push({ kind: "markdown", text: before, startOffset: cursor });
     const galleryIndex = galleryIndexByKey.get(occ.key);
     if (galleryIndex !== undefined) {
       const fileName = displayFileNameFromDestination(occ.destination);
@@ -397,8 +409,39 @@ export function splitChatAssistantBlocks(markdown: string): readonly ChatAssista
     cursor = occ.end;
   }
   const tail = markdown.slice(cursor);
-  if (tail.trim().length > 0) blocks.push({ kind: "markdown", text: tail });
-  return blocks.length > 0 ? blocks : [{ kind: "markdown", text: markdown }];
+  if (tail.trim().length > 0) blocks.push({ kind: "markdown", text: tail, startOffset: cursor });
+  return blocks.length > 0 ? blocks : [{ kind: "markdown", text: markdown, startOffset: 0 }];
+}
+
+/**
+ * R256 / REQ-124: split an assistant message at legal local-raster inline image positions.
+ * Messages without a promotable top-level paragraph `![...]` return one untouched markdown block
+ * (startOffset 0, zero churn). Inline images never enter the message-bottom link strip.
+ */
+export function splitChatAssistantBlocks(markdown: string): readonly ChatAssistantBlock[] {
+  if (typeof markdown !== "string" || markdown.length === 0) return [{ kind: "markdown", text: typeof markdown === "string" ? markdown : "", startOffset: 0 }];
+  const occurrences = collectLocalImageOccurrences(markdown);
+  return splitAssistantBlocksFromOccurrences(markdown, occurrences);
+}
+
+export interface ChatAssistantBodyModel {
+  readonly blocks: readonly ChatAssistantBlock[];
+  readonly strip: ChatStripImageExtraction;
+}
+
+/**
+ * R256 r2 / O-01: one AST parse + one occurrence walk produces both the body layout blocks and the
+ * precomputed pure-link strip extraction. ChatAssistantBody renders ChatImageStrip only when
+ * `strip.items.length > 0` and passes `strip` so the strip never parses/subscribes for text-only messages.
+ */
+export function analyzeChatAssistantBody(markdown: string): ChatAssistantBodyModel {
+  const text = typeof markdown === "string" ? markdown : "";
+  if (text.length === 0) return { blocks: [{ kind: "markdown", text, startOffset: 0 }], strip: { items: [], total: 0, countCapped: false } };
+  const occurrences = collectLocalImageOccurrences(text);
+  return {
+    blocks: splitAssistantBlocksFromOccurrences(text, occurrences),
+    strip: buildStripExtraction(occurrences),
+  };
 }
 
 /** Client-only visible "+N" label; never sent to the server and never creates a fetchable slot. */

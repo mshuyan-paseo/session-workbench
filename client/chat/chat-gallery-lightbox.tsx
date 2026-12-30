@@ -153,14 +153,17 @@ export function ChatGalleryLightbox({
 
   const slides = useMemo<GallerySlide[]>(() => {
     if (!items) return [];
-    // R256 / REQ-124: new servers tag pure-link assistant items with stripIndex. For legacy servers
-    // (no stripIndex anywhere) assistant item.index is the strip index and keeps the strip cache key.
-    // The clicked inline big-image message always uses inline gallery keys so its loaded image opens instantly.
+    // R256 / REQ-124 + r2 S-03: new servers tag pure-link assistant items with stripIndex. For legacy servers
+    // (no stripIndex anywhere, opened via strip) assistant item.index is the strip index and keeps the strip cache key.
+    // In every new-server response (opened from any inline big image OR response contains stripIndex items) ALL
+    // non-stripBacked assistant items are host-rendered inline images: unify them under chatInlineImageCacheKey across
+    // all messages so crossing messages reuses the already-loaded cache entry with zero extra READ and no duplicate slot.
     const hasStripAwareAssistant = items.some(entry => entry.kind === "assistant" && typeof entry.stripIndex === "number");
+    const newServerGalleryResponse = initialMatch === "gallery" || hasStripAwareAssistant;
     return items.map(item => {
       if (item.kind === "assistant") {
         const stripBacked = typeof item.stripIndex === "number";
-        const inlineKeyed = !stripBacked && (hasStripAwareAssistant || (initialMatch === "gallery" && item.messageId === messageId));
+        const inlineKeyed = !stripBacked && newServerGalleryResponse;
         return {
           // R256: pure-link strip candidates reuse the exact strip tile cache key (zero extra RPC);
           // host-rendered inline big images reuse the ChatAssistantBody inline gallery key.

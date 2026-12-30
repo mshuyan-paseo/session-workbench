@@ -441,6 +441,8 @@ export function QaImageLightbox({
     if (delta === -1 && nav.index <= 0) return;
     if (delta === 1 && nav.index >= nav.total - 1) return;
     lastTapAtRef.current = null;
+    // MF-05: advance the ref synchronously so a second rapid click/gesture in the same tick sees the committed page.
+    navStateRef.current = { ...nav, index: nav.index + delta };
     onNavigateRef.current?.(delta);
   }, []);
 
@@ -462,8 +464,11 @@ export function QaImageLightbox({
   const responderHandledSwipeRef = useRef(false);
   const webAnimationRafRef = useRef<any>(null);
   const webAnimationTokenRef = useRef(0);
+  const pendingWebNavRef = useRef<-1 | 1 | null>(null);
   const pagerRef = useRef<any>(null);
   const suppressPagerCommitRef = useRef(false);
+  // MF-07: gesture-level latch; set only when a zero-velocity drag-end committed, consumed by its trailing momentumEnd.
+  const committedDragEndRef = useRef(false);
   const pagerButtonPendingRef = useRef<{ delta: -1 | 1; token: number; timer: any } | null>(null);
   const pagerTokenRef = useRef(0);
   const pagerLastCenterKeyRef = useRef<string | null>(null);
@@ -502,6 +507,20 @@ export function QaImageLightbox({
       webAnimationRafRef.current = null;
     }
   }, []);
+  /**
+   * MF-05: a Web slide's navigation intent is independent from its 220ms visual rAF.
+   * Any new navigation or new drag first commits an in-flight delta synchronously, then cancels the old animation.
+   */
+  const flushPendingWebNav = useCallback((): boolean => {
+    const delta = pendingWebNavRef.current;
+    if (delta === null) return false;
+    pendingWebNavRef.current = null;
+    lastTapAtRef.current = null;
+    navigateBy(delta);
+    setTrackOffset(0);
+    cancelWebAnimation();
+    return true;
+  }, [navigateBy, setTrackOffset, cancelWebAnimation]);
   const startWebTrackAnimation = useCallback((target: number, duration: number, easing: (t: number) => number, onDone?: () => void) => {
     cancelWebAnimation();
     const token = webAnimationTokenRef.current;
@@ -611,8 +630,13 @@ export function QaImageLightbox({
     setPanState({ x: 0, y: 0 });
     nativeZoomScaleRef.current = 1;
     setNativeZoomScale(1);
-    cancelWebAnimation();
-    setTrackOffset(0);
+    // When a committed delta flushed into a brand-new slide before this parent render arrived, keep that new
+    // animation alive; it owns the track until its own commit. External/reset renders keep the old reset behavior.
+    if (!(!nativeMode && pendingWebNavRef.current !== null)) {
+      cancelWebAnimation();
+      setTrackOffset(0);
+    }
+    committedDragEndRef.current = false;
     if (pagerButtonPendingRef.current) {
       try { clearTimeout(pagerButtonPendingRef.current.timer); } catch { /* ignore */ }
       pagerButtonPendingRef.current = null;
@@ -628,7 +652,7 @@ export function QaImageLightbox({
     lastDragMovedAtRef.current = null;
     lastDragPointRef.current = null;
     multiTouchGestureRef.current = false;
-  }, [resetKey, resetNativeZoomTracking, cancelWebAnimation, setTrackOffset]);
+  }, [resetKey, resetNativeZoomTracking, cancelWebAnimation, setTrackOffset, nativeMode]);
 
   // ---- R255 r2：Web 三槽轨道平滑翻页 / 原生外部分页器滚动提交与按钮动画 ----
   const finishPagerNavigation = useCallback((delta: -1 | 1) => {
@@ -643,6 +667,9 @@ export function QaImageLightbox({
     navigateBy(delta);
   }, [navigateBy]);
   const requestNavigate = useCallback((delta: -1 | 1) => {
+    // MF-05: keyboard / floating buttons / compact row share this entry. Commit any pending Web slide BEFORE bounds
+    // and before canceling its visual rAF, so rapid double-clicks advance exactly two pages instead of dropping one.
+    if (!nativeMode) flushPendingWebNav();
     const nav = navStateRef.current;
     if (!nav.multiMode) return;
     if (delta === -1 && nav.index <= 0) return;
@@ -651,7 +678,12 @@ export function QaImageLightbox({
       // Web/桌面：220ms cubic-bezier 滑过整页后落定 onNavigate；无 rAF 的测试替身同步落定。
       if (pageWidth > 0) {
         const target = delta === 1 ? -pageWidth : pageWidth;
-        startWebTrackAnimation(target, LIGHTBOX_WEB_SLIDE_MS, LIGHTBOX_WEB_SLIDE_EASE, () => { navigateBy(delta); });
+        pendingWebNavRef.current = delta;
+        startWebTrackAnimation(target, LIGHTBOX_WEB_SLIDE_MS, LIGHTBOX_WEB_SLIDE_EASE, () => {
+          if (pendingWebNavRef.current === delta) pendingWebNavRef.current = null;
+          lastTapAtRef.current = null;
+          navigateBy(delta);
+        });
       } else {
         navigateBy(delta);
       }
@@ -679,7 +711,7 @@ export function QaImageLightbox({
       return;
     }
     navigateBy(delta);
-  }, [nativeMode, pageWidth, currentPageIndex, pagerPageCount, startWebTrackAnimation, finishPagerNavigation, navigateBy]);
+  }, [nativeMode, pageWidth, currentPageIndex, pagerPageCount, startWebTrackAnimation, finishPagerNavigation, navigateBy, flushPendingWebNav]);
   const resetPagerToCenterSilently = useCallback(() => {
     const pager = pagerRef.current;
     if (!pager || typeof pager.scrollTo !== "function" || pageWidth <= 0) return;
@@ -687,33 +719,45 @@ export function QaImageLightbox({
     try { pager.scrollTo({ x: currentPageIndex * pageWidth, y: 0, animated: false }); } catch { /* ignore */ }
     Promise.resolve().then(() => { suppressPagerCommitRef.current = false; });
   }, [pageWidth, currentPageIndex]);
-  const handlePagerSettle = useCallback((event: any) => {
-    if (!(nativeMode && multiMode) || suppressPagerCommitRef.current) return;
+  const handlePagerSettle = useCallback((event: any): boolean => {
+    if (!(nativeMode && multiMode) || suppressPagerCommitRef.current) return false;
     const x = Number(event?.nativeEvent?.contentOffset?.x);
     if (isZoomedNow()) {
       // R255 supplement layer 2: zoomed state absolutely forbids swipe navigation; silently snap back if the pager moved at all.
       if (Number.isFinite(x) && pageWidth > 0 && Math.abs(x - currentPageIndex * pageWidth) > 0.5) resetPagerToCenterSilently();
-      return;
+      return false;
     }
-    if (!Number.isFinite(x) || pageWidth <= 0) return;
+    if (!Number.isFinite(x) || pageWidth <= 0) return false;
     const page = Math.max(0, Math.min(pagerPageCount - 1, Math.round(x / pageWidth)));
     const relative = page - currentPageIndex;
-    if (relative === 0) return;
+    if (relative === 0) return false;
     const pending = pagerButtonPendingRef.current;
     if (pending) {
       finishPagerNavigation(pending.delta);
+      return true;
+    }
+    if (relative < 0 && !pagerHasPrev) return false;
+    if (relative > 0 && !pagerHasNext) return false;
+    finishPagerNavigation(relative < 0 ? -1 : 1);
+    return true;
+  }, [nativeMode, multiMode, isZoomedNow, pageWidth, pagerPageCount, currentPageIndex, pagerHasPrev, pagerHasNext, finishPagerNavigation, resetPagerToCenterSilently]);
+  const handlePagerBeginDrag = useCallback(() => {
+    // MF-07: every fresh drag starts with a clean per-gesture latch.
+    committedDragEndRef.current = false;
+  }, []);
+  const handlePagerMomentumEnd = useCallback((event: any) => {
+    if (committedDragEndRef.current) {
+      // Trailing momentumEnd of a gesture already committed by zero-velocity onScrollEndDrag: consume once, never double-hop.
+      committedDragEndRef.current = false;
       return;
     }
-    if (relative < 0 && !pagerHasPrev) return;
-    if (relative > 0 && !pagerHasNext) return;
-    finishPagerNavigation(relative < 0 ? -1 : 1);
-  }, [nativeMode, multiMode, isZoomedNow, pageWidth, pagerPageCount, currentPageIndex, pagerHasPrev, pagerHasNext, finishPagerNavigation, resetPagerToCenterSilently]);
-  const handlePagerMomentumEnd = useCallback((event: any) => { handlePagerSettle(event); }, [handlePagerSettle]);
+    handlePagerSettle(event);
+  }, [handlePagerSettle]);
   const handlePagerScrollEndDrag = useCallback((event: any) => {
     if (isZoomedNow()) { handlePagerSettle(event); return; }
     const vx = Number(event?.nativeEvent?.velocity?.x);
     if (Number.isFinite(vx) && Math.abs(vx) > 0.01) return; // 有惯性：等 onMomentumScrollEnd 停稳
-    handlePagerSettle(event);
+    if (handlePagerSettle(event)) committedDragEndRef.current = true;
   }, [handlePagerSettle, isZoomedNow]);
   const handlePagerLayout = useCallback((event: any) => {
     const width = Number(event?.nativeEvent?.layout?.width);
@@ -916,6 +960,9 @@ export function QaImageLightbox({
       return false;
     }
     const jsZoomed = zoomRef.current > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON;
+    // MF-06 fail-closed: on native the outer paging ScrollView owns every 1x horizontal gesture (and native pinch
+    // zoom is panned by the inner UIScrollView). Only JS-zoomed panning may be claimed by the stage responder.
+    if (nativeMode && !jsZoomed) return false;
     if (!jsZoomed) {
       // R255：Web 与原生 iOS/Android 1x 多图共用同一水平接管判定（|dx|>=12 且水平占优），
       // 让 React Native 通知父 UIScrollView 放弃 pan，避免 onTouchCancel 清空状态；
@@ -944,8 +991,10 @@ export function QaImageLightbox({
       return false;
     }
     return Math.hypot(p.x - start.x, p.y - start.y) >= DRAG_CLAIM_THRESHOLD_PX;
-  }, [isZoomedNow, cancelWebAnimation, setTrackOffset]);
+  }, [isZoomedNow, cancelWebAnimation, setTrackOffset, nativeMode]);
   const handleResponderGrant = useCallback((event: any) => {
+    // MF-05: a new drag during a still-animating Web slide first commits that page synchronously (never drops it).
+    flushPendingWebNav();
     if (touchCountOf(event) >= 2) {
       dragRef.current = null;
       swipeRef.current = null;
@@ -977,7 +1026,7 @@ export function QaImageLightbox({
     setTrackOffset(0);
     const p = pointOf(event);
     dragRef.current = { x: p.x, y: p.y, baseX: panRef.current.x, baseY: panRef.current.y };
-  }, [isZoomedNow, cancelWebAnimation, setTrackOffset]);
+  }, [isZoomedNow, cancelWebAnimation, setTrackOffset, flushPendingWebNav]);
 
   const handleResponderMove = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
@@ -1057,7 +1106,9 @@ export function QaImageLightbox({
         // Web/桌面三槽轨道：已达阈值 → 220ms cubic-bezier 滑过整页再提交；未达阈值 → 200ms 平滑弹回。
         if (delta !== 0) {
           const target = delta === 1 ? -pageWidth : pageWidth;
+          pendingWebNavRef.current = delta;
           startWebTrackAnimation(target, LIGHTBOX_WEB_SLIDE_MS, LIGHTBOX_WEB_SLIDE_EASE, () => {
+            if (pendingWebNavRef.current === delta) pendingWebNavRef.current = null;
             lastTapAtRef.current = null;
             navigateBy(delta);
           });
@@ -1256,6 +1307,7 @@ export function QaImageLightbox({
   const handleFilmstripSelect = useCallback((target: number) => {
     if (!multiMode || typeof onSelectIndex !== "function") return;
     if (typeof target !== "number" || !Number.isInteger(target) || target < 0 || target >= safeTotalCount) return;
+    flushPendingWebNav();
     lastTapAtRef.current = null;
     dragRef.current = null;
     swipeRef.current = null;
@@ -1267,7 +1319,7 @@ export function QaImageLightbox({
     resetNativeZoomTracking();
     applyZoom(QA_IMAGE_MIN_ZOOM, true);
     onSelectIndex(target);
-  }, [multiMode, onSelectIndex, safeTotalCount, cancelWebAnimation, setTrackOffset, resetNativeZoomTracking, applyZoom]);
+  }, [multiMode, onSelectIndex, safeTotalCount, cancelWebAnimation, setTrackOffset, resetNativeZoomTracking, applyZoom, flushPendingWebNav]);
 
   const label = alt?.trim() || fileName?.trim() || "大图预览";
   const caption = fileName?.trim() || alt?.trim() || "";
@@ -1293,13 +1345,19 @@ export function QaImageLightbox({
   const filmstripBottom = controlsBottom + controlsBlockHeight + 8;
   const filmstripExtra = filmstripVisible ? filmstripHeight + 8 : 0;
   const captionBottom = controlsBottom + controlsBlockHeight + filmstripExtra + (compact ? 16 : 14);
-  const bottomBarOccupancy = controlsBottom + controlsBlockHeight + 8 + filmstripExtra;
+  // R256 r2 / MF-04: a rendered caption is itself a bottom-anchored overlay. Include its complete line height
+  // plus spacing (>=28px) in the stage occupancy/padding so portrait bitmaps can never be drawn underneath it.
+  const hasCaption = caption.length > 0;
+  const captionLineHeight = sm + 4;
+  const captionReservedHeight = hasCaption ? Math.max(28, captionLineHeight + 6) : 0;
+  const bottomChromeOccupancy = controlsBottom + controlsBlockHeight + 8 + filmstripExtra;
+  const bottomBarOccupancy = Math.max(bottomChromeOccupancy, hasCaption ? captionBottom + captionReservedHeight : 0);
   // R249/R255：原生上下对称留白，同时让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外，
   // 且不低于底栏占位（controlsBottom+controlsBlockHeight+8），小安全区下舞台也绝不与底栏重叠；
   // Web/桌面桌面沿用既有内边距；Web 紧凑多图底部留出两行底栏占位，单图仍维持 12/12 零回归。
   const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8, bottomBarOccupancy) : (compact ? 12 : 24);
   const baseWebBottomPadding = compactSwipeControls ? Math.max(compact ? 12 : 76, bottomBarOccupancy) : (compact ? 12 : 76);
-  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (filmstripVisible ? Math.max(baseWebBottomPadding, bottomBarOccupancy) : baseWebBottomPadding);
+  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : Math.max(baseWebBottomPadding, (filmstripVisible || hasCaption) ? bottomBarOccupancy : 0);
 
   const rootWebProps: Record<string, any> = nativeMode
     ? {}
@@ -1318,11 +1376,25 @@ export function QaImageLightbox({
   // 只要 JS zoom > 1.001 或原生 zoomScale > 1.01（严格放大态）就挂 capture 接管单指拖拽平移，双指立即拒绝交还原生捏合。
   const renderZoomedNow = zoom > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON
     || nativeZoomScale > QA_IMAGE_NATIVE_ZOOMED_THRESHOLD;
+  const jsZoomedForStage = zoom > QA_IMAGE_MIN_ZOOM + QA_IMAGE_ZOOMED_JS_EPSILON;
   const stageCaptureProps: Record<string, any> = nativeMode
-    ? (renderZoomedNow
+    ? (jsZoomedForStage
       ? { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag }
       : {})
     : { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag };
+  // MF-06: native non-JS-zoomed stages expose NO bubbling responder at all (outer pager owns 1x swipes;
+  // inner UIScrollView owns native pinch pan). Only JS-zoomed panning mounts the stage responder on native.
+  const stageBubblingProps: Record<string, any> = nativeMode && !jsZoomedForStage
+    ? {}
+    : {
+      onStartShouldSetResponder: rememberPointerStart,
+      onMoveShouldSetResponder: shouldClaimDrag,
+      onResponderGrant: handleResponderGrant,
+      onResponderMove: handleResponderMove,
+      onResponderRelease: handleResponderEnd,
+      onResponderTerminate: handleResponderCancel,
+      onResponderTerminationRequest: handleResponderTerminationRequest,
+    };
   const imageContent = RNImage
     ? <RNImage source={{ uri }} style={{ width: "100%", height: "100%" }} resizeMode="contain" accessibilityLabel={label} />
     : <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4 }}>{label}</Text>;
@@ -1432,14 +1504,8 @@ export function QaImageLightbox({
         ...(multiWebTrack ? { width: "100%", overflow: "hidden" } : {}),
       }}
       onLayout={handleStageLayout}
-      onStartShouldSetResponder={rememberPointerStart}
-      onMoveShouldSetResponder={shouldClaimDrag}
       {...stageCaptureProps}
-      onResponderGrant={handleResponderGrant}
-      onResponderMove={handleResponderMove}
-      onResponderRelease={handleResponderEnd}
-      onResponderTerminate={handleResponderCancel}
-      onResponderTerminationRequest={handleResponderTerminationRequest}
+      {...stageBubblingProps}
       {...stageTouchProps}
     >
       {multiWebTrack ? (
@@ -1487,6 +1553,7 @@ export function QaImageLightbox({
       showsVerticalScrollIndicator={false}
       scrollEnabled={!renderZoomedNow}
       onLayout={handlePagerLayout}
+      onScrollBeginDrag={handlePagerBeginDrag}
       onMomentumScrollEnd={handlePagerMomentumEnd}
       onScrollEndDrag={handlePagerScrollEndDrag}
       contentOffset={{ x: currentPageIndex * pageWidth, y: 0 }}

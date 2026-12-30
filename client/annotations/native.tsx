@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useAgent, useAgents, type AgentRef, type PluginClientContext, type PluginScreenProps, type PluginTimelineItemProps } from '@getpaseo/plugin/client';
 import { Icon, ScrollView, TextInput, useToast } from '@getpaseo/plugin/client/ui';
@@ -10,6 +10,7 @@ import { EditorModal } from './editor-modal.tsx';
 import { fontSizeOf } from './theme.ts';
 import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
 import { ChatAssistantBody } from '../chat/chat-assistant-body.tsx';
+import { splitChatAssistantBlocks } from '../../shared/chat-image-strip.ts';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
@@ -46,6 +47,18 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     useSyncExternalStore(session.subscribe, () => session.revision);
     const viewRef = useRef<any>(null);
     const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
+    const markdownOffsetsRef = useRef<ReadonlyMap<string, number>>(new Map());
+    const markdownOffsets = useMemo(() => {
+      const offsets = new Map<string, number>();
+      try {
+        for (const block of splitChatAssistantBlocks(props.item.data.text)) {
+          if (block.kind !== 'markdown' || block.text.trim().length === 0) continue;
+          if (!offsets.has(block.text)) offsets.set(block.text, block.startOffset);
+        }
+      } catch { /* rendering degrades to local offsets if parsing ever fails */ }
+      return offsets;
+    }, [props.item.data.text]);
+    markdownOffsetsRef.current = markdownOffsets;
     const toast = useToast(), toastRef = useRef(toast); toastRef.current = toast;
     const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});    selectRef.current = selection => editor.openEditor(scope, {
       messageId: props.item.data.messageId, rowId: '',
@@ -59,6 +72,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
       if (!workspaceId) return;
       const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
       if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect, {
+        selectionOffsetForMarkdown: (markdown) => markdownOffsetsRef.current.get(markdown) ?? 0,
         onInvalidSelection: () => toastRef.current.show(INVALID_SELECTION_HINT, { variant: 'warning' }),
         // The renderer console is not part of the host log; forward the one
         // degradation so it becomes visible there. A report that fails to

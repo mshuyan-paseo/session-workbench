@@ -82,9 +82,10 @@ const press = async (node: any) => {
 const drag = async (root: any, from: { x: number; y: number }, to: { x: number; y: number }) => {
   const stage = () => one(root, "qa-image-lightbox-stage");
   await act(async () => {
-    stage().props.onResponderGrant({ nativeEvent: { pageX: from.x, pageY: from.y } });
-    stage().props.onResponderMove({ nativeEvent: { pageX: to.x, pageY: to.y } });
-    stage().props.onResponderRelease({ nativeEvent: { pageX: to.x, pageY: to.y } });
+    // R256 r2 MF-06: native non-JS-zoomed stage has no bubbling responder; only JS zoom panning mounts it.
+    stage().props.onResponderGrant?.({ nativeEvent: { pageX: from.x, pageY: from.y } });
+    stage().props.onResponderMove?.({ nativeEvent: { pageX: to.x, pageY: to.y } });
+    stage().props.onResponderRelease?.({ nativeEvent: { pageX: to.x, pageY: to.y } });
   });
 };
 const wheel = async (root: any, deltaY: number, extra: Record<string, unknown> = {}) => {

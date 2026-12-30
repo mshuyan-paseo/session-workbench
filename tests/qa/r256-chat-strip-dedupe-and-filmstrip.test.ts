@@ -85,20 +85,20 @@ test("R256-N2 整场相册助手候选：同时收录 ![大图] 与 [链接] 按
 
 test("R256-N3 splitChatAssistantBlocks：纯文字/无合法本地大图零拆分；仅在合法本地栅格 ![..] 位置拆分，保留链接在 Markdown，galleryIndex 全局文档顺序，相对路径支持，错误容器不拆", () => {
   const plain = "普通文字 **加粗** 与 [远程](https://x.invalid/a.png) 和 `![代码](C:/稿/code.png)`";
-  assert.deepEqual(splitChatAssistantBlocks(plain), [{ kind: "markdown", text: plain }]);
-  assert.deepEqual(splitChatAssistantBlocks(""), [{ kind: "markdown", text: "" }]);
+  assert.deepEqual(splitChatAssistantBlocks(plain), [{ kind: "markdown", text: plain, startOffset: 0 }]);
+  assert.deepEqual(splitChatAssistantBlocks(""), [{ kind: "markdown", text: "", startOffset: 0 }]);
   const md = "前文 ![大图一](C:/稿/a.png) 中段 [链接](C:/稿/c.png)\n![大图二](assets/b.png) 后文";
   const blocks = splitChatAssistantBlocks(md);
   assert.deepEqual(blocks, [
-    { kind: "markdown", text: "前文 " },
+    { kind: "markdown", text: "前文 ", startOffset: 0 },
     { kind: "inline_image", galleryIndex: 0, alt: "大图一", fileName: "a.png" },
-    { kind: "markdown", text: " 中段 [链接](C:/稿/c.png)\n" },
+    { kind: "markdown", text: " 中段 [链接](C:/稿/c.png)\n", startOffset: md.indexOf(" 中段") },
     { kind: "inline_image", galleryIndex: 2, alt: "大图二", fileName: "b.png" },
-    { kind: "markdown", text: " 后文" },
+    { kind: "markdown", text: " 后文", startOffset: md.indexOf(" 后文") },
   ]);
   // Hostile containers stay whole markdown (never split/render as big image).
   const hostile = "`![code](C:/稿/a.png)`\n\n```md\n![fence](C:/稿/b.png)\n```\n\n<div>![html](C:/稿/c.png)</div>\n\n\\( ![math](C:/稿/d.png) \\)";
-  assert.deepEqual(splitChatAssistantBlocks(hostile), [{ kind: "markdown", text: hostile }]);
+  assert.deepEqual(splitChatAssistantBlocks(hostile), [{ kind: "markdown", text: hostile, startOffset: 0 }]);
 });
 
 test("R256-N4 契约与共享缓存键：assistant gallery index 可到 199、stripIndex 可选且仅接受 0..7；assistant read index 扩到 199；内联/链接/用户缓存键命名空间互不碰撞", () => {

@@ -81,8 +81,8 @@ const mount = async mode => {
   }, { mode, text: TEXT, theme });
 };
 const snapshot = () => page.evaluate(() => {
-  const md = document.querySelector('[data-host-markdown]'); const b = md.getBoundingClientRect();
-  return { outerHTML: md.outerHTML, innerHTML: md.innerHTML, innerText: md.innerText, textContent: md.textContent, rect: { x:b.x, y:b.y, width:b.width, height:b.height, right:b.right, bottom:b.bottom }, tags: [...md.querySelectorAll('*')].map(e => e.tagName), links: [...md.querySelectorAll('a')].map(a => ({text:a.textContent,href:a.getAttribute('href')})), stripInBody: !!md.querySelector('[data-testid="chat-image-strip"]'), publicCalls: window.__R208_MARKDOWN_CALLS.slice() };
+  const md = document.querySelector('[data-host-markdown]'); const b = md.getBoundingClientRect(); const range = document.createRange(); range.selectNodeContents(md); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range); const selectedTextLength = sel.toString().length; sel.removeAllRanges();
+  return { outerHTML: md.outerHTML, innerHTML: md.innerHTML, innerText: md.innerText, textContent: md.textContent, selectedTextLength, rect: { x:b.x, y:b.y, width:b.width, height:b.height, right:b.right, bottom:b.bottom }, tags: [...md.querySelectorAll('*')].map(e => e.tagName), links: [...md.querySelectorAll('a')].map(a => ({text:a.textContent,href:a.getAttribute('href')})), stripInBody: !!md.querySelector('[data-testid="chat-image-strip"]'), publicCalls: window.__R208_MARKDOWN_CALLS.slice() };
 });
 const results = {};
 let passed = 0;
@@ -192,7 +192,8 @@ try {
   assert.equal(await page.locator('[data-testid^="chat-image-strip-item-"]').count(), 3);
   assert.equal(await page.evaluate(() => !!document.querySelector('[data-testid="host-original-message"]')), false, 'host original renderer replaced by plugin shell only at completed boundary');
   results.checks = 8;
-  results.originalVsShell = { domEqual: shell.outerHTML === original.outerHTML && shell.innerHTML === original.innerHTML, innerTextEqual: shell.innerText === original.innerText && shell.textContent === original.textContent, rectEqual: JSON.stringify(shell.rect) === JSON.stringify(original.rect), links: shell.links.length, linkClickable: true, copiedOriginal, copiedShell };
+  // Authoritative original host-renderer DOM text range length (independent of clipboard/Ctrl+C measurement).
+  results.originalVsShell = { domEqual: shell.outerHTML === original.outerHTML && shell.innerHTML === original.innerHTML, innerTextEqual: shell.innerText === original.innerText && shell.textContent === original.textContent, rectEqual: JSON.stringify(shell.rect) === JSON.stringify(original.rect), links: shell.links.length, linkClickable: true, expectedCopyChars: original.selectedTextLength, copiedOriginal, copiedShell };
   results.transition = { sampledFrames: frames.length, everyFrameBodyStable: frames.length >= 2 && frames.every(f => f.text === streaming.innerText && f.html === streaming.innerHTML && JSON.stringify(f.rect) === JSON.stringify(expectedFrameRect)), publicMarkdownCallsAfterCompletion: after.publicCalls.length, rawStringExact: after.publicCalls[0] === TEXT, bodyChars: after.innerText.length };
   results.pageErrors = errors;
   assert.deepEqual(errors, []);
@@ -202,7 +203,10 @@ try {
     assert.equal(results.originalVsShell.rectEqual, true, 'Markdown bounding rectangle equality recorded');
     assert.equal(results.originalVsShell.links, 2); assert.equal(results.originalVsShell.linkClickable, true);
     assert.deepEqual(results.originalVsShell.copiedShell, results.originalVsShell.copiedOriginal);
-    assert.ok(results.originalVsShell.copiedShell.chars > 200);
+    // MF-08: exact count derived from the authoritative original-renderer fixture text (251 chars) — no silent truncation allowed.
+    assert.equal(results.originalVsShell.expectedCopyChars, 251, `authoritative original fixture copied text length is exactly 251 (actual ${results.originalVsShell.expectedCopyChars})`);
+    assert.equal(results.originalVsShell.copiedShell.chars, results.originalVsShell.expectedCopyChars, 'Ctrl+C copies every authoritative fixture character (exact length, never >200 slack)');
+    assert.equal(results.originalVsShell.copiedShell.shaProofTail, results.originalVsShell.copiedOriginal.shaProofTail, 'tail token selection survives exactly');
   });
   await check('R208 real-Edge transition: streaming original -> completed shell, every rAF frame body-stable, public Markdown exactly once with raw full string', async () => {
     assert.equal(results.transition.everyFrameBodyStable, true, 'every sampled animation frame keeps identical body DOM/text/geometry');

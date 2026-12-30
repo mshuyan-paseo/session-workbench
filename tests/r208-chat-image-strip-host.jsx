@@ -42,7 +42,14 @@ export const Pressable = forwardRef(({ children, style, onPress, disabled, ...re
   return <div ref={ref} role={rest.accessibilityRole === 'button' ? 'button' : domProps(rest).role} tabIndex={rest.tabIndex ?? (disabled ? -1 : 0)} aria-disabled={disabled ? 'true' : undefined} onClick={e => { if (!disabled) onPress?.(e); }} {...domProps(rest)} style={{ appearance: 'none', padding: 0, font: 'inherit', color: 'inherit', cursor: disabled ? 'default' : 'pointer', pointerEvents: 'auto', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', minWidth: 0, ...css(resolved) }}>{children}</div>;
 });
 export const Image = ({ source, style, resizeMode, accessibilityLabel, ...rest }) => <img src={source?.uri} alt={accessibilityLabel || ''} draggable={false} style={{ display: 'block', objectFit: resizeMode || 'cover', ...css(style) }} />;
-export const ScrollView = forwardRef(({ children, style, contentContainerStyle, ...rest }, ref) => <div ref={ref} {...domProps(rest)} style={{ overflowX: 'auto', scrollbarWidth: 'none', ...css(style) }}><div style={{ display: 'flex', flexDirection: 'row', width: 'max-content', ...css(contentContainerStyle) }}>{children}</div></div>);
+export const ScrollView = forwardRef(({ children, style, contentContainerStyle, horizontal, ...rest }, ref) => {
+  if (horizontal) {
+    return <div ref={ref} {...domProps(rest)} style={{ overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none', ...css(style) }}><div style={{ display: 'flex', flexDirection: 'row', width: 'max-content', ...css(contentContainerStyle) }}>{children}</div></div>;
+  }
+  // Vertical ScrollView (lightbox viewport): mirror RNW flex column content container with box-sizing border-box,
+  // so stage/slot/surface height:100% and symmetric paddingTop/paddingBottom geometry is real CSS geometry.
+  return <div ref={ref} {...domProps(rest)} style={{ overflowY: 'auto', overflowX: 'hidden', scrollbarWidth: 'none', ...css(style) }}><div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', minHeight: '100%', boxSizing: 'border-box', ...css(contentContainerStyle) }}>{children}</div></div>;
+});
 export const Modal = ({ visible, children }) => visible ? <div data-r208-modal="true">{children}</div> : null;
 /*
  * Controlled rich Markdown host for the R208 original-renderer vs public-<Markdown>-shell A/B.

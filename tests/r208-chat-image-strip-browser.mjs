@@ -4,6 +4,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { deflateSync } from 'node:zlib';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
 
 /** R208 real-Edge visual/interaction harness using the actual production ChatImageStrip + QaImageLightbox. */
@@ -31,6 +32,12 @@ async function check(name, fn) { try { await fn(); console.log(`PASS ${++count}:
 const images = [];
 // Official verify:ui runners must be self-contained in the repo (no dependency on external mockup artifacts).
 for (const f of ['login-draft.png','dashboard-draft.png','mobile-confirm-draft.png']) images.push((await readFile(resolve(root, 'tests/fixtures/r208', f))).toString('base64'));
+// R256 r2 MF-04: real 100×400 portrait PNG generated deterministically in memory (no external fixture).
+function crc32(buf) { let c = 0xffffffff; for (const b of buf) { c ^= b; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return (c ^ 0xffffffff) >>> 0; }
+function pngChunk(type, data) { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const td = Buffer.concat([Buffer.from(type, 'ascii'), data]); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td)); return Buffer.concat([len, td, crc]); }
+function solidPng(w, h, rgb) { const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2; const row = Buffer.alloc(1 + w * 3); for (let x = 0; x < w; x++) { row[1 + x * 3] = rgb[0]; row[2 + x * 3] = rgb[1]; row[3 + x * 3] = rgb[2]; } const raw = Buffer.concat(Array.from({ length: h }, () => row)); return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]); }
+const portraitPng = solidPng(100, 400, [120, 150, 180]);
+const portraitBase64 = portraitPng.toString('base64');
 const apple = { name: 'Apple Grouped Frost', appearance: 'light', colors: { surface0:'#f5f6f8',surface1:'#ffffff',surface2:'#f0f2f5',surface3:'#e1e5eb',surface4:'#cbd1dc',border:'#e4e7ec',foreground:'#171a1f',foregroundMuted:'#666d7a',accent:'#1f2937',accentForeground:'#ffffff',danger:'#b42318',success:'#177245',warning:'#9a6700' }, fontSize: { sm:12, base:14, lg:16 } };
 const ready = i => ({ ok:true, mime:'image/png', byteLength: Buffer.from(images[i % 3], 'base64').length, base64: images[i % 3] });
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -246,6 +253,11 @@ async function runR256Filmstrip({ width, height, label }) {
       surfaceAlt: document.querySelector('[data-testid="qa-image-lightbox-surface"] img')?.getAttribute('alt'),
       film: r('[data-testid="qa-image-lightbox-filmstrip"]'), controls: r('[data-testid="qa-image-lightbox-zoom-controls"]'), captionRect: r('[data-testid="qa-image-lightbox-caption"]'),
       controlButtons: [...document.querySelectorAll('[data-testid="qa-image-lightbox-zoom-controls"] [role="button"]')].map(e => { const b=e.getBoundingClientRect(); return {label:e.getAttribute('aria-label'), top:b.top, bottom:b.bottom, h:b.height, w:b.width}; }),
+      swipeControls: !!document.querySelector('[data-testid="qa-image-lightbox-swipe-controls"]'),
+      prevCount: document.querySelectorAll('[data-testid="qa-image-lightbox-prev"]').length,
+      nextCount: document.querySelectorAll('[data-testid="qa-image-lightbox-next"]').length,
+      prevOutsideControls: [...document.querySelectorAll('[data-testid="qa-image-lightbox-prev"]')].filter(e => !e.closest('[data-testid="qa-image-lightbox-controls"]')).length,
+      nextOutsideControls: [...document.querySelectorAll('[data-testid="qa-image-lightbox-next"]')].filter(e => !e.closest('[data-testid="qa-image-lightbox-controls"]')).length,
       items: [...document.querySelectorAll('[data-testid^="qa-image-lightbox-filmstrip-item-"]')].map(e => e.getAttribute('data-testid')),
       item0: { ...r('[data-testid="qa-image-lightbox-filmstrip-item-0"]'), borderColor:cs(item(0)).borderTopColor, borderWidth:cs(item(0)).borderTopWidth, selected:item(0).getAttribute('aria-selected'), hasImg:!!item(0).querySelector('img') },
       item2: { ...r('[data-testid="qa-image-lightbox-filmstrip-item-2"]'), borderColor:cs(item(2)).borderTopColor, selected:item(2).getAttribute('aria-selected'), hasImg:!!item(2).querySelector('img') },
@@ -272,6 +284,12 @@ async function runR256Filmstrip({ width, height, label }) {
   assert.ok(opened.film && opened.controls && opened.captionRect, `${label}: geometry missing`);
   assert.ok(opened.film.bottom <= opened.controls.top + 0.5, `${label}: filmstrip must sit above controls without overlap: ${JSON.stringify({ film:opened.film, controls:opened.controls, buttons:opened.controlButtons })}`);
   assert.ok(opened.captionRect.bottom <= opened.film.top + 0.5, `${label}: caption must sit above filmstrip without overlap: ${JSON.stringify({ caption:opened.captionRect, film:opened.film })}`);
+  const compactExpected = width < 600;
+  assert.equal(opened.swipeControls, compactExpected, `${label}: production ChatAssistantBody auto-compact must ${compactExpected ? 'show' : 'hide'} the compact bottom prev/next row without an explicit compact prop`);
+  assert.equal(opened.prevOutsideControls, compactExpected ? 0 : 1, `${label}: compact layout hides floating side previous arrows; desktop keeps its one side arrow`);
+  assert.equal(opened.nextOutsideControls, compactExpected ? 0 : 1, `${label}: compact layout hides floating side next arrows; desktop keeps its one side arrow`);
+  assert.equal(opened.prevCount, 1, `${label}: exactly one previous control (compact row or wide floating)`);
+  assert.equal(opened.nextCount, 1, `${label}: exactly one next control (compact row or wide floating)`);
   assert.deepEqual(opened.doc, [width, width], `${label}: lightbox filmstrip causes zero horizontal page overflow`);
   assert.equal(opened.bodyScroll <= width, true, `${label}: body scrollWidth <= viewport: ${opened.bodyScroll}`);
   // Only ±2 neighbors prefetched: initial reads = current-message inline 0/1 cached + m-old#0 (global +2). Never the whole 6-item gallery.
@@ -314,15 +332,15 @@ await check('R256-EDGE-FILMSTRIP-MOBILE-390 真实 Edge 390x844：连续 ![Image
 await check('R256-EDGE-FILMSTRIP-MOBILE-320 真实 Edge 320x720：窄屏连续 ![Image] 全宽可点大图+多图灯箱底部 filmstrip 点击第3张直跳，当前高亮同步，caption/胶片/底栏互不重叠，零横向溢出', async () => {
   await runR256Filmstrip({ width:320, height:720, label:'mobile-320' });
 });
-await check('R256-EDGE-LINK-STRIP-DESKTOP 真实 Edge 1280x800：同条消息纯本地链接聚成一横排缩略图且不拆 Markdown，点击缩略图进入同一多图灯箱+filmstrip，已缓存链接零额外 READ RPC，零横向溢出', async () => {
-  await page.setViewportSize({ width:1280, height:800 });
+async function runR256LinkStrip({ width, height, label, compact }) {
+  await page.setViewportSize({ width, height });
   const linkItems = [
     { kind:'assistant', messageId:'m-links', index:0, alt:'链接一', fileName:'l1.png', stripIndex:0 },
     { kind:'assistant', messageId:'m-links', index:1, alt:'链接二', fileName:'l2.png', stripIndex:1 },
     { kind:'assistant', messageId:'m-links', index:2, alt:'链接三', fileName:'l3.png', stripIndex:2 },
   ];
   const linkText = '请看三份交付稿：\n[链接一](C:/稿/l1.png)\n[链接二](C:/稿/l2.png)\n[链接三](C:/稿/l3.png)';
-  await page.evaluate(({ theme, items, text }) => {
+  await page.evaluate(({ theme, items, text, width, height }) => {
     window.__r256ResetCache?.(); window.__R256_CALLS = [];
     window.__R256_RESPOND = async (name, input) => {
       window.__R256_CALLS.push({ name, input });
@@ -332,20 +350,26 @@ await check('R256-EDGE-LINK-STRIP-DESKTOP 真实 Edge 1280x800：同条消息纯
     };
     document.body.innerHTML = '<div id="r208-root"></div>';
     window.scrollTo(0, 0);
-    const el = document.getElementById('r208-root'); el.style.cssText = 'width:1280px;height:800px;box-sizing:border-box;padding:24px;background:#f5f6f8;overflow-y:auto;overflow-x:hidden;';
+    const el = document.getElementById('r208-root'); el.style.cssText = `width:${width}px;height:${height}px;box-sizing:border-box;padding:24px;background:#f5f6f8;overflow-y:auto;overflow-x:hidden;`;
     window.__r256MountBody({ agentId:'a1', messageId:'m-links', hostId:'h1', theme, text });
-  }, { theme:apple, items:linkItems, text:linkText });
+  }, { theme:apple, items:linkItems, text:linkText, width, height });
   await page.waitForSelector('[data-testid="chat-image-strip-item-2"] img');
   const before = await page.evaluate(() => ({
     strip: document.querySelectorAll('[data-testid="chat-image-strip"]').length,
     tiles: document.querySelectorAll('[data-testid^="chat-image-strip-item-"]').length,
+    tileRects: [...document.querySelectorAll('[data-testid^="chat-image-strip-item-"]')].map(e => { const b = e.getBoundingClientRect(); return { w:b.width, h:b.height }; }),
     inline: document.querySelectorAll('[data-testid^="chat-inline-image-"]').length,
     doc:[document.documentElement.clientWidth,document.documentElement.scrollWidth],
+    root:[document.getElementById('r208-root').clientWidth, document.getElementById('r208-root').scrollWidth],
     oldCalls:window.__R256_CALLS.filter(c => c.name === 'session-workbench.chat.message.image.read').map(c => c.input.index),
     readCalls:window.__R256_CALLS.filter(c => c.name === 'session-workbench.chat.session.image.read').length,
   }));
-  assert.equal(before.strip, 1); assert.equal(before.tiles, 3); assert.equal(before.inline, 0, 'pure local links stay links in Markdown, never inline big images');
-  assert.deepEqual(before.doc, [1280,1280]); assert.deepEqual(before.oldCalls, [0,1,2]);
+  assert.equal(before.strip, 1); assert.equal(before.tiles, 3); assert.equal(before.inline, 0, `${label}: pure local links stay links in Markdown, never inline big images`);
+  assert.deepEqual(before.doc, [width,width], `${label}: zero horizontal page overflow`); assert.equal(before.root[1] <= before.root[0] + 1, true, `${label}: root zero horizontal overflow ${JSON.stringify(before.root)}`);
+  assert.deepEqual(before.oldCalls, [0,1,2]);
+  // Production call shape carries NO explicit compact prop: mobile widths must auto-select 72×56; desktop stays 88×64.
+  const expectedTile = compact ? { w:72, h:56 } : { w:88, h:64 };
+  for (const tileRect of before.tileRects) assert.deepEqual({ w:Math.round(tileRect.w), h:Math.round(tileRect.h) }, expectedTile, `${label}: pure-link tile compact size auto-detected without explicit compact prop: ${JSON.stringify(before.tileRects)}`);
   await page.locator('[data-testid="chat-image-strip-item-0"]').click();
   await page.waitForSelector('[data-testid="qa-image-lightbox"]');
   await waitCounter('1 / 3');
@@ -354,18 +378,149 @@ await check('R256-EDGE-LINK-STRIP-DESKTOP 真实 Edge 1280x800：同条消息纯
     alt: document.querySelector('[data-testid="qa-image-lightbox-surface"] img')?.getAttribute('alt'),
     selected: document.querySelector('[data-testid="qa-image-lightbox-filmstrip-item-0"]')?.getAttribute('aria-selected'),
     reads: window.__R256_CALLS.filter(c => c.name === 'session-workbench.chat.session.image.read').length,
+    swipeControls: !!document.querySelector('[data-testid="qa-image-lightbox-swipe-controls"]'),
+    prevCount: document.querySelectorAll('[data-testid="qa-image-lightbox-prev"]').length,
+    nextCount: document.querySelectorAll('[data-testid="qa-image-lightbox-next"]').length,
+    prevOutsideControls: [...document.querySelectorAll('[data-testid="qa-image-lightbox-prev"]')].filter(e => !e.closest('[data-testid="qa-image-lightbox-controls"]')).length,
+    nextOutsideControls: [...document.querySelectorAll('[data-testid="qa-image-lightbox-next"]')].filter(e => !e.closest('[data-testid="qa-image-lightbox-controls"]')).length,
+    prevInCompactRow: document.querySelectorAll('[data-testid="qa-image-lightbox-swipe-controls"] [data-testid="qa-image-lightbox-prev"]').length,
+    nextInCompactRow: document.querySelectorAll('[data-testid="qa-image-lightbox-swipe-controls"] [data-testid="qa-image-lightbox-next"]').length,
+    prevRect: (() => { const e = document.querySelector('[data-testid="qa-image-lightbox-controls"] [data-testid="qa-image-lightbox-prev"]'); if (!e) return null; const b = e.getBoundingClientRect(); return { w:Math.round(b.width), h:Math.round(b.height), bottom:Math.round(b.bottom) }; })(),
+    controlsBottom: getComputedStyle(document.querySelector('[data-testid="qa-image-lightbox-controls"]')).bottom,
     doc:[document.documentElement.clientWidth,document.documentElement.scrollWidth],
   }));
   assert.equal(opened.alt, '链接一'); assert.equal(opened.selected, 'true');
-  assert.equal(opened.reads, 0, 'strip-loaded link images reused by gallery with zero extra READ RPC');
-  assert.deepEqual(opened.doc, [1280,1280]);
+  assert.equal(opened.reads, 0, `${label}: strip-loaded link images reused by gallery with zero extra READ RPC`);
+  assert.equal(opened.swipeControls, compact, `${label}: compact bottom prev/next row matches auto-compact (compact=${compact})`);
+  assert.equal(opened.prevOutsideControls, compact ? 0 : 1, `${label}: no floating side previous arrow on compact; desktop keeps one`);
+  assert.equal(opened.nextOutsideControls, compact ? 0 : 1, `${label}: no floating side next arrow on compact; desktop keeps one`);
+  assert.equal(opened.prevCount, 1, `${label}: exactly one previous control`); assert.equal(opened.nextCount, 1, `${label}: exactly one next control`);
+  assert.equal(opened.prevInCompactRow, compact ? 1 : 0, `${label}: compact prev control lives in the bottom compact row`);
+  assert.equal(opened.nextInCompactRow, compact ? 1 : 0, `${label}: compact next control lives in the bottom compact row`);
+  if (compact) {
+    assert.equal(opened.controlsBottom, '16px', `${label}: compact Web controls use 16px bottom inset`);
+    assert.ok(opened.prevRect && opened.prevRect.w >= 44 && opened.prevRect.h >= 44, `${label}: compact bottom prev tap target >=44x44: ${JSON.stringify(opened.prevRect)}`);
+    await page.screenshot({ path: join(evidenceDir, `r256-link-strip-${label}.png`) });
+  } else {
+    assert.equal(opened.controlsBottom, '24px', `${label}: desktop controls keep 24px bottom inset`);
+  }
+  assert.deepEqual(opened.doc, [width,width], `${label}: zero horizontal overflow with lightbox open`);
   await page.locator('[data-testid="qa-image-lightbox-filmstrip-item-2"]').click();
   await waitCounter('3 / 3');
   await page.waitForFunction(() => document.querySelector('[data-testid="qa-image-lightbox-surface"] img')?.getAttribute('alt') === '链接三');
   const jumped = await page.evaluate(() => ({ selected:document.querySelector('[data-testid="qa-image-lightbox-filmstrip-item-2"]')?.getAttribute('aria-selected'), prev:document.querySelector('[data-testid="qa-image-lightbox-filmstrip-item-0"]')?.getAttribute('aria-selected'), doc:[document.documentElement.clientWidth,document.documentElement.scrollWidth] }));
-  assert.equal(jumped.selected, 'true'); assert.equal(jumped.prev, 'false'); assert.deepEqual(jumped.doc, [1280,1280]);
+  assert.equal(jumped.selected, 'true'); assert.equal(jumped.prev, 'false'); assert.deepEqual(jumped.doc, [width,width]);
   await page.locator('[data-testid="qa-image-preview-close"]').click();
   await page.waitForFunction(() => !document.querySelector('[data-testid="qa-image-lightbox"]'));
+}
+await check('R256-EDGE-LINK-STRIP-DESKTOP 真实 Edge 1280x800：同条消息纯本地链接聚成一横排缩略图且不拆 Markdown，点击缩略图进入同一多图灯箱+filmstrip，已缓存链接零额外 READ RPC，零横向溢出', async () => {
+  await runR256LinkStrip({ width:1280, height:800, label:'desktop-1280', compact:false });
+});
+await check('R256-r2-MF03-EDGE-LINK-STRIP-MOBILE-390 真实 Edge 390x844 生产形态不传 compact：纯链接瓦片自动 72×56，点击缩略图进入紧凑底栏灯箱（含 ‹/› 按钮、无左右悬浮箭头、零额外 READ、零横向溢出）', async () => {
+  await runR256LinkStrip({ width:390, height:844, label:'mobile-390', compact:true });
+});
+await check('R256-r2-MF03-EDGE-LINK-STRIP-MOBILE-320 真实 Edge 320x720 生产形态不传 compact：纯链接瓦片自动 72×56，窄屏紧凑底栏含 ‹/› 按钮、无左右悬浮箭头、零额外 READ、零横向溢出', async () => {
+  await runR256LinkStrip({ width:320, height:720, label:'mobile-320', compact:true });
+});
+
+async function runR256PortraitCaption({ width, height, label }) {
+  await page.setViewportSize({ width, height });
+  const portraitItems = [
+    { kind:'assistant', messageId:'m-portrait', index:0, alt:'竖图一', fileName:'portrait.png' },
+    { kind:'assistant', messageId:'m-portrait', index:1, alt:'竖图二', fileName:'portrait-b.png' },
+    { kind:'assistant', messageId:'m-portrait', index:2, alt:'竖图三', fileName:'portrait-c.png' },
+  ];
+  const portraitText = '竖长原图说明：\n![竖图一](C:/稿/portrait.png)\n![竖图二](C:/稿/portrait-b.png)';
+  await page.evaluate(({ theme, items, text, width, height, portrait }) => {
+    window.__r256ResetCache?.(); window.__R256_CALLS = [];
+    window.__R256_RESPOND = async (name, input) => {
+      window.__R256_CALLS.push({ name, input });
+      if (name === 'session-workbench.chat.session.images.list') return { ok:true, items, truncated:false };
+      if (name === 'session-workbench.chat.message.image.read' || name === 'session-workbench.chat.session.image.read') return { ok:true, mime:'image/png', byteLength:700, base64:portrait };
+      return { ok:false, code:'NOT_FOUND' };
+    };
+    document.body.innerHTML = '<div id="r208-root"></div>';
+    window.scrollTo(0, 0);
+    const el = document.getElementById('r208-root'); el.style.cssText = `width:${width}px;height:${height}px;box-sizing:border-box;padding:24px;background:#f5f6f8;overflow-y:auto;overflow-x:hidden;`;
+    window.__r256MountBody({ agentId:'a1', messageId:'m-portrait', hostId:'h1', theme, text });
+  }, { theme:apple, items:portraitItems, text:portraitText, width, height, portrait:portraitBase64 });
+  await page.waitForSelector('[data-testid="chat-inline-image-0"] img');
+  await page.waitForSelector('[data-testid="chat-inline-image-1"] img');
+  await page.locator('[data-testid="chat-inline-image-0"]').click();
+  await page.waitForSelector('[data-testid="qa-image-lightbox"]');
+  await waitCounter('1 / 3');
+  await page.waitForSelector('[data-testid="qa-image-lightbox-filmstrip-item-2"] img');
+  await page.waitForFunction(() => {
+    const img = document.querySelector('[data-testid="qa-image-lightbox-surface"] img');
+    return img && img.complete && img.naturalWidth === 100 && img.naturalHeight === 400 && !document.querySelector('[data-testid="qa-image-lightbox-loading"]');
+  });
+  const geo = await page.evaluate(() => {
+    const r = e => { const b = e.getBoundingClientRect(); return { left:b.left, top:b.top, right:b.right, bottom:b.bottom, width:b.width, height:b.height }; };
+    const img = document.querySelector('[data-testid="qa-image-lightbox-surface"] img');
+    const captionEl = document.querySelector('[data-testid="qa-image-lightbox-caption"]');
+    const filmstripEl = document.querySelector('[data-testid="qa-image-lightbox-filmstrip"]');
+    const controlsEl = document.querySelector('[data-testid="qa-image-lightbox-controls"]');
+    const zoomRowEl = document.querySelector('[data-testid="qa-image-lightbox-zoom-controls"]');
+    const scrollEl = document.querySelector('[data-testid="qa-image-lightbox-scroll"]');
+    const box = r(img);
+    const nw = img.naturalWidth, nh = img.naturalHeight;
+    let draw = { ...box };
+    if (nw > 0 && nh > 0) {
+      const imageAspect = nw / nh, boxAspect = box.width / box.height;
+      let drawW, drawH;
+      if (imageAspect > boxAspect) { drawW = box.width; drawH = box.width / imageAspect; } else { drawH = box.height; drawW = box.height * imageAspect; }
+      const left = box.left + (box.width - drawW) / 2, top = box.top + (box.height - drawH) / 2;
+      draw = { left, top, right: left + drawW, bottom: top + drawH, width: drawW, height: drawH };
+    }
+    const cap = r(captionEl), film = r(filmstripEl), controls = r(controlsEl), zoomRow = r(zoomRowEl);
+    const overlap = (a, b) => {
+      const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+      const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      return { w, h, area: w * h };
+    };
+    const rootEl = document.getElementById('r208-root');
+    const controlsStyle = getComputedStyle(controlsEl);
+    return {
+      natural: [nw, nh], draw, caption: cap, film, controls, zoomRow,
+      captionFilm: overlap(cap, film), filmControls: overlap(film, zoomRow), captionControls: overlap(cap, controls),
+      imageCaptionRawBox: overlap(draw, cap),
+      captionText: captionEl.textContent,
+      doc: [document.documentElement.clientWidth, document.documentElement.scrollWidth],
+      root: [rootEl.clientWidth, rootEl.scrollWidth],
+      scrollPaddingBottom: getComputedStyle(scrollEl.firstElementChild ?? scrollEl).paddingBottom,
+      swipeControls: !!document.querySelector('[data-testid="qa-image-lightbox-swipe-controls"]'),
+      pointers: [...document.querySelectorAll('[data-testid="qa-image-lightbox-prev"],[data-testid="qa-image-lightbox-next"]')].length,
+      prevOutside: [...document.querySelectorAll('[data-testid="qa-image-lightbox-prev"]')].filter(e => !e.closest('[data-testid="qa-image-lightbox-controls"]')).length,
+      controlsBottom: controlsStyle.bottom,
+      zoomButtons: [...document.querySelectorAll('[data-testid="qa-image-lightbox-zoom-controls"] [role="button"]')].map(e => { const b = e.getBoundingClientRect(); return { w:Math.round(b.width), h:Math.round(b.height), top:Math.round(b.top), bottom:Math.round(b.bottom) }; }),
+    };
+  });
+  assert.deepEqual(geo.natural, [100,400], `${label}: real 100×400 portrait PNG decoded`);
+  assert.equal(geo.captionText, 'portrait.png');
+  assert.ok(geo.draw.height > 200 && geo.draw.width > 0, `${label}: portrait draw box measured with real natural aspect: ${JSON.stringify(geo.draw)}`);
+  assert.equal(geo.imageCaptionRawBox.area, 0, `${label}: portrait draw box × caption overlap area must be strictly 0: ${JSON.stringify(geo.imageCaptionRawBox)}`);
+  assert.equal(geo.captionFilm.area, 0, `${label}: caption↑filmstrip overlap must be exactly 0: ${JSON.stringify(geo.captionFilm)}`);
+  assert.equal(geo.filmControls.area, 0, `${label}: filmstrip↑controls overlap must be exactly 0: ${JSON.stringify(geo.filmControls)}`);
+  assert.equal(geo.captionControls.area, 0, `${label}: caption↑controls overlap must be exactly 0`);
+  assert.ok(geo.draw.bottom <= geo.caption.top + 0.6, `${label}: 100×400 bitmap draw box bottom (${geo.draw.bottom}) must sit above caption top (${geo.caption.top}); overlap=${JSON.stringify(geo.imageCaptionRawBox)}`);
+  assert.deepEqual(geo.doc, [width,width], `${label}: zero horizontal page overflow`);
+  assert.equal(geo.root[1] <= geo.root[0] + 1, true, `${label}: root zero horizontal overflow`);
+  assert.equal(geo.swipeControls, width < 600, `${label}: compact controls auto-detected on narrow viewport`);
+  assert.equal(geo.prevOutside, width < 600 ? 0 : 1, `${label}: compact hides floating side arrow; desktop keeps exactly one`);
+  const minControlTap = width < 600 ? 44 : 40;
+  for (const button of geo.zoomButtons) assert.ok(button.w >= minControlTap && button.h >= minControlTap, `${label}: bottom control tap target >=${minControlTap}: ${JSON.stringify(button)}`);
+  await page.screenshot({ path: join(evidenceDir, `r256-portrait-caption-${label}.png`) });
+  await page.locator('[data-testid="qa-image-preview-close"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="qa-image-lightbox"]'));
+}
+await check('R256-r2-MF04-EDGE-PORTRAIT-CAPTION-DESKTOP 真实 Edge 1280x800：100×400 竖长 PNG 的绘制框底边在 caption 上方零交叠，caption–filmstrip–底栏互不重叠，零横向溢出', async () => {
+  await runR256PortraitCaption({ width:1280, height:800, label:'desktop-1280' });
+});
+await check('R256-r2-MF04-EDGE-PORTRAIT-CAPTION-MOBILE-390 真实 Edge 390x844：100×400 竖长 PNG 紧凑底栏，caption 完整占位纳入 Web 底部 padding，绘制框与 caption 交叠面积为 0，零横向溢出', async () => {
+  await runR256PortraitCaption({ width:390, height:844, label:'mobile-390' });
+});
+await check('R256-r2-MF04-EDGE-PORTRAIT-CAPTION-MOBILE-320 真实 Edge 320x720：100×400 竖长 PNG 窄屏紧凑底栏，caption/胶片/控制按钮零重叠，绘制框与 caption 交叠面积为 0，零横向溢出', async () => {
+  await runR256PortraitCaption({ width:320, height:720, label:'mobile-320' });
 });
 
 console.log(JSON.stringify({ edge:true, checks:count, failures:failures.length, evidenceDir, errors }, null, 2));

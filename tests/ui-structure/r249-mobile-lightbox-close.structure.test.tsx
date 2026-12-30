@@ -88,9 +88,10 @@ describe("R249 手机原生灯箱结构", () => {
       { name: "iOS 宿主 layout top=0 必须回落 62（不回落 0）", platform: "ios", compact: true, extra: { layout: { safeAreaInsets: { top: 0 } } }, top: 74, pad: 126 },
       { name: "iOS 宿主 layout 异常值 NaN 回落 62", platform: "ios", compact: true, extra: { layout: { safeAreaInsets: { top: NaN } } }, top: 74, pad: 126 },
       { name: "iOS 显式 safeAreaTop=59 优先（59+12=71）", platform: "ios", compact: true, extra: { safeAreaTop: 59, layout: { safeAreaInsets: { top: 80 } } }, top: 71, pad: 123 },
-      { name: "Android 默认兜底 36+12=48", platform: "android", compact: true, extra: {}, top: 48, pad: 100 },
-      { name: "Android 宿主 StatusBar.currentHeight=44（44+12=56）", platform: "android", compact: true, extra: { rnStatusBarHeight: 44 }, top: 56, pad: 108 },
-      { name: "Android 显式 safeAreaTop=24（24+12=36）", platform: "android", compact: true, extra: { safeAreaTop: 24 }, top: 36, pad: 88 },
+      // R256 r2 MF-04: native compact single caption occupancy = captionBottom(34+44+16=94) + reserved caption height(>=28) = 122pt.
+      { name: "Android 默认兜底 36+12=48", platform: "android", compact: true, extra: {}, top: 48, pad: 122 },
+      { name: "Android 宿主 StatusBar.currentHeight=44（44+12=56）", platform: "android", compact: true, extra: { rnStatusBarHeight: 44 }, top: 56, pad: 122 },
+      { name: "Android 显式 safeAreaTop=24（24+12=36）", platform: "android", compact: true, extra: { safeAreaTop: 24 }, top: 36, pad: 122 },
     ] as const;
     for (const s of compactScenarios) {
       removeStatusBar();
@@ -168,13 +169,17 @@ describe("R249 手机原生灯箱结构", () => {
         const controlsBottom = Number(flatStyle(controls).bottom);
         const controlHeight = 44;
         expect(controlsBottom, `${s.name} 底部控制栏仍避让 Home Indicator`).toBe(34);
-        const bottomBarOccupancy = controlsBottom + controlHeight + 8;
-        expect(bottomBarOccupancy, `${s.name} 底栏占位 = 34 + 44 + 8 = 86pt`).toBe(86);
+        const controlsChromeOccupancy = controlsBottom + controlHeight + 8;
+        expect(controlsChromeOccupancy, `${s.name} 底栏 chrome 占位 = 34 + 44 + 8 = 86pt`).toBe(86);
+        const captionBottom = controlsBottom + controlHeight + 16;
+        const bottomBarOccupancy = Math.max(controlsChromeOccupancy, captionBottom + 28);
+        expect(captionBottom, `${s.name} caption 距底 = 34 + 44 + 16 = 94pt`).toBe(94);
+        expect(bottomBarOccupancy, `${s.name} 含 caption 自身占位 max(86, 94+28) = 122pt`).toBe(122);
         const contentStyle = one(root, "qa-image-lightbox-scroll").props.contentContainerStyle;
         expect(contentStyle.paddingBottom, `${s.name} paddingBottom 不得低于底栏占位 86pt，避免舞台与 78pt 高底栏重叠`).toBeGreaterThanOrEqual(bottomBarOccupancy);
         expect(contentStyle.paddingTop, `${s.name} paddingTop 对称同步提升`).toBe(contentStyle.paddingBottom);
-        expect([contentStyle.paddingTop, contentStyle.paddingBottom], `${s.name} 上下均为 max(12, closeTop+44+8, controlsBottom+44+8)=86pt`).toEqual([86, 86]);
-        // 顶部关闭 44×44 仍有 8pt 余量：safeAreaTop=0 时 12+44+8=64 小于底栏占位 86，因此由底栏占位决定。
+        expect([contentStyle.paddingTop, contentStyle.paddingBottom], `${s.name} 上下均为 max(12, closeTop+44+8, 含caption底栏占位122)=122pt`).toEqual([122, 122]);
+        // 顶部关闭 44×44 仍有 8pt 余量：safeAreaTop=0 时 12+44+8=64、顶部关闭占位最高72，均小于含 caption 底栏占位 122。
         expect(Number(contentStyle.paddingTop), `${s.name} 仍不小于顶部关闭避让 ${s.closeTop + 44 + 8}`).toBeGreaterThanOrEqual(s.closeTop + 44 + 8);
         assertCleanStructure(r.toJSON());
       } finally {
@@ -207,11 +212,12 @@ describe("R249 手机原生灯箱结构", () => {
     }
   });
 
-  test("R249 结构：桌面/Web 零回归——关闭保持 18px（Web 紧凑 12px），底部栏严格 3 键无拇指关闭，内边距维持原值", async () => {
+  test("R249 结构：桌面/Web 零回归——关闭保持 18px（Web 紧凑 12px），底部栏严格 3 键无拇指关闭，caption 自身占位纳入 MF-04 底部 padding", async () => {
     for (const s of [
-      { name: "桌面/Web 常规", platform: "web", compact: false, top: 18, right: 24, controlsBottom: 24, padTop: 24, padBottom: 76 },
-      { name: "Web 紧凑", platform: "web", compact: true, top: 12, right: 12, controlsBottom: 16, padTop: 12, padBottom: 12 },
-      { name: "desktop 显式平台", platform: "desktop", compact: false, top: 18, right: 24, controlsBottom: 24, padTop: 24, padBottom: 76 },
+      // R256 r2 MF-04: Web bottom padding also reserves the caption's own line height + spacing (desktop 24+40+14+28=106, compact 16+44+16+28=104).
+      { name: "桌面/Web 常规", platform: "web", compact: false, top: 18, right: 24, controlsBottom: 24, padTop: 24, padBottom: 106 },
+      { name: "Web 紧凑", platform: "web", compact: true, top: 12, right: 12, controlsBottom: 16, padTop: 12, padBottom: 104 },
+      { name: "desktop 显式平台", platform: "desktop", compact: false, top: 18, right: 24, controlsBottom: 24, padTop: 24, padBottom: 106 },
     ] as const) {
       const onClose = vi.fn();
       const r = await renderStructure(h(QaImageLightbox, { uri: URI, alt: "R249 Web", theme, compact: s.compact, platform: s.platform, onClose, layout: { safeAreaInsets: { top: 59 } } } as any));
