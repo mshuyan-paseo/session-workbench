@@ -4170,7 +4170,7 @@
   - `tests/annotations/server.test.ts` :: `R235-r2 D-C3 mutable updated_at keyset walk must not skip archived row 201 moved ahead of cursor`
   - `tests/annotations/server.test.ts` :: `R235-r2 S-C2 incomplete missing-cursor walk does not latch swept: a later state RPC retries and completes cleanup`
   - `tests/shared/r235-r2-sdk-and-retired-logger.test.ts` :: `R235-r2 S-C3 退役 local-daemon-connection.ts：文件已删除，生产/在役测试零引用，脱敏母版与向量校验保留`
-  - `tests/shared/r235-r2-sdk-and-retired-logger.test.ts` :: `R235-r2 D-B3 SDK 精确对齐 0.23.1：package.json、全部 @getpaseo/* 锁条目与已安装包版本一致，version 仍 0.9.1`
+  - `tests/shared/r235-r2-sdk-and-retired-logger.test.ts` :: `R235-r2 D-B3 SDK 精确对齐 0.23.1：package.json、全部 @getpaseo/* 锁条目与已安装包版本一致，version 为合法 semver 且跨发版 bump 一致`
   - `tests/qa/r235-r3-pagination-pageinfo.test.ts` :: `R235-r3 F-R2-01 enumerateAllAgents 严格校验 pageInfo：missing/null/数组/缺 hasMore/字符串 hasMore 均 invalid_page 且零半截条目泄漏`
   - `tests/qa/r235-r3-pagination-pageinfo.test.ts` :: `R235-r3 F-R2-01 evaluateRemoteWait 对畸形 pageInfo fail-closed：不得把半截列表当完整并漏判远端等待`
   - `tests/qa/r235-r3-pagination-pageinfo.test.ts` :: `R235-r3 F-R2-01 probeRequirementChildren 对畸形 pageInfo fail-closed：localComplete=false 且零半截子会话`
