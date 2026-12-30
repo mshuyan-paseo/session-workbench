@@ -195,13 +195,13 @@ test("R191 原生紧凑缩放栏常驻：iOS/Android 均有 −/百分比/＋，
       expect(percentOf(root)).toBe("100%");
       expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
 
-      // 原生图片舞台不是全屏 Pressable，只有控制栏三个按钮 + 右上角关闭按钮可用。
+      // 原生图片舞台不是全屏 Pressable；R249 起控制栏为三个缩放按钮 + 仅原生紧凑渲染的底部拇指关闭，右上角关闭仍独立存在。
       const surface = one(root, "qa-image-lightbox-surface");
       expect(surface.type).not.toBe("Pressable");
       expect(surface.props.onPress).toBeUndefined();
       const pressables = root.findAll((n: any) => n.type === "Pressable");
       expect(pressables.map((n: any) => n.props.testID).sort()).toEqual([
-        "qa-image-lightbox-zoom-in", "qa-image-lightbox-zoom-out", "qa-image-lightbox-zoom-reset", "qa-image-preview-close",
+        "qa-image-lightbox-bottom-close", "qa-image-lightbox-zoom-in", "qa-image-lightbox-zoom-out", "qa-image-lightbox-zoom-reset", "qa-image-preview-close",
       ]);
       assertCleanStructure(r.toJSON());
       await unmountStructure(r);

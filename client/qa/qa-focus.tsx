@@ -1221,6 +1221,7 @@ function QaLegacyFocusScreen({ params, theme, layout, host, navigation, runtime 
           {...(preview.fileName ? { fileName: preview.fileName } : {})}
           theme={theme}
           compact={compact}
+          layout={layout}
           onClose={() => setPreview(null)}
         />
       ) : null}

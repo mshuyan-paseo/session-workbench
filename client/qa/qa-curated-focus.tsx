@@ -2381,7 +2381,7 @@ export function QaCuratedFocusScreen({ params, theme, layout, host, navigation, 
       </View>
 
       {preview ? (
-        <QaImageLightbox uri={preview.uri} alt={preview.alt} {...(preview.fileName ? { fileName: preview.fileName } : {})} theme={theme} compact={compact} onClose={() => setPreview(null)} />
+        <QaImageLightbox uri={preview.uri} alt={preview.alt} {...(preview.fileName ? { fileName: preview.fileName } : {})} theme={theme} compact={compact} layout={layout} onClose={() => setPreview(null)} />
       ) : null}
       {composerSheetEnabled ? (
         <QaComposerSheet

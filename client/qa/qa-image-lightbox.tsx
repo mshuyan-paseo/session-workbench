@@ -28,6 +28,15 @@ export const QA_IMAGE_ZOOM_STEP = 0.25;
 export const QA_IMAGE_DOUBLE_TAP_WINDOW_MS = 300;
 /** 手机原生紧凑控制栏距底部的安全留白（覆盖 iPhone Home Indicator 34pt）。 */
 export const QA_IMAGE_NATIVE_COMPACT_BOTTOM_INSET = 34;
+/**
+ * R249 顶部安全区：iPhone 灵动岛约 59pt、刘海 47pt、经典 20pt，原生 iOS 宿主未给出 layout 时必须
+ * 以 62pt（59+3pt 余量）兜底，绝不可回落到 0 让 44×44 关闭按钮顶进状态栏/电量图标。
+ */
+export const QA_IMAGE_NATIVE_IOS_TOP_INSET_FALLBACK = 62;
+/** 原生 Android 宿主既无 layout 也无 StatusBar.currentHeight 时的状态栏兜底高度。 */
+export const QA_IMAGE_NATIVE_ANDROID_TOP_INSET_FALLBACK = 36;
+/** 任何来源的顶部安全区结果都钳制在该上限内，避免异常宿主值把关闭按钮推出屏幕。 */
+export const QA_IMAGE_MAX_TOP_SAFE_AREA_INSET = 120;
 /** 每 100px（一个普通滚轮刻度）的缩放增量。 */
 const WHEEL_ZOOM_PER_100_PX = 0.25;
 const WHEEL_LINE_PX = 33;
@@ -71,6 +80,83 @@ export function toggleDoubleTapZoom(current: number): number {
 /** 无障碍百分比展示：四舍五入到整数百分比，范围恒为 100%–400%。 */
 export function formatZoomPercent(zoom: number): string {
   return `${Math.round(clampZoom(zoom) * 100)}%`;
+}
+
+export interface QaImageLightboxTopInsetInput {
+  /** 仅 ios/android 视为原生；Web/桌面/未知平台恒为 0。 */
+  platform?: string | null;
+  /** 宿主显式给出的顶部安全区（如 Paseo layout 映射值）；有限非负数优先，0 合法。 */
+  safeAreaTop?: number;
+  /** 宿主 layout 对象：安全提取 layout.safeAreaInsets?.top ?? layout.insets?.top。 */
+  layout?: unknown;
+  /** Android 状态栏高度；缺省读取 ReactNative.StatusBar.currentHeight。 */
+  statusBarHeight?: number | null;
+}
+
+function finiteNonNegativeInset(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function clampTopSafeAreaInset(value: number): number {
+  if (value <= 0) return 0;
+  if (value >= QA_IMAGE_MAX_TOP_SAFE_AREA_INSET) return QA_IMAGE_MAX_TOP_SAFE_AREA_INSET;
+  return value;
+}
+
+function readNativeStatusBarHeight(): unknown {
+  try {
+    return (ReactNative as any)?.StatusBar?.currentHeight;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 从宿主 layout 安全提取顶部安全区：`layout.safeAreaInsets?.top ?? layout.insets?.top`。
+ * 仅接受有限 number 且 >= 0，结果钳制 [0, QA_IMAGE_MAX_TOP_SAFE_AREA_INSET]；其余（缺失、0 以下、
+ * NaN/Infinity、字符串、异常 getter/Proxy）一律返回 null，绝不抛错污染渲染。
+ */
+export function extractLayoutSafeAreaTop(layout: unknown): number | null {
+  try {
+    if (!layout || typeof layout !== "object") return null;
+    const source = layout as { safeAreaInsets?: { top?: unknown }; insets?: { top?: unknown } };
+    const raw = source.safeAreaInsets?.top ?? source.insets?.top;
+    const value = finiteNonNegativeInset(raw);
+    return value === null ? null : clampTopSafeAreaInset(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 灯箱顶部安全区解析（纯函数）：
+ * - Web/桌面/未知平台恒 0，保持原样零回归；
+ * - 原生 iOS：显式有限 safeAreaTop>=0 > layout 正安全区 > 62pt 兜底（layout 缺失/0/异常绝不回落 0）；
+ * - 原生 Android：显式有限 safeAreaTop>=0 > layout 正安全区 > 正数有限 statusBarHeight（缺省读取
+ *   ReactNative.StatusBar.currentHeight）> 36pt 兜底。所有结果钳制 [0,120]。
+ */
+export function resolveLightboxTopInset({ platform, safeAreaTop, layout, statusBarHeight }: QaImageLightboxTopInsetInput): number {
+  const platformName = typeof platform === "string" ? platform.toLowerCase() : "";
+  if (platformName !== "ios" && platformName !== "android") return 0;
+  const explicit = finiteNonNegativeInset(safeAreaTop);
+  if (explicit !== null) return clampTopSafeAreaInset(explicit);
+  const fromLayout = extractLayoutSafeAreaTop(layout);
+  if (fromLayout !== null && fromLayout > 0) return fromLayout;
+  if (platformName === "ios") return QA_IMAGE_NATIVE_IOS_TOP_INSET_FALLBACK;
+  const rawStatusBarHeight = statusBarHeight === undefined || statusBarHeight === null ? readNativeStatusBarHeight() : statusBarHeight;
+  if (typeof rawStatusBarHeight === "number" && Number.isFinite(rawStatusBarHeight) && rawStatusBarHeight > 0) {
+    return clampTopSafeAreaInset(rawStatusBarHeight);
+  }
+  return QA_IMAGE_NATIVE_ANDROID_TOP_INSET_FALLBACK;
+}
+
+export interface QaImageLightboxCloseTopInput extends QaImageLightboxTopInsetInput {
+  compact?: boolean;
+}
+
+/** 右上角关闭按钮 top = 顶部安全区 +（紧凑 12 / 常规 18）。 */
+export function resolveLightboxCloseTop(input: QaImageLightboxCloseTopInput): number {
+  return resolveLightboxTopInset(input) + (input.compact ? 12 : 18);
 }
 
 export interface QaImagePan {
@@ -158,6 +244,10 @@ export interface QaImageLightboxProps {
   theme: PluginTheme;
   compact?: boolean;
   onClose: () => void;
+  /** R249 宿主 layout（可含 safeAreaInsets/insets）；透传给纯函数避让顶部状态栏。 */
+  layout?: unknown;
+  /** R249 宿主显式映射的顶部安全区（pt）；有限非负数优先于 layout。 */
+  safeAreaTop?: number;
   /** 仅测试注入；默认读取 ReactNative.Platform.OS（web 为 Web/桌面，ios/android 为原生）。 */
   platform?: string | null;
 }
@@ -167,7 +257,7 @@ interface PinToken {
   active: boolean;
 }
 
-export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, platform }: QaImageLightboxProps) {
+export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, platform, layout, safeAreaTop }: QaImageLightboxProps) {
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
@@ -176,6 +266,8 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
     : ((ReactNative as any)?.Platform?.OS as string | undefined);
   const platformName = typeof rawPlatform === "string" ? rawPlatform.toLowerCase() : "web";
   const nativeMode = platformName === "ios" || platformName === "android";
+  // R249：右上角关闭按钮与内容区顶部留白共用同一安全区解析，Web/桌面仍为 0。
+  const closeTop = resolveLightboxCloseTop({ platform: platformName, safeAreaTop, layout, compact });
 
   const [zoom, setZoomState] = useState<number>(QA_IMAGE_MIN_ZOOM);
   const zoomRef = useRef<number>(QA_IMAGE_MIN_ZOOM);
@@ -503,6 +595,10 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const controlHeight = compact ? 44 : 40;
   const controlsBottom = compact ? (nativeMode ? QA_IMAGE_NATIVE_COMPACT_BOTTOM_INSET : 16) : 24;
   const captionBottom = controlsBottom + controlHeight + (compact ? 16 : 14);
+  // R249：原生上下对称留白，至少让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外；
+  // Web/桌面继续沿用既有顶部/底部内边距，不改动任何缩放/平移/捏合几何。
+  const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8) : (compact ? 12 : 24);
+  const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (compact ? 12 : 76);
 
   const rootWebProps: Record<string, any> = nativeMode
     ? {}
@@ -533,7 +629,7 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
         <ScrollView
           testID="qa-image-lightbox-scroll"
           style={{ flex: 1, width: "100%", height: "100%" }}
-          contentContainerStyle={{ flexGrow: 1, justifyContent: "center", alignItems: "center", padding: compact ? 12 : 24, paddingBottom: compact ? 12 : 76 }}
+          contentContainerStyle={{ flexGrow: 1, justifyContent: "center", alignItems: "center", padding: compact ? 12 : 24, paddingTop: scrollPaddingTop, paddingBottom: scrollPaddingBottom }}
           minimumZoomScale={QA_IMAGE_MIN_ZOOM}
           maximumZoomScale={QA_IMAGE_MAX_ZOOM}
           bouncesZoom
@@ -622,10 +718,21 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
           >
             <Text style={{ color: atMax ? c.foregroundMuted : c.foreground, fontSize: 20, lineHeight: 24 }}>＋</Text>
           </Pressable>
+          {nativeMode && compact ? (
+            <Pressable
+              testID="qa-image-lightbox-bottom-close"
+              accessibilityRole="button"
+              accessibilityLabel="关闭"
+              onPress={handleClose}
+              style={{ ...controlStyle, marginLeft: 4 }}
+            >
+              <Text style={{ color: c.foreground, fontSize: 22, lineHeight: 26 }}>×</Text>
+            </Pressable>
+          ) : null}
         </View>
       </View>
 
-      <View testID="qa-image-lightbox-close" style={{ position: "absolute", top: compact ? 12 : 18, right: compact ? 12 : 24, zIndex: 104, width: 44, height: 44 }}>
+      <View testID="qa-image-lightbox-close" style={{ position: "absolute", top: closeTop, right: compact ? 12 : 24, zIndex: 104, width: 44, height: 44 }}>
         <Pressable
           testID="qa-image-preview-close"
           accessibilityRole="button"
