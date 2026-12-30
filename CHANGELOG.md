@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.2（2026-12-30）
 
 ### R242 单选/多选卡片支持零勾选仅填写补充说明直接提交 + R243 需求行首轻量编号与「等 Rxxx」副行带目标标题（`session-workbench` `v0.9.3` 批次 `sw-0.9.3`，隔离仓 `artifacts/work-sw-093/repo`，分支 `feat/sw-093-choice-note-and-req-id`，基线 `origin/feat/r235-qa-mark-gate = 907f9355fb6c122d4e46bb60dd73ff8653e0d53e`，版本保持 `0.9.1`，仅推功能分支，不发版/不打 tag/不改 `scripts/**`/共享脱敏母版/向量/`package.json`/`package-lock.json`/`paseo-plugin.json`）
 
