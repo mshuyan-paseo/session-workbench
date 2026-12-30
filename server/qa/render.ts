@@ -3,7 +3,9 @@ import type { QaRenderedBlock, QaRenderedRound } from "../../shared/qa-contract.
 import { collectQaMarkdownImageAnalysis, readablePlaceholderAlt, type QaMarkdownImageOccurrence } from "../../shared/chat-image-strip.ts";
 import { decodeWorkspaceLocalImageDestination, isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
-import { scanLegacyResidualDefinitions, scanLegacyResidualLocalLinks, scanLegacyResidualMarkdownImages } from "./render-legacy-safety.ts";
+import {
+  scanLegacyResidualAutolinks, scanLegacyResidualDefinitions, scanLegacyResidualLocalLinks, scanLegacyResidualMarkdownImages,
+} from "./render-legacy-safety.ts";
 
 /**
  * 服务端原文 → 客户端展示块（纯函数）。
@@ -280,20 +282,41 @@ function appendImageBlock(
 
 type QaBodyEvent =
   | { start: number; end: number; kind: "inline_image"; occurrence: QaMarkdownImageOccurrence }
-  | { start: number; end: number; kind: "strip_image"; occurrence: QaMarkdownImageOccurrence; text: string }
   | { start: number; end: number; kind: "plain_link"; occurrence: QaMarkdownImageOccurrence; text: string }
   | { start: number; end: number; kind: "plain_text"; text: string }
   | { start: number; end: number; kind: "placeholder"; text: string }
   | { start: number; end: number; kind: "definition" };
+
+interface QaBodyAnalysis {
+  readonly events: readonly QaBodyEvent[];
+  /**
+   * R257 r2 / R1-M5: strip candidates are completely decoupled from body-replacement events.
+   * Every eligible non-htmlOpaque nested image (including EVERY inner image of a multi-image link
+   * wrapper) and every eligible pure local raster link appears here once in document order.
+   */
+  readonly stripOccurrences: readonly QaMarkdownImageOccurrence[];
+}
+
+function mergeRangeList(ranges: readonly { readonly start: number; readonly end: number }[]): { start: number; end: number }[] {
+  const sorted = ranges.filter(r => r.end > r.start).map(r => ({ start: r.start, end: r.end })).sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const range of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  return merged;
+}
 
 /**
  * R257: one AST analysis produces in-place text substitutions plus the only block-splitting events
  * (promotable top-level inline local images). Everything else is merged inline into one Markdown
  * text block so lists/tables/blockquotes never break apart.
  */
-function buildQaBodyEvents(raw: string): QaBodyEvent[] {
+function buildQaBodyAnalysis(raw: string): QaBodyAnalysis {
   const analysis = collectQaMarkdownImageAnalysis(raw);
   const events: QaBodyEvent[] = [];
+  const stripOccurrences: QaMarkdownImageOccurrence[] = [];
   for (const range of analysis.definitions) events.push({ start: range.start, end: range.end, kind: "definition" });
   const seenWrapperRanges = new Set<string>();
   for (const occ of analysis.occurrences) {
@@ -302,27 +325,26 @@ function buildQaBodyEvents(raw: string): QaBodyEvent[] {
     if (typeof start !== "number" || typeof end !== "number" || end <= start) continue;
     if (occ.kind === "link") {
       events.push({ start, end, kind: "plain_link", occurrence: occ, text: occ.alt.length > 0 ? occ.alt : "链接" });
+      if (!occ.htmlOpaque) stripOccurrences.push(occ);
       continue;
     }
     // Inline image occurrence.
     if (occ.linkWrapper) {
+      // R1-M5: decouple candidate collection from the single wrapper replacement event; every
+      // eligible inner local image joins the strip in document order, even when another inner image
+      // (remote or local) already produced the wrapper's one-time placeholder text.
+      if (occ.eligible && !occ.htmlOpaque) stripOccurrences.push(occ);
       const wrapperKey = `${occ.linkWrapper.start}:${occ.linkWrapper.end}`;
       if (seenWrapperRanges.has(wrapperKey)) continue;
       seenWrapperRanges.add(wrapperKey);
-      const safeNested = occ.eligible && !occ.htmlOpaque;
-      events.push(safeNested
-        ? { start: occ.linkWrapper.start, end: occ.linkWrapper.end, kind: "strip_image", occurrence: occ, text: occ.linkWrapper.text }
-        : { start: occ.linkWrapper.start, end: occ.linkWrapper.end, kind: "placeholder", text: occ.linkWrapper.text });
+      events.push({ start: occ.linkWrapper.start, end: occ.linkWrapper.end, kind: "placeholder", text: occ.linkWrapper.text });
       continue;
     }
     if (occ.eligible && !occ.htmlOpaque && occ.promotable) {
       events.push({ start, end, kind: "inline_image", occurrence: occ });
       continue;
     }
-    if (occ.eligible && !occ.htmlOpaque) {
-      events.push({ start, end, kind: "strip_image", occurrence: occ, text: placeholderText(occ.alt) });
-      continue;
-    }
+    if (occ.eligible && !occ.htmlOpaque) stripOccurrences.push(occ);
     events.push({ start, end, kind: "placeholder", text: placeholderText(occ.alt) });
   }
   // R145 compatibility shield (downgrade-only): residual raw image syntax that mdast leaves in raw HTML
@@ -333,16 +355,22 @@ function buildQaBodyEvents(raw: string): QaBodyEvent[] {
     if (typeof occ.start === "number" && typeof occ.end === "number" && occ.end > occ.start) coveredRanges.push({ start: occ.start, end: occ.end });
   }
   for (const range of analysis.definitions) coveredRanges.push(range);
-  for (const legacy of scanLegacyResidualMarkdownImages(raw, analysis.protectedRanges, coveredRanges)) {
+  // R1-M4: raw-HTML sanitization and the legacy safety shield share the SAME mdast protected ranges
+  // (all code/inlineCode/math/inlineMath + slash math) unioned with the legacy code-range guard.
+  const protectedRanges = mergeRangeList([...analysis.protectedRanges, ...findCodeRanges(raw)]);
+  for (const legacy of scanLegacyResidualMarkdownImages(raw, protectedRanges, coveredRanges)) {
     events.push({ start: legacy.start, end: legacy.end, kind: "placeholder", text: placeholderText(legacy.alt) });
   }
-  for (const legacy of scanLegacyResidualLocalLinks(raw, analysis.protectedRanges, coveredRanges, isLocalRasterPath, decodeWorkspaceLocalImageDestination)) {
+  for (const legacy of scanLegacyResidualLocalLinks(raw, protectedRanges, coveredRanges, isLocalRasterPath, decodeWorkspaceLocalImageDestination)) {
     events.push({ start: legacy.start, end: legacy.end, kind: "plain_text", text: legacy.label });
   }
-  for (const legacy of scanLegacyResidualDefinitions(raw, analysis.protectedRanges, coveredRanges)) {
+  for (const legacy of scanLegacyResidualAutolinks(raw, protectedRanges, coveredRanges)) {
+    events.push({ start: legacy.start, end: legacy.end, kind: "placeholder", text: placeholderText(legacy.label) });
+  }
+  for (const legacy of scanLegacyResidualDefinitions(raw, protectedRanges, coveredRanges, analysis.htmlRanges)) {
     events.push({ start: legacy.start, end: legacy.end, kind: "definition" });
   }
-  for (const html of scanRichHtmlEvents(raw, findCodeRanges(raw))) {
+  for (const html of scanRichHtmlEvents(raw, protectedRanges)) {
     events.push({ start: html.start, end: html.end, kind: "placeholder", text: placeholderText(html.alt) });
   }
   events.sort((a, b) => (a.start - b.start) || (b.end - a.end));
@@ -353,12 +381,12 @@ function buildQaBodyEvents(raw: string): QaBodyEvent[] {
     nonOverlap.push(ev);
     lastEnd = ev.end;
   }
-  return nonOverlap;
+  return { events: nonOverlap, stripOccurrences };
 }
 
 function appendMarkdownText(ctx: RenderContext, role: "user" | "assistant", raw: string): void {
   if (typeof raw !== "string" || raw.trim().length === 0) return;
-  const events = buildQaBodyEvents(raw);
+  const { events, stripOccurrences } = buildQaBodyAnalysis(raw);
   let out = "";
   let cursor = 0;
   const flushText = (): void => {
@@ -376,14 +404,8 @@ function appendMarkdownText(ctx: RenderContext, role: "user" | "assistant", raw:
       const emitted = appendImageBlock(ctx, role, alt, { kind: "path", dest: occ.destination, relative: occ.relative }, {}, "inline");
       if (emitted) ctx.inlineShownKeys.add(occ.key);
       else out += placeholderText(occ.alt);
-    } else if (ev.kind === "strip_image") {
-      out += ev.text;
-      const occ = ev.occurrence;
-      ctx.stripCandidates.push({ role, key: occ.key, destination: occ.destination, relative: occ.relative, alt: occ.alt });
     } else if (ev.kind === "plain_link") {
       out += ev.text;
-      const occ = ev.occurrence;
-      if (!occ.htmlOpaque) ctx.stripCandidates.push({ role, key: occ.key, destination: occ.destination, relative: occ.relative, alt: occ.alt });
     } else if (ev.kind === "plain_text") {
       out += ev.text;
     } else if (ev.kind === "placeholder") {
@@ -393,6 +415,10 @@ function appendMarkdownText(ctx: RenderContext, role: "user" | "assistant", raw:
   }
   out += raw.slice(cursor);
   flushText();
+  // Decoupled ordered strip candidates: nested images (every inner wrapper image) + pure local links.
+  for (const occ of stripOccurrences) {
+    ctx.stripCandidates.push({ role, key: occ.key, destination: occ.destination, relative: occ.relative, alt: occ.alt });
+  }
 }
 
 /**

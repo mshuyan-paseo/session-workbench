@@ -77,6 +77,40 @@ function cleanAlt(raw: string | null | undefined): string {
   return Array.from((raw ?? "").replace(/\s+/g, " ").trim()).slice(0, CHAT_IMAGE_STRIP_ALT_MAX_CODE_POINTS).join("");
 }
 
+function safeVisiblePathBasename(token: string): string {
+  let value = token.replace(/^file:\/\/\/?/i, "");
+  value = value.replace(/[.,;:!?，。；：！？]+$/g, "");
+  while (value.endsWith(")") && (value.match(/\)/g)?.length ?? 0) > (value.match(/\(/g)?.length ?? 0)) value = value.slice(0, -1);
+  value = value.split(/[?#]/)[0] ?? value;
+  let decoded = value;
+  try { decoded = decodeURIComponent(value); } catch { /* keep literal token */ }
+  const segments = decoded.split(/[\\/]+/).filter(seg => seg.length > 0 && seg !== "." && seg !== ".." && !/^[A-Za-z]:$/.test(seg));
+  const last = segments[segments.length - 1] ?? "";
+  return last.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+}
+
+/**
+ * R257 r2 / R1-M1: any file:/// or absolute path (Windows drive, UNC, POSIX) embedded in visible
+ * link/wrapper text is replaced by its safe basename so raw paths can never reach chat alt or QA body.
+ */
+export function sanitizeVisiblePathTokens(raw: string | null | undefined): string {
+  const text = String(raw ?? "");
+  if (text.length === 0) return "";
+  return text.replace(
+    /file:\/\/[^\s<>\[\]"']+|[A-Za-z]:[\\/][^\s<>\[\]"']*|\\\\[^\s<>\[\]"']+|(?:^|(?<=[\s(<\["']))\/[^\s<>\[\]"']+\/[^\s<>\[\]"']*/gi,
+    token => {
+      const safe = safeVisiblePathBasename(token);
+      return safe.length > 0 ? safe : "图片";
+    },
+  );
+}
+
+/** R257 r2 / R1-M1: normalized path-free alt/body label for pure local raster links. */
+export function sanitizeLinkVisibleText(raw: string | null | undefined): string {
+  // Residual raw HTML labels keep literal angle brackets around autolinks; never emit them as markup.
+  return cleanAlt(sanitizeVisiblePathTokens(raw).replace(/[<>]/g, " "));
+}
+
 /** Pre-order document traversal without recursion (very deep messages cannot overflow the stack). */
 function* walk(root: AstNode): Generator<AstNode> {
   const stack: AstNode[] = [root];
@@ -140,7 +174,29 @@ function plainTextOf(root: AstNode): string {
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  return out;
+  return sanitizeVisiblePathTokens(out);
+}
+
+/**
+ * R257 r2 / R1-M1: CommonMark autolinks (`<file:///…>`, `<https://…>`, `<user@example.com>`) are
+ * link nodes in mdast but are never authored image-link syntax; they must never enter chat strip/
+ * gallery or QA strip candidates. Source slice `<...>` plus the single matching autolink text child
+ * distinguishes them from ordinary `[label](dest)` links.
+ */
+function isAutolinkLinkNode(markdown: string, node: AstNode): boolean {
+  if (node.type !== "link") return false;
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end <= start + 1) return false;
+  const raw = markdown.slice(start, end);
+  if (!raw.startsWith("<") || !raw.endsWith(">")) return false;
+  const inner = raw.slice(1, -1);
+  if (inner.length === 0 || /[\s<>]/.test(inner)) return false;
+  const children = node.children;
+  if (!children || children.length !== 1) return false;
+  const child = children[0]!;
+  if (child.type !== "text" || typeof child.value !== "string") return false;
+  return child.value === inner && (typeof node.url === "string" ? child.value === node.url || node.url === `mailto:${child.value}` : true);
 }
 
 /** R257: readable fallback for a link wrapper that contains an image: replace each image node with `[图片：alt]`. */
@@ -154,7 +210,7 @@ function readableTextWithImagePlaceholders(root: AstNode): string {
       continue;
     }
     if (node.type === "image" || node.type === "imageReference") {
-      const readable = readablePlaceholderAlt(node.alt ?? "");
+      const readable = readablePlaceholderAlt(sanitizeVisiblePathTokens(node.alt ?? ""));
       out += `[图片：${readable.length > 0 ? readable : "未提供说明"}]`;
       continue;
     }
@@ -162,7 +218,7 @@ function readableTextWithImagePlaceholders(root: AstNode): string {
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  return out;
+  return sanitizeVisiblePathTokens(out);
 }
 
 /** R145 placeholder alt normalization (shared by QA render placeholders + link-wrapper fallback text). */
@@ -235,6 +291,8 @@ export interface QaMarkdownDefinitionRange {
 export interface QaMarkdownImageAnalysis {
   readonly occurrences: readonly QaMarkdownImageOccurrence[];
   readonly definitions: readonly QaMarkdownDefinitionRange[];
+  /** R257 r2 / R1-M3: raw HTML node ranges (block HTML leaves + inline tag nodes) for strict residual definitions. */
+  readonly htmlRanges: readonly { readonly start: number; readonly end: number }[];
   /**
    * R145 safety shield: parser-owned opaque ranges (code/inlineCode/math/inlineMath + slash-delimiter math)
    * where residual legacy-syntax downgrade must never touch source text.
@@ -248,7 +306,7 @@ export interface QaMarkdownImageAnalysis {
  * (`link`/`linkReference`). The same conservative HTML/math/code filters as R208 apply to both.
  * Percent decoding happens exactly once here (R1-MF-01).
  */
-function collectOccurrencesFromParsed(parsed: ParsedChatMarkdown): QaMarkdownImageOccurrence[] {
+function collectOccurrencesFromParsed(markdown: string, parsed: ParsedChatMarkdown): QaMarkdownImageOccurrence[] {
   const out: QaMarkdownImageOccurrence[] = [];
   for (const { node, htmlOpaque, ancestors } of walkConservative(parsed.root)) {
     let kind: "inline_image" | "link";
@@ -264,6 +322,7 @@ function collectOccurrencesFromParsed(parsed: ParsedChatMarkdown): QaMarkdownIma
       rawLabel = node.alt ?? "";
     } else if (node.type === "link") {
       kind = "link";
+      if (isAutolinkLinkNode(markdown, node)) continue;
       if (containsImageDescendant(node)) continue;
       if (typeof node.url !== "string") continue;
       rawDestination = node.url;
@@ -304,7 +363,7 @@ function collectOccurrencesFromParsed(parsed: ParsedChatMarkdown): QaMarkdownIma
       key: decoded.ok ? localImageDedupeKey(decoded.path) : "",
       destination: decoded.ok ? decoded.path : (rawDestination ?? ""),
       relative: decoded.ok ? decoded.relative : false,
-      alt: cleanAlt(rawLabel),
+      alt: sanitizeLinkVisibleText(rawLabel),
       start: typeof start === "number" ? start : null,
       end: typeof end === "number" ? end : null,
       promotable: kind === "inline_image" && ancestors.length === 2 && ancestors[0]!.type === "root" && ancestors[1]!.type === "paragraph",
@@ -317,7 +376,7 @@ function collectOccurrencesFromParsed(parsed: ParsedChatMarkdown): QaMarkdownIma
 }
 
 function collectLocalImageOccurrences(markdown: string): readonly QaMarkdownImageOccurrence[] {
-  return collectOccurrencesFromParsed(parseChatMarkdown(markdown));
+  return collectOccurrencesFromParsed(markdown, parseChatMarkdown(markdown));
 }
 
 function collectDefinitionRanges(root: AstNode): QaMarkdownDefinitionRange[] {
@@ -343,19 +402,23 @@ export function collectChatImageOccurrences(markdown: string): readonly QaMarkdo
  * with decoded-once destinations and definition ranges for path-free rewriting.
  */
 export function collectQaMarkdownImageAnalysis(markdown: string): QaMarkdownImageAnalysis {
-  if (typeof markdown !== "string" || markdown.length === 0) return { occurrences: [], definitions: [], protectedRanges: [] };
+  if (typeof markdown !== "string" || markdown.length === 0) return { occurrences: [], definitions: [], htmlRanges: [], protectedRanges: [] };
   const parsed = parseChatMarkdown(markdown);
   const protectedRanges: Array<{ start: number; end: number }> = [...parsed.slashMathRanges];
+  const htmlRanges: Array<{ start: number; end: number }> = [];
   for (const node of walk(parsed.root)) {
-    if (node.type !== "code" && node.type !== "inlineCode" && node.type !== "math" && node.type !== "inlineMath") continue;
     const start = node.position?.start?.offset;
     const end = node.position?.end?.offset;
-    if (typeof start === "number" && typeof end === "number" && end > start) protectedRanges.push({ start, end });
+    if (typeof start !== "number" || typeof end !== "number" || end <= start) continue;
+    if (node.type === "html") htmlRanges.push({ start, end });
+    if (node.type === "code" || node.type === "inlineCode" || node.type === "math" || node.type === "inlineMath") protectedRanges.push({ start, end });
   }
   protectedRanges.sort((a, b) => a.start - b.start);
+  htmlRanges.sort((a, b) => a.start - b.start);
   return {
-    occurrences: collectOccurrencesFromParsed(parsed),
+    occurrences: collectOccurrencesFromParsed(markdown, parsed),
     definitions: collectDefinitionRanges(parsed.root),
+    htmlRanges,
     protectedRanges,
   };
 }
@@ -444,8 +507,18 @@ function displayFileNameFromDestination(destination: string): string {
 function collectSlashMathRanges(root: AstNode, originalMarkdown: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
   const openers: Array<{ kind: "(" | "["; start: number }> = [];
-  for (const { node, htmlOpaque } of walkConservative(root)) {
-    if (htmlOpaque || node.type !== "text") continue;
+  const rawHtmlCodeLikeTags = /^<\/?\s*(?:code|pre|kbd|samp|script|style|textarea|iframe|svg|math|object|embed|template)\b/i;
+  for (const { node, htmlOpaque, ancestors } of walkConservative(root)) {
+    // R1-S2: harmless inline HTML (e.g. `<b>`) must not disable slash-math pairing protection.
+    if (node.type !== "text") continue;
+    // Existing R1B contract: raw HTML code-like elements are opaque, so delimiters written inside
+    // `<code>\(</code>` never open a formula. Only harmless inline HTML keeps pairing active.
+    if (htmlOpaque) {
+      const container = ancestors[ancestors.length - 1];
+      const codeLikeRawHtml = container?.children?.some(child =>
+        child.type === "html" && typeof child.value === "string" && rawHtmlCodeLikeTags.test(child.value.trim()));
+      if (codeLikeRawHtml) continue;
+    }
     const start = node.position?.start?.offset;
     const end = node.position?.end?.offset;
     if (typeof start !== "number" || typeof end !== "number" || start < 0 || end <= start) continue;

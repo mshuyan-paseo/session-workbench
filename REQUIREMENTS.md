@@ -145,6 +145,7 @@
   4. 真实 Edge R257-EDGE-320/390/1280：真实 Node 插件服务栈 + 生产 `QaCuratedFocusScreen`，纯链接编号列表正文四个列表项位于同一 Markdown 正文容器且文字连续（`1.登录页 登录页终稿`…`4.详情 详情页终稿`）、页面可见正文零 `file:///`/本地路径/原始链接/文件名；下方纯链接聚成一横排 `qa-round-image-strip` 四张可点缩略图（320/390 移动紧凑 `72×56`、1280 桌面 `88×64`，同一 top 对齐、间距 8、圆角 10、1px 边框、`objectFit:cover` 真实加载成功）；点击第 2 张打开全屏 `QaGalleryLightbox` 精确显示 `2 / 4` 与「首页设计」，下一张 `3 / 4`「列表草稿」、上一张回 `2 / 4`、底部胶片条第 4 项直跳 `4 / 4`「详情页终稿」，关闭恢复；320/390/1280 全程页面/专注页根/正文零横向溢出、零页面错误/console.error。
   5. 既有安全/预算回归：R145-r3/r4/r5 全部富 HTML/CRLF/CR 围栏/反斜杠奇偶/嵌套 alt/括号 title/转义反引号/围栏 info 断言保持通过（R257 仅以「降级占位安全盾」兜底 mdast 不解析的嵌套括号 title 与 HTML 块内残留图片语法，绝不参与发现或路径晋升）；R244 单轮 16 图预算与引用透明、R254 工作区相对路径/越界/逃逸/trustedAttachment、R256 聊天去重/胶片条/单次解码全部保持通过；既有硬编码 4 MiB 的边界断言按 R257 明确变更精确同步为 8 MiB，既有断言纯链接原地拆成 inline 块或原始未解码 source.dest 的两处断言按 R257 明确语义精确同步为「strip 块 + 单次解码规范路径」，零删测、零削弱安全断言。
 - 先红后绿与验证记录：未改生产代码基线 `84f9adff` 上新增 Node `tests/qa/r257-unified-qa-images.test.ts` **0 passed / 7 failed**、新增 UI 结构 `tests/ui-structure/r257-qa-round-image-strip.structure.test.tsx` **1 passed / 4 failed**（8 MiB 缓存既有能力守卫先绿，其余 4 条红）、真实 Edge `R257-EDGE-*` **0 pass / 3 fail**（旧渲染无 `qa-round-image-strip`），完整红基线落盘仓外 `logs/red-r257.log`；实现后新 Node **7/7**、新 UI 结构 **5/5**、真实 Edge R257 **3/3**；全量官方门禁最终实测：Node **5237/5237**、Vitest **51 files / 539 tests**、UI structure **56 files / 398 tests** 全绿，其余官方门禁与定向回归记录见 `CHANGELOG.md` 与仓外 `logs/`。
+- r2 公司-pc 独立终审（`c6234aa4`）集中修复：模块 A 5 必修 + 2 建议一次清零（R1-M1 autolink 禁入候选/路径化链接文字清洗为安全文件名/QA 本地 file:/// autolink 占位且不阻断外层降级；R1-M2 raw HTML 块残留链接平衡词法 + 本地 autolink 零路径泄漏；R1-M3 仅 mdast definition 与 raw HTML 块严格 CommonMark §4.7 定义删除、普通说明行逐字保留；R1-M4 原始 HTML 净化与安全盾共享 mdast protectedRanges ∪ legacy code ranges、代码/数学内原文逐字保真；R1-M5 同一 wrapper 全部合法内层图均入 strip 且正文仅替换一次；R1-S1 raw HTML 块残留引用式图片降级占位；R1-S2 无害 inline HTML 不关闭斜杠数学配对且继续尊重 raw `<code>` 不透明度）。旧生产 `6093f02a` 红基线 `tests/qa/r257-r2-review-hardening.test.ts` **0 passed / 7 failed**（仓外 `logs/red-r257-r2.log`）；修复后新 Node **7/7**，全量 Node **5244/5244**。
 - 自动化验证：
   - `tests/qa/r257-unified-qa-images.test.ts` :: `R257-00 单一 mdast 权威源：server/qa/render.ts 不再含手写 scanMarkdownImages/linkRe，改为复用 shared/chat-image-strip.ts 的 AST 识别结果`
   - `tests/qa/r257-unified-qa-images.test.ts` :: `R257-01 问答纯链接编号列表：正文连贯不断裂、链接清洗为可读文字零路径泄漏，末尾按文档序产出连续 display:strip 块并与同回合内联图去重`
@@ -161,6 +162,13 @@
   - `tests/r185-qa-images-focus-browser.mjs` :: `R257-EDGE-MOBILE-320 真实 Edge 320x720：纯链接编号列表正文连贯不断裂 + 横排 qa-round-image-strip 72×56 缩略图 + 点击开全屏灯箱精确定位连滑 + 零横向溢出`
   - `tests/r185-qa-images-focus-browser.mjs` :: `R257-EDGE-MOBILE-390 真实 Edge 390x844：纯链接编号列表正文连贯不断裂 + 横排 qa-round-image-strip 72×56 缩略图 + 点击开全屏灯箱精确定位连滑 + 零横向溢出`
   - `tests/r185-qa-images-focus-browser.mjs` :: `R257-EDGE-DESKTOP-1280 真实 Edge 1280x800：纯链接编号列表正文连贯不断裂 + 横排 qa-round-image-strip 88×64 缩略图 + 点击开全屏灯箱精确定位连滑 + 零横向溢出`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-M1 autolink 绝不入图片候选且路径不泄漏进正文/alt；QA/chat 目标一致，外层嵌套括号 title 完整降级不被内层 autolink 阻断`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-M2 raw HTML 块内残留本地链接/autolink：平衡括号词法覆盖括号文件名、嵌套 label、三种 title、反斜杠空格、相对路径括号与本地 autolink，零路径泄漏`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-M3 普通正文定义样行逐字保留：普通 Markdown 只删 mdast 真 definition，raw HTML 块严格 CommonMark §4.7 仅删合法定义`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-M4 raw HTML 净化共享 mdast protectedRanges：块引用围栏、列表缩进围栏、纯缩进代码、多行行内反引号、$ 与 $$ 数学公式内 <img>/<svg> 原文逐字保留`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-M5 链接包多张内层图：同一 wrapper 正文仅替换一次，全部合法本地内层图按文档序入 strip，远程首图不阻挡后续本地图，外层 outer 永不误收`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-S1 raw HTML 块内残留引用式图片 ![alt text][r] / 折叠引用 降级为安全纯文本占位，不残留字面图片语法`
+  - `tests/qa/r257-r2-review-hardening.test.ts` :: `R257-r2-S2 含无害 inline HTML 的段落仍完成斜杠数学配对保护：公式内链接/HTML 原文不被误改，聊天零候选、QA 无 image 块`
 - 未验边界：真实 iPhone/Android 原生上 QA inline 大图 `onLoad` 尺寸自适应、原生瓦片触控/横向滚动惯性与紧凑底栏/胶片条在真机安全区及深色主题下的实际观感仍为 `device-only`（本会话未操作真机，Web/桌面/390/320 已用真实无头 Edge 完整实点与几何实测）；原生端以同一生产组件/缓存键/样式 props 的结构测试与既有 R177/R191/R244/R249/R251/R255/R256 回归作等价自动化验证。
 
 ## 需求变更记录
