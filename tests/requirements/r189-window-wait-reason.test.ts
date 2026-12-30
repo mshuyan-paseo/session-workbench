@@ -26,12 +26,14 @@ import { fixture } from "./helpers";
 
 /**
  * R189：「等外部窗口」用户可见文案改为「等合适时机」，并为 window_wait 需求新增可选的
- * windowWaitReason 短原因（去首尾空白后最多 8 个用户可见字符、禁止换行、绝不截断）。
+ * windowWaitReason 短原因（去首尾空白后按用户可见字符计数、禁止换行、绝不截断）。
+ * R233（用户经 c-154 于 2026-12-30 拍板）：上限由 8 放宽至 12，10/12 字合法、13 字整批拒绝。
  */
 
-const MAX = 8;
-const EIGHT_CJK = "任务收尾等你下班";
-const NINE_CJK = "任务收尾等你下班吧";
+const MAX = 12;
+const TWELVE_CJK = "任务收尾等你下班发版确认";
+const THIRTEEN_CJK = "任务收尾等你下班发版确认。";
+const TEN_MIXED = "等公司-pc零DSH";
 const FAMILY = "👨‍👩‍👧‍👦";
 
 function item(id: string, over: Partial<RequirementItem> = {}): RequirementItem {
@@ -92,11 +94,12 @@ describe("R189 副行文案与短原因展示（纯函数/契约）", () => {
     expect(subline!.text.includes("等外部窗口")).toBe(false);
   });
 
-  it("R189 副行有原因：显示「等合适时机 · 原因」，恰好 8 字中英文与字素完整显示不截断，图标语义不变", () => {
+  it("R233 副行有原因：显示「等合适时机 · 原因」，10 字与恰好 12 字中英文/字素完整显示不截断，图标语义不变", () => {
     const cases: Array<[string, string]> = [
       ["任务收尾", "等合适时机 · 任务收尾"],
       ["等你下班", "等合适时机 · 等你下班"],
-      [EIGHT_CJK, `等合适时机 · ${EIGHT_CJK}`],
+      [TEN_MIXED, `等合适时机 · ${TEN_MIXED}`],
+      [TWELVE_CJK, `等合适时机 · ${TWELVE_CJK}`],
       ["Release!", "等合适时机 · Release!"],
       ["e\u0301".repeat(MAX), `等合适时机 · ${"e\u0301".repeat(MAX)}`],
       [FAMILY.repeat(MAX), `等合适时机 · ${FAMILY.repeat(MAX)}`],
@@ -166,15 +169,15 @@ describe("R189 副行文案与短原因展示（纯函数/契约）", () => {
     expect(requirementViewOf({ items: [parsedWith], archivedAt: null, updatedAt: 1 }).items[0]!.windowWaitReason).toBe("任务收尾");
   });
 
-  it("R189 持久化 schema 接受 1–8 个用户可见字符的单行原因，拒绝 9 字/换行/空串且不静默截断", () => {
-    const validReasons = ["任务收尾", EIGHT_CJK, "Release!", "e\u0301".repeat(MAX), FAMILY.repeat(MAX), "😀".repeat(MAX)];
+  it("R233 持久化 schema 接受 1–12 个用户可见字符的单行原因，拒绝 13 字/换行/空串且不静默截断", () => {
+    const validReasons = ["任务收尾", TEN_MIXED, TWELVE_CJK, "Release!", "Release!1234", "e\u0301".repeat(MAX), FAMILY.repeat(MAX), "😀".repeat(MAX)];
     for (const reason of validReasons) {
       const parsed = requirementItemSchema.safeParse(item("R1", { wakeExempt: "window_wait", windowWaitReason: reason }));
       expect(parsed.success, `应接受 ${JSON.stringify(reason)}`).toBe(true);
       if (parsed.success) expect(parsed.data.windowWaitReason).toBe(reason);
     }
     const invalidReasons = [
-      NINE_CJK, "123456789", "e\u0301".repeat(MAX + 1), FAMILY.repeat(MAX + 1),
+      THIRTEEN_CJK, "1234567890123", "e\u0301".repeat(MAX + 1), FAMILY.repeat(MAX + 1),
       "任务收尾\n等你下班", "任务收尾\r等你下班", "任务收尾\r\n等你下班", "任务收尾\u2028等你下班", "任务收尾\u2029等你下班",
       "", "   ",
     ];
@@ -197,11 +200,12 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
   const parseWith = (extra: any, wakeExempt: any = "window_wait") =>
     upsertTool.input.safeParse({ items: [{ title: "等合适时机需求", wakeExempt, ...extra }] });
 
-  it("R189 工具 schema：接受短原因/空串/纯空白/null，拒绝 9 字/换行/非字符串，超长报错写清上限 8 与实测 9", () => {
+  it("R233 工具 schema：接受 10/12 字短原因/空串/纯空白/null，拒绝 13 字/换行/非字符串，超长报错写清上限 12 与实测 13", () => {
     expect(itemShape.windowWaitReason).toBeDefined();
     expect(itemShape.windowWaitReason.safeParse("任务收尾").success).toBe(true);
     expect(itemShape.windowWaitReason.safeParse("  任务收尾  ").success).toBe(true);
-    expect(itemShape.windowWaitReason.safeParse(EIGHT_CJK).success).toBe(true);
+    expect(itemShape.windowWaitReason.safeParse(TEN_MIXED).success).toBe(true);
+    expect(itemShape.windowWaitReason.safeParse(TWELVE_CJK).success).toBe(true);
     expect(itemShape.windowWaitReason.safeParse("Release!").success).toBe(true);
     expect(itemShape.windowWaitReason.safeParse("e\u0301".repeat(MAX)).success).toBe(true);
     expect(itemShape.windowWaitReason.safeParse(FAMILY.repeat(MAX)).success).toBe(true);
@@ -211,29 +215,30 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
     for (const extra of [
       { windowWaitReason: "任务收尾" },
       { windowWaitReason: "  任务收尾  " },
-      { windowWaitReason: EIGHT_CJK },
+      { windowWaitReason: TEN_MIXED },
+      { windowWaitReason: TWELVE_CJK },
       { windowWaitReason: "" },
       { windowWaitReason: "   " },
       { windowWaitReason: null },
     ]) {
       expect(parseWith(extra).success, JSON.stringify(extra)).toBe(true);
     }
-    const nine = parseWith({ windowWaitReason: NINE_CJK });
-    expect(nine.success).toBe(false);
-    if (!nine.success) {
-      const message = nine.error.issues.map(issue => issue.message).join(" | ");
+    const thirteen = parseWith({ windowWaitReason: THIRTEEN_CJK });
+    expect(thirteen.success).toBe(false);
+    if (!thirteen.success) {
+      const message = thirteen.error.issues.map(issue => issue.message).join(" | ");
       expect(message).toContain("windowWaitReason");
-      expect(message).toMatch(/8/);
-      expect(message).toMatch(/9/);
+      expect(message).toContain("12");
+      expect(message).toContain("13");
       expect(message).toContain("上限");
       expect(message).toContain("实际");
     }
-    const ninePadded = parseWith({ windowWaitReason: `  ${NINE_CJK}  ` });
-    expect(ninePadded.success).toBe(false);
-    if (!ninePadded.success) {
-      const message = ninePadded.error.issues.map(issue => issue.message).join(" | ");
-      expect(message).toMatch(/8/);
-      expect(message).toMatch(/9/);
+    const thirteenPadded = parseWith({ windowWaitReason: `  ${THIRTEEN_CJK}  ` });
+    expect(thirteenPadded.success).toBe(false);
+    if (!thirteenPadded.success) {
+      const message = thirteenPadded.error.issues.map(issue => issue.message).join(" | ");
+      expect(message).toContain("12");
+      expect(message).toContain("13");
     }
     expect(parseWith({ windowWaitReason: FAMILY.repeat(MAX + 1) }).success).toBe(false);
     expect(parseWith({ windowWaitReason: "e\u0301".repeat(MAX + 1) }).success).toBe(false);
@@ -250,7 +255,7 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
     expect(parseWith({ windowWaitReason: { reason: "任务收尾" } as any }).success).toBe(false);
   });
 
-  it("R189 工具描述与系统提示词：旧文案改为「等合适时机」，说明原因要短≤8字并给出示例，长度仍守既有上限", () => {
+  it("R233 工具描述与系统提示词：旧文案改为「等合适时机」，说明原因≤12字并区分等需求/等窗口，长度仍守既有上限", () => {
     const upsertDescription = String(upsertTool.description ?? "");
     const listDescription = String(listTool.description ?? "");
     const wakeDescription = String(itemShape.wakeExempt.description ?? "");
@@ -265,7 +270,7 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
     expect(wakeDescription).toContain("null");
     expect(reasonDescription).toContain("等合适时机");
     expect(reasonDescription).toContain("windowWaitReason");
-    expect(reasonDescription).toContain("8");
+    expect(reasonDescription).toContain("12");
     expect(reasonDescription).toContain("任务收尾");
     expect(reasonDescription).toContain("等你下班");
     expect(reasonDescription).toContain("换行");
@@ -275,7 +280,7 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
     expect(upsertDescription).toContain("windowWaitReason");
     expect(upsertDescription).toContain("任务收尾");
     expect(upsertDescription).toContain("等你下班");
-    expect(upsertDescription).toContain("8");
+    expect(upsertDescription).toContain("12");
     expect(upsertDescription).toContain("清空豁免");
     expect(listDescription).toContain("windowWaitReason");
     expect(upsertDescription.length).toBeLessThanOrEqual(1714);
@@ -283,15 +288,19 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
     const both = buildRequirementChecklistPrompt([REQUIREMENT_LIST_TOOL, REQUIREMENT_UPSERT_TOOL])!;
     const onlyUpsert = buildRequirementChecklistPrompt([REQUIREMENT_UPSERT_TOOL])!;
     for (const prompt of [both, onlyUpsert]) {
-      expect(prompt).not.toContain("等外部窗口");
+      // R233：任务明确要求在提示词中用半句区分「等外部窗口…同轮标 window_wait」；
+      // 去掉这半句后仍不得残留把 window_wait 称为「等外部窗口」的旧文案。
+      expect(prompt.replace("等外部窗口在归档/挂门铃同轮标window_wait", "")).not.toContain("等外部窗口");
       expect(prompt).toContain("等合适时机");
       expect(prompt).toContain("wakeExempt");
       expect(prompt).toContain("window_wait");
       expect(prompt).toContain("windowWaitReason");
       expect(prompt).toContain("任务收尾");
       expect(prompt).toContain("等你下班");
-      expect(prompt).toMatch(/8\s*字/);
-      expect(prompt).toMatch(/windowWaitReason≤8字/);
+      expect(prompt).toContain("≤12字");
+      expect(prompt).toMatch(/windowWaitReason≤12字/);
+      expect(prompt).toContain("等别的需求用blockedBy");
+      expect(prompt).toContain("等外部窗口在归档/挂门铃同轮标window_wait");
     }
     expect(both.length).toBeLessThanOrEqual(1373);
     expect(onlyUpsert.length).toBeLessThanOrEqual(1235);
@@ -299,54 +308,54 @@ describe("R189 工具入参、工具描述与系统提示词同步", () => {
 });
 
 describe("R189 登记校验、持久化、清除联动与旧数据", () => {
-  it("R189 登记落盘：短原因去首尾空白后保存，恰好 8 字中英文/字素完整保留，精简回显/视图/完整条目都带上", async () => {
+  it("R233 登记落盘：短原因去首尾空白后保存，10 字与恰好 12 字中英文/字素完整保留，精简回显/视图/完整条目都带上", async () => {
     const f = await fixture("r189-store-");
     try {
-      const accentEight = "e\u0301".repeat(MAX);
-      const familyEight = FAMILY.repeat(MAX);
+      const accentTwelve = "e\u0301".repeat(MAX);
+      const familyTwelve = FAMILY.repeat(MAX);
       const res = await f.callUpsert("agent-r189", [
         { title: "等发布收尾", wakeExempt: "window_wait", windowWaitReason: "任务收尾" },
-        { title: "最长中文原因", wakeExempt: "window_wait", windowWaitReason: `  ${EIGHT_CJK}  ` },
-        { title: "英文八字符", wakeExempt: "window_wait", windowWaitReason: "Release!" },
-        { title: "组合八字符", wakeExempt: "window_wait", windowWaitReason: accentEight },
-        { title: "表情八字符", wakeExempt: "window_wait", windowWaitReason: familyEight },
+        { title: "最长十二字中文原因", wakeExempt: "window_wait", windowWaitReason: `  ${TWELVE_CJK}  ` },
+        { title: "十二字符号原因", wakeExempt: "window_wait", windowWaitReason: "Release!1234" },
+        { title: "组合十二字符", wakeExempt: "window_wait", windowWaitReason: accentTwelve },
+        { title: "表情十二字符", wakeExempt: "window_wait", windowWaitReason: familyTwelve },
         { title: "无原因等时机", wakeExempt: "window_wait" },
       ]);
       expect(res.isError, failureText(res)).toBeUndefined();
       const doc = f.paseo.readDoc("agent-r189")!;
       expect(doc.items.map(entry => entry.wakeExempt)).toEqual(Array(6).fill("window_wait"));
       expect(doc.items.map(entry => entry.windowWaitReason)).toEqual([
-        "任务收尾", EIGHT_CJK, "Release!", accentEight, familyEight, undefined,
+        "任务收尾", TWELVE_CJK, "Release!1234", accentTwelve, familyTwelve, undefined,
       ]);
       expect("windowWaitReason" in doc.items[5]!).toBe(false);
 
       const briefs = briefsOf(res);
       expect(briefs.get("R1")).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: "任务收尾" });
-      expect(briefs.get("R2")!.windowWaitReason).toBe(EIGHT_CJK);
-      expect(briefs.get("R3")!.windowWaitReason).toBe("Release!");
-      expect(briefs.get("R4")!.windowWaitReason).toBe(accentEight);
-      expect(briefs.get("R5")!.windowWaitReason).toBe(familyEight);
+      expect(briefs.get("R2")!.windowWaitReason).toBe(TWELVE_CJK);
+      expect(briefs.get("R3")!.windowWaitReason).toBe("Release!1234");
+      expect(briefs.get("R4")!.windowWaitReason).toBe(accentTwelve);
+      expect(briefs.get("R5")!.windowWaitReason).toBe(familyTwelve);
       expect("windowWaitReason" in briefs.get("R6")!).toBe(false);
       expect("detail" in briefs.get("R2")!).toBe(false);
 
       const listed = briefsOf(await f.callList("agent-r189"));
-      expect(listed.get("R2")).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: EIGHT_CJK });
+      expect(listed.get("R2")).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: TWELVE_CJK });
       expect("windowWaitReason" in listed.get("R6")!).toBe(false);
       for (const entry of listed.values()) {
         expect(requirementBriefItemSchema.safeParse(entry).success, `${entry.id} brief schema`).toBe(true);
       }
 
       const full = JSON.parse((await f.callList("agent-r189", { includeDetail: true, ids: ["R2"] })).text);
-      expect(full.items[0].windowWaitReason).toBe(EIGHT_CJK);
+      expect(full.items[0].windowWaitReason).toBe(TWELVE_CJK);
       expect(full.items[0].detail).toBe("");
 
       const view = await f.callControl("agent-r189", "get");
       const viewR2 = view.items.find(entry => entry.id === "R2")!;
-      expect(viewR2.windowWaitReason).toBe(EIGHT_CJK);
+      expect(viewR2.windowWaitReason).toBe(TWELVE_CJK);
       const viewR6 = view.items.find(entry => entry.id === "R6")!;
       expect("windowWaitReason" in viewR6).toBe(false);
       expect(deriveRequirementLiveSubline({ item: viewR2, byId: new Map(view.items.map(entry => [entry.id, entry])), live: null })).toEqual({
-        kind: "exempt_window", icon: "Hourglass", tone: "muted", text: `等合适时机 · ${EIGHT_CJK}`,
+        kind: "exempt_window", icon: "Hourglass", tone: "muted", text: `等合适时机 · ${TWELVE_CJK}`,
       });
       expect(deriveRequirementLiveSubline({ item: viewR6, byId: new Map(view.items.map(entry => [entry.id, entry])), live: null })).toEqual({
         kind: "exempt_window", icon: "Hourglass", tone: "muted", text: "等合适时机",
@@ -356,19 +365,19 @@ describe("R189 登记校验、持久化、清除联动与旧数据", () => {
     }
   });
 
-  it("R189 超长整批拒绝且零落盘：9 字报错写清上限 8 与实测 9，绝不静默截断或写入同批合法条", async () => {
+  it("R233 超长整批拒绝且零落盘：13 字报错写清上限 12 与实测 13，绝不静默截断或写入同批合法条", async () => {
     const f = await fixture("r189-too-long-");
     try {
       const writes0 = f.paseo.calls.setMetadata.length;
       const res = await f.callUpsert("agent-r189", [
         { title: "同批合法条", wakeExempt: "window_wait", windowWaitReason: "任务收尾" },
-        { title: "超长九字条", wakeExempt: "window_wait", windowWaitReason: NINE_CJK },
+        { title: "超长十三字条", wakeExempt: "window_wait", windowWaitReason: THIRTEEN_CJK },
       ]);
       expect(res.isError).toBe(true);
       const message = failureText(res);
       expect(message).toContain("windowWaitReason");
-      expect(message).toMatch(/上限\s*8/);
-      expect(message).toMatch(/实际\s*9/);
+      expect(message).toMatch(/上限\s*12/);
+      expect(message).toMatch(/实际\s*13/);
       expect(message).toContain("整批未写入");
       expect(f.paseo.calls.setMetadata.length).toBe(writes0);
       expect(f.paseo.readDoc("agent-r189")).toBeNull();
@@ -378,17 +387,17 @@ describe("R189 登记校验、持久化、清除联动与旧数据", () => {
       const before = JSON.stringify(f.paseo.readDoc("agent-r189"));
       const writes1 = f.paseo.calls.setMetadata.length;
 
-      for (const bad of [`  ${NINE_CJK}  `, "123456789", FAMILY.repeat(MAX + 1), "e\u0301".repeat(MAX + 1), "😀".repeat(MAX + 1)]) {
+      for (const bad of [`  ${THIRTEEN_CJK}  `, "1234567890123", FAMILY.repeat(MAX + 1), "e\u0301".repeat(MAX + 1), "😀".repeat(MAX + 1)]) {
         const rejected = await f.callUpsert("agent-r189", [{ id: "R1", windowWaitReason: bad }]);
         expect(rejected.isError, `应拒绝 ${JSON.stringify(bad)}`).toBe(true);
         const msg = failureText(rejected);
         expect(msg).toContain("windowWaitReason");
-        expect(msg).toMatch(/上限\s*8/);
-        expect(msg).toMatch(/实际\s*9/);
+        expect(msg).toMatch(/上限\s*12/);
+        expect(msg).toMatch(/实际\s*13/);
         expect(f.paseo.calls.setMetadata.length).toBe(writes1);
         expect(JSON.stringify(f.paseo.readDoc("agent-r189"))).toBe(before);
       }
-      // 失败后原值原样保留，未被截断成 8 字。
+      // 失败后原值原样保留，未被截断成 12 字。
       expect(f.paseo.readDoc("agent-r189")!.items[0]!.windowWaitReason).toBe("等你下班");
     } finally {
       await f.dispose();
@@ -450,10 +459,10 @@ describe("R189 登记校验、持久化、清除联动与旧数据", () => {
       const first = await f.callUpsert("agent-r189", [{ id: "R3", windowWaitReason: "  任务收尾  " }]);
       expect(first.isError, failureText(first)).toBeUndefined();
       expect(f.paseo.readDoc("agent-r189")!.items[2]).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: "任务收尾" });
-      const replaced = await f.callUpsert("agent-r189", [{ id: "R3", windowWaitReason: EIGHT_CJK }]);
+      const replaced = await f.callUpsert("agent-r189", [{ id: "R3", windowWaitReason: TWELVE_CJK }]);
       expect(replaced.isError, failureText(replaced)).toBeUndefined();
-      expect(f.paseo.readDoc("agent-r189")!.items[2]).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: EIGHT_CJK });
-      expect(briefsOf(replaced).get("R3")!.windowWaitReason).toBe(EIGHT_CJK);
+      expect(f.paseo.readDoc("agent-r189")!.items[2]).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: TWELVE_CJK });
+      expect(briefsOf(replaced).get("R3")!.windowWaitReason).toBe(TWELVE_CJK);
     } finally {
       await f.dispose();
     }
@@ -498,9 +507,9 @@ describe("R189 登记校验、持久化、清除联动与旧数据", () => {
       expect(touched.isError, failureText(touched)).toBeUndefined();
       expect(f.paseo.readDoc("agent-r189")!.items[3]).toMatchObject({ wakeExempt: "window_wait", windowWaitReason: "等你下班", remaining: "只差发布" });
       expect(briefsOf(touched).get("R4")!.windowWaitReason).toBe("等你下班");
-      const replaced = await f.callUpsert("agent-r189", [{ id: "R4", windowWaitReason: "  任务收尾等你下班  " }]);
+      const replaced = await f.callUpsert("agent-r189", [{ id: "R4", windowWaitReason: `  ${TWELVE_CJK}  ` }]);
       expect(replaced.isError, failureText(replaced)).toBeUndefined();
-      expect(f.paseo.readDoc("agent-r189")!.items[3]!.windowWaitReason).toBe(EIGHT_CJK);
+      expect(f.paseo.readDoc("agent-r189")!.items[3]!.windowWaitReason).toBe(TWELVE_CJK);
 
       // 清豁免：原因随之一并删除，副行回到普通待排期；同时显式传 null 也合法。
       const clearExempt = await f.callUpsert("agent-r189", [{ id: "R5", wakeExempt: null, windowWaitReason: null }]);
@@ -575,14 +584,14 @@ describe("R189 登记校验、持久化、清除联动与旧数据", () => {
         items: [
           item("R1", { status: "pending", wakeExempt: "umbrella", windowWaitReason: "任务收尾" } as any),
           item("R2", { status: "pending", windowWaitReason: "等你下班" } as any),
-          item("R3", { status: "pending", wakeExempt: "window_wait", windowWaitReason: "任务收尾等你下班" }),
+          item("R3", { status: "pending", wakeExempt: "window_wait", windowWaitReason: TWELVE_CJK }),
         ],
       });
       const view = await f.callControl("agent-stale", "get");
       const byId = new Map(view.items.map(entry => [entry.id, entry]));
       expect(deriveRequirementLiveSubline({ item: byId.get("R1")!, byId, live: null })).toEqual({ kind: "exempt_umbrella", icon: "Umbrella", tone: "muted", text: "总括追踪" });
       expect(deriveRequirementLiveSubline({ item: byId.get("R2")!, byId, live: null })).toEqual({ kind: "queued", icon: "Circle", tone: "muted", text: "待排期" });
-      expect(deriveRequirementLiveSubline({ item: byId.get("R3")!, byId, live: null })).toEqual({ kind: "exempt_window", icon: "Hourglass", tone: "muted", text: `等合适时机 · ${EIGHT_CJK}` });
+      expect(deriveRequirementLiveSubline({ item: byId.get("R3")!, byId, live: null })).toEqual({ kind: "exempt_window", icon: "Hourglass", tone: "muted", text: `等合适时机 · ${TWELVE_CJK}` });
       const listed = briefsOf(await f.callList("agent-stale"));
       expect("windowWaitReason" in listed.get("R2")!).toBe(false);
 

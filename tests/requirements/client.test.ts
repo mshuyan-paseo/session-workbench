@@ -102,7 +102,7 @@ import { RequirementCard } from "../../client/requirements/card";
 import { EXTRA_MUTED_OPACITY, fontSizeOf, textLineHeight, trackMetrics } from "../../client/requirements/theme";
 import { requirementPill, requirementViewFromMetadata } from "../../client/requirements/requirement-view";
 import { METADATA_KEY, newRequirementSessionDoc, type RequirementItem, type RequirementView } from "../../shared/contracts";
-import { HIDDEN_VIEW, requirementSessionState, summarizeRequirements } from "../../shared/requirements";
+import { HIDDEN_VIEW, isRequirementPillVisible, requirementSessionState, summarizeRequirements } from "../../shared/requirements";
 
 const theme = {
   colors: {
@@ -259,19 +259,27 @@ describe("胶囊注册与清理", () => {
 });
 
 describe("requirementPill 文案口径", () => {
-  it("隐藏/空清单返回 null；全取消、全部完成、待确认与进行中各有文案", () => {
+  it("R233：隐藏/空清单/仅 1 条有效需求（各状态、全取消、仅已并入）返回 null；activeTotal>=2 时全部完成与普通进度各有文案", () => {
     expect(requirementPill(null)).toBeNull();
     expect(requirementPill(viewOf([]))).toBeNull();
     expect(requirementPill(viewOf([item()], { visible: false }))).toBeNull();
-    expect(requirementPill(viewOf([item({ status: "cancelled" })]))).toEqual({ title: "需求清单", label: "需求 · 已取消" });
+    for (const status of ["pending", "in_progress", "waiting", "done", "cancelled"] as const) {
+      const single = viewOf([item({ status })]);
+      expect(isRequirementPillVisible(single), `${status} 单条隐藏`).toBe(false);
+      expect(requirementPill(single), `${status} 单条无胶囊`).toBeNull();
+    }
+    expect(requirementPill(viewOf([item({ status: "cancelled" }), item({ id: "R2", status: "cancelled" })]))).toBeNull();
+    expect(requirementPill(viewOf([item({ status: "cancelled", mergedInto: "R9" })]))).toBeNull();
+    expect(requirementPill(viewOf([item({ status: "done" }), item({ id: "R2", status: "cancelled" })]))).toBeNull();
+    expect(requirementPill(viewOf([item({ status: "done" }), item({ id: "R2", status: "done" }), item({ id: "R3", status: "cancelled" })]))).toEqual({ title: "需求清单", label: "需求 · 已完成 2/2" });
     expect(requirementPill(viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]))).toEqual({ title: "需求清单", label: "需求 · 已完成 2/2" });
-    expect(requirementPill(viewOf([item({ status: "done" }), item({ id: "R2", status: "cancelled" })]))).toEqual({ title: "需求清单", label: "需求 · 已完成 1/1" });
     expect(requirementPill(viewOf([item(), item({ id: "R2", status: "done" })]))).toEqual({ title: "需求清单", label: "需求 · 1/2" });
-    expect(requirementPill(viewOf([item({ status: "in_progress" })]))).toEqual({ title: "需求清单", label: "需求 · 0/1" });
+    expect(requirementPill(viewOf([item({ status: "in_progress" }), item({ id: "R2" })]))).toEqual({ title: "需求清单", label: "需求 · 0/2" });
   });
 
-  it("没有进行中、只剩待确认时显示「需求 · 待确认 X/Y」；仍有进行中则保持普通口径", () => {
-    expect(requirementPill(viewOf([item({ status: "waiting" })]))).toEqual({ title: "需求清单", label: "需求 · 待确认 0/1" });
+  it("R233：没有进行中、activeTotal>=2 且只剩待确认时显示「需求 · 待确认 X/Y」；仍有进行中则保持普通口径", () => {
+    expect(requirementPill(viewOf([item({ status: "waiting" })]))).toBeNull();
+    expect(requirementPill(viewOf([item({ status: "waiting" }), item({ id: "R2", status: "waiting" })]))).toEqual({ title: "需求清单", label: "需求 · 待确认 0/2" });
     expect(requirementPill(viewOf([item({ status: "waiting" }), item({ id: "R2", status: "done" })]))).toEqual({ title: "需求清单", label: "需求 · 待确认 1/2" });
     expect(requirementPill(viewOf([item(), item({ id: "R2", status: "waiting" }), item({ id: "R3", status: "done" })]))).toEqual({ title: "需求清单", label: "需求 · 待确认 1/3" });
     // 有进行中条目时不抢占普通进度口径。
@@ -391,7 +399,7 @@ describe("RequirementPanel 轨道面板契约", () => {
   const clearBtnOf = (tree: any[]) => pressables(tree).find(el => el.props.accessibilityLabel === "清理已完成和已取消的需求")!;
 
   it("容器：桌面 width 380 / 手机 100%，maxWidth 100%、flex 1、minHeight 0、上 4（手机 0）下 4，无背景色、无左右内边距（派单83 双态契约）", () => {
-    mocks.view = viewOf([item()]);
+    mocks.view = viewOf([item(), item({ id: "R2", status: "in_progress" })]);
     const desktop = rootOf(renderPanel(panelProps()));
     expect(desktop.props.style.width).toBe(380);
     expect(desktop.props.style.maxWidth).toBe("100%");
@@ -444,7 +452,7 @@ describe("RequirementPanel 轨道面板契约", () => {
   });
 
   it("R174：挂载只发一次只读 live RPC；视图仍由官方 useAgent 原生响应式供给，不挂载 control get/refresh/写入", async () => {
-    mocks.view = viewOf([item()]);
+    mocks.view = viewOf([item(), item({ id: "R2", status: "in_progress" })]);
     const props = panelProps();
     renderPanel(props);
     await tick();
@@ -453,7 +461,7 @@ describe("RequirementPanel 轨道面板契约", () => {
   });
 
   it("滚动区：flex 1 / minHeight 0，无固定 maxHeight（派单83：弹性滚动器，由宿主 80% 屏高 / 440 约束）", () => {
-    mocks.view = viewOf([item()]);
+    mocks.view = viewOf([item(), item({ id: "R2", status: "pending" })]);
     for (const l of [layout, compactLayout]) {
       const scroll = renderPanel(panelProps({ layout: l })).find(el => el.type === ScrollView)!;
       expect(scroll.props.style).toEqual({ flex: 1, minHeight: 0 });
@@ -572,9 +580,9 @@ describe("RequirementPanel 轨道面板契约", () => {
     expect(clearBtnOf(tree).props.disabled).toBe(false);
   });
 
-  it("清理返回仍可见（有剩余未完成项）：不调用 close，原地展示剩余列表", async () => {
-    mocks.view = viewOf([item(), item({ id: "R2", status: "done" })]);
-    mocks.rpcView = viewOf([item()]);
+  it("清理返回仍有 >=2 条有效需求：不调用 close，原地展示剩余列表", async () => {
+    mocks.view = viewOf([item(), item({ id: "R3", status: "pending" }), item({ id: "R2", status: "done" })]);
+    mocks.rpcView = viewOf([item(), item({ id: "R3", status: "pending" })]);
     const props = panelProps();
     const tree = renderPanel(props);
     clearBtnOf(tree).props.onPress();
@@ -587,8 +595,22 @@ describe("RequirementPanel 轨道面板契约", () => {
     expect(texts(after)).toContain("需求");
   });
 
+  it("清理到仅剩 1 条有效需求：R233 立即调用 close 关闭面板（桌面与 compact 一致），绝不留下悬空弹层", async () => {
+    mocks.view = viewOf([item(), item({ id: "R2", status: "done" }), item({ id: "R3", status: "cancelled" })]);
+    mocks.rpcView = viewOf([item()]);
+    for (const layoutMode of [layout, compactLayout]) {
+      mocks.rpcCalls.length = 0;
+      const props = panelProps({ layout: layoutMode });
+      const tree = renderPanel(props);
+      clearBtnOf(tree).props.onPress();
+      await tick();
+      expect(mocks.rpcCalls).toEqual([{ agentId: "agent-a", action: "clear_closed" }]);
+      expect(props.close).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("清理到 0（返回隐藏）：调用 close 关闭面板；全组件树零 TextInput", async () => {
-    mocks.view = viewOf([item({ status: "done" }), item({ id: "R2", status: "cancelled" })]);
+    mocks.view = viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]);
     mocks.rpcView = { ...HIDDEN_VIEW };
     const props = panelProps();
     const tree = renderPanel(props);
@@ -602,7 +624,7 @@ describe("RequirementPanel 轨道面板契约", () => {
   });
 
   it("清理失败：不关闭面板，行尾「清理失败，点按重试」（statusWarning）+ 下方错误原文行（sm / statusWarning / 左右 12）", async () => {
-    mocks.view = viewOf([item({ status: "done" })]);
+    mocks.view = viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]);
     mocks.rpcError = new Error("需求清单索引无法读取");
     const props = panelProps();
     let tree = renderPanel(props);
@@ -680,7 +702,7 @@ describe("RequirementPanel 手风琴与手动关单", () => {
   });
 
   it("未完成项展开渲染「标记完成/取消需求」，点击发送 set_status 判别输入", async () => {
-    mocks.view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" })]);
+    mocks.view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" }), item({ id: "R2", title: "乙", status: "pending" })]);
     const p = props();
     let tree = renderPanel(p);
     rowOf(tree, "R1").props.onPress();
@@ -702,7 +724,11 @@ describe("RequirementPanel 手风琴与手动关单", () => {
   });
 
   it("已结束项展开只展示备注，不渲染任何关单按钮", () => {
-    mocks.view = viewOf([item({ id: "R1", status: "done", latestNote: "验收通过" }), item({ id: "R2", status: "cancelled", latestNote: "用户撤销" })]);
+    mocks.view = viewOf([
+      item({ id: "R1", status: "done", latestNote: "验收通过" }),
+      item({ id: "R2", status: "cancelled", latestNote: "用户撤销" }),
+      item({ id: "R3", status: "done", title: "另一已完成" }),
+    ]);
     const p = props();
     let tree = renderPanel(p);
     rowOf(tree, "R1").props.onPress();
@@ -710,12 +736,12 @@ describe("RequirementPanel 手风琴与手动关单", () => {
     expect(texts(tree)).toContain("验收通过");
     expect(texts(tree)).not.toContain("标记完成");
     expect(texts(tree)).not.toContain("取消需求");
-    // 2 行 + 1 清理行，无额外按钮。
-    expect(pressables(tree)).toHaveLength(3);
+    // 3 行 + 1 清理行，无额外按钮（R233：保留 2 条有效需求使面板处于可见态）。
+    expect(pressables(tree)).toHaveLength(4);
     rowOf(tree, "R2").props.onPress();
     tree = renderPanel(p, false);
     expect(texts(tree)).toContain("用户撤销");
-    expect(pressables(tree)).toHaveLength(3);
+    expect(pressables(tree)).toHaveLength(4);
   });
 
   it("手动关单进行中：关单按钮与清理行统一 busy 禁用，operating 防重入，不误报「清理中…」", async () => {
@@ -747,7 +773,7 @@ describe("RequirementPanel 手风琴与手动关单", () => {
   });
 
   it("手动关单失败：面板内展示错误原文（alert）、不关闭面板；无清理行时也可见且不出现清理失败文案", async () => {
-    mocks.view = viewOf([item({ id: "R1", latestNote: "进展" })]);
+    mocks.view = viewOf([item({ id: "R1", latestNote: "进展" }), item({ id: "R2", title: "乙", status: "pending" })]);
     mocks.rpcError = new Error("需求清单索引无法读取");
     const p = props();
     let tree = renderPanel(p);
@@ -793,9 +819,9 @@ describe("RequirementPanel 手风琴与手动关单", () => {
   });
 
   it("清理卫生：展开项保留则维持展开；展开项被移除则复位展开态", async () => {
-    // 展开项保留：R1 pending 展开，清理只移除 R2 done。
-    mocks.view = viewOf([item({ id: "R1", latestNote: "进展甲" }), item({ id: "R2", status: "done" })]);
-    mocks.rpcView = viewOf([item({ id: "R1", latestNote: "进展甲" })]);
+    // 展开项保留：R1 pending 展开，清理只移除 R2 done，仍剩 >=2 条有效需求保持面板可见。
+    mocks.view = viewOf([item({ id: "R1", latestNote: "进展甲" }), item({ id: "R3", status: "pending" }), item({ id: "R2", status: "done" })]);
+    mocks.rpcView = viewOf([item({ id: "R1", latestNote: "进展甲" }), item({ id: "R3", status: "pending" })]);
     const p = props();
     let tree = renderPanel(p);
     rowOf(tree, "R1").props.onPress();
@@ -805,9 +831,9 @@ describe("RequirementPanel 手风琴与手动关单", () => {
     tree = renderPanel(p, false);
     expect(texts(tree)).toContain("进展甲");
     expect(rowOf(tree, "R1").props.accessibilityState).toEqual({ expanded: true });
-    // 展开项被移除：R1 done 展开，清理移除 R1 只剩 R2。
-    mocks.view = viewOf([item({ id: "R1", status: "done", latestNote: "验收通过" }), item({ id: "R2", title: "乙" })]);
-    mocks.rpcView = viewOf([item({ id: "R2", title: "乙" })]);
+    // 展开项被移除：R1 done 展开，清理移除 R1 后仍剩 R2、R3 两条有效需求。
+    mocks.view = viewOf([item({ id: "R1", status: "done", latestNote: "验收通过" }), item({ id: "R2", title: "乙" }), item({ id: "R3", title: "丙" })]);
+    mocks.rpcView = viewOf([item({ id: "R2", title: "乙" }), item({ id: "R3", title: "丙" })]);
     const q = props();
     tree = renderPanel(q);
     rowOf(tree, "R1").props.onPress();

@@ -295,7 +295,7 @@ export function compactRequirementDeferReason(reason: string): string {
  *      CircleDot 蓝：`执行中 · <hostLabel>`（单机有标签）/ `执行中 · N 机`（多主机）/ `执行中`（无标签）；
  *   3. status=waiting，或条目绑定的 waitingCardId 在有效待确认卡集合中 → HelpCircle 橙：`等你确认`；
  *   4. wakeExempt=umbrella → Umbrella 灰：`总括追踪`；window_wait → Hourglass 灰：`等合适时机`；
- *      有 windowWaitReason 短原因时显示 `等合适时机 · <原因>`（R189；原因最多 8 个可见字符，单行完整显示）；
+ *      有 windowWaitReason 短原因时显示 `等合适时机 · <原因>`（R189；R233 起原因最多 12 个可见字符，单行完整显示）；
  *   5. status=in_progress → PauseCircle 灰蓝：主控运行中 `主控推进中`，否则 `已开工 · 暂未派单`；
  *      其中已登记 assignees 但未观测到运行的需求，仅当 live 覆盖完整（complete=true、
  *      timedOut=false、无未观测主机，确无运行会话）时才可显示 `已开工 · 暂未派单`；
@@ -391,6 +391,17 @@ export const HIDDEN_VIEW: RequirementView = Object.freeze({
   summary: EMPTY_SUMMARY,
   updatedAt: null,
 });
+
+/**
+ * R233（用户经确认卡 c-154 于 2026-12-30 拍板）：需求胶囊是否可见的唯一真相源。
+ * 只有视图可见、清单非空且有效需求 activeTotal >= 2 时才显示；
+ * 0 条或仅 1 条有效需求（无论 pending/in_progress/waiting/done/cancelled，或仅剩已并入项）一律隐藏。
+ * 客户端胶囊、RequirementPanel 的 R82 自动关闭与 live 读取前提共用本函数，不得各自另写口径。
+ */
+export function isRequirementPillVisible(view: RequirementView | null | undefined): view is RequirementView {
+  if (!view?.visible || view.items.length === 0) return false;
+  return view.summary.activeTotal >= 2;
+}
 
 /** 由会话持久化文档构造视图；归档或空清单一律返回 HIDDEN_VIEW（不泄露归档内容）。 */
 export function requirementViewOf(doc: { items: readonly RequirementItem[]; archivedAt: number | null; updatedAt: number } | null | undefined): RequirementView {
@@ -685,7 +696,9 @@ const OPEN_REQUIREMENTS_NUDGE_PREFIX = "待处理提醒：";
  * 未关闭需求精简索引（agent.open.before 注入与目标续跑共用；派单 169 R66 重排精简；派单 210 R79 透传提醒）：
  * 仅取未关闭条目，按唯一排序函数 sortRequirements 输出，为空返回 undefined；
  * 默认上限 12 条，每项严格单行：编号 | 标题 | 剩余工作量大小（未填按 medium）| 还差什么（remaining，旧数据未填写）
- * | 等谁（生效中的 blockedBy 编号；status=waiting 且无依赖时为“用户”；否则“无”）。
+ * | 等谁（R233：静态按清晰优先级组合，不丢等待因素——生效中的 blockedBy 编号最先，其次 status=waiting 的“用户”，
+ *   最后 wakeExempt=window_wait 的“窗口(<windowWaitReason>)”或“窗口”；都无时为“无”）。
+ *   窗口等待状态只读条目自身字段静态回显，零扫描、零额外 RPC；umbrella 与普通条目绝不误显为窗口。
  * 不再输出冗长 doneWhen、latestNote、依据 evidence 与停滞轮数。整体包裹 <session-requirements-open>。
  * 末尾仅在 computeRequirementNudges(items) 非空时追加最多 3 条严格单行的「待处理提醒：」短行
  * （每条含前缀 ≤ OPEN_REQUIREMENTS_NUDGE_LINE_MAX_CHARS 字符）；无活跃提醒时零多余行，保持既有精简输出。
@@ -704,7 +717,13 @@ export function formatOpenRequirementsIndex(
   const maxItems = options.maxItems ?? 12;
   const lines = open.slice(0, maxItems).map(item => {
     const blockers = effectiveBlockedBy(item, byId).map(entry => entry.id);
-    const waiting = blockers.length > 0 ? blockers.join("、") : item.status === "waiting" ? "用户" : "无";
+    const waitParts = [...blockers];
+    if (item.status === "waiting") waitParts.push("用户");
+    if (item.wakeExempt === "window_wait") {
+      const reason = typeof item.windowWaitReason === "string" ? oneLine(item.windowWaitReason) : "";
+      waitParts.push(reason.length > 0 ? `窗口(${reason})` : "窗口");
+    }
+    const waiting = waitParts.length > 0 ? waitParts.join("、") : "无";
     const remaining = item.remaining?.trim() ? truncate(oneLine(item.remaining), 120) : "未填写";
     const parts = [
       item.id,

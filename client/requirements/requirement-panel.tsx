@@ -3,9 +3,9 @@ import { Pressable, Text, View } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { requirementLiveFactsSchema, requirementLiveRpc, requirementRpc, type RequirementLiveFacts, type RequirementView } from "../../shared/contracts";
-import { clearableRequirementCount } from "../../shared/requirements";
+import { clearableRequirementCount, isRequirementPillVisible } from "../../shared/requirements";
 import { RequirementCard } from "./card";
-import { requirementLiveViewKey, requirementPill, useRequirementView } from "./requirement-view";
+import { requirementLiveViewKey, useRequirementView } from "./requirement-view";
 import { fontSizeOf, trackMetrics } from "./theme";
 import { formatDisplayError } from "../../shared/sanitize";
 
@@ -27,7 +27,7 @@ import { formatDisplayError } from "../../shared/sanitize";
  *
  * 需求维护以对话中的 Agent 工具为主；面板提供两个受控写动作：
  * ① 「清理已完成/已取消」一键移除已结束条目，完整保留未完成条目且编号序列绝不重置，
- *    清理到 0 条时视图自动隐藏、同步收起 PC 与移动端胶囊并关闭面板；
+ *    R233 起清理到仅剩 1 条或 0 条有效需求时胶囊隐藏并同步关闭面板；
  * ② 点击单条原地手风琴展开（仅展开一条），未完成条目（pending/in_progress/waiting）
  *    可在备注下方「标记完成 / 取消需求」手动关单（set_status 串行事务）。
  * 两个写动作共用 operating/busy 锁防并发竞态；失败在面板内展示错误原文，不吞异常。
@@ -42,9 +42,10 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
   // （updatedAt / 条目 revision/updatedAt 等视图指纹变动）时重读一次。同一 agent+视图指纹的在途请求去重
   // （切走再切回可复用同一 promise）；旧请求清理失效，迟到/乱序响应按序号丢弃。
   // 同一会话重读期间保留最近一次成功事实并标记 liveStale，由共享派生函数只取肯定结论，避免可见闪烁；
-  // 切换会话立即清空；重读失败/超时/非法响应丢弃旧事实；视图为空或隐藏不发请求。
+  // 切换会话立即清空；重读失败/超时/非法响应丢弃旧事实；视图为空/隐藏/仅 1 条有效需求（胶囊隐藏）不发请求。
   // 无定时器、无轮询、无订阅、无 metadata 写入。
-  const shouldReadLive = view !== null && view.visible && view.items.length > 0;
+  // R233：live 读取与胶囊可见性共用同一真相源；胶囊隐藏后绝不发多余 live 请求。
+  const shouldReadLive = isRequirementPillVisible(view);
   const [liveRead, setLiveRead] = useState<{ agentId: string; viewKey: string; facts: RequirementLiveFacts } | null>(null);
   const liveRequestSeq = useRef(0);
   const liveInFlight = useRef(new Map<string, Promise<unknown>>());
@@ -121,9 +122,9 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
    * 不会关闭已打开的抽屉/弹层。桌面端锚定气泡（!compact）在需求胶囊因外部元数据更新隐藏时必须自行 close，
    * 绝不能悬停在旧胶囊坐标；移动端/窄屏 compact 是贴底全宽抽屉，无锚点错位，保持打开实时刷新为空态。
    * error 非空时保留 R2-G5-03 脱敏错误展示；RPC 在途（busy）不抢先关闭，等结果落定后由 error/显式 close 决定。
-   * 面板自身清理到 0 的 existing 显式 close（clearClosed）保持不变。
+   * R233：同一真相源 isRequirementPillVisible 覆盖 0 条与仅剩 1 条有效需求；clearClosed 成功后也据此立即收起。
    */
-  const pillHidden = requirementPill(view) === null;
+  const pillHidden = !isRequirementPillVisible(view);
   useEffect(() => {
     if (compact || !pillHidden || error !== null || busy !== null) return;
     requestClose();
@@ -136,8 +137,8 @@ export function RequirementPanel({ agentId, theme, layout, close, seed }: Plugin
       const next = await call({ agentId, action: "clear_closed" });
       // 展开卫生：展开项若已不在清理后的清单中，复位展开态，避免残留指向已移除条目。
       setExpandedId(current => current === null || next.items.some(item => item.id === current) ? current : null);
-      // 清理到 0 条：胶囊自动隐藏，关闭面板；仍有未完成项：保持面板打开展示剩余列表。
-      if (!next.visible) requestClose();
+      // R233：清理到仅剩 1 条或 0 条有效需求，胶囊隐藏并立即关闭面板；仍有 >=2 条有效需求则原地展示剩余列表。
+      if (!isRequirementPillVisible(next)) requestClose();
     } catch (e) { setError({ kind: "clear", message: formatDisplayError(e) }); }
     finally { operating.current = false; setBusy(null); }
   }

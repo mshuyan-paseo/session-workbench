@@ -117,7 +117,7 @@ export interface UpsertEntry {
    */
   wakeExempt?: RequirementWakeExempt | null;
   /**
-   * R189：wakeExempt=window_wait 时的可选短原因。去首尾空白后最多 8 个用户可见字符、禁止换行；
+   * R189：wakeExempt=window_wait 时的可选短原因。R233 起去首尾空白后最多 12 个用户可见字符、禁止换行；
    * 超长/换行整批拒绝零落盘。仅在最终 wakeExempt 为 window_wait 且原因非空时有效；
    * 传空串/纯空白/null 清除原因；清除或改写豁免时自动连带清除原因；未传保留原值。
    */

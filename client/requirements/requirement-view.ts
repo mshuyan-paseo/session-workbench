@@ -1,6 +1,6 @@
 import { useAgent } from "@getpaseo/plugin/client";
 import { LEGACY_METADATA_KEY, METADATA_KEY, requirementSessionSchema, type RequirementView } from "../../shared/contracts";
-import { HIDDEN_VIEW, requirementViewOf } from "../../shared/requirements";
+import { HIDDEN_VIEW, isRequirementPillVisible, requirementViewOf } from "../../shared/requirements";
 
 /**
  * 需求视图的官方原生响应式读取（v0.3.1+ dev，根治守护进程重启后胶囊永久消失）。
@@ -56,17 +56,13 @@ export function requirementLiveViewKey(view: RequirementView | null): string {
   ]);
 }
 
-/** 胶囊文案：没有可见需求时完全隐藏；全部取消、全部完成、纯待确认与进行中各有口径。 */
+/**
+ * 胶囊文案：是否显示只看唯一真相源 isRequirementPillVisible（R233：仅 activeTotal >= 2 显示）；
+ * 可见时全部完成、纯待确认与普通进度各有口径，已取消/仅已并入不再单独显示胶囊。
+ */
 export function requirementPill(view: RequirementView | null): { title: string; label: string } | null {
-  if (!view?.visible || view.items.length === 0) return null;
+  if (!isRequirementPillVisible(view)) return null;
   const summary = view.summary;
-  // 派单169 追加一：仅剩已并入项时胶囊明确显示已并入数量（不计完成/取消）。
-  if (summary.activeTotal === 0 && summary.merged > 0) {
-    return { title: "需求清单", label: `需求 · 已并入 ${summary.merged}` };
-  }
-  if (summary.activeTotal === 0 && summary.cancelled > 0) {
-    return { title: "需求清单", label: "需求 · 已取消" };
-  }
   if (view.sessionState === "completed") {
     return { title: "需求清单", label: `需求 · 已完成 ${summary.done}/${summary.activeTotal}` };
   }

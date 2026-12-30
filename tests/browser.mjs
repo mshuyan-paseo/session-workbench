@@ -1210,6 +1210,8 @@ try {
         { title: '第一条需求：支持导出', status: 'in_progress', latestNote: '正在实现导出按钮', doneWhen: '导出 PDF 实测成功' },
         { title: '第二条需求：修复登录', status: 'pending', latestNote: '等待复现' },
         { title: '第三条需求：旧版兼容', status: 'done', latestNote: '已完成' },
+        // R233：清理后仍有 >=2 条有效需求，面板保持打开展示剩余列表。
+        { title: '第四条需求：保持待办', status: 'pending', latestNote: '等待后续处理' },
       ]);
       window.fixture.mountWorkbench();
     });
@@ -1232,12 +1234,16 @@ try {
     await page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true }).click();
     await page.waitForFunction(() => window.fixture.requirementCalls.some(c => c.action === 'clear_closed'));
     await page.getByRole('button', { name: 'R2 第二条需求：修复登录，待办', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: 'R4 第四条需求：保持待办，待办', exact: true }).waitFor({ state: 'visible' });
     assert.equal(await page.getByRole('button', { name: 'R1 第一条需求：支持导出，已完成', exact: true }).count(), 0);
   });
   await check('派单79 R4: 全部关单后清理到空清单——弹层自动关闭', async () => {
     await page.getByRole('button', { name: 'R2 第二条需求：修复登录，待办', exact: true }).click();
     await page.getByRole('button', { name: '标记完成 R2', exact: true }).click();
     await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'set_status').length === 2);
+    await page.getByRole('button', { name: 'R4 第四条需求：保持待办，待办', exact: true }).click();
+    await page.getByRole('button', { name: '标记完成 R4', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'set_status').length === 3);
     await page.getByRole('button', { name: '清理已完成和已取消的需求', exact: true }).click();
     await page.waitForFunction(() => window.fixture.requirementCalls.filter(c => c.action === 'clear_closed').length === 2);
     await page.locator(REQ_SHELL).waitFor({ state: 'detached' });

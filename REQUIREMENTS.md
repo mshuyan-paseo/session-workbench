@@ -3247,13 +3247,13 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 副行无原因：window_wait 显示「等合适时机」，沙漏灰不变且绝不从 latestNote/remaining/doneWhen 猜原因`
-  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 副行有原因：显示「等合适时机 · 原因」，恰好 8 字中英文与字素完整显示不截断，图标语义不变`
+- `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 副行有原因：显示「等合适时机 · 原因」，10 字与恰好 12 字中英文/字素完整显示不截断，图标语义不变`
   - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 原因只在 window_wait 时展示：umbrella/无豁免即使带残留原因也不显示，旧数据 schema 与精简回显不伪造字段`
-  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 持久化 schema 接受 1–8 个用户可见字符的单行原因，拒绝 9 字/换行/空串且不静默截断`
-  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 工具 schema：接受短原因/空串/纯空白/null，拒绝 9 字/换行/非字符串，超长报错写清上限 8 与实测 9`
-  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 工具描述与系统提示词：旧文案改为「等合适时机」，说明原因要短≤8字并给出示例，长度仍守既有上限`
-  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 登记落盘：短原因去首尾空白后保存，恰好 8 字中英文/字素完整保留，精简回显/视图/完整条目都带上`
-  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 超长整批拒绝且零落盘：9 字报错写清上限 8 与实测 9，绝不静默截断或写入同批合法条`
+- `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 持久化 schema 接受 1–12 个用户可见字符的单行原因，拒绝 13 字/换行/空串且不静默截断`
+- `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 工具 schema：接受 10/12 字短原因/空串/纯空白/null，拒绝 13 字/换行/非字符串，超长报错写清上限 12 与实测 13`
+- `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 工具描述与系统提示词：旧文案改为「等合适时机」，说明原因≤12字并区分等需求/等窗口，长度仍守既有上限`
+- `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 登记落盘：短原因去首尾空白后保存，10 字与恰好 12 字中英文/字素完整保留，精简回显/视图/完整条目都带上`
+- `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 超长整批拒绝且零落盘：13 字报错写清上限 12 与实测 13，绝不静默截断或写入同批合法条`
   - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 换行拒绝且零落盘：LF/CRLF/CR/U+2028/U+2029/单独换行均明确报错，不写入任何一条`
   - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 非 window_wait 传原因整批拒绝零落盘；已有 window_wait 只补原因或改原因放行`
   - `tests/requirements/r189-window-wait-reason.test.ts` :: `R189 清除原因与豁免联动：空串/纯空白/null 清原因保留等合适时机；清豁免或改 umbrella 连带清原因；其它更新保留`
@@ -4080,7 +4080,35 @@
   - `tests/shared/host-install-manifest.test.ts` :: `R225 宿主安装契约：SDK/manifest 精确对齐 0.23.0，运行时不再依赖 @getpaseo/client，清单 build 仍安装真实运行时依赖`
   - 既有 0.23 长命保护回归同步：`tests/shared/r221-r1-scoped-probe.test.ts`、`r221-r2-scoped-settlement.test.ts`、`r221-r3-outer-settlement.test.ts`、`tests/goal/r221-bounded-goal-timeline.test.ts`、`r221-r1-first-page-recovery.test.ts`、`tests/qa/r221-bounded-qa.test.ts`、`r221-r1-incomplete-fail-closed.test.ts`、`r221-r2-terminal-snapshot.test.ts`、`tests/shared/r221-service-lifecycle.test.ts` 等全套通过。
 
+### REQ-111：R233 单条隐藏需求胶囊、windowWaitReason 12 字上限与未闭索引窗口等待静态回显（分支 `feat/r233-capsule-and-window-wait`，基线 `origin/main = v0.9.0 = b8f5ec3def45332f815a5bfdd74731fb52fa9f68`，版本保持 `0.9.0`，仅功能分支）
+
+- 状态：`active`（用户于 2026-12-30 经确认卡 `c-154` 正式拍板 3 项轻量改造；隔离仓 `artifacts/work-r233-sw/repo`，仅推功能分支，不发版/不打 tag/不推 `main` 或 `dev`/不改 `scripts/**`/不动共享脱敏母版/不安装或重载线上插件）
+- 来源：2026-12-30 用户经确认卡 `c-154` 拍板；全程零事后 live 扫描、零新 RPC、零新定时器。开发期版本保持 `0.9.0`，红绿/门禁日志只存仓外 `artifacts/work-r233-sw/logs/`，不入 Git。
+- 原始需求：① 有效需求 `activeTotal <= 1` 时隐藏需求胶囊并联动 R82 自动关闭桌面弹层，清理已完成/已取消至仅剩 1 条或 0 条时立即收起且胶囊隐藏后不发 live；② `windowWaitReason` 可见字符上限由 8 放宽至 12（去首尾空白、禁止换行、中英文/字素各算 1，超 12 整批拒绝并报上限 12 与实际长度、绝不截断），10 字与 12 字合法、13 字拒绝；③ `<session-requirements-open>` 索引「等：」列静态回显 `window_wait`（有原因 `窗口(<reason>)`、无原因 `窗口`，与生效 `blockedBy` 组合不丢信息、`waiting` 无依赖仍显示 `用户`、`umbrella`/普通不误显），不增行、不扫描、不发 RPC；④ 同步更新工具说明/提示词/文档并按 `c-154` 新口径更新既有测试，不删测不削弱断言。
+- 验收场景与真实宿主契约：
+  1. **胶囊唯一真相源（`shared/requirements.ts::isRequirementPillVisible`、`client/requirements/requirement-view.ts::requirementPill`）**：仅 `view.visible && view.items.length > 0 && view.summary.activeTotal >= 2` 返回 true；`null`/空/不可见/仅 1 条有效需求（无论 `pending`/`in_progress`/`waiting`/`done`/`cancelled`，或仅已并入 `activeTotal === 0 && merged > 0`）一律隐藏且 `requirementPill` 返回 `null`，原「已取消」「已并入 N」独立胶囊分支随规则退役；2 条及以上有效需求时全部完成、纯待确认与普通进度（`done/activeTotal`）文案口径保持，已取消/已并入不计入 `activeTotal`。
+  2. **面板联动与零多余 live（`client/requirements/requirement-panel.tsx`）**：`shouldReadLive` 与 R82 自动关闭 effect 均改用 `isRequirementPillVisible(view)`；桌面端胶囊隐藏时自动调用一次幂等 `requestClose()`，`compact` 外部隐藏仍保持打开但同样不发 live；用户点「清理已完成/已取消」成功得到仅剩 1 条或 0 条有效需求时 `clearClosed` 立即 `requestClose()` 收起，面板不悬空且不再发多余 live；有 `error` 待展示或 `busy` 在途时不抢先误关；清理后仍 `activeTotal >= 2` 则原地展示剩余列表。
+  3. **12 字上限（`shared/contracts.ts`、`server/requirements/agent-tools.ts`、`server/requirements/service.ts`）**：`REQUIREMENT_WINDOW_WAIT_REASON_MAX_CHARS = 12`；继续先拒绝换行类字符再 `trim()`，按 `Intl.Segmenter` 字素簇计数（环境缺失退化码点），中英文/表情/组合字符均算 1 个用户可见字符；10 字 `等公司-pc零DSH`、12 字中文/混合/英文/组合/表情合法且原样落盘不截断；13 字（含加空白 padding 后）整批拒绝、零写入 `setMetadata`、原文档字节不变，错误含 `windowWaitReason`、`上限 12 个字符`、`实际 13 个字符`、`绝不截断`；工具 schema、持久化/精简回显/控制视图/重启恢复/并入锁定沿用原规则。
+  4. **工具描述、提示词与预算（`server/requirements/agent-tools.ts`）**：`windowWaitReason` 字段描述、`requirement_upsert` 描述中最多/上限 8 统一改为 12；精简系统提示词改 `windowWaitReason≤12字` 并补半句明确区分「等别的需求用 `blockedBy`，等外部窗口在归档/挂门铃同轮标 `window_wait`」；压缩旧措辞后预算不增：提示词 both=1373≤1373、onlyUpsert=1235≤1235、onlyList=233≤273、`requirement_upsert.description`=1713≤1714；`shared/requirements.ts`、`client/requirements/card.tsx`、`server/requirements/service.ts` 相关注释同步 12 字。
+  5. **索引静态回显（`shared/requirements.ts::formatOpenRequirementsIndex`）**：保持 `- 编号 | 标题 | size | 还差：remaining | 等：…` 严格单行格式、默认上限 12 条、nudges 与工具禁用边界原样；`等：` 按清晰优先级组合不丢等待因素：生效 `blockedBy` 编号（`、` 连接）→ `status === "waiting"` 的 `用户` → `wakeExempt === "window_wait"` 的 `窗口(<windowWaitReason>)` 或 `窗口`；三无则 `无`。例 `R231、R222、窗口(等最后2仓)`、`R224` 十字原因 `窗口(等公司-pc零DSH)`、`用户、窗口(原因)`、`R231、用户`；`umbrella` 带残留原因、普通条目 remaining/latestNote 提到窗口均不误显；指向已关闭/不存在编号的旧 `blockedBy` 不参与；只读条目自身字段静态回显，零额外 RPC、零扫描、零定时器。
+  6. **先红后绿与门禁**：在未改生产基线 `b8f5ec3d` 上新增 `tests/requirements/r233-capsule-window-wait.test.ts` 9/9 红与更新后的 `r189-window-wait-reason.test.ts` 8/15 红（合计 17 failed / 7 passed，`logs/r233-red.log`），真实无头 Edge `tests/r233-browser.mjs` 在单条隐藏胶囊处红；实现后新单测 9/9、r189 15/15、全量 `vitest`、UI 结构、真实 Edge R233 2/2 checks 与既有套件全绿。既有“单条显示胶囊/全取消文案”测试按 `c-154` 严格迁移为 1 条隐藏、2 条显示、清理到 1 条自动关；原为纯待确认/已完成/已取消/仅已并入文案只放 1 条样本的测试调整为 2 条有效样本或明确断言隐藏，未删测未削弱断言。新增/修改测试不硬编码版本号/顶层 `## Unreleased`/`node_modules/` 路径。`scripts/**`、共享脱敏母版与 `package.json.version="0.9.0"` 零 diff（`package.json` 仅新增 `test:r233-requirements-browser` 并纳入 `verify:ui`）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/requirements/r233-capsule-window-wait.test.ts` :: `R233 项1：需求胶囊可见性唯一真相源`
+  - `tests/requirements/r233-capsule-window-wait.test.ts` :: `R233 项2：windowWaitReason 上限 12 个用户可见字符`
+  - `tests/requirements/r233-capsule-window-wait.test.ts` :: `R233 项3：未闭索引「等：」列静态回显 window_wait（零扫描/零额外 RPC）`
+  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 持久化 schema 接受 1–12 个用户可见字符的单行原因，拒绝 13 字/换行/空串且不静默截断`
+  - `tests/requirements/r189-window-wait-reason.test.ts` :: `R233 工具描述与系统提示词：旧文案改为「等合适时机」，说明原因≤12字并区分等需求/等窗口，长度仍守既有上限`
+  - `tests/requirements/r233-capsule-window-wait.test.ts` :: `R233 工具提示词：≤12 字并区分等需求用 blockedBy、等外部窗口同轮标 window_wait；预算不增`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `R233 需求面板：仅 1 条有效需求胶囊隐藏——桌面自动关闭一次且不发 live；compact 保持打开但同样不发 live`
+  - `tests/ui-structure/requirement.structure.test.tsx` :: `R233 需求面板：2 条有效需求打开只读一次 live；清理已结束项至仅剩 1 条有效需求——胶囊隐藏且面板立即自动关闭、不再发 live`
+  - `tests/r233-browser.mjs` :: `R233 真实 Edge：1 条有效需求隐藏胶囊（各状态与仅已并入），2 条有效需求显示胶囊`
+  - `tests/r233-browser.mjs` :: `R233 真实 Edge：打开面板清理已结束项至仅剩 1 条有效需求——胶囊隐藏、弹层自动关闭、零额外 live/悬空`
+  - 既有合规迁移回归：`tests/requirements/client.test.ts`（胶囊文案新口径、清理到 1 条立即关闭、清理到 0/失败/>=2 保持）、`tests/requirements/r189-window-wait-reason.test.ts`（12/13 边界、10/12 合法落盘、整批拒绝）、`tests/ui-structure/requirement.structure.test.tsx`（胶囊/清理/R82 报错保护/R174-R187 live 样本补足第 2 条有效需求）、`tests/browser.mjs` R79 链（清理后保留 >=2 条有效需求再全部关单清空）。
+
 ## 需求变更记录
+
+- `2026-12-30`（R233 `session-workbench`，用户经确认卡 `c-154` 正式拍板 3 项轻量改造；隔离仓 `artifacts/work-r233-sw/repo`，分支 `feat/r233-capsule-and-window-wait`，基线 `origin/main = v0.9.0 = b8f5ec3def45332f815a5bfdd74731fb52fa9f68`，版本保持 `0.9.0`，仅推功能分支，不发版/不打 tag/不动 `main`/`dev`/`scripts/**`/共享脱敏母版、不改已安装插件；日志只在仓外 `artifacts/work-r233-sw/logs/`）：新增 **REQ-111**。① `shared/requirements.ts::isRequirementPillVisible` 唯一真相源：仅 `activeTotal >= 2` 显示胶囊，0/1 条有效需求（含各状态、全取消、仅已并入）隐藏；`requirementPill`、`RequirementPanel` 的 R82 自动关闭 effect 与 `shouldReadLive` 共用；清理已完成/已取消至仅剩 1 条或 0 条立即 `requestClose()` 且不再发 live，旧“已取消/已并入 N”胶囊分支退役。② `REQUIREMENT_WINDOW_WAIT_REASON_MAX_CHARS` 8→12，校验/报错/字段与工具描述/提示词/注释统一 12；10 字 `等公司-pc零DSH` 与 12 字合法、13 字整批拒绝零落盘绝不截断；提示词补半句区分等需求 `blockedBy` 与归档/挂门铃同轮标 `window_wait`，压缩旧措辞后 both=1373/onlyUpsert=1235/onlyList=233/upsert 描述=1713≤1714 全部守住预算。③ `formatOpenRequirementsIndex` 的 `等：` 列静态按 blockedBy→用户→窗口(`窗口(reason)`/`窗口`) 组合回显且严格单行，零扫描零新 RPC，umbrella/普通不误显。④ 先红后绿：基线 `b8f5ec3d` 上 `tests/requirements/r233-capsule-window-wait.test.ts` 9/9 红 + 更新边界后的 `r189-window-wait-reason.test.ts` 8/15 红（17 failed/7 passed，`logs/r233-red.log`），真实无头 Edge `tests/r233-browser.mjs` 在 1 条隐藏胶囊处红；实现后新单测 9/9、r189 15/15、真实 Edge 2/2 checks 绿，既有胶囊/全取消/单条 sample 用例按 `c-154` 新口径严格迁移（1 条隐藏、2 条显示、清理到 1 条自动关；原待确认/已完成等文案样本补足 2 条有效需求，未删测未削弱断言），R79 真实 Edge 链在清理后保留 >=2 条有效需求再全部关单清空，原单条胶囊文案不再成立的历史记录保留于 REQ-87/R189 等旧条目。Docs: REQUIREMENTS/OVERVIEW/CHANGELOG `## Unreleased`；版本保持 0.9.0，功能分支提交与 `ls-remote` 回读、全套门禁实测见仓外日志。
 
 - `2026-12-30`（R225 session-workbench Wave 2B，独立隔离仓 `artifacts/work-r225-sw/repo`，分支 `feat/r225-0230-simplify`，基线 `v0.8.22 = e12d6d2e`，版本保持 `0.8.22`，仅推功能分支）：新增 REQ-110；SDK `@getpaseo/plugin` 精确对齐 `0.23.0`、`requirements.paseo >=0.23.0`、移除运行时 `@getpaseo/client` 并同步 lock；`sdk-mock.ts` 仅补第 10 根导出 `DirectoryFieldValueSchema`。彻底退役 `wake-bootstrap.ts`/旧测试、`goalWakeRpc`、自举重试循环与 `bind()`/缓存 `context.paseo` 回退，`contribute` 缺 `server.paseo` fail-closed；清理 requirements/choices/qa/annotations/timeline-reader 的 0.22.4 作用域与 refetch 回退及 `awaitSettlementOnTimeout` legacy 结算模式；14 个注册端点显式 `permissions:["daemon.manage"]`。同步 REQ-02/25/35/105/106/107 的失效绑定到 R225/保留的 0.23 保护测试，旧的退役行为专属测试删除，其他保护断言保留；详见 REQ-110 与仓外 `artifacts/work-r225-sw/logs/` 红绿/门禁证据。
 

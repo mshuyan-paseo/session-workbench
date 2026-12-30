@@ -30,7 +30,7 @@ import { harness, resetHarness } from "../../scripts/ui-structure/harness-state"
 import contribute from "../../index.client";
 import { RequirementPanel } from "../../client/requirements/requirement-panel";
 import { METADATA_KEY, requirementLiveRpc, requirementRpc, type RequirementItem, type RequirementLiveFacts, type RequirementView } from "../../shared/contracts";
-import { HIDDEN_VIEW, requirementSessionState, summarizeRequirements } from "../../shared/requirements";
+import { HIDDEN_VIEW, isRequirementPillVisible, requirementSessionState, summarizeRequirements } from "../../shared/requirements";
 
 const theme = {
   colors: {
@@ -210,7 +210,7 @@ function expectTitleOnlyRow(tree: any, id: string, title: string) {
 // 胶囊显示/隐藏
 // ---------------------------------------------------------------------------
 
-test("胶囊：无快照/0 条隐藏；>0 展示进度；全完成与全取消各有口径", async () => {
+test("R233 胶囊：无快照/0 条/仅 1 条有效需求（各状态、全取消、仅已并入）隐藏；>=2 展示进度且全完成口径保持", async () => {
   const Pill = pillComponent();
   const renderer = await renderStructure(h(Pill, pillProps()));
   expect(renderer.toJSON()).toBeNull(); // 快照未到达：完全隐藏
@@ -220,6 +220,25 @@ test("胶囊：无快照/0 条隐藏；>0 展示进度；全完成与全取消�
   await refresh(renderer, h(Pill, pillProps()));
   expect(renderer.toJSON()).toBeNull(); // 0 条隐藏
 
+  for (const status of ["pending", "in_progress", "waiting", "done", "cancelled"] as const) {
+    setAgentView("agent-a", viewOf([item({ status })]));
+    await refresh(renderer, h(Pill, pillProps()));
+    expect(renderer.toJSON(), `仅 1 条 ${status} 有效需求隐藏`).toBeNull();
+  }
+  setAgentView("agent-a", viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 已完成 2/2");
+
+  setAgentView("agent-a", viewOf([item({ status: "cancelled" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect(renderer.toJSON()).toBeNull();
+  setAgentView("agent-a", viewOf([item({ status: "cancelled" }), item({ id: "R2", status: "cancelled" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect(renderer.toJSON()).toBeNull();
+  setAgentView("agent-a", viewOf([item({ status: "cancelled", mergedInto: "R9" })]));
+  await refresh(renderer, h(Pill, pillProps()));
+  expect(renderer.toJSON()).toBeNull();
+
   setAgentView("agent-a", viewOf([item(), item({ id: "R2", status: "done" })]));
   await refresh(renderer, h(Pill, pillProps()));
   let tree = renderer.toJSON() as JsonNode;
@@ -227,15 +246,10 @@ test("胶囊：无快照/0 条隐藏；>0 展示进度；全完成与全取消�
   expect(tree.type).toBe("ComposerPill");
   expect(tree.props).toMatchObject({ icon: "ClipboardList", title: "需求清单", label: "需求 · 1/2" });
 
-  setAgentView("agent-a", viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]));
+  setAgentView("agent-a", viewOf([item({ status: "done" }), item({ id: "R2", status: "done" }), item({ id: "R3", status: "cancelled" })]));
   await refresh(renderer, h(Pill, pillProps()));
   tree = renderer.toJSON() as JsonNode;
   expect(tree.props.label).toBe("需求 · 已完成 2/2");
-
-  setAgentView("agent-a", viewOf([item({ status: "cancelled" })]));
-  await refresh(renderer, h(Pill, pillProps()));
-  tree = renderer.toJSON() as JsonNode;
-  expect(tree.props.label).toBe("需求 · 已取消");
 
   // 归档文档：收起。
   setAgentSnapshot("agent-a", { [METADATA_KEY]: { ...docOf(viewOf([item()]), "agent-a"), archivedAt: 9 } });
@@ -383,12 +397,12 @@ test("派单83：需求面板双态滚动契约——根与 ScrollView 均 flex:
 // 清理交互与状态更新
 // ---------------------------------------------------------------------------
 
-test("panel：点击清理——清理中禁用防重入；有剩余项原地展示；清理到 0 关闭面板", async () => {
-  const view = viewOf([item(), item({ id: "R2", status: "done" })]);
+test("panel：点击清理——清理中禁用防重入；仍有 >=2 条有效需求原地展示；清理到 0 关闭面板", async () => {
+  const view = viewOf([item(), item({ id: "R3" }), item({ id: "R2", status: "done" })]);
   setAgentView("agent-a", view);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const remaining = viewOf([item()]);
+  const remaining = viewOf([item(), item({ id: "R3" })]);
   harness.rpcImpls[requirementRpc.name] = async (input: any) => {
     if (input?.action !== "clear_closed") return HIDDEN_VIEW;
     await gate;
@@ -408,19 +422,19 @@ test("panel：点击清理——清理中禁用防重入；有剩余项原地展
   await act(async () => { release(); await gate; });
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view, close: () => { closed += 1; } })));
   expect(textsOf(renderer.toJSON())).not.toContain("清理中…");
-  expect(closed).toBe(0); // 仍有未完成项：不关闭
+  expect(closed).toBe(0); // 仍有 >=2 条有效需求：不关闭
   expect(harness.rpcCalls.some((c) => c.input?.action === "clear_closed")).toBe(true);
   await unmountStructure(renderer);
 
   // 清理到 0：返回隐藏视图 → close()。
-  setAgentView("agent-a", viewOf([item({ status: "done" })]));
+  setAgentView("agent-a", viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]));
   harness.rpcImpls[requirementRpc.name] = async (input: any) => {
     if (input?.action === "clear_closed") setAgentSnapshot("agent-a", {});
     return HIDDEN_VIEW;
   };
   let closedAll = 0;
   const all = await renderStructure(h(RequirementPanel, panelProps({
-    seed: viewOf([item({ status: "done" })]), close: () => { closedAll += 1; },
+    seed: viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]), close: () => { closedAll += 1; },
   })));
   await act(async () => { all.root.findAll((n) => (n.type as string) === "Pressable")[0]!.props.onPress(); });
   expect(closedAll).toBe(1);
@@ -428,7 +442,7 @@ test("panel：点击清理——清理中禁用防重入；有剩余项原地展
 });
 
 test("panel：清理失败——脱敏错误展示、不关闭面板、可重试", async () => {
-  const view = viewOf([item({ status: "done" })]);
+  const view = viewOf([item({ status: "done" }), item({ id: "R2", status: "done" })]);
   setAgentView("agent-a", view);
   let fail = true;
   harness.rpcImpls[requirementRpc.name] = async (input: any) => {
@@ -471,28 +485,28 @@ test("panel：宿主广播更新 metadata——列表实时响应（useAgent 原
 
 test("跨会话：胶囊切换 agentId 立即按新会话快照渲染，绝不残留上一会话视图", async () => {
   const Pill = pillComponent();
-  setAgentView("agent-a", viewOf([item({ title: "会话A需求" })]));
+  setAgentView("agent-a", viewOf([item({ title: "会话A需求" }), item({ id: "R2", title: "会话A第二项", status: "in_progress" })]));
   const renderer = await renderStructure(h(Pill, pillProps()));
-  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/1");
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/2");
   // 新会话无快照：立即隐藏（不残留 A 的视图）。
   await act(async () => { renderer.update(h(Pill, pillProps({ agentId: "agent-b" }))); });
   expect(renderer.toJSON()).toBeNull();
   // 新会话快照到达：展示 B 自己的需求。
-  setAgentView("agent-b", viewOf([item({ title: "会话B需求" }), item({ id: "R2", status: "done" })]));
+  setAgentView("agent-b", viewOf([item({ title: "会话B需求" }), item({ id: "R2", title: "会话B第二项", status: "done" })]));
   await refresh(renderer, h(Pill, pillProps({ agentId: "agent-b" })));
   expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 1/2");
   // 切回 A：按 A 的快照渲染（各会话状态独立，原生键控）。
   await refresh(renderer, h(Pill, pillProps({ agentId: "agent-a" })));
-  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/1");
+  expect((renderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/2");
   await unmountStructure(renderer);
 });
 
 test("跨会话：面板切换 agentId 按新会话快照渲染；无快照无种子显示读取中", async () => {
-  const viewA = viewOf([item({ title: "会话A需求" })]);
+  const viewA = viewOf([item({ title: "会话A需求" }), item({ id: "R2", title: "会话A第二项" })]);
   setAgentView("agent-a", viewA);
   const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: viewA })));
   expect(textsOf(renderer.toJSON())).toContain("会话A需求");
-  const viewB = viewOf([item({ id: "R9", title: "会话B需求" })]);
+  const viewB = viewOf([item({ id: "R9", title: "会话B需求" }), item({ id: "R10", title: "会话B第二项" })]);
   setAgentView("agent-b", viewB);
   await act(async () => { renderer.update(h(RequirementPanel, panelProps({ agentId: "agent-b", seed: viewB }))); });
   const texts = textsOf(renderer.toJSON());
@@ -506,12 +520,12 @@ test("跨会话：面板切换 agentId 按新会话快照渲染；无快照无�
 });
 
 test("快照未到达：面板用种子占位不闪烁；胶囊隐藏等待宿主水合（重启恢复路径）", async () => {
-  const view = viewOf([item({ title: "种子需求" })]);
+  const view = viewOf([item({ title: "种子需求" }), item({ id: "R2", title: "种子需求二" })]);
   // 无快照 + 有种子：面板直接展示种子（读取中不闪烁）。
   const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view })));
   expect(textsOf(renderer.toJSON())).toContain("种子需求");
   // 宿主水合快照（模拟守护进程重启后重新加载）：权威视图接管。
-  setAgentView("agent-a", viewOf([item({ title: "水合后需求" })]));
+  setAgentView("agent-a", viewOf([item({ title: "水合后需求" }), item({ id: "R2", title: "水合后需求二" })]));
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view })));
   expect(textsOf(renderer.toJSON())).toContain("水合后需求");
   expect(textsOf(renderer.toJSON())).not.toContain("种子需求");
@@ -521,9 +535,9 @@ test("快照未到达：面板用种子占位不闪烁；胶囊隐藏等待宿�
   const Pill = pillComponent();
   const pillRenderer = await renderStructure(h(Pill, pillProps({ agentId: "agent-restart" })));
   expect(pillRenderer.toJSON()).toBeNull();
-  setAgentView("agent-restart", viewOf([item({ title: "重启后需求" })]));
+  setAgentView("agent-restart", viewOf([item({ title: "重启后需求" }), item({ id: "R2", title: "重启后需求二" })]));
   await refresh(pillRenderer, h(Pill, pillProps({ agentId: "agent-restart" })));
-  expect((pillRenderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/1");
+  expect((pillRenderer.toJSON() as JsonNode).props.label).toBe("需求 · 0/2");
   await unmountStructure(pillRenderer);
 });
 
@@ -718,7 +732,7 @@ test("panel：手动关单失败展示脱敏错误（alert）不关闭；关单�
 });
 
 test("panel：compact 展开关单按钮触控高度 ≥ 36；宽屏克制 28", async () => {
-  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" })]);
+  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" }), item({ id: "R2", title: "乙" })]);
   setAgentView("agent-a", view);
   for (const [layout, min] of [[compact, 36], [wide, 28]] as const) {
     const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view, layout })));
@@ -756,7 +770,7 @@ test("结构卫生：折叠/未完成展开/已结束展开 × wide/compact 全�
 });
 
 test("panel：点击「标记完成/取消需求」绝不冒泡触发 onToggle——展开态保持，失败后仍可重试", async () => {
-  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" })]);
+  const view = viewOf([item({ id: "R1", title: "甲", latestNote: "进展" }), item({ id: "R2", title: "乙" })]);
   setAgentView("agent-a", view);
   harness.rpcImpls[requirementRpc.name] = async (input: any) => {
     if (input?.action === "set_status") throw new Error("模拟关单失败");
@@ -804,7 +818,7 @@ test("panel：关单进行中（busy）点击关单按钮同样不触发收起�
 });
 
 test("panel：写失败错误经统一脱敏——无明文秘密、保留可读提示（R2-G5-03）", async () => {
-  const view = viewOf([item({ id: "R1", title: "甲" })]);
+  const view = viewOf([item({ id: "R1", title: "甲" }), item({ id: "R2", title: "乙" })]);
   setAgentView("agent-a", view);
   harness.rpcImpls[requirementRpc.name] = async (input: any) => {
     if (input?.action === "set_status") throw new Error("关单失败 Bearer secret-xyz token=abc123 password=p4ss");
@@ -1223,12 +1237,13 @@ test("R82 同类 需求面板: 需求胶囊因外部状态隐藏后——桌面�
 });
 
 test("R82 同类 需求面板报错保护（R2-G5-03）: 清理已使胶囊隐藏但 RPC 报错时，桌面旧锚点弹层保留脱敏错误不被自动误关", async () => {
-  const visible = viewOf([item({ status: "done", title: "已完成待清理" })]);
+  const retained = item({ id: "R1", status: "pending", title: "保留待办" });
+  const visible = viewOf([retained, item({ id: "R2", status: "done", title: "已完成待清理" })]);
   setAgentView("agent-a", visible);
   harness.rpcImpls[requirementRpc.name] = async (input: any) => {
     if (input?.action !== "clear_closed") return HIDDEN_VIEW;
-    // 宿主广播先到：清理已落盘使视图隐藏；RPC 回执随后失败。
-    setAgentSnapshot("agent-a", {});
+    // 宿主广播先到：清理已落盘使视图只剩 1 条有效需求（R233 胶囊隐藏）；RPC 回执随后失败。
+    setAgentView("agent-a", viewOf([retained]));
     throw new Error("需求清单索引无法读取");
   };
   let closed = 0;
@@ -1237,10 +1252,86 @@ test("R82 同类 需求面板报错保护（R2-G5-03）: 清理已使胶囊隐�
   await act(async () => { renderer.root.findAll((n) => (n.type as string) === "Pressable")[0]!.props.onPress(); });
   const texts = textsOf(renderer.toJSON());
   expect(texts).toContain("需求清单索引无法读取");
-  expect(texts).toContain("暂无需求");
+  expect(texts).toContain("保留待办");
+  expect(texts).not.toContain("已完成待清理");
   expect(closed, "有错误待展示时桌面端不得自动关闭旧弹层").toBe(0);
   expect(renderer.root.findAll((n) => n.props?.accessibilityRole === "alert")).toHaveLength(1);
   await unmountStructure(renderer);
+});
+
+// ---------------------------------------------------------------------------
+// R233（用户经 c-154 于 2026-12-30 拍板）：仅 activeTotal >= 2 显示需求胶囊；
+// 面板 R82 自动关闭与 live 读取前提共用 isRequirementPillVisible。
+// ---------------------------------------------------------------------------
+test("R233 需求面板：仅 1 条有效需求胶囊隐藏——桌面自动关闭一次且不发 live；compact 保持打开但同样不发 live", async () => {
+  const single = viewOf([item({ id: "R1", title: "唯一有效需求", status: "pending" })]);
+  // 桌面：挂载即非可见胶囊态 → 自动 requestClose 恰好一次，live 零调用。
+  setAgentView("agent-a", single);
+  harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf();
+  let wideClosed = 0;
+  const wideEl = () => h(RequirementPanel, panelProps({ layout: wide, seed: single, close: () => { wideClosed += 1; } }));
+  const wideRenderer = await renderStructure(wideEl());
+  await flushPanel();
+  expect(wideClosed, "仅 1 条有效需求桌面弹层必须自动关闭一次").toBe(1);
+  expect(harness.rpcCalls.filter(call => call.name === requirementLiveRpc.name), "胶囊隐藏不发 live").toHaveLength(0);
+  await refresh(wideRenderer, wideEl());
+  await flushPanel();
+  expect(wideClosed, "同一隐藏状态重复渲染不得重复关闭").toBe(1);
+  await unmountStructure(wideRenderer);
+
+  // compact 底部抽屉无锚点错位：保持打开、零 live；显式清理后的关闭另由下方清理用例覆盖。
+  resetHarness();
+  harness.rpcImpls[requirementRpc.name] = async () => HIDDEN_VIEW;
+  harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf();
+  setAgentView("agent-a", single);
+  let compactClosed = 0;
+  const compactRenderer = await renderStructure(h(RequirementPanel, panelProps({ layout: compact, seed: single, close: () => { compactClosed += 1; } })));
+  await flushPanel();
+  expect(textsOf(compactRenderer.toJSON())).toContain("唯一有效需求");
+  expect(compactClosed, "compact 抽屉隐藏胶囊后保持打开").toBe(0);
+  expect(harness.rpcCalls.filter(call => call.name === requirementLiveRpc.name), "compact 胶囊隐藏同样不发 live").toHaveLength(0);
+  await unmountStructure(compactRenderer);
+});
+
+test("R233 需求面板：2 条有效需求打开只读一次 live；清理已结束项至仅剩 1 条有效需求——胶囊隐藏且面板立即自动关闭、不再发 live", async () => {
+  const remaining = viewOf([item({ id: "R1", title: "保留的唯一待办", status: "pending" })]);
+  for (const layout of [wide, compact]) {
+    resetHarness();
+    const view = viewOf([
+      item({ id: "R1", title: "保留的唯一待办", status: "pending" }),
+      item({ id: "R2", title: "已完成待清理", status: "done" }),
+      item({ id: "R3", title: "已取消待清理", status: "cancelled" }),
+    ]);
+    setAgentView("agent-a", view);
+    harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf();
+    harness.rpcImpls[requirementRpc.name] = async (input: any) => {
+      if (input?.action !== "clear_closed") return HIDDEN_VIEW;
+      setAgentView("agent-a", remaining);
+      return remaining;
+    };
+    let closed = 0;
+    const element = () => h(RequirementPanel, panelProps({ layout, seed: view, close: () => { closed += 1; } }));
+    const renderer = await renderStructure(element());
+    await flushPanel();
+    expect(view.summary.activeTotal, "清理前 2 条有效需求胶囊可见").toBe(2);
+    expect(isRequirementPillVisible(view)).toBe(true);
+    expect(harness.rpcCalls.filter(call => call.name === requirementLiveRpc.name), "打开时只读一次 live").toHaveLength(1);
+    expect(closed).toBe(0);
+    const clear = renderer.root.findAll((n: any) => n.type === "Pressable" && n.props.accessibilityLabel === "清理已完成和已取消的需求");
+    expect(clear).toHaveLength(1);
+    await act(async () => { clear[0]!.props.onPress(); await Promise.resolve(); await Promise.resolve(); });
+    await flushPanel();
+    expect(remaining.summary.activeTotal, "清理后仅剩 1 条有效需求胶囊隐藏").toBe(1);
+    expect(isRequirementPillVisible(remaining)).toBe(false);
+    expect(closed, "清理到仅剩 1 条有效需求后立即自动 requestClose 且幂等").toBe(1);
+    expect(harness.rpcCalls.filter(call => call.name === requirementLiveRpc.name), "胶囊隐藏后不再发 live").toHaveLength(1);
+    expect(harness.rpcCalls.filter(call => call.input?.action === "clear_closed"), "只发 1 次显式清理 RPC").toHaveLength(1);
+    await refresh(renderer, element());
+    await flushPanel();
+    expect(closed, "重复渲染不再重复关闭").toBe(1);
+    expect(harness.rpcCalls.filter(call => call.name === requirementLiveRpc.name), "关闭后仍零额外 live").toHaveLength(1);
+    await unmountStructure(renderer);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1476,7 +1567,9 @@ async function settleLive(request: ReturnType<typeof deferredLive>, facts: Requi
 
 test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各重读一次 live；同快照重渲染/在途不重复；旧事实肯定结论保留、否定结论不沿用；无定时轮询", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
-  const view1 = viewOf([R1], 100);
+  // R233：保留第 2 条有效需求，使 activeTotal >= 2、胶囊可见并触发 live 读取。
+  const R2 = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
+  const view1 = viewOf([R1, R2], 100);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
@@ -1491,7 +1584,7 @@ test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各
   expect(sublineTextOf(renderer, "R1")).toBe("已派单 · 状态未取到");
 
   // 同一快照重渲染（新元素/新 seed 引用但视图指纹相同）不重复发 live。
-  await refresh(renderer, h(RequirementPanel, panelProps({ seed: viewOf([R1], 100) })));
+  await refresh(renderer, h(RequirementPanel, panelProps({ seed: viewOf([R1, R2], 100) })));
   await flushPanel();
   expect(pending).toHaveLength(1);
 
@@ -1505,7 +1598,7 @@ test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各
   expect(sublineTextOf(renderer, "R1")).toBe("已开工 · 暂未派单");
 
   // 仅顶层 updatedAt 变动（revision/updatedAt 口径）：重读一次；新结果返回前不得沿用旧「暂未派单」。
-  const view2 = viewOf([R1], 101);
+  const view2 = viewOf([R1, R2], 101);
   setAgentView("agent-a", view2);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
   await flushPanel();
@@ -1525,7 +1618,7 @@ test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各
 
   // 顶层 updatedAt 不变，仅条目 revision/updatedAt 变动：同样重读一次；旧成功事实是运行中 → 刷新期间继续显示执行中。
   const revised = { ...R1, revision: 2, updatedAt: 12 };
-  const view3 = viewOf([revised], 101);
+  const view3 = viewOf([revised, R2], 101);
   setAgentView("agent-a", view3);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view3 })));
   await flushPanel();
@@ -1549,7 +1642,8 @@ test("R174 live 刷新：视图 updatedAt 或条目 revision/updatedAt 变动各
 
 test("R174 live 刷新乱序丢弃：视图连续变化允许新请求并行，先到的旧响应与迟到的旧响应都不得覆盖最新事实", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
-  const view1 = viewOf([R1], 200);
+  const R2 = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
+  const view1 = viewOf([R1, R2], 200);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
@@ -1560,7 +1654,7 @@ test("R174 live 刷新乱序丢弃：视图连续变化允许新请求并行，�
   const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view1 })));
   expect(pending).toHaveLength(1);
 
-  const view2 = viewOf([{ ...R1, revision: 2, updatedAt: 12 }], 201);
+  const view2 = viewOf([{ ...R1, revision: 2, updatedAt: 12 }, R2], 201);
   setAgentView("agent-a", view2);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
   await flushPanel();
@@ -1589,8 +1683,9 @@ test("R174 live 刷新乱序丢弃：视图连续变化允许新请求并行，�
 
 test("R174 live 刷新在途去重：同一 agent+视图指纹已有在途请求时切走再切回复用原请求不重复发；跨会话不串事实、迟到响应丢弃", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
-  const viewA = viewOf([R1], 300);
-  const viewB = viewOf([R1], 400);
+  const R2 = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
+  const viewA = viewOf([R1, R2], 300);
+  const viewB = viewOf([R1, R2], 400);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
@@ -1691,7 +1786,8 @@ test("R187 r2 可见不闪烁：同一会话视图变化重读期间保留旧成
 
 test("R187 r2 旧事实不得用于否定：刷新期间新登记执行会话但旧事实没有它 → 已派单 · 状态未取到，新事实落定才执行中", async () => {
   const base = item({ id: "R1", title: "新登记执行项", status: "in_progress", revision: 1, updatedAt: 10 });
-  const view1 = viewOf([base], 510);
+  const companion = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
+  const view1 = viewOf([base, companion], 510);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
@@ -1706,7 +1802,7 @@ test("R187 r2 旧事实不得用于否定：刷新期间新登记执行会话但
   expect(sublineTextOf(renderer, "R1")).toBe("已开工 · 暂未派单"); // 完整覆盖且无运行
 
   // 新登记执行会话：旧事实来自无 assignees 的视图，旧事实里没有这个新会话。
-  const view2 = viewOf([{ ...base, assignees: [liveUuid], revision: 2, updatedAt: 12 }], 511);
+  const view2 = viewOf([{ ...base, assignees: [liveUuid], revision: 2, updatedAt: 12 }, companion], 511);
   setAgentView("agent-a", view2);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
   await flushPanel();
@@ -1723,6 +1819,7 @@ test("R187 r2 旧事实不得用于否定：刷新期间新登记执行会话但
 
 test("R187 r2 重读失败/超时/非法响应：丢弃旧成功事实并诚实降级，后续刷新不得复活旧事实；无错误弹层", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const companion = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
   const oldRunning = liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
   for (const mode of ["失败", "超时", "非法"] as const) {
     resetHarness();
@@ -1732,14 +1829,14 @@ test("R187 r2 重读失败/超时/非法响应：丢弃旧成功事实并诚实�
       pending.push(request);
       return request.promise;
     };
-    const view1 = viewOf([R1], 600);
+    const view1 = viewOf([R1, companion], 600);
     setAgentView("agent-a", view1);
     const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view1 })));
     expect(pending, mode).toHaveLength(1);
     await settleLive(pending[0]!, oldRunning);
     expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 家-pc");
 
-    const view2 = viewOf([{ ...R1, revision: 2, updatedAt: 12 }], 601);
+    const view2 = viewOf([{ ...R1, revision: 2, updatedAt: 12 }, companion], 601);
     setAgentView("agent-a", view2);
     await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
     await flushPanel();
@@ -1765,7 +1862,7 @@ test("R187 r2 重读失败/超时/非法响应：丢弃旧成功事实并诚实�
     expect(renderer.root.findAll((n: any) => n.props?.accessibilityRole === "alert"), `${mode}: 不弹错`).toHaveLength(0);
 
     // 旧事实已丢弃：后续刷新在途不得复活旧执行中，也不能在无新事实时断言暂未派单。
-    const view3 = viewOf([{ ...R1, revision: 3, updatedAt: 14 }], 602);
+    const view3 = viewOf([{ ...R1, revision: 3, updatedAt: 14 }, companion], 602);
     setAgentView("agent-a", view3);
     await refresh(renderer, h(RequirementPanel, panelProps({ seed: view3 })));
     await flushPanel();
@@ -1781,8 +1878,9 @@ test("R187 r2 重读失败/超时/非法响应：丢弃旧成功事实并诚实�
 
 test("R187 r2 切换会话立即清空旧成功事实：绝不串用上一会话主机，切回原会话也须重新读取", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
-  const viewA = viewOf([R1], 700);
-  const viewB = viewOf([R1], 701);
+  const companion = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
+  const viewA = viewOf([R1, companion], 700);
+  const viewB = viewOf([R1, companion], 701);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
@@ -1821,8 +1919,9 @@ test("R187 r2 切换会话立即清空旧成功事实：绝不串用上一会话
 
 test("R187 r2 切换会话逐次 commit：切到新会话的第一帧起绝不出现上一会话旧状态（同步守卫变异可杀）", async () => {
   const R1 = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
-  const viewA = viewOf([R1], 700);
-  const viewB = viewOf([R1], 701);
+  const companion = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
+  const viewA = viewOf([R1, companion], 700);
+  const viewB = viewOf([R1, companion], 701);
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
@@ -1861,20 +1960,21 @@ test("R187 r2 切换会话逐次 commit：切到新会话的第一帧起绝不�
 
 test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次成功事实；过期先返/迟到旧响应与旧成功均不覆盖最新结果", async () => {
   const base = item({ id: "R1", title: "登记执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const companion = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
   const pending: Array<ReturnType<typeof deferredLive>> = [];
   harness.rpcImpls[requirementLiveRpc.name] = () => {
     const request = deferredLive();
     pending.push(request);
     return request.promise;
   };
-  const view1 = viewOf([base], 800);
+  const view1 = viewOf([base, companion], 800);
   setAgentView("agent-a", view1);
   const renderer = await renderStructure(h(RequirementPanel, panelProps({ seed: view1 })));
   expect(pending).toHaveLength(1);
   await settleLive(pending[0]!, liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_1", hostLabel: "主机一" }] } }));
   expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
 
-  const view2 = viewOf([{ ...base, revision: 2, updatedAt: 12 }], 801);
+  const view2 = viewOf([{ ...base, revision: 2, updatedAt: 12 }, companion], 801);
   setAgentView("agent-a", view2);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view2 })));
   await flushPanel();
@@ -1882,7 +1982,7 @@ test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次
   expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
 
   // P2 尚未返回时再次变化到 view3 → 新请求 P3；仍只保留最近一次成功（主机一）。
-  const view3 = viewOf([{ ...base, revision: 3, updatedAt: 14 }], 802);
+  const view3 = viewOf([{ ...base, revision: 3, updatedAt: 14 }, companion], 802);
   setAgentView("agent-a", view3);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view3 })));
   await flushPanel();
@@ -1894,7 +1994,7 @@ test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次
   expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机一");
 
   // P3 仍未返回时变化到 view4 → P4；最近一次成功仍是主机一（P2 过期不算成功）。
-  const view4 = viewOf([{ ...base, revision: 4, updatedAt: 16 }], 803);
+  const view4 = viewOf([{ ...base, revision: 4, updatedAt: 16 }, companion], 803);
   setAgentView("agent-a", view4);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view4 })));
   await flushPanel();
@@ -1910,7 +2010,7 @@ test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次
   expect(sublineTextOf(renderer, "R1")).toBe("执行中 · 主机四");
 
   // 之后的新一轮刷新在途保留最近一次成功（主机四），直到新结果落定。
-  const view5 = viewOf([{ ...base, revision: 5, updatedAt: 18 }], 804);
+  const view5 = viewOf([{ ...base, revision: 5, updatedAt: 18 }, companion], 804);
   setAgentView("agent-a", view5);
   await refresh(renderer, h(RequirementPanel, panelProps({ seed: view5 })));
   await flushPanel();
@@ -1924,6 +2024,7 @@ test("R187 r2 连续多次视图变化 + 乱序：保留的始终是最近一次
 
 test("R187 r2 视图为空或隐藏时不发 live 请求；首次读取占位/空清单/隐藏视图零调用，恢复可见后才读取一次", async () => {
   const R1 = item({ id: "R1", title: "恢复可见执行项", status: "in_progress", assignees: [liveUuid], revision: 1, updatedAt: 10 });
+  const companion = item({ id: "R2", title: "同会话第二有效项", status: "pending", revision: 1, updatedAt: 10 });
   // 1) 快照未到达且无 seed：正在读取需求占位，不请求 live。
   harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
   const loading = await renderStructure(h(RequirementPanel, panelProps({ seed: null })));
@@ -1945,7 +2046,7 @@ test("R187 r2 视图为空或隐藏时不发 live 请求；首次读取占位/�
   // 3) 明确隐藏视图（visible:false 但带条目/非空内容，防御直接用 HIDDEN_VIEW 以外形状）：同样不请求。
   resetHarness();
   harness.rpcImpls[requirementLiveRpc.name] = async () => liveFactsOf({ runningAssignees: { R1: [{ agentId: liveUuid, hostId: "srv_home", hostLabel: "家-pc" }] } });
-  const hiddenView = { ...viewOf([R1], 900), visible: false };
+  const hiddenView = { ...viewOf([R1, companion], 900), visible: false };
   setAgentView("agent-a", hiddenView);
   const hidden = await renderStructure(h(RequirementPanel, panelProps({ seed: hiddenView })));
   await flushPanel();
@@ -1959,7 +2060,7 @@ test("R187 r2 视图为空或隐藏时不发 live 请求；首次读取占位/�
   const revived = await renderStructure(h(RequirementPanel, panelProps({ seed: HIDDEN_VIEW })));
   await flushPanel();
   expect(harness.rpcCalls).toEqual([]);
-  const visible = viewOf([R1], 901);
+  const visible = viewOf([R1, companion], 901);
   setAgentView("agent-a", visible);
   await refresh(revived, h(RequirementPanel, panelProps({ seed: visible })));
   await flushPanel();

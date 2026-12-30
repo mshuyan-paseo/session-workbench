@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### R233 单条隐藏需求胶囊、`windowWaitReason` 12 字上限与索引静态回显（2026-12-30 用户经 `c-154` 拍板，分支 `feat/r233-capsule-and-window-wait`，基线 `origin/main = v0.9.0 = b8f5ec3d`，版本保持 `0.9.0`，仅功能分支）
+
+- **有效需求胶囊唯一真相源**：`shared/requirements.ts::isRequirementPillVisible(view)` 仅当 `view.visible && view.items.length > 0 && view.summary.activeTotal >= 2` 返回 true；0 条或仅 1 条有效需求一律隐藏（`pending`/`in_progress`/`waiting`/`done`/`cancelled` 与仅已并入 `activeTotal=0 && merged>0` 均不例外）。`client/requirements/requirement-view.ts::requirementPill` 直接依赖它，不可见即 `null`；`client/requirements/requirement-panel.tsx` 的 R82 自动关闭 effect 与 `shouldReadLive` 同步改用同一函数。清理已完成/已取消条目后仅剩 1 条或 0 条有效需求时，`clearClosed` 也按同一真相源调用一次幂等 `requestClose()` 收起面板，胶囊隐藏后不再发多余 live；写失败/在途保护不变。
+- **`windowWaitReason` 上限 8→12**：`shared/contracts.ts::REQUIREMENT_WINDOW_WAIT_REASON_MAX_CHARS = 12`，继续拒绝换行、去首尾空白后按 `Intl.Segmenter` 字素簇计用户可见字符，中英文/表情/组合字符各算 1；超过 12 整批拒绝、零落盘、报错写明上限 12 与实际长度且绝不截断。10 字（如 `等公司-pc零DSH`）与 12 字合法，13 字整批拒绝；`requirement_upsert` 工具描述、字段描述、注释与提示词统一改为 12，提示词补半句区分「等别的需求用 `blockedBy`，等外部窗口在归档/挂门铃同轮标 `window_wait`」，压缩旧措辞后既有预算不增（both=1373、onlyUpsert=1235、onlyList=233、upsert 描述 1713≤1714）。
+- **未闭索引静态回显窗口等待（零扫描/零新 RPC）**：`shared/requirements.ts::formatOpenRequirementsIndex` 保持严格单行，`等：` 列按 `blockedBy` 生效编号 → `waiting` 的用户 → `window_wait` 的 `窗口(<reason>)`/`窗口` 顺序组合且不丢因素（例 `R231、R222、窗口(等最后2仓)`）；`umbrella` 与普通条目仍为 `无` 或仅其真实依赖/用户等待，不误显窗口。
+- **先红后绿与测试/文档**：在未改生产基线 `b8f5ec3d` 上新增 `tests/requirements/r233-capsule-window-wait.test.ts`（9/9 红）与更新后的 `r189-window-wait-reason.test.ts`（8/15 红）合计 **17 failed / 7 passed**，真实无头 Edge `tests/r233-browser.mjs` 在单条隐藏胶囊处红（日志仓外 `logs/r233-red.log`）；实现后新单测 9/9、r189 15/15、真实 Edge R233 2/2 checks 绿。既有“单条显示胶囊/全取消文案”用例按 `c-154` 更新为 1 条隐藏、2 条显示、清理到 1 条自动关弹层，原为纯待确认/已完成/已取消/仅已并入文案而只放 1 条样本的测试调整为满足 `activeTotal>=2` 的样本或明确断言隐藏，未删测未削弱断言；真实 Edge R233 用例纳入 `verify:ui`。同步更新 `REQUIREMENTS.md` REQ-111、`OVERVIEW.md` 与本节，历史记录（含 R189 的旧 8 字口径）原样保留作溯源。
+
 ## v0.9.0（2026-12-30）
 
 ### R225 session-workbench Wave 2B：纯 0.23.0 收敛与精简（目标 v0.9.0，开发期版本保持 `0.8.22`，仅功能分支）

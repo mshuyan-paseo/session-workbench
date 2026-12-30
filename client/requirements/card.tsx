@@ -120,7 +120,7 @@ function RequirementRow({ item, theme, compact, expandedId, onToggle, busy, onSe
   const mergedLabel = mergedTarget ? `已并入 ${mergedTarget}` : null;
   const statusText = mergedLabel ?? STATUS_LABEL[item.status];
   const batchLabel = item.batch?.trim() ? `批次：${item.batch.trim()}` : null;
-  // R189：等合适时机有可选短原因（最多 8 个用户可见字符）时，展开详情与无障碍名一并带上。
+  // R189/R233：等合适时机有可选短原因（最多 12 个用户可见字符）时，展开详情与无障碍名一并带上。
   const wakeExemptReason = item.wakeExempt === "window_wait" && typeof item.windowWaitReason === "string" ? item.windowWaitReason.trim() : "";
   const wakeExemptLabel = item.wakeExempt !== undefined
     ? (wakeExemptReason.length > 0 ? `${WAKE_EXEMPT_LABEL[item.wakeExempt]} · ${wakeExemptReason}` : WAKE_EXEMPT_LABEL[item.wakeExempt])
