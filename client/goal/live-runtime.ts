@@ -293,6 +293,7 @@ export function createGoalLiveStore(paseo: PluginPaseoApi | null | undefined, op
       }
       const next: any = await paseo.agents.list({
         filter: { includeArchived: false },
+        sort: [{ key: "created_at", direction: "asc" }],
         page: { limit: GOAL_LIVE_LIST_PAGE_LIMIT, cursor },
       });
       if (!next || !Array.isArray(next.entries)) throw new Error(`${label}后续页缺少 entries 数组`);

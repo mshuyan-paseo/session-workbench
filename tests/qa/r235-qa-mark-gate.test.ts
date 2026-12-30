@@ -317,7 +317,7 @@ test("R235-06 waitingOn>0（跨机子会话，localWaitingOn=0）：正常入栏
   }
 });
 
-test("R235-07 backgroundWork.count>0 后台任务：正常入栏", async () => {
+test("R235-07 真实运行中后台任务（canonical waitingOn:1 + runningCount:1）：正常入栏", async () => {
   const h = await createQaHarness({ now: () => NOW });
   try {
     Object.assign(h.paseo.ensure(AGENT), setLive(AGENT, {

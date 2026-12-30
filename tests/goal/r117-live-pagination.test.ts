@@ -115,6 +115,7 @@ test("R117 R-01 初始拉取沿 pageInfo.nextCursor 翻完所有页：第 2 页�
     assert.equal(paseo.calls[0].page.limit, 200);
     assert.equal(paseo.calls[1].page.cursor, "cursor-2", "第二页必须沿 pageInfo.nextCursor 请求");
     assert.equal(paseo.calls[1].subscribe, undefined, "后续页是只读补齐，不重复建立订阅");
+    assert.deepEqual(paseo.calls[1].sort, [{ key: "created_at", direction: "asc" }], "非订阅补页显式使用不可变 created_at ASC 排序");
     assert.equal(store.isAvailable(), true, "全部页加载成功后才标记观察可用");
     const target = store.getSnapshot("target-on-page2") as any;
     assert.ok(target, "第 2 页目标必须进入完整快照，而不是 null → live_missing → unknown");
@@ -180,6 +181,7 @@ test("R117 R-01 第 2 页后续 agent_update 实时生效；重连 snapshot 重�
     await flush();
     assert.equal(paseo.calls.length, 3, "重连 snapshot 有更多页时必须重新取完后续页");
     assert.equal(paseo.calls[2].page.cursor, "cursor-2");
+    assert.deepEqual(paseo.calls[2].sort, [{ key: "created_at", direction: "asc" }], "重连后的非订阅补页同样显式使用不可变 created_at ASC 排序");
     assert.equal(store.isAvailable(), true, "完整分页加载完成后才恢复可用");
     assert.equal(store.getSnapshot("target-on-page2")?.waitingOn, 9, "第 2 页目标更新为新快照值");
     assert.equal(store.getSnapshot("target-on-page2")?.nextTurnPending, true);
@@ -343,4 +345,63 @@ test("R117 R-01 分页在途 stop：释放订阅、绝不写入部分页、卸�
   assert.equal(store.getSnapshot("p1"), null);
   assert.ok(paseo.releases >= 1, "在途分页被 stop 后必须释放订阅句柄");
   assert.equal(scheduler.timers.length, 0, "stop 后不得排重试");
+});
+
+test("R235-r3 O-R2-01 非订阅补页显式携带不可变 created_at ASC sort，且不破坏 OwnedSubscriptions 订阅/实时更新/重连语义", { timeout: 5000 }, async () => {
+  const expectedSort = [{ key: "created_at", direction: "asc" }];
+  const page1 = [entry("p1-000", { waitingOn: 0 })];
+  let page2Rows = [entry("target-page2", { waitingOn: 2 })];
+  const paseo = createPagedPaseo((options) => {
+    if (options?.subscribe) {
+      return { entries: page1, pageInfo: { hasMore: true, nextCursor: "cursor-2" } };
+    }
+    if (options?.page?.cursor === "cursor-2") {
+      return { entries: page2Rows.map(row => structuredClone(row)), pageInfo: { hasMore: false, nextCursor: null } };
+    }
+    throw new Error(`unexpected page request ${JSON.stringify(options)}`);
+  });
+  const scheduler = manualScheduler();
+  const store = createGoalLiveStore(paseo, {
+    baseDelayMs: 20,
+    maxDelayMs: 80,
+    setTimer: scheduler.setTimer,
+    clearTimer: scheduler.clearTimer,
+    warn: () => {},
+  } as any);
+  try {
+    await store.start();
+    assert.equal(paseo.calls.length, 2, "首屏订阅 + 一次非订阅补页");
+    assert.ok(paseo.calls[0].subscribe, "首屏保持 OwnedSubscriptions 订阅");
+    assert.equal(paseo.calls[1].subscribe, undefined, "补页绝不重复订阅");
+    assert.deepEqual(paseo.calls[1].filter, { includeArchived: false });
+    assert.equal(paseo.calls[1].page.limit, 200);
+    assert.equal(paseo.calls[1].page.cursor, "cursor-2");
+    assert.deepEqual(paseo.calls[1].sort, expectedSort, "补页实参必须显式携带不可变 created_at ASC sort");
+    assert.equal(store.isAvailable(), true);
+    assert.equal(store.getSnapshot("target-page2")?.waitingOn, 2);
+
+    // 既有订阅实时更新仍生效。
+    paseo.observers[0].update({
+      type: "agent_update",
+      payload: { kind: "upsert", agent: { id: "target-page2", waitingOn: 5, localWaitingOn: 1, nextTurnPending: true } },
+    });
+    assert.equal(store.getSnapshot("target-page2")?.waitingOn, 5);
+
+    // 重连 snapshot 仍只重取非订阅后续页，复用同一订阅且重新带 sort。
+    page2Rows = [entry("target-page2", { waitingOn: 7 }), entry("target-reconnect-new", { waitingOn: 3 })];
+    paseo.observers[0].snapshot({
+      entries: [entry("p1-000", { waitingOn: 0 })],
+      pageInfo: { hasMore: true, nextCursor: "cursor-2" },
+    });
+    await flush();
+    assert.equal(paseo.calls.length, 3, "重连只新增一次非订阅补页");
+    assert.equal(paseo.calls[2].subscribe, undefined, "重连补页仍不建立第二个订阅");
+    assert.deepEqual(paseo.calls[2].sort, expectedSort, "重连补页同样显式携带 sort");
+    assert.equal(store.isAvailable(), true);
+    assert.equal(store.getSnapshot("target-page2")?.waitingOn, 7);
+    assert.equal(store.getSnapshot("target-reconnect-new")?.waitingOn, 3);
+    assert.equal(scheduler.timers.length, 0, "完整补页后不排重试");
+  } finally {
+    store.stop();
+  }
 });

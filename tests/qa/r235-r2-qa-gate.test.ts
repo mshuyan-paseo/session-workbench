@@ -224,3 +224,35 @@ test("R235-r2 D-C2 真实运行中后台工作（runningCount:1）仍正常入�
     }
   }
 });
+
+test("R235-r3 S-R2-02 completed timeline 含 mark_qa_topic、首读 staged 缺失而 staged mark 仅在 fresh 出现：仍进 tx.run 唯一 fresh 复核并入栏", async () => {
+  const h = await createQaHarness({ now: () => NOW });
+  try {
+    resetPureIdle(h);
+    // 生效实时前提：等待中的子会话/后台工作，确保唯一门控在 fresh 上为 true。
+    h.paseo.ensure(AGENT).waitingOn = 1;
+    const turnId = "t-fresh-only-staged-mark";
+    await stageMarkedTurn(h, turnId);
+    const meta = h.paseo.metadataOf(AGENT);
+    const savedStaged = structuredClone(meta[QA_STAGED_METADATA_KEY]);
+    const savedMarks = parseQaStagedDocStrict(savedStaged, AGENT)?.marks ?? [];
+    assert.equal(savedMarks.length, 1, "夹具应已正常暂存一枚 mark");
+    // 首读 snapshot 看不到任何 staged mark；该 mark 仅在事务内 fresh refresh 之前并发落盘。
+    delete meta[QA_STAGED_METADATA_KEY];
+    assert.equal(parseQaStagedDocStrict(h.paseo.metadataOf(AGENT)[QA_STAGED_METADATA_KEY], AGENT), null);
+    const originalRun = h.tx.run.bind(h.tx);
+    let injected = 0;
+    (h.tx as any).run = (agentId: string, work: (tx: any) => Promise<any>) => originalRun(agentId, async (tx: any) => {
+      if (injected === 0 && agentId === AGENT) {
+        h.paseo.metadataOf(AGENT)[QA_STAGED_METADATA_KEY] = structuredClone(savedStaged);
+        injected += 1;
+      }
+      return work(tx);
+    });
+    await h.turnAfter(AGENT, turnId);
+    assert.equal(injected, 1, "含 completed mark 调用的 completed 回合必须进入 tx.run，在 fresh 前 staged mark 才落盘");
+    await assertAdmitted(h, turnId);
+  } finally {
+    await h.dispose();
+  }
+});

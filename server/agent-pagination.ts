@@ -68,9 +68,14 @@ export async function enumerateAllAgents<TEntry = unknown>(
     if (!result || !Array.isArray(result.entries)) {
       return { entries: [], complete: false, pages, reason: "invalid_page" };
     }
-    for (const entry of result.entries) entries.push(entry);
     const pageInfo = result.pageInfo;
-    if (pageInfo?.hasMore !== true) {
+    // R235-r3 F-R2-01：pageInfo 必须为纯对象且 hasMore 严格为 boolean；缺失/null/数组/缺字段/字符串
+    // 一律 invalid_page（fail-closed），绝不因可选链或宽松 !== true 把畸形首屏误报为 complete。
+    if (pageInfo === null || typeof pageInfo !== "object" || Array.isArray(pageInfo) || typeof pageInfo.hasMore !== "boolean") {
+      return { entries: [], complete: false, pages, reason: "invalid_page" };
+    }
+    for (const entry of result.entries) entries.push(entry);
+    if (pageInfo.hasMore !== true) {
       return { entries, complete: true, pages, reason: "complete" };
     }
     const rawNext: unknown = pageInfo.nextCursor ?? pageInfo.cursor;

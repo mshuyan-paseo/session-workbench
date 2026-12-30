@@ -1197,9 +1197,12 @@ export function createQaV3Handlers(options: QaV3Options) {
       return { hints: [], pairedMarkIds: [] };
     };
     const preMarkPairing = resolveMarkPairing(marksForTurn);
-    // R235-r2 D-C1/S-C1：存在 completed mark 配对或 recovery completed calls 的纯 mark 候选绝不用首读快照短路；
-    // 即使首读快照门控为 false 也一律进入 tx.run，由事务内唯一 fresh 快照最终判定准入/忽略。
-    const hasMarkCandidate = outcomeKind === "completed" && preMarkPairing.hints.length > 0;
+    // R235-r2 D-C1/S-C1 + r3 S-R2-02：凡 completed timeline 含 completed mark_qa_topic 调用，或首读存在
+    // completed mark 配对/recovery completed calls 的潜在 mark 候选，都绝不用首读快照在事务外短路；
+    // 即使首读 staged 缺失或门控为 false 也一律进入 tx.run，由事务内唯一 fresh 快照重新配对并最终判定准入/忽略，
+    // 防止 staged mark 仅在 fresh 出现时被提前 ignored 误吞。
+    const hasCompletedMarkCall = outcomeKind === "completed" && turn.completedQaMarks.length > 0;
+    const hasMarkCandidate = outcomeKind === "completed" && (preMarkPairing.hints.length > 0 || hasCompletedMarkCall);
     const hasStagedToClean = pairingPool.length > 0 || marksForTurn.some(m => m.turnId === turnId || m.turnId === null);
 
     if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
@@ -1267,7 +1270,7 @@ export function createQaV3Handlers(options: QaV3Options) {
       const livePairs = pairDraftsWithCalls(liveDrafts, turn.completedChoiceCalls);
       const livePromoted = livePairs.map(p => p.draft);
       const liveMarkPairing = resolveMarkPairing(prevStaged.marks);
-      // R235：事务内以 fresh 实时快照最终复核（防预判后目标关闭/暂停或等待工作结束的并发窗口）。
+      // R235-r2/r3：事务内以唯一 fresh 实时快照最终复核并重新配对（防首读 staged 缺失或目标关闭/暂停/等待工作结束的并发窗口）。
       const liveMarkHints = outcomeKind === "completed" && shouldAdmitQaMark(fresh, agentId) ? liveMarkPairing.hints : [];
       const finalAdmitted = livePromoted.length > 0 || focusFollowup || liveMarkHints.length > 0;
       if (!finalAdmitted) return { ignored: true as const, ignoredMarkIds: liveMarkPairing.pairedMarkIds };
