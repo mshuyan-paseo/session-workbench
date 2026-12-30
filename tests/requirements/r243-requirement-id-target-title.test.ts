@@ -5,7 +5,10 @@ import { deriveRequirementLiveSubline } from "../../shared/requirements";
 /**
  * R243：「等 Rxxx」副行带被等目标标题（用户 c-156 拍板 both_id_and_title）。
  *  - 单项：`等 R1 · 目标标题`；多项：`等 R1 等 N 项 · 目标标题`（总数固定在长标题之前，尾部省略绝不丢编号/总数）。
- *  - 标题 trim；目标缺失或标题为空/纯空白优雅回退旧文案 `等 R1` / `等 R1 等 N 项`。
+ *  - 标题 trim；R174 既有契约 effectiveBlockedBy 先滤掉不在 byId 或已关闭的目标，真实不存在的目标不参与阻塞，
+ *    开放 pending 项按常规层显示「待排期」（不在本函数改阻塞语义）。
+ *  - 只有已判定开放的阻塞目标 title 为空/纯空白/缺字段，或极端异步下标题解析瞬间 byId 查不到已判定开放目标时，
+ *    才防御性回退旧文案 `等 R1` / `等 R1 等 N 项`，绝不输出孤立 `·`。
  */
 
 const item = (patch: Partial<RequirementItem> = {}): RequirementItem => ({
@@ -52,7 +55,7 @@ describe("R243 deriveRequirementLiveSubline：等 Rxxx 副行携带目标标题"
     expect(subline!.text.slice(0, "等 R12 等 2 项 · ".length)).toBe("等 R12 等 2 项 · ");
   });
 
-  it("回退：目标标题为空/纯空白/缺失时单项回退「等 R1」，多项回退「等 R1 等 N 项」", () => {
+  it("回退：已判定开放的阻塞目标 title 为空/纯空白/缺字段时单项回退「等 R1」，多项回退「等 R1 等 N 项」，无孤立分隔符", () => {
     for (const emptyTitle of ["", "   ", "\t\n"]) {
       const target = item({ id: "R1", title: emptyTitle, status: "pending" });
       const single = item({ id: "R9", title: "等待", status: "pending", blockedBy: [{ id: "R1", evidence: "x" }] });
@@ -80,7 +83,7 @@ describe("R243 deriveRequirementLiveSubline：等 Rxxx 副行携带目标标题"
     });
   });
 
-  it("回退：byId 在标题解析时找不到目标（防御性缺失）仍保留「等 R1」/「等 R1 等 N 项」不崩溃", () => {
+  it("回退：极端异步下标题解析瞬间 byId 查不到已判定开放的目标（防御性缺失）仍保留「等 R1」/「等 R1 等 N 项」不崩溃，不产生孤立分隔符", () => {
     const first = item({ id: "R1", title: "目标标题", status: "in_progress" });
     const second = item({ id: "R2", title: "第二目标", status: "pending" });
     const single = item({ id: "R9", title: "等待", status: "pending", blockedBy: [{ id: "R1", evidence: "x" }] });
@@ -113,7 +116,7 @@ describe("R243 deriveRequirementLiveSubline：等 Rxxx 副行携带目标标题"
     });
   });
 
-  it("边界不变：仅已关闭/缺失依赖不算阻塞，按原优先级落回待排期；非阻塞层文案不被标题拼接影响", () => {
+  it("边界不变（S-01 校准）：R174 effectiveBlockedBy 先滤掉真实不存在/已关闭目标，开放 pending 项按原优先级落回「待排期」；开放目标空标题回退「等 Rxxx」不拼孤立分隔符", () => {
     const closed = item({ id: "R1", title: "已完成目标", status: "done" });
     const waiting = item({ id: "R2", title: "等待目标", status: "waiting", blockedBy: [{ id: "R1", evidence: "旧依赖" }, { id: "R404", evidence: "缺失" }] });
     const byId = new Map<string, RequirementItem>([[closed.id, closed], [waiting.id, waiting]]);
@@ -124,5 +127,16 @@ describe("R243 deriveRequirementLiveSubline：等 Rxxx 副行携带目标标题"
     expect(deriveRequirementLiveSubline({ item: pending, items: [closed, pending] })).toEqual({
       kind: "queued", icon: "Circle", tone: "muted", text: "待排期",
     });
+    // 真实不存在的目标（不在 byId）与已关闭目标一样被 effectiveBlockedBy 先滤除：绝不输出「等 R404」/孤立 `·`，按待排期展示。
+    const missingTarget = item({ id: "R4", title: "引用不存在依赖", status: "pending", blockedBy: [{ id: "R404", evidence: "陈旧依赖" }] });
+    expect(deriveRequirementLiveSubline({ item: missingTarget, byId: new Map([[missingTarget.id, missingTarget]]) })).toEqual({
+      kind: "queued", icon: "Circle", tone: "muted", text: "待排期",
+    });
+    // 对照：目标存在且开放但标题为纯空白时，才进入防御性回退，保留「等 R5」且无孤立 `·`。
+    const blankTarget = item({ id: "R5", title: "   ", status: "in_progress" });
+    const waitingBlank = item({ id: "R6", title: "等待空标题", status: "pending", blockedBy: [{ id: "R5", evidence: "异步占位" }] });
+    const blankSuffix = deriveRequirementLiveSubline({ item: waitingBlank, byId: new Map([[blankTarget.id, blankTarget]]) });
+    expect(blankSuffix).toEqual({ kind: "blocked", icon: "Clock", tone: "muted", text: "等 R5" });
+    expect(blankSuffix!.text.endsWith("·")).toBe(false);
   });
 });

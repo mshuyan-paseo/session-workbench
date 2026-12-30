@@ -213,7 +213,7 @@ interface TransitionResult {
  * R174 r4 #4: single-card submit and batch submitBatch share the exact same normalization/validation for
  * (action, selectedIds, note). Used both for first submissions and send_failed edited retries.
  */
-function normalizeSubmissionInput(
+export function normalizeSubmissionInput(
   card: StoredChoiceCard,
   cardId: string,
   actionId: string,
@@ -253,6 +253,45 @@ function normalizeSubmissionInput(
     effectiveSelected = submits ? [...selectedIds] : [];
   }
   return { actionId, effectiveSelected, cleanNote };
+}
+
+export interface ValidatedChoiceBatchCardDraft {
+  original: StoredChoiceCard;
+  actionId: string;
+  effectiveSelected: string[];
+  cleanNote: string;
+}
+
+/**
+ * R2 F-02：纯确定性预检/归一化助手（零 I/O、零副作用），与单卡 `normalizeSubmissionInput` 完全同源。
+ * ChoiceService 批量提交（submitBatch / enqueueBatch）与 QA 带图提交协调器（在预留 image-submissions 账本前）
+ * 共用这一个实现：卡片存在性、终态/撤回/过期、action 合法性、selectedIds 合法性、single 互斥上限、
+ * allowNote:false 拒零勾选硬传 note、双空拦截、text 必填与有效动作归一化全部在此一处决定。
+ */
+export function validateChoiceBatchSubmissionInputs(
+  cards: Readonly<Record<string, StoredChoiceCard>> | null | undefined,
+  items: readonly ChoiceBatchCardInput[],
+  now: number,
+  options: { readonly isPendingSubmissionInFlight?: (cardId: string) => boolean } = {},
+): ValidatedChoiceBatchCardDraft[] {
+  if (!cards) throw new Error("没有多选卡片");
+  const drafts: ValidatedChoiceBatchCardDraft[] = [];
+  for (const item of items) {
+    const original = cards[item.cardId];
+    if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
+    if (original.submission) {
+      const delivery = choiceDeliveryOf(original.submission);
+      if (delivery === "sent" || delivery === "queued") throw new Error(`卡片 ${item.cardId} 已完成提交`);
+      if (delivery === "pending" && options.isPendingSubmissionInFlight?.(item.cardId) === true) {
+        throw new Error(`卡片 ${item.cardId} 正在发送中`);
+      }
+    }
+    if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
+    if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
+    const normalized = normalizeSubmissionInput(original, item.cardId, item.actionId, item.selectedIds, item.note);
+    drafts.push({ original, actionId: normalized.actionId, effectiveSelected: normalized.effectiveSelected, cleanNote: normalized.cleanNote });
+  }
+  return drafts;
 }
 
 /**
@@ -1118,17 +1157,8 @@ export class ChoiceService {
         const textOut = stored ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
         return { kind: "sent", delivery: anyQueued ? "queued" : "sent", messageId, text: textOut, views };
       }
-      const drafts: DraftEntry[] = [];
-      for (const item of items) {
-        const original = doc.cards[item.cardId];
-        if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
-        if (original.submission && choiceDeliveryOf(original.submission) === "sent") throw new Error(`卡片 ${item.cardId} 已完成提交`);
-        if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
-        if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
-        // R242：与单卡 submit 共用唯一校验/归一化助手，消除三处重复逻辑。
-        const normalized = normalizeSubmissionInput(original, item.cardId, item.actionId, item.selectedIds, item.note);
-        drafts.push({ original, actionId: normalized.actionId, effectiveSelected: normalized.effectiveSelected, cleanNote: normalized.cleanNote });
-      }
+      // R2 F-02：统一复用导出的纯预检/归一化助手（供带图协调器账本预留前同源预检）。
+      const drafts: DraftEntry[] = validateChoiceBatchSubmissionInputs(doc.cards, items, now);
       const normalizedEntries = drafts.map(draft => ({
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected, ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),
       }));
@@ -1379,26 +1409,10 @@ export class ChoiceService {
           ?? buildChoiceBatchSubmitMessage(items.map(item => ({ card: doc.cards[item.cardId]!, submission: doc.cards[item.cardId]!.submission! })), inputText);
         return { outcome: { ok: true, delivery: anyQueued ? "queued" : "sent", messageId: firstSub.messageId, text: textOut, views, idempotent: true } };
       }
-      const drafts: DraftEntry[] = [];
-      for (const item of items) {
-        const original = doc.cards[item.cardId];
-        if (!original) throw new Error(`卡片 ${item.cardId} 不存在`);
-        if (original.submission) {
-          const delivery = choiceDeliveryOf(original.submission);
-          if (delivery === "sent" || delivery === "queued") throw new Error(`卡片 ${item.cardId} 已完成提交`);
-          // R184 upgrade compatibility: a persisted legacy delivery:"pending" with no live in-process attempt is an
-          // orphan from a previous process. Allow the user's fresh edited submission to supersede it deterministically;
-          // a genuinely live legacy send still rejects as BUSY.
-          if (delivery === "pending" && this.inFlight.has(this.attemptKey(agentId, original.cardId))) {
-            throw new Error(`卡片 ${item.cardId} 正在发送中`);
-          }
-        }
-        if (original.resolved != null) throw new Error(`卡片 ${item.cardId} 已撤回，不可提交`);
-        if (!(original.expiresAt > now)) throw new Error(`卡片 ${item.cardId} 已过期，不可提交`);
-        // R242：与单卡 submit / submitBatch 共用唯一校验/归一化助手，消除三处重复逻辑。
-        const normalized = normalizeSubmissionInput(original, item.cardId, item.actionId, item.selectedIds, item.note);
-        drafts.push({ original, actionId: normalized.actionId, effectiveSelected: normalized.effectiveSelected, cleanNote: normalized.cleanNote });
-      }
+      // R184 兼容 + R2 F-02：持久 legacy pending 无 live attempt 可被新编辑覆盖；真有在飞 attempt 仍拒绝 BUSY。
+      const drafts: DraftEntry[] = validateChoiceBatchSubmissionInputs(doc.cards, items, now, {
+        isPendingSubmissionInFlight: cardId => this.inFlight.has(this.attemptKey(agentId, cardId)),
+      });
       const normalizedEntries = drafts.map(draft => ({
         cardId: draft.original.cardId, actionId: draft.actionId, selectedIds: draft.effectiveSelected,
         ...(draft.cleanNote.length > 0 ? { note: draft.cleanNote } : {}),

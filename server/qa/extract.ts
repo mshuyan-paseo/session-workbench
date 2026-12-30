@@ -241,15 +241,77 @@ export function stripInjectedNoise(rawText: string, options: { messageId?: strin
   return { text, changed, hasRealContent: true };
 }
 
-const CHOICE_FENCE_RE = /<session-workbench-choices submitted>\s*([\s\S]*?)\s*<\/session-workbench-choices>/;
+interface ChoiceTextRange { start: number; end: number }
 
-/** 解析用户点击选择产生的机器回传围栏为结构化 userAction（不把围栏当正文）。 */
-export function parseChoiceSubmitFence(rawText: string): ExtractedUserAction | null {
-  if (typeof rawText !== "string") return null;
-  const m = CHOICE_FENCE_RE.exec(rawText);
-  if (!m) return null;
+function choiceLineBoundsAt(text: string, start: number): { end: number; next: number } {
+  let end = start;
+  while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end += 1;
+  let next = end;
+  if (next < text.length && text[next] === "\r" && text[next + 1] === "\n") next += 2;
+  else if (next < text.length) next += 1;
+  return { end, next };
+}
+
+function isEscapedBacktick(text: string, index: number): boolean {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+
+/**
+ * R145-r2 D4 + R2 F-01：识别围栏代码块与行内反引号区间（与 render.ts 的代码区间算法同口径），
+ * 代码里的字面提交标签绝不参与真实围栏解析/剥离。
+ */
+function findChoiceCodeRanges(text: string): ChoiceTextRange[] {
+  const ranges: ChoiceTextRange[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const bounds = choiceLineBoundsAt(text, pos);
+    const lineEnd = bounds.end;
+    const nextPos = bounds.next;
+    const line = text.slice(pos, lineEnd);
+    const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    const validFence = fence !== null && (fence[1]![0] !== "`" || !line.slice(fence[0].length).includes("`"));
+    if (fence && validFence) {
+      const marker = fence[1]!;
+      const closeRe = new RegExp(`^[ \\t]{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}[ \\t]*$`);
+      let scan = nextPos;
+      let end = text.length;
+      while (scan < text.length) {
+        const scanBounds = choiceLineBoundsAt(text, scan);
+        if (closeRe.test(text.slice(scan, scanBounds.end))) { end = scanBounds.next; break; }
+        scan = scanBounds.next;
+      }
+      ranges.push({ start: pos, end });
+      pos = end;
+      continue;
+    }
+    let j = pos;
+    while (j < lineEnd) {
+      if (text[j] !== "`") { j += 1; continue; }
+      if (isEscapedBacktick(text, j)) { j += 1; continue; }
+      let openLen = 0;
+      while (j + openLen < lineEnd && text[j + openLen] === "`") openLen += 1;
+      let k = j + openLen;
+      let closeAt = -1;
+      while (k < lineEnd) {
+        if (text[k] !== "`") { k += 1; continue; }
+        let run = 0;
+        while (k + run < lineEnd && text[k + run] === "`") run += 1;
+        if (run === openLen) { closeAt = k + run; break; }
+        k += run;
+      }
+      if (closeAt > 0) { ranges.push({ start: j, end: closeAt }); j = closeAt; }
+      else j += openLen;
+    }
+    pos = nextPos;
+  }
+  return ranges;
+}
+
+function parseChoiceFencePayload(raw: string): ExtractedUserAction | null {
   let parsed: unknown;
-  try { parsed = JSON.parse(m[1]!); } catch { return null; }
+  try { parsed = JSON.parse(raw); } catch { return null; }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const rec = parsed as Record<string, unknown>;
   if (typeof rec.action !== "string" || rec.action.length === 0) return null;
@@ -257,6 +319,46 @@ export function parseChoiceSubmitFence(rawText: string): ExtractedUserAction | n
   const note = typeof rec.note === "string" && rec.note.length > 0 ? rec.note : undefined;
   const cardId = typeof rec.cardId === "string" && rec.cardId.length > 0 ? rec.cardId : undefined;
   return { ...(cardId !== undefined ? { cardId } : {}), action: rec.action, selectedIds, ...(note !== undefined ? { note } : {}) };
+}
+
+/**
+ * R2 F-01：全局按序解析一条消息内的全部真实提交围栏；代码块/行内反引号内的字面标签整体位于保护区间时跳过。
+ * 返回已解析动作与它们在原消息中的精确区间，供残余正文一次剥离全部真实围栏。
+ */
+function parseChoiceSubmitFenceRanges(rawText: string): { actions: ExtractedUserAction[]; ranges: ChoiceTextRange[] } {
+  const actions: ExtractedUserAction[] = [];
+  const ranges: ChoiceTextRange[] = [];
+  if (typeof rawText !== "string" || rawText.length === 0) return { actions, ranges };
+  const codeRanges = findChoiceCodeRanges(rawText);
+  const fenceRe = /<session-workbench-choices submitted>\s*([\s\S]*?)\s*<\/session-workbench-choices>/g;
+  for (const match of rawText.matchAll(fenceRe)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    // R145-r2 D4：整个候选围栏完全落在代码区间内 → 是用户引用的字面示例，绝不解析/剥离。
+    if (codeRanges.some(range => range.start <= start && range.end >= end)) continue;
+    const action = parseChoiceFencePayload(match[1] ?? "");
+    if (!action) continue;
+    actions.push(action);
+    ranges.push({ start, end });
+  }
+  return { actions, ranges };
+}
+
+function stripChoiceFenceRanges(rawText: string, ranges: readonly ChoiceTextRange[]): string {
+  if (ranges.length === 0) return rawText;
+  let out = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start < cursor) { cursor = Math.max(cursor, range.end); continue; }
+    out += rawText.slice(cursor, range.start);
+    cursor = range.end;
+  }
+  return out + rawText.slice(cursor);
+}
+
+/** 解析用户点击选择产生的机器回传围栏为结构化 userAction（单段兼容；多段请经 extractTurnContext 全量解析）。 */
+export function parseChoiceSubmitFence(rawText: string): ExtractedUserAction | null {
+  return parseChoiceSubmitFenceRanges(rawText).actions[0] ?? null;
 }
 
 function normalizeImages(raw: unknown): UploadedImageLike[] {
@@ -347,23 +449,27 @@ export function extractTurnContext(entries: readonly unknown[], turnId: string):
       const messageId = typeof item.messageId === "string" && item.messageId.length > 0 ? item.messageId : undefined;
       const clientMessageId = typeof item.clientMessageId === "string" && item.clientMessageId.length > 0 ? item.clientMessageId : undefined;
       const images = normalizeImages(item.images);
-      const userAction = parseChoiceSubmitFence(rawText) ?? undefined;
+      const parsedFences = parseChoiceSubmitFenceRanges(rawText);
+      const userActions = parsedFences.actions;
       let textCandidate = rawText;
-      if (userAction) {
-        const before = textCandidate.replace(CHOICE_FENCE_RE, "");
+      if (userActions.length > 0) {
+        const before = stripChoiceFenceRanges(textCandidate, parsedFences.ranges);
         // 去掉 buildChoiceSubmitMessage 的机器指引行（不属于人类原文）。
         textCandidate = before.split(/\r?\n/).filter(line => !line.trim().startsWith("用户已在确认卡片上完成选择或回答")).join("\n");
       }
       const noise = stripInjectedNoise(textCandidate, { messageId: messageId ?? clientMessageId });
-      if (userAction) {
+      if (userActions.length > 0) {
         const residual = noise.hasRealContent ? noise.text : "";
+        // 单段围栏保持既有快照形态：残余正文/原始 images/消息 id 与 userAction 同一 part。
         user.push({
           ...(residual.length > 0 ? { text: residual } : {}),
           ...(messageId !== undefined ? { messageId } : {}),
           ...(clientMessageId !== undefined ? { clientMessageId } : {}),
           ...(images.length > 0 ? { images } : {}),
-          userAction,
+          userAction: userActions[0]!,
         });
+        // R2 F-01：同一条批量消息内其余真实提交围栏各自生成独立 userAction 条目，按原围栏顺序输出。
+        for (const userAction of userActions.slice(1)) user.push({ userAction });
       } else if (noise.hasRealContent || images.length > 0) {
         user.push({
           ...(noise.hasRealContent ? { text: noise.text } : {}),

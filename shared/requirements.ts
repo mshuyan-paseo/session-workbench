@@ -291,8 +291,9 @@ export function compactRequirementDeferReason(reason: string): string {
 /**
  * 折叠态副行唯一派生函数（R174，六层互斥，严格按优先级取第一条）：
  *   1. 有生效中的开放 blockedBy → Clock 灰：一项 `等 R141 · 目标标题`；多项 `等 R141 等 N 项 · 目标标题`
- *      （R243：总数固定在标题之前，单行尾部省略绝不丢编号/总数；目标标题为空/纯空白/缺失时回退 `等 R141` /
- *      `等 R141 等 N 项`）；
+ *      （R243：总数固定在标题之前，单行尾部省略绝不丢编号/总数。R174 的 effectiveBlockedBy 会先滤掉不在 byId
+ *      或已关闭的目标，真实不存在的目标不参与阻塞、按常规层如 `待排期` 展示；仅当已判定开放的阻塞目标 title
+ *      为空/纯空白/缺字段，或极端异步下标题解析瞬间 byId 查不到该目标时，回退 `等 R141` / `等 R141 等 N 项`，绝不输出孤立 `·`）；
  *   2. 当前条目任一已登记 assignee 被实时观测为 running/initializing →
  *      CircleDot 蓝：`执行中 · <hostLabel>`（单机有标签）/ `执行中 · N 机`（多主机）/ `执行中`（无标签）；
  *   3. status=waiting，或条目绑定的 waitingCardId 在有效待确认卡集合中 → HelpCircle 橙：`等你确认`；
@@ -319,7 +320,8 @@ export function deriveRequirementLiveSubline(input: RequirementLiveSublineInput)
     const count = blockers.length;
     const head = count === 1 ? `等 ${first.id}` : `等 ${first.id} 等 ${count} 项`;
     // R243（用户 c-156 拍板 both_id_and_title）：副行带被等目标标题；编号与（多项时的）总数固定在前缀，
-    // 长标题只会被单行尾部省略，不会吞掉「等 Rxxx 等 N 项」。标题缺失或为空/纯空白时优雅回退旧文案。
+    // 长标题只会被单行尾部省略，不会吞掉「等 Rxxx 等 N 项」。能走到此分支的目标已经 effectiveBlockedBy 判定开放存在；
+    // 仅其 title 为空/纯空白/缺字段（或极端异步下此瞬间 byId 查不到）时优雅回退旧文案，不输出孤立 `·`。
     const rawTitle = byId.get(first.id)?.title;
     const targetTitle = typeof rawTitle === "string" ? rawTitle.trim() : "";
     const text = targetTitle.length > 0 ? `${head} · ${targetTitle}` : head;
