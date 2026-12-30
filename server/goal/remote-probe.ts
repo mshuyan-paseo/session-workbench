@@ -1,6 +1,7 @@
 import type { GoalDoc, GoalRemoteWait, GoalRemoteWaitHost } from "../../shared/goal/contracts.ts";
 import type { RequirementWakeChildFact, RequirementWakeObservation, RequirementWakeRemoteFact } from "../../shared/requirement-wake.ts";
 import type { GoalHostClient, GoalHostRow, GoalPaseoApi } from "./engine.ts";
+import { enumerateAllAgents } from "../agent-pagination.ts";
 
 /** 远端等待复核基础间隔（兼容常量导出）。 */
 export const GOAL_REMOTE_WAIT_POLL_MS = 2_000;
@@ -320,35 +321,25 @@ async function probeRemoteHostChildrenDetailed(
       outerSignal,
     );
     const activeClient = client;
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    const children: ProbedRemoteChild[] = [];
-    for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
-      const result: any = await withAbortableIoTimeout(
+    // R235-r2 D-C3/S-C2：统一不可变 created_at ASC 有界全量枚举；任何不完整/超时/异常 fail-closed。
+    const enumerated = await enumerateAllAgents<any>({
+      maxPages: 1000,
+      filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
+      list: request => withAbortableIoTimeout(
         GOAL_REMOTE_QUERY_TIMEOUT_MS,
         "remote query timeout",
-        signal => Promise.resolve(activeClient.agents.list({
-          filter: { labels: { "paseo.parent-agent-id": agentId }, includeBackground: true },
-          page: { limit: 200, ...(cursor ? { cursor } : {}) },
-          signal,
-        })),
+        signal => Promise.resolve(activeClient.agents.list({ ...request, signal } as any)),
         outerSignal,
-      );
-      if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
-      for (const entry of result.entries) {
-        const checked = validateChildEntry(entry, agentId);
-        if (!checked.ok) return { failed: true, children: [] };
-        if (checked.child) children.push(checked.child);
-      }
-      if (result.pageInfo?.hasMore !== true) return { failed: false, children };
-      const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
-      if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) {
-        return { failed: true, children: [] };
-      }
-      seen.add(nextCursor);
-      cursor = nextCursor;
+      ),
+    });
+    if (!enumerated.complete) return { failed: true, children: [] };
+    const children: ProbedRemoteChild[] = [];
+    for (const entry of enumerated.entries) {
+      const checked = validateChildEntry(entry, agentId);
+      if (!checked.ok) return { failed: true, children: [] };
+      if (checked.child) children.push(checked.child);
     }
-    return { failed: true, children: [] };
+    return { failed: false, children };
   } catch {
     return { failed: true, children: [] };
   } finally {
@@ -371,41 +362,32 @@ async function probeLocalRequirementChildren(
   outerSignal?: AbortSignal,
 ): Promise<{ ok: boolean; children: RequirementWakeChildFact[] }> {
   try {
-    const children: RequirementWakeChildFact[] = [];
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
-      const result: any = await withAbortableIoTimeout(
+    const enumerated = await enumerateAllAgents<any>({
+      maxPages: 1000,
+      filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
+      list: request => withAbortableIoTimeout(
         GOAL_REMOTE_QUERY_TIMEOUT_MS,
         "remote query timeout",
-        signal => Promise.resolve(api.agents.list({
-          filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
-          page: { limit: 200, ...(cursor ? { cursor } : {}) },
-          signal,
-        })),
+        signal => Promise.resolve(api.agents.list({ ...request, signal } as any)),
         outerSignal,
-      );
-      if (!result || !Array.isArray(result.entries)) return { ok: false, children: [] };
-      for (const entry of result.entries) {
-        const checked = validateChildEntry(entry, parentId);
-        if (!checked.ok) return { ok: false, children: [] };
-        if (!checked.child) continue;
-        const agent = (entry as any).agent;
-        children.push({
-          hostId: "self",
-          agentId: checked.child.agentId,
-          status: checked.child.status,
-          labels: checked.child.labels,
-          title: typeof (agent as any).title === "string" ? (agent as any).title : typeof (agent as any).name === "string" ? (agent as any).name : null,
-        });
-      }
-      if (result.pageInfo?.hasMore !== true) return { ok: true, children };
-      const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
-      if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) return { ok: false, children: [] };
-      seen.add(nextCursor);
-      cursor = nextCursor;
+      ),
+    });
+    if (!enumerated.complete) return { ok: false, children: [] };
+    const children: RequirementWakeChildFact[] = [];
+    for (const entry of enumerated.entries) {
+      const checked = validateChildEntry(entry, parentId);
+      if (!checked.ok) return { ok: false, children: [] };
+      if (!checked.child) continue;
+      const agent = (entry as any).agent;
+      children.push({
+        hostId: "self",
+        agentId: checked.child.agentId,
+        status: checked.child.status,
+        labels: checked.child.labels,
+        title: typeof (agent as any).title === "string" ? (agent as any).title : typeof (agent as any).name === "string" ? (agent as any).name : null,
+      });
     }
-    return { ok: false, children: [] };
+    return { ok: true, children };
   } catch {
     return { ok: false, children: [] };
   }
@@ -418,35 +400,25 @@ async function listRemoteChildrenWithClient(
   outerSignal?: AbortSignal,
 ): Promise<{ failed: boolean; children: ProbedRemoteChild[] }> {
   try {
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    const children: ProbedRemoteChild[] = [];
-    for (let pageNo = 0; pageNo < 1000; pageNo += 1) {
-      const result: any = await withAbortableIoTimeout(
+    // R235-r2 D-C3/S-C2：统一不可变 created_at ASC 有界全量枚举；任何不完整/超时/异常 fail-closed。
+    const enumerated = await enumerateAllAgents<any>({
+      maxPages: 1000,
+      filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
+      list: request => withAbortableIoTimeout(
         GOAL_REMOTE_QUERY_TIMEOUT_MS,
         "remote query timeout",
-        signal => Promise.resolve().then(() => client.agents.list({
-          filter: { labels: { "paseo.parent-agent-id": parentId }, includeBackground: true },
-          page: { limit: 200, ...(cursor ? { cursor } : {}) },
-          signal,
-        })),
+        signal => Promise.resolve().then(() => client.agents.list({ ...request, signal } as any)),
         outerSignal,
-      );
-      if (!result || !Array.isArray(result.entries)) return { failed: true, children: [] };
-      for (const entry of result.entries) {
-        const checked = validateChildEntry(entry, parentId);
-        if (!checked.ok) return { failed: true, children: [] };
-        if (checked.child) children.push(checked.child);
-      }
-      if (result.pageInfo?.hasMore !== true) return { failed: false, children };
-      const nextCursor: unknown = result.pageInfo?.nextCursor ?? result.pageInfo?.cursor;
-      if (typeof nextCursor !== "string" || nextCursor.length === 0 || nextCursor === cursor || seen.has(nextCursor)) {
-        return { failed: true, children: [] };
-      }
-      seen.add(nextCursor);
-      cursor = nextCursor;
+      ),
+    });
+    if (!enumerated.complete) return { failed: true, children: [] };
+    const children: ProbedRemoteChild[] = [];
+    for (const entry of enumerated.entries) {
+      const checked = validateChildEntry(entry, parentId);
+      if (!checked.ok) return { failed: true, children: [] };
+      if (checked.child) children.push(checked.child);
     }
-    return { failed: true, children: [] };
+    return { failed: false, children };
   } catch {
     return { failed: true, children: [] };
   }

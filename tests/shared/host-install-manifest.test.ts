@@ -11,7 +11,8 @@ test("R225 宿主安装契约：SDK/manifest 精确对齐 0.23.0，运行时不�
   const manifest = JSON.parse(readFileSync(join(ROOT, "paseo-plugin.json"), "utf8"));
   assert.equal(pkg.dependencies?.["@getpaseo/client"], undefined, "R225 退役自举后 @getpaseo/client 不再是运行时依赖");
   assert.equal(Object.hasOwn(pkg?.dependencies ?? {}, "@getpaseo/plugin"), false, "@getpaseo/plugin 是编译期 SDK，由宿主外部提供，不写入运行时依赖");
-  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.0", "开发/编译 SDK 精确对齐当前宿主 0.23.0");
+  // R235-r2 D-B3：真实宿主已升级 0.23.1，编译 SDK 精确对齐 0.23.1；宿主 floor 仍 >=0.23.0。
+  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.1", "开发/编译 SDK 精确对齐当前宿主 0.23.1");
   assert.deepEqual(manifest.build, [["npm", "ci", "--omit=dev"]], "宿主仅在清单 build 中安装依赖；v0.3.0 缺失导致公司/家主机安装失败");
   // R225：纯 0.23.0 收敛，manifest 底线抬升；运行时仍有 markdown 解析依赖，build 不得删。
   assert.equal(manifest.requirements?.paseo, ">=0.23.0", "宿主底线抬升至 >=0.23.0");

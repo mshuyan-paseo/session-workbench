@@ -61,6 +61,7 @@ import {
   buildGoalCompleteNoticeMessage,
 } from "../../shared/goal/prompt.ts";
 import {
+  countedBackgroundWork,
   decide,
   hasWaitingWork,
   nextWakeAt,
@@ -79,6 +80,7 @@ import { sanitizeText } from "../../shared/sanitize.ts";
 import { CHOICES_METADATA_KEY, isChildSessionSignals, listActiveChoiceCardIds, summarizePendingChoices } from "../../shared/choices.ts";
 import type { MetadataTransactionManager } from "../metadata-tx.ts";
 import { createFailureThrottle, type FailureThrottle } from "../failure-throttle.ts";
+import { enumerateAllAgents } from "../agent-pagination.ts";
 import {
   readTurn,
   scanTimeline,
@@ -135,7 +137,7 @@ export interface GoalAgentSnapshot {
   metadata?: Readonly<Record<string, unknown>> | null;
   labels?: Readonly<Record<string, string>> | null;
   background?: boolean | null;
-  backgroundWork?: { count: number } | null;
+  backgroundWork?: { count?: number; runningCount?: number; heartbeatCount?: number } | null;
   nextTurnPending?: boolean;
   waitingOn?: number;
   localWaitingOn?: number;
@@ -1002,7 +1004,7 @@ export class GoalEngine {
         || current.messageId !== messageId || current.text !== text || current.action !== action) return false;
       const live = this.liveOf(latestSnap, agentId);
       if (!(live.status === "idle" || live.status === "closed" || live.status === "error")) return false;
-      if (live.nextTurnPending === true || (live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || (live.backgroundWork?.count ?? 0) > 0) return false;
+      if (live.nextTurnPending === true || (live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || countedBackgroundWork(live.backgroundWork) > 0) return false;
     }
     const refHandle = this.api().agents.ref(agentId);
     // 最终同步闸门：比较 gen 与 ops 后立即同步调用 send，中间没有任何 await。
@@ -1670,9 +1672,9 @@ export class GoalEngine {
     try { return createHash("sha256").update(JSON.stringify(raw)).digest("hex").slice(0, 16); } catch { return ""; }
   }
 
-  private childDigest(snapshot: { waitingOn?: number; localWaitingOn?: number; backgroundWork?: { count: number } | null; pendingPermissions?: readonly unknown[] } | null | undefined): string {
+  private childDigest(snapshot: { waitingOn?: number; localWaitingOn?: number; backgroundWork?: { count?: number; runningCount?: number; heartbeatCount?: number } | null; pendingPermissions?: readonly unknown[] } | null | undefined): string {
     return [
-      snapshot?.waitingOn ?? "", snapshot?.localWaitingOn ?? "", snapshot?.backgroundWork?.count ?? "",
+      snapshot?.waitingOn ?? "", snapshot?.localWaitingOn ?? "", snapshot?.backgroundWork ? countedBackgroundWork(snapshot.backgroundWork) : "",
       Array.isArray(snapshot?.pendingPermissions) ? snapshot!.pendingPermissions.length : (typeof snapshot?.pendingPermissions === "number" ? snapshot!.pendingPermissions : ""),
     ].join("|");
   }
@@ -2333,38 +2335,41 @@ export class GoalEngine {
   async startupScan(): Promise<boolean> {
     if (this.disposed) return true;
     try {
-      let cursor: string | undefined;
-      for (let page = 0; page < 50; page++) {
-        // R152 终态卫生：重启扫描必须能看见归档快照，才能清理其残留 requirementWake.pending；归档会话仅做终态清理后跳过。
-        const result = await this.api().agents.list({ filter: { includeArchived: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
-        for (const { agent } of result.entries) {
-          const id = agent.id;
-          if (!id) continue;
-          // R186：升级前若仍有旧版排队自检提醒留在宿主队列，启动时主动撤回，绝不重启后再投递（仅旧 ask 命名空间）。
-          await this.withdrawLegacyAskGuardQueuedMessages(id);
-          const goal = parseGoalDoc(agent.metadata, id);
-          if (this.isArchivedSnapshot(agent)) {
-            try { await this.cleanupInactiveRequirementWakeCarriers(id, agent); } catch (error) { this.fail("归档目标需求唤醒残留清理", error); }
-            this.evictRuntime(id);
-            this.syncGuardTarget(id, null, null);
-            continue;
-          }
-          this.syncGuardTarget(id, agent.provider, goal);
-          if (goalVisible(goal)) {
-            this.fingerprint.set(id, this.fingerprintOf(agent, goal));
-            this.ensureTurnObservation(id);
-            await this.reconcile(id, { kind: "wake" });
-            continue;
-          }
-          // R152 终态卫生：不可见目标（deleted/completed/cancelled、goal.archivedAt 非空）不进入 reconcile，恢复前先清残留 pending。
-          try { await this.cleanupInactiveRequirementWakeCarriers(id, agent); } catch (error) { this.fail("非可见目标需求唤醒残留清理", error); }
-          const parent = agent.labels?.["paseo.parent-agent-id"];
-          if (typeof parent === "string" && parent.trim().length > 0) continue;
-          if (agent.metadata?.[GOAL_METADATA_KEY] != null) continue;
-          if (await this.recoverOfflineGoal(id)) await this.reconcile(id, { kind: "wake" });
+      // R235-r2 D-C3/S-C2：统一不可变 created_at ASC 有界全量枚举；不完整一律 fail-closed（不处理半截列表）。
+      const enumerated = await enumerateAllAgents({
+        filter: { includeArchived: true },
+        list: request => this.api().agents.list(request as any),
+      });
+      if (!enumerated.complete) {
+        throw new Error(`目标启动扫描枚举会话不完整（${enumerated.reason}，已翻 ${enumerated.pages} 页）`);
+      }
+      // R152 终态卫生：重启扫描必须能看见归档快照，才能清理其残留 requirementWake.pending；归档会话仅做终态清理后跳过。
+      for (const entry of enumerated.entries as any[]) {
+        const agent = (entry as any)?.agent ?? entry;
+        const id = agent?.id;
+        if (!id) continue;
+        // R186：升级前若仍有旧版排队自检提醒留在宿主队列，启动时主动撤回，绝不重启后再投递（仅旧 ask 命名空间）。
+        await this.withdrawLegacyAskGuardQueuedMessages(id);
+        const goal = parseGoalDoc(agent.metadata, id);
+        if (this.isArchivedSnapshot(agent)) {
+          try { await this.cleanupInactiveRequirementWakeCarriers(id, agent); } catch (error) { this.fail("归档目标需求唤醒残留清理", error); }
+          this.evictRuntime(id);
+          this.syncGuardTarget(id, null, null);
+          continue;
         }
-        if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
-        cursor = result.pageInfo.nextCursor;
+        this.syncGuardTarget(id, agent.provider, goal);
+        if (goalVisible(goal)) {
+          this.fingerprint.set(id, this.fingerprintOf(agent, goal));
+          this.ensureTurnObservation(id);
+          await this.reconcile(id, { kind: "wake" });
+          continue;
+        }
+        // R152 终态卫生：不可见目标（deleted/completed/cancelled、goal.archivedAt 非空）不进入 reconcile，恢复前先清残留 pending。
+        try { await this.cleanupInactiveRequirementWakeCarriers(id, agent); } catch (error) { this.fail("非可见目标需求唤醒残留清理", error); }
+        const parent = agent.labels?.["paseo.parent-agent-id"];
+        if (typeof parent === "string" && parent.trim().length > 0) continue;
+        if (agent.metadata?.[GOAL_METADATA_KEY] != null) continue;
+        if (await this.recoverOfflineGoal(id)) await this.reconcile(id, { kind: "wake" });
       }
       this.failureThrottle.recovered("goal:startup-scan", "目标引擎启动扫描已恢复");
       return true;
@@ -2575,7 +2580,7 @@ export class GoalEngine {
       goal.requirementWake?.pending?.fingerprint ?? "", goal.requirementWake?.pending?.messageId ?? "",
       goal.requirementWake?.pending?.attempts ?? "", goal.requirementWake?.pending?.lastAttemptAt ?? "",
       goal.requirementWake?.pending?.turnId ?? "",
-      agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork?.count ?? "", agent.nextTurnPending ?? false,
+      agent.waitingOn ?? "", agent.localWaitingOn ?? "", agent.backgroundWork ? countedBackgroundWork(agent.backgroundWork) : "", agent.nextTurnPending ?? false,
       Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : "",
       pendingChoices.count, pendingChoices.earliestExpiresAt ?? "",
     ].join("|"));
@@ -3471,7 +3476,7 @@ export class GoalEngine {
     if ((settledHost || errorWithWaitingDoc) && goal.paused !== true) {
       const waitingOn = snap.waitingOn ?? 0;
       const localWaitingOn = snap.localWaitingOn ?? 0;
-      const backgroundActive = (snap.backgroundWork?.count ?? 0) > 0;
+      const backgroundActive = countedBackgroundWork(snap.backgroundWork) > 0;
       if (waitingOn > 0) {
         rt.localClearSince = null; rt.closedSince = null; rt.remoteProbe = null;
         if (waitingOn > localWaitingOn) goal = await this.recordRemoteHosts(agentId, goal);
@@ -3896,7 +3901,7 @@ export class GoalEngine {
       return migrated ?? goal;
     }
     if (!(snap.status === "idle" || snap.status === "closed" || snap.status === "error")
-      || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || (snap.backgroundWork?.count ?? 0) > 0) return goal;
+      || snap.nextTurnPending === true || snap.waitingOn || snap.localWaitingOn || countedBackgroundWork(snap.backgroundWork) > 0) return goal;
     if (goal.continuationIntent && goal.continuationIntent.sentAt === undefined) return goal;
     const attention = typeof snap.attentionReason === "string" ? snap.attentionReason.toLowerCase() : "";
     const errored = attention === "error" || snap.status === "error";

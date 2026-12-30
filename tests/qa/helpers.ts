@@ -25,10 +25,10 @@ export interface FakeQaAgent {
   background?: boolean;
   archivedAt?: string | null;
   deleted?: boolean;
-  /** R235: Paseo 0.23.0 live snapshot fields used by the deterministic mark gate. */
+  /** R235: Paseo 0.23.1 live snapshot fields used by the deterministic mark gate. */
   waitingOn?: number;
   localWaitingOn?: number;
-  backgroundWork?: { count?: number } | null;
+  backgroundWork?: { count?: number; runningCount?: number; heartbeatCount?: number } | null;
   nextTurnPending?: boolean;
 }
 
@@ -176,10 +176,12 @@ export function createFakeQaPaseo() {
       ...(r.parentAgent !== undefined ? { parentAgent: r.parentAgent } : {}),
       background: r.background ?? false,
       archivedAt: r.archivedAt ?? null,
-      waitingOn: r.waitingOn ?? 0,
-      localWaitingOn: r.localWaitingOn ?? 0,
+      // 与真实宿主一致：waitingOn 缺省时省略该键，供 shouldAdmitQaMark 走 countedBackgroundWork 回退；
+      // 显式 waitingOn:0（包括仅 heartbeat 的计划任务）则保留为权威 0，不得被裸 backgroundWork.count 覆盖。
+      ...(r.waitingOn !== undefined ? { waitingOn: r.waitingOn } : {}),
+      ...(r.localWaitingOn !== undefined ? { localWaitingOn: r.localWaitingOn } : {}),
       backgroundWork: r.backgroundWork === undefined ? null : r.backgroundWork,
-      nextTurnPending: r.nextTurnPending ?? false,
+      ...(r.nextTurnPending !== undefined ? { nextTurnPending: r.nextTurnPending } : {}),
     };
   };
 

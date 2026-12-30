@@ -3,9 +3,8 @@
  * 1. PEM 私钥整块脱敏必须经本仓真实出口 sanitizeText / sanitizeError / formatDisplayError 生效：
  *    多行 BEGIN/END armour、base64 正文（含不足 32 字末行）与整块一起替换为单个 <REDACTED>/[REDACTED] 占位符，
  *    前后的普通诊断文本保留，重复脱敏幂等；证书/公钥等非私钥 PEM 不误伤。
- * 2. 共享 SDK 诊断 logger 默认 pathMode 为 "all"：未显式传 pathMode 时所有非主目录绝对路径（POSIX/Windows/UNC）
- *    与主目录分别遮为 [路径已隐藏]/~，凭据含 PEM→<REDACTED>、邮箱→[邮箱已隐藏]；显式 pathMode:"home" 才保留
- *    非主目录诊断路径（旧行为的显式 opt-in）。
+ * 2. 共享脱敏母版/向量夹具与仓外母版模板逐字节一致（LF 归一）；R235-r2 S-C3 起
+ *    server/local-daemon-connection.ts 已退役删除，不再校验其母版副本。
  * 测试夹具全部为合成样例，不含任何真实私钥、路径或凭据。
  */
 import test from "node:test";
@@ -14,7 +13,6 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { formatDisplayError, sanitizeError, sanitizeText } from "../../shared/sanitize.ts";
-import { createSanitizedSdkLogger } from "../../server/local-daemon-connection.ts";
 
 /** 合成"私钥"块：内容只是占位文本的 base64，不含任何真实密钥材料。 */
 const SYNTHETIC_PRIVATE_PEM = [
@@ -77,56 +75,6 @@ test("228-M PEM 私钥整块脱敏：sanitizeText / sanitizeError / formatDispla
   assert.equal(certOut.includes("[REDACTED]"), false, "证书不产生凭据占位符");
 });
 
-test("228-M SDK 诊断日志默认 mode=all：createSanitizedSdkLogger 未传 pathMode 时隐藏全部绝对路径（POSIX/Windows/UNC），主目录→~、凭据含 PEM→<REDACTED>、邮箱遮蔽；显式 pathMode=home 才保留非主目录诊断路径", () => {
-  const syntheticPemInLog = `key dump: ${SYNTHETIC_PRIVATE_PEM} end`;
-  const lines: Array<{ line: string; level: string }> = [];
-  const logger = createSanitizedSdkLogger({ sink: (line, level) => lines.push({ line, level }), homeDir: "C:\\Users\\alice" });
-  logger.warn({
-    nonHomePosix: "/opt/company/private/secret.txt",
-    nonHomeWin: "D:\\company-data\\private\\report.docx",
-    homeWin: "C:\\Users\\alice\\secret\\token.txt",
-    unc: "\\\\fileserver\\private-share\\payroll.xlsx",
-    pem: syntheticPemInLog,
-    email: "alice@example.com",
-    token: "sk-abcdefghijklmnopqrstuvwxyz012345",
-  }, "connect failed reading /var/lib/private/db.sqlite");
-  assert.equal(lines.length, 1, "首次调用必记录一行");
-  assert.equal(lines[0]!.level, "warn");
-  const line = lines[0]!.line;
-  assert.ok(line.startsWith("[sdk:warn] "), `级别前缀: ${line}`);
-  assert.ok(!line.includes("\n"), "诊断日志单行");
-
-  // 默认 "all"：消息内与对象内所有非主目录绝对路径均被替换为 [路径已隐藏]（本样例 4 处：消息 1 + 对象 3）。
-  assert.equal(line.split("[路径已隐藏]").length - 1, 4, `默认 pathMode=all 应遮蔽 4 处非主目录绝对路径: ${line}`);
-  for (const raw of ["/opt/company/private/secret.txt", "D:\\company-data\\private\\report.docx", "company-data", "fileserver", "private-share", "payroll.xlsx", "/var/lib/private/db.sqlite"]) {
-    assert.ok(!line.includes(raw), `默认 mode:"all" 不得泄露原始绝对路径 ${raw}: ${line}`);
-  }
-  assert.ok(line.includes("connect failed reading [路径已隐藏]"), "消息内非主目录 POSIX 路径已遮蔽");
-  assert.ok(line.includes('"homeWin":"~"'), `主目录路径遮为 ~: ${line}`);
-  assert.ok(!line.includes("C:\\\\Users\\\\alice") && !line.includes("C:\\Users\\alice"), "主目录不裸打");
-  assert.ok(line.includes('"pem":"key dump: <REDACTED> end"'), `PEM 整块在 SDK 日志中变为单个 <REDACTED>: ${line}`);
-  assert.ok(!line.includes("BEGIN PRIVATE KEY") && !line.includes("U3ludGhldGlj") && !line.includes("LU07IE5PVCA="), "SDK 日志不得残留 PEM armour 或正文");
-  assert.ok(line.includes('"token":"<REDACTED>"'), "对象中的 sk- 凭据被遮蔽");
-  assert.ok(!line.includes("sk-abcdefghijklmnopqrstuvwxyz012345"), "sk- 明文不得出现");
-  assert.ok(line.includes('"email":"[邮箱已隐藏]"') && !line.includes("alice@example.com"), "邮箱默认遮蔽");
-  assert.ok(line.includes("<REDACTED>"), "凭据占位符存在");
-  assert.equal(logger.stats().emitted, 1);
-
-  // 显式 opt-in 旧诊断模式才保留非主目录绝对路径；主目录仍遮为 ~。
-  const legacyLines: string[] = [];
-  const legacy = createSanitizedSdkLogger({ sink: (line) => legacyLines.push(line), homeDir: "C:\\Users\\alice", pathMode: "home" });
-  legacy.warn({
-    nonHomePosix: "/opt/company/private/secret.txt",
-    homeWin: "C:\\Users\\alice\\secret\\token.txt",
-  }, "legacy diagnostics reading /var/lib/private/db.sqlite");
-  assert.equal(legacyLines.length, 1);
-  const legacyLine = legacyLines[0]!;
-  assert.ok(legacyLine.includes("/var/lib/private/db.sqlite"), `显式 pathMode:"home" 保留消息内非主目录诊断路径: ${legacyLine}`);
-  assert.ok(legacyLine.includes("/opt/company/private/secret.txt"), `显式 pathMode:"home" 保留对象内 POSIX 非主目录路径: ${legacyLine}`);
-  assert.ok(legacyLine.includes('"homeWin":"~"'), `即使显式 home 模式，主目录仍遮为 ~: ${legacyLine}`);
-  assert.equal(legacyLine.includes("[路径已隐藏]"), false, "显式 home 模式不对非主目录路径使用 all 占位符");
-});
-
 test("228-M/229-1 同步清单：本仓向量夹具为 1892 条（原 487 + 1405 条 d229-*/r141-* 等）且含 d228m-* PEM 整块/证书对照向量，同步后的母版文件与模板字节一致（LF 归一）", async () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const repo = join(here, "..", "..");
@@ -160,7 +108,6 @@ test("228-M/229-1 同步清单：本仓向量夹具为 1892 条（原 487 + 1405
   const templates = join(effectiveRepo, "..", "scripts", "templates");
   for (const [repoRel, templateName] of [
     ["shared/private-text-redaction.ts", "private-text-redaction.ts"],
-    ["server/local-daemon-connection.ts", "local-daemon-connection.ts"],
     ["tests/shared/path-redaction-vectors.json", "path-redaction-vectors.json"],
   ] as const) {
     const lf = (text: string) => text.replace(/\r\n/g, "\n");

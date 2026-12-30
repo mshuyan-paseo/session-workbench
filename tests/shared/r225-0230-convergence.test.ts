@@ -87,12 +87,13 @@ test("R225 0.23.0 收敛：package/manifest/lock 对齐且不再声明运行时 
   assert.equal(lock.version, pkg.version, "package-lock 顶层 version 与 package.json 一致");
   assert.equal(lock.packages?.[""]?.version, pkg.version, "package-lock 根包 version 与 package.json 一致");
   assert.ok(typeof manifest.description === "string" && manifest.description.startsWith(`v${pkg.version}`), "manifest.description 以 v${pkg.version} 开头");
-  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.0");
+  // R235-r2 D-B3：SDK/锁文件精确对齐真实宿主 0.23.1；manifest 宿主底线仍为 >=0.23.0。
+  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.1");
   assert.equal(pkg.dependencies?.["@getpaseo/client"], undefined, "运行时 @getpaseo/client 依赖已彻底移除");
   assert.equal(Object.hasOwn(pkg.dependencies ?? {}, "@getpaseo/client"), false);
   assert.equal(pkg.dependencies?.["@getpaseo/plugin"], undefined, "SDK 不应声明为宿主运行时安装依赖");
   assert.equal(manifest.requirements?.paseo, ">=0.23.0");
-  assert.equal(lock.packages?.[""]?.devDependencies?.["@getpaseo/plugin"], "0.23.0");
+  assert.equal(lock.packages?.[""]?.devDependencies?.["@getpaseo/plugin"], "0.23.1");
   assert.equal(lock.packages?.[""]?.dependencies?.["@getpaseo/client"], undefined);
   assert.ok(existsSync(join(ROOT, "scripts/ui-structure/sdk-mock.ts")));
 });

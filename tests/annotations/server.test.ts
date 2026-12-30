@@ -9,6 +9,7 @@ import { annotationSearchRpc } from '../../shared/attachment.ts';
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc, type MobileStateSnapshot } from '../../shared/mobile-rpc.ts';
 import { MobileStorage } from '../../server/annotations/mobile-storage.ts';
 import { scopeKey } from '../../shared/model.ts';
+import { createKeysetAgentPager } from '../helpers/keyset-agents.ts';
 
 const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
 const anchor = { messageId: 'm1', rowId: '', start: 0, end: 2, quote: '原文', prefix: '', suffix: '' };
@@ -291,6 +292,10 @@ test('the first state RPC sweeps confirmed-archived drafts across pages, keeps l
   assert.deepEqual((await readdir(folder)).sort(), [draftName('live-1'), draftName('live-2'), draftName('invisible-1')].sort());
   assert.deepEqual(pageCalls.map(call => call.page), [{ limit: 200 }, { limit: 200, cursor: 'page-2' }]);
   assert.deepEqual(pageCalls.map(call => call.filter), [{ includeBackground: true, includeArchived: true }, { includeBackground: true, includeArchived: true }]);
+  assert.deepEqual(pageCalls.map(call => call.sort), [
+    [{ key: 'created_at', direction: 'asc' }],
+    [{ key: 'created_at', direction: 'asc' }],
+  ], 'R235-r2: every sweep page must pass immutable created_at ASC sort');
   assert.equal(storage.sweepRuns, 1);
   await handler({ op: 'read', scope });
   await flush();
@@ -388,4 +393,65 @@ test('a page claiming more without a cursor is treated as incomplete', async () 
   await flush();
   assert.equal(storage.sweepRuns, 0);
   assert.deepEqual(await readdir(folder), [draftName('gone')]);
+}));
+
+test('R235-r2 D-C3 mutable updated_at keyset walk must not skip archived row 201 moved ahead of cursor', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  const target = 'archived-201';
+  await seedDraft(storage, target);
+  const rows = Array.from({ length: 201 }, (_, index) => {
+    const n = index + 1;
+    const id = n === 201 ? target : `live-${String(n).padStart(3, '0')}`;
+    return {
+      id,
+      createdAt: n,
+      updatedAt: 10_000 - n,
+      payload: { id, archivedAt: n === 201 ? '2026-12-30T00:00:00.000Z' : null },
+    };
+  });
+  const pager = createKeysetAgentPager({
+    rows,
+    afterPage: pageNumber => {
+      if (pageNumber === 1) rows.find(row => row.id === target)!.updatedAt = 99_999;
+    },
+  });
+  const { handlers } = setup(storage, { agents: { list: pager.list } });
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope });
+  await waitUntil(async () => !(await readdir(folder)).includes(draftName(target)), 'row 201 moved ahead of the mutable cursor must still be swept via created_at ASC');
+  assert.equal(storage.sweepRuns, 1);
+  assert.ok(pager.calls.length >= 2, '201 rows must span at least two pages');
+  for (const call of pager.calls) {
+    assert.deepEqual(call.sort, [{ key: 'created_at', direction: 'asc' }], 'sweep must request immutable created_at ASC ordering');
+  }
+}));
+
+test('R235-r2 S-C2 incomplete missing-cursor walk does not latch swept: a later state RPC retries and completes cleanup', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  const target = 'archived-retry';
+  await seedDraft(storage, target);
+  let listCalls = 0;
+  const seenOptions: any[] = [];
+  const list = async (options: any) => {
+    listCalls++;
+    seenOptions.push(options);
+    if (listCalls === 1) {
+      return { entries: [{ agent: { id: 'live-1' } }], pageInfo: { hasMore: true, nextCursor: null, prevCursor: null } };
+    }
+    return { entries: [{ agent: { id: target, archivedAt: '2026-12-30T00:00:00.000Z' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+  };
+  const { handlers } = setup(storage, { agents: { list } });
+  const handler = handlers.get(mobileStateRpc.name)!;
+  await handler({ op: 'read', scope });
+  await waitUntil(() => listCalls === 1, 'first incomplete sweep must issue its page request');
+  await flush();
+  assert.equal(storage.sweepRuns, 0, 'incomplete walk must not delete on first attempt');
+  assert.deepEqual(await readdir(folder), [draftName(target)]);
+  await handler({ op: 'read', scope });
+  await waitUntil(async () => !(await readdir(folder)).includes(draftName(target)), 'incomplete walk must not set swept=true permanently; later RPC must retry');
+  assert.equal(storage.sweepRuns, 1);
+  assert.equal(listCalls, 2);
+  assert.deepEqual(seenOptions.map(options => options.sort), [
+    [{ key: 'created_at', direction: 'asc' }],
+    [{ key: 'created_at', direction: 'asc' }],
+  ]);
 }));

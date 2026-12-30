@@ -235,3 +235,30 @@ test("指纹去重防反馈环：续跑后仅 metadata 自写入（状态/工作
   await flush();
   assert.equal(f.sends.length, 1, "自身 metadata 写入不形成反馈环");
 });
+
+test("R235-r2 D-C2 heartbeat-only backgroundWork（count:1 runningCount:0 heartbeatCount:1）不阻塞目标续跑；真实 runningCount:1 仍等待", async () => {
+  // 仅挂活动计划任务/heartbeat：宿主 canonical counted 为 0，目标是唯一可推进工作，应续跑恰好一次。
+  const heartbeat = setup();
+  heartbeat.seed("a", { status: "idle", backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 } as any });
+  await heartbeat.engine.control({ agentId: "a", action: "set", text: "heartbeat 等待目标" });
+  await heartbeat.engine.startObservation();
+  await heartbeat.turnAfter("a", "t-hb");
+  await flush();
+  heartbeat.clock.advance(2000);
+  await flush();
+  assert.equal(heartbeat.goal("a")!.lastTurn?.outcome, "completed");
+  assert.equal(heartbeat.sends.length, 1, "heartbeat-only 不得被误判为在跑后台工作而阻止续跑");
+  assert.ok(heartbeat.sends[0]!.text.includes("heartbeat 等待目标"));
+
+  // 真实在跑后台工作 runningCount:1：仍视为等待，不续跑。
+  const running = setup();
+  running.seed("a", { status: "idle", backgroundWork: { count: 1, runningCount: 1, heartbeatCount: 0 } as any });
+  await running.engine.control({ agentId: "a", action: "set", text: "真实后台等待目标" });
+  await running.engine.startObservation();
+  await running.turnAfter("a", "t-run");
+  await flush();
+  running.clock.advance(2000);
+  await flush();
+  assert.equal(running.goal("a")!.lastTurn?.outcome, "completed");
+  assert.equal(running.sends.length, 0, "真实运行中后台工作仍阻止续跑");
+});

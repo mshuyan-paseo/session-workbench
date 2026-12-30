@@ -2,13 +2,12 @@
  * 派单 207-A 邮箱脱敏横扫 + SDK logger 契约：
  * - shared/sanitize.ts 的 sanitizeText / sanitizeError / formatDisplayError 全部遮蔽普通邮箱，
  *   包括紧跟句末句号/逗号/括号/引号的邮箱（派单 215-B 起由 213-M 共享母版统一承担，本仓无局部兜底）；
- * - 同步后的共享 createSanitizedSdkLogger 走脱敏/限长/稳定键限流漏斗，不裸打 Error/邮箱/路径；
- * - R225 退役自举 lean client 后，共享 logger 仍由其他脱敏回归覆盖（本文件保留行为锁）。
+ * - R235-r2 S-C3：仅测试已退役 server/local-daemon-connection.ts 的 SDK logger 用例随文件删除一并移除；
+ *   本文件保留在役邮箱脱敏能力回归（sanitizeText/sanitizeError/formatDisplayError）。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatDisplayError, sanitizeError, sanitizeText } from "../../shared/sanitize.ts";
-import { createSanitizedSdkLogger } from "../../server/local-daemon-connection.ts";
 
 const EMAILS = [
   "alice@example.com",
@@ -59,26 +58,4 @@ test("R207A 邮箱横扫：sanitizeText / sanitizeError / formatDisplayError 遮
   const masked = sanitizeText("mail alice@example.com.");
   assert.ok(!masked.includes("alice@example.com"));
   assert.equal(sanitizeText(masked), masked);
-});
-
-test("R207A SDK logger：共享 createSanitizedSdkLogger 输出单行脱敏限长文本（邮箱/路径/凭据/Error 不裸打），首条与每第10条限流", () => {
-  const lines: string[] = [];
-  const logger = createSanitizedSdkLogger({ sink: (line) => lines.push(line), maxLength: 300, homeDir: "C:\\Users\\alice" });
-  for (let i = 0; i < 25; i += 1) {
-    logger.error({ err: new Error("smtp connect failed"), to: "alice@example.com", file: "C:\\Users\\alice\\.paseo\\token.txt", token: "sk-abcdefghijklmnopqrstuvwxyz012345" }, `Send failed for bob.smith+tag@sub.example.co.uk`);
-  }
-  assert.equal(lines.length, 3, "同一稳定键首次 + 每第10条共 3 行（限流生效）");
-  for (const line of lines) {
-    assert.ok(line.startsWith("[sdk:error] "));
-    assert.ok(!line.includes("\n"));
-    assert.ok(line.length <= 300, `单行长度受限 <=300，实际 ${line.length}`);
-    assertNoPlainEmail(line, "SDK logger");
-    assert.ok(!line.includes("alice\\.paseo") && !line.includes("C:\\Users\\alice"), "主目录路径不裸打");
-    assert.ok(!line.includes("sk-abcdefghijklmnopqrstuvwxyz012345"), "凭据不裸打");
-    assert.ok(!line.includes("at "), "不输出 Error.stack 帧");
-  }
-  assert.ok(logger.stats().suppressed >= 20, "被限流的调用计入 stats");
-  logger.reset();
-  logger.error({ err: new Error("again") }, "Send failed for bob.smith+tag@sub.example.co.uk");
-  assert.equal(lines.length, 4, "reset 后首条重新记录");
 });

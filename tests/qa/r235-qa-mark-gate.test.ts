@@ -321,8 +321,9 @@ test("R235-07 backgroundWork.count>0 后台任务：正常入栏", async () => {
   const h = await createQaHarness({ now: () => NOW });
   try {
     Object.assign(h.paseo.ensure(AGENT), setLive(AGENT, {
-      status: "idle", activeTurn: null, waitingOn: 0, localWaitingOn: 0,
-      backgroundWork: { count: 1 }, nextTurnPending: false,
+      // 真实 Paseo 0.23.1 canonical 快照：有在跑后台工作时 waitingOn 已包含 counted backgroundWork。
+      status: "idle", activeTurn: null, waitingOn: 1, localWaitingOn: 0,
+      backgroundWork: { count: 1, runningCount: 1, heartbeatCount: 0 }, nextTurnPending: false,
     }));
     const turnId = "t-background-work";
     await stageAndFinishMarkedTurn(h, {

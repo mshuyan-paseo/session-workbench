@@ -10,6 +10,7 @@ import { MobileStorage } from './mobile-storage.ts';
 import { migrateAnnotationDrafts } from './migration.ts';
 import { createFailureThrottle } from '../failure-throttle.ts';
 import { requireServicePaseo } from '../service-paseo.ts';
+import { enumerateAllAgents } from '../agent-pagination.ts';
 
 export interface AnnotationsServerOptions {
   /** 草稿迁移根目录（plugin-data 的父目录）；注入自定义 storage 且未指定时跳过自动迁移。 */
@@ -48,26 +49,23 @@ export function createAnnotationsHandlers(
   let sweepTask: Promise<void> | null = null;
   const sweepThrottle = createFailureThrottle({ log: line => warn(line), everyN: 10, everyMs: 60_000 });
   const sweepOnce = () => {
-    if (swept || disposed) return;
+    if (swept || sweepTask || disposed) return;
     const paseo = options.paseo;
     if (!paseo.agents?.list) return;
-    swept = true;
     const task = (async () => {
+      // R235-r2 D-C3/S-C2：统一不可变 created_at ASC 有界全量枚举；不完整（页上限/缺游标/游标环/畸形页）
+      // 一律不删除任何草稿且不置 swept=true，后续 state RPC 可重试。
+      const result = await enumerateAllAgents({
+        filter: { includeBackground: true, includeArchived: true },
+        list: request => paseo.agents.list(request as any),
+      });
+      if (!result.complete) return;
       const confirmedArchived = new Set<string>();
-      let cursor: string | undefined;
-      let complete = false;
-      // An incomplete walk removes nothing: either the 50-page cap was hit, or the host
-      // said there is another page but supplied no cursor to reach it.
-      for (let page = 0; page < 50; page++) {
-        const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) }, filter: { includeBackground: true, includeArchived: true } });
-        for (const { agent } of result.entries) {
-          if (agent.archivedAt) confirmedArchived.add(agent.id);
-        }
-        if (!result.pageInfo.hasMore) { complete = true; break; }
-        if (!result.pageInfo.nextCursor) return;
-        cursor = result.pageInfo.nextCursor;
+      for (const entry of result.entries as any[]) {
+        const agent = (entry as any)?.agent ?? entry;
+        if (agent && typeof agent.id === 'string' && agent.archivedAt) confirmedArchived.add(agent.id);
       }
-      if (!complete) return;
+      swept = true;
       const removed = await store.forgetAgents(agentId => confirmedArchived.has(agentId));
       sweepThrottle.recovered('annotations:sweep', '[chat-annotations] 清理已结束会话的批注草稿已恢复');
       if (removed > 0) console.log(`[chat-annotations] 已清理 ${removed} 个已确认归档会话的批注草稿`);

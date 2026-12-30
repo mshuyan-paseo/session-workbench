@@ -40,7 +40,9 @@ import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
 import { createQaOutboxWorker } from "./outbox.ts";
 import { createImageSubmissionCoordinator, hasPendingImageSubmissionMetadata } from "./image-submission-coordinator.ts";
 import { createFailureThrottle } from "../failure-throttle.ts";
+import { enumerateAllAgents } from "../agent-pagination.ts";
 import { goalVisible } from "../../shared/goal/contracts.ts";
+import { countedBackgroundWork } from "../../shared/goal/runtime.ts";
 import { parseGoalDoc } from "../goal/engine.ts";
 import {
   readTurn,
@@ -119,10 +121,10 @@ export interface LiveAgent {
   parentAgent?: unknown;
   background?: unknown;
   archivedAt?: unknown;
-  /** Paseo 0.23.0 live snapshot: unified count of local background work + local/remote waiting children. */
+  /** Paseo 0.23.1 live snapshot: unified count of counted background work + local/remote waiting children. */
   waitingOn?: number;
   localWaitingOn?: number;
-  backgroundWork?: { count?: number } | null;
+  backgroundWork?: { count?: number; runningCount?: number; heartbeatCount?: number } | null;
   nextTurnPending?: boolean;
 }
 
@@ -141,7 +143,9 @@ export function shouldAdmitQaMark(
   // 必须复用目标引擎同一生效口径 goalVisible(active===true && archivedAt===null)，再排除手动暂停。
   if (goalVisible(goal) && goal.paused !== true) return true;
   const agent = snap.agent;
-  if ((agent.waitingOn ?? 0) > 0 || (agent.backgroundWork?.count ?? 0) > 0) return true;
+  // 宿主 canonical：waitingOn 已包含 counted background work 与本机/跨机 awaited agents；
+  // 仅当旧快照缺省 waitingOn 时才回退 countedBackgroundWork（runningCount 优先，heartbeat-only=0）。
+  if ((agent.waitingOn ?? countedBackgroundWork(agent.backgroundWork)) > 0) return true;
   if (agent.nextTurnPending === true || agent.status === "running") return true;
   return false;
 }
@@ -1055,6 +1059,36 @@ export function createQaV3Handlers(options: QaV3Options) {
     } catch (error) { warn("清理孤儿暂存草稿失败（非致命）", error); }
   };
 
+  /**
+   * R235-r2 S-C1：唯一「清 staged.marks/drafts → archive.markIgnored → clearPendingTurnJournal」结算助手。
+   * 预判短路被移除后，mark 候选无论旧快照如何都进 tx.run 以 fresh 为唯一准入依据；
+   * 任何 ignored/discarded 终态（含双向翻转竞态）统一经此收口，保证零泄漏与零重复三连。
+   */
+  const settleIgnoredTurn = async (
+    agentId: string,
+    turnId: string,
+    options: {
+      status?: "ignored" | "discarded";
+      clean?: boolean;
+      cardIds?: readonly string[];
+      nullCandidates?: boolean;
+      markIds?: readonly string[];
+    } = {},
+  ): Promise<CommitOutcome> => {
+    if (options.clean === true) {
+      await discardDraftsForTurn(
+        agentId,
+        turnId,
+        [...(options.cardIds ?? [])],
+        options.nullCandidates === true,
+        [...new Set(options.markIds ?? [])],
+      );
+    }
+    try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
+    await clearPendingTurnJournal(agentId, turnId);
+    return { status: options.status ?? "ignored", turnId };
+  };
+
   /** MF-02: clean a failed/canceled turn only after a complete read confirms its remembered terminal outcome. */
   const finalizeRememberedTerminal = async (
     agentId: string,
@@ -1070,12 +1104,12 @@ export function createQaV3Handlers(options: QaV3Options) {
     // be removed. Never dynamically include turnId:null items created later during recovery.
     const draftIds = draftsForTurn.filter(d => d.turnId === turnId || frozenDraftIds.has(d.cardId)).map(d => d.cardId);
     const markIds = marksForTurn.filter(m => m.turnId === turnId || frozenMarkIds.has(m.markId)).map(m => m.markId);
-    if (draftIds.length > 0 || markIds.length > 0) {
-      await discardDraftsForTurn(agentId, turnId, draftIds, false, markIds);
-    }
-    try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-    await clearPendingTurnJournal(agentId, turnId);
-    return { status: "ignored", turnId };
+    return settleIgnoredTurn(agentId, turnId, {
+      status: "ignored",
+      clean: draftIds.length > 0 || markIds.length > 0,
+      cardIds: draftIds,
+      markIds,
+    });
   };
 
   const attemptFinalize = async (
@@ -1163,15 +1197,17 @@ export function createQaV3Handlers(options: QaV3Options) {
       return { hints: [], pairedMarkIds: [] };
     };
     const preMarkPairing = resolveMarkPairing(marksForTurn);
-    // R235：仅生效实时快照满足前提时，completed mark hints 才可参与入栏预判；确认卡与专注页追问不经过本门控。
-    const completedMarkHints = outcomeKind === "completed" && shouldAdmitQaMark(snapshot, agentId) ? preMarkPairing.hints : [];
+    // R235-r2 D-C1/S-C1：存在 completed mark 配对或 recovery completed calls 的纯 mark 候选绝不用首读快照短路；
+    // 即使首读快照门控为 false 也一律进入 tx.run，由事务内唯一 fresh 快照最终判定准入/忽略。
+    const hasMarkCandidate = outcomeKind === "completed" && preMarkPairing.hints.length > 0;
     const hasStagedToClean = pairingPool.length > 0 || marksForTurn.some(m => m.turnId === turnId || m.turnId === null);
 
     if (outcomeKind !== "completed" && promotedDrafts.length === 0) {
-      if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
-      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-      await clearPendingTurnJournal(agentId, turnId);
-      return { status: "discarded", turnId };
+      return settleIgnoredTurn(agentId, turnId, {
+        status: "discarded",
+        clean: hasStagedToClean,
+        markIds: preMarkPairing.pairedMarkIds,
+      });
     }
     // R162-r3 REG-1A/1B/2/3：completed 无助手正文且无新卡晋升 = bodylessCompleted。
     // 非终次尝试（正常首读与中途退避）绝不删除 staged.marks/drafts、绝不写 archive.markIgnored，统一返回 not_ready
@@ -1184,27 +1220,26 @@ export function createQaV3Handlers(options: QaV3Options) {
     if (bodylessCompleted && opts.finalAttempt === true) {
       // R162-r3 终次回收：本次调用已重读 timeline 确认仍无正文/无新卡晋升；仅清理本 turnId 的孤儿 staged marks 与
       // 孤儿 turnId drafts，绝不动其他回合或已晋升卡片；写永久 ignored 并清 pending journal，保证 M2 零容量泄漏。
-      if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, []);
-      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-      await clearPendingTurnJournal(agentId, turnId);
-      return { status: "ignored", turnId };
+      return settleIgnoredTurn(agentId, turnId, { status: "ignored", clean: hasStagedToClean });
     }
-    // R174 单一权威准入：仅成功待确认卡（条件1）或配对成功的显式 mark_qa_topic（条件2）入栏。
+    // R174 单一权威准入：仅成功待确认卡（条件1）、专注页追问或配对成功的显式 mark_qa_topic（条件2）候选入栏。
     // 其余主聊（传达信息/追加需求/指令/确认回执/普通反馈/纯内部噪音）一律 ignored：零 QA metadata 写/零归档/零未读。
-    const admitted = promotedDrafts.length > 0 || focusFollowup || completedMarkHints.length > 0;
-    if (!admitted) {
-      if (hasStagedToClean) await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
-      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-      await clearPendingTurnJournal(agentId, turnId);
-      return { status: "ignored", turnId };
+    const hasAdmissionCandidate = promotedDrafts.length > 0 || focusFollowup || hasMarkCandidate;
+    if (!hasAdmissionCandidate) {
+      return settleIgnoredTurn(agentId, turnId, {
+        status: "ignored",
+        clean: hasStagedToClean,
+        markIds: preMarkPairing.pairedMarkIds,
+      });
     }
     if (!assistantTextPresent && promotedDrafts.length === 0) {
       // completed 无正文已在 bodylessCompleted 分支分流（非终次 not_ready / 终次回收）；
       // 此处仅保留防御性收口：无真实正文的配对标记绝不铸成假条目。
-      await discardDraftsForTurn(agentId, turnId, [], false, preMarkPairing.pairedMarkIds);
-      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-      await clearPendingTurnJournal(agentId, turnId);
-      return { status: "discarded", turnId };
+      return settleIgnoredTurn(agentId, turnId, {
+        status: "discarded",
+        clean: true,
+        markIds: preMarkPairing.pairedMarkIds,
+      });
     }
 
     // rounds 原文用于归档（仅真实 user/assistant；内部噪音 user 已被过滤）；权威提交时间在事务内取得。
@@ -1377,12 +1412,10 @@ export function createQaV3Handlers(options: QaV3Options) {
     });
 
     if ("ignored" in committed) {
-      // R235：预判与 fresh 最终核验两处的配对标记都要清理；同 turnId 的 staged.marks 由 discardDraftsForTurn 全量清除。
+      // R235-r2：唯一 fresh 事务核验拒绝后，预判与 fresh 两处配对标记并集清理；同 turnId 的 staged.marks 全量清除，
+      // 统一经 settleIgnoredTurn 落 ignored + 清 pending journal，保证 true→false 竞态零泄漏。
       const ignoredMarkIds = [...new Set([...preMarkPairing.pairedMarkIds, ...(committed.ignoredMarkIds ?? [])])];
-      await discardDraftsForTurn(agentId, turnId, [], false, ignoredMarkIds);
-      try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-      await clearPendingTurnJournal(agentId, turnId);
-      return { status: "ignored", turnId };
+      return settleIgnoredTurn(agentId, turnId, { status: "ignored", clean: true, markIds: ignoredMarkIds });
     }
     if (committed.already) {
       const alreadyTopic = Object.values(committed.qa.topics).find(t => t.turnIds.includes(turnId) || t.lastAssistantTurnId === turnId);
@@ -1719,9 +1752,7 @@ export function createQaV3Handlers(options: QaV3Options) {
         // R221 D-C4: only a definitive complete not_found permits TTL cleanup. Transport errors
         // and truncated budget reads keep staged evidence untouched for a later recovery pass.
         if (expired && read.status === "not_found") {
-          await discardDraftsForTurn(agentId, turnId, [], false);
-          try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
-          await clearPendingTurnJournal(agentId, turnId);
+          await settleIgnoredTurn(agentId, turnId, { status: "ignored", clean: true });
           warn("已清理无法归属/时间线缺失的过期暂存草稿");
         }
         continue;
@@ -1732,18 +1763,14 @@ export function createQaV3Handlers(options: QaV3Options) {
       const hasTimelineMarkCall = turn.completedQaMarks.length > 0;
       if (draftPairs.length === 0 && markPairs.length === 0 && !hasTimelineMarkCall) {
         // 调用行 failed/canceled/running 或无任何成功行 → 丢弃占号不亮卡（不盲目晋升）
-        await discardDraftsForTurn(agentId, turnId, [], false);
-        try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
-        await clearPendingTurnJournal(agentId, turnId);
+        await settleIgnoredTurn(agentId, turnId, { status: "ignored", clean: true });
         continue;
       }
       // R162-r3：已超时/已结算的无正文 pending turn 以 finalAttempt:true 终次回收（本次重读的 entries 为准：
       // 正文/卡片已补齐则正常提交；确认仍无正文则清理本 turnId 孤儿 staged marks/drafts、markIgnored 并清 pending journal）。
       const outcome = await attemptFinalize(agentId, turnId, "completed", { recovery: true, entriesOverride: read.entries, entriesComplete: true, finalAttempt: expired });
       if ((outcome.status === "not_ready" || outcome.status === "unknown") && expired) {
-        await discardDraftsForTurn(agentId, turnId, [], false);
-        try { await archive.markIgnored(agentId, turnId); } catch { /* ignore */ }
-        await clearPendingTurnJournal(agentId, turnId);
+        await settleIgnoredTurn(agentId, turnId, { status: "ignored", clean: true });
         warn("已清理超时未完成的暂存草稿");
       }
     }
@@ -1754,21 +1781,18 @@ export function createQaV3Handlers(options: QaV3Options) {
     const paseo = servicePaseo;
     const agents = paseo?.agents as any;
     if (!agents || typeof agents.list !== "function") return [];
+    const enumerated = await enumerateAllAgents({
+      filter: { includeArchived: false, includeBackground: true },
+      list: request => agents.list(request),
+    });
+    if (!enumerated.complete) {
+      throw new Error(`问答恢复扫描枚举会话不完整（${enumerated.reason}，已翻 ${enumerated.pages} 页）`);
+    }
     const out: Array<{ id: string; metadata: Record<string, unknown> | null }> = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    for (let page = 0; page < 50; page += 1) {
-      const listed: any = await agents.list({ filter: { includeArchived: false, includeBackground: true }, page: { limit: 200, ...(cursor !== undefined ? { cursor } : {}) } });
-      for (const entry of listed?.entries ?? []) {
-        const agent = entry?.agent ?? entry;
-        if (typeof agent?.id !== "string" || agent.id.length === 0) continue;
-        out.push({ id: agent.id, metadata: agent.metadata && typeof agent.metadata === "object" ? agent.metadata : null });
-      }
-      if (listed?.pageInfo?.hasMore !== true) break;
-      const next = typeof listed.pageInfo.nextCursor === "string" && listed.pageInfo.nextCursor.length > 0 ? listed.pageInfo.nextCursor : null;
-      if (next === null || seen.has(next)) break;
-      seen.add(next);
-      cursor = next;
+    for (const entry of enumerated.entries as any[]) {
+      const agent = entry?.agent ?? entry;
+      if (typeof agent?.id !== "string" || agent.id.length === 0) continue;
+      out.push({ id: agent.id, metadata: agent.metadata && typeof agent.metadata === "object" ? agent.metadata : null });
     }
     return out;
   };
@@ -1890,9 +1914,7 @@ export function createQaV3Handlers(options: QaV3Options) {
               }
               if (result.status === "not_ready") {
                 // 终次重读仍不可用（快照/时间线暂时不可读）：超时后确定性清理本回合孤儿暂存并落定，防 8 枚容量泄漏。
-                await discardDraftsForTurn(agentId, turnId, [], false);
-                try { await archive.markIgnored(agentId, turnId); } catch { /* non fatal */ }
-                await clearPendingTurnJournal(agentId, turnId);
+                await settleIgnoredTurn(agentId, turnId, { status: "ignored", clean: true });
                 warn("已终次回收超时且时间线不可读的 pending 回合孤儿暂存");
                 const latest = await archive.loadJournal(agentId);
                 if (latest && latest.pendingTurns.includes(turnId)) {

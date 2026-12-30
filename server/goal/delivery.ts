@@ -1,5 +1,5 @@
 import { GOAL_MESSAGE_PREFIX, isGoalManagedMessageId, type GoalDoc, type GoalObstruction, type GoalRetryPlan } from "../../shared/goal/contracts.ts";
-import { hasWaitingWork, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
+import { countedBackgroundWork, hasWaitingWork, type GoalLiveSnapshot } from "../../shared/goal/runtime.ts";
 import type { GoalAgentSnapshot, GoalPaseoApi } from "./engine.ts";
 import { GOAL_REMOTE_QUERY_TIMEOUT_MS, withIoTimeout } from "./remote-probe.ts";
 import { classifyHostTimelineEntries, lookupHostQueueMessage, type HostTimelineMatch } from "../host-delivery.ts";
@@ -113,7 +113,7 @@ export async function hostReadyForDelivery(
   if (snap.status !== "idle" && snap.status !== "closed" && snap.status !== "error") return { ok: false };
   if (snap.nextTurnPending === true) return { ok: false };
   const live = liveOf(snap);
-  if ((live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || (live.backgroundWork?.count ?? 0) > 0 || hasWaitingWork(goal, live)) return { ok: false };
+  if ((live.waitingOn ?? 0) > 0 || (live.localWaitingOn ?? 0) > 0 || countedBackgroundWork(live.backgroundWork) > 0 || hasWaitingWork(goal, live)) return { ok: false };
   const latest = await hostTurnBaseline(api, agentId, 2);
   if (!latest.ok) return { ok: false };
   if (latest.turnId !== null && goal.lastTurn?.turnId && latest.turnId !== goal.lastTurn.turnId) return { ok: false };

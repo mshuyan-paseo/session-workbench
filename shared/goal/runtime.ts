@@ -16,13 +16,24 @@ export interface GoalLiveSnapshot {
   /** undefined 表示「未知」（观察降级/快照未到达），绝不等同于 0。 */
   waitingOn?: number;
   localWaitingOn?: number;
-  backgroundWork?: { count: number } | null;
+  backgroundWork?: { count?: number; runningCount?: number; heartbeatCount?: number } | null;
   /** 未处理的权限请求/问询卡片（宿主完整快照 pendingPermissions；可为数量或数组）。 */
   pendingPermissions?: number | readonly unknown[];
   /** R50：本会话未提交未撤回未过期（expiresAt > now）的确认卡片数量（权威 summarizePendingChoices 派生）。 */
   pendingChoicesCount?: number;
   /** R50：最早到期待确认卡的 expiresAt；无待确认卡或缺失时为 null。 */
   pendingChoicesEarliestExpiresAt?: number | null;
+}
+
+/**
+ * R235-r2 D-C2：Paseo 0.23.1 canonical counted background work 口径。
+ * runningCount 优先（显式 0 表示只有 heartbeat-only 计划任务，绝不再回退裸 count）；
+ * 仅旧宿主缺 runningCount 时才回退 count。
+ */
+export function countedBackgroundWork(
+  backgroundWork: { count?: number; runningCount?: number; heartbeatCount?: number } | null | undefined,
+): number {
+  return backgroundWork?.runningCount ?? backgroundWork?.count ?? 0;
 }
 
 export interface GoalFacts {
@@ -240,7 +251,7 @@ export function hasWaitingWork(doc: GoalDoc, live: GoalLiveSnapshot): boolean {
   const waitingOn = live.waitingOn ?? 0;
   const localWaitingOn = live.localWaitingOn ?? 0;
   if (waitingOn > 0 || localWaitingOn > 0) return true;
-  if ((live.backgroundWork?.count ?? 0) > 0) return true;
+  if (countedBackgroundWork(live.backgroundWork) > 0) return true;
   if (doc.waitingLocal === true) return true;
   return !!doc.remoteWait && (doc.remoteWait.hosts.length > 0 || doc.remoteWait.unconfirmed === true || doc.remoteWait.childrenUnknown === true);
 }

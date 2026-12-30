@@ -7,6 +7,7 @@ import { ChoiceService, type ChoiceBatchCardInput, type ChoiceBatchOutcome, type
 import { ChoiceStore } from "./store.ts";
 import { probeChoiceTimelineDelivery } from "./delivery-probe.ts";
 import { requireServicePaseo } from "../service-paseo.ts";
+import { enumerateAllAgents } from "../agent-pagination.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -43,36 +44,29 @@ export interface ChoiceServerOptions {
 }
 
 /**
- * R110：启动扫描枚举候选代理（真实 Paseo 0.23.0 agents.list 分页，entries[].agent 含完整 metadata）。
+ * R110：启动扫描枚举候选代理（Paseo 0.23.1 agents.list 经统一不可变 created_at ASC 有界分页，entries[].agent 含完整 metadata）。
  * 旧测试替身若未实现 list，按无候选返回空集，不把宿主能力缺失误报为恢复失败。
  */
 async function listChoiceRecoveryAgents(paseo: PaseoApi): Promise<ChoiceRecoveryAgent[]> {
   const agents = paseo?.agents as any;
   if (!agents || typeof agents.list !== "function") return [];
+  const enumerated = await enumerateAllAgents({
+    filter: { includeArchived: false, includeBackground: true },
+    list: request => agents.list(request),
+  });
+  if (!enumerated.complete) {
+    throw new Error(`多选卡片启动恢复枚举会话不完整（${enumerated.reason}，已翻 ${enumerated.pages} 页）`);
+  }
   const recovered: ChoiceRecoveryAgent[] = [];
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  for (let page = 0; page < 50; page += 1) {
-    const listed: any = await agents.list({
-      filter: { includeArchived: false, includeBackground: true },
-      page: { limit: 200, ...(cursor !== undefined ? { cursor } : {}) },
+  for (const entry of enumerated.entries as any[]) {
+    const agent = (entry as any)?.agent ?? entry;
+    if (typeof agent?.id !== "string" || agent.id.length === 0) continue;
+    recovered.push({
+      id: agent.id,
+      metadata: agent.metadata !== null && typeof agent.metadata === "object" && !Array.isArray(agent.metadata)
+        ? agent.metadata as Readonly<Record<string, unknown>>
+        : null,
     });
-    for (const entry of listed?.entries ?? []) {
-      const agent = (entry as any)?.agent ?? entry;
-      if (typeof agent?.id !== "string" || agent.id.length === 0) continue;
-      recovered.push({
-        id: agent.id,
-        metadata: agent.metadata !== null && typeof agent.metadata === "object" && !Array.isArray(agent.metadata)
-          ? agent.metadata as Readonly<Record<string, unknown>>
-          : null,
-      });
-    }
-    if (listed?.pageInfo?.hasMore !== true) break;
-    const next = typeof listed.pageInfo.nextCursor === "string" && listed.pageInfo.nextCursor.length > 0
-      ? listed.pageInfo.nextCursor : null;
-    if (next === null || seenCursors.has(next)) break;
-    seenCursors.add(next);
-    cursor = next;
   }
   return recovered;
 }
