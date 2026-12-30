@@ -89,7 +89,7 @@ export interface QaImageLightboxTopInsetInput {
   safeAreaTop?: number;
   /** 宿主 layout 对象：安全提取 layout.safeAreaInsets?.top ?? layout.insets?.top。 */
   layout?: unknown;
-  /** Android 状态栏高度；缺省读取 ReactNative.StatusBar.currentHeight。 */
+  /** Android 状态栏高度；仅 undefined 缺省时读取 ReactNative.StatusBar.currentHeight，显式 null/非法值绝不穿透宿主默认值。 */
   statusBarHeight?: number | null;
 }
 
@@ -132,8 +132,9 @@ export function extractLayoutSafeAreaTop(layout: unknown): number | null {
  * 灯箱顶部安全区解析（纯函数）：
  * - Web/桌面/未知平台恒 0，保持原样零回归；
  * - 原生 iOS：显式有限 safeAreaTop>=0 > layout 正安全区 > 62pt 兜底（layout 缺失/0/异常绝不回落 0）；
- * - 原生 Android：显式有限 safeAreaTop>=0 > layout 正安全区 > 正数有限 statusBarHeight（缺省读取
- *   ReactNative.StatusBar.currentHeight）> 36pt 兜底。所有结果钳制 [0,120]。
+ * - 原生 Android：显式有限 safeAreaTop>=0 > layout 正安全区 > 正数有限 statusBarHeight（仅 undefined
+ *   缺省读取 ReactNative.StatusBar.currentHeight；显式 null/非正数/非法值不穿透宿主默认值）> 36pt 兜底。
+ *   所有结果钳制 [0,120]。
  */
 export function resolveLightboxTopInset({ platform, safeAreaTop, layout, statusBarHeight }: QaImageLightboxTopInsetInput): number {
   const platformName = typeof platform === "string" ? platform.toLowerCase() : "";
@@ -143,7 +144,9 @@ export function resolveLightboxTopInset({ platform, safeAreaTop, layout, statusB
   const fromLayout = extractLayoutSafeAreaTop(layout);
   if (fromLayout !== null && fromLayout > 0) return fromLayout;
   if (platformName === "ios") return QA_IMAGE_NATIVE_IOS_TOP_INSET_FALLBACK;
-  const rawStatusBarHeight = statusBarHeight === undefined || statusBarHeight === null ? readNativeStatusBarHeight() : statusBarHeight;
+  // R249 r2 F1：只有真正缺省（undefined）才回读宿主 StatusBar.currentHeight；显式 null 属调用方给出的非法值，
+  // 绝不穿透到宿主默认高度，否则会在 Android 上把 44pt/更高状态栏误当安全区使用。
+  const rawStatusBarHeight = statusBarHeight === undefined ? readNativeStatusBarHeight() : statusBarHeight;
   if (typeof rawStatusBarHeight === "number" && Number.isFinite(rawStatusBarHeight) && rawStatusBarHeight > 0) {
     return clampTopSafeAreaInset(rawStatusBarHeight);
   }
@@ -595,9 +598,10 @@ export function QaImageLightbox({ uri, alt, fileName, theme, compact, onClose, p
   const controlHeight = compact ? 44 : 40;
   const controlsBottom = compact ? (nativeMode ? QA_IMAGE_NATIVE_COMPACT_BOTTOM_INSET : 16) : 24;
   const captionBottom = controlsBottom + controlHeight + (compact ? 16 : 14);
-  // R249：原生上下对称留白，至少让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外；
+  // R249：原生上下对称留白，同时让右上角 44×44 关闭按钮（closeTop+44+8）完整落在内容区之外，
+  // 且不低于底栏占位（controlsBottom+controlHeight+8），小安全区下舞台也绝不与底栏重叠；
   // Web/桌面继续沿用既有顶部/底部内边距，不改动任何缩放/平移/捏合几何。
-  const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8) : (compact ? 12 : 24);
+  const scrollPaddingTop = nativeMode ? Math.max(compact ? 12 : 24, closeTop + 44 + 8, controlsBottom + controlHeight + 8) : (compact ? 12 : 24);
   const scrollPaddingBottom = nativeMode ? scrollPaddingTop : (compact ? 12 : 76);
 
   const rootWebProps: Record<string, any> = nativeMode

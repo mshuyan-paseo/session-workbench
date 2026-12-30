@@ -174,6 +174,30 @@ describe("R249 顶部安全区纯函数", () => {
     expect(resolve({ platform: "android" })).toBe(36);
   });
 
+  test("R249 r2 F1：宿主 StatusBar.currentHeight=44/200 存在时显式 statusBarHeight:null 不穿透，仍返回 Android 兜底 36 且紧凑 closeTop=48", () => {
+    const resolve = mod.resolveLightboxTopInset;
+    const closeTop = mod.resolveLightboxCloseTop;
+    expect(typeof resolve).toBe("function");
+    expect(typeof closeTop).toBe("function");
+    for (const hostHeight of [44, 200]) {
+      installStatusBar({ currentHeight: hostHeight });
+      // 缺省 undefined 才允许回读宿主默认值（44 采用、200 钳制 120）。
+      expect(resolve({ platform: "android" }), `undefined 仍回读 host=${hostHeight}`).toBe(Math.min(hostHeight, 120));
+      // 显式 null 是调用方明确给出的非法值，绝不穿透到宿主 StatusBar.currentHeight。
+      expect(resolve({ platform: "android", statusBarHeight: null }), `null 不穿透 host=${hostHeight}`).toBe(36);
+      expect(closeTop({ platform: "android", compact: true, statusBarHeight: null }), `null 紧凑 closeTop host=${hostHeight}`).toBe(48);
+      expect(closeTop({ platform: "android", compact: false, statusBarHeight: null }), `null 常规 closeTop host=${hostHeight}`).toBe(54);
+      // layout 为 0/缺失时同样不能穿透宿主；正数 layout 仍按更高优先级生效。
+      expect(resolve({ platform: "android", statusBarHeight: null, layout: { safeAreaInsets: { top: 0 } } })).toBe(36);
+      expect(resolve({ platform: "android", statusBarHeight: null, layout: { safeAreaInsets: { top: 40 } } })).toBe(40);
+      // 其他显式非正数/非法值也不穿透；显式正数正常采用且不读宿主。
+      for (const bad of [0, -1, NaN, Infinity, -Infinity, "44", {}]) {
+        expect(resolve({ platform: "android", statusBarHeight: bad as any }), `显式 ${String(bad)} 不穿透 host=${hostHeight}`).toBe(36);
+      }
+      expect(resolve({ platform: "android", statusBarHeight: 42 })).toBe(42);
+    }
+  });
+
   test("R249 resolveLightboxCloseTop：顶部安全区 +（紧凑 12 / 常规 18），iPhone 默认 74、宿主 59 为 71、桌面 18、Web 紧凑 12", () => {
     const closeTop = mod.resolveLightboxCloseTop;
     expect(typeof closeTop).toBe("function");

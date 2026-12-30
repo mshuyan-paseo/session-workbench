@@ -153,6 +153,36 @@ describe("R249 手机原生灯箱结构", () => {
     }
   });
 
+  test("R249 r2 S1：iOS 紧凑小安全区（safeAreaTop=0 或 layout.top=8）舞台上下留白同时覆盖顶部关闭与底栏占位，paddingBottom≥controlsBottom+44+8", async () => {
+    for (const s of [
+      { name: "显式 safeAreaTop=0", props: { safeAreaTop: 0 }, closeTop: 12 },
+      { name: "layout.insets.top=8", props: { layout: { insets: { top: 8 } } }, closeTop: 20 },
+    ] as const) {
+      const r = await renderStructure(h(QaImageLightbox, {
+        uri: URI, alt: "R249 小安全区", theme, compact: true, platform: "ios", onClose: vi.fn(), ...(s.props as any),
+      } as any));
+      try {
+        const root = r.root;
+        expect(flatStyle(one(root, "qa-image-lightbox-close")).top, `${s.name} 顶部关闭仍按显式/布局安全区定位`).toBe(s.closeTop);
+        const controls = one(root, "qa-image-lightbox-controls");
+        const controlsBottom = Number(flatStyle(controls).bottom);
+        const controlHeight = 44;
+        expect(controlsBottom, `${s.name} 底部控制栏仍避让 Home Indicator`).toBe(34);
+        const bottomBarOccupancy = controlsBottom + controlHeight + 8;
+        expect(bottomBarOccupancy, `${s.name} 底栏占位 = 34 + 44 + 8 = 86pt`).toBe(86);
+        const contentStyle = one(root, "qa-image-lightbox-scroll").props.contentContainerStyle;
+        expect(contentStyle.paddingBottom, `${s.name} paddingBottom 不得低于底栏占位 86pt，避免舞台与 78pt 高底栏重叠`).toBeGreaterThanOrEqual(bottomBarOccupancy);
+        expect(contentStyle.paddingTop, `${s.name} paddingTop 对称同步提升`).toBe(contentStyle.paddingBottom);
+        expect([contentStyle.paddingTop, contentStyle.paddingBottom], `${s.name} 上下均为 max(12, closeTop+44+8, controlsBottom+44+8)=86pt`).toEqual([86, 86]);
+        // 顶部关闭 44×44 仍有 8pt 余量：safeAreaTop=0 时 12+44+8=64 小于底栏占位 86，因此由底栏占位决定。
+        expect(Number(contentStyle.paddingTop), `${s.name} 仍不小于顶部关闭避让 ${s.closeTop + 44 + 8}`).toBeGreaterThanOrEqual(s.closeTop + 44 + 8);
+        assertCleanStructure(r.toJSON());
+      } finally {
+        await unmountStructure(r);
+      }
+    }
+  });
+
   test("R249 结构：原生常规（非紧凑）仍避让安全区并对称留白，但不渲染底部拇指关闭；右上角关闭触发 onClose", async () => {
     const close = vi.fn();
     const r = await renderStructure(h(QaImageLightbox, { uri: URI, alt: "R249 常规", theme, compact: false, platform: "ios", onClose: close } as any));
