@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.8（2026-12-31）
 
 ### R257（`sw-0.9.9` 目标，`session-workbench` 分支 `feat/sw-099-unify-chat-qa-images`，基线 `origin/feat/sw-098-rel-images-and-native-swipe = 84f9adffba1191af4fb26c04d0589751b41f1ad1`；版本保持 `0.9.7`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不安装或重载插件）
 
