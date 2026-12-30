@@ -88,231 +88,108 @@ afterEach(() => {
 });
 
 describe("R255 原生滑切/compact 底栏/跨话题图库", () => {
-  test("R255-struct-1 原生 iOS 1x 多图：ScrollView 关 bounces 保留 pinch；responder 单指横滑接管、跟手偏移/首尾阻尼/松手复位并切图；双指与终止请求硬护栏", async () => {
+  test("R255-struct-1 原生 iOS 1x 多图：外层原生分页 pager 接管横滑、内层缩放保留 pinch 且关 bounces，舞台不再挂 capture/onTouch 防双触发；分页停稳切图与缩放互锁", async () => {
     const nav = vi.fn();
     const r = await renderStructure(h(QaImageLightbox, multiBase({ onNavigate: nav }) as any));
     try {
       const root = r.root;
+      const pager = () => one(root, "qa-image-lightbox-pager");
       const scroll = () => one(root, "qa-image-lightbox-scroll");
       const stage = () => one(root, "qa-image-lightbox-stage");
-      // ScrollView：1x 关闭原生回弹/横向纵向 alwaysBounce，保留完整捏合缩放能力。
+      // 外层原生分页 ScrollView：水平分页 + 方向锁 + 回弹；内层缩放 ScrollView 完整保留 1..4 捏合能力。
+      expect(pager().type).toBe("ScrollView");
+      expect(pager().props.horizontal).toBe(true);
+      expect(pager().props.pagingEnabled).toBe(true);
+      expect(pager().props.directionalLockEnabled).toBe(true);
+      expect(pager().props.bounces).toBe(true);
+      expect(pager().props.showsHorizontalScrollIndicator).toBe(false);
+      expect(pager().props.scrollEnabled).toBe(true);
+      expect(scroll().props.minimumZoomScale).toBe(1);
+      expect(scroll().props.maximumZoomScale).toBe(4);
+      expect(scroll().props.bouncesZoom).toBe(true);
+      expect(scroll().props.pinchGestureEnabled).toBe(true);
       expect(scroll().props.bounces).toBe(false);
       expect(scroll().props.alwaysBounceHorizontal).toBe(false);
       expect(scroll().props.alwaysBounceVertical).toBe(false);
       expect(scroll().props.scrollEnabled).toBe(true);
-      expect(scroll().props.pinchGestureEnabled).toBe(true);
-      expect(scroll().props.bouncesZoom).toBe(true);
-      expect(scroll().props.minimumZoomScale).toBe(1);
-      expect(scroll().props.maximumZoomScale).toBe(4);
       expect(typeof scroll().props.onScroll).toBe("function");
       expect(scroll().props.scrollEventThrottle).toBe(16);
-
-      // 原生 1x multiMode：必须挂载 capture 起点记录与 move 接管（旧实现为空对象，真机 UIScrollView 吞手势）。
-      expect(typeof stage().props.onStartShouldSetResponderCapture).toBe("function");
-      expect(typeof stage().props.onMoveShouldSetResponderCapture).toBe("function");
-      expect(typeof stage().props.onResponderTerminationRequest).toBe("function");
-      expect(stage().props.onResponderTerminationRequest()).toBe(true);
-
-      // 起手只记录起点并返回 false，绝不抢单击/双击/捏合。
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(360, 400))).toBe(false);
-      // 位移 <12 或纵向为主不接管。
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(349, 400))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(348, 402))).toBe(true);
-
-      // grant + move：左滑 dx=-30，图片跟手 translateX=-30；滑动中拒绝让出 responder。
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(348, 402));
-        stage().props.onResponderMove(responderEvent(330, 403));
-      });
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: -30, translateY: 0, scale: 1 });
-      expect(stage().props.onResponderTerminationRequest(), "单指横滑进行中必须拒绝父 ScrollView 抢回 responder").toBe(false);
-      // 松手 dx=-60 >=48 且水平占优 → 下一张 +1，偏移归零。
-      await act(async () => {
-        stage().props.onResponderMove(responderEvent(300, 404));
-        stage().props.onResponderRelease(responderEvent(300, 404));
-      });
+      // 原生 1x 多图：舞台不再挂 responder capture 与旧 onTouch*，避免与原生分页器双触发；单图 1x 由 R191 锁定。
+      expect(stage().props.onStartShouldSetResponderCapture).toBeUndefined();
+      expect(stage().props.onMoveShouldSetResponderCapture).toBeUndefined();
+      expect(stage().props.onTouchStart).toBeUndefined();
+      expect(stage().props.onTouchEnd).toBeUndefined();
+      // 实测页宽 390 后中心页 offset=390；三槽 [prev, current, next] 且未加载相邻槽显示轻量占位。
+      await act(async () => { pager().props.onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } }); });
+      expect(pager().props.contentOffset).toEqual({ x: 390, y: 0 });
+      expect(byTestID(root, "qa-image-lightbox-slot-prev")).toHaveLength(1);
+      expect(byTestID(root, "qa-image-lightbox-slot-current")).toHaveLength(1);
+      expect(byTestID(root, "qa-image-lightbox-slot-next")).toHaveLength(1);
+      expect(byTestID(root, "qa-image-lightbox-slot-loading-prev")).toHaveLength(1);
+      expect(byTestID(root, "qa-image-lightbox-slot-loading-next")).toHaveLength(1);
+      // 原生分页停稳：左页（prev）→ -1，右页（next）→ +1；每页只提交一次。
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(1);
-      expect(nav).toHaveBeenLastCalledWith(1);
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
-      expect(stage().props.onResponderTerminationRequest()).toBe(true);
-
-      // 右滑 dx=+80 → 上一张 -1；移动中跟手 +40。
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(260, 400))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(272, 400))).toBe(true);
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(272, 400));
-        stage().props.onResponderMove(responderEvent(300, 400));
-      });
-      expect(transformOf(root, "qa-image-lightbox-surface").translateX).toBe(40);
-      await act(async () => {
-        stage().props.onResponderMove(responderEvent(340, 400));
-        stage().props.onResponderRelease(responderEvent(340, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(2);
       expect(nav).toHaveBeenLastCalledWith(-1);
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
-
-      // 短位移/纵向滑不接管不切图。
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(300, 300))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(310, 300))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(300, 380))).toBe(false);
-      await act(async () => {
-        stage().props.onStartShouldSetResponderCapture(responderEvent(300, 300));
-        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(260, 390))).toBe(false);
-      });
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(2);
-
-      // 双指硬护栏：任意阶段 touches>=2 立即返回 false、清 swipeRef 并复位偏移。
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(360, 400))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(348, 400))).toBe(true);
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(348, 400));
-        stage().props.onResponderMove(responderEvent(335, 400));
-      });
-      expect(transformOf(root, "qa-image-lightbox-surface").translateX).toBe(-25);
-      await act(async () => {
-        stage().props.onResponderMove(responderEvent(300, 400, 2));
-      });
-      expect(transformOf(root, "qa-image-lightbox-surface").translateX).toBe(0);
-      expect(stage().props.onResponderTerminationRequest(), "双指介入清空 swipe 后允许父级接管捏合").toBe(true);
-      await act(async () => {
-        stage().props.onResponderRelease(responderEvent(280, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(2);
-      // 双指起手/双指 move 判定均不得接管。
-      const twoFinger = responderEvent(300, 400, 2);
-      expect(stage().props.onStartShouldSetResponderCapture(twoFinger)).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(220, 400, 2))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(220, 400))).toBe(false);
-
-      // 首尾边界阻尼 0.3：索引 0 右滑 +50 → 跟手 +15；松手不越界切图且复位。
-      await update(r, multiBase({ onNavigate: nav, currentIndex: 0 }));
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(100, 300))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(112, 300))).toBe(true);
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(112, 300));
-        stage().props.onResponderMove(responderEvent(150, 300));
-      });
-      expect(transformOf(root, "qa-image-lightbox-surface").translateX).toBeCloseTo(15, 6);
-      await act(async () => {
-        stage().props.onResponderMove(responderEvent(180, 300));
-        stage().props.onResponderRelease(responderEvent(180, 300));
-      });
-      expect(nav).toHaveBeenCalledTimes(2);
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
-
-      // 末张（index 3）左滑越界 -50 → 阻尼 -15，松手不越界。
-      await update(r, multiBase({ onNavigate: nav, currentIndex: 3 }));
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(360, 300))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(348, 300))).toBe(true);
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(348, 300));
-        stage().props.onResponderMove(responderEvent(310, 300));
-      });
-      expect(transformOf(root, "qa-image-lightbox-surface").translateX).toBeCloseTo(-15, 6);
-      await act(async () => {
-        stage().props.onResponderMove(responderEvent(280, 300));
-        stage().props.onResponderRelease(responderEvent(280, 300));
-      });
-      expect(nav).toHaveBeenCalledTimes(2);
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
-
-      // 旧 onTouch* 与 responder 同一原生手势同时派发：responderHandledSwipeRef 防重，只切一次（两种事件顺序）。
-      await update(r, multiBase({ onNavigate: nav, currentIndex: 1 }));
-      await act(async () => {
-        stage().props.onTouchStart(responderEvent(360, 400));
-        stage().props.onStartShouldSetResponderCapture(responderEvent(360, 400));
-        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(348, 400))).toBe(true);
-        stage().props.onResponderGrant(responderEvent(348, 400));
-        stage().props.onTouchMove(responderEvent(330, 400));
-        stage().props.onResponderMove(responderEvent(330, 400));
-        // 顺序 A：旧 stage onTouchEnd 先于 responder release（应跳过），随后 release 仍正常切图一次。
-        stage().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 300, pageY: 400 }] } });
-        stage().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 300, pageY: 400 }] } });
-        stage().props.onResponderMove(responderEvent(300, 400));
-        stage().props.onResponderRelease(responderEvent(300, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(3);
       expect(nav).toHaveBeenLastCalledWith(1);
-      // 旧 onTouch* 兼容兜底仍可用：完全不经过 responder 时，有效横滑照常切图且只切一次。
-      await act(async () => {
-        stage().props.onTouchStart(responderEvent(360, 400));
-        stage().props.onTouchMove(responderEvent(300, 400));
-        stage().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 300, pageY: 400 }] } });
-      });
-      expect(nav).toHaveBeenCalledTimes(4);
-      expect(nav).toHaveBeenLastCalledWith(1);
-      // 顺序 B：responder release 先于旧 onTouchEnd（旧兜底必须被防重跳过），总共仍只切一次。
-      await act(async () => {
-        stage().props.onTouchStart(responderEvent(260, 400));
-        stage().props.onStartShouldSetResponderCapture(responderEvent(260, 400));
-        expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(272, 400))).toBe(true);
-        stage().props.onResponderGrant(responderEvent(272, 400));
-        stage().props.onTouchMove(responderEvent(320, 400));
-        stage().props.onResponderMove(responderEvent(320, 400));
-        stage().props.onResponderMove(responderEvent(340, 400));
-        stage().props.onResponderRelease(responderEvent(340, 400));
-        stage().props.onTouchEnd({ nativeEvent: { touches: [], changedTouches: [{ pageX: 340, pageY: 400 }] } });
-      });
-      expect(nav).toHaveBeenCalledTimes(5);
-      expect(nav).toHaveBeenLastCalledWith(-1);
+      // JS 放大（＋）→ 外层分页立刻锁死、内层 bounces 恢复、舞台 capture 重新挂载用于放大平移；重置恢复。
+      await press(one(root, "qa-image-lightbox-zoom-in"));
+      expect(pager().props.scrollEnabled).toBe(false);
+      expect(scroll().props.bounces).toBe(true);
+      expect(typeof stage().props.onMoveShouldSetResponderCapture).toBe("function");
+      await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(pager().props.scrollEnabled).toBe(true);
+      expect(scroll().props.bounces).toBe(false);
+      expect(stage().props.onMoveShouldSetResponderCapture).toBeUndefined();
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
   });
 
-  test("R255-struct-2 onScroll 同步原生捏合 zoomScale：2x 后 bounces 恢复、1x 横滑不再接管；非法 zoomScale 忽略；重置后恢复 bounces=false 与切图", async () => {
+  test("R255-struct-2 onScroll 同步原生捏合 zoomScale：内层 bounces 恢复且外层分页立即锁死；非法 zoomScale 忽略；重置后恢复 bounces=false 与分页可用", async () => {
     const nav = vi.fn();
     const r = await renderStructure(h(QaImageLightbox, multiBase({ onNavigate: nav }) as any));
     try {
       const root = r.root;
+      const pager = () => one(root, "qa-image-lightbox-pager");
       const scroll = () => one(root, "qa-image-lightbox-scroll");
-      const stage = () => one(root, "qa-image-lightbox-stage");
+      expect(pager().props.scrollEnabled).toBe(true);
       expect(scroll().props.bounces).toBe(false);
-
-      // 原生捏合缩放到 2x：onScroll 报告 zoomScale=2 → bounces 恢复 true，1x 横滑不再接管/切图。
+      await act(async () => { pager().props.onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } }); });
+      // 原生捏合缩放到 2x：onScroll 报告 zoomScale=2 → 外层分页锁定，内层 bounces 恢复。
       await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 2 } }); });
+      expect(pager().props.scrollEnabled).toBe(false);
       expect(scroll().props.bounces).toBe(true);
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(360, 400))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(348, 400))).toBe(false);
-      // 即使宿主直接派发 grant/move/release 也绝不误切图或产生 JS 平移。
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(348, 400));
-        stage().props.onResponderMove(responderEvent(300, 400));
-        stage().props.onResponderRelease(responderEvent(300, 400));
-      });
+      // 放大态下分页停稳事件绝不误切图。
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
       expect(nav).not.toHaveBeenCalled();
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
-
-      // 非法 zoomScale（NaN/0/负数/字符串/缺失）绝不覆盖已记录的 2x。
+      // 非法 zoomScale 一律忽略，绝不覆盖已记录的 2x。
       for (const bad of [NaN, 0, -1, Infinity, "2", null, undefined]) {
         await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: bad } }); });
+        expect(pager().props.scrollEnabled).toBe(false);
         expect(scroll().props.bounces).toBe(true);
       }
-
-      // 重置按钮：清空缩放与原生 zoomScale 跟踪 → bounces 回 false，横滑恢复。
+      // 重置：清空原生 zoom 跟踪 → 分页解锁、内层 bounces 回 false。
       await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(pager().props.scrollEnabled).toBe(true);
       expect(scroll().props.bounces).toBe(false);
-      // 重置后若再报 2x 仍应正确进入放大态。
-      await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.5 } }); });
-      expect(scroll().props.bounces).toBe(true);
-      await press(one(root, "qa-image-lightbox-zoom-reset"));
-      expect(scroll().props.bounces).toBe(false);
-      expect(stage().props.onStartShouldSetResponderCapture(responderEvent(360, 400))).toBe(false);
-      expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(348, 400))).toBe(true);
-      await act(async () => {
-        stage().props.onResponderGrant(responderEvent(348, 400));
-        stage().props.onResponderMove(responderEvent(320, 400));
-        stage().props.onResponderMove(responderEvent(300, 400));
-        stage().props.onResponderRelease(responderEvent(300, 400));
-      });
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(1);
       expect(nav).toHaveBeenLastCalledWith(1);
-      expect(transformOf(root, "qa-image-lightbox-surface")).toEqual({ translateX: 0, translateY: 0, scale: 1 });
-
-      // 缩放比例边界：<=1.02 仍视为 1x（允许切图），>1.02 视为放大（拒绝切图）。
+      // 重置后可再次进入原生放大态与重置。
+      await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.5 } }); });
+      expect(pager().props.scrollEnabled).toBe(false);
+      expect(scroll().props.bounces).toBe(true);
+      await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(pager().props.scrollEnabled).toBe(true);
+      expect(scroll().props.bounces).toBe(false);
+      // 缩放比例阈值：<=1.02 仍视为 1x（分页可用），>1.02 视为放大（锁分页）。
       await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.01 } }); });
+      expect(pager().props.scrollEnabled).toBe(true);
       expect(scroll().props.bounces).toBe(false);
       await act(async () => { scroll().props.onScroll({ nativeEvent: { zoomScale: 1.03 } }); });
+      expect(pager().props.scrollEnabled).toBe(false);
       expect(scroll().props.bounces).toBe(true);
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }

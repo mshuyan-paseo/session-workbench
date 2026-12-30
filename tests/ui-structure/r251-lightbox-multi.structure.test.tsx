@@ -262,13 +262,17 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
       expect(scroll.props.contentContainerStyle.paddingTop).toBe(138);
       expect(scroll.props.contentContainerStyle.paddingBottom).toBe(138);
       const stage = one(root, "qa-image-lightbox-stage");
-      // R255：原生 1x 多图必须挂 capture 以单指横滑接管 responder（双指硬护栏仍归还原生捏合）；单图 1x 不挂 capture 由 R191 锁定。
-      expect(typeof stage.props.onStartShouldSetResponderCapture).toBe("function");
-      expect(typeof stage.props.onMoveShouldSetResponderCapture).toBe("function");
+      // R255 r2：原生 1x 多图水平滑动归外层原生分页器，stage 不再挂 capture/onTouch* 与分页器抢手势；单图 1x 由 R191 锁定。
+      expect(stage.props.onStartShouldSetResponderCapture).toBeUndefined();
+      expect(stage.props.onMoveShouldSetResponderCapture).toBeUndefined();
       expect(stage.type).toBe("View");
       expect(one(root, "qa-image-lightbox")).not.toBe("Pressable");
-      // 原生 onTouch* 记录 handlers 在舞台 View 上。
-      for (const name of ["onTouchStart", "onTouchMove", "onTouchEnd", "onTouchCancel"]) expect(typeof stage.props[name], name).toBe("function");
+      for (const name of ["onTouchStart", "onTouchMove", "onTouchEnd", "onTouchCancel"]) expect(stage.props[name], name).toBeUndefined();
+      const pager = one(root, "qa-image-lightbox-pager");
+      expect(pager.type).toBe("ScrollView");
+      expect(pager.props.horizontal).toBe(true);
+      expect(pager.props.pagingEnabled).toBe(true);
+      expect(pager.props.scrollEnabled).toBe(true);
       await press(bottomClose);
       expect(r.root ? true : false).toBe(true);
       assertCleanStructure(r.toJSON());
@@ -295,7 +299,7 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
     } finally { await unmountStructure(webCompact); }
   });
 
-  test("R251-lightbox-4 原生 stage onTouch*：1x 左滑下一张/右滑上一张、切图抑制双击、多指作废、touchCancel 取消、放大后不切图", async () => {
+  test("R251-lightbox-4 原生多图分页器：左/右页停稳切图、带惯性拖动不提前提交、切图抑制双击、放大锁分页且双击缩放仍有效、末张边界不越界", async () => {
     let now = 2_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     const nav = vi.fn();
@@ -304,96 +308,50 @@ describe("R251 多图灯箱 UI 与手势结构", () => {
     }) as any));
     try {
       const root = r.root;
+      const pager = () => one(root, "qa-image-lightbox-pager");
       const stage = () => one(root, "qa-image-lightbox-stage");
       const surface = () => one(root, "qa-image-lightbox-surface");
-      // 记录一次普通单击（若滑动后未清双击计时，会错误触发 1x→2.5x）。
-      await act(async () => { surface().props.onTouchEnd(touchEndEvent(200, 400)); });
-      now += 100;
-      // 真实冒泡顺序：surface(onTouchEnd) 先于 stage(onTouchEnd)。
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400));
-        stage().props.onTouchMove(touchEvent(260, 402));
-        stage().props.onTouchEnd(touchEndEvent(220, 404));
-      });
+      const scroll = () => one(root, "qa-image-lightbox-scroll");
+      await act(async () => { pager().props.onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } }); });
+      // 1x 多图：stage 不再挂 responder capture / onTouch*，水平手势完全交外层原生分页器。
+      expect(stage().props.onStartShouldSetResponderCapture).toBeUndefined();
+      expect(stage().props.onTouchStart).toBeUndefined();
+      // 左页（下一张 +1）→ 4/4? 当前 2/4；滑到右页（next）→ +1。
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(1);
       expect(nav).toHaveBeenLastCalledWith(1);
-      // 带 surface 先执行的完整顺序：不触发双击放大、不关闭。
-      now += 500;
-      await act(async () => { surface().props.onTouchEnd(touchEndEvent(200, 400)); });
-      now += 100;
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(320, 420));
-        stage().props.onTouchMove(touchEvent(270, 421));
-        surface().props.onTouchEnd(touchEndEvent(230, 422));
-        stage().props.onTouchEnd(touchEndEvent(230, 422));
-      });
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(2);
-      expect(nav).toHaveBeenLastCalledWith(1);
-      expect(transformOf(root, "qa-image-lightbox-surface").scale, "横滑切图必须抑制双击放大").toBe(1);
-      // 右滑 dx>0 → 上一张 -1。
-      now += 500;
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(100, 300));
-        stage().props.onTouchMove(touchEvent(160, 302));
-        stage().props.onTouchEnd(touchEndEvent(190, 303));
-      });
-      expect(nav).toHaveBeenCalledTimes(3);
       expect(nav).toHaveBeenLastCalledWith(-1);
-      // 多指：move 时 touches>=2 立即作废本次滑动，之后单指 end 也不切图。
+      // 带惯性拖动不提前提交；停稳后的 onMomentumScrollEnd 才提交。
+      await act(async () => { pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 1.5, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(2);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(3);
+      expect(nav).toHaveBeenLastCalledWith(1);
+      // 普通单击记录 + 双击仍可用：两次单指点击 1x → 2.5x；放大后外层分页锁住，stage capture 重新挂载用于平移。
       now += 500;
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400));
-        stage().props.onTouchMove(touchEvent(200, 400, 2));
-        stage().props.onTouchEnd(touchEndEvent(150, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(3);
-      // 双指起手直接作废。
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400, 2));
-        stage().props.onTouchEnd(touchEndEvent(150, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(3);
-      // touchCancel 作废正在进行的手势。
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400));
-        stage().props.onTouchMove(touchEvent(200, 400));
-        stage().props.onTouchCancel?.({});
-        stage().props.onTouchEnd(touchEndEvent(150, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(3);
-      // 纵向/位移不足不切图。
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400));
-        stage().props.onTouchMove(touchEvent(295, 300));
-        stage().props.onTouchEnd(touchEndEvent(250, 250));
-      });
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400));
-        stage().props.onTouchEnd(touchEndEvent(270, 400));
-      });
-      expect(nav).toHaveBeenCalledTimes(3);
-      // 双击仍可用：多指/滑动干扰后 300ms 内两次单指点击回 2.5x。
-      now += 1000;
       await act(async () => { surface().props.onTouchEnd(touchEndEvent(200, 400)); });
       now += 120;
       await act(async () => { surface().props.onTouchEnd(touchEndEvent(200, 400)); });
       expect(transformOf(root, "qa-image-lightbox-surface").scale).toBe(2.5);
-      // 放大后 stage 单指横滑绝不切图。
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(320, 420));
-        stage().props.onTouchMove(touchEvent(220, 420));
-        stage().props.onTouchEnd(touchEndEvent(180, 420));
-      });
+      expect(pager().props.scrollEnabled).toBe(false);
+      expect(scroll().props.bounces).toBe(true);
+      expect(typeof stage().props.onMoveShouldSetResponderCapture).toBe("function");
+      // 放大态下分页器误达停稳事件也不得切图。
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(3);
-      expect(transformOf(root, "qa-image-lightbox-surface").scale).toBe(2.5);
-      // 边界：currentIndex=3 末张左滑不调用 onNavigate。
+      // 重置缩放后分页恢复；末张（currentIndex=3）仅 [prev,current] 两页：停在中心页/越界不调用，回 prev 页 -1。
       await press(one(root, "qa-image-lightbox-zoom-reset"));
+      expect(pager().props.scrollEnabled).toBe(true);
       await update(r, multiBase({ platform: "ios", compact: true, totalCount: 4, currentIndex: 3, onNavigate: nav }));
-      await act(async () => {
-        stage().props.onTouchStart(touchEvent(300, 400));
-        stage().props.onTouchEnd(touchEndEvent(180, 400));
-      });
+      await act(async () => { pager().props.onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } }); });
+      expect(pager().props.contentOffset).toEqual({ x: 390, y: 0 });
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } }); });
       expect(nav).toHaveBeenCalledTimes(3);
+      await act(async () => { pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } }); });
+      expect(nav).toHaveBeenCalledTimes(4);
+      expect(nav).toHaveBeenLastCalledWith(-1);
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
   });

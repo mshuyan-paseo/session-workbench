@@ -7,6 +7,7 @@ import { harness, resetHarness } from "../../scripts/ui-structure/harness-state"
 import { ChatImageStrip } from "../../client/chat/image-strip.tsx";
 import { QaCuratedFocusScreen } from "../../client/qa/qa-curated-focus";
 import { QaFocusScreen } from "../../client/qa/qa-focus";
+import { QaImageLightbox } from "../../client/qa/qa-image-lightbox";
 import { QA_CONTROL_RPC_NAME, QA_IMAGE_READ_RPC_NAME, QA_TOPICS_METADATA_KEY, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
 import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
 import * as qaImage from "../../client/qa/qa-image.tsx";
@@ -449,6 +450,51 @@ describe("R251 主聊天整场相册控制器", () => {
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
   });
+
+  test("R255-r2-modal-neighbors 原生 QaCuratedFocusScreen 与 QaFocusScreen：灯箱一律包进 RN Modal overFullScreen 隔离宿主侧栏右滑，并向分页器透传 ±1 相邻图 URI/alt", async () => {
+    Platform.OS = "ios";
+    const { calls, topic: t } = installQaRpc();
+    harness.clientState.agents = [{ id: "a1", workspaceId: "w1", title: "会话", status: "idle", metadata: { [QA_TOPICS_METADATA_KEY]: qaDoc([t]) } }] as any;
+    const layout = { compact: true, platform: "ios", width: 390, height: 844, safeAreaInsets: { top: 59 } };
+    for (const screen of ["curated", "legacy"] as const) {
+      const props = screen === "curated"
+        ? { agentId: "a1", params: { agentId: "a1" }, theme, layout, host: { id: "host-r255-r2", label: "Host R255 r2" }, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn() }
+        : { agentId: "a1", topicId: "qa-1", params: { agentId: "a1", topicId: "qa-1" }, theme, layout, host: { id: "host-r255-r2", label: "Host R255 r2" }, navigation: { openAgent: vi.fn(), openWorkspace: () => {} }, openScreen: vi.fn() };
+      const r = await renderStructure(h(screen === "curated" ? QaCuratedFocusScreen : QaFocusScreen, props as any));
+      try {
+        await actFlush(80);
+        const thumb = byTestID(r.root, "qa-image-t-r2-0").find((n: any) => typeof n.props?.onPress === "function");
+        expect(thumb, `${screen} 应渲染多轮图片缩略图`).toBeTruthy();
+        await press(thumb);
+        await actFlush(64);
+        expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(1);
+        const modals = r.root.findAll((n: any) => n.type === "Modal");
+        expect(modals.length, `${screen} 原生灯箱必须包进 RN Modal 以隔绝宿主 Drawer 侧滑`).toBe(1);
+        const modal = modals[0]!;
+        expect(modal.props.visible).toBe(true);
+        expect(modal.props.transparent).toBe(true);
+        expect(modal.props.animationType).toBe("none");
+        expect(modal.props.presentationStyle).toBe("overFullScreen");
+        expect(modal.props.statusBarTranslucent).toBe(true);
+        expect(typeof modal.props.onRequestClose).toBe("function");
+        expect(modal.findAll((n: any) => n.props?.testID === "qa-image-lightbox").length, `${screen} 灯箱必须位于 Modal 子树内`).toBe(1);
+        const lightboxes = r.root.findAllByType(QaImageLightbox as any);
+        expect(lightboxes.length, `${screen} 应挂载 QaImageLightbox`).toBeGreaterThanOrEqual(1);
+        const lb = lightboxes[0]!;
+        expect(lb.props.prevAlt, `${screen} 上一张 alt`).toBe("图一");
+        expect(lb.props.nextAlt, `${screen} 下一张 alt`).toBe("图三");
+        expect(typeof lb.props.prevUri, `${screen} 应透传已缓存上一张 URI`).toBe("string");
+        expect(lb.props.prevUri.length).toBeGreaterThan(0);
+        expect(typeof lb.props.nextUri, `${screen} 应透传已缓存下一张 URI`).toBe("string");
+        expect(lb.props.nextUri.length).toBeGreaterThan(0);
+        expect(one(r.root, "qa-image-lightbox-pager").props.pagingEnabled).toBe(true);
+        expect(calls.length, `${screen} 相邻图复用既有缓存与 ±1 预载，零额外 RPC`).toBe(4);
+        await press(one(r.root, "qa-image-lightbox-bottom-close"));
+        expect(byTestID(r.root, "qa-image-lightbox")).toHaveLength(0);
+        assertCleanStructure(r.toJSON());
+      } finally { await unmountStructure(r); }
+    }
+  });
 });
 
 /* ------------------------- 问答多轮图片队列 ------------------------- */
@@ -589,22 +635,22 @@ describe("R251 问答面板同主题多轮图片队列", () => {
       expect(flatMin(one(r.root, "qa-image-lightbox-prev"))).toBeGreaterThanOrEqual(44);
       expect(flatMin(one(r.root, "qa-image-lightbox-next"))).toBeGreaterThanOrEqual(44);
       expect(flatMin(one(r.root, "qa-image-lightbox-bottom-close"))).toBeGreaterThanOrEqual(44);
-      // 原生紧凑靠 stage 单指横滑切换多轮队列：左滑到下一张图四、右滑回图三。
-      const stage = one(r.root, "qa-image-lightbox-stage");
-      const touchStart = (x: number, y: number) => ({ nativeEvent: { touches: [{ pageX: x, pageY: y }], changedTouches: [{ pageX: x, pageY: y }] } });
-      const touchEnd = (x: number, y: number) => ({ nativeEvent: { touches: [], changedTouches: [{ pageX: x, pageY: y }] } });
+      // R255 r2：原生多图水平滑动归外层原生分页器（不再走被 UIScrollView 吞掉的 stage onTouch*）：
+      // 先实测页宽 390，再模拟停稳在左页（下一张图四）→ 4/4，停稳在右页（上一张回图三）→ 3/4。
+      const pager = () => one(r.root, "qa-image-lightbox-pager");
+      await act(async () => { pager().props.onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } }); });
+      const slotStyle = one(r.root, "qa-image-lightbox-slot-current").props.style;
+      const flatSlot = Array.isArray(slotStyle) ? Object.assign({}, ...slotStyle) : slotStyle;
+      const pageWidth = Number(flatSlot.width);
+      expect(pageWidth).toBe(390);
       await act(async () => {
-        stage.props.onTouchStart(touchStart(300, 400));
-        stage.props.onTouchMove(touchStart(240, 402));
-        stage.props.onTouchEnd(touchEnd(200, 404));
+        pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } });
         await flush(16);
       });
       expect(counterText(r.root)).toBe("4 / 4");
       expect(surfaceLabel(r.root)).toBe("图四");
       await act(async () => {
-        stage.props.onTouchStart(touchStart(100, 400));
-        stage.props.onTouchMove(touchStart(160, 402));
-        stage.props.onTouchEnd(touchEnd(200, 404));
+        pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 0, y: 0 } } });
         await flush(16);
       });
       expect(counterText(r.root)).toBe("3 / 4");

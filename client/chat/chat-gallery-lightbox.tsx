@@ -8,7 +8,7 @@ import {
   CHAT_SESSION_GALLERY_MAX_ITEMS,
   type ChatSessionGalleryItem,
 } from "../../shared/chat-image-contract.ts";
-import { type LoadedQaImage, prefetchSecureImage, useCachedSecureImage } from "../qa/qa-image.tsx";
+import { type LoadedQaImage, prefetchSecureImage, useCachedNeighborImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { QaImageLightbox, lightboxErrorMessage } from "../qa/qa-image-lightbox.tsx";
 import { chatGalleryUserImageCacheKey, chatStripImageCacheKey } from "./chat-image-cache-keys.ts";
 
@@ -179,6 +179,11 @@ export function ChatGalleryLightbox({
     return oldReadRpcRef.current({ agentId, messageId, index: initialIndex });
   };
   const imageState = useCachedSecureImage(activeSlide.key, activeSlide.alt, readActive);
+  // R255 r2：±1 相邻图只读订阅同一有限缓存（既有预载已发起），零额外 RPC/零新增 pin，未就绪 → undefined → 轻量加载占位。
+  const prevSlide = multiActive && currentIndex !== null && currentIndex > 0 ? slides[currentIndex - 1] : undefined;
+  const nextSlide = multiActive && currentIndex !== null && currentIndex < slides.length - 1 ? slides[currentIndex + 1] : undefined;
+  const prevState = useCachedNeighborImage(prevSlide?.key, prevSlide?.alt ?? "上一张");
+  const nextState = useCachedNeighborImage(nextSlide?.key, nextSlide?.alt ?? "下一张");
 
   useEffect(() => {
     if (imageState.status === "evicted") imageState.reload?.();
@@ -207,6 +212,8 @@ export function ChatGalleryLightbox({
   const uri = imageState.status === "ready" && imageState.image ? imageState.image.uri : "";
   const loading = imageState.status === "loading" || imageState.status === "evicted";
   const errorMessage = imageState.status === "error" ? lightboxErrorMessage(imageState.code) : null;
+  const prevUri = prevState.status === "ready" && prevState.image ? prevState.image.uri : undefined;
+  const nextUri = nextState.status === "ready" && nextState.image ? nextState.image.uri : undefined;
 
   return (
     <QaImageLightbox
@@ -223,6 +230,10 @@ export function ChatGalleryLightbox({
       currentIndex={multiActive ? currentIndex! : undefined}
       onNavigate={multiActive ? navigate : undefined}
       sourceHint={multiActive ? activeSlide.sourceHint : undefined}
+      prevUri={multiActive ? prevUri : undefined}
+      nextUri={multiActive ? nextUri : undefined}
+      prevAlt={multiActive ? prevSlide?.alt : undefined}
+      nextAlt={multiActive ? nextSlide?.alt : undefined}
       onClose={onClose}
     />
   );

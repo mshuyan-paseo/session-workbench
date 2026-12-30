@@ -1,9 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as ReactNative from "react-native";
+import { View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { qaImageReadRpc, type QaRenderedBlock, type QaRenderedRound } from "../../shared/qa-contract.ts";
-import { prefetchSecureImage, qaImageCacheKeyOf, useCachedSecureImage } from "./qa-image.tsx";
+import { prefetchSecureImage, qaImageCacheKeyOf, useCachedNeighborImage, useCachedSecureImage } from "./qa-image.tsx";
 import { QaImageLightbox, lightboxErrorMessage } from "./qa-image-lightbox.tsx";
+
+// R255 r2: 原生全屏灯箱必须运行在宿主侧边栏 Drawer 之上的原生 Modal 层，隔离右滑拉出会话列表手势；
+// 测试替身/旧宿主无 Modal 时平滑降级直接渲染灯箱（与 chat/image-strip.tsx 相同策略）。
+let RNModal: any;
+try { RNModal = (ReactNative as any)?.Modal; } catch { RNModal = undefined; }
+function isNativeNativePlatform(): boolean {
+  try {
+    const os = String((ReactNative as any)?.Platform?.OS ?? "web").toLowerCase();
+    return os === "ios" || os === "android";
+  } catch { return false; }
+}
 
 /**
  * R251 问答面板同主题多轮图片队列：
@@ -109,6 +122,11 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
     return rpcRef.current({ agentId: slide.agentId, topicId: slide.topicId, turnId: slide.turnId, block: slide.blockIndex, occurrence: 0, variant: "full" });
   }, []);
   const state = useCachedSecureImage(current?.key ?? "\u0000qa-gallery-empty", current?.alt ?? "图片", () => readSlide(current));
+  // R255 r2：±1 相邻图只读订阅同一有限缓存（既有预载已发起），零额外 RPC/零新增 pin，未就绪时返回空 uri 显示轻量加载占位。
+  const prevSlide = multiMode && safeIndex > 0 ? safeSlides[safeIndex - 1] : undefined;
+  const nextSlide = multiMode && safeIndex < safeSlides.length - 1 ? safeSlides[safeIndex + 1] : undefined;
+  const prevState = useCachedNeighborImage(prevSlide?.key, prevSlide?.alt ?? "上一张");
+  const nextState = useCachedNeighborImage(nextSlide?.key, nextSlide?.alt ?? "下一张");
 
   useEffect(() => {
     if (state.status === "evicted") state.reload?.();
@@ -136,7 +154,9 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
   const uri = state.status === "ready" && state.image ? state.image.uri : "";
   const loading = state.status === "loading" || state.status === "evicted";
   const errorMessage = state.status === "error" ? lightboxErrorMessage(state.code) : null;
-  return (
+  const prevUri = prevState.status === "ready" && prevState.image ? prevState.image.uri : undefined;
+  const nextUri = nextState.status === "ready" && nextState.image ? nextState.image.uri : undefined;
+  const lightbox = (
     <QaImageLightbox
       uri={uri}
       cacheKey={current.key}
@@ -151,7 +171,26 @@ export function QaGalleryLightbox({ slides, initialKey, theme, compact, layout, 
       currentIndex={multiMode ? safeIndex : undefined}
       onNavigate={multiMode ? navigate : undefined}
       sourceHint={multiMode ? current.sourceHint : undefined}
+      prevUri={multiMode ? prevUri : undefined}
+      nextUri={multiMode ? nextUri : undefined}
+      prevAlt={multiMode ? prevSlide?.alt : undefined}
+      nextAlt={multiMode ? nextSlide?.alt : undefined}
       onClose={onClose}
     />
   );
+  if (RNModal && isNativeNativePlatform()) {
+    return (
+      <RNModal
+        visible
+        transparent
+        animationType="none"
+        presentationStyle="overFullScreen"
+        statusBarTranslucent
+        onRequestClose={onClose}
+      >
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{lightbox}</View>
+      </RNModal>
+    );
+  }
+  return lightbox;
 }

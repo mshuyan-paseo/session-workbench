@@ -53,6 +53,33 @@ const DRAG_CLAIM_THRESHOLD_PX = 4;
 const NATIVE_TAP_SUPPRESS_AFTER_DRAG_MS = 350;
 /** R255：原生 1x 跟手横滑首尾越界方向的阻尼系数。 */
 const LIGHTBOX_SWIPE_EDGE_DAMPING = 0.3;
+/** R255 r2：Web 三槽轨道整页滑出/滑入与未达阈值回弹动画时长（ms）。 */
+export const LIGHTBOX_WEB_SLIDE_MS = 220;
+export const LIGHTBOX_WEB_SPRING_BACK_MS = 200;
+/** R255 r2：苹果相册式整页滑动曲线 cubic-bezier(0.22, 1, 0.36, 1)。 */
+export const LIGHTBOX_WEB_SLIDE_BEZIER = [0.22, 1, 0.36, 1] as const;
+
+function cubicBezierSample(u: number, p1: number, p2: number): number {
+  const inv = 1 - u;
+  return 3 * inv * inv * u * p1 + 3 * inv * u * u * p2 + u * u * u;
+}
+
+/** 给定 x 进度 t∈[0,1]，解 cubic-bezier(x1,y1,x2,y2) 得到 y 进度（二分参数 u，24 步足够 UI 动画）。 */
+export function cubicBezierProgress(t: number, x1: number, y1: number, x2: number, y2: number): number {
+  if (!Number.isFinite(t) || t <= 0) return 0;
+  if (t >= 1) return 1;
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 24; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (cubicBezierSample(mid, x1, x2) < t) lo = mid; else hi = mid;
+  }
+  return cubicBezierSample((lo + hi) / 2, y1, y2);
+}
+
+const LIGHTBOX_WEB_SLIDE_EASE = (t: number): number =>
+  cubicBezierProgress(t, LIGHTBOX_WEB_SLIDE_BEZIER[0], LIGHTBOX_WEB_SLIDE_BEZIER[1], LIGHTBOX_WEB_SLIDE_BEZIER[2], LIGHTBOX_WEB_SLIDE_BEZIER[3]);
+const LIGHTBOX_WEB_SPRING_BACK_EASE = (t: number): number => 1 - Math.pow(1 - t, 3);
 
 function swipeOffsetFor(dx: number, nav: { multiMode: boolean; index: number; total: number }): number {
   if (!Number.isFinite(dx) || !nav.multiMode) return 0;
@@ -254,6 +281,10 @@ export function clampPanForZoom(pan: QaImagePan, zoom: number, viewport?: QaImag
 // 与 qa-image.tsx 相同：宿主/结构替身未提供 Image 时降级为可读占位，绝不因缺导出崩溃。
 let RNImage: any;
 try { RNImage = (ReactNative as any)?.Image; } catch { RNImage = undefined; }
+let rnUseWindowDimensions: any;
+try { rnUseWindowDimensions = (ReactNative as any)?.useWindowDimensions; } catch { rnUseWindowDimensions = undefined; }
+const useWindowDims: () => { width?: number; height?: number } =
+  typeof rnUseWindowDimensions === "function" ? rnUseWindowDimensions : () => ({ width: 390, height: 844 });
 
 function asDomEvent(event: any): object | null {
   if (!event || typeof event !== "object") return null;
@@ -325,6 +356,11 @@ export interface QaImageLightboxProps {
   sourceHint?: string;
   /** R251 r2 F-02：当前展示图在有限缓存中的精确条目 key；提供时优先按 key 硬钉住，不再整组豁免同 data: URI。 */
   cacheKey?: string;
+  /** R255 r2：相邻图 URI（来自同一有限缓存 ±1 预载的只读快照；undefined/null 表示相邻槽仍在轻量加载）。 */
+  prevUri?: string | null;
+  nextUri?: string | null;
+  prevAlt?: string;
+  nextAlt?: string;
 }
 
 interface PinToken {
@@ -344,6 +380,7 @@ function releasePinToken(token: PinToken): void {
 export function QaImageLightbox({
   uri, alt, fileName, theme, compact, onClose, platform, layout, safeAreaTop,
   totalCount, currentIndex, onNavigate, loading, errorMessage, sourceHint, cacheKey,
+  prevUri, nextUri, prevAlt, nextAlt,
 }: QaImageLightboxProps) {
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
@@ -364,6 +401,18 @@ export function QaImageLightbox({
   const safeCurrentIndex = multiMode ? Math.max(0, Math.min(safeTotalCount - 1, currentIndex!)) : 0;
   const canGoPrev = multiMode && safeCurrentIndex > 0;
   const canGoNext = multiMode && safeCurrentIndex < safeTotalCount - 1;
+  // R255 r2：原生分页器槽位仅按存在性排页（既有上一张又有下一张为 3 页，边界 2 页）；Web 始终渲染三槽轨道。
+  const pagerHasPrev = canGoPrev;
+  const pagerHasNext = canGoNext;
+  const pagerPageCount = (pagerHasPrev ? 1 : 0) + 1 + (pagerHasNext ? 1 : 0);
+  const currentPageIndex = pagerHasPrev ? 1 : 0;
+  const windowDims = useWindowDims();
+  const windowWidthRaw = Number((windowDims as any)?.width);
+  const fallbackWindowWidth = Number.isFinite(windowWidthRaw) && windowWidthRaw > 0 ? windowWidthRaw : 390;
+  const [measuredPageWidth, setMeasuredPageWidth] = useState<number>(0);
+  const webHorizontalPadding = compact ? 12 : (multiMode ? 80 : 24);
+  const fallbackPageWidth = nativeMode ? fallbackWindowWidth : Math.max(1, fallbackWindowWidth - 2 * webHorizontalPadding);
+  const pageWidth = measuredPageWidth > 0 ? measuredPageWidth : fallbackPageWidth;
   const onNavigateRef = useRef(onNavigate);
   onNavigateRef.current = onNavigate;
   const navStateRef = useRef({ multiMode, index: safeCurrentIndex, total: safeTotalCount });
@@ -388,7 +437,15 @@ export function QaImageLightbox({
   const nativeZoomScaleRef = useRef<number>(1);
   const [nativeZoomScale, setNativeZoomScale] = useState<number>(1);
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
+  const swipeOffsetRef = useRef<number>(0);
   const responderHandledSwipeRef = useRef(false);
+  const webAnimationRafRef = useRef<any>(null);
+  const webAnimationTokenRef = useRef(0);
+  const pagerRef = useRef<any>(null);
+  const suppressPagerCommitRef = useRef(false);
+  const pagerButtonPendingRef = useRef<{ delta: -1 | 1; token: number; timer: any } | null>(null);
+  const pagerTokenRef = useRef(0);
+  const pagerLastCenterKeyRef = useRef<string | null>(null);
 
   const isZoomedNow = useCallback((): boolean =>
     zoomRef.current > QA_IMAGE_MIN_ZOOM || nativeZoomScaleRef.current > 1.02, []);
@@ -402,6 +459,51 @@ export function QaImageLightbox({
     nativeZoomScaleRef.current = raw;
     setNativeZoomScale(prev => (prev === raw ? prev : raw));
   }, []);
+  const setTrackOffset = useCallback((value: number) => {
+    const next = Number.isFinite(value) ? value : 0;
+    swipeOffsetRef.current = next;
+    setSwipeOffsetX(next);
+  }, []);
+  const cancelWebAnimation = useCallback(() => {
+    webAnimationTokenRef.current += 1;
+    if (webAnimationRafRef.current !== null) {
+      try {
+        const g: any = globalThis as any;
+        const cancel = typeof g.cancelAnimationFrame === "function" ? g.cancelAnimationFrame : g.window?.cancelAnimationFrame;
+        if (typeof cancel === "function") cancel.call(g.window ?? g, webAnimationRafRef.current);
+      } catch { /* ignore */ }
+      webAnimationRafRef.current = null;
+    }
+  }, []);
+  const startWebTrackAnimation = useCallback((target: number, duration: number, easing: (t: number) => number, onDone?: () => void) => {
+    cancelWebAnimation();
+    const token = webAnimationTokenRef.current;
+    const from = swipeOffsetRef.current;
+    const g: any = globalThis as any;
+    const rafFn = typeof g.requestAnimationFrame === "function"
+      ? g.requestAnimationFrame.bind(g)
+      : (typeof g.window?.requestAnimationFrame === "function" ? g.window.requestAnimationFrame.bind(g.window) : null);
+    if (from === target || !(duration > 0) || typeof rafFn !== "function") {
+      setTrackOffset(target);
+      onDone?.();
+      return;
+    }
+    const startedAt = Date.now();
+    const step = () => {
+      if (token !== webAnimationTokenRef.current) return;
+      const progress = Math.min(1, Math.max(0, (Date.now() - startedAt) / duration));
+      const value = from + (target - from) * easing(progress);
+      setTrackOffset(value);
+      if (progress < 1) {
+        webAnimationRafRef.current = rafFn(step);
+      } else {
+        webAnimationRafRef.current = null;
+        setTrackOffset(target);
+        onDone?.();
+      }
+    };
+    webAnimationRafRef.current = rafFn(step);
+  }, [cancelWebAnimation, setTrackOffset]);
 
   const setPan = useCallback((next: { x: number; y: number }) => {
     panRef.current = next;
@@ -475,7 +577,12 @@ export function QaImageLightbox({
     setPanState({ x: 0, y: 0 });
     nativeZoomScaleRef.current = 1;
     setNativeZoomScale(1);
-    setSwipeOffsetX(0);
+    cancelWebAnimation();
+    setTrackOffset(0);
+    if (pagerButtonPendingRef.current) {
+      try { clearTimeout(pagerButtonPendingRef.current.timer); } catch { /* ignore */ }
+      pagerButtonPendingRef.current = null;
+    }
     responderHandledSwipeRef.current = false;
     dragRef.current = null;
     swipeRef.current = null;
@@ -487,7 +594,103 @@ export function QaImageLightbox({
     lastDragMovedAtRef.current = null;
     lastDragPointRef.current = null;
     multiTouchGestureRef.current = false;
-  }, [resetKey, resetNativeZoomTracking]);
+  }, [resetKey, resetNativeZoomTracking, cancelWebAnimation, setTrackOffset]);
+
+  // ---- R255 r2：Web 三槽轨道平滑翻页 / 原生外部分页器滚动提交与按钮动画 ----
+  const finishPagerNavigation = useCallback((delta: -1 | 1) => {
+    const pending = pagerButtonPendingRef.current;
+    if (pending) {
+      try { clearTimeout(pending.timer); } catch { /* ignore */ }
+      pagerButtonPendingRef.current = null;
+    }
+    lastTapAtRef.current = null;
+    suppressPagerCommitRef.current = true;
+    Promise.resolve().then(() => { suppressPagerCommitRef.current = false; });
+    navigateBy(delta);
+  }, [navigateBy]);
+  const requestNavigate = useCallback((delta: -1 | 1) => {
+    const nav = navStateRef.current;
+    if (!nav.multiMode) return;
+    if (delta === -1 && nav.index <= 0) return;
+    if (delta === 1 && nav.index >= nav.total - 1) return;
+    if (!nativeMode) {
+      // Web/桌面：220ms cubic-bezier 滑过整页后落定 onNavigate；无 rAF 的测试替身同步落定。
+      if (pageWidth > 0) {
+        const target = delta === 1 ? -pageWidth : pageWidth;
+        startWebTrackAnimation(target, LIGHTBOX_WEB_SLIDE_MS, LIGHTBOX_WEB_SLIDE_EASE, () => { navigateBy(delta); });
+      } else {
+        navigateBy(delta);
+      }
+      return;
+    }
+    // 原生：有真实 pager.scrollTo 时先以原生动画滑到相邻页，停稳（或 360ms 兜底）后再提交；
+    // 测试/旧宿主无 scrollTo 替身直接同步 onNavigate。
+    const pager = pagerRef.current;
+    if (pagerButtonPendingRef.current) return; // 原生动画在途：忽略重复点按，停稳/兜底只提交一次
+    if (pager && typeof pager.scrollTo === "function" && pageWidth > 0) {
+      const targetPage = currentPageIndex + delta;
+      if (targetPage < 0 || targetPage >= pagerPageCount) return;
+      const token = ++pagerTokenRef.current;
+      const pending: { delta: -1 | 1; token: number; timer: any } = { delta, token, timer: null };
+      pagerButtonPendingRef.current = pending;
+      try {
+        pager.scrollTo({ x: targetPage * pageWidth, y: 0, animated: true });
+      } catch {
+        finishPagerNavigation(delta);
+        return;
+      }
+      pending.timer = setTimeout(() => {
+        if (pagerButtonPendingRef.current?.token === token) finishPagerNavigation(delta);
+      }, 360);
+      return;
+    }
+    navigateBy(delta);
+  }, [nativeMode, pageWidth, currentPageIndex, pagerPageCount, startWebTrackAnimation, finishPagerNavigation, navigateBy]);
+  const handlePagerSettle = useCallback((event: any) => {
+    if (!(nativeMode && multiMode) || suppressPagerCommitRef.current || isZoomedNow()) return;
+    const x = Number(event?.nativeEvent?.contentOffset?.x);
+    if (!Number.isFinite(x) || pageWidth <= 0) return;
+    const page = Math.max(0, Math.min(pagerPageCount - 1, Math.round(x / pageWidth)));
+    const relative = page - currentPageIndex;
+    if (relative === 0) return;
+    const pending = pagerButtonPendingRef.current;
+    if (pending) {
+      finishPagerNavigation(pending.delta);
+      return;
+    }
+    if (relative < 0 && !pagerHasPrev) return;
+    if (relative > 0 && !pagerHasNext) return;
+    finishPagerNavigation(relative < 0 ? -1 : 1);
+  }, [nativeMode, multiMode, isZoomedNow, pageWidth, pagerPageCount, currentPageIndex, pagerHasPrev, pagerHasNext, finishPagerNavigation]);
+  const handlePagerMomentumEnd = useCallback((event: any) => { handlePagerSettle(event); }, [handlePagerSettle]);
+  const handlePagerScrollEndDrag = useCallback((event: any) => {
+    const vx = Number(event?.nativeEvent?.velocity?.x);
+    if (Number.isFinite(vx) && Math.abs(vx) > 0.01) return; // 有惯性：等 onMomentumScrollEnd 停稳
+    handlePagerSettle(event);
+  }, [handlePagerSettle]);
+  const handlePagerLayout = useCallback((event: any) => {
+    const width = Number(event?.nativeEvent?.layout?.width);
+    if (!Number.isFinite(width) || width <= 0) return;
+    setMeasuredPageWidth(prev => (Math.abs(prev - width) < 0.5 ? prev : width));
+  }, []);
+  // 索引/页宽变化后：瞬间无闪复位到新中心页；suppressPagerCommitRef 防止复位事件被误判为切图。
+  useEffect(() => {
+    if (!(nativeMode && multiMode)) {
+      pagerLastCenterKeyRef.current = null;
+      return undefined;
+    }
+    const key = `${safeCurrentIndex}:${pageWidth}`;
+    const previous = pagerLastCenterKeyRef.current;
+    pagerLastCenterKeyRef.current = key;
+    if (previous === null || previous === key) return undefined;
+    const pager = pagerRef.current;
+    if (pager && typeof pager.scrollTo === "function" && pageWidth > 0) {
+      suppressPagerCommitRef.current = true;
+      try { pager.scrollTo({ x: currentPageIndex * pageWidth, y: 0, animated: false }); } catch { /* ignore */ }
+      Promise.resolve().then(() => { suppressPagerCommitRef.current = false; });
+    }
+    return undefined;
+  }, [nativeMode, multiMode, safeCurrentIndex, pageWidth, currentPageIndex]);
 
   // ---- Web 键盘：Esc 关闭（全局 keydown + 根 onKeyDown，同一 DOM 事件只处理一次）。 ----
   const seenKeysRef = useRef<WeakSet<object>>(new WeakSet<object>());
@@ -508,9 +711,9 @@ export function QaImageLightbox({
       handleClose();
       return;
     }
-    if (arrowLeft) navigateBy(-1);
-    else if (arrowRight) navigateBy(1);
-  }, [handleClose, navigateBy]);
+    if (arrowLeft) requestNavigate(-1);
+    else if (arrowRight) requestNavigate(1);
+  }, [handleClose, requestNavigate]);
 
   useEffect(() => {
     if (nativeMode) return undefined;
@@ -639,7 +842,8 @@ export function QaImageLightbox({
     if (touchCountOf(event) >= 2) {
       pointerStartRef.current = null;
       swipeRef.current = null;
-      setSwipeOffsetX(0);
+      cancelWebAnimation();
+      setTrackOffset(0);
       return false;
     }
     // 新手势起手：清除上一手势的 responder 接管标记；本回调只记录起点，永不抢单击/双击/捏合。
@@ -647,12 +851,13 @@ export function QaImageLightbox({
     const p = pointOf(event);
     pointerStartRef.current = { x: p.x, y: p.y };
     return false;
-  }, []);
+  }, [cancelWebAnimation, setTrackOffset]);
   const shouldClaimDrag = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       pointerStartRef.current = null;
       swipeRef.current = null;
-      setSwipeOffsetX(0);
+      cancelWebAnimation();
+      setTrackOffset(0);
       return false;
     }
     if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
@@ -682,12 +887,13 @@ export function QaImageLightbox({
       return false;
     }
     return Math.hypot(p.x - start.x, p.y - start.y) >= DRAG_CLAIM_THRESHOLD_PX;
-  }, [isZoomedNow]);
+  }, [isZoomedNow, cancelWebAnimation, setTrackOffset]);
   const handleResponderGrant = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       dragRef.current = null;
       swipeRef.current = null;
-      setSwipeOffsetX(0);
+      cancelWebAnimation();
+      setTrackOffset(0);
       return;
     }
     if (zoomRef.current <= QA_IMAGE_MIN_ZOOM) {
@@ -699,7 +905,8 @@ export function QaImageLightbox({
         swipeRef.current = { startX: start.x, startY: start.y, lastX: p.x, lastY: p.y };
         pointerStartRef.current = null;
         responderHandledSwipeRef.current = true;
-        setSwipeOffsetX(swipeOffsetFor(p.x - start.x, navStateRef.current));
+        cancelWebAnimation();
+        setTrackOffset(swipeOffsetFor(p.x - start.x, navStateRef.current));
         return;
       }
       swipeRef.current = null;
@@ -708,17 +915,19 @@ export function QaImageLightbox({
     responderHandledSwipeRef.current = false;
     swipeRef.current = null;
     pointerStartRef.current = null;
-    setSwipeOffsetX(0);
+    cancelWebAnimation();
+    setTrackOffset(0);
     const p = pointOf(event);
     dragRef.current = { x: p.x, y: p.y, baseX: panRef.current.x, baseY: panRef.current.y };
-  }, [isZoomedNow]);
+  }, [isZoomedNow, cancelWebAnimation, setTrackOffset]);
 
   const handleResponderMove = useCallback((event: any) => {
     if (touchCountOf(event) >= 2) {
       // R255 双指硬护栏：任意阶段第二指出现立即放弃横滑并复位跟手偏移，交回原生捏合。
       dragRef.current = null;
       swipeRef.current = null;
-      setSwipeOffsetX(0);
+      cancelWebAnimation();
+      setTrackOffset(0);
       nativeSwipeRef.current = null;
       nativeSwipeInvalidRef.current = true;
       responderHandledSwipeRef.current = true;
@@ -732,7 +941,7 @@ export function QaImageLightbox({
         swipe.lastY = p.y;
         draggedSinceLastPressRef.current = true;
         lastDragMovedAtRef.current = Date.now();
-        setSwipeOffsetX(swipeOffsetFor(p.x - swipe.startX, navStateRef.current));
+        setTrackOffset(swipeOffsetFor(p.x - swipe.startX, navStateRef.current));
       }
       return;
     }
@@ -745,14 +954,13 @@ export function QaImageLightbox({
     lastDragPointRef.current = { x: p.x, y: p.y };
     const raw = { x: drag.baseX + (p.x - drag.x), y: drag.baseY + (p.y - drag.y) };
     setPan(clampPanForZoom(raw, zoomRef.current, viewportRef.current));
-  }, [setPan]);
+  }, [setPan, cancelWebAnimation, setTrackOffset]);
 
   const handleResponderEnd = useCallback(() => {
     const swipe = swipeRef.current;
     swipeRef.current = null;
     dragRef.current = null;
     pointerStartRef.current = null;
-    setSwipeOffsetX(0);
     if (swipe) {
       const nav = navStateRef.current;
       // 原生捏合后的 zoomScale 记入 nativeZoomScaleRef；JS zoomRef 仍为 1 时也要把原生放大态交给判定器。
@@ -768,30 +976,49 @@ export function QaImageLightbox({
       lastDragPointRef.current = null;
       lastDragMovedAtRef.current = Date.now();
       Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
+      if (!nativeMode && nav.multiMode) {
+        // Web/桌面三槽轨道：已达阈值 → 220ms cubic-bezier 滑过整页再提交；未达阈值 → 200ms 平滑弹回。
+        if (delta !== 0) {
+          const target = delta === 1 ? -pageWidth : pageWidth;
+          startWebTrackAnimation(target, LIGHTBOX_WEB_SLIDE_MS, LIGHTBOX_WEB_SLIDE_EASE, () => {
+            lastTapAtRef.current = null;
+            navigateBy(delta);
+          });
+        } else {
+          startWebTrackAnimation(0, LIGHTBOX_WEB_SPRING_BACK_MS, LIGHTBOX_WEB_SPRING_BACK_EASE);
+        }
+        return;
+      }
+      setTrackOffset(0);
       if (delta !== 0) {
         lastTapAtRef.current = null;
         navigateBy(delta);
       }
       return;
     }
+    if (swipeOffsetRef.current !== 0) {
+      cancelWebAnimation();
+      setTrackOffset(0);
+    }
     // Suppress only the synthetic click that belongs to this drag gesture (same task); later taps work normally.
     if (draggedSinceLastPressRef.current) {
       lastDragMovedAtRef.current = Date.now();
       Promise.resolve().then(() => { draggedSinceLastPressRef.current = false; });
     }
-  }, [navigateBy]);
+  }, [navigateBy, nativeMode, pageWidth, startWebTrackAnimation, cancelWebAnimation, setTrackOffset]);
 
   const handleResponderCancel = useCallback(() => {
     dragRef.current = null;
     swipeRef.current = null;
     pointerStartRef.current = null;
     draggedSinceLastPressRef.current = false;
-    setSwipeOffsetX(0);
+    cancelWebAnimation();
+    setTrackOffset(0);
     // 被取消的横滑绝不交给旧 onTouch* 兜底重复触发；下一手势起手时清除此标记。
     responderHandledSwipeRef.current = true;
     nativeSwipeRef.current = null;
     nativeSwipeInvalidRef.current = true;
-  }, []);
+  }, [cancelWebAnimation, setTrackOffset]);
   const handleResponderTerminationRequest = useCallback(() => !swipeRef.current, []);
 
   const handleStageLayout = useCallback((event: any) => {
@@ -800,11 +1027,14 @@ export function QaImageLightbox({
     const height = Number(layout?.height);
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
     viewportRef.current = { width, height };
+    if (!nativeMode && navStateRef.current.multiMode) {
+      setMeasuredPageWidth(prev => (Math.abs(prev - width) < 0.5 ? prev : width));
+    }
     if (zoomRef.current > QA_IMAGE_MIN_ZOOM) {
       const clamped = clampPanForZoom(panRef.current, zoomRef.current, viewportRef.current);
       if (clamped.x !== panRef.current.x || clamped.y !== panRef.current.y) setPan(clamped);
     }
-  }, [setPan]);
+  }, [setPan, nativeMode]);
 
   // R255 旧 onTouch* 兼容兜底：仅当本次手势未被 responder 接管、未被多指作废且确实发生有效横滑时生效；
   // responder 接管的手势由 responderHandledSwipeRef 防重，绝不重复触发两次 navigateBy。
@@ -931,10 +1161,11 @@ export function QaImageLightbox({
     lastTapAtRef.current = null;
     dragRef.current = null;
     swipeRef.current = null;
-    setSwipeOffsetX(0);
+    cancelWebAnimation();
+    setTrackOffset(0);
     resetNativeZoomTracking();
     applyZoom(QA_IMAGE_MIN_ZOOM, true);
-  }, [applyZoom, resetNativeZoomTracking]);
+  }, [applyZoom, resetNativeZoomTracking, cancelWebAnimation, setTrackOffset]);
 
   const label = alt?.trim() || fileName?.trim() || "大图预览";
   const caption = fileName?.trim() || alt?.trim() || "";
@@ -965,18 +1196,18 @@ export function QaImageLightbox({
 
   const surfaceStyle: any = {
     width: "100%", height: "100%", justifyContent: "center", alignItems: "center",
-    transform: [{ translateX: pan.x + swipeOffsetX }, { translateY: pan.y }, { scale: zoom }],
+    transform: [{ translateX: pan.x }, { translateY: pan.y }, { scale: zoom }],
   };
   const controlStyle: any = {
     minWidth: compact ? 44 : 40, minHeight: compact ? 44 : 40, paddingHorizontal: 12, borderRadius: 10,
     borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center",
   };
   const rootStyle: any = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: c.surface0 };
-  // R191/R255：原生单图 1x 仍完全不挂 capture responder；原生 1x 多图与放大态挂 capture 接管单指横滑/拖拽，
-  // touches>=2 一律立即拒绝并清空，把原生捏合 100% 留给 ScrollView。
+  // R191/R255 r2：原生单图/多图 1x 均不挂 capture responder（多图水平手势交外层原生分页器）；
+  // 一旦放大（JS zoom 或原生 zoomScale>1.02）才挂 capture 接管单指拖拽平移，双指一律立即拒绝交还原生捏合。
   const renderZoomedNow = zoom > QA_IMAGE_MIN_ZOOM || nativeZoomScale > 1.02;
   const stageCaptureProps: Record<string, any> = nativeMode
-    ? ((renderZoomedNow || multiMode)
+    ? (renderZoomedNow
       ? { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag }
       : {})
     : { onStartShouldSetResponderCapture: rememberPointerStart, onMoveShouldSetResponderCapture: shouldClaimDrag };
@@ -1006,7 +1237,8 @@ export function QaImageLightbox({
       </View>
     );
   }
-  const stageTouchProps: Record<string, any> = nativeMode
+  // 原生多图水平滑动归外层原生分页器；旧 onTouch* 兜底仅保留在原生单图（不再可能与分页器双触发）。
+  const stageTouchProps: Record<string, any> = nativeMode && !multiMode
     ? {
       onTouchStart: handleStageTouchStart,
       onTouchMove: handleStageTouchMove,
@@ -1020,70 +1252,159 @@ export function QaImageLightbox({
     paddingTop: scrollPaddingTop, paddingBottom: scrollPaddingBottom,
     ...(multiMode && !compact ? { paddingLeft: 80, paddingRight: 80 } : {}),
   };
+  const multiNativePager = nativeMode && multiMode;
+  const multiWebTrack = !nativeMode && multiMode;
+  const resolvedPrevAlt = typeof prevAlt === "string" && prevAlt.trim().length > 0 ? prevAlt.trim() : "上一张";
+  const resolvedNextAlt = typeof nextAlt === "string" && nextAlt.trim().length > 0 ? nextAlt.trim() : "下一张";
+  const resolvedPrevUri = pagerHasPrev && typeof prevUri === "string" && prevUri.length > 0 ? prevUri : null;
+  const resolvedNextUri = pagerHasNext && typeof nextUri === "string" && nextUri.length > 0 ? nextUri : null;
+  const neighborImage = (neighborUri: string, neighborAlt: string) => RNImage
+    ? <RNImage source={{ uri: neighborUri }} style={{ width: "100%", height: "100%" }} resizeMode="contain" accessibilityLabel={neighborAlt} />
+    : <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4, textAlign: "center" }}>{neighborAlt}</Text>;
+  const neighborSlotBody = (which: "prev" | "next", exists: boolean, neighborUri: string | null, neighborAlt: string) => {
+    if (!exists) return <View testID={`qa-image-lightbox-slot-${which}-empty`} style={{ width: "100%", height: "100%" }} />;
+    if (neighborUri) return neighborImage(neighborUri, neighborAlt);
+    return (
+      <View testID={`qa-image-lightbox-slot-loading-${which}`} style={placeholderBoxStyle}>
+        <Text style={{ color: c.foregroundMuted, fontSize: base, lineHeight: base + 4 }}>加载中…</Text>
+      </View>
+    );
+  };
+  const renderNeighborSlot = (which: "prev" | "next", exists: boolean, neighborUri: string | null, neighborAlt: string) => (
+    <View
+      testID={`qa-image-lightbox-slot-${which}`}
+      style={{ width: pageWidth, height: "100%", flexShrink: 0, alignSelf: "stretch", justifyContent: "center", alignItems: "center", overflow: "hidden" }}
+    >
+      {neighborSlotBody(which, exists, neighborUri, neighborAlt)}
+    </View>
+  );
+  const renderCurrentSurface = () => nativeMode ? (
+    <View
+      testID="qa-image-lightbox-surface"
+      accessibilityRole="image"
+      accessibilityLabel={label}
+      onTouchStart={handleNativeSurfaceTouchStart}
+      onTouchEnd={handleNativeSurfaceTouchEnd}
+      style={surfaceStyle}
+    >
+      {surfaceContent}
+    </View>
+  ) : (
+    <Pressable
+      testID="qa-image-lightbox-surface"
+      accessibilityRole="image"
+      accessibilityLabel={label}
+      onPress={handleSurfacePress}
+      style={surfaceStyle}
+    >
+      {surfaceContent}
+    </Pressable>
+  );
+  const webTrack = multiWebTrack ? (
+    <View
+      testID="qa-image-lightbox-track"
+      style={{ flexDirection: "row", width: pageWidth * 3, height: "100%", flexShrink: 0, alignSelf: "stretch", transform: [{ translateX: -pageWidth + swipeOffsetX }] }}
+    >
+      {renderNeighborSlot("prev", pagerHasPrev, resolvedPrevUri, resolvedPrevAlt)}
+      <View testID="qa-image-lightbox-slot-current" style={{ width: pageWidth, height: "100%", flexShrink: 0, alignSelf: "stretch", justifyContent: "center", alignItems: "center", overflow: "hidden" }}>
+        {renderCurrentSurface()}
+      </View>
+      {renderNeighborSlot("next", pagerHasNext, resolvedNextUri, resolvedNextAlt)}
+    </View>
+  ) : null;
+  const stageView = (
+    <View
+      testID="qa-image-lightbox-stage"
+      style={{
+        flex: 1, alignSelf: "stretch", justifyContent: "center", alignItems: "center",
+        ...(multiWebTrack ? { width: "100%", overflow: "hidden" } : {}),
+      }}
+      onLayout={handleStageLayout}
+      onStartShouldSetResponder={rememberPointerStart}
+      onMoveShouldSetResponder={shouldClaimDrag}
+      {...stageCaptureProps}
+      onResponderGrant={handleResponderGrant}
+      onResponderMove={handleResponderMove}
+      onResponderRelease={handleResponderEnd}
+      onResponderTerminate={handleResponderCancel}
+      onResponderTerminationRequest={handleResponderTerminationRequest}
+      {...stageTouchProps}
+    >
+      {multiWebTrack ? (
+        <View style={{ width: "100%", flex: 1, minHeight: 0, flexDirection: "row", overflow: "hidden", alignItems: "stretch", justifyContent: "flex-start" }}>
+          {webTrack}
+        </View>
+      ) : renderCurrentSurface()}
+    </View>
+  );
+  const nativeInnerZoomScroll = (
+    <ScrollView
+      testID="qa-image-lightbox-scroll"
+      style={{ flex: 1, width: "100%", height: "100%" }}
+      contentContainerStyle={contentContainerStyle}
+      minimumZoomScale={QA_IMAGE_MIN_ZOOM}
+      maximumZoomScale={QA_IMAGE_MAX_ZOOM}
+      bouncesZoom
+      pinchGestureEnabled
+      centerContent={nativeMode}
+      showsHorizontalScrollIndicator={false}
+      showsVerticalScrollIndicator={false}
+      scrollEnabled={nativeMode}
+      bounces={renderZoomedNow}
+      alwaysBounceHorizontal={false}
+      alwaysBounceVertical={false}
+      onScroll={handleNativeScroll}
+      scrollEventThrottle={16}
+    >
+      {stageView}
+    </ScrollView>
+  );
+  const nativePager = multiNativePager ? (
+    <ScrollView
+      ref={pagerRef}
+      testID="qa-image-lightbox-pager"
+      horizontal
+      pagingEnabled
+      directionalLockEnabled
+      bounces
+      showsHorizontalScrollIndicator={false}
+      showsVerticalScrollIndicator={false}
+      scrollEnabled={!renderZoomedNow}
+      onLayout={handlePagerLayout}
+      onMomentumScrollEnd={handlePagerMomentumEnd}
+      onScrollEndDrag={handlePagerScrollEndDrag}
+      contentOffset={{ x: currentPageIndex * pageWidth, y: 0 }}
+      style={{ flex: 1, width: "100%", height: "100%" }}
+    >
+      {pagerHasPrev ? renderNeighborSlot("prev", true, resolvedPrevUri, resolvedPrevAlt) : null}
+      <View testID="qa-image-lightbox-slot-current" style={{ width: pageWidth, height: "100%" }}>
+        {nativeInnerZoomScroll}
+      </View>
+      {pagerHasNext ? renderNeighborSlot("next", true, resolvedNextUri, resolvedNextAlt) : null}
+    </ScrollView>
+  ) : null;
+  const webViewportScroll = !nativeMode ? (
+    <ScrollView
+      testID="qa-image-lightbox-scroll"
+      style={{ flex: 1, width: "100%", height: "100%" }}
+      contentContainerStyle={contentContainerStyle}
+      minimumZoomScale={QA_IMAGE_MIN_ZOOM}
+      maximumZoomScale={QA_IMAGE_MAX_ZOOM}
+      bouncesZoom
+      pinchGestureEnabled
+      centerContent={nativeMode}
+      showsHorizontalScrollIndicator={false}
+      showsVerticalScrollIndicator={false}
+      scrollEnabled={nativeMode}
+    >
+      {stageView}
+    </ScrollView>
+  ) : null;
   const overlayContent = (
     <>
       {/* 兼容别名：既有 R145 浏览器/结构用例仍以 qa-image-preview 定位覆盖层。 */}
       <View testID="qa-image-preview" style={{ flex: 1, width: "100%", height: "100%", backgroundColor: c.surface0 }}>
-        <ScrollView
-          testID="qa-image-lightbox-scroll"
-          style={{ flex: 1, width: "100%", height: "100%" }}
-          contentContainerStyle={contentContainerStyle}
-          minimumZoomScale={QA_IMAGE_MIN_ZOOM}
-          maximumZoomScale={QA_IMAGE_MAX_ZOOM}
-          bouncesZoom
-          pinchGestureEnabled
-          centerContent={nativeMode}
-          showsHorizontalScrollIndicator={false}
-          showsVerticalScrollIndicator={false}
-          scrollEnabled={nativeMode}
-          {...(nativeMode ? {
-            // R255：1x 关闭 UIScrollView 回弹/横纵 alwaysBounce，避免原生 pan 抢走单指横滑并回弹；
-            // 放大后恢复 bounces；原生双指捏合能力（pinchGestureEnabled/bouncesZoom/min/max）完整保留。
-            bounces: renderZoomedNow,
-            alwaysBounceHorizontal: false,
-            alwaysBounceVertical: false,
-            onScroll: handleNativeScroll,
-            scrollEventThrottle: 16,
-          } : {})}
-        >
-          <View
-            testID="qa-image-lightbox-stage"
-            style={{ flex: 1, alignSelf: "stretch", justifyContent: "center", alignItems: "center" }}
-            onLayout={handleStageLayout}
-            onStartShouldSetResponder={rememberPointerStart}
-            onMoveShouldSetResponder={shouldClaimDrag}
-            {...stageCaptureProps}
-            onResponderGrant={handleResponderGrant}
-            onResponderMove={handleResponderMove}
-            onResponderRelease={handleResponderEnd}
-            onResponderTerminate={handleResponderCancel}
-            onResponderTerminationRequest={handleResponderTerminationRequest}
-            {...stageTouchProps}
-          >
-            {nativeMode ? (
-              <View
-                testID="qa-image-lightbox-surface"
-                accessibilityRole="image"
-                accessibilityLabel={label}
-                onTouchStart={handleNativeSurfaceTouchStart}
-                onTouchEnd={handleNativeSurfaceTouchEnd}
-                style={surfaceStyle}
-              >
-                {surfaceContent}
-              </View>
-            ) : (
-              <Pressable
-                testID="qa-image-lightbox-surface"
-                accessibilityRole="image"
-                accessibilityLabel={label}
-                onPress={handleSurfacePress}
-                style={surfaceStyle}
-              >
-                {surfaceContent}
-              </Pressable>
-            )}
-          </View>
-        </ScrollView>
+        {multiNativePager ? nativePager : nativeMode ? nativeInnerZoomScroll : webViewportScroll}
 
         {multiMode ? (
           <View
@@ -1111,7 +1432,7 @@ export function QaImageLightbox({
               accessibilityRole="button"
               accessibilityLabel="上一张"
               disabled={!canGoPrev}
-              onPress={() => navigateBy(-1)}
+              onPress={() => requestNavigate(-1)}
               style={{ position: "absolute", left: 16, top: "50%", marginTop: -22, width: 44, height: 44, minWidth: 44, minHeight: 44, borderRadius: 22, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center", zIndex: 103, opacity: canGoPrev ? 1 : 0.45 }}
             >
               <Text style={{ color: canGoPrev ? c.foreground : c.foregroundMuted, fontSize: 22, lineHeight: 26, fontWeight: "600" }}>{"<"}</Text>
@@ -1121,7 +1442,7 @@ export function QaImageLightbox({
               accessibilityRole="button"
               accessibilityLabel="下一张"
               disabled={!canGoNext}
-              onPress={() => navigateBy(1)}
+              onPress={() => requestNavigate(1)}
               style={{ position: "absolute", right: 16, top: "50%", marginTop: -22, width: 44, height: 44, minWidth: 44, minHeight: 44, borderRadius: 22, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center", zIndex: 103, opacity: canGoNext ? 1 : 0.45 }}
             >
               <Text style={{ color: canGoNext ? c.foreground : c.foregroundMuted, fontSize: 22, lineHeight: 26, fontWeight: "600" }}>{">"}</Text>
@@ -1153,7 +1474,7 @@ export function QaImageLightbox({
                 accessibilityRole="button"
                 accessibilityLabel="上一张"
                 disabled={!canGoPrev}
-                onPress={() => navigateBy(-1)}
+                onPress={() => requestNavigate(-1)}
                 style={{ ...controlStyle, width: 44, height: 44, minWidth: 44, minHeight: 44, paddingHorizontal: 0, borderRadius: 22, opacity: canGoPrev ? 1 : 0.45 }}
               >
                 <Text style={{ color: canGoPrev ? c.foreground : c.foregroundMuted, fontSize: 24, lineHeight: 28, fontWeight: "600" }}>{"‹"}</Text>
@@ -1163,7 +1484,7 @@ export function QaImageLightbox({
                 accessibilityRole="button"
                 accessibilityLabel="下一张"
                 disabled={!canGoNext}
-                onPress={() => navigateBy(1)}
+                onPress={() => requestNavigate(1)}
                 style={{ ...controlStyle, width: 44, height: 44, minWidth: 44, minHeight: 44, paddingHorizontal: 0, borderRadius: 22, opacity: canGoNext ? 1 : 0.45 }}
               >
                 <Text style={{ color: canGoNext ? c.foreground : c.foregroundMuted, fontSize: 24, lineHeight: 28, fontWeight: "600" }}>{"›"}</Text>

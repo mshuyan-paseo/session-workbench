@@ -42,6 +42,7 @@ const pinnedKeyCounts = new Map<string, number>();
 const pinnedUris = new Map<string, number>();
 const pinnedUriTargetKeys = new Map<string, string | null>();
 const evictionListeners = new Map<string, Set<() => void>>();
+const cacheChangeListeners = new Set<(key?: string | null) => void>();
 const inflightSecureReads = new Map<string, Promise<CachedImageState>>();
 
 function isUniqueObjectUri(uri: string): boolean {
@@ -102,6 +103,12 @@ function notifyQaImageEvicted(key: string): void {
   }
 }
 
+function notifyCacheChanged(key: string): void {
+  for (const listener of [...cacheChangeListeners]) {
+    try { listener(key); } catch { /* 订阅方异常绝不能阻断缓存写入/淘汰 */ }
+  }
+}
+
 function cacheKeyOf(input: QaImageReadInput): string {
   return qaImageCacheKeyOf(input.agentId, input.topicId, input.turnId, input.block, input.occurrence ?? 0);
 }
@@ -120,6 +127,7 @@ function dropEntry(key: string, force = false): void {
   for (const [uri, target] of pinnedUriTargetKeys) {
     if (target === key) pinnedUriTargetKeys.set(uri, null);
   }
+  notifyCacheChanged(key);
   notifyQaImageEvicted(key);
   revokeQaImageUri(entry.uri);
 }
@@ -173,6 +181,7 @@ function rememberImage(key: string, value: Omit<CacheEntry, "key">): CacheEntry 
     if (!valid) pinnedUriTargetKeys.set(entry.uri, key);
   }
   evictIfNeeded(key);
+  notifyCacheChanged(key);
   return entry;
 }
 
@@ -364,6 +373,28 @@ export function useCachedSecureImage(key: string, alt: string, read: () => Promi
   }, [key, alt, reloadNonce]);
   // Keyed guard: when key changes, never expose the previous slide's URI for even one render.
   return record.key === key ? record.value : freshState(key);
+}
+
+/**
+ * R255 r2: read-only reactive snapshot of an already cached neighbor slide (prev/next ±1).
+ * It NEVER pins, loads, or initiates an RPC: galleries keep using their existing bounded ±1 prefetch,
+ * and this hook merely re-renders when the shared cache inserts/evicts that key. Cache miss => loading.
+ */
+export function useCachedNeighborImage(key: string | null | undefined, alt: string): CachedImageState {
+  const cacheKey = typeof key === "string" && key.length > 0 ? key : null;
+  const [, setVersion] = useState(0);
+  useEffect(() => {
+    if (!cacheKey) return undefined;
+    const listener = (changedKey?: string | null) => {
+      if (changedKey === undefined || changedKey === null || changedKey === cacheKey) setVersion(v => v + 1);
+    };
+    cacheChangeListeners.add(listener);
+    return () => { cacheChangeListeners.delete(listener); };
+  }, [cacheKey]);
+  if (!cacheKey) return { status: "loading" };
+  const hit = imageCache.get(cacheKey);
+  if (hit) return readySecureState(hit, alt);
+  return { status: "loading" };
 }
 
 const ERROR_LABEL: Record<string, string> = {

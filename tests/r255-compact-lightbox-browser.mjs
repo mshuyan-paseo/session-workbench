@@ -203,6 +203,125 @@ await check('R255-EDGE-COMPACT-390 真实 Edge 390x844 紧凑多图：零横向�
   await runCompactCheck(390, 844);
 });
 
+await check('R255-EDGE-TRACK-DESKTOP 真实 Edge 桌面 1280x800 Web 三槽连滑轨道：overflow hidden 视口展示相邻图槽、拖动 1:1 跟手、松手 220ms 平滑动画后提交切图、按钮平滑切换、零横向溢出', async () => {
+  await mount({ width: 1280, height: 800, compact: false });
+  await waitCounter('4 / 5');
+  await waitCaption('m2a.png');
+  await waitNoLoading();
+  const initial = await page.evaluate(() => {
+    const track = document.querySelector('[data-testid="qa-image-lightbox-track"]');
+    const stage = document.querySelector('[data-testid="qa-image-lightbox-stage"]');
+    const slot = k => document.querySelector(`[data-testid="qa-image-lightbox-slot-${k}"]`);
+    const m41 = el => new DOMMatrix(getComputedStyle(el).transform).m41;
+    const box = el => { if (!el) return null; const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, width: b.width }; };
+    return {
+      hasTrack: !!track, hasStage: !!stage,
+      flexDirection: track ? getComputedStyle(track).flexDirection : '',
+      stageOverflow: stage ? getComputedStyle(stage).overflow : '',
+      restX: track ? m41(track) : NaN,
+      slotIds: ['prev', 'current', 'next'].map(k => !!slot(k)),
+      slotWidths: ['prev', 'current', 'next'].map(k => slot(k)?.getBoundingClientRect().width ?? 0),
+      stageBox: box(stage),
+      currentBox: box(slot('current')),
+      doc: [document.documentElement.clientWidth, document.documentElement.scrollWidth],
+      bodyScrollWidth: document.body.scrollWidth,
+      innerWidth: window.innerWidth,
+    };
+  });
+  assert.equal(initial.hasTrack, true, 'Web 多图必须渲染三槽轨道 qa-image-lightbox-track');
+  assert.equal(initial.hasStage, true);
+  assert.equal(initial.flexDirection, 'row', '轨道必须横向并排 prev/current/next');
+  assert.equal(initial.stageOverflow, 'hidden', '视口必须 overflow hidden 裁剪相邻槽');
+  assert.deepEqual(initial.slotIds, [true, true, true], 'Web 始终渲染 prev/current/next 三槽');
+  const pageWidth = initial.slotWidths[1];
+  assert.ok(pageWidth > 0, `页宽必须 >0: ${JSON.stringify(initial.slotWidths)}`);
+  for (const w of initial.slotWidths) assert.ok(Math.abs(w - pageWidth) <= 1, `三槽必须等宽对齐: ${JSON.stringify(initial.slotWidths)}`);
+  assert.ok(initial.stageBox && initial.currentBox, '舞台与当前槽几何必须可测');
+  assert.ok(Math.abs(initial.currentBox.left - initial.stageBox.left) <= 1.5, `当前槽必须精确对齐舞台左缘（防 CSS 收缩/双重居中）: ${JSON.stringify({ stage: initial.stageBox, current: initial.currentBox })}`);
+  assert.ok(Math.abs(initial.currentBox.width - initial.stageBox.width) <= 1.5, `当前槽宽必须等于舞台宽: ${JSON.stringify({ stage: initial.stageBox, current: initial.currentBox })}`);
+  assert.deepEqual(initial.doc, [1280, 1280], '桌面 Web 不得出现页面横向溢出');
+  assert.equal(initial.bodyScrollWidth <= 1280, true, `body scrollWidth 不得超视口: ${initial.bodyScrollWidth}`);
+  assert.ok(Math.abs(initial.restX + pageWidth) <= 1.5, `静止时必须精确停在中心页 translateX≈-${pageWidth}: ${initial.restX}`);
+
+  // 真实鼠标拖动：先不松手，验证轨道 1:1 跟手把当前图滑出、相邻下一图从右侧连着进入。
+  const stageBox = await page.locator('[data-testid="qa-image-lightbox-stage"]').boundingBox();
+  assert.ok(stageBox && stageBox.width > 500 && stageBox.height > 300, `舞台几何异常: ${JSON.stringify(stageBox)}`);
+  const startX = stageBox.x + stageBox.width * 0.56;
+  const startY = stageBox.y + stageBox.height * 0.42;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  for (let i = 1; i <= 10; i += 1) await page.mouse.move(startX - i * 10, startY + (i % 2), { steps: 2 });
+  await page.waitForTimeout(80);
+  const duringX = await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="qa-image-lightbox-track"]');
+    return new DOMMatrix(getComputedStyle(el).transform).m41;
+  });
+  assert.ok(Math.abs((duringX - initial.restX) + 100) <= 3, `拖动 100px 必须 1:1 跟手，实际偏移 ${duringX - initial.restX}`);
+  const duringCounter = await page.locator('[data-testid="qa-image-lightbox-counter-text"]').innerText();
+  assert.equal(duringCounter, '4 / 5', '手指未松开前不得提前提交切图');
+
+  // 松手前开始 16ms 采样轨道 transform，验证 220ms cubic-bezier 平滑滑过整页（出现多个中间帧）后才落定 onNavigate。
+  await page.evaluate(() => {
+    window.__r255Samples = [];
+    window.__r255Timer = setInterval(() => {
+      const el = document.querySelector('[data-testid="qa-image-lightbox-track"]');
+      if (el) window.__r255Samples.push(new DOMMatrix(getComputedStyle(el).transform).m41);
+    }, 16);
+  });
+  await page.mouse.up();
+  await waitCounter('5 / 5');
+  await waitCaption('m2b.png');
+  await waitNoLoading();
+  await page.waitForTimeout(260);
+  const afterSwipe = await page.evaluate(() => {
+    clearInterval(window.__r255Timer);
+    const el = document.querySelector('[data-testid="qa-image-lightbox-track"]');
+    return {
+      samples: window.__r255Samples || [],
+      finalX: new DOMMatrix(getComputedStyle(el).transform).m41,
+      doc: [document.documentElement.clientWidth, document.documentElement.scrollWidth],
+      nextDisabled: document.querySelector('[data-testid="qa-image-lightbox-next"]')?.getAttribute('aria-disabled'),
+      slotIds: ['prev', 'current', 'next'].map(k => !!document.querySelector(`[data-testid="qa-image-lightbox-slot-${k}"]`)),
+    };
+  });
+  const swipeUnique = [...new Set(afterSwipe.samples.map(v => Math.round(v)))];
+  assert.ok(afterSwipe.samples.length >= 4, `应采样到多帧动画: ${afterSwipe.samples.length}`);
+  assert.ok(swipeUnique.length >= 3, `连滑必须出现多个中间帧而非瞬切: ${JSON.stringify(swipeUnique)}`);
+  assert.ok(afterSwipe.samples.some(v => v < initial.restX - pageWidth * 0.35), `必须观察到向下一页平滑滑出超过 35% 页宽的中间帧: ${JSON.stringify(afterSwipe.samples.map(v => Math.round(v)))}`);
+  assert.ok(Math.abs(afterSwipe.finalX - initial.restX) <= 1.5, `切到新当前页后轨道必须无闪烁复位到新中心页: ${afterSwipe.finalX} vs ${initial.restX}`);
+  assert.deepEqual(afterSwipe.doc, [1280, 1280], '滑动动画后仍零页面横向溢出');
+  assert.equal(afterSwipe.nextDisabled, 'true', '滑到末张 5/5 后 next 禁用');
+  assert.deepEqual(afterSwipe.slotIds, [true, true, true]);
+
+  // 点击 prev 按钮同样走 220ms 平滑动画，动画完成前计数不提前变化。
+  await page.evaluate(() => {
+    window.__r255BtnSamples = [];
+    window.__r255BtnTimer = setInterval(() => {
+      const el = document.querySelector('[data-testid="qa-image-lightbox-track"]');
+      if (el) window.__r255BtnSamples.push(new DOMMatrix(getComputedStyle(el).transform).m41);
+    }, 16);
+  });
+  await page.locator('[data-testid="qa-image-lightbox-prev"]').click();
+  const immediateCounter = await page.locator('[data-testid="qa-image-lightbox-counter-text"]').innerText();
+  assert.equal(immediateCounter, '5 / 5', '按钮平滑翻页动画完成前不得提前提交切图');
+  await waitCounter('4 / 5');
+  await waitCaption('m2a.png');
+  await page.waitForTimeout(260);
+  const afterButton = await page.evaluate(() => {
+    clearInterval(window.__r255BtnTimer);
+    return {
+      samples: window.__r255BtnSamples || [],
+      finalX: new DOMMatrix(getComputedStyle(document.querySelector('[data-testid="qa-image-lightbox-track"]')).transform).m41,
+      doc: [document.documentElement.clientWidth, document.documentElement.scrollWidth],
+    };
+  });
+  const btnUnique = [...new Set(afterButton.samples.map(v => Math.round(v)))];
+  assert.ok(afterButton.samples.length >= 4 && btnUnique.length >= 3, `按钮切图也应平滑过渡多帧: ${JSON.stringify(btnUnique)}`);
+  assert.ok(Math.abs(afterButton.finalX - initial.restX) <= 1.5, `按钮切图落定后复位中心页: ${afterButton.finalX}`);
+  assert.deepEqual(afterButton.doc, [1280, 1280], '按钮切图后仍零页面横向溢出');
+  await page.screenshot({ path: join(evidenceDir, 'r255-r2-desktop-track.png') });
+});
+
 await check('R255-EDGE-NO-ERRORS 真实 Edge 全流程零页面错误', async () => {
   assert.deepEqual(errors, [], `page errors/console errors: ${JSON.stringify(errors)}`);
 });
