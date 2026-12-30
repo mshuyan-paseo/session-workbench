@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.5（2026-12-30）
 
 ### R248 需求面板改用用户大白话 + `**关键词**` 纯内联高亮（`sw-0.9.5`，分支 `feat/sw-095-req-plain-lang-highlight`，初建基线 `origin/main = v0.9.2 = a7d4eb8d1e19cb85dca1e13c2e2e34278c98bfee`；已普通 `git merge --no-ff origin/main` 对齐 **`v0.9.4 = 2153d528e0633a987fe4ba10643657d2c9e2bb71`**，`package.json`/`package-lock.json`/`paseo-plugin.json`/`shared/version.ts` 与 `origin/main` 一致为 `0.9.4`；仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不安装或重载插件）
 
