@@ -33,7 +33,7 @@ import { guardQaControlTarget, validateQaControlTargetSnapshot } from "./guards.
 import { QaArchive, isCommittedArchiveRound, sha256Hex, type ArchivedRound, type ArchivedTopic, type QaTerminalTurnEntry } from "./archive.ts";
 import { extractTurnContext, pairDraftsWithCalls, pairMarksWithCalls, type CompletedQaMarkCall, type ExtractedTurn } from "./extract.ts";
 import { decodeLocalImageDestination, readSafeRasterImage, trustedQaImageRoots } from "./images.ts";
-import { renderArchivedTopic } from "./render.ts";
+import { renderArchivedRound, renderArchivedTopic } from "./render.ts";
 import type { ChoiceBatchCardInput, ChoiceBatchOutcome, ChoiceBatchStageHooks, ChoiceQueuedBatchOutcome, ChoiceSubmitStageHooks } from "../choices/service.ts";
 import { advanceQaConsumedWatermarkForExplicitCards, nextQaReadUpToSeqPrefix, projectQaCuratedStream, qaEntrySeqOf, qaReadUpToSeq } from "../../shared/qa-stream.ts";
 import { createQaMarkTools, type QaMarkStageResult } from "./mark-tools.ts";
@@ -3843,13 +3843,17 @@ export function createQaV3Handlers(options: QaV3Options) {
     // 严格按 topic.turnIds 裁剪，绝不因旧归档文件存在而让已展示的新图 NOT_FOUND。
     const { effectiveTopic: archivedTopic } = await resolveEffectiveTopic(input.agentId, topicForRead, { writeThrough: false });
     if (!archivedTopic) return { ok: false, code: "NOT_FOUND" };
-    const rendered = renderArchivedTopic(archivedTopic, docs.choices?.cards);
-    const source = rendered.imageSources.find(s => s.turnId === input.turnId && s.blockIndex === input.block && s.turnId === input.turnId);
+    // R244：与 get_topic 逐轮渲染共用同一个纯函数 renderArchivedRound（单轮独立预算）。
+    // 只对目标单轮渲染，绝不对全量归档共享/重算跨轮预算；已读水位推进、轮次切片、分页都不改变
+    // 同一轮的 blocks/blockIndex/imgRef/imageSources，展示与读图永不因预算口径分叉。
+    const targetRound = archivedTopic.rounds.find(r => r.turnId === input.turnId);
+    if (!targetRound) return { ok: false, code: "NOT_FOUND" };
+    const { rendered: round, sources } = renderArchivedRound(input.agentId, input.topicId, targetRound, docs.choices?.cards);
+    const source = sources.find(s => s.blockIndex === input.block);
     if (!source) return { ok: false, code: "NOT_FOUND" };
     // 校验 block 确实是 image 块（防伪造位置指向文本）
-    const round = rendered.rounds.find(r => r.turnId === input.turnId);
-    const block = round?.blocks[input.block];
-    if (!round || !block || block.kind !== "image") return { ok: false, code: "NOT_FOUND" };
+    const block = round.blocks[input.block];
+    if (!block || block.kind !== "image") return { ok: false, code: "NOT_FOUND" };
     if (source.source.kind === "attachment") {
       return await readSafeRasterImage({ path: source.source.path, trustedAttachment: true });
     }

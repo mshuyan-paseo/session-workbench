@@ -26,20 +26,21 @@ export function buildRequirementChecklistPrompt(toolNames: readonly string[]): s
   const lines = ["【需求清单工具规范】"];
   let step = 1;
   if (hasUpsert) {
-    lines.push(`${step++}. 按用户目标建条：同一件事只建1条，第一时间${REQUIREMENT_UPSERT_TOOL}；单独上线验收，doneWhen写具体版本、不写最新版；size(small/medium/large)、remaining；单仓可写边界优先于功能归类，1 条需求只归属单个仓库/可写边界（单 area，严禁跨仓拼串、严禁跨仓合并，防双会话写覆盖），跨仓按仓库分条；先查代码，blockedBy evidence位置/接口/改同一处代码`);
-    lines.push(`${step++}. id合并覆写detail/changeNote，不要重复建条；doneWhen变更；撤销cancelled`);
-    lines.push(`${step++}. 没动手就是 pending；开工标in_progress；需用户操作/线下配合/拍板/补信息：先request_user_choices发待确认卡再标waiting+changeNote，勿挂in_progress，严禁只聊天；纯外部自动等待无需用户操作保持in_progress+remaining写明进度，勿标waiting；达标当轮即标done+changeNote，禁攒到最后再关；优先→userPriority:true+userPriorityReason；总括/等合适时机标wakeExempt:umbrella/window_wait免催派；后者windowWaitReason≤12字如任务收尾、等你下班；等别的需求用blockedBy，等外部窗口在归档/挂门铃同轮标window_wait`);
-    lines.push(`${step++}. 立即并行开始不叠在大需求分支上；大需求先定设计再拆分；同主会话同仓/同功能多个小需求优先合并进同一子会话与同一 batch 一起开发、测试、审查并同批发版（跨仓并行、原会话已进终审/发版临界不中途加塞、大需求不与紧急小修复混批除外）`);
-    lines.push(`${step++}. 同一件事或须一起验收→合并成一项，mergedInto保留双方原话与全部要求，未更新目标detail拒；清空mergedInto可拆回原状态；仅同仓/无跨仓冲突可合并，被并入项只能传id与mergedInto，合并说明写目标changeNote；area标单仓/可写边界，batch标同次发版`);
-    lines.push(`${step++}. 同batch一起开发测试发版，各自验收关闭；跨size/area不得混批→同时开发，先完成先发。新项进当前批；末次发版紧接下一版。新增/首填/改仓area看sameArea（含status/assignees）合并/编批/分开；同仓已有开发中子会话优先追加`);
+    // R245：三端同义对齐——blockedBy 仅限已查代码的真实文件/接口强依赖；终审/发版临界有空闲主机须立即独立克隆/worktree+新分支并行开工下一批（用新 batch 区分，合入前对齐最新 main），严禁为等发版挂 blockedBy 干等。以下为既有预算内精简定稿。
+    lines.push(`${step++}. 按用户目标建条：第一时间${REQUIREMENT_UPSERT_TOOL}；单独上线验收doneWhen写具体版本不写最新版；size(small/medium/large)、remaining；单仓可写边界优先于功能归类，1 条需求只归属单个仓库/可写边界（单 area严禁跨仓拼串、严禁跨仓合并，双会话写覆盖）；先查代码：blockedBy仅限已查代码的真实文件/接口强依赖（evidence/改同一处代码），前批终审/发版/上线禁写成blockedBy干等`);
+    lines.push(`${step++}. 合并覆写detail/changeNote，不要重复建条；改doneWhen；撤销cancelled`);
+    lines.push(`${step++}. 没动手就是 pending；需用户操作/线下配合/拍板/补信息：先request_user_choices发待确认卡再标waiting+changeNote，勿挂in_progress，严禁只聊天；纯外部自动等待无需用户操作保持in_progress+remaining写明进度，勿标waiting；达标当轮即标done+changeNote，禁攒到最后再关；userPriority:true+userPriorityReason；等合适时机标wakeExempt:umbrella/window_wait；windowWaitReason≤12字如任务收尾、等你下班；等别的需求用blockedBy，等外部窗口在归档/挂门铃同轮标window_wait`);
+    lines.push(`${step++}. 立即并行开始不叠在大需求分支上；大需求先定设计再拆分；同主会话同仓/同功能多个小需求优先合并进同一子会话与同一 batch 一起开发、测试、审查并同批发版；跨仓并行；原会话已进终审/发版临界不中途加塞，有空闲主机立即基于已过审提交开独立克隆/worktree+新分支并行开工下一批（新batch合入前对齐最新main）；大需求不与紧急小修复混批`);
+    lines.push(`${step++}. 同一件事或须一起验收→合并成一项，mergedInto保留双方原话与全部要求，未更新目标detail拒；清空mergedInto可拆回原状态；仅同仓/无跨仓冲突可合并，被并入项只能传id与mergedInto；area标单仓/可写边界，batch标同次发版`);
+    lines.push(`${step++}. 同batch一起开发测试发版，各自验收关闭；跨size/area不得混批→同时开发，先完成先发。新项进当前批；紧接下一版。改仓看sameArea（含status/assignees）合并/编批/分开`);
   }
   if (hasList) {
     lines.push(`${step++}. 实质改造/长会话恢复/阶段验收或子任务回报后及准备宣告全部完成前，先调 \`${REQUIREMENT_LIST_TOOL}\` 核对（全文 \`includeDetail:true\`，指定编号 \`ids\`）；已有满足条件条目未关闭当轮同步更新；openIds 非空就继续或说明阻塞/取舍。`);
   }
   if (hasUpsert) {
-    lines.push(`${step++}. nudges：顺序→跨仓并行/同仓合并或changeNote「暂不开工：原因」；分批提醒→清空/拆出/先完成先发；同仓并发→合并/隔离；解阻开工；缺判据补；达标关。还剩几项、刚关闭哪项、下一个关闭哪项、next。硬约束更小可推进pending无暂不开工原因禁改in_progress；batch/area混批拒；${REQUIREMENT_UPSERT_TOOL}传id+assignees，旧标签失效`);
+    lines.push(`${step++}. nudges：顺序→跨仓并行；有空闲主机独立worktree+新分支并行下一批，否则changeNote「暂不开工：原因」；分批提醒→清空/拆出/先完成先发；同仓并发→同batch拆分报，合并/隔离；解阻补判据达标关还剩几项、刚关闭哪项、下一个关闭哪项、next。更小可推进pending无暂不开工原因禁改in_progress；${REQUIREMENT_UPSERT_TOOL}传id+assignees`);
   } else {
-    lines.push(`${step++}. 收到 \`nudges\` 或 \`<session-requirements-open>\` 后逐条办：分批提醒→清空/拆出冲突项，先完成先发；其余当轮推进或说明阻塞。`);
+    lines.push(`${step++}. 收到 \`nudges\` 或 \`<session-requirements-open>\` 后逐条办：分批提醒→清空/拆出冲突项，先完成先发；有空闲主机立即独立克隆/worktree+新分支并行开工下一批（新batch）；其余当轮推进或说明阻塞。`);
   }
   return lines.join("\n");
 }
@@ -127,7 +128,7 @@ export function createRequirementTools(
     name: REQUIREMENT_LIST_TOOL,
     title: "读取需求清单",
     description:
-      "只读列出本会话需求清单：summary 统计（merged 单列已并入，不计完成/取消）、openIds 未完成编号（按剩余工作量顺序）、next 下一个该关闭、按同一排序的 items（精简含 assignees、waitingCardId、wakeExempt、windowWaitReason，无 detail）与最多 3 条可执行 nudges（顺序提醒、分批提醒、同仓并发防覆盖提醒、依赖已解除、缺 doneWhen）；已并入项收在已关闭区并带 mergedInto，includeDetail 可查原文/判据/历史。开始实质改造、长会话恢复、阶段验收或子任务回报后、以及宣告全部完成前先调用核对。默认精简（不含 detail）；需要全文传 includeDetail:true；精确拉取指定编号传 ids（最多 50 个）。收到 nudges 第一时间处理：分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭；同仓并发提醒优先合并同一子会话，确需并行须确认独立 worktree 与分支隔离。",
+      "只读列出本会话需求清单：summary 统计（merged 单列已并入，不计完成/取消）、openIds 未完成编号（按剩余工作量顺序）、next 下一个该关闭、按同一排序的 items（精简含 assignees、waitingCardId、wakeExempt、windowWaitReason，无 detail）与最多 3 条可执行 nudges（顺序提醒、分批提醒、同仓并发防覆盖提醒、依赖已解除、缺 doneWhen）；已并入项收在已关闭区并带 mergedInto，includeDetail 可查原文/判据/历史。开始实质改造、长会话恢复、阶段验收或子任务回报后、以及宣告全部完成前先调用核对。默认精简（不含 detail）；需要全文传 includeDetail:true；精确拉取指定编号传 ids（最多 50 个）。收到 nudges 第一时间处理：顺序提醒→同仓有空闲主机立即基于已过审提交开独立克隆/worktree+新分支并行开工下一批（新batch区分，合入前对齐最新main），勿挂blockedBy干等发版；blockedBy仅限已查代码的真实文件/接口强依赖，严禁把前批终审/发版/上线写成blockedBy干等；分批提醒须将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭；同仓并发提醒仅同batch拆分才报（跨批并行不误报），同批冲突优先合并同一子会话，确需并行须确认独立 worktree 与分支隔离。",
     input: listInputSchema,
     async execute(input, context) {
       try {
@@ -147,7 +148,7 @@ export function createRequirementTools(
     name: REQUIREMENT_UPSERT_TOOL,
     title: "登记、更新与同步需求状态",
     description:
-      "登记/更新会话需求并同步状态（pending→in_progress→waiting/done/cancelled，1–50条，整批校验一次落盘）。单仓可写边界优先于功能归类：1 条需求只归属单个仓库/可写边界（单 area，严禁跨仓拼串、严禁跨仓合并，防双会话写覆盖；跨仓关联改造按仓库分别建条）。新增不传id，title+doneWhen必填；按用户目标建条，同一件事只建 1 条；拆到可单独上线验收，doneWhen写具体版本，标size与remaining；依赖先查代码，blockedBy [{id,evidence}] evidence必填≤200字。更新传原id覆写detail，doneWhen空串清空。没动手就是 pending；凡需用户操作、线下配合（如切节点、改配置、真机核验）、拍板、补信息，必须先发待确认卡片：调用 request_user_choices 发卡后再标 waiting，严禁只聊天文字提醒，不要继续挂着 in_progress；纯外部自动等待无需用户操作保持 in_progress 并在 remaining 写明进度、勿标 waiting。waitingCardId可选：允许正式活跃卡或当前回合未撤回的 staged 草稿（陈旧回合不参与）；省略时自动绑定最新创建的活跃待确认卡，多卡并行建议显式传入以免绑错（当轮 staged 按 createdAt 同序参与最新比较）。总括/等合适时机传wakeExempt:\"umbrella\"|\"window_wait\"免催派，null清；后者填windowWaitReason短因≤12字（任务收尾、等你下班），超长整批拒，清空豁免连带清，空串/null清。单项需求完成并验收确认后必须在当轮立即标为 done，不要攒到全部完成再关闭；撤销→cancelled。立即并行开始，不叠大需求分支；大需求先设计再拆分；同主会话同仓/同功能多个小需求优先合并进同一子会话与同 batch 一起开发、测试、审查并同批发版（跨仓并行、原会话已进终审/发版临界不中途加塞、大需求不与紧急小修复混批除外）。同件事/须一起验收→合并成一项：传mergedInto保留双方原话与全部要求，同批用目标detail+doneWhen写全（未更新detail拒）；仅同仓/无跨仓冲突可合并，被并入项只能传 id 与 mergedInto（勿同时传 changeNote/batch 等其它字段），合并说明写目标条 changeNote；被并入项不可改，清空mergedInto拆回原状态。area标单仓/可写边界、batch标同次发版：近改动同batch一起开发测试发版、各自验收关闭；大小悬殊/不同非空area不得同batch→同时开发先完成先发；新项进当前批，末次发版紧接下一版；改仓/首填触发sameArea（含status/assignees）。assignees：在办子会话完整UUID数组（去重≤10、整体覆写、[]清空），登记后忽略旧标签，会话结束不算在做。硬约束（整批拒、零落盘）：①改为in_progress时仍有更小可推进pending且无有效「暂不开工：原因」→拒；同批开工/写原因/userPriority:true放行。②显式设batch/area新成大小悬殊（small+large）或跨area混批→拒；旧混批不拒。③新设/新增/拆回waiting无活跃卡或waitingCardId非活跃（含拆回旧绑定失效）→拒；先发卡再标waiting，或改绑/改in_progress/pending；旧waiting仅改其它字段不拒。返回精简items（含assignees、waitingCardId、wakeExempt、windowWaitReason，无detail）、summary（merged单列）、openIds、next与最多3条nudges；同area未完项另回sameArea（≤5条）；收到即办：分批提醒须清空/拆出更小或独立模块先完成先发；同仓并发提醒→合并同一子会话或确认已用独立 worktree 与分支隔离。",
+      "登记/更新会话需求并同步状态（pending→in_progress→waiting/done/cancelled，1–50条，整批校验一次落盘）。单仓可写边界优先于功能归类：1 条需求只归属单个仓库/可写边界（单 area，严禁跨仓拼串、严禁跨仓合并，防双会话写覆盖；跨仓按仓库分条）。新增不传id，title+doneWhen必填；按用户目标建条，同一件事只建1条；拆到可单独上线验收，doneWhen写具体版本，标size与remaining；先查代码：blockedBy仅限已查代码的真实文件/接口强依赖（[{id,evidence}]，evidence必填≤200字），严禁把前批终审/发版/上线写成blockedBy干等。更新传原id覆写detail，doneWhen空串清空。没动手就是 pending；凡需用户操作、线下配合、拍板、补信息，必须先发待确认卡片：调用 request_user_choices 发卡后再标 waiting，严禁只聊天文字提醒，不要继续挂着 in_progress；纯外部自动等待无需用户操作保持 in_progress 并在 remaining 写明进度、勿标 waiting。waitingCardId可选：允许正式活跃卡或当轮未撤回 staged 草稿；省略时自动绑定最新创建的活跃待确认卡，多卡并行建议显式传入以免绑错。总括/等合适时机传wakeExempt:\"umbrella\"|\"window_wait\"，null清；后者填windowWaitReason≤12字(任务收尾/等你下班)，超长整批拒，清空豁免连带清，空串/null清。单项需求完成并验收确认后必须在当轮立即标为 done，不要攒到全部完成再关闭；撤销→cancelled。立即并行开始，不叠大需求分支；大需求先设计再拆分；同主会话同仓/同功能多个小需求优先合并进同一子会话与同 batch 一起开发、测试、审查并同批发版；跨仓并行；原会话已进终审/发版临界不中途加塞，有空闲主机立即基于已过审提交开独立克隆/worktree+新分支并行开工下一批（新batch区分，合入前对齐最新main）；大需求不与紧急小修复混批。同件事/须一起验收→合并成一项：传mergedInto保留双方原话与全部要求，同批用目标detail+doneWhen写全（未更新detail拒）；仅同仓/无跨仓冲突可合并，被并入项只能传id与mergedInto（勿同时传其它字段），合并说明写目标条changeNote；被并入项不可改，清空mergedInto拆回原状态。area标单仓/可写边界、batch标同次发版：同batch一起开发测试发版、各自验收关闭；大小悬殊/不同非空area不得同batch→同时开发先完成先发；新项进当前批，紧接下一版；改仓/首填触发sameArea（含status/assignees）。assignees：在办子会话完整UUID数组（去重≤10、整体覆写、[]清空），登记后忽略旧标签，会话结束不算在做。硬约束（整批拒、零落盘）：①改in_progress时更小可推进pending无有效「暂不开工：原因」→拒；同批开工/写原因/userPriority:true放行。②显式设batch/area新成大小悬殊（small+large）或跨area混批→拒；旧混批不拒。③新设/新增/拆回waiting无活跃卡或waitingCardId非活跃→拒；先发卡再标waiting，或改绑/改in_progress/pending；旧waiting仅改其它字段不拒。返回精简items（含assignees、waitingCardId、wakeExempt、windowWaitReason，无detail）、summary（merged单列）、openIds、next与最多3条nudges；同area未完项另回sameArea（≤5条）；收到即办：分批提醒→清空/拆出更小或独立模块先完成先发；同仓并发提醒→同batch拆分才报，合并同一子会话或确认独立worktree与分支隔离。",
     input: upsertInputSchema,
     async execute(input, context) {
       try {

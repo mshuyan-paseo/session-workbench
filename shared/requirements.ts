@@ -488,16 +488,20 @@ export interface RequirementNudgeOptions {
  * 确定性提醒（零 AI 判断；派单 169 R66 收敛为可执行提醒，派单 210 R79 增补顺序触达面与分批提醒，最多 3 条）：
  *   ① 顺序提醒：本次把较大需求标为 in_progress，或已有较大需求在 in_progress 而本次新增/改小/解阻/
  *      置回 pending 产生了更小、可推进且尚未开始的 pending 候选时，点名这些编号；仅跨仓保持原句要求
- *      立即并行开始它们，仅同仓提示优先追加合并进同一在办子会话/终审临界写暂不开工原因，跨仓+同仓
- *      混杂合写同一条分段点名，绝不裂成两条挤爆上限。
+ *      立即并行开始它们；仅同仓提示优先追加合并进同一在办子会话，R245 起终审/发版临界时若有空闲
+ *      主机须立即开独立 worktree/新分支并行开工下一批（勿用 blockedBy 干等发版），仅无空闲主机或
+ *      确有代码依赖时才写暂不开工原因；跨仓+同仓混杂合写同一条分段点名，绝不裂成两条挤爆上限。
  *   ② 分批提醒：同一非空 batch 下 ≥2 条未关闭需求，且 small/medium/large 排名极差 ≥2（small+large）
  *      或包含 ≥2 个不同非空 area（trim + 忽略大小写）时，点名批次与冲突条目，要求将更小或独立模块的
  *      需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住；同一 area 且大小相近不误报，
  *      已完成/已取消/已并入项不参与，同一 batch 只出一条。
  *   ③ 依赖已解除可以开工：等待者被等需求关闭自动解除后恢复可推进，提醒立即开始处理。
  *   ④ 缺完成判据：in_progress 且 doneWhen 缺失/纯空白。
- *   ⑤ 同仓并发防覆盖：同一非空 area 下 ≥2 条 in_progress（assignees 非空）且存在 assignees 集合
- *      完全无交集的条目对时，每 area 最多一条精准提醒；任一方未登记/共享子会话/非 in_progress 均不报。
+ *   ⑤ 同仓并发防覆盖：同一非空 area 下 ≥2 条 in_progress（assignees 非空）且 batchKey 相同
+ *      （同批次拆分，或双方均未设 batch；batch 去首尾空白并忽略大小写）且存在 assignees 集合完全无
+ *      交集的条目对时，每 area 最多一条精准提醒；R245 起明确分属不同 batch（如上一批在发版旧项与
+ *      已标注新 batch 的下一批）的跨批并行不再误报「存在功能覆盖风险」；任一方未登记/共享子会话/
+ *      非 in_progress 均不报。
  * 输出上限默认 3 条：顺序、分批、同仓并发防覆盖为高优先类别，按顺序→分批→防覆盖轮转；仅当它们
  * 耗尽后才补入依赖解除、缺完成判据，避免多条顺序提醒把其他关键告警挤掉。各提醒按 open 确定性顺序生成。
  * 已取消按轮数的“停滞”提醒与按正文/修订次数的“膨胀”提醒；staleTurns 仅兼容读取。
@@ -514,6 +518,9 @@ export function computeRequirementNudges(
   const candidateOrderNudges: string[] = [];
   const markedOrderNudges: string[] = [];
   const areaKeyOf = (entry: Pick<RequirementItem, "area">): string => typeof entry.area === "string" ? entry.area.trim().toLowerCase() : "";
+  const batchKeyOf = (entry: Pick<RequirementItem, "batch">): string => typeof entry.batch === "string" ? entry.batch.trim().toLowerCase() : "";
+  /** R245：同仓终审/发版临界的统一收口句（仅同仓与混杂的同仓部分消费；跨仓分支不消费）。 */
+  const sameRepoCriticalSuffix = "若原会话已进终审/发版临界，有空闲主机请立即开独立 worktree/新分支并行开工下一批（勿用 blockedBy 干等发版）；仅无空闲主机或确有代码依赖时才在 changeNote 写暂不开工原因。";
   const orderNudgeFor = (
     target: RequirementItem,
     title: string,
@@ -536,15 +543,15 @@ export function computeRequirementNudges(
         : `顺序提醒：需求 ${target.id}「${title}」已在 in_progress，但本次变更产生了更小、可推进且尚未开始的需求：${otherIds}。请立即并行开始它们，不要叠在大需求上等待或拖进大任务批次；若确要先做大需求，请在 changeNote 写明原因。`;
     }
     if (otherCandidates.length === 0) {
-      // 仅同仓：不催立即并行，优先追加合并进同一在办子会话；终审/发版临界写原因暂不开工。
+      // 仅同仓：优先追加合并进同一在办子会话；R245 终审/发版临界有空闲主机立即独立 worktree/新分支并行开工下一批。
       return marked
-        ? `顺序提醒：需求 ${target.id}「${title}」标为 in_progress，更小可推进 pending ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。`
-        : `顺序提醒：需求 ${target.id}「${title}」已在 in_progress，更小可推进 pending ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。`;
+        ? `顺序提醒：需求 ${target.id}「${title}」标为 in_progress，更小可推进 pending ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；${sameRepoCriticalSuffix}`
+        : `顺序提醒：需求 ${target.id}「${title}」已在 in_progress，更小可推进 pending ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；${sameRepoCriticalSuffix}`;
     }
     // 跨仓 + 同仓混杂：合写同一条并按跨仓/同仓分段点名，绝不拆成两条挤爆 3 条上限。
     return marked
-      ? `顺序提醒：需求 ${target.id}「${title}」标为 in_progress，但仍有更小、可推进且尚未开始的需求：跨仓 ${otherIds} 请立即并行开始它们；同仓 ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。`
-      : `顺序提醒：需求 ${target.id}「${title}」已在 in_progress，但本次变更产生了更小、可推进且尚未开始的需求：跨仓 ${otherIds}，请立即并行开始它们，不要叠在大需求上等待或拖进大任务批次；同仓 ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；若原会话已进终审/发版临界，请在 changeNote 写暂不开工原因。`;
+      ? `顺序提醒：需求 ${target.id}「${title}」标为 in_progress，但仍有更小、可推进且尚未开始的需求：跨仓 ${otherIds} 请立即并行开始它们；同仓 ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；${sameRepoCriticalSuffix}`
+      : `顺序提醒：需求 ${target.id}「${title}」已在 in_progress，但本次变更产生了更小、可推进且尚未开始的需求：跨仓 ${otherIds}，请立即并行开始它们，不要叠在大需求上等待或拖进大任务批次；同仓 ${sameIds} 与之同属 area=${targetAreaKey}，请优先追加合并进同一在办子会话；${sameRepoCriticalSuffix}`;
   };
   const releaseNudges: string[] = [];
   const doneWhenNudges: string[] = [];
@@ -607,9 +614,10 @@ export function computeRequirementNudges(
     batchNudges.push(`分批提醒：批次「${truncate(oneLine(batchName), 80)}」${reason}，不得混批；请将更小或独立模块的需求清空/拆出该 batch，先完成先发版关闭，不要被大任务拖住。冲突未关闭需求：${listed}${more}。`);
   }
   // 同仓并发防覆盖：只看 in_progress 且已登记非空 assignees 的条目；同一 area 最多一条精准告警。
+  // R245：仅同一 batchKey（同批次拆分或双方均未设 batch）才计为并发覆盖冲突；明确跨批并行不误报。
   const overwriteNudges: string[] = [];
   {
-    const groups = new Map<string, Array<{ item: RequirementItem; assignees: Set<string> }>>();
+    const groups = new Map<string, Array<{ item: RequirementItem; assignees: Set<string>; batchKey: string }>>();
     for (const entry of open) {
       if (entry.status !== "in_progress") continue;
       const areaKey = areaKeyOf(entry);
@@ -621,15 +629,18 @@ export function computeRequirementNudges(
         if (normalized) assignees.add(normalized);
       }
       if (assignees.size === 0) continue;
+      const batchKey = batchKeyOf(entry);
       const group = groups.get(areaKey);
-      if (group) group.push({ item: entry, assignees });
-      else groups.set(areaKey, [{ item: entry, assignees }]);
+      if (group) group.push({ item: entry, assignees, batchKey });
+      else groups.set(areaKey, [{ item: entry, assignees, batchKey }]);
     }
     for (const [areaKey, group] of groups) {
       if (group.length < 2) continue;
       const conflictingIndexes = new Set<number>();
       for (let i = 0; i < group.length; i += 1) {
         for (let j = i + 1; j < group.length; j += 1) {
+          // R245：明确分属不同 batch（含未分批旧项 vs 已标注新 batch 的下一批）属跨批并行，不算同批并发覆盖。
+          if (group[i]!.batchKey !== group[j]!.batchKey) continue;
           const a = group[i]!.assignees;
           const b = group[j]!.assignees;
           let shared = false;
