@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.8（2026-12-31）
 
 ### R254 + R255（`sw-0.9.8`，面向 `v0.9.7`；分支 `feat/sw-098-rel-images-and-native-swipe`，基线 `origin/main = origin/dev = v0.9.7^{} = 520863fdd19f60c29d1135e00bb3fcb4b3c57aa9`；版本保持 `0.9.7`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不安装或重载插件）
 
