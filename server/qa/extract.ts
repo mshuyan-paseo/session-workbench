@@ -321,25 +321,94 @@ function parseChoiceFencePayload(raw: string): ExtractedUserAction | null {
   return { ...(cardId !== undefined ? { cardId } : {}), action: rec.action, selectedIds, ...(note !== undefined ? { note } : {}) };
 }
 
+const CHOICE_SUBMIT_OPEN_TAG = "<session-workbench-choices submitted>";
+const CHOICE_SUBMIT_CLOSE_TAG = "</session-workbench-choices>";
+
+function skipChoiceWhitespace(rawText: string, index: number): number {
+  let pos = index;
+  while (pos < rawText.length && /\s/.test(rawText[pos]!)) pos += 1;
+  return pos;
+}
+
 /**
- * R2 F-01：全局按序解析一条消息内的全部真实提交围栏；代码块/行内反引号内的字面标签整体位于保护区间时跳过。
- * 返回已解析动作与它们在原消息中的精确区间，供残余正文一次剥离全部真实围栏。
+ * R3 F-01-R2：标准 JSON 词法状态机（仅扫描对象边界，最终仍由 JSON.parse 做完整语法/值校验）。
+ * 追踪 inString / escaped 与 {} 嵌套 depth，字符串内部的闭标签、{、}、反引号、\"、\\ 永远只是字符串内容。
+ * 返回值是匹配起始 `{` 的对应闭合 `}` 下标；未闭合/越过全文返回 null。
+ */
+function scanChoiceJsonObjectClose(rawText: string, openBraceIndex: number): number | null {
+  if (rawText[openBraceIndex] !== "{") return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = openBraceIndex; index < rawText.length; index += 1) {
+    const ch = rawText[index]!;
+    if (inString) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === "\\") { escaped = true; continue; }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === "{") { depth += 1; continue; }
+    if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return index;
+      if (depth < 0) return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * R2 F-01 + R3 F-01-R2：确定性全局按序解析一条消息内的全部真实提交围栏。
+ * 弃用非贪婪闭合正则：从每个开标签后定位 `{`，按 JSON 词法状态机找对应闭合 `}`，再要求跳过空白后精确紧跟闭标签，
+ * 对对象切片执行 JSON.parse + 合法提交字段校验。note 内嵌闭标签/开标签/反引号/换行/转义引号均不会提前截断。
+ * R145-r2 D4：开标签位于代码保护区，或整段围栏完全落在代码区间内时跳过；损坏候选只前进到开标签之后，不牵连后续合法围栏。
  */
 function parseChoiceSubmitFenceRanges(rawText: string): { actions: ExtractedUserAction[]; ranges: ChoiceTextRange[] } {
   const actions: ExtractedUserAction[] = [];
   const ranges: ChoiceTextRange[] = [];
   if (typeof rawText !== "string" || rawText.length === 0) return { actions, ranges };
   const codeRanges = findChoiceCodeRanges(rawText);
-  const fenceRe = /<session-workbench-choices submitted>\s*([\s\S]*?)\s*<\/session-workbench-choices>/g;
-  for (const match of rawText.matchAll(fenceRe)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    // R145-r2 D4：整个候选围栏完全落在代码区间内 → 是用户引用的字面示例，绝不解析/剥离。
-    if (codeRanges.some(range => range.start <= start && range.end >= end)) continue;
-    const action = parseChoiceFencePayload(match[1] ?? "");
-    if (!action) continue;
+  let cursor = 0;
+  while (cursor < rawText.length) {
+    const start = rawText.indexOf(CHOICE_SUBMIT_OPEN_TAG, cursor);
+    if (start < 0) break;
+    const openTagEnd = start + CHOICE_SUBMIT_OPEN_TAG.length;
+    // R145-r2 D4：开标签本身落在代码保护区间 → 跳过字面示例。
+    if (codeRanges.some(range => start >= range.start && start < range.end)) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const objectStart = skipChoiceWhitespace(rawText, openTagEnd);
+    if (rawText[objectStart] !== "{") {
+      cursor = openTagEnd;
+      continue;
+    }
+    const objectClose = scanChoiceJsonObjectClose(rawText, objectStart);
+    if (objectClose === null) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const closeTagStart = skipChoiceWhitespace(rawText, objectClose + 1);
+    if (!rawText.startsWith(CHOICE_SUBMIT_CLOSE_TAG, closeTagStart)) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const end = closeTagStart + CHOICE_SUBMIT_CLOSE_TAG.length;
+    // R145-r2 D4：整段候选围栏完全落在代码区间内 → 用户引用的字面示例，绝不解析/剥离。
+    if (codeRanges.some(range => range.start <= start && range.end >= end)) {
+      cursor = openTagEnd;
+      continue;
+    }
+    const action = parseChoiceFencePayload(rawText.slice(objectStart, objectClose + 1));
+    if (!action) {
+      cursor = openTagEnd;
+      continue;
+    }
     actions.push(action);
     ranges.push({ start, end });
+    cursor = end;
   }
   return { actions, ranges };
 }

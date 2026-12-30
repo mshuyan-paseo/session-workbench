@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildChoiceBatchSubmitMessage, type StoredChoiceCard } from "../../shared/choices.ts";
+import { buildChoiceBatchSubmitMessage, buildChoiceSubmitMessage, type StoredChoiceCard } from "../../shared/choices.ts";
 import { extractTurnContext, parseChoiceSubmitFence } from "../../server/qa/extract.ts";
 import { renderArchivedTopic } from "../../server/qa/render.ts";
 import type { ArchivedRound, ArchivedTopic } from "../../server/qa/archive.ts";
@@ -156,4 +156,101 @@ test("R2 F-01 + R145-r2 D4 代码保护：围栏代码块与行内反引号内�
   const userTexts = blocks.filter(block => block.kind === "text" && block.role === "user").map((block: any) => block.text ?? "").join("\n");
   assert.ok(userTexts.includes(fencedExample), "渲染文本块完整保留代码块示例");
   assert.ok(userTexts.includes(inlineExample), "渲染文本块完整保留行内示例");
+});
+
+/**
+ * R2 F-01-R2（唯一必修）：存量外发消息的 JSON note 字符串可含 `</session-workbench-choices>`、开标签、
+ * 反引号、花括号、换行与转义引号；解析器必须按确定性 JSON 对象边界扫描，绝不能被字符串内的闭标签提前截断。
+ */
+test("R2 F-01-R2 单卡 note 含闭标签+反引号+右花括号+换行+转义引号：parseChoiceSubmitFence 与 extractTurnContext → renderArchivedTopic 完整保留 note 且零机器围栏进正文", () => {
+  const c1 = card("c-1", "single");
+  const trickyNote = '单卡备注：</session-workbench-choices>、开标签 <session-workbench-choices submitted>、反引号 `code`、右花括号 } 与 {、换行\n第二行含转义引号 "引号" 和反斜杠 \\ 结束';
+  assert.ok(trickyNote.includes("\n") && trickyNote.includes('"') && trickyNote.includes("\\") && trickyNote.includes("}") && trickyNote.includes("`"));
+  assert.ok(trickyNote.includes("</session-workbench-choices>"));
+  const message = buildChoiceSubmitMessage(c1, {
+    action: "confirm", selectedIds: [], note: trickyNote,
+    messageId: "session-workbench:choices:r3-single-tricky", submittedAt: NOW, sendFailed: false, delivery: "sent",
+  } as any);
+  const parsed = parseChoiceSubmitFence(message);
+  assert.ok(parsed, "含闭标签/反引号/花括号/换行的 note 仍必须解析为真实 userAction，不得因非贪婪截断返回 null");
+  assert.equal(parsed.cardId, "c-1");
+  assert.equal(parsed.action, "confirm");
+  assert.deepEqual(parsed.selectedIds, []);
+  assert.equal(parsed.note, trickyNote, "单卡 note 必须逐字一致（换行/引号/反斜杠/闭标签全部保留）");
+
+  const turn = extractTurnContext([
+    userEntry("t-r3-single-tricky", 1, message, { messageId: "session-workbench:choices:r3-single-tricky" }),
+    assistantEntry("t-r3-single-tricky", 2, "收到含特殊字符的备注"),
+  ] as any, "t-r3-single-tricky");
+  assert.equal(turn.user.length, 1);
+  assert.equal(turn.user[0]!.userAction?.note, trickyNote);
+  assert.equal(turn.user[0]!.text ?? "", "", "真实单卡围栏（含 note 内特殊字符）不得泄漏到用户正文");
+  assert.equal((turn.user[0]!.text ?? "").includes("session-workbench-choices"), false);
+
+  const rendered = renderTurn(turn, [c1]);
+  const blocks = rendered.rounds[0]!.blocks;
+  const actions = blocks.filter(block => block.kind === "user_action");
+  assert.equal(actions.length, 1);
+  assert.equal((actions[0] as any).cardId, "c-1");
+  assert.equal((actions[0] as any).note, trickyNote, "归档渲染 user_action 的 note 逐字一致");
+  assert.equal((actions[0] as any).actionLabel, "确认并提交");
+  assert.equal(blocks.some(block => block.kind === "text" && block.role === "user"), false, "单卡纯回执零用户正文块");
+});
+
+test("R2 F-01-R2 双卡批量单侧 note 含闭标签/反引号/花括号/换行/引号：两段均解析为 user_action，note 逐字一致，零机器围栏进入正文", () => {
+  const trickyA = '第一张：保留 </session-workbench-choices>、反引号 `a` 与 }、换行\n第二行 "引号" 和反斜杠 \\ 结束';
+  const normalB = "第二张普通备注，无特殊标签。";
+  const { cards, message } = twoCardEntries({ c1Note: trickyA, c2Note: normalB });
+  assert.equal((message.match(/<session-workbench-choices submitted>/g) ?? []).length, 2, "夹具真实开标签应为两段");
+  const turn = extractTurnContext([
+    userEntry("t-r3-dual-one", 1, message, { messageId: "session-workbench:qa:follow:qa-1:r3-dual-one" }),
+    assistantEntry("t-r3-dual-one", 2, "收到两张卡"),
+  ] as any, "t-r3-dual-one");
+
+  assert.equal(turn.user.length, 2, "单侧 note 含内嵌闭标签不得截断第一段或伤害第二段");
+  assert.deepEqual(turn.user.map(part => part.userAction?.cardId), ["c-1", "c-2"]);
+  assert.deepEqual(turn.user.map(part => part.userAction?.note), [trickyA, normalB]);
+  for (const part of turn.user) {
+    assert.equal(part.text ?? "", "", "两段真实围栏均被完整剥离，机器 JSON 不得泄入用户正文");
+    assert.equal((part.text ?? "").includes("session-workbench-choices"), false);
+  }
+
+  const rendered = renderTurn(turn, cards);
+  const blocks = rendered.rounds[0]!.blocks;
+  const actions = blocks.filter(block => block.kind === "user_action");
+  assert.equal(actions.length, 2, "必须产出 2 个完整结构化 user_action 块");
+  assert.deepEqual(actions.map(action => action.cardId), ["c-1", "c-2"]);
+  assert.deepEqual(actions.map(action => action.note), [trickyA, normalB]);
+  assert.equal(blocks.some(block => block.kind === "text" && block.role === "user"), false, "纯批量回执零用户正文块");
+});
+
+test("R2 F-01-R2 双卡批量双侧 note 均含闭标签+开标签+反引号+花括号+换行+转义引号：仍产出 2 个完整 user_action，双方 note 逐字一致，零机器围栏进入正文", () => {
+  const trickyA = 'A侧：</session-workbench-choices> 与开标签 <session-workbench-choices submitted>，反引号 `a`，花括号 } {，换行\n第二行 "双引号" 与反斜杠 \\ 结束';
+  const trickyB = 'B侧：内嵌 </session-workbench-choices> 两次 </session-workbench-choices> 加开标签 <session-workbench-choices submitted>，双反引号 ``b``，嵌套 } { }，换行\n第三行 "转义引号" 与反斜杠 \\ 收尾';
+  for (const note of [trickyA, trickyB]) {
+    assert.ok(note.includes("</session-workbench-choices>") && note.includes("<session-workbench-choices submitted>"));
+    assert.ok(note.includes("`") && note.includes("}") && note.includes("\n") && note.includes('"') && note.includes("\\"));
+  }
+  const { cards, message } = twoCardEntries({ c1Note: trickyA, c2Note: trickyB });
+  const turn = extractTurnContext([
+    userEntry("t-r3-dual-both", 1, message, { messageId: "session-workbench:qa:follow:qa-1:r3-dual-both" }),
+    assistantEntry("t-r3-dual-both", 2, "收到两张特殊备注"),
+  ] as any, "t-r3-dual-both");
+
+  assert.equal(turn.user.length, 2, "双侧 note 的内嵌开/闭标签均属字符串内容，真实两段围栏仍恰好解析为 2 个 userAction");
+  assert.deepEqual(turn.user.map(part => part.userAction?.cardId), ["c-1", "c-2"]);
+  assert.deepEqual(turn.user.map(part => part.userAction?.note), [trickyA, trickyB], "双侧 note 的闭/开标签、反引号、花括号、换行、转义引号逐字一致");
+  for (const part of turn.user) {
+    assert.equal(part.text ?? "", "", "真实两段围栏整体剥离，不得有截断尾巴/原始 XML 泄入正文");
+    assert.equal((part.text ?? "").includes("session-workbench-choices"), false);
+  }
+
+  const rendered = renderTurn(turn, cards);
+  const blocks = rendered.rounds[0]!.blocks;
+  const actions = blocks.filter(block => block.kind === "user_action");
+  assert.equal(actions.length, 2, "双侧特殊 note 也必须产出 2 个完整 user_action 块");
+  assert.deepEqual(actions.map(action => action.cardId), ["c-1", "c-2"]);
+  assert.deepEqual(actions.map(action => action.note), [trickyA, trickyB]);
+  assert.deepEqual(actions.map(action => action.actionLabel), ["确认并提交", "确认并提交"]);
+  assert.equal(blocks.some(block => block.kind === "text" && block.role === "user"), false, "纯双卡回执零用户正文块");
 });
