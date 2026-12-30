@@ -61,6 +61,12 @@ export interface SelectionMenuHooks {
    */
   selectionOffsetForMarkdown?(markdown: string): number | undefined;
   /**
+   * R256 r3 / S-01 residual: bind offsets by document-order hostIndex among the found selectable
+   * Markdown hosts, so repeated identical text blocks never collide on first-seen text. Preferred over
+   * the legacy text-keyed hook above. Missing/invalid => 0.
+   */
+  selectionOffsetForHost?(hostIndex: number, markdown: string): number | undefined;
+  /**
    * The private surface is unavailable, at most once per plugin load. A report made because
    * no selection host was found is released when one turns up again. A returned promise that
    * rejects means the report was not delivered: the next failure reports again.
@@ -195,7 +201,10 @@ function walkSubtree(root: NativeFiber): NativeFiber[] {
     const node = stack.pop()!;
     result.push(node);
     if (isHiddenOffscreen(node)) continue;
-    for (let child = node.child; child; child = child.sibling) stack.push(child);
+    // R256 r3: push siblings in reverse so they pop in natural document/render order (first child first).
+    const children: NativeFiber[] = [];
+    for (let child = node.child; child; child = child.sibling) children.push(child);
+    for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]!);
   }
   return result;
 }
@@ -293,15 +302,16 @@ function unwrapContextMenuHandler(handler: any): ((event: any) => void) | undefi
 
 type HostPatch = {
   key: object;
-  sync: (fiber: NativeFiber, select: (selection: SelectionQuote) => void) => boolean;
+  sync: (fiber: NativeFiber, select: (selection: SelectionQuote) => void, hostIndex: number) => boolean;
   cleanup: () => void;
 };
 
-function createSelectionHostPatch(fiber: NativeFiber, select: (selection: SelectionQuote) => void, notify: Notifier, hooks: SelectionMenuHooks): HostPatch | undefined {
+function createSelectionHostPatch(fiber: NativeFiber, select: (selection: SelectionQuote) => void, notify: Notifier, hooks: SelectionMenuHooks, hostIndex: number): HostPatch | undefined {
   const initialHost = selectionMenuHost(fiber);
   if (!initialHost) return;
   const key = initialHost.key;
   let currentFiber = fiber;
+  let currentHostIndex = hostIndex;
   let latestSelect = select;
   let baseProps: Props = {};
   let baseItems: any[] = [];
@@ -320,7 +330,9 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
     // an event that fails this check cannot be anchored, so tell the user
     // instead of leaving the tap without any effect.
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || typeof quote !== 'string' || !quote.trim() || quote.length !== end - start) { notify.invalidSelection(); return; }
-    const rawOffset = typeof hooks.selectionOffsetForMarkdown === 'function' ? hooks.selectionOffsetForMarkdown(String(baseProps.markdown ?? '')) : undefined;
+    const rawOffset = typeof hooks.selectionOffsetForHost === 'function'
+      ? hooks.selectionOffsetForHost(currentHostIndex, String(baseProps.markdown ?? ''))
+      : (typeof hooks.selectionOffsetForMarkdown === 'function' ? hooks.selectionOffsetForMarkdown(String(baseProps.markdown ?? '')) : undefined);
     const offset = typeof rawOffset === 'number' && Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
     latestSelect({ start: start + offset, end: end + offset, quote });
   };
@@ -372,9 +384,10 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
 
   return {
     key,
-    sync(nextFiber, nextSelect) {
+    sync(nextFiber, nextSelect, nextHostIndex) {
       latestSelect = nextSelect;
       currentFiber = nextFiber;
+      currentHostIndex = nextHostIndex;
       const liveCanonical = nextFiber.stateNode?.canonical;
       const propsChanged = liveCanonical ? liveCanonical.currentProps !== patchedCanonical : nextFiber.memoizedProps !== lastFiberProps;
       const markdownChanged = typeof nextFiber.memoizedProps?.markdown === 'string' && nextFiber.memoizedProps.markdown !== lastMarkdown;
@@ -420,17 +433,17 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
       syncFoundHost();
       const desiredKeys = new Set(desired.map(host => host.key));
       for (const [key, patch] of patches) if (!desiredKeys.has(key)) { patch.cleanup(); patches.delete(key); }
-      for (const { key, fiber } of desired) {
+      for (const [hostIndex, { key, fiber }] of desired.entries()) {
         const existing = patches.get(key);
         if (existing) {
-          if (!existing.sync(fiber, latestSelect)) {
+          if (!existing.sync(fiber, latestSelect, hostIndex)) {
             existing.cleanup(); patches.delete(key);
-            const replacement = createSelectionHostPatch(fiber, latestSelect, notify, hooks);
+            const replacement = createSelectionHostPatch(fiber, latestSelect, notify, hooks, hostIndex);
             if (replacement) patches.set(key, replacement);
             else notify.degraded('injection failed');
           }
         } else {
-          const created = createSelectionHostPatch(fiber, latestSelect, notify, hooks);
+          const created = createSelectionHostPatch(fiber, latestSelect, notify, hooks, hostIndex);
           if (created) patches.set(key, created);
           else notify.degraded('injection failed');
         }

@@ -298,4 +298,166 @@ describe("R256 r2 review hardening lightbox", () => {
       assertCleanStructure(r.toJSON());
     } finally { await unmountStructure(r); }
   });
+
+  test("R256-r3-R2-M1 真实父 state NativeHost P3：dragEnd 提交后父 currentIndex/uri 重渲染触发 resetKey 变化仍保留提交锁，尾随宏任务 momentumEnd 不再跳到4/5；新 dragBegin+拖动正常到4/5", async () => {
+    const nav = vi.fn();
+    function NativeHost({ initial = 1, total = 5 }: { initial?: number; total?: number }) {
+      const [idx, setIdx] = useState(initial);
+      const uri = `blob:https://paseo.local/r256r3-native-${idx}`;
+      return h(QaImageLightbox, {
+        uri, alt: `状态图${idx + 1}`, fileName: `state-${idx + 1}.png`, theme,
+        compact: true, platform: "ios", layout: { safeAreaInsets: { top: 59 } },
+        totalCount: total, currentIndex: idx,
+        prevUri: idx > 0 ? `blob:https://paseo.local/r256r3-native-${idx - 1}` : null,
+        nextUri: idx < total - 1 ? `blob:https://paseo.local/r256r3-native-${idx + 1}` : null,
+        prevAlt: idx > 0 ? `状态图${idx}` : undefined,
+        nextAlt: idx < total - 1 ? `状态图${idx + 2}` : undefined,
+        onNavigate: (delta: -1 | 1) => {
+          nav(delta);
+          setIdx(prev => Math.max(0, Math.min(total - 1, prev + delta)));
+        },
+        onClose: vi.fn(),
+      } as any);
+    }
+    const r = await renderStructure(h(NativeHost, { initial: 1, total: 5 }));
+    try {
+      const root = r.root;
+      const pager = () => one(root, "qa-image-lightbox-pager");
+      const counter = () => textOf(one(root, "qa-image-lightbox-counter-text"));
+      await act(async () => { pager().props.onLayout(layoutEvent(390, 844)); });
+      expect(counter()).toBe("2 / 5");
+      await act(async () => { pager().props.onScrollBeginDrag({ nativeEvent: { contentOffset: { x: 390, y: 0 } } }); });
+      await act(async () => {
+        pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 0, y: 0 } } });
+      });
+      await actFlush(16);
+      expect(nav.mock.calls.map(call => call[0])).toEqual([1]);
+      expect(counter(), "real parent state committed currentIndex 1→2 => 3/5").toBe("3 / 5");
+      // The parent render above changed resetKey; the trailing same-gesture momentumEnd still carries old x=780.
+      await act(async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        pager().props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 780, y: 0 } } });
+      });
+      await actFlush(8);
+      expect(nav.mock.calls.map(call => call[0]), "trailing momentumEnd consumed once even after resetKey effect ran").toEqual([1]);
+      expect(counter(), "must remain 3/5, never double-hop to 4/5").toBe("3 / 5");
+      // Next independent legal drag: fresh onScrollBeginDrag clears the latch; dragEnd commits 2→3 => 4/5.
+      await act(async () => { pager().props.onScrollBeginDrag({ nativeEvent: { contentOffset: { x: 390, y: 0 } } }); });
+      await act(async () => {
+        pager().props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 780, y: 0 }, velocity: { x: 0, y: 0 } } });
+      });
+      await actFlush(16);
+      expect(nav.mock.calls.map(call => call[0])).toEqual([1, 1]);
+      expect(counter()).toBe("4 / 5");
+      assertCleanStructure(r.toJSON());
+    } finally { await unmountStructure(r); }
+  });
+
+  test("R256-r3-R2-M2 真实父 state WebHost + 可控 rAF：首笔动画在途第二笔完整左拖到4/5、连续三笔左拖 1/5→4/5、首笔左拖+第二笔右拖回2/5；第二笔不被 resetKey effect 清掉", async () => {
+    let now = 2_000_000;
+    let rafSeq = 0;
+    const rafQueue = new Map<number, (ts: number) => void>();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.stubGlobal("requestAnimationFrame", (cb: (ts: number) => void) => { rafQueue.set(++rafSeq, cb); return rafSeq; });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { rafQueue.delete(id); });
+    const tick = async (ms: number) => {
+      now += ms;
+      const batch = [...rafQueue.entries()];
+      rafQueue.clear();
+      await act(async () => { for (const [, cb] of batch) cb(now); await flush(8); });
+    };
+    let nav = vi.fn();
+    function WebHost({ initial = 1, total = 5 }: { initial?: number; total?: number }) {
+      const [idx, setIdx] = useState(initial);
+      const uri = `blob:https://paseo.local/r256r3-web-${idx}`;
+      return h(QaImageLightbox, {
+        uri, alt: `网页图${idx + 1}`, fileName: `web-${idx + 1}.png`, theme,
+        compact: false, platform: "web", layout: { compact: false, platform: "web" },
+        totalCount: total, currentIndex: idx,
+        prevUri: idx > 0 ? `blob:https://paseo.local/r256r3-web-${idx - 1}` : null,
+        nextUri: idx < total - 1 ? `blob:https://paseo.local/r256r3-web-${idx + 1}` : null,
+        prevAlt: idx > 0 ? `网页图${idx}` : undefined,
+        nextAlt: idx < total - 1 ? `网页图${idx + 2}` : undefined,
+        onNavigate: (delta: -1 | 1) => {
+          nav(delta);
+          setIdx(prev => Math.max(0, Math.min(total - 1, prev + delta)));
+        },
+        onClose: vi.fn(),
+      } as any);
+    }
+    const run = async (scenario: "P6" | "triple-left" | "bidirectional") => {
+      nav = vi.fn();
+      rafQueue.clear();
+      now = 2_000_000 + (scenario === "P6" ? 0 : scenario === "triple-left" ? 100_000 : 200_000);
+      const initial = scenario === "triple-left" ? 0 : 1;
+      const r = await renderStructure(h(WebHost, { initial, total: 5 }));
+      try {
+        const root = r.root;
+        const stage = () => one(root, "qa-image-lightbox-stage");
+        const counter = () => textOf(one(root, "qa-image-lightbox-counter-text"));
+        const startDrag = async (fromX: number, toX: number) => {
+          await act(async () => {
+            stage().props.onStartShouldSetResponderCapture(responderEvent(fromX, 300));
+            expect(stage().props.onMoveShouldSetResponderCapture(responderEvent(toX, 300))).toBe(true);
+            stage().props.onResponderGrant(responderEvent(toX, 300));
+          });
+          // Let the real parent state commit (from flushPendingWebNav) run its resetKey effect BEFORE the move/release.
+          await actFlush(12);
+          await act(async () => { stage().props.onResponderMove(responderEvent(toX, 300)); });
+        };
+        const finishDrag = async (toX: number) => {
+          await act(async () => { stage().props.onResponderRelease(responderEvent(toX, 300)); });
+        };
+        if (scenario === "P6") {
+          expect(counter()).toBe("2 / 5");
+          // Gesture 1: left drag dx=-80 reaches threshold; release starts 220ms slide with pending +1.
+          await startDrag(400, 320);
+          await finishDrag(320);
+          expect(nav).toHaveBeenCalledTimes(0);
+          await tick(50);
+          // Gesture 2 starts 50ms later: full left drag dx=-100. Grant flushes gesture 1 -> parent commits 2→3 (3/5).
+          await startDrag(400, 300);
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1]);
+          expect(counter(), "flushed first gesture already moved real parent to 3/5 while second drag is active").toBe("3 / 5");
+          await finishDrag(300);
+          await tick(220);
+          await actFlush();
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1, 1]);
+          expect(counter(), "P6 second full left drag must commit normally to 4/5").toBe("4 / 5");
+        } else if (scenario === "triple-left") {
+          expect(counter()).toBe("1 / 5");
+          await startDrag(400, 320); await finishDrag(320);
+          await tick(50);
+          await startDrag(400, 300); await finishDrag(300);
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1]);
+          await tick(50);
+          await startDrag(400, 300); await finishDrag(300);
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1, 1]);
+          await tick(220);
+          await actFlush();
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1, 1, 1]);
+          expect(counter(), "three consecutive left drags 1/5 → 4/5").toBe("4 / 5");
+        } else {
+          expect(counter()).toBe("2 / 5");
+          // Gesture 1: left drag reaches threshold, pending +1 (2/5 → 3/5).
+          await startDrag(400, 320); await finishDrag(320);
+          await tick(50);
+          // Gesture 2: right drag dx=+100 after 50ms; flushes +1 then commits -1 back to 2/5.
+          await startDrag(300, 400);
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1]);
+          expect(counter()).toBe("3 / 5");
+          await finishDrag(400);
+          expect(rafQueue.size, "second right drag released with a real in-flight animation instead of being cleared").toBeGreaterThanOrEqual(1);
+          await tick(220);
+          await actFlush();
+          expect(nav.mock.calls.map(call => call[0])).toEqual([1, -1]);
+          expect(counter(), "first left then second right full drag returns to 2/5").toBe("2 / 5");
+        }
+        assertCleanStructure(r.toJSON());
+      } finally { await unmountStructure(r); }
+    };
+    await run("P6");
+    await run("triple-left");
+    await run("bidirectional");
+  });
 });

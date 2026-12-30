@@ -10,7 +10,7 @@ import { EditorModal } from './editor-modal.tsx';
 import { fontSizeOf } from './theme.ts';
 import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
 import { ChatAssistantBody } from '../chat/chat-assistant-body.tsx';
-import { splitChatAssistantBlocks } from '../../shared/chat-image-strip.ts';
+import { analyzeChatAssistantBody, type ChatAssistantBodyModel } from '../../shared/chat-image-strip.ts';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
@@ -47,18 +47,19 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     useSyncExternalStore(session.subscribe, () => session.revision);
     const viewRef = useRef<any>(null);
     const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
-    const markdownOffsetsRef = useRef<ReadonlyMap<string, number>>(new Map());
-    const markdownOffsets = useMemo(() => {
-      const offsets = new Map<string, number>();
+    // R256 r3 / O-01 residual + S-01 residual: parse the message ONCE, share the same analysis with
+    // ChatAssistantBody, and bind Markdown-host offsets by rendered host index (duplicate text safe).
+    const analysis = useMemo<ChatAssistantBodyModel>(() => {
       try {
-        for (const block of splitChatAssistantBlocks(props.item.data.text)) {
-          if (block.kind !== 'markdown' || block.text.trim().length === 0) continue;
-          if (!offsets.has(block.text)) offsets.set(block.text, block.startOffset);
-        }
-      } catch { /* rendering degrades to local offsets if parsing ever fails */ }
-      return offsets;
+        return analyzeChatAssistantBody(props.item.data.text);
+      } catch {
+        return { blocks: [{ kind: 'markdown', text: props.item.data.text, startOffset: 0 }], strip: { items: [], total: 0, countCapped: false } };
+      }
     }, [props.item.data.text]);
-    markdownOffsetsRef.current = markdownOffsets;
+    const markdownOffsetsRef = useRef<readonly number[]>([]);
+    const markdownHostOffsets: number[] = [];
+    for (const block of analysis.blocks) if (block.kind === 'markdown' && block.text.trim().length > 0) markdownHostOffsets.push(block.startOffset);
+    markdownOffsetsRef.current = markdownHostOffsets;
     const toast = useToast(), toastRef = useRef(toast); toastRef.current = toast;
     const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});    selectRef.current = selection => editor.openEditor(scope, {
       messageId: props.item.data.messageId, rowId: '',
@@ -72,7 +73,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
       if (!workspaceId) return;
       const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
       if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect, {
-        selectionOffsetForMarkdown: (markdown) => markdownOffsetsRef.current.get(markdown) ?? 0,
+        selectionOffsetForHost: (hostIndex) => markdownOffsetsRef.current[hostIndex] ?? 0,
         onInvalidSelection: () => toastRef.current.show(INVALID_SELECTION_HINT, { variant: 'warning' }),
         // The renderer console is not part of the host log; forward the one
         // degradation so it becomes visible there. A report that fails to
@@ -87,6 +88,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
         agentId={props.agentId}
         messageId={props.item.data.messageId}
         text={props.item.data.text}
+        precomputedAnalysis={analysis}
         hostId={props.host.id}
         theme={props.theme}
         topMargin={2}
@@ -100,6 +102,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
         agentId={props.agentId}
         messageId={props.item.data.messageId}
         text={props.item.data.text}
+        precomputedAnalysis={analysis}
         hostId={props.host.id}
         theme={props.theme}
         topMargin={2}

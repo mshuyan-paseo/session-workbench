@@ -632,27 +632,46 @@ export function QaImageLightbox({
     setNativeZoomScale(1);
     // When a committed delta flushed into a brand-new slide before this parent render arrived, keep that new
     // animation alive; it owns the track until its own commit. External/reset renders keep the old reset behavior.
-    if (!(!nativeMode && pendingWebNavRef.current !== null)) {
+    // R256 r3 / R2-M2: a second full Web drag can start BEFORE this parent render arrives. Its grant flushed the
+    // first gesture (causing this resetKey change) and then established the new active swipe/track offset; never
+    // clear that active gesture or cancel its in-flight hand-following track — only zoom/pan resets on this render.
+    const activeWebDrag = !nativeMode && swipeRef.current !== null;
+    const keepWebTrack = (!nativeMode && pendingWebNavRef.current !== null) || activeWebDrag;
+    if (!keepWebTrack) {
       cancelWebAnimation();
       setTrackOffset(0);
     }
-    committedDragEndRef.current = false;
+    // R256 r3 / R2-M1: do NOT clear committedDragEndRef here. The parent resetKey changes immediately after a
+    // zero-velocity dragEnd commits, while the same gesture's trailing momentumEnd is still queued; clearing the
+    // latch here caused a real-parent double hop. It is cleared only by a fresh pager dragBegin, by consuming that
+    // trailing momentumEnd, or by unmount/close cleanup below.
     if (pagerButtonPendingRef.current) {
       try { clearTimeout(pagerButtonPendingRef.current.timer); } catch { /* ignore */ }
       pagerButtonPendingRef.current = null;
     }
-    responderHandledSwipeRef.current = false;
-    dragRef.current = null;
-    swipeRef.current = null;
-    nativeSwipeRef.current = null;
-    nativeSwipeInvalidRef.current = false;
-    pointerStartRef.current = null;
+    if (!activeWebDrag) {
+      responderHandledSwipeRef.current = false;
+      dragRef.current = null;
+      swipeRef.current = null;
+      nativeSwipeRef.current = null;
+      nativeSwipeInvalidRef.current = false;
+      pointerStartRef.current = null;
+      draggedSinceLastPressRef.current = false;
+      lastDragMovedAtRef.current = null;
+      lastDragPointRef.current = null;
+      multiTouchGestureRef.current = false;
+    }
     lastTapAtRef.current = null;
-    draggedSinceLastPressRef.current = false;
-    lastDragMovedAtRef.current = null;
-    lastDragPointRef.current = null;
-    multiTouchGestureRef.current = false;
   }, [resetKey, resetNativeZoomTracking, cancelWebAnimation, setTrackOffset, nativeMode]);
+  // R256 r3: closing/unmounting the lightbox unconditionally releases committed gesture latch / pending handoff.
+  useEffect(() => () => {
+    committedDragEndRef.current = false;
+    pendingWebNavRef.current = null;
+    swipeRef.current = null;
+    dragRef.current = null;
+    pointerStartRef.current = null;
+    cancelWebAnimation();
+  }, [cancelWebAnimation]);
 
   // ---- R255 r2：Web 三槽轨道平滑翻页 / 原生外部分页器滚动提交与按钮动画 ----
   const finishPagerNavigation = useCallback((delta: -1 | 1) => {

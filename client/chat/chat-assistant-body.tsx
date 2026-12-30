@@ -31,6 +31,8 @@ export interface ChatAssistantBodyProps {
   /** Extra top margin for the pure-link strip beyond the body stack gap (defaults to 2 -> total ~8). */
   topMargin?: number;
   layout?: unknown;
+  /** R256 r3 / O-01 residual: native annotations may compute analyzeChatAssistantBody(text) once for both body + offsets. */
+  precomputedAnalysis?: ChatAssistantBodyModel;
 }
 
 interface InlineImageProps {
@@ -119,7 +121,7 @@ function InlineChatImage({ agentId, messageId, hostId, theme, galleryIndex, alt,
  *  - pure local raster links `[label](local.png)` stay in Markdown (blue links) and are collected below by
  *    ChatImageStrip into one horizontal thumbnail row; paths already rendered as inline images are excluded.
  */
-export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, compact, topMargin, layout }: ChatAssistantBodyProps) {
+export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, compact, topMargin, layout, precomputedAnalysis }: ChatAssistantBodyProps) {
   const dims = useViewportDims();
   let nativeOS = false;
   try { nativeOS = (ReactNative as any)?.Platform?.OS !== "web"; } catch { nativeOS = false; }
@@ -129,9 +131,10 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
   const effectiveCompact = compact ?? (nativeOS || layoutCompact || viewportWidth < 600);
   // O-01: one AST walk gives both split blocks and the precomputed pure-link strip extraction.
   const model = useMemo<ChatAssistantBodyModel>(() => {
+    if (precomputedAnalysis) return precomputedAnalysis;
     try { return analyzeChatAssistantBody(text); }
     catch { return { blocks: [{ kind: "markdown", text, startOffset: 0 }], strip: { items: [], total: 0, countCapped: false } }; }
-  }, [text]);
+  }, [text, precomputedAnalysis]);
   const blocks = model.blocks;
   const [preview, setPreview] = useState<{ image: LoadedQaImage; index: number } | null>(null);
   useEffect(() => { setPreview(null); }, [hostId, agentId, messageId, text]);

@@ -181,6 +181,32 @@ test("R256-r2-S01 原生多 Markdown 宿主选区偏移：split 记录精确 sta
   } finally { singleHandle?.cleanup(); }
 });
 
+test("R256-r3-S01 重复相同文本多宿主按文档渲染顺序 hostIndex 一一绑定偏移：同![一](a.png)同 两个“同”宿主分别映射全局0与12", () => {
+  const md = "同![一](a.png)同";
+  const blocks = splitChatAssistantBlocks(md) as any[];
+  const markdownBlocks = blocks.filter(block => block.kind === "markdown");
+  assert.equal(markdownBlocks.length, 2);
+  assert.deepEqual(markdownBlocks.map(block => block.text), ["同", "同"], "both hosts have identical Markdown text");
+  assert.deepEqual(markdownBlocks.map(block => block.startOffset), [0, 12], "second identical text host starts at global offset 12");
+  const offsetsByHost = markdownBlocks.map(block => block.startOffset);
+  const selected: Array<{ start: number; end: number; quote: string }> = [];
+  const { view, hosts } = multiHostView(markdownBlocks.map(block => ({ markdown: block.text, node: {} })));
+  const handle = attachSelectionMenu(view, selection => selected.push(selection), {
+    selectionOffsetForHost: (hostIndex: number) => offsetsByHost[hostIndex],
+  } as any);
+  try {
+    assert.ok(handle);
+    // Document order: first host is the leading "同" -> global 0..1.
+    hosts[0].currentProps.onContextMenuItemPress({ nativeEvent: { itemText: "批注", selection: { start: 0, end: 1 }, text: "同" } });
+    // Second host has the SAME "同" text but is the trailing one -> global 12..13, never colliding with first-seen offset 0.
+    hosts[1].currentProps.onContextMenuItemPress({ nativeEvent: { itemText: "批注", selection: { start: 0, end: 1 }, text: "同" } });
+    assert.deepEqual(selected, [
+      { start: 0, end: 1, quote: "同" },
+      { start: 12, end: 13, quote: "同" },
+    ]);
+  } finally { handle?.cleanup(); }
+});
+
 test("R256-r2-MF08 R208 A/B 对比脚本恢复由权威 fixture 原文计算的精确复制字符数断言（251），不再允许 >200 静默截断", () => {
   const source = readFileSync(resolve("tests/r208-web-strip-compare-browser.mjs"), "utf8");
   assert.equal(/copiedShell\.chars\s*>\s*200/.test(source), false, "lenient >200 assertion must be removed");
