@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.4（2026-12-30）
 
 ### R245-r2 跨机 max 独立终审（69dad215）F1+F2+F3+F4+O1 集中收口（父提交 `e00a5409` 普通追加 1 笔，同分支 `feat/sw-094-qa-image-parallel-and-mark`，版本保持 `0.9.2`，仅推功能分支）
 
