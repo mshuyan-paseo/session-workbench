@@ -3,12 +3,13 @@ import * as ReactNative from "react-native";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { chatMessageImageReadRpc, chatMessageTextHash } from "../../shared/chat-image-contract.ts";
+import { chatMessageImageReadRpc, chatMessageTextHash, chatSessionImagesListRpc } from "../../shared/chat-image-contract.ts";
 import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { chatStripOverflowLabel, extractChatStripImageCandidates, type ChatStripImageCandidate, type ChatStripImageExtraction } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
 import { chatStripImageCacheKey } from "./chat-image-cache-keys.ts";
+import { readChatMessageImageCompat } from "./chat-image-rpc-compat.ts";
 
 // Older hosts / partial RN mocks may expose getters that throw on namespace property access.
 let RNImage: any; let RNModal: any; let rnUseWindowDimensions: any;
@@ -63,9 +64,16 @@ function StripTile({ agentId, messageId, textHash, hostId, theme, compact, candi
   const rpc = useRpc(chatMessageImageReadRpc);
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
+  const listRpc = useRpc(chatSessionImagesListRpc);
+  const listRpcRef = useRef(listRpc);
+  listRpcRef.current = listRpc;
   const label = candidate.alt.trim() || "图片";
   const key = stripKey(hostId, agentId, messageId, candidate.index, textHash);
-  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, messageId, index: candidate.index, textHash }));
+  const state = useCachedSecureImage(key, label, () => readChatMessageImageCompat({
+    hostId, agentId, messageId, index: candidate.index, textHash,
+    oldReadRpc: input => rpcRef.current(input),
+    listRpc: input => listRpcRef.current(input),
+  }));
   const c = theme.colors;
   const width = compact ? 72 : 88;
   const height = compact ? 56 : 64;

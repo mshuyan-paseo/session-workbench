@@ -62,6 +62,8 @@ export interface ChatSessionGalleryHandlerOptions {
   maxCachedAgents?: number;
   /** Bounded metadata cache character budget; defaults to 2 MiB chars. */
   maxCachedChars?: number;
+  /** R4-B5 internal test seam for deterministic 64-bit hash-collision simulation; default chatMessageTextHash. */
+  hashText?: (text: string) => string;
 }
 
 export interface ChatSessionGalleryHandlers {
@@ -82,6 +84,10 @@ interface GalleryIndex {
   truncated: boolean;
   /** True only when scanTimeline reached the proven history end (truncated may still be true for the 200-item cap). */
   complete: boolean;
+  /** R4-B5: `(messageId \0 textHash)` keys whose colliding hash maps to two DIFFERENT raw assistant bodies. Never public, never text. */
+  readonly ambiguousLocatorHashes: ReadonlySet<string>;
+  /** R4-B5: legacy-client locators with >=2 distinct bodies where at least one body has no eligible image. */
+  readonly ambiguousLegacyLocators: ReadonlySet<string>;
 }
 
 interface CachedIndex {
@@ -184,18 +190,35 @@ function normalizeUserImages(rawImages: unknown): ValidUploadedImage[] {
   return valid;
 }
 
-function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<GalleryIndex, "items" | "truncated"> {
+function buildGalleryIndexFromEntries(
+  entries: readonly unknown[],
+  hashText: (text: string) => string = chatMessageTextHash,
+): Pick<GalleryIndex, "items" | "truncated" | "ambiguousLocatorHashes" | "ambiguousLegacyLocators"> {
   const all: InternalGalleryItem[] = [];
   let perMessageTruncated = false;
+  // R4-B5: transient stack-only collision detectors. Raw bodies live only inside this function call;
+  // neither map is ever stored on GalleryIndex or exposed through public list/read outputs.
+  const seenTextByLocatorHash = new Map<string, string>();
+  const ambiguousLocatorHashes = new Set<string>();
+  const seenBodiesByLocator = new Map<string, Map<string, boolean>>();
   for (const rawEntry of entries) {
     const entry = rawEntry as { item?: any } | null;
     const item = entry?.item;
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     if (item.type === "assistant_message") {
       if (!validLocator(item.messageId) || typeof item.text !== "string" || item.text.length === 0) continue;
-      let extracted;
-      try { extracted = extractChatGalleryAssistantCandidates(item.text); } catch { continue; }
-      const textHash = chatMessageTextHash(item.text);
+      const textHash = hashText(item.text);
+      const locatorHashKey = `${item.messageId}\u0000${textHash}`;
+      const seenText = seenTextByLocatorHash.get(locatorHashKey);
+      if (seenText === undefined) seenTextByLocatorHash.set(locatorHashKey, item.text);
+      else if (seenText !== item.text) ambiguousLocatorHashes.add(locatorHashKey);
+      let extracted: ReturnType<typeof extractChatGalleryAssistantCandidates> | null = null;
+      try { extracted = extractChatGalleryAssistantCandidates(item.text); } catch { extracted = null; }
+      const hasEligibleImage = extracted !== null && extracted.items.some(candidate => isLocalRasterPath(candidate.destination));
+      let bodies = seenBodiesByLocator.get(item.messageId);
+      if (!bodies) { bodies = new Map<string, boolean>(); seenBodiesByLocator.set(item.messageId, bodies); }
+      bodies.set(item.text, hasEligibleImage);
+      if (extracted === null) continue;
       for (const candidate of extracted.items) {
         // candidate.destination is already decoded exactly once by the shared recognizer.
         if (!isLocalRasterPath(candidate.destination)) continue;
@@ -240,7 +263,14 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
     keptItems = all.slice(all.length - CHAT_SESSION_GALLERY_MAX_ITEMS);
     truncated = true;
   }
-  return { items: keptItems, truncated };
+  const ambiguousLegacyLocators = new Set<string>();
+  for (const [locator, bodies] of seenBodiesByLocator) {
+    if (bodies.size < 2) continue;
+    for (const hasEligibleImage of bodies.values()) {
+      if (!hasEligibleImage) { ambiguousLegacyLocators.add(locator); break; }
+    }
+  }
+  return { items: keptItems, truncated, ambiguousLocatorHashes, ambiguousLegacyLocators };
 }
 
 function indexChars(index: GalleryIndex): number {
@@ -248,6 +278,8 @@ function indexChars(index: GalleryIndex): number {
   for (const entry of index.items) {
     total += JSON.stringify(entry.item).length + entry.path.length + 64;
   }
+  for (const key of index.ambiguousLocatorHashes) total += key.length + 16;
+  for (const key of index.ambiguousLegacyLocators) total += key.length + 16;
   return total;
 }
 
@@ -257,6 +289,7 @@ function publicItemsOf(index: GalleryIndex): ChatSessionGalleryItem[] {
 
 export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHandlerOptions): ChatSessionGalleryHandlers {
   const trustedHome = options.trustedImageHome ?? homedir();
+  const hashText = options.hashText ?? chatMessageTextHash;
   const maxPages = options.maxPages ?? 200;
   const maxEntries = options.maxEntries ?? 20_000;
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
@@ -341,8 +374,14 @@ export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHand
     } else {
       incompleteThrottle.recovered("session-gallery:index-budget", "[chat-gallery] 整场相册清单权威扫描已恢复");
     }
-    const built = buildGalleryIndexFromEntries(scan.entries);
-    return { items: built.items, truncated: built.truncated || !scan.complete, complete: scan.complete };
+    const built = buildGalleryIndexFromEntries(scan.entries, hashText);
+    return {
+      items: built.items,
+      truncated: built.truncated || !scan.complete,
+      complete: scan.complete,
+      ambiguousLocatorHashes: built.ambiguousLocatorHashes,
+      ambiguousLegacyLocators: built.ambiguousLegacyLocators,
+    };
   };
 
   const readIndexShared = (paseo: any, agentId: string): Promise<GalleryIndex | null> => {
@@ -399,12 +438,22 @@ export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHand
           entry.item.kind === "assistant" && entry.item.messageId === input.locator,
         );
         if (input.textHash !== undefined) {
+          // R4-B5: a colliding hash that maps to two DIFFERENT raw bodies (even if both cite the
+          // exact same target image, or one has no image at all) is always fail-closed.
+          if (index.ambiguousLocatorHashes.has(`${input.locator}\u0000${input.textHash}`)) return NOT_FOUND;
           // R258: exact (locator, textHash) lookup; only same-hash entries are considered, so the
           // other reused `step-67` message never participates in ambiguity or target resolution.
           matches = locatorEntries.filter(entry =>
             entry.item.kind === "assistant" && entry.item.textHash === input.textHash && entry.item.index === input.index,
           );
         } else {
+          // R4-B5: legacy clients omit textHash. Any same-locator image-less divergent body, or any
+          // colliding-hash divergent body belonging to this locator, fails closed.
+          if (index.ambiguousLegacyLocators.has(input.locator)) return NOT_FOUND;
+          const locatorHashPrefix = `${input.locator}\u0000`;
+          for (const key of index.ambiguousLocatorHashes) {
+            if (key.startsWith(locatorHashPrefix)) return NOT_FOUND;
+          }
           // Legacy clients omit textHash. If the locator has multiple distinct bodies, fail closed
           // rather than silently reading an old reused-id image; the only safe legacy case is when
           // every distinct body resolves the requested index to the exact same target (existing

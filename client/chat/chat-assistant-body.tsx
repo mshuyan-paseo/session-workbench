@@ -4,13 +4,14 @@ import { Pressable, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Markdown } from "@getpaseo/plugin/client/ui";
-import { chatMessageTextHash, chatSessionImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { chatMessageTextHash, chatSessionImageReadRpc, chatSessionImagesListRpc } from "../../shared/chat-image-contract.ts";
 import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { analyzeChatAssistantBody, type ChatAssistantBodyModel } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
 import { ChatGalleryLightbox } from "./chat-gallery-lightbox.tsx";
 import { ChatImageStrip } from "./image-strip.tsx";
 import { chatInlineImageCacheKey } from "./chat-image-cache-keys.ts";
+import { readChatSessionAssistantImageCompat } from "./chat-image-rpc-compat.ts";
 
 // Same graceful getter pattern as image-strip.tsx: partial host/test RN namespaces never crash rendering.
 let RNImage: any; let RNModal: any; let rnUseWindowDimensions: any;
@@ -54,12 +55,19 @@ function InlineChatImage({ agentId, messageId, textHash, hostId, theme, galleryI
   const rpc = useRpc(chatSessionImageReadRpc);
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
+  const listRpc = useRpc(chatSessionImagesListRpc);
+  const listRpcRef = useRef(listRpc);
+  listRpcRef.current = listRpc;
   const c = theme.colors;
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const label = alt.trim() || fileName.trim() || "图片";
   const key = chatInlineImageCacheKey(hostId, agentId, messageId, galleryIndex, textHash);
-  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, kind: "assistant", locator: messageId, index: galleryIndex, textHash }));
+  const state = useCachedSecureImage(key, label, () => readChatSessionAssistantImageCompat({
+    hostId, agentId, locator: messageId, index: galleryIndex, textHash,
+    readRpc: input => rpcRef.current(input),
+    listRpc: input => listRpcRef.current(input),
+  }));
   const [aspectRatio, setAspectRatio] = useState<number>(4 / 3);
   const frameStyle: any = {
     width: "100%", maxWidth: "100%", aspectRatio, marginVertical: 4, borderRadius: 12, borderWidth: 1,

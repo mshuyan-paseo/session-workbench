@@ -11,6 +11,7 @@ import {
 import { type LoadedQaImage, peekCachedQaImageUri, prefetchSecureImage, useCachedNeighborImage, useCachedSecureImage, useQaImageCacheVersion } from "../qa/qa-image.tsx";
 import { QaImageLightbox, lightboxErrorMessage, type QaImageFilmstripItem } from "../qa/qa-image-lightbox.tsx";
 import { chatGalleryUserImageCacheKey, chatInlineImageCacheKey, chatStripImageCacheKey } from "./chat-image-cache-keys.ts";
+import { markHostTextHashSupport, readChatMessageImageCompat, readChatSessionAssistantImageCompat } from "./chat-image-rpc-compat.ts";
 
 /**
  * R251 主聊天整场相册控制器（职责单一，不撑大 image-strip.tsx）：
@@ -158,6 +159,12 @@ export function ChatGalleryLightbox({
           setItems([]);
           return;
         }
+        // R4-B4: a valid list response with assistant entries is authoritative for host capability;
+        // any item carrying a valid textHash marks the host new (never downgrade), all lacking it marks legacy.
+        const assistantItems = parsed.items.filter(item => item.kind === "assistant");
+        if (assistantItems.length > 0) {
+          markHostTextHashSupport(hostId, assistantItems.some(item => item.kind === "assistant" && typeof item.textHash === "string"));
+        }
         setItems(parsed.items);
         const matched = findAssistantGalleryIndex(parsed.items, messageId, initialIndex, initialMatch, textHash);
         if (matched >= 0) setCurrentIndex(matched);
@@ -166,7 +173,7 @@ export function ChatGalleryLightbox({
       }
     })();
     return () => { cancelled = true; };
-  }, [agentId, messageId, initialIndex, initialMatch, textHash]);
+  }, [hostId, agentId, messageId, initialIndex, initialMatch, textHash]);
 
   const slides = useMemo<GallerySlide[]>(() => {
     if (!items) return [];
@@ -229,19 +236,29 @@ export function ChatGalleryLightbox({
       const itemTextHash = typeof item.textHash === "string" && item.textHash.length > 0
         ? item.textHash
         : (item.messageId === messageId ? textHash : undefined);
-      return readRpcRef.current({
-        agentId, kind: "assistant", locator: item.messageId, index: item.index,
-        ...(itemTextHash !== undefined && itemTextHash.length > 0 ? { textHash: itemTextHash } : {}),
+      return readChatSessionAssistantImageCompat({
+        hostId, agentId, locator: item.messageId, index: item.index, textHash: itemTextHash,
+        readRpc: input => readRpcRef.current(input),
+        listRpc: input => listRpcRef.current(input),
       });
     }
     return readRpcRef.current({ agentId, kind: "user", locator: item.messageId, index: item.index });
-  }, [agentId, messageId, textHash]);
+  }, [hostId, agentId, messageId, textHash]);
 
   const readActive = () => {
     if (multiActive) return readSlide(activeItem);
-    const hashField = textHash !== undefined && textHash.length > 0 ? { textHash } : {};
-    if (initialMatch === "gallery") return readRpcRef.current({ agentId, kind: "assistant", locator: messageId, index: initialIndex, ...hashField });
-    return oldReadRpcRef.current({ agentId, messageId, index: initialIndex, ...hashField });
+    if (initialMatch === "gallery") {
+      return readChatSessionAssistantImageCompat({
+        hostId, agentId, locator: messageId, index: initialIndex, textHash,
+        readRpc: input => readRpcRef.current(input),
+        listRpc: input => listRpcRef.current(input),
+      });
+    }
+    return readChatMessageImageCompat({
+      hostId, agentId, messageId, index: initialIndex, textHash,
+      oldReadRpc: input => oldReadRpcRef.current(input),
+      listRpc: input => listRpcRef.current(input),
+    });
   };
   const imageState = useCachedSecureImage(activeSlide.key, activeSlide.alt, readActive);
   // R255 r2：±1 相邻图只读订阅同一有限缓存（既有预载已发起），零额外 RPC/零新增 pin，未就绪 → undefined → 轻量加载占位。

@@ -286,9 +286,18 @@ test("R257-r4-B5 UNC 与 LaTeX 区分：单反斜杠仅完整 UNC/非数学上�
   assert.equal(sanitizeLinkVisibleText(String.raw`$\alpha\beta$ 公式`), String.raw`$\alpha\beta$ 公式`);
   assert.equal(sanitizeVisiblePathTokens(String.raw`前 $x \alpha\beta$ 后`), String.raw`前 $x \alpha\beta$ 后`);
 
-  // Full UNC (>=3 segments) and double-backslash forms still sanitize.
+  // R4-B1 / R257 r5: R4 独立终审纠正了旧的多段猜测；真实 UNC 以源码双反斜杠起手，直接双反斜杠与
+  // Markdown 源码 `[\\server\share\target](C:/x/b.png)` 均安全清洗（纯目录/无扩展名 → 图片，零 server/share 泄漏），
+  // `\alpha\beta\gamma` 等单反斜杠 LaTeX 三链不再被误伤。单前导带明确扩展名的既有兼容仍保留。
   assert.equal(sanitizeVisiblePathTokens(String.raw`\server\share\secret.png`), "secret.png");
-  assert.equal(sanitizeVisiblePathTokens(String.raw`\server\share\target`), "target");
+  assert.equal(sanitizeVisiblePathTokens(String.raw`\\server\share\target`), "图片", "直接双反斜杠无扩展名 UNC → 图片（零主机/共享/目录名泄漏）");
+  assert.equal(sanitizeVisiblePathTokens(String.raw`\alpha\beta\gamma`), String.raw`\alpha\beta\gamma`, "单反斜杠 LaTeX 三链零误伤");
+  const uncTargetMd = String.raw`[\\server\share\target](C:/x/b.png)`;
+  const uncTargetOut = render(uncTargetMd);
+  assert.equal(uncTargetOut.text, "图片", "Markdown 源码双反斜杠 UNC 链接正文安全清洗");
+  for (const bad of ["server", "share", "target"]) assert.equal(uncTargetOut.text.includes(bad), false, `不得泄漏 ${bad}: ${uncTargetOut.text}`);
+  assert.deepEqual(uncTargetOut.sources.map(targetOf), ["C:/x/b.png"]);
+  assert.deepEqual(extractChatStripImageCandidates(uncTargetMd).items.map(i => [i.destination, i.alt]), [["C:/x/b.png", "图片"]]);
   assert.equal(sanitizeVisiblePathTokens(String.raw`\\server\share\secret.png`), "secret.png");
   assert.equal(sanitizeVisiblePathTokens(String.raw`\\\\server\share\secret.png`), "secret.png");
   assert.equal(sanitizeVisiblePathTokens(String.raw`\alpha\beta.png`), "beta.png", "明确带扩展名且非数学上下文的单前导串按 UNC 清洗");

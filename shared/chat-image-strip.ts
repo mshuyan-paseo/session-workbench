@@ -90,6 +90,36 @@ function safeVisiblePathBasename(token: string): string {
 }
 
 /**
+ * R257 r5 / R4-B1: mdast decodes CommonMark escapes in text/alt leaves. A real UNC path authored in
+ * Markdown starts with a source `\\host\share…` pair, which mdast hands to us as a single `\host\…`;
+ * feeding that to the sanitizer would make it indistinguishable from a LaTeX command chain. Restore
+ * ONLY source runs of exactly two leading backslashes followed by `host\` into a double leading
+ * backslash before sanitizing. Source `\\\\` already unescapes to `\\`, inlineCode/raw HTML carry raw
+ * backslashes, and source single-backslash LaTeX (`\alpha\beta\gamma`) is never touched.
+ */
+export function preserveSourceUncDoubleBackslash(rawSlice: string, unescapedText: string): string {
+  if (typeof rawSlice !== "string" || typeof unescapedText !== "string" || unescapedText.length === 0) return unescapedText;
+  if (!rawSlice.includes("\\\\")) return unescapedText;
+  const sourceUncPair = /(?<!\\)\\\\([A-Za-z0-9._-]+)\\(?!\\)/g;
+  let out = unescapedText;
+  let searchFrom = 0;
+  let match: RegExpExecArray | null;
+  while ((match = sourceUncPair.exec(rawSlice)) !== null) {
+    const host = match[1]!;
+    const singleLeading = `\\${host}\\`;
+    const at = out.indexOf(singleLeading, searchFrom);
+    if (at < 0) continue;
+    if (at > 0 && out[at - 1] === "\\") {
+      searchFrom = at + singleLeading.length;
+      continue;
+    }
+    out = `${out.slice(0, at)}\\\\${host}\\${out.slice(at + singleLeading.length)}`;
+    searchFrom = at + singleLeading.length + 1;
+  }
+  return out;
+}
+
+/**
  * R257 r3 / R2-B1+B2: deterministic protocol-first single-pass lexer for visible path tokens.
  *
  * Priority (first match wins, whole token consumed once):
@@ -118,6 +148,20 @@ const UNC_SINGLE_TOKEN_RE = /\\[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？�
 const HOME_TOKEN_RE = /~\/[^\s<>()[\]"'，。；：！？（）【】、]+/y;
 const POSIX_TOKEN_RE = /\/+(?:[^\s<>()[\]"'，。；：！？（）【】、/]+\/)+[^\s<>()[\]"'，。；：！？（）【】、/]+/y;
 const CHINESE_PUNCTUATION = "，。；：！？（）【】、";
+const SAFE_FILE_EXT_RE = /[^.\s\\/]\.[A-Za-z][A-Za-z0-9]{0,7}$/;
+const PROSE_BOUNDARY_WORDS = new Set([
+  "and", "or", "but", "nor", "yet", "so", "is", "are", "was", "were", "be", "been", "being",
+  "has", "have", "had", "do", "does", "did", "can", "could", "will", "would", "shall", "should",
+  "may", "might", "must", "here", "there", "where", "when", "while", "which", "that", "this",
+  "these", "those", "who", "whom", "whose", "to", "for", "of", "in", "on", "at", "by", "with",
+  "from", "into", "onto", "upon", "about", "after", "before", "between", "through", "during",
+  "under", "over", "above", "below", "as", "if", "then", "than", "not", "no", "yes", "see", "now",
+  "also", "only", "just", "very", "too", "either", "neither", "the", "a", "an",
+]);
+const PROSE_SLASH_PAIRS = new Set([
+  "and/or", "or/and", "either/or", "yes/no", "true/false", "on/off", "in/out", "up/down",
+  "read/write", "if/else",
+]);
 
 function isUriTerminator(ch: string): boolean {
   return /\s/.test(ch) || ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`" || ch === "]" || ch === ")" || CHINESE_PUNCTUATION.includes(ch);
@@ -167,6 +211,11 @@ function isSpacedPathStopChar(ch: string): boolean {
   return CHINESE_PUNCTUATION.includes(ch);
 }
 
+/** Inside an already-accepted path segment dots belong to filenames/extensions (a.png, a.tar.gz). */
+function isSpacedPathSegmentStopChar(ch: string): boolean {
+  return ch !== "." && isSpacedPathStopChar(ch);
+}
+
 /** Does a new absolute path start at `index`? Used to stop spaced-directory continuation. */
 function startsNewAbsolutePath(text: string, index: number): boolean {
   if (index < 0 || index >= text.length) return false;
@@ -179,86 +228,238 @@ function startsNewAbsolutePath(text: string, index: number): boolean {
   return false;
 }
 
+const ASCII_PATH_WORD_CHAR_RE = /[A-Za-z0-9._-]/;
+const ASCII_DIRECTORY_WORD_RE = /^[A-Za-z0-9._-]+$/;
+
+function isProseBoundaryWord(word: string): boolean {
+  return PROSE_BOUNDARY_WORDS.has(word.toLowerCase());
+}
+
+function isArchSuffixAt(text: string, index: number): number {
+  const match = /^\((?:x86|x64|arm64)\)/i.exec(text.slice(index));
+  return match ? match[0].length : 0;
+}
+
 /**
- * R3-B4: after a local path prefix matched up to a space, swallow only space-connected directory
- * text that still leads to a real path separator (`\` or `/`), never crossing a newline, quote,
- * bracket, sentence punctuation, or the start of another absolute path. Returns the index just
- * after the separator, or -1 when no continuation belongs to this path.
+ * R257 r5 / R4-B2+B3 Rule B: after a local path prefix matched up to a space, accept only
+ * space-connected directory words that lead to a separator of the SAME style as the path, never
+ * crossing a newline/punctuation/new absolute path/non-local URI/prose boundary word/slash phrase.
+ * Returns the index just after the accepted same-style separator, or -1.
  */
-function scanSpacedPathContinuation(text: string, spaceStart: number): number {
+function scanSpacedPathContinuation(text: string, spaceStart: number, sepStyle: "backslash" | "slash"): number {
   const len = text.length;
-  let p = spaceStart;
-  while (p < len && (text[p] === " " || text[p] === "\t")) p += 1;
-  if (p >= len) return -1;
-  if (text[p] === "\n" || text[p] === "\r") return -1;
-  if (startsNewAbsolutePath(text, p)) return -1;
-  let q = p;
+  let q = spaceStart;
+  while (q < len && (text[q] === " " || text[q] === "\t")) q += 1;
+  if (q >= len || text[q] === "\n" || text[q] === "\r") return -1;
+  if (startsNewAbsolutePath(text, q) || matchNonLocalUriLength(text, q) > 0) return -1;
+  let wordStart = q;
   while (q < len) {
     const ch = text[q]!;
     if (ch === "\n" || ch === "\r") return -1;
-    if (ch === "\\" || ch === "/") return q + 1;
+    if (ch === "\\" || ch === "/") {
+      const left = text.slice(wordStart, q);
+      if (left.length === 0 || isProseBoundaryWord(left)) return -1;
+      if (ch === "/") {
+        let rightEnd = q + 1;
+        while (rightEnd < len && /[A-Za-z]/.test(text[rightEnd]!)) rightEnd += 1;
+        const right = text.slice(q + 1, rightEnd);
+        if (PROSE_SLASH_PAIRS.has(`${left}/${right}`.toLowerCase()) || PROSE_BOUNDARY_WORDS.has(left.toLowerCase())) return -1;
+      }
+      const separatorChar = sepStyle === "backslash" ? "\\" : "/";
+      if (ch !== separatorChar) return -1;
+      return q + 1;
+    }
     if (ch === " " || ch === "\t") {
+      const word = text.slice(wordStart, q);
+      if (word.length === 0 || isProseBoundaryWord(word)) return -1;
       let n = q;
       while (n < len && (text[n] === " " || text[n] === "\t")) n += 1;
-      if (n >= len) return -1;
-      if (text[n] === "\n" || text[n] === "\r") return -1;
-      if (startsNewAbsolutePath(text, n)) return -1;
+      if (n >= len || text[n] === "\n" || text[n] === "\r") return -1;
+      if (startsNewAbsolutePath(text, n) || matchNonLocalUriLength(text, n) > 0) return -1;
       q = n;
+      wordStart = q;
       continue;
     }
-    if (isSpacedPathStopChar(ch)) return -1;
+    if (ch === "(") {
+      const archLen = isArchSuffixAt(text, q);
+      if (archLen <= 0) return -1;
+      q += archLen;
+      continue;
+    }
+    if (!ASCII_PATH_WORD_CHAR_RE.test(ch) || isSpacedPathStopChar(ch)) return -1;
     q += 1;
   }
   return -1;
 }
 
-/** Extend a bare local path token across spaced directory segments; the final filename stops at space. */
-function extendSpacedLocalPathEnd(text: string, initialEnd: number): number {
-  let end = initialEnd;
-  while (end < text.length && (text[end] === " " || text[end] === "\t")) {
-    const extended = scanSpacedPathContinuation(text, end);
-    if (extended <= end) break;
-    end = extended;
-    while (end < text.length) {
-      const ch = text[end]!;
-      if (ch === " " || ch === "\t" || isSpacedPathStopChar(ch)) break;
-      end += 1;
+/**
+ * R4-B3 Rule C: no same-style separator follows, but a spaced filename tail may end with a clear
+ * file extension (e.g. `/home/alice/a one.png`). Look ahead at most 3 space-separated plain ASCII
+ * words (never containing / or \, boundary words, punctuation, new paths/non-local URIs or CJK);
+ * consume through the first extension word and stop immediately.
+ */
+function scanSpacedFileNameTail(text: string, spaceStart: number): number {
+  const len = text.length;
+  let p = spaceStart;
+  for (let examined = 0; examined < 3; examined += 1) {
+    let q = p;
+    while (q < len && (text[q] === " " || text[q] === "\t")) q += 1;
+    if (q >= len || text[q] === "\n" || text[q] === "\r") return -1;
+    if (startsNewAbsolutePath(text, q) || matchNonLocalUriLength(text, q) > 0) return -1;
+    let wordEnd = q;
+    while (wordEnd < len && !/\s/.test(text[wordEnd]!)) {
+      if (!ASCII_PATH_WORD_CHAR_RE.test(text[wordEnd]!)) return -1;
+      wordEnd += 1;
     }
+    const word = text.slice(q, wordEnd);
+    if (word.length === 0 || isProseBoundaryWord(word)) return -1;
+    if (SAFE_FILE_EXT_RE.test(word)) return wordEnd;
+    p = wordEnd;
+  }
+  return -1;
+}
+
+/**
+ * R4-B2 Rule D: after a pure directory path (no extension, no further separator), consume at most
+ * 3 plain ASCII directory continuation words (or `(x86)`/`(x64)`/`(arm64)` architecture suffixes),
+ * never boundary words, CJK explanations, punctuation, new absolute paths or non-local URIs.
+ */
+function scanSpacedDirectoryTail(text: string, spaceStart: number): number {
+  const len = text.length;
+  let p = spaceStart;
+  let end = spaceStart;
+  let consumed = 0;
+  while (consumed < 3) {
+    let q = p;
+    while (q < len && (text[q] === " " || text[q] === "\t")) q += 1;
+    if (q >= len || text[q] === "\n" || text[q] === "\r") break;
+    if (startsNewAbsolutePath(text, q) || matchNonLocalUriLength(text, q) > 0) break;
+    let wordEnd = q;
+    const archLen = isArchSuffixAt(text, q);
+    if (archLen > 0) {
+      wordEnd = q + archLen;
+      if (wordEnd < len && !/\s/.test(text[wordEnd]!)) break;
+    } else {
+      while (wordEnd < len && ASCII_PATH_WORD_CHAR_RE.test(text[wordEnd]!)) wordEnd += 1;
+      if (wordEnd === q) break;
+      if (wordEnd < len && !/\s/.test(text[wordEnd]!)) break;
+      const word = text.slice(q, wordEnd);
+      if (!ASCII_DIRECTORY_WORD_RE.test(word) || isProseBoundaryWord(word)) break;
+    }
+    end = wordEnd;
+    consumed += 1;
+    p = wordEnd;
+  }
+  return consumed > 0 ? end : -1;
+}
+
+function tokenEndsWithSafeFileExtension(text: string, tokenStart: number, end: number): boolean {
+  const safe = safeVisiblePathBasename(text.slice(tokenStart, end));
+  return safe.length > 0 && SAFE_FILE_EXT_RE.test(safe);
+}
+
+/**
+ * R257 r5 / R4-B2+B3 unified spaced local path extension:
+ *  A. an already-extended file token stops immediately (never swallows following prose/and/or/paths);
+ *  B. same-style-separator directory continuation consumes following path segments until a file ext;
+ *  C. a spaced filename tail ending in a clear extension is consumed and stops immediately;
+ *  D. a pure spaced directory consumes at most 3 ASCII directory/arch words, then stops.
+ */
+function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: number, sepStyle: "backslash" | "slash"): number {
+  let end = initialEnd;
+  if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return end;
+  const len = text.length;
+  while (end < len && (text[end] === " " || text[end] === "\t")) {
+    const spaceStart = end;
+    const afterSeparator = scanSpacedPathContinuation(text, spaceStart, sepStyle);
+    if (afterSeparator > end) {
+      end = afterSeparator;
+      while (end < len) {
+        const ch = text[end]!;
+        if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || isSpacedPathSegmentStopChar(ch)) break;
+        end += 1;
+      }
+      if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return end;
+      continue;
+    }
+    const fileTailEnd = scanSpacedFileNameTail(text, spaceStart);
+    if (fileTailEnd > end) return fileTailEnd;
+    const directoryTailEnd = scanSpacedDirectoryTail(text, spaceStart);
+    if (directoryTailEnd > end) return directoryTailEnd;
+    break;
   }
   return end;
 }
 
-/** R3-B5: inside `$...$` / `$$...$$` math context on the same line? */
-function isInsideDollarMathContext(text: string, index: number): boolean {
-  const len = text.length;
-  let lineStart = index;
-  while (lineStart > 0 && text[lineStart - 1] !== "\n" && text[lineStart - 1] !== "\r") lineStart -= 1;
-  let before = -1;
-  for (let k = index - 1; k >= lineStart; k -= 1) {
-    if (text[k] === "$") { before = k; break; }
+function isEscapedByBackslashes(text: string, index: number, lineStart: number): boolean {
+  let run = 0;
+  for (let k = index - 1; k >= lineStart && text[k] === "\\"; k -= 1) run += 1;
+  return run % 2 === 1;
+}
+
+/** R4-B1: inside `\(...\)` / `\[...\]` math context on the same line? */
+function isInsideSlashMathOnLine(text: string, index: number, lineStart: number, lineEnd: number): boolean {
+  const stack: Array<{ closer: ")" | "]"; start: number }> = [];
+  let k = lineStart;
+  while (k < lineEnd) {
+    if (text[k] !== "\\") { k += 1; continue; }
+    let run = 1;
+    while (k + run < lineEnd && text[k + run] === "\\") run += 1;
+    if (run % 2 === 1 && k + run < lineEnd) {
+      const next = text[k + run]!;
+      if (next === "(" || next === "[") {
+        stack.push({ closer: next === "(" ? ")" : "]", start: k });
+      } else if (next === ")" || next === "]") {
+        const top = stack[stack.length - 1];
+        if (top && top.closer === next) {
+          stack.pop();
+          const rangeEnd = k + run + 1;
+          if (index >= top.start && index < rangeEnd) return true;
+        }
+      }
+    }
+    k += run;
   }
-  if (before < 0) return false;
-  let lineEnd = index;
-  while (lineEnd < len && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
-  let after = -1;
-  for (let k = index + 1; k < lineEnd; k += 1) {
-    if (text[k] === "$") { after = k; break; }
-  }
-  return after >= 0;
+  return false;
 }
 
 /**
- * R3-B5: a single-leading-backslash token is mdast-unescaped UNC only when it has a complete UNC
- * shape (>=3 segments: `\server\share\target`) or an explicit file extension outside `$...$` math.
- * Two-segment `\alpha\beta` LaTeX commands stay byte-for-byte.
+ * R4-B1: same-line math context for a single-leading-backslash token: both `$...$` / `$$...$$`
+ * (unescaped dollar delimiters) and `\(...\)` / `\[...\]` slash-delimited math.
+ */
+function isInsideMathContext(text: string, index: number): boolean {
+  const len = text.length;
+  let lineStart = index;
+  while (lineStart > 0 && text[lineStart - 1] !== "\n" && text[lineStart - 1] !== "\r") lineStart -= 1;
+  let lineEnd = index;
+  while (lineEnd < len && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
+  let before = -1;
+  for (let k = index - 1; k >= lineStart; k -= 1) {
+    if (text[k] === "$" && !isEscapedByBackslashes(text, k, lineStart)) { before = k; break; }
+  }
+  if (before >= 0) {
+    let after = -1;
+    for (let k = index + 1; k < lineEnd; k += 1) {
+      if (text[k] === "$" && !isEscapedByBackslashes(text, k, lineStart)) { after = k; break; }
+    }
+    if (after >= 0) return true;
+  }
+  return isInsideSlashMathOnLine(text, index, lineStart, lineEnd);
+}
+
+/**
+ * R4-B1: a single-leading-backslash token is accepted ONLY when it is outside math context, has at
+ * least 2 non-empty segments, and its last segment carries a clear file extension. No segment-count
+ * guessing: `\alpha\beta\gamma` / `$\alpha\beta\gamma$` / `\(...\)` stay byte-for-byte. Real UNC
+ * authored with source `\\` is restored to double-leading by `preserveSourceUncDoubleBackslash`
+ * and handled by the unconditional double-backslash rule instead.
  */
 function isSingleUncTokenAccepted(text: string, index: number, token: string): boolean {
   const segments = token.split("\\").filter(segment => segment.length > 0);
-  if (segments.length >= 3) return true;
-  if (segments.length !== 2) return false;
+  if (segments.length < 2) return false;
   const last = segments[segments.length - 1]!;
-  if (!/\.[A-Za-z0-9]{1,8}$/.test(last)) return false;
-  return !isInsideDollarMathContext(text, index);
+  if (!SAFE_FILE_EXT_RE.test(last)) return false;
+  return !isInsideMathContext(text, index);
 }
 
 /** End index (exclusive) of a local path token starting at `index`, or -1 when none starts there. */
@@ -274,37 +475,42 @@ function matchLocalPathTokenEnd(text: string, index: number): number {
   // Priority 3: Windows drive path.
   if (isDriveLeftBoundaryOk(text, index)) {
     const driveEnd = trySticky(WINDOWS_DRIVE_TOKEN_RE);
-    if (driveEnd > 0) return extendSpacedLocalPathEnd(text, driveEnd);
+    if (driveEnd > 0) {
+      const sepStyle: "backslash" | "slash" = text[index + 2] === "\\" ? "backslash" : "slash";
+      return extendSpacedLocalPathEnd(text, index, driveEnd, sepStyle);
+    }
   }
   // Priority 4: UNC. Raw double-backslash runs are unconditional; single-leading is only the
   // mdast-unescaped form of a real UNC, never a LaTeX command like `\alpha\beta`.
   if (text[index] === "\\") {
     if (text[index + 1] === "\\") {
       const doubleEnd = trySticky(UNC_DOUBLE_TOKEN_RE);
-      if (doubleEnd > 0) return extendSpacedLocalPathEnd(text, doubleEnd);
+      if (doubleEnd > 0) return extendSpacedLocalPathEnd(text, index, doubleEnd, "backslash");
     } else if (index === 0 || text[index - 1] !== "\\") {
       const singleEnd = trySticky(UNC_SINGLE_TOKEN_RE);
       if (singleEnd > 0 && isSingleUncTokenAccepted(text, index, text.slice(index, singleEnd))) {
-        return extendSpacedLocalPathEnd(text, singleEnd);
+        return extendSpacedLocalPathEnd(text, index, singleEnd, "backslash");
       }
     }
   }
   // Priority 5: home directory.
   if (isHomeLeftBoundaryOk(text, index)) {
     const homeEnd = trySticky(HOME_TOKEN_RE);
-    if (homeEnd > 0) return extendSpacedLocalPathEnd(text, homeEnd);
+    if (homeEnd > 0) return extendSpacedLocalPathEnd(text, index, homeEnd, "slash");
   }
   // Priority 6: POSIX absolute path with at least two non-empty segments.
   if (text[index] === "/" && isPosixLeftBoundaryOk(text, index)) {
     const posixEnd = trySticky(POSIX_TOKEN_RE);
-    if (posixEnd > 0) return extendSpacedLocalPathEnd(text, posixEnd);
+    if (posixEnd > 0) return extendSpacedLocalPathEnd(text, index, posixEnd, "slash");
   }
   return -1;
 }
 
 function safeVisiblePathReplacement(token: string): string {
   const safe = safeVisiblePathBasename(token);
-  return safe.length > 0 ? safe : "图片";
+  // R4-B2: only explicit file extensions keep a basename; pure directories/targetless tokens become
+  // the neutral placeholder so spaced directory tails (`Program Files`, `Private Folder`, …) never leak.
+  return safe.length > 0 && SAFE_FILE_EXT_RE.test(safe) ? safe : "图片";
 }
 
 /**
@@ -550,6 +756,17 @@ function rawImageLabelFromSource(markdown: string, node: AstNode): string | null
   return markdown.slice(start + 2, labelEnd);
 }
 
+/** Raw balanced `[...]` label source for a link/linkReference node (position starts at `[`). */
+function rawLinkLabelFromSource(markdown: string, node: AstNode): string | null {
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end <= start + 2) return null;
+  if (markdown[start] !== "[") return null;
+  const labelEnd = findBalancedLabelEnd(markdown, start);
+  if (labelEnd < 0 || labelEnd >= end) return null;
+  return markdown.slice(start + 1, labelEnd);
+}
+
 /** Flatten label AST to visible text while keeping original `$…$` / `$$…$$` math delimiters from source. */
 function flattenLabelText(root: AstNode, source: string): string {
   let out = "";
@@ -575,25 +792,30 @@ function flattenLabelText(root: AstNode, source: string): string {
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  return out;
+  return preserveSourceUncDoubleBackslash(source, out);
 }
 
 /**
  * R3-B5: mdast's computed `image.alt` drops `$` math delimiters. Reconstruct the visible alt from
- * the raw balanced label only when the label actually contains math nodes, preserving `$…$`.
+ * the raw balanced label when the label actually contains math nodes, preserving `$…$`.
+ * R4-B1: also restore source-authored double-backslash UNC (`\\host\share…`) before sanitizing,
+ * for every image/imageReference alt path (with or without math).
  */
 function imageAltWithSourceMath(markdown: string, node: AstNode, fallbackAlt: string): string {
   const rawLabel = rawImageLabelFromSource(markdown, node);
-  if (rawLabel === null || !rawLabel.includes("$")) return fallbackAlt;
-  const labelRoot = fromMarkdown(rawLabel, {
-    extensions: [gfmTable(), math()],
-    mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
-  }) as unknown as AstNode;
-  let hasMath = false;
-  for (const child of walk(labelRoot)) {
-    if (child.type === "inlineMath" || child.type === "math") { hasMath = true; break; }
+  if (rawLabel === null) return fallbackAlt;
+  if (rawLabel.includes("$")) {
+    const labelRoot = fromMarkdown(rawLabel, {
+      extensions: [gfmTable(), math()],
+      mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
+    }) as unknown as AstNode;
+    let hasMath = false;
+    for (const child of walk(labelRoot)) {
+      if (child.type === "inlineMath" || child.type === "math") { hasMath = true; break; }
+    }
+    if (hasMath) return flattenLabelText(labelRoot, rawLabel);
   }
-  return hasMath ? flattenLabelText(labelRoot, rawLabel) : fallbackAlt;
+  return preserveSourceUncDoubleBackslash(rawLabel, fallbackAlt);
 }
 
 function plainTextOf(root: AstNode, markdown: string): string {
@@ -620,7 +842,9 @@ function plainTextOf(root: AstNode, markdown: string): string {
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  return sanitizeVisiblePathTokens(out);
+  const rawLabel = rawLinkLabelFromSource(markdown, root);
+  const sourcePreserved = rawLabel !== null ? preserveSourceUncDoubleBackslash(rawLabel, out) : out;
+  return sanitizeVisiblePathTokens(sourcePreserved);
 }
 
 /**
@@ -663,7 +887,9 @@ function readableTextWithImagePlaceholders(root: AstNode, markdown: string): str
       continue;
     }
     if (node.type === "image" || node.type === "imageReference") {
-      const readable = readablePlaceholderAlt(sanitizeVisiblePathTokens(node.alt ?? ""));
+      const rawAltLabel = rawImageLabelFromSource(markdown, node);
+      const rawAlt = rawAltLabel !== null ? preserveSourceUncDoubleBackslash(rawAltLabel, node.alt ?? "") : (node.alt ?? "");
+      const readable = readablePlaceholderAlt(sanitizeVisiblePathTokens(rawAlt));
       out += `[图片：${readable.length > 0 ? readable : "未提供说明"}]`;
       continue;
     }
@@ -671,7 +897,9 @@ function readableTextWithImagePlaceholders(root: AstNode, markdown: string): str
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  return sanitizeVisiblePathTokens(out);
+  const rawLabel = rawLinkLabelFromSource(markdown, root);
+  const sourcePreserved = rawLabel !== null ? preserveSourceUncDoubleBackslash(rawLabel, out) : out;
+  return sanitizeVisiblePathTokens(sourcePreserved);
 }
 
 /** R145 placeholder alt normalization (shared by QA render placeholders + link-wrapper fallback text). */
