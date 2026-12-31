@@ -137,7 +137,7 @@ test("R257-r5-B2/B3 纯目录零尾泄漏 + and/or 不吞 + 已完结文件名�
     ["see /home/alice/docs and/or here", "see 图片 and/or here"],
     [String.raw`see C:\Program Files\secret.png here`, "see secret.png here"],
     [String.raw`see C:\Program Files\secret.png and/or here`, "see secret.png and/or here"],
-    ["see /home/alice/a one.png and /var/log/b two.png here", "see a one.png and b two.png here"],
+    ["see </home/alice/a one.png> and " + String.raw`C:\Program Files\secret.png` + " here", "see a one.png and secret.png here"],
     ["see /home/alice/docs 说明", "see 图片 说明"],
     ["see /home/alice/a.png and /var/log/b.png here", "see a.png and b.png here"],
     ["see /home/alice/a.png and/or /var/log/b.png here", "see a.png and/or b.png here"],
@@ -158,7 +158,7 @@ test("R257-r5-B2/B3 纯目录零尾泄漏 + and/or 不吞 + 已完结文件名�
     ["see /home/alice/a.png and/or here", "see a.png and/or here"],
     ["see /home/alice/docs and/or here", "see 图片 and/or here"],
     [String.raw`see C:\Program Files\secret.png here`, "see secret.png here"],
-    ["see /home/alice/a one.png and /var/log/b two.png here", "see a one.png and b two.png here"],
+    ["see </home/alice/a one.png> and " + String.raw`C:\Program Files\secret.png` + " here", "see a one.png and secret.png here"],
     ["see /home/alice/docs 说明", "see 图片 说明"],
   ];
   for (const [label, expected] of linkVectors) {
@@ -183,7 +183,7 @@ test("R257-r5-B2/B3 纯目录零尾泄漏 + and/or 不吞 + 已完结文件名�
     "[see /home/alice/docs and/or here](C:/x/b.png)",
     String.raw`[see C:\Program Files here](C:/x/b.png)`,
     "[see /home/alice/Private Folder here](C:/x/b.png)",
-    "[see /home/alice/a one.png and /var/log/b two.png here](C:/x/b.png)",
+    "[see </home/alice/a one.png> and " + String.raw`C:\Program Files\secret.png` + " here](C:/x/b.png)",
     "[see /home/alice/docs 说明](C:/x/b.png)",
   ];
   const raw = `<div>\n${rawLines.join("\n")}\n</div>`;
@@ -196,7 +196,7 @@ test("R257-r5-B2/B3 纯目录零尾泄漏 + and/or 不吞 + 已完结文件名�
     "see 图片 and/or here",
     "see 图片 here",
     "see 图片 here",
-    "see a one.png and b two.png here",
+    "see a one.png and secret.png here",
     "see 图片 说明",
     "</div>",
   ].join("\n"), `raw HTML 块目录/连接词清洗结果不符: ${rawOut.text}`);

@@ -90,6 +90,97 @@ function safeVisiblePathBasename(token: string): string {
 }
 
 /**
+ * R257 r6 / R5-B1: full-text cross-line math range scanner for the visible-path lexer. Recognizes
+ * paired `$$…$$`, `$…$` (unescaped dollars), `\(…\)` and `\[…\]` across line breaks. Backslash-run
+ * parity decides delimiters (odd run + bracket); an odd run escapes the next character (so `\$` is
+ * literal). Dollar fences close on a matching unescaped run (1 or 2); slash delimiters pair on a
+ * stack. Only PAIRED ranges are emitted (an unclosed opener is ordinary text, never fail-closed to
+ * EOF, so a stray `$5` never shields a following real path). Math content is copied byte-for-byte by
+ * `sanitizeVisiblePathTokens` and never enters any path rule.
+ */
+export function collectVisibleMathRanges(text: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  const len = text.length;
+  const slashStack: Array<{ closer: ")" | "]"; start: number }> = [];
+  let i = 0;
+  while (i < len) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      let run = 1;
+      while (i + run < len && text[i + run] === "\\") run += 1;
+      const next = text[i + run];
+      if (run % 2 === 1 && (next === "(" || next === "[" || next === ")" || next === "]")) {
+        const delimStart = i + run - 1;
+        if (next === "(" || next === "[") {
+          slashStack.push({ closer: next === "(" ? ")" : "]", start: delimStart });
+        } else {
+          const top = slashStack[slashStack.length - 1];
+          if (top && top.closer === next) {
+            slashStack.pop();
+            ranges.push({ start: top.start, end: i + run + 1 });
+          }
+        }
+        i += run + 1;
+        continue;
+      }
+      // Odd run escapes the next character (e.g. `\$`); even run is literal escaped backslashes.
+      i += run + (run % 2 === 1 && i + run < len ? 1 : 0);
+      continue;
+    }
+    if (ch === "$") {
+      let run = 1;
+      while (i + run < len && text[i + run] === "$") run += 1;
+      const fence = run >= 2 ? 2 : 1;
+      let j = i + fence;
+      let closeEnd = -1;
+      while (j < len) {
+        const cj = text[j]!;
+        if (cj === "\\") {
+          let r = 1;
+          while (j + r < len && text[j + r] === "\\") r += 1;
+          j += r + (r % 2 === 1 && j + r < len ? 1 : 0);
+          continue;
+        }
+        if (cj === "$") {
+          let r = 1;
+          while (j + r < len && text[j + r] === "$") r += 1;
+          if (r >= fence) { closeEnd = j + fence; break; }
+          j += r;
+          continue;
+        }
+        j += 1;
+      }
+      if (closeEnd > 0) {
+        ranges.push({ start: i, end: closeEnd });
+        i = closeEnd;
+        continue;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return ranges.sort((a, b) => a.start - b.start);
+}
+
+function isInsideMathRanges(ranges: readonly { start: number; end: number }[], index: number): boolean {
+  return ranges.some(r => index >= r.start && index < r.end);
+}
+
+function mathRangesOverlap(ranges: readonly { start: number; end: number }[], start: number, end: number): boolean {
+  return ranges.some(r => start < r.end && end > r.start);
+}
+
+/** Slash-delimited math ranges of a raw label, shifted to absolute source offsets (label begins at labelStart). */
+function labelSlashMathRanges(rawLabel: string, labelStart: number): Array<{ start: number; end: number }> {
+  const out: Array<{ start: number; end: number }> = [];
+  for (const r of collectVisibleMathRanges(rawLabel)) {
+    if (rawLabel[r.start] === "\\") out.push({ start: r.start + labelStart, end: r.end + labelStart });
+  }
+  return out;
+}
+
+/**
  * R257 r5 / R4-B1: mdast decodes CommonMark escapes in text/alt leaves. A real UNC path authored in
  * Markdown starts with a source `\\host\share…` pair, which mdast hands to us as a single `\host\…`;
  * feeding that to the sanitizer would make it indistinguishable from a LaTeX command chain. Restore
@@ -100,11 +191,16 @@ function safeVisiblePathBasename(token: string): string {
 export function preserveSourceUncDoubleBackslash(rawSlice: string, unescapedText: string): string {
   if (typeof rawSlice !== "string" || typeof unescapedText !== "string" || unescapedText.length === 0) return unescapedText;
   if (!rawSlice.includes("\\\\")) return unescapedText;
+  // R257 r6 / R5-B1: never touch math/inlineMath content. Skip source UNC pairs whose start falls in a
+  // math range of rawSlice, and skip insertion points that fall in a math range of the output text.
+  const rawMathRanges = collectVisibleMathRanges(rawSlice);
+  const outMathRanges = collectVisibleMathRanges(unescapedText).map(r => ({ start: r.start, end: r.end }));
   const sourceUncPair = /(?<!\\)\\\\([A-Za-z0-9._-]+)\\(?!\\)/g;
   let out = unescapedText;
   let searchFrom = 0;
   let match: RegExpExecArray | null;
   while ((match = sourceUncPair.exec(rawSlice)) !== null) {
+    if (isInsideMathRanges(rawMathRanges, match.index)) continue;
     const host = match[1]!;
     const singleLeading = `\\${host}\\`;
     const at = out.indexOf(singleLeading, searchFrom);
@@ -113,7 +209,12 @@ export function preserveSourceUncDoubleBackslash(rawSlice: string, unescapedText
       searchFrom = at + singleLeading.length;
       continue;
     }
+    if (isInsideMathRanges(outMathRanges, at)) {
+      searchFrom = at + singleLeading.length;
+      continue;
+    }
     out = `${out.slice(0, at)}\\\\${host}\\${out.slice(at + singleLeading.length)}`;
+    for (const r of outMathRanges) if (r.start > at) { r.start += 1; r.end += 1; }
     searchFrom = at + singleLeading.length + 1;
   }
   return out;
@@ -143,25 +244,46 @@ const NON_AUTHORITY_URI_SCHEMES = new Set([
 ]);
 const FILE_URI_TOKEN_RE = /file:\/\/[^\s<>"'`\[\]，。；：！？（）【】、]+/iy;
 const WINDOWS_DRIVE_TOKEN_RE = /[A-Za-z]:[\\/][^\s<>"'`\[\]，。；：！？（）【】、]*/y;
-const UNC_DOUBLE_TOKEN_RE = /\\{2,}[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
+const UNC_DOUBLE_TOKEN_RE = /\\\\[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
+const UNC_QUAD_TOKEN_RE = /\\\\\\\\[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
 const UNC_SINGLE_TOKEN_RE = /\\[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
 const HOME_TOKEN_RE = /~\/[^\s<>()[\]"'，。；：！？（）【】、]+/y;
 const POSIX_TOKEN_RE = /\/+(?:[^\s<>()[\]"'，。；：！？（）【】、/]+\/)+[^\s<>()[\]"'，。；：！？（）【】、/]+/y;
 const CHINESE_PUNCTUATION = "，。；：！？（）【】、";
-const SAFE_FILE_EXT_RE = /[^.\s\\/]\.[A-Za-z][A-Za-z0-9]{0,7}$/;
-const PROSE_BOUNDARY_WORDS = new Set([
-  "and", "or", "but", "nor", "yet", "so", "is", "are", "was", "were", "be", "been", "being",
-  "has", "have", "had", "do", "does", "did", "can", "could", "will", "would", "shall", "should",
-  "may", "might", "must", "here", "there", "where", "when", "while", "which", "that", "this",
-  "these", "those", "who", "whom", "whose", "to", "for", "of", "in", "on", "at", "by", "with",
-  "from", "into", "onto", "upon", "about", "after", "before", "between", "through", "during",
-  "under", "over", "above", "below", "as", "if", "then", "than", "not", "no", "yes", "see", "now",
-  "also", "only", "just", "very", "too", "either", "neither", "the", "a", "an",
+/**
+ * R257 r6 / R5-B2+B4: closed whitelist of real common file extensions (lowercase), replacing the broad
+ * `/\.ext$/` heuristic so version-directory suffixes (`.v1`/`.v2`/`.v10`/`.beta`/`.old`/`.d`) are never
+ * mistaken for a file extension. Only a final segment `<non-empty non-dot name>.<ext>` with `ext` in
+ * this set keeps its basename; everything else becomes the neutral 「图片」 placeholder.
+ */
+const KNOWN_FILE_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif", "tif", "tiff", "heic", "heif", "psd",
+  "md", "markdown", "txt", "pdf", "html", "htm", "css", "scss", "less", "json", "jsonc", "yaml", "yml",
+  "xml", "csv", "tsv", "toml", "ini", "cfg", "conf", "env", "log", "sql", "graphql",
+  "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rb", "php", "go", "rs", "java", "kt", "swift",
+  "c", "cc", "cpp", "h", "hpp", "cs", "sh", "bash", "zsh", "ps1", "bat", "cmd",
+  "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+  "mp4", "webm", "mov", "mkv", "mp3", "wav", "ogg", "flac", "m4a", "exe", "dll", "dmg", "pkg", "deb", "rpm", "apk", "ipa",
 ]);
-const PROSE_SLASH_PAIRS = new Set([
-  "and/or", "or/and", "either/or", "yes/no", "true/false", "on/off", "in/out", "up/down",
-  "read/write", "if/else",
-]);
+
+function hasKnownFileExtension(segment: string): boolean {
+  const dot = segment.lastIndexOf(".");
+  if (dot <= 0 || dot === segment.length - 1) return false;
+  const name = segment.slice(0, dot);
+  if (name.length === 0 || name === "." || name === "..") return false;
+  return KNOWN_FILE_EXTENSIONS.has(segment.slice(dot + 1).toLowerCase());
+}
+
+/** R257 r6 / R5-B3: only core coordinating conjunctions block spaced continuation (no stopword table). */
+const CORE_CONJUNCTIONS = new Set(["and", "or", "but"]);
+function isCoreConjunction(word: string): boolean {
+  return CORE_CONJUNCTIONS.has(word.toLowerCase());
+}
+
+/** R257 r6 / R5-B4: TitleCase directory continuation (DoS cap 32 words); uppercase function words stop. */
+const TITLE_CASE_DIRECTORY_WORD_RE = /^[A-Z][A-Za-z0-9._-]*$/;
+const TITLE_CASE_STOP_WORDS = new Set(["AND", "OR", "BUT", "IS", "ARE", "WAS", "WERE", "HERE", "THERE"]);
+const SPACED_DIRECTORY_WORD_LIMIT = 32;
 
 function isUriTerminator(ch: string): boolean {
   return /\s/.test(ch) || ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`" || ch === "]" || ch === ")" || CHINESE_PUNCTUATION.includes(ch);
@@ -229,11 +351,6 @@ function startsNewAbsolutePath(text: string, index: number): boolean {
 }
 
 const ASCII_PATH_WORD_CHAR_RE = /[A-Za-z0-9._-]/;
-const ASCII_DIRECTORY_WORD_RE = /^[A-Za-z0-9._-]+$/;
-
-function isProseBoundaryWord(word: string): boolean {
-  return PROSE_BOUNDARY_WORDS.has(word.toLowerCase());
-}
 
 function isArchSuffixAt(text: string, index: number): number {
   const match = /^\((?:x86|x64|arm64)\)/i.exec(text.slice(index));
@@ -241,12 +358,16 @@ function isArchSuffixAt(text: string, index: number): number {
 }
 
 /**
- * R257 r5 / R4-B2+B3 Rule B: after a local path prefix matched up to a space, accept only
- * space-connected directory words that lead to a separator of the SAME style as the path, never
- * crossing a newline/punctuation/new absolute path/non-local URI/prose boundary word/slash phrase.
- * Returns the index just after the accepted same-style separator, or -1.
+ * R257 r6 / R5-B3 Rule B: after a local path prefix matched up to a space, accept space-connected
+ * directory words that lead to a real path separator. Windows drive paths use "mixed" (both `\` and
+ * `/`); POSIX/home use "slash" (only `/`); UNC uses "backslash" (only `\`). A forward slash is a real
+ * separator ONLY when the segment right after it ends with a known file extension OR a further
+ * separator follows in the same path (structural rule — no fragile slash-phrase table, so `a/b`,
+ * `and/or`, `either/or`, `yes/no`, `TCP/IP`, `read/write` are all rejected automatically). Never
+ * crosses a newline/punctuation (only `(x86)`/`(x64)`/`(arm64)` arch suffixes)/new absolute path/
+ * non-local URI/core conjunction (and/or/but). Returns index just after the accepted separator, or -1.
  */
-function scanSpacedPathContinuation(text: string, spaceStart: number, sepStyle: "backslash" | "slash"): number {
+function scanSpacedPathContinuation(text: string, spaceStart: number, sepStyle: "backslash" | "slash" | "mixed"): number {
   const len = text.length;
   let q = spaceStart;
   while (q < len && (text[q] === " " || text[q] === "\t")) q += 1;
@@ -258,20 +379,21 @@ function scanSpacedPathContinuation(text: string, spaceStart: number, sepStyle: 
     if (ch === "\n" || ch === "\r") return -1;
     if (ch === "\\" || ch === "/") {
       const left = text.slice(wordStart, q);
-      if (left.length === 0 || isProseBoundaryWord(left)) return -1;
-      if (ch === "/") {
-        let rightEnd = q + 1;
-        while (rightEnd < len && /[A-Za-z]/.test(text[rightEnd]!)) rightEnd += 1;
-        const right = text.slice(q + 1, rightEnd);
-        if (PROSE_SLASH_PAIRS.has(`${left}/${right}`.toLowerCase()) || PROSE_BOUNDARY_WORDS.has(left.toLowerCase())) return -1;
+      if (left.length === 0 || isCoreConjunction(left)) return -1;
+      if (ch === "\\") {
+        if (sepStyle === "slash") return -1;
+        return q + 1;
       }
-      const separatorChar = sepStyle === "backslash" ? "\\" : "/";
-      if (ch !== separatorChar) return -1;
-      return q + 1;
+      if (sepStyle === "backslash") return -1;
+      let rightEnd = q + 1;
+      while (rightEnd < len && ASCII_PATH_WORD_CHAR_RE.test(text[rightEnd]!)) rightEnd += 1;
+      if (hasKnownFileExtension(text.slice(q + 1, rightEnd))) return q + 1;
+      if (hasFurtherPathSeparator(text, q + 1, sepStyle)) return q + 1;
+      return -1;
     }
     if (ch === " " || ch === "\t") {
       const word = text.slice(wordStart, q);
-      if (word.length === 0 || isProseBoundaryWord(word)) return -1;
+      if (word.length === 0 || isCoreConjunction(word)) return -1;
       let n = q;
       while (n < len && (text[n] === " " || text[n] === "\t")) n += 1;
       if (n >= len || text[n] === "\n" || text[n] === "\r") return -1;
@@ -293,43 +415,64 @@ function scanSpacedPathContinuation(text: string, spaceStart: number, sepStyle: 
 }
 
 /**
- * R4-B3 Rule C: no same-style separator follows, but a spaced filename tail may end with a clear
- * file extension (e.g. `/home/alice/a one.png`). Look ahead at most 3 space-separated plain ASCII
- * words (never containing / or \, boundary words, punctuation, new paths/non-local URIs or CJK);
- * consume through the first extension word and stop immediately.
+ * R257 r6 / R5-B3 structural slash condition 2: from `from` (the segment right after a `/`), is there
+ * a further acceptable path separator ahead in the same spaced path? Linear word scan with the same
+ * conjunction/newline/punctuation/new-path/URI guards as the continuation scanner.
  */
-function scanSpacedFileNameTail(text: string, spaceStart: number): number {
+function hasFurtherPathSeparator(text: string, from: number, sepStyle: "backslash" | "slash" | "mixed"): boolean {
   const len = text.length;
-  let p = spaceStart;
-  for (let examined = 0; examined < 3; examined += 1) {
-    let q = p;
-    while (q < len && (text[q] === " " || text[q] === "\t")) q += 1;
-    if (q >= len || text[q] === "\n" || text[q] === "\r") return -1;
-    if (startsNewAbsolutePath(text, q) || matchNonLocalUriLength(text, q) > 0) return -1;
-    let wordEnd = q;
-    while (wordEnd < len && !/\s/.test(text[wordEnd]!)) {
-      if (!ASCII_PATH_WORD_CHAR_RE.test(text[wordEnd]!)) return -1;
-      wordEnd += 1;
+  let q = from;
+  let wordStart = q;
+  while (q < len) {
+    const ch = text[q]!;
+    if (ch === "\n" || ch === "\r") return false;
+    if (ch === "\\" || ch === "/") {
+      const left = text.slice(wordStart, q);
+      if (left.length === 0 || isCoreConjunction(left)) return false;
+      if (ch === "\\" && sepStyle === "slash") return false;
+      if (ch === "/" && sepStyle === "backslash") return false;
+      return true;
     }
-    const word = text.slice(q, wordEnd);
-    if (word.length === 0 || isProseBoundaryWord(word)) return -1;
-    if (SAFE_FILE_EXT_RE.test(word)) return wordEnd;
-    p = wordEnd;
+    if (ch === " " || ch === "\t") {
+      const word = text.slice(wordStart, q);
+      if (word.length === 0 || isCoreConjunction(word)) return false;
+      let n = q;
+      while (n < len && (text[n] === " " || text[n] === "\t")) n += 1;
+      if (n >= len || text[n] === "\n" || text[n] === "\r") return false;
+      if (startsNewAbsolutePath(text, n) || matchNonLocalUriLength(text, n) > 0) return false;
+      q = n;
+      wordStart = q;
+      continue;
+    }
+    if (ch === "(") {
+      const archLen = isArchSuffixAt(text, q);
+      if (archLen <= 0) return false;
+      q += archLen;
+      continue;
+    }
+    if (!ASCII_PATH_WORD_CHAR_RE.test(ch) || isSpacedPathStopChar(ch)) return false;
+    q += 1;
   }
-  return -1;
+  return false;
 }
 
 /**
- * R4-B2 Rule D: after a pure directory path (no extension, no further separator), consume at most
- * 3 plain ASCII directory continuation words (or `(x86)`/`(x64)`/`(arm64)` architecture suffixes),
- * never boundary words, CJK explanations, punctuation, new absolute paths or non-local URIs.
+ * R257 r6 / R5-B4 Rule D (replaces R5 fixed 3-word cap + finite stopword table): after a pure directory
+ * path (no further separator, final segment without a known file extension), consume spaced TitleCase
+ * directory continuation words ONLY when the final segment itself starts with an uppercase ASCII letter
+ * (`Program`, `Private`, `My`, `One`). No 3-word cap (DoS cap 32 words); a lowercase-starting final
+ * segment (`docs`, `docs.v2`) consumes ZERO words. Each continuation word must match
+ * `/^[A-Z][A-Za-z0-9._-]*$/` (or an `(x86)`/`(x64)`/`(arm64)` arch suffix) and not be a core uppercase
+ * function word (AND/OR/BUT/IS/ARE/WAS/WERE/HERE/THERE). Any lowercase-starting word, CJK, punctuation,
+ * newline, new absolute path, non-local URI or EOF stops immediately.
  */
-function scanSpacedDirectoryTail(text: string, spaceStart: number): number {
+function scanSpacedDirectoryTail(text: string, spaceStart: number, lastSegment: string): number {
+  if (!/^[A-Z]/.test(lastSegment)) return -1;
   const len = text.length;
   let p = spaceStart;
   let end = spaceStart;
   let consumed = 0;
-  while (consumed < 3) {
+  while (consumed < SPACED_DIRECTORY_WORD_LIMIT) {
     let q = p;
     while (q < len && (text[q] === " " || text[q] === "\t")) q += 1;
     if (q >= len || text[q] === "\n" || text[q] === "\r") break;
@@ -344,7 +487,7 @@ function scanSpacedDirectoryTail(text: string, spaceStart: number): number {
       if (wordEnd === q) break;
       if (wordEnd < len && !/\s/.test(text[wordEnd]!)) break;
       const word = text.slice(q, wordEnd);
-      if (!ASCII_DIRECTORY_WORD_RE.test(word) || isProseBoundaryWord(word)) break;
+      if (!TITLE_CASE_DIRECTORY_WORD_RE.test(word) || TITLE_CASE_STOP_WORDS.has(word)) break;
     }
     end = wordEnd;
     consumed += 1;
@@ -355,17 +498,19 @@ function scanSpacedDirectoryTail(text: string, spaceStart: number): number {
 
 function tokenEndsWithSafeFileExtension(text: string, tokenStart: number, end: number): boolean {
   const safe = safeVisiblePathBasename(text.slice(tokenStart, end));
-  return safe.length > 0 && SAFE_FILE_EXT_RE.test(safe);
+  return safe.length > 0 && hasKnownFileExtension(safe);
 }
 
 /**
- * R257 r5 / R4-B2+B3 unified spaced local path extension:
- *  A. an already-extended file token stops immediately (never swallows following prose/and/or/paths);
- *  B. same-style-separator directory continuation consumes following path segments until a file ext;
- *  C. a spaced filename tail ending in a clear extension is consumed and stops immediately;
- *  D. a pure spaced directory consumes at most 3 ASCII directory/arch words, then stops.
+ * R257 r6 / R5-B2+B3+B4 unified spaced local path extension (zero-heuristic structural rules):
+ *  A. an already-extended file token (known extension) stops immediately (never swallows prose/and/or/paths);
+ *  B. separator directory continuation (mixed for drive, slash for POSIX/home, backslash for UNC)
+ *     consumes following path segments until a known file extension;
+ *  D. a pure spaced directory consumes TitleCase continuation words (32-word DoS cap) only when the
+ *     final segment is TitleCase, then stops. R5 bare-write Rule C is removed: without angle brackets
+ *     or a further separator we NEVER glue a spaced pseudo-filename (`config.yaml`/`secret.png`).
  */
-function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: number, sepStyle: "backslash" | "slash"): number {
+function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: number, sepStyle: "backslash" | "slash" | "mixed"): number {
   let end = initialEnd;
   if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return end;
   const len = text.length;
@@ -382,9 +527,8 @@ function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: 
       if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return end;
       continue;
     }
-    const fileTailEnd = scanSpacedFileNameTail(text, spaceStart);
-    if (fileTailEnd > end) return fileTailEnd;
-    const directoryTailEnd = scanSpacedDirectoryTail(text, spaceStart);
+    const lastSegment = safeVisiblePathBasename(text.slice(tokenStart, end));
+    const directoryTailEnd = scanSpacedDirectoryTail(text, spaceStart, lastSegment);
     if (directoryTailEnd > end) return directoryTailEnd;
     break;
   }
@@ -458,7 +602,7 @@ function isSingleUncTokenAccepted(text: string, index: number, token: string): b
   const segments = token.split("\\").filter(segment => segment.length > 0);
   if (segments.length < 2) return false;
   const last = segments[segments.length - 1]!;
-  if (!SAFE_FILE_EXT_RE.test(last)) return false;
+  if (!hasKnownFileExtension(last)) return false;
   return !isInsideMathContext(text, index);
 }
 
@@ -475,18 +619,22 @@ function matchLocalPathTokenEnd(text: string, index: number): number {
   // Priority 3: Windows drive path.
   if (isDriveLeftBoundaryOk(text, index)) {
     const driveEnd = trySticky(WINDOWS_DRIVE_TOKEN_RE);
-    if (driveEnd > 0) {
-      const sepStyle: "backslash" | "slash" = text[index + 2] === "\\" ? "backslash" : "slash";
-      return extendSpacedLocalPathEnd(text, index, driveEnd, sepStyle);
-    }
+    if (driveEnd > 0) return extendSpacedLocalPathEnd(text, index, driveEnd, "mixed");
   }
-  // Priority 4: UNC. Raw double-backslash runs are unconditional; single-leading is only the
-  // mdast-unescaped form of a real UNC, never a LaTeX command like `\alpha\beta`.
-  if (text[index] === "\\") {
-    if (text[index + 1] === "\\") {
+  // Priority 4: UNC. R257 r6 / R5-B1: the leading backslash width is strictly an even power of two
+  // (2 native `\\host\share` or 4 serialized `\\\\host\\share`), aligned with private-text-redaction.
+  // An odd 3-backslash run (TeX line break `\\` + command `\alpha`) or any width >= 5 never matches UNC
+  // and stays byte-for-byte. Single-leading is only the mdast-unescaped form of a real UNC.
+  if (text[index] === "\\" && (index === 0 || text[index - 1] !== "\\")) {
+    let run = 1;
+    while (index + run < text.length && text[index + run] === "\\") run += 1;
+    if (run === 2) {
       const doubleEnd = trySticky(UNC_DOUBLE_TOKEN_RE);
       if (doubleEnd > 0) return extendSpacedLocalPathEnd(text, index, doubleEnd, "backslash");
-    } else if (index === 0 || text[index - 1] !== "\\") {
+    } else if (run === 4) {
+      const quadEnd = trySticky(UNC_QUAD_TOKEN_RE);
+      if (quadEnd > 0) return extendSpacedLocalPathEnd(text, index, quadEnd, "backslash");
+    } else if (run === 1) {
       const singleEnd = trySticky(UNC_SINGLE_TOKEN_RE);
       if (singleEnd > 0 && isSingleUncTokenAccepted(text, index, text.slice(index, singleEnd))) {
         return extendSpacedLocalPathEnd(text, index, singleEnd, "backslash");
@@ -510,7 +658,7 @@ function safeVisiblePathReplacement(token: string): string {
   const safe = safeVisiblePathBasename(token);
   // R4-B2: only explicit file extensions keep a basename; pure directories/targetless tokens become
   // the neutral placeholder so spaced directory tails (`Program Files`, `Private Folder`, …) never leak.
-  return safe.length > 0 && SAFE_FILE_EXT_RE.test(safe) ? safe : "图片";
+  return safe.length > 0 && hasKnownFileExtension(safe) ? safe : "图片";
 }
 
 /**
@@ -541,9 +689,20 @@ function matchAngleWrappedLocalPath(text: string, openIndex: number): { end: num
 export function sanitizeVisiblePathTokens(raw: string | null | undefined): string {
   const text = String(raw ?? "");
   if (text.length === 0) return "";
+  // R257 r6 / R5-B1: full-text cross-line math ranges are copied byte-for-byte and never enter any path
+  // rule; a path token starting before a math range is clipped at the range start so math stays verbatim.
+  const mathRanges = collectVisibleMathRanges(text);
   let out = "";
   let i = 0;
+  let rangeIdx = 0;
   while (i < text.length) {
+    while (rangeIdx < mathRanges.length && mathRanges[rangeIdx]!.end <= i) rangeIdx += 1;
+    const range = mathRanges[rangeIdx];
+    if (range && i >= range.start && i < range.end) {
+      out += text.slice(range.start, range.end);
+      i = range.end;
+      continue;
+    }
     // Priority 1: non-local URI protocols (whole segment copied verbatim).
     const uriLength = matchNonLocalUriLength(text, i);
     if (uriLength > 0) {
@@ -565,8 +724,14 @@ export function sanitizeVisiblePathTokens(raw: string | null | undefined): strin
     }
     const localEnd = matchLocalPathTokenEnd(text, i);
     if (localEnd > i) {
-      out += safeVisiblePathReplacement(text.slice(i, localEnd));
-      i = localEnd;
+      let end = localEnd;
+      for (let r = rangeIdx; r < mathRanges.length; r += 1) {
+        const mr = mathRanges[r]!;
+        if (mr.start >= end) break;
+        if (mr.start > i) { end = mr.start; break; }
+      }
+      out += safeVisiblePathReplacement(text.slice(i, end));
+      i = end;
       continue;
     }
     out += text[i]!;
@@ -767,14 +932,22 @@ function rawLinkLabelFromSource(markdown: string, node: AstNode): string | null 
   return markdown.slice(start + 1, labelEnd);
 }
 
-/** Flatten label AST to visible text while keeping original `$…$` / `$$…$$` math delimiters from source. */
-function flattenLabelText(root: AstNode, source: string): string {
+/**
+ * Flatten label AST to visible text while keeping original `$…$` / `$$…$$` math delimiters from source.
+ * R257 r6 / R5-B1: mdast unescapes `\(`/`\[`/`\)`/`\]` in text leaves, so slash-delimited math ranges
+ * (which mdast does not model) are restored from raw source for any text node overlapping them.
+ */
+function flattenLabelText(root: AstNode, source: string, slashRanges: readonly { start: number; end: number }[] = []): string {
   let out = "";
   const stack: AstNode[] = [...(root.children ?? [])].reverse();
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
-      if (typeof node.value === "string") out += node.value;
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (node.type === "text" && typeof start === "number" && typeof end === "number" && end > start && mathRangesOverlap(slashRanges, start, end)) {
+        out += source.slice(start, end);
+      } else if (typeof node.value === "string") out += node.value;
       continue;
     }
     if (node.type === "inlineMath" || node.type === "math") {
@@ -804,7 +977,8 @@ function flattenLabelText(root: AstNode, source: string): string {
 function imageAltWithSourceMath(markdown: string, node: AstNode, fallbackAlt: string): string {
   const rawLabel = rawImageLabelFromSource(markdown, node);
   if (rawLabel === null) return fallbackAlt;
-  if (rawLabel.includes("$")) {
+  const slashRanges = labelSlashMathRanges(rawLabel, 0);
+  if (rawLabel.includes("$") || slashRanges.length > 0) {
     const labelRoot = fromMarkdown(rawLabel, {
       extensions: [gfmTable(), math()],
       mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
@@ -813,18 +987,25 @@ function imageAltWithSourceMath(markdown: string, node: AstNode, fallbackAlt: st
     for (const child of walk(labelRoot)) {
       if (child.type === "inlineMath" || child.type === "math") { hasMath = true; break; }
     }
-    if (hasMath) return flattenLabelText(labelRoot, rawLabel);
+    if (hasMath || slashRanges.length > 0) return flattenLabelText(labelRoot, rawLabel, slashRanges);
   }
   return preserveSourceUncDoubleBackslash(rawLabel, fallbackAlt);
 }
 
 function plainTextOf(root: AstNode, markdown: string): string {
+  const rawLabel = rawLinkLabelFromSource(markdown, root);
+  const labelStart = root.position?.start?.offset;
+  const slashRanges = rawLabel !== null && typeof labelStart === "number" ? labelSlashMathRanges(rawLabel, labelStart + 1) : [];
   let out = "";
   const stack: AstNode[] = [...(root.children ?? [])].reverse();
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
-      if (typeof node.value === "string") out += node.value;
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (node.type === "text" && typeof start === "number" && typeof end === "number" && end > start && mathRangesOverlap(slashRanges, start, end)) {
+        out += markdown.slice(start, end);
+      } else if (typeof node.value === "string") out += node.value;
       continue;
     }
     if (node.type === "inlineMath" || node.type === "math") {
@@ -842,7 +1023,6 @@ function plainTextOf(root: AstNode, markdown: string): string {
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  const rawLabel = rawLinkLabelFromSource(markdown, root);
   const sourcePreserved = rawLabel !== null ? preserveSourceUncDoubleBackslash(rawLabel, out) : out;
   return sanitizeVisiblePathTokens(sourcePreserved);
 }
@@ -871,12 +1051,19 @@ function isAutolinkLinkNode(markdown: string, node: AstNode): boolean {
 
 /** R257: readable fallback for a link wrapper that contains an image: replace each image node with `[图片：alt]`. */
 function readableTextWithImagePlaceholders(root: AstNode, markdown: string): string {
+  const rawLabel = rawLinkLabelFromSource(markdown, root);
+  const labelStart = root.position?.start?.offset;
+  const slashRanges = rawLabel !== null && typeof labelStart === "number" ? labelSlashMathRanges(rawLabel, labelStart + 1) : [];
   let out = "";
   const stack: AstNode[] = [...(root.children ?? [])].reverse();
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
-      if (typeof node.value === "string") out += node.value;
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (node.type === "text" && typeof start === "number" && typeof end === "number" && end > start && mathRangesOverlap(slashRanges, start, end)) {
+        out += markdown.slice(start, end);
+      } else if (typeof node.value === "string") out += node.value;
       continue;
     }
     if (node.type === "inlineMath" || node.type === "math") {
@@ -897,7 +1084,6 @@ function readableTextWithImagePlaceholders(root: AstNode, markdown: string): str
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
   }
-  const rawLabel = rawLinkLabelFromSource(markdown, root);
   const sourcePreserved = rawLabel !== null ? preserveSourceUncDoubleBackslash(rawLabel, out) : out;
   return sanitizeVisiblePathTokens(sourcePreserved);
 }
