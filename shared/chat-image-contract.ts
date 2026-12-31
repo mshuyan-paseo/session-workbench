@@ -2,6 +2,19 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { qaAgentIdSchema, qaImageErrorCodeSchema, qaImageReadOutputSchema, type QaImageReadOutput } from "./qa-contract.ts";
 import { CHAT_IMAGE_STRIP_MAX_INDEX } from "./chat-image-strip.ts";
+import { sha256Hex } from "./sha256.ts";
+
+/**
+ * R258: stable 16-hex fingerprint of authoritative assistant message text. Antigravity account
+ * switches/reconnects may restart messageId numbering from `step-0`, leaving multiple timeline
+ * entries with the same raw messageId but different bodies. The client computes this from the text
+ * it already holds; the server recomputes it from the authoritative timeline entry.
+ */
+export function chatMessageTextHash(text: string): string {
+  return sha256Hex(text).slice(0, 16);
+}
+
+export const chatMessageTextHashSchema = z.string().regex(/^[0-9a-f]{16}$/);
 
 /**
  * R208: parallel main-chat message-bottom image-strip RPC.
@@ -14,6 +27,8 @@ export const chatMessageImageReadInputSchema = z.object({
   agentId: qaAgentIdSchema,
   messageId: z.string().min(1).max(300).refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value), "messageId 非法"),
   index: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX),
+  /** R258: optional authoritative text fingerprint; old clients omit it and keep legacy fail-closed behavior. */
+  textHash: chatMessageTextHashSchema.optional(),
 }).strict();
 
 export type ChatMessageImageReadInput = z.output<typeof chatMessageImageReadInputSchema>;
@@ -56,6 +71,8 @@ export const chatSessionGalleryAssistantItemSchema = z.object({
   fileName: z.string().max(255),
   /** R256 / REQ-124: matching message-bottom link-strip index when this image is also a strip candidate. */
   stripIndex: z.number().int().nonnegative().max(CHAT_IMAGE_STRIP_MAX_INDEX).optional(),
+  /** R258: fingerprint of the authoritative assistant message text that produced this gallery item. */
+  textHash: chatMessageTextHashSchema.optional(),
 }).strict();
 
 export const chatSessionGalleryUserItemSchema = z.object({
@@ -94,6 +111,8 @@ export const chatSessionImageReadInputSchema = z.discriminatedUnion("kind", [
     kind: z.literal("assistant"),
     locator: galleryLocatorSchema,
     index: z.number().int().nonnegative().max(CHAT_SESSION_GALLERY_MAX_ITEMS - 1),
+    /** R258: optional authoritative text fingerprint; old clients omit it. */
+    textHash: chatMessageTextHashSchema.optional(),
   }).strict(),
   z.object({
     agentId: qaAgentIdSchema,

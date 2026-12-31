@@ -3,7 +3,7 @@ import * as ReactNative from "react-native";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { chatMessageImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { chatMessageImageReadRpc, chatMessageTextHash } from "../../shared/chat-image-contract.ts";
 import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { chatStripOverflowLabel, extractChatStripImageCandidates, type ChatStripImageCandidate, type ChatStripImageExtraction } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
@@ -23,6 +23,8 @@ type Outcome = "loading" | "ready" | "oversized" | "hidden";
 export interface ChatImageStripProps {
   agentId: string;
   messageId: string;
+  /** R258: optional precomputed authoritative text fingerprint; otherwise derived from `text`. */
+  textHash?: string;
   text: string;
   hostId: string;
   theme: PluginTheme;
@@ -36,8 +38,8 @@ export interface ChatImageStripProps {
   extraction?: ChatStripImageExtraction;
 }
 
-function stripKey(hostId: string, agentId: string, messageId: string, index: number): string {
-  return chatStripImageCacheKey(hostId, agentId, messageId, index);
+function stripKey(hostId: string, agentId: string, messageId: string, index: number, textHash: string): string {
+  return chatStripImageCacheKey(hostId, agentId, messageId, index, textHash);
 }
 
 /** R208 pure classification used by UI and tests. Only TOO_LARGE has a visible disabled tile. */
@@ -48,6 +50,7 @@ export function classifyChatStripFailure(code: unknown): "oversized" | "hidden" 
 interface TileProps {
   agentId: string;
   messageId: string;
+  textHash: string;
   hostId: string;
   theme: PluginTheme;
   compact: boolean;
@@ -56,13 +59,13 @@ interface TileProps {
   onOpen: (image: LoadedQaImage, index: number) => void;
 }
 
-function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOutcome, onOpen }: TileProps) {
+function StripTile({ agentId, messageId, textHash, hostId, theme, compact, candidate, onOutcome, onOpen }: TileProps) {
   const rpc = useRpc(chatMessageImageReadRpc);
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
   const label = candidate.alt.trim() || "图片";
-  const key = stripKey(hostId, agentId, messageId, candidate.index);
-  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, messageId, index: candidate.index }));
+  const key = stripKey(hostId, agentId, messageId, candidate.index, textHash);
+  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, messageId, index: candidate.index, textHash }));
   const c = theme.colors;
   const width = compact ? 72 : 88;
   const height = compact ? 56 : 64;
@@ -138,8 +141,11 @@ function StripTile({ agentId, messageId, hostId, theme, compact, candidate, onOu
  * No candidates => zero nodes and zero RPC. Failed slots vanish; TOO_LARGE is a static notice;
  * the "+N" overflow ghost is never pressable and never causes a ninth request.
  */
-export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compact: compactOverride, topMargin, layout, extraction: precomputedExtraction }: ChatImageStripProps) {
+export function ChatImageStrip({ agentId, messageId, textHash: textHashOverride, text, hostId, theme, compact: compactOverride, topMargin, layout, extraction: precomputedExtraction }: ChatImageStripProps) {
   const c = theme.colors;
+  // R258: derive the stable fingerprint from the authoritative text held by this component.
+  const computedTextHash = useMemo(() => chatMessageTextHash(text), [text]);
+  const textHash = typeof textHashOverride === "string" && textHashOverride.length > 0 ? textHashOverride : computedTextHash;
   const extraction = useMemo(() => precomputedExtraction ?? extractChatStripImageCandidates(text), [text, precomputedExtraction]);
   const dims = useWindowDims();
   let nativeOS = false;
@@ -163,6 +169,7 @@ export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compac
     <ChatGalleryLightbox
       agentId={agentId}
       messageId={messageId}
+      textHash={textHash}
       hostId={hostId}
       initialImage={preview.image}
       initialIndex={preview.index}
@@ -184,9 +191,10 @@ export function ChatImageStrip({ agentId, messageId, text, hostId, theme, compac
       >
         {visible.map(candidate => (
           <StripTile
-            key={`${hostId}:${agentId}:${messageId}:${candidate.index}`}
+            key={`${hostId}:${agentId}:${messageId}:${candidate.index}:${textHash}`}
             agentId={agentId}
             messageId={messageId}
+            textHash={textHash}
             hostId={hostId}
             theme={theme}
             compact={compact}

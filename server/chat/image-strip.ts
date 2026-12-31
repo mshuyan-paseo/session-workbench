@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { chatMessageImageReadInputSchema, type ChatMessageImageReadOutput } from "../../shared/chat-image-contract.ts";
+import { chatMessageImageReadInputSchema, chatMessageTextHash, type ChatMessageImageReadOutput } from "../../shared/chat-image-contract.ts";
 import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.ts";
 import { isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { readSafeRasterImage, resolveDecodedWorkspaceLocalImageTarget } from "../qa/images.ts";
@@ -88,8 +88,14 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
    * A repeated stable messageId with divergent text is ambiguous and fails closed; malformed/error
    * pages fail closed. Budget exhaustion is tracked separately from a confirmed absence and only
    * emits a throttled structural diagnostic.
+   *
+   * R258: when the client supplies the authoritative `textHash` (Antigravity account switches may
+   * reuse `step-N` ids for different bodies), only entries whose recomputed text hash matches are
+   * considered. Matching duplicate same-hash entries are not ambiguous unless two entries with the
+   * same (messageId, textHash) actually carry different text. Without textHash the legacy scan is
+   * unchanged: duplicate messageIds with divergent text still fail closed.
    */
-  const readAuthoritativeText = async (paseo: any, agentId: string, messageId: string): Promise<string | null> => {
+  const readAuthoritativeText = async (paseo: any, agentId: string, messageId: string, textHash?: string): Promise<string | null> => {
     let timeline: any;
     try { timeline = paseo.agents.ref(agentId).timeline; } catch { return null; }
     if (!timeline || typeof timeline.pages !== "function") return null;
@@ -106,6 +112,7 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
           const item = (entries[index] as { item?: { type?: unknown; messageId?: unknown; text?: unknown } } | null)?.item;
           if (!item || typeof item !== "object" || item.type !== "assistant_message"
             || item.messageId !== messageId || typeof item.text !== "string") continue;
+          if (textHash !== undefined && chatMessageTextHash(item.text) !== textHash) continue;
           if (found !== null && found !== item.text) { ambiguous = true; return "stop"; }
           found = item.text;
         }
@@ -141,15 +148,15 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
    * entries; capacity is bounded by both entry count (256) and total text characters (default 2 MiB
    * chars); an individually oversized text is never inserted. Eviction is oldest insertion first.
    */
-  const readAuthoritativeTextShared = (paseo: any, agentId: string, messageId: string): Promise<string | null> => {
-    const key = `${agentId}\u0000${messageId}`;
+  const readAuthoritativeTextShared = (paseo: any, agentId: string, messageId: string, textHash?: string): Promise<string | null> => {
+    const key = `${agentId}\u0000${messageId}\u0000${textHash ?? ""}`;
     const atRead = now();
     sweepExpiredAuthority(atRead);
     const cached = authorityTextCache.get(key);
     if (cached && cached.expiresAt > atRead) return Promise.resolve(cached.text);
     const running = inflightAuthority.get(key);
     if (running) return running;
-    const task = readAuthoritativeText(paseo, agentId, messageId).then(text => {
+    const task = readAuthoritativeText(paseo, agentId, messageId, textHash).then(text => {
       const atWrite = now();
       sweepExpiredAuthority(atWrite);
       if (text !== null && cacheTtlMs > 0 && text.length <= maxCachedChars) {
@@ -183,7 +190,7 @@ export function createChatMessageImageHandler(options: ChatImageStripHandlerOpti
       if (!paseo) return NOT_FOUND;
       const agent = await refreshAgent(paseo, input.agentId);
       if (!agent) return NOT_FOUND;
-      const text = await readAuthoritativeTextShared(paseo, input.agentId, input.messageId);
+      const text = await readAuthoritativeTextShared(paseo, input.agentId, input.messageId, input.textHash);
       if (text === null) return NOT_FOUND;
       const candidate = extractChatStripImageCandidates(text).items[input.index];
       if (!candidate) return NOT_FOUND;

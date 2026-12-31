@@ -41,6 +41,7 @@ export function parseChatSessionGalleryListResponse(raw: unknown): ParsedChatGal
     if (item.kind === "assistant") {
       if (typeof item.alt !== "string" || typeof item.fileName !== "string") return null;
       if (item.stripIndex !== undefined && (typeof item.stripIndex !== "number" || !Number.isInteger(item.stripIndex) || item.stripIndex < 0 || item.stripIndex > 7)) return null;
+      if (item.textHash !== undefined && (typeof item.textHash !== "string" || !/^[0-9a-f]{16}$/.test(item.textHash))) return null;
       items.push({
         kind: "assistant",
         messageId: item.messageId,
@@ -48,6 +49,7 @@ export function parseChatSessionGalleryListResponse(raw: unknown): ParsedChatGal
         alt: item.alt,
         fileName: item.fileName,
         ...(typeof item.stripIndex === "number" ? { stripIndex: item.stripIndex } : {}),
+        ...(typeof item.textHash === "string" ? { textHash: item.textHash } : {}),
       });
     } else if (item.kind === "user") {
       if (typeof item.imageId !== "string" || typeof item.alt !== "string") return null;
@@ -77,13 +79,26 @@ export function findAssistantGalleryIndex(
   messageId: string,
   index: number,
   matchMode: "strip" | "gallery" = "strip",
+  textHash?: string,
 ): number {
-  if (matchMode === "gallery") {
-    return items.findIndex(item => item.kind === "assistant" && item.messageId === messageId && item.index === index);
+  const locate = (predicate: (item: any) => boolean): number => {
+    if (matchMode === "gallery") {
+      return items.findIndex(item => item.kind === "assistant" && item.messageId === messageId && item.index === index && predicate(item));
+    }
+    const byStripIndex = items.findIndex(item => item.kind === "assistant" && item.messageId === messageId && item.stripIndex === index && predicate(item));
+    if (byStripIndex >= 0) return byStripIndex;
+    return items.findIndex(item => item.kind === "assistant" && item.messageId === messageId && item.index === index && predicate(item));
+  };
+  if (textHash !== undefined && textHash.length > 0) {
+    // R258: new servers tag assistant items with textHash; exact (messageId, textHash) wins so a
+    // reused `step-67` never jumps to the wrong old message.
+    const exact = locate(item => item.textHash === textHash);
+    if (exact >= 0) return exact;
+    // Legacy server compatibility: only items that carry no textHash at all may fall back to the
+    // old messageId-only match; hashed items with another body must never be selected.
+    return locate(item => item.textHash === undefined);
   }
-  const byStripIndex = items.findIndex(item => item.kind === "assistant" && item.messageId === messageId && item.stripIndex === index);
-  if (byStripIndex >= 0) return byStripIndex;
-  return items.findIndex(item => item.kind === "assistant" && item.messageId === messageId && item.index === index);
+  return locate(() => true);
 }
 
 interface GallerySlide {
@@ -97,6 +112,8 @@ interface GallerySlide {
 export interface ChatGalleryLightboxProps {
   agentId: string;
   messageId: string;
+  /** R258: authoritative text fingerprint of the opened message; disambiguates reused messageIds. */
+  textHash?: string;
   hostId: string;
   /** Loaded tile image already present in the bounded secure cache (zero-latency open). */
   initialImage: LoadedQaImage;
@@ -112,7 +129,7 @@ export interface ChatGalleryLightboxProps {
 }
 
 export function ChatGalleryLightbox({
-  agentId, messageId, hostId, initialImage, initialIndex, initialMatch = "strip", theme, compact, layout, onClose,
+  agentId, messageId, textHash, hostId, initialImage, initialIndex, initialMatch = "strip", theme, compact, layout, onClose,
 }: ChatGalleryLightboxProps) {
   const listRpc = useRpc(chatSessionImagesListRpc);
   const readRpc = useRpc(chatSessionImageReadRpc);
@@ -142,14 +159,14 @@ export function ChatGalleryLightbox({
           return;
         }
         setItems(parsed.items);
-        const matched = findAssistantGalleryIndex(parsed.items, messageId, initialIndex, initialMatch);
+        const matched = findAssistantGalleryIndex(parsed.items, messageId, initialIndex, initialMatch, textHash);
         if (matched >= 0) setCurrentIndex(matched);
       } catch {
         if (!cancelled) setItems([]);
       }
     })();
     return () => { cancelled = true; };
-  }, [agentId, messageId, initialIndex, initialMatch]);
+  }, [agentId, messageId, initialIndex, initialMatch, textHash]);
 
   const slides = useMemo<GallerySlide[]>(() => {
     if (!items) return [];
@@ -164,12 +181,18 @@ export function ChatGalleryLightbox({
       if (item.kind === "assistant") {
         const stripBacked = typeof item.stripIndex === "number";
         const inlineKeyed = !stripBacked && newServerGalleryResponse;
+        // R258: new-server items carry their own authoritative textHash. Legacy items without one
+        // reuse the opened message's textHash only when they belong to that same message (so the
+        // tile/inline cache entry remains shared); other legacy messages keep old unhashed keys.
+        const itemTextHash = typeof item.textHash === "string" && item.textHash.length > 0
+          ? item.textHash
+          : (item.messageId === messageId ? textHash : undefined);
         return {
           // R256: pure-link strip candidates reuse the exact strip tile cache key (zero extra RPC);
           // host-rendered inline big images reuse the ChatAssistantBody inline gallery key.
           key: inlineKeyed
-            ? chatInlineImageCacheKey(hostId, agentId, item.messageId, item.index)
-            : chatStripImageCacheKey(hostId, agentId, item.messageId, stripBacked ? item.stripIndex! : item.index),
+            ? chatInlineImageCacheKey(hostId, agentId, item.messageId, item.index, itemTextHash)
+            : chatStripImageCacheKey(hostId, agentId, item.messageId, stripBacked ? item.stripIndex! : item.index, itemTextHash),
           alt: item.alt.trim() || item.fileName.trim() || DEFAULT_GALLERY_ALT,
           fileName: item.fileName.trim() || undefined,
           sourceHint: "AI 附图" as const,
@@ -185,33 +208,40 @@ export function ChatGalleryLightbox({
         item,
       };
     });
-  }, [items, hostId, agentId, initialMatch, messageId]);
+  }, [items, hostId, agentId, initialMatch, messageId, textHash]);
 
   const multiActive = items !== null && slides.length > 1 && currentIndex !== null && currentIndex >= 0 && currentIndex < slides.length;
 
   const fallbackSlide: GallerySlide = {
     key: initialMatch === "gallery"
-      ? chatInlineImageCacheKey(hostId, agentId, messageId, initialIndex)
-      : chatStripImageCacheKey(hostId, agentId, messageId, initialIndex),
+      ? chatInlineImageCacheKey(hostId, agentId, messageId, initialIndex, textHash)
+      : chatStripImageCacheKey(hostId, agentId, messageId, initialIndex, textHash),
     alt: initialImage.alt?.trim() || initialImage.fileName?.trim() || DEFAULT_GALLERY_ALT,
     fileName: initialImage.fileName,
     sourceHint: "AI 附图",
-    item: { kind: "assistant", messageId, index: initialIndex, alt: initialImage.alt || "", fileName: initialImage.fileName || "" },
+    item: { kind: "assistant", messageId, index: initialIndex, alt: initialImage.alt || "", fileName: initialImage.fileName || "", ...(textHash !== undefined && textHash.length > 0 ? { textHash } : {}) },
   };
   const activeSlide = multiActive ? slides[currentIndex!]! : fallbackSlide;
   const activeItem = activeSlide.item;
 
   const readSlide = useCallback((item: ChatSessionGalleryItem) => {
     if (item.kind === "assistant") {
-      return readRpcRef.current({ agentId, kind: "assistant", locator: item.messageId, index: item.index });
+      const itemTextHash = typeof item.textHash === "string" && item.textHash.length > 0
+        ? item.textHash
+        : (item.messageId === messageId ? textHash : undefined);
+      return readRpcRef.current({
+        agentId, kind: "assistant", locator: item.messageId, index: item.index,
+        ...(itemTextHash !== undefined && itemTextHash.length > 0 ? { textHash: itemTextHash } : {}),
+      });
     }
     return readRpcRef.current({ agentId, kind: "user", locator: item.messageId, index: item.index });
-  }, [agentId]);
+  }, [agentId, messageId, textHash]);
 
   const readActive = () => {
     if (multiActive) return readSlide(activeItem);
-    if (initialMatch === "gallery") return readRpcRef.current({ agentId, kind: "assistant", locator: messageId, index: initialIndex });
-    return oldReadRpcRef.current({ agentId, messageId, index: initialIndex });
+    const hashField = textHash !== undefined && textHash.length > 0 ? { textHash } : {};
+    if (initialMatch === "gallery") return readRpcRef.current({ agentId, kind: "assistant", locator: messageId, index: initialIndex, ...hashField });
+    return oldReadRpcRef.current({ agentId, messageId, index: initialIndex, ...hashField });
   };
   const imageState = useCachedSecureImage(activeSlide.key, activeSlide.alt, readActive);
   // R255 r2：±1 相邻图只读订阅同一有限缓存（既有预载已发起），零额外 RPC/零新增 pin，未就绪 → undefined → 轻量加载占位。

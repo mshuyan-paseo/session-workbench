@@ -4,7 +4,7 @@ import { Pressable, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Markdown } from "@getpaseo/plugin/client/ui";
-import { chatSessionImageReadRpc } from "../../shared/chat-image-contract.ts";
+import { chatMessageTextHash, chatSessionImageReadRpc } from "../../shared/chat-image-contract.ts";
 import { QA_IMAGE_MAX_SIZE_LABEL } from "../../shared/qa-contract.ts";
 import { analyzeChatAssistantBody, type ChatAssistantBodyModel } from "../../shared/chat-image-strip.ts";
 import { type LoadedQaImage, useCachedSecureImage } from "../qa/qa-image.tsx";
@@ -39,6 +39,8 @@ export interface ChatAssistantBodyProps {
 interface InlineImageProps {
   agentId: string;
   messageId: string;
+  /** R258: authoritative text fingerprint isolating reused messageIds in RPC + cache keys. */
+  textHash: string;
   hostId: string;
   theme: PluginTheme;
   galleryIndex: number;
@@ -48,7 +50,7 @@ interface InlineImageProps {
   onOpen: (image: LoadedQaImage, galleryIndex: number) => void;
 }
 
-function InlineChatImage({ agentId, messageId, hostId, theme, galleryIndex, alt, fileName, compact, onOpen }: InlineImageProps) {
+function InlineChatImage({ agentId, messageId, textHash, hostId, theme, galleryIndex, alt, fileName, compact, onOpen }: InlineImageProps) {
   const rpc = useRpc(chatSessionImageReadRpc);
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
@@ -56,8 +58,8 @@ function InlineChatImage({ agentId, messageId, hostId, theme, galleryIndex, alt,
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const label = alt.trim() || fileName.trim() || "图片";
-  const key = chatInlineImageCacheKey(hostId, agentId, messageId, galleryIndex);
-  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, kind: "assistant", locator: messageId, index: galleryIndex }));
+  const key = chatInlineImageCacheKey(hostId, agentId, messageId, galleryIndex, textHash);
+  const state = useCachedSecureImage(key, label, () => rpcRef.current({ agentId, kind: "assistant", locator: messageId, index: galleryIndex, textHash }));
   const [aspectRatio, setAspectRatio] = useState<number>(4 / 3);
   const frameStyle: any = {
     width: "100%", maxWidth: "100%", aspectRatio, marginVertical: 4, borderRadius: 12, borderWidth: 1,
@@ -131,6 +133,8 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
   const viewportWidth = Number(dims?.width) > 0 ? Number(dims.width) : 1280;
   // MF-03: same auto-compact rule as image-strip.tsx; never default to desktop false.
   const effectiveCompact = compact ?? (nativeOS || layoutCompact || viewportWidth < 600);
+  // R258: Antigravity may reuse `step-N` ids after account switch; hash the authoritative text once.
+  const textHash = useMemo(() => chatMessageTextHash(text), [text]);
   // O-01: one AST walk gives both split blocks and the precomputed pure-link strip extraction.
   const model = useMemo<ChatAssistantBodyModel>(() => {
     if (precomputedAnalysis) return precomputedAnalysis;
@@ -145,6 +149,7 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
     <ChatGalleryLightbox
       agentId={agentId}
       messageId={messageId}
+      textHash={textHash}
       hostId={hostId}
       initialImage={preview.image}
       initialIndex={preview.index}
@@ -166,6 +171,7 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
               key={`inline-${block.galleryIndex}-${index}`}
               agentId={agentId}
               messageId={messageId}
+              textHash={textHash}
               hostId={hostId}
               theme={theme}
               galleryIndex={block.galleryIndex}
@@ -183,6 +189,7 @@ export function ChatAssistantBody({ agentId, messageId, text, hostId, theme, com
         <ChatImageStrip
           agentId={agentId}
           messageId={messageId}
+          textHash={textHash}
           text={text}
           hostId={hostId}
           theme={theme}

@@ -12,6 +12,7 @@ import { QaImageLightbox } from "../../client/qa/qa-image-lightbox";
 import { QA_CONTROL_RPC_NAME, QA_IMAGE_READ_RPC_NAME, QA_TOPICS_METADATA_KEY, deriveReview, type QaDoc, type QaTopic } from "../../shared/qa-contract";
 import { clearChoiceDraftsForAgent } from "../../client/choices/draft-store";
 import * as qaImage from "../../client/qa/qa-image.tsx";
+import { chatMessageTextHash } from "../../shared/chat-image-contract.ts";
 
 const webState = vi.hoisted(() => ({ seq: 0, created: [] as string[], revoked: [] as string[] }));
 vi.mock("../../client/qa/web.ts", () => ({
@@ -695,9 +696,11 @@ describe("R251 主聊天整场相册控制器", () => {
 
   test("R256-r2-S03 纯 inline 多消息缓存命名空间统一：两条消息大图已由 ChatAssistantBody 缓存，打开任一 inline 多图相册时另一消息相邻大图零新增 READ RPC、不占双份缓存", async () => {
     Platform.OS = "ios";
+    const text1 = "消息一\n![内联甲](C:/稿/il1.png)";
+    const text2 = "消息二\n![内联乙](C:/稿/il2.png)";
     const items = [
-      { kind: "assistant", messageId: "m-il1", index: 0, alt: "内联甲", fileName: "il1.png" },
-      { kind: "assistant", messageId: "m-il2", index: 0, alt: "内联乙", fileName: "il2.png" },
+      { kind: "assistant", messageId: "m-il1", index: 0, alt: "内联甲", fileName: "il1.png", textHash: chatMessageTextHash(text1) },
+      { kind: "assistant", messageId: "m-il2", index: 0, alt: "内联乙", fileName: "il2.png", textHash: chatMessageTextHash(text2) },
     ];
     const readCalls: any[] = [];
     harness.rpcImpls[LIST] = async () => ({ ok: true, items, truncated: false });
@@ -706,8 +709,6 @@ describe("R251 主聊天整场相册控制器", () => {
       return okImage(`r256r2-s03-${input.locator}-${input.index}`);
     };
     harness.rpcImpls[OLD] = async () => okImage("should-not-call-old");
-    const text1 = "消息一\n![内联甲](C:/稿/il1.png)";
-    const text2 = "消息二\n![内联乙](C:/稿/il2.png)";
     const r = await renderStructure(h(Fragment, null,
       h(ChatAssistantBody, { agentId: "a1", messageId: "m-il1", hostId: "h1", theme, text: text1, layout: { compact: false, platform: "web" } } as any),
       h(ChatAssistantBody, { agentId: "a1", messageId: "m-il2", hostId: "h1", theme, text: text2, layout: { compact: false, platform: "web" } } as any),
@@ -730,10 +731,13 @@ describe("R251 主聊天整场相册控制器", () => {
 
   test("R256-r2-S03b 新服务端带 stripIndex 的链接入口打开整场相册：所有非 stripBacked 助手项统一复用 inline 命名空间，纯 inline 邻图零新增 READ RPC", async () => {
     Platform.OS = "ios";
+    const linkText = "链接消息\n[链接首图](C:/稿/link0.png)";
+    const il1Text = "消息一\n![内联甲](C:/稿/il1.png)";
+    const il2Text = "消息二\n![内联乙](C:/稿/il2.png)";
     const items = [
-      { kind: "assistant", messageId: "m-link", index: 0, alt: "链接首图", fileName: "link0.png", stripIndex: 0 },
-      { kind: "assistant", messageId: "m-il1", index: 0, alt: "内联甲", fileName: "il1.png" },
-      { kind: "assistant", messageId: "m-il2", index: 0, alt: "内联乙", fileName: "il2.png" },
+      { kind: "assistant", messageId: "m-link", index: 0, alt: "链接首图", fileName: "link0.png", stripIndex: 0, textHash: chatMessageTextHash(linkText) },
+      { kind: "assistant", messageId: "m-il1", index: 0, alt: "内联甲", fileName: "il1.png", textHash: chatMessageTextHash(il1Text) },
+      { kind: "assistant", messageId: "m-il2", index: 0, alt: "内联乙", fileName: "il2.png", textHash: chatMessageTextHash(il2Text) },
     ];
     const readCalls: any[] = [];
     const oldCalls: any[] = [];
@@ -742,9 +746,9 @@ describe("R251 主聊天整场相册控制器", () => {
     harness.rpcImpls[OLD] = async (input: any) => { oldCalls.push(input); return okImage(`r256r2-s03b-old-${input.messageId}-${input.index}`); };
     const body = (messageId: string, text: string) => h(ChatAssistantBody, { agentId: "a1", messageId, hostId: "h1", theme, text, layout: { compact: false, platform: "web" } } as any);
     const r = await renderStructure(h(Fragment, null,
-      body("m-link", "链接消息\n[链接首图](C:/稿/link0.png)"),
-      body("m-il1", "消息一\n![内联甲](C:/稿/il1.png)"),
-      body("m-il2", "消息二\n![内联乙](C:/稿/il2.png)"),
+      body("m-link", linkText),
+      body("m-il1", il1Text),
+      body("m-il2", il2Text),
     ));
     try {
       await actFlush();

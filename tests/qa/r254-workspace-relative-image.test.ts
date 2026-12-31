@@ -8,6 +8,7 @@ import { extractChatStripImageCandidates } from "../../shared/chat-image-strip.t
 import { renderArchivedRound } from "../../server/qa/render.ts";
 import { createChatMessageImageHandler } from "../../server/chat/image-strip.ts";
 import { createChatSessionGalleryHandlers } from "../../server/chat/session-gallery.ts";
+import { chatMessageTextHash } from "../../shared/chat-image-contract.ts";
 import { createQaHarness, userEntry, assistantEntry, markToolEntry } from "./helpers.ts";
 
 /**
@@ -436,14 +437,16 @@ test("R254-07 整场相册：相对路径 assistant 图入索引并可读、绝�
 
     const listed: any = await handlers.list({ agentId: "a1" });
     assert.equal(listed.ok, true, JSON.stringify(listed));
+    const firstHash = chatMessageTextHash(entries[0].item.text);
+    const secondHash = chatMessageTextHash(entries[2].item.text);
     assert.deepEqual(listed.items, [
-      { kind: "assistant", messageId: "m-r254-1", index: 0, alt: "v5 设计稿 6/8", fileName: "v5_06_split_video_direct.png" },
-      { kind: "assistant", messageId: "m-r254-1", index: 1, alt: "v5 设计稿 7/8", fileName: "中文 a.webp" },
+      { kind: "assistant", messageId: "m-r254-1", index: 0, alt: "v5 设计稿 6/8", fileName: "v5_06_split_video_direct.png", textHash: firstHash },
+      { kind: "assistant", messageId: "m-r254-1", index: 1, alt: "v5 设计稿 7/8", fileName: "中文 a.webp", textHash: firstHash },
       { kind: "user", messageId: "u-r254", imageId: "ui-abs", index: 0, alt: "我的绝对图.png", fileName: "我的绝对图.png" },
       { kind: "user", messageId: "u-r254", imageId: "ui-rel", index: 1, alt: "我的相对图.png", fileName: "我的相对图.png" },
-      { kind: "assistant", messageId: "m-r254-2", index: 0, alt: "绝对图", fileName: "abs.png" },
-      { kind: "assistant", messageId: "m-r254-2", index: 1, alt: "逃逸", fileName: "secret.png" },
-      { kind: "assistant", messageId: "m-r254-2", index: 2, alt: "诱饵", fileName: "home-secret.png" },
+      { kind: "assistant", messageId: "m-r254-2", index: 0, alt: "绝对图", fileName: "abs.png", textHash: secondHash },
+      { kind: "assistant", messageId: "m-r254-2", index: 1, alt: "逃逸", fileName: "secret.png", textHash: secondHash },
+      { kind: "assistant", messageId: "m-r254-2", index: 2, alt: "诱饵", fileName: "home-secret.png", textHash: secondHash },
     ], "相对 assistant 图入索引（重复 ./ 去重，百分比编码中文空格仅留安全 basename），越界 ../ 不入索引，用户附件保留既有槽位由读取端拒绝相对路径");
     const listJson = JSON.stringify(listed);
     for (const secret of [s.root, s.cwd, "auto-route-design-v5", "escape-link", "R254_GALLERY_SECRET_BODY", "用户私密正文"]) {

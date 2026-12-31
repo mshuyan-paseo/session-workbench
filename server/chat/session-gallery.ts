@@ -3,6 +3,7 @@ import {
   CHAT_SESSION_GALLERY_MAX_ITEMS,
   chatSessionImageReadInputSchema,
   chatSessionImagesListInputSchema,
+  chatMessageTextHash,
   type ChatSessionGalleryItem,
   type ChatSessionImagesListOutput,
   type ChatSessionImageReadOutput,
@@ -21,7 +22,9 @@ import { scanTimeline, type TimelineLike, type TimelineReadReason } from "../tim
  *   attachments in chronological order (oldest -> newest), retaining at most the newest
  *   CHAT_SESSION_GALLERY_MAX_ITEMS entries (still ascending) with truncated:true;
  * - Public output never includes local paths, roots or user body text;
- * - Read accepts only {agentId, kind, locator, index}. Assistant images reuse trusted roots via
+ * - Read accepts only {agentId, kind, locator, index, textHash?}. Assistant items carry R258
+ *   textHash (16 hex of authoritative body) to disambiguate reused Antigravity `step-N` ids;
+ *   old clients omitting textHash still fail closed on divergent duplicate locators. Assistant images reuse trusted roots via
  *   readSafeRasterImage({path, roots}); user images reuse readSafeRasterImage({path, trustedAttachment:true});
  * - A short-TTL single-flight metadata index cache (default 30s, bounded by entry count and
  *   character budget, failures never cached) avoids re-scanning the entire timeline on each swipe.
@@ -192,6 +195,7 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
       if (!validLocator(item.messageId) || typeof item.text !== "string" || item.text.length === 0) continue;
       let extracted;
       try { extracted = extractChatGalleryAssistantCandidates(item.text); } catch { continue; }
+      const textHash = chatMessageTextHash(item.text);
       for (const candidate of extracted.items) {
         // candidate.destination is already decoded exactly once by the shared recognizer.
         if (!isLocalRasterPath(candidate.destination)) continue;
@@ -203,6 +207,7 @@ function buildGalleryIndexFromEntries(entries: readonly unknown[]): Pick<Gallery
           alt: safeAlt(candidate.alt, fileName),
           fileName,
           ...(candidate.stripIndex !== undefined ? { stripIndex: candidate.stripIndex } : {}),
+          textHash,
         };
         all.push({ item: publicItem, path: candidate.destination, relative: candidate.relative === true });
       }
@@ -388,11 +393,51 @@ export function createChatSessionGalleryHandlers(options: ChatSessionGalleryHand
       if (!agent) return NOT_FOUND;
       const index = await readIndexShared(paseo, input.agentId);
       if (index === null) return NOT_FOUND;
-      const matches = index.items.filter(entry =>
-        entry.item.kind === input.kind
-        && entry.item.messageId === input.locator
-        && entry.item.index === input.index,
-      );
+      let matches: InternalGalleryItem[];
+      if (input.kind === "assistant") {
+        const locatorEntries = index.items.filter(entry =>
+          entry.item.kind === "assistant" && entry.item.messageId === input.locator,
+        );
+        if (input.textHash !== undefined) {
+          // R258: exact (locator, textHash) lookup; only same-hash entries are considered, so the
+          // other reused `step-67` message never participates in ambiguity or target resolution.
+          matches = locatorEntries.filter(entry =>
+            entry.item.kind === "assistant" && entry.item.textHash === input.textHash && entry.item.index === input.index,
+          );
+        } else {
+          // Legacy clients omit textHash. If the locator has multiple distinct bodies, fail closed
+          // rather than silently reading an old reused-id image; the only safe legacy case is when
+          // every distinct body resolves the requested index to the exact same target (existing
+          // R251 compatibility: duplicate locator/same path).
+          const groups = new Map<string, InternalGalleryItem[]>();
+          for (const entry of locatorEntries) {
+            const hash = entry.item.kind === "assistant" ? entry.item.textHash ?? "" : "";
+            const list = groups.get(hash);
+            if (list) list.push(entry);
+            else groups.set(hash, [entry]);
+          }
+          const targetKeyOf = (entry: InternalGalleryItem): string => `${entry.relative ? "rel" : "abs"}\u0000${entry.path}`;
+          if (groups.size > 1) {
+            let commonTarget: string | null = null;
+            for (const entries of groups.values()) {
+              const atIndex = entries.filter(entry => entry.item.index === input.index);
+              if (atIndex.length === 0) return NOT_FOUND;
+              const groupTargets = new Set(atIndex.map(targetKeyOf));
+              if (groupTargets.size !== 1) return NOT_FOUND;
+              const target = groupTargets.values().next().value as string;
+              if (commonTarget === null) commonTarget = target;
+              else if (commonTarget !== target) return NOT_FOUND;
+            }
+          }
+          matches = locatorEntries.filter(entry => entry.item.index === input.index);
+        }
+      } else {
+        matches = index.items.filter(entry =>
+          entry.item.kind === input.kind
+          && entry.item.messageId === input.locator
+          && entry.item.index === input.index,
+        );
+      }
       if (matches.length === 0) return NOT_FOUND;
       // R254: distinguish relative/absolute targets; duplicate locator pointing at divergent targets stays fail-closed.
       const targets = new Map<string, InternalGalleryItem>();

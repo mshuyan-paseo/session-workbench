@@ -4,6 +4,7 @@ import { renderStructure, unmountStructure } from "../../scripts/ui-structure/st
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { registerNativeSurfaces } from "../../client/annotations/native.tsx";
 import { ChatImageStrip } from "../../client/chat/image-strip.tsx";
+import { chatMessageTextHash } from "../../shared/chat-image-contract.ts";
 
 /** R1-S-04: native parent stack already contributes gap:6; strip adds only 2 => 8 total like Web. */
 const theme = {
@@ -43,7 +44,7 @@ test("R208/R256 R1-S-04 原生结构：纯链接附图条保持 父容器 gap6 +
     expect(stack[0]!.props.style.gap + strip[0]!.props.style.marginTop).toBe(8);
     const loading = renderer.root.findAll((n: any) => n.type === "View" && n.props?.testID === "chat-image-strip-loading-0");
     expect(loading).toHaveLength(1);
-    expect(harness.rpcCalls.filter(c => c.name === RPC).map(c => c.input)).toEqual([{ agentId: "a-spacing", messageId: "m-spacing", index: 0 }]);
+    expect(harness.rpcCalls.filter(c => c.name === RPC).map(c => c.input)).toEqual([{ agentId: "a-spacing", messageId: "m-spacing", index: 0, textHash: chatMessageTextHash(text) }]);
   } finally { await unmountStructure(renderer); cleanup(); }
 });
 
