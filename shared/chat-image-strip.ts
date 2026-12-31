@@ -474,6 +474,19 @@ function startsNewAbsolutePath(text: string, index: number): boolean {
 
 const ASCII_PATH_WORD_CHAR_RE = /[A-Za-z0-9._-]/;
 
+/**
+ * R257 r8 / R7-B1: a dot INSIDE a directory/file segment (prev AND next both `[A-Za-z0-9_-]`, e.g.
+ * `Project.v2`, `Release 1.2`, `Notes.md`, `v1.2.3`) is a path character, not a sentence stop. A
+ * sentence-final dot (followed by whitespace/newline/EOF/punctuation/slash/another dot) or a leading
+ * dot is NOT interior and still terminates the scan, so prose after a sentence period is never swallowed.
+ */
+function isInteriorSegmentDot(text: string, q: number): boolean {
+  if (text[q] !== ".") return false;
+  const prev = q > 0 ? text[q - 1]! : "";
+  const next = q + 1 < text.length ? text[q + 1]! : "";
+  return /[A-Za-z0-9_-]/.test(prev) && /[A-Za-z0-9_-]/.test(next);
+}
+
 function isArchSuffixAt(text: string, index: number): number {
   const match = /^\((?:x86|x64|arm64)\)/i.exec(text.slice(index));
   return match ? match[0].length : 0;
@@ -530,6 +543,12 @@ function scanSpacedPathContinuation(text: string, spaceStart: number, sepStyle: 
       q += archLen;
       continue;
     }
+    // R257 r8 / R7-B1: allow an interior segment dot (Project.v2/Notes.md/1.2) to keep scanning toward
+    // the real separator; a sentence-final dot still stops immediately (never cross-sentence).
+    if (ch === ".") {
+      if (isInteriorSegmentDot(text, q)) { q += 1; continue; }
+      return -1;
+    }
     if (!ASCII_PATH_WORD_CHAR_RE.test(ch) || isSpacedPathStopChar(ch)) return -1;
     q += 1;
   }
@@ -572,6 +591,11 @@ function hasFurtherPathSeparator(text: string, from: number, sepStyle: "backslas
       q += archLen;
       continue;
     }
+    // R257 r8 / R7-B1: interior segment dots keep the structural slash lookahead scanning.
+    if (ch === ".") {
+      if (isInteriorSegmentDot(text, q)) { q += 1; continue; }
+      return false;
+    }
     if (!ASCII_PATH_WORD_CHAR_RE.test(ch) || isSpacedPathStopChar(ch)) return false;
     q += 1;
   }
@@ -605,11 +629,27 @@ function scanSpacedDirectoryTail(text: string, spaceStart: number, lastSegment: 
       wordEnd = q + archLen;
       if (wordEnd < len && !/\s/.test(text[wordEnd]!)) break;
     } else {
-      while (wordEnd < len && ASCII_PATH_WORD_CHAR_RE.test(text[wordEnd]!)) wordEnd += 1;
+      // R257 r8 / R7-B1: a TitleCase directory word may contain interior dots (Backups.v2/Project.json)
+      // but a sentence-final dot ends the word (the dot stays prose, never cross-sentence).
+      while (wordEnd < len) {
+        const c = text[wordEnd]!;
+        if (c === ".") {
+          if (isInteriorSegmentDot(text, wordEnd)) { wordEnd += 1; continue; }
+          break;
+        }
+        if (!ASCII_PATH_WORD_CHAR_RE.test(c)) break;
+        wordEnd += 1;
+      }
       if (wordEnd === q) break;
-      if (wordEnd < len && !/\s/.test(text[wordEnd]!)) break;
       const word = text.slice(q, wordEnd);
       if (!TITLE_CASE_DIRECTORY_WORD_RE.test(word) || TITLE_CASE_STOP_WORDS.has(word)) break;
+      if (wordEnd < len && text[wordEnd] === ".") {
+        // Consume this word up to (not including) the sentence-final dot, then stop continuation.
+        end = wordEnd;
+        consumed += 1;
+        break;
+      }
+      if (wordEnd < len && !/\s/.test(text[wordEnd]!)) break;
     }
     end = wordEnd;
     consumed += 1;
