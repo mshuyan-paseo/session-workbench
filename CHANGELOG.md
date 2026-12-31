@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.9（2026-12-31）
 
 ### R257 r8（公司-pc 独立只读终审 R7 确认 R6-B1/B2/B3 全部闭合、R258 与模块 B/C 0 diff 稳定、全套官方门禁 Node 5281/5281 全绿，仅剩唯一局部必修 R7-B1 一次精准收口；`session-workbench` 分支 `feat/sw-099-unify-chat-qa-images`，基线已推 `f87d40ab7399afc8e7250452473a805b4f5c3934`，普通追加 1 笔并快进推送，版本保持 `0.9.8`，不发版/不打 tag/不推 `main`/`dev`，既有测试零删改，R258 全部与 R257 模块 B/C 及受保护/版本文件零改动）
 
