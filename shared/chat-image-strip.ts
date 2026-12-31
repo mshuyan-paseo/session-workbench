@@ -97,6 +97,13 @@ function safeVisiblePathBasename(token: string): string {
  * stack. Only PAIRED ranges are emitted (an unclosed opener is ordinary text, never fail-closed to
  * EOF, so a stray `$5` never shields a following real path). Math content is copied byte-for-byte by
  * `sanitizeVisiblePathTokens` and never enters any path rule.
+ *
+ * R257 r7 / R6-B2 three deterministic defenses: (1) skip whole backtick code spans so their `$`/`\(`/
+ * `\[` never join pairing; (2) single `$` follows Pandoc/GitHub opening (next non-space, not a currency
+ * amount prefix) / closing (prev non-space, next non-digit) rules and never crosses a blank line — `$$`,
+ * `\(…\)`, `\[…\]` keep cross-line pairing; (3) a candidate single-`$` span whose interior contains a
+ * clear NON-backslash bare local absolute path is never emitted as a math免洗 range (two ordinary `$`
+ * bracketing a real path), and scanning resumes after the opening so a later genuine `$x+y$` still pairs.
  */
 export function collectVisibleMathRanges(text: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
@@ -105,6 +112,12 @@ export function collectVisibleMathRanges(text: string): Array<{ start: number; e
   let i = 0;
   while (i < len) {
     const ch = text[i]!;
+    if (ch === "`") {
+      const skip = codeSpanEnd(text, i, len);
+      if (skip > i) { i = skip; continue; }
+      i += 1;
+      continue;
+    }
     if (ch === "\\") {
       let run = 1;
       while (i + run < len && text[i + run] === "\\") run += 1;
@@ -130,37 +143,134 @@ export function collectVisibleMathRanges(text: string): Array<{ start: number; e
     if (ch === "$") {
       let run = 1;
       while (i + run < len && text[i + run] === "$") run += 1;
-      const fence = run >= 2 ? 2 : 1;
-      let j = i + fence;
-      let closeEnd = -1;
-      while (j < len) {
-        const cj = text[j]!;
-        if (cj === "\\") {
-          let r = 1;
-          while (j + r < len && text[j + r] === "\\") r += 1;
-          j += r + (r % 2 === 1 && j + r < len ? 1 : 0);
-          continue;
-        }
-        if (cj === "$") {
-          let r = 1;
-          while (j + r < len && text[j + r] === "$") r += 1;
-          if (r >= fence) { closeEnd = j + fence; break; }
-          j += r;
-          continue;
-        }
-        j += 1;
-      }
-      if (closeEnd > 0) {
-        ranges.push({ start: i, end: closeEnd });
-        i = closeEnd;
+      if (run >= 2) {
+        const closeEnd = findDisplayDollarClose(text, i + 2, len);
+        if (closeEnd > 0) { ranges.push({ start: i, end: closeEnd }); i = closeEnd; continue; }
+        i += run;
         continue;
       }
-      i += run;
+      const next = text[i + 1];
+      if (next === undefined || /\s/.test(next)) { i += 1; continue; }
+      if (/^\d+(?:[.,]\d+)?(?=\s|[^A-Za-z0-9\\^_+=<>*/-]|$)/.test(text.slice(i + 1))) { i += 1; continue; }
+      const closeEnd = findSingleDollarClose(text, i + 1, len);
+      if (closeEnd > 0) {
+        if (!containsBareLocalAbsolutePath(text.slice(i + 1, closeEnd - 1))) {
+          ranges.push({ start: i, end: closeEnd });
+          i = closeEnd;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      i += 1;
       continue;
     }
     i += 1;
   }
   return ranges.sort((a, b) => a.start - b.start);
+}
+
+/** R257 r7 / R6-B2: end of a backtick code span opening at `start` (run of n closed by an equal run), or -1. */
+function codeSpanEnd(text: string, start: number, len: number): number {
+  let n = 0;
+  while (start + n < len && text[start + n] === "`") n += 1;
+  let j = start + n;
+  while (j < len) {
+    if (text[j] === "`") {
+      let r = 0;
+      while (j + r < len && text[j + r] === "`") r += 1;
+      if (r === n) return j + r;
+      j += r;
+      continue;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+/** R257 r7 / R6-B2: cross-line `$$` display close (skip escaped dollars and code spans). */
+function findDisplayDollarClose(text: string, from: number, len: number): number {
+  let j = from;
+  while (j < len) {
+    const cj = text[j]!;
+    if (cj === "\\") {
+      let r = 1;
+      while (j + r < len && text[j + r] === "\\") r += 1;
+      j += r + (r % 2 === 1 && j + r < len ? 1 : 0);
+      continue;
+    }
+    if (cj === "`") {
+      const skip = codeSpanEnd(text, j, len);
+      if (skip > j) { j = skip; continue; }
+      j += 1;
+      continue;
+    }
+    if (cj === "$") {
+      let r = 1;
+      while (j + r < len && text[j + r] === "$") r += 1;
+      if (r >= 2) return j + 2;
+      j += r;
+      continue;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+/** R257 r7 / R6-B2: single-`$` inline close (prev non-space, next non-digit, no blank line, skip code spans). */
+function findSingleDollarClose(text: string, from: number, len: number): number {
+  let j = from;
+  while (j < len) {
+    const cj = text[j]!;
+    if (cj === "\n" || cj === "\r") {
+      let k = j;
+      if (text[k] === "\r" && text[k + 1] === "\n") k += 2; else k += 1;
+      while (k < len && (text[k] === " " || text[k] === "\t")) k += 1;
+      if (k < len && (text[k] === "\n" || text[k] === "\r")) return -1;
+      j = k;
+      continue;
+    }
+    if (cj === "\\") {
+      let r = 1;
+      while (j + r < len && text[j + r] === "\\") r += 1;
+      j += r + (r % 2 === 1 && j + r < len ? 1 : 0);
+      continue;
+    }
+    if (cj === "`") {
+      const skip = codeSpanEnd(text, j, len);
+      if (skip > j) { j = skip; continue; }
+      j += 1;
+      continue;
+    }
+    if (cj === "$") {
+      let r = 1;
+      while (j + r < len && text[j + r] === "$") r += 1;
+      if (r === 1) {
+        const prev = text[j - 1];
+        const after = text[j + 1];
+        if (prev !== undefined && !/\s/.test(prev) && (after === undefined || !/\d/.test(after))) return j + 1;
+      }
+      j += r;
+      continue;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+/** R257 r7 / R6-B2: a candidate single-`$` interior contains a clear NON-backslash bare local absolute path. */
+function containsBareLocalAbsolutePath(segment: string): boolean {
+  if (/file:\/\//i.test(segment)) return true;
+  if (/[A-Za-z]:[\\/]/.test(segment)) return true;
+  if (/~\//.test(segment)) return true;
+  for (let p = 0; p < segment.length; p += 1) {
+    if (segment[p] !== "/") continue;
+    if (!isPosixLeftBoundaryOk(segment, p)) continue;
+    POSIX_TOKEN_RE.lastIndex = p;
+    const m = POSIX_TOKEN_RE.exec(segment);
+    if (m && m.index === p) return true;
+  }
+  return false;
 }
 
 function isInsideMathRanges(ranges: readonly { start: number; end: number }[], index: number): boolean {
@@ -184,9 +294,15 @@ function labelSlashMathRanges(rawLabel: string, labelStart: number): Array<{ sta
  * R257 r5 / R4-B1: mdast decodes CommonMark escapes in text/alt leaves. A real UNC path authored in
  * Markdown starts with a source `\\host\share…` pair, which mdast hands to us as a single `\host\…`;
  * feeding that to the sanitizer would make it indistinguishable from a LaTeX command chain. Restore
- * ONLY source runs of exactly two leading backslashes followed by `host\` into a double leading
- * backslash before sanitizing. Source `\\\\` already unescapes to `\\`, inlineCode/raw HTML carry raw
- * backslashes, and source single-backslash LaTeX (`\alpha\beta\gamma`) is never touched.
+ * the SOURCE leading backslash width before sanitizing.
+ *
+ * R257 r7 / R6-B1: for any source run of `k >= 2` backslashes followed by `host\` (UNC/TeX form) outside
+ * math, CommonMark unescapes it to `ceil(k/2)` leading backslashes. `k === 2` (true UNC `\\host\share`)
+ * restores to 2 so `UNC_DOUBLE` cleans it; `k === 4` (serialized true UNC `\\\\host\\share`) already
+ * unescapes to legal width 2 and cleans as-is; odd `k >= 3` (TeX line break `\\` + command `\alpha`, e.g.
+ * `\\\alpha\beta\gamma` / `\\\\\alpha\beta\gamma`) and even `k >= 6` restore to the ORIGINAL source width
+ * `k`, so the sanitizer's strict "only 2/4 is UNC" rule keeps them byte-for-byte. inlineCode/raw HTML
+ * carry raw backslashes and source single-backslash LaTeX (`\alpha\beta\gamma`) is never touched.
  */
 export function preserveSourceUncDoubleBackslash(rawSlice: string, unescapedText: string): string {
   if (typeof rawSlice !== "string" || typeof unescapedText !== "string" || unescapedText.length === 0) return unescapedText;
@@ -195,27 +311,33 @@ export function preserveSourceUncDoubleBackslash(rawSlice: string, unescapedText
   // math range of rawSlice, and skip insertion points that fall in a math range of the output text.
   const rawMathRanges = collectVisibleMathRanges(rawSlice);
   const outMathRanges = collectVisibleMathRanges(unescapedText).map(r => ({ start: r.start, end: r.end }));
-  const sourceUncPair = /(?<!\\)\\\\([A-Za-z0-9._-]+)\\(?!\\)/g;
+  const sourceUncRun = /(?<!\\)(\\{2,})([A-Za-z0-9._-]+)\\(?!\\)/g;
   let out = unescapedText;
   let searchFrom = 0;
   let match: RegExpExecArray | null;
-  while ((match = sourceUncPair.exec(rawSlice)) !== null) {
+  while ((match = sourceUncRun.exec(rawSlice)) !== null) {
     if (isInsideMathRanges(rawMathRanges, match.index)) continue;
-    const host = match[1]!;
-    const singleLeading = `\\${host}\\`;
-    const at = out.indexOf(singleLeading, searchFrom);
+    const k = match[1]!.length;
+    const host = match[2]!;
+    if (k === 4) continue;
+    const unescapedWidth = Math.ceil(k / 2);
+    const targetWidth = k === 2 ? 2 : k;
+    const insert = targetWidth - unescapedWidth;
+    if (insert <= 0) continue;
+    const leading = "\\".repeat(unescapedWidth) + host + "\\";
+    const at = out.indexOf(leading, searchFrom);
     if (at < 0) continue;
     if (at > 0 && out[at - 1] === "\\") {
-      searchFrom = at + singleLeading.length;
+      searchFrom = at + leading.length;
       continue;
     }
     if (isInsideMathRanges(outMathRanges, at)) {
-      searchFrom = at + singleLeading.length;
+      searchFrom = at + leading.length;
       continue;
     }
-    out = `${out.slice(0, at)}\\\\${host}\\${out.slice(at + singleLeading.length)}`;
-    for (const r of outMathRanges) if (r.start > at) { r.start += 1; r.end += 1; }
-    searchFrom = at + singleLeading.length + 1;
+    out = out.slice(0, at) + "\\".repeat(insert) + out.slice(at);
+    for (const r of outMathRanges) if (r.start > at) { r.start += insert; r.end += insert; }
+    searchFrom = at + leading.length + insert;
   }
   return out;
 }
@@ -510,9 +632,9 @@ function tokenEndsWithSafeFileExtension(text: string, tokenStart: number, end: n
  *     final segment is TitleCase, then stops. R5 bare-write Rule C is removed: without angle brackets
  *     or a further separator we NEVER glue a spaced pseudo-filename (`config.yaml`/`secret.png`).
  */
-function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: number, sepStyle: "backslash" | "slash" | "mixed"): number {
+function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: number, sepStyle: "backslash" | "slash" | "mixed"): { end: number; forceDirectoryPlaceholder: boolean } {
   let end = initialEnd;
-  if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return end;
+  if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return { end, forceDirectoryPlaceholder: false };
   const len = text.length;
   while (end < len && (text[end] === " " || text[end] === "\t")) {
     const spaceStart = end;
@@ -524,15 +646,17 @@ function extendSpacedLocalPathEnd(text: string, tokenStart: number, initialEnd: 
         if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || isSpacedPathSegmentStopChar(ch)) break;
         end += 1;
       }
-      if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return end;
+      if (tokenEndsWithSafeFileExtension(text, tokenStart, end)) return { end, forceDirectoryPlaceholder: false };
       continue;
     }
     const lastSegment = safeVisiblePathBasename(text.slice(tokenStart, end));
     const directoryTailEnd = scanSpacedDirectoryTail(text, spaceStart, lastSegment);
-    if (directoryTailEnd > end) return directoryTailEnd;
+    // R257 r7 / R6-B3: TitleCase pure-directory consumption forces the neutral placeholder; the consumed
+    // spaced words are directory names, never a file basename (even if the last word looks like a file).
+    if (directoryTailEnd > end) return { end: directoryTailEnd, forceDirectoryPlaceholder: true };
     break;
   }
-  return end;
+  return { end, forceDirectoryPlaceholder: false };
 }
 
 function isEscapedByBackslashes(text: string, index: number, lineStart: number): boolean {
@@ -606,8 +730,8 @@ function isSingleUncTokenAccepted(text: string, index: number, token: string): b
   return !isInsideMathContext(text, index);
 }
 
-/** End index (exclusive) of a local path token starting at `index`, or -1 when none starts there. */
-function matchLocalPathTokenEnd(text: string, index: number): number {
+/** Structured local path token match starting at `index`, or null when none starts there. */
+function matchLocalPathTokenEnd(text: string, index: number): { end: number; forceDirectoryPlaceholder: boolean } | null {
   const trySticky = (re: RegExp): number => {
     re.lastIndex = index;
     const match = re.exec(text);
@@ -615,7 +739,7 @@ function matchLocalPathTokenEnd(text: string, index: number): number {
   };
   // Priority 2: file:// (any case, URL encoding, parentheses inside the body).
   const fileEnd = trySticky(FILE_URI_TOKEN_RE);
-  if (fileEnd > 0) return fileEnd;
+  if (fileEnd > 0) return { end: fileEnd, forceDirectoryPlaceholder: false };
   // Priority 3: Windows drive path.
   if (isDriveLeftBoundaryOk(text, index)) {
     const driveEnd = trySticky(WINDOWS_DRIVE_TOKEN_RE);
@@ -651,14 +775,18 @@ function matchLocalPathTokenEnd(text: string, index: number): number {
     const posixEnd = trySticky(POSIX_TOKEN_RE);
     if (posixEnd > 0) return extendSpacedLocalPathEnd(text, index, posixEnd, "slash");
   }
-  return -1;
+  return null;
 }
 
-function safeVisiblePathReplacement(token: string): string {
+function safeVisiblePathReplacement(token: string, allowSpacedFilename = false): string {
   const safe = safeVisiblePathBasename(token);
   // R4-B2: only explicit file extensions keep a basename; pure directories/targetless tokens become
   // the neutral placeholder so spaced directory tails (`Program Files`, `Private Folder`, …) never leak.
-  return safe.length > 0 && hasKnownFileExtension(safe) ? safe : "图片";
+  if (safe.length === 0 || !hasKnownFileExtension(safe)) return "图片";
+  // R257 r7 / R6-B3: a bare (non-angle-wrapped) path whose basename contains whitespace is a spaced
+  // directory union, never a real filename → always 「图片」. Only explicit <…> wrappers allow spaces.
+  if (!allowSpacedFilename && /\s/.test(safe)) return "图片";
+  return safe;
 }
 
 /**
@@ -677,8 +805,9 @@ function matchAngleWrappedLocalPath(text: string, openIndex: number): { end: num
   if (gt >= text.length || text[gt] !== ">") return null;
   const candidate = text.slice(openIndex + 1, gt);
   if (candidate.length === 0) return null;
-  if (matchLocalPathTokenEnd(candidate, 0) <= 0) return null;
-  return { end: gt + 1, replacement: safeVisiblePathReplacement(candidate) };
+  const local = matchLocalPathTokenEnd(candidate, 0);
+  if (!local || local.end <= 0) return null;
+  return { end: gt + 1, replacement: safeVisiblePathReplacement(candidate, true) };
 }
 
 /**
@@ -722,15 +851,15 @@ export function sanitizeVisiblePathTokens(raw: string | null | undefined): strin
       i += 1;
       continue;
     }
-    const localEnd = matchLocalPathTokenEnd(text, i);
-    if (localEnd > i) {
-      let end = localEnd;
+    const local = matchLocalPathTokenEnd(text, i);
+    if (local && local.end > i) {
+      let end = local.end;
       for (let r = rangeIdx; r < mathRanges.length; r += 1) {
         const mr = mathRanges[r]!;
         if (mr.start >= end) break;
         if (mr.start > i) { end = mr.start; break; }
       }
-      out += safeVisiblePathReplacement(text.slice(i, end));
+      out += local.forceDirectoryPlaceholder ? "图片" : safeVisiblePathReplacement(text.slice(i, end));
       i = end;
       continue;
     }
